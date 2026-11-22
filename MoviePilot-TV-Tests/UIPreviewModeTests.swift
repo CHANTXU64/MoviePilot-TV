@@ -338,6 +338,41 @@ final class UIPreviewModeTests: XCTestCase {
     XCTAssertNil(UIPreviewCatalog.scene(id: nil))
   }
 
+  // MARK: - 登录草稿隔离
+
+  func testPreviewModeNeverPersistsOrClearsLoginDraft() throws {
+    let source = try String(contentsOf: repoFile("MoviePilot-TV/Services/APIService.swift"))
+
+    // 预览场景会把带 reason 的草稿直接塞进 APIService，登录失败也会再次 updateLoginDraft；
+    // 只要落盘函数先判断预览模式，内存草稿仍可更新，真实存储不会被改写。
+    let persist = try sourceSlice(source, from: "private static func persistLoginDraft(")
+    let persistGuard = try XCTUnwrap(
+      persist.range(of: "if UIPreviewMode.isEnabled()"),
+      "persistLoginDraft 缺少 UI 预览隔离。"
+    )
+    let persistWrite = try XCTUnwrap(
+      persist.range(of: "KeychainHelper.shared.save("),
+      "persistLoginDraft 缺少真实写入点。"
+    )
+    XCTAssertLessThan(
+      persistGuard.lowerBound, persistWrite.lowerBound,
+      "预览模式下必须在写 Keychain 之前跳过登录草稿持久化。")
+
+    // App 启动载入真实会话时会清掉旧草稿；预览载入的是用户真实会话，不能替用户删除。
+    let clear = try sourceSlice(source, from: "private static func clearStoredLoginDraft()")
+    let clearGuard = try XCTUnwrap(
+      clear.range(of: "if UIPreviewMode.isEnabled()"),
+      "clearStoredLoginDraft 缺少 UI 预览隔离。"
+    )
+    let clearWrite = try XCTUnwrap(
+      clear.range(of: "UserDefaults.standard.removeObject("),
+      "clearStoredLoginDraft 缺少真实清理点。"
+    )
+    XCTAssertLessThan(
+      clearGuard.lowerBound, clearWrite.lowerBound,
+      "预览模式下不能清理用户真实的登录草稿。")
+  }
+
   // MARK: - 发布隔离与文档
 
   func testReleasePreviewGuardStillScansPreviewSymbols() throws {

@@ -541,6 +541,10 @@ class APIService: ObservableObject {
 
   @discardableResult
   private static func persistLoginDraft(_ draft: LoginDraft) -> Bool {
+    #if DEBUG
+    // UI 预览的登录草稿只保存在内存里：场景演示失败返回登录页时不能写真实 Keychain/UserDefaults。
+    if UIPreviewMode.isEnabled() { return false }
+    #endif
     guard
       let data = try? JSONEncoder().encode(draft),
       let json = String(data: data, encoding: .utf8)
@@ -560,6 +564,10 @@ class APIService: ObservableObject {
   }
 
   private static func clearStoredLoginDraft() {
+    #if DEBUG
+    // UI 预览载入真实会话时不能顺手清掉用户真实的登录草稿。
+    if UIPreviewMode.isEnabled() { return }
+    #endif
     let revision = nextLoginDraftRevision()
     persistLoginDraftMarker(StoredSessionMarker(revision: revision, storage: .tombstone))
     _ = KeychainHelper.shared.delete(service: keychainService, account: loginDraftAccount)
