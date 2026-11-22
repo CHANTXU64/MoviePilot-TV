@@ -31,9 +31,15 @@ struct UIPreviewTabRootView: View {
 
 /// 单页预览容器：不套完整 Tab 栏，用于无权限等需要单独渲染某个页面的场景。
 struct UIPreviewPageHost<Content: View>: View {
+  @Environment(\.uiPreviewSceneExit) private var sceneExit
+  private let showsExitFocusFallback: Bool
   private let content: Content
 
-  init(@ViewBuilder content: () -> Content) {
+  init(
+    showsExitFocusFallback: Bool = true,
+    @ViewBuilder content: () -> Content
+  ) {
+    self.showsExitFocusFallback = showsExitFocusFallback
     self.content = content()
   }
 
@@ -43,15 +49,32 @@ struct UIPreviewPageHost<Content: View>: View {
       NavigationStack {
         content
       }
+      if showsExitFocusFallback, let sceneExit {
+        UIPreviewExitFocusTarget(action: sceneExit)
+      }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .withNotification()
   }
 }
 
+/// 纯加载页等没有任何可聚焦内容的场景，需要一个能接收 Menu 的落点。
+/// 叠在页面左上角，但不绘制焦点效果；有内容的页面仍由内容自己拿焦点。
+private struct UIPreviewExitFocusTarget: View {
+  let action: () -> Void
+
+  var body: some View {
+    UIPreviewExitFocusView(action: action)
+      .frame(width: 44, height: 44)
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      .accessibilityLabel("返回预览目录")
+  }
+}
+
 /// Sheet 预览容器：用系统 `.sheet` 呈现真实面板，底层铺 AppBackground 并压暗，
 /// 保留模态尺寸、焦点与居中对齐，不把面板撑成整页。
 struct UIPreviewSheetHost<Content: View>: View {
+  @Environment(\.uiPreviewSceneExit) private var sceneExit
   private let content: Content
   @State private var isPresented = false
 
@@ -65,7 +88,11 @@ struct UIPreviewSheetHost<Content: View>: View {
       Color.black.opacity(0.15).ignoresSafeArea()
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .sheet(isPresented: $isPresented) {
+    .sheet(isPresented: $isPresented, onDismiss: {
+      // Sheet 关闭后底层 Host 没有焦点，目录的 `onExitCommand` 已收不到 Menu。
+      // 直接把这次关闭交回目录，避免停在空白背景上。
+      sceneExit?()
+    }) {
       content
     }
     .withNotification()

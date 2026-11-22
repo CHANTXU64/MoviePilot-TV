@@ -239,6 +239,7 @@ struct UIPreviewEpisodeCardOverlayGrid: View {
 
 @MainActor
 private struct UIPreviewEpisodeTrialNoticeScene: View {
+  @Environment(\.uiPreviewSceneExit) private var sceneExit
   @State private var isPresented = true
 
   var body: some View {
@@ -258,6 +259,10 @@ private struct UIPreviewEpisodeTrialNoticeScene: View {
         canCancel: true,
         cancel: {}
       )
+      .onChange(of: isPresented) { _, isPresented in
+        guard !isPresented else { return }
+        sceneExit?()
+      }
     }
   }
 }

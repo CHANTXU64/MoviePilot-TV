@@ -566,7 +566,7 @@ enum UIPreviewScenesPlayer {
       environment: .playback,
       behaviors: behaviors
     ) {
-      UIPreviewPageHost {
+      UIPreviewPageHost(showsExitFocusFallback: false) {
         UIPlayerPreviewHost(configuration: configuration)
       }
     }
@@ -576,6 +576,7 @@ enum UIPreviewScenesPlayer {
 // MARK: - 预览宿主
 
 private struct UIPlayerPreviewHost: View {
+  @Environment(\.uiPreviewSceneExit) private var sceneExit
   let configuration: UIPlayerPreviewConfiguration
 
   @State private var box: UIPlayerPreviewBox?
@@ -591,7 +592,9 @@ private struct UIPlayerPreviewHost: View {
     .ignoresSafeArea()
     .onAppear {
       guard box == nil else { return }
-      box = UIPlayerPreviewBox(configuration: configuration)
+      box = UIPlayerPreviewBox(configuration: configuration) { _ in
+        sceneExit?()
+      }
     }
     .task(id: box?.id) {
       guard let box else { return }
@@ -628,10 +631,16 @@ final class UIPlayerPreviewBox {
   let session: MediaSession
   let viewState: VideoPlayer.ViewState
 
-  init(configuration: UIPlayerPreviewConfiguration) {
+  init(
+    configuration: UIPlayerPreviewConfiguration,
+    onExit: @escaping MediaSession.Exit
+  ) {
     self.configuration = configuration
 
-    let session = UIPlayerPreviewFixtures.makeSession(configuration: configuration)
+    let session = UIPlayerPreviewFixtures.makeSession(
+      configuration: configuration,
+      onExit: onExit
+    )
     self.session = session
 
     let viewState = VideoPlayer.ViewState()

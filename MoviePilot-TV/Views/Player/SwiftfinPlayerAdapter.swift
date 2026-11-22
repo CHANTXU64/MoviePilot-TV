@@ -412,8 +412,11 @@ final class MediaSession {
   func stop() {
     #if DEBUG
       if previewSession != nil {
+        guard !isStopped else { return }
         previewSession?.state = .stopped
         isStopped = true
+        // 预览会话没有真实播放器可结束；通知外层退出，播放器控件收起后按返回才能回到目录。
+        onExit(nil)
         return
       }
     #endif

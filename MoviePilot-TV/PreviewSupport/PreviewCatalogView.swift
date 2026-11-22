@@ -71,6 +71,7 @@ enum UIPreviewCatalog {
 /// 预览目录首页：按分组折叠展示全部场景。
 struct PreviewCatalogView: View {
   @State private var selectedScene: UIPreviewScene?
+  @State private var isExitingScene = false
 
   init(initialSceneID: String? = nil) {
     UIPreviewFixtures.resetPreviewState()
@@ -90,17 +91,26 @@ struct PreviewCatalogView: View {
       .disabled(selectedScene != nil)
 
       if let selectedScene {
-        PreviewSceneDestination(scene: selectedScene) {
-          self.selectedScene = nil
-          UIPreviewFixtures.resetPreviewState()
-          UIPreviewBackend.shared.reset()
-        }
-        .id(selectedScene.id)
+        PreviewSceneDestination(scene: selectedScene, onExit: exitScene)
+          .id(selectedScene.id)
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(Color(white: 0.1).ignoresSafeArea())
     .withNotification()
+  }
+
+  /// 目录侧的单一退出入口。`onExitCommand`、页面焦点兜底和 Sheet `onDismiss`
+  /// 可能在同一次按键里同时到达，这里只处理第一次。
+  private func exitScene() {
+    guard selectedScene != nil, !isExitingScene else { return }
+    isExitingScene = true
+    selectedScene = nil
+    UIPreviewFixtures.resetPreviewState()
+    UIPreviewBackend.shared.reset()
+    DispatchQueue.main.async {
+      isExitingScene = false
+    }
   }
 }
 
@@ -187,6 +197,7 @@ private struct PreviewSceneDestination: View {
     scene.content()
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       .background(AppBackground())
+      .environment(\.uiPreviewSceneExit, onExit)
       .onExitCommand(perform: onExit)
   }
 }

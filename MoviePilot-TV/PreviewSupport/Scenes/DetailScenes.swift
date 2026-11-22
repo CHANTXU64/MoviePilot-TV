@@ -950,6 +950,7 @@ private struct UIPreviewDetailSceneRoot: View {
 /// 这里复用生产环境的文案与按钮标题，直接把同一个确认内容展示出来。
 @MainActor
 private struct UIPreviewDetailUnsubscribeScene: View {
+  @Environment(\.uiPreviewSceneExit) private var sceneExit
   let media: MediaInfo
   @State private var isPresented = true
 
@@ -967,6 +968,10 @@ private struct UIPreviewDetailUnsubscribeScene: View {
       }
     } message: {
       Text(SubscriptionCancelConfirmation.headerMessage(for: media))
+    }
+    .onChange(of: isPresented) { _, isPresented in
+      guard !isPresented else { return }
+      sceneExit?()
     }
   }
 }

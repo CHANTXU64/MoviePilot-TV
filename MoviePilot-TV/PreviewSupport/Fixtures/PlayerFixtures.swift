@@ -489,7 +489,10 @@ enum UIPlayerPreviewFixtures {
     }
   }
 
-  static func makeSession(configuration: UIPlayerPreviewConfiguration) -> MediaSession {
+  static func makeSession(
+    configuration: UIPlayerPreviewConfiguration,
+    onExit: @escaping MediaSession.Exit = { _ in }
+  ) -> MediaSession {
     let item = self.item(configuration.content)
     let (stream, prepared) = preparedPlayback(
       item: item,
@@ -502,7 +505,7 @@ enum UIPlayerPreviewFixtures {
     )
     let session = MediaSession(
       session: playbackSession,
-      onExit: { _ in },
+      onExit: onExit,
       onSwitchItem: { _, _, _, _, completion in completion(.discarded) }
     )
 
