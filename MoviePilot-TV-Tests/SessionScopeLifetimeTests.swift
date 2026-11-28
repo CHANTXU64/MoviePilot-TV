@@ -61,10 +61,12 @@ final class SessionScopeLifetimeTests: XCTestCase {
 
     service = nil
 
-    // 状态发布后，已完成的 async 任务还可能需要一次 executor 交接才能退休。
     try await waitUntil { references.service == nil }
     XCTAssertNil(references.scope)
     XCTAssertNil(references.preloader)
+
+    // 数据发布后，外层预载任务仍可能在收尾，期间会持有分季模型和图片预热器。
+    try await waitUntil { task == nil && seasonModel == nil && references.warmer == nil }
     XCTAssertNil(references.warmer)
     XCTAssertNil(task)
     XCTAssertNil(seasonModel)
