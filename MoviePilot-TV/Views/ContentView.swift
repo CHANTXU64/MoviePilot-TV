@@ -6,6 +6,7 @@ struct ContentView: View {
   @Environment(\.scenePhase) private var scenePhase
   @EnvironmentObject private var topShelfNavigationRouter: TopShelfNavigationRouter
   @EnvironmentObject private var topShelfManager: TopShelfManager
+  @EnvironmentObject private var notificationManager: NotificationManager
 
   init(viewModel: @autoclosure @escaping () -> ContentViewModel = ContentViewModel()) {
     _viewModel = StateObject(wrappedValue: viewModel())
@@ -43,6 +44,15 @@ struct ContentView: View {
       // 深链常在 App 尚未激活时到达；立即交接，让 TabView 首次挂载即停在目标 Tab，避免弹回媒体库。
       viewModel.handleTopShelfURL(url, router: topShelfNavigationRouter)
       updateTopShelfPriority()
+    }
+    .onChange(of: viewModel.staleTopShelfSignal) { _, signal in
+      // 只有"卡片过期/跨账号"才重建货架：权限不足（tabUnavailable）重建也没用，
+      // 反复作废一版有效货架反而会让首页卡片空掉。
+      guard let signal, case .stale(let reason) = signal.opening,
+        reason == .staleSession || reason == .foreignAccount
+      else { return }
+      topShelfManager.reloadShelfAfterStaleLink()
+      notificationManager.show(message: "顶层推荐已过期，正在重新同步", type: .warning)
     }
     .onChange(of: topShelfNavigationRouter.pendingRoute?.id, initial: true) { _, _ in
       if let route = topShelfNavigationRouter.pendingRoute { viewModel.prepareTopShelfRoute(route) }

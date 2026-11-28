@@ -28,13 +28,47 @@ final class TopShelfManagerTests: XCTestCase {
     let snapshot = try XCTUnwrap(try fixture.store.loadState()?.snapshot)
     XCTAssertEqual(snapshot.items.count, 6)
     XCTAssertEqual(preparedIDs, Array(1...6))
+    // 卡片深链必须带上稳定的账号标识：扩展自己刷新和主 App 写快照用的是同一份派生值。
+    let accountKey = try XCTUnwrap(TopShelfAccountKey.make(from: service.profileKey))
     for item in snapshot.items {
       let payload = try XCTUnwrap(TopShelfDeepLink.payload(from: item.displayURL))
+      XCTAssertEqual(payload.accountKey, accountKey)
       let cache = try XCTUnwrap(fixture.store.cachedContent(for: payload, at: Date()))
       XCTAssertEqual(cache.detail.title, item.title)
       XCTAssertTrue(cache.backgroundURL.isFileURL)
     }
     XCTAssertEqual(fixture.store.presentation(at: Date())?.items.count, 6)
+  }
+
+  /// 过期卡片触发的重建不能把当前会话的有效批次清掉：清掉之后刷新若被延后或失败，
+  /// 首页就只剩空货架。已发布的批次属于当前会话时，只让系统重读一次。
+  func testStaleLinkReloadKeepsCurrentPublishedBatch() async throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let service = makeService(userID: 861)
+    var notifications = 0
+    let manager = TopShelfManager(
+      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      fetchSources: { [] },
+      fetchRecommendations: { _ in
+        [self.media(id: 1, title: "卡片", poster: "https://images.local/1.jpg")]
+      },
+      fetchDetail: { $0 },
+      fetchImage: { _ in
+        TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
+      },
+      notifyChange: { notifications += 1 }
+    )
+    await manager.refreshNow()
+    let published = try XCTUnwrap(try fixture.store.loadState()?.snapshot)
+    XCTAssertEqual(published.sessionID, service.session.imageNamespace)
+    let notificationsAfterPublish = notifications
+
+    manager.reloadShelfAfterStaleLink()
+
+    let after = try XCTUnwrap(try fixture.store.loadState()?.snapshot)
+    XCTAssertEqual(after.items.count, published.items.count)
+    XCTAssertGreaterThan(notifications, notificationsAfterPublish, "仍要让系统重读一次货架")
   }
 
   func testCancelledPreparationPreservesCurrentAndPreviousBytesAndReclaimsEachFailedBatch()

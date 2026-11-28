@@ -136,6 +136,91 @@ final class TopShelfNavigationRouterTests: XCTestCase {
     )
   }
 
+  /// 主屏卡片比会话活得久：同一账号换了会话号（改权限、重登、切服后重新生成的 namespace）时，
+  /// 旧卡片仍要能打开详情，不能因为随机 UUID 变了就整排卡片一起失效。
+  func testSameAccountCardStaysOpenAfterSessionRotation() throws {
+    var payload = routePayload(sessionID: "session-from-yesterday")
+    payload.accountKey = "0011223344556677"
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload))
+
+    let decision = TopShelfNavigationPolicy.decision(
+      for: route,
+      isPreparingStartupSession: false,
+      isLoggedIn: true,
+      currentSessionID: "session-today",
+      currentAccountKey: "0011223344556677",
+      visibleTabs: [.home, .recommend, .system]
+    )
+
+    XCTAssertEqual(decision.disposition, .open)
+    XCTAssertNil(decision.rejection)
+  }
+
+  func testCardFromAnotherAccountIsRejectedAsForeign() throws {
+    var payload = routePayload(sessionID: "session-a")
+    payload.accountKey = "0011223344556677"
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload))
+
+    let decision = TopShelfNavigationPolicy.decision(
+      for: route,
+      isPreparingStartupSession: false,
+      isLoggedIn: true,
+      currentSessionID: "session-a",
+      currentAccountKey: "8899001122334455",
+      visibleTabs: [.home, .recommend, .system]
+    )
+
+    XCTAssertEqual(decision.disposition, .discard)
+    XCTAssertEqual(decision.rejection, .foreignAccount)
+  }
+
+  /// 旧卡片没有账号标识：只能按会话号判断，过期就丢弃，并把原因标成 staleSession，
+  /// 让调用方去重建货架而不是静默什么都不做。
+  func testLegacyCardWithoutAccountKeyFallsBackToSessionID() throws {
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: routePayload(sessionID: "session-a")))
+
+    let expired = TopShelfNavigationPolicy.decision(
+      for: route,
+      isPreparingStartupSession: false,
+      isLoggedIn: true,
+      currentSessionID: "session-b",
+      currentAccountKey: "0011223344556677",
+      visibleTabs: [.home, .recommend, .system]
+    )
+    XCTAssertEqual(expired.disposition, .discard)
+    XCTAssertEqual(expired.rejection, .staleSession)
+
+    let matching = TopShelfNavigationPolicy.decision(
+      for: route,
+      isPreparingStartupSession: false,
+      isLoggedIn: true,
+      currentSessionID: "session-a",
+      currentAccountKey: "0011223344556677",
+      visibleTabs: [.home, .recommend, .system]
+    )
+    XCTAssertEqual(matching.disposition, .open)
+  }
+
+  func testAccountKeyIsStableOpaqueAndAccountScoped() throws {
+    let key = try XCTUnwrap(TopShelfAccountKey.make(from: "https://media.local|user:901"))
+    XCTAssertEqual(key.count, 16)
+    XCTAssertEqual(key, TopShelfAccountKey.make(from: " https://media.local|user:901 "))
+    XCTAssertNotEqual(key, TopShelfAccountKey.make(from: "https://media.local|user:902"))
+    XCTAssertNotEqual(key, TopShelfAccountKey.make(from: "https://other.local|user:901"))
+    XCTAssertFalse(key.contains("user"))
+    XCTAssertNil(TopShelfAccountKey.make(from: " "))
+    XCTAssertNil(TopShelfAccountKey.make(from: nil))
+  }
+
+  func testDeepLinkPreservesAccountKeyAcrossEncoding() throws {
+    var payload = routePayload(sessionID: "session-a")
+    payload.accountKey = "0011223344556677"
+
+    let url = try TopShelfDeepLink.url(for: payload)
+
+    XCTAssertEqual(TopShelfDeepLink.payload(from: url)?.accountKey, "0011223344556677")
+  }
+
   private func routePayload(sessionID: String) -> TopShelfRoutePayload {
     TopShelfRoutePayload(
       sessionID: sessionID, entryOrigin: .recommend,

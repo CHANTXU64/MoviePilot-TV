@@ -104,21 +104,78 @@ nonisolated enum TopShelfNavigationDisposition: Equatable {
   case discard
 }
 
+/// 入口被丢弃的原因。判定集中在 `decision(for:)`，这个值同时决定调用方是否要重建货架，
+/// 不只是日志字段（`tabUnavailable`/`loggedOut` 不应去动货架）。
+nonisolated enum TopShelfNavigationRejection: String, Equatable, Sendable {
+  case loggedOut
+  case foreignAccount
+  case staleSession
+  case tabUnavailable
+  /// 账号没变，但会话身份变了（权限指纹变化），导航栈被整棵替换：入口随之作废。
+  /// 卡片本身仍然有效，货架由 `TopShelfManager` 的会话变更流程重建，不需要额外提示。
+  case sessionReplaced
+}
+
+nonisolated struct TopShelfNavigationDecision: Equatable {
+  let disposition: TopShelfNavigationDisposition
+  let rejection: TopShelfNavigationRejection?
+}
+
 nonisolated enum TopShelfNavigationPolicy {
   static func disposition(
     for route: PendingTopShelfRoute,
     isPreparingStartupSession: Bool,
     isLoggedIn: Bool,
     currentSessionID: String,
+    currentAccountKey: String? = nil,
     visibleTabs: [ContentViewModel.Tab]
   ) -> TopShelfNavigationDisposition {
-    guard isLoggedIn,
-      route.payload.sessionID == currentSessionID
-    else { return .discard }
-    guard visibleTabs.contains(route.targetTab) else {
-      return isPreparingStartupSession ? .wait : .discard
+    decision(
+      for: route,
+      isPreparingStartupSession: isPreparingStartupSession,
+      isLoggedIn: isLoggedIn,
+      currentSessionID: currentSessionID,
+      currentAccountKey: currentAccountKey,
+      visibleTabs: visibleTabs
+    ).disposition
+  }
+
+  /// 账号边界用稳定 profile key 派生的 `accountKey`，不是每个会话新生成的 `imageNamespace`：
+  /// 后者一变（改权限、重登、切服）就会让主屏上所有旧卡片都点不动，而卡片通常比会话活得久。
+  /// 旧卡片没有 `accountKey`，仍按会话号判断。
+  static func decision(
+    for route: PendingTopShelfRoute,
+    isPreparingStartupSession: Bool,
+    isLoggedIn: Bool,
+    currentSessionID: String,
+    currentAccountKey: String?,
+    visibleTabs: [ContentViewModel.Tab]
+  ) -> TopShelfNavigationDecision {
+    guard isLoggedIn else {
+      return TopShelfNavigationDecision(disposition: .discard, rejection: .loggedOut)
     }
-    if isPreparingStartupSession { return .preview }
-    return .open
+    guard
+      TopShelfAccountKey.matches(
+        card: route.payload.accountKey,
+        current: currentAccountKey,
+        sessionID: route.payload.sessionID,
+        currentSessionID: currentSessionID
+      )
+    else {
+      let rejection: TopShelfNavigationRejection =
+        route.payload.accountKey == nil || currentAccountKey == nil
+        ? .staleSession : .foreignAccount
+      return TopShelfNavigationDecision(disposition: .discard, rejection: rejection)
+    }
+    guard visibleTabs.contains(route.targetTab) else {
+      return TopShelfNavigationDecision(
+        disposition: isPreparingStartupSession ? .wait : .discard,
+        rejection: .tabUnavailable
+      )
+    }
+    return TopShelfNavigationDecision(
+      disposition: isPreparingStartupSession ? .preview : .open,
+      rejection: nil
+    )
   }
 }

@@ -1276,6 +1276,72 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertFalse(viewModel.canPresentContent)
   }
 
+  /// 实机问题回归：主屏那排卡片是旧会话写的（会话号已经轮换），但账号没变。
+  /// 以前按会话号判断会整排点不动，现在按账号判断，仍然要打开详情。
+  func testSameAccountCardStillOpensAfterSessionRotation() throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload(
+          service: service,
+          sessionID: "session-written-before-the-refresh",
+          accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+    XCTAssertEqual(viewModel.topShelfRoute?.id, route.id)
+    XCTAssertEqual(viewModel.recommendNavigation.path.count, 1)
+  }
+
+  /// 回归：同一账号只改权限时，`$session` 发布会把导航栈整棵换掉（retire + 换新）。
+  /// 卡片按账号仍然有效，但入口必须跟着栈一起撤销，否则 route 还在、栈已经没了，
+  /// 看门狗永远等不到 `topEntryID`，`isOpeningTopShelf` 卡死、货架同步被永久压住。
+  func testPermissionRefreshWithAccountScopedCardStillEndsTheHandoff() throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload(
+          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+    XCTAssertTrue(viewModel.isOpeningTopShelf)
+
+    service.replaceSessionForTesting(
+      baseURL: service.baseURL, token: "launch-token",
+      currentUser: Token(
+        access_token: "launch-token", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": true, "search": true, "subscribe": true, "manage": true],
+        user_id: 901, user_name: "launch-user", avatar: nil))
+
+    XCTAssertNil(viewModel.topShelfRoute)
+    XCTAssertFalse(viewModel.isOpeningTopShelf)
+    XCTAssertEqual(viewModel.staleTopShelfSignal?.opening, .stale(.sessionReplaced))
+  }
+
+  /// 跨账号卡片必须丢弃，但不能安静地丢掉：调用方要拿到 stale 才能重建货架。
+  func testForeignAccountCardReportsStaleInsteadOfSilentlyDropping() throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let router = TopShelfNavigationRouter(store: nil)
+    let card = payload(
+      service: service,
+      accountKey: TopShelfAccountKey.make(from: "https://another-server.local|user:9"))
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: card))
+
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .discard)
+    XCTAssertNil(viewModel.topShelfRoute)
+    XCTAssertTrue(viewModel.recommendNavigation.path.isEmpty)
+    XCTAssertEqual(viewModel.staleTopShelfSignal?.opening, .stale(.foreignAccount))
+
+    XCTAssertEqual(
+      viewModel.handleTopShelfURL(try TopShelfDeepLink.url(for: card), router: router),
+      .stale(.foreignAccount)
+    )
+  }
+
   func testRootNavigationPopRetiresDeferredTaskAndKeepsOrdinaryPushStyle() throws {
     let service = makeService()
     let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
@@ -1377,10 +1443,11 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
 
   private func payload(
     service: APIService, tmdbID: Int? = 42, doubanID: String? = nil, type: String = "电影",
-    origin: TopShelfEntryOrigin = .recommend
+    origin: TopShelfEntryOrigin = .recommend, sessionID: String? = nil, accountKey: String? = nil
   ) -> TopShelfRoutePayload {
     TopShelfRoutePayload(
-      sessionID: service.session.imageNamespace, entryOrigin: origin, source: doubanID == nil ? "themoviedb" : "douban",
+      sessionID: sessionID ?? service.session.imageNamespace, entryOrigin: origin,
+      accountKey: accountKey, source: doubanID == nil ? "themoviedb" : "douban",
       mediaID: nil, mediaIDPrefix: nil, tmdbID: tmdbID, doubanID: doubanID, bangumiID: nil,
       anilistID: nil, imdbID: nil, tvdbID: nil, title: "本地标题", type: type,
       year: "2026", season: nil, posterPath: nil, collectionID: nil,
