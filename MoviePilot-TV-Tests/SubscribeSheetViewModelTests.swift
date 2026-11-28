@@ -462,6 +462,59 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     XCTAssertEqual(sourceLookups, 0, "目标记录已定位，不应再查原来源记录")
   }
 
+  /// 状态命中跨来源记录 701 后，严格定位若只能找到原来源 702，不能换一条删除。
+  func testMappedQuickCancelDoesNotFallBackToDifferentRecordAfterStatusHit() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SubscribeSheetServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SubscribeSheetURLProtocol.stub.reset()
+    // 状态查询通过跨来源映射命中 701，但响应没有 tmdbid，严格归一会拒绝它。
+    await SubscribeSheetURLProtocol.stub.respond(
+      method: "GET",
+      path: "/api/v1/subscribe/media/456",
+      json: #"{"id":701,"name":"跨来源目标","type":"电影","media_source":"douban","media_id":"123"}"#
+    )
+    await SubscribeSheetURLProtocol.stub.respond(
+      method: "GET",
+      path: "/api/v1/subscribe/media/123",
+      json: #"{"id":702,"name":"来源电影","type":"电影","doubanid":"123","media_source":"douban","media_id":"123"}"#
+    )
+    await SubscribeSheetURLProtocol.stub.respond(
+      method: "DELETE", path: "/api/v1/subscribe/701",
+      json: #"{"success":true}"#)
+    await SubscribeSheetURLProtocol.stub.respond(
+      method: "DELETE", path: "/api/v1/subscribe/702",
+      json: #"{"success":true}"#)
+    service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+    configureSubscriber(service)
+
+    let source = MediaInfo(
+      douban_id: "123", source: "douban", title: "来源电影", type: "电影")
+    let target = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "来源电影", type: "电影")
+
+    let handler = SubscriptionHandler(apiService: service)
+    handler.handleSubscribe(
+      target, expectedSubscribed: true, movieMappingSource: source)
+    try await waitUntil("different record is rejected") {
+      handler.notificationType == .error
+        && handler.notificationMessage
+          == "《来源电影》取消订阅失败：无法确认是哪条订阅，请到订阅列表里取消。"
+    }
+
+    XCTAssertNil(handler.unsubscribeConfirmationMessage)
+    let targetDeletes = await SubscribeSheetURLProtocol.stub.requestCount(
+      method: "DELETE", path: "/api/v1/subscribe/701")
+    let sourceDeletes = await SubscribeSheetURLProtocol.stub.requestCount(
+      method: "DELETE", path: "/api/v1/subscribe/702")
+    XCTAssertEqual(targetDeletes, 0)
+    XCTAssertEqual(sourceDeletes, 0)
+  }
+
   func testSubscriptionHandlerKeepsCachedStateWhenDeleteFails() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
