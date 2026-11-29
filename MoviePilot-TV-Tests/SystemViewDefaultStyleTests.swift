@@ -397,18 +397,32 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(source.contains("@ObservedObject private var apiService = APIService.shared"))
     XCTAssertTrue(source.contains("private var canJumpToTMDB: Bool"))
     XCTAssertTrue(source.contains("private var preferredHeaderFocus: ButtonField?"))
-    XCTAssertTrue(source.contains("if presentationStyle == .standard, !hasAppeared, let preferredHeaderFocus"))
+    XCTAssertTrue(source.contains("if presentationStyle == .standard, !hasAppeared {"))
+    XCTAssertTrue(source.contains("if let preferredHeaderFocus {"))
     XCTAssertFalse(source.contains("isFocusEnabled"))
     XCTAssertFalse(source.contains("requestPreferredHeaderFocus"))
     XCTAssertFalse(source.contains(".defaultFocus($focusedButton, preferredHeaderFocus)"))
     XCTAssertTrue(source.contains("private var shouldShowOtherInfo: Bool"))
-    XCTAssertTrue(source.contains("case play, subscribe, search, subtitleSearch, sites, otherInfo"))
+    XCTAssertTrue(source.contains("case play, subscribe, search, otherInfo"))
     // 播放按钮只在可应用内播放时出现，焦点目标随之存在。
     XCTAssertTrue(source.contains("if let playbackTarget = viewModel.inAppPlaybackTarget"))
     XCTAssertFalse(source.contains("equals: .tmdbJump"))
     XCTAssertTrue(source.contains(".focused($focusedButton, equals: .otherInfo)"))
-    XCTAssertTrue(containerSource.contains(".allowsHitTesting(!isReady)"))
-    XCTAssertFalse(containerSource.contains(".allowsHitTesting(isReady)"))
+    // 渐进渲染：加载期头部按钮仍可聚焦（保证焦点进详情页、Menu 能 pop 而非退出 App），
+    // 但 action 门禁忽略按下；只有第二页内容用 disabled 挡焦点。
+    XCTAssertTrue(source.contains("guard allowsRequests, !isEntryLoading else { return }"))
+    // 第二页内容在加载期、以及第一页显示时焦点不在头部按钮上（例如停在 Tab 栏）时退出焦点树。
+    // 头部按钮有两个焦点来源，TMDB 和跳转媒体库走 `focusedAuxiliaryHeader`，漏一个就会锁死第二页。
+    XCTAssertTrue(source.contains("private var locksContentPage: Bool"))
+    XCTAssertTrue(source.contains("!showContentPage && focusedButton == nil && focusedAuxiliaryHeader == nil"))
+    XCTAssertTrue(source.contains(".focused($focusedAuxiliaryHeader, equals: .tmdb)"))
+    XCTAssertTrue(source.contains(".focused($focusedAuxiliaryHeader, equals: .library)"))
+    XCTAssertEqual(
+      source.components(separatedBy: ".disabled(isEntryLoading || locksContentPage)").count - 1, 1)
+    // 加载期只有第二页内容被 disabled：头部按钮必须保持可聚焦（防将来给某个头部按钮加回 disabled）。
+    XCTAssertEqual(source.components(separatedBy: ".disabled(isEntryLoading").count - 1, 1)
+    XCTAssertTrue(containerSource.contains("isEntryLoading: !isReady"))
+    XCTAssertFalse(containerSource.contains(".allowsHitTesting(!isReady)"))
     XCTAssertFalse(containerSource.contains("isLoadingFocusAnchorFocused"))
     XCTAssertFalse(containerSource.contains(".focusable(!isReady)"))
     XCTAssertFalse(containerSource.contains(".disabled(!isReady)"))
@@ -439,7 +453,8 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
     XCTAssertTrue(source.contains("@EnvironmentObject private var notificationManager: NotificationManager"))
     XCTAssertTrue(source.contains("Image(\"SettingsLogoGlass\")"))
-    XCTAssertTrue(source.contains("ProgressView()"))
+    XCTAssertTrue(
+      source.contains("LoadingIcon(systemImage: AppSymbol.account, isLoading: viewModel.isLoading)"))
     XCTAssertTrue(source.contains("Text(viewModel.isLoading ? \"登录中\" : \"登录\")"))
     XCTAssertTrue(source.contains("guard !viewModel.isLoading else { return }"))
     XCTAssertFalse(
@@ -456,7 +471,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
   func testHomeMediaHeaderPickerRowIsFocusSection() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/HomeView.swift")
     let start = try XCTUnwrap(source.range(of: "private struct MediaSectionView"))
-    let end = try XCTUnwrap(source.range(of: "private struct SubscribeSectionView", range: start.upperBound..<source.endIndex))
+    let end = try XCTUnwrap(source.range(of: "private struct MediaServerSearchMenuItems", range: start.upperBound..<source.endIndex))
     let mediaSection = String(source[start.lowerBound..<end.lowerBound])
 
     XCTAssertTrue(mediaSection.contains("Picker(\"服务器\", selection: $selectedServer)"))
@@ -468,16 +483,29 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     )
   }
 
+  /// 订阅列表的电影/电视剧和试看菜单都要保留记录来源的直接详情入口。
+  func testSubscriptionMenusKeepOriginalSourceEntry() throws {
+    let source = try Self.source(at: "MoviePilot-TV/Views/Pages/SubscriptionsView.swift")
+
+    XCTAssertTrue(source.contains("private func navigateToSourceDetail"))
+    XCTAssertTrue(source.contains("onViewSourceDetail: navigateToSourceDetail"))
+    XCTAssertEqual(source.components(separatedBy: "if let sourceDetailTitle").count - 1, 2)
+    XCTAssertTrue(source.contains("navigationCoordinator.push("))
+    XCTAssertTrue(source.contains("subscribe.navigationMediaInfo()"))
+  }
+
   @MainActor
   func testSubscriptionCancellationFailureUsesGlobalNotification() throws {
-    let homeSource = try Self.source(at: "MoviePilot-TV/Views/Pages/HomeView.swift")
+    let subscriptionsSource = try Self.source(at: "MoviePilot-TV/Views/Pages/SubscriptionsView.swift")
     let detailSource = try Self.source(at: "MoviePilot-TV/Views/Pages/MediaDetailView.swift")
     let failureMessage = SubscriptionCancelConfirmation.failureMessage
 
     XCTAssertEqual(failureMessage, "取消订阅失败，请重试")
-    XCTAssertTrue(homeSource.contains("guard try await viewModel.deleteSubscribe(subscribe: item) else"))
-    XCTAssertTrue(homeSource.contains("message: SubscriptionCancelConfirmation.failureMessage"))
-    XCTAssertTrue(detailSource.contains("guard await viewModel.cancelSubscription() else"))
+    XCTAssertTrue(subscriptionsSource.contains("guard try await viewModel.deleteSubscribe(subscribe: item) else"))
+    XCTAssertTrue(subscriptionsSource.contains("message: SubscriptionCancelConfirmation.failureMessage"))
+    XCTAssertTrue(
+      detailSource.contains("guard await viewModel.cancelSubscription(confirmation: confirmation) else")
+    )
     XCTAssertTrue(detailSource.contains("message: SubscriptionCancelConfirmation.failureMessage"))
   }
 
@@ -776,10 +804,10 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     let detailSource = try Self.source(at: "MoviePilot-TV/Views/Pages/MediaDetailView.swift")
     let searchSource = try Self.source(at: "MoviePilot-TV/Views/Pages/SearchView.swift")
 
-    XCTAssertTrue(detailSource.contains("posterCenteredLoadingIndicator(height: 315)"))
-    XCTAssertTrue(detailSource.contains("posterCenteredLoadingIndicator(height: 384)"))
-    XCTAssertTrue(searchSource.contains("posterCenteredLoadingIndicator(height: 384)"))
-    XCTAssertTrue(searchSource.contains("posterCenteredLoadingIndicator(height: 315)"))
+    XCTAssertTrue(detailSource.contains("RowLoadingTail(height: 315)"))
+    XCTAssertTrue(detailSource.contains("RowLoadingTail(height: 384)"))
+    XCTAssertTrue(searchSource.contains("RowLoadingTail(height: 384)"))
+    XCTAssertTrue(searchSource.contains("RowLoadingTail(height: 315)"))
   }
 
   func testSeasonLoadFailureUsesRetryAndGlobalNotification() throws {
@@ -813,7 +841,8 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
     XCTAssertTrue(detailSource.contains("@ObservedObject var imageLifecycle: PageImageLifecycle"))
     XCTAssertTrue(detailSource.contains("navigationCoordinator.push(destination)"))
-    XCTAssertTrue(menuSource.contains("navigationCoordinator.push(item)"))
+    XCTAssertTrue(menuSource.contains("mediaActionHandler.openMediaDetail("))
+    XCTAssertTrue(menuSource.contains("in: navigationCoordinator"))
     XCTAssertFalse(detailSource.contains("navigationPath.count"))
     XCTAssertFalse(detailSource.contains("scheduleBackgroundReleaseAfterNavigationStarts"))
     XCTAssertFalse(menuSource.contains("onDidNavigate"))
@@ -840,37 +869,84 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(windowSource.contains("gridPinnedTopRowCount = 2"))
   }
 
-  func testMediaDetailLoadingPosterReleasesAfterFadeCompletes() throws {
-    let source = try Self.source(
-      at: "MoviePilot-TV/Views/Pages/MediaDetailContainerView.swift"
+  func testLoadingCoverReadinessRequiresFullDetailAndFirstRow() {
+    XCTAssertFalse(
+      MediaDetailLoadingCover.isReady(
+        fullDetailLoaded: false, usesLoadingTransition: true, wasPreloaded: false,
+        detailReady: true, contentReady: true
+      )
     )
+    XCTAssertFalse(
+      MediaDetailLoadingCover.isReady(
+        fullDetailLoaded: true, usesLoadingTransition: true, wasPreloaded: false,
+        detailReady: true, contentReady: false
+      )
+    )
+    XCTAssertTrue(
+      MediaDetailLoadingCover.isReady(
+        fullDetailLoaded: true, usesLoadingTransition: true, wasPreloaded: false,
+        detailReady: true, contentReady: true
+      )
+    )
+  }
 
+  func testLoadingCoverPreloadedSkipsFirstRowAndDirectWaitsForAppliedDetail() {
+    // 预载命中：有完整详情即就绪，不等首行内容，直出真实页。
     XCTAssertTrue(
-      source.contains(
-        "loadingPosterReleaseDelay = PresentationTransitionRetention.duration"
-      )
-    )
-    XCTAssertTrue(
-      source.contains(
-        "loadsImage: keepsLoadingPosterImage && imageLifecycle.keepsActivePageImages"
-      )
-    )
-    XCTAssertTrue(
-      source.contains("try? await Task.sleep(for: Self.loadingPosterReleaseDelay)")
-    )
-    XCTAssertTrue(source.contains("keepsLoadingPosterImage = false"))
-    XCTAssertTrue(source.contains("scheduleLoadingPosterDiscardIfAbandoned()"))
-    XCTAssertTrue(source.contains("lifetime.releaseScheduler.schedule"))
-    XCTAssertFalse(source.contains("discardLoadingPosterIfAbandoned()"))
-    XCTAssertFalse(
-      containsTrimmedLineSequence(
-        source,
-        ["if isReady {", "keepsLoadingPosterImage = false"]
+      MediaDetailLoadingCover.isReady(
+        fullDetailLoaded: true, usesLoadingTransition: true, wasPreloaded: true,
+        detailReady: false, contentReady: false
       )
     )
     XCTAssertFalse(
-      source.contains("loadsImage: !isReady && imageLifecycle.keepsActivePageImages")
+      MediaDetailLoadingCover.isReady(
+        fullDetailLoaded: true, usesLoadingTransition: false, wasPreloaded: false,
+        detailReady: false, contentReady: false
+      )
     )
+    XCTAssertTrue(
+      MediaDetailLoadingCover.isReady(
+        fullDetailLoaded: true, usesLoadingTransition: false, wasPreloaded: false,
+        detailReady: false, contentReady: true
+      )
+    )
+  }
+
+  func testDetailEntryProgressiveRenderWiringInSource() throws {
+    let view = try Self.source(at: "MoviePilot-TV/Views/Pages/MediaDetailView.swift")
+    let container = try Self.source(at: "MoviePilot-TV/Views/Pages/MediaDetailContainerView.swift")
+
+    // 渐进渲染：容器立即渲染详情页，完整详情未到先用卡片媒体；不再整块遮罩交叉淡入。
+    XCTAssertTrue(container.contains("detail: preloadTask.fullDetail ?? media"))
+    XCTAssertTrue(container.contains("isEntryLoading: !isReady"))
+    XCTAssertTrue(container.contains("MediaDetailLoadingCover.isReady("))
+    XCTAssertFalse(container.contains("MediaLoadingView("))
+    // 加载期标题不额外上移：只保留内容就绪后真实文本撑高带来的那一次位移。
+    XCTAssertFalse(view.contains("entryTitleOffset"))
+    XCTAssertFalse(view.contains("withAnimation(.easeOut(duration: 0.45)) { entryTitleOffset = 0 }"))
+    // 按钮加载期胶囊在、文案透明、action 门禁不可按（但仍可聚焦保返回导航）；就绪后文案淡入。
+    XCTAssertTrue(view.contains(".opacity(isEntryLoading ? 0.35 : 1)"))
+    XCTAssertTrue(view.contains("guard allowsRequests, !isEntryLoading else { return }"))
+    XCTAssertTrue(view.contains(".transition(.opacity)"))
+    XCTAssertTrue(view.contains("if viewModel.hasAppliedFullDetail {"))
+    XCTAssertTrue(view.contains(".disabled(isEntryLoading || locksContentPage)"))
+    XCTAssertTrue(view.contains(".accessibilityHidden(isEntryLoading || locksContentPage)"))
+    XCTAssertTrue(view.contains("guard allowsRequests, presentationStyle == .direct, let detail else { return }"))
+    XCTAssertTrue(view.contains("viewModel.applyFullDetail(detail)"))
+    // 可变槽位就地占位，行高对齐真实 caption；加载感用占位上的斜向高光扫过，不用加载图标。
+    XCTAssertTrue(view.contains("placeholderLine(width:"))
+    XCTAssertTrue(view.contains("UIFont.preferredFont(forTextStyle: .caption1).lineHeight"))
+    XCTAssertTrue(view.contains("PlaceholderShimmer"))
+    XCTAssertTrue(view.contains("TimelineView(.animation)"))
+    XCTAssertTrue(view.contains("timeline.date.timeIntervalSinceReferenceDate / 2.0"))
+    XCTAssertTrue(view.contains(".white.opacity(0.5)"))
+    XCTAssertTrue(view.contains(".fill(Color.white.opacity(0.18))"))
+    XCTAssertTrue(view.contains(".opacity(isEntryLoading ? 0.22 : 0)"))
+    XCTAssertTrue(view.contains(".mask(content)"))
+    XCTAssertTrue(view.contains("accessibilityReduceMotion"))
+    // 不预填卡片简介/评分。
+    XCTAssertFalse(container.contains("media.overview"))
+    XCTAssertFalse(container.contains("media.vote_average"))
   }
 
   func testSystemViewModelRechecksPermissionBeforePublishingCustomRules() throws {

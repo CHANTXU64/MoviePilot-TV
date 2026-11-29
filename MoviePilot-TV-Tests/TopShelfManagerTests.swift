@@ -28,13 +28,51 @@ final class TopShelfManagerTests: XCTestCase {
     let snapshot = try XCTUnwrap(try fixture.store.loadState()?.snapshot)
     XCTAssertEqual(snapshot.items.count, 6)
     XCTAssertEqual(preparedIDs, Array(1...6))
+    // 卡片深链必须带上稳定的账号标识：扩展自己刷新和主 App 写快照用的是同一份派生值。
+    let accountKey = try XCTUnwrap(TopShelfAccountKey.make(from: service.profileKey))
     for item in snapshot.items {
       let payload = try XCTUnwrap(TopShelfDeepLink.payload(from: item.displayURL))
+      XCTAssertEqual(payload.accountKey, accountKey)
       let cache = try XCTUnwrap(fixture.store.cachedContent(for: payload, at: Date()))
       XCTAssertEqual(cache.detail.title, item.title)
       XCTAssertTrue(cache.backgroundURL.isFileURL)
     }
     XCTAssertEqual(fixture.store.presentation(at: Date())?.items.count, 6)
+  }
+
+  /// 过期卡片触发的重建不能把当前会话的有效批次清掉：清掉之后刷新若被延后或失败，
+  /// 首页就只剩空货架。已发布的批次属于当前会话时，只让系统重读一次。
+  func testStaleLinkReloadKeepsCurrentPublishedBatch() async throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let service = makeService(userID: 861)
+    var notifications = 0
+    let manager = TopShelfManager(
+      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      fetchSources: { [] },
+      fetchRecommendations: { _ in
+        [self.media(id: 1, title: "卡片", poster: "https://images.local/1.jpg")]
+      },
+      fetchDetail: { $0 },
+      fetchImage: { _ in
+        TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
+      },
+      notifyChange: { notifications += 1 }
+    )
+    await manager.refreshNow()
+    let published = try XCTUnwrap(try fixture.store.loadState()?.snapshot)
+    XCTAssertEqual(published.sessionID, service.session.imageNamespace)
+    let notificationsAfterPublish = notifications
+
+    XCTAssertTrue(manager.reloadShelfAfterStaleLink(), "主屏有内容时会重新获取，可以提示用户")
+
+    let after = try XCTUnwrap(try fixture.store.loadState()?.snapshot)
+    XCTAssertEqual(after.items.count, published.items.count)
+    XCTAssertGreaterThan(notifications, notificationsAfterPublish, "仍要让系统重读一次货架")
+
+    manager.select(nil)
+    XCTAssertFalse(
+      manager.reloadShelfAfterStaleLink(), "主屏设为不显示时只撤下旧卡片，不提示正在更新")
   }
 
   func testCancelledPreparationPreservesCurrentAndPreviousBytesAndReclaimsEachFailedBatch()
@@ -935,6 +973,91 @@ final class TopShelfManagerTests: XCTestCase {
     await fulfillment(of: [ready], timeout: 3)
     XCTAssertEqual(
       try fixture.store.loadState()?.snapshot?.refreshConfiguration?.useImageCache, true)
+  }
+
+  func testLegacyBackendDisablesTopShelfAndSkipsRefresh() async throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let service = makeService(userID: 860)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v2.15.6")
+    let manager = TopShelfManager(
+      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      fetchSources: { [] },
+      fetchRecommendations: { _ in
+        XCTFail("v2 后端不应请求主屏推荐")
+        return []
+      },
+      fetchDetail: { $0 },
+      fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
+      },
+      notifyChange: {}
+    )
+
+    manager.start(refreshImmediately: false)
+    XCTAssertFalse(manager.isAvailableForCurrentBackend)
+    await manager.refreshNow()
+
+    XCTAssertEqual(manager.status, .unavailable)
+    XCTAssertNil(try fixture.store.loadState()?.snapshot)
+  }
+
+  func testBackendVersionSwitchUpdatesAvailabilityImmediately() async throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let service = makeService(userID: 861)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v2.15.6")
+    let manager = TopShelfManager(
+      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      fetchSources: { [] },
+      fetchRecommendations: { _ in
+        XCTFail("本次只验证可用性切换，不应请求主屏推荐")
+        return []
+      },
+      fetchDetail: { $0 },
+      fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
+      },
+      notifyChange: {}
+    )
+
+    manager.start(refreshImmediately: false)
+    XCTAssertFalse(manager.isAvailableForCurrentBackend)
+
+    // @Published 在 willSet 阶段发值，回调里 apiService.settings 还是旧值；
+    // 必须直接用新设置判断，否则 v2→v3 会提前返回，货架入口一直隐藏。
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    XCTAssertTrue(manager.isAvailableForCurrentBackend)
+
+    // 反向切换同样要立即生效，并清掉旧货架的可用状态。
+    service.settings = GlobalSettings(BACKEND_VERSION: "v2.15.6")
+    XCTAssertFalse(manager.isAvailableForCurrentBackend)
+    XCTAssertEqual(manager.status, .unavailable)
+  }
+
+  func testSessionSwitchIgnoresPreviousBackendSettings() async throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let service = makeService(userID: 863)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v2.15.6")
+    let manager = TopShelfManager(
+      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      fetchSources: { [] },
+      fetchRecommendations: { _ in [] },
+      fetchDetail: { $0 },
+      fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
+      },
+      notifyChange: {}
+    )
+
+    manager.start(refreshImmediately: false)
+    XCTAssertFalse(manager.isAvailableForCurrentBackend)
+
+    // 切服时 session 先发布、settings 随后才清空；旧会话的 v2 版本不能继续
+    // 把新会话的货架判成不可用，等新设置到达后再收紧。
+    let nextUser = token(userID: 863, token: "token-next")
+    service.replaceSessionForTesting(
+      baseURL: "https://manager-863-next.local", token: nextUser.access_token,
+      currentUser: nextUser)
+    XCTAssertTrue(manager.isAvailableForCurrentBackend)
   }
 
   private func makeService(userID: Int) -> APIService {

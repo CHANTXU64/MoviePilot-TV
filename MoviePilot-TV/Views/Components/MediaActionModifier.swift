@@ -12,17 +12,7 @@ struct MediaActionModifier: ViewModifier {
       }
       .overlay {
         if handler.isRecognizingTmdb {
-          Color.black.opacity(0.4).ignoresSafeArea()
-          VStack(spacing: 28) {
-            ProgressView()
-              .scaleEffect(1.5)
-            Text("正在识别媒体信息...")
-              .font(.headline)
-              .foregroundColor(.white)
-          }
-          .frame(width: 500, height: 230)
-          .background(.ultraThinMaterial)
-          .cornerRadius(36)
+          BlockingProgressOverlay(text: "正在识别媒体信息…")
         }
       }
   }
@@ -31,5 +21,14 @@ struct MediaActionModifier: ViewModifier {
 extension View {
   func mediaActionAlerts() -> some View {
     modifier(MediaActionModifier())
+  }
+
+  /// 默认详情入口的等待遮罩只挂在发起等待的导航栈上，不能由根视图全局显示。
+  func mediaDetailPreparingOverlay(isPreparing: Bool) -> some View {
+    overlay {
+      if isPreparing {
+        BlockingProgressOverlay(text: "正在识别媒体信息…")
+      }
+    }
   }
 }

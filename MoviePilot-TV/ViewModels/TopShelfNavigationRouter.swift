@@ -48,12 +48,16 @@ final class TopShelfNavigationRouter: ObservableObject {
   }
 
   @discardableResult
-  func handle(_ url: URL) -> Bool {
-    guard let payload = TopShelfDeepLink.payload(from: url),
+  func handle(_ url: URL, currentSessionID: String? = nil) -> Bool {
+    guard let payload = TopShelfDeepLink.payload(from: url) else { return false }
+    // 本地海报和详情缓存按会话号分区：同账号的旧卡片仍然可以打开，但不能把旧会话写下的
+    // 完整详情、背景图当成本会话的已准备内容——那样详情页会跳过请求，显示另一个批次的旧数据。
+    let reusesLocalCache = currentSessionID == payload.sessionID
+    guard
       let route = PendingTopShelfRoute(
         payload: payload,
-        localPosterURL: store?.previewImageURL(for: payload, at: Date()),
-        cachedContent: store?.cachedContent(for: payload, at: Date())
+        localPosterURL: reusesLocalCache ? store?.previewImageURL(for: payload, at: Date()) : nil,
+        cachedContent: reusesLocalCache ? store?.cachedContent(for: payload, at: Date()) : nil
       )
     else { return false }
     pendingRoute = route
@@ -104,21 +108,84 @@ nonisolated enum TopShelfNavigationDisposition: Equatable {
   case discard
 }
 
+/// 入口被丢弃的原因。判定集中在 `decision(for:)`，这个值同时决定调用方是否要重建货架，
+/// 不只是日志字段（`tabUnavailable`/`loggedOut` 不应去动货架）。
+nonisolated enum TopShelfNavigationRejection: String, Equatable, Sendable {
+  case loggedOut
+  case foreignAccount
+  case staleSession
+  case tabUnavailable
+  /// 账号没变，但会话身份变了（权限指纹），且无法干净续接时的兜底原因。
+  case sessionReplaced
+  /// 订阅/Fork 这类贵弹窗正在呈现：按深链入口的规则放弃，不打断用户工作，也不提示。
+  case costlyModal
+}
+
+nonisolated struct TopShelfNavigationDecision: Equatable {
+  let disposition: TopShelfNavigationDisposition
+  let rejection: TopShelfNavigationRejection?
+}
+
 nonisolated enum TopShelfNavigationPolicy {
   static func disposition(
     for route: PendingTopShelfRoute,
     isPreparingStartupSession: Bool,
     isLoggedIn: Bool,
     currentSessionID: String,
+    currentAccountKey: String? = nil,
     visibleTabs: [ContentViewModel.Tab]
   ) -> TopShelfNavigationDisposition {
-    guard isLoggedIn,
-      route.payload.sessionID == currentSessionID
-    else { return .discard }
-    guard visibleTabs.contains(route.targetTab) else {
-      return isPreparingStartupSession ? .wait : .discard
+    decision(
+      for: route,
+      isPreparingStartupSession: isPreparingStartupSession,
+      isLoggedIn: isLoggedIn,
+      currentSessionID: currentSessionID,
+      currentAccountKey: currentAccountKey,
+      visibleTabs: visibleTabs
+    ).disposition
+  }
+
+  /// 账号边界用稳定 profile key 派生的 `accountKey`，不是每个会话新生成的 `imageNamespace`：
+  /// 后者一变（改权限、重登、切服）就会让主屏上所有旧卡片都点不动，而卡片通常比会话活得久。
+  /// 旧卡片没有 `accountKey`，仍按会话号判断。
+  static func decision(
+    for route: PendingTopShelfRoute,
+    isPreparingStartupSession: Bool,
+    isLoggedIn: Bool,
+    currentSessionID: String,
+    currentAccountKey: String?,
+    visibleTabs: [ContentViewModel.Tab]
+  ) -> TopShelfNavigationDecision {
+    guard isLoggedIn else {
+      return TopShelfNavigationDecision(disposition: .discard, rejection: .loggedOut)
     }
-    if isPreparingStartupSession { return .preview }
-    return .open
+    guard
+      TopShelfAccountKey.matches(
+        card: route.payload.accountKey,
+        current: currentAccountKey,
+        sessionID: route.payload.sessionID,
+        currentSessionID: currentSessionID
+      )
+    else {
+      // 令牌有效但用户资料还没恢复：此刻没有账号可判定，不能把卡片当过期消费掉，
+      // 否则恢复出同一账号后详情也不会再打开。等启动校验给出账号后再决定。
+      if route.payload.accountKey != nil, currentAccountKey == nil, isPreparingStartupSession {
+        return TopShelfNavigationDecision(disposition: .wait, rejection: nil)
+      }
+      let rejection: TopShelfNavigationRejection =
+        route.payload.accountKey == nil || currentAccountKey == nil
+        ? .staleSession : .foreignAccount
+      return TopShelfNavigationDecision(disposition: .discard, rejection: rejection)
+    }
+    guard visibleTabs.contains(route.targetTab) else {
+      return TopShelfNavigationDecision(
+        disposition: isPreparingStartupSession ? .wait : .discard,
+        rejection: .tabUnavailable
+      )
+    }
+    return TopShelfNavigationDecision(
+      disposition: isPreparingStartupSession ? .preview : .open,
+      rejection: nil
+    )
   }
 }

@@ -162,6 +162,7 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
   let loadMoreThreshold: Int
   let loadsImages: Bool
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
+  @EnvironmentObject private var mediaActionHandler: MediaActionHandler
 
   /// 预加载防抖器：引用类型，内部状态变化不会触发 View 刷新
   @State private var preloadDebouncer = GridPreloadDebouncer()
@@ -267,11 +268,8 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
         header
 
         if isLoading {
-          HStack {
-            Spacer()
-            ProgressView()
-            Spacer()
-          }
+          // 整页加载的转圈由 ScrollView 外层的 pageLoadingOverlay 居中显示。
+          EmptyView()
         } else if items.isEmpty {
           HStack {
             Spacer()
@@ -362,16 +360,12 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
 
           // 加载更多指示器
           if isLoadingMore && retainedItemCount == items.count {
-            HStack {
-              Spacer()
-              ProgressView()
-                .padding()
-              Spacer()
-            }
+            ListLoadingFooter()
           }
         }
       }
     }
+    .pageLoadingOverlay(isLoading)
     .focusSection()
     .onScrollGeometryChange(
       for: CGFloat.self,
@@ -419,7 +413,15 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
       onShareTapped?(share)
     } else {
       preloadDebouncer.cancel(itemID: item.id, listIdentity: listIdentity)
-      navigationCoordinator.push(item)
+      let sourceToken = navigationCoordinator.sourceToken()
+      Task { @MainActor in
+        await mediaActionHandler.openMediaDetail(
+          item,
+          in: navigationCoordinator,
+          sourceToken: sourceToken,
+          loadingPosterURL: item.imageURLs.poster
+        )
+      }
     }
   }
 

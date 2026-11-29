@@ -6,6 +6,7 @@ struct ContentView: View {
   @Environment(\.scenePhase) private var scenePhase
   @EnvironmentObject private var topShelfNavigationRouter: TopShelfNavigationRouter
   @EnvironmentObject private var topShelfManager: TopShelfManager
+  @EnvironmentObject private var notificationManager: NotificationManager
 
   init(viewModel: @autoclosure @escaping () -> ContentViewModel = ContentViewModel()) {
     _viewModel = StateObject(wrappedValue: viewModel())
@@ -18,33 +19,18 @@ struct ContentView: View {
         MainContentView(viewModel: viewModel)
           .id(viewModel.sessionUIIdentity)
       } else if viewModel.isPreparingStartupSession {
-        ProgressView("正在准备会话...")
+        ProgressView("正在准备会话…")
       } else {
         LoginView()
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(Color(white: 0.1).ignoresSafeArea())
-    .disabled(viewModel.isOpeningTopShelf)
-    .accessibilityHidden(viewModel.isOpeningTopShelf)
+    .background(AppBackground())
     .environment(\.topShelfPresentation, TopShelfOpeningContext(
       routeID: viewModel.topShelfRoute?.id,
       blocksInteraction: viewModel.isOpeningTopShelf,
       didPresent: { viewModel.finishTopShelfOpening(id: $0) }
     ))
-    .overlay {
-      if viewModel.isOpeningTopShelf {
-        ZStack {
-          Color(white: 0.1).ignoresSafeArea()
-          VStack(spacing: 32) {
-            ProgressView("正在打开详情…")
-            Button("取消", action: cancelTopShelfOpening)
-          }
-        }
-        .accessibilityIdentifier("top-shelf-opening")
-        .onExitCommand(perform: cancelTopShelfOpening)
-      }
-    }
     .task {
       updateTopShelfPriority()
       topShelfManager.start()
@@ -55,28 +41,48 @@ struct ContentView: View {
       DetailBackdropReturnPolicy.waitsForRemovedPageBackdrop = enabled
     }
     .onOpenURL { url in
-      if topShelfNavigationRouter.handle(url), let route = topShelfNavigationRouter.pendingRoute {
-        viewModel.prepareTopShelfRoute(route)
-      }
-    }
-    .onChange(of: topShelfNavigationRouter.pendingRoute?.id, initial: true) { _, _ in
-      if let route = topShelfNavigationRouter.pendingRoute { viewModel.prepareTopShelfRoute(route) }
+      // 深链常在 App 尚未激活时到达；立即交接，让 TabView 首次挂载即停在目标 Tab，避免弹回媒体库。
+      viewModel.handleTopShelfURL(url, router: topShelfNavigationRouter)
       updateTopShelfPriority()
     }
-    .onChange(of: viewModel.isPreparingStartupSession) { _, _ in
+    .onChange(of: viewModel.staleTopShelfSignal) { _, signal in
+      // 只有"卡片过期/跨账号"才重建货架：权限不足（tabUnavailable）重建也没用，
+      // 反复作废一版有效货架反而会让首页卡片空掉。
+      guard let signal, case .stale(let reason) = signal.opening,
+        reason == .staleSession || reason == .foreignAccount
+      else { return }
+      // 主屏设为不显示或当前账号无权显示时只撤下旧卡片，不说"正在更新"。
+      if topShelfManager.reloadShelfAfterStaleLink() {
+        notificationManager.show(message: "主屏推荐已过期，正在更新", type: .warning)
+      }
+    }
+    .onChange(of: viewModel.isPreparingStartupSession) { _, newValue in
+      if !newValue {
+        // 启动准备期间只能 preview/wait；准备结束后补一次交接，避免先露出首页。
+        viewModel.advanceTopShelfHandoff()
+      }
       updateTopShelfPriority()
     }
     .onChange(of: viewModel.isOpeningTopShelf) { _, _ in updateTopShelfPriority() }
-    .onChange(of: scenePhase) { _, _ in updateTopShelfPriority() }
+    .onChange(of: scenePhase, initial: true) { _, phase in
+      viewModel.scenePhaseDidChange(phase)
+      updateTopShelfPriority()
+    }
     .background(PresentationReadyAction(
       isEnabled: scenePhase == .active && (
-        topShelfNavigationRouter.pendingRoute != nil
-          || viewModel.pendingBackendVersionWarning != nil
+        viewModel.needsTopShelfResume || viewModel.pendingBackendVersionWarning != nil
       ),
       cancelsEditing: true,
+      // 轮询可能早于 SwiftUI 重算 `isEnabled`，所以取消编辑也要看当前登记：
+      // 订阅/Fork 弹窗开着时键盘属于用户，不能被逐帧收掉。
+      canCancelEditing: { !CostlyModalPresentation.isPresenting },
+      // 贵弹窗一经登记就放弃挂起的入口：这一步在"等转场结束"之前，取消不用等弹窗关闭。
+      preflight: { !viewModel.abandonTopShelfHandoffForCostlyModal() },
       action: {
-        if topShelfNavigationRouter.pendingRoute != nil {
-          reconcileTopShelfRoute()
+        if viewModel.needsTopShelfResume {
+          // 弹窗关闭/转场结束：把挂起的入口交给同一个推进口。
+          viewModel.advanceTopShelfHandoff()
+          updateTopShelfPriority()
         } else {
           viewModel.presentPendingBackendVersionWarning()
         }
@@ -116,32 +122,7 @@ struct ContentView: View {
   private func updateTopShelfPriority() {
     topShelfManager.setSynchronizationDeferred(
       scenePhase != .active || viewModel.isPreparingStartupSession || viewModel.isOpeningTopShelf
-        || topShelfNavigationRouter.pendingRoute != nil
     )
-  }
-
-  private func cancelTopShelfOpening() {
-    if let route = topShelfNavigationRouter.pendingRoute {
-      topShelfNavigationRouter.consume(id: route.id)
-    }
-    viewModel.cancelTopShelfOpening()
-    updateTopShelfPriority()
-  }
-
-  private func reconcileTopShelfRoute() {
-    // 后台的 Tab 容器仍会恢复上次选择；等前台激活后再交接外部导航。
-    guard scenePhase == .active else { return }
-    guard let route = topShelfNavigationRouter.pendingRoute else { return }
-    var transaction = Transaction()
-    transaction.disablesAnimations = true
-    let disposition = withTransaction(transaction) { viewModel.acceptTopShelfRoute(route) }
-    switch disposition {
-    case .wait:
-      break
-    case .preview, .open, .discard:
-      topShelfNavigationRouter.consume(id: route.id)
-      updateTopShelfPriority()
-    }
   }
 }
 
@@ -159,6 +140,12 @@ struct MainContentView: View {
     TabView(selection: $viewModel.selectedTab) {
       Tab("媒体库", systemImage: AppSymbol.tabHome, value: ContentViewModel.Tab.home) {
         if allowsRequests { HomeView(isSelected: selectedTab == .home) }
+      }
+
+      if viewModel.visibleTabs.contains(.subscriptions) {
+        Tab("订阅", systemImage: AppSymbol.tabSubscriptions, value: ContentViewModel.Tab.subscriptions) {
+          if allowsRequests { SubscriptionsView(isSelected: selectedTab == .subscriptions) }
+        }
       }
 
       if viewModel.visibleTabs.contains(.recommend) {
@@ -202,9 +189,7 @@ struct MainContentView: View {
       }
     }
     .onChange(of: selectedTab) { _, tab in
-      if let route = initialTopShelfRoute, tab != route.targetTab {
-        viewModel.endTopShelfPresentation()
-      }
+      viewModel.topShelfTabSelectionDidChange(to: tab)
       checkTask?.cancel()
       checkTask = Task {
         try? await Task.sleep(for: .seconds(5))

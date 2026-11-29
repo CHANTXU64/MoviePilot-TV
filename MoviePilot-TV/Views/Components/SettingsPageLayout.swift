@@ -50,7 +50,7 @@ struct SettingsRowLabel: View {
 
       HStack(spacing: 8) {
         if showsProgress {
-          ProgressView()
+          LoadingIcon(systemImage: AppSymbol.loading, isLoading: true)
         }
 
         if let value {

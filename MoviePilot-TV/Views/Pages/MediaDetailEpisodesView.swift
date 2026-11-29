@@ -9,6 +9,8 @@ struct MediaDetailEpisodesView: View {
   let subscriptionSeasons: SubscribeSeasonViewModel?
   /// 按集播放和试看；没有应用内播放时为 nil，按下单集只看简介。
   let playback: EpisodePlaybackSource?
+  /// TMDB 跳转指定的默认顺序季号。
+  var initialSeason: Int? = nil
   /// 默认显示的季和停在哪一集（看过的剧停在接着看的那一集），见 `MediaDetailViewModel.episodeRowHint`。
   var rowHint: EpisodeRowHint? = nil
   /// 详情页「继续播放」指向服务器上还没有的下一集时，请本行打开那一集的面板。
@@ -44,6 +46,7 @@ struct MediaDetailEpisodesView: View {
       catalog: catalog, allowsRequests: allowsRequests, playback: playback,
       trial: APIService.shared.sessionScope.episodeTrial,
       layout: .shelf(showsHeader: showsHeader, onExpand: onExpand),
+      initialSeason: groupID == nil ? initialSeason : nil,
       rowHint: rowHint,
       panelRequest: panelRequest,
       defaultSeasons: defaultSeasons,
@@ -151,7 +154,6 @@ private struct EpisodeBrowser: View {
   @ObservedObject private var apiService = APIService.shared
   @EnvironmentObject private var notificationManager: NotificationManager
   @Environment(\.playbackFocusHandoff) private var playbackFocusHandoff
-  @Environment(\.playbackEndedGeneration) private var playbackEndedGeneration
   let media: MediaInfo
   let tmdbID: Int
   let groupID: String?
@@ -185,10 +187,8 @@ private struct EpisodeBrowser: View {
   @FocusState private var focusedSeason: Int?
   /// 这一行的实例身份。同一部剧的货架行和展开的剧集页是两个实例，焦点只能交回起播的那一个。
   @State private var focusOwnerID = UUID()
-  /// 正在等待焦点写回的那一集。播放器收起有转场，同一次更新里写回会被丢掉，交给 `PresentationReadyAction` 轮询。
-  @State private var pendingFocusRestore: MoviePilotEpisode.ID?
-  /// 每次开始恢复自增，用来让上一轮的 3 秒超时失效。
-  @State private var focusRestoreGeneration = 0
+  /// 播放结束后等着补写焦点的那一集（见 `playbackFocusReturn`）。
+  @State private var focusRestore = PlaybackFocusRestore<EpisodeRowFocus>()
   /// 打开着单集面板的那一集。面板由本行弹出，内容随本行的播放状态和试看进度实时变化。
   @State private var panelEpisode: MoviePilotEpisode?
   /// 面板关掉后要做的事：全屏播放器不能叠在面板上起播，先关面板再播。
@@ -355,7 +355,7 @@ private struct EpisodeBrowser: View {
 
   private enum RowContent {
     case episodes([MoviePilotEpisode])
-    case status(EpisodeShelfStatusCard.Status, retry: (() -> Void)?)
+    case status(ShelfStatusCard.Status, retry: (() -> Void)?)
   }
 
   private var rowContent: RowContent {
@@ -366,7 +366,7 @@ private struct EpisodeBrowser: View {
       case .loaded:
         return .status(.empty("暂无分季信息"), retry: retrySeasonList)
       case .loading, nil:
-        return .status(.loading("正在加载分季信息"), retry: nil)
+        return .status(.loading("正在加载分季信息…"), retry: nil)
       }
     }
     let retry = { group.episodeRetries[seasonNumber, default: 0] += 1 }
@@ -379,7 +379,7 @@ private struct EpisodeBrowser: View {
     case .failed:
       return .status(.failed("剧集加载失败"), retry: retry)
     case .loading, nil:
-      return .status(.loading("正在加载剧集"), retry: nil)
+      return .status(.loading("正在加载剧集…"), retry: nil)
     }
   }
 
@@ -507,56 +507,15 @@ private struct EpisodeBrowser: View {
       guard hint != appliedHint, focus == nil, focusedSeason == nil, group.selectedSeason == nil else { return }
       appliedHint = hint
     }
-    // 盖播放器之前把焦点交回这一集：模态关闭时系统还原的是盖上去那一刻的焦点项。
-    .onChange(of: playbackFocusHandoff.request) { _, _ in
-      guard case .episode(let owner, let series, let id)? = playbackFocusHandoff.target,
-        owner == focusOwnerID, series == tmdbID
-      else { return }
-      focus = .episode(id)
-    }
-    // 焦点真的落回这一集了，通知呈现层可以盖播放器。
-    .onChange(of: focus) { _, newValue in
-      guard case .episode(let owner, let series, let id)? = playbackFocusHandoff.target,
-        owner == focusOwnerID, series == tmdbID, newValue == .episode(id)
-      else { return }
-      playbackFocusHandoff.acknowledged = playbackFocusHandoff.request
-    }
-    // 播放结束：盖上过播放器时由系统还原，播放器没出来就结束（准备期取消）时没有可还原的对象，
-    // 这里主动写回。两者都等模态和转场结束后再写。
-    .onChange(of: playbackEndedGeneration) { _, _ in
-      guard case .episode(let owner, let series, let id)? = playbackFocusHandoff.target,
-        owner == focusOwnerID, series == tmdbID
-      else { return }
-      playbackFocusHandoff.target = nil
-      beginFocusRestore(id)
-    }
-    .background(PresentationReadyAction(
-      isEnabled: pendingFocusRestore != nil && allowsRequests,
-      requiresNavigationTop: true,
-      contentFocusMatches: pendingFocusRestore.map { focus == .episode($0) } ?? false,
-      onContentFocus: {
-        pendingFocusRestore = nil
-        focusRestoreGeneration += 1
-      },
-      action: {
-        // 值没变时 SwiftUI 不会重新请求焦点：先把绑定清空，下一帧再写回。
-        guard let id = pendingFocusRestore else { return }
-        focus = focus == .episode(id) ? nil : .episode(id)
+    // 起播的那一集：盖播放器前交回焦点，准备期取消时补写回来。
+    .playbackFocusReturn(
+      $focusRestore, focused: focus, focus: $focus, isEnabled: allowsRequests,
+      match: { target in
+        guard case .episode(let owner, let series, let id) = target, owner == focusOwnerID, series == tmdbID
+        else { return nil }
+        return .episode(id)
       }
-    ))
-  }
-
-  /// 焦点没被系统还原回来时把焦点补写回这一集。真正的写回由 `PresentationReadyAction` 轮询完成：
-  /// 播放器收起有转场，同一次更新里写回会被丢掉。3 秒内没落回这一集就放弃。
-  private func beginFocusRestore(_ id: MoviePilotEpisode.ID) {
-    focusRestoreGeneration += 1
-    let generation = focusRestoreGeneration
-    pendingFocusRestore = id
-    Task { @MainActor in
-      try? await Task.sleep(for: .seconds(3))
-      guard focusRestoreGeneration == generation else { return }
-      pendingFocusRestore = nil
-    }
+    )
   }
 
   // MARK: 行头
@@ -754,7 +713,7 @@ private struct EpisodeBrowser: View {
   }
 
   private func statusRow(
-    _ status: EpisodeShelfStatusCard.Status, retry: (() -> Void)?, stillSize: CGSize
+    _ status: ShelfStatusCard.Status, retry: (() -> Void)?, stillSize: CGSize
   ) -> some View {
     EpisodeShelfStatusRow(
       status: status,
@@ -926,13 +885,12 @@ private struct EpisodeBrowser: View {
     else { return }
     // 播放器盖上之后退出时，焦点要回到这一集。
     let coordinator = apiService.sessionScope.playbackCoordinator
-    // 已有别的播放在准备或播放：这次会被协调器拒绝，先别登记目标，免得把焦点目标错改成这一集。
-    guard !coordinator.isBusy else { return }
-    playbackFocusHandoff.target = .episode(ownerID: focusOwnerID, seriesID: tmdbID, id: episode.id)
-    coordinator.play(
-      .episode(QueuedEpisode(context: context, episode: episode, seasonEpisodes: list), accepting: acceptance))
-    // 这次没被接受（没权限、后端太旧、设置关闭）：别把目标留给下一次播放。
-    if !coordinator.isBusy { playbackFocusHandoff.target = nil }
+    playbackFocusHandoff.play(
+      returningTo: .episode(ownerID: focusOwnerID, seriesID: tmdbID, id: episode.id), on: coordinator
+    ) {
+      coordinator.play(
+        .episode(QueuedEpisode(context: context, episode: episode, seasonEpisodes: list), accepting: acceptance))
+    }
   }
 
   /// 发起试看（面板和长按菜单都从这里发起，面板已经关了）。结果显示在卡片上；卡片上看不出结果时（比如这一季已有订阅）
@@ -1102,6 +1060,17 @@ enum MediaDetailEpisodeSeasons {
   static func tmdbID(for media: MediaInfo) -> Int? {
     guard media.type == "电视剧", media.identity?.source == "themoviedb" else { return nil }
     return MediaIdentifier.validNumericIdentifier(media.tmdb_id)
+  }
+
+  /// 打开详情时剧集行先选哪一季。所有入口（卡片、Top Shelf 深链、跳转目标）和焦点预载共用这条规则：
+  /// 路由媒体是同一部 TMDB 剧集时，先用映射或识别给出的选季提示；没有提示就用它自带的季号，
+  /// TMDB 主身份的季号本身就是 TMDB 季。完整详情通常不带季号，所以要从路由媒体取。
+  /// 其他主来源的季号是来源季，不能直接当 TMDB 季，只有映射确认后写进提示的才用。
+  static func navigationSeason(for detail: MediaInfo, routeMedia: MediaInfo) -> Int? {
+    guard let routeID = tmdbID(for: routeMedia), routeID == tmdbID(for: detail),
+      let season = routeMedia.tmdbSeasonHint ?? routeMedia.season, season >= 0
+    else { return nil }
+    return season
   }
 
   static func needsLookup(_ seasons: [TmdbSeason], media: MediaInfo) -> Bool {
@@ -1452,7 +1421,7 @@ struct EpisodeCardText: View, Animatable {
 /// 行里还没有单集可显示时：剧照大小、可聚焦的状态卡，能重试时按钮在它右侧。
 /// 加载中、失败、为空是同一张卡，状态变化时焦点留在原地。下面按卡片文字预留同样高度，内容到了行高不跳。
 private struct EpisodeShelfStatusRow: View {
-  let status: EpisodeShelfStatusCard.Status
+  let status: ShelfStatusCard.Status
   var statusFocus: FocusState<EpisodeRowFocus?>.Binding
   let stillSize: CGSize
   let onRetry: (() -> Void)?
@@ -1460,8 +1429,9 @@ private struct EpisodeShelfStatusRow: View {
   var body: some View {
     VStack(alignment: .leading, spacing: EpisodeCardLayout.textGap) {
       HStack(spacing: EpisodeCardLayout.spacing) {
-        EpisodeShelfStatusCard(
-          status: status, stillSize: stillSize, isFocused: statusFocus.wrappedValue == .status
+        ShelfStatusCard(
+          status: status, size: stillSize,
+          focusStyle: .focusable(isFocused: statusFocus.wrappedValue == .status)
         )
           .focused(statusFocus, equals: .status)
         if let onRetry {
@@ -1473,50 +1443,6 @@ private struct EpisodeShelfStatusRow: View {
         .hidden()
         .accessibilityHidden(true)
     }
-  }
-}
-
-struct EpisodeShelfStatusCard: View {
-  enum Status: Equatable {
-    case loading(String)
-    case failed(String)
-    case empty(String)
-
-    var text: String {
-      switch self {
-      case .loading(let text), .failed(let text), .empty(let text): return text
-      }
-    }
-  }
-
-  let status: Status
-  var stillSize = EpisodeCardLayout.stillSize
-  let isFocused: Bool
-
-  var body: some View {
-    VStack(spacing: 14) {
-      switch status {
-      case .loading:
-        ProgressView()
-      case .failed:
-        Image(systemName: AppSymbol.warning)
-          .font(.title3)
-          .foregroundStyle(.secondary)
-      case .empty:
-        Image(systemName: AppSymbol.noResults)
-          .font(.title3)
-          .foregroundStyle(.secondary)
-      }
-      Text(status.text)
-        .font(.caption)
-        .foregroundStyle(.secondary)
-    }
-    .frame(width: stillSize.width, height: stillSize.height)
-    .textCardFocusAppearance(isFocused: isFocused)
-    .focusable()
-    .accessibilityElement(children: .ignore)
-    .accessibilityLabel(status.text)
-    .accessibilityAddTraits(.isStaticText)
   }
 }
 

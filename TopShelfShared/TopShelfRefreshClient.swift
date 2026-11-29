@@ -4,6 +4,8 @@ import TVServices
 
 nonisolated struct TopShelfRefreshConfiguration: Codable, Equatable, Sendable {
   let sessionID: String
+  /// 扩展自己刷新时写进卡片深链的账号标识，必须和主 App 用同一份 profile key 派生。
+  var accountKey: String? = nil
   let baseURL: String
   let useImageCache: Bool
   let bangumiProxyEnabled: Bool
@@ -90,9 +92,12 @@ nonisolated private struct TopShelfMediaRecord: Decodable {
       anilistId: anilist_id)
   }
 
-  func payload(sessionID: String, entryOrigin: TopShelfEntryOrigin) -> TopShelfRoutePayload {
+  func payload(
+    sessionID: String, entryOrigin: TopShelfEntryOrigin, accountKey: String?
+  ) -> TopShelfRoutePayload {
     TopShelfRoutePayload(
-      sessionID: sessionID, entryOrigin: entryOrigin, source: media_source ?? source,
+      sessionID: sessionID, entryOrigin: entryOrigin, accountKey: accountKey,
+      source: media_source ?? source,
       mediaID: media_id, mediaIDPrefix: mediaid_prefix, tmdbID: tmdb_id, doubanID: douban_id,
       bangumiID: bangumi_id, anilistID: anilist_id, imdbID: imdb_id, tvdbID: tvdb_id,
       title: title, type: type, year: year, season: season, posterPath: poster_path,
@@ -168,7 +173,9 @@ nonisolated struct TopShelfRefreshClient: Sendable {
         guard let title = media.title?.trimmingCharacters(in: .whitespacesAndNewlines),
           !title.isEmpty,
           let identifier = media.payload(
-            sessionID: configuration.sessionID, entryOrigin: selection.entryOrigin).cardIdentifier
+            sessionID: configuration.sessionID, entryOrigin: selection.entryOrigin,
+            accountKey: configuration.accountKey
+          ).cardIdentifier
         else { continue }
         guard seen.insert(identifier).inserted else { continue }
         var prepared: [String: Any]
@@ -225,7 +232,8 @@ nonisolated struct TopShelfRefreshClient: Sendable {
             identifier: identifier, title: title, imageRelativePath: imagePath,
             displayURL: try TopShelfDeepLink.url(
               for: media.payload(
-                sessionID: configuration.sessionID, entryOrigin: selection.entryOrigin)),
+                sessionID: configuration.sessionID, entryOrigin: selection.entryOrigin,
+                accountKey: configuration.accountKey)),
             detailRelativePath: detailPath, backgroundRelativePath: imagePath,
             backgroundIsPoster: chosen.isPoster))
       } catch is CancellationError { throw CancellationError() } catch {

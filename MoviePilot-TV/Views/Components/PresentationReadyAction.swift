@@ -5,6 +5,12 @@ struct PresentationReadyAction: UIViewControllerRepresentable {
   let isEnabled: Bool
   var requiresNavigationTop = false
   var cancelsEditing = false
+  /// 取消编辑前的动态门禁：返回 false 时保留键盘（订阅/Fork 弹窗登记期间键盘属于用户）。
+  /// 逐帧轮询可能早于 SwiftUI 重算 `isEnabled`，所以门禁必须在真正 `endEditing` 之前生效。
+  var canCancelEditing: (() -> Bool)? = nil
+  /// 呈现就绪前的预检：在 `endEditing` 与模态/转场判定之前执行，用来处理"必须立即放弃"
+  /// 的逻辑（例如贵弹窗已经开始呈现）。返回 false 表示本帧不再继续。
+  var preflight: (() -> Bool)? = nil
   var contentFocusMatches = false
   var onContentFocus: (() -> Void)? = nil
   let action: () -> Void
@@ -18,6 +24,8 @@ struct PresentationReadyAction: UIViewControllerRepresentable {
   ) {
     controller.requiresNavigationTop = requiresNavigationTop
     controller.cancelsEditing = cancelsEditing
+    controller.canCancelEditing = canCancelEditing
+    controller.preflight = preflight
     controller.contentFocusMatches = contentFocusMatches
     controller.onContentFocus = onContentFocus
     controller.action = action
@@ -28,11 +36,15 @@ struct PresentationReadyAction: UIViewControllerRepresentable {
     controller.setEnabled(false)
     controller.action = nil
     controller.onContentFocus = nil
+    controller.preflight = nil
+    controller.canCancelEditing = nil
   }
 
   final class Controller: UIViewController {
     var requiresNavigationTop = false
     var cancelsEditing = false
+    var canCancelEditing: (() -> Bool)?
+    var preflight: (() -> Bool)?
     var contentFocusMatches = false
     var action: (() -> Void)?
     var onContentFocus: (() -> Void)?
@@ -69,12 +81,19 @@ struct PresentationReadyAction: UIViewControllerRepresentable {
       }
     }
 
-    fileprivate func checkPresentation() {
+    func checkPresentation() {
+      // 预检先于窗口守卫、endEditing 和模态/转场判定：取消交接不需要等弹窗关闭，
+      // 也不该被"窗口暂时不是 key"挡住。
+      if let preflight, !preflight() { return }
       if let window = viewIfLoaded?.window { presentationWindow = window }
       guard let window = presentationWindow, !window.isHidden, window.isKeyWindow
       else { return }
       // 原生键盘可能暂时覆盖根 controller；先结束输入，才等待根页再次出现。
-      if cancelsEditing { window.endEditing(true) }
+      if PresentationReadyAction.shouldCancelEditing(
+        cancelsEditing: cancelsEditing, canCancelEditing: canCancelEditing)
+      {
+        window.endEditing(true)
+      }
       guard hasAppeared, let view = viewIfLoaded, !view.bounds.isEmpty,
         view.window === window
       else { return }
@@ -124,6 +143,70 @@ struct PresentationReadyAction: UIViewControllerRepresentable {
 
 private struct TopShelfPresentationKey: EnvironmentKey {
   static let defaultValue = TopShelfOpeningContext()
+}
+
+/// 订阅编辑、复用订阅这类"关闭即取消用户正在进行工作"的贵弹窗呈现登记。
+/// 这类弹窗开着时收到的 Top Shelf 入口直接放弃，不强制关闭弹窗，避免打断订阅或 Fork。
+/// 用弱引用绑定弹窗实例生命周期：令牌由弹窗视图 @State 持有，视图因会话失效/权限变化/
+/// 树拆除被销毁时令牌释放、弱引用置空，即使 isPresented 注销回调未触发也不会残留登记
+/// 卡死 Top Shelf；读取时清理已释放令牌。不依赖窗口扫描，后台未激活时也准确。
+@MainActor
+enum CostlyModalPresentation {
+  private final class WeakOwner {
+    weak var value: AnyObject?
+    init(_ value: AnyObject) { self.value = value }
+    nonisolated deinit {}
+  }
+  private static var owners: [WeakOwner] = []
+  static var isPresenting: Bool {
+    owners.removeAll { $0.value == nil }
+    return !owners.isEmpty
+  }
+  static func register(_ owner: AnyObject) {
+    owners.removeAll { $0.value == nil || $0.value === owner }
+    owners.append(WeakOwner(owner))
+  }
+  static func unregister(_ owner: AnyObject) {
+    owners.removeAll { $0.value == nil || $0.value === owner }
+  }
+  /// 仅供测试隔离清理。
+  static func reset() { owners.removeAll() }
+}
+
+/// 每个贵弹窗视图持有的身份令牌；视图销毁即释放，登记随之失效。
+/// 析构必须 nonisolated：默认主线程隔离的析构在 tvOS 18.4–26.2 运行时上于主线程同步释放时会崩溃。
+final class CostlyModalToken {
+  nonisolated deinit {}
+}
+
+extension PresentationReadyAction {
+  /// 取消编辑前的统一判定。门禁必须在调用点生效：轮询已在跑时，弹窗登记的变化不会触发
+  /// SwiftUI 重算 `isEnabled`，只有这里能挡住逐帧 `endEditing`。
+  static func shouldCancelEditing(
+    cancelsEditing: Bool, canCancelEditing: (() -> Bool)?
+  ) -> Bool {
+    guard cancelsEditing else { return false }
+    return canCancelEditing?() ?? true
+  }
+
+  /// 同步查询可见窗口是否有模态正在呈现（含关闭转场中）。递归扫描控制器树，嵌套弹窗也能命中。
+  /// 用可见窗口（!isHidden）而非 key window：后台窗口非 key 但仍可见，安全弹窗也能命中；
+  /// 隐藏的测试窗口被排除，避免误延迟冷启动交接。贵弹窗另由 CostlyModalPresentation 标记兜底。
+  @MainActor static var isModalPresenting: Bool {
+    for scene in UIApplication.shared.connectedScenes {
+      guard let windowScene = scene as? UIWindowScene else { continue }
+      for window in windowScene.windows where !window.isHidden {
+        if hasPresentedModal(window.rootViewController) { return true }
+      }
+    }
+    return false
+  }
+
+  @MainActor private static func hasPresentedModal(_ controller: UIViewController?) -> Bool {
+    guard let controller else { return false }
+    if controller.presentedViewController != nil { return true }
+    return controller.children.contains { hasPresentedModal($0) }
+  }
 }
 
 struct TopShelfOpeningContext {

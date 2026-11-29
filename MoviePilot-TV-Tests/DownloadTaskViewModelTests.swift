@@ -530,6 +530,199 @@ final class DownloadTaskViewModelTests: XCTestCase {
     )
   }
 
+  func testFirstLoadShowsLoadingThenPersistentFailureUntilTheFirstTaskListArrives() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DownloadTaskURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DownloadTaskURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DownloadTaskServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await DownloadTaskURLProtocol.stub.reset()
+    await DownloadTaskURLProtocol.stub.setClientsJSON(clientsPayload(["qbittorrent"]))
+    await DownloadTaskURLProtocol.stub.setDownloadsJSON("[]", forClient: "qbittorrent", statusCode: 500)
+
+    service.baseURLForTesting = "http://download-tests.local"
+    configureManageUser(service)
+
+    let viewModel = DownloadTaskViewModel(apiService: service)
+    XCTAssertEqual(viewModel.pendingLoadState, .loading, "还没请求时不能先显示「暂无下载任务」")
+
+    await viewModel.initialLoad()
+    XCTAssertEqual(viewModel.pendingLoadState, .failed, "第一次结果前请求失败：显示失败文字，轮询继续重试")
+    await DownloadTaskURLProtocol.stub.setDownloadsJSON("[]", forClient: "qbittorrent", statusCode: 500)
+    await viewModel.loadDownloads()
+    XCTAssertEqual(viewModel.pendingLoadState, .failed, "重试仍失败时失败文字一直保留，不会退回转圈")
+
+    await DownloadTaskURLProtocol.stub.setDownloadsJSON("[]", forClient: "qbittorrent")
+    await viewModel.loadDownloads()
+    XCTAssertNil(viewModel.pendingLoadState)
+    XCTAssertTrue(viewModel.downloads.isEmpty, "真拿到空列表后才显示「暂无下载任务」")
+  }
+
+  func testFirstLoadFailureBelongsToTheDownloaderThatFailed() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DownloadTaskURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DownloadTaskURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DownloadTaskServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await DownloadTaskURLProtocol.stub.reset()
+    await DownloadTaskURLProtocol.stub.setClientsJSON(clientsPayload(["a", "b"]))
+    await DownloadTaskURLProtocol.stub.setDownloadsJSON("[]", forClient: "a", statusCode: 500)
+
+    service.baseURLForTesting = "http://download-tests.local"
+    configureManageUser(service)
+
+    let viewModel = DownloadTaskViewModel(apiService: service)
+    await viewModel.initialLoad()
+    XCTAssertEqual(viewModel.selectedClient, "a")
+    XCTAssertEqual(viewModel.pendingLoadState, .failed)
+
+    viewModel.selectedClient = "b"
+    XCTAssertEqual(viewModel.pendingLoadState, .loading, "切到别的下载器后不沿用上一个下载器的失败文字")
+  }
+
+  func testStaleFailureFromPreviousDownloaderDoesNotShowWhileNewDownloaderLoads() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DownloadTaskURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DownloadTaskURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DownloadTaskServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await DownloadTaskURLProtocol.stub.reset()
+    let aGate = DownloadTaskAsyncGate()
+    let bGate = DownloadTaskAsyncGate()
+    await DownloadTaskURLProtocol.stub.setClientsJSON(clientsPayload(["a", "b"]))
+    await DownloadTaskURLProtocol.stub.setDownloadsJSON("[]", forClient: "a", statusCode: 500, waitFor: aGate)
+    await DownloadTaskURLProtocol.stub.setDownloadsJSON("[]", forClient: "b", waitFor: bGate)
+
+    service.baseURLForTesting = "http://download-tests.local"
+    configureManageUser(service)
+
+    let viewModel = DownloadTaskViewModel(apiService: service)
+    let aTask = Task { @MainActor in await viewModel.initialLoad() }
+    defer { aTask.cancel() }
+    try await withTimeout("a request to start") {
+      await DownloadTaskURLProtocol.stub.waitForRequest(clientName: "a")
+    }
+
+    viewModel.selectedClient = "b"
+    let bTask = Task { @MainActor in await viewModel.loadDownloads() }
+    defer { bTask.cancel() }
+    try await withTimeout("b request to start") {
+      await DownloadTaskURLProtocol.stub.waitForRequest(clientName: "b")
+    }
+
+    await aGate.open()
+    try await withTimeout("stale a load to finish") { await aTask.value }
+    XCTAssertEqual(viewModel.pendingLoadState, .loading, "旧下载器晚到的失败不能显示到正在加载的新下载器上")
+
+    await bGate.open()
+    try await withTimeout("b load to finish") { await bTask.value }
+    XCTAssertNil(viewModel.pendingLoadState)
+  }
+
+  func testSwitchingAfterASuccessfulLoadShowsPendingStateUntilTheNewDownloaderLoads() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DownloadTaskURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DownloadTaskURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DownloadTaskServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await DownloadTaskURLProtocol.stub.reset()
+    await DownloadTaskURLProtocol.stub.setClientsJSON(clientsPayload(["a", "b"]))
+    await DownloadTaskURLProtocol.stub.setDownloadsJSON(
+      downloadPayload(hash: "a-hash", title: "A Task", username: "user", progress: 10),
+      forClient: "a"
+    )
+    await DownloadTaskURLProtocol.stub.setDownloadsJSON("[]", forClient: "b", statusCode: 500)
+
+    service.baseURLForTesting = "http://download-tests.local"
+    configureManageUser(service)
+
+    let viewModel = DownloadTaskViewModel(apiService: service)
+    await viewModel.initialLoad()
+    XCTAssertNil(viewModel.pendingLoadState)
+    XCTAssertEqual(viewModel.downloads.map(\.hash), ["a-hash"])
+
+    viewModel.selectedClient = "b"
+    XCTAssertEqual(
+      viewModel.pendingLoadState, .loading,
+      "b 还没拿到结果：转圈，不能显示「暂无下载任务」或 a 的任务")
+
+    await viewModel.loadDownloads()
+    XCTAssertEqual(viewModel.pendingLoadState, .failed, "b 读取失败时显示失败文字")
+
+    viewModel.selectedClient = "a"
+    XCTAssertNil(viewModel.pendingLoadState, "切回已有结果的 a，照常显示 a 的列表")
+  }
+
+  func testStaleFailureFromPreviousDownloaderDoesNotCountTowardFailureNotice() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DownloadTaskURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DownloadTaskURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DownloadTaskServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await DownloadTaskURLProtocol.stub.reset()
+    let aGate = DownloadTaskAsyncGate()
+    await DownloadTaskURLProtocol.stub.setClientsJSON(clientsPayload(["a", "b"]))
+    await DownloadTaskURLProtocol.stub.setDownloadsJSON("[]", forClient: "a", statusCode: 500, waitFor: aGate)
+    await DownloadTaskURLProtocol.stub.setDownloadsJSON("[]", forClient: "b", statusCode: 500)
+
+    service.baseURLForTesting = "http://download-tests.local"
+    configureManageUser(service)
+
+    let viewModel = DownloadTaskViewModel(apiService: service)
+    let aTask = Task { @MainActor in await viewModel.initialLoad() }
+    defer { aTask.cancel() }
+    try await withTimeout("a request to start") {
+      await DownloadTaskURLProtocol.stub.waitForRequest(clientName: "a")
+    }
+
+    // b 连续失败 5 次：还差 1 次才弹提示。
+    viewModel.selectedClient = "b"
+    for _ in 0..<5 {
+      await viewModel.loadDownloads()
+    }
+    XCTAssertNil(viewModel.errorMessage)
+
+    await aGate.open()
+    try await withTimeout("stale a load to finish") { await aTask.value }
+    XCTAssertNil(viewModel.errorMessage, "旧下载器晚到的失败不能计入当前下载器的连续失败次数")
+    XCTAssertEqual(viewModel.pendingLoadState, .failed)
+  }
+
+  func testFirstLoadStateIsNilWithoutDownloadersOrWhenDownloaderListFails() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DownloadTaskURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DownloadTaskURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DownloadTaskServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    service.baseURLForTesting = "http://download-tests.local"
+    configureManageUser(service)
+
+    await DownloadTaskURLProtocol.stub.reset()
+    await DownloadTaskURLProtocol.stub.setClientsJSON("[]")
+    let noDownloaders = DownloadTaskViewModel(apiService: service)
+    await noDownloaders.initialLoad()
+    XCTAssertNil(noDownloaders.pendingLoadState, "没有下载器时不会再请求任务列表，不能一直转圈")
+
+    await DownloadTaskURLProtocol.stub.reset()
+    await DownloadTaskURLProtocol.stub.setClientsJSON("[]", statusCode: 500)
+    let clientsFailed = DownloadTaskViewModel(apiService: service)
+    await clientsFailed.initialLoad()
+    XCTAssertTrue(clientsFailed.clientsLoadFailed)
+    XCTAssertNil(clientsFailed.pendingLoadState, "下载器列表失败沿用原有的失败文字")
+  }
+
   func testPollingFailuresNotifyOncePerSixConsecutiveFailuresAndResetOnSuccess() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(DownloadTaskURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(DownloadTaskURLProtocol.self) }
@@ -964,11 +1157,223 @@ final class DownloadTaskViewModelTests: XCTestCase {
     """
   }
 
+  func testForbiddenDownloadListShowsPermissionStateAndRetriesOnReentry() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DownloadTaskURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DownloadTaskURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DownloadTaskServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    let previousSettings = service.settings
+    defer { service.settings = previousSettings }
+
+    await DownloadTaskURLProtocol.stub.reset()
+    await DownloadTaskURLProtocol.stub.setClientsJSON(clientsPayload(["qbittorrent"]))
+    await DownloadTaskURLProtocol.stub.setDownloadsJSON(
+      #"{"detail":"用户权限不足"}"#,
+      forClient: "qbittorrent",
+      statusCode: 403
+    )
+
+    service.baseURLForTesting = "http://download-tests.local"
+    service.tokenForTesting = "download-task-tests"
+    configureManageUser(service, userId: 0)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.11")
+
+    let viewModel = DownloadTaskViewModel(apiService: service)
+    await viewModel.initialLoad()
+
+    XCTAssertTrue(viewModel.downloadsPermissionDenied)
+    XCTAssertTrue(viewModel.downloads.isEmpty)
+    XCTAssertNil(viewModel.pendingLoadState)
+    XCTAssertNil(viewModel.errorMessage)
+    XCTAssertEqual(viewModel.clients.map(\.name), ["qbittorrent"])
+
+    let requestCountAfterForbidden = await DownloadTaskURLProtocol.stub.requestCount(
+      clientName: "qbittorrent")
+    XCTAssertEqual(requestCountAfterForbidden, 1)
+
+    await viewModel.loadDownloads()
+    let requestCountAfterPolling = await DownloadTaskURLProtocol.stub.requestCount(
+      clientName: "qbittorrent")
+    XCTAssertEqual(requestCountAfterPolling, 1, "权限拒绝后轮询不应继续请求 /download/")
+
+    viewModel.setPresentationActive(false)
+    viewModel.setPresentationActive(true)
+    XCTAssertFalse(viewModel.downloadsPermissionDenied)
+
+    await DownloadTaskURLProtocol.stub.setDownloadsJSON("[]", forClient: "qbittorrent")
+    await viewModel.loadDownloads()
+
+    XCTAssertFalse(viewModel.downloadsPermissionDenied)
+    XCTAssertEqual(viewModel.loadedClient, "qbittorrent")
+    let requestCountAfterReentry = await DownloadTaskURLProtocol.stub.requestCount(
+      clientName: "qbittorrent")
+    XCTAssertEqual(requestCountAfterReentry, 2)
+  }
+
+  func testForbiddenDownloadListFromProxyWithValidSessionKeepsRetryBehavior() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DownloadTaskURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DownloadTaskURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DownloadTaskServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    let previousSettings = service.settings
+    defer { service.settings = previousSettings }
+
+    await DownloadTaskURLProtocol.stub.reset()
+    await DownloadTaskURLProtocol.stub.setClientsJSON(clientsPayload(["qbittorrent"]))
+    await DownloadTaskURLProtocol.stub.setDownloadsJSON(
+      #"{"detail":"blocked by proxy"}"#,
+      forClient: "qbittorrent",
+      statusCode: 403
+    )
+
+    service.baseURLForTesting = "http://download-tests.local"
+    service.tokenForTesting = "download-task-tests"
+    configureManageUser(service, userId: 0)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.11")
+
+    let viewModel = DownloadTaskViewModel(apiService: service)
+    await viewModel.initialLoad()
+
+    XCTAssertFalse(
+      viewModel.downloadsPermissionDenied,
+      "token 有效但 403 不是 MoviePilot 权限文案时不能进入无下载管理权限状态"
+    )
+    XCTAssertEqual(viewModel.downloadsLoadFailedClient, "qbittorrent")
+    XCTAssertEqual(viewModel.pendingLoadState, .failed)
+
+    let requestCountAfterForbidden = await DownloadTaskURLProtocol.stub.requestCount(
+      clientName: "qbittorrent")
+    XCTAssertEqual(requestCountAfterForbidden, 1)
+
+    await viewModel.loadDownloads()
+    let requestCountAfterRetry = await DownloadTaskURLProtocol.stub.requestCount(
+      clientName: "qbittorrent")
+    XCTAssertEqual(requestCountAfterRetry, 2, "反代 403 仍按普通失败重试")
+    XCTAssertFalse(viewModel.downloadsPermissionDenied)
+  }
+
+  func testAmbiguousAuthenticationProbeForbiddenKeepsRetryBehavior() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DownloadTaskURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DownloadTaskURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DownloadTaskServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    let previousSettings = service.settings
+    defer { service.settings = previousSettings }
+
+    await DownloadTaskURLProtocol.stub.reset()
+    await DownloadTaskURLProtocol.stub.setClientsJSON(clientsPayload(["qbittorrent"]))
+    await DownloadTaskURLProtocol.stub.setDownloadsJSON(
+      "[]",
+      forClient: "qbittorrent",
+      statusCode: 403
+    )
+    await DownloadTaskURLProtocol.stub.setCurrentUserResponse(
+      statusCode: 403,
+      json: #"{"detail":"无法识别的认证响应"}"#
+    )
+
+    service.baseURLForTesting = "http://download-tests.local"
+    service.tokenForTesting = "download-task-tests"
+    configureManageUser(service, userId: 0)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.11")
+
+    let viewModel = DownloadTaskViewModel(apiService: service)
+    await viewModel.initialLoad()
+
+    XCTAssertFalse(
+      viewModel.downloadsPermissionDenied,
+      "认证状态无法确认时不能进入无下载管理权限状态"
+    )
+    XCTAssertEqual(viewModel.downloadsLoadFailedClient, "qbittorrent")
+    XCTAssertEqual(viewModel.pendingLoadState, .failed)
+
+    let requestCountAfterForbidden = await DownloadTaskURLProtocol.stub.requestCount(
+      clientName: "qbittorrent")
+    XCTAssertEqual(requestCountAfterForbidden, 1)
+
+    await viewModel.loadDownloads()
+    let requestCountAfterRetry = await DownloadTaskURLProtocol.stub.requestCount(
+      clientName: "qbittorrent")
+    XCTAssertEqual(requestCountAfterRetry, 2, "无法确认认证状态时 403 仍按原有失败路径重试")
+    XCTAssertFalse(viewModel.downloadsPermissionDenied)
+  }
+
+  func testForbiddenDownloadListOnOlderBackendKeepsRetryBehavior() async throws {
+    try await assertForbiddenDownloadFallsBackToRetry(backendVersion: "v3.2.10")
+  }
+
+  func testForbiddenDownloadListWithoutBackendVersionKeepsRetryBehavior() async throws {
+    try await assertForbiddenDownloadFallsBackToRetry(backendVersion: nil)
+  }
+
+  func testDownloadPermissionStateRequiresBackendVersion() {
+    XCTAssertFalse(DownloadTaskViewModel.supportsDownloadPermissionState(backendVersion: nil))
+    XCTAssertFalse(DownloadTaskViewModel.supportsDownloadPermissionState(backendVersion: "v3.2.10"))
+    XCTAssertFalse(DownloadTaskViewModel.supportsDownloadPermissionState(backendVersion: "v3.2.10-1"))
+    XCTAssertFalse(DownloadTaskViewModel.supportsDownloadPermissionState(backendVersion: "garbage"))
+    XCTAssertTrue(DownloadTaskViewModel.supportsDownloadPermissionState(backendVersion: "v3.2.11"))
+    XCTAssertTrue(DownloadTaskViewModel.supportsDownloadPermissionState(backendVersion: "v3.2.11-1"))
+    XCTAssertTrue(DownloadTaskViewModel.supportsDownloadPermissionState(backendVersion: "v3.3.0"))
+  }
+
+  private func assertForbiddenDownloadFallsBackToRetry(backendVersion: String?) async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DownloadTaskURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DownloadTaskURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DownloadTaskServiceSnapshot.capture(service: service)
+    let previousSettings = service.settings
+    defer {
+      snapshot.restore(to: service)
+      service.settings = previousSettings
+    }
+
+    await DownloadTaskURLProtocol.stub.reset()
+    await DownloadTaskURLProtocol.stub.setClientsJSON(clientsPayload(["qbittorrent"]))
+    await DownloadTaskURLProtocol.stub.setDownloadsJSON(
+      "[]",
+      forClient: "qbittorrent",
+      statusCode: 403
+    )
+
+    service.baseURLForTesting = "http://download-tests.local"
+    service.tokenForTesting = "download-task-tests"
+    configureManageUser(service, userId: 0)
+    service.settings = backendVersion.map { GlobalSettings(BACKEND_VERSION: $0) }
+
+    let viewModel = DownloadTaskViewModel(apiService: service)
+    await viewModel.initialLoad()
+
+    XCTAssertFalse(viewModel.downloadsPermissionDenied)
+    XCTAssertEqual(viewModel.downloadsLoadFailedClient, "qbittorrent")
+    XCTAssertEqual(viewModel.pendingLoadState, .failed)
+
+    let requestCountAfterForbidden = await DownloadTaskURLProtocol.stub.requestCount(
+      clientName: "qbittorrent")
+    XCTAssertEqual(requestCountAfterForbidden, 1)
+
+    await viewModel.loadDownloads()
+    let requestCountAfterRetry = await DownloadTaskURLProtocol.stub.requestCount(
+      clientName: "qbittorrent")
+    XCTAssertEqual(requestCountAfterRetry, 2, "门禁不通过时 403 仍按原有失败路径重试")
+    XCTAssertFalse(viewModel.downloadsPermissionDenied)
+  }
+
   private func decodeDownloads(_ json: String) throws -> [DownloadingInfo] {
     try JSONDecoder().decode([DownloadingInfo].self, from: Data(json.utf8))
   }
 
-  private func configureManageUser(_ service: APIService, superUser: Bool = false) {
+  private func configureManageUser(
+    _ service: APIService,
+    superUser: Bool = false,
+    userId: Int? = nil
+  ) {
     service.currentUserForTesting = Token(
       access_token: "download-task-tests",
       token_type: "bearer",
@@ -979,6 +1384,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
         UserPermissionKey.subscribe.rawValue: false,
         UserPermissionKey.manage.rawValue: true,
       ],
+      user_id: userId,
       user_name: "download-manager",
       avatar: nil
     )
@@ -1083,12 +1489,36 @@ private actor DownloadTaskURLProtocolStub {
   private var clientsResponses: [DownloadTaskHTTPStubResponse] = []
   private var requestedClients: [String] = []
   private var requestedClientsLoads = 0
+  private var currentUserResponse = DownloadTaskHTTPStubResponse(
+    statusCode: 200,
+    data: Data(
+      #"{"id":0,"name":"download-manager","is_superuser":false,"permissions":{"discovery":false,"search":false,"subscribe":false,"manage":true,"features":{"manage.downloading":false}}}"#
+        .utf8
+    ),
+    gate: nil
+  )
 
   func reset() {
     responsesByClient.removeAll()
     clientsResponses.removeAll()
     requestedClients.removeAll()
     requestedClientsLoads = 0
+    currentUserResponse = DownloadTaskHTTPStubResponse(
+      statusCode: 200,
+      data: Data(
+        #"{"id":0,"name":"download-manager","is_superuser":false,"permissions":{"discovery":false,"search":false,"subscribe":false,"manage":true,"features":{"manage.downloading":false}}}"#
+          .utf8
+      ),
+      gate: nil
+    )
+  }
+
+  func setCurrentUserResponse(statusCode: Int = 200, json: String) {
+    currentUserResponse = DownloadTaskHTTPStubResponse(
+      statusCode: statusCode,
+      data: Data(json.utf8),
+      gate: nil
+    )
   }
 
   func setClientsJSON(_ json: String, statusCode: Int = 200) {
@@ -1146,6 +1576,13 @@ private actor DownloadTaskURLProtocolStub {
       let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
     else {
       throw URLError(.badURL)
+    }
+
+    // `/download/` 返回 403 时 APIService 会先探测 `/user/current`。默认返回
+    // 一个关闭 manage.downloading 的 manage 用户，让 403 成为已确认的业务拒绝；
+    // 需要模拟“认证状态无法确认”的用例可覆盖这个响应。
+    if components.path == "/api/v1/user/current" {
+      return currentUserResponse
     }
 
     if components.path == "/api/v1/download/clients" {

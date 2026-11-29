@@ -34,12 +34,12 @@
 
 ### 通知中心与通知历史
 
-- 来源：MoviePilot Web / Backend `v2.13.6 -> v2.13.14` 强化通知中心、通知历史和未读提示。
-- 当前判断：TV 端已有本地错误通知机制，未实现完整通知中心。
+- 来源：MoviePilot Web / Backend `v2.13.6 -> v2.13.14` 强化通知中心、通知历史和未读提示；`v3.2.11` 的 `POST /message/web` 从仅超级用户改为绑定真实登录用户，`GET /message/web` 在 v3.2.10 已只依赖 token；`v3.2.12` 新增 `GET /message/history`（旧 `GET /message/web` 保留为同行为兼容入口）。
+- 当前判断：TV 端已有本地错误通知机制，未实现完整通知中心；TV 尚未调用 `/message/*`，不构成当前兼容必修。
 - 可评估方向：
-  - 是否需要一个只读通知列表，展示后台任务、订阅、下载结果。
-  - 是否需要未读角标或系统页入口。
-  - 是否避免把后台管理消息流直接搬到 TV 首屏。
+  - 是否需要一个只读通知列表，展示后台任务、订阅、下载结果；`/message/history` 同时返回接收消息和发送通知，展示时要区分系统通知与用户消息。
+  - 是否需要未读角标或系统页入口；该接口本身不提供未读字段，未读状态必须另找后端字段，不能从列表内容推断。
+  - 若接入，按 `>= v3.2.12` 门禁；低于该版本没有 `/message/history`，旧 `GET /message/web` 虽可 token 读取，但不提供 history 的接收+发送合并语义，不能当成同义替代路径。避免把后台管理消息流直接搬到 TV 首屏。
 
 ### 下载任务高级字段与控制
 
@@ -74,12 +74,13 @@
 
 ### 资源搜索诊断面板
 
-- 来源：MoviePilot Backend `v3.2.4` 的搜索诊断：`app/schemas/search.py` 新增 `SearchDiagnostics` 等模型，SSE `done` 事件携带可选 `diagnostics`（各来源 outcome/`raw_count`、被过滤规则拒绝的原因、规则组是否适用、警告），`/search/last/context` 返回可选 `diagnostics` 并把上次搜索上下文改为按登录用户保存/读取。配套 Web `v3.2.4` 已实现诊断面板：`c1341f5d feat(resource): 显示搜索原因和规则未适用提示`（#901），随后 `4963ab48` 调整了诊断条的视觉权重。
+- 来源：MoviePilot Backend `v3.2.4` 的搜索诊断：`app/schemas/search.py` 新增 `SearchDiagnostics` 等模型，SSE `done` 事件携带可选 `diagnostics`（各来源 outcome/`raw_count`、被过滤规则拒绝的原因、规则组是否适用、警告），`/search/last/context` 返回可选 `diagnostics` 并把上次搜索上下文改为按登录用户保存/读取。配套 Web `v3.2.4` 已实现诊断面板：`c1341f5d feat(resource): 显示搜索原因和规则未适用提示`（#901），随后 `4963ab48` 调整了诊断条的视觉权重。`v3.2.6` 的 `bbc779523 fix(filter): migrate legacy rule IDs and diagnose invalid groups` 又给 `SearchDiagnosticWarning` 增加可选 `rule_ids`（规则配置错误涉及的完整 ID，默认空列表、空值不序列化），并把现有解析器无法解析的旧自定义规则 ID 迁移为稳定新 ID。Web `v3.2.7` 的 `390bfd33 fix(search): hide inapplicable rule notices`（#942）进一步隐藏不适用的规则提示；未来 TV 做诊断面板时，不适用的规则组不应显示为可操作规则，也不要渲染规则级跳转。
 - 当前判断：不属于兼容必修。TV 的 `MoviePilot-TV/Models/Models.swift` 中 `SearchStreamEvent` 未声明 `diagnostics`，SSE 解码时安全忽略新增字段，`/search/last/context` 也没有调用。TV 资源搜索的空状态（`PagedResourceResultsView` 的「未找到相关资源」）只能通过 `ResourceSearchSession.emptyDescription` 区分「本次尚未找到资源」「已收到的资源均被 TV 本地过滤规则排除」「没有符合当前筛选条件的资源」三种客户端原因，无法解释站点级别或后端过滤规则级别的「为什么没有」。
 - 可评估方向：
   - 在资源搜索结果页的空状态里展示后端诊断摘要：各来源是否返回、原始条数，被后端过滤规则拒绝的数量与原因分布，未适用的规则组，以及警告；有结果时是否展示按实际高频问题再定，避免占用大屏首屏空间。
   - 这是 `v3.2.4` 起才成立的新行为，必须按后端版本做 `>= v3.2.4` 门禁：低于该版本、版本读不出或无法解析时不展示诊断区，沿用现有 `emptyDescription` 文案；已解析且 `>= v3.2.4`（含热修复和未登记的更新版本）才展示。
   - 诊断是纯展示信息，不得改变资源列表的过滤、排序、「没有更多」判定和重试逻辑；`done` 事件缺失 `diagnostics` 时按「暂无诊断信息」降级，不能当成搜索失败或触发错误提示。
+  - 规则级提示可用 `rule_ids` 指到具体的自定义过滤规则：该字段 `v3.2.6` 起才有，展示规则 ID 或「去规则组查看」这类跳转提示时按 `>= v3.2.6` 门禁，低于该版本或字段缺失时只显示 `rule_group` 与原因文本，不能把空数组当成「规则不存在」。
   - 若同时评估「继续上次搜索」：`/search/last/context` 现在按登录用户隔离，TV 必须同时处理登录身份切换后的上下文隔离，不能跨账号复用同一份上次搜索结果。
 
 ### 订阅执行状态与最近搜索状态
@@ -93,12 +94,31 @@
 
 ### 订阅日历与特殊季显示
 
-- 来源：Web 在订阅日历、特殊季标签、订阅进度展示上有持续优化。
-- 当前判断：目前不是 TV 端兼容阻断；订阅核心契约仍由 `docs/subscription-compatibility-checklist.md` 维护。
+- 来源：Web 在订阅日历、特殊季标签、订阅进度展示上有持续优化；`v3.2.12` 给 `CalendarSubscription` 增加可选 `start_episode`，并把 `completed_episode` 的派生计算改为把起始集之前的集数视为无需下载，不再重复计入缺集（同时影响订阅列表和 `/subscribe/calendar` 的响应值）。
+- 当前判断：目前不是 TV 端兼容阻断；订阅核心契约仍由 `docs/subscription-compatibility-checklist.md` 维护。TV 没有日历视图，订阅卡片上的 `completed_episode` 是原值透传，v3.2.12 只是让该值更准确。
 - 可评估方向：
-  - 是否增加 TV 端订阅日历视图。
-  - 是否改进第 0 季、特别篇、特殊季标签显示。
-  - 是否在订阅卡片上展示更细的入库/缺失进度说明。
+  - 是否增加 TV 端订阅日历视图。若跟进，必须用 `start_episode` 过滤起始集之前的日期和集号，并按 `>= v3.2.12` 门禁；低于该版本没有该字段，不能自行从 `total_episode`/`lack_episode` 反推。
+  - 是否改进第 0 季、特别篇、特殊季标签显示。特殊季仍按现有订阅身份和快照展示，不能因 `completed_episode` 的计算变化改写取消、写回或搜索逻辑。
+  - 是否在订阅卡片上展示更细的入库/缺失进度说明；展示前要区分 `total_episode`、`lack_episode` 和 `completed_episode` 的口径，避免把后端派生值反写回订阅。
+
+### 媒体服务器流式播放与搜索
+
+- 来源：MoviePilot Backend `v3.2.7` 新增 `POST /mediaserver/stream-ticket`、`GET /mediaserver/search`、`GET /mediaserver/stream-info`、`POST /mediaserver/stream-info/music`、`GET /mediaserver/stream`、`/stream-subtitle`、`/stream-lyrics` 与 `/mediaserver/episodes*`；`v3.2.8` 的原生流改为优先代理媒体服务器上游，并新增 `GET /mediaserver/episode-metadata`（Web 媒体库搜索的选集弹层使用）；`v3.2.10` 又新增 `GET /mediaserver/browse`、`/filters`、`/detail`、`/seasons`、`/season-episodes` 和 `POST /mediaserver/progress`，并扩展 `/mediaserver/search` 的媒体类型、服务器和媒体库过滤；`v3.2.13` 给 `stream-info` 增加无凭据 STRM 直链 `strm_url` 和媒体源 `direct_url`；`v3.2.14` 新增 `/mediaserver/account-bindings`，`stream-info` 增加播放路由、播放会话和进度同步字段，`/stream` 接受 HEAD，`/progress` 增加会话事件。
+- 当前判断：仍不跟进。TV 播放器直连 Emby/Jellyfin/Plex，不经过后端的原生流代理，`/mediaserver/stream*` 对其没有收益；`v3.2.14` 的账号绑定和实时会话同步同样服务于 MP 代理播放，TV 没有对应需求。`episode-metadata` 与 TV 已有的 TMDB 季集、媒体服务器集标识重叠，不构成兼容缺口。`v3.2.10` 之后 Web 已有完整的媒体服务器浏览/筛选/详情入口，但 TV 的媒体库以 TMDB/订阅身份和现有「最近添加/继续观看」为主，再接一套媒体服务器导航会与现有内容身份、焦点和播放器路径并行，当前没有必须补的用户场景。TV 现有 `/mediaserver/exists`、`/mediaserver/notexists`、`/mediaserver/latest`、`/mediaserver/playing` 和 `/mediaserver/play` 路径未受影响。
+- 可评估方向：
+  - 等上游接口和 Web 调用稳定后，再评估是否用 `/mediaserver/search`/`browse` 替代现有媒体库选择、用 `/stream-info`/`/stream` 接入原生播放器，以及 `/mediaserver/episodes*` 是否能替代 TV 当前的季集标识计算。`episode-metadata` 只有在未来出现「媒体库搜索直接选集」的大屏入口时再评估，不单独立项。
+  - `v3.2.10` 的 `browse`/`filters`/`detail`/`seasons`/`season-episodes`/`progress` 属于该版本起的新行为，若未来接入必须按 `>= v3.2.10` 门禁；`strm_url`/`direct_url` 属于 `v3.2.13` 起的新行为，必须单独按 `>= v3.2.13` 门禁；`playback_routes`/`play_session_id`/`progress_sync_mode` 和 `/mediaserver/account-bindings` 属于 `v3.2.14` 起的新行为，若未来接入必须单独按 `>= v3.2.14` 门禁；现有 `stream*` 仍按 `>= v3.2.7`，`episode-metadata` 仍按 `>= v3.2.8`。低版本、版本读不出或无法解析时保留现有路径，不能把新增字段当必填。
+  - STRM 直链只作为现有播放器起播/直连优化的候选，不改变 TV 直连 Emby/Jellyfin/Plex 的主路径；浏览/详情入口若要跟进，先评估它是否会与订阅媒体库、TMDB 详情页形成重复入口，再决定是否只做只读浏览。
+
+### 弹幕播放
+
+- 来源：MoviePilot Backend `v3.2.14` 新增 `/danmaku/status`、`/danmaku/match`、`/danmaku/search`、`/danmaku/bangumi/{anime_id}`、`/danmaku/comments/{episode_id}`、手动绑定和缓存清理接口；`stream-info` 同时增加 `danmaku_enabled`。这些接口主要面向原生客户端，配套 Web v3.2.14 没有弹幕播放页。
+- 用户可见场景：播放动漫时在画面上叠加弹幕评论，提供开关；匹配失败、未配置弹幕源或后端低于 v3.2.14 时保持普通播放。
+- 当前判断：TV 播放器没有弹幕层，不属于兼容必修；大屏播放动漫时有明确使用场景，列为功能候选。
+- 可评估方向：
+  - 先做只读播放：`/danmaku/match` 按 TMDB/季/集匹配，`/danmaku/comments/{episode_id}` 拉取评论；必须按 `>= v3.2.14` 门禁，低于该版本或版本读不出时不请求，播放器照常工作。
+  - 弹幕渲染要评估 AetherEngine/AVPlayer 叠加层、字幕遮挡、暂停/拖动、大量弹幕性能和遥控器关闭入口。
+  - `/danmaku/config` 管理端、手动绑定纠偏和缓存清理属于 Web/后台配置，不搬进 TV。
 
 ## 暂不作为 TV 功能待办
 

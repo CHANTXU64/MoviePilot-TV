@@ -342,7 +342,7 @@ struct SystemView: View {
 
   private var rootPage: some View {
     VStack(spacing: 38) {
-      if canConfigureRecommendations {
+      if canConfigureRecommendations && topShelfManager.isAvailableForCurrentBackend {
         topShelfSettings
       }
 
@@ -429,6 +429,27 @@ struct SystemView: View {
       }
 
       section("详情页") {
+        if apiService.supportsTMDBRecognitionReporting {
+          Toggle(
+            "默认打开 TMDB 详情",
+            isOn: Binding(
+              get: { viewModel.defaultOpenTMDBDetail },
+              set: { viewModel.defaultOpenTMDBDetail = $0 }
+            )
+          )
+          .font(.body.bold())
+          .focused($focusedItem, equals: .defaultOpenTMDBDetail)
+        } else {
+          HStack {
+            Text("默认打开 TMDB 详情")
+              .font(.body.bold())
+            Spacer()
+            Text("需要 MoviePilot \(APIService.mediaMappingMatchMinimumVersion)")
+              .font(.body.bold())
+              .foregroundStyle(.secondary)
+          }
+        }
+
         Toggle(
           "预加载 TMDB 详情",
           isOn: Binding(
@@ -488,7 +509,7 @@ struct SystemView: View {
             .focused($focusedItem, equals: .softFilter)
 
             if viewModel.isLoadingRules {
-              row("规则状态", value: "正在加载")
+              row("规则状态", value: "正在加载…")
                 .foregroundStyle(.secondary)
             } else if viewModel.rulesLoadFailed {
               Button {
@@ -565,7 +586,7 @@ struct SystemView: View {
         } label: {
           row(
             "刷新登录凭据",
-            value: viewModel.isRefreshing ? "刷新中" : nil,
+            value: viewModel.isRefreshing ? "正在刷新…" : nil,
             showsProgress: viewModel.isRefreshing
           )
         }
@@ -993,7 +1014,7 @@ struct SystemView: View {
       .focused($focusedItem, equals: allFocus)
 
       if viewModel.isLoadingSites {
-        row("站点状态", value: "正在加载")
+        row("站点状态", value: "正在加载…")
           .foregroundStyle(.secondary)
       } else if let siteLoadError = viewModel.siteLoadError {
         Button {
@@ -1129,7 +1150,7 @@ struct SystemView: View {
   }
 
   private var versionRequirementValue: String {
-    if viewModel.isCheckingBackendVersion { return "正在检查" }
+    if viewModel.isCheckingBackendVersion { return "正在检查…" }
     if viewModel.backendVersionCheckFailed { return "检查失败，按下重试" }
     return "需要 MoviePilot \(InAppPlaybackAvailability.minimumBackendVersion)"
   }
@@ -1415,6 +1436,8 @@ struct SystemView: View {
         return memoryOptimizationDescription
       case .preloadTMDBDetails:
         return "进入豆瓣、Bangumi 或 AniList 详情页并识别到对应 TMDB 条目后，提前加载其详情，以缩短后续跳转等待时间。（只影响 TV 端）"
+      case .defaultOpenTMDBDetail:
+        return "打开豆瓣、Bangumi 或 AniList 条目时，先识别对应 TMDB 条目并打开 TMDB 详情页；10 秒内没有结果或识别失败时打开原来源详情页。长按卡片可选择原来源详情页。（只影响 TV 端）"
       case .mediaSourceSelection:
         return "设置聚合搜索默认使用的媒体来源；未选择时沿用 MoviePilot 后端搜索设置。（只影响 TV 端）"
       case .siteSelection:
@@ -1658,6 +1681,7 @@ enum SystemSettingsFocus: Hashable {
   case homeMediaTapPlaysInApp
   case playbackSettings
   case inAppPlayback
+  case defaultOpenTMDBDetail
   case preloadTMDBDetails
   case waitBackgroundImage
   case hardFilter
