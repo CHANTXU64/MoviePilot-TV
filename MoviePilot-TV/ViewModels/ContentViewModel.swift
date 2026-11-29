@@ -275,7 +275,7 @@ class ContentViewModel: ObservableObject {
     }
     guard isOpeningTopShelf, topShelfRoute != nil else { return }
     // 回前台时补一次：换栈或启动校验挂起的入口这时可能已经可以入栈了。
-    if needsTopShelfResume { resumePendingTopShelfOpening() }
+    if needsTopShelfResume { advanceTopShelfHandoff() }
     startTopShelfOpeningWatchdog()
   }
 
@@ -292,17 +292,26 @@ class ContentViewModel: ObservableObject {
       router.handle(url, currentSessionID: apiService.session.imageNamespace),
       let route = router.pendingRoute
     else { return .unrecognized }
+    // 入口交给 ViewModel 之后它就是唯一一份意图：立刻消费路由事件。
+    // 否则启动完成/弹窗就绪回调会各自再入栈一次，把已经建好的详情生命周期重建掉。
+    router.consume(id: route.id)
     if CostlyModalPresentation.isPresenting {
       Logger.warning("[TopShelf] 贵弹窗呈现中，放弃本次外部入口")
-      router.consume(id: route.id)
       return .interrupted
     }
-    prepareTopShelfRoute(route)
-    reconcileTopShelfRoute(router: router)
     let decision = topShelfDecision(for: route)
     if case .discard = decision.disposition {
-      return .stale(decision.rejection ?? .staleSession)
+      let rejection = decision.rejection ?? .staleSession
+      Logger.warning(
+        "[TopShelf] 丢弃外部入口：\(rejection.rawValue)，卡片会话 \(route.payload.sessionID)，"
+          + "当前会话 \(apiService.session.imageNamespace)，"
+          + "卡片账号 \(route.payload.accountKey ?? "legacy")，"
+          + "当前账号 \(TopShelfAccountKey.make(from: apiService.profileKey) ?? "unknown")")
+      reportStaleTopShelf(rejection)
+      return .stale(rejection)
     }
+    prepareTopShelfRoute(route)
+    advanceTopShelfHandoff()
     return .accepted
   }
 
@@ -327,20 +336,21 @@ class ContentViewModel: ObservableObject {
     }
   }
 
-  /// 先准备目标栈，再发布 Tab 选择；目标 View 首次挂载时路径已经包含详情。
+  /// 按当前会话与呈现状态决定这个入口的去向。入栈只发生在这里：
+  /// `.wait` 保留意图不入栈，`.discard` 清状态并上报，`.open/.preview` 才真正压栈。
   func acceptTopShelfRoute(_ route: PendingTopShelfRoute) -> TopShelfNavigationDisposition {
     // 弹窗延迟的入口可能在换会话之后才走到这里，入栈前再按当前会话校验一次本地缓存。
     let route = routeForCurrentSession(route)
     let decision = topShelfDecision(for: route)
     let disposition = decision.disposition
-    if disposition == .open || disposition == .preview {
+    switch disposition {
+    case .open, .preview:
       prepareTopShelfRoute(route)
-      navigation(for: route.targetTab).openExternal(
-        route.navigationEntry, startsMediaLoad: !isPreparingStartupSession)
-      selectedTab = route.targetTab
-      // .wait 期间看门狗可能已过期；真正入栈后重新计时，兜底首次建栈不触发 appear 的情况。
-      startTopShelfOpeningWatchdog()
-    } else if disposition == .discard {
+      pushTopShelfEntry(route)
+    case .wait:
+      // 目标 Tab 暂时不可见（启动校验中）：保留意图，等条件成熟后由推进口再入栈。
+      prepareTopShelfRoute(route)
+    case .discard:
       Logger.warning(
         "[TopShelf] 丢弃外部入口：\(decision.rejection?.rawValue ?? "unknown")，"
           + "卡片会话 \(route.payload.sessionID)，当前会话 \(apiService.session.imageNamespace)，"
@@ -350,6 +360,21 @@ class ContentViewModel: ObservableObject {
       reportStaleTopShelf(decision.rejection ?? .staleSession)
     }
     return disposition
+  }
+
+  /// 唯一的入栈动作：替换目标栈路径、发布 Tab 选择、重新计时看门狗。
+  /// 幂等：任何入口重复推进都不能重建已经建好的详情生命周期（`openExternal` 会释放旧栈再 prepare）。
+  private func pushTopShelfEntry(_ route: PendingTopShelfRoute) {
+    guard navigation(for: route.targetTab).topEntryID != route.id else { return }
+    var transaction = Transaction()
+    transaction.disablesAnimations = true
+    withTransaction(transaction) {
+      navigation(for: route.targetTab).openExternal(
+        route.navigationEntry, startsMediaLoad: !isPreparingStartupSession)
+      selectedTab = route.targetTab
+    }
+    // .wait 期间看门狗可能已过期；真正入栈后重新计时，兜底首次建栈不触发 appear 的情况。
+    startTopShelfOpeningWatchdog()
   }
 
   func navigation(for tab: Tab) -> ImageNavigationCoordinator {
@@ -419,43 +444,35 @@ class ContentViewModel: ObservableObject {
   /// 旧会话写下的本地海报与详情缓存不随入口带进新会话。
   private func rehandOffTopShelfRoute(_ route: PendingTopShelfRoute) {
     guard isOpeningTopShelf, topShelfRoute?.id == route.id else { return }
-    // 弹窗或转场里不适合塞详情页：这次入口直接放弃，避免交接状态一直挂着。
-    guard !PresentationReadyAction.isModalPresenting else {
-      dropTopShelfOpening(.sessionReplaced)
-      return
-    }
     guard let rebuilt = PendingTopShelfRoute(id: route.id, payload: route.payload) else {
       dropTopShelfOpening(.staleSession)
       return
     }
     Logger.warning("[TopShelf] 会话身份变化，在新栈里重新交接外部入口")
     topShelfRoute = rebuilt
-    resumePendingTopShelfOpening()
+    advanceTopShelfHandoff()
   }
 
-  /// 已接受、但还没入栈：启动校验未完成（`.wait`）或安全弹窗正在呈现时先挂起，
-  /// 条件成熟后再放回当前栈。`ContentView` 的呈现就绪回调也会驱动这里。
+  /// 已接受、但还没入栈：启动校验未完成（`.wait`）或安全弹窗正在呈现时先挂起。
+  /// 只要它成立，`ContentView` 的呈现就绪回调就会继续驱动推进口。
   var needsTopShelfResume: Bool {
     guard isOpeningTopShelf, let route = topShelfRoute else { return false }
     return navigation(for: route.targetTab).topEntryID != route.id
   }
 
-  func resumePendingTopShelfOpening() {
-    guard needsTopShelfResume, let route = topShelfRoute else { return }
-    guard !PresentationReadyAction.isModalPresenting else { return }
-    let decision = topShelfDecision(for: route)
-    switch decision.disposition {
-    case .discard:
-      dropTopShelfOpening(decision.rejection ?? .staleSession)
-    case .wait:
+  /// 交接的唯一推进口：深链到达、启动完成、会话换栈、弹窗关闭都走这里。
+  /// 由它统一决定等待（保留意图）、入栈（同一次点击只入一次）和放弃（清状态）。
+  func advanceTopShelfHandoff() {
+    guard isOpeningTopShelf, let route = topShelfRoute else { return }
+    guard navigation(for: route.targetTab).topEntryID != route.id else { return }
+    // 订阅/Fork 这类贵弹窗：和深链入口同一条规则，直接放弃，不打断用户正在做的工作。
+    if CostlyModalPresentation.isPresenting {
+      dropTopShelfOpening(.costlyModal)
       return
-    case .open, .preview:
-      navigation(for: route.targetTab).openExternal(
-        routeForCurrentSession(route).navigationEntry,
-        startsMediaLoad: !isPreparingStartupSession)
-      selectedTab = route.targetTab
-      startTopShelfOpeningWatchdog()
     }
+    // 安全弹窗或转场中：挂起，等呈现就绪回调再推进，不能往转场里塞详情。
+    if PresentationReadyAction.isModalPresenting { return }
+    _ = acceptTopShelfRoute(route)
   }
 
   /// 入栈前按当前会话校验本地缓存：弹窗延迟或换栈期间可能已经换过会话，
@@ -531,7 +548,7 @@ class ContentViewModel: ObservableObject {
         reportStaleTopShelf(rejection)
       }
       // 启动校验期间只能 `.wait` 的入口，现在可以入栈了。
-      resumePendingTopShelfOpening()
+      advanceTopShelfHandoff()
     } else {
       isPreparingStartupSession = false
     }
