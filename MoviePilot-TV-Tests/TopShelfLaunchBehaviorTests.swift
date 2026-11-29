@@ -1148,6 +1148,56 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertNil(model.topShelfRoute)
   }
 
+  /// 入口先被安全弹窗挂起、随后贵弹窗才登记：交接必须当场放弃，关掉弹窗也不能补跳。
+  /// 这条走 ContentView 的呈现轮询接线，删掉 `preflight:` 接线会直接转挂。
+  func testParkedHandoffIsAbandonedWhenCostlyModalAppears() async throws {
+    CostlyModalPresentation.reset()
+    let service = makeService()
+    let model = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let router = TopShelfNavigationRouter(store: nil)
+    let host = UIHostingController(
+      rootView: ContentView(viewModel: model)
+        .environment(\.scenePhase, .active)
+        .environmentObject(router)
+        .environmentObject(TopShelfManager(apiService: service, store: nil))
+        .environmentObject(NotificationManager()))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      CostlyModalPresentation.reset()
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    try await Task.sleep(for: .milliseconds(200))
+    // 安全弹窗挡着：入口到达后只能挂起
+    host.present(UIViewController(), animated: false)
+    try await Task.sleep(for: .milliseconds(100))
+    model.handleTopShelfURL(
+      try TopShelfDeepLink.url(for: payload(service: service)), router: router)
+    try await Task.sleep(for: .milliseconds(200))
+    XCTAssertNotNil(model.topShelfRoute)
+    XCTAssertTrue(model.needsTopShelfResume, "入口应当停在等弹窗关闭")
+    XCTAssertEqual(model.recommendNavigation.path.count, 0)
+
+    // 贵弹窗登记：轮询的预检必须在弹窗仍然开着时就放弃这次交接
+    let costlyToken = CostlyModalToken()
+    CostlyModalPresentation.register(costlyToken)
+    try await Task.sleep(for: .milliseconds(400))
+    XCTAssertNil(model.topShelfRoute, "贵弹窗一出现就放弃，不能等它关闭")
+    XCTAssertFalse(model.isOpeningTopShelf)
+
+    // 关掉弹窗也不再补跳
+    CostlyModalPresentation.unregister(costlyToken)
+    host.dismiss(animated: false)
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertEqual(model.recommendNavigation.path.count, 0, "取消后关掉弹窗不补跳")
+  }
+
   func testCostlyModalCancelsTopShelfJumpAndKeepsSheet() async throws {
     let service = makeService()
     let model = ContentViewModel(apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
@@ -1454,6 +1504,149 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertFalse(viewModel.isOpeningTopShelf, "被子页面覆盖之后交接应当结束，不能挂死")
   }
 
+  /// 冷启动时序：会话发布时同步换好入口身份（旧回调立刻失效），异步续接只负责入栈，
+  /// 启动完成路径已经入栈后不能再建一遍详情生命周期。
+  func testSessionChangeRenewsIdentitySynchronouslyAndPushesOnce() async throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload(
+          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+
+    service.replaceSessionForTesting(
+      baseURL: service.baseURL, token: "launch-token",
+      currentUser: Token(
+        access_token: "launch-token", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": true, "search": true, "subscribe": true, "manage": true],
+        user_id: 901, user_name: "launch-user", avatar: nil))
+
+    let renewed = try XCTUnwrap(viewModel.topShelfRoute)
+    XCTAssertNotEqual(renewed.id, route.id, "身份必须在会话发布时同步换新，不能等异步任务")
+    // 旧栈迟到的回调必须已经失效
+    viewModel.finishTopShelfOpening(id: route.id)
+    XCTAssertTrue(viewModel.isOpeningTopShelf, "旧入口的呈现完成回调不能结束新交接")
+    viewModel.endTopShelfPresentation(id: route.id)
+    XCTAssertEqual(viewModel.topShelfRoute?.id, renewed.id, "旧入口的返回回调不能清掉新交接")
+
+    // 启动完成路径先入栈（异步续接还没跑）
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(renewed), .preview)
+    XCTAssertEqual(viewModel.recommendNavigation.path.count, 1)
+    let media = try XCTUnwrap(TopShelfNavigationRouter.media(from: renewed.payload))
+    let entry = ImageNavigationEntry(id: renewed.id, route: .media(media))
+    let lifecycle = viewModel.recommendNavigation.lifecycle(for: entry)
+
+    // 异步续接跑完不能再入栈一次
+    await settleMainQueue()
+    XCTAssertEqual(viewModel.recommendNavigation.path.count, 1)
+    XCTAssertEqual(viewModel.recommendNavigation.topEntryID, renewed.id)
+    XCTAssertTrue(
+      viewModel.recommendNavigation.lifecycle(for: entry) === lifecycle,
+      "异步续接不能重建已经入栈的详情生命周期")
+  }
+
+  /// 已完成交接的旧入口在换账号时不该报过期：它已经不代表任何在途交接。
+  func testCompletedHandoffDoesNotReportStaleWhenTheAccountChanges() throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload(
+          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+    viewModel.finishTopShelfOpening(id: route.id)
+
+    service.replaceSessionForTesting(
+      baseURL: service.baseURL, token: "other-token",
+      currentUser: Token(
+        access_token: "other-token", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": true], user_id: 902, user_name: "other-user", avatar: nil))
+
+    XCTAssertNil(viewModel.topShelfRoute)
+    XCTAssertNil(viewModel.staleTopShelfSignal, "已完成交接的旧入口不该在换账号时报过期")
+  }
+
+  /// 预检必须在模态/转场判定之前执行：贵弹窗期间也要能取消交接，且取消后本帧不再继续。
+  func testPresentationReadyRunsPreflightBeforeModalCheck() throws {
+    var preflights = 0
+    var actions = 0
+    var editingGates = 0
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let root = UIViewController()
+    window.rootViewController = root
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+
+    let controller = PresentationReadyAction.Controller()
+    root.addChild(controller)
+    controller.view.frame = root.view.bounds
+    root.view.addSubview(controller.view)
+    controller.didMove(toParent: root)
+    controller.cancelsEditing = true
+    controller.canCancelEditing = {
+      editingGates += 1
+      return true
+    }
+    controller.preflight = {
+      preflights += 1
+      return false
+    }
+    controller.action = { actions += 1 }
+
+    let modal = UIViewController()
+    root.present(modal, animated: false)
+    XCTAssertNotNil(root.presentedViewController, "模态必须已经呈现")
+
+    controller.checkPresentation()
+
+    XCTAssertEqual(preflights, 1, "预检必须在模态检查之前执行")
+    XCTAssertEqual(editingGates, 0, "预检必须在 endEditing 门禁之前执行")
+    XCTAssertEqual(actions, 0, "预检返回 false 时本帧不再继续")
+  }
+
+  /// 预检返回 false 时必须短路本帧动作；这里没有模态，排除被模态检查顺带挡住的可能。
+  func testPresentationReadyStopsFrameWhenPreflightCancels() throws {
+    var preflights = 0
+    var actions = 0
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let root = UIViewController()
+    window.rootViewController = root
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+
+    let controller = PresentationReadyAction.Controller()
+    root.addChild(controller)
+    controller.view.frame = root.view.bounds
+    root.view.addSubview(controller.view)
+    controller.didMove(toParent: root)
+    controller.viewDidAppear(false)
+    controller.preflight = {
+      preflights += 1
+      return false
+    }
+    controller.action = { actions += 1 }
+
+    controller.checkPresentation()
+
+    XCTAssertEqual(preflights, 1)
+    XCTAssertEqual(actions, 0, "预检返回 false 时本帧不再执行动作")
+  }
+
   /// 卡片被子页面覆盖后用户切走 Tab：交接到此结束，超时兜底也不能把 Tab 抢回来。
   func testTabSwitchAfterChildPageEndsHandoffWithoutSnappingBack() throws {
     let service = makeService()
@@ -1518,6 +1711,28 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
 
     XCTAssertNil(viewModel.topShelfRoute)
     XCTAssertFalse(viewModel.isOpeningTopShelf)
+  }
+
+  /// 入口已经入栈、只等呈现：贵弹窗不该结束这次交接（用户在详情页打开订阅面板）。
+  func testCostlyModalDoesNotAbandonHandoffAlreadyInStack() throws {
+    CostlyModalPresentation.reset()
+    defer { CostlyModalPresentation.reset() }
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload(
+          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+    XCTAssertEqual(viewModel.recommendNavigation.topEntryID, route.id)
+
+    let token = CostlyModalToken()
+    CostlyModalPresentation.register(token)
+    viewModel.advanceTopShelfHandoff()
+
+    XCTAssertEqual(viewModel.topShelfRoute?.id, route.id, "已入栈的交接不受贵弹窗影响")
+    XCTAssertTrue(viewModel.isOpeningTopShelf)
   }
 
   /// 换栈后目标 Tab 暂时不可见：先挂起，不能提前入栈把 `canPresentContent` 顶成真。

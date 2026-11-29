@@ -102,6 +102,9 @@ class ContentViewModel: ObservableObject {
         self.isLoggedIn = session.token != nil
         self.currentUser = session.currentUser
         self.sessionUIIdentity = session.uiIdentity
+        // 已完成的交接随旧导航栈一起结束：先清理再判有效性，
+        // 否则换账号会为一个早已结束的入口报过期、触发货架重建和提示。
+        if sessionChanged, !self.isOpeningTopShelf { self.topShelfRoute = nil }
         if let route = self.topShelfRoute {
           // 一律用本次发布的 `session` 判定：`$session` 的 sink 在 willSet 阶段执行，
           // 这里读 `apiService.profileKey` 拿到的还是上一个账号。
@@ -117,14 +120,19 @@ class ContentViewModel: ObservableObject {
             self.dropTopShelfOpening(decision.rejection ?? .staleSession)
           } else if sessionChanged, self.isOpeningTopShelf {
             // 账号没变、目标 Tab 还在，只是权限指纹变了：栈会整棵换掉。
-            // 只续接还没完成的交接（`isOpeningTopShelf`），已完成的详情不能被重放。
-            self.deferredRehandoffRoute = route
+            // 换身份必须和换栈在同一次发布里完成——旧栈迟到的呈现/返回回调只认自己的 id，
+            // 这里同步换掉它们就立刻失效；入栈等会话赋值生效后由异步任务执行。
+            if let renewed = PendingTopShelfRoute(payload: route.payload) {
+              self.topShelfRoute = renewed
+              self.deferredRehandoffRoute = renewed
+            } else {
+              // 入口刚才是同一份 payload 构造出来的，这里失败属于内部异常，
+              // 用 sessionReplaced 收掉，不要伪装成卡片过期去重建货架。
+              self.dropTopShelfOpening(.sessionReplaced)
+            }
           }
         }
         if sessionChanged {
-          // 已完成交接的入口随旧导航栈一起结束：它不再代表任何在途展示，
-          // 留着只会继续影响换栈后的 Tab 选择。
-          if !self.isOpeningTopShelf { self.topShelfRoute = nil }
           self.recommendNavigation.retire()
           self.exploreNavigation.retire()
           self.recommendNavigation = ImageNavigationCoordinator(apiService: self.apiService)
@@ -279,7 +287,7 @@ class ContentViewModel: ObservableObject {
     guard isOpeningTopShelf, topShelfRoute != nil else { return }
     // 回前台时补一次：换栈或启动校验挂起的入口这时可能已经可以入栈了。
     advanceTopShelfHandoff()
-    startTopShelfOpeningWatchdog()
+    if isOpeningTopShelf { startTopShelfOpeningWatchdog() }
   }
 
   /// 深链到达即解析并交接，不等待场景激活：让 TabView 首次挂载就停在入口所属 Tab，
@@ -389,6 +397,7 @@ class ContentViewModel: ObservableObject {
     guard let route = topShelfRoute, route.id == id else { return }
     topShelfOpeningWatchdog?.cancel()
     topShelfOpeningWatchdog = nil
+    deferredRehandoffRoute = nil
     isOpeningTopShelf = false
     // 超时兜底结束时 Tab 可能还被回写着（见 `topShelfTabSelectionDidChange`），再校正一次；
     // 入口被子页面覆盖时用户已经自己往下走了，不能再把 Tab 拉回来。
@@ -440,6 +449,7 @@ class ContentViewModel: ObservableObject {
     isOpeningTopShelf = false
     topShelfOpeningWatchdog?.cancel()
     topShelfOpeningWatchdog = nil
+    deferredRehandoffRoute = nil
     reportStaleTopShelf(rejection)
   }
 
@@ -450,18 +460,11 @@ class ContentViewModel: ObservableObject {
     rehandOffTopShelfRoute(route)
   }
 
-  /// 只续接还没完成的交接；已经呈现过的详情不能被重放。
-  /// 旧会话写下的本地海报与详情缓存不随入口带进新会话。
+  /// 换栈后续接：入口身份已经在 `$session` 发布时同步换好，这里只确认它还在、再推进入栈。
+  /// 会话赋值之前取预载器会拿到旧作用域，所以入栈必须等到这里。
   private func rehandOffTopShelfRoute(_ route: PendingTopShelfRoute) {
     guard isOpeningTopShelf, topShelfRoute?.id == route.id else { return }
-    // 换新身份：旧栈迟到的呈现完成/返回根页回调只认自己的入口 id，
-    // 复用同一个 UUID 会让它把新栈的交接取消掉。
-    guard let rebuilt = PendingTopShelfRoute(payload: route.payload) else {
-      dropTopShelfOpening(.staleSession)
-      return
-    }
     Logger.warning("[TopShelf] 会话身份变化，在新栈里重新交接外部入口")
-    topShelfRoute = rebuilt
     advanceTopShelfHandoff()
   }
 
@@ -483,13 +486,28 @@ class ContentViewModel: ObservableObject {
       return
     }
     // 订阅/Fork 这类贵弹窗：和深链入口同一条规则，直接放弃，不打断用户正在做的工作。
-    if CostlyModalPresentation.isPresenting {
-      dropTopShelfOpening(.costlyModal)
+    guard !isTopShelfHandoffBlockedByCostlyModal else {
+      abandonTopShelfHandoffForCostlyModal()
       return
     }
     // 安全弹窗或转场中：挂起，等呈现就绪回调再推进，不能往转场里塞详情。
     if PresentationReadyAction.isModalPresenting { return }
     _ = acceptTopShelfRoute(route)
+  }
+
+  /// 贵弹窗正在呈现、且还有挂起未入栈的入口：这种交接必须放弃，
+  /// 不能等弹窗关闭后才跳（用户编辑完订阅再被带走是新的惊吓）。
+  var isTopShelfHandoffBlockedByCostlyModal: Bool {
+    CostlyModalPresentation.isPresenting && needsTopShelfResume
+  }
+
+  /// 放弃挂起的交接。取消不需要等弹窗关闭，只有入栈才需要等转场结束。
+  /// 返回 true 表示这次调用真的放弃了（呈现轮询据此结束本帧）。
+  @discardableResult
+  func abandonTopShelfHandoffForCostlyModal() -> Bool {
+    guard isTopShelfHandoffBlockedByCostlyModal else { return false }
+    dropTopShelfOpening(.costlyModal)
+    return true
   }
 
   /// 入栈前按当前会话校验本地缓存：弹窗延迟或换栈期间可能已经换过会话，
@@ -510,6 +528,7 @@ class ContentViewModel: ObservableObject {
     if let id, topShelfRoute?.id != id { return }
     topShelfOpeningWatchdog?.cancel()
     topShelfOpeningWatchdog = nil
+    deferredRehandoffRoute = nil
     topShelfRoute = nil
     isOpeningTopShelf = false
   }

@@ -80,6 +80,8 @@ struct ContentView: View {
       // 轮询可能早于 SwiftUI 重算 `isEnabled`，所以取消编辑也要看当前登记：
       // 订阅/Fork 弹窗开着时键盘属于用户，不能被逐帧收掉。
       canCancelEditing: { !CostlyModalPresentation.isPresenting },
+      // 贵弹窗一经登记就放弃挂起的入口：这一步在"等转场结束"之前，取消不用等弹窗关闭。
+      preflight: { !viewModel.abandonTopShelfHandoffForCostlyModal() },
       action: {
         if topShelfNavigationRouter.pendingRoute != nil {
           reconcileTopShelfRoute()
