@@ -1062,9 +1062,13 @@ enum MediaDetailEpisodeSeasons {
     return MediaIdentifier.validNumericIdentifier(media.tmdb_id)
   }
 
+  /// 打开详情时剧集行先选哪一季。所有入口（卡片、Top Shelf 深链、跳转目标）和焦点预载共用这条规则：
+  /// 路由媒体是同一部 TMDB 剧集时，先用映射或识别给出的选季提示；没有提示就用它自带的季号，
+  /// TMDB 主身份的季号本身就是 TMDB 季。完整详情通常不带季号，所以要从路由媒体取。
+  /// 其他主来源的季号是来源季，不能直接当 TMDB 季，只有映射确认后写进提示的才用。
   static func navigationSeason(for detail: MediaInfo, routeMedia: MediaInfo) -> Int? {
-    guard let season = routeMedia.tmdbSeasonHint, season >= 0,
-      let detailID = tmdbID(for: detail), detailID == tmdbID(for: routeMedia)
+    guard let routeID = tmdbID(for: routeMedia), routeID == tmdbID(for: detail),
+      let season = routeMedia.tmdbSeasonHint ?? routeMedia.season, season >= 0
     else { return nil }
     return season
   }

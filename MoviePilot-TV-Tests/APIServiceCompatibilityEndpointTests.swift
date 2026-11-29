@@ -3811,9 +3811,9 @@ final class MediaMappingTests: XCTestCase {
     XCTAssertFalse(paths.contains("/api/v1/media/recognize"))
   }
 
-  /// TMDB 主身份的剧集卡片把季号当作已确认的 TMDB 季交给剧集行；
-  /// 与默认打开开关和后端版本无关，同一张卡片打开后总停在同一季。
-  func testTMDBPrimarySeasonHintIgnoresDefaultOpenSettingAndBackendVersion() async throws {
+  /// TMDB 主身份的剧集卡片原样入栈，剧集行按它自带的季号选季；
+  /// 与默认打开开关和后端版本无关，同一张卡片打开后总停在同一季，完整详情不带季号也一样。
+  func testTMDBPrimarySeasonSelectionIgnoresDefaultOpenSettingAndBackendVersion() async throws {
     installStub()
     defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
 
@@ -3839,9 +3839,10 @@ final class MediaMappingTests: XCTestCase {
       guard case .media(let target) = route else { return XCTFail("应打开 TMDB 详情页：\(label)") }
 
       XCTAssertEqual(target.tmdb_id, 456, label)
-      XCTAssertEqual(target.tmdbSeasonHint, 2, label)
+      XCTAssertEqual(target.season, 2, label)
+      let fullDetail = MediaInfo(tmdb_id: 456, source: "themoviedb", type: "电视剧")
       XCTAssertEqual(
-        MediaDetailEpisodeSeasons.navigationSeason(for: target, routeMedia: target), 2, label)
+        MediaDetailEpisodeSeasons.navigationSeason(for: fullDetail, routeMedia: target), 2, label)
     }
   }
 

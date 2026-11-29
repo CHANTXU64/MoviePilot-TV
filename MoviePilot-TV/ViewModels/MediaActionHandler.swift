@@ -150,8 +150,7 @@ class MediaActionHandler: ObservableObject {
       hasRecognitionReporting: hasRecognitionReporting
     ) {
     case .openSource:
-      let target = Self.sourceRouteTarget(for: item)
-      return pushIfCurrent(target, posterURL: posterURL, sourceToken: sourceToken, in: coordinator)
+      return pushIfCurrent(item, posterURL: posterURL, sourceToken: sourceToken, in: coordinator)
 
     case .openTMDB(let tmdbId):
       // 焦点预载已经切到确认过的 TMDB 目标时直接复用，包括映射给出的季号。
@@ -230,17 +229,6 @@ class MediaActionHandler: ObservableObject {
       group.cancelAll()
       return target
     }
-  }
-
-  /// TMDB 主身份的剧集卡片，季号本身就是 TMDB 季，交给剧集行选季；其他主来源原样返回。
-  /// 与「默认打开 TMDB 详情」开关和后端版本无关：同一张 TMDB 卡片打开后总停在同一季。
-  private static func sourceRouteTarget(for item: MediaInfo) -> MediaInfo {
-    guard item.identity?.source == "themoviedb", item.type == "电视剧",
-      item.tmdbSeasonHint == nil, let season = item.season, season >= 0
-    else { return item }
-    var target = item
-    target.tmdbSeasonHint = season
-    return target
   }
 
   func searchResourcesTarget(

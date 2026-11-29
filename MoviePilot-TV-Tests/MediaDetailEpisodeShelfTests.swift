@@ -14,6 +14,59 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
       from: JSONSerialization.data(withJSONObject: fields))
   }
 
+  /// 剧集行初始季：同一部 TMDB 剧集时提示优先，没有提示用 TMDB 主身份自带的季号；
+  /// 完整详情不带季号也不影响。其他主来源的季号是来源季，不当 TMDB 季。
+  func testNavigationSeasonUsesHintThenTMDBPrimarySeason() {
+    let wholeSeries = MediaInfo(tmdb_id: 456, source: "themoviedb", type: "电视剧")
+    func tmdbRoute(season: Int?, hint: Int? = nil, tmdbID: Int = 456) -> MediaInfo {
+      var media = MediaInfo(tmdb_id: tmdbID, source: "themoviedb", type: "电视剧", season: season)
+      media.tmdbSeasonHint = hint
+      return media
+    }
+
+    XCTAssertEqual(
+      MediaDetailEpisodeSeasons.navigationSeason(for: wholeSeries, routeMedia: tmdbRoute(season: 3)), 3,
+      "TMDB 卡片没有提示时用自带季号")
+    XCTAssertEqual(
+      MediaDetailEpisodeSeasons.navigationSeason(
+        for: wholeSeries, routeMedia: tmdbRoute(season: 3, hint: 1)), 1,
+      "明确的提示优先")
+    XCTAssertEqual(
+      MediaDetailEpisodeSeasons.navigationSeason(for: wholeSeries, routeMedia: tmdbRoute(season: 0)), 0,
+      "第 0 季也是明确的季")
+    XCTAssertNil(
+      MediaDetailEpisodeSeasons.navigationSeason(for: wholeSeries, routeMedia: tmdbRoute(season: -1)))
+    XCTAssertNil(
+      MediaDetailEpisodeSeasons.navigationSeason(for: wholeSeries, routeMedia: tmdbRoute(season: nil)))
+    XCTAssertNil(
+      MediaDetailEpisodeSeasons.navigationSeason(
+        for: wholeSeries, routeMedia: tmdbRoute(season: 3, tmdbID: 789)),
+      "不是同一部剧不沿用")
+
+    let doubanSeason = MediaInfo(
+      tmdb_id: 456, douban_id: "123", source: "douban", media_id: "123", type: "电视剧", season: 2)
+    XCTAssertNil(
+      MediaDetailEpisodeSeasons.navigationSeason(for: wholeSeries, routeMedia: doubanSeason),
+      "豆瓣卡片的季号是来源季，不当 TMDB 季")
+    let movie = MediaInfo(tmdb_id: 456, source: "themoviedb", type: "电影", season: 2)
+    XCTAssertNil(MediaDetailEpisodeSeasons.navigationSeason(for: movie, routeMedia: movie))
+  }
+
+  /// 主屏推荐卡片的深链只带 season、没有提示：完整详情到了以后仍停在卡片那一季。
+  func testTopShelfSeasonCardKeepsSeasonAfterFullDetail() throws {
+    let payload = TopShelfRoutePayload(
+      sessionID: "session", entryOrigin: .recommend, source: "themoviedb",
+      mediaID: nil, mediaIDPrefix: nil, tmdbID: 456, doubanID: nil, bangumiID: nil,
+      anilistID: nil, imdbID: nil, tvdbID: nil, title: "测试剧", type: "电视剧",
+      year: "2026", season: 3, posterPath: nil, collectionID: nil)
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload))
+    XCTAssertNil(route.media.tmdbSeasonHint)
+    let fullDetail = MediaInfo(tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧")
+
+    XCTAssertEqual(
+      MediaDetailEpisodeSeasons.navigationSeason(for: fullDetail, routeMedia: route.media), 3)
+  }
+
   func testSelectableSeasonsPutSpecialsLastAndDropInvalidOrDuplicate() {
     let result = MediaDetailEpisodeSeasons.selectable(
       [season(2), season(0), season(nil), season(-1), season(1), season(2)])
