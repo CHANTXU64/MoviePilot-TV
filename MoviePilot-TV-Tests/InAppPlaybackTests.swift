@@ -6531,9 +6531,12 @@ extension PlaybackCoordinatorTests {
     }
     try await waitUntil { viewModel.inAppPlaybackTarget != nil }
     let coordinator = service.sessionScope.playbackCoordinator
+    let episodeReads = { PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/Episodes") }.count }
+    // 详情页加载时那次观看进度读取要经过几次 await 才发到服务器：等它到达（被闸门挡住）再按播放、弹出页面，
+    // 否则它在慢机器上晚于快照才记上，会被误算成出栈后的重读。
+    try await waitUntil { episodeReads() > 0 }
     viewModel.playFromHeader(try XCTUnwrap(viewModel.inAppPlaybackTarget))
     XCTAssertTrue(coordinator.isResolving)
-    let episodeReads = { PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/Episodes") }.count }
     viewModel.cancelForPop()
     let reads = episodeReads()
     for _ in 0..<20 { gate.signal() }
