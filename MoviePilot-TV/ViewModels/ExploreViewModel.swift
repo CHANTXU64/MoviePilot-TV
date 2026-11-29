@@ -540,6 +540,8 @@ class ExploreViewModel: ObservableObject {
   @Published private(set) var availableSources: [DiscoverSource] = []
   @Published private(set) var sourceVisibility: [String: Bool] = [:]
   @Published private(set) var sourceOrder: [String] = []
+  /// 正在刷新插件目录；插件来源的合同可能过期，编辑页据此收紧保存。
+  @Published private(set) var isRefreshingSources = false
   /// 默认配置草稿里已从插件目录消失、只能沿用本地旧描述的来源 id。
   @Published private(set) var unresolvedSourceIDs: Set<String> = []
 
@@ -684,8 +686,12 @@ class ExploreViewModel: ObservableObject {
   /// removeDuplicates 做去重（元组不满足 Equatable 协议，无法直接入链）。
   private var lastPaginatorReloadKey: String?
 
-  /// 在途的来源目录刷新：多个入口同时进入时复用，避免旧响应覆盖新目录。
-  private var sourceRefreshTask: Task<Void, Never>?
+  /// 在途的来源目录取数：多个入口同时进入时复用，避免旧响应覆盖新目录。
+  /// 只共享网络结果，应用目录与消费默认由各自仍有效的页面任务完成。
+  private var sourceFetchTask: (id: UUID, task: Task<[DiscoverSourceDescriptor]?, Never>)?
+
+  /// 用户在探索页手动切换来源的次数，用于避免慢目录回包时用默认覆盖刚做出的选择。
+  private var manualSourceSelectionCount = 0
 
   init(
     apiService: APIService = .shared,
@@ -1124,6 +1130,7 @@ class ExploreViewModel: ObservableObject {
   func selectSource(_ source: DiscoverSource) {
     let previous = selectedSource
     guard source != previous else { return }
+    manualSourceSelectionCount += 1
     selectedSource = source
     onSourceChanged(from: previous)
   }
@@ -1253,6 +1260,11 @@ class ExploreViewModel: ObservableObject {
     applySources()
   }
 
+  /// 默认配置草稿的当前插件合同还没刷新回来：旧字段可能过期，不能接受编辑或保存。
+  var isPluginContractPending: Bool {
+    isRefreshingSources && selectedSource.descriptor != nil
+  }
+
   /// 保存新默认后，下次进入探索页应用一次；普通 Tab 切换不打断会话内筛选。
   /// 须在 refreshSources/applySources 之后调用，用最新来源列表解析。
   /// - Parameter catalogLoaded: 本次是否成功取得插件目录。目录失败时只应用内置默认：
@@ -1301,48 +1313,64 @@ class ExploreViewModel: ObservableObject {
   }
 
   func refreshSources() async {
-    // 设置页的默认配置编辑页与来源页可能几乎同时进入：复用同一次在途请求，
-    // 避免先发后到的旧响应覆盖刚拿到的插件目录。
-    if let inFlight = sourceRefreshTask {
-      await inFlight.value
-      return
-    }
-    let task = Task { [weak self] in
-      guard let self else { return }
-      await self.performSourceRefresh()
-    }
-    sourceRefreshTask = task
-    await task.value
-    sourceRefreshTask = nil
-  }
-
-  private func performSourceRefresh() async {
     loadLocalConfig()
+    // 内置默认不依赖插件目录：先应用一次，慢目录就不会把已保存的来源/类型/筛选拖到回包之后，
+    // 用户等待期间做出的手动选择也不会被迟到的默认覆盖。
+    let manualSelectionAtStart = manualSourceSelectionCount
+    consumePendingDefaultIfNeeded(catalogLoaded: false)
+
     guard apiService.canAccess(.discovery) else {
       applySources()
       return
     }
-    do {
-      let sources = try await apiService.fetchDiscoverSources()
+    isRefreshingSources = true
+    defer { isRefreshingSources = false }
+
+    let fetched = await fetchSourceCatalog()
+    // 页面已离开（.task 取消）时目录取数仍可被其他入口复用，但不得应用结果或消费默认。
+    guard !Task.isCancelled else { return }
+
+    if let sources = fetched {
       extraSourceSnapshot = Self.updatedExtraSourceSnapshot(
         previous: extraSourceSnapshot,
         response: sources
       )
       hasCompletedFirstSourceLoad = true
       applySources()
-      // 仅在取得权威来源目录后消费插件默认；失败/取消保留 pending，待下次成功再应用。
-      consumePendingDefaultIfNeeded(catalogLoaded: true)
-    } catch {
-      Logger.error("动态发现来源加载失败: \(error)")
+      // 等待目录期间用户手动换了来源：不拿插件默认覆盖当前选择，pending 留给下次进入。
+      if manualSourceSelectionCount == manualSelectionAtStart {
+        consumePendingDefaultIfNeeded(catalogLoaded: true)
+      }
+    } else {
       extraSourceSnapshot = Self.updatedExtraSourceSnapshot(
         previous: extraSourceSnapshot,
         response: nil
       )
       applySources()
-      // 目录故障不影响内置默认：内置来源、类型和筛选不依赖插件描述。
-      consumePendingDefaultIfNeeded(catalogLoaded: false)
     }
     hasHandledFirstActivation = true
+  }
+
+  /// 目录取数在 VM 内合并：多个入口同时进入时只发一次请求。
+  /// 返回 nil 表示请求失败（错误已在内部记录）。
+  private func fetchSourceCatalog() async -> [DiscoverSourceDescriptor]? {
+    if let inFlight = sourceFetchTask {
+      return await inFlight.task.value
+    }
+    let service = apiService
+    let task = Task { () -> [DiscoverSourceDescriptor]? in
+      do {
+        return try await service.fetchDiscoverSources()
+      } catch {
+        Logger.error("动态发现来源加载失败: \(error)")
+        return nil
+      }
+    }
+    let id = UUID()
+    sourceFetchTask = (id: id, task: task)
+    let result = await task.value
+    if sourceFetchTask?.id == id { sourceFetchTask = nil }
+    return result
   }
 
   nonisolated static func updatedExtraSourceSnapshot(

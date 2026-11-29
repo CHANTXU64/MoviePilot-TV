@@ -16,6 +16,8 @@ struct ExploreConfigurationEditorPage: View {
   let onFactoryReset: (() -> Void)?
   let onSave: () -> Void
   let saveDisabled: Bool
+  /// 当前插件合同还在刷新时禁用筛选字段，避免按过期字段编辑。
+  var fieldsDisabled: Bool = false
 
   var body: some View {
     SettingsSection(nil) {
@@ -30,6 +32,7 @@ struct ExploreConfigurationEditorPage: View {
             SettingsRowLabel(field.title, value: field.summary, showsDisclosure: true)
           }
           .focused($focusedItem, equals: fieldFocus(field.id))
+          .disabled(fieldsDisabled)
         case .text, .number:
           TextField(
             field.title,
@@ -40,6 +43,7 @@ struct ExploreConfigurationEditorPage: View {
                   : (field.kind == .number ? Int($0).map(JSONValue.int) ?? .string($0) : .string($0))
               }))
           .focused($focusedItem, equals: fieldFocus(field.id))
+          .disabled(fieldsDisabled)
         case .toggle:
           Toggle(
             field.title,
@@ -47,12 +51,14 @@ struct ExploreConfigurationEditorPage: View {
               get: { field.value.wrappedValue == .bool(true) },
               set: { field.value.wrappedValue = .bool($0) }))
           .focused($focusedItem, equals: fieldFocus(field.id))
+          .disabled(fieldsDisabled)
         }
       }
       Button(action: onResetFilters) {
         SettingsRowLabel("重置筛选")
       }
       .focused($focusedItem, equals: resetFocus)
+      .disabled(fieldsDisabled)
       if let onFactoryReset, let factoryResetFocus {
         Button(action: onFactoryReset) {
           SettingsRowLabel("恢复初始默认")

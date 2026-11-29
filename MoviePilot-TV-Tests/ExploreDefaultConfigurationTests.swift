@@ -419,12 +419,98 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
 
   /// 接线守卫：进入默认配置编辑页必须刷新插件目录，避免只打开过本页时用旧描述保存筛选。
   /// 统计源码只能证明接线，实际刷新时序、焦点与视觉仍须运行验收。
+  /// 离页取消：旧刷新只丢弃结果，不得消费离开之后才保存的默认。
+  func testCancelledRefreshDoesNotConsumeDefaultSavedAfterLeaving() async throws {
+    ExploreVisibilityURLProtocol.setSources("[]", delayMilliseconds: 300)
+    let browse = ExploreViewModel(apiService: makeService())
+    let refresh = Task { await browse.refreshSources() }
+    try await Task.sleep(for: .milliseconds(80))
+    refresh.cancel()
+    ExploreViewModel.saveDefaultConfiguration(ExploreConfiguration(source: .douban))
+    await refresh.value
+    XCTAssertNotEqual(browse.selectedSource.id, "douban", "已离开页面的旧刷新不得应用新保存的默认")
+    XCTAssertTrue(
+      UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey),
+      "默认应留给下一次仍有效的进入")
+  }
+
+  /// 内置默认不依赖目录：慢目录回包前就要生效，回包后也不能改回去。
+  func testBuiltInPendingDefaultAppliesBeforeSlowCatalogReturns() async throws {
+    var saved = ExploreConfiguration(source: .douban)
+    saved.selectedType = .tvs
+    ExploreViewModel.saveDefaultConfiguration(saved)
+
+    ExploreVisibilityURLProtocol.setSources("[]", delayMilliseconds: 400)
+    let browse = ExploreViewModel(apiService: makeService())
+    let refresh = Task { await browse.refreshSources() }
+    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertEqual(browse.selectedSource.id, "douban")
+    XCTAssertEqual(browse.selectedType, .tvs)
+    XCTAssertFalse(UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey))
+    await refresh.value
+    XCTAssertEqual(browse.selectedSource.id, "douban", "回包后不得改回旧来源")
+  }
+
+  /// 慢目录回包不得覆盖用户在等待期间手动选择的来源。
+  func testSlowCatalogDoesNotOverrideManualSelectionDuringRefresh() async throws {
+    var saved = ExploreConfiguration(source: .custom(makeDescriptor(path: "plugin/discover/plug")))
+    saved.pluginFilterValues = ["sort": .string("new")]
+    ExploreViewModel.saveDefaultConfiguration(saved)
+
+    ExploreVisibilityURLProtocol.setSources(
+      """
+      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
+        "filter_params":{"sort":"new"},"filter_ui":[]}]
+      """, delayMilliseconds: 400)
+    let browse = ExploreViewModel(apiService: makeService())
+    let refresh = Task { await browse.refreshSources() }
+    try await Task.sleep(for: .milliseconds(100))
+    browse.selectSource(.bangumi)
+    XCTAssertEqual(browse.selectedSource.id, "bangumi")
+    await refresh.value
+    XCTAssertEqual(browse.selectedSource.id, "bangumi", "慢目录回包不得覆盖等待期间的选择")
+    XCTAssertTrue(
+      UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey),
+      "未应用的插件默认保留给下次进入")
+  }
+
+  /// 插件合同刷新完成前，编辑页必须视为合同不可用。
+  func testPluginContractPendingWhileCatalogRefreshing() async throws {
+    let saved = ExploreConfiguration(source: .custom(makeDescriptor(path: "plugin/discover/plug")))
+    ExploreVisibilityURLProtocol.setSources(
+      """
+      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
+        "filter_params":{"sort":"new"},"filter_ui":[]}]
+      """, delayMilliseconds: 400)
+    let draft = ExploreViewModel(
+      apiService: makeService(), configuration: saved, loadsResults: false, sourcePolicy: .defaultSettings)
+    XCTAssertFalse(draft.isPluginContractPending)
+    let refresh = Task { await draft.refreshSources() }
+    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertTrue(draft.isPluginContractPending)
+    await refresh.value
+    XCTAssertFalse(draft.isPluginContractPending)
+  }
+
+  /// 接线守卫：编辑页区间内必须自己触发目录刷新，并接上合同刷新状态收紧保存；
+  /// 只统计源码证明接线，实际时序、焦点与视觉仍须运行验收。
   func testDefaultConfigPageRefreshesCatalogOnEntryInSource() throws {
     let url = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent().deletingLastPathComponent()
       .appendingPathComponent("MoviePilot-TV/Views/Pages/SystemView.swift")
     let source = try String(contentsOf: url)
-    XCTAssertTrue(source.contains(".task { await exploreDefaultDraft.refreshSources() }"))
+    guard let start = source.range(of: "private var exploreDefaultPage"),
+      let end = source.range(of: "private var exploreDefaultSourcesPage"),
+      start.upperBound < end.lowerBound
+    else {
+      XCTFail("未找到默认配置编辑页源码区间")
+      return
+    }
+    let page = String(source[start.upperBound..<end.lowerBound])
+    XCTAssertTrue(
+      page.contains(".task { await exploreDefaultDraft.refreshSources() }"),
+      "编辑页必须自己刷新目录，不能只靠「数据源」子页")
+    XCTAssertTrue(page.contains("isPluginContractPending"), "编辑页应根据合同刷新状态收紧保存")
   }
 
   private func makeDescriptor(path: String) -> DiscoverSourceDescriptor {

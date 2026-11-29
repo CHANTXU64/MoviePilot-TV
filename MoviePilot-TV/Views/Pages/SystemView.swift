@@ -846,7 +846,9 @@ struct SystemView: View {
         ExploreViewModel.saveDefaultConfiguration(exploreDefaultDraft.configuration)
         pop()
       },
-      saveDisabled: exploreDefaultDraft.selectedSource == .subscriptionShare && !canConfigureSubscriptions
+      saveDisabled: (exploreDefaultDraft.selectedSource == .subscriptionShare && !canConfigureSubscriptions)
+        || exploreDefaultDraft.isPluginContractPending,
+      fieldsDisabled: exploreDefaultDraft.isPluginContractPending
     )
     // 进入编辑页即刷新插件目录，避免只打开过本页时沿用旧 filter_ui 保存废弃字段。
     .task { await exploreDefaultDraft.refreshSources() }

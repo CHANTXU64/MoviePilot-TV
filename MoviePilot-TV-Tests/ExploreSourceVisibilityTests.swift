@@ -296,6 +296,7 @@ final class ExploreVisibilityURLProtocol: URLProtocol {
   nonisolated(unsafe) private static var sources = "[]"
   nonisolated(unsafe) private static var sourceStatusCode = 200
   nonisolated(unsafe) private static var capturedRequests: [URLRequest] = []
+  nonisolated(unsafe) private static var responseDelayMilliseconds = 0
 
   static var requests: [URLRequest] { lock.withLock { capturedRequests } }
 
@@ -304,13 +305,15 @@ final class ExploreVisibilityURLProtocol: URLProtocol {
       sources = "[]"
       sourceStatusCode = 200
       capturedRequests = []
+      responseDelayMilliseconds = 0
     }
   }
 
-  static func setSources(_ json: String, statusCode: Int = 200) {
+  static func setSources(_ json: String, statusCode: Int = 200, delayMilliseconds: Int = 0) {
     lock.withLock {
       sources = json
       sourceStatusCode = statusCode
+      responseDelayMilliseconds = delayMilliseconds
     }
   }
 
@@ -322,12 +325,15 @@ final class ExploreVisibilityURLProtocol: URLProtocol {
 
   override func startLoading() {
     guard let url = request.url else { return }
-    let (status, body) = Self.lock.withLock { () -> (Int, String) in
+    let (status, body, delay) = Self.lock.withLock { () -> (Int, String, Int) in
       Self.capturedRequests.append(request)
       if url.path == "/api/v1/discover/source" {
-        return (Self.sourceStatusCode, Self.sources)
+        return (Self.sourceStatusCode, Self.sources, Self.responseDelayMilliseconds)
       }
-      return (200, #"[{"tmdb_id":701,"title":"探索测试电影","type":"电影"}]"#)
+      return (200, #"[{"tmdb_id":701,"title":"探索测试电影","type":"电影"}]"#, 0)
+    }
+    if delay > 0 {
+      Thread.sleep(forTimeInterval: Double(delay) / 1000)
     }
     let response = HTTPURLResponse(
       url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"]
