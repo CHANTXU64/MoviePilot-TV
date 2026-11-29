@@ -945,11 +945,11 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let token = CostlyModalToken()
     CostlyModalPresentation.register(token)
     defer { CostlyModalPresentation.unregister(token) }
-    XCTAssertTrue(router.handle(try TopShelfDeepLink.url(for: payload(service: service, tmdbID: 43))))
-    XCTAssertNotNil(router.pendingRoute)
-    model.reconcileTopShelfRoute(router: router)
+    let opening = model.handleTopShelfURL(
+      try TopShelfDeepLink.url(for: payload(service: service, tmdbID: 43)), router: router)
 
-    XCTAssertNil(router.pendingRoute, "贵弹窗开着时放弃新入口")
+    XCTAssertEqual(opening, .interrupted, "贵弹窗开着时放弃新入口")
+    XCTAssertNil(router.pendingRoute)
     XCTAssertEqual(model.topShelfRoute?.id, opened.id, "上一次入口的状态不受影响")
     XCTAssertEqual(model.recommendNavigation.topEntryID, opened.id, "弹窗下面的详情页不能被重置")
     XCTAssertEqual(model.recommendNavigation.path.count, 1)

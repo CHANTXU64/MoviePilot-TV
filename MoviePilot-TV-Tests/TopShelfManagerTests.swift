@@ -64,11 +64,15 @@ final class TopShelfManagerTests: XCTestCase {
     XCTAssertEqual(published.sessionID, service.session.imageNamespace)
     let notificationsAfterPublish = notifications
 
-    manager.reloadShelfAfterStaleLink()
+    XCTAssertTrue(manager.reloadShelfAfterStaleLink(), "主屏有内容时会重新获取，可以提示用户")
 
     let after = try XCTUnwrap(try fixture.store.loadState()?.snapshot)
     XCTAssertEqual(after.items.count, published.items.count)
     XCTAssertGreaterThan(notifications, notificationsAfterPublish, "仍要让系统重读一次货架")
+
+    manager.select(nil)
+    XCTAssertFalse(
+      manager.reloadShelfAfterStaleLink(), "主屏设为不显示时只撤下旧卡片，不提示正在更新")
   }
 
   func testCancelledPreparationPreservesCurrentAndPreviousBytesAndReclaimsEachFailedBatch()

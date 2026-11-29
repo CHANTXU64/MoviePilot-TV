@@ -51,19 +51,17 @@ struct ContentView: View {
       guard let signal, case .stale(let reason) = signal.opening,
         reason == .staleSession || reason == .foreignAccount
       else { return }
-      topShelfManager.reloadShelfAfterStaleLink()
-      notificationManager.show(message: "顶层推荐已过期，正在重新同步", type: .warning)
-    }
-    .onChange(of: topShelfNavigationRouter.pendingRoute?.id, initial: true) { _, _ in
-      if let route = topShelfNavigationRouter.pendingRoute { viewModel.prepareTopShelfRoute(route) }
-      updateTopShelfPriority()
+      // 主屏设为不显示或当前账号无权显示时只撤下旧卡片，不说"正在更新"。
+      if topShelfManager.reloadShelfAfterStaleLink() {
+        notificationManager.show(message: "主屏推荐已过期，正在更新", type: .warning)
+      }
     }
     .onChange(of: viewModel.isPreparingStartupSession) { _, newValue in
-      updateTopShelfPriority()
       if !newValue {
         // 启动准备期间只能 preview/wait；准备结束后补一次交接，避免先露出首页。
-        reconcileTopShelfRoute()
+        viewModel.advanceTopShelfHandoff()
       }
+      updateTopShelfPriority()
     }
     .onChange(of: viewModel.isOpeningTopShelf) { _, _ in updateTopShelfPriority() }
     .onChange(of: scenePhase, initial: true) { _, phase in
@@ -72,9 +70,7 @@ struct ContentView: View {
     }
     .background(PresentationReadyAction(
       isEnabled: scenePhase == .active && (
-        topShelfNavigationRouter.pendingRoute != nil
-          || viewModel.needsTopShelfResume
-          || viewModel.pendingBackendVersionWarning != nil
+        viewModel.needsTopShelfResume || viewModel.pendingBackendVersionWarning != nil
       ),
       cancelsEditing: true,
       // 轮询可能早于 SwiftUI 重算 `isEnabled`，所以取消编辑也要看当前登记：
@@ -83,9 +79,7 @@ struct ContentView: View {
       // 贵弹窗一经登记就放弃挂起的入口：这一步在"等转场结束"之前，取消不用等弹窗关闭。
       preflight: { !viewModel.abandonTopShelfHandoffForCostlyModal() },
       action: {
-        if topShelfNavigationRouter.pendingRoute != nil {
-          reconcileTopShelfRoute()
-        } else if viewModel.needsTopShelfResume {
+        if viewModel.needsTopShelfResume {
           // 弹窗关闭/转场结束：把挂起的入口交给同一个推进口。
           viewModel.advanceTopShelfHandoff()
           updateTopShelfPriority()
@@ -128,16 +122,7 @@ struct ContentView: View {
   private func updateTopShelfPriority() {
     topShelfManager.setSynchronizationDeferred(
       scenePhase != .active || viewModel.isPreparingStartupSession || viewModel.isOpeningTopShelf
-        || topShelfNavigationRouter.pendingRoute != nil
     )
-  }
-
-  private func reconcileTopShelfRoute() {
-    // 深链可能未激活时到达；此时就交接，让 TabView 首次挂载即停在目标 Tab，避免弹回媒体库。
-    viewModel.reconcileTopShelfRoute(router: topShelfNavigationRouter)
-    // 已接受但还没入栈的入口（启动校验/换栈/弹窗挂起）在这里补一次推进。
-    viewModel.advanceTopShelfHandoff()
-    updateTopShelfPriority()
   }
 }
 

@@ -107,7 +107,7 @@ class ContentViewModel: ObservableObject {
         if sessionChanged, !self.isOpeningTopShelf { self.topShelfRoute = nil }
         if let route = self.topShelfRoute {
           // 一律用本次发布的 `session` 判定：`$session` 的 sink 在 willSet 阶段执行，
-          // 这里读 `apiService.profileKey` 拿到的还是上一个账号。
+          // 这里读 `apiService.session` 拿到的还是上一个账号。
           let decision = TopShelfNavigationPolicy.decision(
             for: route,
             isPreparingStartupSession: self.isPreparingStartupSession,
@@ -240,7 +240,7 @@ class ContentViewModel: ObservableObject {
       isPreparingStartupSession: isPreparingStartupSession,
       isLoggedIn: isLoggedIn,
       currentSessionID: apiService.session.imageNamespace,
-      currentAccountKey: TopShelfAccountKey.make(from: apiService.profileKey),
+      currentAccountKey: TopShelfAccountKey.make(from: apiService.session.profileKey),
       visibleTabs: visibleTabs
     )
   }
@@ -317,34 +317,13 @@ class ContentViewModel: ObservableObject {
         "[TopShelf] 丢弃外部入口：\(rejection.rawValue)，卡片会话 \(route.payload.sessionID)，"
           + "当前会话 \(apiService.session.imageNamespace)，"
           + "卡片账号 \(route.payload.accountKey ?? "legacy")，"
-          + "当前账号 \(TopShelfAccountKey.make(from: apiService.profileKey) ?? "unknown")")
+          + "当前账号 \(TopShelfAccountKey.make(from: apiService.session.profileKey) ?? "unknown")")
       reportStaleTopShelf(rejection)
       return .stale(rejection)
     }
     prepareTopShelfRoute(route)
     advanceTopShelfHandoff()
     return .accepted
-  }
-
-  /// 交接已接收的外部入口；未激活时也执行，让目标 Tab 与详情栈先就位。
-  /// 贵弹窗呈现中：放弃这个入口，不打断订阅/Fork，也不留监听。只撤销这个入口自己的交接状态：
-  /// `topShelfRoute` 可能还是上一次已经打开的入口，它的详情页就在弹窗下面，不能动。
-  /// 安全弹窗关闭转场中：延迟，留给 PresentationReadyAction 呈现就绪后触发，避免往转场塞详情。
-  /// Tab 容器若回写选择，由交接窗口的忽略/校正兜底。
-  func reconcileTopShelfRoute(router: TopShelfNavigationRouter) {
-    guard let route = router.pendingRoute else { return }
-    if CostlyModalPresentation.isPresenting {
-      if topShelfRoute?.id == route.id { cancelTopShelfOpening() }
-      router.consume(id: route.id)
-      return
-    }
-    guard !PresentationReadyAction.isModalPresenting else { return }
-    var transaction = Transaction()
-    transaction.disablesAnimations = true
-    let disposition = withTransaction(transaction) { acceptTopShelfRoute(route) }
-    if disposition != .wait {
-      router.consume(id: route.id)
-    }
   }
 
   /// 按当前会话与呈现状态决定这个入口的去向。入栈只发生在这里：
@@ -366,7 +345,7 @@ class ContentViewModel: ObservableObject {
         "[TopShelf] 丢弃外部入口：\(decision.rejection?.rawValue ?? "unknown")，"
           + "卡片会话 \(route.payload.sessionID)，当前会话 \(apiService.session.imageNamespace)，"
           + "卡片账号 \(route.payload.accountKey ?? "legacy")，"
-          + "当前账号 \(TopShelfAccountKey.make(from: apiService.profileKey) ?? "unknown")")
+          + "当前账号 \(TopShelfAccountKey.make(from: apiService.session.profileKey) ?? "unknown")")
       if topShelfRoute?.id == route.id { cancelTopShelfOpening() }
       reportStaleTopShelf(decision.rejection ?? .staleSession)
     }
