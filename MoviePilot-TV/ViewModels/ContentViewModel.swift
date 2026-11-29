@@ -383,12 +383,15 @@ class ContentViewModel: ObservableObject {
   }
 
   func finishTopShelfOpening(id: UUID) {
-    guard topShelfRoute?.id == id else { return }
+    guard let route = topShelfRoute, route.id == id else { return }
     topShelfOpeningWatchdog?.cancel()
     topShelfOpeningWatchdog = nil
     isOpeningTopShelf = false
-    // 超时兜底结束时 Tab 可能还被回写着（见 `topShelfTabSelectionDidChange`），再校正一次。
-    correctSelectedTabToTopShelfTarget()
+    // 超时兜底结束时 Tab 可能还被回写着（见 `topShelfTabSelectionDidChange`），再校正一次；
+    // 入口被子页面覆盖时用户已经自己往下走了，不能再把 Tab 拉回来。
+    if navigation(for: route.targetTab).topEntryID == route.id {
+      correctSelectedTabToTopShelfTarget()
+    }
   }
 
   /// Tab 选择变了。Top Shelf 交接期间（入口已入栈、还没交接完）TabView 会在冷启动或回前台时自己把选择
@@ -400,8 +403,12 @@ class ContentViewModel: ObservableObject {
       endTopShelfPresentation()
       return
     }
-    // 还在等启动准备（未入栈）时不切过去：目标 Tab 可能还不可见，栈里也还没有详情。
-    guard navigation(for: route.targetTab).topEntryID == route.id else { return }
+    let navigation = navigation(for: route.targetTab)
+    // 入口被子页面覆盖：用户已经自己往下走并切走了 Tab，交接到此结束，且不能再把 Tab 抢回来。
+    guard navigation.topEntryID == route.id else {
+      if navigation.containsEntry(id: route.id) { endTopShelfPresentation(id: route.id) }
+      return
+    }
     correctSelectedTabToTopShelfTarget()
   }
 

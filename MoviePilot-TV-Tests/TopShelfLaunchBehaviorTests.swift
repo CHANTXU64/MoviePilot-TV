@@ -1449,6 +1449,27 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertFalse(viewModel.isOpeningTopShelf, "被子页面覆盖之后交接应当结束，不能挂死")
   }
 
+  /// 卡片被子页面覆盖后用户切走 Tab：交接到此结束，超时兜底也不能把 Tab 抢回来。
+  func testTabSwitchAfterChildPageEndsHandoffWithoutSnappingBack() throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload(
+          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+    XCTAssertEqual(viewModel.selectedTab, .recommend)
+
+    viewModel.recommendNavigation.push(MediaInfo(tmdb_id: 99, title: "子页面", type: "电影"))
+    viewModel.selectedTab = .home
+    viewModel.topShelfTabSelectionDidChange(to: .home)
+
+    XCTAssertEqual(viewModel.selectedTab, .home, "不能把用户切走的 Tab 抢回来")
+    XCTAssertFalse(viewModel.isOpeningTopShelf, "覆盖后切走 Tab 应当结束交接")
+    XCTAssertNil(viewModel.topShelfRoute)
+  }
+
   /// 取消编辑必须在调用点做动态门禁：轮询已经在跑时，弹窗登记变化不会触发 SwiftUI 重算。
   func testReadyActionSkipsEndEditingWhileCostlyModalRegistered() {
     XCTAssertTrue(
