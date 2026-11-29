@@ -150,9 +150,7 @@ class MediaActionHandler: ObservableObject {
       hasRecognitionReporting: hasRecognitionReporting
     ) {
     case .openSource:
-      let target = Self.sourceRouteTarget(
-        for: item, isDefaultOpenActive: isDefaultOpenEnabled && hasRecognitionReporting)
-      return pushIfCurrent(target, posterURL: posterURL, sourceToken: sourceToken, in: coordinator)
+      return pushIfCurrent(item, posterURL: posterURL, sourceToken: sourceToken, in: coordinator)
 
     case .openTMDB(let tmdbId):
       // 焦点预载已经切到确认过的 TMDB 目标时直接复用，包括映射给出的季号。
@@ -231,19 +229,6 @@ class MediaActionHandler: ObservableObject {
       group.cancelAll()
       return target
     }
-  }
-
-  /// 默认入口启用时，TMDB 主身份的剧集把卡片季号当作已确认的 TMDB 季交给剧集行；
-  /// 其他主来源或功能关闭时原样返回，保持关闭后的旧行为。
-  private static func sourceRouteTarget(
-    for item: MediaInfo, isDefaultOpenActive: Bool
-  ) -> MediaInfo {
-    guard isDefaultOpenActive, item.identity?.source == "themoviedb", item.type == "电视剧",
-      item.tmdbSeasonHint == nil, let season = item.season, season >= 0
-    else { return item }
-    var target = item
-    target.tmdbSeasonHint = season
-    return target
   }
 
   func searchResourcesTarget(
@@ -483,7 +468,7 @@ class MediaActionHandler: ObservableObject {
     let identity: MediaIdentity
     let rawType: String
     let mediaType: String
-    /// 请求时带的来源季号；映射必须回显它，否则可能是整剧关系，不能拿来给分季卡片选季。
+    /// 请求时带的来源季号；映射回显它时，给出的 TMDB 季才能拿来给分季卡片选季。
     let season: Int?
   }
 
@@ -514,10 +499,14 @@ class MediaActionHandler: ObservableObject {
     request: MappingRequest
   ) -> TMDBTargetResolution? {
     // 只接受与请求身份回显一致、且 TMDB 类型合法的映射，防止把别人的关系当成当前条目的目标。
+    // 回显了另一季是别的季的关系，整条不用；回显季号为空是整剧关系（上游同样接受），
+    // TMDB 编号可用，但没确认来源季对应 TMDB 哪一季，不带选季提示。
+    if let echoed = mapping.season, let requested = request.season, echoed != requested {
+      return nil
+    }
     guard mapping.media_source == request.identity.source,
       mapping.media_id == request.identity.mediaId,
       mapping.type == request.mediaType,
-      mapping.season == request.season,
       mapping.tmdb_id > 0,
       mapping.tmdb_type == "movie" || mapping.tmdb_type == "tv"
     else {
@@ -525,7 +514,8 @@ class MediaActionHandler: ObservableObject {
     }
 
     let targetType = mapping.tmdb_type == "movie" ? "电影" : "电视剧"
-    let targetSeason = mapping.tmdb_type == "tv" ? mapping.tmdb_season : nil
+    let confirmsSourceSeason = mapping.season == request.season
+    let targetSeason = mapping.tmdb_type == "tv" && confirmsSourceSeason ? mapping.tmdb_season : nil
     var target = tmdbJumpTarget(
       for: item, tmdbId: mapping.tmdb_id, type: targetType, season: .some(targetSeason))
     target.tmdbSeasonHint = targetSeason
@@ -540,8 +530,12 @@ class MediaActionHandler: ObservableObject {
   ) -> MediaInfo {
     let resolvedSeason: Int?
     switch season {
-    case .some(let value): resolvedSeason = value
-    case .none: resolvedSeason = item.season
+    case .some(let value):
+      resolvedSeason = value
+    case .none:
+      // 默认沿用季号只对 TMDB 主身份成立：其它来源的季号是来源季，
+      // 换成 TMDB 身份后不能直接当 TMDB 季用（未经映射确认的跨来源目标不带季号）。
+      resolvedSeason = item.identity?.source == "themoviedb" ? item.season : nil
     }
     return MediaInfo(
       tmdb_id: tmdbId,

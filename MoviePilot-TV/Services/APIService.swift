@@ -4027,11 +4027,13 @@ class APIService: ObservableObject {
   }
 
   /// 为带共享映射的电影冻结精确订阅记录，优先原始来源。
+  /// 精确查询只看媒体身份；目标与原始来源是同一身份（没有映射时传自身）就只查一次。
   func fetchExactMovieSubscriptionID(for media: MediaInfo, mappedTo target: MediaInfo) async throws
     -> Int?
   {
     let snapshot = sessionSnapshot()
-    for candidate in [media, target] {
+    let candidates = target.identity == media.identity ? [media] : [media, target]
+    for candidate in candidates {
       let result = try await fetchSubscriptionLookup(
         media: candidate, requireExactMovieIdentity: true
       )

@@ -359,6 +359,11 @@ final class ImageNavigationCoordinator: ObservableObject {
 
   private var entries: [ImageNavigationEntry] = []
   var topEntryID: UUID? { entries.last?.id }
+
+  /// 该入口是否仍在当前栈里。入口可能已经被子页面覆盖，不能用栈顶判断。
+  func containsEntry(id: UUID) -> Bool {
+    entries.contains { $0.id == id }
+  }
   private var lifecycles: [UUID: PageImageLifecycle] = [:]
   private var preloadTasks: [UUID: MediaPreloadTask] = [:]
   private var removedLifecycleCleanupTasks: [UUID: Task<Void, Never>] = [:]

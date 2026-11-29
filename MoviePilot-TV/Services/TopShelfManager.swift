@@ -309,7 +309,8 @@ final class TopShelfManager: ObservableObject {
       for media in mediaItems {
         if snapshotItems.count >= Self.maximumItems { break }
         let payload = Self.routePayload(
-          for: media, sessionID: sessionID, entryOrigin: selection.entryOrigin)
+          for: media, sessionID: sessionID, entryOrigin: selection.entryOrigin,
+          accountKey: TopShelfAccountKey.make(from: apiService.session.profileKey))
         guard let identifier = payload.cardIdentifier, seenIdentifiers.insert(identifier).inserted,
           media.identity != nil || media.collection_id != nil,
           let title = media.title?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -421,6 +422,31 @@ final class TopShelfManager: ObservableObject {
       status = .failed("顶层推荐更新失败")
       Logger.error("[TopShelf] Sync failed: \(error)")
     }
+  }
+
+  /// 深链被判为过期或跨账号时调用：让系统重新取一次货架，必要时作废已发布快照。
+  /// 主屏卡片的生命周期比会话长，用户点到旧卡片时至少要换掉这排旧卡片，
+  /// 否则他会反复点到一个只打开 App、不跳详情的入口。
+  /// 返回是否会重新获取主屏内容；主屏设为不显示或当前账号无权显示时只撤下旧卡片，返回 false。
+  @discardableResult
+  func reloadShelfAfterStaleLink() -> Bool {
+    Logger.warning("[TopShelf] 外部入口已过期，重建货架")
+    let state = apiService.session
+    let willResync = isAvailableForCurrentBackend && state.token != nil
+      && selection != nil && isSelectionPermitted(in: state)
+    // 已发布批次就是当前会话的：过期卡片只可能来自系统缓存，让系统重读一次即可。
+    // 不能为此清空一版有效货架——清空后刷新若被延后或失败，首页会直接没有卡片。
+    if let store, let published = try? store.loadState(),
+      published.snapshot != nil,
+      published.activeSessionID == state.imageNamespace
+    {
+      notifyChange()
+      scheduleRefresh()
+      return willResync
+    }
+    guard stronglyInvalidate(for: state) else { return false }
+    scheduleRefresh()
+    return willResync
   }
 
   private func validateRefresh(
@@ -566,7 +592,9 @@ final class TopShelfManager: ObservableObject {
     for state: APIServiceSessionState, settings: GlobalSettings
   ) -> TopShelfRefreshConfiguration {
     TopShelfRefreshConfiguration(
-      sessionID: state.imageNamespace, baseURL: state.baseURL,
+      sessionID: state.imageNamespace,
+      accountKey: TopShelfAccountKey.make(from: state.profileKey),
+      baseURL: state.baseURL,
       useImageCache: settings.GLOBAL_IMAGE_CACHE?.value == true,
       bangumiProxyEnabled: settings.BANGUMI_PROXY_ENABLE?.value == true,
       bangumiImageDomain: settings.BANGUMI_IMAGE_DOMAIN)
@@ -683,11 +711,13 @@ final class TopShelfManager: ObservableObject {
   private static func routePayload(
     for media: MediaInfo,
     sessionID: String,
-    entryOrigin: TopShelfEntryOrigin
+    entryOrigin: TopShelfEntryOrigin,
+    accountKey: String?
   ) -> TopShelfRoutePayload {
     TopShelfRoutePayload(
       sessionID: sessionID,
       entryOrigin: entryOrigin,
+      accountKey: accountKey,
       source: media.source,
       mediaID: media.media_id,
       mediaIDPrefix: media.mediaid_prefix,

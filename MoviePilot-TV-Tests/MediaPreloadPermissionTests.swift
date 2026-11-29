@@ -199,11 +199,12 @@ final class MediaPreloadPermissionTests: XCTestCase {
     XCTAssertFalse(task.isSeasonDataLoaded)
   }
 
+  /// 卡片指定第 1 季、完整详情带第 2 季：按卡片指定的季预热，和详情页剧集行初始季一致，且只预热这一季。
   func testPreloadWarmsOneSeasonOnlyWhenEpisodesAreTheFirstRow() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(MediaPreloadPermissionURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(MediaPreloadPermissionURLProtocol.self) }
     let stub = MediaPreloadPermissionURLProtocol.stub
-    let episodePath = "/api/v1/tmdb/124/2"
+    let episodePath = "/api/v1/tmdb/124/1"
 
     for canSubscribe in [false, true] {
       stub.reset()
@@ -233,8 +234,8 @@ final class MediaPreloadPermissionTests: XCTestCase {
         XCTAssertFalse(stub.requestPaths().contains { $0.hasPrefix("/api/v1/tmdb/124/") })
       } else {
         try await waitUntil("剧集首行已发起预载") { stub.requestPaths().contains(episodePath) }
-        let episodes = try await service.fetchTmdbEpisodes(tmdbID: 124, season: 2, episodeGroup: nil)
-        XCTAssertEqual(episodes.map(\.name), ["第二季第一集"])
+        let episodes = try await service.fetchTmdbEpisodes(tmdbID: 124, season: 1, episodeGroup: nil)
+        XCTAssertEqual(episodes.map(\.name), ["第一季第一集"])
         XCTAssertEqual(stub.requestPaths().filter { $0.hasPrefix("/api/v1/tmdb/124/") }, [episodePath])
       }
     }
@@ -1056,6 +1057,8 @@ private final class MediaPreloadPermissionURLProtocolStub: @unchecked Sendable {
            "season_info":[{"season_number":0},{"season_number":1},{"season_number":2}]}
           """#)
       )
+    case "/api/v1/tmdb/124/1":
+      return (200, jsonData(#"[{"episode_number":1,"name":"第一季第一集"}]"#))
     case "/api/v1/tmdb/124/2":
       return (200, jsonData(#"[{"episode_number":1,"name":"第二季第一集"}]"#))
     case "/api/v1/media/125":

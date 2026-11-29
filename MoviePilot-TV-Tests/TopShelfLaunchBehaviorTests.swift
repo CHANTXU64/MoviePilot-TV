@@ -609,7 +609,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     service.mediaPreloader.clearAll()
 
     let coldRouter = TopShelfNavigationRouter(store: TopShelfSharedStore(containerURL: directory))
-    XCTAssertTrue(coldRouter.handle(item.displayURL))
+    XCTAssertTrue(coldRouter.handle(item.displayURL, currentSessionID: service.session.imageNamespace))
     let route = try XCTUnwrap(coldRouter.pendingRoute)
     XCTAssertEqual(route.cachedContent?.detail.overview, "完整简介")
     XCTAssertEqual(route.cachedContent?.detail.runtime, 123)
@@ -618,6 +618,10 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertEqual(background.width, 2560)
     XCTAssertEqual(background.height, 1440)
     XCTAssertEqual(route.cachedContent?.backgroundIsPoster, false)
+    // 同账号但换了会话：卡片仍可打开，但不能把旧会话写下的完整详情/背景图带进新会话。
+    XCTAssertTrue(coldRouter.handle(item.displayURL, currentSessionID: "another-session"))
+    XCTAssertNil(coldRouter.pendingRoute?.cachedContent, "跨会话不复用旧详情缓存")
+    XCTAssertNil(coldRouter.pendingRoute?.localPosterURL, "跨会话不复用旧海报缓存")
     let coordinator = ImageNavigationCoordinator(
       apiService: service, initialEntry: route.navigationEntry, startsInitialMediaLoad: false
     )
@@ -641,7 +645,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       ))
     try FileManager.default.removeItem(at: XCTUnwrap(route.cachedContent?.backgroundURL))
     XCTAssertNil(store.cachedContent(for: storedPayload, at: Date()))
-    XCTAssertTrue(coldRouter.handle(item.displayURL))
+    XCTAssertTrue(coldRouter.handle(item.displayURL, currentSessionID: service.session.imageNamespace))
     XCTAssertNil(coldRouter.pendingRoute?.cachedContent, "被系统清理后正常降级，不使用失效的图片路径")
   }
 
@@ -941,11 +945,11 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let token = CostlyModalToken()
     CostlyModalPresentation.register(token)
     defer { CostlyModalPresentation.unregister(token) }
-    XCTAssertTrue(router.handle(try TopShelfDeepLink.url(for: payload(service: service, tmdbID: 43))))
-    XCTAssertNotNil(router.pendingRoute)
-    model.reconcileTopShelfRoute(router: router)
+    let opening = model.handleTopShelfURL(
+      try TopShelfDeepLink.url(for: payload(service: service, tmdbID: 43)), router: router)
 
-    XCTAssertNil(router.pendingRoute, "贵弹窗开着时放弃新入口")
+    XCTAssertEqual(opening, .interrupted, "贵弹窗开着时放弃新入口")
+    XCTAssertNil(router.pendingRoute)
     XCTAssertEqual(model.topShelfRoute?.id, opened.id, "上一次入口的状态不受影响")
     XCTAssertEqual(model.recommendNavigation.topEntryID, opened.id, "弹窗下面的详情页不能被重置")
     XCTAssertEqual(model.recommendNavigation.path.count, 1)
@@ -1118,11 +1122,13 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertNotNil(host.presentedViewController)
     // 走真实深链入口：安全弹窗（版本提示）被取消，但交接须等关闭转场结束，不得提前入栈。
     model.handleTopShelfURL(try TopShelfDeepLink.url(for: payload(service: service, origin: .explore)), router: router)
-    let id = try XCTUnwrap(router.pendingRoute?.id)
+    // 入口交给 ViewModel 后就消费了路由事件，待办只剩 `topShelfRoute` 一份。
+    let id = try XCTUnwrap(model.topShelfRoute?.id)
+    XCTAssertNil(router.pendingRoute)
     let deadline = ContinuousClock.now.advanced(by: .seconds(3))
     var observedCancellation = false
     while ContinuousClock.now < deadline {
-      if router.pendingRoute == nil && !model.isOpeningTopShelf { break }
+      if !model.isOpeningTopShelf, model.exploreNavigation.path.count == 1 { break }
       if host.presentedViewController != nil, model.topShelfRoute?.id == id {
         observedCancellation = true
         XCTAssertTrue(model.isOpeningTopShelf)
@@ -1140,6 +1146,56 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertFalse(model.isOpeningTopShelf)
     service.logout()
     XCTAssertNil(model.topShelfRoute)
+  }
+
+  /// 入口先被安全弹窗挂起、随后贵弹窗才登记：交接必须当场放弃，关掉弹窗也不能补跳。
+  /// 这条走 ContentView 的呈现轮询接线，删掉 `preflight:` 接线会直接转挂。
+  func testParkedHandoffIsAbandonedWhenCostlyModalAppears() async throws {
+    CostlyModalPresentation.reset()
+    let service = makeService()
+    let model = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let router = TopShelfNavigationRouter(store: nil)
+    let host = UIHostingController(
+      rootView: ContentView(viewModel: model)
+        .environment(\.scenePhase, .active)
+        .environmentObject(router)
+        .environmentObject(TopShelfManager(apiService: service, store: nil))
+        .environmentObject(NotificationManager()))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      CostlyModalPresentation.reset()
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    try await Task.sleep(for: .milliseconds(200))
+    // 安全弹窗挡着：入口到达后只能挂起
+    host.present(UIViewController(), animated: false)
+    try await Task.sleep(for: .milliseconds(100))
+    model.handleTopShelfURL(
+      try TopShelfDeepLink.url(for: payload(service: service)), router: router)
+    try await Task.sleep(for: .milliseconds(200))
+    XCTAssertNotNil(model.topShelfRoute)
+    XCTAssertTrue(model.needsTopShelfResume, "入口应当停在等弹窗关闭")
+    XCTAssertEqual(model.recommendNavigation.path.count, 0)
+
+    // 贵弹窗登记：轮询的预检必须在弹窗仍然开着时就放弃这次交接
+    let costlyToken = CostlyModalToken()
+    CostlyModalPresentation.register(costlyToken)
+    try await Task.sleep(for: .milliseconds(400))
+    XCTAssertNil(model.topShelfRoute, "贵弹窗一出现就放弃，不能等它关闭")
+    XCTAssertFalse(model.isOpeningTopShelf)
+
+    // 关掉弹窗也不再补跳
+    CostlyModalPresentation.unregister(costlyToken)
+    host.dismiss(animated: false)
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertEqual(model.recommendNavigation.path.count, 0, "取消后关掉弹窗不补跳")
   }
 
   func testCostlyModalCancelsTopShelfJumpAndKeepsSheet() async throws {
@@ -1276,6 +1332,479 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertFalse(viewModel.canPresentContent)
   }
 
+  /// 实机问题回归：主屏那排卡片是旧会话写的（会话号已经轮换），但账号没变。
+  /// 以前按会话号判断会整排点不动，现在按账号判断，仍然要打开详情。
+  func testSameAccountCardStillOpensAfterSessionRotation() throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload(
+          service: service,
+          sessionID: "session-written-before-the-refresh",
+          accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+    XCTAssertEqual(viewModel.topShelfRoute?.id, route.id)
+    XCTAssertEqual(viewModel.recommendNavigation.path.count, 1)
+  }
+
+  /// 回归：同一账号只改权限时，`$session` 发布会把导航栈整棵换掉（retire + 换新）。
+  /// 卡片按账号仍然有效，但入口必须跟着栈一起撤销，否则 route 还在、栈已经没了，
+  /// 看门狗永远等不到 `topEntryID`，`isOpeningTopShelf` 卡死、货架同步被永久压住。
+  /// 回归：同一账号只改权限时，`$session` 发布会把导航栈整棵换掉。
+  /// 入口本身仍然有效（账号没变、目标 Tab 还在）：必须在新栈里重新交接，
+  /// 既不能留下"route 还在、栈没了"的卡死，也不能把用户这次点击丢掉。
+  func testPermissionRefreshRehandsOffAccountScopedCardIntoNewStack() async throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload(
+          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+    let retired = viewModel.recommendNavigation
+    XCTAssertEqual(retired.path.count, 1)
+    XCTAssertTrue(viewModel.isOpeningTopShelf)
+
+    service.replaceSessionForTesting(
+      baseURL: service.baseURL, token: "launch-token",
+      currentUser: Token(
+        access_token: "launch-token", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": true, "search": true, "subscribe": true, "manage": true],
+        user_id: 901, user_name: "launch-user", avatar: nil))
+    await waitUntil { viewModel.recommendNavigation.path.count == 1 }
+
+    XCTAssertFalse(retired === viewModel.recommendNavigation, "会话身份变化会整棵换栈")
+    XCTAssertTrue(retired.path.isEmpty)
+    XCTAssertEqual(viewModel.recommendNavigation.path.count, 1, "新栈里要重新交接同一个详情入口")
+    let rehanded = try XCTUnwrap(viewModel.topShelfRoute)
+    XCTAssertNotEqual(rehanded.id, route.id, "换栈续接必须换新入口身份，旧栈迟到的回调不能取消新交接")
+    XCTAssertEqual(rehanded.payload, route.payload, "续接的是同一次点击")
+    XCTAssertEqual(viewModel.recommendNavigation.topEntryID, rehanded.id)
+    XCTAssertTrue(viewModel.isOpeningTopShelf)
+    XCTAssertNil(viewModel.staleTopShelfSignal, "账号没变，不应该提示卡片过期")
+  }
+
+  /// 换栈续接要等会话赋值生效：在 `$session` 的 willSet 里入栈会拿到旧 `SessionScope`
+  /// 的预载器，任务随旧作用域一起被取消，新栈里没有预载任务。
+  func testRehandoffRunsAfterSessionScopeIsReplaced() async throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload(
+          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+
+    service.replaceSessionForTesting(
+      baseURL: service.baseURL, token: "launch-token",
+      currentUser: Token(
+        access_token: "launch-token", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": true, "search": true, "subscribe": true, "manage": true],
+        user_id: 901, user_name: "launch-user", avatar: nil))
+    await waitUntil { viewModel.recommendNavigation.path.count == 1 }
+
+    XCTAssertFalse(viewModel.needsTopShelfResume)
+    XCTAssertNotNil(
+      viewModel.recommendNavigation.topEntryID,
+      "续接后的入口仍在当前会话的导航栈里")
+    let media = try XCTUnwrap(TopShelfNavigationRouter.media(from: route.payload))
+    XCTAssertNotNil(
+      service.mediaPreloader.peekTask(for: media),
+      "续接后的预载任务必须挂在当前会话的预载器上，不能留在随旧作用域被取消的那一份")
+  }
+
+  /// 已呈现过的交接不能被权限刷新重放。
+  func testCompletedHandoffIsNotReplayedOnPermissionRefresh() async throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload(
+          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+    viewModel.finishTopShelfOpening(id: route.id)
+    XCTAssertFalse(viewModel.isOpeningTopShelf)
+    viewModel.selectedTab = .home
+
+    service.replaceSessionForTesting(
+      baseURL: service.baseURL, token: "launch-token",
+      currentUser: Token(
+        access_token: "launch-token", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": true, "search": true, "subscribe": true, "manage": true],
+        user_id: 901, user_name: "launch-user", avatar: nil))
+    await settleMainQueue()
+
+    XCTAssertEqual(viewModel.recommendNavigation.path.count, 0, "已完成的交接不能被重放")
+    XCTAssertFalse(viewModel.isOpeningTopShelf)
+    XCTAssertFalse(viewModel.needsTopShelfResume)
+    XCTAssertNil(viewModel.topShelfRoute, "已完成交接的旧入口要随旧栈结束")
+    XCTAssertEqual(viewModel.selectedTab, .home, "不是交接中的旧入口不能再影响 Tab 选择")
+  }
+
+  /// 同一次点击只能有一份待办：入口交给 ViewModel 后必须消费路由事件，
+  /// 且任何重复推进都不能重建已经建好的详情生命周期（`openExternal` 会释放旧栈再 prepare，
+  /// 路径形状和 `topEntryID` 都看不出差别，只能用生命周期实例判断）。
+  func testHandoffConsumesRouterEventExactlyOnce() throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let router = TopShelfNavigationRouter(store: nil)
+    let cardPayload = payload(
+      service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))
+
+    XCTAssertEqual(
+      viewModel.handleTopShelfURL(try TopShelfDeepLink.url(for: cardPayload), router: router),
+      .accepted)
+    XCTAssertNil(router.pendingRoute, "入口交给 ViewModel 后路由事件必须被消费")
+
+    let coordinator = viewModel.recommendNavigation
+    let pushedID = try XCTUnwrap(coordinator.topEntryID)
+    let media = try XCTUnwrap(TopShelfNavigationRouter.media(from: cardPayload))
+    let entry = ImageNavigationEntry(id: pushedID, route: .media(media))
+    let lifecycle = coordinator.lifecycle(for: entry)
+
+    viewModel.advanceTopShelfHandoff()
+
+    XCTAssertTrue(
+      coordinator.lifecycle(for: entry) === lifecycle,
+      "重复推进不能重建已入栈的详情生命周期")
+    XCTAssertEqual(coordinator.path.count, 1)
+  }
+
+  /// 贵弹窗（订阅/Fork）登记有效时，挂起的入口必须放弃，不能插到弹窗下面。
+  /// 交接还没结束、用户已经点进子页面时，回前台不能把原卡片当成"还没入栈"再入栈一次，
+  /// 否则 `openExternal` 会把两层路径换成一层，子页面的生命周期被释放。
+  func testResumeDoesNotReplayCardAlreadyCoveredByChildPage() throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload(
+          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+
+    let coordinator = viewModel.recommendNavigation
+    XCTAssertEqual(coordinator.path.count, 1)
+    // 焦点交接尚未完成，用户已经进入下一层
+    coordinator.push(MediaInfo(tmdb_id: 99, title: "子页面", type: "电影"))
+    XCTAssertEqual(coordinator.path.count, 2)
+    XCTAssertFalse(viewModel.needsTopShelfResume, "入口已在栈里，不能再被判成待续接")
+
+    viewModel.scenePhaseDidChange(.active)
+
+    XCTAssertEqual(coordinator.path.count, 2, "回前台不能把子页面顶掉")
+    XCTAssertNotEqual(coordinator.topEntryID, route.id)
+    XCTAssertFalse(viewModel.isOpeningTopShelf, "被子页面覆盖之后交接应当结束，不能挂死")
+  }
+
+  /// 冷启动时序：会话发布时同步换好入口身份（旧回调立刻失效），异步续接只负责入栈，
+  /// 启动完成路径已经入栈后不能再建一遍详情生命周期。
+  func testSessionChangeRenewsIdentitySynchronouslyAndPushesOnce() async throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload(
+          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+
+    service.replaceSessionForTesting(
+      baseURL: service.baseURL, token: "launch-token",
+      currentUser: Token(
+        access_token: "launch-token", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": true, "search": true, "subscribe": true, "manage": true],
+        user_id: 901, user_name: "launch-user", avatar: nil))
+
+    let renewed = try XCTUnwrap(viewModel.topShelfRoute)
+    XCTAssertNotEqual(renewed.id, route.id, "身份必须在会话发布时同步换新，不能等异步任务")
+    // 旧栈迟到的回调必须已经失效
+    viewModel.finishTopShelfOpening(id: route.id)
+    XCTAssertTrue(viewModel.isOpeningTopShelf, "旧入口的呈现完成回调不能结束新交接")
+    viewModel.endTopShelfPresentation(id: route.id)
+    XCTAssertEqual(viewModel.topShelfRoute?.id, renewed.id, "旧入口的返回回调不能清掉新交接")
+
+    // 启动完成路径先入栈（异步续接还没跑）
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(renewed), .preview)
+    XCTAssertEqual(viewModel.recommendNavigation.path.count, 1)
+    let media = try XCTUnwrap(TopShelfNavigationRouter.media(from: renewed.payload))
+    let entry = ImageNavigationEntry(id: renewed.id, route: .media(media))
+    let lifecycle = viewModel.recommendNavigation.lifecycle(for: entry)
+
+    // 异步续接跑完不能再入栈一次
+    await settleMainQueue()
+    XCTAssertEqual(viewModel.recommendNavigation.path.count, 1)
+    XCTAssertEqual(viewModel.recommendNavigation.topEntryID, renewed.id)
+    XCTAssertTrue(
+      viewModel.recommendNavigation.lifecycle(for: entry) === lifecycle,
+      "异步续接不能重建已经入栈的详情生命周期")
+  }
+
+  /// 已完成交接的旧入口在换账号时不该报过期：它已经不代表任何在途交接。
+  func testCompletedHandoffDoesNotReportStaleWhenTheAccountChanges() throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload(
+          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+    viewModel.finishTopShelfOpening(id: route.id)
+
+    service.replaceSessionForTesting(
+      baseURL: service.baseURL, token: "other-token",
+      currentUser: Token(
+        access_token: "other-token", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": true], user_id: 902, user_name: "other-user", avatar: nil))
+
+    XCTAssertNil(viewModel.topShelfRoute)
+    XCTAssertNil(viewModel.staleTopShelfSignal, "已完成交接的旧入口不该在换账号时报过期")
+  }
+
+  /// 预检必须在模态/转场判定之前执行：贵弹窗期间也要能取消交接，且取消后本帧不再继续。
+  func testPresentationReadyRunsPreflightBeforeModalCheck() throws {
+    var preflights = 0
+    var actions = 0
+    var editingGates = 0
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let root = UIViewController()
+    window.rootViewController = root
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+
+    let controller = PresentationReadyAction.Controller()
+    root.addChild(controller)
+    controller.view.frame = root.view.bounds
+    root.view.addSubview(controller.view)
+    controller.didMove(toParent: root)
+    controller.cancelsEditing = true
+    controller.canCancelEditing = {
+      editingGates += 1
+      return true
+    }
+    controller.preflight = {
+      preflights += 1
+      return false
+    }
+    controller.action = { actions += 1 }
+
+    let modal = UIViewController()
+    root.present(modal, animated: false)
+    XCTAssertNotNil(root.presentedViewController, "模态必须已经呈现")
+
+    controller.checkPresentation()
+
+    XCTAssertEqual(preflights, 1, "预检必须在模态检查之前执行")
+    XCTAssertEqual(editingGates, 0, "预检必须在 endEditing 门禁之前执行")
+    XCTAssertEqual(actions, 0, "预检返回 false 时本帧不再继续")
+  }
+
+  /// 预检返回 false 时必须短路本帧动作；这里没有模态，排除被模态检查顺带挡住的可能。
+  func testPresentationReadyStopsFrameWhenPreflightCancels() throws {
+    var preflights = 0
+    var actions = 0
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let root = UIViewController()
+    window.rootViewController = root
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+
+    let controller = PresentationReadyAction.Controller()
+    root.addChild(controller)
+    controller.view.frame = root.view.bounds
+    root.view.addSubview(controller.view)
+    controller.didMove(toParent: root)
+    controller.viewDidAppear(false)
+    controller.preflight = {
+      preflights += 1
+      return false
+    }
+    controller.action = { actions += 1 }
+
+    controller.checkPresentation()
+
+    XCTAssertEqual(preflights, 1)
+    XCTAssertEqual(actions, 0, "预检返回 false 时本帧不再执行动作")
+  }
+
+  /// 卡片被子页面覆盖后用户切走 Tab：交接到此结束，超时兜底也不能把 Tab 抢回来。
+  func testTabSwitchAfterChildPageEndsHandoffWithoutSnappingBack() throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload(
+          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+    XCTAssertEqual(viewModel.selectedTab, .recommend)
+
+    viewModel.recommendNavigation.push(MediaInfo(tmdb_id: 99, title: "子页面", type: "电影"))
+    viewModel.selectedTab = .home
+    viewModel.topShelfTabSelectionDidChange(to: .home)
+
+    XCTAssertEqual(viewModel.selectedTab, .home, "不能把用户切走的 Tab 抢回来")
+    XCTAssertFalse(viewModel.isOpeningTopShelf, "覆盖后切走 Tab 应当结束交接")
+    XCTAssertNil(viewModel.topShelfRoute)
+  }
+
+  /// 取消编辑必须在调用点做动态门禁：轮询已经在跑时，弹窗登记变化不会触发 SwiftUI 重算。
+  func testReadyActionSkipsEndEditingWhileCostlyModalRegistered() {
+    XCTAssertTrue(
+      PresentationReadyAction.shouldCancelEditing(cancelsEditing: true, canCancelEditing: nil))
+    XCTAssertFalse(
+      PresentationReadyAction.shouldCancelEditing(
+        cancelsEditing: true, canCancelEditing: { false }))
+    XCTAssertTrue(
+      PresentationReadyAction.shouldCancelEditing(
+        cancelsEditing: true, canCancelEditing: { true }))
+    XCTAssertFalse(
+      PresentationReadyAction.shouldCancelEditing(
+        cancelsEditing: false, canCancelEditing: { true }))
+  }
+
+  func testCostlyModalAbandonsParkedHandoff() async throws {
+    CostlyModalPresentation.reset()
+    defer { CostlyModalPresentation.reset() }
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload(
+          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+
+    // 换到看不到目标 Tab 的会话：入口挂起等启动校验，而不是继续播放在旧栈里。
+    service.replaceSessionForTesting(
+      baseURL: service.baseURL, token: "launch-token",
+      currentUser: Token(
+        access_token: "launch-token", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": false, "search": true, "subscribe": true, "manage": true],
+        user_id: 901, user_name: "launch-user", avatar: nil))
+    await settleMainQueue()
+    XCTAssertTrue(viewModel.needsTopShelfResume)
+
+    let token = CostlyModalToken()
+    CostlyModalPresentation.register(token)
+    viewModel.advanceTopShelfHandoff()
+
+    XCTAssertNil(viewModel.topShelfRoute)
+    XCTAssertFalse(viewModel.isOpeningTopShelf)
+  }
+
+  /// 入口已经入栈、只等呈现：贵弹窗不该结束这次交接（用户在详情页打开订阅面板）。
+  func testCostlyModalDoesNotAbandonHandoffAlreadyInStack() throws {
+    CostlyModalPresentation.reset()
+    defer { CostlyModalPresentation.reset() }
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload(
+          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+    XCTAssertEqual(viewModel.recommendNavigation.topEntryID, route.id)
+
+    let token = CostlyModalToken()
+    CostlyModalPresentation.register(token)
+    viewModel.advanceTopShelfHandoff()
+
+    XCTAssertEqual(viewModel.topShelfRoute?.id, route.id, "已入栈的交接不受贵弹窗影响")
+    XCTAssertTrue(viewModel.isOpeningTopShelf)
+  }
+
+  /// 换栈后目标 Tab 暂时不可见：先挂起，不能提前入栈把 `canPresentContent` 顶成真。
+  func testRehandoffWaitsWhenTargetTabIsNotVisibleYet() async throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload(
+          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+
+    service.replaceSessionForTesting(
+      baseURL: service.baseURL, token: "launch-token",
+      currentUser: Token(
+        access_token: "launch-token", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": false, "search": true, "subscribe": true, "manage": true],
+        user_id: 901, user_name: "launch-user", avatar: nil))
+    await settleMainQueue()
+
+    XCTAssertEqual(viewModel.recommendNavigation.path.count, 0, "目标 Tab 不可见时不能入栈")
+    XCTAssertTrue(viewModel.needsTopShelfResume)
+    XCTAssertTrue(viewModel.isOpeningTopShelf)
+  }
+
+  /// 弹窗延迟的入口可能在换会话之后才入栈：旧会话的本地详情不能带进新会话。
+  func testDelayedRouteDropsCacheFromAnotherSession() throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let payload = payload(
+      service: service, sessionID: "session-written-before-the-switch",
+      accountKey: TopShelfAccountKey.make(from: service.profileKey))
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload,
+        localPosterURL: URL(fileURLWithPath: "/tmp/stale-poster.jpg"),
+        cachedContent: TopShelfCachedContent(
+          detail: MediaInfo(tmdb_id: 42, title: "旧会话的详情", type: "电影"),
+          backgroundURL: URL(fileURLWithPath: "/tmp/stale-background.jpg"),
+          backgroundIsPoster: false
+        )))
+
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+
+    XCTAssertNil(viewModel.topShelfRoute?.cachedContent, "旧会话的详情缓存不能带进新会话")
+    XCTAssertNil(viewModel.topShelfRoute?.localPosterURL, "旧会话的海报缓存不能带进新会话")
+  }
+
+  /// 跨账号卡片必须丢弃，但不能安静地丢掉：调用方要拿到 stale 才能重建货架。
+  func testForeignAccountCardReportsStaleInsteadOfSilentlyDropping() throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let router = TopShelfNavigationRouter(store: nil)
+    let card = payload(
+      service: service,
+      accountKey: TopShelfAccountKey.make(from: "https://another-server.local|user:9"))
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: card))
+
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .discard)
+    XCTAssertNil(viewModel.topShelfRoute)
+    XCTAssertTrue(viewModel.recommendNavigation.path.isEmpty)
+    XCTAssertEqual(viewModel.staleTopShelfSignal?.opening, .stale(.foreignAccount))
+
+    XCTAssertEqual(
+      viewModel.handleTopShelfURL(try TopShelfDeepLink.url(for: card), router: router),
+      .stale(.foreignAccount)
+    )
+  }
+
   func testRootNavigationPopRetiresDeferredTaskAndKeepsOrdinaryPushStyle() throws {
     let service = makeService()
     let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
@@ -1362,6 +1891,20 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertNotNil(service.mediaPreloader.peekTask(for: nextRoute.media))
   }
 
+  /// 让排到主线程的续接收尾任务（`Task { @MainActor }`）有机会执行。
+  private func settleMainQueue() async {
+    for _ in 0..<20 { await Task.yield() }
+  }
+
+  private func waitUntil(
+    timeout: TimeInterval = 1, _ condition: @MainActor () -> Bool
+  ) async {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !condition(), Date() < deadline {
+      try? await Task.sleep(for: .milliseconds(2))
+    }
+  }
+
   private func makeService() -> APIService {
     let service = APIService.isolatedTestingInstance()
     let user = Token(
@@ -1377,10 +1920,11 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
 
   private func payload(
     service: APIService, tmdbID: Int? = 42, doubanID: String? = nil, type: String = "电影",
-    origin: TopShelfEntryOrigin = .recommend
+    origin: TopShelfEntryOrigin = .recommend, sessionID: String? = nil, accountKey: String? = nil
   ) -> TopShelfRoutePayload {
     TopShelfRoutePayload(
-      sessionID: service.session.imageNamespace, entryOrigin: origin, source: doubanID == nil ? "themoviedb" : "douban",
+      sessionID: sessionID ?? service.session.imageNamespace, entryOrigin: origin,
+      accountKey: accountKey, source: doubanID == nil ? "themoviedb" : "douban",
       mediaID: nil, mediaIDPrefix: nil, tmdbID: tmdbID, doubanID: doubanID, bangumiID: nil,
       anilistID: nil, imdbID: nil, tvdbID: nil, title: "本地标题", type: type,
       year: "2026", season: nil, posterPath: nil, collectionID: nil,
