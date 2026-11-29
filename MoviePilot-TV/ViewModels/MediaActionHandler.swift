@@ -530,8 +530,12 @@ class MediaActionHandler: ObservableObject {
   ) -> MediaInfo {
     let resolvedSeason: Int?
     switch season {
-    case .some(let value): resolvedSeason = value
-    case .none: resolvedSeason = item.season
+    case .some(let value):
+      resolvedSeason = value
+    case .none:
+      // 默认沿用季号只对 TMDB 主身份成立：其它来源的季号是来源季，
+      // 换成 TMDB 身份后不能直接当 TMDB 季用（未经映射确认的跨来源目标不带季号）。
+      resolvedSeason = item.identity?.source == "themoviedb" ? item.season : nil
     }
     return MediaInfo(
       tmdb_id: tmdbId,

@@ -165,6 +165,30 @@ final class TMDBDetailPreloadTests: XCTestCase {
     XCTAssertEqual(preloadTarget?.season, jumpTarget.season)
   }
 
+  /// 跨来源手动跳「TMDB详情页」：来源季号没有映射确认，不能默认变成 TMDB 季；
+  /// TMDB 主身份的卡片季号本身就是 TMDB 季，照常沿用。
+  @MainActor
+  func testCrossSourceJumpDropsUnconfirmedSourceSeason() {
+    let doubanSeason = MediaInfo(
+      tmdb_id: 456, douban_id: "123", source: "douban", media_id: "123",
+      title: "跨来源剧集", type: "电视剧", year: "2026", season: 2)
+    let crossSource = MediaActionHandler.tmdbJumpTarget(for: doubanSeason, tmdbId: 456)
+
+    XCTAssertEqual(crossSource.identity?.source, "themoviedb", "目标身份已经切到 TMDB")
+    XCTAssertNil(crossSource.season, "来源季号未经映射确认，不能当成 TMDB 季")
+    let wholeSeries = MediaInfo(tmdb_id: 456, source: "themoviedb", type: "电视剧")
+    XCTAssertNil(
+      MediaDetailEpisodeSeasons.navigationSeason(for: wholeSeries, routeMedia: crossSource),
+      "剧集行不能按未确认的来源季选季")
+
+    let tmdbSeason = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "TMDB 剧集", type: "电视剧", year: "2026",
+      season: 3)
+    XCTAssertEqual(
+      MediaActionHandler.tmdbJumpTarget(for: tmdbSeason, tmdbId: 456).season, 3,
+      "TMDB 主身份的季号就是 TMDB 季")
+  }
+
   func testSystemViewExposesTMDBPreloadToggleAndDescription() throws {
     let testFileURL = URL(fileURLWithPath: #filePath)
     let repositoryRoot = testFileURL.deletingLastPathComponent().deletingLastPathComponent()
