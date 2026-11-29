@@ -848,6 +848,8 @@ struct SystemView: View {
       },
       saveDisabled: exploreDefaultDraft.selectedSource == .subscriptionShare && !canConfigureSubscriptions
     )
+    // 进入编辑页即刷新插件目录，避免只打开过本页时沿用旧 filter_ui 保存废弃字段。
+    .task { await exploreDefaultDraft.refreshSources() }
   }
 
   private var exploreDefaultSourcesPage: some View {
@@ -856,7 +858,10 @@ struct SystemView: View {
       focusedItem: $focusedItem,
       optionFocus: { .exploreDefaultSourceOption($0) },
       isSourceDisabled: { $0 == .subscriptionShare && !canConfigureSubscriptions },
-      sourceNote: { exploreDefaultDraft.sourceVisibility[$0.id] == false ? "已隐藏" : nil },
+      sourceNote: { source in
+        if exploreDefaultDraft.sourceVisibility[source.id] == false { return "已隐藏" }
+        return exploreDefaultDraft.unresolvedSourceIDs.contains(source.id) ? "插件已卸载" : nil
+      },
       onSelect: { source in
         if exploreDefaultDraft.selectedSource.id != source.id {
           exploreDefaultDraft.restoreConfiguration(ExploreConfiguration(source: source))

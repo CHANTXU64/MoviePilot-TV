@@ -227,6 +227,47 @@ final class ExploreSourceVisibilityTests: XCTestCase {
     XCTAssertFalse(draft.availableSources.dropFirst().contains { $0.id == "douban" })
   }
 
+  /// 插件被目录移除后，当前选中会停留在旧插件上；迟到的配置变更不得为它重建分页器。
+  func testRemovedPluginSourceRejectsLateConfigurationChange() async throws {
+    ExploreVisibilityURLProtocol.setSources("""
+      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
+        "filter_params":{"sort":"hot"},"filter_ui":[]}]
+      """)
+    let service = makeService()
+    // 只启用插件来源，目录移除后没有可回退来源，selectedSource 会停在旧插件上。
+    let settings = ExploreViewModel(apiService: service, loadsResults: false, sourcePolicy: .contentSettings)
+    settings.saveSourceVisibility(
+      Dictionary(uniqueKeysWithValues: DiscoverSource.allCases.map { ($0.id, false) }))
+
+    let browse = ExploreViewModel(apiService: service)
+    browse.restoreConfiguration(ExploreConfiguration(source: .custom(pluginDescriptor())))
+    await browse.refreshSources()
+    XCTAssertEqual(browse.selectedSource.id, "custom:plug")
+    try await waitForItems(in: browse)
+    // 等首次配置变更的 debounce 结束，避免旧事件干扰后续断言。
+    try await Task.sleep(for: .milliseconds(200))
+
+    ExploreVisibilityURLProtocol.setSources("[]")
+    await browse.refreshSources()
+    XCTAssertTrue(browse.availableSources.isEmpty)
+    XCTAssertNil(browse.paginator)
+
+    let requestCountBefore = ExploreVisibilityURLProtocol.requests.count
+    browse.setPluginFilter("sort", value: .string("new"))
+    try await Task.sleep(for: .milliseconds(350))
+    XCTAssertNil(browse.paginator, "已不在可用列表里的来源不得重建分页器")
+    let lateRequests = ExploreVisibilityURLProtocol.requests.dropFirst(requestCountBefore)
+    XCTAssertFalse(
+      lateRequests.contains { $0.url?.path.contains("plugin/discover/plug") == true },
+      "已卸载插件不得再收到媒体请求")
+  }
+
+  private func pluginDescriptor() -> DiscoverSourceDescriptor {
+    DiscoverSourceDescriptor(
+      name: "插件探索", mediaid_prefix: "plug", api_path: "plugin/discover/plug",
+      filter_params: ["sort": .string("hot")], filter_ui: [], depends: nil)
+  }
+
   private func makeService(subscribe: Bool = false) -> APIService {
     let service = APIService.isolatedTestingInstance()
     var permissions = ["discovery": true]

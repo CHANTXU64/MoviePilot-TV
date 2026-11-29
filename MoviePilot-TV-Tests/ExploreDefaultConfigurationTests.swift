@@ -309,6 +309,124 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     XCTAssertFalse(source.contains(".onChange(of: viewModel.selectedSource)"))
   }
 
+  /// 隐藏的插件默认来源也要用过滤前的目录解析，避免编辑页沿用旧描述保存废弃字段。
+  func testHiddenDefaultPluginSourceRefreshesDescriptorFromCatalog() async throws {
+    let old = DiscoverSourceDescriptor(
+      name: "插件旧名", mediaid_prefix: "plug", api_path: "plugin/discover/old",
+      filter_params: ["sort": .string("hot")], filter_ui: [], depends: nil)
+    var saved = ExploreConfiguration(source: .custom(old))
+    saved.pluginFilterValues = ["sort": .string("hot")]
+    // 用户隐藏该来源；插件随后升级：改名、换路径，filter_params 合同不变。
+    let settings = ExploreViewModel(apiService: makeService(), loadsResults: false, sourcePolicy: .contentSettings)
+    settings.saveSourceVisibility(["custom:plug": false])
+    ExploreVisibilityURLProtocol.setSources("""
+      [{"name":"插件新名","mediaid_prefix":"plug","api_path":"plugin/discover/new",
+        "filter_params":{"sort":"hot"},"filter_ui":[]}]
+      """)
+
+    let draft = ExploreViewModel(
+      apiService: makeService(), configuration: saved, loadsResults: false, sourcePolicy: .defaultSettings)
+    await draft.refreshSources()
+    XCTAssertEqual(draft.selectedSource.title, "插件新名")
+    XCTAssertEqual(draft.selectedSource.descriptor?.api_path, "plugin/discover/new")
+    XCTAssertEqual(draft.pluginFilterValues["sort"], .string("hot"), "合同不变保留保存值")
+    XCTAssertTrue(draft.buildApiPath().hasPrefix("plugin/discover/new"))
+    XCTAssertEqual(draft.availableSources.first?.id, "custom:plug")
+    XCTAssertEqual(draft.sourceVisibility["custom:plug"], false)
+  }
+
+  /// 目录确认插件已不存在时，草稿保留旧描述但必须标为不可用，不能当正常来源继续保存。
+  func testUninstalledPluginSourceMarkedUnresolvedInDraft() async throws {
+    let saved = ExploreConfiguration(source: .custom(makeDescriptor(path: "plugin/discover/gone")))
+    ExploreVisibilityURLProtocol.setSources("[]")
+    let draft = ExploreViewModel(
+      apiService: makeService(), configuration: saved, loadsResults: false, sourcePolicy: .defaultSettings)
+    await draft.refreshSources()
+    XCTAssertTrue(draft.unresolvedSourceIDs.contains("custom:plug"))
+    XCTAssertEqual(draft.availableSources.first?.id, "custom:plug")
+  }
+
+  /// 标记必须随目录整体重算：改选来源或插件重新出现后都不能残留，否则会误标已安装的插件。
+  func testUninstalledPluginMarkerClearsWhenPluginReturnsOrSelectionChanges() async throws {
+    let saved = ExploreConfiguration(source: .custom(makeDescriptor(path: "plugin/discover/gone")))
+    ExploreVisibilityURLProtocol.setSources("[]")
+    let draft = ExploreViewModel(
+      apiService: makeService(), configuration: saved, loadsResults: false, sourcePolicy: .defaultSettings)
+    await draft.refreshSources()
+    XCTAssertTrue(draft.unresolvedSourceIDs.contains("custom:plug"))
+
+    // 改选内置来源：旧插件不再出现在列表，标记随即清除。
+    draft.restoreConfiguration(ExploreConfiguration(source: .themoviedb))
+    XCTAssertFalse(draft.unresolvedSourceIDs.contains("custom:plug"))
+    XCTAssertFalse(draft.availableSources.contains { $0.id == "custom:plug" })
+
+    // 插件重新出现：同一份旧默认草稿刷新后不得残留标记，并换成最新描述。
+    draft.restoreConfiguration(saved)
+    ExploreVisibilityURLProtocol.setSources("""
+      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
+        "filter_params":{"sort":"new"},"filter_ui":[]}]
+      """)
+    await draft.refreshSources()
+    XCTAssertFalse(draft.unresolvedSourceIDs.contains("custom:plug"))
+    XCTAssertEqual(draft.selectedSource.descriptor?.api_path, "plugin/discover/plug")
+  }
+
+  /// 来源行文案：选中行也要能看到来源状态，否则「插件已卸载」永远显示不出来。
+  func testSourceRowShowsSelectionAndStatusTogether() {
+    XCTAssertEqual(
+      ExploreConfigurationSourceListPage.rowValue(isSelected: true, note: "插件已卸载"),
+      "已选择 · 插件已卸载")
+    XCTAssertEqual(
+      ExploreConfigurationSourceListPage.rowValue(isSelected: true, note: "已隐藏"), "已选择 · 已隐藏")
+    XCTAssertEqual(ExploreConfigurationSourceListPage.rowValue(isSelected: true, note: nil), "已选择")
+    XCTAssertEqual(
+      ExploreConfigurationSourceListPage.rowValue(isSelected: false, note: "已隐藏"), "已隐藏")
+    XCTAssertNil(ExploreConfigurationSourceListPage.rowValue(isSelected: false, note: nil))
+  }
+
+  /// 内置默认不依赖插件目录：目录请求失败时仍应在进入探索页时应用。
+  func testBuiltInPendingDefaultAppliesWhenSourceCatalogFails() async throws {
+    var saved = ExploreConfiguration(source: .douban)
+    saved.selectedType = .tvs
+    ExploreViewModel.saveDefaultConfiguration(saved)
+
+    ExploreVisibilityURLProtocol.setSources("[]", statusCode: 503)
+    let browse = ExploreViewModel(apiService: makeService())
+    await browse.refreshSources()
+    XCTAssertEqual(browse.selectedSource.id, "douban")
+    XCTAssertEqual(browse.selectedType, .tvs)
+    XCTAssertFalse(UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey))
+  }
+
+  /// 来源被隐藏时不能应用默认，也不能把 pending 丢掉。
+  func testPendingDefaultRetainedWhileSourceHidden() async throws {
+    ExploreViewModel.saveDefaultConfiguration(ExploreConfiguration(source: .douban))
+    let settings = ExploreViewModel(apiService: makeService(), loadsResults: false, sourcePolicy: .contentSettings)
+    settings.saveSourceVisibility(["douban": false])
+
+    let browse = ExploreViewModel(apiService: makeService())
+    await browse.refreshSources()
+    XCTAssertNotEqual(browse.selectedSource.id, "douban")
+    XCTAssertTrue(
+      UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey),
+      "来源被隐藏时保留 pending，等可用后再应用")
+
+    settings.saveSourceVisibility(["douban": true])
+    await browse.refreshSources()
+    XCTAssertEqual(browse.selectedSource.id, "douban")
+    XCTAssertFalse(UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey))
+  }
+
+  /// 接线守卫：进入默认配置编辑页必须刷新插件目录，避免只打开过本页时用旧描述保存筛选。
+  /// 统计源码只能证明接线，实际刷新时序、焦点与视觉仍须运行验收。
+  func testDefaultConfigPageRefreshesCatalogOnEntryInSource() throws {
+    let url = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent()
+      .appendingPathComponent("MoviePilot-TV/Views/Pages/SystemView.swift")
+    let source = try String(contentsOf: url)
+    XCTAssertTrue(source.contains(".task { await exploreDefaultDraft.refreshSources() }"))
+  }
+
   private func makeDescriptor(path: String) -> DiscoverSourceDescriptor {
     DiscoverSourceDescriptor(
       name: "插件探索", mediaid_prefix: "plug", api_path: path,

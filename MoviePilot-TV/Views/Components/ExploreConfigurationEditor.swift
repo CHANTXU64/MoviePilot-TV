@@ -77,13 +77,21 @@ struct ExploreConfigurationSourceListPage: View {
   let sourceNote: (DiscoverSource) -> String?
   let onSelect: (DiscoverSource) -> Void
 
+  /// 行右侧文案：选中行也要带上来源状态（如「已选择 · 插件已卸载」），否则状态标永远看不到。
+  nonisolated static func rowValue(isSelected: Bool, note: String?) -> String? {
+    guard isSelected else { return note }
+    return note.map { "已选择 · \($0)" } ?? "已选择"
+  }
+
   var body: some View {
     SettingsSection(nil) {
       ForEach(viewModel.availableSources) { source in
         Button { onSelect(source) } label: {
           SettingsRowLabel(
             source.title,
-            value: viewModel.selectedSource.id == source.id ? "已选择" : sourceNote(source))
+            value: Self.rowValue(
+              isSelected: viewModel.selectedSource.id == source.id,
+              note: sourceNote(source)))
         }
         .disabled(isSourceDisabled(source))
         .focused($focusedItem, equals: optionFocus(source.id))

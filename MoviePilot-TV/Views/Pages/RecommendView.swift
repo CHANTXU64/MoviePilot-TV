@@ -90,7 +90,7 @@ private struct RecommendRootContent: View {
           }
         )
       } else if viewModel.filteredShelves.isEmpty {
-        VStack(spacing: 24) {
+        VStack(spacing: 32) {
           if !viewModel.visibleCategories.isEmpty {
             CategoryPickerView(
               categories: viewModel.visibleCategories,
@@ -100,11 +100,11 @@ private struct RecommendRootContent: View {
               viewModel.onCategoryChanged()
             }
           }
-          Text("没有已启用的推荐货架")
-            .font(.headline)
-            .foregroundStyle(.secondary)
+          EmptyDataView(
+            title: "没有已启用的推荐货架",
+            systemImage: AppSymbol.tabRecommend,
+            description: "前往 设置 → 推荐页 → 内容与顺序 开启")
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
         // 在 Paginator 初始化完成前显示加载指示器
         FirstLoadIndicator(minHeight: nil, maxHeight: .infinity)

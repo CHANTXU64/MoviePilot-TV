@@ -77,15 +77,10 @@ private struct ExploreRootContent: View {
             }
           )
         } else if viewModel.availableSources.isEmpty {
-          VStack(spacing: 24) {
-            Text("没有已启用的探索数据源")
-              .font(.headline)
-              .foregroundStyle(.secondary)
-            Text("前往 设置 → 探索页 → 内容与顺序 开启")
-              .font(.callout)
-              .foregroundStyle(.secondary)
-          }
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          EmptyDataView(
+            title: "没有已启用的探索数据源",
+            systemImage: AppSymbol.tabExplore,
+            description: "前往 设置 → 探索页 → 内容与顺序 开启")
         } else {
           // 在 Paginator 初始化完成前显示加载指示器
           FirstLoadIndicator(minHeight: nil, maxHeight: .infinity)
@@ -100,7 +95,7 @@ private struct ExploreRootContent: View {
     .onAppear { viewModel.reloadLocalConfig() }
     .task(id: isSelected) {
       guard isSelected else { return }
-      // 刷新来源并由 VM 在成功取得权威来源后消费默认（失败/取消保留 pending）。
+      // 刷新来源：目录成功时消费插件默认，失败时仍应用不依赖插件描述的内置默认。
       await viewModel.refreshSources()
     }
   }

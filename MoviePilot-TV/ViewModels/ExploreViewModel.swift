@@ -540,6 +540,8 @@ class ExploreViewModel: ObservableObject {
   @Published private(set) var availableSources: [DiscoverSource] = []
   @Published private(set) var sourceVisibility: [String: Bool] = [:]
   @Published private(set) var sourceOrder: [String] = []
+  /// 默认配置草稿里已从插件目录消失、只能沿用本地旧描述的来源 id。
+  @Published private(set) var unresolvedSourceIDs: Set<String> = []
 
   // TheMovieDb 筛选参数
   var tmdbSortBy: String {
@@ -682,6 +684,9 @@ class ExploreViewModel: ObservableObject {
   /// removeDuplicates 做去重（元组不满足 Equatable 协议，无法直接入链）。
   private var lastPaginatorReloadKey: String?
 
+  /// 在途的来源目录刷新：多个入口同时进入时复用，避免旧响应覆盖新目录。
+  private var sourceRefreshTask: Task<Void, Never>?
+
   init(
     apiService: APIService = .shared,
     configuration: ExploreConfiguration = ExploreConfiguration(),
@@ -707,8 +712,13 @@ class ExploreViewModel: ObservableObject {
       // 遵循 Equatable 协议（元组不满足），故在 sink 内按上一对键手动去重。
       .map { [unowned self] _ in (sourceID: self.selectedSource.id, path: self.buildApiPath()) }
       .sink { [unowned self] ownerAndPath in
-        // debounce 陈旧触发时来源可能已被用户隐藏，就地重验显隐。
-        guard self.sourceVisibility[self.selectedSource.id] != false else { return }
+        // debounce 陈旧触发时来源可能已被隐藏或从插件目录移除。已确认过目录（首次加载成功）后，
+        // 只有仍在可用列表里的来源才允许重建分页器，避免为已卸载插件继续请求旧接口；
+        // 首次加载完成前目录不作数，保持原有行为。
+        guard self.sourceVisibility[ownerAndPath.sourceID] != false,
+          !self.hasCompletedFirstSourceLoad
+            || self.availableSources.contains(where: { $0.id == ownerAndPath.sourceID })
+        else { return }
         let reloadKey = "\(ownerAndPath.sourceID)\u{0}\(ownerAndPath.path)"
         guard self.lastPaginatorReloadKey != reloadKey else { return }
         self.lastPaginatorReloadKey = reloadKey
@@ -1189,12 +1199,16 @@ class ExploreViewModel: ObservableObject {
     defaults.set(true, forKey: defaultPendingKey)
   }
 
-  nonisolated static func consumePendingDefault(defaults: UserDefaults = .standard) -> ExploreConfiguration? {
+  /// 读取待应用的默认配置但不消费；能否应用由调用方按当前目录/显隐判定。
+  nonisolated static func pendingDefault(defaults: UserDefaults = .standard) -> ExploreConfiguration? {
     guard defaults.bool(forKey: defaultPendingKey),
       let config = storedDefaultConfiguration(defaults: defaults)
     else { return nil }
-    defaults.removeObject(forKey: defaultPendingKey)
     return config
+  }
+
+  nonisolated static func clearPendingDefault(defaults: UserDefaults = .standard) {
+    defaults.removeObject(forKey: defaultPendingKey)
   }
 
   /// 探索页 VM：冷启动读取持久化默认。供 StateObject autoclosure 延迟到首次使用才解码。
@@ -1240,10 +1254,16 @@ class ExploreViewModel: ObservableObject {
   }
 
   /// 保存新默认后，下次进入探索页应用一次；普通 Tab 切换不打断会话内筛选。
-  /// 须在 refreshSources 之后调用，用最新来源快照解析，避免按旧快照回退。
-  func consumePendingDefaultIfNeeded() {
-    guard sourcePolicy == .browse, let pending = Self.consumePendingDefault() else { return }
+  /// 须在 refreshSources/applySources 之后调用，用最新来源列表解析。
+  /// - Parameter catalogLoaded: 本次是否成功取得插件目录。目录失败时只应用内置默认：
+  ///   内置来源、类型和筛选可以只靠本地配置解析；插件默认依赖最新描述，保留 pending 等下次成功再应用。
+  func consumePendingDefaultIfNeeded(catalogLoaded: Bool = true) {
+    guard sourcePolicy == .browse, let pending = Self.pendingDefault() else { return }
+    guard catalogLoaded || pending.selectedSource.descriptor == nil else { return }
+    // 来源被隐藏或已从目录移除时不能应用；保留 pending，避免默认被静默丢弃。
+    guard availableSources.contains(where: { $0.id == pending.selectedSource.id }) else { return }
     restoreConfiguration(pending)
+    Self.clearPendingDefault()
   }
 
   func setPluginFilter(_ field: String, value: JSONValue) {
@@ -1281,6 +1301,22 @@ class ExploreViewModel: ObservableObject {
   }
 
   func refreshSources() async {
+    // 设置页的默认配置编辑页与来源页可能几乎同时进入：复用同一次在途请求，
+    // 避免先发后到的旧响应覆盖刚拿到的插件目录。
+    if let inFlight = sourceRefreshTask {
+      await inFlight.value
+      return
+    }
+    let task = Task { [weak self] in
+      guard let self else { return }
+      await self.performSourceRefresh()
+    }
+    sourceRefreshTask = task
+    await task.value
+    sourceRefreshTask = nil
+  }
+
+  private func performSourceRefresh() async {
     loadLocalConfig()
     guard apiService.canAccess(.discovery) else {
       applySources()
@@ -1294,9 +1330,8 @@ class ExploreViewModel: ObservableObject {
       )
       hasCompletedFirstSourceLoad = true
       applySources()
-      // 仅在取得权威来源列表后消费默认；失败/取消保留 pending，待下次成功再应用，
-      // 避免按旧快照把新插件当作不存在而回退、丢失本次默认应用机会。
-      consumePendingDefaultIfNeeded()
+      // 仅在取得权威来源目录后消费插件默认；失败/取消保留 pending，待下次成功再应用。
+      consumePendingDefaultIfNeeded(catalogLoaded: true)
     } catch {
       Logger.error("动态发现来源加载失败: \(error)")
       extraSourceSnapshot = Self.updatedExtraSourceSnapshot(
@@ -1304,6 +1339,8 @@ class ExploreViewModel: ObservableObject {
         response: nil
       )
       applySources()
+      // 目录故障不影响内置默认：内置来源、类型和筛选不依赖插件描述。
+      consumePendingDefaultIfNeeded(catalogLoaded: false)
     }
     hasHandledFirstActivation = true
   }
@@ -1335,28 +1372,28 @@ class ExploreViewModel: ObservableObject {
       sources = ContentOrdering.orderedVisibleIDs(stored: sourceOrder, current: sources.map(\.id))
         .compactMap { byID[$0] }
     }
+    // 过滤前的完整目录：默认配置草稿的当前来源即使被隐藏，也要用最新插件描述解析，
+    // 否则编辑页会继续展示旧 filter_ui 并保存废弃字段。
+    let catalog = sources
     if sourcePolicy == .browse || sourcePolicy == .defaultSettings {
       sources = sources.filter { sourceVisibility[$0.id] != false }
     }
 
     if !loadsResults {
       if let latest = sources.first(where: { $0.id == selectedSource.id }) {
-        let previousDescriptor = selectedSource.descriptor
-        selectedSource = latest
-        if let descriptor = latest.descriptor {
-          if sourcePolicy == .defaultSettings {
-            // 与浏览页同一合同语义：filter_params 不变保留保存值，变化重置新默认，
-            // 避免编辑页保存废弃字段绕过浏览页修复。Top Shelf 保持原有合并行为。
-            if previousDescriptor?.filter_params != descriptor.filter_params {
-              pluginFilterValues = descriptor.filter_params
-            }
-          } else {
-            pluginFilterValues = descriptor.filter_params.merging(pluginFilterValues) { _, saved in saved }
-          }
-          pluginFilterControls = PluginFilterControlParser.parse(descriptor.filter_ui)
-        }
+        applyDescriptor(of: latest)
+      } else if let latest = catalog.first(where: { $0.id == selectedSource.id }) {
+        // 插件仍在目录里、只是被隐藏：换成最新描述后插回列表，由列表标注「已隐藏」。
+        applyDescriptor(of: latest)
+        sources.insert(latest, at: 0)
       } else {
+        // 目录确认不存在：沿用旧描述供草稿继续展示，由列表提示它已不可用。
         sources.insert(selectedSource, at: 0)
+      }
+      let unresolved = Self.unresolvedCustomSourceIDs(
+        in: sources, catalog: catalog, catalogLoaded: hasCompletedFirstSourceLoad)
+      if unresolvedSourceIDs != unresolved {
+        unresolvedSourceIDs = unresolved
       }
       availableSources = sources
       return
@@ -1364,6 +1401,36 @@ class ExploreViewModel: ObservableObject {
 
     availableSources = sources
     reconcileBrowseSelection()
+  }
+
+  /// 列表里没有目录描述的自定义来源（插件已卸载）。每次整体重算，插件重新出现后自动清除标记。
+  nonisolated static func unresolvedCustomSourceIDs(
+    in sources: [DiscoverSource], catalog: [DiscoverSource], catalogLoaded: Bool
+  ) -> Set<String> {
+    guard catalogLoaded else { return [] }
+    let catalogIDs = Set(catalog.map(\.id))
+    return Set(
+      sources.compactMap { source -> String? in
+        guard case .custom = source, !catalogIDs.contains(source.id) else { return nil }
+        return source.id
+      })
+  }
+
+  /// 用目录里的最新来源描述替换草稿/编辑页的当前来源。
+  /// 插件筛选值按合同处理：filter_params 不变保留已保存值，变化重置为新默认。
+  /// Top Shelf 保持原有的 filter_params 合并行为。
+  private func applyDescriptor(of latest: DiscoverSource) {
+    let previousDescriptor = selectedSource.descriptor
+    selectedSource = latest
+    guard let descriptor = latest.descriptor else { return }
+    if sourcePolicy == .defaultSettings {
+      if previousDescriptor?.filter_params != descriptor.filter_params {
+        pluginFilterValues = descriptor.filter_params
+      }
+    } else {
+      pluginFilterValues = descriptor.filter_params.merging(pluginFilterValues) { _, saved in saved }
+    }
+    pluginFilterControls = PluginFilterControlParser.parse(descriptor.filter_ui)
   }
 
   private func reconcileBrowseSelection() {
