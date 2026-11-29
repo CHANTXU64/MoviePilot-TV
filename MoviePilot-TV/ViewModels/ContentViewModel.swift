@@ -58,6 +58,8 @@ class ContentViewModel: ObservableObject {
   private let appVersion: String
   private let compatibilityRegistry: BackendCompatibilityRegistry
   private var cancellables = Set<AnyCancellable>()
+  /// 换栈时要续接的入口；等 `$session` 赋值生效后再入栈（willSet 里取的预载器属于旧作用域）。
+  private var deferredRehandoffRoute: PendingTopShelfRoute?
   private var didPrepareStartup = false
   private var isRefreshingStartupSession = false
   private var backendVersionCheckKey: BackendVersionCheckKey?
@@ -100,7 +102,6 @@ class ContentViewModel: ObservableObject {
         self.isLoggedIn = session.token != nil
         self.currentUser = session.currentUser
         self.sessionUIIdentity = session.uiIdentity
-        var interruptedRoute: PendingTopShelfRoute?
         if let route = self.topShelfRoute {
           // 一律用本次发布的 `session` 判定：`$session` 的 sink 在 willSet 阶段执行，
           // 这里读 `apiService.profileKey` 拿到的还是上一个账号。
@@ -114,10 +115,10 @@ class ContentViewModel: ObservableObject {
           )
           if decision.disposition == .discard {
             self.dropTopShelfOpening(decision.rejection ?? .staleSession)
-          } else if sessionChanged {
-            // 账号没变、目标 Tab 还在，只是权限指纹变了：栈会整棵换掉，
-            // 但用户这次点击仍然有效，交给新栈重新交接，不能悄悄丢掉。
-            interruptedRoute = route
+          } else if sessionChanged, self.isOpeningTopShelf {
+            // 账号没变、目标 Tab 还在，只是权限指纹变了：栈会整棵换掉。
+            // 只续接还没完成的交接（`isOpeningTopShelf`），已完成的详情不能被重放。
+            self.deferredRehandoffRoute = route
           }
         }
         if sessionChanged {
@@ -125,7 +126,12 @@ class ContentViewModel: ObservableObject {
           self.exploreNavigation.retire()
           self.recommendNavigation = ImageNavigationCoordinator(apiService: self.apiService)
           self.exploreNavigation = ImageNavigationCoordinator(apiService: self.apiService)
-          if let interruptedRoute { self.rehandOffTopShelfRoute(interruptedRoute) }
+          if self.deferredRehandoffRoute != nil {
+            // 这里还在 `$session` 的 willSet 里，`apiService.session` 尚未生效：
+            // 此刻取预载器会拿到旧 `SessionScope`，任务随旧作用域一起被取消。
+            // 等会话赋值完成后（下一个主线程任务）再入栈。
+            Task { @MainActor [weak self] in self?.performDeferredRehandoff() }
+          }
         }
         self.selectedTab = Self.resolvedSelectedTab(
           sessionChanged ? (self.topShelfRoute?.targetTab ?? .home) : self.selectedTab,
@@ -268,6 +274,8 @@ class ContentViewModel: ObservableObject {
       return
     }
     guard isOpeningTopShelf, topShelfRoute != nil else { return }
+    // 回前台时补一次：换栈或启动校验挂起的入口这时可能已经可以入栈了。
+    if needsTopShelfResume { resumePendingTopShelfOpening() }
     startTopShelfOpeningWatchdog()
   }
 
@@ -321,6 +329,8 @@ class ContentViewModel: ObservableObject {
 
   /// 先准备目标栈，再发布 Tab 选择；目标 View 首次挂载时路径已经包含详情。
   func acceptTopShelfRoute(_ route: PendingTopShelfRoute) -> TopShelfNavigationDisposition {
+    // 弹窗延迟的入口可能在换会话之后才走到这里，入栈前再按当前会话校验一次本地缓存。
+    let route = routeForCurrentSession(route)
     let decision = topShelfDecision(for: route)
     let disposition = decision.disposition
     if disposition == .open || disposition == .preview {
@@ -398,23 +408,63 @@ class ContentViewModel: ObservableObject {
     reportStaleTopShelf(rejection)
   }
 
-  /// 会话身份变化会整棵替换导航栈。账号没变、目标 Tab 还在时，把还没完成的入口在新栈里
-  /// 重新交接；旧会话的本地海报与详情缓存不能带过来（它们按会话号分区）。
+  /// 换栈后续接还没完成的入口。调用点排在会话赋值之后，此时取到的预载器才属于新作用域。
+  private func performDeferredRehandoff() {
+    guard let route = deferredRehandoffRoute else { return }
+    deferredRehandoffRoute = nil
+    rehandOffTopShelfRoute(route)
+  }
+
+  /// 只续接还没完成的交接；已经呈现过的详情不能被重放。
+  /// 旧会话写下的本地海报与详情缓存不随入口带进新会话。
   private func rehandOffTopShelfRoute(_ route: PendingTopShelfRoute) {
-    guard
-      let rebuilt = PendingTopShelfRoute(
-        id: route.id, payload: route.payload, localPosterURL: nil, cachedContent: nil)
-    else {
+    guard isOpeningTopShelf, topShelfRoute?.id == route.id else { return }
+    // 弹窗或转场里不适合塞详情页：这次入口直接放弃，避免交接状态一直挂着。
+    guard !PresentationReadyAction.isModalPresenting else {
+      dropTopShelfOpening(.sessionReplaced)
+      return
+    }
+    guard let rebuilt = PendingTopShelfRoute(id: route.id, payload: route.payload) else {
       dropTopShelfOpening(.staleSession)
       return
     }
     Logger.warning("[TopShelf] 会话身份变化，在新栈里重新交接外部入口")
     topShelfRoute = rebuilt
-    isOpeningTopShelf = true
-    navigation(for: rebuilt.targetTab).openExternal(
-      rebuilt.navigationEntry, startsMediaLoad: !isPreparingStartupSession)
-    selectedTab = rebuilt.targetTab
-    startTopShelfOpeningWatchdog()
+    resumePendingTopShelfOpening()
+  }
+
+  /// 已接受、但还没入栈：启动校验未完成（`.wait`）或安全弹窗正在呈现时先挂起，
+  /// 条件成熟后再放回当前栈。`ContentView` 的呈现就绪回调也会驱动这里。
+  var needsTopShelfResume: Bool {
+    guard isOpeningTopShelf, let route = topShelfRoute else { return false }
+    return navigation(for: route.targetTab).topEntryID != route.id
+  }
+
+  func resumePendingTopShelfOpening() {
+    guard needsTopShelfResume, let route = topShelfRoute else { return }
+    guard !PresentationReadyAction.isModalPresenting else { return }
+    let decision = topShelfDecision(for: route)
+    switch decision.disposition {
+    case .discard:
+      dropTopShelfOpening(decision.rejection ?? .staleSession)
+    case .wait:
+      return
+    case .open, .preview:
+      navigation(for: route.targetTab).openExternal(
+        routeForCurrentSession(route).navigationEntry,
+        startsMediaLoad: !isPreparingStartupSession)
+      selectedTab = route.targetTab
+      startTopShelfOpeningWatchdog()
+    }
+  }
+
+  /// 入栈前按当前会话校验本地缓存：弹窗延迟或换栈期间可能已经换过会话，
+  /// 旧会话的详情和海报不能带进新会话，否则详情页会跳过完整详情请求。
+  private func routeForCurrentSession(_ route: PendingTopShelfRoute) -> PendingTopShelfRoute {
+    guard route.payload.sessionID != apiService.session.imageNamespace,
+      route.cachedContent != nil || route.localPosterURL != nil
+    else { return route }
+    return PendingTopShelfRoute(id: route.id, payload: route.payload) ?? route
   }
 
   /// 只上报，不重复打日志：调用点已经记录了具体原因和两个会话号。
@@ -480,6 +530,8 @@ class ContentViewModel: ObservableObject {
         cancelTopShelfOpening()
         reportStaleTopShelf(rejection)
       }
+      // 启动校验期间只能 `.wait` 的入口，现在可以入栈了。
+      resumePendingTopShelfOpening()
     } else {
       isPreparingStartupSession = false
     }

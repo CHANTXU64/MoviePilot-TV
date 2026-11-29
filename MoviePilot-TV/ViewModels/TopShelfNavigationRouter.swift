@@ -115,6 +115,9 @@ nonisolated enum TopShelfNavigationRejection: String, Equatable, Sendable {
   case foreignAccount
   case staleSession
   case tabUnavailable
+  /// 账号没变，但会话身份变了（权限指纹），且当前有弹窗/转场无法干净续接：入口放弃。
+  /// 卡片本身仍然有效，货架由 `TopShelfManager` 的会话变更流程重建，不需要提示用户。
+  case sessionReplaced
 }
 
 nonisolated struct TopShelfNavigationDecision: Equatable {

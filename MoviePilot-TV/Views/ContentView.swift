@@ -125,6 +125,8 @@ struct ContentView: View {
   private func reconcileTopShelfRoute() {
     // 深链可能未激活时到达；此时就交接，让 TabView 首次挂载即停在目标 Tab，避免弹回媒体库。
     viewModel.reconcileTopShelfRoute(router: topShelfNavigationRouter)
+    // 已接受但还没入栈的入口（启动校验/换栈/弹窗挂起）在这里补一次入栈。
+    viewModel.resumePendingTopShelfOpening()
     updateTopShelfPriority()
   }
 }
