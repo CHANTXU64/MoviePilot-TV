@@ -221,6 +221,36 @@ final class TopShelfNavigationRouterTests: XCTestCase {
     XCTAssertEqual(TopShelfDeepLink.payload(from: url)?.accountKey, "0011223344556677")
   }
 
+  /// 冷启动只有令牌、用户资料还没恢复时，当前账号标识为空。这时不能把卡片当过期消费掉，
+  /// 否则随后恢复出同一账号，详情也不会再打开；启动校验结束后仍无法判定才按过期处理。
+  func testPolicyWaitsForAccountRecoveryBeforeExpiringTheCard() throws {
+    var payload = routePayload(sessionID: "session-before-restore")
+    payload.accountKey = "0011223344556677"
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload))
+
+    let waiting = TopShelfNavigationPolicy.decision(
+      for: route,
+      isPreparingStartupSession: true,
+      isLoggedIn: true,
+      currentSessionID: "session-current",
+      currentAccountKey: nil,
+      visibleTabs: [.home, .recommend, .system]
+    )
+    XCTAssertEqual(waiting.disposition, .wait)
+    XCTAssertNil(waiting.rejection)
+
+    let expired = TopShelfNavigationPolicy.decision(
+      for: route,
+      isPreparingStartupSession: false,
+      isLoggedIn: true,
+      currentSessionID: "session-current",
+      currentAccountKey: nil,
+      visibleTabs: [.home, .recommend, .system]
+    )
+    XCTAssertEqual(expired.disposition, .discard)
+    XCTAssertEqual(expired.rejection, .staleSession)
+  }
+
   private func routePayload(sessionID: String) -> TopShelfRoutePayload {
     TopShelfRoutePayload(
       sessionID: sessionID, entryOrigin: .recommend,

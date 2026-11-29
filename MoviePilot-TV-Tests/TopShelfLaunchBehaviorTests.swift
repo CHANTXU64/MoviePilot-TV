@@ -609,7 +609,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     service.mediaPreloader.clearAll()
 
     let coldRouter = TopShelfNavigationRouter(store: TopShelfSharedStore(containerURL: directory))
-    XCTAssertTrue(coldRouter.handle(item.displayURL))
+    XCTAssertTrue(coldRouter.handle(item.displayURL, currentSessionID: service.session.imageNamespace))
     let route = try XCTUnwrap(coldRouter.pendingRoute)
     XCTAssertEqual(route.cachedContent?.detail.overview, "完整简介")
     XCTAssertEqual(route.cachedContent?.detail.runtime, 123)
@@ -618,6 +618,10 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertEqual(background.width, 2560)
     XCTAssertEqual(background.height, 1440)
     XCTAssertEqual(route.cachedContent?.backgroundIsPoster, false)
+    // 同账号但换了会话：卡片仍可打开，但不能把旧会话写下的完整详情/背景图带进新会话。
+    XCTAssertTrue(coldRouter.handle(item.displayURL, currentSessionID: "another-session"))
+    XCTAssertNil(coldRouter.pendingRoute?.cachedContent, "跨会话不复用旧详情缓存")
+    XCTAssertNil(coldRouter.pendingRoute?.localPosterURL, "跨会话不复用旧海报缓存")
     let coordinator = ImageNavigationCoordinator(
       apiService: service, initialEntry: route.navigationEntry, startsInitialMediaLoad: false
     )
@@ -641,7 +645,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       ))
     try FileManager.default.removeItem(at: XCTUnwrap(route.cachedContent?.backgroundURL))
     XCTAssertNil(store.cachedContent(for: storedPayload, at: Date()))
-    XCTAssertTrue(coldRouter.handle(item.displayURL))
+    XCTAssertTrue(coldRouter.handle(item.displayURL, currentSessionID: service.session.imageNamespace))
     XCTAssertNil(coldRouter.pendingRoute?.cachedContent, "被系统清理后正常降级，不使用失效的图片路径")
   }
 
@@ -1297,7 +1301,10 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
   /// 回归：同一账号只改权限时，`$session` 发布会把导航栈整棵换掉（retire + 换新）。
   /// 卡片按账号仍然有效，但入口必须跟着栈一起撤销，否则 route 还在、栈已经没了，
   /// 看门狗永远等不到 `topEntryID`，`isOpeningTopShelf` 卡死、货架同步被永久压住。
-  func testPermissionRefreshWithAccountScopedCardStillEndsTheHandoff() throws {
+  /// 回归：同一账号只改权限时，`$session` 发布会把导航栈整棵换掉。
+  /// 入口本身仍然有效（账号没变、目标 Tab 还在）：必须在新栈里重新交接，
+  /// 既不能留下"route 还在、栈没了"的卡死，也不能把用户这次点击丢掉。
+  func testPermissionRefreshRehandsOffAccountScopedCardIntoNewStack() throws {
     let service = makeService()
     let viewModel = ContentViewModel(
       apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
@@ -1306,6 +1313,8 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
         payload: payload(
           service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+    let retired = viewModel.recommendNavigation
+    XCTAssertEqual(retired.path.count, 1)
     XCTAssertTrue(viewModel.isOpeningTopShelf)
 
     service.replaceSessionForTesting(
@@ -1315,9 +1324,13 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
         permissions: ["discovery": true, "search": true, "subscribe": true, "manage": true],
         user_id: 901, user_name: "launch-user", avatar: nil))
 
-    XCTAssertNil(viewModel.topShelfRoute)
-    XCTAssertFalse(viewModel.isOpeningTopShelf)
-    XCTAssertEqual(viewModel.staleTopShelfSignal?.opening, .stale(.sessionReplaced))
+    XCTAssertFalse(retired === viewModel.recommendNavigation, "会话身份变化会整棵换栈")
+    XCTAssertTrue(retired.path.isEmpty)
+    XCTAssertEqual(viewModel.recommendNavigation.path.count, 1, "新栈里要重新交接同一个详情入口")
+    XCTAssertEqual(viewModel.recommendNavigation.topEntryID, route.id)
+    XCTAssertEqual(viewModel.topShelfRoute?.id, route.id)
+    XCTAssertTrue(viewModel.isOpeningTopShelf)
+    XCTAssertNil(viewModel.staleTopShelfSignal, "账号没变，不应该提示卡片过期")
   }
 
   /// 跨账号卡片必须丢弃，但不能安静地丢掉：调用方要拿到 stale 才能重建货架。

@@ -100,6 +100,7 @@ class ContentViewModel: ObservableObject {
         self.isLoggedIn = session.token != nil
         self.currentUser = session.currentUser
         self.sessionUIIdentity = session.uiIdentity
+        var interruptedRoute: PendingTopShelfRoute?
         if let route = self.topShelfRoute {
           // 一律用本次发布的 `session` 判定：`$session` 的 sink 在 willSet 阶段执行，
           // 这里读 `apiService.profileKey` 拿到的还是上一个账号。
@@ -111,12 +112,12 @@ class ContentViewModel: ObservableObject {
             currentAccountKey: TopShelfAccountKey.make(from: session.profileKey),
             visibleTabs: Self.visibleTabs(for: session.currentUser)
           )
-          // `sessionChanged` 会把两个导航栈整棵换掉，入口连同详情页一起消失；
-          // 这时留着 route 只会让交接永远等一个不存在的栈（看门狗也因此卡死）。
           if decision.disposition == .discard {
             self.dropTopShelfOpening(decision.rejection ?? .staleSession)
           } else if sessionChanged {
-            self.dropTopShelfOpening(.sessionReplaced)
+            // 账号没变、目标 Tab 还在，只是权限指纹变了：栈会整棵换掉，
+            // 但用户这次点击仍然有效，交给新栈重新交接，不能悄悄丢掉。
+            interruptedRoute = route
           }
         }
         if sessionChanged {
@@ -124,6 +125,7 @@ class ContentViewModel: ObservableObject {
           self.exploreNavigation.retire()
           self.recommendNavigation = ImageNavigationCoordinator(apiService: self.apiService)
           self.exploreNavigation = ImageNavigationCoordinator(apiService: self.apiService)
+          if let interruptedRoute { self.rehandOffTopShelfRoute(interruptedRoute) }
         }
         self.selectedTab = Self.resolvedSelectedTab(
           sessionChanged ? (self.topShelfRoute?.targetTab ?? .home) : self.selectedTab,
@@ -278,7 +280,10 @@ class ContentViewModel: ObservableObject {
   func handleTopShelfURL(
     _ url: URL, router: TopShelfNavigationRouter
   ) -> TopShelfURLOpening {
-    guard router.handle(url), let route = router.pendingRoute else { return .unrecognized }
+    guard
+      router.handle(url, currentSessionID: apiService.session.imageNamespace),
+      let route = router.pendingRoute
+    else { return .unrecognized }
     if CostlyModalPresentation.isPresenting {
       Logger.warning("[TopShelf] 贵弹窗呈现中，放弃本次外部入口")
       router.consume(id: route.id)
@@ -382,7 +387,7 @@ class ContentViewModel: ObservableObject {
     endTopShelfPresentation()
   }
 
-  /// 撤销进行中的外部入口。栈要被整棵替换、账号或权限变了、卡片过期时都走这里：
+  /// 撤销进行中的外部入口。账号/权限变了、卡片过期时都走这里：
   /// 只清 route 不清交接状态会留下永久 `isOpeningTopShelf`，只清状态不留 route 会永久卡住看门狗。
   private func dropTopShelfOpening(_ rejection: TopShelfNavigationRejection) {
     Logger.warning("[TopShelf] 撤销进行中的外部入口：\(rejection.rawValue)")
@@ -391,6 +396,25 @@ class ContentViewModel: ObservableObject {
     topShelfOpeningWatchdog?.cancel()
     topShelfOpeningWatchdog = nil
     reportStaleTopShelf(rejection)
+  }
+
+  /// 会话身份变化会整棵替换导航栈。账号没变、目标 Tab 还在时，把还没完成的入口在新栈里
+  /// 重新交接；旧会话的本地海报与详情缓存不能带过来（它们按会话号分区）。
+  private func rehandOffTopShelfRoute(_ route: PendingTopShelfRoute) {
+    guard
+      let rebuilt = PendingTopShelfRoute(
+        id: route.id, payload: route.payload, localPosterURL: nil, cachedContent: nil)
+    else {
+      dropTopShelfOpening(.staleSession)
+      return
+    }
+    Logger.warning("[TopShelf] 会话身份变化，在新栈里重新交接外部入口")
+    topShelfRoute = rebuilt
+    isOpeningTopShelf = true
+    navigation(for: rebuilt.targetTab).openExternal(
+      rebuilt.navigationEntry, startsMediaLoad: !isPreparingStartupSession)
+    selectedTab = rebuilt.targetTab
+    startTopShelfOpeningWatchdog()
   }
 
   /// 只上报，不重复打日志：调用点已经记录了具体原因和两个会话号。

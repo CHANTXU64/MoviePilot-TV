@@ -48,12 +48,16 @@ final class TopShelfNavigationRouter: ObservableObject {
   }
 
   @discardableResult
-  func handle(_ url: URL) -> Bool {
-    guard let payload = TopShelfDeepLink.payload(from: url),
+  func handle(_ url: URL, currentSessionID: String? = nil) -> Bool {
+    guard let payload = TopShelfDeepLink.payload(from: url) else { return false }
+    // 本地海报和详情缓存按会话号分区：同账号的旧卡片仍然可以打开，但不能把旧会话写下的
+    // 完整详情、背景图当成本会话的已准备内容——那样详情页会跳过请求，显示另一个批次的旧数据。
+    let reusesLocalCache = currentSessionID == payload.sessionID
+    guard
       let route = PendingTopShelfRoute(
         payload: payload,
-        localPosterURL: store?.previewImageURL(for: payload, at: Date()),
-        cachedContent: store?.cachedContent(for: payload, at: Date())
+        localPosterURL: reusesLocalCache ? store?.previewImageURL(for: payload, at: Date()) : nil,
+        cachedContent: reusesLocalCache ? store?.cachedContent(for: payload, at: Date()) : nil
       )
     else { return false }
     pendingRoute = route
@@ -111,9 +115,6 @@ nonisolated enum TopShelfNavigationRejection: String, Equatable, Sendable {
   case foreignAccount
   case staleSession
   case tabUnavailable
-  /// 账号没变，但会话身份变了（权限指纹变化），导航栈被整棵替换：入口随之作废。
-  /// 卡片本身仍然有效，货架由 `TopShelfManager` 的会话变更流程重建，不需要额外提示。
-  case sessionReplaced
 }
 
 nonisolated struct TopShelfNavigationDecision: Equatable {
@@ -162,6 +163,11 @@ nonisolated enum TopShelfNavigationPolicy {
         currentSessionID: currentSessionID
       )
     else {
+      // 令牌有效但用户资料还没恢复：此刻没有账号可判定，不能把卡片当过期消费掉，
+      // 否则恢复出同一账号后详情也不会再打开。等启动校验给出账号后再决定。
+      if route.payload.accountKey != nil, currentAccountKey == nil, isPreparingStartupSession {
+        return TopShelfNavigationDecision(disposition: .wait, rejection: nil)
+      }
       let rejection: TopShelfNavigationRejection =
         route.payload.accountKey == nil || currentAccountKey == nil
         ? .staleSession : .foreignAccount
