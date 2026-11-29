@@ -77,6 +77,9 @@ struct ContentView: View {
           || viewModel.pendingBackendVersionWarning != nil
       ),
       cancelsEditing: true,
+      // 轮询可能早于 SwiftUI 重算 `isEnabled`，所以取消编辑也要看当前登记：
+      // 订阅/Fork 弹窗开着时键盘属于用户，不能被逐帧收掉。
+      canCancelEditing: { !CostlyModalPresentation.isPresenting },
       action: {
         if topShelfNavigationRouter.pendingRoute != nil {
           reconcileTopShelfRoute()

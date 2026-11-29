@@ -1423,6 +1423,47 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
   }
 
   /// 贵弹窗（订阅/Fork）登记有效时，挂起的入口必须放弃，不能插到弹窗下面。
+  /// 交接还没结束、用户已经点进子页面时，回前台不能把原卡片当成"还没入栈"再入栈一次，
+  /// 否则 `openExternal` 会把两层路径换成一层，子页面的生命周期被释放。
+  func testResumeDoesNotReplayCardAlreadyCoveredByChildPage() throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload(
+          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+
+    let coordinator = viewModel.recommendNavigation
+    XCTAssertEqual(coordinator.path.count, 1)
+    // 焦点交接尚未完成，用户已经进入下一层
+    coordinator.push(MediaInfo(tmdb_id: 99, title: "子页面", type: "电影"))
+    XCTAssertEqual(coordinator.path.count, 2)
+    XCTAssertFalse(viewModel.needsTopShelfResume, "入口已在栈里，不能再被判成待续接")
+
+    viewModel.scenePhaseDidChange(.active)
+
+    XCTAssertEqual(coordinator.path.count, 2, "回前台不能把子页面顶掉")
+    XCTAssertNotEqual(coordinator.topEntryID, route.id)
+    XCTAssertFalse(viewModel.isOpeningTopShelf, "被子页面覆盖之后交接应当结束，不能挂死")
+  }
+
+  /// 取消编辑必须在调用点做动态门禁：轮询已经在跑时，弹窗登记变化不会触发 SwiftUI 重算。
+  func testReadyActionSkipsEndEditingWhileCostlyModalRegistered() {
+    XCTAssertTrue(
+      PresentationReadyAction.shouldCancelEditing(cancelsEditing: true, canCancelEditing: nil))
+    XCTAssertFalse(
+      PresentationReadyAction.shouldCancelEditing(
+        cancelsEditing: true, canCancelEditing: { false }))
+    XCTAssertTrue(
+      PresentationReadyAction.shouldCancelEditing(
+        cancelsEditing: true, canCancelEditing: { true }))
+    XCTAssertFalse(
+      PresentationReadyAction.shouldCancelEditing(
+        cancelsEditing: false, canCancelEditing: { true }))
+  }
+
   func testCostlyModalAbandonsParkedHandoff() async throws {
     CostlyModalPresentation.reset()
     defer { CostlyModalPresentation.reset() }

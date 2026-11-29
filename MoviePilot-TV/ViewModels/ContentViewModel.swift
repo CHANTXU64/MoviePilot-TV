@@ -257,7 +257,7 @@ class ContentViewModel: ObservableObject {
       // 只兜底已真正入栈的交接；仍在等待启动准备（.wait）的路由不入栈，不能提前解除或校正 Tab。
       guard let self, !Task.isCancelled, self.isOpeningTopShelf,
         let route = self.topShelfRoute,
-        self.navigation(for: route.targetTab).topEntryID == route.id
+        self.navigation(for: route.targetTab).containsEntry(id: route.id)
       else { return }
       self.finishTopShelfOpening(id: route.id)
     }
@@ -275,7 +275,7 @@ class ContentViewModel: ObservableObject {
     }
     guard isOpeningTopShelf, topShelfRoute != nil else { return }
     // 回前台时补一次：换栈或启动校验挂起的入口这时可能已经可以入栈了。
-    if needsTopShelfResume { advanceTopShelfHandoff() }
+    advanceTopShelfHandoff()
     startTopShelfOpeningWatchdog()
   }
 
@@ -365,7 +365,7 @@ class ContentViewModel: ObservableObject {
   /// 唯一的入栈动作：替换目标栈路径、发布 Tab 选择、重新计时看门狗。
   /// 幂等：任何入口重复推进都不能重建已经建好的详情生命周期（`openExternal` 会释放旧栈再 prepare）。
   private func pushTopShelfEntry(_ route: PendingTopShelfRoute) {
-    guard navigation(for: route.targetTab).topEntryID != route.id else { return }
+    guard !navigation(for: route.targetTab).containsEntry(id: route.id) else { return }
     var transaction = Transaction()
     transaction.disablesAnimations = true
     withTransaction(transaction) {
@@ -457,14 +457,19 @@ class ContentViewModel: ObservableObject {
   /// 只要它成立，`ContentView` 的呈现就绪回调就会继续驱动推进口。
   var needsTopShelfResume: Bool {
     guard isOpeningTopShelf, let route = topShelfRoute else { return false }
-    return navigation(for: route.targetTab).topEntryID != route.id
+    return !navigation(for: route.targetTab).containsEntry(id: route.id)
   }
 
   /// 交接的唯一推进口：深链到达、启动完成、会话换栈、弹窗关闭都走这里。
   /// 由它统一决定等待（保留意图）、入栈（同一次点击只入一次）和放弃（清状态）。
   func advanceTopShelfHandoff() {
     guard isOpeningTopShelf, let route = topShelfRoute else { return }
-    guard navigation(for: route.targetTab).topEntryID != route.id else { return }
+    let navigation = navigation(for: route.targetTab)
+    guard !navigation.containsEntry(id: route.id) else {
+      // 入口还在栈里但已经被子页面覆盖：交接已经完成，不能一直等 `didPresent`。
+      if navigation.topEntryID != route.id { finishTopShelfOpening(id: route.id) }
+      return
+    }
     // 订阅/Fork 这类贵弹窗：和深链入口同一条规则，直接放弃，不打断用户正在做的工作。
     if CostlyModalPresentation.isPresenting {
       dropTopShelfOpening(.costlyModal)
