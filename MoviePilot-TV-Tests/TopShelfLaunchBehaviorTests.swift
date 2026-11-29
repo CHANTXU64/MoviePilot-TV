@@ -1330,8 +1330,10 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertFalse(retired === viewModel.recommendNavigation, "会话身份变化会整棵换栈")
     XCTAssertTrue(retired.path.isEmpty)
     XCTAssertEqual(viewModel.recommendNavigation.path.count, 1, "新栈里要重新交接同一个详情入口")
-    XCTAssertEqual(viewModel.recommendNavigation.topEntryID, route.id)
-    XCTAssertEqual(viewModel.topShelfRoute?.id, route.id)
+    let rehanded = try XCTUnwrap(viewModel.topShelfRoute)
+    XCTAssertNotEqual(rehanded.id, route.id, "换栈续接必须换新入口身份，旧栈迟到的回调不能取消新交接")
+    XCTAssertEqual(rehanded.payload, route.payload, "续接的是同一次点击")
+    XCTAssertEqual(viewModel.recommendNavigation.topEntryID, rehanded.id)
     XCTAssertTrue(viewModel.isOpeningTopShelf)
     XCTAssertNil(viewModel.staleTopShelfSignal, "账号没变，不应该提示卡片过期")
   }
@@ -1378,6 +1380,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
     viewModel.finishTopShelfOpening(id: route.id)
     XCTAssertFalse(viewModel.isOpeningTopShelf)
+    viewModel.selectedTab = .home
 
     service.replaceSessionForTesting(
       baseURL: service.baseURL, token: "launch-token",
@@ -1390,6 +1393,8 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertEqual(viewModel.recommendNavigation.path.count, 0, "已完成的交接不能被重放")
     XCTAssertFalse(viewModel.isOpeningTopShelf)
     XCTAssertFalse(viewModel.needsTopShelfResume)
+    XCTAssertNil(viewModel.topShelfRoute, "已完成交接的旧入口要随旧栈结束")
+    XCTAssertEqual(viewModel.selectedTab, .home, "不是交接中的旧入口不能再影响 Tab 选择")
   }
 
   /// 同一次点击只能有一份待办：入口交给 ViewModel 后必须消费路由事件，

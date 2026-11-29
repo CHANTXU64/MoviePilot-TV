@@ -73,7 +73,7 @@ struct ContentView: View {
     .background(PresentationReadyAction(
       isEnabled: scenePhase == .active && (
         topShelfNavigationRouter.pendingRoute != nil
-          || (viewModel.needsTopShelfResume && !CostlyModalPresentation.isPresenting)
+          || viewModel.needsTopShelfResume
           || viewModel.pendingBackendVersionWarning != nil
       ),
       cancelsEditing: true,

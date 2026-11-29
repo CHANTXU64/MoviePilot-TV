@@ -188,10 +188,13 @@ final class PositionedSubtitleLayoutTests: XCTestCase {
       let bottomRight = try render(text, alignment: 3, at: CGPoint(x: 1880, y: 1060), sizeScale: scale)
       assertWrappedInsidePicture(bottomRight, lineHeight: lineHeight, maximumWidth: Self.maximumWidth, "大字幕 \(name) \\an3")
       if Self.isTVOS18 {
-        // 2 倍字号、右对齐的拉丁文案在这套文本栈上画出来比量出来宽约 9px，右边缘落在锚点外。
-        // 只接受这个已知偏差；偏差再大说明换行或排版真出了问题。
+        // 2 倍字号、右对齐的字幕在这套文本栈上画出来比量出来宽约 9px，右边缘落在锚点外。
+        // 只放宽右边界到实测溢出；左侧偏差仍要卡住，整体左移说明换行或排版真出了问题。
+        XCTAssertGreaterThanOrEqual(
+          bottomRight.maxX, 1880 - Self.tolerance, "大字幕 \(name) \\an3 不能整体左移")
         XCTAssertLessThanOrEqual(
-          bottomRight.maxX, 1880 + Self.captionOverflowOnTVOS18 + Self.tolerance, "大字幕 \(name) \\an3 超出已知偏差")
+          bottomRight.maxX, 1880 + Self.captionOverflowOnTVOS18 + Self.tolerance,
+          "大字幕 \(name) \\an3 超出已知偏差")
       } else {
         assertNear(bottomRight.maxX, 1880, "大字幕 \(name) \\an3 右边仍在锚点")
       }

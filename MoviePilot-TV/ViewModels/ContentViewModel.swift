@@ -122,6 +122,9 @@ class ContentViewModel: ObservableObject {
           }
         }
         if sessionChanged {
+          // 已完成交接的入口随旧导航栈一起结束：它不再代表任何在途展示，
+          // 留着只会继续影响换栈后的 Tab 选择。
+          if !self.isOpeningTopShelf { self.topShelfRoute = nil }
           self.recommendNavigation.retire()
           self.exploreNavigation.retire()
           self.recommendNavigation = ImageNavigationCoordinator(apiService: self.apiService)
@@ -451,7 +454,9 @@ class ContentViewModel: ObservableObject {
   /// 旧会话写下的本地海报与详情缓存不随入口带进新会话。
   private func rehandOffTopShelfRoute(_ route: PendingTopShelfRoute) {
     guard isOpeningTopShelf, topShelfRoute?.id == route.id else { return }
-    guard let rebuilt = PendingTopShelfRoute(id: route.id, payload: route.payload) else {
+    // 换新身份：旧栈迟到的呈现完成/返回根页回调只认自己的入口 id，
+    // 复用同一个 UUID 会让它把新栈的交接取消掉。
+    guard let rebuilt = PendingTopShelfRoute(payload: route.payload) else {
       dropTopShelfOpening(.staleSession)
       return
     }
