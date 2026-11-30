@@ -164,7 +164,10 @@ struct SystemView: View {
       refreshFilterRulesForEntryIfNeeded()
       presentUpdateNoticeIfNeeded()
       // 首次出现时 isSelected 已是 true，下面的 onChange 不会触发，这里补一次。
-      if isSelected { Task { await viewModel.checkAppUpdateIfNeeded() } }
+      if isSelected {
+        Task { await viewModel.checkAppUpdateIfNeeded() }
+        Task { await viewModel.checkCompatibilityManifestIfNeeded() }
+      }
     }
     .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: apiService)) { _ in
       showAppInfo = false
@@ -181,6 +184,7 @@ struct SystemView: View {
       refreshFilterRulesForEntryIfNeeded()
       presentUpdateNoticeIfNeeded()
       Task { await viewModel.checkAppUpdateIfNeeded() }
+      Task { await viewModel.checkCompatibilityManifestIfNeeded() }
     }
     .task {
       await viewModel.loadSystemInfo()

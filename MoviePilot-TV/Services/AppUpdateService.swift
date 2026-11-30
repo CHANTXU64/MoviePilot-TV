@@ -24,9 +24,22 @@ nonisolated enum AppUpdatePolicy {
     return tag
   }
 
-  /// 有更新时返回可展示的最新版本号；相同、更旧或无法比较时返回 nil。
+  /// 只接受纯三段 `vX.Y.Z`（`v` 可省略）；带 `-beta`、`+build`、热修复后缀或段数不对的一律返回 nil。
+  /// 复用 `MoviePilotVersion` 的三段与前导零规则，返回带 `v` 的规范写法。
+  static func releaseVersion(_ rawTag: String?) -> String? {
+    guard let tag = trimmedTag(rawTag) else { return nil }
+    var value = tag
+    if value.hasPrefix("v") || value.hasPrefix("V") { value.removeFirst() }
+    guard !value.isEmpty,
+      !value.contains("-"), !value.contains("+"), !value.contains(" "),
+      value.split(separator: ".", omittingEmptySubsequences: false).count == 3
+    else { return nil }
+    return MoviePilotVersion(tag)?.description
+  }
+
+  /// 有更新时返回可展示的最新版本号；相同、更旧或标签不是纯三段版本时返回 nil。
   static func updateVersion(latestTag: String?, currentVersion: String?) -> String? {
-    guard let latest = trimmedTag(latestTag),
+    guard let latest = releaseVersion(latestTag),
       AppVersionInfo.compareAppVersion(currentVersion, to: latest) == .orderedAscending
     else { return nil }
     return latest
@@ -47,7 +60,7 @@ nonisolated enum AppUpdatePolicy {
     guard (200..<300).contains(statusCode),
       let release = try? JSONDecoder().decode(AppUpdateRelease.self, from: data)
     else { return nil }
-    return trimmedTag(release.tagName)
+    return releaseVersion(release.tagName)
   }
 }
 

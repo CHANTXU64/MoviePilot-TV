@@ -19,6 +19,33 @@ final class AppUpdateTests: XCTestCase {
     XCTAssertNil(
       AppUpdatePolicy.updateVersion(latestTag: "v1.0.1", currentVersion: "未知"),
       "读不出当前版本时不提示")
+
+    // 只接受纯三段版本：带后缀、段数不对的标签一律忽略。
+    XCTAssertNil(
+      AppUpdatePolicy.updateVersion(latestTag: "v1.0", currentVersion: "v0.99.1"),
+      "两段标签不是纯三段版本")
+    XCTAssertNil(
+      AppUpdatePolicy.updateVersion(latestTag: "v1.0.0-beta", currentVersion: "v0.99.1"),
+      "带后缀的标签不能当成正式版提示")
+    XCTAssertNil(
+      AppUpdatePolicy.updateVersion(latestTag: "v1.0.0.1", currentVersion: "v0.99.1"))
+    XCTAssertNil(
+      AppUpdatePolicy.updateVersion(latestTag: "v1.0.0-1", currentVersion: "v0.99.1"))
+    XCTAssertEqual(
+      AppUpdatePolicy.updateVersion(latestTag: "1.0.1", currentVersion: "v0.99.1"), "v1.0.1",
+      "缺 v 时统一补上")
+  }
+
+  func testReleaseTagFilterAcceptsOnlyThreeComponentVersions() {
+    XCTAssertEqual(AppUpdatePolicy.releaseVersion("v1.2.3"), "v1.2.3")
+    XCTAssertEqual(AppUpdatePolicy.releaseVersion(" 1.2.3 "), "v1.2.3")
+    let rejected: [String?] = [
+      nil, "", "v1.2", "v1.2.3.4", "v1.2.3-beta", "v1.2.3-rc.1", "v1.2.3+build",
+      "v1.2.3-1", "latest", "v01.2.3", "v 1.2.3",
+    ]
+    for tag in rejected {
+      XCTAssertNil(AppUpdatePolicy.releaseVersion(tag), "\(tag ?? "nil") 不应被接受")
+    }
   }
 
   func testReleaseJSONParsingIgnoresFailedResponses() throws {
@@ -28,6 +55,9 @@ final class AppUpdateTests: XCTestCase {
     XCTAssertNil(
       AppUpdatePolicy.latestTag(fromReleaseData: ok, statusCode: 500), "非 2xx 不解析")
     XCTAssertNil(AppUpdatePolicy.latestTag(fromReleaseData: Data("not json".utf8)))
+    XCTAssertNil(
+      AppUpdatePolicy.latestTag(fromReleaseData: Data(#"{"tag_name":"v1.0.0-beta"}"#.utf8)),
+      "带后缀的标签不缓存")
     XCTAssertNil(
       AppUpdatePolicy.latestTag(fromReleaseData: Data(#"{"message":"rate limited"}"#.utf8)))
   }
@@ -111,7 +141,8 @@ final class AppUpdateTests: XCTestCase {
 
     let model = SystemViewModel(
       apiService: service,
-      appUpdateService: AppUpdateService(defaults: defaults, fetch: { "v999.0.0" }))
+      appUpdateService: AppUpdateService(defaults: defaults, fetch: { "v999.0.0" }),
+      manifestService: CompatibilityManifestService(defaults: defaults, fetch: { nil }))
 
     model.backendVersion = "v3.2.14"
     XCTAssertTrue(model.versionStatusLines.isEmpty, "已登记且无更新时不显示状态区")
