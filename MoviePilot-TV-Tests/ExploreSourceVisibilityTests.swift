@@ -31,7 +31,7 @@ final class ExploreSourceVisibilityTests: XCTestCase {
       [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug","filter_params":{},"filter_ui":[]}]
       """)
     let service = makeService()
-    let settings = ExploreViewModel(apiService: service, loadsResults: false, sourcePolicy: .contentSettings)
+    let settings = ExploreViewModel(apiService: service, sourcePolicy: .contentSettings)
     await settings.refreshSources()
     XCTAssertTrue(settings.availableSources.contains { $0.id == "custom:plug" })
 
@@ -54,7 +54,7 @@ final class ExploreSourceVisibilityTests: XCTestCase {
       ]
       """)
     let service = makeService()
-    let settings = ExploreViewModel(apiService: service, loadsResults: false, sourcePolicy: .contentSettings)
+    let settings = ExploreViewModel(apiService: service, sourcePolicy: .contentSettings)
     await settings.refreshSources()
     settings.saveSourceOrder(["custom:b", "custom:a"] + DiscoverSource.allCases.map(\.id))
 
@@ -86,7 +86,7 @@ final class ExploreSourceVisibilityTests: XCTestCase {
   }
 
   func testSaveOrderImmediatelyReordersContentList() async throws {
-    let settings = ExploreViewModel(apiService: makeService(), loadsResults: false, sourcePolicy: .contentSettings)
+    let settings = ExploreViewModel(apiService: makeService(), sourcePolicy: .contentSettings)
     await settings.refreshSources()
     var moved = settings.availableSources.map(\.id)
     let last = moved.removeLast()
@@ -102,7 +102,7 @@ final class ExploreSourceVisibilityTests: XCTestCase {
     try await waitForItems(in: browse)
     XCTAssertEqual(browse.selectedSource.id, "themoviedb")
 
-    let settings = ExploreViewModel(apiService: service, loadsResults: false, sourcePolicy: .contentSettings)
+    let settings = ExploreViewModel(apiService: service, sourcePolicy: .contentSettings)
     settings.saveSourceVisibility(["themoviedb": false])
     browse.reloadLocalConfig()
     XCTAssertEqual(browse.selectedSource.id, "douban")
@@ -115,7 +115,7 @@ final class ExploreSourceVisibilityTests: XCTestCase {
     await browse.refreshSources()
     try await waitForItems(in: browse)
 
-    let settings = ExploreViewModel(apiService: service, loadsResults: false, sourcePolicy: .contentSettings)
+    let settings = ExploreViewModel(apiService: service, sourcePolicy: .contentSettings)
     let allHidden = Dictionary(uniqueKeysWithValues: DiscoverSource.allCases.map { ($0.id, false) })
     settings.saveSourceVisibility(allHidden)
     browse.reloadLocalConfig()
@@ -137,7 +137,7 @@ final class ExploreSourceVisibilityTests: XCTestCase {
     await browse.refreshSources()
     try await waitForItems(in: browse)
 
-    let settings = ExploreViewModel(apiService: service, loadsResults: false, sourcePolicy: .contentSettings)
+    let settings = ExploreViewModel(apiService: service, sourcePolicy: .contentSettings)
     settings.saveSourceVisibility(Dictionary(uniqueKeysWithValues: DiscoverSource.allCases.map { ($0.id, false) }))
     browse.reloadLocalConfig()
     XCTAssertNil(browse.paginator)
@@ -157,7 +157,7 @@ final class ExploreSourceVisibilityTests: XCTestCase {
 
     // 切换来源触发 100ms debounce，在触发前全部隐藏。
     browse.selectedSource = .douban
-    let settings = ExploreViewModel(apiService: service, loadsResults: false, sourcePolicy: .contentSettings)
+    let settings = ExploreViewModel(apiService: service, sourcePolicy: .contentSettings)
     settings.saveSourceVisibility(Dictionary(uniqueKeysWithValues: DiscoverSource.allCases.map { ($0.id, false) }))
     browse.reloadLocalConfig()
     XCTAssertNil(browse.paginator)
@@ -201,19 +201,19 @@ final class ExploreSourceVisibilityTests: XCTestCase {
       [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug","filter_params":{},"filter_ui":[]}]
       """)
     let service = makeService(subscribe: true)
-    let settings = ExploreViewModel(apiService: service, loadsResults: false, sourcePolicy: .contentSettings)
+    let settings = ExploreViewModel(apiService: service, sourcePolicy: .contentSettings)
     await settings.refreshSources()
     settings.saveSourceVisibility(["douban": false])
     let rest = DiscoverSource.allCases.filter { $0.id != "anilist" && $0.id != "themoviedb" }.map(\.id)
     settings.saveSourceOrder(["anilist", "themoviedb"] + rest + ["custom:plug"])
 
     // 主屏配置：不应用探索显隐与排序。
-    let topShelf = ExploreViewModel(apiService: service, loadsResults: false, sourcePolicy: .topShelf)
+    let topShelf = ExploreViewModel(apiService: service, sourcePolicy: .topShelf)
     await topShelf.refreshSources()
     XCTAssertEqual(topShelf.availableSources.map(\.id), DiscoverSource.allCases.map(\.id) + ["custom:plug"])
 
     // 数据源与顺序：全部来源（含隐藏）按用户排序。
-    let content = ExploreViewModel(apiService: service, loadsResults: false, sourcePolicy: .contentSettings)
+    let content = ExploreViewModel(apiService: service, sourcePolicy: .contentSettings)
     await content.refreshSources()
     XCTAssertEqual(content.availableSources.prefix(2).map(\.id), ["anilist", "themoviedb"])
     XCTAssertTrue(content.availableSources.contains { $0.id == "douban" })
@@ -227,7 +227,7 @@ final class ExploreSourceVisibilityTests: XCTestCase {
       """)
     let service = makeService()
     // 只启用插件来源，目录移除后没有可回退来源，selectedSource 会停在旧插件上。
-    let settings = ExploreViewModel(apiService: service, loadsResults: false, sourcePolicy: .contentSettings)
+    let settings = ExploreViewModel(apiService: service, sourcePolicy: .contentSettings)
     settings.saveSourceVisibility(
       Dictionary(uniqueKeysWithValues: DiscoverSource.allCases.map { ($0.id, false) }))
 

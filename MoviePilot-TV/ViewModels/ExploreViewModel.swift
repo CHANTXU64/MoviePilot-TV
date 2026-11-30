@@ -508,13 +508,13 @@ enum ExploreContent {
   case shares(Paginator<SubscribeShare>)
 }
 
-/// 来源可用范围策略，与是否加载媒体结果（loadsResults）无关。
+/// 探索来源 VM 的用途：决定来源范围，以及是否按条件加载媒体结果。
 nonisolated enum ExploreSourcePolicy: Sendable {
-  /// 探索页：权限 + 用户显隐 + 用户排序。
+  /// 探索页：权限 + 用户显隐 + 用户排序，并加载结果。
   case browse
-  /// 设置-数据源与顺序：全部来源 + 用户排序（含已隐藏，供列表展示）。
+  /// 设置-数据源与顺序：全部来源 + 用户排序（含已隐藏，供列表展示），不加载结果。
   case contentSettings
-  /// 主屏配置：全部来源、默认顺序，不应用探索页显隐与排序。
+  /// 主屏配置草稿：全部来源、默认顺序，不应用探索页显隐与排序，不加载结果。
   case topShelf
 }
 
@@ -533,8 +533,8 @@ class ExploreViewModel: ObservableObject {
   nonisolated deinit {}
 
   @Published var configuration: ExploreConfiguration
-  private let loadsResults: Bool
   private let sourcePolicy: ExploreSourcePolicy
+  private var loadsResults: Bool { sourcePolicy == .browse }
   var selectedSource: DiscoverSource {
     get { configuration.selectedSource }
     set { configuration.selectedSource = newValue }
@@ -692,36 +692,14 @@ class ExploreViewModel: ObservableObject {
   /// removeDuplicates 做去重（元组不满足 Equatable 协议，无法直接入链）。
   private var lastPaginatorReloadKey: String?
 
-  /// 冷启动回退前保存的插件配置；目录确认且用户没改过时恢复。
-  private var pluginConfigurationAwaitingCatalog: (configuration: ExploreConfiguration, userEditCount: Int)?
-
-  /// 本次激活里用户真实修改配置的次数；目录同步与默认恢复不计入。
-  private var userEditCount = 0
-  private var programmaticConfigurationDepth = 0
-
-  /// 包裹程序化配置写入：目录同步、默认恢复、来源解析都不算用户编辑。
-  private func applyingProgrammatically(_ body: () -> Void) {
-    programmaticConfigurationDepth += 1
-    defer { programmaticConfigurationDepth -= 1 }
-    body()
-  }
-
   init(
     apiService: APIService = .shared,
     configuration: ExploreConfiguration = ExploreConfiguration(),
-    loadsResults: Bool = true,
     sourcePolicy: ExploreSourcePolicy = .browse
   ) {
     self.apiService = apiService
     self.configuration = configuration
-    self.loadsResults = loadsResults
     self.sourcePolicy = sourcePolicy
-    $configuration
-      .sink { [weak self] _ in
-        guard let self, self.programmaticConfigurationDepth == 0 else { return }
-        self.userEditCount += 1
-      }
-      .store(in: &cancellables)
     loadLocalConfig()
     pluginFilterControls = PluginFilterControlParser.parse(configuration.selectedSource.descriptor?.filter_ui ?? [])
     applySources()
@@ -1150,7 +1128,7 @@ class ExploreViewModel: ObservableObject {
   // MARK: - 重置筛选器
 
   /// 用户在选择器手动切换来源：重置为新来源的默认筛选。
-  /// 程序化恢复/解析默认直接写 selectedSource，不走这里，避免重置已恢复的配置。
+  /// 恢复配置、解析最新描述等程序化写入不走这里，不会被重置。
   func selectSource(_ source: DiscoverSource) {
     let previous = selectedSource
     guard source != previous else { return }
@@ -1158,12 +1136,8 @@ class ExploreViewModel: ObservableObject {
     onSourceChanged(from: previous)
   }
 
+  /// 切换/解析来源后重建筛选：同一插件且筛选定义不变时保留插件筛选值。
   func onSourceChanged(from previousSource: DiscoverSource? = nil) {
-    applyingProgrammatically { applySourceDefaults(from: previousSource) }
-  }
-
-  /// 切换/解析来源后的默认筛选重建；属于程序化写入，不计入用户编辑。
-  private func applySourceDefaults(from previousSource: DiscoverSource? = nil) {
     let source = selectedSource
     if let previousSource {
       var previous = configuration
@@ -1212,11 +1186,9 @@ class ExploreViewModel: ObservableObject {
   }
 
   func restoreConfiguration(_ saved: ExploreConfiguration) {
-    applyingProgrammatically {
-      configuration = saved
-      pluginFilterControls = PluginFilterControlParser.parse(saved.selectedSource.descriptor?.filter_ui ?? [])
-      applySources()
-    }
+    configuration = saved
+    pluginFilterControls = PluginFilterControlParser.parse(saved.selectedSource.descriptor?.filter_ui ?? [])
+    applySources()
   }
 
   // MARK: - 本地显隐/顺序/默认配置
@@ -1243,19 +1215,14 @@ class ExploreViewModel: ObservableObject {
     defaults.set(data, forKey: defaultConfigurationKey)
   }
 
-  /// 插件来源必须由本次目录确认过才允许保存；内置来源始终可保存。
-  var canSaveCurrentConfigurationAsDefault: Bool {
-    guard selectedSource.descriptor != nil else { return true }
-    return sourceCatalogState == .loaded && isSelectedPluginInCatalog
-  }
+  /// 插件来源要出现在最近一次成功的目录里才允许保存；内置来源始终可保存。
+  var canSaveCurrentConfigurationAsDefault: Bool { isSelectedPluginInCatalog }
 
   /// 把正在看的来源/类型/筛选存为默认；当前页面已经生效。
   func saveCurrentConfigurationAsDefault(defaults: UserDefaults = .standard) {
     guard canSaveCurrentConfigurationAsDefault else { return }
     Self.saveDefaultConfiguration(configuration, defaults: defaults)
     storedDefault = configuration
-    // 用户已经明确保存了当前配置，目录恢复后不再还原旧插件默认。
-    pluginConfigurationAwaitingCatalog = nil
   }
 
   /// 正在看的内容就是已保存的默认（没保存过时按初始默认比较）。
@@ -1397,7 +1364,6 @@ class ExploreViewModel: ObservableObject {
       hasCompletedFirstSourceLoad = true
       applySources()
       sourceCatalogState = .loaded
-      restorePluginConfigurationIfNeeded()
     } catch {
       guard !Task.isCancelled else { return }
       Logger.error("动态发现来源加载失败: \(error)")
@@ -1407,37 +1373,7 @@ class ExploreViewModel: ObservableObject {
       )
       applySources()
       sourceCatalogState = .failed
-      fallBackFromUnconfirmedPluginIfNeeded()
     }
-  }
-
-  /// 冷启动时插件目录没加载成功：不要停在未确认的插件上持续请求旧接口，回退到内置来源。
-  private func fallBackFromUnconfirmedPluginIfNeeded() {
-    // 只影响真正取数的探索页；其他策略保持当前选择。
-    guard sourcePolicy == .browse, !hasCompletedFirstSourceLoad,
-      selectedSource.descriptor != nil, !isSelectedPluginInCatalog,
-      let fallback = availableSources.first(where: { $0.descriptor == nil })
-    else { return }
-    pluginConfigurationAwaitingCatalog = (configuration, userEditCount)
-    applyingProgrammatically {
-      let previousSource = selectedSource
-      selectedSource = fallback
-      onSourceChanged(from: previousSource)
-    }
-  }
-
-  /// 目录恢复且用户没改过筛选时，把冷启动回退前的插件默认还原回来。
-  private func restorePluginConfigurationIfNeeded() {
-    guard sourcePolicy == .browse, let awaiting = pluginConfigurationAwaitingCatalog else { return }
-    guard userEditCount == awaiting.userEditCount else {
-      pluginConfigurationAwaitingCatalog = nil
-      return
-    }
-    guard availableSources.contains(where: { $0.id == awaiting.configuration.selectedSource.id }) else {
-      return
-    }
-    pluginConfigurationAwaitingCatalog = nil
-    restoreConfiguration(awaiting.configuration)
   }
 
   nonisolated static func updatedExtraSourceSnapshot(
@@ -1451,12 +1387,8 @@ class ExploreViewModel: ObservableObject {
     }
   }
 
+  /// 重建可用来源并解析最新描述。
   private func applySources() {
-    applyingProgrammatically { applySourcesResolvingDescriptors() }
-  }
-
-  /// 重建可用来源并解析最新描述；属于程序化写入，不计入用户编辑。
-  private func applySourcesResolvingDescriptors() {
     guard apiService.canAccess(.discovery) else {
       availableSources = []
       if loadsResults { teardownPaginator() }
@@ -1511,7 +1443,8 @@ class ExploreViewModel: ObservableObject {
     } else if case .custom = previousSource, !hasCompletedFirstSourceLoad,
       sourceVisibility[previousSource.id] != false
     {
-      // 首次来源加载完成前保留持久化的插件默认来源，不做回退；已隐藏的除外。
+      // 目录还没成功加载过：保留插件默认、等目录确认后再取数（失败时页面给重试，也可手动切来源）；
+      // 已隐藏的除外。
       availableSources.insert(previousSource, at: 0)
     } else if let fallback = availableSources.first {
       selectedSource = fallback

@@ -62,8 +62,6 @@ class RecommendViewModel: ObservableObject {
   private var cancellables = Set<AnyCancellable>()
   private var paginatorCancellable: AnyCancellable?
   private var extraSourceSnapshot: [RecommendSourceDescriptor] = []
-  /// 最近一次目录刷新的代际：旧请求晚到时不得覆盖新目录或改写状态。
-  private var sourceRefreshGeneration = 0
 
   nonisolated static let localConfigKey = "MP_RECOMMEND"
   nonisolated static let orderConfigKey = "MP_RECOMMEND_ORDER"
@@ -263,18 +261,17 @@ class RecommendViewModel: ObservableObject {
   func refreshSources(selectShelf: Bool = true) async {
     loadConfig()
     guard apiService.canAccess(.discovery) else { return }
-    sourceRefreshGeneration += 1
-    let generation = sourceRefreshGeneration
     sourceCatalogState = .loading
     var loadedExtraSourcesSuccessfully = false
     do {
       let sources = try await apiService.fetchRecommendSources()
-      guard generation == sourceRefreshGeneration, !Task.isCancelled else { return }
+      // 页面已离开（.task 取消）时旧回包不得应用。
+      guard !Task.isCancelled else { return }
       extraSourceSnapshot = sources
       loadedExtraSourcesSuccessfully = true
       sourceCatalogState = .loaded
     } catch {
-      guard generation == sourceRefreshGeneration, !Task.isCancelled else { return }
+      guard !Task.isCancelled else { return }
       // 保留最近成功快照，设置页据此提示失败并提供原地重试。
       Logger.error("动态推荐来源加载失败: \(error)")
       sourceCatalogState = .failed
@@ -317,10 +314,9 @@ class RecommendViewModel: ObservableObject {
     reconcileSelection()
   }
 
-  /// 换一次进入会话：设置页的 `.task(id:)` 据此在退场动画期间重开时也重新拉目录。
+  /// 换一次进入会话：设置页的 `.task(id:)` 取消旧请求并重新拉目录（进入页面与失败重试共用）。
   func restartEditingSession() {
     editingSessionID += 1
-    sourceRefreshGeneration += 1
     sourceCatalogState = .idle
   }
 

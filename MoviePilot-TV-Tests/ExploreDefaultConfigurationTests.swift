@@ -121,7 +121,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
   func testHiddenDefaultSourceFallsBackWithoutOverwritingStore() async throws {
     let saved = ExploreConfiguration(source: .douban)
     ExploreViewModel.saveDefaultConfiguration(saved)
-    let settings = ExploreViewModel(apiService: makeService(), loadsResults: false, sourcePolicy: .contentSettings)
+    let settings = ExploreViewModel(apiService: makeService(), sourcePolicy: .contentSettings)
     settings.saveSourceVisibility(["douban": false])
 
     let viewModel = ExploreViewModel(
@@ -164,7 +164,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
         "filter_params":{"sort":"new"},"filter_ui":[]}]
       """)
     let draft = ExploreViewModel(
-      apiService: makeService(), configuration: saved, loadsResults: false, sourcePolicy: .topShelf)
+      apiService: makeService(), configuration: saved, sourcePolicy: .topShelf)
     await draft.refreshSources()
     XCTAssertEqual(draft.pluginFilterValues["category"], .string("movie"), "Top Shelf 保持原有合并行为")
     XCTAssertEqual(draft.pluginFilterValues["sort"], .string("hot"))
@@ -194,29 +194,12 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
   func testHiddenPluginDefaultFallsBackBeforeFirstLoad() async throws {
     let saved = ExploreConfiguration(source: .custom(makeDescriptor(path: "plugin/discover/plug")))
     ExploreViewModel.saveDefaultConfiguration(saved)
-    let settings = ExploreViewModel(apiService: makeService(), loadsResults: false, sourcePolicy: .contentSettings)
+    let settings = ExploreViewModel(apiService: makeService(), sourcePolicy: .contentSettings)
     settings.saveSourceVisibility(["custom:plug": false])
     // 不刷新来源（首次加载未完成）：已隐藏的插件默认不得保留，应回退第一个可用来源。
     let viewModel = ExploreViewModel(apiService: makeService(), configuration: saved)
     XCTAssertEqual(viewModel.selectedSource.id, "themoviedb")
     XCTAssertFalse(viewModel.availableSources.contains { $0.id == "custom:plug" })
-  }
-
-  /// 接线守卫：探索页手动切换来源必须经 selectSource，不得用 onChange(of: selectedSource)
-  /// 触发重置（否则程序化恢复/解析默认会被重置）。View 挂载后的焦点/运行时仍须真机验收。
-  func testExploreViewRoutesManualSourceChangeThroughSelectSourceInSource() throws {
-    let url = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent().deletingLastPathComponent()
-      .appendingPathComponent("MoviePilot-TV/Views/Pages/ExploreView.swift")
-    let source = try String(contentsOf: url)
-    XCTAssertTrue(source.contains("viewModel.selectSource"))
-    XCTAssertFalse(source.contains(".onChange(of: viewModel.selectedSource)"))
-    XCTAssertTrue(
-      source.contains("else if viewModel.sourceCatalogState == .failed"),
-      "来源列表失败时页面要显示可重试的空状态，不能一直转圈")
-    XCTAssertTrue(
-      source.contains("ExploreLoadKey(isSelected: isSelected, session: viewModel.editingSessionID)"),
-      "重试应换会话编号交给页面任务重新请求")
   }
 
   /// 内置默认在创建时应用；目录请求失败不得把已保存的默认改回初始值。
@@ -296,49 +279,6 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     XCTAssertEqual(browse.pluginFilterValues["sort"], .string("hot"))
   }
 
-  /// 接线守卫：两个排序页都按会话编号刷新，目录失败时都有原地重试入口。
-  func testOrderingPagesRefreshPerSessionInSource() throws {
-    let url = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent().deletingLastPathComponent()
-      .appendingPathComponent("MoviePilot-TV/Views/Pages/SystemView.swift")
-    let source = try String(contentsOf: url)
-    guard let recommendationStart = source.range(of: "private var recommendationPage:"),
-      let exploreStart = source.range(of: "private var exploreContentPage:"),
-      let end = source.range(of: "private var topShelfSelectionOptions:"),
-      recommendationStart.upperBound < exploreStart.lowerBound,
-      exploreStart.upperBound < end.lowerBound
-    else {
-      XCTFail("未找到设置页区间")
-      return
-    }
-    let recommendation = source[recommendationStart.upperBound..<exploreStart.lowerBound]
-    let explore = source[exploreStart.upperBound..<end.lowerBound]
-
-    XCTAssertTrue(
-      recommendation.contains("Task { await recommendViewModel.refreshSources(selectShelf: false) }"),
-      "推荐页失败行应直接重试目录请求")
-    XCTAssertTrue(
-      recommendation.contains(".task(id: recommendViewModel.editingSessionID)"),
-      "推荐页应按会话编号刷新")
-    XCTAssertTrue(
-      explore.contains(".task(id: exploreContentSources.editingSessionID)"),
-      "探索页应按会话编号刷新")
-
-    // 重试动作必须落在失败分支里，不能只命中页面入口的 restartEditingSession。
-    guard let failed = explore.range(of: "exploreContentSources.sourceCatalogState == .failed"),
-      let label = explore.range(of: "row(\"来源列表\", value: \"加载失败，点击重试\")"),
-      failed.upperBound < label.lowerBound
-    else {
-      XCTFail("未找到来源失败分支")
-      return
-    }
-    XCTAssertTrue(
-      explore[failed.upperBound..<label.lowerBound].contains(
-        "exploreContentSources.restartEditingSession()"),
-      "来源失败行应换会话编号重试")
-    XCTAssertTrue(source.contains("recommendViewModel.restartEditingSession()"))
-  }
-
   /// 冷启动插件默认必须等目录确认后再请求；确认前不得直接打旧接口。
   func testColdStartPluginDefaultWaitsForCatalogConfirmation() async throws {
     let descriptor = DiscoverSourceDescriptor(
@@ -363,28 +303,41 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     XCTAssertFalse(pluginMediaRequests().isEmpty, "目录确认后应正常请求插件")
   }
 
-  /// 冷启动插件默认遇到目录失败：不应继续请求旧接口，回退到内置来源。
-  func testColdStartPluginDefaultFallsBackWhenCatalogFails() async throws {
+  /// 冷启动插件默认遇到目录失败：停在插件上进入可重试的失败态，不请求旧接口、不允许存为默认；
+  /// 重试成功后按保存的筛选正常取数。
+  func testColdStartPluginDefaultWaitsThroughCatalogFailure() async throws {
     let descriptor = DiscoverSourceDescriptor(
       name: "插件探索", mediaid_prefix: "plug", api_path: "plugin/discover/plug",
-      filter_params: [:], filter_ui: [], depends: nil)
-    ExploreVisibilityURLProtocol.setSources("[]", statusCode: 503, delayMilliseconds: 300)
-    let browse = ExploreViewModel(
-      apiService: makeService(),
-      configuration: ExploreConfiguration(source: .custom(descriptor)))
-    let refresh = Task { await browse.refreshSources() }
-    try await Task.sleep(for: .milliseconds(100))
-    XCTAssertNil(browse.paginator)
-    await refresh.value
+      filter_params: ["sort": .string("hot")], filter_ui: [], depends: nil)
+    var saved = ExploreConfiguration(source: .custom(descriptor))
+    saved.pluginFilterValues = ["sort": .string("new")]
+    ExploreVisibilityURLProtocol.setSources("[]", statusCode: 503)
+    let browse = ExploreViewModel(apiService: makeService(), configuration: saved)
+    await browse.refreshSources()
     try await Task.sleep(for: .milliseconds(250))
-    XCTAssertEqual(browse.selectedSource.id, "themoviedb")
+    XCTAssertEqual(browse.selectedSource.id, "custom:plug")
+    XCTAssertEqual(browse.sourceCatalogState, .failed, "页面据此显示失败与重试")
+    XCTAssertNil(browse.paginator)
     XCTAssertTrue(pluginMediaRequests().isEmpty, "目录没确认就不该请求插件旧接口")
+    XCTAssertFalse(browse.canSaveCurrentConfigurationAsDefault, "未确认的插件不得存为默认")
+
+    ExploreVisibilityURLProtocol.setSources(
+      """
+      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
+        "filter_params":{"sort":"hot"},"filter_ui":[]}]
+      """)
+    await browse.refreshSources()
+    XCTAssertEqual(browse.sourceCatalogState, .loaded)
+    XCTAssertEqual(browse.selectedSource.id, "custom:plug")
+    XCTAssertEqual(browse.pluginFilterValues["sort"], .string("new"), "筛选定义不变，保留保存的筛选值")
+    XCTAssertNotNil(browse.paginator, "目录确认后应为插件建分页器")
+    XCTAssertTrue(browse.canSaveCurrentConfigurationAsDefault)
   }
 
   /// 内置来源全隐藏、默认又是插件时，目录失败要让页面进入可重试的失败态，而不是无限加载。
   func testUnconfirmedPluginWithAllBuiltInsHiddenReportsFailure() async throws {
     let settings = ExploreViewModel(
-      apiService: makeService(), loadsResults: false, sourcePolicy: .contentSettings)
+      apiService: makeService(), sourcePolicy: .contentSettings)
     settings.saveSourceVisibility(
       Dictionary(uniqueKeysWithValues: DiscoverSource.allCases.map { ($0.id, false) }))
 
@@ -486,7 +439,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
 
     ExploreViewModel.saveDefaultConfiguration(configA)
     let viewModel = ExploreViewModel(
-      apiService: makeService(), loadsResults: false, sourcePolicy: .topShelf)
+      apiService: makeService(), sourcePolicy: .topShelf)
     viewModel.reloadLocalConfig()
     viewModel.restoreConfiguration(configB)
     XCTAssertFalse(viewModel.isCurrentConfigurationDefault)
@@ -500,7 +453,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
       [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug","filter_params":{},"filter_ui":[]}]
       """)
     let content = ExploreViewModel(
-      apiService: makeService(), loadsResults: false, sourcePolicy: .contentSettings)
+      apiService: makeService(), sourcePolicy: .contentSettings)
     await content.refreshSources()
     let natural = content.availableSources.map(\.id)
     content.saveSourceOrder(ContentOrdering.moving(natural, from: natural.count - 1, to: 0))
@@ -520,7 +473,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
       [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug","filter_params":{},"filter_ui":[]}]
       """)
     let content = ExploreViewModel(
-      apiService: makeService(), loadsResults: false, sourcePolicy: .contentSettings)
+      apiService: makeService(), sourcePolicy: .contentSettings)
     await content.refreshSources()
     XCTAssertTrue(content.isDefaultSourceOrder)
     let natural = content.availableSources.map(\.id)
@@ -537,120 +490,15 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
   /// 来源编辑会话编号仍供数据源与顺序页、探索页重试使用。
   func testRestartEditingSessionChangesID() async throws {
     let viewModel = ExploreViewModel(
-      apiService: makeService(), loadsResults: false, sourcePolicy: .contentSettings)
+      apiService: makeService(), sourcePolicy: .contentSettings)
     let first = viewModel.editingSessionID
     viewModel.restartEditingSession()
     XCTAssertNotEqual(viewModel.editingSessionID, first)
     XCTAssertEqual(viewModel.sourceCatalogState, .idle)
   }
 
-  /// 接线守卫：按钮必须落在横向筛选条末尾；设置的探索页分组只剩「数据源与顺序」，不再有默认配置。
-  func testDefaultConfigurationEntryPointsInSource() throws {
-    let root = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent().deletingLastPathComponent()
-    let explore = try String(
-      contentsOf: root.appendingPathComponent("MoviePilot-TV/Views/Pages/ExploreView.swift"))
-    guard let filterStart = explore.range(of: "struct FilterPickersView"),
-      let filterEnd = explore.range(of: "// MARK: - TheMovieDb 筛选器"),
-      filterStart.upperBound < filterEnd.lowerBound
-    else {
-      XCTFail("未找到横向筛选条源码区间")
-      return
-    }
-    let filterBar = String(explore[filterStart.upperBound..<filterEnd.lowerBound])
-    XCTAssertTrue(filterBar.contains("Label(\"设为默认\""), "按钮应在横向筛选条里")
-    XCTAssertTrue(filterBar.contains("saveCurrentConfigurationAsDefault()"), "按钮应保存当前配置")
-    XCTAssertTrue(
-      filterBar.contains(".disabled(!viewModel.canSaveCurrentConfigurationAsDefault)"),
-      "插件目录未确认时应禁用保存")
-
-    guard let headerStart = explore.range(of: "private var headerView"),
-      let headerEnd = explore.range(of: "// MARK: - 数据源选择器")
-    else {
-      XCTFail("未找到探索页页头源码区间")
-      return
-    }
-    let header = String(explore[headerStart.upperBound..<headerEnd.lowerBound])
-    XCTAssertTrue(
-      header.contains("Label(\"重试\"") && header.contains("restartEditingSession()"),
-      "保留网格时也要有目录失败的重试入口")
-
-    let system = try String(
-      contentsOf: root.appendingPathComponent("MoviePilot-TV/Views/Pages/SystemView.swift"))
-    guard let sectionStart = system.range(of: "section(\"探索页\")"),
-      let sectionEnd = system.range(of: "section(\"聚合搜索\")"),
-      sectionStart.upperBound < sectionEnd.lowerBound
-    else {
-      XCTFail("未找到设置页探索区间")
-      return
-    }
-    let explorationSection = String(system[sectionStart.upperBound..<sectionEnd.lowerBound])
-    XCTAssertTrue(explorationSection.contains("row(\"数据源与顺序\""))
-    XCTAssertFalse(explorationSection.contains("默认配置"))
-    XCTAssertFalse(explorationSection.contains("恢复初始默认"))
-    XCTAssertFalse(system.contains("push(.exploreDefault)"))
-    XCTAssertFalse(system.contains("exploreDefaultDraft"))
-  }
-
-  /// 目录未确认前，页面上的旧插件配置不得覆盖已有默认。
-  func testSaveCurrentConfigurationBlockedUntilCatalogConfirmsPlugin() async throws {
-    let descriptor = DiscoverSourceDescriptor(
-      name: "插件探索", mediaid_prefix: "plug", api_path: "plugin/discover/plug",
-      filter_params: ["sort": .string("hot")], filter_ui: [], depends: nil)
-    ExploreVisibilityURLProtocol.setSources(
-      """
-      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
-        "filter_params":{"sort":"hot"},"filter_ui":[]}]
-      """)
-    let browse = ExploreViewModel(
-      apiService: makeService(), configuration: ExploreConfiguration(source: .custom(descriptor)))
-    await browse.refreshSources()
-    XCTAssertTrue(browse.canSaveCurrentConfigurationAsDefault)
-
-    // 已有一份有效的内置默认（不是待应用状态）。
-    ExploreViewModel.saveDefaultConfiguration(
-      ExploreConfiguration(source: .douban))
-    XCTAssertEqual(
-      ExploreViewModel.storedDefaultConfiguration()?.selectedSource.id, "douban")
-
-    // 下一次目录刷新在途：页面仍显示上一份目录里的插件。
-    ExploreVisibilityURLProtocol.setSources("[]", delayMilliseconds: 300)
-    let refresh = Task { await browse.refreshSources() }
-    try await Task.sleep(for: .milliseconds(80))
-    XCTAssertFalse(
-      browse.canSaveCurrentConfigurationAsDefault, "目录未确认前插件配置不得保存")
-    browse.saveCurrentConfigurationAsDefault()
-    XCTAssertEqual(
-      ExploreViewModel.storedDefaultConfiguration()?.selectedSource.id, "douban",
-      "不得用旧插件覆盖有效默认")
-    await refresh.value
-  }
-
-  /// 冷启动回退到内置来源后，目录恢复且用户没动过筛选时应还原插件默认。
-  func testColdStartFallbackRestoresPluginDefaultAfterCatalogRecovers() async throws {
-    let descriptor = DiscoverSourceDescriptor(
-      name: "插件探索", mediaid_prefix: "plug", api_path: "plugin/discover/plug",
-      filter_params: ["sort": .string("hot")], filter_ui: [], depends: nil)
-    var saved = ExploreConfiguration(source: .custom(descriptor))
-    saved.pluginFilterValues = ["sort": .string("hot")]
-    let browse = ExploreViewModel(apiService: makeService(), configuration: saved)
-
-    ExploreVisibilityURLProtocol.setSources("[]", statusCode: 503)
-    await browse.refreshSources()
-    XCTAssertEqual(browse.selectedSource.id, "themoviedb")
-
-    ExploreVisibilityURLProtocol.setSources(
-      """
-      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
-        "filter_params":{"sort":"hot"},"filter_ui":[]}]
-      """)
-    await browse.refreshSources()
-    XCTAssertEqual(browse.selectedSource.id, "custom:plug", "目录恢复后应回到插件默认")
-    XCTAssertEqual(browse.pluginFilterValues["sort"], .string("hot"))
-  }
-
-  /// 回退后用户主动改选来源或筛选，则目录恢复时不再还原插件默认。
-  func testColdStartFallbackDoesNotOverrideUserChoice() async throws {
+  /// 目录失败时用户手动切到内置来源，目录恢复后不得切回插件默认。
+  func testManualSourceAfterCatalogFailureSurvivesRecovery() async throws {
     let descriptor = DiscoverSourceDescriptor(
       name: "插件探索", mediaid_prefix: "plug", api_path: "plugin/discover/plug",
       filter_params: ["sort": .string("hot")], filter_ui: [], depends: nil)
@@ -668,32 +516,6 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
       """)
     await browse.refreshSources()
     XCTAssertEqual(browse.selectedSource.id, "bangumi", "用户已改选，不得被插件默认覆盖")
-  }
-
-  /// 保存当前（内置）配置后，目录恢复时不得再还原旧插件默认。
-  func testSavingBuiltInDefaultCancelsPluginRestoration() async throws {
-    let descriptor = DiscoverSourceDescriptor(
-      name: "插件探索", mediaid_prefix: "plug", api_path: "plugin/discover/plug",
-      filter_params: ["sort": .string("hot")], filter_ui: [], depends: nil)
-    var saved = ExploreConfiguration(source: .custom(descriptor))
-    saved.pluginFilterValues = ["sort": .string("hot")]
-    let browse = ExploreViewModel(apiService: makeService(), configuration: saved)
-
-    ExploreVisibilityURLProtocol.setSources("[]", statusCode: 503)
-    await browse.refreshSources()
-    XCTAssertEqual(browse.selectedSource.id, "themoviedb")
-    XCTAssertTrue(browse.canSaveCurrentConfigurationAsDefault)
-    browse.saveCurrentConfigurationAsDefault()
-
-    ExploreVisibilityURLProtocol.setSources(
-      """
-      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
-        "filter_params":{"sort":"hot"},"filter_ui":[]}]
-      """)
-    await browse.refreshSources()
-    XCTAssertEqual(browse.selectedSource.id, "themoviedb", "保存新默认后不应再恢复旧插件")
-    XCTAssertEqual(
-      ExploreViewModel.storedDefaultConfiguration()?.selectedSource.id, "themoviedb")
   }
 
   /// 切回尚未确认的插件时，不能继续显示上一个来源的网格。

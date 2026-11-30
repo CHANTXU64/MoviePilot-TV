@@ -32,8 +32,8 @@ struct SystemView: View {
   @State private var updateNotice: AppChangelogEntry?
   @State private var showLogoutConfirmation = false
   @State private var showsEpisodeTrialRule = false
-  @State private var isOrderingRecommendation = false
-  @State private var isOrderingExploreContent = false
+  /// 「货架与顺序」「数据源与顺序」是否处于排序模式；同一时间只有一个排序页在前台。
+  @State private var isOrderingContent = false
   /// 排序模式里当前拿起的行（货架或数据源 id）；拿起时返回键先放下。
   @State private var movingContentID: String?
   /// 等待确认「恢复默认顺序」的页面。
@@ -56,8 +56,8 @@ struct SystemView: View {
     _pendingPage = pendingPage
     self.apiService = apiService
     memoryOptimization = MemoryOptimizationSettings(apiService: apiService)
-    _topShelfExplore = StateObject(wrappedValue: ExploreViewModel(apiService: apiService, loadsResults: false, sourcePolicy: .topShelf))
-    _exploreContentSources = StateObject(wrappedValue: ExploreViewModel(apiService: apiService, loadsResults: false, sourcePolicy: .contentSettings))
+    _topShelfExplore = StateObject(wrappedValue: ExploreViewModel(apiService: apiService, sourcePolicy: .topShelf))
+    _exploreContentSources = StateObject(wrappedValue: ExploreViewModel(apiService: apiService, sourcePolicy: .contentSettings))
     _viewModel = StateObject(wrappedValue: SystemViewModel(apiService: apiService))
     _recommendViewModel = StateObject(wrappedValue: RecommendViewModel(selectShelf: false, apiService: apiService))
     _logViewerViewModel = StateObject(wrappedValue: LogViewerViewModel())
@@ -788,81 +788,106 @@ struct SystemView: View {
   }
 
   private var topShelfExplorePage: some View {
-    ExploreConfigurationEditorPage(
-      viewModel: topShelfExplore,
-      focusedItem: $focusedItem,
-      sourceFocus: .topShelfExploreSource,
-      fieldFocus: { .topShelfExploreField($0) },
-      resetFocus: .topShelfExploreReset,
-      saveFocus: .topShelfExploreSave,
-      pushSources: { push(.topShelfExploreSources) },
-      pushField: { push(.topShelfExploreField($0)) },
-      onResetFilters: {
+    section(nil) {
+      Button { push(.topShelfExploreSources) } label: {
+        row("数据源", value: topShelfExplore.selectedSource.title, showsDisclosure: true)
+      }
+      .focused($focusedItem, equals: .topShelfExploreSource)
+      ForEach(topShelfExplore.settingsFields) { field in
+        switch field.kind {
+        case .choice, .multiChoice:
+          Button { push(.topShelfExploreField(field.id)) } label: {
+            row(field.title, value: field.summary, showsDisclosure: true)
+          }
+          .focused($focusedItem, equals: .topShelfExploreField(field.id))
+        case .text, .number:
+          TextField(field.title, text: Binding(
+            get: { field.value.wrappedValue.queryString ?? "" },
+            set: { field.value.wrappedValue = $0.isEmpty ? .null
+              : (field.kind == .number ? Int($0).map(JSONValue.int) ?? .string($0) : .string($0)) }))
+            .focused($focusedItem, equals: .topShelfExploreField(field.id))
+        case .toggle:
+          Toggle(field.title, isOn: Binding(
+            get: { field.value.wrappedValue == .bool(true) },
+            set: { field.value.wrappedValue = .bool($0) }))
+            .focused($focusedItem, equals: .topShelfExploreField(field.id))
+        }
+      }
+      Button {
         topShelfExplore.restoreConfiguration(ExploreConfiguration(source: topShelfExplore.selectedSource))
-      },
-      onSave: {
+      } label: { row("重置筛选") }
+        .focused($focusedItem, equals: .topShelfExploreReset)
+      Button {
         topShelfManager.select(TopShelfSelection(exploration: topShelfExplore.configuration))
         pop()
-      },
-      saveDisabled: topShelfExplore.selectedSource == .subscriptionShare && !canConfigureSubscriptions
-    )
+      } label: { row("保存") }
+        .disabled(topShelfExplore.selectedSource == .subscriptionShare && !canConfigureSubscriptions)
+        .focused($focusedItem, equals: .topShelfExploreSave)
+    }
   }
 
   private var topShelfExploreSourcesPage: some View {
-    ExploreConfigurationSourceListPage(
-      viewModel: topShelfExplore,
-      focusedItem: $focusedItem,
-      optionFocus: { .topShelfExploreSourceOption($0) },
-      isSourceDisabled: { $0 == .subscriptionShare && !canConfigureSubscriptions },
-      onSelect: { source in
-        if topShelfExplore.selectedSource.id != source.id {
-          topShelfExplore.restoreConfiguration(ExploreConfiguration(source: source))
+    section(nil) {
+      ForEach(topShelfExplore.availableSources) { source in
+        Button {
+          if topShelfExplore.selectedSource.id != source.id {
+            topShelfExplore.restoreConfiguration(ExploreConfiguration(source: source))
+          }
+          pop()
+        } label: {
+          row(source.title, value: topShelfExplore.selectedSource.id == source.id ? "已选择" : nil)
         }
-        pop()
+        .disabled(source == .subscriptionShare && !canConfigureSubscriptions)
+        .focused($focusedItem, equals: .topShelfExploreSourceOption(source.id))
       }
-    )
+    }
     .task { await topShelfExplore.refreshSources() }
   }
 
   @ViewBuilder
   private func topShelfExploreFieldPage(_ id: String) -> some View {
     if let field = topShelfExplore.settingsFields.first(where: { $0.id == id }) {
-      ExploreConfigurationFieldPage(
-        field: field,
-        focusedItem: $focusedItem,
-        optionFocus: { .topShelfExploreOption($0) },
-        onSingleSelect: { pop() }
-      )
+      section(field.title) {
+        if field.kind == .multiChoice {
+          Button { field.value.wrappedValue = .array([]) } label: {
+            row("全部", value: field.value.wrappedValue.arrayValue?.isEmpty != false ? "已选择" : nil)
+          }
+          .focused($focusedItem, equals: .topShelfExploreOption(.null))
+        } else if !field.options.contains(where: { $0.value == field.value.wrappedValue }) {
+          Button {} label: { row(field.summary, value: "已选择") }
+            .focused($focusedItem, equals: .topShelfExploreOption(field.value.wrappedValue))
+        }
+        ForEach(field.options) { option in
+          let selected = field.kind == .multiChoice
+            ? field.value.wrappedValue.arrayValue?.contains(option.value) == true
+            : field.value.wrappedValue == option.value
+          Button {
+            if field.kind == .multiChoice {
+              var values = field.value.wrappedValue.arrayValue ?? []
+              if selected { values.removeAll { $0 == option.value } } else { values.append(option.value) }
+              field.value.wrappedValue = .array(values)
+            } else {
+              field.value.wrappedValue = option.value
+              pop()
+            }
+          } label: { row(option.title, value: selected ? "已选择" : nil) }
+            .focused($focusedItem, equals: .topShelfExploreOption(option.value))
+        }
+      }
     }
   }
 
   private var recommendationPage: some View {
     section(nil) {
-      if recommendViewModel.sourceCatalogState == .loading {
-        row("货架列表", value: "正在加载…")
-          .foregroundStyle(.secondary)
-      } else if recommendViewModel.sourceCatalogState == .failed {
-        Button {
-          Task { await recommendViewModel.refreshSources(selectShelf: false) }
-        } label: {
-          row("货架列表", value: "加载失败，点击重试")
-            .foregroundStyle(.secondary)
-        }
+      catalogStatusRow("货架列表", state: recommendViewModel.sourceCatalogState) {
+        recommendViewModel.restartEditingSession()
       }
-      Button {
-        isOrderingRecommendation.toggle()
-        movingContentID = nil
-      } label: {
-        row(isOrderingRecommendation ? "完成" : "调整顺序")
-      }
-      // 拿起一行时焦点要留在那一行上，页面上其他按钮暂时不可选。
-      .disabled(movingContentID != nil)
-      .focused($focusedItem, equals: .recommendationOrdering)
+      orderingToggle(focus: .recommendationOrdering)
       OrderableContentList(
         items: recommendViewModel.orderedShelves,
         title: { $0.title },
         isEnabled: { shelf in recommendViewModel.enableConfig[shelf.id] == true },
-        isOrdering: isOrderingRecommendation,
+        isOrdering: isOrderingContent,
         movingID: $movingContentID,
         onToggle: { shelf, enabled in
           var config = recommendViewModel.enableConfig
@@ -873,16 +898,10 @@ struct SystemView: View {
         focus: { .recommendationShelf($0.id) },
         focusedItem: $focusedItem
       )
-      // 只和排序有关：排序模式下才出现，已是默认顺序时不可按。
-      if isOrderingRecommendation {
-        Button {
-          orderResetPage = .recommendation
-        } label: {
-          row("恢复默认顺序")
-        }
-        .disabled(recommendViewModel.isDefaultShelfOrder || movingContentID != nil)
-        .focused($focusedItem, equals: .recommendationResetOrder)
-      }
+      resetOrderButton(
+        page: .recommendation,
+        isDefault: recommendViewModel.isDefaultShelfOrder,
+        focus: .recommendationResetOrder)
     }
     .task(id: recommendViewModel.editingSessionID) {
       await recommendViewModel.refreshSources(selectShelf: false)
@@ -891,30 +910,15 @@ struct SystemView: View {
 
   private var exploreContentPage: some View {
     section(nil) {
-      if exploreContentSources.sourceCatalogState == .loading {
-        row("来源列表", value: "正在加载…")
-          .foregroundStyle(.secondary)
-      } else if exploreContentSources.sourceCatalogState == .failed {
-        Button {
-          exploreContentSources.restartEditingSession()
-        } label: {
-          row("来源列表", value: "加载失败，点击重试")
-            .foregroundStyle(.secondary)
-        }
+      catalogStatusRow("来源列表", state: exploreContentSources.sourceCatalogState) {
+        exploreContentSources.restartEditingSession()
       }
-      Button {
-        isOrderingExploreContent.toggle()
-        movingContentID = nil
-      } label: {
-        row(isOrderingExploreContent ? "完成" : "调整顺序")
-      }
-      .disabled(movingContentID != nil)
-      .focused($focusedItem, equals: .exploreContentOrdering)
+      orderingToggle(focus: .exploreContentOrdering)
       OrderableContentList(
         items: exploreContentSources.availableSources,
         title: { $0.title },
         isEnabled: { exploreContentSources.sourceVisibility[$0.id] != false },
-        isOrdering: isOrderingExploreContent,
+        isOrdering: isOrderingContent,
         movingID: $movingContentID,
         onToggle: { source, enabled in
           var config = exploreContentSources.sourceVisibility
@@ -925,29 +929,74 @@ struct SystemView: View {
         focus: { .exploreSource($0.id) },
         focusedItem: $focusedItem
       )
-      if isOrderingExploreContent {
-        Button {
-          orderResetPage = .exploreContent
-        } label: {
-          row("恢复默认顺序")
-        }
-        .disabled(exploreContentSources.isDefaultSourceOrder || movingContentID != nil)
-        .focused($focusedItem, equals: .exploreContentResetOrder)
-      }
+      resetOrderButton(
+        page: .exploreContent,
+        isDefault: exploreContentSources.isDefaultSourceOrder,
+        focus: .exploreContentResetOrder)
     }
     .task(id: exploreContentSources.editingSessionID) {
       await exploreContentSources.refreshSources()
     }
   }
 
+  // MARK: - 排序页公共按钮
+  // 拿起一行时这些按钮都要禁用：上下滑动只负责移动那一行，焦点不能跳过来（见 `OrderableContentList`）。
+
+  /// 目录加载中/失败的状态行；失败时可按，换会话编号交给页面任务重新请求。
+  @ViewBuilder
+  private func catalogStatusRow(
+    _ title: String, state: SourceCatalogState, retry: @escaping () -> Void
+  ) -> some View {
+    switch state {
+    case .loading:
+      row(title, value: "正在加载…")
+        .foregroundStyle(.secondary)
+    case .failed:
+      Button(action: retry) {
+        row(title, value: "加载失败，点击重试")
+          .foregroundStyle(.secondary)
+      }
+      .disabled(movingContentID != nil)
+    case .idle, .loaded:
+      EmptyView()
+    }
+  }
+
+  private func orderingToggle(focus: SystemSettingsFocus) -> some View {
+    Button {
+      isOrderingContent.toggle()
+      movingContentID = nil
+    } label: {
+      row(isOrderingContent ? "完成" : "调整顺序")
+    }
+    .disabled(movingContentID != nil)
+    .focused($focusedItem, equals: focus)
+  }
+
+  /// 只在排序模式下出现；已是默认顺序时不可按。
+  @ViewBuilder
+  private func resetOrderButton(
+    page: SystemSettingsPage, isDefault: Bool, focus: SystemSettingsFocus
+  ) -> some View {
+    if isOrderingContent {
+      Button {
+        orderResetPage = page
+      } label: {
+        row("恢复默认顺序")
+      }
+      .disabled(isDefault || movingContentID != nil)
+      .focused($focusedItem, equals: focus)
+    }
+  }
+
   private func openRecommendationPage() {
-    isOrderingRecommendation = false
+    isOrderingContent = false
     recommendViewModel.restartEditingSession()
     push(.recommendation)
   }
 
   private func openExploreContentPage() {
-    isOrderingExploreContent = false
+    isOrderingContent = false
     exploreContentSources.restartEditingSession()
     push(.exploreContent)
   }
@@ -1181,9 +1230,20 @@ struct SystemView: View {
 
   private func section<Content: View>(
     _ title: String?,
-    @ViewBuilder content: @escaping () -> Content
+    @ViewBuilder content: () -> Content
   ) -> some View {
-    SettingsSection(title, content: content)
+    VStack(alignment: .leading) {
+      if let title, !title.isEmpty {
+        Text(title)
+          .font(.callout)
+          .foregroundStyle(.secondary)
+          .padding(.leading, 16)
+      }
+      VStack() {
+        content()
+          .padding(.horizontal, 10)
+      }
+    }
   }
 
   private func row(
@@ -1192,7 +1252,33 @@ struct SystemView: View {
     showsProgress: Bool = false,
     showsDisclosure: Bool = false
   ) -> some View {
-    SettingsRowLabel(title, value: value, showsProgress: showsProgress, showsDisclosure: showsDisclosure)
+    HStack {
+      Text(title)
+        .font(.body.bold())
+        .lineLimit(1)
+
+      Spacer()
+
+      HStack(spacing: 8) {
+        if showsProgress {
+          LoadingIcon(systemImage: AppSymbol.loading, isLoading: true)
+        }
+
+        if let value {
+          Text(value)
+            .font(.body.bold())
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .multilineTextAlignment(.trailing)
+            .truncationMode(.middle)
+        }
+
+        if showsDisclosure {
+          Image(systemName: AppSymbol.disclosure)
+            .foregroundStyle(.secondary)
+        }
+      }
+    }
   }
 
   private func staticRow(_ title: String, _ value: String) -> some View {
@@ -1219,8 +1305,7 @@ struct SystemView: View {
 
   private func pop() {
     guard !route.isEmpty else { return }
-    isOrderingRecommendation = false
-    isOrderingExploreContent = false
+    isOrderingContent = false
     movingContentID = nil
 
     navigationRevision += 1

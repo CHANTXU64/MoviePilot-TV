@@ -204,31 +204,6 @@ final class RecommendPluginSourceTests: XCTestCase {
     XCTAssertNotEqual(viewModel.sourceCatalogState, .failed)
   }
 
-  /// 旧目录请求晚到不得覆盖新请求的结果。
-  func testLateOlderSourceRefreshDoesNotOverwriteNewerCatalog() async throws {
-    let requested = expectation(description: "旧请求已挂起")
-    RecommendPluginURLProtocol.setSources("""
-      [{"name":"旧插件","api_path":"plugin/old","type":"Movies"}]
-      """)
-    RecommendPluginURLProtocol.holdNextSourceResponse { requested.fulfill() }
-    let viewModel = RecommendViewModel(selectShelf: false, apiService: makeService())
-    let older = Task { await viewModel.refreshSources(selectShelf: false) }
-    await fulfillment(of: [requested], timeout: 3)
-
-    RecommendPluginURLProtocol.setSources("""
-      [{"name":"新插件","api_path":"plugin/new","type":"Movies"}]
-      """)
-    await viewModel.refreshSources(selectShelf: false)
-    XCTAssertEqual(viewModel.sourceCatalogState, .loaded)
-    XCTAssertTrue(viewModel.shelves.contains { $0.id == "plugin/new" })
-
-    RecommendPluginURLProtocol.releaseSourceResponse()
-    await older.value
-    XCTAssertEqual(viewModel.sourceCatalogState, .loaded)
-    XCTAssertTrue(viewModel.shelves.contains { $0.id == "plugin/new" })
-    XCTAssertFalse(viewModel.shelves.contains { $0.id == "plugin/old" })
-  }
-
   private func seedConfig(_ config: [String: Bool]) {
     UserDefaults.standard.set(try! JSONEncoder().encode(config), forKey: RecommendViewModel.localConfigKey)
   }
