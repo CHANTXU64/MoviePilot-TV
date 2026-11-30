@@ -550,6 +550,8 @@ class ExploreViewModel: ObservableObject {
   @Published private(set) var sourceOrder: [String] = []
   /// 本次进入编辑页后的目录状态：合同是否可编辑、是否显示重试都由它决定。
   @Published private(set) var sourceCatalogState: SourceCatalogState = .idle
+  /// 默认配置编辑会话编号：重开编辑页会换新编号，视图用 `.task(id:)` 重新触发目录刷新。
+  @Published private(set) var editingSessionID = 0
   /// 默认配置草稿里已从插件目录消失、只能沿用本地旧描述的来源 id。
   @Published private(set) var unresolvedSourceIDs: Set<String> = []
 
@@ -683,7 +685,6 @@ class ExploreViewModel: ObservableObject {
   private var paginatorCancellable: AnyCancellable?
   private var extraSourceSnapshot: [DiscoverSourceDescriptor] = []
   private var hasCompletedFirstSourceLoad = false
-  private var hasHandledFirstActivation = false
 
   nonisolated static let visibilityDefaultsKey = "MP_EXPLORE_VISIBILITY"
   nonisolated static let orderDefaultsKey = "MP_EXPLORE_ORDER"
@@ -693,9 +694,6 @@ class ExploreViewModel: ObservableObject {
   /// 上次触发 Paginator 重建的 "sourceID\0path" 键，用于在 sink 内代替
   /// removeDuplicates 做去重（元组不满足 Equatable 协议，无法直接入链）。
   private var lastPaginatorReloadKey: String?
-
-  /// 每次刷新/重开编辑页递增；旧会话的迟到回包据此作废，新会话必须重新请求目录。
-  private var sourceRefreshGeneration = 0
 
   /// 本次激活里用户真实修改配置的次数；目录同步与默认恢复不计入。
   private var userEditCount = 0
@@ -739,12 +737,11 @@ class ExploreViewModel: ObservableObject {
       // 遵循 Equatable 协议（元组不满足），故在 sink 内按上一对键手动去重。
       .map { [unowned self] _ in (sourceID: self.selectedSource.id, path: self.buildApiPath()) }
       .sink { [unowned self] ownerAndPath in
-        // debounce 陈旧触发时来源可能已被隐藏或从插件目录移除。已确认过目录（首次加载成功）后，
-        // 只有仍在可用列表里的来源才允许重建分页器，避免为已卸载插件继续请求旧接口；
-        // 首次加载完成前目录不作数，保持原有行为。
+        // debounce 陈旧触发时来源可能已被隐藏或从插件目录移除。插件默认在目录确认前不建
+        // 分页器，避免冷启动直接请求存下来的旧接口；内置来源不受影响。
         guard self.sourceVisibility[ownerAndPath.sourceID] != false,
-          !self.hasCompletedFirstSourceLoad
-            || self.availableSources.contains(where: { $0.id == ownerAndPath.sourceID })
+          self.isSelectedPluginInCatalog,
+          self.availableSources.contains(where: { $0.id == ownerAndPath.sourceID })
         else { return }
         let reloadKey = "\(ownerAndPath.sourceID)\u{0}\(ownerAndPath.path)"
         guard self.lastPaginatorReloadKey != reloadKey else { return }
@@ -1288,10 +1285,14 @@ class ExploreViewModel: ObservableObject {
   }
 
   /// 打开默认配置编辑页时调用：本次进入重新确认目录，不沿用上一次成功的结果。
-  func prepareDefaultDraftForEditing() {
-    // 上一次编辑会话可能还有在途目录请求：递增代数让它作废，新会话重新验证。
-    sourceRefreshGeneration += 1
+  /// 换一次来源编辑会话：编辑页的 task(id:) 会取消旧请求并重新拉目录。
+  func restartEditingSession() {
+    editingSessionID += 1
     sourceCatalogState = .idle
+  }
+
+  func prepareDefaultDraftForEditing() {
+    restartEditingSession()
   }
 
   /// 当前插件合同尚未确认：本次没拿到目录，或目录里已经没有这个插件。
@@ -1301,9 +1302,28 @@ class ExploreViewModel: ObservableObject {
     return sourceCatalogState != .loaded || !isSelectedPluginInCatalog
   }
 
-  /// 本次目录刷新失败：插件合同仍不可用，需要给用户重试入口。
-  var canRetryPluginContract: Bool {
-    selectedSource.descriptor != nil && sourceCatalogState == .failed
+  /// 本次目录刷新失败：与当前选中的是内置还是插件来源无关，编辑会话都应提供重试。
+  var canRetrySourceCatalog: Bool {
+    sourceCatalogState == .failed
+  }
+
+  /// 默认配置编辑页「数据源」行右侧的状态说明：为什么现在不能保存，或保存后为什么不会生效。
+  /// 主屏探索页不使用这份说明（它不依赖探索页显隐，也不会在进入时刷新插件目录）。
+  var selectedSourceStatusNote: String? {
+    if selectedSource.descriptor != nil {
+      switch sourceCatalogState {
+      case .failed:
+        return "插件信息加载失败，可重试"
+      case .idle, .loading:
+        return "插件信息加载中…"
+      case .loaded:
+        if !isSelectedPluginInCatalog { return "插件已卸载" }
+      }
+    }
+    if sourceVisibility[selectedSource.id] == false {
+      return "已隐藏，启用后默认才会生效"
+    }
+    return nil
   }
 
   /// 当前选中的插件是否仍出现在最近一次成功目录里。
@@ -1373,13 +1393,11 @@ class ExploreViewModel: ObservableObject {
     let userEditCountAtStart = userEditCount
 
     guard apiService.canAccess(.discovery) else { return }
-    sourceRefreshGeneration += 1
-    let generation = sourceRefreshGeneration
     sourceCatalogState = .loading
     do {
       let sources = try await apiService.fetchDiscoverSources()
-      // 页面已离开（.task 取消）或已有更新的刷新/编辑会话接管时，旧回包不得应用。
-      guard generation == sourceRefreshGeneration, !Task.isCancelled else { return }
+      // 页面已离开（.task 取消）时旧回包不得应用；同一会话的重复刷新由页面任务自行取消。
+      guard !Task.isCancelled else { return }
       extraSourceSnapshot = Self.updatedExtraSourceSnapshot(
         previous: extraSourceSnapshot,
         response: sources
@@ -1392,7 +1410,7 @@ class ExploreViewModel: ObservableObject {
         consumePendingDefaultIfNeeded(catalogLoaded: true)
       }
     } catch {
-      guard generation == sourceRefreshGeneration, !Task.isCancelled else { return }
+      guard !Task.isCancelled else { return }
       Logger.error("动态发现来源加载失败: \(error)")
       extraSourceSnapshot = Self.updatedExtraSourceSnapshot(
         previous: extraSourceSnapshot,
@@ -1400,8 +1418,22 @@ class ExploreViewModel: ObservableObject {
       )
       applySources()
       sourceCatalogState = .failed
+      fallBackFromUnconfirmedPluginIfNeeded()
     }
-    hasHandledFirstActivation = true
+  }
+
+  /// 冷启动时插件目录没加载成功：不要停在未确认的插件上持续请求旧接口，回退到内置来源。
+  private func fallBackFromUnconfirmedPluginIfNeeded() {
+    // 只影响真正取数的探索页；设置页草稿要保持用户选中的来源，只提示合同未确认。
+    guard sourcePolicy == .browse, !hasCompletedFirstSourceLoad,
+      selectedSource.descriptor != nil, !isSelectedPluginInCatalog,
+      let fallback = availableSources.first(where: { $0.descriptor == nil })
+    else { return }
+    applyingProgrammatically {
+      let previousSource = selectedSource
+      selectedSource = fallback
+      onSourceChanged(from: previousSource)
+    }
   }
 
   nonisolated static func updatedExtraSourceSnapshot(
@@ -1518,9 +1550,8 @@ class ExploreViewModel: ObservableObject {
       teardownPaginator()
       return
     }
-    // 全隐藏后重新启用同一来源时配置未变，去重键不会触发，需要显式重建。
-    // 门禁用本地首次激活标志（离线冷启动也成立）；网络成功只用于插件保留判断。
-    if hasHandledFirstActivation, paginator == nil {
+    // 全隐藏后重新启用、或冷启动等目录确认后才允许取数：配置没变时去重键不会触发，显式重建。
+    if paginator == nil, isSelectedPluginInCatalog {
       setupPaginator(for: buildApiPath())
       lastPaginatorReloadKey = "\(selectedSource.id)\u{0}\(buildApiPath())"
     }

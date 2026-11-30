@@ -385,6 +385,7 @@ struct SystemView: View {
         section("探索页") {
           Button {
             isOrderingExploreContent = false
+            exploreContentSources.restartEditingSession()
             push(.exploreContent)
           } label: {
             row("内容与顺序", showsDisclosure: true)
@@ -851,21 +852,24 @@ struct SystemView: View {
         },
         saveDisabled: (exploreDefaultDraft.selectedSource == .subscriptionShare
           && !canConfigureSubscriptions) || exploreDefaultDraft.isPluginContractPending,
-        fieldsDisabled: exploreDefaultDraft.isPluginContractPending
+        fieldsDisabled: exploreDefaultDraft.isPluginContractPending,
+        sourceStatusNote: exploreDefaultDraft.selectedSourceStatusNote
       )
-      if exploreDefaultDraft.canRetryPluginContract {
+      if exploreDefaultDraft.canRetrySourceCatalog {
         section(nil) {
           Button {
-            Task { await exploreDefaultDraft.refreshSources() }
+            exploreDefaultDraft.restartEditingSession()
           } label: {
-            row("插件目录加载失败，按下重试")
+            row("插件数据源加载失败，按下重试")
           }
           .focused($focusedItem, equals: .exploreDefaultRetry)
         }
       }
     }
-    // 进入编辑页即刷新插件目录，避免只打开过本页时沿用旧 filter_ui 保存废弃字段。
-    .task { await exploreDefaultDraft.refreshSources() }
+    // 进入编辑页即刷新插件目录；重开编辑页会换会话编号，退场动画期间也能重新请求。
+    .task(id: exploreDefaultDraft.editingSessionID) {
+      await exploreDefaultDraft.refreshSources()
+    }
   }
 
   private var exploreDefaultSourcesPage: some View {
@@ -885,7 +889,6 @@ struct SystemView: View {
         pop()
       }
     )
-    .task { await exploreDefaultDraft.refreshSources() }
   }
 
   @ViewBuilder
@@ -989,7 +992,7 @@ struct SystemView: View {
       }
       .focused($focusedItem, equals: .exploreContentResetOrder)
     }
-    .task {
+    .task(id: exploreContentSources.editingSessionID) {
       await exploreContentSources.refreshSources()
     }
   }
@@ -1474,7 +1477,7 @@ struct SystemView: View {
       case .exploreContent:
         return "设置探索页显示的数据源与顺序。（只影响 TV 端）"
       case .exploreDefault:
-        return "设置探索页的默认数据源、类型与筛选，保存后下次进入探索页时应用一次。（只影响 TV 端）"
+        return "设置探索页的默认数据源、类型与筛选，保存后下次进入探索页时应用一次，应用启动时也沿用该默认。（只影响 TV 端）"
       case .topShelfRecommendation:
         return "选择 Apple TV 主屏幕显示的内容。"
       case .connection:
@@ -1562,7 +1565,7 @@ struct SystemView: View {
     case .exploreContent:
       return "设置探索页显示的数据源与顺序。（只影响 TV 端）"
     case .exploreDefault, .exploreDefaultSources, .exploreDefaultField:
-      return "保存后作为探索页的默认条件，下次进入探索页时应用一次，不影响当前浏览。（只影响 TV 端）"
+      return "保存后作为探索页的默认条件，下次进入探索页时应用一次，应用启动时也沿用该默认；不影响当前浏览。（只影响 TV 端）"
     case .playback:
       return "设置应用内播放。（只影响 TV 端）"
     }

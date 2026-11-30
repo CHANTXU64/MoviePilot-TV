@@ -41,6 +41,9 @@ final class ExploreViewModelPaginatorOwnerSwitchTests: XCTestCase {
     XCTAssertNotEqual(sourceA.id, sourceB.id)
 
     let viewModel = ExploreViewModel(apiService: service)
+    // 插件来源要先被目录确认，sink 才会为它建分页器。
+    await viewModel.refreshSources()
+    XCTAssertTrue(viewModel.availableSources.contains { $0.id == sourceA.id })
 
     // 前提：两源在空插件筛选下拼出同一条 API 路径。
     viewModel.selectedSource = sourceA
@@ -102,8 +105,21 @@ private final class ExploreOwnerSwitchURLProtocol: URLProtocol {
       client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
       return
     }
+    let body: String
+    if url.path == "/api/v1/discover/source" {
+      body = """
+        [
+          {"name":"源A","mediaid_prefix":"alpha","api_path":"plugin/discover/popular",
+           "filter_params":{},"filter_ui":[]},
+          {"name":"源B","mediaid_prefix":"beta","api_path":"plugin/discover/popular",
+           "filter_params":{},"filter_ui":[]}
+        ]
+        """
+    } else {
+      body = "[]"
+    }
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-    client?.urlProtocol(self, didLoad: Data("[]".utf8))
+    client?.urlProtocol(self, didLoad: Data(body.utf8))
     client?.urlProtocolDidFinishLoading(self)
   }
 

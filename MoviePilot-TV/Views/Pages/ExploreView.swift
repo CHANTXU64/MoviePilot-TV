@@ -1,6 +1,12 @@
 import Combine
 import SwiftUI
 
+/// 探索页刷新键：Tab 选中状态或编辑会话编号变化时重新拉来源。
+private struct ExploreLoadKey: Equatable {
+  let isSelected: Bool
+  let session: Int
+}
+
 struct ExploreView: View {
   let isSelected: Bool
   @ObservedObject var navigationCoordinator: ImageNavigationCoordinator
@@ -77,10 +83,20 @@ private struct ExploreRootContent: View {
             }
           )
         } else if viewModel.availableSources.isEmpty {
-          EmptyDataView(
-            title: "没有已启用的探索数据源",
-            systemImage: AppSymbol.tabExplore,
-            description: "前往 设置 → 探索页 → 内容与顺序 开启")
+          switch viewModel.sourceCatalogState {
+          case .idle, .loading:
+            FirstLoadIndicator(minHeight: nil, maxHeight: .infinity)
+          case .failed:
+            catalogFailureView
+          case .loaded:
+            EmptyDataView(
+              title: "没有已启用的探索数据源",
+              systemImage: AppSymbol.tabExplore,
+              description: "前往 设置 → 探索页 → 内容与顺序 开启")
+          }
+        } else if viewModel.sourceCatalogState == .failed {
+          // 来源列表里有未确认的插件默认、又没有可回退来源时，不能让页面一直转圈。
+          catalogFailureView
         } else {
           // 在 Paginator 初始化完成前显示加载指示器
           FirstLoadIndicator(minHeight: nil, maxHeight: .infinity)
@@ -93,11 +109,21 @@ private struct ExploreRootContent: View {
     .mediaSubscriptionAlerts(using: subscriptionHandler)
     .mediaDetailPreparingOverlay(isPreparing: navigationCoordinator.isPreparingMediaDetail)
     .onAppear { viewModel.reloadLocalConfig() }
-    .task(id: isSelected) {
+    .task(id: ExploreLoadKey(isSelected: isSelected, session: viewModel.editingSessionID)) {
       guard isSelected else { return }
       // 刷新来源：目录成功时消费插件默认，失败时仍应用不依赖插件描述的内置默认。
       await viewModel.refreshSources()
     }
+  }
+
+  /// 来源目录失败：整个页面统一走可重试的空状态，重试换会话编号交给页面任务重新请求。
+  private var catalogFailureView: some View {
+    EmptyDataView(
+      title: "来源列表加载失败",
+      systemImage: AppSymbol.tabExplore,
+      description: "检查网络或 MoviePilot 服务后重试",
+      actionTitle: "重试",
+      action: { viewModel.restartEditingSession() })
   }
 
   private var headerView: some View {

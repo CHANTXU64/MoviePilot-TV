@@ -18,11 +18,19 @@ struct ExploreConfigurationEditorPage: View {
   let saveDisabled: Bool
   /// 当前插件合同还在刷新时禁用筛选字段，避免按过期字段编辑。
   var fieldsDisabled: Bool = false
+  /// 「数据源」行右侧的状态说明，由调用方决定是否展示；主屏探索页不传，避免套用默认配置规则。
+  var sourceStatusNote: String? = nil
+
+  /// 数据源行右侧附带状态，说明为什么暂时不能保存或保存后不会生效。
+  private var sourceRowValue: String {
+    guard let sourceStatusNote else { return viewModel.selectedSource.title }
+    return "\(viewModel.selectedSource.title) · \(sourceStatusNote)"
+  }
 
   var body: some View {
     SettingsSection(nil) {
       Button(action: pushSources) {
-        SettingsRowLabel("数据源", value: viewModel.selectedSource.title, showsDisclosure: true)
+        SettingsRowLabel("数据源", value: sourceRowValue, showsDisclosure: true)
       }
       .focused($focusedItem, equals: sourceFocus)
       ForEach(viewModel.settingsFields) { field in
