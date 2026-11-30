@@ -43,6 +43,7 @@ class SystemViewModel: ObservableObject {
   @Published var username: String = ""
   @Published var backendVersion: String? = nil
   private let apiService: APIService
+  private let appUpdateService: AppUpdateService
   private var cancellables = Set<AnyCancellable>()
 
   var appVersion: String {
@@ -51,6 +52,39 @@ class SystemViewModel: ObservableObject {
 
   var latestCompatibleMoviePilotVersion: String {
     AppVersionInfo.latestCompatibleMoviePilotVersion
+  }
+
+  // MARK: - 设置页版本状态
+
+  /// GitHub 上最新发布的版本号；是否提示在显示时再和当前版本比较。
+  @Published private(set) var latestAppReleaseTag: String? = nil
+
+  /// 设置页 Logo 下方的后端状态行；nil 表示不显示。
+  var backendVersionStatusLine: String? {
+    BackendVersionStatusText.line(for: backendVersion)
+  }
+
+  /// 已发布的最新版本比当前 App 新时才返回版本号。
+  var availableAppUpdateVersion: String? {
+    AppUpdatePolicy.updateVersion(
+      latestTag: latestAppReleaseTag,
+      currentVersion: appVersion
+    )
+  }
+
+  /// 设置页 Logo 下方最多两行：后端一行，App 更新一行；都没事时不显示。
+  var versionStatusLines: [String] {
+    [
+      backendVersionStatusLine,
+      availableAppUpdateVersion.map { "有新版本 \($0)，可前往 GitHub 下载" },
+    ].compactMap { $0 }
+  }
+
+  /// 切到设置页时检查一次；节流由 `AppUpdateService` 负责，失败静默。
+  func checkAppUpdateIfNeeded() async {
+    let tag = await appUpdateService.refreshIfNeeded()
+    guard let tag, latestAppReleaseTag != tag else { return }
+    latestAppReleaseTag = tag
   }
 
   // MARK: - 详情页设置
@@ -280,8 +314,10 @@ class SystemViewModel: ObservableObject {
     Self.userDefaultsKey("defaultMediaSearchSource", apiService: apiService)
   }
 
-  init(apiService: APIService = .shared) {
+  init(apiService: APIService = .shared, appUpdateService: AppUpdateService = .shared) {
     self.apiService = apiService
+    self.appUpdateService = appUpdateService
+    latestAppReleaseTag = appUpdateService.cachedLatestTag
     waitMediaDetailBackgroundImage = Self.shouldWaitMediaDetailBackgroundImage
     defaultOpenTMDBDetail = Self.shouldDefaultOpenTMDBDetail
     preloadTMDBDetails = Self.shouldPreloadTMDBDetails

@@ -1117,7 +1117,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       previous?.makeKey()
     }
     try await Task.sleep(for: .milliseconds(200))
-    model.backendVersionWarning = BackendVersionWarning(backendVersion: nil, registry: BackendCompatibilityTestFixtures.registry())
+    model.backendVersionWarning = BackendVersionWarning(backendVersion: "v3.0.3", registry: BackendCompatibilityTestFixtures.registry())
     try await Task.sleep(for: .milliseconds(300))
     XCTAssertNotNil(host.presentedViewController)
     // 走真实深链入口：安全弹窗（版本提示）被取消，但交接须等关闭转场结束，不得提前入栈。

@@ -298,17 +298,17 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     XCTAssertEqual(service.settings?.BACKEND_VERSION, "v3.0.10-1")
     XCTAssertNil(viewModel?.backendVersionWarning)
 
-    service.baseURLForTesting = "https://old.content-view-model-tests.local"
+    service.baseURLForTesting = "https://ancient.content-view-model-tests.local"
     service.tokenForTesting = "token-b"
     service.currentUserForTesting = token("token-b", userName: "second-user")
 
     try await waitUntil("expected backend warning to reload from old backend") {
-      service.settings?.BACKEND_VERSION == "v3.0.9"
-        && viewModel?.backendVersionWarning?.backendVersion == "v3.0.9"
+      service.settings?.BACKEND_VERSION == "v3.0.3"
+        && viewModel?.backendVersionWarning?.backendVersion == "v3.0.3"
     }
 
-    XCTAssertEqual(viewModel?.backendVersionWarning?.backendVersion, "v3.0.9")
-    XCTAssertEqual(viewModel?.backendVersionWarning?.status, .unregistered)
+    XCTAssertEqual(viewModel?.backendVersionWarning?.backendVersion, "v3.0.3")
+    XCTAssertEqual(viewModel?.backendVersionWarning?.title, "MoviePilot 后端版本过低")
 
     // 用户已确认继续使用后，同一后端版本的前台刷新不得重新弹出。
     let displayed = try XCTUnwrap(viewModel?.backendVersionWarningPresentation)
@@ -316,14 +316,14 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.settings = nil
     NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
     try await waitUntil("expected dismissed backend warning to stay dismissed") {
-      service.settings?.BACKEND_VERSION == "v3.0.9"
+      service.settings?.BACKEND_VERSION == "v3.0.3"
     }
     XCTAssertNil(viewModel?.backendVersionWarning)
 
-    await ContentViewModelURLProtocol.stub.setBackendVersionOverride("v3.0.8")
+    await ContentViewModelURLProtocol.stub.setBackendVersionOverride("v3.0.2")
     NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
     try await waitUntil("a different exact version must be assessed after acknowledgement") {
-      viewModel?.backendVersionWarning?.backendVersion == "v3.0.8"
+      viewModel?.backendVersionWarning?.backendVersion == "v3.0.2"
     }
     XCTAssertNotEqual(viewModel?.backendVersionWarning?.id, displayed.warning.id)
   }
@@ -346,19 +346,19 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     clearCredential(account: "username")
     clearCredential(account: "password")
     UserDefaults.standard.set(AppVersionInfo.currentAppVersion(), forKey: markerKey)
-    service.baseURLForTesting = "https://old.content-view-model-tests.local"
+    service.baseURLForTesting = "https://ancient.content-view-model-tests.local"
     service.tokenForTesting = "token-a"
     service.currentUserForTesting = token("token-a", userName: "first-user")
     let key = "acknowledgedBackendVersionWarnings"
-    defaults.set([service.baseURL: ["3.0.9|v3.0.10-1", "v3.0.9|v3.0.10"]], forKey: key)
+    defaults.set([service.baseURL: ["3.0.3|v3.0.10-1", "3.0.3|v3.0.10"]], forKey: key)
     let model = ContentViewModel(
       apiService: service, warningDefaults: defaults,
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await model.prepareStartupIfNeeded()
-    XCTAssertEqual(service.settings?.BACKEND_VERSION, "v3.0.9")
-    XCTAssertNil(model.backendVersionWarning)
+    XCTAssertEqual(service.settings?.BACKEND_VERSION, "v3.0.3")
+    XCTAssertNil(model.backendVersionWarning, "旧格式确认记录迁移后仍应压住过低提示")
     let migrated = defaults.dictionary(forKey: key) as? [String: [String]]
-    XCTAssertEqual(migrated?[service.baseURL], ["v3.0.9"])
+    XCTAssertEqual(migrated?[service.baseURL], ["v3.0.3"])
   }
 
   func testAcknowledgedBackendVersionWarningDoesNotReappearAfterAppRelaunch() async throws {
@@ -383,7 +383,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     clearCredential(account: "username")
     clearCredential(account: "password")
     UserDefaults.standard.set(AppVersionInfo.currentAppVersion(), forKey: markerKey)
-    service.baseURLForTesting = "https://old.content-view-model-tests.local"
+    service.baseURLForTesting = "https://ancient.content-view-model-tests.local"
     service.tokenForTesting = "token-a"
     service.currentUserForTesting = token("token-a", userName: "first-user")
     service.settings = nil
@@ -391,7 +391,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     viewModel = ContentViewModel(apiService: service, warningDefaults: warningDefaults,
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await viewModel?.prepareStartupIfNeeded()
-    XCTAssertEqual(viewModel?.backendVersionWarning?.backendVersion, "v3.0.9")
+    XCTAssertEqual(viewModel?.backendVersionWarning?.backendVersion, "v3.0.3")
 
     let displayedWarning = try XCTUnwrap(viewModel?.backendVersionWarningPresentation)
     viewModel?.acknowledgeBackendVersionWarning(displayedWarning)
@@ -407,7 +407,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.setStoredCredentialsForTesting(username: "startup-user", password: "startup-password")
     _ = try await service.reloginStoredSession()
     try await waitUntil("renewal should finish loading settings with the new token") {
-      service.settings?.BACKEND_VERSION == "v3.0.9"
+      service.settings?.BACKEND_VERSION == "v3.0.3"
     }
     let refreshedRequests = await ContentViewModelURLProtocol.stub.requestCount(
       path: "/api/v1/system/global", authorization: "Bearer fresh-startup-token")
@@ -422,15 +422,15 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     XCTAssertNil(viewModel?.backendVersionWarning, "TV 端更新但兼容门槛不变时不应重弹")
 
     viewModel = nil
-    service.baseURLForTesting = "https://other-old.content-view-model-tests.local"
+    service.baseURLForTesting = "https://other-ancient.content-view-model-tests.local"
     viewModel = ContentViewModel(
       apiService: service, warningDefaults: restoredDefaults, appVersion: "v0.3.2",
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await viewModel?.prepareStartupIfNeeded()
-    XCTAssertEqual(viewModel?.backendVersionWarning?.backendVersion, "v3.0.9")
+    XCTAssertEqual(viewModel?.backendVersionWarning?.backendVersion, "v3.0.3")
 
     viewModel = nil
-    service.baseURLForTesting = "https://old.content-view-model-tests.local"
+    service.baseURLForTesting = "https://ancient.content-view-model-tests.local"
     viewModel = ContentViewModel(
       apiService: service,
       warningDefaults: restoredDefaults,
@@ -441,12 +441,12 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     XCTAssertNil(viewModel?.backendVersionWarning, "新增其他兼容版本后，同一后端版本的已确认提示不应重弹")
 
     viewModel = nil
-    service.baseURLForTesting = "https://other-old.content-view-model-tests.local"
+    service.baseURLForTesting = "https://other-ancient.content-view-model-tests.local"
     viewModel = ContentViewModel(
       apiService: service, warningDefaults: restoredDefaults, appVersion: "v0.3.3",
-      compatibilityRegistry: BackendCompatibilityTestFixtures.registry(extraVersions: ["v3.0.9"]))
+      compatibilityRegistry: BackendCompatibilityTestFixtures.registry(extraVersions: ["v3.0.3"]))
     await viewModel?.prepareStartupIfNeeded()
-    XCTAssertEqual(service.settings?.BACKEND_VERSION, "v3.0.9")
+    XCTAssertEqual(service.settings?.BACKEND_VERSION, "v3.0.3")
     XCTAssertNil(viewModel?.backendVersionWarning, "该版本登记后，未确认过的服务器也不再提示")
   }
 
@@ -472,7 +472,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     clearCredential(account: "username")
     clearCredential(account: "password")
     UserDefaults.standard.set(AppVersionInfo.currentAppVersion(), forKey: markerKey)
-    service.baseURLForTesting = "https://old.content-view-model-tests.local"
+    service.baseURLForTesting = "https://ancient.content-view-model-tests.local"
     service.tokenForTesting = "token-a"
     service.currentUserForTesting = token("token-a", userName: "first-user")
     service.settings = nil
@@ -480,7 +480,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     viewModel = ContentViewModel(apiService: service, warningDefaults: warningDefaults,
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await viewModel?.prepareStartupIfNeeded()
-    XCTAssertEqual(viewModel?.backendVersionWarning?.backendVersion, "v3.0.9")
+    XCTAssertEqual(viewModel?.backendVersionWarning?.backendVersion, "v3.0.3")
 
     await ContentViewModelURLProtocol.stub.setBackendVersionOverride("v3.0.10-1")
     NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
@@ -514,7 +514,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     clearCredential(account: "username")
     clearCredential(account: "password")
     UserDefaults.standard.set(AppVersionInfo.currentAppVersion(), forKey: markerKey)
-    service.baseURLForTesting = "https://old.content-view-model-tests.local"
+    service.baseURLForTesting = "https://ancient.content-view-model-tests.local"
     service.tokenForTesting = "token-a"
     service.currentUserForTesting = token("token-a", userName: "first-user")
     service.settings = nil
@@ -522,7 +522,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     viewModel = ContentViewModel(apiService: service, warningDefaults: warningDefaults,
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await viewModel?.prepareStartupIfNeeded()
-    XCTAssertEqual(viewModel?.backendVersionWarning?.backendVersion, "v3.0.9")
+    XCTAssertEqual(viewModel?.backendVersionWarning?.backendVersion, "v3.0.3")
 
     await ContentViewModelURLProtocol.stub.setHoldSettingsResponses(true)
     await ContentViewModelURLProtocol.stub.setBackendVersionOverride("v3.0.10-1")
@@ -538,7 +538,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     let renewedRequests = await ContentViewModelURLProtocol.stub.requestCount(
       path: "/api/v1/system/global", authorization: "Bearer fresh-startup-token")
     XCTAssertGreaterThan(renewedRequests, 0)
-    XCTAssertEqual(viewModel?.backendVersionWarning?.backendVersion, "v3.0.9")
+    XCTAssertEqual(viewModel?.backendVersionWarning?.backendVersion, "v3.0.3")
 
     await ContentViewModelURLProtocol.stub.releaseSettingsResponses()
     try await waitUntil("renewal should clear the warning after the backend upgrade") {
@@ -547,7 +547,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     }
   }
 
-  func testTransientSettingsFailureWarningClearsAfterForegroundRefresh() async throws {
+  func testTransientSettingsFailureDoesNotWarn() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(ContentViewModelURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(ContentViewModelURLProtocol.self) }
 
@@ -572,21 +572,22 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.currentUserForTesting = token("token-a", userName: "first-user")
     service.settings = nil
 
-    viewModel = ContentViewModel(apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await viewModel?.prepareStartupIfNeeded()
 
-    // 首次 settings 失败：显示 unknown 警告，但不占用已检查终态。
-    XCTAssertEqual(viewModel?.backendVersionWarning?.backendVersion, nil)
-    XCTAssertEqual(viewModel?.backendVersionWarning?.title, "无法确认 MoviePilot 后端版本")
+    // 首次 settings 失败：不弹窗，也不把版本检查记成已完成的终态。
+    XCTAssertNil(viewModel?.backendVersionWarning)
+    XCTAssertNil(viewModel?.pendingBackendVersionWarning)
 
-    // 网络恢复后前台刷新成功：复用版本判定并清除旧警告。
+    // 网络恢复后前台刷新成功：登记版本，仍然不弹窗。
     await ContentViewModelURLProtocol.stub.setFailSettingsTransport(false)
     NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
-    try await waitUntil("expected warning to clear after foreground refresh") {
+    try await waitUntil("expected settings to reload after foreground refresh") {
       service.settings?.BACKEND_VERSION == "v3.0.10-1"
-        && viewModel?.backendVersionWarning == nil
     }
     XCTAssertNil(viewModel?.backendVersionWarning)
+    XCTAssertTrue(viewModel?.isLoggedIn == true)
   }
 
   func testForegroundRefreshClearsPendingWarningAfterBackendUpgrade() async throws {
@@ -594,7 +595,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     defer { APIService.removeURLProtocolForTesting(ContentViewModelURLProtocol.self) }
 
     await ContentViewModelURLProtocol.stub.reset()
-    await ContentViewModelURLProtocol.stub.setFailSettingsTransport(true)
+    await ContentViewModelURLProtocol.stub.setBackendVersionOverride("v3.0.3")
     let service = APIService.isolatedTestingInstance()
     let snapshot = ContentViewModelServiceSnapshot.capture(service: service)
     let markerKey = APIService.sessionRefreshAppVersionKey
@@ -621,17 +622,16 @@ final class ContentViewModelBehaviorTests: XCTestCase {
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await model?.prepareStartupIfNeeded()
     let displayed = try XCTUnwrap(model?.backendVersionWarningPresentation)
-    XCTAssertNil(displayed.warning.backendVersion)
+    XCTAssertEqual(displayed.warning.backendVersion, "v3.0.3")
 
-    await ContentViewModelURLProtocol.stub.setBackendVersionOverride("v3.0.9")
-    await ContentViewModelURLProtocol.stub.setFailSettingsTransport(false)
+    await ContentViewModelURLProtocol.stub.setBackendVersionOverride("v3.0.2")
     NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
     try await waitUntil("old backend warning should be queued") {
-      model?.pendingBackendVersionWarning?.warning.backendVersion == "v3.0.9"
+      model?.pendingBackendVersionWarning?.warning.backendVersion == "v3.0.2"
     }
     model?.acknowledgeBackendVersionWarning(displayed)
     XCTAssertNil(model?.backendVersionWarning)
-    XCTAssertEqual(model?.pendingBackendVersionWarning?.warning.backendVersion, "v3.0.9")
+    XCTAssertEqual(model?.pendingBackendVersionWarning?.warning.backendVersion, "v3.0.2")
 
     // 不挂载呈现协调器，保持关闭转场期间尚未展示 pending 的状态。
     await ContentViewModelURLProtocol.stub.setBackendVersionOverride("v3.0.10-1")
@@ -652,7 +652,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     defer { APIService.removeURLProtocolForTesting(ContentViewModelURLProtocol.self) }
 
     await ContentViewModelURLProtocol.stub.reset()
-    await ContentViewModelURLProtocol.stub.setFailSettingsTransport(true)
+    await ContentViewModelURLProtocol.stub.setBackendVersionOverride("v3.0.3")
     let service = APIService.isolatedTestingInstance()
     let snapshot = ContentViewModelServiceSnapshot.capture(service: service)
     let markerKey = APIService.sessionRefreshAppVersionKey
@@ -678,7 +678,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await model.prepareStartupIfNeeded()
     let unknown = try XCTUnwrap(model.backendVersionWarning)
-    XCTAssertNil(unknown.backendVersion)
+    XCTAssertEqual(unknown.backendVersion, "v3.0.3")
     model.accountPermissionWarning = nil
 
     let host = UIHostingController(rootView: ContentView(viewModel: model)
@@ -696,16 +696,15 @@ final class ContentViewModelBehaviorTests: XCTestCase {
       window.rootViewController = nil
       previous?.makeKey()
     }
-    try await waitUntil("unknown alert should be shown", timeout: 5) {
+    try await waitUntil("below-minimum alert should be shown", timeout: 5) {
       host.presentedViewController?.title == unknown.title
     }
     XCTAssertEqual((host.presentedViewController as? UIAlertController)?.message, unknown.message)
 
-    await ContentViewModelURLProtocol.stub.setBackendVersionOverride("v3.0.9")
-    await ContentViewModelURLProtocol.stub.setFailSettingsTransport(false)
+    await ContentViewModelURLProtocol.stub.setBackendVersionOverride("v3.0.2")
     NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
     try await waitUntil("new version should wait behind the displayed alert") {
-      model.pendingBackendVersionWarning?.warning.backendVersion == "v3.0.9"
+      model.pendingBackendVersionWarning?.warning.backendVersion == "v3.0.2"
     }
     XCTAssertEqual(host.presentedViewController?.title, unknown.title)
     XCTAssertEqual((host.presentedViewController as? UIAlertController)?.message, unknown.message)
@@ -714,13 +713,13 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     let displayed = try XCTUnwrap(model.backendVersionWarningPresentation)
     model.acknowledgeBackendVersionWarning(displayed)
     try await waitUntil("the new warning should appear after the first alert closes", timeout: 5) {
-      host.presentedViewController?.title == "兼容性尚未验证"
-        && model.backendVersionWarning?.backendVersion == "v3.0.9"
+      host.presentedViewController?.title == "MoviePilot 后端版本过低"
+        && model.backendVersionWarning?.backendVersion == "v3.0.2"
     }
     XCTAssertEqual((host.presentedViewController as? UIAlertController)?.message,
       model.backendVersionWarning?.message)
     model.acknowledgeBackendVersionWarning(displayed)
-    XCTAssertEqual(model.backendVersionWarning?.backendVersion, "v3.0.9",
+    XCTAssertEqual(model.backendVersionWarning?.backendVersion, "v3.0.2",
       "旧弹窗的迟到关闭回调不能关闭新警告")
     let recorded = try XCTUnwrap(
       warningDefaults.dictionary(forKey: "acknowledgedBackendVersionWarnings") as? [String: [String]]
@@ -762,12 +761,11 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     XCTAssertTrue(model?.isLoggedIn == true)
   }
 
-  func testMalformedBackendVersionBuildsUnconfirmedWarning() {
-    let warning = ContentViewModel.backendVersionWarning(for: "v2.beta.14")
-
-    XCTAssertEqual(warning?.title, "无法确认 MoviePilot 后端版本")
-    XCTAssertTrue(warning?.message.contains("无法识别该版本号") == true)
-    XCTAssertFalse(warning?.message.contains("低版本后端") == true)
+  func testMalformedBackendVersionDoesNotWarn() {
+    XCTAssertNil(ContentViewModel.backendVersionWarning(for: "v2.beta.14"))
+    XCTAssertNil(ContentViewModel.backendVersionWarning(for: nil))
+    XCTAssertEqual(
+      ContentViewModel.backendVersionWarning(for: "v2.15.5")?.title, "MoviePilot 后端版本过低")
   }
 
   private func token(
@@ -998,6 +996,8 @@ private actor ContentViewModelURLProtocolStub {
       switch url.host {
       case "old.content-view-model-tests.local", "other-old.content-view-model-tests.local":
         backendVersion = "v3.0.9"
+      case "ancient.content-view-model-tests.local", "other-ancient.content-view-model-tests.local":
+        backendVersion = "v3.0.3"
       default:
         backendVersion = "v3.0.10-1"
       }
