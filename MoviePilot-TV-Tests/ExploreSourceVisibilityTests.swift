@@ -182,6 +182,8 @@ final class ExploreSourceVisibilityTests: XCTestCase {
     await browse.refreshSources()
     XCTAssertTrue(browse.availableSources.contains { $0.id == "custom:plug" })
     XCTAssertEqual(browse.selectedSource.id, "themoviedb")
+    XCTAssertEqual(browse.sourceCatalogState, .failed)
+    XCTAssertNotNil(browse.paginator, "目录失败时保留已有网格，页面提供原地重试")
   }
 
   func testSubscriptionShareRequiresSubscribePermission() async throws {

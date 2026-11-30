@@ -149,6 +149,15 @@ private struct ExploreRootContent: View {
         .onChange(of: viewModel.selectedType) { _, _ in
           viewModel.onTypeChanged()
         }
+
+      // 目录失败但结果还保留时，给一个原地重试入口。
+      if viewModel.sourceCatalogState == .failed {
+        Button {
+          viewModel.restartEditingSession()
+        } label: {
+          Text("来源目录加载失败，按下重试")
+        }
+      }
     }
     // 筛选行光晕会进入下方海报，页头画在网格上面。
     .zIndex(1)

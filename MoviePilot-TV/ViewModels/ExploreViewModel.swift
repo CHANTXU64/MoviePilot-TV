@@ -741,7 +741,15 @@ class ExploreViewModel: ObservableObject {
         guard self.sourceVisibility[ownerAndPath.sourceID] != false,
           self.isSelectedPluginInCatalog,
           self.availableSources.contains(where: { $0.id == ownerAndPath.sourceID })
-        else { return }
+        else {
+          // 选中的来源暂时不能取数：不要继续展示上一个来源的结果网格。
+          if let reloadKey = self.lastPaginatorReloadKey,
+            !reloadKey.hasPrefix("\(self.selectedSource.id)\u{0}")
+          {
+            self.teardownPaginator()
+          }
+          return
+        }
         let reloadKey = "\(ownerAndPath.sourceID)\u{0}\(ownerAndPath.path)"
         guard self.lastPaginatorReloadKey != reloadKey else { return }
         self.lastPaginatorReloadKey = reloadKey
@@ -1244,6 +1252,8 @@ class ExploreViewModel: ObservableObject {
   func saveCurrentConfigurationAsDefault(defaults: UserDefaults = .standard) {
     guard canSaveCurrentConfigurationAsDefault else { return }
     Self.saveDefaultConfiguration(configuration, markPending: false, defaults: defaults)
+    // 用户已经明确保存了当前配置，目录恢复后不再还原旧插件默认。
+    pluginConfigurationAwaitingCatalog = nil
   }
 
   /// 恢复初始默认（内置 TheMovieDb / 电影）：标记待应用，下次进入探索页时生效。
