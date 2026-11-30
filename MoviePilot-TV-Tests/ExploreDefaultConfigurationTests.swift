@@ -615,6 +615,9 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     let filterBar = String(explore[filterStart.upperBound..<filterEnd.lowerBound])
     XCTAssertTrue(filterBar.contains("Text(\"设为默认\")"), "按钮应在横向筛选条里")
     XCTAssertTrue(filterBar.contains("saveCurrentConfigurationAsDefault()"), "按钮应保存当前配置")
+    XCTAssertTrue(
+      filterBar.contains(".disabled(!viewModel.canSaveCurrentConfigurationAsDefault)"),
+      "插件目录未确认时应禁用保存")
 
     let system = try String(
       contentsOf: root.appendingPathComponent("MoviePilot-TV/Views/Pages/SystemView.swift"))
@@ -630,6 +633,99 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     XCTAssertTrue(explorationSection.contains("ExploreViewModel.resetDefaultConfiguration()"))
     XCTAssertFalse(system.contains("push(.exploreDefault)"))
     XCTAssertFalse(system.contains("exploreDefaultDraft"))
+  }
+
+  /// 目录未确认前，页面上的旧插件配置不得覆盖已有默认。
+  func testSaveCurrentConfigurationBlockedUntilCatalogConfirmsPlugin() async throws {
+    let descriptor = DiscoverSourceDescriptor(
+      name: "插件探索", mediaid_prefix: "plug", api_path: "plugin/discover/plug",
+      filter_params: ["sort": .string("hot")], filter_ui: [], depends: nil)
+    ExploreVisibilityURLProtocol.setSources(
+      """
+      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
+        "filter_params":{"sort":"hot"},"filter_ui":[]}]
+      """)
+    let browse = ExploreViewModel(
+      apiService: makeService(), configuration: ExploreConfiguration(source: .custom(descriptor)))
+    await browse.refreshSources()
+    XCTAssertTrue(browse.canSaveCurrentConfigurationAsDefault)
+
+    // 已有一份有效的内置默认（不是待应用状态）。
+    ExploreViewModel.saveDefaultConfiguration(
+      ExploreConfiguration(source: .douban), markPending: false)
+    XCTAssertEqual(
+      ExploreViewModel.storedDefaultConfiguration()?.selectedSource.id, "douban")
+
+    // 下一次目录刷新在途：页面仍显示上一份目录里的插件。
+    ExploreVisibilityURLProtocol.setSources("[]", delayMilliseconds: 300)
+    let refresh = Task { await browse.refreshSources() }
+    try await Task.sleep(for: .milliseconds(80))
+    XCTAssertFalse(
+      browse.canSaveCurrentConfigurationAsDefault, "目录未确认前插件配置不得保存")
+    browse.saveCurrentConfigurationAsDefault()
+    XCTAssertEqual(
+      ExploreViewModel.storedDefaultConfiguration()?.selectedSource.id, "douban",
+      "不得用旧插件覆盖有效默认")
+    await refresh.value
+  }
+
+  /// 冷启动回退到内置来源后，目录恢复且用户没动过筛选时应还原插件默认。
+  func testColdStartFallbackRestoresPluginDefaultAfterCatalogRecovers() async throws {
+    let descriptor = DiscoverSourceDescriptor(
+      name: "插件探索", mediaid_prefix: "plug", api_path: "plugin/discover/plug",
+      filter_params: ["sort": .string("hot")], filter_ui: [], depends: nil)
+    var saved = ExploreConfiguration(source: .custom(descriptor))
+    saved.pluginFilterValues = ["sort": .string("hot")]
+    let browse = ExploreViewModel(apiService: makeService(), configuration: saved)
+
+    ExploreVisibilityURLProtocol.setSources("[]", statusCode: 503)
+    await browse.refreshSources()
+    XCTAssertEqual(browse.selectedSource.id, "themoviedb")
+
+    ExploreVisibilityURLProtocol.setSources(
+      """
+      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
+        "filter_params":{"sort":"hot"},"filter_ui":[]}]
+      """)
+    await browse.refreshSources()
+    XCTAssertEqual(browse.selectedSource.id, "custom:plug", "目录恢复后应回到插件默认")
+    XCTAssertEqual(browse.pluginFilterValues["sort"], .string("hot"))
+  }
+
+  /// 回退后用户主动改选来源或筛选，则目录恢复时不再还原插件默认。
+  func testColdStartFallbackDoesNotOverrideUserChoice() async throws {
+    let descriptor = DiscoverSourceDescriptor(
+      name: "插件探索", mediaid_prefix: "plug", api_path: "plugin/discover/plug",
+      filter_params: ["sort": .string("hot")], filter_ui: [], depends: nil)
+    let browse = ExploreViewModel(
+      apiService: makeService(), configuration: ExploreConfiguration(source: .custom(descriptor)))
+
+    ExploreVisibilityURLProtocol.setSources("[]", statusCode: 503)
+    await browse.refreshSources()
+    browse.selectSource(.bangumi)
+
+    ExploreVisibilityURLProtocol.setSources(
+      """
+      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
+        "filter_params":{"sort":"hot"},"filter_ui":[]}]
+      """)
+    await browse.refreshSources()
+    XCTAssertEqual(browse.selectedSource.id, "bangumi", "用户已改选，不得被插件默认覆盖")
+  }
+
+  /// 摘要只对请求真正使用电影/电视剧类型的来源显示类型。
+  func testDefaultConfigurationSummaryOmitsTypeForSourcesThatIgnoreIt() {
+    var anilist = ExploreConfiguration(source: .anilist)
+    anilist.selectedType = .tvs
+    XCTAssertEqual(ExploreViewModel.configurationSummary(anilist), "AniList")
+
+    var bangumi = ExploreConfiguration(source: .bangumi)
+    bangumi.selectedType = .tvs
+    XCTAssertEqual(ExploreViewModel.configurationSummary(bangumi), "Bangumi")
+
+    var tmdb = ExploreConfiguration()
+    tmdb.selectedType = .tvs
+    XCTAssertEqual(ExploreViewModel.configurationSummary(tmdb), "TheMovieDb · 电视剧")
   }
 
   private func makeDescriptor(path: String) -> DiscoverSourceDescriptor {

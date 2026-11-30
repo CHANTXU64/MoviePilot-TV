@@ -1099,8 +1099,8 @@ struct SystemView: View {
   /// 设置里只展示当前保存的默认，不再提供整套草稿编辑。
   private var defaultConfigurationSummary: String {
     _ = defaultConfigurationRevision
-    let configuration = ExploreViewModel.storedDefaultConfiguration() ?? ExploreConfiguration()
-    return "\(configuration.selectedSource.title) · \(configuration.selectedType.rawValue)"
+    return ExploreViewModel.configurationSummary(
+      ExploreViewModel.storedDefaultConfiguration() ?? ExploreConfiguration())
   }
 
   private func section<Content: View>(

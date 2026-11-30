@@ -691,6 +691,9 @@ class ExploreViewModel: ObservableObject {
   /// removeDuplicates 做去重（元组不满足 Equatable 协议，无法直接入链）。
   private var lastPaginatorReloadKey: String?
 
+  /// 冷启动回退前保存的插件配置；目录确认且用户没改过时恢复。
+  private var pluginConfigurationAwaitingCatalog: (configuration: ExploreConfiguration, userEditCount: Int)?
+
   /// 本次激活里用户真实修改配置的次数；目录同步与默认恢复不计入。
   private var userEditCount = 0
   private var programmaticConfigurationDepth = 0
@@ -1231,8 +1234,15 @@ class ExploreViewModel: ObservableObject {
     }
   }
 
+  /// 插件来源必须由本次目录确认过才允许保存；内置来源始终可保存。
+  var canSaveCurrentConfigurationAsDefault: Bool {
+    guard selectedSource.descriptor != nil else { return true }
+    return sourceCatalogState == .loaded && isSelectedPluginInCatalog
+  }
+
   /// 把正在看的来源/类型/筛选存为默认；当前页面已经生效，不需要再排队应用。
   func saveCurrentConfigurationAsDefault(defaults: UserDefaults = .standard) {
+    guard canSaveCurrentConfigurationAsDefault else { return }
     Self.saveDefaultConfiguration(configuration, markPending: false, defaults: defaults)
   }
 
@@ -1244,6 +1254,16 @@ class ExploreViewModel: ObservableObject {
     visibility[DiscoverSource.themoviedb.id] = true
     if let data = try? JSONEncoder().encode(visibility) {
       defaults.set(data, forKey: visibilityDefaultsKey)
+    }
+  }
+
+  /// 只有请求真正使用电影/电视剧类型的来源才在摘要里显示类型。
+  nonisolated static func configurationSummary(_ configuration: ExploreConfiguration) -> String {
+    switch configuration.selectedSource {
+    case .themoviedb, .douban, .popular:
+      return "\(configuration.selectedSource.title) · \(configuration.selectedType.rawValue)"
+    case .bangumi, .anilist, .subscriptionShare, .custom:
+      return configuration.selectedSource.title
     }
   }
 
@@ -1326,6 +1346,7 @@ class ExploreViewModel: ObservableObject {
     // 只有默认真的落在当前来源上才算应用；被回退/覆盖时保留标记，等可见后重试。
     if selectedSource.id == pending.selectedSource.id {
       Self.clearPendingDefault()
+      pluginConfigurationAwaitingCatalog = nil
     }
   }
 
@@ -1390,6 +1411,7 @@ class ExploreViewModel: ObservableObject {
       if userEditCount == userEditCountAtStart {
         consumePendingDefaultIfNeeded(catalogLoaded: true)
       }
+      restorePluginConfigurationIfNeeded()
     } catch {
       guard !Task.isCancelled else { return }
       Logger.error("动态发现来源加载失败: \(error)")
@@ -1410,11 +1432,26 @@ class ExploreViewModel: ObservableObject {
       selectedSource.descriptor != nil, !isSelectedPluginInCatalog,
       let fallback = availableSources.first(where: { $0.descriptor == nil })
     else { return }
+    pluginConfigurationAwaitingCatalog = (configuration, userEditCount)
     applyingProgrammatically {
       let previousSource = selectedSource
       selectedSource = fallback
       onSourceChanged(from: previousSource)
     }
+  }
+
+  /// 目录恢复且用户没改过筛选时，把冷启动回退前的插件默认还原回来。
+  private func restorePluginConfigurationIfNeeded() {
+    guard sourcePolicy == .browse, let awaiting = pluginConfigurationAwaitingCatalog else { return }
+    guard userEditCount == awaiting.userEditCount else {
+      pluginConfigurationAwaitingCatalog = nil
+      return
+    }
+    guard availableSources.contains(where: { $0.id == awaiting.configuration.selectedSource.id }) else {
+      return
+    }
+    pluginConfigurationAwaitingCatalog = nil
+    restoreConfiguration(awaiting.configuration)
   }
 
   nonisolated static func updatedExtraSourceSnapshot(

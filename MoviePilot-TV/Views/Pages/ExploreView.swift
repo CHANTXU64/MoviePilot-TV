@@ -98,8 +98,11 @@ private struct ExploreRootContent: View {
           // 来源列表里有未确认的插件默认、又没有可回退来源时，不能让页面一直转圈。
           catalogFailureView
         } else {
-          // 在 Paginator 初始化完成前显示加载指示器
-          FirstLoadIndicator(minHeight: nil, maxHeight: .infinity)
+          // 目录确认前也露出数据源选择器：用户可以先切到内置来源，插件确认后再取数。
+          VStack(alignment: .leading, spacing: 20) {
+            sourcePicker
+            FirstLoadIndicator(minHeight: nil, maxHeight: .infinity)
+          }
         }
       }
     .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: APIService.shared)) { _ in
@@ -126,17 +129,20 @@ private struct ExploreRootContent: View {
       action: { viewModel.restartEditingSession() })
   }
 
+  private var sourcePicker: some View {
+    // 手动切换经 selectSource 重置筛选；程序化恢复/解析默认不走 onChange，避免重置已恢复的配置。
+    SourcePickerView(
+      selectedSource: Binding(
+        get: { viewModel.selectedSource },
+        set: { viewModel.selectSource($0) }
+      ),
+      sources: viewModel.availableSources
+    )
+  }
+
   private var headerView: some View {
     VStack(alignment: .leading, spacing: 20) {
-      // 第一行：数据源选择器（手动切换经 selectSource 重置筛选；
-      // 程序化恢复/解析默认不走 onChange，避免重置已恢复的配置）
-      SourcePickerView(
-        selectedSource: Binding(
-          get: { viewModel.selectedSource },
-          set: { viewModel.selectSource($0) }
-        ),
-        sources: viewModel.availableSources
-      )
+      sourcePicker
 
       // 第二行：筛选器（根据数据源动态显示）
       FilterPickersView(viewModel: viewModel)
@@ -259,6 +265,7 @@ struct FilterPickersView: View {
           } label: {
             Text("设为默认")
           }
+          .disabled(!viewModel.canSaveCurrentConfigurationAsDefault)
           .focused($isSaveDefaultFocused)
         }
         .lineLimit(1)
