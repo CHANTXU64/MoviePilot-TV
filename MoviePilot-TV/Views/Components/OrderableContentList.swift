@@ -61,8 +61,16 @@ struct OrderableContentList<Item: Identifiable, Focus: Hashable>: View where Ite
       }
       // 拿起后焦点不该离开这一行；万一离开（如被系统移走），就当作放下。
       .onChange(of: focusedItem) { _, newFocus in
-        guard let movingID, let moving = items.first(where: { $0.id == movingID }) else { return }
+        guard let movingID else { return }
+        guard let moving = items.first(where: { $0.id == movingID }) else {
+          self.movingID = nil
+          return
+        }
         if newFocus != focus(moving) { self.movingID = nil }
+      }
+      // 拿起的条目被目录刷新移除（如插件下线）：放下，其他行和页面按钮恢复可选。
+      .onChange(of: items.map(\.id)) { _, ids in
+        if let movingID, !ids.contains(movingID) { self.movingID = nil }
       }
     }
   }

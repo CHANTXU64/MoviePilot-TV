@@ -80,4 +80,14 @@ final class ContentOrderingTests: XCTestCase {
     XCTAssertEqual(ContentOrdering.moving(ids, from: 2, to: 2), ids)
     XCTAssertEqual(ContentOrdering.moving(ids, from: 4, to: 0), ids, "越界原样返回")
   }
+
+  /// 「恢复默认顺序」可按的条件：保存过的已消失条目也算自定义，回来后会再次影响顺序。
+  func testIsDefaultCountsSavedPositionsOfMissingIDs() {
+    XCTAssertTrue(ContentOrdering.isDefault(stored: [], current: ["A", "B"]))
+    XCTAssertTrue(ContentOrdering.isDefault(stored: ["A", "B"], current: ["A", "B"]))
+    XCTAssertFalse(ContentOrdering.isDefault(stored: ["B", "A"], current: ["A", "B"]))
+    XCTAssertFalse(
+      ContentOrdering.isDefault(stored: ["P", "A", "B"], current: ["A", "B"]),
+      "插件 P 下线后剩余条目恰好是默认顺序，但 P 的位置仍会在装回后生效")
+  }
 }

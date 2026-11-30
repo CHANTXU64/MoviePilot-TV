@@ -550,8 +550,8 @@ class ExploreViewModel: ObservableObject {
   @Published private(set) var sourceCatalogState: SourceCatalogState = .idle
   /// 来源编辑会话编号：数据源与顺序页、探索页重试换编号后由 `.task(id:)` 重新请求目录。
   @Published private(set) var editingSessionID = 0
-  /// 已保存默认对应的请求路径：路径相同说明内容相同，探索页据此显示「已是默认」。
-  @Published private(set) var storedDefaultAPIPath = ExploreConfiguration().apiPath
+  /// 磁盘上保存的默认（没保存过时为初始默认），探索页据此显示「已是默认」。
+  @Published private(set) var storedDefault = ExploreConfiguration()
 
   // TheMovieDb 筛选参数
   var tmdbSortBy: String {
@@ -1167,22 +1167,30 @@ class ExploreViewModel: ObservableObject {
 
   /// 切换/解析来源后的默认筛选重建；属于程序化写入，不计入用户编辑。
   private func applySourceDefaults(from previousSource: DiscoverSource? = nil) {
-    let preservesPluginValues =
-      previousSource?.id == selectedSource.id
-      && previousSource?.descriptor?.filter_params == selectedSource.descriptor?.filter_params
-
-    let previousPluginValues = pluginFilterValues
-    configuration = ExploreConfiguration(source: selectedSource)
-    if preservesPluginValues { pluginFilterValues = previousPluginValues }
-    if let descriptor = selectedSource.descriptor {
-      if !preservesPluginValues {
-        pluginFilterValues = descriptor.filter_params
-      }
-      pluginFilterControls = PluginFilterControlParser.parse(descriptor.filter_ui)
+    let source = selectedSource
+    if let previousSource {
+      var previous = configuration
+      previous.selectedSource = previousSource
+      configuration = Self.configuration(resolving: previous, to: source)
     } else {
-      pluginFilterValues = [:]
-      pluginFilterControls = []
+      configuration = ExploreConfiguration(source: source)
     }
+    pluginFilterControls = source.descriptor.map { PluginFilterControlParser.parse($0.filter_ui) } ?? []
+  }
+
+  /// 来源换成 `source`（最新描述或另一个来源）后的配置：同一插件且 filter_params 不变时保留插件筛选值，
+  /// 否则按新来源的默认重建。探索页解析来源与「已是默认」比较共用这一规则。
+  nonisolated static func configuration(
+    resolving previous: ExploreConfiguration, to source: DiscoverSource
+  ) -> ExploreConfiguration {
+    var result = ExploreConfiguration(source: source)
+    if let descriptor = source.descriptor,
+      previous.selectedSource.id == source.id,
+      previous.selectedSource.descriptor?.filter_params == descriptor.filter_params
+    {
+      result.pluginFilterValues = previous.pluginFilterValues
+    }
+    return result
   }
 
   func onTypeChanged() {
@@ -1254,35 +1262,28 @@ class ExploreViewModel: ObservableObject {
   func saveCurrentConfigurationAsDefault(defaults: UserDefaults = .standard) {
     guard canSaveCurrentConfigurationAsDefault else { return }
     Self.saveDefaultConfiguration(configuration, markPending: false, defaults: defaults)
-    storedDefaultAPIPath = configuration.apiPath
+    storedDefault = configuration
     // 用户已经明确保存了当前配置，目录恢复后不再还原旧插件默认。
     pluginConfigurationAwaitingCatalog = nil
   }
 
   /// 正在看的内容就是已保存的默认（没保存过时按初始默认比较）。
+  /// 保存的插件默认先按最新目录解析（和冷启动应用默认同一规则），插件换了接口也能认出来。
   var isCurrentConfigurationDefault: Bool {
-    configuration.apiPath == storedDefaultAPIPath
+    var stored = storedDefault
+    if case .custom = stored.selectedSource,
+      let latest = extraSourceSnapshot.first(where: {
+        DiscoverSource.custom($0).id == stored.selectedSource.id
+      })
+    {
+      stored = Self.configuration(resolving: stored, to: .custom(latest))
+    }
+    return Self.defaultMatchKey(stored) == Self.defaultMatchKey(configuration)
   }
 
-  /// 恢复初始默认（内置 TheMovieDb / 电影）：标记待应用，下次进入探索页时生效。
-  nonisolated static func resetDefaultConfiguration(defaults: UserDefaults = .standard) {
-    saveDefaultConfiguration(ExploreConfiguration(), defaults: defaults)
-    // 「恢复初始默认」要立刻生效：默认来源若被用户隐藏，一并重新启用。
-    var visibility = storedVisibility(defaults: defaults)
-    visibility[DiscoverSource.themoviedb.id] = true
-    if let data = try? JSONEncoder().encode(visibility) {
-      defaults.set(data, forKey: visibilityDefaultsKey)
-    }
-  }
-
-  /// 只有请求真正使用电影/电视剧类型的来源才在摘要里显示类型。
-  nonisolated static func configurationSummary(_ configuration: ExploreConfiguration) -> String {
-    switch configuration.selectedSource {
-    case .themoviedb, .douban, .popular:
-      return "\(configuration.selectedSource.title) · \(configuration.selectedType.rawValue)"
-    case .bangumi, .anilist, .subscriptionShare, .custom:
-      return configuration.selectedSource.title
-    }
+  /// 来源 id 加请求路径：路径相同说明筛选相同；不同插件可能共用路径，来源 id 区分开。
+  nonisolated static func defaultMatchKey(_ configuration: ExploreConfiguration) -> String {
+    "\(configuration.selectedSource.id)\u{0}\(configuration.apiPath)"
   }
 
   /// 读取待应用的默认配置但不消费；能否应用由调用方按当前目录/显隐判定。
@@ -1332,21 +1333,20 @@ class ExploreViewModel: ObservableObject {
   private func loadLocalConfig() {
     sourceVisibility = Self.storedVisibility()
     sourceOrder = Self.storedOrder()
-    // 设置里「恢复初始默认」会改掉已保存的默认，回到探索页时重新读取。
-    let defaultPath = (Self.storedDefaultConfiguration() ?? ExploreConfiguration()).apiPath
-    if storedDefaultAPIPath != defaultPath {
-      storedDefaultAPIPath = defaultPath
+    // 回到探索页时重新读取已保存的默认（可能在别处被改过）。
+    let stored = Self.storedDefaultConfiguration() ?? ExploreConfiguration()
+    if storedDefault != stored {
+      storedDefault = stored
     }
   }
 
-  /// 当前显示的来源是否已是默认顺序（没有保存过顺序，或保存的顺序与默认一致）。
+  /// 来源是否已是默认顺序；保存里还有已消失来源的位置时不算（见 `ContentOrdering.isDefault`）。
   var isDefaultSourceOrder: Bool {
-    let shown = availableSources.map(\.id)
-    let shownIDs = Set(shown)
+    let shownIDs = Set(availableSources.map(\.id))
     let natural = (DiscoverSource.allCases + extraSourceSnapshot.map(DiscoverSource.custom))
       .map(\.id)
       .filter { shownIDs.contains($0) }
-    return shown == natural
+    return ContentOrdering.isDefault(stored: sourceOrder, current: natural)
   }
 
   func reloadLocalConfig() {

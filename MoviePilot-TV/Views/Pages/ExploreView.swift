@@ -101,8 +101,12 @@ private struct ExploreRootContent: View {
               action: onOpenSettings)
           }
         } else if viewModel.sourceCatalogState == .failed {
-          // 来源列表里有未确认的插件默认、又没有可回退来源时，不能让页面一直转圈。
-          catalogFailureView
+          // 目录失败、当前插件无法确认：不能一直转圈，也要保留选择器，内置来源仍可直接切回。
+          VStack(alignment: .leading, spacing: 20) {
+            sourcePicker
+            catalogFailureView
+              .frame(maxHeight: .infinity)
+          }
         } else {
           // 目录确认前也露出数据源选择器：用户可以先切到内置来源，插件确认后再取数。
           VStack(alignment: .leading, spacing: 20) {

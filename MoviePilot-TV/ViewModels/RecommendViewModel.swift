@@ -102,9 +102,9 @@ class RecommendViewModel: ObservableObject {
       .compactMap { byID[$0] }
   }
 
-  /// 货架是否已是默认顺序（没有保存过顺序，或保存的顺序与默认一致）。
+  /// 货架是否已是默认顺序；保存里还有已消失货架的位置时不算（见 `ContentOrdering.isDefault`）。
   var isDefaultShelfOrder: Bool {
-    orderedShelves.map(\.id) == shelves.map(\.id)
+    ContentOrdering.isDefault(stored: shelfOrder, current: shelves.map(\.id))
   }
 
   // 根据当前分类过滤的货架列表

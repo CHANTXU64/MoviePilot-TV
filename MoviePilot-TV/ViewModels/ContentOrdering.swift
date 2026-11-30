@@ -41,4 +41,12 @@ nonisolated enum ContentOrdering {
     result.insert(id, at: to)
     return result
   }
+
+  /// 「恢复默认顺序」是否无事可做：没保存过顺序，或保存的条目都还在、当前顺序与默认一致。
+  /// 保存里还有已消失的条目（如卸载的插件）时，它的位置会在条目回来后生效，算作自定义顺序。
+  static func isDefault(stored: [String], current: [String]) -> Bool {
+    let currentIDs = Set(current)
+    guard stored.allSatisfy(currentIDs.contains) else { return false }
+    return orderedVisibleIDs(stored: stored, current: current) == current
+  }
 }

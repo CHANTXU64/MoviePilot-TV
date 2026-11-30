@@ -34,7 +34,6 @@ struct SystemView: View {
   @State private var showsEpisodeTrialRule = false
   @State private var isOrderingRecommendation = false
   @State private var isOrderingExploreContent = false
-  @State private var defaultConfigurationRevision = 0
   /// 排序模式里当前拿起的行（货架或数据源 id）；拿起时返回键先放下。
   @State private var movingContentID: String?
   /// 等待确认「恢复默认顺序」的页面。
@@ -417,14 +416,6 @@ struct SystemView: View {
             row("数据源与顺序", showsDisclosure: true)
           }
           .focused($focusedItem, equals: .exploreContent)
-          row("默认配置", value: defaultConfigurationSummary)
-          Button {
-            ExploreViewModel.resetDefaultConfiguration()
-            defaultConfigurationRevision += 1
-          } label: {
-            row("恢复初始默认")
-          }
-          .focused($focusedItem, equals: .exploreDefaultReset)
         }
       }
 
@@ -1165,13 +1156,6 @@ struct SystemView: View {
     return viewModel.inAppPlaybackEnabled ? "已开启" : "已关闭"
   }
 
-  /// 设置里只展示当前保存的默认，不再提供整套草稿编辑。
-  private var defaultConfigurationSummary: String {
-    _ = defaultConfigurationRevision
-    return ExploreViewModel.configurationSummary(
-      ExploreViewModel.storedDefaultConfiguration() ?? ExploreConfiguration())
-  }
-
   private func section<Content: View>(
     _ title: String?,
     @ViewBuilder content: @escaping () -> Content
@@ -1450,8 +1434,6 @@ struct SystemView: View {
         return "设置推荐页显示哪些货架，以及货架的顺序。（只影响 TV 端）"
       case .exploreContent:
         return "设置探索页显示哪些数据源，以及数据源的顺序。（只影响 TV 端）"
-      case .exploreDefaultReset:
-        return "在探索页筛选栏末尾按「设为默认」，可以把正在看的数据源和筛选设为默认。恢复后改回 TheMovieDb · 电影，回到探索页时生效。（只影响 TV 端）"
       case .topShelfRecommendation:
         return "选择 Apple TV 主屏幕显示的内容。"
       case .connection:
@@ -1690,7 +1672,6 @@ enum SystemSettingsFocus: Hashable {
   case exploreContentOrdering
   case exploreContentResetOrder
   case exploreSource(String)
-  case exploreDefaultReset
   case topShelfRecommendation
   case topShelfDisabled
   case topShelfModeRecommendation

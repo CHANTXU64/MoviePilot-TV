@@ -91,6 +91,25 @@ final class RecommendShelfOrderTests: XCTestCase {
     XCTAssertEqual(viewModel.enableConfig["plugin/c"], true)
   }
 
+  /// 插件货架移到首位后下线：剩余货架恰好是默认顺序，仍要能恢复默认，清掉它的位置。
+  func testDefaultShelfOrderCountsUninstalledPluginPosition() async throws {
+    RecommendOrderURLProtocol.setSources("""
+      [{"name":"插件A","api_path":"plugin/a","type":"Movies"}]
+      """)
+    let viewModel = RecommendViewModel(selectShelf: false, apiService: makeService())
+    await viewModel.refreshSources(selectShelf: false)
+    let natural = viewModel.orderedShelves.map(\.id)
+    viewModel.saveShelfOrder(ContentOrdering.moving(natural, from: natural.count - 1, to: 0))
+
+    RecommendOrderURLProtocol.setSources("[]")
+    await viewModel.refreshSources(selectShelf: false)
+    XCTAssertEqual(viewModel.orderedShelves.map(\.id), viewModel.shelves.map(\.id))
+    XCTAssertFalse(viewModel.isDefaultShelfOrder)
+
+    viewModel.resetShelfOrder()
+    XCTAssertTrue(viewModel.isDefaultShelfOrder)
+  }
+
   func testResetOrderRestoresDefaultAndKeepsVisibility() async throws {
     let viewModel = RecommendViewModel(selectShelf: false, apiService: makeService())
     await viewModel.refreshSources(selectShelf: false)

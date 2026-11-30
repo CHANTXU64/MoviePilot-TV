@@ -566,7 +566,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
   }
 
   /// 「设为默认」按钮的状态：没保存过时初始条件就是默认；改了筛选不是默认；保存后变成默认；
-  /// 设置里「恢复初始默认」后回到探索页重新读取。
+  /// 已保存的默认在别处被改写后，回到探索页重新读取。
   func testCurrentConfigurationDefaultStateFollowsSaveAndReset() async throws {
     ExploreVisibilityURLProtocol.setSources("[]")
     let browse = ExploreViewModel.makeBrowseViewModel(apiService: makeService())
@@ -582,10 +582,75 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     browse.tmdbSortBy = "vote_average.desc"
     XCTAssertFalse(browse.isCurrentConfigurationDefault)
 
-    ExploreViewModel.resetDefaultConfiguration()
+    ExploreViewModel.saveDefaultConfiguration(ExploreConfiguration())
     browse.reloadLocalConfig()
     browse.restoreConfiguration(ExploreConfiguration())
-    XCTAssertTrue(browse.isCurrentConfigurationDefault, "恢复初始默认后，初始条件重新算作默认")
+    XCTAssertTrue(browse.isCurrentConfigurationDefault, "重新读取后按新保存的默认比较")
+  }
+
+  /// 插件换了接口路径、筛选定义不变：冷启动按新路径恢复保存的默认后，按钮仍应显示「已是默认」。
+  func testDefaultStateResolvesSavedPluginAgainstLatestCatalog() async throws {
+    let saved = DiscoverSourceDescriptor(
+      name: "插件探索", mediaid_prefix: "plug", api_path: "plugin/discover/old",
+      filter_params: ["sort": .string("hot")], filter_ui: [], depends: nil)
+    var config = ExploreConfiguration(source: .custom(saved))
+    config.pluginFilterValues = ["sort": .string("new")]
+    ExploreViewModel.saveDefaultConfiguration(config, markPending: false)
+    ExploreVisibilityURLProtocol.setSources("""
+      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/new",
+        "filter_params":{"sort":"hot"},"filter_ui":[]}]
+      """)
+
+    let browse = ExploreViewModel.makeBrowseViewModel(apiService: makeService())
+    await browse.refreshSources()
+    XCTAssertEqual(browse.selectedSource.descriptor?.api_path, "plugin/discover/new")
+    XCTAssertEqual(browse.pluginFilterValues["sort"], .string("new"), "筛选定义不变，保留保存的筛选值")
+    XCTAssertTrue(browse.isCurrentConfigurationDefault)
+
+    browse.setPluginFilter("sort", value: .string("hot"))
+    XCTAssertFalse(browse.isCurrentConfigurationDefault)
+  }
+
+  /// 两个插件共用请求路径和筛选时，「已是默认」要按来源区分，不能把 B 当成已保存的 A。
+  func testDefaultStateDistinguishesPluginsSharingAPIPath() {
+    let pluginA = DiscoverSourceDescriptor(
+      name: "插件A", mediaid_prefix: "pa", api_path: "plugin/discover/shared",
+      filter_params: [:], filter_ui: [], depends: nil)
+    let pluginB = DiscoverSourceDescriptor(
+      name: "插件B", mediaid_prefix: "pb", api_path: "plugin/discover/shared",
+      filter_params: [:], filter_ui: [], depends: nil)
+    let configA = ExploreConfiguration(source: .custom(pluginA))
+    let configB = ExploreConfiguration(source: .custom(pluginB))
+    XCTAssertEqual(configA.apiPath, configB.apiPath)
+
+    ExploreViewModel.saveDefaultConfiguration(configA)
+    let viewModel = ExploreViewModel(
+      apiService: makeService(), loadsResults: false, sourcePolicy: .topShelf)
+    viewModel.reloadLocalConfig()
+    viewModel.restoreConfiguration(configB)
+    XCTAssertFalse(viewModel.isCurrentConfigurationDefault)
+    viewModel.restoreConfiguration(configA)
+    XCTAssertTrue(viewModel.isCurrentConfigurationDefault)
+  }
+
+  /// 插件移到首位后下线：剩余来源恰好是默认顺序，仍要能恢复默认，清掉它的位置。
+  func testDefaultSourceOrderCountsUninstalledPluginPosition() async throws {
+    ExploreVisibilityURLProtocol.setSources("""
+      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug","filter_params":{},"filter_ui":[]}]
+      """)
+    let content = ExploreViewModel(
+      apiService: makeService(), loadsResults: false, sourcePolicy: .contentSettings)
+    await content.refreshSources()
+    let natural = content.availableSources.map(\.id)
+    content.saveSourceOrder(ContentOrdering.moving(natural, from: natural.count - 1, to: 0))
+
+    ExploreVisibilityURLProtocol.setSources("[]")
+    await content.refreshSources()
+    XCTAssertFalse(content.availableSources.contains { $0.id == "custom:plug" })
+    XCTAssertFalse(content.isDefaultSourceOrder)
+
+    content.resetSourceOrder()
+    XCTAssertTrue(content.isDefaultSourceOrder)
   }
 
   /// 「恢复默认顺序」只在数据源顺序被改过时可按。
@@ -608,30 +673,6 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     XCTAssertTrue(content.isDefaultSourceOrder)
   }
 
-  /// 「恢复初始默认」写回内置默认、重新启用被隐藏的默认来源，并在进入探索页时生效。
-  func testResetDefaultConfigurationUnhidesInitialSourceAndAppliesOnEntry() async throws {
-    var saved = ExploreConfiguration(source: .douban)
-    saved.selectedType = .tvs
-    ExploreViewModel.saveDefaultConfiguration(saved)
-    let settings = ExploreViewModel(
-      apiService: makeService(), loadsResults: false, sourcePolicy: .contentSettings)
-    settings.saveSourceVisibility(["themoviedb": false])
-
-    ExploreViewModel.resetDefaultConfiguration()
-    XCTAssertEqual(ExploreViewModel.storedDefaultConfiguration(), ExploreConfiguration())
-    XCTAssertTrue(UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey))
-    XCTAssertNotEqual(
-      ExploreViewModel.storedVisibility()["themoviedb"], false,
-      "恢复默认要立刻生效，必须重新启用默认来源")
-
-    // 会话里还停在旧的豆瓣默认：进入探索页刷新时应被重置回内置默认。
-    let browse = ExploreViewModel(apiService: makeService(), configuration: saved)
-    await browse.refreshSources()
-    XCTAssertEqual(browse.selectedSource.id, "themoviedb")
-    XCTAssertEqual(browse.selectedType, .movies)
-    XCTAssertFalse(UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey))
-  }
-
   /// 来源编辑会话编号仍供数据源与顺序页、探索页重试使用。
   func testRestartEditingSessionChangesID() async throws {
     let viewModel = ExploreViewModel(
@@ -642,7 +683,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     XCTAssertEqual(viewModel.sourceCatalogState, .idle)
   }
 
-  /// 接线守卫：按钮必须落在横向筛选条末尾；设置里只展示默认 + 恢复按钮，没有草稿入口。
+  /// 接线守卫：按钮必须落在横向筛选条末尾；设置的探索页分组只剩「数据源与顺序」，不再有默认配置。
   func testDefaultConfigurationEntryPointsInSource() throws {
     let root = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent().deletingLastPathComponent()
@@ -683,8 +724,9 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
       return
     }
     let explorationSection = String(system[sectionStart.upperBound..<sectionEnd.lowerBound])
-    XCTAssertTrue(explorationSection.contains("row(\"默认配置\", value: defaultConfigurationSummary)"))
-    XCTAssertTrue(explorationSection.contains("ExploreViewModel.resetDefaultConfiguration()"))
+    XCTAssertTrue(explorationSection.contains("row(\"数据源与顺序\""))
+    XCTAssertFalse(explorationSection.contains("默认配置"))
+    XCTAssertFalse(explorationSection.contains("恢复初始默认"))
     XCTAssertFalse(system.contains("push(.exploreDefault)"))
     XCTAssertFalse(system.contains("exploreDefaultDraft"))
   }
@@ -765,21 +807,6 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
       """)
     await browse.refreshSources()
     XCTAssertEqual(browse.selectedSource.id, "bangumi", "用户已改选，不得被插件默认覆盖")
-  }
-
-  /// 摘要只对请求真正使用电影/电视剧类型的来源显示类型。
-  func testDefaultConfigurationSummaryOmitsTypeForSourcesThatIgnoreIt() {
-    var anilist = ExploreConfiguration(source: .anilist)
-    anilist.selectedType = .tvs
-    XCTAssertEqual(ExploreViewModel.configurationSummary(anilist), "AniList")
-
-    var bangumi = ExploreConfiguration(source: .bangumi)
-    bangumi.selectedType = .tvs
-    XCTAssertEqual(ExploreViewModel.configurationSummary(bangumi), "Bangumi")
-
-    var tmdb = ExploreConfiguration()
-    tmdb.selectedType = .tvs
-    XCTAssertEqual(ExploreViewModel.configurationSummary(tmdb), "TheMovieDb · 电视剧")
   }
 
   /// 保存当前（内置）配置后，目录恢复时不得再还原旧插件默认。
