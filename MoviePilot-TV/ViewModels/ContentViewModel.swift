@@ -47,6 +47,8 @@ class ContentViewModel: ObservableObject {
   @Published private(set) var sessionUIIdentity: String
   @Published private(set) var topShelfRoute: PendingTopShelfRoute?
   @Published private(set) var isOpeningTopShelf = false
+  /// 其他页面请求打开的设置子页（如空页面的「打开设置」）；设置页取走后清空。
+  @Published var pendingSettingsPage: SystemSettingsPage?
   /// 最近一次被判为过期/跨账号的外部入口；`ContentView` 观察它来重建货架并提示用户。
   @Published private(set) var staleTopShelfSignal: TopShelfStaleSignal?
   @Published private(set) var recommendNavigation: ImageNavigationCoordinator
@@ -365,6 +367,12 @@ class ContentViewModel: ObservableObject {
     }
     // .wait 期间看门狗可能已过期；真正入栈后重新计时，兜底首次建栈不触发 appear 的情况。
     startTopShelfOpeningWatchdog()
+  }
+
+  /// 切到设置并直接打开指定子页。
+  func openSettings(_ page: SystemSettingsPage) {
+    pendingSettingsPage = page
+    selectedTab = .system
   }
 
   func navigation(for tab: Tab) -> ImageNavigationCoordinator {

@@ -190,6 +190,20 @@ final class RecommendPluginSourceTests: XCTestCase {
     assertNoWebConfigRequests()
   }
 
+  /// 取消在途目录请求不是目录失败；设置页不应显示失败提示。
+  func testCancelledSourceRefreshDoesNotReportFailure() async throws {
+    let requested = expectation(description: "来源请求已挂起")
+    RecommendPluginURLProtocol.holdNextSourceResponse { requested.fulfill() }
+    let viewModel = RecommendViewModel(selectShelf: false, apiService: makeService())
+    let refresh = Task { await viewModel.refreshSources(selectShelf: false) }
+    await fulfillment(of: [requested], timeout: 3)
+
+    refresh.cancel()
+    RecommendPluginURLProtocol.releaseSourceResponse()
+    await refresh.value
+    XCTAssertNotEqual(viewModel.sourceCatalogState, .failed)
+  }
+
   private func seedConfig(_ config: [String: Bool]) {
     UserDefaults.standard.set(try! JSONEncoder().encode(config), forKey: RecommendViewModel.localConfigKey)
   }

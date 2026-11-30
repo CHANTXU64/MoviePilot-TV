@@ -51,6 +51,11 @@ class RecommendViewModel: ObservableObject {
   @Published private(set) var paginator: Paginator<MediaInfo>?
   @Published private(set) var shelves: [RecommendShelf] = []
   @Published private(set) var enableConfig: [String: Bool] = [:]
+  @Published private(set) var shelfOrder: [String] = []
+  /// 推荐货架目录的加载状态；设置页据此提示失败并原地重试。
+  @Published private(set) var sourceCatalogState: SourceCatalogState = .idle
+  /// 设置页每次进入换一个会话编号，驱动 `.task(id:)` 重新拉目录。
+  @Published private(set) var editingSessionID = 0
 
   private let apiService: APIService
 
@@ -59,6 +64,7 @@ class RecommendViewModel: ObservableObject {
   private var extraSourceSnapshot: [RecommendSourceDescriptor] = []
 
   nonisolated static let localConfigKey = "MP_RECOMMEND"
+  nonisolated static let orderConfigKey = "MP_RECOMMEND_ORDER"
 
   // 所有货架配置
   nonisolated static let allShelves: [RecommendShelf] = [
@@ -93,9 +99,21 @@ class RecommendViewModel: ObservableObject {
       id: "recommend/douban_tv_weekly_global", title: "豆瓣全球口碑周榜", category: .chart),
   ]
 
+  /// 按用户保存顺序排列的全量货架（设置页与推荐页共用）。
+  var orderedShelves: [RecommendShelf] {
+    let byID = Dictionary(uniqueKeysWithValues: shelves.map { ($0.id, $0) })
+    return ContentOrdering.orderedVisibleIDs(stored: shelfOrder, current: shelves.map(\.id))
+      .compactMap { byID[$0] }
+  }
+
+  /// 货架是否已是默认顺序；保存里还有已消失货架的位置时不算（见 `ContentOrdering.isDefault`）。
+  var isDefaultShelfOrder: Bool {
+    ContentOrdering.isDefault(stored: shelfOrder, current: shelves.map(\.id))
+  }
+
   // 根据当前分类过滤的货架列表
   var filteredShelves: [RecommendShelf] {
-    let enabledShelves = Self.enabledShelves(shelves, enableConfig: enableConfig)
+    let enabledShelves = Self.enabledShelves(orderedShelves, enableConfig: enableConfig)
     if selectedCategory == .all {
       return enabledShelves
     }
@@ -133,14 +151,23 @@ class RecommendViewModel: ObservableObject {
     enableConfig = Dictionary(uniqueKeysWithValues: Self.allShelves.map { ($0.id, true) })
     loadConfig()
     // 默认选中流行趋势
-    // 当 selectedShelf 改变时，自动创建一个新的 Paginator 实例
-    // sink 会因为 selectedShelf 的初始值而立即触发，所以无需手动调用 setupPaginator
+    // 当 selectedShelf 改变时，自动创建一个新的 Paginator 实例。
+    // 保留 nil（不 compactMap）：全隐藏→重开同一货架的 X→nil→X 不会被去重吞掉，
+    // 分页器生命周期由这条管道单一负责，nil 取消、非 nil 建立。
     $selectedShelf
-      .compactMap { $0 }
       .removeDuplicates()
       .debounce(for: .milliseconds(100), scheduler: DispatchQueue.main)
       .sink { [weak self] shelf in
-        self?.setupPaginator(for: shelf)
+        guard let self else { return }
+        guard let shelf else {
+          self.paginator?.cancel()
+          self.paginatorCancellable?.cancel()
+          self.paginator = nil
+          return
+        }
+        // debounce 陈旧触发时货架可能已被隐藏或随分类切换失效，就地重验。
+        guard self.filteredShelves.contains(where: { $0.id == shelf.id }) else { return }
+        self.setupPaginator(for: shelf)
       }
       .store(in: &cancellables)
 
@@ -188,9 +215,7 @@ class RecommendViewModel: ObservableObject {
         self?.objectWillChange.send()
       }
 
-    Task {
-      await newPaginator.refresh()
-    }
+    newPaginator.startRefresh()
   }
 
   // 分类变更时自动选中第一个货架
@@ -215,16 +240,41 @@ class RecommendViewModel: ObservableObject {
     }
   }
 
+  func saveShelfOrder(_ reorderedVisible: [String]) {
+    let merged = ContentOrdering.persistOrder(stored: shelfOrder, reorderedVisible: reorderedVisible)
+    shelfOrder = merged
+    if let data = try? JSONEncoder().encode(merged) {
+      UserDefaults.standard.set(data, forKey: Self.orderConfigKey)
+    }
+  }
+
+  func resetShelfOrder() {
+    shelfOrder = []
+    UserDefaults.standard.removeObject(forKey: Self.orderConfigKey)
+  }
+
+  nonisolated static func storedShelfOrder(defaults: UserDefaults = .standard) -> [String] {
+    guard let data = defaults.data(forKey: orderConfigKey) else { return [] }
+    return (try? JSONDecoder().decode([String].self, from: data)) ?? []
+  }
+
   func refreshSources(selectShelf: Bool = true) async {
     loadConfig()
     guard apiService.canAccess(.discovery) else { return }
+    sourceCatalogState = .loading
     var loadedExtraSourcesSuccessfully = false
     do {
-      extraSourceSnapshot = try await apiService.fetchRecommendSources()
+      let sources = try await apiService.fetchRecommendSources()
+      // 页面已离开（.task 取消）时旧回包不得应用。
+      guard !Task.isCancelled else { return }
+      extraSourceSnapshot = sources
       loadedExtraSourcesSuccessfully = true
+      sourceCatalogState = .loaded
     } catch {
-      // 保留最近成功快照。
+      guard !Task.isCancelled else { return }
+      // 保留最近成功快照，设置页据此提示失败并提供原地重试。
       Logger.error("动态推荐来源加载失败: \(error)")
+      sourceCatalogState = .failed
     }
     shelves = Self.mergedShelves(extras: extraSourceSnapshot)
     loadConfig()
@@ -262,6 +312,12 @@ class RecommendViewModel: ObservableObject {
   func reloadLocalConfig() {
     loadConfig()
     reconcileSelection()
+  }
+
+  /// 换一次进入会话：设置页的 `.task(id:)` 取消旧请求并重新拉目录（进入页面与失败重试共用）。
+  func restartEditingSession() {
+    editingSessionID += 1
+    sourceCatalogState = .idle
   }
 
   private func reconcileSelection() {
@@ -354,5 +410,6 @@ class RecommendViewModel: ObservableObject {
       if config[shelf.id] == nil { config[shelf.id] = true }
     }
     enableConfig = config
+    shelfOrder = Self.storedShelfOrder()
   }
 }

@@ -168,5 +168,12 @@ nonisolated enum AppSymbol {
   static let unselected = "circle"
   static let disclosure = "chevron.right"
   static let menuDisclosure = "chevron.up.chevron.down"
+  /// 排序模式里可以拿起移动的行；拿起后换成 `reorderMoving`。
+  static let reorderHandle = "line.3.horizontal"
+  /// 已拿起、上下滑动移动位置：和传输总量同一个上下箭头。
+  static let reorderMoving = transferTotal
+  /// 把当前浏览条件设为默认；已是默认时换成实心的 `isDefault`。
+  static let setDefault = "pin"
+  static let isDefault = "pin.fill"
   static let arrowRight = "arrow.right"
 }

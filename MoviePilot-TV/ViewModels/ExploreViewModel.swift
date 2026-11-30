@@ -508,6 +508,24 @@ enum ExploreContent {
   case shares(Paginator<SubscribeShare>)
 }
 
+/// 探索来源 VM 的用途：决定来源范围，以及是否按条件加载媒体结果。
+nonisolated enum ExploreSourcePolicy: Sendable {
+  /// 探索页：权限 + 用户显隐 + 用户排序，并加载结果。
+  case browse
+  /// 设置-数据源与顺序：全部来源 + 用户排序（含已隐藏，供列表展示），不加载结果。
+  case contentSettings
+  /// 主屏配置草稿：全部来源、默认顺序，不应用探索页显隐与排序，不加载结果。
+  case topShelf
+}
+
+/// 插件目录在本次进入编辑页后的状态。
+nonisolated enum SourceCatalogState: Sendable {
+  case idle
+  case loading
+  case loaded
+  case failed
+}
+
 // MARK: - ViewModel
 @MainActor
 class ExploreViewModel: ObservableObject {
@@ -515,7 +533,8 @@ class ExploreViewModel: ObservableObject {
   nonisolated deinit {}
 
   @Published var configuration: ExploreConfiguration
-  private let loadsResults: Bool
+  private let sourcePolicy: ExploreSourcePolicy
+  private var loadsResults: Bool { sourcePolicy == .browse }
   var selectedSource: DiscoverSource {
     get { configuration.selectedSource }
     set { configuration.selectedSource = newValue }
@@ -525,6 +544,14 @@ class ExploreViewModel: ObservableObject {
     set { configuration.selectedType = newValue }
   }
   @Published private(set) var availableSources: [DiscoverSource] = []
+  @Published private(set) var sourceVisibility: [String: Bool] = [:]
+  @Published private(set) var sourceOrder: [String] = []
+  /// 来源目录最近一次刷新状态：探索页据此显示加载中或可重试的失败页。
+  @Published private(set) var sourceCatalogState: SourceCatalogState = .idle
+  /// 来源编辑会话编号：数据源与顺序页、探索页重试换编号后由 `.task(id:)` 重新请求目录。
+  @Published private(set) var editingSessionID = 0
+  /// 磁盘上保存的默认（没保存过时为初始默认），探索页据此显示「已是默认」。
+  @Published private(set) var storedDefault = ExploreConfiguration()
 
   // TheMovieDb 筛选参数
   var tmdbSortBy: String {
@@ -655,6 +682,11 @@ class ExploreViewModel: ObservableObject {
   private var cancellables = Set<AnyCancellable>()
   private var paginatorCancellable: AnyCancellable?
   private var extraSourceSnapshot: [DiscoverSourceDescriptor] = []
+  private var hasCompletedFirstSourceLoad = false
+
+  nonisolated static let visibilityDefaultsKey = "MP_EXPLORE_VISIBILITY"
+  nonisolated static let orderDefaultsKey = "MP_EXPLORE_ORDER"
+  nonisolated static let defaultConfigurationKey = "MP_EXPLORE_DEFAULT"
 
   /// 上次触发 Paginator 重建的 "sourceID\0path" 键，用于在 sink 内代替
   /// removeDuplicates 做去重（元组不满足 Equatable 协议，无法直接入链）。
@@ -663,11 +695,12 @@ class ExploreViewModel: ObservableObject {
   init(
     apiService: APIService = .shared,
     configuration: ExploreConfiguration = ExploreConfiguration(),
-    loadsResults: Bool = true
+    sourcePolicy: ExploreSourcePolicy = .browse
   ) {
     self.apiService = apiService
     self.configuration = configuration
-    self.loadsResults = loadsResults
+    self.sourcePolicy = sourcePolicy
+    loadLocalConfig()
     pluginFilterControls = PluginFilterControlParser.parse(configuration.selectedSource.descriptor?.filter_ui ?? [])
     applySources()
     guard loadsResults else { return }
@@ -682,6 +715,20 @@ class ExploreViewModel: ObservableObject {
       // 遵循 Equatable 协议（元组不满足），故在 sink 内按上一对键手动去重。
       .map { [unowned self] _ in (sourceID: self.selectedSource.id, path: self.buildApiPath()) }
       .sink { [unowned self] ownerAndPath in
+        // debounce 陈旧触发时来源可能已被隐藏或从插件目录移除。插件默认在目录确认前不建
+        // 分页器，避免冷启动直接请求存下来的旧接口；内置来源不受影响。
+        guard self.sourceVisibility[ownerAndPath.sourceID] != false,
+          self.isSelectedPluginInCatalog,
+          self.availableSources.contains(where: { $0.id == ownerAndPath.sourceID })
+        else {
+          // 选中的来源暂时不能取数：不要继续展示上一个来源的结果网格。
+          if let reloadKey = self.lastPaginatorReloadKey,
+            !reloadKey.hasPrefix("\(self.selectedSource.id)\u{0}")
+          {
+            self.teardownPaginator()
+          }
+          return
+        }
         let reloadKey = "\(ownerAndPath.sourceID)\u{0}\(ownerAndPath.path)"
         guard self.lastPaginatorReloadKey != reloadKey else { return }
         self.lastPaginatorReloadKey = reloadKey
@@ -1075,30 +1122,46 @@ class ExploreViewModel: ObservableObject {
         self?.objectWillChange.send()
       }
 
-    Task {
-      await newPaginator.refresh()
-    }
+    newPaginator.startRefresh()
   }
 
   // MARK: - 重置筛选器
 
-  func onSourceChanged(from previousSource: DiscoverSource? = nil) {
-    let preservesPluginValues =
-      previousSource?.id == selectedSource.id
-      && previousSource?.descriptor?.filter_params == selectedSource.descriptor?.filter_params
+  /// 用户在选择器手动切换来源：重置为新来源的默认筛选。
+  /// 恢复配置、解析最新描述等程序化写入不走这里，不会被重置。
+  func selectSource(_ source: DiscoverSource) {
+    let previous = selectedSource
+    guard source != previous else { return }
+    selectedSource = source
+    onSourceChanged(from: previous)
+  }
 
-    let previousPluginValues = pluginFilterValues
-    configuration = ExploreConfiguration(source: selectedSource)
-    if preservesPluginValues { pluginFilterValues = previousPluginValues }
-    if let descriptor = selectedSource.descriptor {
-      if !preservesPluginValues {
-        pluginFilterValues = descriptor.filter_params
-      }
-      pluginFilterControls = PluginFilterControlParser.parse(descriptor.filter_ui)
+  /// 切换/解析来源后重建筛选：同一插件且筛选定义不变时保留插件筛选值。
+  func onSourceChanged(from previousSource: DiscoverSource? = nil) {
+    let source = selectedSource
+    if let previousSource {
+      var previous = configuration
+      previous.selectedSource = previousSource
+      configuration = Self.configuration(resolving: previous, to: source)
     } else {
-      pluginFilterValues = [:]
-      pluginFilterControls = []
+      configuration = ExploreConfiguration(source: source)
     }
+    pluginFilterControls = source.descriptor.map { PluginFilterControlParser.parse($0.filter_ui) } ?? []
+  }
+
+  /// 来源换成 `source`（最新描述或另一个来源）后的配置：同一插件且 filter_params 不变时保留插件筛选值，
+  /// 否则按新来源的默认重建。探索页解析来源与「已是默认」比较共用这一规则。
+  nonisolated static func configuration(
+    resolving previous: ExploreConfiguration, to source: DiscoverSource
+  ) -> ExploreConfiguration {
+    var result = ExploreConfiguration(source: source)
+    if let descriptor = source.descriptor,
+      previous.selectedSource.id == source.id,
+      previous.selectedSource.descriptor?.filter_params == descriptor.filter_params
+    {
+      result.pluginFilterValues = previous.pluginFilterValues
+    }
+    return result
   }
 
   func onTypeChanged() {
@@ -1126,6 +1189,127 @@ class ExploreViewModel: ObservableObject {
     configuration = saved
     pluginFilterControls = PluginFilterControlParser.parse(saved.selectedSource.descriptor?.filter_ui ?? [])
     applySources()
+  }
+
+  // MARK: - 本地显隐/顺序/默认配置
+
+  nonisolated static func storedVisibility(defaults: UserDefaults = .standard) -> [String: Bool] {
+    guard let data = defaults.data(forKey: visibilityDefaultsKey) else { return [:] }
+    return (try? JSONDecoder().decode([String: Bool].self, from: data)) ?? [:]
+  }
+
+  nonisolated static func storedOrder(defaults: UserDefaults = .standard) -> [String] {
+    guard let data = defaults.data(forKey: orderDefaultsKey) else { return [] }
+    return (try? JSONDecoder().decode([String].self, from: data)) ?? []
+  }
+
+  nonisolated static func storedDefaultConfiguration(defaults: UserDefaults = .standard) -> ExploreConfiguration? {
+    guard let data = defaults.data(forKey: defaultConfigurationKey) else { return nil }
+    return try? JSONDecoder().decode(ExploreConfiguration.self, from: data)
+  }
+
+  nonisolated static func saveDefaultConfiguration(
+    _ configuration: ExploreConfiguration, defaults: UserDefaults = .standard
+  ) {
+    guard let data = try? JSONEncoder().encode(configuration) else { return }
+    defaults.set(data, forKey: defaultConfigurationKey)
+  }
+
+  /// 插件来源要出现在最近一次成功的目录里才允许保存；内置来源始终可保存。
+  var canSaveCurrentConfigurationAsDefault: Bool { isSelectedPluginInCatalog }
+
+  /// 把正在看的来源/类型/筛选存为默认；当前页面已经生效。
+  func saveCurrentConfigurationAsDefault(defaults: UserDefaults = .standard) {
+    guard canSaveCurrentConfigurationAsDefault else { return }
+    Self.saveDefaultConfiguration(configuration, defaults: defaults)
+    storedDefault = configuration
+  }
+
+  /// 正在看的内容就是已保存的默认（没保存过时按初始默认比较）。
+  /// 保存的插件默认先按最新目录解析（和冷启动应用默认同一规则），插件换了接口也能认出来。
+  var isCurrentConfigurationDefault: Bool {
+    var stored = storedDefault
+    if case .custom = stored.selectedSource,
+      let latest = extraSourceSnapshot.first(where: {
+        DiscoverSource.custom($0).id == stored.selectedSource.id
+      })
+    {
+      stored = Self.configuration(resolving: stored, to: .custom(latest))
+    }
+    return Self.defaultMatchKey(stored) == Self.defaultMatchKey(configuration)
+  }
+
+  /// 来源 id 加请求路径：路径相同说明筛选相同；不同插件可能共用路径，来源 id 区分开。
+  nonisolated static func defaultMatchKey(_ configuration: ExploreConfiguration) -> String {
+    "\(configuration.selectedSource.id)\u{0}\(configuration.apiPath)"
+  }
+
+  /// 探索页 VM：冷启动读取持久化默认。供 StateObject autoclosure 延迟到首次使用才解码。
+  static func makeBrowseViewModel(apiService: APIService = .shared) -> ExploreViewModel {
+    let saved = storedDefaultConfiguration()
+    return ExploreViewModel(
+      apiService: apiService,
+      configuration: saved ?? ExploreConfiguration()
+    )
+  }
+
+  func saveSourceVisibility(_ config: [String: Bool]) {
+    sourceVisibility = config
+    if let data = try? JSONEncoder().encode(config) {
+      UserDefaults.standard.set(data, forKey: Self.visibilityDefaultsKey)
+    }
+    applySources()
+  }
+
+  func saveSourceOrder(_ reorderedVisible: [String]) {
+    let merged = ContentOrdering.persistOrder(stored: sourceOrder, reorderedVisible: reorderedVisible)
+    sourceOrder = merged
+    if let data = try? JSONEncoder().encode(merged) {
+      UserDefaults.standard.set(data, forKey: Self.orderDefaultsKey)
+    }
+    applySources()
+  }
+
+  func resetSourceOrder() {
+    sourceOrder = []
+    UserDefaults.standard.removeObject(forKey: Self.orderDefaultsKey)
+    applySources()
+  }
+
+  private func loadLocalConfig() {
+    sourceVisibility = Self.storedVisibility()
+    sourceOrder = Self.storedOrder()
+    // 回到探索页时重新读取已保存的默认（可能在别处被改过）。
+    let stored = Self.storedDefaultConfiguration() ?? ExploreConfiguration()
+    if storedDefault != stored {
+      storedDefault = stored
+    }
+  }
+
+  /// 来源是否已是默认顺序；保存里还有已消失来源的位置时不算（见 `ContentOrdering.isDefault`）。
+  var isDefaultSourceOrder: Bool {
+    let shownIDs = Set(availableSources.map(\.id))
+    let natural = (DiscoverSource.allCases + extraSourceSnapshot.map(DiscoverSource.custom))
+      .map(\.id)
+      .filter { shownIDs.contains($0) }
+    return ContentOrdering.isDefault(stored: sourceOrder, current: natural)
+  }
+
+  func reloadLocalConfig() {
+    loadLocalConfig()
+    applySources()
+  }
+
+  /// 换一次来源编辑会话：页面的 task(id:) 会取消旧请求并重新拉目录。
+  func restartEditingSession() {
+    editingSessionID += 1
+    sourceCatalogState = .idle
+  }
+
+  /// 当前选中的插件是否仍出现在最近一次成功目录里。
+  private var isSelectedPluginInCatalog: Bool {
+    guard case .custom(let descriptor) = selectedSource else { return true }
+    return extraSourceSnapshot.contains { $0.mediaid_prefix == descriptor.mediaid_prefix }
   }
 
   func setPluginFilter(_ field: String, value: JSONValue) {
@@ -1163,24 +1347,33 @@ class ExploreViewModel: ObservableObject {
   }
 
   func refreshSources() async {
-    guard apiService.canAccess(.discovery) else {
-      applySources()
-      return
-    }
+    loadLocalConfig()
+    // 先按最新显隐/权限重建可用来源，不沿用上一次 applySources 留下的旧列表。
+    applySources()
+
+    guard apiService.canAccess(.discovery) else { return }
+    sourceCatalogState = .loading
     do {
       let sources = try await apiService.fetchDiscoverSources()
+      // 页面已离开（.task 取消）时旧回包不得应用；同一会话的重复刷新由页面任务自行取消。
+      guard !Task.isCancelled else { return }
       extraSourceSnapshot = Self.updatedExtraSourceSnapshot(
         previous: extraSourceSnapshot,
         response: sources
       )
+      hasCompletedFirstSourceLoad = true
+      applySources()
+      sourceCatalogState = .loaded
     } catch {
+      guard !Task.isCancelled else { return }
       Logger.error("动态发现来源加载失败: \(error)")
       extraSourceSnapshot = Self.updatedExtraSourceSnapshot(
         previous: extraSourceSnapshot,
         response: nil
       )
+      applySources()
+      sourceCatalogState = .failed
     }
-    applySources()
   }
 
   nonisolated static func updatedExtraSourceSnapshot(
@@ -1194,35 +1387,83 @@ class ExploreViewModel: ObservableObject {
     }
   }
 
+  /// 重建可用来源并解析最新描述。
   private func applySources() {
     guard apiService.canAccess(.discovery) else {
       availableSources = []
+      if loadsResults { teardownPaginator() }
       return
     }
     var sources = DiscoverSource.allCases.filter {
       $0 != .subscriptionShare || apiService.canAccess(.subscribe)
     }
     sources.append(contentsOf: extraSourceSnapshot.map(DiscoverSource.custom))
+
+    if sourcePolicy != .topShelf {
+      let byID = Dictionary(uniqueKeysWithValues: sources.map { ($0.id, $0) })
+      sources = ContentOrdering.orderedVisibleIDs(stored: sourceOrder, current: sources.map(\.id))
+        .compactMap { byID[$0] }
+    }
+    if sourcePolicy == .browse {
+      sources = sources.filter { sourceVisibility[$0.id] != false }
+    }
+
     if !loadsResults {
       if let latest = sources.first(where: { $0.id == selectedSource.id }) {
-        selectedSource = latest
-        if let descriptor = latest.descriptor {
-          pluginFilterValues = descriptor.filter_params.merging(pluginFilterValues) { _, saved in saved }
-          pluginFilterControls = PluginFilterControlParser.parse(descriptor.filter_ui)
-        }
+        applyDescriptor(of: latest)
       } else {
+        // 目录里已经没有这个来源：保留旧描述供 Top Shelf 草稿继续展示和编辑。
         sources.insert(selectedSource, at: 0)
       }
       availableSources = sources
       return
     }
+
     availableSources = sources
+    reconcileBrowseSelection()
+  }
+
+  /// 用目录里的最新来源描述替换当前来源，保留已保存的插件筛选值。
+  private func applyDescriptor(of latest: DiscoverSource) {
+    selectedSource = latest
+    guard let descriptor = latest.descriptor else { return }
+    pluginFilterValues = descriptor.filter_params.merging(pluginFilterValues) { _, saved in saved }
+    pluginFilterControls = PluginFilterControlParser.parse(descriptor.filter_ui)
+  }
+
+  private func reconcileBrowseSelection() {
     let previousSource = selectedSource
-    if let source = sources.first(where: { $0.id == previousSource.id }) ?? sources.first,
-      source != previousSource
+    if let latest = availableSources.first(where: { $0.id == previousSource.id }) {
+      if latest != previousSource {
+        // 用最新描述解析；onSourceChanged 按 Web 合同语义处理筛选值：
+        // filter_params 合同不变则保留保存值，合同变化则重置为新默认（废弃字段不再发送）。
+        selectedSource = latest
+        onSourceChanged(from: previousSource)
+      }
+    } else if case .custom = previousSource, !hasCompletedFirstSourceLoad,
+      sourceVisibility[previousSource.id] != false
     {
-      selectedSource = source
+      // 目录还没成功加载过：保留插件默认、等目录确认后再取数（失败时页面给重试，也可手动切来源）；
+      // 已隐藏的除外。
+      availableSources.insert(previousSource, at: 0)
+    } else if let fallback = availableSources.first {
+      selectedSource = fallback
       onSourceChanged(from: previousSource)
+    } else {
+      teardownPaginator()
+      return
     }
+    // 全隐藏后重新启用、或冷启动等目录确认后才允许取数：配置没变时去重键不会触发，显式重建。
+    if paginator == nil, isSelectedPluginInCatalog {
+      setupPaginator(for: buildApiPath())
+      lastPaginatorReloadKey = "\(selectedSource.id)\u{0}\(buildApiPath())"
+    }
+  }
+
+  private func teardownPaginator() {
+    paginator?.cancel()
+    paginatorCancellable?.cancel()
+    paginator = nil
+    lastPaginatorReloadKey = nil
   }
 }

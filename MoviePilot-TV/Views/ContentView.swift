@@ -154,7 +154,8 @@ struct MainContentView: View {
             isSelected: selectedTab == .recommend,
             navigationCoordinator: viewModel.recommendNavigation,
             allowsRequests: allowsRequests,
-            onReturnToRoot: { viewModel.endTopShelfPresentation(id: $0) }
+            onReturnToRoot: { viewModel.endTopShelfPresentation(id: $0) },
+            onOpenSettings: { viewModel.openSettings(.recommendation) }
           )
         }
       }
@@ -164,7 +165,8 @@ struct MainContentView: View {
             isSelected: selectedTab == .explore,
             navigationCoordinator: viewModel.exploreNavigation,
             allowsRequests: allowsRequests,
-            onReturnToRoot: { viewModel.endTopShelfPresentation(id: $0) })
+            onReturnToRoot: { viewModel.endTopShelfPresentation(id: $0) },
+            onOpenSettings: { viewModel.openSettings(.exploreContent) })
         }
       }
       if viewModel.visibleTabs.contains(.search) {
@@ -178,7 +180,9 @@ struct MainContentView: View {
         }
       }
       Tab("设置", systemImage: AppSymbol.tabSettings, value: ContentViewModel.Tab.system) {
-        if allowsRequests { SystemView(isSelected: selectedTab == .system) }
+        if allowsRequests {
+          SystemView(isSelected: selectedTab == .system, pendingPage: $viewModel.pendingSettingsPage)
+        }
       }
     }
     .foregroundColor(.primary)

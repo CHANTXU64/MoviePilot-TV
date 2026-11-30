@@ -21,6 +21,7 @@ struct SystemView: View {
   @StateObject private var viewModel: SystemViewModel
   @StateObject private var recommendViewModel: RecommendViewModel
   @StateObject private var topShelfExplore: ExploreViewModel
+  @StateObject private var exploreContentSources: ExploreViewModel
   @StateObject private var logViewerViewModel: LogViewerViewModel
   @StateObject private var mediaSources = MediaSourceOptionsModel()
   @ObservedObject private var apiService: APIService
@@ -31,17 +32,32 @@ struct SystemView: View {
   @State private var updateNotice: AppChangelogEntry?
   @State private var showLogoutConfirmation = false
   @State private var showsEpisodeTrialRule = false
+  /// 「货架与顺序」「数据源与顺序」是否处于排序模式；同一时间只有一个排序页在前台。
+  @State private var isOrderingContent = false
+  /// 排序模式里当前拿起的行（货架或数据源 id）；拿起时返回键先放下。
+  @State private var movingContentID: String?
+  /// 等待确认「恢复默认顺序」的页面。
+  @State private var orderResetPage: SystemSettingsPage?
+  /// 其他页面请求打开的子页（如推荐/探索空页面的「打开设置」）。
+  @Binding private var pendingPage: SystemSettingsPage?
   @State private var route: [SystemSettingsPage] = []
   @State private var displayedRoute: [SystemSettingsPage] = []
   @State private var pageOffsetDepth = 0
   @State private var navigationRevision = 0
   @FocusState private var focusedItem: SystemSettingsFocus?
 
-  init(isSelected: Bool = true, apiService: APIService = .shared, initialPage: SystemSettingsPage = .root) {
+  init(
+    isSelected: Bool = true,
+    apiService: APIService = .shared,
+    initialPage: SystemSettingsPage = .root,
+    pendingPage: Binding<SystemSettingsPage?> = .constant(nil)
+  ) {
     self.isSelected = isSelected
+    _pendingPage = pendingPage
     self.apiService = apiService
     memoryOptimization = MemoryOptimizationSettings(apiService: apiService)
-    _topShelfExplore = StateObject(wrappedValue: ExploreViewModel(apiService: apiService, loadsResults: false))
+    _topShelfExplore = StateObject(wrappedValue: ExploreViewModel(apiService: apiService, sourcePolicy: .topShelf))
+    _exploreContentSources = StateObject(wrappedValue: ExploreViewModel(apiService: apiService, sourcePolicy: .contentSettings))
     _viewModel = StateObject(wrappedValue: SystemViewModel(apiService: apiService))
     _recommendViewModel = StateObject(wrappedValue: RecommendViewModel(selectShelf: false, apiService: apiService))
     _logViewerViewModel = StateObject(wrappedValue: LogViewerViewModel())
@@ -143,6 +159,7 @@ struct SystemView: View {
     .onAppear {
       displayedRoute = route
       pageOffsetDepth = route.count
+      consumePendingPage()
       viewModel.checkKeychainStatus()
       refreshFilterRulesForEntryIfNeeded()
       presentUpdateNoticeIfNeeded()
@@ -153,6 +170,9 @@ struct SystemView: View {
       updateNotice = nil
       showLogoutConfirmation = false
       showsEpisodeTrialRule = false
+    }
+    .onChange(of: pendingPage) { _, _ in
+      consumePendingPage()
     }
     .onChange(of: isSelected) { _, selected in
       guard selected else { return }
@@ -194,6 +214,20 @@ struct SystemView: View {
     } message: { entry in
       Text(AppChangelog.updateNoticeMessage(for: entry)).font(.callout)
     }
+    .alert(
+      "恢复默认顺序？",
+      isPresented: Binding(
+        get: { orderResetPage != nil },
+        set: { if !$0, orderResetPage != nil { orderResetPage = nil } }),
+      presenting: orderResetPage
+    ) { page in
+      Button("取消", role: .cancel) {}
+      Button("恢复默认顺序", role: .destructive) {
+        resetOrder(on: page)
+      }
+    } message: { _ in
+      Text("调整过的顺序会被清除，显示和隐藏的设置不受影响。")
+    }
   }
 
   private func preview(for page: SystemSettingsPage, focusedItem: SystemSettingsFocus?) -> some View {
@@ -219,9 +253,15 @@ struct SystemView: View {
       .frame(maxHeight: .infinity, alignment: .top)
       .allowsHitTesting(isActive)
       .systemSettingsExitCommand(
-        isEnabled: !topShelfPresentation.blocksInteraction && isSelected && isActive && page != .root,
-        perform: pop
-      )
+        isEnabled: !topShelfPresentation.blocksInteraction && isSelected && isActive && page != .root
+      ) {
+        // 排序时拿起了一行：返回键先放下，留在本页。
+        if movingContentID != nil {
+          movingContentID = nil
+        } else {
+          pop()
+        }
+      }
   }
 
   private func pageView(_ page: SystemSettingsPage, isActive: Bool) -> some View {
@@ -289,6 +329,8 @@ struct SystemView: View {
                 if canConfigureRecommendations {
                   recommendationPage
                 }
+              case .exploreContent:
+                if canConfigureRecommendations { exploreContentPage }
               case .playback:
                 if canConfigurePlayback {
                   playbackPage
@@ -360,11 +402,20 @@ struct SystemView: View {
       if canConfigureRecommendations {
         section("推荐页") {
           Button {
-            push(.recommendation)
+            openRecommendationPage()
           } label: {
-            row("推荐页显示内容", showsDisclosure: true)
+            row("货架与顺序", showsDisclosure: true)
           }
           .focused($focusedItem, equals: .recommendation)
+        }
+
+        section("探索页") {
+          Button {
+            openExploreContentPage()
+          } label: {
+            row("数据源与顺序", showsDisclosure: true)
+          }
+          .focused($focusedItem, equals: .exploreContent)
         }
       }
 
@@ -828,24 +879,162 @@ struct SystemView: View {
 
   private var recommendationPage: some View {
     section(nil) {
-      ForEach(recommendViewModel.shelves) { shelf in
-        Toggle(
-          shelf.title,
-          isOn: Binding(
-            get: { recommendViewModel.enableConfig[shelf.id] == true },
-            set: { enabled in
-              var config = recommendViewModel.enableConfig
-              config[shelf.id] = enabled
-              recommendViewModel.saveEnableConfig(config)
-            }
-          )
-        )
-        .font(.body.bold())
-        .focused($focusedItem, equals: .recommendationShelf(shelf.id))
+      catalogStatusRow("货架列表", state: recommendViewModel.sourceCatalogState) {
+        recommendViewModel.restartEditingSession()
       }
+      orderingToggle(focus: .recommendationOrdering)
+      OrderableContentList(
+        items: recommendViewModel.orderedShelves,
+        title: { $0.title },
+        isEnabled: { shelf in recommendViewModel.enableConfig[shelf.id] == true },
+        isOrdering: isOrderingContent,
+        movingID: $movingContentID,
+        onToggle: { shelf, enabled in
+          var config = recommendViewModel.enableConfig
+          config[shelf.id] = enabled
+          recommendViewModel.saveEnableConfig(config)
+        },
+        onReorder: { recommendViewModel.saveShelfOrder($0) },
+        focus: { .recommendationShelf($0.id) },
+        focusedItem: $focusedItem
+      )
+      resetOrderButton(
+        page: .recommendation,
+        isDefault: recommendViewModel.isDefaultShelfOrder,
+        focus: .recommendationResetOrder)
     }
-    .task {
+    .task(id: recommendViewModel.editingSessionID) {
       await recommendViewModel.refreshSources(selectShelf: false)
+    }
+  }
+
+  private var exploreContentPage: some View {
+    section(nil) {
+      catalogStatusRow("来源列表", state: exploreContentSources.sourceCatalogState) {
+        exploreContentSources.restartEditingSession()
+      }
+      orderingToggle(focus: .exploreContentOrdering)
+      OrderableContentList(
+        items: exploreContentSources.availableSources,
+        title: { $0.title },
+        isEnabled: { exploreContentSources.sourceVisibility[$0.id] != false },
+        isOrdering: isOrderingContent,
+        movingID: $movingContentID,
+        onToggle: { source, enabled in
+          var config = exploreContentSources.sourceVisibility
+          config[source.id] = enabled
+          exploreContentSources.saveSourceVisibility(config)
+        },
+        onReorder: { exploreContentSources.saveSourceOrder($0) },
+        focus: { .exploreSource($0.id) },
+        focusedItem: $focusedItem
+      )
+      resetOrderButton(
+        page: .exploreContent,
+        isDefault: exploreContentSources.isDefaultSourceOrder,
+        focus: .exploreContentResetOrder)
+    }
+    .task(id: exploreContentSources.editingSessionID) {
+      await exploreContentSources.refreshSources()
+    }
+  }
+
+  // MARK: - 排序页公共按钮
+  // 拿起一行时这些按钮都要禁用：上下滑动只负责移动那一行，焦点不能跳过来（见 `OrderableContentList`）。
+
+  /// 目录加载中/失败的状态行；失败时可按，换会话编号交给页面任务重新请求。
+  @ViewBuilder
+  private func catalogStatusRow(
+    _ title: String, state: SourceCatalogState, retry: @escaping () -> Void
+  ) -> some View {
+    switch state {
+    case .loading:
+      row(title, value: "正在加载…")
+        .foregroundStyle(.secondary)
+    case .failed:
+      Button(action: retry) {
+        row(title, value: "加载失败，点击重试")
+          .foregroundStyle(.secondary)
+      }
+      .disabled(movingContentID != nil)
+    case .idle, .loaded:
+      EmptyView()
+    }
+  }
+
+  private func orderingToggle(focus: SystemSettingsFocus) -> some View {
+    Button {
+      isOrderingContent.toggle()
+      movingContentID = nil
+    } label: {
+      row(isOrderingContent ? "完成" : "调整顺序")
+    }
+    .disabled(movingContentID != nil)
+    .focused($focusedItem, equals: focus)
+  }
+
+  /// 只在排序模式下出现；已是默认顺序时不可按。
+  @ViewBuilder
+  private func resetOrderButton(
+    page: SystemSettingsPage, isDefault: Bool, focus: SystemSettingsFocus
+  ) -> some View {
+    if isOrderingContent {
+      Button {
+        orderResetPage = page
+      } label: {
+        row("恢复默认顺序")
+      }
+      .disabled(isDefault || movingContentID != nil)
+      .focused($focusedItem, equals: focus)
+    }
+  }
+
+  private func openRecommendationPage() {
+    isOrderingContent = false
+    recommendViewModel.restartEditingSession()
+    push(.recommendation)
+  }
+
+  private func openExploreContentPage() {
+    isOrderingContent = false
+    exploreContentSources.restartEditingSession()
+    push(.exploreContent)
+  }
+
+  /// 确认后恢复默认顺序；按钮随即变为不可按，焦点移到列表第一行看结果。
+  private func resetOrder(on page: SystemSettingsPage) {
+    movingContentID = nil
+    let target: SystemSettingsFocus
+    switch page {
+    case .recommendation:
+      recommendViewModel.resetShelfOrder()
+      guard let first = recommendViewModel.orderedShelves.first else { return }
+      target = .recommendationShelf(first.id)
+    case .exploreContent:
+      exploreContentSources.resetSourceOrder()
+      guard let first = exploreContentSources.availableSources.first else { return }
+      target = .exploreSource(first.id)
+    default:
+      return
+    }
+    DispatchQueue.main.async { focusedItem = target }
+  }
+
+  /// 其他页面请求打开的子页：从设置首页进入，和手动进入走同一条路径。
+  private func consumePendingPage() {
+    guard let page = pendingPage else { return }
+    pendingPage = nil
+    guard canConfigureRecommendations, page == .recommendation || page == .exploreContent else { return }
+    if !route.isEmpty {
+      navigationRevision += 1
+      movingContentID = nil
+      updateRoute([], displayedRoute: [])
+      pageOffsetDepth = 0
+    }
+    if page == .recommendation {
+      openRecommendationPage()
+    } else {
+      openExploreContentPage()
     }
   }
 
@@ -1116,6 +1305,8 @@ struct SystemView: View {
 
   private func pop() {
     guard !route.isEmpty else { return }
+    isOrderingContent = false
+    movingContentID = nil
 
     navigationRevision += 1
     let revision = navigationRevision
@@ -1175,6 +1366,8 @@ struct SystemView: View {
       target = .topShelfRecommendation
     case .recommendation:
       target = .recommendation
+    case .exploreContent:
+      target = .exploreContent
     case .playback:
       target = .playbackSettings
     case .logs:
@@ -1224,7 +1417,9 @@ struct SystemView: View {
         .topShelfExploreOption($0.kind == .multiChoice ? .null : $0.value.wrappedValue)
       } ?? .topShelfExploreSource
     case .recommendation:
-      target = recommendViewModel.shelves.first.map { .recommendationShelf($0.id) } ?? .recommendation
+      target = .recommendationOrdering
+    case .exploreContent:
+      target = .exploreContentOrdering
     case .playback:
       target = .inAppPlayback
     case .logs:
@@ -1242,7 +1437,8 @@ struct SystemView: View {
       return .softFilterNone
     case .root, .connection, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
       .siteSelection, .subtitleSiteSelection, .hardFilter, .playback,
-      .recommendation, .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
+      .recommendation, .exploreContent,
+      .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
       .topShelfExploreSources, .topShelfExploreField, .none:
       return .hardFilterNone
     }
@@ -1254,7 +1450,8 @@ struct SystemView: View {
       return .softFilterRule(ruleId)
     case .root, .connection, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
       .siteSelection, .subtitleSiteSelection, .hardFilter, .playback,
-      .recommendation, .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
+      .recommendation, .exploreContent,
+      .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
       .topShelfExploreSources, .topShelfExploreField, .none:
       return .hardFilterRule(ruleId)
     }
@@ -1342,7 +1539,9 @@ struct SystemView: View {
       case .softFilter:
         return "在资源搜索结果中，将不符合要求的资源灰置于结果末尾。（只影响 TV 端）"
       case .recommendation:
-        return "设置推荐页面显示的内容。（只影响 TV 端）"
+        return "设置推荐页显示哪些货架，以及货架的顺序。（只影响 TV 端）"
+      case .exploreContent:
+        return "设置探索页显示哪些数据源，以及数据源的顺序。（只影响 TV 端）"
       case .topShelfRecommendation:
         return "选择 Apple TV 主屏幕显示的内容。"
       case .connection:
@@ -1358,7 +1557,9 @@ struct SystemView: View {
       case .allSites, .site, .allSubtitleSites, .subtitleSite, .defaultMediaSource, .mediaSource,
         .relogin, .logout,
         .hardFilterNone, .softFilterNone, .hardFilterRule, .softFilterRule,
-        .recommendationShelf, .topShelfDisabled, .topShelfSource, .changelogVersion, .license,
+        .recommendationShelf, .recommendationOrdering, .recommendationResetOrder,
+        .exploreContentOrdering, .exploreContentResetOrder, .exploreSource,
+        .topShelfDisabled, .topShelfSource, .changelogVersion, .license,
         .topShelfModeRecommendation, .topShelfModeExplore, .topShelfExploreSource,
         .topShelfExploreField, .topShelfExploreOption, .topShelfExploreSourceOption,
         .topShelfExploreSave, .topShelfExploreReset, .logRecording, .logDownRedirector, .logLevelFilter,
@@ -1421,7 +1622,9 @@ struct SystemView: View {
     case .topShelfExplore, .topShelfExploreSources, .topShelfExploreField:
       return "按这套探索条件更新主屏内容。保存后生效，不影响探索页的筛选。"
     case .recommendation:
-      return "设置推荐页面显示的内容。（只影响 TV 端）"
+      return "设置推荐页显示哪些货架，以及货架的顺序。选「调整顺序」后，按一下拿起一行，上下滑动移动，再按一下放下。（只影响 TV 端）"
+    case .exploreContent:
+      return "设置探索页显示哪些数据源，以及数据源的顺序。选「调整顺序」后，按一下拿起一行，上下滑动移动，再按一下放下。（只影响 TV 端）"
     case .playback:
       return "设置应用内播放。（只影响 TV 端）"
     }
@@ -1522,6 +1725,7 @@ enum SystemSettingsPage: Hashable {
   case hardFilter
   case softFilter
   case recommendation
+  case exploreContent
   case topShelfSelection
   case topShelfRecommendations
   case topShelfExplore
@@ -1570,6 +1774,12 @@ enum SystemSettingsFocus: Hashable {
   case hardFilterRule(String)
   case softFilterRule(String)
   case recommendation
+  case recommendationOrdering
+  case recommendationResetOrder
+  case exploreContent
+  case exploreContentOrdering
+  case exploreContentResetOrder
+  case exploreSource(String)
   case topShelfRecommendation
   case topShelfDisabled
   case topShelfModeRecommendation
