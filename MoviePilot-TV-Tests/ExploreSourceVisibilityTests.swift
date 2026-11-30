@@ -215,16 +215,6 @@ final class ExploreSourceVisibilityTests: XCTestCase {
     await content.refreshSources()
     XCTAssertEqual(content.availableSources.prefix(2).map(\.id), ["anilist", "themoviedb"])
     XCTAssertTrue(content.availableSources.contains { $0.id == "douban" })
-
-    // 默认配置：已启用来源按序，当前配置的隐藏来源保留在列表中。
-    let draft = ExploreViewModel(
-      apiService: service, configuration: ExploreConfiguration(source: .douban),
-      loadsResults: false, sourcePolicy: .defaultSettings
-    )
-    await draft.refreshSources()
-    XCTAssertEqual(draft.availableSources.first?.id, "douban")
-    XCTAssertEqual(draft.availableSources.dropFirst().prefix(2).map(\.id), ["anilist", "themoviedb"])
-    XCTAssertFalse(draft.availableSources.dropFirst().contains { $0.id == "douban" })
   }
 
   /// 插件被目录移除后，当前选中会停留在旧插件上；迟到的配置变更不得为它重建分页器。

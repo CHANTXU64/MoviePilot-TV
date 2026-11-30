@@ -512,10 +512,8 @@ enum ExploreContent {
 nonisolated enum ExploreSourcePolicy: Sendable {
   /// 探索页：权限 + 用户显隐 + 用户排序。
   case browse
-  /// 设置-内容与顺序：全部来源 + 用户排序（含已隐藏，供标注）。
+  /// 设置-内容与顺序：全部来源 + 用户排序（含已隐藏，供列表展示）。
   case contentSettings
-  /// 设置-默认配置：权限 + 用户显隐 + 用户排序，保留当前配置的隐藏来源。
-  case defaultSettings
   /// 主屏配置：全部来源、默认顺序，不应用探索页显隐与排序。
   case topShelf
 }
@@ -548,12 +546,10 @@ class ExploreViewModel: ObservableObject {
   @Published private(set) var availableSources: [DiscoverSource] = []
   @Published private(set) var sourceVisibility: [String: Bool] = [:]
   @Published private(set) var sourceOrder: [String] = []
-  /// 本次进入编辑页后的目录状态：合同是否可编辑、是否显示重试都由它决定。
+  /// 来源目录最近一次刷新状态：探索页据此显示加载中或可重试的失败页。
   @Published private(set) var sourceCatalogState: SourceCatalogState = .idle
-  /// 默认配置编辑会话编号：重开编辑页会换新编号，视图用 `.task(id:)` 重新触发目录刷新。
+  /// 来源编辑会话编号：内容与顺序页、探索页重试换编号后由 `.task(id:)` 重新请求目录。
   @Published private(set) var editingSessionID = 0
-  /// 默认配置草稿里已从插件目录消失、只能沿用本地旧描述的来源 id。
-  @Published private(set) var unresolvedSourceIDs: Set<String> = []
 
   // TheMovieDb 筛选参数
   var tmdbSortBy: String {
@@ -1222,12 +1218,33 @@ class ExploreViewModel: ObservableObject {
     return try? JSONDecoder().decode(ExploreConfiguration.self, from: data)
   }
 
+  /// 保存默认配置；`markPending` 为 false 时表示当前页面已经生效，不再排队应用一次。
   nonisolated static func saveDefaultConfiguration(
-    _ configuration: ExploreConfiguration, defaults: UserDefaults = .standard
+    _ configuration: ExploreConfiguration, markPending: Bool = true, defaults: UserDefaults = .standard
   ) {
     guard let data = try? JSONEncoder().encode(configuration) else { return }
     defaults.set(data, forKey: defaultConfigurationKey)
-    defaults.set(true, forKey: defaultPendingKey)
+    if markPending {
+      defaults.set(true, forKey: defaultPendingKey)
+    } else {
+      defaults.removeObject(forKey: defaultPendingKey)
+    }
+  }
+
+  /// 把正在看的来源/类型/筛选存为默认；当前页面已经生效，不需要再排队应用。
+  func saveCurrentConfigurationAsDefault(defaults: UserDefaults = .standard) {
+    Self.saveDefaultConfiguration(configuration, markPending: false, defaults: defaults)
+  }
+
+  /// 恢复初始默认（内置 TheMovieDb / 电影）：标记待应用，下次进入探索页时生效。
+  nonisolated static func resetDefaultConfiguration(defaults: UserDefaults = .standard) {
+    saveDefaultConfiguration(ExploreConfiguration(), defaults: defaults)
+    // 「恢复初始默认」要立刻生效：默认来源若被用户隐藏，一并重新启用。
+    var visibility = storedVisibility(defaults: defaults)
+    visibility[DiscoverSource.themoviedb.id] = true
+    if let data = try? JSONEncoder().encode(visibility) {
+      defaults.set(data, forKey: visibilityDefaultsKey)
+    }
   }
 
   /// 读取待应用的默认配置但不消费；能否应用由调用方按当前目录/显隐判定。
@@ -1284,46 +1301,10 @@ class ExploreViewModel: ObservableObject {
     applySources()
   }
 
-  /// 打开默认配置编辑页时调用：本次进入重新确认目录，不沿用上一次成功的结果。
-  /// 换一次来源编辑会话：编辑页的 task(id:) 会取消旧请求并重新拉目录。
+  /// 换一次来源编辑会话：页面的 task(id:) 会取消旧请求并重新拉目录。
   func restartEditingSession() {
     editingSessionID += 1
     sourceCatalogState = .idle
-  }
-
-  func prepareDefaultDraftForEditing() {
-    restartEditingSession()
-  }
-
-  /// 当前插件合同尚未确认：本次没拿到目录，或目录里已经没有这个插件。
-  /// 这期间旧字段可能过期，编辑页不能接受筛选修改或保存。
-  var isPluginContractPending: Bool {
-    guard selectedSource.descriptor != nil else { return false }
-    return sourceCatalogState != .loaded || !isSelectedPluginInCatalog
-  }
-
-  /// 本次目录刷新失败：与当前选中的是内置还是插件来源无关，编辑会话都应提供重试。
-  var canRetrySourceCatalog: Bool {
-    sourceCatalogState == .failed
-  }
-
-  /// 默认配置编辑页「数据源」行右侧的状态说明：为什么现在不能保存，或保存后为什么不会生效。
-  /// 主屏探索页不使用这份说明（它不依赖探索页显隐，也不会在进入时刷新插件目录）。
-  var selectedSourceStatusNote: String? {
-    if selectedSource.descriptor != nil {
-      switch sourceCatalogState {
-      case .failed:
-        return "插件信息加载失败，可重试"
-      case .idle, .loading:
-        return "插件信息加载中…"
-      case .loaded:
-        if !isSelectedPluginInCatalog { return "插件已卸载" }
-      }
-    }
-    if sourceVisibility[selectedSource.id] == false {
-      return "已隐藏，启用后默认才会生效"
-    }
-    return nil
   }
 
   /// 当前选中的插件是否仍出现在最近一次成功目录里。
@@ -1424,7 +1405,7 @@ class ExploreViewModel: ObservableObject {
 
   /// 冷启动时插件目录没加载成功：不要停在未确认的插件上持续请求旧接口，回退到内置来源。
   private func fallBackFromUnconfirmedPluginIfNeeded() {
-    // 只影响真正取数的探索页；设置页草稿要保持用户选中的来源，只提示合同未确认。
+    // 只影响真正取数的探索页；其他策略保持当前选择。
     guard sourcePolicy == .browse, !hasCompletedFirstSourceLoad,
       selectedSource.descriptor != nil, !isSelectedPluginInCatalog,
       let fallback = availableSources.first(where: { $0.descriptor == nil })
@@ -1468,28 +1449,16 @@ class ExploreViewModel: ObservableObject {
       sources = ContentOrdering.orderedVisibleIDs(stored: sourceOrder, current: sources.map(\.id))
         .compactMap { byID[$0] }
     }
-    // 过滤前的完整目录：默认配置草稿的当前来源即使被隐藏，也要用最新插件描述解析，
-    // 否则编辑页会继续展示旧 filter_ui 并保存废弃字段。
-    let catalog = sources
-    if sourcePolicy == .browse || sourcePolicy == .defaultSettings {
+    if sourcePolicy == .browse {
       sources = sources.filter { sourceVisibility[$0.id] != false }
     }
 
     if !loadsResults {
       if let latest = sources.first(where: { $0.id == selectedSource.id }) {
         applyDescriptor(of: latest)
-      } else if let latest = catalog.first(where: { $0.id == selectedSource.id }) {
-        // 插件仍在目录里、只是被隐藏：换成最新描述后插回列表，由列表标注「已隐藏」。
-        applyDescriptor(of: latest)
-        sources.insert(latest, at: 0)
       } else {
-        // 目录确认不存在：沿用旧描述供草稿继续展示，由列表提示它已不可用。
+        // 目录里已经没有这个来源：保留旧描述供 Top Shelf 草稿继续展示和编辑。
         sources.insert(selectedSource, at: 0)
-      }
-      let unresolved = Self.unresolvedCustomSourceIDs(
-        in: sources, catalog: catalog, catalogLoaded: hasCompletedFirstSourceLoad)
-      if unresolvedSourceIDs != unresolved {
-        unresolvedSourceIDs = unresolved
       }
       availableSources = sources
       return
@@ -1499,33 +1468,11 @@ class ExploreViewModel: ObservableObject {
     reconcileBrowseSelection()
   }
 
-  /// 列表里没有目录描述的自定义来源（插件已卸载）。每次整体重算，插件重新出现后自动清除标记。
-  nonisolated static func unresolvedCustomSourceIDs(
-    in sources: [DiscoverSource], catalog: [DiscoverSource], catalogLoaded: Bool
-  ) -> Set<String> {
-    guard catalogLoaded else { return [] }
-    let catalogIDs = Set(catalog.map(\.id))
-    return Set(
-      sources.compactMap { source -> String? in
-        guard case .custom = source, !catalogIDs.contains(source.id) else { return nil }
-        return source.id
-      })
-  }
-
-  /// 用目录里的最新来源描述替换草稿/编辑页的当前来源。
-  /// 插件筛选值按合同处理：filter_params 不变保留已保存值，变化重置为新默认。
-  /// Top Shelf 保持原有的 filter_params 合并行为。
+  /// 用目录里的最新来源描述替换当前来源，保留已保存的插件筛选值。
   private func applyDescriptor(of latest: DiscoverSource) {
-    let previousDescriptor = selectedSource.descriptor
     selectedSource = latest
     guard let descriptor = latest.descriptor else { return }
-    if sourcePolicy == .defaultSettings {
-      if previousDescriptor?.filter_params != descriptor.filter_params {
-        pluginFilterValues = descriptor.filter_params
-      }
-    } else {
-      pluginFilterValues = descriptor.filter_params.merging(pluginFilterValues) { _, saved in saved }
-    }
+    pluginFilterValues = descriptor.filter_params.merging(pluginFilterValues) { _, saved in saved }
     pluginFilterControls = PluginFilterControlParser.parse(descriptor.filter_ui)
   }
 

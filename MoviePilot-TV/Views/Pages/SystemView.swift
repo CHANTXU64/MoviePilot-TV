@@ -22,7 +22,6 @@ struct SystemView: View {
   @StateObject private var recommendViewModel: RecommendViewModel
   @StateObject private var topShelfExplore: ExploreViewModel
   @StateObject private var exploreContentSources: ExploreViewModel
-  @StateObject private var exploreDefaultDraft: ExploreViewModel
   @StateObject private var logViewerViewModel: LogViewerViewModel
   @StateObject private var mediaSources = MediaSourceOptionsModel()
   @ObservedObject private var apiService: APIService
@@ -35,6 +34,7 @@ struct SystemView: View {
   @State private var showsEpisodeTrialRule = false
   @State private var isOrderingRecommendation = false
   @State private var isOrderingExploreContent = false
+  @State private var defaultConfigurationRevision = 0
   @State private var route: [SystemSettingsPage] = []
   @State private var displayedRoute: [SystemSettingsPage] = []
   @State private var pageOffsetDepth = 0
@@ -47,7 +47,6 @@ struct SystemView: View {
     memoryOptimization = MemoryOptimizationSettings(apiService: apiService)
     _topShelfExplore = StateObject(wrappedValue: ExploreViewModel(apiService: apiService, loadsResults: false, sourcePolicy: .topShelf))
     _exploreContentSources = StateObject(wrappedValue: ExploreViewModel(apiService: apiService, loadsResults: false, sourcePolicy: .contentSettings))
-    _exploreDefaultDraft = StateObject(wrappedValue: ExploreViewModel(apiService: apiService, loadsResults: false, sourcePolicy: .defaultSettings))
     _viewModel = StateObject(wrappedValue: SystemViewModel(apiService: apiService))
     _recommendViewModel = StateObject(wrappedValue: RecommendViewModel(selectShelf: false, apiService: apiService))
     _logViewerViewModel = StateObject(wrappedValue: LogViewerViewModel())
@@ -297,12 +296,6 @@ struct SystemView: View {
                 }
               case .exploreContent:
                 if canConfigureRecommendations { exploreContentPage }
-              case .exploreDefault:
-                if canConfigureRecommendations { exploreDefaultPage }
-              case .exploreDefaultSources:
-                if canConfigureRecommendations { exploreDefaultSourcesPage }
-              case .exploreDefaultField(let id):
-                if canConfigureRecommendations { exploreDefaultFieldPage(id) }
               case .playback:
                 if canConfigurePlayback {
                   playbackPage
@@ -391,19 +384,14 @@ struct SystemView: View {
             row("内容与顺序", showsDisclosure: true)
           }
           .focused($focusedItem, equals: .exploreContent)
+          row("默认配置", value: defaultConfigurationSummary)
           Button {
-            exploreDefaultDraft.reloadLocalConfig()
-            exploreDefaultDraft.restoreConfiguration(
-              ExploreViewModel.storedDefaultConfiguration() ?? ExploreConfiguration())
-            exploreDefaultDraft.prepareDefaultDraftForEditing()
-            push(.exploreDefault)
+            ExploreViewModel.resetDefaultConfiguration()
+            defaultConfigurationRevision += 1
           } label: {
-            row(
-              "默认配置",
-              value: ExploreViewModel.storedDefaultConfiguration()?.selectedSource.title ?? "TheMovieDb",
-              showsDisclosure: true)
+            row("恢复初始默认")
           }
-          .focused($focusedItem, equals: .exploreDefault)
+          .focused($focusedItem, equals: .exploreDefaultReset)
         }
       }
 
@@ -782,14 +770,12 @@ struct SystemView: View {
       sourceFocus: .topShelfExploreSource,
       fieldFocus: { .topShelfExploreField($0) },
       resetFocus: .topShelfExploreReset,
-      factoryResetFocus: nil,
       saveFocus: .topShelfExploreSave,
       pushSources: { push(.topShelfExploreSources) },
       pushField: { push(.topShelfExploreField($0)) },
       onResetFilters: {
         topShelfExplore.restoreConfiguration(ExploreConfiguration(source: topShelfExplore.selectedSource))
       },
-      onFactoryReset: nil,
       onSave: {
         topShelfManager.select(TopShelfSelection(exploration: topShelfExplore.configuration))
         pop()
@@ -804,7 +790,6 @@ struct SystemView: View {
       focusedItem: $focusedItem,
       optionFocus: { .topShelfExploreSourceOption($0) },
       isSourceDisabled: { $0 == .subscriptionShare && !canConfigureSubscriptions },
-      sourceNote: { _ in nil },
       onSelect: { source in
         if topShelfExplore.selectedSource.id != source.id {
           topShelfExplore.restoreConfiguration(ExploreConfiguration(source: source))
@@ -822,82 +807,6 @@ struct SystemView: View {
         field: field,
         focusedItem: $focusedItem,
         optionFocus: { .topShelfExploreOption($0) },
-        onSingleSelect: { pop() }
-      )
-    }
-  }
-
-  private var exploreDefaultPage: some View {
-    VStack(spacing: 24) {
-      ExploreConfigurationEditorPage(
-        viewModel: exploreDefaultDraft,
-        focusedItem: $focusedItem,
-        sourceFocus: .exploreDefaultSource,
-        fieldFocus: { .exploreDefaultField($0) },
-        resetFocus: .exploreDefaultReset,
-        factoryResetFocus: .exploreDefaultFactoryReset,
-        saveFocus: .exploreDefaultSave,
-        pushSources: { push(.exploreDefaultSources) },
-        pushField: { push(.exploreDefaultField($0)) },
-        onResetFilters: {
-          exploreDefaultDraft.restoreConfiguration(
-            ExploreConfiguration(source: exploreDefaultDraft.selectedSource))
-        },
-        onFactoryReset: {
-          exploreDefaultDraft.restoreConfiguration(ExploreConfiguration())
-        },
-        onSave: {
-          ExploreViewModel.saveDefaultConfiguration(exploreDefaultDraft.configuration)
-          pop()
-        },
-        saveDisabled: (exploreDefaultDraft.selectedSource == .subscriptionShare
-          && !canConfigureSubscriptions) || exploreDefaultDraft.isPluginContractPending,
-        fieldsDisabled: exploreDefaultDraft.isPluginContractPending,
-        sourceStatusNote: exploreDefaultDraft.selectedSourceStatusNote
-      )
-      if exploreDefaultDraft.canRetrySourceCatalog {
-        section(nil) {
-          Button {
-            exploreDefaultDraft.restartEditingSession()
-          } label: {
-            row("插件数据源加载失败，按下重试")
-          }
-          .focused($focusedItem, equals: .exploreDefaultRetry)
-        }
-      }
-    }
-    // 进入编辑页即刷新插件目录；重开编辑页会换会话编号，退场动画期间也能重新请求。
-    .task(id: exploreDefaultDraft.editingSessionID) {
-      await exploreDefaultDraft.refreshSources()
-    }
-  }
-
-  private var exploreDefaultSourcesPage: some View {
-    ExploreConfigurationSourceListPage(
-      viewModel: exploreDefaultDraft,
-      focusedItem: $focusedItem,
-      optionFocus: { .exploreDefaultSourceOption($0) },
-      isSourceDisabled: { $0 == .subscriptionShare && !canConfigureSubscriptions },
-      sourceNote: { source in
-        if exploreDefaultDraft.sourceVisibility[source.id] == false { return "已隐藏" }
-        return exploreDefaultDraft.unresolvedSourceIDs.contains(source.id) ? "插件已卸载" : nil
-      },
-      onSelect: { source in
-        if exploreDefaultDraft.selectedSource.id != source.id {
-          exploreDefaultDraft.restoreConfiguration(ExploreConfiguration(source: source))
-        }
-        pop()
-      }
-    )
-  }
-
-  @ViewBuilder
-  private func exploreDefaultFieldPage(_ id: String) -> some View {
-    if let field = exploreDefaultDraft.settingsFields.first(where: { $0.id == id }) {
-      ExploreConfigurationFieldPage(
-        field: field,
-        focusedItem: $focusedItem,
-        optionFocus: { .exploreDefaultOption($0) },
         onSingleSelect: { pop() }
       )
     }
@@ -1187,6 +1096,13 @@ struct SystemView: View {
     return viewModel.inAppPlaybackEnabled ? "已开启" : "已关闭"
   }
 
+  /// 设置里只展示当前保存的默认，不再提供整套草稿编辑。
+  private var defaultConfigurationSummary: String {
+    _ = defaultConfigurationRevision
+    let configuration = ExploreViewModel.storedDefaultConfiguration() ?? ExploreConfiguration()
+    return "\(configuration.selectedSource.title) · \(configuration.selectedType.rawValue)"
+  }
+
   private func section<Content: View>(
     _ title: String?,
     @ViewBuilder content: @escaping () -> Content
@@ -1256,8 +1172,6 @@ struct SystemView: View {
       case .topShelfExploreField(let id): target = .topShelfExploreField(id)
       case .topShelfExplore: target = .topShelfModeExplore
       case .topShelfRecommendations: target = .topShelfModeRecommendation
-      case .exploreDefaultSources: target = .exploreDefaultSource
-      case .exploreDefaultField(let id): target = .exploreDefaultField(id)
       default: target = nil
       }
       if let target { DispatchQueue.main.async { focusedItem = target } }
@@ -1292,8 +1206,6 @@ struct SystemView: View {
       target = .recommendation
     case .exploreContent:
       target = .exploreContent
-    case .exploreDefault, .exploreDefaultSources, .exploreDefaultField:
-      target = .exploreDefault
     case .playback:
       target = .playbackSettings
     case .logs:
@@ -1346,14 +1258,6 @@ struct SystemView: View {
       target = .recommendationOrdering
     case .exploreContent:
       target = .exploreContentOrdering
-    case .exploreDefault:
-      target = .exploreDefaultSource
-    case .exploreDefaultSources:
-      target = .exploreDefaultSourceOption(exploreDefaultDraft.selectedSource.id)
-    case .exploreDefaultField(let id):
-      target = exploreDefaultDraft.settingsFields.first(where: { $0.id == id }).map {
-        .exploreDefaultOption($0.kind == .multiChoice ? .null : $0.value.wrappedValue)
-      } ?? .exploreDefaultSource
     case .playback:
       target = .inAppPlayback
     case .logs:
@@ -1371,7 +1275,7 @@ struct SystemView: View {
       return .softFilterNone
     case .root, .connection, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
       .siteSelection, .subtitleSiteSelection, .hardFilter, .playback,
-      .recommendation, .exploreContent, .exploreDefault, .exploreDefaultSources, .exploreDefaultField,
+      .recommendation, .exploreContent,
       .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
       .topShelfExploreSources, .topShelfExploreField, .none:
       return .hardFilterNone
@@ -1384,7 +1288,7 @@ struct SystemView: View {
       return .softFilterRule(ruleId)
     case .root, .connection, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
       .siteSelection, .subtitleSiteSelection, .hardFilter, .playback,
-      .recommendation, .exploreContent, .exploreDefault, .exploreDefaultSources, .exploreDefaultField,
+      .recommendation, .exploreContent,
       .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
       .topShelfExploreSources, .topShelfExploreField, .none:
       return .hardFilterRule(ruleId)
@@ -1476,8 +1380,6 @@ struct SystemView: View {
         return "设置推荐页显示的内容与顺序。（只影响 TV 端）"
       case .exploreContent:
         return "设置探索页显示的数据源与顺序。（只影响 TV 端）"
-      case .exploreDefault:
-        return "设置探索页的默认数据源、类型与筛选，保存后下次进入探索页时应用一次，应用启动时也沿用该默认。（只影响 TV 端）"
       case .topShelfRecommendation:
         return "选择 Apple TV 主屏幕显示的内容。"
       case .connection:
@@ -1495,9 +1397,7 @@ struct SystemView: View {
         .hardFilterNone, .softFilterNone, .hardFilterRule, .softFilterRule,
         .recommendationShelf, .recommendationOrdering, .recommendationResetOrder, .recommendationShelfMove,
         .exploreContentOrdering, .exploreContentResetOrder, .exploreSource, .exploreSourceMove,
-        .exploreDefaultSource, .exploreDefaultField, .exploreDefaultOption, .exploreDefaultSourceOption,
-        .exploreDefaultSave, .exploreDefaultReset, .exploreDefaultFactoryReset,
-        .exploreDefaultRetry,
+        .exploreDefaultReset,
         .topShelfDisabled, .topShelfSource, .changelogVersion, .license,
         .topShelfModeRecommendation, .topShelfModeExplore, .topShelfExploreSource,
         .topShelfExploreField, .topShelfExploreOption, .topShelfExploreSourceOption,
@@ -1564,8 +1464,6 @@ struct SystemView: View {
       return "设置推荐页显示的内容与顺序。（只影响 TV 端）"
     case .exploreContent:
       return "设置探索页显示的数据源与顺序。（只影响 TV 端）"
-    case .exploreDefault, .exploreDefaultSources, .exploreDefaultField:
-      return "保存后作为探索页的默认条件，下次进入探索页时应用一次，应用启动时也沿用该默认；不影响当前浏览。（只影响 TV 端）"
     case .playback:
       return "设置应用内播放。（只影响 TV 端）"
     }
@@ -1667,9 +1565,6 @@ enum SystemSettingsPage: Hashable {
   case softFilter
   case recommendation
   case exploreContent
-  case exploreDefault
-  case exploreDefaultSources
-  case exploreDefaultField(String)
   case topShelfSelection
   case topShelfRecommendations
   case topShelfExplore
@@ -1726,15 +1621,7 @@ enum SystemSettingsFocus: Hashable {
   case exploreContentResetOrder
   case exploreSource(String)
   case exploreSourceMove(String, ContentMoveDirection)
-  case exploreDefault
-  case exploreDefaultSource
-  case exploreDefaultField(String)
-  case exploreDefaultOption(JSONValue)
-  case exploreDefaultSourceOption(String)
-  case exploreDefaultSave
   case exploreDefaultReset
-  case exploreDefaultFactoryReset
-  case exploreDefaultRetry
   case topShelfRecommendation
   case topShelfDisabled
   case topShelfModeRecommendation

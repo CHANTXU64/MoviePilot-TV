@@ -181,6 +181,7 @@ struct FilterPickersView: View {
   @FocusState private var focusedPickerIndex: Int?
   @FocusState private var isTopRedirectorFocused: Bool
   @FocusState private var isBottomRedirectorFocused: Bool
+  @FocusState private var isSaveDefaultFocused: Bool
 
   private var hasFocusableFilters: Bool {
     if case .custom = viewModel.selectedSource {
@@ -218,7 +219,7 @@ struct FilterPickersView: View {
       // 顶部焦点重定向器 - 捕获来自上方数据源选择器的焦点
       Color.clear
         .frame(height: 1)
-        .focusable(hasFocusableFilters && focusedPickerIndex == nil)
+        .focusable(hasFocusableFilters && focusedPickerIndex == nil && !isSaveDefaultFocused)
         .focused($isTopRedirectorFocused)
         .onChange(of: isTopRedirectorFocused) { _, isFocused in
           if isFocused {
@@ -252,6 +253,13 @@ struct FilterPickersView: View {
             pluginFilters
               .foregroundColor(.primary)
           }
+
+          Button {
+            viewModel.saveCurrentConfigurationAsDefault()
+          } label: {
+            Text("设为默认")
+          }
+          .focused($isSaveDefaultFocused)
         }
         .lineLimit(1)
       }
@@ -260,7 +268,7 @@ struct FilterPickersView: View {
       // 底部焦点重定向器 - 捕获来自下方媒体网格的焦点
       Color.clear
         .frame(height: 1)
-        .focusable(hasFocusableFilters && focusedPickerIndex == nil)
+        .focusable(hasFocusableFilters && focusedPickerIndex == nil && !isSaveDefaultFocused)
         .focused($isBottomRedirectorFocused)
         .onChange(of: isBottomRedirectorFocused) { _, isFocused in
           if isFocused {
