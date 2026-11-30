@@ -394,6 +394,7 @@ struct SystemView: View {
             exploreDefaultDraft.reloadLocalConfig()
             exploreDefaultDraft.restoreConfiguration(
               ExploreViewModel.storedDefaultConfiguration() ?? ExploreConfiguration())
+            exploreDefaultDraft.prepareDefaultDraftForEditing()
             push(.exploreDefault)
           } label: {
             row(
@@ -826,30 +827,43 @@ struct SystemView: View {
   }
 
   private var exploreDefaultPage: some View {
-    ExploreConfigurationEditorPage(
-      viewModel: exploreDefaultDraft,
-      focusedItem: $focusedItem,
-      sourceFocus: .exploreDefaultSource,
-      fieldFocus: { .exploreDefaultField($0) },
-      resetFocus: .exploreDefaultReset,
-      factoryResetFocus: .exploreDefaultFactoryReset,
-      saveFocus: .exploreDefaultSave,
-      pushSources: { push(.exploreDefaultSources) },
-      pushField: { push(.exploreDefaultField($0)) },
-      onResetFilters: {
-        exploreDefaultDraft.restoreConfiguration(ExploreConfiguration(source: exploreDefaultDraft.selectedSource))
-      },
-      onFactoryReset: {
-        exploreDefaultDraft.restoreConfiguration(ExploreConfiguration())
-      },
-      onSave: {
-        ExploreViewModel.saveDefaultConfiguration(exploreDefaultDraft.configuration)
-        pop()
-      },
-      saveDisabled: (exploreDefaultDraft.selectedSource == .subscriptionShare && !canConfigureSubscriptions)
-        || exploreDefaultDraft.isPluginContractPending,
-      fieldsDisabled: exploreDefaultDraft.isPluginContractPending
-    )
+    VStack(spacing: 24) {
+      ExploreConfigurationEditorPage(
+        viewModel: exploreDefaultDraft,
+        focusedItem: $focusedItem,
+        sourceFocus: .exploreDefaultSource,
+        fieldFocus: { .exploreDefaultField($0) },
+        resetFocus: .exploreDefaultReset,
+        factoryResetFocus: .exploreDefaultFactoryReset,
+        saveFocus: .exploreDefaultSave,
+        pushSources: { push(.exploreDefaultSources) },
+        pushField: { push(.exploreDefaultField($0)) },
+        onResetFilters: {
+          exploreDefaultDraft.restoreConfiguration(
+            ExploreConfiguration(source: exploreDefaultDraft.selectedSource))
+        },
+        onFactoryReset: {
+          exploreDefaultDraft.restoreConfiguration(ExploreConfiguration())
+        },
+        onSave: {
+          ExploreViewModel.saveDefaultConfiguration(exploreDefaultDraft.configuration)
+          pop()
+        },
+        saveDisabled: (exploreDefaultDraft.selectedSource == .subscriptionShare
+          && !canConfigureSubscriptions) || exploreDefaultDraft.isPluginContractPending,
+        fieldsDisabled: exploreDefaultDraft.isPluginContractPending
+      )
+      if exploreDefaultDraft.canRetryPluginContract {
+        section(nil) {
+          Button {
+            Task { await exploreDefaultDraft.refreshSources() }
+          } label: {
+            row("插件目录加载失败，按下重试")
+          }
+          .focused($focusedItem, equals: .exploreDefaultRetry)
+        }
+      }
+    }
     // 进入编辑页即刷新插件目录，避免只打开过本页时沿用旧 filter_ui 保存废弃字段。
     .task { await exploreDefaultDraft.refreshSources() }
   }
@@ -1480,6 +1494,7 @@ struct SystemView: View {
         .exploreContentOrdering, .exploreContentResetOrder, .exploreSource, .exploreSourceMove,
         .exploreDefaultSource, .exploreDefaultField, .exploreDefaultOption, .exploreDefaultSourceOption,
         .exploreDefaultSave, .exploreDefaultReset, .exploreDefaultFactoryReset,
+        .exploreDefaultRetry,
         .topShelfDisabled, .topShelfSource, .changelogVersion, .license,
         .topShelfModeRecommendation, .topShelfModeExplore, .topShelfExploreSource,
         .topShelfExploreField, .topShelfExploreOption, .topShelfExploreSourceOption,
@@ -1716,6 +1731,7 @@ enum SystemSettingsFocus: Hashable {
   case exploreDefaultSave
   case exploreDefaultReset
   case exploreDefaultFactoryReset
+  case exploreDefaultRetry
   case topShelfRecommendation
   case topShelfDisabled
   case topShelfModeRecommendation

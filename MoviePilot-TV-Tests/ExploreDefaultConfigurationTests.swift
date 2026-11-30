@@ -344,6 +344,74 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     await draft.refreshSources()
     XCTAssertTrue(draft.unresolvedSourceIDs.contains("custom:plug"))
     XCTAssertEqual(draft.availableSources.first?.id, "custom:plug")
+    XCTAssertTrue(draft.isPluginContractPending, "目录里已没有该插件，旧草稿不得放开保存")
+    XCTAssertFalse(draft.canRetryPluginContract, "插件已卸载，重试目录没有意义")
+  }
+
+  /// 历史目录成功不能为本次进入背书：再次进入遇到 503，草稿必须重新收紧。
+  func testLaterCatalogFailureDoesNotReuseEarlierSuccess() async throws {
+    ExploreVisibilityURLProtocol.setSources(
+      """
+      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
+        "filter_params":{"sort":"new"},"filter_ui":[]}]
+      """)
+    let draft = ExploreViewModel(
+      apiService: makeService(),
+      configuration: ExploreConfiguration(source: .custom(makeDescriptor(path: "plugin/discover/plug"))),
+      loadsResults: false, sourcePolicy: .defaultSettings)
+    await draft.refreshSources()
+    XCTAssertFalse(draft.isPluginContractPending)
+
+    draft.prepareDefaultDraftForEditing()
+    XCTAssertTrue(draft.isPluginContractPending, "重新进入时合同还没确认")
+    ExploreVisibilityURLProtocol.setSources("[]", statusCode: 503)
+    await draft.refreshSources()
+    XCTAssertTrue(draft.isPluginContractPending, "本次目录失败不得沿用上一次成功")
+    XCTAssertTrue(draft.canRetryPluginContract)
+  }
+
+  /// 目录同步只改当前插件名称时，不应被当成用户编辑而吞掉刚保存的插件默认。
+  func testPluginCatalogRenameDoesNotMaskPendingDefault() async throws {
+    let descriptorA = DiscoverSourceDescriptor(
+      name: "插件A", mediaid_prefix: "a", api_path: "plugin/discover/a",
+      filter_params: [:], filter_ui: [], depends: nil)
+    let descriptorB = DiscoverSourceDescriptor(
+      name: "插件B", mediaid_prefix: "b", api_path: "plugin/discover/b",
+      filter_params: [:], filter_ui: [], depends: nil)
+    ExploreViewModel.saveDefaultConfiguration(ExploreConfiguration(source: .custom(descriptorB)))
+    ExploreVisibilityURLProtocol.setSources(
+      """
+      [
+        {"name":"插件A改名","mediaid_prefix":"a","api_path":"plugin/discover/a","filter_params":{},"filter_ui":[]},
+        {"name":"插件B","mediaid_prefix":"b","api_path":"plugin/discover/b","filter_params":{},"filter_ui":[]}
+      ]
+      """, delayMilliseconds: 300)
+
+    let browse = ExploreViewModel(
+      apiService: makeService(), configuration: ExploreConfiguration(source: .custom(descriptorA)))
+    await browse.refreshSources()
+    XCTAssertEqual(browse.selectedSource.id, "custom:b", "目录同步改名不得吞掉本次保存的默认")
+  }
+
+  /// 切走再切回也是用户选择，不能因为配置值相等就让迟到的插件默认覆盖。
+  func testSwitchingAwayAndBackStillCountsAsManualChoice() async throws {
+    ExploreViewModel.saveDefaultConfiguration(
+      ExploreConfiguration(source: .custom(makeDescriptor(path: "plugin/discover/plug"))))
+    ExploreVisibilityURLProtocol.setSources(
+      """
+      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
+        "filter_params":{"sort":"new"},"filter_ui":[]}]
+      """, delayMilliseconds: 400)
+    let browse = ExploreViewModel(apiService: makeService())
+    let refresh = Task { await browse.refreshSources() }
+    try await Task.sleep(for: .milliseconds(100))
+    browse.selectSource(.bangumi)
+    browse.selectSource(.themoviedb)
+    await refresh.value
+    XCTAssertEqual(browse.selectedSource.id, "themoviedb")
+    XCTAssertTrue(
+      UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey),
+      "用户切回原来源仍算本次选择，默认留到下次进入")
   }
 
   /// 标记必须随目录整体重算：改选来源或插件重新出现后都不能残留，否则会误标已安装的插件。
@@ -484,12 +552,84 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
       """, delayMilliseconds: 400)
     let draft = ExploreViewModel(
       apiService: makeService(), configuration: saved, loadsResults: false, sourcePolicy: .defaultSettings)
-    XCTAssertFalse(draft.isPluginContractPending)
+    XCTAssertTrue(draft.isPluginContractPending, "首次进入还没确认合同")
+    XCTAssertFalse(draft.canRetryPluginContract)
     let refresh = Task { await draft.refreshSources() }
     try await Task.sleep(for: .milliseconds(100))
     XCTAssertTrue(draft.isPluginContractPending)
     await refresh.value
     XCTAssertFalse(draft.isPluginContractPending)
+  }
+
+  /// 目录失败后合同仍未确认：编辑与保存保持收紧，并提供重试；成功后才放开。
+  func testFailedCatalogKeepsPluginContractPendingForRetry() async throws {
+    let saved = ExploreConfiguration(source: .custom(makeDescriptor(path: "plugin/discover/plug")))
+    ExploreVisibilityURLProtocol.setSources("[]", statusCode: 503)
+    let draft = ExploreViewModel(
+      apiService: makeService(), configuration: saved, loadsResults: false, sourcePolicy: .defaultSettings)
+    XCTAssertTrue(draft.isPluginContractPending)
+    XCTAssertFalse(draft.canRetryPluginContract)
+
+    await draft.refreshSources()
+    XCTAssertTrue(draft.isPluginContractPending, "目录失败后合同仍未确认，不得放开保存")
+    XCTAssertTrue(draft.canRetryPluginContract)
+
+    ExploreVisibilityURLProtocol.setSources(
+      """
+      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
+        "filter_params":{"sort":"new"},"filter_ui":[]}]
+      """)
+    await draft.refreshSources()
+    XCTAssertFalse(draft.isPluginContractPending)
+    XCTAssertFalse(draft.canRetryPluginContract)
+  }
+
+  /// 内置来源不依赖插件合同，编辑页不应被目录状态锁住。
+  func testBuiltInDraftDoesNotRequirePluginContract() async throws {
+    let draft = ExploreViewModel(apiService: makeService(), loadsResults: false, sourcePolicy: .defaultSettings)
+    XCTAssertFalse(draft.isPluginContractPending)
+    XCTAssertFalse(draft.canRetryPluginContract)
+  }
+
+  /// 等待插件目录期间手动改筛选，也属于本次浏览的选择，迟到的插件默认不得覆盖。
+  func testSlowPluginDefaultDoesNotOverrideManualFilterEdits() async throws {
+    var saved = ExploreConfiguration(source: .custom(makeDescriptor(path: "plugin/discover/plug")))
+    saved.pluginFilterValues = ["sort": .string("new")]
+    ExploreViewModel.saveDefaultConfiguration(saved)
+    ExploreVisibilityURLProtocol.setSources(
+      """
+      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
+        "filter_params":{"sort":"new"},"filter_ui":[]}]
+      """, delayMilliseconds: 400)
+    let browse = ExploreViewModel(apiService: makeService())
+    let refresh = Task { await browse.refreshSources() }
+    try await Task.sleep(for: .milliseconds(100))
+    browse.tmdbSortBy = "vote_average.desc"
+    await refresh.value
+    XCTAssertEqual(browse.selectedSource.id, "themoviedb", "迟到的插件默认不得改动本次浏览来源")
+    XCTAssertEqual(browse.tmdbSortBy, "vote_average.desc")
+    XCTAssertTrue(
+      UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey),
+      "未应用的插件默认保留给下次进入")
+  }
+
+  /// 显隐变化后不能用旧可用列表判断：保存豆瓣默认后再隐藏豆瓣，刷新不得把 pending 消耗掉。
+  func testHiddenPendingDefaultIsNotConsumedAtRefreshStart() async throws {
+    ExploreViewModel.saveDefaultConfiguration(ExploreConfiguration(source: .douban))
+    let browse = ExploreViewModel(apiService: makeService())
+    let settings = ExploreViewModel(apiService: makeService(), loadsResults: false, sourcePolicy: .contentSettings)
+    settings.saveSourceVisibility(["douban": false])
+
+    await browse.refreshSources()
+    XCTAssertNotEqual(browse.selectedSource.id, "douban")
+    XCTAssertTrue(
+      UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey),
+      "隐藏来源的默认不得被消耗")
+
+    settings.saveSourceVisibility(["douban": true])
+    await browse.refreshSources()
+    XCTAssertEqual(browse.selectedSource.id, "douban")
+    XCTAssertFalse(UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey))
   }
 
   /// 接线守卫：编辑页区间内必须自己触发目录刷新，并接上合同刷新状态收紧保存；
@@ -511,6 +651,39 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
       page.contains(".task { await exploreDefaultDraft.refreshSources() }"),
       "编辑页必须自己刷新目录，不能只靠「数据源」子页")
     XCTAssertTrue(page.contains("isPluginContractPending"), "编辑页应根据合同刷新状态收紧保存")
+    XCTAssertTrue(page.contains("canRetryPluginContract"), "编辑页应提供目录刷新失败的重试入口")
+  }
+
+  /// 关闭编辑页时在途的目录请求不得被下一次进入复用：新会话必须重新请求并看到新目录。
+  func testReopeningEditorStartsFreshCatalogRequest() async throws {
+    let descriptor = DiscoverSourceDescriptor(
+      name: "插件探索", mediaid_prefix: "plug", api_path: "plugin/discover/plug",
+      filter_params: [:], filter_ui: [], depends: nil)
+    let draft = ExploreViewModel(
+      apiService: makeService(), configuration: ExploreConfiguration(source: .custom(descriptor)),
+      loadsResults: false, sourcePolicy: .defaultSettings)
+
+    ExploreVisibilityURLProtocol.setSources(
+      """
+      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
+        "filter_params":{},"filter_ui":[]}]
+      """, delayMilliseconds: 300)
+    let first = Task { await draft.refreshSources() }
+    try await Task.sleep(for: .milliseconds(80))
+    first.cancel()
+    draft.prepareDefaultDraftForEditing()
+
+    // 两次进入之间插件被卸载：新会话必须发新请求，并用新目录确认合同。
+    ExploreVisibilityURLProtocol.setSources("[]")
+    await draft.refreshSources()
+    await first.value
+
+    let catalogRequests = ExploreVisibilityURLProtocol.requests.filter {
+      $0.url?.path == "/api/v1/discover/source"
+    }
+    XCTAssertGreaterThanOrEqual(catalogRequests.count, 2, "新会话必须重新请求目录")
+    XCTAssertTrue(draft.isPluginContractPending, "旧回包不得确认已卸载的插件")
+    XCTAssertTrue(draft.unresolvedSourceIDs.contains("custom:plug"))
   }
 
   private func makeDescriptor(path: String) -> DiscoverSourceDescriptor {

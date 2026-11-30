@@ -520,6 +520,14 @@ nonisolated enum ExploreSourcePolicy: Sendable {
   case topShelf
 }
 
+/// 插件目录在本次进入编辑页后的状态。
+nonisolated enum SourceCatalogState: Sendable {
+  case idle
+  case loading
+  case loaded
+  case failed
+}
+
 // MARK: - ViewModel
 @MainActor
 class ExploreViewModel: ObservableObject {
@@ -540,8 +548,8 @@ class ExploreViewModel: ObservableObject {
   @Published private(set) var availableSources: [DiscoverSource] = []
   @Published private(set) var sourceVisibility: [String: Bool] = [:]
   @Published private(set) var sourceOrder: [String] = []
-  /// 正在刷新插件目录；插件来源的合同可能过期，编辑页据此收紧保存。
-  @Published private(set) var isRefreshingSources = false
+  /// 本次进入编辑页后的目录状态：合同是否可编辑、是否显示重试都由它决定。
+  @Published private(set) var sourceCatalogState: SourceCatalogState = .idle
   /// 默认配置草稿里已从插件目录消失、只能沿用本地旧描述的来源 id。
   @Published private(set) var unresolvedSourceIDs: Set<String> = []
 
@@ -686,12 +694,19 @@ class ExploreViewModel: ObservableObject {
   /// removeDuplicates 做去重（元组不满足 Equatable 协议，无法直接入链）。
   private var lastPaginatorReloadKey: String?
 
-  /// 在途的来源目录取数：多个入口同时进入时复用，避免旧响应覆盖新目录。
-  /// 只共享网络结果，应用目录与消费默认由各自仍有效的页面任务完成。
-  private var sourceFetchTask: (id: UUID, task: Task<[DiscoverSourceDescriptor]?, Never>)?
+  /// 每次刷新/重开编辑页递增；旧会话的迟到回包据此作废，新会话必须重新请求目录。
+  private var sourceRefreshGeneration = 0
 
-  /// 用户在探索页手动切换来源的次数，用于避免慢目录回包时用默认覆盖刚做出的选择。
-  private var manualSourceSelectionCount = 0
+  /// 本次激活里用户真实修改配置的次数；目录同步与默认恢复不计入。
+  private var userEditCount = 0
+  private var programmaticConfigurationDepth = 0
+
+  /// 包裹程序化配置写入：目录同步、默认恢复、来源解析都不算用户编辑。
+  private func applyingProgrammatically(_ body: () -> Void) {
+    programmaticConfigurationDepth += 1
+    defer { programmaticConfigurationDepth -= 1 }
+    body()
+  }
 
   init(
     apiService: APIService = .shared,
@@ -703,6 +718,12 @@ class ExploreViewModel: ObservableObject {
     self.configuration = configuration
     self.loadsResults = loadsResults
     self.sourcePolicy = sourcePolicy
+    $configuration
+      .sink { [weak self] _ in
+        guard let self, self.programmaticConfigurationDepth == 0 else { return }
+        self.userEditCount += 1
+      }
+      .store(in: &cancellables)
     loadLocalConfig()
     pluginFilterControls = PluginFilterControlParser.parse(configuration.selectedSource.descriptor?.filter_ui ?? [])
     applySources()
@@ -1130,12 +1151,16 @@ class ExploreViewModel: ObservableObject {
   func selectSource(_ source: DiscoverSource) {
     let previous = selectedSource
     guard source != previous else { return }
-    manualSourceSelectionCount += 1
     selectedSource = source
     onSourceChanged(from: previous)
   }
 
   func onSourceChanged(from previousSource: DiscoverSource? = nil) {
+    applyingProgrammatically { applySourceDefaults(from: previousSource) }
+  }
+
+  /// 切换/解析来源后的默认筛选重建；属于程序化写入，不计入用户编辑。
+  private func applySourceDefaults(from previousSource: DiscoverSource? = nil) {
     let preservesPluginValues =
       previousSource?.id == selectedSource.id
       && previousSource?.descriptor?.filter_params == selectedSource.descriptor?.filter_params
@@ -1176,9 +1201,11 @@ class ExploreViewModel: ObservableObject {
   }
 
   func restoreConfiguration(_ saved: ExploreConfiguration) {
-    configuration = saved
-    pluginFilterControls = PluginFilterControlParser.parse(saved.selectedSource.descriptor?.filter_ui ?? [])
-    applySources()
+    applyingProgrammatically {
+      configuration = saved
+      pluginFilterControls = PluginFilterControlParser.parse(saved.selectedSource.descriptor?.filter_ui ?? [])
+      applySources()
+    }
   }
 
   // MARK: - 本地显隐/顺序/默认配置
@@ -1260,9 +1287,29 @@ class ExploreViewModel: ObservableObject {
     applySources()
   }
 
-  /// 默认配置草稿的当前插件合同还没刷新回来：旧字段可能过期，不能接受编辑或保存。
+  /// 打开默认配置编辑页时调用：本次进入重新确认目录，不沿用上一次成功的结果。
+  func prepareDefaultDraftForEditing() {
+    // 上一次编辑会话可能还有在途目录请求：递增代数让它作废，新会话重新验证。
+    sourceRefreshGeneration += 1
+    sourceCatalogState = .idle
+  }
+
+  /// 当前插件合同尚未确认：本次没拿到目录，或目录里已经没有这个插件。
+  /// 这期间旧字段可能过期，编辑页不能接受筛选修改或保存。
   var isPluginContractPending: Bool {
-    isRefreshingSources && selectedSource.descriptor != nil
+    guard selectedSource.descriptor != nil else { return false }
+    return sourceCatalogState != .loaded || !isSelectedPluginInCatalog
+  }
+
+  /// 本次目录刷新失败：插件合同仍不可用，需要给用户重试入口。
+  var canRetryPluginContract: Bool {
+    selectedSource.descriptor != nil && sourceCatalogState == .failed
+  }
+
+  /// 当前选中的插件是否仍出现在最近一次成功目录里。
+  private var isSelectedPluginInCatalog: Bool {
+    guard case .custom(let descriptor) = selectedSource else { return true }
+    return extraSourceSnapshot.contains { $0.mediaid_prefix == descriptor.mediaid_prefix }
   }
 
   /// 保存新默认后，下次进入探索页应用一次；普通 Tab 切换不打断会话内筛选。
@@ -1275,7 +1322,10 @@ class ExploreViewModel: ObservableObject {
     // 来源被隐藏或已从目录移除时不能应用；保留 pending，避免默认被静默丢弃。
     guard availableSources.contains(where: { $0.id == pending.selectedSource.id }) else { return }
     restoreConfiguration(pending)
-    Self.clearPendingDefault()
+    // 只有默认真的落在当前来源上才算应用；被回退/覆盖时保留标记，等可见后重试。
+    if selectedSource.id == pending.selectedSource.id {
+      Self.clearPendingDefault()
+    }
   }
 
   func setPluginFilter(_ field: String, value: JSONValue) {
@@ -1314,63 +1364,44 @@ class ExploreViewModel: ObservableObject {
 
   func refreshSources() async {
     loadLocalConfig()
-    // 内置默认不依赖插件目录：先应用一次，慢目录就不会把已保存的来源/类型/筛选拖到回包之后，
-    // 用户等待期间做出的手动选择也不会被迟到的默认覆盖。
-    let manualSelectionAtStart = manualSourceSelectionCount
+    // 先按最新显隐/权限重建可用来源：内置默认能否应用必须用这份新列表判断，
+    // 不能沿用上一次 applySources 留下的旧列表。
+    applySources()
+    // 内置默认不依赖插件目录：先应用一次，慢目录就不会把已保存的来源/类型/筛选拖到回包之后。
     consumePendingDefaultIfNeeded(catalogLoaded: false)
+    // 只记录本次激活里用户真实改过几次：目录同步（改名/合同刷新）不算，来回切换来源算。
+    let userEditCountAtStart = userEditCount
 
-    guard apiService.canAccess(.discovery) else {
-      applySources()
-      return
-    }
-    isRefreshingSources = true
-    defer { isRefreshingSources = false }
-
-    let fetched = await fetchSourceCatalog()
-    // 页面已离开（.task 取消）时目录取数仍可被其他入口复用，但不得应用结果或消费默认。
-    guard !Task.isCancelled else { return }
-
-    if let sources = fetched {
+    guard apiService.canAccess(.discovery) else { return }
+    sourceRefreshGeneration += 1
+    let generation = sourceRefreshGeneration
+    sourceCatalogState = .loading
+    do {
+      let sources = try await apiService.fetchDiscoverSources()
+      // 页面已离开（.task 取消）或已有更新的刷新/编辑会话接管时，旧回包不得应用。
+      guard generation == sourceRefreshGeneration, !Task.isCancelled else { return }
       extraSourceSnapshot = Self.updatedExtraSourceSnapshot(
         previous: extraSourceSnapshot,
         response: sources
       )
       hasCompletedFirstSourceLoad = true
       applySources()
-      // 等待目录期间用户手动换了来源：不拿插件默认覆盖当前选择，pending 留给下次进入。
-      if manualSourceSelectionCount == manualSelectionAtStart {
+      sourceCatalogState = .loaded
+      // 用户等待期间改过配置就不覆盖本次浏览；插件默认留给下次进入。
+      if userEditCount == userEditCountAtStart {
         consumePendingDefaultIfNeeded(catalogLoaded: true)
       }
-    } else {
+    } catch {
+      guard generation == sourceRefreshGeneration, !Task.isCancelled else { return }
+      Logger.error("动态发现来源加载失败: \(error)")
       extraSourceSnapshot = Self.updatedExtraSourceSnapshot(
         previous: extraSourceSnapshot,
         response: nil
       )
       applySources()
+      sourceCatalogState = .failed
     }
     hasHandledFirstActivation = true
-  }
-
-  /// 目录取数在 VM 内合并：多个入口同时进入时只发一次请求。
-  /// 返回 nil 表示请求失败（错误已在内部记录）。
-  private func fetchSourceCatalog() async -> [DiscoverSourceDescriptor]? {
-    if let inFlight = sourceFetchTask {
-      return await inFlight.task.value
-    }
-    let service = apiService
-    let task = Task { () -> [DiscoverSourceDescriptor]? in
-      do {
-        return try await service.fetchDiscoverSources()
-      } catch {
-        Logger.error("动态发现来源加载失败: \(error)")
-        return nil
-      }
-    }
-    let id = UUID()
-    sourceFetchTask = (id: id, task: task)
-    let result = await task.value
-    if sourceFetchTask?.id == id { sourceFetchTask = nil }
-    return result
   }
 
   nonisolated static func updatedExtraSourceSnapshot(
@@ -1385,6 +1416,11 @@ class ExploreViewModel: ObservableObject {
   }
 
   private func applySources() {
+    applyingProgrammatically { applySourcesResolvingDescriptors() }
+  }
+
+  /// 重建可用来源并解析最新描述；属于程序化写入，不计入用户编辑。
+  private func applySourcesResolvingDescriptors() {
     guard apiService.canAccess(.discovery) else {
       availableSources = []
       if loadsResults { teardownPaginator() }
