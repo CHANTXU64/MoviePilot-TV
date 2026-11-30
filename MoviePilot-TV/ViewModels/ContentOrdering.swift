@@ -32,4 +32,13 @@ nonisolated enum ContentOrdering {
     }
     return result
   }
+
+  /// 拿起移动：把 `from` 位置的 id 移到 `to`，其余保持相对顺序；越界时原样返回。
+  static func moving(_ ids: [String], from: Int, to: Int) -> [String] {
+    guard ids.indices.contains(from), ids.indices.contains(to) else { return ids }
+    var result = ids
+    let id = result.remove(at: from)
+    result.insert(id, at: to)
+    return result
+  }
 }

@@ -212,7 +212,7 @@ final class ExploreSourceVisibilityTests: XCTestCase {
     await topShelf.refreshSources()
     XCTAssertEqual(topShelf.availableSources.map(\.id), DiscoverSource.allCases.map(\.id) + ["custom:plug"])
 
-    // 内容与顺序：全部来源（含隐藏）按用户排序。
+    // 数据源与顺序：全部来源（含隐藏）按用户排序。
     let content = ExploreViewModel(apiService: service, loadsResults: false, sourcePolicy: .contentSettings)
     await content.refreshSources()
     XCTAssertEqual(content.availableSources.prefix(2).map(\.id), ["anilist", "themoviedb"])

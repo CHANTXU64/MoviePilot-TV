@@ -512,7 +512,7 @@ enum ExploreContent {
 nonisolated enum ExploreSourcePolicy: Sendable {
   /// 探索页：权限 + 用户显隐 + 用户排序。
   case browse
-  /// 设置-内容与顺序：全部来源 + 用户排序（含已隐藏，供列表展示）。
+  /// 设置-数据源与顺序：全部来源 + 用户排序（含已隐藏，供列表展示）。
   case contentSettings
   /// 主屏配置：全部来源、默认顺序，不应用探索页显隐与排序。
   case topShelf
@@ -548,8 +548,10 @@ class ExploreViewModel: ObservableObject {
   @Published private(set) var sourceOrder: [String] = []
   /// 来源目录最近一次刷新状态：探索页据此显示加载中或可重试的失败页。
   @Published private(set) var sourceCatalogState: SourceCatalogState = .idle
-  /// 来源编辑会话编号：内容与顺序页、探索页重试换编号后由 `.task(id:)` 重新请求目录。
+  /// 来源编辑会话编号：数据源与顺序页、探索页重试换编号后由 `.task(id:)` 重新请求目录。
   @Published private(set) var editingSessionID = 0
+  /// 已保存默认对应的请求路径：路径相同说明内容相同，探索页据此显示「已是默认」。
+  @Published private(set) var storedDefaultAPIPath = ExploreConfiguration().apiPath
 
   // TheMovieDb 筛选参数
   var tmdbSortBy: String {
@@ -1252,8 +1254,14 @@ class ExploreViewModel: ObservableObject {
   func saveCurrentConfigurationAsDefault(defaults: UserDefaults = .standard) {
     guard canSaveCurrentConfigurationAsDefault else { return }
     Self.saveDefaultConfiguration(configuration, markPending: false, defaults: defaults)
+    storedDefaultAPIPath = configuration.apiPath
     // 用户已经明确保存了当前配置，目录恢复后不再还原旧插件默认。
     pluginConfigurationAwaitingCatalog = nil
+  }
+
+  /// 正在看的内容就是已保存的默认（没保存过时按初始默认比较）。
+  var isCurrentConfigurationDefault: Bool {
+    configuration.apiPath == storedDefaultAPIPath
   }
 
   /// 恢复初始默认（内置 TheMovieDb / 电影）：标记待应用，下次进入探索页时生效。
@@ -1324,6 +1332,21 @@ class ExploreViewModel: ObservableObject {
   private func loadLocalConfig() {
     sourceVisibility = Self.storedVisibility()
     sourceOrder = Self.storedOrder()
+    // 设置里「恢复初始默认」会改掉已保存的默认，回到探索页时重新读取。
+    let defaultPath = (Self.storedDefaultConfiguration() ?? ExploreConfiguration()).apiPath
+    if storedDefaultAPIPath != defaultPath {
+      storedDefaultAPIPath = defaultPath
+    }
+  }
+
+  /// 当前显示的来源是否已是默认顺序（没有保存过顺序，或保存的顺序与默认一致）。
+  var isDefaultSourceOrder: Bool {
+    let shown = availableSources.map(\.id)
+    let shownIDs = Set(shown)
+    let natural = (DiscoverSource.allCases + extraSourceSnapshot.map(DiscoverSource.custom))
+      .map(\.id)
+      .filter { shownIDs.contains($0) }
+    return shown == natural
   }
 
   func reloadLocalConfig() {

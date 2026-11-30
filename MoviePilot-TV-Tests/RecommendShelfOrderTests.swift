@@ -32,6 +32,25 @@ final class RecommendShelfOrderTests: XCTestCase {
     XCTAssertEqual(reopened.filteredShelves.prefix(2).map(\.id), reordered)
   }
 
+  /// 「恢复默认顺序」只在顺序被改过时可按：移动后不是默认，移回原位或恢复后又是默认。
+  func testDefaultShelfOrderStateFollowsMoves() async throws {
+    let viewModel = RecommendViewModel(selectShelf: false, apiService: makeService())
+    await viewModel.refreshSources(selectShelf: false)
+    XCTAssertTrue(viewModel.isDefaultShelfOrder)
+    let natural = viewModel.orderedShelves.map(\.id)
+
+    viewModel.saveShelfOrder(ContentOrdering.moving(natural, from: 0, to: 2))
+    XCTAssertFalse(viewModel.isDefaultShelfOrder)
+
+    viewModel.saveShelfOrder(natural)
+    XCTAssertTrue(viewModel.isDefaultShelfOrder, "移回原位后与默认一致")
+
+    viewModel.saveShelfOrder(ContentOrdering.moving(natural, from: 3, to: 0))
+    viewModel.resetShelfOrder()
+    XCTAssertTrue(viewModel.isDefaultShelfOrder)
+    XCTAssertEqual(viewModel.orderedShelves.map(\.id), natural)
+  }
+
   func testPluginUninstallDuringReorderKeepsGhostSlotAndNewSourcesAppend() async throws {
     RecommendOrderURLProtocol.setSources("""
       [

@@ -69,4 +69,15 @@ final class ContentOrderingTests: XCTestCase {
       ContentOrdering.orderedVisibleIDs(stored: saved, current: ["A", "B", "C", "D"]),
       ["D", "B", "A", "C"])
   }
+
+  /// 拿起移动：向下、向上、跨多行（快速滑动一次跨过几行）都只移动拿起的那一项。
+  func testMovingPicksUpOneIDAndKeepsOthersInOrder() {
+    let ids = ["A", "B", "C", "D"]
+    XCTAssertEqual(ContentOrdering.moving(ids, from: 1, to: 2), ["A", "C", "B", "D"])
+    XCTAssertEqual(ContentOrdering.moving(ids, from: 2, to: 1), ["A", "C", "B", "D"])
+    XCTAssertEqual(ContentOrdering.moving(ids, from: 3, to: 0), ["D", "A", "B", "C"])
+    XCTAssertEqual(ContentOrdering.moving(ids, from: 0, to: 3), ["B", "C", "D", "A"])
+    XCTAssertEqual(ContentOrdering.moving(ids, from: 2, to: 2), ids)
+    XCTAssertEqual(ContentOrdering.moving(ids, from: 4, to: 0), ids, "越界原样返回")
+  }
 }

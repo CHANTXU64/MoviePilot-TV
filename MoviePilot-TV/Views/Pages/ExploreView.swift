@@ -12,13 +12,15 @@ struct ExploreView: View {
   @ObservedObject var navigationCoordinator: ImageNavigationCoordinator
   var allowsRequests = true
   var onReturnToRoot: (UUID) -> Void = { _ in }
+  /// 空页面「打开设置」：跳到设置里的「数据源与顺序」。
+  var onOpenSettings: () -> Void = {}
   @Environment(\.scenePhase) private var scenePhase
 
   var body: some View {
     NavigationStack(path: $navigationCoordinator.path) {
       Group {
         if allowsRequests {
-          ExploreRootContent(isSelected: isSelected)
+          ExploreRootContent(isSelected: isSelected, onOpenSettings: onOpenSettings)
         } else {
           AppBackground()
         }
@@ -48,12 +50,14 @@ struct ExploreView: View {
 
 private struct ExploreRootContent: View {
   let isSelected: Bool
+  let onOpenSettings: () -> Void
   @StateObject private var viewModel: ExploreViewModel
   @State private var subscriptionHandler = SubscriptionHandler()
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
 
-  init(isSelected: Bool) {
+  init(isSelected: Bool, onOpenSettings: @escaping () -> Void) {
     self.isSelected = isSelected
+    self.onOpenSettings = onOpenSettings
     _viewModel = StateObject(wrappedValue: ExploreViewModel.makeBrowseViewModel())
   }
 
@@ -92,7 +96,9 @@ private struct ExploreRootContent: View {
             EmptyDataView(
               title: "没有已启用的探索数据源",
               systemImage: AppSymbol.tabExplore,
-              description: "前往 设置 → 探索页 → 内容与顺序 开启")
+              description: "在 设置 → 探索页 → 数据源与顺序 里开启",
+              actionTitle: "打开设置",
+              action: onOpenSettings)
           }
         } else if viewModel.sourceCatalogState == .failed {
           // 来源列表里有未确认的插件默认、又没有可回退来源时，不能让页面一直转圈。
@@ -150,12 +156,17 @@ private struct ExploreRootContent: View {
           viewModel.onTypeChanged()
         }
 
-      // 目录失败但结果还保留时，给一个原地重试入口。
+      // 目录失败但结果还保留时，给一个原地重试入口：说明写在旁边，按钮只写动作。
       if viewModel.sourceCatalogState == .failed {
-        Button {
-          viewModel.restartEditingSession()
-        } label: {
-          Text("来源目录加载失败，按下重试")
+        HStack(spacing: 24) {
+          Text("来源列表没有加载出来")
+            .foregroundStyle(.secondary)
+          Button {
+            viewModel.restartEditingSession()
+          } label: {
+            Label("重试", systemImage: AppSymbol.retry)
+          }
+          .buttonBorderShape(.capsule)
         }
       }
     }
@@ -269,15 +280,22 @@ struct FilterPickersView: View {
               .foregroundColor(.primary)
           }
 
+          // 保存后按钮变成「已是默认」但仍可聚焦，焦点不会因为按钮禁用而跳走。
           Button {
             viewModel.saveCurrentConfigurationAsDefault()
           } label: {
-            Text("设为默认")
+            if viewModel.isCurrentConfigurationDefault {
+              Label("已是默认", systemImage: AppSymbol.isDefault)
+            } else {
+              Label("设为默认", systemImage: AppSymbol.setDefault)
+            }
           }
           .disabled(!viewModel.canSaveCurrentConfigurationAsDefault)
           .focused($isSaveDefaultFocused)
         }
         .lineLimit(1)
+        // 和推荐页货架行头的胶囊按钮一致。
+        .buttonBorderShape(.capsule)
       }
       .scrollClipDisabled()
 
@@ -302,216 +320,105 @@ struct FilterPickersView: View {
     .zIndex(1)
   }
 
+  // MARK: - 下拉菜单
+
+  /// 筛选下拉：按钮显示「名称：当前值」并带上下箭头，和其他下拉菜单同一个标记。
+  private func filterMenu<Value: Hashable>(
+    _ title: String, selection: Binding<Value>, options: [PickerOption<Value>], index: Int
+  ) -> some View {
+    ShelfMenuPicker(title: title, selection: selection, options: options) { "\(title)：\($0)" }
+      .focused($focusedPickerIndex, equals: index)
+  }
+
+  /// 字典转菜单选项；传 `all` 时在最前面加一项「全部/不限」。
+  private func options<Value: Hashable>(
+    _ dict: [(key: Value, value: String)], all: (title: String, value: Value)? = nil
+  ) -> [PickerOption<Value>] {
+    (all.map { [PickerOption(title: $0.title, value: $0.value)] } ?? [])
+      + dict.map { PickerOption(title: $0.value, value: $0.key) }
+  }
+
+  private var typeOptions: [PickerOption<DiscoverMediaType>] {
+    DiscoverMediaType.allCases.map { PickerOption(title: $0.rawValue, value: $0) }
+  }
+
+  private var ratingOptions: [PickerOption<Int>] {
+    [PickerOption(title: "不限", value: 0)]
+      + (5...10).map { PickerOption(title: "\($0)分以上", value: $0) }
+  }
+
   // MARK: - TheMovieDb 筛选器
   @ViewBuilder
   private var tmdbFilters: some View {
-    // 类型
-    Picker("类型", selection: $viewModel.selectedType) {
-      ForEach(DiscoverMediaType.allCases) { type in
-        Text("类型：" + type.rawValue).tag(type)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 0)
-
-    // 排序
-    Picker("排序", selection: $viewModel.tmdbSortBy) {
-      // Text("排序：全部").tag("popularity.desc")
-      ForEach(viewModel.currentSortDict, id: \.key) { item in
-        Text("排序：" + item.value).tag(item.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 1)
-
-    // 风格
-    Picker("风格", selection: $viewModel.tmdbGenre) {
-      Text("风格：全部").tag("")
-      ForEach(viewModel.currentGenreDict, id: \.key) { item in
-        Text("风格：" + item.value).tag(item.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 2)
-
-    // 语言
-    Picker("语言", selection: $viewModel.tmdbLanguage) {
-      Text("语言：全部").tag("")
-      ForEach(ExploreViewModel.tmdbLanguageDict, id: \.key) { item in
-        Text("语言：" + item.value).tag(item.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 3)
-
-    // 评分
-    Picker("评分", selection: $viewModel.tmdbVoteAverage) {
-      Text("评分：不限").tag(0)
-      ForEach(5...10, id: \.self) { rating in
-        Text("评分：\(rating)分以上").tag(rating)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 4)
-
-    Picker("评分人数", selection: $viewModel.tmdbVoteCount) {
-      ForEach([10, 100, 500, 1_000, 5_000, 10_000], id: \.self) { count in
-        Text("评分人数：\(count)人以上").tag(count)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 5)
+    filterMenu("类型", selection: $viewModel.selectedType, options: typeOptions, index: 0)
+    filterMenu(
+      "排序", selection: $viewModel.tmdbSortBy, options: options(viewModel.currentSortDict), index: 1)
+    filterMenu(
+      "风格", selection: $viewModel.tmdbGenre,
+      options: options(viewModel.currentGenreDict, all: ("全部", "")), index: 2)
+    filterMenu(
+      "语言", selection: $viewModel.tmdbLanguage,
+      options: options(ExploreViewModel.tmdbLanguageDict, all: ("全部", "")), index: 3)
+    filterMenu("评分", selection: $viewModel.tmdbVoteAverage, options: ratingOptions, index: 4)
+    filterMenu(
+      "评分人数", selection: $viewModel.tmdbVoteCount,
+      options: [10, 100, 500, 1_000, 5_000, 10_000].map { PickerOption(title: "\($0)人以上", value: $0) },
+      index: 5)
   }
 
   // MARK: - 豆瓣筛选器
   @ViewBuilder
   private var doubanFilters: some View {
-    // 类型
-    Picker("类型", selection: $viewModel.selectedType) {
-      ForEach(DiscoverMediaType.allCases) { type in
-        Text("类型：" + type.rawValue).tag(type)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 0)
-
-    // 排序
-    Picker("排序", selection: $viewModel.doubanSort) {
-      ForEach(ExploreViewModel.doubanSortDict, id: \.key) { item in
-        Text("排序：" + item.value).tag(item.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 1)
-
-    // 风格
-    Picker("风格", selection: $viewModel.doubanCategory) {
-      Text("风格：全部").tag("")
-      ForEach(ExploreViewModel.doubanCategoryDict, id: \.key) { item in
-        Text("风格：" + item.value).tag(item.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 2)
-
-    // 地区
-    Picker("地区", selection: $viewModel.doubanZone) {
-      Text("地区：全部").tag("")
-      ForEach(ExploreViewModel.doubanZoneDict, id: \.key) { item in
-        Text("地区：" + item.value).tag(item.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 3)
-
-    // 年代
-    Picker("年代", selection: $viewModel.doubanYear) {
-      Text("年代：全部").tag("")
-      ForEach(ExploreViewModel.doubanYearDict, id: \.key) { item in
-        Text("年代：" + item.value).tag(item.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 4)
+    filterMenu("类型", selection: $viewModel.selectedType, options: typeOptions, index: 0)
+    filterMenu(
+      "排序", selection: $viewModel.doubanSort, options: options(ExploreViewModel.doubanSortDict), index: 1)
+    filterMenu(
+      "风格", selection: $viewModel.doubanCategory,
+      options: options(ExploreViewModel.doubanCategoryDict, all: ("全部", "")), index: 2)
+    filterMenu(
+      "地区", selection: $viewModel.doubanZone,
+      options: options(ExploreViewModel.doubanZoneDict, all: ("全部", "")), index: 3)
+    filterMenu(
+      "年代", selection: $viewModel.doubanYear,
+      options: options(ExploreViewModel.doubanYearDict, all: ("全部", "")), index: 4)
   }
 
   // MARK: - Bangumi 筛选器
   @ViewBuilder
   private var bangumiFilters: some View {
-    // 类别
-    Picker("类别", selection: $viewModel.bangumiCat) {
-      Text("类别：全部").tag("")
-      ForEach(ExploreViewModel.bangumiCatDict, id: \.key) { item in
-        Text("类别：" + item.value).tag(item.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 0)
-
-    // 排序
-    Picker("排序", selection: $viewModel.bangumiSort) {
-      ForEach(ExploreViewModel.bangumiSortDict, id: \.key) { item in
-        Text("排序：" + item.value).tag(item.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 1)
-
-    // 年份
-    Picker("年份", selection: $viewModel.bangumiYear) {
-      Text("年份：全部").tag("")
-      ForEach(ExploreViewModel.bangumiYearDict, id: \.key) { item in
-        Text("年份：" + item.value).tag(item.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 2)
+    filterMenu(
+      "类别", selection: $viewModel.bangumiCat,
+      options: options(ExploreViewModel.bangumiCatDict, all: ("全部", "")), index: 0)
+    filterMenu(
+      "排序", selection: $viewModel.bangumiSort, options: options(ExploreViewModel.bangumiSortDict), index: 1)
+    filterMenu(
+      "年份", selection: $viewModel.bangumiYear,
+      options: options(ExploreViewModel.bangumiYearDict, all: ("全部", "")), index: 2)
   }
 
   // MARK: - AniList 筛选器
   @ViewBuilder
   private var anilistFilters: some View {
-    Picker("排序", selection: $viewModel.anilistSort) {
-      ForEach(ExploreViewModel.anilistSortDict, id: \.key) {
-        Text("排序：" + $0.value).tag($0.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 0)
-
-    Picker("形式", selection: $viewModel.anilistFormat) {
-      Text("形式：全部").tag("")
-      ForEach(ExploreViewModel.anilistFormatDict, id: \.key) {
-        Text("形式：" + $0.value).tag($0.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 1)
-
-    Picker("风格", selection: $viewModel.anilistGenre) {
-      Text("风格：全部").tag("")
-      ForEach(ExploreViewModel.anilistGenreDict, id: \.key) {
-        Text("风格：" + $0.value).tag($0.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 2)
-
-    Picker("季度", selection: $viewModel.anilistSeason) {
-      Text("季度：全部").tag("")
-      ForEach(ExploreViewModel.anilistSeasonDict, id: \.key) {
-        Text("季度：" + $0.value).tag($0.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 3)
-
-    Picker("年份", selection: $viewModel.anilistYear) {
-      Text("年份：全部").tag(0)
-      ForEach(ExploreViewModel.anilistYearDict, id: \.key) {
-        Text("年份：" + $0.value).tag($0.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 4)
-
-    Picker("状态", selection: $viewModel.anilistStatus) {
-      Text("状态：全部").tag("")
-      ForEach(ExploreViewModel.anilistStatusDict, id: \.key) {
-        Text("状态：" + $0.value).tag($0.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 5)
-
-    Picker("地区", selection: $viewModel.anilistCountry) {
-      Text("地区：全部").tag("")
-      ForEach(ExploreViewModel.anilistCountryDict, id: \.key) {
-        Text("地区：" + $0.value).tag($0.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 6)
+    filterMenu(
+      "排序", selection: $viewModel.anilistSort, options: options(ExploreViewModel.anilistSortDict), index: 0)
+    filterMenu(
+      "形式", selection: $viewModel.anilistFormat,
+      options: options(ExploreViewModel.anilistFormatDict, all: ("全部", "")), index: 1)
+    filterMenu(
+      "风格", selection: $viewModel.anilistGenre,
+      options: options(ExploreViewModel.anilistGenreDict, all: ("全部", "")), index: 2)
+    filterMenu(
+      "季度", selection: $viewModel.anilistSeason,
+      options: options(ExploreViewModel.anilistSeasonDict, all: ("全部", "")), index: 3)
+    filterMenu(
+      "年份", selection: $viewModel.anilistYear,
+      options: options(ExploreViewModel.anilistYearDict, all: ("全部", 0)), index: 4)
+    filterMenu(
+      "状态", selection: $viewModel.anilistStatus,
+      options: options(ExploreViewModel.anilistStatusDict, all: ("全部", "")), index: 5)
+    filterMenu(
+      "地区", selection: $viewModel.anilistCountry,
+      options: options(ExploreViewModel.anilistCountryDict, all: ("全部", "")), index: 6)
   }
 
   // MARK: - 插件筛选器
@@ -522,20 +429,9 @@ struct FilterPickersView: View {
       if control.isVisible(in: viewModel.pluginFilterValues) {
         switch control.kind {
         case .choice:
-          Picker(
-            control.label,
-            selection: pluginBinding(for: control)
-          ) {
-            let selection = control.selectionValue(from: pluginBindingValue(control.field))
-            if !control.options.contains(where: { $0.value == selection }) {
-              Text("\(control.label)：默认").tag(selection)
-            }
-            ForEach(control.options) { option in
-              Text("\(control.label)：\(option.title)").tag(option.value)
-            }
-          }
-          .pickerStyle(.menu)
-          .focused($focusedPickerIndex, equals: index)
+          filterMenu(
+            control.label, selection: pluginBinding(for: control),
+            options: pluginChoiceOptions(for: control), index: index)
         case .multiChoice:
           multiSelectButton(for: control, index: index)
         case .text:
@@ -555,6 +451,14 @@ struct FilterPickersView: View {
     }
   }
 
+  /// 插件单选选项；当前值不在选项里时补一项「默认」，按钮仍能显示当前状态。
+  private func pluginChoiceOptions(for control: PluginFilterControl) -> [PickerOption<JSONValue>] {
+    let options = control.options.map { PickerOption(title: $0.title, value: $0.value) }
+    let selection = control.selectionValue(from: pluginBindingValue(control.field))
+    guard !control.options.contains(where: { $0.value == selection }) else { return options }
+    return [PickerOption(title: "默认", value: selection)] + options
+  }
+
   /// 插件多选筛选：系统菜单，菜单关闭时才提交一次，避免每勾一项都重新请求。
   @ViewBuilder
   private func multiSelectButton(for control: PluginFilterControl, index: Int) -> some View {
@@ -572,7 +476,7 @@ struct FilterPickersView: View {
         viewModel.setPluginFilter(control.field, value: .array(selected))
       }
     ) {
-      Text(multiSelectSummary(for: control))
+      MenuButtonLabel(text: multiSelectSummary(for: control))
     }
     .focused($focusedPickerIndex, equals: index)
   }
@@ -634,75 +538,23 @@ struct FilterPickersView: View {
   // MARK: - Popular 筛选器
   @ViewBuilder
   private var popularFilters: some View {
-    // 类型
-    Picker("类型", selection: $viewModel.selectedType) {
-      ForEach(DiscoverMediaType.allCases) { type in
-        Text("类型：" + type.rawValue).tag(type)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 0)
-
-    // 排序
-    Picker("排序", selection: $viewModel.popularSortBy) {
-      ForEach(viewModel.currentSortDict, id: \.key) { item in
-        Text("排序：" + item.value).tag(item.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 1)
-
-    // 风格
-    Picker("风格", selection: $viewModel.popularGenre) {
-      Text("风格：全部").tag("")
-      ForEach(viewModel.currentGenreDict, id: \.key) { item in
-        Text("风格：" + item.value).tag(item.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 2)
-
-    // 评分
-    Picker("评分", selection: $viewModel.popularMinRating) {
-      Text("评分：不限").tag(0)
-      ForEach(5...10, id: \.self) { rating in
-        Text("评分：\(rating)分以上").tag(rating)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 3)
+    filterMenu("类型", selection: $viewModel.selectedType, options: typeOptions, index: 0)
+    filterMenu(
+      "排序", selection: $viewModel.popularSortBy, options: options(viewModel.currentSortDict), index: 1)
+    filterMenu(
+      "风格", selection: $viewModel.popularGenre,
+      options: options(viewModel.currentGenreDict, all: ("全部", "")), index: 2)
+    filterMenu("评分", selection: $viewModel.popularMinRating, options: ratingOptions, index: 3)
   }
 
   // MARK: - Share 筛选器
   @ViewBuilder
   private var shareFilters: some View {
-    // 排序
-    Picker("排序", selection: $viewModel.shareSortBy) {
-      ForEach(viewModel.currentSortDict, id: \.key) { item in
-        Text("排序：" + item.value).tag(item.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 0)
-
-    // 风格
-    Picker("风格", selection: $viewModel.shareGenre) {
-      Text("风格：全部").tag("")
-      ForEach(viewModel.currentGenreDict, id: \.key) { item in
-        Text("风格：" + item.value).tag(item.key)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 1)
-
-    // 评分
-    Picker("评分", selection: $viewModel.shareMinRating) {
-      Text("评分：不限").tag(0)
-      ForEach(5...10, id: \.self) { rating in
-        Text("评分：\(rating)分以上").tag(rating)
-      }
-    }
-    .pickerStyle(.menu)
-    .focused($focusedPickerIndex, equals: 2)
+    filterMenu(
+      "排序", selection: $viewModel.shareSortBy, options: options(viewModel.currentSortDict), index: 0)
+    filterMenu(
+      "风格", selection: $viewModel.shareGenre,
+      options: options(viewModel.currentGenreDict, all: ("全部", "")), index: 1)
+    filterMenu("评分", selection: $viewModel.shareMinRating, options: ratingOptions, index: 2)
   }
 }

@@ -462,7 +462,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     XCTAssertFalse(UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey))
   }
 
-  /// 接线守卫：「内容与顺序」页也要按会话编号刷新，退场动画期间重开能重新拉来源。
+  /// 接线守卫：「数据源与顺序」页也要按会话编号刷新，退场动画期间重开能重新拉来源。
   func testContentOrderingPageRefreshesPerSessionInSource() throws {
     let url = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent().deletingLastPathComponent()
@@ -565,6 +565,49 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     XCTAssertEqual(coldStart.tmdbSortBy, "vote_average.desc")
   }
 
+  /// 「设为默认」按钮的状态：没保存过时初始条件就是默认；改了筛选不是默认；保存后变成默认；
+  /// 设置里「恢复初始默认」后回到探索页重新读取。
+  func testCurrentConfigurationDefaultStateFollowsSaveAndReset() async throws {
+    ExploreVisibilityURLProtocol.setSources("[]")
+    let browse = ExploreViewModel.makeBrowseViewModel(apiService: makeService())
+    await browse.refreshSources()
+    XCTAssertTrue(browse.isCurrentConfigurationDefault, "没保存过时按初始默认比较")
+
+    browse.selectedType = .tvs
+    XCTAssertFalse(browse.isCurrentConfigurationDefault)
+
+    browse.saveCurrentConfigurationAsDefault()
+    XCTAssertTrue(browse.isCurrentConfigurationDefault)
+
+    browse.tmdbSortBy = "vote_average.desc"
+    XCTAssertFalse(browse.isCurrentConfigurationDefault)
+
+    ExploreViewModel.resetDefaultConfiguration()
+    browse.reloadLocalConfig()
+    browse.restoreConfiguration(ExploreConfiguration())
+    XCTAssertTrue(browse.isCurrentConfigurationDefault, "恢复初始默认后，初始条件重新算作默认")
+  }
+
+  /// 「恢复默认顺序」只在数据源顺序被改过时可按。
+  func testDefaultSourceOrderStateFollowsMoves() async throws {
+    ExploreVisibilityURLProtocol.setSources("""
+      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug","filter_params":{},"filter_ui":[]}]
+      """)
+    let content = ExploreViewModel(
+      apiService: makeService(), loadsResults: false, sourcePolicy: .contentSettings)
+    await content.refreshSources()
+    XCTAssertTrue(content.isDefaultSourceOrder)
+    let natural = content.availableSources.map(\.id)
+    XCTAssertEqual(natural.last, "custom:plug")
+
+    content.saveSourceOrder(ContentOrdering.moving(natural, from: natural.count - 1, to: 0))
+    XCTAssertFalse(content.isDefaultSourceOrder)
+    XCTAssertEqual(content.availableSources.first?.id, "custom:plug")
+
+    content.resetSourceOrder()
+    XCTAssertTrue(content.isDefaultSourceOrder)
+  }
+
   /// 「恢复初始默认」写回内置默认、重新启用被隐藏的默认来源，并在进入探索页时生效。
   func testResetDefaultConfigurationUnhidesInitialSourceAndAppliesOnEntry() async throws {
     var saved = ExploreConfiguration(source: .douban)
@@ -589,7 +632,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     XCTAssertFalse(UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey))
   }
 
-  /// 来源编辑会话编号仍供内容与顺序页、探索页重试使用。
+  /// 来源编辑会话编号仍供数据源与顺序页、探索页重试使用。
   func testRestartEditingSessionChangesID() async throws {
     let viewModel = ExploreViewModel(
       apiService: makeService(), loadsResults: false, sourcePolicy: .contentSettings)
@@ -613,7 +656,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
       return
     }
     let filterBar = String(explore[filterStart.upperBound..<filterEnd.lowerBound])
-    XCTAssertTrue(filterBar.contains("Text(\"设为默认\")"), "按钮应在横向筛选条里")
+    XCTAssertTrue(filterBar.contains("Label(\"设为默认\""), "按钮应在横向筛选条里")
     XCTAssertTrue(filterBar.contains("saveCurrentConfigurationAsDefault()"), "按钮应保存当前配置")
     XCTAssertTrue(
       filterBar.contains(".disabled(!viewModel.canSaveCurrentConfigurationAsDefault)"),
@@ -627,7 +670,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     }
     let header = String(explore[headerStart.upperBound..<headerEnd.lowerBound])
     XCTAssertTrue(
-      header.contains("来源目录加载失败，按下重试") && header.contains("restartEditingSession()"),
+      header.contains("Label(\"重试\"") && header.contains("restartEditingSession()"),
       "保留网格时也要有目录失败的重试入口")
 
     let system = try String(

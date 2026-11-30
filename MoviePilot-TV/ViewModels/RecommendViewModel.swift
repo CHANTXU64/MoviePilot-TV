@@ -102,6 +102,11 @@ class RecommendViewModel: ObservableObject {
       .compactMap { byID[$0] }
   }
 
+  /// 货架是否已是默认顺序（没有保存过顺序，或保存的顺序与默认一致）。
+  var isDefaultShelfOrder: Bool {
+    orderedShelves.map(\.id) == shelves.map(\.id)
+  }
+
   // 根据当前分类过滤的货架列表
   var filteredShelves: [RecommendShelf] {
     let enabledShelves = Self.enabledShelves(orderedShelves, enableConfig: enableConfig)
