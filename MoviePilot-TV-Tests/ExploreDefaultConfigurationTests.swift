@@ -20,7 +20,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
   nonisolated private static func clearDefaults() {
     for key in [
       ExploreViewModel.visibilityDefaultsKey, ExploreViewModel.orderDefaultsKey,
-      ExploreViewModel.defaultConfigurationKey, ExploreViewModel.defaultPendingKey,
+      ExploreViewModel.defaultConfigurationKey,
     ] {
       UserDefaults.standard.removeObject(forKey: key)
     }
@@ -133,80 +133,24 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     XCTAssertEqual(ExploreViewModel.storedDefaultConfiguration(), saved)
   }
 
-  func testPendingDefaultAppliesOnceOnTabEntry() async throws {
+  func testSavedDefaultAppliesOnCreationAndNotAgainOnRefresh() async throws {
     var saved = ExploreConfiguration(source: .douban)
     saved.doubanSort = "R"
     ExploreViewModel.saveDefaultConfiguration(saved)
 
-    let viewModel = ExploreViewModel(apiService: makeService())
-    // 首次刷新成功即消费默认（VM 内部）。
+    let viewModel = ExploreViewModel(
+      apiService: makeService(),
+      configuration: ExploreViewModel.storedDefaultConfiguration() ?? ExploreConfiguration()
+    )
     await viewModel.refreshSources()
     XCTAssertEqual(viewModel.selectedSource.id, "douban")
     XCTAssertEqual(viewModel.doubanSort, "R")
 
-    // 标志已消费：会话内修改后再次刷新不得重置。
+    // 默认只在创建时读取：会话内修改后再次刷新不得重置。
     viewModel.selectedType = .tvs
     await viewModel.refreshSources()
     XCTAssertEqual(viewModel.selectedSource.id, "douban")
     XCTAssertEqual(viewModel.selectedType, .tvs)
-    XCTAssertFalse(UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey))
-  }
-
-  func testNewPluginDefaultAppliesAfterRefreshOnTabEntry() async throws {
-    // 探索页已打开，旧快照无新插件。
-    ExploreVisibilityURLProtocol.setSources("[]")
-    let service = makeService()
-    let browse = ExploreViewModel(apiService: service)
-    await browse.refreshSources()
-    XCTAssertEqual(browse.selectedSource.id, "themoviedb")
-
-    // 后端安装新插件；用户在设置选它做默认并保存筛选。
-    ExploreVisibilityURLProtocol.setSources("""
-      [{"name":"新插件","mediaid_prefix":"newplug","api_path":"plugin/discover/newplug",
-        "filter_params":{"sort":"new"},"filter_ui":[]}]
-      """)
-    var saved = ExploreConfiguration(source: .custom(DiscoverSourceDescriptor(
-      name: "新插件", mediaid_prefix: "newplug", api_path: "plugin/discover/newplug",
-      filter_params: ["sort": .string("new")], filter_ui: [], depends: nil)))
-    saved.pluginFilterValues = ["sort": .string("hot")]
-    ExploreViewModel.saveDefaultConfiguration(saved)
-
-    // 回到探索页：刷新来源成功后由 VM 内部消费默认，新插件应生效。
-    await browse.refreshSources()
-    XCTAssertEqual(browse.selectedSource.id, "custom:newplug")
-    XCTAssertEqual(browse.pluginFilterValues["sort"], .string("hot"))
-  }
-
-  func testPendingDefaultRetainedOnSourceRefreshFailure() async throws {
-    ExploreVisibilityURLProtocol.setSources("[]")
-    let service = makeService()
-    let browse = ExploreViewModel(apiService: service)
-    await browse.refreshSources()
-
-    // 安装新插件并设默认。
-    let newPluginJSON = """
-      [{"name":"新插件","mediaid_prefix":"newplug","api_path":"plugin/discover/newplug",
-        "filter_params":{"sort":"new"},"filter_ui":[]}]
-      """
-    ExploreVisibilityURLProtocol.setSources(newPluginJSON)
-    var saved = ExploreConfiguration(source: .custom(DiscoverSourceDescriptor(
-      name: "新插件", mediaid_prefix: "newplug", api_path: "plugin/discover/newplug",
-      filter_params: ["sort": .string("new")], filter_ui: [], depends: nil)))
-    saved.pluginFilterValues = ["sort": .string("hot")]
-    ExploreViewModel.saveDefaultConfiguration(saved)
-
-    // 刷新失败：不得消费 pending，不得按旧快照回退丢失默认。
-    ExploreVisibilityURLProtocol.setSources("[]", statusCode: 503)
-    await browse.refreshSources()
-    XCTAssertTrue(UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey))
-    XCTAssertNotEqual(browse.selectedSource.id, "custom:newplug")
-
-    // 下次刷新成功：重新应用默认。
-    ExploreVisibilityURLProtocol.setSources(newPluginJSON)
-    await browse.refreshSources()
-    XCTAssertEqual(browse.selectedSource.id, "custom:newplug")
-    XCTAssertEqual(browse.pluginFilterValues["sort"], .string("hot"))
-    XCTAssertFalse(UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey))
   }
 
   func testTopShelfDraftKeepsLegacyMergeBehavior() async throws {
@@ -233,19 +177,6 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     saved.doubanSort = "R"
     saved.selectedType = .tvs
     viewModel.restoreConfiguration(saved)
-    XCTAssertEqual(viewModel.selectedSource.id, "douban")
-    XCTAssertEqual(viewModel.doubanSort, "R")
-    XCTAssertEqual(viewModel.selectedType, .tvs)
-  }
-
-  func testPendingDefaultPreservesTypeAndSort() async throws {
-    var saved = ExploreConfiguration(source: .douban)
-    saved.doubanSort = "R"
-    saved.selectedType = .tvs
-    ExploreViewModel.saveDefaultConfiguration(saved)
-    let viewModel = ExploreViewModel(apiService: makeService())
-    await viewModel.refreshSources()
-    viewModel.consumePendingDefaultIfNeeded()
     XCTAssertEqual(viewModel.selectedSource.id, "douban")
     XCTAssertEqual(viewModel.doubanSort, "R")
     XCTAssertEqual(viewModel.selectedType, .tvs)
@@ -288,114 +219,20 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
       "重试应换会话编号交给页面任务重新请求")
   }
 
-  /// 目录同步只改当前插件名称时，不应被当成用户编辑而吞掉刚保存的插件默认。
-  func testPluginCatalogRenameDoesNotMaskPendingDefault() async throws {
-    let descriptorA = DiscoverSourceDescriptor(
-      name: "插件A", mediaid_prefix: "a", api_path: "plugin/discover/a",
-      filter_params: [:], filter_ui: [], depends: nil)
-    let descriptorB = DiscoverSourceDescriptor(
-      name: "插件B", mediaid_prefix: "b", api_path: "plugin/discover/b",
-      filter_params: [:], filter_ui: [], depends: nil)
-    ExploreViewModel.saveDefaultConfiguration(ExploreConfiguration(source: .custom(descriptorB)))
-    ExploreVisibilityURLProtocol.setSources(
-      """
-      [
-        {"name":"插件A改名","mediaid_prefix":"a","api_path":"plugin/discover/a","filter_params":{},"filter_ui":[]},
-        {"name":"插件B","mediaid_prefix":"b","api_path":"plugin/discover/b","filter_params":{},"filter_ui":[]}
-      ]
-      """, delayMilliseconds: 300)
-
-    let browse = ExploreViewModel(
-      apiService: makeService(), configuration: ExploreConfiguration(source: .custom(descriptorA)))
-    await browse.refreshSources()
-    XCTAssertEqual(browse.selectedSource.id, "custom:b", "目录同步改名不得吞掉本次保存的默认")
-  }
-
-  /// 切走再切回也是用户选择，不能因为配置值相等就让迟到的插件默认覆盖。
-  func testSwitchingAwayAndBackStillCountsAsManualChoice() async throws {
-    ExploreViewModel.saveDefaultConfiguration(
-      ExploreConfiguration(source: .custom(makeDescriptor(path: "plugin/discover/plug"))))
-    ExploreVisibilityURLProtocol.setSources(
-      """
-      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
-        "filter_params":{"sort":"new"},"filter_ui":[]}]
-      """, delayMilliseconds: 400)
-    let browse = ExploreViewModel(apiService: makeService())
-    let refresh = Task { await browse.refreshSources() }
-    try await Task.sleep(for: .milliseconds(100))
-    browse.selectSource(.bangumi)
-    browse.selectSource(.themoviedb)
-    await refresh.value
-    XCTAssertEqual(browse.selectedSource.id, "themoviedb")
-    XCTAssertTrue(
-      UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey),
-      "用户切回原来源仍算本次选择，默认留到下次进入")
-  }
-
-  /// 来源行文案：选中行也要能看到来源状态，否则「插件已卸载」永远显示不出来。
-  /// 内置默认不依赖插件目录：目录请求失败时仍应在进入探索页时应用。
-  func testBuiltInPendingDefaultAppliesWhenSourceCatalogFails() async throws {
+  /// 内置默认在创建时应用；目录请求失败不得把已保存的默认改回初始值。
+  func testBuiltInSavedDefaultSurvivesSourceCatalogFailure() async throws {
     var saved = ExploreConfiguration(source: .douban)
     saved.selectedType = .tvs
     ExploreViewModel.saveDefaultConfiguration(saved)
 
     ExploreVisibilityURLProtocol.setSources("[]", statusCode: 503)
-    let browse = ExploreViewModel(apiService: makeService())
+    let browse = ExploreViewModel(
+      apiService: makeService(),
+      configuration: ExploreViewModel.storedDefaultConfiguration() ?? ExploreConfiguration()
+    )
     await browse.refreshSources()
     XCTAssertEqual(browse.selectedSource.id, "douban")
     XCTAssertEqual(browse.selectedType, .tvs)
-    XCTAssertFalse(UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey))
-  }
-
-  /// 来源被隐藏时不能应用默认，也不能把 pending 丢掉。
-  func testPendingDefaultRetainedWhileSourceHidden() async throws {
-    ExploreViewModel.saveDefaultConfiguration(ExploreConfiguration(source: .douban))
-    let settings = ExploreViewModel(apiService: makeService(), loadsResults: false, sourcePolicy: .contentSettings)
-    settings.saveSourceVisibility(["douban": false])
-
-    let browse = ExploreViewModel(apiService: makeService())
-    await browse.refreshSources()
-    XCTAssertNotEqual(browse.selectedSource.id, "douban")
-    XCTAssertTrue(
-      UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey),
-      "来源被隐藏时保留 pending，等可用后再应用")
-
-    settings.saveSourceVisibility(["douban": true])
-    await browse.refreshSources()
-    XCTAssertEqual(browse.selectedSource.id, "douban")
-    XCTAssertFalse(UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey))
-  }
-
-  /// 离页取消：旧刷新只丢弃结果，不得消费离开之后才保存的默认。
-  func testCancelledRefreshDoesNotConsumeDefaultSavedAfterLeaving() async throws {
-    ExploreVisibilityURLProtocol.setSources("[]", delayMilliseconds: 300)
-    let browse = ExploreViewModel(apiService: makeService())
-    let refresh = Task { await browse.refreshSources() }
-    try await Task.sleep(for: .milliseconds(80))
-    refresh.cancel()
-    ExploreViewModel.saveDefaultConfiguration(ExploreConfiguration(source: .douban))
-    await refresh.value
-    XCTAssertNotEqual(browse.selectedSource.id, "douban", "已离开页面的旧刷新不得应用新保存的默认")
-    XCTAssertTrue(
-      UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey),
-      "默认应留给下一次仍有效的进入")
-  }
-
-  /// 内置默认不依赖目录：慢目录回包前就要生效，回包后也不能改回去。
-  func testBuiltInPendingDefaultAppliesBeforeSlowCatalogReturns() async throws {
-    var saved = ExploreConfiguration(source: .douban)
-    saved.selectedType = .tvs
-    ExploreViewModel.saveDefaultConfiguration(saved)
-
-    ExploreVisibilityURLProtocol.setSources("[]", delayMilliseconds: 400)
-    let browse = ExploreViewModel(apiService: makeService())
-    let refresh = Task { await browse.refreshSources() }
-    try await Task.sleep(for: .milliseconds(100))
-    XCTAssertEqual(browse.selectedSource.id, "douban")
-    XCTAssertEqual(browse.selectedType, .tvs)
-    XCTAssertFalse(UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey))
-    await refresh.value
-    XCTAssertEqual(browse.selectedSource.id, "douban", "回包后不得改回旧来源")
   }
 
   /// 慢目录回包不得覆盖用户在等待期间手动选择的来源。
@@ -409,67 +246,97 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
       [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
         "filter_params":{"sort":"new"},"filter_ui":[]}]
       """, delayMilliseconds: 400)
-    let browse = ExploreViewModel(apiService: makeService())
+    let browse = ExploreViewModel(
+      apiService: makeService(),
+      configuration: ExploreViewModel.storedDefaultConfiguration() ?? ExploreConfiguration()
+    )
     let refresh = Task { await browse.refreshSources() }
     try await Task.sleep(for: .milliseconds(100))
     browse.selectSource(.bangumi)
     XCTAssertEqual(browse.selectedSource.id, "bangumi")
     await refresh.value
     XCTAssertEqual(browse.selectedSource.id, "bangumi", "慢目录回包不得覆盖等待期间的选择")
-    XCTAssertTrue(
-      UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey),
-      "未应用的插件默认保留给下次进入")
   }
 
-  /// 等待插件目录期间手动改筛选，也属于本次浏览的选择，迟到的插件默认不得覆盖。
-  func testSlowPluginDefaultDoesNotOverrideManualFilterEdits() async throws {
-    var saved = ExploreConfiguration(source: .custom(makeDescriptor(path: "plugin/discover/plug")))
-    saved.pluginFilterValues = ["sort": .string("new")]
-    ExploreViewModel.saveDefaultConfiguration(saved)
+  /// 离页取消：旧目录请求只丢弃，不得把取消写成目录失败。
+  func testCancelledRefreshDoesNotReportCatalogFailure() async throws {
     ExploreVisibilityURLProtocol.setSources(
       """
       [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
         "filter_params":{"sort":"new"},"filter_ui":[]}]
-      """, delayMilliseconds: 400)
+      """, delayMilliseconds: 300)
     let browse = ExploreViewModel(apiService: makeService())
     let refresh = Task { await browse.refreshSources() }
-    try await Task.sleep(for: .milliseconds(100))
-    browse.tmdbSortBy = "vote_average.desc"
+    try await Task.sleep(for: .milliseconds(80))
+    refresh.cancel()
     await refresh.value
-    XCTAssertEqual(browse.selectedSource.id, "themoviedb", "迟到的插件默认不得改动本次浏览来源")
-    XCTAssertEqual(browse.tmdbSortBy, "vote_average.desc")
-    XCTAssertTrue(
-      UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey),
-      "未应用的插件默认保留给下次进入")
+    XCTAssertNotEqual(browse.sourceCatalogState, .failed, "取消不是目录失败")
+    XCTAssertFalse(browse.availableSources.contains { $0.id == "custom:plug" })
   }
 
-  /// 显隐变化后不能用旧可用列表判断：保存豆瓣默认后再隐藏豆瓣，刷新不得把 pending 消耗掉。
-  func testHiddenPendingDefaultIsNotConsumedAtRefreshStart() async throws {
-    ExploreViewModel.saveDefaultConfiguration(ExploreConfiguration(source: .douban))
-    let browse = ExploreViewModel(apiService: makeService())
-    let settings = ExploreViewModel(apiService: makeService(), loadsResults: false, sourcePolicy: .contentSettings)
-    settings.saveSourceVisibility(["douban": false])
-
+  /// 目录里插件改名（接口与筛选合同不变）不应改变当前来源，也不重置已选筛选。
+  func testCatalogRenameKeepsCurrentPluginSelectionAndFilters() async throws {
+    let descriptor = makeDescriptor(path: "plugin/discover/plug")
+    ExploreVisibilityURLProtocol.setSources("""
+      [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
+        "filter_params":{"sort":"new"},"filter_ui":[]}]
+      """)
+    var saved = ExploreConfiguration(source: .custom(descriptor))
+    saved.pluginFilterValues = ["sort": .string("hot")]
+    let browse = ExploreViewModel(apiService: makeService(), configuration: saved)
     await browse.refreshSources()
-    XCTAssertNotEqual(browse.selectedSource.id, "douban")
-    XCTAssertTrue(
-      UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey),
-      "隐藏来源的默认不得被消耗")
 
-    settings.saveSourceVisibility(["douban": true])
+    ExploreVisibilityURLProtocol.setSources("""
+      [{"name":"插件探索改名","mediaid_prefix":"plug","api_path":"plugin/discover/plug",
+        "filter_params":{"sort":"new"},"filter_ui":[]}]
+      """)
     await browse.refreshSources()
-    XCTAssertEqual(browse.selectedSource.id, "douban")
-    XCTAssertFalse(UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey))
+    XCTAssertEqual(browse.selectedSource.id, "custom:plug")
+    XCTAssertEqual(browse.selectedSource.title, "插件探索改名")
+    XCTAssertEqual(browse.pluginFilterValues["sort"], .string("hot"))
   }
 
-  /// 接线守卫：「数据源与顺序」页也要按会话编号刷新，退场动画期间重开能重新拉来源。
-  func testContentOrderingPageRefreshesPerSessionInSource() throws {
+  /// 接线守卫：两个排序页都按会话编号刷新，目录失败时都有原地重试入口。
+  func testOrderingPagesRefreshPerSessionInSource() throws {
     let url = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent().deletingLastPathComponent()
       .appendingPathComponent("MoviePilot-TV/Views/Pages/SystemView.swift")
     let source = try String(contentsOf: url)
-    XCTAssertTrue(source.contains("exploreContentSources.restartEditingSession()"))
-    XCTAssertTrue(source.contains(".task(id: exploreContentSources.editingSessionID)"))
+    guard let recommendationStart = source.range(of: "private var recommendationPage:"),
+      let exploreStart = source.range(of: "private var exploreContentPage:"),
+      let end = source.range(of: "private var topShelfSelectionOptions:"),
+      recommendationStart.upperBound < exploreStart.lowerBound,
+      exploreStart.upperBound < end.lowerBound
+    else {
+      XCTFail("未找到设置页区间")
+      return
+    }
+    let recommendation = source[recommendationStart.upperBound..<exploreStart.lowerBound]
+    let explore = source[exploreStart.upperBound..<end.lowerBound]
+
+    XCTAssertTrue(
+      recommendation.contains("Task { await recommendViewModel.refreshSources(selectShelf: false) }"),
+      "推荐页失败行应直接重试目录请求")
+    XCTAssertTrue(
+      recommendation.contains(".task(id: recommendViewModel.editingSessionID)"),
+      "推荐页应按会话编号刷新")
+    XCTAssertTrue(
+      explore.contains(".task(id: exploreContentSources.editingSessionID)"),
+      "探索页应按会话编号刷新")
+
+    // 重试动作必须落在失败分支里，不能只命中页面入口的 restartEditingSession。
+    guard let failed = explore.range(of: "exploreContentSources.sourceCatalogState == .failed"),
+      let label = explore.range(of: "row(\"来源列表\", value: \"加载失败，点击重试\")"),
+      failed.upperBound < label.lowerBound
+    else {
+      XCTFail("未找到来源失败分支")
+      return
+    }
+    XCTAssertTrue(
+      explore[failed.upperBound..<label.lowerBound].contains(
+        "exploreContentSources.restartEditingSession()"),
+      "来源失败行应换会话编号重试")
+    XCTAssertTrue(source.contains("recommendViewModel.restartEditingSession()"))
   }
 
   /// 冷启动插件默认必须等目录确认后再请求；确认前不得直接打旧接口。
@@ -540,25 +407,19 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     }
   }
 
-  /// 「设为默认」保存当前正在看的配置；当前页已生效，不再排队应用，并清掉旧的待应用标记。
-  func testSaveCurrentConfigurationAsDefaultStoresWithoutPending() async throws {
+  /// 「设为默认」保存当前正在看的配置，冷启动据此恢复。
+  func testSaveCurrentConfigurationAsDefaultStoresForColdStart() async throws {
     ExploreVisibilityURLProtocol.setSources("[]")
     let browse = ExploreViewModel.makeBrowseViewModel(apiService: makeService())
     await browse.refreshSources()
     browse.selectedType = .tvs
     browse.tmdbSortBy = "vote_average.desc"
 
-    // 模拟已有一个待应用的默认：保存当前配置后不应再排队。
-    ExploreViewModel.saveDefaultConfiguration(ExploreConfiguration(source: .douban))
-    XCTAssertTrue(UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey))
     browse.saveCurrentConfigurationAsDefault()
 
     let stored = try XCTUnwrap(ExploreViewModel.storedDefaultConfiguration())
     XCTAssertEqual(stored.selectedType, .tvs)
     XCTAssertEqual(stored.tmdbSortBy, "vote_average.desc")
-    XCTAssertFalse(
-      UserDefaults.standard.bool(forKey: ExploreViewModel.defaultPendingKey),
-      "当前页已经生效，不应再排队应用一次")
 
     let coldStart = ExploreViewModel.makeBrowseViewModel(apiService: makeService())
     XCTAssertEqual(coldStart.selectedType, .tvs)
@@ -595,7 +456,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
       filter_params: ["sort": .string("hot")], filter_ui: [], depends: nil)
     var config = ExploreConfiguration(source: .custom(saved))
     config.pluginFilterValues = ["sort": .string("new")]
-    ExploreViewModel.saveDefaultConfiguration(config, markPending: false)
+    ExploreViewModel.saveDefaultConfiguration(config)
     ExploreVisibilityURLProtocol.setSources("""
       [{"name":"插件探索","mediaid_prefix":"plug","api_path":"plugin/discover/new",
         "filter_params":{"sort":"hot"},"filter_ui":[]}]
@@ -748,7 +609,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
 
     // 已有一份有效的内置默认（不是待应用状态）。
     ExploreViewModel.saveDefaultConfiguration(
-      ExploreConfiguration(source: .douban), markPending: false)
+      ExploreConfiguration(source: .douban))
     XCTAssertEqual(
       ExploreViewModel.storedDefaultConfiguration()?.selectedSource.id, "douban")
 

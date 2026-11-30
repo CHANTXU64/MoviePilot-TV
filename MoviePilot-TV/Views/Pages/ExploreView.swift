@@ -124,7 +124,7 @@ private struct ExploreRootContent: View {
     .onAppear { viewModel.reloadLocalConfig() }
     .task(id: ExploreLoadKey(isSelected: isSelected, session: viewModel.editingSessionID)) {
       guard isSelected else { return }
-      // 刷新来源：目录成功时消费插件默认，失败时仍应用不依赖插件描述的内置默认。
+      // 刷新来源：目录成功时解析最新描述，失败时保留旧快照。
       await viewModel.refreshSources()
     }
   }

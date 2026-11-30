@@ -52,12 +52,18 @@ class RecommendViewModel: ObservableObject {
   @Published private(set) var shelves: [RecommendShelf] = []
   @Published private(set) var enableConfig: [String: Bool] = [:]
   @Published private(set) var shelfOrder: [String] = []
+  /// 推荐货架目录的加载状态；设置页据此提示失败并原地重试。
+  @Published private(set) var sourceCatalogState: SourceCatalogState = .idle
+  /// 设置页每次进入换一个会话编号，驱动 `.task(id:)` 重新拉目录。
+  @Published private(set) var editingSessionID = 0
 
   private let apiService: APIService
 
   private var cancellables = Set<AnyCancellable>()
   private var paginatorCancellable: AnyCancellable?
   private var extraSourceSnapshot: [RecommendSourceDescriptor] = []
+  /// 最近一次目录刷新的代际：旧请求晚到时不得覆盖新目录或改写状态。
+  private var sourceRefreshGeneration = 0
 
   nonisolated static let localConfigKey = "MP_RECOMMEND"
   nonisolated static let orderConfigKey = "MP_RECOMMEND_ORDER"
@@ -211,9 +217,7 @@ class RecommendViewModel: ObservableObject {
         self?.objectWillChange.send()
       }
 
-    Task {
-      await newPaginator.refresh()
-    }
+    newPaginator.startRefresh()
   }
 
   // 分类变更时自动选中第一个货架
@@ -259,13 +263,21 @@ class RecommendViewModel: ObservableObject {
   func refreshSources(selectShelf: Bool = true) async {
     loadConfig()
     guard apiService.canAccess(.discovery) else { return }
+    sourceRefreshGeneration += 1
+    let generation = sourceRefreshGeneration
+    sourceCatalogState = .loading
     var loadedExtraSourcesSuccessfully = false
     do {
-      extraSourceSnapshot = try await apiService.fetchRecommendSources()
+      let sources = try await apiService.fetchRecommendSources()
+      guard generation == sourceRefreshGeneration, !Task.isCancelled else { return }
+      extraSourceSnapshot = sources
       loadedExtraSourcesSuccessfully = true
+      sourceCatalogState = .loaded
     } catch {
-      // 保留最近成功快照。
+      guard generation == sourceRefreshGeneration, !Task.isCancelled else { return }
+      // 保留最近成功快照，设置页据此提示失败并提供原地重试。
       Logger.error("动态推荐来源加载失败: \(error)")
+      sourceCatalogState = .failed
     }
     shelves = Self.mergedShelves(extras: extraSourceSnapshot)
     loadConfig()
@@ -303,6 +315,13 @@ class RecommendViewModel: ObservableObject {
   func reloadLocalConfig() {
     loadConfig()
     reconcileSelection()
+  }
+
+  /// 换一次进入会话：设置页的 `.task(id:)` 据此在退场动画期间重开时也重新拉目录。
+  func restartEditingSession() {
+    editingSessionID += 1
+    sourceRefreshGeneration += 1
+    sourceCatalogState = .idle
   }
 
   private func reconcileSelection() {

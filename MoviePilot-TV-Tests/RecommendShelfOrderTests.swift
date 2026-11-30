@@ -182,6 +182,37 @@ final class RecommendShelfOrderTests: XCTestCase {
       "已隐藏货架不得发起媒体请求")
   }
 
+  /// 设置页据 `sourceCatalogState` 提示目录失败；失败时保留已有货架，重试成功后更新。
+  func testSourceCatalogStateReportsFailureAndRecovery() async throws {
+    RecommendOrderURLProtocol.setSources("""
+      [{"name":"插件A","api_path":"plugin/a","type":"Movies"}]
+      """)
+    let viewModel = RecommendViewModel(selectShelf: false, apiService: makeService())
+    await viewModel.refreshSources(selectShelf: false)
+    XCTAssertEqual(viewModel.sourceCatalogState, .loaded)
+    XCTAssertTrue(viewModel.shelves.contains { $0.id == "plugin/a" })
+
+    RecommendOrderURLProtocol.setSources("[]", statusCode: 503)
+    await viewModel.refreshSources(selectShelf: false)
+    XCTAssertEqual(viewModel.sourceCatalogState, .failed)
+    XCTAssertTrue(viewModel.shelves.contains { $0.id == "plugin/a" }, "失败时保留已有货架")
+
+    RecommendOrderURLProtocol.setSources("""
+      [{"name":"插件B","api_path":"plugin/b","type":"Movies"}]
+      """)
+    await viewModel.refreshSources(selectShelf: false)
+    XCTAssertEqual(viewModel.sourceCatalogState, .loaded)
+    XCTAssertTrue(viewModel.shelves.contains { $0.id == "plugin/b" })
+  }
+
+  /// 推荐设置页每次进入换会话编号，退场动画期间重开也能让 `.task(id:)` 重新拉目录。
+  func testEditingSessionRestartChangesID() {
+    let viewModel = RecommendViewModel(selectShelf: false, apiService: makeService())
+    let first = viewModel.editingSessionID
+    viewModel.restartEditingSession()
+    XCTAssertNotEqual(viewModel.editingSessionID, first)
+  }
+
   private func makeService() -> APIService {
     let service = APIService.isolatedTestingInstance()
     let user = Token(
@@ -206,6 +237,7 @@ final class RecommendShelfOrderTests: XCTestCase {
 private final class RecommendOrderURLProtocol: URLProtocol {
   private static let lock = NSLock()
   nonisolated(unsafe) private static var sources = "[]"
+  nonisolated(unsafe) private static var statusCode = 200
   nonisolated(unsafe) private static var capturedRequests: [URLRequest] = []
 
   static var requests: [URLRequest] { lock.withLock { capturedRequests } }
@@ -213,12 +245,16 @@ private final class RecommendOrderURLProtocol: URLProtocol {
   static func reset() {
     lock.withLock {
       sources = "[]"
+      statusCode = 200
       capturedRequests = []
     }
   }
 
-  static func setSources(_ json: String) {
-    lock.withLock { sources = json }
+  static func setSources(_ json: String, statusCode: Int = 200) {
+    lock.withLock {
+      sources = json
+      self.statusCode = statusCode
+    }
   }
 
   override class func canInit(with request: URLRequest) -> Bool {
@@ -229,15 +265,15 @@ private final class RecommendOrderURLProtocol: URLProtocol {
 
   override func startLoading() {
     guard let url = request.url else { return }
-    let body = Self.lock.withLock { () -> String in
+    let (body, status) = Self.lock.withLock { () -> (String, Int) in
       Self.capturedRequests.append(request)
       if url.path == "/api/v1/recommend/source" {
-        return Self.sources
+        return (Self.sources, Self.statusCode)
       }
-      return #"[{"tmdb_id":601,"title":"顺序测试电影","type":"电影"}]"#
+      return (#"[{"tmdb_id":601,"title":"顺序测试电影","type":"电影"}]"#, 200)
     }
     let response = HTTPURLResponse(
-      url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"]
+      url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"]
     )!
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
     client?.urlProtocol(self, didLoad: Data(body.utf8))

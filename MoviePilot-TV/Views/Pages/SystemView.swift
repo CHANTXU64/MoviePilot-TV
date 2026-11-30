@@ -838,6 +838,17 @@ struct SystemView: View {
 
   private var recommendationPage: some View {
     section(nil) {
+      if recommendViewModel.sourceCatalogState == .loading {
+        row("货架列表", value: "正在加载…")
+          .foregroundStyle(.secondary)
+      } else if recommendViewModel.sourceCatalogState == .failed {
+        Button {
+          Task { await recommendViewModel.refreshSources(selectShelf: false) }
+        } label: {
+          row("货架列表", value: "加载失败，点击重试")
+            .foregroundStyle(.secondary)
+        }
+      }
       Button {
         isOrderingRecommendation.toggle()
         movingContentID = nil
@@ -873,13 +884,24 @@ struct SystemView: View {
         .focused($focusedItem, equals: .recommendationResetOrder)
       }
     }
-    .task {
+    .task(id: recommendViewModel.editingSessionID) {
       await recommendViewModel.refreshSources(selectShelf: false)
     }
   }
 
   private var exploreContentPage: some View {
     section(nil) {
+      if exploreContentSources.sourceCatalogState == .loading {
+        row("来源列表", value: "正在加载…")
+          .foregroundStyle(.secondary)
+      } else if exploreContentSources.sourceCatalogState == .failed {
+        Button {
+          exploreContentSources.restartEditingSession()
+        } label: {
+          row("来源列表", value: "加载失败，点击重试")
+            .foregroundStyle(.secondary)
+        }
+      }
       Button {
         isOrderingExploreContent.toggle()
         movingContentID = nil
@@ -920,6 +942,7 @@ struct SystemView: View {
 
   private func openRecommendationPage() {
     isOrderingRecommendation = false
+    recommendViewModel.restartEditingSession()
     push(.recommendation)
   }
 

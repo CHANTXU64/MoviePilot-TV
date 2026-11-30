@@ -687,7 +687,6 @@ class ExploreViewModel: ObservableObject {
   nonisolated static let visibilityDefaultsKey = "MP_EXPLORE_VISIBILITY"
   nonisolated static let orderDefaultsKey = "MP_EXPLORE_ORDER"
   nonisolated static let defaultConfigurationKey = "MP_EXPLORE_DEFAULT"
-  nonisolated static let defaultPendingKey = "MP_EXPLORE_DEFAULT_PENDING"
 
   /// 上次触发 Paginator 重建的 "sourceID\0path" 键，用于在 sink 内代替
   /// removeDuplicates 做去重（元组不满足 Equatable 协议，无法直接入链）。
@@ -1145,9 +1144,7 @@ class ExploreViewModel: ObservableObject {
         self?.objectWillChange.send()
       }
 
-    Task {
-      await newPaginator.refresh()
-    }
+    newPaginator.startRefresh()
   }
 
   // MARK: - 重置筛选器
@@ -1239,17 +1236,11 @@ class ExploreViewModel: ObservableObject {
     return try? JSONDecoder().decode(ExploreConfiguration.self, from: data)
   }
 
-  /// 保存默认配置；`markPending` 为 false 时表示当前页面已经生效，不再排队应用一次。
   nonisolated static func saveDefaultConfiguration(
-    _ configuration: ExploreConfiguration, markPending: Bool = true, defaults: UserDefaults = .standard
+    _ configuration: ExploreConfiguration, defaults: UserDefaults = .standard
   ) {
     guard let data = try? JSONEncoder().encode(configuration) else { return }
     defaults.set(data, forKey: defaultConfigurationKey)
-    if markPending {
-      defaults.set(true, forKey: defaultPendingKey)
-    } else {
-      defaults.removeObject(forKey: defaultPendingKey)
-    }
   }
 
   /// 插件来源必须由本次目录确认过才允许保存；内置来源始终可保存。
@@ -1258,10 +1249,10 @@ class ExploreViewModel: ObservableObject {
     return sourceCatalogState == .loaded && isSelectedPluginInCatalog
   }
 
-  /// 把正在看的来源/类型/筛选存为默认；当前页面已经生效，不需要再排队应用。
+  /// 把正在看的来源/类型/筛选存为默认；当前页面已经生效。
   func saveCurrentConfigurationAsDefault(defaults: UserDefaults = .standard) {
     guard canSaveCurrentConfigurationAsDefault else { return }
-    Self.saveDefaultConfiguration(configuration, markPending: false, defaults: defaults)
+    Self.saveDefaultConfiguration(configuration, defaults: defaults)
     storedDefault = configuration
     // 用户已经明确保存了当前配置，目录恢复后不再还原旧插件默认。
     pluginConfigurationAwaitingCatalog = nil
@@ -1284,18 +1275,6 @@ class ExploreViewModel: ObservableObject {
   /// 来源 id 加请求路径：路径相同说明筛选相同；不同插件可能共用路径，来源 id 区分开。
   nonisolated static func defaultMatchKey(_ configuration: ExploreConfiguration) -> String {
     "\(configuration.selectedSource.id)\u{0}\(configuration.apiPath)"
-  }
-
-  /// 读取待应用的默认配置但不消费；能否应用由调用方按当前目录/显隐判定。
-  nonisolated static func pendingDefault(defaults: UserDefaults = .standard) -> ExploreConfiguration? {
-    guard defaults.bool(forKey: defaultPendingKey),
-      let config = storedDefaultConfiguration(defaults: defaults)
-    else { return nil }
-    return config
-  }
-
-  nonisolated static func clearPendingDefault(defaults: UserDefaults = .standard) {
-    defaults.removeObject(forKey: defaultPendingKey)
   }
 
   /// 探索页 VM：冷启动读取持久化默认。供 StateObject autoclosure 延迟到首次使用才解码。
@@ -1366,23 +1345,6 @@ class ExploreViewModel: ObservableObject {
     return extraSourceSnapshot.contains { $0.mediaid_prefix == descriptor.mediaid_prefix }
   }
 
-  /// 保存新默认后，下次进入探索页应用一次；普通 Tab 切换不打断会话内筛选。
-  /// 须在 refreshSources/applySources 之后调用，用最新来源列表解析。
-  /// - Parameter catalogLoaded: 本次是否成功取得插件目录。目录失败时只应用内置默认：
-  ///   内置来源、类型和筛选可以只靠本地配置解析；插件默认依赖最新描述，保留 pending 等下次成功再应用。
-  func consumePendingDefaultIfNeeded(catalogLoaded: Bool = true) {
-    guard sourcePolicy == .browse, let pending = Self.pendingDefault() else { return }
-    guard catalogLoaded || pending.selectedSource.descriptor == nil else { return }
-    // 来源被隐藏或已从目录移除时不能应用；保留 pending，避免默认被静默丢弃。
-    guard availableSources.contains(where: { $0.id == pending.selectedSource.id }) else { return }
-    restoreConfiguration(pending)
-    // 只有默认真的落在当前来源上才算应用；被回退/覆盖时保留标记，等可见后重试。
-    if selectedSource.id == pending.selectedSource.id {
-      Self.clearPendingDefault()
-      pluginConfigurationAwaitingCatalog = nil
-    }
-  }
-
   func setPluginFilter(_ field: String, value: JSONValue) {
     guard let source = selectedSource.descriptor else { return }
     pluginFilterValues = Self.applyingPluginFilter(
@@ -1419,13 +1381,8 @@ class ExploreViewModel: ObservableObject {
 
   func refreshSources() async {
     loadLocalConfig()
-    // 先按最新显隐/权限重建可用来源：内置默认能否应用必须用这份新列表判断，
-    // 不能沿用上一次 applySources 留下的旧列表。
+    // 先按最新显隐/权限重建可用来源，不沿用上一次 applySources 留下的旧列表。
     applySources()
-    // 内置默认不依赖插件目录：先应用一次，慢目录就不会把已保存的来源/类型/筛选拖到回包之后。
-    consumePendingDefaultIfNeeded(catalogLoaded: false)
-    // 只记录本次激活里用户真实改过几次：目录同步（改名/合同刷新）不算，来回切换来源算。
-    let userEditCountAtStart = userEditCount
 
     guard apiService.canAccess(.discovery) else { return }
     sourceCatalogState = .loading
@@ -1440,10 +1397,6 @@ class ExploreViewModel: ObservableObject {
       hasCompletedFirstSourceLoad = true
       applySources()
       sourceCatalogState = .loaded
-      // 用户等待期间改过配置就不覆盖本次浏览；插件默认留给下次进入。
-      if userEditCount == userEditCountAtStart {
-        consumePendingDefaultIfNeeded(catalogLoaded: true)
-      }
       restorePluginConfigurationIfNeeded()
     } catch {
       guard !Task.isCancelled else { return }

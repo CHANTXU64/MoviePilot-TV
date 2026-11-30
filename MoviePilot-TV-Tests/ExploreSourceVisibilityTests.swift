@@ -20,7 +20,7 @@ final class ExploreSourceVisibilityTests: XCTestCase {
   nonisolated private static func clearDefaults() {
     for key in [
       ExploreViewModel.visibilityDefaultsKey, ExploreViewModel.orderDefaultsKey,
-      ExploreViewModel.defaultConfigurationKey, ExploreViewModel.defaultPendingKey,
+      ExploreViewModel.defaultConfigurationKey,
     ] {
       UserDefaults.standard.removeObject(forKey: key)
     }
