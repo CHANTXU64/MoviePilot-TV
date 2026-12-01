@@ -173,6 +173,41 @@ final class CompatibilityManifestServiceTests: XCTestCase {
     XCTAssertEqual(counter.count, 1, "失败也记检查时间，避免反复请求")
   }
 
+  func testBadOrLowerManifestDoesNotReplaceCache() async throws {
+    let suite = "CompatibilityManifestTests.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    var clock = Date(timeIntervalSince1970: 1_800_000_000)
+    let appVersion = ManifestFixture.appVersion
+    let good = ManifestFixture.document([(ManifestFixture.appSegment, "v3.2.17")])
+    let first = CompatibilityManifestService(defaults: defaults, now: { clock }, fetch: { good })
+    let firstValue = await first.refreshIfNeeded(appVersion: appVersion)
+    XCTAssertEqual(firstValue?.description, "v3.2.17")
+
+    clock = clock.addingTimeInterval(CompatibilityManifestService.checkInterval + 1)
+    let broken = CompatibilityManifestService(
+      defaults: defaults, now: { clock }, fetch: { Data("not json".utf8) })
+    let brokenValue = await broken.refreshIfNeeded(appVersion: appVersion)
+    XCTAssertEqual(brokenValue?.description, "v3.2.17", "坏数据不能覆盖已经生效的缓存")
+
+    clock = clock.addingTimeInterval(CompatibilityManifestService.checkInterval + 1)
+    let lower = CompatibilityManifestService(
+      defaults: defaults,
+      now: { clock },
+      fetch: { ManifestFixture.document([(ManifestFixture.appSegment, "v3.2.16")]) })
+    let lowerValue = await lower.refreshIfNeeded(appVersion: appVersion)
+    XCTAssertEqual(lowerValue?.description, "v3.2.17", "合法但更低的清单不能覆盖已验证的版本")
+
+    clock = clock.addingTimeInterval(CompatibilityManifestService.checkInterval + 1)
+    let higher = CompatibilityManifestService(
+      defaults: defaults,
+      now: { clock },
+      fetch: { ManifestFixture.document([(ManifestFixture.appSegment, "v3.2.18")]) })
+    let higherValue = await higher.refreshIfNeeded(appVersion: appVersion)
+    XCTAssertEqual(higherValue?.description, "v3.2.18", "更高的清单才替换缓存")
+  }
+
   func testThrottleRechecksWhenClockRolledBack() async throws {
     let suite = "CompatibilityManifestTests.\(UUID().uuidString)"
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

@@ -19,15 +19,20 @@ nonisolated enum CompatibilityManifest {
 
   /// 返回本机 TV 版本段对应的最新兼容 MoviePilot 版本。
   /// 以下情况返回 nil：格式不对、没有匹配的段、版本不高于内置登记表的最新版本。
+  /// 只看文档本身能不能用：格式正确且 schema 受支持。用于决定能否替换缓存。
+  static func supportedDocument(from data: Data) -> Document? {
+    guard let document = try? JSONDecoder().decode(Document.self, from: data),
+      document.schemaVersion == supportedSchemaVersion
+    else { return nil }
+    return document
+  }
+
   static func latestMoviePilotVersion(
     from data: Data,
     appVersion: String,
     baseline: MoviePilotVersion = BackendCompatibilityRegistry.current.latestVersion
   ) -> MoviePilotVersion? {
-    guard
-      let document = try? JSONDecoder().decode(Document.self, from: data),
-      document.schemaVersion == supportedSchemaVersion
-    else { return nil }
+    guard let document = supportedDocument(from: data) else { return nil }
 
     var matched: (rank: Int, version: MoviePilotVersion)?
     for segment in document.segments {
@@ -163,6 +168,7 @@ struct CompatibilityManifestService {
   }
 
   /// 节流期内直接复用缓存；拉取失败也记录检查时间，避免网络不好时反复请求。
+  /// 检查时间在请求结束后才写入，在途期间重建的设置页会重新检查。
   @discardableResult
   func refreshIfNeeded(appVersion: String) async -> MoviePilotVersion? {
     let checkedAt = now()
@@ -172,9 +178,21 @@ struct CompatibilityManifestService {
       AppUpdatePolicy.shouldCheck(
         lastCheckedAt: lastCheckedAt, now: checkedAt, interval: Self.checkInterval)
     else { return cachedLatest(appVersion: appVersion) }
-    defaults.set(checkedAt, forKey: Keys.lastCheckedAt)
-    guard let data = await fetch() else { return cachedLatest(appVersion: appVersion) }
+
+    let data = await fetch()
+    defaults.set(now(), forKey: Keys.lastCheckedAt)
+
+    // 坏数据不能覆盖已经生效的缓存。
+    guard let data, CompatibilityManifest.supportedDocument(from: data) != nil else {
+      return cachedLatest(appVersion: appVersion)
+    }
+    let cached = cachedLatest(appVersion: appVersion)
+    let incoming = CompatibilityManifest.latestMoviePilotVersion(from: data, appVersion: appVersion)
+    // 只增不减：合法但更低、或没有匹配段的清单也不覆盖已验证的缓存。
+    if let cached {
+      guard let incoming, incoming > cached else { return cached }
+    }
     defaults.set(data, forKey: Keys.cache)
-    return CompatibilityManifest.latestMoviePilotVersion(from: data, appVersion: appVersion)
+    return incoming
   }
 }

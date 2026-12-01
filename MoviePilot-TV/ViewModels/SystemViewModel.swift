@@ -355,6 +355,18 @@ class SystemViewModel: ObservableObject {
         self?.updateStorageStatus(for: session)
       }
       .store(in: &cancellables)
+
+    // 留在设置页时切后台升级 MoviePilot 再回来，全局设置会被刷新；状态行跟着它走，不能停在旧版本。
+    apiService.$settings
+      .map { $0?.BACKEND_VERSION }
+      .removeDuplicates()
+      .sink { [weak self] version in
+        guard let self, let normalized = normalizedBackendVersion(version),
+          backendVersion != normalized
+        else { return }
+        backendVersion = normalized
+      }
+      .store(in: &cancellables)
   }
 
   /// 手动刷新登录凭据（解决服务器重启或 Token 失效问题）

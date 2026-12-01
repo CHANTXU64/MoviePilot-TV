@@ -49,15 +49,28 @@ final class AppUpdateTests: XCTestCase {
   }
 
   func testReleaseJSONParsingIgnoresFailedResponses() throws {
-    let ok = Data(#"{"tag_name":"v1.0.1","published_at":"2026-11-30T00:00:00Z"}"#.utf8)
+    let ok = Data(
+      #"{"tag_name":"v1.0.1","published_at":"2026-11-30T00:00:00Z","assets":[{"name":"MoviePilot-TV-unsigned.ipa"}]}"#
+        .utf8)
     XCTAssertEqual(AppUpdatePolicy.latestTag(fromReleaseData: ok), "v1.0.1")
 
     XCTAssertNil(
       AppUpdatePolicy.latestTag(fromReleaseData: ok, statusCode: 500), "非 2xx 不解析")
     XCTAssertNil(AppUpdatePolicy.latestTag(fromReleaseData: Data("not json".utf8)))
     XCTAssertNil(
-      AppUpdatePolicy.latestTag(fromReleaseData: Data(#"{"tag_name":"v1.0.0-beta"}"#.utf8)),
+      AppUpdatePolicy.latestTag(
+        fromReleaseData: Data(
+          #"{"tag_name":"v1.0.0-beta","assets":[{"name":"MoviePilot-TV-unsigned.ipa"}]}"#.utf8)),
       "带后缀的标签不缓存")
+
+    // Release 先创建、IPA 后上传：没有安装包时不能提示下载。
+    let noAssets = Data(#"{"tag_name":"v1.0.1"}"#.utf8)
+    XCTAssertNil(AppUpdatePolicy.latestTag(fromReleaseData: noAssets), "资产还没上传")
+    let otherAsset = Data(
+      #"{"tag_name":"v1.0.1","assets":[{"name":"notes.txt"}]}"#.utf8)
+    XCTAssertNil(AppUpdatePolicy.latestTag(fromReleaseData: otherAsset), "没有 IPA 资产")
+    let emptyAssets = Data(#"{"tag_name":"v1.0.1","assets":[]}"#.utf8)
+    XCTAssertNil(AppUpdatePolicy.latestTag(fromReleaseData: emptyAssets))
     XCTAssertNil(
       AppUpdatePolicy.latestTag(fromReleaseData: Data(#"{"message":"rate limited"}"#.utf8)))
   }
@@ -133,6 +146,68 @@ final class AppUpdateTests: XCTestCase {
     XCTAssertEqual(counter.count, 1)
   }
 
+  func testInFlightCheckDoesNotThrottleRebuiltSettingsPage() async throws {
+    let suite = "AppUpdateTests.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let clock = Date(timeIntervalSince1970: 1_800_000_000)
+    let gate = FetchGate()
+    let counter = CallCounter()
+    let first = AppUpdateService(
+      defaults: defaults,
+      now: { clock },
+      fetch: {
+        _ = counter.increment()
+        await gate.wait()
+        return "v1.0.1"
+      })
+    let inFlight = Task { await first.refreshIfNeeded() }
+
+    var waited = 0
+    while counter.count == 0, waited < 200 {
+      try await Task.sleep(for: .milliseconds(5))
+      waited += 1
+    }
+    XCTAssertEqual(counter.count, 1, "第一次请求应已进入网络阶段")
+
+    // 请求在途时设置页被重建：新实例必须自己检查，不能拿旧缓存等满六小时。
+    let rebuilt = AppUpdateService(
+      defaults: defaults,
+      now: { clock },
+      fetch: {
+        _ = counter.increment()
+        return "v1.0.1"
+      })
+    let value = await rebuilt.refreshIfNeeded()
+    XCTAssertEqual(value, "v1.0.1")
+    XCTAssertEqual(counter.count, 2, "在途请求不能被当成已完成而节流")
+
+    await gate.open()
+    _ = await inFlight.value
+  }
+
+  func testSettingsRefreshUpdatesBackendVersionStatus() async throws {
+    let service = APIService.isolatedTestingInstance()
+    let suite = "AppUpdateTests.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let model = SystemViewModel(
+      apiService: service,
+      appUpdateService: AppUpdateService(defaults: defaults, fetch: { nil }),
+      manifestService: CompatibilityManifestService(defaults: defaults, fetch: { nil }))
+
+    model.backendVersion = "v3.2.14"
+    XCTAssertTrue(model.versionStatusLines.isEmpty)
+
+    // 留在设置页时切后台升级 MoviePilot，回来时全局设置刷新，状态行必须跟着变。
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.15")
+    XCTAssertEqual(model.backendVersion, "v3.2.15")
+    XCTAssertEqual(
+      model.versionStatusLines, ["当前连接的是较新的 MoviePilot v3.2.15，可能有兼容性问题"])
+  }
+
   func testVersionStatusLinesCombineBackendStateAndAppUpdate() async throws {
     let service = APIService.isolatedTestingInstance()
     let suite = "AppUpdateTests.\(UUID().uuidString)"
@@ -165,6 +240,23 @@ final class AppUpdateTests: XCTestCase {
     model.backendVersion = "v2.15.5"
     XCTAssertEqual(
       model.versionStatusLines.first, "当前连接的 MoviePilot v2.15.5 版本过低，可能有兼容性问题，建议升级")
+  }
+}
+
+/// 让第一次请求停在网络阶段，用来观察“在途期间重建页面”的行为。
+private actor FetchGate {
+  private var opened = false
+  private var waiters: [CheckedContinuation<Void, Never>] = []
+
+  func wait() async {
+    if opened { return }
+    await withCheckedContinuation { waiters.append($0) }
+  }
+
+  func open() {
+    opened = true
+    waiters.forEach { $0.resume() }
+    waiters.removeAll()
   }
 }
 

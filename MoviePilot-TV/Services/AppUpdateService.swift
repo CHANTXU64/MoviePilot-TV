@@ -4,10 +4,16 @@ import Foundation
 nonisolated struct AppUpdateRelease: Decodable, Equatable {
   let tagName: String?
   let publishedAt: String?
+  let assets: [Asset]?
+
+  struct Asset: Decodable, Equatable {
+    let name: String?
+  }
 
   enum CodingKeys: String, CodingKey {
     case tagName = "tag_name"
     case publishedAt = "published_at"
+    case assets
   }
 }
 
@@ -56,9 +62,17 @@ nonisolated enum AppUpdatePolicy {
     return elapsed < 0 || elapsed >= interval
   }
 
+  /// Release 先创建、构建完成后再上传 IPA：没有可安装资产时不提示，避免把用户带到还没有下载包的页面。
+  static func hasInstallableAsset(_ release: AppUpdateRelease) -> Bool {
+    release.assets?.contains { asset in
+      (asset.name ?? "").lowercased().hasSuffix(".ipa")
+    } ?? false
+  }
+
   static func latestTag(fromReleaseData data: Data, statusCode: Int = 200) -> String? {
     guard (200..<300).contains(statusCode),
-      let release = try? JSONDecoder().decode(AppUpdateRelease.self, from: data)
+      let release = try? JSONDecoder().decode(AppUpdateRelease.self, from: data),
+      hasInstallableAsset(release)
     else { return nil }
     return releaseVersion(release.tagName)
   }
@@ -136,6 +150,7 @@ struct AppUpdateService {
   }
 
   /// 节流期内直接返回缓存；否则请求一次。失败也记录检查时间，避免网络不好时反复请求。
+  /// 检查时间在请求结束后才写入：请求在途时重建的设置页会重新检查，而不是拿旧缓存等满六小时。
   @discardableResult
   func refreshIfNeeded() async -> String? {
     let checkedAt = now()
@@ -143,10 +158,9 @@ struct AppUpdateService {
     guard AppUpdatePolicy.shouldCheck(lastCheckedAt: lastCheckedAt, now: checkedAt) else {
       return cachedLatestTag
     }
-    defaults.set(checkedAt, forKey: Keys.lastCheckedAt)
-    guard let tag = AppUpdatePolicy.trimmedTag(await fetch()) else {
-      return cachedLatestTag
-    }
+    let tag = AppUpdatePolicy.trimmedTag(await fetch())
+    defaults.set(now(), forKey: Keys.lastCheckedAt)
+    guard let tag else { return cachedLatestTag }
     defaults.set(tag, forKey: Keys.latestTag)
     return tag
   }
