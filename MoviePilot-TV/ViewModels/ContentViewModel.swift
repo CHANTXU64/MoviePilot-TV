@@ -601,7 +601,7 @@ class ContentViewModel: ObservableObject {
         backendVersionCheckKey = checkKey
       }
     } catch {
-      // 读取失败不弹窗：网络抖动不能变成“版本无法确认”的提示，设置页会单独显示后端版本状态。
+      // 读取失败不弹窗：网络抖动不能变成“版本无法确认”的提示。也不记成已检查，下次刷新会重新评估。
       return
     }
   }

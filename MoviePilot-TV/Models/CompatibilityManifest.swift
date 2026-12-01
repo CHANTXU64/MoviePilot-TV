@@ -2,7 +2,8 @@ import Foundation
 
 /// 仓库根目录 `compatibility.json` 的格式与匹配规则。
 ///
-/// 远端清单只用于设置页展示：不发版也能更新“最新兼容 MoviePilot 版本”，并让已验证的版本不再显示“未经测试”。
+/// 远端清单只用于设置页展示：不发版也能更新“最新兼容 MoviePilot 版本”，并让已验证的版本不再显示“未经测试”，
+/// 包括补上内置登记表遗漏的中间版本。
 /// 它不改变任何功能可用性，也不影响首页的“版本过低”弹窗。
 nonisolated enum CompatibilityManifest {
   struct Document: Decodable, Equatable {
@@ -11,7 +12,8 @@ nonisolated enum CompatibilityManifest {
 
   struct Segment: Decodable, Equatable {
     let tvVersion: String
-    /// 该 TV 版本段验证过的 MoviePilot 精确版本；App 端会永久累积，远端删掉旧条目不会让已拉取过的客户端丢失结果。
+    /// 该 TV 版本段验证过的 MoviePilot 精确版本。远端有这一段时以它为准（删掉某个号即撤销）；
+    /// 远端清理掉整段后，已拉取过的客户端沿用上次结果。
     let compatibleMoviePilotVersions: [String]
   }
 
@@ -20,11 +22,12 @@ nonisolated enum CompatibilityManifest {
     try? JSONDecoder().decode(Document.self, from: data)
   }
 
-  /// 返回本机 TV 版本段登记的全部精确版本。
-  /// 返回 nil 表示文档不可用（格式错误、版本号非法）；返回空数组表示文档合法但没有匹配段。
+  /// 返回本机 TV 版本段登记的全部精确版本，用来整体替换本机结果；空数组表示这一段把版本全部撤销了。
+  /// 返回 nil 表示不能用来替换：文档不可用（格式错误、版本号非法），或远端已经没有本机 TV 版本的段。
   static func versions(from data: Data, appVersion: String) -> [MoviePilotVersion]? {
-    guard let document = supportedDocument(from: data) else { return nil }
-    guard let segment = matchingSegment(in: document, appVersion: appVersion) else { return [] }
+    guard let document = supportedDocument(from: data),
+      let segment = matchingSegment(in: document, appVersion: appVersion)
+    else { return nil }
     var versions: [MoviePilotVersion] = []
     var seen = Set<MoviePilotVersion>()
     for raw in segment.compatibleMoviePilotVersions {
@@ -48,12 +51,13 @@ nonisolated enum CompatibilityManifest {
     return matched?.segment
   }
 
-  /// 在展示用登记表上追加远端登记、且高于内置上限的精确版本。功能可用性仍只看 `.current`。
+  /// 在展示用登记表上追加远端登记的精确版本，可以补内置表遗漏的中间版本。功能可用性仍只看 `.current`。
+  /// 低于内置最早版本的号不追加：最低支持版本只随 TV 发版变化，否则设置页会和首页“版本过低”弹窗矛盾。
   static func displayRegistry(
     adding versions: [MoviePilotVersion],
     to registry: BackendCompatibilityRegistry = .current
   ) -> BackendCompatibilityRegistry {
-    let additions = versions.filter { $0 > registry.latestVersion }
+    let additions = versions.filter { $0 >= registry.minimumVersion }
     guard !additions.isEmpty else { return registry }
     // 已按集合去重且原登记表非空，满足 `BackendCompatibilityRegistry` 的约束。
     let merged = Set(registry.versions).union(additions).sorted()
@@ -111,7 +115,9 @@ nonisolated enum CompatibilityManifestClient {
     string: "https://raw.githubusercontent.com/CHANTXU64/MoviePilot-TV/main/compatibility.json")!
 
   /// 独立会话：不读取 MoviePilot 的 token、Cookie、baseURL 或图片代理，也不写共享缓存。
-  static func makeSession() -> URLSession {
+  static let session = makeSession()
+
+  private static func makeSession() -> URLSession {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.timeoutIntervalForRequest = 8
     configuration.timeoutIntervalForResource = 12
@@ -123,7 +129,7 @@ nonisolated enum CompatibilityManifestClient {
     return URLSession(configuration: configuration)
   }
 
-  static func fetch(using session: URLSession = makeSession()) async -> Data? {
+  static func fetch(using session: URLSession = CompatibilityManifestClient.session) async -> Data? {
     var request = URLRequest(url: endpoint)
     request.setValue("MoviePilot-TV", forHTTPHeaderField: "User-Agent")
     do {
@@ -140,14 +146,18 @@ nonisolated enum CompatibilityManifestClient {
   }
 }
 
-/// 远端清单的缓存与节流。结果按 TV 版本分桶永久累积：远端删掉的旧条目不会让已经拉取过的客户端丢失。
+/// 远端清单的缓存与节流。结果按 TV 版本分桶保存：远端有本机 TV 版本的段时整体替换（可以撤销错误登记），
+/// 远端清理掉这一段、格式错误或拉取失败时沿用上次结果。
 @MainActor
 struct CompatibilityManifestService {
   static let shared = CompatibilityManifestService()
 
   private enum Keys {
     static let versionsByTVVersion = "compatibilityManifestVersionsByTVVersion"
-    static let lastCheckedAt = "compatibilityManifestLastCheckedAt"
+    /// 按 TV 版本分开计时：升级 App 后新版本那份还是空的，不能被旧版本刚拉过的时间挡住。
+    static func lastCheckedAt(bucket: String) -> String {
+      "compatibilityManifestLastCheckedAt.\(bucket)"
+    }
   }
 
   /// 两次拉取的最小间隔。
@@ -185,7 +195,8 @@ struct CompatibilityManifestService {
     let bucket = CompatibilityManifest.cacheKey(for: appVersion)
     let cached = cachedVersions(appVersion: appVersion)
     let checkedAt = now()
-    let lastCheckedAt = defaults.object(forKey: Keys.lastCheckedAt) as? Date
+    let lastCheckedAtKey = Keys.lastCheckedAt(bucket: bucket)
+    let lastCheckedAt = defaults.object(forKey: lastCheckedAtKey) as? Date
     // 与 App 更新检查共用同一节流判定：包含设备时钟被往回调时重新检查的分支。
     guard
       AppUpdatePolicy.shouldCheck(
@@ -193,19 +204,18 @@ struct CompatibilityManifestService {
     else { return cached }
 
     let data = await fetch()
-    defaults.set(now(), forKey: Keys.lastCheckedAt)
+    defaults.set(now(), forKey: lastCheckedAtKey)
 
-    // 坏数据不覆盖缓存；合法清单只做并集，不删除已经见过的版本。
+    // 坏数据或远端已清理掉本段：沿用上次结果。远端还有本段：以远端为准，删掉的号随之撤销。
     guard let data, let fetched = CompatibilityManifest.versions(from: data, appVersion: appVersion)
     else { return cached }
 
-    let merged = Array(Set(cached).union(fetched)).sorted()
     var store = storedVersions()
-    store[bucket] = merged.map(\.description)
+    store[bucket] = fetched.map(\.description)
     if let encoded = try? JSONEncoder().encode(store) {
       defaults.set(encoded, forKey: Keys.versionsByTVVersion)
     }
-    return merged
+    return fetched
   }
 
   private func storedVersions() -> [String: [String]] {

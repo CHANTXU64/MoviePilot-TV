@@ -266,8 +266,8 @@ struct SystemView: View {
         Text(description)
           .foregroundStyle(.secondary)
           .multilineTextAlignment(.center)
-          // 出现状态区时说明文字少留两行（状态一句最多折两行），避免把内容挤出屏幕。
-          .lineLimit(statusLines.isEmpty ? 5 : 3)
+          // 最长的根页面说明约 5 行，状态区出现时也保留 5 行，只缩小上方间距，避免说明被截断。
+          .lineLimit(5)
           .frame(maxWidth: 600)
           .padding(.top, statusLines.isEmpty ? 58 : 26)
       }

@@ -192,7 +192,8 @@ class SystemViewModel: ObservableObject {
     do {
       let settings = try await apiService.fetchSettings()
       guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
-      backendVersion = normalizedBackendVersion(settings.BACKEND_VERSION) ?? backendVersion
+      // 与 `$settings` 订阅同一规则：读到设置但版本号为空时清空，不保留旧版本。
+      backendVersion = normalizedBackendVersion(settings.BACKEND_VERSION)
     } catch {
       guard !(error is CancellationError), apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
       Logger.warning("重新读取后端版本失败: \(error.localizedDescription)")
@@ -446,7 +447,8 @@ class SystemViewModel: ObservableObject {
     do {
       let settings = try await apiService.fetchSettings()
       guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
-      self.backendVersion = normalizedBackendVersion(settings.BACKEND_VERSION) ?? backendVersion
+      // 与 `$settings` 订阅同一规则：读到设置但版本号为空时清空，不保留旧版本。
+      self.backendVersion = normalizedBackendVersion(settings.BACKEND_VERSION)
     } catch {
       Logger.error("[SystemViewModel] 获取公开后端版本号失败: \(error)")
     }

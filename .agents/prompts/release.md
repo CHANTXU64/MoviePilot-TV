@@ -15,7 +15,7 @@
 5. Release Notes 必须使用本文固定格式，并与代码内对应版本的 Changelog 内容一致，不要临场模仿或二次改写。
 6. AI 不得为了“完成任务”而跳过 Changelog 内容确认、新版本信息同步和正式发布确认；GitHub 发布动作必须发生在新版本信息已直接提交并推送到 `main`，且用户再次明确确认正式发布之后。
 7. 发布版本号必须同时同步 README 与 Xcode 工程版本号，不能只改其中一个。
-8. 正式发布是 `AGENTS.md` Git 工作流的唯一例外：用户确认 Release Notes 后，发布专属的新版本信息改动必须直接在最新 `main` 上完成，不要创建发布分支或 Pull Request。新版本信息包括 `MoviePilot-TV/Models/AppChangelog.swift` 的新条目及对应版本断言、README 版本标记和工程级共享的 `MARKETING_VERSION`（主 App 与 Top Shelf 扩展继承）；commit、Push 和创建 GitHub Release 仍分别需要用户明确授权。该例外不适用于其他任务。
+8. 正式发布是 `AGENTS.md` Git 工作流的唯一例外：用户确认 Release Notes 后，发布专属的新版本信息改动必须直接在最新 `main` 上完成，不要创建发布分支或 Pull Request。新版本信息包括 `MoviePilot-TV/Models/AppChangelog.swift` 的新条目及对应版本断言、README 版本标记、工程级共享的 `MARKETING_VERSION`（主 App 与 Top Shelf 扩展继承）和仓库根 `compatibility.json` 里本次发布版本的新条目；commit、Push 和创建 GitHub Release 仍分别需要用户明确授权。该例外不适用于其他任务。
 9. `MoviePilot-TV/Models/AppChangelog.swift` 是版本说明的单一事实来源。新版本条目必须先由用户确认内容，再与 README、Xcode 工程版本号一起直接写入最新 `main`；不得为这些发布专属改动创建普通功能分支或 Pull Request。待发布的业务功能仍必须事先按普通工作流合并到 `main`。
 
 ## 发布模式判断
@@ -30,7 +30,7 @@
 4. 收集从上一个版本到当前发布目标分支的变更。
 5. 按本文「起草」规则生成 Changelog 草稿。先对照上一已发布版本和已有更新说明，只写用户能看出的差别。`更新内容` 标题下最前面的摘要条目用于弹窗，后续小节是完整说明。
 6. 将草稿发给用户确认。
-7. 用户确认内容后，先确认本地 `main` 与远端 `main` 一致，再直接在 `main` 把该版本作为 `AppChangelog.entries` 的第一项写入代码，同步 README 和工程级共享的 `MARKETING_VERSION`（主 App 与 Top Shelf 扩展继承），并补充或更新对应版本断言；不要创建发布分支或 Pull Request。
+7. 用户确认内容后，先确认本地 `main` 与远端 `main` 一致，再直接在 `main` 把该版本作为 `AppChangelog.entries` 的第一项写入代码，同步 README、工程级共享的 `MARKETING_VERSION`（主 App 与 Top Shelf 扩展继承）和 `compatibility.json` 的本版本条目，并补充或更新对应版本断言；不要创建发布分支或 Pull Request。
 8. 按 `AGENTS.md` 完成验证；commit 和 Push 必须分别取得用户明确授权，并直接发生在 `main`。
 9. 新版本信息未提交并推送到 `main` 前，不得创建 GitHub Release；创建 Release 仍需用户再次明确确认。
 
@@ -64,13 +64,20 @@
    - `version` 必须与发布版本号完全一致，`releaseDate` 使用发布日期。
    - `compatibleMoviePilotVersion` 只保存本版最新已登记的一个版本号，例如 `v3.1.9`。自 v0.4.0 起支持向后兼容后，用户看到的兼容摘要写区间，不要把区间写进这个字段。
    - 不要在正式发布阶段临时改写已确认的 `highlights`、`updates`、`fixes` 或 `optimizations`。
+4. `compatibility.json`
+   - 为本次发布版本加一条三段 `tvVersion` 记录（不带 `v`，例如 `0.3.1`），随其他新版本信息一起直接写入最新 `main`。
+   - 数组至少包含本版内置登记表的最新版本，与 `compatibleMoviePilotVersion` 一致。
+   - 上一个 TV 版本在清单里登记、但本版内置登记表没有的 MoviePilot 版本，按下一节「兼容清单维护」第 2 条确认后才能抄进来；确认不了就不抄，并在给用户的发布草稿里列出。
 
 ## 兼容清单维护
 
-1. 发布新的 TV 补丁版本后，在仓库根 `compatibility.json` 里为它加一条 `tvVersion` 记录，数组里抄上上一个版本已验证的 MoviePilot 精确版本，再按需要追加。
-2. 验证了新的 MoviePilot 版本时，只改这个文件并提交到 `main`，不需要发 TV 版；数组只追加已验证的号，不要用新号覆盖旧号。
-3. 清单只保留最近 3 个 TV 版本或最近 2 个月的条目即可：App 端会按 TV 版本永久累积，删掉旧条目不会影响已经拉取过的客户端。
-4. 远端清单只影响设置页展示；功能门禁和“版本过低”弹窗仍由内置登记表决定。
+1. 正式发布时新增本版本条目，按上一节「版本号同步清单」第 4 条随新版本信息直接写入 `main`。这是 `compatibility.json` 唯一可以直接提交 `main` 的情况。
+2. 新 TV 版本不能无条件继承上一个 TV 版本的登记：只有确认本版 TV 相对上一个版本的实际改动（新增或修改的接口调用、请求字段、返回字段、权限和订阅写回）没有破坏对应 MoviePilot 版本的兼容性，才能把那些号抄进来。不要求重新全量审计，只核对本次实际改动涉及的接口和业务合同。
+3. 发布之外验证了新的 MoviePilot 版本，只改 `compatibility.json`，不需要发 TV 版；仍按 `AGENTS.md` 的普通 Git 工作流从最新 `main` 建 `ai/xxx` 分支、提交 Pull Request，合并到 `main` 后客户端才拉得到。客户端会用对应段的数组整体替换本机结果，所以只追加已验证的号，不要用新号覆盖旧号，漏写旧号等于撤销；登记标准同 `docs/backend-version-compatibility.md`。
+4. 远端数组可以补登内置登记表遗漏的中间版本或热修复版本，也可以登记比内置最新版本更新的号；低于内置最早版本的号不会生效。
+5. 撤销错误登记：同样走普通分支和 Pull Request，从对应段的数组里删掉那个号并保留这一段；段已被清理的老 TV 版本，把这一段加回来、只列正确的号。
+6. 清单只保留最近 3 个 TV 版本或最近 2 个月的条目即可：远端没有某个 TV 版本的段时，客户端沿用上次拉取的结果，删掉旧段不会影响已经拉取过的客户端。
+7. 远端清单只影响设置页展示；功能门禁和“版本过低”弹窗仍由内置登记表决定。
 
 ## Release Notes 固定格式
 
@@ -205,7 +212,7 @@ Release Notes 必须使用下面的固定 Markdown 格式。不得自行更改�
 1. 确认用户已提供版本号。
 2. 确认待发布的业务功能已经按普通分支/PR 流程合并到最新 `main`；不要为新版本信息另建分支或 Pull Request。
 3. 确认用户已审核并批准 Release Notes 内容。
-4. 直接在最新 `main` 写入对应 `AppChangelogEntry`，同步 README、工程级共享的 `MARKETING_VERSION`（主 App 与 Top Shelf 扩展继承） 和对应版本断言。
+4. 直接在最新 `main` 写入对应 `AppChangelogEntry`，同步 README、工程级共享的 `MARKETING_VERSION`（主 App 与 Top Shelf 扩展继承）、`compatibility.json` 的本版本条目和对应版本断言。
 5. 确认测试/CI 状态满足发布门禁。版本信息改动先看业务提交和对应 PR CI；已经通过时只跑 `python3 scripts/test-tvos.py --only-testing MoviePilot-TV-Tests/AppChangelogTests`。按实际看到的提交、CI 和这次测试范围记录。对不上或还有其他改动时，等 `python3 scripts/test-tvos.py --full` 结束。
 6. 取得用户对 commit、Push 的明确授权后，将新版本信息直接提交并推送 `main`。
 7. 再次取得用户创建 GitHub Release 的明确确认。

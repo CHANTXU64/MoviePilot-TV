@@ -25,8 +25,9 @@ final class CompatibilityManifestTests: XCTestCase {
 
   func testOtherTVSegmentsAreIgnored() {
     let data = ManifestFixture.document([("0.98", ["v3.2.15"]), ("1.0", ["v3.2.16"])])
-    XCTAssertEqual(
-      CompatibilityManifest.versions(from: data, appVersion: "v0.99.1")?.isEmpty, true)
+    XCTAssertNil(
+      CompatibilityManifest.versions(from: data, appVersion: "v0.99.1"),
+      "没有本机 TV 版本的段时不能替换本机结果")
     XCTAssertEqual(
       CompatibilityManifest.versions(from: data, appVersion: "v1.0.0")?.map(\.description),
       ["v3.2.16"])
@@ -63,30 +64,40 @@ final class CompatibilityManifestTests: XCTestCase {
       XCTAssertNil(CompatibilityManifest.versions(from: data, appVersion: "v0.99.1"))
     }
 
-    // 合法文档但没有匹配段：返回空数组，不能当成坏文档。
+    // 合法文档但没有匹配段：同样不能替换本机结果。
     let unmatched = ManifestFixture.document([("abc", ["v3.2.15"])])
+    XCTAssertNil(CompatibilityManifest.versions(from: unmatched, appVersion: "v0.99.1"))
+
+    // 有匹配段但数组为空：表示全部撤销，必须和“没有匹配段”区分开。
+    let revokedAll = ManifestFixture.document([("0.99", [])])
     XCTAssertEqual(
-      CompatibilityManifest.versions(from: unmatched, appVersion: "v0.99.1")?.isEmpty, true)
+      CompatibilityManifest.versions(from: revokedAll, appVersion: "v0.99.1")?.isEmpty, true)
   }
 
-  func testDisplayRegistryAddsOnlyNewerVersions() {
-    let current = BackendCompatibilityRegistry.current
+  func testDisplayRegistryAddsVerifiedVersionsAboveMinimum() {
+    // 内置表故意留出 v3.0.5、v3.0.7 两个空档，最早为 v3.0.4、最新为 v3.0.10-1。
+    let builtIn = BackendCompatibilityRegistry(
+      versions: ["v3.0.4", "v3.0.6", "v3.0.10-1"].map { MoviePilotVersion($0)! })
     let merged = CompatibilityManifest.displayRegistry(
-      adding: ["v3.2.14", "v3.2.15", "v3.2.16"].compactMap { MoviePilotVersion($0) },
-      to: current)
+      adding: ["v3.0.3", "v3.0.5", "v3.0.6", "v3.0.11"].compactMap { MoviePilotVersion($0) },
+      to: builtIn)
 
-    XCTAssertEqual(merged.latestVersion.description, "v3.2.16")
-    XCTAssertEqual(merged.minimumVersion, current.minimumVersion)
-    XCTAssertEqual(merged.status(for: "v3.2.15"), .registered)
-    XCTAssertEqual(merged.status(for: "v3.2.16"), .registered)
-    XCTAssertEqual(current.status(for: "v3.2.16"), .newerThanRegistry, "内置登记表不能被改动")
+    XCTAssertEqual(merged.status(for: "v3.0.5"), .registered, "远端可以补登内置表遗漏的中间版本")
+    XCTAssertEqual(merged.status(for: "v3.0.11"), .registered)
+    XCTAssertEqual(merged.latestVersion.description, "v3.0.11")
+    XCTAssertEqual(merged.status(for: "v3.0.7"), .unregistered, "远端没列的空档仍按未登记")
+    XCTAssertEqual(merged.status(for: "v3.0.12"), .newerThanRegistry)
 
-    XCTAssertEqual(CompatibilityManifest.displayRegistry(adding: [], to: current), current)
+    XCTAssertEqual(merged.minimumVersion, builtIn.minimumVersion, "远端不能降低最早支持版本")
+    XCTAssertEqual(merged.status(for: "v3.0.3"), .belowMinimum, "设置页要和首页“版本过低”弹窗一致")
+    XCTAssertEqual(builtIn.status(for: "v3.0.5"), .unregistered, "内置登记表不能被改动")
+
+    XCTAssertEqual(CompatibilityManifest.displayRegistry(adding: [], to: builtIn), builtIn)
     XCTAssertEqual(
       CompatibilityManifest.displayRegistry(
-        adding: ["v3.2.14"].compactMap { MoviePilotVersion($0) }, to: current),
-      current,
-      "不高于内置上限的版本不生效")
+        adding: ["v3.0.3"].compactMap { MoviePilotVersion($0) }, to: builtIn),
+      builtIn,
+      "低于最早支持版本的号不生效")
   }
 }
 
@@ -128,47 +139,79 @@ final class CompatibilityManifestServiceTests: XCTestCase {
     XCTAssertEqual(counter.count, 2, "超过间隔后重新请求")
   }
 
-  func testCacheKeepsSeenVersionsAndBadManifestDoesNotReplaceIt() async throws {
+  func testRemoteSegmentReplacesCacheAndMissingSegmentKeepsIt() async throws {
     let suite = "CompatibilityManifestTests.\(UUID().uuidString)"
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
 
     var clock = Date(timeIntervalSince1970: 1_800_000_000)
     let appVersion = ManifestFixture.appVersion
-    func service(_ data: Data) -> CompatibilityManifestService {
-      CompatibilityManifestService(defaults: defaults, now: { clock }, fetch: { data })
+    func refresh(_ data: Data) async -> [String] {
+      clock = clock.addingTimeInterval(CompatibilityManifestService.checkInterval + 1)
+      let service = CompatibilityManifestService(defaults: defaults, now: { clock }, fetch: { data })
+      return await service.refreshIfNeeded(appVersion: appVersion).map(\.description)
+    }
+    func cached() -> [String] {
+      CompatibilityManifestService(defaults: defaults)
+        .cachedVersions(appVersion: appVersion).map(\.description)
     }
 
-    let first = service(ManifestFixture.document([(ManifestFixture.appSegment, ["v3.2.17"])]))
-    let firstValue = await first.refreshIfNeeded(appVersion: appVersion)
-    XCTAssertEqual(firstValue.map(\.description), ["v3.2.17"])
+    let first = await refresh(
+      ManifestFixture.document([(ManifestFixture.appSegment, ["v3.2.16", "v3.2.17"])]))
+    XCTAssertEqual(first, ["v3.2.16", "v3.2.17"])
 
-    clock = clock.addingTimeInterval(CompatibilityManifestService.checkInterval + 1)
-    let broken = service(Data("not json".utf8))
-    let brokenValue = await broken.refreshIfNeeded(appVersion: appVersion)
-    XCTAssertEqual(brokenValue.map(\.description), ["v3.2.17"], "坏数据不能覆盖已生效的缓存")
+    let broken = await refresh(Data("not json".utf8))
+    XCTAssertEqual(broken, ["v3.2.16", "v3.2.17"], "坏数据不能覆盖已生效的缓存")
 
-    // 远端删掉了本机 TV 版本段：已经拉取过的结果必须继续保留。
-    clock = clock.addingTimeInterval(CompatibilityManifestService.checkInterval + 1)
-    let removedSegment = service(
-      ManifestFixture.document([("1.0", ["v3.2.18"])]))
-    let removedValue = await removedSegment.refreshIfNeeded(appVersion: appVersion)
-    XCTAssertEqual(removedValue.map(\.description), ["v3.2.17"], "远端删段不影响已拉取的客户端")
+    // 远端清理掉本机 TV 版本的段：已经拉取过的结果继续保留。
+    let removed = await refresh(ManifestFixture.document([("1.0", ["v3.2.18"])]))
+    XCTAssertEqual(removed, ["v3.2.16", "v3.2.17"], "远端删段不影响已拉取的客户端")
+    XCTAssertEqual(cached(), ["v3.2.16", "v3.2.17"])
 
-    // 永久累积：远端以后给更低或只给一个版本，也不能让已经见过的版本消失。
-    clock = clock.addingTimeInterval(CompatibilityManifestService.checkInterval + 1)
-    let lower = service(ManifestFixture.document([(ManifestFixture.appSegment, ["v3.2.16"])]))
-    let lowerValue = await lower.refreshIfNeeded(appVersion: appVersion)
-    XCTAssertEqual(lowerValue.map(\.description), ["v3.2.16", "v3.2.17"])
+    // 远端还有本段但删掉了 v3.2.17：撤销错误登记，本机结果跟着变。
+    let revoked = await refresh(
+      ManifestFixture.document([(ManifestFixture.appSegment, ["v3.2.16"])]))
+    XCTAssertEqual(revoked, ["v3.2.16"])
+    XCTAssertEqual(cached(), ["v3.2.16"])
 
-    clock = clock.addingTimeInterval(CompatibilityManifestService.checkInterval + 1)
-    let higher = service(
-      ManifestFixture.document([(ManifestFixture.appSegment, ["v3.2.18"])]))
-    let higherValue = await higher.refreshIfNeeded(appVersion: appVersion)
-    XCTAssertEqual(higherValue.map(\.description), ["v3.2.16", "v3.2.17", "v3.2.18"])
-    XCTAssertEqual(
-      higher.cachedVersions(appVersion: appVersion).map(\.description),
-      ["v3.2.16", "v3.2.17", "v3.2.18"])
+    // 数组清空：全部撤销，回到内置登记表。
+    let revokedAll = await refresh(ManifestFixture.document([(ManifestFixture.appSegment, [])]))
+    XCTAssertEqual(revokedAll, [])
+    XCTAssertEqual(cached(), [])
+
+    let readded = await refresh(
+      ManifestFixture.document([(ManifestFixture.appSegment, ["v3.2.16", "v3.2.18"])]))
+    XCTAssertEqual(readded, ["v3.2.16", "v3.2.18"])
+  }
+
+  func testThrottleIsTrackedPerTVVersion() async throws {
+    let suite = "CompatibilityManifestTests.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let clock = Date(timeIntervalSince1970: 1_800_000_000)
+    let counter = ManifestCallCounter()
+    let data = ManifestFixture.document([
+      ("0.98.3", ["v3.2.14"]), ("0.98.4", ["v3.2.15"]),
+    ])
+    let service = CompatibilityManifestService(
+      defaults: defaults,
+      now: { clock },
+      fetch: {
+        _ = counter.increment()
+        return data
+      })
+
+    let old = await service.refreshIfNeeded(appVersion: "0.98.3")
+    XCTAssertEqual(old.map(\.description), ["v3.2.14"])
+
+    // 刚升级 App：新版本那份还是空的，不能被旧版本刚拉过的时间挡住。
+    let upgraded = await service.refreshIfNeeded(appVersion: "0.98.4")
+    XCTAssertEqual(upgraded.map(\.description), ["v3.2.15"])
+    XCTAssertEqual(counter.count, 2)
+
+    _ = await service.refreshIfNeeded(appVersion: "0.98.4")
+    XCTAssertEqual(counter.count, 2, "同一 TV 版本仍按 12 小时节流")
   }
 
   func testThrottleRechecksWhenClockRolledBack() async throws {
