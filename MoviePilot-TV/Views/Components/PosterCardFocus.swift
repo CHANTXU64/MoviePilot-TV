@@ -54,6 +54,11 @@ enum PosterCardFocus {
     focusedVerticalGrowth(forImageSize: size).rounded(.up) + 8
   }
 
+  /// 页头控件不上移时，在已有间距之外还要补多少。只有文字标题的行靠标题自己上移，不需要补。
+  static func extraTopClearance(forImageSize size: CGSize, existingInset: CGFloat) -> CGFloat {
+    max(0, topClearance(forImageSize: size) - existingInset)
+  }
+
   /// 竖排卡片聚焦时标题下移多少：跟着放大后的图片底边，保留 `focusedTextSpacing`。
   static func focusedTextOffset(forImageSize size: CGSize, stackSpacing: CGFloat = 10) -> CGFloat {
     max(0, focusedVerticalGrowth(forImageSize: size) - (stackSpacing - focusedTextSpacing))

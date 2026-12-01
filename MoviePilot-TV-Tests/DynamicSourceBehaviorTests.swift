@@ -981,7 +981,7 @@ final class DynamicSourceBehaviorTests: XCTestCase {
     XCTAssertTrue(exploreView.contains("case .custom: 0"))
     XCTAssertTrue(
       exploreView.contains(
-        ".focusable(hasFocusableFilters && focusedPickerIndex == nil && !isSaveDefaultFocused)")
+        "isEnabled: hasFocusableFilters && focusedPickerIndex == nil && !isSaveDefaultFocused,")
     )
 
     try assertDiscoveryGuardPrecedesFetch(

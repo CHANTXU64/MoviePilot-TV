@@ -8,26 +8,13 @@ struct ShelfPicker<Item: Identifiable>: View {
   let items: [Item]
   @Binding var selection: Item?
   let title: (Item) -> String
-  /// 放在页头上移的横排页头里时打开（详情页演员 / 职员行），按胶囊实际占到的宽度判断是否上移。
-  var liftsWithFocusedCard = false
 
   @FocusState private var focusedShelfId: Item.ID?
-  @FocusState private var isTopRedirectorFocused: Bool
-  @FocusState private var isBottomRedirectorFocused: Bool
 
   var body: some View {
     VStack(spacing: 0) {
       // 顶部焦点重定向器 - 捕获来自上方 CategoryPicker 的焦点
-      Color.clear
-        .frame(height: 1)
-        .focusable(focusedShelfId == nil)
-        .focused($isTopRedirectorFocused)
-        .onChange(of: isTopRedirectorFocused) { _, isFocused in
-          if isFocused {
-            focusedShelfId = selection?.id ?? items.first?.id
-            isTopRedirectorFocused = false
-          }
-        }
+      FocusRedirector(isEnabled: focusedShelfId == nil, redirect: focusSelectedChip)
 
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 20) {
@@ -42,24 +29,18 @@ struct ShelfPicker<Item: Identifiable>: View {
             .focused($focusedShelfId, equals: shelf.id)
           }
         }
-        .modifier(ShelfPickerFocusLift(isEnabled: liftsWithFocusedCard))
       }
       .scrollClipDisabled()
 
       // 底部焦点重定向器 - 捕获来自下方 MediaGrid 的焦点
-      Color.clear
-        .frame(height: 1)
-        .focusable(focusedShelfId == nil)
-        .focused($isBottomRedirectorFocused)
-        .onChange(of: isBottomRedirectorFocused) { _, isFocused in
-          if isFocused {
-            focusedShelfId = selection?.id ?? items.first?.id
-            isBottomRedirectorFocused = false
-          }
-        }
+      FocusRedirector(isEnabled: focusedShelfId == nil, redirect: focusSelectedChip)
     }
     // 焦点光晕超出按钮，盖住上方分段选择器。层级只抬这一行，不改按钮和焦点条的位置。
     .zIndex(1)
+  }
+
+  private func focusSelectedChip() {
+    focusedShelfId = selection?.id ?? items.first?.id
   }
 }
 
@@ -117,18 +98,5 @@ struct ShelfChip: View {
     .tint(appearance.tint)
     // 放在链尾：样式会再包一层，此处确保 trait 落在最终的可访问元素上。
     .accessibilityAddTraits(accessibilityTraits)
-  }
-}
-
-/// 只在调用方打开时挂页头上移，其他地方不测量、不上报。
-private struct ShelfPickerFocusLift: ViewModifier {
-  let isEnabled: Bool
-
-  func body(content: Content) -> some View {
-    if isEnabled {
-      content.focusLiftHeaderPart()
-    } else {
-      content
-    }
   }
 }

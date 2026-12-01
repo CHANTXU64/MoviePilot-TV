@@ -253,7 +253,7 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
 
   /// 页头与网格之间 `VStack` 已有 20pt，这里补足到海报聚焦后需要的距离。
   private static var gridTopInset: CGFloat {
-    max(0, PosterCardFocus.topClearance(forImageSize: MediaCard.defaultPosterSize) - 20)
+    PosterCardFocus.extraTopClearance(forImageSize: MediaCard.defaultPosterSize, existingInset: 20)
   }
 
   var body: some View {

@@ -1659,11 +1659,15 @@ struct MediaDetailView: View {
                   get: { creditKind },
                   set: { if let option = $0 { selectCreditKind(option) } }
                 ),
-                title: \.title,
-                liftsWithFocusedCard: true
+                title: \.title
               )
               .font(.callout)
               .padding(.leading, 81)
+              // 切换胶囊不上移，聚焦的人物卡长高后靠这段留白隔开。
+              .padding(
+                .bottom,
+                PosterCardFocus.extraTopClearance(forImageSize: PersonCard.imageSize, existingInset: 25)
+              )
             } else {
               Text(kind.title)
                 .font(.callout)

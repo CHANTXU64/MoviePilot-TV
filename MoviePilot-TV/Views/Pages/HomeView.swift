@@ -181,7 +181,6 @@ private struct MediaSectionView: View {
   @EnvironmentObject private var notificationManager: NotificationManager
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
   @FocusState private var focusedItemId: String?
-  @FocusState private var isTopRedirectorFocused: Bool
   @State private var hasRedirectedFocus: Bool = false
   @State private var imageAnchorId: String?
   /// 这一行的实例身份，焦点只交回起播的那一个。
@@ -195,6 +194,12 @@ private struct MediaSectionView: View {
 
   private var cardKind: ImageLoadWindow.HorizontalCardKind {
     content == .continueWatching ? .episode : .media
+  }
+
+  /// 服务器选择器不上移，聚焦的卡片长高后靠这段留白隔开；只有文字标题时标题自己上移，不用补。
+  private var headerControlClearance: CGFloat {
+    guard servers.count > 1 else { return 0 }
+    return PosterCardFocus.extraTopClearance(forImageSize: cardImageSize, existingInset: 25)
   }
 
   private var emptyText: String {
@@ -219,25 +224,18 @@ private struct MediaSectionView: View {
             }
           }
           .pickerStyle(.menu)
-          .focusLiftHeaderPart()
         }
       }
       .padding(.horizontal, 8)
       .focusSection()
+      .padding(.bottom, headerControlClearance)
 
       if isFirstRow {
         // 顶部焦点重定向器：确保在首次加载时来自标签栏的焦点进入第一个项目，然后禁用自身。
-        Color.clear
-          .frame(height: 1)
-          .focusable(!hasRedirectedFocus)
-          .focused($isTopRedirectorFocused)
-          .onChange(of: isTopRedirectorFocused) { _, isFocused in
-            if isFocused {
-              focusedItemId = items.first?.id
-              hasRedirectedFocus = true
-              isTopRedirectorFocused = false
-            }
-          }
+        FocusRedirector(isEnabled: !hasRedirectedFocus) {
+          focusedItemId = items.first?.id
+          hasRedirectedFocus = true
+        }
       }
 
       if items.isEmpty {
