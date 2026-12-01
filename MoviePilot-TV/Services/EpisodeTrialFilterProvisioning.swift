@@ -55,13 +55,30 @@ nonisolated enum EpisodeTrialFilterProvisioning {
     } + [Rule(id: fallbackRuleID, name: "TV试看-兜底", include: nil, seeders: nil)]
   }
 
+  /// 规则组状态的说明文字，设置页和试看弹窗共用。
+  enum Notice {
+    static let deletedTitle = "试看规则组已删除"
+    static let deletedAlert =
+      "自动添加的「\(groupName)」规则组已在 MoviePilot 上删除，不会再自动添加。这次试看按 MoviePilot 默认订阅规则搜索。"
+      + "需要的话可以到 设置 > 订阅 > 试看订阅规则 手动添加，或在 MoviePilot 网页端自己配置规则组。"
+    static let present = "「\(groupName)」规则组按做种人数和分辨率优先选下载快的资源，可以在 MoviePilot 网页端调整。"
+    static let deleted =
+      "自动添加的「\(groupName)」规则组已在 MoviePilot 上删除，不会再自动添加，试看按 MoviePilot 默认订阅规则搜索。"
+      + "需要的话可以按「\(addTitle)」重新添加。"
+    static let missing = "MoviePilot 上还没有「\(groupName)」规则组，试看按 MoviePilot 默认订阅规则搜索。可以按「\(addTitle)」添加。"
+    static let addFailed = "没有添加成功，请稍后重试，或在 MoviePilot 网页端添加。"
+    static let addTitle = "添加试看规则组"
+  }
+
+  /// 用户在 Web 端改过的组照用，但只有确定它对所有剧集生效时才放宽画质：
+  /// 限定了别的媒体类型或某个分类时，MoviePilot 会对不匹配的剧跳过这个组，放宽画质就等于没有任何限制。
+  static func appliesToEveryDrama(_ group: FilterRuleGroup) -> Bool {
+    let mediaType = group.media_type ?? ""
+    return (mediaType.isEmpty || mediaType == "电视剧") && (group.category ?? "").isEmpty
+  }
+
   /// 规则组内容。媒体类型限定电视剧，试看只针对剧集。
   static var group: FilterRuleGroup {
     FilterRuleGroup(name: groupName, rule_string: ruleString, media_type: "电视剧", category: nil)
-  }
-
-  /// 服务器上的同名组是否就是这里定义的内容。
-  static func isCurrent(_ group: FilterRuleGroup) -> Bool {
-    group.rule_string == ruleString && group.media_type == "电视剧"
   }
 }

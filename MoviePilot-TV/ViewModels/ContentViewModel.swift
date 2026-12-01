@@ -592,6 +592,8 @@ class ContentViewModel: ObservableObject {
     do {
       let settings = try await apiService.fetchSettings()
       guard currentBackendVersionCheckKey() == checkKey else { return }
+      // 试看可用时在后台补齐默认过滤规则，试看本身不等它。
+      apiService.sessionScope.episodeTrial.setUpFilterRulesIfAvailable()
       // 每次刷新重新评估精确版本；同一服务器、同一后端版本的已确认提示由持久化记录去重。
       presentBackendVersionWarning(
         Self.backendVersionWarning(for: settings.BACKEND_VERSION, registry: compatibilityRegistry),

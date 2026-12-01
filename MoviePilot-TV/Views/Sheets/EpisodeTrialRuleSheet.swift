@@ -24,6 +24,12 @@ struct EpisodeTrialRuleSheet: View {
           .font(.caption)
           .foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
+        if let notice = trialGroupNotice {
+          Text(notice)
+            .font(.caption)
+            .foregroundStyle(viewModel.addTrialGroupFailed ? .red : .secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
     } actions: {
@@ -33,6 +39,18 @@ struct EpisodeTrialRuleSheet: View {
         retry: viewModel.loadErrorMessage == nil ? nil : { Task { await viewModel.load() } }
       ) {
         isSaveFocused = true
+      }
+      if case .missing = viewModel.trialGroupStatus {
+        SheetActionButton(
+          title: EpisodeTrialFilterProvisioning.Notice.addTitle, systemImage: AppSymbol.addFilterGroup,
+          loadingTitle: "添加中", isLoading: viewModel.isAddingTrialGroup
+        ) {
+          Task {
+            await viewModel.addTrialGroup()
+            // 添加成功后按钮消失，焦点交给「保存」，不让它落空。
+            if viewModel.trialGroupStatus == .present { isSaveFocused = true }
+          }
+        }
       }
       SheetActionButton(
         title: "保存", systemImage: AppSymbol.save, loadingTitle: "加载中", isLoading: viewModel.isLoading,
@@ -46,16 +64,15 @@ struct EpisodeTrialRuleSheet: View {
         unspecifiedChoiceTitle: EpisodeTrialRuleViewModel.unspecifiedChoiceTitle)
     }
     .task { await viewModel.load() }
-    .alert(
-      "试看规则没有自动配置",
-      isPresented: Binding(
-        get: { viewModel.provisioningMessage != nil },
-        set: { if !$0 { viewModel.provisioningMessage = nil } }
-      )
-    ) {
-      Button("好") { viewModel.provisioningMessage = nil }
-    } message: {
-      Text((viewModel.provisioningMessage ?? "") + "。试看会先用 MoviePilot 的默认规则搜索，之后可以在 MoviePilot 网页端手动配置规则组。")
+  }
+
+  private var trialGroupNotice: String? {
+    if viewModel.addTrialGroupFailed { return EpisodeTrialFilterProvisioning.Notice.addFailed }
+    switch viewModel.trialGroupStatus {
+    case .present: return EpisodeTrialFilterProvisioning.Notice.present
+    case .missing(let wasDeleted):
+      return wasDeleted ? EpisodeTrialFilterProvisioning.Notice.deleted : EpisodeTrialFilterProvisioning.Notice.missing
+    case nil: return nil
     }
   }
 }

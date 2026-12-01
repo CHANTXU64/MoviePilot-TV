@@ -1,18 +1,19 @@
 import Foundation
 
-/// 在 MoviePilot 上补齐试看默认过滤规则。
+/// 在 MoviePilot 上补齐试看默认过滤规则。登录后试看可用时在后台跑一次（自动添加过后被删就不再自动跑），
+/// 设置页也可以手动添加。试看本身不等它。
 ///
-/// 幂等：只创建缺失的规则和规则组；已存在的对象一律保留，不覆盖用户在 Web 端的调整。
-/// 每次写入前核对会话快照和期限，切账号或超过等待期限后不再继续写。
+/// 幂等：只创建缺失的规则和规则组；已存在的对象一律保留、照用，不覆盖用户在 Web 端的调整。
+/// 每次写入前核对会话快照，切账号后不再继续写。
 /// 规则写接口从 MoviePilot v3.0.0 就存在（`POST /rule/custom`、`POST /rule/groups`），
 /// 而试看入口本身要求 v3.2.10，所以调用方只需通过试看门禁，不需要额外的版本判断。
 @MainActor
 final class EpisodeTrialFilterProvisioner {
   /// 单次补齐的结果。
   enum Outcome: Equatable {
-    /// 规则和规则组都已是最新。
+    /// 规则组已在服务器上（刚建好，或原本就有）。
     case ready
-    /// 没有超管权限、版本不满足、会话变化或超过期限，没有继续写入。
+    /// 没有超管权限、版本不满足或会话变化，没有继续写入。
     case skipped
     /// 写入失败，说明给用户看。
     case failed(String)
@@ -28,16 +29,14 @@ final class EpisodeTrialFilterProvisioner {
   }
 
   /// 补齐试看默认规则。失败时不抛错：部分写入会在下次调用时按幂等补齐。
-  ///
-  /// `deadline` 只在两次写入之间检查，所以等待上限是期限加一次在途请求；超过后立即停止，不继续写剩下的规则。
-  func ensure(deadline: Duration) async -> Outcome {
+  func ensure() async -> Outcome {
     guard api.canRequestSuperUserEndpoints,
       EpisodeTrialAvailability.supports(backendVersion: api.settings?.BACKEND_VERSION)
     else {
       return .skipped
     }
     do {
-      return try await provision(deadline: deadline)
+      return try await provision()
     } catch is CancellationError {
       return .skipped
     } catch {
@@ -46,49 +45,27 @@ final class EpisodeTrialFilterProvisioner {
     }
   }
 
-  private func provision(deadline: Duration) async throws -> Outcome {
-    let clock = ContinuousClock()
-    let started = clock.now
-    func secondsLeft() -> TimeInterval {
-      let remaining = deadline - (clock.now - started)
-      let components = remaining.components
-      return TimeInterval(components.seconds) + TimeInterval(components.attoseconds) / 1e18
-    }
-    func checkDeadline() throws {
-      guard !Task.isCancelled, secondsLeft() > 0 else { throw CancellationError() }
-    }
-    /// 单次请求最多用剩余时间，让两个读取和在途写入也受期限约束。
-    func requestTimeout() -> TimeInterval { max(0.5, secondsLeft()) }
-
-    let customRules = try await api.fetchCustomFilterRules(timeout: requestTimeout())
-    let groups = try await api.fetchFilterRuleGroups(timeout: requestTimeout())
-    try checkSession()
-
-    // 只创建缺失的对象，不覆盖服务器上已有的同名规则和规则组：
-    // 管理员可能已经在 Web 调整过它们并用于普通订阅，覆盖会连带改变那些订阅的选种行为。
-    let existingRuleIDs = Set(customRules.map(\.id))
-    for expected in EpisodeTrialFilterProvisioning.rules {
-      try checkDeadline()
-      try checkSession()
-      guard !existingRuleIDs.contains(expected.id) else { continue }
-      try await api.createCustomFilterRule(
-        id: expected.id, name: expected.name, include: expected.include, seeders: expected.seeders,
-        timeout: requestTimeout())
-    }
-
+  private func provision() async throws -> Outcome {
     let group = EpisodeTrialFilterProvisioning.group
-    try checkDeadline()
+    // 组已存在就照用：用户在 Web 端改过（包括删掉组里不用的规则）也不覆盖、不补建。
+    if try await api.fetchFilterRuleGroups().contains(where: { $0.name == group.name }) { return .ready }
+    let customRules = try await api.fetchCustomFilterRules()
     try checkSession()
-    if let current = groups.first(where: { $0.name == group.name }) {
-      // 组已存在但不一定是本 App 定义的内容（用户改过、配置恢复或旧版本留下）。
-      // 不覆盖用户对象；内容对不上时不把它写进试看订阅，交给调用方降级。
-      return EpisodeTrialFilterProvisioning.isCurrent(current) ? .ready : .skipped
+
+    // 只创建缺失的规则，不覆盖服务器上已有的同名规则：管理员可能在 Web 调整过它们。
+    let existingRuleIDs = Set(customRules.map(\.id))
+    for expected in EpisodeTrialFilterProvisioning.rules where !existingRuleIDs.contains(expected.id) {
+      try checkSession()
+      try await api.createCustomFilterRule(
+        id: expected.id, name: expected.name, include: expected.include, seeders: expected.seeders)
     }
-    try await api.createFilterRuleGroup(group, timeout: requestTimeout())
+
+    try checkSession()
+    try await api.createFilterRuleGroup(group)
     return .ready
   }
 
   private func checkSession() throws {
-    guard api.isSessionUnchanged(from: session) else { throw CancellationError() }
+    guard !Task.isCancelled, api.isSessionUnchanged(from: session) else { throw CancellationError() }
   }
 }

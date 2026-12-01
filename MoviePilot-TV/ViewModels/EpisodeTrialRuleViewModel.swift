@@ -21,8 +21,16 @@ final class EpisodeTrialRuleViewModel: ObservableObject {
   @Published private(set) var isLoading = false
   @Published private(set) var loadErrorMessage: String?
   @Published private(set) var saveErrorMessage: String?
-  /// 自动配置默认过滤规则失败时的说明；只提示一次，之后静默沿用默认规则。
-  @Published var provisioningMessage: String?
+  /// 服务器上的试看规则组状态；没加载出来时为 nil。
+  @Published private(set) var trialGroupStatus: TrialGroupStatus?
+  @Published private(set) var isAddingTrialGroup = false
+  @Published private(set) var addTrialGroupFailed = false
+
+  enum TrialGroupStatus: Equatable {
+    case present
+    /// 服务器上没有；`wasDeleted` 表示自动添加过、后来被删了。
+    case missing(wasDeleted: Bool)
+  }
 
   private let service: EpisodeTrialService
   private let apiService: APIService
@@ -35,8 +43,7 @@ final class EpisodeTrialRuleViewModel: ObservableObject {
     self.apiService = apiService
   }
 
-  /// 读取站点、下载器、目录和规则组作为可选值。失败时已保存的值照样保留，可以重试。
-  /// 同时补齐默认过滤规则：失败只提示一次，之后沿用 MoviePilot 默认规则。
+  /// 读取站点、下载器、目录和规则组作为可选值。失败时已保存的值照样保留，可以重试。打开设置页本身不写服务器。
   func load() async {
     guard !isLoading else { return }
     isLoading = true
@@ -53,8 +60,10 @@ final class EpisodeTrialRuleViewModel: ObservableObject {
       options = SubscribeRuleOptions(
         sites: loaded.0.filter { $0.is_active?.value == true }, downloaders: loaded.1,
         savePaths: SubscribeRuleChoices.savePaths(from: loaded.2), filterGroups: loaded.3)
-      // 默认组只在真正试看时创建；这里补进候选，避免它被当成失效选择或被误清。
-      if !options.filterGroups.contains(where: { $0.name == EpisodeTrialFilterProvisioning.groupName }) {
+      let hasTrialGroup = loaded.3.contains { $0.name == EpisodeTrialFilterProvisioning.groupName }
+      trialGroupStatus = hasTrialGroup ? .present : .missing(wasDeleted: service.hasAddedFilterGroup)
+      // 服务器上没有时也补进候选，避免已保存的选择被当成失效而清掉；之后添加回来就能直接用。
+      if !hasTrialGroup {
         options.filterGroups.append(FilterRuleGroup(name: EpisodeTrialFilterProvisioning.groupName))
       }
     } catch is CancellationError {
@@ -64,8 +73,21 @@ final class EpisodeTrialRuleViewModel: ObservableObject {
       Logger.error("加载试看规则选项失败: \(error)")
       loadErrorMessage = "试看订阅规则的选项没有加载完整，请重试。"
     }
-    isLoading = false
-    presentProvisioningFailureIfNeeded()
+  }
+
+  /// 「添加试看规则组」：在 MoviePilot 上补建试看规则组和它用到的规则。
+  func addTrialGroup() async {
+    guard !isAddingTrialGroup else { return }
+    isAddingTrialGroup = true
+    defer { isAddingTrialGroup = false }
+    addTrialGroupFailed = false
+    let outcome = await service.addFilterRulesFromSettings()
+    if outcome == .ready {
+      trialGroupStatus = .present
+    } else {
+      Logger.warning("[试看] 手动添加试看规则组没有成功：\(outcome)")
+      addTrialGroupFailed = true
+    }
   }
 
   /// 返回是否已保存。服务随账号拆除后不会写入，避免存到另一个账号下。
@@ -78,19 +100,5 @@ final class EpisodeTrialRuleViewModel: ObservableObject {
       saveErrorMessage = "试看订阅规则没有保存，请关闭后重新打开。"
       return false
     }
-  }
-
-  /// 规则组由试看流程按需创建；这里只把最近一次失败提示一次，打开设置页本身不写服务器。
-  private func presentProvisioningFailureIfNeeded() {
-    guard let message = service.filterProvisioningFailure else { return }
-    let key = Self.provisioningNoticeKey(apiService: apiService)
-    guard !UserDefaults.standard.bool(forKey: key) else { return }
-    UserDefaults.standard.set(true, forKey: key)
-    provisioningMessage = message
-  }
-
-  /// 提示标记按服务器和账号分开，换账号后重新提示一次。
-  private static func provisioningNoticeKey(apiService: APIService) -> String {
-    "episodeTrialFilterProvisioningNotified.\(apiService.profileKey ?? "anonymous")"
   }
 }

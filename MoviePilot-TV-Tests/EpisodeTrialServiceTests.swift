@@ -1595,18 +1595,182 @@ final class EpisodeTrialServiceTests: XCTestCase {
 
   // MARK: - 规则
 
-  /// 默认试看规则会先在服务器上补齐 5 条自定义规则和 1 个规则组，订阅再引用这个组。
-  func testTrialProvisionsDefaultPriorityRulesBeforeWritingSubscription() async throws {
+  /// 补好规则后，试看订阅引用试看组，排在继承的默认组之后；试看时只读，不再写规则。
+  func testTrialUsesPriorityGroupAfterSetup() async throws {
+    backend.reset()
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, request in
+      let setup = await service.addFilterRules()
+      XCTAssertEqual(setup, .ready)
+      XCTAssertEqual(backend.createdRuleIDs.count, EpisodeTrialFilterProvisioning.rules.count)
+      XCTAssertEqual(backend.ruleGroupNames, [EpisodeTrialFilterProvisioning.groupName])
+      let writes = backend.ruleWriteAttemptCount
+      let start = await service.start(request)
+      XCTAssertEqual(start, .searching)
+      XCTAssertEqual(backend.ruleWriteAttemptCount, writes, "试看时不写规则")
+      let searched = try XCTUnwrap(backend.searched.first)
+      XCTAssertEqual(
+        searched["filter_groups"] as? [String], ["MP默认组", EpisodeTrialFilterProvisioning.groupName],
+        "试看组排在继承的默认组之后，继承的组照样筛选")
+      XCTAssertEqual(searched["quality"] as? String, "", "试看组生效时放宽画质")
+    }
+  }
+
+  /// 后台补齐只在试看可用时跑：管理员、版本够才写；同一会话只跑一次。
+  func testBackgroundSetupRunsOnceWhenTrialIsAvailable() async throws {
+    backend.reset()
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, _ in
+      service.setUpFilterRulesIfAvailable()
+      for _ in 0..<300 where backend.ruleGroupNames.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+      XCTAssertEqual(backend.ruleGroupNames, [EpisodeTrialFilterProvisioning.groupName])
+      let writes = backend.ruleWriteAttemptCount
+      service.setUpFilterRulesIfAvailable()
+      try await Task.sleep(for: .milliseconds(200))
+      XCTAssertEqual(backend.ruleWriteAttemptCount, writes, "本会话已经补好，不再重复")
+    }
+
+    backend.reset()
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB"), superUser: false) { _, service, _, _ in
+      service.setUpFilterRulesIfAvailable()
+      try await Task.sleep(for: .milliseconds(200))
+      XCTAssertEqual(backend.ruleWriteAttemptCount, 0, "非管理员不写服务器配置")
+    }
+  }
+
+  /// 服务器上还没有试看组（没补上或被删了）：试看不等、不建，只去掉试看组，保留继承的组和画质限制。
+  func testTrialWithoutPriorityGroupKeepsMoviePilotDefaults() async throws {
     backend.reset()
     try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, request in
       let start = await service.start(request)
       XCTAssertEqual(start, .searching)
-      XCTAssertEqual(backend.createdRuleIDs.count, EpisodeTrialFilterProvisioning.rules.count)
-      XCTAssertEqual(backend.ruleGroupNames, [EpisodeTrialFilterProvisioning.groupName])
+      XCTAssertEqual(backend.ruleWriteAttemptCount, 0, "试看时不建规则")
       let searched = try XCTUnwrap(backend.searched.first)
+      let groups = searched["filter_groups"] as? [String] ?? []
+      XCTAssertFalse(groups.contains(EpisodeTrialFilterProvisioning.groupName), "不引用不存在的组")
+      XCTAssertTrue(groups.contains("MP默认组"), "不能清掉继承的默认过滤组")
+      XCTAssertEqual(searched["quality"] as? String, "MP 默认质量", "没用上试看组时保留画质限制")
+    }
+  }
+
+  /// 打开设置页只读取候选项，不在服务器上创建规则。
+  func testOpeningRuleEditorDoesNotWriteProvisioning() async throws {
+    backend.reset()
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { api, service, _, _ in
+      let editor = EpisodeTrialRuleViewModel(service: service, apiService: api)
+      await editor.load()
+      XCTAssertEqual(backend.ruleWriteAttemptCount, 0, "打开设置页不写服务器")
+    }
+  }
+
+  /// 服务器上的同名组被用户改过：不覆盖、不补建，照用。
+  func testModifiedGroupIsUsedAsIs() async throws {
+    backend.reset()
+    backend.seedRuleGroup(
+      name: EpisodeTrialFilterProvisioning.groupName, ruleString: "tvTrialSeeders70&1080P", mediaType: "动漫")
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, request in
+      let setup = await service.addFilterRules()
+      XCTAssertEqual(setup, .ready)
+      XCTAssertEqual(backend.ruleWriteAttemptCount, 0, "组已存在就不写，也不补建它下面的规则")
+      _ = await service.start(request)
+      let searched = try XCTUnwrap(backend.searched.first)
+      XCTAssertEqual(searched["filter_groups"] as? [String], ["MP默认组", EpisodeTrialFilterProvisioning.groupName])
       XCTAssertEqual(
-        searched["filter_groups"] as? [String], ["MP默认组", EpisodeTrialFilterProvisioning.groupName],
-        "补好的规则组排在继承的默认组之后，继承的组照样筛选")
+        searched["quality"] as? String, "MP 默认质量", "组被限定成动漫，对这部剧不一定生效，不放宽画质")
+    }
+  }
+
+  /// 本机试看规则没选试看组时不自动写服务器；重新选上并保存后才补。
+  func testBackgroundSetupWaitsUntilTrialGroupIsSelected() async throws {
+    backend.reset()
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB", filterGroups: nil)) { _, service, _, _ in
+      service.setUpFilterRulesIfAvailable()
+      try await Task.sleep(for: .milliseconds(200))
+      XCTAssertEqual(backend.ruleWriteAttemptCount, 0, "没选试看组不动服务器")
+      try service.saveRule(EpisodeTrialRule(sites: [7], include: "WEB"))
+      for _ in 0..<300 where backend.ruleGroupNames.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+      XCTAssertEqual(backend.ruleGroupNames, [EpisodeTrialFilterProvisioning.groupName], "选上并保存后补上")
+    }
+  }
+
+  /// 后台正在添加时按「添加试看规则组」：等后台这轮结束再看结果，不重复提交，也不报失败。
+  func testManualAddWaitsForBackgroundSetup() async throws {
+    backend.reset()
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, _ in
+      service.setUpFilterRulesIfAvailable()
+      let outcome = await service.addFilterRulesFromSettings()
+      XCTAssertEqual(outcome, .ready)
+      XCTAssertEqual(backend.ruleWriteAttemptCount, EpisodeTrialFilterProvisioning.rules.count + 1, "只建一次")
+    }
+  }
+
+  /// 自动添加过的组被删了：不再自动添加；下一次试看按默认规则走，并提示一次；手动添加后重新算。
+  func testDeletedGroupIsNotReAddedAndIsNoticedOnce() async throws {
+    backend.reset()
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { api, service, _, request in
+      let added = await service.addFilterRules()
+      XCTAssertEqual(added, .ready)
+      XCTAssertTrue(service.hasAddedFilterGroup)
+      backend.removeRuleGroup(name: EpisodeTrialFilterProvisioning.groupName)
+      let writes = backend.ruleWriteAttemptCount
+
+      service.setUpFilterRulesIfAvailable()
+      try await Task.sleep(for: .milliseconds(200))
+      XCTAssertEqual(backend.ruleWriteAttemptCount, writes, "删掉的组不再自动添加")
+
+      let start = await service.start(request)
+      XCTAssertEqual(start, .searching)
+      let searched = try XCTUnwrap(backend.searched.first)
+      XCTAssertFalse((searched["filter_groups"] as? [String] ?? []).contains(EpisodeTrialFilterProvisioning.groupName))
+      XCTAssertEqual(searched["quality"] as? String, "MP 默认质量")
+      XCTAssertTrue(service.takeFilterGroupDeletedNotice(), "发起试看后弹窗说明")
+      XCTAssertFalse(service.takeFilterGroupDeletedNotice(), "取过即清")
+
+      let editor = EpisodeTrialRuleViewModel(service: service, apiService: api)
+      await editor.load()
+      XCTAssertEqual(editor.trialGroupStatus, .missing(wasDeleted: true), "设置页说明是被删了")
+      await editor.addTrialGroup()
+      XCTAssertEqual(editor.trialGroupStatus, .present)
+      XCTAssertTrue(backend.ruleGroupNames.contains(EpisodeTrialFilterProvisioning.groupName), "手动添加回来")
+    }
+  }
+
+  /// 还没添加过（后台没补上）时试看不提示，设置页说明还没有并提供添加。
+  func testMissingGroupNeverAddedIsNotNoticed() async throws {
+    backend.reset()
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { api, service, _, request in
+      _ = await service.start(request)
+      XCTAssertFalse(service.takeFilterGroupDeletedNotice())
+      let editor = EpisodeTrialRuleViewModel(service: service, apiService: api)
+      await editor.load()
+      XCTAssertEqual(editor.trialGroupStatus, .missing(wasDeleted: false))
+    }
+  }
+
+  /// 补过一次之后只读不写；没有超管权限时完全不碰服务器配置；写入失败时记下说明。
+  func testProvisioningIsIdempotentAndSkippedWithoutSuperUser() async throws {
+    backend.reset()
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, _ in
+      let first = await service.addFilterRules()
+      XCTAssertEqual(first, .ready)
+      let writes = backend.ruleWriteAttemptCount
+      XCTAssertGreaterThan(writes, 0)
+      let second = await service.addFilterRules()
+      XCTAssertEqual(second, .ready)
+      XCTAssertEqual(backend.ruleWriteAttemptCount, writes, "补过之后不再重复写")
+    }
+
+    backend.reset()
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB"), superUser: false) { _, service, _, _ in
+      let outcome = await service.addFilterRules()
+      XCTAssertEqual(outcome, .skipped)
+      XCTAssertEqual(backend.ruleWriteAttemptCount, 0, "非超管不写服务器配置")
+    }
+
+    backend.reset()
+    backend.failRuleWrites(true)
+    defer { backend.failRuleWrites(false) }
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, _ in
+      guard case .failed = await service.addFilterRules() else { return XCTFail("写入失败要报告") }
+      XCTAssertFalse(service.hasAddedFilterGroup, "没加上不算添加过，之后还会自动再试")
     }
   }
 
@@ -1615,11 +1779,11 @@ final class EpisodeTrialServiceTests: XCTestCase {
     backend.reset()
     backend.setFilterGroups(inherited: nil, global: ["中字", "排除原盘"])
     try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, request in
+      _ = await service.addFilterRules()
       _ = await service.start(request)
       let searched = try XCTUnwrap(backend.searched.first)
       XCTAssertEqual(
         searched["filter_groups"] as? [String], ["中字", "排除原盘", EpisodeTrialFilterProvisioning.groupName])
-      XCTAssertEqual(searched["quality"] as? String, "", "试看组生效时放宽画质")
     }
   }
 
@@ -1628,6 +1792,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
     backend.reset()
     backend.setFilterGroups(inherited: nil, global: ["中字"], globalFails: true)
     try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, request in
+      _ = await service.addFilterRules()
       let start = await service.start(request)
       XCTAssertEqual(start, .searching)
       let searched = try XCTUnwrap(backend.searched.first)
@@ -1643,96 +1808,10 @@ final class EpisodeTrialServiceTests: XCTestCase {
     let rule = EpisodeTrialRule(
       sites: [7], include: "WEB", filterGroups: [EpisodeTrialFilterProvisioning.groupName, "我的组"])
     try await withService(rule: rule) { _, service, _, request in
+      _ = await service.addFilterRules()
       _ = await service.start(request)
       let searched = try XCTUnwrap(backend.searched.first)
       XCTAssertEqual(searched["filter_groups"] as? [String], ["我的组", EpisodeTrialFilterProvisioning.groupName])
-    }
-  }
-
-  /// 两季同时试看：后来的等同一次补齐的结果，都能用上试看组，规则也只建一次。
-  func testConcurrentProvisioningSharesOneRun() async throws {
-    backend.reset()
-    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, _ in
-      async let first = service.ensureFilterRules()
-      async let second = service.ensureFilterRules()
-      let outcomes = await [first, second]
-      XCTAssertEqual(outcomes, [.ready, .ready], "后来的不能因为撞车放弃试看组")
-      XCTAssertEqual(backend.ruleWriteAttemptCount, EpisodeTrialFilterProvisioning.rules.count + 1, "规则和组只建一次")
-    }
-  }
-
-  /// 打开设置页只读取候选项，不在服务器上创建规则；规则只在真正发起试看时补齐。
-  func testOpeningRuleEditorDoesNotWriteProvisioning() async throws {
-    backend.reset()
-    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { api, service, _, _ in
-      let editor = EpisodeTrialRuleViewModel(service: service, apiService: api)
-      await editor.load()
-      XCTAssertEqual(backend.ruleWriteAttemptCount, 0, "打开设置页不写服务器")
-    }
-  }
-
-  /// 降级时保留占位订阅从 MoviePilot 默认配置继承的过滤组，只剔除自动组。
-  func testFallbackKeepsInheritedFilterGroups() async throws {
-    backend.reset()
-    backend.failRuleWrites(true)
-    defer { backend.failRuleWrites(false) }
-    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, request in
-      _ = await service.start(request)
-      let searched = try XCTUnwrap(backend.searched.first)
-      let groups = searched["filter_groups"] as? [String] ?? []
-      XCTAssertFalse(groups.contains(EpisodeTrialFilterProvisioning.groupName), "不引用没配上的组")
-      XCTAssertTrue(groups.contains("MP默认组"), "不能清掉继承的默认过滤组")
-    }
-  }
-
-  /// 服务器上同名组内容不是试看定义（例如被改成只适用动漫）时不使用它，也不放宽画质。
-  func testMismatchedGroupFallsBackWithoutRelaxingQuality() async throws {
-    backend.reset()
-    backend.seedRuleGroup(
-      name: EpisodeTrialFilterProvisioning.groupName,
-      ruleString: "tvTrialSeeders70&1080P", mediaType: "动漫")
-    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, request in
-      _ = await service.start(request)
-      let searched = try XCTUnwrap(backend.searched.first)
-      let groups = searched["filter_groups"] as? [String] ?? []
-      XCTAssertFalse(groups.contains(EpisodeTrialFilterProvisioning.groupName))
-      XCTAssertEqual(searched["quality"] as? String, "MP 默认质量", "降级时保留后端默认画质限制")
-    }
-  }
-
-  /// 超管确认过之后不再重复写；没有超管权限时完全不碰服务器配置。
-  func testProvisioningIsIdempotentAndSkippedWithoutSuperUser() async throws {
-    backend.reset()
-    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, _ in
-      let first = await service.ensureFilterRules()
-      XCTAssertEqual(first, .ready)
-      let writes = backend.ruleWriteAttemptCount
-      XCTAssertGreaterThan(writes, 0)
-      let second = await service.ensureFilterRules()
-      XCTAssertEqual(second, .ready)
-      XCTAssertEqual(backend.ruleWriteAttemptCount, writes, "确认过之后不再重复写")
-    }
-
-    backend.reset()
-    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB"), superUser: false) { _, service, _, _ in
-      let outcome = await service.ensureFilterRules()
-      XCTAssertEqual(outcome, .skipped)
-      XCTAssertEqual(backend.ruleWriteAttemptCount, 0, "非超管不写服务器配置")
-    }
-  }
-
-  /// 规则补不上时试看照常进行，只是不引用那个组，退化为 MoviePilot 默认规则。
-  func testTrialFallsBackToMoviePilotDefaultsWhenProvisioningFails() async throws {
-    backend.reset()
-    backend.failRuleWrites(true)
-    defer { backend.failRuleWrites(false) }
-    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, request in
-      let start = await service.start(request)
-      XCTAssertEqual(start, .searching, "规则没配上也要继续试看")
-      XCTAssertGreaterThan(backend.ruleWriteAttemptCount, 0, "确实尝试过补齐，而不是直接跳过")
-      let searched = try XCTUnwrap(backend.searched.first)
-      let groups = searched["filter_groups"] as? [String] ?? []
-      XCTAssertFalse(groups.contains(EpisodeTrialFilterProvisioning.groupName), "不能引用没配上的组")
     }
   }
 
@@ -2060,11 +2139,15 @@ final class EpisodeTrialServiceTests: XCTestCase {
     api.replaceSessionForTesting(baseURL: "https://episode-trial.local", token: token.access_token, currentUser: token)
     api.settings = GlobalSettings(BACKEND_VERSION: "v3.2.10")
     let availability = availability ?? { _, _ in library }
+    // 规则按「之前已保存」放进存储再建服务，不经过 saveRule，免得保存触发后台补齐规则。
+    if let rule, let profileKey = api.profileKey {
+      defaults.set(try JSONEncoder().encode(rule), forKey: "episodeTrial.v2.\(profileKey).rule")
+    }
     let service = EpisodeTrialService(
       api: api, defaults: defaults, now: now, sleep: sleep ?? ScriptedSleeper().sleep,
       libraryScan: libraryScan ?? { _, _ in }, availability: availability)
     defer { service.tearDown() }
-    if let rule { try service.saveRule(rule) }
+    if let rule { XCTAssertEqual(service.rule, rule, "测试规则要按已保存读进来") }
     let request = try XCTUnwrap(EpisodeTrialRequest(
       media: media,
       episode: MoviePilotEpisode(TmdbEpisode(id: 234, episodeNumber: episodeNumber), season: season, index: episodeNumber - 1)
@@ -2311,6 +2394,8 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   /// 假后端上已有的规则组名称。
   var ruleGroupNames: [String] { lock.withLock { ruleGroups.compactMap { $0["name"] as? String } } }
   func failRuleWrites(_ fails: Bool) { lock.withLock { ruleWriteFails = fails } }
+  /// 模拟用户在 Web 端删掉规则组。
+  func removeRuleGroup(name: String) { lock.withLock { ruleGroups.removeAll { ($0["name"] as? String) == name } } }
   /// 设置默认订阅配置里的规则组和全局订阅规则组。
   func setFilterGroups(inherited: [String]?, global: [String]?, globalFails: Bool = false) {
     lock.withLock {
@@ -2596,6 +2681,11 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       return ["value": customRules]
     case ("GET", "system/setting/UserFilterRuleGroups"):
       return ["value": ruleGroups]
+    // 试看设置页的候选项：站点、目录给空列表（下载器沿用下面的下载器列表）。
+    case ("GET", "site/rss"):
+      return [Any]()
+    case ("GET", "system/setting/public/Directories"):
+      return ["value": [Any]()]
     case ("GET", "system/setting/SubscribeFilterRuleGroups"):
       guard !globalSubscribeGroupsFail else { throw URLError(.networkConnectionLost) }
       return ["value": globalSubscribeGroups.map { $0 as Any } ?? NSNull()]
@@ -2603,10 +2693,12 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       ruleWriteAttempts += 1
       guard !ruleWriteFails else { throw URLError(.networkConnectionLost) }
       var payload = try body(request)
-      if let id = payload["rule_id"] as? String {
-        customRules.removeAll { ($0["id"] as? String) == id }
-        payload["id"] = id
+      let id = payload["rule_id"] as? String
+      // 和 MoviePilot 一样拒绝重复的规则 ID。
+      if customRules.contains(where: { ($0["id"] as? String) == id }) {
+        return ["success": false, "message": "rule_id '\(id ?? "")' 已存在"]
       }
+      payload["id"] = id
       customRules.append(payload)
       return accepted
     case ("PUT", _) where path.hasPrefix("rule/custom/"):
@@ -2631,7 +2723,9 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       ruleWriteAttempts += 1
       guard !ruleWriteFails else { throw URLError(.networkConnectionLost) }
       let payload = try body(request)
-      ruleGroups.removeAll { ($0["name"] as? String) == (payload["name"] as? String) }
+      if ruleGroups.contains(where: { ($0["name"] as? String) == (payload["name"] as? String) }) {
+        return ["success": false, "message": "规则组名称已存在"]
+      }
       ruleGroups.append(payload)
       return accepted
     case ("PUT", _) where path.hasPrefix("rule/groups/"):

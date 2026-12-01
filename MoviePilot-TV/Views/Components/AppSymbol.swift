@@ -37,6 +37,8 @@ nonisolated enum AppSymbol {
   static let details = "info.circle"
   /// 订阅：订阅后会自动下载、可以观看，用加号表示「加进来」，不用爱心（容易误解成收藏）。
   static let subscribe = "plus.circle"
+  /// 在 MoviePilot 上添加试看规则组。
+  static let addFilterGroup = "plus.circle"
   static let unsubscribe = "minus.circle"
   /// 电视剧按季选择订阅。
   static let chooseSeasons = "list.bullet.circle"
