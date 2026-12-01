@@ -102,7 +102,7 @@ nonisolated struct EpisodeTrialRule: Codable, Equatable, Sendable {
     if searchByIMDb { draft.search_imdbid = 1 }
     draft.include = specified(include) ?? includeFallback
     if let exclude = specified(exclude) { draft.exclude = exclude }
-    if var groups = filterGroups, !groups.isEmpty {
+    if var groups = filterGroups {
       // MoviePilot 按数组顺序执行规则组，后一组会覆盖候选优先级；试看组必须最后执行：
       // 先让用户自己的组筛选候选，再由试看组给剩下的候选排序。
       if let index = groups.firstIndex(of: EpisodeTrialFilterProvisioning.groupName), index != groups.count - 1 {

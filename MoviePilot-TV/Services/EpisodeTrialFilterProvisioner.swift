@@ -65,30 +65,23 @@ final class EpisodeTrialFilterProvisioner {
     let groups = try await api.fetchFilterRuleGroups(timeout: requestTimeout())
     try checkSession()
 
+    // 只创建缺失的对象，不覆盖服务器上已有的同名规则和规则组：
+    // 管理员可能已经在 Web 调整过它们并用于普通订阅，覆盖会连带改变那些订阅的选种行为。
+    let existingRuleIDs = Set(customRules.map(\.id))
     for expected in EpisodeTrialFilterProvisioning.rules {
       try checkDeadline()
       try checkSession()
-      if let current = customRules.first(where: { $0.id == expected.id }) {
-        guard !EpisodeTrialFilterProvisioning.isCurrent(current, expected: expected) else { continue }
-        try await api.updateCustomFilterRule(
-          id: expected.id, name: expected.name, include: expected.include, seeders: expected.seeders,
-          timeout: requestTimeout())
-      } else {
-        try await api.createCustomFilterRule(
-          id: expected.id, name: expected.name, include: expected.include, seeders: expected.seeders,
-          timeout: requestTimeout())
-      }
+      guard !existingRuleIDs.contains(expected.id) else { continue }
+      try await api.createCustomFilterRule(
+        id: expected.id, name: expected.name, include: expected.include, seeders: expected.seeders,
+        timeout: requestTimeout())
     }
 
     let group = EpisodeTrialFilterProvisioning.group
     try checkDeadline()
     try checkSession()
-    if let current = groups.first(where: { $0.name == group.name }) {
-      guard !EpisodeTrialFilterProvisioning.isCurrent(current) else { return }
-      try await api.updateFilterRuleGroup(group, timeout: requestTimeout())
-    } else {
-      try await api.createFilterRuleGroup(group, timeout: requestTimeout())
-    }
+    guard !groups.contains(where: { $0.name == group.name }) else { return }
+    try await api.createFilterRuleGroup(group, timeout: requestTimeout())
   }
 
   private func checkSession() throws {

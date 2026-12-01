@@ -10,7 +10,7 @@ import Foundation
 /// 人数超过下载器的每种子连接上限后不再增加速度，所以最高档只到 400 等效人数。
 nonisolated enum EpisodeTrialFilterProvisioning {
   /// 规则组名；规则串和订阅的 `filter_groups` 都引用它。
-  static let groupName = "tvTrialAutoPriorityGroup"
+  static let groupName = "tvTrialAutoV1PriorityGroup"
 
   /// PT 站主流 WEB-DL 的单集相对大小（1080P = 1）。折算等效人数时使用。
   static let relativeSize: [Resolution: Double] = [
@@ -32,10 +32,10 @@ nonisolated enum EpisodeTrialFilterProvisioning {
 
     var ruleID: String {
       switch self {
-      case .p720: "tvTrialAutoRes720p"
-      case .p1080: "tvTrialAutoRes1080p"
-      case .p1440: "tvTrialAutoRes1440p"
-      case .p2160: "tvTrialAutoRes2160p"
+      case .p720: "tvTrialAutoV1Res720p"
+      case .p1080: "tvTrialAutoV1Res1080p"
+      case .p1440: "tvTrialAutoV1Res1440p"
+      case .p2160: "tvTrialAutoV1Res2160p"
       }
     }
 
@@ -51,7 +51,7 @@ nonisolated enum EpisodeTrialFilterProvisioning {
   }
 
   /// 兜底规则的 ID：没有任何条件，匹配所有还没被前面层级接住的资源。
-  static let fallbackRuleID = "tvTrialAutoFallback"
+  static let fallbackRuleID = "tvTrialAutoV1Fallback"
 
   /// 折算后该档该分辨率至少需要多少做种人。
   static func seeders(tier: Int, resolution: Resolution) -> Int {
@@ -64,7 +64,7 @@ nonisolated enum EpisodeTrialFilterProvisioning {
     Set(tiers.flatMap { tier in Resolution.allCases.map { seeders(tier: tier, resolution: $0) } }).sorted()
   }
 
-  static func seederRuleID(_ threshold: Int) -> String { "tvTrialAutoSeed\(threshold)" }
+  static func seederRuleID(_ threshold: Int) -> String { "tvTrialAutoV1Seed\(threshold)" }
 
   /// 规则串，从最高优先级层级排到兜底。
   static var ruleString: String {
@@ -109,17 +109,6 @@ nonisolated enum EpisodeTrialFilterProvisioning {
   /// 规则组内容。媒体类型限定电视剧，试看只针对剧集。
   static var group: FilterRuleGroup {
     FilterRuleGroup(name: groupName, rule_string: ruleString, media_type: "电视剧", category: nil)
-  }
-
-  /// 服务器上的规则是否已经和当前定义一致。
-  ///
-  /// 只把名字、包含和做种人数拉回试看定义；用户在这几条规则上补的排除、大小和发布时间保留。
-  /// 空串和后端一样按未配置处理，避免每次会话都因为空值反复写一次。
-  static func isCurrent(_ rule: CustomRule, expected: Rule) -> Bool {
-    let actualInclude = (rule.include ?? []).filter { !$0.isEmpty }
-    let expectedInclude = expected.include.map { [$0] } ?? []
-    return rule.name == expected.name && rule.seeders == expected.seeders
-      && actualInclude == expectedInclude
   }
 
   /// 规则组是否已经和当前定义一致。

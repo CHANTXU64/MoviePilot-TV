@@ -11,7 +11,7 @@ final class EpisodeTrialFilterProvisioningTests: XCTestCase {
   /// 5 档人数 × 4 分辨率 + 每分辨率无人数层 + 兜底。
   func testRuleStringIsLayeredFromFastestToFallback() {
     XCTAssertEqual(layers.count, 25)
-    XCTAssertEqual(layers.first, "tvTrialAutoSeed400&tvTrialAutoRes1080p")
+    XCTAssertEqual(layers.first, "tvTrialAutoV1Seed400&tvTrialAutoV1Res1080p")
     XCTAssertEqual(layers.last, EpisodeTrialFilterProvisioning.fallbackRuleID)
   }
 
@@ -26,8 +26,8 @@ final class EpisodeTrialFilterProvisioningTests: XCTestCase {
 
   /// 100 人 4K 等效 33 人，应排在 50 人 1080P（等效 50）后面。
   func testHundredSeeders4KIsRankedBelowFiftySeeders1080p() throws {
-    let fourK = try XCTUnwrap(layers.firstIndex(of: "tvTrialAutoSeed60&tvTrialAutoRes2160p"))
-    let fullHD = try XCTUnwrap(layers.firstIndex(of: "tvTrialAutoSeed50&tvTrialAutoRes1080p"))
+    let fourK = try XCTUnwrap(layers.firstIndex(of: "tvTrialAutoV1Seed60&tvTrialAutoV1Res2160p"))
+    let fullHD = try XCTUnwrap(layers.firstIndex(of: "tvTrialAutoV1Seed50&tvTrialAutoV1Res1080p"))
     XCTAssertGreaterThan(fourK, fullHD)
   }
 

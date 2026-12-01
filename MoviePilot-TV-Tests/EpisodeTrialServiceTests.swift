@@ -1651,7 +1651,8 @@ final class EpisodeTrialServiceTests: XCTestCase {
       XCTAssertEqual(start, .searching, "规则没配上也要继续试看")
       XCTAssertGreaterThan(backend.ruleWriteAttemptCount, 0, "确实尝试过补齐，而不是直接跳过")
       let searched = try XCTUnwrap(backend.searched.first)
-      XCTAssertNil(searched["filter_groups"] as? [String], "不能引用没配上的组")
+      let groups = searched["filter_groups"] as? [String] ?? []
+      XCTAssertFalse(groups.contains(EpisodeTrialFilterProvisioning.groupName), "不能引用没配上的组")
     }
   }
 
