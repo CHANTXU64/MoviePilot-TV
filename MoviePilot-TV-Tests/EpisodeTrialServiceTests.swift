@@ -1620,6 +1620,35 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  /// 降级时保留占位订阅从 MoviePilot 默认配置继承的过滤组，只剔除自动组。
+  func testFallbackKeepsInheritedFilterGroups() async throws {
+    backend.reset()
+    backend.failRuleWrites(true)
+    defer { backend.failRuleWrites(false) }
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, request in
+      _ = await service.start(request)
+      let searched = try XCTUnwrap(backend.searched.first)
+      let groups = searched["filter_groups"] as? [String] ?? []
+      XCTAssertFalse(groups.contains(EpisodeTrialFilterProvisioning.groupName), "不引用没配上的组")
+      XCTAssertTrue(groups.contains("MP默认组"), "不能清掉继承的默认过滤组")
+    }
+  }
+
+  /// 服务器上同名组内容不是试看定义（例如被改成只适用动漫）时不使用它，也不放宽画质。
+  func testMismatchedGroupFallsBackWithoutRelaxingQuality() async throws {
+    backend.reset()
+    backend.seedRuleGroup(
+      name: EpisodeTrialFilterProvisioning.groupName,
+      ruleString: "tvTrialAutoV1Seed400&tvTrialAutoV1Res1080p", mediaType: "动漫")
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, request in
+      _ = await service.start(request)
+      let searched = try XCTUnwrap(backend.searched.first)
+      let groups = searched["filter_groups"] as? [String] ?? []
+      XCTAssertFalse(groups.contains(EpisodeTrialFilterProvisioning.groupName))
+      XCTAssertEqual(searched["quality"] as? String, "MP 默认质量", "降级时保留后端默认画质限制")
+    }
+  }
+
   /// 超管确认过之后不再重复写；没有超管权限时完全不碰服务器配置。
   func testProvisioningIsIdempotentAndSkippedWithoutSuperUser() async throws {
     backend.reset()
@@ -2226,6 +2255,14 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   /// 假后端上已有的规则组名称。
   var ruleGroupNames: [String] { lock.withLock { ruleGroups.compactMap { $0["name"] as? String } } }
   func failRuleWrites(_ fails: Bool) { lock.withLock { ruleWriteFails = fails } }
+  /// 预置一个已经存在的规则组，模拟用户在 Web 端改过或旧版本留下的对象。
+  func seedRuleGroup(name: String, ruleString: String, mediaType: String?) {
+    lock.withLock {
+      var group: [String: Any] = ["name": name, "rule_string": ruleString]
+      if let mediaType { group["media_type"] = mediaType }
+      ruleGroups.append(group)
+    }
+  }
   /// 到达服务器的规则写入次数。
   var ruleWriteAttemptCount: Int { lock.withLock { ruleWriteAttempts } }
 
@@ -2634,6 +2671,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
     // MoviePilot 按电视剧默认订阅配置填上请求没给的项，并安排一分钟后的自动搜索（暂停后会跳过）。
     var fields = body
     if fields["quality"] == nil { fields["quality"] = "MP 默认质量" }
+    if fields["filter_groups"] == nil { fields["filter_groups"] = ["MP默认组"] }
     fields.merge(createOverrides) { _, override in override }
     if convertsIdentity {
       fields["media_source"] = "themoviedb"

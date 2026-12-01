@@ -3591,19 +3591,6 @@ class APIService: ObservableObject {
     try validateRuleMutation(data, fallback: "MoviePilot 拒绝新增过滤规则")
   }
 
-  /// 更新自定义过滤规则。只写试看自己维护的字段，规则名保持不变。
-  func updateCustomFilterRule(
-    id: String, name: String, include: String?, seeders: String?, timeout: TimeInterval? = nil
-  ) async throws {
-    // 空串让后端把条件清空；nil 会被序列化成「不改」，补过条件的旧规则就永远收敛不了。
-    let body = try JSONEncoder().encode(
-      CustomRuleUpdateBody(name: name, include: include ?? "", seeders: seeders ?? ""))
-    let component = Self.pathComponent(id)
-    let data = try await makeRequest(
-      endpoint: "/rule/custom/\(component)", method: "PUT", body: body, timeoutInterval: timeout)
-    try validateRuleMutation(data, fallback: "MoviePilot 拒绝更新过滤规则")
-  }
-
   /// 新增过滤规则组（仅超管）。
   func createFilterRuleGroup(_ group: FilterRuleGroup, timeout: TimeInterval? = nil) async throws {
     let body = try JSONEncoder().encode(group)
@@ -3612,25 +3599,10 @@ class APIService: ObservableObject {
     try validateRuleMutation(data, fallback: "MoviePilot 拒绝新增过滤规则组")
   }
 
-  /// 更新过滤规则组；同时重写引用这个组名的订阅。组名在路径里，请求体不带 `name`，不改名。
-  func updateFilterRuleGroup(_ group: FilterRuleGroup, timeout: TimeInterval? = nil) async throws {
-    let body = try JSONEncoder().encode(
-      FilterRuleGroupUpdateBody(
-        rule_string: group.rule_string, media_type: group.media_type, category: group.category))
-    let component = Self.pathComponent(group.name)
-    let data = try await makeRequest(
-      endpoint: "/rule/groups/\(component)", method: "PUT", body: body, timeoutInterval: timeout)
-    try validateRuleMutation(data, fallback: "MoviePilot 拒绝更新过滤规则组")
-  }
-
   /// 规则写接口统一返回 `{success, message}`；失败时不抛网络错误，而是 success=false。
   private func validateRuleMutation(_ data: Data, fallback: String) throws {
     let result = try decodeStrictActionResponseSync(from: data)
     guard result.success else { throw APIError.serverMessage(result.message ?? fallback) }
-  }
-
-  private static func pathComponent(_ value: String) -> String {
-    encodeMediaIDPathSegment(value) ?? value
   }
 
   /// 获取剧集分组信息（针对部分长篇动漫）
@@ -4442,18 +4414,4 @@ private struct CustomRuleCreateBody: Encodable {
   let name: String
   let include: String?
   let seeders: String?
-}
-
-/// 更新自定义过滤规则请求体；对应后端 `CustomFilterRuleUpdateRequest`（改名走 `new_rule_id`，这里不改名）。
-private struct CustomRuleUpdateBody: Encodable {
-  let name: String
-  let include: String?
-  let seeders: String?
-}
-
-/// 更新过滤规则组请求体；组名在路径里，这里只改规则串和适用范围。
-private struct FilterRuleGroupUpdateBody: Encodable {
-  let rule_string: String?
-  let media_type: String?
-  let category: String?
 }

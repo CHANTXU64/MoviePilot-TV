@@ -27,8 +27,9 @@ nonisolated enum EpisodeTrialAvailability {
 
 /// 与服务器和账号绑定的试看订阅配置，具体的季集来自每次请求。没指定的项保留 MoviePilot 默认订阅配置的值。
 /// 不含整理类别：试看的这一集按 MoviePilot 自动识别的类别整理，和正式订阅进同一个媒体库。
-/// 质量、分辨率、特效、关键词和自定义识别词不在这里配置：它们在规则组之前硬过滤候选，
-/// 会和「按做种人数与文件大小挑最快资源」的默认规则冲突。
+/// 质量、分辨率、特效不在这里配置：它们会在规则组之前硬过滤候选，
+/// 和「按做种人数与文件大小挑最快资源」的默认规则冲突。关键词和自定义识别词也不再提供，
+/// 试看直接用媒体标题搜索和识别。
 nonisolated struct EpisodeTrialRule: Codable, Equatable, Sendable {
   /// 默认引用的过滤规则组，由 `EpisodeTrialFilterProvisioning` 自动创建。
   static let defaultFilterGroups = [EpisodeTrialFilterProvisioning.groupName]

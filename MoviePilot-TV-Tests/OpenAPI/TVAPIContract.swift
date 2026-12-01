@@ -300,22 +300,9 @@ enum TVAPIFields {
     field("seeders", .string),
   ]
 
-  /// 试看默认过滤规则：更新自定义规则（`PUT /rule/custom/{rule_id}`），不改名。
-  static let customFilterRuleUpdate: [TVAPIField] = [
-    field("name", .string),
-    field("include", .string),
-    field("seeders", .string),
-  ]
-
   /// 试看优先级规则组的新增请求体。
   static let filterRuleGroupCreate: [TVAPIField] = [
     field("name", .string, required: true),
-    field("rule_string", .string, required: true),
-    field("media_type", .string),
-  ]
-
-  /// 更新规则组的请求体：组名在路径里，不改名。
-  static let filterRuleGroupUpdate: [TVAPIField] = [
     field("rule_string", .string, required: true),
     field("media_type", .string),
   ]
@@ -1152,23 +1139,9 @@ enum TVAPIContractCatalog {
         coverage: mutationUnit
       ),
       TVAPIOperationBuilder.mutation(
-        "PUT",
-        "/rule/custom/{rule_id}",
-        pathParams: [TVAPIParameter(name: "rule_id", location: .path, alwaysSent: true, jsonType: .string)],
-        body: TVAPIFields.customFilterRuleUpdate,
-        coverage: mutationUnit
-      ),
-      TVAPIOperationBuilder.mutation(
         "POST",
         "/rule/groups",
         body: TVAPIFields.filterRuleGroupCreate,
-        coverage: mutationUnit
-      ),
-      TVAPIOperationBuilder.mutation(
-        "PUT",
-        "/rule/groups/{name}",
-        pathParams: [TVAPIParameter(name: "name", location: .path, alwaysSent: true, jsonType: .string)],
-        body: TVAPIFields.filterRuleGroupUpdate,
         coverage: mutationUnit
       ),
       TVAPIOperationBuilder.mutation(

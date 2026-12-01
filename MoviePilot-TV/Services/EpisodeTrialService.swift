@@ -50,6 +50,8 @@ final class EpisodeTrialService: ObservableObject {
   @Published private(set) var rule = EpisodeTrialRule()
   /// 最近一次自动配置默认过滤规则的失败说明；设置页打开时提示一次。
   @Published private(set) var filterProvisioningFailure: String?
+  /// 同一会话正在补齐：不同季的试看可能并行，第二个直接跳过，避免两个任务同时创建同一批规则。
+  private var isProvisioningFilterRules = false
 
   /// 首次试看前最多等多久补齐默认过滤规则。补齐是可选增强，不能把试看卡在配置上。
   nonisolated private static let filterProvisioningDeadline: Duration = .seconds(5)
@@ -473,10 +475,15 @@ final class EpisodeTrialService: ObservableObject {
   ///
   /// 只在试看规则引用默认规则组时调用。发起时冻结会话：切账号或换服务器后不再用新凭据继续写。
   /// 写入失败不抛错：调用方去掉组引用，静默退化到 MoviePilot 默认规则。
-  func ensureFilterRules(deadline: Duration = .seconds(30)) async -> EpisodeTrialFilterProvisioner.Outcome {
+  func ensureFilterRules(
+    deadline: Duration = .seconds(30), session: APIServiceSessionSnapshot? = nil
+  ) async -> EpisodeTrialFilterProvisioner.Outcome {
     guard !isTornDown, let api else { return .skipped }
-    let session = api.sessionSnapshot()
-    let provisioner = EpisodeTrialFilterProvisioner(api: api, session: session)
+    guard !isProvisioningFilterRules else { return .skipped }
+    isProvisioningFilterRules = true
+    defer { isProvisioningFilterRules = false }
+    // 试看传入本次操作冻结的会话，不要在写入窗口里换成新账号的快照。
+    let provisioner = EpisodeTrialFilterProvisioner(api: api, session: session ?? api.sessionSnapshot())
     let outcome: EpisodeTrialFilterProvisioner.Outcome = await withTaskGroup(
       of: EpisodeTrialFilterProvisioner.Outcome?.self
     ) { group in
@@ -946,11 +953,12 @@ final class EpisodeTrialService: ObservableObject {
     var usesPriorityGroup = false
     if effectiveRule.filterGroups?.contains(EpisodeTrialFilterProvisioning.groupName) == true {
       // 组不存在时规则组不参与排序，等于默认规则；失败时只去掉默认组，保留用户自己选的组。
-      if await ensureFilterRules(deadline: Self.filterProvisioningDeadline) == .ready {
+      if await ensureFilterRules(deadline: Self.filterProvisioningDeadline, session: operation.session) == .ready {
         usesPriorityGroup = true
       } else if var groups = effectiveRule.filterGroups {
         groups.removeAll { $0 == EpisodeTrialFilterProvisioning.groupName }
-        effectiveRule.filterGroups = groups
+        // 只剩自动组时不要写空数组：占位订阅可能已经从 MoviePilot 默认订阅配置继承了别的组。
+        effectiveRule.filterGroups = groups.isEmpty ? nil : groups
       }
     }
     let defaultInclude =

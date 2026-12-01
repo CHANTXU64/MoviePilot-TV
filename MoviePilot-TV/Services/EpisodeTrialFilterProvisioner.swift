@@ -2,7 +2,7 @@ import Foundation
 
 /// 在 MoviePilot 上补齐试看默认过滤规则。
 ///
-/// 幂等：只创建缺失的规则和规则组；已存在的按试看定义更新（以固定 ID/名称识别，冲突时以本定义为准）。
+/// 幂等：只创建缺失的规则和规则组；已存在的对象一律保留，不覆盖用户在 Web 端的调整。
 /// 每次写入前核对会话快照和期限，切账号或超过等待期限后不再继续写。
 /// 规则写接口从 MoviePilot v3.0.0 就存在（`POST /rule/custom`、`POST /rule/groups`），
 /// 而试看入口本身要求 v3.2.10，所以调用方只需通过试看门禁，不需要额外的版本判断。
@@ -37,8 +37,7 @@ final class EpisodeTrialFilterProvisioner {
       return .skipped
     }
     do {
-      try await provision(deadline: deadline)
-      return .ready
+      return try await provision(deadline: deadline)
     } catch is CancellationError {
       return .skipped
     } catch {
@@ -47,7 +46,7 @@ final class EpisodeTrialFilterProvisioner {
     }
   }
 
-  private func provision(deadline: Duration) async throws {
+  private func provision(deadline: Duration) async throws -> Outcome {
     let clock = ContinuousClock()
     let started = clock.now
     func secondsLeft() -> TimeInterval {
@@ -80,8 +79,13 @@ final class EpisodeTrialFilterProvisioner {
     let group = EpisodeTrialFilterProvisioning.group
     try checkDeadline()
     try checkSession()
-    guard !groups.contains(where: { $0.name == group.name }) else { return }
+    if let current = groups.first(where: { $0.name == group.name }) {
+      // 组已存在但不一定是本 App 定义的内容（用户改过、配置恢复或旧版本留下）。
+      // 不覆盖用户对象；内容对不上时不把它写进试看订阅，交给调用方降级。
+      return EpisodeTrialFilterProvisioning.isCurrent(current) ? .ready : .skipped
+    }
     try await api.createFilterRuleGroup(group, timeout: requestTimeout())
+    return .ready
   }
 
   private func checkSession() throws {
