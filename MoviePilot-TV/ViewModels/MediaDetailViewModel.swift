@@ -143,6 +143,8 @@ class MediaDetailViewModel: ObservableObject {
   /// 最近一次解析已经得出结论（成功拿到条目为 false；确认没有或出错为 true）。
   /// 顶部豆瓣按钮据此区分「还在找」和「已经确定没有」，避免没命中时一直转圈。
   @Published private(set) var doubanResolutionSettled = false
+  /// 豆瓣解析的代际：取消或重新发起时推进，旧任务完成时据此丢弃，避免旧季结果落到新季页面。
+  private var doubanResolutionGeneration: UInt64 = 0
   /// 上一次解析出的条目：换季重解析期间让跳转按钮保持挂载。
   private var lastResolvedDoubanSource: DoubanDiscussionResolution?
   /// 豆瓣推荐是否已经发起过（重置时清掉，重新解析后再发）。
@@ -693,10 +695,20 @@ class MediaDetailViewModel: ObservableObject {
     }
   }
 
+  /// 取消在途解析并推进代际：旧任务即使还在跑，完成时也会被丢弃。
+  private func cancelDoubanResolution() {
+    doubanResolutionTask?.cancel()
+    doubanResolutionTask = nil
+    doubanResolutionGeneration &+= 1
+    isResolvingDoubanSource = false
+  }
+
   /// 解析豆瓣条目：详情自带 → IMDb 直查 → 后端名称识别。成功后才拉评论第一页。
   /// 只在详情页进入后执行，预载链路不调用。
   private func startDoubanDiscussionResolution() {
     guard doubanResolutionTask == nil else { return }
+    doubanResolutionGeneration &+= 1
+    let generation = doubanResolutionGeneration
     isResolvingDoubanSource = true
     doubanResolutionSettled = false
     let detail = detail
@@ -708,7 +720,9 @@ class MediaDetailViewModel: ObservableObject {
     doubanResolutionTask = Task { @MainActor [weak self] in
       let outcome = await Self.resolveDoubanDiscussion(
         detail: detail, season: season, seasonYear: seasonYear, lookups: lookups)
-      guard !Task.isCancelled, let self else { return }
+      guard !Task.isCancelled, let self, self.doubanResolutionGeneration == generation else {
+        return
+      }
       self.doubanResolutionTask = nil
       self.isResolvingDoubanSource = false
       // 解析期间详情换过（重试、切条目）时丢弃旧结论，不把另一条媒体的评论挂到当前页。
@@ -787,12 +801,11 @@ class MediaDetailViewModel: ObservableObject {
     // 先记下剧集行报的季：后端版本号或设置可能还没到，记下来后它们一到就能按这一季解析。
     hasSeasonOverride = true
     seasonOverride = season
+    // 门禁不满足（开关关着、会话未就绪）时也要取消在途解析，否则旧季的结果仍会落到新季页面。
+    cancelDoubanResolution()
     guard allowsRequests, canResolveDoubanSources else { return }
     // 行和已经加载的内容都留在视图里：新季查不到时沿用上一季的评论（豆瓣推荐也不随季刷新，
     // 不同季的推荐差别不大）。只有解析成功才原地换成新内容。
-    doubanResolutionTask?.cancel()
-    doubanResolutionTask = nil
-    isResolvingDoubanSource = false
     doubanResolutionFailed = false
     startDoubanDiscussionResolution()
   }
@@ -883,9 +896,7 @@ class MediaDetailViewModel: ObservableObject {
 
   /// 详情换成另一条媒体时丢掉旧条目的解析结论和已请求记录，整块重新来。
   private func resetDoubanDiscussion() {
-    doubanResolutionTask?.cancel()
-    doubanResolutionTask = nil
-    isResolvingDoubanSource = false
+    cancelDoubanResolution()
     doubanSourceBox.value = nil
     lastResolvedDoubanSource = nil
     hasDoubanDiscussionSource = false
@@ -1089,8 +1100,7 @@ class MediaDetailViewModel: ObservableObject {
     doubanCommentsPaginator.cancel()
     doubanReviewsPaginator.cancel()
     doubanRecommendPaginator.cancel()
-    doubanResolutionTask?.cancel()
-    doubanResolutionTask = nil
+    cancelDoubanResolution()
     preloadTask = nil
   }
 

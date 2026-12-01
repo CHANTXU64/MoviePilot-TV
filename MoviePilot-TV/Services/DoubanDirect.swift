@@ -105,8 +105,9 @@ nonisolated final class DoubanDirectLookup: @unchecked Sendable {
       throw DoubanDirectError.unreachable
     }
     guard let http = response as? HTTPURLResponse else { throw DoubanDirectError.unreadable }
+    // 豆瓣拒绝 key 时状态码不一定是 4xx：任何状态码下都先按 invalid_apikey 处理，才能换下一个 key。
+    if Self.isInvalidKey(data) { throw DoubanDirectError.invalidKey }
     guard (200..<300).contains(http.statusCode) else {
-      if Self.isInvalidKey(data) { throw DoubanDirectError.invalidKey }
       if http.statusCode == 404 { return nil }
       throw DoubanDirectError.status(http.statusCode)
     }

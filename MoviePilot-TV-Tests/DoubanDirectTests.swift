@@ -76,6 +76,19 @@ final class DoubanDirectTests: XCTestCase {
     XCTAssertEqual(DoubanDirectStubURLProtocol.calls.map(\.apiKey), ["key-one", "key-two"])
   }
 
+  /// 豆瓣用 200 返回 invalid_apikey 时也要换下一个 key。
+  func testInvalidKeyInsideSuccessStatusFallsBackToNextKey() async throws {
+    DoubanDirectStubURLProtocol.enqueue(
+      status: 200, body: #"{"msg":"invalid_apikey","code":104}"#)
+    DoubanDirectStubURLProtocol.enqueue(
+      status: 200, body: #"{"id":"https://api.douban.com/movie/1292052"}"#)
+
+    let doubanID = try await makeLookup().doubanID(forIMDbID: "tt0111161")
+
+    XCTAssertEqual(doubanID, "1292052")
+    XCTAssertEqual(DoubanDirectStubURLProtocol.calls.map(\.apiKey), ["key-one", "key-two"])
+  }
+
   func testAllKeysRejectedThrowsInvalidKey() async throws {
     DoubanDirectStubURLProtocol.enqueue(
       status: 400, body: #"{"msg":"invalid_apikey","code":104}"#)

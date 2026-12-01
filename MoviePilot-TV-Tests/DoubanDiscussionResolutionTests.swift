@@ -363,10 +363,11 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 详情自带豆瓣 ID 的页面：切季不重新解析，豆瓣条目与季无关。
   func testSeasonChangeIgnoredWhenDetailCarriesDoubanID() async throws {
     let lookups = FakeDoubanLookups()
+    // TMDB 详情页 + 详情自带豆瓣条目：条目与季无关，切季不能重解析。
     let detail = MediaInfo(
       tmdb_id: 66732,
       douban_id: "26359270",
-      source: "douban",
+      source: "themoviedb",
       title: "怪奇物语",
       type: "电视剧",
       season: 1
@@ -616,6 +617,43 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
 
     XCTAssertTrue(viewModel.hasDoubanRecommendations, "旧请求的完成回调不能隐藏新一季的货架")
     XCTAssertEqual(lookups.recognitionCalls.count, 1)
+  }
+
+  /// 换季被门禁挡住时也要取消在途解析：旧季结果不能落到新季页面，之后要能按新季重来。
+  func testBlockedSeasonChangeDropsStaleResolution() async throws {
+    let lookups = FakeDoubanLookups()
+    lookups.imdbResult = .success("26359270")
+    lookups.recognitionResult = .success("26853828")
+    let detail = MediaInfo(
+      tmdb_id: 66732,
+      imdb_id: "tt4574334",
+      source: "themoviedb",
+      title: "怪奇物语",
+      type: "电视剧",
+      year: "2016",
+      season: 1
+    )
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("第 1 季短评") { viewModel.doubanCommentsPaginator.items.count == 1 }
+
+    // 第 2 季解析还在跑（200ms），此时在门禁不满足的情况下切到第 3 季。
+    lookups.delay = .milliseconds(200)
+    viewModel.doubanSeasonDidChange(2)
+    viewModel.doubanSeasonDidChange(3, allowsRequests: false)
+    try await Task.sleep(for: .milliseconds(350))
+
+    XCTAssertEqual(
+      DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["26359270"],
+      "第 2 季的迟到结果不能写进第 3 季页面")
+
+    // 门禁恢复后按第 3 季重新解析。
+    lookups.recognitionResult = .success("11111111")
+    viewModel.loadDoubanDiscussionIfNeeded()
+    try await waitUntil("按第 3 季解析") {
+      DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID) == ["26359270", "11111111"]
+    }
   }
 
   // MARK: - Hero 豆瓣按钮状态
