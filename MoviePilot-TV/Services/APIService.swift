@@ -3378,15 +3378,23 @@ class APIService: ObservableObject {
         query += " \(year)"
       }
       query += seasonHint
-      return try await recognizeDoubanIDByRecognition(query: query, type: type)
+      return try await recognizeDoubanIDByRecognition(
+        query: query, title: trimmed, aliases: aliases, year: year, type: type)
     }
     // 电影和无季号的剧集：`/media/recognize` 拿不到类型，后端会按「未知类型」把候选全部筛掉，
     // 改用官方搜索接口拿候选，在客户端按已知类型和年份挑选。
     return try await searchDoubanID(title: trimmed, aliases: aliases, year: year, type: type)
   }
 
-  /// 带季号的查询走识别接口；结果必须带可解析的类型，且与详情页一致。
-  private func recognizeDoubanIDByRecognition(query: String, type: String?) async throws -> String? {
+  /// 带季号的查询走识别接口；返回的条目除了类型，还要核对片名（含别名）和年份。
+  /// `/media/recognize` 是种子识别入口，会经过识别词和同名作品匹配，光看「是电视剧 + 有豆瓣 ID」不够。
+  private func recognizeDoubanIDByRecognition(
+    query: String,
+    title: String,
+    aliases: [String],
+    year: String?,
+    type: String?
+  ) async throws -> String? {
     let snapshot = sessionSnapshot()
     let result = try await recognizeMedia(title: query, source: .douban)
     guard isSessionUnchanged(from: snapshot) else { throw CancellationError() }
@@ -3395,6 +3403,18 @@ class APIService: ObservableObject {
       let recognizedType = DoubanDiscussionAvailability.normalizedMediaType(info.type)
     else { return nil }
     if let type, normalizeMediaType(type) != normalizeMediaType(recognizedType) {
+      return nil
+    }
+    // 片名（去「第N季」后缀）必须和详情里的片名或别名一致，年份（有的话）也要对得上。
+    let acceptableTitles = Set(
+      ([title] + aliases).compactMap { DoubanDiscussionLookupPlan.normalizedCandidateTitle($0) })
+    guard !acceptableTitles.isEmpty,
+      let recognizedTitle = DoubanDiscussionLookupPlan.normalizedCandidateTitle(info.title),
+      acceptableTitles.contains(recognizedTitle)
+    else { return nil }
+    if let rawYear = year?.trimmingCharacters(in: .whitespacesAndNewlines),
+      rawYear.count == 4, let recognizedYear = info.year, recognizedYear != rawYear
+    {
       return nil
     }
     return doubanID

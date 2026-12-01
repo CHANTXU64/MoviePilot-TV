@@ -140,9 +140,6 @@ class MediaDetailViewModel: ObservableObject {
   @Published private(set) var doubanResolutionFailed = false
   /// 是否正在解析豆瓣条目：换季重解析期间 Hero 豆瓣按钮继续挂着并转圈，不整块消失。
   @Published private(set) var isResolvingDoubanSource = false
-  /// 最近一次解析已经得出结论（成功拿到条目为 false；确认没有或出错为 true）。
-  /// 顶部豆瓣按钮据此区分「还在找」和「已经确定没有」，避免没命中时一直转圈。
-  @Published private(set) var doubanResolutionSettled = false
   /// 豆瓣解析的代际：取消或重新发起时推进，旧任务完成时据此丢弃，避免旧季结果落到新季页面。
   private var doubanResolutionGeneration: UInt64 = 0
   /// 上一次解析出的条目：换季重解析期间让跳转按钮保持挂载。
@@ -295,9 +292,8 @@ class MediaDetailViewModel: ObservableObject {
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in
         Task { @MainActor in
-          guard let self else { return }
-          self.objectWillChange.send()
-          self.loadDoubanDiscussionIfNeeded()
+          // 只刷新显示状态：网络加载走页面的激活/准入入口，后台详情页不能被通知拉起来请求。
+          self?.objectWillChange.send()
         }
       }
       .store(in: &cancellables)
@@ -404,7 +400,10 @@ class MediaDetailViewModel: ObservableObject {
     return Paginator<MediaInfo>(
       threshold: 10,
       fetcher: { @MainActor [apiService, sourceBox] page in
-        guard SystemViewModel.shouldShowDoubanRecommendationsInDetail else { return [] }
+        // 设置关掉按「取消」处理：返回空数组会被分页器当成成功到达终页。
+        guard SystemViewModel.shouldShowDoubanRecommendationsInDetail else {
+          throw CancellationError()
+        }
         if pinnedSource == nil { pinnedSource = sourceBox.value }
         guard let source = pinnedSource else { return [] }
         return try await apiService.fetchDoubanRecommendations(
@@ -520,12 +519,14 @@ class MediaDetailViewModel: ObservableObject {
     {
       return
     }
-    if let source = doubanSourceBox.value {
-      // 换季时开关关着、之后才打开：条目还是上一季的，按当前季重新解析。
+    if doubanSourceBox.value != nil {
+      // 换季时开关关着、之后才打开：上次解析用的季和当前季不一致就补一次。
+      // 和「最近一次尝试解析的季」比，不是和条目自带的季比：新季查不到时会保留上一季的条目，
+      // 按条目的季比会每次都重新识别一遍。
       let seasonChanged =
         isTMDBDetailPage
         && DoubanDiscussionAvailability.normalizedDoubanID(detail.douban_id) == nil
-        && source.season != pageSeason()
+        && lastResolutionSeason != pageSeason()
       if seasonChanged {
         startDoubanDiscussionResolution()
         return
@@ -594,7 +595,8 @@ class MediaDetailViewModel: ObservableObject {
         || SystemViewModel.shouldShowDoubanRecommendationsInDetail
     else { return .hidden }
     if doubanJumpTarget != nil { return .ready }
-    return doubanResolutionSettled ? .unavailable : .pending
+    // 只有真的在解析才转圈；没在解析又没有条目（还没开始、确认没有、失败）一律灰着。
+    return isResolvingDoubanSource ? .pending : .unavailable
   }
 
   /// 头部「豆瓣」跳转按钮的目标：解析出豆瓣条目后在 TMDB 详情页显示，直接打开豆瓣详情页。
@@ -710,27 +712,29 @@ class MediaDetailViewModel: ObservableObject {
     doubanResolutionGeneration &+= 1
     let generation = doubanResolutionGeneration
     isResolvingDoubanSource = true
-    doubanResolutionSettled = false
     let detail = detail
     let season = pageSeason()
     // 第 2 季起用那一季的首播年做识别；取不到就不带年份。第一季和电影用整剧首播年。
     let seasonYear = season.flatMap { $0 >= 2 ? seasonAirYear($0) : nil }
     lastResolutionSeason = season
     let lookups = doubanLookups
+    let snapshot = apiService.sessionSnapshot()
     doubanResolutionTask = Task { @MainActor [weak self] in
-      let outcome = await Self.resolveDoubanDiscussion(
+      guard let self else { return }
+      let outcome = await self.resolveDoubanDiscussion(
         detail: detail, season: season, seasonYear: seasonYear, lookups: lookups)
-      guard !Task.isCancelled, let self, self.doubanResolutionGeneration == generation else {
-        return
-      }
+      guard !Task.isCancelled, self.doubanResolutionGeneration == generation else { return }
       self.doubanResolutionTask = nil
       self.isResolvingDoubanSource = false
+      // 会话变了：这次结论属于别的会话，整轮作废（内容保持原样），也不再把转圈留着。
+      guard self.apiService.isSessionUnchanged(from: snapshot) else { return }
       // 解析期间详情换过（重试、切条目）时丢弃旧结论，不把另一条媒体的评论挂到当前页。
       guard self.detail.identity == detail.identity else { return }
       switch outcome {
+      case .stale:
+        return
       case .resolved(let resolution):
         self.doubanResolutionFailed = false
-        self.doubanResolutionSettled = false
         self.doubanSourceBox.value = resolution
         self.lastResolvedDoubanSource = resolution
         self.hasDoubanDiscussionSource = true
@@ -744,11 +748,9 @@ class MediaDetailViewModel: ObservableObject {
         self.startDoubanRecommendIfNeeded()
       case .notFound:
         self.doubanResolutionFailed = false
-        self.doubanResolutionSettled = true
         self.handleMissingDoubanResolution()
       case .failed:
         self.doubanResolutionFailed = true
-        self.doubanResolutionSettled = true
         self.handleMissingDoubanResolution()
       }
     }
@@ -758,7 +760,11 @@ class MediaDetailViewModel: ObservableObject {
   /// 首次就没解析到才按失败卡或隐藏处理。
   private func handleMissingDoubanResolution() {
     guard doubanSourceBox.value == nil else {
+      // 保留上一季的条目：这时也要补上评论/推荐加载（例如换季时短评开关是关的，
+      // 解析查不到后回来，区块得能显示出来）。
       doubanResolutionFailed = false
+      startDoubanCommentIfEnabled()
+      startDoubanRecommendIfNeeded()
       return
     }
     discardDoubanSourceAfterFailedResolution()
@@ -816,14 +822,18 @@ class MediaDetailViewModel: ObservableObject {
     case notFound
     /// 有来源出错（网络、接口、解码），不能据此断定「没有」。
     case failed
+    /// 解析途中会话变了：结论属于别的会话，整轮作废。
+    case stale
   }
 
-  private static func resolveDoubanDiscussion(
+  private func resolveDoubanDiscussion(
     detail: MediaInfo,
     season: Int?,
     seasonYear: String?,
     lookups: any DoubanDiscussionLookups
   ) async -> DoubanResolutionOutcome {
+    // IMDb 直查 + 后端识别是多阶段请求：冻结发起时的会话，中途换号就不能拿新会话接着查。
+    let snapshot = apiService.sessionSnapshot()
     guard let mediaType = DoubanDiscussionAvailability.normalizedMediaType(detail.type) else {
       return .notFound
     }
@@ -843,6 +853,7 @@ class MediaDetailViewModel: ObservableObject {
     {
       do {
         if let doubanID = try await lookups.doubanID(imdbID: imdbID) {
+          guard apiService.isSessionUnchanged(from: snapshot) else { return .stale }
           return .resolved(
             DoubanDiscussionResolution(
               doubanID: doubanID, mediaType: mediaType, season: season, origin: .imdb))
@@ -854,16 +865,19 @@ class MediaDetailViewModel: ObservableObject {
         Logger.debug("IMDb 反查豆瓣失败: \(error)")
       }
     }
-    // 3. 后端名称识别，剧集把季号拼进查询词。
+    // 3. 后端名称识别，剧集把季号拼进查询词。进入后端请求之前再核一次会话：
+    // 会话变了就不能用新会话替原会话做识别。
+    guard apiService.isSessionUnchanged(from: snapshot) else { return .stale }
     guard let title = DoubanDiscussionIdentity.normalized(detail.title) else {
       return sawFailure ? .failed : .notFound
     }
     do {
       let lookupYear = seasonYear ?? ((season ?? 0) < 2 ? detail.year : nil)
       if let doubanID = try await lookups.doubanID(
-        title: title, aliases: discussionAliases(detail), year: lookupYear, type: mediaType,
+        title: title, aliases: Self.discussionAliases(detail), year: lookupYear, type: mediaType,
         season: season)
       {
+        guard apiService.isSessionUnchanged(from: snapshot) else { return .stale }
         return .resolved(
           DoubanDiscussionResolution(
             doubanID: doubanID, mediaType: mediaType, season: season, origin: .recognition))
@@ -901,7 +915,6 @@ class MediaDetailViewModel: ObservableObject {
     lastResolvedDoubanSource = nil
     hasDoubanDiscussionSource = false
     doubanResolutionFailed = false
-    doubanResolutionSettled = false
     requestedDoubanKinds.removeAll()
     hasUserChosenDoubanKind = false
     doubanDiscussionKind = .comment
