@@ -3575,6 +3575,55 @@ class APIService: ObservableObject {
     return config.value
   }
 
+  // MARK: - 试看过滤规则自动配置
+
+  /// 新增自定义过滤规则（仅超管）。规则 ID 只能用字母数字，不能与内置规则或已有规则重名。
+  func createCustomFilterRule(id: String, name: String, include: String?, seeders: String?) async throws {
+    let body = try JSONEncoder().encode(
+      CustomRuleCreateBody(rule_id: id, name: name, include: include, seeders: seeders))
+    let data = try await makeRequest(endpoint: "/rule/custom", method: "POST", body: body)
+    try validateRuleMutation(data, fallback: "MoviePilot 拒绝新增过滤规则")
+  }
+
+  /// 更新自定义过滤规则。只写试看自己维护的字段，规则名保持不变。
+  func updateCustomFilterRule(id: String, name: String, include: String?, seeders: String?) async throws {
+    // 空串让后端把条件清空；nil 会被序列化成「不改」，补过条件的旧规则就永远收敛不了。
+    let body = try JSONEncoder().encode(
+      CustomRuleUpdateBody(name: name, include: include ?? "", seeders: seeders ?? ""))
+    let component = Self.pathComponent(id)
+    let data = try await makeRequest(
+      endpoint: "/rule/custom/\(component)", method: "PUT", body: body)
+    try validateRuleMutation(data, fallback: "MoviePilot 拒绝更新过滤规则")
+  }
+
+  /// 新增过滤规则组（仅超管）。
+  func createFilterRuleGroup(_ group: FilterRuleGroup) async throws {
+    let body = try JSONEncoder().encode(group)
+    let data = try await makeRequest(endpoint: "/rule/groups", method: "POST", body: body)
+    try validateRuleMutation(data, fallback: "MoviePilot 拒绝新增过滤规则组")
+  }
+
+  /// 更新过滤规则组；同时重写引用这个组名的订阅。组名在路径里，请求体不带 `name`，不改名。
+  func updateFilterRuleGroup(_ group: FilterRuleGroup) async throws {
+    let body = try JSONEncoder().encode(
+      FilterRuleGroupUpdateBody(
+        rule_string: group.rule_string, media_type: group.media_type, category: group.category))
+    let component = Self.pathComponent(group.name)
+    let data = try await makeRequest(
+      endpoint: "/rule/groups/\(component)", method: "PUT", body: body)
+    try validateRuleMutation(data, fallback: "MoviePilot 拒绝更新过滤规则组")
+  }
+
+  /// 规则写接口统一返回 `{success, message}`；失败时不抛网络错误，而是 success=false。
+  private func validateRuleMutation(_ data: Data, fallback: String) throws {
+    let result = try decodeStrictActionResponseSync(from: data)
+    guard result.success else { throw APIError.serverMessage(result.message ?? fallback) }
+  }
+
+  private static func pathComponent(_ value: String) -> String {
+    encodeMediaIDPathSegment(value) ?? value
+  }
+
   /// 获取剧集分组信息（针对部分长篇动漫）
   /// - 对应前端: MoviePilot-Frontend/src/components/dialog/SubscribeSeasonDialog.vue, MoviePilot-Frontend/src/components/dialog/SubscribeEditDialog.vue
   /// - 应用场景: 在前端，有两个地方会用到：1. **季订阅弹窗**中，用于展示所有可供选择的剧集组（如“司法岛篇”）。 2. **订阅配置编辑弹窗**中，当编辑一个电视剧订阅时，作为“剧集组”下拉框的数据源，允许用户修改该订阅所属的剧集组。
@@ -4376,4 +4425,26 @@ class APIService: ObservableObject {
     if let port = components.port { return port }
     return components.scheme?.lowercased() == "https" ? 443 : 80
   }
+}
+
+/// 新增自定义过滤规则请求体；对应后端 `CustomFilterRuleCreateRequest`。
+private struct CustomRuleCreateBody: Encodable {
+  let rule_id: String
+  let name: String
+  let include: String?
+  let seeders: String?
+}
+
+/// 更新自定义过滤规则请求体；对应后端 `CustomFilterRuleUpdateRequest`（改名走 `new_rule_id`，这里不改名）。
+private struct CustomRuleUpdateBody: Encodable {
+  let name: String
+  let include: String?
+  let seeders: String?
+}
+
+/// 更新过滤规则组请求体；组名在路径里，这里只改规则串和适用范围。
+private struct FilterRuleGroupUpdateBody: Encodable {
+  let rule_string: String?
+  let media_type: String?
+  let category: String?
 }

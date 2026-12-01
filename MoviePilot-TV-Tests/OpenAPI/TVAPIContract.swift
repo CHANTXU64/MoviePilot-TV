@@ -292,6 +292,34 @@ enum TVAPIFields {
     field("episode_priority", .object),
   ]
 
+  /// 试看默认过滤规则：新建自定义规则（`POST /rule/custom`）。
+  static let customFilterRuleCreate: [TVAPIField] = [
+    field("rule_id", .string, required: true),
+    field("name", .string, required: true),
+    field("include", .string),
+    field("seeders", .string),
+  ]
+
+  /// 试看默认过滤规则：更新自定义规则（`PUT /rule/custom/{rule_id}`），不改名。
+  static let customFilterRuleUpdate: [TVAPIField] = [
+    field("name", .string),
+    field("include", .string),
+    field("seeders", .string),
+  ]
+
+  /// 试看优先级规则组的新增请求体。
+  static let filterRuleGroupCreate: [TVAPIField] = [
+    field("name", .string, required: true),
+    field("rule_string", .string, required: true),
+    field("media_type", .string),
+  ]
+
+  /// 更新规则组的请求体：组名在路径里，不改名。
+  static let filterRuleGroupUpdate: [TVAPIField] = [
+    field("rule_string", .string, required: true),
+    field("media_type", .string),
+  ]
+
   static let subscribeCreate: [TVAPIField] = [
     field("name", .string, required: true),
     field("type", .string, required: true),
@@ -1115,6 +1143,32 @@ enum TVAPIContractCatalog {
         "/subscribe/",
         body: TVAPIFields.subscribeCreate,
         dependedResponse: [TVAPIFields.field("id", .integer)],
+        coverage: mutationUnit
+      ),
+      TVAPIOperationBuilder.mutation(
+        "POST",
+        "/rule/custom",
+        body: TVAPIFields.customFilterRuleCreate,
+        coverage: mutationUnit
+      ),
+      TVAPIOperationBuilder.mutation(
+        "PUT",
+        "/rule/custom/{rule_id}",
+        pathParams: [TVAPIParameter(name: "rule_id", location: .path, alwaysSent: true, jsonType: .string)],
+        body: TVAPIFields.customFilterRuleUpdate,
+        coverage: mutationUnit
+      ),
+      TVAPIOperationBuilder.mutation(
+        "POST",
+        "/rule/groups",
+        body: TVAPIFields.filterRuleGroupCreate,
+        coverage: mutationUnit
+      ),
+      TVAPIOperationBuilder.mutation(
+        "PUT",
+        "/rule/groups/{name}",
+        pathParams: [TVAPIParameter(name: "name", location: .path, alwaysSent: true, jsonType: .string)],
+        body: TVAPIFields.filterRuleGroupUpdate,
         coverage: mutationUnit
       ),
       TVAPIOperationBuilder.mutation(

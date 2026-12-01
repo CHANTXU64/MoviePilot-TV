@@ -1528,9 +1528,22 @@ struct TransferDirectoryConf: Codable, Hashable {
   let library_type_folder: FlexibleBool?
 }
 
-struct FilterRuleGroup: Codable, Hashable {
+nonisolated struct FilterRuleGroup: Codable, Hashable {
   /// 名称
   let name: String
+  /// 规则串：`>` 分隔的优先级层级，命中第一个层级决定种子顺序。
+  let rule_string: String?
+  /// 适用媒体类型：全部/电影/电视剧/音乐。
+  let media_type: String?
+  /// 适用媒体类别。
+  let category: String?
+
+  init(name: String, rule_string: String? = nil, media_type: String? = nil, category: String? = nil) {
+    self.name = name
+    self.rule_string = rule_string
+    self.media_type = media_type
+    self.category = category
+  }
 }
 
 struct SubscribeRequest: Codable {
@@ -3253,7 +3266,7 @@ struct ResourceSearchResultCollector {
 /// 自定义过滤规则
 /// - 对应后端: CustomFilterRules 配置项
 /// - 应用场景: 在搜索资源后，根据用户在设置中选择的规则对结果进行前端过滤。
-struct CustomRule: Codable, Identifiable, Hashable {
+nonisolated struct CustomRule: Codable, Identifiable, Hashable {
   /// 规则ID
   let id: String
   /// 名称

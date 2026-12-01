@@ -36,7 +36,6 @@ final class EpisodeTrialServiceTests: XCTestCase {
       XCTAssertEqual(searched["total_episode"] as? Int, 5, "补搜前总集数锁到目标集")
       XCTAssertEqual(searched["state"] as? String, "S")
       XCTAssertEqual(searched["include"] as? String, "WEB")
-      XCTAssertEqual(searched["quality"] as? String, "WEB-DL")
       XCTAssertEqual(created["best_version"] as? Int, 0, "普通订阅：按用户的搜索策略，不像洗版那样翻完所有站点才下载")
       XCTAssertEqual(searched["best_version"] as? Int, 0)
       XCTAssertEqual(searched["best_version_full"] as? Int, 0)
@@ -1415,8 +1414,9 @@ final class EpisodeTrialServiceTests: XCTestCase {
   }
 
   func testWriteThatMoviePilotDidNotKeepIsCleanedUp() async throws {
-    backend.dropOnWrite("custom_words")
-    try await withService { _, service, _, request in
+    // 试看规则现在只写这些字段；挑一个仍由规则写入的排除项，让后端写回时丢掉它。
+    backend.dropOnWrite("exclude")
+    try await withService(rule: EpisodeTrialRule(exclude: "预告", filterGroups: nil)) { _, service, _, request in
       let start = await service.start(request)
       XCTAssertEqual(start, .concluded(.failed("MoviePilot 没有按试看规则保存这条订阅，已停止试看")))
       XCTAssertFalse(backend.mutations.contains("POST subscribe/search/81"))
@@ -1595,19 +1595,46 @@ final class EpisodeTrialServiceTests: XCTestCase {
 
   // MARK: - 规则
 
+  /// 默认试看规则会先在服务器上补齐 19 条规则和 1 个规则组，订阅再引用这个组。
+  func testTrialProvisionsDefaultPriorityRulesBeforeWritingSubscription() async throws {
+    backend.reset()
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, request in
+      let start = await service.start(request)
+      XCTAssertEqual(start, .searching)
+      XCTAssertEqual(backend.createdRuleIDs.count, EpisodeTrialFilterProvisioning.rules.count)
+      XCTAssertEqual(backend.ruleGroupNames, [EpisodeTrialFilterProvisioning.groupName])
+      let searched = try XCTUnwrap(backend.searched.first)
+      XCTAssertEqual(
+        searched["filter_groups"] as? [String], [EpisodeTrialFilterProvisioning.groupName],
+        "补好的规则组要写进试看订阅")
+    }
+  }
+
+  /// 规则补不上时试看照常进行，只是不引用那个组，退化为 MoviePilot 默认规则。
+  func testTrialFallsBackToMoviePilotDefaultsWhenProvisioningFails() async throws {
+    backend.reset()
+    backend.failRuleWrites(true)
+    defer { backend.failRuleWrites(false) }
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, request in
+      let start = await service.start(request)
+      XCTAssertEqual(start, .searching, "规则没配上也要继续试看")
+      let searched = try XCTUnwrap(backend.searched.first)
+      XCTAssertNil(searched["filter_groups"] as? [String], "不能引用没配上的组")
+    }
+  }
+
   func testWithoutSavedRuleTrialKeepsMoviePilotDefaults() async throws {
     try await withService(rule: nil) { _, service, _, request in
       XCTAssertTrue(service.rule.isDefault)
       _ = await service.start(request)
       let searched = try XCTUnwrap(backend.searched.first)
-      XCTAssertEqual(searched["quality"] as? String, "MP 默认质量", "没指定的项保留 MoviePilot 默认值")
       XCTAssertEqual(searched["include"] as? String, "MP 默认包含", "包含规则从拒绝所有资源换回默认配置")
     }
   }
 
   func testSavedRuleIsPublishedAndKeptForTheAccount() async throws {
     try await withService(rule: nil) { api, service, defaults, _ in
-      let rule = EpisodeTrialRule(sites: [3], resolution: "1080[pi]|x1080", downloader: "qb")
+      let rule = EpisodeTrialRule(sites: [3], include: "1080[pi]", filterGroups: nil, downloader: "qb")
       try service.saveRule(rule)
       XCTAssertEqual(service.rule, rule)
 
@@ -1623,27 +1650,31 @@ final class EpisodeTrialServiceTests: XCTestCase {
 
   func testRuleRoundTripsThroughTheEditingDraft() {
     let rule = EpisodeTrialRule(
-      sites: [9, 2], searchByIMDb: true, keyword: "Show", quality: "WEB-?DL|WEB-?RIP", include: "简中",
-      exclude: "预告", customWords: "A => B", filterGroups: ["高清"], downloader: "qb", savePath: "/tv")
+      sites: [9, 2], searchByIMDb: true, include: "简中", exclude: "预告", filterGroups: ["高清"],
+      downloader: "qb", savePath: "/tv")
     var draft = Subscribe(id: nil, name: "试看规则", type: "电视剧")
     rule.apply(to: &draft)
-    XCTAssertEqual(EpisodeTrialRule(settingsOf: draft), EpisodeTrialRule(
-      sites: [2, 9], searchByIMDb: true, keyword: "Show", quality: "WEB-?DL|WEB-?RIP", include: "简中",
-      exclude: "预告", customWords: "A => B", filterGroups: ["高清"], downloader: "qb", savePath: "/tv"))
+    XCTAssertEqual(
+      EpisodeTrialRule(settingsOf: draft),
+      EpisodeTrialRule(
+        sites: [2, 9], searchByIMDb: true, include: "简中", exclude: "预告", filterGroups: ["高清"],
+        downloader: "qb", savePath: "/tv"))
 
-    // 选「全部」「默认」或清空输入框，都回到未指定。
-    draft.quality = ""
+    // 选「默认」或清空输入框，都回到未指定。
     draft.sites = []
     draft.filter_groups = []
-    draft.keyword = ""
+    draft.include = ""
     draft.search_imdbid = 0
     let cleared = EpisodeTrialRule(settingsOf: draft)
-    XCTAssertNil(cleared.quality)
     XCTAssertNil(cleared.sites)
     XCTAssertNil(cleared.filterGroups)
-    XCTAssertNil(cleared.keyword)
+    XCTAssertNil(cleared.include)
     XCTAssertFalse(cleared.searchByIMDb)
-    XCTAssertTrue(EpisodeTrialRule(settingsOf: Subscribe(id: nil, name: "", type: "电视剧")).isDefault)
+
+    // 默认规则写进草稿再读回，仍是默认：包含默认过滤组。
+    var defaultDraft = Subscribe(id: nil, name: "试看规则", type: "电视剧")
+    EpisodeTrialRule().apply(to: &defaultDraft)
+    XCTAssertTrue(EpisodeTrialRule(settingsOf: defaultDraft).isDefault)
   }
 
   func testTrialNoticeTextsFollowContextAndCancellation() {
@@ -1674,19 +1705,19 @@ final class EpisodeTrialServiceTests: XCTestCase {
 
   func testRuleEditorSavesOnlyWhenAsked() async throws {
     try await withService(rule: nil) { api, service, _, _ in
-      try service.saveRule(EpisodeTrialRule(quality: "Remux"))
+      try service.saveRule(EpisodeTrialRule(filterGroups: nil, downloader: "qb"))
       let editor = EpisodeTrialRuleViewModel(service: service, apiService: api)
-      XCTAssertEqual(editor.draft.quality, "Remux")
+      XCTAssertEqual(editor.draft.downloader, "qb")
 
-      editor.draft.quality = ""
-      editor.draft.downloader = "tr"
-      XCTAssertEqual(service.rule, EpisodeTrialRule(quality: "Remux"), "改草稿不写规则，按 Menu 关掉就不保存")
+      editor.draft.downloader = ""
+      editor.draft.save_path = "/tv"
+      XCTAssertEqual(service.rule, EpisodeTrialRule(filterGroups: nil, downloader: "qb"), "改草稿不写规则，按 Menu 关掉就不保存")
 
       XCTAssertTrue(editor.save())
-      XCTAssertEqual(service.rule, EpisodeTrialRule(downloader: "tr"))
+      XCTAssertEqual(service.rule, EpisodeTrialRule(filterGroups: nil, savePath: "/tv"))
 
       service.tearDown()
-      editor.draft.downloader = "qb"
+      editor.draft.save_path = "/tv"
       XCTAssertFalse(editor.save())
       XCTAssertNotNil(editor.saveErrorMessage)
     }
@@ -1893,7 +1924,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
 
   private func withService(
     library: EpisodeAvailability = .notOnServer,
-    rule: EpisodeTrialRule? = EpisodeTrialRule(sites: [7], quality: "WEB-DL", include: "WEB", customWords: "test words"),
+    rule: EpisodeTrialRule? = EpisodeTrialRule(sites: [7], include: "WEB", filterGroups: nil),
     superUser: Bool = true,
     sleep: EpisodeTrialService.Sleep? = nil,
     libraryScan: EpisodeTrialService.LibraryScan? = nil,
@@ -2110,6 +2141,11 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   private var listReads = 0
   private var createdBodies: [[String: Any]] = []
   private var searchedRows: [[String: Any]] = []
+  /// 试看默认过滤规则：假后端里已存在的自定义规则和规则组。
+  private var customRules: [[String: Any]] = []
+  private var ruleGroups: [[String: Any]] = []
+  /// 规则写接口是否失败（模拟没有权限或网络问题）。
+  private var ruleWriteFails = false
   /// 创建回执：nil 正常；true 落库后回执丢失；false 请求没送到。
   private var createLoss: Bool?
   private var createMessage = "新增订阅成功"
@@ -2150,6 +2186,11 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   var created: [[String: Any]] { lock.withLock { createdBodies } }
   /// 每次补搜时订阅的样子。
   var searched: [[String: Any]] { lock.withLock { searchedRows } }
+  /// 假后端上已有的自定义规则 ID。
+  var createdRuleIDs: [String] { lock.withLock { customRules.compactMap { $0["id"] as? String } } }
+  /// 假后端上已有的规则组名称。
+  var ruleGroupNames: [String] { lock.withLock { ruleGroups.compactMap { $0["name"] as? String } } }
+  func failRuleWrites(_ fails: Bool) { lock.withLock { ruleWriteFails = fails } }
 
   func reset() {
     lock.withLock {
@@ -2174,6 +2215,9 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       listReads = 0
       createdBodies = []
       searchedRows = []
+      customRules = []
+      ruleGroups = []
+      ruleWriteFails = false
       createLoss = nil
       createMessage = "新增订阅成功"
       existingOnCreate = nil
@@ -2405,6 +2449,45 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
         return ["success": false, "message": "这次搜索已经结束，暂时无法停止"]
       }
       batchState = "cancelling"
+      return accepted
+    case ("GET", "system/setting/CustomFilterRules"):
+      return ["value": customRules]
+    case ("GET", "system/setting/UserFilterRuleGroups"):
+      return ["value": ruleGroups]
+    case ("POST", "rule/custom"):
+      guard !ruleWriteFails else { throw URLError(.networkConnectionLost) }
+      var payload = try body(request)
+      if let id = payload["rule_id"] as? String {
+        customRules.removeAll { ($0["id"] as? String) == id }
+        payload["id"] = id
+      }
+      customRules.append(payload)
+      return accepted
+    case ("PUT", _) where path.hasPrefix("rule/custom/"):
+      guard !ruleWriteFails else { throw URLError(.networkConnectionLost) }
+      let id = String(path.dropFirst("rule/custom/".count))
+      guard let index = customRules.firstIndex(where: { ($0["id"] as? String) == id }) else {
+        return ["success": false, "message": "自定义过滤规则不存在"]
+      }
+      let payload = try body(request)
+      for key in ["name", "include", "seeders"] {
+        if let value = payload[key] { customRules[index][key] = value }
+      }
+      return accepted
+    case ("POST", "rule/groups"):
+      guard !ruleWriteFails else { throw URLError(.networkConnectionLost) }
+      let payload = try body(request)
+      ruleGroups.removeAll { ($0["name"] as? String) == (payload["name"] as? String) }
+      ruleGroups.append(payload)
+      return accepted
+    case ("PUT", _) where path.hasPrefix("rule/groups/"):
+      guard !ruleWriteFails else { throw URLError(.networkConnectionLost) }
+      let name = String(path.dropFirst("rule/groups/".count))
+      guard let index = ruleGroups.firstIndex(where: { ($0["name"] as? String) == name }) else {
+        return ["success": false, "message": "过滤规则组不存在"]
+      }
+      let payload = try body(request)
+      for (key, value) in payload { ruleGroups[index][key] = value }
       return accepted
     case ("GET", "system/setting/public/DefaultTvSubscribeConfig"):
       return ["value": ["include": "MP 默认包含", "quality": "MP 默认质量"]]

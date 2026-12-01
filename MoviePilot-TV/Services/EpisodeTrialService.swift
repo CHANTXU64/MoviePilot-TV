@@ -46,8 +46,13 @@ final class EpisodeTrialService: ObservableObject {
   nonisolated static let endingLimit = 50
 
   @Published private(set) var progress: [String: EpisodeTrialProgress] = [:]
-  /// 当前账号保存的试看规则；没保存过时是默认规则，沿用 MoviePilot 的默认站点、规则组和下载设置。
+  /// 当前账号保存的试看规则；没保存过时是默认规则，引用自动创建的优先级规则组，其余沿用 MoviePilot 的默认设置。
   @Published private(set) var rule = EpisodeTrialRule()
+  /// 默认过滤规则是否已经在服务器上确认过。确认过一次后本会话不再重复查询。
+  private var filterRulesReady = false
+  /// 首次试看前最多等多久补齐默认过滤规则。补齐是可选增强，不能把试看卡在配置上。
+  nonisolated private static let filterProvisioningDeadline: Duration = .seconds(5)
+  private var filterProvisioning: Task<EpisodeTrialFilterProvisioner.Outcome, Never>?
   /// 本机建的、服务器上可能还留着的试看订阅。
   @Published private(set) var credentials: [EpisodeTrialCredential] = []
   private weak var api: APIService?
@@ -351,6 +356,8 @@ final class EpisodeTrialService: ObservableObject {
 
   func tearDown() {
     isTornDown = true
+    filterProvisioning?.cancel()
+    filterProvisioning = nil
     for run in seasonRuns.values { run.task.cancel() }
     seasonRuns.removeAll()
     driveLoop?.cancel()
@@ -462,6 +469,37 @@ final class EpisodeTrialService: ObservableObject {
     let result = await task.value
     if seasonRuns[seasonKey]?.task == task { seasonRuns.removeValue(forKey: seasonKey) }
     return result
+  }
+
+  /// 确保默认过滤规则在 MoviePilot 上存在。
+  ///
+  /// 只在试看规则引用默认规则组时调用。发起时冻结会话：切账号或换服务器后不再用新凭据继续写。
+  /// 写入失败不抛错：调用方去掉组引用，静默退化到 MoviePilot 默认规则。
+  func ensureFilterRules() async -> EpisodeTrialFilterProvisioner.Outcome {
+    guard !isTornDown, let api else { return .skipped }
+    if filterRulesReady { return .ready }
+    if let pending = filterProvisioning { return await pending.value }
+    let session = api.sessionSnapshot()
+    let task = Task { await EpisodeTrialFilterProvisioner(api: api, session: session).ensure() }
+    filterProvisioning = task
+    let outcome = await task.value
+    filterProvisioning = nil
+    if outcome == .ready { filterRulesReady = true }
+    return outcome
+  }
+
+  /// 补齐最多等几秒。超时直接退化，不等服务器把 20 条规则写完。
+  private func ensureFilterRulesWithinDeadline() async -> EpisodeTrialFilterProvisioner.Outcome {
+    await withTaskGroup(of: EpisodeTrialFilterProvisioner.Outcome?.self) { group in
+      group.addTask { await self.ensureFilterRules() }
+      group.addTask {
+        try? await Task.sleep(for: Self.filterProvisioningDeadline)
+        return nil
+      }
+      let outcome = await group.next() ?? nil
+      group.cancelAll()
+      return outcome ?? .skipped
+    }
   }
 
   /// 核对、取消和清理已有试看只要求管理员，发出新的补搜另查版本。
@@ -909,9 +947,15 @@ final class EpisodeTrialService: ObservableObject {
     var draft = paused
     draft.start_episode = episode
     draft.total_episode = episode
-    let defaultInclude = rule.include == nil ? try await operation.api.fetchDefaultTvSubscribeInclude() : nil
+    var effectiveRule = rule
+    if effectiveRule.filterGroups == EpisodeTrialRule.defaultFilterGroups {
+      // 组不存在时规则组不参与排序，等于默认规则；直接去掉引用，不在订阅上留一个无效组名。
+      if await ensureFilterRulesWithinDeadline() != .ready { effectiveRule.filterGroups = nil }
+    }
+    let defaultInclude =
+      effectiveRule.include == nil ? try await operation.api.fetchDefaultTvSubscribeInclude() : nil
     try operation.check()
-    rule.apply(to: &draft, includeFallback: defaultInclude)
+    effectiveRule.apply(to: &draft, includeFallback: defaultInclude)
     credential.fingerprints = [try EpisodeTrialTemporarySubscription.fingerprint(draft)]
     try store(credential)
 

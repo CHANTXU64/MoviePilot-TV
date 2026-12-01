@@ -46,5 +46,16 @@ struct EpisodeTrialRuleSheet: View {
         unspecifiedChoiceTitle: EpisodeTrialRuleViewModel.unspecifiedChoiceTitle)
     }
     .task { await viewModel.load() }
+    .alert(
+      "试看规则没有自动配置",
+      isPresented: Binding(
+        get: { viewModel.provisioningMessage != nil },
+        set: { if !$0 { viewModel.provisioningMessage = nil } }
+      )
+    ) {
+      Button("好") { viewModel.provisioningMessage = nil }
+    } message: {
+      Text((viewModel.provisioningMessage ?? "") + "。试看会先用 MoviePilot 的默认规则搜索，之后可以在 MoviePilot 网页端手动配置规则组。")
+    }
   }
 }
