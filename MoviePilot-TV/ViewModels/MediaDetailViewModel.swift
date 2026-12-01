@@ -722,7 +722,8 @@ class MediaDetailViewModel: ObservableObject {
     doubanResolutionTask = Task { @MainActor [weak self] in
       guard let self else { return }
       let outcome = await self.resolveDoubanDiscussion(
-        detail: detail, season: season, seasonYear: seasonYear, lookups: lookups)
+        detail: detail, season: season, seasonYear: seasonYear, lookups: lookups,
+        snapshot: snapshot)
       guard !Task.isCancelled, self.doubanResolutionGeneration == generation else { return }
       self.doubanResolutionTask = nil
       self.isResolvingDoubanSource = false
@@ -830,10 +831,10 @@ class MediaDetailViewModel: ObservableObject {
     detail: MediaInfo,
     season: Int?,
     seasonYear: String?,
-    lookups: any DoubanDiscussionLookups
+    lookups: any DoubanDiscussionLookups,
+    snapshot: APIServiceSessionSnapshot
   ) async -> DoubanResolutionOutcome {
-    // IMDb 直查 + 后端识别是多阶段请求：冻结发起时的会话，中途换号就不能拿新会话接着查。
-    let snapshot = apiService.sessionSnapshot()
+    // 会话快照由发起解析的外层任务冻结后传进来：整条解析链（IMDb 直查 + 后端识别）用同一个快照。
     guard let mediaType = DoubanDiscussionAvailability.normalizedMediaType(detail.type) else {
       return .notFound
     }
@@ -927,15 +928,18 @@ class MediaDetailViewModel: ObservableObject {
   /// 再次重试或离页取消会让上一轮加载提前结束，结束时的状态不是「空」，不会误切分类。
   private func runDoubanDiscussionFirstPage(_ kind: DoubanDiscussionEntry.Kind) {
     let load = doubanPaginator(for: kind).startRefresh()
-    guard kind == .comment else { return }
     Task { @MainActor [weak self] in
       await load.value
-      guard let self else { return }
-      // 短评确认为空时自动改看影评，否则整个区块没有可看的内容；
-      // 用户已经亲手选过分类就尊重用户的选择。
-      if !hasUserChosenDoubanKind, doubanRowState(for: .comment) == .empty {
-        doubanDiscussionKind = .review
-        startDoubanDiscussionIfNeeded(.review)
+      guard let self, self.doubanRowState(for: kind) == .empty else { return }
+      let other: DoubanDiscussionEntry.Kind = kind == .comment ? .review : .comment
+      let otherState = self.doubanRowState(for: other)
+      // 另一类还没请求过就先补一次：确认它也没有内容之前，不能只剩空状态卡、甚至整块隐藏。
+      if otherState == .idle, !self.requestedDoubanKinds.contains(other) {
+        self.startDoubanDiscussionIfNeeded(other)
+      }
+      // 用户没亲手选过分类时自动改看另一类；另一类也确认为空就停在原地，避免来回切。
+      if !self.hasUserChosenDoubanKind, otherState != .empty {
+        self.doubanDiscussionKind = other
       }
     }
   }

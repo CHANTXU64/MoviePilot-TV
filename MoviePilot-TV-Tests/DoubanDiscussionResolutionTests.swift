@@ -692,6 +692,43 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.count, 1)
   }
 
+  /// 换季后当前分类（自动切过去的影评）为空、短评有内容：要自动切回短评，不能整块隐藏。
+  func testSeasonChangeKeepsSectionWhenCurrentKindIsEmpty() async throws {
+    let lookups = FakeDoubanLookups()
+    lookups.imdbResult = .success("26359270")
+    lookups.recognitionResult = .success("26853828")
+    // 第 1 季：短评为空、影评 1 条（进页面后会自动改看影评）。
+    DoubanResolutionStubURLProtocol.commentIDs = []
+    DoubanResolutionStubURLProtocol.reviewIDs = ["r1"]
+    let detail = MediaInfo(
+      tmdb_id: 66732,
+      imdb_id: "tt4574334",
+      source: "themoviedb",
+      title: "怪奇物语",
+      type: "电视剧",
+      year: "2016",
+      season: 1
+    )
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("自动改看影评") {
+      viewModel.doubanDiscussionKind == .review
+        && viewModel.doubanReviewsPaginator.items.count == 1
+    }
+
+    // 第 2 季：影评为空、短评 1 条。
+    DoubanResolutionStubURLProtocol.commentIDs = ["c9"]
+    DoubanResolutionStubURLProtocol.reviewIDs = []
+    viewModel.doubanSeasonDidChange(2)
+    try await waitUntil("自动切回短评") {
+      viewModel.doubanDiscussionKind == .comment
+        && viewModel.doubanCommentsPaginator.items.count == 1
+    }
+    XCTAssertTrue(viewModel.isDoubanDiscussionSectionVisible, "有新内容时区块不能整块隐藏")
+  }
+
+  // MARK: - 会话与设置门禁
   // MARK: - 会话与设置门禁
   // MARK: - 会话与设置门禁
 
@@ -1425,6 +1462,9 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
   nonisolated(unsafe) static var recognizeBody: Data?
   nonisolated(unsafe) static var searchBody: Data?
   nonisolated(unsafe) static var searchBodiesByQuery: [String: Data] = [:]
+  /// 短评/影评首屏返回的条目：空数组表示服务端确认为空。
+  nonisolated(unsafe) static var commentIDs: [String] = ["c1"]
+  nonisolated(unsafe) static var reviewIDs: [String] = ["r1"]
   nonisolated(unsafe) static var failRecommend = false
   nonisolated(unsafe) static var recommendDelay: Duration?
   nonisolated(unsafe) static var interestCalls: [InterestCall] = []
@@ -1445,6 +1485,8 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
     searchCalls = []
     searchBody = nil
     searchBodiesByQuery = [:]
+    commentIDs = ["c1"]
+    reviewIDs = ["r1"]
     recommendCalls = []
     failRecommend = false
     recommendDelay = nil
@@ -1478,26 +1520,14 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
           start: Self.queryValue("start", in: url).flatMap(Int.init)),
         isReview: false
       )
-      payload = Data(
-        """
-        {"success":true,"data":{"start":0,"count":1,"total":1,"items":[
-          {"id":"c1","comment":"短评","rating":4.0,"vote_count":1,
-           "create_time":"2024-01-01T10:00:00","author":{"name":"用户"}}
-        ]}}
-        """.utf8)
+      payload = Self.commentPage(ids: Self.commentIDs)
     } else if path.hasPrefix("/api/v1/douban/reviews/") {
       let components = path.split(separator: "/").map(String.init)
       let doubanID = components.count > 4 ? components[4] : ""
       let typeName = components.count > 5 ? components[5] : ""
       Self.recordInterest(
         InterestCall(doubanID: doubanID, typeName: typeName, start: nil), isReview: true)
-      payload = Data(
-        """
-        {"success":true,"data":{"start":0,"count":1,"total":1,"items":[
-          {"id":"r1","title":"影评","abstract":"摘要","rating":4.0,
-           "create_time":"2024-02-02T10:00:00","author":{"name":"作者"}}
-        ]}}
-        """.utf8)
+      payload = Self.reviewPage(ids: Self.reviewIDs)
     } else if path.hasPrefix("/api/v1/douban/recommend/") {
       let components = path.split(separator: "/").map(String.init)
       // /api/v1/douban/recommend/{doubanID}/{type}
@@ -1595,6 +1625,34 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
     lock.lock()
     defer { lock.unlock() }
     recognizeCalls.append(call)
+  }
+
+  private static func commentPage(ids: [String]) -> Data {
+    let items = ids.map {
+      """
+      {"id":"\($0)","comment":"短评 \($0)","rating":4.0,"vote_count":1,
+       "create_time":"2024-01-01T10:00:00","author":{"name":"用户"}}
+      """
+    }
+    return Data(
+      """
+      {"success":true,"data":{"start":0,"count":\(ids.count),"total":\(ids.count),
+       "items":[\(items.joined(separator: ","))]}}
+      """.utf8)
+  }
+
+  private static func reviewPage(ids: [String]) -> Data {
+    let items = ids.map {
+      """
+      {"id":"\($0)","title":"影评 \($0)","abstract":"摘要","rating":4.0,
+       "create_time":"2024-02-02T10:00:00","author":{"name":"作者"}}
+      """
+    }
+    return Data(
+      """
+      {"success":true,"data":{"start":0,"count":\(ids.count),"total":\(ids.count),
+       "items":[\(items.joined(separator: ","))]}}
+      """.utf8)
   }
 
   private static func queryValue(_ name: String, in url: URL) -> String? {
