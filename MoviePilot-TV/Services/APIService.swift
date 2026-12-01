@@ -3557,11 +3557,12 @@ class APIService: ObservableObject {
   /// 获取用户定义的搜索过滤规则组
   /// - 对应前端: MoviePilot-Frontend/src/components/dialog/SubscribeEditDialog.vue
   /// - 应用场景: 这是一个通用接口，Vue在多个场景中被调用以获取过滤规则组下拉选项：1. **订阅编辑对话框**中的“过滤规则组”。
-  func fetchFilterRuleGroups() async throws -> [FilterRuleGroup] {
+  func fetchFilterRuleGroups(timeout: TimeInterval? = nil) async throws -> [FilterRuleGroup] {
     struct ConfigValue: Decodable {
       let value: [FilterRuleGroup]?
     }
-    let data = try await makeRequest(endpoint: "/system/setting/UserFilterRuleGroups")
+    let data = try await makeRequest(
+      endpoint: "/system/setting/UserFilterRuleGroups", timeoutInterval: timeout)
     let config = try await decodeOrUnwrap(ConfigValue.self, from: data)
     // 从未配置过规则组的后端返回 null；不能当成解码失败，否则设置页和试看补齐都跑不起来。
     return config.value ?? []
@@ -3570,8 +3571,9 @@ class APIService: ObservableObject {
   /// 获取自定义过滤规则列表
   /// - 对应后端: CustomFilterRules 配置项
   /// - 应用场景: 在设置页面加载可用的自定义规则列表，供用户选择后用于前端资源搜索结果的过滤。
-  func fetchCustomFilterRules() async throws -> [CustomRule] {
-    let data = try await makeRequest(endpoint: "/system/setting/CustomFilterRules")
+  func fetchCustomFilterRules(timeout: TimeInterval? = nil) async throws -> [CustomRule] {
+    let data = try await makeRequest(
+      endpoint: "/system/setting/CustomFilterRules", timeoutInterval: timeout)
     let config = try await decodeOrUnwrap(CustomFilterRulesResponse.self, from: data)
     return config.value
   }
@@ -3579,39 +3581,45 @@ class APIService: ObservableObject {
   // MARK: - 试看过滤规则自动配置
 
   /// 新增自定义过滤规则（仅超管）。规则 ID 只能用字母数字，不能与内置规则或已有规则重名。
-  func createCustomFilterRule(id: String, name: String, include: String?, seeders: String?) async throws {
+  func createCustomFilterRule(
+    id: String, name: String, include: String?, seeders: String?, timeout: TimeInterval? = nil
+  ) async throws {
     let body = try JSONEncoder().encode(
       CustomRuleCreateBody(rule_id: id, name: name, include: include, seeders: seeders))
-    let data = try await makeRequest(endpoint: "/rule/custom", method: "POST", body: body)
+    let data = try await makeRequest(
+      endpoint: "/rule/custom", method: "POST", body: body, timeoutInterval: timeout)
     try validateRuleMutation(data, fallback: "MoviePilot 拒绝新增过滤规则")
   }
 
   /// 更新自定义过滤规则。只写试看自己维护的字段，规则名保持不变。
-  func updateCustomFilterRule(id: String, name: String, include: String?, seeders: String?) async throws {
+  func updateCustomFilterRule(
+    id: String, name: String, include: String?, seeders: String?, timeout: TimeInterval? = nil
+  ) async throws {
     // 空串让后端把条件清空；nil 会被序列化成「不改」，补过条件的旧规则就永远收敛不了。
     let body = try JSONEncoder().encode(
       CustomRuleUpdateBody(name: name, include: include ?? "", seeders: seeders ?? ""))
     let component = Self.pathComponent(id)
     let data = try await makeRequest(
-      endpoint: "/rule/custom/\(component)", method: "PUT", body: body)
+      endpoint: "/rule/custom/\(component)", method: "PUT", body: body, timeoutInterval: timeout)
     try validateRuleMutation(data, fallback: "MoviePilot 拒绝更新过滤规则")
   }
 
   /// 新增过滤规则组（仅超管）。
-  func createFilterRuleGroup(_ group: FilterRuleGroup) async throws {
+  func createFilterRuleGroup(_ group: FilterRuleGroup, timeout: TimeInterval? = nil) async throws {
     let body = try JSONEncoder().encode(group)
-    let data = try await makeRequest(endpoint: "/rule/groups", method: "POST", body: body)
+    let data = try await makeRequest(
+      endpoint: "/rule/groups", method: "POST", body: body, timeoutInterval: timeout)
     try validateRuleMutation(data, fallback: "MoviePilot 拒绝新增过滤规则组")
   }
 
   /// 更新过滤规则组；同时重写引用这个组名的订阅。组名在路径里，请求体不带 `name`，不改名。
-  func updateFilterRuleGroup(_ group: FilterRuleGroup) async throws {
+  func updateFilterRuleGroup(_ group: FilterRuleGroup, timeout: TimeInterval? = nil) async throws {
     let body = try JSONEncoder().encode(
       FilterRuleGroupUpdateBody(
         rule_string: group.rule_string, media_type: group.media_type, category: group.category))
     let component = Self.pathComponent(group.name)
     let data = try await makeRequest(
-      endpoint: "/rule/groups/\(component)", method: "PUT", body: body)
+      endpoint: "/rule/groups/\(component)", method: "PUT", body: body, timeoutInterval: timeout)
     try validateRuleMutation(data, fallback: "MoviePilot 拒绝更新过滤规则组")
   }
 

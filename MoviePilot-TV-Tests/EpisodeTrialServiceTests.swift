@@ -1610,6 +1610,16 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  /// 打开设置页只读取候选项，不在服务器上创建规则；规则只在真正发起试看时补齐。
+  func testOpeningRuleEditorDoesNotWriteProvisioning() async throws {
+    backend.reset()
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { api, service, _, _ in
+      let editor = EpisodeTrialRuleViewModel(service: service, apiService: api)
+      await editor.load()
+      XCTAssertEqual(backend.ruleWriteAttemptCount, 0, "打开设置页不写服务器")
+    }
+  }
+
   /// 超管确认过之后不再重复写；没有超管权限时完全不碰服务器配置。
   func testProvisioningIsIdempotentAndSkippedWithoutSuperUser() async throws {
     backend.reset()

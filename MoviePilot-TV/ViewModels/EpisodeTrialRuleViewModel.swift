@@ -53,6 +53,10 @@ final class EpisodeTrialRuleViewModel: ObservableObject {
       options = SubscribeRuleOptions(
         sites: loaded.0.filter { $0.is_active?.value == true }, downloaders: loaded.1,
         savePaths: SubscribeRuleChoices.savePaths(from: loaded.2), filterGroups: loaded.3)
+      // 默认组只在真正试看时创建；这里补进候选，避免它被当成失效选择或被误清。
+      if !options.filterGroups.contains(where: { $0.name == EpisodeTrialFilterProvisioning.groupName }) {
+        options.filterGroups.append(FilterRuleGroup(name: EpisodeTrialFilterProvisioning.groupName))
+      }
     } catch is CancellationError {
       return
     } catch {
@@ -60,9 +64,8 @@ final class EpisodeTrialRuleViewModel: ObservableObject {
       Logger.error("加载试看规则选项失败: \(error)")
       loadErrorMessage = "试看订阅规则的选项没有加载完整，请重试。"
     }
-    // 先结束加载态再去服务器补规则，避免保存按钮一直转圈。
     isLoading = false
-    await provisionFilterRules()
+    presentProvisioningFailureIfNeeded()
   }
 
   /// 返回是否已保存。服务随账号拆除后不会写入，避免存到另一个账号下。
@@ -77,19 +80,9 @@ final class EpisodeTrialRuleViewModel: ObservableObject {
     }
   }
 
-  /// 在 MoviePilot 上补齐默认过滤规则。失败只提示一次；之后静默退化到 MoviePilot 默认规则。
-  private func provisionFilterRules() async {
-    // 用户已经换成自己的规则组时不再往服务器写试看默认组；保留默认组再加别的组时仍要补齐。
-    guard service.rule.filterGroups?.contains(EpisodeTrialFilterProvisioning.groupName) == true else { return }
-    let session = apiService.sessionSnapshot()
-    let outcome = await service.ensureFilterRules()
-    // 补齐可能刚创建规则组：刷新选项，否则这个组会显示成「不可用选择」。
-    if outcome == .ready, let groups = try? await apiService.fetchFilterRuleGroups(),
-      apiService.isSessionUnchanged(from: session)
-    {
-      options.filterGroups = groups
-    }
-    guard case .failed(let message) = outcome else { return }
+  /// 规则组由试看流程按需创建；这里只把最近一次失败提示一次，打开设置页本身不写服务器。
+  private func presentProvisioningFailureIfNeeded() {
+    guard let message = service.filterProvisioningFailure else { return }
     let key = Self.provisioningNoticeKey(apiService: apiService)
     guard !UserDefaults.standard.bool(forKey: key) else { return }
     UserDefaults.standard.set(true, forKey: key)

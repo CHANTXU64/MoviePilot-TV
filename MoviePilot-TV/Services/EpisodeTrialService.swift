@@ -48,8 +48,12 @@ final class EpisodeTrialService: ObservableObject {
   @Published private(set) var progress: [String: EpisodeTrialProgress] = [:]
   /// 当前账号保存的试看规则；没保存过时是默认规则，引用自动创建的优先级规则组，其余沿用 MoviePilot 的默认设置。
   @Published private(set) var rule = EpisodeTrialRule()
-  /// 默认过滤规则是否已经在服务器上确认过。确认过一次后本会话不再重复查询。
+  /// 最近一次自动配置默认过滤规则的失败说明；设置页打开时提示一次。
+  @Published private(set) var filterProvisioningFailure: String?
+  /// 默认过滤规则是否已经在服务器上确认过，以及确认时间；过期后重新核对，避免 Web 端删组后一直失效。
   private var filterRulesReady = false
+  private var filterRulesReadyAt: Date?
+  nonisolated private static let filterRulesReadyTTL: TimeInterval = 300
   /// 首次试看前最多等多久补齐默认过滤规则。补齐是可选增强，不能把试看卡在配置上。
   nonisolated private static let filterProvisioningDeadline: Duration = .seconds(5)
   private var filterProvisioning: Task<EpisodeTrialFilterProvisioner.Outcome, Never>?
@@ -475,9 +479,15 @@ final class EpisodeTrialService: ObservableObject {
   ///
   /// 只在试看规则引用默认规则组时调用。发起时冻结会话：切账号或换服务器后不再用新凭据继续写。
   /// 写入失败不抛错：调用方去掉组引用，静默退化到 MoviePilot 默认规则。
-  func ensureFilterRules(deadline: Duration = .seconds(30)) async -> EpisodeTrialFilterProvisioner.Outcome {
+  func ensureFilterRules(
+    deadline: Duration = .seconds(30), waitForInFlight: Bool = true
+  ) async -> EpisodeTrialFilterProvisioner.Outcome {
     guard !isTornDown, let api else { return .skipped }
-    if filterRulesReady { return .ready }
+    if filterRulesReady, let at = filterRulesReadyAt, now().timeIntervalSince(at) < Self.filterRulesReadyTTL {
+      return .ready
+    }
+    // 试看不等待设置页或别的入口发起的补齐：那个任务用更长的期限，等它会把试看一起拖住。
+    if !waitForInFlight, filterProvisioning != nil { return .skipped }
     if let pending = filterProvisioning { return await pending.value }
     let session = api.sessionSnapshot()
     let task = Task {
@@ -486,7 +496,13 @@ final class EpisodeTrialService: ObservableObject {
     filterProvisioning = task
     let outcome = await task.value
     filterProvisioning = nil
-    if outcome == .ready { filterRulesReady = true }
+    if outcome == .ready {
+      filterRulesReady = true
+      filterRulesReadyAt = now()
+      filterProvisioningFailure = nil
+    } else if case .failed(let message) = outcome {
+      filterProvisioningFailure = message
+    }
     return outcome
   }
 
@@ -936,11 +952,12 @@ final class EpisodeTrialService: ObservableObject {
     draft.start_episode = episode
     draft.total_episode = episode
     var effectiveRule = rule
+    var usesPriorityGroup = false
     if effectiveRule.filterGroups?.contains(EpisodeTrialFilterProvisioning.groupName) == true {
       // 组不存在时规则组不参与排序，等于默认规则；失败时只去掉默认组，保留用户自己选的组。
-      if await ensureFilterRules(deadline: Self.filterProvisioningDeadline) != .ready,
-        var groups = effectiveRule.filterGroups
-      {
+      if await ensureFilterRules(deadline: Self.filterProvisioningDeadline, waitForInFlight: false) == .ready {
+        usesPriorityGroup = true
+      } else if var groups = effectiveRule.filterGroups {
         groups.removeAll { $0 == EpisodeTrialFilterProvisioning.groupName }
         effectiveRule.filterGroups = groups
       }
@@ -949,11 +966,13 @@ final class EpisodeTrialService: ObservableObject {
       effectiveRule.include == nil ? try await operation.api.fetchDefaultTvSubscribeInclude() : nil
     try operation.check()
     effectiveRule.apply(to: &draft, includeFallback: defaultInclude)
-    // 试看规则不再提供质量、分辨率和特效；清掉后端从默认订阅配置带过来的值，
-    // 否则它们会在规则组之前把候选硬过滤掉，按做种人数排序就失去意义。
-    draft.quality = ""
-    draft.resolution = ""
-    draft.effect = ""
+    if usesPriorityGroup {
+      // 只有优先级组真正启用时才放宽后端默认的画质筛选：试看规则不再提供质量、分辨率和特效，
+      // 留着它们会在规则组之前把候选硬过滤掉。降级时必须保留原值，不能替用户放宽筛选。
+      draft.quality = ""
+      draft.resolution = ""
+      draft.effect = ""
+    }
     credential.fingerprints = [try EpisodeTrialTemporarySubscription.fingerprint(draft)]
     try store(credential)
 

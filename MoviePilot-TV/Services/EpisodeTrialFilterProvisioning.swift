@@ -10,7 +10,7 @@ import Foundation
 /// 人数超过下载器的每种子连接上限后不再增加速度，所以最高档只到 400 等效人数。
 nonisolated enum EpisodeTrialFilterProvisioning {
   /// 规则组名；规则串和订阅的 `filter_groups` 都引用它。
-  static let groupName = "tvTrialPriority"
+  static let groupName = "tvTrialAutoPriorityGroup"
 
   /// PT 站主流 WEB-DL 的单集相对大小（1080P = 1）。折算等效人数时使用。
   static let relativeSize: [Resolution: Double] = [
@@ -32,10 +32,10 @@ nonisolated enum EpisodeTrialFilterProvisioning {
 
     var ruleID: String {
       switch self {
-      case .p720: "tvTrialRes720p"
-      case .p1080: "tvTrialRes1080p"
-      case .p1440: "tvTrialRes1440p"
-      case .p2160: "tvTrialRes2160p"
+      case .p720: "tvTrialAutoRes720p"
+      case .p1080: "tvTrialAutoRes1080p"
+      case .p1440: "tvTrialAutoRes1440p"
+      case .p2160: "tvTrialAutoRes2160p"
       }
     }
 
@@ -51,7 +51,7 @@ nonisolated enum EpisodeTrialFilterProvisioning {
   }
 
   /// 兜底规则的 ID：没有任何条件，匹配所有还没被前面层级接住的资源。
-  static let fallbackRuleID = "tvTrialFallback"
+  static let fallbackRuleID = "tvTrialAutoFallback"
 
   /// 折算后该档该分辨率至少需要多少做种人。
   static func seeders(tier: Int, resolution: Resolution) -> Int {
@@ -64,7 +64,7 @@ nonisolated enum EpisodeTrialFilterProvisioning {
     Set(tiers.flatMap { tier in Resolution.allCases.map { seeders(tier: tier, resolution: $0) } }).sorted()
   }
 
-  static func seederRuleID(_ threshold: Int) -> String { "tvTrialSeed\(threshold)" }
+  static func seederRuleID(_ threshold: Int) -> String { "tvTrialAutoSeed\(threshold)" }
 
   /// 规则串，从最高优先级层级排到兜底。
   static var ruleString: String {
@@ -95,14 +95,14 @@ nonisolated enum EpisodeTrialFilterProvisioning {
     for threshold in seederThresholds {
       result.append(
         Rule(
-          id: seederRuleID(threshold), name: "试看-做种\(threshold)人", include: nil,
+          id: seederRuleID(threshold), name: "试看-自动-做种\(threshold)人", include: nil,
           seeders: String(threshold)))
     }
     for resolution in Resolution.allCases {
       result.append(
-        Rule(id: resolution.ruleID, name: "试看-\(resolution.rawValue)", include: resolution.include, seeders: nil))
+        Rule(id: resolution.ruleID, name: "试看-自动-\(resolution.rawValue)", include: resolution.include, seeders: nil))
     }
-    result.append(Rule(id: fallbackRuleID, name: "试看-兜底", include: nil, seeders: nil))
+    result.append(Rule(id: fallbackRuleID, name: "试看-自动-兜底", include: nil, seeders: nil))
     return result
   }
 

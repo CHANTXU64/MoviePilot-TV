@@ -50,12 +50,19 @@ final class EpisodeTrialFilterProvisioner {
   private func provision(deadline: Duration) async throws {
     let clock = ContinuousClock()
     let started = clock.now
-    func checkDeadline() throws {
-      guard !Task.isCancelled, clock.now - started <= deadline else { throw CancellationError() }
+    func secondsLeft() -> TimeInterval {
+      let remaining = deadline - (clock.now - started)
+      let components = remaining.components
+      return TimeInterval(components.seconds) + TimeInterval(components.attoseconds) / 1e18
     }
+    func checkDeadline() throws {
+      guard !Task.isCancelled, secondsLeft() > 0 else { throw CancellationError() }
+    }
+    /// 单次请求最多用剩余时间，让两个读取和在途写入也受期限约束。
+    func requestTimeout() -> TimeInterval { max(0.5, secondsLeft()) }
 
-    let customRules = try await api.fetchCustomFilterRules()
-    let groups = try await api.fetchFilterRuleGroups()
+    let customRules = try await api.fetchCustomFilterRules(timeout: requestTimeout())
+    let groups = try await api.fetchFilterRuleGroups(timeout: requestTimeout())
     try checkSession()
 
     for expected in EpisodeTrialFilterProvisioning.rules {
@@ -64,10 +71,12 @@ final class EpisodeTrialFilterProvisioner {
       if let current = customRules.first(where: { $0.id == expected.id }) {
         guard !EpisodeTrialFilterProvisioning.isCurrent(current, expected: expected) else { continue }
         try await api.updateCustomFilterRule(
-          id: expected.id, name: expected.name, include: expected.include, seeders: expected.seeders)
+          id: expected.id, name: expected.name, include: expected.include, seeders: expected.seeders,
+          timeout: requestTimeout())
       } else {
         try await api.createCustomFilterRule(
-          id: expected.id, name: expected.name, include: expected.include, seeders: expected.seeders)
+          id: expected.id, name: expected.name, include: expected.include, seeders: expected.seeders,
+          timeout: requestTimeout())
       }
     }
 
@@ -76,9 +85,9 @@ final class EpisodeTrialFilterProvisioner {
     try checkSession()
     if let current = groups.first(where: { $0.name == group.name }) {
       guard !EpisodeTrialFilterProvisioning.isCurrent(current) else { return }
-      try await api.updateFilterRuleGroup(group)
+      try await api.updateFilterRuleGroup(group, timeout: requestTimeout())
     } else {
-      try await api.createFilterRuleGroup(group)
+      try await api.createFilterRuleGroup(group, timeout: requestTimeout())
     }
   }
 
