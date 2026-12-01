@@ -1,10 +1,10 @@
 {
-  "schemaVersion": 1,
-  "updatedAt": "2026-12-01",
   "segments": [
     {
       "tvVersion": "0.99.1",
-      "latestCompatibleMoviePilotVersion": "v3.2.14"
+      "compatibleMoviePilotVersions": [
+        "v3.2.14"
+      ]
     }
   ]
 }

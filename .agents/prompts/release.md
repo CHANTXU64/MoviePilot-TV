@@ -65,6 +65,13 @@
    - `compatibleMoviePilotVersion` 只保存本版最新已登记的一个版本号，例如 `v3.1.9`。自 v0.4.0 起支持向后兼容后，用户看到的兼容摘要写区间，不要把区间写进这个字段。
    - 不要在正式发布阶段临时改写已确认的 `highlights`、`updates`、`fixes` 或 `optimizations`。
 
+## 兼容清单维护
+
+1. 发布新的 TV 补丁版本后，在仓库根 `compatibility.json` 里为它加一条 `tvVersion` 记录，数组里抄上上一个版本已验证的 MoviePilot 精确版本，再按需要追加。
+2. 验证了新的 MoviePilot 版本时，只改这个文件并提交到 `main`，不需要发 TV 版；数组只追加已验证的号，不要用新号覆盖旧号。
+3. 清单只保留最近 3 个 TV 版本或最近 2 个月的条目即可：App 端会按 TV 版本永久累积，删掉旧条目不会影响已经拉取过的客户端。
+4. 远端清单只影响设置页展示；功能门禁和“版本过低”弹窗仍由内置登记表决定。
+
 ## Release Notes 固定格式
 
 Release Notes 必须使用下面的固定 Markdown 格式。不得自行更改标题、顺序或整体结构。

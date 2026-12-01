@@ -76,6 +76,7 @@ final class AppUpdateTests: XCTestCase {
   }
 
   func testThrottleSkipsRepeatedChecks() {
+    XCTAssertEqual(AppUpdatePolicy.checkInterval, 12 * 60 * 60, "两次检查间隔为 12 小时")
     let now = Date(timeIntervalSince1970: 1_800_000_000)
     XCTAssertTrue(AppUpdatePolicy.shouldCheck(lastCheckedAt: nil, now: now))
     XCTAssertFalse(
@@ -146,7 +147,7 @@ final class AppUpdateTests: XCTestCase {
     XCTAssertEqual(counter.count, 1)
   }
 
-  func testInFlightCheckDoesNotThrottleRebuiltSettingsPage() async throws {
+  func testInFlightCheckIsSharedByRebuiltSettingsPage() async throws {
     let suite = "AppUpdateTests.\(UUID().uuidString)"
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -171,20 +172,25 @@ final class AppUpdateTests: XCTestCase {
     }
     XCTAssertEqual(counter.count, 1, "第一次请求应已进入网络阶段")
 
-    // 请求在途时设置页被重建：新实例必须自己检查，不能拿旧缓存等满六小时。
+    // 请求在途时设置页被重建：新实例复用同一请求，不再发第二次。
+    let rebuiltCounter = CallCounter()
     let rebuilt = AppUpdateService(
       defaults: defaults,
       now: { clock },
       fetch: {
-        _ = counter.increment()
+        _ = rebuiltCounter.increment()
         return "v1.0.1"
       })
-    let value = await rebuilt.refreshIfNeeded()
-    XCTAssertEqual(value, "v1.0.1")
-    XCTAssertEqual(counter.count, 2, "在途请求不能被当成已完成而节流")
+    let rebuiltTask = Task { await rebuilt.refreshIfNeeded() }
+    try await Task.sleep(for: .milliseconds(50))
 
     await gate.open()
+    let value = await rebuiltTask.value
     _ = await inFlight.value
+
+    XCTAssertEqual(value, "v1.0.1")
+    XCTAssertEqual(counter.count, 1)
+    XCTAssertEqual(rebuiltCounter.count, 0, "重建的设置页应等待同一在途请求")
   }
 
   func testSettingsRefreshUpdatesBackendVersionStatus() async throws {
@@ -206,6 +212,11 @@ final class AppUpdateTests: XCTestCase {
     XCTAssertEqual(model.backendVersion, "v3.2.15")
     XCTAssertEqual(
       model.versionStatusLines, ["当前连接的是较新的 MoviePilot v3.2.15，可能有兼容性问题"])
+
+    // 成功读到设置但版本字段缺失：清空状态，不能继续显示旧的“较新版本”。
+    service.settings = GlobalSettings(BACKEND_VERSION: nil)
+    XCTAssertNil(model.backendVersion)
+    XCTAssertTrue(model.versionStatusLines.isEmpty)
   }
 
   func testVersionStatusLinesCombineBackendStateAndAppUpdate() async throws {

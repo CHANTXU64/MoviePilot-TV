@@ -20,7 +20,7 @@ nonisolated struct AppUpdateRelease: Decodable, Equatable {
 /// 更新检查的纯逻辑：版本比较与节流判定。
 nonisolated enum AppUpdatePolicy {
   /// 两次检查的最小间隔。GitHub 匿名访问每个 IP 每小时 60 次，这个间隔完全够用。
-  static let checkInterval: TimeInterval = 6 * 60 * 60
+  static let checkInterval: TimeInterval = 12 * 60 * 60
 
   /// 去掉首尾空白；空标签按没有处理。
   static func trimmedTag(_ rawTag: String?) -> String? {
@@ -131,6 +131,8 @@ struct AppUpdateService {
     static let lastCheckedAt = "appUpdateLastCheckedAt"
   }
 
+  private static let inFlight = InFlightCheck<String?>()
+
   let defaults: UserDefaults
   let now: () -> Date
   let fetch: @Sendable () async -> String?
@@ -150,17 +152,23 @@ struct AppUpdateService {
   }
 
   /// 节流期内直接返回缓存；否则请求一次。失败也记录检查时间，避免网络不好时反复请求。
-  /// 检查时间在请求结束后才写入：请求在途时重建的设置页会重新检查，而不是拿旧缓存等满六小时。
+  /// 同一实例在途时复用同一个请求：重建的设置页等结果，而不是再发一次、也不会让旧结果覆盖新结果。
   @discardableResult
   func refreshIfNeeded() async -> String? {
+    let key = "app-update-\(ObjectIdentifier(defaults))"
+    return await Self.inFlight.run(key) { await performRefresh() }
+  }
+
+  private func performRefresh() async -> String? {
+    let cached = cachedLatestTag
     let checkedAt = now()
     let lastCheckedAt = defaults.object(forKey: Keys.lastCheckedAt) as? Date
     guard AppUpdatePolicy.shouldCheck(lastCheckedAt: lastCheckedAt, now: checkedAt) else {
-      return cachedLatestTag
+      return cached
     }
     let tag = AppUpdatePolicy.trimmedTag(await fetch())
     defaults.set(now(), forKey: Keys.lastCheckedAt)
-    guard let tag else { return cachedLatestTag }
+    guard let tag else { return cached }
     defaults.set(tag, forKey: Keys.latestTag)
     return tag
   }
