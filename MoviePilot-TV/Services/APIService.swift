@@ -3559,11 +3559,12 @@ class APIService: ObservableObject {
   /// - 应用场景: 这是一个通用接口，Vue在多个场景中被调用以获取过滤规则组下拉选项：1. **订阅编辑对话框**中的“过滤规则组”。
   func fetchFilterRuleGroups() async throws -> [FilterRuleGroup] {
     struct ConfigValue: Decodable {
-      let value: [FilterRuleGroup]
+      let value: [FilterRuleGroup]?
     }
     let data = try await makeRequest(endpoint: "/system/setting/UserFilterRuleGroups")
     let config = try await decodeOrUnwrap(ConfigValue.self, from: data)
-    return config.value
+    // 从未配置过规则组的后端返回 null；不能当成解码失败，否则设置页和试看补齐都跑不起来。
+    return config.value ?? []
   }
 
   /// 获取自定义过滤规则列表

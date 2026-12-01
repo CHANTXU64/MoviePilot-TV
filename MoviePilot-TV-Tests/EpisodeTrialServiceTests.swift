@@ -1610,6 +1610,27 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  /// 超管确认过之后不再重复写；没有超管权限时完全不碰服务器配置。
+  func testProvisioningIsIdempotentAndSkippedWithoutSuperUser() async throws {
+    backend.reset()
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, _ in
+      let first = await service.ensureFilterRules()
+      XCTAssertEqual(first, .ready)
+      let writes = backend.ruleWriteAttemptCount
+      XCTAssertGreaterThan(writes, 0)
+      let second = await service.ensureFilterRules()
+      XCTAssertEqual(second, .ready)
+      XCTAssertEqual(backend.ruleWriteAttemptCount, writes, "确认过之后不再重复写")
+    }
+
+    backend.reset()
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB"), superUser: false) { _, service, _, _ in
+      let outcome = await service.ensureFilterRules()
+      XCTAssertEqual(outcome, .skipped)
+      XCTAssertEqual(backend.ruleWriteAttemptCount, 0, "非超管不写服务器配置")
+    }
+  }
+
   /// 规则补不上时试看照常进行，只是不引用那个组，退化为 MoviePilot 默认规则。
   func testTrialFallsBackToMoviePilotDefaultsWhenProvisioningFails() async throws {
     backend.reset()
@@ -1618,6 +1639,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
     try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, request in
       let start = await service.start(request)
       XCTAssertEqual(start, .searching, "规则没配上也要继续试看")
+      XCTAssertGreaterThan(backend.ruleWriteAttemptCount, 0, "确实尝试过补齐，而不是直接跳过")
       let searched = try XCTUnwrap(backend.searched.first)
       XCTAssertNil(searched["filter_groups"] as? [String], "不能引用没配上的组")
     }
@@ -2146,6 +2168,8 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   private var ruleGroups: [[String: Any]] = []
   /// 规则写接口是否失败（模拟没有权限或网络问题）。
   private var ruleWriteFails = false
+  /// 实际到达服务器的规则写入次数，用来证明补齐尝试过而不是被跳过。
+  private var ruleWriteAttempts = 0
   /// 创建回执：nil 正常；true 落库后回执丢失；false 请求没送到。
   private var createLoss: Bool?
   private var createMessage = "新增订阅成功"
@@ -2191,6 +2215,8 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   /// 假后端上已有的规则组名称。
   var ruleGroupNames: [String] { lock.withLock { ruleGroups.compactMap { $0["name"] as? String } } }
   func failRuleWrites(_ fails: Bool) { lock.withLock { ruleWriteFails = fails } }
+  /// 到达服务器的规则写入次数。
+  var ruleWriteAttemptCount: Int { lock.withLock { ruleWriteAttempts } }
 
   func reset() {
     lock.withLock {
@@ -2218,6 +2244,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       customRules = []
       ruleGroups = []
       ruleWriteFails = false
+      ruleWriteAttempts = 0
       createLoss = nil
       createMessage = "新增订阅成功"
       existingOnCreate = nil
@@ -2455,6 +2482,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
     case ("GET", "system/setting/UserFilterRuleGroups"):
       return ["value": ruleGroups]
     case ("POST", "rule/custom"):
+      ruleWriteAttempts += 1
       guard !ruleWriteFails else { throw URLError(.networkConnectionLost) }
       var payload = try body(request)
       if let id = payload["rule_id"] as? String {
@@ -2464,6 +2492,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       customRules.append(payload)
       return accepted
     case ("PUT", _) where path.hasPrefix("rule/custom/"):
+      ruleWriteAttempts += 1
       guard !ruleWriteFails else { throw URLError(.networkConnectionLost) }
       let id = String(path.dropFirst("rule/custom/".count))
       guard let index = customRules.firstIndex(where: { ($0["id"] as? String) == id }) else {
@@ -2471,16 +2500,24 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       }
       let payload = try body(request)
       for key in ["name", "include", "seeders"] {
-        if let value = payload[key] { customRules[index][key] = value }
+        guard let value = payload[key] else { continue }
+        if let text = value as? String, text.isEmpty {
+          // 与后端 normalize_optional_text 一致：空串等于清掉这条条件。
+          customRules[index].removeValue(forKey: key)
+        } else {
+          customRules[index][key] = value
+        }
       }
       return accepted
     case ("POST", "rule/groups"):
+      ruleWriteAttempts += 1
       guard !ruleWriteFails else { throw URLError(.networkConnectionLost) }
       let payload = try body(request)
       ruleGroups.removeAll { ($0["name"] as? String) == (payload["name"] as? String) }
       ruleGroups.append(payload)
       return accepted
     case ("PUT", _) where path.hasPrefix("rule/groups/"):
+      ruleWriteAttempts += 1
       guard !ruleWriteFails else { throw URLError(.networkConnectionLost) }
       let name = String(path.dropFirst("rule/groups/".count))
       guard let index = ruleGroups.firstIndex(where: { ($0["name"] as? String) == name }) else {

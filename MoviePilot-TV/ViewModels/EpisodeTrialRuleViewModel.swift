@@ -79,8 +79,8 @@ final class EpisodeTrialRuleViewModel: ObservableObject {
 
   /// 在 MoviePilot 上补齐默认过滤规则。失败只提示一次；之后静默退化到 MoviePilot 默认规则。
   private func provisionFilterRules() async {
-    // 用户已经换成自己的规则组时不再往服务器写试看默认组。
-    guard service.rule.filterGroups == EpisodeTrialRule.defaultFilterGroups else { return }
+    // 用户已经换成自己的规则组时不再往服务器写试看默认组；保留默认组再加别的组时仍要补齐。
+    guard service.rule.filterGroups?.contains(EpisodeTrialFilterProvisioning.groupName) == true else { return }
     let session = apiService.sessionSnapshot()
     let outcome = await service.ensureFilterRules()
     // 补齐可能刚创建规则组：刷新选项，否则这个组会显示成「不可用选择」。

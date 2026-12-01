@@ -113,7 +113,7 @@ nonisolated enum EpisodeTrialFilterProvisioning {
 
   /// 服务器上的规则是否已经和当前定义一致。
   ///
-  /// 以试看定义为准：用户在 Web 端给这些固定 ID 的规则补了额外条件时，下一次补齐会把它改回来；
+  /// 只把名字、包含和做种人数拉回试看定义；用户在这几条规则上补的排除、大小和发布时间保留。
   /// 空串和后端一样按未配置处理，避免每次会话都因为空值反复写一次。
   static func isCurrent(_ rule: CustomRule, expected: Rule) -> Bool {
     let actualInclude = (rule.include ?? []).filter { !$0.isEmpty }

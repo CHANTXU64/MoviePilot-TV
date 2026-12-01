@@ -475,31 +475,19 @@ final class EpisodeTrialService: ObservableObject {
   ///
   /// 只在试看规则引用默认规则组时调用。发起时冻结会话：切账号或换服务器后不再用新凭据继续写。
   /// 写入失败不抛错：调用方去掉组引用，静默退化到 MoviePilot 默认规则。
-  func ensureFilterRules() async -> EpisodeTrialFilterProvisioner.Outcome {
+  func ensureFilterRules(deadline: Duration = .seconds(30)) async -> EpisodeTrialFilterProvisioner.Outcome {
     guard !isTornDown, let api else { return .skipped }
     if filterRulesReady { return .ready }
     if let pending = filterProvisioning { return await pending.value }
     let session = api.sessionSnapshot()
-    let task = Task { await EpisodeTrialFilterProvisioner(api: api, session: session).ensure() }
+    let task = Task {
+      await EpisodeTrialFilterProvisioner(api: api, session: session).ensure(deadline: deadline)
+    }
     filterProvisioning = task
     let outcome = await task.value
     filterProvisioning = nil
     if outcome == .ready { filterRulesReady = true }
     return outcome
-  }
-
-  /// 补齐最多等几秒。超时直接退化，不等服务器把 20 条规则写完。
-  private func ensureFilterRulesWithinDeadline() async -> EpisodeTrialFilterProvisioner.Outcome {
-    await withTaskGroup(of: EpisodeTrialFilterProvisioner.Outcome?.self) { group in
-      group.addTask { await self.ensureFilterRules() }
-      group.addTask {
-        try? await Task.sleep(for: Self.filterProvisioningDeadline)
-        return nil
-      }
-      let outcome = await group.next() ?? nil
-      group.cancelAll()
-      return outcome ?? .skipped
-    }
   }
 
   /// 核对、取消和清理已有试看只要求管理员，发出新的补搜另查版本。
@@ -948,14 +936,24 @@ final class EpisodeTrialService: ObservableObject {
     draft.start_episode = episode
     draft.total_episode = episode
     var effectiveRule = rule
-    if effectiveRule.filterGroups == EpisodeTrialRule.defaultFilterGroups {
-      // 组不存在时规则组不参与排序，等于默认规则；直接去掉引用，不在订阅上留一个无效组名。
-      if await ensureFilterRulesWithinDeadline() != .ready { effectiveRule.filterGroups = nil }
+    if effectiveRule.filterGroups?.contains(EpisodeTrialFilterProvisioning.groupName) == true {
+      // 组不存在时规则组不参与排序，等于默认规则；失败时只去掉默认组，保留用户自己选的组。
+      if await ensureFilterRules(deadline: Self.filterProvisioningDeadline) != .ready,
+        var groups = effectiveRule.filterGroups
+      {
+        groups.removeAll { $0 == EpisodeTrialFilterProvisioning.groupName }
+        effectiveRule.filterGroups = groups
+      }
     }
     let defaultInclude =
       effectiveRule.include == nil ? try await operation.api.fetchDefaultTvSubscribeInclude() : nil
     try operation.check()
     effectiveRule.apply(to: &draft, includeFallback: defaultInclude)
+    // 试看规则不再提供质量、分辨率和特效；清掉后端从默认订阅配置带过来的值，
+    // 否则它们会在规则组之前把候选硬过滤掉，按做种人数排序就失去意义。
+    draft.quality = ""
+    draft.resolution = ""
+    draft.effect = ""
     credential.fingerprints = [try EpisodeTrialTemporarySubscription.fingerprint(draft)]
     try store(credential)
 
