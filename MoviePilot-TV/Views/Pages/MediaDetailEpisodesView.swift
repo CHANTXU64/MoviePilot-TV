@@ -133,6 +133,28 @@ private enum EpisodeRowFocus: Hashable {
   case episode(MoviePilotEpisode.ID)
 }
 
+/// 行头右侧的控件。焦点停在它们上面时，入口重定向条要让路，往上移动才能回到上一行。
+private enum EpisodeHeaderControl: Hashable {
+  case page, seasonRetry, availabilityRetry, group, expand
+}
+
+/// 集行行头的焦点入口规则。
+enum EpisodeShelfHeader {
+  /// 行头左边画不画选季按钮：没有季号或只有一季时只有文字标题。
+  static func showsSeasonControls(seasonNumber: Int?, seasonCount: Int) -> Bool {
+    seasonNumber != nil && seasonCount > 1
+  }
+
+  /// 下移跳过行头后停在哪一集：优先停回用户刚才聚焦的那一集（没有就用接着看的那一集），
+  /// 它不在当前页时停当前页第一集。
+  static func entryTarget(
+    preferredID: MoviePilotEpisode.ID?, page: ArraySlice<MoviePilotEpisode>
+  ) -> MoviePilotEpisode.ID? {
+    if let preferredID, page.contains(where: { $0.id == preferredID }) { return preferredID }
+    return page.first?.id
+  }
+}
+
 private struct SeasonOption: Identifiable {
   let id: Int
   let title: String
@@ -185,6 +207,11 @@ private struct EpisodeBrowser: View {
   @State private var appliedHint: EpisodeRowHint?
   @FocusState private var focus: EpisodeRowFocus?
   @FocusState private var focusedSeason: Int?
+  @FocusState private var focusedHeaderControl: EpisodeHeaderControl?
+  @FocusState private var isHeaderEntryFocused: Bool
+  /// 本行最近聚焦过的那一集。跳过行头回到本行时优先停回它：用户翻到哪儿就回哪儿，
+  /// 而且它刚被聚焦过，惰性横排里一定还在，不会写一个没渲染出来的卡片。
+  @State private var lastFocusedEpisodeID: MoviePilotEpisode.ID?
   /// 这一行的实例身份。同一部剧的货架行和展开的剧集页是两个实例，焦点只能交回起播的那一个。
   @State private var focusOwnerID = UUID()
   /// 播放结束后等着补写焦点的那一集（见 `playbackFocusReturn`）。
@@ -388,6 +415,17 @@ private struct EpisodeBrowser: View {
     return visibleEpisodes(episodes).first?.id
   }
 
+  /// 行头左边只有文字标题时，从上方下移跳过行头，直接落到集卡片。
+  private var skipsHeaderOnFocusDown: Bool {
+    !EpisodeShelfHeader.showsSeasonControls(seasonNumber: seasonNumber, seasonCount: seasonOptions.count)
+  }
+
+  private var headerEntryEpisodeID: MoviePilotEpisode.ID? {
+    guard case .episodes(let episodes) = rowContent else { return nil }
+    return EpisodeShelfHeader.entryTarget(
+      preferredID: lastFocusedEpisodeID ?? hintedEpisode?.id, page: visibleEpisodes(episodes))
+  }
+
   private func episodePage(count: Int, season: Int) -> Range<Int> {
     let hintedOffset = hintedEpisode.flatMap { $0.seasonNumber == season ? $0.index : nil }
     let initialOffset = season == initialSeason ? initialEpisodeOffset : hintedOffset
@@ -428,6 +466,21 @@ private struct EpisodeBrowser: View {
       case .shelf(let showsHeader, _):
         VStack(alignment: .leading, spacing: 0) {
           if showsHeader {
+            if skipsHeaderOnFocusDown {
+              // 行头左边只有文字标题，右边只有按钮：从上方下移先落到这里再交给集卡片，
+              // 不停在右侧按钮上（否则再下移会落到按钮正下方的那一集）。
+              // 焦点在卡片或行头按钮上时禁用，往上移动照常回到行头、再回到上一行。
+              Color.clear
+                .frame(height: 1)
+                .focusable(focus == nil && focusedHeaderControl == nil && headerEntryEpisodeID != nil)
+                .focused($isHeaderEntryFocused)
+                .onChange(of: isHeaderEntryFocused) { _, focused in
+                  guard focused, let id = headerEntryEpisodeID else { return }
+                  focus = .episode(id)
+                  isHeaderEntryFocused = false
+                }
+                .accessibilityHidden(true)
+            }
             shelfHeader
               .transition(.opacity.combined(with: .move(edge: .bottom)))
           }
@@ -437,6 +490,9 @@ private struct EpisodeBrowser: View {
         }
         .focusLiftRow(cardImageSize: EpisodeCardLayout.stillSize)
       }
+    }
+    .onChange(of: focus) { _, value in
+      if case .episode(let id) = value { lastFocusedEpisodeID = id }
     }
     .task(id: allowsRequests && needsSeasonLookup
       ? SeasonRequest(groupID: groupID, retry: group.seasonRetry, session: session) : nil) {
@@ -523,13 +579,16 @@ private struct EpisodeBrowser: View {
   private var shelfHeader: some View {
     HStack(spacing: 20) {
       shelfSeasonSelector
-        .focusLiftHeaderPart()
       Spacer(minLength: 0)
       HStack(spacing: 20) {
         episodePagePicker
+          .focused($focusedHeaderControl, equals: .page)
         supplementalSeasonRetry
+          .focused($focusedHeaderControl, equals: .seasonRetry)
         availabilityRetry
+          .focused($focusedHeaderControl, equals: .availabilityRetry)
         groupMenu?.control(defaultSeasons: defaultMenuSeasons)
+          .focused($focusedHeaderControl, equals: .group)
         if case .shelf(_, let onExpand) = layout, showsExpandButton {
           Button("展开") {
             onExpand(MediaEpisodeGridRequest(
@@ -539,9 +598,9 @@ private struct EpisodeBrowser: View {
             ))
           }
           .accessibilityLabel("展开剧集")
+          .focused($focusedHeaderControl, equals: .expand)
         }
       }
-      .focusLiftHeaderPart()
     }
     .font(.callout)
     .padding(.horizontal, 81)
@@ -592,10 +651,14 @@ private struct EpisodeBrowser: View {
   @ViewBuilder
   private var shelfSeasonSelector: some View {
     let options = seasonOptions
-    if let seasonNumber, options.count > 1 {
+    if let seasonNumber,
+      EpisodeShelfHeader.showsSeasonControls(seasonNumber: seasonNumber, seasonCount: options.count)
+    {
       seasonControls(options, selection: seasonNumber, showsMenuTitle: true)
     } else {
+      // 只有独立标题才上移；菜单变体里「剧集」紧贴选季按钮，一起留在原位才不会错位。
       sectionTitle(options.first?.title ?? "剧集")
+        .focusLiftHeaderPart()
     }
   }
 

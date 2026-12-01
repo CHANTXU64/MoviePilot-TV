@@ -2,7 +2,7 @@ import XCTest
 
 @testable import MoviePilot_TV
 
-/// 横排页头随聚焦卡片上移的判断：卡片挪进可见宽度、覆盖哪几块页头、空按钮区不参与。
+/// 横排页头与聚焦卡片的间距：上移覆盖哪几块页头、空块不参与、控件不上移时补多少静态留白。
 final class FocusLiftRowHeaderTests: XCTestCase {
   private let rowWidth: CGFloat = 1920
   private let title = UUID()
@@ -57,5 +57,21 @@ final class FocusLiftRowHeaderTests: XCTestCase {
   func testTouchingEdgesDoNotCountAsOverlap() {
     XCTAssertFalse(FocusLiftSpan(minX: 0, maxX: 89).overlaps(FocusLiftSpan(minX: 89, maxX: 400)))
     XCTAssertTrue(FocusLiftSpan(minX: 0, maxX: 90).overlaps(FocusLiftSpan(minX: 89, maxX: 400)))
+  }
+
+  /// 控件不上移的行头靠静态留白隔开聚焦卡片：行顶已有 25pt 时海报、人物卡各补 7pt，矮的剧照卡不用补。
+  @MainActor
+  func testStaticClearanceTopsUpTheRowInsetAndKeepsEightPoints() {
+    for size in [MediaCard.defaultPosterSize, PersonCard.imageSize] {
+      let extra = PosterCardFocus.extraTopClearance(forImageSize: size, existingInset: 25)
+      XCTAssertEqual(
+        25 + extra - PosterCardFocus.focusedVerticalGrowth(forImageSize: size), 8, accuracy: 0.001)
+    }
+    XCTAssertEqual(
+      PosterCardFocus.extraTopClearance(forImageSize: EpisodeCardLayout.stillSize, existingInset: 25), 0,
+      "剧照卡只长高 9pt，已有的 25pt 够了")
+    XCTAssertEqual(
+      PosterCardFocus.extraTopClearance(forImageSize: MediaCard.defaultPosterSize, existingInset: 40), 0,
+      "已有间距超过需要时不补，也不倒扣")
   }
 }

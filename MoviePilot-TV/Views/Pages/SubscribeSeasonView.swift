@@ -315,7 +315,6 @@ struct SubscribeSeasonContentView: View {
             Button("展开") { onMoreTapped?() }
           }
         }
-        .focusLiftHeaderPart()
       }
       .padding(.horizontal, 89)
 

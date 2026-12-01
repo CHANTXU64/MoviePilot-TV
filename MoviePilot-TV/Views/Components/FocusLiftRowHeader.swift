@@ -1,14 +1,14 @@
 import SwiftUI
 
-/// 横向卡片行的页头随聚焦上移。
+/// 横向卡片行的页头标题随聚焦上移。
 ///
-/// 页头里每一块（标题文字、按钮组）各自判断：聚焦的卡片正好在这一块下方时，这一块上移卡片长高的距离，
-/// 与放大后的卡片保持原来的间距；焦点移出这一块的宽度，它就落回原位。左边的选择器和右边的按钮互不牵连。
-/// 宽度和卡片位置都在运行时量，按钮多少、季名长短不用另算。
+/// 只有纯文字标题参与：聚焦的卡片正好在标题下方时，标题上移卡片长高的距离，与放大后的卡片保持原来的间距；
+/// 焦点移出标题的宽度，它就落回原位。按钮、选季胶囊和菜单不上移，焦点停在它们上面时位置始终不变。
+/// 宽度在运行时量，标题长短不用另算。
 ///
 /// 用法：
 /// - 行容器挂 `focusLiftRow(cardImageSize:)`，上移距离取卡片图片聚焦时往上长出的高度；
-/// - 页头里实际有内容的每一块挂 `focusLiftHeaderPart()`（中间有 `Spacer` 的左右两块分别挂）；
+/// - 页头的纯文字标题挂 `focusLiftHeaderPart()`，控件不挂；
 /// - 卡片不用调用方挂：图片卡片（海报、人物、查看全部、单集）内部用自己的焦点状态挂了 `focusLiftCard`，
 ///   放进挂了 `focusLiftRow` 的行就自动参与；放在网格等没有页头上移的地方时不做任何计算。
 ///
@@ -35,7 +35,7 @@ nonisolated struct FocusLiftSpan: Equatable, Sendable {
     self.maxX = maxX
   }
 
-  /// 页头块是否有内容：空的按钮区宽度为 0，不参与判断。
+  /// 页头块是否有内容：宽度不到 1pt 的空块不参与判断。
   var hasContent: Bool { maxX - minX >= 1 }
 
   func overlaps(_ other: FocusLiftSpan) -> Bool {
@@ -183,7 +183,7 @@ private struct FocusLiftHeaderPart: ViewModifier {
       .onGeometryChange(for: FocusLiftSpan.self) { proxy in
         FocusLiftSpan(proxy.frame(in: .named(focusLiftRowSpace)))
       } action: { span = $0 }
-      // 空的按钮区宽度为 0，不算页头内容。
+      // 宽度不到 1pt 的空块不算页头内容。
       .preference(
         key: FocusLiftHeaderPartsKey.self,
         value: span.map { $0.hasContent ? [FocusLiftHeaderPartFrame(id: id, span: $0)] : [] } ?? []
@@ -222,7 +222,7 @@ extension View {
     modifier(FocusLiftRowContainer(lift: PosterCardFocus.focusedVerticalGrowth(forImageSize: cardImageSize)))
   }
 
-  /// 页头里实际有内容的一块（标题、按钮组）；聚焦卡片在它正下方时只有这一块上移。
+  /// 页头的纯文字标题；聚焦卡片在它正下方时上移。按钮和选择器不挂，保持在原位。
   func focusLiftHeaderPart() -> some View {
     modifier(FocusLiftHeaderPart())
   }

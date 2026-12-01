@@ -114,6 +114,51 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
     XCTAssertTrue(MediaDetailEpisodeSeasons.canExpand(seasons: [season(1), season(2)], loadedEpisodeCount: 0))
   }
 
+  /// 行头左边只有文字标题时没有选季按钮，下移要跳过行头直接进集卡片。
+  func testHeaderShowsSeasonControlsOnlyWithMoreThanOneKnownSeason() {
+    XCTAssertTrue(EpisodeShelfHeader.showsSeasonControls(seasonNumber: 1, seasonCount: 2))
+    XCTAssertTrue(EpisodeShelfHeader.showsSeasonControls(seasonNumber: 0, seasonCount: 3))
+    XCTAssertFalse(EpisodeShelfHeader.showsSeasonControls(seasonNumber: 1, seasonCount: 1))
+    XCTAssertFalse(EpisodeShelfHeader.showsSeasonControls(seasonNumber: 1, seasonCount: 0))
+    XCTAssertFalse(EpisodeShelfHeader.showsSeasonControls(seasonNumber: nil, seasonCount: 3))
+  }
+
+  /// 跳过行头后停在本行刚才聚焦的那一集；它不在当前页时停当前页第一集，不写一个本页没有的焦点值。
+  func testHeaderFocusEntryStopsAtThePreferredEpisodeOrTheFirstOfThePage() {
+    let episodes = MoviePilotEpisode.list(
+      (1...60).map { TmdbEpisode(id: 500 + $0, episodeNumber: $0) }, season: 1)
+    let page = episodes[50..<60]
+
+    XCTAssertEqual(EpisodeShelfHeader.entryTarget(preferredID: nil, page: page), episodes[50].id)
+    XCTAssertEqual(EpisodeShelfHeader.entryTarget(preferredID: episodes[55].id, page: page), episodes[55].id)
+    XCTAssertEqual(
+      EpisodeShelfHeader.entryTarget(preferredID: episodes[3].id, page: page), episodes[50].id,
+      "刚才聚焦的那一集不在当前页时停当前页第一集")
+    XCTAssertNil(EpisodeShelfHeader.entryTarget(preferredID: episodes[3].id, page: episodes[0..<0]))
+  }
+
+  /// 入口重定向条必须在行头之上（比右侧按钮更近才抢得到下移），且焦点在卡片或行头按钮上时让路。
+  /// 只钉住接线，Focus Engine 的实际落点仍需模拟器/真机验收。
+  func testEpisodeHeaderFocusEntryRedirectorSitsAboveHeaderInSource() throws {
+    let repositoryRoot = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let source = try String(
+      contentsOf: repositoryRoot.appendingPathComponent("MoviePilot-TV/Views/Pages/MediaDetailEpisodesView.swift"),
+      encoding: .utf8)
+    let start = try XCTUnwrap(source.range(of: "case .shelf(let showsHeader, _):"))
+    let end = try XCTUnwrap(
+      source.range(of: ".focusLiftRow(cardImageSize: EpisodeCardLayout.stillSize)", range: start.upperBound..<source.endIndex))
+    let shelf = String(source[start.lowerBound..<end.lowerBound])
+
+    let redirector = try XCTUnwrap(shelf.range(of: ".frame(height: 1)"))
+    let header = try XCTUnwrap(shelf.range(of: "shelfHeader"))
+    XCTAssertLessThan(redirector.lowerBound, header.lowerBound, "重定向条在行头之上")
+    XCTAssertTrue(
+      shelf.contains(".focusable(focus == nil && focusedHeaderControl == nil && headerEntryEpisodeID != nil)"),
+      "焦点在卡片或行头按钮上时重定向条禁用，往上移动才回得到上一行")
+  }
+
   func testMoreThanFourSeasonsOrLongGroupSeasonNamesUseMenuInsteadOfChips() {
     let few = (1...4).map { "第 \($0) 季" }
     XCTAssertTrue(MediaDetailEpisodeSeasons.fitsChips(titles: few))
