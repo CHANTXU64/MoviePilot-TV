@@ -1,0 +1,115 @@
+import SwiftUI
+
+/// 详情页第二页的媒体卡片货架：标题 + 横向卡片，聚焦时预载候选，接近行尾加载下一页。
+///
+/// 「推荐」「豆瓣推荐」「类似」三行只有标题和数据源不同，焦点、图片加载窗口和预载防抖都走这一份，
+/// 避免同一套逻辑抄三遍。行标题在第一行让位（`firstVisibleRow`）的规则也在这里统一处理。
+struct DetailMediaShelf: View {
+  /// 行标题。
+  let title: String
+  /// 行标识，与 `MediaDetailView.firstVisibleRow` 比对，决定这一行是否显示自己那行标题。
+  let rowID: String
+  /// 行数据。
+  @ObservedObject var paginator: Paginator<MediaInfo>
+  let showContentPage: Bool
+  let firstVisibleRow: String
+  /// 图片地址规则变化时卡片要重载，取值见 `APIService.imageConfigurationIdentity`。
+  let imageConfigurationIdentity: String
+  let onTap: (MediaInfo) -> Void
+
+  @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
+  private var memoryOptimization = MemoryOptimizationSettings()
+  /// 聚焦后延迟预载候选，避免快速扫过时浪费请求。
+  @State private var preloadDebounce: Task<Void, Never>?
+  /// 图片加载窗口的锚点：最近聚焦过的卡片。
+  @State private var imageAnchorId: MediaInfo.ID?
+  @FocusState private var focusedId: MediaInfo.ID?
+
+  /// 第一行不重复画标题；翻到第二页后所有行都有标题。
+  private var showsHeader: Bool {
+    showContentPage || firstVisibleRow != rowID
+  }
+
+  var body: some View {
+    if !paginator.items.isEmpty {
+      VStack(alignment: .leading, spacing: 0) {
+        if showsHeader {
+          Text(title)
+            .font(.callout)
+            .bold()
+            .foregroundStyle(.secondary)
+            .focusLiftHeaderPart()
+            .padding(.leading, 89)
+            .transition(.opacity.combined(with: .move(edge: .bottom)))
+        }
+
+        ScrollView(.horizontal, showsIndicators: false) {
+          LazyHStack(spacing: 40) {
+            let items = paginator.items
+            ForEach(Array(items.enumerated()), id: \.element.id) { entry in
+              let index = entry.offset
+              let media = entry.element
+              DetailCardView(
+                item: media,
+                showBadges: showsHeader,
+                loadsImage: loadsImage(at: index, in: items),
+                imageConfigurationIdentity: imageConfigurationIdentity,
+                onTap: { onTap(media) }
+              )
+              .equatable()
+              .focused($focusedId, equals: media.id)
+              .mediaContextMenu(item: media)
+            }
+            if paginator.isLoadingMore {
+              RowLoadingTail(height: 384)
+            }
+          }
+          .padding(.horizontal, 81)
+          .padding(.top, 25)
+          .padding(.bottom, 30)
+          .onChange(of: focusedId) { _, newId in
+            // 聚焦时触发预载（带 300ms 防抖，避免快速滚动时浪费请求）
+            preloadDebounce?.cancel()
+            if let newId, let item = paginator.items.first(where: { $0.id == newId }) {
+              imageAnchorId = newId
+              APIService.shared.mediaPreloader.focusDidMove(
+                to: newId,
+                stackID: navigationCoordinator.id
+              )
+              preloadDebounce = Task {
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled else { return }
+                APIService.shared.mediaPreloader.preloadFocusedCandidateIfNeeded(
+                  for: item,
+                  stackID: navigationCoordinator.id
+                )
+              }
+            }
+            guard let newId else { return }
+            Task {
+              await paginator.loadMore(newId)
+            }
+          }
+        }
+        .scrollClipDisabled()
+        .focusSection()
+      }
+      .focusLiftRow(cardImageSize: MediaCard.defaultPosterSize)
+      // 页面被推出或移除时停止还在等待的预载。
+      .onDisappear {
+        preloadDebounce?.cancel()
+      }
+    }
+  }
+
+  private func loadsImage(at index: Int, in items: [MediaInfo]) -> Bool {
+    let anchorIndex = imageAnchorId.flatMap { id in items.firstIndex(where: { $0.id == id }) }
+    return ImageLoadWindow.containsHorizontalItem(
+      at: index,
+      itemCount: items.count,
+      anchorIndex: anchorIndex,
+      cardKind: .media,
+      usesFocusWindow: memoryOptimization.isEnabled
+    )
+  }
+}

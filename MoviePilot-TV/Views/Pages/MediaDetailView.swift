@@ -238,18 +238,10 @@ struct MediaDetailView: View {
   /// 「演员 / 职员」行选中的分类。默认演员；演员确认为空、退到职员后记成职员，
   /// 之后演员重新加载（如页面重新激活时重试空结果）也不会让这一行消失或被换掉。
   @State private var selectedCreditKind: MediaDetailCreditKind = .cast
-  /// 推荐区预加载防抖任务
-  @State private var recommendPreloadDebounce: Task<Void, Never>?
-  /// 相似区预加载防抖任务
-  @State private var similarPreloadDebounce: Task<Void, Never>?
   @State private var directorImageAnchorId: Person.ID?
   @State private var actorImageAnchorId: Person.ID?
-  @State private var recommendImageAnchorId: MediaInfo.ID?
-  @State private var similarImageAnchorId: MediaInfo.ID?
 
   @FocusState private var focusedDirectorId: Person.ID?
-  @FocusState private var focusedRecommendId: MediaInfo.ID?
-  @FocusState private var focusedSimilarId: MediaInfo.ID?
   @FocusState private var focusedActorId: Person.ID?
   /// 豆瓣区块的焦点：条目 ID，或没有条目时的状态卡 `doubanStatusFocusID`。
   @FocusState private var focusedDiscussionId: String?
@@ -267,7 +259,7 @@ struct MediaDetailView: View {
   /// 播放返回都不该把焦点写到这两个按钮上。但判断「焦点是否还在头部按钮上」时必须算上它们，
   /// 否则焦点停在这两个按钮上时第二页会被误锁。
   enum AuxiliaryHeaderField {
-    case tmdb, library
+    case tmdb, douban, library
   }
   @FocusState private var focusedAuxiliaryHeader: AuxiliaryHeaderField?
   @Environment(\.playbackFocusHandoff) private var playbackFocusHandoff
@@ -300,18 +292,16 @@ struct MediaDetailView: View {
     )
   }
 
-  /// 豆瓣短评/影评的入口条件：后端版本 >= v3.2.1、有豆瓣 ID、类型是电影或电视剧。
+  /// 豆瓣短评/影评的入口条件：后端版本 >= v3.2.1、类型是电影或电视剧。
+  /// 豆瓣条目由 ViewModel 在进入详情页后解析（详情自带 → IMDb 直查 → 名称识别），这里只看能否开始。
   /// 条件在请求前后都会重新求值，读不出版本时按「隐藏并不可发请求」处理。
-  private var isDoubanDiscussionEligible: Bool {
-    DoubanDiscussionAvailability.isEligible(
-      detail: viewModel.detail,
-      backendVersion: apiService.settings?.BACKEND_VERSION
-    )
+  private var canLoadDoubanDiscussion: Bool {
+    viewModel.canLoadDoubanDiscussion
   }
 
-  /// 区块实际是否渲染：入口条件满足，且至少一类处于加载中、失败或有内容。
+  /// 区块实际是否渲染：已解析到豆瓣条目、设置里没关掉，且至少一类处于加载中、失败或有内容。
   private var showsDoubanDiscussionSection: Bool {
-    isDoubanDiscussionEligible && viewModel.isDoubanDiscussionSectionVisible
+    viewModel.hasDoubanComments && viewModel.isDoubanDiscussionSectionVisible
   }
 
   private static let doubanStatusFocusID = "douban-discussion-status"
@@ -343,7 +333,7 @@ struct MediaDetailView: View {
   /// 从 Tab 栏下移时，落点是按几何在正下方找最近的可聚焦项：第二页的行横贯整宽，任何 x 都有东西接；
   /// Hero 的按钮只占左侧一串。不挡住的话，Tab 停在这串按钮之外时下移会越过 Hero 直接落到第二页首行，
   /// 再被 `isContentFocused` 当成「要翻页」把整页翻走。挡住后下移只剩头部按钮可落。
-  /// 头部按钮有两个焦点来源：`focusedButton` 和 `focusedAuxiliaryHeader`（TMDB、跳转媒体库），两个都要算，
+  /// 头部按钮有两个焦点来源：`focusedButton` 和 `focusedAuxiliaryHeader`（TMDB、豆瓣、跳转媒体库），两个都要算，
   /// 漏一个就会让焦点停在那两个按钮上时下移进不了第二页。
   /// 不用 `isHeroFocused` 判：它挂在不可聚焦的容器上，焦点离开后是否回落没有源码保证。
   private var locksContentPage: Bool {
@@ -399,6 +389,9 @@ struct MediaDetailView: View {
     }
     if showsDoubanDiscussionSection {
       return "doubanDiscussion"
+    }
+    if viewModel.hasDoubanRecommendations, !viewModel.doubanRecommendPaginator.items.isEmpty {
+      return "doubanRecommendations"
     }
     if !viewModel.recommendPaginator.items.isEmpty {
       return "recommendations"
@@ -459,6 +452,7 @@ struct MediaDetailView: View {
       showsPlay: viewModel.inAppPlaybackTarget != nil,
       playLabel: heroPlayLabel,
       showsLibraryApp: viewModel.libraryAppURL != nil,
+      showsDouban: viewModel.doubanJumpTarget != nil,
       isSubscribed: isSubscribed
     )
   }
@@ -641,7 +635,8 @@ struct MediaDetailView: View {
                       allowsRequests: allowsRequests,
                       isContentVisible: showContentPage,
                       showsHeader: showContentPage || firstVisibleRow != "episodes",
-                      onExpand: { navigationCoordinator.push($0) }
+                      onExpand: { navigationCoordinator.push($0) },
+                      onSeasonChange: { viewModel.doubanSeasonDidChange($0) }
                     )
                     .id(episodeTMDBID)
                     .focused($focusedContentRow, equals: "episodes")
@@ -650,6 +645,8 @@ struct MediaDetailView: View {
                     .focused($focusedContentRow, equals: "credits")
                   doubanDiscussionSection
                     .focused($focusedContentRow, equals: "doubanDiscussion")
+                  doubanRecommendationsSection
+                    .focused($focusedContentRow, equals: "doubanRecommendations")
                   recommendationsSection
                     .focused($focusedContentRow, equals: "recommendations")
                   similarSection
@@ -712,9 +709,6 @@ struct MediaDetailView: View {
     .environmentObject(subscriptionHandler)
     .ignoresSafeArea()
     .onDisappear {
-      // 取消防抖任务，防止视图消失后仍发起无意义的预加载请求
-      recommendPreloadDebounce?.cancel()
-      similarPreloadDebounce?.cancel()
       tmdbJumpTask?.cancel()
       handleRouteRemovalIfNeeded()
     }
@@ -900,8 +894,8 @@ struct MediaDetailView: View {
     )
     // 设置为晚到（例如启动后才拿到 BACKEND_VERSION）或详情后到时补发首屏请求；
     // 请求成功后 `loadDoubanDiscussionIfNeeded` 自己不会再重发。
-    .onChange(of: isDoubanDiscussionEligible) { _, eligible in
-      guard eligible, allowsRequests else { return }
+    .onChange(of: canLoadDoubanDiscussion) { _, canLoad in
+      guard canLoad, allowsRequests else { return }
       viewModel.loadDoubanDiscussionIfNeeded()
     }
     // Top Shelf 直达等转场结束且详情位于栈顶再补写焦点，转场中的写入可能被丢弃并触发滚动。
@@ -1108,6 +1102,7 @@ struct MediaDetailView: View {
     let showsPlay: Bool
     let playLabel: HeroPlayLabel?
     let showsLibraryApp: Bool
+    let showsDouban: Bool
     let isSubscribed: Bool
   }
 
@@ -1423,6 +1418,33 @@ struct MediaDetailView: View {
               .transition(.opacity)
               .accessibilityValue(isEntryStillLoading || isButtonLoading ? "加载中" : "")
               .focused($focusedAuxiliaryHeader, equals: .tmdb)
+            }
+
+            // 豆瓣跳转按钮：TMDB 详情页解析出豆瓣条目后出现，打开对应豆瓣详情页。
+            if let doubanTarget = viewModel.doubanJumpTarget {
+              Button {
+                // 换季重解析期间沿用旧条目，按钮还在但先不让跳，避免打开上一季的豆瓣页。
+                guard allowsRequests, !isEntryLoading, !viewModel.isResolvingDoubanSource else { return }
+                let navigationSource = navigationCoordinator.sourceToken()
+                navigationCoordinator.push(
+                  doubanTarget,
+                  loadingPosterURL: viewModel.detail.imageURLs.poster,
+                  ifCurrent: navigationSource
+                )
+              } label: {
+                Label(
+                  title: { Text("豆瓣") },
+                  icon: {
+                    LoadingIcon(
+                      systemImage: AppSymbol.link, isLoading: viewModel.isResolvingDoubanSource)
+                  }
+                )
+                .foregroundColor(.primary)
+                .opacity(isEntryLoading ? 0.35 : 1)
+              }
+              .transition(.opacity)
+              .accessibilityValue(isEntryStillLoading || viewModel.isResolvingDoubanSource ? "加载中" : "")
+              .focused($focusedAuxiliaryHeader, equals: .douban)
             }
 
             if let libraryAppURL = viewModel.libraryAppURL {
@@ -1805,7 +1827,7 @@ struct MediaDetailView: View {
   }
 
   /// 豆瓣「短评 / 影评」区块：顶部胶囊切换分类，下面是当前分类的横向卡片。
-  /// 入口条件（版本 / 豆瓣 ID / 类型）不满足时整块不渲染，也不会发请求。
+  /// 入口条件（版本 / 媒体类型 / 能否解析出豆瓣条目）不满足时整块不渲染，也不会发请求。
   @ViewBuilder
   private var doubanDiscussionSection: some View {
     if showsDoubanDiscussionSection {
@@ -1914,161 +1936,43 @@ struct MediaDetailView: View {
 
   @ViewBuilder
   private var recommendationsSection: some View {
-    if !viewModel.recommendPaginator.items.isEmpty {
-      VStack(alignment: .leading, spacing: 0) {
-        if showContentPage || firstVisibleRow != "recommendations" {
-          Text("推荐")
-            .font(.callout)
-            .bold()
-            .foregroundStyle(.secondary)
-            .focusLiftHeaderPart()
-            .padding(.leading, 89)
-            .transition(.opacity.combined(with: .move(edge: .bottom)))
-        }
+    DetailMediaShelf(
+      title: viewModel.recommendationsShelfTitle,
+      rowID: "recommendations",
+      paginator: viewModel.recommendPaginator,
+      showContentPage: showContentPage,
+      firstVisibleRow: firstVisibleRow,
+      imageConfigurationIdentity: apiService.imageConfigurationIdentity,
+      onTap: { navigateToMediaFromSecondPage($0) }
+    )
+  }
 
-        ScrollView(.horizontal, showsIndicators: false) {
-          LazyHStack(spacing: 40) {
-            let badges = showContentPage || firstVisibleRow != "recommendations"
-            let items = viewModel.recommendPaginator.items
-            ForEach(Array(items.enumerated()), id: \.element.id) { entry in
-              let index = entry.offset
-              let media = entry.element
-              DetailCardView(
-                item: media,
-                showBadges: badges,
-                loadsImage: loadsHorizontalImage(
-                  at: index,
-                  in: items,
-                  anchorID: recommendImageAnchorId,
-                  cardKind: .media
-                ),
-                imageConfigurationIdentity: apiService.imageConfigurationIdentity,
-                onTap: {
-                  navigateToMediaFromSecondPage(media)
-                }
-              )
-              .equatable()
-              .focused($focusedRecommendId, equals: media.id)
-              .mediaContextMenu(item: media)
-            }
-            if viewModel.recommendPaginator.isLoadingMore {
-              RowLoadingTail(height: 384)
-            }
-          }
-          .padding(.horizontal, 81)
-          .padding(.top, 25)
-          .padding(.bottom, 30)
-          .onChange(of: focusedRecommendId) { _, newId in
-            // 聚焦时触发预加载（带 300ms 防抖，避免快速滚动时浪费请求）
-            recommendPreloadDebounce?.cancel()
-            if let newId = newId,
-              let item = viewModel.recommendPaginator.items.first(where: { $0.id == newId })
-            {
-              recommendImageAnchorId = newId
-              APIService.shared.mediaPreloader.focusDidMove(
-                to: newId,
-                stackID: navigationCoordinator.id
-              )
-              recommendPreloadDebounce = Task {
-                try? await Task.sleep(for: .milliseconds(300))
-                guard !Task.isCancelled else { return }
-                APIService.shared.mediaPreloader.preloadFocusedCandidateIfNeeded(
-                  for: item,
-                  stackID: navigationCoordinator.id
-                )
-              }
-            }
-            // 分页加载
-            guard let newId else { return }
-            Task {
-              await viewModel.recommendPaginator.loadMore(newId)
-            }
-          }
-        }
-        .scrollClipDisabled()
-        .focusSection()
-      }
-      .focusLiftRow(cardImageSize: MediaCard.defaultPosterSize)
+  /// 豆瓣推荐：与「类似」同一种货架，放在「TMDB推荐」上面。条目由详情页解析，设置里可以单独关闭。
+  @ViewBuilder
+  private var doubanRecommendationsSection: some View {
+    if viewModel.hasDoubanRecommendations {
+      DetailMediaShelf(
+        title: "豆瓣推荐",
+        rowID: "doubanRecommendations",
+        paginator: viewModel.doubanRecommendPaginator,
+        showContentPage: showContentPage,
+        firstVisibleRow: firstVisibleRow,
+        imageConfigurationIdentity: apiService.imageConfigurationIdentity,
+        onTap: { navigateToMediaFromSecondPage($0) }
+      )
     }
   }
 
   @ViewBuilder
   private var similarSection: some View {
-    if !viewModel.similarPaginator.items.isEmpty {
-      VStack(alignment: .leading, spacing: 0) {
-        if showContentPage || firstVisibleRow != "similar" {
-          Text("类似")
-            .font(.callout)
-            .bold()
-            .foregroundStyle(.secondary)
-            .focusLiftHeaderPart()
-            .padding(.leading, 89)
-            .transition(.opacity.combined(with: .move(edge: .bottom)))
-        }
-
-        ScrollView(.horizontal, showsIndicators: false) {
-          LazyHStack(spacing: 40) {
-            let badges = showContentPage || firstVisibleRow != "similar"
-            let items = viewModel.similarPaginator.items
-            ForEach(Array(items.enumerated()), id: \.element.id) { entry in
-              let index = entry.offset
-              let media = entry.element
-              DetailCardView(
-                item: media,
-                showBadges: badges,
-                loadsImage: loadsHorizontalImage(
-                  at: index,
-                  in: items,
-                  anchorID: similarImageAnchorId,
-                  cardKind: .media
-                ),
-                imageConfigurationIdentity: apiService.imageConfigurationIdentity,
-                onTap: {
-                  navigateToMediaFromSecondPage(media)
-                }
-              )
-              .equatable()
-              .focused($focusedSimilarId, equals: media.id)
-              .mediaContextMenu(item: media)
-            }
-            if viewModel.similarPaginator.isLoadingMore {
-              RowLoadingTail(height: 384)
-            }
-          }
-          .padding(.horizontal, 81)
-          .padding(.top, 25)
-          .padding(.bottom, 30)
-          .onChange(of: focusedSimilarId) { _, newId in
-            // 聚焦时触发预加载（带 300ms 防抖）
-            similarPreloadDebounce?.cancel()
-            if let newId = newId,
-              let item = viewModel.similarPaginator.items.first(where: { $0.id == newId })
-            {
-              similarImageAnchorId = newId
-              APIService.shared.mediaPreloader.focusDidMove(
-                to: newId,
-                stackID: navigationCoordinator.id
-              )
-              similarPreloadDebounce = Task {
-                try? await Task.sleep(for: .milliseconds(300))
-                guard !Task.isCancelled else { return }
-                APIService.shared.mediaPreloader.preloadFocusedCandidateIfNeeded(
-                  for: item,
-                  stackID: navigationCoordinator.id
-                )
-              }
-            }
-            // 分页加载
-            guard let newId else { return }
-            Task {
-              await viewModel.similarPaginator.loadMore(newId)
-            }
-          }
-        }
-        .scrollClipDisabled()
-        .focusSection()
-      }
-      .focusLiftRow(cardImageSize: MediaCard.defaultPosterSize)
-    }
+    DetailMediaShelf(
+      title: "类似",
+      rowID: "similar",
+      paginator: viewModel.similarPaginator,
+      showContentPage: showContentPage,
+      firstVisibleRow: firstVisibleRow,
+      imageConfigurationIdentity: apiService.imageConfigurationIdentity,
+      onTap: { navigateToMediaFromSecondPage($0) }
+    )
   }
 }

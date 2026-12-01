@@ -109,6 +109,8 @@ class SystemViewModel: ObservableObject {
   private static let waitMediaDetailBackgroundImageKey = "waitMediaDetailBackgroundImage"
   private static let defaultOpenTMDBDetailKey = "defaultOpenTMDBDetail"
   private static let preloadTMDBDetailsKey = "preloadTMDBDetails"
+  private static let doubanCommentsInDetailKey = "detailDoubanComments"
+  private static let doubanRecommendationsInDetailKey = "detailDoubanRecommendations"
   private static let autoSearchNewSubscriptionsKey = "autoSearchNewSubscriptions"
   private static let homeMediaTapPlaysInAppKey = "homeMediaTapPlaysInApp"
 
@@ -131,6 +133,21 @@ class SystemViewModel: ObservableObject {
   @Published var preloadTMDBDetails: Bool = true {
     didSet {
       UserDefaults.standard.set(preloadTMDBDetails, forKey: Self.preloadTMDBDetailsKey)
+    }
+  }
+
+  /// 详情页是否显示豆瓣短评/影评。默认开启。
+  @Published var doubanCommentsInDetail: Bool = true {
+    didSet {
+      UserDefaults.standard.set(doubanCommentsInDetail, forKey: Self.doubanCommentsInDetailKey)
+    }
+  }
+
+  /// 详情页是否显示豆瓣推荐（放在「TMDB推荐」行上面）。默认开启。
+  @Published var doubanRecommendationsInDetail: Bool = true {
+    didSet {
+      UserDefaults.standard.set(
+        doubanRecommendationsInDetail, forKey: Self.doubanRecommendationsInDetailKey)
     }
   }
 
@@ -346,6 +363,8 @@ class SystemViewModel: ObservableObject {
     waitMediaDetailBackgroundImage = Self.shouldWaitMediaDetailBackgroundImage
     defaultOpenTMDBDetail = Self.shouldDefaultOpenTMDBDetail
     preloadTMDBDetails = Self.shouldPreloadTMDBDetails
+    doubanCommentsInDetail = Self.shouldShowDoubanCommentsInDetail
+    doubanRecommendationsInDetail = Self.shouldShowDoubanRecommendationsInDetail
     autoSearchNewSubscriptions = Self.shouldAutoSearchNewSubscriptions
     homeMediaTapPlaysInApp = Self.shouldPlayHomeMediaInApp
     inAppPlaybackEnabled = PlaybackPreferences.isInAppPlaybackEnabled
@@ -618,6 +637,22 @@ class SystemViewModel: ObservableObject {
       return true
     }
     return UserDefaults.standard.bool(forKey: preloadTMDBDetailsKey)
+  }
+
+  /// 详情页是否显示豆瓣短评/影评。默认开启。
+  static var shouldShowDoubanCommentsInDetail: Bool {
+    guard UserDefaults.standard.object(forKey: doubanCommentsInDetailKey) != nil else {
+      return true
+    }
+    return UserDefaults.standard.bool(forKey: doubanCommentsInDetailKey)
+  }
+
+  /// 详情页是否显示豆瓣推荐。默认开启。
+  static var shouldShowDoubanRecommendationsInDetail: Bool {
+    guard UserDefaults.standard.object(forKey: doubanRecommendationsInDetailKey) != nil else {
+      return true
+    }
+    return UserDefaults.standard.bool(forKey: doubanRecommendationsInDetailKey)
   }
 
   static var shouldPlayHomeMediaInApp: Bool {

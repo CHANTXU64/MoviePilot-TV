@@ -2582,6 +2582,21 @@ class APIService: ObservableObject {
     return try await fetchRecommend(path: finalPath, page: page)
   }
 
+  /// 豆瓣推荐：按豆瓣条目 ID 取「喜欢这个的人也喜欢」。
+  ///
+  /// 与详情的主来源无关：TMDB 详情页本身没有豆瓣 ID，靠解析（详情自带 / IMDb 直查 / 名称识别）
+  /// 拿到条目后再调它。与 Web `MediaCardSlideView` 的 `douban/recommend/{doubanid}/{type}` 一致。
+  func fetchDoubanRecommendations(
+    doubanID: String,
+    typeName: String,
+    page: Int = 1
+  ) async throws -> [MediaInfo] {
+    guard let encodedID = encodeMediaIDPathSegment(doubanID),
+      let type = typeName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
+    else { return [] }
+    return try await fetchRecommend(path: "douban/recommend/\(encodedID)/\(type)", page: page)
+  }
+
   /// 获取类似媒体
   /// - 对应前端: MoviePilot-Frontend/src/views/discover/MediaDetailView.vue (构造 tmdb/similar/* 系列路径)
   /// - 应用场景: 媒体详情页获取相似推荐内容。
@@ -3335,6 +3350,45 @@ class APIService: ObservableObject {
       ])
     let data = try await makeRequest(endpoint: endpoint)
     return try await decodeOrUnwrap(RecognizeResponse.self, from: data)
+  }
+
+  /// 按片名（+季）在后端识别豆瓣条目，返回豆瓣 ID。
+  ///
+  /// TMDB 详情页拿不到后端给的豆瓣 ID 时用它兜底：只调用官方 `/media/recognize`，不依赖后端新增接口。
+  /// `media_source=douban` 把识别限定在豆瓣来源；剧集把季号拼进查询词（豆瓣剧集按季分条目）。
+  /// 识别不到、类型不符或结果里没有豆瓣 ID 时返回 nil，由调用方决定不再显示评论区。
+  func recognizeDoubanID(
+    title: String,
+    year: String? = nil,
+    type: String? = nil,
+    season: Int? = nil
+  ) async throws -> String? {
+    var query = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !query.isEmpty else { return nil }
+    let seasonHint = DoubanDiscussionLookupPlan.seasonSuffix(season)
+    // 按季识别时不带整剧首播年：豆瓣分季条目的 year 是那一季的首播年，后端匹配要求年份严格相等，
+    // 带整剧年份会让第 2 季及以后匹配不到（IMDb 那条路对它们本来就不适用）。
+    if seasonHint == nil, let year = year?.trimmingCharacters(in: .whitespacesAndNewlines),
+      year.count == 4, !query.contains(year)
+    {
+      query += " \(year)"
+    }
+    if let seasonHint {
+      query += seasonHint
+    }
+
+    let snapshot = sessionSnapshot()
+    let result = try await recognizeMedia(title: query, source: .douban)
+    guard isSessionUnchanged(from: snapshot) else { throw CancellationError() }
+    guard let info = result.media_info,
+      let doubanID = DoubanDiscussionAvailability.normalizedDoubanID(info.douban_id),
+      let recognizedType = DoubanDiscussionAvailability.normalizedMediaType(info.type)
+    else { return nil }
+    // 识别出的类型必须与详情页一致，避免把同名电影/剧集的评论挂错。
+    if let type, normalizeMediaType(type) != normalizeMediaType(recognizedType) {
+      return nil
+    }
+    return doubanID
   }
 
   /// 获取媒体详情

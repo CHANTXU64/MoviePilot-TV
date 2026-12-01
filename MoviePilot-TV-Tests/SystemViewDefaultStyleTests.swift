@@ -802,10 +802,12 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
   func testHorizontalLoadMoreIndicatorsAlignToPosterArea() throws {
     let detailSource = try Self.source(at: "MoviePilot-TV/Views/Pages/MediaDetailView.swift")
+    // 媒体卡片行（推荐 / 豆瓣推荐 / 类似）的加载尾巴在共用货架里；人物卡片行仍在详情页。
+    let shelfSource = try Self.source(at: "MoviePilot-TV/Views/Components/DetailMediaShelf.swift")
     let searchSource = try Self.source(at: "MoviePilot-TV/Views/Pages/SearchView.swift")
 
+    XCTAssertTrue(shelfSource.contains("RowLoadingTail(height: 384)"))
     XCTAssertTrue(detailSource.contains("RowLoadingTail(height: 315)"))
-    XCTAssertTrue(detailSource.contains("RowLoadingTail(height: 384)"))
     XCTAssertTrue(searchSource.contains("RowLoadingTail(height: 384)"))
     XCTAssertTrue(searchSource.contains("RowLoadingTail(height: 315)"))
   }

@@ -501,6 +501,42 @@ struct SystemView: View {
         .font(.body.bold())
         .focused($focusedItem, equals: .preloadTMDBDetails)
 
+        if DoubanDiscussionAvailability.supports(
+          backendVersion: apiService.settings?.BACKEND_VERSION)
+        {
+          Toggle(
+            "豆瓣短评与影评",
+            isOn: Binding(
+              get: { viewModel.doubanCommentsInDetail },
+              set: { viewModel.doubanCommentsInDetail = $0 }
+            )
+          )
+          .font(.body.bold())
+          .focused($focusedItem, equals: .doubanCommentsInDetail)
+
+          Toggle(
+            "豆瓣推荐",
+            isOn: Binding(
+              get: { viewModel.doubanRecommendationsInDetail },
+              set: { viewModel.doubanRecommendationsInDetail = $0 }
+            )
+          )
+          .font(.body.bold())
+          .focused($focusedItem, equals: .doubanRecommendationsInDetail)
+        } else {
+          // 后端版本不够时开关不会生效，照同组「默认打开 TMDB 详情」的写法说明原因。
+          ForEach(["豆瓣短评与影评", "豆瓣推荐"], id: \.self) { title in
+            HStack {
+              Text(title)
+                .font(.body.bold())
+              Spacer()
+              Text("需要 MoviePilot \(DoubanDiscussionAvailability.minimumBackendVersion)")
+                .font(.body.bold())
+                .foregroundStyle(.secondary)
+            }
+          }
+        }
+
         Toggle(
           "等待背景海报加载",
           isOn: Binding(
@@ -1555,6 +1591,10 @@ struct SystemView: View {
         return "进入豆瓣、Bangumi 或 AniList 详情页并识别到对应 TMDB 条目后，提前加载其详情，以缩短后续跳转等待时间。（只影响 TV 端）"
       case .defaultOpenTMDBDetail:
         return "打开豆瓣、Bangumi 或 AniList 条目时，先识别对应 TMDB 条目并打开 TMDB 详情页；10 秒内没有结果或识别失败时打开原来源详情页。长按卡片可选择原来源详情页。（只影响 TV 端）"
+      case .doubanCommentsInDetail:
+        return "在媒体详情页显示豆瓣短评和影评。进入详情页后按详情自带的豆瓣 ID、IMDb 编号或片名识别豆瓣条目，解析不到就不显示；不参与预加载。（只影响 TV 端）"
+      case .doubanRecommendationsInDetail:
+        return "在媒体详情页显示豆瓣推荐，放在「TMDB推荐」行上面。与豆瓣短评共用同一次豆瓣条目解析，不参与预加载。（只影响 TV 端）"
       case .mediaSourceSelection:
         return "设置聚合搜索默认使用的媒体来源；未选择时沿用 MoviePilot 后端搜索设置。（只影响 TV 端）"
       case .siteSelection:
@@ -1791,6 +1831,8 @@ enum SystemSettingsFocus: Hashable {
   case inAppPlayback
   case defaultOpenTMDBDetail
   case preloadTMDBDetails
+  case doubanCommentsInDetail
+  case doubanRecommendationsInDetail
   case waitBackgroundImage
   case hardFilter
   case softFilter
