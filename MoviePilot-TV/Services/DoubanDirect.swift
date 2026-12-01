@@ -19,8 +19,9 @@ nonisolated enum DoubanDirectError: Error, Equatable, Sendable {
 /// `POST https://api.douban.com/v2/movie/imdb/{tt}`：表单里带 `apikey` 即可，不需要 Frodo 的 `_sig` 签名
 /// （后端 `app/modules/douban/apiv2.py` 的 `imdbid()` 走的也是这条）。
 ///
-/// key 是豆瓣客户端的公开标识、MoviePilot 同样在用，不是本项目私有；豆瓣某天让它失效时按顺序换下一个。
-/// 这个接口是第三方老接口，可能限流或下线，失败由调用方回落名称识别，不影响页面其他内容。
+/// key 是豆瓣客户端的应用标识，由本项目直接对这条接口实测可用（电影、剧集都验证过），不是本项目私有。
+/// `0ab215a8…` 是 MoviePilot 后端走同一接口时用的 `_api_key2`（`app/modules/douban/apiv2.py`），放在最后兜底。
+/// 豆瓣某天让某个 key 失效时按顺序换下一个；接口本身可能限流或下线，失败由调用方回落名称识别，不影响页面其他内容。
 nonisolated final class DoubanDirectLookup: @unchecked Sendable {
   static let shared = DoubanDirectLookup()
 
@@ -28,6 +29,7 @@ nonisolated final class DoubanDirectLookup: @unchecked Sendable {
   static let defaultAPIKeys = [
     "054022eaeae0b00e0fc068c0c0a2102a",
     "0ac44ae016490db2204ce0a042db2916",
+    "0ab215a8b1977939201640fa14c66bab",
   ]
 
   /// 豆瓣这个老接口只认浏览器 UA，用 App 自己的 UA 会 403。

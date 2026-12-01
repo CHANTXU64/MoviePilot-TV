@@ -1592,9 +1592,9 @@ struct SystemView: View {
       case .defaultOpenTMDBDetail:
         return "打开豆瓣、Bangumi 或 AniList 条目时，先识别对应 TMDB 条目并打开 TMDB 详情页；10 秒内没有结果或识别失败时打开原来源详情页。长按卡片可选择原来源详情页。（只影响 TV 端）"
       case .doubanCommentsInDetail:
-        return "在媒体详情页显示豆瓣短评和影评。进入详情页后按详情自带的豆瓣 ID、IMDb 编号或片名识别豆瓣条目，解析不到就不显示；不参与预加载。（只影响 TV 端）"
+        return "在媒体详情页显示豆瓣短评和影评，按当前观看的季显示对应条目的评论；找不到时沿用上一季已显示的评论。两个豆瓣开关都关闭后，详情页也不再显示豆瓣跳转按钮。（只影响 TV 端）"
       case .doubanRecommendationsInDetail:
-        return "在媒体详情页显示豆瓣推荐，放在「TMDB推荐」行上面。与豆瓣短评共用同一次豆瓣条目解析，不参与预加载。（只影响 TV 端）"
+        return "在媒体详情页显示豆瓣推荐，放在「TMDB推荐」行上面；同一部剧只按首次加载的季显示，切季不换。（只影响 TV 端）"
       case .mediaSourceSelection:
         return "设置聚合搜索默认使用的媒体来源；未选择时沿用 MoviePilot 后端搜索设置。（只影响 TV 端）"
       case .siteSelection:

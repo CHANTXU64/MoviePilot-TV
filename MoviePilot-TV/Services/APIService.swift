@@ -3437,22 +3437,27 @@ class APIService: ObservableObject {
         guard seenIDs.insert(doubanID).inserted else { continue }
         candidates.append(result)
       }
+      // 这一批里有同年候选就定了；只有容差候选时先留着，等后面的查询（别名）有没有同年的。
       if let doubanID = pickDoubanCandidate(
-        candidates, acceptableTitles: acceptableTitles, wantedType: wantedType, year: year)
+        candidates, acceptableTitles: acceptableTitles, wantedType: wantedType, year: year,
+        allowYearTolerance: false)
       {
         return doubanID
       }
     }
-    return nil
+    return pickDoubanCandidate(
+      candidates, acceptableTitles: acceptableTitles, wantedType: wantedType, year: year,
+      allowYearTolerance: true)
   }
 
   /// 从候选里挑出可用条目：片名（含季/年后缀归一）必须与已知片名或别名完全一致，
-  /// 类型必须一致；给了年份时先找同年，再允许 1 年误差，都对不上就不凑数。
+  /// 类型必须一致；给了年份时先找同年，`allowYearTolerance` 时才接受 1 年误差，都对不上就不凑数。
   private func pickDoubanCandidate(
     _ candidates: [MediaInfo],
     acceptableTitles: Set<String>,
     wantedType: String?,
-    year: String?
+    year: String?,
+    allowYearTolerance: Bool
   ) -> String? {
     let matched = candidates.filter { result in
       guard let resultTitle = DoubanDiscussionLookupPlan.normalizedCandidateTitle(result.title),
@@ -3464,21 +3469,22 @@ class APIService: ObservableObject {
     }
     guard !matched.isEmpty else { return nil }
 
-    if let rawYear = year?.trimmingCharacters(in: .whitespacesAndNewlines),
+    guard let rawYear = year?.trimmingCharacters(in: .whitespacesAndNewlines),
       rawYear.count == 4, let wantedYear = Int(rawYear)
-    {
-      if let exact = matched.first(where: { $0.year == rawYear }) {
-        return DoubanDiscussionAvailability.normalizedDoubanID(exact.douban_id)
-      }
-      let nearMatch = matched.first { candidate in
-        guard let candidateYear = candidate.year.flatMap(Int.init) else { return false }
-        return abs(candidateYear - wantedYear) <= 1
-      }
-      return nearMatch.flatMap {
-        DoubanDiscussionAvailability.normalizedDoubanID($0.douban_id)
-      }
+    else {
+      return DoubanDiscussionAvailability.normalizedDoubanID(matched[0].douban_id)
     }
-    return DoubanDiscussionAvailability.normalizedDoubanID(matched[0].douban_id)
+    if let exact = matched.first(where: { $0.year == rawYear }) {
+      return DoubanDiscussionAvailability.normalizedDoubanID(exact.douban_id)
+    }
+    guard allowYearTolerance else { return nil }
+    let nearMatch = matched.first { candidate in
+      guard let candidateYear = candidate.year.flatMap(Int.init) else { return false }
+      return abs(candidateYear - wantedYear) <= 1
+    }
+    return nearMatch.flatMap {
+      DoubanDiscussionAvailability.normalizedDoubanID($0.douban_id)
+    }
   }
 
   /// 获取媒体详情

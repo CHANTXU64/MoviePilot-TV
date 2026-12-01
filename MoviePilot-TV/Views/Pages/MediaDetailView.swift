@@ -452,7 +452,7 @@ struct MediaDetailView: View {
       showsPlay: viewModel.inAppPlaybackTarget != nil,
       playLabel: heroPlayLabel,
       showsLibraryApp: viewModel.libraryAppURL != nil,
-      showsDouban: viewModel.doubanJumpTarget != nil,
+      showsDouban: viewModel.doubanJumpButtonState != .hidden,
       isSubscribed: isSubscribed
     )
   }
@@ -636,7 +636,9 @@ struct MediaDetailView: View {
                       isContentVisible: showContentPage,
                       showsHeader: showContentPage || firstVisibleRow != "episodes",
                       onExpand: { navigationCoordinator.push($0) },
-                      onSeasonChange: { viewModel.doubanSeasonDidChange($0) }
+                      onSeasonChange: {
+                        viewModel.doubanSeasonDidChange($0, allowsRequests: allowsRequests)
+                      }
                     )
                     .id(episodeTMDBID)
                     .focused($focusedContentRow, equals: "episodes")
@@ -773,6 +775,8 @@ struct MediaDetailView: View {
     }
     .task(id: allowsRequests) {
       guard allowsRequests else { return }
+      // 会话准备好之前剧集行就报了季号：这里补一次解析。
+      viewModel.loadDoubanDiscussionIfNeeded()
       await Self.runActiveSubscriptionRefreshLoop {
         guard Self.shouldRefreshActiveSubscriptionStatus(
           preloadTask: preloadTask,
@@ -1420,11 +1424,15 @@ struct MediaDetailView: View {
               .focused($focusedAuxiliaryHeader, equals: .tmdb)
             }
 
-            // 豆瓣跳转按钮：TMDB 详情页解析出豆瓣条目后出现，打开对应豆瓣详情页。
-            if let doubanTarget = viewModel.doubanJumpTarget {
+            // 豆瓣跳转按钮：固定占位，解析中就灰着转圈，解析好才可点。
+            // 用 tvOS 原生的 `.disabled` 变灰并跳过焦点，不学 TMDB 按钮那种「仍可聚焦 + 点击拦截」。
+            let doubanButtonState = viewModel.doubanJumpButtonState
+            if doubanButtonState != .hidden {
+              let isDoubanButtonReady = doubanButtonState == .ready
               Button {
-                // 换季重解析期间沿用旧条目，按钮还在但先不让跳，避免打开上一季的豆瓣页。
-                guard allowsRequests, !isEntryLoading, !viewModel.isResolvingDoubanSource else { return }
+                guard allowsRequests, isDoubanButtonReady,
+                  let doubanTarget = viewModel.doubanJumpTarget
+                else { return }
                 let navigationSource = navigationCoordinator.sourceToken()
                 navigationCoordinator.push(
                   doubanTarget,
@@ -1436,14 +1444,17 @@ struct MediaDetailView: View {
                   title: { Text("豆瓣") },
                   icon: {
                     LoadingIcon(
-                      systemImage: AppSymbol.link, isLoading: viewModel.isResolvingDoubanSource)
+                      systemImage: AppSymbol.link,
+                      isLoading: doubanButtonState == .pending)
                   }
                 )
-                .foregroundColor(.primary)
-                .opacity(isEntryLoading ? 0.35 : 1)
+                .foregroundStyle(isDoubanButtonReady ? Color.primary : Color.secondary)
               }
+              .disabled(!isDoubanButtonReady || isEntryLoading)
               .transition(.opacity)
-              .accessibilityValue(isEntryStillLoading || viewModel.isResolvingDoubanSource ? "加载中" : "")
+              .accessibilityValue(
+                doubanButtonState == .pending
+                  ? "加载中" : (doubanButtonState == .unavailable ? "不可用" : ""))
               .focused($focusedAuxiliaryHeader, equals: .douban)
             }
 
@@ -1836,14 +1847,24 @@ struct MediaDetailView: View {
       VStack(alignment: .leading, spacing: 0) {
         if showContentPage || firstVisibleRow != "doubanDiscussion" {
           // 与推荐页货架同一个选择器：焦点从上下相邻行移进来时落到当前选中的分类上。
-          ShelfPicker(
-            items: DoubanDiscussionEntry.Kind.allCases,
-            selection: Binding(
-              get: { viewModel.doubanDiscussionKind },
-              set: { if let option = $0 { viewModel.selectDoubanDiscussion(option) } }
-            ),
-            title: { viewModel.doubanChipTitle(for: $0) }
-          )
+          HStack(spacing: 20) {
+            ShelfPicker(
+              items: DoubanDiscussionEntry.Kind.allCases,
+              selection: Binding(
+                get: { viewModel.doubanDiscussionKind },
+                set: { if let option = $0 { viewModel.selectDoubanDiscussion(option) } }
+              ),
+              title: { viewModel.doubanChipTitle(for: $0) }
+            )
+            // 换季识别新条目期间，评论行还挂着上一季的内容，用转圈图标提示正在识别新一季。
+            // 固定尺寸：scaleEffect 只缩画面不缩占位，不套框会把这一行撑高。
+            if viewModel.isResolvingDoubanSource {
+              ProgressView()
+                .scaleEffect(0.7)
+                .frame(width: 24, height: 24)
+                .accessibilityLabel("正在加载这一季的豆瓣评论")
+            }
+          }
           .font(.callout)
           .padding(.leading, 81)
           .transition(.opacity.combined(with: .move(edge: .bottom)))

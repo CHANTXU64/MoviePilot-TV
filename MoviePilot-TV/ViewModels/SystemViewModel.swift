@@ -140,6 +140,7 @@ class SystemViewModel: ObservableObject {
   @Published var doubanCommentsInDetail: Bool = true {
     didSet {
       UserDefaults.standard.set(doubanCommentsInDetail, forKey: Self.doubanCommentsInDetailKey)
+      NotificationCenter.default.post(name: .detailDoubanPreferencesDidChange, object: nil)
     }
   }
 
@@ -148,6 +149,7 @@ class SystemViewModel: ObservableObject {
     didSet {
       UserDefaults.standard.set(
         doubanRecommendationsInDetail, forKey: Self.doubanRecommendationsInDetailKey)
+      NotificationCenter.default.post(name: .detailDoubanPreferencesDidChange, object: nil)
     }
   }
 
@@ -691,4 +693,10 @@ class SystemViewModel: ObservableObject {
     let array = UserDefaults.standard.array(forKey: key) as? [Int] ?? []
     return Set(array)
   }
+}
+
+extension Notification.Name {
+  /// 详情页的豆瓣开关变了：已经打开的详情页据此刷新显示。
+  nonisolated static let detailDoubanPreferencesDidChange = Notification.Name(
+    "detailDoubanPreferencesDidChange")
 }
