@@ -110,6 +110,8 @@ class SubscribeSeasonViewModel: ObservableObject {
   private weak var apiService: APIService?
 
   @Published private var standardSeasonInfos: [TmdbSeason]
+  /// 默认编排的季目录（不受剧集组选择影响）：详情页取某一季首播年时用它，不能用组内序号对应的季。
+  var defaultOrderingSeasonInfos: [TmdbSeason] { standardSeasonInfos }
   var seasonInfos: [TmdbSeason] {
     if let effectiveEpisodeGroup {
       return episodeGroupCatalog.seasonsByGroup[effectiveEpisodeGroup] ?? []

@@ -13,8 +13,11 @@ struct GroupedStaff: Identifiable {
 protocol DoubanDiscussionLookups {
   /// 按 IMDb 编号直查豆瓣；nil 表示豆瓣确认没有这一条。
   func doubanID(imdbID: String) async throws -> String?
-  /// 后端按片名（+季）识别豆瓣；nil 表示没识别到。
-  func doubanID(title: String, year: String?, type: String?, season: Int?) async throws -> String?
+  /// 后端按片名（+季）识别豆瓣；`aliases` 是详情里已知的原始片名和别名。
+  /// nil 表示没识别到。
+  func doubanID(
+    title: String, aliases: [String], year: String?, type: String?, season: Int?
+  ) async throws -> String?
 }
 
 @MainActor
@@ -25,8 +28,11 @@ struct DefaultDoubanDiscussionLookups: DoubanDiscussionLookups {
     try await DoubanDirectLookup.shared.doubanID(forIMDbID: imdbID)
   }
 
-  func doubanID(title: String, year: String?, type: String?, season: Int?) async throws -> String? {
-    try await apiService.recognizeDoubanID(title: title, year: year, type: type, season: season)
+  func doubanID(
+    title: String, aliases: [String], year: String?, type: String?, season: Int?
+  ) async throws -> String? {
+    try await apiService.recognizeDoubanID(
+      title: title, aliases: aliases, year: year, type: type, season: season)
   }
 }
 
@@ -141,8 +147,9 @@ class MediaDetailViewModel: ObservableObject {
   private var hasRequestedDoubanRecommendations = false
   private let doubanLookups: any DoubanDiscussionLookups
   /// 用户在剧集行亲手选过的季；没选过时按导航季（映射/识别给出的季号）解析。
-  private var seasonOverride: Int?
-  private var hasSeasonOverride = false
+  /// 用 `@Published` 是为了短评/影评胶囊前面的季号能跟着切季刷新。
+  @Published private var seasonOverride: Int?
+  @Published private var hasSeasonOverride = false
   /// 最近一次解析用的季，用来识别「剧集行报的季和正在解析的季一样」。
   private var lastResolutionSeason: Int?
   private var hasLastResolutionSeason = false
@@ -403,12 +410,47 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   /// 胶囊文字，例如「短评 128」；规则见 `DoubanDiscussionAvailability.chipTitle`。
+  /// 多季剧集前面加季号（「第2季 短评 128」），让用户知道这些评论属于哪一季。
   func doubanChipTitle(for kind: DoubanDiscussionEntry.Kind) -> String {
-    DoubanDiscussionAvailability.chipTitle(
+    let title = DoubanDiscussionAvailability.chipTitle(
       for: kind,
       total: doubanPaginator(for: kind).total,
       loadedCount: doubanPaginator(for: kind).items.count
     )
+    guard let prefix = doubanSeasonPrefix else { return title }
+    return "\(prefix) \(title)"
+  }
+
+  /// 短评/影评胶囊前的季号：只有能确认是多季时加，单季剧集不重复季号。
+  /// 季号取「当前内容所属的豆瓣条目」，换季重解析期间沿用上一条目，避免新季号贴到旧季评论上。
+  private var doubanSeasonPrefix: String? {
+    guard hasMultipleSeasons,
+      let season = (doubanSourceBox.value ?? lastResolvedDoubanSource)?.season
+    else { return nil }
+    return "第\(season)季"
+  }
+
+  /// 详情里可用于核对豆瓣候选的片名：原名、译名和别名。豆瓣搜索是包含匹配，必须逐个比对。
+  private static func discussionAliases(_ detail: MediaInfo) -> [String] {
+    var seen = Set<String>()
+    var aliases: [String] = []
+    for raw in [detail.title, detail.original_title, detail.original_name] + (detail.names ?? []) {
+      guard let value = DoubanDiscussionIdentity.normalized(raw) else { continue }
+      guard seen.insert(value.lowercased()).inserted else { continue }
+      aliases.append(value)
+    }
+    return aliases
+  }
+
+  /// 这一页能不能确认是多季：详情自带的季数、季详情、剧目录和分季数据任一处大于 1 就算。
+  private var hasMultipleSeasons: Bool {
+    let counts = [
+      detail.reportedSeasonCount ?? 0,
+      detail.season_info?.count ?? 0,
+      episodeSeasons?.count ?? 0,
+      preloadTask?.seasonViewModel?.seasonInfos.count ?? 0,
+    ]
+    return (counts.max() ?? 0) > 1
   }
 
   func doubanPaginator(for kind: DoubanDiscussionEntry.Kind) -> Paginator<DoubanDiscussionEntry> {
@@ -449,6 +491,15 @@ class MediaDetailViewModel: ObservableObject {
   /// - 调用方负责 `allowsRequests` 门禁：启动会话准备期间不得调用。
   func loadDoubanDiscussionIfNeeded() {
     guard hasAppliedFullDetail, canResolveDoubanSources else { return }
+    // 电视剧还不知道看的是哪一季时先不解析：豆瓣按季分条目，没有季号的外部查询分不出第一季和第二季。
+    // 剧集行挂载后会把实际季报上来（`doubanSeasonDidChange`），由它触发解析；
+    // 详情自带豆瓣条目的页面不受影响，条目本来就是固定的。
+    if DoubanDiscussionAvailability.normalizedMediaType(detail.type) == "电视剧",
+      pageSeason() == nil,
+      DoubanDiscussionAvailability.normalizedDoubanID(detail.douban_id) == nil
+    {
+      return
+    }
     guard doubanSourceBox.value == nil else {
       startDoubanCommentIfEnabled()
       startDoubanRecommendIfNeeded()
@@ -576,22 +627,37 @@ class MediaDetailViewModel: ObservableObject {
     else { return }
     hasRequestedDoubanRecommendations = true
     hasDoubanRecommendationsSource = true
-    _ = doubanRecommendPaginator.startRefresh()
+    let load = doubanRecommendPaginator.startRefresh()
+    // 记下发这次请求时的分页代际：期间又换了一轮（切季、重试）时，旧回调的结论不适用。
+    let token = doubanRecommendPaginator.listIdentity
+    Task { @MainActor [weak self] in
+      await load.value
+      guard let self, !Task.isCancelled else { return }
+      let paginator = self.doubanRecommendPaginator
+      guard paginator.listIdentity == token else { return }
+      // 有内容或确认没有内容都算完成；失败（hasError）和被取消（例如自动重登换了会话）都放开标记，
+      // 空货架没有重试入口，下次页面触发时再试一次。
+      guard paginator.items.isEmpty, paginator.hasError || paginator.hasMore else { return }
+      self.hasRequestedDoubanRecommendations = false
+      self.hasDoubanRecommendationsSource = false
+    }
   }
 
   /// 解析豆瓣条目：详情自带 → IMDb 直查 → 后端名称识别。成功后才拉评论第一页。
   /// 只在详情页进入后执行，预载链路不调用。
   private func startDoubanDiscussionResolution() {
-    guard doubanResolutionTask == nil, doubanSourceBox.value == nil else { return }
+    guard doubanResolutionTask == nil else { return }
     isResolvingDoubanSource = true
     let detail = detail
     let season = pageSeason()
+    // 第 2 季起用那一季的首播年做识别；取不到就不带年份。第一季和电影用整剧首播年。
+    let seasonYear = season.flatMap { $0 >= 2 ? seasonAirYear($0) : nil }
     hasLastResolutionSeason = true
     lastResolutionSeason = season
     let lookups = doubanLookups
     doubanResolutionTask = Task { @MainActor [weak self] in
       let outcome = await Self.resolveDoubanDiscussion(
-        detail: detail, season: season, lookups: lookups)
+        detail: detail, season: season, seasonYear: seasonYear, lookups: lookups)
       guard !Task.isCancelled, let self else { return }
       self.doubanResolutionTask = nil
       self.isResolvingDoubanSource = false
@@ -605,17 +671,30 @@ class MediaDetailViewModel: ObservableObject {
         self.hasDoubanDiscussionSource = true
         // 换季重解析时行还挂在视图里：清掉「已经请求过」的记录，让当前分类按新季重拉。
         self.requestedDoubanKinds.removeAll()
+        // 上一季的短评和影评都不再属于当前条目：一起清空，季号、条数和卡片才会同时切换。
+        self.doubanCommentsPaginator.clear()
+        self.doubanReviewsPaginator.clear()
         self.startDoubanDiscussionIfNeeded(self.doubanDiscussionKind)
-        self.hasRequestedDoubanRecommendations = false
+        // 豆瓣推荐不随季刷新：第一次加载后保持，切季不再重拉。
         self.startDoubanRecommendIfNeeded()
       case .notFound:
         self.doubanResolutionFailed = false
-        self.discardDoubanSourceAfterFailedResolution()
+        self.handleMissingDoubanResolution()
       case .failed:
         self.doubanResolutionFailed = true
-        self.discardDoubanSourceAfterFailedResolution()
+        self.handleMissingDoubanResolution()
       }
     }
+  }
+
+  /// 解析没给出条目：已经有内容（上一季的评论）就保持原样，不隐藏、也不换失败卡；
+  /// 首次就没解析到才按失败卡或隐藏处理。
+  private func handleMissingDoubanResolution() {
+    guard doubanSourceBox.value == nil else {
+      doubanResolutionFailed = false
+      return
+    }
+    discardDoubanSourceAfterFailedResolution()
   }
 
   /// 解析没给出可用条目：停掉分页器和已经不对的旧条目。评论侧由失败卡提供重试入口，
@@ -628,7 +707,9 @@ class MediaDetailViewModel: ObservableObject {
     hasRequestedDoubanRecommendations = false
     doubanRecommendPaginator.cancel()
     requestedDoubanKinds.removeAll()
+    // 短评和影评一起失效：否则当前分类是影评时，视图会继续渲染上一季的旧影评，也看不到失败卡。
     _ = doubanCommentsPaginator.startRefresh()
+    _ = doubanReviewsPaginator.startRefresh()
   }
 
   /// 详情页当前显示的季：与剧集行默认选季同一规则（`initialSeason` 的来源）。
@@ -650,18 +731,14 @@ class MediaDetailViewModel: ObservableObject {
     // 否则会先按「无季」解析一次、再按真实季解析一次。
     guard let season else { return }
     if hasLastResolutionSeason, lastResolutionSeason == season { return }
-    // 进入时导航没带季号：按「未指定季」解析本来就会落到第一季，剧集行报上第一季不算换季。
-    if hasLastResolutionSeason, lastResolutionSeason == nil, season == 1 {
-      hasSeasonOverride = true
-      seasonOverride = 1
-      return
-    }
+    // 不带季号的解析（搜索/IMDb）分不出第一季和第二季，剧集行一报出实际季就必须按它重来，
+    // 不能在「无季 → 第 1 季」时直接沿用。
     hasSeasonOverride = true
     seasonOverride = season
-    // 行先留在视图里，只把源清掉；解析成功后原地换内容。整行删除会把焦点和滚动位置带走。
+    // 行和已经加载的内容都留在视图里：新季查不到时沿用上一季的评论（豆瓣推荐也不随季刷新，
+    // 不同季的推荐差别不大）。只有解析成功才原地换成新内容。
     doubanResolutionTask?.cancel()
     doubanResolutionTask = nil
-    doubanSourceBox.value = nil
     doubanResolutionFailed = false
     guard canResolveDoubanSources else { return }
     startDoubanDiscussionResolution()
@@ -678,17 +755,22 @@ class MediaDetailViewModel: ObservableObject {
   private static func resolveDoubanDiscussion(
     detail: MediaInfo,
     season: Int?,
+    seasonYear: String?,
     lookups: any DoubanDiscussionLookups
   ) async -> DoubanResolutionOutcome {
     guard let mediaType = DoubanDiscussionAvailability.normalizedMediaType(detail.type) else {
       return .notFound
     }
     var sawFailure = false
-    // 1. 详情自带：豆瓣来源条目、插件条目或后端补充的豆瓣 ID。
+    // 1. 详情自带：豆瓣来源条目、插件条目或后端补充的豆瓣 ID。条目自带季号，评论与季无关。
     if let doubanID = DoubanDiscussionAvailability.normalizedDoubanID(detail.douban_id) {
       return .resolved(
-        DoubanDiscussionResolution(doubanID: doubanID, mediaType: mediaType, origin: .detail))
+        DoubanDiscussionResolution(
+          doubanID: doubanID, mediaType: mediaType, season: detail.season, origin: .detail))
     }
+    // 特别篇（第 0 季）：豆瓣按季分条目，搜索和识别都拿不到「这一季是特别篇」的证据，
+    // 与其把第一季的条目标成特别篇，不如整块不显示。
+    if season == 0 { return .notFound }
     // 2. IMDb 直查豆瓣：电影和第一季剧集可信，第 2 季起跳过（豆瓣剧集按季分条目）。
     if DoubanDiscussionLookupPlan.shouldTryIMDb(mediaType: mediaType, season: season),
       let imdbID = DoubanDiscussionLookupPlan.normalizedIMDbID(detail.imdb_id)
@@ -696,7 +778,8 @@ class MediaDetailViewModel: ObservableObject {
       do {
         if let doubanID = try await lookups.doubanID(imdbID: imdbID) {
           return .resolved(
-            DoubanDiscussionResolution(doubanID: doubanID, mediaType: mediaType, origin: .imdb))
+            DoubanDiscussionResolution(
+              doubanID: doubanID, mediaType: mediaType, season: season, origin: .imdb))
         }
       } catch is CancellationError {
         return .failed
@@ -710,12 +793,14 @@ class MediaDetailViewModel: ObservableObject {
       return sawFailure ? .failed : .notFound
     }
     do {
+      let lookupYear = seasonYear ?? ((season ?? 0) < 2 ? detail.year : nil)
       if let doubanID = try await lookups.doubanID(
-        title: title, year: detail.year, type: mediaType, season: season)
+        title: title, aliases: discussionAliases(detail), year: lookupYear, type: mediaType,
+        season: season)
       {
         return .resolved(
           DoubanDiscussionResolution(
-            doubanID: doubanID, mediaType: mediaType, origin: .recognition))
+            doubanID: doubanID, mediaType: mediaType, season: season, origin: .recognition))
       }
     } catch is CancellationError {
       return .failed
@@ -724,6 +809,23 @@ class MediaDetailViewModel: ObservableObject {
       Logger.debug("豆瓣名称识别失败: \(error)")
     }
     return sawFailure ? .failed : .notFound
+  }
+
+  /// 某一季的首播年：分季数据、剧目录、详情自带的季详情，谁有就用谁。
+  /// 名称识别带它区分同名剧；取不到时第 2 季起不带年份（不能拿整剧年份去卡，否则一定匹配不到）。
+  private func seasonAirYear(_ season: Int) -> String? {
+    // 只用默认编排的季目录：选着自定义剧集组时，组内序号对应的不是这一季。
+    let sources = [
+      preloadTask?.seasonViewModel?.defaultOrderingSeasonInfos, episodeSeasons, detail.season_info,
+    ]
+    for seasons in sources {
+      guard let raw = seasons?.first(where: { $0.season_number == season })?.air_date else {
+        continue
+      }
+      let year = String(raw.prefix(4))
+      if year.count == 4, year.allSatisfy(\.isNumber) { return year }
+    }
+    return nil
   }
 
   /// 详情换成另一条媒体时丢掉旧条目的解析结论和已请求记录，整块重新来。

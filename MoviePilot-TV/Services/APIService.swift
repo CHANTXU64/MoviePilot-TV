@@ -3352,31 +3352,41 @@ class APIService: ObservableObject {
     return try await decodeOrUnwrap(RecognizeResponse.self, from: data)
   }
 
-  /// 按片名（+季）在后端识别豆瓣条目，返回豆瓣 ID。
+  /// 按片名（+季）在后端找豆瓣条目，返回豆瓣 ID。
   ///
-  /// TMDB 详情页拿不到后端给的豆瓣 ID 时用它兜底：只调用官方 `/media/recognize`，不依赖后端新增接口。
-  /// `media_source=douban` 把识别限定在豆瓣来源；剧集把季号拼进查询词（豆瓣剧集按季分条目）。
-  /// 识别不到、类型不符或结果里没有豆瓣 ID 时返回 nil，由调用方决定不再显示评论区。
+  /// TMDB 详情页拿不到后端给的豆瓣 ID 时用它兜底，只调官方接口、不依赖后端新增路由：
+  /// - 带季号：`/media/recognize`，查询词里的「第N季」让后端按电视剧匹配；
+  /// - 电影和无季号的剧集：`/media/search` 拿候选，在客户端按已知类型和年份挑选
+  ///   （`/media/recognize` 对没有季号标记的片名解析不出类型，后端会把候选全部筛掉）。
+  /// 识别不到、类型不符或年份对不上时返回 nil，由调用方决定不再显示评论区。
   func recognizeDoubanID(
     title: String,
+    aliases: [String] = [],
     year: String? = nil,
     type: String? = nil,
     season: Int? = nil
   ) async throws -> String? {
-    var query = title.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !query.isEmpty else { return nil }
-    let seasonHint = DoubanDiscussionLookupPlan.seasonSuffix(season)
-    // 按季识别时不带整剧首播年：豆瓣分季条目的 year 是那一季的首播年，后端匹配要求年份严格相等，
-    // 带整剧年份会让第 2 季及以后匹配不到（IMDb 那条路对它们本来就不适用）。
-    if seasonHint == nil, let year = year?.trimmingCharacters(in: .whitespacesAndNewlines),
-      year.count == 4, !query.contains(year)
-    {
-      query += " \(year)"
-    }
-    if let seasonHint {
+    let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if let seasonHint = DoubanDiscussionLookupPlan.seasonSuffix(season) {
+      // 带季号时标题里的「第N季」让后端把查询解析成电视剧，候选不会被「未知类型」筛掉。
+      // 年份由调用方决定：第一季传整剧首播年，后续季传那一季的首播年（取不到就不传）。
+      var query = trimmed
+      if let year = year?.trimmingCharacters(in: .whitespacesAndNewlines),
+        year.count == 4, !query.contains(year)
+      {
+        query += " \(year)"
+      }
       query += seasonHint
+      return try await recognizeDoubanIDByRecognition(query: query, type: type)
     }
+    // 电影和无季号的剧集：`/media/recognize` 拿不到类型，后端会按「未知类型」把候选全部筛掉，
+    // 改用官方搜索接口拿候选，在客户端按已知类型和年份挑选。
+    return try await searchDoubanID(title: trimmed, aliases: aliases, year: year, type: type)
+  }
 
+  /// 带季号的查询走识别接口；结果必须带可解析的类型，且与详情页一致。
+  private func recognizeDoubanIDByRecognition(query: String, type: String?) async throws -> String? {
     let snapshot = sessionSnapshot()
     let result = try await recognizeMedia(title: query, source: .douban)
     guard isSessionUnchanged(from: snapshot) else { throw CancellationError() }
@@ -3384,11 +3394,91 @@ class APIService: ObservableObject {
       let doubanID = DoubanDiscussionAvailability.normalizedDoubanID(info.douban_id),
       let recognizedType = DoubanDiscussionAvailability.normalizedMediaType(info.type)
     else { return nil }
-    // 识别出的类型必须与详情页一致，避免把同名电影/剧集的评论挂错。
     if let type, normalizeMediaType(type) != normalizeMediaType(recognizedType) {
       return nil
     }
     return doubanID
+  }
+
+  /// 搜索豆瓣候选，按片名（含别名）、类型和年份挑选。
+  ///
+  /// 后端豆瓣搜索是「标题包含查询词」的匹配（`归途` 会带回 `归途之夜`），只按主标题查还会漏掉
+  /// 只用原名/别名收录的条目，所以主标题和别名分别查一次（最多 3 条查询），
+  /// 候选再按归一化片名、类型和年份核对。
+  private func searchDoubanID(
+    title: String,
+    aliases: [String],
+    year: String?,
+    type: String?
+  ) async throws -> String? {
+    let acceptableTitles = Set(
+      ([title] + aliases).compactMap { DoubanDiscussionLookupPlan.normalizedCandidateTitle($0) })
+    guard !acceptableTitles.isEmpty else { return nil }
+    let wantedType = type.map { normalizeMediaType($0) }
+
+    var queries: [String] = []
+    var seenQueries = Set<String>()
+    for raw in [title] + aliases {
+      guard let value = DoubanDiscussionIdentity.normalized(raw) else { continue }
+      guard seenQueries.insert(value.lowercased()).inserted else { continue }
+      queries.append(value)
+      if queries.count >= 3 { break }
+    }
+
+    var candidates: [MediaInfo] = []
+    var seenIDs = Set<String>()
+    for query in queries {
+      let snapshot = sessionSnapshot()
+      let batch = try await searchMedia(query: query, source: .douban)
+      guard isSessionUnchanged(from: snapshot) else { throw CancellationError() }
+      for result in batch {
+        guard let doubanID = DoubanDiscussionAvailability.normalizedDoubanID(result.douban_id)
+        else { continue }
+        guard seenIDs.insert(doubanID).inserted else { continue }
+        candidates.append(result)
+      }
+      if let doubanID = pickDoubanCandidate(
+        candidates, acceptableTitles: acceptableTitles, wantedType: wantedType, year: year)
+      {
+        return doubanID
+      }
+    }
+    return nil
+  }
+
+  /// 从候选里挑出可用条目：片名（含季/年后缀归一）必须与已知片名或别名完全一致，
+  /// 类型必须一致；给了年份时先找同年，再允许 1 年误差，都对不上就不凑数。
+  private func pickDoubanCandidate(
+    _ candidates: [MediaInfo],
+    acceptableTitles: Set<String>,
+    wantedType: String?,
+    year: String?
+  ) -> String? {
+    let matched = candidates.filter { result in
+      guard let resultTitle = DoubanDiscussionLookupPlan.normalizedCandidateTitle(result.title),
+        acceptableTitles.contains(resultTitle)
+      else { return false }
+      guard let wantedType else { return true }
+      guard let resultType = result.type else { return false }
+      return normalizeMediaType(resultType) == wantedType
+    }
+    guard !matched.isEmpty else { return nil }
+
+    if let rawYear = year?.trimmingCharacters(in: .whitespacesAndNewlines),
+      rawYear.count == 4, let wantedYear = Int(rawYear)
+    {
+      if let exact = matched.first(where: { $0.year == rawYear }) {
+        return DoubanDiscussionAvailability.normalizedDoubanID(exact.douban_id)
+      }
+      let nearMatch = matched.first { candidate in
+        guard let candidateYear = candidate.year.flatMap(Int.init) else { return false }
+        return abs(candidateYear - wantedYear) <= 1
+      }
+      return nearMatch.flatMap {
+        DoubanDiscussionAvailability.normalizedDoubanID($0.douban_id)
+      }
+    }
+    return DoubanDiscussionAvailability.normalizedDoubanID(matched[0].douban_id)
   }
 
   /// 获取媒体详情

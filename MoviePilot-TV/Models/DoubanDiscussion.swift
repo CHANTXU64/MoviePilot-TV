@@ -368,6 +368,9 @@ nonisolated struct DoubanDiscussionResolution: Equatable, Sendable {
 
   let doubanID: String
   let mediaType: String
+  /// 这个条目对应的季：豆瓣来源页面取详情自带的季，IMDb/名称识别取解析时用的季。
+  /// 短评/影评胶囊上的季号按它显示，保证季号、条数和卡片来自同一个条目。
+  let season: Int?
   let origin: Origin
 }
 
@@ -388,6 +391,20 @@ nonisolated enum DoubanDiscussionLookupPlan {
       value.range(of: #"^tt\d{5,}$"#, options: .regularExpression) != nil
     else { return nil }
     return value
+  }
+
+  /// 豆瓣候选标题的归一：去掉「第N季 / Season N / SN」后缀和首尾空白并转小写，
+  /// 用来和详情里的片名、原始片名、别名逐个比对，避免搜到「归途之夜」这种包含匹配的别部作品。
+  static func normalizedCandidateTitle(_ raw: String?) -> String? {
+    guard var text = DoubanDiscussionIdentity.normalized(raw)?.lowercased() else { return nil }
+    for pattern in [
+      #"\s*第[一二三四五六七八九十百零\d]+季$"#, #"\s*season\s*\d+$"#, #"\s*s\d+$"#,
+    ] {
+      text = text.replacingOccurrences(
+        of: pattern, with: "", options: [.regularExpression, .caseInsensitive])
+    }
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
   }
 
   /// 名称识别时把季号拼进查询词：豆瓣剧集按季分条目，带季号才能命中对应那一季。

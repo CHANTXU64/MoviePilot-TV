@@ -437,6 +437,12 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     return hasMore
   }
 
+  /// 清空已加载内容并回到初始状态，不发请求。
+  /// 内容已经不属于当前上下文时用（例如详情页换了季），避免旧条目和新标题、新请求混在一起。
+  func clear() {
+    reset()
+  }
+
   private func beginRefresh() {
     reset()
     isFirstLoading = true

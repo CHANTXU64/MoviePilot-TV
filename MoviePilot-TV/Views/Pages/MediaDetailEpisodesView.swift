@@ -425,6 +425,9 @@ private struct EpisodeBrowser: View {
   var body: some View {
     let session = apiService.sessionSnapshot()
     let requestedSeason = seasonNumber
+    // 选着自定义剧集组时 seasonNumber 是组内序号，不是豆瓣季号：这时报 nil（详情页会忽略），
+    // 切回默认编排时 nil → 真实季号会再触发一次，即使季号数字没变也不会漏报。
+    let reportedSeason = groupID == nil ? requestedSeason : nil
     let availabilityRequest = allowsRequests ? makeAvailabilityRequest(session: session) : nil
     Group {
       switch layout {
@@ -464,7 +467,9 @@ private struct EpisodeBrowser: View {
       guard allowsRequests, let request = polledTrialRequest else { return }
       await trial.poll(request)
     }
-    .onChange(of: requestedSeason) { _, newSeason in
+    // initial: 首帧也要上报：导航季号在季目录里不存在时，剧集行会回退到实际存在的季，
+    // 只在「变化」时上报会让豆瓣解析继续用那个失效的导航季。
+    .onChange(of: reportedSeason, initial: true) { _, newSeason in
       onSeasonChange?(newSeason)
     }
     .sheet(item: $panelEpisode, onDismiss: runAfterPanelDismiss) { episode in
