@@ -600,19 +600,9 @@ class ContentViewModel: ObservableObject {
       if checkBackendVersion {
         backendVersionCheckKey = checkKey
       }
-    } catch is CancellationError {
-      return
     } catch {
-      let sessionIsCurrent = currentBackendVersionCheckKey() == checkKey
-      guard checkBackendVersion, backendVersionCheckKey != checkKey else { return }
-      guard sessionIsCurrent else { return }
-      presentBackendVersionWarning(
-        BackendVersionWarning(
-          backendVersion: nil,
-          registry: compatibilityRegistry
-        ),
-        baseURL: checkKey.baseURL
-      )
+      // 读取失败不弹窗：网络抖动不能变成“版本无法确认”的提示。也不记成已检查，下次刷新会重新评估。
+      return
     }
   }
 

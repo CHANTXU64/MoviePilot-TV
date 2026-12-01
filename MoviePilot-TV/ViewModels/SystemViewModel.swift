@@ -43,6 +43,8 @@ class SystemViewModel: ObservableObject {
   @Published var username: String = ""
   @Published var backendVersion: String? = nil
   private let apiService: APIService
+  private let appUpdateService: AppUpdateService
+  private let manifestService: CompatibilityManifestService
   private var cancellables = Set<AnyCancellable>()
 
   var appVersion: String {
@@ -50,7 +52,56 @@ class SystemViewModel: ObservableObject {
   }
 
   var latestCompatibleMoviePilotVersion: String {
-    AppVersionInfo.latestCompatibleMoviePilotVersion
+    displayCompatibilityRegistry.latestVersion.description
+  }
+
+  // MARK: - 设置页版本状态
+
+  /// GitHub 上最新发布的版本号；是否提示在显示时再和当前版本比较。
+  @Published private(set) var latestAppReleaseTag: String? = nil
+
+  /// 远端兼容清单给本机 TV 版本段登记的全部精确版本；空表示沿用内置登记表。
+  @Published private(set) var remoteCompatibleMoviePilotVersions: [MoviePilotVersion] = []
+
+  /// 展示用登记表：在内置登记表上追加远端已验证的新版本。
+  /// 功能可用性、已知缺陷门禁和“版本过低”弹窗仍只看 `BackendCompatibilityRegistry.current`。
+  var displayCompatibilityRegistry: BackendCompatibilityRegistry {
+    CompatibilityManifest.displayRegistry(adding: remoteCompatibleMoviePilotVersions)
+  }
+
+  /// 设置页 Logo 下方的后端状态行；nil 表示不显示。
+  var backendVersionStatusLine: String? {
+    BackendVersionStatusText.line(for: backendVersion, registry: displayCompatibilityRegistry)
+  }
+
+  /// 已发布的最新版本比当前 App 新时才返回版本号。
+  var availableAppUpdateVersion: String? {
+    AppUpdatePolicy.updateVersion(
+      latestTag: latestAppReleaseTag,
+      currentVersion: appVersion
+    )
+  }
+
+  /// 设置页 Logo 下方最多两行：后端一行，App 更新一行；都没事时不显示。
+  var versionStatusLines: [String] {
+    [
+      backendVersionStatusLine,
+      availableAppUpdateVersion.map { "有新版本 \($0)，可前往 GitHub 下载" },
+    ].compactMap { $0 }
+  }
+
+  /// 切到设置页时检查一次；节流由 `AppUpdateService` 负责，失败静默。
+  func checkAppUpdateIfNeeded() async {
+    let tag = await appUpdateService.refreshIfNeeded()
+    guard let tag, latestAppReleaseTag != tag else { return }
+    latestAppReleaseTag = tag
+  }
+
+  /// 进入设置页时刷新远端兼容清单；失败时沿用上次成功结果，没有缓存才用内置登记表。
+  func checkCompatibilityManifestIfNeeded() async {
+    let versions = await manifestService.refreshIfNeeded(appVersion: appVersion)
+    guard versions != remoteCompatibleMoviePilotVersions else { return }
+    remoteCompatibleMoviePilotVersions = versions
   }
 
   // MARK: - 详情页设置
@@ -141,7 +192,8 @@ class SystemViewModel: ObservableObject {
     do {
       let settings = try await apiService.fetchSettings()
       guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
-      backendVersion = normalizedBackendVersion(settings.BACKEND_VERSION) ?? backendVersion
+      // 与 `$settings` 订阅同一规则：读到设置但版本号为空时清空，不保留旧版本。
+      backendVersion = normalizedBackendVersion(settings.BACKEND_VERSION)
     } catch {
       guard !(error is CancellationError), apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
       Logger.warning("重新读取后端版本失败: \(error.localizedDescription)")
@@ -280,8 +332,17 @@ class SystemViewModel: ObservableObject {
     Self.userDefaultsKey("defaultMediaSearchSource", apiService: apiService)
   }
 
-  init(apiService: APIService = .shared) {
+  init(
+    apiService: APIService = .shared,
+    appUpdateService: AppUpdateService = .shared,
+    manifestService: CompatibilityManifestService = .shared
+  ) {
     self.apiService = apiService
+    self.appUpdateService = appUpdateService
+    self.manifestService = manifestService
+    latestAppReleaseTag = appUpdateService.cachedLatestTag
+    remoteCompatibleMoviePilotVersions = manifestService.cachedVersions(
+      appVersion: AppVersionInfo.currentAppVersion())
     waitMediaDetailBackgroundImage = Self.shouldWaitMediaDetailBackgroundImage
     defaultOpenTMDBDetail = Self.shouldDefaultOpenTMDBDetail
     preloadTMDBDetails = Self.shouldPreloadTMDBDetails
@@ -292,6 +353,17 @@ class SystemViewModel: ObservableObject {
     apiService.$session
       .sink { [weak self] session in
         self?.updateStorageStatus(for: session)
+      }
+      .store(in: &cancellables)
+
+    // 留在设置页时切后台升级 MoviePilot 再回来，全局设置会被刷新；状态行跟着它走，不能停在旧版本。
+    // 成功读到设置但版本字段为空时也要清空：这与“没有版本号时不显示”一致；读取失败沿用旧值，不下发空设置。
+    apiService.$settings
+      .sink { [weak self] settings in
+        guard let self, let settings else { return }
+        let version = normalizedBackendVersion(settings.BACKEND_VERSION)
+        guard backendVersion != version else { return }
+        backendVersion = version
       }
       .store(in: &cancellables)
   }
@@ -375,7 +447,8 @@ class SystemViewModel: ObservableObject {
     do {
       let settings = try await apiService.fetchSettings()
       guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
-      self.backendVersion = normalizedBackendVersion(settings.BACKEND_VERSION) ?? backendVersion
+      // 与 `$settings` 订阅同一规则：读到设置但版本号为空时清空，不保留旧版本。
+      self.backendVersion = normalizedBackendVersion(settings.BACKEND_VERSION)
     } catch {
       Logger.error("[SystemViewModel] 获取公开后端版本号失败: \(error)")
     }

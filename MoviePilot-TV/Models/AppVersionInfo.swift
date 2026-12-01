@@ -57,67 +57,33 @@ enum AppVersionInfo {
   }
 }
 
-/// 已登记的兼容版本不提示；其余情况提示一次，确认后同一服务器的同一后端版本不再提示。
+/// 只在后端版本低于最早登记版本时提示一次；用户确认后，同一服务器的同一后端版本不再提示。
+/// 比最新登记版本新、落在登记版本之间未登记或读不出版本号都不弹窗，只在设置页显示状态。
 nonisolated struct BackendVersionWarning: Identifiable, Equatable {
-  let backendVersion: String?
-  let status: BackendCompatibilityStatus
-  private let registry: BackendCompatibilityRegistry
+  /// 去掉首尾空白后的原始版本号，用于正文展示。
+  let backendVersion: String
+  private let version: MoviePilotVersion
+  private let minimumVersion: MoviePilotVersion
 
   init?(backendVersion: String?, registry: BackendCompatibilityRegistry = .current) {
-    let status = registry.status(for: backendVersion)
-    guard status != .registered else { return nil }
-    self.backendVersion = backendVersion
-    self.status = status
-    self.registry = registry
-  }
-
-  private var normalizedBackendVersion: String? {
     guard let trimmed = backendVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
-      !trimmed.isEmpty, trimmed != "未知"
+      let version = MoviePilotVersion(trimmed),
+      version < registry.minimumVersion
     else { return nil }
-    return trimmed
+    self.backendVersion = trimmed
+    self.version = version
+    self.minimumVersion = registry.minimumVersion
   }
 
   /// 只由后端版本决定：新增兼容版本或修改提示文字都不会让已确认的同一版本重新提示。
-  var id: String {
-    MoviePilotVersion(backendVersion)?.description ?? normalizedBackendVersion ?? "unknown"
-  }
+  var id: String { version.description }
 
-  var title: String {
-    switch status {
-    case .belowMinimum: return "MoviePilot 后端版本过低"
-    case .unregistered: return "兼容性尚未验证"
-    case .newerThanRegistry: return "MoviePilot 后端版本较新"
-    case .unparseable: return "无法确认 MoviePilot 后端版本"
-    case .registered: return "MoviePilot 后端版本"
-    }
-  }
+  var title: String { "MoviePilot 后端版本过低" }
 
   var message: String {
-    var lines = ["当前后端版本：\(normalizedBackendVersion ?? "无法确认")"]
-    switch status {
-    case .belowMinimum:
-      lines.append("MoviePilot-TV 最早兼容 \(registry.minimumVersion)，低版本后端可能出现功能异常，建议升级后端。")
-    case .unregistered, .newerThanRegistry:
-      lines.append("已兼容的版本：\(compatibleVersionSummary)")
-    case .unparseable:
-      let reason = normalizedBackendVersion == nil ? "未取得后端版本号" : "无法识别该版本号"
-      lines.append("\(reason)，无法确认是否兼容。")
-      lines.append("已兼容的版本：\(compatibleVersionSummary)")
-    case .registered:
-      break
-    }
-    return lines.joined(separator: "\n")
-  }
-
-  private var compatibleVersionSummary: String {
-    let firstVersion: MoviePilotVersion
-    if status == .unregistered, let version = MoviePilotVersion(backendVersion) {
-      firstVersion = registry.versions.first(where: { $0 > version }) ?? registry.latestVersion
-    } else {
-      firstVersion = registry.minimumVersion
-    }
-    return firstVersion == registry.latestVersion
-      ? firstVersion.description : "\(firstVersion)...\(registry.latestVersion)"
+    [
+      "当前后端版本：\(backendVersion)",
+      "MoviePilot-TV 最早兼容 \(minimumVersion)，低版本后端可能出现功能异常，建议升级后端。",
+    ].joined(separator: "\n")
   }
 }

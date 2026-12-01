@@ -163,6 +163,11 @@ struct SystemView: View {
       viewModel.checkKeychainStatus()
       refreshFilterRulesForEntryIfNeeded()
       presentUpdateNoticeIfNeeded()
+      // 首次出现时 isSelected 已是 true，下面的 onChange 不会触发，这里补一次。
+      if isSelected {
+        Task { await viewModel.checkAppUpdateIfNeeded() }
+        Task { await viewModel.checkCompatibilityManifestIfNeeded() }
+      }
     }
     .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: apiService)) { _ in
       showAppInfo = false
@@ -178,6 +183,8 @@ struct SystemView: View {
       guard selected else { return }
       refreshFilterRulesForEntryIfNeeded()
       presentUpdateNoticeIfNeeded()
+      Task { await viewModel.checkAppUpdateIfNeeded() }
+      Task { await viewModel.checkCompatibilityManifestIfNeeded() }
     }
     .task {
       await viewModel.loadSystemInfo()
@@ -231,18 +238,38 @@ struct SystemView: View {
   }
 
   private func preview(for page: SystemSettingsPage, focusedItem: SystemSettingsFocus?) -> some View {
-    VStack(spacing: 58) {
+    // 状态区只在根页面显示；进入二级页面时左侧说明属于那一页，跟着显示会显得乱。
+    let statusLines = page == .root ? viewModel.versionStatusLines : []
+
+    return VStack(spacing: 0) {
       Image("SettingsLogoGlass")
         .resizable()
         .scaledToFit()
         .frame(width: 660, height: 440)
 
+      if !statusLines.isEmpty {
+        VStack(spacing: 6) {
+          ForEach(statusLines.prefix(2), id: \.self) { line in
+            Text(line)
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .multilineTextAlignment(.center)
+              .lineLimit(2)
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(maxWidth: 600)
+          }
+        }
+        .padding(.top, 28)
+      }
+
       if let description = previewDescription(for: page, focusedItem: focusedItem) {
         Text(description)
           .foregroundStyle(.secondary)
           .multilineTextAlignment(.center)
+          // 最长的根页面说明约 5 行，状态区出现时也保留 5 行，只缩小上方间距，避免说明被截断。
           .lineLimit(5)
           .frame(maxWidth: 600)
+          .padding(.top, statusLines.isEmpty ? 58 : 26)
       }
     }
   }
