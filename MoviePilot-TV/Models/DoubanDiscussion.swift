@@ -291,11 +291,10 @@ nonisolated enum DoubanDiscussionAvailability {
     return type
   }
 
-  /// 三个入口条件缺一不可：后端版本、豆瓣 ID、可解析的媒体类型。
-  static func isEligible(detail: MediaInfo, backendVersion: String?) -> Bool {
-    supports(backendVersion: backendVersion)
-      && normalizedDoubanID(detail.douban_id) != nil
-      && normalizedMediaType(detail.type) != nil
+  /// 新区块入口：后端版本支持评论接口、媒体类型能解析。是否真的显示还要看能不能解析出豆瓣条目
+  /// （详情自带 → IMDb 直查 → 名称识别），解析不到就整块不显示。
+  static func canLoad(mediaType: String?, backendVersion: String?) -> Bool {
+    supports(backendVersion: backendVersion) && normalizedMediaType(mediaType) != nil
   }
 
   /// 单个分类（短评或影评）的状态。
@@ -350,4 +349,68 @@ nonisolated enum DoubanDiscussionRowState: Hashable, Sendable {
   case empty
   /// 首屏失败或被中途取消，状态卡后面显示「重试」按钮。
   case failed
+}
+
+/// 详情页实际使用的豆瓣条目：短评/影评请求按它发。
+///
+/// 与 `MediaInfo.douban_id` 分开保存：IMDb 直查或名称识别得到的只是「评论用的辅助 ID」，
+/// 不写回媒体身份，订阅、搜索、去重都不受影响。
+nonisolated struct DoubanDiscussionResolution: Equatable, Sendable {
+  /// 豆瓣条目的来路，只用于日志和测试。
+  nonisolated enum Origin: String, Equatable, Sendable {
+    /// 详情自带（豆瓣来源条目、插件条目或后端补充）。
+    case detail
+    /// TV 端按 IMDb 编号直查豆瓣。
+    case imdb
+    /// 后端按片名（+季）识别豆瓣。
+    case recognition
+  }
+
+  let doubanID: String
+  let mediaType: String
+  /// 这个条目对应的季：豆瓣来源页面取详情自带的季，IMDb/名称识别取解析时用的季。
+  /// 短评/影评胶囊上的季号按它显示，保证季号、条数和卡片来自同一个条目。
+  let season: Int?
+  let origin: Origin
+}
+
+/// 豆瓣条目的解析规则。
+nonisolated enum DoubanDiscussionLookupPlan {
+  /// IMDb 反查只对电影和第一季剧集可信：豆瓣剧集按季分条目，而 IMDb 一个剧集编号只对应第一季。
+  /// 第 2 季及以后的详情页直接走名称识别，避免把第一季的评论挂到别的季上。
+  static func shouldTryIMDb(mediaType: String, season: Int?) -> Bool {
+    guard DoubanDiscussionAvailability.supportedMediaTypes.contains(mediaType) else { return false }
+    guard mediaType == "电视剧" else { return true }
+    guard let season else { return true }
+    return season == 1
+  }
+
+  /// IMDb 编号只接受 `tt` + 数字，大小写不敏感。
+  static func normalizedIMDbID(_ raw: String?) -> String? {
+    guard let value = DoubanDiscussionIdentity.normalized(raw)?.lowercased(),
+      value.range(of: #"^tt\d{5,}$"#, options: .regularExpression) != nil
+    else { return nil }
+    return value
+  }
+
+  /// 豆瓣候选标题的归一：去掉「第N季 / Season N / SN」后缀和首尾空白并转小写，
+  /// 用来和详情里的片名、原始片名、别名逐个比对，避免搜到「归途之夜」这种包含匹配的别部作品。
+  static func normalizedCandidateTitle(_ raw: String?) -> String? {
+    guard var text = DoubanDiscussionIdentity.normalized(raw)?.lowercased() else { return nil }
+    for pattern in [
+      #"\s*第[一二三四五六七八九十百零\d]+季$"#, #"\s*season\s*\d+$"#, #"\s*s\d+$"#,
+    ] {
+      text = text.replacingOccurrences(
+        of: pattern, with: "", options: [.regularExpression, .caseInsensitive])
+    }
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+  }
+
+  /// 名称识别时把季号拼进查询词：豆瓣剧集按季分条目，带季号才能命中对应那一季。
+  /// 第 0 季（特别篇）和未指定季号不拼。
+  static func seasonSuffix(_ season: Int?) -> String? {
+    guard let season, season >= 1 else { return nil }
+    return " 第\(season)季"
+  }
 }

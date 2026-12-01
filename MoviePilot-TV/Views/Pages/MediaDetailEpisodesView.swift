@@ -22,6 +22,8 @@ struct MediaDetailEpisodesView: View {
   /// 第一页底部只露出卡片：本行是第二页首行时，行头在翻到第二页后才出现，与其他行一致。
   let showsHeader: Bool
   let onExpand: (MediaEpisodeGridRequest) -> Void
+  /// 当前季变化时通知详情页：豆瓣评论和豆瓣推荐要按新季重新解析。
+  var onSeasonChange: ((Int?) -> Void)? = nil
 
   var body: some View {
     if let subscriptionSeasons {
@@ -50,7 +52,8 @@ struct MediaDetailEpisodesView: View {
       rowHint: rowHint,
       panelRequest: panelRequest,
       defaultSeasons: defaultSeasons,
-      showDefaultSeasons: showDefaultSeasons
+      showDefaultSeasons: showDefaultSeasons,
+      onSeasonChange: onSeasonChange
     )
   }
 }
@@ -203,6 +206,8 @@ private struct EpisodeBrowser: View {
   var defaultSeasons: [TmdbSeason]? = nil
   /// 切回默认分季（不选剧集组）：`panelRequest` 指的是默认顺序里的集，选着剧集组时先切回来。
   var showDefaultSeasons: (() -> Void)? = nil
+  /// 当前季变化时通知外面（详情页用它重新解析豆瓣条目）。
+  var onSeasonChange: ((Int?) -> Void)? = nil
 
   @State private var storedGroup = GroupState(id: nil)
   /// 等集列表到了再打开面板的那一集。
@@ -481,6 +486,9 @@ private struct EpisodeBrowser: View {
   var body: some View {
     let session = apiService.sessionSnapshot()
     let requestedSeason = seasonNumber
+    // 选着自定义剧集组时 seasonNumber 是组内序号，不是豆瓣季号：这时报 nil（详情页会忽略），
+    // 切回默认编排时 nil → 真实季号会再触发一次，即使季号数字没变也不会漏报。
+    let reportedSeason = groupID == nil ? requestedSeason : nil
     let availabilityRequest = allowsRequests ? makeAvailabilityRequest(session: session) : nil
     Group {
       switch layout {
@@ -528,6 +536,11 @@ private struct EpisodeBrowser: View {
     .task(id: allowsRequests ? polledTrialRequest?.key : nil) {
       guard allowsRequests, let request = polledTrialRequest else { return }
       await trial.poll(request)
+    }
+    // initial: 首帧也要上报：导航季号在季目录里不存在时，剧集行会回退到实际存在的季，
+    // 只在「变化」时上报会让豆瓣解析继续用那个失效的导航季。
+    .onChange(of: reportedSeason, initial: true) { _, newSeason in
+      onSeasonChange?(newSeason)
     }
     .sheet(item: $panelEpisode, onDismiss: runAfterPanelDismiss) { episode in
       panel(for: episode)
