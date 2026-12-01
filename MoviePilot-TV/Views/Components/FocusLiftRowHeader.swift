@@ -156,6 +156,7 @@ private struct FocusLiftRowContainer: ViewModifier {
 
   /// 上移立即生效，落下稍等再生效：焦点从一张卡换到下一张时，新卡的位置晚一拍才量到，
   /// 中间会短暂上报「下方没有卡片」。马上落下再顶起就是那一下弹动，等一小会儿就被下一次上报盖掉了。
+  /// 等待窗口要盖住那一拍，又要短到看不出「先落下再顶起」。
   private func reportLiftedParts(_ parts: Set<UUID>) {
     reportedParts = parts
     dropTask?.cancel()
@@ -163,7 +164,7 @@ private struct FocusLiftRowContainer: ViewModifier {
     liftedParts.formUnion(parts)
     guard liftedParts != parts else { return }
     dropTask = Task {
-      try? await Task.sleep(for: .milliseconds(150))
+      try? await Task.sleep(for: .milliseconds(80))
       guard !Task.isCancelled else { return }
       liftedParts = reportedParts
     }
