@@ -8,32 +8,35 @@ final class EpisodeTrialFilterProvisioningTests: XCTestCase {
     EpisodeTrialFilterProvisioning.ruleString.components(separatedBy: " > ")
   }
 
-  /// 5 档人数 × 4 分辨率 + 每分辨率无人数层 + 兜底。
+  /// 三档 8 层带人数的层 + 3 个只看分辨率的层 + 兜底。
   func testRuleStringIsLayeredFromFastestToFallback() {
-    XCTAssertEqual(layers.count, 25)
-    XCTAssertEqual(layers.first, "tvTrialAutoV1Seed400&tvTrialAutoV1Res1080p")
-    XCTAssertEqual(layers.last, EpisodeTrialFilterProvisioning.fallbackRuleID)
+    XCTAssertEqual(layers.count, 12)
+    XCTAssertEqual(layers.first, "tvTrialSeeders70&1080P")
+    XCTAssertEqual(Array(layers.suffix(4)), ["1080P", "720P", "4K", EpisodeTrialFilterProvisioning.fallbackRuleID])
   }
 
-  /// 4K 文件约 3 倍大，要 3 倍做种人数才和 1080P 打平；720P 约一半，2K 约 1.5 倍。
-  func testEquivalentSeedersFollowFileSize() {
-    XCTAssertEqual(EpisodeTrialFilterProvisioning.seeders(tier: 400, resolution: .p1080), 400)
-    XCTAssertEqual(EpisodeTrialFilterProvisioning.seeders(tier: 400, resolution: .p720), 200)
-    XCTAssertEqual(EpisodeTrialFilterProvisioning.seeders(tier: 400, resolution: .p1440), 600)
-    XCTAssertEqual(EpisodeTrialFilterProvisioning.seeders(tier: 400, resolution: .p2160), 1200)
-    XCTAssertEqual(EpisodeTrialFilterProvisioning.seeders(tier: 20, resolution: .p2160), 60)
+  /// 按预计下载时间排：200 人 4K（约 1 分钟）要排在 30 人 1080P（约 2.3 分钟）前面，
+  /// 70 人 4K（约 3 分钟）排在 70 人 1080P（约 1 分钟）后面。
+  func testLayersFollowEstimatedDownloadTime() throws {
+    let fourK200 = try XCTUnwrap(layers.firstIndex(of: "tvTrialSeeders200&4K"))
+    let fullHD30 = try XCTUnwrap(layers.firstIndex(of: "tvTrialSeeders30&1080P"))
+    let fourK70 = try XCTUnwrap(layers.firstIndex(of: "tvTrialSeeders70&4K"))
+    let fullHD70 = try XCTUnwrap(layers.firstIndex(of: "tvTrialSeeders70&1080P"))
+    XCTAssertLessThan(fourK200, fullHD30)
+    XCTAssertGreaterThan(fourK70, fullHD70)
   }
 
-  /// 100 人 4K 等效 33 人，应排在 50 人 1080P（等效 50）后面。
-  func testHundredSeeders4KIsRankedBelowFiftySeeders1080p() throws {
-    let fourK = try XCTUnwrap(layers.firstIndex(of: "tvTrialAutoV1Seed60&tvTrialAutoV1Res2160p"))
-    let fullHD = try XCTUnwrap(layers.firstIndex(of: "tvTrialAutoV1Seed50&tvTrialAutoV1Res1080p"))
-    XCTAssertGreaterThan(fourK, fullHD)
+  /// 人数门槛只用四个，三种分辨率共用，不为每个折算值单建规则。
+  func testSeederRulesAreSharedAcrossResolutions() {
+    let seederRules = EpisodeTrialFilterProvisioning.rules.compactMap(\.seeders)
+    XCTAssertEqual(seederRules, ["10", "30", "70", "200"])
+    XCTAssertEqual(EpisodeTrialFilterProvisioning.rules.count, 5)
   }
 
-  /// 每层引用的规则都必须由同一份定义创建出来，否则后端会因引用不存在而拒绝整组。
+  /// 每层引用的规则要么是 MoviePilot 内置分辨率规则，要么由同一份定义创建，否则后端会拒绝整组。
   func testRulesCoverEveryIDInRuleString() {
     let ids = Set(EpisodeTrialFilterProvisioning.rules.map(\.id))
+      .union(EpisodeTrialFilterProvisioning.resolutionOrder)
     for layer in layers {
       for term in layer.components(separatedBy: "&") {
         XCTAssertTrue(ids.contains(term), "规则串引用了未定义的规则 \(term)")

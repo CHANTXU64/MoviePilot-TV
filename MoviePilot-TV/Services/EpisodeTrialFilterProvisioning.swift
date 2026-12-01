@@ -1,88 +1,47 @@
 import Foundation
 
-/// 试看默认过滤规则：在 MoviePilot 上自动创建一组按「做种人数 × 分辨率」分层的优先级规则和规则组。
+/// 试看默认过滤规则：在 MoviePilot 上自动创建一个按「多久能下完」排序的规则组。
 ///
 /// MoviePilot 的规则组用 `>` 分层，种子命中第一个层级时写入优先级（100 起递减），没有命中任何层级的种子会被丢弃。
-/// 所以这里的层级必须从「最快下完」排到「最慢」，并以一条无条件规则兜底，避免漏掉任何资源。
+/// 所以层级从「最快下完」排到「最慢」，并以一条无条件规则兜底，避免漏掉任何资源。
 ///
-/// 排序依据是预计耗时 `单集大小 ÷ 有效下载速度`：做种人数决定可用速度，分辨率决定文件大小，两者都不能单独定序。
-/// 人数先按 1080P 折算成等效人数再分层：720P 文件约一半，2K 约 1.5 倍，4K 约 3 倍，同一档里分辨率高的需要更多人才能打平。
-/// 人数超过下载器的每种子连接上限后不再增加速度，所以最高档只到 400 等效人数。
+/// 估算口径：下行 1000Mbps（约 110MB/s）；做种的多是家庭宽带，上传还要分给别人，按每人给 0.5MB/s 算，
+/// 约 220 人才跑满。单集 1080P 约 2GB，720P 约一半，4K 约 3 倍。
+/// 三种分辨率共用 10/30/70/200 四个人数门槛：4K 比 1080P 多要一级，720P 少要一级。
+/// 分辨率用 MoviePilot 内置规则（1080P、720P、4K），只自建人数和兜底规则。
 nonisolated enum EpisodeTrialFilterProvisioning {
-  /// 规则组名；规则串和订阅的 `filter_groups` 都引用它。
-  static let groupName = "tvTrialAutoV1PriorityGroup"
+  /// 规则组名；订阅的 `filter_groups` 引用它，也是设置页规则组选项里显示的名字。
+  static let groupName = "TV试看优先"
 
-  /// PT 站主流 WEB-DL 的单集相对大小（1080P = 1）。折算等效人数时使用。
-  static let relativeSize: [Resolution: Double] = [
-    .p720: 0.5, .p1080: 1, .p1440: 1.5, .p2160: 3,
+  /// 按预计下载时间分档，从快到慢；同一档里按 1080P、720P、4K 排。
+  static let tiers: [[(resolution: String, seeders: Int)]] = [
+    // 约 1 分钟
+    [("1080P", 70), ("720P", 30), ("4K", 200)],
+    // 约 2～3 分钟
+    [("1080P", 30), ("720P", 10), ("4K", 70)],
+    // 约 7 分钟；720P 不到 10 人时归到下面只按分辨率排的层
+    [("1080P", 10), ("4K", 30)],
   ]
 
-  /// 等效 1080P 人数档，从高到低。人数超过每种子连接上限后速度不再提升，所以最高只到 400。
-  static let tiers = [400, 200, 100, 50, 20]
+  /// 人数不够任何一档时，仍按分辨率排，最后兜底。
+  static let resolutionOrder = ["1080P", "720P", "4K"]
 
-  /// 每档里的分辨率次序：同档内 1080P 优先；720P 文件更小，但画质低于 1080P，排在它后面；
-  /// 2K/4K 文件大，放在同一档的最后。
-  static let resolutionOrder: [Resolution] = [.p1080, .p720, .p1440, .p2160]
+  static let seederThresholds = [10, 30, 70, 200]
 
-  enum Resolution: String, CaseIterable, Sendable {
-    case p720 = "720p"
-    case p1080 = "1080p"
-    case p1440 = "1440p"
-    case p2160 = "2160p"
+  static func seederRuleID(_ threshold: Int) -> String { "tvTrialSeeders\(threshold)" }
 
-    var ruleID: String {
-      switch self {
-      case .p720: "tvTrialAutoV1Res720p"
-      case .p1080: "tvTrialAutoV1Res1080p"
-      case .p1440: "tvTrialAutoV1Res1440p"
-      case .p2160: "tvTrialAutoV1Res2160p"
-      }
-    }
-
-    /// 只用种子标题/描述里常见的写法；命中不了的分辨率会落到兜底层，不会丢资源。
-    var include: String {
-      switch self {
-      case .p720: "720[pi]"
-      case .p1080: "1080[pi]"
-      case .p1440: "1440[pi]"
-      case .p2160: "2160[pi]|4K|UHD"
-      }
-    }
-  }
-
-  /// 兜底规则的 ID：没有任何条件，匹配所有还没被前面层级接住的资源。
-  static let fallbackRuleID = "tvTrialAutoV1Fallback"
-
-  /// 折算后该档该分辨率至少需要多少做种人。
-  static func seeders(tier: Int, resolution: Resolution) -> Int {
-    let ratio = relativeSize[resolution] ?? 1
-    return Int((Double(tier) * ratio).rounded(.up))
-  }
-
-  /// 用到的全部人数阈值，升序。
-  static var seederThresholds: [Int] {
-    Set(tiers.flatMap { tier in Resolution.allCases.map { seeders(tier: tier, resolution: $0) } }).sorted()
-  }
-
-  static func seederRuleID(_ threshold: Int) -> String { "tvTrialAutoV1Seed\(threshold)" }
+  /// 兜底规则的 ID：没有任何条件，接住没标分辨率的资源（含 2K）。
+  static let fallbackRuleID = "tvTrialAny"
 
   /// 规则串，从最高优先级层级排到兜底。
   static var ruleString: String {
-    var layers: [String] = []
-    for tier in tiers {
-      for resolution in resolutionOrder {
-        layers.append("\(seederRuleID(seeders(tier: tier, resolution: resolution)))&\(resolution.ruleID)")
-      }
-    }
-    // 低于最低人数档的资源：每个分辨率单独一层，保证「人多优先」之后仍按文件大小排。
-    for resolution in resolutionOrder {
-      layers.append(resolution.ruleID)
-    }
-    layers.append(fallbackRuleID)
+    let layers =
+      tiers.flatMap { tier in tier.map { "\(seederRuleID($0.seeders))&\($0.resolution)" } }
+      + resolutionOrder + [fallbackRuleID]
     return layers.joined(separator: " > ")
   }
 
-  /// 需要保证存在的自定义规则：人数阈值、分辨率、兜底。
+  /// 需要保证存在的自定义规则。
   struct Rule: Equatable, Sendable {
     let id: String
     let name: String
@@ -91,19 +50,9 @@ nonisolated enum EpisodeTrialFilterProvisioning {
   }
 
   static var rules: [Rule] {
-    var result: [Rule] = []
-    for threshold in seederThresholds {
-      result.append(
-        Rule(
-          id: seederRuleID(threshold), name: "试看-自动-做种\(threshold)人", include: nil,
-          seeders: String(threshold)))
-    }
-    for resolution in Resolution.allCases {
-      result.append(
-        Rule(id: resolution.ruleID, name: "试看-自动-\(resolution.rawValue)", include: resolution.include, seeders: nil))
-    }
-    result.append(Rule(id: fallbackRuleID, name: "试看-自动-兜底", include: nil, seeders: nil))
-    return result
+    seederThresholds.map {
+      Rule(id: seederRuleID($0), name: "TV试看-做种\($0)人以上", include: nil, seeders: String($0))
+    } + [Rule(id: fallbackRuleID, name: "TV试看-兜底", include: nil, seeders: nil)]
   }
 
   /// 规则组内容。媒体类型限定电视剧，试看只针对剧集。
@@ -111,7 +60,7 @@ nonisolated enum EpisodeTrialFilterProvisioning {
     FilterRuleGroup(name: groupName, rule_string: ruleString, media_type: "电视剧", category: nil)
   }
 
-  /// 规则组是否已经和当前定义一致。
+  /// 服务器上的同名组是否就是这里定义的内容。
   static func isCurrent(_ group: FilterRuleGroup) -> Bool {
     group.rule_string == ruleString && group.media_type == "电视剧"
   }

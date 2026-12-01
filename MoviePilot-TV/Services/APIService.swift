@@ -3568,6 +3568,16 @@ class APIService: ObservableObject {
     return config.value ?? []
   }
 
+  /// 获取全局「订阅规则组」（仅超管）：订阅自己没有规则组时，MoviePilot 用它筛选。
+  func fetchSubscribeFilterRuleGroups() async throws -> [String] {
+    struct ConfigValue: Decodable {
+      let value: [String]?
+    }
+    let data = try await makeRequest(endpoint: "/system/setting/SubscribeFilterRuleGroups")
+    let config = try await decodeOrUnwrap(ConfigValue.self, from: data)
+    return config.value ?? []
+  }
+
   /// 获取自定义过滤规则列表
   /// - 对应后端: CustomFilterRules 配置项
   /// - 应用场景: 在设置页面加载可用的自定义规则列表，供用户选择后用于前端资源搜索结果的过滤。

@@ -50,8 +50,8 @@ final class EpisodeTrialService: ObservableObject {
   @Published private(set) var rule = EpisodeTrialRule()
   /// 最近一次自动配置默认过滤规则的失败说明；设置页打开时提示一次。
   @Published private(set) var filterProvisioningFailure: String?
-  /// 同一会话正在补齐：不同季的试看可能并行，第二个直接跳过，避免两个任务同时创建同一批规则。
-  private var isProvisioningFilterRules = false
+  /// 正在进行的补齐。不同季的试看可能并行：后来的等这一次的结果，不重复创建，也不因撞车放弃试看组。
+  private var filterProvisioning: Task<EpisodeTrialFilterProvisioner.Outcome, Never>?
 
   /// 首次试看前最多等多久补齐默认过滤规则。补齐是可选增强，不能把试看卡在配置上。
   nonisolated private static let filterProvisioningDeadline: Duration = .seconds(5)
@@ -360,6 +360,8 @@ final class EpisodeTrialService: ObservableObject {
     isTornDown = true
     for run in seasonRuns.values { run.task.cancel() }
     seasonRuns.removeAll()
+    filterProvisioning?.cancel()
+    filterProvisioning = nil
     driveLoop?.cancel()
     driveLoop = nil
     for follower in followers.values { follower.task.cancel() }
@@ -479,29 +481,57 @@ final class EpisodeTrialService: ObservableObject {
     deadline: Duration = .seconds(30), session: APIServiceSessionSnapshot? = nil
   ) async -> EpisodeTrialFilterProvisioner.Outcome {
     guard !isTornDown, let api else { return .skipped }
-    guard !isProvisioningFilterRules else { return .skipped }
-    isProvisioningFilterRules = true
-    defer { isProvisioningFilterRules = false }
+    if let running = filterProvisioning { return await running.value }
     // 试看传入本次操作冻结的会话，不要在写入窗口里换成新账号的快照。
     let provisioner = EpisodeTrialFilterProvisioner(api: api, session: session ?? api.sessionSnapshot())
-    let outcome: EpisodeTrialFilterProvisioner.Outcome = await withTaskGroup(
-      of: EpisodeTrialFilterProvisioner.Outcome?.self
-    ) { group in
-      group.addTask { await provisioner.ensure(deadline: deadline) }
-      group.addTask {
-        try? await Task.sleep(for: deadline)
-        return nil
+    let task = Task { () -> EpisodeTrialFilterProvisioner.Outcome in
+      await withTaskGroup(of: EpisodeTrialFilterProvisioner.Outcome?.self) { group in
+        group.addTask { await provisioner.ensure(deadline: deadline) }
+        group.addTask {
+          try? await Task.sleep(for: deadline)
+          return nil
+        }
+        let first = await group.next() ?? nil
+        group.cancelAll()
+        return first ?? .skipped
       }
-      let first = await group.next() ?? nil
-      group.cancelAll()
-      return first ?? .skipped
     }
+    filterProvisioning = task
+    let outcome = await withTaskCancellationHandler {
+      await task.value
+    } onCancel: {
+      task.cancel()
+    }
+    if filterProvisioning == task { filterProvisioning = nil }
     if outcome == .ready {
       filterProvisioningFailure = nil
     } else if case .failed(let message) = outcome {
       filterProvisioningFailure = message
     }
     return outcome
+  }
+
+  /// 试看组生效时订阅实际引用的组：先执行用户的筛选组，再由试看组给剩下的候选排序。
+  ///
+  /// 订阅一旦带了规则组，MoviePilot 就不再读全局「订阅规则组」，只写试看组会丢掉用户在 MoviePilot 上配的筛选。
+  /// 试看规则里另选了组就用那些；只选了试看组时沿用 MoviePilot 原本会用的组：
+  /// 占位订阅从默认订阅配置继承的组，没有时读全局「订阅规则组」。
+  /// 读不到全局设置时返回 nil：不知道用户原本的筛选，宁可不用试看组，也不能替用户丢掉筛选。
+  private func priorityFilterGroups(
+    selected: [String], inherited: [String]?, operation: Operation
+  ) async -> [String]? {
+    let trialGroup = EpisodeTrialFilterProvisioning.groupName
+    var base = selected.filter { $0 != trialGroup }
+    if base.isEmpty { base = (inherited ?? []).filter { $0 != trialGroup } }
+    if base.isEmpty {
+      do {
+        base = try await operation.api.fetchSubscribeFilterRuleGroups().filter { $0 != trialGroup }
+      } catch {
+        if !(error is CancellationError) { Logger.warning("[试看] 读取订阅规则组失败，本次不用试看规则组：\(error)") }
+        return nil
+      }
+    }
+    return base + [trialGroup]
   }
 
   /// 核对、取消和清理已有试看只要求管理员，发出新的补搜另查版本。
@@ -953,7 +983,11 @@ final class EpisodeTrialService: ObservableObject {
     var usesPriorityGroup = false
     if effectiveRule.filterGroups?.contains(EpisodeTrialFilterProvisioning.groupName) == true {
       // 组不存在时规则组不参与排序，等于默认规则；失败时只去掉默认组，保留用户自己选的组。
-      if await ensureFilterRules(deadline: Self.filterProvisioningDeadline, session: operation.session) == .ready {
+      if await ensureFilterRules(deadline: Self.filterProvisioningDeadline, session: operation.session) == .ready,
+        let groups = await priorityFilterGroups(
+          selected: effectiveRule.filterGroups ?? [], inherited: paused.filter_groups, operation: operation)
+      {
+        effectiveRule.filterGroups = groups
         usesPriorityGroup = true
       } else if var groups = effectiveRule.filterGroups {
         groups.removeAll { $0 == EpisodeTrialFilterProvisioning.groupName }

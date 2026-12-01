@@ -1595,7 +1595,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
 
   // MARK: - 规则
 
-  /// 默认试看规则会先在服务器上补齐 19 条规则和 1 个规则组，订阅再引用这个组。
+  /// 默认试看规则会先在服务器上补齐 5 条自定义规则和 1 个规则组，订阅再引用这个组。
   func testTrialProvisionsDefaultPriorityRulesBeforeWritingSubscription() async throws {
     backend.reset()
     try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, request in
@@ -1605,8 +1605,59 @@ final class EpisodeTrialServiceTests: XCTestCase {
       XCTAssertEqual(backend.ruleGroupNames, [EpisodeTrialFilterProvisioning.groupName])
       let searched = try XCTUnwrap(backend.searched.first)
       XCTAssertEqual(
-        searched["filter_groups"] as? [String], [EpisodeTrialFilterProvisioning.groupName],
-        "补好的规则组要写进试看订阅")
+        searched["filter_groups"] as? [String], ["MP默认组", EpisodeTrialFilterProvisioning.groupName],
+        "补好的规则组排在继承的默认组之后，继承的组照样筛选")
+    }
+  }
+
+  /// 默认订阅配置没配组时，订阅原本用全局「订阅规则组」；带上试看组后要显式保留它们。
+  func testPriorityGroupKeepsGlobalSubscribeGroups() async throws {
+    backend.reset()
+    backend.setFilterGroups(inherited: nil, global: ["中字", "排除原盘"])
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, request in
+      _ = await service.start(request)
+      let searched = try XCTUnwrap(backend.searched.first)
+      XCTAssertEqual(
+        searched["filter_groups"] as? [String], ["中字", "排除原盘", EpisodeTrialFilterProvisioning.groupName])
+      XCTAssertEqual(searched["quality"] as? String, "", "试看组生效时放宽画质")
+    }
+  }
+
+  /// 读不到全局订阅规则组时不知道用户原本的筛选：不用试看组，也不放宽画质。
+  func testUnreadableGlobalGroupsFallBackWithoutPriorityGroup() async throws {
+    backend.reset()
+    backend.setFilterGroups(inherited: nil, global: ["中字"], globalFails: true)
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, request in
+      let start = await service.start(request)
+      XCTAssertEqual(start, .searching)
+      let searched = try XCTUnwrap(backend.searched.first)
+      let groups = searched["filter_groups"] as? [String] ?? []
+      XCTAssertFalse(groups.contains(EpisodeTrialFilterProvisioning.groupName))
+      XCTAssertEqual(searched["quality"] as? String, "MP 默认质量")
+    }
+  }
+
+  /// 试看规则里另选了组时用用户选的组，试看组排最后。
+  func testUserSelectedGroupsReplaceInheritedOnes() async throws {
+    backend.reset()
+    let rule = EpisodeTrialRule(
+      sites: [7], include: "WEB", filterGroups: [EpisodeTrialFilterProvisioning.groupName, "我的组"])
+    try await withService(rule: rule) { _, service, _, request in
+      _ = await service.start(request)
+      let searched = try XCTUnwrap(backend.searched.first)
+      XCTAssertEqual(searched["filter_groups"] as? [String], ["我的组", EpisodeTrialFilterProvisioning.groupName])
+    }
+  }
+
+  /// 两季同时试看：后来的等同一次补齐的结果，都能用上试看组，规则也只建一次。
+  func testConcurrentProvisioningSharesOneRun() async throws {
+    backend.reset()
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, _ in
+      async let first = service.ensureFilterRules()
+      async let second = service.ensureFilterRules()
+      let outcomes = await [first, second]
+      XCTAssertEqual(outcomes, [.ready, .ready], "后来的不能因为撞车放弃试看组")
+      XCTAssertEqual(backend.ruleWriteAttemptCount, EpisodeTrialFilterProvisioning.rules.count + 1, "规则和组只建一次")
     }
   }
 
@@ -1639,7 +1690,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
     backend.reset()
     backend.seedRuleGroup(
       name: EpisodeTrialFilterProvisioning.groupName,
-      ruleString: "tvTrialAutoV1Seed400&tvTrialAutoV1Res1080p", mediaType: "动漫")
+      ruleString: "tvTrialSeeders70&1080P", mediaType: "动漫")
     try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, request in
       _ = await service.start(request)
       let searched = try XCTUnwrap(backend.searched.first)
@@ -2208,6 +2259,11 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   private var ruleGroups: [[String: Any]] = []
   /// 规则写接口是否失败（模拟没有权限或网络问题）。
   private var ruleWriteFails = false
+  /// 新建订阅时从默认订阅配置继承的规则组；nil 表示默认订阅配置没配组。
+  private var inheritedFilterGroups: [String]? = ["MP默认组"]
+  /// 全局「订阅规则组」；读取失败时模拟网络问题。
+  private var globalSubscribeGroups: [String]? = nil
+  private var globalSubscribeGroupsFail = false
   /// 实际到达服务器的规则写入次数，用来证明补齐尝试过而不是被跳过。
   private var ruleWriteAttempts = 0
   /// 创建回执：nil 正常；true 落库后回执丢失；false 请求没送到。
@@ -2255,6 +2311,14 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   /// 假后端上已有的规则组名称。
   var ruleGroupNames: [String] { lock.withLock { ruleGroups.compactMap { $0["name"] as? String } } }
   func failRuleWrites(_ fails: Bool) { lock.withLock { ruleWriteFails = fails } }
+  /// 设置默认订阅配置里的规则组和全局订阅规则组。
+  func setFilterGroups(inherited: [String]?, global: [String]?, globalFails: Bool = false) {
+    lock.withLock {
+      inheritedFilterGroups = inherited
+      globalSubscribeGroups = global
+      globalSubscribeGroupsFail = globalFails
+    }
+  }
   /// 预置一个已经存在的规则组，模拟用户在 Web 端改过或旧版本留下的对象。
   func seedRuleGroup(name: String, ruleString: String, mediaType: String?) {
     lock.withLock {
@@ -2292,6 +2356,9 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       customRules = []
       ruleGroups = []
       ruleWriteFails = false
+      inheritedFilterGroups = ["MP默认组"]
+      globalSubscribeGroups = nil
+      globalSubscribeGroupsFail = false
       ruleWriteAttempts = 0
       createLoss = nil
       createMessage = "新增订阅成功"
@@ -2529,6 +2596,9 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       return ["value": customRules]
     case ("GET", "system/setting/UserFilterRuleGroups"):
       return ["value": ruleGroups]
+    case ("GET", "system/setting/SubscribeFilterRuleGroups"):
+      guard !globalSubscribeGroupsFail else { throw URLError(.networkConnectionLost) }
+      return ["value": globalSubscribeGroups.map { $0 as Any } ?? NSNull()]
     case ("POST", "rule/custom"):
       ruleWriteAttempts += 1
       guard !ruleWriteFails else { throw URLError(.networkConnectionLost) }
@@ -2671,7 +2741,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
     // MoviePilot 按电视剧默认订阅配置填上请求没给的项，并安排一分钟后的自动搜索（暂停后会跳过）。
     var fields = body
     if fields["quality"] == nil { fields["quality"] = "MP 默认质量" }
-    if fields["filter_groups"] == nil { fields["filter_groups"] = ["MP默认组"] }
+    if fields["filter_groups"] == nil, let inheritedFilterGroups { fields["filter_groups"] = inheritedFilterGroups }
     fields.merge(createOverrides) { _, override in override }
     if convertsIdentity {
       fields["media_source"] = "themoviedb"
