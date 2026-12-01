@@ -56,12 +56,28 @@ final class EpisodeTrialFilterProvisioner {
     let existingRuleIDs = Set(customRules.map(\.id))
     for expected in EpisodeTrialFilterProvisioning.rules where !existingRuleIDs.contains(expected.id) {
       try checkSession()
-      try await api.createCustomFilterRule(
-        id: expected.id, name: expected.name, include: expected.include, seeders: expected.seeders)
+      do {
+        try await api.createCustomFilterRule(
+          id: expected.id, name: expected.name, include: expected.include, seeders: expected.seeders)
+      } catch {
+        // 后台添加上和设置页手动添加可能同时补齐：另一个已经建好同一条规则时不算失败。
+        try checkSession()
+        guard try await api.fetchCustomFilterRules().contains(where: { $0.id == expected.id }) else {
+          throw error
+        }
+      }
     }
 
     try checkSession()
-    try await api.createFilterRuleGroup(group)
+    do {
+      try await api.createFilterRuleGroup(group)
+    } catch {
+      // 同上：组可能刚被另一个补齐请求建好，重读确认后按成功处理。
+      try checkSession()
+      guard try await api.fetchFilterRuleGroups().contains(where: { $0.name == group.name }) else {
+        throw error
+      }
+    }
     return .ready
   }
 
