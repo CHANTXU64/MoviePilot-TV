@@ -150,8 +150,9 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
       "有选季控件时照常进入行头")
   }
 
-  /// 入口重定向条必须在行头之上（比右侧按钮更近才抢得到下移），且焦点在卡片或行头按钮上时让路。
-  /// 只钉住接线，Focus Engine 的实际落点仍需模拟器/真机验收。
+  /// 入口重定向条必须在行头之上（比右侧按钮更近才抢得到下移），一直占位、只切换能否聚焦，
+  /// 且焦点在卡片或行头按钮上时让路。锚点由横排自己持有，随 `.id` 重建清空后再报给行容器。
+  /// 只钉住接线，Focus Engine 的实际落点和重建时序仍需模拟器/真机验收。
   func testEpisodeHeaderFocusEntryRedirectorSitsAboveHeaderInSource() throws {
     let repositoryRoot = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
@@ -164,12 +165,24 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
       source.range(of: ".focusLiftRow(cardImageSize: EpisodeCardLayout.stillSize)", range: start.upperBound..<source.endIndex))
     let shelf = String(source[start.lowerBound..<end.lowerBound])
 
-    let redirector = try XCTUnwrap(shelf.range(of: ".frame(height: 1)"))
+    let redirector = try XCTUnwrap(shelf.range(of: "FocusRedirector("))
     let header = try XCTUnwrap(shelf.range(of: "shelfHeader"))
     XCTAssertLessThan(redirector.lowerBound, header.lowerBound, "重定向条在行头之上")
+    XCTAssertFalse(
+      shelf[..<redirector.lowerBound].contains("if skipsHeaderOnFocusDown"),
+      "重定向条不按条件插入，行不会跟着上下动 1pt")
     XCTAssertTrue(
-      shelf.contains(".focusable(focus == nil && focusedHeaderControl == nil && headerEntryEpisodeID != nil)"),
+      shelf.contains("isEnabled: skipsHeaderOnFocusDown && focus == nil && focusedHeaderControl == nil")
+        && shelf.contains("&& headerEntryEpisodeID != nil"),
       "焦点在卡片或行头按钮上时重定向条禁用，往上移动才回得到上一行")
+
+    let rowStart = try XCTUnwrap(source.range(of: "private struct EpisodeShelfRow<Card: View>: View {"))
+    let rowEnd = try XCTUnwrap(source.range(of: "var body: some View {", range: rowStart.upperBound..<source.endIndex))
+    XCTAssertTrue(
+      source[rowStart.upperBound..<rowEnd.lowerBound].contains("@State private var imageAnchorID"),
+      "锚点跟着横排的身份走，换页、换剧集组重建时清空")
+    XCTAssertTrue(source.contains(".onChange(of: imageAnchorID, initial: true) { _, id in onAnchorChange?(id) }"))
+    XCTAssertFalse(source.contains("$rowAnchorID"), "行容器只读副本，不把锚点写回横排")
   }
 
   func testMoreThanFourSeasonsOrLongGroupSeasonNamesUseMenuInsteadOfChips() {

@@ -209,8 +209,6 @@ struct FilterPickersView: View {
 
   // Focus redirectors
   @FocusState private var focusedPickerIndex: Int?
-  @FocusState private var isTopRedirectorFocused: Bool
-  @FocusState private var isBottomRedirectorFocused: Bool
   @FocusState private var isSaveDefaultFocused: Bool
 
   private var hasFocusableFilters: Bool {
@@ -244,19 +242,17 @@ struct FilterPickersView: View {
     }
   }
 
+  /// 从上下相邻行移进筛选行时，停回这个数据源上次聚焦的筛选器。
+  private func focusCurrentPicker() {
+    focusedPickerIndex = currentFocusIndex
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       // 顶部焦点重定向器 - 捕获来自上方数据源选择器的焦点
-      Color.clear
-        .frame(height: 1)
-        .focusable(hasFocusableFilters && focusedPickerIndex == nil && !isSaveDefaultFocused)
-        .focused($isTopRedirectorFocused)
-        .onChange(of: isTopRedirectorFocused) { _, isFocused in
-          if isFocused {
-            focusedPickerIndex = currentFocusIndex
-            isTopRedirectorFocused = false
-          }
-        }
+      FocusRedirector(
+        isEnabled: hasFocusableFilters && focusedPickerIndex == nil && !isSaveDefaultFocused,
+        redirect: focusCurrentPicker)
 
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 20) {
@@ -304,16 +300,9 @@ struct FilterPickersView: View {
       .scrollClipDisabled()
 
       // 底部焦点重定向器 - 捕获来自下方媒体网格的焦点
-      Color.clear
-        .frame(height: 1)
-        .focusable(hasFocusableFilters && focusedPickerIndex == nil && !isSaveDefaultFocused)
-        .focused($isBottomRedirectorFocused)
-        .onChange(of: isBottomRedirectorFocused) { _, isFocused in
-          if isFocused {
-            focusedPickerIndex = currentFocusIndex
-            isBottomRedirectorFocused = false
-          }
-        }
+      FocusRedirector(
+        isEnabled: hasFocusableFilters && focusedPickerIndex == nil && !isSaveDefaultFocused,
+        redirect: focusCurrentPicker)
     }
     .onChange(of: focusedPickerIndex) { _, newIndex in
       if let newIndex {

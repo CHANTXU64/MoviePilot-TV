@@ -180,7 +180,6 @@ private struct SubscribeSectionView: View {
   let onViewSourceDetail: (Subscribe) -> Void
 
   @FocusState private var focusedItemId: String?
-  @FocusState private var isTopRedirectorFocused: Bool
   @State private var hasRedirectedFocus: Bool = false
   @State private var imageAnchorId: String?
 
@@ -195,17 +194,10 @@ private struct SubscribeSectionView: View {
 
       if isFirstRow {
         // 顶部焦点重定向器：确保在首次加载时来自上方的焦点进入第一个项目，然后禁用自身。
-        Color.clear
-          .frame(height: 1)
-          .focusable(!hasRedirectedFocus)
-          .focused($isTopRedirectorFocused)
-          .onChange(of: isTopRedirectorFocused) { _, isFocused in
-            if isFocused {
-              focusedItemId = SubscribeFocusID.value(for: items.first?.id)
-              hasRedirectedFocus = true
-              isTopRedirectorFocused = false
-            }
-          }
+        FocusRedirector(isEnabled: !hasRedirectedFocus) {
+          focusedItemId = SubscribeFocusID.value(for: items.first?.id)
+          hasRedirectedFocus = true
+        }
       }
 
       ScrollView(.horizontal, showsIndicators: false) {

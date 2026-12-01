@@ -24,8 +24,6 @@ struct SearchView: View {
   @State private var lastFocusedField: Field?
 
   // TV 端特有的焦点重定向器：用于在原生搜索栏和自定义内容之间平滑过渡焦点
-  @FocusState private var isTopRedirectorFocused: Bool
-  @FocusState private var isBottomRedirectorFocused: Bool
 
   private var visibleFilterSearchType: SearchType {
     switch focusedField ?? lastFocusedField {
@@ -53,21 +51,17 @@ struct SearchView: View {
     viewModel.availableSearchTypes
   }
 
+  /// 从搜索栏或结果列表移进页眉时，停在当前选中的搜索类型上。
+  private func focusSearchType() {
+    focusedField = .searchType(viewModel.searchType)
+  }
+
   /// 搜索页眉：包含搜索类型切换组和站点过滤器
   @ViewBuilder
   private var searchHeader: some View {
     VStack(spacing: 0) {
       // 焦点重定向：捕获从系统原生搜索栏向下的焦点
-      Color.clear
-        .frame(height: 1)
-        .focusable(focusedField == nil)
-        .focused($isTopRedirectorFocused)
-        .onChange(of: isTopRedirectorFocused) { _, isFocused in
-          if isFocused {
-            focusedField = .searchType(viewModel.searchType)
-            isTopRedirectorFocused = false
-          }
-        }
+      FocusRedirector(isEnabled: focusedField == nil, redirect: focusSearchType)
 
       HStack(spacing: 30) {
         ZStack(alignment: .trailing) {
@@ -145,16 +139,7 @@ struct SearchView: View {
       .padding(.vertical, 0)
 
       // 焦点重定向：捕获从下方结果列表向上的焦点
-      Color.clear
-        .frame(height: 1)
-        .focusable(focusedField == nil)
-        .focused($isBottomRedirectorFocused)
-        .onChange(of: isBottomRedirectorFocused) { _, isFocused in
-          if isFocused {
-            focusedField = .searchType(viewModel.searchType)
-            isBottomRedirectorFocused = false
-          }
-        }
+      FocusRedirector(isEnabled: focusedField == nil, redirect: focusSearchType)
     }
   }
 

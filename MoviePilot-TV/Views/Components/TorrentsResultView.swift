@@ -299,7 +299,6 @@ struct TorrentResultsGrid<Item: Identifiable, Card: View>: View {
   var alignment: Alignment = .center
   @ViewBuilder var card: (Item) -> Card
   @FocusState private var focusedItem: Item.ID?
-  @FocusState private var bottomFocused: Bool
 
   var body: some View {
     LazyVGrid(columns: [GridItem(.adaptive(minimum: 500, maximum: 600), spacing: 36, alignment: alignment)], spacing: 36) {
@@ -307,9 +306,6 @@ struct TorrentResultsGrid<Item: Identifiable, Card: View>: View {
         card(item).focused($focusedItem, equals: item.id)
       }
     }
-    Color.clear.frame(height: 1).focusable().focused($bottomFocused)
-      .onChange(of: bottomFocused) { _, focused in
-        if focused { focusedItem = items.last?.id; bottomFocused = false }
-      }
+    FocusRedirector { focusedItem = items.last?.id }
   }
 }

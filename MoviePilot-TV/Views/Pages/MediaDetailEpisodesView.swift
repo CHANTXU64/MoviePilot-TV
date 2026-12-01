@@ -214,9 +214,8 @@ private struct EpisodeBrowser: View {
   @FocusState private var focus: EpisodeRowFocus?
   @FocusState private var focusedSeason: Int?
   @FocusState private var focusedHeaderControl: EpisodeHeaderControl?
-  @FocusState private var isHeaderEntryFocused: Bool
-  /// 本行当前看着的那一集，由 `EpisodeShelfRow` 写回（聚焦或「接着看」重锚都会更新）。
-  /// 跳过行头回到本行时停回它，滚动锚点、图片窗口和焦点恢复共用这一个依据。
+  /// 横排当前看着的那一集，由 `EpisodeShelfRow` 报上来的只读副本。横排换页、换剧集组重建时它跟着清空，
+  /// 跳过行头回到本行时停回它，与横排的图片窗口用同一个依据。
   @State private var rowAnchorID: MoviePilotEpisode.ID?
   /// 这一行的实例身份。同一部剧的货架行和展开的剧集页是两个实例，焦点只能交回起播的那一个。
   @State private var focusOwnerID = UUID()
@@ -490,20 +489,14 @@ private struct EpisodeBrowser: View {
       case .shelf(let showsHeader, _):
         VStack(alignment: .leading, spacing: 0) {
           if showsHeader {
-            if skipsHeaderOnFocusDown {
-              // 行头左边只有文字标题，右边只有按钮：从上方下移先落到这里再交给集卡片，
-              // 不停在右侧按钮上（否则再下移会落到按钮正下方的那一集）。
-              // 焦点在卡片或行头按钮上时禁用，往上移动照常回到行头、再回到上一行。
-              Color.clear
-                .frame(height: 1)
-                .focusable(focus == nil && focusedHeaderControl == nil && headerEntryEpisodeID != nil)
-                .focused($isHeaderEntryFocused)
-                .onChange(of: isHeaderEntryFocused) { _, focused in
-                  guard focused, let id = headerEntryEpisodeID else { return }
-                  focus = .episode(id)
-                  isHeaderEntryFocused = false
-                }
-                .accessibilityHidden(true)
+            // 行头左边只有文字标题，右边只有按钮：从上方下移先落到这里再交给集卡片，
+            // 不停在右侧按钮上（否则再下移会落到按钮正下方的那一集）。
+            // 焦点在卡片或行头按钮上时禁用，往上移动照常回到行头、再回到上一行。
+            FocusRedirector(
+              isEnabled: skipsHeaderOnFocusDown && focus == nil && focusedHeaderControl == nil
+                && headerEntryEpisodeID != nil
+            ) {
+              if let id = headerEntryEpisodeID { focus = .episode(id) }
             }
             shelfHeader
               .transition(.opacity.combined(with: .move(edge: .bottom)))
@@ -778,7 +771,7 @@ private struct EpisodeBrowser: View {
       let focusedID: MoviePilotEpisode.ID? = if case .episode(let id) = focus { id } else { nil }
       EpisodeShelfRow(
         episodes: page, focusedEpisodeID: focusedID, scrollTargetID: hintedEpisode?.id,
-        imageAnchorID: $rowAnchorID
+        onAnchorChange: { rowAnchorID = $0 }
       ) { episode, loadsImage in
         episodeCard(episode, stillSize: EpisodeCardLayout.stillSize, loadsImage: loadsImage)
       }
@@ -1266,11 +1259,13 @@ private struct EpisodeShelfRow<Card: View>: View {
   /// 本行没有焦点时要滚到最左边的那一集（看过的剧接着看的那一集）。只滚动，不移动焦点。
   /// 图片按它为中心加载，前面的集先不下载。
   var scrollTargetID: MoviePilotEpisode.ID? = nil
-  /// 本行当前看着的那一集，交回行容器共用：聚焦过的那一集，或焦点离开期间被「接着看」重新滚到的那一集。
-  /// 它就是惰性横排渲染窗口的中心，跳过行头回到本行时停回它不会写一个没渲染的卡。
-  @Binding var imageAnchorID: MoviePilotEpisode.ID?
+  /// 本行当前看着的那一集变了：聚焦过的那一集，或焦点离开期间被「接着看」重新滚到的那一集。
+  /// 它就是惰性横排渲染窗口的中心，行容器据此决定跳过行头后停在哪一集，不会写一个没渲染的卡。
+  var onAnchorChange: ((MoviePilotEpisode.ID?) -> Void)? = nil
   @ViewBuilder let card: (MoviePilotEpisode, Bool) -> Card
   private var memoryOptimization = MemoryOptimizationSettings()
+  /// 跟着本横排的身份走：换页、换剧集组时横排重建、滚回开头，锚点随之清空，不沿用上一次浏览的位置。
+  @State private var imageAnchorID: MoviePilotEpisode.ID?
 
   var body: some View {
     let anchorID = focusedEpisodeID ?? imageAnchorID ?? scrollTargetID
@@ -1295,6 +1290,8 @@ private struct EpisodeShelfRow<Card: View>: View {
     .onChange(of: focusedEpisodeID, initial: true) { _, id in
       if let id { imageAnchorID = id }
     }
+    // 重建时首次上报的是清空后的值，行容器的副本不会留着上一个横排的位置。
+    .onChange(of: imageAnchorID, initial: true) { _, id in onAnchorChange?(id) }
     .onChange(of: scrollTargetID, initial: true) { _, id in
       // 只在要停的那一集变了（观看进度到了、刷新了）时滚一次；用户自己翻过本行、焦点离开后不再拉回去。
       guard let id, focusedEpisodeID == nil else { return }

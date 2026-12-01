@@ -10,22 +10,11 @@ struct ShelfPicker<Item: Identifiable>: View {
   let title: (Item) -> String
 
   @FocusState private var focusedShelfId: Item.ID?
-  @FocusState private var isTopRedirectorFocused: Bool
-  @FocusState private var isBottomRedirectorFocused: Bool
 
   var body: some View {
     VStack(spacing: 0) {
       // 顶部焦点重定向器 - 捕获来自上方 CategoryPicker 的焦点
-      Color.clear
-        .frame(height: 1)
-        .focusable(focusedShelfId == nil)
-        .focused($isTopRedirectorFocused)
-        .onChange(of: isTopRedirectorFocused) { _, isFocused in
-          if isFocused {
-            focusedShelfId = selection?.id ?? items.first?.id
-            isTopRedirectorFocused = false
-          }
-        }
+      FocusRedirector(isEnabled: focusedShelfId == nil, redirect: focusSelectedChip)
 
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 20) {
@@ -44,19 +33,14 @@ struct ShelfPicker<Item: Identifiable>: View {
       .scrollClipDisabled()
 
       // 底部焦点重定向器 - 捕获来自下方 MediaGrid 的焦点
-      Color.clear
-        .frame(height: 1)
-        .focusable(focusedShelfId == nil)
-        .focused($isBottomRedirectorFocused)
-        .onChange(of: isBottomRedirectorFocused) { _, isFocused in
-          if isFocused {
-            focusedShelfId = selection?.id ?? items.first?.id
-            isBottomRedirectorFocused = false
-          }
-        }
+      FocusRedirector(isEnabled: focusedShelfId == nil, redirect: focusSelectedChip)
     }
     // 焦点光晕超出按钮，盖住上方分段选择器。层级只抬这一行，不改按钮和焦点条的位置。
     .zIndex(1)
+  }
+
+  private func focusSelectedChip() {
+    focusedShelfId = selection?.id ?? items.first?.id
   }
 }
 
