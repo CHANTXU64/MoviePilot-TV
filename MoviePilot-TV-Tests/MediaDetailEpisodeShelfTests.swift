@@ -123,7 +123,8 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
     XCTAssertFalse(EpisodeShelfHeader.showsSeasonControls(seasonNumber: nil, seasonCount: 3))
   }
 
-  /// 跳过行头后停在本行刚才聚焦的那一集；它不在当前页时停当前页第一集，不写一个本页没有的焦点值。
+  /// 跳过行头后停在本行当前看着的那一集（聚焦过、或焦点离开期间被接着看重锚到的）；
+  /// 它不在当前页时停当前页第一集，不写一个本页没有的焦点值。
   func testHeaderFocusEntryStopsAtThePreferredEpisodeOrTheFirstOfThePage() {
     let episodes = MoviePilotEpisode.list(
       (1...60).map { TmdbEpisode(id: 500 + $0, episodeNumber: $0) }, season: 1)
@@ -135,6 +136,18 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
       EpisodeShelfHeader.entryTarget(preferredID: episodes[3].id, page: page), episodes[50].id,
       "刚才聚焦的那一集不在当前页时停当前页第一集")
     XCTAssertNil(EpisodeShelfHeader.entryTarget(preferredID: episodes[3].id, page: episodes[0..<0]))
+  }
+
+  /// 行头左边只有文字标题、右边也没有按钮时不插重定向条：这种行本来下移就直接进卡片。
+  func testFocusDownRedirectOnlyWhenTheHeaderHasControlsButNoSeasonPicker() {
+    XCTAssertTrue(EpisodeShelfHeader.redirectsFocusDown(seasonNumber: 1, seasonCount: 1, hasHeaderControls: true))
+    XCTAssertTrue(EpisodeShelfHeader.redirectsFocusDown(seasonNumber: nil, seasonCount: 3, hasHeaderControls: true))
+    XCTAssertFalse(
+      EpisodeShelfHeader.redirectsFocusDown(seasonNumber: 1, seasonCount: 1, hasHeaderControls: false),
+      "行头只有文字标题时不插透明焦点节点")
+    XCTAssertFalse(
+      EpisodeShelfHeader.redirectsFocusDown(seasonNumber: 1, seasonCount: 2, hasHeaderControls: true),
+      "有选季控件时照常进入行头")
   }
 
   /// 入口重定向条必须在行头之上（比右侧按钮更近才抢得到下移），且焦点在卡片或行头按钮上时让路。

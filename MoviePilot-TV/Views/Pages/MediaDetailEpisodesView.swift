@@ -145,7 +145,13 @@ enum EpisodeShelfHeader {
     seasonNumber != nil && seasonCount > 1
   }
 
-  /// 下移跳过行头后停在哪一集：优先停回用户刚才聚焦的那一集（没有就用接着看的那一集），
+  /// 下移要不要跳过行头：左边没有选季控件、右边却确实有可聚焦控件时才跳。
+  /// 行头只有文字标题时本来下移就直接进卡片，不插透明焦点节点。
+  static func redirectsFocusDown(seasonNumber: Int?, seasonCount: Int, hasHeaderControls: Bool) -> Bool {
+    hasHeaderControls && !showsSeasonControls(seasonNumber: seasonNumber, seasonCount: seasonCount)
+  }
+
+  /// 下移跳过行头后停在哪一集：优先停回本行当前看着的那一集（横排渲染窗口的中心），
   /// 它不在当前页时停当前页第一集。
   static func entryTarget(
     preferredID: MoviePilotEpisode.ID?, page: ArraySlice<MoviePilotEpisode>
@@ -209,9 +215,9 @@ private struct EpisodeBrowser: View {
   @FocusState private var focusedSeason: Int?
   @FocusState private var focusedHeaderControl: EpisodeHeaderControl?
   @FocusState private var isHeaderEntryFocused: Bool
-  /// 本行最近聚焦过的那一集。跳过行头回到本行时优先停回它：用户翻到哪儿就回哪儿，
-  /// 而且它刚被聚焦过，惰性横排里一定还在，不会写一个没渲染出来的卡片。
-  @State private var lastFocusedEpisodeID: MoviePilotEpisode.ID?
+  /// 本行当前看着的那一集，由 `EpisodeShelfRow` 写回（聚焦或「接着看」重锚都会更新）。
+  /// 跳过行头回到本行时停回它，滚动锚点、图片窗口和焦点恢复共用这一个依据。
+  @State private var rowAnchorID: MoviePilotEpisode.ID?
   /// 这一行的实例身份。同一部剧的货架行和展开的剧集页是两个实例，焦点只能交回起播的那一个。
   @State private var focusOwnerID = UUID()
   /// 播放结束后等着补写焦点的那一集（见 `playbackFocusReturn`）。
@@ -415,15 +421,33 @@ private struct EpisodeBrowser: View {
     return visibleEpisodes(episodes).first?.id
   }
 
-  /// 行头左边只有文字标题时，从上方下移跳过行头，直接落到集卡片。
+  /// 行头左边只有文字标题、右边却有按钮时，从上方下移跳过行头，直接落到集卡片。
   private var skipsHeaderOnFocusDown: Bool {
-    !EpisodeShelfHeader.showsSeasonControls(seasonNumber: seasonNumber, seasonCount: seasonOptions.count)
+    EpisodeShelfHeader.redirectsFocusDown(
+      seasonNumber: seasonNumber, seasonCount: seasonOptions.count,
+      hasHeaderControls: hasFocusableHeaderControls)
+  }
+
+  /// 行头右边是否真有可聚焦控件；条件与行头渲染共用，门禁和画面不会不一致。
+  private var hasFocusableHeaderControls: Bool {
+    showsEpisodePagePicker || showsSupplementalSeasonRetry || showsAvailabilityRetry
+      || groupMenu?.isVisible == true || showsExpandButton
+  }
+
+  private var showsEpisodePagePicker: Bool {
+    guard seasonNumber != nil, case .episodes(let episodes) = rowContent else { return false }
+    return episodes.count > layout.episodePageSize
+  }
+
+  private var showsAvailabilityRetry: Bool {
+    guard let seasonNumber, let state = currentAvailability(season: seasonNumber) else { return false }
+    return state.results?.values.contains(where: { if case .failed = $0 { true } else { false } }) == true
   }
 
   private var headerEntryEpisodeID: MoviePilotEpisode.ID? {
     guard case .episodes(let episodes) = rowContent else { return nil }
     return EpisodeShelfHeader.entryTarget(
-      preferredID: lastFocusedEpisodeID ?? hintedEpisode?.id, page: visibleEpisodes(episodes))
+      preferredID: rowAnchorID ?? hintedEpisode?.id, page: visibleEpisodes(episodes))
   }
 
   private func episodePage(count: Int, season: Int) -> Range<Int> {
@@ -490,9 +514,6 @@ private struct EpisodeBrowser: View {
         }
         .focusLiftRow(cardImageSize: EpisodeCardLayout.stillSize)
       }
-    }
-    .onChange(of: focus) { _, value in
-      if case .episode(let id) = value { lastFocusedEpisodeID = id }
     }
     .task(id: allowsRequests && needsSeasonLookup
       ? SeasonRequest(groupID: groupID, retry: group.seasonRetry, session: session) : nil) {
@@ -638,9 +659,7 @@ private struct EpisodeBrowser: View {
   /// 具体原因在单集面板里。
   @ViewBuilder
   private var availabilityRetry: some View {
-    if let seasonNumber, let state = currentAvailability(season: seasonNumber),
-      state.results?.values.contains(where: { if case .failed = $0 { true } else { false } }) == true
-    {
+    if showsAvailabilityRetry, let seasonNumber {
       Button("重试播放状态", systemImage: AppSymbol.warning) {
         retryAvailability(season: seasonNumber)
       }
@@ -708,9 +727,7 @@ private struct EpisodeBrowser: View {
 
   @ViewBuilder
   private var episodePagePicker: some View {
-    if let seasonNumber, case .episodes(let episodes) = rowContent,
-      episodes.count > layout.episodePageSize
-    {
+    if showsEpisodePagePicker, let seasonNumber, case .episodes(let episodes) = rowContent {
       let page = episodePage(count: episodes.count, season: seasonNumber)
       ShelfMenuPicker(
         title: "集数范围",
@@ -760,7 +777,8 @@ private struct EpisodeBrowser: View {
       let page = visibleEpisodes(episodes)
       let focusedID: MoviePilotEpisode.ID? = if case .episode(let id) = focus { id } else { nil }
       EpisodeShelfRow(
-        episodes: page, focusedEpisodeID: focusedID, scrollTargetID: hintedEpisode?.id
+        episodes: page, focusedEpisodeID: focusedID, scrollTargetID: hintedEpisode?.id,
+        imageAnchorID: $rowAnchorID
       ) { episode, loadsImage in
         episodeCard(episode, stillSize: EpisodeCardLayout.stillSize, loadsImage: loadsImage)
       }
@@ -1248,9 +1266,11 @@ private struct EpisodeShelfRow<Card: View>: View {
   /// 本行没有焦点时要滚到最左边的那一集（看过的剧接着看的那一集）。只滚动，不移动焦点。
   /// 图片按它为中心加载，前面的集先不下载。
   var scrollTargetID: MoviePilotEpisode.ID? = nil
+  /// 本行当前看着的那一集，交回行容器共用：聚焦过的那一集，或焦点离开期间被「接着看」重新滚到的那一集。
+  /// 它就是惰性横排渲染窗口的中心，跳过行头回到本行时停回它不会写一个没渲染的卡。
+  @Binding var imageAnchorID: MoviePilotEpisode.ID?
   @ViewBuilder let card: (MoviePilotEpisode, Bool) -> Card
   private var memoryOptimization = MemoryOptimizationSettings()
-  @State private var imageAnchorID: MoviePilotEpisode.ID?
 
   var body: some View {
     let anchorID = focusedEpisodeID ?? imageAnchorID ?? scrollTargetID
