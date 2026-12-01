@@ -358,6 +358,8 @@ nonisolated enum DoubanDiscussionRowState: Hashable, Sendable {
 nonisolated struct DoubanDiscussionResolution: Equatable, Sendable {
   /// 豆瓣条目的来路，只用于日志和测试。
   nonisolated enum Origin: String, Equatable, Sendable {
+    /// 这次导航目标本身带着来源条目（豆瓣 / Bangumi / AniList 卡片打开 TMDB 详情页）。
+    case route
     /// 详情自带（豆瓣来源条目、插件条目或后端补充）。
     case detail
     /// TV 端按 IMDb 编号直查豆瓣。

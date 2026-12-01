@@ -61,6 +61,8 @@ class MediaDetailViewModel: ObservableObject {
   let doubanReviewsPaginator: Paginator<DoubanDiscussionEntry>
   /// 豆瓣推荐（「类似」行上面那一行）；条目与短评共用同一次解析。
   let doubanRecommendPaginator: Paginator<MediaInfo>
+  /// 从豆瓣 / Bangumi / AniList 卡片打开 TMDB 详情页时，指向来源条目的推荐行。
+  let sourceRecommendPaginator: Paginator<MediaInfo>
   /// 「短评 / 影评」区块当前展示的分类。
   @Published private(set) var doubanDiscussionKind: DoubanDiscussionEntry.Kind = .comment
 
@@ -147,6 +149,11 @@ class MediaDetailViewModel: ObservableObject {
   /// 豆瓣推荐是否已经发起过（重置时清掉，重新解析后再发）。
   @Published private(set) var hasDoubanRecommendationsSource = false
   private var hasRequestedDoubanRecommendations = false
+  /// 来源推荐（Bangumi / AniList）是否已经发起过：完整详情应用后加载一次，不随季切换。
+  @Published private(set) var hasSourceRecommendationsSource = false
+  private var hasRequestedSourceRecommendations = false
+  /// 这次详情页来自哪个豆瓣 / Bangumi / AniList 条目；完整详情换了条目时作废。
+  @Published private(set) var tmdbRouteOrigin: TMDBRouteOrigin?
   private let doubanLookups: any DoubanDiscussionLookups
   /// 用户在剧集行亲手选过的季；没选过时按导航季（映射/识别给出的季号）解析。
   private var seasonOverride: Int?
@@ -163,6 +170,26 @@ class MediaDetailViewModel: ObservableObject {
     init() {}
   }
 
+  /// 豆瓣推荐第一次加载时固定下来的条目。切换季后推荐继续属于原条目，翻页也按它请求。
+  private final class PinnedDoubanSourceBox {
+    // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
+    nonisolated deinit {}
+
+    var value: DoubanDiscussionResolution?
+    init() {}
+  }
+
+  /// 来源推荐分页器读取的导航来源；来源作废后清空，闭包按「取消」处理。
+  private final class RouteOriginBox {
+    // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
+    nonisolated deinit {}
+
+    var value: TMDBRouteOrigin?
+    init() {}
+  }
+
+  private let pinnedDoubanSourceBox: PinnedDoubanSourceBox
+  private let routeOriginBox: RouteOriginBox
   init(
     detail: MediaInfo,
     apiService: APIService = .shared,
@@ -176,6 +203,10 @@ class MediaDetailViewModel: ObservableObject {
     self.detailBox = box
     let sourceBox = DoubanSourceBox()
     self.doubanSourceBox = sourceBox
+    let pinnedSourceBox = PinnedDoubanSourceBox()
+    self.pinnedDoubanSourceBox = pinnedSourceBox
+    let routeOriginBox = RouteOriginBox()
+    self.routeOriginBox = routeOriginBox
 
     // 预加载命中时容器首帧即揭示内容，这里同步安装背景避免首帧灰底；
     // 网络加载路径随后由 applyFullDetail 以动画升级为完整详情背景。
@@ -256,7 +287,9 @@ class MediaDetailViewModel: ObservableObject {
     self.doubanReviewsPaginator = Self.makeDoubanDiscussionPaginator(
       kind: .review, sourceBox: sourceBox, apiService: apiService)
     self.doubanRecommendPaginator = Self.makeDoubanRecommendPaginator(
-      sourceBox: sourceBox, apiService: apiService)
+      sourceBox: sourceBox, pinnedSourceBox: pinnedSourceBox, apiService: apiService)
+    self.sourceRecommendPaginator = Self.makeSourceRecommendPaginator(
+      routeOriginBox: routeOriginBox, apiService: apiService)
 
     // --- Forward Paginator Updates ---
     self.recommendPaginator.objectWillChange
@@ -283,6 +316,10 @@ class MediaDetailViewModel: ObservableObject {
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
 
+    self.sourceRecommendPaginator.objectWillChange
+      .sink { [weak self] _ in self?.objectWillChange.send() }
+      .store(in: &cancellables)
+
     self.siteFilter.objectWillChange
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
@@ -292,8 +329,7 @@ class MediaDetailViewModel: ObservableObject {
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in
         Task { @MainActor in
-          // 只刷新显示状态：网络加载走页面的激活/准入入口，后台详情页不能被通知拉起来请求。
-          self?.objectWillChange.send()
+          self?.doubanPreferencesDidChange()
         }
       }
       .store(in: &cancellables)
@@ -356,10 +392,12 @@ class MediaDetailViewModel: ObservableObject {
       cursorFetcher: { @MainActor [apiService, sourceBox] cursor in
         // 入口条件中途失效（后端版本掉回门槛下）时按「取消」处理：不能返回空数组，否则会被当成
         // 确认为空的终页；解析没完成或随详情重置时同样按取消处理。
-        guard SystemViewModel.shouldShowDoubanCommentsInDetail,
+        // 结果来自来源条目时不受短评开关影响；只有反向识别（IMDb / 名称识别）才看开关。
+        guard
           DoubanDiscussionAvailability.supports(
             backendVersion: apiService.settings?.BACKEND_VERSION),
-          let source = sourceBox.value
+          let source = sourceBox.value,
+          source.origin == .route || SystemViewModel.shouldShowDoubanCommentsInDetail
         else { throw CancellationError() }
         let pageSize = DoubanDiscussionAvailability.pageSize
         let start = cursor.offset
@@ -388,24 +426,24 @@ class MediaDetailViewModel: ObservableObject {
     )
   }
 
-  /// 豆瓣推荐的货架：按解析出的豆瓣条目取推荐，接口是页码分页（`douban/recommend/{id}/{type}?page=`）。
-  /// 条目没解析出来或解析结果被重置时返回空批次，不会用别条媒体的推荐冒充。
+  /// 豆瓣推荐的货架：按固定下来的豆瓣条目取推荐，接口是页码分页
+  /// （`douban/recommend/{id}/{type}?page=`）。条目来自来源时不受推荐开关影响；
+  /// 来自反向识别时看推荐开关。切季不换条目，翻页继续请求第一次固定下来的那个条目。
   private static func makeDoubanRecommendPaginator(
     sourceBox: DoubanSourceBox,
+    pinnedSourceBox: PinnedDoubanSourceBox,
     apiService: APIService
   ) -> Paginator<MediaInfo> {
     var seenKeys = Set<String>()
-    // 同一次分页固定用第一页发起时的豆瓣条目：切季成功后再翻页，不能把新季的推荐接在旧列表后面。
-    var pinnedSource: DoubanDiscussionResolution?
     return Paginator<MediaInfo>(
       threshold: 10,
-      fetcher: { @MainActor [apiService, sourceBox] page in
+      fetcher: { @MainActor [apiService, sourceBox, pinnedSourceBox] page in
         // 设置关掉按「取消」处理：返回空数组会被分页器当成成功到达终页。
-        guard SystemViewModel.shouldShowDoubanRecommendationsInDetail else {
-          throw CancellationError()
-        }
-        if pinnedSource == nil { pinnedSource = sourceBox.value }
-        guard let source = pinnedSource else { return [] }
+        // 固定条目来自来源时不看开关；来自反向识别时才看推荐开关。
+        if pinnedSourceBox.value == nil { pinnedSourceBox.value = sourceBox.value }
+        guard let source = pinnedSourceBox.value,
+          source.origin == .route || SystemViewModel.shouldShowDoubanRecommendationsInDetail
+        else { throw CancellationError() }
         return try await apiService.fetchDoubanRecommendations(
           doubanID: source.doubanID, typeName: source.mediaType, page: page)
       },
@@ -421,7 +459,38 @@ class MediaDetailViewModel: ObservableObject {
       },
       onReset: { @MainActor in
         seenKeys.removeAll()
-        pinnedSource = nil
+        pinnedSourceBox.value = nil
+      }
+    )
+  }
+
+  /// 来源推荐（Bangumi / AniList）：按导航来源条目取推荐，不参与预载、不随季切换。
+  private static func makeSourceRecommendPaginator(
+    routeOriginBox: RouteOriginBox,
+    apiService: APIService
+  ) -> Paginator<MediaInfo> {
+    var seenKeys = Set<String>()
+    return Paginator<MediaInfo>(
+      threshold: 10,
+      fetcher: { @MainActor [apiService, routeOriginBox] page in
+        guard let origin = routeOriginBox.value,
+          origin.source == "bangumi" || origin.source == "anilist"
+        else { throw CancellationError() }
+        return try await apiService.fetchSourceRecommendations(
+          source: origin.source, mediaID: origin.mediaID, page: page)
+      },
+      processor: { @MainActor items, newItems in
+        let unique = MediaInfo.deduplicate(newItems, existingKeys: &seenKeys)
+        guard !unique.isEmpty else { return false }
+        items.append(contentsOf: unique)
+        return true
+      },
+      imageWarmer: apiService.imageWarmer,
+      imageWarmURLsProvider: { @MainActor item in
+        [item.imageURLs.poster].compactMap { $0 }
+      },
+      onReset: { @MainActor in
+        seenKeys.removeAll()
       }
     )
   }
@@ -512,10 +581,11 @@ class MediaDetailViewModel: ObservableObject {
     guard hasAppliedFullDetail, canResolveDoubanSources else { return }
     // 电视剧还不知道看的是哪一季时先不解析：豆瓣按季分条目，没有季号的外部查询分不出第一季和第二季。
     // 剧集行挂载后会把实际季报上来（`doubanSeasonDidChange`），由它触发解析；
-    // 详情自带豆瓣条目的页面不受影响，条目本来就是固定的。
+    // 详情自带豆瓣条目且不是从豆瓣卡片进来时，条目本来就是固定的。
+    let detailDoubanID = doubanDetailSourceID
     if DoubanDiscussionAvailability.normalizedMediaType(detail.type) == "电视剧",
       pageSeason() == nil,
-      DoubanDiscussionAvailability.normalizedDoubanID(detail.douban_id) == nil
+      detailDoubanID == nil
     {
       return
     }
@@ -525,7 +595,7 @@ class MediaDetailViewModel: ObservableObject {
       // 按条目的季比会每次都重新识别一遍。
       let seasonChanged =
         isTMDBDetailPage
-        && DoubanDiscussionAvailability.normalizedDoubanID(detail.douban_id) == nil
+        && detailDoubanID == nil
         && lastResolutionSeason != pageSeason()
       if seasonChanged {
         startDoubanDiscussionResolution()
@@ -538,12 +608,38 @@ class MediaDetailViewModel: ObservableObject {
     startDoubanDiscussionResolution()
   }
 
-  /// 是否还值得解析豆瓣条目：评论与推荐至少打开一个，后端版本、媒体类型满足，
-  /// 且这一页本来就该有豆瓣内容（TMDB 详情页，或详情自带豆瓣条目的页面）。
+  /// 详情自带的豆瓣 ID；从豆瓣卡片进来的页面以来源条目为准，这里按「没有」处理。
+  private var doubanDetailSourceID: String? {
+    guard !hasDoubanRouteSource else { return nil }
+    return DoubanDiscussionAvailability.normalizedDoubanID(detail.douban_id)
+  }
+
+  /// 这一页有可用的豆瓣来源：来源信息有效，且来源站点是豆瓣。
+  private var hasDoubanRouteSource: Bool {
+    tmdbRouteOrigin?.source == "douban"
+  }
+
+  /// 这一页允许反向识别（IMDb 直查 / 名称识别）：
+  /// 有豆瓣来源的页面看短评开关；普通 TMDB 页两个开关有一个开着就行。
+  private var allowsDoubanReverseRecognition: Bool {
+    if hasDoubanRouteSource {
+      return SystemViewModel.shouldShowDoubanCommentsInDetail
+    }
+    return SystemViewModel.shouldShowDoubanCommentsInDetail
+      || SystemViewModel.shouldShowDoubanRecommendationsInDetail
+  }
+
+  /// 当前解析结果是否来自来源条目（直接显示，不看豆瓣开关）。
+  private var isCurrentDoubanFromRoute: Bool {
+    (doubanSourceBox.value ?? lastResolvedDoubanSource)?.origin == .route
+  }
+
+  /// 是否还值得解析豆瓣条目：评论与推荐至少打开一个，或这一页本身带着豆瓣来源；
+  /// 后端版本、媒体类型满足，且这一页本来就该有豆瓣内容（TMDB 详情页，或详情自带豆瓣条目的页面）。
   private var canResolveDoubanSources: Bool {
     canLoadDoubanDiscussion
       && supportsDoubanContent
-      && (SystemViewModel.shouldShowDoubanCommentsInDetail
+      && (hasDoubanRouteSource || SystemViewModel.shouldShowDoubanCommentsInDetail
         || SystemViewModel.shouldShowDoubanRecommendationsInDetail)
   }
 
@@ -552,16 +648,82 @@ class MediaDetailViewModel: ObservableObject {
     isTMDBDetailPage || DoubanDiscussionAvailability.normalizedDoubanID(detail.douban_id) != nil
   }
 
-  /// 评论区块是否显示：条目已解析（或解析失败、可以重试），且设置里打开了豆瓣短评/影评。
+  /// 评论区块是否显示：条目已解析（或解析失败、可以重试）。结果来自来源时不受开关影响；
+  /// 来自反向识别时看短评/影评开关。
   var hasDoubanComments: Bool {
-    (hasDoubanDiscussionSource || (doubanResolutionFailed && doubanCommentsPaginator.items.isEmpty))
-      && SystemViewModel.shouldShowDoubanCommentsInDetail
+    guard hasDoubanDiscussionSource || (doubanResolutionFailed && doubanCommentsPaginator.items.isEmpty)
+    else { return false }
+    return isCurrentDoubanFromRoute || SystemViewModel.shouldShowDoubanCommentsInDetail
   }
 
-  /// 豆瓣推荐行是否显示：设置打开、条目已解析、已经发起过请求（没内容时行本身也是空的）。
+  /// 豆瓣推荐行是否显示：固定条目来自来源时不看开关，来自反向识别时看推荐开关。
   var hasDoubanRecommendations: Bool {
-    hasDoubanRecommendationsSource && SystemViewModel.shouldShowDoubanRecommendationsInDetail
-      && isTMDBDetailPage
+    guard hasDoubanRecommendationsSource, isTMDBDetailPage,
+      let pinned = pinnedDoubanSourceBox.value
+    else { return false }
+    return pinned.origin == .route || SystemViewModel.shouldShowDoubanRecommendationsInDetail
+  }
+
+  /// 来源推荐行（Bangumi / AniList）：只随导航来源出现，不按季切换、不受豆瓣开关控制。
+  var sourceRecommendationsShelfTitle: String? {
+    switch tmdbRouteOrigin?.source {
+    case "bangumi": return "Bangumi推荐"
+    case "anilist": return "AniList推荐"
+    default: return nil
+    }
+  }
+
+  var hasSourceRecommendations: Bool {
+    sourceRecommendationsShelfTitle != nil && hasSourceRecommendationsSource && isTMDBDetailPage
+  }
+
+  /// Hero 上打开来源条目的按钮文字；只有 Bangumi / AniList 有，豆瓣走现有的「豆瓣」按钮。
+  var sourceJumpButtonTitle: String? {
+    switch tmdbRouteOrigin?.source {
+    case "bangumi": return "Bangumi"
+    case "anilist": return "AniList"
+    default: return nil
+    }
+  }
+
+  /// Hero 来源按钮的目标：始终指向来源条目本身，不随当前季切换。
+  var sourceJumpTarget: MediaInfo? {
+    guard let origin = tmdbRouteOrigin,
+      let numericID = Int(origin.mediaID), numericID > 0
+    else { return nil }
+    let type = origin.displaySourceType
+    switch origin.source {
+    case "bangumi":
+      return MediaInfo(
+        bangumi_id: numericID,
+        source: "bangumi",
+        media_id: origin.mediaID,
+        title: detail.title,
+        original_title: detail.original_title,
+        type: type,
+        year: detail.year,
+        poster_path: nil,
+        backdrop_path: nil,
+        overview: detail.overview,
+        vote_average: detail.vote_average
+      )
+    case "anilist":
+      return MediaInfo(
+        anilist_id: numericID,
+        source: "anilist",
+        media_id: origin.mediaID,
+        title: detail.title,
+        original_title: detail.original_title,
+        type: type,
+        year: detail.year,
+        poster_path: nil,
+        backdrop_path: nil,
+        overview: detail.overview,
+        vote_average: detail.vote_average
+      )
+    default:
+      return nil
+    }
   }
 
   /// 是否是 TMDB 详情页（从「TMDB详情页」入口进来的页面）。
@@ -591,10 +753,18 @@ class MediaDetailViewModel: ObservableObject {
     guard isTMDBDetailPage,
       DoubanDiscussionAvailability.canLoad(
         mediaType: detail.type, backendVersion: apiService.settings?.BACKEND_VERSION),
-      SystemViewModel.shouldShowDoubanCommentsInDetail
+      hasDoubanRouteSource
+        || SystemViewModel.shouldShowDoubanCommentsInDetail
         || SystemViewModel.shouldShowDoubanRecommendationsInDetail
     else { return .hidden }
-    if doubanJumpTarget != nil { return .ready }
+    if let source = doubanSourceBox.value ?? lastResolvedDoubanSource {
+      // 结果来自来源时不受开关影响；反向识别出来的结果仍要对应开关开着才显示。
+      let isDisplayable =
+        source.origin == .route
+        || SystemViewModel.shouldShowDoubanCommentsInDetail
+        || SystemViewModel.shouldShowDoubanRecommendationsInDetail
+      return isDisplayable ? .ready : .hidden
+    }
     // 只有真的在解析才转圈；没在解析又没有条目（还没开始、确认没有、失败）一律灰着。
     return isResolvingDoubanSource ? .pending : .unavailable
   }
@@ -605,7 +775,10 @@ class MediaDetailViewModel: ObservableObject {
   /// 主身份显式写成豆瓣条目，详情、订阅、搜索都按豆瓣走。
   var doubanJumpTarget: MediaInfo? {
     guard isTMDBDetailPage,
-      let source = doubanSourceBox.value ?? lastResolvedDoubanSource
+      let source = doubanSourceBox.value ?? lastResolvedDoubanSource,
+      source.origin == .route
+        || SystemViewModel.shouldShowDoubanCommentsInDetail
+        || SystemViewModel.shouldShowDoubanRecommendationsInDetail
     else { return nil }
     return MediaInfo(
       douban_id: source.doubanID,
@@ -659,29 +832,40 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   private func startDoubanDiscussionIfNeeded(_ kind: DoubanDiscussionEntry.Kind) {
-    guard SystemViewModel.shouldShowDoubanCommentsInDetail,
-      !requestedDoubanKinds.contains(kind), doubanSourceBox.value != nil
+    guard let source = doubanSourceBox.value,
+      source.origin == .route || SystemViewModel.shouldShowDoubanCommentsInDetail,
+      !requestedDoubanKinds.contains(kind)
     else { return }
     requestedDoubanKinds.insert(kind)
     runDoubanDiscussionFirstPage(kind)
   }
 
-  /// 评论开关打开时才拉短评第一页（推荐单独走 `startDoubanRecommendIfNeeded`）。
+  /// 评论开关打开、或当前条目来自来源时才拉短评第一页（推荐单独走 `startDoubanRecommendIfNeeded`）。
   private func startDoubanCommentIfEnabled() {
-    guard SystemViewModel.shouldShowDoubanCommentsInDetail else { return }
+    guard let source = doubanSourceBox.value,
+      source.origin == .route || SystemViewModel.shouldShowDoubanCommentsInDetail
+    else { return }
     startDoubanDiscussionIfNeeded(.comment)
   }
 
-  /// 豆瓣推荐：设置打开、条目已解析、详情页有 TMDB 编号时拉第一页；同一份详情只发起一次，重置后再来。
+  /// 豆瓣推荐：固定条目来自来源时直接加载；来自反向识别时看推荐开关。
+  /// 同一份详情只发起一次，重置后再来。
   private func startDoubanRecommendIfNeeded() {
-    guard SystemViewModel.shouldShowDoubanRecommendationsInDetail,
-      doubanSourceBox.value != nil,
-      isTMDBDetailPage,
+    guard isTMDBDetailPage,
+      let source = doubanSourceBox.value,
       !hasRequestedDoubanRecommendations
     else { return }
+    let isRouteSource = source.origin == .route
+    guard isRouteSource || SystemViewModel.shouldShowDoubanRecommendationsInDetail else {
+      return
+    }
     hasRequestedDoubanRecommendations = true
     hasDoubanRecommendationsSource = true
     let load = doubanRecommendPaginator.startRefresh()
+    // startRefresh 会重置分页器（含固定条目）；固定条目在重置之后写入，翻页始终属于这一条。
+    if pinnedDoubanSourceBox.value == nil {
+      pinnedDoubanSourceBox.value = source
+    }
     // 记下发这次请求时的分页代际：期间又换了一轮（切季、重试）时，旧回调的结论不适用。
     let token = doubanRecommendPaginator.listIdentity
     Task { @MainActor [weak self] in
@@ -694,6 +878,7 @@ class MediaDetailViewModel: ObservableObject {
       guard paginator.items.isEmpty, paginator.hasError || paginator.hasMore else { return }
       self.hasRequestedDoubanRecommendations = false
       self.hasDoubanRecommendationsSource = false
+      self.pinnedDoubanSourceBox.value = nil
     }
   }
 
@@ -703,6 +888,68 @@ class MediaDetailViewModel: ObservableObject {
     doubanResolutionTask = nil
     doubanResolutionGeneration &+= 1
     isResolvingDoubanSource = false
+  }
+
+  /// 设置页改了豆瓣开关：不能开始反向识别的页面上，在途的反向识别结果作废；
+  /// 已经显示的来源内容保留，不清空。
+  private func doubanPreferencesDidChange() {
+    objectWillChange.send()
+    guard doubanResolutionTask != nil, !allowsDoubanReverseRecognition else { return }
+    cancelDoubanResolution()
+  }
+
+  /// 从来源条目直接得到的豆瓣解析结果；来源不能用于这一季时返回 nil。
+  private func routeDoubanResolution(season: Int?) -> DoubanDiscussionResolution? {
+    guard let origin = tmdbRouteOrigin, origin.source == "douban",
+      origin.canUseSourceSeason(season),
+      let mediaType = origin.doubanMediaType
+    else { return nil }
+    return DoubanDiscussionResolution(
+      doubanID: origin.mediaID,
+      mediaType: mediaType,
+      season: origin.tmdbSeason,
+      origin: .route
+    )
+  }
+
+  /// 切回来源能直接用的季：原地换回来源条目，不发任何识别请求。
+  private func applyRouteDoubanResolution(
+    _ resolution: DoubanDiscussionResolution, season: Int?
+  ) {
+    lastResolutionSeason = season
+    doubanResolutionFailed = false
+    doubanSourceBox.value = resolution
+    lastResolvedDoubanSource = resolution
+    hasDoubanDiscussionSource = true
+    // 上一季的短评和影评都不再属于当前条目：一起清空，重新拉来源季的第一页。
+    requestedDoubanKinds.removeAll()
+    doubanCommentsPaginator.clear()
+    doubanReviewsPaginator.clear()
+    startDoubanDiscussionIfNeeded(doubanDiscussionKind)
+    // 豆瓣推荐固定第一次加载的条目，不因切回来源季重新请求。
+    startDoubanRecommendIfNeeded()
+  }
+
+  /// 完整详情应用后加载 Bangumi / AniList 推荐：只加载一次，不随季切换，也不参与预载。
+  func loadSourceRecommendationsIfNeeded() {
+    guard hasAppliedFullDetail, let origin = tmdbRouteOrigin,
+      origin.source == "bangumi" || origin.source == "anilist",
+      !hasRequestedSourceRecommendations
+    else { return }
+    hasRequestedSourceRecommendations = true
+    hasSourceRecommendationsSource = true
+    let load = sourceRecommendPaginator.startRefresh()
+    let token = sourceRecommendPaginator.listIdentity
+    Task { @MainActor [weak self] in
+      await load.value
+      guard let self, !Task.isCancelled else { return }
+      let paginator = self.sourceRecommendPaginator
+      guard paginator.listIdentity == token else { return }
+      // 失败或取消时放开标记，下次页面激活还能再试；确认没有内容时保持空行。
+      guard paginator.items.isEmpty, paginator.hasError || paginator.hasMore else { return }
+      self.hasRequestedSourceRecommendations = false
+      self.hasSourceRecommendationsSource = false
+    }
   }
 
   /// 解析豆瓣条目：详情自带 → IMDb 直查 → 后端名称识别。成功后才拉评论第一页。
@@ -779,6 +1026,7 @@ class MediaDetailViewModel: ObservableObject {
     hasDoubanDiscussionSource = false
     hasDoubanRecommendationsSource = false
     hasRequestedDoubanRecommendations = false
+    pinnedDoubanSourceBox.value = nil
     doubanRecommendPaginator.cancel()
     requestedDoubanKinds.removeAll()
     // 短评和影评一起失效：否则当前分类是影评时，视图会继续渲染上一季的旧影评，也看不到失败卡。
@@ -800,17 +1048,25 @@ class MediaDetailViewModel: ObservableObject {
   /// - 剧集行刚加载时会把进入时的季报一遍；与正在解析的季相同就跳过，避免页面刚打开就白重置一次。
   func doubanSeasonDidChange(_ season: Int?, allowsRequests: Bool = true) {
     guard hasAppliedFullDetail, isTMDBDetailPage else { return }
-    guard DoubanDiscussionAvailability.normalizedDoubanID(detail.douban_id) == nil else { return }
+    // 普通 TMDB 页详情自带豆瓣 ID 时，那个条目本来与季无关；从豆瓣卡片进来的页面以来源条目为准。
+    guard doubanDetailSourceID == nil else { return }
     // 季还没算出来（切剧集组、季列表加载中）不算换季：等真实的季报上来再处理，
     // 否则会先按「无季」解析一次、再按真实季解析一次。
     guard let season else { return }
-    if lastResolutionSeason == season { return }
     // 先记下剧集行报的季：后端版本号或设置可能还没到，记下来后它们一到就能按这一季解析。
     hasSeasonOverride = true
     seasonOverride = season
-    // 门禁不满足（开关关着、会话未就绪）时也要取消在途解析，否则旧季的结果仍会落到新季页面。
+    if lastResolutionSeason == season { return }
+    // 门禁不满足（会话未就绪）时也要取消在途解析，否则旧季的结果仍会落到新季页面。
     cancelDoubanResolution()
     guard allowsRequests, canResolveDoubanSources else { return }
+    // 新季能直接使用来源条目：不发 IMDb 直查和名称识别，评论按现有逻辑清空后重拉。
+    if let resolution = routeDoubanResolution(season: season) {
+      applyRouteDoubanResolution(resolution, season: season)
+      return
+    }
+    // 来源页切到别的季、但不允许反向识别：保留现有内容，只让在途结果失效。
+    guard allowsDoubanReverseRecognition else { return }
     // 行和已经加载的内容都留在视图里：新季查不到时沿用上一季的评论（豆瓣推荐也不随季刷新，
     // 不同季的推荐差别不大）。只有解析成功才原地换成新内容。
     doubanResolutionFailed = false
@@ -835,12 +1091,20 @@ class MediaDetailViewModel: ObservableObject {
     snapshot: APIServiceSessionSnapshot
   ) async -> DoubanResolutionOutcome {
     // 会话快照由发起解析的外层任务冻结后传进来：整条解析链（IMDb 直查 + 后端识别）用同一个快照。
+    // 1. 来源条目：这一季能直接用来源 ID 时不再发任何识别请求。
+    if let routeResolution = routeDoubanResolution(season: season) {
+      return .resolved(routeResolution)
+    }
     guard let mediaType = DoubanDiscussionAvailability.normalizedMediaType(detail.type) else {
       return .notFound
     }
     var sawFailure = false
-    // 1. 详情自带：豆瓣来源条目、插件条目或后端补充的豆瓣 ID。条目自带季号，评论与季无关。
-    if let doubanID = DoubanDiscussionAvailability.normalizedDoubanID(detail.douban_id) {
+    // 2. 详情自带：豆瓣来源条目、插件条目或后端补充的豆瓣 ID。条目自带季号，评论与季无关。
+    // 从豆瓣卡片进来的页面以来源条目为准：来源不能用于这一季时也跳过详情自带的 ID，
+    // 避免把整剧或别季的豆瓣条目当成这一季。
+    if !hasDoubanRouteSource,
+      let doubanID = DoubanDiscussionAvailability.normalizedDoubanID(detail.douban_id)
+    {
       return .resolved(
         DoubanDiscussionResolution(
           doubanID: doubanID, mediaType: mediaType, season: detail.season, origin: .detail))
@@ -848,7 +1112,7 @@ class MediaDetailViewModel: ObservableObject {
     // 特别篇（第 0 季）：豆瓣按季分条目，搜索和识别都拿不到「这一季是特别篇」的证据，
     // 与其把第一季的条目标成特别篇，不如整块不显示。
     if season == 0 { return .notFound }
-    // 2. IMDb 直查豆瓣：电影和第一季剧集可信，第 2 季起跳过（豆瓣剧集按季分条目）。
+    // 3. IMDb 直查豆瓣：电影和第一季剧集可信，第 2 季起跳过（豆瓣剧集按季分条目）。
     if DoubanDiscussionLookupPlan.shouldTryIMDb(mediaType: mediaType, season: season),
       let imdbID = DoubanDiscussionLookupPlan.normalizedIMDbID(detail.imdb_id)
     {
@@ -921,7 +1185,61 @@ class MediaDetailViewModel: ObservableObject {
     doubanDiscussionKind = .comment
     hasRequestedDoubanRecommendations = false
     hasDoubanRecommendationsSource = false
+    pinnedDoubanSourceBox.value = nil
     doubanRecommendPaginator.cancel()
+    doubanCommentsPaginator.clear()
+    doubanReviewsPaginator.clear()
+  }
+
+  /// 完整详情的 TMDB 编号或类型和入栈目标不一致：来源信息作废，按普通 TMDB 页处理。
+  private func validateRouteOrigin(against detail: MediaInfo) {
+    guard let origin = tmdbRouteOrigin else { return }
+    let tmdbID = MediaIdentifier.validNumericIdentifier(detail.tmdb_id)
+    let tmdbType = Self.normalizedTMDBType(detail.type)
+    guard tmdbID == origin.tmdbID, tmdbType == origin.tmdbType else {
+      invalidateRouteOrigin()
+      return
+    }
+  }
+
+  /// 撤掉来源按钮，清空豆瓣与来源推荐分页器，并让在途解析结果失效。
+  private func invalidateRouteOrigin() {
+    guard tmdbRouteOrigin != nil else { return }
+    tmdbRouteOrigin = nil
+    routeOriginBox.value = nil
+    cancelDoubanResolution()
+    doubanSourceBox.value = nil
+    lastResolvedDoubanSource = nil
+    hasDoubanDiscussionSource = false
+    doubanResolutionFailed = false
+    requestedDoubanKinds.removeAll()
+    hasUserChosenDoubanKind = false
+    doubanDiscussionKind = .comment
+    hasRequestedDoubanRecommendations = false
+    hasDoubanRecommendationsSource = false
+    pinnedDoubanSourceBox.value = nil
+    doubanRecommendPaginator.cancel()
+    doubanCommentsPaginator.clear()
+    doubanReviewsPaginator.clear()
+    hasRequestedSourceRecommendations = false
+    hasSourceRecommendationsSource = false
+    sourceRecommendPaginator.cancel()
+    sourceRecommendPaginator.clear()
+    lastResolutionSeason = nil
+  }
+
+  private static func normalizedTMDBType(_ type: String?) -> String? {
+    switch type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "movie", "电影": return "movie"
+    case "tv", "电视剧", "剧集": return "tv"
+    default: return nil
+    }
+  }
+
+  /// 设置导航来源。只允许在页面创建时写入；完整详情应用时再校验是否仍是同一条目。
+  func setTMDBRouteOrigin(_ origin: TMDBRouteOrigin?) {
+    tmdbRouteOrigin = origin
+    routeOriginBox.value = origin
   }
 
   /// 重新拉取某一类的第一页。分页器同步进入首屏加载中，状态卡不会在任务启动前闪成失败；
@@ -971,6 +1289,8 @@ class MediaDetailViewModel: ObservableObject {
   /// 2. 自动启动演职员、推荐、相似内容的网络加载（异步，不阻塞调用方返回）
   /// 3. 在第二页首行数据就绪后设置 isFirstRowReady，控制 Loading 遮罩显隐
   func applyFullDetail(_ fullDetail: MediaInfo) {
+    // 预载命中时 VM 一开始拿到的就是完整详情：第一次应用就要校验入栈目标是否仍是同一条目。
+    validateRouteOrigin(against: fullDetail)
     let previousIdentity = detail.identity
     self.detail = fullDetail
     detailBox.value = fullDetail  // 同步更新引用盒子，让 Paginator 闭包读取最新数据
@@ -1029,6 +1349,8 @@ class MediaDetailViewModel: ObservableObject {
 
     // 进入详情页就拉豆瓣短评/影评第一页：独立任务、不参与首屏就绪判断、不做任何预载。
     loadDoubanDiscussionIfNeeded()
+    // 来源推荐只在这一步加载：预载链路不碰，也不随季切换。
+    loadSourceRecommendationsIfNeeded()
 
     // ── 判断第二页首行类型 ──
     // 电视剧首行固定是 season（由 preloadTask 异步加载，在 View 层通过 onChange 监听）
@@ -1117,6 +1439,7 @@ class MediaDetailViewModel: ObservableObject {
     doubanCommentsPaginator.cancel()
     doubanReviewsPaginator.cancel()
     doubanRecommendPaginator.cancel()
+    sourceRecommendPaginator.cancel()
     cancelDoubanResolution()
     preloadTask = nil
   }

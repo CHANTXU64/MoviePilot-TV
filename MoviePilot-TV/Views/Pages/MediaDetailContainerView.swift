@@ -186,6 +186,7 @@ private struct MediaDetailContainerContent: View {
     MediaDetailView(
       detail: preloadTask.fullDetail ?? media,
       libraryItemHint: media.libraryItemHint,
+      tmdbRouteOrigin: media.tmdbRouteOrigin,
       initialEpisodeSeason: MediaDetailEpisodeSeasons.navigationSeason(
         for: preloadTask.fullDetail ?? media, routeMedia: media),
       preloadTask: preloadTask,

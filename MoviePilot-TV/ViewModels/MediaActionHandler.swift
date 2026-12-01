@@ -173,9 +173,11 @@ class MediaActionHandler: ObservableObject {
         return pushIfCurrent(item, posterURL: posterURL, sourceToken: sourceToken, in: coordinator)
       }
       // 电影没有 TMDB 季；条目上残留的季号不能带进 TMDB 目标。
-      let target = Self.tmdbJumpTarget(
+      var target = Self.tmdbJumpTarget(
         for: item, tmdbId: tmdbId,
         season: item.type == "电视剧" ? nil : .some(nil))
+      // 编号直接来自卡片自带的合法 tmdb_id：带上来源条目，目标页不必再识别一次。
+      target.tmdbRouteOrigin = Self.routeOrigin(for: item, tmdbId: tmdbId)
       return pushIfCurrent(target, posterURL: posterURL, sourceToken: sourceToken, in: coordinator)
 
     case .recognize:
@@ -321,7 +323,16 @@ class MediaActionHandler: ObservableObject {
     let snapshot = apiService.sessionSnapshot()
     let validTargetTmdbId = MediaIdentifier.validNumericIdentifier(targetTmdbId)
     let validItemTmdbId = MediaIdentifier.validNumericIdentifier(item.tmdb_id)
-    var tmdbIdToUse: Int? = validTargetTmdbId ?? validItemTmdbId
+    // 两种编号的来路不同：targetTmdbId 是预载名称识别给出的裸编号，item.tmdb_id 是条目
+    // 自带、后端已确认过关系的编号。分开记，只有后者能带来源条目。
+    var tmdbIdToUse: Int?
+    var usesItemTmdbId = false
+    if let validTargetTmdbId {
+      tmdbIdToUse = validTargetTmdbId
+    } else if let validItemTmdbId {
+      tmdbIdToUse = validItemTmdbId
+      usesItemTmdbId = true
+    }
 
     if tmdbIdToUse == nil {
       isRecognizingTmdb = true
@@ -373,7 +384,11 @@ class MediaActionHandler: ObservableObject {
     {
       return recognized.target
     }
-    return Self.tmdbJumpTarget(for: item, tmdbId: tmdbId)
+    var target = Self.tmdbJumpTarget(for: item, tmdbId: tmdbId)
+    if usesItemTmdbId {
+      target.tmdbRouteOrigin = Self.routeOrigin(for: item, tmdbId: tmdbId)
+    }
+    return target
   }
 
   /// 映射关系给出的 TMDB 目标：先查共享映射；没有时，后端能转换的来源再按需查找。
@@ -519,7 +534,47 @@ class MediaActionHandler: ObservableObject {
     var target = tmdbJumpTarget(
       for: item, tmdbId: mapping.tmdb_id, type: targetType, season: .some(targetSeason))
     target.tmdbSeasonHint = targetSeason
+    // 只有豆瓣 / Bangumi / AniList 的映射才带来源；插件等其他来源走映射时不挂。
+    if APIService.tmdbConvertibleSources.contains(request.identity.source) {
+      target.tmdbRouteOrigin = TMDBRouteOrigin(
+        source: request.identity.source,
+        mediaID: request.identity.mediaId,
+        sourceType: mapping.type,
+        tmdbID: mapping.tmdb_id,
+        tmdbType: mapping.tmdb_type,
+        tmdbSeason: targetSeason
+      )
+    }
     return TMDBTargetResolution(origin: request.identity, target: target)
+  }
+
+  /// 条目自带合法 TMDB 编号时，给导航目标挂上来源身份。
+  /// 只在来源是豆瓣 / Bangumi / AniList 时生效；插件等其他来源不挂。
+  static func routeOrigin(for item: MediaInfo, tmdbId: Int) -> TMDBRouteOrigin? {
+    guard let identity = item.identity,
+      let source = MediaIdentifier.normalizeSource(identity.source),
+      APIService.tmdbConvertibleSources.contains(source),
+      let mediaID = MediaIdentifier.normalizedString(identity.mediaId),
+      let sourceType = MediaIdentifier.normalizedString(item.type),
+      let tmdbType = normalizedTMDBType(item.type)
+    else { return nil }
+    return TMDBRouteOrigin(
+      source: source,
+      mediaID: mediaID,
+      sourceType: sourceType,
+      tmdbID: tmdbId,
+      tmdbType: tmdbType,
+      tmdbSeason: nil
+    )
+  }
+
+  /// 卡片/条目类型归一成 TMDB 接口使用的 movie / tv。
+  private static func normalizedTMDBType(_ type: String?) -> String? {
+    switch type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "movie", "电影": return "movie"
+    case "tv", "电视剧", "剧集": return "tv"
+    default: return nil
+    }
   }
 
   static func tmdbJumpTarget(

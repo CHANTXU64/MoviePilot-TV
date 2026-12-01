@@ -392,6 +392,58 @@ nonisolated struct MediaInfoJSON: Decodable {
   }
 }
 
+/// 从豆瓣 / Bangumi / AniList 卡片打开 TMDB 详情页时带上的来源条目。
+///
+/// 只用于本机导航：不编码、不参与 `MediaInfo.id` 和相等判断，也不写回 `douban_id` /
+/// `bangumi_id`。目标页据此直接使用来源条目，而不是再按名称识别一次。
+nonisolated struct TMDBRouteOrigin: Equatable, Hashable {
+  /// 来源站点：douban / bangumi / anilist。
+  let source: String
+  /// 来源原生 ID。
+  let mediaID: String
+  /// 来源条目的类型：映射返回的 type，或卡片自带的 type。
+  let sourceType: String
+  /// 这次导航目标的 TMDB 编号。
+  let tmdbID: Int
+  /// 这次导航目标的 TMDB 类型：movie / tv。
+  let tmdbType: String
+  /// 后端确认的 TMDB 季；整剧映射时为 nil。
+  let tmdbSeason: Int?
+
+  var identity: MediaIdentity {
+    MediaIdentity(source: source, mediaId: mediaID)
+  }
+
+  /// 豆瓣评论/推荐接口使用的媒体类型。映射给的是 movie/tv，卡片给的是“电影/电视剧”。
+  var doubanMediaType: String? {
+    switch sourceType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "movie", "电影": return "电影"
+    case "tv", "电视剧", "剧集": return "电视剧"
+    default: return nil
+    }
+  }
+
+  /// 打开来源详情页时使用的展示类型。
+  var displaySourceType: String {
+    doubanMediaType ?? sourceType
+  }
+
+  /// 当前页的季能否直接使用来源条目：电影始终可以；电视剧必须等于确认的 TMDB 季，
+  /// 整剧映射（没有确认季）只在第 1 季可以用。
+  func canUseSourceSeason(_ season: Int?) -> Bool {
+    switch tmdbType.lowercased() {
+    case "movie":
+      return true
+    case "tv":
+      guard let season, season >= 0 else { return false }
+      if let tmdbSeason { return season == tmdbSeason }
+      return season == 1
+    default:
+      return false
+    }
+  }
+}
+
 nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   struct ImageURLs: Hashable {
     let poster: URL?
@@ -487,6 +539,9 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   var libraryItemHint: MediaServerItemRef? = nil
   /// 共享映射指定的 TMDB 季号，交给目标详情的剧集行选季。只在本机导航时携带。
   var tmdbSeasonHint: Int? = nil
+  /// 这次导航来自哪个豆瓣 / Bangumi / AniList 条目（只在本机导航时携带，不编码）。
+  /// 只有后端确认过关系（共享映射、按需查找）或编号直接来自条目本身的合法 `tmdb_id` 时才挂。
+  var tmdbRouteOrigin: TMDBRouteOrigin? = nil
   /// Web 会把插件媒体对象直接作为 `media_in` 回传；保留未建模字段以免丢失插件契约。
   private let rawPayload: [String: JSONValue]?
 

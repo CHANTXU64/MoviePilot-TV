@@ -49,6 +49,57 @@ final class TMDBDetailPreloadTests: XCTestCase {
     XCTAssertEqual(entry.loadingPosterURL, source.imageURLs.poster)
   }
 
+  /// 来源信息只用于本机导航：不参与 id/相等判断，也不编码进请求体。
+  @MainActor
+  func testRouteOriginDoesNotAffectIdentityOrEncoding() throws {
+    let base = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "测试电影", type: "电影", year: "2026")
+    var withOrigin = base
+    withOrigin.tmdbRouteOrigin = TMDBRouteOrigin(
+      source: "douban", mediaID: "123", sourceType: "movie", tmdbID: 456,
+      tmdbType: "movie", tmdbSeason: nil)
+
+    XCTAssertEqual(base.id, withOrigin.id)
+    XCTAssertEqual(base, withOrigin)
+
+    let data = try JSONEncoder().encode(withOrigin)
+    let decoded = try JSONDecoder().decode(MediaInfo.self, from: data)
+    XCTAssertNil(decoded.tmdbRouteOrigin)
+    XCTAssertEqual(decoded.id, base.id)
+  }
+
+  /// 冷态长按自带 tmdb_id 的豆瓣卡片：目标带来源信息；传入预载名称识别得到的裸 tmdbId 时不带。
+  @MainActor
+  func testItemTMDBIDCarriesRouteOriginButBarePreloadIDDoesNot() async throws {
+    let item = MediaInfo(
+      tmdb_id: 456, douban_id: "123", source: "douban", media_id: "123",
+      title: "测试电影", type: "电影")
+    let handler = MediaActionHandler()
+
+    let direct = await handler.getTMDBJumpTarget(for: item)
+    let bare = await handler.getTMDBJumpTarget(for: item, targetTmdbId: 789)
+
+    XCTAssertEqual(direct?.tmdb_id, 456)
+    XCTAssertEqual(direct?.tmdbRouteOrigin?.source, "douban")
+    XCTAssertEqual(direct?.tmdbRouteOrigin?.mediaID, "123")
+    XCTAssertEqual(direct?.tmdbRouteOrigin?.tmdbID, 456)
+    XCTAssertEqual(bare?.tmdb_id, 789)
+    XCTAssertNil(bare?.tmdbRouteOrigin, "名称识别/预载给出的裸 tmdbId 不能挂来源")
+  }
+
+  /// 插件等非豆瓣/Bangumi/AniList 来源自带 tmdb_id 时也不挂来源。
+  @MainActor
+  func testNonBuiltInSourceTMDBIDDoesNotCarryRouteOrigin() async throws {
+    let item = MediaInfo(
+      tmdb_id: 456, mediaid_prefix: "myplugin", media_id: "x-1",
+      title: "插件电影", type: "电影")
+
+    let target = await MediaActionHandler().getTMDBJumpTarget(for: item)
+
+    XCTAssertEqual(target?.tmdb_id, 456)
+    XCTAssertNil(target?.tmdbRouteOrigin)
+  }
+
   @MainActor
   func testTMDBPreloadTargetRequiresSettingSourceAndSettledDetail() {
     let douban = MediaInfo(
