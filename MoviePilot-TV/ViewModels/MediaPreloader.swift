@@ -404,9 +404,8 @@ class MediaPreloadTask: ObservableObject {
         if Self.hasDisplayableDetail(fetched) {
           self.fullDetail = fetched
           startEpisodePreview(for: fetched)
-          let backgroundImageTimeout: Duration =
-            SystemViewModel.shouldWaitMediaDetailBackgroundImage ? .seconds(3) : .milliseconds(100)
-          await self.prefetchBackgroundImage(for: fetched, timeout: backgroundImageTimeout)
+          // 背景图只给缓存命中留一点时间，不等下载：详情先显示，大图到了再从垫底的模糊海报淡入。
+          await self.prefetchBackgroundImage(for: fetched, timeout: .milliseconds(100))
           try Task.checkCancellation()
           detailRetryNumber = nil
           self.isDetailReady = true

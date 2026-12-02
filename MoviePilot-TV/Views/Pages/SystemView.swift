@@ -536,16 +536,6 @@ struct SystemView: View {
             }
           }
         }
-
-        Toggle(
-          "等待背景海报加载",
-          isOn: Binding(
-            get: { viewModel.waitMediaDetailBackgroundImage },
-            set: { viewModel.waitMediaDetailBackgroundImage = $0 }
-          )
-        )
-        .font(.body.bold())
-        .focused($focusedItem, equals: .waitBackgroundImage)
       }
 
       section("性能") {
@@ -1446,7 +1436,7 @@ struct SystemView: View {
     let target: SystemSettingsFocus
     switch page {
     case .root:
-      target = .waitBackgroundImage
+      target = .preloadTMDBDetails
     case .connection:
       target = .relogin
     case .changelog:
@@ -1581,8 +1571,6 @@ struct SystemView: View {
         return "新增订阅后立即开始搜索，无需等待 MoviePilot 稍后自动处理。（只影响 TV 端）"
       case .episodeTrialRule:
         return "试看一集时，临时订阅使用的站点、规则组和下载设置。按当前账号保存在这台 Apple TV 上。"
-      case .waitBackgroundImage:
-        return "进入媒体详情页前的加载动画会等待背景海报就绪实现平滑过渡，网络较慢时可关闭以更快进入详情页。（只影响 TV 端）"
       case .playbackSettings:
         return "设置应用内播放和首页点击行为。（只影响 TV 端）"
       case .memoryOptimization:
@@ -1833,7 +1821,6 @@ enum SystemSettingsFocus: Hashable {
   case preloadTMDBDetails
   case doubanCommentsInDetail
   case doubanRecommendationsInDetail
-  case waitBackgroundImage
   case hardFilter
   case softFilter
   case relogin

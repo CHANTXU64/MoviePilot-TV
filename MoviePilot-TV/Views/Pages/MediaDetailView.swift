@@ -55,7 +55,18 @@ private struct MediaDetailBackgroundLayer: View {
   var role: PageImageRole = .detailBackdrop
   /// 主背景下面垫这一页最近一张背景的模糊缩略图（不论属于哪张图）。
   var showsPreviewUnderlay = false
+  /// 最底层垫的入口卡片海报，缩小后模糊，主背景和缩略图都还没有时露出它，不露底色。
+  var posterUnderlayURL: URL? = nil
+  /// 主背景显示出来时从下面垫着的图淡入的时长；0 为直接显示。
+  var heroFadeDuration: TimeInterval = 0
   var onFailure: ((URL) -> Void)? = nil
+
+  /// 底层海报的长边 480 像素：模糊后放大到全屏也只是柔和的色块，解码图约 0.6MB，
+  /// 不算全屏大图，内存优化下也不会和主背景凑成两张全屏图；只在当前页保留。
+  private static var posterUnderlayProcessor: any ImageProcessor {
+    DownsamplingImageProcessor(size: CGSize(width: 480, height: 480))
+      |> BlurImageProcessor(blurRadius: 8)
+  }
 
   var body: some View {
     // 海报当背景时主背景本身就是模糊图，不用再叠一张。
@@ -63,6 +74,24 @@ private struct MediaDetailBackgroundLayer: View {
     let showsBlurredLayer = usesBlurredLayer && showingContentPage && !hidesContentPageBackground
     let blurredBackdrop = usesBlurredLayer ? currentBlurredBackdrop : nil
     ZStack {
+      // 卡片带背景图时一进页面就直接加载大图；没带时先加载的整屏模糊海报也要先缩放再大半径模糊，
+      // 完整详情来得快时它还没出来就被换掉了。底层这张小海报下载、处理都快，大图出来前一直垫着。
+      if let posterUnderlayURL {
+        let size = UIScreen.main.bounds.size
+        PageManagedImage(
+          url: posterUnderlayURL,
+          processor: Self.posterUnderlayProcessor,
+          isEnabled: true,
+          role: .activePage,
+          participatesInPageLifecycle: true,
+          skipsMemoryCache: true,
+          scaleFactor: 1,
+          alignsImageAtTop: true,
+          loadsDiskFileSynchronously: true,
+          fadeDuration: 0.25
+        )
+        .frame(width: size.width, height: size.height)
+      }
       // 主背景换了图、新图还没显示出来（下载中或加载失败）时露出上一张背景的模糊缩略图，不露黑底。
       // 缩略图本来就由页面图片生命周期留着（长边 320 像素），不另外解码，内存优化下也不会有两张全屏大图；
       // 新图显示出来后盖住它，生命周期随后也把它换成新图的缩略图。顶对齐，和海报背景的裁切一致。
@@ -114,7 +143,7 @@ private struct MediaDetailBackgroundLayer: View {
     guard let url, let backdropPreview else { return nil }
     let key = PageManagedImageView.slotKey(
       url: url, processor: heroProcessor, role: role,
-      skipsMemoryCache: true, fadeDuration: 0, scaleFactor: heroScaleFactor
+      skipsMemoryCache: true, fadeDuration: heroFadeDuration, scaleFactor: heroScaleFactor
     )
     return backdropPreview.key == key ? backdropPreview.image : nil
   }
@@ -132,7 +161,7 @@ private struct MediaDetailBackgroundLayer: View {
         skipsMemoryCache: true,
         scaleFactor: heroScaleFactor,
         alignsImageAtTop: usingPosterAsBackdrop,
-        fadeDuration: 0,
+        fadeDuration: heroFadeDuration,
         onFailure: { onFailure?(url) }
       )
       .frame(width: size.width, height: size.height)
@@ -519,6 +548,7 @@ struct MediaDetailView: View {
   }
 
   nonisolated static let contentPageBackgroundFadeDuration: TimeInterval = 0.4
+  nonisolated static let heroBackdropFadeDuration: TimeInterval = 0.5
 
   var body: some View {
     let backgroundColor = Color(white: 0.1)
@@ -560,6 +590,9 @@ struct MediaDetailView: View {
           backdropPreview: imageLifecycle.currentBackdropPreview,
           // 本地背景层已经垫在下面（原图分辨率）时不再垫缩略图，免得把它盖成低分辨率的模糊图。
           showsPreviewUnderlay: localBackgroundURL == nil,
+          posterUnderlayURL: localBackgroundURL == nil ? loadingPosterURL : nil,
+          // 大图常在入口加载态结束后才到，那时压暗层已经淡完；从垫着的模糊海报淡入，不是突然一跳。
+          heroFadeDuration: Self.heroBackdropFadeDuration,
           onFailure: { failedURL in
             viewModel.useBackgroundFallback(afterFailing: failedURL)
           }
@@ -842,7 +875,7 @@ struct MediaDetailView: View {
         )
       }
     }
-    // 背景就绪后应用完整详情并完成首行准备。
+    // 完整详情就绪后应用并完成首行准备（背景图只给缓存命中留一点时间，见 `MediaPreloadTask.loadDetail`）。
     .onChange(of: preloadTask.isDetailReady) { _, isLoaded in
       if isLoaded, allowsRequests, presentationStyle == .standard {
         Task { @MainActor in

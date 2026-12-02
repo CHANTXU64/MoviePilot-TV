@@ -106,20 +106,12 @@ class SystemViewModel: ObservableObject {
 
   // MARK: - 详情页设置
 
-  private static let waitMediaDetailBackgroundImageKey = "waitMediaDetailBackgroundImage"
   private static let defaultOpenTMDBDetailKey = "defaultOpenTMDBDetail"
   private static let preloadTMDBDetailsKey = "preloadTMDBDetails"
   private static let doubanCommentsInDetailKey = "detailDoubanComments"
   private static let doubanRecommendationsInDetailKey = "detailDoubanRecommendations"
   private static let autoSearchNewSubscriptionsKey = "autoSearchNewSubscriptions"
   private static let homeMediaTapPlaysInAppKey = "homeMediaTapPlaysInApp"
-
-  /// 是否在 MediaDetail 首屏等待背景/海报预加载完成。默认开启。
-  @Published var waitMediaDetailBackgroundImage: Bool = true {
-    didSet {
-      UserDefaults.standard.set(waitMediaDetailBackgroundImage, forKey: Self.waitMediaDetailBackgroundImageKey)
-    }
-  }
 
   /// 打开豆瓣/Bangumi/AniList 条目时是否先识别 TMDB 并打开 TMDB 详情页；识别不到或超过等待时间再打开原来源详情页。
   /// 只在后端共享映射与按需识别/上报 API 可用（v3.2.9 起且版本可解析）时显示和生效。默认开启。
@@ -362,7 +354,6 @@ class SystemViewModel: ObservableObject {
     latestAppReleaseTag = appUpdateService.cachedLatestTag
     remoteCompatibleMoviePilotVersions = manifestService.cachedVersions(
       appVersion: AppVersionInfo.currentAppVersion())
-    waitMediaDetailBackgroundImage = Self.shouldWaitMediaDetailBackgroundImage
     defaultOpenTMDBDetail = Self.shouldDefaultOpenTMDBDetail
     preloadTMDBDetails = Self.shouldPreloadTMDBDetails
     doubanCommentsInDetail = Self.shouldShowDoubanCommentsInDetail
@@ -616,14 +607,6 @@ class SystemViewModel: ObservableObject {
       Logger.error("[SystemViewModel] 加载默认搜索站点失败: \(error)")
       return SearchSiteScope(sites: [], authoritative: false).query(for: selection)
     }
-  }
-
-  /// 当前是否等待 MediaDetail 背景/海报预加载完成。
-  static var shouldWaitMediaDetailBackgroundImage: Bool {
-    guard UserDefaults.standard.object(forKey: waitMediaDetailBackgroundImageKey) != nil else {
-      return true
-    }
-    return UserDefaults.standard.bool(forKey: waitMediaDetailBackgroundImageKey)
   }
 
   /// 豆瓣/Bangumi/AniList 条目是否默认先识别 TMDB 并打开 TMDB 详情页。
