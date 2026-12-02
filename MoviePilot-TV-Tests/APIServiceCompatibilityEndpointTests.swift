@@ -2581,6 +2581,68 @@ final class MediaMappingTests: XCTestCase {
     XCTAssertEqual(origin.tmdbID, 456)
     XCTAssertEqual(origin.tmdbType, "tv")
     XCTAssertEqual(origin.tmdbSeason, 3)
+    XCTAssertEqual(origin.sourceSeason, 2)
+    XCTAssertTrue(origin.canUseSourceSeason(3))
+    XCTAssertFalse(origin.canUseSourceSeason(2))
+  }
+
+  /// 完整详情丢了卡片季时，Hero 兜底映射要用卡片季查询，来源季不能退化成 nil。
+  func testGetTMDBJumpTargetUsesCardSeasonForMapping() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    await CompatibilityEndpointURLProtocol.stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    try configure(service, backendVersion: "v3.2.7")
+    await CompatibilityEndpointURLProtocol.stub.setMediaMappingResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":null,"tmdb_id":456,"tmdb_type":"tv","tmdb_season":null}}"#
+          .utf8
+      )
+    )
+    let fullDetail = MediaInfo(
+      douban_id: "123", source: "douban", title: "测试剧", type: "电视剧")
+    let card = MediaInfo(
+      douban_id: "123", source: "douban", media_id: "123",
+      title: "测试剧", type: "电视剧", season: 2)
+    let handler = MediaActionHandler(apiService: service)
+
+    let target = await handler.getTMDBJumpTarget(for: fullDetail, mappingMedia: card)
+
+    let origin = try XCTUnwrap(target?.tmdbRouteOrigin)
+    XCTAssertEqual(origin.sourceSeason, 2)
+    XCTAssertFalse(origin.canUseSourceSeason(1))
+    XCTAssertTrue(origin.canUseSourceSeason(2))
+    let queries = await CompatibilityEndpointURLProtocol.stub.matchingQueries(
+      suffix: "/media/mapping"
+    ).compactMap { $0 }
+    XCTAssertTrue(queries.last?.contains("season=2") == true)
+  }
+
+  func testWholeSeriesMappingKeepsSourceSeasonWithoutFillingFirstSeason() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    await CompatibilityEndpointURLProtocol.stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    try configure(service, backendVersion: "v3.2.7")
+    await CompatibilityEndpointURLProtocol.stub.setMediaMappingResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":null,"tmdb_id":456,"tmdb_type":"tv","tmdb_season":null}}"#
+          .utf8
+      )
+    )
+    let item = MediaInfo(
+      douban_id: "123", source: "douban", title: "测试剧", type: "电视剧", season: 2)
+    let handler = MediaActionHandler(apiService: service)
+
+    let target = await handler.getTMDBJumpTarget(for: item)
+
+    let origin = try XCTUnwrap(target?.tmdbRouteOrigin)
+    XCTAssertEqual(origin.sourceSeason, 2)
+    XCTAssertNil(origin.tmdbSeason)
+    XCTAssertFalse(origin.canUseSourceSeason(1))
+    XCTAssertTrue(origin.canUseSourceSeason(2))
   }
 
   func testActionHandlerNameRecognizedTargetDoesNotCarryRouteOrigin() async throws {

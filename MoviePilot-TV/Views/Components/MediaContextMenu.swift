@@ -108,7 +108,9 @@ struct MediaContextMenuItems: View {
             let preloadedTarget = preloadTask?.tmdbTarget
             let preloadedTmdbId = MediaIdentifier.validNumericIdentifier(preloadTask?.tmdbId)
             let target: MediaInfo?
-            if let preloadedTarget {
+            if let preloadedTarget,
+              MediaActionHandler.canReusePreloadedTarget(preloadedTarget, confirmedMedia: item)
+            {
               target = preloadedTarget
             } else {
               target = await mediaActionHandler.getTMDBJumpTarget(

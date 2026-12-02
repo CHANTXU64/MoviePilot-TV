@@ -158,8 +158,10 @@ class MediaDetailViewModel: ObservableObject {
   /// 用户在剧集行亲手选过的季；没选过时按导航季（映射/识别给出的季号）解析。
   private var seasonOverride: Int?
   private var hasSeasonOverride = false
-  /// 最近一次解析用的季，用来识别「剧集行报的季和正在解析的季一样」。
+  /// 最近一次**有结论**的解析季（成功、确认没有、失败）。用来判断是否值得因换季重新解析。
   private var lastResolutionSeason: Int?
+  /// 正在解析的季；取消或完成后清空。用来区分「在途」和「已有结论」，取消后同一季仍可重试。
+  private var resolvingSeason: Int?
 
   /// 可变引用盒子：让分页器闭包读到解析结果，解析完成前是 nil（闭包按「取消」处理）。
   private final class DoubanSourceBox {
@@ -590,9 +592,9 @@ class MediaDetailViewModel: ObservableObject {
       return
     }
     if doubanSourceBox.value != nil {
-      // 换季时开关关着、之后才打开：上次解析用的季和当前季不一致就补一次。
-      // 和「最近一次尝试解析的季」比，不是和条目自带的季比：新季查不到时会保留上一季的条目，
-      // 按条目的季比会每次都重新识别一遍。
+      // 换季时开关关着、之后才打开：上次有结论的季和当前季不一致就补一次。
+      // 和「最近一次有结论的季」比，不是和条目自带的季比：新季查不到时会保留上一季的条目，
+      // 按条目的季比会每次都重新识别一遍；被取消的在途请求不算结论，重新打开开关后仍会重试。
       let seasonChanged =
         isTMDBDetailPage
         && detailDoubanID == nil
@@ -888,6 +890,7 @@ class MediaDetailViewModel: ObservableObject {
     doubanResolutionTask = nil
     doubanResolutionGeneration &+= 1
     isResolvingDoubanSource = false
+    resolvingSeason = nil
   }
 
   /// 设置页改了豆瓣开关：不能开始反向识别的页面上，在途的反向识别结果作废；
@@ -895,6 +898,12 @@ class MediaDetailViewModel: ObservableObject {
   private func doubanPreferencesDidChange() {
     objectWillChange.send()
     guard doubanResolutionTask != nil, !allowsDoubanReverseRecognition else { return }
+    // 来源季直用不发网络请求；这类在途任务即使开关关闭也应当完成，不能被设置通知取消。
+    if let season = resolvingSeason ?? pageSeason(),
+      routeDoubanResolution(season: season) != nil
+    {
+      return
+    }
     cancelDoubanResolution()
   }
 
@@ -904,10 +913,16 @@ class MediaDetailViewModel: ObservableObject {
       origin.canUseSourceSeason(season),
       let mediaType = origin.doubanMediaType
     else { return nil }
+    // 确认过 TMDB 季时填 TMDB 季；整剧映射按来源季直用时填匹配到的页面季，
+    // 让胶囊能标出内容属于哪一季；整剧本身没有明确来源季时保持 nil。
+    let resolutionSeason: Int? =
+      origin.tmdbType.lowercased() == "tv"
+      ? (origin.tmdbSeason ?? (origin.sourceSeason != nil ? season : nil))
+      : nil
     return DoubanDiscussionResolution(
       doubanID: origin.mediaID,
       mediaType: mediaType,
-      season: origin.tmdbSeason,
+      season: resolutionSeason,
       origin: .route
     )
   }
@@ -917,6 +932,7 @@ class MediaDetailViewModel: ObservableObject {
     _ resolution: DoubanDiscussionResolution, season: Int?
   ) {
     lastResolutionSeason = season
+    resolvingSeason = nil
     doubanResolutionFailed = false
     doubanSourceBox.value = resolution
     lastResolvedDoubanSource = resolution
@@ -956,14 +972,19 @@ class MediaDetailViewModel: ObservableObject {
   /// 只在详情页进入后执行，预载链路不调用。
   private func startDoubanDiscussionResolution() {
     guard doubanResolutionTask == nil else { return }
+    let season = pageSeason()
+    // 所有解析入口（首次加载、换季、重新激活、重试）共用：来源条目不能用于这一季、
+    // 且当前开关不允许反向识别时，不发任何请求，也不改动已显示的内容。
+    guard routeDoubanResolution(season: season) != nil || allowsDoubanReverseRecognition else {
+      return
+    }
     doubanResolutionGeneration &+= 1
     let generation = doubanResolutionGeneration
     isResolvingDoubanSource = true
     let detail = detail
-    let season = pageSeason()
     // 第 2 季起用那一季的首播年做识别；取不到就不带年份。第一季和电影用整剧首播年。
     let seasonYear = season.flatMap { $0 >= 2 ? seasonAirYear($0) : nil }
-    lastResolutionSeason = season
+    resolvingSeason = season
     let lookups = doubanLookups
     let snapshot = apiService.sessionSnapshot()
     doubanResolutionTask = Task { @MainActor [weak self] in
@@ -974,6 +995,7 @@ class MediaDetailViewModel: ObservableObject {
       guard !Task.isCancelled, self.doubanResolutionGeneration == generation else { return }
       self.doubanResolutionTask = nil
       self.isResolvingDoubanSource = false
+      self.resolvingSeason = nil
       // 会话变了：这次结论属于别的会话，整轮作废（内容保持原样），也不再把转圈留着。
       guard self.apiService.isSessionUnchanged(from: snapshot) else { return }
       // 解析期间详情换过（重试、切条目）时丢弃旧结论，不把另一条媒体的评论挂到当前页。
@@ -982,6 +1004,7 @@ class MediaDetailViewModel: ObservableObject {
       case .stale:
         return
       case .resolved(let resolution):
+        self.lastResolutionSeason = season
         self.doubanResolutionFailed = false
         self.doubanSourceBox.value = resolution
         self.lastResolvedDoubanSource = resolution
@@ -995,9 +1018,11 @@ class MediaDetailViewModel: ObservableObject {
         // 豆瓣推荐不随季刷新：第一次加载后保持，切季不再重拉。
         self.startDoubanRecommendIfNeeded()
       case .notFound:
+        self.lastResolutionSeason = season
         self.doubanResolutionFailed = false
         self.handleMissingDoubanResolution()
       case .failed:
+        self.lastResolutionSeason = season
         self.doubanResolutionFailed = true
         self.handleMissingDoubanResolution()
       }
@@ -1038,8 +1063,9 @@ class MediaDetailViewModel: ObservableObject {
   /// 它决定 IMDb 反查是否可信（剧集只对应第一季），以及名称识别带哪一季。
   private func pageSeason() -> Int? {
     if hasSeasonOverride { return seasonOverride }
-    return MediaDetailEpisodeSeasons.navigationSeason(
-      for: detail, routeMedia: preloadTask?.partialMedia ?? detail)
+    return MediaDetailEpisodeSeasons.initialSeason(
+      for: detail, routeMedia: preloadTask?.partialMedia ?? detail,
+      routeOrigin: tmdbRouteOrigin)
   }
 
   /// 剧集行切了季：按新季重新解析豆瓣条目（评论和推荐都跟着季走）。
@@ -1056,7 +1082,13 @@ class MediaDetailViewModel: ObservableObject {
     // 先记下剧集行报的季：后端版本号或设置可能还没到，记下来后它们一到就能按这一季解析。
     hasSeasonOverride = true
     seasonOverride = season
-    if lastResolutionSeason == season { return }
+    // 同一季正在解析：不重复启动，也不取消在途任务。
+    if resolvingSeason == season, doubanResolutionTask != nil { return }
+    // 这一季已经有结论：如果是别的季在途，取消它；已经显示的内容保持这一季。
+    if lastResolutionSeason == season {
+      cancelDoubanResolution()
+      return
+    }
     // 门禁不满足（会话未就绪）时也要取消在途解析，否则旧季的结果仍会落到新季页面。
     cancelDoubanResolution()
     guard allowsRequests, canResolveDoubanSources else { return }
@@ -1091,6 +1123,7 @@ class MediaDetailViewModel: ObservableObject {
     snapshot: APIServiceSessionSnapshot
   ) async -> DoubanResolutionOutcome {
     // 会话快照由发起解析的外层任务冻结后传进来：整条解析链（IMDb 直查 + 后端识别）用同一个快照。
+    guard !Task.isCancelled else { return .stale }
     // 1. 来源条目：这一季能直接用来源 ID 时不再发任何识别请求。
     if let routeResolution = routeDoubanResolution(season: season) {
       return .resolved(routeResolution)
@@ -1192,14 +1225,17 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   /// 完整详情的 TMDB 编号或类型和入栈目标不一致：来源信息作废，按普通 TMDB 页处理。
-  private func validateRouteOrigin(against detail: MediaInfo) {
-    guard let origin = tmdbRouteOrigin else { return }
+  /// - Returns: 是否发生了作废；后续 apply 需要据此补一次普通解析。
+  @discardableResult
+  private func validateRouteOrigin(against detail: MediaInfo) -> Bool {
+    guard let origin = tmdbRouteOrigin else { return false }
     let tmdbID = MediaIdentifier.validNumericIdentifier(detail.tmdb_id)
     let tmdbType = Self.normalizedTMDBType(detail.type)
     guard tmdbID == origin.tmdbID, tmdbType == origin.tmdbType else {
       invalidateRouteOrigin()
-      return
+      return true
     }
+    return false
   }
 
   /// 撤掉来源按钮，清空豆瓣与来源推荐分页器，并让在途解析结果失效。
@@ -1290,12 +1326,14 @@ class MediaDetailViewModel: ObservableObject {
   /// 3. 在第二页首行数据就绪后设置 isFirstRowReady，控制 Loading 遮罩显隐
   func applyFullDetail(_ fullDetail: MediaInfo) {
     // 预载命中时 VM 一开始拿到的就是完整详情：第一次应用就要校验入栈目标是否仍是同一条目。
-    validateRouteOrigin(against: fullDetail)
+    let routeOriginInvalidated = validateRouteOrigin(against: fullDetail)
     let previousIdentity = detail.identity
     self.detail = fullDetail
     detailBox.value = fullDetail  // 同步更新引用盒子，让 Paginator 闭包读取最新数据
-    // 详情换成另一条媒体（重试拿到了别的条目）时，旧的豆瓣条目结论不能再沿用。
-    if hasAppliedFullDetail, previousIdentity != fullDetail.identity {
+    // 详情换成另一条媒体（重试拿到了别的条目）或本文来源被作废时，旧的豆瓣条目结论不能再沿用。
+    if hasAppliedFullDetail,
+      previousIdentity != fullDetail.identity || routeOriginInvalidated
+    {
       hasSeasonOverride = false
       seasonOverride = nil
       lastResolutionSeason = nil

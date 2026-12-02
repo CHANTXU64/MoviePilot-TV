@@ -1754,6 +1754,165 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertTrue(viewModel.hasDoubanRecommendations)
   }
 
+  /// 后续 apply 在同一个 TMDB 编号上发生电影/剧集翻转时，来源作废后要重新走普通解析。
+  func testLaterFullDetailTypeFlipInvalidatesRouteAndResolvesNormally() async throws {
+    setDoubanFeatureToggles(comments: true, recommendations: false)
+    let lookups = FakeDoubanLookups()
+    lookups.recognitionResult = .success("1111111")
+    let movie = MediaInfo(
+      tmdb_id: 278, source: "themoviedb", title: "测试电影", type: "电影")
+    let origin = routeOrigin(mediaID: "1292052", sourceType: "movie", tmdbID: 278, tmdbType: "movie")
+    let viewModel = makeViewModel(detail: movie, lookups: lookups, origin: origin)
+
+    viewModel.applyFullDetail(movie)
+    try await waitUntil("来源短评") { viewModel.doubanCommentsPaginator.items.count == 1 }
+
+    let tv = MediaInfo(
+      tmdb_id: 278, source: "themoviedb", title: "同一编号的剧", type: "电视剧", season: 1)
+    viewModel.applyFullDetail(tv)
+    try await waitUntil("作废后按普通页识别") {
+      viewModel.doubanJumpTarget?.douban_id == "1111111"
+    }
+
+    XCTAssertNil(viewModel.tmdbRouteOrigin)
+    XCTAssertNil(viewModel.sourceJumpTarget)
+    XCTAssertEqual(lookups.recognitionCalls.count, 1)
+  }
+
+  /// 两张来源卡片共用一个预载任务时，页面自己的来源季优先，不能被任务里先入栈的另一张卡覆盖。
+  func testSharedPreloadTaskUsesPageOwnSourceSeason() async throws {
+    setDoubanFeatureToggles(comments: false, recommendations: false)
+    let lookups = FakeDoubanLookups()
+    let sharedTarget = MediaInfo(
+      tmdb_id: 500, source: "themoviedb", title: "测试剧", type: "电视剧")
+    var taskTarget = sharedTarget
+    taskTarget.tmdbRouteOrigin = routeOrigin(
+      mediaID: "111", sourceType: "tv", tmdbID: 500, tmdbType: "tv",
+      tmdbSeason: nil, sourceSeason: 1)
+    let preloadTask = MediaPreloadTask(partialMedia: taskTarget, apiService: service)
+    let viewModel = makeViewModel(
+      detail: sharedTarget, lookups: lookups,
+      origin: routeOrigin(
+        mediaID: "222", sourceType: "tv", tmdbID: 500, tmdbType: "tv",
+        tmdbSeason: nil, sourceSeason: 2))
+    viewModel.preloadTask = preloadTask
+
+    viewModel.applyFullDetail(sharedTarget)
+    try await waitUntil("页面自己的第二季来源") {
+      viewModel.doubanCommentsPaginator.items.count == 1
+    }
+
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.first?.doubanID, "222")
+    XCTAssertEqual(viewModel.doubanJumpTarget?.douban_id, "222")
+  }
+
+  /// 整剧映射没有确认 TMDB 季时，来源卡片的第二季优先于媒体库/默认第一季；
+  /// 第一季不会被第二季来源填充，切到第一季仍按第一季识别。
+  func testWholeSeriesMappingWithSourceSeasonTwoStartsAtSecondSeason() async throws {
+    setDoubanFeatureToggles(comments: false, recommendations: true)
+    let lookups = FakeDoubanLookups()
+    lookups.recognitionResult = .success("1111111")
+    let detail = try JSONDecoder().decode(
+      MediaInfo.self,
+      from: Data(
+        """
+        {"tmdb_id":456,"source":"themoviedb","title":"测试剧","type":"电视剧",
+         "season_info":[{"season_number":1},{"season_number":2}]}
+        """.utf8
+      )
+    )
+    let origin = routeOrigin(
+      mediaID: "123", sourceType: "tv", tmdbID: 456, tmdbType: "tv",
+      tmdbSeason: nil, sourceSeason: 2)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups, origin: origin)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("第二季来源内容") {
+      viewModel.doubanCommentsPaginator.items.count == 1
+        && viewModel.doubanRecommendPaginator.items.count == 2
+    }
+
+    XCTAssertEqual(viewModel.doubanJumpTarget?.douban_id, "123")
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.first?.doubanID, "123")
+    XCTAssertTrue(viewModel.doubanChipTitle(for: .comment).hasPrefix("第2季"))
+    XCTAssertTrue(lookups.imdbCalls.isEmpty)
+    XCTAssertTrue(lookups.recognitionCalls.isEmpty)
+
+    setDoubanFeatureToggles(comments: true, recommendations: true)
+    viewModel.doubanSeasonDidChange(1)
+    try await waitUntil("第一季不能复用第二季来源") {
+      viewModel.doubanJumpTarget?.douban_id == "1111111"
+    }
+    XCTAssertEqual(lookups.recognitionCalls.count, 1)
+    XCTAssertEqual(lookups.recognitionCalls.first?.season, 1)
+
+    viewModel.doubanSeasonDidChange(2)
+    try await waitUntil("切回第二季来源") {
+      viewModel.doubanJumpTarget?.douban_id == "123"
+    }
+    XCTAssertEqual(lookups.recognitionCalls.count, 1, "切回来源季不应再识别")
+  }
+
+  /// 短评关、推荐开时切到第二季，重新激活详情不能绕过开关去反向识别。
+  func testReactivationWithCommentsOffDoesNotReverseRecognizeSeason() async throws {
+    setDoubanFeatureToggles(comments: false, recommendations: true)
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 100, source: "themoviedb", title: "测试剧", type: "电视剧", season: 1)
+    let origin = routeOrigin(
+      mediaID: "1292052", sourceType: "电视剧", tmdbID: 100, tmdbType: "tv",
+      tmdbSeason: 1, sourceSeason: 1)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups, origin: origin)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("来源短评和推荐") {
+      viewModel.doubanCommentsPaginator.items.count == 1
+        && viewModel.doubanRecommendPaginator.items.count == 2
+    }
+
+    viewModel.doubanSeasonDidChange(2)
+    viewModel.loadDoubanDiscussionIfNeeded()
+    try await Task.sleep(for: .milliseconds(150))
+
+    XCTAssertTrue(lookups.imdbCalls.isEmpty)
+    XCTAssertTrue(lookups.recognitionCalls.isEmpty)
+    XCTAssertEqual(viewModel.doubanJumpTarget?.douban_id, "1292052")
+    XCTAssertEqual(viewModel.doubanCommentsPaginator.items.count, 1)
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.count, 1)
+  }
+
+  /// 第二季识别在途时关掉短评会取消；重新打开短评并激活详情后应重新识别，而不是停在上一季。
+  func testReenablingCommentsRetriesCanceledSeasonRecognition() async throws {
+    setDoubanFeatureToggles(comments: true, recommendations: false)
+    let lookups = FakeDoubanLookups()
+    lookups.recognitionResult = .success("2222222")
+    lookups.delay = .milliseconds(300)
+    let detail = MediaInfo(
+      tmdb_id: 100, source: "themoviedb", title: "测试剧", type: "电视剧", season: 1)
+    let origin = routeOrigin(
+      mediaID: "1292052", sourceType: "电视剧", tmdbID: 100, tmdbType: "tv",
+      tmdbSeason: 1, sourceSeason: 1)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups, origin: origin)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("来源短评") { viewModel.doubanCommentsPaginator.items.count == 1 }
+
+    viewModel.doubanSeasonDidChange(2)
+    try await waitUntil("第二季识别开始") { lookups.recognitionCalls.count == 1 }
+
+    setDoubanFeatureToggles(comments: false, recommendations: false)
+    NotificationCenter.default.post(name: .detailDoubanPreferencesDidChange, object: nil)
+    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertEqual(viewModel.doubanJumpTarget?.douban_id, "1292052")
+
+    setDoubanFeatureToggles(comments: true, recommendations: false)
+    viewModel.loadDoubanDiscussionIfNeeded()
+    try await waitUntil("重新识别第二季") { lookups.recognitionCalls.count == 2 }
+    try await waitUntil("第二季结果") {
+      viewModel.doubanJumpTarget?.douban_id == "2222222"
+    }
+  }
+
   // MARK: - 辅助
 
   private func makeViewModel(detail: MediaInfo, lookups: FakeDoubanLookups) -> MediaDetailViewModel {
@@ -1776,11 +1935,12 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     sourceType: String = "电影",
     tmdbID: Int = 278,
     tmdbType: String = "movie",
-    tmdbSeason: Int? = nil
+    tmdbSeason: Int? = nil,
+    sourceSeason: Int? = nil
   ) -> TMDBRouteOrigin {
     TMDBRouteOrigin(
       source: source, mediaID: mediaID, sourceType: sourceType, tmdbID: tmdbID,
-      tmdbType: tmdbType, tmdbSeason: tmdbSeason)
+      tmdbType: tmdbType, tmdbSeason: tmdbSeason, sourceSeason: sourceSeason)
   }
 
   private func waitUntil(

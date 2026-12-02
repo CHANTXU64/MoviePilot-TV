@@ -409,6 +409,27 @@ nonisolated struct TMDBRouteOrigin: Equatable, Hashable {
   let tmdbType: String
   /// 后端确认的 TMDB 季；整剧映射时为 nil。
   let tmdbSeason: Int?
+  /// 来源条目自己明确带的季号；整剧卡片或电影为 nil。
+  /// 整剧映射没有确认 TMDB 季时用它避免把第二季条目填到第一季。
+  let sourceSeason: Int?
+
+  init(
+    source: String,
+    mediaID: String,
+    sourceType: String,
+    tmdbID: Int,
+    tmdbType: String,
+    tmdbSeason: Int?,
+    sourceSeason: Int? = nil
+  ) {
+    self.source = source
+    self.mediaID = mediaID
+    self.sourceType = sourceType
+    self.tmdbID = tmdbID
+    self.tmdbType = tmdbType
+    self.tmdbSeason = tmdbSeason
+    self.sourceSeason = sourceSeason
+  }
 
   var identity: MediaIdentity {
     MediaIdentity(source: source, mediaId: mediaID)
@@ -428,8 +449,11 @@ nonisolated struct TMDBRouteOrigin: Equatable, Hashable {
     doubanMediaType ?? sourceType
   }
 
-  /// 当前页的季能否直接使用来源条目：电影始终可以；电视剧必须等于确认的 TMDB 季，
-  /// 整剧映射（没有确认季）只在第 1 季可以用。
+  /// 当前页的季能否直接使用来源条目。
+  ///
+  /// 电影始终可以；电视剧优先按后端确认的 TMDB 季精确匹配。整剧映射没有确认季时，
+  /// 来源条目明确带季号的只在同一季号使用；来源没有明确季号才沿用「第 1 季」的整剧规则。
+  /// 这样第二季卡片即使只拿到整剧关系，也不会把来源内容填到第一季。
   func canUseSourceSeason(_ season: Int?) -> Bool {
     switch tmdbType.lowercased() {
     case "movie":
@@ -437,6 +461,10 @@ nonisolated struct TMDBRouteOrigin: Equatable, Hashable {
     case "tv":
       guard let season, season >= 0 else { return false }
       if let tmdbSeason { return season == tmdbSeason }
+      if let sourceSeason {
+        guard sourceSeason >= 1 else { return false }
+        return season == sourceSeason
+      }
       return season == 1
     default:
       return false

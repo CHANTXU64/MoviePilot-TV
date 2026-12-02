@@ -2602,7 +2602,7 @@ class APIService: ObservableObject {
     guard let source = MediaIdentifier.normalizeSource(source),
       source == "bangumi" || source == "anilist",
       let mediaID = MediaIdentifier.normalizedString(mediaID),
-      let encodedID = mediaID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
+      let encodedID = encodeMediaIDPathSegment(mediaID)
     else { return nil }
     return "\(source)/recommend/\(encodedID)"
   }

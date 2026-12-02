@@ -120,8 +120,18 @@ final class DoubanDiscussionRequestTests: XCTestCase {
     )
   }
 
-  // MARK: - 头像
+  /// Bangumi / AniList 推荐 ID 也按单个路径段编码，不能把 `/` 写进路径。
+  func testSourceRecommendationPathEncodesSinglePathSegment() {
+    XCTAssertEqual(
+      APIService.sourceRecommendationPath(source: "bangumi", mediaID: "12/34"),
+      "bangumi/recommend/12%2F34")
+    XCTAssertEqual(
+      APIService.sourceRecommendationPath(source: "anilist", mediaID: "154 587"),
+      "anilist/recommend/154%20587")
+    XCTAssertNil(APIService.sourceRecommendationPath(source: "douban", mediaID: "123"))
+  }
 
+  // MARK: - 头像
   /// 豆瓣头像必须经后端图片代理，直连豆瓣 CDN 会 418。
   func testCommentAvatarUsesBackendImageProxy() throws {
     service.useImageCache = false

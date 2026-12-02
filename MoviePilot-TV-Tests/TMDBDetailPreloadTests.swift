@@ -49,6 +49,67 @@ final class TMDBDetailPreloadTests: XCTestCase {
     XCTAssertEqual(entry.loadingPosterURL, source.imageURLs.poster)
   }
 
+  /// 来源季直用规则：确认季优先；整剧关系下，来源明确带季的只用同一季号，避免第二季填第一季。
+  func testRouteOriginSeasonRules() {
+    func origin(
+      tmdbType: String, tmdbSeason: Int? = nil, sourceSeason: Int? = nil
+    ) -> TMDBRouteOrigin {
+      TMDBRouteOrigin(
+        source: "douban", mediaID: "123", sourceType: tmdbType, tmdbID: 456,
+        tmdbType: tmdbType, tmdbSeason: tmdbSeason, sourceSeason: sourceSeason)
+    }
+
+    let movie = origin(tmdbType: "movie", sourceSeason: 2)
+    XCTAssertTrue(movie.canUseSourceSeason(1))
+    XCTAssertTrue(movie.canUseSourceSeason(2))
+
+    let confirmed = origin(tmdbType: "tv", tmdbSeason: 3, sourceSeason: 2)
+    XCTAssertTrue(confirmed.canUseSourceSeason(3))
+    XCTAssertFalse(confirmed.canUseSourceSeason(2))
+    XCTAssertFalse(confirmed.canUseSourceSeason(1))
+
+    let seasonTwo = origin(tmdbType: "tv", sourceSeason: 2)
+    XCTAssertFalse(seasonTwo.canUseSourceSeason(1), "第二季来源不能填第一季")
+    XCTAssertTrue(seasonTwo.canUseSourceSeason(2), "同季号仍可直接使用")
+    XCTAssertFalse(seasonTwo.canUseSourceSeason(3))
+
+    let seasonOne = origin(tmdbType: "tv", sourceSeason: 1)
+    XCTAssertTrue(seasonOne.canUseSourceSeason(1))
+    XCTAssertFalse(seasonOne.canUseSourceSeason(2))
+
+    let wholeShow = origin(tmdbType: "tv")
+    XCTAssertTrue(wholeShow.canUseSourceSeason(1))
+    XCTAssertFalse(wholeShow.canUseSourceSeason(2))
+
+    let specials = origin(tmdbType: "tv", sourceSeason: 0)
+    XCTAssertFalse(specials.canUseSourceSeason(0))
+    XCTAssertFalse(specials.canUseSourceSeason(1))
+  }
+
+  /// 完整详情丢季时才用卡片季查询映射；详情自带季或身份/类型不一致时仍用详情。
+  func testMappingMediaOnlyFallsBackToCardSeasonWhenDetailDropsIt() {
+    let detail = MediaInfo(
+      douban_id: "123", source: "douban", title: "测试剧", type: "电视剧")
+    let card = MediaInfo(
+      douban_id: "123", source: "douban", media_id: "123",
+      title: "测试剧", type: "电视剧", season: 2)
+    XCTAssertEqual(
+      MediaActionHandler.mappingMedia(for: detail, card: card).id, card.id)
+
+    var detailWithSeason = detail
+    detailWithSeason = MediaInfo(
+      douban_id: "123", source: "douban", title: "测试剧", type: "电视剧", season: 1)
+    XCTAssertEqual(
+      MediaActionHandler.mappingMedia(for: detailWithSeason, card: card).id,
+      detailWithSeason.id)
+
+    let otherType = MediaInfo(
+      douban_id: "123", source: "douban", media_id: "123",
+      title: "测试剧", type: "电影", season: 2)
+    XCTAssertEqual(
+      MediaActionHandler.mappingMedia(for: detail, card: otherType).id, detail.id)
+  }
+
   /// 来源信息只用于本机导航：不参与 id/相等判断，也不编码进请求体。
   @MainActor
   func testRouteOriginDoesNotAffectIdentityOrEncoding() throws {
@@ -68,7 +129,7 @@ final class TMDBDetailPreloadTests: XCTestCase {
     XCTAssertEqual(decoded.id, base.id)
   }
 
-  /// 冷态长按自带 tmdb_id 的豆瓣卡片：目标带来源信息；传入预载名称识别得到的裸 tmdbId 时不带。
+  /// 冷态长按自带 tmdb_id 的豆瓣卡片：目标带来源信息；只有条目没有编号时才用预载名称识别的裸 tmdbId。
   @MainActor
   func testItemTMDBIDCarriesRouteOriginButBarePreloadIDDoesNot() async throws {
     let item = MediaInfo(
@@ -77,14 +138,74 @@ final class TMDBDetailPreloadTests: XCTestCase {
     let handler = MediaActionHandler()
 
     let direct = await handler.getTMDBJumpTarget(for: item)
-    let bare = await handler.getTMDBJumpTarget(for: item, targetTmdbId: 789)
+    let both = await handler.getTMDBJumpTarget(for: item, targetTmdbId: 789)
+    let bareItem = MediaInfo(
+      douban_id: "123", source: "douban", media_id: "123",
+      title: "测试电影", type: "电影")
+    let bare = await handler.getTMDBJumpTarget(for: bareItem, targetTmdbId: 789)
 
     XCTAssertEqual(direct?.tmdb_id, 456)
     XCTAssertEqual(direct?.tmdbRouteOrigin?.source, "douban")
     XCTAssertEqual(direct?.tmdbRouteOrigin?.mediaID, "123")
     XCTAssertEqual(direct?.tmdbRouteOrigin?.tmdbID, 456)
+    XCTAssertEqual(both?.tmdb_id, 456, "条目自带的已确认编号优先于预载裸编号")
+    XCTAssertEqual(both?.tmdbRouteOrigin?.source, "douban")
     XCTAssertEqual(bare?.tmdb_id, 789)
     XCTAssertNil(bare?.tmdbRouteOrigin, "名称识别/预载给出的裸 tmdbId 不能挂来源")
+  }
+
+  /// 预载目标只有在带来源、或条目自身也没有编号时才可直接复用；
+  /// 裸名称目标不能压过条目自带的已确认 tmdb_id。
+  func testPreloadedTargetReuseRules() {
+    let item = MediaInfo(
+      tmdb_id: 456, douban_id: "123", source: "douban", media_id: "123",
+      title: "测试电影", type: "电影")
+    let nameTarget = MediaInfo(
+      tmdb_id: 789, title: "名称识别结果", type: "电影")
+    XCTAssertFalse(
+      MediaActionHandler.canReusePreloadedTarget(nameTarget, confirmedMedia: item))
+
+    var mappingTarget = nameTarget
+    mappingTarget.tmdbRouteOrigin = TMDBRouteOrigin(
+      source: "douban", mediaID: "123", sourceType: "movie", tmdbID: 789,
+      tmdbType: "movie", tmdbSeason: nil)
+    XCTAssertTrue(
+      MediaActionHandler.canReusePreloadedTarget(mappingTarget, confirmedMedia: item))
+
+    let itemWithoutTMDBID = MediaInfo(
+      douban_id: "123", source: "douban", media_id: "123",
+      title: "测试电影", type: "电影")
+    XCTAssertTrue(
+      MediaActionHandler.canReusePreloadedTarget(
+        nameTarget, confirmedMedia: itemWithoutTMDBID))
+  }
+
+  /// 条目自带 tmdb_id 的剧集卡片也要保留来源季，避免第二季卡片填第一季。
+  @MainActor
+  func testTVItemTMDBIDCarriesSourceSeason() async throws {
+    let item = MediaInfo(
+      tmdb_id: 456, douban_id: "123", source: "douban", media_id: "123",
+      title: "测试剧", type: "电视剧", season: 2)
+
+    let target = await MediaActionHandler().getTMDBJumpTarget(for: item)
+
+    let origin = try XCTUnwrap(target?.tmdbRouteOrigin)
+    XCTAssertEqual(origin.sourceSeason, 2)
+    XCTAssertFalse(origin.canUseSourceSeason(1))
+    XCTAssertTrue(origin.canUseSourceSeason(2))
+  }
+
+  /// 非法的来源原生 ID（如 `"0"`）不能挂来源，也不能拿去请求豆瓣接口。
+  @MainActor
+  func testZeroSourceIDDoesNotCarryRouteOrigin() async throws {
+    let item = MediaInfo(
+      tmdb_id: 456, douban_id: "0", source: "douban", media_id: "0",
+      title: "测试电影", type: "电影")
+
+    let target = await MediaActionHandler().getTMDBJumpTarget(for: item)
+
+    XCTAssertEqual(target?.tmdb_id, 456)
+    XCTAssertNil(target?.tmdbRouteOrigin)
   }
 
   /// 插件等非豆瓣/Bangumi/AniList 来源自带 tmdb_id 时也不挂来源。

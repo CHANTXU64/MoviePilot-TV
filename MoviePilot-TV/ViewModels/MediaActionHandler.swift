@@ -314,24 +314,27 @@ class MediaActionHandler: ObservableObject {
   ///   搜索，避免识别提示与结果跳转同时发生。
   /// - Parameter useSharedMapping: 是否先用非 TMDB 来源到 TMDB 的映射关系（共享映射、按需查找）。
   ///   「搜索资源」这类不依赖 TMDB 目标的入口传 `false`，避免为辅助查询多等。
+  /// - Parameter mappingMedia: 查询映射时使用的条目。完整详情只返回整剧时传卡片，保留卡片明确的季；
+  ///   名称识别仍用 `item` 的片名和年份。
   func getTMDBJumpTarget(
     for item: MediaInfo,
     targetTmdbId: Int? = nil,
     notifyWhenUnrecognized: Bool = true,
-    useSharedMapping: Bool = true
+    useSharedMapping: Bool = true,
+    mappingMedia: MediaInfo? = nil
   ) async -> MediaInfo? {
     let snapshot = apiService.sessionSnapshot()
     let validTargetTmdbId = MediaIdentifier.validNumericIdentifier(targetTmdbId)
     let validItemTmdbId = MediaIdentifier.validNumericIdentifier(item.tmdb_id)
-    // 两种编号的来路不同：targetTmdbId 是预载名称识别给出的裸编号，item.tmdb_id 是条目
-    // 自带、后端已确认过关系的编号。分开记，只有后者能带来源条目。
+    // 条目自带的合法 tmdb_id 是后端已确认过的身份，优先于预载名称识别给出的裸编号。
+    // 只有条目本身没有编号时才使用 targetTmdbId。
     var tmdbIdToUse: Int?
     var usesItemTmdbId = false
-    if let validTargetTmdbId {
-      tmdbIdToUse = validTargetTmdbId
-    } else if let validItemTmdbId {
+    if let validItemTmdbId {
       tmdbIdToUse = validItemTmdbId
       usesItemTmdbId = true
+    } else if let validTargetTmdbId {
+      tmdbIdToUse = validTargetTmdbId
     }
 
     if tmdbIdToUse == nil {
@@ -341,7 +344,10 @@ class MediaActionHandler: ObservableObject {
       // 先用映射关系；映射没有结果（含查找失败）时，照旧按名称识别。
       if useSharedMapping {
         do {
-          if let target = try await Self.mappedTMDBTarget(for: item, apiService: apiService) {
+          let mappingItem = mappingMedia ?? item
+          if let target = try await Self.mappedTMDBTarget(
+            for: mappingItem, apiService: apiService)
+          {
             guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return nil }
             return target.target
           }
@@ -542,10 +548,29 @@ class MediaActionHandler: ObservableObject {
         sourceType: mapping.type,
         tmdbID: mapping.tmdb_id,
         tmdbType: mapping.tmdb_type,
-        tmdbSeason: targetSeason
+        tmdbSeason: targetSeason,
+        sourceSeason: request.season
       )
     }
     return TMDBTargetResolution(origin: request.identity, target: target)
+  }
+
+  /// 预载目标能否直接入栈：带来源的目标是后端确认过的映射；没有来源的裸名称目标
+  /// 只有在条目自身也没有合法 `tmdb_id` 时才能复用，否则必须重新按条目身份解析。
+  nonisolated static func canReusePreloadedTarget(
+    _ target: MediaInfo, confirmedMedia: MediaInfo
+  ) -> Bool {
+    target.tmdbRouteOrigin != nil
+      || MediaIdentifier.validNumericIdentifier(confirmedMedia.tmdb_id) == nil
+  }
+
+  /// 查询映射时用哪一份条目：完整详情只返回整剧时保留卡片明确带的季；
+  /// 片名、年份等识别信息仍由调用方使用完整详情。
+  nonisolated static func mappingMedia(for detail: MediaInfo, card: MediaInfo) -> MediaInfo {
+    let keepsCardSeason =
+      detail.season == nil && card.season != nil
+      && detail.identity == card.identity && detail.type == card.type
+    return keepsCardSeason ? card : detail
   }
 
   /// 条目自带合法 TMDB 编号时，给导航目标挂上来源身份。
@@ -554,7 +579,7 @@ class MediaActionHandler: ObservableObject {
     guard let identity = item.identity,
       let source = MediaIdentifier.normalizeSource(identity.source),
       APIService.tmdbConvertibleSources.contains(source),
-      let mediaID = MediaIdentifier.normalizedString(identity.mediaId),
+      let mediaID = MediaIdentifier.truthySourceIdentifier(identity.mediaId),
       let sourceType = MediaIdentifier.normalizedString(item.type),
       let tmdbType = normalizedTMDBType(item.type)
     else { return nil }
@@ -564,7 +589,8 @@ class MediaActionHandler: ObservableObject {
       sourceType: sourceType,
       tmdbID: tmdbId,
       tmdbType: tmdbType,
-      tmdbSeason: nil
+      tmdbSeason: nil,
+      sourceSeason: item.season
     )
   }
 

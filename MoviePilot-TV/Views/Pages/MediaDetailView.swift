@@ -1381,6 +1381,7 @@ struct MediaDetailView: View {
                 MediaIdentifier.validNumericIdentifier(preloadedTarget?.tmdb_id)
                 ?? MediaIdentifier.validNumericIdentifier(preloadTask.tmdbId)
                 ?? MediaIdentifier.validNumericIdentifier(viewModel.detail.tmdb_id)
+                ?? MediaIdentifier.validNumericIdentifier(preloadTask.partialMedia.tmdb_id)
               let isButtonLoading =
                 targetTmdbId == nil
                 && (!preloadTask.isTmdbRecognitionFinished || preloadTask.isOpenedDetailTMDBPending)
@@ -1394,8 +1395,15 @@ struct MediaDetailView: View {
                   // 识别还没结束时等它的结果，不另起一次；按钮一直在转圈。
                   if waitsForIdentification { await preloadTask.waitForTMDBIdentification() }
                   guard !Task.isCancelled else { return }
+                  // 完整详情可能丢了卡片自带的编号；两者任一确认过都按条目身份处理。
+                  let confirmedMedia =
+                    MediaIdentifier.validNumericIdentifier(viewModel.detail.tmdb_id) != nil
+                    ? viewModel.detail : preloadTask.partialMedia
                   let target: MediaInfo?
-                  if let preloadedTarget = preloadTask.tmdbTarget {
+                  if let preloadedTarget = preloadTask.tmdbTarget,
+                    MediaActionHandler.canReusePreloadedTarget(
+                      preloadedTarget, confirmedMedia: confirmedMedia)
+                  {
                     target = preloadedTarget
                   } else if waitsForIdentification,
                     preloadTask.isTMDBUnrecognized(for: viewModel.detail)
@@ -1405,12 +1413,14 @@ struct MediaDetailView: View {
                     target = nil
                   } else {
                     // 刚等完的识别已查过映射，这里只按名称识别，不再等一次按需查找。
-                    // 只把预载名称识别得到的裸 tmdbId 传进去；条目自带的 tmdb_id 由
-                    // getTMDBJumpTarget 按「条目身份」处理，才能带上来源信息。
+                    // 条目自带 tmdb_id 时由 getTMDBJumpTarget 按条目身份处理并带来源；
+                    // 只有条目没有编号时才使用预载名称识别得到的裸 tmdbId。
                     target = await mediaActionHandler.getTMDBJumpTarget(
-                      for: viewModel.detail,
+                      for: confirmedMedia,
                       targetTmdbId: MediaIdentifier.validNumericIdentifier(preloadTask.tmdbId),
-                      useSharedMapping: !waitsForIdentification
+                      useSharedMapping: !waitsForIdentification,
+                      mappingMedia: MediaActionHandler.mappingMedia(
+                        for: confirmedMedia, card: preloadTask.partialMedia)
                     )
                   }
                   if let target {

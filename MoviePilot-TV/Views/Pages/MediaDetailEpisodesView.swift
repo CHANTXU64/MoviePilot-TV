@@ -1160,6 +1160,27 @@ enum MediaDetailEpisodeSeasons {
     return season
   }
 
+  /// 打开详情时剧集行先选哪一季，同时供豆瓣来源解析使用。
+  ///
+  /// 先用映射确认/导航给出的 TMDB 季；没有时，来源卡片明确带的季优先于媒体库最新季。
+  /// 这不写入 `tmdbSeasonHint`，也不改变四个入口打开哪一页的策略；只避免未确认季时
+  /// 媒体库的最新季把来源卡片的季覆盖掉。
+  static func initialSeason(
+    for detail: MediaInfo,
+    routeMedia: MediaInfo,
+    routeOrigin: TMDBRouteOrigin? = nil
+  ) -> Int? {
+    if let season = navigationSeason(for: detail, routeMedia: routeMedia) { return season }
+    guard routeMedia.type == "电视剧",
+      let origin = routeOrigin ?? routeMedia.tmdbRouteOrigin,
+      origin.tmdbType.lowercased() == "tv",
+      origin.tmdbID == MediaIdentifier.validNumericIdentifier(detail.tmdb_id),
+      let sourceSeason = origin.sourceSeason,
+      sourceSeason >= 1
+    else { return nil }
+    return sourceSeason
+  }
+
   static func needsLookup(_ seasons: [TmdbSeason], media: MediaInfo) -> Bool {
     if seasons.isEmpty { return true }
     guard let expected = media.reportedSeasonCount else { return false }
