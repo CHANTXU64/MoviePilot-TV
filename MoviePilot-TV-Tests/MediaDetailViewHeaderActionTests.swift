@@ -42,6 +42,19 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
     XCTAssertNil(selected.tmdb_id)
   }
 
+  /// 预载名称目标不能压过完整详情里的有效编号。
+  @MainActor
+  func testPreloadedNameTargetDoesNotOverrideFullDetailID() {
+    let fullDetail = MediaInfo(
+      tmdb_id: 456, title: "完整详情", type: "电视剧")
+    let nameTarget = MediaInfo(
+      tmdb_id: 209867, title: "名称识别", type: "电视剧")
+
+    XCTAssertNil(
+      MediaDetailView.heroPreloadedJumpTarget(
+        preloadedTarget: nameTarget, targetMedia: fullDetail))
+  }
+
   /// 预载已有带来源的映射目标时，Hero 直接复用，不再重新识别。
   @MainActor
   func testHeroPreloadedMappingTargetIsReused() {

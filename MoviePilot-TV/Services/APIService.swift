@@ -2597,11 +2597,13 @@ class APIService: ObservableObject {
     return try await fetchRecommend(path: path, page: page)
   }
 
-  /// Bangumi / AniList 推荐路径。媒体 ID 按单个路径段编码一次。
+  /// Bangumi / AniList 推荐路径。后端要求纯数字 ID；含分隔符的 ID 直接拒绝，
+  /// 避免 URLComponents 重建路径时把 %2F 还原成多段。
   static func sourceRecommendationPath(source: String, mediaID: String) -> String? {
     guard let source = MediaIdentifier.normalizeSource(source),
       source == "bangumi" || source == "anilist",
       let mediaID = MediaIdentifier.normalizedString(mediaID),
+      mediaID.allSatisfy({ $0.isASCII && $0.isNumber }),
       let encodedID = encodeMediaIDPathSegment(mediaID)
     else { return nil }
     return "\(source)/recommend/\(encodedID)"

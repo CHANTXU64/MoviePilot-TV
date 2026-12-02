@@ -107,15 +107,20 @@ struct MediaContextMenuItems: View {
             let preloadTask = APIService.shared.mediaPreloader.getTask(for: item)
             let preloadedTarget = preloadTask?.tmdbTarget
             let preloadedTmdbId = MediaIdentifier.validNumericIdentifier(preloadTask?.tmdbId)
+            let detail = preloadTask?.fullDetail ?? item
+            // 和详情页头部同一套目标选择：完整详情的有效编号优先于名称识别结果。
+            let targetMedia = MediaDetailView.heroTMDBTargetMedia(detail: detail, card: item)
             let target: MediaInfo?
-            if let preloadedTarget,
-              MediaActionHandler.canReusePreloadedTarget(preloadedTarget, confirmedMedia: item)
+            if let reused = MediaDetailView.heroPreloadedJumpTarget(
+              preloadedTarget: preloadedTarget, targetMedia: targetMedia)
             {
-              target = preloadedTarget
+              target = reused
             } else {
               target = await mediaActionHandler.getTMDBJumpTarget(
-                for: item,
-                targetTmdbId: preloadedTmdbId
+                for: targetMedia,
+                targetTmdbId: preloadedTmdbId,
+                mappingMedia: MediaActionHandler.mappingMedia(for: detail, card: item),
+                routeSourceSeason: MediaActionHandler.routeSourceSeason(for: detail, card: item)
               )
             }
             if let target {

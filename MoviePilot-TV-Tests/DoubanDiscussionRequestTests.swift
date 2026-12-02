@@ -120,14 +120,16 @@ final class DoubanDiscussionRequestTests: XCTestCase {
     )
   }
 
-  /// Bangumi / AniList 推荐 ID 也按单个路径段编码，不能把 `/` 写进路径。
-  func testSourceRecommendationPathEncodesSinglePathSegment() {
+  /// Bangumi / AniList 推荐 ID 只接受纯数字，避免 URL 重建时把编码的分隔符还原成多段。
+  func testSourceRecommendationPathRequiresNumericID() {
     XCTAssertEqual(
-      APIService.sourceRecommendationPath(source: "bangumi", mediaID: "12/34"),
-      "bangumi/recommend/12%2F34")
+      APIService.sourceRecommendationPath(source: "bangumi", mediaID: "456"),
+      "bangumi/recommend/456")
     XCTAssertEqual(
-      APIService.sourceRecommendationPath(source: "anilist", mediaID: "154 587"),
-      "anilist/recommend/154%20587")
+      APIService.sourceRecommendationPath(source: "anilist", mediaID: "154587"),
+      "anilist/recommend/154587")
+    XCTAssertNil(APIService.sourceRecommendationPath(source: "bangumi", mediaID: "12/34"))
+    XCTAssertNil(APIService.sourceRecommendationPath(source: "anilist", mediaID: "154 587"))
     XCTAssertNil(APIService.sourceRecommendationPath(source: "douban", mediaID: "123"))
   }
 

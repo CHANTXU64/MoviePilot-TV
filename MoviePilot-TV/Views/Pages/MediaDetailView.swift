@@ -1437,6 +1437,8 @@ struct MediaDetailView: View {
                       targetTmdbId: MediaIdentifier.validNumericIdentifier(preloadTask.tmdbId),
                       useSharedMapping: !waitsForIdentification,
                       mappingMedia: MediaActionHandler.mappingMedia(
+                        for: viewModel.detail, card: preloadTask.partialMedia),
+                      routeSourceSeason: MediaActionHandler.routeSourceSeason(
                         for: viewModel.detail, card: preloadTask.partialMedia)
                     )
                   }

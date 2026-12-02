@@ -316,12 +316,15 @@ class MediaActionHandler: ObservableObject {
   ///   「搜索资源」这类不依赖 TMDB 目标的入口传 `false`，避免为辅助查询多等。
   /// - Parameter mappingMedia: 查询映射时使用的条目。完整详情只返回整剧时传卡片，保留卡片明确的季；
   ///   名称识别仍用 `item` 的片名和年份。
+  /// - Parameter routeSourceSeason: 条目从完整详情拿到 TMDB 编号、但完整详情丢了卡片季时，
+  ///   用它保留来源季；只影响来源信息，不替用户猜 TMDB 季。
   func getTMDBJumpTarget(
     for item: MediaInfo,
     targetTmdbId: Int? = nil,
     notifyWhenUnrecognized: Bool = true,
     useSharedMapping: Bool = true,
-    mappingMedia: MediaInfo? = nil
+    mappingMedia: MediaInfo? = nil,
+    routeSourceSeason: Int? = nil
   ) async -> MediaInfo? {
     let snapshot = apiService.sessionSnapshot()
     let validTargetTmdbId = MediaIdentifier.validNumericIdentifier(targetTmdbId)
@@ -392,7 +395,8 @@ class MediaActionHandler: ObservableObject {
     }
     var target = Self.tmdbJumpTarget(for: item, tmdbId: tmdbId)
     if usesItemTmdbId {
-      target.tmdbRouteOrigin = Self.routeOrigin(for: item, tmdbId: tmdbId)
+      target.tmdbRouteOrigin = Self.routeOrigin(
+        for: item, tmdbId: tmdbId, sourceSeason: routeSourceSeason)
     }
     return target
   }
@@ -567,15 +571,25 @@ class MediaActionHandler: ObservableObject {
   /// 查询映射时用哪一份条目：完整详情只返回整剧时保留卡片明确带的季；
   /// 片名、年份等识别信息仍由调用方使用完整详情。
   nonisolated static func mappingMedia(for detail: MediaInfo, card: MediaInfo) -> MediaInfo {
-    let keepsCardSeason =
-      detail.season == nil && card.season != nil
+    keepsCardSeason(detail: detail, card: card) ? card : detail
+  }
+
+  /// 完整详情丢了卡片季时，来源信息应使用的季；只用于目标来源，不影响 TMDB 选季。
+  nonisolated static func routeSourceSeason(for detail: MediaInfo, card: MediaInfo) -> Int? {
+    keepsCardSeason(detail: detail, card: card) ? card.season : nil
+  }
+
+  /// 完整详情只描述整剧、卡片带明确季，且两者是同一来源条目、同一类型。
+  private nonisolated static func keepsCardSeason(detail: MediaInfo, card: MediaInfo) -> Bool {
+    detail.season == nil && card.season != nil
       && detail.identity == card.identity && detail.type == card.type
-    return keepsCardSeason ? card : detail
   }
 
   /// 条目自带合法 TMDB 编号时，给导航目标挂上来源身份。
   /// 只在来源是豆瓣 / Bangumi / AniList 时生效；插件等其他来源不挂。
-  static func routeOrigin(for item: MediaInfo, tmdbId: Int) -> TMDBRouteOrigin? {
+  static func routeOrigin(
+    for item: MediaInfo, tmdbId: Int, sourceSeason: Int? = nil
+  ) -> TMDBRouteOrigin? {
     guard let identity = item.identity,
       let source = MediaIdentifier.normalizeSource(identity.source),
       APIService.tmdbConvertibleSources.contains(source),
@@ -583,6 +597,7 @@ class MediaActionHandler: ObservableObject {
       let sourceType = MediaIdentifier.normalizedString(item.type),
       let tmdbType = normalizedTMDBType(item.type)
     else { return nil }
+    let resolvedSourceSeason = sourceSeason ?? item.season
     return TMDBRouteOrigin(
       source: source,
       mediaID: mediaID,
@@ -590,8 +605,9 @@ class MediaActionHandler: ObservableObject {
       tmdbID: tmdbId,
       tmdbType: tmdbType,
       tmdbSeason: nil,
-      sourceSeason: item.season,
-      needsSeasonConfirmation: item.type == "电视剧" && (item.season ?? 0) >= 2
+      sourceSeason: resolvedSourceSeason,
+      needsSeasonConfirmation: source == "douban" && item.type == "电视剧"
+        && (resolvedSourceSeason ?? 0) >= 2
     )
   }
 

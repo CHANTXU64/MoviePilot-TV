@@ -2015,8 +2015,9 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   }
 
   /// 短评开着时，反查结果等于来源 ID 会标成来源条目；之后关开关内容仍保留。
-  func testReverseLookupMatchingSourceIDBecomesRoute() async throws {
-    setDoubanFeatureToggles(comments: true, recommendations: false)
+  /// 反查结果即使等于来源 ID，也按反查处理，继续受开关控制。
+  func testReverseLookupMatchingSourceIDStaysSwitchControlled() async throws {
+    setDoubanFeatureToggles(comments: true, recommendations: true)
     let lookups = FakeDoubanLookups()
     lookups.recognitionResult = .success("123")
     let detail = MediaInfo(
@@ -2027,10 +2028,10 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     let viewModel = makeViewModel(detail: detail, lookups: lookups, origin: origin)
 
     viewModel.applyFullDetail(detail)
-    try await waitUntil("反查命中来源") {
-      viewModel.doubanJumpTarget?.douban_id == "123"
+    try await waitUntil("反查命中") {
+      DoubanResolutionStubURLProtocol.interestCalls.contains { $0.doubanID == "123" }
     }
-    try await waitUntil("来源推荐") {
+    try await waitUntil("反查推荐") {
       viewModel.doubanRecommendPaginator.items.count == 2
     }
 
@@ -2038,8 +2039,8 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     NotificationCenter.default.post(name: .detailDoubanPreferencesDidChange, object: nil)
     try await Task.sleep(for: .milliseconds(100))
 
-    XCTAssertTrue(viewModel.hasDoubanComments)
-    XCTAssertTrue(viewModel.hasDoubanRecommendations)
+    XCTAssertFalse(viewModel.hasDoubanComments, "反查结果不能按来源条目保留")
+    XCTAssertFalse(viewModel.hasDoubanRecommendations)
     XCTAssertEqual(viewModel.doubanJumpTarget?.douban_id, "123")
   }
 
@@ -2286,6 +2287,39 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
       "详情 ID 不属于这一季且不允许反查时不能发请求")
     XCTAssertEqual(viewModel.doubanRecommendPaginator.items.count, 2)
     XCTAssertTrue(viewModel.hasDoubanRecommendations)
+  }
+
+  /// 后端版本晚到时不能耗掉唯一一次季确认：能力就绪后再补查一次。
+  func testSeasonConfirmationWaitsForBackendVersion() async throws {
+    setDoubanFeatureToggles(comments: false, recommendations: false)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.0")
+    DoubanResolutionStubURLProtocol.mappingBody = Data(
+      """
+      {"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv",
+       "season":2,"tmdb_id":456,"tmdb_type":"tv","tmdb_season":3}}
+      """.utf8)
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧")
+    let origin = routeOrigin(
+      mediaID: "123", sourceType: "tv", tmdbID: 456, tmdbType: "tv",
+      tmdbSeason: nil, sourceSeason: 2, needsSeasonConfirmation: true)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups, origin: origin)
+
+    viewModel.applyFullDetail(detail)
+    try await Task.sleep(for: .milliseconds(150))
+    XCTAssertNil(viewModel.tmdbRouteOrigin?.tmdbSeason, "版本未知时确认不能算已请求")
+
+    // 版本变化本身不能让页面发请求：补查只走视图在 allowsRequests 下调用的加载入口。
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    try await Task.sleep(for: .milliseconds(150))
+    XCTAssertNil(viewModel.tmdbRouteOrigin?.tmdbSeason, "设置变化不能绕过页面门禁直接发起确认")
+
+    // 视图的 onChange(canLoadDoubanDiscussion) 在版本到达后调用这个入口。
+    viewModel.loadDoubanDiscussionIfNeeded()
+    try await waitUntil("版本到达后补查季") {
+      viewModel.tmdbRouteOrigin?.tmdbSeason == 3
+    }
   }
 
   /// 作废时豆瓣推荐分页器也要清空。

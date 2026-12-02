@@ -180,6 +180,39 @@ final class TMDBDetailPreloadTests: XCTestCase {
         nameTarget, confirmedMedia: itemWithoutTMDBID))
   }
 
+  /// 完整详情带 TMDB 编号但丢了卡片季时，来源信息仍保留卡片季，不按整剧填第一季。
+  @MainActor
+  func testFullDetailTMDBIDKeepsCardSourceSeason() async throws {
+    let detail = MediaInfo(
+      tmdb_id: 456, douban_id: "123", source: "douban",
+      title: "测试剧", type: "电视剧")
+    let card = MediaInfo(
+      tmdb_id: 456, douban_id: "123", source: "douban", media_id: "123",
+      title: "测试剧", type: "电视剧", season: 2)
+
+    let target = await MediaActionHandler().getTMDBJumpTarget(
+      for: detail,
+      routeSourceSeason: MediaActionHandler.routeSourceSeason(for: detail, card: card))
+
+    let origin = try XCTUnwrap(target?.tmdbRouteOrigin)
+    XCTAssertEqual(origin.sourceSeason, 2)
+    XCTAssertTrue(origin.needsSeasonConfirmation)
+    XCTAssertFalse(origin.canUseSourceSeason(1))
+  }
+
+  /// Bangumi / AniList 的季确认没有消费者，不应触发后台映射查询。
+  @MainActor
+  func testAniListCardDoesNotNeedSeasonConfirmation() async throws {
+    let item = MediaInfo(
+      tmdb_id: 456, anilist_id: 8, source: "anilist", media_id: "8",
+      title: "测试剧", type: "电视剧", season: 2)
+
+    let target = await MediaActionHandler().getTMDBJumpTarget(for: item)
+
+    XCTAssertEqual(target?.tmdbRouteOrigin?.sourceSeason, 2)
+    XCTAssertEqual(target?.tmdbRouteOrigin?.needsSeasonConfirmation, false)
+  }
+
   /// 条目自带 tmdb_id 的剧集卡片也要保留来源季，避免第二季卡片填第一季。
   @MainActor
   func testTVItemTMDBIDCarriesSourceSeason() async throws {

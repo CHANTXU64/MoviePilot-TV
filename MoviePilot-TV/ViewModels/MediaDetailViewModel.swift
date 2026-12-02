@@ -590,7 +590,11 @@ class MediaDetailViewModel: ObservableObject {
   /// - 条件在调用时重新求值，「设置晚到」时后续调用仍能补发；发起后不再重发。
   /// - 调用方负责 `allowsRequests` 门禁：启动会话准备期间不得调用。
   func loadDoubanDiscussionIfNeeded() {
-    guard hasAppliedFullDetail, canResolveDoubanSources else { return }
+    guard hasAppliedFullDetail else { return }
+    // 版本晚到时也在这里补一次来源季确认；能力未就绪不会标记为已请求。
+    // 只走这个入口（视图在 allowsRequests 下调用），不订阅设置变化，后台页面不能被通知拉起请求。
+    confirmRouteSeasonIfNeeded()
+    guard canResolveDoubanSources else { return }
     // 电视剧还不知道看的是哪一季时先不解析：豆瓣按季分条目，没有季号的外部查询分不出第一季和第二季。
     // 剧集行挂载后会把实际季报上来（`doubanSeasonDidChange`），由它触发解析；
     // 详情自带豆瓣条目且不是从豆瓣卡片进来时，条目本来就是固定的。
@@ -1174,7 +1178,7 @@ class MediaDetailViewModel: ObservableObject {
         if let doubanID = try await lookups.doubanID(imdbID: imdbID) {
           guard apiService.isSessionUnchanged(from: snapshot) else { return .stale }
           return .resolved(
-            resolvedLookup(
+            DoubanDiscussionResolution(
               doubanID: doubanID, mediaType: mediaType, season: season, origin: .imdb))
         }
       } catch is CancellationError {
@@ -1198,7 +1202,7 @@ class MediaDetailViewModel: ObservableObject {
       {
         guard apiService.isSessionUnchanged(from: snapshot) else { return .stale }
         return .resolved(
-          resolvedLookup(
+          DoubanDiscussionResolution(
             doubanID: doubanID, mediaType: mediaType, season: season, origin: .recognition))
       }
     } catch is CancellationError {
@@ -1224,34 +1228,6 @@ class MediaDetailViewModel: ObservableObject {
       belongsToCurrentSeason = detail.season != nil && detail.season == season
     }
     return belongsToCurrentSeason ? doubanID : nil
-  }
-
-  /// 反查命中的豆瓣 ID 与来源条目相同时，结果按来源条目处理：
-  /// 之后关掉短评开关仍保留，推荐也继续按来源条目请求。
-  private func resolvedLookup(
-    doubanID: String,
-    mediaType: String,
-    season: Int?,
-    origin: DoubanDiscussionResolution.Origin
-  ) -> DoubanDiscussionResolution {
-    if let routeOrigin = tmdbRouteOrigin, routeOrigin.source == "douban",
-      routeOrigin.mediaID == doubanID
-    {
-      // 已确认的来源季和当前季冲突时，不能把当前季的反查结果冒充成来源条目；
-      // 保留原来的 IMDb/名称识别来路，继续受开关控制。
-      let isConfirmedSeasonConflict =
-        routeOrigin.tmdbSeason != nil && routeOrigin.tmdbSeason != season
-      if !isConfirmedSeasonConflict {
-        return DoubanDiscussionResolution(
-          doubanID: doubanID,
-          mediaType: routeOrigin.doubanMediaType ?? mediaType,
-          season: routeOrigin.tmdbSeason ?? season,
-          origin: .route
-        )
-      }
-    }
-    return DoubanDiscussionResolution(
-      doubanID: doubanID, mediaType: mediaType, season: season, origin: origin)
   }
 
   /// 某一季的首播年：分季数据、剧目录、详情自带的季详情，谁有就用谁。
@@ -1338,11 +1314,13 @@ class MediaDetailViewModel: ObservableObject {
   private func confirmRouteSeasonIfNeeded() {
     guard hasAppliedFullDetail, !hasRequestedRouteSeasonConfirmation,
       let origin = tmdbRouteOrigin,
+      origin.source == "douban",
       origin.needsSeasonConfirmation,
       origin.tmdbType.lowercased() == "tv",
       origin.tmdbSeason == nil,
       let sourceSeason = origin.sourceSeason,
-      sourceSeason >= 2
+      sourceSeason >= 2,
+      apiService.supportsSharedMediaMapping
     else { return }
     hasRequestedRouteSeasonConfirmation = true
     let confirmationItem = MediaInfo(
