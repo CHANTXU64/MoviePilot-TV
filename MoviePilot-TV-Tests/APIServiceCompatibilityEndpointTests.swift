@@ -2011,8 +2011,9 @@ private actor CompatibilityEndpointURLProtocolStub {
   private var subscriptionLookupResponse: Data?
   private var manualMediaResponses: [String: CompatibilityEndpointStubResponse] = [:]
   private var mediaServerExistsResponse: Data?
-  private var detailLoadResponses: [String: Data] = [:]
+  private var detailLoadResponses: [String: CompatibilityEndpointStubResponse] = [:]
   private var mediaMappingResponse: Data?
+  private var mediaMappingGate: CompatibilityEndpointAsyncGate?
   private var mediaMappingMatchResponse: Data?
   private var mediaMappingMatchStatusCode: Int?
   private var mediaMappingMatchGate: CompatibilityEndpointAsyncGate?
@@ -2032,6 +2033,7 @@ private actor CompatibilityEndpointURLProtocolStub {
     mediaServerExistsResponse = nil
     detailLoadResponses.removeAll()
     mediaMappingResponse = nil
+    mediaMappingGate = nil
     mediaMappingMatchResponse = nil
     mediaMappingMatchStatusCode = nil
     mediaMappingMatchGate = nil
@@ -2045,12 +2047,16 @@ private actor CompatibilityEndpointURLProtocolStub {
     mediaMappingMatchGate = gate
   }
 
-  func setDetailLoadResponse(_ response: Data, path: String) {
-    detailLoadResponses[path] = response
+  func setDetailLoadResponse(
+    _ response: Data, path: String, waitFor gate: CompatibilityEndpointAsyncGate? = nil
+  ) {
+    detailLoadResponses[path] = CompatibilityEndpointStubResponse(
+      statusCode: 200, data: response, gate: gate)
   }
 
-  func setMediaMappingResponse(_ response: Data?) {
+  func setMediaMappingResponse(_ response: Data?, waitFor gate: CompatibilityEndpointAsyncGate? = nil) {
     mediaMappingResponse = response
+    mediaMappingGate = gate
   }
 
   func setMediaServerExistsResponse(_ response: Data?) {
@@ -2187,6 +2193,7 @@ private actor CompatibilityEndpointURLProtocolStub {
         mediaServerExistsResponse
         ?? #"{"success":true,"data":{"item":{"id":"library/42"}}}"#.data(using: .utf8)!
     } else if url.path == "/api/v1/media/mapping" {
+      if let mediaMappingGate { await mediaMappingGate.wait() }
       statusCode = 200
       data = mediaMappingResponse ?? #"{"success":true,"data":null}"#.data(using: .utf8)!
     } else if url.path == "/api/v1/media/mapping/match" {
@@ -2194,8 +2201,9 @@ private actor CompatibilityEndpointURLProtocolStub {
       statusCode = mediaMappingMatchStatusCode ?? 200
       data = mediaMappingMatchResponse ?? #"{"success":true,"data":null}"#.data(using: .utf8)!
     } else if let detailResponse = detailLoadResponses[url.path] {
-      statusCode = 200
-      data = detailResponse
+      if let gate = detailResponse.gate { await gate.wait() }
+      statusCode = detailResponse.statusCode
+      data = detailResponse.data
     } else if url.path == "/api/v1/anilist/credits/154587" {
       statusCode = 200
       data = #"[{"source":"anilist","id":95097,"name":"种崎敦美"}]"#.data(using: .utf8)!
@@ -3373,6 +3381,166 @@ final class MediaMappingTests: XCTestCase {
     XCTAssertFalse(paths.contains("/api/v1/media/mapping/match"))
   }
 
+  func testHeaderWaitsForSharedMovieMappingAndMappedSubscription() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+    let service = APIService.isolatedTestingInstance()
+    try configureSubscriber(service, backendVersion: "v3.2.7")
+    let mappingGate = CompatibilityEndpointAsyncGate()
+    let mappedLookupGate = CompatibilityEndpointAsyncGate()
+    defer {
+      Task {
+        await mappingGate.open()
+        await mappedLookupGate.open()
+      }
+    }
+    await stub.setDetailLoadResponse(
+      Data(#"{"source":"douban","douban_id":"123","title":"来源电影","type":"电影"}"#.utf8),
+      path: "/api/v1/media/123")
+    await stub.setMediaMappingResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"movie","tmdb_id":456,"tmdb_type":"movie"}}"#
+          .utf8),
+      waitFor: mappingGate)
+    let lookupPath = "/api/v1/subscribe/media/456"
+    await stub.setDetailLoadResponse(Data("[]".utf8), path: "/api/v1/subscribe")
+    await stub.setDetailLoadResponse(
+      Data(#"{"id":902,"type":"电影","tmdbid":456}"#.utf8), path: lookupPath,
+      waitFor: mappedLookupGate)
+    let item = MediaInfo(douban_id: "123", source: "douban", title: "来源电影", type: "电影")
+    let preloader = service.mediaPreloader
+    defer { preloader.tearDown() }
+    let task = try XCTUnwrap(preloader.acquireNavigation(for: item, owner: UUID()))
+    await waitUntil(timeout: 3) {
+      let paths = await stub.requestPaths()
+      return task.isDetailReady && paths.contains("/api/v1/media/mapping")
+    }
+
+    let viewModel = MediaDetailViewModel(detail: item, apiService: service)
+    viewModel.preloadTask = task
+    let didRefresh = await MediaDetailView.applyReadyPreloadedDetail(
+      from: task, to: viewModel, hasRefreshedSubscription: false)
+    XCTAssertTrue(didRefresh)
+    XCTAssertEqual(task.isSubscribed, false)
+    XCTAssertTrue(
+      MediaDetailView.blocksHeaderSubscribe(
+        detail: viewModel.detail, isUnsubscribing: false, preloadTask: task), "共享映射还没返回")
+
+    await mappingGate.open()
+    await waitUntil(timeout: 3) { await stub.requestPaths().contains(lookupPath) }
+    XCTAssertEqual(task.mappedMovieTarget(for: viewModel.detail)?.tmdb_id, 456)
+    XCTAssertTrue(
+      MediaDetailView.blocksHeaderSubscribe(
+        detail: viewModel.detail, isUnsubscribing: false, preloadTask: task), "正按映射编号补查订阅")
+
+    await mappedLookupGate.open()
+    await waitUntil(timeout: 3) { task.isSubscribed == true }
+    XCTAssertEqual(task.isSubscribed, true)
+    XCTAssertFalse(
+      MediaDetailView.blocksHeaderSubscribe(
+        detail: viewModel.detail, isUnsubscribing: false, preloadTask: task))
+  }
+
+  func testHeaderWaitsForOpenedMatchAfterSourceSubscriptionLookupFails() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+    let service = APIService.isolatedTestingInstance()
+    try configureSubscriber(service, backendVersion: "v3.2.9")
+    let matchGate = CompatibilityEndpointAsyncGate()
+    defer { Task { await matchGate.open() } }
+    await stub.setDetailLoadResponse(
+      Data(#"{"source":"douban","douban_id":"123","title":"来源电影","type":"电影"}"#.utf8),
+      path: "/api/v1/media/123")
+    let sourceLookupPath = "/api/v1/subscribe/media/123"
+    await stub.setDetailLoadResponse(Data(#"{"id":"bad"}"#.utf8), path: sourceLookupPath)
+    await stub.setMediaMappingMatchResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"movie","tmdb_id":456,"tmdb_type":"movie"}}"#
+          .utf8),
+      waitFor: matchGate)
+    await stub.setDetailLoadResponse(
+      Data(#"{"id":902,"type":"电影","tmdbid":456}"#.utf8), path: "/api/v1/subscribe/media/456")
+    let item = MediaInfo(douban_id: "123", source: "douban", title: "来源电影", type: "电影")
+    let preloader = service.mediaPreloader
+    defer { preloader.tearDown() }
+    let task = try XCTUnwrap(preloader.acquireNavigation(for: item, owner: UUID()))
+    await waitUntil(timeout: 3) {
+      task.hasFinishedDirectSubscriptionCheck && task.isOpenedDetailTMDBPending
+    }
+    XCTAssertTrue(task.hasFinishedDirectSubscriptionCheck)
+    XCTAssertNil(task.isSubscribed)
+    let detail = try XCTUnwrap(task.fullDetail)
+    let match = Task { await task.matchTMDBForOpenedDetail(detail) }
+    await waitUntil(timeout: 3) { await stub.requestPaths().contains("/api/v1/media/mapping/match") }
+    await stub.setDetailLoadResponse(Data("{}".utf8), path: sourceLookupPath)
+
+    let viewModel = MediaDetailViewModel(detail: detail, apiService: service)
+    viewModel.preloadTask = task
+    var openedSubscribeForm = false
+    if !MediaDetailView.blocksHeaderSubscribe(
+      detail: detail, isUnsubscribing: false, preloadTask: task)
+    {
+      await MediaDetailView.performHeaderSubscribeAction(
+        isSubscribed: viewModel.isSubscribed,
+        refreshSubscribedState: {
+          await viewModel.refreshSubscriptionStatus() ? viewModel.isSubscribed : nil
+        },
+        showUnsubscribeConfirm: { XCTFail("还在查找时不打开确认") },
+        startSubscribe: { openedSubscribeForm = true })
+    }
+    XCTAssertFalse(openedSubscribeForm, "来源查询失败后，映射查找仍可能发现已有订阅")
+
+    await matchGate.open()
+    await match.value
+    XCTAssertEqual(task.isSubscribed, true)
+    XCTAssertFalse(
+      MediaDetailView.blocksHeaderSubscribe(detail: detail, isUnsubscribing: false, preloadTask: task))
+  }
+
+  func testSameAccountReloginDuringOpenedMatchEndsSubscriptionPending() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+    let service = APIService.isolatedTestingInstance()
+    try configureSubscriber(service, backendVersion: "v3.2.9")
+    let account = try XCTUnwrap(service.currentUser)
+    await stub.setDetailLoadResponse(
+      Data(#"{"source":"douban","douban_id":"123","title":"来源电影","type":"电影"}"#.utf8),
+      path: "/api/v1/media/123")
+    let matchGate = CompatibilityEndpointAsyncGate()
+    await stub.setMediaMappingMatchResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"movie","tmdb_id":456,"tmdb_type":"movie"}}"#
+          .utf8),
+      waitFor: matchGate)
+    let item = MediaInfo(douban_id: "123", source: "douban", title: "来源电影", type: "电影")
+    let preloader = service.mediaPreloader
+    defer { preloader.tearDown() }
+    let task = try XCTUnwrap(preloader.acquireNavigation(for: item, owner: UUID()))
+    await waitUntil(timeout: 3) { task.isSubscribed != nil }
+    let detail = try XCTUnwrap(task.fullDetail)
+    let match = Task { await task.matchTMDBForOpenedDetail(detail) }
+    await waitUntil(timeout: 3) { await stub.requestPaths().contains("/api/v1/media/mapping/match") }
+    XCTAssertTrue(task.isDirectSubscriptionStatusPending)
+
+    // 同账号重登：页面身份不变，页面任务不会按媒体 ID 重启查找。
+    service.replaceSessionForTesting(
+      baseURL: "https://compatibility-endpoint-tests.local", token: "token-2", currentUser: account)
+    await matchGate.open()
+    await match.value
+
+    XCTAssertFalse(task.isDirectSubscriptionStatusPending, "查找被重登打断后按没有结果结束，不再转圈")
+    XCTAssertFalse(
+      MediaDetailView.blocksHeaderSubscribe(detail: detail, isUnsubscribing: false, preloadTask: task))
+    XCTAssertEqual(task.isSubscribed, false)
+    XCTAssertNil(task.tmdbTarget, "旧会话的查找结果不写入")
+  }
+
   func testOpenedMovieMatchRefreshesSubscriptionAndHeaderKeepsConfirmedRecordID() async throws {
     installStub()
     defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
@@ -3403,11 +3571,16 @@ final class MediaMappingTests: XCTestCase {
     await waitUntil(timeout: 3) { await stub.requestPaths().contains("/api/v1/media/mapping/match") }
     XCTAssertEqual(task.isSubscribed, false)
     XCTAssertTrue(task.isDirectSubscriptionStatusPending, "按需查找还没结束：来源编号查到的未订阅不算结论，按钮继续转圈")
+    XCTAssertTrue(
+      MediaDetailView.blocksHeaderSubscribe(detail: detail, isUnsubscribing: false, preloadTask: task),
+      "转圈期间按订阅不打开新建表单")
     await matchGate.open()
     await match.value
     XCTAssertEqual(task.isSubscribed, true)
     XCTAssertFalse(task.isDirectSubscriptionStatusPending)
     XCTAssertFalse(task.isRecheckingMappedSubscription)
+    XCTAssertFalse(
+      MediaDetailView.blocksHeaderSubscribe(detail: detail, isUnsubscribing: false, preloadTask: task))
 
     let viewModel = MediaDetailViewModel(detail: detail, apiService: service)
     viewModel.preloadTask = task

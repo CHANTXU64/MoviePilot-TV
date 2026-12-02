@@ -236,7 +236,7 @@ final class DynamicSourceBehaviorTests: XCTestCase {
     )
     let prefetchEnd = try XCTUnwrap(
       preloaderSource.range(
-        of: "private func retrieveHeroImage(_ url: URL, fallbackURL: URL?)",
+        of: "private func retrieveHeroImage(_ url: URL, fallbackURL: URL?",
         range: prefetchStart.upperBound..<preloaderSource.endIndex
       )
     )

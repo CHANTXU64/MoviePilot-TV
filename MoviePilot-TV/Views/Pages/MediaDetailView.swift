@@ -53,13 +53,16 @@ private struct MediaDetailBackgroundLayer: View {
   /// 只有属于当前背景图片 slot 的才用作第二页模糊背景。
   let backdropPreview: PageImageLifecycle.BackdropPreview?
   var role: PageImageRole = .detailBackdrop
-  /// 主背景下面垫这一页最近一张背景的模糊缩略图（不论属于哪张图）。
+  /// 主背景下面垫这一页换图前那张背景的模糊缩略图。
   var showsPreviewUnderlay = false
   /// 最底层垫的入口卡片海报，缩小后模糊，主背景和缩略图都还没有时露出它，不露底色。
   var posterUnderlayURL: URL? = nil
   /// 主背景显示出来时从下面垫着的图淡入的时长；0 为直接显示。
   var heroFadeDuration: TimeInterval = 0
   var onFailure: ((URL) -> Void)? = nil
+  /// 垫在主背景下面的缩略图：只取别的图的缩略图，当前背景自己的缩略图不换上来。
+  /// 它在原图淡入前一刻才生成，换上会让垫底图在淡入开始时先跳成新图的模糊色块。
+  @State private var underlayPreview: UIImage?
 
   /// 底层海报的长边 480 像素：模糊后放大到全屏也只是柔和的色块，解码图约 0.6MB，
   /// 不算全屏大图，内存优化下也不会和主背景凑成两张全屏图；只在当前页保留。
@@ -93,11 +96,11 @@ private struct MediaDetailBackgroundLayer: View {
         .frame(width: size.width, height: size.height)
       }
       // 主背景换了图、新图还没显示出来（下载中或加载失败）时露出上一张背景的模糊缩略图，不露黑底。
-      // 缩略图本来就由页面图片生命周期留着（长边 320 像素），不另外解码，内存优化下也不会有两张全屏大图；
-      // 新图显示出来后盖住它，生命周期随后也把它换成新图的缩略图。顶对齐，和海报背景的裁切一致。
-      if showsPreviewUnderlay, let backdropPreview {
+      // 缩略图由页面图片生命周期生成（长边 320 像素），不另外解码，内存优化下也不会有两张全屏大图；
+      // 新图淡入期间它保持不变，新图显示出来后被盖住。顶对齐，和海报背景的裁切一致。
+      if let underlayPreview {
         let size = UIScreen.main.bounds.size
-        Image(uiImage: backdropPreview.image)
+        Image(uiImage: underlayPreview)
           .resizable()
           .aspectRatio(contentMode: .fill)
           .frame(width: size.width, height: size.height, alignment: .top)
@@ -120,6 +123,9 @@ private struct MediaDetailBackgroundLayer: View {
       }
     }
     .opacity(hidesContentPageBackground ? 0 : 1)
+    .onChange(of: backdropPreview?.key, initial: true) { updateUnderlayPreview() }
+    .onChange(of: currentSlotKey) { updateUnderlayPreview() }
+    .onChange(of: showsPreviewUnderlay) { updateUnderlayPreview() }
     .animation(.easeInOut(duration: MediaDetailView.contentPageBackgroundFadeDuration), value: showingContentPage)
     .animation(.easeInOut(duration: MediaDetailView.contentPageBackgroundFadeDuration), value: hidesContentPageBackground)
     .ignoresSafeArea()
@@ -138,14 +144,30 @@ private struct MediaDetailBackgroundLayer: View {
     MediaDetailBackgroundImage.downsampleScale(for: UIScreen.main.bounds.size, screenScale: UIScreen.main.scale)
   }
 
-  /// 属于当前背景图片 slot 的模糊缩略图；key 和下面 `PageManagedImage` 的参数一致。
-  private var currentBlurredBackdrop: UIImage? {
-    guard let url, let backdropPreview else { return nil }
-    let key = PageManagedImageView.slotKey(
+  /// 当前背景图片 slot 的 key，和下面 `PageManagedImage` 的参数一致。
+  private var currentSlotKey: String? {
+    guard let url else { return nil }
+    return PageManagedImageView.slotKey(
       url: url, processor: heroProcessor, role: role,
       skipsMemoryCache: true, fadeDuration: heroFadeDuration, scaleFactor: heroScaleFactor
     )
-    return backdropPreview.key == key ? backdropPreview.image : nil
+  }
+
+  /// 属于当前背景图片 slot 的模糊缩略图。
+  private var currentBlurredBackdrop: UIImage? {
+    guard let backdropPreview, backdropPreview.key == currentSlotKey else { return nil }
+    return backdropPreview.image
+  }
+
+  private func updateUnderlayPreview() {
+    // 页面释放图片时缩略图跟着清掉，这里也不再留着。
+    guard showsPreviewUnderlay, let backdropPreview else {
+      underlayPreview = nil
+      return
+    }
+    if backdropPreview.key != currentSlotKey {
+      underlayPreview = backdropPreview.image
+    }
   }
 
   @ViewBuilder
@@ -1087,6 +1109,15 @@ struct MediaDetailView: View {
     await refresh()
   }
 
+  /// 能直接订阅的条目按下订阅时先不动：正在取消订阅，或订阅状态还在等 TMDB 编号的结论（按钮在转圈）。
+  /// 后者若照常执行，来源编号查到未订阅、实际已按 TMDB 编号订阅过的条目会打开新建表单。
+  static func blocksHeaderSubscribe(
+    detail: MediaInfo, isUnsubscribing: Bool, preloadTask: MediaPreloadTask
+  ) -> Bool {
+    guard detail.canDirectlySubscribe else { return false }
+    return isUnsubscribing || preloadTask.isDirectSubscriptionStatusPending
+  }
+
   static func performHeaderSubscribeAction(
     isSubscribed: Bool,
     showUnsubscribeConfirm: () -> Void,
@@ -1377,7 +1408,10 @@ struct MediaDetailView: View {
               // Primary subscribe button — 使用预加载的订阅状态
               Button(action: {
                 guard allowsRequests, !isEntryLoading else { return }
-                guard !(detail.canDirectlySubscribe && viewModel.isUnsubscribing) else { return }
+                guard
+                  !Self.blocksHeaderSubscribe(
+                    detail: detail, isUnsubscribing: viewModel.isUnsubscribing, preloadTask: preloadTask)
+                else { return }
                 if detail.canDirectlySubscribe {
                   handleHeaderSubscribe()
                 } else if detail.type == "电视剧" {
