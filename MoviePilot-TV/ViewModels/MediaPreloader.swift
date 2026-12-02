@@ -212,12 +212,17 @@ class MediaPreloadTask: ObservableObject {
   @Published var isSubscribed: Bool?
   /// 直接订阅状态已经查过至少一次（成功、失败、被取消都算）。
   @Published private(set) var hasFinishedDirectSubscriptionCheck = false
+  /// 打开详情后的 TMDB 按需查找找到了映射目标，正按 TMDB 编号补查订阅状态。
+  @Published private(set) var isRecheckingMappedSubscription = false
 
-  /// 直接订阅的状态还在等第一次查询结果：还没有查询结束过、详情也没加载失败。
-  /// 详情页订阅按钮据此继续转圈，不先显示「订阅」再变成「已订阅」；
-  /// 第一次查询失败或被取消（例如同账号重登作废）时结束等待，按未订阅显示，等页面下次激活或刷新再查。
+  /// 直接订阅的结论还没定，详情页订阅按钮据此继续转圈，不先显示「订阅」再变成「已订阅」：
+  /// - 第一次查询还没结束。失败或被取消（例如同账号重登作废）也算结束，按未订阅显示，等页面下次激活或刷新再查。
+  /// - 按来源编号查到未订阅，但打开详情后的 TMDB 按需查找还没结束、或正按查到的 TMDB 编号补查：
+  ///   按 TMDB 编号建的订阅要等这一步才查得到。
   var isDirectSubscriptionStatusPending: Bool {
-    isSubscribed == nil && !hasFinishedDirectSubscriptionCheck && !isDetailFailed
+    guard !isDetailFailed else { return false }
+    guard let isSubscribed else { return !hasFinishedDirectSubscriptionCheck }
+    return !isSubscribed && (isOpenedDetailTMDBPending || isRecheckingMappedSubscription)
   }
   @Published var seasonViewModel: SubscribeSeasonViewModel? {
     didSet { observeSeasonViewModel() }
@@ -813,10 +818,14 @@ class MediaPreloadTask: ObservableObject {
       // 失败不弹提示，用户按下 TMDB 时再识别一次。
       Logger.error("[MediaPreloadTask] TMDB 识别失败: \(error)")
     }
+    // 补查标记和清除待办在同一步写入，订阅按钮不会在两者之间闪一下「订阅」。
+    let rechecksSubscription = isSubscribed != true && mappedMovieTarget(for: detail) != nil
+    isRecheckingMappedSubscription = rechecksSubscription
     isOpenedDetailTMDBPending = false
 
-    if isSubscribed != true, mappedMovieTarget(for: detail) != nil {
+    if rechecksSubscription {
       _ = await refreshDirectSubscription(for: detail)
+      isRecheckingMappedSubscription = false
     }
   }
 

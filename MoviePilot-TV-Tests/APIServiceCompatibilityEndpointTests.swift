@@ -3402,9 +3402,12 @@ final class MediaMappingTests: XCTestCase {
     let match = Task { await task.matchTMDBForOpenedDetail(detail) }
     await waitUntil(timeout: 3) { await stub.requestPaths().contains("/api/v1/media/mapping/match") }
     XCTAssertEqual(task.isSubscribed, false)
+    XCTAssertTrue(task.isDirectSubscriptionStatusPending, "按需查找还没结束：来源编号查到的未订阅不算结论，按钮继续转圈")
     await matchGate.open()
     await match.value
     XCTAssertEqual(task.isSubscribed, true)
+    XCTAssertFalse(task.isDirectSubscriptionStatusPending)
+    XCTAssertFalse(task.isRecheckingMappedSubscription)
 
     let viewModel = MediaDetailViewModel(detail: detail, apiService: service)
     viewModel.preloadTask = task

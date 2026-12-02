@@ -75,7 +75,8 @@ private struct MediaDetailBackgroundLayer: View {
           .clipped()
       }
       image
-        // 第二页还没有当前背景的模糊图（新背景未就绪或加载失败）时，不露出清晰背景，只留底色。
+        // 第二页还没有当前背景的模糊图（新背景未就绪或加载失败）时，不露出清晰背景：
+        // 有垫底缩略图就露出它（本来就是模糊的），没有就只留底色。
         .opacity(showsBlurredLayer && blurredBackdrop == nil ? 0 : 1)
       if let blurredBackdrop {
         // 缩略图在主背景解码时就已生成并模糊过：首屏就挂着、透明度为 0，切到第二页时淡入。
@@ -211,6 +212,15 @@ struct MediaDetailView: View {
   private var cachedContent: TopShelfCachedContent? {
     cachedBackgroundFailed ? nil : preloadTask.preparedContent
   }
+  /// Top Shelf 本地背景（缓存内容或直达时携带的本地海报）：画在冷加载背景下面。
+  private var localBackgroundURL: URL? {
+    guard cachedContent != nil || presentationStyle == .direct,
+      let localBackground = cachedContent?.backgroundURL ?? loadingPosterURL,
+      localBackground.isFileURL
+    else { return nil }
+    return localBackground
+  }
+
   /// 冷加载阶段背景兜底：完整详情未到时优先用入口携带的海报（远程或本地均可），
   /// 详情返回后切换为 ViewModel 解析出的背景图。
   private var coldLoadBackground: (url: URL?, usingPosterAsBackdrop: Bool) {
@@ -526,10 +536,7 @@ struct MediaDetailView: View {
           value: showContentPage
         )
 
-      if (cachedContent != nil || presentationStyle == .direct),
-        let localBackground = cachedContent?.backgroundURL ?? loadingPosterURL,
-        localBackground.isFileURL
-      {
+      if let localBackground = localBackgroundURL {
         MediaDetailBackgroundLayer(
           url: localBackground, usingPosterAsBackdrop: cachedContent?.backgroundIsPoster ?? true,
           showingContentPage: showContentPage,
@@ -551,7 +558,8 @@ struct MediaDetailView: View {
           hidesContentPageBackground: hidesContentPageBackground,
           providesBlurredContentPage: !memoryOptimization.isEnabled,
           backdropPreview: imageLifecycle.currentBackdropPreview,
-          showsPreviewUnderlay: true,
+          // 本地背景层已经垫在下面（原图分辨率）时不再垫缩略图，免得把它盖成低分辨率的模糊图。
+          showsPreviewUnderlay: localBackgroundURL == nil,
           onFailure: { failedURL in
             viewModel.useBackgroundFallback(afterFailing: failedURL)
           }
