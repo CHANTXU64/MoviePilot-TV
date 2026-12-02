@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MediaActionModifier: ViewModifier {
   @EnvironmentObject var handler: MediaActionHandler
+  @EnvironmentObject var notificationManager: NotificationManager
 
   func body(content: Content) -> some View {
     content
@@ -9,6 +10,11 @@ struct MediaActionModifier: ViewModifier {
         Button("确定", role: .cancel) {}
       } message: {
         Text("未识别到此媒体的TMDB信息")
+      }
+      // 只在次数增加时提示：换成新的 handler（计数归零）不算失败。
+      .onChange(of: handler.tmdbRecognitionFailureCount) { oldCount, newCount in
+        guard newCount > oldCount else { return }
+        notificationManager.show(message: MediaActionHandler.tmdbRecognitionFailureMessage, type: .error)
       }
       .overlay {
         if handler.isRecognizingTmdb {

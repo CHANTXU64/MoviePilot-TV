@@ -35,6 +35,55 @@ final class TMDBJumpAlertPolicyTests: XCTestCase {
     XCTAssertFalse(handler.showTMDBNotFoundAlert, "「搜索资源」自愈为标题搜索，不应弹提示")
   }
 
+  /// 识别请求失败（网络断开）不是「媒体不存在」：以 TMDB 为目标的动作提示失败，不弹「未识别」。
+  func testRecognitionFailureNotifiesTMDBTargetedCaller() async throws {
+    let service = try makeFailingService()
+    defer { APIService.removeURLProtocolForTesting(TMDBRecognitionFailureURLProtocol.self) }
+    let handler = MediaActionHandler(apiService: service)
+
+    let target = await handler.getTMDBJumpTarget(
+      for: MediaInfo(title: "这个杀手不太冷", type: "电影", year: "1994"), useSharedMapping: false)
+
+    XCTAssertNil(target)
+    XCTAssertEqual(handler.tmdbRecognitionFailureCount, 1, "按下后识别失败要让用户知道")
+    XCTAssertFalse(handler.showTMDBNotFoundAlert, "识别失败不是没有匹配")
+  }
+
+  /// 「搜索资源」这类会退回按标题搜索的调用方，识别失败时同样不打扰用户。
+  func testRecognitionFailureSilentForSelfHealingCaller() async throws {
+    let service = try makeFailingService()
+    defer { APIService.removeURLProtocolForTesting(TMDBRecognitionFailureURLProtocol.self) }
+    let handler = MediaActionHandler(apiService: service)
+
+    let target = await handler.getTMDBJumpTarget(
+      for: MediaInfo(title: "这个杀手不太冷", type: "电影", year: "1994"),
+      notifyWhenUnrecognized: false, useSharedMapping: false)
+
+    XCTAssertNil(target)
+    XCTAssertEqual(handler.tmdbRecognitionFailureCount, 0)
+    XCTAssertFalse(handler.showTMDBNotFoundAlert)
+  }
+
+  private func makeFailingService() throws -> APIService {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(TMDBRecognitionFailureURLProtocol.self))
+    let service = APIService.isolatedTestingInstance()
+    let account = Token(
+      access_token: "tmdb-recognition-failure-token",
+      token_type: "bearer",
+      super_user: FlexibleBool(false),
+      permissions: ["discovery": true, "search": true, "subscribe": false, "manage": false],
+      user_id: 902,
+      user_name: "tmdb-recognition-failure-user",
+      avatar: nil
+    )
+    service.replaceSessionForTesting(
+      baseURL: "http://\(TMDBRecognitionFailureURLProtocol.host)",
+      token: account.access_token,
+      currentUser: account
+    )
+    return service
+  }
+
   /// 已知 TMDB ID 时根本不走识别，两条路径都不该弹。
   func testResolvedIdNeverNotifies() async throws {
     let handler = MediaActionHandler()
@@ -105,4 +154,23 @@ final class TMDBJumpReentrancyCallSiteTests: XCTestCase {
     XCTAssertTrue(detailView.contains("await preloadTask.waitForTMDBIdentification()"))
     XCTAssertFalse(detailView.contains(".disabled(isButtonLoading)"))
   }
+}
+
+/// 所有请求都按网络断开失败。
+private final class TMDBRecognitionFailureURLProtocol: URLProtocol {
+  static let host = "tmdb-recognition-failure.local"
+
+  override class func canInit(with request: URLRequest) -> Bool {
+    request.url?.host == host
+  }
+
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+    request
+  }
+
+  override func startLoading() {
+    client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+  }
+
+  override func stopLoading() {}
 }

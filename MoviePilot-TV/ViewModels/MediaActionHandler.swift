@@ -78,6 +78,10 @@ class MediaActionHandler: ObservableObject {
 
   @Published var isRecognizingTmdb = false
   @Published var showTMDBNotFoundAlert = false
+  /// 以 TMDB 为目标的动作识别请求失败（网络、后端、解码）的次数；`MediaActionModifier` 每次增加时弹一条错误提示。
+  /// 用计数而不是布尔：连续两次失败也要各提示一次。
+  @Published private(set) var tmdbRecognitionFailureCount = 0
+  static let tmdbRecognitionFailureMessage = "没能识别 TMDB 条目，请稍后再试"
 
   func cancelPresentation() {
     showTMDBNotFoundAlert = false
@@ -308,8 +312,8 @@ class MediaActionHandler: ObservableObject {
 
   /// 解析出可用于跳转/搜索的 TMDB 目标。
   ///
-  /// - Parameter notifyWhenUnrecognized: 真正无匹配时是否弹「未识别到此媒体的TMDB信息」。
-  ///   默认 `true`，适用于「TMDB详情页」这类**以 TMDB 为目标**的动作 —— 找不到就该告诉用户。
+  /// - Parameter notifyWhenUnrecognized: 真正无匹配时是否弹「未识别到此媒体的TMDB信息」，识别请求失败时是否提示失败。
+  ///   默认 `true`，适用于「TMDB详情页」这类**以 TMDB 为目标**的动作 —— 找不到或查不了都该告诉用户。
   ///   取 `false` 适用于「搜索资源」这类**识别失败可自愈**的调用方：拿不到 ID 会退回按标题
   ///   搜索，避免识别提示与结果跳转同时发生。
   /// - Parameter useSharedMapping: 是否先用非 TMDB 来源到 TMDB 的映射关系（共享映射、按需查找）。
@@ -371,8 +375,11 @@ class MediaActionHandler: ObservableObject {
       } catch is CancellationError {
         return nil
       } catch {
-        // 网络/后端/解码失败不是"媒体不存在"，不弹误导提示。
+        // 网络/后端/解码失败不是"媒体不存在"：不弹「未识别」，改为提示识别失败，用户可以再按一次重试。
         Logger.error("TMDB 识别失败: \(error)")
+        if notifyWhenUnrecognized, apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled {
+          tmdbRecognitionFailureCount &+= 1
+        }
         return nil
       }
     }
