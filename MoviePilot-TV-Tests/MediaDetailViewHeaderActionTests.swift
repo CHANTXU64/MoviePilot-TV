@@ -52,7 +52,23 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
 
     XCTAssertNil(
       MediaDetailView.heroPreloadedJumpTarget(
-        preloadedTarget: nameTarget, targetMedia: fullDetail))
+        preloadedTarget: nameTarget, isBackendConfirmed: false, targetMedia: fullDetail))
+  }
+
+  /// 插件映射按设计不带来源信息，但它是后端确认的目标：照样复用，确认的季号保留。
+  @MainActor
+  func testHeroReusesBackendConfirmedPluginTargetWithoutRouteOrigin() {
+    let fullDetail = MediaInfo(
+      tmdb_id: 456, mediaid_prefix: "myplugin", media_id: "x-1", title: "插件剧", type: "电视剧")
+    var preloaded = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "映射目标", type: "电视剧", season: 3)
+    preloaded.tmdbSeasonHint = 3
+
+    let reused = MediaDetailView.heroPreloadedJumpTarget(
+      preloadedTarget: preloaded, isBackendConfirmed: true, targetMedia: fullDetail)
+
+    XCTAssertEqual(reused?.tmdbSeasonHint, 3)
+    XCTAssertNil(reused?.tmdbRouteOrigin)
   }
 
   /// 预载已有带来源的映射目标时，Hero 直接复用，不再重新识别。
@@ -69,7 +85,7 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
       tmdbType: "tv", tmdbSeason: 3)
 
     let reused = MediaDetailView.heroPreloadedJumpTarget(
-      preloadedTarget: preloaded, targetMedia: targetMedia)
+      preloadedTarget: preloaded, isBackendConfirmed: true, targetMedia: targetMedia)
 
     XCTAssertEqual(reused?.id, preloaded.id)
     XCTAssertEqual(reused?.tmdbRouteOrigin?.source, "douban")

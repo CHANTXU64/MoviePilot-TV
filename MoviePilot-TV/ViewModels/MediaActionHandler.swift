@@ -389,7 +389,10 @@ class MediaActionHandler: ObservableObject {
 
     // 条目本身没有 TMDB 编号时，编号来自识别：目标带上类型和选季提示，与预载结果一致。
     if validItemTmdbId == nil,
-      let recognized = Self.recognizedTMDBTarget(for: item, tmdbId: tmdbId, apiService: apiService)
+      let recognized = Self.recognizedTMDBTarget(
+        for: item, tmdbId: tmdbId,
+        // 完整详情只描述整剧时沿用卡片的季作为选季提示（与预载的名称识别一致）；不挂来源条目。
+        season: .some((mappingMedia ?? item).season), apiService: apiService)
     {
       return recognized.target
     }
@@ -539,7 +542,8 @@ class MediaActionHandler: ObservableObject {
     }
 
     let targetType = mapping.tmdb_type == "movie" ? "电影" : "电视剧"
-    let confirmsSourceSeason = mapping.season == request.season
+    // 卡片没写季、回包给了具体来源季：这是后端对这个来源条目明确给出的分季关系，按回包算。
+    let confirmsSourceSeason = request.season == nil || mapping.season == request.season
     let targetSeason = mapping.tmdb_type == "tv" && confirmsSourceSeason ? mapping.tmdb_season : nil
     var target = tmdbJumpTarget(
       for: item, tmdbId: mapping.tmdb_id, type: targetType, season: .some(targetSeason))
@@ -553,19 +557,18 @@ class MediaActionHandler: ObservableObject {
         tmdbID: mapping.tmdb_id,
         tmdbType: mapping.tmdb_type,
         tmdbSeason: targetSeason,
-        sourceSeason: request.season
+        sourceSeason: request.season ?? mapping.season
       )
     }
     return TMDBTargetResolution(origin: request.identity, target: target)
   }
 
-  /// 预载目标能否直接入栈：带来源的目标是后端确认过的映射；没有来源的裸名称目标
-  /// 只有在条目自身也没有合法 `tmdb_id` 时才能复用，否则必须重新按条目身份解析。
+  /// 预载目标能否直接入栈：后端映射（含插件映射，按 `isNameRecognized` 判断，不看来源信息）
+  /// 直接复用；名称识别的目标只有在条目自身也没有合法 `tmdb_id` 时才能复用。
   nonisolated static func canReusePreloadedTarget(
-    _ target: MediaInfo, confirmedMedia: MediaInfo
+    isBackendConfirmed: Bool, confirmedMedia: MediaInfo
   ) -> Bool {
-    target.tmdbRouteOrigin != nil
-      || MediaIdentifier.validNumericIdentifier(confirmedMedia.tmdb_id) == nil
+    isBackendConfirmed || MediaIdentifier.validNumericIdentifier(confirmedMedia.tmdb_id) == nil
   }
 
   /// 查询映射时用哪一份条目：完整详情只返回整剧时保留卡片明确带的季；

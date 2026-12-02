@@ -154,30 +154,23 @@ final class TMDBDetailPreloadTests: XCTestCase {
     XCTAssertNil(bare?.tmdbRouteOrigin, "名称识别/预载给出的裸 tmdbId 不能挂来源")
   }
 
-  /// 预载目标只有在带来源、或条目自身也没有编号时才可直接复用；
-  /// 裸名称目标不能压过条目自带的已确认 tmdb_id。
+  /// 后端映射的预载目标（含不带来源信息的插件映射）直接复用；名称识别的目标
+  /// 只有条目自身也没有编号时才可复用，不能压过条目自带的已确认 tmdb_id。
   func testPreloadedTargetReuseRules() {
     let item = MediaInfo(
       tmdb_id: 456, douban_id: "123", source: "douban", media_id: "123",
       title: "测试电影", type: "电影")
-    let nameTarget = MediaInfo(
-      tmdb_id: 789, title: "名称识别结果", type: "电影")
     XCTAssertFalse(
-      MediaActionHandler.canReusePreloadedTarget(nameTarget, confirmedMedia: item))
-
-    var mappingTarget = nameTarget
-    mappingTarget.tmdbRouteOrigin = TMDBRouteOrigin(
-      source: "douban", mediaID: "123", sourceType: "movie", tmdbID: 789,
-      tmdbType: "movie", tmdbSeason: nil)
+      MediaActionHandler.canReusePreloadedTarget(isBackendConfirmed: false, confirmedMedia: item))
     XCTAssertTrue(
-      MediaActionHandler.canReusePreloadedTarget(mappingTarget, confirmedMedia: item))
+      MediaActionHandler.canReusePreloadedTarget(isBackendConfirmed: true, confirmedMedia: item))
 
     let itemWithoutTMDBID = MediaInfo(
       douban_id: "123", source: "douban", media_id: "123",
       title: "测试电影", type: "电影")
     XCTAssertTrue(
       MediaActionHandler.canReusePreloadedTarget(
-        nameTarget, confirmedMedia: itemWithoutTMDBID))
+        isBackendConfirmed: false, confirmedMedia: itemWithoutTMDBID))
   }
 
   /// 完整详情带 TMDB 编号但丢了卡片季时，来源信息仍保留卡片季，不按整剧填第一季。

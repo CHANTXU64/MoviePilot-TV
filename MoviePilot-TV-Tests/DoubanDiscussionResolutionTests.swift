@@ -2226,6 +2226,46 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertTrue(viewModel.hasDoubanRecommendations, "已确认来源季的推荐不受开关影响")
   }
 
+  /// 推荐先锁定了别的季的反查条目：第一次用上来源条目时替换一次，之后切季不再变。
+  func testFirstRouteUseReplacesRecognitionPinnedRecommendationOnce() async throws {
+    setDoubanFeatureToggles(comments: true, recommendations: true)
+    let lookups = FakeDoubanLookups()
+    lookups.recognitionResult = .success("2222222")
+    let detail = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧", season: 1)
+    let origin = routeOrigin(
+      mediaID: "123", sourceType: "tv", tmdbID: 456, tmdbType: "tv",
+      tmdbSeason: 2, sourceSeason: 2)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups, origin: origin)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("第 1 季反查条目的推荐先加载") {
+      DoubanResolutionStubURLProtocol.recommendCalls.contains { $0.doubanID == "2222222" }
+        && !viewModel.doubanRecommendPaginator.items.isEmpty
+    }
+
+    viewModel.doubanSeasonDidChange(2)
+    try await waitUntil("切到来源季后推荐换成卡片条目") {
+      DoubanResolutionStubURLProtocol.recommendCalls.contains { $0.doubanID == "123" }
+        && !viewModel.doubanRecommendPaginator.items.isEmpty
+    }
+
+    // 再切到别的季并反查成功：推荐已经锁定卡片条目，不再换。
+    viewModel.doubanSeasonDidChange(3)
+    try await waitUntil("第 3 季反查完成") {
+      DoubanResolutionStubURLProtocol.interestCalls.filter { $0.doubanID == "2222222" }.count >= 2
+    }
+    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertEqual(
+      DoubanResolutionStubURLProtocol.recommendCalls.filter { $0.doubanID == "2222222" }.count, 1,
+      "锁定来源条目后切季不再按反查条目重拉推荐")
+
+    setDoubanFeatureToggles(comments: false, recommendations: false)
+    NotificationCenter.default.post(name: .detailDoubanPreferencesDidChange, object: nil)
+    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertTrue(viewModel.hasDoubanRecommendations, "锁定来源条目的推荐不受开关影响")
+  }
+
   /// 只开推荐开关时，详情自带的当前季豆瓣 ID 也能加载推荐；短评开关只拦反查。
   func testDetailCurrentSeasonIDLoadsRecommendationsWithCommentsOff() async throws {
     setDoubanFeatureToggles(comments: false, recommendations: true)

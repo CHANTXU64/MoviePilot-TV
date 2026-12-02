@@ -1107,12 +1107,13 @@ struct MediaDetailView: View {
     return "分季订阅"
   }
 
-  /// 预载目标能直接复用时返回它：带来源的映射目标，或条目本身没有编号时的名称目标。
+  /// 预载目标能直接复用时返回它：后端映射的目标，或条目本身没有编号时的名称目标。
   nonisolated static func heroPreloadedJumpTarget(
-    preloadedTarget: MediaInfo?, targetMedia: MediaInfo
+    preloadedTarget: MediaInfo?, isBackendConfirmed: Bool, targetMedia: MediaInfo
   ) -> MediaInfo? {
     guard let preloadedTarget,
-      MediaActionHandler.canReusePreloadedTarget(preloadedTarget, confirmedMedia: targetMedia)
+      MediaActionHandler.canReusePreloadedTarget(
+        isBackendConfirmed: isBackendConfirmed, confirmedMedia: targetMedia)
     else { return nil }
     return preloadedTarget
   }
@@ -1420,7 +1421,9 @@ struct MediaDetailView: View {
                     detail: viewModel.detail, card: preloadTask.partialMedia)
                   let target: MediaInfo?
                   if let reused = Self.heroPreloadedJumpTarget(
-                    preloadedTarget: preloadTask.tmdbTarget, targetMedia: targetMedia)
+                    preloadedTarget: preloadTask.tmdbTarget,
+                    isBackendConfirmed: preloadTask.backendConfirmedTMDBTarget != nil,
+                    targetMedia: targetMedia)
                   {
                     target = reused
                   } else if waitsForIdentification,

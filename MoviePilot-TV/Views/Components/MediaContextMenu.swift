@@ -112,7 +112,9 @@ struct MediaContextMenuItems: View {
             let targetMedia = MediaDetailView.heroTMDBTargetMedia(detail: detail, card: item)
             let target: MediaInfo?
             if let reused = MediaDetailView.heroPreloadedJumpTarget(
-              preloadedTarget: preloadedTarget, targetMedia: targetMedia)
+              preloadedTarget: preloadedTarget,
+              isBackendConfirmed: preloadTask?.backendConfirmedTMDBTarget != nil,
+              targetMedia: targetMedia)
             {
               target = reused
             } else {

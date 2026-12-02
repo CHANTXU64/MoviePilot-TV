@@ -875,10 +875,16 @@ class MediaDetailViewModel: ObservableObject {
   /// 豆瓣推荐：固定条目来自来源时直接加载；来自反向识别时看推荐开关。
   /// 同一份详情只发起一次，重置后再来。
   private func startDoubanRecommendIfNeeded() {
-    guard isTMDBDetailPage,
-      let source = doubanSourceBox.value,
-      !hasRequestedDoubanRecommendations
-    else { return }
+    guard isTMDBDetailPage, let source = doubanSourceBox.value else { return }
+    // 卡片条目优先：推荐此前锁定的是反查（或详情自带）的条目时，第一次用上来源条目就替换一次。
+    // 替换后锁定的是来源条目，之后切季不再变。
+    if source.origin == .route, let pinned = pinnedDoubanSourceBox.value, pinned.origin != .route {
+      hasRequestedDoubanRecommendations = false
+      hasDoubanRecommendationsSource = false
+      pinnedDoubanSourceBox.value = nil
+      doubanRecommendPaginator.clear()
+    }
+    guard !hasRequestedDoubanRecommendations else { return }
     let isRouteSource = source.origin == .route
     guard isRouteSource || SystemViewModel.shouldShowDoubanRecommendationsInDetail else {
       return
@@ -959,7 +965,7 @@ class MediaDetailViewModel: ObservableObject {
     doubanCommentsPaginator.clear()
     doubanReviewsPaginator.clear()
     startDoubanDiscussionIfNeeded(doubanDiscussionKind)
-    // 豆瓣推荐固定第一次加载的条目，不因切回来源季重新请求。
+    // 豆瓣推荐固定第一次加载的条目；此前锁定的是反查条目时换成来源条目一次。
     startDoubanRecommendIfNeeded()
   }
 
@@ -1361,21 +1367,8 @@ class MediaDetailViewModel: ObservableObject {
     guard pageSeason() == season,
       let resolution = routeDoubanResolution(season: season)
     else { return }
-    // 同一季先按反查结果加载过推荐时，确认后要把固定条目换成卡片条目并重拉，
-    // 否则关掉推荐开关后，已经确认是来源季的推荐行仍会消失。
-    replaceRecommendationSourceForConfirmedSeason(season)
     cancelDoubanResolution()
     applyRouteDoubanResolution(resolution, season: season)
-  }
-
-  private func replaceRecommendationSourceForConfirmedSeason(_ season: Int) {
-    guard let pinned = pinnedDoubanSourceBox.value,
-      pinned.origin != .route, pinned.season == season
-    else { return }
-    hasRequestedDoubanRecommendations = false
-    hasDoubanRecommendationsSource = false
-    pinnedDoubanSourceBox.value = nil
-    doubanRecommendPaginator.clear()
   }
 
   /// 重新拉取某一类的第一页。分页器同步进入首屏加载中，状态卡不会在任务启动前闪成失败；
