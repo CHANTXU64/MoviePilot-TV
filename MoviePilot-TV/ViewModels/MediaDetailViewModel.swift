@@ -328,6 +328,9 @@ class MediaDetailViewModel: ObservableObject {
       },
       onReset: { @MainActor in
         recommendSeenKeys.removeAll()
+      },
+      onPageLoaded: { @MainActor [apiService] items in
+        SearchSuggestionStore.shared.recordMedia(items, apiService: apiService)
       }
     )
 
@@ -352,6 +355,9 @@ class MediaDetailViewModel: ObservableObject {
       },
       onReset: { @MainActor in
         similarSeenKeys.removeAll()
+      },
+      onPageLoaded: { @MainActor [apiService] items in
+        SearchSuggestionStore.shared.recordMedia(items, apiService: apiService)
       }
     )
 
@@ -369,6 +375,9 @@ class MediaDetailViewModel: ObservableObject {
       },
       imageWarmURLsProvider: { [apiService] item in
         [item.imageURLs(using: apiService).profile].compactMap(\.self)
+      },
+      onPageLoaded: { @MainActor [apiService] items in
+        SearchSuggestionStore.shared.recordPersons(items, apiService: apiService)
       }
     )
 
@@ -583,6 +592,9 @@ class MediaDetailViewModel: ObservableObject {
       onReset: { @MainActor in
         seenKeys.removeAll()
         pinnedSourceBox.value = nil
+      },
+      onPageLoaded: { @MainActor [apiService] items in
+        SearchSuggestionStore.shared.recordMedia(items, apiService: apiService)
       }
     )
   }
@@ -614,6 +626,9 @@ class MediaDetailViewModel: ObservableObject {
       },
       onReset: { @MainActor in
         seenKeys.removeAll()
+      },
+      onPageLoaded: { @MainActor [apiService] items in
+        SearchSuggestionStore.shared.recordMedia(items, apiService: apiService)
       }
     )
   }
@@ -1903,6 +1918,8 @@ class MediaDetailViewModel: ObservableObject {
     // 从完整详情中派生演职员数据，作为 API 加载前的快速初始显示
     let directors = fullDetail.resolvedDirectors
     uniqueDirectors = StaffManager.processCrew(persons: directors, apiService: apiService)
+    // 导演等单独字段不走分页器，单独把名字交给搜索补全。
+    SearchSuggestionStore.shared.recordPersons(uniqueDirectors, apiService: apiService)
     heroTopStaff = StaffManager.getTopGroupedStaff(from: directors, count: 1)
     // F-050：**先去重、再取前四**，不要反过来。
     //

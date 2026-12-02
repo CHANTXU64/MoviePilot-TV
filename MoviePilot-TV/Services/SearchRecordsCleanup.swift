@@ -1,7 +1,7 @@
 import Combine
 import Foundation
 
-/// 搜索页留下的本地记录：最近搜索。
+/// 搜索页留下的两类本地记录：最近搜索与补全名字。
 ///
 /// 设置页的「清除搜索记录」和登出都从这里清，避免两处各写一遍要清哪些东西。
 @MainActor
@@ -9,6 +9,7 @@ enum SearchRecordsCleanup {
   static func clear(profileKey: String?) {
     guard let profileKey else { return }
     SearchHistoryStore.shared.clear(profileKey: profileKey)
+    SearchSuggestionStore.shared.clear(profileKey: profileKey)
   }
 }
 

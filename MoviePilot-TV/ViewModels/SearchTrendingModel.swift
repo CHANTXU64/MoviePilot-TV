@@ -60,8 +60,8 @@ final class SearchTrendingModel: ObservableObject {
 
   private func fetch(_ request: Request) async {
     // 推荐请求与推荐页、探索页同一套权限；拿不到就不请求，也不显示成失败。
-    guard apiService.canAccess(.discovery),
-      !request.isSubscriptionShare || apiService.canAccess(.subscribe)
+    guard apiService.accessPolicy.canSearchMedia,
+      !request.isSubscriptionShare || apiService.accessPolicy.canViewShares
     else {
       loadedRequest = request
       items = []

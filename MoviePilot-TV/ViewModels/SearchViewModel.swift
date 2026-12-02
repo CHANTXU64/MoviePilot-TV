@@ -300,6 +300,9 @@ class SearchViewModel: ObservableObject {
 
   @Published private(set) var bestResults: [BestResultItem] = []
 
+  /// 搜索框下方最多显示 10 条补全候选；搜索框为空时不显示。
+  @Published private(set) var suggestions: [String] = []
+
   /// 核心逻辑：从所有搜索结果中筛选出"最佳匹配"项
   /// 规则：结合标题模糊匹配分值和媒体流行度 (Popularity)
   private func calculateBestResults(
@@ -667,8 +670,20 @@ class SearchViewModel: ObservableObject {
 
   private func handleQueryChange() {
     cancelUnifiedDebounce()
+    refreshSuggestions()
     guard searchType == .unified else { return }
     scheduleUnifiedAutoSearch(afterDebounce: true)
+  }
+
+  /// 按当前搜索框内容重算补全候选。三个标签都用同一份库。
+  func refreshSuggestions() {
+    let normalized = normalizedQuery
+    let next =
+      normalized.isEmpty
+      ? []
+      : SearchSuggestionStore.shared.suggestions(
+        for: normalized, profileKey: apiService.profileKey)
+    if next != suggestions { suggestions = next }
   }
 
   private func handleSearchTypeChange() {
