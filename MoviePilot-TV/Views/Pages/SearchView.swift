@@ -3,7 +3,6 @@ import SwiftUI
 struct SearchView: View {
   private let isSelected: Bool
   @StateObject private var viewModel: SearchViewModel
-  @StateObject private var mediaSources: MediaSourceOptionsModel
   @ObservedObject private var apiService: APIService
   @StateObject private var navigationCoordinator: ImageNavigationCoordinator
   @State private var subscriptionHandler: SubscriptionHandler
@@ -13,40 +12,9 @@ struct SearchView: View {
   init(apiService: APIService, isSelected: Bool = true) {
     self.apiService = apiService
     _viewModel = StateObject(wrappedValue: SearchViewModel(apiService: apiService))
-    _mediaSources = StateObject(wrappedValue: MediaSourceOptionsModel(apiService: apiService))
     _navigationCoordinator = StateObject(wrappedValue: ImageNavigationCoordinator(apiService: apiService))
     _subscriptionHandler = State(initialValue: SubscriptionHandler(apiService: apiService))
     self.isSelected = isSelected
-  }
-
-  // 焦点管理枚举：定义页面内可获得焦点的区域
-  enum Field: Hashable {
-    case searchType(SearchType)
-    case site(Int)  // 站点筛选按钮
-    case mediaSource
-  }
-  @FocusState private var focusedField: Field?
-  @State private var lastFocusedField: Field?
-
-  private var visibleFilterSearchType: SearchType {
-    switch focusedField ?? lastFocusedField {
-    case .searchType(let type):
-      return type
-    case .site:
-      return viewModel.searchType == .subtitle ? .subtitle : .resource
-    case .mediaSource:
-      return .unified
-    case nil:
-      return viewModel.searchType
-    }
-  }
-
-  private var shouldShowSiteFilter: Bool {
-    visibleFilterSearchType == .resource || visibleFilterSearchType == .subtitle
-  }
-
-  private var shouldShowMediaSourceFilter: Bool {
-    visibleFilterSearchType == .unified
   }
 
   /// 定义可用的搜索类型
@@ -54,169 +22,20 @@ struct SearchView: View {
     viewModel.availableSearchTypes
   }
 
-  /// 从搜索栏或结果列表移进页眉时，停在当前选中的搜索类型上。
-  private func focusSearchType() {
-    focusedField = .searchType(viewModel.searchType)
-  }
-
-  /// 搜索页眉：包含搜索类型切换组和站点过滤器
-  @ViewBuilder
-  private var searchHeader: some View {
-    VStack(spacing: 0) {
-      // 焦点重定向：捕获从系统原生搜索栏向下的焦点
-      FocusRedirector(isEnabled: focusedField == nil, redirect: focusSearchType)
-
-      HStack(spacing: 30) {
-        ZStack(alignment: .trailing) {
-          // 聚合搜索来源按钮放在左侧，不影响中间搜索类型按钮的位置。
-          if shouldShowMediaSourceFilter {
-            Menu {
-              Picker("搜索来源", selection: $viewModel.mediaSearchSource) {
-                Text("默认").tag(MediaSearchSource?.none)
-                ForEach(mediaSources.options(including: viewModel.mediaSearchSource)) { option in
-                  Text(option.title).tag(Optional(option.source))
-                }
-              }
-              .pickerStyle(.inline)
-            } label: {
-              HStack(spacing: 8) {
-                Image(systemName: AppSymbol.mediaSource)
-                Text("搜索来源：\(viewModel.mediaSearchSource.map(mediaSources.title(for:)) ?? "默认")")
-              }
-              .font(.caption)
-              .foregroundColor(.primary)
-            }
-            .menuStyle(.button)
-            .controlSize(.small)
-            .focused($focusedField, equals: .mediaSource)
-            .transition(.move(edge: .trailing).combined(with: .opacity))
-          }
-        }
-        .frame(width: 300, alignment: .trailing)
-
-        // 搜索类型按钮组
-        HStack(spacing: 20) {
-          ForEach(availableSearchTypes.indices, id: \.self) { index in
-            let type = availableSearchTypes[index]
-            Button(action: {
-              viewModel.searchType = type
-              Task { await viewModel.autoSearch() }
-            }) {
-              HStack(spacing: 8) {
-                Image(systemName: AppSymbol.search)
-                Text(type.rawValue)
-              }
-            }
-            .focused($focusedField, equals: .searchType(type))
-            .foregroundColor(.primary)
-
-            if index < availableSearchTypes.count - 1 {
-              Divider()
-                .frame(height: 36)
-            }
-          }
-        }
-
-        ZStack(alignment: .leading) {
-          // 资源与字幕共用当前页面的站点选择。
-          if shouldShowSiteFilter {
-            // 站点改了只影响下一次点搜索，不自动重搜。
-            SearchSiteSelectionMenu(viewModel: viewModel.siteFilter) {
-              HStack(spacing: 8) {
-                Image(systemName: AppSymbol.site)
-                Text(viewModel.siteFilter.siteButtonLabel)
-              }
-              .font(.caption)
-              .foregroundColor(.primary)
-            }
-            .controlSize(.small)
-            .focused($focusedField, equals: .site(0))
-            .transition(.move(edge: .leading).combined(with: .opacity))
-          }
-        }
-        .frame(width: 300, alignment: .leading)
-      }
-      .frame(maxWidth: .infinity)
-      .animation(.snappy, value: shouldShowSiteFilter)
-      .animation(.snappy, value: shouldShowMediaSourceFilter)
-      .padding(.vertical, 0)
-
-      // 焦点重定向：捕获从下方结果列表向上的焦点
-      FocusRedirector(isEnabled: focusedField == nil, redirect: focusSearchType)
-    }
+  /// 资源与字幕是手动检索，标签下面给一行站点筛选和搜索按钮。
+  private var showsActionRow: Bool {
+    viewModel.searchType == .resource || viewModel.searchType == .subtitle
   }
 
   var body: some View {
     NavigationStack(path: $navigationCoordinator.path) {
-      Group {
-        if viewModel.searchType == .resource, let search = viewModel.pagedSearch {
-          PagedResourceResultsView(search: search, onCancel: { viewModel.cancelPagedSearch() }) {
-            searchHeader
-          }
-        } else if viewModel.searchType == .subtitle, let search = viewModel.subtitleSearch {
-          SubtitleResultsBody(
-            search: search, imageLifecycle: navigationCoordinator.rootLifecycle,
-            onCancel: { viewModel.cancelSubtitleSearch() }
-          ) {
-            searchHeader
-          }
-        } else if viewModel.isLoading {
-          VStack {
-            searchHeader
-            Spacer()
-            if viewModel.searchType == .resource {
-              VStack(spacing: 20) {
-                ProgressView(viewModel.searchProgressText)
-                if viewModel.searchProgress > 0 {
-                  ProgressView(value: viewModel.searchProgress, total: 100)
-                    .progressViewStyle(.linear)
-                    .frame(width: 360)
-                }
-                Button("取消") {
-                  viewModel.cancelResourceSearch()
-                }
-              }
-              // 与分页搜索一致：搜索类型按钮不在中线，单独成焦点区，往下按才能落到居中的「取消」。
-              .frame(maxWidth: .infinity)
-              .focusSection()
-            } else {
-              ProgressView()
-            }
-            Spacer()
-          }
-        } else {
-          switch viewModel.searchType {
-          case .resource:
-            if viewModel.hasSearched {
-              TorrentsResultView(
-                result: viewModel.resourceResults,
-                emptyDescription: viewModel.resourceErrorMessage,
-                header: { searchHeader }
-              )
-            } else {
-              VStack {
-                searchHeader
-                Spacer()
-              }
-            }
-          case .subtitle:
-            VStack {
-              searchHeader
-              Spacer()
-            }
-          case .unified:
-            UnifiedSearchResult(
-              viewModel: viewModel,
-              imageLifecycle: navigationCoordinator.rootLifecycle,
-              header: { searchHeader },
-              onShareTapped: { share in
-                guard apiService.accessPolicy.canViewShares else { return }
-                subscriptionHandler.forkSheetRequest = share
-              }
-            )
-          }
+      VStack(spacing: 0) {
+        if showsActionRow {
+          actionRow
         }
+        content
       }
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
       .navigationDestination(for: ImageNavigationEntry.self) { entry in
         ImageNavigationDestination(entry: entry)
       }
@@ -226,8 +45,22 @@ struct SearchView: View {
       }
       .mediaSubscriptionAlerts(using: subscriptionHandler)
 
-      // 使用原生搜索栏
-      .searchable(text: $viewModel.query, placement: .automatic, prompt: "电影、节目、演职人员等")
+      // 系统搜索框：提示文字随当前搜索类型变化。
+      .searchable(
+        text: $viewModel.query,
+        placement: .automatic,
+        prompt: viewModel.searchType.searchPrompt
+      )
+      // 类型标签放进系统范围栏：键盘 → 范围栏 → 结果的顺序由系统负责。
+      .searchScopes($viewModel.searchType) {
+        ForEach(availableSearchTypes) { type in
+          Text(type.scopeTitle).tag(type)
+        }
+      }
+      .onSubmit(of: .search) {
+        Task { await viewModel.submitCurrentSearch() }
+      }
+      // 登录账号换了搜索站点来源时重载站点，避免沿用上一个账号的站点列表。
       .onChange(of: apiService.accessPolicy.searchSiteSource) { _, source in
         if source != .unavailable, isSelected, scenePhase == .active {
           Task { await viewModel.siteFilter.loadSites() }
@@ -236,18 +69,10 @@ struct SearchView: View {
       .task(id: isSelected && scenePhase == .active) {
         guard isSelected, scenePhase == .active else { return }
         viewModel.normalizeSearchTypeForPermissions()
-        if viewModel.availableSearchTypes.contains(.resource)
-          || viewModel.availableSearchTypes.contains(.subtitle)
+        if availableSearchTypes.contains(.resource)
+          || availableSearchTypes.contains(.subtitle)
         {
           await viewModel.siteFilter.loadSites()
-        }
-      }
-      .task {
-        if viewModel.availableSearchTypes.contains(.unified) { await mediaSources.load() }
-      }
-      .onChange(of: focusedField) { _, newValue in
-        if let newValue = newValue {
-          lastFocusedField = newValue
         }
       }
     }
@@ -269,17 +94,132 @@ struct SearchView: View {
     .onChange(of: scenePhase) { _, _ in updateStackForeground() }
   }
 
+  // MARK: - 操作行
+
+  /// 站点筛选与「搜索资源／搜索字幕」。改了站点不重搜，按下按钮才生效。
+  private var actionRow: some View {
+    HStack(spacing: 44) {
+      SearchSiteSelectionMenu(viewModel: viewModel.siteFilter) {
+        HStack(spacing: 8) {
+          Image(systemName: AppSymbol.site)
+          Text(viewModel.siteFilter.siteButtonLabel)
+        }
+        .font(.caption)
+        .foregroundColor(.primary)
+      }
+      .controlSize(.small)
+
+      Button {
+        Task { await viewModel.submitCurrentSearch() }
+      } label: {
+        Label(viewModel.searchType.submitTitle, systemImage: AppSymbol.search)
+      }
+      .disabled(!viewModel.canSubmitSearch)
+    }
+    .padding(.top, 34)
+    .padding(.bottom, 6)
+    .focusSection()
+  }
+
+  // MARK: - 内容区
+
+  @ViewBuilder
+  private var content: some View {
+    switch viewModel.searchType {
+    case .unified: unifiedContent
+    case .resource: resourceContent
+    case .subtitle: subtitleContent
+    }
+  }
+
+  @ViewBuilder
+  private var unifiedContent: some View {
+    if viewModel.normalizedQuery.isEmpty {
+      searchPlaceholder
+    } else {
+      UnifiedSearchResult(
+        viewModel: viewModel,
+        imageLifecycle: navigationCoordinator.rootLifecycle,
+        onShareTapped: { share in
+          guard apiService.accessPolicy.canViewShares else { return }
+          subscriptionHandler.forkSheetRequest = share
+        }
+      )
+    }
+  }
+
+  @ViewBuilder
+  private var resourceContent: some View {
+    if let search = viewModel.pagedSearch {
+      PagedResourceResultsView(
+        search: search,
+        onCancel: { viewModel.cancelPagedSearch() }
+      ) {
+        EmptyView()
+      }
+    } else if viewModel.resourceIsLoading {
+      resourceProgress
+    } else if viewModel.resourceHasSearched {
+      TorrentsResultView(
+        result: viewModel.resourceResults,
+        emptyDescription: viewModel.resourceErrorMessage
+      ) {
+        EmptyView()
+      }
+    } else {
+      searchPlaceholder
+    }
+  }
+
+  @ViewBuilder
+  private var subtitleContent: some View {
+    if let search = viewModel.subtitleSearch {
+      SubtitleResultsBody(
+        search: search,
+        imageLifecycle: navigationCoordinator.rootLifecycle,
+        onCancel: { viewModel.cancelSubtitleSearch() }
+      ) {
+        EmptyView()
+      }
+    } else {
+      searchPlaceholder
+    }
+  }
+
+  /// 不支持分页的旧版资源搜索没有自己的会话，进度由页面显示。
+  private var resourceProgress: some View {
+    VStack(spacing: 20) {
+      Spacer()
+      ProgressView(viewModel.searchProgressText)
+      if viewModel.searchProgress > 0 {
+        ProgressView(value: viewModel.searchProgress, total: 100)
+          .progressViewStyle(.linear)
+          .frame(width: 360)
+      }
+      Button("取消") {
+        viewModel.cancelResourceSearch()
+      }
+      Spacer()
+    }
+    .frame(maxWidth: .infinity)
+    .focusSection()
+  }
+
+  /// 还没开始检索时的占位；不放置可聚焦控件，避免焦点停在按了没反应的地方。
+  private var searchPlaceholder: some View {
+    Color.clear
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+
   private func updateStackForeground() {
     navigationCoordinator.setStackPresentation(isSelected: isSelected, scenePhase: scenePhase)
   }
 
 }
-
 // MARK: - 聚合搜索结果
-struct UnifiedSearchResult<Header: View>: View {
+struct UnifiedSearchResult: View {
   @ObservedObject var viewModel: SearchViewModel
   @ObservedObject var imageLifecycle: PageImageLifecycle
-  let header: Header
   let onShareTapped: (SubscribeShare) -> Void
 
   @State private var scrollPosition: String?
@@ -287,13 +227,15 @@ struct UnifiedSearchResult<Header: View>: View {
   init(
     viewModel: SearchViewModel,
     imageLifecycle: PageImageLifecycle,
-    @ViewBuilder header: () -> Header,
     onShareTapped: @escaping (SubscribeShare) -> Void
   ) {
     self.viewModel = viewModel
     self.imageLifecycle = imageLifecycle
-    self.header = header()
     self.onShareTapped = onShareTapped
+  }
+
+  private var hasAnyResults: Bool {
+    viewModel.unifiedHasAnyResults
   }
 
   /// 结果行行尾状态：直接读分页器的实时值，搜索页没有出栈转场，不需要冻结。
@@ -327,42 +269,52 @@ struct UnifiedSearchResult<Header: View>: View {
     }
   }
 
+  /// 失败与空结果是两个状态：失败给出可重试的提示，不再显示成「没有结果」。
+  @ViewBuilder
+  private func statusContent() -> some View {
+    if let message = viewModel.unifiedErrorMessage {
+      EmptyDataView(
+        title: "聚合搜索失败",
+        systemImage: AppSymbol.search,
+        description: message,
+        actionTitle: "重试",
+        action: { Task { await viewModel.retryUnifiedSearch() } }
+      )
+      .padding(.top, 50)
+    } else if viewModel.unifiedHasSearched && !hasAnyResults {
+      ContentUnavailableView {
+        Label(
+          "没有找到“\(viewModel.unifiedQuery)”相关结果",
+          systemImage: AppSymbol.search
+        )
+      }
+      .padding(.top, 50)
+    } else {
+      // 最佳结果
+      let bestResults = viewModel.bestResults
+      if !bestResults.isEmpty {
+        BestResultRow(
+          title: "最佳结果",
+          items: bestResults,
+          loadsPageImages: true,
+          scrollPosition: $scrollPosition,
+          onShareTapped: onShareTapped
+        )
+        .id("best")
+      }
+    }
+  }
+
   var body: some View {
     ScrollView(.vertical) {
       VStack(spacing: 30) {
-        header
-          .id("header")
-
-        if let state = viewModel.unifiedEmptyState {
-          VStack(spacing: 20) {
-            switch state {
-            case .noResults:
-              Text("未找到相关结果")
-                .foregroundStyle(.secondary)
-                .focusable()
-            case .failed(let reason):
-              Text(reason)
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
-              Button("重试") { Task { await viewModel.retryUnifiedSearch() } }
-            }
-          }
-          .font(.callout)
-          .padding(.top, 50)
-        } else {
-          // 最佳结果
-          let bestResults = viewModel.bestResults
-          if !bestResults.isEmpty {
-            BestResultRow(
-              title: "最佳结果",
-              items: bestResults,
-              loadsPageImages: true,
-              scrollPosition: $scrollPosition,
-              onShareTapped: onShareTapped
-            )
-            .id("best")
-          }
+        // 加载中不清空已有结果，只在原位置显示进度，避免每打一个字页面就闪一下。
+        if viewModel.isUnifiedPending || viewModel.isUnifiedSearching {
+          ProgressView()
+            .padding(.top, 40)
         }
+
+        statusContent()
 
         // 订阅分享结果行
         mediaResultRow(

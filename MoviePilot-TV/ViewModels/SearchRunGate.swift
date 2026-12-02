@@ -1,7 +1,7 @@
 import Foundation
 
 /// 搜索运行的发布门禁。每次运行冻结发起时的会话；被新运行取代、显式结束、
-/// 会话变化、失去搜索权限或所在任务取消后，旧运行不得再发布结果或状态。
+/// 会话变化、失去所需权限或所在任务取消后，旧运行不得再发布结果或状态。
 @MainActor
 final class SearchRunGate {
   final class Run {
@@ -16,10 +16,14 @@ final class SearchRunGate {
   }
 
   private let apiService: APIService
+  private let permission: UserPermissionKey
   private var current: Run?
 
-  init(apiService: APIService) {
+  /// `permission` 是这类搜索成立所需的权限：资源与字幕搜索用 `.search`，
+  /// 聚合搜索用 `.discovery`。
+  init(apiService: APIService, permission: UserPermissionKey = .search) {
     self.apiService = apiService
+    self.permission = permission
   }
 
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
@@ -50,7 +54,26 @@ final class SearchRunGate {
   func isCurrent(_ run: Run) -> Bool {
     current === run
       && apiService.isSessionUnchanged(from: run.session)
-      && apiService.accessPolicy.canSearchResources
+      && canAccess(permission)
       && !Task.isCancelled
+  }
+
+  /// 把搜索用的权限键折算成账号的功能访问策略：聚合搜索要媒体搜索权限，
+  /// 资源与字幕搜索要资源搜索权限。其余键不参与搜索门禁，按无权限处理。
+  private func canAccess(_ permission: UserPermissionKey) -> Bool {
+    switch permission {
+    case .discovery:
+      return apiService.accessPolicy.canSearchMedia
+    case .search:
+      return apiService.accessPolicy.canSearchResources
+    case .subscribe, .manage:
+      return false
+    }
+  }
+
+  /// 只按运行归属判断会话是否仍是发起时那一个，不检查权限和取消状态。
+  /// 收尾时用来区分「保住结果但结束加载」与「连同结果一起作废」。
+  func isSameSession(_ run: Run) -> Bool {
+    apiService.isSessionUnchanged(from: run.session)
   }
 }
