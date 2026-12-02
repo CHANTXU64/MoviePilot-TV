@@ -87,7 +87,7 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
   }
 
   /// 来源卡片的季优先于媒体库最新季；确认过 TMDB 季时仍以确认季为准。
-  func testInitialSeasonPrefersConfirmedHintThenSourceSeason() {
+  func testInitialSeasonOnlyUsesConfirmedNavigationSeason() {
     let detail = MediaInfo(
       tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧")
     var unconfirmed = detail
@@ -95,37 +95,22 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
       source: "douban", mediaID: "123", sourceType: "tv", tmdbID: 456,
       tmdbType: "tv", tmdbSeason: nil, sourceSeason: 2)
 
-    XCTAssertEqual(
-      MediaDetailEpisodeSeasons.initialSeason(for: detail, routeMedia: unconfirmed), 2)
-    XCTAssertEqual(
-      MediaDetailEpisodeSeasons.initialSeason(
-        for: detail, routeMedia: detail, routeOrigin: unconfirmed.tmdbRouteOrigin), 2,
-      "没有预载任务时也要能读到 ViewModel 保存的来源")
-    var otherOrigin = unconfirmed
-    otherOrigin.tmdbRouteOrigin = TMDBRouteOrigin(
-      source: "douban", mediaID: "456", sourceType: "tv", tmdbID: 456,
-      tmdbType: "tv", tmdbSeason: nil, sourceSeason: 1)
-    XCTAssertEqual(
-      MediaDetailEpisodeSeasons.initialSeason(
-        for: detail, routeMedia: otherOrigin,
-        routeOrigin: unconfirmed.tmdbRouteOrigin), 2,
-      "共用一个预载任务时，页面自己的来源季优先")
-    XCTAssertEqual(
-      MediaDetailEpisodeSeasons.current(selected: 2, preferred: 3, available: [1, 2, 3]), 2,
-      "媒体库最新季 3 不能覆盖来源卡片的第 2 季")
+    XCTAssertNil(
+      MediaDetailEpisodeSeasons.initialSeason(for: detail, routeMedia: unconfirmed),
+      "未确认季时不能用来源卡片的第 2 季选季")
     XCTAssertNil(MediaDetailEpisodeSeasons.initialSeason(for: detail, routeMedia: detail))
 
     var confirmed = unconfirmed
     confirmed.tmdbSeasonHint = 3
     XCTAssertEqual(
       MediaDetailEpisodeSeasons.initialSeason(for: detail, routeMedia: confirmed), 3,
-      "确认季优先于来源季")
+      "确认季优先")
 
     let otherDetail = MediaInfo(
       tmdb_id: 789, source: "themoviedb", title: "另一部剧", type: "电视剧")
     XCTAssertNil(
-      MediaDetailEpisodeSeasons.initialSeason(for: otherDetail, routeMedia: unconfirmed),
-      "详情不是同一部剧时不能用来源季")
+      MediaDetailEpisodeSeasons.initialSeason(for: otherDetail, routeMedia: confirmed),
+      "详情不是同一部剧时不能用导航季")
 
     var movie = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "电影", type: "电影")
     movie.tmdbRouteOrigin = TMDBRouteOrigin(

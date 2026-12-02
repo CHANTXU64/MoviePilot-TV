@@ -2612,7 +2612,8 @@ final class MediaMappingTests: XCTestCase {
     let origin = try XCTUnwrap(target?.tmdbRouteOrigin)
     XCTAssertEqual(origin.sourceSeason, 2)
     XCTAssertFalse(origin.canUseSourceSeason(1))
-    XCTAssertTrue(origin.canUseSourceSeason(2))
+    XCTAssertFalse(origin.canUseSourceSeason(2))
+    XCTAssertFalse(origin.needsSeasonConfirmation, "映射目标已经带着季查过，不再后台确认")
     let queries = await CompatibilityEndpointURLProtocol.stub.matchingQueries(
       suffix: "/media/mapping"
     ).compactMap { $0 }
@@ -2642,7 +2643,7 @@ final class MediaMappingTests: XCTestCase {
     XCTAssertEqual(origin.sourceSeason, 2)
     XCTAssertNil(origin.tmdbSeason)
     XCTAssertFalse(origin.canUseSourceSeason(1))
-    XCTAssertTrue(origin.canUseSourceSeason(2))
+    XCTAssertFalse(origin.canUseSourceSeason(2))
   }
 
   func testActionHandlerNameRecognizedTargetDoesNotCarryRouteOrigin() async throws {

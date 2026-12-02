@@ -1160,25 +1160,12 @@ enum MediaDetailEpisodeSeasons {
     return season
   }
 
-  /// 打开详情时剧集行先选哪一季，同时供豆瓣来源解析使用。
+  /// 打开详情时剧集行先选哪一季。
   ///
-  /// 先用映射确认/导航给出的 TMDB 季；没有时，来源卡片明确带的季优先于媒体库最新季。
-  /// 这不写入 `tmdbSeasonHint`，也不改变四个入口打开哪一页的策略；只避免未确认季时
-  /// 媒体库的最新季把来源卡片的季覆盖掉。
-  static func initialSeason(
-    for detail: MediaInfo,
-    routeMedia: MediaInfo,
-    routeOrigin: TMDBRouteOrigin? = nil
-  ) -> Int? {
-    if let season = navigationSeason(for: detail, routeMedia: routeMedia) { return season }
-    guard routeMedia.type == "电视剧",
-      let origin = routeOrigin ?? routeMedia.tmdbRouteOrigin,
-      origin.tmdbType.lowercased() == "tv",
-      origin.tmdbID == MediaIdentifier.validNumericIdentifier(detail.tmdb_id),
-      let sourceSeason = origin.sourceSeason,
-      sourceSeason >= 1
-    else { return nil }
-    return sourceSeason
+  /// 只使用映射确认/导航给出的 TMDB 季；没有确认季时不拿来源卡片的季猜 TMDB 季。
+  /// 来源季 ≥ 2 的卡片需要等后端确认（见 `MediaDetailViewModel`）后再按确认季使用。
+  static func initialSeason(for detail: MediaInfo, routeMedia: MediaInfo) -> Int? {
+    navigationSeason(for: detail, routeMedia: routeMedia)
   }
 
   static func needsLookup(_ seasons: [TmdbSeason], media: MediaInfo) -> Bool {

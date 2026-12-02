@@ -185,6 +185,7 @@ private struct MediaDetailContainerContent: View {
     // 不存在「已显示→闪成占位→闪回」的整块遮罩。
     MediaDetailView(
       detail: preloadTask.fullDetail ?? media,
+      routeMedia: media,
       libraryItemHint: media.libraryItemHint,
       tmdbRouteOrigin: media.tmdbRouteOrigin,
       initialEpisodeSeason: MediaDetailEpisodeSeasons.initialSeason(

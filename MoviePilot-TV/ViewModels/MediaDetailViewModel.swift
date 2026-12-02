@@ -45,6 +45,9 @@ class MediaDetailViewModel: ObservableObject {
   nonisolated deinit {}
 
   @Published var detail: MediaInfo
+  /// 本次入栈时的路由媒体：来源信息、映射确认的季和导航季都从这里取，
+  /// 不再回头读预载任务里的 `partialMedia`。
+  private var routeMedia: MediaInfo
 
   // 界面背景稳定性控制
   @Published var backgroundUrl: URL?
@@ -146,9 +149,14 @@ class MediaDetailViewModel: ObservableObject {
   private var doubanResolutionGeneration: UInt64 = 0
   /// 上一次解析出的条目：换季重解析期间让跳转按钮保持挂载。
   private var lastResolvedDoubanSource: DoubanDiscussionResolution?
+  /// 普通 TMDB 页「豆瓣」按钮固定指向第一次识别成功的条目；不随季切换，也不复用推荐固定条目。
+  private var fixedDoubanJumpSource: DoubanDiscussionResolution?
   /// 豆瓣推荐是否已经发起过（重置时清掉，重新解析后再发）。
   @Published private(set) var hasDoubanRecommendationsSource = false
   private var hasRequestedDoubanRecommendations = false
+  /// 卡片自带 tmdb_id、来源季 ≥ 2 时，完整详情应用后后台确认一次 TMDB 季。
+  private var routeSeasonConfirmationTask: Task<Void, Never>?
+  private var hasRequestedRouteSeasonConfirmation = false
   /// 来源推荐（Bangumi / AniList）是否已经发起过：完整详情应用后加载一次，不随季切换。
   @Published private(set) var hasSourceRecommendationsSource = false
   private var hasRequestedSourceRecommendations = false
@@ -194,10 +202,12 @@ class MediaDetailViewModel: ObservableObject {
   private let routeOriginBox: RouteOriginBox
   init(
     detail: MediaInfo,
+    routeMedia: MediaInfo? = nil,
     apiService: APIService = .shared,
     doubanLookups: (any DoubanDiscussionLookups)? = nil
   ) {
     self.detail = detail
+    self.routeMedia = routeMedia ?? detail
     self.apiService = apiService
     self.doubanLookups = doubanLookups ?? DefaultDoubanDiscussionLookups(apiService: apiService)
     self.siteFilter = SiteFilterViewModel(apiService: apiService)
@@ -752,43 +762,51 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   var doubanJumpButtonState: DoubanJumpButtonState {
-    guard isTMDBDetailPage,
-      DoubanDiscussionAvailability.canLoad(
+    guard isTMDBDetailPage else { return .hidden }
+    // 从豆瓣卡片进来的页面：按钮固定指向卡片条目，只要来源信息有效就可点，
+    // 不看豆瓣开关、不看当前季，也不等解析结果。
+    if hasDoubanRouteSource, let origin = tmdbRouteOrigin,
+      origin.doubanMediaType != nil
+    {
+      return .ready
+    }
+    guard DoubanDiscussionAvailability.canLoad(
         mediaType: detail.type, backendVersion: apiService.settings?.BACKEND_VERSION),
-      hasDoubanRouteSource
-        || SystemViewModel.shouldShowDoubanCommentsInDetail
+      SystemViewModel.shouldShowDoubanCommentsInDetail
         || SystemViewModel.shouldShowDoubanRecommendationsInDetail
     else { return .hidden }
-    if let source = doubanSourceBox.value ?? lastResolvedDoubanSource {
-      // 结果来自来源时不受开关影响；反向识别出来的结果仍要对应开关开着才显示。
-      let isDisplayable =
-        source.origin == .route
-        || SystemViewModel.shouldShowDoubanCommentsInDetail
-        || SystemViewModel.shouldShowDoubanRecommendationsInDetail
-      return isDisplayable ? .ready : .hidden
-    }
+    // 普通 TMDB 页：固定指向第一次识别成功的条目，之后切季不换。
+    if fixedDoubanJumpSource != nil { return .ready }
     // 只有真的在解析才转圈；没在解析又没有条目（还没开始、确认没有、失败）一律灰着。
     return isResolvingDoubanSource ? .pending : .unavailable
   }
 
-  /// 头部「豆瓣」跳转按钮的目标：解析出豆瓣条目后在 TMDB 详情页显示，直接打开豆瓣详情页。
+  /// 头部「豆瓣」跳转按钮的目标。
   ///
-  /// 与 TMDB 跳转同一规则：目标不带原页面的图片，避免新页面拿到详情前先闪旧图；
-  /// 主身份显式写成豆瓣条目，详情、订阅、搜索都按豆瓣走。
+  /// 从豆瓣卡片进来的页面固定指向卡片条目；普通 TMDB 页固定指向第一次识别成功的条目，
+  /// 不随季切换，也不复用豆瓣推荐锁定的条目（那个只在推荐开关开着时写入）。
   var doubanJumpTarget: MediaInfo? {
-    guard isTMDBDetailPage,
-      let source = doubanSourceBox.value ?? lastResolvedDoubanSource,
-      source.origin == .route
-        || SystemViewModel.shouldShowDoubanCommentsInDetail
-        || SystemViewModel.shouldShowDoubanRecommendationsInDetail
+    guard isTMDBDetailPage else { return nil }
+    if hasDoubanRouteSource, let origin = tmdbRouteOrigin,
+      let mediaType = origin.doubanMediaType
+    {
+      return doubanJumpMediaInfo(doubanID: origin.mediaID, mediaType: mediaType)
+    }
+    guard SystemViewModel.shouldShowDoubanCommentsInDetail
+      || SystemViewModel.shouldShowDoubanRecommendationsInDetail,
+      let source = fixedDoubanJumpSource
     else { return nil }
-    return MediaInfo(
-      douban_id: source.doubanID,
+    return doubanJumpMediaInfo(doubanID: source.doubanID, mediaType: source.mediaType)
+  }
+
+  private func doubanJumpMediaInfo(doubanID: String, mediaType: String) -> MediaInfo {
+    MediaInfo(
+      douban_id: doubanID,
       source: "douban",
-      media_id: source.doubanID,
+      media_id: doubanID,
       title: detail.title,
       original_title: detail.original_title,
-      type: source.mediaType,
+      type: mediaType,
       year: detail.year,
       poster_path: nil,
       backdrop_path: nil,
@@ -913,16 +931,11 @@ class MediaDetailViewModel: ObservableObject {
       origin.canUseSourceSeason(season),
       let mediaType = origin.doubanMediaType
     else { return nil }
-    // 确认过 TMDB 季时填 TMDB 季；整剧映射按来源季直用时填匹配到的页面季，
-    // 让胶囊能标出内容属于哪一季；整剧本身没有明确来源季时保持 nil。
-    let resolutionSeason: Int? =
-      origin.tmdbType.lowercased() == "tv"
-      ? (origin.tmdbSeason ?? (origin.sourceSeason != nil ? season : nil))
-      : nil
+    // 只有后端确认过的 TMDB 季才写进结果；未确认季时不在胶囊上标季号。
     return DoubanDiscussionResolution(
       doubanID: origin.mediaID,
       mediaType: mediaType,
-      season: resolutionSeason,
+      season: origin.tmdbSeason,
       origin: .route
     )
   }
@@ -1005,6 +1018,9 @@ class MediaDetailViewModel: ObservableObject {
         return
       case .resolved(let resolution):
         self.lastResolutionSeason = season
+        if self.fixedDoubanJumpSource == nil {
+          self.fixedDoubanJumpSource = resolution
+        }
         self.doubanResolutionFailed = false
         self.doubanSourceBox.value = resolution
         self.lastResolvedDoubanSource = resolution
@@ -1063,9 +1079,11 @@ class MediaDetailViewModel: ObservableObject {
   /// 它决定 IMDb 反查是否可信（剧集只对应第一季），以及名称识别带哪一季。
   private func pageSeason() -> Int? {
     if hasSeasonOverride { return seasonOverride }
+    // 来源作废后不能从保存的路由媒体里把旧来源读回来；这里只保留当前的来源状态。
+    var navigationMedia = routeMedia
+    navigationMedia.tmdbRouteOrigin = tmdbRouteOrigin
     return MediaDetailEpisodeSeasons.initialSeason(
-      for: detail, routeMedia: preloadTask?.partialMedia ?? detail,
-      routeOrigin: tmdbRouteOrigin)
+      for: detail, routeMedia: navigationMedia)
   }
 
   /// 剧集行切了季：按新季重新解析豆瓣条目（评论和推荐都跟着季走）。
@@ -1132,15 +1150,22 @@ class MediaDetailViewModel: ObservableObject {
       return .notFound
     }
     var sawFailure = false
-    // 2. 详情自带：豆瓣来源条目、插件条目或后端补充的豆瓣 ID。条目自带季号，评论与季无关。
-    // 从豆瓣卡片进来的页面以来源条目为准：来源不能用于这一季时也跳过详情自带的 ID，
-    // 避免把整剧或别季的豆瓣条目当成这一季。
-    if !hasDoubanRouteSource,
-      let doubanID = DoubanDiscussionAvailability.normalizedDoubanID(detail.douban_id)
-    {
-      return .resolved(
-        DoubanDiscussionResolution(
-          doubanID: doubanID, mediaType: mediaType, season: detail.season, origin: .detail))
+    // 2. 详情自带：普通页面沿用原规则；从豆瓣卡片进来时，只有明确属于当前季才用。
+    // 电影不要求季；剧集要求详情自带的季就是当前页这一季，否则跳过、继续反查。
+    if let doubanID = DoubanDiscussionAvailability.normalizedDoubanID(detail.douban_id) {
+      let belongsToCurrentSeason: Bool
+      if !hasDoubanRouteSource {
+        belongsToCurrentSeason = true
+      } else if mediaType == "电影" {
+        belongsToCurrentSeason = true
+      } else {
+        belongsToCurrentSeason = detail.season != nil && detail.season == season
+      }
+      if belongsToCurrentSeason {
+        return .resolved(
+          DoubanDiscussionResolution(
+            doubanID: doubanID, mediaType: mediaType, season: detail.season, origin: .detail))
+      }
     }
     // 特别篇（第 0 季）：豆瓣按季分条目，搜索和识别都拿不到「这一季是特别篇」的证据，
     // 与其把第一季的条目标成特别篇，不如整块不显示。
@@ -1153,7 +1178,7 @@ class MediaDetailViewModel: ObservableObject {
         if let doubanID = try await lookups.doubanID(imdbID: imdbID) {
           guard apiService.isSessionUnchanged(from: snapshot) else { return .stale }
           return .resolved(
-            DoubanDiscussionResolution(
+            resolvedLookup(
               doubanID: doubanID, mediaType: mediaType, season: season, origin: .imdb))
         }
       } catch is CancellationError {
@@ -1163,7 +1188,7 @@ class MediaDetailViewModel: ObservableObject {
         Logger.debug("IMDb 反查豆瓣失败: \(error)")
       }
     }
-    // 3. 后端名称识别，剧集把季号拼进查询词。进入后端请求之前再核一次会话：
+    // 4. 后端名称识别，剧集把季号拼进查询词。进入后端请求之前再核一次会话：
     // 会话变了就不能用新会话替原会话做识别。
     guard apiService.isSessionUnchanged(from: snapshot) else { return .stale }
     guard let title = DoubanDiscussionIdentity.normalized(detail.title) else {
@@ -1177,7 +1202,7 @@ class MediaDetailViewModel: ObservableObject {
       {
         guard apiService.isSessionUnchanged(from: snapshot) else { return .stale }
         return .resolved(
-          DoubanDiscussionResolution(
+          resolvedLookup(
             doubanID: doubanID, mediaType: mediaType, season: season, origin: .recognition))
       }
     } catch is CancellationError {
@@ -1187,6 +1212,28 @@ class MediaDetailViewModel: ObservableObject {
       Logger.debug("豆瓣名称识别失败: \(error)")
     }
     return sawFailure ? .failed : .notFound
+  }
+
+  /// 反查命中的豆瓣 ID 与来源条目相同时，结果按来源条目处理：
+  /// 之后关掉短评开关仍保留，推荐也继续按来源条目请求。
+  private func resolvedLookup(
+    doubanID: String,
+    mediaType: String,
+    season: Int?,
+    origin: DoubanDiscussionResolution.Origin
+  ) -> DoubanDiscussionResolution {
+    if let routeOrigin = tmdbRouteOrigin, routeOrigin.source == "douban",
+      routeOrigin.mediaID == doubanID
+    {
+      return DoubanDiscussionResolution(
+        doubanID: doubanID,
+        mediaType: routeOrigin.doubanMediaType ?? mediaType,
+        season: routeOrigin.tmdbSeason ?? season,
+        origin: .route
+      )
+    }
+    return DoubanDiscussionResolution(
+      doubanID: doubanID, mediaType: mediaType, season: season, origin: origin)
   }
 
   /// 某一季的首播年：分季数据、剧目录、详情自带的季详情，谁有就用谁。
@@ -1211,6 +1258,7 @@ class MediaDetailViewModel: ObservableObject {
     cancelDoubanResolution()
     doubanSourceBox.value = nil
     lastResolvedDoubanSource = nil
+    fixedDoubanJumpSource = nil
     hasDoubanDiscussionSource = false
     doubanResolutionFailed = false
     requestedDoubanKinds.removeAll()
@@ -1219,7 +1267,7 @@ class MediaDetailViewModel: ObservableObject {
     hasRequestedDoubanRecommendations = false
     hasDoubanRecommendationsSource = false
     pinnedDoubanSourceBox.value = nil
-    doubanRecommendPaginator.cancel()
+    doubanRecommendPaginator.clear()
     doubanCommentsPaginator.clear()
     doubanReviewsPaginator.clear()
   }
@@ -1243,23 +1291,12 @@ class MediaDetailViewModel: ObservableObject {
     guard tmdbRouteOrigin != nil else { return }
     tmdbRouteOrigin = nil
     routeOriginBox.value = nil
-    cancelDoubanResolution()
-    doubanSourceBox.value = nil
-    lastResolvedDoubanSource = nil
-    hasDoubanDiscussionSource = false
-    doubanResolutionFailed = false
-    requestedDoubanKinds.removeAll()
-    hasUserChosenDoubanKind = false
-    doubanDiscussionKind = .comment
-    hasRequestedDoubanRecommendations = false
-    hasDoubanRecommendationsSource = false
-    pinnedDoubanSourceBox.value = nil
-    doubanRecommendPaginator.cancel()
-    doubanCommentsPaginator.clear()
-    doubanReviewsPaginator.clear()
+    routeMedia.tmdbRouteOrigin = nil
+    routeSeasonConfirmationTask?.cancel()
+    routeSeasonConfirmationTask = nil
+    resetDoubanDiscussion()
     hasRequestedSourceRecommendations = false
     hasSourceRecommendationsSource = false
-    sourceRecommendPaginator.cancel()
     sourceRecommendPaginator.clear()
     lastResolutionSeason = nil
   }
@@ -1276,6 +1313,60 @@ class MediaDetailViewModel: ObservableObject {
   func setTMDBRouteOrigin(_ origin: TMDBRouteOrigin?) {
     tmdbRouteOrigin = origin
     routeOriginBox.value = origin
+  }
+
+  /// 卡片自带 tmdb_id、来源季 ≥ 2 时，用来源 ID 和来源季向后端确认一次 TMDB 季。
+  /// 只查一次、不阻塞页面，也不受豆瓣开关控制；结果晚到不改剧集行已选中的季。
+  private func confirmRouteSeasonIfNeeded() {
+    guard hasAppliedFullDetail, !hasRequestedRouteSeasonConfirmation,
+      let origin = tmdbRouteOrigin,
+      origin.needsSeasonConfirmation,
+      origin.tmdbType.lowercased() == "tv",
+      origin.tmdbSeason == nil,
+      let sourceSeason = origin.sourceSeason,
+      sourceSeason >= 2
+    else { return }
+    hasRequestedRouteSeasonConfirmation = true
+    let confirmationItem = MediaInfo(
+      source: origin.source,
+      media_id: origin.mediaID,
+      title: detail.title,
+      type: origin.displaySourceType,
+      year: detail.year,
+      season: sourceSeason
+    )
+    let snapshot = apiService.sessionSnapshot()
+    routeSeasonConfirmationTask = Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer { self.routeSeasonConfirmationTask = nil }
+      let resolution = try? await MediaActionHandler.mappedTMDBTarget(
+        for: confirmationItem, apiService: self.apiService)
+      guard !Task.isCancelled, self.apiService.isSessionUnchanged(from: snapshot),
+        !self.isPopped, self.tmdbRouteOrigin == origin,
+        let target = resolution?.target,
+        MediaIdentifier.validNumericIdentifier(target.tmdb_id) == origin.tmdbID,
+        Self.normalizedTMDBType(target.type) == origin.tmdbType,
+        let confirmedSeason = target.tmdbSeasonHint
+      else { return }
+      self.applyConfirmedRouteSeason(confirmedSeason, origin: origin)
+    }
+  }
+
+  private func applyConfirmedRouteSeason(_ season: Int, origin: TMDBRouteOrigin) {
+    let updated = origin.confirmingTMDBSeason(season)
+    tmdbRouteOrigin = updated
+    routeOriginBox.value = updated
+    // 这一季之前已经解析过（例如反查没查到），确认结果晚到时要把结论清掉；
+    // 否则用户切回这一季会被「已经有结论」挡住，来源条目永远用不上。
+    if lastResolutionSeason == season {
+      lastResolutionSeason = nil
+    }
+    // 晚到的确认只影响内容匹配，不改变剧集行已经选好的季。
+    guard pageSeason() == season,
+      let resolution = routeDoubanResolution(season: season)
+    else { return }
+    cancelDoubanResolution()
+    applyRouteDoubanResolution(resolution, season: season)
   }
 
   /// 重新拉取某一类的第一页。分页器同步进入首屏加载中，状态卡不会在任务启动前闪成失败；
@@ -1345,6 +1436,8 @@ class MediaDetailViewModel: ObservableObject {
 
     guard !hasAppliedFullDetail else { return }
     hasAppliedFullDetail = true
+    // 卡片自带 tmdb_id 的来源季 ≥ 2：后台确认一次，不阻塞首屏。
+    confirmRouteSeasonIfNeeded()
 
     // 从完整详情中派生演职员数据，作为 API 加载前的快速初始显示
     let directors = fullDetail.resolvedDirectors
@@ -1478,6 +1571,8 @@ class MediaDetailViewModel: ObservableObject {
     doubanReviewsPaginator.cancel()
     doubanRecommendPaginator.cancel()
     sourceRecommendPaginator.cancel()
+    routeSeasonConfirmationTask?.cancel()
+    routeSeasonConfirmationTask = nil
     cancelDoubanResolution()
     preloadTask = nil
   }

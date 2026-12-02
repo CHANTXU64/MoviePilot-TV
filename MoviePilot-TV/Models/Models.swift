@@ -412,6 +412,9 @@ nonisolated struct TMDBRouteOrigin: Equatable, Hashable {
   /// 来源条目自己明确带的季号；整剧卡片或电影为 nil。
   /// 整剧映射没有确认 TMDB 季时用它避免把第二季条目填到第一季。
   let sourceSeason: Int?
+  /// 是否需要在完整详情应用后，用来源季再向后端确认一次 TMDB 季。
+  /// 只有编号来自卡片自带的 tmdb_id、且来源季 ≥ 2 时为 true；映射目标已经带着季查过。
+  let needsSeasonConfirmation: Bool
 
   init(
     source: String,
@@ -420,7 +423,8 @@ nonisolated struct TMDBRouteOrigin: Equatable, Hashable {
     tmdbID: Int,
     tmdbType: String,
     tmdbSeason: Int?,
-    sourceSeason: Int? = nil
+    sourceSeason: Int? = nil,
+    needsSeasonConfirmation: Bool = false
   ) {
     self.source = source
     self.mediaID = mediaID
@@ -429,6 +433,7 @@ nonisolated struct TMDBRouteOrigin: Equatable, Hashable {
     self.tmdbType = tmdbType
     self.tmdbSeason = tmdbSeason
     self.sourceSeason = sourceSeason
+    self.needsSeasonConfirmation = needsSeasonConfirmation
   }
 
   var identity: MediaIdentity {
@@ -451,9 +456,9 @@ nonisolated struct TMDBRouteOrigin: Equatable, Hashable {
 
   /// 当前页的季能否直接使用来源条目。
   ///
-  /// 电影始终可以；电视剧优先按后端确认的 TMDB 季精确匹配。整剧映射没有确认季时，
-  /// 来源条目明确带季号的只在同一季号使用；来源没有明确季号才沿用「第 1 季」的整剧规则。
-  /// 这样第二季卡片即使只拿到整剧关系，也不会把来源内容填到第一季。
+  /// 电影始终可以；电视剧优先按后端确认的 TMDB 季精确匹配。没有确认季时，
+  /// 只有来源本身没有明确季或明确是第 1 季，才沿用「第 1 季」的整剧规则；
+  /// 来源明确是第 2 季及以后时，必须先拿到后端确认的 TMDB 季，不能直接使用。
   func canUseSourceSeason(_ season: Int?) -> Bool {
     switch tmdbType.lowercased() {
     case "movie":
@@ -461,14 +466,25 @@ nonisolated struct TMDBRouteOrigin: Equatable, Hashable {
     case "tv":
       guard let season, season >= 0 else { return false }
       if let tmdbSeason { return season == tmdbSeason }
-      if let sourceSeason {
-        guard sourceSeason >= 1 else { return false }
-        return season == sourceSeason
-      }
+      guard sourceSeason == nil || sourceSeason == 1 else { return false }
       return season == 1
     default:
       return false
     }
+  }
+
+  /// 后端确认 TMDB 季后的新来源信息；不改变来源身份和来源季。
+  func confirmingTMDBSeason(_ season: Int) -> TMDBRouteOrigin {
+    TMDBRouteOrigin(
+      source: source,
+      mediaID: mediaID,
+      sourceType: sourceType,
+      tmdbID: tmdbID,
+      tmdbType: tmdbType,
+      tmdbSeason: season,
+      sourceSeason: sourceSeason,
+      needsSeasonConfirmation: false
+    )
   }
 }
 

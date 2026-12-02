@@ -70,7 +70,7 @@ final class TMDBDetailPreloadTests: XCTestCase {
 
     let seasonTwo = origin(tmdbType: "tv", sourceSeason: 2)
     XCTAssertFalse(seasonTwo.canUseSourceSeason(1), "第二季来源不能填第一季")
-    XCTAssertTrue(seasonTwo.canUseSourceSeason(2), "同季号仍可直接使用")
+    XCTAssertFalse(seasonTwo.canUseSourceSeason(2), "未确认季时第二季来源不能直接使用")
     XCTAssertFalse(seasonTwo.canUseSourceSeason(3))
 
     let seasonOne = origin(tmdbType: "tv", sourceSeason: 1)
@@ -191,8 +191,9 @@ final class TMDBDetailPreloadTests: XCTestCase {
 
     let origin = try XCTUnwrap(target?.tmdbRouteOrigin)
     XCTAssertEqual(origin.sourceSeason, 2)
+    XCTAssertTrue(origin.needsSeasonConfirmation)
     XCTAssertFalse(origin.canUseSourceSeason(1))
-    XCTAssertTrue(origin.canUseSourceSeason(2))
+    XCTAssertFalse(origin.canUseSourceSeason(2))
   }
 
   /// 非法的来源原生 ID（如 `"0"`）不能挂来源，也不能拿去请求豆瓣接口。

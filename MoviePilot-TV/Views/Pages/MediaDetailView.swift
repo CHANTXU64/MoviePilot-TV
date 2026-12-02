@@ -463,6 +463,7 @@ struct MediaDetailView: View {
 
   init(
     detail: MediaInfo,
+    routeMedia: MediaInfo? = nil,
     libraryItemHint: MediaServerItemRef? = nil,
     tmdbRouteOrigin: TMDBRouteOrigin? = nil,
     initialEpisodeSeason: Int? = nil,
@@ -475,7 +476,7 @@ struct MediaDetailView: View {
     isEntryLoading: Bool = false,
     entryStatusMessage: String? = nil
   ) {
-    let vm = MediaDetailViewModel(detail: detail)
+    let vm = MediaDetailViewModel(detail: detail, routeMedia: routeMedia)
     vm.libraryItemHint = libraryItemHint
     vm.setTMDBRouteOrigin(tmdbRouteOrigin)
     vm.preloadTask = preloadTask
@@ -1106,6 +1107,24 @@ struct MediaDetailView: View {
     return "分季订阅"
   }
 
+  /// 预载目标能直接复用时返回它：带来源的映射目标，或条目本身没有编号时的名称目标。
+  nonisolated static func heroPreloadedJumpTarget(
+    preloadedTarget: MediaInfo?, targetMedia: MediaInfo
+  ) -> MediaInfo? {
+    guard let preloadedTarget,
+      MediaActionHandler.canReusePreloadedTarget(preloadedTarget, confirmedMedia: targetMedia)
+    else { return nil }
+    return preloadedTarget
+  }
+
+  /// Hero「TMDB」按哪份条目出发：完整详情有编号用完整详情；没有时卡片有编号才用卡片；
+  /// 两边都没有则仍用完整详情（按完整详情的片名识别）。
+  nonisolated static func heroTMDBTargetMedia(detail: MediaInfo, card: MediaInfo) -> MediaInfo {
+    if MediaIdentifier.validNumericIdentifier(detail.tmdb_id) != nil { return detail }
+    if MediaIdentifier.validNumericIdentifier(card.tmdb_id) != nil { return card }
+    return detail
+  }
+
   struct HeroPlayLabel: Equatable {
     let title: String
     var progress: Double? = nil
@@ -1374,14 +1393,16 @@ struct MediaDetailView: View {
               .accessibilityValue(isEntryStillLoading || label == nil ? "加载中" : "")
             }
 
-            // TMDB Jump Button — 复用 MediaActionHandler 逻辑，传入预加载的 tmdbId / 映射目标
+            // TMDB Jump Button：完整详情有编号用完整详情，没有时卡片有编号才用卡片，
+            // 两边都没有则按完整详情的片名识别；选季通过 mappingMedia 借卡片的季。
             if canJumpToTMDB {
+              let targetMedia = Self.heroTMDBTargetMedia(
+                detail: viewModel.detail, card: preloadTask.partialMedia)
               let preloadedTarget = preloadTask.tmdbTarget
               let targetTmdbId =
                 MediaIdentifier.validNumericIdentifier(preloadedTarget?.tmdb_id)
                 ?? MediaIdentifier.validNumericIdentifier(preloadTask.tmdbId)
-                ?? MediaIdentifier.validNumericIdentifier(viewModel.detail.tmdb_id)
-                ?? MediaIdentifier.validNumericIdentifier(preloadTask.partialMedia.tmdb_id)
+                ?? MediaIdentifier.validNumericIdentifier(targetMedia.tmdb_id)
               let isButtonLoading =
                 targetTmdbId == nil
                 && (!preloadTask.isTmdbRecognitionFinished || preloadTask.isOpenedDetailTMDBPending)
@@ -1395,16 +1416,13 @@ struct MediaDetailView: View {
                   // 识别还没结束时等它的结果，不另起一次；按钮一直在转圈。
                   if waitsForIdentification { await preloadTask.waitForTMDBIdentification() }
                   guard !Task.isCancelled else { return }
-                  // 完整详情可能丢了卡片自带的编号；两者任一确认过都按条目身份处理。
-                  let confirmedMedia =
-                    MediaIdentifier.validNumericIdentifier(viewModel.detail.tmdb_id) != nil
-                    ? viewModel.detail : preloadTask.partialMedia
+                  let targetMedia = Self.heroTMDBTargetMedia(
+                    detail: viewModel.detail, card: preloadTask.partialMedia)
                   let target: MediaInfo?
-                  if let preloadedTarget = preloadTask.tmdbTarget,
-                    MediaActionHandler.canReusePreloadedTarget(
-                      preloadedTarget, confirmedMedia: confirmedMedia)
+                  if let reused = Self.heroPreloadedJumpTarget(
+                    preloadedTarget: preloadTask.tmdbTarget, targetMedia: targetMedia)
                   {
-                    target = preloadedTarget
+                    target = reused
                   } else if waitsForIdentification,
                     preloadTask.isTMDBUnrecognized(for: viewModel.detail)
                   {
@@ -1412,15 +1430,14 @@ struct MediaDetailView: View {
                     mediaActionHandler.showTMDBNotFoundAlert = true
                     target = nil
                   } else {
-                    // 刚等完的识别已查过映射，这里只按名称识别，不再等一次按需查找。
-                    // 条目自带 tmdb_id 时由 getTMDBJumpTarget 按条目身份处理并带来源；
-                    // 只有条目没有编号时才使用预载名称识别得到的裸 tmdbId。
+                    // 编号直接在条目上时按条目身份处理并带来源；否则优先用预载编号，
+                    // 两边都没有时按完整详情的片名和年份识别。
                     target = await mediaActionHandler.getTMDBJumpTarget(
-                      for: confirmedMedia,
+                      for: targetMedia,
                       targetTmdbId: MediaIdentifier.validNumericIdentifier(preloadTask.tmdbId),
                       useSharedMapping: !waitsForIdentification,
                       mappingMedia: MediaActionHandler.mappingMedia(
-                        for: confirmedMedia, card: preloadTask.partialMedia)
+                        for: viewModel.detail, card: preloadTask.partialMedia)
                     )
                   }
                   if let target {

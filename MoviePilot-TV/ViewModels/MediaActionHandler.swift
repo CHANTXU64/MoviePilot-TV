@@ -590,7 +590,8 @@ class MediaActionHandler: ObservableObject {
       tmdbID: tmdbId,
       tmdbType: tmdbType,
       tmdbSeason: nil,
-      sourceSeason: item.season
+      sourceSeason: item.season,
+      needsSeasonConfirmation: item.type == "电视剧" && (item.season ?? 0) >= 2
     )
   }
 
