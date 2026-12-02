@@ -378,6 +378,10 @@ struct MediaDetailView: View {
     viewModel.hasDoubanComments && viewModel.isDoubanDiscussionSectionVisible
   }
 
+  private var placesDoubanDiscussionBeforeCredits: Bool {
+    DoubanDiscussionAvailability.normalizedMediaType(viewModel.detail.type) == "电视剧"
+  }
+
   private static let doubanStatusFocusID = "douban-discussion-status"
   private static let doubanRowStartID = "douban-discussion-row-start"
   private static let creditsRowStartID = "credits-row-start"
@@ -459,6 +463,9 @@ struct MediaDetailView: View {
     }
     if episodeTMDBID != nil {
       return "episodes"
+    }
+    if placesDoubanDiscussionBeforeCredits && showsDoubanDiscussionSection {
+      return "doubanDiscussion"
     }
     if creditKind != nil {
       return "credits"
@@ -732,10 +739,16 @@ struct MediaDetailView: View {
                     .id(episodeTMDBID)
                     .focused($focusedContentRow, equals: "episodes")
                   }
+                  if placesDoubanDiscussionBeforeCredits {
+                    doubanDiscussionSection
+                      .focused($focusedContentRow, equals: "doubanDiscussion")
+                  }
                   creditsSection
                     .focused($focusedContentRow, equals: "credits")
-                  doubanDiscussionSection
-                    .focused($focusedContentRow, equals: "doubanDiscussion")
+                  if !placesDoubanDiscussionBeforeCredits {
+                    doubanDiscussionSection
+                      .focused($focusedContentRow, equals: "doubanDiscussion")
+                  }
                   doubanRecommendationsSection
                     .focused($focusedContentRow, equals: "doubanRecommendations")
                   sourceRecommendationsSection
