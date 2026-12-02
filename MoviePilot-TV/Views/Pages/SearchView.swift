@@ -7,6 +7,7 @@ struct SearchView: View {
   @StateObject private var navigationCoordinator = ImageNavigationCoordinator()
   @StateObject private var trending = SearchTrendingModel()
   @ObservedObject private var searchHistory = SearchHistoryStore.shared
+  @ObservedObject private var suggestionStore = SearchSuggestionStore.shared
   @State private var subscriptionHandler = SubscriptionHandler()
   @State private var trendingScrollPosition: String?
   @Environment(\.scenePhase) private var scenePhase
@@ -86,6 +87,13 @@ struct SearchView: View {
           Text(type.scopeTitle).tag(type)
         }
       }
+      // 补全只把名字填进搜索框；三个标签共用同一份补全库。
+      .searchSuggestions {
+        ForEach(viewModel.suggestions, id: \.self) { suggestion in
+          Text(suggestion)
+            .searchCompletion(suggestion)
+        }
+      }
       .onSubmit(of: .search) {
         Task { await viewModel.submitCurrentSearch() }
       }
@@ -95,6 +103,9 @@ struct SearchView: View {
       }
       .task {
         viewModel.normalizeSearchTypeForPermissions()
+        // 补全库在后台读盘，读完再按当前搜索框算一次候选。
+        await SearchSuggestionStore.shared.prepare()
+        viewModel.refreshSuggestions()
         if availableSearchTypes.contains(.resource)
           || availableSearchTypes.contains(.subtitle)
         {
@@ -118,6 +129,8 @@ struct SearchView: View {
       viewModel.pagedSearch?.deactivate()
     }
     .onChange(of: scenePhase) { _, _ in updateStackForeground() }
+    // 设置页清空搜索记录后，正在显示的补全候选要立刻撤下。
+    .onChange(of: suggestionStore.revision) { _, _ in viewModel.refreshSuggestions() }
   }
 
   // MARK: - 操作行

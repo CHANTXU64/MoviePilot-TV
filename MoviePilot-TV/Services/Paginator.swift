@@ -107,6 +107,10 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 一个可选的闭包，用于在重置分页器时执行自定义逻辑。
   private var onReset: (() -> Void)?
 
+  /// 一批新内容真正并入列表后回调，参数是本批并入的条目。
+  /// 只在需要收集内容的实例上设置；空批次、重复批次与被取代的加载都不会触发。
+  private let onPageLoaded: (@MainActor ([ItemType]) -> Void)?
+
   /// 从列表末尾开始触发加载更多的项目数。
   private let threshold: Int
 
@@ -135,7 +139,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     imageWarmURLsProvider: (@MainActor (ItemType) -> [URL])? = nil,
     imageWarmThreshold: Int? = nil,
     preparedFirstPage: [ItemType]? = nil,
-    onReset: (() -> Void)? = nil
+    onReset: (() -> Void)? = nil,
+    onPageLoaded: (@MainActor ([ItemType]) -> Void)? = nil
   ) {
     self.init(
       listID: listID,
@@ -146,7 +151,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
       imageWarmURLsProvider: imageWarmURLsProvider,
       imageWarmThreshold: imageWarmThreshold,
       preparedFirstPage: preparedFirstPage,
-      onReset: onReset
+      onReset: onReset,
+      onPageLoaded: onPageLoaded
     )
   }
 
@@ -163,7 +169,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     imageWarmURLsProvider: (@MainActor (ItemType) -> [URL])? = nil,
     imageWarmThreshold: Int? = nil,
     preparedFirstPage: [ItemType]? = nil,
-    onReset: (() -> Void)? = nil
+    onReset: (() -> Void)? = nil,
+    onPageLoaded: (@MainActor ([ItemType]) -> Void)? = nil
   ) {
     self.listIdentity = GridListIdentity.make(id: listID)
     self.threshold = threshold
@@ -173,6 +180,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     self.imageWarmer = imageWarmer
     self.imageWarmThreshold = imageWarmThreshold ?? ((threshold + 1) / 2)
     self.onReset = onReset
+    self.onPageLoaded = onPageLoaded
     if let preparedFirstPage {
       _ = processor(&items, preparedFirstPage)
       page = 2
@@ -472,11 +480,15 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
           break
         }
 
+        let countBefore = items.count
         if processor(&self.items, newItems) {
           hasNewContent = true
           duplicateBatchesInARow = 0
           // 只有真正拿到新内容才算恢复；只收到重复批次不解冻自动重试的冷却。
           lastAutoRetryAt = nil
+          if items.count > countBefore {
+            onPageLoaded?(Array(items[countBefore...]))
+          }
         } else {
           duplicateBatchesInARow += 1
         }

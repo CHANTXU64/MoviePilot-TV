@@ -46,6 +46,9 @@ class PersonDetailViewModel: ObservableObject {
       },
       onReset: { @MainActor in
         seenKeys.removeAll()  // 重置时清空 seenKeys
+      },
+      onPageLoaded: { @MainActor [apiService] items in
+        SearchSuggestionStore.shared.recordMedia(items, apiService: apiService)
       }
     )
     self.paginator.scheduledAutoRetryEnabled = true

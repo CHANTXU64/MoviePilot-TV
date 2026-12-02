@@ -7,15 +7,19 @@ import XCTest
 final class SearchRecordStoreTests: XCTestCase {
   private var defaults: UserDefaults!
   private var suiteName: String!
+  private var temporaryFile: URL!
 
   override func setUp() async throws {
     try await super.setUp()
     suiteName = "SearchRecordStoreTests-\(UUID().uuidString)"
     defaults = UserDefaults(suiteName: suiteName)
+    temporaryFile = FileManager.default.temporaryDirectory
+      .appendingPathComponent("SearchSuggestions-\(UUID().uuidString).json")
   }
 
   override func tearDown() async throws {
     defaults.removePersistentDomain(forName: suiteName)
+    try? FileManager.default.removeItem(at: temporaryFile)
     try await super.tearDown()
   }
 
@@ -74,4 +78,132 @@ final class SearchRecordStoreTests: XCTestCase {
       "最近搜索要能在重启后读到")
   }
 
+  // MARK: - 搜索补全
+
+  func testSuggestionsPreferPrefixMatchesThenMostRecent() async {
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await store.prepare()
+    store.record(["流浪地球", "地球往事", "流浪者"], profileKey: "p")
+
+    let suggestions = store.suggestions(for: "地球", profileKey: "p")
+    XCTAssertEqual(
+      suggestions, ["地球往事", "流浪地球"],
+      "开头匹配排在包含匹配前面")
+
+    store.record(["流浪地球"], profileKey: "p")
+    XCTAssertEqual(
+      store.suggestions(for: "流浪", profileKey: "p"),
+      ["流浪地球", "流浪者"],
+      "同一档内按最近一次出现时间从新到旧排")
+  }
+
+  func testSuggestionsDeduplicateByCaseAndKeepLatestSpelling() async {
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await store.prepare()
+    store.record(["Hamilton"], profileKey: "p")
+    store.record(["HAMILTON"], profileKey: "p")
+
+    XCTAssertEqual(store.suggestions(for: "ham", profileKey: "p"), ["HAMILTON"])
+    XCTAssertEqual(
+      store.suggestions(for: "HAM", profileKey: "p"), ["HAMILTON"],
+      "匹配不分大小写")
+  }
+
+  func testSuggestionsAreSeparatedByProfileAndIgnoreMissingProfile() async {
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await store.prepare()
+    store.record(["甲片"], profileKey: "a")
+    store.record(["乙片"], profileKey: "b")
+    store.record(["匿名"], profileKey: nil)
+
+    XCTAssertEqual(store.suggestions(for: "片", profileKey: "a"), ["甲片"])
+    XCTAssertEqual(store.suggestions(for: "片", profileKey: "b"), ["乙片"])
+    XCTAssertEqual(store.suggestions(for: "匿", profileKey: nil), [])
+  }
+
+  func testSuggestionsAreEmptyWithoutAQuery() async {
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await store.prepare()
+    store.record(["流浪地球"], profileKey: "p")
+    XCTAssertEqual(store.suggestions(for: "   ", profileKey: "p"), [])
+  }
+
+  func testSuggestionsEvictLeastRecentlySeenBeyondCapacity() async {
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await store.prepare()
+
+    var names: [String] = []
+    for index in 0..<(SearchSuggestionStore.maximumCount + 5) {
+      names.append("作品\(index)")
+    }
+    store.record(names, profileKey: "p")
+
+    // 超出上限后只保留 maximumCount 条；用足够大的 limit 把全部留存条目读回来数。
+    XCTAssertEqual(
+      store.suggestions(
+        for: "作品", profileKey: "p", limit: SearchSuggestionStore.maximumCount + 100
+      ).count,
+      SearchSuggestionStore.maximumCount
+    )
+
+    // 重新出现一次的名字必须被保住，哪怕它原本是最早被淘汰的候选。
+    store.record(["作品0"], profileKey: "p")
+    XCTAssertEqual(store.suggestions(for: "作品0", profileKey: "p"), ["作品0"])
+  }
+
+  func testSuggestionsSurviveARestart() async throws {
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await store.prepare()
+    store.record(["流浪地球"], profileKey: "p")
+    // 攒批写盘是异步的；等一小会儿再读。
+    try await Task.sleep(nanoseconds: 200_000_000)
+
+    let reopened = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await reopened.prepare()
+    XCTAssertEqual(
+      reopened.suggestions(for: "流浪", profileKey: "p"), ["流浪地球"],
+      "补全名字要能在重启后读到")
+  }
+
+  func testRecordBeforePrepareIsNotLost() async {
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    // 还没读完盘就收到名字：读完后要并入，不能用空库覆盖。
+    store.record(["流浪地球"], profileKey: "p")
+    await store.prepare()
+
+    XCTAssertEqual(store.suggestions(for: "流浪", profileKey: "p"), ["流浪地球"])
+  }
+
+  func testClearingSuggestionsEmptiesThatProfile() async {
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await store.prepare()
+    store.record(["甲片"], profileKey: "a")
+    store.record(["乙片"], profileKey: "b")
+
+    store.clear(profileKey: "a")
+
+    XCTAssertEqual(store.suggestions(for: "片", profileKey: "a"), [])
+    XCTAssertEqual(store.suggestions(for: "片", profileKey: "b"), ["乙片"])
+  }
+
+  func testMediaCollectionUsesCleanedTitleOnly() async {
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await store.prepare()
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://search-records.local"
+    service.tokenForTesting = "token"
+    service.currentUserForTesting = Token(
+      access_token: "token", token_type: "bearer", super_user: FlexibleBool(false),
+      permissions: ["discovery": true, "search": true], user_id: 7, user_name: "u", avatar: nil)
+    guard let profileKey = service.profileKey else {
+      return XCTFail("测试会话必须有 profileKey")
+    }
+
+    store.recordMedia([MediaInfo(tmdb_id: 7, title: "流浪地球", type: "电影")], apiService: service)
+
+    XCTAssertEqual(store.suggestions(for: "流浪", profileKey: profileKey), ["流浪地球"])
+    XCTAssertEqual(
+      store.suggestions(for: "tmdb", profileKey: profileKey), [],
+      "补全库不存编号、来源或类型")
+  }
 }
