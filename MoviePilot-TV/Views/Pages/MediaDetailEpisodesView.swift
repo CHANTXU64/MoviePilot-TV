@@ -467,7 +467,13 @@ private struct EpisodeBrowser: View {
     .alert(EpisodeTrialFilterProvisioning.Notice.deletedTitle, isPresented: $showsTrialGroupDeletedAlert) {
       Button("好") {}
     } message: {
-      Text(EpisodeTrialFilterProvisioning.Notice.deletedAlert)
+      Text(
+        EpisodeTrialFilterProvisioning.Notice.deletedAlert(
+          hasOtherGroups: trial.rule.filterGroups?.contains { $0 != EpisodeTrialFilterProvisioning.groupName } == true))
+    }
+    .onChange(of: showsTrialGroupDeletedAlert) { _, shown in
+      // 弹窗关掉才算提示过；没弹出来（页面离开、面板挡着）下次试看再说明。
+      if !shown { trial.markFilterGroupDeletedNoticed() }
     }
     .onReceive(apiService.sessionScope.playbackCoordinator.evidenceUpdates) { updated in
       guard updated == tmdbID else { return }
@@ -909,7 +915,9 @@ private struct EpisodeBrowser: View {
     Task { @MainActor in
       let result = await service.start(request)
       startingTrials.remove(request.key)
-      if service.takeFilterGroupDeletedNotice(), apiService.isSessionUnchanged(from: session) {
+      if service.needsFilterGroupDeletedNotice(for: request.key), apiService.isSessionUnchanged(from: session),
+        panelEpisode == nil
+      {
         showsTrialGroupDeletedAlert = true
       }
       // 创建没确认时卡片上不再显示试看中（服务不跟它），说明可以重新试看。

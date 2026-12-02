@@ -1670,6 +1670,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       let setup = await service.addFilterRules()
       XCTAssertEqual(setup, .ready)
       XCTAssertEqual(backend.ruleWriteAttemptCount, 0, "组已存在就不写，也不补建它下面的规则")
+      XCTAssertTrue(service.hasSeenFilterGroup, "原本就有的组也算见过，之后被删同样不再自动添加")
       _ = await service.start(request)
       let searched = try XCTUnwrap(backend.searched.first)
       XCTAssertEqual(searched["filter_groups"] as? [String], ["MP默认组", EpisodeTrialFilterProvisioning.groupName])
@@ -1702,13 +1703,13 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
-  /// 自动添加过的组被删了：不再自动添加；下一次试看按默认规则走，并提示一次；手动添加后重新算。
+  /// 自动添加过的组被删了：不再自动添加；下一次试看按默认规则走，弹窗关掉才算提示过；手动添加后不再提示。
   func testDeletedGroupIsNotReAddedAndIsNoticedOnce() async throws {
     backend.reset()
     try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { api, service, _, request in
       let added = await service.addFilterRules()
       XCTAssertEqual(added, .ready)
-      XCTAssertTrue(service.hasAddedFilterGroup)
+      XCTAssertTrue(service.hasSeenFilterGroup)
       backend.removeRuleGroup(name: EpisodeTrialFilterProvisioning.groupName)
       let writes = backend.ruleWriteAttemptCount
 
@@ -1721,15 +1722,18 @@ final class EpisodeTrialServiceTests: XCTestCase {
       let searched = try XCTUnwrap(backend.searched.first)
       XCTAssertFalse((searched["filter_groups"] as? [String] ?? []).contains(EpisodeTrialFilterProvisioning.groupName))
       XCTAssertEqual(searched["quality"] as? String, "MP 默认质量")
-      XCTAssertTrue(service.takeFilterGroupDeletedNotice(), "发起试看后弹窗说明")
-      XCTAssertFalse(service.takeFilterGroupDeletedNotice(), "取过即清")
+      XCTAssertTrue(service.needsFilterGroupDeletedNotice(for: request.key), "发起试看后弹窗说明")
+      XCTAssertTrue(service.needsFilterGroupDeletedNotice(for: request.key), "弹窗没关掉前不算提示过")
+      XCTAssertFalse(service.needsFilterGroupDeletedNotice(for: "其他集"), "只对这次准备订阅时发现缺组的集提示")
 
       let editor = EpisodeTrialRuleViewModel(service: service, apiService: api)
       await editor.load()
       XCTAssertEqual(editor.trialGroupStatus, .missing(wasDeleted: true), "设置页说明是被删了")
       await editor.addTrialGroup()
       XCTAssertEqual(editor.trialGroupStatus, .present)
+      XCTAssertNil(editor.addTrialGroupError)
       XCTAssertTrue(backend.ruleGroupNames.contains(EpisodeTrialFilterProvisioning.groupName), "手动添加回来")
+      XCTAssertFalse(service.needsFilterGroupDeletedNotice(for: request.key), "加回来以后不再提示已删除")
     }
   }
 
@@ -1738,7 +1742,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
     backend.reset()
     try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { api, service, _, request in
       _ = await service.start(request)
-      XCTAssertFalse(service.takeFilterGroupDeletedNotice())
+      XCTAssertFalse(service.needsFilterGroupDeletedNotice(for: request.key))
       let editor = EpisodeTrialRuleViewModel(service: service, apiService: api)
       await editor.load()
       XCTAssertEqual(editor.trialGroupStatus, .missing(wasDeleted: false))
@@ -1768,9 +1772,12 @@ final class EpisodeTrialServiceTests: XCTestCase {
     backend.reset()
     backend.failRuleWrites(true)
     defer { backend.failRuleWrites(false) }
-    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { _, service, _, _ in
+    try await withService(rule: EpisodeTrialRule(sites: [7], include: "WEB")) { api, service, _, _ in
       guard case .failed = await service.addFilterRules() else { return XCTFail("写入失败要报告") }
-      XCTAssertFalse(service.hasAddedFilterGroup, "没加上不算添加过，之后还会自动再试")
+      XCTAssertFalse(service.hasSeenFilterGroup, "没加上不算见过，之后还会自动再试")
+      let editor = EpisodeTrialRuleViewModel(service: service, apiService: api)
+      await editor.addTrialGroup()
+      XCTAssertTrue(editor.addTrialGroupError?.hasPrefix("没有添加成功：") == true, "手动添加失败时说明原因")
     }
   }
 

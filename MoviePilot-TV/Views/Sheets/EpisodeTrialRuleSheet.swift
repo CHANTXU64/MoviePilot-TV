@@ -27,7 +27,7 @@ struct EpisodeTrialRuleSheet: View {
         if let notice = trialGroupNotice {
           Text(notice)
             .font(.caption)
-            .foregroundStyle(viewModel.addTrialGroupFailed ? .red : .secondary)
+            .foregroundStyle(viewModel.addTrialGroupError != nil ? .red : .secondary)
             .fixedSize(horizontal: false, vertical: true)
         }
       }
@@ -40,7 +40,7 @@ struct EpisodeTrialRuleSheet: View {
       ) {
         isSaveFocused = true
       }
-      if case .missing = viewModel.trialGroupStatus {
+      if viewModel.selectsTrialGroup, case .missing = viewModel.trialGroupStatus {
         SheetActionButton(
           title: EpisodeTrialFilterProvisioning.Notice.addTitle, systemImage: AppSymbol.addFilterGroup,
           loadingTitle: "添加中", isLoading: viewModel.isAddingTrialGroup
@@ -66,12 +66,17 @@ struct EpisodeTrialRuleSheet: View {
     .task { await viewModel.load() }
   }
 
+  /// 只在选用了试看组时说明它的状态；没选时试看不用它，不必提。
   private var trialGroupNotice: String? {
-    if viewModel.addTrialGroupFailed { return EpisodeTrialFilterProvisioning.Notice.addFailed }
+    guard viewModel.selectsTrialGroup else { return nil }
+    if let error = viewModel.addTrialGroupError { return error }
+    let others = viewModel.selectsOtherGroups
     switch viewModel.trialGroupStatus {
     case .present: return EpisodeTrialFilterProvisioning.Notice.present
     case .missing(let wasDeleted):
-      return wasDeleted ? EpisodeTrialFilterProvisioning.Notice.deleted : EpisodeTrialFilterProvisioning.Notice.missing
+      return wasDeleted
+        ? EpisodeTrialFilterProvisioning.Notice.deleted(hasOtherGroups: others)
+        : EpisodeTrialFilterProvisioning.Notice.missing(hasOtherGroups: others)
     case nil: return nil
     }
   }

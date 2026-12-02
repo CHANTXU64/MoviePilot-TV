@@ -8,9 +8,9 @@ final class EpisodeTrialFilterProvisioningTests: XCTestCase {
     EpisodeTrialFilterProvisioning.ruleString.components(separatedBy: " > ")
   }
 
-  /// 三档 8 层带人数的层 + 3 个只看分辨率的层 + 兜底。
+  /// 四档 11 层带人数的层 + 3 个只看分辨率的层 + 兜底。
   func testRuleStringIsLayeredFromFastestToFallback() {
-    XCTAssertEqual(layers.count, 12)
+    XCTAssertEqual(layers.count, 15)
     XCTAssertEqual(layers.first, "tvTrialSeeders70&1080P")
     XCTAssertEqual(Array(layers.suffix(4)), ["1080P", "720P", "4K", EpisodeTrialFilterProvisioning.fallbackRuleID])
   }
@@ -26,11 +26,21 @@ final class EpisodeTrialFilterProvisioningTests: XCTestCase {
     XCTAssertGreaterThan(fourK70, fullHD70)
   }
 
-  /// 人数门槛只用四个，三种分辨率共用，不为每个折算值单建规则。
+  /// 做种少时不能让 1 人的 1080P 排在 9 人的 720P、29 人的 4K 前面：
+  /// 720P 9 人命中 5 人档，4K 29 人命中 10 人档，都在只按分辨率排的层之前。
+  func testFewSeedersStillPreferFasterResources() throws {
+    let hd5 = try XCTUnwrap(layers.firstIndex(of: "tvTrialSeeders5&720P"))
+    let fourK10 = try XCTUnwrap(layers.firstIndex(of: "tvTrialSeeders10&4K"))
+    let fullHDAny = try XCTUnwrap(layers.firstIndex(of: "1080P"))
+    XCTAssertLessThan(hd5, fourK10)
+    XCTAssertLessThan(fourK10, fullHDAny)
+  }
+
+  /// 人数门槛只用五个，三种分辨率共用，不为每个折算值单建规则。
   func testSeederRulesAreSharedAcrossResolutions() {
     let seederRules = EpisodeTrialFilterProvisioning.rules.compactMap(\.seeders)
-    XCTAssertEqual(seederRules, ["10", "30", "70", "200"])
-    XCTAssertEqual(EpisodeTrialFilterProvisioning.rules.count, 5)
+    XCTAssertEqual(seederRules, ["5", "10", "30", "70", "200"])
+    XCTAssertEqual(EpisodeTrialFilterProvisioning.rules.count, 6)
   }
 
   /// 每层引用的规则要么是 MoviePilot 内置分辨率规则，要么由同一份定义创建，否则后端会拒绝整组。

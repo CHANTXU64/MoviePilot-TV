@@ -7,7 +7,7 @@ import Foundation
 ///
 /// 估算口径：下行 1000Mbps（约 110MB/s）；做种的多是家庭宽带，上传还要分给别人，按每人给 0.5MB/s 算，
 /// 约 220 人才跑满。单集 1080P 约 2GB，720P 约一半，4K 约 3 倍。
-/// 三种分辨率共用 10/30/70/200 四个人数门槛：4K 比 1080P 多要一级，720P 少要一级。
+/// 三种分辨率共用 5/10/30/70/200 五个人数门槛：4K 比 1080P 多要一级，720P 少要一级。
 /// 分辨率用 MoviePilot 内置规则（1080P、720P、4K），只自建人数和兜底规则。
 nonisolated enum EpisodeTrialFilterProvisioning {
   /// 规则组名；订阅的 `filter_groups` 引用它，也是设置页规则组选项里显示的名字。
@@ -19,14 +19,16 @@ nonisolated enum EpisodeTrialFilterProvisioning {
     [("1080P", 70), ("720P", 30), ("4K", 200)],
     // 约 2～3 分钟
     [("1080P", 30), ("720P", 10), ("4K", 70)],
-    // 约 7 分钟；720P 不到 10 人时归到下面只按分辨率排的层
-    [("1080P", 10), ("4K", 30)],
+    // 约 7 分钟
+    [("1080P", 10), ("720P", 5), ("4K", 30)],
+    // 约 15～20 分钟；720P 不到 5 人时归到下面只按分辨率排的层
+    [("1080P", 5), ("4K", 10)],
   ]
 
   /// 人数不够任何一档时，仍按分辨率排，最后兜底。
   static let resolutionOrder = ["1080P", "720P", "4K"]
 
-  static let seederThresholds = [10, 30, 70, 200]
+  static let seederThresholds = [5, 10, 30, 70, 200]
 
   static func seederRuleID(_ threshold: Int) -> String { "tvTrialSeeders\(threshold)" }
 
@@ -58,16 +60,28 @@ nonisolated enum EpisodeTrialFilterProvisioning {
   /// 规则组状态的说明文字，设置页和试看弹窗共用。
   enum Notice {
     static let deletedTitle = "试看规则组已删除"
-    static let deletedAlert =
-      "自动添加的「\(groupName)」规则组已在 MoviePilot 上删除，不会再自动添加。这次试看按 MoviePilot 默认订阅规则搜索。"
-      + "需要的话可以到 设置 > 订阅 > 试看订阅规则 手动添加，或在 MoviePilot 网页端自己配置规则组。"
+    /// 试看规则里除了试看组还选了别的组时，按那些组搜索；只选了试看组时按 MoviePilot 默认订阅规则搜索。
+    static func deletedAlert(hasOtherGroups: Bool) -> String {
+      "「\(groupName)」规则组已在 MoviePilot 上删除，不会再自动添加。这次试看\(fallback(hasOtherGroups: hasOtherGroups))。"
+        + "需要的话可以到 设置 > 订阅 > 试看订阅规则 重新添加，或在 MoviePilot 网页端自己配置规则组。"
+    }
     static let present = "「\(groupName)」规则组按做种人数和分辨率优先选下载快的资源，可以在 MoviePilot 网页端调整。"
-    static let deleted =
-      "自动添加的「\(groupName)」规则组已在 MoviePilot 上删除，不会再自动添加，试看按 MoviePilot 默认订阅规则搜索。"
-      + "需要的话可以按「\(addTitle)」重新添加。"
-    static let missing = "MoviePilot 上还没有「\(groupName)」规则组，试看按 MoviePilot 默认订阅规则搜索。可以按「\(addTitle)」添加。"
-    static let addFailed = "没有添加成功，请稍后重试，或在 MoviePilot 网页端添加。"
+    static func deleted(hasOtherGroups: Bool) -> String {
+      "「\(groupName)」规则组已在 MoviePilot 上删除，不会再自动添加，试看\(fallback(hasOtherGroups: hasOtherGroups))。"
+        + "需要的话可以按「\(addTitle)」重新添加。"
+    }
+    static func missing(hasOtherGroups: Bool) -> String {
+      "MoviePilot 上还没有「\(groupName)」规则组，试看\(fallback(hasOtherGroups: hasOtherGroups))。可以按「\(addTitle)」添加。"
+    }
+    static func addFailed(_ reason: String) -> String {
+      "没有添加成功：\(reason.trimmingCharacters(in: CharacterSet(charactersIn: "。.")))。请处理后重试，或在 MoviePilot 网页端添加。"
+    }
+    static let addInterrupted = "添加被打断了，请再按一次。"
     static let addTitle = "添加试看规则组"
+
+    private static func fallback(hasOtherGroups: Bool) -> String {
+      hasOtherGroups ? "按你选的其他规则组搜索" : "按 MoviePilot 默认订阅规则搜索"
+    }
   }
 
   /// 用户在 Web 端改过的组照用，但只有确定它对所有剧集生效时才放宽画质：

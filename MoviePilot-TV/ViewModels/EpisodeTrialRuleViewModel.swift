@@ -24,11 +24,12 @@ final class EpisodeTrialRuleViewModel: ObservableObject {
   /// 服务器上的试看规则组状态；没加载出来时为 nil。
   @Published private(set) var trialGroupStatus: TrialGroupStatus?
   @Published private(set) var isAddingTrialGroup = false
-  @Published private(set) var addTrialGroupFailed = false
+  /// 手动添加没成功时的说明；成功或还没按过时为 nil。
+  @Published private(set) var addTrialGroupError: String?
 
   enum TrialGroupStatus: Equatable {
     case present
-    /// 服务器上没有；`wasDeleted` 表示自动添加过、后来被删了。
+    /// 服务器上没有；`wasDeleted` 表示这台设备见过它、后来被删了。
     case missing(wasDeleted: Bool)
   }
 
@@ -61,7 +62,8 @@ final class EpisodeTrialRuleViewModel: ObservableObject {
         sites: loaded.0.filter { $0.is_active?.value == true }, downloaders: loaded.1,
         savePaths: SubscribeRuleChoices.savePaths(from: loaded.2), filterGroups: loaded.3)
       let hasTrialGroup = loaded.3.contains { $0.name == EpisodeTrialFilterProvisioning.groupName }
-      trialGroupStatus = hasTrialGroup ? .present : .missing(wasDeleted: service.hasAddedFilterGroup)
+      if hasTrialGroup { service.noteFilterGroupPresent() }
+      trialGroupStatus = hasTrialGroup ? .present : .missing(wasDeleted: service.hasSeenFilterGroup)
       // 服务器上没有时也补进候选，避免已保存的选择被当成失效而清掉；之后添加回来就能直接用。
       if !hasTrialGroup {
         options.filterGroups.append(FilterRuleGroup(name: EpisodeTrialFilterProvisioning.groupName))
@@ -80,14 +82,27 @@ final class EpisodeTrialRuleViewModel: ObservableObject {
     guard !isAddingTrialGroup else { return }
     isAddingTrialGroup = true
     defer { isAddingTrialGroup = false }
-    addTrialGroupFailed = false
-    let outcome = await service.addFilterRulesFromSettings()
-    if outcome == .ready {
+    addTrialGroupError = nil
+    switch await service.addFilterRulesFromSettings() {
+    case .ready:
       trialGroupStatus = .present
-    } else {
-      Logger.warning("[试看] 手动添加试看规则组没有成功：\(outcome)")
-      addTrialGroupFailed = true
+    case .skipped:
+      // 设置页只在试看可用时显示，这里没写就是会话变了或被取消，再按一次就行。
+      addTrialGroupError = EpisodeTrialFilterProvisioning.Notice.addInterrupted
+    case .failed(let reason):
+      Logger.warning("[试看] 手动添加试看规则组没有成功：\(reason)")
+      addTrialGroupError = EpisodeTrialFilterProvisioning.Notice.addFailed(reason)
     }
+  }
+
+  /// 草稿选用了试看组。
+  var selectsTrialGroup: Bool {
+    draft.filter_groups?.contains(EpisodeTrialFilterProvisioning.groupName) == true
+  }
+
+  /// 草稿除了试看组还选了别的组。
+  var selectsOtherGroups: Bool {
+    draft.filter_groups?.contains { $0 != EpisodeTrialFilterProvisioning.groupName } == true
   }
 
   /// 返回是否已保存。服务随账号拆除后不会写入，避免存到另一个账号下。
