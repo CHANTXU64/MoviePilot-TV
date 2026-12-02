@@ -53,6 +53,8 @@ private struct MediaDetailBackgroundLayer: View {
   /// 只有属于当前背景图片 slot 的才用作第二页模糊背景。
   let backdropPreview: PageImageLifecycle.BackdropPreview?
   var role: PageImageRole = .detailBackdrop
+  /// 主背景下面垫这一页最近一张背景的模糊缩略图（不论属于哪张图）。
+  var showsPreviewUnderlay = false
   var onFailure: ((URL) -> Void)? = nil
 
   var body: some View {
@@ -61,6 +63,17 @@ private struct MediaDetailBackgroundLayer: View {
     let showsBlurredLayer = usesBlurredLayer && showingContentPage && !hidesContentPageBackground
     let blurredBackdrop = usesBlurredLayer ? currentBlurredBackdrop : nil
     ZStack {
+      // 主背景换了图、新图还没显示出来（下载中或加载失败）时露出上一张背景的模糊缩略图，不露黑底。
+      // 缩略图本来就由页面图片生命周期留着（长边 320 像素），不另外解码，内存优化下也不会有两张全屏大图；
+      // 新图显示出来后盖住它，生命周期随后也把它换成新图的缩略图。顶对齐，和海报背景的裁切一致。
+      if showsPreviewUnderlay, let backdropPreview {
+        let size = UIScreen.main.bounds.size
+        Image(uiImage: backdropPreview.image)
+          .resizable()
+          .aspectRatio(contentMode: .fill)
+          .frame(width: size.width, height: size.height, alignment: .top)
+          .clipped()
+      }
       image
         // 第二页还没有当前背景的模糊图（新背景未就绪或加载失败）时，不露出清晰背景，只留底色。
         .opacity(showsBlurredLayer && blurredBackdrop == nil ? 0 : 1)
@@ -538,6 +551,7 @@ struct MediaDetailView: View {
           hidesContentPageBackground: hidesContentPageBackground,
           providesBlurredContentPage: !memoryOptimization.isEnabled,
           backdropPreview: imageLifecycle.currentBackdropPreview,
+          showsPreviewUnderlay: true,
           onFailure: { failedURL in
             viewModel.useBackgroundFallback(afterFailing: failedURL)
           }
