@@ -649,7 +649,20 @@ class SearchViewModel: ObservableObject {
   func submitCurrentSearch() async {
     guard canSubmitSearch else { return }
     cancelUnifiedDebounce()
+    recordRecentSearch(normalizedQuery)
     await autoSearch()
+  }
+
+  /// 点最近搜索里的一条：把词填进搜索框，并按当前标签立即检索。
+  func applyRecentSearch(_ term: String) async {
+    query = term
+    await submitCurrentSearch()
+  }
+
+  /// 只有资源与字幕的手动提交才进最近搜索；聚合搜索会记下一堆打了一半的词。
+  private func recordRecentSearch(_ term: String) {
+    guard searchType == .resource || searchType == .subtitle else { return }
+    SearchHistoryStore.shared.record(term, profileKey: apiService.profileKey)
   }
 
   private func handleQueryChange() {

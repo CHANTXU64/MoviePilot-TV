@@ -5,9 +5,13 @@ struct SearchView: View {
   @StateObject private var viewModel: SearchViewModel
   @ObservedObject private var apiService: APIService
   @StateObject private var navigationCoordinator: ImageNavigationCoordinator
+  @StateObject private var trending = SearchTrendingModel()
+  @ObservedObject private var searchHistory = SearchHistoryStore.shared
   @State private var subscriptionHandler: SubscriptionHandler
+  @State private var trendingScrollPosition: String?
   @Environment(\.scenePhase) private var scenePhase
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
+  @EnvironmentObject private var topShelfManager: TopShelfManager
 
   init(apiService: APIService, isSelected: Bool = true) {
     self.apiService = apiService
@@ -25,6 +29,35 @@ struct SearchView: View {
   /// 资源与字幕是手动检索，标签下面给一行站点筛选和搜索按钮。
   private var showsActionRow: Bool {
     viewModel.searchType == .resource || viewModel.searchType == .subtitle
+  }
+
+  /// 热门行取的是主屏货架当前那一档；用户关掉货架时用默认档。
+  private var trendingRequest: SearchTrendingModel.Request? {
+    guard let profileKey = apiService.profileKey else { return nil }
+    let selection =
+      topShelfManager.selection
+      ?? TopShelfSelectionPolicy.resolve(saved: nil, shelves: RecommendViewModel.allShelves)
+    guard let selection else { return nil }
+    return SearchTrendingModel.Request(
+      shelfID: selection.id,
+      title: selection.title,
+      requestPath: selection.requestPath,
+      isSubscriptionShare: selection.isSubscriptionShare,
+      profileKey: profileKey
+    )
+  }
+
+  /// 进入聚合标签、搜索框为空时取一次热门；换账号或换货架后 key 变化，作废重取。
+  private struct TrendingTaskKey: Equatable {
+    let request: SearchTrendingModel.Request?
+    let showsTrending: Bool
+  }
+
+  private var trendingTaskKey: TrendingTaskKey {
+    TrendingTaskKey(
+      request: trendingRequest,
+      showsTrending: viewModel.searchType == .unified && viewModel.normalizedQuery.isEmpty
+    )
   }
 
   var body: some View {
@@ -74,6 +107,10 @@ struct SearchView: View {
         {
           await viewModel.siteFilter.loadSites()
         }
+      }
+      .task(id: trendingTaskKey) {
+        guard trendingTaskKey.showsTrending, let request = trendingTaskKey.request else { return }
+        await trending.load(request)
       }
     }
     .environment(\.pageImageLifecycle, navigationCoordinator.rootLifecycle)
@@ -135,7 +172,7 @@ struct SearchView: View {
   @ViewBuilder
   private var unifiedContent: some View {
     if viewModel.normalizedQuery.isEmpty {
-      searchPlaceholder
+      trendingContent
     } else {
       UnifiedSearchResult(
         viewModel: viewModel,
@@ -167,7 +204,7 @@ struct SearchView: View {
         EmptyView()
       }
     } else {
-      searchPlaceholder
+      recentSearches
     }
   }
 
@@ -182,7 +219,94 @@ struct SearchView: View {
         EmptyView()
       }
     } else {
+      recentSearches
+    }
+  }
+
+  // MARK: - 热门海报行
+
+  @ViewBuilder
+  private var trendingContent: some View {
+    if trending.isLoading {
+      VStack(spacing: 0) {
+        Spacer()
+        ProgressView()
+        Spacer()
+      }
+      .frame(maxWidth: .infinity)
+    } else if let message = trending.errorMessage {
+      trendingFailure(message)
+    } else if !trending.items.isEmpty, let request = trendingRequest {
+      trendingRow(request)
+    } else {
       searchPlaceholder
+    }
+  }
+
+  private func trendingRow(_ request: SearchTrendingModel.Request) -> some View {
+    // 订阅分享那一档在主屏也按普通媒体展示，这里同样只进详情，不弹复用订阅。
+    ResultRow(
+      title: request.title,
+      rowId: "trending",
+      items: trending.items,
+      isLoadingMore: false,
+      loadsPageImages: true,
+      onLoadMore: { _ in },
+      scrollPosition: $trendingScrollPosition,
+      onShareTapped: { _ in }
+    )
+    .padding(.top, 20)
+  }
+
+  /// 热门加载失败要能看见并重试，不能静默留白。
+  private func trendingFailure(_ message: String) -> some View {
+    VStack(spacing: 24) {
+      HStack(spacing: 12) {
+        Image(systemName: AppSymbol.warning)
+        Text(message)
+      }
+      .font(.callout)
+      .foregroundColor(.secondary)
+
+      Button("重试") {
+        guard let request = trendingRequest else { return }
+        Task { await trending.reload(request) }
+      }
+    }
+    .frame(maxWidth: .infinity)
+    .padding(.top, 40)
+    .focusSection()
+  }
+
+  // MARK: - 最近搜索
+
+  /// 资源与字幕标签还没搜过时显示最近搜索；点一条直接按当前标签检索。
+  @ViewBuilder
+  private var recentSearches: some View {
+    let terms = searchHistory.terms(for: apiService.profileKey)
+    if terms.isEmpty {
+      searchPlaceholder
+    } else {
+      VStack(alignment: .leading, spacing: 12) {
+        Text("最近搜索")
+          .font(.callout)
+          .bold()
+          .foregroundStyle(.secondary)
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 20) {
+            ForEach(terms, id: \.self) { term in
+              Button(term) {
+                Task { await viewModel.applyRecentSearch(term) }
+              }
+            }
+          }
+          .padding(.vertical, 10)
+        }
+        .scrollClipDisabled()
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(.top, 40)
+      .focusSection()
     }
   }
 

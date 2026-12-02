@@ -13,6 +13,8 @@ struct MoviePilot_TVApp: App {
     }
     Self.bootstrapLogging()
     sessions = SessionManager(shelfStore: TopShelfSharedStore.appGroupStore())
+    // 登出后该账号的最近搜索与补全名字要一起删掉，不能留给下一个登录的人。
+    SearchRecordsLogoutObserver.shared.start()
   }
 
   private static func bootstrapLogging() {

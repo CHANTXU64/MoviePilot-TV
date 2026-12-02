@@ -28,6 +28,7 @@ struct SystemView: View {
   @StateObject private var logViewerViewModel: LogViewerViewModel
   @StateObject private var mediaSources: MediaSourceOptionsModel
   @ObservedObject private var apiService: APIService
+  @ObservedObject private var searchHistory = SearchHistoryStore.shared
   private var memoryOptimization: MemoryOptimizationSettings
   @EnvironmentObject private var topShelfManager: TopShelfManager
   @State private var didLoadSystemInfo = false
@@ -86,6 +87,11 @@ struct SystemView: View {
 
   private var canConfigureRecommendations: Bool {
     apiService.accessPolicy.canRecommend
+  }
+
+  private var searchHistorySummary: String {
+    let count = searchHistory.terms(for: apiService.profileKey).count
+    return count == 0 ? "无记录" : "最近搜索 \(count) 条"
   }
 
   /// 应用内播放需要读取媒体服务器配置，只有管理员可用。
@@ -639,6 +645,17 @@ struct SystemView: View {
             row("默认搜索站点", value: subtitleSiteButtonLabel, showsDisclosure: true)
           }
           .focused($focusedItem, equals: .subtitleSiteSelection)
+        }
+      }
+
+      if canConfigureSearch || canConfigureRecommendations {
+        section("搜索记录") {
+          Button {
+            SearchRecordsCleanup.clear(profileKey: apiService.profileKey)
+          } label: {
+            row("清除搜索记录", value: searchHistorySummary)
+          }
+          .focused($focusedItem, equals: .clearSearchRecords)
         }
       }
 
@@ -1768,6 +1785,8 @@ struct SystemView: View {
         return "设置资源搜索默认使用的站点。（只影响 TV 端）"
       case .subtitleSiteSelection:
         return "设置字幕搜索默认使用的站点。（只影响 TV 端）"
+      case .clearSearchRecords:
+        return "清空当前账号在这台 Apple TV 上的最近搜索和补全名字，不影响任何搜索结果。"
       case .hardFilter:
         return "在资源搜索结果中，隐藏不符合要求的资源。（只影响 TV 端）"
       case .softFilter:
@@ -1988,6 +2007,7 @@ enum SystemSettingsPage: Hashable {
 
 enum SystemSettingsFocus: Hashable {
   case connection
+  case clearSearchRecords
   case changelog
   case changelogVersion(String)
   case licenses

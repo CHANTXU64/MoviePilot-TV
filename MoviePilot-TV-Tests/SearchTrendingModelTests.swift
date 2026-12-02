@@ -1,0 +1,181 @@
+import Foundation
+import XCTest
+
+@testable import MoviePilot_TV
+
+@MainActor
+private final class TrendingFetchRecorder {
+  var paths: [String] = []
+}
+
+private actor TrendingGate {
+  private var isOpen = false
+
+  func wait() async {
+    while !isOpen {
+      if Task.isCancelled { return }
+      try? await Task.sleep(nanoseconds: 1_000_000)
+    }
+  }
+
+  func open() {
+    isOpen = true
+  }
+}
+
+@MainActor
+final class SearchTrendingModelTests: XCTestCase {
+  private func makeService(discovery: Bool = true, subscribe: Bool = false) -> APIService {
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://search-trending.local"
+    service.tokenForTesting = "trending-token"
+    service.currentUserForTesting = Token(
+      access_token: "trending-token",
+      token_type: "bearer",
+      super_user: FlexibleBool(false),
+      permissions: ["discovery": discovery, "search": false, "subscribe": subscribe],
+      user_id: 11,
+      user_name: "trending-user",
+      avatar: nil
+    )
+    return service
+  }
+
+  private func makeRequest(
+    _ service: APIService,
+    path: String = TopShelfSelectionPolicy.defaultShelfID,
+    title: String = "流行趋势",
+    isSubscriptionShare: Bool = false
+  ) -> SearchTrendingModel.Request {
+    SearchTrendingModel.Request(
+      shelfID: "recommend/tmdb_trending",
+      title: title,
+      requestPath: path,
+      isSubscriptionShare: isSubscriptionShare,
+      profileKey: service.profileKey ?? ""
+    )
+  }
+
+  func testTrendingFetchesTheSelectedShelfOnlyOnce() async throws {
+    let service = makeService()
+    let recorder = TrendingFetchRecorder()
+    let model = SearchTrendingModel(
+      apiService: service,
+      fetchRecommend: { path in
+        recorder.paths.append(path)
+        return [MediaInfo(tmdb_id: 1, title: "热门", type: "电影")]
+      },
+      fetchSubscriptionShares: { _ in [] }
+    )
+
+    let request = makeRequest(service)
+    await model.load(request)
+    await model.load(request)
+
+    XCTAssertEqual(recorder.paths, [TopShelfSelectionPolicy.defaultShelfID], "同一档只取一次")
+    XCTAssertEqual(model.items.map(\.title), ["热门"])
+    XCTAssertNil(model.errorMessage)
+  }
+
+  func testTrendingUsesSubscriptionSharesForShareShelves() async throws {
+    let service = makeService(subscribe: true)
+    let recorder = TrendingFetchRecorder()
+    let model = SearchTrendingModel(
+      apiService: service,
+      fetchRecommend: { _ in
+        XCTFail("订阅分享那一档不该走推荐接口")
+        return []
+      },
+      fetchSubscriptionShares: { path in
+        recorder.paths.append(path)
+        return [MediaInfo(tmdb_id: 2, title: "分享", type: "电影")]
+      }
+    )
+
+    await model.load(
+      makeRequest(service, path: "subscribe/shares", isSubscriptionShare: true))
+
+    XCTAssertEqual(recorder.paths, ["subscribe/shares"])
+    XCTAssertEqual(model.items.map(\.title), ["分享"])
+  }
+
+  func testTrendingReportsFailureAndRetryLoadsAgain() async throws {
+    let service = makeService()
+    let recorder = TrendingFetchRecorder()
+    var shouldFail = true
+    let model = SearchTrendingModel(
+      apiService: service,
+      fetchRecommend: { path in
+        recorder.paths.append(path)
+        if shouldFail { throw URLError(.notConnectedToInternet) }
+        return [MediaInfo(tmdb_id: 3, title: "重试成功", type: "电影")]
+      },
+      fetchSubscriptionShares: { _ in [] }
+    )
+
+    let request = makeRequest(service)
+    await model.load(request)
+
+    XCTAssertEqual(model.errorMessage, "热门内容加载失败。", "失败要能看见，不能静默隐藏")
+    XCTAssertTrue(model.items.isEmpty)
+
+    shouldFail = false
+    await model.reload(request)
+
+    XCTAssertNil(model.errorMessage)
+    XCTAssertEqual(model.items.map(\.title), ["重试成功"])
+    XCTAssertEqual(recorder.paths.count, 2)
+  }
+
+  func testTrendingDropsResultsAfterSessionChange() async throws {
+    let service = makeService()
+    let gate = TrendingGate()
+    let model = SearchTrendingModel(
+      apiService: service,
+      fetchRecommend: { _ in
+        await gate.wait()
+        return [MediaInfo(tmdb_id: 4, title: "旧结果", type: "电影")]
+      },
+      fetchSubscriptionShares: { _ in [] }
+    )
+
+    let request = makeRequest(service)
+    let loadTask = Task { await model.load(request) }
+    defer { loadTask.cancel() }
+
+    try await Task.sleep(nanoseconds: 50_000_000)
+    service.currentUserForTesting = Token(
+      access_token: "another-token",
+      token_type: "bearer",
+      super_user: FlexibleBool(false),
+      permissions: ["discovery": true],
+      user_id: 12,
+      user_name: "another",
+      avatar: nil
+    )
+    await gate.open()
+    await loadTask.value
+
+    XCTAssertTrue(model.items.isEmpty, "切会话后旧请求的结果不能写进新会话的页面")
+    XCTAssertNil(model.errorMessage, "会话变化不是用户可见的加载失败")
+  }
+
+  func testTrendingDoesNotFetchWithoutDiscoveryPermission() async throws {
+    let service = makeService(discovery: false)
+    let recorder = TrendingFetchRecorder()
+    let model = SearchTrendingModel(
+      apiService: service,
+      fetchRecommend: { path in
+        recorder.paths.append(path)
+        return []
+      },
+      fetchSubscriptionShares: { _ in [] }
+    )
+
+    await model.load(makeRequest(service))
+
+    XCTAssertEqual(recorder.paths, [], "没有推荐权限时不发请求")
+    XCTAssertTrue(model.items.isEmpty)
+    XCTAssertNil(model.errorMessage, "没有权限不是加载失败")
+  }
+}
