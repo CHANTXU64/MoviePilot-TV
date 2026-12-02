@@ -232,6 +232,8 @@ private struct EpisodeBrowser: View {
   @State private var afterPanelDismiss: (() -> Void)?
   /// 按下「试看」到服务给出结果之间的集（试看键），期间再按不重复发起。
   @State private var startingTrials: Set<String> = []
+  /// 试看时发现自动添加的试看规则组被删了，弹窗说明一次。
+  @State private var showsTrialGroupDeletedAlert = false
   /// 按下「取消试看」到服务给出结果之间的试看订阅。
   @State private var cancellingTrials: Set<Int> = []
 
@@ -544,6 +546,17 @@ private struct EpisodeBrowser: View {
     }
     .sheet(item: $panelEpisode, onDismiss: runAfterPanelDismiss) { episode in
       panel(for: episode)
+    }
+    .alert(EpisodeTrialFilterProvisioning.Notice.deletedTitle, isPresented: $showsTrialGroupDeletedAlert) {
+      Button("好") {}
+    } message: {
+      Text(
+        EpisodeTrialFilterProvisioning.Notice.deletedAlert(
+          hasOtherGroups: trial.rule.filterGroups?.contains { $0 != EpisodeTrialFilterProvisioning.groupName } == true))
+    }
+    .onChange(of: showsTrialGroupDeletedAlert) { _, shown in
+      // 弹窗关掉才算提示过；没弹出来（页面离开、面板挡着）下次试看再说明。
+      if !shown { trial.markFilterGroupDeletedNoticed() }
     }
     .onReceive(apiService.sessionScope.playbackCoordinator.evidenceUpdates) { updated in
       guard updated == tmdbID else { return }
@@ -989,6 +1002,11 @@ private struct EpisodeBrowser: View {
     Task { @MainActor in
       let result = await service.start(request)
       startingTrials.remove(request.key)
+      if service.needsFilterGroupDeletedNotice(for: request.key), apiService.isSessionUnchanged(from: session),
+        panelEpisode == nil
+      {
+        showsTrialGroupDeletedAlert = true
+      }
       // 创建没确认时卡片上不再显示试看中（服务不跟它），说明可以重新试看。
       let unconfirmed = service.snapshot(key: request.key, seasonKey: request.seasonKey).isSubmissionUnconfirmed
       guard apiService.isSessionUnchanged(from: session), panelEpisode?.id != episode.id,

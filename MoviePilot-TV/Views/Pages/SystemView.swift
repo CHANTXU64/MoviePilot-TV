@@ -1580,7 +1580,7 @@ struct SystemView: View {
       case .autoSearch:
         return "新增订阅后立即开始搜索，无需等待 MoviePilot 稍后自动处理。（只影响 TV 端）"
       case .episodeTrialRule:
-        return "试看一集时，临时订阅使用的站点、质量、规则组和下载设置。按当前账号保存在这台 Apple TV 上。"
+        return "试看一集时，临时订阅使用的站点、规则组和下载设置。按当前账号保存在这台 Apple TV 上。"
       case .waitBackgroundImage:
         return "进入媒体详情页前的加载动画会等待背景海报就绪实现平滑过渡，网络较慢时可关闭以更快进入详情页。（只影响 TV 端）"
       case .playbackSettings:

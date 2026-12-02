@@ -46,8 +46,12 @@ final class EpisodeTrialService: ObservableObject {
   nonisolated static let endingLimit = 50
 
   @Published private(set) var progress: [String: EpisodeTrialProgress] = [:]
-  /// 当前账号保存的试看规则；没保存过时是默认规则，沿用 MoviePilot 的默认站点、规则组和下载设置。
+  /// 当前账号保存的试看规则；没保存过时是默认规则，引用自动创建的优先级规则组，其余沿用 MoviePilot 的默认设置。
   @Published private(set) var rule = EpisodeTrialRule()
+  /// 后台补齐默认过滤规则的任务；补上之后保留，本会话不再重复。失败或被打断就清掉，下次读到设置再补。
+  private var filterSetupTask: Task<Void, Never>?
+  /// 准备试看订阅时发现试看规则组被删了的集，等发起这一集试看的页面弹窗说明。
+  private var filterGroupMissingEpisodes: Set<String> = []
   /// 本机建的、服务器上可能还留着的试看订阅。
   @Published private(set) var credentials: [EpisodeTrialCredential] = []
   private weak var api: APIService?
@@ -225,6 +229,8 @@ final class EpisodeTrialService: ObservableObject {
     guard !isTornDown, let storageKey else { throw CancellationError() }
     defaults.set(try JSONEncoder().encode(rule), forKey: storageKey + ".rule")
     self.rule = rule
+    // 选上试看组、而这台设备还没见过这个组时补上规则；见过后被删的不补，没选的话不动服务器。
+    setUpFilterRulesIfAvailable()
   }
 
   // MARK: - 页面入口
@@ -346,6 +352,8 @@ final class EpisodeTrialService: ObservableObject {
       defaults.removeObject(forKey: storageKey + ".downloads")
       defaults.removeObject(forKey: storageKey + ".rule")
       defaults.removeObject(forKey: storageKey + ".endings")
+      defaults.removeObject(forKey: storageKey + Self.filterGroupSeenKey)
+      defaults.removeObject(forKey: storageKey + Self.filterGroupDeletedNotifiedKey)
     }
   #endif
 
@@ -353,6 +361,8 @@ final class EpisodeTrialService: ObservableObject {
     isTornDown = true
     for run in seasonRuns.values { run.task.cancel() }
     seasonRuns.removeAll()
+    filterSetupTask?.cancel()
+    filterSetupTask = nil
     driveLoop?.cancel()
     driveLoop = nil
     for follower in followers.values { follower.task.cancel() }
@@ -462,6 +472,104 @@ final class EpisodeTrialService: ObservableObject {
     let result = await task.value
     if seasonRuns[seasonKey]?.task == task { seasonRuns.removeValue(forKey: seasonKey) }
     return result
+  }
+
+  /// 每次读到后端设置后调用：试看可用（管理员、版本够）且试看规则选用了试看组时，在后台补齐默认过滤规则，本会话只做一次。
+  /// 这台设备见过试看组（自动添加的，或服务器上原本就有）之后就不再自动添加：之后被删，说明用户不想要，只在设置页手动添加。
+  /// 试看本身不等它；没补上时试看不用试看组。写入失败或被打断的话，下次读到设置（回前台、重新登录）再补。
+  func setUpFilterRulesIfAvailable() {
+    guard !isTornDown, filterSetupTask == nil, !hasSeenFilterGroup,
+      rule.filterGroups?.contains(EpisodeTrialFilterProvisioning.groupName) == true, let api,
+      EpisodeTrialAvailability.isAvailable(
+        canRequestSuperUserEndpoints: api.canRequestSuperUserEndpoints,
+        backendVersion: api.settings?.BACKEND_VERSION)
+    else { return }
+    filterSetupTask = Task { [weak self] in
+      guard let outcome = await self?.addFilterRules(), outcome != .ready else { return }
+      self?.filterSetupTask = nil
+    }
+  }
+
+  /// 在 MoviePilot 上添加试看默认规则（后台自动添加和设置页「手动添加」共用）。
+  func addFilterRules() async -> EpisodeTrialFilterProvisioner.Outcome {
+    guard !isTornDown, let api else { return .skipped }
+    let outcome = await EpisodeTrialFilterProvisioner(api: api, session: api.sessionSnapshot()).ensure()
+    if outcome == .ready, !isTornDown { noteFilterGroupPresent() }
+    return outcome
+  }
+
+  /// 设置页「添加试看规则组」：后台正在添加时先等它结束，不重复提交同一批规则。
+  func addFilterRulesFromSettings() async -> EpisodeTrialFilterProvisioner.Outcome {
+    await filterSetupTask?.value
+    return await addFilterRules()
+  }
+
+  /// 这台设备在这个账号下见过试看规则组。之后服务器上没有这个组，就是被删了。
+  var hasSeenFilterGroup: Bool {
+    storageKey.map { defaults.bool(forKey: $0 + Self.filterGroupSeenKey) } ?? false
+  }
+
+  /// 发起试看的页面在试看返回后查一次：这一集准备订阅时发现试看组被删了，要弹窗说明。
+  /// 弹窗关掉后调用 `markFilterGroupDeletedNoticed()`；没弹出来就不算提示过，下次试看再说明。
+  func needsFilterGroupDeletedNotice(for episodeKey: String) -> Bool {
+    filterGroupMissingEpisodes.contains(episodeKey)
+  }
+
+  /// 用户看过「试看组已删除」的弹窗：这次删除不再提示。
+  func markFilterGroupDeletedNoticed() {
+    filterGroupMissingEpisodes.removeAll()
+    guard !isTornDown, let storageKey else { return }
+    defaults.set(true, forKey: storageKey + Self.filterGroupDeletedNotifiedKey)
+  }
+
+  /// 在服务器上看到了试看组（试看时读到、设置页读到或刚添加上）：记下见过，重新开始「删除后提示一次」。
+  func noteFilterGroupPresent() {
+    filterGroupMissingEpisodes.removeAll()
+    guard !isTornDown, let storageKey else { return }
+    defaults.set(true, forKey: storageKey + Self.filterGroupSeenKey)
+    defaults.removeObject(forKey: storageKey + Self.filterGroupDeletedNotifiedKey)
+  }
+
+  nonisolated private static let filterGroupSeenKey = ".filterGroupSeen"
+  nonisolated private static let filterGroupDeletedNotifiedKey = ".filterGroupDeletedNotified"
+
+  /// 准备试看订阅时没找到试看组：见过的话就是被删了，这次删除还没提示过就等页面弹窗。
+  private func noteFilterGroupMissing(episodeKey: String) {
+    guard hasSeenFilterGroup, let storageKey,
+      !defaults.bool(forKey: storageKey + Self.filterGroupDeletedNotifiedKey)
+    else { return }
+    filterGroupMissingEpisodes.insert(episodeKey)
+  }
+
+  /// 试看组生效时订阅实际引用的组：先执行用户的筛选组，再由试看组给剩下的候选排序。
+  /// 服务器上没有试看组时返回 nil，这次试看不用它；组被改过不管，照用。
+  ///
+  /// 订阅一旦带了规则组，MoviePilot 就不再读全局「订阅规则组」，只写试看组会丢掉用户在 MoviePilot 上配的筛选。
+  /// 试看规则里另选了组就用那些；只选了试看组时沿用 MoviePilot 原本会用的组：
+  /// 占位订阅从默认订阅配置继承的组，没有时读全局「订阅规则组」。
+  /// 读取失败也返回 nil：不知道用户原本的筛选，宁可不用试看组，也不能替用户丢掉筛选。
+  private func priorityFilterGroups(
+    selected: [String], inherited: [String]?, episodeKey: String, operation: Operation
+  ) async -> (groups: [String], relaxesQuality: Bool)? {
+    let trialGroup = EpisodeTrialFilterProvisioning.groupName
+    do {
+      guard let group = try await operation.api.fetchFilterRuleGroups().first(where: { $0.name == trialGroup }) else {
+        try operation.check()
+        noteFilterGroupMissing(episodeKey: episodeKey)
+        return nil
+      }
+      try operation.check()
+      noteFilterGroupPresent()
+      var base = selected.filter { $0 != trialGroup }
+      if base.isEmpty { base = (inherited ?? []).filter { $0 != trialGroup } }
+      if base.isEmpty {
+        base = try await operation.api.fetchSubscribeFilterRuleGroups().filter { $0 != trialGroup }
+      }
+      return (base + [trialGroup], EpisodeTrialFilterProvisioning.appliesToEveryDrama(group))
+    } catch {
+      if !(error is CancellationError) { Logger.warning("[试看] 读取过滤规则组失败，本次不用试看规则组：\(error)") }
+      return nil
+    }
   }
 
   /// 核对、取消和清理已有试看只要求管理员，发出新的补搜另查版本。
@@ -909,9 +1017,40 @@ final class EpisodeTrialService: ObservableObject {
     var draft = paused
     draft.start_episode = episode
     draft.total_episode = episode
-    let defaultInclude = rule.include == nil ? try await operation.api.fetchDefaultTvSubscribeInclude() : nil
+    var effectiveRule = rule
+    var usesPriorityGroup = false
+    var relaxesQuality = false
+    if effectiveRule.filterGroups?.contains(EpisodeTrialFilterProvisioning.groupName) == true {
+      // 试看组用不上时只去掉它，保留用户自己选的组。
+      if let priority = await priorityFilterGroups(
+        selected: effectiveRule.filterGroups ?? [], inherited: paused.filter_groups,
+        episodeKey: credential.target.episodeKey, operation: operation)
+      {
+        effectiveRule.filterGroups = priority.groups
+        usesPriorityGroup = true
+        relaxesQuality = priority.relaxesQuality
+      } else if var groups = effectiveRule.filterGroups {
+        groups.removeAll { $0 == EpisodeTrialFilterProvisioning.groupName }
+        // 只剩自动组时不要写空数组：占位订阅可能已经从 MoviePilot 默认订阅配置继承了别的组。
+        effectiveRule.filterGroups = groups.isEmpty ? nil : groups
+      }
+    }
+    let defaultInclude =
+      effectiveRule.include == nil ? try await operation.api.fetchDefaultTvSubscribeInclude() : nil
     try operation.check()
-    rule.apply(to: &draft, includeFallback: defaultInclude)
+    effectiveRule.apply(to: &draft, includeFallback: defaultInclude)
+    if !usesPriorityGroup, var groups = draft.filter_groups {
+      // 降级时连继承自 MoviePilot 默认订阅配置的同名组一起剔除，否则试看仍会提交补齐失败的组。
+      groups.removeAll { $0 == EpisodeTrialFilterProvisioning.groupName }
+      draft.filter_groups = groups
+    }
+    if relaxesQuality {
+      // 只有试看组确定对这部剧生效时才放宽后端默认的画质筛选：试看规则不再提供质量、分辨率和特效，
+      // 留着它们会在规则组之前把候选硬过滤掉。组用不上或不一定生效时保留原值，不能替用户放宽筛选。
+      draft.quality = ""
+      draft.resolution = ""
+      draft.effect = ""
+    }
     credential.fingerprints = [try EpisodeTrialTemporarySubscription.fingerprint(draft)]
     try store(credential)
 

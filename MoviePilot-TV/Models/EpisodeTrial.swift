@@ -27,37 +27,60 @@ nonisolated enum EpisodeTrialAvailability {
 
 /// 与服务器和账号绑定的试看订阅配置，具体的季集来自每次请求。没指定的项保留 MoviePilot 默认订阅配置的值。
 /// 不含整理类别：试看的这一集按 MoviePilot 自动识别的类别整理，和正式订阅进同一个媒体库。
+/// 质量、分辨率、特效不在这里配置：它们会在规则组之前硬过滤候选，
+/// 和「按做种人数与文件大小挑最快资源」的默认规则冲突。关键词和自定义识别词也不再提供，
+/// 试看直接用媒体标题搜索和识别。
 nonisolated struct EpisodeTrialRule: Codable, Equatable, Sendable {
+  /// 默认引用的过滤规则组，由 `EpisodeTrialFilterProvisioning` 自动创建。
+  static let defaultFilterGroups = [EpisodeTrialFilterProvisioning.groupName]
+  /// 规则结构版本：旧版本保存的规则没有这一项，读取时补上默认过滤组。
+  static let currentDefaultsVersion = 1
+
   var sites: [Int]? = nil
   var searchByIMDb = false
-  var keyword: String? = nil
-  var quality: String? = nil
-  var resolution: String? = nil
-  var effect: String? = nil
   var include: String? = nil
   var exclude: String? = nil
-  var customWords: String? = nil
-  var filterGroups: [String]? = nil
+  var filterGroups: [String]? = defaultFilterGroups
   var downloader: String? = nil
   var savePath: String? = nil
+  private var defaultsVersion: Int? = currentDefaultsVersion
 
   init(
-    sites: [Int]? = nil, searchByIMDb: Bool = false, keyword: String? = nil, quality: String? = nil,
-    resolution: String? = nil, effect: String? = nil, include: String? = nil, exclude: String? = nil,
-    customWords: String? = nil, filterGroups: [String]? = nil, downloader: String? = nil, savePath: String? = nil
+    sites: [Int]? = nil, searchByIMDb: Bool = false, include: String? = nil, exclude: String? = nil,
+    filterGroups: [String]? = defaultFilterGroups, downloader: String? = nil, savePath: String? = nil
   ) {
     self.sites = sites
     self.searchByIMDb = searchByIMDb
-    self.keyword = keyword
-    self.quality = quality
-    self.resolution = resolution
-    self.effect = effect
     self.include = include
     self.exclude = exclude
-    self.customWords = customWords
     self.filterGroups = filterGroups
     self.downloader = downloader
     self.savePath = savePath
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case sites, searchByIMDb, include, exclude, filterGroups, downloader, savePath, defaultsVersion
+  }
+
+  init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    sites = (try? values.decodeIfPresent([Int].self, forKey: .sites)) ?? nil
+    searchByIMDb = (try? values.decodeIfPresent(Bool.self, forKey: .searchByIMDb)) ?? false
+    include = (try? values.decodeIfPresent(String.self, forKey: .include)) ?? nil
+    exclude = (try? values.decodeIfPresent(String.self, forKey: .exclude)) ?? nil
+    downloader = (try? values.decodeIfPresent(String.self, forKey: .downloader)) ?? nil
+    savePath = (try? values.decodeIfPresent(String.self, forKey: .savePath)) ?? nil
+    if let version = (try? values.decodeIfPresent(Int.self, forKey: .defaultsVersion)) ?? nil,
+      version >= Self.currentDefaultsVersion
+    {
+      filterGroups = (try? values.decodeIfPresent([String].self, forKey: .filterGroups)) ?? nil
+      defaultsVersion = version
+    } else {
+      // 旧版本保存的规则：当时没有默认过滤组，没选过的补上当前默认；已经选过的保留，不覆盖用户设置。
+      let storedGroups = (try? values.decodeIfPresent([String].self, forKey: .filterGroups)) ?? nil
+      filterGroups = storedGroups.flatMap { $0.isEmpty ? nil : $0 } ?? Self.defaultFilterGroups
+      defaultsVersion = Self.currentDefaultsVersion
+    }
   }
 
   /// 从规则编辑表单的草稿读回，和 `apply(to:)` 互逆：空文本、空列表都记为未指定。
@@ -65,9 +88,7 @@ nonisolated struct EpisodeTrialRule: Codable, Equatable, Sendable {
     func list<T>(_ value: [T]?) -> [T]? { value?.isEmpty == false ? value : nil }
     self.init(
       sites: list(draft.sites).map { Array(Set($0)).sorted() }, searchByIMDb: draft.search_imdbid == 1,
-      keyword: specified(draft.keyword), quality: specified(draft.quality),
-      resolution: specified(draft.resolution), effect: specified(draft.effect), include: specified(draft.include),
-      exclude: specified(draft.exclude), customWords: specified(draft.custom_words),
+      include: specified(draft.include), exclude: specified(draft.exclude),
       filterGroups: list(draft.filter_groups), downloader: specified(draft.downloader),
       savePath: specified(draft.save_path))
   }
@@ -80,14 +101,17 @@ nonisolated struct EpisodeTrialRule: Codable, Equatable, Sendable {
   func apply(to draft: inout Subscribe, includeFallback: String? = nil) {
     if let sites = sites, !sites.isEmpty { draft.sites = sites }
     if searchByIMDb { draft.search_imdbid = 1 }
-    if let keyword = specified(keyword) { draft.keyword = keyword }
-    if let quality = specified(quality) { draft.quality = quality }
-    if let resolution = specified(resolution) { draft.resolution = resolution }
-    if let effect = specified(effect) { draft.effect = effect }
     draft.include = specified(include) ?? includeFallback
     if let exclude = specified(exclude) { draft.exclude = exclude }
-    if let customWords = specified(customWords) { draft.custom_words = customWords }
-    if let filterGroups = filterGroups, !filterGroups.isEmpty { draft.filter_groups = filterGroups }
+    if var groups = filterGroups {
+      // MoviePilot 按数组顺序执行规则组，后一组会覆盖候选优先级；试看组必须最后执行：
+      // 先让用户自己的组筛选候选，再由试看组给剩下的候选排序。
+      if let index = groups.firstIndex(of: EpisodeTrialFilterProvisioning.groupName), index != groups.count - 1 {
+        groups.remove(at: index)
+        groups.append(EpisodeTrialFilterProvisioning.groupName)
+      }
+      draft.filter_groups = groups
+    }
     if let downloader = specified(downloader) { draft.downloader = downloader }
     if let savePath = specified(savePath) { draft.save_path = savePath }
   }

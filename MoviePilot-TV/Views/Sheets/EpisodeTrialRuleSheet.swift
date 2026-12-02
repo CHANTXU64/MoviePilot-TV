@@ -24,6 +24,12 @@ struct EpisodeTrialRuleSheet: View {
           .font(.caption)
           .foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
+        if let notice = trialGroupNotice {
+          Text(notice)
+            .font(.caption)
+            .foregroundStyle(viewModel.addTrialGroupError != nil ? .red : .secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
     } actions: {
@@ -33,6 +39,18 @@ struct EpisodeTrialRuleSheet: View {
         retry: viewModel.loadErrorMessage == nil ? nil : { Task { await viewModel.load() } }
       ) {
         isSaveFocused = true
+      }
+      if viewModel.selectsTrialGroup, case .missing = viewModel.trialGroupStatus {
+        SheetActionButton(
+          title: EpisodeTrialFilterProvisioning.Notice.addTitle, systemImage: AppSymbol.addFilterGroup,
+          loadingTitle: "添加中", isLoading: viewModel.isAddingTrialGroup
+        ) {
+          Task {
+            await viewModel.addTrialGroup()
+            // 添加成功后按钮消失，焦点交给「保存」，不让它落空。
+            if viewModel.trialGroupStatus == .present { isSaveFocused = true }
+          }
+        }
       }
       SheetActionButton(
         title: "保存", systemImage: AppSymbol.save, loadingTitle: "加载中", isLoading: viewModel.isLoading,
@@ -46,5 +64,20 @@ struct EpisodeTrialRuleSheet: View {
         unspecifiedChoiceTitle: EpisodeTrialRuleViewModel.unspecifiedChoiceTitle)
     }
     .task { await viewModel.load() }
+  }
+
+  /// 只在选用了试看组时说明它的状态；没选时试看不用它，不必提。
+  private var trialGroupNotice: String? {
+    guard viewModel.selectsTrialGroup else { return nil }
+    if let error = viewModel.addTrialGroupError { return error }
+    let others = viewModel.selectsOtherGroups
+    switch viewModel.trialGroupStatus {
+    case .present: return EpisodeTrialFilterProvisioning.Notice.present
+    case .missing(let wasDeleted):
+      return wasDeleted
+        ? EpisodeTrialFilterProvisioning.Notice.deleted(hasOtherGroups: others)
+        : EpisodeTrialFilterProvisioning.Notice.missing(hasOtherGroups: others)
+    case nil: return nil
+    }
   }
 }

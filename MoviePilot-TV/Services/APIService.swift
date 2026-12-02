@@ -3729,11 +3729,22 @@ class APIService: ObservableObject {
   /// - 应用场景: 这是一个通用接口，Vue在多个场景中被调用以获取过滤规则组下拉选项：1. **订阅编辑对话框**中的“过滤规则组”。
   func fetchFilterRuleGroups() async throws -> [FilterRuleGroup] {
     struct ConfigValue: Decodable {
-      let value: [FilterRuleGroup]
+      let value: [FilterRuleGroup]?
     }
     let data = try await makeRequest(endpoint: "/system/setting/UserFilterRuleGroups")
     let config = try await decodeOrUnwrap(ConfigValue.self, from: data)
-    return config.value
+    // 从未配置过规则组的后端返回 null；不能当成解码失败，否则设置页和试看补齐都跑不起来。
+    return config.value ?? []
+  }
+
+  /// 获取全局「订阅规则组」（仅超管）：订阅自己没有规则组时，MoviePilot 用它筛选。
+  func fetchSubscribeFilterRuleGroups() async throws -> [String] {
+    struct ConfigValue: Decodable {
+      let value: [String]?
+    }
+    let data = try await makeRequest(endpoint: "/system/setting/SubscribeFilterRuleGroups")
+    let config = try await decodeOrUnwrap(ConfigValue.self, from: data)
+    return config.value ?? []
   }
 
   /// 获取自定义过滤规则列表
@@ -3743,6 +3754,29 @@ class APIService: ObservableObject {
     let data = try await makeRequest(endpoint: "/system/setting/CustomFilterRules")
     let config = try await decodeOrUnwrap(CustomFilterRulesResponse.self, from: data)
     return config.value
+  }
+
+  // MARK: - 试看过滤规则自动配置
+
+  /// 新增自定义过滤规则（仅超管）。规则 ID 只能用字母数字，不能与内置规则或已有规则重名。
+  func createCustomFilterRule(id: String, name: String, include: String?, seeders: String?) async throws {
+    let body = try JSONEncoder().encode(
+      CustomRuleCreateBody(rule_id: id, name: name, include: include, seeders: seeders))
+    let data = try await makeRequest(endpoint: "/rule/custom", method: "POST", body: body)
+    try validateRuleMutation(data, fallback: "MoviePilot 拒绝新增过滤规则")
+  }
+
+  /// 新增过滤规则组（仅超管）。
+  func createFilterRuleGroup(_ group: FilterRuleGroup) async throws {
+    let body = try JSONEncoder().encode(group)
+    let data = try await makeRequest(endpoint: "/rule/groups", method: "POST", body: body)
+    try validateRuleMutation(data, fallback: "MoviePilot 拒绝新增过滤规则组")
+  }
+
+  /// 规则写接口统一返回 `{success, message}`；失败时不抛网络错误，而是 success=false。
+  private func validateRuleMutation(_ data: Data, fallback: String) throws {
+    let result = try decodeStrictActionResponseSync(from: data)
+    guard result.success else { throw APIError.serverMessage(result.message ?? fallback) }
   }
 
   /// 获取剧集分组信息（针对部分长篇动漫）
@@ -4546,4 +4580,12 @@ class APIService: ObservableObject {
     if let port = components.port { return port }
     return components.scheme?.lowercased() == "https" ? 443 : 80
   }
+}
+
+/// 新增自定义过滤规则请求体；对应后端 `CustomFilterRuleCreateRequest`。
+private struct CustomRuleCreateBody: Encodable {
+  let rule_id: String
+  let name: String
+  let include: String?
+  let seeders: String?
 }
