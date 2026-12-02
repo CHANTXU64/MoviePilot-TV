@@ -387,6 +387,7 @@ class APIService: ObservableObject {
 
     /// 测试用：会话作用域里的播放协调器由测试创建（连媒体服务器、查 TMDB 走测试替身），详情页等经 `sessionScope` 拿到的就是它。
     var makePlaybackCoordinatorForTesting: (@MainActor (APIService) -> PlaybackCoordinator)?
+    var episodeTrialDownloadClientsCacheClock: () -> Date = Date.init
   #endif
 
   var baseURL: String { session.baseURL }
@@ -2660,8 +2661,8 @@ class APIService: ObservableObject {
     return try await decodeOrUnwrap([DownloaderConf].self, from: data)
   }
 
-  func cachedEpisodeTrialDownloadClients() -> [DownloaderConf]? {
-    sessionScope.episodeTrialDownloadClientsCache.cachedValue(for: "clients")
+  func cachedEpisodeTrialDownloadClients(allowExpired: Bool = false) -> [DownloaderConf]? {
+    sessionScope.episodeTrialDownloadClientsCache.cachedValue(for: "clients", allowExpired: allowExpired)
   }
 
   /// 查找已有下载时强制刷新。估算用的后台刷新没有数据时直接降级。

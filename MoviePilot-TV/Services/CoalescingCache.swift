@@ -17,6 +17,8 @@ import Foundation
 /// - `cancelsAbandonedLoads`：加载本身会接着发很多请求（比如分批读集列表）时打开。同 key 最后一个等待者离开、
 ///   加载还没完成时取消它（没人要结果了，不再往下派发）；被强制刷新取代的加载也立即取消（结果不会被用）。
 ///   之后再来的读取不跟被放弃的加载，重新发起。加载里已经发出的单次请求由它们自己的缓存决定是否读完。
+/// - `retainsExpiredValues`：过期的值留到被新结果替换或 `invalidateAll()` 为止。普通读取仍按过期处理并重新加载，
+///   只有 `cachedValue(for:allowExpired: true)` 能读到它，供刷新期间不想让界面闪一下的调用方沿用上次的结果。
 @MainActor
 final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   private final class Flight {
@@ -79,6 +81,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   private let ttl: TimeInterval
   private let capacity: Int
   private let renewsTTLOnAccess: Bool
+  private let retainsExpiredValues: Bool
   private let cancelsAbandonedLoads: Bool
   private let now: () -> Date
   private var entries: [Key: Entry] = [:]
@@ -96,12 +99,14 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     ttl: TimeInterval,
     capacity: Int,
     renewsTTLOnAccess: Bool = true,
+    retainsExpiredValues: Bool = false,
     cancelsAbandonedLoads: Bool = false,
     now: @escaping () -> Date = Date.init
   ) {
     self.ttl = ttl
     self.capacity = max(1, capacity)
     self.renewsTTLOnAccess = renewsTTLOnAccess
+    self.retainsExpiredValues = retainsExpiredValues
     self.cancelsAbandonedLoads = cancelsAbandonedLoads
     self.now = now
   }
@@ -163,11 +168,12 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     latestFlights.removeAll()
   }
 
-  /// 只取已可用的缓存结果，不等待在途加载。
-  func cachedValue(for key: Key) -> Value? {
+  /// 只取已可用的结果。允许读过期值的缓存仍会按原 TTL 启动加载。
+  func cachedValue(for key: Key, allowExpired: Bool = false) -> Value? {
     guard var entry = entries[key] else { return nil }
     let currentDate = now()
     guard currentDate <= entry.expiresAt else {
+      if retainsExpiredValues { return allowExpired ? entry.value : nil }
       entries.removeValue(forKey: key)
       return nil
     }

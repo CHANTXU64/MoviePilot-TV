@@ -1334,23 +1334,28 @@ final class EpisodeTrialService: ObservableObject {
     var estimator: EpisodeTrialDownloadETA?
     // MoviePilot 也会把校验、排队和停滞归成 downloading；有实际下载速率才采样。
     if percent < 100, task.state == "downloading", let speed = EpisodeTrialDownloadETA.positiveSpeed(task.dlspeed) {
-      let clients = downloadClientsForEstimate(operation: operation)
-      let type = clients?.first { $0.name == active.downloader }?.type
+      let type = downloadClientsForEstimate(operation: operation)?.first { $0.name == active.downloader }?.type
       if type == "rtorrent" { visibleSpeed = speed }
-      if let size = task.selectedSize, size.isFinite, size > 0 {
-        let previous = observations[key]?.downloadETA
-        let samples = progress[key]?.stage == .download && previous?.selectedSize == size ? previous : nil
-        // 目录正在刷新时继续保留同一任务的样本，等类型确认后再显示估算。
-        let source = clients == nil ? samples?.source : type.flatMap(EpisodeTrialDownloadETA.Source.init(rawValue:))
-        if let source {
-          let reported = source == .transmission ? EpisodeTrialDownloadETA.reportedSeconds(task.left_time) : nil
-          if source == .qbittorrent || reported != nil {
-            estimator = samples?.source == source ? samples : EpisodeTrialDownloadETA(source: source, selectedSize: size)
-            let estimate = estimator?.record(progress: percent, reportedSeconds: reported, now: now())
-            if clients != nil { remaining = estimate }
+      if let type, let source = EpisodeTrialDownloadETA.Source(rawValue: type),
+        let size = task.selectedSize, size.isFinite, size > 0
+      {
+        let reported = source == .transmission ? EpisodeTrialDownloadETA.reportedSeconds(task.left_time) : nil
+        if source == .qbittorrent || reported != nil {
+          let previous = progress[key]?.stage == .download ? observations[key]?.downloadETA : nil
+          if let previous, previous.source == source, previous.selectedSize == size {
+            estimator = previous
+          } else {
+            estimator = EpisodeTrialDownloadETA(source: source, selectedSize: size)
           }
+          remaining = estimator?.record(progress: percent, reportedSeconds: reported, now: now())
         }
       }
+    } else if percent < 100, progress[key]?.stage == .download,
+      let previous = observations[key]?.downloadETA, previous.lastProgress == percent
+    {
+      // 停滞或暂停时进度没动：不采样，但留着近期样本，恢复下载后不用再攒 30 秒；太旧的样本下次采样时淘汰。
+      // 没有速度却变了进度（比如校验）时照旧清空，不把这段跳变算成下载速度。
+      estimator = previous
     }
     observations[key]?.downloadETA = estimator
     return active.isSingleEpisode
@@ -1358,7 +1363,7 @@ final class EpisodeTrialService: ObservableObject {
       : .downloadingResource(progress: percent, remainingSeconds: remaining, speed: visibleSpeed)
   }
 
-  /// 只读已经下载的目录。缺目录时在后台补查，由下一轮任务快照带上估算。
+  /// 目录过期时后台补查，估算和速度继续沿用本会话上次确认的类型。
   private func downloadClientsForEstimate(operation: Operation) -> [DownloaderConf]? {
     if let clients = operation.api.cachedEpisodeTrialDownloadClients() {
       return clients
@@ -1372,7 +1377,7 @@ final class EpisodeTrialService: ObservableObject {
         _ = try await api.fetchEpisodeTrialDownloadClients()
       }
     }
-    return nil
+    return operation.api.cachedEpisodeTrialDownloadClients(allowExpired: true)
   }
 
   /// 下载不在实时列表时可尝试提前执行定时整理，下载可能已在两次查询之间完成。

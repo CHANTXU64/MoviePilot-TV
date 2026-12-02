@@ -189,11 +189,13 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   /// `label` 说明当前阶段或下载范围，`percentage` 为空时转圈。
   struct TrialIndicator: Equatable, Sendable {
     let label: String
+    let accessibilityLabel: String
     private let percentage: Double?
     let stage: EpisodeTrialStage?
 
-    init(label: String, percentage: Double?, stage: EpisodeTrialStage?) {
+    init(label: String, percentage: Double?, stage: EpisodeTrialStage?, accessibilityLabel: String? = nil) {
       self.label = label
+      self.accessibilityLabel = accessibilityLabel ?? label
       self.percentage = percentage.flatMap { $0.isFinite ? min(max($0, 0), 100) : nil }
       self.stage = stage
     }
@@ -220,14 +222,12 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     switch trial.progress {
     case .searching: return TrialIndicator(label: "搜索资源中", percentage: nil, stage: .search)
     case .downloading(let progress, let remaining, let speed):
-      // 写「下载还需」：剩余时间只算下载，下完还要整理和入库。
-      let label = remaining.map { "下载还需\(EpisodeTrialDownloadETA.text(seconds: $0))" }
-        ?? speed.map { "下载中 · \($0)" } ?? "下载中"
-      return TrialIndicator(label: label, percentage: progress, stage: .download)
+      return TrialIndicator(
+        label: downloadLabel(remaining: remaining, speed: speed), percentage: progress, stage: .download)
     case .downloadingResource(let progress, let remaining, let speed):
-      let label = remaining.map { "资源包下载还需\(EpisodeTrialDownloadETA.text(seconds: $0))" }
-        ?? speed.map { "资源包下载中 · \($0)" } ?? "资源包下载中"
-      return TrialIndicator(label: label, percentage: progress, stage: .download)
+      // 卡片上放不下长字，和单集写法一样；「资源包」写进朗读和详情。
+      let label = downloadLabel(remaining: remaining, speed: speed)
+      return TrialIndicator(label: label, percentage: progress, stage: .download, accessibilityLabel: "资源包\(label)")
     case .waitingForOrganization: return TrialIndicator(label: "等待整理", percentage: nil, stage: .organize)
     case .organizing: return TrialIndicator(label: "整理中", percentage: nil, stage: .organize)
     case .waitingForLibrary: return TrialIndicator(label: "等待入库", percentage: nil, stage: .library)
@@ -239,13 +239,19 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     }
   }
 
+  /// 写「下载还需」：剩余时间只算下载，下完还要整理和入库。
+  private static func downloadLabel(remaining: Int?, speed: String?) -> String {
+    remaining.map { "下载还需\(EpisodeTrialDownloadETA.text(seconds: $0))" }
+      ?? speed.map { "下载中 · \($0)" } ?? "下载中"
+  }
+
   /// 读屏读到的状态，跟在单集信息后面。
   var accessibilityStatus: String? {
     switch cardStatus {
     case .playable: return isPlayable ? "可以播放" : "可以播放，可能不是这一集"
     case .trialInProgress(let indicator):
       let percent = indicator.percentageText.map { "，\($0)" } ?? ""
-      return "试看中，\(indicator.label)\(percent)"
+      return "试看中，\(indicator.accessibilityLabel)\(percent)"
     case .trialStopped(let ending): return "试看结束，\(ending.message)"
     case .attention: return availability?.message
     case nil: return nil

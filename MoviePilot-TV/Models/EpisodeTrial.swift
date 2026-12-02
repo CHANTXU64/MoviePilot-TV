@@ -299,6 +299,9 @@ nonisolated struct EpisodeTrialDownloadETA {
   let selectedSize: Double
   private var samples: [Sample] = []
 
+  /// 最近一次采样时的进度。
+  var lastProgress: Double? { samples.last?.progress }
+
   init(source: Source, selectedSize: Double) {
     self.source = source
     self.selectedSize = selectedSize
