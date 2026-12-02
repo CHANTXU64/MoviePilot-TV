@@ -82,6 +82,8 @@ final class EpisodeTrialService: ObservableObject {
   private var followers: [String: Follower] = [:]
   /// 在途的催办请求（见 `nudge`），拆除时取消。
   private var nudges: [UUID: Task<Void, Never>] = [:]
+  /// 类型目录失败时，等正常的下载刷新间隔再试，避免单集的快轮询反复请求。
+  private var nextDownloadClientWarmup: Date?
 
   nonisolated private struct DownloadReceipt: Codable {
     let hash: String
@@ -126,7 +128,7 @@ final class EpisodeTrialService: ObservableObject {
     var missingSince: Date?
     /// 已经叫过 MoviePilot 马上整理：每次观察叫一次。
     var organizationRequested = false
-    /// 第一次看到它在下载的时间和进度，按平均速度估剩余时间。
+    /// 当前选中文件范围的近期下载样本，仅供本机估算剩余时间。
     var downloadETA: EpisodeTrialDownloadETA?
     /// 什么时候叫媒体服务器按位置刷新的，以及叫没叫过刷新整个库：每次观察各叫一次。
     var libraryScanRequestedAt: Date?
@@ -424,7 +426,7 @@ final class EpisodeTrialService: ObservableObject {
       return current == .waitingForSubscription || current == .subscriptionPaused ? Self.slowPollInterval : nil
     }
     switch current {
-    case .downloading(nil, _), .waitingForOrganization, .waitingForLibrary:
+    case .downloading(nil, _, _), .downloadingResource, .waitingForOrganization, .waitingForLibrary:
       return isVisible ? Self.activePollInterval : Self.slowPollInterval
     case .downloading: return isVisible ? Self.downloadPollInterval : Self.activePollInterval
     case .submissionUnconfirmed: return Self.slowPollInterval
@@ -777,7 +779,7 @@ final class EpisodeTrialService: ObservableObject {
     if let failure = downloads.failure { throw failure }
     guard let active = downloads.episode else { return nil }
     observe(active.receipt, downloader: active.downloader, request: request, isOwnTrial: isOwnTrial)
-    return downloadProgress(request.key, progress: active.progress)
+    return downloadProgress(request.key, active: active, operation: operation)
   }
 
   private func observe(
@@ -1276,7 +1278,7 @@ final class EpisodeTrialService: ObservableObject {
     let owner = receipt.downloader
     if let episode = downloads.episode, !isLocalReceipt || owner != nil {
       try setMissingSince(nil, for: key)
-      return downloadProgress(key, progress: episode.progress)
+      return downloadProgress(key, active: episode, operation: operation)
     }
 
     let transfer = try await transferRecord(receipt: receipt, target: observation.target, operation: operation)
@@ -1292,11 +1294,11 @@ final class EpisodeTrialService: ObservableObject {
       try setMissingSince(nil, for: key)
       return .organizing
     }
-    if isLocalReceipt, downloads.hasActiveTask {
+    if isLocalReceipt, let task = downloads.task {
       try setMissingSince(nil, for: key)
       // 认不出是哪台下载器时，在下的同 hash 任务可能只选中了别的集。
-      // 认得出时，这一集先下完也要等整个任务下完才整理，整包百分比不用于这一集。
-      return owner == nil ? .submissionUnconfirmed : .downloading(progress: nil)
+      guard owner != nil else { return .submissionUnconfirmed }
+      return downloadProgress(key, active: task, operation: operation)
     }
     if transfer.record?.status == false { return conclude(key, .concluded(.organizationFailed)) }
     if let failure = downloads.failure {
@@ -1314,20 +1316,63 @@ final class EpisodeTrialService: ObservableObject {
       return conclude(key, Self.downloadGone)
     }
     try setMissingSince(since, for: key)
-    if !downloads.hasActiveTask { requestOrganization(key: key) }
+    if downloads.task == nil { requestOrganization(key: key) }
     return .waitingForOrganization
   }
 
-  /// 还在下载：进度和按平均速度估的剩余时间（见 `EpisodeTrialDownloadETA`）。第一次看到、或进度倒退了（下载器重新校验）时
-  /// 从这里重新算起。
-  private func downloadProgress(_ key: String, progress: Double?) -> EpisodeTrialProgress {
-    guard let progress else { return .downloading(progress: nil) }
-    let now = now()
-    guard let eta = observations[key]?.downloadETA, progress >= eta.startProgress else {
-      observations[key]?.downloadETA = EpisodeTrialDownloadETA(since: now, startProgress: progress)
-      return .downloading(progress: progress)
+  /// 下载器类型只影响估算，读不到目录时仍用已经确认的任务百分比。
+  private func downloadProgress(
+    _ key: String, active: ActiveDownload, operation: Operation
+  ) -> EpisodeTrialProgress {
+    let task = active.task
+    guard let percent = task.progress, (0...100).contains(percent) else {
+      observations[key]?.downloadETA = nil
+      return .downloading(progress: nil)
     }
-    return .downloading(progress: progress, remainingSeconds: eta.remainingSeconds(progress: progress, now: now))
+    var remaining: Int?
+    var visibleSpeed: String?
+    var estimator: EpisodeTrialDownloadETA?
+    // MoviePilot 也会把校验、排队和停滞归成 downloading；有实际下载速率才采样。
+    if percent < 100, task.state == "downloading", let speed = EpisodeTrialDownloadETA.positiveSpeed(task.dlspeed) {
+      let clients = downloadClientsForEstimate(operation: operation)
+      let type = clients?.first { $0.name == active.downloader }?.type
+      if type == "rtorrent" { visibleSpeed = speed }
+      if let size = task.selectedSize, size.isFinite, size > 0 {
+        let previous = observations[key]?.downloadETA
+        let samples = progress[key]?.stage == .download && previous?.selectedSize == size ? previous : nil
+        // 目录正在刷新时继续保留同一任务的样本，等类型确认后再显示估算。
+        let source = clients == nil ? samples?.source : type.flatMap(EpisodeTrialDownloadETA.Source.init(rawValue:))
+        if let source {
+          let reported = source == .transmission ? EpisodeTrialDownloadETA.reportedSeconds(task.left_time) : nil
+          if source == .qbittorrent || reported != nil {
+            estimator = samples?.source == source ? samples : EpisodeTrialDownloadETA(source: source, selectedSize: size)
+            let estimate = estimator?.record(progress: percent, reportedSeconds: reported, now: now())
+            if clients != nil { remaining = estimate }
+          }
+        }
+      }
+    }
+    observations[key]?.downloadETA = estimator
+    return active.isSingleEpisode
+      ? .downloading(progress: percent, remainingSeconds: remaining, speed: visibleSpeed)
+      : .downloadingResource(progress: percent, remainingSeconds: remaining, speed: visibleSpeed)
+  }
+
+  /// 只读已经下载的目录。缺目录时在后台补查，由下一轮任务快照带上估算。
+  private func downloadClientsForEstimate(operation: Operation) -> [DownloaderConf]? {
+    if let clients = operation.api.cachedEpisodeTrialDownloadClients() {
+      return clients
+    }
+
+    let checkedAt = now()
+    if nextDownloadClientWarmup.map({ checkedAt < $0 }) != true {
+      nextDownloadClientWarmup = checkedAt.addingTimeInterval(10)
+      nudge("读取试看下载器类型") { api in
+        try operation.check()
+        _ = try await api.fetchEpisodeTrialDownloadClients()
+      }
+    }
+    return nil
   }
 
   /// 下载不在实时列表时可尝试提前执行定时整理，下载可能已在两次查询之间完成。
@@ -1419,14 +1464,16 @@ final class EpisodeTrialService: ObservableObject {
   private struct ActiveDownload {
     let receipt: DownloadReceipt
     let downloader: String
-    let progress: Double?
+    let task: DownloadingInfo
+    let isSingleEpisode: Bool
   }
 
   private struct DownloadLookup {
-    var episode: ActiveDownload?
-    /// 有下载器在下同一 hash（不一定选中了这一集）。
-    var hasActiveTask = false
+    /// 同 hash 的在途任务，优先取季集文字匹配的单集任务。
+    var task: ActiveDownload?
     var failure: Error?
+
+    var episode: ActiveDownload? { task?.isSingleEpisode == true ? task : nil }
   }
 
   /// 只查询可能持有回执的下载器（`downloaders` 为 nil 时查每台启用的下载器）。
@@ -1439,7 +1486,7 @@ final class EpisodeTrialService: ObservableObject {
     if let known {
       downloaders = known
     } else {
-      let clients = try await operation.api.fetchDownloadClients()
+      let clients = try await operation.api.fetchEpisodeTrialDownloadClients(forceRefresh: true)
       try operation.check()
       downloaders = clients.filter { $0.enabled?.value != false }.map(\.name)
     }
@@ -1461,13 +1508,14 @@ final class EpisodeTrialService: ObservableObject {
       try operation.check()
       for receipt in candidates {
         guard let task = tasks.first(where: { $0.hash == receipt.hash }) else { continue }
-        result.hasActiveTask = true
-        if isSingleEpisodeDownload(task, target: target) {
-          let progress = task.progress.flatMap { $0.isFinite ? $0 : nil }
+        let active = ActiveDownload(
+          receipt: receipt, downloader: name, task: task,
+          isSingleEpisode: isSingleEpisodeDownload(task, target: target))
+        if active.isSingleEpisode {
           // 找到了就不再管其他下载器的失败：这一集确实在下。
-          return DownloadLookup(
-            episode: ActiveDownload(receipt: receipt, downloader: name, progress: progress), hasActiveTask: true)
+          return DownloadLookup(task: active)
         }
+        if result.task == nil { result.task = active }
       }
     }
     return result

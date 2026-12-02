@@ -2660,6 +2660,26 @@ class APIService: ObservableObject {
     return try await decodeOrUnwrap([DownloaderConf].self, from: data)
   }
 
+  func cachedEpisodeTrialDownloadClients() -> [DownloaderConf]? {
+    sessionScope.episodeTrialDownloadClientsCache.cachedValue(for: "clients")
+  }
+
+  /// 查找已有下载时强制刷新。估算用的后台刷新没有数据时直接降级。
+  func fetchEpisodeTrialDownloadClients(forceRefresh: Bool = false) async throws -> [DownloaderConf] {
+    try await sessionCachedValue(
+      sessionScope.episodeTrialDownloadClientsCache, key: "clients", forceRefresh: forceRefresh
+    ) { [weak self] in
+      guard let self else { throw CancellationError() }
+      if forceRefresh { return try await self.fetchDownloadClients() }
+
+      // 后台补类型只影响 ETA，认证挑战交给正常的试看请求处理。
+      let data = try await self.performRequest(
+        endpoint: "/download/clients", method: "GET", body: nil, isForm: false, timeoutInterval: 5,
+        lease: self.currentLease(), requireCurrentLease: true)
+      return try await self.decodeOrUnwrap([DownloaderConf].self, from: data)
+    }
+  }
+
   /// 获取下载中任务
   /// - 对应前端: MoviePilot-Frontend/src/views/reorganize/DownloadingListView.vue (通过 apipath)
   /// - 应用场景: 获取特定下载器当前的下载任务列表

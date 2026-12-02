@@ -186,11 +186,22 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     case attention
   }
 
-  /// 试看进行中卡片上显示的内容：`label` 是一行短字，`fraction` 是下载进度（0–1），拿不到时转圈。
+  /// `label` 说明当前阶段或下载范围，`percentage` 为空时转圈。
   struct TrialIndicator: Equatable, Sendable {
     let label: String
-    let fraction: Double?
+    private let percentage: Double?
     let stage: EpisodeTrialStage?
+
+    init(label: String, percentage: Double?, stage: EpisodeTrialStage?) {
+      self.label = label
+      self.percentage = percentage.flatMap { $0.isFinite ? min(max($0, 0), 100) : nil }
+      self.stage = stage
+    }
+
+    var fraction: Double? { percentage.map { $0 / 100 } }
+
+    /// 不把尚未下完的任务显示成 100%。
+    var percentageText: String? { percentage.map { "\(Int($0.rounded(.down)))%" } }
   }
 
   var cardStatus: CardStatus? {
@@ -204,22 +215,26 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   }
 
   static func trialIndicator(_ trial: EpisodeTrialSnapshot) -> TrialIndicator? {
-    if trial.isStarting { return TrialIndicator(label: "正在发起试看", fraction: nil, stage: nil) }
-    if trial.isCancelRequested { return TrialIndicator(label: "正在取消试看", fraction: nil, stage: nil) }
+    if trial.isStarting { return TrialIndicator(label: "正在发起试看", percentage: nil, stage: nil) }
+    if trial.isCancelRequested { return TrialIndicator(label: "正在取消试看", percentage: nil, stage: nil) }
     switch trial.progress {
-    case .searching: return TrialIndicator(label: "搜索资源中", fraction: nil, stage: .search)
-    case .downloading(let progress, let remaining):
-      let fraction = progress.map { min(max($0 / 100, 0), 1) }
+    case .searching: return TrialIndicator(label: "搜索资源中", percentage: nil, stage: .search)
+    case .downloading(let progress, let remaining, let speed):
       // 写「下载还需」：剩余时间只算下载，下完还要整理和入库。
-      let label = remaining.map { "下载还需\(EpisodeTrialDownloadETA.text(seconds: $0))" } ?? "下载中"
-      return TrialIndicator(label: label, fraction: fraction, stage: .download)
-    case .waitingForOrganization: return TrialIndicator(label: "等待整理", fraction: nil, stage: .organize)
-    case .organizing: return TrialIndicator(label: "整理中", fraction: nil, stage: .organize)
-    case .waitingForLibrary: return TrialIndicator(label: "等待入库", fraction: nil, stage: .library)
-    case .cancelling: return TrialIndicator(label: "正在取消试看", fraction: nil, stage: nil)
-    case .submissionUnconfirmed: return TrialIndicator(label: "正在确认进度", fraction: nil, stage: nil)
+      let label = remaining.map { "下载还需\(EpisodeTrialDownloadETA.text(seconds: $0))" }
+        ?? speed.map { "下载中 · \($0)" } ?? "下载中"
+      return TrialIndicator(label: label, percentage: progress, stage: .download)
+    case .downloadingResource(let progress, let remaining, let speed):
+      let label = remaining.map { "资源包下载还需\(EpisodeTrialDownloadETA.text(seconds: $0))" }
+        ?? speed.map { "资源包下载中 · \($0)" } ?? "资源包下载中"
+      return TrialIndicator(label: label, percentage: progress, stage: .download)
+    case .waitingForOrganization: return TrialIndicator(label: "等待整理", percentage: nil, stage: .organize)
+    case .organizing: return TrialIndicator(label: "整理中", percentage: nil, stage: .organize)
+    case .waitingForLibrary: return TrialIndicator(label: "等待入库", percentage: nil, stage: .library)
+    case .cancelling: return TrialIndicator(label: "正在取消试看", percentage: nil, stage: nil)
+    case .submissionUnconfirmed: return TrialIndicator(label: "正在确认进度", percentage: nil, stage: nil)
     case nil, .notStarted, .unavailable:
-      return trial.isTracked ? TrialIndicator(label: "试看中", fraction: nil, stage: nil) : nil
+      return trial.isTracked ? TrialIndicator(label: "试看中", percentage: nil, stage: nil) : nil
     default: return nil
     }
   }
@@ -229,7 +244,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     switch cardStatus {
     case .playable: return isPlayable ? "可以播放" : "可以播放，可能不是这一集"
     case .trialInProgress(let indicator):
-      let percent = indicator.fraction.map { "，\(Int(($0 * 100).rounded()))%" } ?? ""
+      let percent = indicator.percentageText.map { "，\($0)" } ?? ""
       return "试看中，\(indicator.label)\(percent)"
     case .trialStopped(let ending): return "试看结束，\(ending.message)"
     case .attention: return availability?.message
@@ -429,10 +444,16 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     switch trial.progress {
     case .searching:
       return "正在搜索资源，找到后还要下载、整理和入库才能播放"
-    case .downloading(_, let remaining):
-      let percent = trialIndicator(trial)?.fraction.map { " \(Int(($0 * 100).rounded()))%" } ?? ""
-      let eta = remaining.map { "，还需\(EpisodeTrialDownloadETA.text(seconds: $0))" } ?? ""
-      return "正在下载\(percent)\(eta)，下完还要整理和入库才能播放"
+    case .downloading(_, let remaining, let speed):
+      let percent = trialIndicator(trial)?.percentageText.map { " \($0)" } ?? ""
+      let estimate = remaining.map { "，还需\(EpisodeTrialDownloadETA.text(seconds: $0))" }
+        ?? speed.map { "，当前 \($0)" } ?? ""
+      return "正在下载\(percent)\(estimate)，下完还要整理和入库才能播放"
+    case .downloadingResource(_, let remaining, let speed):
+      let percent = trialIndicator(trial)?.percentageText.map { " \($0)" } ?? ""
+      let estimate = remaining.map { "，还需\(EpisodeTrialDownloadETA.text(seconds: $0))" }
+        ?? speed.map { "，当前 \($0)" } ?? ""
+      return "资源包已下载\(percent)\(estimate)，下完还要整理和入库才能播放"
     case .waitingForOrganization:
       return "等 MoviePilot 整理，整理完还要入库才能播放"
     case .organizing:

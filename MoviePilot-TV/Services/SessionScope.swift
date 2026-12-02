@@ -34,6 +34,8 @@ final class SessionScope {
     renewsTTLOnAccess: false
   )
   let mediaSourceCatalogCache = CoalescingCache<String, [MediaSourceInfo]>(ttl: 300, capacity: 1)
+  let episodeTrialDownloadClientsCache = CoalescingCache<String, [DownloaderConf]>(
+    ttl: 60, capacity: 1, renewsTTLOnAccess: false, cancelsAbandonedLoads: true)
   /// 媒体服务器配置含密钥，只在内存里保存；读取不续期，到期后重新读取。播放失败时另行强制核对。
   let mediaServerConfigCache = CoalescingCache<String, [MediaServerConf]>(
     ttl: 300, capacity: 1, renewsTTLOnAccess: false)
@@ -83,6 +85,7 @@ final class SessionScope {
     groupSeasonsCache.invalidateAll()
     tmdbEpisodesCache.invalidateAll()
     mediaSourceCatalogCache.invalidateAll()
+    episodeTrialDownloadClientsCache.invalidateAll()
     mediaServerConfigCache.invalidateAll()
     tmdbAccessCache.invalidateAll()
     libraryRecognitionCache.invalidateAll()

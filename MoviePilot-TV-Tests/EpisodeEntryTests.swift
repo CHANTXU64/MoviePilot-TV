@@ -138,7 +138,7 @@ final class EpisodeEntryTests: XCTestCase {
     let downloading = entry(.notOnServer, trial: trial(.downloading(progress: 42), subscriptionID: 81))
     XCTAssertEqual(
       downloading.cardStatus,
-      .trialInProgress(EpisodeEntry.TrialIndicator(label: "下载中", fraction: 0.42, stage: .download)))
+      .trialInProgress(EpisodeEntry.TrialIndicator(label: "下载中", percentage: 42, stage: .download)))
     XCTAssertEqual(downloading.menuActions, [.cancelTrial(subscriptionID: 81), .details])
     XCTAssertEqual(downloading.panel.buttons, [.cancelTrial(subscriptionID: 81)])
     XCTAssertEqual(downloading.panel.detail, "正在下载 42%，下完还要整理和入库才能播放")
@@ -157,13 +157,13 @@ final class EpisodeEntryTests: XCTestCase {
 
     XCTAssertEqual(
       unknownProgress.cardStatus,
-      .trialInProgress(EpisodeEntry.TrialIndicator(label: "下载中", fraction: nil, stage: .download)),
-      "整包下载没有这一集的百分比，只显示下载中")
+      .trialInProgress(EpisodeEntry.TrialIndicator(label: "下载中", percentage: nil, stage: .download)),
+      "下载器没给百分比时只显示下载中")
     XCTAssertFalse(unknownProgress.canStartTrial)
 
     let waiting = entry(.notOnServer, trial: trial(.waitingForOrganization, subscriptionID: 81))
     XCTAssertEqual(
-      waiting.cardStatus, .trialInProgress(EpisodeEntry.TrialIndicator(label: "等待整理", fraction: nil, stage: .organize)))
+      waiting.cardStatus, .trialInProgress(EpisodeEntry.TrialIndicator(label: "等待整理", percentage: nil, stage: .organize)))
     XCTAssertEqual(waiting.panel.detail, "等 MoviePilot 整理，整理完还要入库才能播放")
 
     let organizing = entry(.notOnServer, trial: trial(.organizing))
@@ -185,20 +185,21 @@ final class EpisodeEntryTests: XCTestCase {
     let downloading = entry(.notOnServer, trial: trial(.downloading(progress: 42, remainingSeconds: 725), subscriptionID: 81))
     XCTAssertEqual(
       downloading.cardStatus,
-      .trialInProgress(EpisodeEntry.TrialIndicator(label: "下载还需约 13 分钟", fraction: 0.42, stage: .download)),
+      .trialInProgress(EpisodeEntry.TrialIndicator(label: "下载还需约 13 分钟", percentage: 42, stage: .download)),
       "写明是下载还要多久，不是还要多久能播")
     XCTAssertEqual(downloading.panel.detail, "正在下载 42%，还需约 13 分钟，下完还要整理和入库才能播放")
     XCTAssertEqual(downloading.accessibilityStatus, "试看中，下载还需约 13 分钟，42%")
   }
 
-  func testRemainingTimeComesFromTheAverageSpeedSinceTheDownloadWasFirstSeen() {
+  func testRemainingTimeUsesRecentDownloadProgress() {
     let start = Date(timeIntervalSince1970: 1_800_000_000)
-    let eta = EpisodeTrialDownloadETA(since: start, startProgress: 40)
+    var eta = EpisodeTrialDownloadETA(source: .qbittorrent, selectedSize: 1_000)
+    XCTAssertNil(eta.record(progress: 40, now: start))
+    XCTAssertNil(eta.record(progress: 45, now: start.addingTimeInterval(20)), "刚开始样本太少，先不估")
     // 60 秒下了 10%，还剩 50%：约 300 秒。
-    XCTAssertEqual(eta.remainingSeconds(progress: 50, now: start.addingTimeInterval(60)), 300)
-    XCTAssertNil(eta.remainingSeconds(progress: 45, now: start.addingTimeInterval(20)), "刚开始样本太少，先不估")
-    XCTAssertNil(eta.remainingSeconds(progress: 40, now: start.addingTimeInterval(120)), "这段时间进度没动，估不出来")
-    XCTAssertNil(eta.remainingSeconds(progress: 100, now: start.addingTimeInterval(120)), "已经下完")
+    XCTAssertEqual(eta.record(progress: 50, now: start.addingTimeInterval(60)), 300)
+    XCTAssertNil(eta.record(progress: 50, now: start.addingTimeInterval(150)), "只剩近期没动过的样本，估不出来")
+    XCTAssertNil(eta.record(progress: 100, now: start.addingTimeInterval(180)), "已经下完")
   }
 
   func testRemainingTimeIsRoundedUpToMinutes() {
@@ -208,6 +209,15 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(EpisodeTrialDownloadETA.text(seconds: 725), "约 13 分钟", "按分钟向上取整")
     XCTAssertEqual(EpisodeTrialDownloadETA.text(seconds: 3600), "约 1 小时")
     XCTAssertEqual(EpisodeTrialDownloadETA.text(seconds: 3723), "约 1 小时 3 分钟")
+  }
+
+  func testResourceProgressReaches100PercentOnlyWhenDownloaderReports100() {
+    let downloading = entry(.notOnServer, trial: trial(.downloadingResource(progress: 99.6, remainingSeconds: 8)))
+    XCTAssertEqual(downloading.panel.detail, "资源包已下载 99%，还需不到 1 分钟，下完还要整理和入库才能播放")
+    XCTAssertEqual(downloading.accessibilityStatus, "试看中，资源包下载还需不到 1 分钟，99%")
+
+    let complete = entry(.notOnServer, trial: trial(.downloadingResource(progress: 100)))
+    XCTAssertEqual(complete.panel.detail, "资源包已下载 100%，下完还要整理和入库才能播放")
   }
 
   func testDownloadProgressIsClampedToTheRing() {
@@ -220,7 +230,7 @@ final class EpisodeEntryTests: XCTestCase {
     // App 刚启动，后台对账还没写进度，只有本机的试看订阅。
     let restored = entry(.notOnServer, trial: trial(subscriptionID: 81))
     XCTAssertEqual(
-      restored.cardStatus, .trialInProgress(EpisodeEntry.TrialIndicator(label: "试看中", fraction: nil, stage: nil)))
+      restored.cardStatus, .trialInProgress(EpisodeEntry.TrialIndicator(label: "试看中", percentage: nil, stage: nil)))
     XCTAssertEqual(restored.menuActions, [.cancelTrial(subscriptionID: 81), .details])
   }
 
@@ -229,7 +239,7 @@ final class EpisodeEntryTests: XCTestCase {
     let following = entry(
       .notOnServer, trial: trial(.unavailable("暂时无法确认试看进度"), followingDownload: true))
     XCTAssertEqual(
-      following.cardStatus, .trialInProgress(EpisodeEntry.TrialIndicator(label: "试看中", fraction: nil, stage: nil)))
+      following.cardStatus, .trialInProgress(EpisodeEntry.TrialIndicator(label: "试看中", percentage: nil, stage: nil)))
     XCTAssertFalse(following.canStartTrial)
     XCTAssertEqual(following.menuActions, [.details])
     XCTAssertEqual(following.panel.detail, "暂时无法确认试看进度")
@@ -241,7 +251,7 @@ final class EpisodeEntryTests: XCTestCase {
     let retrying = entry(
       .notOnServer, trial: trial(.unavailable("试看订阅的配置刚刚有变化，稍后再核对"), subscriptionID: 81))
     XCTAssertEqual(
-      retrying.cardStatus, .trialInProgress(EpisodeEntry.TrialIndicator(label: "试看中", fraction: nil, stage: nil)))
+      retrying.cardStatus, .trialInProgress(EpisodeEntry.TrialIndicator(label: "试看中", percentage: nil, stage: nil)))
     XCTAssertEqual(retrying.panel.detail, "试看订阅的配置刚刚有变化，稍后再核对")
     XCTAssertEqual(retrying.panel.buttons, [.cancelTrial(subscriptionID: 81)])
     XCTAssertFalse(retrying.canStartTrial)
@@ -260,7 +270,7 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(starting.menuActions, [.details], "发起中不能再发起")
     XCTAssertEqual(
       starting.cardStatus,
-      .trialInProgress(EpisodeEntry.TrialIndicator(label: "正在发起试看", fraction: nil, stage: nil)))
+      .trialInProgress(EpisodeEntry.TrialIndicator(label: "正在发起试看", percentage: nil, stage: nil)))
     XCTAssertEqual(starting.notPlayableMessage, "正在发起试看，入库后才能播放")
   }
 
@@ -268,7 +278,7 @@ final class EpisodeEntryTests: XCTestCase {
     let cancelling = entry(.notOnServer, trial: trial(.searching, subscriptionID: 81, cancelRequested: true))
     XCTAssertEqual(
       cancelling.cardStatus,
-      .trialInProgress(EpisodeEntry.TrialIndicator(label: "正在取消试看", fraction: nil, stage: nil)))
+      .trialInProgress(EpisodeEntry.TrialIndicator(label: "正在取消试看", percentage: nil, stage: nil)))
     XCTAssertEqual(cancelling.notPlayableMessage, "正在取消试看")
     XCTAssertEqual(cancelling.menuActions, [.details])
     XCTAssertEqual(cancelling.panel.detail, EpisodeTrialHoldNotice.cancellingMessage)

@@ -239,8 +239,10 @@ nonisolated enum EpisodeTrialProgress: Equatable, Sendable {
   case cancelling
   /// 发出的请求没拿到回执，或有一处没查成，状态说不清。
   case submissionUnconfirmed
-  /// `progress` 是下载器报的百分比（0–100），`remainingSeconds` 是 TV 按平均速度估的还要多久（见 `EpisodeTrialDownloadETA`）。
-  case downloading(progress: Double?, remainingSeconds: Int? = nil)
+  /// `progress` 是下载器报的百分比（0–100）。剩余时间对应本次任务里选中的文件。
+  case downloading(progress: Double?, remainingSeconds: Int? = nil, speed: String? = nil)
+  /// 已认出这次试看所在的任务，下载器给的是资源包任务的进度。
+  case downloadingResource(progress: Double, remainingSeconds: Int? = nil, speed: String? = nil)
   /// 有这次的下载记录，但下载列表、整理队列和整理记录里都还没有这一集：通常是已经下完、等 MoviePilot 整理
   /// （v3.2.10 起 MoviePilot 确认下载器选中了这一集才写下载记录）。一直这样时按 `EpisodeTrialService.missingDownloadLimit` 结束。
   case waitingForOrganization
@@ -263,7 +265,7 @@ nonisolated enum EpisodeTrialProgress: Equatable, Sendable {
   var stage: EpisodeTrialStage? {
     switch self {
     case .searching: .search
-    case .downloading: .download
+    case .downloading, .downloadingResource: .download
     case .waitingForOrganization, .organizing: .organize
     case .waitingForLibrary: .library
     default: nil
@@ -273,37 +275,82 @@ nonisolated enum EpisodeTrialProgress: Equatable, Sendable {
   /// 本机的试看还在进行：搜索、下载、整理、入库、取消中，或请求还没确认。
   var isInProgress: Bool {
     switch self {
-    case .searching, .cancelling, .submissionUnconfirmed, .downloading, .waitingForOrganization, .organizing,
-      .waitingForLibrary:
+    case .searching, .cancelling, .submissionUnconfirmed, .downloading, .downloadingResource,
+      .waitingForOrganization, .organizing, .waitingForLibrary:
       true
     default: false
     }
   }
 }
 
-/// 试看的下载还要多久，按 TV 开始看到这个下载以来的平均速度估：已经下了多久 ÷ 这段时间下完的进度 × 还剩的进度。
-/// 不用 MoviePilot 下载器接口的 `left_time`：qBittorrent 那边拿种子全部文件的大小（含整季包里没选的集）减已下载量，
-/// 再除以这一刻的速度，快下完时反而越来越长。起点不用下载记录的时间：那是 MoviePilot 服务器的本地时间，不带时区。
-nonisolated struct EpisodeTrialDownloadETA: Equatable, Sendable {
-  /// 看了这么久才估：刚开始的样本太少，估出来跳得厉害。
-  static let minimumSampleSeconds: TimeInterval = 30
+/// 选中范围稳定时，qBittorrent 按近期进度估算，Transmission 平滑 MoviePilot 根据所选文件计算的剩余时间。
+nonisolated struct EpisodeTrialDownloadETA {
+  enum Source: String {
+    case qbittorrent, transmission
+  }
 
-  /// 开始看的时间和当时的进度（0–100）。
-  let since: Date
-  let startProgress: Double
+  private struct Sample {
+    let time: Date
+    let progress: Double
+    let reportedSeconds: Int?
+  }
 
-  /// 还要多少秒；看得还不够久、这段时间进度没动或已经下完时为 nil，不显示剩余时间。
-  func remainingSeconds(progress: Double, now: Date) -> Int? {
-    let elapsed = now.timeIntervalSince(since)
-    let done = progress - startProgress
-    guard elapsed >= Self.minimumSampleSeconds, done > 0, progress < 100 else { return nil }
-    return Int((elapsed * (100 - progress) / done).rounded(.up))
+  let source: Source
+  let selectedSize: Double
+  private var samples: [Sample] = []
+
+  init(source: Source, selectedSize: Double) {
+    self.source = source
+    self.selectedSize = selectedSize
+  }
+
+  mutating func record(progress: Double, reportedSeconds: Int? = nil, now: Date) -> Int? {
+    if let last = samples.last, now < last.time || progress < last.progress {
+      samples.removeAll()
+    }
+    // 保留约一分钟的样本，给后台轮询间隔留一点余量。
+    samples.removeAll { now.timeIntervalSince($0.time) > 90 }
+    if samples.last?.time == now { samples.removeLast() }
+    samples.append(Sample(time: now, progress: progress, reportedSeconds: reportedSeconds))
+
+    switch source {
+    case .qbittorrent:
+      guard let first = samples.first else { return nil }
+      let elapsed = now.timeIntervalSince(first.time)
+      let done = progress - first.progress
+      guard elapsed >= 30, done > 0, progress < 100 else { return nil }
+      return Int(exactly: (elapsed * (100 - progress) / done).rounded(.up))
+    case .transmission:
+      let values = samples.suffix(3).compactMap(\.reportedSeconds).sorted()
+      return values.isEmpty ? nil : values[values.count / 2]
+    }
+  }
+
+  /// MoviePilot 将下载速率格式化为容量文本，例如 `750.0B`、`1.5M`。
+  static func positiveSpeed(_ text: String?) -> String? {
+    guard let text, let match = text.wholeMatch(of: /([0-9]+(?:\.[0-9]+)?)(?:B|[KMGT])/),
+      let size = Double(match.1), size.isFinite, size > 0
+    else { return nil }
+    return "\(text)/s"
+  }
+
+  /// Transmission 的 `left_time` 是 MoviePilot 的时分秒文本，零秒也可能是后端没有剩余字节数据。
+  static func reportedSeconds(_ text: String?) -> Int? {
+    guard let match = text?.wholeMatch(of: /(?:([0-9]+)时)?(?:([0-9]{1,2})分)?([0-9]{1,2})秒/),
+      let seconds = Double(match.3), seconds < 60
+    else { return nil }
+    let minutes = match.2.flatMap { Double($0) } ?? 0
+    let hours = match.1.flatMap { Double($0) } ?? 0
+    guard minutes < 60, let total = Int(exactly: hours * 3600 + minutes * 60 + seconds), total > 0 else {
+      return nil
+    }
+    return total
   }
 
   /// 按分钟向上取整：「不到 1 分钟」「约 13 分钟」「约 1 小时 5 分钟」。
   static func text(seconds: Int) -> String {
     guard seconds >= 60 else { return "不到 1 分钟" }
-    let minutes = (seconds + 59) / 60
+    let minutes = (seconds - 1) / 60 + 1
     guard minutes >= 60 else { return "约 \(minutes) 分钟" }
     let hours = minutes / 60
     let rest = minutes % 60

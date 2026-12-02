@@ -254,9 +254,11 @@ final class EpisodeTrialServiceTests: XCTestCase {
 
   func testWhileDownloadingOnlyTheDownloaderIsAsked() async throws {
     // 下载中页面 3 秒刷新一次：知道是哪个下载器以后，还在下载时只查它，不查整理记录和整理队列。
-    try await withService { _, service, _, request in
+    try await withService { api, service, _, request in
+      _ = try await api.fetchEpisodeTrialDownloadClients()
       _ = await service.start(request)
       backend.finishSearch(submitted: true)
+      backend.setDownloadMetrics("target-hash")
       _ = await service.refresh(request)
       let before = backend.requestLog.count
       let downloading = await service.refresh(request)
@@ -269,6 +271,70 @@ final class EpisodeTrialServiceTests: XCTestCase {
       XCTAssertEqual(waiting, .waitingForOrganization)
       XCTAssertTrue(
         backend.requestLog.dropFirst(after).contains("GET history/transfer"), "下载器里没有了才查整理记录")
+    }
+  }
+
+  func testStartFindsDownloadOnARecentlyEnabledClient() async throws {
+    try await withService { _, service, _, request in
+      backend.addDownload(hash: "earlier-hash", progress: 10)
+      backend.finishDownload("earlier-hash")
+      let before = await service.refresh(request)
+      XCTAssertEqual(before, .notStarted)
+
+      backend.addOtherDownload(hash: "earlier-hash", seasonEpisode: "S02 E05")
+      let after = await service.start(request)
+      XCTAssertEqual(after, .downloading(progress: 30))
+      XCTAssertTrue(backend.mutations.isEmpty, "找到本集的下载后无需新建订阅或补搜")
+    }
+  }
+
+  func testConfirmedPackPublishesProgressWhileDownloaderTypeIsPending() async throws {
+    backend.setDownloaderType("transmission")
+    try await withService { api, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
+      backend.setDownloadMetrics("target-hash")
+      backend.setLeftTime("target-hash", "5分0秒")
+      backend.hold("GET download/clients")
+      let refresh = Task { await service.refresh(request) }
+      try await waitUntil { backend.isHolding && service.progress[request.key] == .downloadingResource(progress: 42) }
+      backend.releaseHold()
+      _ = await refresh.value
+
+      _ = try await api.fetchEpisodeTrialDownloadClients()
+      let withEstimate = await service.refresh(request)
+      XCTAssertEqual(withEstimate, .downloadingResource(progress: 42, remainingSeconds: 300))
+    }
+  }
+
+  func testQBittorrentEstimateResumesWithoutRebuildingSamplesAfterClientCacheMiss() async throws {
+    let clock = ClockBox()
+    try await withService(now: { clock.now }) { api, service, _, request in
+      _ = try await api.fetchEpisodeTrialDownloadClients()
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
+      backend.setDownloadMetrics("target-hash")
+      _ = await service.refresh(request)
+
+      clock.advance(by: 60)
+      backend.setProgress("target-hash", 52)
+      let estimated = await service.refresh(request)
+      XCTAssertEqual(estimated, .downloadingResource(progress: 52, remainingSeconds: 288))
+
+      api.sessionScope.episodeTrialDownloadClientsCache.invalidateAll()
+      backend.hold("GET download/clients")
+      clock.advance(by: 10)
+      backend.setProgress("target-hash", 54)
+      let pending = await service.refresh(request)
+      XCTAssertEqual(pending, .downloadingResource(progress: 54))
+      try await waitUntil { backend.isHolding }
+      backend.releaseHold()
+      _ = try await api.fetchEpisodeTrialDownloadClients()
+
+      clock.advance(by: 10)
+      backend.setProgress("target-hash", 56)
+      let resumed = await service.refresh(request)
+      XCTAssertEqual(resumed, .downloadingResource(progress: 56, remainingSeconds: 252))
     }
   }
 
@@ -293,9 +359,11 @@ final class EpisodeTrialServiceTests: XCTestCase {
   func testRemainingDownloadTimeIsEstimatedFromTheAverageSpeedNotMoviePilotsLeftTime() async throws {
     // MoviePilot 的 left_time 把整季包里没选的集也算进去、按这一刻的速度算，快下完时反而变长：不用它。
     let clock = ClockBox()
-    try await withService(now: { clock.now }) { _, service, _, request in
+    try await withService(now: { clock.now }) { api, service, _, request in
+      _ = try await api.fetchEpisodeTrialDownloadClients()
       _ = await service.start(request)
       backend.finishSearch(submitted: true)
+      backend.setDownloadMetrics("target-hash")
       backend.setLeftTime("target-hash", "3时0分0秒")
       let first = await service.refresh(request)
       XCTAssertEqual(first, .downloading(progress: 42), "第一次看到时只记下起点")
@@ -786,7 +854,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       XCTAssertTrue(snapshot.isInProgress, "集列表据此接着刷新这一集")
       let entry = EpisodeEntry(availability: .notOnServer, trial: snapshot, trialBlock: nil, canCancelTrial: true)
       XCTAssertEqual(
-        entry.cardStatus, .trialInProgress(EpisodeEntry.TrialIndicator(label: "试看中", fraction: nil, stage: nil)))
+        entry.cardStatus, .trialInProgress(EpisodeEntry.TrialIndicator(label: "试看中", percentage: nil, stage: nil)))
       XCTAssertFalse(entry.canStartTrial)
       XCTAssertEqual(entry.menuActions, [.details])
       XCTAssertEqual(entry.panel.detail, "暂时无法确认试看进度")
@@ -1073,20 +1141,26 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
-  func testCurrentSeasonPackReceiptKeepsFollowingWithoutUsingTorrentProgress() async throws {
+  func testCurrentSeasonPackShowsResourceProgressAndStillWaitsForOrganization() async throws {
     let clock = ClockBox()
     try await withService(now: { clock.now }) { _, service, _, request in
       _ = await service.start(request)
       backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
 
-      let downloading = await service.refresh(request)
-      XCTAssertEqual(downloading, .downloading(progress: nil))
+      _ = await service.refresh(request)
+      let firstSnapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+      XCTAssertEqual(
+        EpisodeEntry.trialIndicator(firstSnapshot),
+        EpisodeEntry.TrialIndicator(label: "资源包下载中", percentage: 42, stage: .download))
+      XCTAssertEqual(EpisodeEntry.inProgressMessage(firstSnapshot), "资源包已下载 42%，下完还要整理和入库才能播放")
 
+      backend.setProgress("target-hash", 64)
       clock.advance(by: EpisodeTrialService.missingDownloadLimit + 1)
       let stillDownloading = await service.refresh(request)
-      XCTAssertEqual(stillDownloading, .downloading(progress: nil))
+      let updatedSnapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+      XCTAssertEqual(EpisodeEntry.trialIndicator(updatedSnapshot)?.fraction, 0.64)
       let rechecked = await service.start(request)
-      XCTAssertEqual(rechecked, .downloading(progress: nil))
+      XCTAssertEqual(rechecked, stillDownloading)
       XCTAssertEqual(backend.searched.count, 1)
       XCTAssertEqual(backend.scheduledJobs, [], "当前季包仍在下载，无需触发全局整理")
 
@@ -1096,13 +1170,116 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testQBittorrentSeasonPackEstimatesOnlyWhileItsSelectionIsStableAndDownloading() async throws {
+    let clock = ClockBox()
+    try await withService(now: { clock.now }) { api, service, _, request in
+      _ = try await api.fetchEpisodeTrialDownloadClients()
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
+      backend.setDownloadMetrics("target-hash")
+      _ = await service.refresh(request)
+
+      clock.advance(by: 60)
+      backend.setProgress("target-hash", 52)
+      _ = await service.refresh(request)
+      let downloading = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+      XCTAssertEqual(
+        EpisodeEntry.trialIndicator(downloading),
+        EpisodeEntry.TrialIndicator(label: "资源包下载还需约 5 分钟", percentage: 52, stage: .download))
+      XCTAssertEqual(
+        EpisodeEntry.inProgressMessage(downloading), "资源包已下载 52%，还需约 5 分钟，下完还要整理和入库才能播放")
+
+      clock.advance(by: 10)
+      backend.setDownloadMetrics("target-hash", speed: "0.0B")
+      backend.setProgress("target-hash", 60)
+      _ = await service.refresh(request)
+      let checking = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+      XCTAssertEqual(
+        EpisodeEntry.trialIndicator(checking),
+        EpisodeEntry.TrialIndicator(label: "资源包下载中", percentage: 60, stage: .download),
+        "MoviePilot 可能把校验也归为下载中，此时不会拿校验百分比估时间")
+
+      backend.setDownloadMetrics("target-hash")
+      backend.setProgress("target-hash", 52)
+      _ = await service.refresh(request)
+      clock.advance(by: 60)
+      backend.setProgress("target-hash", 62)
+      _ = await service.refresh(request)
+      let resumed = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+      XCTAssertEqual(EpisodeEntry.trialIndicator(resumed)?.label, "资源包下载还需约 4 分钟")
+
+      clock.advance(by: 10)
+      backend.setDownloadMetrics("target-hash", selectedSize: 2_000)
+      backend.setProgress("target-hash", 65)
+      let changed = await service.refresh(request)
+      XCTAssertEqual(changed, .downloadingResource(progress: 65), "追加选集后进度恰好仍在上升，也要重新采样")
+
+      clock.advance(by: 60)
+      backend.setProgress("target-hash", 75)
+      let newEstimate = await service.refresh(request)
+      XCTAssertEqual(newEstimate, .downloadingResource(progress: 75, remainingSeconds: 150))
+
+      clock.advance(by: 10)
+      backend.setDownloadMetrics("target-hash", selectedSize: 2_000, speed: "0.0B")
+      let stalled = await service.refresh(request)
+      XCTAssertEqual(stalled, .downloadingResource(progress: 75))
+    }
+  }
+
+  func testTransmissionSmoothsSelectedDownloadTimeAndDropsItWhenUnavailable() async throws {
+    let clock = ClockBox()
+    backend.setDownloaderType("transmission")
+    try await withService(now: { clock.now }) { api, service, _, request in
+      _ = try await api.fetchEpisodeTrialDownloadClients()
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
+      backend.setDownloadMetrics("target-hash")
+      backend.setLeftTime("target-hash", "5分0秒")
+      let first = await service.refresh(request)
+      XCTAssertEqual(first, .downloadingResource(progress: 42, remainingSeconds: 300))
+
+      clock.advance(by: 10)
+      backend.setLeftTime("target-hash", "30秒")
+      _ = await service.refresh(request)
+      clock.advance(by: 10)
+      backend.setLeftTime("target-hash", "7分0秒")
+      let smoothed = await service.refresh(request)
+      XCTAssertEqual(smoothed, .downloadingResource(progress: 42, remainingSeconds: 300))
+
+      clock.advance(by: 10)
+      backend.setLeftTime("target-hash", "0秒")
+      let unavailable = await service.refresh(request)
+      XCTAssertEqual(unavailable, .downloadingResource(progress: 42))
+    }
+  }
+
+  func testRTorrentShowsProgressAndSpeedWithoutExtrapolatingThePercentOrUsingLeftTime() async throws {
+    let clock = ClockBox()
+    backend.setDownloaderType("rtorrent")
+    try await withService(now: { clock.now }) { api, service, _, request in
+      _ = try await api.fetchEpisodeTrialDownloadClients()
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
+      backend.setDownloadMetrics("target-hash", selectedSize: nil, speed: "1.5M")
+      backend.setLeftTime("target-hash", "5分0秒")
+      _ = await service.refresh(request)
+
+      clock.advance(by: 60)
+      backend.setProgress("target-hash", 52)
+      let downloading = await service.refresh(request)
+      let snapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+      XCTAssertEqual(downloading, .downloadingResource(progress: 52, speed: "1.5M/s"))
+      XCTAssertEqual(EpisodeEntry.trialIndicator(snapshot)?.label, "资源包下载中 · 1.5M/s")
+    }
+  }
+
   func testSeasonPackTrialResumesAfterRestartWithoutSearchingAgain() async throws {
     let library = LibraryBox()
     try await withService { api, service, defaults, request in
       _ = await service.start(request)
       backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
       let first = await service.refresh(request)
-      XCTAssertEqual(first, .downloading(progress: nil))
+      XCTAssertEqual(first, .downloadingResource(progress: 42))
       XCTAssertTrue(service.credentials.isEmpty)
       service.tearDown()
       backend.clearDownloadHistory()
@@ -1113,8 +1290,8 @@ final class EpisodeTrialServiceTests: XCTestCase {
       XCTAssertTrue(snapshot.isFollowingDownload)
       let refreshed = await resumed.refresh(request)
       let startedAgain = await resumed.start(request)
-      XCTAssertEqual(refreshed, .downloading(progress: nil))
-      XCTAssertEqual(startedAgain, .downloading(progress: nil))
+      XCTAssertEqual(refreshed, .downloadingResource(progress: 42))
+      XCTAssertEqual(startedAgain, .downloadingResource(progress: 42))
       XCTAssertEqual(backend.created.count, 1)
       XCTAssertEqual(backend.searched.count, 1)
 
@@ -1133,7 +1310,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
       backend.addOtherDownload(hash: "target-hash", seasonEpisode: "S02 E01-E10")
       let downloading = await service.refresh(request)
-      XCTAssertEqual(downloading, .downloading(progress: nil))
+      XCTAssertEqual(downloading, .downloadingResource(progress: 42))
 
       backend.finishDownload("target-hash")
       let waiting = await service.refresh(request)
@@ -1149,7 +1326,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       backend.organize("target-hash", succeeded: false, keepDownloading: true)
 
       let downloading = await service.refresh(request)
-      XCTAssertEqual(downloading, .downloading(progress: nil))
+      XCTAssertEqual(downloading, .downloadingResource(progress: 42))
       XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).isFollowingDownload)
     }
   }
@@ -1275,7 +1452,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
 
       backend.setProgress("target-hash", 42)
       let downloading = await service.refresh(request)
-      XCTAssertEqual(downloading, .downloading(progress: nil))
+      XCTAssertEqual(downloading, .downloadingResource(progress: 42))
     }
   }
 
@@ -1285,7 +1462,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       backend.finishSearch(submitted: true, episodeNumber: 3, seasonEpisode: "S01 E15")
 
       let downloading = await service.refresh(request)
-      XCTAssertEqual(downloading, .downloading(progress: nil))
+      XCTAssertEqual(downloading, .downloadingResource(progress: 42))
       XCTAssertEqual(backend.searched.last?["start_episode"] as? Int, 3)
     }
   }
@@ -1299,7 +1476,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
         backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
 
         let downloading = await service.refresh(request)
-        XCTAssertEqual(downloading, .downloading(progress: nil))
+        XCTAssertEqual(downloading, .downloadingResource(progress: 42))
 
         backend.moveToQueue("target-hash", keepDownloading: true)
         let organizing = await service.refresh(request)
@@ -1329,7 +1506,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       _ = await service.start(request)
       backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
       let downloading = await service.refresh(request)
-      XCTAssertEqual(downloading, .downloading(progress: nil))
+      XCTAssertEqual(downloading, .downloadingResource(progress: 42))
 
       backend.finishDownload("target-hash")
       let finished = await service.refresh(request)
@@ -1339,13 +1516,13 @@ final class EpisodeTrialServiceTests: XCTestCase {
       // 正式订阅在整理之前给同一下载任务追加选集。
       backend.setProgress("target-hash", 30)
       let waiting = await service.refresh(request)
-      XCTAssertEqual(waiting, .downloading(progress: nil))
+      XCTAssertEqual(waiting, .downloadingResource(progress: 30))
 
       clock.advance(by: EpisodeTrialService.missingDownloadLimit + 1)
       let stillWaiting = await service.refresh(request)
-      XCTAssertEqual(stillWaiting, .downloading(progress: nil))
+      XCTAssertEqual(stillWaiting, .downloadingResource(progress: 30))
       let checkedAgain = await service.start(request)
-      XCTAssertEqual(checkedAgain, .downloading(progress: nil))
+      XCTAssertEqual(checkedAgain, .downloadingResource(progress: 30))
       XCTAssertEqual(backend.searched.count, 1)
       XCTAssertEqual(backend.scheduledJobs, ["transfer"])
 
@@ -2088,9 +2265,12 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }) { _, service, _, request in
       _ = await service.start(request)
       backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
+      backend.setProgress("target-hash", nil)
       let downloading = await service.refresh(request)
       let stillDownloading = await service.refresh(request)
       XCTAssertEqual(downloading, .downloading(progress: nil))
+      let snapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+      XCTAssertNil(EpisodeEntry.trialIndicator(snapshot)?.fraction)
       XCTAssertEqual(stillDownloading, downloading)
       XCTAssertEqual(reads.values, [true, false, false])
 
@@ -2329,6 +2509,8 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   private var historyOnSecondPage = false
   private var downloading: [String: Double?] = [:]
   private var downloadSeasonEpisodes: [String: String] = [:]
+  private var downloadMetrics: [String: [String: Any]] = [:]
+  private var downloaderType = "qbittorrent"
   private var otherDownloads: [String: String] = [:]
   /// 下载器按当前速度估的剩余时间（MoviePilot 的 `left_time`）。
   private var leftTimes: [String: String] = [:]
@@ -2432,6 +2614,8 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       historyOnSecondPage = false
       downloading = [:]
       downloadSeasonEpisodes = [:]
+      downloadMetrics = [:]
+      downloaderType = "qbittorrent"
       otherDownloads = [:]
       leftTimes = [:]
       offlineClient = false
@@ -2590,7 +2774,19 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   func failDownloader(_ fails: Bool) { lock.withLock { downloaderFails = fails } }
   func finishDownload(_ hash: String) { lock.withLock { _ = downloading.removeValue(forKey: hash) } }
   func setLeftTime(_ hash: String, _ text: String) { lock.withLock { leftTimes[hash] = text } }
-  func setProgress(_ hash: String, _ progress: Double) { lock.withLock { downloading[hash] = progress } }
+  func setDownloaderType(_ type: String) { lock.withLock { downloaderType = type } }
+  func setDownloadMetrics(
+    _ hash: String, selectedSize: Double? = 1_000, speed: String = "1.0M", state: String = "downloading"
+  ) {
+    lock.withLock {
+      var metrics: [String: Any] = ["dlspeed": speed, "state": state]
+      metrics["selected_size"] = selectedSize
+      downloadMetrics[hash] = metrics
+    }
+  }
+  func setProgress(_ hash: String, _ progress: Double?) {
+    lock.withLock { _ = downloading.updateValue(progress, forKey: hash) }
+  }
 
   func moveToQueue(
     _ hash: String, episode: Int = 5, season: Int? = 2, seasonEpisode: String? = nil, state: String? = nil,
@@ -2757,7 +2953,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       }
       return query["page"] == "1" ? filler : query["page"] == "2" ? history : []
     case ("GET", "download/clients"):
-      var clients = [["name": offlineClient ? "offline-client" : "fixture-client", "type": "qbittorrent"]]
+      var clients = [["name": offlineClient ? "offline-client" : "fixture-client", "type": downloaderType]]
       if !otherDownloads.isEmpty { clients.append(["name": "other-client", "type": "qbittorrent"]) }
       return clients
     case ("GET", "download"):
@@ -2767,7 +2963,9 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       }
       guard query["name"] == "fixture-client" else { return [] as [Any] }
       return downloading.map { hash, progress -> [String: Any] in
-        var task: [String: Any] = ["hash": hash, "season_episode": downloadSeasonEpisodes[hash] ?? ""]
+        var task = downloadMetrics[hash] ?? [:]
+        task["hash"] = hash
+        task["season_episode"] = downloadSeasonEpisodes[hash] ?? ""
         if let progress { task["progress"] = progress }
         if let left = leftTimes[hash] { task["left_time"] = left }
         return task

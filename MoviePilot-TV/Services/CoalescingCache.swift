@@ -163,7 +163,8 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     latestFlights.removeAll()
   }
 
-  private func cachedValue(for key: Key) -> Value? {
+  /// 只取已可用的缓存结果，不等待在途加载。
+  func cachedValue(for key: Key) -> Value? {
     guard var entry = entries[key] else { return nil }
     let currentDate = now()
     guard currentDate <= entry.expiresAt else {
