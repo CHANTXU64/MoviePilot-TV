@@ -21,6 +21,21 @@ struct LoadingIcon: View {
   }
 }
 
+/// 指定直径的系统转圈：占位正好是 `diameter` 见方，画面按实际尺寸整体缩放到框内，不溢出也不撑大所在的行。
+/// 系统转圈的尺寸是固定的，`frame` 改不了它，单写 `scaleEffect` 又只缩画面不缩占位，所以两者一起用。
+struct SizedProgressView: View {
+  let diameter: CGFloat
+
+  var body: some View {
+    let diameter = diameter
+    ProgressView()
+      .visualEffect { content, geometry in
+        content.scaleEffect(diameter / max(geometry.size.width, 1))
+      }
+      .frame(width: diameter, height: diameter)
+  }
+}
+
 /// 货架行尾的「加载更多」指示：转圈占一张海报的高度，下面预留卡片文字槽，
 /// 内容到达时行高不跳。详情页与搜索页的多处行尾共用这一种写法。
 struct RowLoadingTail: View {

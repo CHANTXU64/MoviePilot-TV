@@ -764,6 +764,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertTrue(lookups.recognitionCalls.isEmpty, "换会话后不能再走后端识别")
     XCTAssertTrue(DoubanResolutionStubURLProtocol.interestCalls.isEmpty)
     XCTAssertFalse(viewModel.hasDoubanComments)
+    XCTAssertEqual(viewModel.doubanJumpButtonState, .unavailable, "解析被作废后按钮不能一直转圈")
   }
 
   /// 推荐分页遇到设置关闭按取消处理，不能把「功能关掉」当成豆瓣没有更多内容。
@@ -823,7 +824,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   // MARK: - Hero 豆瓣按钮状态
   // MARK: - Hero 豆瓣按钮状态
 
-  /// 版本/类型/开关不支持时隐藏；解析中灰着，解析好才可点；解析失败变不可用；换季重解析保持可点。
+  /// 版本/类型/开关不支持时隐藏；解析开始前和解析中都转圈，解析好才可点；换季重解析保持可点。
   func testDoubanJumpButtonStateFollowsAvailability() async throws {
     let movie = MediaInfo(
       tmdb_id: 278,
@@ -853,10 +854,10 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     lookups.imdbResult = .success("1292052")
     lookups.delay = .milliseconds(200)
     let viewModel = makeViewModel(detail: movie, lookups: lookups)
-    XCTAssertEqual(viewModel.doubanJumpButtonState, .unavailable, "还没开始解析时不转圈")
+    XCTAssertEqual(viewModel.doubanJumpButtonState, .pending, "完整详情没到、解析还没开始时就转圈")
 
     viewModel.applyFullDetail(movie)
-    XCTAssertEqual(viewModel.doubanJumpButtonState, .pending, "解析中才转圈")
+    XCTAssertEqual(viewModel.doubanJumpButtonState, .pending, "解析中转圈")
     try await waitUntil("解析完成") { viewModel.doubanJumpButtonState == .ready }
 
     // 换季重解析期间继续指向上一个条目，保持可点。
@@ -879,6 +880,33 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     tvLookups.recognitionResult = .success("26853828")
     tvViewModel.doubanSeasonDidChange(2)
     XCTAssertEqual(tvViewModel.doubanJumpButtonState, .ready, "换季重解析期间仍指向第 1 季")
+  }
+
+  /// 电视剧等剧集行报季：等的时候转圈；剧集行报不出季号（没有季、选着剧集组）时不再转，报上季号后照常解析。
+  func testDoubanJumpButtonWaitsForEpisodeRowSeason() async throws {
+    let lookups = FakeDoubanLookups()
+    lookups.imdbResult = .success("26359270")
+    let tv = MediaInfo(
+      tmdb_id: 66732,
+      imdb_id: "tt4574334",
+      source: "themoviedb",
+      title: "怪奇物语",
+      type: "电视剧",
+      year: "2016"
+    )
+    let viewModel = makeViewModel(detail: tv, lookups: lookups)
+    viewModel.applyFullDetail(tv)
+    XCTAssertEqual(viewModel.doubanJumpButtonState, .pending, "等剧集行报季时转圈")
+    XCTAssertTrue(lookups.imdbCalls.isEmpty, "没有季号时不解析")
+
+    viewModel.episodeRowCannotReportSeasonDidChange(true)
+    XCTAssertEqual(viewModel.doubanJumpButtonState, .unavailable, "剧集行报不出季号时不一直转")
+
+    viewModel.episodeRowCannotReportSeasonDidChange(false)
+    XCTAssertEqual(viewModel.doubanJumpButtonState, .pending, "季目录重新读取时恢复等待")
+
+    viewModel.doubanSeasonDidChange(1)
+    try await waitUntil("报季后解析完成") { viewModel.doubanJumpButtonState == .ready }
   }
 
   /// 首次解析失败：按钮从转圈变成不可用（灰掉），不会一直转。

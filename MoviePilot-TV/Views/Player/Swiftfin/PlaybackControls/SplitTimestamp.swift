@@ -79,13 +79,9 @@ extension VideoPlayer.PlaybackControls {
                     "\(scan.direction == .forward ? "快进" : "快退") \(scan.rate.formatted(.playbackRate))"
                 )
             } else if mediaSession.activity == .loading || mediaSession.playbackState.isBuffering {
-                ProgressView()
+                SizedProgressView(diameter: statusIndicatorSize)
                     .progressViewStyle(.circular)
                     .tint(.primary)
-                    .visualEffect { content, geometry in
-                        content.scaleEffect(statusIndicatorSize / max(geometry.size.width, 1))
-                    }
-                    .frame(width: statusIndicatorSize, height: statusIndicatorSize)
                     .accessibilityLabel(mediaSession.activity == .loading ? "加载中" : "缓冲中")
             } else if mediaSession.playbackRequestStatus == .paused {
                 Image(systemName: AppSymbol.playbackPaused)

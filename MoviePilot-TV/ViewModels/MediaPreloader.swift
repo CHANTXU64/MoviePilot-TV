@@ -210,6 +210,15 @@ class MediaPreloadTask: ObservableObject {
   /// 名称识别已确认没有匹配时用的片名、年份和类型。
   @Published private var unrecognizedQuery: RecognitionQuery?
   @Published var isSubscribed: Bool?
+  /// 直接订阅状态已经查过至少一次（成功、失败、被取消都算）。
+  @Published private(set) var hasFinishedDirectSubscriptionCheck = false
+
+  /// 直接订阅的状态还在等第一次查询结果：还没有查询结束过、详情也没加载失败。
+  /// 详情页订阅按钮据此继续转圈，不先显示「订阅」再变成「已订阅」；
+  /// 第一次查询失败或被取消（例如同账号重登作废）时结束等待，按未订阅显示，等页面下次激活或刷新再查。
+  var isDirectSubscriptionStatusPending: Bool {
+    isSubscribed == nil && !hasFinishedDirectSubscriptionCheck && !isDetailFailed
+  }
   @Published var seasonViewModel: SubscribeSeasonViewModel? {
     didSet { observeSeasonViewModel() }
   }
@@ -671,11 +680,14 @@ class MediaPreloadTask: ObservableObject {
       }
       try apiService.validateSessionSnapshot(snapshot)
       isSubscribed = subscribed
+      hasFinishedDirectSubscriptionCheck = true
       return true
     } catch is CancellationError {
+      hasFinishedDirectSubscriptionCheck = true
       return false
     } catch {
       Logger.error("[MediaPreloadTask] 检查订阅状态失败: \(error)")
+      hasFinishedDirectSubscriptionCheck = true
       return false
     }
   }

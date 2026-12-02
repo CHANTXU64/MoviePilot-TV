@@ -151,6 +151,10 @@ class MediaDetailViewModel: ObservableObject {
   private var lastResolvedDoubanSource: DoubanDiscussionResolution?
   /// 普通 TMDB 页「豆瓣」按钮固定指向第一次识别成功的条目；不随季切换，也不复用推荐固定条目。
   private var fixedDoubanJumpSource: DoubanDiscussionResolution?
+  /// 这条媒体已经开始过豆瓣解析；详情换条目时清掉。
+  @Published private var hasStartedDoubanResolution = false
+  /// 剧集行报不出默认顺序的季号（选着剧集组，或季目录读完为空、读失败）：还在等季号的电视剧暂时不会开始豆瓣解析。
+  @Published private var episodeRowCannotReportSeason = false
   /// 豆瓣推荐是否已经发起过（重置时清掉，重新解析后再发）。
   @Published private(set) var hasDoubanRecommendationsSource = false
   private var hasRequestedDoubanRecommendations = false
@@ -598,14 +602,9 @@ class MediaDetailViewModel: ObservableObject {
     // 电视剧还不知道看的是哪一季时先不解析：豆瓣按季分条目，没有季号的外部查询分不出第一季和第二季。
     // 剧集行挂载后会把实际季报上来（`doubanSeasonDidChange`），由它触发解析；
     // 详情自带豆瓣条目且不是从豆瓣卡片进来时，条目本来就是固定的。
-    let detailDoubanID = doubanDetailSourceID
-    if DoubanDiscussionAvailability.normalizedMediaType(detail.type) == "电视剧",
-      pageSeason() == nil,
-      detailDoubanID == nil
-    {
-      return
-    }
+    if isWaitingForEpisodeSeason { return }
     if doubanSourceBox.value != nil {
+      let detailDoubanID = doubanDetailSourceID
       // 换季时开关关着、之后才打开：上次有结论的季和当前季不一致就补一次。
       // 和「最近一次有结论的季」比，不是和条目自带的季比：新季查不到时会保留上一季的条目，
       // 按条目的季比会每次都重新识别一遍；被取消的在途请求不算结论，重新打开开关后仍会重试。
@@ -622,6 +621,13 @@ class MediaDetailViewModel: ObservableObject {
       return
     }
     startDoubanDiscussionResolution()
+  }
+
+  /// 电视剧还不知道看的是哪一季、也没有详情自带的条目：等剧集行把季报上来才能解析。
+  private var isWaitingForEpisodeSeason: Bool {
+    DoubanDiscussionAvailability.normalizedMediaType(detail.type) == "电视剧"
+      && pageSeason() == nil
+      && doubanDetailSourceID == nil
   }
 
   /// 详情自带的豆瓣 ID；从豆瓣卡片进来的页面以来源条目为准，这里按「没有」处理。
@@ -757,9 +763,10 @@ class MediaDetailViewModel: ObservableObject {
   nonisolated enum DoubanJumpButtonState: Equatable {
     /// 不显示：不是 TMDB 详情页、后端版本不支持、媒体类型不支持，或两个豆瓣开关都关了。
     case hidden
-    /// 还没有可跳转的条目（解析中，或电视剧还在等剧集行报季号）：灰着、转圈、不能聚焦。
+    /// 还没有可跳转的条目，但第一次解析还没开始（完整详情没到、等会话或剧集行报季号），或正在解析：灰着、转圈、不能聚焦。
     case pending
-    /// 解析过但没有结果：灰着、不能聚焦，不再转圈。
+    /// 解析过但没有结果（含被取消、例如同账号重登作废），或解析不会开始（详情加载失败、剧集行报不出季号）：
+    /// 灰着、不能聚焦，不再转圈。被取消的解析等页面下次激活时重试，那时重新转圈。
     case unavailable
     /// 有可跳转的条目：可点。换季重新解析期间继续指向上一个条目，保持可点。
     case ready
@@ -781,8 +788,31 @@ class MediaDetailViewModel: ObservableObject {
     else { return .hidden }
     // 普通 TMDB 页：固定指向第一次识别成功的条目，之后切季不换。
     if fixedDoubanJumpSource != nil { return .ready }
-    // 只有真的在解析才转圈；没在解析又没有条目（还没开始、确认没有、失败）一律灰着。
-    return isResolvingDoubanSource ? .pending : .unavailable
+    if isResolvingDoubanSource { return .pending }
+    // 进页面就转圈，不先灰着再转：第一次解析开始前，只要之后会开始，就按加载中显示。
+    return willStartDoubanResolution ? .pending : .unavailable
+  }
+
+  /// 第一次解析还没开始，且之后会开始：用于豆瓣按钮在解析开始前就显示加载中。
+  /// 已经开始过（不论结果，包括被取消）或解析不会开始（详情加载失败、这一季不能解析、剧集行报不出季号）时返回 false，
+  /// 按钮不会一直转。
+  private var willStartDoubanResolution: Bool {
+    guard !hasStartedDoubanResolution else { return false }
+    if preloadTask?.isDetailFailed == true { return false }
+    // 完整详情应用后才开始解析，在此之前按会开始处理。
+    guard hasAppliedFullDetail else { return true }
+    guard canStartDoubanResolution(season: pageSeason()) else { return false }
+    if isWaitingForEpisodeSeason {
+      // 剧集行只在有 TMDB 编号时挂载；没有剧集行、或剧集行报不出季号，就等不到季号。
+      return MediaDetailEpisodeSeasons.tmdbID(for: detail) != nil && !episodeRowCannotReportSeason
+    }
+    return true
+  }
+
+  /// 剧集行能不能报出默认顺序的季号：报不出时豆瓣按钮不再等季号；切回默认顺序或季目录读到后恢复。
+  func episodeRowCannotReportSeasonDidChange(_ cannotReport: Bool) {
+    guard episodeRowCannotReportSeason != cannotReport else { return }
+    episodeRowCannotReportSeason = cannotReport
   }
 
   /// 头部「豆瓣」跳转按钮的目标。
@@ -1001,6 +1031,7 @@ class MediaDetailViewModel: ObservableObject {
     doubanResolutionGeneration &+= 1
     let generation = doubanResolutionGeneration
     isResolvingDoubanSource = true
+    hasStartedDoubanResolution = true
     let detail = detail
     // 第 2 季起用那一季的首播年做识别；取不到就不带年份。第一季和电影用整剧首播年。
     let seasonYear = season.flatMap { $0 >= 2 ? seasonAirYear($0) : nil }
@@ -1259,6 +1290,7 @@ class MediaDetailViewModel: ObservableObject {
     doubanSourceBox.value = nil
     lastResolvedDoubanSource = nil
     fixedDoubanJumpSource = nil
+    hasStartedDoubanResolution = false
     hasDoubanDiscussionSource = false
     doubanResolutionFailed = false
     requestedDoubanKinds.removeAll()

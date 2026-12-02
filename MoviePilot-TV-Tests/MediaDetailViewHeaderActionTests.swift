@@ -1170,6 +1170,84 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
     XCTAssertEqual(lookupCount, 1)
   }
 
+  /// 订阅状态查回来之前按钮按加载中显示；查到后结束等待。
+  @MainActor
+  func testDirectSubscriptionStatusPendingUntilFirstCheckSucceeds() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DetailHeaderSubscriptionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    let tmdbId = 776_658
+    await DetailHeaderSubscriptionURLProtocol.stub.reset()
+    await DetailHeaderSubscriptionURLProtocol.stub.setResolvedSubscription(tmdbId: tmdbId, id: 7005)
+    service.baseURLForTesting = "http://detail-header-subscription-tests.local"
+    configureDetailHeaderSubscriptionAccess(service)
+
+    let detail = MediaInfo(tmdb_id: tmdbId, title: "订阅状态晚到", type: "电影")
+    let preloadTask = MediaPreloadTask(partialMedia: detail, apiService: service)
+    XCTAssertTrue(preloadTask.isDirectSubscriptionStatusPending, "还没查过时按加载中")
+
+    let didRefresh = await preloadTask.refreshDirectSubscription(for: detail)
+    XCTAssertTrue(didRefresh)
+    XCTAssertEqual(preloadTask.isSubscribed, true)
+    XCTAssertFalse(preloadTask.isDirectSubscriptionStatusPending)
+  }
+
+  /// 第一次查询失败时结束等待，按钮不会一直转圈。
+  @MainActor
+  func testDirectSubscriptionStatusStopsPendingWhenFirstCheckFails() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DetailHeaderSubscriptionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    let tmdbId = 776_659
+    await DetailHeaderSubscriptionURLProtocol.stub.reset()
+    await DetailHeaderSubscriptionURLProtocol.stub.failLookup(tmdbId: tmdbId)
+    service.baseURLForTesting = "http://detail-header-subscription-tests.local"
+    configureDetailHeaderSubscriptionAccess(service)
+
+    let detail = MediaInfo(tmdb_id: tmdbId, title: "订阅状态查询失败", type: "电影")
+    let preloadTask = MediaPreloadTask(partialMedia: detail, apiService: service)
+
+    let didRefresh = await preloadTask.refreshDirectSubscription(for: detail)
+    XCTAssertFalse(didRefresh)
+    XCTAssertNil(preloadTask.isSubscribed)
+    XCTAssertFalse(preloadTask.isDirectSubscriptionStatusPending, "查询失败后不再转圈")
+  }
+
+  /// 第一次查询被取消（例如同账号重登作废了在途请求）时也结束等待，按钮不会一直转圈。
+  @MainActor
+  func testDirectSubscriptionStatusStopsPendingWhenFirstCheckIsCancelled() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DetailHeaderSubscriptionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    let tmdbId = 776_660
+    await DetailHeaderSubscriptionURLProtocol.stub.reset()
+    await DetailHeaderSubscriptionURLProtocol.stub.setResolvedSubscription(tmdbId: tmdbId, id: 7006)
+    service.baseURLForTesting = "http://detail-header-subscription-tests.local"
+    configureDetailHeaderSubscriptionAccess(service)
+
+    let detail = MediaInfo(tmdb_id: tmdbId, title: "订阅状态查询被取消", type: "电影")
+    let preloadTask = MediaPreloadTask(partialMedia: detail, apiService: service)
+
+    let check = Task { await preloadTask.refreshDirectSubscription(for: detail) }
+    check.cancel()
+    let didRefresh = await check.value
+    XCTAssertFalse(didRefresh)
+    XCTAssertNil(preloadTask.isSubscribed, "被取消的查询不写订阅状态")
+    XCTAssertFalse(preloadTask.isDirectSubscriptionStatusPending, "查询被取消后不再转圈")
+  }
+
   @MainActor
   func testSubscriptionUpdateRefreshesPinnedPreloadTaskWithoutRefreshingPosterWallCache()
     async throws

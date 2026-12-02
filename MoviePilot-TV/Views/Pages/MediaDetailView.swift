@@ -307,6 +307,8 @@ struct MediaDetailView: View {
   private static let doubanStatusFocusID = "douban-discussion-status"
   private static let doubanRowStartID = "douban-discussion-row-start"
   private static let creditsRowStartID = "credits-row-start"
+  /// 豆瓣行「正在识别新一季」那颗转圈的直径，不高于同一行的 `.callout` 文字。
+  private static let doubanResolveIndicatorSize: CGFloat = 24
 
   /// 「演员 / 职员」行实际展示的分类；两类都没有时为 nil，整行不渲染。
   private var creditKind: MediaDetailCreditKind? {
@@ -645,6 +647,9 @@ struct MediaDetailView: View {
                       onExpand: { navigationCoordinator.push($0) },
                       onSeasonChange: {
                         viewModel.doubanSeasonDidChange($0, allowsRequests: allowsRequests)
+                      },
+                      onCannotReportSeasonChange: {
+                        viewModel.episodeRowCannotReportSeasonDidChange($0)
                       }
                     )
                     .id(episodeTMDBID)
@@ -1309,9 +1314,11 @@ struct MediaDetailView: View {
                   || (!preloadTask.isSeasonDataLoaded && !hasSeasonLoadError
                     && !preloadTask.isDetailFailed))
               // 文案保持「订阅」「分季订阅」不变，只把前导图标换成加载指示，按钮宽度不随加载变化。
+              // 能直接订阅的条目页面就绪后订阅状态可能还没查回来，继续转圈，不先显示「订阅」再变「已订阅」。
               // 详情加载失败后 isEntryLoading 仍为 true（没拿到完整详情），此时不转圈，避免和失败提示同时出现。
               let showsLoadingIcon =
-                (isDirect ? isEntryLoading : seasonWaiting) && !preloadTask.isDetailFailed
+                (isDirect ? isEntryLoading || preloadTask.isDirectSubscriptionStatusPending : seasonWaiting)
+                && !preloadTask.isDetailFailed
               // Primary subscribe button — 使用预加载的订阅状态
               Button(action: {
                 guard allowsRequests, !isEntryLoading else { return }
@@ -1929,11 +1936,8 @@ struct MediaDetailView: View {
               title: { viewModel.doubanChipTitle(for: $0) }
             )
             // 换季识别新条目期间，评论行还挂着上一季的内容，用转圈图标提示正在识别新一季。
-            // 固定尺寸：scaleEffect 只缩画面不缩占位，不套框会把这一行撑高。
             if viewModel.isResolvingDoubanSource {
-              ProgressView()
-                .scaleEffect(0.7)
-                .frame(width: 24, height: 24)
+              SizedProgressView(diameter: Self.doubanResolveIndicatorSize)
                 .accessibilityLabel("正在加载这一季的豆瓣评论")
             }
           }

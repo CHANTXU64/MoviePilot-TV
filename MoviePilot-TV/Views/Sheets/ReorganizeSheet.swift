@@ -596,7 +596,9 @@ private struct ReorganizePreviewSheet: View {
     color: Color
   ) -> some View {
     HStack(spacing: 16) {
+      // 图标与小标签同字号。
       Image(systemName: icon)
+        .font(.caption)
         .foregroundStyle(color)
       VStack(alignment: .leading, spacing: 1) {
         Text(title)
