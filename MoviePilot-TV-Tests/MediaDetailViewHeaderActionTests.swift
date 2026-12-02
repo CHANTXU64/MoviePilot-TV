@@ -21,6 +21,77 @@ private func restoreDetailSearchDefaultsArray(_ value: [Any]?, forKey key: Strin
 }
 
 final class MediaDetailViewHeaderActionTests: XCTestCase {
+  /// Hero「TMDB」的选择顺序：完整详情有编号用完整详情；否则卡片有编号用卡片；
+  /// 两边都没有则仍用完整详情（按完整详情的片名识别）。
+  @MainActor
+  func testHeroTMDBTargetMediaSelectionOrder() {
+    let detailWithID = MediaInfo(
+      tmdb_id: 456, title: "完整详情", type: "电视剧")
+    let cardWithID = MediaInfo(tmdb_id: 789, title: "卡片", type: "电视剧")
+    XCTAssertEqual(
+      MediaDetailView.heroTMDBTargetMedia(detail: detailWithID, card: cardWithID).tmdb_id, 456)
+
+    let detailWithoutID = MediaInfo(title: "完整详情", type: "电视剧")
+    XCTAssertEqual(
+      MediaDetailView.heroTMDBTargetMedia(detail: detailWithoutID, card: cardWithID).tmdb_id, 789)
+
+    let cardWithoutID = MediaInfo(title: "卡片", type: "电视剧")
+    let selected = MediaDetailView.heroTMDBTargetMedia(
+      detail: detailWithoutID, card: cardWithoutID)
+    XCTAssertEqual(selected.title, "完整详情")
+    XCTAssertNil(selected.tmdb_id)
+  }
+
+  /// 预载名称目标不能压过完整详情里的有效编号。
+  @MainActor
+  func testPreloadedNameTargetDoesNotOverrideFullDetailID() {
+    let fullDetail = MediaInfo(
+      tmdb_id: 456, title: "完整详情", type: "电视剧")
+    let nameTarget = MediaInfo(
+      tmdb_id: 209867, title: "名称识别", type: "电视剧")
+
+    XCTAssertNil(
+      MediaDetailView.heroPreloadedJumpTarget(
+        preloadedTarget: nameTarget, isBackendConfirmed: false, targetMedia: fullDetail))
+  }
+
+  /// 插件映射按设计不带来源信息，但它是后端确认的目标：照样复用，确认的季号保留。
+  @MainActor
+  func testHeroReusesBackendConfirmedPluginTargetWithoutRouteOrigin() {
+    let fullDetail = MediaInfo(
+      tmdb_id: 456, mediaid_prefix: "myplugin", media_id: "x-1", title: "插件剧", type: "电视剧")
+    var preloaded = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "映射目标", type: "电视剧", season: 3)
+    preloaded.tmdbSeasonHint = 3
+
+    let reused = MediaDetailView.heroPreloadedJumpTarget(
+      preloadedTarget: preloaded, isBackendConfirmed: true, targetMedia: fullDetail)
+
+    XCTAssertEqual(reused?.tmdbSeasonHint, 3)
+    XCTAssertNil(reused?.tmdbRouteOrigin)
+  }
+
+  /// 预载已有带来源的映射目标时，Hero 直接复用，不再重新识别。
+  @MainActor
+  func testHeroPreloadedMappingTargetIsReused() {
+    let targetMedia = MediaInfo(
+      douban_id: "123", source: "douban", media_id: "123",
+      title: "卡片", type: "电视剧")
+    var preloaded = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "映射目标", type: "电视剧", season: 3)
+    preloaded.tmdbSeasonHint = 3
+    preloaded.tmdbRouteOrigin = TMDBRouteOrigin(
+      source: "douban", mediaID: "123", sourceType: "tv", tmdbID: 456,
+      tmdbType: "tv", tmdbSeason: 3)
+
+    let reused = MediaDetailView.heroPreloadedJumpTarget(
+      preloadedTarget: preloaded, isBackendConfirmed: true, targetMedia: targetMedia)
+
+    XCTAssertEqual(reused?.id, preloaded.id)
+    XCTAssertEqual(reused?.tmdbRouteOrigin?.source, "douban")
+    XCTAssertEqual(reused?.tmdbSeasonHint, preloaded.tmdbSeasonHint)
+  }
+
   @MainActor
   func testMediaDetailViewModelForwardsSiteFilterChangesToParent() {
     let sharedService = APIService.shared

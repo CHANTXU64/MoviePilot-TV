@@ -620,7 +620,7 @@ class MediaPreloadTask: ObservableObject {
 
     let seasons = MediaDetailEpisodeSeasons.selectable(detail.season_info ?? []).compactMap(\.season_number)
     guard let season = MediaDetailEpisodeSeasons.current(
-      selected: MediaDetailEpisodeSeasons.navigationSeason(for: detail, routeMedia: partialMedia),
+      selected: MediaDetailEpisodeSeasons.initialSeason(for: detail, routeMedia: partialMedia),
       preferred: detail.season, available: seasons
     ) else { return }
 
@@ -781,10 +781,7 @@ class MediaPreloadTask: ObservableObject {
 
     // 完整详情可能只返回整剧。来源与类型一致时保留卡片预读过的明确季号，映射按卡片的季查；
     // 名称识别仍用完整详情的片名和年份，卡片简称可能识别到另一部作品。
-    let keepsCardSeason =
-      detail.season == nil && partialMedia.season != nil
-      && detail.identity == partialMedia.identity && detail.type == partialMedia.type
-    let mappingMedia = keepsCardSeason ? partialMedia : detail
+    let mappingMedia = MediaActionHandler.mappingMedia(for: detail, card: partialMedia)
     let snapshot = apiService.sessionSnapshot()
     do {
       if let target = try await MediaActionHandler.mappedTMDBTarget(

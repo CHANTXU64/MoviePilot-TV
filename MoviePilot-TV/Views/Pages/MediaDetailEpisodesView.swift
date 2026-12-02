@@ -1178,6 +1178,14 @@ enum MediaDetailEpisodeSeasons {
     return season
   }
 
+  /// 打开详情时剧集行先选哪一季。
+  ///
+  /// 只使用映射确认/导航给出的 TMDB 季；没有确认季时不拿来源卡片的季猜 TMDB 季。
+  /// 来源季 ≥ 2 的卡片需要等后端确认（见 `MediaDetailViewModel`）后再按确认季使用。
+  static func initialSeason(for detail: MediaInfo, routeMedia: MediaInfo) -> Int? {
+    navigationSeason(for: detail, routeMedia: routeMedia)
+  }
+
   static func needsLookup(_ seasons: [TmdbSeason], media: MediaInfo) -> Bool {
     if seasons.isEmpty { return true }
     guard let expected = media.reportedSeasonCount else { return false }

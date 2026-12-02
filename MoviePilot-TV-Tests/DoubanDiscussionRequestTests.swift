@@ -120,8 +120,20 @@ final class DoubanDiscussionRequestTests: XCTestCase {
     )
   }
 
-  // MARK: - 头像
+  /// Bangumi / AniList 推荐 ID 只接受纯数字，避免 URL 重建时把编码的分隔符还原成多段。
+  func testSourceRecommendationPathRequiresNumericID() {
+    XCTAssertEqual(
+      APIService.sourceRecommendationPath(source: "bangumi", mediaID: "456"),
+      "bangumi/recommend/456")
+    XCTAssertEqual(
+      APIService.sourceRecommendationPath(source: "anilist", mediaID: "154587"),
+      "anilist/recommend/154587")
+    XCTAssertNil(APIService.sourceRecommendationPath(source: "bangumi", mediaID: "12/34"))
+    XCTAssertNil(APIService.sourceRecommendationPath(source: "anilist", mediaID: "154 587"))
+    XCTAssertNil(APIService.sourceRecommendationPath(source: "douban", mediaID: "123"))
+  }
 
+  // MARK: - 头像
   /// 豆瓣头像必须经后端图片代理，直连豆瓣 CDN 会 418。
   func testCommentAvatarUsesBackendImageProxy() throws {
     service.useImageCache = false

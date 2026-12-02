@@ -86,6 +86,39 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
     XCTAssertNil(MediaDetailEpisodeSeasons.current(selected: nil, preferred: 1, available: []))
   }
 
+  /// 来源卡片的季优先于媒体库最新季；确认过 TMDB 季时仍以确认季为准。
+  func testInitialSeasonOnlyUsesConfirmedNavigationSeason() {
+    let detail = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧")
+    var unconfirmed = detail
+    unconfirmed.tmdbRouteOrigin = TMDBRouteOrigin(
+      source: "douban", mediaID: "123", sourceType: "tv", tmdbID: 456,
+      tmdbType: "tv", tmdbSeason: nil, sourceSeason: 2)
+
+    XCTAssertNil(
+      MediaDetailEpisodeSeasons.initialSeason(for: detail, routeMedia: unconfirmed),
+      "未确认季时不能用来源卡片的第 2 季选季")
+    XCTAssertNil(MediaDetailEpisodeSeasons.initialSeason(for: detail, routeMedia: detail))
+
+    var confirmed = unconfirmed
+    confirmed.tmdbSeasonHint = 3
+    XCTAssertEqual(
+      MediaDetailEpisodeSeasons.initialSeason(for: detail, routeMedia: confirmed), 3,
+      "确认季优先")
+
+    let otherDetail = MediaInfo(
+      tmdb_id: 789, source: "themoviedb", title: "另一部剧", type: "电视剧")
+    XCTAssertNil(
+      MediaDetailEpisodeSeasons.initialSeason(for: otherDetail, routeMedia: confirmed),
+      "详情不是同一部剧时不能用导航季")
+
+    var movie = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "电影", type: "电影")
+    movie.tmdbRouteOrigin = TMDBRouteOrigin(
+      source: "douban", mediaID: "123", sourceType: "movie", tmdbID: 1,
+      tmdbType: "movie", tmdbSeason: nil, sourceSeason: 2)
+    XCTAssertNil(MediaDetailEpisodeSeasons.initialSeason(for: movie, routeMedia: movie))
+  }
+
   func testRowHintFindsEpisodeByTMDBIDThenByNumber() {
     let episodes = MoviePilotEpisode.list(
       [TmdbEpisode(id: 501, episodeNumber: 1), TmdbEpisode(id: 502, episodeNumber: 2), TmdbEpisode(id: nil, episodeNumber: 3)],

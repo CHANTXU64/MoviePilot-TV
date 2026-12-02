@@ -253,13 +253,13 @@ struct MediaDetailView: View {
     case play, subscribe, search, otherInfo
   }
   @FocusState private var focusedButton: ButtonField?
-  /// Hero 里另外两个可聚焦按钮：TMDB、跳转媒体库。
+  /// Hero 里另外几个可聚焦按钮：TMDB、豆瓣、来源条目（Bangumi / AniList）、跳转媒体库。
   ///
   /// 它们不进 `ButtonField`：那个枚举是「首选焦点 / 播放后焦点恢复」的目标集合，TMDB 识别期与
-  /// 播放返回都不该把焦点写到这两个按钮上。但判断「焦点是否还在头部按钮上」时必须算上它们，
-  /// 否则焦点停在这两个按钮上时第二页会被误锁。
+  /// 播放返回都不该把焦点写到这些按钮上。但判断「焦点是否还在头部按钮上」时必须算上它们，
+  /// 否则焦点停在这些按钮上时第二页会被误锁。
   enum AuxiliaryHeaderField {
-    case tmdb, douban, library
+    case tmdb, douban, source, library
   }
   @FocusState private var focusedAuxiliaryHeader: AuxiliaryHeaderField?
   @Environment(\.playbackFocusHandoff) private var playbackFocusHandoff
@@ -333,7 +333,7 @@ struct MediaDetailView: View {
   /// 从 Tab 栏下移时，落点是按几何在正下方找最近的可聚焦项：第二页的行横贯整宽，任何 x 都有东西接；
   /// Hero 的按钮只占左侧一串。不挡住的话，Tab 停在这串按钮之外时下移会越过 Hero 直接落到第二页首行，
   /// 再被 `isContentFocused` 当成「要翻页」把整页翻走。挡住后下移只剩头部按钮可落。
-  /// 头部按钮有两个焦点来源：`focusedButton` 和 `focusedAuxiliaryHeader`（TMDB、豆瓣、跳转媒体库），两个都要算，
+  /// 头部按钮有两个焦点来源：`focusedButton` 和 `focusedAuxiliaryHeader`（TMDB、豆瓣、来源条目、跳转媒体库），两个都要算，
   /// 漏一个就会让焦点停在那两个按钮上时下移进不了第二页。
   /// 不用 `isHeroFocused` 判：它挂在不可聚焦的容器上，焦点离开后是否回落没有源码保证。
   private var locksContentPage: Bool {
@@ -392,6 +392,9 @@ struct MediaDetailView: View {
     }
     if viewModel.hasDoubanRecommendations, !viewModel.doubanRecommendPaginator.items.isEmpty {
       return "doubanRecommendations"
+    }
+    if viewModel.hasSourceRecommendations, !viewModel.sourceRecommendPaginator.items.isEmpty {
+      return "sourceRecommendations"
     }
     if !viewModel.recommendPaginator.items.isEmpty {
       return "recommendations"
@@ -453,13 +456,16 @@ struct MediaDetailView: View {
       playLabel: heroPlayLabel,
       showsLibraryApp: viewModel.libraryAppURL != nil,
       showsDouban: viewModel.doubanJumpButtonState != .hidden,
+      showsSource: viewModel.sourceJumpTarget != nil,
       isSubscribed: isSubscribed
     )
   }
 
   init(
     detail: MediaInfo,
+    routeMedia: MediaInfo? = nil,
     libraryItemHint: MediaServerItemRef? = nil,
+    tmdbRouteOrigin: TMDBRouteOrigin? = nil,
     initialEpisodeSeason: Int? = nil,
     preloadTask: MediaPreloadTask, isContentReady: Binding<Bool>,
     routeID: UUID,
@@ -470,8 +476,9 @@ struct MediaDetailView: View {
     isEntryLoading: Bool = false,
     entryStatusMessage: String? = nil
   ) {
-    let vm = MediaDetailViewModel(detail: detail)
+    let vm = MediaDetailViewModel(detail: detail, routeMedia: routeMedia)
     vm.libraryItemHint = libraryItemHint
+    vm.setTMDBRouteOrigin(tmdbRouteOrigin)
     vm.preloadTask = preloadTask
     _viewModel = StateObject(wrappedValue: vm)
     self.preloadTask = preloadTask
@@ -649,6 +656,8 @@ struct MediaDetailView: View {
                     .focused($focusedContentRow, equals: "doubanDiscussion")
                   doubanRecommendationsSection
                     .focused($focusedContentRow, equals: "doubanRecommendations")
+                  sourceRecommendationsSection
+                    .focused($focusedContentRow, equals: "sourceRecommendations")
                   recommendationsSection
                     .focused($focusedContentRow, equals: "recommendations")
                   similarSection
@@ -772,11 +781,13 @@ struct MediaDetailView: View {
       await viewModel.refreshSuccessEmptySections()
       // 进详情页就拉短评/影评第一页（不预载）；版本等条件晚到时由这里补发。
       viewModel.loadDoubanDiscussionIfNeeded()
+      viewModel.loadSourceRecommendationsIfNeeded()
     }
     .task(id: allowsRequests) {
       guard allowsRequests else { return }
       // 会话准备好之前剧集行就报了季号：这里补一次解析。
       viewModel.loadDoubanDiscussionIfNeeded()
+      viewModel.loadSourceRecommendationsIfNeeded()
       await Self.runActiveSubscriptionRefreshLoop {
         guard Self.shouldRefreshActiveSubscriptionStatus(
           preloadTask: preloadTask,
@@ -1096,6 +1107,25 @@ struct MediaDetailView: View {
     return "分季订阅"
   }
 
+  /// 预载目标能直接复用时返回它：后端映射的目标，或条目本身没有编号时的名称目标。
+  nonisolated static func heroPreloadedJumpTarget(
+    preloadedTarget: MediaInfo?, isBackendConfirmed: Bool, targetMedia: MediaInfo
+  ) -> MediaInfo? {
+    guard let preloadedTarget,
+      MediaActionHandler.canReusePreloadedTarget(
+        isBackendConfirmed: isBackendConfirmed, confirmedMedia: targetMedia)
+    else { return nil }
+    return preloadedTarget
+  }
+
+  /// Hero「TMDB」按哪份条目出发：完整详情有编号用完整详情；没有时卡片有编号才用卡片；
+  /// 两边都没有则仍用完整详情（按完整详情的片名识别）。
+  nonisolated static func heroTMDBTargetMedia(detail: MediaInfo, card: MediaInfo) -> MediaInfo {
+    if MediaIdentifier.validNumericIdentifier(detail.tmdb_id) != nil { return detail }
+    if MediaIdentifier.validNumericIdentifier(card.tmdb_id) != nil { return card }
+    return detail
+  }
+
   struct HeroPlayLabel: Equatable {
     let title: String
     var progress: Double? = nil
@@ -1107,6 +1137,7 @@ struct MediaDetailView: View {
     let playLabel: HeroPlayLabel?
     let showsLibraryApp: Bool
     let showsDouban: Bool
+    let showsSource: Bool
     let isSubscribed: Bool
   }
 
@@ -1363,13 +1394,16 @@ struct MediaDetailView: View {
               .accessibilityValue(isEntryStillLoading || label == nil ? "加载中" : "")
             }
 
-            // TMDB Jump Button — 复用 MediaActionHandler 逻辑，传入预加载的 tmdbId / 映射目标
+            // TMDB Jump Button：完整详情有编号用完整详情，没有时卡片有编号才用卡片，
+            // 两边都没有则按完整详情的片名识别；选季通过 mappingMedia 借卡片的季。
             if canJumpToTMDB {
+              let targetMedia = Self.heroTMDBTargetMedia(
+                detail: viewModel.detail, card: preloadTask.partialMedia)
               let preloadedTarget = preloadTask.tmdbTarget
               let targetTmdbId =
                 MediaIdentifier.validNumericIdentifier(preloadedTarget?.tmdb_id)
                 ?? MediaIdentifier.validNumericIdentifier(preloadTask.tmdbId)
-                ?? MediaIdentifier.validNumericIdentifier(viewModel.detail.tmdb_id)
+                ?? MediaIdentifier.validNumericIdentifier(targetMedia.tmdb_id)
               let isButtonLoading =
                 targetTmdbId == nil
                 && (!preloadTask.isTmdbRecognitionFinished || preloadTask.isOpenedDetailTMDBPending)
@@ -1383,9 +1417,15 @@ struct MediaDetailView: View {
                   // 识别还没结束时等它的结果，不另起一次；按钮一直在转圈。
                   if waitsForIdentification { await preloadTask.waitForTMDBIdentification() }
                   guard !Task.isCancelled else { return }
+                  let targetMedia = Self.heroTMDBTargetMedia(
+                    detail: viewModel.detail, card: preloadTask.partialMedia)
                   let target: MediaInfo?
-                  if let preloadedTarget = preloadTask.tmdbTarget {
-                    target = preloadedTarget
+                  if let reused = Self.heroPreloadedJumpTarget(
+                    preloadedTarget: preloadTask.tmdbTarget,
+                    isBackendConfirmed: preloadTask.backendConfirmedTMDBTarget != nil,
+                    targetMedia: targetMedia)
+                  {
+                    target = reused
                   } else if waitsForIdentification,
                     preloadTask.isTMDBUnrecognized(for: viewModel.detail)
                   {
@@ -1393,12 +1433,16 @@ struct MediaDetailView: View {
                     mediaActionHandler.showTMDBNotFoundAlert = true
                     target = nil
                   } else {
-                    // 刚等完的识别已查过映射，这里只按名称识别，不再等一次按需查找。
+                    // 编号直接在条目上时按条目身份处理并带来源；否则优先用预载编号，
+                    // 两边都没有时按完整详情的片名和年份识别。
                     target = await mediaActionHandler.getTMDBJumpTarget(
-                      for: viewModel.detail,
-                      targetTmdbId: MediaIdentifier.validNumericIdentifier(preloadTask.tmdbId)
-                        ?? MediaIdentifier.validNumericIdentifier(viewModel.detail.tmdb_id),
-                      useSharedMapping: !waitsForIdentification
+                      for: targetMedia,
+                      targetTmdbId: MediaIdentifier.validNumericIdentifier(preloadTask.tmdbId),
+                      useSharedMapping: !waitsForIdentification,
+                      mappingMedia: MediaActionHandler.mappingMedia(
+                        for: viewModel.detail, card: preloadTask.partialMedia),
+                      routeSourceSeason: MediaActionHandler.routeSourceSeason(
+                        for: viewModel.detail, card: preloadTask.partialMedia)
                     )
                   }
                   if let target {
@@ -1456,6 +1500,30 @@ struct MediaDetailView: View {
                 doubanButtonState == .pending
                   ? "加载中" : (doubanButtonState == .unavailable ? "不可用" : ""))
               .focused($focusedAuxiliaryHeader, equals: .douban)
+            }
+
+            // 来源条目按钮：从 Bangumi / AniList 卡片进来时直接打开来源详情页，不随季切换。
+            if let sourceJumpTarget = viewModel.sourceJumpTarget,
+              let sourceTitle = viewModel.sourceJumpButtonTitle
+            {
+              Button {
+                guard allowsRequests, !isEntryLoading else { return }
+                let navigationSource = navigationCoordinator.sourceToken()
+                navigationCoordinator.push(
+                  sourceJumpTarget,
+                  loadingPosterURL: viewModel.detail.imageURLs.poster,
+                  ifCurrent: navigationSource
+                )
+              } label: {
+                Label(
+                  title: { Text(sourceTitle) },
+                  icon: { Image(systemName: AppSymbol.link) }
+                )
+                .foregroundColor(.primary)
+                .opacity(isEntryLoading ? 0.35 : 1)
+              }
+              .transition(.opacity)
+              .focused($focusedAuxiliaryHeader, equals: .source)
             }
 
             if let libraryAppURL = viewModel.libraryAppURL {
@@ -1980,6 +2048,23 @@ struct MediaDetailView: View {
         title: "豆瓣推荐",
         rowID: "doubanRecommendations",
         paginator: viewModel.doubanRecommendPaginator,
+        showContentPage: showContentPage,
+        firstVisibleRow: firstVisibleRow,
+        imageConfigurationIdentity: apiService.imageConfigurationIdentity,
+        onTap: { navigateToMediaFromSecondPage($0) }
+      )
+    }
+  }
+
+  /// 来源推荐（Bangumi / AniList）：与「豆瓣推荐」同一种货架，放在豆瓣推荐下面、「TMDB推荐」上面。
+  /// 只在从 Bangumi / AniList 卡片打开的页面出现，不受豆瓣开关控制，也不随季切换。
+  @ViewBuilder
+  private var sourceRecommendationsSection: some View {
+    if viewModel.hasSourceRecommendations, let title = viewModel.sourceRecommendationsShelfTitle {
+      DetailMediaShelf(
+        title: title,
+        rowID: "sourceRecommendations",
+        paginator: viewModel.sourceRecommendPaginator,
         showContentPage: showContentPage,
         firstVisibleRow: firstVisibleRow,
         imageConfigurationIdentity: apiService.imageConfigurationIdentity,

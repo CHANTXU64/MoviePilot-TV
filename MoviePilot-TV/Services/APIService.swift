@@ -2563,6 +2563,12 @@ class APIService: ObservableObject {
   /// - ⚠️ 注意: Bangumi 的推荐接口不需要传 type。
   func fetchMediaRecommendations(detail: MediaInfo, page: Int = 1) async throws -> [MediaInfo] {
     guard let identity = detail.auxiliaryContentIdentity else { return [] }
+    // Bangumi / AniList 的路径与是否带类型无关，抽成按来源身份调用的函数，
+    // 详情页的来源推荐行也走它，避免两处各拼一次。
+    if identity.source == "bangumi" || identity.source == "anilist" {
+      return try await fetchSourceRecommendations(
+        source: identity.source, mediaID: identity.mediaId, page: page)
+    }
     var path: String?
     if identity.source == "themoviedb" {
       guard let type = detail.type?.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
@@ -2572,14 +2578,35 @@ class APIService: ObservableObject {
       guard let type = detail.type?.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
       else { return [] }
       path = "douban/recommend/\(identity.mediaId)/\(type)"
-    } else if identity.source == "bangumi" {
-      path = "bangumi/recommend/\(identity.mediaId)"
-    } else if identity.source == "anilist" {
-      path = "anilist/recommend/\(identity.mediaId)"
     }
 
     guard let finalPath = path else { return [] }
     return try await fetchRecommend(path: finalPath, page: page)
+  }
+
+  /// 按来源身份取推荐：Bangumi / AniList 的推荐接口只有媒体 ID，没有类型段。
+  /// 详情页从来源卡片进来时用它加载对应推荐行。
+  func fetchSourceRecommendations(
+    source: String,
+    mediaID: String,
+    page: Int = 1
+  ) async throws -> [MediaInfo] {
+    guard let path = Self.sourceRecommendationPath(source: source, mediaID: mediaID) else {
+      return []
+    }
+    return try await fetchRecommend(path: path, page: page)
+  }
+
+  /// Bangumi / AniList 推荐路径。后端要求纯数字 ID；含分隔符的 ID 直接拒绝，
+  /// 避免 URLComponents 重建路径时把 %2F 还原成多段。
+  static func sourceRecommendationPath(source: String, mediaID: String) -> String? {
+    guard let source = MediaIdentifier.normalizeSource(source),
+      source == "bangumi" || source == "anilist",
+      let mediaID = MediaIdentifier.normalizedString(mediaID),
+      mediaID.allSatisfy({ $0.isASCII && $0.isNumber }),
+      let encodedID = encodeMediaIDPathSegment(mediaID)
+    else { return nil }
+    return "\(source)/recommend/\(encodedID)"
   }
 
   /// 豆瓣推荐：按豆瓣条目 ID 取「喜欢这个的人也喜欢」。
