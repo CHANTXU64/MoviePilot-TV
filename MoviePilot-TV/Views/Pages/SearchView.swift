@@ -121,12 +121,14 @@ struct SearchView: View {
       updateStackForeground()
       if !selected {
         viewModel.pagedSearch?.deactivate()
+        viewModel.subtitleSearch?.deactivate()
       } else {
         viewModel.pagedSearch?.refreshRuleAvailability()
       }
     }
     .onDisappear {
       viewModel.pagedSearch?.deactivate()
+      viewModel.subtitleSearch?.deactivate()
     }
     .onChange(of: scenePhase) { _, _ in updateStackForeground() }
     // 设置页清空搜索记录后，正在显示的补全候选要立刻撤下。
@@ -216,7 +218,9 @@ struct SearchView: View {
       SubtitleResultsBody(
         search: search,
         imageLifecycle: navigationCoordinator.rootLifecycle,
-        onCancel: { viewModel.cancelSubtitleSearch() }
+        onCancel: { viewModel.cancelSubtitleSearch() },
+        // 切到别的搜索范围只是把本视图换下去，字幕搜索要继续跑。
+        stopsSearchOnDisappear: false
       ) {
         EmptyView()
       }
@@ -251,9 +255,11 @@ struct SearchView: View {
       title: request.title,
       rowId: "trending",
       items: trending.items,
-      isLoadingMore: false,
+      // 热门行只取第一页，没有加载更多，也就不会出现行尾的加载或重试。
+      tail: .none,
       loadsPageImages: true,
       onLoadMore: { _ in },
+      onRetry: {},
       scrollPosition: $trendingScrollPosition,
       onShareTapped: { _ in }
     )
@@ -274,6 +280,8 @@ struct SearchView: View {
         guard let request = trendingRequest else { return }
         Task { await trending.reload(request) }
       }
+      // 换账号或货架失效时没有可重取的目标，别留一个按了没反应的按钮。
+      .disabled(trendingRequest == nil)
     }
     .frame(maxWidth: .infinity)
     .padding(.top, 40)
@@ -435,12 +443,19 @@ struct UnifiedSearchResult: View {
     ScrollView(.vertical) {
       VStack(spacing: 30) {
         // 加载中不清空已有结果，只在原位置显示进度，避免每打一个字页面就闪一下。
-        if viewModel.isUnifiedPending || viewModel.isUnifiedSearching {
+        if viewModel.isUnifiedPending {
           ProgressView()
             .padding(.top, 40)
         }
 
         statusContent()
+
+        // 只有部分分类失败时给一行说明：失败的那一行不会出现在结果里。
+        if let partialFailure = viewModel.unifiedPartialFailureMessage {
+          Text(partialFailure)
+            .font(.caption)
+            .foregroundColor(.orange)
+        }
 
         // 订阅分享结果行
         mediaResultRow(

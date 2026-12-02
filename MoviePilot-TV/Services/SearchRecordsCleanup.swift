@@ -6,10 +6,11 @@ import Foundation
 /// 设置页的「清除搜索记录」和登出都从这里清，避免两处各写一遍要清哪些东西。
 @MainActor
 enum SearchRecordsCleanup {
-  static func clear(profileKey: String?) {
+  static func clear(profileKey: String?) async {
     guard let profileKey else { return }
     SearchHistoryStore.shared.clear(profileKey: profileKey)
-    SearchSuggestionStore.shared.clear(profileKey: profileKey)
+    // 补全库要先读盘再清：没读过盘时直接落盘会漏删或多删别的账号。
+    await SearchSuggestionStore.shared.clear(profileKey: profileKey)
   }
 }
 
@@ -33,9 +34,12 @@ final class SearchRecordsLogoutObserver {
     started = true
     lastProfileKey = apiService.profileKey
 
+    // `profileKey` 有 token-only 会话的持久化回退，比会话对象上的字段更稳；
+    // `receive(on:)` 让读取发生在会话赋值之后，否则拿到的还是上一个账号。
     apiService.$session
-      .sink { [weak self] state in
-        guard let self, let key = state.profileKey else { return }
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] _ in
+        guard let self, let key = apiService.profileKey else { return }
         self.lastProfileKey = key
       }
       .store(in: &cancellables)
@@ -44,7 +48,7 @@ final class SearchRecordsLogoutObserver {
       .sink { [weak self] _ in
         guard let self, let key = self.lastProfileKey else { return }
         self.lastProfileKey = nil
-        SearchRecordsCleanup.clear(profileKey: key)
+        Task { await SearchRecordsCleanup.clear(profileKey: key) }
       }
       .store(in: &cancellables)
   }

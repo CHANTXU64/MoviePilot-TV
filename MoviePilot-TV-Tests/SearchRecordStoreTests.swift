@@ -180,10 +180,65 @@ final class SearchRecordStoreTests: XCTestCase {
     store.record(["甲片"], profileKey: "a")
     store.record(["乙片"], profileKey: "b")
 
-    store.clear(profileKey: "a")
+    await store.clear(profileKey: "a")
 
     XCTAssertEqual(store.suggestions(for: "片", profileKey: "a"), [])
     XCTAssertEqual(store.suggestions(for: "片", profileKey: "b"), ["乙片"])
+  }
+
+
+  /// 本次启动没进过搜索页（补全库还没读盘）就清空：盘上该账号的记录必须真的被删掉。
+  func testClearingBeforePrepareStillDeletesStoredRecords() async throws {
+    let writer = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await writer.prepare()
+    writer.record(["流浪地球"], profileKey: "p")
+    try await Task.sleep(nanoseconds: 200_000_000)
+
+    // 新实例模拟「这次启动还没读过盘」。
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await store.clear(profileKey: "p")
+    try await Task.sleep(nanoseconds: 200_000_000)
+
+    let reopened = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await reopened.prepare()
+    XCTAssertEqual(
+      reopened.suggestions(for: "流浪", profileKey: "p"), [],
+      "没读过盘就清空，也必须在盘上真的删掉，否则下次进搜索页又被读回来")
+  }
+
+  /// 没读过盘时清空一个账号，不能把盘上其他账号的记录一起覆盖掉。
+  func testClearingBeforePrepareKeepsOtherProfilesOnDisk() async throws {
+    let writer = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await writer.prepare()
+    writer.record(["甲片"], profileKey: "a")
+    writer.record(["乙片"], profileKey: "b")
+    try await Task.sleep(nanoseconds: 200_000_000)
+
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    // 只缓冲了 a 的记录、还没读盘，此时清空 a。
+    store.record(["丙片"], profileKey: "a")
+    await store.clear(profileKey: "a")
+    try await Task.sleep(nanoseconds: 200_000_000)
+
+    let reopened = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await reopened.prepare()
+    XCTAssertEqual(reopened.suggestions(for: "甲", profileKey: "a"), [])
+    XCTAssertEqual(reopened.suggestions(for: "丙", profileKey: "a"), [])
+    XCTAssertEqual(
+      reopened.suggestions(for: "乙", profileKey: "b"), ["乙片"],
+      "清空一个账号不得动到盘上其他账号的记录")
+  }
+
+  /// 浏览页面时收集到的名字，即使没进过搜索页，也要在收集后就落下。
+  func testNamesRecordedBeforePrepareArePersisted() async throws {
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    store.record(["流浪地球"], profileKey: "p")
+    // record 会自己排一次读盘，读完后并入并写盘。
+    try await Task.sleep(nanoseconds: 400_000_000)
+
+    let reopened = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await reopened.prepare()
+    XCTAssertEqual(reopened.suggestions(for: "流浪", profileKey: "p"), ["流浪地球"])
   }
 
   func testMediaCollectionUsesCleanedTitleOnly() async {
@@ -199,11 +254,37 @@ final class SearchRecordStoreTests: XCTestCase {
       return XCTFail("测试会话必须有 profileKey")
     }
 
-    store.recordMedia([MediaInfo(tmdb_id: 7, title: "流浪地球", type: "电影")], apiService: service)
+    store.recordMedia([MediaInfo(tmdb_id: 7, title: "流浪地球", type: "电影")], profileKey: profileKey)
 
     XCTAssertEqual(store.suggestions(for: "流浪", profileKey: profileKey), ["流浪地球"])
     XCTAssertEqual(
       store.suggestions(for: "tmdb", profileKey: profileKey), [],
       "补全库不存编号、来源或类型")
+  }
+
+  /// 「清除搜索记录」要同时清掉最近搜索与补全名字，且只清当前账号。
+  func testCleanupClearsBothStoresForOneProfile() async {
+    let profileKey = "cleanup-\(UUID().uuidString)"
+    let otherProfileKey = "\(profileKey)-other"
+
+    SearchHistoryStore.shared.record("我的词", profileKey: profileKey)
+    SearchHistoryStore.shared.record("别人的词", profileKey: otherProfileKey)
+    await SearchSuggestionStore.shared.prepare()
+    SearchSuggestionStore.shared.record(["我的片"], profileKey: profileKey)
+    SearchSuggestionStore.shared.record(["别人的片"], profileKey: otherProfileKey)
+
+    await SearchRecordsCleanup.clear(profileKey: profileKey)
+
+    XCTAssertEqual(SearchHistoryStore.shared.terms(for: profileKey), [])
+    XCTAssertEqual(
+      SearchSuggestionStore.shared.suggestions(for: "我的", profileKey: profileKey), [])
+    XCTAssertEqual(
+      SearchHistoryStore.shared.terms(for: otherProfileKey), ["别人的词"], "不得串号")
+    XCTAssertEqual(
+      SearchSuggestionStore.shared.suggestions(for: "别人的", profileKey: otherProfileKey),
+      ["别人的片"], "不得串号")
+
+    // 收尾：别把测试宿主里的这份记录留下来。
+    await SearchRecordsCleanup.clear(profileKey: otherProfileKey)
   }
 }

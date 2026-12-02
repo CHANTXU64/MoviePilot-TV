@@ -116,6 +116,9 @@ final class SearchSuggestionStore: ObservableObject {
 
     guard loaded else {
       pendingNames[profileKey, default: []].append(contentsOf: cleaned)
+      // 没进过搜索页也可能在浏览推荐/探索/详情时收集到名字；这里补一次读盘，
+      // 读完后 `finishLoading` 会并入 pending 并排写盘，否则这批名字重启就丢。
+      if loadingTask == nil { Task { await self.prepare() } }
       return
     }
     var bucket = byProfile[profileKey] ?? [:]
@@ -125,16 +128,21 @@ final class SearchSuggestionStore: ObservableObject {
     scheduleFlush()
   }
 
-  func recordMedia(_ items: [MediaInfo], apiService: APIService) {
-    record(items.compactMap(\.cleanedTitle), profileKey: apiService.profileKey)
+  /// `profileKey` 由调用方在建立分页器时冻结：分页器不校验会话，
+  /// 回调里现读会把旧账号页面加载到的名字写进新账号。
+  func recordMedia(_ items: [MediaInfo], profileKey: String?) {
+    record(items.compactMap(\.cleanedTitle), profileKey: profileKey)
   }
 
-  func recordPersons(_ items: [Person], apiService: APIService) {
-    record(items.compactMap(\.name), profileKey: apiService.profileKey)
+  func recordPersons(_ items: [Person], profileKey: String?) {
+    record(items.compactMap(\.name), profileKey: profileKey)
   }
 
-  func clear(profileKey: String?) {
+  /// 清空必须先把盘上的记录读进来：否则本次启动没读过盘时会漏删，
+  /// 或者拿着空快照写盘，把其他账号的记录一起删掉。
+  func clear(profileKey: String?) async {
     guard let profileKey else { return }
+    await prepare()
     var didChange = false
     if pendingNames[profileKey] != nil {
       pendingNames[profileKey] = nil
@@ -194,7 +202,9 @@ final class SearchSuggestionStore: ObservableObject {
   }
 
   /// 写盘串在上一次之后，避免旧快照后落盘把新记录盖回去。
+  /// 没读盘前 `byProfile` 还是空的，此时落盘会把盘上（含其他账号）的记录覆盖掉，一律不写。
   private func flush() {
+    guard loaded else { return }
     let snapshot = byProfile
     let url = storageURL
     let previous = writeTask

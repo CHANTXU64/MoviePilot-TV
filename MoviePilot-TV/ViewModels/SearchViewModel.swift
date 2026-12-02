@@ -247,8 +247,13 @@ class SearchViewModel: ObservableObject {
 
   // MARK: - 聚合搜索状态
 
-  /// 当前聚合结果对应的搜索词。请求发出时写入，用来判断「结果是否还对得上搜索框」。
+  /// 当前**显示的**聚合结果对应的搜索词。只有结果真的换入后才更新。
   @Published private(set) var unifiedQuery: String = ""
+  /// 最近一次发出的聚合请求词。用来在加载中挡住同一个词的重复请求。
+  private var unifiedRequestedQuery: String = ""
+  /// 还没换入显示的那一轮分页器：换词时要把它们的在途请求一起停掉。
+  private var inFlightPaginators: UnifiedPaginators?
+  private var inFlightPaginatorsToken = 0
   /// 聚合搜索是否正在请求。
   @Published private(set) var isUnifiedSearching = false
   /// 聚合搜索是否已经拿到一次完整结果。
@@ -270,6 +275,25 @@ class SearchViewModel: ObservableObject {
   @Published private(set) var subscriptionSharePaginator: Paginator<MediaInfo>?
 
   @Published private(set) var bestResults: [BestResultItem] = []
+
+  /// 一次聚合检索用的分页器集合。构造时不改动正在显示的实例，
+  /// 等结果可以发布了再整体换入，这样加载中不会先把上一轮清空。
+  private struct UnifiedPaginators {
+    let fetcher: SharedMediaFetcher
+    let movie: Paginator<MediaInfo>
+    let tv: Paginator<MediaInfo>
+    let collection: Paginator<MediaInfo>
+    let person: Paginator<Person>
+    let share: Paginator<MediaInfo>?
+
+    func cancelAll() {
+      movie.cancel()
+      tv.cancel()
+      collection.cancel()
+      person.cancel()
+      share?.cancel()
+    }
+  }
 
   /// 搜索框下方最多显示 10 条补全候选；搜索框为空时不显示。
   @Published private(set) var suggestions: [String] = []
@@ -562,8 +586,23 @@ class SearchViewModel: ObservableObject {
   }
 
   /// 搜索框有词但还没拿到对应的聚合结果：防抖等待和请求在途都算，界面据此显示进度。
+  /// 失败后不再显示进度，否则会和失败提示一起挂在屏幕上。
   var isUnifiedPending: Bool {
-    !normalizedQuery.isEmpty && !unifiedHasSearched && canAccess(.unified)
+    guard !normalizedQuery.isEmpty, canAccess(.unified) else { return false }
+    if isUnifiedSearching { return true }
+    guard unifiedErrorMessage == nil else { return false }
+    return !unifiedResultsMatchQuery && unifiedRequestedQuery != normalizedQuery
+  }
+
+  /// 只有部分分类失败时给一行说明：失败的那一行不会出现在结果里。
+  /// 直接读当前分页器的实时状态，晚到失败或恢复后会自动收敛。
+  var unifiedPartialFailureMessage: String? {
+    guard unifiedErrorMessage == nil, unifiedHasAnyResults else { return nil }
+    let failed =
+      moviePaginator?.hasError == true || tvPaginator?.hasError == true
+      || collectionPaginator?.hasError == true || personPaginator?.hasError == true
+      || subscriptionSharePaginator?.hasError == true
+    return failed ? "部分结果加载失败，可以重新搜索。" : nil
   }
 
   var unifiedHasAnyResults: Bool {
@@ -643,6 +682,8 @@ class SearchViewModel: ObservableObject {
     cancelUnifiedDebounce()
     refreshSuggestions()
     guard searchType == .unified else { return }
+    // 换了词，上一轮的失败提示不再对应搜索框里的内容。
+    unifiedErrorMessage = nil
     scheduleUnifiedAutoSearch(afterDebounce: true)
   }
 
@@ -678,11 +719,16 @@ class SearchViewModel: ObservableObject {
     }
     guard canAccess(.unified) else { return }
     // 这个词已经搜过：结果就在手边，或者请求还在路上，都不用再发一次。
-    if unifiedQuery == searchQuery && (isUnifiedSearching || unifiedResultsMatchQuery) { return }
+    if unifiedQuery == searchQuery && unifiedResultsMatchQuery { return }
+    if unifiedRequestedQuery == searchQuery && isUnifiedSearching { return }
 
     guard afterDebounce else {
       Task { @MainActor [weak self] in
-        await self?.performUnifiedSearch(query: searchQuery)
+        // 这个 Task 无人持有：真正跑起来前要复核，避免切标签或清空搜索框后还多打一次请求。
+        guard let self, self.searchType == .unified,
+          self.normalizedQuery == searchQuery
+        else { return }
+        await self.performUnifiedSearch(query: searchQuery)
       }
       return
     }
@@ -702,6 +748,7 @@ class SearchViewModel: ObservableObject {
     resetPaginators()
     bestResults = []
     unifiedQuery = ""
+    unifiedRequestedQuery = ""
     unifiedHasSearched = false
     isUnifiedSearching = false
     unifiedErrorMessage = nil
@@ -720,22 +767,38 @@ class SearchViewModel: ObservableObject {
     guard !searchQuery.isEmpty, canAccess(.unified) else { return }
 
     let run = unifiedRuns.begin()
-    defer { endUnifiedRun(run) }
+    var didPublish = false
+    defer { endUnifiedRun(run, didPublish: didPublish) }
 
     isUnifiedSearching = true
+    // 加载中保留上一轮结果，只把「已搜过」放下来，避免旧结果被当成新查询的结果。
     unifiedHasSearched = false
+    unifiedRequestedQuery = searchQuery
+    // 上一轮还没回来的请求不再有意义：已显示的结果保留，在跑的请求停掉。
+    moviePaginator?.cancel()
+    tvPaginator?.cancel()
+    collectionPaginator?.cancel()
+    personPaginator?.cancel()
+    subscriptionSharePaginator?.cancel()
+    inFlightPaginators?.cancelAll()
+    inFlightPaginators = nil
     unifiedErrorMessage = nil
-    unifiedQuery = searchQuery
-    // 新搜索开始即清空上一轮最佳结果，避免请求在途或失败时旧结果冒充新结果。
-    bestResults = []
-    setupPaginators(query: searchQuery)
 
-    guard let moviePag = moviePaginator,
-      let tvPag = tvPaginator,
-      let collectionPag = collectionPaginator,
-      let personPag = personPaginator
-    else { return }
-    let sharePag = subscriptionSharePaginator
+    // 先在旁边把这一轮的分页器建好并拉一次，成功后才换到界面上。
+    let paginators = makePaginators(query: searchQuery)
+    inFlightPaginatorsToken += 1
+    let paginatorToken = inFlightPaginatorsToken
+    inFlightPaginators = paginators
+    defer {
+      // 没换入的这一轮不再需要，直接停掉它的在途请求。
+      if !didPublish { paginators.cancelAll() }
+      if inFlightPaginatorsToken == paginatorToken { inFlightPaginators = nil }
+    }
+    let moviePag = paginators.movie
+    let tvPag = paginators.tv
+    let collectionPag = paginators.collection
+    let personPag = paginators.person
+    let sharePag = paginators.share
 
     // 并发刷新所有分页器
     let movieTask = Task { @MainActor in await moviePag.refresh() }
@@ -755,7 +818,26 @@ class SearchViewModel: ObservableObject {
       timeoutNanoseconds: subscriptionShareTimeoutNanoseconds
     )
     guard unifiedRuns.isCurrent(run) else { return }
+    // 搜索框已经换成别的词：这一轮的结果和失败都不再对应界面上的文字。
+    guard searchQuery == normalizedQuery else { return }
 
+    let failure = unifiedFailureMessage(
+      movie: moviePag,
+      tv: tvPag,
+      collection: collectionPag,
+      person: personPag,
+      share: sharePag
+    )
+    guard failure == nil else {
+      // 失败时保留上一轮结果，只给可见提示；换上空的一轮会让屏幕突然变空。
+      unifiedErrorMessage = failure
+      return
+    }
+
+    // 结果就绪后才整体换入，这一屏从此对应新的搜索词。
+    installPaginators(paginators)
+    unifiedQuery = searchQuery
+    unifiedErrorMessage = nil
     // 基于第一页的结果计算"最佳结果"
     // 由于 media 是电影+电视剧的混合，我们需要把它们组合起来传递
     bestResults = calculateBestResults(
@@ -764,20 +846,15 @@ class SearchViewModel: ObservableObject {
       persons: personPag.items,
       shares: sharePag?.items ?? []
     )
-    unifiedErrorMessage = unifiedFailureMessage(
-      movie: moviePag,
-      tv: tvPag,
-      collection: collectionPag,
-      person: personPag
-    )
+    didPublish = true
   }
 
-  /// 收尾只清 loading；`hasSearched` 只在本次运行仍成立时置位，
-  /// 这样切会话、撤权或取消后不会留下一个「已搜过」的空页面。
-  private func endUnifiedRun(_ run: SearchRunGate.Run) {
+  /// 收尾只清 loading；`hasSearched` 只在本次运行成功且仍成立时置位，
+  /// 这样切会话、撤权、取消或失败后不会留下一个「已搜过」的空页面。
+  private func endUnifiedRun(_ run: SearchRunGate.Run, didPublish: Bool) {
     guard unifiedRuns.owns(run) else { return }
     isUnifiedSearching = false
-    unifiedHasSearched = unifiedRuns.isCurrent(run)
+    unifiedHasSearched = didPublish && unifiedRuns.isCurrent(run)
     unifiedRuns.end(run)
   }
 
@@ -786,13 +863,17 @@ class SearchViewModel: ObservableObject {
     movie: Paginator<MediaInfo>,
     tv: Paginator<MediaInfo>,
     collection: Paginator<MediaInfo>,
-    person: Paginator<Person>
+    person: Paginator<Person>,
+    share: Paginator<MediaInfo>?
   ) -> String? {
     let allEmpty =
       movie.items.isEmpty && tv.items.isEmpty && collection.items.isEmpty
-      && person.items.isEmpty && (subscriptionSharePaginator?.items.isEmpty ?? true)
+      && person.items.isEmpty && (share?.items.isEmpty ?? true)
     guard allEmpty else { return nil }
-    let failed = movie.hasError || tv.hasError || collection.hasError || person.hasError
+    // 订阅分享也是这一屏的结果之一：它单独失败时同样不能显示成「没有结果」。
+    let failed =
+      movie.hasError || tv.hasError || collection.hasError || person.hasError
+      || (share?.hasError ?? false)
     return failed ? "聚合搜索失败，请检查网络后重试。" : nil
   }
 
@@ -1004,16 +1085,14 @@ class SearchViewModel: ObservableObject {
   // MARK: - Paginator 创建
 
   /// 为当前搜索词创建代理和各个 Paginator
-  private func setupPaginators(query: String) {
-    resetPaginators()
-
+  /// 只构造这一轮的分页器，不改动正在显示的实例。
+  private func makePaginators(query: String) -> UnifiedPaginators {
     let selectedSource = mediaSearchSource
     let fetcher = SharedMediaFetcher(
       query: query,
       source: selectedSource,
       apiService: apiService
     )
-    self.sharedMediaFetcher = fetcher
 
     // --- Movie Paginator ---
     var movieSeenKeys = Set<String>()
@@ -1147,23 +1226,37 @@ class SearchViewModel: ObservableObject {
       )
     }
 
-    // 设置 Paginator 实例
-    self.moviePaginator = newMoviePaginator
-    self.tvPaginator = newTvPaginator
-    self.collectionPaginator = newCollectionPaginator
-    self.personPaginator = newPersonPaginator
-    self.subscriptionSharePaginator = newSubscriptionSharePaginator
+    return UnifiedPaginators(
+      fetcher: fetcher,
+      movie: newMoviePaginator,
+      tv: newTvPaginator,
+      collection: newCollectionPaginator,
+      person: newPersonPaginator,
+      share: newSubscriptionSharePaginator
+    )
+  }
+
+  /// 把这一轮的分页器整体换入显示，旧实例一起下线。
+  private func installPaginators(_ paginators: UnifiedPaginators) {
+    resetPaginators()
+
+    sharedMediaFetcher = paginators.fetcher
+    moviePaginator = paginators.movie
+    tvPaginator = paginators.tv
+    collectionPaginator = paginators.collection
+    personPaginator = paginators.person
+    subscriptionSharePaginator = paginators.share
 
     // 桥接：paginator 内部变化 → ViewModel.objectWillChange
-    moviePaginatorCancellable = newMoviePaginator.objectWillChange
+    moviePaginatorCancellable = paginators.movie.objectWillChange
       .sink { [weak self] _ in self?.objectWillChange.send() }
-    tvPaginatorCancellable = newTvPaginator.objectWillChange
+    tvPaginatorCancellable = paginators.tv.objectWillChange
       .sink { [weak self] _ in self?.objectWillChange.send() }
-    collectionPaginatorCancellable = newCollectionPaginator.objectWillChange
+    collectionPaginatorCancellable = paginators.collection.objectWillChange
       .sink { [weak self] _ in self?.objectWillChange.send() }
-    personPaginatorCancellable = newPersonPaginator.objectWillChange
+    personPaginatorCancellable = paginators.person.objectWillChange
       .sink { [weak self] _ in self?.objectWillChange.send() }
-    subscriptionSharePaginatorCancellable = newSubscriptionSharePaginator?.objectWillChange
+    subscriptionSharePaginatorCancellable = paginators.share?.objectWillChange
       .sink { [weak self] _ in self?.objectWillChange.send() }
   }
 

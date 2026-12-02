@@ -204,6 +204,10 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(searchSource.contains("viewModel.searchType == .resource || viewModel.searchType == .subtitle"))
     XCTAssertTrue(searchSource.contains(".disabled(!viewModel.canSubmitSearch)"))
     XCTAssertTrue(searchSource.contains("Text(type.scopeTitle).tag(type)"))
+    // 范围栏的候选必须来自按权限过滤后的列表，不能写死三种。
+    XCTAssertTrue(searchSource.contains("ForEach(availableSearchTypes)"))
+    // 切搜索范围只是把字幕结果视图换下去，搜索本身要继续跑；停搜由页面级生命周期负责。
+    XCTAssertTrue(searchSource.contains("stopsSearchOnDisappear: false"))
     XCTAssertFalse(searchSource.contains("mediaSources"))
     XCTAssertFalse(searchSource.contains("visibleFilterSearchType"))
   }

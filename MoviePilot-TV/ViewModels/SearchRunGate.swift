@@ -51,10 +51,4 @@ final class SearchRunGate {
       && apiService.canAccess(permission)
       && !Task.isCancelled
   }
-
-  /// 只按运行归属判断会话是否仍是发起时那一个，不检查权限和取消状态。
-  /// 收尾时用来区分「保住结果但结束加载」与「连同结果一起作废」。
-  func isSameSession(_ run: Run) -> Bool {
-    apiService.isSessionUnchanged(from: run.session)
-  }
 }

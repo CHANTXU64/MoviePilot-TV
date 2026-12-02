@@ -6,17 +6,22 @@ struct SubtitleResultsBody<Header: View>: View {
   let imageLifecycle: PageImageLifecycle
   private let header: Header
   private let onCancel: (() -> Void)?
+  /// 视图被移出时是否停搜。搜索页按范围切换只会移出本视图，搜索本身要继续跑，
+  /// 停搜由页面自己按「离开搜索 Tab / 整个页面离场」触发。
+  private let stopsSearchOnDisappear: Bool
   @State private var downloadTarget: SubtitleDownloadViewModel?
 
   init(
     search: SubtitleSearchSession,
     imageLifecycle: PageImageLifecycle,
     onCancel: (() -> Void)? = nil,
+    stopsSearchOnDisappear: Bool = true,
     @ViewBuilder header: () -> Header
   ) {
     self.search = search
     self.imageLifecycle = imageLifecycle
     self.onCancel = onCancel
+    self.stopsSearchOnDisappear = stopsSearchOnDisappear
     self.header = header()
   }
 
@@ -44,7 +49,7 @@ struct SubtitleResultsBody<Header: View>: View {
     .onAppear { imageLifecycle.registerStackObserver(search) }
     .onDisappear {
       imageLifecycle.unregisterStackObserver(search)
-      search.deactivate()
+      if stopsSearchOnDisappear { search.deactivate() }
     }
     .id(ObjectIdentifier(search))
   }

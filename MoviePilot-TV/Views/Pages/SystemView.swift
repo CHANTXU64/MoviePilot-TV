@@ -617,7 +617,7 @@ struct SystemView: View {
       if canConfigureSearch || canConfigureRecommendations {
         section("搜索记录") {
           Button {
-            SearchRecordsCleanup.clear(profileKey: apiService.profileKey)
+            Task { await SearchRecordsCleanup.clear(profileKey: apiService.profileKey) }
           } label: {
             row("清除搜索记录", value: searchHistorySummary)
           }

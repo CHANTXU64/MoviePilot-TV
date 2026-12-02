@@ -214,8 +214,8 @@ class RecommendViewModel: ObservableObject {
       onReset: { @MainActor in
         seenKeys.removeAll()
       },
-      onPageLoaded: { @MainActor [apiService] items in
-        SearchSuggestionStore.shared.recordMedia(items, apiService: apiService)
+      onPageLoaded: { @MainActor [profileKey = apiService.profileKey] items in
+        SearchSuggestionStore.shared.recordMedia(items, profileKey: profileKey)
       }
     )
     newPaginator.scheduledAutoRetryEnabled = true

@@ -63,9 +63,12 @@ final class SearchTrendingModel: ObservableObject {
     guard apiService.canAccess(.discovery),
       !request.isSubscriptionShare || apiService.canAccess(.subscribe)
     else {
+      // 权限变化可能让此前在途的运行仍被当成 current，这里一并作废。
+      runs.end()
       loadedRequest = request
       items = []
       errorMessage = nil
+      isLoading = false
       return
     }
 
