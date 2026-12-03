@@ -132,7 +132,8 @@ class ReorganizeViewModel: ObservableObject {
       nameCounts[storage.name, default: 0] += 1
     }
     var seenTitles: [String: Int] = [:]
-    var names: [String: String] = [:]
+    // 选项接口偶尔不列本地实例；本地 ID 固定是 `local`，仍按「本地」显示。
+    var names: [String: String] = ["local": "本地"]
     for storage in storages {
       var title = storage.name
       if (nameCounts[storage.name] ?? 0) > 1 {
@@ -854,9 +855,21 @@ class ReorganizeViewModel: ObservableObject {
       return
     }
 
-    // 写实例引用而不是配置原值：`library_storage` 省略（本地）或仍是旧类型别名时，
-    // 原样写回会让后端在目标存储为空/别名重排后按路径重新匹配到另一个账号。
-    let storageReference = directoryStorageIdentity(directory.library_storage)
+    // 写实例引用而不是配置原值：v3.3.0 起后端按 `library_storage or "local"` 归一化匹配，
+    // 缺省要写成 `local` 才不会按路径重新匹配到另一个账号。
+    // 更早的版本用字面比较（`d.library_storage != target_storage`），写 `local` 反而会把
+    // 缺省该字段的目录整个过滤掉，所以那些版本保持原来的 nil 语义。
+    let storageReference: String?
+    if let rawStorage = directory.library_storage?.nonEmpty {
+      storageReference = directoryStorageIdentity(rawStorage)
+    } else if BackendVersionGate.isAvailable(
+      since: ReorganizeTransferCapability.crossStorageMinimumBackendVersion,
+      backendVersion: backendVersion)
+    {
+      storageReference = "local"
+    } else {
+      storageReference = nil
+    }
     form.target_storage = storageReference
     directoryInferredTargetStorage = storageReference
     // 不改目录配置本身。当前后端不支持该目录的整理方式时也不写入表单：

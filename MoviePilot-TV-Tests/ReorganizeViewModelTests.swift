@@ -937,6 +937,41 @@ final class ReorganizeViewModelTests: XCTestCase {
     XCTAssertEqual(viewModel.form.target_storage, "storage-a")
   }
 
+  func testLegacyBackendKeepsNilLibraryStorageOutOfRequest() async {
+    let capture = PreviewTransferCapture()
+    let service = manageService(version: "v3.2.18")
+    let viewModel = reorganizeViewModel(service: service, capture: capture)
+    viewModel.directories = [
+      TransferDirectoryConf(
+        name: "电影", storage: "local", download_path: "/downloads",
+        library_path: "/media/movie", library_storage: nil, transfer_type: "move",
+        scraping: FlexibleBool(false), library_category_folder: FlexibleBool(false),
+        library_type_folder: FlexibleBool(false)),
+    ]
+
+    viewModel.selectTargetPath("/media/movie")
+
+    // v3.3.0 之前后端按字面比较 `library_storage`，写 local 会把缺省该字段的目录过滤掉。
+    XCTAssertNil(viewModel.form.target_storage)
+    _ = await viewModel.preview()
+    XCTAssertEqual(capture.targetStorages.count, 1)
+    XCTAssertNil(capture.targetStorages[0])
+  }
+
+  func testLegacyBackendKeepsTypeAliasTargetStorage() async {
+    let capture = PreviewTransferCapture()
+    let service = manageService(version: "v3.2.18")
+    let viewModel = reorganizeViewModel(service: service, capture: capture)
+    viewModel.directories = [directory(path: "/media/movie", storage: "alipan")]
+
+    viewModel.selectTargetPath("/media/movie")
+
+    // 旧后端没有实例 ID，目录里写的是什么就提交什么。
+    XCTAssertEqual(viewModel.form.target_storage, "alipan")
+    _ = await viewModel.preview()
+    XCTAssertEqual(capture.targetStorages.last, "alipan")
+  }
+
   func testLegacyBackendKeepsLinkTypesAcrossStorages() {
     let service = manageService(version: "v3.2.14")
     let viewModel = reorganizeViewModel(service: service)
