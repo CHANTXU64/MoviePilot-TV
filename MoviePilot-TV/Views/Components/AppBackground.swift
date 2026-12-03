@@ -23,8 +23,12 @@ struct AppBackground: View {
   private static let renderedSize = CGSize(width: 960, height: 540)
 
   @MainActor private static let renderedImage: UIImage? = {
+    // 类型擦除后再交给 ImageRenderer：`gradient.frame(...)` 的 opaque `some View` 在默认
+    // MainActor 隔离下会推导出隔离的 View conformance，不能直接传给 main actor 隔离的
+    // ImageRenderer 初始化器（Xcode 的 #IsolatedConformances 告警）。AnyView 的 conformance
+    // 来自 SwiftUI，本身不随调用方隔离；这里只在首次用时执行一次，没有额外开销。
     let renderer = ImageRenderer(
-      content: gradient.frame(width: renderedSize.width, height: renderedSize.height))
+      content: AnyView(gradient.frame(width: renderedSize.width, height: renderedSize.height)))
     renderer.scale = 1
     renderer.isOpaque = true
     return renderer.uiImage

@@ -563,7 +563,7 @@ actor TmdbLookupStore: TmdbEpisodeDirectory {
     guard saveTask == nil, fileURL != nil else { return }
     saveTask = Task {
       try? await Task.sleep(for: .seconds(2))
-      await self.flush()
+      self.flush()
     }
   }
 

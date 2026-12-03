@@ -1108,10 +1108,9 @@ final class ImageNavigationCoordinator: ObservableObject {
         let lifecycle = lifecycles[entry.id]
         lifecycle?.markRemoved()
         scheduleRemovedLifecycleCleanup(for: entry.id, lifecycle: lifecycle)
-        if var state = detailStates[entry.id] {
+        if let state = detailStates[entry.id] {
           // 页面已移除：确认任务立即取消，但状态保留到 Pop 转场结束，避免旧页在动画中闪回来源。
           state.resolution?.task?.cancel()
-          detailStates[entry.id] = state
           if state.media.shouldPreloadDetail {
             mediaPreloader.releaseNavigation(
               for: state.media,
