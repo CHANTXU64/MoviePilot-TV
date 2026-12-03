@@ -62,6 +62,11 @@
 | v3.2.12 | 505dc910119bf931aad1d473d65d121ac32fa059 | v3.2.12 | 数据库历史/订阅/消息分页改为正整数校验，消息历史新增 `/message/history` 并保留 `/message/web` 兼容入口，日历增 `start_episode`，订阅完成集数计算修正，下载增 TMDB 身份转换与待确认受理，整理增名称/目录预览；TV 列表分页 page 从 1 开始，但整理记录 mutation 前校验由 `count=-1` 改为按目标正数分页定位（见下节），订阅/下载写回与返回字段未变 |
 | v3.2.13 | 0caa7fc3935d8b958a49b671bb06c4472f5f6e70 | v3.2.13 | `stream-info` 增无凭据 STRM 直链 `strm_url`/`direct_url`；修复目录整理字节统计、仅解析集数时的种子重试/告警、未上映缺集释放；TV 不调用 `stream-info`，已用播放/下载/整理请求与返回字段未变 |
 | v3.2.14 | d644a9e904893f243d347fb266054636f68d321d | v3.2.14 | 媒体服务器新增个人账号绑定、实时会话同步、直连路由和弹幕接口，`/stream` 支持 HEAD；下载待确认按同实例历史核验、一次性集数探测改为瞬时冷却、搜索跳过过期分页；订阅名称/类型校验增强。TV 已用 `/mediaserver/play/{itemid}`、下载、整理、订阅和搜索请求与返回字段未变，新接口无 TV 入口 |
+| v3.2.15 | 750b4c4f4881a8fe32f689bddf2413552bdd89df | v3.2.15 | 新增只读插件小组件端点（`GET /plugin/widgets/meta`、`/plugin/widgets/{plugin_id}`）与插件小组件架构门禁，精简 LLM 提供商预设，Bangumi 图片代理地址改写，消息读取按用户可见范围对齐，修复订阅资源冷却后的搜索空转与手动重试，rclone 渐进式 Range 流与远端临时文件清理。TV 已用接口和返回字段未变，插件小组件无 TV 入口 |
+| v3.2.16 | aa638c06179bc6ec0fa50df810b2b0088d424091 | v3.2.16 | 新增 `POST /mediaserver/played` 手动标记已播放、版本感知播放章节、用户维度最近观看计数，`/mediaserver/latest` 开始附带 `USER_STATE` 并返回 `item_type`/`played`/`unplayed_count`；订阅筛选短标签展开为等价正则并新增批次拒绝统计；媒体服务器绑定密钥持久化、SMB 并发读取、多来源评分透传；Jellyfin 最新入库改按入库时间、补齐真实未看集数。TV 存的就是展开后的正则、只解码已用字段，`latest` 新增字段向后兼容 |
+| v3.2.17 | de733bd30e18cbc919b495b65a9fd2d5ca55ebd0 | v3.2.17 | 订阅活动支持起止时间筛选（`since`/`until` 与 `days` 互斥），Plex 请求标识保留，插件旧 API 路由声明保留，Docker 停机等待 supervisor。TV 不调用订阅活动接口，已用请求与返回字段未变 |
+| v3.2.18 | ec3887f6ce94308e6fab131318f21ea1256dea5a | v3.2.18 | 音乐艺人规范名与稳定别名、原生通行密钥协议与迁移、插件默认侧栏权限（先收紧后回退）、SMB 同名覆盖重命名、TriMeMedia 图片鉴权、订阅活动无归属回收与完成/删除竞态修复。TV 已用接口与写回字段未变，通行密钥无 TV 入口 |
+| v3.3.0 | 22de9825a2f700e3fa56217eec10420a4675c6e7 | v3.3.0 | 存储全链路改为多实例并以实例 ID 为准（旧类型别名等价配置首实例），正在观看与媒体库列表严格使用个人绑定令牌、允许无密码绑定，新增 `/mediaserver/chapter-image`、`/storage/instances`、`/mcp/keys`，代理流透传客户端 UA、推送通知带来源图标、工作流分享缓存 60s TTL。TV 已改用实例引用提交整理目标并同步转移历史显示；新增接口无 TV 入口 |
 
 v3.2.10 的源码核对以当前 v3.2.9 标签 `b186df432` 为基准；表中 v3.2.9 的 `195747fae` 是首次登记时的标签提交，官方后来前移，差异见上文单集试看说明。
 
@@ -315,6 +320,19 @@ v3.1.2 与 v3.1.2-1 均精确登记为兼容，配套 Web 均为 v3.1.2。TV 在
 - **验证边界**：契约部分为源码对照，未运行真实后端兼容测试；未新增 TV 运行时代码。
 
 **登记验证**：在 tvOS 27.2 Simulator 上运行 `python3 scripts/test-tvos.py --runtime 27.2 --only-testing MoviePilot-TV-Tests/SystemVersionInfoTests`，`SystemVersionInfoTests` 10 个用例 0 失败。未运行 `--full` 三版本矩阵、未连真实后端、未做 UI 视觉验收。
+
+### v3.2.15 → v3.3.0 核对范围与边界
+
+对照官方后端 [v3.2.14 → v3.3.0](https://github.com/jxxghp/MoviePilot/compare/v3.2.14...v3.3.0) 及各标签 `version.py` 指定的 Web [v3.2.14 → v3.3.0](https://github.com/jxxghp/MoviePilot-Frontend/compare/v3.2.14...v3.3.0)。后端基准提交 `d644a9e904893f243d347fb266054636f68d321d`，目标提交 `22de9825a2f700e3fa56217eec10420a4675c6e7`（82 个提交）；区间内 v3.2.15、v3.2.16、v3.2.17、v3.2.18 四个正式版本的发布提交（`chore(release): publish ...`）都在目标提交历史内；四个标签的标签提交本身都是 `build(plugin-market): sync ...`，相对其父提交只改 `app/runtime/config.py` 的内嵌市场数据（父提交不一定是发布提交）；它们的发布提交都在目标提交历史内，因此一次源码核对同时登记这五个精确版本。Web 仓库有 `v3.2.14`–`v3.2.19` 的标签，本次按后端各标签 `version.py` 指定的区间整体核对，没有逐标签复现。Web 目标提交 `c630c799`（29 个提交）。核对时点 2026-12-03。
+
+- **存储契约（本轮唯一必须修）**：`Storages` 配置改为多实例，返回项新增 `id`；`FileItem.storage`、`TransferDirectoryConf` 的 `storage`/`library_storage`、整理与转移历史接口的存储字段都接受实例 ID，旧类型别名等价于配置里的首个同类型实例（`app/application/storage.py` 的 `get_storage_id`）。TV 原来只按 `type` 选择和显示，同类型多实例时无法区分并静默落到首实例；本轮给 `StorageConf` 增加 `id` 与 `reference`，整理目标存储按实例引用提交，目的目录按「路径 + 存储实例」区分（同一路径挂在多个存储下时标题带存储名，切换存储会重新对齐路径），转移历史同时按 `id` 和 `type` 建显示名，跨存储时不再提供硬链接、软链接和引用链接（v3.3.0 以下仍会显示这些选项：旧后端跨存储同样只支持复制/移动，保留只是不改旧版 UI，提交时不会立刻被拒，而是在执行阶段失败，后台整理会先返回受理，失败要去转移历史里看）；历史重做按后端 `_resolve_manual_transfer_source_fileitems` 的规则取源存储（成功且方式含 `move` 的记录用 `dest_storage`），避免把同存储判成跨存储。
+- **媒体服务器**：`/mediaserver/latest` 从 v3.2.16 起附带 `USER_STATE`，条目新增 `item_type`/`played`/`unplayed_count`（`percent` 字段更早就存在，但此前 `latest` 不返回）；`POST /mediaserver/played` 与版本感知播放章节同为 v3.2.16 起。v3.3.0 新增 `/mediaserver/chapter-image`，并把 `playing`/`library` 改为严格使用个人绑定令牌：已绑定但凭据失效时返回 403（`_browse_user_options`），未绑定仍按用户名回退。TV 不解析新增字段、也未实现账号绑定，所以「最近入库」请求与渲染不变；但 Web 绑定过期后 TV 的「继续观看」整行会进入失败态且无法在 TV 上自助恢复，这是 v3.3.0 的已知限制。
+- **订阅与搜索**：端点未变；后端把界面短标签展开为等价正则，TV 发送的本来就是展开后的正则，`normalize_filter_pattern` 对已展开表达式原样返回，运行期匹配只是放宽了 HDR/SDR/DV 的词边界。`SubscriptionBatchStatus` 新增批次级拒绝统计，`SubscriptionActivityPage` 新增日期筛选标记，都是向后兼容的可选字段。
+- **认证与其他**：`/login/access-token`、`/user/current` 未改；通行密钥改动集中在 `mfa.py`，TV 仍不支持 MFA/通行密钥。`/message/*` 收紧为按用户可见范围返回，TV 未调用消息接口。插件小组件、MCP 密钥、推送图标、音乐艺人规范名均无 TV 入口。
+- **必须修与候选**：必须修 = 存储实例引用（本轮已修）。功能候选 =「媒体服务器条目的已播放状态」和「最近入库与继续观看的未看集数」写入 `docs/frontend-update-todo.md`，并把批次拒绝统计补进既有「资源搜索诊断面板」条目。章节缩略图、多来源评分、订阅活动日期筛选、MCP、通行密钥、音乐、推送、消息暂不跟进。
+- **验证边界**：契约部分为源码对照，未运行真实后端兼容测试。
+
+**登记验证**：在 tvOS 27.2 Simulator 上运行 `python3 scripts/test-tvos.py --only-testing MoviePilot-TV-Tests/SystemVersionInfoTests --only-testing MoviePilot-TV-Tests/ReorganizeViewModelTests --only-testing MoviePilot-TV-Tests/TransferHistoryViewModelTests --only-testing MoviePilot-TV-Tests/CompatibilityManifestTests --only-testing MoviePilot-TV-Tests/CompatibilityManifestServiceTests --only-testing MoviePilot-TV-Tests/AppUpdateTests --only-testing MoviePilot-TV-Tests/PermissionScopedLoadViewModelTests`，7 个套件共 134 个用例 0 失败（含随登记表推进需要同步改动的 App 更新与远端清单用例，以及整理目录按存储过滤的用例）。`--full` 在 tvOS 18.5 / 26.5 / 27.2 上各 2864 个用例 0 失败；未连真实后端、未做 UI 视觉验收。
 
 ## v2 后端协议适配（v2.15.6）
 

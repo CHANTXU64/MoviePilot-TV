@@ -208,10 +208,10 @@ final class AppUpdateTests: XCTestCase {
     XCTAssertTrue(model.versionStatusLines.isEmpty)
 
     // 留在设置页时切后台升级 MoviePilot，回来时全局设置刷新，状态行必须跟着变。
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.15")
-    XCTAssertEqual(model.backendVersion, "v3.2.15")
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.1")
+    XCTAssertEqual(model.backendVersion, "v3.3.1")
     XCTAssertEqual(
-      model.versionStatusLines, ["当前连接的是较新的 MoviePilot v3.2.15，可能有兼容性问题"])
+      model.versionStatusLines, ["当前连接的是较新的 MoviePilot v3.3.1，可能有兼容性问题"])
 
     // 成功读到设置但版本字段缺失：清空状态，不能继续显示旧的“较新版本”。
     service.settings = GlobalSettings(BACKEND_VERSION: nil)
@@ -233,14 +233,14 @@ final class AppUpdateTests: XCTestCase {
     model.backendVersion = "v3.2.14"
     XCTAssertTrue(model.versionStatusLines.isEmpty, "已登记且无更新时不显示状态区")
 
-    model.backendVersion = "v3.2.15"
-    XCTAssertEqual(model.versionStatusLines, ["当前连接的是较新的 MoviePilot v3.2.15，可能有兼容性问题"])
+    model.backendVersion = "v3.3.1"
+    XCTAssertEqual(model.versionStatusLines, ["当前连接的是较新的 MoviePilot v3.3.1，可能有兼容性问题"])
 
     await model.checkAppUpdateIfNeeded()
     XCTAssertEqual(
       model.versionStatusLines,
       [
-        "当前连接的是较新的 MoviePilot v3.2.15，可能有兼容性问题",
+        "当前连接的是较新的 MoviePilot v3.3.1，可能有兼容性问题",
         "有新版本 v999.0.0，可前往 GitHub 下载",
       ]
     )

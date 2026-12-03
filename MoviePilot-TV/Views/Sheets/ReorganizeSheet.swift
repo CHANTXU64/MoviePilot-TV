@@ -38,6 +38,7 @@ struct ReorganizeSheet: View {
         logIds: records.map(\.id),
         fileItem: fileItem,
         targetStorage: targetStorage,
+        sourceStorages: records.map(\.redoSourceStorage),
         validateBeforeSubmit: validateBeforeSubmit,
         sourceSession: sourceSession
       )
@@ -323,7 +324,7 @@ struct ReorganizeSheet: View {
       SheetPicker(
         title: field.title,
         selection: Binding(
-          get: { viewModel.form.target_path },
+          get: { viewModel.targetDirectorySelection },
           set: { viewModel.selectTargetPath($0) }
         ),
         options: viewModel.targetDirectoryOptions,
@@ -334,11 +335,11 @@ struct ReorganizeSheet: View {
       SheetPicker(
         title: field.title,
         selection: Binding(
-          get: { viewModel.form.target_storage ?? "" },
-          set: { viewModel.form.target_storage = $0.isEmpty ? nil : $0 }
+          get: { viewModel.targetStorageSelection ?? "" },
+          set: { viewModel.selectTargetStorage($0.isEmpty ? nil : $0) }
         ),
         options: [PickerOption(title: "自动", value: "")]
-          + viewModel.storages.map { PickerOption(title: $0.name, value: $0.type) },
+          + viewModel.targetStorageOptions,
         unavailableMessage: viewModel.isLoading ? "正在加载…" : nil
       )
     case .transferType:
@@ -346,7 +347,7 @@ struct ReorganizeSheet: View {
         title: field.title,
         selection: Binding(
           get: { viewModel.form.transfer_type ?? "" },
-          set: { viewModel.form.transfer_type = $0.isEmpty ? nil : $0 }
+          set: { viewModel.selectTransferType($0.isEmpty ? nil : $0) }
         ),
         options: transferTypeOptions
       )

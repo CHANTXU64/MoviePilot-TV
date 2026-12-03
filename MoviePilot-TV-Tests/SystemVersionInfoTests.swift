@@ -9,7 +9,7 @@ final class SystemVersionInfoTests: XCTestCase {
     XCTAssertEqual(AppVersionInfo.displayAppVersion(shortVersion: "   "), "未知")
     XCTAssertEqual(AppVersionInfo.displayAppVersion(shortVersion: nil), "未知")
     XCTAssertEqual(AppVersionInfo.minimumCompatibleMoviePilotVersion, "v2.15.6")
-    XCTAssertEqual(AppVersionInfo.latestCompatibleMoviePilotVersion, "v3.2.14")
+    XCTAssertEqual(AppVersionInfo.latestCompatibleMoviePilotVersion, "v3.3.0")
   }
 
   func testProductionRegistryListsSourceReviewedVersions() {
@@ -21,6 +21,7 @@ final class SystemVersionInfoTests: XCTestCase {
         "v3.1.4", "v3.1.6", "v3.1.7", "v3.1.8", "v3.1.9", "v3.2.0", "v3.2.1", "v3.2.2", "v3.2.3",
         "v3.2.4", "v3.2.5", "v3.2.6", "v3.2.7", "v3.2.8", "v3.2.9",
         "v3.2.10", "v3.2.11", "v3.2.12", "v3.2.13", "v3.2.14",
+        "v3.2.15", "v3.2.16", "v3.2.17", "v3.2.18", "v3.3.0",
       ]
     )
     for version in BackendCompatibilityRegistry.current.versions {
@@ -93,7 +94,12 @@ final class SystemVersionInfoTests: XCTestCase {
       ("v3.2.11-1", .unregistered), ("v3.2.12", .registered), ("3.2.12", .registered),
       ("v3.2.12-1", .unregistered), ("v3.2.13", .registered), ("3.2.13", .registered),
       ("v3.2.13-1", .unregistered), ("v3.2.14", .registered), ("3.2.14", .registered),
-      ("v3.2.14-1", .newerThanRegistry), ("v3.2.1-beta", .unparseable),
+      ("v3.2.14-1", .unregistered), ("v3.2.15", .registered), ("3.2.15", .registered),
+      ("v3.2.15-1", .unregistered), ("v3.2.16", .registered), ("3.2.16", .registered),
+      ("v3.2.16-1", .unregistered), ("v3.2.17", .registered), ("3.2.17", .registered),
+      ("v3.2.17-1", .unregistered), ("v3.2.18", .registered), ("3.2.18", .registered),
+      ("v3.2.18-1", .unregistered), ("v3.3.0", .registered), ("3.3.0", .registered),
+      ("v3.3.0-1", .newerThanRegistry), ("v3.2.1-beta", .unparseable),
       ("v4.0.0", .newerThanRegistry),
     ]
     for (version, status) in cases {
@@ -109,7 +115,7 @@ final class SystemVersionInfoTests: XCTestCase {
       "当前后端版本：v2.15.5\nMoviePilot-TV 最早兼容 v2.15.6，低版本后端可能出现功能异常，建议升级后端。"
     )
 
-    for version in ["v3.0.8", "v3.2.15", "v4.0.0", "v3.2.1-beta", "v3.0.10-1-beta"] {
+    for version in ["v3.0.8", "v3.2.14-1", "v4.0.0", "v3.2.1-beta", "v3.0.10-1-beta"] {
       XCTAssertNil(BackendVersionWarning(backendVersion: version), "\(version) 不应弹窗")
     }
     XCTAssertNil(BackendVersionWarning(backendVersion: nil), "读不出版本号不弹窗")
@@ -120,8 +126,8 @@ final class SystemVersionInfoTests: XCTestCase {
     XCTAssertNil(BackendVersionStatusText.line(for: "v3.2.14"))
     XCTAssertNil(BackendVersionStatusText.line(for: nil))
     XCTAssertNil(BackendVersionStatusText.line(for: "   "))
-    XCTAssertEqual(BackendVersionStatusText.line(for: "v3.2.15"),
-      "当前连接的是较新的 MoviePilot v3.2.15，可能有兼容性问题")
+    XCTAssertEqual(BackendVersionStatusText.line(for: "v3.3.1"),
+      "当前连接的是较新的 MoviePilot v3.3.1，可能有兼容性问题")
     XCTAssertEqual(BackendVersionStatusText.line(for: "v3.0.8"),
       "当前连接的 MoviePilot v3.0.8 未经测试，可能有兼容性问题")
     XCTAssertEqual(

@@ -288,36 +288,40 @@ final class CompatibilityManifestServiceTests: XCTestCase {
     defer { defaults.removePersistentDomain(forName: suite) }
 
     let data = ManifestFixture.document([
-      (ManifestFixture.appSegment, ["v3.2.15", "v3.2.16"])
+      (ManifestFixture.appSegment, ["v3.3.1", "v3.3.2"])
     ])
     let model = SystemViewModel(
       apiService: service,
       appUpdateService: AppUpdateService(defaults: defaults, fetch: { nil }),
       manifestService: CompatibilityManifestService(defaults: defaults, fetch: { data }))
 
-    model.backendVersion = "v3.2.15"
-    XCTAssertEqual(model.latestCompatibleMoviePilotVersion, "v3.2.14", "拉取前用内置登记表")
+    model.backendVersion = "v3.3.1"
+    // 内置登记表会随版本推进，这里只要求“拉取前等于内置最新”，不写死具体号。
+    XCTAssertEqual(
+      model.latestCompatibleMoviePilotVersion,
+      AppVersionInfo.latestCompatibleMoviePilotVersion,
+      "拉取前用内置登记表")
     XCTAssertNotNil(model.backendVersionStatusLine, "未登记前应提示可能不兼容")
 
     await model.checkCompatibilityManifestIfNeeded()
 
-    XCTAssertEqual(model.latestCompatibleMoviePilotVersion, "v3.2.16", "设置页那行跟着远端清单更新")
+    XCTAssertEqual(model.latestCompatibleMoviePilotVersion, "v3.3.2", "设置页那行跟着远端清单更新")
     XCTAssertNil(model.backendVersionStatusLine, "远端已验证的版本不再显示未验证状态")
 
     // 数组中以前验证过的版本也要保留，不能因为登记了新版本就退回去。
-    model.backendVersion = "v3.2.16"
+    model.backendVersion = "v3.3.2"
     XCTAssertNil(model.backendVersionStatusLine)
 
     // 数组以外的中间版本仍按未登记显示。
-    model.backendVersion = "v3.2.17"
+    model.backendVersion = "v3.3.3"
     XCTAssertNotNil(model.backendVersionStatusLine)
 
     // 只影响展示：内置登记表和功能判断都不能被远端清单改写。
     XCTAssertEqual(
-      BackendCompatibilityRegistry.current.status(for: "v3.2.16"), .newerThanRegistry)
+      BackendCompatibilityRegistry.current.status(for: "v3.3.1"), .newerThanRegistry)
     XCTAssertNil(
       BackendVersionWarning(
-        backendVersion: "v3.2.16", registry: BackendCompatibilityRegistry.current))
+        backendVersion: "v3.3.1", registry: BackendCompatibilityRegistry.current))
   }
 }
 
