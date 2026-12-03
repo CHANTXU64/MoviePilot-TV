@@ -29,6 +29,20 @@ struct ContinueWatchingCard: View {
   /// 剧照加载失败后切换到 `fallbackURL` 重试。
   @State private var imageLoadFailed = false
 
+  /// 是否需要请调用方补图。除了没有剧照地址，也包括剧照地址存在但加载失败、
+  /// 且补图还没拿到的状态：卡片重新进入图片加载窗口时要再试一次。
+  nonisolated static func needsFallbackRequest(
+    stillURL: URL?, imageLoadFailed: Bool, fallbackURL: URL?, loadsImage: Bool
+  ) -> Bool {
+    loadsImage && fallbackURL == nil && (stillURL == nil || imageLoadFailed)
+  }
+
+  private var needsFallbackRequest: Bool {
+    Self.needsFallbackRequest(
+      stillURL: stillURL, imageLoadFailed: imageLoadFailed,
+      fallbackURL: fallbackURL, loadsImage: loadsImage)
+  }
+
   var body: some View {
     Button(action: action) {
       // 间距同 `MediaCard`：剧照聚焦向下长出的部分由标题下移让开，聚焦后留 5pt。
@@ -98,10 +112,10 @@ struct ContinueWatchingCard: View {
       if stillURL == nil, loadsImage { onImageUnavailable?() }
     }
     .onAppear {
-      if stillURL == nil, loadsImage { onImageUnavailable?() }
+      if needsFallbackRequest { onImageUnavailable?() }
     }
-    .onChange(of: loadsImage) { _, loads in
-      if stillURL == nil, loads { onImageUnavailable?() }
+    .onChange(of: loadsImage) { _, _ in
+      if needsFallbackRequest { onImageUnavailable?() }
     }
     .accessibilityHidden(true)
   }

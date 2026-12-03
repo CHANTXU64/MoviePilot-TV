@@ -50,6 +50,32 @@ final class TMDBJumpAlertPolicyTests: XCTestCase {
     XCTAssertFalse(handler.showTMDBNotFoundAlert, "识别失败不是没有匹配")
   }
 
+  /// 切走后旧识别才因网络错误失败：页面归属已失效，不能再弹失败提示。
+  func testRecognitionFailureAfterLeavingPageDoesNotNotify() async throws {
+    let service = try makeFailingService()
+    defer { APIService.removeURLProtocolForTesting(TMDBRecognitionFailureURLProtocol.self) }
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
+    defer { coordinator.retire() }
+    let handler = MediaActionHandler(apiService: service)
+    let attempt = handler.beginRecognition(
+      source: MediaActionSource(coordinator: coordinator, token: coordinator.sourceToken()))
+
+    coordinator.setStackPresentation(isSelected: false, scenePhase: .active)
+    for _ in 0..<50 where handler.isRecognizingTmdb {
+      try? await Task.sleep(for: .milliseconds(20))
+    }
+    XCTAssertFalse(attempt.canPublish)
+
+    _ = await handler.getTMDBJumpTarget(
+      for: MediaInfo(title: "这个杀手不太冷", type: "电影", year: "1994"),
+      useSharedMapping: false,
+      attempt: attempt)
+
+    XCTAssertEqual(handler.tmdbRecognitionFailureCount, 0, "离页后的失败不能再弹提示")
+    XCTAssertFalse(handler.showTMDBNotFoundAlert)
+  }
+
   /// 「搜索资源」这类会退回按标题搜索的调用方，识别失败时同样不打扰用户。
   func testRecognitionFailureSilentForSelfHealingCaller() async throws {
     let service = try makeFailingService()

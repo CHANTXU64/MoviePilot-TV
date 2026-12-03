@@ -1213,6 +1213,40 @@ final class ImageFallbackStoreTests: XCTestCase {
   }
 }
 
+/// 剧照加载失败且补图为空时，卡片重新进入图片窗口要再次请求补图。
+final class ContinueWatchingCardFallbackTests: XCTestCase {
+  func testNeedsFallbackRequestCoversFailedStillAndMissingFallback() {
+    let still = URL(string: "https://example.com/still.jpg")
+    let fallback = URL(string: "https://example.com/fallback.jpg")
+
+    XCTAssertTrue(
+      ContinueWatchingCard.needsFallbackRequest(
+        stillURL: nil, imageLoadFailed: false, fallbackURL: nil, loadsImage: true),
+      "没有剧照地址时要找补图"
+    )
+    XCTAssertTrue(
+      ContinueWatchingCard.needsFallbackRequest(
+        stillURL: still, imageLoadFailed: true, fallbackURL: nil, loadsImage: true),
+      "剧照地址存在但加载失败、补图仍为空时，重新进入窗口要再试"
+    )
+    XCTAssertFalse(
+      ContinueWatchingCard.needsFallbackRequest(
+        stillURL: still, imageLoadFailed: false, fallbackURL: nil, loadsImage: true),
+      "剧照还没失败，不要提前找补图"
+    )
+    XCTAssertFalse(
+      ContinueWatchingCard.needsFallbackRequest(
+        stillURL: still, imageLoadFailed: true, fallbackURL: fallback, loadsImage: true),
+      "已有补图不再重复请求"
+    )
+    XCTAssertFalse(
+      ContinueWatchingCard.needsFallbackRequest(
+        stillURL: still, imageLoadFailed: true, fallbackURL: nil, loadsImage: false),
+      "不在图片窗口时不请求"
+    )
+  }
+}
+
 private extension DispatchSemaphore {
   /// 在后台等门，不阻塞调用方的 MainActor。
   func waitAsync() async {

@@ -459,7 +459,9 @@ class MediaActionHandler: ObservableObject {
       } catch {
         // 网络/后端/解码失败不是"媒体不存在"：不弹「未识别」，改为提示识别失败，用户可以再按一次重试。
         Logger.error("TMDB 识别失败: \(error)")
-        if notifyWhenUnrecognized, apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled {
+        if notifyWhenUnrecognized, apiService.isSessionUnchanged(from: snapshot),
+          !Task.isCancelled, actionAttempt.canPublish
+        {
           tmdbRecognitionFailureCount &+= 1
         }
         return nil
