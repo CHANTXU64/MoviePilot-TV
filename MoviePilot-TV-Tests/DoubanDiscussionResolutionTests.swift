@@ -440,6 +440,45 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     }
     XCTAssertEqual(lookups.recognitionCalls.map(\.season), [1, 2])
     XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["26359270", "26853828"])
+
+    // 再切回第 1 季：仍应使用详情自带的不分季条目，不能继续显示第 2 季的评论。
+    lookups.recognitionResult = .success(nil)
+    viewModel.doubanSeasonDidChange(1)
+    try await waitUntil("切回第 1 季仍显示详情条目") {
+      viewModel.doubanChipTitle(for: .comment) == "短评 1"
+    }
+    XCTAssertEqual(lookups.recognitionCalls.map(\.season), [1, 2, 1])
+    XCTAssertEqual(
+      DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID),
+      ["26359270", "26853828", "26359270"])
+  }
+
+  /// 从第 2 季进来、第一次切到第 1 季：同样要回到详情自带的未分季条目，而不是保留第 2 季。
+  func testUnscopedDetailDoubanIDIsFallbackWhenStartingFromSecondSeason() async throws {
+    let lookups = FakeDoubanLookups()
+    lookups.recognitionResult = .success("26853828")
+    let detail = MediaInfo(
+      tmdb_id: 66732, douban_id: "26359270", source: "themoviedb", title: "怪奇物语", type: "电视剧",
+      rawPayload: ["number_of_seasons": .int(2)])
+    let routeMedia = MediaInfo(
+      tmdb_id: 66732, source: "themoviedb", title: "怪奇物语", type: "电视剧", season: 2)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups, origin: nil, routeMedia: routeMedia)
+    viewModel.applyFullDetail(detail)
+
+    try await waitUntil("从第 2 季进来先显示第 2 季条目") {
+      viewModel.doubanChipTitle(for: .comment) == "第2季 短评 1"
+    }
+    XCTAssertEqual(lookups.recognitionCalls.map(\.season), [2])
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["26853828"])
+
+    lookups.recognitionResult = .success(nil)
+    viewModel.doubanSeasonDidChange(1)
+    try await waitUntil("首次切到第 1 季显示详情条目") {
+      viewModel.doubanChipTitle(for: .comment) == "短评 1"
+    }
+    XCTAssertEqual(lookups.recognitionCalls.map(\.season), [2, 1])
+    XCTAssertEqual(
+      DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["26853828", "26359270"])
   }
 
   // MARK: - 失败与重试

@@ -33,10 +33,11 @@ final class EpisodeTrialService: ObservableObject {
   nonisolated static let libraryScanFallbackDelay: TimeInterval = 2 * 60
   /// 有本机试看订阅需要推进或收尾时，按这个间隔对账。
   nonisolated static let driveInterval = Duration.seconds(20)
-  /// 有单集下载百分比时每 3 秒刷新，其他进行中的状态每 10 秒刷新。
+  /// 单集下载有百分比时每 3 秒刷新。
   nonisolated static let downloadPollInterval = Duration.seconds(3)
+  /// 季包（包括能画百分比的资源包）、没有百分比的下载和等待整理/入库每 10 秒刷新。
   nonisolated static let activePollInterval = Duration.seconds(10)
-  /// 后台等待资源包、确认本集进度、等待入库、等待正式订阅或查询不确定时放慢。
+  /// 后台的季包下载、等待整理/入库、等待正式订阅或查询不确定时放慢到 60 秒。
   nonisolated static let slowPollInterval = Duration.seconds(60)
   /// 下载历史按时间倒序，最多往后翻这么多页。只用于尽力而为的查找。
   private static let historyPageLimit = 5
@@ -435,7 +436,9 @@ final class EpisodeTrialService: ObservableObject {
     isTracked(key) ? pollDelay(for: key, isVisible: false) : nil
   }
 
-  /// 下一次刷新前等多久；nil 表示没有要跟的事。后台等待资源包、确认进度或等待入库时放慢。
+  /// 下一次刷新前等多久；nil 表示没有要跟的事。
+  /// 单集有百分比 3 秒；季包（含可画百分比的资源包）、没有百分比的下载和等待整理/入库 10 秒；
+  /// 后台上述进行中状态统一 60 秒。季包每轮可能查多次整理记录和队列，不按 3 秒刷新。
   private func pollDelay(for key: String, isVisible: Bool) -> Duration? {
     let current = progress[key]
     guard isTracked(key) else {

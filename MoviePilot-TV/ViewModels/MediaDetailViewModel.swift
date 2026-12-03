@@ -1088,20 +1088,29 @@ class MediaDetailViewModel: ObservableObject {
     startDoubanRecommendIfNeeded()
   }
 
-  /// 解析没给出条目：已经有内容（上一季的评论）就保持原样，不隐藏、也不换失败卡；
-  /// 首次就没解析到才按失败卡或隐藏处理。
+  /// 解析没给出条目：详情自带的不分季条目对任何季都可用，优先于「沿用上一季」；
+  /// 否则从别的季切回来会继续显示上一季的评论。没有兜底时才保留上一季，首次没解析到才按失败卡处理。
   private func handleMissingDoubanResolution() {
+    // 详情给的未分季条目季号为空，适用于当前任何一季；上次可能已经显示了别的季的条目。
+    if lastResolutionSeason != 0, let fallback = episodeDetailDoubanSource, fallback.season == nil {
+      // 已经是这个兜底时不重拉内容；仍按开关补一次加载，和下面的保留分支一致。
+      if let current = doubanSourceBox.value, current.season == nil,
+        current.doubanID == fallback.doubanID
+      {
+        doubanResolutionFailed = false
+        startDoubanCommentIfEnabled()
+        startDoubanRecommendIfNeeded()
+        return
+      }
+      applyResolvedDoubanDiscussion(fallback)
+      return
+    }
     guard doubanSourceBox.value == nil else {
       // 保留上一季的条目：这时也要补上评论/推荐加载（例如换季时短评开关是关的，
       // 解析查不到后回来，区块得能显示出来）。
       doubanResolutionFailed = false
       startDoubanCommentIfEnabled()
       startDoubanRecommendIfNeeded()
-      return
-    }
-    // 第一次按季查不到时，可以显示详情给的未分季条目，季号仍为空。
-    if lastResolutionSeason != 0, let fallback = episodeDetailDoubanSource, fallback.season == nil {
-      applyResolvedDoubanDiscussion(fallback)
       return
     }
     discardDoubanSourceAfterFailedResolution()
