@@ -812,6 +812,9 @@ final class EpisodeTrialService: ObservableObject {
         in: queue, target: request.target, receipt: receipt)
       {
         observe(receipt, downloader: downloader, request: request, isOwnTrial: isOwnTrial)
+        // 外部接手也要把「整理中」写进下载跟踪：任务退出队列后如果整理历史暂时读不出来，
+        // 下一轮仍能按已确认阶段继续 fresh 查库，不能退回待确认。
+        confirmOrganizing(key: request.key, receipt: receipt)
         return .organizing
       }
     }

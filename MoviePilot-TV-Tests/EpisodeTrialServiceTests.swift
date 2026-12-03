@@ -1850,6 +1850,28 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  /// 外部接手的下载已经在整理时也要记下阶段；任务退出队列后历史读不出来，
+  /// 仍按已确认整理中继续 fresh 查库，入库后直接 ready。
+  func testExternalOrganizingDownloadKeepsConfirmedStageAfterHistoryFailure() async throws {
+    let availability = CachedAvailabilityBox()
+    try await withService(availability: { _, fresh in availability.read(fresh: fresh) }) {
+      _, service, _, request in
+      backend.addDownload(hash: "target-hash", progress: 42)
+      backend.moveToQueue("target-hash")
+      let adopting = await service.refresh(request)
+      XCTAssertEqual(adopting, .organizing)
+
+      backend.organize("target-hash", succeeded: true)
+      backend.failTransferHistory(true)
+      let stillOrganizing = await service.refresh(request)
+      XCTAssertEqual(stillOrganizing, .organizing, "外部接手后也要保留已确认的整理中")
+
+      availability.live = .playable(server: "测试媒体库")
+      let ready = await service.refresh(request)
+      XCTAssertEqual(ready, .ready(server: "测试媒体库"))
+    }
+  }
+
   func testCurrentSeasonPackCanAppearAfterTheFirstDownloaderQuery() async throws {
     try await withService { api, service, _, request in
       _ = try await api.fetchEpisodeTrialDownloadClients()
