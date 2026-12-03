@@ -202,6 +202,30 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertNil(eta.record(progress: 100, now: start.addingTimeInterval(180)), "已经下完")
   }
 
+  func testRemainingTimeExcludesObservedPauses() {
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    var eta = EpisodeTrialDownloadETA(source: .qbittorrent, selectedSize: 1_000)
+    XCTAssertNil(eta.record(progress: 50, now: start))
+    // 36 秒下了 10%，还剩 40%：144 秒。
+    XCTAssertEqual(eta.record(progress: 60, now: start.addingTimeInterval(36)), 144)
+    // 暂停 40 秒后恢复、进度还没动：暂停不算下载耗时，仍是 144 秒，不涨到 304 秒。
+    XCTAssertEqual(eta.record(progress: 60, now: start.addingTimeInterval(76)), 144)
+    // 第二段同样 36 秒下了 10%：72 秒有效下载时间，还剩 30%：108 秒。
+    XCTAssertEqual(eta.record(progress: 70, now: start.addingTimeInterval(112)), 108)
+  }
+
+  func testRemainingTimeExcludesPauseObservedBeforeProgressAdvanced() {
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    var eta = EpisodeTrialDownloadETA(source: .qbittorrent, selectedSize: 1_000)
+    XCTAssertNil(eta.record(progress: 50, now: start))
+    XCTAssertEqual(eta.record(progress: 60, now: start.addingTimeInterval(36)), 144)
+    // 暂停期间服务多次看到零速、进度没动；恢复时进度已经前进到 70%。
+    eta.notePaused(now: start.addingTimeInterval(56))
+    eta.notePaused(now: start.addingTimeInterval(76))
+    // 扣掉观测到的 40 秒停顿：有效下载 72 秒下了 20%，还剩 30%：108 秒。
+    XCTAssertEqual(eta.record(progress: 70, now: start.addingTimeInterval(112)), 108)
+  }
+
   func testRemainingTimeIsRoundedUpToMinutes() {
     XCTAssertEqual(EpisodeTrialDownloadETA.text(seconds: 0), "不到 1 分钟")
     XCTAssertEqual(EpisodeTrialDownloadETA.text(seconds: 59), "不到 1 分钟")
@@ -218,6 +242,16 @@ final class EpisodeEntryTests: XCTestCase {
 
     let complete = entry(.notOnServer, trial: trial(.downloadingResource(progress: 100)))
     XCTAssertEqual(complete.panel.detail, "资源包已下载 100%，下完还要整理和入库才能播放")
+  }
+
+  func testResourcePackWithoutReliablePercentSpinsAndStillSaysDownloading() {
+    let indicator = EpisodeEntry.trialIndicator(trial(.downloadingResource(progress: nil, speed: "1.5M/s")))
+    XCTAssertNil(indicator?.fraction, "整包百分比不能画成这一集的进度")
+    XCTAssertEqual(indicator?.label, "下载中 · 1.5M/s")
+    XCTAssertEqual(indicator?.accessibilityLabel, "资源包下载中 · 1.5M/s")
+
+    let downloading = entry(.notOnServer, trial: trial(.downloadingResource(progress: nil, speed: "1.5M/s")))
+    XCTAssertEqual(downloading.panel.detail, "资源包正在下载，当前 1.5M/s，下完还要整理和入库才能播放")
   }
 
   func testDownloadProgressIsClampedToTheRing() {
