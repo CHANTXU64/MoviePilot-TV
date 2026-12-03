@@ -1,0 +1,293 @@
+import Combine
+import Kingfisher
+import SwiftUI
+import UIKit
+import XCTest
+
+@testable import MoviePilot_TV
+
+final class MediaDetailBackgroundPresentationTests: XCTestCase {
+  func testDimFollowsPlaceholderOnlyBeforeBackdropIsDisplayed() {
+    XCTAssertEqual(
+      MediaDetailBackgroundPresentation.dimOpacity(
+        hasPlaceholder: true, backdrop: .initial, showingContentPage: false),
+      0.22
+    )
+    for (hasPlaceholder, backdrop, showingContentPage) in [
+      (false, MediaDetailBackdropPresentation.initial, false),
+      (true, .initial, true),
+      (true, .displayed, false),
+      (true, .restoring, false),
+    ] {
+      XCTAssertEqual(
+        MediaDetailBackgroundPresentation.dimOpacity(
+          hasPlaceholder: hasPlaceholder, backdrop: backdrop, showingContentPage: showingContentPage),
+        0
+      )
+    }
+  }
+}
+
+@MainActor
+final class MediaDetailEntryPlaceholderTests: XCTestCase {
+  func testMediaLibraryUsesDecodedThumbnailEvenWhenTheDetailURLDiffers() throws {
+    let service = APIService.isolatedTestingInstance()
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.6")
+    let origin = "https://media.example.invalid/\(UUID().uuidString).jpg"
+    let width = MediaCard.posterThumbnailMaxWidth(for: MediaCard.defaultPosterSize)
+    let original = try XCTUnwrap(service.getMediaServerPosterImageURL(image: origin, useCookies: true))
+    let thumbnail = try XCTUnwrap(service.getMediaServerPosterImageURL(
+      image: origin, useCookies: true, cardPosterPixelWidth: width))
+    XCTAssertNotEqual(original, thumbnail)
+
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackForeground(true)
+    defer { coordinator.retire() }
+    let card = decodedCard(at: thumbnail, in: coordinator.rootLifecycle, service: service)
+    let target = MediaInfo(tmdb_id: 456, source: "themoviedb", title: "媒体库详情", type: "电影")
+    let entry = try XCTUnwrap(coordinator.push(
+      target, loadingPosterURL: original, sourcePosterURLs: [thumbnail],
+      ifCurrent: coordinator.sourceToken()))
+    let lifecycle = coordinator.lifecycle(for: entry)
+    let placeholder = try XCTUnwrap(lifecycle.detailPlaceholder)
+    XCTAssertEqual(max(placeholder.size.width, placeholder.size.height), 320, accuracy: 1)
+
+    card.cancel()
+    lifecycle.setDetailBackdropVisible(true)
+    lifecycle.detailBackdropDidDecode()
+    lifecycle.setDetailBackdropVisible(false)
+    lifecycle.setDetailBackdropVisible(true)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)
+    lifecycle.revealFinalDetailPoster(urls: [])
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .initial)
+    XCTAssertTrue(lifecycle.detailPlaceholder === placeholder)
+  }
+
+  func testMediaLibraryUsesDisplayedFallbackWhenServerThumbnailIsMissing() throws {
+    let service = APIService.isolatedTestingInstance()
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackForeground(true)
+    defer { coordinator.retire() }
+    let fallback = temporaryPosterURL()
+    let card = decodedCard(at: fallback, in: coordinator.rootLifecycle, service: service)
+    defer { card.cancel() }
+    let target = MediaInfo(tmdb_id: 456, source: "themoviedb", title: "媒体库详情", type: "电影")
+    let entry = try XCTUnwrap(coordinator.push(
+      target, loadingPosterURL: temporaryPosterURL(), sourcePosterURLs: [temporaryPosterURL(), fallback],
+      ifCurrent: coordinator.sourceToken()))
+    XCTAssertNotNil(coordinator.lifecycle(for: entry).detailPlaceholder)
+  }
+
+  func testSubscriptionUsesDecodedCardBeforeDetailWithNoPosterPathLoads() async throws {
+    let service = APIService.isolatedTestingInstance()
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackForeground(true)
+    defer { coordinator.retire() }
+    let url = "https://image.example.invalid/\(UUID().uuidString).jpg"
+    let subscription = try JSONDecoder().decode(
+      Subscribe.self, from: Data("""
+        {"id":1,"name":"订阅详情","type":"电影","tmdbid":456,"poster":"\(url)"}
+        """.utf8))
+    let target = subscription.navigationMediaInfo()
+    XCTAssertNil(target.poster_path)
+    let poster = try XCTUnwrap(service.getSubscribePosterImageUrl(subscription))
+    let card = decodedCard(at: poster, in: coordinator.rootLifecycle, service: service)
+    defer { card.cancel() }
+
+    let entry = await MediaActionHandler(apiService: service).openMediaDetail(
+      target, in: coordinator, sourceToken: coordinator.sourceToken(), loadingPosterURL: poster)
+    let lifecycle = coordinator.lifecycle(for: try XCTUnwrap(entry))
+    XCTAssertNotNil(lifecycle.detailPlaceholder)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .initial)
+  }
+
+  func testDirectTargetUsesWarmEntryPosterBeforeTheFirstFrame() throws {
+    let service = APIService.isolatedTestingInstance()
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    defer { coordinator.retire() }
+    let entryURL = temporaryPosterURL()
+    let image = try XCTUnwrap(UIImage(systemName: "star"))
+    let key = service.imageSource(for: entryURL).cacheKey
+    let processor = MediaDetailPlaceholderImage.processor.identifier
+    let cache = KingfisherManager.shared.cache
+    cache.store(image, forKey: key, processorIdentifier: processor, toDisk: false)
+    defer { cache.removeImage(forKey: key, processorIdentifier: processor, fromDisk: false) }
+
+    let source = MediaInfo(bangumi_id: 123, source: "bangumi", title: "来源", type: "电影")
+    let target = MediaActionHandler.tmdbJumpTarget(for: source, tmdbId: 456)
+    let entry = coordinator.push(target, loadingPosterURL: entryURL)
+
+    let lifecycle = coordinator.lifecycle(for: entry)
+    XCTAssertTrue(lifecycle.detailPlaceholder === image)
+    lifecycle.revealFinalDetailPoster(urls: [temporaryPosterURL()])
+    XCTAssertTrue(lifecycle.detailPlaceholder === image, "最终只有海报时保持已经显示的入口占位")
+  }
+
+  func testColdHandoffUsesFinalPosterWithOriginalURLFallback() async throws {
+    let service = APIService.isolatedTestingInstance()
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
+    defer { coordinator.retire() }
+
+    let source = MediaInfo(bangumi_id: 123, source: "bangumi", title: "来源", type: "电影")
+    let target = MediaActionHandler.tmdbJumpTarget(for: source, tmdbId: 456)
+    let entry = try XCTUnwrap(coordinator.push(
+      source, loadingPosterURL: temporaryPosterURL(), ifCurrent: coordinator.sourceToken(),
+      awaitsTargetResolution: true))
+    let lifecycle = coordinator.lifecycle(for: entry)
+    XCTAssertNil(lifecycle.detailPlaceholder)
+
+    coordinator.startDetailTargetResolution(entryID: entry.id) { target }
+    await waitForHandoff(coordinator, entry: entry)
+    coordinator.detailTargetHandoffHostDidFocus(entryID: entry.id)
+
+    XCTAssertEqual(coordinator.detailTarget(for: entry)?.id, target.id)
+    XCTAssertTrue(coordinator.lifecycle(for: entry) === lifecycle)
+    XCTAssertNil(lifecycle.detailPlaceholder)
+    XCTAssertNil(target.poster_path)
+
+    let originalURL = try writePoster()
+    defer { try? FileManager.default.removeItem(at: originalURL) }
+    let posterShown = expectation(description: "最终海报解码后呈现")
+    let observer = lifecycle.$detailPlaceholder.compactMap { $0 }.first().sink { _ in
+      posterShown.fulfill()
+    }
+    // 详情目标本身没有卡片海报，完整详情的降尺寸 URL 失败后仍有原图。
+    lifecycle.revealFinalDetailPoster(urls: [temporaryPosterURL(), originalURL])
+    await fulfillment(of: [posterShown], timeout: 5)
+    withExtendedLifetime(observer) {}
+
+    let image = try XCTUnwrap(lifecycle.detailPlaceholder)
+    XCTAssertEqual(max(image.size.width, image.size.height), 320, accuracy: 1)
+    lifecycle.revealFinalDetailPoster(urls: [temporaryPosterURL()])
+    XCTAssertTrue(lifecycle.detailPlaceholder === image)
+  }
+
+  func testLateRemoteEntryPosterTakesPriorityOverTheDetailPoster() async throws {
+    try await assertLateRemoteEntryPosterIsUsed(afterRestoringBackdrop: false)
+  }
+
+  func testBackdropReloadFailureCanLoadTheEntryPosterWhenFirstFrameHadNone() async throws {
+    try await assertLateRemoteEntryPosterIsUsed(afterRestoringBackdrop: true)
+  }
+
+  private func assertLateRemoteEntryPosterIsUsed(afterRestoringBackdrop: Bool) async throws {
+    let service = APIService.isolatedTestingInstance()
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    defer { coordinator.retire() }
+    let entryURL = try XCTUnwrap(URL(string: "https://image.example.invalid/\(UUID().uuidString).jpg"))
+    let cache = KingfisherManager.shared.cache
+    let key = service.imageSource(for: entryURL).cacheKey
+    let processor = MediaDetailPlaceholderImage.processor.identifier
+    let portrait = makePoster(size: CGSize(width: 200, height: 320))
+    try await cache.store(portrait, forKey: key, processorIdentifier: processor)
+    defer { cache.removeImage(forKey: key, processorIdentifier: processor) }
+    try await cache.removeImage(forKey: key, processorIdentifier: processor, fromDisk: false)
+    XCTAssertEqual(cache.imageCachedType(forKey: key, processorIdentifier: processor), .disk)
+
+    let detailURL = try writePoster(size: CGSize(width: 600, height: 400))
+    defer { try? FileManager.default.removeItem(at: detailURL) }
+    let media = MediaInfo(tmdb_id: 456, source: "themoviedb", title: "详情", type: "电影")
+    let entry = coordinator.push(media, loadingPosterURL: entryURL)
+    let lifecycle = coordinator.lifecycle(for: entry)
+    XCTAssertNil(lifecycle.detailPlaceholder)
+    if afterRestoringBackdrop {
+      lifecycle.setDetailBackdropVisible(true)
+      lifecycle.detailBackdropDidDecode()
+      lifecycle.setDetailBackdropVisible(false)
+      lifecycle.setDetailBackdropVisible(true)
+      XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)
+    }
+
+    let posterShown = expectation(description: "晚到的入口海报优先作为占位")
+    let observer = lifecycle.$detailPlaceholder.compactMap { $0 }.first().sink { _ in
+      posterShown.fulfill()
+    }
+    // 在入口的磁盘缓存读取之前就确定没有大图，不能先显示可用的横版详情海报。
+    lifecycle.revealFinalDetailPoster(urls: [detailURL])
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .initial)
+    await fulfillment(of: [posterShown], timeout: 5)
+    withExtendedLifetime(observer) {}
+    let placeholder = try XCTUnwrap(lifecycle.detailPlaceholder)
+    XCTAssertGreaterThan(placeholder.size.height, placeholder.size.width)
+  }
+
+  func testTopShelfLocalPosterIsLoadedByEntryAndOnlyShownAsFinalFallback() async throws {
+    let service = APIService.isolatedTestingInstance()
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    defer { coordinator.retire() }
+    let url = try writePoster()
+    let detailURL = try writePoster(size: CGSize(width: 600, height: 400))
+    defer { try? FileManager.default.removeItem(at: url) }
+    defer { try? FileManager.default.removeItem(at: detailURL) }
+    let media = MediaInfo(tmdb_id: 42, source: "themoviedb", title: "直达", type: "电影")
+    let entry = ImageNavigationEntry(route: .media(media), loadingPosterURL: url, presentationStyle: .direct)
+
+    coordinator.openExternal(entry, startsMediaLoad: false)
+    let lifecycle = coordinator.lifecycle(for: entry)
+    XCTAssertNil(lifecycle.detailPlaceholder, "冷文件解码不阻塞入栈")
+    _ = await MediaDetailPlaceholderImage.load(
+      urls: [url], apiService: service, session: service.sessionSnapshot())
+    XCTAssertNil(lifecycle.detailPlaceholder, "目标背景未落定时不插入第二帧")
+    let posterShown = expectation(description: "本地海报可作最终画面")
+    let observer = lifecycle.$detailPlaceholder.compactMap { $0 }.first().sink { _ in
+      posterShown.fulfill()
+    }
+    lifecycle.revealFinalDetailPoster(urls: [detailURL])
+    await fulfillment(of: [posterShown], timeout: 5)
+    withExtendedLifetime(observer) {}
+    let image = try XCTUnwrap(lifecycle.detailPlaceholder)
+    XCTAssertGreaterThan(image.size.height, image.size.width, "已加载的本地封面优先")
+  }
+
+  private func temporaryPosterURL() -> URL {
+    FileManager.default.temporaryDirectory.appendingPathComponent("entry-poster-\(UUID().uuidString).png")
+  }
+
+  private func decodedCard(
+    at url: URL, in lifecycle: PageImageLifecycle, service: APIService
+  ) -> PageImageDemandLease {
+    let key = UUID().uuidString
+    let slot = lifecycle.retainedImageResource(for: key) {
+      PageImageSlot(
+        key: key, url: url,
+        processor: MediaCard.posterProcessor(for: MediaCard.defaultPosterSize), role: .content,
+        skipsMemoryCache: true, loadsDiskFileSynchronously: false, fadeDuration: 0,
+        performsImageRetrieval: false, lifecycle: lifecycle, apiService: service)
+    }
+    let lease = PageImageDemandLease()
+    let surface = PageManagedImageView()
+    lease.bind(to: slot, isEnabled: true)
+    slot.attach(surface, demandID: lease.id)
+    let image = makePoster(size: MediaCard.defaultPosterSize)
+    slot.acceptRetrievedImage(image)
+    XCTAssertTrue(surface.image === image)
+    slot.detach(surface)
+    return lease
+  }
+
+  private func writePoster(size: CGSize = CGSize(width: 400, height: 600)) throws -> URL {
+    let url = temporaryPosterURL()
+    try XCTUnwrap(makePoster(size: size).pngData()).write(to: url)
+    return url
+  }
+
+  private func makePoster(size: CGSize) -> UIImage {
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    let rect = CGRect(origin: .zero, size: size)
+    return UIGraphicsImageRenderer(size: rect.size, format: format).image { context in
+      UIColor.red.setFill()
+      context.fill(rect)
+    }
+  }
+
+  private func waitForHandoff(_ coordinator: ImageNavigationCoordinator, entry: ImageNavigationEntry) async {
+    let clock = ContinuousClock()
+    let deadline = clock.now + .seconds(3)
+    while !coordinator.isHandingOffDetailTarget(entryID: entry.id), clock.now < deadline {
+      try? await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertTrue(coordinator.isHandingOffDetailTarget(entryID: entry.id))
+  }
+}

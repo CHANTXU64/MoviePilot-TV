@@ -36,7 +36,6 @@ struct ImageNavigationDestination: View {
             preloadTask: preloadTask,
             routeID: entry.id,
             imageLifecycle: lifecycle,
-            loadingPosterURL: entry.loadingPosterURL,
             presentationStyle: entry.presentationStyle,
             allowsRequests: allowsRequests,
             isAwaitingDetailTarget: navigationCoordinator.isResolvingDetailTarget(

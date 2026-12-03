@@ -17,10 +17,9 @@ enum PageImageRole: String {
   case content
   case activePage
   case detailBackdrop
-  case detailBackdropFallback
 
   var isDetailBackdrop: Bool {
-    self == .detailBackdrop || self == .detailBackdropFallback
+    self == .detailBackdrop
   }
 }
 
@@ -100,6 +99,91 @@ final class PageImageLifecycle: ObservableObject {
     let key: String
     let image: UIImage
   }
+
+  /// 首屏占位随导航条目存活，详情目标和预载任务可以独立替换。
+  @Published private(set) var detailPlaceholder: UIImage?
+  @Published private(set) var detailBackdropPresentation: MediaDetailBackdropPresentation = .initial
+  private weak var detailImageService: APIService?
+  private var entryPosterURLs: [URL] = []
+  private var requestedPosterURLs: [URL] = []
+  private var preparedEntryPoster: UIImage?
+  /// 确认没有大图后允许显示入口海报。入口失败时再尝试这些详情海报地址。
+  private var finalPosterFallbackURLs: [URL]?
+  private var detailPosterTask: Task<Void, Never>?
+
+  fileprivate func prepareDetailPoster(
+    urls: [URL], cardImage: UIImage?, apiService: APIService, startsMediaLoad: Bool
+  ) {
+    detailImageService = apiService
+    entryPosterURLs = urls
+    guard startsMediaLoad || urls.first?.isFileURL == true else { return }
+    detailPlaceholder = cardImage.flatMap { MediaDetailPlaceholderImage.thumbnail(from: $0) }
+      ?? MediaDetailPlaceholderImage.cachedImage(for: urls, apiService: apiService)
+    startEntryPosterLoad()
+  }
+
+  fileprivate func startEntryPosterLoad() {
+    guard detailPlaceholder == nil, finalPosterFallbackURLs == nil else { return }
+    loadDetailPoster(urls: entryPosterURLs)
+  }
+
+  /// 最终没有大图时，底色可以升级成一张海报。已有的首屏占位保持原样。
+  func revealFinalDetailPoster(urls: [URL]) {
+    guard !isRemoved else { return }
+    if detailBackdropPresentation == .restoring {
+      detailBackdropPresentation = .initial
+    }
+    guard detailPlaceholder == nil, detailBackdropPresentation == .initial,
+      finalPosterFallbackURLs == nil
+    else { return }
+    let fallbackURLs = urls.filter { !entryPosterURLs.contains($0) }
+    guard !entryPosterURLs.isEmpty || !fallbackURLs.isEmpty else { return }
+    finalPosterFallbackURLs = fallbackURLs
+    if let preparedEntryPoster {
+      detailPlaceholder = preparedEntryPoster
+    } else if detailPosterTask == nil {
+      // 入口已读完但失败时直接尝试详情海报。入口仍在读时，等结果回来再决定是否回退。
+      let candidates = requestedPosterURLs == entryPosterURLs
+        ? fallbackURLs : entryPosterURLs + fallbackURLs
+      loadDetailPoster(urls: candidates)
+    }
+    preparedEntryPoster = nil
+  }
+
+  private func loadDetailPoster(urls: [URL]) {
+    guard !isRemoved, detailBackdropPresentation == .initial, detailPosterTask == nil,
+      !urls.isEmpty, requestedPosterURLs != urls, let detailImageService
+    else { return }
+    requestedPosterURLs = urls
+    let session = detailImageService.sessionSnapshot()
+    detailPosterTask = Task { [weak self] in
+      let image = await MediaDetailPlaceholderImage.load(
+        urls: urls, apiService: detailImageService, session: session)
+      guard !Task.isCancelled, let self, !self.isRemoved else { return }
+      self.detailPosterTask = nil
+      guard detailImageService.isSessionUnchanged(from: session) else { return }
+      if let fallbackURLs = self.finalPosterFallbackURLs {
+        if let image {
+          self.detailPlaceholder = image
+        } else if urls == self.entryPosterURLs {
+          self.loadDetailPoster(urls: fallbackURLs)
+        }
+      } else {
+        self.preparedEntryPoster = image
+      }
+    }
+  }
+
+  func detailBackdropDidDecode() {
+    guard !isRemoved, detailBackdropPresentation != .displayed else { return }
+    detailBackdropPresentation = .displayed
+    detailPosterTask?.cancel()
+    detailPosterTask = nil
+    preparedEntryPoster = nil
+    requestedPosterURLs = []
+    finalPosterFallbackURLs = nil
+  }
+
   private var stackObservers: [ObjectIdentifier: WeakPageImageStackObserver] = [:]
 
   init(id: UUID = UUID(), phase: PageImagePhase = .active) {
@@ -124,7 +208,12 @@ final class PageImageLifecycle: ObservableObject {
   func setDetailBackdropVisible(_ isVisible: Bool) {
     guard !isRemoved, isDetailBackdropVisible != isVisible else { return }
     isDetailBackdropVisible = isVisible
-    if !isVisible { detailBackdropPreview = nil }
+    if !isVisible {
+      detailBackdropPreview = nil
+      if detailBackdropPresentation == .displayed {
+        detailBackdropPresentation = .restoring
+      }
+    }
     for resource in imageResources.values where resource.role.isDetailBackdrop {
       updateImageResource(resource)
     }
@@ -141,12 +230,6 @@ final class PageImageLifecycle: ObservableObject {
     for key: String, role: PageImageRole, refreshesSameKey: Bool = false, makePreview: () -> UIImage?
   ) {
     guard !isRemoved, isDetailBackdropVisible, refreshesSameKey || detailBackdropPreview?.key != key else { return }
-    // 本地卡片在详情背景下方。只要主背景仍属于该页，转场也应使用它的小图。
-    if role == .detailBackdropFallback, let preview = detailBackdropPreview,
-      preview.role == .detailBackdrop, imageResources[preview.key] != nil
-    {
-      return
-    }
     guard let image = makePreview() else { return }
     detailBackdropPreview = (key, role, image)
   }
@@ -197,6 +280,18 @@ final class PageImageLifecycle: ObservableObject {
     imageResources[key] = resource
     updateImageResource(resource)
     return resource
+  }
+
+  /// 查找当前页面已经解码的卡片图，沿用图片 slot 的配置和受保护图片缓存身份。
+  fileprivate func decodedCardImage(for urls: [URL], apiService: APIService) -> UIImage? {
+    for url in urls {
+      let source = PageImageSlot.SourceIdentity(url: url, apiService: apiService)
+      for case let slot as PageImageSlot in imageResources.values
+      where slot.role == .content && slot.sourceIdentity == source {
+        if let image = slot.decodedImage { return image }
+      }
+    }
+    return nil
   }
 
   func discardRetainedImageResource(
@@ -253,11 +348,15 @@ final class PageImageLifecycle: ObservableObject {
   fileprivate func markRemoved() {
     guard !isRemoved else { return }
     isRemoved = true
+    detailPosterTask?.cancel()
+    detailPosterTask = nil
+    preparedEntryPoster = nil
   }
 
   /// Pop 动画结束后的终态。即使 SwiftUI 继续持有旧 destination，也会同步清空其图片 surface。
   fileprivate func finishRemoval() {
     detailBackdropPreview = nil
+    detailPlaceholder = nil
     update(
       phase: .released,
       isStackForeground: false,
@@ -279,7 +378,7 @@ final class PageImageLifecycle: ObservableObject {
     let isAllowed = switch resource.role {
     case .content: keepsContentImages
     case .activePage: keepsActivePageImages
-    case .detailBackdrop, .detailBackdropFallback: keepsDetailBackdrop
+    case .detailBackdrop: keepsDetailBackdrop
     }
     resource.setPageImageAllowed(isAllowed)
   }
@@ -518,6 +617,7 @@ final class ImageNavigationCoordinator: ObservableObject {
   func startDeferredMediaLoads() {
     for entry in entries {
       guard let state = detailStates[entry.id] else { continue }
+      lifecycles[entry.id]?.startEntryPosterLoad()
       state.preloadTask?.start(mode: state.startMode)
     }
   }
@@ -770,6 +870,7 @@ final class ImageNavigationCoordinator: ObservableObject {
   func push(
     _ media: MediaInfo,
     loadingPosterURL: URL? = nil,
+    sourcePosterURLs: [URL] = [],
     ifCurrent source: ImageNavigationSourceToken,
     awaitsTargetResolution: Bool = false
   ) -> ImageNavigationEntry? {
@@ -777,6 +878,7 @@ final class ImageNavigationCoordinator: ObservableObject {
     return push(
       .media(media),
       loadingPosterURL: loadingPosterURL,
+      sourcePosterURLs: sourcePosterURLs,
       awaitsTargetResolution: awaitsTargetResolution
     )
   }
@@ -872,12 +974,14 @@ final class ImageNavigationCoordinator: ObservableObject {
   private func push(
     _ route: ImageNavigationRoute,
     loadingPosterURL: URL? = nil,
+    sourcePosterURLs: [URL] = [],
     awaitsTargetResolution: Bool = false
   ) -> ImageNavigationEntry {
     let entry = ImageNavigationEntry(route: route, loadingPosterURL: loadingPosterURL)
     append(
       entry,
       startsMediaLoad: true,
+      sourcePosterURLs: sourcePosterURLs,
       awaitsTargetResolution: awaitsTargetResolution
     )
     return entry
@@ -886,12 +990,16 @@ final class ImageNavigationCoordinator: ObservableObject {
   private func append(
     _ entry: ImageNavigationEntry,
     startsMediaLoad: Bool,
+    sourcePosterURLs: [URL] = [],
     awaitsTargetResolution: Bool = false
   ) {
     guard !isRetired else { return }
+    let sourceLifecycle = topEntryID.flatMap { lifecycles[$0] } ?? rootLifecycle
     prepareEntry(
       entry,
       startsMediaLoad: startsMediaLoad,
+      sourceLifecycle: sourceLifecycle,
+      sourcePosterURLs: sourcePosterURLs,
       awaitsTargetResolution: awaitsTargetResolution
     )
     path.append(entry)
@@ -900,13 +1008,25 @@ final class ImageNavigationCoordinator: ObservableObject {
   private func prepareEntry(
     _ entry: ImageNavigationEntry,
     startsMediaLoad: Bool,
+    sourceLifecycle: PageImageLifecycle? = nil,
+    sourcePosterURLs: [URL] = [],
     awaitsTargetResolution: Bool = false
   ) {
     entries.append(entry)
-    lifecycles[entry.id] = PageImageLifecycle(id: entry.id)
+    let lifecycle = PageImageLifecycle(id: entry.id)
+    lifecycles[entry.id] = lifecycle
     navigationRevision &+= 1
 
     if case .media(let media) = entry.route, media.shouldPreloadDetail {
+      let images = media.imageURLs
+      let entryPoster = entry.loadingPosterURL ?? images.poster
+      let defaultPosterURLs = MediaDetailPlaceholderImage.urls(
+        primary: entryPoster, fallback: entryPoster == images.poster ? images.posterFallback : nil)
+      let posterURLs = sourcePosterURLs + defaultPosterURLs.filter { !sourcePosterURLs.contains($0) }
+      lifecycle.prepareDetailPoster(
+        urls: posterURLs,
+        cardImage: sourceLifecycle?.decodedCardImage(for: posterURLs, apiService: apiService),
+        apiService: apiService, startsMediaLoad: startsMediaLoad)
       // 确认任务归属的是“新条目仍是本栈当前页”这件事，而不是入栈前的来源页 token。
       let pendingToken = awaitsTargetResolution
         ? ImageNavigationSourceToken(

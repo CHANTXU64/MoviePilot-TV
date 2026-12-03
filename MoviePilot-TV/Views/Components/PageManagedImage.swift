@@ -174,6 +174,18 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
 
   let key: String
 
+  struct SourceIdentity: Equatable {
+    let configuration: String
+    let cacheKey: String
+
+    @MainActor
+    init(url: URL, apiService: APIService) {
+      configuration = apiService.imageConfigurationIdentity
+      cacheKey = apiService.imageSource(for: url).cacheKey
+    }
+  }
+
+  let sourceIdentity: SourceIdentity
   private let url: URL
   private let processor: any ImageProcessor
   let role: PageImageRole
@@ -191,7 +203,7 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
   private var surfaceDemandIDs: [ObjectIdentifier: UUID] = [:]
   private var demands: [UUID: Bool] = [:]
   private var pageImageAllowed = true
-  private var decodedImage: UIImage?
+  private(set) var decodedImage: UIImage?
   private var downloadTask: DownloadTask?
   private var isRetrieving = false
   private var generation: UInt = 0
@@ -208,9 +220,11 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
     fadeDuration: TimeInterval,
     scaleFactor: CGFloat? = nil,
     performsImageRetrieval: Bool = true,
-    lifecycle: PageImageLifecycle? = nil
+    lifecycle: PageImageLifecycle? = nil,
+    apiService: APIService = .shared
   ) {
     self.key = key
+    self.sourceIdentity = SourceIdentity(url: url, apiService: apiService)
     self.url = url
     self.processor = processor
     self.role = role
@@ -346,10 +360,6 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
     removeDeadSurfaces()
     let shouldLoad = shouldLoadImage
     if !shouldLoad {
-      // 主背景被替换时，仍在显示的本地卡片可以接替返回小图。
-      if role == .detailBackdropFallback, let decodedImage {
-        prepareBackdropPreviewIfNeeded(from: decodedImage)
-      }
       releaseDecodedImage()
     }
     if role.isDetailBackdrop, decodedImage == nil {
@@ -415,28 +425,17 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
       }
       surface.notifySuccess(for: key)
     }
+    if role.isDetailBackdrop { lifecycle?.detailBackdropDidDecode() }
   }
 
   /// 详情背景的缩略图：长边 320 像素并模糊过，放大到全屏也只是柔和的模糊背景，不会像马赛克。
   /// 返回详情页时先垫上，也直接用作第二页的模糊背景；模糊半径约合原图上 80 像素。
-  private static let backdropPreviewLongEdge: CGFloat = 320
-  private static let backdropPreviewBlurRadius: CGFloat = 10
   private static let backdropPreviewCrossfadeDuration: TimeInterval = 0.25
 
   private func prepareBackdropPreviewIfNeeded(from image: UIImage, refreshesSameKey: Bool = false) {
     guard role.isDetailBackdrop else { return }
     lifecycle?.prepareBackdropPreview(for: key, role: role, refreshesSameKey: refreshesSameKey) {
-      let longEdge = max(image.size.width, image.size.height)
-      guard longEdge > 0 else { return nil }
-      let ratio = min(1, Self.backdropPreviewLongEdge / longEdge)
-      let size = CGSize(width: image.size.width * ratio, height: image.size.height * ratio)
-      let format = UIGraphicsImageRendererFormat()
-      format.scale = 1
-      format.preferredRange = .standard
-      let thumbnail = UIGraphicsImageRenderer(size: size, format: format).image { _ in
-        image.draw(in: CGRect(origin: .zero, size: size))
-      }
-      return thumbnail.kf.blurred(withRadius: Self.backdropPreviewBlurRadius)
+      MediaDetailPlaceholderImage.thumbnail(from: image)
     }
   }
 
@@ -624,13 +623,12 @@ final class PageManagedImageView: UIImageView {
     fadeDuration: TimeInterval,
     scaleFactor: CGFloat?
   ) -> String {
-    let service = APIService.shared
-    let source = service.imageSource(for: url)
+    let source = PageImageSlot.SourceIdentity(url: url, apiService: .shared)
     let gridKey = gridImageDemandContext.map {
       "grid:\($0.listIdentity.id.uuidString):\($0.listIdentity.generation):\($0.itemID):\($0.itemIndex)"
     } ?? "grid:none"
     let scaleKey = scaleFactor.map { "\($0)" } ?? "default"
-    return "\(service.imageConfigurationIdentity)|\(source.cacheKey)|\(processor.identifier)|\(role.rawValue)|\(gridKey)|disk:\(loadsDiskFileSynchronously)|skip:\(skipsMemoryCache)|fade:\(fadeDuration)|scale:\(scaleKey)"
+    return "\(source.configuration)|\(source.cacheKey)|\(processor.identifier)|\(role.rawValue)|\(gridKey)|disk:\(loadsDiskFileSynchronously)|skip:\(skipsMemoryCache)|fade:\(fadeDuration)|scale:\(scaleKey)"
   }
 
   func detach() {

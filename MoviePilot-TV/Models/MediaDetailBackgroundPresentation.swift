@@ -1,0 +1,83 @@
+import Kingfisher
+import UIKit
+
+/// 焦点预载和导航条目用同一份 320 像素海报缓存。
+nonisolated enum MediaDetailPlaceholderImage {
+  static let longEdge: CGFloat = 320
+  static let blurRadius: CGFloat = 10
+
+  static var processor: any ImageProcessor {
+    DownsamplingImageProcessor(size: CGSize(width: longEdge, height: longEdge))
+      |> BlurImageProcessor(blurRadius: blurRadius)
+  }
+
+  /// 已解码的卡片或大图直接缩成预览，省去重新读取图片数据。
+  @MainActor
+  static func thumbnail(from image: UIImage) -> UIImage? {
+    let imageLongEdge = max(image.size.width, image.size.height)
+    guard imageLongEdge > 0 else { return nil }
+    let ratio = min(1, longEdge / imageLongEdge)
+    let size = CGSize(width: image.size.width * ratio, height: image.size.height * ratio)
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    format.preferredRange = .standard
+    let thumbnail = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+      image.draw(in: CGRect(origin: .zero, size: size))
+    }
+    return thumbnail.kf.blurred(withRadius: blurRadius)
+  }
+
+  static func urls(primary: URL?, fallback: URL?) -> [URL] {
+    [primary, fallback == primary ? nil : fallback].compactMap { $0 }
+  }
+
+  @MainActor
+  static func cachedImage(for urls: [URL], apiService: APIService) -> UIImage? {
+    let manager = KingfisherManager.shared
+    for url in urls {
+      let source = apiService.imageSource(for: url)
+      if let image = manager.cache.retrieveImageInMemoryCache(
+        forKey: source.cacheKey, options: imageOptions(for: url, apiService: apiService)
+      ) {
+        return image
+      }
+    }
+    return nil
+  }
+
+  @MainActor
+  static func load(
+    urls: [URL], apiService: APIService, session: APIServiceSessionSnapshot
+  ) async -> UIImage? {
+    for url in urls {
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return nil }
+      let result = try? await KingfisherManager.shared.retrieveImage(
+        with: apiService.imageSource(for: url), options: imageOptions(for: url, apiService: apiService))
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return nil }
+      if let result { return result.image }
+    }
+    return nil
+  }
+
+  @MainActor
+  private static func imageOptions(for url: URL, apiService: APIService) -> KingfisherOptionsInfo {
+    apiService.imageOptions(for: url) + [.processor(processor), .scaleFactor(1)]
+  }
+}
+
+nonisolated enum MediaDetailBackdropPresentation: Equatable {
+  case initial
+  case displayed
+  /// 从第二页返回，等被内存优化释放的大图重新解码。
+  case restoring
+}
+
+nonisolated enum MediaDetailBackgroundPresentation {
+  static func dimOpacity(
+    hasPlaceholder: Bool,
+    backdrop: MediaDetailBackdropPresentation,
+    showingContentPage: Bool
+  ) -> Double {
+    hasPlaceholder && backdrop == .initial && !showingContentPage ? 0.22 : 0
+  }
+}
