@@ -1022,7 +1022,7 @@ final class DynamicSourceBehaviorTests: XCTestCase {
     let mediaDestination = try XCTUnwrap(
       destinationSource.range(of: "MediaDetailContainerView(")
     )
-    XCTAssertTrue(destinationSource.contains("if let collectionID = media.collection_id"))
+    XCTAssertTrue(destinationSource.contains("if let collectionID = routeMedia.collection_id"))
     XCTAssertLessThan(collectionDestination.lowerBound, mediaDestination.lowerBound)
   }
 

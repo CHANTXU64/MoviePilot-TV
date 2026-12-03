@@ -183,3 +183,35 @@ extension View {
     }
   }
 }
+
+/// 识别类等待的轻量提示：短时间内结束就完全不出现；超过约 0.8 秒才显示一个居中裸转圈。
+/// 不压暗、不带可见文字、不拦截遥控器操作，原页面保持可见。
+/// 依据 HIG《Loading》尽快显示内容，以及《Progress indicators》不加标签、固定位置的写法；
+/// VoiceOver 仍保留一句说明，不靠可见文字传达。
+struct DelayedProgressOverlay: View {
+  nonisolated static let delay: Duration = .milliseconds(800)
+
+  let isActive: Bool
+  @State private var isVisible = false
+
+  var body: some View {
+    ZStack {
+      if isVisible {
+        ProgressView()
+          .transition(.opacity)
+      }
+    }
+    .allowsHitTesting(false)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("正在识别媒体信息")
+    .accessibilityHidden(!isVisible)
+    .task(id: isActive) {
+      guard isActive else {
+        withAnimation(.easeOut(duration: 0.15)) { isVisible = false }
+        return
+      }
+      guard (try? await Task.sleep(for: Self.delay)) != nil else { return }
+      withAnimation(.easeIn(duration: 0.15)) { isVisible = true }
+    }
+  }
+}

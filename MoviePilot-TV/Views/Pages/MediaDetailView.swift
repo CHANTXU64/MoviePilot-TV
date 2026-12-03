@@ -255,6 +255,9 @@ struct MediaDetailView: View {
   /// 由 ContainerView 传入，当第二页首行内容就绪时回写 true，控制 Loading 遮罩显隐
   @Binding var isContentReady: Bool
   let routeID: UUID
+  /// 本页面实例创建时呈现的媒体身份。目标交接会重建详情子树：
+  /// 来源页实例保留来源 id，新目标页实例保留目标 id，用它区分“被替换的旧页”和“交接后的新页”。
+  let pageMediaID: MediaInfo.ID
   @ObservedObject var imageLifecycle: PageImageLifecycle
   let loadingPosterURL: URL?
   let presentationStyle: MediaDetailPresentationStyle
@@ -284,12 +287,18 @@ struct MediaDetailView: View {
     return (nil, viewModel.isUsingPosterAsBackdrop)
   }
   let allowsRequests: Bool
+  /// 页面级请求（详情应用、订阅刷新、豆瓣、来源推荐、站点筛选）是否允许。
+  /// 默认详情入口确认 TMDB 目标期间为 false，目标落定后再启动，避免为将被替换的来源页白跑请求。
+  let allowsPageRequests: Bool
   /// 加载时保留可聚焦的按钮胶囊和内容占位，按钮操作等内容就绪后开放。
   /// 就绪后按钮文案和可变内容淡入，标题位置随实际简介和元数据的高度调整。
   let isEntryLoading: Bool
   /// 无障碍值用：详情加载失败后 isEntryLoading 仍为 true（没拿到完整详情），但画面已显示失败，不能再读「加载中」。
   private var isEntryStillLoading: Bool { isEntryLoading && !preloadTask.isDetailFailed }
   let entryStatusMessage: String?
+  /// 详情页接到首焦点后回调：目标交接期间由它撤掉跨子树存活的焦点宿主。
+  let onEntryFocusReady: () -> Void
+  private var pageRequestsAllowed: Bool { allowsRequests && allowsPageRequests }
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.openURL) private var openURL
   @State private var showContentPage = false
@@ -552,12 +561,15 @@ struct MediaDetailView: View {
     initialEpisodeSeason: Int? = nil,
     preloadTask: MediaPreloadTask, isContentReady: Binding<Bool>,
     routeID: UUID,
+    pageMediaID: MediaInfo.ID,
     imageLifecycle: PageImageLifecycle,
     loadingPosterURL: URL?,
     presentationStyle: MediaDetailPresentationStyle = .standard,
     allowsRequests: Bool = true,
+    allowsPageRequests: Bool = true,
     isEntryLoading: Bool = false,
-    entryStatusMessage: String? = nil
+    entryStatusMessage: String? = nil,
+    onEntryFocusReady: @escaping () -> Void = {}
   ) {
     let vm = MediaDetailViewModel(detail: detail, routeMedia: routeMedia)
     vm.libraryItemHint = libraryItemHint
@@ -567,13 +579,16 @@ struct MediaDetailView: View {
     self.preloadTask = preloadTask
     _isContentReady = isContentReady
     self.routeID = routeID
+    self.pageMediaID = pageMediaID
     self.imageLifecycle = imageLifecycle
     self.loadingPosterURL = loadingPosterURL
     self.initialEpisodeSeason = initialEpisodeSeason
     self.presentationStyle = presentationStyle
     self.isEntryLoading = isEntryLoading
     self.entryStatusMessage = entryStatusMessage
+    self.onEntryFocusReady = onEntryFocusReady
     self.allowsRequests = allowsRequests
+    self.allowsPageRequests = allowsPageRequests
   }
 
   nonisolated static let contentPageBackgroundFadeDuration: TimeInterval = 0.4
@@ -859,6 +874,9 @@ struct MediaDetailView: View {
           focusedButton = preferredHeaderFocus
         }
       }
+    }
+    .task(id: pageRequestsAllowed) {
+      guard pageRequestsAllowed else { return }
       // 如果 fullDetail 已经就绪（预加载命中），立即应用（网络加载自动在后台启动）
       hasRefreshedSubscriptionAfterFullDetail = await Self.applyReadyPreloadedDetail(
         from: preloadTask,
@@ -878,8 +896,8 @@ struct MediaDetailView: View {
       viewModel.loadDoubanDiscussionIfNeeded()
       viewModel.loadSourceRecommendationsIfNeeded()
     }
-    .task(id: allowsRequests) {
-      guard allowsRequests else { return }
+    .task(id: pageRequestsAllowed) {
+      guard pageRequestsAllowed else { return }
       // 会话准备好之前剧集行就报了季号：这里补一次解析。
       viewModel.loadDoubanDiscussionIfNeeded()
       viewModel.loadSourceRecommendationsIfNeeded()
@@ -893,8 +911,18 @@ struct MediaDetailView: View {
         await viewModel.refreshSubscriptionStatus()
       }
     }
+    .onChange(of: focusedButton) { _, value in
+      if value != nil {
+        onEntryFocusReady()
+      }
+    }
+    .onChange(of: isContentFocused) { _, focused in
+      if focused {
+        onEntryFocusReady()
+      }
+    }
     .onChange(of: scenePhase) { _, phase in
-      guard allowsRequests else { return }
+      guard pageRequestsAllowed else { return }
       Task { @MainActor in
         await Self.refreshActiveSubscriptionStatusOnSceneActivation(
           scenePhase: phase,
@@ -912,7 +940,7 @@ struct MediaDetailView: View {
     }
     // 完整详情就绪后应用并完成首行准备（背景图只给缓存命中留一点时间，见 `MediaPreloadTask.loadDetail`）。
     .onChange(of: preloadTask.isDetailReady) { _, isLoaded in
-      if isLoaded, allowsRequests, presentationStyle == .standard {
+      if isLoaded, pageRequestsAllowed, presentationStyle == .standard {
         Task { @MainActor in
           hasRefreshedSubscriptionAfterFullDetail = await Self.applyReadyPreloadedDetail(
             from: preloadTask,
@@ -940,7 +968,7 @@ struct MediaDetailView: View {
     // 电视剧首行是 season，由 preloadTask 异步加载，
     // 当分季数据实际加载完毕时通知 ViewModel（applyFullDetail 时可能尚未就绪）
     .onChange(of: preloadTask.isSeasonDataLoaded) { _, isLoaded in
-      if allowsRequests && isLoaded && canSubscribeMedia && !viewModel.isFirstRowReady
+      if pageRequestsAllowed && isLoaded && canSubscribeMedia && !viewModel.isFirstRowReady
         && viewModel.detail.type == "电视剧"
       {
         viewModel.isFirstRowReady = true
@@ -1005,7 +1033,7 @@ struct MediaDetailView: View {
     // 设置为晚到（例如启动后才拿到 BACKEND_VERSION）或详情后到时补发首屏请求；
     // 请求成功后 `loadDoubanDiscussionIfNeeded` 自己不会再重发。
     .onChange(of: canLoadDoubanDiscussion) { _, canLoad in
-      guard canLoad, allowsRequests else { return }
+      guard canLoad, pageRequestsAllowed else { return }
       viewModel.loadDoubanDiscussionIfNeeded()
     }
     // Top Shelf 直达等转场结束且详情位于栈顶再补写焦点，转场中的写入可能被丢弃并触发滚动。
@@ -1049,10 +1077,33 @@ struct MediaDetailView: View {
     }
   }
 
+  /// 目标交接会重建详情子树，旧来源页不会走 Pop，需要主动取消页面级任务。
+  /// 判定必须用“本页面实例创建时的媒体 id”而不是 `viewModel.detail.id`：
+  /// 目标页应用完整详情后 `detail.id` 会从 partial 变成 full，不能拿它和 partial 目标比较，
+  /// 否则新页面会在后续 onAppear/onDisappear（打开子页、切 Tab 返回）被误判成旧页并清空状态。
+  nonisolated static func shouldCancelReplacedSourcePage(
+    hasReplacedTarget: Bool,
+    effectiveTargetID: MediaInfo.ID?,
+    pageMediaID: MediaInfo.ID
+  ) -> Bool {
+    hasReplacedTarget && effectiveTargetID != pageMediaID
+  }
+
   private func handleRouteRemovalIfNeeded() {
-    guard imageLifecycle.isRemoved, !didReleaseAfterPop else { return }
-    didReleaseAfterPop = true
-    viewModel.cancelForPop()
+    if imageLifecycle.isRemoved {
+      guard !didReleaseAfterPop else { return }
+      didReleaseAfterPop = true
+      viewModel.cancelForPop()
+      return
+    }
+    // 目标交接替换整棵详情子树时不会走 Pop；只有被替换的来源页实例需要清理。
+    if Self.shouldCancelReplacedSourcePage(
+      hasReplacedTarget: navigationCoordinator.hasReplacedDetailTarget(entryID: routeID),
+      effectiveTargetID: navigationCoordinator.detailTarget(forEntryID: routeID)?.id,
+      pageMediaID: pageMediaID
+    ) {
+      viewModel.cancelForPop()
+    }
   }
 
   // MARK: - 订阅 UI 操作（业务逻辑委托给 ViewModel）
@@ -1520,9 +1571,15 @@ struct MediaDetailView: View {
               Button(action: {
                 guard allowsRequests, !isEntryLoading, tmdbJumpTask == nil else { return }
                 let navigationSource = navigationCoordinator.sourceToken()
+                let actionSource = MediaActionSource(
+                  coordinator: navigationCoordinator, token: navigationSource)
+                let attempt = mediaActionHandler.beginRecognition(source: actionSource)
                 let waitsForIdentification = isButtonLoading
                 tmdbJumpTask = Task {
-                  defer { tmdbJumpTask = nil }
+                  defer {
+                    tmdbJumpTask = nil
+                    mediaActionHandler.endRecognition(attempt)
+                  }
                   // 识别还没结束时等它的结果，不另起一次；按钮一直在转圈。
                   if waitsForIdentification { await preloadTask.waitForTMDBIdentification() }
                   guard !Task.isCancelled else { return }
@@ -1539,7 +1596,9 @@ struct MediaDetailView: View {
                     preloadTask.isTMDBUnrecognized(for: viewModel.detail)
                   {
                     // 刚等完的识别已按当前片名、年份和类型确认没有匹配，直接提示。
-                    mediaActionHandler.showTMDBNotFoundAlert = true
+                    if attempt.canPublish {
+                      mediaActionHandler.showTMDBNotFoundAlert = true
+                    }
                     target = nil
                   } else {
                     // 编号直接在条目上时按条目身份处理并带来源；否则优先用预载编号，
@@ -1551,7 +1610,8 @@ struct MediaDetailView: View {
                       mappingMedia: MediaActionHandler.mappingMedia(
                         for: viewModel.detail, card: preloadTask.partialMedia),
                       routeSourceSeason: MediaActionHandler.routeSourceSeason(
-                        for: viewModel.detail, card: preloadTask.partialMedia)
+                        for: viewModel.detail, card: preloadTask.partialMedia),
+                      attempt: attempt
                     )
                   }
                   if let target {

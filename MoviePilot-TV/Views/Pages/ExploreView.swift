@@ -120,7 +120,6 @@ private struct ExploreRootContent: View {
       subscriptionHandler = SubscriptionHandler()
     }
     .mediaSubscriptionAlerts(using: subscriptionHandler)
-    .mediaDetailPreparingOverlay(isPreparing: navigationCoordinator.isPreparingMediaDetail)
     .onAppear { viewModel.reloadLocalConfig() }
     .task(id: ExploreLoadKey(isSelected: isSelected, session: viewModel.editingSessionID)) {
       guard isSelected else { return }

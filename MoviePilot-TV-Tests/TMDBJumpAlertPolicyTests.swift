@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 
 @testable import MoviePilot_TV
@@ -111,9 +112,12 @@ final class TMDBJumpAlertCallSiteTests: XCTestCase {
     let homeView = try source("MoviePilot-TV/Views/Pages/HomeView.swift")
 
     XCTAssertTrue(
-      homeView.contains(
-        "for: info, notifyWhenUnrecognized: false, useSharedMapping: false)"),
+      homeView.contains("notifyWhenUnrecognized: false, useSharedMapping: false"),
       "Home「搜索资源」识别失败会自愈为标题搜索，必须显式不弹提示，且不为辅助映射多等查询"
+    )
+    XCTAssertTrue(
+      homeView.contains("attempt: attempt"),
+      "Home「搜索资源」的进度、弹窗和跳转必须共用同一次动作归属"
     )
     // 首页卡片按下即打开详情页，长按菜单不再有「TMDB详情页」，也就不再有默认弹提示的调用。
     XCTAssertFalse(homeView.contains("Label(\"TMDB详情页\""))
@@ -149,7 +153,8 @@ final class TMDBJumpReentrancyCallSiteTests: XCTestCase {
 
     XCTAssertTrue(detailView.contains("@State private var tmdbJumpTask: Task<Void, Never>?"))
     XCTAssertTrue(detailView.contains("!isEntryLoading, tmdbJumpTask == nil else { return }"))
-    XCTAssertTrue(detailView.contains("defer { tmdbJumpTask = nil }"))
+    XCTAssertTrue(detailView.contains("tmdbJumpTask = nil"))
+    XCTAssertTrue(detailView.contains("mediaActionHandler.endRecognition(attempt)"))
     XCTAssertTrue(detailView.contains("tmdbJumpTask?.cancel()"))
     XCTAssertTrue(detailView.contains("await preloadTask.waitForTMDBIdentification()"))
     XCTAssertFalse(detailView.contains(".disabled(isButtonLoading)"))
@@ -173,4 +178,43 @@ private final class TMDBRecognitionFailureURLProtocol: URLProtocol {
   }
 
   override func stopLoading() {}
+}
+
+/// 识别进度、未识别弹窗和跳转共用同一份动作归属：并发不误关，离页不误弹。
+@MainActor
+final class MediaActionAttemptTests: XCTestCase {
+  func testOverlappingRecognitionKeepsProgressUntilLastFinishes() {
+    let handler = MediaActionHandler()
+    let first = handler.beginRecognition(source: nil)
+    let second = handler.beginRecognition(source: nil)
+
+    XCTAssertTrue(handler.isRecognizingTmdb)
+    handler.endRecognition(first)
+    XCTAssertTrue(handler.isRecognizingTmdb, "先结束的动作不能关掉后一个的进度")
+
+    handler.endRecognition(second)
+    XCTAssertFalse(handler.isRecognizingTmdb)
+  }
+
+  func testLeavingPageInvalidatesAttemptAndSuppressesAlert() async {
+    let service = APIService.isolatedTestingInstance()
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
+    defer { coordinator.retire() }
+    let handler = MediaActionHandler(apiService: service)
+    let attempt = handler.beginRecognition(
+      source: MediaActionSource(coordinator: coordinator, token: coordinator.sourceToken()))
+
+    coordinator.setStackPresentation(isSelected: false, scenePhase: .active)
+    for _ in 0..<50 where handler.isRecognizingTmdb {
+      try? await Task.sleep(for: .milliseconds(20))
+    }
+
+    XCTAssertFalse(attempt.canPublish)
+    XCTAssertFalse(handler.isRecognizingTmdb, "离页后旧动作的进度必须撤下")
+
+    _ = await handler.getTMDBJumpTarget(
+      for: MediaInfo(title: "第二季", type: "电视剧"), attempt: attempt)
+    XCTAssertFalse(handler.showTMDBNotFoundAlert, "旧动作不能再把弹窗补到新页面上")
+  }
 }

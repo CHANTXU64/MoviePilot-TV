@@ -222,7 +222,6 @@ struct SearchView: View {
         subscriptionHandler = SubscriptionHandler()
       }
       .mediaSubscriptionAlerts(using: subscriptionHandler)
-      .mediaDetailPreparingOverlay(isPreparing: navigationCoordinator.isPreparingMediaDetail)
 
       // 使用原生搜索栏
       .searchable(text: $viewModel.query, placement: .automatic, prompt: "电影、节目、演职人员等")

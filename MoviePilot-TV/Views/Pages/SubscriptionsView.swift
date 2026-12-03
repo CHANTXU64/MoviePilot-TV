@@ -69,7 +69,6 @@ struct SubscriptionsView: View {
         }
       }
       .pageLoadingOverlay(viewModel.showsLoadingPlaceholder)
-      .mediaDetailPreparingOverlay(isPreparing: navigationCoordinator.isPreparingMediaDetail)
       .task(id: isSelected) {
         // 成为当前 Tab 时加载，之后每 10 秒刷新一次，跟上下载进度和状态变化。切走时任务取消，轮询不再在后台空转。
         guard isSelected else { return }

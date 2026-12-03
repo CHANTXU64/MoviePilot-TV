@@ -2431,6 +2431,33 @@ final class MediaMappingTests: XCTestCase {
     try configure(service, backendVersion: backendVersion, currentUser: searcher)
   }
 
+  /// 默认入口把点击时的会话快照传进查找；凭据刷新后排队执行的查找不能发出旧动作请求。
+  func testMappedTargetSkipsRequestWhenClickSessionIsStale() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    try configure(service, backendVersion: "v3.2.9")
+    let clickSnapshot = service.sessionSnapshot()
+    service.replaceSessionForTesting(
+      baseURL: "https://compatibility-endpoint-tests.local",
+      token: "refreshed-token",
+      currentUser: nil)
+    let item = MediaInfo(
+      douban_id: "123", source: "douban", media_id: "123",
+      title: "测试电影", type: "电影")
+
+    let target = try await MediaActionHandler.mappedTMDBTarget(
+      for: item, apiService: service, expectedSession: clickSnapshot)
+    XCTAssertNil(target)
+
+    let paths = await stub.requestPaths()
+    XCTAssertFalse(paths.contains("/api/v1/media/mapping"))
+    XCTAssertFalse(paths.contains("/api/v1/media/mapping/match"))
+  }
+
   func testFetchMediaMappingDecodesHitAndSendsContractQuery() async throws {
     installStub()
     defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
@@ -4089,16 +4116,19 @@ final class MediaMappingTests: XCTestCase {
     coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
     defer { coordinator.retire() }
 
-    let entry = await MediaActionHandler(apiService: service).openMediaDetail(
+    let opened = await MediaActionHandler(apiService: service).openMediaDetail(
       item, in: coordinator, sourceToken: coordinator.sourceToken(), loadingPosterURL: nil)
-    let route = try XCTUnwrap(entry?.route)
-    guard case .media(let target) = route else { return XCTFail("默认入口应打开媒体详情") }
+    let entry = try XCTUnwrap(opened)
+    XCTAssertEqual(coordinator.topEntryID, entry.id)
+    let settled = await waitForDetailSettled(coordinator, entry: entry)
+    let target = try XCTUnwrap(settled)
+    XCTAssertFalse(coordinator.isResolvingDetailTarget(entryID: entry.id))
 
     XCTAssertEqual(target.tmdb_id, 456)
     XCTAssertEqual(target.type, "电影")
     XCTAssertEqual(target.source, "tmdb")
     XCTAssertNil(target.douban_id)
-    XCTAssertEqual(coordinator.topEntryID, entry?.id)
+    XCTAssertEqual(coordinator.detailTarget(forEntryID: entry.id)?.tmdb_id, 456)
     let paths = await stub.requestPaths()
     XCTAssertTrue(paths.contains("/api/v1/media/mapping"))
     XCTAssertFalse(paths.contains("/api/v1/media/search"))
@@ -4122,12 +4152,16 @@ final class MediaMappingTests: XCTestCase {
     defer { coordinator.retire() }
     let handler = MediaActionHandler(apiService: service)
 
-    let entry = await handler.openMediaDetail(item, in: coordinator, sourceToken: coordinator.sourceToken(), loadingPosterURL: nil)
-    let route = try XCTUnwrap(entry?.route)
-    guard case .media(let target) = route else { return XCTFail("应回退到原来源详情页") }
+    let opened = await handler.openMediaDetail(
+      item, in: coordinator, sourceToken: coordinator.sourceToken(), loadingPosterURL: nil)
+    let entry = try XCTUnwrap(opened)
+    let settled = await waitForDetailSettled(coordinator, entry: entry)
+    let target = try XCTUnwrap(settled)
+    XCTAssertFalse(coordinator.isResolvingDetailTarget(entryID: entry.id))
 
     XCTAssertEqual(target.apiMediaId, item.apiMediaId)
     XCTAssertNil(target.tmdb_id)
+    XCTAssertFalse(coordinator.isResolvingDetailTarget(entryID: entry.id))
     XCTAssertFalse(handler.showTMDBNotFoundAlert)
     let paths = await stub.requestPaths()
     XCTAssertTrue(paths.contains("/api/v1/media/mapping/match"))
@@ -4145,7 +4179,11 @@ final class MediaMappingTests: XCTestCase {
     let service = APIService.isolatedTestingInstance()
     try configureSearcher(service, backendVersion: "v3.2.9")
     let matchGate = CompatibilityEndpointAsyncGate()
-    await stub.setMediaMappingMatchResponse(nil, waitFor: matchGate)
+    await stub.setMediaMappingMatchResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","tmdb_id":456,"tmdb_type":"tv"}}"#
+          .utf8),
+      waitFor: matchGate)
     let restoreSetting = overrideDefaultOpenTMDBDetail(true)
     defer { restoreSetting() }
     let item = MediaInfo(douban_id: "123", source: "douban", title: "测试剧", type: "电视剧")
@@ -4156,13 +4194,21 @@ final class MediaMappingTests: XCTestCase {
       apiService: service, openRecognitionTimeout: .milliseconds(60))
 
     let started = ContinuousClock.now
-    let entry = await handler.openMediaDetail(item, in: coordinator, sourceToken: coordinator.sourceToken(), loadingPosterURL: nil)
+    let opened = await handler.openMediaDetail(
+      item, in: coordinator, sourceToken: coordinator.sourceToken(), loadingPosterURL: nil)
+    let entry = try XCTUnwrap(opened)
     let elapsed = ContinuousClock.now - started
     defer { Task { await matchGate.open() } }
 
-    XCTAssertLessThan(elapsed, .seconds(2), "超时后必须立即回退，不能等 60 秒的查找")
-    let route = try XCTUnwrap(entry?.route)
-    guard case .media(let target) = route else { return XCTFail("应回退到原来源详情页") }
+    XCTAssertLessThan(elapsed, .seconds(2), "按下后必须立即入栈，不能等识别")
+    let settledTarget = await waitForDetailSettled(coordinator, entry: entry)
+    var target = try XCTUnwrap(settledTarget)
+    XCTAssertEqual(target.apiMediaId, item.apiMediaId)
+    XCTAssertNil(target.tmdb_id)
+    // 迟到结果不能再改页：放行后即使后端给出目标，也必须停在来源页。
+    await matchGate.open()
+    try? await Task.sleep(for: .milliseconds(200))
+    target = try XCTUnwrap(coordinator.detailTarget(forEntryID: entry.id))
     XCTAssertEqual(target.apiMediaId, item.apiMediaId)
     XCTAssertNil(target.tmdb_id)
   }
@@ -4287,10 +4333,12 @@ final class MediaMappingTests: XCTestCase {
     coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
     defer { coordinator.retire() }
 
-    let entry = await MediaActionHandler(apiService: service).openMediaDetail(
+    let opened = await MediaActionHandler(apiService: service).openMediaDetail(
       item, in: coordinator, sourceToken: coordinator.sourceToken(), loadingPosterURL: nil)
-    let route = try XCTUnwrap(entry?.route)
-    guard case .media(let target) = route else { return XCTFail("应打开 TMDB 详情页") }
+    let entry = try XCTUnwrap(opened)
+    let settled = await waitForDetailSettled(coordinator, entry: entry)
+    let target = try XCTUnwrap(settled)
+    XCTAssertFalse(coordinator.isResolvingDetailTarget(entryID: entry.id))
 
     XCTAssertEqual(target.tmdb_id, 456)
     XCTAssertEqual(target.tmdbSeasonHint, 3)
@@ -4320,10 +4368,12 @@ final class MediaMappingTests: XCTestCase {
     coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
     defer { coordinator.retire() }
 
-    let entry = await MediaActionHandler(apiService: service).openMediaDetail(
+    let opened = await MediaActionHandler(apiService: service).openMediaDetail(
       item, in: coordinator, sourceToken: coordinator.sourceToken())
-    let route = try XCTUnwrap(entry?.route)
-    guard case .media(let target) = route else { return XCTFail("应打开 TMDB 详情页") }
+    let entry = try XCTUnwrap(opened)
+    let settled = await waitForDetailSettled(coordinator, entry: entry)
+    let target = try XCTUnwrap(settled)
+    XCTAssertFalse(coordinator.isResolvingDetailTarget(entryID: entry.id))
 
     XCTAssertEqual(target.tmdb_id, 456)
     XCTAssertEqual(target.type, "电影")
@@ -4347,10 +4397,12 @@ final class MediaMappingTests: XCTestCase {
     coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
     defer { coordinator.retire() }
 
-    let entry = await MediaActionHandler(apiService: service).openMediaDetail(
+    let opened = await MediaActionHandler(apiService: service).openMediaDetail(
       item, in: coordinator, sourceToken: coordinator.sourceToken(), loadingPosterURL: nil)
-    let route = try XCTUnwrap(entry?.route)
-    guard case .media(let target) = route else { return XCTFail("应回退到原来源详情页") }
+    let entry = try XCTUnwrap(opened)
+    let settled = await waitForDetailSettled(coordinator, entry: entry)
+    let target = try XCTUnwrap(settled)
+    XCTAssertFalse(coordinator.isResolvingDetailTarget(entryID: entry.id))
 
     XCTAssertEqual(target.apiMediaId, item.apiMediaId)
     XCTAssertNil(target.tmdbSeasonHint)
@@ -4378,10 +4430,12 @@ final class MediaMappingTests: XCTestCase {
     coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
     defer { coordinator.retire() }
 
-    let entry = await MediaActionHandler(apiService: service).openMediaDetail(
+    let opened = await MediaActionHandler(apiService: service).openMediaDetail(
       item, in: coordinator, sourceToken: coordinator.sourceToken(), loadingPosterURL: nil)
-    let route = try XCTUnwrap(entry?.route)
-    guard case .media(let target) = route else { return XCTFail("应回退到原来源详情页") }
+    let entry = try XCTUnwrap(opened)
+    let settled = await waitForDetailSettled(coordinator, entry: entry)
+    let target = try XCTUnwrap(settled)
+    XCTAssertFalse(coordinator.isResolvingDetailTarget(entryID: entry.id))
 
     XCTAssertEqual(target.apiMediaId, item.apiMediaId)
     XCTAssertNil(target.tmdbSeasonHint)
@@ -4409,10 +4463,12 @@ final class MediaMappingTests: XCTestCase {
     coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
     defer { coordinator.retire() }
 
-    let entry = await MediaActionHandler(apiService: service).openMediaDetail(
+    let opened = await MediaActionHandler(apiService: service).openMediaDetail(
       item, in: coordinator, sourceToken: coordinator.sourceToken(), loadingPosterURL: nil)
-    let route = try XCTUnwrap(entry?.route)
-    guard case .media(let target) = route else { return XCTFail("应回退到原来源详情页") }
+    let entry = try XCTUnwrap(opened)
+    let settled = await waitForDetailSettled(coordinator, entry: entry)
+    let target = try XCTUnwrap(settled)
+    XCTAssertFalse(coordinator.isResolvingDetailTarget(entryID: entry.id))
 
     XCTAssertEqual(target.apiMediaId, item.apiMediaId)
     XCTAssertNil(target.tmdbSeasonHint)
@@ -4443,11 +4499,13 @@ final class MediaMappingTests: XCTestCase {
       try configureSearcher(service, backendVersion: "v3.2.9")
       let coordinator = ImageNavigationCoordinator(apiService: service)
       coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
-      let entry = await MediaActionHandler(apiService: service).openMediaDetail(
+      let opened = await MediaActionHandler(apiService: service).openMediaDetail(
         item, in: coordinator, sourceToken: coordinator.sourceToken(), loadingPosterURL: nil)
-      let route = try XCTUnwrap(entry?.route)
+      let entry = try XCTUnwrap(opened)
+      let settled = await waitForDetailSettled(coordinator, entry: entry)
+      let target = try XCTUnwrap(settled)
+      XCTAssertFalse(coordinator.isResolvingDetailTarget(entryID: entry.id))
       coordinator.retire()
-      guard case .media(let target) = route else { return XCTFail("应回退到原来源详情页") }
 
       let paths = await stub.requestPaths()
       XCTAssertTrue(paths.contains("/api/v1/media/mapping"))
@@ -4499,8 +4557,8 @@ final class MediaMappingTests: XCTestCase {
     XCTAssertNil(otherSeason, "回显了另一季，是别的季的关系")
   }
 
-  /// 同栈连续两次点击：第二次取消第一次后，第一次不得抢先入栈。
-  func testSecondSameStackClickWinsOverCancelledFirst() async throws {
+  /// 同一来源页面连续两次按下只入栈一次：第一次立即入栈后 token 失效，第二次被丢弃。
+  func testSecondPressOnSamePagePushesOnlyOnce() async throws {
     installStub()
     defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
     let stub = CompatibilityEndpointURLProtocol.stub
@@ -4517,32 +4575,25 @@ final class MediaMappingTests: XCTestCase {
       tmdb_id: 222, douban_id: "222", source: "douban", media_id: "222",
       title: "B", type: "电影")
     let handler = MediaActionHandler(apiService: service)
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
+    defer { coordinator.retire() }
 
-    for _ in 0..<20 {
-      let coordinator = ImageNavigationCoordinator(apiService: service)
-      coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
-      let firstToken = coordinator.sourceToken()
-      let secondToken = coordinator.sourceToken()
-      let first = Task {
-        await handler.openMediaDetail(
-          itemA, in: coordinator, sourceToken: firstToken)
-      }
-      let second = Task {
-        await handler.openMediaDetail(
-          itemB, in: coordinator, sourceToken: secondToken)
-      }
-      let firstEntry = await first.value
-      let secondEntry = await second.value
-      coordinator.retire()
+    let firstToken = coordinator.sourceToken()
+    let secondToken = coordinator.sourceToken()
+    let firstOpened = await handler.openMediaDetail(
+      itemA, in: coordinator, sourceToken: firstToken)
+    let firstEntry = try XCTUnwrap(firstOpened)
+    let secondEntry = await handler.openMediaDetail(
+      itemB, in: coordinator, sourceToken: secondToken)
 
-      XCTAssertNil(firstEntry)
-      let route = try XCTUnwrap(secondEntry?.route)
-      guard case .media(let target) = route else { return XCTFail("第二次点击应打开 B") }
-      XCTAssertEqual(target.tmdb_id, 222)
-    }
+    XCTAssertNil(secondEntry)
+    XCTAssertEqual(coordinator.topEntryID, firstEntry.id)
+    guard case .media(let target) = firstEntry.route else { return XCTFail("第一次按下应打开 A") }
+    XCTAssertEqual(target.tmdb_id, 111)
   }
 
-  /// 一个导航栈的慢识别不能吞掉另一个栈的详情点击。
+  /// 一个导航栈的慢识别不能吞掉另一个栈的详情点击；慢栈离页后取消，不把结果落到新页面。
   func testDefaultDetailOpenOnAnotherStackIsNotBlockedBySlowRecognition() async throws {
     installStub()
     defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
@@ -4570,34 +4621,31 @@ final class MediaMappingTests: XCTestCase {
     }
     let handler = MediaActionHandler(apiService: service)
 
-    let slowToken = coordinatorA.sourceToken()
-    let slowTask = Task {
-      await handler.openMediaDetail(
-        slowItem, in: coordinatorA, sourceToken: slowToken)
-    }
+    let slowOpened = await handler.openMediaDetail(
+      slowItem, in: coordinatorA, sourceToken: coordinatorA.sourceToken())
+    let slowEntry = try XCTUnwrap(slowOpened)
     await waitUntil(timeout: 3) {
       await stub.requestPaths().contains("/api/v1/media/mapping/match")
     }
-    XCTAssertTrue(coordinatorA.isPreparingMediaDetail)
-    XCTAssertFalse(coordinatorB.isPreparingMediaDetail)
+    XCTAssertTrue(coordinatorA.isResolvingDetailTarget(entryID: slowEntry.id))
     let started = ContinuousClock.now
-    let entry = await handler.openMediaDetail(
+    let opened = await handler.openMediaDetail(
       fastItem, in: coordinatorB, sourceToken: coordinatorB.sourceToken())
+    let entry = try XCTUnwrap(opened)
     let elapsed = ContinuousClock.now - started
 
     XCTAssertLessThan(elapsed, .seconds(1))
-    let route = try XCTUnwrap(entry?.route)
-    guard case .media(let target) = route else { return XCTFail("应打开 TMDB 详情页") }
+    XCTAssertFalse(coordinatorB.isResolvingDetailTarget(entryID: entry.id))
+    guard case .media(let target) = entry.route else { return XCTFail("应打开 TMDB 详情页") }
     XCTAssertEqual(target.tmdb_id, 999)
 
-    slowTask.cancel()
     coordinatorA.retire()
     await matchGate.open()
-    _ = await slowTask.value
-    XCTAssertFalse(coordinatorA.isPreparingMediaDetail)
+    try? await Task.sleep(for: .milliseconds(100))
+    XCTAssertNil(coordinatorA.detailTarget(forEntryID: slowEntry.id))
   }
 
-  /// 来源导航栈离开时立即结束等待，不把进度提示留到识别返回。
+  /// 来源导航栈离开时立即结束待确认，不把结果留到新页面。
   func testDefaultDetailOpenStopsWaitingWhenSourceLeaves() async throws {
     installStub()
     defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
@@ -4619,25 +4667,342 @@ final class MediaMappingTests: XCTestCase {
     }
     let handler = MediaActionHandler(apiService: service)
 
-    let openToken = coordinator.sourceToken()
-    let openTask = Task {
-      await handler.openMediaDetail(item, in: coordinator, sourceToken: openToken)
-    }
+    let opened = await handler.openMediaDetail(
+      item, in: coordinator, sourceToken: coordinator.sourceToken())
+    let entry = try XCTUnwrap(opened)
     await waitUntil(timeout: 3) {
       await stub.requestPaths().contains("/api/v1/media/mapping/match")
     }
+    XCTAssertTrue(coordinator.isResolvingDetailTarget(entryID: entry.id))
     let started = ContinuousClock.now
     coordinator.retire()
-    _ = await openTask.value
+    _ = await matchGate.open()
+    try? await Task.sleep(for: .milliseconds(100))
     let elapsed = ContinuousClock.now - started
 
     XCTAssertLessThan(elapsed, .seconds(1))
     XCTAssertNil(coordinator.topEntryID)
-    await matchGate.open()
+    XCTAssertNil(coordinator.detailTarget(forEntryID: entry.id))
   }
 
-  /// 外层任务被取消时，内层等待和遮罩要跟着结束。
-  func testCancellingCallerStopsDefaultDetailWait() async throws {
+  /// 映射确认后、真正换页前如果会话凭据刷新，不能把上一会话确认的目标提交到新会话。
+  func testSessionRefreshDuringHandoffDoesNotCommitTarget() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    try configureSubscriber(service, backendVersion: "v3.2.9")
+    await stub.setMediaMappingResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"movie","tmdb_id":456,"tmdb_type":"movie"}}"#
+          .utf8))
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
+    defer { restoreSetting() }
+    let item = MediaInfo(douban_id: "123", source: "douban", title: "测试电影", type: "电影")
+    let coordinator = ImageNavigationCoordinator(
+      apiService: service, detailHandoffHostFocusFallback: .milliseconds(200))
+    coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
+    defer { coordinator.retire() }
+
+    let opened = await MediaActionHandler(apiService: service).openMediaDetail(
+      item, in: coordinator, sourceToken: coordinator.sourceToken())
+    let entry = try XCTUnwrap(opened)
+    await waitUntil(timeout: 3) {
+      coordinator.isHandingOffDetailTarget(entryID: entry.id)
+    }
+    XCTAssertTrue(coordinator.isHandingOffDetailTarget(entryID: entry.id))
+    // 交接尚未提交：此时仍显示来源，会话刷新必须让这次提交失效。
+    XCTAssertNil(coordinator.detailTarget(forEntryID: entry.id)?.tmdb_id)
+
+    // 同账号刷新凭据：uiIdentity 不变、会话 epoch 变化，导航栈保留。
+    let refreshed = Token(
+      access_token: "refreshed-token", token_type: "bearer",
+      super_user: FlexibleBool(false), permissions: ["subscribe": true],
+      user_id: 42, user_name: "subscriber", avatar: nil)
+    service.replaceSessionForTesting(
+      baseURL: "https://compatibility-endpoint-tests.local",
+      token: refreshed.access_token,
+      currentUser: refreshed)
+    try? await Task.sleep(for: .milliseconds(300))
+
+    XCTAssertFalse(coordinator.isHandingOffDetailTarget(entryID: entry.id))
+    XCTAssertNil(coordinator.detailTarget(forEntryID: entry.id)?.tmdb_id)
+    XCTAssertEqual(
+      coordinator.detailTarget(forEntryID: entry.id)?.apiMediaId, item.apiMediaId)
+    XCTAssertFalse(coordinator.isResolvingDetailTarget(entryID: entry.id))
+  }
+
+  /// 真实深链入口接管：来源 Tab 的确认还没返回时，ContentViewModel 收到 Top Shelf 深链。
+  /// 旧查找迟到返回有效目标也不能改来源页；新栈的详情属于深链入口。
+  func testTopShelfDeepLinkEntryTakesOverPendingConfirmOnAnotherTab() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    let user = Token(
+      access_token: "token", token_type: "bearer",
+      super_user: FlexibleBool(false), permissions: ["discovery": true],
+      user_id: 44, user_name: "shelf", avatar: nil)
+    try configure(service, backendVersion: "v3.2.9", currentUser: user)
+    let matchGate = CompatibilityEndpointAsyncGate()
+    await stub.setMediaMappingMatchResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","tmdb_id":456,"tmdb_type":"tv"}}"#
+          .utf8),
+      waitFor: matchGate)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
+    defer { restoreSetting() }
+    let slowItem = MediaInfo(douban_id: "123", source: "douban", title: "测试剧", type: "电视剧")
+    let model = ContentViewModel(
+      apiService: service,
+      compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    model.isPreparingStartupSession = false
+    model.selectedTab = .home
+    model.recommendNavigation.setStackPresentation(isSelected: true, scenePhase: .active)
+
+    let opened = await MediaActionHandler(apiService: service).openMediaDetail(
+      slowItem,
+      in: model.recommendNavigation,
+      sourceToken: model.recommendNavigation.sourceToken())
+    let slowEntry = try XCTUnwrap(opened)
+    await waitUntil(timeout: 3) {
+      await stub.requestPaths().contains("/api/v1/media/mapping/match")
+    }
+    XCTAssertTrue(model.recommendNavigation.isResolvingDetailTarget(entryID: slowEntry.id))
+
+    let payload = TopShelfRoutePayload(
+      sessionID: service.session.imageNamespace,
+      entryOrigin: .explore,
+      source: "themoviedb",
+      mediaID: nil,
+      mediaIDPrefix: nil,
+      tmdbID: 777,
+      doubanID: nil,
+      bangumiID: nil,
+      anilistID: nil,
+      imdbID: nil,
+      tvdbID: nil,
+      title: "主屏条目",
+      type: "电影",
+      year: "2026",
+      season: nil,
+      posterPath: nil,
+      collectionID: nil)
+    let router = TopShelfNavigationRouter(store: nil)
+    let opening = model.handleTopShelfURL(
+      try TopShelfDeepLink.url(for: payload), router: router)
+
+    XCTAssertEqual(opening, .accepted)
+    XCTAssertEqual(model.selectedTab, .explore)
+    let shelfEntryID = try XCTUnwrap(model.topShelfRoute?.id)
+    XCTAssertEqual(model.exploreNavigation.topEntryID, shelfEntryID)
+
+    await matchGate.open()
+    try? await Task.sleep(for: .milliseconds(200))
+
+    XCTAssertEqual(model.exploreNavigation.topEntryID, shelfEntryID)
+    XCTAssertFalse(model.recommendNavigation.isResolvingDetailTarget(entryID: slowEntry.id))
+    XCTAssertEqual(
+      model.recommendNavigation.detailTarget(forEntryID: slowEntry.id)?.apiMediaId,
+      slowItem.apiMediaId)
+  }
+
+  /// 目标交接后返回列表：焦点预载抑制键应是列表上的来源卡，而不是 TMDB 目标。
+  func testTargetHandoffPopSuppressesSourceCardFocusPreload() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    try configureSubscriber(service, backendVersion: "v3.2.9")
+    await stub.setMediaMappingResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"movie","tmdb_id":456,"tmdb_type":"movie"}}"#
+          .utf8))
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
+    defer { restoreSetting() }
+    let item = MediaInfo(douban_id: "123", source: "douban", title: "测试电影", type: "电影")
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
+    defer { coordinator.retire() }
+
+    let opened = await MediaActionHandler(apiService: service).openMediaDetail(
+      item, in: coordinator, sourceToken: coordinator.sourceToken())
+    let entry = try XCTUnwrap(opened)
+    let settled = await waitForDetailSettled(coordinator, entry: entry)
+    let target = try XCTUnwrap(settled)
+    XCTAssertEqual(target.tmdb_id, 456)
+    XCTAssertFalse(coordinator.isResolvingDetailTarget(entryID: entry.id))
+
+    coordinator.path.removeLast()
+    XCTAssertTrue(
+      service.mediaPreloader.isFocusPreloadSuppressed(for: item.id, stackID: coordinator.id),
+      "返回列表后应抑制来源卡的焦点预载"
+    )
+  }
+
+  /// 来源栈确认未返回时切到另一个 Tab 并打开 Top Shelf 深链：
+  /// 来源栈失去交互后只回退来源，迟到结果不能改页，也不能碰新栈的预载。
+  func testTopShelfDeepLinkOnAnotherStackSettlesPendingSourceWithoutTouchingNewStack() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    try configureSearcher(service, backendVersion: "v3.2.9")
+    let matchGate = CompatibilityEndpointAsyncGate()
+    await stub.setMediaMappingMatchResponse(nil, waitFor: matchGate)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
+    defer { restoreSetting() }
+    let slowItem = MediaInfo(douban_id: "123", source: "douban", title: "测试剧", type: "电视剧")
+    let shelfItem = MediaInfo(
+      tmdb_id: 777, source: "themoviedb", title: "主屏条目", type: "电影")
+    let sourceCoordinator = ImageNavigationCoordinator(apiService: service)
+    let shelfCoordinator = ImageNavigationCoordinator(apiService: service)
+    sourceCoordinator.setStackPresentation(isSelected: true, scenePhase: .active)
+    shelfCoordinator.setStackPresentation(isSelected: false, scenePhase: .active)
+    defer {
+      sourceCoordinator.retire()
+      shelfCoordinator.retire()
+      Task { await matchGate.open() }
+    }
+    let handler = MediaActionHandler(apiService: service)
+
+    let opened = await handler.openMediaDetail(
+      slowItem, in: sourceCoordinator, sourceToken: sourceCoordinator.sourceToken())
+    let slowEntry = try XCTUnwrap(opened)
+    await waitUntil(timeout: 3) {
+      await stub.requestPaths().contains("/api/v1/media/mapping/match")
+    }
+    XCTAssertTrue(sourceCoordinator.isResolvingDetailTarget(entryID: slowEntry.id))
+
+    // 用户切到另一个 Tab：来源栈失去交互；待确认立即结算到来源，不再等请求或超时。
+    sourceCoordinator.setStackPresentation(isSelected: false, scenePhase: .active)
+    XCTAssertFalse(sourceCoordinator.isResolvingDetailTarget(entryID: slowEntry.id))
+    XCTAssertEqual(
+      sourceCoordinator.detailTarget(forEntryID: slowEntry.id)?.apiMediaId,
+      slowItem.apiMediaId)
+    shelfCoordinator.setStackPresentation(isSelected: true, scenePhase: .active)
+    let shelfEntry = ImageNavigationEntry(
+      route: .media(shelfItem), presentationStyle: .direct)
+    shelfCoordinator.openExternal(shelfEntry, startsMediaLoad: true)
+
+    await matchGate.open()
+    try? await Task.sleep(for: .milliseconds(100))
+
+    XCTAssertEqual(shelfCoordinator.topEntryID, shelfEntry.id)
+    XCTAssertNotNil(shelfCoordinator.preloadTask(for: shelfEntry))
+    // 来源栈已不交互：确认只回退来源，不改页。
+    XCTAssertFalse(sourceCoordinator.isResolvingDetailTarget(entryID: slowEntry.id))
+    XCTAssertEqual(
+      sourceCoordinator.detailTarget(forEntryID: slowEntry.id)?.apiMediaId,
+      slowItem.apiMediaId)
+    // 来源页仍在后台栈里，它的预载 owner 不应被新栈的深链释放。
+    XCTAssertNotNil(sourceCoordinator.preloadTask(for: slowEntry))
+  }
+
+  /// 另一个栈的确认还没返回时打开 Top Shelf 深链：旧确认取消，当前详情、焦点交接与预载都属于新入口。
+  func testTopShelfExternalEntryCancelsPendingDetailResolution() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    try configureSearcher(service, backendVersion: "v3.2.9")
+    let matchGate = CompatibilityEndpointAsyncGate()
+    await stub.setMediaMappingMatchResponse(nil, waitFor: matchGate)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
+    defer { restoreSetting() }
+    let slowItem = MediaInfo(douban_id: "123", source: "douban", title: "测试剧", type: "电视剧")
+    let shelfItem = MediaInfo(
+      tmdb_id: 777, source: "themoviedb", title: "主屏条目", type: "电影")
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
+    defer {
+      coordinator.retire()
+      Task { await matchGate.open() }
+    }
+    let handler = MediaActionHandler(apiService: service)
+
+    let opened = await handler.openMediaDetail(
+      slowItem, in: coordinator, sourceToken: coordinator.sourceToken())
+    let slowEntry = try XCTUnwrap(opened)
+    await waitUntil(timeout: 3) {
+      await stub.requestPaths().contains("/api/v1/media/mapping/match")
+    }
+    XCTAssertTrue(coordinator.isResolvingDetailTarget(entryID: slowEntry.id))
+
+    let shelfEntry = ImageNavigationEntry(
+      route: .media(shelfItem), presentationStyle: .direct)
+    coordinator.openExternal(shelfEntry, startsMediaLoad: true)
+
+    XCTAssertEqual(coordinator.topEntryID, shelfEntry.id)
+    XCTAssertNil(coordinator.detailTarget(forEntryID: slowEntry.id))
+    XCTAssertNotNil(coordinator.preloadTask(for: shelfEntry))
+
+    await matchGate.open()
+    try? await Task.sleep(for: .milliseconds(100))
+    XCTAssertEqual(coordinator.topEntryID, shelfEntry.id)
+    XCTAssertNil(coordinator.detailTarget(forEntryID: slowEntry.id))
+  }
+
+  /// 确认期间 Pop：确认任务取消，来源预载 owner 释放，迟到结果不改页。
+  func testPopWhilePendingCancelsDetailResolution() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    try configureSearcher(service, backendVersion: "v3.2.9")
+    let matchGate = CompatibilityEndpointAsyncGate()
+    await stub.setMediaMappingMatchResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","tmdb_id":456,"tmdb_type":"tv"}}"#
+          .utf8),
+      waitFor: matchGate)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
+    defer { restoreSetting() }
+    let item = MediaInfo(douban_id: "123", source: "douban", title: "测试剧", type: "电视剧")
+    let coordinator = ImageNavigationCoordinator(
+      apiService: service, removedLifecycleRetention: .milliseconds(20))
+    coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
+    defer {
+      coordinator.retire()
+      Task { await matchGate.open() }
+    }
+    let handler = MediaActionHandler(apiService: service)
+
+    let opened = await handler.openMediaDetail(
+      item, in: coordinator, sourceToken: coordinator.sourceToken())
+    let entry = try XCTUnwrap(opened)
+    await waitUntil(timeout: 3) {
+      await stub.requestPaths().contains("/api/v1/media/mapping/match")
+    }
+    XCTAssertTrue(coordinator.isResolvingDetailTarget(entryID: entry.id))
+
+    coordinator.path.removeLast()
+    XCTAssertNil(coordinator.topEntryID)
+    await matchGate.open()
+    await waitUntil(timeout: 3) {
+      coordinator.detailTarget(forEntryID: entry.id) == nil
+    }
+    XCTAssertNil(coordinator.detailTarget(forEntryID: entry.id))
+    await waitUntil(timeout: 3) {
+      service.mediaPreloader.peekTask(for: item) == nil
+    }
+    XCTAssertNil(service.mediaPreloader.peekTask(for: item))
+  }
+
+  /// 映射响应被卡住时，按下也必须立即入栈并显示来源页；不能等识别返回才转场。
+  func testDefaultDetailOpenPushesBeforeMappingReturns() async throws {
     installStub()
     defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
     let stub = CompatibilityEndpointURLProtocol.stub
@@ -4657,20 +5022,49 @@ final class MediaMappingTests: XCTestCase {
       Task { await matchGate.open() }
     }
     let handler = MediaActionHandler(apiService: service)
-    let token = coordinator.sourceToken()
-    let openTask = Task {
-      await handler.openMediaDetail(item, in: coordinator, sourceToken: token)
-    }
-    await waitUntil(timeout: 3) {
-      await stub.requestPaths().contains("/api/v1/media/mapping/match")
-    }
-    XCTAssertTrue(coordinator.isPreparingMediaDetail)
 
-    openTask.cancel()
-    _ = await openTask.value
-    XCTAssertFalse(coordinator.isPreparingMediaDetail)
-    XCTAssertNil(coordinator.topEntryID)
+    let started = ContinuousClock.now
+    let opened = await handler.openMediaDetail(
+      item, in: coordinator, sourceToken: coordinator.sourceToken())
+    let entry = try XCTUnwrap(opened)
+    let elapsed = ContinuousClock.now - started
+    defer { Task { await matchGate.open() } }
+
+    XCTAssertLessThan(elapsed, .milliseconds(500), "按下后必须立即入栈")
+    XCTAssertEqual(coordinator.topEntryID, entry.id)
+    XCTAssertTrue(coordinator.isResolvingDetailTarget(entryID: entry.id))
+    let visible = try XCTUnwrap(coordinator.detailTarget(for: entry))
+    XCTAssertEqual(visible.apiMediaId, item.apiMediaId)
+    XCTAssertNil(visible.tmdb_id)
     await matchGate.open()
+  }
+
+  /// 电影自带有效 tmdb_id、不需要确认季号：入栈即为 TMDB 目标，不进入待确认。
+  func testMovieWithTMDBIdPushesTargetImmediately() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    try configure(service, backendVersion: "v3.2.9")
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
+    defer { restoreSetting() }
+    let item = MediaInfo(
+      tmdb_id: 456, douban_id: "123", source: "douban", media_id: "123",
+      title: "测试电影", type: "电影")
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
+    defer { coordinator.retire() }
+
+    let opened = await MediaActionHandler(apiService: service).openMediaDetail(
+      item, in: coordinator, sourceToken: coordinator.sourceToken())
+    let entry = try XCTUnwrap(opened)
+
+    XCTAssertFalse(coordinator.isResolvingDetailTarget(entryID: entry.id))
+    guard case .media(let target) = entry.route else { return XCTFail("应打开 TMDB 详情页") }
+    XCTAssertEqual(target.tmdb_id, 456)
+    XCTAssertNotNil(coordinator.preloadTask(for: entry))
   }
 
   /// 焦点命中共享映射时，预载候选从原来源切到 TMDB 目标，只保留目标详情预载。
@@ -4784,6 +5178,7 @@ final class MediaMappingTests: XCTestCase {
       return XCTFail("应打开 TMDB 详情页")
     }
     XCTAssertEqual(routeTarget.tmdb_id, 456)
+    XCTAssertFalse(coordinator.isResolvingDetailTarget(entryID: entry.id))
 
     let navigationTask = try XCTUnwrap(coordinator.preloadTask(for: entry))
     XCTAssertTrue(navigationTask === preloadedTask)
@@ -5040,6 +5435,18 @@ final class MediaMappingTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: key)
       }
     }
+  }
+
+  /// 默认入口按下即返回；这里只等确认落定，再读当前呈现目标。
+  private func waitForDetailSettled(
+    _ coordinator: ImageNavigationCoordinator,
+    entry: ImageNavigationEntry,
+    timeout: TimeInterval = 3
+  ) async -> MediaInfo? {
+    await waitUntil(timeout: timeout) {
+      !coordinator.isResolvingDetailTarget(entryID: entry.id)
+    }
+    return coordinator.detailTarget(for: entry)
   }
 
   private func waitUntil(

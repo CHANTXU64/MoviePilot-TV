@@ -543,15 +543,16 @@ class HomeViewModel: ObservableObject {
   }
 
   /// 「继续观看」条目没有应用内播放、这台服务器也不支持跳转时，打开它的详情页。
-  /// 读服务器身份期间沿用「正在识别」提示，别让按下后静默等着（同 `cardDestination`）。
+  /// 读服务器身份和识别 TMDB 共用一次动作归属，避免旧动作在离开首页后继续提示。
   func continueWatchingDetailTarget(
-    for item: MediaServerPlayItem, server: String, using handler: MediaActionHandler
+    for item: MediaServerPlayItem, server: String, using handler: MediaActionHandler,
+    source: MediaActionSource?
   ) async -> MediaInfo? {
-    handler.isRecognizingTmdb = true
+    let attempt = handler.beginRecognition(source: source)
+    defer { handler.endRecognition(attempt) }
     let info = await continueWatchingMediaInfo(for: item, server: server)
-    handler.isRecognizingTmdb = false
     guard let info else { return nil }
-    return await handler.getTMDBJumpTarget(for: info)
+    return await handler.getTMDBJumpTarget(for: info, attempt: attempt)
   }
 
   /// 「最近添加」卡片按下（没跳到媒体服务器 App 时）去哪里。
@@ -565,14 +566,16 @@ class HomeViewModel: ObservableObject {
   /// 认不出才直接播放；读列表时没读到的现读一次（期间显示「正在识别」）。服务器读不到时按标题、年份识别（识别不出时
   /// `handler` 会提示）。
   func cardDestination(
-    for item: MediaServerPlayItem, server: String, using handler: MediaActionHandler
+    for item: MediaServerPlayItem, server: String, using handler: MediaActionHandler,
+    source: MediaActionSource?
   ) async -> CardDestination? {
+    let attempt = handler.beginRecognition(source: source)
+    defer { handler.endRecognition(attempt) }
     let snapshot = apiService.sessionSnapshot()
     if let itemID = inAppPlaybackItemID(item, server: server) {
       let key = Self.itemKey(server: server, itemID: itemID)
       var link = libraryLinks[key]
       if link == nil {
-        handler.isRecognizingTmdb = true
         var resolved: LibraryItemLink?
         var hasEntry = false
         if let raw = await apiService.sessionScope.playbackCoordinator.libraryItemLinks(
@@ -581,7 +584,6 @@ class HomeViewModel: ObservableObject {
           hasEntry = true
           resolved = await resolve(raw, for: item)
         }
-        handler.isRecognizingTmdb = false
         guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return nil }
         // 只记下确定的结果；识别请求失败的这次照样直接播放（打不开详情页，至少能看），下次再识别。
         if let resolved { libraryLinks[key] = resolved }
@@ -601,7 +603,9 @@ class HomeViewModel: ObservableObject {
       }
     }
     let info = MediaInfo(title: item.title, type: item.type, year: item.subtitle)
-    guard var target = await handler.getTMDBJumpTarget(for: info) else { return nil }
+    guard var target = await handler.getTMDBJumpTarget(for: info, attempt: attempt) else {
+      return nil
+    }
     // 服务器暂时读不到时也带上这份文件：MoviePilot 还没同步到它、之后服务器恢复时，详情页仍能播放（起播前按编号核对）。
     if let itemID = inAppPlaybackItemID(item, server: server) {
       target.libraryItemHint = MediaServerItemRef(itemID: itemID, server: server)
