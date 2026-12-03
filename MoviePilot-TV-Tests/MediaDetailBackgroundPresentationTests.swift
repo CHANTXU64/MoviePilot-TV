@@ -183,6 +183,43 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
     XCTAssertNotNil(coordinator.lifecycle(for: entry).detailPlaceholder)
   }
 
+  func testDefaultTMDBDetailReusesTheCardsDisplayedOriginalPoster() async throws {
+    let settingKey = "defaultOpenTMDBDetail"
+    let originalSetting = UserDefaults.standard.object(forKey: settingKey)
+    UserDefaults.standard.set(true, forKey: settingKey)
+    defer {
+      if let originalSetting {
+        UserDefaults.standard.set(originalSetting, forKey: settingKey)
+      } else {
+        UserDefaults.standard.removeObject(forKey: settingKey)
+      }
+    }
+    let service = APIService.isolatedTestingInstance()
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    XCTAssertTrue(service.supportsTMDBRecognitionReporting)
+    let item = try JSONDecoder().decode(
+      MediaInfo.self, from: Data("""
+        {"source":"douban","douban_id":"123","tmdb_id":456,"title":"豆瓣卡片","type":"电影","poster_path":"https://image.tmdb.org/t/p/original/\(UUID().uuidString).jpg"}
+        """.utf8))
+    let resized = try XCTUnwrap(item.imageURLs.poster)
+    let original = try XCTUnwrap(item.imageURLs.posterFallback)
+    XCTAssertNotEqual(resized, original)
+
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackForeground(true)
+    defer { coordinator.retire() }
+    // 卡片的缩小尺寸海报读不到，正在显示原图。
+    let card = decodedCard(at: original, in: coordinator.rootLifecycle, service: service)
+    defer { card.cancel() }
+
+    let entry = await MediaActionHandler(apiService: service).openMediaDetail(
+      item, in: coordinator, sourceToken: coordinator.sourceToken(), loadingPosterURL: resized)
+    let opened = try XCTUnwrap(entry)
+    guard case .media(let target) = opened.route else { return XCTFail("应打开媒体详情") }
+    XCTAssertEqual(target.tmdb_id, 456, "默认直达 TMDB 详情")
+    XCTAssertNotNil(coordinator.lifecycle(for: opened).detailPlaceholder, "复用卡片正在显示的原图")
+  }
+
   func testDecodedCardReusesItsWarmHeroThumbnail() throws {
     let service = APIService.isolatedTestingInstance()
     let coordinator = ImageNavigationCoordinator(apiService: service)
@@ -391,7 +428,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
     XCTAssertNotNil(lifecycle.detailPlaceholder)
   }
 
-  func testTopShelfLocalPosterIsLoadedByEntryAndOnlyShownAsFinalFallback() async throws {
+  func testTopShelfLocalPosterIsShownFromTheFirstFrame() throws {
     let service = APIService.isolatedTestingInstance()
     let coordinator = ImageNavigationCoordinator(apiService: service)
     defer { coordinator.retire() }
@@ -404,19 +441,12 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
 
     coordinator.openExternal(entry, startsMediaLoad: false)
     let lifecycle = coordinator.lifecycle(for: entry)
-    XCTAssertNil(lifecycle.detailPlaceholder, "冷文件解码不阻塞入栈")
-    _ = await MediaDetailPlaceholderImage.load(
-      urls: [url], apiService: service, session: service.sessionSnapshot())
-    XCTAssertNil(lifecycle.detailPlaceholder, "目标背景未落定时不插入第二帧")
-    let posterShown = expectation(description: "本地海报可作最终画面")
-    let observer = lifecycle.$detailPlaceholder.compactMap { $0 }.first().sink { _ in
-      posterShown.fulfill()
-    }
+    let image = try XCTUnwrap(lifecycle.detailPlaceholder, "本地海报入栈时同步读出，首帧就有占位")
+    XCTAssertEqual(image.size.height, MediaDetailPlaceholderImage.longEdge, "只读长边 320 的缩略图")
+    XCTAssertGreaterThan(image.size.height, image.size.width)
+
     lifecycle.updateDetailBackground(backgroundRequest(posterURLs: [detailURL]))
-    await fulfillment(of: [posterShown], timeout: 5)
-    withExtendedLifetime(observer) {}
-    let image = try XCTUnwrap(lifecycle.detailPlaceholder)
-    XCTAssertGreaterThan(image.size.height, image.size.width, "已加载的本地封面优先")
+    XCTAssertTrue(lifecycle.detailPlaceholder === image, "最终只有海报时保持首帧的本地海报，不换成详情海报")
   }
 
   func testTopShelfShowsLocalEntryPosterAfterDetailReturnsNotFound() async throws {
@@ -441,16 +471,12 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
     withExtendedLifetime(failureObserver) {}
     XCTAssertEqual(task.detailFailureReason, "404: Not Found")
     XCTAssertNil(task.fullDetail)
-    XCTAssertNil(lifecycle.detailPlaceholder)
+    let poster = try XCTUnwrap(lifecycle.detailPlaceholder, "本地入口海报首帧就在")
 
-    let posterShown = expectation(description: "详情失败后显示本地入口海报")
-    let posterObserver = lifecycle.$detailPlaceholder.compactMap { $0 }.first().sink { _ in posterShown.fulfill() }
     lifecycle.updateDetailBackground(MediaDetailBackgroundRequest(
       configuration: service.imageConfigurationIdentity, backdropURL: nil, posterURLs: [],
       allowsRequests: true, hasResolvedDetail: false, detailFailed: task.isDetailFailed, hasLocalBackground: false))
-    await fulfillment(of: [posterShown], timeout: 5)
-    withExtendedLifetime(posterObserver) {}
-    XCTAssertNotNil(lifecycle.detailPlaceholder)
+    XCTAssertTrue(lifecycle.detailPlaceholder === poster, "详情失败后本地入口海报就是最终画面")
   }
 
   private func temporaryPosterURL() -> URL {

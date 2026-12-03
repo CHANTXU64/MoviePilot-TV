@@ -1,3 +1,4 @@
+import ImageIO
 import Kingfisher
 import UIKit
 
@@ -25,6 +26,28 @@ nonisolated enum MediaDetailPlaceholderImage {
       image.draw(in: CGRect(origin: .zero, size: size))
     }
     return thumbnail.kf.blurred(withRadius: blurRadius)
+  }
+
+  /// 本地文件（Top Shelf 直达带的海报）在主线程同步缩图，首帧就有占位。
+  /// 只让 ImageIO 读出长边 320 的缩略图，不解码原图。
+  @MainActor
+  static func localThumbnail(for urls: [URL]) -> UIImage? {
+    for url in urls where url.isFileURL {
+      guard
+        let source = CGImageSourceCreateWithURL(
+          url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+        let thumbnail = CGImageSourceCreateThumbnailAtIndex(
+          source, 0,
+          [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: longEdge,
+          ] as CFDictionary)
+      else { continue }
+      return UIImage(cgImage: thumbnail).kf.blurred(withRadius: blurRadius)
+    }
+    return nil
   }
 
   static func urls(primary: URL?, fallback: URL?) -> [URL] {

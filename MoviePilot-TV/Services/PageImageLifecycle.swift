@@ -118,7 +118,9 @@ final class PageImageLifecycle: ObservableObject {
     detailImageService = apiService
     entryPosterURLs = urls
     guard startsMediaLoad || urls.first?.isFileURL == true else { return }
-    detailPlaceholder = cardPoster ?? MediaDetailPlaceholderImage.cachedImage(for: urls, apiService: apiService)
+    detailPlaceholder = cardPoster
+      ?? MediaDetailPlaceholderImage.cachedImage(for: urls, apiService: apiService)
+      ?? MediaDetailPlaceholderImage.localThumbnail(for: urls)
     startEntryPosterLoad()
   }
 
