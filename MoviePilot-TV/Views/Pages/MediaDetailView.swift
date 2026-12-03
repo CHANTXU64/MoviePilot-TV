@@ -58,12 +58,14 @@ private struct MediaDetailBackgroundLayer: View {
   var body: some View {
     // 海报当背景时主背景本身就是模糊图，不用再叠一张。
     let usesBlurredLayer = providesBlurredContentPage && !usingPosterAsBackdrop && url != nil
-    let showsBlurredLayer = usesBlurredLayer && showingContentPage && !hidesBackgroundImage
+    let showsBlurredLayer = MediaDetailBackgroundPresentation.usesBlurredBackdrop(
+      showingContentPage: showingContentPage, providesBlurredBackdrop: usesBlurredLayer)
     let blurredBackdrop = usesBlurredLayer ? currentBlurredBackdrop : nil
     ZStack {
       image
-        // 第二页还没有当前背景的模糊图（新背景未就绪或加载失败）时，不露出清晰背景，只留底色。
-        .opacity(showsBlurredLayer && blurredBackdrop == nil ? 0 : 1)
+        // 第二页即使在等模糊图或模糊图正淡入，也先藏起清晰背景。
+        .opacity(showsBlurredLayer ? 0 : 1)
+        .animation(nil, value: showsBlurredLayer)
       if let blurredBackdrop {
         // 缩略图在主背景解码时就已生成并模糊过：首屏就挂着、透明度为 0，切到第二页时淡入。
         // 不另外下载、解码，也不在每帧实时模糊。
@@ -188,7 +190,8 @@ private struct MediaDetailStableBackgroundLayer: View {
   }
 
   private var showsBlurredLayer: Bool {
-    usesBlurredLayer && showingContentPage && !hidesBackgroundImage
+    MediaDetailBackgroundPresentation.usesBlurredBackdrop(
+      showingContentPage: showingContentPage, providesBlurredBackdrop: usesBlurredLayer)
   }
 
   var body: some View {
@@ -217,8 +220,8 @@ private struct MediaDetailStableBackgroundLayer: View {
           onFailure: { onBackdropFailure?() }
         )
         .frame(width: size.width, height: size.height)
-        // 第二页还没有当前大图的模糊预览时，不露出清晰大图，让占位/底色垫着。
-        .opacity(showsBlurredLayer && blurredBackdrop == nil ? 0 : 1)
+        .opacity(showsBlurredLayer ? 0 : 1)
+        .animation(nil, value: showsBlurredLayer)
       }
       if let blurredBackdrop {
         Image(uiImage: blurredBackdrop)
@@ -341,9 +344,16 @@ struct MediaDetailView: View {
     return MediaDetailPlaceholderImage.urls(primary: images.poster, fallback: images.posterFallback)
   }
 
-  private var posterOnlyURLs: [URL]? {
-    guard hasResolvedBackground, localBackgroundURL == nil, coldBackdropURL == nil else { return nil }
-    return finalPosterURLs
+  private var backgroundRequest: MediaDetailBackgroundRequest {
+    MediaDetailBackgroundRequest(
+      configuration: apiService.imageConfigurationIdentity,
+      backdropURL: localBackgroundURL == nil ? coldBackdropURL : nil,
+      posterURLs: finalPosterURLs,
+      allowsRequests: pageRequestsAllowed,
+      hasResolvedDetail: hasResolvedBackground,
+      detailFailed: preloadTask.isDetailFailed,
+      hasLocalBackground: localBackgroundURL != nil
+    )
   }
 
   let allowsRequests: Bool
@@ -666,6 +676,7 @@ struct MediaDetailView: View {
 
   var body: some View {
     let backgroundColor = Color(white: 0.1)
+    let background = backgroundRequest
 
     ZStack {
       backgroundColor
@@ -697,14 +708,14 @@ struct MediaDetailView: View {
         // 占位存在条目生命周期上，目标交接重建详情子树也不换；大图只在这里升级一次。
         MediaDetailStableBackgroundLayer(
           placeholderImage: imageLifecycle.detailPlaceholder,
-          backdropURL: coldBackdropURL,
+          backdropURL: background.backdrop.url,
           showingContentPage: showContentPage,
           hidesBackgroundImage: hidesBackgroundImage,
           providesBlurredContentPage: !memoryOptimization.isEnabled,
           backdropPreview: imageLifecycle.currentBackdropPreview,
           backdropPresentation: imageLifecycle.detailBackdropPresentation,
-          onBackdropDisplayed: { imageLifecycle.detailBackdropDidDisplay() },
-          onBackdropFailure: { imageLifecycle.revealFinalDetailPoster(urls: finalPosterURLs) }
+          onBackdropDisplayed: { imageLifecycle.detailBackdropDidDisplay(for: background.backdrop) },
+          onBackdropFailure: { imageLifecycle.detailBackdropDidFail(for: background.backdrop) }
         )
         .transition(.opacity)
       }
@@ -884,8 +895,8 @@ struct MediaDetailView: View {
       guard allowsRequests else { return }
       viewModel.refreshBackgroundForImageConfiguration()
     }
-    .onChange(of: posterOnlyURLs, initial: true) { _, urls in
-      if let urls { imageLifecycle.revealFinalDetailPoster(urls: urls) }
+    .onChange(of: background, initial: true) { _, request in
+      imageLifecycle.updateDetailBackground(request)
     }
     .environmentObject(subscriptionHandler)
     .ignoresSafeArea()

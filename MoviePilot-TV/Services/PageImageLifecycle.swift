@@ -104,6 +104,7 @@ final class PageImageLifecycle: ObservableObject {
   @Published private(set) var detailPlaceholder: UIImage?
   @Published private(set) var detailBackdropPresentation: MediaDetailBackdropPresentation = .initial
   private weak var detailImageService: APIService?
+  private var backgroundRequest: MediaDetailBackgroundRequest?
   private var entryPosterURLs: [URL] = []
   private var requestedPosterURLs: [URL] = []
   private var preparedEntryPoster: UIImage?
@@ -112,13 +113,12 @@ final class PageImageLifecycle: ObservableObject {
   private var detailPosterTask: Task<Void, Never>?
 
   fileprivate func prepareDetailPoster(
-    urls: [URL], cardImage: UIImage?, apiService: APIService, startsMediaLoad: Bool
+    urls: [URL], cardPoster: UIImage?, apiService: APIService, startsMediaLoad: Bool
   ) {
     detailImageService = apiService
     entryPosterURLs = urls
     guard startsMediaLoad || urls.first?.isFileURL == true else { return }
-    detailPlaceholder = cardImage.flatMap { MediaDetailPlaceholderImage.thumbnail(from: $0) }
-      ?? MediaDetailPlaceholderImage.cachedImage(for: urls, apiService: apiService)
+    detailPlaceholder = cardPoster ?? MediaDetailPlaceholderImage.cachedImage(for: urls, apiService: apiService)
     startEntryPosterLoad()
   }
 
@@ -127,25 +127,53 @@ final class PageImageLifecycle: ObservableObject {
     loadDetailPoster(urls: entryPosterURLs)
   }
 
-  /// 最终没有大图时，底色可以升级成一张海报。已有的首屏占位保持原样。
-  func revealFinalDetailPoster(urls: [URL]) {
+  func updateDetailBackground(_ request: MediaDetailBackgroundRequest) {
     guard !isRemoved else { return }
-    if detailBackdropPresentation == .restoring {
+    let previousBackdrop = backgroundRequest?.backdrop
+    backgroundRequest = request
+    if let previousBackdrop, previousBackdrop != request.backdrop {
+      if previousBackdrop.configuration != request.backdrop.configuration || finalPosterFallbackURLs != nil {
+        resetDetailPosterLoad()
+      }
+      // 从第二页返回时继续等当前大图。新请求的结果决定何时结束等待。
+      if detailBackdropPresentation == .displayed
+        || (detailBackdropPresentation == .restoring && request.backdrop.url == nil)
+      {
+        detailBackdropPresentation = .initial
+      }
+    }
+    if request.revealsPosterWithoutBackdrop || finalPosterFallbackURLs != nil {
+      revealFinalDetailPoster(urls: request.posterURLs)
+    }
+  }
+
+  func detailBackdropDidFail(for backdrop: MediaDetailBackgroundRequest.BackdropIdentity) {
+    guard backdrop.url != nil, let backgroundRequest, backgroundRequest.backdrop == backdrop else { return }
+    revealFinalDetailPoster(urls: backgroundRequest.posterURLs)
+  }
+
+  /// 最终没有大图时，底色可以升级成一张海报。已有的首屏占位保持原样。
+  private func revealFinalDetailPoster(urls: [URL]) {
+    guard !isRemoved else { return }
+    if detailBackdropPresentation != .initial {
       detailBackdropPresentation = .initial
     }
-    guard detailPlaceholder == nil, detailBackdropPresentation == .initial,
-      finalPosterFallbackURLs == nil
-    else { return }
+    guard detailPlaceholder == nil else { return }
     let fallbackURLs = urls.filter { !entryPosterURLs.contains($0) }
-    guard !entryPosterURLs.isEmpty || !fallbackURLs.isEmpty else { return }
+    guard finalPosterFallbackURLs != fallbackURLs else { return }
+    if finalPosterFallbackURLs != nil, requestedPosterURLs != entryPosterURLs {
+      // 详情地址换了。已经尝试完的入口海报无需重试，过期的详情请求也不再显示。
+      detailPosterTask?.cancel()
+      detailPosterTask = nil
+      requestedPosterURLs = entryPosterURLs
+    }
     finalPosterFallbackURLs = fallbackURLs
     if let preparedEntryPoster {
       detailPlaceholder = preparedEntryPoster
     } else if detailPosterTask == nil {
       // 入口已读完但失败时直接尝试详情海报。入口仍在读时，等结果回来再决定是否回退。
-      let candidates = requestedPosterURLs == entryPosterURLs
-        ? fallbackURLs : entryPosterURLs + fallbackURLs
-      loadDetailPoster(urls: candidates)
+      loadDetailPoster(urls: requestedPosterURLs.isEmpty && !entryPosterURLs.isEmpty
+        ? entryPosterURLs : fallbackURLs)
     }
     preparedEntryPoster = nil
   }
@@ -174,9 +202,15 @@ final class PageImageLifecycle: ObservableObject {
     }
   }
 
-  func detailBackdropDidDisplay() {
-    guard !isRemoved, detailBackdropPresentation != .displayed else { return }
+  func detailBackdropDidDisplay(for backdrop: MediaDetailBackgroundRequest.BackdropIdentity) {
+    guard !isRemoved, backdrop.url != nil, backgroundRequest?.backdrop == backdrop,
+      detailBackdropPresentation != .displayed
+    else { return }
     detailBackdropPresentation = .displayed
+    resetDetailPosterLoad()
+  }
+
+  private func resetDetailPosterLoad() {
     detailPosterTask?.cancel()
     detailPosterTask = nil
     preparedEntryPoster = nil
@@ -282,13 +316,16 @@ final class PageImageLifecycle: ObservableObject {
     return resource
   }
 
-  /// 查找当前页面已经解码的卡片图，沿用图片 slot 的配置和受保护图片缓存身份。
-  fileprivate func decodedCardImage(for urls: [URL], apiService: APIService) -> UIImage? {
+  /// 同一张卡片已有 Hero 缓存时直接复用，缺失时才用已解码图生成占位。
+  fileprivate func detailPosterFromCard(for urls: [URL], apiService: APIService) -> UIImage? {
     for url in urls {
       let source = PageImageSlot.SourceIdentity(url: url, apiService: apiService)
       for case let slot as PageImageSlot in imageResources.values
       where slot.role == .content && slot.sourceIdentity == source {
-        if let image = slot.decodedImage { return image }
+        if let image = slot.decodedImage {
+          return MediaDetailPlaceholderImage.cachedImage(for: [url], apiService: apiService)
+            ?? MediaDetailPlaceholderImage.thumbnail(from: image)
+        }
       }
     }
     return nil
@@ -1025,7 +1062,7 @@ final class ImageNavigationCoordinator: ObservableObject {
       let posterURLs = sourcePosterURLs + defaultPosterURLs.filter { !sourcePosterURLs.contains($0) }
       lifecycle.prepareDetailPoster(
         urls: posterURLs,
-        cardImage: sourceLifecycle?.decodedCardImage(for: posterURLs, apiService: apiService),
+        cardPoster: sourceLifecycle?.detailPosterFromCard(for: posterURLs, apiService: apiService),
         apiService: apiService, startsMediaLoad: startsMediaLoad)
       // 确认任务归属的是“新条目仍是本栈当前页”这件事，而不是入栈前的来源页 token。
       let pendingToken = awaitsTargetResolution

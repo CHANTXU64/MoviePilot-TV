@@ -72,7 +72,32 @@ nonisolated enum MediaDetailBackdropPresentation: Equatable {
   case restoring
 }
 
+nonisolated struct MediaDetailBackgroundRequest: Equatable {
+  struct BackdropIdentity: Equatable {
+    let configuration: String
+    let url: URL?
+  }
+
+  let backdrop: BackdropIdentity
+  let posterURLs: [URL]
+  let revealsPosterWithoutBackdrop: Bool
+
+  init(
+    configuration: String, backdropURL: URL?, posterURLs: [URL],
+    allowsRequests: Bool, hasResolvedDetail: Bool, detailFailed: Bool, hasLocalBackground: Bool
+  ) {
+    backdrop = BackdropIdentity(configuration: configuration, url: backdropURL)
+    self.posterURLs = posterURLs
+    revealsPosterWithoutBackdrop = allowsRequests && !hasLocalBackground && backdropURL == nil
+      && (hasResolvedDetail || detailFailed)
+  }
+}
+
 nonisolated enum MediaDetailBackgroundPresentation {
+  static func usesBlurredBackdrop(showingContentPage: Bool, providesBlurredBackdrop: Bool) -> Bool {
+    showingContentPage && providesBlurredBackdrop
+  }
+
   static func dimOpacity(
     hasPlaceholder: Bool,
     backdrop: MediaDetailBackdropPresentation,

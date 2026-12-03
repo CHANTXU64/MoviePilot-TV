@@ -829,6 +829,10 @@ final class ImageLoadWindowTests: XCTestCase {
     let coordinator = ImageNavigationCoordinator(apiService: .testingInstance())
     coordinator.setStackForeground(true)
     let lifecycle = coordinator.lifecycle(for: coordinator.push(resourceRequest("detail")))
+    let request = MediaDetailBackgroundRequest(
+      configuration: "current", backdropURL: URL(string: "https://example.invalid/detail.jpg"), posterURLs: [],
+      allowsRequests: true, hasResolvedDetail: true, detailFailed: false, hasLocalBackground: false)
+    lifecycle.updateDetailBackground(request)
     let backdrop = makeSlot(key: "detail", lifecycle: lifecycle, role: .detailBackdrop)
     let surface = PageManagedImageView()
     let demand = PageImageDemandLease()
@@ -841,7 +845,7 @@ final class ImageLoadWindowTests: XCTestCase {
     // 单独一个 detailBackdrop slot 解码成功不算首屏大图已显示（Top Shelf 缓存层也是这个 role），
     // 要由首屏大图视图的 onSuccess 通知；这里直接调用它代替视图回调。
     XCTAssertEqual(lifecycle.detailBackdropPresentation, .initial)
-    lifecycle.detailBackdropDidDisplay()
+    lifecycle.detailBackdropDidDisplay(for: request.backdrop)
     XCTAssertEqual(lifecycle.detailBackdropPresentation, .displayed)
     surface.layer.contents = image.cgImage
     XCTAssertTrue(surface.image === image)
@@ -855,14 +859,22 @@ final class ImageLoadWindowTests: XCTestCase {
     XCTAssertNil(lifecycle.backdropPreview(for: "detail"), "翻回 Hero 时直接等原图")
     XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)
 
+    let refreshedRequest = MediaDetailBackgroundRequest(
+      configuration: "refreshed", backdropURL: request.backdrop.url, posterURLs: [],
+      allowsRequests: true, hasResolvedDetail: true, detailFailed: false, hasLocalBackground: false)
+    lifecycle.updateDetailBackground(refreshedRequest)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring, "第二页换图时继续等新大图")
+
     lifecycle.setDetailBackdropVisible(true)
     XCTAssertEqual(backdrop.retrievalStartCount, 2)
     XCTAssertNil(surface.image)
     XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)
     backdrop.acceptRetrievedImage(image)
     XCTAssertTrue(surface.image === image)
+    lifecycle.detailBackdropDidFail(for: request.backdrop)
+    lifecycle.detailBackdropDidDisplay(for: request.backdrop)
     XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)
-    lifecycle.detailBackdropDidDisplay()
+    lifecycle.detailBackdropDidDisplay(for: refreshedRequest.backdrop)
     XCTAssertEqual(lifecycle.detailBackdropPresentation, .displayed)
     XCTAssertNotNil(lifecycle.backdropPreview(for: "detail"))
   }

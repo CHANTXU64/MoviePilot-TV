@@ -175,7 +175,11 @@ final class DynamicSourceBehaviorTests: XCTestCase {
           "let navigationSource = navigationCoordinator.sourceToken()",
           "let loadingPosterURL = item.imageURLs().image",
           "Task {",
-          "navigationCoordinator.push(target, loadingPosterURL: loadingPosterURL, ifCurrent: navigationSource)",
+          "case .detail(let target):",
+          "navigationCoordinator.push(",
+          "target, loadingPosterURL: loadingPosterURL,",
+          "ifCurrent: navigationSource)",
+          "case .play(let target):",
         ]
       )
     )

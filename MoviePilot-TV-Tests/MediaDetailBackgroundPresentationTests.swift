@@ -7,6 +7,15 @@ import XCTest
 @testable import MoviePilot_TV
 
 final class MediaDetailBackgroundPresentationTests: XCTestCase {
+  func testContentPageSelectsBlurredBackdropWithoutWaitingForThePreview() {
+    XCTAssertTrue(MediaDetailBackgroundPresentation.usesBlurredBackdrop(
+      showingContentPage: true, providesBlurredBackdrop: true))
+    XCTAssertFalse(MediaDetailBackgroundPresentation.usesBlurredBackdrop(
+      showingContentPage: false, providesBlurredBackdrop: true))
+    XCTAssertFalse(MediaDetailBackgroundPresentation.usesBlurredBackdrop(
+      showingContentPage: true, providesBlurredBackdrop: false))
+  }
+
   func testDimFollowsPlaceholderOnlyBeforeBackdropIsDisplayed() {
     XCTAssertEqual(
       MediaDetailBackgroundPresentation.dimOpacity(
@@ -53,12 +62,14 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
     XCTAssertEqual(max(placeholder.size.width, placeholder.size.height), 320, accuracy: 1)
 
     card.cancel()
+    let request = backgroundRequest(backdropURL: temporaryPosterURL())
+    lifecycle.updateDetailBackground(request)
     lifecycle.setDetailBackdropVisible(true)
-    lifecycle.detailBackdropDidDisplay()
+    lifecycle.detailBackdropDidDisplay(for: request.backdrop)
     lifecycle.setDetailBackdropVisible(false)
     lifecycle.setDetailBackdropVisible(true)
     XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)
-    lifecycle.revealFinalDetailPoster(urls: [])
+    lifecycle.detailBackdropDidFail(for: request.backdrop)
     XCTAssertEqual(lifecycle.detailBackdropPresentation, .initial)
     XCTAssertTrue(lifecycle.detailPlaceholder === placeholder)
   }
@@ -76,6 +87,26 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
       target, loadingPosterURL: temporaryPosterURL(), sourcePosterURLs: [temporaryPosterURL(), fallback],
       ifCurrent: coordinator.sourceToken()))
     XCTAssertNotNil(coordinator.lifecycle(for: entry).detailPlaceholder)
+  }
+
+  func testDecodedCardReusesItsWarmHeroThumbnail() throws {
+    let service = APIService.isolatedTestingInstance()
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackForeground(true)
+    defer { coordinator.retire() }
+    let url = temporaryPosterURL()
+    let warmImage = makePoster(size: CGSize(width: 200, height: 320))
+    let cache = KingfisherManager.shared.cache
+    let key = service.imageSource(for: url).cacheKey
+    let processor = MediaDetailPlaceholderImage.processor.identifier
+    cache.store(warmImage, forKey: key, processorIdentifier: processor, toDisk: false)
+    defer { cache.removeImage(forKey: key, processorIdentifier: processor, fromDisk: false) }
+    let card = decodedCard(at: url, in: coordinator.rootLifecycle, service: service)
+    defer { card.cancel() }
+
+    let target = MediaInfo(tmdb_id: 456, source: "themoviedb", title: "媒体库详情", type: "电影")
+    let entry = coordinator.push(target, loadingPosterURL: url)
+    XCTAssertTrue(coordinator.lifecycle(for: entry).detailPlaceholder === warmImage)
   }
 
   func testSubscriptionUsesDecodedCardBeforeDetailWithNoPosterPathLoads() async throws {
@@ -119,7 +150,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
 
     let lifecycle = coordinator.lifecycle(for: entry)
     XCTAssertTrue(lifecycle.detailPlaceholder === image)
-    lifecycle.revealFinalDetailPoster(urls: [temporaryPosterURL()])
+    lifecycle.updateDetailBackground(backgroundRequest(posterURLs: [temporaryPosterURL()]))
     XCTAssertTrue(lifecycle.detailPlaceholder === image, "最终只有海报时保持已经显示的入口占位")
   }
 
@@ -153,13 +184,13 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
       posterShown.fulfill()
     }
     // 详情目标本身没有卡片海报，完整详情的降尺寸 URL 失败后仍有原图。
-    lifecycle.revealFinalDetailPoster(urls: [temporaryPosterURL(), originalURL])
+    lifecycle.updateDetailBackground(backgroundRequest(posterURLs: [temporaryPosterURL(), originalURL]))
     await fulfillment(of: [posterShown], timeout: 5)
     withExtendedLifetime(observer) {}
 
     let image = try XCTUnwrap(lifecycle.detailPlaceholder)
     XCTAssertEqual(max(image.size.width, image.size.height), 320, accuracy: 1)
-    lifecycle.revealFinalDetailPoster(urls: [temporaryPosterURL()])
+    lifecycle.updateDetailBackground(backgroundRequest(posterURLs: [temporaryPosterURL()]))
     XCTAssertTrue(lifecycle.detailPlaceholder === image)
   }
 
@@ -191,9 +222,12 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
     let entry = coordinator.push(media, loadingPosterURL: entryURL)
     let lifecycle = coordinator.lifecycle(for: entry)
     XCTAssertNil(lifecycle.detailPlaceholder)
+    let request = backgroundRequest(
+      backdropURL: afterRestoringBackdrop ? temporaryPosterURL() : nil, posterURLs: [detailURL])
     if afterRestoringBackdrop {
+      lifecycle.updateDetailBackground(request)
       lifecycle.setDetailBackdropVisible(true)
-      lifecycle.detailBackdropDidDisplay()
+      lifecycle.detailBackdropDidDisplay(for: request.backdrop)
       lifecycle.setDetailBackdropVisible(false)
       lifecycle.setDetailBackdropVisible(true)
       XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)
@@ -204,12 +238,63 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
       posterShown.fulfill()
     }
     // 在入口的磁盘缓存读取之前就确定没有大图，不能先显示可用的横版详情海报。
-    lifecycle.revealFinalDetailPoster(urls: [detailURL])
+    if afterRestoringBackdrop {
+      lifecycle.detailBackdropDidFail(for: request.backdrop)
+    } else {
+      lifecycle.updateDetailBackground(request)
+    }
     XCTAssertEqual(lifecycle.detailBackdropPresentation, .initial)
     await fulfillment(of: [posterShown], timeout: 5)
     withExtendedLifetime(observer) {}
     let placeholder = try XCTUnwrap(lifecycle.detailPlaceholder)
     XCTAssertGreaterThan(placeholder.size.height, placeholder.size.width)
+  }
+
+  func testRefreshedBackdropCanFallBackAfterPreviousBackdropDisplayed() async throws {
+    let service = APIService.isolatedTestingInstance()
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    defer { coordinator.retire() }
+    let media = MediaInfo(tmdb_id: 456, source: "themoviedb", title: "详情", type: "电影")
+    let lifecycle = coordinator.lifecycle(for: coordinator.push(media))
+    let backdropURL = temporaryPosterURL()
+    let oldRequest = backgroundRequest(backdropURL: backdropURL)
+    lifecycle.updateDetailBackground(oldRequest)
+    lifecycle.detailBackdropDidDisplay(for: oldRequest.backdrop)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .displayed)
+
+    let posterURL = try writePoster()
+    defer { try? FileManager.default.removeItem(at: posterURL) }
+    let newRequest = backgroundRequest(configuration: "new", backdropURL: backdropURL, posterURLs: [posterURL])
+    lifecycle.updateDetailBackground(newRequest)
+    lifecycle.detailBackdropDidDisplay(for: oldRequest.backdrop)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .initial)
+    XCTAssertNil(lifecycle.detailPlaceholder)
+
+    let posterShown = expectation(description: "新配置的大图失败后显示新海报")
+    let observer = lifecycle.$detailPlaceholder.compactMap { $0 }.first().sink { _ in posterShown.fulfill() }
+    lifecycle.detailBackdropDidFail(for: newRequest.backdrop)
+    await fulfillment(of: [posterShown], timeout: 5)
+    withExtendedLifetime(observer) {}
+    XCTAssertNotNil(lifecycle.detailPlaceholder)
+  }
+
+  func testRefreshedPosterCandidatesReplaceAnEarlierFallbackRequest() async throws {
+    let service = APIService.isolatedTestingInstance()
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    defer { coordinator.retire() }
+    let media = MediaInfo(tmdb_id: 456, source: "themoviedb", title: "详情", type: "电影")
+    let lifecycle = coordinator.lifecycle(for: coordinator.push(media))
+    lifecycle.updateDetailBackground(backgroundRequest(posterURLs: [temporaryPosterURL()]))
+    XCTAssertNil(lifecycle.detailPlaceholder)
+
+    let posterURL = try writePoster()
+    defer { try? FileManager.default.removeItem(at: posterURL) }
+    let posterShown = expectation(description: "新海报候选可以接管旧候选的请求")
+    let observer = lifecycle.$detailPlaceholder.compactMap { $0 }.first().sink { _ in posterShown.fulfill() }
+    lifecycle.updateDetailBackground(backgroundRequest(posterURLs: [posterURL]))
+    await fulfillment(of: [posterShown], timeout: 5)
+    withExtendedLifetime(observer) {}
+    XCTAssertNotNil(lifecycle.detailPlaceholder)
   }
 
   func testTopShelfLocalPosterIsLoadedByEntryAndOnlyShownAsFinalFallback() async throws {
@@ -233,15 +318,57 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
     let observer = lifecycle.$detailPlaceholder.compactMap { $0 }.first().sink { _ in
       posterShown.fulfill()
     }
-    lifecycle.revealFinalDetailPoster(urls: [detailURL])
+    lifecycle.updateDetailBackground(backgroundRequest(posterURLs: [detailURL]))
     await fulfillment(of: [posterShown], timeout: 5)
     withExtendedLifetime(observer) {}
     let image = try XCTUnwrap(lifecycle.detailPlaceholder)
     XCTAssertGreaterThan(image.size.height, image.size.width, "已加载的本地封面优先")
   }
 
+  func testTopShelfShowsLocalEntryPosterAfterDetailReturnsNotFound() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(EntryDetailNotFoundURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(EntryDetailNotFoundURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "https://\(EntryDetailNotFoundURLProtocol.host)"
+    service.tokenForTesting = "test-token"
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    defer { coordinator.retire() }
+    let url = try writePoster()
+    defer { try? FileManager.default.removeItem(at: url) }
+    let media = MediaInfo(tmdb_id: 42, source: "themoviedb", title: "直达", type: "电影")
+    let entry = ImageNavigationEntry(route: .media(media), loadingPosterURL: url, presentationStyle: .direct)
+
+    coordinator.openExternal(entry, startsMediaLoad: true)
+    let task = try XCTUnwrap(coordinator.preloadTask(for: entry))
+    let lifecycle = coordinator.lifecycle(for: entry)
+    let detailFailed = expectation(description: "详情收到 404 并结束请求")
+    let failureObserver = task.$isDetailFailed.filter { $0 }.first().sink { _ in detailFailed.fulfill() }
+    await fulfillment(of: [detailFailed], timeout: 5)
+    withExtendedLifetime(failureObserver) {}
+    XCTAssertEqual(task.detailFailureReason, "404: Not Found")
+    XCTAssertNil(task.fullDetail)
+    XCTAssertNil(lifecycle.detailPlaceholder)
+
+    let posterShown = expectation(description: "详情失败后显示本地入口海报")
+    let posterObserver = lifecycle.$detailPlaceholder.compactMap { $0 }.first().sink { _ in posterShown.fulfill() }
+    lifecycle.updateDetailBackground(MediaDetailBackgroundRequest(
+      configuration: service.imageConfigurationIdentity, backdropURL: nil, posterURLs: [],
+      allowsRequests: true, hasResolvedDetail: false, detailFailed: task.isDetailFailed, hasLocalBackground: false))
+    await fulfillment(of: [posterShown], timeout: 5)
+    withExtendedLifetime(posterObserver) {}
+    XCTAssertNotNil(lifecycle.detailPlaceholder)
+  }
+
   private func temporaryPosterURL() -> URL {
     FileManager.default.temporaryDirectory.appendingPathComponent("entry-poster-\(UUID().uuidString).png")
+  }
+
+  private func backgroundRequest(
+    configuration: String = "current", backdropURL: URL? = nil, posterURLs: [URL] = []
+  ) -> MediaDetailBackgroundRequest {
+    MediaDetailBackgroundRequest(
+      configuration: configuration, backdropURL: backdropURL, posterURLs: posterURLs,
+      allowsRequests: true, hasResolvedDetail: true, detailFailed: false, hasLocalBackground: false)
   }
 
   private func decodedCard(
@@ -290,4 +417,27 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
     }
     XCTAssertTrue(coordinator.isHandingOffDetailTarget(entryID: entry.id))
   }
+}
+
+private final class EntryDetailNotFoundURLProtocol: URLProtocol {
+  static let host = "entry-detail-not-found.test"
+
+  override class func canInit(with request: URLRequest) -> Bool { request.url?.host == host }
+
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    guard let url = request.url,
+      let response = HTTPURLResponse(
+        url: url, statusCode: 404, httpVersion: nil, headerFields: ["Content-Type": "application/json"])
+    else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: Data(#"{"detail":"Not Found"}"#.utf8))
+    client?.urlProtocolDidFinishLoading(self)
+  }
+
+  override func stopLoading() {}
 }
