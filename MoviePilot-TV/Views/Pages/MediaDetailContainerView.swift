@@ -30,7 +30,6 @@ nonisolated enum MediaDetailLoadingCover {
 struct MediaDetailContainerView: View {
   let media: MediaInfo
   let routeID: UUID
-  let loadingPosterURL: URL?
   @ObservedObject var imageLifecycle: PageImageLifecycle
   let presentationStyle: MediaDetailPresentationStyle
   let allowsRequests: Bool
@@ -48,7 +47,6 @@ struct MediaDetailContainerView: View {
     preloadTask: MediaPreloadTask,
     routeID: UUID,
     imageLifecycle: PageImageLifecycle,
-    loadingPosterURL: URL? = nil,
     presentationStyle: MediaDetailPresentationStyle = .standard,
     allowsRequests: Bool = true,
     isAwaitingDetailTarget: Bool = false,
@@ -57,7 +55,6 @@ struct MediaDetailContainerView: View {
   ) {
     self.media = media
     self.routeID = routeID
-    self.loadingPosterURL = loadingPosterURL
     self.imageLifecycle = imageLifecycle
     self.presentationStyle = presentationStyle
     self.allowsRequests = allowsRequests
@@ -99,7 +96,6 @@ struct MediaDetailContainerView: View {
       preloadTask: preloadTask,
       routeID: routeID,
       imageLifecycle: imageLifecycle,
-      loadingPosterURL: loadingPosterURL,
       presentationStyle: presentationStyle,
       allowsRequests: allowsRequests,
       isAwaitingDetailTarget: isAwaitingDetailTarget,
@@ -126,15 +122,12 @@ private struct MediaDetailContainerContent: View {
   @State private var isContentReady = false
   /// 记录首次出现时数据是否已预加载完毕（在 init 中设置，确保第一帧就生效）
   @State private var wasPreloaded: Bool
-  /// 记录进入页面时由导航条目携带的加载海报，供详情页背景兜底使用。
-  @State private var loadingPosterURL: URL?
 
   init(
     media: MediaInfo,
     preloadTask: MediaPreloadTask,
     routeID: UUID,
     imageLifecycle: PageImageLifecycle,
-    loadingPosterURL transitionPosterURL: URL?,
     presentationStyle: MediaDetailPresentationStyle,
     allowsRequests: Bool,
     isAwaitingDetailTarget: Bool,
@@ -158,9 +151,6 @@ private struct MediaDetailContainerContent: View {
     // 否则会在加载封面撤掉的那一帧先露出卡片版内容。
     _wasPreloaded = State(
       initialValue: isAwaitingDetailTarget ? false : preloadTask.isDetailReady)
-    _loadingPosterURL = State(
-      initialValue: transitionPosterURL ?? media.imageURLs.poster
-    )
   }
 
   /// 冷加载在完整详情的首行准备好后结束入口加载态。
@@ -223,10 +213,10 @@ private struct MediaDetailContainerContent: View {
       routeID: routeID,
       pageMediaID: media.id,
       imageLifecycle: imageLifecycle,
-      loadingPosterURL: loadingPosterURL,
       presentationStyle: presentationStyle,
       allowsRequests: allowsRequests,
       allowsPageRequests: !isAwaitingDetailTarget,
+      isAwaitingDetailTarget: isAwaitingDetailTarget,
       isEntryLoading: !isReady,
       entryStatusMessage: loadingStatusMessage,
       onEntryFocusReady: onEntryFocusReady

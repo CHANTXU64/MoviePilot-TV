@@ -944,7 +944,10 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(view.contains("timeline.date.timeIntervalSinceReferenceDate / 2.0"))
     XCTAssertTrue(view.contains(".white.opacity(0.5)"))
     XCTAssertTrue(view.contains(".fill(Color.white.opacity(0.18))"))
-    XCTAssertTrue(view.contains(".opacity(isEntryLoading ? 0.22 : 0)"))
+    // 入口压暗跟着背景占位/大图走：占位显示时 0.22，大图解码后撤掉，第二页不用这层。
+    XCTAssertTrue(view.contains("MediaDetailBackgroundPresentation.dimOpacity("))
+    XCTAssertTrue(view.contains("backdrop: backdropPresentation,"))
+    XCTAssertFalse(view.contains(".opacity(isEntryLoading ? 0.22 : 0)"))
     XCTAssertTrue(view.contains(".mask(content)"))
     XCTAssertTrue(view.contains("accessibilityReduceMotion"))
     // 不预填卡片简介/评分。

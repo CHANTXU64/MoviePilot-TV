@@ -257,9 +257,14 @@ class MediaPreloadTask: ObservableObject {
   /// 分季数据是否已实际加载完毕（seasonViewModel 创建时 isLoading=true，loadData 完成后才设为 true）
   @Published var isSeasonDataLoaded = false
 
+  private var entryPosterWarmTask: Task<Void, Never>?
+
   /// 编排识别、详情等待、分季、单集预览与订阅的任务（用于取消）
   private var internalTasks: [Task<Void, Never>] = []
   private var detailTask: Task<Void, Never>?
+  /// 焦点候选的后台背景预载：只利用点开前的空闲时间下载，不阻塞 isDetailReady；
+  /// 真正打开详情后由 cancelImageWarm 收尾，详情页自己加载大图。
+  private var backgroundPrefetchTask: Task<Void, Never>?
   private var isStarted = false
   private var startMode: MediaPreloadStartMode = .full
   private var didStartAuxiliaryLoads = false
@@ -335,6 +340,19 @@ class MediaPreloadTask: ObservableObject {
     }
   }
 
+  /// 焦点只预热图片缓存，实际呈现由导航条目决定。
+  fileprivate func warmEntryPoster(_ images: MediaInfo.ImageURLs) {
+    guard entryPosterWarmTask == nil, let apiService else { return }
+    let urls = MediaDetailPlaceholderImage.urls(primary: images.poster, fallback: images.posterFallback)
+    guard !urls.isEmpty, MediaDetailPlaceholderImage.cachedImage(for: urls, apiService: apiService) == nil
+    else { return }
+    let session = apiService.sessionSnapshot()
+    entryPosterWarmTask = Task { [weak self] in
+      _ = await MediaDetailPlaceholderImage.load(urls: urls, apiService: apiService, session: session)
+      if !Task.isCancelled { self?.entryPosterWarmTask = nil }
+    }
+  }
+
   /// 目标已落定在来源条目：补启动确认期间推迟的分季、订阅和辅助识别。
   func resumeAuxiliaryLoads() {
     startMode = .full
@@ -396,9 +414,13 @@ class MediaPreloadTask: ObservableObject {
     internalTasks.removeAll()
     detailTask?.cancel()
     detailTask = nil
+    backgroundPrefetchTask?.cancel()
+    backgroundPrefetchTask = nil
     // 主动中断 Kingfisher 下载，释放网络资源和内存
     activeImageDownload?.cancel()
     activeImageDownload = nil
+    entryPosterWarmTask?.cancel()
+    entryPosterWarmTask = nil
     cancelImageWarm()
   }
 
@@ -413,6 +435,9 @@ class MediaPreloadTask: ObservableObject {
   /// 当前媒体即将真正显示时，停止仅用于服务器缓存的 warm，并把已解码的候选背景交给前台复用。
   func cancelImageWarm() {
     allowsImageWarm = false
+    // 焦点候选的后台预载到此为止：详情页自己下载大图，不再重复同一张。
+    backgroundPrefetchTask?.cancel()
+    backgroundPrefetchTask = nil
     if let activeImageWarmHandle, let imageWarmer {
       imageWarmer.cancel(activeImageWarmHandle)
       self.activeImageWarmHandle = nil
@@ -464,8 +489,17 @@ class MediaPreloadTask: ObservableObject {
           if startMode == .full {
             startEpisodePreviewIfNeeded(for: fetched)
           }
-          // 背景图只查本机缓存、最多等 100ms，不发下载：详情先显示，大图由详情页自己下载，到了再从垫底的模糊海报淡入。
-          await self.prefetchBackgroundImage(for: fetched, timeout: .milliseconds(100))
+          // 已点开的详情不等背景：只查本机缓存、最多等 100ms，大图由详情页自己下载。
+          // 只是焦点候选时在后台真正下载/预热，既不配 100ms 上限也不阻塞 isDetailReady，
+          // 点开前用空闲时间把背景图准备好；打开后再由 cancelImageWarm 收尾。
+          if isNavigationOwned() {
+            await self.prefetchBackgroundImage(for: fetched, timeout: .milliseconds(100))
+          } else {
+            backgroundPrefetchTask?.cancel()
+            backgroundPrefetchTask = Task { [weak self] in
+              await self?.prefetchBackgroundImage(for: fetched)
+            }
+          }
           try Task.checkCancellation()
           detailRetryNumber = nil
           self.isDetailReady = true
@@ -536,9 +570,10 @@ class MediaPreloadTask: ObservableObject {
     // 避免为已取消（生命周期释放）的任务发起无意义的图片请求
     guard !Task.isCancelled else { return }
     guard let apiService, let imageWarmer else { return }
-    // 与 MediaInfo.ImageURLs.backgroundTarget 保持一致：backdrop 优先，无则 poster
+    // 与 MediaInfo.ImageURLs.backgroundTarget 保持一致：backdrop 优先，无则 poster。
+    // 海报-only 的最终画面是入口海报的 320 占位，不再为它预载 2K/blur 60 背景。
     let target = detail.imageURLs.backgroundTarget
-    guard let url = target.url else { return }
+    guard let url = target.url, !target.isPoster else { return }
 
     let preparedAsCandidate = shouldWarmBackgroundImage()
 
@@ -1135,7 +1170,9 @@ class MediaPreloader: ObservableObject {
   ) -> MediaPreloadTask? {
     guard media.shouldPreloadDetail else { return nil }
     replaceCandidate(with: media.id, stackID: stackID)
-    return preload(for: media)
+    let task = preload(for: media)
+    task.warmEntryPoster(media.imageURLs)
+    return task
   }
 
   /// 给当前详情页附带预载，不抢走推荐页焦点候选。

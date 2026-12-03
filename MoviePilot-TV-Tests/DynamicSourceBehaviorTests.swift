@@ -175,7 +175,11 @@ final class DynamicSourceBehaviorTests: XCTestCase {
           "let navigationSource = navigationCoordinator.sourceToken()",
           "let loadingPosterURL = item.imageURLs().image",
           "Task {",
-          "navigationCoordinator.push(target, loadingPosterURL: loadingPosterURL, ifCurrent: navigationSource)",
+          "case .detail(let target):",
+          "navigationCoordinator.push(",
+          "target, loadingPosterURL: loadingPosterURL,",
+          "ifCurrent: navigationSource)",
+          "case .play(let target):",
         ]
       )
     )
@@ -224,7 +228,8 @@ final class DynamicSourceBehaviorTests: XCTestCase {
     let cardSource = try source("MoviePilot-TV/Views/Components/MediaCard.swift")
 
     XCTAssertTrue(lifecycleSource.contains("let loadingPosterURL: URL?"))
-    XCTAssertTrue(destinationSource.contains("loadingPosterURL: entry.loadingPosterURL"))
+    XCTAssertTrue(lifecycleSource.contains("let entryPoster = entry.loadingPosterURL ?? images.poster"))
+    XCTAssertTrue(destinationSource.contains("previewPosterURL: entry.loadingPosterURL"))
     XCTAssertFalse(actionSource.contains("MediaCardTransition.loadingPosterURL"))
     XCTAssertFalse(cardSource.contains("enum MediaCardTransition"))
   }

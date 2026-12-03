@@ -310,12 +310,14 @@ private struct MediaSectionView: View {
   /// 「最近添加」的海报卡。
   @ViewBuilder
   private func latestCard(_ item: MediaServerPlayItem, at index: Int) -> some View {
-    let opensApp = viewModel.opensMediaServerApp(item, server: selectedServer)
-    let playsDirectly = !opensApp && viewModel.playsDirectly(item, server: selectedServer)
+    let server = selectedServer
+    let opensApp = viewModel.opensMediaServerApp(item, server: server)
+    let playsDirectly = !opensApp && viewModel.playsDirectly(item, server: server)
+    let images = cardImageURLs(for: item, server: server)
     MediaCard(
       title: item.title,
-      posterUrl: item.imageURLs(cardPosterPixelWidth: Self.cardPosterPixelWidth).image,
-      posterFallbackUrl: viewModel.posterFallbackURL(for: item, server: selectedServer),
+      posterUrl: images.primary,
+      posterFallbackUrl: images.fallback,
       typeText: item.type,
       ratingText: nil,
       bottomLeftText: nil,
@@ -325,9 +327,9 @@ private struct MediaSectionView: View {
       // MoviePilot 没有详情页的，按下直接播放，是播放图标（和单集卡片一样）。其余的按下打开详情页。
       bottomLeftIcon: opensApp ? AppSymbol.openInLibrary : playsDirectly ? AppSymbol.play : nil,
       loadsImage: loadsImage(at: index),
-      action: { opensApp ? openMediaItem(item) : openDetail(item, server: selectedServer) },
+      action: { opensApp ? openMediaItem(item) : openDetail(item, server: server) },
       // 媒体服务器上没有封面或读不到时，改用 TMDB 海报。
-      onPosterUnavailable: { [selectedServer] in viewModel.loadPosterFallback(for: item, server: selectedServer) }
+      onPosterUnavailable: { viewModel.loadPosterFallback(for: item, server: server) }
     )
     .accessibilityHint(opensApp ? "在媒体服务器 App 中打开" : playsDirectly ? "播放" : "打开详情")
     .compositingGroup()
@@ -335,15 +337,15 @@ private struct MediaSectionView: View {
       // 按下打开的那一种不再重复列出；有详情页的不在这里直接播放，播放从详情页开始。
       if opensApp {
         // 没有详情页的条目，在应用内打开就是直接播放。
-        if viewModel.playsDirectly(item, server: selectedServer) {
+        if viewModel.playsDirectly(item, server: server) {
           Button {
-            openDetail(item, server: selectedServer)
+            openDetail(item, server: server)
           } label: {
             Label("在应用内播放", systemImage: AppSymbol.play)
           }
         } else {
           Button {
-            openDetail(item, server: selectedServer)
+            openDetail(item, server: server)
           } label: {
             Label("详情", systemImage: AppSymbol.details)
           }
@@ -366,11 +368,12 @@ private struct MediaSectionView: View {
     // 卡片所在的服务器（建卡片时取，不用动作到达时选中的）：条目 ID 只在它自己的服务器上有意义。
     let server = selectedServer
     let action = viewModel.continueWatchingAction(for: item, server: server)
+    let images = cardImageURLs(for: item, server: server)
     ContinueWatchingCard(
       title: item.title,
-      stillURL: item.imageURLs().image,
+      stillURL: images.primary,
       // 媒体服务器上没有剧照或读不到时，改用详情页顶部那张 TMDB 背景图。
-      fallbackURL: viewModel.continueWatchingPosterFallbackURL(for: item, server: server),
+      fallbackURL: images.fallback,
       icon: action.badgeIcon,
       episodeText: ContinueWatchingDisplay.episodeText(type: item.type, subtitle: item.subtitle),
       progress: ContinueWatchingDisplay.progress(percent: item.percent),
@@ -419,6 +422,18 @@ private struct MediaSectionView: View {
     HomeViewModel.supportsMediaLibraryDeepLink(serverType: item.server_type)
   }
 
+  private func cardImageURLs(for item: MediaServerPlayItem, server: String) -> (primary: URL?, fallback: URL?) {
+    switch content {
+    case .latest:
+      return (
+        item.imageURLs(cardPosterPixelWidth: Self.cardPosterPixelWidth).image,
+        viewModel.posterFallbackURL(for: item, server: server)
+      )
+    case .continueWatching:
+      return (item.imageURLs().image, viewModel.continueWatchingPosterFallbackURL(for: item, server: server))
+    }
+  }
+
   /// 在应用内打开条目（见 `HomeViewModel.cardDestination`）：打开详情页，没有 TMDB 编号的直接播放。
   /// 「继续观看」只打开详情页——接着播由卡片按下直接做，不经过这里。
   /// `server` 是卡片所在的服务器（建卡片时取）：条目 ID 只在它自己的服务器上有意义。
@@ -427,8 +442,9 @@ private struct MediaSectionView: View {
     let navigationSource = navigationCoordinator.sourceToken()
     let actionSource = MediaActionSource(
       coordinator: navigationCoordinator, token: navigationSource)
-    // 详情冷加载拿它当全屏背景兜底，不能降成卡片尺寸。
     let loadingPosterURL = item.imageURLs().image
+    let cardImages = cardImageURLs(for: item, server: server)
+    let sourcePosterURLs = MediaDetailPlaceholderImage.urls(primary: cardImages.primary, fallback: cardImages.fallback)
     Task {
       let destination: HomeViewModel.CardDestination?
       if content == .continueWatching {
@@ -441,7 +457,9 @@ private struct MediaSectionView: View {
       }
       switch destination {
       case .detail(let target):
-        navigationCoordinator.push(target, loadingPosterURL: loadingPosterURL, ifCurrent: navigationSource)
+        navigationCoordinator.push(
+          target, loadingPosterURL: loadingPosterURL, sourcePosterURLs: sourcePosterURLs,
+          ifCurrent: navigationSource)
       case .play(let target):
         guard navigationCoordinator.isCurrent(navigationSource) else { return }
         play(target, from: item)
