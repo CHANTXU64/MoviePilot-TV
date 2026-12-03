@@ -174,7 +174,7 @@ final class PageImageLifecycle: ObservableObject {
     }
   }
 
-  func detailBackdropDidDecode() {
+  func detailBackdropDidDisplay() {
     guard !isRemoved, detailBackdropPresentation != .displayed else { return }
     detailBackdropPresentation = .displayed
     detailPosterTask?.cancel()

@@ -54,7 +54,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
 
     card.cancel()
     lifecycle.setDetailBackdropVisible(true)
-    lifecycle.detailBackdropDidDecode()
+    lifecycle.detailBackdropDidDisplay()
     lifecycle.setDetailBackdropVisible(false)
     lifecycle.setDetailBackdropVisible(true)
     XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)
@@ -193,7 +193,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
     XCTAssertNil(lifecycle.detailPlaceholder)
     if afterRestoringBackdrop {
       lifecycle.setDetailBackdropVisible(true)
-      lifecycle.detailBackdropDidDecode()
+      lifecycle.detailBackdropDidDisplay()
       lifecycle.setDetailBackdropVisible(false)
       lifecycle.setDetailBackdropVisible(true)
       XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)

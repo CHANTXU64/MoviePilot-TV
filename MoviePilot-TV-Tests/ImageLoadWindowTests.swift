@@ -838,6 +838,10 @@ final class ImageLoadWindowTests: XCTestCase {
     let image = try XCTUnwrap(UIImage(systemName: "film"))
     backdrop.acceptRetrievedImage(image)
     XCTAssertNotNil(lifecycle.backdropPreview(for: "detail"))
+    // 单独一个 detailBackdrop slot 解码成功不算首屏大图已显示（Top Shelf 缓存层也是这个 role），
+    // 要由首屏大图视图的 onSuccess 通知；这里直接调用它代替视图回调。
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .initial)
+    lifecycle.detailBackdropDidDisplay()
     XCTAssertEqual(lifecycle.detailBackdropPresentation, .displayed)
     surface.layer.contents = image.cgImage
     XCTAssertTrue(surface.image === image)
@@ -857,6 +861,8 @@ final class ImageLoadWindowTests: XCTestCase {
     XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)
     backdrop.acceptRetrievedImage(image)
     XCTAssertTrue(surface.image === image)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)
+    lifecycle.detailBackdropDidDisplay()
     XCTAssertEqual(lifecycle.detailBackdropPresentation, .displayed)
     XCTAssertNotNil(lifecycle.backdropPreview(for: "detail"))
   }

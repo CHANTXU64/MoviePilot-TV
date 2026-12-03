@@ -425,7 +425,6 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
       }
       surface.notifySuccess(for: key)
     }
-    if role.isDetailBackdrop { lifecycle?.detailBackdropDidDecode() }
   }
 
   /// 详情背景的缩略图：长边 320 像素并模糊过，放大到全屏也只是柔和的模糊背景，不会像马赛克。

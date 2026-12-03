@@ -46,7 +46,7 @@ private struct MediaDetailBackgroundLayer: View {
   let url: URL?
   let usingPosterAsBackdrop: Bool
   let showingContentPage: Bool
-  let hidesContentPageBackground: Bool
+  let hidesBackgroundImage: Bool
   /// 第二页显示模糊背景（内存优化关闭时）；开启时第二页淡成纯色。
   let providesBlurredContentPage: Bool
   /// 这一页背景的模糊缩略图（`PageImageLifecycle.currentBackdropPreview`）。
@@ -58,7 +58,7 @@ private struct MediaDetailBackgroundLayer: View {
   var body: some View {
     // 海报当背景时主背景本身就是模糊图，不用再叠一张。
     let usesBlurredLayer = providesBlurredContentPage && !usingPosterAsBackdrop && url != nil
-    let showsBlurredLayer = usesBlurredLayer && showingContentPage && !hidesContentPageBackground
+    let showsBlurredLayer = usesBlurredLayer && showingContentPage && !hidesBackgroundImage
     let blurredBackdrop = usesBlurredLayer ? currentBlurredBackdrop : nil
     ZStack {
       image
@@ -76,9 +76,9 @@ private struct MediaDetailBackgroundLayer: View {
           .opacity(showsBlurredLayer ? 1 : 0)
       }
     }
-    .opacity(hidesContentPageBackground ? 0 : 1)
+    .opacity(hidesBackgroundImage ? 0 : 1)
     .animation(.easeInOut(duration: MediaDetailView.contentPageBackgroundFadeDuration), value: showingContentPage)
-    .animation(.easeInOut(duration: MediaDetailView.contentPageBackgroundFadeDuration), value: hidesContentPageBackground)
+    .animation(.easeInOut(duration: MediaDetailView.contentPageBackgroundFadeDuration), value: hidesBackgroundImage)
     .ignoresSafeArea()
     .accessibilityHidden(true)
   }
@@ -145,10 +145,12 @@ private struct MediaDetailStableBackgroundLayer: View {
   let placeholderImage: UIImage?
   let backdropURL: URL?
   let showingContentPage: Bool
-  let hidesContentPageBackground: Bool
+  let hidesBackgroundImage: Bool
   let providesBlurredContentPage: Bool
   let backdropPreview: PageImageLifecycle.BackdropPreview?
   let backdropPresentation: MediaDetailBackdropPresentation
+  /// 首屏大图真正显示出来时调用。只由这一层的大图触发，Top Shelf 缓存层和换图后的旧图都不算。
+  var onBackdropDisplayed: (() -> Void)? = nil
   var onBackdropFailure: (() -> Void)? = nil
 
   private var backdropProcessor: any ImageProcessor {
@@ -186,7 +188,7 @@ private struct MediaDetailStableBackgroundLayer: View {
   }
 
   private var showsBlurredLayer: Bool {
-    usesBlurredLayer && showingContentPage && !hidesContentPageBackground
+    usesBlurredLayer && showingContentPage && !hidesBackgroundImage
   }
 
   var body: some View {
@@ -211,6 +213,7 @@ private struct MediaDetailStableBackgroundLayer: View {
           skipsMemoryCache: true,
           scaleFactor: backdropScaleFactor,
           fadeDuration: MediaDetailView.heroBackdropFadeDuration,
+          onSuccess: { onBackdropDisplayed?() },
           onFailure: { onBackdropFailure?() }
         )
         .frame(width: size.width, height: size.height)
@@ -235,9 +238,9 @@ private struct MediaDetailStableBackgroundLayer: View {
         )
         .animation(.easeInOut(duration: 0.3), value: backdropPresentation)
     }
-    .opacity(hidesContentPageBackground ? 0 : 1)
+    .opacity(hidesBackgroundImage ? 0 : 1)
     .animation(.easeInOut(duration: MediaDetailView.contentPageBackgroundFadeDuration), value: showingContentPage)
-    .animation(.easeInOut(duration: MediaDetailView.contentPageBackgroundFadeDuration), value: hidesContentPageBackground)
+    .animation(.easeInOut(duration: MediaDetailView.contentPageBackgroundFadeDuration), value: hidesBackgroundImage)
     .ignoresSafeArea()
     .accessibilityHidden(true)
   }
@@ -361,9 +364,13 @@ struct MediaDetailView: View {
   @State private var showContentPage = false
   // 跟随当前导航条目的身份。返回同一条目时保留当前翻页行为。
   @State private var didReceiveInitialFocus = false
+  /// 第二页开着内存优化：淡掉背景并释放大图。
   private var releasesContentPageBackdrop: Bool { showContentPage && memoryOptimization.isEnabled }
+  /// 从第二页翻回首屏，正在等被释放的大图重新解码。
   private var isRestoringHeroBackdrop: Bool { imageLifecycle.detailBackdropPresentation == .restoring }
-  private var hidesContentPageBackground: Bool { releasesContentPageBackdrop || isRestoringHeroBackdrop }
+  /// 整个背景图层（占位和大图）是否藏起来、只露底色。上面两种情况都藏：
+  /// 第二页释放了大图；翻回首屏等大图时也不露占位，免得先闪一下海报再换成大图。
+  private var hidesBackgroundImage: Bool { releasesContentPageBackdrop || isRestoringHeroBackdrop }
   private var showsContentPageBase: Bool { showContentPage || isRestoringHeroBackdrop }
   /// TMDB 跳转动作的同步防重入标记；预识别期间沿用原有 disabled 门禁。
   /// TMDB 按钮按下后的识别与跳转；离开页面时取消。
@@ -677,7 +684,7 @@ struct MediaDetailView: View {
         MediaDetailBackgroundLayer(
           url: localBackground, usingPosterAsBackdrop: cachedContent?.backgroundIsPoster ?? true,
           showingContentPage: showContentPage,
-          hidesContentPageBackground: hidesContentPageBackground,
+          hidesBackgroundImage: hidesBackgroundImage,
           providesBlurredContentPage: !memoryOptimization.isEnabled,
           backdropPreview: imageLifecycle.currentBackdropPreview,
           role: .detailBackdrop,
@@ -692,17 +699,18 @@ struct MediaDetailView: View {
           placeholderImage: imageLifecycle.detailPlaceholder,
           backdropURL: coldBackdropURL,
           showingContentPage: showContentPage,
-          hidesContentPageBackground: hidesContentPageBackground,
+          hidesBackgroundImage: hidesBackgroundImage,
           providesBlurredContentPage: !memoryOptimization.isEnabled,
           backdropPreview: imageLifecycle.currentBackdropPreview,
           backdropPresentation: imageLifecycle.detailBackdropPresentation,
+          onBackdropDisplayed: { imageLifecycle.detailBackdropDidDisplay() },
           onBackdropFailure: { imageLifecycle.revealFinalDetailPoster(urls: finalPosterURLs) }
         )
         .transition(.opacity)
       }
 
       backgroundColor
-        .opacity(showContentPage && !hidesContentPageBackground ? 0.5 : 0)
+        .opacity(showContentPage && !hidesBackgroundImage ? 0.5 : 0)
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
