@@ -1090,126 +1090,63 @@ private final class HomeContinueWatchingURLProtocol: URLProtocol {
     client?.urlProtocolDidFinishLoading(self)
   }
 }
-/// 补图 store 的去重、写回和会话复核。两行补图共用这段时序，单独钉住。
+/// 补图缓存的去重、身份切换、写回和清理。两行补图共用这段时序，单独钉住。
 @MainActor
 final class ImageFallbackStoreTests: XCTestCase {
   private struct TestIdentity: Equatable {
     let id: String
   }
 
-  private final class Counter {
-    var value = 0
+  private func url(_ name: String) -> URL {
+    URL(string: "https://image.local/\(name).jpg")!
   }
 
-  private func makeStore() -> (ImageFallbackStore<TestIdentity>, APIService) {
-    let service = APIService.isolatedTestingInstance()
-    service.baseURLForTesting = "https://image-fallback-store-tests.local"
-    service.tokenForTesting = "store-token"
-    service.currentUserForTesting = Token(
-      access_token: "store-token",
-      token_type: "bearer",
-      super_user: FlexibleBool(true),
-      permissions: [:],
-      user_id: 1,
-      user_name: "store-user",
-      avatar: nil
-    )
-    return (ImageFallbackStore(apiService: service), service)
+  func testSameIdentityFoundOnce() {
+    var store = ImageFallbackStore<TestIdentity>()
+    let identity = TestIdentity(id: "1")
+    XCTAssertTrue(store.beginLoad(key: "k", identity: identity))
+    XCTAssertTrue(store.apply(url: url("a"), for: "k", identity: identity))
+    XCTAssertEqual(store.url(for: "k"), url("a"))
+    XCTAssertFalse(store.beginLoad(key: "k", identity: identity), "同一身份已有图就不再找")
   }
 
-  private func waitUntil(
-    _ condition: @MainActor () -> Bool, file: StaticString = #filePath, line: UInt = #line
-  ) async throws {
-    for _ in 0..<200 {
-      if condition() { return }
-      try await Task.sleep(for: .milliseconds(5))
-    }
-    XCTFail("等待条件超时", file: file, line: line)
+  func testChangedIdentityResolvesAgainAndNilClears() {
+    var store = ImageFallbackStore<TestIdentity>()
+    let first = TestIdentity(id: "1")
+    XCTAssertTrue(store.beginLoad(key: "k", identity: first))
+    XCTAssertTrue(store.apply(url: url("a"), for: "k", identity: first))
+
+    let second = TestIdentity(id: "2")
+    XCTAssertTrue(store.beginLoad(key: "k", identity: second), "身份变了要按新身份重找")
+    XCTAssertTrue(store.apply(url: nil, for: "k", identity: second))
+    XCTAssertNil(store.url(for: "k"))
   }
 
-  func testSameIdentityFoundOnce() async throws {
-    let (store, _) = makeStore()
-    let resolutions = Counter()
-    let url = URL(string: "https://image.local/a.jpg")!
-    store.load(key: "k", identity: TestIdentity(id: "1")) {
-      resolutions.value += 1
-      return url
-    }
-    try await waitUntil { store.url(for: "k") == url }
-
-    store.load(key: "k", identity: TestIdentity(id: "1")) {
-      resolutions.value += 1
-      return url
-    }
-    try await Task.sleep(for: .milliseconds(30))
-    XCTAssertEqual(resolutions.value, 1, "同一身份已有图就不再找")
+  func testUnchangedResultDoesNotRedraw() {
+    var store = ImageFallbackStore<TestIdentity>()
+    let identity = TestIdentity(id: "1")
+    XCTAssertTrue(store.beginLoad(key: "k", identity: identity))
+    XCTAssertTrue(store.apply(url: url("a"), for: "k", identity: identity))
+    XCTAssertFalse(store.apply(url: url("a"), for: "k", identity: identity), "结果没变不重复通知")
   }
 
-  func testChangedIdentityResolvesAgainAndNilClears() async throws {
-    let (store, _) = makeStore()
-    let resolutions = Counter()
-    let first = URL(string: "https://image.local/a.jpg")!
-    let second = URL(string: "https://image.local/b.jpg")!
-    store.load(key: "k", identity: TestIdentity(id: "1")) {
-      resolutions.value += 1
-      return first
-    }
-    try await waitUntil { store.url(for: "k") == first }
-
-    store.load(key: "k", identity: TestIdentity(id: "2")) {
-      resolutions.value += 1
-      return second
-    }
-    try await waitUntil { store.url(for: "k") == second }
-
-    store.load(key: "k", identity: TestIdentity(id: "3")) {
-      resolutions.value += 1
-      return nil
-    }
-    try await waitUntil { store.url(for: "k") == nil }
-    XCTAssertEqual(resolutions.value, 3, "身份变了要按新身份重找")
+  func testStaleIdentityResultIsDropped() {
+    var store = ImageFallbackStore<TestIdentity>()
+    let old = TestIdentity(id: "1")
+    XCTAssertTrue(store.beginLoad(key: "k", identity: old))
+    XCTAssertTrue(store.beginLoad(key: "k", identity: TestIdentity(id: "2")))
+    XCTAssertFalse(store.apply(url: url("stale"), for: "k", identity: old), "旧身份的结果不写回")
+    XCTAssertNil(store.url(for: "k"))
   }
 
-  func testUnchangedResultDoesNotNotify() async throws {
-    let (store, _) = makeStore()
-    let notifications = Counter()
-    store.onChange = { notifications.value += 1 }
-    let url = URL(string: "https://image.local/a.jpg")!
-    store.load(key: "k", identity: TestIdentity(id: "1")) { url }
-    try await waitUntil { store.url(for: "k") == url }
-    XCTAssertEqual(notifications.value, 1)
-
-    store.load(key: "k", identity: TestIdentity(id: "2")) { url }
-    try await Task.sleep(for: .milliseconds(30))
-    XCTAssertEqual(notifications.value, 1, "结果没变不重复通知")
-  }
-
-  func testClearDropsInFlightResult() async throws {
-    let (store, _) = makeStore()
-    let gate = DispatchSemaphore(value: 0)
-    let url = URL(string: "https://image.local/a.jpg")!
-    store.load(key: "k", identity: TestIdentity(id: "1")) {
-      await gate.waitAsync()
-      return url
-    }
+  func testClearDropsStateAndAllowsLoadingAgain() {
+    var store = ImageFallbackStore<TestIdentity>()
+    let identity = TestIdentity(id: "1")
+    XCTAssertTrue(store.beginLoad(key: "k", identity: identity))
+    XCTAssertTrue(store.apply(url: url("a"), for: "k", identity: identity))
     store.clear()
-    gate.signal()
-    try await Task.sleep(for: .milliseconds(80))
-    XCTAssertNil(store.url(for: "k"), "clear 后迟到结果不写回")
-  }
-
-  func testSessionChangeDropsInFlightResult() async throws {
-    let (store, service) = makeStore()
-    let gate = DispatchSemaphore(value: 0)
-    let url = URL(string: "https://image.local/a.jpg")!
-    store.load(key: "k", identity: TestIdentity(id: "1")) {
-      await gate.waitAsync()
-      return url
-    }
-    service.tokenForTesting = "another-token"
-    gate.signal()
-    try await Task.sleep(for: .milliseconds(80))
-    XCTAssertNil(store.url(for: "k"), "换了账号的旧结果不写回")
+    XCTAssertNil(store.url(for: "k"))
+    XCTAssertTrue(store.beginLoad(key: "k", identity: identity), "clear 后可以重新找")
   }
 }
 

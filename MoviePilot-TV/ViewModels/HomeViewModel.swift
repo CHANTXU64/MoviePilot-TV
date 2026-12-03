@@ -50,9 +50,9 @@ class HomeViewModel: ObservableObject {
   @Published private(set) var libraryLinks: [String: LibraryItemLink] = [:]
   private var libraryLinksTask: Task<Void, Never>?
   /// 「最近添加」里海报读不出来的条目改用的 TMDB 海报，键见 `itemKey`。
-  private let posterFallbacks: ImageFallbackStore<PosterRequestIdentity>
+  private var posterFallbacks = ImageFallbackStore<PosterRequestIdentity>()
   /// 「继续观看」里剧照读不出来的条目改用的 TMDB 背景图（详情页同一张），键见 `itemKey`。
-  private let continueWatchingPosterFallbacks: ImageFallbackStore<ContinueWatchingPosterIdentity>
+  private var continueWatchingPosterFallbacks = ImageFallbackStore<ContinueWatchingPosterIdentity>()
 
   private let apiService: APIService
   private var latestMediaSelectedServerKey: String? {
@@ -77,8 +77,6 @@ class HomeViewModel: ObservableObject {
   init(apiService: APIService? = nil) {
     let service = apiService ?? APIService.shared
     self.apiService = service
-    posterFallbacks = ImageFallbackStore(apiService: service)
-    continueWatchingPosterFallbacks = ImageFallbackStore(apiService: service)
     if let key = latestMediaSelectedServerKey {
       let defaults = UserDefaults.standard
       if defaults.object(forKey: key) == nil,
@@ -98,10 +96,6 @@ class HomeViewModel: ObservableObject {
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
-
-    // 补图结果写回后重绘卡片（补图字典由 store 持有，不再各自 @Published）。
-    posterFallbacks.onChange = { [weak self] in self?.objectWillChange.send() }
-    continueWatchingPosterFallbacks.onChange = { [weak self] in self?.objectWillChange.send() }
   }
 
   /// 页面每次成为当前 Tab 时调用（见 `HomeView` 的 `.task(id: isSelected)`）：两个板块各自刷新、各自发布。
@@ -632,11 +626,17 @@ class HomeViewModel: ObservableObject {
     let key = Self.itemKey(server: server, itemID: item.id)
     let link = posterLink(for: item, server: server)
     let identity = PosterRequestIdentity(item: item, server: server, link: link)
-    posterFallbacks.load(key: key, identity: identity) { [weak self] in
-      guard let self else { return nil }
+    guard posterFallbacks.beginLoad(key: key, identity: identity) else { return }
+    let snapshot = apiService.sessionSnapshot()
+    Task { [weak self] in
+      guard let self else { return }
       let url = await self.tmdbPosterURL(for: item, link: link)
+      guard self.apiService.isSessionUnchanged(from: snapshot) else { return }
       // TMDb 编号还没读到（link 为 nil）时找失败，保留之前按别的身份找到的图。
-      return url ?? (link == nil ? self.posterFallbacks.url(for: key) : nil)
+      let resolved = url ?? (link == nil ? self.posterFallbacks.url(for: key) : nil)
+      if self.posterFallbacks.apply(url: resolved, for: key, identity: identity) {
+        self.objectWillChange.send()
+      }
     }
   }
 
@@ -707,9 +707,15 @@ class HomeViewModel: ObservableObject {
       title: item.title, type: item.type, subtitle: item.subtitle)
     let identity = ContinueWatchingPosterIdentity(
       title: info.title ?? "", year: info.year, type: info.type)
-    continueWatchingPosterFallbacks.load(key: key, identity: identity) { [weak self] in
-      guard let self else { return nil }
-      return await self.tmdbBackdropURL(for: identity)
+    guard continueWatchingPosterFallbacks.beginLoad(key: key, identity: identity) else { return }
+    let snapshot = apiService.sessionSnapshot()
+    Task { [weak self] in
+      guard let self else { return }
+      let url = await self.tmdbBackdropURL(for: identity)
+      guard self.apiService.isSessionUnchanged(from: snapshot) else { return }
+      if self.continueWatchingPosterFallbacks.apply(url: url, for: key, identity: identity) {
+        self.objectWillChange.send()
+      }
     }
   }
 
@@ -756,44 +762,33 @@ class HomeViewModel: ObservableObject {
   }
 }
 
-/// 卡片缺图时的补图：同一身份找到了就不再找，失败等下次 report 时再试，写回前复核会话和身份。
-/// 「最近添加」的海报和「继续观看」的背景图共用这套时序，差别只在身份和取图方式。
-@MainActor
-final class ImageFallbackStore<Identity: Equatable> {
-  private let apiService: APIService
-  /// 结果写回后通知界面：补图字典由这里持有，持有者在写回时统一发变更。
-  var onChange: (@MainActor () -> Void)?
-
+/// 卡片缺图时的补图缓存：同一身份找到了就不再找，失败等下次 report 时再试。
+/// 用值类型保存，避免 `HomeViewModel` 的 `nonisolated deinit` 释放引用类型时触发 tvOS 18 的
+/// 隔离析构崩溃；异步取图、会话复核和写回通知由 `HomeViewModel` 在 MainActor 上完成。
+struct ImageFallbackStore<Identity: Equatable> {
   private var requests: [String: Identity] = [:]
   private var urls: [String: URL] = [:]
-
-  init(apiService: APIService) {
-    self.apiService = apiService
-  }
 
   func url(for key: String) -> URL? { urls[key] }
 
   /// 报过缺图的身份（「最近添加」读到新编号后据此重找）。
   var identities: [Identity] { Array(requests.values) }
 
-  func load(key: String, identity: Identity, resolve: @escaping @MainActor () async -> URL?) {
-    // 同一身份已经找到了就不再找（卡片滚回来会再报一次）。
-    if requests[key] == identity, urls[key] != nil { return }
+  /// 开始一次取图；同一身份已经找到了就不再找（卡片滚回来会再报一次）。
+  mutating func beginLoad(key: String, identity: Identity) -> Bool {
+    if requests[key] == identity, urls[key] != nil { return false }
     requests[key] = identity
-    let snapshot = apiService.sessionSnapshot()
-    Task { [weak self] in
-      guard let self else { return }
-      let url = await resolve()
-      // 找的期间身份变了（读到编号、识别输入变了）：以按新身份找的为准。
-      guard self.apiService.isSessionUnchanged(from: snapshot), self.requests[key] == identity else { return }
-      // 结果没变不重复通知：反复报缺图时不做无意义的整页重绘。
-      guard self.urls[key] != url else { return }
-      self.urls[key] = url
-      self.onChange?()
-    }
+    return true
   }
 
-  func clear() {
+  /// 写回结果；身份变了或结果没变时返回 false，调用方据此决定是否重绘。
+  mutating func apply(url: URL?, for key: String, identity: Identity) -> Bool {
+    guard requests[key] == identity, urls[key] != url else { return false }
+    urls[key] = url
+    return true
+  }
+
+  mutating func clear() {
     requests = [:]
     urls = [:]
   }
