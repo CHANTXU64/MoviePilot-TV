@@ -1761,6 +1761,31 @@ final class TransferHistoryViewModelTests: XCTestCase {
     )
   }
 
+  func testStorageNamesResolveInstanceIDsAndLegacyTypeAliases() {
+    let names = TransferHistoryViewModel.storageNames([
+      StorageConf(id: "storage-a", name: "阿里云盘-主号", type: "alipan"),
+      StorageConf(id: "storage-b", name: "115-副号", type: "u115"),
+    ])
+
+    // v3.3.0 起的记录写实例 ID。
+    XCTAssertEqual(names["storage-a"], "阿里云盘-主号")
+    XCTAssertEqual(names["storage-b"], "115-副号")
+    // 旧记录和旧后端仍是类型别名，按首个同类型实例取名。
+    XCTAssertEqual(names["alipan"], "阿里云盘-主号")
+    XCTAssertEqual(names["u115"], "115-副号")
+  }
+
+  func testStorageNamesPreferExplicitIDOverLegacyTypeAlias() {
+    let names = TransferHistoryViewModel.storageNames([
+      StorageConf(id: "storage-a", name: "主号", type: "alipan"),
+      StorageConf(id: "storage-b", name: "副号", type: "alipan"),
+    ])
+
+    // 同类型两个实例：各自 ID 都能查到自己的名字，类型别名只代表配置首项。
+    XCTAssertEqual(names["storage-b"], "副号")
+    XCTAssertEqual(names["alipan"], "主号")
+  }
+
   private func configureRestrictedUser(_ service: APIService) {
     service.currentUserForTesting = Token(
       access_token: "transfer-history-restricted-tests",

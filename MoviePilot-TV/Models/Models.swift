@@ -2728,8 +2728,16 @@ struct FileItem: Codable, Equatable {
 }
 
 struct StorageConf: Codable, Hashable {
+  /// 稳定实例 ID。MoviePilot v3.3.0 起同一类型可以配置多个实例，旧后端没有这个字段。
+  var id: String? = nil
   let name: String
   let type: String
+
+  /// 提交给后端的存储引用：优先实例 ID；旧后端缺 `id` 时回退类型别名（等于该类型的首实例）。
+  var reference: String {
+    if let id, !id.isEmpty { return id }
+    return type
+  }
 }
 
 /// 订阅分享

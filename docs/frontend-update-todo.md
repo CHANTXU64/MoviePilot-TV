@@ -74,7 +74,7 @@
 
 ### 资源搜索诊断面板
 
-- 来源：MoviePilot Backend `v3.2.4` 的搜索诊断：`app/schemas/search.py` 新增 `SearchDiagnostics` 等模型，SSE `done` 事件携带可选 `diagnostics`（各来源 outcome/`raw_count`、被过滤规则拒绝的原因、规则组是否适用、警告），`/search/last/context` 返回可选 `diagnostics` 并把上次搜索上下文改为按登录用户保存/读取。配套 Web `v3.2.4` 已实现诊断面板：`c1341f5d feat(resource): 显示搜索原因和规则未适用提示`（#901），随后 `4963ab48` 调整了诊断条的视觉权重。`v3.2.6` 的 `bbc779523 fix(filter): migrate legacy rule IDs and diagnose invalid groups` 又给 `SearchDiagnosticWarning` 增加可选 `rule_ids`（规则配置错误涉及的完整 ID，默认空列表、空值不序列化），并把现有解析器无法解析的旧自定义规则 ID 迁移为稳定新 ID。Web `v3.2.7` 的 `390bfd33 fix(search): hide inapplicable rule notices`（#942）进一步隐藏不适用的规则提示；未来 TV 做诊断面板时，不适用的规则组不应显示为可操作规则，也不要渲染规则级跳转。
+- 来源：MoviePilot Backend `v3.2.4` 的搜索诊断：`app/schemas/search.py` 新增 `SearchDiagnostics` 等模型，SSE `done` 事件携带可选 `diagnostics`（各来源 outcome/`raw_count`、被过滤规则拒绝的原因、规则组是否适用、警告），`/search/last/context` 返回可选 `diagnostics` 并把上次搜索上下文改为按登录用户保存/读取。配套 Web `v3.2.4` 已实现诊断面板：`c1341f5d feat(resource): 显示搜索原因和规则未适用提示`（#901），随后 `4963ab48` 调整了诊断条的视觉权重。`v3.2.6` 的 `bbc779523 fix(filter): migrate legacy rule IDs and diagnose invalid groups` 又给 `SearchDiagnosticWarning` 增加可选 `rule_ids`（规则配置错误涉及的完整 ID，默认空列表、空值不序列化），并把现有解析器无法解析的旧自定义规则 ID 迁移为稳定新 ID。Web `v3.2.7` 的 `390bfd33 fix(search): hide inapplicable rule notices`（#942）进一步隐藏不适用的规则提示；未来 TV 做诊断面板时，不适用的规则组不应显示为可操作规则，也不要渲染规则级跳转。`v3.3.0` 的 `SubscriptionBatchStatus` 又新增 `rejected_count` 与 `rejection_reasons`（批次内按原因汇总的计数，不是逐条诊断），可以作为「有资源但被规则拒绝」的空状态摘要来源。
 - 当前判断：不属于兼容必修。TV 的 `MoviePilot-TV/Models/Models.swift` 中 `SearchStreamEvent` 未声明 `diagnostics`，SSE 解码时安全忽略新增字段，`/search/last/context` 也没有调用。TV 资源搜索的空状态（`PagedResourceResultsView` 的「未找到相关资源」）只能通过 `ResourceSearchSession.emptyDescription` 区分「本次尚未找到资源」「已收到的资源均被 TV 本地过滤规则排除」「没有符合当前筛选条件的资源」三种客户端原因，无法解释站点级别或后端过滤规则级别的「为什么没有」。
 - 可评估方向：
   - 在资源搜索结果页的空状态里展示后端诊断摘要：各来源是否返回、原始条数，被后端过滤规则拒绝的数量与原因分布，未适用的规则组，以及警告；有结果时是否展示按实际高频问题再定，避免占用大屏首屏空间。
@@ -119,6 +119,26 @@
   - 先做只读播放：`/danmaku/match` 按 TMDB/季/集匹配，`/danmaku/comments/{episode_id}` 拉取评论；必须按 `>= v3.2.14` 门禁，低于该版本或版本读不出时不请求，播放器照常工作。
   - 弹幕渲染要评估 AetherEngine/AVPlayer 叠加层、字幕遮挡、暂停/拖动、大量弹幕性能和遥控器关闭入口。
   - `/danmaku/config` 管理端、手动绑定纠偏和缓存清理属于 Web/后台配置，不搬进 TV。
+
+### 媒体服务器条目的已播放状态
+
+- 来源：MoviePilot Backend `v3.2.16` 新增 `POST /mediaserver/played`（body 为 `server`/`item_id`/`played`，`extra="forbid"`，`item_id` 只接受字母、数字、下划线和连字符，需要当前用户已绑定有效的媒体服务器账号）；同一版本起 `/mediaserver/latest` 带 `played`、`unplayed_count`、`item_type`（`percent` 字段更早就有，但此前 `latest` 不返回）。v3.3.0 给该端点补了 `remote_user_id`，不改变入口语义。
+- 当前判断：不属于兼容必修。TV 没有个人媒体服务器账号绑定流程，也未实现「标记已播放」入口；播放器直连 Emby/Jellyfin/Plex 上报进度，不走该接口。
+- 可评估方向：
+  - 只有绑定账号可用时才有意义：未绑定会返回 403，不能把 403 当成「已播放」，也不能因为一次失败就把入口置灰；绑定失效时的提示要与 Web 绑定弹窗口径一致。
+  - 入口放在媒体详情页或播放器退出的操作行，用遥控器长按/菜单触发，不做列表级批量操作，避免误触把整季标记已看。
+  - 按 `>= v3.2.16` 门禁：低于该版本、版本读不出或无法解析时不显示入口，沿用现有播放进度上报。
+  - `played=false` 是合法回执（取消已播放），成功判定看响应 `data` 而不是只看 HTTP 2xx。
+
+### 最近入库与继续观看的未看集数
+
+- 来源：MoviePilot Backend `v3.2.16` 的 `MediaServerPlayItem` 新增 `unplayed_count`、`item_type`、`played`（`04fb6ebc4`、`fb938711a`），`/mediaserver/latest` 的查询从该版本起附带 `USER_STATE`，因此 `latest` 条目会开始返回播放状态和此前已存在但未下发的 `percent`。
+- 当前判断：不属于兼容必修。TV 的 `MediaServerPlayItem` 未声明这些字段；「最近入库」用 `MediaCard` 渲染，「继续观看」才用 `ContinueWatchingCard` 并显示 `percent`，现有卡片不受影响。
+- 可评估方向：
+  - 在「最近入库」卡片角标上显示未看集数（剧集/季），`None` 或缺失都不显示，不能当成 0 集。
+  - `unplayed_count` 是「已有且未看」的计数，不等于缺集；不要用它推算总集数或订阅缺口，也不要写回订阅。
+  - `latest` 现在会带 `percent`，若要显示进度必须和「继续观看」区分语义：最近入库的进度只做展示，不改变排序和播放入口。
+  - 按 `>= v3.2.16` 门禁；低版本或字段缺失时保持现有卡片。
 
 ## 暂不作为 TV 功能待办
 

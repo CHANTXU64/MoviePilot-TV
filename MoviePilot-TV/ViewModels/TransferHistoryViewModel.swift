@@ -200,6 +200,17 @@ class TransferHistoryViewModel: ObservableObject {
     isLoadingMore = false
   }
 
+  /// 历史记录里的 `src_storage`/`dest_storage` 可能是实例 ID，也可能仍是旧类型别名。
+  /// 两种键都建映射，与 Web 转移历史同一规则；同名实例优先按 ID 命中。
+  nonisolated static func storageNames(_ storages: [StorageConf]) -> [String: String] {
+    var dict = [String: String]()
+    for storage in storages {
+      if let id = storage.id, !id.isEmpty { dict[id] = storage.name }
+      if dict[storage.type] == nil { dict[storage.type] = storage.name }
+    }
+    return dict
+  }
+
   private func loadStorages() async {
     guard apiService.canAccess(.manage) else {
       storageDict = [:]
@@ -207,11 +218,7 @@ class TransferHistoryViewModel: ObservableObject {
     }
     do {
       let storages = try await apiService.fetchStorages()
-      var dict = [String: String]()
-      for storage in storages {
-        dict[storage.type] = storage.name
-      }
-      storageDict = dict
+      storageDict = Self.storageNames(storages)
     } catch is CancellationError {
       return
     } catch {
