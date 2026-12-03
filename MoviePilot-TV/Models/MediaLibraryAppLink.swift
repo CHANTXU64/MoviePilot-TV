@@ -19,6 +19,12 @@ enum MediaLibraryAppLink {
     }
   }
 
+  /// 只打开 Plex App 首页的 `plex://`：不是条目深链，详情页不能把它当成可跳转的结果。
+  static func isBarePlexHome(_ url: URL) -> Bool {
+    guard url.scheme?.lowercased() == "plex" else { return false }
+    return (url.host ?? "").isEmpty
+  }
+
   /// 按 MoviePilot 给的网页链接和条目编号生成 App 深链。
   /// `link` 是媒体库列表的条目链接，或 `/mediaserver/play` 的播放页面地址；`rawID` 是 Plex 的条目编号。
   static func resolve(

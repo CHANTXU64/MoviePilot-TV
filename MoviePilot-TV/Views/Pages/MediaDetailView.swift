@@ -433,6 +433,8 @@ struct MediaDetailView: View {
   /// 「演员 / 职员」行选中的分类。默认演员；演员确认为空、退到职员后记成职员，
   /// 之后演员重新加载（如页面重新激活时重试空结果）也不会让这一行消失或被换掉。
   @State private var selectedCreditKind: MediaDetailCreditKind = .cast
+  /// 第二页「演员 / 职员」行只在第一次翻到第二页时淡入；之后切换演员/职员不再重播。
+  @State private var creditsRowDidFadeIn = false
   @State private var directorImageAnchorId: Person.ID?
   @State private var actorImageAnchorId: Person.ID?
 
@@ -662,16 +664,6 @@ struct MediaDetailView: View {
     return actors + "#" + staff
   }
 
-  /// 第二页「演员 / 职员」行的内容 key：行首次插入（演员分页 settle 后）时淡入，不把下方内容顶一下。
-  private var creditsRowAnimationKey: String {
-    let kind = creditKind?.rawValue ?? "none"
-    let actors = viewModel.actorsPaginator.items.map {
-      "a:\($0.id):\($0.name ?? "")"
-    }.joined(separator: "|")
-    let crew = viewModel.uniqueDirectors.map { "c:\($0.id):\($0.name ?? "")" }.joined(separator: "|")
-    return kind + "#" + actors + "#" + crew
-  }
-
   /// 按钮行里会在加载后改变的内容：播放、跳转媒体库按钮出现，播放写上文字，订阅状态变化。变化时其余按钮平滑让位。
   private var heroButtonsAnimationKey: HeroButtonsAnimationKey {
     HeroButtonsAnimationKey(
@@ -688,7 +680,7 @@ struct MediaDetailView: View {
     detail: MediaInfo,
     routeMedia: MediaInfo? = nil,
     libraryItemHint: MediaServerItemRef? = nil,
-    libraryEntryCapabilities: LibraryEntryCapabilities? = nil,
+    libraryJumpSnapshot: LibraryJumpSnapshot? = nil,
     tmdbRouteOrigin: TMDBRouteOrigin? = nil,
     initialEpisodeSeason: Int? = nil,
     preloadTask: MediaPreloadTask, isContentReady: Binding<Bool>,
@@ -707,7 +699,7 @@ struct MediaDetailView: View {
       detail: detail,
       routeMedia: routeMedia,
       libraryItemHint: libraryItemHint,
-      libraryCapabilities: libraryEntryCapabilities)
+      libraryJumpSnapshot: libraryJumpSnapshot)
     vm.setTMDBRouteOrigin(tmdbRouteOrigin)
     vm.preloadTask = preloadTask
     // 页面创建时传入的就是完整详情（焦点预载命中）、又不在等 TMDB 目标：首帧直接放行大图。
@@ -900,10 +892,6 @@ struct MediaDetailView: View {
                   similarSection
                     .focused($focusedContentRow, equals: "similar")
                 }
-                // 「演员 / 职员」行在演员分页 settle 后才首次插入：整组内容变化时让这一行淡入，
-                // 不直接出现把下方内容顶一下；Reduce Motion 下保持静态。
-                .animation(
-                  reduceMotion ? nil : .easeInOut(duration: 0.25), value: creditsRowAnimationKey)
                 .disabled(isEntryLoading || locksContentPage)
                 .accessibilityHidden(isEntryLoading || locksContentPage)
               }
@@ -1054,6 +1042,22 @@ struct MediaDetailView: View {
       if focused {
         onEntryFocusReady()
       }
+    }
+    // 详情最终失败：结束仍在等待的占位。目标页还在确认 TMDB 目标时，来源页失败不代表目标失败，不能提前收起。
+    // 页面出现时失败已经发生（例如目标页建立前详情任务就结束了）也补一次。
+    .onAppear {
+      guard
+        Self.shouldEndPlaceholdersOnDetailFailure(
+          isDetailFailed: preloadTask.isDetailFailed, isAwaitingDetailTarget: isAwaitingDetailTarget)
+      else { return }
+      viewModel.detailLoadDidFail()
+    }
+    .onChange(of: preloadTask.isDetailFailed) { _, failed in
+      guard
+        Self.shouldEndPlaceholdersOnDetailFailure(
+          isDetailFailed: failed, isAwaitingDetailTarget: isAwaitingDetailTarget)
+      else { return }
+      viewModel.detailLoadDidFail()
     }
     .onChange(of: scenePhase) { _, phase in
       guard pageRequestsAllowed else { return }
@@ -1241,6 +1245,13 @@ struct MediaDetailView: View {
   }
 
   // MARK: - 订阅 UI 操作（业务逻辑委托给 ViewModel）
+
+  /// 详情最终失败时结束占位；确认 TMDB 目标期间的来源页失败不能算到目标页头上。
+  static func shouldEndPlaceholdersOnDetailFailure(
+    isDetailFailed: Bool, isAwaitingDetailTarget: Bool
+  ) -> Bool {
+    isDetailFailed && !isAwaitingDetailTarget
+  }
 
   @MainActor
   @discardableResult
@@ -1711,8 +1722,9 @@ struct MediaDetailView: View {
                 .foregroundStyle(.primary)
                 .opacity(isEntryLoading ? 0.35 : 1)
               }
-              // tvOS 上禁用按钮会退出焦点候选，占位能稳住布局；目标确认后自动变为可聚焦。
-              .disabled(playbackTarget == nil)
+              // 禁用条件与操作门槛一致：占位、入口加载中和页面请求关闭时都不可聚焦，
+              // 不会出现遥控器能聚焦、按下却没反应的按钮。
+              .disabled(playbackTarget == nil || isEntryLoading || !allowsRequests)
               .accessibilityLabel(label?.accessibilityLabel ?? "播放")
               .focused($focusedButton, equals: .play)
               .transition(.opacity)
@@ -1881,7 +1893,7 @@ struct MediaDetailView: View {
               }
               // 只有图标的按钮用正圆，系统默认是胶囊。
               .buttonBorderShape(.circle)
-              .disabled(libraryJumpState != .ready)
+              .disabled(libraryJumpState != .ready || isEntryLoading || !allowsRequests)
               .accessibilityLabel("跳转媒体库")
               .accessibilityValue(
                 libraryJumpState == .pending
@@ -2045,6 +2057,18 @@ struct MediaDetailView: View {
     .frame(height: UIScreen.main.bounds.height * 0.94)
   }
 
+  /// 第二页「演员 / 职员」行第一次可见时淡入一次；之后不再重播。
+  private func revealCreditsRowIfNeeded() {
+    guard showContentPage, !creditsRowDidFadeIn else { return }
+    if reduceMotion {
+      creditsRowDidFadeIn = true
+    } else {
+      withAnimation(.easeInOut(duration: 0.25)) {
+        creditsRowDidFadeIn = true
+      }
+    }
+  }
+
   // MARK: - 分季订阅（使用预加载的 SubscribeSeasonViewModel）
 
   @ViewBuilder
@@ -2179,9 +2203,16 @@ struct MediaDetailView: View {
         // 否则实心胶囊会在滑动途中挡住头像；纯文字标题本来就画在卡片下面，效果与之一致。
         .zIndex(2)
       }
-      // 行首次插入（演员分页 settle 后）时淡入；动画挂在第二页整组上。
       .transition(.opacity)
       .focusLiftRow(cardImageSize: PersonCard.imageSize)
+      // 行第一次真正出现在第二页时淡入；之后切换演员/职员、分页补位都不再重播。
+      // Reduce Motion 下直接显示，不做透明度动画。
+      .opacity(creditsRowDidFadeIn ? 1 : 0)
+      .onAppear { revealCreditsRowIfNeeded() }
+      .onChange(of: showContentPage) { _, shown in
+        guard shown else { return }
+        revealCreditsRowIfNeeded()
+      }
     }
   }
 
