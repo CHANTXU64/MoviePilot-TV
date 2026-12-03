@@ -332,7 +332,7 @@ v3.1.2 与 v3.1.2-1 均精确登记为兼容，配套 Web 均为 v3.1.2。TV 在
 - **必须修与候选**：必须修 = 存储实例引用（本轮已修）。功能候选 =「媒体服务器条目的已播放状态」和「最近入库与继续观看的未看集数」写入 `docs/frontend-update-todo.md`，并把批次拒绝统计补进既有「资源搜索诊断面板」条目。章节缩略图、多来源评分、订阅活动日期筛选、MCP、通行密钥、音乐、推送、消息暂不跟进。
 - **验证边界**：契约部分为源码对照，未运行真实后端兼容测试。
 
-**登记验证**：在 tvOS 27.2 Simulator 上运行 `python3 scripts/test-tvos.py --only-testing MoviePilot-TV-Tests/SystemVersionInfoTests --only-testing MoviePilot-TV-Tests/ReorganizeViewModelTests --only-testing MoviePilot-TV-Tests/TransferHistoryViewModelTests --only-testing MoviePilot-TV-Tests/CompatibilityManifestTests --only-testing MoviePilot-TV-Tests/CompatibilityManifestServiceTests --only-testing MoviePilot-TV-Tests/AppUpdateTests --only-testing MoviePilot-TV-Tests/PermissionScopedLoadViewModelTests`，7 个套件共 113 个用例 0 失败（含随登记表推进需要同步改动的 App 更新与远端清单用例，以及整理目录按存储过滤的用例）。未运行 `--full` 三版本矩阵、未连真实后端、未做 UI 视觉验收。
+**登记验证**：在 tvOS 27.2 Simulator 上运行 `python3 scripts/test-tvos.py --only-testing MoviePilot-TV-Tests/SystemVersionInfoTests --only-testing MoviePilot-TV-Tests/ReorganizeViewModelTests --only-testing MoviePilot-TV-Tests/TransferHistoryViewModelTests --only-testing MoviePilot-TV-Tests/CompatibilityManifestTests --only-testing MoviePilot-TV-Tests/CompatibilityManifestServiceTests --only-testing MoviePilot-TV-Tests/AppUpdateTests --only-testing MoviePilot-TV-Tests/PermissionScopedLoadViewModelTests`，7 个套件共 122 个用例 0 失败（含随登记表推进需要同步改动的 App 更新与远端清单用例，以及整理目录按存储过滤的用例）。未运行 `--full` 三版本矩阵、未连真实后端、未做 UI 视觉验收。
 
 ## v2 后端协议适配（v2.15.6）
 

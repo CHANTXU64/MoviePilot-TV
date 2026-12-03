@@ -347,7 +347,7 @@ struct ReorganizeSheet: View {
         title: field.title,
         selection: Binding(
           get: { viewModel.form.transfer_type ?? "" },
-          set: { viewModel.form.transfer_type = $0.isEmpty ? nil : $0 }
+          set: { viewModel.selectTransferType($0.isEmpty ? nil : $0) }
         ),
         options: transferTypeOptions
       )

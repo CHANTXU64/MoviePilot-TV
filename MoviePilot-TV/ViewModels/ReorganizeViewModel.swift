@@ -106,6 +106,9 @@ class ReorganizeViewModel: ObservableObject {
   private let sourceStorages: [String]
   private let explicitTargetStorage: String?
   private var directoryInferredTargetStorage: String?
+  /// 整理方式是否由用户在面板里手动选过。目录默认值和版本刷新补入的值都不算，
+  /// 切换目录/存储时可以被新默认值替换；手选值保持不动。只比较字符串分不出来源。
+  private var transferTypeIsUserChosen = false
   /// 已经处理过的后端版本。同版本的设置刷新不是“刚变为支持”，不能借此覆盖用户的「自动」。
   private var didObserveBackendVersion = false
   private var observedBackendVersion: String?
@@ -262,6 +265,8 @@ class ReorganizeViewModel: ObservableObject {
       let value = reference?.trimmingCharacters(in: .whitespacesAndNewlines),
       !value.isEmpty
     else { return nil }
+    // 后端把本地实例的 ID 固定为 `local`；即使选项里没列本地，也按已知身份参与比较。
+    if value == "local" { return "local" }
     if let storage = storages.first(where: { $0.reference == value }) { return storage.reference }
     // 旧配置和旧记录存的是类型别名，按后端同样的规则解析成首个同类型实例。
     return storages.first(where: { $0.type == value })?.reference
@@ -684,11 +689,24 @@ class ReorganizeViewModel: ObservableObject {
     if stillValid {
       updateForm(for: path)
     } else {
+      // 路径在新存储下不存在：清掉路径和旧目录派生值，但用户手选的整理方式要留着，
+      // 否则请求会变成「只给存储、方式和路径都为空」，由后端自动匹配到别的目录默认值。
+      let userChosenTransferType = transferTypeIsUserChosen ? form.transfer_type : nil
       form.target_path = ""
       updateForm(for: "")
-      // 路径被重置时保留用户刚选的存储，否则会退回到历史记录里的显式存储。
       form.target_storage = target
+      if let userChosenTransferType {
+        form.transfer_type = userChosenTransferType
+        transferTypeIsUserChosen = true
+      }
     }
+  }
+
+  /// 用户在面板里手动选择整理方式：记为手选，之后切换目录或存储都不再覆盖。
+  func selectTransferType(_ transferType: String?) {
+    let normalized = ReorganizeTransferCapability.normalizedTransferType(transferType)
+    form.transfer_type = normalized.isEmpty ? nil : normalized
+    transferTypeIsUserChosen = !normalized.isEmpty
   }
 
   func selectMediaSource(_ source: MediaSearchSource) {
@@ -806,6 +824,7 @@ class ReorganizeViewModel: ObservableObject {
       // 路径为空时, 恢复到`自动`整理条件；只保留历史记录或用户显式传入的目标存储。
       form.target_storage = explicitTargetStorage
       directoryInferredTargetStorage = nil
+      transferTypeIsUserChosen = false
       form.transfer_type = nil
       form.scrape = nil
       form.library_type_folder = nil
@@ -833,8 +852,10 @@ class ReorganizeViewModel: ObservableObject {
         form.target_storage = explicitTargetStorage
       }
       directoryInferredTargetStorage = nil
+      // 自由路径沿用既有方式（与 Web 的 `transfer_type || 'copy'` 一致），只有空值才补 copy。
       if ReorganizeTransferCapability.normalizedTransferType(form.transfer_type).isEmpty {
         form.transfer_type = "copy"
+        transferTypeIsUserChosen = false
       }
       form.scrape = false
       form.library_category_folder = false
@@ -842,11 +863,14 @@ class ReorganizeViewModel: ObservableObject {
       return
     }
 
-    form.target_storage = directory.library_storage
-    directoryInferredTargetStorage = directory.library_storage
+    // 写实例引用而不是配置原值：`library_storage` 省略（本地）或仍是旧类型别名时，
+    // 原样写回会让后端在目标存储为空/别名重排后按路径重新匹配到另一个账号。
+    let storageReference = directoryStorageIdentity(directory.library_storage)
+    form.target_storage = storageReference
+    directoryInferredTargetStorage = storageReference
     // 不改目录配置本身。当前后端不支持该目录的整理方式时也不写入表单：
     // 留空会被服务端当成「用目录里的方式」，旧后端会在执行时拒绝 reflink。
-    if ReorganizeTransferCapability.normalizedTransferType(form.transfer_type).isEmpty {
+    if !transferTypeIsUserChosen {
       let directoryType = ReorganizeTransferCapability.normalizedTransferType(
         directory.transfer_type)
       if directoryType.isEmpty
@@ -854,6 +878,10 @@ class ReorganizeViewModel: ObservableObject {
           directoryType, backendVersion: backendVersion, crossStorage: isCrossStorageTransfer)
       {
         form.transfer_type = directoryType.isEmpty ? nil : directoryType
+      } else {
+        // 新目录的默认方式在当前条件下不可用：清掉上一条目录留下的值，
+        // 让门禁提示用户重新选，而不是悄悄沿用旧目录的「移动」。
+        form.transfer_type = nil
       }
     }
     form.scrape = directory.scraping?.value ?? false
@@ -950,6 +978,7 @@ class ReorganizeViewModel: ObservableObject {
         directoryType, backendVersion: backendVersion, crossStorage: isCrossStorageTransfer)
     else { return }
     form.transfer_type = directoryType
+    transferTypeIsUserChosen = false
   }
 
   private func syncTransferTypeGateFeedback(

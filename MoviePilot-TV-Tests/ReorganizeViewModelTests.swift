@@ -654,6 +654,218 @@ final class ReorganizeViewModelTests: XCTestCase {
     XCTAssertEqual(failedMove.redoSourceStorage, "storage-a")
   }
 
+  func testDirectoryWithoutLibraryStorageSubmitsLocalReference() {
+    let service = manageService(version: "v3.3.0")
+    let viewModel = reorganizeViewModel(service: service)
+    viewModel.storages = [StorageConf(id: "local", name: "本地", type: "local")]
+    viewModel.directories = [
+      TransferDirectoryConf(
+        name: "电影",
+        storage: "local",
+        download_path: "/downloads",
+        library_path: "/media/movie",
+        library_storage: nil,
+        transfer_type: "move",
+        scraping: FlexibleBool(false),
+        library_category_folder: FlexibleBool(false),
+        library_type_folder: FlexibleBool(false)
+      )
+    ]
+
+    viewModel.selectTargetPath("/media/movie")
+
+    // 省略 library_storage 的旧配置要落成本地实例引用，不能留空让后端按路径重新匹配。
+    XCTAssertEqual(viewModel.form.target_storage, "local")
+  }
+
+  func testLegacyAliasDirectorySubmitsResolvedInstanceReference() {
+    let service = manageService(version: "v3.3.0")
+    let viewModel = reorganizeViewModel(service: service)
+    viewModel.storages = [StorageConf(id: "storage-a", name: "主号", type: "alipan")]
+    viewModel.directories = [directory(path: "/media/movie", storage: "alipan")]
+
+    viewModel.selectTargetPath("/media/movie")
+
+    // 目录里仍是旧类型别名时，提交值要换成解析后的实例引用。
+    XCTAssertEqual(viewModel.form.target_storage, "storage-a")
+  }
+
+  func testSwitchingStorageReappliesInheritedTransferType() {
+    let service = manageService(version: "v3.3.0")
+    let viewModel = reorganizeViewModel(service: service)
+    viewModel.storages = [
+      StorageConf(id: "storage-a", name: "主号", type: "alipan"),
+      StorageConf(id: "storage-b", name: "副号", type: "alipan"),
+    ]
+    viewModel.directories = [
+      directory(path: "/media/movie", storage: "storage-a", transferType: "move"),
+      directory(path: "/media/movie", storage: "storage-b", transferType: "copy"),
+    ]
+
+    viewModel.selectTargetStorage("storage-a")
+    viewModel.selectTargetPath("/media/movie")
+    XCTAssertEqual(viewModel.form.transfer_type, "move")
+
+    viewModel.selectTargetStorage("storage-b")
+
+    // 整理方式来自目录默认值时，切到另一条目录要跟着换成它的默认值。
+    XCTAssertEqual(viewModel.form.transfer_type, "copy")
+  }
+
+  func testSwitchingStorageKeepsManuallyChosenTransferType() {
+    let service = manageService(version: "v3.3.0")
+    let viewModel = reorganizeViewModel(service: service)
+    viewModel.storages = [
+      StorageConf(id: "storage-a", name: "主号", type: "alipan"),
+      StorageConf(id: "storage-b", name: "副号", type: "alipan"),
+    ]
+    viewModel.directories = [
+      directory(path: "/media/movie", storage: "storage-a", transferType: "move"),
+      directory(path: "/media/movie", storage: "storage-b", transferType: "copy"),
+    ]
+
+    viewModel.selectTargetStorage("storage-a")
+    viewModel.selectTargetPath("/media/movie")
+    // 走面板真实入口，源码才认得这是用户手选。
+    viewModel.selectTransferType("link")
+
+    viewModel.selectTargetStorage("storage-b")
+
+    // 用户手动选过的方式不能被目录默认值覆盖。
+    XCTAssertEqual(viewModel.form.transfer_type, "link")
+  }
+
+  func testCrossStorageDetectedWhenLocalIsNotListed() {
+    let service = manageService(version: "v3.3.0")
+    let viewModel = ReorganizeViewModel(
+      logIds: [3],
+      fileItem: nil,
+      targetStorage: "storage-b",
+      sourceStorages: ["local"],
+      apiService: service
+    )
+    // 选项接口省略本地存储时，仍要把 local 当已知身份参与比较。
+    viewModel.storages = [StorageConf(id: "storage-b", name: "副号", type: "alipan")]
+
+    XCTAssertTrue(viewModel.isCrossStorageTransfer)
+    XCTAssertFalse(viewModel.transferTypes.contains("link"))
+  }
+
+  func testSwitchingToUnavailableDirectoryDefaultClearsInheritedType() {
+    let service = manageService(version: "v3.3.0")
+    let viewModel = reorganizeViewModel(service: service)
+    viewModel.storages = [
+      StorageConf(id: "local", name: "本地", type: "local"),
+      StorageConf(id: "storage-b", name: "副号", type: "alipan"),
+    ]
+    viewModel.directories = [
+      TransferDirectoryConf(
+        name: "电影", storage: "local", download_path: "/downloads",
+        library_path: "/media/movie", library_storage: "local", transfer_type: "move",
+        scraping: FlexibleBool(false), library_category_folder: FlexibleBool(false),
+        library_type_folder: FlexibleBool(false)),
+      TransferDirectoryConf(
+        name: "电影", storage: "local", download_path: "/downloads",
+        library_path: "/media/movie", library_storage: "storage-b", transfer_type: "link",
+        scraping: FlexibleBool(false), library_category_folder: FlexibleBool(false),
+        library_type_folder: FlexibleBool(false)),
+    ]
+
+    viewModel.selectTargetStorage("local")
+    viewModel.selectTargetPath("/media/movie")
+    XCTAssertEqual(viewModel.form.transfer_type, "move")
+
+    viewModel.selectTargetStorage("storage-b")
+
+    // 新目录默认的硬链接在跨存储下不可用；旧目录的 move 不能被静默沿用。
+    XCTAssertNil(viewModel.form.transfer_type)
+    XCTAssertNotNil(viewModel.transferTypeGateMessage)
+  }
+
+  func testRechoosingSameTransferTypeCountsAsUserChoice() {
+    let service = manageService(version: "v3.3.0")
+    let viewModel = reorganizeViewModel(service: service)
+    viewModel.storages = [
+      StorageConf(id: "storage-a", name: "主号", type: "alipan"),
+      StorageConf(id: "storage-b", name: "副号", type: "alipan"),
+    ]
+    viewModel.directories = [
+      directory(path: "/media/movie", storage: "storage-a", transferType: "copy"),
+      directory(path: "/media/movie", storage: "storage-b", transferType: "move"),
+    ]
+
+    viewModel.selectTargetStorage("storage-a")
+    viewModel.selectTargetPath("/media/movie")
+    viewModel.selectTransferType("move")
+    viewModel.selectTransferType("copy")
+
+    viewModel.selectTargetStorage("storage-b")
+
+    // 手选过「复制」后再改回同值，仍是用户选择，不能被新目录的 move 覆盖。
+    XCTAssertEqual(viewModel.form.transfer_type, "copy")
+  }
+
+  func testAutoFilledDirectoryTypeIsNotUserChoice() {
+    let service = manageService(version: nil)
+    let viewModel = reorganizeViewModel(service: service)
+    viewModel.storages = [
+      StorageConf(id: "local", name: "本地", type: "local"),
+      StorageConf(id: "storage-b", name: "副号", type: "alipan"),
+    ]
+    viewModel.directories = [
+      TransferDirectoryConf(
+        name: "电影", storage: "local", download_path: "/downloads",
+        library_path: "/media/movie", library_storage: "local", transfer_type: "reflink",
+        scraping: FlexibleBool(false), library_category_folder: FlexibleBool(false),
+        library_type_folder: FlexibleBool(false)),
+      TransferDirectoryConf(
+        name: "电影", storage: "local", download_path: "/downloads",
+        library_path: "/media/movie", library_storage: "storage-b", transfer_type: "copy",
+        scraping: FlexibleBool(false), library_category_folder: FlexibleBool(false),
+        library_type_folder: FlexibleBool(false)),
+    ]
+
+    viewModel.selectTargetStorage("local")
+    viewModel.selectTargetPath("/media/movie")
+    XCTAssertNil(viewModel.form.transfer_type, "低版本不写 reflink")
+
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.1.9")
+    XCTAssertEqual(viewModel.form.transfer_type, "reflink", "版本刷新会补入目录方式")
+
+    viewModel.selectTargetStorage("storage-b")
+
+    // 版本刷新补入的值不算用户手选，切到另一条目录要跟随它的默认值。
+    XCTAssertEqual(viewModel.form.transfer_type, "copy")
+  }
+
+  func testSwitchingToStorageWithoutPathKeepsUserChosenTransferType() async {
+    let capture = PreviewTransferCapture()
+    let service = manageService(version: "v3.3.0")
+    let viewModel = reorganizeViewModel(service: service, capture: capture)
+    viewModel.storages = [
+      StorageConf(id: "storage-a", name: "主号", type: "alipan"),
+      StorageConf(id: "storage-b", name: "副号", type: "alipan"),
+    ]
+    viewModel.directories = [
+      directory(path: "/media/movie", storage: "storage-a", transferType: "move"),
+      directory(path: "/media/tv", storage: "storage-b", transferType: "move"),
+    ]
+
+    viewModel.selectTargetStorage("storage-a")
+    viewModel.selectTargetPath("/media/movie")
+    viewModel.selectTransferType("copy")
+
+    // 新存储没有同路径目录：路径要清，用户手选的「复制」不能跟着丢。
+    viewModel.selectTargetStorage("storage-b")
+
+    XCTAssertEqual(viewModel.form.target_path, "")
+    XCTAssertEqual(viewModel.form.target_storage, "storage-b")
+    XCTAssertEqual(viewModel.form.transfer_type, "copy")
+
+    _ = await viewModel.preview()
+    XCTAssertEqual(capture.calls.last, "copy", "请求里必须保留用户选的整理方式")
+  }
+
   func testLegacyBackendKeepsLinkTypesAcrossStorages() {
     let service = manageService(version: "v3.2.14")
     let viewModel = reorganizeViewModel(service: service)
