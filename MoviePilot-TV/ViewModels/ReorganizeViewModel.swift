@@ -154,9 +154,13 @@ class ReorganizeViewModel: ObservableObject {
     var options = storages.map {
       PickerOption(title: names[$0.reference] ?? $0.name, value: $0.reference)
     }
-    // 目录缺省 `library_storage` 时会写回 `local`；选项接口没列本地时补一项，
-    // 否则这一行会显示原始标识且无法选中。
-    if form.target_storage == "local", !storages.contains(where: { $0.reference == "local" }) {
+    // 选项接口没列本地时补一项：只要目录用到本地或当前选的就是本地，就让「本地」常驻，
+    // 否则切到别的存储后它会从菜单里消失，只能再挑一条本地目录才能回来。
+    let hasLocal = storages.contains { $0.reference == "local" }
+    let usesLocal =
+      form.target_storage == "local"
+      || directoryEntries.contains { $0.identity == "local" }
+    if !hasLocal, usesLocal {
       options.insert(PickerOption(title: "本地", value: "local"), at: 0)
     }
     return options
@@ -696,6 +700,9 @@ class ReorganizeViewModel: ObservableObject {
     let target = normalizedPath(reference).nonEmpty
     guard form.target_storage != target else { return }
     form.target_storage = target
+    // 路径为空（多为历史重做）或新存储没有该路径时不会走 updateForm 的目录分支，
+    // 这里统一兜一次，保证切到跨存储后链接类方式不会留在表单里。
+    defer { clearInvalidCrossStorageTransferType() }
     let path = normalizedPath(form.target_path)
     guard !path.isEmpty else { return }
     // 只有明确匹配到唯一目录才保留路径：切回「自动」后若同一路径挂在多个存储实例下，
@@ -840,15 +847,18 @@ class ReorganizeViewModel: ObservableObject {
 
   private func updateForm(for newPath: String?) {
     applyFormUpdate(for: newPath)
-    // 跨存储时链接类方式不可用：手选值也要清掉，菜单与 Web 一致，
-    // 不留下「菜单里还能选、提交时才被门禁挡住」的中间态。
-    if isCrossStorageTransfer,
+    clearInvalidCrossStorageTransferType()
+  }
+
+  /// 跨存储时链接类方式不可用：把表单里残留的这类值清掉，菜单才不会出现
+  /// 「还能选、提交时才被门禁挡住」的中间态。切换存储、切换目录、版本刷新都会调用。
+  private func clearInvalidCrossStorageTransferType() {
+    guard isCrossStorageTransfer,
       ReorganizeTransferCapability.crossStorageUnsupportedTypes.contains(
         ReorganizeTransferCapability.normalizedTransferType(form.transfer_type))
-    {
-      form.transfer_type = nil
-      transferTypeIsUserChosen = false
-    }
+    else { return }
+    form.transfer_type = nil
+    transferTypeIsUserChosen = false
   }
 
   private func applyFormUpdate(for newPath: String?) {

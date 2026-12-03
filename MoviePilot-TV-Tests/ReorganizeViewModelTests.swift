@@ -1060,6 +1060,32 @@ final class ReorganizeViewModelTests: XCTestCase {
     XCTAssertNil(viewModel.form.transfer_type)
   }
 
+  func testSwitchingStorageWithAutomaticPathClearsChosenLinkType() {
+    let service = manageService(version: "v3.3.0")
+    // 历史重做、目的目录保持「自动」是这条路径最常见的入口。
+    let viewModel = ReorganizeViewModel(
+      logIds: [1], fileItem: nil, sourceStorages: ["local"], apiService: service)
+    viewModel.storages = [StorageConf(id: "storage-b", name: "副号", type: "alipan")]
+
+    viewModel.selectTransferType("link")
+    viewModel.selectTargetStorage("storage-b")
+
+    XCTAssertNil(viewModel.form.transfer_type)
+    XCTAssertFalse(viewModel.selectableTransferTypes.contains("link"))
+  }
+
+  func testLocalOptionStaysAfterSwitchingAwayWhenDirectoriesUseLocal() {
+    let service = APIService.isolatedTestingInstance()
+    let viewModel = ReorganizeViewModel(fileItem: nil, apiService: service)
+    viewModel.storages = [StorageConf(id: "storage-b", name: "副号", type: "alipan")]
+    viewModel.directories = [directory(path: "/media/movie", storage: "local")]
+    viewModel.form.target_storage = "storage-b"
+
+    // 目录里有本地路径时，「本地」要常驻菜单，不能因为当前选的是远端就消失。
+    XCTAssertEqual(viewModel.targetStorageOptions.first?.value, "local")
+    XCTAssertEqual(viewModel.targetStorageOptions.first?.title, "本地")
+  }
+
   func testLegacyBackendKeepsLinkTypesAcrossStorages() {
     let service = manageService(version: "v3.2.14")
     let viewModel = reorganizeViewModel(service: service)
