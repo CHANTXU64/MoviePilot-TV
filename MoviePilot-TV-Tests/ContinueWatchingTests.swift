@@ -705,6 +705,100 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTFail("等待条件超时", file: file, line: line)
   }
 
+  /// 媒体服务器没给剧照时，用标题识别出的 TMDB 背景图（详情页同一张）补上；同一身份重复报缺图不再重新识别。
+  func testMissingStillFallsBackToTmdbBackdrop() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    await viewModel.refreshData()
+
+    let item = try XCTUnwrap(viewModel.continueWatching.first)
+    XCTAssertNil(item.imageURLs().image, "这条没有剧照")
+
+    HomeContinueWatchingURLProtocol.stub.setMediaSearchBody(
+      #"[{"tmdb_id":209867,"source":"themoviedb","media_id":"209867","title":"某剧","type":"电视剧","year":"2024"}]"#)
+    HomeContinueWatchingURLProtocol.stub.setMediaDetailBody(
+      path: "/api/v1/media/209867",
+      #"{"tmdb_id":209867,"source":"themoviedb","media_id":"209867","title":"某剧","type":"电视剧","backdrop_path":"https://image.tmdb.org/t/p/original/cw-backdrop.jpg"}"#)
+
+    viewModel.loadContinueWatchingPosterFallback(for: item, server: "emby")
+    try await waitUntil {
+      viewModel.continueWatchingPosterFallbackURL(for: item, server: "emby") != nil
+    }
+
+    let url = try XCTUnwrap(
+      viewModel.continueWatchingPosterFallbackURL(for: item, server: "emby"))
+    XCTAssertTrue(url.absoluteString.contains("cw-backdrop.jpg"), "用的是详情页那张背景图")
+    XCTAssertTrue(
+      url.absoluteString.hasPrefix("https://image.tmdb.org/t/p/original/"), "与详情页 Hero 同一个 URL，共享 MP 缓存")
+    XCTAssertEqual(requestCount(path: "/api/v1/media/search"), 1)
+    XCTAssertEqual(requestCount(path: "/api/v1/media/209867"), 1)
+
+    // 「最近添加」的海报和这张背景图共用同一次详情请求。
+    _ = try? await service.cachedTmdbPosterPath(tmdbID: 209867, type: "电视剧")
+    XCTAssertEqual(requestCount(path: "/api/v1/media/209867"), 1, "海报与背景图共用一次详情请求")
+
+    // 清掉两层会话缓存后再报一次：若没有调用点去重，会重新识别并新增搜索请求。
+    service.sessionScope.libraryRecognitionCache.invalidateAll()
+    service.sessionScope.tmdbArtworkCache.invalidateAll()
+    viewModel.loadContinueWatchingPosterFallback(for: item, server: "emby")
+    try await Task.sleep(for: .milliseconds(50))
+    XCTAssertEqual(requestCount(path: "/api/v1/media/search"), 1, "同一身份只识别一次")
+  }
+
+  /// 标题识别不出 TMDB 的条目不补图，卡片保持占位（同「最近添加」的兜底口径）。
+  func testUnrecognizedResumeItemKeepsPlaceholder() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    await viewModel.refreshData()
+
+    let item = try XCTUnwrap(viewModel.continueWatching.first)
+    XCTAssertNil(item.imageURLs().image)
+
+    viewModel.loadContinueWatchingPosterFallback(for: item, server: "emby")
+    try await waitUntil { requestCount(path: "/api/v1/media/recognize") > 0 }
+    try await Task.sleep(for: .milliseconds(50))
+
+    XCTAssertNil(viewModel.continueWatchingPosterFallbackURL(for: item, server: "emby"))
+  }
+
+  /// 抽取共享补图 store 后，「最近添加」的海报兜底仍能按标题识别补上。
+  func testLatestRowStillFallsBackToTmdbPoster() async throws {
+    let service = makeService()
+    let latestSelectionKey = service.profileKey.map { "home.latestMedia.selectedServer.v2_\($0)" }
+    defer {
+      if let latestSelectionKey { UserDefaults.standard.removeObject(forKey: latestSelectionKey) }
+    }
+    let viewModel = HomeViewModel(apiService: service)
+    viewModel.selectedLatestMediaServer = "emby"
+    HomeContinueWatchingURLProtocol.stub.setLatestResult(server: "emby", .success)
+    await viewModel.refreshData()
+
+    let item = try XCTUnwrap(viewModel.latestMedia.first)
+    XCTAssertNil(item.imageURLs(cardPosterPixelWidth: 384).image, "这条没有海报")
+
+    HomeContinueWatchingURLProtocol.stub.setMediaSearchBody(
+      #"[{"tmdb_id":123,"source":"themoviedb","media_id":"123","title":"Emby Latest","type":"电影"}]"#)
+    HomeContinueWatchingURLProtocol.stub.setMediaDetailBody(
+      path: "/api/v1/media/123",
+      #"{"tmdb_id":123,"source":"themoviedb","media_id":"123","title":"Emby Latest","type":"电影","poster_path":"https://image.tmdb.org/t/p/original/latest-poster.jpg"}"#)
+
+    viewModel.loadPosterFallback(for: item, server: "emby")
+    try await waitUntil { viewModel.posterFallbackURL(for: item, server: "emby") != nil }
+
+    let url = try XCTUnwrap(viewModel.posterFallbackURL(for: item, server: "emby"))
+    XCTAssertTrue(url.absoluteString.contains("latest-poster.jpg"), "用的是 TMDB 海报")
+    XCTAssertTrue(url.absoluteString.hasPrefix("https://image.tmdb.org/t/p/w500/"))
+  }
+
+  /// 源码守卫（只证明接线，不代表 UI 行为）：卡片必须同时拿到兜底 URL 和缺图回调，否则补图永远不会发生。
+  func testContinueWatchingCardWiresFallbackInSource() throws {
+    let source = try Self.homeViewSource()
+    let start = try XCTUnwrap(source.range(of: "ContinueWatchingCard("))
+    let call = String(source[start.lowerBound...].prefix(1400))
+    XCTAssertTrue(call.contains("fallbackURL:"), "缺图时要有替代图")
+    XCTAssertTrue(call.contains("onImageUnavailable:"), "缺图时要能触发补图")
+  }
+
   /// 刷新信号的接线（源码守卫，不代表真机验收）：数据刷新等进度写回完成，焦点恢复仍用播放器刚关那个信号。
   func testContinueWatchingRefreshWaitsForProgressWriteBackInSource() throws {
     let source = try Self.homeViewSource()
@@ -760,6 +854,8 @@ private final class HomeContinueWatchingURLProtocolStub: @unchecked Sendable {
   private var playingSeen: Set<String> = []
   private var configGate: DispatchSemaphore?
   private var serversBody: String?
+  private var mediaSearchBody: String?
+  private var mediaDetailBodies: [String: String] = [:]
 
   func reset() {
     lock.lock()
@@ -772,6 +868,35 @@ private final class HomeContinueWatchingURLProtocolStub: @unchecked Sendable {
     playingSeen = []
     configGate = nil
     serversBody = nil
+    mediaSearchBody = nil
+    mediaDetailBodies = [:]
+  }
+
+  func setMediaSearchBody(_ json: String) {
+    lock.lock()
+    defer { lock.unlock() }
+    mediaSearchBody = json
+  }
+
+  /// 搜索识别只请求一次：取走后就按未命中处理，用来断言同一身份不会重复识别。
+  func takeMediaSearchBody() -> String? {
+    lock.lock()
+    defer { lock.unlock() }
+    let body = mediaSearchBody
+    mediaSearchBody = nil
+    return body
+  }
+
+  func setMediaDetailBody(path: String, _ json: String) {
+    lock.lock()
+    defer { lock.unlock() }
+    mediaDetailBodies[path] = json
+  }
+
+  func mediaDetailBody(for path: String) -> String? {
+    lock.lock()
+    defer { lock.unlock() }
+    return mediaDetailBodies[path]
   }
 
   func setServersBody(_ json: String) {
@@ -905,6 +1030,13 @@ private final class HomeContinueWatchingURLProtocol: URLProtocol {
       case .empty:
         respond(statusCode: 200, body: "[]")
       }
+    case "/api/v1/media/search":
+      respond(statusCode: 200, body: Self.stub.takeMediaSearchBody() ?? "[]")
+    case "/api/v1/media/recognize":
+      // 与 default 一致：识别接口没有桩时按未命中处理。
+      respond(statusCode: 200, body: "[]")
+    case let path where path.hasPrefix("/api/v1/media/"):
+      respond(statusCode: 200, body: Self.stub.mediaDetailBody(for: path) ?? "[]")
     default:
       respond(statusCode: 200, body: "[]")
     }
@@ -956,5 +1088,139 @@ private final class HomeContinueWatchingURLProtocol: URLProtocol {
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
     client?.urlProtocol(self, didLoad: Data(body.utf8))
     client?.urlProtocolDidFinishLoading(self)
+  }
+}
+/// 补图 store 的去重、写回和会话复核。两行补图共用这段时序，单独钉住。
+@MainActor
+final class ImageFallbackStoreTests: XCTestCase {
+  private struct TestIdentity: Equatable {
+    let id: String
+  }
+
+  private final class Counter {
+    var value = 0
+  }
+
+  private func makeStore() -> (ImageFallbackStore<TestIdentity>, APIService) {
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "https://image-fallback-store-tests.local"
+    service.tokenForTesting = "store-token"
+    service.currentUserForTesting = Token(
+      access_token: "store-token",
+      token_type: "bearer",
+      super_user: FlexibleBool(true),
+      permissions: [:],
+      user_id: 1,
+      user_name: "store-user",
+      avatar: nil
+    )
+    return (ImageFallbackStore(apiService: service), service)
+  }
+
+  private func waitUntil(
+    _ condition: @MainActor () -> Bool, file: StaticString = #filePath, line: UInt = #line
+  ) async throws {
+    for _ in 0..<200 {
+      if condition() { return }
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTFail("等待条件超时", file: file, line: line)
+  }
+
+  func testSameIdentityFoundOnce() async throws {
+    let (store, _) = makeStore()
+    let resolutions = Counter()
+    let url = URL(string: "https://image.local/a.jpg")!
+    store.load(key: "k", identity: TestIdentity(id: "1")) {
+      resolutions.value += 1
+      return url
+    }
+    try await waitUntil { store.url(for: "k") == url }
+
+    store.load(key: "k", identity: TestIdentity(id: "1")) {
+      resolutions.value += 1
+      return url
+    }
+    try await Task.sleep(for: .milliseconds(30))
+    XCTAssertEqual(resolutions.value, 1, "同一身份已有图就不再找")
+  }
+
+  func testChangedIdentityResolvesAgainAndNilClears() async throws {
+    let (store, _) = makeStore()
+    let resolutions = Counter()
+    let first = URL(string: "https://image.local/a.jpg")!
+    let second = URL(string: "https://image.local/b.jpg")!
+    store.load(key: "k", identity: TestIdentity(id: "1")) {
+      resolutions.value += 1
+      return first
+    }
+    try await waitUntil { store.url(for: "k") == first }
+
+    store.load(key: "k", identity: TestIdentity(id: "2")) {
+      resolutions.value += 1
+      return second
+    }
+    try await waitUntil { store.url(for: "k") == second }
+
+    store.load(key: "k", identity: TestIdentity(id: "3")) {
+      resolutions.value += 1
+      return nil
+    }
+    try await waitUntil { store.url(for: "k") == nil }
+    XCTAssertEqual(resolutions.value, 3, "身份变了要按新身份重找")
+  }
+
+  func testUnchangedResultDoesNotNotify() async throws {
+    let (store, _) = makeStore()
+    let notifications = Counter()
+    store.onChange = { notifications.value += 1 }
+    let url = URL(string: "https://image.local/a.jpg")!
+    store.load(key: "k", identity: TestIdentity(id: "1")) { url }
+    try await waitUntil { store.url(for: "k") == url }
+    XCTAssertEqual(notifications.value, 1)
+
+    store.load(key: "k", identity: TestIdentity(id: "2")) { url }
+    try await Task.sleep(for: .milliseconds(30))
+    XCTAssertEqual(notifications.value, 1, "结果没变不重复通知")
+  }
+
+  func testClearDropsInFlightResult() async throws {
+    let (store, _) = makeStore()
+    let gate = DispatchSemaphore(value: 0)
+    let url = URL(string: "https://image.local/a.jpg")!
+    store.load(key: "k", identity: TestIdentity(id: "1")) {
+      await gate.waitAsync()
+      return url
+    }
+    store.clear()
+    gate.signal()
+    try await Task.sleep(for: .milliseconds(80))
+    XCTAssertNil(store.url(for: "k"), "clear 后迟到结果不写回")
+  }
+
+  func testSessionChangeDropsInFlightResult() async throws {
+    let (store, service) = makeStore()
+    let gate = DispatchSemaphore(value: 0)
+    let url = URL(string: "https://image.local/a.jpg")!
+    store.load(key: "k", identity: TestIdentity(id: "1")) {
+      await gate.waitAsync()
+      return url
+    }
+    service.tokenForTesting = "another-token"
+    gate.signal()
+    try await Task.sleep(for: .milliseconds(80))
+    XCTAssertNil(store.url(for: "k"), "换了账号的旧结果不写回")
+  }
+}
+
+private extension DispatchSemaphore {
+  /// 在后台等门，不阻塞调用方的 MainActor。
+  func waitAsync() async {
+    await withCheckedContinuation { continuation in
+      DispatchQueue.global().async {
+        self.wait()
+        continuation.resume()
+      }
+    }
   }
 }
