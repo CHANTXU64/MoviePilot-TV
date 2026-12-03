@@ -103,7 +103,8 @@ class ReorganizeViewModel: ObservableObject {
   private var logIds: [Int] = []
   /// 历史记录里源文件所在存储。整理面板拿不到 `FileItem.storage`（TV 的模型没有该字段），
   /// 历史重做时用记录自带的 `src_storage`，其余入口退回下载目录配置的存储。
-  private let sourceStorages: [String]
+  /// 历史记录给出的源存储；nil 表示该记录没带 `src_storage`（按本地处理）。
+  private let sourceStorages: [String?]
   private let explicitTargetStorage: String?
   private var directoryInferredTargetStorage: String?
   /// 整理方式是否由用户在面板里手动选过。目录默认值和版本刷新补入的值都不算，
@@ -137,11 +138,9 @@ class ReorganizeViewModel: ObservableObject {
     for storage in storages {
       var title = storage.name
       if (nameCounts[storage.name] ?? 0) > 1 {
-        title += "（\(storage.type)）"
-      }
-      let ordinal = (seenTitles[title] ?? 0) + 1
-      seenTitles[title] = ordinal
-      if ordinal > 1 {
+        // 类型标识（alipan/u115）是内部枚举，用户看不懂，重名只用序号区分。
+        let ordinal = (seenTitles[storage.name] ?? 0) + 1
+        seenTitles[storage.name] = ordinal
         title += " · \(ordinal)"
       }
       names[storage.reference] = title
@@ -152,9 +151,15 @@ class ReorganizeViewModel: ObservableObject {
   /// 目标存储选项。v3.3.0 起同一类型可以有多个实例，选择值必须是实例引用。
   var targetStorageOptions: [PickerOption<String>] {
     let names = storageDisplayNames
-    return storages.map {
+    var options = storages.map {
       PickerOption(title: names[$0.reference] ?? $0.name, value: $0.reference)
     }
+    // 目录缺省 `library_storage` 时会写回 `local`；选项接口没列本地时补一项，
+    // 否则这一行会显示原始标识且无法选中。
+    if form.target_storage == "local", !storages.contains(where: { $0.reference == "local" }) {
+      options.insert(PickerOption(title: "本地", value: "local"), at: 0)
+    }
+    return options
   }
 
   /// 目标存储的显示值：旧记录和旧目录存的是类型别名，先解析成当前配置的实例引用再显示，
@@ -277,15 +282,23 @@ class ReorganizeViewModel: ObservableObject {
   /// 只在 v3.3.0 起生效：Web 也是这个版本才在整理对话框按实例过滤这三项，
   /// 已解析的低版本保持原有选项，避免静默删掉一直可用的整理方式。
   var isCrossStorageTransfer: Bool {
-    crossStorageTransfer(targetPath: form.target_path, targetStorage: form.target_storage)
+    crossStorageTransfer(
+      targetPath: form.target_path,
+      targetStorage: form.target_storage,
+      backendVersion: apiService.settings?.BACKEND_VERSION)
   }
 
-  /// 用明确的目标值判断跨存储。订阅回调里必须传发布出来的表单值，不能读 `self.form`。
-  private func crossStorageTransfer(targetPath: String, targetStorage: String?) -> Bool {
+  /// 用明确的目标值和后端版本判断跨存储。订阅回调里不能读 `self.form` / `apiService.settings`，
+  /// 两者在 @Published 回调里都还是旧值。
+  private func crossStorageTransfer(
+    targetPath: String,
+    targetStorage: String?,
+    backendVersion: String?
+  ) -> Bool {
     guard
       BackendVersionGate.isAvailable(
         since: ReorganizeTransferCapability.crossStorageMinimumBackendVersion,
-        backendVersion: apiService.settings?.BACKEND_VERSION)
+        backendVersion: backendVersion)
     else { return false }
     // 与 updateForm 共用同一套匹配语义；歧义或没有目录时不猜来源。
     let path = normalizedPath(targetPath)
@@ -303,15 +316,17 @@ class ReorganizeViewModel: ObservableObject {
     // 历史记录自带源存储；其余入口只有匹配到下载目录时才知道源，凭空猜会误删选项。
     let rawSources: [String?]
     if !sourceStorages.isEmpty {
-      rawSources = sourceStorages.map { Optional($0) }
+      rawSources = sourceStorages
     } else if let directory {
       rawSources = [directory.storage]
     } else {
       return false
     }
-    // 后端把缺失的存储当本地（`FileURI.storage` 默认 `local`），这里同样回退。
-    let sources = rawSources.compactMap {
-      resolvedStorageReference($0) ?? resolvedStorageReference("local")
+    // 缺失按本地处理（后端 `FileURI.storage` 默认 `local`）；已不存在的实例 ID 原样保留参与比较，
+    // 不能悄悄当成同存储。
+    let sources: [String] = rawSources.map { raw in
+      guard let value = normalizedPath(raw).nonEmpty else { return "local" }
+      return resolvedStorageReference(value) ?? value
     }
     guard !sources.isEmpty else { return false }
     return sources.contains { $0 != target }
@@ -341,7 +356,7 @@ class ReorganizeViewModel: ObservableObject {
   /// 选了当前后端或当前存储组合不支持的整理方式，或目录配置的方式不受支持且表单仍是「自动」时，阻止预览和提交。
   var transferTypeGateMessage: String? {
     transferTypeGateMessage(
-      transferType: form.transfer_type,
+      for: form,
       backendVersion: apiService.settings?.BACKEND_VERSION,
       crossStorage: isCrossStorageTransfer
     )
@@ -351,7 +366,7 @@ class ReorganizeViewModel: ObservableObject {
     logIds: [Int] = [],
     fileItem: FileItem?,
     targetStorage: String? = nil,
-    sourceStorages: [String] = [],
+    sourceStorages: [String?] = [],
     validateBeforeSubmit: (() async throws -> String?)? = nil,
     sourceSession: APIServiceSessionSnapshot? = nil,
     previewRequest: ((ReorganizeForm) async throws -> ManualTransferPreviewData)? = nil,
@@ -393,11 +408,12 @@ class ReorganizeViewModel: ObservableObject {
         self.previewData = nil
         // 用发布出来的表单。订阅回调里再读 `self.form` 可能仍是写入前的值。
         self.syncTransferTypeGateFeedback(
-          transferType: form.transfer_type,
+          form: form,
           backendVersion: self.apiService.settings?.BACKEND_VERSION,
           // 用发布出来的表单值：此时 self.form 还是写入前的值。
           crossStorage: self.crossStorageTransfer(
-            targetPath: form.target_path, targetStorage: form.target_storage)
+            targetPath: form.target_path, targetStorage: form.target_storage,
+            backendVersion: self.apiService.settings?.BACKEND_VERSION)
         )
       }
       .store(in: &cancellables)
@@ -430,9 +446,11 @@ class ReorganizeViewModel: ObservableObject {
       let backendVersion = settings?.BACKEND_VERSION
       self.reapplySupportedDirectoryTransferType(backendVersion: backendVersion)
       self.syncTransferTypeGateFeedback(
-        transferType: self.form.transfer_type,
+        form: self.form,
         backendVersion: backendVersion,
-        crossStorage: self.isCrossStorageTransfer
+        crossStorage: self.crossStorageTransfer(
+          targetPath: self.form.target_path, targetStorage: self.form.target_storage,
+          backendVersion: backendVersion)
       )
       self.objectWillChange.send()
     }.store(in: &cancellables)
@@ -464,9 +482,11 @@ class ReorganizeViewModel: ObservableObject {
       self.storages = loadedStorages
       // 存储列表决定实例引用和跨存储判断，加载完成后按新配置重算整理方式门禁。
       self.syncTransferTypeGateFeedback(
-        transferType: self.form.transfer_type,
+        form: self.form,
         backendVersion: self.apiService.settings?.BACKEND_VERSION,
-        crossStorage: self.isCrossStorageTransfer
+        crossStorage: self.crossStorageTransfer(
+          targetPath: self.form.target_path, targetStorage: self.form.target_storage,
+          backendVersion: self.apiService.settings?.BACKEND_VERSION)
       )
 
     } catch {
@@ -819,6 +839,19 @@ class ReorganizeViewModel: ObservableObject {
   }
 
   private func updateForm(for newPath: String?) {
+    applyFormUpdate(for: newPath)
+    // 跨存储时链接类方式不可用：手选值也要清掉，菜单与 Web 一致，
+    // 不留下「菜单里还能选、提交时才被门禁挡住」的中间态。
+    if isCrossStorageTransfer,
+      ReorganizeTransferCapability.crossStorageUnsupportedTypes.contains(
+        ReorganizeTransferCapability.normalizedTransferType(form.transfer_type))
+    {
+      form.transfer_type = nil
+      transferTypeIsUserChosen = false
+    }
+  }
+
+  private func applyFormUpdate(for newPath: String?) {
     let path = normalizedPath(newPath)
     guard !path.isEmpty else {
       // 路径为空时, 恢复到`自动`整理条件；只保留历史记录或用户显式传入的目标存储。
@@ -933,14 +966,18 @@ class ReorganizeViewModel: ObservableObject {
   /// 目录配置里非空、且当前版本或当前存储组合不能提交的整理方式。
   private var unavailableDirectoryTransferType: String? {
     unavailableDirectoryTransferType(
-      for: backendVersion, crossStorage: isCrossStorageTransfer)
+      for: form, backendVersion: backendVersion, crossStorage: isCrossStorageTransfer)
   }
 
   private func unavailableDirectoryTransferType(
-    for backendVersion: String?,
+    for form: ReorganizeForm,
+    backendVersion: String?,
     crossStorage: Bool
   ) -> String? {
-    guard let directory = matchedDirectory else { return nil }
+    guard
+      case .matched(let directory) = directoryMatch(
+        forPath: normalizedPath(form.target_path), targetStorage: form.target_storage)
+    else { return nil }
     let directoryType = ReorganizeTransferCapability.normalizedTransferType(directory.transfer_type)
     guard !directoryType.isEmpty,
       !ReorganizeTransferCapability.allows(
@@ -950,11 +987,11 @@ class ReorganizeViewModel: ObservableObject {
   }
 
   private func transferTypeGateMessage(
-    transferType: String?,
+    for form: ReorganizeForm,
     backendVersion: String?,
     crossStorage: Bool
   ) -> String? {
-    let explicit = ReorganizeTransferCapability.normalizedTransferType(transferType)
+    let explicit = ReorganizeTransferCapability.normalizedTransferType(form.transfer_type)
     if !explicit.isEmpty,
       !ReorganizeTransferCapability.allows(
         explicit, backendVersion: backendVersion, crossStorage: crossStorage)
@@ -963,7 +1000,7 @@ class ReorganizeViewModel: ObservableObject {
     }
     if explicit.isEmpty,
       let directoryType = unavailableDirectoryTransferType(
-        for: backendVersion, crossStorage: crossStorage)
+        for: form, backendVersion: backendVersion, crossStorage: crossStorage)
     {
       let title = ReorganizeTransferCapability.title(for: directoryType)
       if crossStorage,
@@ -996,24 +1033,28 @@ class ReorganizeViewModel: ObservableObject {
     let versionChanged = didObserveBackendVersion && previous != backendVersion
     didObserveBackendVersion = true
     observedBackendVersion = backendVersion
+    // 设置回调里 self.form 与 settings 都还是旧值，跨存储判断要用这次发布的新版本。
+    let crossStorage = crossStorageTransfer(
+      targetPath: form.target_path, targetStorage: form.target_storage,
+      backendVersion: backendVersion)
     guard versionChanged,
       ReorganizeTransferCapability.normalizedTransferType(form.transfer_type).isEmpty,
       let directoryType = unavailableDirectoryTransferType(
-        for: previous, crossStorage: isCrossStorageTransfer),
+        for: form, backendVersion: previous, crossStorage: crossStorage),
       ReorganizeTransferCapability.allows(
-        directoryType, backendVersion: backendVersion, crossStorage: isCrossStorageTransfer)
+        directoryType, backendVersion: backendVersion, crossStorage: crossStorage)
     else { return }
     form.transfer_type = directoryType
     transferTypeIsUserChosen = false
   }
 
   private func syncTransferTypeGateFeedback(
-    transferType: String?,
+    form: ReorganizeForm,
     backendVersion: String?,
     crossStorage: Bool
   ) {
     let message = transferTypeGateMessage(
-      transferType: transferType,
+      for: form,
       backendVersion: backendVersion,
       crossStorage: crossStorage
     )

@@ -391,10 +391,10 @@ final class ReorganizeViewModelTests: XCTestCase {
     XCTAssertEqual(
       viewModel.targetStorageOptions.map(\.value),
       ["storage-a", "storage-b", "storage-c", "storage-d"])
-    // 名称重复时补类型，避免下拉出现两条一模一样的选项。
+    // 名称重复时补序号（不用 alipan 这类内部类型名），避免下拉出现两条一样的选项。
     XCTAssertEqual(
       viewModel.targetStorageOptions.map(\.title),
-      ["主号", "副号", "阿里云盘（alipan）", "阿里云盘（u115）"])
+      ["主号", "副号", "阿里云盘 · 1", "阿里云盘 · 2"])
   }
 
   func testLegacyStorageWithoutIDFallsBackToTypeAlias() {
@@ -727,12 +727,12 @@ final class ReorganizeViewModelTests: XCTestCase {
     viewModel.selectTargetStorage("storage-a")
     viewModel.selectTargetPath("/media/movie")
     // 走面板真实入口，源码才认得这是用户手选。
-    viewModel.selectTransferType("link")
+    viewModel.selectTransferType("copy")
 
     viewModel.selectTargetStorage("storage-b")
 
     // 用户手动选过的方式不能被目录默认值覆盖。
-    XCTAssertEqual(viewModel.form.transfer_type, "link")
+    XCTAssertEqual(viewModel.form.transfer_type, "copy")
   }
 
   func testCrossStorageDetectedWhenLocalIsNotListed() {
@@ -970,6 +970,94 @@ final class ReorganizeViewModelTests: XCTestCase {
     XCTAssertEqual(viewModel.form.target_storage, "alipan")
     _ = await viewModel.preview()
     XCTAssertEqual(capture.targetStorages.last, "alipan")
+  }
+
+  func testCrossStorageClearsPreviouslyChosenLinkType() {
+    let service = manageService(version: "v3.3.0")
+    let viewModel = reorganizeViewModel(service: service)
+    viewModel.storages = [
+      StorageConf(id: "storage-a", name: "主号", type: "alipan"),
+      StorageConf(id: "storage-b", name: "副号", type: "alipan"),
+    ]
+    viewModel.directories = [
+      directory(path: "/media/movie", storage: "storage-a", transferType: "move"),
+      directory(path: "/media/movie", storage: "storage-b", transferType: "move"),
+    ]
+
+    viewModel.selectTargetStorage("storage-a")
+    viewModel.selectTargetPath("/media/movie")
+    viewModel.selectTransferType("link")
+
+    viewModel.selectTargetStorage("storage-b")
+
+    // 切到跨存储后链接类方式不再合法：表单和菜单都要清掉，不能只靠门禁挡。
+    XCTAssertNil(viewModel.form.transfer_type)
+    XCTAssertFalse(viewModel.selectableTransferTypes.contains("link"))
+    XCTAssertNil(viewModel.transferTypeGateMessage)
+  }
+
+  func testMissingSourceStorageFallsBackToLocal() {
+    let service = manageService(version: "v3.3.0")
+    // 历史记录没有 src_storage：后端按本地处理，目标为远端实例时属于跨存储。
+    let viewModel = ReorganizeViewModel(
+      logIds: [5],
+      fileItem: nil,
+      targetStorage: "storage-b",
+      sourceStorages: [nil],
+      apiService: service
+    )
+    viewModel.storages = [StorageConf(id: "storage-b", name: "副号", type: "alipan")]
+
+    XCTAssertTrue(viewModel.isCrossStorageTransfer)
+    XCTAssertFalse(viewModel.transferTypes.contains("link"))
+  }
+
+  func testUnresolvedSourceStorageIsNotTreatedAsLocal() {
+    let service = manageService(version: "v3.3.0")
+    // 源实例已被删除：保留原值参与比较，不能悄悄当成同存储。
+    let viewModel = ReorganizeViewModel(
+      logIds: [6],
+      fileItem: nil,
+      targetStorage: "storage-b",
+      sourceStorages: ["storage-deleted"],
+      apiService: service
+    )
+    viewModel.storages = [StorageConf(id: "storage-b", name: "副号", type: "alipan")]
+
+    XCTAssertTrue(viewModel.isCrossStorageTransfer)
+  }
+
+  func testLocalOptionAppearsWhenLocalIsNotListed() {
+    let service = APIService.isolatedTestingInstance()
+    let viewModel = ReorganizeViewModel(fileItem: nil, apiService: service)
+    viewModel.storages = [StorageConf(id: "storage-b", name: "副号", type: "alipan")]
+    viewModel.form.target_storage = "local"
+
+    // 目录缺省会写回 local；选项接口没列本地时补一项，避免显示原始标识且无法选中。
+    XCTAssertEqual(viewModel.targetStorageOptions.first?.value, "local")
+    XCTAssertEqual(viewModel.targetStorageOptions.first?.title, "本地")
+    XCTAssertEqual(viewModel.targetStorageSelection, "local")
+  }
+
+  func testVersionRefreshUsesNewVersionForCrossStorage() {
+    // reflink 要 v3.1.9 才支持，用 v3.0.4 保证目录默认方式在旧版本上不会被填进表单。
+    let service = manageService(version: "v3.0.4")
+    let viewModel = reorganizeViewModel(service: service)
+    viewModel.storages = [StorageConf(id: "storage-b", name: "副号", type: "alipan")]
+    viewModel.directories = [
+      TransferDirectoryConf(
+        name: "电影", storage: "local", download_path: "/downloads",
+        library_path: "/media/movie", library_storage: "storage-b", transfer_type: "reflink",
+        scraping: FlexibleBool(false), library_category_folder: FlexibleBool(false),
+        library_type_folder: FlexibleBool(false))
+    ]
+
+    viewModel.selectTargetPath("/media/movie")
+    XCTAssertNil(viewModel.form.transfer_type, "v3.0.4 不支持 reflink")
+
+    // 升到 v3.3.0 后成了跨存储，reflink 仍不可用，不能被「版本刷新补入」填回来。
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.0")
+    XCTAssertNil(viewModel.form.transfer_type)
   }
 
   func testLegacyBackendKeepsLinkTypesAcrossStorages() {
