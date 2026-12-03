@@ -170,6 +170,55 @@ final class MediaMappingStoreTests: XCTestCase {
     XCTAssertNil(reverse, "整剧关系不进反向索引，不能当成某一季的对应")
   }
 
+  /// 请求明确某一季、回包却是整剧（season: null）时，`tmdb_season` 只能算提示，不能反查成该季的确认关系。
+  func testWholeShowEchoDoesNotConfirmAReverseSeason() async {
+    let store = makeStore()
+    let mapping = mapping(season: nil, tmdbSeason: 3)
+    await record(store, mapping, mediaID: "123", season: 2)
+
+    let forward = await store.confirmedMapping(forwardKey: forwardKey(), serverKey: mappingServerA)
+    let reverse = await store.confirmedSourceID(
+      source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 3, serverKey: mappingServerA)
+    XCTAssertEqual(forward, mapping, "正查仍能拿到整剧关系")
+    XCTAssertNil(reverse, "回显不是请求的那一季，不能当成分季确认")
+  }
+
+  /// 请求和回包都没有来源季时，`tmdb_season` 只是提示：反查不能拿它当某一季的确认关系。
+  func testWholeShowRequestAloneDoesNotConfirmAReverseSeason() async {
+    let store = makeStore()
+    let mapping = mapping(season: nil, tmdbSeason: 3)
+    await record(store, mapping, season: nil)
+
+    let forward = await store.confirmedMapping(
+      forwardKey: forwardKey(season: nil), serverKey: mappingServerA)
+    let reverse = await store.confirmedSourceID(
+      source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 3, serverKey: mappingServerA)
+    XCTAssertEqual(forward, mapping, "正向仍可用它做选季提示")
+    XCTAssertNil(reverse, "没有分季证据，不能反查选定某一季的豆瓣条目")
+  }
+
+  /// 整剧请求但回包明确给了来源季，就是分季证据，反查可用。
+  func testWholeShowRequestWithExplicitSourceSeasonCanConfirmAReverseSeason() async {
+    let store = makeStore()
+    let mapping = mapping(season: 2, tmdbSeason: 3)
+    await record(store, mapping, season: nil)
+
+    let reverse = await store.confirmedSourceID(
+      source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 3, serverKey: mappingServerA)
+    XCTAssertEqual(reverse, "123")
+  }
+
+  /// 明确确认的第 0 季仍进反向索引。
+  func testConfirmedSpecialSeasonIsIndexed() async {
+    let store = makeStore()
+    let mapping = mapping(season: 0, tmdbSeason: 0)
+    await record(store, mapping, season: 0)
+
+    let reverse = await store.confirmedSourceID(
+      source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 0, serverKey: mappingServerA)
+    XCTAssertEqual(reverse, "123")
+  }
+
   func testMovieRelationUsesUnseasonedReverseKey() async {
     let store = makeStore()
     let movie = mapping(type: "movie", season: nil, tmdbType: "movie", tmdbSeason: nil)

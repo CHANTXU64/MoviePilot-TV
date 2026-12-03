@@ -2101,8 +2101,16 @@ class APIService: ObservableObject {
           requestedSeason: query.season,
           serverKey: serverKey)
         self.invalidateMediaMappingMissCaches(forForwardKey: forwardKey)
+        return .mapping(mapping)
       }
-      return mapping.map(MediaMappingCacheEntry.mapping) ?? .miss
+      // 这条请求在途时，另一条路径（GET / POST）可能刚确认了关系：返回未命中前复查一次，
+      // 让当前调用方也直接用上，不必等下一次读取。会话校验仍由外层缓存负责。
+      if let confirmed = await self.mediaMappingStore.confirmedMapping(
+        forwardKey: forwardKey, serverKey: serverKey)
+      {
+        return .mapping(confirmed)
+      }
+      return .miss
     }
     switch entry {
     case .mapping(let mapping): return mapping
@@ -2177,8 +2185,14 @@ class APIService: ObservableObject {
           requestedSeason: query.season,
           serverKey: serverKey)
         self.invalidateMediaMappingMissCaches(forForwardKey: forwardKey)
+        return .mapping(mapping)
       }
-      return mapping.map(MediaMappingCacheEntry.mapping) ?? .miss
+      if let confirmed = await self.mediaMappingStore.confirmedMapping(
+        forwardKey: forwardKey, serverKey: serverKey)
+      {
+        return .mapping(confirmed)
+      }
+      return .miss
     }
     switch entry {
     case .mapping(let mapping): return mapping

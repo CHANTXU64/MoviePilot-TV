@@ -2562,7 +2562,7 @@ final class MediaMappingTests: XCTestCase {
     XCTAssertTrue(paths.isEmpty)
   }
 
-  /// POST 查到后，晚到的 GET 空结果只写未命中缓存；之后 GET 仍先命中确认关系，不再发请求。
+  /// POST 查到后，晚到的 GET 空结果也会复查到刚确认的关系；之后的 GET 仍先命中确认关系，不再发请求。
   func testConfirmedMappingWinsOverLateGETMiss() async throws {
     installStub()
     defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
@@ -2588,8 +2588,8 @@ final class MediaMappingTests: XCTestCase {
       identity: identity, type: "电视剧", season: 2)
     XCTAssertEqual(matched?.tmdb_id, 456)
     await getGate.open()
-    let lateMiss = try await lateGET.value
-    XCTAssertNil(lateMiss)
+    let lateResult = try await lateGET.value
+    XCTAssertEqual(lateResult?.tmdb_id, 456, "晚到的 GET 空结果也会复查到刚确认的关系")
 
     let confirmed = try await service.fetchMediaMapping(
       identity: identity, type: "电视剧", season: 2)
@@ -2678,6 +2678,34 @@ final class MediaMappingTests: XCTestCase {
     XCTAssertEqual(restored?.tmdb_id, 456)
     let paths = await stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/media/mapping" }.count, 0)
+  }
+
+  /// 整剧请求回包只带 `tmdb_season` 时，正向仍把它当选季提示；反查另要分季证据。
+  func testWholeShowRequestKeepsForwardSeasonHintWithoutReverseEvidence() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    try configure(service, backendVersion: "v3.2.9")
+    await stub.setMediaMappingResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":null,"tmdb_id":456,"tmdb_type":"tv","tmdb_season":3}}"#
+          .utf8))
+    let item = MediaInfo(
+      douban_id: "123", source: "douban", media_id: "123", title: "测试剧", type: "电视剧")
+
+    let resolution = try await MediaActionHandler.sharedTMDBTarget(
+      for: item, apiService: service)
+    let target = try XCTUnwrap(resolution?.target)
+    XCTAssertEqual(target.tmdb_id, 456)
+    XCTAssertEqual(target.season, 3)
+    XCTAssertEqual(target.tmdbSeasonHint, 3)
+
+    let reverse = await service.confirmedSourceID(
+      source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 3)
+    XCTAssertNil(reverse, "整剧回包里的季号不能当反查证据")
   }
 
   /// 共享识别门禁关掉后不再读确认关系，即使缓存里已经有。

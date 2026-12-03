@@ -656,7 +656,8 @@ class MediaActionHandler: ObservableObject {
 
     let targetType = mapping.tmdb_type == "movie" ? "电影" : "电视剧"
     // 卡片没写季、回包给了具体来源季：这是后端对这个来源条目明确给出的分季关系，按回包算。
-    let confirmsSourceSeason = request.season == nil || mapping.season == request.season
+    let confirmsSourceSeason = MediaMapping.confirmsSourceSeason(
+      mapping, requestedSeason: request.season)
     let targetSeason = mapping.tmdb_type == "tv" && confirmsSourceSeason ? mapping.tmdb_season : nil
     var target = tmdbJumpTarget(
       for: item, tmdbId: mapping.tmdb_id, type: targetType, season: .some(targetSeason))

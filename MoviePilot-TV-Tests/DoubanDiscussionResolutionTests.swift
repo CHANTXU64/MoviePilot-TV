@@ -2564,6 +2564,40 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertFalse(viewModel.hasDoubanComments)
   }
 
+  /// 请求明确 S2、回包却是整剧（season: null）：`tmdb_season` 只是提示，不能当 S3 的分季确认。
+  func testWholeShowEchoDoesNotResolveAReverseSeason() async throws {
+    setDoubanFeatureToggles(comments: true, recommendations: false)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    try await seedConfirmedMapping(echoSeason: nil)
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧", season: 3)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("整剧回包不确认分季") { lookups.recognitionCalls.count == 1 }
+
+    XCTAssertTrue(DoubanResolutionStubURLProtocol.interestCalls.isEmpty)
+    XCTAssertTrue(lookups.imdbCalls.isEmpty)
+  }
+
+  /// 请求和回包都没有来源季时，`tmdb_season` 只是提示，不能反查选定某一季的豆瓣条目。
+  func testWholeShowRequestWithNoSeasonEvidenceDoesNotResolveAReverseSeason() async throws {
+    setDoubanFeatureToggles(comments: true, recommendations: false)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    try await seedConfirmedMapping(requestSeason: nil, echoSeason: nil)
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧", season: 3)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("整剧提示不反查") { lookups.recognitionCalls.count == 1 }
+
+    XCTAssertTrue(DoubanResolutionStubURLProtocol.interestCalls.isEmpty)
+    XCTAssertTrue(lookups.imdbCalls.isEmpty)
+  }
+
   /// 确认关系只对应它确认的那一季：第 2 季不命中，仍按名称识别。
   func testConfirmedMappingDoesNotResolveAnotherSeason() async throws {
     setDoubanFeatureToggles(comments: true, recommendations: false)
@@ -2603,7 +2637,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     try await seedConfirmedMapping()
     try await seedConfirmedMapping(
-      mediaID: "456", sourceSeason: 3, tmdbID: 456, tmdbSeason: 3)
+      mediaID: "456", requestSeason: 3, echoSeason: 3, tmdbID: 456, tmdbSeason: 3)
     let lookups = FakeDoubanLookups()
     let detail = MediaInfo(
       tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧", season: 3)
@@ -2636,7 +2670,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   func testConfirmedSpecialsMappingResolvesSpecialSeason() async throws {
     setDoubanFeatureToggles(comments: true, recommendations: false)
     service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
-    try await seedConfirmedMapping(sourceSeason: 0, tmdbSeason: 0)
+    try await seedConfirmedMapping(requestSeason: 0, echoSeason: 0, tmdbSeason: 0)
     let lookups = FakeDoubanLookups()
     let detail = MediaInfo(
       tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧", season: 0)
@@ -2674,20 +2708,22 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 用 `GET /media/mapping` 的生产入口写下一条确认关系，供反查使用。
   private func seedConfirmedMapping(
     mediaID: String = "123",
-    sourceSeason: Int = 2,
+    requestSeason: Int? = 2,
+    echoSeason: Int? = 2,
     tmdbID: Int = 456,
     tmdbSeason: Int? = 3
   ) async throws {
     let tmdbSeasonJSON = tmdbSeason.map(String.init) ?? "null"
+    let echoSeasonJSON = echoSeason.map(String.init) ?? "null"
     DoubanResolutionStubURLProtocol.mappingBody = Data(
       """
       {"success":true,"data":{"media_source":"douban","media_id":"\(mediaID)","type":"tv",
-       "season":\(sourceSeason),"tmdb_id":\(tmdbID),"tmdb_type":"tv","tmdb_season":\(tmdbSeasonJSON)}}
+       "season":\(echoSeasonJSON),"tmdb_id":\(tmdbID),"tmdb_type":"tv","tmdb_season":\(tmdbSeasonJSON)}}
       """.utf8)
     let mapping = try await service.fetchMediaMapping(
       identity: MediaIdentity(source: "douban", mediaId: mediaID),
       type: "电视剧",
-      season: sourceSeason)
+      season: requestSeason)
     XCTAssertEqual(mapping?.tmdb_id, tmdbID)
   }
 

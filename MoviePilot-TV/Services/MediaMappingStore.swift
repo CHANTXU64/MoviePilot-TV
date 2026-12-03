@@ -16,7 +16,8 @@ actor MediaMappingStore {
   static let lifetime: TimeInterval = 30 * 24 * 3600
   static let capacityPerServer = 4096
   /// 缓存文件带版本：判断规则变了（例如什么算“确认关系”）就换版本，旧文件里的记录一条都不用。
-  static let cacheVersion = 1
+  /// 第 2 版起分季反查要求回包自带来源季和 TMDB 季。
+  static let cacheVersion = 2
 
   static var defaultFileURL: URL? {
     guard let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -89,6 +90,8 @@ actor MediaMappingStore {
     for forwardKey in forwardKeys {
       guard let record = servers?[serverKey]?[forwardKey], isLive(record) else { continue }
       let mapping = record.mapping
+      // 反查要求回包自带分季证据；整剧回包里的 tmdb_season 可能只是标题推断留下的提示。
+      guard tmdbType != "tv" || MediaMapping.hasSeasonEvidence(mapping) else { continue }
       guard mapping.media_source == source,
         mapping.tmdb_type == tmdbType,
         mapping.tmdb_id == tmdbID
@@ -186,6 +189,8 @@ actor MediaMappingStore {
     var index: [String: Set<String>] = [:]
     for (forwardKey, record) in servers?[serverKey] ?? [:] {
       guard isLive(record),
+        record.mapping.tmdb_type != "tv"
+          || MediaMapping.hasSeasonEvidence(record.mapping),
         let reverseKey = Self.reverseKey(
           tmdbType: record.mapping.tmdb_type,
           tmdbID: record.mapping.tmdb_id,

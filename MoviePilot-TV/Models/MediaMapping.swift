@@ -34,4 +34,19 @@ extension MediaMapping {
       && mapping.tmdb_id > 0
       && (mapping.tmdb_type == "movie" || mapping.tmdb_type == "tv")
   }
+
+  /// 正查是否能把回包里的 `tmdb_season` 当选季提示：整剧请求没有来源季要确认；明确请求某一季时，回显季号必须等于它。
+  /// 只用于正向跳转。反查要求见 `hasSeasonEvidence`。
+  nonisolated static func confirmsSourceSeason(
+    _ mapping: MediaMapping, requestedSeason: Int?
+  ) -> Bool {
+    requestedSeason == nil || mapping.season == requestedSeason
+  }
+
+  /// 反查分季关系是否有分季证据：剧集回包必须自己带来源季和 TMDB 季。
+  /// 后端可以从标题推断 `tmdb_season`，整剧匹配回退时也可能保留这个季号；
+  /// 它只能当正查的选季提示，不能拿来选中某一季的豆瓣条目。电影不需要分季证据。
+  nonisolated static func hasSeasonEvidence(_ mapping: MediaMapping) -> Bool {
+    mapping.tmdb_type == "tv" && mapping.season != nil && mapping.tmdb_season != nil
+  }
 }
