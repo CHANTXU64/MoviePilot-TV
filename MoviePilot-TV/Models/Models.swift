@@ -2706,6 +2706,14 @@ extension TransferHistory {
     return text.isEmpty ? nil : text.formattedSeasonEpisode()
   }
 
+  /// 重新整理时后端实际使用的源文件所在存储：成功且方式含 `move` 的记录改用目标侧文件
+  /// （`app/api/endpoints/transfer.py` 的 `_resolve_manual_transfer_source_fileitems`），
+  /// 其余记录仍用源侧文件。跨存储判断必须跟这条规则一致，否则同存储会被判成跨存储。
+  var redoSourceStorage: String? {
+    if status.value, (mode ?? "").contains("move") { return dest_storage ?? src_storage }
+    return src_storage
+  }
+
   /// 失败记录的后端失败原因：仅失败记录且 trim 后非空白才返回；成功记录与空白原因一律返回 nil。
   /// maxLength 非 nil 时截取前 maxLength 个字符（列表行概览用），nil 返回完整原因（详情页用）。
   func failureReason(maxLength: Int? = nil) -> String? {

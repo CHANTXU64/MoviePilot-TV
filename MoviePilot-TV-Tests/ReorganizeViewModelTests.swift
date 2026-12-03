@@ -564,6 +564,96 @@ final class ReorganizeViewModelTests: XCTestCase {
     XCTAssertNil(viewModel.transferTypeGateMessage)
   }
 
+  func testPreviewSubmitsInstanceReferenceForTargetStorage() async {
+    let capture = PreviewTransferCapture()
+    let service = manageService(version: "v3.3.0")
+    let viewModel = reorganizeViewModel(service: service, capture: capture)
+    viewModel.storages = [
+      StorageConf(id: "storage-a", name: "主号", type: "alipan"),
+      StorageConf(id: "storage-b", name: "副号", type: "alipan"),
+    ]
+    viewModel.directories = [directory(path: "/media/movie", storage: "storage-b")]
+
+    viewModel.selectTargetStorage("storage-b")
+    viewModel.selectTargetPath("/media/movie")
+
+    _ = await viewModel.preview()
+
+    // 用户结果在请求体：目标存储必须是实例引用，路径仍是纯路径。
+    XCTAssertEqual(capture.targetStorages.first, "storage-b")
+    XCTAssertEqual(capture.targetPaths.first, "/media/movie")
+  }
+
+  func testCrossStorageFilterOnlyAppliesFromV330() {
+    let service = manageService(version: nil)
+    let viewModel = reorganizeViewModel(service: service)
+    viewModel.storages = [
+      StorageConf(id: "storage-a", name: "主号", type: "alipan"),
+      StorageConf(id: "storage-b", name: "副号", type: "alipan"),
+    ]
+    viewModel.directories = [
+      TransferDirectoryConf(
+        name: "电影",
+        storage: "storage-a",
+        download_path: "/downloads",
+        library_path: "/media/movie",
+        library_storage: "storage-b",
+        transfer_type: "copy",
+        scraping: FlexibleBool(false),
+        library_category_folder: FlexibleBool(false),
+        library_type_folder: FlexibleBool(false)
+      )
+    ]
+
+    for (version, expectsCross) in [
+      (Optional<String>.none, false), ("unknown", false), ("v3.2.18", false),
+      ("v3.3.0", true), ("v3.3.1", true),
+    ] {
+      service.settings = GlobalSettings(BACKEND_VERSION: version)
+      viewModel.selectTargetPath("")
+      viewModel.selectTargetPath("/media/movie")
+      XCTAssertEqual(
+        viewModel.isCrossStorageTransfer, expectsCross, "version=\(version ?? "nil")")
+    }
+  }
+
+  func testSuccessfulMoveHistoryRedoKeepsLinkTypes() {
+    let service = manageService(version: "v3.3.0")
+    // 后端重做成功且含 move 的记录时把目标侧文件当源文件，源存储应取 dest_storage。
+    let viewModel = ReorganizeViewModel(
+      logIds: [9],
+      fileItem: nil,
+      targetStorage: "storage-b",
+      sourceStorages: ["storage-b"],
+      apiService: service
+    )
+    viewModel.storages = [
+      StorageConf(id: "storage-a", name: "主号", type: "alipan"),
+      StorageConf(id: "storage-b", name: "副号", type: "alipan"),
+    ]
+
+    XCTAssertFalse(viewModel.isCrossStorageTransfer)
+    XCTAssertTrue(viewModel.transferTypes.contains("link"))
+  }
+
+  func testRedoSourceStorageFollowsBackendMoveRule() throws {
+    func record(_ json: String) throws -> TransferHistory {
+      try JSONDecoder().decode(TransferHistory.self, from: Data(json.utf8))
+    }
+
+    let moved = try record(
+      #"{"id":1,"status":1,"mode":"move","src_storage":"storage-a","dest_storage":"storage-b"}"#)
+    XCTAssertEqual(moved.redoSourceStorage, "storage-b")
+
+    let copied = try record(
+      #"{"id":2,"status":1,"mode":"copy","src_storage":"storage-a","dest_storage":"storage-b"}"#)
+    XCTAssertEqual(copied.redoSourceStorage, "storage-a")
+
+    let failedMove = try record(
+      #"{"id":3,"status":0,"mode":"move","src_storage":"storage-a","dest_storage":"storage-b"}"#)
+    XCTAssertEqual(failedMove.redoSourceStorage, "storage-a")
+  }
+
   func testLegacyBackendKeepsLinkTypesAcrossStorages() {
     let service = manageService(version: "v3.2.14")
     let viewModel = reorganizeViewModel(service: service)
@@ -886,6 +976,8 @@ final class ReorganizeViewModelTests: XCTestCase {
       fileItem: nil,
       previewRequest: { form in
         capture?.calls.append(form.transfer_type)
+        capture?.targetStorages.append(form.target_storage)
+        capture?.targetPaths.append(form.target_path)
         return ManualTransferPreviewData.empty
       },
       apiService: service
@@ -913,6 +1005,8 @@ final class ReorganizeViewModelTests: XCTestCase {
 
 private final class PreviewTransferCapture: @unchecked Sendable {
   var calls: [String?] = []
+  var targetStorages: [String?] = []
+  var targetPaths: [String] = []
 }
 
 private actor ReorganizePreviewRequestGate {

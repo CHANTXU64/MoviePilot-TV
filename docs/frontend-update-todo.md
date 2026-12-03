@@ -122,7 +122,7 @@
 
 ### 媒体服务器条目的已播放状态
 
-- 来源：MoviePilot Backend `v3.2.16` 新增 `POST /mediaserver/played`（body 为 `server`/`item_id`/`played`，`extra="forbid"`，`item_id` 只接受字母、数字、下划线和连字符，需要当前用户已绑定有效的媒体服务器账号）；同一版本起 `/mediaserver/latest` 带 `played`、`unplayed_count`、`item_type`（`percent` 字段更早就有，但此前 `latest` 不返回）。v3.3.0 给该端点补了 `remote_user_id`，不改变入口语义。
+- 来源：MoviePilot Backend `v3.2.16` 新增 `POST /mediaserver/played`（body 为 `server`/`item_id`/`played`，`extra="forbid"`，`item_id` 只接受字母、数字、下划线和连字符，需要当前用户已绑定有效的媒体服务器账号）；同一版本起 `/mediaserver/latest` 带 `played`、`unplayed_count`、`item_type`（`percent` 字段更早就有，但此前 `latest` 不返回）。v3.3.0 只是让端点内部按绑定账号的 `remote_user_id` 传参，请求字段仍是 `server`/`item_id`/`played`。
 - 当前判断：不属于兼容必修。TV 没有个人媒体服务器账号绑定流程，也未实现「标记已播放」入口；播放器直连 Emby/Jellyfin/Plex 上报进度，不走该接口。
 - 可评估方向：
   - 只有绑定账号可用时才有意义：未绑定会返回 403，不能把 403 当成「已播放」，也不能因为一次失败就把入口置灰；绑定失效时的提示要与 Web 绑定弹窗口径一致。
@@ -132,7 +132,7 @@
 
 ### 最近入库与继续观看的未看集数
 
-- 来源：MoviePilot Backend `v3.2.16` 的 `MediaServerPlayItem` 新增 `unplayed_count`、`item_type`、`played`（`04fb6ebc4`、`fb938711a`），`/mediaserver/latest` 的查询从该版本起附带 `USER_STATE`，因此 `latest` 条目会开始返回播放状态和此前已存在但未下发的 `percent`。
+- 来源：MoviePilot Backend `v3.2.16` 的 `MediaServerPlayItem` 新增 `unplayed_count`、`item_type`、`played`（`04fb6ebc4`）；同一区间的 `fb938711a` 补的是媒体库浏览侧的真实未看集数，不是这个卡片模型，`/mediaserver/latest` 的查询从该版本起附带 `USER_STATE`，因此 `latest` 条目会开始返回播放状态和此前已存在但未下发的 `percent`。
 - 当前判断：不属于兼容必修。TV 的 `MediaServerPlayItem` 未声明这些字段；「最近入库」用 `MediaCard` 渲染，「继续观看」才用 `ContinueWatchingCard` 并显示 `percent`，现有卡片不受影响。
 - 可评估方向：
   - 在「最近入库」卡片角标上显示未看集数（剧集/季），`None` 或缺失都不显示，不能当成 0 集。

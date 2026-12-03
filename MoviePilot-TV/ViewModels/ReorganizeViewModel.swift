@@ -121,15 +121,16 @@ class ReorganizeViewModel: ObservableObject {
     mediaSource.isValidManualId(mediaId)
   }
 
-  /// 目标存储选项。v3.3.0 起同一类型可以有多个实例，选择值必须是实例引用；
-  /// 名称重复时补上类型，名称和类型都重复时再补序号，避免下拉出现一模一样的选项。
-  var targetStorageOptions: [PickerOption<String>] {
+  /// 存储显示名：名称重复时补上类型，名称和类型都重复时再补序号。
+  /// 目标存储下拉和目录选项共用同一份名字，避免两处对同一个实例叫法不同。
+  private var storageDisplayNames: [String: String] {
     var nameCounts: [String: Int] = [:]
     for storage in storages {
       nameCounts[storage.name, default: 0] += 1
     }
     var seenTitles: [String: Int] = [:]
-    return storages.map { storage in
+    var names: [String: String] = [:]
+    for storage in storages {
       var title = storage.name
       if (nameCounts[storage.name] ?? 0) > 1 {
         title += "（\(storage.type)）"
@@ -139,7 +140,16 @@ class ReorganizeViewModel: ObservableObject {
       if ordinal > 1 {
         title += " · \(ordinal)"
       }
-      return PickerOption(title: title, value: storage.reference)
+      names[storage.reference] = title
+    }
+    return names
+  }
+
+  /// 目标存储选项。v3.3.0 起同一类型可以有多个实例，选择值必须是实例引用。
+  var targetStorageOptions: [PickerOption<String>] {
+    let names = storageDisplayNames
+    return storages.map {
+      PickerOption(title: names[$0.reference] ?? $0.name, value: $0.reference)
     }
   }
 
@@ -186,7 +196,10 @@ class ReorganizeViewModel: ObservableObject {
     let matched = targetDirectoryOptions.first { option in
       let parsed = Self.parseDirectoryOptionValue(option.value)
       guard parsed.path == path else { return false }
-      guard let selected else { return true }
+      guard let selected else {
+        // 存储读不出时不挑带身份的选项，宁可显示原路径，也不能让界面指向某个实例而表单仍是未知引用。
+        return parsed.storage == nil
+      }
       return parsed.storage == nil || parsed.storage == selected
     }
     return matched?.value ?? path
@@ -195,8 +208,6 @@ class ReorganizeViewModel: ObservableObject {
   /// 目录配置按「路径 + 存储实例」去重后的条目；`library_storage` 缺失按本地处理，与 Web 一致。
   private struct DirectoryEntry {
     let path: String
-    /// 写回表单的原值，保持后端语义（可能是 nil，表示交给目录配置）。
-    let rawStorage: String?
     /// 用于选项值、过滤和去重的稳定身份。
     let identity: String
     let storageTitle: String
@@ -213,7 +224,6 @@ class ReorganizeViewModel: ObservableObject {
       entries.append(
         DirectoryEntry(
           path: path,
-          rawStorage: directory.library_storage,
           identity: identity,
           storageTitle: storageTitle(for: identity)))
     }
@@ -227,7 +237,7 @@ class ReorganizeViewModel: ObservableObject {
   }
 
   private func storageTitle(for identity: String) -> String {
-    storages.first(where: { $0.reference == identity })?.name ?? identity
+    storageDisplayNames[identity] ?? identity
   }
 
   private func normalizedPath(_ value: String?) -> String {
@@ -271,7 +281,15 @@ class ReorganizeViewModel: ObservableObject {
         since: ReorganizeTransferCapability.crossStorageMinimumBackendVersion,
         backendVersion: apiService.settings?.BACKEND_VERSION)
     else { return false }
-    let directory = directories.first { $0.library_path == targetPath }
+    // 与 updateForm 用同一套匹配：规范化路径 + 存储身份；同路径多条且没选存储时不猜。
+    let path = normalizedPath(targetPath)
+    let candidates = directories.filter { normalizedPath($0.library_path) == path }
+    let directory: TransferDirectoryConf?
+    if let selected = resolvedStorageReference(targetStorage) {
+      directory = candidates.first { directoryStorageIdentity($0.library_storage) == selected }
+    } else {
+      directory = candidates.count == 1 ? candidates[0] : nil
+    }
     guard
       let target =
         resolvedStorageReference(targetStorage)

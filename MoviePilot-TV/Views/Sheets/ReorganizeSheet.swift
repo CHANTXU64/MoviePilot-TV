@@ -38,7 +38,7 @@ struct ReorganizeSheet: View {
         logIds: records.map(\.id),
         fileItem: fileItem,
         targetStorage: targetStorage,
-        sourceStorages: records.compactMap(\.src_storage),
+        sourceStorages: records.compactMap(\.redoSourceStorage),
         validateBeforeSubmit: validateBeforeSubmit,
         sourceSession: sourceSession
       )
