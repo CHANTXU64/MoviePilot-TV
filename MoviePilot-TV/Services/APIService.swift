@@ -2246,11 +2246,21 @@ class APIService: ObservableObject {
     }
   }
 
-  /// TMDB 条目的海报路径（读 MoviePilot 详情），在会话里记住（`tmdbPosterPathCache`），没有海报也记住。
+  /// TMDB 条目的海报路径（读 MoviePilot 详情），在会话里记住（`tmdbArtworkCache`），没有海报也记住。
   func cachedTmdbPosterPath(tmdbID: Int, type: String?) async throws -> String? {
-    try await sessionCachedValue(sessionScope.tmdbPosterPathCache, key: "\(type ?? "")|\(tmdbID)") {
+    try await cachedTmdbArtwork(tmdbID: tmdbID, type: type).posterPath
+  }
+
+  /// TMDB 条目的背景图路径（详情页顶部那张横图），与海报共用一次详情请求和会话缓存。
+  func cachedTmdbBackdropPath(tmdbID: Int, type: String?) async throws -> String? {
+    try await cachedTmdbArtwork(tmdbID: tmdbID, type: type).backdropPath
+  }
+
+  private func cachedTmdbArtwork(tmdbID: Int, type: String?) async throws -> TmdbArtwork {
+    try await sessionCachedValue(sessionScope.tmdbArtworkCache, key: "\(type ?? "")|\(tmdbID)") {
       let media = MediaInfo(tmdb_id: tmdbID, source: "themoviedb", media_id: String(tmdbID), type: type)
-      return try await self.fetchMediaDetail(media: media).poster_path
+      let detail = try await self.fetchMediaDetail(media: media)
+      return TmdbArtwork(posterPath: detail.poster_path, backdropPath: detail.backdrop_path)
     }
   }
 

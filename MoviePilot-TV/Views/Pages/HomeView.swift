@@ -369,6 +369,8 @@ private struct MediaSectionView: View {
     ContinueWatchingCard(
       title: item.title,
       stillURL: item.imageURLs().image,
+      // 媒体服务器上没有剧照或读不到时，改用详情页顶部那张 TMDB 背景图。
+      fallbackURL: viewModel.continueWatchingPosterFallbackURL(for: item, server: server),
       icon: action.badgeIcon,
       episodeText: ContinueWatchingDisplay.episodeText(type: item.type, subtitle: item.subtitle),
       progress: ContinueWatchingDisplay.progress(percent: item.percent),
@@ -382,6 +384,9 @@ private struct MediaSectionView: View {
         case .detail:
           openDetail(item, server: server)
         }
+      },
+      onImageUnavailable: {
+        viewModel.loadContinueWatchingPosterFallback(for: item, server: server)
       }
     )
     .accessibilityHint(action.accessibilityHint)

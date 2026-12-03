@@ -11,6 +11,8 @@ struct ContinueWatchingCard: View {
 
   let title: String
   let stillURL: URL?
+  /// 剧照缺失或读不到时改用的图（TMDB 背景图，详情页顶部同一张），没有时保持占位。
+  var fallbackURL: URL? = nil
   /// 左下角图标：按下接着播是播放图标，跳媒体服务器 App 是跳转图标，打开详情页时不显示（同 `MediaCard`）。
   var icon: String? = nil
   /// 角标上的季集，如「第 2 季第 5 集」；电影或服务器没给编号时为 nil。
@@ -19,8 +21,13 @@ struct ContinueWatchingCard: View {
   var progress: Double? = nil
   var loadsImage = true
   let action: () -> Void
+  /// 剧照读不出来（没有地址或加载失败）时回调，可能被多次调用（出现、加载窗口变化、剧照变 nil），
+  /// 调用方按身份去重；替代图从 `fallbackURL` 传进来。
+  var onImageUnavailable: (() -> Void)? = nil
 
   @FocusState private var isFocused: Bool
+  /// 剧照加载失败后切换到 `fallbackURL` 重试。
+  @State private var imageLoadFailed = false
 
   var body: some View {
     Button(action: action) {
@@ -66,11 +73,17 @@ struct ContinueWatchingCard: View {
         .font(.title3)
         .foregroundStyle(.secondary)
       PageManagedImage(
-        url: stillURL,
+        url: imageLoadFailed || stillURL == nil ? fallbackURL : stillURL,
         processor: DownsamplingImageProcessor(size: Self.stillSize),
         isEnabled: loadsImage,
         participatesInPageLifecycle: true,
-        skipsMemoryCache: true
+        skipsMemoryCache: true,
+        onFailure: {
+          // 剧照加载失败时改用替代图；已经在用替代图时不再重复回调。
+          guard !imageLoadFailed, stillURL != nil else { return }
+          imageLoadFailed = true
+          onImageUnavailable?()
+        }
       )
       // 下沿浅渐变每张都铺，亮剧照上的角标也看得清。
       ImageBadgeScrim.bottomLayer(imageHeight: Self.stillSize.height)
@@ -78,6 +91,18 @@ struct ContinueWatchingCard: View {
         symbol: icon, progress: progress, text: episodeText, isFocused: isFocused)
     }
     .frame(width: Self.stillSize.width, height: Self.stillSize.height)
+    // 同 `MediaCard`：没有剧照地址时请调用方找替代图，等图片窗口加载到这张卡时再报一次。
+    .onChange(of: stillURL) { _, _ in
+      imageLoadFailed = false
+      // 同一条目刷新后剧照从有值变为 nil 时视图不会重建，`onAppear` 不会再跑，这里也要补一次。
+      if stillURL == nil, loadsImage { onImageUnavailable?() }
+    }
+    .onAppear {
+      if stillURL == nil, loadsImage { onImageUnavailable?() }
+    }
+    .onChange(of: loadsImage) { _, loads in
+      if stillURL == nil, loads { onImageUnavailable?() }
+    }
     .accessibilityHidden(true)
   }
 }

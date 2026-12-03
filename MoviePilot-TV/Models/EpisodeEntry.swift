@@ -456,10 +456,10 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
         ?? speed.map { "，当前 \($0)" } ?? ""
       return "正在下载\(percent)\(estimate)，下完还要整理和入库才能播放"
     case .downloadingResource(_, let remaining, let speed):
-      let percent = trialIndicator(trial)?.percentageText.map { " \($0)" } ?? ""
+      let percent = trialIndicator(trial)?.percentageText.map { "已下载 \($0)" } ?? "正在下载"
       let estimate = remaining.map { "，还需\(EpisodeTrialDownloadETA.text(seconds: $0))" }
         ?? speed.map { "，当前 \($0)" } ?? ""
-      return "资源包已下载\(percent)\(estimate)，下完还要整理和入库才能播放"
+      return "资源包\(percent)\(estimate)，下完还要整理和入库才能播放"
     case .waitingForOrganization:
       return "等 MoviePilot 整理，整理完还要入库才能播放"
     case .organizing:
