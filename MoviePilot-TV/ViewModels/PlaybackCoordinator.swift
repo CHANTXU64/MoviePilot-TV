@@ -1851,6 +1851,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       // 播完一集要接着播时重新读一次：播放期间下一集可能刚入库（订阅还在下载后面的集），不能沿用开播时的结果。
       // 只刷新当前服务器和当前季。两项互不依赖，同时发出、分别等结果，一项失败不影响另一项；成功的直接用于这次找下一集，
       // 失败的照常用缓存。当前季重新读到的列表不可信时，按这一集所在的那份找（见 `EpisodeNavigator.currentSeasonList`）。
+      // TMDB 集列表也在这里一起重读，而不是先读缓存再按需重读：`EpisodeNavigator.adjacent` 只在 `loadSeason` 里取一次
+      // 当前季列表，没有「找不到下一集再重读」的回调；在导航器外复刻选集和跨季扫描规则会多出第二份逻辑。
+      // 集列表的空结果不覆盖缓存，所以多这一次请求只影响开销，不会把已缓存的列表冲掉。
       async let index = refreshedEpisodeIndex(queued.context, on: playback.connection)
       async let season = refreshedSeasonEpisodes(queued.context, season: queued.episode.seasonNumber)
       (refreshedIndex, refreshedSeason) = await (index, season)

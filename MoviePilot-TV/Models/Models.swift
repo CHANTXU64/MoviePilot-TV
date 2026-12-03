@@ -1079,6 +1079,13 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   }
 }
 
+extension MediaInfo {
+  /// 详情能否直接展示：后端可能返回 200 但 body 为空/残缺，解码后所有字段都是 nil，不能拿去填详情页。
+  nonisolated var hasDisplayableDetail: Bool {
+    title != nil || tmdb_id != nil || douban_id != nil
+  }
+}
+
 struct DownloaderConf: Codable {
   /// 名称
   let name: String

@@ -293,7 +293,7 @@ class MediaPreloadTask: ObservableObject {
   private(set) var preparedContent: TopShelfCachedContent?
 
   func installPreparedContentIfNeeded(_ content: TopShelfCachedContent?) {
-    guard fullDetail == nil, let content, Self.hasDisplayableDetail(content.detail) else { return }
+    guard fullDetail == nil, let content, content.detail.hasDisplayableDetail else { return }
     // 本地完整详情可接管其他导航栈的在途请求，保留共享任务及其辅助数据。
     detailTask?.cancel()
     detailTask = nil
@@ -306,10 +306,6 @@ class MediaPreloadTask: ObservableObject {
     isDetailFailed = false
     detailRetryNumber = nil
     detailFailureReason = nil
-  }
-
-  nonisolated static func hasDisplayableDetail(_ detail: MediaInfo) -> Bool {
-    detail.title != nil || detail.tmdb_id != nil || detail.douban_id != nil
   }
 
   /// 启动所有预加载任务（幂等，多次调用不会重复启动）。
@@ -484,7 +480,7 @@ class MediaPreloadTask: ObservableObject {
         guard apiService.isSessionUnchanged(from: snapshot) else { throw CancellationError() }
         // 校验返回数据有效性：API 可能返回 200 但 body 是空/残缺 JSON
         // 此时 Codable 解码成功但所有字段为 nil，导致详情页显示 "Unknown" 空白页
-        if Self.hasDisplayableDetail(fetched) {
+        if fetched.hasDisplayableDetail {
           self.fullDetail = fetched
           if startMode == .full {
             startEpisodePreviewIfNeeded(for: fetched)
@@ -876,7 +872,7 @@ class MediaPreloadTask: ObservableObject {
     // 取消向上传播，避免取消后仍继续启动依赖任务（分季/订阅 fallback 补查）。
     let result: Int?
     do {
-      result = try await apiService.recognizeTmdbId(
+      result = try await apiService.cachedRecognizedTmdbId(
         title: media.title ?? "",
         year: media.year,
         type: media.type
@@ -927,7 +923,7 @@ class MediaPreloadTask: ObservableObject {
         try apiService.validateSessionSnapshot(snapshot)
         tmdbResolution = target
       } else {
-        let result = try await apiService.recognizeTmdbId(
+        let result = try await apiService.cachedRecognizedTmdbId(
           title: detail.title ?? "", year: detail.year, type: detail.type)
         try apiService.validateSessionSnapshot(snapshot)
         applyRecognition(

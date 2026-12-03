@@ -1,0 +1,213 @@
+import Foundation
+
+/// 后端确认过的「非 TMDB 来源 → TMDB」关系（`GET /media/mapping`、`POST /media/mapping/match`）。
+///
+/// - 只保存通过合同校验的关系（见 `MediaMapping.acceptsEcho`），写盘时用发请求时冻结的服务器键。
+/// - 按规范化后的服务器地址隔离、不按账号：同一台服务器换账号继续用，换服务器不串用。
+/// - 存 30 天；同一个正向键拿到不同的确认关系时整条替换。
+/// - 反向索引只在内存里，加载时从正向记录重建，避免两份数据不一致。
+/// - 每台服务器最多 4096 条，超出先淘汰最早保存的。文件在 Caches 目录，系统清掉只是重新查询。
+actor MediaMappingStore {
+  nonisolated struct Record: Codable, Equatable, Sendable {
+    let mapping: MediaMapping
+    let savedAt: Date
+  }
+
+  static let lifetime: TimeInterval = 30 * 24 * 3600
+  static let capacityPerServer = 4096
+  /// 缓存文件带版本：判断规则变了（例如什么算“确认关系”）就换版本，旧文件里的记录一条都不用。
+  static let cacheVersion = 1
+
+  static var defaultFileURL: URL? {
+    guard let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+    else { return nil }
+    return directory.appendingPathComponent("MediaMapping.v\(cacheVersion).json")
+  }
+
+  private let fileURL: URL?
+  private let now: @Sendable () -> Date
+  private let capacityPerServer: Int
+  /// serverKey → forwardKey → 记录。没加载时为 nil，第一次访问才读盘。
+  private var servers: [String: [String: Record]]?
+  /// serverKey → reverseKey → 候选正向键。只用来筛候选，命中时仍逐条核对当前记录，
+  /// 所以记录被替换或过期留下的候选不会给出错误结果。
+  private var reverseIndex: [String: [String: Set<String>]] = [:]
+  private var saveTask: Task<Void, Never>?
+
+  init(
+    fileURL: URL? = MediaMappingStore.defaultFileURL,
+    capacityPerServer: Int = MediaMappingStore.capacityPerServer,
+    now: @escaping @Sendable () -> Date = Date.init
+  ) {
+    self.fileURL = fileURL
+    self.capacityPerServer = max(1, capacityPerServer)
+    self.now = now
+  }
+
+  // MARK: - 键
+
+  /// 正向键：来源、编号、类型和请求的季号。与接口缓存的键同一套编码。
+  nonisolated static func forwardKey(
+    source: String, mediaID: String, mediaType: String, season: Int?
+  ) -> String {
+    [source, mediaID, mediaType, season.map(String.init) ?? "nil"]
+      .map { $0.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? $0 }
+      .joined(separator: "|")
+  }
+
+  /// 反向键：电影用 `movie|编号`；剧集只有确认了 TMDB 季才登记（整剧关系不进反向索引）。
+  nonisolated static func reverseKey(tmdbType: String, tmdbID: Int, tmdbSeason: Int?) -> String? {
+    switch tmdbType {
+    case "movie":
+      return "movie|\(tmdbID)"
+    case "tv":
+      guard let tmdbSeason else { return nil }
+      return "tv|\(tmdbID)|\(tmdbSeason)"
+    default:
+      return nil
+    }
+  }
+
+  // MARK: - 查询
+
+  /// 这个正向键已经确认过的关系；没有、过期或不合规时为 nil。
+  func confirmedMapping(forwardKey: String, serverKey: String) -> MediaMapping? {
+    loadIfNeeded()
+    guard let record = servers?[serverKey]?[forwardKey], isLive(record) else { return nil }
+    return record.mapping
+  }
+
+  /// 从已确认的 TMDB 条目反查来源编号：同一反向键下有两个以上不同来源编号时不返回（有冲突就不用）。
+  func confirmedSourceID(
+    source: String, tmdbType: String, tmdbID: Int, tmdbSeason: Int?, serverKey: String
+  ) -> String? {
+    loadIfNeeded()
+    guard let reverseKey = Self.reverseKey(tmdbType: tmdbType, tmdbID: tmdbID, tmdbSeason: tmdbSeason),
+      let forwardKeys = reverseIndex[serverKey]?[reverseKey], !forwardKeys.isEmpty
+    else { return nil }
+    var sourceIDs = Set<String>()
+    for forwardKey in forwardKeys {
+      guard let record = servers?[serverKey]?[forwardKey], isLive(record) else { continue }
+      let mapping = record.mapping
+      guard mapping.media_source == source,
+        mapping.tmdb_type == tmdbType,
+        mapping.tmdb_id == tmdbID
+      else { continue }
+      // 电影只按 TMDB 编号登记；剧集还要求确认季一致，整剧关系不能被某一季的反查命中。
+      if tmdbType == "tv", mapping.tmdb_season != tmdbSeason { continue }
+      sourceIDs.insert(mapping.media_id)
+    }
+    return sourceIDs.count == 1 ? sourceIDs.first : nil
+  }
+
+  // MARK: - 写入
+
+  /// 记下一条确认关系。校验不通过（不是这条请求的答案）时不写。
+  func record(
+    _ mapping: MediaMapping,
+    source: String,
+    mediaID: String,
+    mediaType: String,
+    requestedSeason: Int?,
+    serverKey: String
+  ) {
+    guard
+      MediaMapping.acceptsEcho(
+        mapping, source: source, mediaID: mediaID, mediaType: mediaType,
+        requestedSeason: requestedSeason)
+    else { return }
+    loadIfNeeded()
+    let forwardKey = Self.forwardKey(
+      source: source, mediaID: mediaID, mediaType: mediaType, season: requestedSeason)
+    var allServers = servers ?? [:]
+    var records = allServers[serverKey] ?? [:]
+    records[forwardKey] = Record(mapping: mapping, savedAt: now())
+    trimToCapacity(&records)
+    allServers[serverKey] = records
+    servers = allServers
+    rebuildReverseIndex(forServer: serverKey)
+    scheduleSave()
+  }
+
+  // MARK: - 磁盘
+
+  /// 立即写盘。正常写入延迟 2 秒合并；测试和退出前可以直接调用。
+  func flush() {
+    saveTask = nil
+    guard let fileURL else { return }
+    loadIfNeeded()
+    let current = now()
+    var kept: [String: [String: Record]] = [:]
+    for (serverKey, records) in servers ?? [:] {
+      var live = records.filter { isLive($0.value, at: current) }
+      trimToCapacity(&live)
+      if !live.isEmpty { kept[serverKey] = live }
+    }
+    servers = kept
+    for serverKey in kept.keys { rebuildReverseIndex(forServer: serverKey) }
+    for serverKey in Array(reverseIndex.keys) where kept[serverKey] == nil {
+      reverseIndex[serverKey] = nil
+    }
+    do {
+      try JSONEncoder().encode(kept).write(to: fileURL, options: .atomic)
+    } catch {
+      Logger.warning("[MediaMapping] 确认关系缓存没能写入：\(error.localizedDescription)")
+    }
+  }
+
+  private func loadIfNeeded() {
+    guard servers == nil else { return }
+    var loaded: [String: [String: Record]] = [:]
+    if let fileURL, let data = try? Data(contentsOf: fileURL),
+      let decoded = try? JSONDecoder().decode([String: [String: Record]].self, from: data)
+    {
+      loaded = decoded
+    }
+    let current = now()
+    for (serverKey, records) in loaded {
+      var live = records.filter { isLive($0.value, at: current) }
+      trimToCapacity(&live)
+      loaded[serverKey] = live.isEmpty ? nil : live
+    }
+    servers = loaded
+    reverseIndex.removeAll()
+    for serverKey in loaded.keys { rebuildReverseIndex(forServer: serverKey) }
+  }
+
+  private func scheduleSave() {
+    guard saveTask == nil, fileURL != nil else { return }
+    saveTask = Task {
+      try? await Task.sleep(for: .seconds(2))
+      await self.flush()
+    }
+  }
+
+  private func rebuildReverseIndex(forServer serverKey: String) {
+    var index: [String: Set<String>] = [:]
+    for (forwardKey, record) in servers?[serverKey] ?? [:] {
+      guard isLive(record),
+        let reverseKey = Self.reverseKey(
+          tmdbType: record.mapping.tmdb_type,
+          tmdbID: record.mapping.tmdb_id,
+          tmdbSeason: record.mapping.tmdb_season)
+      else { continue }
+      index[reverseKey, default: []].insert(forwardKey)
+    }
+    reverseIndex[serverKey] = index.isEmpty ? nil : index
+  }
+
+  private func trimToCapacity(_ records: inout [String: Record]) {
+    let overflow = records.count - capacityPerServer
+    guard overflow > 0 else { return }
+    let oldest = records.sorted { $0.value.savedAt < $1.value.savedAt }.prefix(overflow)
+    for (forwardKey, _) in oldest { records.removeValue(forKey: forwardKey) }
+  }
+
+  private func isLive(_ record: Record) -> Bool {
+    isLive(record, at: now())
+  }
+
+  private func isLive(_ record: Record, at date: Date) -> Bool {
+    date.timeIntervalSince(record.savedAt) < Self.lifetime
+  }
+}

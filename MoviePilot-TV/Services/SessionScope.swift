@@ -13,6 +13,19 @@ nonisolated struct TmdbArtwork: Equatable, Sendable {
   let backdropPath: String?
 }
 
+/// 会话内接口缓存的时长。读取不续期的缓存在这里集中写一份，避免 TTL 和按值定的 TTL 分叉。
+private enum SessionCacheLifetime {
+  static let seasonCatalog: TimeInterval = 12 * 3600
+  /// 后端查询失败和“本来就没有剧集组”都会回空列表：剧集组空表只短暂记住。
+  static let emptyEpisodeGroups: TimeInterval = 3600
+  static let settledSeasonEpisodes: TimeInterval = 7 * 24 * 3600
+  static let liveSeasonEpisodes: TimeInterval = 6 * 3600
+  static let mediaDetail: TimeInterval = 12 * 3600
+  static let mappingMiss: TimeInterval = 3600
+  static let mediaRecognitionHit: TimeInterval = 7 * 24 * 3600
+  static let mediaRecognitionMiss: TimeInterval = 3600
+}
+
 /// 一次会话（服务器 + 账号 + 权限指纹）内共享的协作对象。
 ///
 /// 由 `APIService` 按 `uiIdentity` 持有：同账号刷新沿用同一个作用域，换账号或登出时整体拆除并重建。
@@ -29,11 +42,26 @@ final class SessionScope {
   let episodeTrial: EpisodeTrialService
 
   // MARK: - 短暂内存缓存 (提升二级页面和分季组件流畅度)
-  let episodeGroupsCache = CoalescingCache<String, [EpisodeGroup]>(ttl: 120, capacity: 20)
-  let mediaSeasonsCache = CoalescingCache<String, [TmdbSeason]>(ttl: 120, capacity: 20)
-  let groupSeasonsCache = CoalescingCache<String, [TmdbSeason]>(ttl: 120, capacity: 20)
+  /// 剧集组目录：大多数剧本来就没有，空列表也要存，但只存 1 小时。
+  let episodeGroupsCache = CoalescingCache<String, [EpisodeGroup]>(
+    ttl: SessionCacheLifetime.seasonCatalog, capacity: 20, renewsTTLOnAccess: false,
+    ttlForValue: { $0.isEmpty ? SessionCacheLifetime.emptyEpisodeGroups : SessionCacheLifetime.seasonCatalog })
+  /// 标准分季目录：12 小时，读取不续期。空列表可能是后端查询失败，不存、也不覆盖已有的非空值。
+  let mediaSeasonsCache = CoalescingCache<String, [TmdbSeason]>(
+    ttl: SessionCacheLifetime.seasonCatalog, capacity: 20, renewsTTLOnAccess: false,
+    ttlForValue: { $0.isEmpty ? nil : SessionCacheLifetime.seasonCatalog })
+  let groupSeasonsCache = CoalescingCache<String, [TmdbSeason]>(
+    ttl: SessionCacheLifetime.seasonCatalog, capacity: 20, renewsTTLOnAccess: false,
+    ttlForValue: { $0.isEmpty ? nil : SessionCacheLifetime.seasonCatalog })
   /// 详情页集列表、播放队列与「继续播放」对集共用的季集列表。「继续播放」每次读一部剧的全部季，季多的剧也要放得下。
-  let tmdbEpisodesCache = CoalescingCache<String, [TmdbEpisode]>(ttl: 120, capacity: 64)
+  /// 空列表可能是后端查询失败，不存、也不覆盖已有的非空值；已完结的季存 7 天，在播的季存 6 小时，读取不续期。
+  let tmdbEpisodesCache = CoalescingCache<String, [TmdbEpisode]>(
+    ttl: SessionCacheLifetime.liveSeasonEpisodes, capacity: 256, renewsTTLOnAccess: false,
+    ttlForValue: { episodes in
+      guard !episodes.isEmpty else { return nil }
+      return TmdbSeasonSettlement.isSettled(episodes, now: Date())
+        ? SessionCacheLifetime.settledSeasonEpisodes : SessionCacheLifetime.liveSeasonEpisodes
+    })
   let subscriptionStatusCache = CoalescingCache<String, Bool>(ttl: 120, capacity: 100)
   let subscriptionSnapshotCache = CoalescingCache<String, [Subscribe]>(
     ttl: 30,
@@ -48,14 +76,32 @@ final class SessionScope {
   /// TMDB 的 key、接口地址和代理（单集对应补查用），同样只在内存里，读取不续期。
   let tmdbAccessCache = CoalescingCache<String, TmdbAccessSettings>(ttl: 300, capacity: 1, renewsTTLOnAccess: false)
   /// 媒体库条目按标题、年份识别出的 TMDB 编号（认不出的记为 nil），首页「最近添加」每次刷新不再重新识别。
+  /// 认出存 7 天，认不出存 1 小时；请求失败不写缓存。
   let libraryRecognitionCache = CoalescingCache<String, Int?>(
-    ttl: 12 * 3600, capacity: 4096, renewsTTLOnAccess: false)
+    ttl: SessionCacheLifetime.mediaRecognitionMiss, capacity: 4096, renewsTTLOnAccess: false,
+    ttlForValue: {
+      $0 == nil ? SessionCacheLifetime.mediaRecognitionMiss : SessionCacheLifetime.mediaRecognitionHit
+    })
+  /// 后端按片名识别出的豆瓣条目（认不出的记为 nil）。只按片名和季号查，同一查询不再重复请求后端。
+  let doubanRecognitionCache = CoalescingCache<String, String?>(
+    ttl: SessionCacheLifetime.mediaRecognitionMiss, capacity: 1024, renewsTTLOnAccess: false,
+    ttlForValue: {
+      $0 == nil ? SessionCacheLifetime.mediaRecognitionMiss : SessionCacheLifetime.mediaRecognitionHit
+    })
   /// TMDB 条目的海报和背景图路径（没有的记为 nil），「最近添加」海报和「继续观看」剧照读不出来时替用。
   let tmdbArtworkCache = CoalescingCache<String, TmdbArtwork>(
     ttl: 12 * 3600, capacity: 4096, renewsTTLOnAccess: false)
-  /// 非 TMDB 来源到 TMDB 的共享映射；命中与未命中都短暂记住，避免每次打开详情都走后端查询。
+  /// 非 TMDB 来源到 TMDB 的共享映射未命中缓存：只记「查过、没查到」，避免每次打开详情都走后端查询。
+  /// 确认到的关系存在 `APIService` 持有的 `MediaMappingStore` 里（30 天、按服务器隔离、写盘），不放这里。
   let mediaMappingCache = CoalescingCache<String, MediaMappingCacheEntry>(
-    ttl: 600, capacity: 1024, renewsTTLOnAccess: false)
+    ttl: SessionCacheLifetime.mappingMiss, capacity: 1024, renewsTTLOnAccess: false,
+    ttlForValue: { $0 == .miss ? SessionCacheLifetime.mappingMiss : nil })
+  /// 完整媒体详情：12 小时，读取不续期。详情请求需要登录态，只在会话内存里，换账号随作用域拆除。
+  /// 最后一个等待者离开时取消在途请求：预载被 Top Shelf 的本地完整详情接管后，不再为空请求占着连接。
+  let mediaDetailCache = CoalescingCache<String, MediaInfo>(
+    ttl: SessionCacheLifetime.mediaDetail, capacity: 256, renewsTTLOnAccess: false,
+    cancelsAbandonedLoads: true,
+    ttlForValue: { $0.hasDisplayableDetail ? SessionCacheLifetime.mediaDetail : nil })
 
   init(apiService: APIService, uiIdentity: String) {
     self.uiIdentity = uiIdentity
@@ -105,8 +151,10 @@ final class SessionScope {
     mediaServerConfigCache.invalidateAll()
     tmdbAccessCache.invalidateAll()
     libraryRecognitionCache.invalidateAll()
+    doubanRecognitionCache.invalidateAll()
     tmdbArtworkCache.invalidateAll()
     mediaMappingCache.invalidateAll()
+    mediaDetailCache.invalidateAll()
   }
 
   /// 会话结束时同步拆除：取消在途任务、清空缓存与订阅，旧作用域不再响应任何事件。

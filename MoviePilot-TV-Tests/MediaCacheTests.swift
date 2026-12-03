@@ -1,0 +1,271 @@
+import XCTest
+
+@testable import MoviePilot_TV
+
+/// 详情、季列表、集列表和识别的会话缓存：空列表不覆盖、详情不重复请求、换账号清空。
+@MainActor
+final class MediaCacheTests: XCTestCase {
+  private var service: APIService!
+
+  override func setUp() {
+    super.setUp()
+    XCTAssertTrue(APIService.installURLProtocolForTesting(MediaCacheURLProtocol.self))
+    MediaCacheURLProtocol.stub = MediaCacheURLProtocolStub()
+    service = APIService.isolatedTestingInstance()
+    let user = Token(
+      access_token: "cache-token", token_type: "bearer", super_user: FlexibleBool(false),
+      permissions: ["discovery": true, "search": true], user_id: 601,
+      user_name: "cache-user", avatar: nil)
+    service.replaceSessionForTesting(
+      baseURL: "http://media-cache-tests.local", token: user.access_token, currentUser: user)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+  }
+
+  override func tearDown() {
+    service = nil
+    APIService.removeURLProtocolForTesting(MediaCacheURLProtocol.self)
+    super.tearDown()
+  }
+
+  private var stub: MediaCacheURLProtocolStub { MediaCacheURLProtocol.stub }
+
+  private func stubResponse(_ path: String, _ json: String, statusCode: Int = 200) {
+    stub.set(path, Data(json.utf8), statusCode: statusCode)
+  }
+
+  func testEmptyEpisodeListRefreshDoesNotReplaceCachedList() async throws {
+    stubResponse(
+      "/api/v1/tmdb/110/1",
+      #"{"success":true,"data":[{"id":11,"episode_number":1,"name":"第一集","air_date":"2020-01-01"}]}"#
+    )
+    let first = try await service.fetchTmdbEpisodes(tmdbID: 110, season: 1, episodeGroup: nil)
+    XCTAssertEqual(first.map(\.name), ["第一集"])
+
+    stubResponse("/api/v1/tmdb/110/1", #"{"success":true,"data":[]}"#)
+    let forced = try await service.fetchTmdbEpisodes(
+      tmdbID: 110, season: 1, episodeGroup: nil, forceRefresh: true)
+    XCTAssertTrue(forced.isEmpty, "强刷拿到的空列表照常返回给发起方")
+
+    let cached = try await service.fetchTmdbEpisodes(tmdbID: 110, season: 1, episodeGroup: nil)
+    XCTAssertEqual(cached.map(\.name), ["第一集"], "空列表不覆盖已有的非空列表")
+    XCTAssertEqual(stub.requestCount("/api/v1/tmdb/110/1"), 2)
+  }
+
+  func testEmptySeasonCatalogRefreshDoesNotReplaceCachedSeasons() async throws {
+    let media = MediaInfo(tmdb_id: 110, source: "themoviedb", title: "测试剧", type: "电视剧")
+    stubResponse("/api/v1/media/seasons", #"{"success":true,"data":[{"season_number":1}]}"#)
+    let first = try await service.getMediaSeasons(media: media)
+    XCTAssertEqual(first.compactMap(\.season_number), [1])
+
+    stubResponse("/api/v1/media/seasons", #"{"success":true,"data":[]}"#)
+    let forced = try await service.getMediaSeasons(media: media, forceRefresh: true)
+    XCTAssertTrue(forced.isEmpty)
+
+    let cached = try await service.getMediaSeasons(media: media)
+    XCTAssertEqual(cached.compactMap(\.season_number), [1])
+    XCTAssertEqual(stub.requestCount("/api/v1/media/seasons"), 2)
+  }
+
+  func testEmptyGroupSeasonsRefreshDoesNotReplaceCachedSeasons() async throws {
+    stubResponse("/api/v1/media/group/seasons/group-1", #"{"success":true,"data":[{"season_number":2}]}"#)
+    let first = try await service.getGroupSeasons(groupId: "group-1")
+    XCTAssertEqual(first.compactMap(\.season_number), [2])
+
+    stubResponse("/api/v1/media/group/seasons/group-1", #"{"success":true,"data":[]}"#)
+    let forced = try await service.getGroupSeasons(groupId: "group-1", forceRefresh: true)
+    XCTAssertTrue(forced.isEmpty)
+
+    let cached = try await service.getGroupSeasons(groupId: "group-1")
+    XCTAssertEqual(cached.compactMap(\.season_number), [2])
+    XCTAssertEqual(stub.requestCount("/api/v1/media/group/seasons/group-1"), 2)
+  }
+
+  /// 多数剧本来就没有剧集组：空列表要记住，短时间内不重复请求。
+  func testEmptyEpisodeGroupsAreCached() async throws {
+    stubResponse("/api/v1/media/groups/110", #"{"success":true,"data":[]}"#)
+    let first = try await service.fetchEpisodeGroups(tmdbId: 110)
+    let second = try await service.fetchEpisodeGroups(tmdbId: 110)
+    XCTAssertTrue(first.isEmpty)
+    XCTAssertTrue(second.isEmpty)
+    XCTAssertEqual(stub.requestCount("/api/v1/media/groups/110"), 1)
+  }
+
+  func testDetailIsSharedAndUnusableDetailIsNotCached() async throws {
+    let media = MediaInfo(
+      tmdb_id: 210, source: "themoviedb", media_id: "210", title: "测试电影", type: "电影")
+    stubResponse("/api/v1/media/210", #"{"success":true,"data":{"title":"测试电影","tmdb_id":210,"type":"电影"}}"#)
+    _ = try await service.fetchMediaDetail(media: media)
+    _ = try await service.fetchMediaDetail(media: media)
+    XCTAssertEqual(stub.requestCount("/api/v1/media/210"), 1)
+
+    _ = try await service.fetchMediaDetail(media: media, forceRefresh: true)
+    XCTAssertEqual(stub.requestCount("/api/v1/media/210"), 2)
+
+    let emptyMedia = MediaInfo(
+      tmdb_id: 211, source: "themoviedb", media_id: "211", title: "空详情", type: "电影")
+    stubResponse("/api/v1/media/211", #"{"success":true,"data":{}}"#)
+    let firstEmpty = try await service.fetchMediaDetail(media: emptyMedia)
+    XCTAssertFalse(firstEmpty.hasDisplayableDetail)
+    _ = try await service.fetchMediaDetail(media: emptyMedia)
+    XCTAssertEqual(stub.requestCount("/api/v1/media/211"), 2, "不能显示的详情不缓存")
+  }
+
+  func testDetailCacheIsClearedWhenTheAccountChanges() async throws {
+    let media = MediaInfo(
+      tmdb_id: 212, source: "themoviedb", media_id: "212", title: "测试电影", type: "电影")
+    stubResponse("/api/v1/media/212", #"{"success":true,"data":{"title":"测试电影","tmdb_id":212,"type":"电影"}}"#)
+    _ = try await service.fetchMediaDetail(media: media)
+    XCTAssertEqual(stub.requestCount("/api/v1/media/212"), 1)
+
+    let other = Token(
+      access_token: "other-token", token_type: "bearer", super_user: FlexibleBool(false),
+      permissions: ["discovery": true, "search": true], user_id: 602,
+      user_name: "other-user", avatar: nil)
+    service.replaceSessionForTesting(
+      baseURL: "http://media-cache-tests.local", token: other.access_token, currentUser: other)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    _ = try await service.fetchMediaDetail(media: media)
+    XCTAssertEqual(stub.requestCount("/api/v1/media/212"), 2, "换账号后不复用旧会话的详情")
+  }
+
+  func testNameRecognitionIsCachedWithNormalizedType() async throws {
+    stubResponse(
+      "/api/v1/media/search",
+      #"{"success":true,"data":[{"tmdb_id":300,"title":"测试剧","original_title":"测试剧","type":"电视剧","year":"2020","media_source":"themoviedb","media_id":"300"}]}"#
+    )
+    let first = try await service.cachedRecognizedTmdbId(title: "测试剧", year: "2020", type: "电视剧")
+    let second = try await service.cachedRecognizedTmdbId(title: "测试剧", year: "2020", type: "tv")
+    XCTAssertEqual(first, 300)
+    XCTAssertEqual(second, 300)
+    XCTAssertEqual(stub.requestCount("/api/v1/media/search"), 1, "归一化后的类型共用同一结论")
+  }
+
+  func testNameRecognitionFailureIsNotCached() async throws {
+    stubResponse("/api/v1/media/search", #"{"success":false,"message":"search failed"}"#, statusCode: 500)
+    stubResponse("/api/v1/media/recognize", #"{"success":false,"message":"recognize failed"}"#, statusCode: 500)
+    for _ in 0..<2 {
+      _ = try? await service.cachedRecognizedTmdbId(title: "失败电影", year: "2021", type: "电影")
+    }
+    XCTAssertEqual(stub.requestCount("/api/v1/media/search"), 2, "请求失败不写缓存，下次重新识别")
+  }
+
+  func testDoubanRecognitionIsCachedByNormalizedQuery() async throws {
+    stubResponse(
+      "/api/v1/media/search",
+      #"{"success":true,"data":[{"douban_id":"1292052","title":"测试电影","type":"电影","year":"2020","media_source":"douban","media_id":"1292052"}]}"#
+    )
+    let first = try await service.recognizeDoubanID(
+      title: "测试电影", aliases: ["别名B", "别名A"], year: "2020", type: "电影")
+    let second = try await service.recognizeDoubanID(
+      title: " 测试电影 ", aliases: ["别名A", "别名B"], year: "2020", type: "movie")
+    XCTAssertEqual(first, "1292052")
+    XCTAssertEqual(second, first)
+    XCTAssertEqual(stub.requestCount("/api/v1/media/search"), 1)
+  }
+
+  func testDoubanRecognitionMissIsCachedButFailureIsNot() async throws {
+    stubResponse("/api/v1/media/search", #"{"success":true,"data":[]}"#)
+    let missFirst = try await service.recognizeDoubanID(title: "没有的电影", year: "2020", type: "电影")
+    let missSecond = try await service.recognizeDoubanID(title: "没有的电影", year: "2020", type: "电影")
+    XCTAssertNil(missFirst)
+    XCTAssertNil(missSecond)
+    XCTAssertEqual(stub.requestCount("/api/v1/media/search"), 1, "没查到也短暂记住")
+
+    stubResponse("/api/v1/media/search", #"{"success":false,"message":"search failed"}"#, statusCode: 500)
+    for _ in 0..<2 {
+      _ = try? await service.recognizeDoubanID(title: "失败的电影", year: "2021", type: "电影")
+    }
+    XCTAssertEqual(stub.requestCount("/api/v1/media/search"), 3, "请求失败不写缓存")
+  }
+}
+
+private final class MediaCacheURLProtocolStub: @unchecked Sendable {
+  private let lock = NSLock()
+  private var responses: [String: (statusCode: Int, data: Data)] = [:]
+  private var requests: [String] = []
+
+  func reset() {
+    lock.lock()
+    defer { lock.unlock() }
+    responses.removeAll()
+    requests.removeAll()
+  }
+
+  func set(_ path: String, _ data: Data, statusCode: Int) {
+    lock.lock()
+    defer { lock.unlock() }
+    responses[path] = (statusCode, data)
+  }
+
+  func response(for request: URLRequest) -> (statusCode: Int, data: Data) {
+    lock.lock()
+    defer { lock.unlock() }
+    let path = request.url?.path ?? ""
+    requests.append(path)
+    return responses[path] ?? (200, Data(#"{"success":true,"data":null}"#.utf8))
+  }
+
+  func requestCount(_ path: String) -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return requests.count(where: { $0 == path })
+  }
+}
+
+private final class MediaCacheURLProtocol: URLProtocol {
+  nonisolated(unsafe) static var stub = MediaCacheURLProtocolStub()
+  private var loadingTask: Task<Void, Never>?
+
+  override class func canInit(with request: URLRequest) -> Bool {
+    request.url?.host == "media-cache-tests.local"
+  }
+
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+    request
+  }
+
+  override func startLoading() {
+    let context = MediaCacheURLProtocolContext(
+      request: request,
+      clientBox: MediaCacheURLProtocolClientBox(protocolInstance: self, client: client))
+    loadingTask = Task {
+      let (statusCode, data) = Self.stub.response(for: context.request)
+      guard !Task.isCancelled, let url = context.request.url else { return }
+      let response = HTTPURLResponse(
+        url: url, statusCode: statusCode, httpVersion: nil,
+        headerFields: ["Content-Type": "application/json"])!
+      context.clientBox.succeed(response: response, data: data)
+    }
+  }
+
+  override func stopLoading() {
+    loadingTask?.cancel()
+    loadingTask = nil
+  }
+}
+
+private final class MediaCacheURLProtocolContext: @unchecked Sendable {
+  let request: URLRequest
+  let clientBox: MediaCacheURLProtocolClientBox
+
+  init(request: URLRequest, clientBox: MediaCacheURLProtocolClientBox) {
+    self.request = request
+    self.clientBox = clientBox
+  }
+}
+
+private final class MediaCacheURLProtocolClientBox: @unchecked Sendable {
+  private let protocolInstance: URLProtocol
+  private let client: URLProtocolClient?
+
+  init(protocolInstance: URLProtocol, client: URLProtocolClient?) {
+    self.protocolInstance = protocolInstance
+    self.client = client
+  }
+
+  func succeed(response: HTTPURLResponse, data: Data) {
+    client?.urlProtocol(protocolInstance, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(protocolInstance, didLoad: data)
+    client?.urlProtocolDidFinishLoading(protocolInstance)
+  }
+}

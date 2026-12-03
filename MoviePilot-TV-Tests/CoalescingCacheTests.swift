@@ -820,4 +820,97 @@ final class CoalescingCacheTests: XCTestCase {
     XCTAssertEqual(b, "b2")
     XCTAssertEqual(probe.loadCount, 4)
   }
+
+  /// 查到和没查到用各自的有效期，读取不续期。
+  func testTTLForValueUsesTheLifetimeOfEachValue() async throws {
+    let clock = TestClock()
+    let cache = CoalescingCache<String, String>(
+      ttl: 60, capacity: 10, renewsTTLOnAccess: false,
+      ttlForValue: { $0 == "miss" ? 10 : 100 }, now: { clock.date })
+    let probe = LoadProbe()
+
+    _ = try await cache.value(
+      for: "miss", validate: {}, load: countingLoad("miss", probe: probe))
+    clock.date += 11
+    _ = try await cache.value(
+      for: "miss", validate: {}, load: countingLoad("miss", probe: probe))
+    XCTAssertEqual(probe.loadCount, 2, "没查到的值按 10 秒过期")
+
+    _ = try await cache.value(
+      for: "hit", validate: {}, load: countingLoad("hit", probe: probe))
+    clock.date += 90
+    _ = try await cache.value(
+      for: "hit", validate: {}, load: countingLoad("hit", probe: probe))
+    XCTAssertEqual(probe.loadCount, 3, "查到的值 90 秒后仍在有效期")
+    clock.date += 11
+    _ = try await cache.value(
+      for: "hit", validate: {}, load: countingLoad("hit", probe: probe))
+    XCTAssertEqual(probe.loadCount, 4, "查到的值按 100 秒过期")
+  }
+
+  /// 值为 nil 有效期时不存，也不覆盖这个键已有的值；本次结果照常返回给调用方。
+  func testValueWithoutLifetimeIsNotStoredAndDoesNotOverwrite() async throws {
+    let clock = TestClock()
+    let cache = CoalescingCache<String, String>(
+      ttl: 60, capacity: 10, renewsTTLOnAccess: false,
+      ttlForValue: { $0 == "skip" ? nil : 60 }, now: { clock.date })
+    let probe = LoadProbe()
+
+    _ = try await cache.value(
+      for: "key", validate: {}, load: countingLoad("kept", probe: probe))
+    let skipped = try await cache.value(for: "key", forceRefresh: true, validate: {}) {
+      probe.loadCount += 1
+      return "skip"
+    }
+    XCTAssertEqual(skipped, "skip")
+
+    let cached = try await cache.value(
+      for: "key", validate: {}, load: countingLoad("unexpected", probe: probe))
+    XCTAssertEqual(cached, "kept", "空结果不覆盖已有的非空值")
+    XCTAssertEqual(probe.loadCount, 2)
+  }
+
+  /// 只删一个键，不影响其他键，也不推进代际。
+  func testInvalidateKeyOnlyDropsThatKeysValue() async throws {
+    let cache = CoalescingCache<String, String>(ttl: 60, capacity: 10)
+    let probe = LoadProbe()
+
+    _ = try await cache.value(for: "a", validate: {}, load: countingLoad("a1", probe: probe))
+    _ = try await cache.value(for: "b", validate: {}, load: countingLoad("b1", probe: probe))
+    cache.invalidate(key: "a")
+
+    let a = try await cache.value(for: "a", validate: {}, load: countingLoad("a2", probe: probe))
+    let b = try await cache.value(for: "b", validate: {}, load: countingLoad("b2", probe: probe))
+    XCTAssertEqual(a, "a2")
+    XCTAssertEqual(b, "b1")
+    XCTAssertEqual(probe.loadCount, 3)
+  }
+
+  /// 开着续期时按每个值自己的有效期续期，不回落基础 ttl。
+  func testRenewalUsesTheLifetimeOfEachValue() async throws {
+    let clock = TestClock()
+    let cache = CoalescingCache<String, String>(
+      ttl: 60, capacity: 10, renewsTTLOnAccess: true,
+      ttlForValue: { $0 == "short" ? 5 : 100 }, now: { clock.date })
+    let probe = LoadProbe()
+
+    _ = try await cache.value(
+      for: "short", validate: {}, load: countingLoad("short", probe: probe))
+    clock.date += 4
+    // 读取续期：按 5 秒续到第 9 秒，而不是基础 ttl 的 60 秒。
+    _ = try await cache.value(
+      for: "short", validate: {}, load: countingLoad("unexpected", probe: probe))
+    clock.date += 6
+    _ = try await cache.value(
+      for: "short", validate: {}, load: countingLoad("short-again", probe: probe))
+    XCTAssertEqual(probe.loadCount, 2, "续期后按值自己的 5 秒算，已经过期")
+
+    _ = try await cache.value(
+      for: "long", validate: {}, load: countingLoad("long", probe: probe))
+    clock.date += 90
+    let longValue = try await cache.value(
+      for: "long", validate: {}, load: countingLoad("unexpected", probe: probe))
+    XCTAssertEqual(longValue, "long")
+    XCTAssertEqual(probe.loadCount, 3, "100 秒的值 90 秒后仍在有效期")
+  }
 }
