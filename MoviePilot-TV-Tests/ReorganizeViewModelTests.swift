@@ -897,6 +897,46 @@ final class ReorganizeViewModelTests: XCTestCase {
     XCTAssertEqual(capture.targetStorages.last, "storage-main")
   }
 
+  func testSwitchingStorageToAutomaticClearsAmbiguousPath() {
+    let service = manageService(version: "v3.3.0")
+    let viewModel = reorganizeViewModel(service: service)
+    viewModel.storages = [
+      StorageConf(id: "storage-a", name: "115 主账号", type: "u115"),
+      StorageConf(id: "storage-b", name: "115 副账号", type: "u115"),
+    ]
+    viewModel.directories = [
+      directory(path: "/media/movie", storage: "storage-a", transferType: "move"),
+      directory(path: "/media/movie", storage: "storage-b", transferType: "copy"),
+    ]
+
+    viewModel.selectTargetStorage("storage-a")
+    viewModel.selectTargetPath("/media/movie")
+    XCTAssertEqual(viewModel.form.target_storage, "storage-a")
+
+    viewModel.selectTargetStorage(nil)
+
+    // 切回「自动」后同一路径挂在两个账号下：不能保留歧义路径让后端决定落点。
+    XCTAssertEqual(viewModel.form.target_path, "")
+    XCTAssertNil(viewModel.form.target_storage)
+    XCTAssertNil(viewModel.form.transfer_type)
+    XCTAssertNil(viewModel.transferTypeGateMessage)
+  }
+
+  func testSwitchingStorageToAutomaticKeepsUniquePath() {
+    let service = manageService(version: "v3.3.0")
+    let viewModel = reorganizeViewModel(service: service)
+    viewModel.storages = [StorageConf(id: "storage-a", name: "115 主账号", type: "u115")]
+    viewModel.directories = [directory(path: "/media/movie", storage: "storage-a")]
+
+    viewModel.selectTargetStorage("storage-a")
+    viewModel.selectTargetPath("/media/movie")
+    viewModel.selectTargetStorage(nil)
+
+    // 唯一匹配时保留路径，并把目录的实例引用重新写回表单。
+    XCTAssertEqual(viewModel.form.target_path, "/media/movie")
+    XCTAssertEqual(viewModel.form.target_storage, "storage-a")
+  }
+
   func testLegacyBackendKeepsLinkTypesAcrossStorages() {
     let service = manageService(version: "v3.2.14")
     let viewModel = reorganizeViewModel(service: service)

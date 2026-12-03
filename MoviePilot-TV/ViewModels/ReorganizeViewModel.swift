@@ -677,11 +677,13 @@ class ReorganizeViewModel: ObservableObject {
     form.target_storage = target
     let path = normalizedPath(form.target_path)
     guard !path.isEmpty else { return }
+    // 只有明确匹配到唯一目录才保留路径：切回「自动」后若同一路径挂在多个存储实例下，
+    // 保留它会让请求带着歧义路径交给后端决定落点，直接走清理逻辑更安全。
     let stillValid: Bool
-    if case .none = directoryMatch(forPath: path, targetStorage: target) {
-      stillValid = false
-    } else {
+    if case .matched = directoryMatch(forPath: path, targetStorage: target) {
       stillValid = true
+    } else {
+      stillValid = false
     }
     if stillValid {
       updateForm(for: path)
