@@ -286,14 +286,13 @@ class ReorganizeViewModel: ObservableObject {
         since: ReorganizeTransferCapability.crossStorageMinimumBackendVersion,
         backendVersion: apiService.settings?.BACKEND_VERSION)
     else { return false }
-    // 与 updateForm 用同一套匹配：规范化路径 + 存储身份；同路径多条且没选存储时不猜。
+    // 与 updateForm 共用同一套匹配语义；歧义或没有目录时不猜来源。
     let path = normalizedPath(targetPath)
-    let candidates = directories.filter { normalizedPath($0.library_path) == path }
     let directory: TransferDirectoryConf?
-    if let selected = resolvedStorageReference(targetStorage) {
-      directory = candidates.first { directoryStorageIdentity($0.library_storage) == selected }
+    if case .matched(let matched) = directoryMatch(forPath: path, targetStorage: targetStorage) {
+      directory = matched
     } else {
-      directory = candidates.count == 1 ? candidates[0] : nil
+      directory = nil
     }
     guard
       let target =
@@ -678,13 +677,11 @@ class ReorganizeViewModel: ObservableObject {
     form.target_storage = target
     let path = normalizedPath(form.target_path)
     guard !path.isEmpty else { return }
-    let selected = resolvedStorageReference(target)
-    let candidates = directories.filter { normalizedPath($0.library_path) == path }
     let stillValid: Bool
-    if let selected {
-      stillValid = candidates.contains { directoryStorageIdentity($0.library_storage) == selected }
+    if case .none = directoryMatch(forPath: path, targetStorage: target) {
+      stillValid = false
     } else {
-      stillValid = candidates.count == 1
+      stillValid = true
     }
     if stillValid {
       updateForm(for: path)
@@ -832,22 +829,14 @@ class ReorganizeViewModel: ObservableObject {
       return
     }
 
-    let candidates = directories.filter { normalizedPath($0.library_path) == path }
-    let selected = resolvedStorageReference(form.target_storage)
-    let matched: TransferDirectoryConf?
-    if let selected {
-      matched = candidates.first { directoryStorageIdentity($0.library_storage) == selected }
-    } else {
-      // 同一路径有多条目录又没选存储时不猜用哪条。
-      matched = candidates.count == 1 ? candidates[0] : nil
+    let match = directoryMatch(forPath: path, targetStorage: form.target_storage)
+    if case .ambiguous = match {
+      // 同一路径挂在多个存储实例下：保留当前存储与整理方式，让用户先选存储，不静默套用其中一条。
+      directoryInferredTargetStorage = nil
+      return
     }
 
-    guard let directory = matched else {
-      if candidates.count > 1 {
-        // 路径有多个存储配置：保留当前存储与整理方式，让用户先选存储，不静默套用其中一条。
-        directoryInferredTargetStorage = nil
-        return
-      }
+    guard case .matched(let directory) = match else {
       if form.target_storage == directoryInferredTargetStorage {
         form.target_storage = explicitTargetStorage
       }
@@ -893,15 +882,37 @@ class ReorganizeViewModel: ObservableObject {
     apiService.settings?.BACKEND_VERSION
   }
 
-  /// 当前表单对应的目录配置。同一路径有多条且没选存储时不猜，返回 nil。
-  private var matchedDirectory: TransferDirectoryConf? {
-    let path = normalizedPath(form.target_path)
-    guard !path.isEmpty else { return nil }
+  /// 目的目录匹配结果。同一路径可能对应多条目录配置，按「不同存储实例数」判断歧义，
+  /// 与 Web 的 `ambiguousTargetStorage` 一致：多条配置指向同一实例时不算歧义。
+  private enum DirectoryMatch {
+    case matched(TransferDirectoryConf)
+    case ambiguous
+    case none
+  }
+
+  private func directoryMatch(forPath path: String, targetStorage: String?) -> DirectoryMatch {
+    guard !path.isEmpty else { return .none }
     let candidates = directories.filter { normalizedPath($0.library_path) == path }
-    if let selected = resolvedStorageReference(form.target_storage) {
-      return candidates.first { directoryStorageIdentity($0.library_storage) == selected }
+    guard !candidates.isEmpty else { return .none }
+    if let selected = resolvedStorageReference(targetStorage) {
+      guard
+        let matched = candidates.first(where: {
+          directoryStorageIdentity($0.library_storage) == selected
+        })
+      else { return .none }
+      return .matched(matched)
     }
-    return candidates.count == 1 ? candidates[0] : nil
+    let identities = Set(candidates.map { directoryStorageIdentity($0.library_storage) })
+    guard identities.count == 1 else { return .ambiguous }
+    return .matched(candidates[0])
+  }
+
+  private var matchedDirectory: TransferDirectoryConf? {
+    guard
+      case .matched(let directory) = directoryMatch(
+        forPath: normalizedPath(form.target_path), targetStorage: form.target_storage)
+    else { return nil }
+    return directory
   }
 
   /// 目录配置里非空、且当前版本或当前存储组合不能提交的整理方式。

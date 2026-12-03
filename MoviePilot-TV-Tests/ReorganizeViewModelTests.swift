@@ -866,6 +866,37 @@ final class ReorganizeViewModelTests: XCTestCase {
     XCTAssertEqual(capture.calls.last, "copy", "请求里必须保留用户选的整理方式")
   }
 
+  func testDuplicateDirectoryConfigsForSameStorageAreNotAmbiguous() async {
+    let capture = PreviewTransferCapture()
+    let service = manageService(version: "v3.3.0")
+    let viewModel = reorganizeViewModel(service: service, capture: capture)
+    viewModel.storages = [StorageConf(id: "storage-main", name: "115 主账号", type: "u115")]
+    // 两个下载目录共用同一个媒体库目录、同一个存储实例。
+    viewModel.directories = [
+      TransferDirectoryConf(
+        name: "电影", storage: "download", download_path: "/downloads/pt",
+        library_path: "/media/movie", library_storage: "storage-main", transfer_type: "move",
+        scraping: FlexibleBool(true), library_category_folder: FlexibleBool(false),
+        library_type_folder: FlexibleBool(false)),
+      TransferDirectoryConf(
+        name: "电影", storage: "download", download_path: "/downloads/bt",
+        library_path: "/media/movie", library_storage: "storage-main", transfer_type: "move",
+        scraping: FlexibleBool(true), library_category_folder: FlexibleBool(false),
+        library_type_folder: FlexibleBool(false)),
+    ]
+
+    // 目标存储仍为「自动」时选择这个共享目录。
+    viewModel.selectTargetPath("/media/movie")
+
+    // 多条配置指向同一实例不算歧义：存储、整理方式、刮削都要正常带入。
+    XCTAssertEqual(viewModel.form.target_storage, "storage-main")
+    XCTAssertEqual(viewModel.form.transfer_type, "move")
+    XCTAssertEqual(viewModel.form.scrape, true)
+
+    _ = await viewModel.preview()
+    XCTAssertEqual(capture.targetStorages.last, "storage-main")
+  }
+
   func testLegacyBackendKeepsLinkTypesAcrossStorages() {
     let service = manageService(version: "v3.2.14")
     let viewModel = reorganizeViewModel(service: service)
