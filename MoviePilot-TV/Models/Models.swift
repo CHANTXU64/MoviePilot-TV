@@ -1118,6 +1118,8 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
   @Published var name: String?
   /// 大小
   @Published var size: Int64?
+  /// 当前选中文件的总大小。追加文件时会变，旧后端或下载器未提供时为空。
+  @Published var selectedSize: Double?
   /// 关联的媒体信息
   @Published var media: DownloadingMediaInfo?
   // 季集格式 (如 S01E01)
@@ -1138,6 +1140,7 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
   enum CodingKeys: String, CodingKey {
     case hash, title, name, state, progress, dlspeed, upspeed, size, left_time, media,
       season_episode, userid, username
+    case selectedSize = "selected_size"
   }
 
   required init(from decoder: Decoder) throws {
@@ -1157,6 +1160,7 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
     title = decodedTitle
     name = decodedName
     size = decodedSize
+    selectedSize = try? container.decodeIfPresent(Double.self, forKey: .selectedSize)
     media = decodedMedia
     season_episode = decodedSeasonEpisode
     userid = decodedUserId
@@ -1196,6 +1200,7 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
     try container.encode(dlspeed, forKey: .dlspeed)
     try container.encode(upspeed, forKey: .upspeed)
     try container.encode(size, forKey: .size)
+    try container.encodeIfPresent(selectedSize, forKey: .selectedSize)
     try container.encode(left_time, forKey: .left_time)
     try container.encode(media, forKey: .media)
     try container.encode(season_episode, forKey: .season_episode)
@@ -1208,6 +1213,7 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
     if title != other.title { title = other.title }
     if name != other.name { name = other.name }
     if size != other.size { size = other.size }
+    if selectedSize != other.selectedSize { selectedSize = other.selectedSize }
     if media != other.media { media = other.media }
     if season_episode != other.season_episode { season_episode = other.season_episode }
     if state != other.state { state = other.state }

@@ -369,6 +369,8 @@ private struct MediaSectionView: View {
     ContinueWatchingCard(
       title: item.title,
       stillURL: item.imageURLs().image,
+      // 媒体服务器上没有剧照或读不到时，改用详情页顶部那张 TMDB 背景图。
+      fallbackURL: viewModel.continueWatchingPosterFallbackURL(for: item, server: server),
       icon: action.badgeIcon,
       episodeText: ContinueWatchingDisplay.episodeText(type: item.type, subtitle: item.subtitle),
       progress: ContinueWatchingDisplay.progress(percent: item.percent),
@@ -382,6 +384,9 @@ private struct MediaSectionView: View {
         case .detail:
           openDetail(item, server: server)
         }
+      },
+      onImageUnavailable: {
+        viewModel.loadContinueWatchingPosterFallback(for: item, server: server)
       }
     )
     .accessibilityHint(action.accessibilityHint)
@@ -420,15 +425,19 @@ private struct MediaSectionView: View {
   /// 期间页面变了（已经进了别的页）就不再推入、不再起播。
   private func openDetail(_ item: MediaServerPlayItem, server: String) {
     let navigationSource = navigationCoordinator.sourceToken()
+    let actionSource = MediaActionSource(
+      coordinator: navigationCoordinator, token: navigationSource)
     // 详情冷加载拿它当全屏背景兜底，不能降成卡片尺寸。
     let loadingPosterURL = item.imageURLs().image
     Task {
       let destination: HomeViewModel.CardDestination?
       if content == .continueWatching {
         destination = await viewModel.continueWatchingDetailTarget(
-          for: item, server: server, using: mediaActionHandler).map { .detail($0) }
+          for: item, server: server, using: mediaActionHandler, source: actionSource
+        ).map { .detail($0) }
       } else {
-        destination = await viewModel.cardDestination(for: item, server: server, using: mediaActionHandler)
+        destination = await viewModel.cardDestination(
+          for: item, server: server, using: mediaActionHandler, source: actionSource)
       }
       switch destination {
       case .detail(let target):
@@ -480,8 +489,12 @@ private struct MediaServerSearchMenuItems: View {
     if canSearchResources {
       Button {
         let navigationSource = navigationCoordinator.sourceToken()
+        let actionSource = MediaActionSource(
+          coordinator: navigationCoordinator, token: navigationSource)
         Task {
           guard APIService.shared.canAccess(.search) else { return }
+          let attempt = mediaActionHandler.beginRecognition(source: actionSource)
+          defer { mediaActionHandler.endRecognition(attempt) }
           let sessionSnapshot = APIService.shared.sessionSnapshot()
           var info = self.info
           if let resolved = await resolveIdentity?() { info = resolved }
@@ -490,7 +503,8 @@ private struct MediaServerSearchMenuItems: View {
           // 识别不出来会退回按标题搜索，动作照样完成，所以这里不弹「未识别到此媒体的TMDB信息」：
           // 否则弹窗与跳转同时发生。
           if let target = await mediaActionHandler.getTMDBJumpTarget(
-            for: info, notifyWhenUnrecognized: false, useSharedMapping: false)
+            for: info, notifyWhenUnrecognized: false, useSharedMapping: false,
+            attempt: attempt)
           {
             if let request = await mediaActionHandler.searchResourcesTargetUsingDefaultSites(
               for: target)
@@ -513,13 +527,17 @@ private struct MediaServerSearchMenuItems: View {
       if SubtitleSearchRequest.supportsSubtitleSearch(type: info.type) {
         Button {
           let navigationSource = navigationCoordinator.sourceToken()
+          let actionSource = MediaActionSource(
+            coordinator: navigationCoordinator, token: navigationSource)
           Task {
+            let attempt = mediaActionHandler.beginRecognition(source: actionSource)
+            defer { mediaActionHandler.endRecognition(attempt) }
             let sessionSnapshot = APIService.shared.sessionSnapshot()
             var info = self.info
             if let resolved = await resolveIdentity?() { info = resolved }
             guard APIService.shared.isSessionUnchanged(from: sessionSnapshot) else { return }
             if let request = await mediaActionHandler.subtitleSearchRequestUsingDefaultSites(
-              for: info, recognizeIfNeeded: true
+              for: info, recognizeIfNeeded: true, attempt: attempt
             ) {
               navigationCoordinator.push(request, ifCurrent: navigationSource)
             }

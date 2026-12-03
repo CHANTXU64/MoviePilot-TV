@@ -362,29 +362,123 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertEqual(lookups.recognitionCalls.map(\.season), [1])
   }
 
-  /// 详情自带豆瓣 ID 的页面：切季不重新解析，豆瓣条目与季无关。
-  func testSeasonChangeIgnoredWhenDetailCarriesDoubanID() async throws {
+  func testSeasonChangeUsesDetailDoubanIDOnlyForItsOwnSeason() async throws {
     let lookups = FakeDoubanLookups()
-    // TMDB 详情页 + 详情自带豆瓣条目：条目与季无关，切季不能重解析。
+    lookups.recognitionResult = .success("26853828")
     let detail = MediaInfo(
       tmdb_id: 66732,
       douban_id: "26359270",
       source: "themoviedb",
       title: "怪奇物语",
       type: "电视剧",
-      season: 1
+      season: 1,
+      rawPayload: ["number_of_seasons": .int(2)]
     )
     let viewModel = makeViewModel(detail: detail, lookups: lookups)
 
     viewModel.applyFullDetail(detail)
-    try await waitUntil("短评第一页") { viewModel.doubanCommentsPaginator.items.count == 1 }
+    try await waitUntil("第 1 季短评") { viewModel.doubanCommentsPaginator.items.count == 1 }
+    XCTAssertEqual(viewModel.doubanChipTitle(for: .comment), "第1季 短评 1")
 
     viewModel.doubanSeasonDidChange(2)
-    try await Task.sleep(for: .milliseconds(100))
+    try await waitUntil("第 2 季短评") { viewModel.doubanChipTitle(for: .comment) == "第2季 短评 1" }
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["26359270", "26853828"])
 
-    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["26359270"])
+    viewModel.doubanSeasonDidChange(1)
+    try await waitUntil("切回第 1 季短评") { viewModel.doubanChipTitle(for: .comment) == "第1季 短评 1" }
+    XCTAssertEqual(
+      DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["26359270", "26853828", "26359270"])
     XCTAssertTrue(lookups.imdbCalls.isEmpty)
+    XCTAssertEqual(lookups.recognitionCalls.map(\.season), [2])
+  }
+
+  func testDetailDoubanSeasonLoadsWithoutEpisodeSeasonAndYieldsToLaterSelection() async throws {
+    let lookups = FakeDoubanLookups()
+    lookups.recognitionResult = .success("26853828")
+    let detail = MediaInfo(
+      tmdb_id: 66732, douban_id: "26359270", title: "怪奇物语", type: "电视剧", season: 1,
+      rawPayload: ["number_of_seasons": .int(2)])
+    let routeMedia = MediaInfo(tmdb_id: 66732, source: "themoviedb", title: "怪奇物语", type: "电视剧")
+    let viewModel = makeViewModel(detail: detail, lookups: lookups, origin: nil, routeMedia: routeMedia)
+    viewModel.applyFullDetail(detail)
+    viewModel.episodeRowCannotReportSeasonDidChange(true)
+
+    try await waitUntil("剧集行报不出季时仍加载详情给的第 1 季") {
+      viewModel.doubanChipTitle(for: .comment) == "第1季 短评 1"
+    }
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["26359270"])
     XCTAssertTrue(lookups.recognitionCalls.isEmpty)
+
+    viewModel.episodeRowCannotReportSeasonDidChange(false)
+    viewModel.doubanSeasonDidChange(2)
+    try await waitUntil("剧集行恢复后切到第 2 季") {
+      viewModel.doubanChipTitle(for: .comment) == "第2季 短评 1"
+    }
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["26359270", "26853828"])
+  }
+
+  func testUnscopedDetailDoubanIDRemainsFallbackAfterSeasonSelection() async throws {
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 66732, douban_id: "26359270", source: "themoviedb", title: "怪奇物语", type: "电视剧",
+      rawPayload: ["number_of_seasons": .int(2)])
+    let routeMedia = MediaInfo(
+      tmdb_id: 66732, source: "themoviedb", title: "怪奇物语", type: "电视剧", season: 1)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups, origin: nil, routeMedia: routeMedia)
+    viewModel.applyFullDetail(detail)
+
+    try await waitUntil("第 1 季查不到匹配时仍显示详情条目") {
+      viewModel.doubanChipTitle(for: .comment) == "短评 1"
+    }
+    XCTAssertEqual(lookups.recognitionCalls.map(\.season), [1])
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["26359270"])
+
+    lookups.recognitionResult = .success("26853828")
+    viewModel.doubanSeasonDidChange(2)
+    try await waitUntil("第 2 季可匹配时换掉详情条目") {
+      viewModel.doubanChipTitle(for: .comment) == "第2季 短评 1"
+    }
+    XCTAssertEqual(lookups.recognitionCalls.map(\.season), [1, 2])
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["26359270", "26853828"])
+
+    // 再切回第 1 季：仍应使用详情自带的不分季条目，不能继续显示第 2 季的评论。
+    lookups.recognitionResult = .success(nil)
+    viewModel.doubanSeasonDidChange(1)
+    try await waitUntil("切回第 1 季仍显示详情条目") {
+      viewModel.doubanChipTitle(for: .comment) == "短评 1"
+    }
+    XCTAssertEqual(lookups.recognitionCalls.map(\.season), [1, 2, 1])
+    XCTAssertEqual(
+      DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID),
+      ["26359270", "26853828", "26359270"])
+  }
+
+  /// 从第 2 季进来、第一次切到第 1 季：同样要回到详情自带的未分季条目，而不是保留第 2 季。
+  func testUnscopedDetailDoubanIDIsFallbackWhenStartingFromSecondSeason() async throws {
+    let lookups = FakeDoubanLookups()
+    lookups.recognitionResult = .success("26853828")
+    let detail = MediaInfo(
+      tmdb_id: 66732, douban_id: "26359270", source: "themoviedb", title: "怪奇物语", type: "电视剧",
+      rawPayload: ["number_of_seasons": .int(2)])
+    let routeMedia = MediaInfo(
+      tmdb_id: 66732, source: "themoviedb", title: "怪奇物语", type: "电视剧", season: 2)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups, origin: nil, routeMedia: routeMedia)
+    viewModel.applyFullDetail(detail)
+
+    try await waitUntil("从第 2 季进来先显示第 2 季条目") {
+      viewModel.doubanChipTitle(for: .comment) == "第2季 短评 1"
+    }
+    XCTAssertEqual(lookups.recognitionCalls.map(\.season), [2])
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["26853828"])
+
+    lookups.recognitionResult = .success(nil)
+    viewModel.doubanSeasonDidChange(1)
+    try await waitUntil("首次切到第 1 季显示详情条目") {
+      viewModel.doubanChipTitle(for: .comment) == "短评 1"
+    }
+    XCTAssertEqual(lookups.recognitionCalls.map(\.season), [2, 1])
+    XCTAssertEqual(
+      DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["26853828", "26359270"])
   }
 
   // MARK: - 失败与重试
@@ -764,6 +858,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertTrue(lookups.recognitionCalls.isEmpty, "换会话后不能再走后端识别")
     XCTAssertTrue(DoubanResolutionStubURLProtocol.interestCalls.isEmpty)
     XCTAssertFalse(viewModel.hasDoubanComments)
+    XCTAssertEqual(viewModel.doubanJumpButtonState, .unavailable, "解析被作废后按钮不能一直转圈")
   }
 
   /// 推荐分页遇到设置关闭按取消处理，不能把「功能关掉」当成豆瓣没有更多内容。
@@ -823,7 +918,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   // MARK: - Hero 豆瓣按钮状态
   // MARK: - Hero 豆瓣按钮状态
 
-  /// 版本/类型/开关不支持时隐藏；解析中灰着，解析好才可点；解析失败变不可用；换季重解析保持可点。
+  /// 版本/类型/开关不支持时隐藏；解析开始前和解析中都转圈，解析好才可点；换季重解析保持可点。
   func testDoubanJumpButtonStateFollowsAvailability() async throws {
     let movie = MediaInfo(
       tmdb_id: 278,
@@ -853,10 +948,10 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     lookups.imdbResult = .success("1292052")
     lookups.delay = .milliseconds(200)
     let viewModel = makeViewModel(detail: movie, lookups: lookups)
-    XCTAssertEqual(viewModel.doubanJumpButtonState, .unavailable, "还没开始解析时不转圈")
+    XCTAssertEqual(viewModel.doubanJumpButtonState, .pending, "完整详情没到、解析还没开始时就转圈")
 
     viewModel.applyFullDetail(movie)
-    XCTAssertEqual(viewModel.doubanJumpButtonState, .pending, "解析中才转圈")
+    XCTAssertEqual(viewModel.doubanJumpButtonState, .pending, "解析中转圈")
     try await waitUntil("解析完成") { viewModel.doubanJumpButtonState == .ready }
 
     // 换季重解析期间继续指向上一个条目，保持可点。
@@ -879,6 +974,33 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     tvLookups.recognitionResult = .success("26853828")
     tvViewModel.doubanSeasonDidChange(2)
     XCTAssertEqual(tvViewModel.doubanJumpButtonState, .ready, "换季重解析期间仍指向第 1 季")
+  }
+
+  /// 电视剧等剧集行报季：等的时候转圈；剧集行报不出季号（没有季、选着剧集组）时不再转，报上季号后照常解析。
+  func testDoubanJumpButtonWaitsForEpisodeRowSeason() async throws {
+    let lookups = FakeDoubanLookups()
+    lookups.imdbResult = .success("26359270")
+    let tv = MediaInfo(
+      tmdb_id: 66732,
+      imdb_id: "tt4574334",
+      source: "themoviedb",
+      title: "怪奇物语",
+      type: "电视剧",
+      year: "2016"
+    )
+    let viewModel = makeViewModel(detail: tv, lookups: lookups)
+    viewModel.applyFullDetail(tv)
+    XCTAssertEqual(viewModel.doubanJumpButtonState, .pending, "等剧集行报季时转圈")
+    XCTAssertTrue(lookups.imdbCalls.isEmpty, "没有季号时不解析")
+
+    viewModel.episodeRowCannotReportSeasonDidChange(true)
+    XCTAssertEqual(viewModel.doubanJumpButtonState, .unavailable, "剧集行报不出季号时不一直转")
+
+    viewModel.episodeRowCannotReportSeasonDidChange(false)
+    XCTAssertEqual(viewModel.doubanJumpButtonState, .pending, "季目录重新读取时恢复等待")
+
+    viewModel.doubanSeasonDidChange(1)
+    try await waitUntil("报季后解析完成") { viewModel.doubanJumpButtonState == .ready }
   }
 
   /// 首次解析失败：按钮从转圈变成不可用（灰掉），不会一直转。

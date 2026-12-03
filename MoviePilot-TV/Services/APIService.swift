@@ -387,6 +387,7 @@ class APIService: ObservableObject {
 
     /// 测试用：会话作用域里的播放协调器由测试创建（连媒体服务器、查 TMDB 走测试替身），详情页等经 `sessionScope` 拿到的就是它。
     var makePlaybackCoordinatorForTesting: (@MainActor (APIService) -> PlaybackCoordinator)?
+    var episodeTrialDownloadClientsCacheClock: () -> Date = Date.init
   #endif
 
   var baseURL: String { session.baseURL }
@@ -2245,11 +2246,21 @@ class APIService: ObservableObject {
     }
   }
 
-  /// TMDB 条目的海报路径（读 MoviePilot 详情），在会话里记住（`tmdbPosterPathCache`），没有海报也记住。
+  /// TMDB 条目的海报路径（读 MoviePilot 详情），在会话里记住（`tmdbArtworkCache`），没有海报也记住。
   func cachedTmdbPosterPath(tmdbID: Int, type: String?) async throws -> String? {
-    try await sessionCachedValue(sessionScope.tmdbPosterPathCache, key: "\(type ?? "")|\(tmdbID)") {
+    try await cachedTmdbArtwork(tmdbID: tmdbID, type: type).posterPath
+  }
+
+  /// TMDB 条目的背景图路径（详情页顶部那张横图），与海报共用一次详情请求和会话缓存。
+  func cachedTmdbBackdropPath(tmdbID: Int, type: String?) async throws -> String? {
+    try await cachedTmdbArtwork(tmdbID: tmdbID, type: type).backdropPath
+  }
+
+  private func cachedTmdbArtwork(tmdbID: Int, type: String?) async throws -> TmdbArtwork {
+    try await sessionCachedValue(sessionScope.tmdbArtworkCache, key: "\(type ?? "")|\(tmdbID)") {
       let media = MediaInfo(tmdb_id: tmdbID, source: "themoviedb", media_id: String(tmdbID), type: type)
-      return try await self.fetchMediaDetail(media: media).poster_path
+      let detail = try await self.fetchMediaDetail(media: media)
+      return TmdbArtwork(posterPath: detail.poster_path, backdropPath: detail.backdrop_path)
     }
   }
 
@@ -2658,6 +2669,26 @@ class APIService: ObservableObject {
   func fetchDownloadClients() async throws -> [DownloaderConf] {
     let data = try await makeRequest(endpoint: "/download/clients")
     return try await decodeOrUnwrap([DownloaderConf].self, from: data)
+  }
+
+  func cachedEpisodeTrialDownloadClients(allowExpired: Bool = false) -> [DownloaderConf]? {
+    sessionScope.episodeTrialDownloadClientsCache.cachedValue(for: "clients", allowExpired: allowExpired)
+  }
+
+  /// 查找已有下载时强制刷新。估算用的后台刷新没有数据时直接降级。
+  func fetchEpisodeTrialDownloadClients(forceRefresh: Bool = false) async throws -> [DownloaderConf] {
+    try await sessionCachedValue(
+      sessionScope.episodeTrialDownloadClientsCache, key: "clients", forceRefresh: forceRefresh
+    ) { [weak self] in
+      guard let self else { throw CancellationError() }
+      if forceRefresh { return try await self.fetchDownloadClients() }
+
+      // 后台补类型只影响 ETA，认证挑战交给正常的试看请求处理。
+      let data = try await self.performRequest(
+        endpoint: "/download/clients", method: "GET", body: nil, isForm: false, timeoutInterval: 5,
+        lease: self.currentLease(), requireCurrentLease: true)
+      return try await self.decodeOrUnwrap([DownloaderConf].self, from: data)
+    }
   }
 
   /// 获取下载中任务

@@ -6,6 +6,13 @@ nonisolated enum MediaMappingCacheEntry: Equatable, Sendable {
   case miss
 }
 
+/// TMDB 条目的海报和背景图路径（没有的记为 nil）：首页海报和「继续观看」剧照读不出来时替用。
+/// 同一次详情请求同时拿到两个路径，两个入口共用一个缓存。
+nonisolated struct TmdbArtwork: Equatable, Sendable {
+  let posterPath: String?
+  let backdropPath: String?
+}
+
 /// 一次会话（服务器 + 账号 + 权限指纹）内共享的协作对象。
 ///
 /// 由 `APIService` 按 `uiIdentity` 持有：同账号刷新沿用同一个作用域，换账号或登出时整体拆除并重建。
@@ -34,6 +41,7 @@ final class SessionScope {
     renewsTTLOnAccess: false
   )
   let mediaSourceCatalogCache = CoalescingCache<String, [MediaSourceInfo]>(ttl: 300, capacity: 1)
+  let episodeTrialDownloadClientsCache: CoalescingCache<String, [DownloaderConf]>
   /// 媒体服务器配置含密钥，只在内存里保存；读取不续期，到期后重新读取。播放失败时另行强制核对。
   let mediaServerConfigCache = CoalescingCache<String, [MediaServerConf]>(
     ttl: 300, capacity: 1, renewsTTLOnAccess: false)
@@ -42,14 +50,24 @@ final class SessionScope {
   /// 媒体库条目按标题、年份识别出的 TMDB 编号（认不出的记为 nil），首页「最近添加」每次刷新不再重新识别。
   let libraryRecognitionCache = CoalescingCache<String, Int?>(
     ttl: 12 * 3600, capacity: 4096, renewsTTLOnAccess: false)
-  /// TMDB 条目的海报路径（没有海报的记为 nil），首页海报读不出来时替用。
-  let tmdbPosterPathCache = CoalescingCache<String, String?>(ttl: 12 * 3600, capacity: 4096, renewsTTLOnAccess: false)
+  /// TMDB 条目的海报和背景图路径（没有的记为 nil），「最近添加」海报和「继续观看」剧照读不出来时替用。
+  let tmdbArtworkCache = CoalescingCache<String, TmdbArtwork>(
+    ttl: 12 * 3600, capacity: 4096, renewsTTLOnAccess: false)
   /// 非 TMDB 来源到 TMDB 的共享映射；命中与未命中都短暂记住，避免每次打开详情都走后端查询。
   let mediaMappingCache = CoalescingCache<String, MediaMappingCacheEntry>(
     ttl: 600, capacity: 1024, renewsTTLOnAccess: false)
 
   init(apiService: APIService, uiIdentity: String) {
     self.uiIdentity = uiIdentity
+    let downloadClientsCacheClock: () -> Date
+    #if TESTING
+      downloadClientsCacheClock = apiService.episodeTrialDownloadClientsCacheClock
+    #else
+      downloadClientsCacheClock = Date.init
+    #endif
+    episodeTrialDownloadClientsCache = CoalescingCache(
+      ttl: 60, capacity: 1, renewsTTLOnAccess: false, retainsExpiredValues: true,
+      cancelsAbandonedLoads: true, now: downloadClientsCacheClock)
     imageWarmer = MPImageWarmer(apiService: apiService)
     mediaPreloader = MediaPreloader(apiService: apiService)
     #if TESTING
@@ -83,10 +101,11 @@ final class SessionScope {
     groupSeasonsCache.invalidateAll()
     tmdbEpisodesCache.invalidateAll()
     mediaSourceCatalogCache.invalidateAll()
+    episodeTrialDownloadClientsCache.invalidateAll()
     mediaServerConfigCache.invalidateAll()
     tmdbAccessCache.invalidateAll()
     libraryRecognitionCache.invalidateAll()
-    tmdbPosterPathCache.invalidateAll()
+    tmdbArtworkCache.invalidateAll()
     mediaMappingCache.invalidateAll()
   }
 

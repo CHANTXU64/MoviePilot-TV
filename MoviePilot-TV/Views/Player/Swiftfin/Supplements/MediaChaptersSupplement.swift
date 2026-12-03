@@ -60,6 +60,9 @@ extension MediaChaptersSupplement: @MainActor VideoPlayerSupplement {
 
         var supplement: MediaChaptersSupplement
 
+        /// 加载提示里转圈的直径：系统转圈比 `.callout` 文字高，缩到与文字齐平。
+        static let indicatorDiameter: CGFloat = 32
+
         private func select(chapter: ChapterInfo.FullInfo) {
             guard let startSeconds = chapter.chapterInfo.startSeconds else { return }
 
@@ -72,11 +75,12 @@ extension MediaChaptersSupplement: @MainActor VideoPlayerSupplement {
                 // 画面不压暗，提示垫一块和简介面板相同的玻璃。
                 PlayerGlassPanel {
                     HStack(spacing: 20) {
-                        ProgressView()
+                        SizedProgressView(diameter: Self.indicatorDiameter)
                         Text("正在读取章节…")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
+                    .accessibilityElement(children: .combine)
                     .padding(.horizontal, 20)
                     .frame(maxWidth: .infinity, minHeight: 80, alignment: .leading)
                 }

@@ -7,16 +7,21 @@ struct ImageNavigationDestination: View {
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.topShelfPresentation) private var topShelfPresentation
+  /// 目标交接期间跨详情子树存活的焦点宿主：旧头部被替换时先接住焦点，等新页面写回首焦点再撤掉。
+  @FocusState private var isDetailHandoffFocused: Bool
 
   @ViewBuilder
   var body: some View {
     let lifecycle = navigationCoordinator.lifecycle(for: entry)
+    let isHandingOff = navigationCoordinator.isHandingOffDetailTarget(entryID: entry.id)
     Group {
       switch entry.route {
-      case .media(let media):
-        if let collectionID = media.collection_id {
+      case .media(let routeMedia):
+        // 默认详情入口确认到 TMDB 后，条目 id 和栈位置不变，只切换当前呈现目标。
+        let media = navigationCoordinator.detailTarget(for: entry) ?? routeMedia
+        if let collectionID = routeMedia.collection_id {
           CollectionDetailView(
-            title: media.title ?? "合集详情",
+            title: routeMedia.title ?? "合集详情",
             collectionId: collectionID,
             imageLifecycle: lifecycle,
             allowsRequests: allowsRequests,
@@ -25,6 +30,7 @@ struct ImageNavigationDestination: View {
             onInitialContentReady: onInitialContentReady
           )
         } else if let preloadTask = navigationCoordinator.preloadTask(for: entry) {
+          let handoffPageID = media.id
           MediaDetailContainerView(
             media: media,
             preloadTask: preloadTask,
@@ -33,8 +39,16 @@ struct ImageNavigationDestination: View {
             loadingPosterURL: entry.loadingPosterURL,
             presentationStyle: entry.presentationStyle,
             allowsRequests: allowsRequests,
-            onInitialContentReady: onInitialContentReady
+            isAwaitingDetailTarget: navigationCoordinator.isResolvingDetailTarget(
+              entryID: entry.id),
+            onInitialContentReady: onInitialContentReady,
+            onEntryFocusReady: {
+              navigationCoordinator.detailTargetHandoffDidFocus(
+                entryID: entry.id, pageMediaID: handoffPageID)
+            }
           )
+          // 目标变化时重建详情内容换用目标预载任务；焦点由上面的宿主接住。
+          .id(media.id)
         } else {
           // 仅可能发生在 Pop 转场已经完成后，绝不为已移除 route 重建无 owner task。
           Color.clear
@@ -83,7 +97,31 @@ struct ImageNavigationDestination: View {
       onContentFocus: { topShelfPresentation.didPresent(entry.id) },
       action: {}
     ))
-    .mediaDetailPreparingOverlay(isPreparing: navigationCoordinator.isPreparingMediaDetail)
+    .overlay(alignment: .center) {
+      if isHandingOff {
+        Color.clear
+          .frame(width: 1, height: 1)
+          .focusable()
+          .focusEffectDisabled()
+          .focused($isDetailHandoffFocused)
+          .accessibilityHidden(true)
+      }
+    }
+    .task(id: isHandingOff) {
+      guard isHandingOff else {
+        isDetailHandoffFocused = false
+        return
+      }
+      // 先让焦点宿主进入层级，再接住正在被替换的详情页焦点。
+      await Task.yield()
+      guard !Task.isCancelled else { return }
+      isDetailHandoffFocused = true
+    }
+    .onChange(of: isDetailHandoffFocused) { _, focused in
+      // 焦点真正落到宿主后才提交换页；来源页自己的获焦回调不会走到这里。
+      guard focused else { return }
+      navigationCoordinator.detailTargetHandoffHostDidFocus(entryID: entry.id)
+    }
     // 每次外部入口都有独立的详情状态与 appearance，重复同一卡片也重新交接焦点。
     .id(entry.id)
   }

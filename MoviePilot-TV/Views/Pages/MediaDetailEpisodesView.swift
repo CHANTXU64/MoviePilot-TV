@@ -24,6 +24,8 @@ struct MediaDetailEpisodesView: View {
   let onExpand: (MediaEpisodeGridRequest) -> Void
   /// 当前季变化时通知详情页：豆瓣评论和豆瓣推荐要按新季重新解析。
   var onSeasonChange: ((Int?) -> Void)? = nil
+  /// 本行是否报不出默认顺序的季号（见 `EpisodeBrowser.cannotReportSeason`）：详情页据此决定豆瓣按钮还等不等季号。
+  var onCannotReportSeasonChange: ((Bool) -> Void)? = nil
 
   var body: some View {
     if let subscriptionSeasons {
@@ -53,7 +55,8 @@ struct MediaDetailEpisodesView: View {
       panelRequest: panelRequest,
       defaultSeasons: defaultSeasons,
       showDefaultSeasons: showDefaultSeasons,
-      onSeasonChange: onSeasonChange
+      onSeasonChange: onSeasonChange,
+      onCannotReportSeasonChange: onCannotReportSeasonChange
     )
   }
 }
@@ -208,6 +211,8 @@ private struct EpisodeBrowser: View {
   var showDefaultSeasons: (() -> Void)? = nil
   /// 当前季变化时通知外面（详情页用它重新解析豆瓣条目）。
   var onSeasonChange: ((Int?) -> Void)? = nil
+  /// `cannotReportSeason` 变化时通知外面。
+  var onCannotReportSeasonChange: ((Bool) -> Void)? = nil
 
   @State private var storedGroup = GroupState(id: nil)
   /// 等集列表到了再打开面板的那一集。
@@ -315,6 +320,18 @@ private struct EpisodeBrowser: View {
       return MediaDetailEpisodeSeasons.selectable(catalog.seasonsByGroup[groupID] ?? [])
     }
     return defaultSeasons ?? group.loadedSeasons ?? detailSeasons
+  }
+
+  /// 本行报不出默认顺序的季号：选着剧集组，或季目录已有结论（读完或读失败）却没有一季可选。
+  /// 季目录还在读、或会话未就绪还没开始读时不算，之后仍可能报上来。
+  private var cannotReportSeason: Bool {
+    guard groupID == nil else { return true }
+    guard seasonNumber == nil else { return false }
+    guard needsSeasonLookup else { return true }
+    switch group.seasonLoad {
+    case .loaded, .failed: return true
+    case .loading, nil: return false
+    }
   }
 
   private var defaultMenuSeasons: [TmdbSeason]? {
@@ -543,6 +560,9 @@ private struct EpisodeBrowser: View {
     // 只在「变化」时上报会让豆瓣解析继续用那个失效的导航季。
     .onChange(of: reportedSeason, initial: true) { _, newSeason in
       onSeasonChange?(newSeason)
+    }
+    .onChange(of: cannotReportSeason, initial: true) { _, cannotReport in
+      onCannotReportSeasonChange?(cannotReport)
     }
     .sheet(item: $panelEpisode, onDismiss: runAfterPanelDismiss) { episode in
       panel(for: episode)

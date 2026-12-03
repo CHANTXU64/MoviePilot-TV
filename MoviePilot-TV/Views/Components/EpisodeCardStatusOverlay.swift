@@ -29,7 +29,7 @@ struct EpisodeCardStatusOverlay: View {
       ZStack {
         Color.black.opacity(0.55)
         VStack(spacing: 12) {
-          EpisodeTrialRing(fraction: indicator.fraction, diameter: ringDiameter)
+          EpisodeTrialRing(indicator: indicator, diameter: ringDiameter)
           Text(indicator.label)
             .font(.caption.bold())
             .lineLimit(1)
@@ -69,7 +69,7 @@ struct EpisodeCardStatusOverlay: View {
 /// 试看进度：有下载进度时是按进度填满的圆环、中间写百分比；没有时只转圈，不画空的底圈（空底圈像卡在 0%）。
 /// 两种都是圆形、占同样大小，从转圈换成圆环时不跳动。
 struct EpisodeTrialRing: View {
-  let fraction: Double?
+  let indicator: EpisodeEntry.TrialIndicator
   let diameter: CGFloat
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -77,7 +77,7 @@ struct EpisodeTrialRing: View {
   var body: some View {
     let lineWidth = max(4, diameter * 0.08)
     ZStack {
-      if let fraction {
+      if let fraction = indicator.fraction, let percentageText = indicator.percentageText {
         Circle()
           .stroke(Color.white.opacity(0.25), lineWidth: lineWidth)
         Circle()
@@ -85,7 +85,7 @@ struct EpisodeTrialRing: View {
           .stroke(Color.white, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
           .rotationEffect(.degrees(-90))
           .animation(reduceMotion ? nil : .easeInOut(duration: 0.4), value: fraction)
-        Text("\(Int((fraction * 100).rounded()))%")
+        Text(percentageText)
           .font(.caption2.bold())
           .monospacedDigit()
           .minimumScaleFactor(0.6)

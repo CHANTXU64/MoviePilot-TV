@@ -21,6 +21,21 @@ struct LoadingIcon: View {
   }
 }
 
+/// 指定直径的系统转圈：占位正好是 `diameter` 见方，画面按实际尺寸整体缩放到框内，不溢出也不撑大所在的行。
+/// 系统转圈的尺寸是固定的，`frame` 改不了它，单写 `scaleEffect` 又只缩画面不缩占位，所以两者一起用。
+struct SizedProgressView: View {
+  let diameter: CGFloat
+
+  var body: some View {
+    let diameter = diameter
+    ProgressView()
+      .visualEffect { content, geometry in
+        content.scaleEffect(diameter / max(geometry.size.width, 1))
+      }
+      .frame(width: diameter, height: diameter)
+  }
+}
+
 /// 货架行尾的「加载更多」指示：转圈占一张海报的高度，下面预留卡片文字槽，
 /// 内容到达时行高不跳。详情页与搜索页的多处行尾共用这一种写法。
 struct RowLoadingTail: View {
@@ -165,6 +180,38 @@ extension View {
       if isLoading {
         ProgressView()
       }
+    }
+  }
+}
+
+/// 识别类等待的轻量提示：短时间内结束就完全不出现；超过约 0.8 秒才显示一个居中裸转圈。
+/// 不压暗、不带可见文字、不拦截遥控器操作，原页面保持可见。
+/// 依据 HIG《Loading》尽快显示内容，以及《Progress indicators》不加标签、固定位置的写法；
+/// VoiceOver 仍保留一句说明，不靠可见文字传达。
+struct DelayedProgressOverlay: View {
+  nonisolated static let delay: Duration = .milliseconds(800)
+
+  let isActive: Bool
+  @State private var isVisible = false
+
+  var body: some View {
+    ZStack {
+      if isVisible {
+        ProgressView()
+          .transition(.opacity)
+      }
+    }
+    .allowsHitTesting(false)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("正在识别媒体信息")
+    .accessibilityHidden(!isVisible)
+    .task(id: isActive) {
+      guard isActive else {
+        withAnimation(.easeOut(duration: 0.15)) { isVisible = false }
+        return
+      }
+      guard (try? await Task.sleep(for: Self.delay)) != nil else { return }
+      withAnimation(.easeIn(duration: 0.15)) { isVisible = true }
     }
   }
 }
