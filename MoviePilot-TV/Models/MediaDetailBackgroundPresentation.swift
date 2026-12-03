@@ -98,6 +98,22 @@ nonisolated enum MediaDetailBackgroundPresentation {
     showingContentPage && providesBlurredBackdrop
   }
 
+  enum ClearBackdropTransition: Equatable {
+    /// 没有模糊图可垫：清晰层跟着翻页一起淡出淡入。
+    case followsPage
+    /// 翻到第二页：清晰层等模糊层淡入完再藏起，过渡中途不露占位或底色。
+    case hidesAfterBlurredFadeIn
+    /// 翻回首屏：清晰层立即垫回去，模糊层在它上面淡出。
+    case showsImmediately
+  }
+
+  static func clearBackdropTransition(
+    showsBlurredBackdrop: Bool, hasBlurredBackdrop: Bool
+  ) -> ClearBackdropTransition {
+    guard hasBlurredBackdrop else { return .followsPage }
+    return showsBlurredBackdrop ? .hidesAfterBlurredFadeIn : .showsImmediately
+  }
+
   static func dimOpacity(
     hasPlaceholder: Bool,
     backdrop: MediaDetailBackdropPresentation,

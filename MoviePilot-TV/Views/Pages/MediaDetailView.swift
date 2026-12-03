@@ -42,6 +42,52 @@ enum MediaDetailCreditKind: String, CaseIterable, Identifiable {
   }
 }
 
+/// 第二页静止时只露模糊层（没有就露占位或底色），清晰层藏起；从子页面返回第二页时也不会先闪一下清晰图。
+/// 翻页过渡中清晰层垫在模糊层下面，模糊层跟着外层翻页动画淡入淡出，中途不露占位或底色。
+struct MediaDetailBackdropLayers<ClearBackdrop: View, BlurredBackdrop: View>: View {
+  let showsBlurredBackdrop: Bool
+  let hasBlurredBackdrop: Bool
+  @ViewBuilder let clearBackdrop: () -> ClearBackdrop
+  @ViewBuilder let blurredBackdrop: () -> BlurredBackdrop
+
+  var body: some View {
+    ZStack {
+      clearBackdrop()
+        .opacity(showsBlurredBackdrop ? 0 : 1)
+        .transaction(value: showsBlurredBackdrop) { transaction in
+          switch MediaDetailBackgroundPresentation.clearBackdropTransition(
+            showsBlurredBackdrop: showsBlurredBackdrop, hasBlurredBackdrop: hasBlurredBackdrop)
+          {
+          case .followsPage:
+            break
+          case .hidesAfterBlurredFadeIn:
+            guard transaction.animation != nil else { return }
+            transaction.animation = .linear(duration: 0.01)
+              .delay(MediaDetailView.contentPageBackgroundFadeDuration)
+          case .showsImmediately:
+            transaction.animation = nil
+          }
+        }
+      blurredBackdrop().opacity(showsBlurredBackdrop ? 1 : 0)
+    }
+  }
+}
+
+private struct MediaDetailBlurredBackdrop: View {
+  let image: UIImage?
+
+  var body: some View {
+    if let image {
+      let size = UIScreen.main.bounds.size
+      Image(uiImage: image)
+        .resizable()
+        .aspectRatio(contentMode: .fill)
+        .frame(width: size.width, height: size.height)
+        .clipped()
+    }
+  }
+}
+
 private struct MediaDetailBackgroundLayer: View {
   let url: URL?
   let usingPosterAsBackdrop: Bool
@@ -61,22 +107,12 @@ private struct MediaDetailBackgroundLayer: View {
     let showsBlurredLayer = MediaDetailBackgroundPresentation.usesBlurredBackdrop(
       showingContentPage: showingContentPage, providesBlurredBackdrop: usesBlurredLayer)
     let blurredBackdrop = usesBlurredLayer ? currentBlurredBackdrop : nil
-    ZStack {
+    MediaDetailBackdropLayers(
+      showsBlurredBackdrop: showsBlurredLayer, hasBlurredBackdrop: blurredBackdrop != nil
+    ) {
       image
-        // 第二页即使在等模糊图或模糊图正淡入，也先藏起清晰背景。
-        .opacity(showsBlurredLayer ? 0 : 1)
-        .animation(nil, value: showsBlurredLayer)
-      if let blurredBackdrop {
-        // 缩略图在主背景解码时就已生成并模糊过：首屏就挂着、透明度为 0，切到第二页时淡入。
-        // 不另外下载、解码，也不在每帧实时模糊。
-        let size = UIScreen.main.bounds.size
-        Image(uiImage: blurredBackdrop)
-          .resizable()
-          .aspectRatio(contentMode: .fill)
-          .frame(width: size.width, height: size.height)
-          .clipped()
-          .opacity(showsBlurredLayer ? 1 : 0)
-      }
+    } blurredBackdrop: {
+      MediaDetailBlurredBackdrop(image: blurredBackdrop)
     }
     .opacity(hidesBackgroundImage ? 0 : 1)
     .animation(.easeInOut(duration: MediaDetailView.contentPageBackgroundFadeDuration), value: showingContentPage)
@@ -206,30 +242,26 @@ private struct MediaDetailStableBackgroundLayer: View {
           .frame(width: size.width, height: size.height, alignment: .top)
           .clipped()
       }
-      if let backdropURL {
-        PageManagedImage(
-          url: backdropURL,
-          processor: backdropProcessor,
-          isEnabled: true,
-          role: .detailBackdrop,
-          participatesInPageLifecycle: true,
-          skipsMemoryCache: true,
-          scaleFactor: backdropScaleFactor,
-          fadeDuration: MediaDetailView.heroBackdropFadeDuration,
-          onSuccess: { onBackdropDisplayed?() },
-          onFailure: { onBackdropFailure?() }
-        )
-        .frame(width: size.width, height: size.height)
-        .opacity(showsBlurredLayer ? 0 : 1)
-        .animation(nil, value: showsBlurredLayer)
-      }
-      if let blurredBackdrop {
-        Image(uiImage: blurredBackdrop)
-          .resizable()
-          .aspectRatio(contentMode: .fill)
+      MediaDetailBackdropLayers(
+        showsBlurredBackdrop: showsBlurredLayer, hasBlurredBackdrop: blurredBackdrop != nil
+      ) {
+        if let backdropURL {
+          PageManagedImage(
+            url: backdropURL,
+            processor: backdropProcessor,
+            isEnabled: true,
+            role: .detailBackdrop,
+            participatesInPageLifecycle: true,
+            skipsMemoryCache: true,
+            scaleFactor: backdropScaleFactor,
+            fadeDuration: MediaDetailView.heroBackdropFadeDuration,
+            onSuccess: { onBackdropDisplayed?() },
+            onFailure: { onBackdropFailure?() }
+          )
           .frame(width: size.width, height: size.height)
-          .clipped()
-          .opacity(showsBlurredLayer ? 1 : 0)
+        }
+      } blurredBackdrop: {
+        MediaDetailBlurredBackdrop(image: blurredBackdrop)
       }
       // 入口压暗跟占位一起出现，大图解码显示时一起撤掉；只有海报时压暗保持为最终画面。
       Color.black

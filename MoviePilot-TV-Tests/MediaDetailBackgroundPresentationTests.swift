@@ -7,6 +7,56 @@ import XCTest
 @testable import MoviePilot_TV
 
 final class MediaDetailBackgroundPresentationTests: XCTestCase {
+  @MainActor
+  func testReadyBlurredBackdropFadesWithTheAnimatedPageChange() async throws {
+    let firstPage = expectation(description: "首屏背景已挂载")
+    let secondPage = expectation(description: "读取翻页时各层的动画事务")
+    secondPage.expectedFulfillmentCount = 3
+    let page = BackdropTestPage()
+    var animations: [BackdropAnimationProbe.Layer: Bool] = [:]
+    let host = UIHostingController(rootView: BackdropAnimationTestView(
+      page: page,
+      didAppear: { firstPage.fulfill() },
+      report: { layer, animated in
+        guard animations[layer] == nil else { return }
+        animations[layer] = animated
+        secondPage.fulfill()
+      }
+    ))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previousWindow = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previousWindow?.makeKey()
+    }
+
+    await fulfillment(of: [firstPage], timeout: 5)
+    page.showingContent = true
+    await fulfillment(of: [secondPage], timeout: 5)
+
+    XCTAssertEqual(animations[.page], true, "翻页事务带有动画")
+    XCTAssertEqual(animations[.blurred], true, "就绪的模糊层随翻页淡入，不是一下子换上")
+    XCTAssertEqual(animations[.clear], true, "清晰层等模糊层淡入完再藏起，不是立即消失")
+  }
+
+  func testClearBackdropOnlyStaysUnderBlurredBackdropDuringThePageChange() {
+    typealias Transition = MediaDetailBackgroundPresentation.ClearBackdropTransition
+    XCTAssertEqual(MediaDetailBackgroundPresentation.clearBackdropTransition(
+      showsBlurredBackdrop: true, hasBlurredBackdrop: true), Transition.hidesAfterBlurredFadeIn,
+      "模糊图淡入期间清晰图垫着，淡入完再藏起")
+    XCTAssertEqual(MediaDetailBackgroundPresentation.clearBackdropTransition(
+      showsBlurredBackdrop: false, hasBlurredBackdrop: true), Transition.showsImmediately,
+      "翻回首屏时清晰图立即垫回，模糊图在上面淡出")
+    XCTAssertEqual(MediaDetailBackgroundPresentation.clearBackdropTransition(
+      showsBlurredBackdrop: true, hasBlurredBackdrop: false), Transition.followsPage)
+    XCTAssertEqual(MediaDetailBackgroundPresentation.clearBackdropTransition(
+      showsBlurredBackdrop: false, hasBlurredBackdrop: false), Transition.followsPage)
+  }
+
   func testContentPageSelectsBlurredBackdropWithoutWaitingForThePreview() {
     XCTAssertTrue(MediaDetailBackgroundPresentation.usesBlurredBackdrop(
       showingContentPage: true, providesBlurredBackdrop: true))
@@ -34,6 +84,50 @@ final class MediaDetailBackgroundPresentationTests: XCTestCase {
         0
       )
     }
+  }
+}
+
+@MainActor
+private final class BackdropTestPage: ObservableObject {
+  @Published var showingContent = false
+}
+
+private struct BackdropAnimationTestView: View {
+  @ObservedObject var page: BackdropTestPage
+  let didAppear: () -> Void
+  let report: (BackdropAnimationProbe.Layer, Bool) -> Void
+
+  var body: some View {
+    ZStack {
+      MediaDetailBackdropLayers(showsBlurredBackdrop: page.showingContent, hasBlurredBackdrop: true) {
+        probe(.clear)
+      } blurredBackdrop: {
+        probe(.blurred)
+      }
+      probe(.page)
+        .opacity(page.showingContent ? 1 : 0.5)
+    }
+    .animation(.linear(duration: 0.4), value: page.showingContent)
+    .onAppear(perform: didAppear)
+  }
+
+  private func probe(_ layer: BackdropAnimationProbe.Layer) -> some View {
+    BackdropAnimationProbe(layer: layer, reportsAnimation: page.showingContent, report: report)
+  }
+}
+
+private struct BackdropAnimationProbe: UIViewRepresentable {
+  typealias UIViewType = UIView
+  enum Layer: Hashable { case page, clear, blurred }
+
+  let layer: Layer
+  let reportsAnimation: Bool
+  let report: (Layer, Bool) -> Void
+
+  func makeUIView(context: UIViewRepresentableContext<Self>) -> UIView { UIView() }
+
+  func updateUIView(_ uiView: UIView, context: UIViewRepresentableContext<Self>) {
+    if reportsAnimation { report(layer, context.transaction.animation != nil) }
   }
 }
 
@@ -440,4 +534,39 @@ private final class EntryDetailNotFoundURLProtocol: URLProtocol {
   }
 
   override func stopLoading() {}
+}
+
+@MainActor
+final class AppBackgroundRenderingTests: XCTestCase {
+  /// 底色是共用的普通图片层：不再为每个显示中的底色单独占一块全屏绘制画布。
+  func testBackgroundRendersAsSharedImageInsteadOfFullScreenDrawing() async throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previousWindow = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let host = UIHostingController(rootView: AppBackground())
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previousWindow?.makeKey()
+    }
+    for _ in 0..<5 {
+      CATransaction.flush()
+      try await Task.sleep(for: .milliseconds(50))
+    }
+
+    var drawingLayers: [String] = []
+    var hasImageContents = false
+    func visit(_ layer: CALayer) {
+      let name = String(describing: type(of: layer))
+      if name.hasPrefix("RB"), layer.bounds.width >= window.bounds.width / 2 { drawingLayers.append(name) }
+      if layer.contents != nil { hasImageContents = true }
+      layer.sublayers?.forEach(visit)
+    }
+    visit(host.view.layer)
+
+    XCTAssertEqual(drawingLayers, [], "底色不应由全屏绘制层实时画出")
+    XCTAssertTrue(hasImageContents, "底色应显示预渲染的图片")
+  }
 }
