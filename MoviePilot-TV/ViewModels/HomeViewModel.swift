@@ -619,12 +619,23 @@ class HomeViewModel: ObservableObject {
     return .detail(target)
   }
 
-  /// 详情页首帧按钮用的入库快照。只要卡片在媒体服务器上有条目 ID 就带上；
-  /// 能力按当前服务器配置算好，详情页首帧不用再等查询。
+  /// 详情页首帧按钮用的入库快照。只要卡片在媒体服务器上有条目 ID（Plex v3.2.14 放在 `id`/`raw_id`）
+  /// 就带上；能力按当前服务器配置算好，详情页首帧不用再等查询。
   private func libraryEntrySnapshot(
     for item: MediaServerPlayItem, server: String
   ) -> (ref: MediaServerItemRef, capabilities: LibraryEntryCapabilities)? {
-    guard let itemID = trimmedNonEmpty([item.item_id?.value]) else { return nil }
+    let playbackItemID = trimmedNonEmpty([item.item_id?.value])
+    // Plex v3.2.14 的「最近添加」`item_id` 为空，条目编号在 `id`（解码到 raw_id）：用它当 ref，
+    // 保证跳转按钮仍能首帧出现；应用内播放能力仍按服务器配置判断（Plex 为 false）。
+    guard let itemID = playbackItemID ?? trimmedNonEmpty([item.raw_id?.value]) else { return nil }
+    var appLink: URL?
+    if playbackItemID == nil,
+      case .url(let url) = MediaLibraryAppLink.resolve(
+        serverType: item.server_type, link: item.link, itemID: item.item_id?.value,
+        serverID: item.server_id?.value, rawID: item.raw_id?.value)
+    {
+      appLink = url
+    }
     // 类型未知时 isSupported(nil) 会返回 true；这里保留 nil，详情页按「未知」处理，不直接宣称支持。
     let supportsAppLink = item.server_type.map {
       MediaLibraryAppLink.isSupported(serverType: $0)
@@ -633,7 +644,8 @@ class HomeViewModel: ObservableObject {
       MediaServerItemRef(itemID: itemID, server: server),
       LibraryEntryCapabilities(
         supportsInAppPlayback: inAppPlaybackItemID(item, server: server) != nil,
-        supportsAppLink: supportsAppLink
+        supportsAppLink: supportsAppLink,
+        appLink: appLink
       )
     )
   }

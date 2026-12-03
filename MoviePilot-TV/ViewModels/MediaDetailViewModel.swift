@@ -129,8 +129,8 @@ class MediaDetailViewModel: ObservableObject {
   /// 跟随应用内播放开关和后端版本的变化，出栈时停止。
   private var playbackAvailabilityObservation: AnyCancellable?
   private var mediaServerExistsTask: Task<Void, Never>?
-  /// 入库状态检查是否已经启动过：首页带入库快照时在 init 就启动，完整详情应用后不再取消重跑。
-  private var hasStartedMediaServerCheck = false
+  /// 首帧播放按钮只做占位：首页快照说能播时先显示禁用态，等完整详情后的原有入库核对确认目标再启用。
+  @Published private(set) var showsPlayButtonPlaceholder = false
   private var seriesProgressTask: Task<Void, Never>?
   /// 剧的观看进度这一次读完、定下了「继续播放」（含没有能接着看的）。没定下时头部的「播放」等它定下再按结果做，
   /// 不按服务器的观看记录直接播（见 `playFromHeader`）。每次重读、换播放目标时重来。
@@ -375,28 +375,22 @@ class MediaDetailViewModel: ObservableObject {
     installHintBasedHeaderState()
   }
 
-  /// 首页「最近添加」带入库快照时，首帧先给出播放 / 跳转按钮的状态；
-  /// 完整详情应用后的入库查询只做对账，不再决定按钮先不先出现。
+  /// 首页「最近添加」带入库快照时，首帧只决定按钮要不要占位；什么时候能播仍由完整详情后的原有入库核对决定。
   private func installHintBasedHeaderState() {
-    guard let hint = libraryItemHint, let capabilities = libraryCapabilities,
+    guard let capabilities = libraryCapabilities,
       apiService.canRequestSuperUserEndpoints
     else { return }
-    if capabilities.supportsInAppPlayback,
-      InAppPlaybackAvailability.offers(
-        mediaType: detail.type,
-        canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-        backendVersion: apiService.settings?.BACKEND_VERSION)
-    {
-      inAppPlaybackTarget = .libraryItem(
-        itemID: hint.itemID,
-        expected: LibraryItemExpectation(media: detail),
-        owner: hint.server)
-    }
+    // 播放按钮首帧占位：先显示禁用态，等 applyFullDetail 后的原有核对确认目标再启用。
+    showsPlayButtonPlaceholder = capabilities.supportsInAppPlayback
+    // 卡片自带深链（Plex 等没有 item_id 的卡片）：首帧直接可点，不再等 /mediaserver/play。
     // 类型未知时先按加载中给出按钮，详情页确认服务器不支持再收起。
-    if capabilities.supportsAppLink != false {
+    if let appLink = capabilities.appLink {
+      libraryAppURL = appLink
+      libraryJumpState = .ready
+    } else if capabilities.supportsAppLink != false {
       libraryJumpState = .pending
     }
-    startMediaServerExistsCheck()
+    // 不在这里发起入库查询：沿用完整详情应用后的原有核对时序，避免用不完整编号构造临时播放目标。
   }
 
   /// 应用内播放开关或后端版本变了：不再提供时立即收起播放入口；再重新查一次入库状态和播放目标，
@@ -407,20 +401,19 @@ class MediaDetailViewModel: ObservableObject {
     if !isEnabled {
       episodePlayback = nil
       inAppPlaybackTarget = nil
+      showsPlayButtonPlaceholder = false
       seriesPlayAction = nil
       movieProgress = nil
       isPlayLabelReady = false
       episodeRowHint = nil
     }
-    guard hasAppliedFullDetail || libraryItemHint != nil else { return }
-    startMediaServerExistsCheck(restart: true)
+    // 播放目标只能由完整详情核对得出：首页快照不带完整编号，提前查会用卡片编号构造目标，
+    // 一直沿用到第二次核对返回，期间详情已可播但可能漏掉完整详情里冲突的 IMDb 编号。
+    guard hasAppliedFullDetail else { return }
+    startMediaServerExistsCheck()
   }
 
-  private func startMediaServerExistsCheck(restart: Bool = false) {
-    // 首页带入库快照时 init 已经启动过；完整详情应用后不再取消重跑。
-    // 只有设置/后端版本变化才强制重启。
-    if hasStartedMediaServerCheck, !restart { return }
-    hasStartedMediaServerCheck = true
+  private func startMediaServerExistsCheck() {
     mediaServerExistsTask?.cancel()
     mediaServerExistsTask = Task { [weak self] in
       await self?.loadMediaServerExists()
@@ -1705,6 +1698,13 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   private func publishLibraryAppURL(for ref: MediaServerItemRef?, snapshot: APIServiceSessionSnapshot) async {
+    // 卡片自带深链时以卡片为准：Plex 没有 item_id，等 /mediaserver/play 会查不到或更慢。
+    // 对账失败也不能把已经可点的按钮收起来。
+    if let appLink = libraryCapabilities?.appLink {
+      if libraryAppURL != appLink { libraryAppURL = appLink }
+      libraryJumpState = .ready
+      return
+    }
     let result = await loadLibraryAppURL(for: ref)
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return }
     switch result {
@@ -1759,7 +1759,12 @@ class MediaDetailViewModel: ObservableObject {
   private func publishPlaybackTarget(_ libraryRef: MediaServerItemRef?, snapshot: APIServiceSessionSnapshot) async {
     let target = await locatePlaybackTarget(libraryRef, snapshot: snapshot)
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return }
-    guard case .some(let target) = target else { return }
+    guard case .some(let target) = target else {
+      // 这次没有结论（读不到服务器配置、没有能播放的服务器、没有入库条目）：核对任务已经结束，
+      // 首帧占位到此为止，沿用没有播放入口时隐藏按钮的行为，不能把按钮永久留在禁用的加载态。
+      showsPlayButtonPlaceholder = false
+      return
+    }
     if inAppPlaybackTarget != target {
       seriesProgressDecided = false
       isPlayLabelReady = false
@@ -1768,6 +1773,9 @@ class MediaDetailViewModel: ObservableObject {
     if let target {
       startWatchProgressLoad(target)
       observePlaybackEnd(target)
+    } else {
+      // 核对确认不能在应用内播放：收起首帧占位。
+      showsPlayButtonPlaceholder = false
     }
   }
 
@@ -2066,6 +2074,7 @@ class MediaDetailViewModel: ObservableObject {
       return
     }
     // 上次的结论是说明原因（读不到、对不上）：情况可能已经变了，按下时重读一次再定，不只重复上次的说明。
+    // 重读会同步清掉 seriesProgressDecided；清掉后必须走下面的等待路径，不能拿旧的 .explain 立即再弹一次。
     if seriesProgressDecided, case .explain? = seriesPlayAction?.action, inAppPlaybackTarget == target {
       startWatchProgressLoad(target, forceRefresh: true)
     }
@@ -2080,7 +2089,9 @@ class MediaDetailViewModel: ObservableObject {
     coordinator.play(media: detail) { [weak self] in
       guard let self else { return nil }
       var retried = false
-      while !Task.isCancelled, !self.isPopped, self.inAppPlaybackTarget == target, !self.seriesProgressDecided {
+      while !Task.isCancelled, !self.isPopped, self.inAppPlaybackTarget == target,
+        !self.seriesProgressDecided
+      {
         let loading = self.seriesProgressTask
         await loading?.value
         if Task.isCancelled || self.seriesProgressDecided { break }
@@ -2091,7 +2102,9 @@ class MediaDetailViewModel: ObservableObject {
         retried = true
         self.startWatchProgressLoad(target)
       }
-      guard !Task.isCancelled, !self.isPopped, self.inAppPlaybackTarget == target else { return nil }
+      guard !Task.isCancelled, !self.isPopped, self.inAppPlaybackTarget == target else {
+        return nil
+      }
       guard self.seriesProgressDecided else {
         throw PlaybackError.episodeUnavailable("读不到这部剧在媒体服务器上的观看记录，没法确定接着看哪一集，请稍后再试，或在集列表里选择要播的集")
       }

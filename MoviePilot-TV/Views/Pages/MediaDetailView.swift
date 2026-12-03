@@ -675,7 +675,7 @@ struct MediaDetailView: View {
   /// 按钮行里会在加载后改变的内容：播放、跳转媒体库按钮出现，播放写上文字，订阅状态变化。变化时其余按钮平滑让位。
   private var heroButtonsAnimationKey: HeroButtonsAnimationKey {
     HeroButtonsAnimationKey(
-      showsPlay: viewModel.inAppPlaybackTarget != nil,
+      showsPlay: viewModel.inAppPlaybackTarget != nil || viewModel.showsPlayButtonPlaceholder,
       playLabel: heroPlayLabel,
       showsLibraryApp: viewModel.libraryJumpState != .hidden,
       showsDouban: viewModel.doubanJumpButtonState != .hidden,
@@ -1411,6 +1411,9 @@ struct MediaDetailView: View {
     hasSeasonLoadError: Bool,
     isDetailFailed: Bool
   ) -> Bool {
+    // 等 TMDB 目标期间，来源详情的失败不代表目标会失败：按钮保持转圈；
+    // 目标落定后再按当前详情的失败状态决定是否停转。
+    if isAwaitingDetailTarget { return true }
     guard !isDetailFailed else { return false }
     if isDirect {
       return isEntryLoading || isDirectSubscriptionStatusPending
@@ -1418,7 +1421,7 @@ struct MediaDetailView: View {
     let seasonWaiting =
       isSeasonLoading
       || (!isSeasonDataLoaded && !hasSeasonLoadError && !isDetailFailed)
-    return isAwaitingDetailTarget || seasonWaiting
+    return seasonWaiting
   }
 
   /// 预载目标能直接复用时返回它：后端映射的目标，或条目本身没有编号时的名称目标。
@@ -1680,12 +1683,15 @@ struct MediaDetailView: View {
               // 点击已由 action 内 guard 忽略。
             }
 
-            if let playbackTarget = viewModel.inAppPlaybackTarget {
+            // 首页带入库快照时首帧先占位（禁用态），等原有详情流程核对出播放目标再启用；
+            // 没有快照的入口仍按原行为，目标确认后才出现。
+            let playbackTarget = viewModel.inAppPlaybackTarget
+            if playbackTarget != nil || viewModel.showsPlayButtonPlaceholder {
               // 进度读完前只有播放图标；读完一次写上：剧有集号时写集号，看到一半时前面加已播放进度条；
               // 电影看到一半是进度条和「继续播放」；其余是「播放」。
               let label = heroPlayLabel
               Button(action: {
-                guard allowsRequests, !isEntryLoading else { return }
+                guard allowsRequests, !isEntryLoading, let playbackTarget else { return }
                 playbackFocusHandoff.play(
                   returningTo: .detailHeader(routeID: routeID),
                   on: apiService.sessionScope.playbackCoordinator
@@ -1705,10 +1711,13 @@ struct MediaDetailView: View {
                 .foregroundStyle(.primary)
                 .opacity(isEntryLoading ? 0.35 : 1)
               }
+              // tvOS 上禁用按钮会退出焦点候选，占位能稳住布局；目标确认后自动变为可聚焦。
+              .disabled(playbackTarget == nil)
               .accessibilityLabel(label?.accessibilityLabel ?? "播放")
               .focused($focusedButton, equals: .play)
               .transition(.opacity)
-              .accessibilityValue(isEntryStillLoading || label == nil ? "加载中" : "")
+              .accessibilityValue(
+                isEntryStillLoading || playbackTarget == nil || label == nil ? "加载中" : "")
             }
 
             // TMDB Jump Button：完整详情有编号用完整详情，没有时卡片有编号才用卡片，

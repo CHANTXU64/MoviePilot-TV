@@ -495,6 +495,9 @@ nonisolated struct LibraryEntryCapabilities: Hashable, Sendable {
   var supportsInAppPlayback: Bool
   /// 是否支持「跳转媒体库」深链；nil 表示类型未知，不宣称支持，等详情页确认。
   var supportsAppLink: Bool?
+  /// 卡片自带的 App 深链（如 Plex 的 `plex://preplay`）：有它时详情页首帧直接可点，
+  /// 不再等 `/mediaserver/play`。没有 `item_id` 的 Plex 卡片靠这条保留跳转按钮。
+  var appLink: URL? = nil
 }
 
 nonisolated struct MediaInfo: Codable, Identifiable, Hashable {

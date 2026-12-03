@@ -1800,12 +1800,25 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
         isDetailFailed: false
       )
     )
-    // 详情加载失败：即使还在等目标也不转
-    XCTAssertFalse(
+    // 等目标期间来源详情失败：不代表目标会失败，继续转圈
+    XCTAssertTrue(
       MediaDetailView.headerSubscribeShowsLoadingIcon(
         isDirect: false,
         isEntryLoading: true,
         isAwaitingDetailTarget: true,
+        isDirectSubscriptionStatusPending: false,
+        isSeasonLoading: false,
+        isSeasonDataLoaded: true,
+        hasSeasonLoadError: false,
+        isDetailFailed: true
+      )
+    )
+    // 目标落定后详情仍失败：停转，显示失败提示
+    XCTAssertFalse(
+      MediaDetailView.headerSubscribeShowsLoadingIcon(
+        isDirect: false,
+        isEntryLoading: true,
+        isAwaitingDetailTarget: false,
         isDirectSubscriptionStatusPending: false,
         isSeasonLoading: false,
         isSeasonDataLoaded: true,
