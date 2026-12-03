@@ -428,7 +428,7 @@ nonisolated enum EpisodeTrialEnding: Codable, Equatable, Sendable {
   /// MoviePilot 跳过或没做完这次搜索，说明写明是哪种。
   case searchIncomplete(String)
   case organizationFailed
-  /// 跟不下去了：找不到下载记录、搜索记录，或下载任务不见了。说明写明是哪种。
+  /// 跟不下去了：找不到下载记录、搜索记录，下载任务不见了，或整理完成后一直没入库。说明写明是哪种。
   case lostTrack(String)
   /// 试看订阅在别处被删掉了。
   case removedElsewhere

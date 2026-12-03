@@ -25,6 +25,11 @@ final class EpisodeTrialService: ObservableObject {
   static let untrackable = EpisodeTrialProgress.concluded(.lostTrack("没有查到这一集的下载，可以重新试看"))
   static let batchLost = EpisodeTrialProgress.concluded(.lostTrack("MoviePilot 找不到这次试看搜索的记录，可以重新试看"))
   static let downloadGone = EpisodeTrialProgress.concluded(.lostTrack("一直没有等到这一集开始整理，可以重新试看"))
+  static let libraryWaitExpired = EpisodeTrialProgress.concluded(
+    .lostTrack("整理完成，但媒体库一直没有这一集，可以刷新媒体库后重新试看"))
+  /// 整理成功后等媒体服务器入库；连续这么久确认媒体服务器上没有这一集（读取失败、核对中不算）就结束试看，
+  /// 避免整理记录和文件在 MoviePilot 里被删掉后永远停在等待入库。
+  nonisolated static let libraryWaitLimit: TimeInterval = 30 * 60
   /// MoviePilot 每 5 分钟整理一次下载器里下完的任务；下载列表、整理队列和整理记录连续这么久都明确查不到，
   /// 就当下载任务已经不在了（比如在下载器里删掉了）。留半小时，整理积压或下载器晚标记下完时不至于过早放弃。
   nonisolated static let missingDownloadLimit: TimeInterval = 30 * 60
@@ -141,6 +146,8 @@ final class EpisodeTrialService: ObservableObject {
     var reconciled: EpisodeTrialProgress? = nil
     /// 整理成功时记录的文件位置：等待入库期间每次轮询都据此继续按路径扫描，超过兜底间隔再叫全库刷新。
     var libraryScanLocation: TransferredFileLocation? = nil
+    /// 等待入库期间，媒体服务器从什么时候起连续确认没有这一集；只在本会话有效。
+    var libraryMissingSince: Date? = nil
 
     private enum CodingKeys: String, CodingKey {
       case target, subscriptionID, isOwnTrial, missingEnding, notBefore, receipt, missingSince
@@ -711,6 +718,20 @@ final class EpisodeTrialService: ObservableObject {
       clearObservation(key)
       clearEnding(key)
       return ready
+    }
+    // 整理成功后在等入库：媒体服务器连续确认没有这一集时启动宽限，避免整理记录/文件被删后永远停在等待入库。
+    // .waitingForLibrary 每轮都会 fresh 查库；读取失败、还在核对或只认得不确定的文件都不计数。
+    if progress[key] == .waitingForLibrary, observations[key] != nil {
+      if library == .notOnServer {
+        let checkedAt = now()
+        let since = observations[key]?.libraryMissingSince ?? checkedAt
+        observations[key]?.libraryMissingSince = since
+        if checkedAt.timeIntervalSince(since) >= Self.libraryWaitLimit {
+          return conclude(key, Self.libraryWaitExpired)
+        }
+      } else {
+        observations[key]?.libraryMissingSince = nil
+      }
     }
     if let observation = observations[key] {
       // 用户按了「试看」，接上的别处下载也算本机发起的了。
@@ -1326,7 +1347,9 @@ final class EpisodeTrialService: ObservableObject {
     cancelOrganizeCheck(key)
     // 后台可能在这期间确认了整理成功：清「整理中」之前再看一次，已确认的等待入库优先。
     if let waiting = confirmedLibraryProgress(key, request: request) { return waiting }
-    observations[key]?.reconciled = nil
+    // 已确认整理中的状态不能先清掉：整理历史暂时读不出来时还要靠它继续 fresh 查库。
+    // 只有整理历史读全、队列读成功且下载查询没有失败，才有足够证据退出整理中。
+    let wasOrganizing = observations[key]?.reconciled?.stage == .organize
     let transfer = try await transferRecord(receipt: receipt, target: observation.target, operation: operation)
     if let record = transfer.record, record.status == true {
       try setMissingSince(nil, for: key)
@@ -1344,6 +1367,24 @@ final class EpisodeTrialService: ObservableObject {
       // 下载器暂时连不上时前台是从队列确认的整理中，也要记到回执上；下载器恢复后不能被季包进度覆盖。
       confirmOrganizing(key: key, receipt: receipt)
       return .organizing
+    }
+    if wasOrganizing {
+      // 整理失败的回执是明确结论，优先于“保留整理中”。
+      if transfer.record?.status == false {
+        return conclude(key, .concluded(.organizationFailed))
+      }
+      // 历史读取失败、队列没读成或下载查询失败时保留已确认阶段；
+      // 下一轮 .organizing 仍会 fresh 查媒体库，入库后直接变 ready。
+      guard Self.canLeaveOrganizing(
+        transferHistoryComplete: transfer.isComplete,
+        queueReadSucceeded: queue != nil,
+        downloadLookupFailed: downloads.failure != nil
+      ) else {
+        return .organizing
+      }
+      observations[key]?.reconciled = nil
+      observations[key]?.libraryScanLocation = nil
+      observations[key]?.libraryMissingSince = nil
     }
     if isLocalReceipt, let task = downloads.task {
       try setMissingSince(nil, for: key)
@@ -1470,7 +1511,10 @@ final class EpisodeTrialService: ObservableObject {
         } else if transfer.isComplete {
           // 队列确认这一集已退出，整理历史也读完了：不能再停在整理中。能查到同包任务就立刻回到下载快照；
           // 整理历史没读成时截至目前的证据不足，保留上次确认的「整理中」，下一轮再查。
-          await leaveOrganizing(key: key, receipt: receipt, target: target, operation: operation)
+          await leaveOrganizing(
+            key: key, receipt: receipt, target: target,
+            transferHistoryComplete: transfer.isComplete, queueReadSucceeded: true,
+            operation: operation)
         }
       }
     } catch is CancellationError {
@@ -1481,6 +1525,16 @@ final class EpisodeTrialService: ObservableObject {
 
   private func isCurrentDownload(key: String, receipt: DownloadReceipt) -> Bool {
     !isTornDown && observations[key]?.receipt?.hash == receipt.hash
+  }
+
+  /// 退出「整理中」的证据：整理历史读全、队列读成功，且下载查询没有失败。
+  /// 下载任务是否还在由调用方决定发布下载进度还是只清缓存。
+  nonisolated static func canLeaveOrganizing(
+    transferHistoryComplete: Bool,
+    queueReadSucceeded: Bool,
+    downloadLookupFailed: Bool
+  ) -> Bool {
+    transferHistoryComplete && queueReadSucceeded && !downloadLookupFailed
   }
 
   /// 后台核对不能因为保存失败就不推进界面；保存问题只记日志，下一轮完整对账会再写。
@@ -1510,6 +1564,7 @@ final class EpisodeTrialService: ObservableObject {
     guard !isTornDown, observations[key]?.receipt?.hash == receipt.hash, !isCancelling(key) else { return false }
     observations[key]?.reconciled = .waitingForLibrary
     observations[key]?.libraryScanLocation = location
+    observations[key]?.libraryMissingSince = nil
     progress[key] = .waitingForLibrary
     if let request {
       requestLibraryScan(key: key, context: request.playbackContext, file: location)
@@ -1533,6 +1588,7 @@ final class EpisodeTrialService: ObservableObject {
     else { return false }
     observations[key]?.reconciled = .organizing
     observations[key]?.libraryScanLocation = nil
+    observations[key]?.libraryMissingSince = nil
     progress[key] = .organizing
     return true
   }
@@ -1541,7 +1597,8 @@ final class EpisodeTrialService: ObservableObject {
   /// 能查到同包任务就立刻发布下载快照，不让卡片停在整理中；任务也不在时只清缓存，交给下一轮完整对账。
   /// 下载列表没查成时不假定任务已经消失，保留整理中再试。
   private func leaveOrganizing(
-    key: String, receipt: DownloadReceipt, target: EpisodeTrialTarget, operation: Operation
+    key: String, receipt: DownloadReceipt, target: EpisodeTrialTarget,
+    transferHistoryComplete: Bool, queueReadSucceeded: Bool, operation: Operation
   ) async {
     guard !isTornDown, observations[key]?.receipt?.hash == receipt.hash,
       observations[key]?.reconciled?.stage == .organize
@@ -1560,9 +1617,14 @@ final class EpisodeTrialService: ObservableObject {
     guard isCurrentDownload(key: key, receipt: receipt), observations[key]?.reconciled?.stage == .organize else {
       return
     }
-    guard downloads.task != nil || downloads.failure == nil else { return }
+    guard Self.canLeaveOrganizing(
+      transferHistoryComplete: transferHistoryComplete,
+      queueReadSucceeded: queueReadSucceeded,
+      downloadLookupFailed: downloads.failure != nil
+    ) else { return }
     observations[key]?.reconciled = nil
     observations[key]?.libraryScanLocation = nil
+    observations[key]?.libraryMissingSince = nil
     if let task = downloads.task, receipt.downloader != nil {
       progress[key] = downloadProgress(key, active: task, operation: operation)
     }

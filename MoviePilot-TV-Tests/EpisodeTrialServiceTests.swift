@@ -1309,6 +1309,59 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  /// 整理成功后媒体服务器一直确认没有这一集：超过宽限就结束，不再永远停在等待入库。
+  func testWaitingForLibraryEndsAfterConfirmedAbsence() async throws {
+    let clock = ClockBox()
+    try await withService(now: { clock.now }) { api, service, _, request in
+      _ = try await api.fetchEpisodeTrialDownloadClients()
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
+      backend.finishDownload("target-hash")
+      backend.organize("target-hash", succeeded: true)
+      let waiting = await service.refresh(request)
+      XCTAssertEqual(waiting, .waitingForLibrary)
+      // 第二轮才开始累计“连续确认没有”。
+      let started = await service.refresh(request)
+      XCTAssertEqual(started, .waitingForLibrary)
+
+      clock.advance(by: EpisodeTrialService.libraryWaitLimit + 1)
+      let expired = await service.refresh(request)
+      XCTAssertEqual(expired, EpisodeTrialService.libraryWaitExpired)
+    }
+  }
+
+  /// 读取失败、核对中或宽限未到都不结束；恢复确认没有后重新计时。
+  func testWaitingForLibraryDoesNotEndOnReadFailureOrBeforeLimit() async throws {
+    let clock = ClockBox()
+    let library = LibraryBox()
+    try await withService(
+      availability: { _, _ in library.value }, now: { clock.now }
+    ) { api, service, _, request in
+      _ = try await api.fetchEpisodeTrialDownloadClients()
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
+      backend.finishDownload("target-hash")
+      backend.organize("target-hash", succeeded: true)
+      _ = await service.refresh(request)
+      _ = await service.refresh(request)
+      clock.advance(by: EpisodeTrialService.libraryWaitLimit - 1)
+      let beforeLimit = await service.refresh(request)
+      XCTAssertEqual(beforeLimit, .waitingForLibrary)
+
+      library.value = .failed("媒体服务器读取失败")
+      clock.advance(by: 5 * 60)
+      let readFailure = await service.refresh(request)
+      XCTAssertEqual(readFailure, .waitingForLibrary, "读取失败不能算确认没有")
+
+      library.value = .notOnServer
+      let recovered = await service.refresh(request)
+      XCTAssertEqual(recovered, .waitingForLibrary, "恢复确认后重新计时")
+      clock.advance(by: EpisodeTrialService.libraryWaitLimit + 1)
+      let expired = await service.refresh(request)
+      XCTAssertEqual(expired, EpisodeTrialService.libraryWaitExpired)
+    }
+  }
+
   func testFrontDeskOrganizedEpisodeKeepsConfirmedLibraryState() async throws {
     let scans = LibraryScanRecorder()
     let clock = ClockBox()
@@ -1439,6 +1492,33 @@ final class EpisodeTrialServiceTests: XCTestCase {
         current = await service.refresh(request)
       }
       XCTAssertEqual(current, .downloadingResource(progress: 73))
+    }
+  }
+
+  /// 季包消失、整理历史暂时不可读、队列为空：已确认的整理中不能丢；
+  /// 下一轮继续 fresh 查库，媒体库入库后直接变 ready。
+  func testUnreadableHistoryAfterSeasonPackDisappearsKeepsOrganizingAndFindsLibrary() async throws {
+    let availability = CachedAvailabilityBox()
+    try await withService(availability: { _, fresh in availability.read(fresh: fresh) }) {
+      api, service, _, request in
+      _ = try await api.fetchEpisodeTrialDownloadClients()
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
+      backend.moveToQueue("target-hash", keepDownloading: true)
+      _ = await service.refresh(request)
+      try await waitUntil { service.progress[request.key] == .organizing }
+
+      // 季包消失；整理记录其实已成功但暂时读不出来；队列已空。
+      backend.organize("target-hash", succeeded: true)
+      backend.failTransferHistory(true)
+      let organizing = await service.refresh(request)
+      XCTAssertEqual(organizing, .organizing, "历史读不出来时不能把已确认的整理中清掉")
+      XCTAssertEqual(service.progress[request.key], .organizing)
+
+      // 媒体库已经入库：下一轮必须 fresh 查库，不能沿用旧的 notOnServer 缓存。
+      availability.live = .playable(server: "测试媒体库")
+      let ready = await service.refresh(request)
+      XCTAssertEqual(ready, .ready(server: "测试媒体库"))
     }
   }
 
@@ -2761,6 +2841,18 @@ private final class FreshReads {
 }
 
 /// 测试改变的媒体库结果，后台跟踪的等待里会改它。
+/// 模拟媒体库查询缓存：fresh 时才把 live 值写进缓存，非 fresh 沿用旧值。
+@MainActor
+private final class CachedAvailabilityBox {
+  var live: EpisodeAvailability = .notOnServer
+  private var cached: EpisodeAvailability = .notOnServer
+
+  func read(fresh: Bool) -> EpisodeAvailability {
+    if fresh { cached = live }
+    return cached
+  }
+}
+
 nonisolated private final class LibraryBox: @unchecked Sendable {
   private let lock = NSLock()
   private var stored: EpisodeAvailability = .notOnServer
