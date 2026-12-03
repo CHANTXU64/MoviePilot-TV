@@ -50,23 +50,50 @@ nonisolated enum TMDBDetailOpenPolicy {
   }
 }
 
+/// 一次识别动作的发布来源：进度、未识别弹窗和跳转共用同一份页面归属。
+/// 来源 token 失效（离页、切换 Tab、目标交接）后，旧动作不再能发布任何用户可见结果。
+@MainActor
+struct MediaActionSource {
+  weak var coordinator: ImageNavigationCoordinator?
+  let token: ImageNavigationSourceToken
+
+  var isCurrent: Bool {
+    coordinator?.isCurrent(token) ?? false
+  }
+}
+
+/// 识别动作的归属单位。Handler 只按它统计进度；弹窗发布前再核对来源是否仍有效。
+@MainActor
+final class MediaActionAttempt {
+  // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
+  nonisolated deinit {}
+
+  let id = UUID()
+  let source: MediaActionSource?
+  fileprivate var isFinished = false
+
+  init(source: MediaActionSource?) {
+    self.source = source
+  }
+
+  var canPublish: Bool {
+    !isFinished && (source?.isCurrent ?? true)
+  }
+}
+
 @MainActor
 class MediaActionHandler: ObservableObject {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  /// 默认打开详情时等待后端确认 TMDB 目标的上限；超过就打开原来源详情页。
+  /// 默认打开详情时等待后端确认 TMDB 目标的上限；超过就显示原来源详情页。
   nonisolated static let defaultOpenRecognitionTimeout: Duration = .seconds(10)
-
-  /// 一次按导航栈发起的默认详情打开。新点击取代旧等待，不同栈互不阻塞。
-  private struct OpenAttempt {
-    let id: UUID
-    let task: Task<ImageNavigationEntry?, Never>
-  }
 
   private let apiService: APIService
   private let openRecognitionTimeout: Duration
-  private var openAttempts: [UUID: OpenAttempt] = [:]
+
+  private var activeAttempts: [UUID: MediaActionAttempt] = [:]
+  private var coordinatorObservations: [UUID: AnyCancellable] = [:]
 
   init(
     apiService: APIService = .shared,
@@ -76,18 +103,81 @@ class MediaActionHandler: ObservableObject {
     self.openRecognitionTimeout = openRecognitionTimeout
   }
 
-  @Published var isRecognizingTmdb = false
+  /// 任一识别动作仍在进行。多个动作重叠时保持为真，先结束的动作不会关掉后一个的进度。
+  @Published private(set) var isRecognizingTmdb = false
   @Published var showTMDBNotFoundAlert = false
 
   func cancelPresentation() {
     showTMDBNotFoundAlert = false
   }
 
-  /// 打开媒体详情的默认入口：豆瓣、Bangumi、AniList 条目先请后端确认 TMDB 目标（最多等
-  /// `openRecognitionTimeout`），确认到就打开 TMDB 详情页；确认不到、失败或超时就打开原来源详情页。
-  /// 默认入口只接受条目自带的 TMDB 编号或后端确认的共享映射/按需查找，不用名称识别猜测。
-  /// 需要后端的共享 TMDB 映射与按需识别/上报能力（v3.2.9 起）；
-  /// 设置关闭、能力不足、合集、音乐和主来源不是这些站点的条目仍直接打开原条目。
+  // MARK: - 识别动作归属
+
+  /// 每次识别各自计数；不做按入口去重。重复导航由各入口的 source token /
+  /// 按钮单飞状态拦截，按条目去重反而会把同名不同年份的两张卡合并掉。
+  func beginRecognition(source: MediaActionSource?) -> MediaActionAttempt {
+    let attempt = MediaActionAttempt(source: source)
+    activeAttempts[attempt.id] = attempt
+    observeCoordinatorIfNeeded(source?.coordinator)
+    updateRecognitionState()
+    return attempt
+  }
+
+  func endRecognition(_ attempt: MediaActionAttempt) {
+    guard activeAttempts.removeValue(forKey: attempt.id) != nil else { return }
+    attempt.isFinished = true
+    updateRecognitionState()
+    pruneCoordinatorObservation(coordinator: attempt.source?.coordinator)
+  }
+
+  private func updateRecognitionState() {
+    let isActive = !activeAttempts.isEmpty
+    guard isRecognizingTmdb != isActive else { return }
+    isRecognizingTmdb = isActive
+  }
+
+  /// 来源栈变化后旧动作失去发布资格：进度撤下，后续不再弹窗或抢先跳转。
+  private func observeCoordinatorIfNeeded(_ coordinator: ImageNavigationCoordinator?) {
+    guard let coordinator else { return }
+    let key = coordinator.id
+    guard coordinatorObservations[key] == nil else { return }
+    coordinatorObservations[key] = coordinator.objectWillChange
+      .sink { [weak self, weak coordinator] _ in
+        Task { @MainActor in
+          guard let self, let coordinator else { return }
+          self.invalidateAttempts(for: coordinator)
+        }
+      }
+  }
+
+  private func invalidateAttempts(for coordinator: ImageNavigationCoordinator) {
+    let stale = activeAttempts.values.filter { attempt in
+      guard let source = attempt.source, source.coordinator === coordinator else { return false }
+      return !source.isCurrent
+    }
+    for attempt in stale {
+      endRecognition(attempt)
+    }
+  }
+
+  private func pruneCoordinatorObservation(coordinator: ImageNavigationCoordinator?) {
+    guard let coordinator else { return }
+    let key = coordinator.id
+    guard
+      !activeAttempts.values.contains(where: {
+        $0.source?.coordinator === coordinator
+      })
+    else { return }
+    coordinatorObservations.removeValue(forKey: key)?.cancel()
+  }
+
+  // MARK: - 打开媒体详情
+
+  /// 打开媒体详情的默认入口：按下立即推入详情页。
+  ///
+  /// 后端已经给出 TMDB 目标的条目（含焦点预载确认、电影自带编号）同步推入目标，行为不变。
+  /// 还需要后端确认的条目先推入原来源详情，确认任务归该导航条目所有：
+  /// 确认到就把同一 entry 的呈现目标切到 TMDB；确认不到、失败、超时或离页就保持原来源。
   @discardableResult
   func openMediaDetail(
     _ item: MediaInfo,
@@ -95,108 +185,94 @@ class MediaActionHandler: ObservableObject {
     sourceToken: ImageNavigationSourceToken,
     loadingPosterURL: URL? = nil
   ) async -> ImageNavigationEntry? {
-    let coordinatorID = coordinator.id
-    // 新点击立即取代同一导航栈里还在等待的旧动作；旧结果由 sourceToken 丢弃。
-    openAttempts[coordinatorID]?.task.cancel()
-
-    let attemptID = UUID()
-    let task = Task<ImageNavigationEntry?, Never> { @MainActor [weak self] in
-      guard let self else { return nil }
-      return await self.performOpen(
-        item,
-        in: coordinator,
-        sourceToken: sourceToken,
-        attemptID: attemptID,
-        loadingPosterURL: loadingPosterURL
-      )
-    }
-    // 来源页离开、切标签或栈失效时，结束还在等待的回调；不再让进度提示留在新页面上。
-    let observation = coordinator.objectWillChange.sink { [weak coordinator] _ in
-      Task { @MainActor in
-        guard let coordinator, !coordinator.isCurrent(sourceToken) else { return }
-        task.cancel()
-      }
-    }
-    openAttempts[coordinatorID] = OpenAttempt(id: attemptID, task: task)
-    let entry = await withTaskCancellationHandler {
-      await task.value
-    } onCancel: {
-      task.cancel()
-    }
-    observation.cancel()
-    if openAttempts[coordinatorID]?.id == attemptID {
-      openAttempts[coordinatorID] = nil
-    }
-    return entry
-  }
-
-  private func performOpen(
-    _ item: MediaInfo,
-    in coordinator: ImageNavigationCoordinator,
-    sourceToken: ImageNavigationSourceToken,
-    attemptID: UUID,
-    loadingPosterURL: URL?
-  ) async -> ImageNavigationEntry? {
-    // 同栈后一次点击会取消前一次的内层任务；被取消的任务不得再抢先入栈。
     guard !Task.isCancelled, coordinator.isCurrent(sourceToken) else { return nil }
     let sessionSnapshot = apiService.sessionSnapshot()
     let posterURL = loadingPosterURL ?? item.imageURLs.poster
 
-    let isDefaultOpenEnabled = SystemViewModel.shouldDefaultOpenTMDBDetail
-    let hasRecognitionReporting = apiService.supportsTMDBRecognitionReporting
     switch TMDBDetailOpenPolicy.decision(
       for: item,
-      isEnabled: isDefaultOpenEnabled,
-      hasRecognitionReporting: hasRecognitionReporting
+      isEnabled: SystemViewModel.shouldDefaultOpenTMDBDetail,
+      hasRecognitionReporting: apiService.supportsTMDBRecognitionReporting
     ) {
     case .openSource:
       return pushIfCurrent(item, posterURL: posterURL, sourceToken: sourceToken, in: coordinator)
 
     case .openTMDB(let tmdbId):
-      // 焦点预载已经切到确认过的 TMDB 目标时直接复用，包括映射给出的季号。
+      // 焦点预载已经拿到后端确认的目标：直接入栈并复用同一个预载任务。
       if let target = apiService.mediaPreloader.confirmedTMDBTarget(for: item),
         TMDBDetailOpenPolicy.targetKeepsConfirmedSeason(target, for: item)
       {
         return pushIfCurrent(target, posterURL: posterURL, sourceToken: sourceToken, in: coordinator)
       }
-      // 来源季号不能直接当成 TMDB 季：先让后端确认；确认不到就回原来源页，避免打开另一季。
+      // 来源季号不能直接当成 TMDB 季：先推入来源页，由后端确认后再切换。
       if item.type == "电视剧", let season = item.season, season >= 0 {
-        let target = await resolveConfirmedTMDBTarget(
-          for: item, in: coordinator, attemptID: attemptID)
-        guard !Task.isCancelled, apiService.isSessionUnchanged(from: sessionSnapshot),
-          coordinator.isCurrent(sourceToken)
-        else { return nil }
-        // 关系确认了但没确认季号时也回原来源页，不替用户猜一季。
-        if let target, target.tmdbSeasonHint != nil {
-          return pushIfCurrent(target, posterURL: posterURL, sourceToken: sourceToken, in: coordinator)
-        }
-        return pushIfCurrent(item, posterURL: posterURL, sourceToken: sourceToken, in: coordinator)
+        return pushPendingDetail(
+          item,
+          in: coordinator,
+          sourceToken: sourceToken,
+          posterURL: posterURL,
+          sessionSnapshot: sessionSnapshot
+        )
       }
-      // 电影没有 TMDB 季；条目上残留的季号不能带进 TMDB 目标。
+      // 电影没有 TMDB 季；条目上残留的季号不能带进 TMDB 目标。编号直接来自卡片，视为已确认。
       var target = Self.tmdbJumpTarget(
         for: item, tmdbId: tmdbId,
         season: item.type == "电视剧" ? nil : .some(nil))
-      // 编号直接来自卡片自带的合法 tmdb_id：带上来源条目，目标页不必再识别一次。
       target.tmdbRouteOrigin = Self.routeOrigin(for: item, tmdbId: tmdbId)
       return pushIfCurrent(target, posterURL: posterURL, sourceToken: sourceToken, in: coordinator)
 
     case .recognize:
+      // 焦点预载已经拿到后端确认的目标（含没有 tmdb_id 的豆瓣条目）：直接入栈并复用任务。
       if let target = apiService.mediaPreloader.confirmedTMDBTarget(for: item),
         TMDBDetailOpenPolicy.targetKeepsConfirmedSeason(target, for: item)
       {
         return pushIfCurrent(target, posterURL: posterURL, sourceToken: sourceToken, in: coordinator)
       }
-      let target = await resolveConfirmedTMDBTarget(
-          for: item, in: coordinator, attemptID: attemptID)
-      guard !Task.isCancelled, apiService.isSessionUnchanged(from: sessionSnapshot),
-        coordinator.isCurrent(sourceToken)
-      else { return nil }
-      // 原来源页保留「TMDB详情页」入口：后端没确认到目标时用户仍可手动识别。
-      if let target, TMDBDetailOpenPolicy.targetKeepsConfirmedSeason(target, for: item) {
-        return pushIfCurrent(target, posterURL: posterURL, sourceToken: sourceToken, in: coordinator)
-      }
-      return pushIfCurrent(item, posterURL: posterURL, sourceToken: sourceToken, in: coordinator)
+      return pushPendingDetail(
+        item,
+        in: coordinator,
+        sourceToken: sourceToken,
+        posterURL: posterURL,
+        sessionSnapshot: sessionSnapshot
+      )
     }
+  }
+
+  private func pushPendingDetail(
+    _ item: MediaInfo,
+    in coordinator: ImageNavigationCoordinator,
+    sourceToken: ImageNavigationSourceToken,
+    posterURL: URL?,
+    sessionSnapshot: APIServiceSessionSnapshot
+  ) -> ImageNavigationEntry? {
+    guard
+      let entry = coordinator.push(
+        item,
+        loadingPosterURL: posterURL,
+        ifCurrent: sourceToken,
+        awaitsTargetResolution: true
+      )
+    else { return nil }
+
+    let apiService = self.apiService
+    let timeout = self.openRecognitionTimeout
+    coordinator.startDetailTargetResolution(entryID: entry.id) {
+      // 点击时的会话已失效时不要再发第一段映射查询；任务可能排队到刷新之后才开始。
+      guard apiService.isSessionUnchanged(from: sessionSnapshot), !Task.isCancelled else {
+        return nil
+      }
+      let target = await Self.resolveConfirmedTMDBTarget(
+        for: item, apiService: apiService, timeout: timeout,
+        sessionSnapshot: sessionSnapshot)
+      guard apiService.isSessionUnchanged(from: sessionSnapshot), !Task.isCancelled else {
+        return nil
+      }
+      guard let target,
+        TMDBDetailOpenPolicy.targetKeepsConfirmedSeason(target, for: item)
+      else { return nil }
+      return target
+    }
+    return entry
   }
 
   /// 所有默认入口的入栈都经过这里：任务已被后一次点击取消时直接放弃。
@@ -211,20 +287,20 @@ class MediaActionHandler: ObservableObject {
       target, loadingPosterURL: posterURL, ifCurrent: sourceToken)
   }
 
-  /// 只向后端要确认过的 TMDB 目标，最多等 `openRecognitionTimeout`；不在这里做名称识别。
-  private func resolveConfirmedTMDBTarget(
+  /// 只向后端要确认过的 TMDB 目标，最多等 `timeout`；不在这里做名称识别。
+  private static func resolveConfirmedTMDBTarget(
     for item: MediaInfo,
-    in coordinator: ImageNavigationCoordinator,
-    attemptID: UUID
+    apiService: APIService,
+    timeout: Duration,
+    sessionSnapshot: APIServiceSessionSnapshot
   ) async -> MediaInfo? {
-    coordinator.beginPreparingMediaDetail(attemptID: attemptID)
-    defer { coordinator.endPreparingMediaDetail(attemptID: attemptID) }
-    return await withTaskGroup(of: MediaInfo?.self) { group in
+    await withTaskGroup(of: MediaInfo?.self) { group in
       group.addTask {
-        (try? await Self.mappedTMDBTarget(for: item, apiService: self.apiService))?.target
+        (try? await Self.mappedTMDBTarget(
+          for: item, apiService: apiService, expectedSession: sessionSnapshot))?.target
       }
       group.addTask {
-        try? await Task.sleep(for: self.openRecognitionTimeout)
+        try? await Task.sleep(for: timeout)
         return nil
       }
       let target = await group.next() ?? nil
@@ -277,14 +353,16 @@ class MediaActionHandler: ObservableObject {
 
   /// 快捷入口共用：可选识别、默认站点、标题回退都属于同一次动作。
   func subtitleSearchRequestUsingDefaultSites(
-    for item: MediaInfo, recognizeIfNeeded: Bool = false
+    for item: MediaInfo, recognizeIfNeeded: Bool = false,
+    attempt: MediaActionAttempt? = nil
   ) async -> SubtitleSearchRequest? {
     guard apiService.canAccess(.search), SubtitleSearchRequest.supportsSubtitleSearch(item) else { return nil }
     let snapshot = apiService.sessionSnapshot()
     var target = item
     if recognizeIfNeeded, item.identity == nil,
       let recognized = await getTMDBJumpTarget(
-        for: item, notifyWhenUnrecognized: false, useSharedMapping: false)
+        for: item, notifyWhenUnrecognized: false, useSharedMapping: false,
+        attempt: attempt)
     {
       target = recognized
     }
@@ -324,8 +402,15 @@ class MediaActionHandler: ObservableObject {
     notifyWhenUnrecognized: Bool = true,
     useSharedMapping: Bool = true,
     mappingMedia: MediaInfo? = nil,
-    routeSourceSeason: Int? = nil
+    routeSourceSeason: Int? = nil,
+    attempt: MediaActionAttempt? = nil
   ) async -> MediaInfo? {
+    let actionAttempt = attempt ?? beginRecognition(source: nil)
+    let ownsAttempt = attempt == nil
+    defer {
+      if ownsAttempt { endRecognition(actionAttempt) }
+    }
+
     let snapshot = apiService.sessionSnapshot()
     let validTargetTmdbId = MediaIdentifier.validNumericIdentifier(targetTmdbId)
     let validItemTmdbId = MediaIdentifier.validNumericIdentifier(item.tmdb_id)
@@ -341,9 +426,6 @@ class MediaActionHandler: ObservableObject {
     }
 
     if tmdbIdToUse == nil {
-      isRecognizingTmdb = true
-      defer { isRecognizingTmdb = false }
-
       // 先用映射关系；映射没有结果（含查找失败）时，照旧按名称识别。
       if useSharedMapping {
         do {
@@ -381,7 +463,8 @@ class MediaActionHandler: ObservableObject {
 
     guard let tmdbId = tmdbIdToUse else {
       // 识别确实无匹配。但「搜索资源」这类调用方会自愈为标题搜索，弹窗只会拦住用户（F-122）。
-      if notifyWhenUnrecognized {
+      // 旧动作在离页或切换 Tab 后才返回时，不能再把弹窗补到新页面上。
+      if notifyWhenUnrecognized, actionAttempt.canPublish {
         showTMDBNotFoundAlert = true
       }
       return nil
@@ -408,9 +491,17 @@ class MediaActionHandler: ObservableObject {
   /// 返回 nil 表示映射这条路没有结果（含查询失败），调用方改用名称识别；只抛出取消。
   static func mappedTMDBTarget(
     for item: MediaInfo,
-    apiService: APIService
+    apiService: APIService,
+    expectedSession: APIServiceSessionSnapshot? = nil
   ) async throws -> TMDBTargetResolution? {
-    let snapshot = apiService.sessionSnapshot()
+    // 默认入口把点击时的快照传进来：确认任务排队到凭据刷新之后才真正执行时，
+    // 不要在子任务里重新取新会话后发出旧动作的请求。
+    if let expectedSession,
+      !apiService.isSessionUnchanged(from: expectedSession)
+    {
+      return nil
+    }
+    let snapshot = expectedSession ?? apiService.sessionSnapshot()
     do {
       if let target = try await sharedTMDBTarget(for: item, apiService: apiService) {
         return target

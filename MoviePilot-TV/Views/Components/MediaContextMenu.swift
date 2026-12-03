@@ -101,7 +101,11 @@ struct MediaContextMenuItems: View {
         // 不依赖预加载状态，按钮永远可点，避免菜单状态不刷新的问题
         Button {
           let navigationSource = navigationCoordinator.sourceToken()
+          let actionSource = MediaActionSource(
+            coordinator: navigationCoordinator, token: navigationSource)
           Task {
+            let attempt = mediaActionHandler.beginRecognition(source: actionSource)
+            defer { mediaActionHandler.endRecognition(attempt) }
             // 优先传入预加载的映射目标或 tmdbId，避免重复网络请求
             // ⚠️ 此处在 Button 操作中（非 body 渲染），可安全使用 getTask
             let preloadTask = APIService.shared.mediaPreloader.getTask(for: item)
@@ -122,7 +126,8 @@ struct MediaContextMenuItems: View {
                 for: targetMedia,
                 targetTmdbId: preloadedTmdbId,
                 mappingMedia: MediaActionHandler.mappingMedia(for: detail, card: item),
-                routeSourceSeason: MediaActionHandler.routeSourceSeason(for: detail, card: item)
+                routeSourceSeason: MediaActionHandler.routeSourceSeason(for: detail, card: item),
+                attempt: attempt
               )
             }
             if let target {

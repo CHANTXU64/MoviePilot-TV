@@ -34,7 +34,10 @@ struct MediaDetailContainerView: View {
   @ObservedObject var imageLifecycle: PageImageLifecycle
   let presentationStyle: MediaDetailPresentationStyle
   let allowsRequests: Bool
+  /// 默认详情入口正在确认 TMDB 目标：只显示来源海报和骨架，页面级请求等目标落定再启动。
+  let isAwaitingDetailTarget: Bool
   let onInitialContentReady: () -> Void
+  let onEntryFocusReady: () -> Void
 
   /// 预加载任务：在 init 中立即获取/创建，确保首帧就有数据
   /// 非 Optional，消除 if let 条件分支导致的视图结构变化
@@ -48,7 +51,9 @@ struct MediaDetailContainerView: View {
     loadingPosterURL: URL? = nil,
     presentationStyle: MediaDetailPresentationStyle = .standard,
     allowsRequests: Bool = true,
-    onInitialContentReady: @escaping () -> Void = {}
+    isAwaitingDetailTarget: Bool = false,
+    onInitialContentReady: @escaping () -> Void = {},
+    onEntryFocusReady: @escaping () -> Void = {}
   ) {
     self.media = media
     self.routeID = routeID
@@ -56,7 +61,9 @@ struct MediaDetailContainerView: View {
     self.imageLifecycle = imageLifecycle
     self.presentationStyle = presentationStyle
     self.allowsRequests = allowsRequests
+    self.isAwaitingDetailTarget = isAwaitingDetailTarget
     self.onInitialContentReady = onInitialContentReady
+    self.onEntryFocusReady = onEntryFocusReady
     // task 由导航 entry 在 Push 时取得；转场重求值不能创建无 owner task。
     preloadTask.cancelImageWarm()
     _preloadTask = State(wrappedValue: preloadTask)
@@ -95,7 +102,9 @@ struct MediaDetailContainerView: View {
       loadingPosterURL: loadingPosterURL,
       presentationStyle: presentationStyle,
       allowsRequests: allowsRequests,
-      onInitialContentReady: onInitialContentReady
+      isAwaitingDetailTarget: isAwaitingDetailTarget,
+      onInitialContentReady: onInitialContentReady,
+      onEntryFocusReady: onEntryFocusReady
     )
   }
 }
@@ -109,7 +118,9 @@ private struct MediaDetailContainerContent: View {
   @ObservedObject var imageLifecycle: PageImageLifecycle
   let presentationStyle: MediaDetailPresentationStyle
   let allowsRequests: Bool
+  let isAwaitingDetailTarget: Bool
   let onInitialContentReady: () -> Void
+  let onEntryFocusReady: () -> Void
 
   /// 第二页首行内容是否已就绪（由 MediaDetailView 回写）
   @State private var isContentReady = false
@@ -126,7 +137,9 @@ private struct MediaDetailContainerContent: View {
     loadingPosterURL transitionPosterURL: URL?,
     presentationStyle: MediaDetailPresentationStyle,
     allowsRequests: Bool,
-    onInitialContentReady: @escaping () -> Void
+    isAwaitingDetailTarget: Bool,
+    onInitialContentReady: @escaping () -> Void,
+    onEntryFocusReady: @escaping () -> Void
   ) {
     self.media = media
     self.preloadTask = preloadTask
@@ -134,12 +147,17 @@ private struct MediaDetailContainerContent: View {
     self.imageLifecycle = imageLifecycle
     self.presentationStyle = presentationStyle
     self.allowsRequests = allowsRequests
+    self.isAwaitingDetailTarget = isAwaitingDetailTarget
     self.onInitialContentReady = onInitialContentReady
+    self.onEntryFocusReady = onEntryFocusReady
     _isContentReady = State(
       initialValue: presentationStyle == .direct && preloadTask.fullDetail != nil
     )
-    // 在 init 中判断，确保第一帧 isReady 就正确
-    _wasPreloaded = State(initialValue: preloadTask.isDetailReady)
+    // 在 init 中判断，确保第一帧 isReady 就正确。
+    // 确认期间详情页先用来源卡片信息初始化；来源预载已就绪也必须等目标落定、完整详情应用后再揭示，
+    // 否则会在加载封面撤掉的那一帧先露出卡片版内容。
+    _wasPreloaded = State(
+      initialValue: isAwaitingDetailTarget ? false : preloadTask.isDetailReady)
     _loadingPosterURL = State(
       initialValue: transitionPosterURL ?? media.imageURLs.poster
     )
@@ -147,7 +165,9 @@ private struct MediaDetailContainerContent: View {
 
   /// 冷加载在完整详情的首行准备好后结束入口加载态。
   private var isReady: Bool {
-    MediaDetailLoadingCover.isReady(
+    // 默认入口还在确认 TMDB 目标：保持来源海报和骨架，目标落定前不揭示任何一版详情。
+    guard !isAwaitingDetailTarget else { return false }
+    return MediaDetailLoadingCover.isReady(
       fullDetailLoaded: preloadTask.fullDetail != nil,
       usesLoadingTransition: presentationStyle.usesLoadingTransition,
       wasPreloaded: wasPreloaded,
@@ -158,6 +178,8 @@ private struct MediaDetailContainerContent: View {
 
   private var loadingStatusMessage: String? {
     if !allowsRequests { return "正在验证登录状态…" }
+    // 确认期间的来源详情失败不代表目标失败，不能在加载画面上报错或提示重试。
+    if isAwaitingDetailTarget { return nil }
     if preloadTask.isDetailFailed {
       guard let reason = preloadTask.detailFailureReason else { return "无法加载详情，请返回后重试" }
       return "无法加载详情（\(reason)），请返回后重试" }
@@ -165,7 +187,9 @@ private struct MediaDetailContainerContent: View {
   }
 
   private var tmdbPreloadTarget: MediaInfo? {
-    MediaDetailContainerView.tmdbPreloadTarget(
+    // 确认期间不预载来源页的辅助目标：目标落定后由目标页自己决定。
+    guard !isAwaitingDetailTarget else { return nil }
+    return MediaDetailContainerView.tmdbPreloadTarget(
       for: media,
       fullDetail: preloadTask.fullDetail,
       recognizedTmdbId: preloadTask.tmdbId,
@@ -174,7 +198,8 @@ private struct MediaDetailContainerContent: View {
   }
 
   private var detailForTMDBMatch: MediaInfo? {
-    guard allowsRequests, navigationCoordinator.isStackInteractive,
+    guard allowsRequests, !isAwaitingDetailTarget,
+      navigationCoordinator.isStackInteractive,
       navigationCoordinator.topEntryID == routeID, preloadTask.isTmdbRecognitionFinished
     else { return nil }
     return preloadTask.fullDetail
@@ -183,22 +208,28 @@ private struct MediaDetailContainerContent: View {
   var body: some View {
     // 渐进渲染：完整详情未到先用卡片媒体，真实内容首帧即可显示稳定部分，
     // 不存在「已显示→闪成占位→闪回」的整块遮罩。
+    // 确认期间固定用来源卡片信息，避免来源完整详情先应用、随后又被目标替换。
+    let visibleMedia: MediaInfo =
+      isAwaitingDetailTarget ? media : (preloadTask.fullDetail ?? media)
     MediaDetailView(
-      detail: preloadTask.fullDetail ?? media,
+      detail: visibleMedia,
       routeMedia: media,
       libraryItemHint: media.libraryItemHint,
       tmdbRouteOrigin: media.tmdbRouteOrigin,
       initialEpisodeSeason: MediaDetailEpisodeSeasons.initialSeason(
-        for: preloadTask.fullDetail ?? media, routeMedia: media),
+        for: visibleMedia, routeMedia: media),
       preloadTask: preloadTask,
       isContentReady: $isContentReady,
       routeID: routeID,
+      pageMediaID: media.id,
       imageLifecycle: imageLifecycle,
       loadingPosterURL: loadingPosterURL,
       presentationStyle: presentationStyle,
       allowsRequests: allowsRequests,
+      allowsPageRequests: !isAwaitingDetailTarget,
       isEntryLoading: !isReady,
-      entryStatusMessage: loadingStatusMessage
+      entryStatusMessage: loadingStatusMessage,
+      onEntryFocusReady: onEntryFocusReady
     )
     .onAppear { reportInitialContentReady() }
     .onChange(of: preloadTask.fullDetail) { _, _ in reportInitialContentReady() }

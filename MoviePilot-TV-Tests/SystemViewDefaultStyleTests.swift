@@ -919,7 +919,10 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     let container = try Self.source(at: "MoviePilot-TV/Views/Pages/MediaDetailContainerView.swift")
 
     // 渐进渲染：容器立即渲染详情页，完整详情未到先用卡片媒体；不再整块遮罩交叉淡入。
-    XCTAssertTrue(container.contains("detail: preloadTask.fullDetail ?? media"))
+    XCTAssertTrue(
+      container.contains("isAwaitingDetailTarget ? media : (preloadTask.fullDetail ?? media)"))
+    XCTAssertTrue(container.contains("guard !isAwaitingDetailTarget else { return false }"))
+    XCTAssertTrue(container.contains("allowsPageRequests: !isAwaitingDetailTarget"))
     XCTAssertTrue(container.contains("isEntryLoading: !isReady"))
     XCTAssertTrue(container.contains("MediaDetailLoadingCover.isReady("))
     XCTAssertFalse(container.contains("MediaLoadingView("))
@@ -949,6 +952,21 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     // 不预填卡片简介/评分。
     XCTAssertFalse(container.contains("media.overview"))
     XCTAssertFalse(container.contains("media.vote_average"))
+  }
+
+  func testDelayedRecognitionProgressStaysLightAndNonBlockingInSource() throws {
+    let indicators = try Self.source(
+      at: "MoviePilot-TV/Views/Components/LoadingIndicators.swift")
+    let modifier = try Self.source(
+      at: "MoviePilot-TV/Views/Components/MediaActionModifier.swift")
+
+    XCTAssertEqual(DelayedProgressOverlay.delay, .milliseconds(800))
+    XCTAssertTrue(indicators.contains("struct DelayedProgressOverlay"))
+    XCTAssertTrue(indicators.contains(".allowsHitTesting(false)"))
+    XCTAssertTrue(indicators.contains(#"accessibilityLabel("正在识别媒体信息")"#))
+    XCTAssertTrue(modifier.contains("DelayedProgressOverlay(isActive: handler.isRecognizingTmdb)"))
+    XCTAssertFalse(modifier.contains(#"BlockingProgressOverlay(text: "正在识别媒体信息…")"#))
+    XCTAssertFalse(modifier.contains("mediaDetailPreparingOverlay"))
   }
 
   func testSystemViewModelRechecksPermissionBeforePublishingCustomRules() throws {

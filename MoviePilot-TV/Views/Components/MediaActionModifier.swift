@@ -11,9 +11,8 @@ struct MediaActionModifier: ViewModifier {
         Text("未识别到此媒体的TMDB信息")
       }
       .overlay {
-        if handler.isRecognizingTmdb {
-          BlockingProgressOverlay(text: "正在识别媒体信息…")
-        }
+        // 次要识别入口仍原地等待，但不再用全屏压暗遮罩挡住页面：短等待不出现，超过延迟只给一个轻量转圈。
+        DelayedProgressOverlay(isActive: handler.isRecognizingTmdb)
       }
   }
 }
@@ -21,14 +20,5 @@ struct MediaActionModifier: ViewModifier {
 extension View {
   func mediaActionAlerts() -> some View {
     modifier(MediaActionModifier())
-  }
-
-  /// 默认详情入口的等待遮罩只挂在发起等待的导航栈上，不能由根视图全局显示。
-  func mediaDetailPreparingOverlay(isPreparing: Bool) -> some View {
-    overlay {
-      if isPreparing {
-        BlockingProgressOverlay(text: "正在识别媒体信息…")
-      }
-    }
   }
 }
