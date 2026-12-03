@@ -488,6 +488,15 @@ nonisolated struct TMDBRouteOrigin: Equatable, Hashable {
   }
 }
 
+/// 首页「最近添加」卡片带到详情页的按钮能力快照（只在本机导航时携带，不编码、不参与身份比较）。
+/// 详情页首帧据此判断播放 / 跳转按钮能否先出现，避免就绪后凭空出现。
+nonisolated struct LibraryEntryCapabilities: Hashable, Sendable {
+  /// 卡片所在服务器是否支持应用内播放（首页按服务器配置算好）。
+  var supportsInAppPlayback: Bool
+  /// 是否支持「跳转媒体库」深链；nil 表示类型未知，不宣称支持，等详情页确认。
+  var supportsAppLink: Bool?
+}
+
 nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   struct ImageURLs: Hashable {
     let poster: URL?
@@ -581,6 +590,8 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   /// 从首页「最近添加」打开时，那张卡在媒体服务器上的条目（只在本机导航时带着，不编码、不参与身份比较）。
   /// MoviePilot 还没同步到这个条目时（入库查询查不到），详情页用它找到这份文件播放，起播前照常按编号核对。
   var libraryItemHint: MediaServerItemRef? = nil
+  /// 上面这张卡片带来的按钮能力快照（只在本机导航时带着，不编码、不参与身份比较）。
+  var libraryEntryCapabilities: LibraryEntryCapabilities? = nil
   /// 共享映射指定的 TMDB 季号，交给目标详情的剧集行选季。只在本机导航时携带。
   var tmdbSeasonHint: Int? = nil
   /// 这次导航来自哪个豆瓣 / Bangumi / AniList 条目（只在本机导航时携带，不编码）。

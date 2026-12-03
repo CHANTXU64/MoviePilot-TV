@@ -205,6 +205,7 @@ private struct MediaDetailContainerContent: View {
       detail: visibleMedia,
       routeMedia: media,
       libraryItemHint: media.libraryItemHint,
+      libraryEntryCapabilities: media.libraryEntryCapabilities,
       tmdbRouteOrigin: media.tmdbRouteOrigin,
       initialEpisodeSeason: MediaDetailEpisodeSeasons.initialSeason(
         for: visibleMedia, routeMedia: media),

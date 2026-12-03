@@ -595,7 +595,10 @@ class HomeViewModel: ObservableObject {
         let typed = MediaInfo(title: item.title, type: mediaType, year: item.subtitle)
         var target = MediaActionHandler.tmdbJumpTarget(for: typed, tmdbId: tmdbID)
         // 带上这份文件：MoviePilot 还没同步到它时，详情页仍能播放。
-        target.libraryItemHint = MediaServerItemRef(itemID: itemID, server: server)
+        if let entry = libraryEntrySnapshot(for: item, server: server) {
+          target.libraryItemHint = entry.ref
+          target.libraryEntryCapabilities = entry.capabilities
+        }
         return .detail(target)
       case .libraryOnly:
         return .play(.serverItem(serverName: server, itemID: itemID))
@@ -608,10 +611,31 @@ class HomeViewModel: ObservableObject {
       return nil
     }
     // 服务器暂时读不到时也带上这份文件：MoviePilot 还没同步到它、之后服务器恢复时，详情页仍能播放（起播前按编号核对）。
-    if let itemID = inAppPlaybackItemID(item, server: server) {
-      target.libraryItemHint = MediaServerItemRef(itemID: itemID, server: server)
+    // 只支持深链、不支持应用内播放的服务器（Plex 等）也带：详情页首帧据此先显示「跳转媒体库」。
+    if let entry = libraryEntrySnapshot(for: item, server: server) {
+      target.libraryItemHint = entry.ref
+      target.libraryEntryCapabilities = entry.capabilities
     }
     return .detail(target)
+  }
+
+  /// 详情页首帧按钮用的入库快照。只要卡片在媒体服务器上有条目 ID 就带上；
+  /// 能力按当前服务器配置算好，详情页首帧不用再等查询。
+  private func libraryEntrySnapshot(
+    for item: MediaServerPlayItem, server: String
+  ) -> (ref: MediaServerItemRef, capabilities: LibraryEntryCapabilities)? {
+    guard let itemID = trimmedNonEmpty([item.item_id?.value]) else { return nil }
+    // 类型未知时 isSupported(nil) 会返回 true；这里保留 nil，详情页按「未知」处理，不直接宣称支持。
+    let supportsAppLink = item.server_type.map {
+      MediaLibraryAppLink.isSupported(serverType: $0)
+    }
+    return (
+      MediaServerItemRef(itemID: itemID, server: server),
+      LibraryEntryCapabilities(
+        supportsInAppPlayback: inAppPlaybackItemID(item, server: server) != nil,
+        supportsAppLink: supportsAppLink
+      )
+    )
   }
 
   func posterFallbackURL(for item: MediaServerPlayItem, server: String) -> URL? {

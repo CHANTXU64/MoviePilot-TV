@@ -1731,6 +1731,127 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
     )
   }
 
+  /// 默认详情入口等 TMDB 目标期间，来源页的共享预载可能已经把来源分季拉回来；
+  /// 这时按钮不能停转，否则目标页重新加载分季时会变成「加载完又加载」两次变化。
+  @MainActor
+  func testHeaderSubscribeKeepsSpinningWhileAwaitingDetailTargetEvenIfSeasonDataLoaded() {
+    XCTAssertTrue(
+      MediaDetailView.headerSubscribeShowsLoadingIcon(
+        isDirect: false,
+        isEntryLoading: true,
+        isAwaitingDetailTarget: true,
+        isDirectSubscriptionStatusPending: false,
+        isSeasonLoading: false,
+        isSeasonDataLoaded: true,
+        hasSeasonLoadError: false,
+        isDetailFailed: false
+      )
+    )
+  }
+
+  @MainActor
+  func testHeaderSubscribeLoadingIconFollowsSeasonAndFailureStates() {
+    let base = (
+      isDirect: false,
+      isEntryLoading: false,
+      isAwaitingDetailTarget: false,
+      isDirectSubscriptionStatusPending: false,
+      isSeasonLoading: false,
+      isSeasonDataLoaded: true,
+      hasSeasonLoadError: false,
+      isDetailFailed: false
+    )
+    // 不等目标、分季已加载：定稿
+    XCTAssertFalse(
+      MediaDetailView.headerSubscribeShowsLoadingIcon(
+        isDirect: base.isDirect,
+        isEntryLoading: base.isEntryLoading,
+        isAwaitingDetailTarget: base.isAwaitingDetailTarget,
+        isDirectSubscriptionStatusPending: base.isDirectSubscriptionStatusPending,
+        isSeasonLoading: base.isSeasonLoading,
+        isSeasonDataLoaded: base.isSeasonDataLoaded,
+        hasSeasonLoadError: base.hasSeasonLoadError,
+        isDetailFailed: base.isDetailFailed
+      )
+    )
+    // 分季加载中：转圈
+    XCTAssertTrue(
+      MediaDetailView.headerSubscribeShowsLoadingIcon(
+        isDirect: false,
+        isEntryLoading: false,
+        isAwaitingDetailTarget: false,
+        isDirectSubscriptionStatusPending: false,
+        isSeasonLoading: true,
+        isSeasonDataLoaded: false,
+        hasSeasonLoadError: false,
+        isDetailFailed: false
+      )
+    )
+    // 分季加载失败：不转，显示警告图标
+    XCTAssertFalse(
+      MediaDetailView.headerSubscribeShowsLoadingIcon(
+        isDirect: false,
+        isEntryLoading: false,
+        isAwaitingDetailTarget: false,
+        isDirectSubscriptionStatusPending: false,
+        isSeasonLoading: false,
+        isSeasonDataLoaded: false,
+        hasSeasonLoadError: true,
+        isDetailFailed: false
+      )
+    )
+    // 详情加载失败：即使还在等目标也不转
+    XCTAssertFalse(
+      MediaDetailView.headerSubscribeShowsLoadingIcon(
+        isDirect: false,
+        isEntryLoading: true,
+        isAwaitingDetailTarget: true,
+        isDirectSubscriptionStatusPending: false,
+        isSeasonLoading: false,
+        isSeasonDataLoaded: true,
+        hasSeasonLoadError: false,
+        isDetailFailed: true
+      )
+    )
+    // 直订：页面加载中、订阅状态查询中分别转圈，都完成后定稿
+    XCTAssertTrue(
+      MediaDetailView.headerSubscribeShowsLoadingIcon(
+        isDirect: true,
+        isEntryLoading: true,
+        isAwaitingDetailTarget: false,
+        isDirectSubscriptionStatusPending: false,
+        isSeasonLoading: false,
+        isSeasonDataLoaded: false,
+        hasSeasonLoadError: false,
+        isDetailFailed: false
+      )
+    )
+    XCTAssertTrue(
+      MediaDetailView.headerSubscribeShowsLoadingIcon(
+        isDirect: true,
+        isEntryLoading: false,
+        isAwaitingDetailTarget: false,
+        isDirectSubscriptionStatusPending: true,
+        isSeasonLoading: false,
+        isSeasonDataLoaded: false,
+        hasSeasonLoadError: false,
+        isDetailFailed: false
+      )
+    )
+    XCTAssertFalse(
+      MediaDetailView.headerSubscribeShowsLoadingIcon(
+        isDirect: true,
+        isEntryLoading: false,
+        isAwaitingDetailTarget: false,
+        isDirectSubscriptionStatusPending: false,
+        isSeasonLoading: false,
+        isSeasonDataLoaded: true,
+        hasSeasonLoadError: false,
+        isDetailFailed: false
+      )
+    )
+  }
+
   /// 嵌套 seasonViewModel 的加载态变化必须冒泡到 MediaPreloadTask，详情页顶部按钮才会刷新。
   @MainActor
   func testPreloadTaskForwardsSeasonViewModelChanges() {
