@@ -450,8 +450,6 @@ private struct MediaSectionView: View {
     let actionSource = MediaActionSource(
       coordinator: navigationCoordinator, token: navigationSource)
     let loadingPosterURL = item.imageURLs().image
-    let cardImages = cardImageURLs(for: item, server: server)
-    let sourcePosterURLs = MediaDetailPlaceholderImage.urls(primary: cardImages.primary, fallback: cardImages.fallback)
     Task {
       let destination: HomeViewModel.CardDestination?
       if content == .continueWatching {
@@ -464,6 +462,9 @@ private struct MediaSectionView: View {
       }
       switch destination {
       case .detail(let target):
+        let cardImages = cardImageURLs(for: item, server: server)
+        let sourcePosterURLs = MediaDetailPlaceholderImage.urls(
+          primary: cardImages.primary, fallback: cardImages.fallback)
         navigationCoordinator.push(
           target, loadingPosterURL: loadingPosterURL, sourcePosterURLs: sourcePosterURLs,
           ifCurrent: navigationSource)

@@ -129,9 +129,11 @@ struct MediaContextMenuItems: View {
               )
             }
             if let target {
+              let images = item.imageURLs
               navigationCoordinator.push(
                 target,
-                loadingPosterURL: item.imageURLs.poster,
+                loadingPosterURL: images.poster,
+                sourcePosterURLs: MediaDetailPlaceholderImage.urls(for: images),
                 ifCurrent: navigationSource
               )
             }

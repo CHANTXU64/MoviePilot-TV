@@ -85,6 +85,25 @@ final class MediaDetailBackgroundPresentationTests: XCTestCase {
       )
     }
   }
+
+  func testRestoringBackdropInstallsImmediatelyWithoutInnerFade() {
+    let defaultDuration = MediaDetailView.heroBackdropFadeDuration
+    XCTAssertEqual(
+      MediaDetailBackgroundPresentation.backdropInstallFadeDuration(
+        defaultFadeDuration: defaultDuration, presentation: .initial),
+      defaultDuration
+    )
+    XCTAssertEqual(
+      MediaDetailBackgroundPresentation.backdropInstallFadeDuration(
+        defaultFadeDuration: defaultDuration, presentation: .displayed),
+      defaultDuration
+    )
+    XCTAssertEqual(
+      MediaDetailBackgroundPresentation.backdropInstallFadeDuration(
+        defaultFadeDuration: defaultDuration, presentation: .restoring),
+      0
+    )
+  }
 }
 
 @MainActor
@@ -477,6 +496,95 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
       configuration: service.imageConfigurationIdentity, backdropURL: nil, posterURLs: [],
       allowsRequests: true, hasResolvedDetail: false, detailFailed: task.isDetailFailed, hasLocalBackground: false))
     XCTAssertTrue(lifecycle.detailPlaceholder === poster, "详情失败后本地入口海报就是最终画面")
+  }
+
+  func testConfigurationChangeDropsStaleRemoteEntryPosterBeforeFallingBack() async throws {
+    let service = APIService.isolatedTestingInstance()
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    defer { coordinator.retire() }
+
+    let oldEntryURL = try XCTUnwrap(URL(string: "https://image.example.invalid/\(UUID().uuidString).jpg"))
+    let cache = KingfisherManager.shared.cache
+    let key = service.imageSource(for: oldEntryURL).cacheKey
+    let processor = MediaDetailPlaceholderImage.processor.identifier
+    let oldPortrait = makePoster(size: CGSize(width: 200, height: 320))
+    try await cache.store(oldPortrait, forKey: key, processorIdentifier: processor)
+    defer { cache.removeImage(forKey: key, processorIdentifier: processor) }
+    try await cache.removeImage(forKey: key, processorIdentifier: processor, fromDisk: false)
+
+    let newDetailURL = try writePoster(size: CGSize(width: 600, height: 400))
+    defer { try? FileManager.default.removeItem(at: newDetailURL) }
+    let media = MediaInfo(tmdb_id: 456, source: "themoviedb", title: "详情", type: "电影")
+    let lifecycle = coordinator.lifecycle(for: coordinator.push(media, loadingPosterURL: oldEntryURL))
+
+    let oldRequest = backgroundRequest(configuration: "old", backdropURL: temporaryPosterURL())
+    lifecycle.updateDetailBackground(oldRequest)
+    lifecycle.detailBackdropDidDisplay(for: oldRequest.backdrop)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .displayed)
+    XCTAssertNil(lifecycle.detailPlaceholder)
+
+    let posterShown = expectation(description: "配置切换后直接使用新配置海报，不重试旧远程入口地址")
+    let observer = lifecycle.$detailPlaceholder.compactMap { $0 }.first().sink { _ in posterShown.fulfill() }
+    lifecycle.updateDetailBackground(backgroundRequest(
+      configuration: "new", backdropURL: nil, posterURLs: [newDetailURL]))
+    await fulfillment(of: [posterShown], timeout: 5)
+    withExtendedLifetime(observer) {}
+
+    let placeholder = try XCTUnwrap(lifecycle.detailPlaceholder)
+    XCTAssertGreaterThan(placeholder.size.width, placeholder.size.height, "应加载新配置的横版海报，而非旧配置的竖版入口缓存")
+  }
+
+  func testDeferredEntryPosterUsesMemoryCacheWhenMediaLoadStarts() throws {
+    let service = APIService.isolatedTestingInstance()
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    defer { coordinator.retire() }
+    let remoteURL = try XCTUnwrap(URL(string: "https://image.example.invalid/\(UUID().uuidString).jpg"))
+    let warmImage = makePoster(size: CGSize(width: 200, height: 320))
+    let cache = KingfisherManager.shared.cache
+    let key = service.imageSource(for: remoteURL).cacheKey
+    let processor = MediaDetailPlaceholderImage.processor.identifier
+    cache.store(warmImage, forKey: key, processorIdentifier: processor, toDisk: false)
+    defer { cache.removeImage(forKey: key, processorIdentifier: processor, fromDisk: false) }
+
+    let media = MediaInfo(tmdb_id: 42, source: "themoviedb", title: "延后启动", type: "电影")
+    let entry = ImageNavigationEntry(route: .media(media), loadingPosterURL: remoteURL, presentationStyle: .direct)
+    coordinator.openExternal(entry, startsMediaLoad: false)
+    let lifecycle = coordinator.lifecycle(for: entry)
+    XCTAssertNil(lifecycle.detailPlaceholder, "登录验证完成前不读取远程入口缓存")
+
+    coordinator.startDeferredMediaLoads()
+    XCTAssertTrue(lifecycle.detailPlaceholder === warmImage, "延后加载放行后立即复用内存中的入口占位")
+  }
+
+  func testPlaceholderURLsHelperIncludesOriginalFallbackOnlyForMatchingPoster() throws {
+    let poster = try XCTUnwrap(URL(string: "https://image.example.invalid/w500/poster.jpg"))
+    let original = try XCTUnwrap(URL(string: "https://image.example.invalid/original/poster.jpg"))
+    let custom = try XCTUnwrap(URL(string: "https://image.example.invalid/custom/poster.jpg"))
+    let images = MediaInfo.ImageURLs(poster: poster, posterFallback: original, backdrop: nil)
+
+    XCTAssertEqual(MediaDetailPlaceholderImage.urls(for: images), [poster, original])
+    XCTAssertEqual(MediaDetailPlaceholderImage.urls(for: images, primary: custom), [custom])
+    XCTAssertEqual(
+      MediaDetailPlaceholderImage.urls(for: MediaInfo.ImageURLs(poster: original, posterFallback: original, backdrop: nil)),
+      [original]
+    )
+  }
+
+  func testCrossSourceJumpEntriesPassSourcePosterURLsInSource() throws {
+    let repositoryRoot = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let contextMenu = try String(contentsOf: repositoryRoot.appendingPathComponent(
+      "MoviePilot-TV/Views/Components/MediaContextMenu.swift"))
+    let detailView = try String(contentsOf: repositoryRoot.appendingPathComponent(
+      "MoviePilot-TV/Views/Pages/MediaDetailView.swift"))
+
+    XCTAssertTrue(contextMenu.contains("sourcePosterURLs: MediaDetailPlaceholderImage.urls(for: images)"))
+    XCTAssertEqual(
+      detailView.components(separatedBy: "sourcePosterURLs: MediaDetailPlaceholderImage.urls(for: images)").count - 1,
+      3,
+      "详情页头部 TMDB、豆瓣、来源三个跨源跳转入口都应传递 sourcePosterURLs"
+    )
   }
 
   private func temporaryPosterURL() -> URL {

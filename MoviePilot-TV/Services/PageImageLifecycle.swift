@@ -117,15 +117,36 @@ final class PageImageLifecycle: ObservableObject {
   ) {
     detailImageService = apiService
     entryPosterURLs = urls
-    guard startsMediaLoad || urls.first?.isFileURL == true else { return }
-    detailPlaceholder = cardPoster
-      ?? MediaDetailPlaceholderImage.cachedImage(for: urls, apiService: apiService)
-      ?? MediaDetailPlaceholderImage.localThumbnail(for: urls)
-    startEntryPosterLoad()
+    if let cardPoster {
+      detailPlaceholder = cardPoster
+      return
+    }
+    if startsMediaLoad,
+      let cached = MediaDetailPlaceholderImage.cachedImage(for: urls, apiService: apiService)
+    {
+      detailPlaceholder = cached
+      return
+    }
+    if let local = MediaDetailPlaceholderImage.localThumbnail(for: urls) {
+      detailPlaceholder = local
+      return
+    }
+    if startsMediaLoad {
+      loadDetailPoster(urls: entryPosterURLs)
+    }
   }
 
   fileprivate func startEntryPosterLoad() {
-    guard detailPlaceholder == nil, finalPosterFallbackURLs == nil else { return }
+    guard !isRemoved, detailBackdropPresentation == .initial, detailPlaceholder == nil,
+      finalPosterFallbackURLs == nil
+    else { return }
+    if let detailImageService,
+      let cached = MediaDetailPlaceholderImage.cachedImage(
+        for: entryPosterURLs, apiService: detailImageService)
+    {
+      detailPlaceholder = cached
+      return
+    }
     loadDetailPoster(urls: entryPosterURLs)
   }
 
@@ -134,7 +155,12 @@ final class PageImageLifecycle: ObservableObject {
     let previousBackdrop = backgroundRequest?.backdrop
     backgroundRequest = request
     if let previousBackdrop, previousBackdrop != request.backdrop {
-      if previousBackdrop.configuration != request.backdrop.configuration || finalPosterFallbackURLs != nil {
+      let configurationChanged = previousBackdrop.configuration != request.backdrop.configuration
+      if configurationChanged {
+        // 远程入口地址是按入栈时的图片配置生成的，配置切换后已过期；本地文件不受影响。
+        entryPosterURLs.removeAll { !$0.isFileURL }
+      }
+      if configurationChanged || finalPosterFallbackURLs != nil {
         resetDetailPosterLoad()
       }
       // 从第二页返回时继续等当前大图。新请求的结果决定何时结束等待。

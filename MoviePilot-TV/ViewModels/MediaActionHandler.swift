@@ -211,12 +211,11 @@ class MediaActionHandler: ObservableObject {
   ) async -> ImageNavigationEntry? {
     guard !Task.isCancelled, coordinator.isCurrent(sourceToken) else { return nil }
     let sessionSnapshot = apiService.sessionSnapshot()
-    let posterURL = loadingPosterURL ?? item.imageURLs.poster
+    let images = item.imageURLs
+    let posterURL = loadingPosterURL ?? images.poster
     // 卡片的主图加载失败时会改显示原图。TMDB 目标清空了图片路径，要在切换目标前记下卡片这两张图，
     // 详情占位才能复用卡片正在显示的那张，不再重试失败的地址。
-    let sourcePosterURLs = MediaDetailPlaceholderImage.urls(
-      primary: posterURL,
-      fallback: posterURL == item.imageURLs.poster ? item.imageURLs.posterFallback : nil)
+    let sourcePosterURLs = MediaDetailPlaceholderImage.urls(for: images, primary: posterURL)
 
     switch TMDBDetailOpenPolicy.decision(
       for: item,

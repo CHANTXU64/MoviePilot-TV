@@ -55,6 +55,13 @@ nonisolated enum MediaDetailPlaceholderImage {
   }
 
   @MainActor
+  static func urls(for images: MediaInfo.ImageURLs, primary: URL? = nil) -> [URL] {
+    let resolvedPrimary = primary ?? images.poster
+    let fallback = resolvedPrimary == images.poster ? images.posterFallback : nil
+    return urls(primary: resolvedPrimary, fallback: fallback)
+  }
+
+  @MainActor
   static func cachedImage(for urls: [URL], apiService: APIService) -> UIImage? {
     let manager = KingfisherManager.shared
     for url in urls {
@@ -143,5 +150,14 @@ nonisolated enum MediaDetailBackgroundPresentation {
     showingContentPage: Bool
   ) -> Double {
     hasPlaceholder && backdrop == .initial && !showingContentPage ? 0.22 : 0
+  }
+
+  /// 详情大图装到视图上的淡入时长。从第二页恢复（`.restoring`）时整层背景原本藏着，
+  /// 切回 `.displayed` 会由外层整体淡入；大图必须立即铺满，不能再做 0.5s 渐显把底层占位透出来。
+  static func backdropInstallFadeDuration(
+    defaultFadeDuration: TimeInterval,
+    presentation: MediaDetailBackdropPresentation
+  ) -> TimeInterval {
+    presentation == .restoring ? 0 : defaultFadeDuration
   }
 }
