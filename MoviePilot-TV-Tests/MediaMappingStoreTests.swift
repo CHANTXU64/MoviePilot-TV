@@ -361,6 +361,38 @@ final class MediaMappingStoreTests: XCTestCase {
     XCTAssertEqual(afterAnHour, confirmed, "确认关系仍按 30 天保存")
   }
 
+  /// 查某季回退到一条整剧关系、目标是 TMDB 电影：同样算回退，存 1 小时，也不能覆盖同键已确认的分季结果。
+  func testSeasonFallbackToAMovieIsShortLivedAndDoesNotOverrideConfirmed() async {
+    let store = makeStore()
+    let movieFallback = mapping(season: nil, tmdbID: 789, tmdbType: "movie", tmdbSeason: nil)
+    await record(store, movieFallback, season: 2)
+    clock.now = clock.now.addingTimeInterval(3601)
+    let expired = await store.confirmedMapping(
+      forwardKey: forwardKey(season: 2), serverKey: mappingServerA)
+    XCTAssertNil(expired, "整剧回退到电影也只短存 1 小时")
+
+    let confirmed = mapping(season: 2, tmdbSeason: 4)
+    await record(store, confirmed, season: 2)
+    let returned = await store.record(
+      movieFallback, source: "douban", mediaID: "123", mediaType: "tv",
+      requestedSeason: 2, serverKey: mappingServerA)
+    let stored = await store.confirmedMapping(
+      forwardKey: forwardKey(season: 2), serverKey: mappingServerA)
+    XCTAssertEqual(returned, confirmed)
+    XCTAssertEqual(stored, confirmed)
+  }
+
+  /// 来源季对上、目标是 TMDB 电影：这一季明确对应到一部电影，按确认关系存 30 天。
+  func testSeasonMappedToAMovieIsAConfirmedRelation() async {
+    let store = makeStore()
+    let seasonMovie = mapping(season: 2, tmdbID: 789, tmdbType: "movie", tmdbSeason: nil)
+    await record(store, seasonMovie, season: 2)
+    clock.now = clock.now.addingTimeInterval(3601)
+    let stored = await store.confirmedMapping(
+      forwardKey: forwardKey(season: 2), serverKey: mappingServerA)
+    XCTAssertEqual(stored, seasonMovie)
+  }
+
   /// 分季回退之后拿到分季确认：直接替换，并按 30 天保存。
   func testConfirmedSeasonReplacesAnEarlierFallback() async {
     let store = makeStore()

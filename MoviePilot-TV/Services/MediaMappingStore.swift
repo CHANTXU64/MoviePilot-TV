@@ -161,12 +161,16 @@ actor MediaMappingStore {
     return mapping
   }
 
-  /// 明确查某一季的剧集，回包却没有同时给出来源季和 TMDB 季：这一季相当于没查到，只短存。
-  /// 与反查共用 `MediaMapping.hasSeasonEvidence`，同一份回包只按一套规则判断。
+  /// 明确查某一季却没拿到这一季的确认关系：这一季相当于没查到，只短存。两种情况：
+  /// - 回包没有回显来源季：后端回退到了整剧关系，目标是剧集还是电影都一样；
+  /// - 来源季对上了，但目标是剧集却没给 TMDB 季。
+  /// 来源季对上、目标是 TMDB 电影的，是这一季明确对应到一部电影，按确认关系保存。
   nonisolated private static func isSeasonFallback(
     _ mapping: MediaMapping, requestedSeason: Int?
   ) -> Bool {
-    requestedSeason != nil && mapping.tmdb_type == "tv" && !MediaMapping.hasSeasonEvidence(mapping)
+    guard let requestedSeason else { return false }
+    if mapping.season != requestedSeason { return true }
+    return mapping.tmdb_type == "tv" && mapping.tmdb_season == nil
   }
 
   // MARK: - 磁盘
@@ -226,7 +230,7 @@ actor MediaMappingStore {
       }
       // sleep 已经结束、还没轮到执行时被手动 flush() 撤掉：不再写，也不去动之后新排的那次写盘。
       guard !Task.isCancelled else { return }
-      await self.flush()
+      self.flush()
     }
   }
 
