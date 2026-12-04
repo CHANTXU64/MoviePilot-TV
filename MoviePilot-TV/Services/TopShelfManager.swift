@@ -325,7 +325,7 @@ final class TopShelfManager: ObservableObject {
             collectionItems = try await fetchCollection(media)
           } else {
             detail = try await fetchDetail(media)
-            guard MediaPreloadTask.hasDisplayableDetail(detail) else {
+            guard detail.hasDisplayableDetail else {
               throw TopShelfPreparationError.emptyDetail
             }
           }

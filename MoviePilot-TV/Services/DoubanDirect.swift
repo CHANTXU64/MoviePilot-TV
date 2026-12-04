@@ -137,7 +137,7 @@ nonisolated final class DoubanDirectLookup: @unchecked Sendable {
   }
 }
 
-/// IMDb → 豆瓣编号的内存缓存：公开数据、不分账号，命中存 24 小时、未命中存 1 小时。
+/// IMDb → 豆瓣编号的内存缓存：公开数据、不分账号，查到的存 7 天、没查到的存 1 小时。
 /// 失败不写缓存，下次进入详情页还能再查。
 private actor DoubanDirectCache {
   enum Entry: Sendable {
@@ -169,7 +169,7 @@ private actor DoubanDirectCache {
   func store(_ entry: Entry, for key: String) {
     if records.count >= capacity { records.removeAll(keepingCapacity: true) }
     let lifetime: TimeInterval = switch entry {
-    case .found: 24 * 3600
+    case .found: 7 * 24 * 3600
     case .missing: 3600
     }
     records[key] = Record(entry: entry, expiresAt: Date().addingTimeInterval(lifetime))

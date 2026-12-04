@@ -2540,7 +2540,214 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertEqual(lookups.recognitionCalls.first?.season, 1)
   }
 
+  // MARK: - 后端确认关系反查
+
+  /// 已确认「豆瓣 S2 → TMDB S3」：普通 TMDB 页打开第 3 季直接用这个豆瓣编号，不再走 IMDb 和片名识别。
+  func testConfirmedSeasonMappingResolvesDoubanWithoutOtherLookups() async throws {
+    setDoubanFeatureToggles(comments: true, recommendations: false)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    try await seedConfirmedMapping()
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧", season: 3)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("确认关系反查短评") { viewModel.doubanCommentsPaginator.items.count == 1 }
+
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.first?.doubanID, "123")
+    XCTAssertTrue(lookups.imdbCalls.isEmpty)
+    XCTAssertTrue(lookups.recognitionCalls.isEmpty)
+
+    // 和 IMDb / 片名识别一样按反向识别处理，不是来源条目：关掉豆瓣开关后不再显示。
+    setDoubanFeatureToggles(comments: false, recommendations: false)
+    XCTAssertFalse(viewModel.hasDoubanComments)
+  }
+
+  /// 跨类型确认关系（豆瓣剧集 → TMDB 电影）：反查后按豆瓣条目自己的类型请求短评，不套用 TMDB 页的“电影”。
+  func testCrossTypeMappingUsesTheDoubanSourceType() async throws {
+    setDoubanFeatureToggles(comments: true, recommendations: false)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    DoubanResolutionStubURLProtocol.mappingBody = Data(
+      #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":null,"tmdb_id":456,"tmdb_type":"movie","tmdb_season":null}}"#
+        .utf8)
+    let seeded = try await service.fetchMediaMapping(
+      identity: MediaIdentity(source: "douban", mediaId: "123"), type: "电视剧", season: nil)
+    XCTAssertEqual(seeded?.tmdb_type, "movie")
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(tmdb_id: 456, source: "themoviedb", title: "测试片", type: "电影")
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("跨类型反查短评") { viewModel.doubanCommentsPaginator.items.count == 1 }
+
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.first?.doubanID, "123")
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.first?.typeName, "电视剧")
+    XCTAssertTrue(lookups.recognitionCalls.isEmpty)
+  }
+
+  /// 请求明确 S2、回包却是整剧（season: null）：`tmdb_season` 只是提示，不能当 S3 的分季确认。
+  func testWholeShowEchoDoesNotResolveAReverseSeason() async throws {
+    setDoubanFeatureToggles(comments: true, recommendations: false)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    try await seedConfirmedMapping(echoSeason: nil)
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧", season: 3)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("整剧回包不确认分季") { lookups.recognitionCalls.count == 1 }
+
+    XCTAssertTrue(DoubanResolutionStubURLProtocol.interestCalls.isEmpty)
+    XCTAssertTrue(lookups.imdbCalls.isEmpty)
+  }
+
+  /// 请求和回包都没有来源季时，`tmdb_season` 只是提示，不能反查选定某一季的豆瓣条目。
+  func testWholeShowRequestWithNoSeasonEvidenceDoesNotResolveAReverseSeason() async throws {
+    setDoubanFeatureToggles(comments: true, recommendations: false)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    try await seedConfirmedMapping(requestSeason: nil, echoSeason: nil)
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧", season: 3)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("整剧提示不反查") { lookups.recognitionCalls.count == 1 }
+
+    XCTAssertTrue(DoubanResolutionStubURLProtocol.interestCalls.isEmpty)
+    XCTAssertTrue(lookups.imdbCalls.isEmpty)
+  }
+
+  /// 确认关系只对应它确认的那一季：第 2 季不命中，仍按名称识别。
+  func testConfirmedMappingDoesNotResolveAnotherSeason() async throws {
+    setDoubanFeatureToggles(comments: true, recommendations: false)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    try await seedConfirmedMapping()
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧", season: 2)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("第 2 季走名称识别") { lookups.recognitionCalls.count == 1 }
+
+    XCTAssertTrue(DoubanResolutionStubURLProtocol.interestCalls.isEmpty)
+    XCTAssertTrue(lookups.imdbCalls.isEmpty)
+  }
+
+  /// 整剧关系（`tmdb_season == nil`）不进反向索引，不能被某一季当成对应关系。
+  func testConfirmedWholeShowMappingDoesNotResolveSeason() async throws {
+    setDoubanFeatureToggles(comments: true, recommendations: false)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    try await seedConfirmedMapping(tmdbSeason: nil)
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧", season: 3)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("整剧关系不反查") { lookups.recognitionCalls.count == 1 }
+
+    XCTAssertTrue(DoubanResolutionStubURLProtocol.interestCalls.isEmpty)
+  }
+
+  /// 同一季有两个不同豆瓣编号时不猜，仍按名称识别。
+  func testConflictingConfirmedMappingsAreNotUsed() async throws {
+    setDoubanFeatureToggles(comments: true, recommendations: false)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    try await seedConfirmedMapping()
+    try await seedConfirmedMapping(
+      mediaID: "456", requestSeason: 3, echoSeason: 3, tmdbID: 456, tmdbSeason: 3)
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧", season: 3)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("冲突时不反查") { lookups.recognitionCalls.count == 1 }
+
+    XCTAssertTrue(DoubanResolutionStubURLProtocol.interestCalls.isEmpty)
+  }
+
+  /// 共享识别门禁关掉（低于 v3.2.7）后，即使本机已有确认关系也不反查。
+  func testConfirmedMappingLookupRequiresSharedMappingVersion() async throws {
+    setDoubanFeatureToggles(comments: true, recommendations: false)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    try await seedConfirmedMapping()
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.6")
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧", season: 3)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("门禁关掉后走名称识别") { lookups.recognitionCalls.count == 1 }
+
+    XCTAssertTrue(DoubanResolutionStubURLProtocol.interestCalls.isEmpty)
+  }
+
+  /// 特别篇：后端明确确认过 TMDB 第 0 季时才用反查；确认关系本身就是证据。
+  func testConfirmedSpecialsMappingResolvesSpecialSeason() async throws {
+    setDoubanFeatureToggles(comments: true, recommendations: false)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    try await seedConfirmedMapping(requestSeason: 0, echoSeason: 0, tmdbSeason: 0)
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧", season: 0)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("特别篇反查") { viewModel.doubanCommentsPaginator.items.count == 1 }
+
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.first?.doubanID, "123")
+    XCTAssertTrue(lookups.imdbCalls.isEmpty)
+    XCTAssertTrue(lookups.recognitionCalls.isEmpty)
+  }
+
+  /// 豆瓣开关都关时不反查，也不发任何识别请求。
+  func testNoConfirmedMappingLookupWhenBothDoubanTogglesAreOff() async throws {
+    setDoubanFeatureToggles(comments: false, recommendations: false)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    try await seedConfirmedMapping()
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧", season: 3)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await Task.sleep(for: .milliseconds(150))
+
+    XCTAssertTrue(lookups.imdbCalls.isEmpty)
+    XCTAssertTrue(lookups.recognitionCalls.isEmpty)
+    XCTAssertTrue(DoubanResolutionStubURLProtocol.interestCalls.isEmpty)
+    XCTAssertFalse(viewModel.hasDoubanComments)
+  }
+
   // MARK: - 辅助
+
+  /// 用 `GET /media/mapping` 的生产入口写下一条确认关系，供反查使用。
+  private func seedConfirmedMapping(
+    mediaID: String = "123",
+    requestSeason: Int? = 2,
+    echoSeason: Int? = 2,
+    tmdbID: Int = 456,
+    tmdbSeason: Int? = 3
+  ) async throws {
+    let tmdbSeasonJSON = tmdbSeason.map(String.init) ?? "null"
+    let echoSeasonJSON = echoSeason.map(String.init) ?? "null"
+    DoubanResolutionStubURLProtocol.mappingBody = Data(
+      """
+      {"success":true,"data":{"media_source":"douban","media_id":"\(mediaID)","type":"tv",
+       "season":\(echoSeasonJSON),"tmdb_id":\(tmdbID),"tmdb_type":"tv","tmdb_season":\(tmdbSeasonJSON)}}
+      """.utf8)
+    let mapping = try await service.fetchMediaMapping(
+      identity: MediaIdentity(source: "douban", mediaId: mediaID),
+      type: "电视剧",
+      season: requestSeason)
+    XCTAssertEqual(mapping?.tmdb_id, tmdbID)
+  }
 
   private func makeViewModel(detail: MediaInfo, lookups: FakeDoubanLookups) -> MediaDetailViewModel {
     MediaDetailViewModel(detail: detail, apiService: service, doubanLookups: lookups)

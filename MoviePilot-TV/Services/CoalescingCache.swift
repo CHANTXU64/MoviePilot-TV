@@ -19,6 +19,8 @@ import Foundation
 ///   之后再来的读取不跟被放弃的加载，重新发起。加载里已经发出的单次请求由它们自己的缓存决定是否读完。
 /// - `retainsExpiredValues`：过期的值留到被新结果替换或 `invalidateAll()` 为止。普通读取仍按过期处理并重新加载，
 ///   只有 `cachedValue(for:allowExpired: true)` 能读到它，供刷新期间不想让界面闪一下的调用方沿用上次的结果。
+/// - `ttlForValue`：按取到的值决定有效期，用于“查到的存多久、没查到的存多久”。返回 `nil` 表示这次结果不存，
+///   也不会覆盖这个键已有的值；调用方照常拿到本次结果。不传时所有值都用 `ttl`。
 @MainActor
 final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   private final class Flight {
@@ -76,9 +78,12 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   private struct Entry {
     let value: Value
     var expiresAt: Date
+    /// 这个值自己的有效期。有 `ttlForValue` 时可能和缓存的默认 `ttl` 不同，续期必须按它算。
+    let lifetime: TimeInterval
   }
 
   private let ttl: TimeInterval
+  private let ttlForValue: ((Value) -> TimeInterval?)?
   private let capacity: Int
   private let renewsTTLOnAccess: Bool
   private let retainsExpiredValues: Bool
@@ -101,9 +106,11 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     renewsTTLOnAccess: Bool = true,
     retainsExpiredValues: Bool = false,
     cancelsAbandonedLoads: Bool = false,
+    ttlForValue: ((Value) -> TimeInterval?)? = nil,
     now: @escaping () -> Date = Date.init
   ) {
     self.ttl = ttl
+    self.ttlForValue = ttlForValue
     self.capacity = max(1, capacity)
     self.renewsTTLOnAccess = renewsTTLOnAccess
     self.retainsExpiredValues = retainsExpiredValues
@@ -168,6 +175,13 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     latestFlights.removeAll()
   }
 
+  /// 只删掉这个键已经存下的值，不影响其他键，也不推进代际。
+  /// 和 `invalidateAll()` 不同：这个键在途的加载完成时仍会按自己的结果写入，不能用来阻止旧结果回写。
+  /// 只适合“有别的权威来源会先被读到”的场景（例如映射的未命中缓存，读取时先查确认关系）。
+  func removeCachedValue(forKey key: Key) {
+    entries.removeValue(forKey: key)
+  }
+
   /// 只取已可用的结果。允许读过期值的缓存仍会按原 TTL 启动加载。
   func cachedValue(for key: Key, allowExpired: Bool = false) -> Value? {
     guard var entry = entries[key] else { return nil }
@@ -178,7 +192,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       return nil
     }
     if renewsTTLOnAccess {
-      entry.expiresAt = currentDate.addingTimeInterval(ttl)
+      entry.expiresAt = currentDate.addingTimeInterval(entry.lifetime)
       entries[key] = entry
     }
     return entry.value
@@ -253,11 +267,20 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   }
 
   private func store(_ value: Value, for key: Key) {
+    let lifetime: TimeInterval?
+    if let ttlForValue {
+      lifetime = ttlForValue(value)
+    } else {
+      lifetime = ttl
+    }
+    // 这个值不值得缓存（例如空列表）：不存，也不覆盖已有的非空值。
+    guard let lifetime else { return }
     if entries[key] == nil, entries.count >= capacity,
       let evictedKey = entries.min(by: { $0.value.expiresAt < $1.value.expiresAt })?.key
     {
       entries.removeValue(forKey: evictedKey)
     }
-    entries[key] = Entry(value: value, expiresAt: now().addingTimeInterval(ttl))
+    entries[key] = Entry(
+      value: value, expiresAt: now().addingTimeInterval(lifetime), lifetime: lifetime)
   }
 }

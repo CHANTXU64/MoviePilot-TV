@@ -158,6 +158,41 @@ nonisolated struct TmdbFoundEpisode: Codable, Equatable, Sendable {
   let showID: Int
 }
 
+/// 判断一季是否还会被 TMDB 补正时用到的那一集。
+nonisolated protocol TmdbEpisodeAiring: Sendable {
+  var airingTitle: String? { get }
+  var airingDate: String? { get }
+}
+
+/// 一季的集列表是否已经“定型”：TMDB 只对已播完一阵的集停止补正。
+nonisolated enum TmdbSeasonSettlement {
+  /// 所有集都已在 30 天前播出且有正式标题：TMDB 不会再改这一季的集名或补日期。
+  /// 有集刚播出、还没播、缺日期或标题还是占位名时这一季还会变，只能短存。空列表不算定型。
+  static func isSettled<S: Sequence>(_ episodes: S, now: Date) -> Bool
+  where S.Element: TmdbEpisodeAiring {
+    let recent = now.addingTimeInterval(-30 * 24 * 3600)
+    let formatter = DateFormatter()
+    formatter.calendar = Calendar(identifier: .gregorian)
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = TimeZone(identifier: "UTC")
+    formatter.dateFormat = "yyyy-MM-dd"
+    var hasEpisode = false
+    let settled = episodes.allSatisfy { episode in
+      hasEpisode = true
+      guard EpisodeTitle.normalized(episode.airingTitle) != nil, let text = episode.airingDate,
+        let date = formatter.date(from: String(text.prefix(10)))
+      else { return false }
+      return date < recent
+    }
+    return hasEpisode && settled
+  }
+}
+
+extension TmdbEpisode: TmdbEpisodeAiring {
+  nonisolated var airingTitle: String? { name }
+  nonisolated var airingDate: String? { airDate }
+}
+
 /// 补查用到的 TMDB 查询。`TmdbLookupStore` 带缓存和限速，测试用替身。`access` 为 nil 时只读缓存，没有就抛 `notCached`。
 /// `deadline` 之后不再发请求（排队到点的直接放弃，抛 `coolingDown` 以外的 `CancellationError`）。
 nonisolated protocol TmdbEpisodeDirectory: Sendable {
@@ -492,19 +527,7 @@ actor TmdbLookupStore: TmdbEpisodeDirectory {
   /// 季列表存多久：有集刚播出（30 天内）或还没播、缺日期、标题是占位名时 TMDB 还会补正，只存几天。
   nonisolated private static func life(of episodes: [CachedEpisode], now: Date) -> TimeInterval {
     guard !episodes.isEmpty else { return missLife }
-    let recent = now.addingTimeInterval(-30 * 24 * 3600)
-    let formatter = DateFormatter()
-    formatter.calendar = Calendar(identifier: .gregorian)
-    formatter.locale = Locale(identifier: "en_US_POSIX")
-    formatter.timeZone = TimeZone(identifier: "UTC")
-    formatter.dateFormat = "yyyy-MM-dd"
-    let settled = episodes.allSatisfy { episode in
-      guard EpisodeTitle.normalized(episode.name) != nil, let text = episode.airDate,
-        let date = formatter.date(from: String(text.prefix(10)))
-      else { return false }
-      return date < recent
-    }
-    return settled ? longLife : freshLife
+    return TmdbSeasonSettlement.isSettled(episodes, now: now) ? longLife : freshLife
   }
 
   // MARK: 缓存
@@ -683,4 +706,9 @@ actor TmdbLookupStore: TmdbEpisodeDirectory {
     let originalLanguage: String?
     private enum CodingKeys: String, CodingKey { case originalLanguage = "original_language" }
   }
+}
+
+extension TmdbLookupStore.CachedEpisode: TmdbEpisodeAiring {
+  nonisolated var airingTitle: String? { name }
+  nonisolated var airingDate: String? { airDate }
 }

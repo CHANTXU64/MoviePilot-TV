@@ -388,7 +388,22 @@ class APIService: ObservableObject {
     /// 测试用：会话作用域里的播放协调器由测试创建（连媒体服务器、查 TMDB 走测试替身），详情页等经 `sessionScope` 拿到的就是它。
     var makePlaybackCoordinatorForTesting: (@MainActor (APIService) -> PlaybackCoordinator)?
     var episodeTrialDownloadClientsCacheClock: () -> Date = Date.init
+    /// 测试用：在首次使用前指定确认关系的缓存文件，避免同一用例组共用生产缓存。
+    var mediaMappingStoreFileURLForTesting: URL?
   #endif
+
+  /// 后端确认过的跨来源 → TMDB 关系：按服务器隔离、跨账号复用、存 30 天，不随会话作用域拆除。
+  /// 测试实例默认只存内存（不写盘、不留临时文件），同一 baseURL 的用例互不可见；
+  /// 要验证落盘的用例用 `mediaMappingStoreFileURLForTesting` 指定文件。
+  private lazy var mediaMappingStoreStorage: MediaMappingStore = {
+    #if TESTING
+      MediaMappingStore(fileURL: mediaMappingStoreFileURLForTesting)
+    #else
+      return MediaMappingStore()
+    #endif
+  }()
+
+  var mediaMappingStore: MediaMappingStore { mediaMappingStoreStorage }
 
   var baseURL: String { session.baseURL }
   var token: String? { session.token }
@@ -2030,7 +2045,8 @@ class APIService: ObservableObject {
   ///
   /// 未命中、共享识别未启用或后端版本不足时返回 `nil`；网络/解码/业务失败抛出。
   /// v3.2.9 起调用方继续按需查找，低版本回退名称识别。
-  /// 命中与未命中都在会话内短暂缓存，避免「TMDB 详情」每次按下都走一次 0.8s 预算的后端查询。
+  /// 确认到的关系写进 `MediaMappingStore`（30 天、按服务器隔离）；只有“没查到”才短暂记在接口缓存里。
+  /// 每条读取路径都先查确认关系、再查未命中缓存，GET 晚到的空结果不会盖掉已确认的关系。
   func fetchMediaMapping(
     identity: MediaIdentity,
     type: String,
@@ -2042,11 +2058,23 @@ class APIService: ObservableObject {
       return nil
     }
 
-    let key = mediaMappingCacheKey(
+    let forwardKey = mediaMappingCacheKey(
       identity: MediaIdentity(source: query.source, mediaId: query.mediaId),
       type: query.mediaType,
       season: query.season)
-    let entry = try await sessionCachedValue(sessionScope.mediaMappingCache, key: key) {
+    // 会话快照和服务器键一起冻结：读磁盘缓存期间切了服务器就不再继续，避免把新服务器的关系记到旧服务器名下；
+    // 请求发出后会话才变的，结果仍只写给发起请求的那台服务器。
+    let snapshot = sessionSnapshot()
+    let serverKey = session.baseURL
+    if let confirmed = await mediaMappingStore.confirmedMapping(
+      forwardKey: forwardKey, serverKey: serverKey)
+    {
+      try validateSessionSnapshot(snapshot)
+      return confirmed
+    }
+    try validateSessionSnapshot(snapshot)
+    let missCache = sessionScope.mediaMappingCache
+    let entry = try await sessionCachedValue(missCache, key: forwardKey) {
       [weak self] in
       guard let self else { throw CancellationError() }
       let endpoint = try self.buildEndpoint(
@@ -2060,15 +2088,41 @@ class APIService: ObservableObject {
       )
       // 后端查询预算 0.8s；1.5s 与 Web 一致，超时后调用方继续按需查找或名称识别。
       let data = try await self.makeRequest(endpoint: endpoint, timeoutInterval: 1.5)
-      guard let mapping = try self.decodeOptionalOrUnwrap(MediaMapping.self, from: data) else {
-        return .miss
+      let mapping = try self.decodeOptionalOrUnwrap(MediaMapping.self, from: data)
+      if let mapping {
+        let stored = await self.mediaMappingStore.record(
+          mapping,
+          source: query.source,
+          mediaID: query.mediaId,
+          mediaType: query.mediaType,
+          requestedSeason: query.season,
+          serverKey: serverKey)
+        Self.removeMediaMappingMisses(forForwardKey: forwardKey, in: missCache)
+        return .mapping(stored)
       }
-      return .mapping(mapping)
+      // 这条请求在途时，另一条路径（GET / POST）可能刚确认了关系：返回未命中前复查一次，
+      // 让当前调用方也直接用上，不必等下一次读取。会话校验仍由外层缓存负责。
+      if let confirmed = await self.mediaMappingStore.confirmedMapping(
+        forwardKey: forwardKey, serverKey: serverKey)
+      {
+        return .mapping(confirmed)
+      }
+      return .miss
     }
     switch entry {
     case .mapping(let mapping): return mapping
     case .miss: return nil
     }
+  }
+
+  /// 确认关系写进 `MediaMappingStore` 后，清掉 GET、POST 两条未命中缓存。之后两条读取路径都会先命中确认关系。
+  /// `cache` 由调用方在发请求前取好：请求期间换了会话，只清发起请求那个会话的缓存。
+  private static func removeMediaMappingMisses(
+    forForwardKey forwardKey: String,
+    in cache: CoalescingCache<String, MediaMappingCacheEntry>
+  ) {
+    cache.removeCachedValue(forKey: forwardKey)
+    cache.removeCachedValue(forKey: "match|" + forwardKey)
   }
 
   /// 条目能否按需查找：v3.2.9 起，且来源在后端有内置的 TMDB 转换、请求合法。
@@ -2080,6 +2134,7 @@ class APIService: ObservableObject {
   ///
   /// 返回 `nil` 表示后端完成查找后没有关系，或条目不能按需查找。
   /// 查找失败不写入缓存，用户下一次动作会重试；同时查找由后端合并，客户端不另做并发控制。
+  /// 查到关系时和 GET 一样写进 `MediaMappingStore`，并清掉两条未命中缓存。
   func fetchMediaMappingMatch(
     identity: MediaIdentity,
     type: String,
@@ -2089,13 +2144,25 @@ class APIService: ObservableObject {
       return nil
     }
 
+    let forwardKey = mediaMappingCacheKey(
+      identity: MediaIdentity(source: query.source, mediaId: query.mediaId),
+      type: query.mediaType,
+      season: query.season)
+    let snapshot = sessionSnapshot()
+    let serverKey = session.baseURL
+    // 本机有记录就不发 POST，包括 1 小时内的分季回退（这一季刚查过、只有整剧关系）。
+    // 调用方拿到整剧回退时本来就不再发起按需查找，这里不区分。
+    if let confirmed = await mediaMappingStore.confirmedMapping(
+      forwardKey: forwardKey, serverKey: serverKey)
+    {
+      try validateSessionSnapshot(snapshot)
+      return confirmed
+    }
+    try validateSessionSnapshot(snapshot)
     // Match 使用独立缓存键，避免 GET 的未命中缓存把后续 Match 结果挡掉。
-    let key = "match|"
-      + mediaMappingCacheKey(
-        identity: MediaIdentity(source: query.source, mediaId: query.mediaId),
-        type: query.mediaType,
-        season: query.season)
-    let entry = try await sessionCachedValue(sessionScope.mediaMappingCache, key: key) {
+    let key = "match|" + forwardKey
+    let missCache = sessionScope.mediaMappingCache
+    let entry = try await sessionCachedValue(missCache, key: key) {
       [weak self] in
       guard let self else { throw CancellationError() }
       let body = try JSONEncoder().encode(
@@ -2112,10 +2179,24 @@ class APIService: ObservableObject {
         body: body,
         timeoutInterval: Self.mediaMappingMatchTimeout
       )
-      guard let mapping = try self.decodeOptionalOrUnwrap(MediaMapping.self, from: data) else {
-        return .miss
+      let mapping = try self.decodeOptionalOrUnwrap(MediaMapping.self, from: data)
+      if let mapping {
+        let stored = await self.mediaMappingStore.record(
+          mapping,
+          source: query.source,
+          mediaID: query.mediaId,
+          mediaType: query.mediaType,
+          requestedSeason: query.season,
+          serverKey: serverKey)
+        Self.removeMediaMappingMisses(forForwardKey: forwardKey, in: missCache)
+        return .mapping(stored)
       }
-      return .mapping(mapping)
+      if let confirmed = await self.mediaMappingStore.confirmedMapping(
+        forwardKey: forwardKey, serverKey: serverKey)
+      {
+        return .mapping(confirmed)
+      }
+      return .miss
     }
     switch entry {
     case .mapping(let mapping): return mapping
@@ -2123,8 +2204,18 @@ class APIService: ObservableObject {
     }
   }
 
+  /// TMDB 详情页反查来源条目：只使用后端确认过、仍在有效期内的关系，并沿用共享识别门禁。
+  func confirmedSource(
+    source: String, tmdbType: String, tmdbID: Int, tmdbSeason: Int?
+  ) async -> MediaMappingStore.ConfirmedSource? {
+    guard supportsSharedMediaMapping else { return nil }
+    return await mediaMappingStore.confirmedSource(
+      source: source, tmdbType: tmdbType, tmdbID: tmdbID, tmdbSeason: tmdbSeason,
+      serverKey: session.baseURL)
+  }
+
   /// 与 Web 一致等 60s；超时后调用方改用名称识别。后端查找不随请求断开而停，
-  /// 结论保留 10 分钟，下次查找直接复用。
+  /// 查到的关系写进 `MediaMappingStore`（30 天），没查到的结论短暂记住。
   private static let mediaMappingMatchTimeout: TimeInterval = 60
 
   /// 后端内置了到 TMDB 转换的来源（v3.2.9 `_PROJECTION_RULES`）。按需查找只发给它们；
@@ -2204,9 +2295,8 @@ class APIService: ObservableObject {
     type: String,
     season: Int?
   ) -> String {
-    [identity.source, identity.mediaId, type, season.map(String.init) ?? "nil"]
-      .map { $0.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? $0 }
-      .joined(separator: "|")
+    MediaMappingStore.forwardKey(
+      source: identity.source, mediaID: identity.mediaId, mediaType: type, season: season)
   }
 
   /// 可选数据响应：`data: null` 表示未命中，`success: false` 仍按失败抛出。
@@ -2237,11 +2327,18 @@ class APIService: ObservableObject {
     return nil
   }
 
-  /// 同 `recognizeTmdbId`，结果在会话里记住（`libraryRecognitionCache`），认不出也记住；请求失败不记，下次再识别。
+  /// 同 `recognizeTmdbId`，结果在会话里记住（`libraryRecognitionCache`）：认出存 7 天、认不出存 1 小时；
+  /// 请求失败不记，下次再识别。键里的媒体类型先归一化，「电视剧」和「tv」共用同一结论。
   func cachedRecognizedTmdbId(title: String, year: String?, type: String?) async throws -> Int? {
-    try await sessionCachedValue(
-      sessionScope.libraryRecognitionCache, key: [type ?? "", year ?? "", title].joined(separator: "|")
-    ) {
+    // 空白的年份、类型和“没给”是一个意思：识别对 nil 不设限，对空串却会拒掉所有带年份的候选。
+    // 先统一成 nil，缓存键和实际识别用同一份输入，nil 与空串不会共用一条错误的结论。
+    guard let title = trimmedNonEmpty([title]) else { return nil }
+    let year = trimmedNonEmpty([year])
+    let type = trimmedNonEmpty([type])
+    let key = [type.map { normalizeMediaType($0) } ?? "", year ?? "", title]
+      .map { $0.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? $0 }
+      .joined(separator: "|")
+    return try await sessionCachedValue(sessionScope.libraryRecognitionCache, key: key) {
       try await self.recognizeTmdbId(title: title, year: year, type: type)
     }
   }
@@ -2259,7 +2356,8 @@ class APIService: ObservableObject {
   private func cachedTmdbArtwork(tmdbID: Int, type: String?) async throws -> TmdbArtwork {
     try await sessionCachedValue(sessionScope.tmdbArtworkCache, key: "\(type ?? "")|\(tmdbID)") {
       let media = MediaInfo(tmdb_id: tmdbID, source: "themoviedb", media_id: String(tmdbID), type: type)
-      let detail = try await self.fetchMediaDetail(media: media)
+      // 只要两个图片路径：详情页读过的详情直接用，没有时请求但整份详情不留在详情缓存里。
+      let detail = try await self.fetchMediaDetail(media: media, storesInDetailCache: false)
       return TmdbArtwork(posterPath: detail.poster_path, backdropPath: detail.backdrop_path)
     }
   }
@@ -3417,6 +3515,9 @@ class APIService: ObservableObject {
   /// - 电影和无季号的剧集：`/media/search` 拿候选，在客户端按已知类型和年份挑选
   ///   （`/media/recognize` 对没有季号标记的片名解析不出类型，后端会把候选全部筛掉）。
   /// 识别不到、类型不符或年份对不上时返回 nil，由调用方决定不再显示评论区。
+  ///
+  /// 结果按“归一化类型 + 季号 + 年份 + 标题 + 别名（保留原顺序）”记在会话里：查到存 7 天、没查到存 1 小时；
+  /// 请求失败不写缓存，下次进入详情页还能再查。
   func recognizeDoubanID(
     title: String,
     aliases: [String] = [],
@@ -3426,22 +3527,39 @@ class APIService: ObservableObject {
   ) async throws -> String? {
     let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
-    if let seasonHint = DoubanDiscussionLookupPlan.seasonSuffix(season) {
-      // 带季号时标题里的「第N季」让后端把查询解析成电视剧，候选不会被「未知类型」筛掉。
-      // 年份由调用方决定：第一季传整剧首播年，后续季传那一季的首播年（取不到就不传）。
-      var query = trimmed
-      if let year = year?.trimmingCharacters(in: .whitespacesAndNewlines),
-        year.count == 4, !query.contains(year)
-      {
-        query += " \(year)"
+    // 空白的年份、类型按“没给”处理，缓存键和识别用同一份输入（同 `cachedRecognizedTmdbId`）。
+    let year = trimmedNonEmpty([year])
+    let type = trimmedNonEmpty([type])
+    let normalizedType = type.map { normalizeMediaType($0) } ?? ""
+    let normalizedYear = year ?? ""
+    // 保留别名原顺序：实际搜索按原顺序取最多三个查询，顺序不同可能得到不同的豆瓣条目，不能合并成同一缓存键。
+    let normalizedAliases = aliases
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+    let key =
+      ([normalizedType, season.map(String.init) ?? "nil", normalizedYear, trimmed] + normalizedAliases)
+      .map { $0.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? $0 }
+      .joined(separator: "|")
+    return try await sessionCachedValue(sessionScope.doubanRecognitionCache, key: key) {
+      [weak self] in
+      guard let self else { throw CancellationError() }
+      if let seasonHint = DoubanDiscussionLookupPlan.seasonSuffix(season) {
+        // 带季号时标题里的「第N季」让后端把查询解析成电视剧，候选不会被「未知类型」筛掉。
+        // 年份由调用方决定：第一季传整剧首播年，后续季传那一季的首播年（取不到就不传）。
+        var query = trimmed
+        if let year = year?.trimmingCharacters(in: .whitespacesAndNewlines),
+          year.count == 4, !query.contains(year)
+        {
+          query += " \(year)"
+        }
+        query += seasonHint
+        return try await self.recognizeDoubanIDByRecognition(
+          query: query, title: trimmed, aliases: aliases, year: year, type: type)
       }
-      query += seasonHint
-      return try await recognizeDoubanIDByRecognition(
-        query: query, title: trimmed, aliases: aliases, year: year, type: type)
+      // 电影和无季号的剧集：`/media/recognize` 拿不到类型，后端会按「未知类型」把候选全部筛掉，
+      // 改用官方搜索接口拿候选，在客户端按已知类型和年份挑选。
+      return try await self.searchDoubanID(title: trimmed, aliases: aliases, year: year, type: type)
     }
-    // 电影和无季号的剧集：`/media/recognize` 拿不到类型，后端会按「未知类型」把候选全部筛掉，
-    // 改用官方搜索接口拿候选，在客户端按已知类型和年份挑选。
-    return try await searchDoubanID(title: trimmed, aliases: aliases, year: year, type: type)
   }
 
   /// 带季号的查询走识别接口；返回的条目除了类型，还要核对片名（含别名）和年份。
@@ -3568,7 +3686,14 @@ class APIService: ObservableObject {
   /// 获取媒体详情
   /// - 对应前端: MoviePilot-Frontend/src/views/discover/MediaDetailView.vue
   /// - 应用场景: 影视剧详情页的主接口，获取最全的媒体信息。
-  func fetchMediaDetail(media: MediaInfo) async throws -> MediaInfo {
+  ///
+  /// 结果在会话内共享 12 小时（读取不续期）：详情页预载、播放元数据查询和 Top Shelf 按同一请求地址共用。
+  /// 请求需要登录态，所以缓存只在会话内存里，换账号随作用域拆除；不能显示的空详情不缓存。
+  /// 每条详情带着整份原始回包，占内存不小：只取个别字段的入口（例如补海报）传 `storesInDetailCache: false`，
+  /// 已有缓存照读，没有时请求但不写入，只把要用的字段记进自己的小缓存。
+  func fetchMediaDetail(
+    media: MediaInfo, forceRefresh: Bool = false, storesInDetailCache: Bool = true
+  ) async throws -> MediaInfo {
     guard media.identity != nil else {
       // 遵循 Vue 逻辑，如果无法生成媒体身份，则不发起请求，并可能导致上层视图显示“无数据”。
       throw APIError.invalidURL
@@ -3584,8 +3709,21 @@ class APIService: ObservableObject {
       media: media,
       extraParams: params
     )
-    let data = try await makeRequest(endpoint: endpoint)
-    return try await decodeOrUnwrap(MediaInfo.self, from: data)
+    guard storesInDetailCache else {
+      // v3 的详情请求不带片名，补图和详情页可能是同一个地址：详情页已经读过就直接用。
+      if !forceRefresh, let cached = sessionScope.mediaDetailCache.cachedValue(for: endpoint) {
+        return cached
+      }
+      let data = try await makeRequest(endpoint: endpoint)
+      return try await decodeOrUnwrap(MediaInfo.self, from: data)
+    }
+    return try await sessionCachedValue(
+      sessionScope.mediaDetailCache, key: endpoint, forceRefresh: forceRefresh
+    ) { [weak self] in
+      guard let self else { throw CancellationError() }
+      let data = try await self.makeRequest(endpoint: endpoint)
+      return try await self.decodeOrUnwrap(MediaInfo.self, from: data)
+    }
   }
 
   /// 获取人物详情

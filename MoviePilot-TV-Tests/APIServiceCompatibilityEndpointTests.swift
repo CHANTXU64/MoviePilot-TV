@@ -2391,10 +2391,13 @@ private final class CompatibilityEndpointURLProtocolClientBox: @unchecked Sendab
 @MainActor
 final class MediaMappingTests: XCTestCase {
   private func configure(
-    _ service: APIService, backendVersion: String, currentUser: Token? = nil
+    _ service: APIService,
+    backendVersion: String,
+    currentUser: Token? = nil,
+    baseURL: String = "https://compatibility-endpoint-tests.local"
   ) throws {
     service.replaceSessionForTesting(
-      baseURL: "https://compatibility-endpoint-tests.local", token: "token", currentUser: currentUser)
+      baseURL: baseURL, token: "token", currentUser: currentUser)
     service.settings = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data("{\"BACKEND_VERSION\":\"\(backendVersion)\"}".utf8)
@@ -2557,6 +2560,273 @@ final class MediaMappingTests: XCTestCase {
     XCTAssertFalse(service.supportsSharedMediaMapping)
     let paths = await CompatibilityEndpointURLProtocol.stub.requestPaths()
     XCTAssertTrue(paths.isEmpty)
+  }
+
+  /// POST 查到后，晚到的 GET 空结果也会复查到刚确认的关系；之后的 GET 仍先命中确认关系，不再发请求。
+  func testConfirmedMappingWinsOverLateGETMiss() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    try configure(service, backendVersion: "v3.2.9")
+    let getGate = CompatibilityEndpointAsyncGate()
+    await stub.setMediaMappingResponse(
+      Data(#"{"success":true,"data":null}"#.utf8), waitFor: getGate)
+    await stub.setMediaMappingMatchResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":2,"tmdb_id":456,"tmdb_type":"tv","tmdb_season":3}}"#
+          .utf8))
+    let identity = MediaIdentity(source: "douban", mediaId: "123")
+
+    let lateGET = Task {
+      try await service.fetchMediaMapping(identity: identity, type: "电视剧", season: 2)
+    }
+    await getGate.waitForWaiter()
+    let matched = try await service.fetchMediaMappingMatch(
+      identity: identity, type: "电视剧", season: 2)
+    XCTAssertEqual(matched?.tmdb_id, 456)
+    await getGate.open()
+    let lateResult = try await lateGET.value
+    XCTAssertEqual(lateResult?.tmdb_id, 456, "晚到的 GET 空结果也会复查到刚确认的关系")
+
+    let confirmed = try await service.fetchMediaMapping(
+      identity: identity, type: "电视剧", season: 2)
+    XCTAssertEqual(confirmed?.tmdb_id, 456)
+    XCTAssertEqual(confirmed?.tmdb_season, 3)
+
+    let paths = await stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/media/mapping" }.count, 1)
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/media/mapping/match" }.count, 1)
+  }
+
+  /// 同键 GET 晚于 POST 返回、只带整剧回退时，不能覆盖 POST 已确认的分季结果；GET 的调用方也拿到确认结果。
+  func testLateSeasonFallbackDoesNotReplaceConfirmedTarget() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    try configure(service, backendVersion: "v3.2.9")
+    let getGate = CompatibilityEndpointAsyncGate()
+    await stub.setMediaMappingResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":null,"tmdb_id":456,"tmdb_type":"tv","tmdb_season":1}}"#
+          .utf8),
+      waitFor: getGate)
+    await stub.setMediaMappingMatchResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":2,"tmdb_id":456,"tmdb_type":"tv","tmdb_season":4}}"#
+          .utf8))
+    let identity = MediaIdentity(source: "douban", mediaId: "123")
+
+    let lateGET = Task {
+      try await service.fetchMediaMapping(identity: identity, type: "电视剧", season: 2)
+    }
+    await getGate.waitForWaiter()
+    let matched = try await service.fetchMediaMappingMatch(
+      identity: identity, type: "电视剧", season: 2)
+    XCTAssertEqual(matched?.tmdb_season, 4)
+    await getGate.open()
+
+    let lateResult = try await lateGET.value
+    XCTAssertEqual(lateResult?.tmdb_season, 4, "回退不能覆盖已确认的分季结果")
+    let season = try await service.fetchMediaMapping(
+      identity: identity, type: "电视剧", season: 2)
+    XCTAssertEqual(season?.tmdb_season, 4)
+    let seasonOne = await service.confirmedSource(
+      source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 1)
+    let seasonFour = await service.confirmedSource(
+      source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 4)
+    XCTAssertNil(seasonOne)
+    XCTAssertEqual(seasonFour?.mediaID, "123")
+  }
+
+  /// 确认关系按服务器隔离、不按账号：同一台服务器换账号继续用，换服务器要重新查。
+  func testConfirmedMappingIsReusedAcrossAccountsButNotAcrossServers() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    let firstAccount = Token(
+      access_token: "token", token_type: "bearer", super_user: FlexibleBool(false),
+      permissions: ["discovery": true], user_id: 501, user_name: "first", avatar: nil)
+    try configure(service, backendVersion: "v3.2.9", currentUser: firstAccount)
+    await stub.setMediaMappingResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":2,"tmdb_id":456,"tmdb_type":"tv","tmdb_season":3}}"#
+          .utf8))
+    let identity = MediaIdentity(source: "douban", mediaId: "123")
+    let first = try await service.fetchMediaMapping(
+      identity: identity, type: "电视剧", season: 2)
+    XCTAssertEqual(first?.tmdb_id, 456)
+
+    // 同一台服务器换账号：作用域缓存整体拆除，确认关系仍可用，不再请求。
+    let secondAccount = Token(
+      access_token: "second-token", token_type: "bearer", super_user: FlexibleBool(false),
+      permissions: ["discovery": true], user_id: 502, user_name: "second", avatar: nil)
+    try configure(service, backendVersion: "v3.2.9", currentUser: secondAccount)
+    await stub.reset()
+    await stub.setMediaMappingResponse(Data(#"{"success":true,"data":null}"#.utf8))
+    let sameServer = try await service.fetchMediaMapping(
+      identity: identity, type: "电视剧", season: 2)
+    XCTAssertEqual(sameServer?.tmdb_id, 456)
+    var paths = await stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/media/mapping" }.count, 0)
+
+    // 换服务器：确认关系不能串用，必须重新查询。
+    try configure(
+      service, backendVersion: "v3.2.9", currentUser: secondAccount,
+      baseURL: "https://compatibility-endpoint-tests.local:444")
+    let otherServer = try await service.fetchMediaMapping(
+      identity: identity, type: "电视剧", season: 2)
+    XCTAssertNil(otherServer)
+    paths = await stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/media/mapping" }.count, 1)
+  }
+
+  /// 确认关系写盘：新实例（模拟重启）在同一台服务器上直接命中，不再请求。
+  func testConfirmedMappingSurvivesANewServiceInstance() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+
+    let fileURL = FileManager.default.temporaryDirectory
+      .appendingPathComponent("MediaMapping-restart-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: fileURL) }
+    let identity = MediaIdentity(source: "douban", mediaId: "123")
+    let mappingJSON = Data(
+      #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":2,"tmdb_id":456,"tmdb_type":"tv","tmdb_season":3}}"#
+        .utf8)
+
+    let writer = APIService.isolatedTestingInstance()
+    writer.mediaMappingStoreFileURLForTesting = fileURL
+    try configure(writer, backendVersion: "v3.2.9")
+    await stub.setMediaMappingResponse(mappingJSON)
+    _ = try await writer.fetchMediaMapping(identity: identity, type: "电视剧", season: 2)
+    await writer.mediaMappingStore.flush()
+
+    await stub.reset()
+    await stub.setMediaMappingResponse(Data(#"{"success":true,"data":null}"#.utf8))
+    let reader = APIService.isolatedTestingInstance()
+    reader.mediaMappingStoreFileURLForTesting = fileURL
+    try configure(reader, backendVersion: "v3.2.9")
+    let restored = try await reader.fetchMediaMapping(
+      identity: identity, type: "电视剧", season: 2)
+    XCTAssertEqual(restored?.tmdb_id, 456)
+    let paths = await stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/media/mapping" }.count, 0)
+  }
+
+  /// 整剧请求回包只带 `tmdb_season` 时，正向仍把它当选季提示；反查另要分季证据。
+  func testWholeShowRequestKeepsForwardSeasonHintWithoutReverseEvidence() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    try configure(service, backendVersion: "v3.2.9")
+    await stub.setMediaMappingResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":null,"tmdb_id":456,"tmdb_type":"tv","tmdb_season":3}}"#
+          .utf8))
+    let item = MediaInfo(
+      douban_id: "123", source: "douban", media_id: "123", title: "测试剧", type: "电视剧")
+
+    let resolution = try await MediaActionHandler.sharedTMDBTarget(
+      for: item, apiService: service)
+    let target = try XCTUnwrap(resolution?.target)
+    XCTAssertEqual(target.tmdb_id, 456)
+    XCTAssertEqual(target.season, 3)
+    XCTAssertEqual(target.tmdbSeasonHint, 3)
+
+    let reverse = await service.confirmedSource(
+      source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 3)
+    XCTAssertNil(reverse, "整剧回包里的季号不能当反查证据")
+  }
+
+  /// 共享识别门禁关掉后不再读确认关系，即使缓存里已经有。
+  func testConfirmedMappingIsIgnoredBelowSharedMappingVersion() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    try configure(service, backendVersion: "v3.2.9")
+    await stub.setMediaMappingResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":2,"tmdb_id":456,"tmdb_type":"tv","tmdb_season":3}}"#
+          .utf8))
+    let identity = MediaIdentity(source: "douban", mediaId: "123")
+    let confirmed = try await service.fetchMediaMapping(
+      identity: identity, type: "电视剧", season: 2)
+    XCTAssertEqual(confirmed?.tmdb_id, 456)
+
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.6")
+    await stub.reset()
+    await stub.setMediaMappingResponse(Data(#"{"success":true,"data":null}"#.utf8))
+    let gated = try await service.fetchMediaMapping(
+      identity: identity, type: "电视剧", season: 2)
+    let reverse = await service.confirmedSource(
+      source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 3)
+    XCTAssertNil(gated)
+    XCTAssertNil(reverse)
+    let paths = await stub.requestPaths()
+    XCTAssertTrue(paths.isEmpty)
+  }
+
+  /// 焦点预载先读确认关系：不再发 GET；默认入口直接推入 TMDB 页，确认关系带上目标季。
+  func testFocusPreloadAndDefaultOpenUseConfirmedMappingWithoutGET() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    try configureSearcher(service, backendVersion: "v3.2.9")
+    await stub.setMediaMappingResponse(Data(#"{"success":true,"data":null}"#.utf8))
+    await stub.setMediaMappingMatchResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":2,"tmdb_id":456,"tmdb_type":"tv","tmdb_season":3}}"#
+          .utf8))
+    _ = try await service.fetchMediaMappingMatch(
+      identity: MediaIdentity(source: "douban", mediaId: "123"), type: "电视剧", season: 2)
+
+    let item = MediaInfo(
+      douban_id: "123", source: "douban", media_id: "123", title: "测试剧", type: "电视剧",
+      season: 2)
+    let restoreSetting = overrideDefaultOpenTMDBDetail(true)
+    defer { restoreSetting() }
+    let preloader = service.mediaPreloader
+    defer { preloader.tearDown() }
+    let task = try XCTUnwrap(preloader.preloadIfNeeded(for: item))
+    await waitUntil(timeout: 3) { task.isTmdbRecognitionFinished }
+    let confirmed = try XCTUnwrap(preloader.confirmedTMDBTarget(for: item))
+    XCTAssertEqual(confirmed.tmdb_id, 456)
+    XCTAssertEqual(confirmed.season, 3)
+
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
+    defer { coordinator.retire() }
+    let opened = await MediaActionHandler(apiService: service).openMediaDetail(
+      item, in: coordinator, sourceToken: coordinator.sourceToken(), loadingPosterURL: nil)
+    let entry = try XCTUnwrap(opened)
+    XCTAssertFalse(coordinator.isResolvingDetailTarget(entryID: entry.id), "直接打开 TMDB 页，不再先推来源页")
+    guard case .media(let target) = try XCTUnwrap(entry.route) else {
+      return XCTFail("应直接打开 TMDB 详情页")
+    }
+    XCTAssertEqual(target.tmdb_id, 456)
+    XCTAssertEqual(target.season, 3)
+
+    let paths = await stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/media/mapping" }.count, 0)
   }
 
   func testActionHandlerPrefersSharedMappingAndKeepsTargetSeason() async throws {
@@ -3271,7 +3541,8 @@ final class MediaMappingTests: XCTestCase {
     let paths = await CompatibilityEndpointURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/media/mapping" }.count, 1)
     XCTAssertEqual(paths.filter { $0 == "/api/v1/media/mapping/match" }.count, 2)
-    XCTAssertEqual(paths.filter { $0 == "/api/v1/media/recognize" }.count, 2)
+    // 按需查找失败不缓存；名称识别的结论在会话里记住，第二次直接用，不再请求识别。
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/media/recognize" }.count, 1)
   }
 
   func testPreloadUsesSharedMappingBeforeNameRecognition() async throws {

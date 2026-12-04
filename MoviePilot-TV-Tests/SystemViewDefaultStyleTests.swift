@@ -405,7 +405,9 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(source.contains("private var shouldShowOtherInfo: Bool"))
     XCTAssertTrue(source.contains("case play, subscribe, search, otherInfo"))
     // 播放按钮只在可应用内播放时出现，焦点目标随之存在。
-    XCTAssertTrue(source.contains("if let playbackTarget = viewModel.inAppPlaybackTarget"))
+    XCTAssertTrue(source.contains("let playbackTarget = viewModel.inAppPlaybackTarget"))
+    XCTAssertTrue(
+      source.contains("if playbackTarget != nil || viewModel.showsPlayButtonPlaceholder {"))
     XCTAssertFalse(source.contains("equals: .tmdbJump"))
     XCTAssertTrue(source.contains(".focused($focusedButton, equals: .otherInfo)"))
     // 渐进渲染：加载期头部按钮仍可聚焦（保证焦点进详情页、Menu 能 pop 而非退出 App），

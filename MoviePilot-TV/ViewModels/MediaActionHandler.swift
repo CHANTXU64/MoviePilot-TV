@@ -463,7 +463,7 @@ class MediaActionHandler: ObservableObject {
       let title = item.title?.trimmingCharacters(in: .whitespaces) ?? ""
       guard !title.isEmpty else { return nil }
       do {
-        tmdbIdToUse = try await apiService.recognizeTmdbId(
+        tmdbIdToUse = try await apiService.cachedRecognizedTmdbId(
           title: title,
           year: item.year,
           type: item.type
@@ -643,21 +643,21 @@ class MediaActionHandler: ObservableObject {
     // 只接受与请求身份回显一致、且 TMDB 类型合法的映射，防止把别人的关系当成当前条目的目标。
     // 回显了另一季是别的季的关系，整条不用；回显季号为空是整剧关系（上游同样接受），
     // TMDB 编号可用，但没确认来源季对应 TMDB 哪一季，不带选季提示。
-    if let echoed = mapping.season, let requested = request.season, echoed != requested {
-      return nil
-    }
-    guard mapping.media_source == request.identity.source,
-      mapping.media_id == request.identity.mediaId,
-      mapping.type == request.mediaType,
-      mapping.tmdb_id > 0,
-      mapping.tmdb_type == "movie" || mapping.tmdb_type == "tv"
+    guard
+      MediaMapping.acceptsEcho(
+        mapping,
+        source: request.identity.source,
+        mediaID: request.identity.mediaId,
+        mediaType: request.mediaType,
+        requestedSeason: request.season)
     else {
       return nil
     }
 
     let targetType = mapping.tmdb_type == "movie" ? "电影" : "电视剧"
     // 卡片没写季、回包给了具体来源季：这是后端对这个来源条目明确给出的分季关系，按回包算。
-    let confirmsSourceSeason = request.season == nil || mapping.season == request.season
+    let confirmsSourceSeason = MediaMapping.confirmsSourceSeason(
+      mapping, requestedSeason: request.season)
     let targetSeason = mapping.tmdb_type == "tv" && confirmsSourceSeason ? mapping.tmdb_season : nil
     var target = tmdbJumpTarget(
       for: item, tmdbId: mapping.tmdb_id, type: targetType, season: .some(targetSeason))

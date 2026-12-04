@@ -1267,10 +1267,19 @@ class MediaDetailViewModel: ObservableObject {
     if let resolution = detailDoubanResolution(mediaType: mediaType, season: season) {
       return .resolved(resolution)
     }
+    // 3. 后端确认过的 TMDB → 豆瓣关系反查：和 IMDb / 名称识别一样按反向识别处理，受豆瓣开关控制。
+    //    特别篇（第 0 季）也能用：后端明确确认过 TMDB 第 0 季的对应关系，确认关系本身就是证据。
+    //    整剧关系不进反向索引；选着自定义剧集组时 `season` 是 nil，不会把组内序号当成 TMDB 季号去查。
+    if let resolution = await mappingDoubanResolution(
+      detail: detail, mediaType: mediaType, season: season)
+    {
+      guard apiService.isSessionUnchanged(from: snapshot) else { return .stale }
+      return .resolved(resolution)
+    }
     // 特别篇（第 0 季）：豆瓣按季分条目，搜索和识别都拿不到「这一季是特别篇」的证据，
     // 与其把第一季的条目标成特别篇，不如整块不显示。
     if season == 0 { return .notFound }
-    // 3. IMDb 直查豆瓣：电影和第一季剧集可信，第 2 季起跳过（豆瓣剧集按季分条目）。
+    // 4. IMDb 直查豆瓣：电影和第一季剧集可信，第 2 季起跳过（豆瓣剧集按季分条目）。
     if DoubanDiscussionLookupPlan.shouldTryIMDb(mediaType: mediaType, season: season),
       let imdbID = DoubanDiscussionLookupPlan.normalizedIMDbID(detail.imdb_id)
     {
@@ -1288,7 +1297,7 @@ class MediaDetailViewModel: ObservableObject {
         Logger.debug("IMDb 反查豆瓣失败: \(error)")
       }
     }
-    // 4. 后端名称识别，剧集把季号拼进查询词。进入后端请求之前再核一次会话：
+    // 5. 后端名称识别，剧集把季号拼进查询词。进入后端请求之前再核一次会话：
     // 会话变了就不能用新会话替原会话做识别。
     guard apiService.isSessionUnchanged(from: snapshot) else { return .stale }
     guard let title = DoubanDiscussionIdentity.normalized(detail.title) else {
@@ -1329,6 +1338,27 @@ class MediaDetailViewModel: ObservableObject {
     else { return nil }
     return DoubanDiscussionResolution(
       doubanID: doubanID, mediaType: mediaType, season: detail.season, origin: .detail)
+  }
+
+  /// 后端确认过的 TMDB → 豆瓣关系反查。剧集必须有明确的 TMDB 季（整剧关系不进反向索引）；
+  /// 选着自定义剧集组时剧集行报的季是 nil，不能把组内序号当成 TMDB 季号去查。
+  private func mappingDoubanResolution(
+    detail: MediaInfo, mediaType: String, season: Int?
+  ) async -> DoubanDiscussionResolution? {
+    guard let tmdbType = Self.normalizedTMDBType(detail.type),
+      let tmdbID = MediaIdentifier.validNumericIdentifier(detail.tmdb_id)
+    else { return nil }
+    let tmdbSeason = tmdbType == "tv" ? season : nil
+    if tmdbType == "tv", tmdbSeason == nil { return nil }
+    guard let source = await apiService.confirmedSource(
+      source: "douban", tmdbType: tmdbType, tmdbID: tmdbID, tmdbSeason: tmdbSeason)
+    else { return nil }
+    // 豆瓣接口和跳转按豆瓣条目自己的类型：跨类型关系（豆瓣剧集 ↔ TMDB 电影等）不能套用 TMDB 页的类型。
+    // 豆瓣条目是电影时不带季号。
+    let sourceMediaType = TMDBRouteOrigin.doubanMediaType(forSourceType: source.type) ?? mediaType
+    return DoubanDiscussionResolution(
+      doubanID: source.mediaID, mediaType: sourceMediaType,
+      season: sourceMediaType == "电影" ? nil : season, origin: .mapping)
   }
 
   /// 某一季的首播年：分季数据、剧目录、详情自带的季详情，谁有就用谁。

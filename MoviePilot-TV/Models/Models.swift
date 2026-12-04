@@ -442,6 +442,11 @@ nonisolated struct TMDBRouteOrigin: Equatable, Hashable {
 
   /// 豆瓣评论/推荐接口使用的媒体类型。映射给的是 movie/tv，卡片给的是“电影/电视剧”。
   var doubanMediaType: String? {
+    Self.doubanMediaType(forSourceType: sourceType)
+  }
+
+  /// 来源侧类型换成豆瓣评论/推荐接口用的“电影/电视剧”；映射反查也用这一条。
+  static func doubanMediaType(forSourceType sourceType: String) -> String? {
     switch sourceType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
     case "movie", "电影": return "电影"
     case "tv", "电视剧", "剧集": return "电视剧"
@@ -1076,6 +1081,13 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
 
   func hash(into hasher: inout Hasher) {
     hasher.combine(id)
+  }
+}
+
+extension MediaInfo {
+  /// 详情能否直接展示：后端可能返回 200 但 body 为空/残缺，解码后所有字段都是 nil，不能拿去填详情页。
+  nonisolated var hasDisplayableDetail: Bool {
+    title != nil || tmdb_id != nil || douban_id != nil
   }
 }
 

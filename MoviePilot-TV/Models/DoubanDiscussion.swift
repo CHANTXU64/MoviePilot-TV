@@ -366,6 +366,8 @@ nonisolated struct DoubanDiscussionResolution: Equatable, Sendable {
     case imdb
     /// 后端按片名（+季）识别豆瓣。
     case recognition
+    /// 后端确认过的 TMDB → 来源关系反查得到；和 IMDb / 片名识别一样属于反向识别，不是来源条目。
+    case mapping
   }
 
   let doubanID: String
