@@ -1940,6 +1940,39 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     await viewModel.cancel()
   }
 
+  /// 按已有订阅打开的就是本机正在试看的订阅（复用分享时 MoviePilot 按季去重拿回了它）：只提示等试看结束，不进编辑。
+  func testOpeningTheLocalTrialSubscriptionForEditingAsksToWait() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SubscribeSheetServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SubscribeSheetURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+    configureTrialAdmin(service)
+    let json =
+      #"{"id":818,"name":"试看中","type":"电视剧","tmdbid":123484,"season":2,"state":"S","filter":"tv-episode-trial-1800000000-f"}"#
+    try recordLocalTrial(service, json)
+
+    let viewModel = SubscribeSheetViewModel(
+      subscribe: try JSONDecoder().decode(Subscribe.self, from: Data(json.utf8)),
+      isNewSubscription: false,
+      apiService: service
+    )
+    let loaded = await viewModel.loadData()
+    await viewModel.cancel()
+
+    XCTAssertFalse(loaded)
+    XCTAssertTrue(viewModel.isHeldByEpisodeTrial)
+    XCTAssertFalse(viewModel.canCancelEpisodeTrial, "编辑的就是试看订阅，取消后没有可编辑的，只提示等试看结束")
+    let writes =
+      await SubscribeSheetURLProtocol.stub.requestCount(method: "PUT")
+      + SubscribeSheetURLProtocol.stub.requestCount(method: "DELETE")
+    XCTAssertEqual(writes, 0)
+  }
+
   /// 别的设备留下的试看订阅没有本机凭据，按普通订阅处理：打开来编辑，不拦着，也不取消。
   func testOtherDevicesTrialOpensAsAnOrdinarySubscription() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))

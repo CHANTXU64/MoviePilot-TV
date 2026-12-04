@@ -2814,7 +2814,8 @@ class APIService: ObservableObject {
     struct Page: Decodable {
       let list: [EpisodeTrialHistoryRecord]
     }
-    return try await transferHistoryPage(Page.self, page: 1, count: 30, title: title).list
+    // 一次整理一整季长篇时，同一部剧的记录会把要找的那一集挤到后面：按标题查时多取一些。
+    return try await transferHistoryPage(Page.self, page: 1, count: 100, title: title).list
   }
 
   func fetchEpisodeTrialTransferQueue() async throws -> [EpisodeTrialTransferJob] {
@@ -4140,9 +4141,11 @@ class APIService: ObservableObject {
     let data = try await makeRequest(endpoint: "/subscribe/search/\(id)", method: "POST")
     let response = try JSONDecoder().decode(ApiResponse<Receipt>.self, from: data)
     if response.success == false, response.data == nil { return .rejected }
-    guard response.success == true, let receipt = response.data, receipt.single,
-      receipt.target_count == 1, let batchID = receipt.batch_id, receipt.batch_ids == [batchID],
-      EpisodeTrialBatch.isValidID(batchID)
+    // MoviePilot 回复里 `batch_id` 是 `batch_ids` 的第一项；单条订阅的搜索列表里只有这一次的批次。
+    // 试看订阅是暂停的，不会被并进全量搜索的批次。没填 `batch_id`、列表里只有一个批次时也认。
+    guard response.success == true, let receipt = response.data, receipt.single, receipt.target_count == 1,
+      let batchID = receipt.batch_id ?? (receipt.batch_ids.count == 1 ? receipt.batch_ids.first : nil),
+      receipt.batch_ids == [batchID], EpisodeTrialBatch.isValidID(batchID)
     else { return .unconfirmed }
     invalidateSubscriptionCaches()
     return .scheduled(batchID)
@@ -4170,6 +4173,11 @@ class APIService: ObservableObject {
   /// - 对应前端: 1. `MoviePilot-Frontend/src/components/dialog/SubscribeEditDialog.vue` 2. `MoviePilot-Frontend/src/views/subscribe/SubscribeListView.vue`
   /// - 应用场景: 1. 在订阅编辑弹窗中点击“取消订阅”按钮。 2. 在订阅列表页进行批量删除操作时并发调用。
   func deleteSubscription(id: Int) async throws -> Bool {
+    try await deleteSubscriptionResult(id: id).success
+  }
+
+  /// 按订阅 ID 删除，失败时带上 MoviePilot 给的原因。
+  func deleteSubscriptionResult(id: Int) async throws -> (success: Bool, message: String?) {
     let data = try await makeRequest(
       endpoint: "/subscribe/\(id)",
       method: "DELETE"
@@ -4178,7 +4186,7 @@ class APIService: ObservableObject {
     if result.success {
       invalidateSubscriptionCaches()
     }
-    return result.success
+    return result
   }
 
   /// 通过媒体 ID 和季数删除订阅

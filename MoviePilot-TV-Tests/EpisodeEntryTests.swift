@@ -52,10 +52,17 @@ final class EpisodeEntryTests: XCTestCase {
       let unsure = entry(availability)
       XCTAssertFalse(unsure.canStartTrial, "\(availability)")
       XCTAssertEqual(unsure.menuActions, [.details], "\(availability)")
-      XCTAssertEqual(unsure.panel.buttons, [.recheck], "\(availability)")
+      XCTAssertEqual(unsure.panel.trialNote, "确认服务器上没有这一集后才能试看", "\(availability)")
       XCTAssertEqual(unsure.panel.message, availability.statusText?.joined, "\(availability)")
       XCTAssertEqual(unsure.panel.tone, .caution, "\(availability)")
     }
+    let failed = entry(.failed("连不上“客厅”")).panel
+    XCTAssertEqual(failed.buttons, [.recheck, .trialUnavailable(isRetry: false)], "读取失败，重查可能查成")
+    XCTAssertEqual(failed.defaultButtonIndex, 0)
+    // 缺编号是 MoviePilot 的集列表没给，重新检查只会再读一遍服务器，按了不会有变化。
+    let unidentified = entry(.unidentifiable(.missingEpisodeID)).panel
+    XCTAssertEqual(unidentified.buttons, [.trialUnavailable(isRetry: false)])
+    XCTAssertNil(unidentified.defaultButtonIndex, "没有能按的按钮，焦点给简介")
     XCTAssertNil(entry(.failed("连不上")).cardStatus, "读取失败在行头提示一次，不盖在每张卡上")
     XCTAssertEqual(entry(.unidentifiable(.missingEpisodeID)).cardStatus, .attention)
   }
@@ -82,11 +89,13 @@ final class EpisodeEntryTests: XCTestCase {
     let note = "这一集可能已经入库。有文件认不出是哪一集，刷新元数据后再检查"
     let unaired = entry(.unmatched(server: "客厅"), block: .notAired("2099-01-01"))
     XCTAssertEqual(unaired.panel.message, note + "。这一集 2099-01-01 播出，播出后才能试看")
-    XCTAssertEqual(unaired.panel.buttons, [.recheck])
+    XCTAssertEqual(unaired.panel.buttons, [.recheck, .trialUnavailable(isRetry: false)], "能按的在上，灰着的在下")
+    XCTAssertNil(unaired.panel.trialNote, "说明里已经写了原因")
+    XCTAssertEqual(unaired.panel.defaultButtonIndex, 0, "焦点给能按的「重新检查」")
 
     let blocked = entry(.unmatched(server: "客厅"), trial: trial(otherEpisode: 3))
     XCTAssertEqual(blocked.panel.message, note + "。这一季的第 3 集正在试看，结束后才能试看这一集")
-    XCTAssertEqual(blocked.panel.buttons, [.recheck])
+    XCTAssertEqual(blocked.panel.buttons, [.recheck, .trialUnavailable(isRetry: false)])
 
     let failed = entry(.unmatched(server: "客厅"), trial: trial(.unavailable("MoviePilot 拒绝创建试看订阅")))
     XCTAssertEqual(failed.panel.message, note + "。MoviePilot 拒绝创建试看订阅")
@@ -99,26 +108,46 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(ended.panel.buttons, [.startTrial(isRetry: true), .recheck])
     XCTAssertEqual(ended.menuActions, [.details])
 
-    let unsupported = entry(.unmatched(server: "客厅"), block: .unsupported)
+    let unsupported = entry(.unmatched(server: "客厅"), block: .unsupported("试看需要管理员账号"))
     XCTAssertFalse(unsupported.canStartTrial)
     XCTAssertEqual(unsupported.panel.message, EpisodeAvailability.unmatchedMessage(server: "客厅"))
-    XCTAssertEqual(unsupported.panel.buttons, [.recheck])
+    XCTAssertEqual(unsupported.panel.buttons, [.recheck, .trialUnavailable(isRetry: false)])
+    XCTAssertEqual(unsupported.panel.trialNote, "试看需要管理员账号")
   }
 
-  func testUnsupportedOrUnairedEpisodesDoNotOfferTrial() {
-    let unsupported = entry(.notOnServer, block: .unsupported)
+  func testUnsupportedOrUnairedEpisodesShowADisabledTrialWithTheReason() {
+    // 用不了也把「试看」灰着放在面板里，让用户知道有这个功能、缺的是什么；长按菜单只列能做的。
+    let unsupported = entry(.notOnServer, block: .unsupported("试看需要 MoviePilot v3.2.10 或更高版本"))
     XCTAssertEqual(unsupported.menuActions, [.details])
-    XCTAssertEqual(unsupported.panel.buttons, [])
+    XCTAssertEqual(unsupported.panel.buttons, [.trialUnavailable(isRetry: false)])
+    XCTAssertEqual(unsupported.panel.trialNote, "试看需要 MoviePilot v3.2.10 或更高版本")
+    XCTAssertNil(unsupported.panel.defaultButtonIndex, "没有能按的按钮，焦点给简介")
     XCTAssertEqual(unsupported.panel.message, EpisodeAvailability.notOnServerMessage)
 
     let unaired = entry(.notOnServer, block: .notAired("2099-01-01"))
     XCTAssertEqual(unaired.menuActions, [.details])
-    XCTAssertEqual(unaired.panel.buttons, [])
+    XCTAssertEqual(unaired.panel.buttons, [.trialUnavailable(isRetry: false)])
+    XCTAssertNil(unaired.panel.trialNote, "说明里已经写了播出日期")
     XCTAssertEqual(unaired.panel.message, "服务器上没有这一集。这一集 2099-01-01 播出，播出后才能试看")
   }
 
+  func testUnsupportedReasonTellsTheUserWhatIsMissing() {
+    let reason = EpisodeTrialAvailability.unavailableReason
+    XCTAssertNil(reason(true, "v3.2.10"))
+    XCTAssertEqual(reason(false, "v3.2.10"), "试看需要管理员账号")
+    XCTAssertEqual(reason(true, "v3.2.9"), "试看需要 MoviePilot v3.2.10 或更高版本")
+    XCTAssertEqual(reason(true, nil), "试看需要 MoviePilot v3.2.10 或更高版本", "读不出版本按不支持")
+    XCTAssertEqual(reason(false, nil), EpisodeTrialAvailability.requirementMessage)
+  }
+
+  func testEndedTrialThatCannotBeRetriedKeepsADisabledRetryButton() {
+    let ended = entry(.notOnServer, trial: trial(.concluded(.noEligibleResource), otherEpisode: 4))
+    XCTAssertEqual(ended.panel.buttons, [.trialUnavailable(isRetry: true)])
+    XCTAssertEqual(ended.panel.trialNote, "这一季的第 4 集正在试看，结束后才能试看这一集")
+  }
+
   func testWithoutInAppPlaybackThePanelOnlyShowsTheOverview() {
-    let none = entry(nil, block: .unsupported)
+    let none = entry(nil, block: .unsupported(EpisodeTrialAvailability.requirementMessage))
     XCTAssertEqual(none.primaryAction, .openPanel)
     XCTAssertNil(none.panel.message)
     XCTAssertEqual(none.panel.buttons, [])
@@ -200,6 +229,51 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(eta.record(progress: 50, now: start.addingTimeInterval(60)), 300)
     XCTAssertNil(eta.record(progress: 50, now: start.addingTimeInterval(150)), "只剩近期没动过的样本，估不出来")
     XCTAssertNil(eta.record(progress: 100, now: start.addingTimeInterval(180)), "已经下完")
+  }
+
+  func testRemainingTimeAppearsWhenPolledFasterThanThePercentageUpdates() {
+    // 页面每 3 秒刷新，资源包的百分比每 10 秒才跳一个刻度、下载速度一直为正：相同的读数不能当成停顿，剩余时间要能估出来。
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    var eta = EpisodeTrialDownloadETA(source: .qbittorrent, selectedSize: 1_000)
+    var firstEstimateAt: Int?
+    var lastEstimate: Int?
+    for second in stride(from: 0, through: 240, by: 3) {
+      let percent = 10 + Double(second / 10)
+      lastEstimate = eta.record(progress: percent, now: start.addingTimeInterval(TimeInterval(second)))
+      if lastEstimate != nil, firstEstimateAt == nil { firstEstimateAt = second }
+      if firstEstimateAt != nil { XCTAssertNotNil(lastEstimate, "估出来以后不再消失（第 \(second) 秒）") }
+    }
+    XCTAssertNotNil(firstEstimateAt)
+    XCTAssertLessThanOrEqual(firstEstimateAt ?? .max, 45, "和 10 秒刷新时一样，半分钟多一点就能估出来")
+  }
+
+  func testPauseCheckUsesTheLatestProgressBetweenSamples() {
+    // 样本至少隔 10 秒才记一个，界面上的进度会比最后一个样本新：暂停判断要拿最新看到的进度比，
+    // 否则在新进度上短暂停住时会清掉估算器，恢复后要重新攒样本。
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    var eta = EpisodeTrialDownloadETA(source: .qbittorrent, selectedSize: 1_000)
+    XCTAssertNil(eta.record(progress: 10, now: start))
+    _ = eta.record(progress: 11, now: start.addingTimeInterval(12))
+    _ = eta.record(progress: 12, now: start.addingTimeInterval(24))
+    let estimate = eta.record(progress: 13, now: start.addingTimeInterval(36))
+    XCTAssertNotNil(estimate)
+    XCTAssertEqual(eta.record(progress: 14, now: start.addingTimeInterval(39)), estimate, "不到 10 秒不记样本，沿用上次的估计")
+    XCTAssertEqual(eta.lastProgress, 14, "暂停判断按最新看到的进度")
+    eta.notePaused(now: start.addingTimeInterval(45))
+    eta.notePaused(now: start.addingTimeInterval(60))
+    XCTAssertNotNil(eta.record(progress: 15, now: start.addingTimeInterval(63)), "恢复下载时剩余时间马上还在")
+  }
+
+  func testProgressGoingBackBelowTheLatestReadingResetsTheEstimate() {
+    // 样本是 40%，界面已经走到 45%，随后退回 42%（重新校验）：退回要按最近一次看到的进度判断，不能沿用旧的剩余时间。
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    var eta = EpisodeTrialDownloadETA(source: .qbittorrent, selectedSize: 1_000)
+    XCTAssertNil(eta.record(progress: 30, now: start))
+    _ = eta.record(progress: 35, now: start.addingTimeInterval(12))
+    let estimate = eta.record(progress: 40, now: start.addingTimeInterval(36))
+    XCTAssertNotNil(estimate)
+    XCTAssertEqual(eta.record(progress: 45, now: start.addingTimeInterval(39)), estimate)
+    XCTAssertNil(eta.record(progress: 42, now: start.addingTimeInterval(42)), "进度退回，重新攒样本")
   }
 
   func testRemainingTimeExcludesObservedPauses() {
@@ -351,7 +425,7 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(uncertain.panel.tone, .caution)
     XCTAssertTrue(uncertain.panel.proceedsDespiteWarning, "按钮写「仍要播放」")
     XCTAssertEqual(
-      entry(.uncertain(server: "客厅", match: numberMatch), block: .unsupported).panel.message,
+      entry(.uncertain(server: "客厅", match: numberMatch), block: .unsupported("试看需要管理员账号")).panel.message,
       numberMatch.message(server: "客厅"), "能不能试看都是同一段说明")
     let noMetadata = UncertainEpisodeMatch(
       season: 1, episode: 5, episodeGroup: nil, airDate: .unknown, serverHasNoMetadata: true)
@@ -412,17 +486,40 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertFalse(blocked.canStartTrial)
     XCTAssertEqual(blocked.menuActions, [.details])
     XCTAssertEqual(blocked.panel.detail, "这一季的第 3 集正在试看，结束后才能试看这一集")
-    XCTAssertEqual(blocked.panel.buttons, [])
+    XCTAssertEqual(blocked.panel.buttons, [.trialUnavailable(isRetry: false)])
 
     let subscribed = entry(.notOnServer, trial: trial(.waitingForSubscription))
     XCTAssertFalse(subscribed.canStartTrial)
     XCTAssertEqual(subscribed.panel.headline, "这一季已经有订阅")
-    XCTAssertEqual(subscribed.panel.detail, "等订阅下载这一集")
+    XCTAssertEqual(subscribed.panel.detail, "不能再单独试看这一集", "正式订阅不一定包含这一集，不承诺会下载")
+    let paused = entry(.notOnServer, trial: trial(.subscriptionPaused))
+    XCTAssertEqual(paused.panel.detail, "订阅已暂停，不能单独试看这一集")
+  }
+
+  func testConcludedTrialExplainsWhyRetryIsUnavailableWhileCheckingOrAfterReadFailure() {
+    let ending = trial(.concluded(.noEligibleResource))
+    let loading = entry(nil, trial: ending, checking: true).panel
+    XCTAssertEqual(loading.headline, "试看结束")
+    XCTAssertEqual(loading.buttons, [.trialUnavailable(isRetry: true)])
+    XCTAssertEqual(loading.trialNote, "正在检查服务器上有没有这一集，查完才能试看")
+
+    let verifying = entry(.checking(server: "客厅", files: 3), trial: ending).panel
+    XCTAssertEqual(verifying.buttons, [.trialUnavailable(isRetry: true)])
+    XCTAssertEqual(verifying.trialNote, "正在核对服务器上的文件，核对完才能试看")
+
+    let failed = entry(.failed("连不上“客厅”"), trial: ending).panel
+    XCTAssertEqual(failed.headline, "试看结束")
+    XCTAssertEqual(failed.buttons, [.recheck, .trialUnavailable(isRetry: true)], "读取失败时能重新检查")
+    XCTAssertEqual(failed.defaultButtonIndex, 0)
+    XCTAssertEqual(failed.trialNote, "确认服务器上没有这一集后才能试看")
+
+    let unidentified = entry(.unidentifiable(.missingEpisodeID), trial: ending).panel
+    XCTAssertEqual(unidentified.buttons, [.trialUnavailable(isRetry: true)])
   }
 
   func testStartFeedbackOnlyCoversResultsTheCardCannotShow() {
     XCTAssertEqual(EpisodeEntry.startFeedback(.unavailable("MoviePilot 拒绝创建试看订阅")), "MoviePilot 拒绝创建试看订阅")
-    XCTAssertEqual(EpisodeEntry.startFeedback(.subscriptionPaused), "这一季已经有订阅，但订阅已暂停")
+    XCTAssertEqual(EpisodeEntry.startFeedback(.subscriptionPaused), "这一季的订阅已暂停，不能单独试看这一集")
     XCTAssertNil(EpisodeEntry.startFeedback(.searching))
     XCTAssertNil(EpisodeEntry.startFeedback(.concluded(.noEligibleResource)))
   }
@@ -447,6 +544,12 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(other.progress, .concluded(.noEligibleResource), "没有进度时用保存的结局")
     XCTAssertEqual(other.otherEpisodeInSeason, 3)
     XCTAssertNil(other.subscriptionID)
+
+    // 第 3 集创建没确认：服务不为它轮询，换第 5 集试看时沿用它的标记，不挡第 5 集。
+    let unconfirmed = EpisodeTrialCredential(marker: "m", target: target, owner: "admin")
+    let notBlocked = EpisodeTrialSnapshot(
+      key: "91|2||235|5", seasonKey: "91|2|", progress: [:], endings: [], credentials: [unconfirmed])
+    XCTAssertNil(notBlocked.otherEpisodeInSeason)
 
     let refreshed = EpisodeTrialSnapshot(
       key: "91|2||235|5", seasonKey: "91|2|", progress: ["91|2||235|5": .searching], endings: [ending],

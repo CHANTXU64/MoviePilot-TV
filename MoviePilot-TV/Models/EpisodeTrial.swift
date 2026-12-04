@@ -23,6 +23,19 @@ nonisolated enum EpisodeTrialAvailability {
   static var requirementMessage: String {
     "试看需要 MoviePilot \(minimumBackendVersion) 或更高版本和管理员账号"
   }
+
+  /// 当前账号、服务器为什么用不了试看，写给用户看；能用时为 nil。
+  static func unavailableReason(canRequestSuperUserEndpoints: Bool, backendVersion: String?) -> String? {
+    switch (canRequestSuperUserEndpoints, supports(backendVersion: backendVersion)) {
+    case (true, true): nil
+    case (false, true): "试看需要管理员账号"
+    case (true, false): "试看需要 MoviePilot \(minimumBackendVersion) 或更高版本"
+    case (false, false): requirementMessage
+    }
+  }
+
+  /// 缺少媒体或单集的 TMDB 编号、集号时，确定不了试看的是哪一集。
+  static let missingIdentityMessage = "缺少这一集的 TMDB 编号，不能试看"
 }
 
 /// 与服务器和账号绑定的试看订阅配置，具体的季集来自每次请求。没指定的项保留 MoviePilot 默认订阅配置的值。
@@ -97,10 +110,10 @@ nonisolated struct EpisodeTrialRule: Codable, Equatable, Sendable {
 
   /// 只写规则里指定了的项，没指定的保留草稿原值：试看订阅上是 MoviePilot 新建时按默认订阅配置填好的值，
   /// 规则编辑表单上是空。包含规则例外：试看订阅创建时写成了拒绝所有资源，没指定就换成 `includeFallback`。
-  /// IMDb 搜索只有开和不指定两种，不指定时沿用原值。
+  /// IMDb 搜索是开关，界面上关着就写关，不沿用默认订阅配置里打开的值。
   func apply(to draft: inout Subscribe, includeFallback: String? = nil) {
     if let sites = sites, !sites.isEmpty { draft.sites = sites }
-    if searchByIMDb { draft.search_imdbid = 1 }
+    draft.search_imdbid = searchByIMDb ? 1 : 0
     draft.include = specified(include) ?? includeFallback
     if let exclude = specified(exclude) { draft.exclude = exclude }
     if var groups = filterGroups {
@@ -309,9 +322,14 @@ nonisolated struct EpisodeTrialDownloadETA {
   private var pauses: [Pause] = []
   /// 当前这次停顿还没被恢复采样关掉：暂停期间的零速轮询会一直延长它。
   private var pauseOpen = false
+  /// qBittorrent 上一次按样本算出的剩余秒数，两次样本之间沿用。
+  private var lastEstimate: Int?
+  /// qBittorrent 两个样本之间至少隔这么久（秒）。
+  static let sampleInterval: TimeInterval = 10
 
-  /// 最近一次采样时的进度。
-  var lastProgress: Double? { samples.last?.progress }
+  /// 最近一次看到的进度和时间。样本至少隔 `sampleInterval` 才记一个，界面上的进度可能已经比最后一个样本新。
+  private(set) var lastProgress: Double?
+  private var lastSeenAt: Date?
 
   init(source: Source, selectedSize: Double) {
     self.source = source
@@ -326,19 +344,31 @@ nonisolated struct EpisodeTrialDownloadETA {
       pauses[pauses.count - 1] = last
       return
     }
-    let start = samples.last?.time ?? now
+    // 从最后一次看到进度在动的时候算起：样本隔得稀，最后一个样本之后可能还下了一段。
+    let start = lastSeenAt ?? samples.last?.time ?? now
     guard now >= start else { return }
     pauses.append(Pause(start: start, end: now))
     pauseOpen = true
   }
 
   mutating func record(progress: Double, reportedSeconds: Int? = nil, now: Date) -> Int? {
-    if let last = samples.last, now < last.time || progress < last.progress {
+    // 进度回退（重新校验、换了选中的文件）：和最近一次看到的进度比，样本隔得稀，界面上的进度可能已经比最后一个样本新。
+    if let last = samples.last, now < last.time || progress < max(last.progress, lastProgress ?? last.progress) {
       samples.removeAll()
       pauses.removeAll()
+      lastEstimate = nil
     }
+    lastProgress = progress
+    lastSeenAt = now
     // 恢复采样说明这次停顿已经结束；后续再看到零速会另记一段。
     pauseOpen = false
+    // 页面上每 3 秒刷新一次，百分比的精度跟不上（大资源包、慢速下载时一个刻度要十几秒）：相邻样本百分比相同
+    // 会被当成停顿扣掉，剩余时间一直估不出来。样本至少隔 `sampleInterval` 才记一个，中间沿用上次的估计。
+    if source == .qbittorrent, let last = samples.last, now >= last.time, progress >= last.progress,
+      now.timeIntervalSince(last.time) < Self.sampleInterval
+    {
+      return progress < 100 ? lastEstimate : nil
+    }
     // 保留约一分钟的样本，给后台轮询间隔留一点余量。
     samples.removeAll { now.timeIntervalSince($0.time) > 90 }
     if samples.last?.time == now { samples.removeLast() }
@@ -372,8 +402,12 @@ nonisolated struct EpisodeTrialDownloadETA {
       }
       let elapsed = now.timeIntervalSince(first.time) - idle
       let done = progress - first.progress
-      guard elapsed >= 30, done > 0, progress < 100 else { return nil }
-      return Int(exactly: (elapsed * (100 - progress) / done).rounded(.up))
+      guard elapsed >= 30, done > 0, progress < 100 else {
+        lastEstimate = nil
+        return nil
+      }
+      lastEstimate = Int(exactly: (elapsed * (100 - progress) / done).rounded(.up))
+      return lastEstimate
     case .transmission:
       let values = samples.suffix(3).compactMap(\.reportedSeconds).sorted()
       return values.isEmpty ? nil : values[values.count / 2]

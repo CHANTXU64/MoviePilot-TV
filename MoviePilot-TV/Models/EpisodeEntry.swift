@@ -39,8 +39,9 @@ nonisolated struct EpisodeTrialSnapshot: Equatable, Sendable {
     subscriptionID = own?.subscriptionID
     isFollowingDownload = followedDownloads.contains(key)
     isCancelRequested = own?.cancelRequested == true
+    // 只算已经确认了订阅的：创建没确认的凭据服务不为它轮询，同季换一集试看时沿用它的标记，不挡别的集。
     otherEpisodeInSeason = credentials.first {
-      $0.target.seasonKey == seasonKey && $0.target.episodeKey != key
+      $0.target.seasonKey == seasonKey && $0.target.episodeKey != key && $0.subscriptionID != nil
     }?.target.episodeNumber
   }
 
@@ -66,8 +67,8 @@ nonisolated struct EpisodeTrialSnapshot: Equatable, Sendable {
 
 /// 为什么不能为这一集发起试看。
 nonisolated enum EpisodeTrialBlock: Equatable, Sendable {
-  /// 不是管理员、后端版本不支持，或缺少 TMDB 单集 ID、集号：不提试看。
-  case unsupported
+  /// 不是管理员、后端版本不支持，或缺少 TMDB 单集 ID、集号。附带的是给用户看的原因。
+  case unsupported(String)
   /// 还没播出，搜不到资源。
   case notAired(String)
 }
@@ -86,7 +87,8 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
 
   init(
     availability: EpisodeAvailability?, isCheckingAvailability: Bool = false,
-    trial: EpisodeTrialSnapshot = EpisodeTrialSnapshot(), trialBlock: EpisodeTrialBlock? = .unsupported,
+    trial: EpisodeTrialSnapshot = EpisodeTrialSnapshot(),
+    trialBlock: EpisodeTrialBlock? = .unsupported(EpisodeTrialAvailability.requirementMessage),
     canCancelTrial: Bool = false, allowsSeasonDateOffset: Bool = false
   ) {
     self.availability = availability
@@ -310,9 +312,16 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     case play
     /// `isRetry` 时按钮写「重新试看」：上一次试看已经结束或没发起成功。
     case startTrial(isRetry: Bool)
+    /// 现在不能试看：按钮照样显示、但不能按，让用户知道有这个功能。原因在面板说明或 `Panel.trialNote` 里。
+    case trialUnavailable(isRetry: Bool)
     case cancelTrial(subscriptionID: Int)
     /// 重新查这一集能不能播。
     case recheck
+
+    var isEnabled: Bool {
+      if case .trialUnavailable = self { return false }
+      return true
+    }
   }
 
   struct Panel: Equatable, Sendable {
@@ -334,20 +343,32 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     /// 说明里提醒了风险（可能不是这一集、这一集可能已经入库）：按钮写「仍要播放」「仍要试看」。
     let proceedsDespiteWarning: Bool
 
+    /// 灰掉的「试看」按钮下面的说明；面板说明里已经讲了为什么不能试看时为 nil。
+    let trialNote: String?
+
     init(
       _ tone: Tone, _ headline: String?, _ detail: String? = nil, buttons: [PanelButton],
-      proceedsDespiteWarning: Bool = false
+      proceedsDespiteWarning: Bool = false, trialNote: String? = nil
     ) {
       self.tone = tone
       self.headline = headline
       self.detail = detail
       self.buttons = buttons
       self.proceedsDespiteWarning = proceedsDespiteWarning
+      self.trialNote = trialNote
     }
 
-    init(_ tone: Tone, _ text: StatusText, buttons: [PanelButton], proceedsDespiteWarning: Bool = false) {
-      self.init(tone, text.headline, text.detail, buttons: buttons, proceedsDespiteWarning: proceedsDespiteWarning)
+    init(
+      _ tone: Tone, _ text: StatusText, buttons: [PanelButton], proceedsDespiteWarning: Bool = false,
+      trialNote: String? = nil
+    ) {
+      self.init(
+        tone, text.headline, text.detail, buttons: buttons, proceedsDespiteWarning: proceedsDespiteWarning,
+        trialNote: trialNote)
     }
+
+    /// 打开面板时默认聚焦的按钮：第一个能按的。都不能按时为 nil，焦点给简介。
+    var defaultButtonIndex: Int? { buttons.firstIndex(where: \.isEnabled) }
 
     /// 拼成一句的说明（读屏、测试用）。
     var message: String? { headline.map { StatusText(headline: $0, detail: detail).joined } }
@@ -375,16 +396,23 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     }
     // 有认不出或没核对成的文件：结论是这一集可能已经入库，原因后面接上这一步的说明，保留「重新检查」。
     let unidentified = possiblyPresentNote
-    func explained(_ tone: Panel.Tone, _ headline: String, _ detail: String?, _ buttons: [PanelButton]) -> Panel {
-      guard let note = unidentified else { return Panel(tone, headline, detail, buttons: buttons) }
-      let combined = [note.detail, detail].compactMap { $0 }.joined(separator: "。")
+    func explained(
+      _ tone: Panel.Tone, _ headline: String, _ detail: String?, _ buttons: [PanelButton], note: String? = nil
+    ) -> Panel {
+      guard let unidentified else { return Panel(tone, headline, detail, buttons: buttons, trialNote: note) }
+      let combined = [unidentified.detail, detail].compactMap { $0 }.joined(separator: "。")
+      // 能按的在上，灰着的「试看」和下面的原因放在最后，和其他面板一致。
+      let ordered = buttons.filter(\.isEnabled) + [.recheck] + buttons.filter { !$0.isEnabled }
       return Panel(
-        .caution, note.headline, combined.isEmpty ? nil : combined, buttons: buttons + [.recheck],
-        proceedsDespiteWarning: true)
+        .caution, unidentified.headline, combined.isEmpty ? nil : combined, buttons: ordered,
+        proceedsDespiteWarning: true, trialNote: note)
     }
-    let retry: [PanelButton] = canStartTrial ? [.startTrial(isRetry: true)] : []
+    // 不能重新试看时按钮灰着留在原位，下面写原因。
+    let retry: [PanelButton] = [canStartTrial ? .startTrial(isRetry: true) : .trialUnavailable(isRetry: true)]
+    let retryNote = canStartTrial ? nil : trialUnavailableReason
     if case .concluded(let ending) = trial.progress {
-      return explained(.info, "试看结束", ending.message, retry)
+      // 服务器读取失败时留着「重新检查」：查成了才能重新试看。
+      return explained(.info, "试看结束", ending.message, (availabilityFailed ? [.recheck] : []) + retry, note: retryNote)
     }
     if isCheckingAvailability {
       return Panel(.working, "正在检查", buttons: [])
@@ -393,12 +421,16 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
       // 没有应用内播放：只看简介。
       return Panel(.info, nil, buttons: [])
     }
+    let unavailable: [PanelButton] = [.trialUnavailable(isRetry: false)]
     switch availability {
     case .playable, .uncertain:
       return Panel(.ready, nil, buttons: [.play])
     case .failed, .unidentifiable:
-      // 读取失败、这一集缺编号：都不能确认服务器上没有，不提供试看。
-      return Panel(.caution, availability.statusText ?? StatusText(headline: "检查失败"), buttons: [.recheck])
+      // 读取失败、这一集缺编号：都不能确认服务器上没有，不能试看。缺编号是 MoviePilot 的集列表没给，
+      // 重新检查只会再读一遍服务器，结果不会变，不给这个按钮。
+      return Panel(
+        .caution, availability.statusText ?? StatusText(headline: "检查失败"),
+        buttons: (availabilityFailed ? [.recheck] : []) + unavailable, trialNote: trialUnavailableReason)
     case .checking:
       // 正在核对：核对完自动更新，不用重试。
       return Panel(.working, availability.statusText ?? StatusText(headline: "正在核对"), buttons: [])
@@ -406,27 +438,30 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
       break
     }
     if let other = trial.otherEpisodeInSeason {
-      return explained(.info, "暂时不能试看", "这一季的第 \(other) 集正在试看，结束后才能试看这一集", [])
+      return explained(.info, "暂时不能试看", "这一季的第 \(other) 集正在试看，结束后才能试看这一集", unavailable)
     }
     switch trial.progress {
     case .seasonTrialInProgress, .waitingForSubscription, .subscriptionPaused:
       let text = Self.seasonOccupiedText(trial.progress)
-      return explained(.info, text.headline, text.detail, [])
+      return explained(.info, text.headline, text.detail, unavailable)
     case .unavailable(let message):
-      return explained(.caution, "没能发起试看", message, retry)
+      return explained(.caution, "没能发起试看", message, retry, note: retryNote)
     case .submissionUnconfirmed:
-      return explained(.caution, "没能确认试看已发起", Self.unconfirmedSubmissionMessage, retry)
+      return explained(.caution, "没能确认试看已发起", Self.unconfirmedSubmissionMessage, retry, note: retryNote)
     default:
       break
     }
     switch trialBlock {
     case .notAired(let date):
-      let aired = "这一集 \(date) 播出，播出后才能试看"
+      let aired = Self.notAiredMessage(date)
       return unidentified == nil
-        ? Panel(.info, EpisodeAvailability.notOnServerMessage, aired, buttons: []) : explained(.info, "", aired, [])
-    case .unsupported:
-      if let unidentified { return Panel(.caution, unidentified, buttons: [.recheck]) }
-      return Panel(.info, availability.statusText ?? StatusText(headline: EpisodeAvailability.notOnServerMessage), buttons: [])
+        ? Panel(.info, EpisodeAvailability.notOnServerMessage, aired, buttons: unavailable)
+        : explained(.info, "", aired, unavailable)
+    case .unsupported(let reason):
+      if let unidentified { return Panel(.caution, unidentified, buttons: [.recheck] + unavailable, trialNote: reason) }
+      return Panel(
+        .info, availability.statusText ?? StatusText(headline: EpisodeAvailability.notOnServerMessage),
+        buttons: unavailable, trialNote: reason)
     case nil:
       // 可能已经入库时只说原因，按钮「仍要试看」已经够清楚。
       return explained(
@@ -435,11 +470,35 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     }
   }
 
+  /// 现在为什么不能试看，写在灰掉的「试看」按钮下面。能试看、或试看正在进行时为 nil。
+  private var trialUnavailableReason: String? {
+    switch trialBlock {
+    case .unsupported(let reason): return reason
+    case .notAired(let date): return Self.notAiredMessage(date)
+    case nil: break
+    }
+    if let other = trial.otherEpisodeInSeason { return "这一季的第 \(other) 集正在试看，结束后才能试看这一集" }
+    if isSeasonOccupied { return Self.seasonOccupiedText(trial.progress).joined }
+    if isCheckingAvailability { return "正在检查服务器上有没有这一集，查完才能试看" }
+    switch availability {
+    case .failed, .unidentifiable: return "确认服务器上没有这一集后才能试看"
+    case .checking: return "正在核对服务器上的文件，核对完才能试看"
+    default: return nil
+    }
+  }
+
+  private var availabilityFailed: Bool {
+    if case .failed = availability { return true }
+    return false
+  }
+
+  private static func notAiredMessage(_ date: String) -> String { "这一集 \(date) 播出，播出后才能试看" }
+
   /// 这一季已有订阅或另一集在试看时面板里的说明。
   private static func seasonOccupiedText(_ result: EpisodeTrialProgress?) -> StatusText {
     switch result {
-    case .waitingForSubscription: StatusText(headline: "这一季已经有订阅", detail: "等订阅下载这一集")
-    case .subscriptionPaused: StatusText(headline: "这一季已经有订阅", detail: "订阅已暂停，不会下载这一集")
+    case .waitingForSubscription: StatusText(headline: "这一季已经有订阅", detail: "不能再单独试看这一集")
+    case .subscriptionPaused: StatusText(headline: "这一季已经有订阅", detail: "订阅已暂停，不能单独试看这一集")
     default: StatusText(headline: "暂时不能试看", detail: "这一季的另一集正在试看，结束后才能试看这一集")
     }
   }
@@ -480,8 +539,8 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     switch result {
     case .unavailable(let message): message
     case .seasonTrialInProgress: "这一季的另一集正在试看，结束后才能试看这一集"
-    case .waitingForSubscription: "这一季已经有订阅，等订阅下载这一集"
-    case .subscriptionPaused: "这一季已经有订阅，但订阅已暂停"
+    case .waitingForSubscription: "这一季已经有订阅，不能再单独试看这一集"
+    case .subscriptionPaused: "这一季的订阅已暂停，不能单独试看这一集"
     default: nil
     }
   }

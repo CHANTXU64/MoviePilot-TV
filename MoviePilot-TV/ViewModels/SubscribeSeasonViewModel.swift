@@ -8,6 +8,25 @@ struct SeasonSubscriptionSummary: Equatable, Hashable {
   /// 本机试看一集用的临时订阅占着这一季：标成「试看中」，按季取消订阅时改为取消试看。
   /// 别的设备留下的试看订阅按普通订阅处理。
   let trialState: EpisodeTrialState?
+  /// 订阅的创建时间和归属账号。MoviePilot 会把删掉的最大 ID 分给下一条新订阅，取消前靠它们认出是不是同一条。
+  var createdAt: String?
+  var owner: String?
+
+  /// 这一季全部正式订阅（不含本机的试看订阅）的身份，单独建的摘要只有自己。
+  /// 按季删除会把它们一起删掉，确认后有增减就不能照原样删。
+  var seasonMembers: Set<Member> = []
+
+  /// 认一条订阅用的身份。MoviePilot 会把删掉的最大 ID 分给下一条新订阅，ID 之外还要看剧集组、创建时间和归属账号。
+  struct Member: Hashable {
+    let id: Int
+    let episodeGroup: String?
+    let createdAt: String?
+    let owner: String?
+  }
+
+  /// 这条是正式订阅，同一季另一个剧集组还有本机的试看订阅（页面上只显示正式订阅）。
+  /// 取消时只能按订阅 ID 删这一条：按季删除不分剧集组，会把试看订阅一起删掉，也不会先停搜索。
+  var sharesSeasonWithTrial = false
 
   var isEpisodeTrial: Bool { trialState != nil }
 
@@ -16,27 +35,55 @@ struct SeasonSubscriptionSummary: Equatable, Hashable {
     self.season = season
     self.episodeGroup = Self.normalizedEpisodeGroup(episodeGroup)
     self.trialState = trialState
+    seasonMembers = [member]
   }
 
   init?(subscribe: Subscribe, trialState: EpisodeTrialState? = nil) {
     guard let id = subscribe.id, let season = subscribe.season else { return nil }
     self.init(id: id, season: season, episodeGroup: subscribe.episode_group, trialState: trialState)
+    createdAt = subscribe.date
+    owner = subscribe.username
+    seasonMembers = [member]
   }
+
+  /// 刷新后读到的还是确认框里那一条订阅：ID 一样不够，剧集组、创建时间和归属账号也要一样。
+  func isSameSubscription(as other: SeasonSubscriptionSummary) -> Bool {
+    member == other.member
+  }
+
+  private var member: Member { Member(id: id, episodeGroup: episodeGroup, createdAt: createdAt, owner: owner) }
+
+  /// 这一季的正式订阅只有这一条。
+  var isOnlySeasonMember: Bool { seasonMembers == [member] }
+
+  /// 取消时按季删除，会把这一季的正式订阅全部删掉；同季有本机试看时只删这一条。
+  var deletesWholeSeason: Bool { !sharesSeasonWithTrial }
 
   static func indexBySeason(
     from subscriptions: [Subscribe], matching media: MediaInfo,
     trialState: (Subscribe) -> EpisodeTrialState? = { _ in nil }
   ) -> [Int: SeasonSubscriptionSummary] {
     var summaries: [Int: SeasonSubscriptionSummary] = [:]
+    var trialSeasons: Set<Int> = []
+    var members: [Int: Set<Member>] = [:]
 
     for subscription in subscriptions where matches(subscription, media: media) {
       guard let summary = SeasonSubscriptionSummary(subscribe: subscription, trialState: trialState(subscription))
       else { continue }
+      if summary.isEpisodeTrial {
+        trialSeasons.insert(summary.season)
+      } else {
+        members[summary.season, default: []].insert(summary.member)
+      }
       // 不同剧集组可以各有一条：正式订阅优先显示，试看订阅只在这一季没有正式订阅时出现。
       if summaries[summary.season].map({ $0.isEpisodeTrial && !summary.isEpisodeTrial }) ?? true {
         summaries[summary.season] = summary
       }
     }
+    for season in trialSeasons where summaries[season]?.isEpisodeTrial == false {
+      summaries[season]?.sharesSeasonWithTrial = true
+    }
+    for (season, identities) in members { summaries[season]?.seasonMembers = identities }
 
     return summaries
   }
@@ -144,7 +191,8 @@ class SubscribeSeasonViewModel: ObservableObject {
 
   // 订阅配置弹窗所需数据
   @Published var sheetSubscribe: Subscribe?
-  @Published var showUnsubscribeConfirm: Int?  // 待取消订阅的季号
+  /// 确认框里要取消的订阅：打开确认框时冻结，确认后只取消这一条显示过的订阅。
+  @Published var showUnsubscribeConfirm: SeasonSubscriptionSummary?
 
   private let initialSeason: Int?
   private var hasLoaded = false
@@ -337,15 +385,20 @@ class SubscribeSeasonViewModel: ObservableObject {
     // 加载完成后，立即检查每季在媒体服务器中的入库状态
     seasonAvailabilityRevision &+= 1
     let availabilityRevision = seasonAvailabilityRevision
-    try await checkSeasonsStatus(
-      snapshot: snapshot,
-      episodeGroup: load.episodeGroup,
-      preserveVisibleState: false,
-      isCurrent: {
-        self.seasonAvailabilityRevision == availabilityRevision
-          && self.isSeasonLoadOwnerCurrent(load)
-      }
-    )
+    do {
+      try await checkSeasonsStatus(
+        snapshot: snapshot,
+        episodeGroup: load.episodeGroup,
+        preserveVisibleState: false,
+        isCurrent: {
+          self.seasonAvailabilityRevision == availabilityRevision
+            && self.isSeasonLoadOwnerCurrent(load)
+        }
+      )
+    } catch is CancellationError {
+      // 只是被后来的一次入库检查取代（回到前台、试看的集入库）：入库状态由那次写，接着读订阅状态。
+      // 这次加载本身作废时，下面的校验照样中止。
+    }
     try validateSeasonLoad(load, snapshot: snapshot)
 
     // 同时检查各季当前的订阅状态
@@ -606,37 +659,64 @@ class SubscribeSeasonViewModel: ObservableObject {
     )
   }
 
-  func unsubscribeSeason(_ seasonNumber: Int) async {
+  func unsubscribeSeason(_ confirmed: SeasonSubscriptionSummary) async {
     guard let apiService else { return }
-    subscribingSeasons.insert(seasonNumber)
+    let seasonNumber = confirmed.season
+    guard subscribingSeasons.insert(seasonNumber).inserted else { return }
     defer { subscribingSeasons.remove(seasonNumber) }
+    // 等结果期间用户可能已经打开了别的季的确认框：只关这一季的。
+    func closeConfirmation() {
+      if showUnsubscribeConfirm?.season == seasonNumber { showUnsubscribeConfirm = nil }
+    }
     let sessionSnapshot = apiService.sessionSnapshot()
 
     do {
       try await refreshSubscriptionSummaries(forceRefresh: true)
       guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
       guard let summary = seasonSubscriptions[seasonNumber] else {
-        showUnsubscribeConfirm = nil
+        closeConfirmation()
         return
       }
       // 本机的试看订阅要先停搜索再删，交给试看服务；按季删除不会停搜索。
       guard !summary.isEpisodeTrial else {
-        showUnsubscribeConfirm = nil
+        closeConfirmation()
         episodeTrialNoticeSeason = seasonNumber
         return
       }
-
-      let result = try await apiService.deleteSubscriptionResult(
-        media: mediaInfo,
-        season: seasonNumber
-      )
+      // 平时和 Web 一样按季删除；同季还有本机试看订阅时只删这条正式订阅，试看留给试看服务收尾。
+      // 打开确认框时只删一条的，确认前试看结束了也只删这一条：刷新只能收窄范围，不能扩大成整季删除。
+      let deletesWholeSeason = confirmed.deletesWholeSeason && summary.deletesWholeSeason
+      // 确认框里说要删哪些就只删哪些，有变化时不动，让用户重新确认。
+      // 只删一条：那条在别处被删了（或删了重建、拿回同一个 ID）、这一季现在显示的是另一条。
+      // 确认的是整季删除：这一季的正式订阅要和确认时一样，别处又建了（或删了）同季的订阅时不能照原样删；
+      // 显示哪一条不影响删除范围，不用比。确认后同季多了本机试看、不能再按季删时，只有这一季只有这一条
+      // 正式订阅才改成删它，否则会留下确认要删的其他订阅。
+      // 强刷之后、MoviePilot 执行删除之前别处新建的同季订阅仍会被一起删掉（按季删除在服务器上重新挑选）。
+      // 这段只有一次请求的时间，还要别人恰好在这一刻给同一季建了另一个剧集组或另一个账号的订阅，
+      // 重新订阅即可恢复；为它改成逐条删除要处理部分删除和权限，按已知情况接受。
+      let unchanged =
+        confirmed.deletesWholeSeason
+        ? summary.seasonMembers == confirmed.seasonMembers
+          && (summary.deletesWholeSeason || summary.isOnlySeasonMember)
+        : summary.isSameSubscription(as: confirmed)
+      guard unchanged else {
+        closeConfirmation()
+        errorMessage = "这一季的订阅刚刚有变化，请确认后重新取消"
+        return
+      }
+      let result: (success: Bool, message: String?)
+      if deletesWholeSeason {
+        result = try await apiService.deleteSubscriptionResult(media: mediaInfo, season: seasonNumber)
+      } else {
+        result = try await apiService.deleteSubscriptionResult(id: summary.id)
+      }
       guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
       if result.success {
         // 删除已经落到远端；后续列表刷新失败也不能吞掉订阅变更通知。
         NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
         try await refreshSubscriptionSummaries(forceRefresh: true)
         guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
-        showUnsubscribeConfirm = nil
+        closeConfirmation()
       } else {
         errorMessage =
           MediaIdentifier.normalizedString(result.message)
@@ -645,6 +725,7 @@ class SubscribeSeasonViewModel: ObservableObject {
     } catch is CancellationError {
       return
     } catch {
+      guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
       errorMessage = error.localizedDescription
     }
   }
@@ -686,6 +767,32 @@ class SubscribeSeasonViewModel: ObservableObject {
     }
   }
 
+  /// 页面显示期间试看的集入库时，重查各季入库状态，「缺失」「部分缺失」跟着变。
+  /// 调用方在页面的 `.task` 里等待它，页面离开、任务取消时返回。
+  func followEpisodeTrialReadiness() async {
+    guard let trials = apiService?.sessionScope.episodeTrial else { return }
+    // 试看键以 TMDB 编号开头（见 `EpisodeTrialRequest.seasonKey`）；这一页没有 TMDB 编号时任何一集入库都重查。
+    let prefix = MediaIdentifier.truthyNumericIdentifier(mediaInfo.tmdb_id).map { "\($0)|" }
+    func readyKeys(_ progress: [String: EpisodeTrialProgress]) -> Set<String> {
+      Set(progress.filter { $0.value.isReady && prefix.map($0.key.hasPrefix) != false }.keys)
+    }
+    // 进度一变就记下要重查：查的途中又有集入库（随后可能被详情页重读清掉），查完再补一次。
+    let (rechecks, continuation) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+    var ready = readyKeys(trials.progress)
+    let observation = trials.$progress.dropFirst().sink { progress in
+      let current = readyKeys(progress)
+      if !current.isSubset(of: ready) { continuation.yield() }
+      ready = current
+    }
+    defer {
+      observation.cancel()
+      continuation.finish()
+    }
+    for await _ in rechecks {
+      await checkSeasonsStatus()
+    }
+  }
+
   /// 当前账号能否取消试看订阅（管理员）。
   var canCancelEpisodeTrial: Bool { apiService?.sessionScope.episodeTrial.canCancelTrial == true }
 
@@ -714,8 +821,8 @@ class SubscribeSeasonViewModel: ObservableObject {
   func requestUnsubscribe(season seasonNumber: Int) {
     if isSeasonHeldByEpisodeTrial(seasonNumber) {
       episodeTrialNoticeSeason = seasonNumber
-    } else {
-      showUnsubscribeConfirm = seasonNumber
+    } else if let summary = seasonSubscriptions[seasonNumber] {
+      showUnsubscribeConfirm = summary
     }
   }
 
@@ -736,11 +843,30 @@ class SubscribeSeasonViewModel: ObservableObject {
   }
 
   func unsubscribeConfirmationMessage(for seasonNumber: Int) -> String {
-    let title = mediaInfo.cleanedTitle ?? mediaInfo.title ?? ""
-    return SubscriptionCancelConfirmation.message(
-      title: title,
-      season: seasonNumber,
-      episodeGroupText: subscriptionGroupText(for: seasonNumber)
-    )
+    seasonSubscriptions[seasonNumber].map(unsubscribeConfirmationMessage(for:))
+      ?? confirmationMessage(season: seasonNumber, groupText: "默认剧集组")
+  }
+
+  /// 确认框的说明：按冻结的那条订阅写剧集组，列表刷新了也不变。
+  /// 按季删除会一起删掉同季的其他正式订阅（别的剧集组、别的账号），有几条、用哪些剧集组都写出来。
+  func unsubscribeConfirmationMessage(for summary: SeasonSubscriptionSummary) -> String {
+    let current = summary.groupDisplayName(episodeGroups: episodeGroups)
+    guard summary.deletesWholeSeason, summary.seasonMembers.count > 1 else {
+      return confirmationMessage(season: summary.season, groupText: current)
+    }
+    var groups = [current]
+    for name in summary.seasonMembers.map({
+      SubscriptionCancelConfirmation.episodeGroupDisplayName($0.episodeGroup, episodeGroups: episodeGroups)
+    }).sorted() where !groups.contains(name) {
+      groups.append(name)
+    }
+    let base = SubscriptionCancelConfirmation.message(
+      title: mediaInfo.cleanedTitle ?? mediaInfo.title ?? "", season: summary.season)
+    return "\(base)\n这一季有 \(summary.seasonMembers.count) 条订阅，会一起取消：\(groups.joined(separator: "、"))"
+  }
+
+  private func confirmationMessage(season: Int, groupText: String) -> String {
+    SubscriptionCancelConfirmation.message(
+      title: mediaInfo.cleanedTitle ?? mediaInfo.title ?? "", season: season, episodeGroupText: groupText)
   }
 }

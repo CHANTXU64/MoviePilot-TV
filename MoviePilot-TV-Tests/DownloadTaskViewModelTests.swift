@@ -1018,6 +1018,8 @@ final class DownloadTaskViewModelTests: XCTestCase {
       viewModel.downloads.count, 1,
       "A malformed delete response must not remove a task that still exists."
     )
+    await Task.yield()
+    XCTAssertEqual(service.sessionScope.episodeTrial.deletedDownloadsForTesting, [], "没删成不通知试看")
   }
 
   func testEmptyActionResponseRemainsCompatibleSuccess() async throws {
@@ -1055,6 +1057,10 @@ final class DownloadTaskViewModelTests: XCTestCase {
       viewModel.downloads.count, 0,
       "An empty response body must remain a compatible success for delete."
     )
+    // 删成了要告诉试看服务：正在跟这个下载的试看马上结束，不用等查不到下载的期限。
+    let trials = service.sessionScope.episodeTrial
+    for _ in 0..<100 where trials.deletedDownloadsForTesting.isEmpty { await Task.yield() }
+    XCTAssertEqual(trials.deletedDownloadsForTesting, ["client|h1"])
   }
 
   func testOlderClientDeleteThatCompletesLaterDoesNotRemoveCurrentClientDownloadWithSameHash()
@@ -1117,6 +1123,10 @@ final class DownloadTaskViewModelTests: XCTestCase {
       "A delete response for an older downloader must not remove the current downloader row."
     )
     XCTAssertEqual(viewModel.downloads.first?.username, "new-user")
+    // 删除已经在旧下载器上生效：等回执期间切到别的下载器，也要通知试看删的是旧下载器上的任务。
+    let trials = service.sessionScope.episodeTrial
+    for _ in 0..<100 where trials.deletedDownloadsForTesting.isEmpty { await Task.yield() }
+    XCTAssertEqual(trials.deletedDownloadsForTesting, ["old|shared-hash"])
   }
 
   private func downloadPayload(

@@ -149,6 +149,16 @@ class MediaDetailViewModel: ObservableObject {
   /// 剧的观看进度这一次读完、定下了「继续播放」（含没有能接着看的）。没定下时头部的「播放」等它定下再按结果做，
   /// 不按服务器的观看记录直接播（见 `playFromHeader`）。每次重读、换播放目标时重来。
   private var seriesProgressDecided = false
+  /// 正在进行的那次观看进度读取（`startWatchProgressLoad` 每次换新的）；读完或被取代后清掉。
+  private var seriesProgressLoadID: UUID?
+  /// 集索引在读取途中又变了：这次读完再按新的集索引重算一次（见 `reloadProgressAfterIndexChange`）。
+  private var seriesProgressReloadPending = false
+  #if TESTING
+    /// 测试用：开始过几次观看进度读取。
+    private(set) var seriesProgressLoadCountForTesting = 0
+    /// 测试用：头部「播放」现在能不能直接按已有的结论做。
+    var isSeriesProgressDecidedForTesting: Bool { seriesProgressDecided }
+  #endif
   /// 页面已出栈（`cancelForPop`）：头部「播放」还在等结论时不再重读、不再起播。
   private var isPopped = false
   /// 播放结束（回到详情页）时重读观看进度，「继续播放」跟着变到下一集。出栈时停止。
@@ -1704,6 +1714,8 @@ class MediaDetailViewModel: ObservableObject {
     mediaServerExistsTask = nil
     seriesProgressTask?.cancel()
     seriesProgressTask = nil
+    seriesProgressLoadID = nil
+    seriesProgressReloadPending = false
     isPopped = true
     relatedContentTask?.cancel()
     relatedContentTask = nil
@@ -1943,10 +1955,20 @@ class MediaDetailViewModel: ObservableObject {
 
   /// 读观看进度：剧算「继续播放」和集列表默认的位置，电影算按钮上的已播放进度。
   /// `forceRefresh`：集列表、季列表和集索引都不用缓存（按下「播放」重试上次说明过原因的结论时）。
-  private func startWatchProgressLoad(_ target: PlaybackTarget, forceRefresh: Bool = false) {
-    seriesProgressTask?.cancel()
+  /// `keepsDecision`：集索引变了以后的补读。刚读完的结论仍然有效，头部「播放」直接按它做、不等这次补读，
+  /// 否则集索引每隔几秒变一次时，按下「播放」的用户会一轮轮跟着补读等下去。
+  private func startWatchProgressLoad(_ target: PlaybackTarget, forceRefresh: Bool = false, keepsDecision: Bool = false) {
+    // 只打断还在读的那次。读完的不标取消：`playFromHeader` 靠它分辨“读到一半被取代”和“读完了没读到”。
+    if seriesProgressLoadID != nil { seriesProgressTask?.cancel() }
+    // 这次读取在现在开始，读的就是最新的集索引：之前攒下的补读不用再做。
+    seriesProgressReloadPending = false
     // 重读期间上次的结论可能已经过时（刚播完、从别的 App 回来）：按钮照常显示上次的，头部「播放」等这次读完（见 `playFromHeader`）。
-    seriesProgressDecided = false
+    if !keepsDecision { seriesProgressDecided = false }
+    let id = UUID()
+    seriesProgressLoadID = id
+    #if TESTING
+      seriesProgressLoadCountForTesting += 1
+    #endif
     seriesProgressTask = Task { [weak self] in
       guard let self else { return }
       switch self.detail.type {
@@ -1954,9 +1976,25 @@ class MediaDetailViewModel: ObservableObject {
       case "电影": await self.loadMovieProgress(target)
       default: break
       }
+      guard self.seriesProgressLoadID == id else { return }
+      self.seriesProgressLoadID = nil
+      guard !Task.isCancelled, self.inAppPlaybackTarget == target else { return }
       // 和读出的结论在同一轮主线程里写上，按钮只变一次。
-      guard !Task.isCancelled, self.inAppPlaybackTarget == target, !self.isPlayLabelReady else { return }
-      self.isPlayLabelReady = true
+      if !self.isPlayLabelReady { self.isPlayLabelReady = true }
+      if self.seriesProgressReloadPending {
+        self.startWatchProgressLoad(target, keepsDecision: self.seriesProgressDecided)
+      }
+    }
+  }
+
+  /// 集索引变了（试看等入库时每隔几秒强制重读一次）：正在读的那次不打断，读完再按新的集索引重算一次。
+  /// 每次都取消重来的话，通知比一次读取来得勤时「继续播放」一直算不完，头部「播放」也一直等着。
+  /// 空闲时马上重算，同样保留刚读完的结论：通知每隔几秒来一次，不能每次都让头部「播放」重新等。
+  private func reloadProgressAfterIndexChange(_ target: PlaybackTarget) {
+    if seriesProgressLoadID != nil {
+      seriesProgressReloadPending = true
+    } else {
+      startWatchProgressLoad(target, keepsDecision: seriesProgressDecided)
     }
   }
 
@@ -1997,7 +2035,7 @@ class MediaDetailViewModel: ObservableObject {
         guard let self, self.inAppPlaybackTarget == target,
           tmdbID == MediaIdentifier.validNumericIdentifier(self.detail.tmdb_id)
         else { return }
-        self.startWatchProgressLoad(target)
+        self.reloadProgressAfterIndexChange(target)
       }
       .store(in: &playbackEndObservations)
   }
@@ -2228,12 +2266,13 @@ class MediaDetailViewModel: ObservableObject {
         let loading = self.seriesProgressTask
         await loading?.value
         if Task.isCancelled || self.seriesProgressDecided { break }
-        // 被新的一次重读取代了：等新的那次。
-        if self.seriesProgressTask != loading { continue }
-        // 这次没读到：再读一次，还读不到就不再等。
+        // 读到一半被新的一次重读取代了（播完重读、切了播放目标）：这次不算，等新的那次。
+        if loading?.isCancelled == true, self.seriesProgressTask != loading { continue }
+        // 这次读完了也没读到：再读一次，还读不到就不再等。集索引变了的补读也算这一次重试，
+        // 否则读取一直失败、通知又一直来时会一轮轮等下去。
         if retried { break }
         retried = true
-        self.startWatchProgressLoad(target)
+        if self.seriesProgressTask == loading { self.startWatchProgressLoad(target) }
       }
       guard !Task.isCancelled, !self.isPopped, self.inAppPlaybackTarget == target else {
         return nil

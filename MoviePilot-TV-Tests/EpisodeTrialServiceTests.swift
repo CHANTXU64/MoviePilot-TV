@@ -44,6 +44,31 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testSearchBatchComesFromTheSearchReplyAlone() async throws {
+    // 订阅行上还没有执行状态时，按补搜回复认下这次批次，不再补搜第二次。
+    backend.omitExecutionStatusOnSearch()
+    try await withService { _, service, _, request in
+      let start = await service.start(request)
+      XCTAssertEqual(start, .searching)
+      XCTAssertEqual(service.credentials.first?.batchID, FakeMoviePilot.batchID)
+      _ = await service.refresh(request)
+      XCTAssertEqual(backend.searched.count, 1, "认下了批次，不重复补搜")
+    }
+  }
+
+  func testSearchReplyWithOnlyBatchIDsIsStillAccepted() async throws {
+    // 回复没填 `batch_id`、`batch_ids` 里只有一个批次时也认。
+    backend.omitExecutionStatusOnSearch()
+    backend.omitBatchIDOnSearch()
+    try await withService { _, service, _, request in
+      let start = await service.start(request)
+      XCTAssertEqual(start, .searching)
+      XCTAssertEqual(service.credentials.first?.batchID, FakeMoviePilot.batchID)
+      _ = await service.refresh(request)
+      XCTAssertEqual(backend.searched.count, 1, "认下了批次，不重复补搜")
+    }
+  }
+
   func testSearchWithoutDownloadDeletesTrialAndAllowsStartingAgain() async throws {
     try await withService { _, service, _, request in
       _ = await service.start(request)
@@ -239,13 +264,29 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testDownloadHandoffStopsOnTheFirstMatchingHistoryPage() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      backend.fillFirstHistoryPage()
+      let before = backend.requestLog.count
+
+      let downloading = await service.refresh(request)
+
+      XCTAssertEqual(downloading, .downloading(progress: 42))
+      XCTAssertEqual(backend.requestLog.dropFirst(before).filter { $0 == "GET history/download" }.count, 1)
+    }
+  }
+
   func testDownloadBetweenDownloaderAndQueueKeepsBeingWatched() async throws {
     try await withService { _, service, _, request in
       _ = await service.start(request)
       backend.finishSearch(submitted: true)
       backend.finishDownload("target-hash")
       let between = await service.refresh(request)
-      XCTAssertEqual(between, .waitingForOrganization, "下载列表、整理队列和整理记录都没有这一集时按等待整理显示")
+      XCTAssertEqual(between, .downloading(progress: nil), "下载器里还没看到过这个任务：宽限内按正在下载显示")
+      try await waitUntil { backend.scheduledJobs == ["transfer"] }
+      XCTAssertEqual(backend.scheduledJobs, ["transfer"], "可能已经下完，照常催一次整理")
       backend.moveToQueue("target-hash")
       let organizing = await service.refresh(request)
       XCTAssertEqual(organizing, .organizing)
@@ -291,22 +332,20 @@ final class EpisodeTrialServiceTests: XCTestCase {
   func testSeasonPackPublishesStatusWhileDownloaderTypeIsPending() async throws {
     backend.setDownloaderType("transmission")
     try await withService { api, service, _, request in
+      // 搜索期间就会去读下载器类型；这次没读成。
+      backend.failDownloadClients(true)
       _ = await service.start(request)
+      try await waitUntil { backend.requestLog.contains("GET download/clients") }
       backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
       backend.setDownloadMetrics("target-hash")
       backend.setLeftTime("target-hash", "5分0秒")
-      backend.hold("GET download/clients")
-      let refresh = Task { await service.refresh(request) }
-      try await waitUntil {
-        backend.isHolding
-          && service.progress[request.key] == .downloadingResource(progress: nil, speed: "1.0M/s")
-      }
+      let pending = await service.refresh(request)
+      XCTAssertEqual(pending, .downloadingResource(progress: nil, speed: "1.0M/s"))
       XCTAssertNil(
         EpisodeEntry.trialIndicator(service.snapshot(key: request.key, seasonKey: request.seasonKey))?.fraction,
         "还不知道下载器口径时不画整包百分比")
-      backend.releaseHold()
-      _ = await refresh.value
 
+      backend.failDownloadClients(false)
       _ = try await api.fetchEpisodeTrialDownloadClients()
       let withEstimate = await service.refresh(request)
       XCTAssertEqual(withEstimate, .downloadingResource(progress: 42, remainingSeconds: 300))
@@ -502,6 +541,60 @@ final class EpisodeTrialServiceTests: XCTestCase {
       let start = await service.start(request)
       XCTAssertEqual(start, .subscriptionPaused)
       XCTAssertEqual(backend.mutations, [])
+    }
+  }
+
+  func testSameTitleWithADifferentIDFromTheSameSourceIsNotRelated() async throws {
+    // 同名翻拍：编号来源相同、编号不同，明确是另一部剧，不挡试看。
+    backend.addFormal(state: "R", mediaID: "999")
+    try await withService { _, service, _, request in
+      let start = await service.start(request)
+      XCTAssertEqual(start, .searching)
+      XCTAssertFalse(backend.mutations.contains { $0.hasSuffix("subscribe/70") }, "别人的订阅不碰")
+    }
+  }
+
+  func testSameTitleAndYearWithAStaleIDFromTheSameSourceStillBlocks() async throws {
+    // TMDB 合并重复条目后旧订阅留着旧编号：片名、年份都一样时仍当同一部剧，不再建第二条订阅。
+    backend.addFormal(state: "R", mediaID: "999", year: "2024")
+    let media = MediaInfo(tmdb_id: 91, title: "试看测试", type: "电视剧", year: "2024")
+    try await withService(media: media) { _, service, _, request in
+      let start = await service.start(request)
+      XCTAssertEqual(start, .unavailable("已有相关订阅，无法确认与当前季集使用同一套编号"))
+      XCTAssertFalse(backend.mutations.contains("POST subscribe"))
+    }
+  }
+
+  func testEmptyYearIsTreatedAsMissingWhenMatchingRelatedSubscriptions() async throws {
+    // 后端给的年份是空字符串：同来源不同编号时不能当成“年份相同”挡住试看。
+    backend.addFormal(state: "R", mediaID: "999", year: "")
+    let media = MediaInfo(tmdb_id: 91, title: "试看测试", type: "电视剧", year: "")
+    try await withService(media: media) { _, service, _, request in
+      let start = await service.start(request)
+      XCTAssertEqual(start, .searching)
+    }
+  }
+
+  func testEmptyYearDoesNotHideACrossSourceSubscriptionWithTheSameTitle() async throws {
+    // 跨来源只能看片名和年份：一边年份是空字符串时按没有年份算，同名就挡住，免得重复下载。
+    backend.addFormal(state: "R", mediaID: "12345", year: "")
+    backend.setFormalSource("douban")
+    let media = MediaInfo(tmdb_id: 91, title: "试看测试", type: "电视剧", year: "2024")
+    try await withService(media: media) { _, service, _, request in
+      let start = await service.start(request)
+      XCTAssertEqual(start, .unavailable("已有相关订阅，无法确认与当前季集使用同一套编号"))
+      XCTAssertFalse(backend.mutations.contains("POST subscribe"))
+    }
+  }
+
+  func testIMDbSearchSwitchedOffOverridesTheDefaultSubscriptionConfig() async throws {
+    // MoviePilot 新建订阅时按默认订阅配置打开了 IMDb 搜索；试看规则里关着，就要写成关。
+    backend.overrideOnCreate("search_imdbid", 1)
+    try await withService(rule: EpisodeTrialRule(sites: [7], searchByIMDb: false, filterGroups: nil)) {
+      _, service, _, request in
+      let start = await service.start(request)
+      XCTAssertEqual(start, .searching)
+      XCTAssertEqual(try XCTUnwrap(backend.searched.first)["search_imdbid"] as? Int, 0)
     }
   }
 
@@ -719,6 +812,36 @@ final class EpisodeTrialServiceTests: XCTestCase {
       XCTAssertEqual(searched["total_episode"] as? Int, 5)
       XCTAssertNotEqual(service.credentials.first?.marker, marker, "重试换新标记")
       XCTAssertEqual(service.credentials.first?.target.episodeNumber, 5)
+    }
+  }
+
+  func testSwitchingEpisodeAfterUnconfirmedCreateLandedDeletesOldPlaceholderAndStartsNewEpisode() async throws {
+    backend.loseCreateReceipt(afterStoring: true)
+    try await withService { _, service, _, e05 in
+      let e03 = try XCTUnwrap(EpisodeTrialRequest(
+        media: MediaInfo(tmdb_id: 91, title: "试看测试", type: "电视剧"),
+        episode: MoviePilotEpisode(TmdbEpisode(id: 232, episodeNumber: 3), season: 2, index: 2)
+      ))
+      let lost = await service.start(e03)
+      XCTAssertEqual(lost, .submissionUnconfirmed)
+      let marker = try XCTUnwrap(service.credentials.first?.marker)
+      XCTAssertNotNil(backend.subscribe(81), "E03 的占位已经落库，只是回执丢了")
+      XCTAssertNil(service.snapshot(key: e05.key, seasonKey: e05.seasonKey).otherEpisodeInSeason, "没确认的 E03 不挡 E05")
+
+      backend.loseCreateReceipt(afterStoring: nil)
+      let started = await service.start(e05)
+      XCTAssertEqual(started, .searching, "同一次按下就为 E05 发起")
+      XCTAssertTrue(backend.mutations.contains("DELETE subscribe/81"), "E03 的占位核对后删掉")
+      XCTAssertEqual(backend.searched.count, 1, "只补搜了一次")
+      let searched = try XCTUnwrap(backend.searched.first)
+      XCTAssertEqual(searched["start_episode"] as? Int, 5, "补搜的是 E05，不是用户换掉的 E03")
+      XCTAssertEqual(searched["total_episode"] as? Int, 5)
+      XCTAssertEqual(service.credentials.count, 1)
+      XCTAssertEqual(service.credentials.first?.target.episodeNumber, 5)
+      XCTAssertNotEqual(service.credentials.first?.marker, marker)
+      XCTAssertNil(service.snapshot(key: e05.key, seasonKey: e05.seasonKey).progress.flatMap(EpisodeTrialEnding.init),
+        "没有留下“集数对不上”的结局")
+      XCTAssertNil(service.snapshot(key: e03.key, seasonKey: e03.seasonKey).progress, "E03 不再显示没确认")
     }
   }
 
@@ -1182,7 +1305,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       backend.finishSearch(submitted: true)
       backend.finishDownload("target-hash")
       let waiting = await service.refresh(request)
-      XCTAssertEqual(waiting, .waitingForOrganization)
+      XCTAssertEqual(waiting, .downloading(progress: nil), "下载器里还没看到过：宽限内按正在下载显示")
       service.tearDown()
 
       clock.advance(by: EpisodeTrialService.missingDownloadLimit)
@@ -1788,6 +1911,31 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testOrganizationFailureWaitsUntilTheDownloaderAnswers() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      backend.organize("target-hash", succeeded: false)
+      // 下载器这一轮超时：不知道资源包是不是还在下，不能按整理失败结束、清掉跟踪。
+      backend.failDownloader(true)
+      let unsure = await service.refresh(request)
+      XCTAssertNotEqual(unsure, .concluded(.organizationFailed))
+      XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
+
+      backend.failDownloader(false)
+      // 整理队列这一轮超时：这一集可能已经重新排队，也不下结论。
+      backend.failTransferQueue(true)
+      let queueUnsure = await service.refresh(request)
+      XCTAssertNotEqual(queueUnsure, .concluded(.organizationFailed))
+      XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
+
+      backend.failTransferQueue(false)
+      let failed = await service.refresh(request)
+      XCTAssertEqual(failed, .concluded(.organizationFailed), "下载器和整理队列都确认这一集不在了，才按整理失败结束")
+    }
+  }
+
   func testReusedSubscriptionIDDoesNotPickUpAnEarlierTrialsDownload() async throws {
     // MoviePilot 删掉 ID 最大的订阅后，下一条订阅沿用这个 ID：上一次试看的下载记录带着同一个订阅 ID。
     try await withService { _, service, _, request in
@@ -1879,12 +2027,54 @@ final class EpisodeTrialServiceTests: XCTestCase {
       backend.finishSearch(submitted: true, seasonEpisode: "S02")
       backend.finishDownload("target-hash")
 
+      // 刚加进下载器、下载列表里还没列出来：先按正在下载显示，不跳到整理再退回下载。
       let finished = await service.refresh(request)
-      XCTAssertEqual(finished, .waitingForOrganization)
+      XCTAssertEqual(finished, .downloading(progress: nil))
 
       backend.setProgress("target-hash", 42)
       let downloading = await service.refresh(request)
       XCTAssertEqual(downloading, .downloadingResource(progress: 42))
+    }
+  }
+
+  func testSeasonPackRightAfterSearchShowsDownloadingAndThenTheRingWithoutDetours() async throws {
+    // 实测：搜完提交了季包，下载器里还没列出来时卡片先跳到“整理”，列出来后又退回只有速率的下载，再变成进度环。
+    try await withService { api, service, _, request in
+      _ = await service.start(request)
+      // 搜索期间就读好下载器类型。
+      try await waitUntil { api.cachedEpisodeTrialDownloadClients() != nil }
+      backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
+      backend.finishDownload("target-hash")
+      let notListedYet = await service.refresh(request)
+      XCTAssertEqual(notListedYet, .downloading(progress: nil), "还没列出来：按正在下载显示，不跳到整理")
+
+      backend.setDownloadMetrics("target-hash")
+      backend.setProgress("target-hash", 42)
+      let listed = await service.refresh(request)
+      guard case .downloadingResource(let progress, _, _) = listed else { return XCTFail("\(listed)") }
+      XCTAssertEqual(progress, 42, "一列出来就画进度环，不先显示一轮速率")
+    }
+  }
+
+  func testOrganizationIsNudgedAtMostTwiceWhenTheDownloadKeepsDisappearing() async throws {
+    // 下载器读不出来时 MoviePilot 可能给空列表：任务时有时无，不能每次消失都叫一次整个整理任务。
+    // 最多两次：还没看到任务时一次（可能很快就下完了），看到它在下以后再补一次（下完要整理）。
+    try await withService { api, service, _, request in
+      _ = try await api.fetchEpisodeTrialDownloadClients()
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      backend.finishDownload("target-hash")
+      _ = await service.refresh(request)
+      try await waitUntil { backend.scheduledJobs.count == 1 }
+
+      for _ in 0..<3 {
+        backend.setProgress("target-hash", 50)
+        _ = await service.refresh(request)
+        backend.finishDownload("target-hash")
+        _ = await service.refresh(request)
+      }
+      try await Task.sleep(for: .milliseconds(200))
+      XCTAssertEqual(backend.scheduledJobs, ["transfer", "transfer"])
     }
   }
 
@@ -2003,6 +2193,218 @@ final class EpisodeTrialServiceTests: XCTestCase {
       let again = await service.start(request)
       XCTAssertEqual(again, .searching)
       XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe" }.count, 2)
+    }
+  }
+
+  func testDeletingTheDownloadInTVEndsTheTrialRightAway() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
+
+      // 同一个 hash 在别的下载器上删掉的不算：认的是这次试看提交到的那台。
+      backend.finishDownload("target-hash")
+      await service.downloadTaskDeleted(hash: "target-hash", downloader: "other-client")
+      XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
+
+      await service.downloadTaskDeleted(hash: "TARGET-HASH", downloader: "fixture-client")
+      let snapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+      XCTAssertFalse(snapshot.isTracked, "不用等查不到下载的期限")
+      XCTAssertEqual(snapshot.progress, EpisodeTrialService.downloadDeleted)
+      let refreshed = await service.refresh(request)
+      XCTAssertEqual(refreshed, EpisodeTrialService.downloadDeleted, "结局留着，直到用户重新试看")
+
+      let again = await service.start(request)
+      XCTAssertEqual(again, .searching)
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe" }.count, 2)
+    }
+  }
+
+  func testDeletingASeasonPackWhileTheEpisodeIsOrganizingLeavesItToTheOrganizeQueue() async throws {
+    try await withService { api, service, _, request in
+      _ = try await api.fetchEpisodeTrialDownloadClients()
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
+      backend.moveToQueue("target-hash", keepDownloading: true)
+      _ = await service.refresh(request)
+      try await waitUntil { service.progress[request.key] == .organizing }
+
+      // 季包还在下，这一集已经在整理：删掉下载不能直接写“下载任务已经删除”，交给整理收尾。
+      backend.finishDownload("target-hash")
+      await service.downloadTaskDeleted(hash: "target-hash", downloader: "fixture-client")
+      let snapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+      XCTAssertTrue(snapshot.isTracked)
+      XCTAssertEqual(snapshot.progress, .organizing)
+
+      // 文件随下载一起删掉，整理失败。
+      backend.organize("target-hash", succeeded: false)
+      var current = await service.refresh(request)
+      for _ in 0..<50 where current != .concluded(.organizationFailed) {
+        try await Task.sleep(for: .milliseconds(20))
+        current = await service.refresh(request)
+      }
+      XCTAssertEqual(current, .concluded(.organizationFailed))
+    }
+  }
+
+  func testDeletingASeasonPackBeforeTVSeesTheEpisodeInTheOrganizeQueueStillFollowsTheOrganizing() async throws {
+    try await withService { api, service, _, request in
+      _ = try await api.fetchEpisodeTrialDownloadClients()
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
+      _ = await service.refresh(request)
+      XCTAssertNotEqual(service.progress[request.key], .organizing)
+
+      // MoviePilot 已经把这一集排进整理队列，TV 还没查到；这时用户删掉了季包。
+      backend.moveToQueue("target-hash")
+      await service.downloadTaskDeleted(hash: "target-hash", downloader: "fixture-client")
+      let snapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+      XCTAssertEqual(snapshot.progress, .organizing, "照整理队列走，不写“下载任务已经删除”")
+      XCTAssertTrue(snapshot.isTracked)
+
+      // 整理成功：接着等入库。
+      backend.organize("target-hash", succeeded: true)
+      var current = await service.refresh(request)
+      for _ in 0..<50 where current != .waitingForLibrary {
+        try await Task.sleep(for: .milliseconds(20))
+        current = await service.refresh(request)
+      }
+      XCTAssertEqual(current, .waitingForLibrary)
+    }
+  }
+
+  func testDeletingTheDownloadJustAsTheEpisodeFinishesOrganizingKeepsWaitingForTheLibrary() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+
+      // 删除后核对时，整理历史读到的还是空的；紧接着这一集整理完、移出队列，再读队列也是空的。
+      backend.moveToQueue("target-hash")
+      backend.organizeRightAfterNextHistoryRead("target-hash")
+      let before = backend.requestLog.count
+      await service.downloadTaskDeleted(hash: "target-hash", downloader: "fixture-client")
+      let historyReads = backend.requestLog.dropFirst(before).filter { $0 == "GET history/transfer" }.count
+      XCTAssertEqual(historyReads, 2, "队列没命中后又查了一次整理记录")
+      let snapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+      XCTAssertEqual(snapshot.progress, .waitingForLibrary, "结束前再查一次整理记录，不写“下载任务已经删除”")
+      XCTAssertTrue(snapshot.isTracked)
+    }
+  }
+
+  func testRetrySucceedingBetweenHistoryAndQueueReadsIsNotReportedAsOrganizationFailure() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+
+      // 上一次整理失败留下了记录；这一轮读完整理历史后，MoviePilot 重试成功、移出队列，再读队列是空的。
+      backend.organize("target-hash", succeeded: false)
+      backend.organizeRightAfterNextHistoryRead("target-hash")
+      let before = backend.requestLog.count
+      let current = await service.refresh(request)
+      let historyReads = backend.requestLog.dropFirst(before).filter { $0 == "GET history/transfer" }.count
+      XCTAssertEqual(historyReads, 2, "写整理失败前，按读完队列后的整理记录再看一次")
+      XCTAssertEqual(current, .waitingForLibrary, "重试已经成功，不能写“整理失败”")
+      XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
+    }
+  }
+
+  func testOrganizingFinishedBetweenHistoryAndQueueReadsGoesStraightToTheLibrary() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      backend.moveToQueue("target-hash")
+      let organizing = await service.refresh(request)
+      XCTAssertEqual(organizing, .organizing)
+
+      // 读完整理历史（还是空的）后这一集整理完、移出队列，再读队列也是空的。
+      backend.organizeRightAfterNextHistoryRead("target-hash")
+      let current = await service.refresh(request)
+      XCTAssertEqual(current, .waitingForLibrary, "退出整理中之前按读完队列后的记录再看一次，不退回等整理")
+    }
+  }
+
+  func testSeasonPackOrganizedBetweenBackgroundHistoryAndQueueReadsDoesNotFallBackToTheDownload() async throws {
+    try await withService { api, service, _, request in
+      _ = try await api.fetchEpisodeTrialDownloadClients()
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
+      backend.moveToQueue("target-hash", keepDownloading: true)
+      _ = await service.refresh(request)
+      try await waitUntil { service.progress[request.key] == .organizing }
+      try await waitUntil { !service.isCheckingOrganizationForTesting(request.key) }
+
+      // 后台核对读完整理历史（还是空的）后，这一集整理完、移出队列；同包其他集还在下。
+      backend.organizeRightAfterNextHistoryRead("target-hash", keepDownloading: true)
+      _ = await service.refresh(request)
+      try await waitUntil {
+        !backend.hasPendingOrganizeAfterHistoryRead && !service.isCheckingOrganizationForTesting(request.key)
+      }
+      XCTAssertEqual(service.progress[request.key], .waitingForLibrary, "不退回下载进度，也不等下一轮核对")
+    }
+  }
+
+  func testExternalSeasonPackStillDownloadingAfterAFailedOrganizationKeepsWaiting() async throws {
+    // 别处提交的季包，这一集整理失败退出了队列，其余的集还在下：包下完 MoviePilot 会重新整理，
+    // 不能按“查不到下载”计时，过了期限也不写“一直没有等到这一集开始整理”。
+    let clock = ClockBox()
+    backend.addDownload(hash: "pack-hash", progress: 30, seasonEpisode: "S02")
+    backend.moveToQueue("pack-hash", keepDownloading: true)
+    try await withService(now: { clock.now }) { _, service, _, request in
+      let adopted = await service.refresh(request)
+      XCTAssertEqual(adopted, .organizing)
+
+      backend.organize("pack-hash", succeeded: false, keepDownloading: true)
+      let failed = await service.refresh(request)
+      XCTAssertEqual(failed, .waitingForOrganization)
+
+      clock.advance(by: EpisodeTrialService.missingDownloadLimit + 1)
+      let later = await service.refresh(request)
+      XCTAssertEqual(later, .waitingForOrganization)
+      XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
+    }
+  }
+
+  func testOrganizationIsNudgedAgainWhenTheDownloadNeverShowedUpDuringTheGrace() async throws {
+    // 刚提交、下载器里还没列出来时叫过一次整理；它在两次刷新之间就下完了，从没看到它在下：
+    // 宽限过了再叫一次，那一次是在它下完之前叫的。
+    let clock = ClockBox()
+    try await withService(now: { clock.now }) { api, service, _, request in
+      _ = try await api.fetchEpisodeTrialDownloadClients()
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      backend.finishDownload("target-hash")
+      let notListedYet = await service.refresh(request)
+      XCTAssertEqual(notListedYet, .downloading(progress: nil))
+      try await waitUntil { backend.scheduledJobs.count == 1 }
+
+      clock.advance(by: EpisodeTrialService.downloadAppearGrace)
+      let afterGrace = await service.refresh(request)
+      XCTAssertEqual(afterGrace, .waitingForOrganization)
+      try await waitUntil { backend.scheduledJobs.count == 2 }
+
+      _ = await service.refresh(request)
+      try await Task.sleep(for: .milliseconds(200))
+      XCTAssertEqual(backend.scheduledJobs, ["transfer", "transfer"], "只补这一次")
+    }
+  }
+
+  func testDeletingADownloadFromElsewhereLeavesNoTrialEnding() async throws {
+    // 打开面板时接上的是别的入口在下的这一集，用户没按过「试看」：删掉后只是不再跟，不显示“试看结束”。
+    backend.addDownload(hash: "earlier-hash", progress: 30)
+    try await withService { _, service, _, request in
+      let shown = await service.refresh(request)
+      XCTAssertEqual(shown, .downloading(progress: 30))
+      XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
+
+      backend.finishDownload("earlier-hash")
+      await service.downloadTaskDeleted(hash: "earlier-hash", downloader: "fixture-client")
+      let snapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+      XCTAssertFalse(snapshot.isTracked)
+      XCTAssertNil(snapshot.progress, "没有结局，可以照常试看")
     }
   }
 
@@ -2516,6 +2918,19 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  /// 规则组按数组顺序执行：勾选、取消勾选都不打乱原来的顺序，新勾的接在后面。
+  func testFilterGroupSelectionKeepsTheOrder() {
+    let options = ["高清", "中字", "TV试看优先", "做种多"]
+    let pick = SubscribeRuleChoices.filterGroups
+    XCTAssertEqual(pick(["做种多", "高清"], ["做种多", "高清", "中字"], options), ["做种多", "高清", "中字"])
+    XCTAssertEqual(pick(["做种多", "中字", "高清"], ["做种多", "高清"], options), ["做种多", "高清"], "取消一个不动其余顺序")
+    XCTAssertEqual(pick(nil, ["中字", "高清"], options), ["高清", "中字"], "一次选多个时按选项顺序")
+    XCTAssertEqual(pick(["已删除的组"], ["已删除的组", "高清"], options), ["已删除的组", "高清"], "服务器上没有的旧组照原样留着")
+    for _ in 0..<20 {
+      XCTAssertEqual(pick(["c", "a", "b"], ["a", "b", "c"], []), ["c", "a", "b"], "不随集合的遍历顺序变化")
+    }
+  }
+
   func testRuleEditorSavesOnlyWhenAsked() async throws {
     try await withService(rule: nil) { api, service, _, _ in
       try service.saveRule(EpisodeTrialRule(filterGroups: nil, downloader: "qb"))
@@ -2560,7 +2975,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       let whileVisible = sleeper.delays
       page.cancel()
       await page.value
-      XCTAssertEqual(whileVisible, [EpisodeTrialService.activePollInterval, EpisodeTrialService.activePollInterval])
+      XCTAssertEqual(whileVisible, [.seconds(5), .seconds(5)])
     }
   }
 
@@ -2579,27 +2994,75 @@ final class EpisodeTrialServiceTests: XCTestCase {
   }
 
   func testVisiblePageFollowsTheDownloadEveryFewSecondsAndTheBackgroundSlower() async throws {
-    // 页面在看：搜索 10 秒、下载中 3 秒、等整理 10 秒；离开页面后后台等整理 60 秒。
+    // 搜索、整理和入库状态在页面上快速推进，离开页面后继续确认入库。
     let sleeper = ScriptedSleeper(polls: [
       .run { FakeMoviePilot.shared.finishSearch(submitted: true) },
       .run { FakeMoviePilot.shared.finishDownload("target-hash") },
+      .run { FakeMoviePilot.shared.moveToQueue("target-hash") },
+      .run { FakeMoviePilot.shared.organize("target-hash", succeeded: true) },
       .suspend, .suspend,
     ])
     try await withService(sleep: sleeper.sleep) { _, service, _, request in
       let page = try await openPage(service, request)
       _ = await service.start(request)
-      try await waitUntil { sleeper.delays.count == 3 }
-      XCTAssertEqual(service.progress[request.key], .waitingForOrganization)
-      XCTAssertEqual(
-        sleeper.delays,
-        [
-          EpisodeTrialService.activePollInterval, EpisodeTrialService.downloadPollInterval,
-          EpisodeTrialService.activePollInterval,
-        ])
+      try await waitUntil { sleeper.delays.count == 5 }
+      XCTAssertEqual(service.progress[request.key], .waitingForLibrary)
+      XCTAssertEqual(sleeper.delays, [.seconds(5), .seconds(3), .seconds(5), .seconds(5), .seconds(5)])
       page.cancel()
       await page.value
+      try await waitUntil { sleeper.delays.count == 6 }
+      XCTAssertEqual(sleeper.delays.last, .seconds(30))
+    }
+  }
+
+  func testVisibleResourcePackRefreshesProgressBetweenOrganizationChecks() async throws {
+    let clock = ClockBox()
+    let backend = self.backend
+    let (nextPoll, resumePoll) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+    let (firstCheckDone, markFirstCheckDone) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+    let sleeper = ScriptedSleeper(polls: [
+      .run { backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10") },
+      .run {
+        // 等第一轮整理核对结束（由测试确认后放行），再模拟快轮询。这两轮间隔不足 10 秒。
+        var iterator = firstCheckDone.makeAsyncIterator()
+        guard await iterator.next() != nil else { return }
+        clock.advance(by: 3)
+        backend.setProgress("target-hash", 56)
+      },
+      .run {
+        clock.advance(by: 3)
+        backend.setProgress("target-hash", 81)
+      },
+      .run {
+        // 第 9 秒：离上次核对不到 10 秒，但差不到一个轮询间隔，这一轮就要核对（等到第 12 秒就晚了）。
+        var iterator = nextPoll.makeAsyncIterator()
+        guard await iterator.next() != nil else { return }
+        clock.advance(by: 3)
+        backend.moveToQueue("target-hash", keepDownloading: true)
+      },
+      .suspend,
+    ])
+    try await withService(sleep: sleeper.sleep, now: { clock.now }) { api, service, _, request in
+      _ = try await api.fetchEpisodeTrialDownloadClients()
+      let page = try await openPage(service, request)
+      defer { page.cancel() }
+      _ = await service.start(request)
+      try await waitUntil {
+        backend.requestLog.contains("GET transfer/queue") && !service.isCheckingOrganizationForTesting(request.key)
+      }
+      markFirstCheckDone.yield()
       try await waitUntil { sleeper.delays.count == 4 }
-      XCTAssertEqual(sleeper.delays.last, EpisodeTrialService.slowPollInterval, "后台跟踪只为入库后发通知，放慢")
+
+      XCTAssertEqual(service.progress[request.key], .downloadingResource(progress: 81))
+      XCTAssertEqual(sleeper.delays, [.seconds(5), .seconds(3), .seconds(3), .seconds(3)])
+      let reads = backend.requestLog
+      XCTAssertEqual(reads.filter { $0 == "GET download" }.count, 3)
+      XCTAssertEqual(reads.filter { $0 == "GET transfer/queue" }.count, 1)
+
+      resumePoll.yield()
+      try await waitUntil { service.progress[request.key] == .organizing }
+      XCTAssertEqual(service.progress[request.key], .organizing, "第 9 秒的这一轮核对到了整理中")
+      XCTAssertEqual(backend.requestLog.filter { $0 == "GET transfer/queue" }.count, 2)
     }
   }
 
@@ -2788,7 +3251,7 @@ nonisolated private final class ScriptedSleeper: @unchecked Sendable {
   enum Step {
     case suspend
     case proceed
-    case run(@Sendable () -> Void)
+    case run(@Sendable () async -> Void)
   }
 
   private let lock = NSLock()
@@ -2821,7 +3284,7 @@ nonisolated private final class ScriptedSleeper: @unchecked Sendable {
       switch step {
       case .suspend: try await Task.sleep(for: .seconds(3600))
       case .proceed: return
-      case .run(let change): change()
+      case .run(let change): await change()
       }
     }
   }
@@ -2972,6 +3435,11 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   private var transfers: [String: (succeeded: Bool, date: String)] = [:]
   /// 整理历史接口暂时不可读。
   private var transferHistoryFails = false
+  private var organizesAfterHistoryRead: (hash: String, keepsDownloading: Bool)?
+  private var downloadClientsFail = false
+  private var transferQueueFails = false
+  private var omitsExecutionStatusOnSearch = false
+  private var omitsBatchIDOnSearch = false
   private var requests: [String] = []
   private var allRequests: [String] = []
   private var scheduled: [String] = []
@@ -3076,6 +3544,11 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       queue = [:]
       transfers = [:]
       transferHistoryFails = false
+      organizesAfterHistoryRead = nil
+      downloadClientsFail = false
+      transferQueueFails = false
+      omitsExecutionStatusOnSearch = false
+      omitsBatchIDOnSearch = false
       requests = []
       allRequests = []
       scheduled = []
@@ -3123,14 +3596,20 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
 
   /// 同季已有的订阅（ID 70）。带标记时就是别的设备留下的试看订阅。
   @discardableResult
-  func addFormal(state: String, marker: String? = nil) -> Subscribe {
-    lock.withLock { rows[70] = Self.formalRow(state: state, marker: marker) }
+  func addFormal(state: String, marker: String? = nil, mediaID: String = "91", year: String? = nil) -> Subscribe {
+    lock.withLock {
+      rows[70] = Self.formalRow(state: state, marker: marker, mediaID: mediaID)
+      if let year { rows[70]?["year"] = year }
+    }
     return subscribe(70)!
   }
 
-  private static func formalRow(state: String, marker: String?) -> [String: Any] {
+  /// 把 `addFormal` 那条订阅改成另一个编号来源。
+  func setFormalSource(_ source: String) { lock.withLock { rows[70]?["media_source"] = source } }
+
+  private static func formalRow(state: String, marker: String?, mediaID: String) -> [String: Any] {
     var row: [String: Any] = [
-      "id": 70, "name": "试看测试", "type": "电视剧", "season": 2, "media_source": "tmdb", "media_id": "91",
+      "id": 70, "name": "试看测试", "type": "电视剧", "season": 2, "media_source": "tmdb", "media_id": mediaID,
       "username": "other", "state": state,
     ]
     if let marker {
@@ -3221,6 +3700,11 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   }
 
   func pushHistoryToSecondPage() { lock.withLock { historyOnSecondPage = true } }
+  func fillFirstHistoryPage() {
+    lock.withLock {
+      history += (history.count..<100).map { ["id": 1_100 - $0, "download_hash": "other-\($0)"] }
+    }
+  }
   func clearDownloadHistory() { lock.withLock { history = [] } }
   func addOtherDownload(hash: String, seasonEpisode: String) {
     lock.withLock { otherDownloads[hash] = seasonEpisode }
@@ -3228,9 +3712,23 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   func failDownloader(_ fails: Bool) { lock.withLock { downloaderFails = fails } }
   /// 整理历史接口暂时不可读（请求失败，不是没有记录）。
   func failTransferHistory(_ fails: Bool) { lock.withLock { transferHistoryFails = fails } }
+  /// 下一次整理历史读完、回复发出之后，这个任务马上整理成功并移出队列（TV 先读历史、后读队列）。
+  /// `keepDownloading`：季包里其他集还在下，任务留在下载器里。
+  func organizeRightAfterNextHistoryRead(_ hash: String, keepDownloading: Bool = false) {
+    lock.withLock { organizesAfterHistoryRead = (hash, keepDownloading) }
+  }
+  var hasPendingOrganizeAfterHistoryRead: Bool { lock.withLock { organizesAfterHistoryRead != nil } }
+  /// 补搜后订阅行上还没写手动搜索的批次：只能从补搜回复里拿批次号。
+  func omitExecutionStatusOnSearch() { lock.withLock { omitsExecutionStatusOnSearch = true } }
+  /// 补搜回复不填 `batch_id`，只有 `batch_ids`。
+  func omitBatchIDOnSearch() { lock.withLock { omitsBatchIDOnSearch = true } }
+  /// 整理队列接口暂时不可读。
+  func failTransferQueue(_ fails: Bool) { lock.withLock { transferQueueFails = fails } }
   func finishDownload(_ hash: String) { lock.withLock { _ = downloading.removeValue(forKey: hash) } }
   func setLeftTime(_ hash: String, _ text: String) { lock.withLock { leftTimes[hash] = text } }
   func setDownloaderType(_ type: String) { lock.withLock { downloaderType = type } }
+  /// 下载器列表接口暂时读不出来。
+  func failDownloadClients(_ fails: Bool) { lock.withLock { downloadClientsFail = fails } }
   func setDownloadMetrics(
     _ hash: String, selectedSize: Double? = 1_000, speed: String = "1.0M", state: String = "downloading"
   ) {
@@ -3409,6 +3907,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       }
       return query["page"] == "1" ? filler : query["page"] == "2" ? history : []
     case ("GET", "download/clients"):
+      if downloadClientsFail { throw URLError(.networkConnectionLost) }
       var clients = [["name": offlineClient ? "offline-client" : "fixture-client", "type": downloaderType]]
       if !otherDownloads.isEmpty { clients.append(["name": "other-client", "type": "qbittorrent"]) }
       return clients
@@ -3430,6 +3929,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       scheduled.append(query["jobid"] ?? "")
       return accepted
     case ("GET", "transfer/queue"):
+      if transferQueueFails { throw URLError(.timedOut) }
       return queue.map { hash, entry -> [String: Any] in
         let season: Any = entry.season.map { $0 as Any } ?? NSNull()
         var meta: [String: Any] = ["begin_season": season, "episode_list": [entry.episode]]
@@ -3451,6 +3951,12 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
           "dest": "/media/旧字段/E05.mkv", "dest_fileitem": ["path": Self.organizedPath],
         ]
       }
+      if let (hash, keepsDownloading) = organizesAfterHistoryRead {
+        organizesAfterHistoryRead = nil
+        if !keepsDownloading { downloading.removeValue(forKey: hash) }
+        queue.removeValue(forKey: hash)
+        transfers[hash] = (true, "2026-11-21 12:05:00")
+      }
       return ["success": true, "data": ["list": list]] as [String: Any]
     default:
       throw URLError(.unsupportedURL)
@@ -3460,7 +3966,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   private func create(_ body: [String: Any]) throws -> Any {
     createdBodies.append(body)
     if let state = existingOnCreate {
-      rows[70] = Self.formalRow(state: state, marker: nil)
+      rows[70] = Self.formalRow(state: state, marker: nil, mediaID: "91")
       return ["success": true, "message": "订阅已存在", "data": ["id": 70]] as [String: Any]
     }
     if createLoss == false { throw URLError(.timedOut) }
@@ -3545,11 +4051,15 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
     searchedRows.append(row)
     // 补搜先写进队列再回复：订阅行带上最新一次手动搜索的批次。
     batchState = "running"
-    rows[id]?["execution_status"] = ["source": "manual", "batch_id": Self.batchID]
+    if !omitsExecutionStatusOnSearch {
+      rows[id]?["execution_status"] = ["source": "manual", "batch_id": Self.batchID]
+    }
     if searchLoss == true { throw URLError(.networkConnectionLost) }
+    // 和 MoviePilot 的回复一样：`batch_id` 是 `batch_ids` 的第一项。
+    let batchID: Any = omitsBatchIDOnSearch ? NSNull() : Self.batchID
     return [
       "success": true,
-      "data": ["batch_id": Self.batchID, "batch_ids": [Self.batchID], "single": true, "target_count": 1],
+      "data": ["batch_id": batchID, "batch_ids": [Self.batchID], "single": true, "target_count": 1],
     ] as [String: Any]
   }
 

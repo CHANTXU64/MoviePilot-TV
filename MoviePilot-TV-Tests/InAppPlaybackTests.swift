@@ -6611,6 +6611,90 @@ extension PlaybackCoordinatorTests {
     viewModel.cancelForPop()
   }
 
+  func testIndexRefreshesDuringAReadDoNotRestartItAndRereadOnceAfterwards() async throws {
+    // 试看等入库时每隔几秒强制重读集索引，每次都会通知详情页。读取途中来的通知不打断这次读取，读完再补读一次；
+    // 每次都取消重来的话，通知比读取勤时「继续播放」一直算不完。
+    let (viewModel, service) = try makeContinueWatchingDetailViewModel(
+      Self.watchedEpisode("e1", episode: 1, tmdb: 11, played: true),
+      Self.watchedEpisode("e2", episode: 2, tmdb: 12, position: 1800), withSeason2: true)
+    try await waitUntil { viewModel.seriesPlayAction?.progress != nil }
+    let coordinator = service.sessionScope.playbackCoordinator
+    let gate = DispatchSemaphore(value: 0)
+    PlaybackURLProtocol.stub.configure { $0.episodesGates[Self.lan] = gate }
+    let reads = PlaybackURLProtocol.stub.requests().count
+    let loads = viewModel.seriesProgressLoadCountForTesting
+    coordinator.evidenceChanged(100)
+    try await waitUntil { PlaybackURLProtocol.stub.requests().count > reads }
+    XCTAssertEqual(viewModel.seriesProgressLoadCountForTesting, loads + 1)
+
+    coordinator.episodeIndexRefreshes.send(100)
+    coordinator.episodeIndexRefreshes.send(100)
+    XCTAssertEqual(viewModel.seriesProgressLoadCountForTesting, loads + 1, "读取途中的通知不重新开始读取")
+
+    // 第一次读取放行，补读卡在新的闸门上：补读期间头部「播放」直接按刚读完的结论做，不跟着补读等。
+    let trailingGate = DispatchSemaphore(value: 0)
+    PlaybackURLProtocol.stub.configure { $0.episodesGates[Self.lan] = trailingGate }
+    for _ in 0..<20 { gate.signal() }
+    try await waitUntil { viewModel.seriesProgressLoadCountForTesting == loads + 2 }
+    XCTAssertTrue(viewModel.isSeriesProgressDecidedForTesting, "补读期间刚读完的结论仍然有效")
+    XCTAssertNotNil(viewModel.seriesPlayAction?.progress)
+
+    PlaybackURLProtocol.stub.configure { $0.episodesGates[Self.lan] = nil }
+    for _ in 0..<20 { trailingGate.signal() }
+    try await waitUntil { viewModel.seriesPlayAction?.progress != nil && viewModel.isPlayLabelReady }
+    try await Task.sleep(for: .milliseconds(200))
+    XCTAssertEqual(viewModel.seriesProgressLoadCountForTesting, loads + 2, "两次通知只补读一次")
+    viewModel.cancelForPop()
+  }
+
+  func testIndexRefreshWhileIdleKeepsTheDecisionForTheHeaderPlay() async throws {
+    // 没有在读时来了集索引通知：马上重算，但头部「播放」照样按刚读完的结论做，不必每隔几秒就重新等一次。
+    let (viewModel, service) = try makeContinueWatchingDetailViewModel(
+      Self.watchedEpisode("e1", episode: 1, tmdb: 11, played: true),
+      Self.watchedEpisode("e2", episode: 2, tmdb: 12, position: 1800), withSeason2: true)
+    try await waitUntil { viewModel.isPlayLabelReady && viewModel.isSeriesProgressDecidedForTesting }
+    let loads = viewModel.seriesProgressLoadCountForTesting
+    service.sessionScope.playbackCoordinator.episodeIndexRefreshes.send(100)
+    XCTAssertEqual(viewModel.seriesProgressLoadCountForTesting, loads + 1, "马上重算")
+    XCTAssertTrue(viewModel.isSeriesProgressDecidedForTesting, "刚读完的结论仍然有效")
+    viewModel.cancelForPop()
+  }
+
+  func testHeaderPlayGivesUpWhenReadsKeepFailingWhileIndexRefreshesKeepComing() async throws {
+    // 观看进度一直读不到，试看等入库的集索引通知又一直来：补读也算重试，读两次还不行就说明原因，不能一直等。
+    let (viewModel, service) = try makeContinueWatchingDetailViewModel(
+      Self.watchedEpisode("e1", episode: 1, tmdb: 11, played: true),
+      Self.watchedEpisode("e2", episode: 2, tmdb: 999, position: 1800)
+    ) {
+      $0.episodesStatus["\(Self.lan)|s1"] = 500
+      $0.items["\(Self.lan)|e2"] = Self.watchedEpisode("e2", episode: 2, tmdb: 999, position: 1800)
+      $0.playbackInfo = Self.playbackInfo()
+    }
+    try await waitUntil { viewModel.inAppPlaybackTarget != nil && viewModel.isPlayLabelReady }
+    let coordinator = service.sessionScope.playbackCoordinator
+    let gate = DispatchSemaphore(value: 0)
+    PlaybackURLProtocol.stub.configure { $0.episodesGates[Self.lan] = gate }
+    defer {
+      PlaybackURLProtocol.stub.configure { $0.episodesGates[Self.lan] = nil }
+      for _ in 0..<20 { gate.signal() }
+    }
+    let reads = { PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/Episodes") }.count }
+    var seen = reads()
+    viewModel.playFromHeader(try XCTUnwrap(viewModel.inAppPlaybackTarget))
+    // 每次读取都卡在闸门上，趁它在读时来一次通知，再放行（读到 500）。
+    for _ in 0..<6 {
+      try await waitUntil { reads() > seen || coordinator.failure != nil }
+      if coordinator.failure != nil { break }
+      seen = reads()
+      coordinator.episodeIndexRefreshes.send(100)
+      gate.signal()
+    }
+    try await waitUntil { coordinator.failure != nil }
+    XCTAssertTrue(coordinator.failure?.message.contains("读不到这部剧在媒体服务器上的观看记录") == true)
+    XCTAssertNil(coordinator.session)
+    viewModel.cancelForPop()
+  }
+
   func testReadStartedBeforePlaybackEndsDoesNotWriteBackTheOldDecision() async throws {
     // 播放器关闭前开始的那次读取晚到：读到的是写回之前的观看记录，不能把结论写回来，等写回发完后的重读。
     let (viewModel, service) = try makeContinueWatchingDetailViewModel(
@@ -7829,7 +7913,7 @@ private final class PlaybackURLProtocol: URLProtocol {
     } else if path.hasSuffix("/Episodes") {
       let seriesID = url.deletingLastPathComponent().lastPathComponent
       if let status = scenario.episodesStatus["\(host)|\(seriesID)"] {
-        respond(status, "{}")
+        respond(status, "{}", after: scenario.episodesGates[host])
         return
       }
       respond(200, scenario.episodes["\(host)|\(seriesID)"] ?? #"{"Items":[]}"#, after: scenario.episodesGates[host])
