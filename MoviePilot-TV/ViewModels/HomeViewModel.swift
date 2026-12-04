@@ -47,9 +47,13 @@ class HomeViewModel: ObservableObject {
   /// 能在应用内播放的媒体服务器名称（已启用、类型支持应用内播放，且配置了地址和密钥）
   @Published private(set) var inAppPlayableServers: Set<String> = []
   /// 能在应用内播放的服务器上，「最近添加」各条目按下做什么（有没有 TMDB 编号），键见 `itemKey`。每次读列表时一起重读。
-  @Published private(set) var libraryLinks: [String: LibraryItemLink] = [:]
-  /// 这些链接的 TMDB 编号来自条目自己的外部编号（不是按同名识别），详情页可以据此确认卡片链接指向当前作品。
-  private var libraryLinksConfirmedByItem: Set<String> = []
+  @Published private(set) var libraryLinks: [String: ResolvedLibraryLink] = [:]
+  /// 一张卡片按下做什么，连同这个结论的来历。两者来自同一次读取，一起写、一起换，不会一个新一个旧。
+  nonisolated struct ResolvedLibraryLink: Equatable, Sendable {
+    let link: LibraryItemLink
+    /// TMDB 编号来自条目自己的外部编号（不是按片名识别）：详情页可以据此确认卡片链接指向当前作品。
+    let isConfirmedByItem: Bool
+  }
   private var libraryLinksTask: Task<Void, Never>?
   /// 「最近添加」里海报读不出来的条目改用的 TMDB 海报，键见 `itemKey`。
   private var posterFallbacks = ImageFallbackStore<PosterRequestIdentity>()
@@ -445,17 +449,11 @@ class HomeViewModel: ObservableObject {
         let raw = await coordinator.libraryItemLinks(serverName: request.server, itemIDs: Array(request.items.keys))
         guard let self, !Task.isCancelled else { return }
         guard let raw else { continue }
-        var links: [String: LibraryItemLink] = [:]
-        var confirmedKeys = Set<String>()
-        for (id, link) in raw where request.items[id] != nil {
-          if case .detail = link {
-            confirmedKeys.insert(Self.itemKey(server: request.server, itemID: id))
-          }
-        }
-        await withTaskGroup(of: (String, LibraryItemLink?).self) { group in
+        var links: [String: ResolvedLibraryLink] = [:]
+        await withTaskGroup(of: (String, ResolvedLibraryLink?).self) { group in
           for (id, link) in raw {
             guard let item = request.items[id] else { continue }
-            group.addTask { (id, await self.resolve(link, for: item)) }
+            group.addTask { (id, await self.resolveLink(link, for: item)) }
           }
           for await (id, link) in group { links[id] = link }
         }
@@ -463,12 +461,17 @@ class HomeViewModel: ObservableObject {
         var next = self.libraryLinks.filter { !$0.key.hasPrefix("\(request.server)|") }
         for (id, link) in links { next[Self.itemKey(server: request.server, itemID: id)] = link }
         self.libraryLinks = next
-        self.libraryLinksConfirmedByItem = self.libraryLinksConfirmedByItem.filter {
-          !$0.hasPrefix("\(request.server)|")
-        }.union(confirmedKeys)
         self.refreshPosterFallbacks(on: request.server)
       }
     }
+  }
+
+  /// 读到的条目链接连同来历：条目自己带 TMDB 编号的算已确认，按标题识别出来的不算。识别请求失败时为 nil。
+  private func resolveLink(_ raw: LibraryItemLink, for item: MediaServerPlayItem) async -> ResolvedLibraryLink? {
+    guard let link = await resolve(raw, for: item) else { return nil }
+    // 条目自己带着 TMDB 编号才算确认；`.libraryOnly` 按同名识别出来的编号不算。
+    if case .detail = raw { return ResolvedLibraryLink(link: link, isConfirmedByItem: true) }
+    return ResolvedLibraryLink(link: link, isConfirmedByItem: false)
   }
 
   /// 条目上没有 TMDB 编号时按标题、年份识别（结果在会话里记住，见 `APIService.cachedRecognizedTmdbId`）：
@@ -489,7 +492,7 @@ class HomeViewModel: ObservableObject {
 
   /// 这张卡对应的条目按下做什么；还没读到或不能在应用内播放时为 nil。
   func libraryLink(for item: MediaServerPlayItem, server: String) -> LibraryItemLink? {
-    inAppPlaybackItemID(item, server: server).flatMap { libraryLinks[Self.itemKey(server: server, itemID: $0)] }
+    inAppPlaybackItemID(item, server: server).flatMap { libraryLinks[Self.itemKey(server: server, itemID: $0)]?.link }
   }
 
   /// 没跳到媒体服务器 App 时，这张卡按下是不是直接播放：条目没有 TMDB 编号、按标题也识别不出，MoviePilot 没有它的详情页。
@@ -586,33 +589,36 @@ class HomeViewModel: ObservableObject {
     let snapshot = apiService.sessionSnapshot()
     if let itemID = inAppPlaybackItemID(item, server: server) {
       let key = Self.itemKey(server: server, itemID: itemID)
-      var isConfirmedByLibraryItem = libraryLinksConfirmedByItem.contains(key)
-      var link = libraryLinks[key]
-      if link == nil {
-        var resolved: LibraryItemLink?
+      var resolved = libraryLinks[key]
+      if resolved == nil {
         var hasEntry = false
+        var fresh: ResolvedLibraryLink?
         if let raw = await apiService.sessionScope.playbackCoordinator.libraryItemLinks(
           serverName: server, itemIDs: [itemID])?[itemID]
         {
           hasEntry = true
-          // 条目自己带着 TMDB 编号才算确认；`.libraryOnly` 按同名识别出来的编号不算。
-          if case .detail = raw { isConfirmedByLibraryItem = true }
-          resolved = await resolve(raw, for: item)
+          fresh = await resolveLink(raw, for: item)
         }
         guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return nil }
-        // 只记下确定的结果；识别请求失败的这次照样直接播放（打不开详情页，至少能看），下次再识别。
-        if let resolved { libraryLinks[key] = resolved }
-        if isConfirmedByLibraryItem { libraryLinksConfirmedByItem.insert(key) }
-        link = resolved ?? (hasEntry ? .libraryOnly : nil)
+        if let stored = libraryLinks[key] {
+          // 等待期间读列表已经写好了这张卡：沿用它，不拿这次的结果覆盖整份列表的结论。
+          resolved = stored
+        } else if let fresh {
+          // 只记下确定的结果；识别请求失败的这次照样直接播放（打不开详情页，至少能看），下次再识别。
+          libraryLinks[key] = fresh
+          resolved = fresh
+        } else if hasEntry {
+          resolved = ResolvedLibraryLink(link: .libraryOnly, isConfirmedByItem: false)
+        }
       }
-      switch link {
+      switch resolved?.link {
       case .detail(let tmdbID, let mediaType):
         let typed = MediaInfo(title: item.title, type: mediaType, year: item.subtitle)
         var target = MediaActionHandler.tmdbJumpTarget(for: typed, tmdbId: tmdbID)
         // 只有 TMDB 编号来自条目自己的外部编号时，卡片链接才确认指向当前作品；
         // 按同名识别出来的编号要等详情页核对服务器和条目。
         let entry = libraryEntrySnapshot(
-          for: item, server: server, confirmedByNavigation: isConfirmedByLibraryItem)
+          for: item, server: server, confirmedByNavigation: resolved?.isConfirmedByItem == true)
         target.libraryItemHint = entry.hint
         target.libraryJumpSnapshot = entry.jumpSnapshot
         return .detail(target)
@@ -712,7 +718,7 @@ class HomeViewModel: ObservableObject {
       item, server: server, playableServers: inAppPlayableServers,
       canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
       backendVersion: apiService.settings?.BACKEND_VERSION
-    ).flatMap { libraryLinks[Self.itemKey(server: server, itemID: $0)] }
+    ).flatMap { libraryLinks[Self.itemKey(server: server, itemID: $0)]?.link }
   }
 
   /// `server` 上的条目身份读到或变了以后，对报过缺图、当时身份不同的卡片按新身份重找海报。

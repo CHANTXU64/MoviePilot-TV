@@ -234,7 +234,9 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertTrue(reread, "要确实重新取了一次播放地址")
     await settle()
 
-    XCTAssertEqual(viewModel.libraryJumpState, .ready(confirmedURL))
+    XCTAssertEqual(
+      viewModel.libraryJumpState,
+      .ready(confirmedURL, item: MediaServerItemRef(itemID: "tv1", server: "Emby")))
   }
 
   /// 重新核对时取播放地址回 `success:false`「未找到播放地址」：后端连不上媒体服务器时也这样回，
@@ -262,7 +264,39 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertTrue(reread, "要确实重新取了一次播放地址")
     await settle()
 
-    XCTAssertEqual(viewModel.libraryJumpState, .ready(confirmedURL))
+    XCTAssertEqual(
+      viewModel.libraryJumpState,
+      .ready(confirmedURL, item: MediaServerItemRef(itemID: "tv1", server: "Emby")))
+  }
+
+  /// 重新核对查到的是另一台服务器上的另一个条目，取它的播放地址又失败：旧链接属于原来那个条目，
+  /// 不能代替新条目，按取不到链接收尾（没有首页快照的入口收起）。
+  func testRequestFailureForAnotherItemDoesNotKeepOldLink() async {
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.mediaServers = Self.twoEmbyServersJSON
+      $0.existsResponse = Self.existsJSON(itemID: "tv1", server: "Emby")
+      $0.playLinks["tv1"] = Self.embyPlayJSON(itemID: "tv1")
+    }
+    let service = makeService()
+    let detail = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "测试剧", type: "电视剧")
+    let viewModel = makeViewModel(detail: detail, apiService: service)
+    viewModel.applyFullDetail(detail)
+    let ready = await waitUntil { viewModel.libraryJumpState.url != nil }
+    XCTAssertTrue(ready)
+    XCTAssertEqual(viewModel.libraryJumpState.item, MediaServerItemRef(itemID: "tv1", server: "Emby"))
+
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.existsResponse = Self.existsJSON(itemID: "e2", server: "Emby2")
+      $0.playLinkStatus = 500
+    }
+    let playReads = playLinkRequestCount()
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.7")
+    let reread = await waitUntil { self.playLinkRequestCount() > playReads }
+    XCTAssertTrue(reread, "要确实为新条目取了一次播放地址")
+    await settle()
+
+    XCTAssertEqual(viewModel.libraryJumpState, .hidden)
+    XCTAssertNil(viewModel.libraryAppURL)
   }
 
   /// 重新核对时播放地址正常返回、却只能打开 App 首页：这是确定的结论，按原语义收起。

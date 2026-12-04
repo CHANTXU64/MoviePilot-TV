@@ -73,18 +73,24 @@ class MediaDetailViewModel: ObservableObject {
   @Published var heroTopStaff: [GroupedStaff] = []
   @Published var uniqueDirectors: [Person] = []
 
-  /// 「跳转媒体库」按钮：已入库、且所在服务器能在 tvOS 打开 App（Emby、Plex）时 ready，带要打开的 App 深链。
-  /// 首页带入库快照时先 pending，深链到了再 ready，避免就绪后按钮才凭空出现；
+  /// 「跳转媒体库」按钮：已入库、且所在服务器能在 tvOS 打开 App（Emby、Plex）时 ready，带要打开的 App 深链
+  /// 和这条深链属于哪台服务器上的哪个条目。首页带入库快照时先 pending，深链到了再 ready，避免就绪后按钮才凭空出现；
   /// 确认服务器不支持时 hidden，取链接失败时保持可见的 unavailable。
   @Published private(set) var libraryJumpState: LibraryJumpButtonState = .hidden
   nonisolated enum LibraryJumpButtonState: Equatable {
     case hidden
     case pending
-    case ready(URL)
+    case ready(URL, item: MediaServerItemRef)
     case unavailable
 
     var url: URL? {
-      if case .ready(let url) = self { return url }
+      if case .ready(let url, _) = self { return url }
+      return nil
+    }
+
+    /// 可点的深链属于哪个条目。
+    var item: MediaServerItemRef? {
+      if case .ready(_, let item) = self { return item }
       return nil
     }
   }
@@ -391,7 +397,7 @@ class MediaDetailViewModel: ObservableObject {
     // 只有导航时已确认属于当前作品的精确深链才能首帧可点；按同名识别进来的卡片
     // 还要等详情页核对服务器和条目，避免跳到另一部同名作品。
     if let appLink = snapshot.appLink, snapshot.isConfirmedByNavigation {
-      libraryJumpState = .ready(appLink)
+      libraryJumpState = .ready(appLink, item: snapshot.itemRef)
     } else {
       libraryJumpState = .pending
     }
@@ -1753,8 +1759,8 @@ class MediaDetailViewModel: ObservableObject {
     let result = await resolveLibraryAppURL(for: ref)
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return }
     switch result {
-    case .ready(let url):
-      setLibraryJumpState(.ready(url))
+    case .ready(let url, let item):
+      setLibraryJumpState(.ready(url, item: item))
     case .unsupported:
       // 查询到的另一份条目打不开时，不收回导航时已确认的卡片链接。
       if !restoreConfirmedNavigationAppLink() {
@@ -1766,8 +1772,9 @@ class MediaDetailViewModel: ObservableObject {
     case .noItemLink:
       settleLibraryJumpWithoutLink()
     case .requestFailed:
-      // 读不到不等于没有（同入库查询失败）：已经可点的链接保留，只结束还没定下的状态。
-      if libraryAppURL == nil { settleLibraryJumpWithoutLink() }
+      // 读不到不等于没有（同入库查询失败），但只对同一个条目成立：已经可点的链接正是这次查到的条目时保留；
+      // 查到的是另一个条目时，旧链接不能代替它，按取不到链接收尾（导航时已确认的卡片链接照样恢复）。
+      if libraryJumpState.item != ref { settleLibraryJumpWithoutLink() }
     case .hidden:
       setLibraryJumpState(.hidden)
     }
@@ -1791,7 +1798,7 @@ class MediaDetailViewModel: ObservableObject {
     guard let snapshot = libraryJumpSnapshot, snapshot.isConfirmedByNavigation,
       let appLink = snapshot.appLink, jumpSnapshotSupportsAppLink != false
     else { return false }
-    setLibraryJumpState(.ready(appLink))
+    setLibraryJumpState(.ready(appLink, item: snapshot.itemRef))
     return true
   }
 
@@ -1802,7 +1809,8 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   private enum LibraryAppURLResult {
-    case ready(URL)
+    /// 能打开的深链，和它属于哪个条目。
+    case ready(URL, item: MediaServerItemRef)
     /// 条目所在服务器确认打不开 App（或类型认不出）。
     case unsupported
     /// 没有入库条目，卡片链接又不能确认属于当前作品。
@@ -1822,7 +1830,7 @@ class MediaDetailViewModel: ObservableObject {
     if let ref, let snapshot = libraryJumpSnapshot, snapshot.matches(ref),
       let appLink = snapshot.appLink, jumpSnapshotSupportsAppLink != false
     {
-      return .ready(appLink)
+      return .ready(appLink, item: ref)
     }
     // 入库查询没给出条目：只有导航时已确认属于当前作品的卡片深链可以回退；
     // 按同名识别打开的条目不能用卡片链接，避免跳到另一部同名作品。
@@ -1830,7 +1838,7 @@ class MediaDetailViewModel: ObservableObject {
       guard let snapshot = libraryJumpSnapshot else { return .hidden }
       if jumpSnapshotSupportsAppLink == false { return .hidden }
       if snapshot.isConfirmedByNavigation, let appLink = snapshot.appLink {
-        return .ready(appLink)
+        return .ready(appLink, item: snapshot.itemRef)
       }
       return .unavailable
     }
@@ -1843,7 +1851,7 @@ class MediaDetailViewModel: ObservableObject {
       guard let url = try await apiService.fetchMediaServerPlayLink(itemID: ref.itemID)
         .appURL(serverType: serverType)
       else { return .noItemLink }
-      return .ready(url)
+      return .ready(url, item: ref)
     } catch is CancellationError {
       return .hidden
     } catch {
