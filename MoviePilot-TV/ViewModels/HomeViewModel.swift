@@ -240,14 +240,20 @@ class HomeViewModel: ObservableObject {
 
   /// 页面显示期间不挪动已显示的卡：服务器按最后播放时间排序，刚播的那条会排到第一位，照搬会让聚焦的卡
   /// 从第 5 位跳到第 1 位、悬在屏幕外（焦点没变，横向行不会跟着滚）。HIG：不要在用户没操作时改变焦点。
-  /// 还在的条目留在原位、换成新数据（进度）；没了的移除；新出现的接在末尾。下次进入页面再按服务器顺序排。
+  /// 还在的条目留在原位、换成新数据（进度）；同一部剧换了一集的（旧的那集没了），新的那集占旧卡的位置；
+  /// 没了的移除；其余新出现的接在末尾。下次进入页面再按服务器顺序排。
   nonisolated static func keepingShownOrder(
     _ fresh: [MediaServerPlayItem], shown: [MediaServerPlayItem]
   ) -> [MediaServerPlayItem] {
     let freshByID = Dictionary(fresh.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-    let kept = shown.compactMap { freshByID[$0.id] }
-    let keptIDs = Set(kept.map(\.id))
-    return kept + fresh.filter { !keptIDs.contains($0.id) }
+    let shownIDs = Set(shown.map(\.id))
+    // 服务器顺序里越靠前越是最近播放的，同一部剧同时多出几集时由最近的那集占位。
+    let arrivals = fresh.filter { !shownIDs.contains($0.id) }
+    let replacements = MediaServerPlayItem.episodeReplacements(
+      gone: shown.filter { !freshByID.keys.contains($0.id) }, arrivals: arrivals)
+    let replacingIDs = Set(replacements.values.map(\.id))
+    let ordered = shown.compactMap { freshByID[$0.id] ?? replacements[$0.id] }
+    return ordered + arrivals.filter { !replacingIDs.contains($0.id) }
   }
 
   /// 「继续观看」的一次完整读取：服务器列表和条目属于同一次读取，不能分开管理——

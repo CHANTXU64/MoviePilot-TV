@@ -136,6 +136,33 @@ struct HomeView: View {
 
 /// 媒体库页横向行里，聚焦的卡被刷掉时焦点交给谁。
 enum HomeRowFocus {
+  /// `followsEpisodes`（「继续观看」同一台服务器的刷新）时，被刷掉的卡换成了同一部剧的另一集
+  /// （看完一集，换成下一集）就交给新的那集，在用户看来还是同一张卡；整张卡没了时找相邻卡，
+  /// 被下一集接替的旧位置也算还有卡。配对和排序用同一个 `episodeReplacements`，交给的就是占了那个位置的那集。
+  /// 其余情况按 `neighbor(of:from:in:)` 交给相邻卡。
+  static func target(
+    of removed: String?, from old: [MediaServerPlayItem], in new: [MediaServerPlayItem],
+    followsEpisodes: Bool
+  ) -> String? {
+    let oldIDs = old.map(\.id)
+    let newIDs = new.map(\.id)
+    guard followsEpisodes, let removed, !newIDs.contains(removed),
+      let index = oldIDs.firstIndex(of: removed)
+    else {
+      return neighbor(of: removed, from: oldIDs, in: newIDs)
+    }
+    let oldIDSet = Set(oldIDs)
+    let newIDSet = Set(newIDs)
+    // 排序把接替的集放在旧卡原位、其余新条目接在末尾，所以新列表顺序里的配对与排序时一致。
+    let replacements = MediaServerPlayItem.episodeReplacements(
+      gone: old.filter { !newIDSet.contains($0.id) },
+      arrivals: new.filter { !oldIDSet.contains($0.id) })
+    if let replacement = replacements[removed] { return replacement.id }
+    // 旧列表的每个位置现在由谁占着：原卡还在就是原卡，被下一集接替的就是那集。
+    let slots = oldIDs.map { newIDSet.contains($0) ? $0 : replacements[$0]?.id }
+    return nearest(to: index, in: slots)
+  }
+
   /// `removed` 不在新列表里时，按旧列表找它后面第一张还在的卡，后面没有就找前面最近的一张。
   /// `removed` 为 nil 或还在新列表里时返回 nil（不用换）。
   static func neighbor(of removed: String?, from oldIDs: [String], in newIDs: [String]) -> String? {
@@ -143,8 +170,13 @@ enum HomeRowFocus {
       return nil
     }
     let remaining = Set(newIDs)
-    return oldIDs[(index + 1)...].first(where: remaining.contains)
-      ?? oldIDs[..<index].last(where: remaining.contains)
+    return nearest(to: index, in: oldIDs.map { remaining.contains($0) ? $0 : nil })
+  }
+
+  /// 旧列表各位置现在的卡（nil 为空位）：取 `index` 后面第一张，后面没有就取前面最近的一张。
+  private static func nearest(to index: Int, in slots: [String?]) -> String? {
+    slots[(index + 1)...].lazy.compactMap { $0 }.first
+      ?? slots[..<index].reversed().lazy.compactMap { $0 }.first
   }
 }
 
@@ -163,6 +195,12 @@ private struct MediaSectionView: View {
     case latest
     /// 剧照卡（播放图标、进度、季集）；按下接着看。
     case continueWatching
+  }
+
+  /// 这一行当前显示的是哪台服务器的哪些条目，刷新前后一起比较。
+  private struct RowContents: Equatable {
+    let server: String
+    let items: [MediaServerPlayItem]
   }
 
   private var memoryOptimization = MemoryOptimizationSettings()
@@ -280,15 +318,20 @@ private struct MediaSectionView: View {
         return itemID
       }
     )
-    // 聚焦（或正等着还原焦点）的卡被刷掉了，比如刚看完从「继续观看」里消失：交给它原位置的相邻卡，
-    // 不让系统随便挑一个（HIG：聚焦项消失时把焦点移到一步之内的剩余项）。
-    // 两个都要换：播放器收起的转场会吞掉立即写入，等着还原的目标也换成相邻卡，转场后由 `PresentationReadyAction` 补写。
-    .onChange(of: items.map(\.id)) { oldIDs, newIDs in
-      if let pending = focusRestore.pending, !newIDs.contains(pending) {
-        focusRestore.pending = HomeRowFocus.neighbor(of: pending, from: oldIDs, in: newIDs)
+    // 聚焦（或正等着还原焦点）的卡被刷掉了：「继续观看」同一台服务器里看完一集、换成下一集的交给新的那集；
+    // 其余交给它原位置的相邻卡，不让系统随便挑一个（HIG：聚焦项消失时把焦点移到一步之内的剩余项）。
+    // 服务器和条目一起看：换了服务器（选择器或原服务器被停用）时，新服务器上的同名剧不算同一张卡。
+    // 两个都要换：播放器收起的转场会吞掉立即写入，等着还原的目标也换掉，转场后由 `PresentationReadyAction` 补写。
+    .onChange(of: RowContents(server: selectedServer, items: items)) { old, new in
+      let followsEpisodes = content == .continueWatching && old.server == new.server
+      if let pending = focusRestore.pending, !new.items.contains(where: { $0.id == pending }) {
+        focusRestore.pending = HomeRowFocus.target(
+          of: pending, from: old.items, in: new.items, followsEpisodes: followsEpisodes)
       }
-      if let neighbor = HomeRowFocus.neighbor(of: focusedItemId, from: oldIDs, in: newIDs) {
-        focusedItemId = neighbor
+      if let target = HomeRowFocus.target(
+        of: focusedItemId, from: old.items, in: new.items, followsEpisodes: followsEpisodes)
+      {
+        focusedItemId = target
       }
     }
   }

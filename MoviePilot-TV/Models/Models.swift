@@ -1622,6 +1622,39 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     )
   }
 
+  /// 是不是同一部剧的另一集。剧集卡的 id 是单集的：看完一集后服务器换成下一集，id 跟着变。
+  /// 后端不给剧的编号，各服务器剧集卡的标题都是剧名，只能按标题认；同名的两部剧会被当成一部，
+  /// 所以只能用来决定卡排在哪、焦点给谁，不能用来判定是同一部作品。
+  nonisolated func isOtherEpisode(ofSameShowAs other: MediaServerPlayItem) -> Bool {
+    guard id != other.id, type == "电视剧", other.type == "电视剧", let showTitle else { return false }
+    return showTitle == other.showTitle
+  }
+
+  /// 能用来认剧的剧名。Emby、Jellyfin、极空间适配器缺剧名时会把空值格式化成 "None"，和空标题一样认不出是哪部剧。
+  private nonisolated var showTitle: String? {
+    let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    return title.isEmpty || title == "None" ? nil : title
+  }
+
+  /// 消失的卡由哪张新出现的同一部剧接替：按 `gone` 的顺序，各取 `arrivals` 里第一张还没被领走的同剧条目。
+  /// 「继续观看」的排序和焦点都用它配对，同一次刷新里卡排在哪和焦点给谁一致。返回 消失的 id → 接替的条目。
+  /// 两边的重复 id 都只算一次：同一张卡不会占两个位置。
+  nonisolated static func episodeReplacements(
+    gone: [MediaServerPlayItem], arrivals: [MediaServerPlayItem]
+  ) -> [String: MediaServerPlayItem] {
+    var claimedIDs = Set<String>()
+    var replacements: [String: MediaServerPlayItem] = [:]
+    for old in gone where !replacements.keys.contains(old.id) {
+      if let replacement = arrivals.first(where: {
+        !claimedIDs.contains($0.id) && $0.isOtherEpisode(ofSameShowAs: old)
+      }) {
+        claimedIDs.insert(replacement.id)
+        replacements[old.id] = replacement
+      }
+    }
+    return replacements
+  }
+
   /// 供手动构造使用的 init (常用于 Preview 或 Mock)
   init(
     id: String, title: String, subtitle: String? = nil, type: String? = nil, image: String? = nil,

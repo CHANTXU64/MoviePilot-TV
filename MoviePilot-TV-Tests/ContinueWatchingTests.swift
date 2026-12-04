@@ -447,9 +447,115 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertNil(HomeRowFocus.neighbor(of: nil, from: ["a", "b"], in: ["b"]), "焦点不在这一行，不抢焦点")
   }
 
+  /// 页面显示期间看完一集、服务器换成下一集（单集 id 变了，并按最近播放排到第一位）：
+  /// 新的那集占旧卡的位置，既不接到末尾，也不跳到第一位。
+  func testRefreshWhileShownPutsTheNextEpisodeInTheFinishedEpisodesSlot() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    HomeContinueWatchingURLProtocol.stub.setPlayingBody(
+      server: "emby", Self.itemsBody([("b", 20, "剧乙"), ("a1", 90, "剧甲"), ("c", 30, "剧丙")]))
+    await viewModel.loadData()
+
+    HomeContinueWatchingURLProtocol.stub.setPlayingBody(
+      server: "emby", Self.itemsBody([("a2", 1, "剧甲"), ("b", 20, "剧乙"), ("c", 30, "剧丙")]))
+    await viewModel.refreshContinueWatching()
+
+    XCTAssertEqual(viewModel.continueWatching.map(\.item_id?.value), ["b", "a2", "c"])
+  }
+
+  /// 换集占位的边界：同一部剧多出几集时最近播放的那集占位；旧的那集还在时不占位；
+  /// 电影、类型未知、标题不同或没有标题的不算同一部剧；新条目重复时同一张卡只占一个位置。
+  func testKeepingShownOrderEpisodeSlotBoundaries() {
+    func item(_ id: String, _ title: String, type: String? = "电视剧") -> MediaServerPlayItem {
+      MediaServerPlayItem(id: id, title: title, type: type)
+    }
+    func order(_ fresh: [MediaServerPlayItem], shown: [MediaServerPlayItem]) -> [String?] {
+      HomeViewModel.keepingShownOrder(fresh, shown: shown).map(\.raw_id?.value)
+    }
+    let a1 = item("a1", "剧甲"), b = item("b", "剧乙")
+
+    XCTAssertEqual(
+      order([item("a3", "剧甲"), b, item("a2", "剧甲")], shown: [a1, b]), ["a3", "b", "a2"],
+      "服务器顺序靠前的是最近播放的，由它占位，其余接末尾")
+    XCTAssertEqual(order([item("a2", "剧甲"), a1, b], shown: [a1, b]), ["a1", "b", "a2"], "旧的那集还在，两张都留")
+    XCTAssertEqual(
+      order([item("m2", "某片", type: "电影"), b], shown: [item("m1", "某片", type: "电影"), b]), ["b", "m2"],
+      "电影不按标题合并")
+    XCTAssertEqual(order([item("x", "剧丁"), b], shown: [a1, b]), ["b", "x"], "不同的剧不占位")
+    XCTAssertEqual(order([item("n2", " "), b], shown: [item("n1", ""), b]), ["b", "n2"], "没有标题认不出是哪部剧")
+    XCTAssertEqual(
+      order([item("n2", "None"), b], shown: [item("n1", "None"), b]), ["b", "n2"],
+      "缺剧名时适配器给的 \"None\" 也认不出是哪部剧")
+    XCTAssertEqual(
+      order([item("u2", "剧戊", type: nil), b], shown: [item("u1", "剧戊", type: nil), b]), ["b", "u2"],
+      "类型未知不当剧集")
+    XCTAssertEqual(
+      order([item("u2", "剧戊"), b], shown: [item("u1", "剧戊", type: nil), b]), ["b", "u2"],
+      "一边类型未知也不合并")
+    let a2 = item("a2", "剧甲")
+    XCTAssertEqual(
+      order([item("a3", "剧甲"), item("a3", "剧甲"), item("a4", "剧甲")], shown: [a1, a2]), ["a3", "a4"],
+      "重复的新条目只占一个位置")
+  }
+
+  /// 聚焦的卡换成同一部剧的下一集时焦点交给新的那集；其他情况仍交给相邻卡。
+  func testFocusFollowsTheNextEpisodeOfTheFocusedCard() {
+    func item(_ id: String, _ title: String) -> MediaServerPlayItem {
+      MediaServerPlayItem(id: id, title: title, type: "电视剧")
+    }
+    let a1 = item("a1", "剧甲"), a2 = item("a2", "剧甲"), b = item("b", "剧乙"), c = item("c", "剧丙")
+
+    XCTAssertEqual(
+      HomeRowFocus.target(of: a1.id, from: [a1, b, c], in: [a2, b, c], followsEpisodes: true), a2.id)
+    XCTAssertEqual(
+      HomeRowFocus.target(of: a1.id, from: [a1, b, c], in: [b, c, item("d", "剧丁")], followsEpisodes: true),
+      b.id, "整部剧没了，交给相邻卡")
+    XCTAssertEqual(
+      HomeRowFocus.target(of: a1.id, from: [a1, b, c], in: [a2, b, c], followsEpisodes: false), b.id,
+      "「最近添加」或换了服务器：不跟同名剧，交给相邻卡")
+    let m1 = MediaServerPlayItem(id: "m1", title: "某片", type: "电影")
+    XCTAssertEqual(
+      HomeRowFocus.target(of: m1.id, from: [a1, m1], in: [a2], followsEpisodes: true), a2.id,
+      "聚焦的卡没了、相邻位置被下一集接替：交给那集，不丢焦点")
+    XCTAssertEqual(
+      HomeRowFocus.target(of: m1.id, from: [m1, a1, c], in: [a2, c], followsEpisodes: true), a2.id,
+      "不越过被下一集接替的相邻位置")
+    XCTAssertNil(
+      HomeRowFocus.target(of: b.id, from: [a1, b, c], in: [a2, b, c], followsEpisodes: true), "聚焦的卡还在，不换焦点")
+    XCTAssertNil(
+      HomeRowFocus.target(of: nil, from: [a1, b], in: [a2, b], followsEpisodes: true), "焦点不在这一行，不抢焦点")
+  }
+
+  /// 同一部剧的两张卡同时换集：排序后各自的焦点交给占了自己位置的那集，不交给同名的另一张。
+  func testFocusFollowsTheEpisodeThatTookTheSlotWhenTwoCardsOfAShowChange() {
+    func item(_ id: String, _ title: String) -> MediaServerPlayItem {
+      MediaServerPlayItem(id: id, title: title, type: "电视剧")
+    }
+    let a1 = item("a1", "剧甲"), b = item("b", "剧乙"), a2 = item("a2", "剧甲"), c = item("c", "剧丙")
+    let shown = [a1, b, a2, c]
+
+    for serverOrder in [["a3", "a4", "b", "c"], ["a4", "a3", "b", "c"]] {
+      let fresh = serverOrder.map { $0 == "b" ? b : $0 == "c" ? c : item($0, "剧甲") }
+      let ordered = HomeViewModel.keepingShownOrder(fresh, shown: shown)
+      XCTAssertEqual(ordered.count, 4)
+      XCTAssertEqual(ordered[1].id, b.id)
+      XCTAssertEqual(ordered[3].id, c.id)
+      XCTAssertEqual(
+        HomeRowFocus.target(of: a1.id, from: shown, in: ordered, followsEpisodes: true), ordered[0].id,
+        "服务器顺序 \(serverOrder)：a1 的焦点给占了第 1 位的那集")
+      XCTAssertEqual(
+        HomeRowFocus.target(of: a2.id, from: shown, in: ordered, followsEpisodes: true), ordered[2].id,
+        "服务器顺序 \(serverOrder)：a2 的焦点给占了第 3 位的那集")
+    }
+  }
+
   private static func itemsBody(_ items: [(id: String, percent: Int)]) -> String {
+    itemsBody(items.map { ($0.id, $0.percent, "剧 \($0.id)") })
+  }
+
+  private static func itemsBody(_ items: [(id: String, percent: Int, title: String)]) -> String {
     let entries = items.map {
-      #"{"id":"\#($0.id)","item_id":"\#($0.id)","title":"剧 \#($0.id)","type":"电视剧","subtitle":"S1:1 - 集名","percent":\#($0.percent),"server_type":"emby"}"#
+      #"{"id":"\#($0.id)","item_id":"\#($0.id)","title":"\#($0.title)","type":"电视剧","subtitle":"S1:1 - 集名","percent":\#($0.percent),"server_type":"emby"}"#
     }
     return "[" + entries.joined(separator: ",") + "]"
   }
