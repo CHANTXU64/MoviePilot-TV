@@ -392,6 +392,9 @@ struct MediaDetailView: View {
   /// 页面级请求（详情应用、订阅刷新、豆瓣、来源推荐、站点筛选）是否允许。
   /// 默认详情入口确认 TMDB 目标期间为 false，目标落定后再启动，避免为将被替换的来源页白跑请求。
   let allowsPageRequests: Bool
+  /// 默认详情入口正在确认 TMDB 目标。来源页的共享预载可能已经带回来源分季数据；
+  /// 头部订阅按钮要保持加载态，目标页重新加载分季时不能出现「加载完又加载」。
+  let isAwaitingDetailTarget: Bool
   /// 加载时保留可聚焦的按钮胶囊和内容占位，按钮操作等内容就绪后开放。
   /// 就绪后按钮文案和可变内容淡入，标题位置随实际简介和元数据的高度调整。
   let isEntryLoading: Bool
@@ -430,6 +433,9 @@ struct MediaDetailView: View {
   /// 「演员 / 职员」行选中的分类。默认演员；演员确认为空、退到职员后记成职员，
   /// 之后演员重新加载（如页面重新激活时重试空结果）也不会让这一行消失或被换掉。
   @State private var selectedCreditKind: MediaDetailCreditKind = .cast
+  /// 第二页「演员 / 职员」行只在第一次翻到第二页时淡入；之后切换演员/职员不再重播。
+  /// 它是第二页首行时（电影常见）第一页底部会露出来，这时直接显示，不能等翻页。
+  @State private var creditsRowDidFadeIn = false
   @State private var directorImageAnchorId: Person.ID?
   @State private var actorImageAnchorId: Person.ID?
 
@@ -650,12 +656,21 @@ struct MediaDetailView: View {
     )
   }
 
+  /// Hero 右列「主演 / 导演」的内容 key：分页补位晚到时用它触发一次淡入，而不是直接跳变。
+  private var heroCreditsAnimationKey: String {
+    let actors = viewModel.heroTopActors.map { "a:\($0.id):\($0.name ?? "")" }.joined(separator: "|")
+    let staff = viewModel.heroTopStaff.map {
+      "s:\($0.id):\($0.job):\($0.names.joined(separator: ","))"
+    }.joined(separator: "|")
+    return actors + "#" + staff
+  }
+
   /// 按钮行里会在加载后改变的内容：播放、跳转媒体库按钮出现，播放写上文字，订阅状态变化。变化时其余按钮平滑让位。
   private var heroButtonsAnimationKey: HeroButtonsAnimationKey {
     HeroButtonsAnimationKey(
-      showsPlay: viewModel.inAppPlaybackTarget != nil,
+      showsPlay: viewModel.inAppPlaybackTarget != nil || viewModel.showsPlayButtonPlaceholder,
       playLabel: heroPlayLabel,
-      showsLibraryApp: viewModel.libraryAppURL != nil,
+      showsLibraryApp: viewModel.libraryJumpState != .hidden,
       showsDouban: viewModel.doubanJumpButtonState != .hidden,
       showsSource: viewModel.sourceJumpTarget != nil,
       isSubscribed: isSubscribed
@@ -666,6 +681,7 @@ struct MediaDetailView: View {
     detail: MediaInfo,
     routeMedia: MediaInfo? = nil,
     libraryItemHint: MediaServerItemRef? = nil,
+    libraryJumpSnapshot: LibraryJumpSnapshot? = nil,
     tmdbRouteOrigin: TMDBRouteOrigin? = nil,
     initialEpisodeSeason: Int? = nil,
     preloadTask: MediaPreloadTask, isContentReady: Binding<Bool>,
@@ -680,8 +696,11 @@ struct MediaDetailView: View {
     entryStatusMessage: String? = nil,
     onEntryFocusReady: @escaping () -> Void = {}
   ) {
-    let vm = MediaDetailViewModel(detail: detail, routeMedia: routeMedia)
-    vm.libraryItemHint = libraryItemHint
+    let vm = MediaDetailViewModel(
+      detail: detail,
+      routeMedia: routeMedia,
+      libraryItemHint: libraryItemHint,
+      libraryJumpSnapshot: libraryJumpSnapshot)
     vm.setTMDBRouteOrigin(tmdbRouteOrigin)
     vm.preloadTask = preloadTask
     // 页面创建时传入的就是完整详情（焦点预载命中）、又不在等 TMDB 目标：首帧直接放行大图。
@@ -701,6 +720,7 @@ struct MediaDetailView: View {
     self.onEntryFocusReady = onEntryFocusReady
     self.allowsRequests = allowsRequests
     self.allowsPageRequests = allowsPageRequests
+    self.isAwaitingDetailTarget = isAwaitingDetailTarget
   }
 
   nonisolated static let contentPageBackgroundFadeDuration: TimeInterval = 0.4
@@ -1024,6 +1044,16 @@ struct MediaDetailView: View {
         onEntryFocusReady()
       }
     }
+    // 详情最终失败：结束仍在等待的占位。目标页还在确认 TMDB 目标时，来源页失败不代表目标失败，不能提前收起；
+    // 确认结束、原位回到来源页（页面不重建）时按当时的失败状态补上。页面出现时失败已经发生也补一次。
+    .onChange(
+      of: Self.shouldEndPlaceholdersOnDetailFailure(
+        isDetailFailed: preloadTask.isDetailFailed, isAwaitingDetailTarget: isAwaitingDetailTarget),
+      initial: true
+    ) { _, shouldEnd in
+      guard shouldEnd else { return }
+      viewModel.detailLoadDidFail()
+    }
     .onChange(of: scenePhase) { _, phase in
       guard pageRequestsAllowed else { return }
       Task { @MainActor in
@@ -1211,6 +1241,13 @@ struct MediaDetailView: View {
 
   // MARK: - 订阅 UI 操作（业务逻辑委托给 ViewModel）
 
+  /// 详情最终失败时结束占位；确认 TMDB 目标期间的来源页失败不能算到目标页头上。
+  static func shouldEndPlaceholdersOnDetailFailure(
+    isDetailFailed: Bool, isAwaitingDetailTarget: Bool
+  ) -> Bool {
+    isDetailFailed && !isAwaitingDetailTarget
+  }
+
   @MainActor
   @discardableResult
   static func applyReadyPreloadedDetail(
@@ -1363,6 +1400,34 @@ struct MediaDetailView: View {
       return isSubscribed ? "已订阅" : "订阅"
     }
     return "分季订阅"
+  }
+
+  /// 头部订阅按钮是否显示加载图标。
+  ///
+  /// 分季按钮在等 TMDB 目标（默认详情入口）期间也算加载：来源页的共享预载可能已经把来源分季拉回来，
+  /// 目标页随后还会重新加载目标分季。不能在这中间停转再转，否则就是「加载完又加载」两次变化。
+  /// 直订条目维持原语义：页面就绪、订阅状态查询完成前都转圈。
+  nonisolated static func headerSubscribeShowsLoadingIcon(
+    isDirect: Bool,
+    isEntryLoading: Bool,
+    isAwaitingDetailTarget: Bool,
+    isDirectSubscriptionStatusPending: Bool,
+    isSeasonLoading: Bool,
+    isSeasonDataLoaded: Bool,
+    hasSeasonLoadError: Bool,
+    isDetailFailed: Bool
+  ) -> Bool {
+    // 等 TMDB 目标期间，来源详情的失败不代表目标会失败：按钮保持转圈；
+    // 目标落定后再按当前详情的失败状态决定是否停转。
+    if isAwaitingDetailTarget { return true }
+    guard !isDetailFailed else { return false }
+    if isDirect {
+      return isEntryLoading || isDirectSubscriptionStatusPending
+    }
+    let seasonWaiting =
+      isSeasonLoading
+      || (!isSeasonDataLoaded && !hasSeasonLoadError && !isDetailFailed)
+    return seasonWaiting
   }
 
   /// 预载目标能直接复用时返回它：后端映射的目标，或条目本身没有编号时的名称目标。
@@ -1557,21 +1622,19 @@ struct MediaDetailView: View {
           HStack(spacing: 20) {
             if canSubscribeMedia {
               let isDirect = detail.canDirectlySubscribe
-              // 进详情页就视为等分季信息：分季请求要等完整详情返回才发起，
-              // 不能等它发起才显示加载，否则按钮先短后长再短地闪。
-              // 二次加载（重试/换剧集组）时 isSeasonDataLoaded 已为 true，仍要靠 isSeasonLoading 显示转圈；
-              // 详情本身加载失败时分季请求永不发起，不能永久转圈。
-              let seasonWaiting =
-                !isDirect
-                && (isSeasonLoading
-                  || (!preloadTask.isSeasonDataLoaded && !hasSeasonLoadError
-                    && !preloadTask.isDetailFailed))
-              // 文案保持「订阅」「分季订阅」不变，只把前导图标换成加载指示，按钮宽度不随加载变化。
-              // 能直接订阅的条目页面就绪后订阅状态可能还没查回来，继续转圈，不先显示「订阅」再变「已订阅」。
-              // 详情加载失败后 isEntryLoading 仍为 true（没拿到完整详情），此时不转圈，避免和失败提示同时出现。
-              let showsLoadingIcon =
-                (isDirect ? isEntryLoading || preloadTask.isDirectSubscriptionStatusPending : seasonWaiting)
-                && !preloadTask.isDetailFailed
+              // 分季按钮：进页面就转，等 TMDB 目标期间也保持转圈（见 helper 注释），
+              // 免得上一个预载任务的分季回来停一下、目标页又重新加载。
+              // 直订条目不先显示「订阅」再变「已订阅」；详情加载失败时不转，避免和失败提示同时出现。
+              let showsLoadingIcon = Self.headerSubscribeShowsLoadingIcon(
+                isDirect: isDirect,
+                isEntryLoading: isEntryLoading,
+                isAwaitingDetailTarget: isAwaitingDetailTarget,
+                isDirectSubscriptionStatusPending: preloadTask.isDirectSubscriptionStatusPending,
+                isSeasonLoading: isSeasonLoading,
+                isSeasonDataLoaded: preloadTask.isSeasonDataLoaded,
+                hasSeasonLoadError: hasSeasonLoadError,
+                isDetailFailed: preloadTask.isDetailFailed
+              )
               // Primary subscribe button — 使用预加载的订阅状态
               Button(action: {
                 guard allowsRequests, !isEntryLoading else { return }
@@ -1626,12 +1689,15 @@ struct MediaDetailView: View {
               // 点击已由 action 内 guard 忽略。
             }
 
-            if let playbackTarget = viewModel.inAppPlaybackTarget {
+            // 首页带入库快照时首帧先占位（禁用态），等原有详情流程核对出播放目标再启用；
+            // 没有快照的入口仍按原行为，目标确认后才出现。
+            let playbackTarget = viewModel.inAppPlaybackTarget
+            if playbackTarget != nil || viewModel.showsPlayButtonPlaceholder {
               // 进度读完前只有播放图标；读完一次写上：剧有集号时写集号，看到一半时前面加已播放进度条；
               // 电影看到一半是进度条和「继续播放」；其余是「播放」。
               let label = heroPlayLabel
               Button(action: {
-                guard allowsRequests, !isEntryLoading else { return }
+                guard allowsRequests, !isEntryLoading, let playbackTarget else { return }
                 playbackFocusHandoff.play(
                   returningTo: .detailHeader(routeID: routeID),
                   on: apiService.sessionScope.playbackCoordinator
@@ -1651,10 +1717,14 @@ struct MediaDetailView: View {
                 .foregroundStyle(.primary)
                 .opacity(isEntryLoading ? 0.35 : 1)
               }
+              // 禁用条件与操作门槛一致：占位、入口加载中和页面请求关闭时都不可聚焦，
+              // 不会出现遥控器能聚焦、按下却没反应的按钮。
+              .disabled(playbackTarget == nil || isEntryLoading || !allowsRequests)
               .accessibilityLabel(label?.accessibilityLabel ?? "播放")
               .focused($focusedButton, equals: .play)
               .transition(.opacity)
-              .accessibilityValue(isEntryStillLoading || label == nil ? "加载中" : "")
+              .accessibilityValue(
+                isEntryStillLoading || playbackTarget == nil || label == nil ? "加载中" : "")
             }
 
             // TMDB Jump Button：完整详情有编号用完整详情，没有时卡片有编号才用卡片，
@@ -1798,10 +1868,13 @@ struct MediaDetailView: View {
               .focused($focusedAuxiliaryHeader, equals: .source)
             }
 
-            if let libraryAppURL = viewModel.libraryAppURL {
+            let libraryJumpState = viewModel.libraryJumpState
+            if libraryJumpState != .hidden {
               // 已入库：打开媒体服务器 App（与媒体库页「跳转媒体库」同一个深链和图标）。
+              // 首页带入库快照时首帧先给 pending，深链到了再可点，不在页面就绪后凭空出现。
+              let libraryAppURL = libraryJumpState.url
               Button {
-                guard allowsRequests, !isEntryLoading else { return }
+                guard allowsRequests, !isEntryLoading, let libraryAppURL else { return }
                 openURL(libraryAppURL) { accepted in
                   if !accepted {
                     notificationManager.show(message: MediaLibraryAppLink.openFailureMessage, type: .error)
@@ -1809,12 +1882,16 @@ struct MediaDetailView: View {
                 }
               } label: {
                 Image(systemName: AppSymbol.openInLibrary)
-                  .foregroundColor(.primary)
+                  .foregroundColor(libraryAppURL != nil ? .primary : .secondary)
                   .opacity(isEntryLoading ? 0.35 : 1)
               }
               // 只有图标的按钮用正圆，系统默认是胶囊。
               .buttonBorderShape(.circle)
+              .disabled(libraryAppURL == nil || isEntryLoading || !allowsRequests)
               .accessibilityLabel("跳转媒体库")
+              .accessibilityValue(
+                isEntryStillLoading || libraryJumpState == .pending
+                  ? "加载中" : (libraryJumpState == .unavailable ? "不可用" : ""))
               .transition(.opacity)
               .focused($focusedAuxiliaryHeader, equals: .library)
             }
@@ -1943,6 +2020,7 @@ struct MediaDetailView: View {
               .foregroundColor(.primary))
               .font(.caption)
               .lineLimit(2)
+              .transition(.opacity)
           }
 
           if !topStaff.isEmpty {
@@ -1953,11 +2031,15 @@ struct MediaDetailView: View {
                 .foregroundColor(.primary))
                 .font(.caption)
                 .lineLimit(2)
+                .transition(.opacity)
             }
           }
           }
         }
         .animation(.easeInOut(duration: 0.3), value: isEntryLoading)
+        // 演员分页补位晚到时淡入一次，不直接跳变；Reduce Motion 下保持静态。
+        .animation(
+          reduceMotion ? nil : .easeInOut(duration: 0.25), value: heroCreditsAnimationKey)
         .padding(.bottom, 40)
         .frame(width: 480, alignment: .leading)
       }
@@ -1967,6 +2049,25 @@ struct MediaDetailView: View {
     .focusSection()
     .padding(.horizontal, 81)
     .frame(height: UIScreen.main.bounds.height * 0.94)
+  }
+
+  /// 「演员 / 职员」是不是第二页第一个能聚焦的行。是的话第一页底部会露出它，
+  /// 不能等到翻页才显示。
+  private var creditsRowIsFirstVisibleRow: Bool {
+    firstVisibleRow == "credits"
+  }
+
+  /// 第二页「演员 / 职员」行第一次可见时淡入一次；之后不再重播。
+  /// 首行直接显示（不淡入），避免第一页底部露出的那一截先是空白。
+  private func revealCreditsRowIfNeeded(animated: Bool = true) {
+    guard !creditsRowDidFadeIn else { return }
+    if !animated || reduceMotion {
+      creditsRowDidFadeIn = true
+    } else {
+      withAnimation(.easeInOut(duration: 0.25)) {
+        creditsRowDidFadeIn = true
+      }
+    }
   }
 
   // MARK: - 分季订阅（使用预加载的 SubscribeSeasonViewModel）
@@ -2103,7 +2204,26 @@ struct MediaDetailView: View {
         // 否则实心胶囊会在滑动途中挡住头像；纯文字标题本来就画在卡片下面，效果与之一致。
         .zIndex(2)
       }
+      .transition(.opacity)
       .focusLiftRow(cardImageSize: PersonCard.imageSize)
+      // 行第一次真正出现在第二页时淡入；之后切换演员/职员、分页补位都不再重播。
+      // Reduce Motion 下直接显示，不做透明度动画。
+      .opacity(creditsRowDidFadeIn || creditsRowIsFirstVisibleRow ? 1 : 0)
+      .onAppear {
+        if creditsRowIsFirstVisibleRow {
+          revealCreditsRowIfNeeded(animated: false)
+        } else if showContentPage {
+          revealCreditsRowIfNeeded()
+        }
+      }
+      .onChange(of: creditsRowIsFirstVisibleRow) { _, isFirst in
+        guard isFirst else { return }
+        revealCreditsRowIfNeeded(animated: false)
+      }
+      .onChange(of: showContentPage) { _, shown in
+        guard shown else { return }
+        revealCreditsRowIfNeeded()
+      }
     }
   }
 

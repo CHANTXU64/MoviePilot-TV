@@ -48,6 +48,8 @@ class HomeViewModel: ObservableObject {
   @Published private(set) var inAppPlayableServers: Set<String> = []
   /// 能在应用内播放的服务器上，「最近添加」各条目按下做什么（有没有 TMDB 编号），键见 `itemKey`。每次读列表时一起重读。
   @Published private(set) var libraryLinks: [String: LibraryItemLink] = [:]
+  /// 这些链接的 TMDB 编号来自条目自己的外部编号（不是按同名识别），详情页可以据此确认卡片链接指向当前作品。
+  private var libraryLinksConfirmedByItem: Set<String> = []
   private var libraryLinksTask: Task<Void, Never>?
   /// 「最近添加」里海报读不出来的条目改用的 TMDB 海报，键见 `itemKey`。
   private var posterFallbacks = ImageFallbackStore<PosterRequestIdentity>()
@@ -444,6 +446,12 @@ class HomeViewModel: ObservableObject {
         guard let self, !Task.isCancelled else { return }
         guard let raw else { continue }
         var links: [String: LibraryItemLink] = [:]
+        var confirmedKeys = Set<String>()
+        for (id, link) in raw where request.items[id] != nil {
+          if case .detail = link {
+            confirmedKeys.insert(Self.itemKey(server: request.server, itemID: id))
+          }
+        }
         await withTaskGroup(of: (String, LibraryItemLink?).self) { group in
           for (id, link) in raw {
             guard let item = request.items[id] else { continue }
@@ -455,6 +463,9 @@ class HomeViewModel: ObservableObject {
         var next = self.libraryLinks.filter { !$0.key.hasPrefix("\(request.server)|") }
         for (id, link) in links { next[Self.itemKey(server: request.server, itemID: id)] = link }
         self.libraryLinks = next
+        self.libraryLinksConfirmedByItem = self.libraryLinksConfirmedByItem.filter {
+          !$0.hasPrefix("\(request.server)|")
+        }.union(confirmedKeys)
         self.refreshPosterFallbacks(on: request.server)
       }
     }
@@ -575,6 +586,7 @@ class HomeViewModel: ObservableObject {
     let snapshot = apiService.sessionSnapshot()
     if let itemID = inAppPlaybackItemID(item, server: server) {
       let key = Self.itemKey(server: server, itemID: itemID)
+      var isConfirmedByLibraryItem = libraryLinksConfirmedByItem.contains(key)
       var link = libraryLinks[key]
       if link == nil {
         var resolved: LibraryItemLink?
@@ -583,19 +595,26 @@ class HomeViewModel: ObservableObject {
           serverName: server, itemIDs: [itemID])?[itemID]
         {
           hasEntry = true
+          // 条目自己带着 TMDB 编号才算确认；`.libraryOnly` 按同名识别出来的编号不算。
+          if case .detail = raw { isConfirmedByLibraryItem = true }
           resolved = await resolve(raw, for: item)
         }
         guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return nil }
         // 只记下确定的结果；识别请求失败的这次照样直接播放（打不开详情页，至少能看），下次再识别。
         if let resolved { libraryLinks[key] = resolved }
+        if isConfirmedByLibraryItem { libraryLinksConfirmedByItem.insert(key) }
         link = resolved ?? (hasEntry ? .libraryOnly : nil)
       }
       switch link {
       case .detail(let tmdbID, let mediaType):
         let typed = MediaInfo(title: item.title, type: mediaType, year: item.subtitle)
         var target = MediaActionHandler.tmdbJumpTarget(for: typed, tmdbId: tmdbID)
-        // 带上这份文件：MoviePilot 还没同步到它时，详情页仍能播放。
-        target.libraryItemHint = MediaServerItemRef(itemID: itemID, server: server)
+        // 只有 TMDB 编号来自条目自己的外部编号时，卡片链接才确认指向当前作品；
+        // 按同名识别出来的编号要等详情页核对服务器和条目。
+        let entry = libraryEntrySnapshot(
+          for: item, server: server, confirmedByNavigation: isConfirmedByLibraryItem)
+        target.libraryItemHint = entry.hint
+        target.libraryJumpSnapshot = entry.jumpSnapshot
         return .detail(target)
       case .libraryOnly:
         return .play(.serverItem(serverName: server, itemID: itemID))
@@ -608,10 +627,45 @@ class HomeViewModel: ObservableObject {
       return nil
     }
     // 服务器暂时读不到时也带上这份文件：MoviePilot 还没同步到它、之后服务器恢复时，详情页仍能播放（起播前按编号核对）。
-    if let itemID = inAppPlaybackItemID(item, server: server) {
-      target.libraryItemHint = MediaServerItemRef(itemID: itemID, server: server)
-    }
+    // 这条目标可能是按同名识别出来的，卡片链接要等详情页核对服务器和条目后才能采用。
+    let entry = libraryEntrySnapshot(for: item, server: server, confirmedByNavigation: false)
+    target.libraryItemHint = entry.hint
+    target.libraryJumpSnapshot = entry.jumpSnapshot
     return .detail(target)
+  }
+
+  /// 详情页用的入库线索：播放线索只认原流程认可的 `item_id`；跳转快照另外带上卡片编号和链接，
+  /// Plex 的 `raw_id` 只走跳转，不进入播放和按集匹配。
+  private func libraryEntrySnapshot(
+    for item: MediaServerPlayItem, server: String, confirmedByNavigation: Bool
+  ) -> (hint: MediaServerItemRef?, jumpSnapshot: LibraryJumpSnapshot?) {
+    let playbackItemID = inAppPlaybackItemID(item, server: server)
+    return (
+      playbackItemID.map { MediaServerItemRef(itemID: $0, server: server) },
+      Self.libraryJumpSnapshot(
+        for: item, server: server, confirmedByNavigation: confirmedByNavigation)
+    )
+  }
+
+  /// 卡片跳转快照：编号优先 `item_id`，没有时用 Plex 的 `raw_id`。卡片链接只有能解析成条目深链时才算，
+  /// 裸 `plex://` 只打开 App 首页，不能当成条目链接。
+  static func libraryJumpSnapshot(
+    for item: MediaServerPlayItem, server: String, confirmedByNavigation: Bool
+  ) -> LibraryJumpSnapshot? {
+    guard
+      let itemID = trimmedNonEmpty([item.item_id?.value])
+        ?? trimmedNonEmpty([item.raw_id?.value])
+    else { return nil }
+    var appLink: URL?
+    if case .url(let url) = MediaLibraryAppLink.resolve(
+      serverType: item.server_type, link: item.link, itemID: item.item_id?.value,
+      serverID: item.server_id?.value, rawID: item.raw_id?.value)
+    {
+      appLink = url
+    }
+    return LibraryJumpSnapshot(
+      server: server, serverType: item.server_type, itemID: itemID,
+      appLink: appLink, isConfirmedByNavigation: confirmedByNavigation)
   }
 
   func posterFallbackURL(for item: MediaServerPlayItem, server: String) -> URL? {
@@ -752,7 +806,7 @@ class HomeViewModel: ObservableObject {
       serverType: item.server_type, link: item.link, itemID: item.item_id?.value,
       serverID: item.server_id?.value, rawID: item.raw_id?.value)
     switch outcome {
-    case .url(let url):
+    case .url(let url), .appOnly(let url):
       openURL(url) { accepted in
         if !accepted { onFailure(MediaLibraryAppLink.openFailureMessage) }
       }

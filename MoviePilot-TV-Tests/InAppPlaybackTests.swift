@@ -5516,6 +5516,124 @@ extension PlaybackCoordinatorTests {
     withoutPlayback.cancelForPop()
   }
 
+  /// 首页带播放线索进来：首帧是禁用的播放占位，核对出播放目标后占位收起，按钮由目标接着显示。
+  func testPlayPlaceholderEndsOnceTargetIsConfirmed() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    configureDefaultOrderLibrary()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"s1","server":"emby"}}}"#
+    }
+    let service = makeService()
+    services.append(service)
+    let detail = MediaInfo(tmdb_id: 100, source: "themoviedb", media_id: "100", title: "长风渡", type: "电视剧")
+    let viewModel = MediaDetailViewModel(
+      detail: detail, apiService: service,
+      libraryItemHint: MediaServerItemRef(itemID: "s1", server: "emby"))
+    defer { viewModel.cancelForPop() }
+    XCTAssertTrue(viewModel.showsPlayButtonPlaceholder)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil { viewModel.inAppPlaybackTarget != nil }
+    XCTAssertFalse(viewModel.showsPlayButtonPlaceholder, "核对已经结束，占位不再留着")
+  }
+
+  // MARK: 「最近添加」卡片带去详情页的跳转快照
+
+  /// 按下时现读：条目自己带 TMDB 编号的卡片，跳转快照算已确认；按片名识别出编号的不算。
+  /// 两张卡都带上自己的播放线索。
+  func testLatestCardConfirmsJumpOnlyByItemOwnTmdbID() async throws {
+    let (home, own, guessed) = try await makeLatestCardHome(listsLatestItems: false)
+    let itemReads = embyItemReadCount()
+
+    let ownTarget = try await detailTarget(
+      home.cardDestination(for: own, server: "a", using: MediaActionHandler(), source: nil))
+    XCTAssertGreaterThan(embyItemReadCount(), itemReads, "列表没读到，按下时现读条目")
+    XCTAssertEqual(ownTarget.tmdb_id, 222)
+    XCTAssertEqual(ownTarget.libraryJumpSnapshot?.isConfirmedByNavigation, true)
+    XCTAssertEqual(
+      ownTarget.libraryJumpSnapshot?.appLink?.absoluteString, "emby://items?serverId=srv&itemId=731")
+    XCTAssertEqual(ownTarget.libraryItemHint, MediaServerItemRef(itemID: "731", server: "a"))
+
+    let guessedTarget = try await detailTarget(
+      home.cardDestination(for: guessed, server: "a", using: MediaActionHandler(), source: nil))
+    XCTAssertEqual(guessedTarget.tmdb_id, 444, "条目没有编号，按片名识别")
+    XCTAssertEqual(
+      guessedTarget.libraryJumpSnapshot?.isConfirmedByNavigation, false,
+      "按片名识别的作品可能是另一部同名作品，卡片链接要等详情页核对")
+    XCTAssertEqual(guessedTarget.libraryItemHint, MediaServerItemRef(itemID: "800", server: "a"))
+  }
+
+  /// 读列表时一起读好的结果：确认与否和现读一致，按下时不再读条目。
+  func testPreloadedLatestLinksKeepConfirmation() async throws {
+    let (home, own, guessed) = try await makeLatestCardHome(listsLatestItems: true)
+    try await waitUntil {
+      home.libraryLink(for: own, server: "a") != nil && home.libraryLink(for: guessed, server: "a") != nil
+    }
+    let itemReads = embyItemReadCount()
+
+    let ownTarget = try await detailTarget(
+      home.cardDestination(for: own, server: "a", using: MediaActionHandler(), source: nil))
+    let guessedTarget = try await detailTarget(
+      home.cardDestination(for: guessed, server: "a", using: MediaActionHandler(), source: nil))
+
+    XCTAssertEqual(embyItemReadCount(), itemReads, "用读列表时的结果，不再读条目")
+    XCTAssertEqual(ownTarget.libraryJumpSnapshot?.isConfirmedByNavigation, true)
+    XCTAssertEqual(guessedTarget.libraryJumpSnapshot?.isConfirmedByNavigation, false)
+  }
+
+  /// 一台 Emby（a）上两张「最近添加」卡：731 自带 TMDB 222，800 没有编号、片名能识别成 TMDB 444。
+  /// `listsLatestItems` 为 true 时「最近添加」接口返回这两张卡，读列表时就把链接读好。
+  private func makeLatestCardHome(listsLatestItems: Bool) async throws
+    -> (HomeViewModel, own: MediaServerPlayItem, guessed: MediaServerPlayItem)
+  {
+    enableInAppPlaybackPreferenceForTest()
+    let host = "lan.playback-tests.local"
+    let ownJSON =
+      #"{"id":"731","item_id":"731","title":"测试电影","type":"电影","link":"http://\#(host)/web/index.html#!/item?id=731&serverId=srv","server_id":"srv","server_type":"emby"}"#
+    let guessedJSON =
+      #"{"id":"800","item_id":"800","title":"同名电影","type":"电影","link":"http://\#(host)/web/index.html#!/item?id=800&serverId=srv","server_id":"srv","server_type":"emby"}"#
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "a", host: host))]"
+      $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+      $0.items = [
+        "\(host)|731": Self.movie(id: "731", tmdb: "222"),
+        "\(host)|800": Self.movie(id: "800", tmdb: nil),
+      ]
+      $0.mediaDetails["/api/v1/media/search"] =
+        #"[{"tmdb_id":444,"source":"themoviedb","media_id":"444","title":"同名电影","type":"电影"}]"#
+      if listsLatestItems {
+        $0.mediaDetails["/api/v1/mediaserver/latest"] = "[\(ownJSON),\(guessedJSON)]"
+      }
+    }
+    let service = makeService()
+    services.append(service)
+    service.makePlaybackCoordinatorForTesting = {
+      PlaybackCoordinator(
+        apiService: $0, mediaServerSession: PlaybackURLProtocol.session, isEnabledInSettings: { true },
+        tmdbDirectory: OfflineTmdbDirectory())
+    }
+    let home = HomeViewModel(apiService: service)
+    await home.refreshData(includeContinueWatching: false)
+    XCTAssertTrue(home.inAppPlayableServers.contains("a"))
+    let decoder = JSONDecoder()
+    return (
+      home,
+      try decoder.decode(MediaServerPlayItem.self, from: Data(ownJSON.utf8)),
+      try decoder.decode(MediaServerPlayItem.self, from: Data(guessedJSON.utf8))
+    )
+  }
+
+  private func detailTarget(_ destination: HomeViewModel.CardDestination?) throws -> MediaInfo {
+    if case .detail(let target) = destination { return target }
+    return try XCTUnwrap(nil as MediaInfo?, "应打开详情页，实际为 \(String(describing: destination))")
+  }
+
+  private func embyItemReadCount() -> Int {
+    PlaybackURLProtocol.stub.requests().filter {
+      $0.url.host == "lan.playback-tests.local" && $0.url.path.hasSuffix("/Items")
+    }.count
+  }
+
   /// 详情页读真实的本机开关：测试期间设为开，结束后还原。
   private func enableInAppPlaybackPreferenceForTest() {
     let key = PlaybackPreferences.inAppPlaybackKey
@@ -6665,6 +6783,51 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(PlaybackURLProtocol.stub.requests().count, requestCount, "出栈后不再查入库状态、不连媒体服务器")
   }
 
+  /// 旧核对已写入剧集来源、但播放目标还没查完时被设置刷新取代，新的 /exists 又失败：
+  /// 播放占位必须结束，剧集来源保留。
+  func testExistsFailureAfterEpisodeSourceDoesNotLeavePlayPlaceholder() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    // 媒体服务器的请求永远不回复：旧核对停在读服务器这一步，但不会阻塞 URLProtocol 队列。
+    let heldSession = URLSession(configuration: {
+      let configuration = URLSessionConfiguration.ephemeral
+      configuration.protocolClasses = [HoldEmbyURLProtocol.self]
+      return configuration
+    }())
+    defer { heldSession.invalidateAndCancel() }
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers =
+        "[\(Self.embyServer(name: "emby", host: HoldEmbyURLProtocol.host)),\(Self.embyServer(name: "emby2", host: "emby2.playback-tests.local"))]"
+      $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"s1","server":"emby"}}}"#
+    }
+    let service = makeService()
+    services.append(service)
+    service.makePlaybackCoordinatorForTesting = {
+      PlaybackCoordinator(
+        apiService: $0, mediaServerSession: heldSession,
+        isEnabledInSettings: { true }, tmdbDirectory: OfflineTmdbDirectory())
+    }
+    let detail = MediaInfo(
+      tmdb_id: 100, source: "themoviedb", media_id: "100", title: "长风渡", type: "电视剧")
+    let viewModel = MediaDetailViewModel(
+      detail: detail, apiService: service,
+      libraryItemHint: MediaServerItemRef(itemID: "s1", server: "emby"))
+    XCTAssertTrue(viewModel.showsPlayButtonPlaceholder)
+    viewModel.applyFullDetail(detail)
+
+    try await waitUntil { viewModel.episodePlayback != nil }
+    XCTAssertNil(viewModel.inAppPlaybackTarget, "旧核对还没查到播放目标")
+    XCTAssertTrue(viewModel.showsPlayButtonPlaceholder, "此时仍在核对，占位保留")
+
+    // 新的 /exists 失败取代旧核对；旧任务还停在读媒体服务器。
+    PlaybackURLProtocol.stub.configure { $0.mediaServerExists = "not json" }
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.7")
+    try await waitUntil { !viewModel.showsPlayButtonPlaceholder }
+    XCTAssertEqual(
+      viewModel.episodePlayback?.libraryItem,
+      MediaServerItemRef(itemID: "s1", server: "emby"), "已有剧集来源照常保留")
+    viewModel.cancelForPop()
+  }
+
   /// 最多等 2 秒。
   private func waitUntil(_ condition: () -> Bool) async throws {
     for _ in 0..<200 where !condition() {
@@ -7376,6 +7539,21 @@ extension PlaybackCoordinatorTests {
     XCTAssertLessThan(ContinuousClock.now - cancelled, .seconds(1), "不等查询停下，也不等超时")
     gate.continuation?.resume()
   }
+}
+
+/// 永远不回复的媒体服务器请求：让详情页的旧核对停在连接阶段。
+private final class HoldEmbyURLProtocol: URLProtocol {
+  static let host = "held.playback-tests.local"
+
+  override class func canInit(with request: URLRequest) -> Bool {
+    request.url?.host == host
+  }
+
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {}
+
+  override func stopLoading() {}
 }
 
 @MainActor

@@ -231,6 +231,43 @@ final class HomeViewModelMediaServerLinkTests: XCTestCase {
     XCTAssertFalse(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: false, canPlayInApp: true, prefersInApp: false))
   }
 
+  /// 解析不出条目时 Plex 只能打开 App 首页：结果必须是 appOnly，不能混进条目深链。
+  func testPlexLinkWithoutItemTargetIsAppOnly() {
+    let outcome = MediaLibraryAppLink.resolve(
+      serverType: .plex,
+      link: "http://plex.local/web/index.html",
+      itemID: "raw-1",
+      serverID: "srv",
+      rawID: "raw-1")
+    guard case .appOnly(let url) = outcome else {
+      return XCTFail("应返回 appOnly，实际为 \(outcome)")
+    }
+    XCTAssertEqual(url.absoluteString, "plex://")
+  }
+
+  /// 媒体库页按下卡片直接打开 App：解析不出条目时仍打开 Plex 首页（详情页的跳转按钮才不接受它）。
+  func testOpenMediaItemStillOpensPlexHomeWhenNoItemTarget() throws {
+    let item = try decodePlayItem(
+      #"{"id":"raw-1","title":"Plex Item","link":"http://plex.local/web/index.html","server_type":"plex"}"#)
+    XCTAssertEqual(openMediaItemURL(item)?.absoluteString, "plex://")
+  }
+
+  /// 能解析出条目时仍是条目深链，不能被当成 App 首页。
+  func testPlexPreplayLinkIsItemLink() throws {
+    let outcome = MediaLibraryAppLink.resolve(
+      serverType: .plex,
+      link: "http://plex.local/web/index.html#!/media/srv/com.plexapp.plugins.library",
+      itemID: nil,
+      serverID: nil,
+      rawID: "raw-1")
+    guard case .url(let url) = outcome else {
+      return XCTFail("应返回条目深链，实际为 \(outcome)")
+    }
+    let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+    XCTAssertEqual(components.scheme, "plex")
+    XCTAssertEqual(components.host, "preplay")
+  }
+
   func testDetailPlayLinkBuildsAppDeepLinkForSupportedServers() throws {
     // `/mediaserver/play` 不给服务器类型：v3.1 起回包没有 server_type，v3.0 有但填的是服务器配置名。类型由调用方从服务器配置给。
     func link(_ json: String) throws -> MediaServerPlayLink {

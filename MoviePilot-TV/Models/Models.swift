@@ -488,6 +488,26 @@ nonisolated struct TMDBRouteOrigin: Equatable, Hashable {
   }
 }
 
+/// 首页「最近添加」卡片带来的「跳转媒体库」快照（只在本机导航时携带，不编码、不参与身份比较）。
+/// 播放线索单独放在 `MediaInfo.libraryItemHint`，这里只用于跳转；Plex 的 `raw_id` 只作为这里的条目编号。
+nonisolated struct LibraryJumpSnapshot: Hashable, Sendable {
+  /// 卡片所在服务器名（MoviePilot 配置里的名字）。
+  var server: String
+  var serverType: MediaServerType?
+  /// 卡片的入库条目编号：有 `item_id` 时用它，Plex 卡片用 `raw_id`。
+  var itemID: String
+  /// 卡片链接对应的精确深链。裸 `plex://` 只打开 App 首页，不算条目链接，这里是 nil。
+  var appLink: URL?
+  /// 详情页的 TMDB 目标就是从这张卡片的入库条目确认出来的，不是按同名识别猜的。
+  var isConfirmedByNavigation: Bool
+
+  /// 这份快照是否就是入库查询给出的那条条目（服务器和编号都对得上）。
+  func matches(_ ref: MediaServerItemRef) -> Bool {
+    guard let server = ref.server else { return false }
+    return server == self.server && ref.itemID == itemID
+  }
+}
+
 nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   struct ImageURLs: Hashable {
     let poster: URL?
@@ -579,8 +599,11 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   /// 关联的原始订阅分享对象（如果适用）
   let subscribeShare: SubscribeShare?
   /// 从首页「最近添加」打开时，那张卡在媒体服务器上的条目（只在本机导航时带着，不编码、不参与身份比较）。
-  /// MoviePilot 还没同步到这个条目时（入库查询查不到），详情页用它找到这份文件播放，起播前照常按编号核对。
+  /// 只有原流程认可的 `item_id` 才带；MoviePilot 还没同步到这个条目时（入库查询查不到），详情页用它播放，
+  /// 起播前照常按编号核对。Plex 的 `raw_id` 不进入这里，只放在 `libraryJumpSnapshot`。
   var libraryItemHint: MediaServerItemRef? = nil
+  /// 上面这张卡片带来的「跳转媒体库」快照（只在本机导航时带着，不编码、不参与身份比较）。
+  var libraryJumpSnapshot: LibraryJumpSnapshot? = nil
   /// 共享映射指定的 TMDB 季号，交给目标详情的剧集行选季。只在本机导航时携带。
   var tmdbSeasonHint: Int? = nil
   /// 这次导航来自哪个豆瓣 / Bangumi / AniList 条目（只在本机导航时携带，不编码）。
