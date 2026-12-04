@@ -552,13 +552,10 @@ private struct EpisodeBrowser: View {
     .task(id: availabilityRequest) {
       await loadAvailability(availabilityRequest)
     }
-    .task(id: allowsRequests ? polledTrialRequests.map(\.key) : []) {
-      guard allowsRequests else { return }
-      let service = trial
-      await withTaskGroup(of: Void.self) { group in
-        for request in polledTrialRequests {
-          group.addTask { await service.poll(request) }
-        }
+    // 一集一个刷新任务：一集开始或结束试看时，别的集的刷新不会被取消重来。
+    .background {
+      ForEach(allowsRequests ? polledTrialRequests : [], id: \.key) { request in
+        TrialPollTask(request: request, service: trial)
       }
     }
     // initial: 首帧也要上报：导航季号在季目录里不存在时，剧集行会回退到实际存在的季，
@@ -1436,6 +1433,19 @@ private struct EpisodeCard: View {
         Button(action.title) { onMenuAction(action) }
       }
     }
+  }
+}
+
+/// 页面显示期间刷新一集的试看进度（见 `EpisodeTrialService.poll`）。不占位置、不能聚焦，只承载任务的生命周期。
+private struct TrialPollTask: View {
+  let request: EpisodeTrialRequest
+  let service: EpisodeTrialService
+
+  var body: some View {
+    Color.clear
+      .frame(width: 0, height: 0)
+      .accessibilityHidden(true)
+      .task { await service.poll(request) }
   }
 }
 

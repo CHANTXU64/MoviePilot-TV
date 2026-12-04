@@ -310,16 +310,18 @@ class DownloadTaskViewModel: ObservableObject {
   func deleteDownload(clientName: String, hash: String) async {
     guard apiService.canAccess(.manage) else { return }
     guard canOperateDownloads, loadedClient == clientName else { return }
+    // 发起删除时的会话的试看服务：换了账号后旧服务已拆除，不会把删除记到新账号上。
+    let trials = apiService.sessionScope.episodeTrial
     do {
       let (success, message) = try await apiService.deleteDownload(
         clientName: clientName, hash: hash)
+      // 正在试看的下载被删了：试看马上结束，不用等它查不到下载的期限。
+      // 删除已经生效，等回执期间切到别的下载器也要通知；当前下载器只决定要不要改屏幕上的列表。
+      if success { Task { await trials.downloadTaskDeleted(hash: hash, downloader: clientName) } }
       guard canOperateDownloads, loadedClient == clientName else { return }
 
       if success {
         downloads.removeAll { $0.hash == hash }
-        // 正在试看的下载被删了：试看马上结束，不用等它查不到下载的期限。
-        let trials = apiService.sessionScope.episodeTrial
-        Task { await trials.downloadTaskDeleted(hash: hash, downloader: clientName) }
       } else {
         errorMessage = message ?? "删除下载失败，请稍后重试。"
         Logger.error("Failed to delete download: \(message ?? "Unknown error")")

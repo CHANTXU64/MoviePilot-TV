@@ -1809,6 +1809,24 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testOrganizationFailureWaitsUntilTheDownloaderAnswers() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      backend.organize("target-hash", succeeded: false)
+      // 下载器这一轮超时：不知道资源包是不是还在下，不能按整理失败结束、清掉跟踪。
+      backend.failDownloader(true)
+      let unsure = await service.refresh(request)
+      XCTAssertNotEqual(unsure, .concluded(.organizationFailed))
+      XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
+
+      backend.failDownloader(false)
+      let failed = await service.refresh(request)
+      XCTAssertEqual(failed, .concluded(.organizationFailed), "下载器确认任务不在了，才按整理失败结束")
+    }
+  }
+
   func testReusedSubscriptionIDDoesNotPickUpAnEarlierTrialsDownload() async throws {
     // MoviePilot 删掉 ID 最大的订阅后，下一条订阅沿用这个 ID：上一次试看的下载记录带着同一个订阅 ID。
     try await withService { _, service, _, request in

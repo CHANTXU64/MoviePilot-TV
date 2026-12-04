@@ -177,13 +177,13 @@ struct SubscribeSeasonContentView: View {
     ) {
       Button("取消", role: .cancel) {}
       Button(SubscriptionCancelConfirmation.confirmButtonTitle, role: .destructive) {
-        if let season = viewModel.showUnsubscribeConfirm {
-          Task { await viewModel.unsubscribeSeason(season) }
+        if let confirmed = viewModel.showUnsubscribeConfirm {
+          Task { await viewModel.unsubscribeSeason(confirmed) }
         }
       }
     } message: {
-      if let season = viewModel.showUnsubscribeConfirm {
-        Text(viewModel.unsubscribeConfirmationMessage(for: season))
+      if let confirmed = viewModel.showUnsubscribeConfirm {
+        Text(viewModel.unsubscribeConfirmationMessage(for: confirmed))
       }
     }
     .episodeTrialNotice(
@@ -211,6 +211,7 @@ struct SubscribeSeasonContentView: View {
       }
     }
     .task { await viewModel.followEpisodeTrials() }
+    .task { await viewModel.followEpisodeTrialReadiness() }
     .onChange(of: viewModel.errorMessage) { _, newValue in
       if let message = newValue {
         notificationManager.show(message: message, type: .error)

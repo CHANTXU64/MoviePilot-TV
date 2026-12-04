@@ -393,6 +393,9 @@ final class EpisodeTrialService: ObservableObject {
     /// 测试用：把一条凭据记成本机的，订阅面板和季订阅页的测试据此构造“本机正在试看”的订阅。
     func recordCredentialForTesting(_ credential: EpisodeTrialCredential) throws { try store(credential) }
 
+    /// 测试用：直接写一集的进度，订阅页等消费者的测试据此模拟“试看的集入库了”。
+    func setProgressForTesting(_ value: EpisodeTrialProgress?, key: String) { progress[key] = value }
+
     /// 测试用：清掉这个账号保存的凭据和规则，测试结束时不在偏好里留下记录。
     func clearStoredStateForTesting() {
       guard let storageKey else { return }
@@ -1401,7 +1404,7 @@ final class EpisodeTrialService: ObservableObject {
     }
     if wasOrganizing {
       // 整理失败的回执是明确结论，优先于“保留整理中”。
-      if transfer.record?.status == false {
+      if Self.organizationFailed(transfer.record, downloads: downloads) {
         return conclude(key, .concluded(.organizationFailed))
       }
       // 历史读取失败、队列没读成或下载查询失败时保留已确认阶段；
@@ -1423,7 +1426,9 @@ final class EpisodeTrialService: ObservableObject {
       guard owner != nil else { return .submissionUnconfirmed }
       return downloadProgress(key, active: task, operation: operation)
     }
-    if transfer.record?.status == false { return conclude(key, .concluded(.organizationFailed)) }
+    if Self.organizationFailed(transfer.record, downloads: downloads) {
+      return conclude(key, .concluded(.organizationFailed))
+    }
     if let failure = downloads.failure {
       try setMissingSince(nil, for: key)
       throw failure
@@ -1775,6 +1780,12 @@ final class EpisodeTrialService: ObservableObject {
     let downloader: String
     let task: DownloadingInfo
     let isSingleEpisode: Bool
+  }
+
+  /// 可以按整理失败结束试看：整理记录是失败，而且这一轮下载器查成了。下载器暂时没查成时，
+  /// 不知道资源包是不是还在下（还在下的话 MoviePilot 下完会重新整理，见 `checkOrganize`），这一轮不下结论。
+  private static func organizationFailed(_ record: EpisodeTrialHistoryRecord?, downloads: DownloadLookup) -> Bool {
+    record?.status == false && downloads.failure == nil
   }
 
   private struct DownloadLookup {
