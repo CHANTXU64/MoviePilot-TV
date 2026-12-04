@@ -1721,9 +1721,10 @@ class MediaDetailViewModel: ObservableObject {
       Logger.error("检查媒体入库状态失败: \(error)")
       guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return }
       endPendingLibraryJump()
-      // 已经确认的播放目标或剧集来源保持原样；只有都还没定下时才用播放线索重试。
-      if inAppPlaybackTarget == nil, episodePlayback == nil {
-        if offersPlayback, let libraryItemHint {
+      // 已经确认的播放目标或剧集来源保持原样。目标还没定下时占位必须结束；
+      // 只有剧集来源也还没有，才用播放线索重试原核对流程。
+      if inAppPlaybackTarget == nil {
+        if offersPlayback, episodePlayback == nil, let libraryItemHint {
           await publishPlaybackTarget(libraryItemHint, snapshot: snapshot)
         } else {
           endPlayButtonPlaceholderIfNoTarget()
@@ -1755,22 +1756,39 @@ class MediaDetailViewModel: ObservableObject {
       if libraryAppURL != url { libraryAppURL = url }
       libraryJumpState = .ready
     case .unsupported:
-      // 服务器类型确认打不开：收起（包括首帧按未知先给出的 pending）。
-      libraryAppURL = nil
-      libraryJumpState = .hidden
+      // 查询到的另一份条目打不开时，不收回导航时已确认的卡片链接。
+      if !restoreConfirmedNavigationAppLink() {
+        // 服务器类型确认打不开：收起（包括首帧按未知先给出的 pending）。
+        libraryAppURL = nil
+        libraryJumpState = .hidden
+      }
     case .unavailable:
       libraryAppURL = nil
       libraryJumpState = .unavailable
     case .failed:
-      libraryAppURL = nil
-      // 首页带跳转快照时按钮已经显示，取链接失败保留可见的不可用态，不当成按钮没存在过；
-      // 没有快照的旧入口维持原语义：查不到就不显示。
-      libraryJumpState =
-        (libraryJumpSnapshot != nil && jumpSnapshotSupportsAppLink != false) ? .unavailable : .hidden
+      // 取链接失败时，导航时已确认的卡片链接仍然有效，不能变成不可用。
+      if !restoreConfirmedNavigationAppLink() {
+        libraryAppURL = nil
+        // 首页带跳转快照时按钮已经显示，取链接失败保留可见的不可用态，不当成按钮没存在过；
+        // 没有快照的旧入口维持原语义：查不到就不显示。
+        libraryJumpState =
+          (libraryJumpSnapshot != nil && jumpSnapshotSupportsAppLink != false) ? .unavailable : .hidden
+      }
     case .hidden:
       libraryAppURL = nil
       libraryJumpState = .hidden
     }
+  }
+
+  /// 后面查到的另一份条目打不开时，恢复导航时已确认属于当前作品的卡片深链。
+  /// 只有首页按条目自带编号确认过的快照才算数；按同名识别的不算。
+  private func restoreConfirmedNavigationAppLink() -> Bool {
+    guard let snapshot = libraryJumpSnapshot, snapshot.isConfirmedByNavigation,
+      let appLink = snapshot.appLink, jumpSnapshotSupportsAppLink != false
+    else { return false }
+    if libraryAppURL != appLink { libraryAppURL = appLink }
+    libraryJumpState = .ready
+    return true
   }
 
   /// 卡片快照的类型是否支持跳转：nil 表示类型未知（按加载中处理），false 表示确认打不开。
@@ -1812,10 +1830,9 @@ class MediaDetailViewModel: ObservableObject {
       guard let serverType = MediaLibraryAppLink.serverType(named: ref.server, in: servers),
         MediaLibraryAppLink.isSupported(serverType: serverType)
       else { return .unsupported }
-      // 解析不出条目时共享解析器会退回裸 `plex://`（只打开 App 首页），不能当成条目链接发布。
+      // `appURL` 只返回能定位到条目的深链；只能打开 App 首页时按失败处理。
       guard let url = try await apiService.fetchMediaServerPlayLink(itemID: ref.itemID)
-        .appURL(serverType: serverType),
-        !MediaLibraryAppLink.isBarePlexHome(url)
+        .appURL(serverType: serverType)
       else { return .failed }
       return .ready(url)
     } catch is CancellationError {

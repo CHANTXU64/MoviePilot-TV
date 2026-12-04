@@ -3,7 +3,11 @@ import Foundation
 /// 在 tvOS 上打开媒体服务器 App 的深链：媒体库页「跳转媒体库」和详情页已入库条目的跳转按钮共用。
 enum MediaLibraryAppLink {
   enum Outcome: Equatable {
+    /// 能定位到具体条目的深链。
     case url(URL)
+    /// 只能打开 App 首页、定位不到条目（如 Plex 解析不出条目时的 `plex://`）。
+    /// 详情页的跳转按钮不接受它；直接打开媒体服务器 App 的入口可以接受。
+    case appOnly(URL)
     /// 打不开时给用户看的原因。
     case failure(String)
   }
@@ -17,12 +21,6 @@ enum MediaLibraryAppLink {
     default:
       return true
     }
-  }
-
-  /// 只打开 Plex App 首页的 `plex://`：不是条目深链，详情页不能把它当成可跳转的结果。
-  static func isBarePlexHome(_ url: URL) -> Bool {
-    guard url.scheme?.lowercased() == "plex" else { return false }
-    return (url.host ?? "").isEmpty
   }
 
   /// 按 MoviePilot 给的网页链接和条目编号生成 App 深链。
@@ -92,8 +90,10 @@ enum MediaLibraryAppLink {
           finalUrl = deepLinkComponents.url
         }
       }
-      // 降级策略
-      if finalUrl == nil { finalUrl = URL(string: "plex://") }
+      // 解析不出条目时只能打开 Plex 首页，不能当成条目深链。
+      if finalUrl == nil, let home = URL(string: "plex://") {
+        return .appOnly(home)
+      }
 
     case .jellyfin:
       return .failure("Jellyfin 暂不支持在 tvOS 打开媒体")
@@ -134,7 +134,8 @@ struct MediaServerPlayLink: Decodable, Equatable {
   let item_id: FlexibleString?
   let server_id: FlexibleString?
 
-  /// 能在 tvOS 打开时的 App 深链；服务器类型不支持或链接无效时为 nil。
+  /// 能在 tvOS 打开、且能定位到条目的 App 深链；服务器类型不支持、链接无效或只能打开
+  /// App 首页（如裸 `plex://`）时为 nil。
   func appURL(serverType: MediaServerType) -> URL? {
     guard MediaLibraryAppLink.isSupported(serverType: serverType),
       case .url(let url) = MediaLibraryAppLink.resolve(

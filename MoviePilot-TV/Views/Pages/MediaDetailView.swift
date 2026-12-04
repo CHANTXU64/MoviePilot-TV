@@ -434,6 +434,7 @@ struct MediaDetailView: View {
   /// 之后演员重新加载（如页面重新激活时重试空结果）也不会让这一行消失或被换掉。
   @State private var selectedCreditKind: MediaDetailCreditKind = .cast
   /// 第二页「演员 / 职员」行只在第一次翻到第二页时淡入；之后切换演员/职员不再重播。
+  /// 它是第二页首行时（电影常见）第一页底部会露出来，这时直接显示，不能等翻页。
   @State private var creditsRowDidFadeIn = false
   @State private var directorImageAnchorId: Person.ID?
   @State private var actorImageAnchorId: Person.ID?
@@ -2057,10 +2058,17 @@ struct MediaDetailView: View {
     .frame(height: UIScreen.main.bounds.height * 0.94)
   }
 
+  /// 「演员 / 职员」是不是第二页第一个能聚焦的行。是的话第一页底部会露出它，
+  /// 不能等到翻页才显示。
+  private var creditsRowIsFirstVisibleRow: Bool {
+    firstVisibleRow == "credits"
+  }
+
   /// 第二页「演员 / 职员」行第一次可见时淡入一次；之后不再重播。
-  private func revealCreditsRowIfNeeded() {
-    guard showContentPage, !creditsRowDidFadeIn else { return }
-    if reduceMotion {
+  /// 首行直接显示（不淡入），避免第一页底部露出的那一截先是空白。
+  private func revealCreditsRowIfNeeded(animated: Bool = true) {
+    guard !creditsRowDidFadeIn else { return }
+    if !animated || reduceMotion {
       creditsRowDidFadeIn = true
     } else {
       withAnimation(.easeInOut(duration: 0.25)) {
@@ -2207,8 +2215,18 @@ struct MediaDetailView: View {
       .focusLiftRow(cardImageSize: PersonCard.imageSize)
       // 行第一次真正出现在第二页时淡入；之后切换演员/职员、分页补位都不再重播。
       // Reduce Motion 下直接显示，不做透明度动画。
-      .opacity(creditsRowDidFadeIn ? 1 : 0)
-      .onAppear { revealCreditsRowIfNeeded() }
+      .opacity(creditsRowDidFadeIn || creditsRowIsFirstVisibleRow ? 1 : 0)
+      .onAppear {
+        if creditsRowIsFirstVisibleRow {
+          revealCreditsRowIfNeeded(animated: false)
+        } else if showContentPage {
+          revealCreditsRowIfNeeded()
+        }
+      }
+      .onChange(of: creditsRowIsFirstVisibleRow) { _, isFirst in
+        guard isFirst else { return }
+        revealCreditsRowIfNeeded(animated: false)
+      }
       .onChange(of: showContentPage) { _, shown in
         guard shown else { return }
         revealCreditsRowIfNeeded()

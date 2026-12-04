@@ -659,8 +659,7 @@ class HomeViewModel: ObservableObject {
     var appLink: URL?
     if case .url(let url) = MediaLibraryAppLink.resolve(
       serverType: item.server_type, link: item.link, itemID: item.item_id?.value,
-      serverID: item.server_id?.value, rawID: item.raw_id?.value),
-      !MediaLibraryAppLink.isBarePlexHome(url)
+      serverID: item.server_id?.value, rawID: item.raw_id?.value)
     {
       appLink = url
     }
@@ -808,7 +807,7 @@ class HomeViewModel: ObservableObject {
       serverType: item.server_type, link: item.link, itemID: item.item_id?.value,
       serverID: item.server_id?.value, rawID: item.raw_id?.value)
     switch outcome {
-    case .url(let url):
+    case .url(let url), .appOnly(let url):
       openURL(url) { accepted in
         if !accepted { onFailure(MediaLibraryAppLink.openFailureMessage) }
       }

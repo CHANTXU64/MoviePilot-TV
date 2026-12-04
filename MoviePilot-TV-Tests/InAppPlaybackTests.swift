@@ -6665,6 +6665,51 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(PlaybackURLProtocol.stub.requests().count, requestCount, "出栈后不再查入库状态、不连媒体服务器")
   }
 
+  /// 旧核对已写入剧集来源、但播放目标还没查完时被设置刷新取代，新的 /exists 又失败：
+  /// 播放占位必须结束，剧集来源保留。
+  func testExistsFailureAfterEpisodeSourceDoesNotLeavePlayPlaceholder() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    // 媒体服务器的请求永远不回复：旧核对停在读服务器这一步，但不会阻塞 URLProtocol 队列。
+    let heldSession = URLSession(configuration: {
+      let configuration = URLSessionConfiguration.ephemeral
+      configuration.protocolClasses = [HoldEmbyURLProtocol.self]
+      return configuration
+    }())
+    defer { heldSession.invalidateAndCancel() }
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers =
+        "[\(Self.embyServer(name: "emby", host: HoldEmbyURLProtocol.host)),\(Self.embyServer(name: "emby2", host: "emby2.playback-tests.local"))]"
+      $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"s1","server":"emby"}}}"#
+    }
+    let service = makeService()
+    services.append(service)
+    service.makePlaybackCoordinatorForTesting = {
+      PlaybackCoordinator(
+        apiService: $0, mediaServerSession: heldSession,
+        isEnabledInSettings: { true }, tmdbDirectory: OfflineTmdbDirectory())
+    }
+    let detail = MediaInfo(
+      tmdb_id: 100, source: "themoviedb", media_id: "100", title: "长风渡", type: "电视剧")
+    let viewModel = MediaDetailViewModel(
+      detail: detail, apiService: service,
+      libraryItemHint: MediaServerItemRef(itemID: "s1", server: "emby"))
+    XCTAssertTrue(viewModel.showsPlayButtonPlaceholder)
+    viewModel.applyFullDetail(detail)
+
+    try await waitUntil { viewModel.episodePlayback != nil }
+    XCTAssertNil(viewModel.inAppPlaybackTarget, "旧核对还没查到播放目标")
+    XCTAssertTrue(viewModel.showsPlayButtonPlaceholder, "此时仍在核对，占位保留")
+
+    // 新的 /exists 失败取代旧核对；旧任务还停在读媒体服务器。
+    PlaybackURLProtocol.stub.configure { $0.mediaServerExists = "not json" }
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.7")
+    try await waitUntil { !viewModel.showsPlayButtonPlaceholder }
+    XCTAssertEqual(
+      viewModel.episodePlayback?.libraryItem,
+      MediaServerItemRef(itemID: "s1", server: "emby"), "已有剧集来源照常保留")
+    viewModel.cancelForPop()
+  }
+
   /// 最多等 2 秒。
   private func waitUntil(_ condition: () -> Bool) async throws {
     for _ in 0..<200 where !condition() {
@@ -7376,6 +7421,21 @@ extension PlaybackCoordinatorTests {
     XCTAssertLessThan(ContinuousClock.now - cancelled, .seconds(1), "不等查询停下，也不等超时")
     gate.continuation?.resume()
   }
+}
+
+/// 永远不回复的媒体服务器请求：让详情页的旧核对停在连接阶段。
+private final class HoldEmbyURLProtocol: URLProtocol {
+  static let host = "held.playback-tests.local"
+
+  override class func canInit(with request: URLRequest) -> Bool {
+    request.url?.host == host
+  }
+
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {}
+
+  override func stopLoading() {}
 }
 
 @MainActor

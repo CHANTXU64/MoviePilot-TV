@@ -361,6 +361,46 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertEqual(viewModel.libraryAppURL, snapshot.appLink)
   }
 
+  /// /exists 返回另一台服务器的条目、而那台又不支持跳转时，导航时确认过的卡片链接不能被收掉。
+  func testConfirmedSnapshotSurvivesUnsupportedOtherServer() async {
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.mediaServers = Self.embyAndJellyfinServerJSON
+      $0.existsResponse = Self.existsJSON(itemID: "j1", server: "Jellyfin")
+    }
+    let service = makeService()
+    let snapshot = embySnapshot(confirmedByNavigation: true)
+    let viewModel = MediaDetailViewModel(
+      detail: movie(title: "占位电影"),
+      apiService: service,
+      libraryJumpSnapshot: snapshot)
+
+    viewModel.applyFullDetail(movie(title: "占位电影"))
+    await settle()
+
+    XCTAssertEqual(viewModel.libraryJumpState, .ready)
+    XCTAssertEqual(viewModel.libraryAppURL, snapshot.appLink)
+  }
+
+  /// /exists 返回另一台服务器的条目、取那份条目的链接又失败时，已确认的卡片链接同样保留。
+  func testConfirmedSnapshotSurvivesFailedOtherServerLink() async {
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.mediaServers = Self.twoEmbyServersJSON
+      $0.existsResponse = Self.existsJSON(itemID: "e2", server: "Emby2")
+    }
+    let service = makeService()
+    let snapshot = embySnapshot(confirmedByNavigation: true)
+    let viewModel = MediaDetailViewModel(
+      detail: movie(title: "占位电影"),
+      apiService: service,
+      libraryJumpSnapshot: snapshot)
+
+    viewModel.applyFullDetail(movie(title: "占位电影"))
+    await settle()
+
+    XCTAssertEqual(viewModel.libraryJumpState, .ready)
+    XCTAssertEqual(viewModel.libraryAppURL, snapshot.appLink)
+  }
+
   // MARK: - 跳转快照的确认
 
   /// 导航时已确认属于当前作品：首帧可点，不需要再查。
@@ -538,6 +578,10 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
 
   private static let embyServerJSON =
     #"[{"name":"Emby","type":"emby","enabled":true,"config":{"host":"http://127.0.0.1:1","apikey":"key"}}]"#
+  private static let embyAndJellyfinServerJSON =
+    #"[{"name":"Emby","type":"emby","enabled":true,"config":{"host":"http://127.0.0.1:1","apikey":"key"}},{"name":"Jellyfin","type":"jellyfin","enabled":true,"config":{"host":"http://127.0.0.1:1","apikey":"key"}}]"#
+  private static let twoEmbyServersJSON =
+    #"[{"name":"Emby","type":"emby","enabled":true,"config":{"host":"http://127.0.0.1:1","apikey":"key"}},{"name":"Emby2","type":"emby","enabled":true,"config":{"host":"http://127.0.0.1:1","apikey":"key"}}]"#
   private static let plexServerJSON =
     #"[{"name":"Plex","type":"plex","enabled":true,"config":{"host":"http://127.0.0.1:1"}}]"#
 
