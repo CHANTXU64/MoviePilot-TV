@@ -53,6 +53,9 @@ struct SeasonSubscriptionSummary: Equatable, Hashable {
 
   private var member: Member { Member(id: id, episodeGroup: episodeGroup, createdAt: createdAt, owner: owner) }
 
+  /// 这一季的正式订阅只有这一条。
+  var isOnlySeasonMember: Bool { seasonMembers == [member] }
+
   /// 取消时按季删除，会把这一季的正式订阅全部删掉；同季有本机试看时只删这一条。
   var deletesWholeSeason: Bool { !sharesSeasonWithTrial }
 
@@ -382,15 +385,20 @@ class SubscribeSeasonViewModel: ObservableObject {
     // 加载完成后，立即检查每季在媒体服务器中的入库状态
     seasonAvailabilityRevision &+= 1
     let availabilityRevision = seasonAvailabilityRevision
-    try await checkSeasonsStatus(
-      snapshot: snapshot,
-      episodeGroup: load.episodeGroup,
-      preserveVisibleState: false,
-      isCurrent: {
-        self.seasonAvailabilityRevision == availabilityRevision
-          && self.isSeasonLoadOwnerCurrent(load)
-      }
-    )
+    do {
+      try await checkSeasonsStatus(
+        snapshot: snapshot,
+        episodeGroup: load.episodeGroup,
+        preserveVisibleState: false,
+        isCurrent: {
+          self.seasonAvailabilityRevision == availabilityRevision
+            && self.isSeasonLoadOwnerCurrent(load)
+        }
+      )
+    } catch is CancellationError {
+      // 只是被后来的一次入库检查取代（回到前台、试看的集入库）：入库状态由那次写，接着读订阅状态。
+      // 这次加载本身作废时，下面的校验照样中止。
+    }
     try validateSeasonLoad(load, snapshot: snapshot)
 
     // 同时检查各季当前的订阅状态
@@ -680,14 +688,17 @@ class SubscribeSeasonViewModel: ObservableObject {
       let deletesWholeSeason = confirmed.deletesWholeSeason && summary.deletesWholeSeason
       // 确认框里说要删哪些就只删哪些，有变化时不动，让用户重新确认。
       // 只删一条：那条在别处被删了（或删了重建、拿回同一个 ID）、这一季现在显示的是另一条。
-      // 按季删除会把这一季的正式订阅全删掉：比对整季的订阅，别处又建了（或删了）同季的订阅时不能照原样删；
-      // 显示哪一条不影响删除范围，不用比。
+      // 确认的是整季删除：这一季的正式订阅要和确认时一样，别处又建了（或删了）同季的订阅时不能照原样删；
+      // 显示哪一条不影响删除范围，不用比。确认后同季多了本机试看、不能再按季删时，只有这一季只有这一条
+      // 正式订阅才改成删它，否则会留下确认要删的其他订阅。
       // 强刷之后、MoviePilot 执行删除之前别处新建的同季订阅仍会被一起删掉（按季删除在服务器上重新挑选）。
       // 这段只有一次请求的时间，还要别人恰好在这一刻给同一季建了另一个剧集组或另一个账号的订阅，
       // 重新订阅即可恢复；为它改成逐条删除要处理部分删除和权限，按已知情况接受。
       let unchanged =
-        deletesWholeSeason
-        ? summary.seasonMembers == confirmed.seasonMembers : summary.isSameSubscription(as: confirmed)
+        confirmed.deletesWholeSeason
+        ? summary.seasonMembers == confirmed.seasonMembers
+          && (summary.deletesWholeSeason || summary.isOnlySeasonMember)
+        : summary.isSameSubscription(as: confirmed)
       guard unchanged else {
         closeConfirmation()
         errorMessage = "这一季的订阅刚刚有变化，请确认后重新取消"
