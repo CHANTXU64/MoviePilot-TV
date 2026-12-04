@@ -517,7 +517,7 @@ private struct MediaServerSearchMenuItems: View {
         let actionSource = MediaActionSource(
           coordinator: navigationCoordinator, token: navigationSource)
         Task {
-          guard APIService.shared.canAccess(.search) else { return }
+          guard APIService.shared.canAccess(.search), actionSource.isCurrent else { return }
           let sessionSnapshot = APIService.shared.sessionSnapshot()
           // 识别进度只在外部身份查询和 TMDB 识别期间显示；拿到目标后立刻结束，不覆盖后续站点接口耗时。
           // 识别不出来会退回按标题搜索，动作照样完成，所以这里不弹「未识别到此媒体的TMDB信息」：
@@ -529,17 +529,17 @@ private struct MediaServerSearchMenuItems: View {
             source: actionSource,
             sessionSnapshot: sessionSnapshot
           )
-          // 期间换了账号就终止整个操作：不能拿旧账号的媒体标题向新会话发识别请求。
-          guard APIService.shared.isSessionUnchanged(from: sessionSnapshot) else { return }
+          // 期间换了账号或离开原页面就终止整个操作：不再继续读取默认搜索站点。
+          guard APIService.shared.isSessionUnchanged(from: sessionSnapshot), actionSource.isCurrent else { return }
           if let target {
             if let request = await mediaActionHandler.searchResourcesTargetUsingDefaultSites(
-              for: target)
+              for: target, source: actionSource)
             {
               navigationCoordinator.push(request, ifCurrent: navigationSource)
             }
           } else {
             let sites = await SystemViewModel.normalizedDefaultSearchSitesString()
-            guard APIService.shared.isSessionUnchanged(from: sessionSnapshot) else { return }
+            guard APIService.shared.isSessionUnchanged(from: sessionSnapshot), actionSource.isCurrent else { return }
             let request = ResourceSearchRequest(
               keyword: info.title ?? "", type: info.type, area: nil, title: nil, year: nil,
               season: nil, mediaInfo: nil, sites: sites)

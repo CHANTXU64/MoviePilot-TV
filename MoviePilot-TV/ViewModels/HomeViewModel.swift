@@ -570,6 +570,7 @@ class HomeViewModel: ObservableObject {
     for item: MediaServerPlayItem, server: String, using handler: MediaActionHandler,
     source: MediaActionSource?
   ) async -> MediaInfo? {
+    guard source?.isCurrent ?? true else { return nil }
     if trimmedNonEmpty([item.item_id?.value]) == nil {
       let byTitle = ContinueWatchingDisplay.mediaInfo(
         title: item.title, type: item.type, subtitle: item.subtitle)
@@ -577,8 +578,9 @@ class HomeViewModel: ObservableObject {
     }
     let attempt = handler.beginRecognition(source: source)
     defer { handler.endRecognition(attempt) }
+    guard attempt.canPublish else { return nil }
     let info = await continueWatchingMediaInfo(for: item, server: server)
-    guard let info else { return nil }
+    guard let info, attempt.canPublish else { return nil }
     return await handler.getTMDBJumpTarget(for: info, source: source, attempt: attempt)
   }
 
@@ -596,6 +598,7 @@ class HomeViewModel: ObservableObject {
     for item: MediaServerPlayItem, server: String, using handler: MediaActionHandler,
     source: MediaActionSource?
   ) async -> CardDestination? {
+    guard source?.isCurrent ?? true else { return nil }
     var ownedAttempt: MediaActionAttempt?
     defer {
       if let ownedAttempt { handler.endRecognition(ownedAttempt) }
@@ -606,6 +609,7 @@ class HomeViewModel: ObservableObject {
       var resolved = libraryLinks[key]
       if resolved == nil {
         ownedAttempt = handler.beginRecognition(source: source)
+        guard ownedAttempt?.canPublish == true else { return nil }
         var hasEntry = false
         var fresh: ResolvedLibraryLink?
         if let raw = await apiService.sessionScope.playbackCoordinator.libraryItemLinks(
@@ -625,6 +629,7 @@ class HomeViewModel: ObservableObject {
         } else if hasEntry {
           resolved = ResolvedLibraryLink(link: .libraryOnly, isConfirmedByItem: false)
         }
+        guard ownedAttempt?.canPublish == true else { return nil }
       }
       switch resolved?.link {
       case .detail(let tmdbID, let mediaType):
