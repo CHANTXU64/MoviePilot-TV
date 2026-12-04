@@ -1424,7 +1424,7 @@ final class EpisodeTrialService: ObservableObject {
     // 已确认整理中的状态不能先清掉：整理历史暂时读不出来时还要靠它继续 fresh 查库。
     // 只有整理历史读全、队列读成功且下载查询没有失败，才有足够证据退出整理中。
     let wasOrganizing = observations[key]?.reconciled?.stage == .organize
-    let transfer = try await transferRecord(receipt: receipt, target: observation.target, operation: operation)
+    var transfer = try await transferRecord(receipt: receipt, target: observation.target, operation: operation)
     if let record = transfer.record, record.status == true {
       try setMissingSince(nil, for: key)
       confirmLibrary(record.location, key: key, receipt: receipt, request: request)
@@ -1441,6 +1441,18 @@ final class EpisodeTrialService: ObservableObject {
       // 下载器暂时连不上时前台是从队列确认的整理中，也要记到回执上；下载器恢复后不能被季包进度覆盖。
       confirmOrganizing(key: key, receipt: receipt)
       return .organizing
+    }
+    // 要按整理记录写结局（整理失败，或用户在 TV 上删了下载）时，用读完队列之后的记录：先读的历史、后读的队列，
+    // 这一集可能在两次读取之间整理完（包括上次失败后重试成功）并移出了队列。
+    if queue != nil, transfer.record?.status == false || observations[key]?.deletedInTV == true {
+      transfer = try await transferRecord(receipt: receipt, target: observation.target, operation: operation)
+      try operation.check()
+      if let record = transfer.record, record.status == true {
+        try setMissingSince(nil, for: key)
+        confirmLibrary(record.location, key: key, receipt: receipt, request: request)
+        return .waitingForLibrary
+      }
+      if let waiting = confirmedLibraryProgress(key, request: request) { return waiting }
     }
     if wasOrganizing {
       // 整理失败的回执是明确结论，优先于“保留整理中”。
@@ -1479,18 +1491,8 @@ final class EpisodeTrialService: ObservableObject {
       return .submissionUnconfirmed
     }
     if observations[key]?.deletedInTV == true {
-      // 用户在 TV 上删掉了下载，整理队列和整理记录也查不到：不用等查不到下载的期限。
-      // 先读的整理历史、后读的队列，这一集可能刚好在两次读取之间整理完、移出队列：结束前再查一次整理记录。
-      // 这次没查全时不下结论，标记留着，下一轮接着核对。
-      let recheck = try await transferRecord(receipt: receipt, target: observation.target, operation: operation)
-      try operation.check()
-      if let record = recheck.record, record.status == true {
-        try setMissingSince(nil, for: key)
-        confirmLibrary(record.location, key: key, receipt: receipt, request: request)
-        return .waitingForLibrary
-      }
-      if recheck.record?.status == false { return conclude(key, .concluded(.organizationFailed)) }
-      guard recheck.isComplete else { return .waitingForOrganization }
+      // 用户在 TV 上删掉了下载，整理队列和读完队列后补查的整理记录也查不到：不用等查不到下载的期限。
+      // 补查没查全时上面已经返回，标记留着，下一轮接着核对。
       // 只是打开面板时接上的别处下载（用户没按过「试看」）不留结局，只是不再跟。
       guard observation.isOwnTrial else {
         clearObservation(key)

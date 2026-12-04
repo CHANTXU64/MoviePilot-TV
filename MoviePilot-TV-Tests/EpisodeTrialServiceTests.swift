@@ -2237,6 +2237,24 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testRetrySucceedingBetweenHistoryAndQueueReadsIsNotReportedAsOrganizationFailure() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+
+      // 上一次整理失败留下了记录；这一轮读完整理历史后，MoviePilot 重试成功、移出队列，再读队列是空的。
+      backend.organize("target-hash", succeeded: false)
+      backend.organizeRightAfterNextHistoryRead("target-hash")
+      let before = backend.requestLog.count
+      let current = await service.refresh(request)
+      let historyReads = backend.requestLog.dropFirst(before).filter { $0 == "GET history/transfer" }.count
+      XCTAssertEqual(historyReads, 2, "写整理失败前，按读完队列后的整理记录再看一次")
+      XCTAssertEqual(current, .waitingForLibrary, "重试已经成功，不能写“整理失败”")
+      XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
+    }
+  }
+
   func testDeletingADownloadFromElsewhereLeavesNoTrialEnding() async throws {
     // 打开面板时接上的是别的入口在下的这一集，用户没按过「试看」：删掉后只是不再跟，不显示“试看结束”。
     backend.addDownload(hash: "earlier-hash", progress: 30)
