@@ -2057,6 +2057,11 @@ struct MediaDetailView: View {
     firstVisibleRow == "credits"
   }
 
+  /// 「演员 / 职员」行已经显示：淡入过，或者是第二页首行（第一页底部露出来，直接显示）。
+  private var isCreditsRowRevealed: Bool {
+    creditsRowDidFadeIn || creditsRowIsFirstVisibleRow
+  }
+
   /// 第二页「演员 / 职员」行第一次可见时淡入一次；之后不再重播。
   /// 首行直接显示（不淡入），避免第一页底部露出的那一截先是空白。
   private func revealCreditsRowIfNeeded(animated: Bool = true) {
@@ -2207,8 +2212,11 @@ struct MediaDetailView: View {
       .transition(.opacity)
       .focusLiftRow(cardImageSize: PersonCard.imageSize)
       // 行第一次真正出现在第二页时淡入；之后切换演员/职员、分页补位都不再重播。
-      // Reduce Motion 下直接显示，不做透明度动画。
-      .opacity(creditsRowDidFadeIn || creditsRowIsFirstVisibleRow ? 1 : 0)
+      // Reduce Motion 下直接显示，不做透明度动画。还没显示时同时退出焦点和无障碍，
+      // 不让遥控器或 VoiceOver 落到看不见的人物卡上；这时它也不是第二页的首个落点。
+      .opacity(isCreditsRowRevealed ? 1 : 0)
+      .disabled(!isCreditsRowRevealed)
+      .accessibilityHidden(!isCreditsRowRevealed)
       .onAppear {
         if creditsRowIsFirstVisibleRow {
           revealCreditsRowIfNeeded(animated: false)

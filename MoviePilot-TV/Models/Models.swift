@@ -501,6 +501,9 @@ nonisolated struct LibraryJumpSnapshot: Hashable, Sendable {
   /// 详情页的 TMDB 目标就是从这张卡片的入库条目确认出来的，不是按同名识别猜的。
   var isConfirmedByNavigation: Bool
 
+  /// 卡片对应的入库条目。
+  var itemRef: MediaServerItemRef { MediaServerItemRef(itemID: itemID, server: server) }
+
   /// 这份快照是否就是入库查询给出的那条条目（服务器和编号都对得上）。
   func matches(_ ref: MediaServerItemRef) -> Bool {
     guard let server = ref.server else { return false }

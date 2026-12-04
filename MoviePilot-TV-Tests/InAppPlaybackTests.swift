@@ -5581,6 +5581,48 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(guessedTarget.libraryJumpSnapshot?.isConfirmedByNavigation, false)
   }
 
+  /// 按下时现读的片名识别还没回来，读列表先写好了同一张卡（条目这时已经刮到自己的 TMDB 编号）：
+  /// 按下的结果沿用列表的结论，链接和「已确认」来自同一次读取，旧的识别结果不能覆盖进去。
+  func testSlowRecognitionDoesNotOverwriteListedConfirmation() async throws {
+    let (home, _, guessed) = try await makeLatestCardHome(listsLatestItems: false)
+    let gate = DispatchSemaphore(value: 0)
+    PlaybackURLProtocol.stub.configure { $0.mediaDetailGates["/api/v1/media/search"] = gate }
+    defer { gate.signal() }
+
+    let press = Task {
+      await home.cardDestination(for: guessed, server: "a", using: MediaActionHandler(), source: nil)
+    }
+    try await waitUntil {
+      PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/search" }
+    }
+
+    // 识别卡住期间，条目刮到了自己的编号 555，读列表把这张卡写成已确认。
+    let host = "lan.playback-tests.local"
+    let guessedJSON =
+      #"{"id":"800","item_id":"800","title":"同名电影","type":"电影","link":"http://\#(host)/web/index.html#!/item?id=800&serverId=srv","server_id":"srv","server_type":"emby"}"#
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(host)|800"] = Self.movie(id: "800", tmdb: "555")
+      $0.mediaDetails["/api/v1/mediaserver/latest"] = "[\(guessedJSON)]"
+    }
+    await home.refreshData(includeContinueWatching: false)
+    try await waitUntil {
+      home.libraryLink(for: guessed, server: "a") == .detail(tmdbID: 555, mediaType: "电影")
+    }
+
+    gate.signal()
+    let target = try detailTarget(await press.value)
+    XCTAssertEqual(target.tmdb_id, 555, "沿用读列表写好的结论")
+    XCTAssertEqual(target.libraryJumpSnapshot?.isConfirmedByNavigation, true)
+    XCTAssertEqual(
+      home.libraryLink(for: guessed, server: "a"), .detail(tmdbID: 555, mediaType: "电影"),
+      "旧的识别结果不能覆盖进缓存")
+
+    let again = try await detailTarget(
+      home.cardDestination(for: guessed, server: "a", using: MediaActionHandler(), source: nil))
+    XCTAssertEqual(again.tmdb_id, 555)
+    XCTAssertEqual(again.libraryJumpSnapshot?.isConfirmedByNavigation, true)
+  }
+
   /// 一台 Emby（a）上两张「最近添加」卡：731 自带 TMDB 222，800 没有编号、片名能识别成 TMDB 444。
   /// `listsLatestItems` 为 true 时「最近添加」接口返回这两张卡，读列表时就把链接读好。
   private func makeLatestCardHome(listsLatestItems: Bool) async throws
@@ -7633,6 +7675,8 @@ private final class PlaybackStub: @unchecked Sendable {
     var mediaDetails: [String: String] = [:]
     /// 卡住 MoviePilot 媒体详情的查询
     var mediaDetailGate: DispatchSemaphore?
+    /// 只卡住 `mediaDetails` 里某一个路径（如按片名识别的搜索），其余照常回
+    var mediaDetailGates: [String: DispatchSemaphore] = [:]
     /// MoviePilot `/mediaserver/exists` 的回包
     var mediaServerExists = #"{"success":true,"data":{"item":{}}}"#
     /// MoviePilot `/mediaserver/play/{itemid}` 的回包；nil 时 404。
@@ -7747,7 +7791,7 @@ private final class PlaybackURLProtocol: URLProtocol {
       } else if url.path.hasPrefix("/api/v1/mediaserver/play/"), let play = scenario.mediaServerPlay {
         respond(200, play, after: scenario.mediaServerPlayGate)
       } else if let detail = scenario.mediaDetails[url.path] {
-        respond(200, detail, after: scenario.mediaDetailGate)
+        respond(200, detail, after: scenario.mediaDetailGates[url.path] ?? scenario.mediaDetailGate)
       } else {
         respond(404, "{}")
       }
