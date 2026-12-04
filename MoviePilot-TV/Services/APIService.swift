@@ -2356,8 +2356,8 @@ class APIService: ObservableObject {
   private func cachedTmdbArtwork(tmdbID: Int, type: String?) async throws -> TmdbArtwork {
     try await sessionCachedValue(sessionScope.tmdbArtworkCache, key: "\(type ?? "")|\(tmdbID)") {
       let media = MediaInfo(tmdb_id: tmdbID, source: "themoviedb", media_id: String(tmdbID), type: type)
-      // 只要两个图片路径：整份详情不进详情缓存（补图的请求地址不带片名，详情页也共用不上）。
-      let detail = try await self.fetchMediaDetail(media: media, cachesDetail: false)
+      // 只要两个图片路径：详情页读过的详情直接用，没有时请求但整份详情不留在详情缓存里。
+      let detail = try await self.fetchMediaDetail(media: media, storesInDetailCache: false)
       return TmdbArtwork(posterPath: detail.poster_path, backdropPath: detail.backdrop_path)
     }
   }
@@ -3689,10 +3689,10 @@ class APIService: ObservableObject {
   ///
   /// 结果在会话内共享 12 小时（读取不续期）：详情页预载、播放元数据查询和 Top Shelf 按同一请求地址共用。
   /// 请求需要登录态，所以缓存只在会话内存里，换账号随作用域拆除；不能显示的空详情不缓存。
-  /// 每条详情带着整份原始回包，占内存不小：只取个别字段的入口（例如补海报）传 `cachesDetail: false`，
-  /// 只把要用的字段记进自己的小缓存。
+  /// 每条详情带着整份原始回包，占内存不小：只取个别字段的入口（例如补海报）传 `storesInDetailCache: false`，
+  /// 已有缓存照读，没有时请求但不写入，只把要用的字段记进自己的小缓存。
   func fetchMediaDetail(
-    media: MediaInfo, forceRefresh: Bool = false, cachesDetail: Bool = true
+    media: MediaInfo, forceRefresh: Bool = false, storesInDetailCache: Bool = true
   ) async throws -> MediaInfo {
     guard media.identity != nil else {
       // 遵循 Vue 逻辑，如果无法生成媒体身份，则不发起请求，并可能导致上层视图显示“无数据”。
@@ -3709,7 +3709,11 @@ class APIService: ObservableObject {
       media: media,
       extraParams: params
     )
-    guard cachesDetail else {
+    guard storesInDetailCache else {
+      // v3 的详情请求不带片名，补图和详情页可能是同一个地址：详情页已经读过就直接用。
+      if !forceRefresh, let cached = sessionScope.mediaDetailCache.cachedValue(for: endpoint) {
+        return cached
+      }
       let data = try await makeRequest(endpoint: endpoint)
       return try await decodeOrUnwrap(MediaInfo.self, from: data)
     }
