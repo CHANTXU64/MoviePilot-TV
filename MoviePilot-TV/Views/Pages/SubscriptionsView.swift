@@ -135,12 +135,14 @@ struct SubscriptionsView: View {
     // 订阅列表的 navigationMediaInfo() 不含海报（poster_path 为 nil），
     // 必须显式携带订阅海报，否则冷加载阶段详情背景没有海报兜底。
     let sourceToken = navigationCoordinator.sourceToken()
+    let posterSources = MediaDetailPlaceholderImage.subscribePosterSources(for: subscribe)
     Task { @MainActor in
       await mediaActionHandler.openMediaDetail(
         subscribe.navigationMediaInfo(),
         in: navigationCoordinator,
         sourceToken: sourceToken,
-        loadingPosterURL: subscribe.imageURLs.poster
+        loadingPosterURL: subscribe.imageURLs.poster,
+        sourcePosterSources: posterSources
       )
     }
   }
@@ -149,7 +151,8 @@ struct SubscriptionsView: View {
   private func navigateToSourceDetail(for subscribe: Subscribe) {
     navigationCoordinator.push(
       subscribe.navigationMediaInfo(),
-      loadingPosterURL: subscribe.imageURLs.poster
+      loadingPosterURL: subscribe.imageURLs.poster,
+      sourcePosterSources: MediaDetailPlaceholderImage.subscribePosterSources(for: subscribe)
     )
   }
 

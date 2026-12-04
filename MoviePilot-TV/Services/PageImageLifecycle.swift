@@ -105,6 +105,8 @@ final class PageImageLifecycle: ObservableObject {
   @Published private(set) var detailBackdropPresentation: MediaDetailBackdropPresentation = .initial
   private weak var detailImageService: APIService?
   private var backgroundRequest: MediaDetailBackgroundRequest?
+  private var entryPosterConfiguration: String?
+  private var entryPosterSources: [MediaDetailEntryPosterSource] = []
   private var entryPosterURLs: [URL] = []
   private var requestedPosterURLs: [URL] = []
   private var preparedEntryPoster: UIImage?
@@ -113,19 +115,64 @@ final class PageImageLifecycle: ObservableObject {
   private var detailPosterTask: Task<Void, Never>?
 
   fileprivate func prepareDetailPoster(
+    sources: [MediaDetailEntryPosterSource],
     urls: [URL], cardPoster: UIImage?, apiService: APIService, startsMediaLoad: Bool
   ) {
     detailImageService = apiService
+    entryPosterConfiguration = apiService.imageConfigurationIdentity
+    entryPosterSources = sources
     entryPosterURLs = urls
-    guard startsMediaLoad || urls.first?.isFileURL == true else { return }
-    detailPlaceholder = cardPoster
-      ?? MediaDetailPlaceholderImage.cachedImage(for: urls, apiService: apiService)
-      ?? MediaDetailPlaceholderImage.localThumbnail(for: urls)
-    startEntryPosterLoad()
+    if let cardPoster {
+      detailPlaceholder = cardPoster
+      return
+    }
+    if startsMediaLoad,
+      let cached = MediaDetailPlaceholderImage.cachedImage(for: urls, apiService: apiService)
+    {
+      detailPlaceholder = cached
+      return
+    }
+    if let local = MediaDetailPlaceholderImage.localThumbnail(for: urls) {
+      detailPlaceholder = local
+      return
+    }
+    if startsMediaLoad {
+      loadDetailPoster(urls: entryPosterURLs)
+    }
+  }
+
+  /// 按最新图片配置重算入口海报候选；只有地址确实变化时才失效旧请求与已备好的旧图，
+  /// 地址不变时继续复用在途请求。
+  @discardableResult
+  private func refreshEntryPosterSources(for configuration: String) -> Bool {
+    guard entryPosterConfiguration != configuration else { return false }
+    entryPosterConfiguration = configuration
+    guard let detailImageService else { return false }
+    let refreshedEntryURLs = MediaDetailPlaceholderImage.resolveURLs(
+      from: entryPosterSources, using: detailImageService)
+    guard refreshedEntryURLs != entryPosterURLs else { return false }
+    entryPosterURLs = refreshedEntryURLs
+    resetDetailPosterLoad()
+    return true
   }
 
   fileprivate func startEntryPosterLoad() {
-    guard detailPlaceholder == nil, finalPosterFallbackURLs == nil else { return }
+    guard !isRemoved else { return }
+    if let detailImageService {
+      refreshEntryPosterSources(for: detailImageService.imageConfigurationIdentity)
+    }
+    guard detailBackdropPresentation == .initial, detailPlaceholder == nil,
+      finalPosterFallbackURLs == nil,
+      detailPosterTask == nil, preparedEntryPoster == nil,
+      requestedPosterURLs != entryPosterURLs
+    else { return }
+    if let detailImageService,
+      let cached = MediaDetailPlaceholderImage.cachedImage(
+        for: entryPosterURLs, apiService: detailImageService)
+    {
+      detailPlaceholder = cached
+      return
+    }
     loadDetailPoster(urls: entryPosterURLs)
   }
 
@@ -133,10 +180,25 @@ final class PageImageLifecycle: ObservableObject {
     guard !isRemoved else { return }
     let previousBackdrop = backgroundRequest?.backdrop
     backgroundRequest = request
-    if let previousBackdrop, previousBackdrop != request.backdrop {
-      if previousBackdrop.configuration != request.backdrop.configuration || finalPosterFallbackURLs != nil {
-        resetDetailPosterLoad()
+
+    // 设置可能在导航入栈后、详情首次提交背景状态前就已经刷新；
+    // 与延后启动共用同一套重算与失效逻辑，避免两处状态脱节。
+    let entryURLsChanged = refreshEntryPosterSources(for: request.backdrop.configuration)
+
+    if !entryURLsChanged, let previousBackdrop, previousBackdrop != request.backdrop,
+      finalPosterFallbackURLs != nil, !request.revealsPosterWithoutBackdrop
+    {
+      // 新配置或新详情带来了大图候选，但入口地址本身不变：只撤回旧详情回退，
+      // 保留仍在读或已备好的入口海报，等新大图真正失败时再显示。
+      if requestedPosterURLs != entryPosterURLs {
+        detailPosterTask?.cancel()
+        detailPosterTask = nil
+        requestedPosterURLs = entryPosterURLs
       }
+      finalPosterFallbackURLs = nil
+    }
+
+    if let previousBackdrop, previousBackdrop != request.backdrop {
       // 从第二页返回时继续等当前大图。新请求的结果决定何时结束等待。
       if detailBackdropPresentation == .displayed
         || (detailBackdropPresentation == .restoring && request.backdrop.url == nil)
@@ -146,6 +208,9 @@ final class PageImageLifecycle: ObservableObject {
     }
     if request.revealsPosterWithoutBackdrop || finalPosterFallbackURLs != nil {
       revealFinalDetailPoster(urls: request.posterURLs)
+    } else if entryURLsChanged, request.allowsRequests {
+      // 入口候选地址随配置更新后，若仍处于首屏等待且允许发起请求，立即按新地址查缓存并开始预读。
+      startEntryPosterLoad()
     }
   }
 
@@ -941,16 +1006,17 @@ final class ImageNavigationCoordinator: ObservableObject {
   @discardableResult
   func push(
     _ media: MediaInfo,
-    loadingPosterURL: URL? = nil
+    loadingPosterURL: URL? = nil,
+    sourcePosterSources: [MediaDetailEntryPosterSource] = []
   ) -> ImageNavigationEntry {
-    push(.media(media), loadingPosterURL: loadingPosterURL)
+    push(.media(media), loadingPosterURL: loadingPosterURL, sourcePosterSources: sourcePosterSources)
   }
 
   @discardableResult
   func push(
     _ media: MediaInfo,
     loadingPosterURL: URL? = nil,
-    sourcePosterURLs: [URL] = [],
+    sourcePosterSources: [MediaDetailEntryPosterSource] = [],
     ifCurrent source: ImageNavigationSourceToken,
     awaitsTargetResolution: Bool = false
   ) -> ImageNavigationEntry? {
@@ -958,7 +1024,7 @@ final class ImageNavigationCoordinator: ObservableObject {
     return push(
       .media(media),
       loadingPosterURL: loadingPosterURL,
-      sourcePosterURLs: sourcePosterURLs,
+      sourcePosterSources: sourcePosterSources,
       awaitsTargetResolution: awaitsTargetResolution
     )
   }
@@ -1054,14 +1120,14 @@ final class ImageNavigationCoordinator: ObservableObject {
   private func push(
     _ route: ImageNavigationRoute,
     loadingPosterURL: URL? = nil,
-    sourcePosterURLs: [URL] = [],
+    sourcePosterSources: [MediaDetailEntryPosterSource] = [],
     awaitsTargetResolution: Bool = false
   ) -> ImageNavigationEntry {
     let entry = ImageNavigationEntry(route: route, loadingPosterURL: loadingPosterURL)
     append(
       entry,
       startsMediaLoad: true,
-      sourcePosterURLs: sourcePosterURLs,
+      sourcePosterSources: sourcePosterSources,
       awaitsTargetResolution: awaitsTargetResolution
     )
     return entry
@@ -1070,7 +1136,7 @@ final class ImageNavigationCoordinator: ObservableObject {
   private func append(
     _ entry: ImageNavigationEntry,
     startsMediaLoad: Bool,
-    sourcePosterURLs: [URL] = [],
+    sourcePosterSources: [MediaDetailEntryPosterSource] = [],
     awaitsTargetResolution: Bool = false
   ) {
     guard !isRetired else { return }
@@ -1079,7 +1145,7 @@ final class ImageNavigationCoordinator: ObservableObject {
       entry,
       startsMediaLoad: startsMediaLoad,
       sourceLifecycle: sourceLifecycle,
-      sourcePosterURLs: sourcePosterURLs,
+      sourcePosterSources: sourcePosterSources,
       awaitsTargetResolution: awaitsTargetResolution
     )
     path.append(entry)
@@ -1089,7 +1155,7 @@ final class ImageNavigationCoordinator: ObservableObject {
     _ entry: ImageNavigationEntry,
     startsMediaLoad: Bool,
     sourceLifecycle: PageImageLifecycle? = nil,
-    sourcePosterURLs: [URL] = [],
+    sourcePosterSources: [MediaDetailEntryPosterSource] = [],
     awaitsTargetResolution: Bool = false
   ) {
     entries.append(entry)
@@ -1100,10 +1166,20 @@ final class ImageNavigationCoordinator: ObservableObject {
     if case .media(let media) = entry.route, media.shouldPreloadDetail {
       let images = media.imageURLs
       let entryPoster = entry.loadingPosterURL ?? images.poster
-      let defaultPosterURLs = MediaDetailPlaceholderImage.urls(
-        primary: entryPoster, fallback: entryPoster == images.poster ? images.posterFallback : nil)
-      let posterURLs = sourcePosterURLs + defaultPosterURLs.filter { !sourcePosterURLs.contains($0) }
+      var posterSources = sourcePosterSources
+      var posterURLs = MediaDetailPlaceholderImage.resolveURLs(
+        from: posterSources, using: apiService)
+      for source in MediaDetailPlaceholderImage.posterSources(
+        for: media, explicitPosterURL: entryPoster, using: apiService)
+      {
+        let newURLs = source.resolveURLs(using: apiService).filter { !posterURLs.contains($0) }
+        if !newURLs.isEmpty {
+          posterSources.append(source)
+          posterURLs.append(contentsOf: newURLs)
+        }
+      }
       lifecycle.prepareDetailPoster(
+        sources: posterSources,
         urls: posterURLs,
         cardPoster: sourceLifecycle?.detailPosterFromCard(for: posterURLs, apiService: apiService),
         apiService: apiService, startsMediaLoad: startsMediaLoad)

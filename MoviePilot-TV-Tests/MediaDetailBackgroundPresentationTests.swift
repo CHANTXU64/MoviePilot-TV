@@ -85,6 +85,25 @@ final class MediaDetailBackgroundPresentationTests: XCTestCase {
       )
     }
   }
+
+  func testRestoringBackdropInstallsImmediatelyWithoutInnerFade() {
+    let defaultDuration = MediaDetailView.heroBackdropFadeDuration
+    XCTAssertEqual(
+      MediaDetailBackgroundPresentation.backdropInstallFadeDuration(
+        defaultFadeDuration: defaultDuration, presentation: .initial),
+      defaultDuration
+    )
+    XCTAssertEqual(
+      MediaDetailBackgroundPresentation.backdropInstallFadeDuration(
+        defaultFadeDuration: defaultDuration, presentation: .displayed),
+      defaultDuration
+    )
+    XCTAssertEqual(
+      MediaDetailBackgroundPresentation.backdropInstallFadeDuration(
+        defaultFadeDuration: defaultDuration, presentation: .restoring),
+      0
+    )
+  }
 }
 
 @MainActor
@@ -149,7 +168,11 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
     let card = decodedCard(at: thumbnail, in: coordinator.rootLifecycle, service: service)
     let target = MediaInfo(tmdb_id: 456, source: "themoviedb", title: "媒体库详情", type: "电影")
     let entry = try XCTUnwrap(coordinator.push(
-      target, loadingPosterURL: original, sourcePosterURLs: [thumbnail],
+      target, loadingPosterURL: original,
+      sourcePosterSources: [
+        .mediaServer(image: origin, useCookies: true, cardPosterPixelWidth: width),
+        .mediaServer(image: origin, useCookies: true, cardPosterPixelWidth: nil),
+      ],
       ifCurrent: coordinator.sourceToken()))
     let lifecycle = coordinator.lifecycle(for: entry)
     let placeholder = try XCTUnwrap(lifecycle.detailPlaceholder)
@@ -173,12 +196,21 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
     let coordinator = ImageNavigationCoordinator(apiService: service)
     coordinator.setStackForeground(true)
     defer { coordinator.retire() }
-    let fallback = temporaryPosterURL()
+    let missingImage = "https://media.example.invalid/\(UUID().uuidString).jpg"
+    let fallbackPath = "https://image.tmdb.org/t/p/original/\(UUID().uuidString).jpg"
+    let fallback = try XCTUnwrap(service.getPosterImageUrl(posterPath: fallbackPath))
     let card = decodedCard(at: fallback, in: coordinator.rootLifecycle, service: service)
     defer { card.cancel() }
     let target = MediaInfo(tmdb_id: 456, source: "themoviedb", title: "媒体库详情", type: "电影")
     let entry = try XCTUnwrap(coordinator.push(
-      target, loadingPosterURL: temporaryPosterURL(), sourcePosterURLs: [temporaryPosterURL(), fallback],
+      target, loadingPosterURL: service.getMediaServerPosterImageURL(image: missingImage, useCookies: true),
+      sourcePosterSources: [
+        .mediaServer(
+          image: missingImage, useCookies: true,
+          cardPosterPixelWidth: MediaCard.posterThumbnailMaxWidth(for: MediaCard.defaultPosterSize)),
+        .mediaPoster(fallbackPath),
+        .mediaServer(image: missingImage, useCookies: true, cardPosterPixelWidth: nil),
+      ],
       ifCurrent: coordinator.sourceToken()))
     XCTAssertNotNil(coordinator.lifecycle(for: entry).detailPlaceholder)
   }
@@ -479,6 +511,427 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
     XCTAssertTrue(lifecycle.detailPlaceholder === poster, "详情失败后本地入口海报就是最终画面")
   }
 
+  func testUnchangedEntryPosterSurvivesMediaServerThumbnailConfigurationRefresh() async throws {
+    let oldConfiguration = ImageDownloader.default.sessionConfiguration
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [EntryPosterGateURLProtocol.self]
+    ImageDownloader.default.sessionConfiguration = configuration
+    let firstRequest = expectation(description: "入口海报已发出首个请求")
+    let gate = EntryPosterGate(
+      imageData: try XCTUnwrap(makePoster(size: CGSize(width: 200, height: 320)).pngData()),
+      firstRequest: firstRequest
+    )
+    EntryPosterGateURLProtocol.gate = gate
+    defer {
+      gate.release()
+      EntryPosterGateURLProtocol.gate = nil
+      ImageDownloader.default.sessionConfiguration = oldConfiguration
+    }
+
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "https://mp.example.invalid"
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.5")
+    let initialConfiguration = service.imageConfigurationIdentity
+
+    let posterPath = "https://\(EntryPosterGateURLProtocol.host)/\(UUID().uuidString).png"
+    let posterURL = try XCTUnwrap(URL(string: posterPath))
+    let cache = KingfisherManager.shared.cache
+    let cacheKey = service.imageSource(for: posterURL).cacheKey
+    let processor = MediaDetailPlaceholderImage.processor.identifier
+    defer { cache.removeImage(forKey: cacheKey, processorIdentifier: processor) }
+
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackForeground(true)
+    defer { coordinator.retire() }
+    let source = MediaInfo(
+      anilist_id: 100, source: "anilist", title: "AniList", type: "电视剧", poster_path: posterPath)
+    let target = MediaActionHandler.tmdbJumpTarget(for: source, tmdbId: 456)
+    let entry = try XCTUnwrap(coordinator.push(
+      target, loadingPosterURL: posterURL,
+      sourcePosterSources: MediaDetailPlaceholderImage.posterSources(for: source, using: service),
+      ifCurrent: coordinator.sourceToken()))
+    let lifecycle = coordinator.lifecycle(for: entry)
+    lifecycle.updateDetailBackground(MediaDetailBackgroundRequest(
+      configuration: initialConfiguration, backdropURL: nil, posterURLs: [],
+      allowsRequests: true, hasResolvedDetail: false, detailFailed: false, hasLocalBackground: false))
+
+    await fulfillment(of: [firstRequest], timeout: 5)
+
+    // 仅媒体服务器缩略图能力变化（后端版本从 v3.2.5 更新为 v3.2.9），AniList 入口海报地址未变。
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    let updatedConfiguration = service.imageConfigurationIdentity
+    XCTAssertNotEqual(updatedConfiguration, initialConfiguration)
+    lifecycle.updateDetailBackground(MediaDetailBackgroundRequest(
+      configuration: updatedConfiguration, backdropURL: nil, posterURLs: [],
+      allowsRequests: true, hasResolvedDetail: false, detailFailed: false, hasLocalBackground: false))
+
+    // 随后目标详情失败且无自己的图片，页面应继续等待并显示仍在读取的 AniList 入口海报。
+    let posterShown = expectation(description: "配置刷新后地址不变的入口海报继续完成并显示")
+    let observer = lifecycle.$detailPlaceholder.compactMap { $0 }.first().sink { _ in posterShown.fulfill() }
+    lifecycle.updateDetailBackground(MediaDetailBackgroundRequest(
+      configuration: updatedConfiguration, backdropURL: nil, posterURLs: [],
+      allowsRequests: true, hasResolvedDetail: false, detailFailed: true, hasLocalBackground: false))
+    gate.release()
+    await fulfillment(of: [posterShown], timeout: 5)
+    withExtendedLifetime(observer) {}
+
+    XCTAssertNotNil(lifecycle.detailPlaceholder, "入口海报地址未变时不应丢弃占位退回纯色底")
+    XCTAssertEqual(gate.requestCount, 1, "正在读取的入口海报不应被取消重发")
+    XCTAssertEqual(gate.cancelCount, 0)
+  }
+
+  func testConfigurationChangeReResolvesEntryPosterForUpdatedImageCache() async throws {
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "https://mp.example.invalid"
+    service.useImageCache = false
+    let initialConfiguration = service.imageConfigurationIdentity
+
+    let posterPath = "https://image.tmdb.org/t/p/original/\(UUID().uuidString).jpg"
+    let oldDirectURL = try XCTUnwrap(service.getPosterImageUrl(posterPath: posterPath))
+    let cache = KingfisherManager.shared.cache
+    let processor = MediaDetailPlaceholderImage.processor.identifier
+    let oldKey = service.imageSource(for: oldDirectURL).cacheKey
+    try await cache.store(makePoster(size: CGSize(width: 200, height: 320)), forKey: oldKey, processorIdentifier: processor)
+    defer { cache.removeImage(forKey: oldKey, processorIdentifier: processor) }
+    try await cache.removeImage(forKey: oldKey, processorIdentifier: processor, fromDisk: false)
+
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackForeground(true)
+    defer { coordinator.retire() }
+    let source = MediaInfo(
+      douban_id: "123", source: "douban", title: "豆瓣来源", type: "电影", poster_path: posterPath)
+    let target = MediaActionHandler.tmdbJumpTarget(for: source, tmdbId: 456)
+    let entry = try XCTUnwrap(coordinator.push(
+      target, loadingPosterURL: oldDirectURL,
+      sourcePosterSources: MediaDetailPlaceholderImage.posterSources(for: source, using: service),
+      ifCurrent: coordinator.sourceToken()))
+    let lifecycle = coordinator.lifecycle(for: entry)
+
+    let oldRequest = backgroundRequest(configuration: initialConfiguration, backdropURL: temporaryPosterURL())
+    lifecycle.updateDetailBackground(oldRequest)
+    lifecycle.detailBackdropDidDisplay(for: oldRequest.backdrop)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .displayed)
+    XCTAssertNil(lifecycle.detailPlaceholder)
+
+    // 开启图片代理后，同一来源按新配置重算为代理地址；目标无图时使用新代理入口海报。
+    service.useImageCache = true
+    let newProxiedURL = try XCTUnwrap(service.getPosterImageUrl(posterPath: posterPath))
+    XCTAssertNotEqual(newProxiedURL, oldDirectURL)
+    let newKey = service.imageSource(for: newProxiedURL).cacheKey
+    try await cache.store(makePoster(size: CGSize(width: 600, height: 400)), forKey: newKey, processorIdentifier: processor)
+    defer { cache.removeImage(forKey: newKey, processorIdentifier: processor) }
+    try await cache.removeImage(forKey: newKey, processorIdentifier: processor, fromDisk: false)
+
+    let posterShown = expectation(description: "配置切换后按新代理地址重新加载入口海报")
+    let observer = lifecycle.$detailPlaceholder.compactMap { $0 }.first().sink { _ in posterShown.fulfill() }
+    lifecycle.updateDetailBackground(backgroundRequest(
+      configuration: service.imageConfigurationIdentity, backdropURL: nil, posterURLs: []))
+    await fulfillment(of: [posterShown], timeout: 5)
+    withExtendedLifetime(observer) {}
+
+    let placeholder = try XCTUnwrap(lifecycle.detailPlaceholder)
+    XCTAssertGreaterThan(placeholder.size.width, placeholder.size.height, "应加载重算后的新代理地址，而非旧直连地址缓存")
+  }
+
+  func testConfigurationChangeBeforeFirstBackgroundUpdateReResolvesEntryPoster() async throws {
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "https://mp.example.invalid"
+    let posterPath = "https://image.tmdb.org/t/p/original/\(UUID().uuidString).jpg"
+    let cache = KingfisherManager.shared.cache
+    let processor = MediaDetailPlaceholderImage.processor.identifier
+
+    // 预先在磁盘缓存中为旧直连地址（竖图）与新代理地址（横图）分别写入不同比例的图片。
+    service.useImageCache = false
+    let oldDirectURL = try XCTUnwrap(service.getPosterImageUrl(posterPath: posterPath))
+    let oldKey = service.imageSource(for: oldDirectURL).cacheKey
+    try await cache.store(makePoster(size: CGSize(width: 200, height: 320)), forKey: oldKey, processorIdentifier: processor)
+    defer { cache.removeImage(forKey: oldKey, processorIdentifier: processor) }
+    try await cache.removeImage(forKey: oldKey, processorIdentifier: processor, fromDisk: false)
+
+    service.useImageCache = true
+    let newProxiedURL = try XCTUnwrap(service.getPosterImageUrl(posterPath: posterPath))
+    XCTAssertNotEqual(newProxiedURL, oldDirectURL)
+    let newKey = service.imageSource(for: newProxiedURL).cacheKey
+    try await cache.store(makePoster(size: CGSize(width: 600, height: 400)), forKey: newKey, processorIdentifier: processor)
+    defer { cache.removeImage(forKey: newKey, processorIdentifier: processor) }
+    try await cache.removeImage(forKey: newKey, processorIdentifier: processor, fromDisk: false)
+
+    // 入栈时仍处于旧配置（关闭图片代理）。
+    service.useImageCache = false
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackForeground(true)
+    defer { coordinator.retire() }
+    let source = MediaInfo(
+      douban_id: "123", source: "douban", title: "豆瓣来源", type: "电影", poster_path: posterPath)
+    let target = MediaActionHandler.tmdbJumpTarget(for: source, tmdbId: 456)
+    let entry = try XCTUnwrap(coordinator.push(
+      target, loadingPosterURL: oldDirectURL,
+      sourcePosterSources: MediaDetailPlaceholderImage.posterSources(for: source, using: service),
+      ifCurrent: coordinator.sourceToken()))
+    let lifecycle = coordinator.lifecycle(for: entry)
+    XCTAssertNil(lifecycle.detailPlaceholder)
+
+    // 在详情首次提交背景状态（previousBackdrop == nil）之前就切换图片代理。
+    service.useImageCache = true
+    let posterShown = expectation(description: "首帧前配置已变化时按新代理地址加载入口海报")
+    let observer = lifecycle.$detailPlaceholder.compactMap { $0 }.first().sink { _ in posterShown.fulfill() }
+    lifecycle.updateDetailBackground(backgroundRequest(
+      configuration: service.imageConfigurationIdentity, backdropURL: nil, posterURLs: []))
+    await fulfillment(of: [posterShown], timeout: 5)
+    withExtendedLifetime(observer) {}
+
+    let placeholder = try XCTUnwrap(lifecycle.detailPlaceholder)
+    XCTAssertGreaterThan(placeholder.size.width, placeholder.size.height, "首次背景更新前配置变化也应重算入口地址，不能沿用旧直连缓存")
+  }
+
+  func testDeferredStartAfterConfigurationChangeCancelsStaleRequestAndLoadsUpdatedURL() async throws {
+    let oldConfiguration = ImageDownloader.default.sessionConfiguration
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [EntryPosterGateURLProtocol.self]
+    ImageDownloader.default.sessionConfiguration = configuration
+
+    let portraitData = try XCTUnwrap(makePoster(size: CGSize(width: 200, height: 320)).pngData())
+    let landscapeData = try XCTUnwrap(makePoster(size: CGSize(width: 600, height: 400)).pngData())
+    let firstRequest = expectation(description: "初始旧地址已发出首个请求")
+    let secondRequest = expectation(description: "延后启动看到新配置后立即发出新代理地址请求")
+    let firstCancel = expectation(description: "旧地址的在途请求被取消")
+    let gate = EntryPosterGate(
+      imageData: portraitData,
+      firstRequest: firstRequest,
+      secondRequest: secondRequest,
+      firstCancel: firstCancel,
+      imageDataForURL: { url in
+        url.path.contains("/api/v1/system/cache/image") ? landscapeData : portraitData
+      }
+    )
+    EntryPosterGateURLProtocol.gate = gate
+    defer {
+      gate.release()
+      EntryPosterGateURLProtocol.gate = nil
+      ImageDownloader.default.sessionConfiguration = oldConfiguration
+    }
+
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "https://\(EntryPosterGateURLProtocol.host)"
+    service.useImageCache = false
+    let posterPath = "https://\(EntryPosterGateURLProtocol.host)/\(UUID().uuidString).png"
+    let oldDirectURL = try XCTUnwrap(service.getPosterImageUrl(posterPath: posterPath))
+    let cache = KingfisherManager.shared.cache
+    let processor = MediaDetailPlaceholderImage.processor.identifier
+    let oldKey = service.imageSource(for: oldDirectURL).cacheKey
+    defer { cache.removeImage(forKey: oldKey, processorIdentifier: processor) }
+
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackForeground(true)
+    defer { coordinator.retire() }
+    let source = MediaInfo(
+      anilist_id: 100, source: "anilist", title: "AniList", type: "电视剧", poster_path: posterPath)
+    let target = MediaActionHandler.tmdbJumpTarget(for: source, tmdbId: 456)
+    let entry = try XCTUnwrap(coordinator.push(
+      target, loadingPosterURL: oldDirectURL,
+      sourcePosterSources: MediaDetailPlaceholderImage.posterSources(for: source, using: service),
+      ifCurrent: coordinator.sourceToken()))
+    let lifecycle = coordinator.lifecycle(for: entry)
+
+    await fulfillment(of: [firstRequest], timeout: 5)
+    XCTAssertEqual(gate.requestedURLs, [oldDirectURL])
+
+    // 切换图片代理后，在详情提交背景更新前先触发延后启动（如推荐/探索页的 startDeferredMediaLoads）。
+    service.useImageCache = true
+    let newProxiedURL = try XCTUnwrap(service.getPosterImageUrl(posterPath: posterPath))
+    XCTAssertNotEqual(newProxiedURL, oldDirectURL)
+    let protectedDownloader = try XCTUnwrap(service.imageDownloader(for: newProxiedURL))
+    protectedDownloader.sessionConfiguration = configuration
+    let newKey = service.imageSource(for: newProxiedURL).cacheKey
+    defer { cache.removeImage(forKey: newKey, processorIdentifier: processor) }
+
+    coordinator.startDeferredMediaLoads()
+    await fulfillment(of: [firstCancel, secondRequest], timeout: 5)
+    XCTAssertEqual(gate.cancelCount, 1, "延后启动先看到配置变化时应同步取消旧地址的在途请求")
+    XCTAssertEqual(gate.requestedURLs.last, newProxiedURL, "延后启动应按新代理地址重新发起请求")
+
+    // 随后详情更新背景并确认无图；放行网络门后应显示新代理地址的横图，而不是被旧请求接管或停在纯色底。
+    let posterShown = expectation(description: "延后启动重算后的新代理入口海报完成并显示")
+    let observer = lifecycle.$detailPlaceholder.compactMap { $0 }.first().sink { _ in posterShown.fulfill() }
+    lifecycle.updateDetailBackground(MediaDetailBackgroundRequest(
+      configuration: service.imageConfigurationIdentity, backdropURL: nil, posterURLs: [],
+      allowsRequests: true, hasResolvedDetail: false, detailFailed: true, hasLocalBackground: false))
+    gate.release()
+    await fulfillment(of: [posterShown], timeout: 5)
+    withExtendedLifetime(observer) {}
+
+    let placeholder = try XCTUnwrap(lifecycle.detailPlaceholder)
+    XCTAssertGreaterThan(placeholder.size.width, placeholder.size.height, "应展示新代理地址返回的横图")
+  }
+
+  func testConfigurationChangeWhileWaitingForBackdropImmediatelyStartsUpdatedEntryPosterLoad() async throws {
+    let oldConfiguration = ImageDownloader.default.sessionConfiguration
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [EntryPosterGateURLProtocol.self]
+    ImageDownloader.default.sessionConfiguration = configuration
+
+    let firstRequest = expectation(description: "初始旧地址已发出请求")
+    let secondRequest = expectation(description: "背景仍在加载时配置更新立即重启新地址读取")
+    let firstCancel = expectation(description: "旧地址请求被取消")
+    let gate = EntryPosterGate(
+      imageData: try XCTUnwrap(makePoster(size: CGSize(width: 200, height: 320)).pngData()),
+      firstRequest: firstRequest,
+      secondRequest: secondRequest,
+      firstCancel: firstCancel
+    )
+    EntryPosterGateURLProtocol.gate = gate
+    defer {
+      gate.release()
+      EntryPosterGateURLProtocol.gate = nil
+      ImageDownloader.default.sessionConfiguration = oldConfiguration
+    }
+
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "https://\(EntryPosterGateURLProtocol.host)"
+    service.useImageCache = false
+    let posterPath = "https://\(EntryPosterGateURLProtocol.host)/\(UUID().uuidString).png"
+    let oldDirectURL = try XCTUnwrap(service.getPosterImageUrl(posterPath: posterPath))
+    let cache = KingfisherManager.shared.cache
+    let processor = MediaDetailPlaceholderImage.processor.identifier
+    let oldKey = service.imageSource(for: oldDirectURL).cacheKey
+    defer { cache.removeImage(forKey: oldKey, processorIdentifier: processor) }
+
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackForeground(true)
+    defer { coordinator.retire() }
+    let source = MediaInfo(
+      anilist_id: 101, source: "anilist", title: "AniList", type: "电影", poster_path: posterPath)
+    let target = MediaActionHandler.tmdbJumpTarget(for: source, tmdbId: 789)
+    let entry = try XCTUnwrap(coordinator.push(
+      target, loadingPosterURL: oldDirectURL,
+      sourcePosterSources: MediaDetailPlaceholderImage.posterSources(for: source, using: service),
+      ifCurrent: coordinator.sourceToken()))
+    let lifecycle = coordinator.lifecycle(for: entry)
+
+    await fulfillment(of: [firstRequest], timeout: 5)
+
+    // 详情与大图尚未完成（revealsPosterWithoutBackdrop == false），此时切换图片代理。
+    service.useImageCache = true
+    let newProxiedURL = try XCTUnwrap(service.getPosterImageUrl(posterPath: posterPath))
+    let protectedDownloader = try XCTUnwrap(service.imageDownloader(for: newProxiedURL))
+    protectedDownloader.sessionConfiguration = configuration
+    let newKey = service.imageSource(for: newProxiedURL).cacheKey
+    defer { cache.removeImage(forKey: newKey, processorIdentifier: processor) }
+
+    lifecycle.updateDetailBackground(MediaDetailBackgroundRequest(
+      configuration: service.imageConfigurationIdentity, backdropURL: nil, posterURLs: [],
+      allowsRequests: true, hasResolvedDetail: false, detailFailed: false, hasLocalBackground: false))
+    await fulfillment(of: [firstCancel, secondRequest], timeout: 5)
+    XCTAssertEqual(gate.cancelCount, 1)
+    XCTAssertEqual(gate.requestedURLs.last, newProxiedURL, "入口地址更新后无需等大图失败就应立即按新地址预读")
+  }
+
+  func testMediaServerEntryPosterReResolvesWhenThumbnailSupportChanges() throws {
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "https://mp.example.invalid"
+    let source = MediaDetailEntryPosterSource.mediaServer(
+      image: "http://emby.local/poster.jpg", useCookies: true, cardPosterPixelWidth: 440)
+
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.6")
+    let withThumb = try XCTUnwrap(source.resolveURLs(using: service).first)
+    XCTAssertTrue(withThumb.absoluteString.contains("maxWidth=440"))
+
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.5")
+    let withoutThumb = try XCTUnwrap(source.resolveURLs(using: service).first)
+    XCTAssertFalse(withoutThumb.absoluteString.contains("maxWidth="))
+  }
+
+  func testDeferredEntryPosterUsesMemoryCacheWhenMediaLoadStarts() throws {
+    let service = APIService.isolatedTestingInstance()
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    defer { coordinator.retire() }
+    let remoteURL = try XCTUnwrap(URL(string: "https://image.example.invalid/\(UUID().uuidString).jpg"))
+    let warmImage = makePoster(size: CGSize(width: 200, height: 320))
+    let cache = KingfisherManager.shared.cache
+    let key = service.imageSource(for: remoteURL).cacheKey
+    let processor = MediaDetailPlaceholderImage.processor.identifier
+    cache.store(warmImage, forKey: key, processorIdentifier: processor, toDisk: false)
+    defer { cache.removeImage(forKey: key, processorIdentifier: processor, fromDisk: false) }
+
+    let media = MediaInfo(tmdb_id: 42, source: "themoviedb", title: "延后启动", type: "电影")
+    let entry = ImageNavigationEntry(route: .media(media), loadingPosterURL: remoteURL, presentationStyle: .direct)
+    coordinator.openExternal(entry, startsMediaLoad: false)
+    let lifecycle = coordinator.lifecycle(for: entry)
+    XCTAssertNil(lifecycle.detailPlaceholder, "登录验证完成前不读取远程入口缓存")
+
+    coordinator.startDeferredMediaLoads()
+    XCTAssertTrue(lifecycle.detailPlaceholder === warmImage, "延后加载放行后立即复用内存中的入口占位")
+  }
+
+  func testPosterSourcesResolveAndDeduplicateEntryCandidates() throws {
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "https://mp.example.invalid"
+    service.useImageCache = false
+    let tmdbPath = "https://image.tmdb.org/t/p/original/\(UUID().uuidString).jpg"
+    let media = MediaInfo(tmdb_id: 456, source: "themoviedb", title: "海报测试", type: "电影", poster_path: tmdbPath)
+    let resized = try XCTUnwrap(service.getPosterImageUrl(posterPath: tmdbPath))
+    let original = try XCTUnwrap(service.getPosterImageUrlOriginal(posterPath: tmdbPath))
+    let custom = try XCTUnwrap(URL(string: "https://image.example.invalid/custom/poster.jpg"))
+
+    let defaultSources = MediaDetailPlaceholderImage.posterSources(for: media, using: service)
+    XCTAssertEqual(defaultSources, [.mediaPoster(tmdbPath)])
+    XCTAssertEqual(MediaDetailPlaceholderImage.resolveURLs(from: defaultSources, using: service), [resized, original])
+    XCTAssertEqual(
+      MediaDetailPlaceholderImage.posterSources(for: media, explicitPosterURL: resized, using: service),
+      [.mediaPoster(tmdbPath)]
+    )
+    XCTAssertEqual(
+      MediaDetailPlaceholderImage.posterSources(for: media, explicitPosterURL: custom, using: service),
+      [.fixed(custom)]
+    )
+    XCTAssertEqual(
+      MediaDetailPlaceholderImage.resolveURLs(from: [.mediaPoster(tmdbPath), .fixed(resized)], using: service),
+      [resized, original]
+    )
+
+    let nonTMDBPath = "https://image.example.invalid/poster.jpg"
+    let nonTMDBURL = try XCTUnwrap(URL(string: nonTMDBPath))
+    XCTAssertEqual(
+      MediaDetailPlaceholderImage.resolveURLs(from: [.mediaPoster(nonTMDBPath)], using: service),
+      [nonTMDBURL]
+    )
+
+    let backdropSource = MediaDetailEntryPosterSource.backdrop(tmdbPath)
+    let directBackdrop = try XCTUnwrap(backdropSource.resolveURLs(using: service).first)
+    XCTAssertEqual(directBackdrop, original)
+    service.useImageCache = true
+    let proxiedBackdrop = try XCTUnwrap(backdropSource.resolveURLs(using: service).first)
+    XCTAssertNotEqual(proxiedBackdrop, directBackdrop)
+    XCTAssertTrue(proxiedBackdrop.absoluteString.contains("/api/v1/system/cache/image"))
+  }
+
+  func testCrossSourceJumpEntriesPassSourcePosterSourcesInSource() throws {
+    let repositoryRoot = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let contextMenu = try String(contentsOf: repositoryRoot.appendingPathComponent(
+      "MoviePilot-TV/Views/Components/MediaContextMenu.swift"), encoding: .utf8)
+    let detailView = try String(contentsOf: repositoryRoot.appendingPathComponent(
+      "MoviePilot-TV/Views/Pages/MediaDetailView.swift"), encoding: .utf8)
+    let subscriptionsView = try String(contentsOf: repositoryRoot.appendingPathComponent(
+      "MoviePilot-TV/Views/Pages/SubscriptionsView.swift"), encoding: .utf8)
+    let homeView = try String(contentsOf: repositoryRoot.appendingPathComponent(
+      "MoviePilot-TV/Views/Pages/HomeView.swift"), encoding: .utf8)
+
+    XCTAssertTrue(contextMenu.contains("sourcePosterSources: MediaDetailPlaceholderImage.posterSources("))
+    XCTAssertEqual(
+      detailView.components(separatedBy: "sourcePosterSources: MediaDetailPlaceholderImage.posterSources(").count - 1,
+      3,
+      "详情页头部 TMDB、豆瓣、来源三个跨源跳转入口都应传递可重算的 sourcePosterSources"
+    )
+    XCTAssertEqual(
+      subscriptionsView.components(separatedBy: "sourcePosterSources:").count - 1,
+      2,
+      "订阅列表默认详情和原来源详情入口都应传递可重算的 sourcePosterSources"
+    )
+    XCTAssertTrue(homeView.contains("sourcePosterSources: sourcePosterSources"))
+  }
+
   private func temporaryPosterURL() -> URL {
     FileManager.default.temporaryDirectory.appendingPathComponent("entry-poster-\(UUID().uuidString).png")
   }
@@ -560,6 +1013,131 @@ private final class EntryDetailNotFoundURLProtocol: URLProtocol {
   }
 
   override func stopLoading() {}
+}
+
+private nonisolated final class EntryPosterGate: @unchecked Sendable {
+  let imageData: Data
+  private let lock = NSLock()
+  private let firstRequest: XCTestExpectation?
+  private let secondRequest: XCTestExpectation?
+  private let firstCancel: XCTestExpectation?
+  private let imageDataForURL: (@Sendable (URL) -> Data)?
+  private var isReleased = false
+  private var pendingDeliveries: [@Sendable () -> Void] = []
+  private var _requestedURLs: [URL] = []
+  private var _requestCount = 0
+  private var _cancelCount = 0
+
+  init(
+    imageData: Data,
+    firstRequest: XCTestExpectation? = nil,
+    secondRequest: XCTestExpectation? = nil,
+    firstCancel: XCTestExpectation? = nil,
+    imageDataForURL: (@Sendable (URL) -> Data)? = nil
+  ) {
+    self.imageData = imageData
+    self.firstRequest = firstRequest
+    self.secondRequest = secondRequest
+    self.firstCancel = firstCancel
+    self.imageDataForURL = imageDataForURL
+  }
+
+  var requestCount: Int { lock.withLock { _requestCount } }
+  var cancelCount: Int { lock.withLock { _cancelCount } }
+  var requestedURLs: [URL] { lock.withLock { _requestedURLs } }
+
+  func data(for url: URL) -> Data {
+    imageDataForURL?(url) ?? imageData
+  }
+
+  func register(url: URL, deliver: @escaping @Sendable () -> Void) {
+    let count: Int
+    let deliverImmediately: Bool
+    lock.lock()
+    _requestCount += 1
+    count = _requestCount
+    _requestedURLs.append(url)
+    deliverImmediately = isReleased
+    if !isReleased {
+      pendingDeliveries.append(deliver)
+    }
+    lock.unlock()
+    if count == 1 { firstRequest?.fulfill() }
+    if count == 2 { secondRequest?.fulfill() }
+    if deliverImmediately { deliver() }
+  }
+
+  func markCancelled() {
+    let count = lock.withLock { () -> Int in
+      _cancelCount += 1
+      return _cancelCount
+    }
+    if count == 1 { firstCancel?.fulfill() }
+  }
+
+  func release() {
+    let deliveries: [@Sendable () -> Void]
+    lock.lock()
+    isReleased = true
+    deliveries = pendingDeliveries
+    pendingDeliveries.removeAll()
+    lock.unlock()
+    deliveries.forEach { $0() }
+  }
+}
+
+private nonisolated final class EntryPosterProtocolBox: @unchecked Sendable {
+  weak var target: EntryPosterGateURLProtocol?
+  init(_ target: EntryPosterGateURLProtocol) { self.target = target }
+}
+
+private nonisolated final class EntryPosterGateURLProtocol: URLProtocol {
+  static let host = "anilist-entry-gate.test"
+  nonisolated(unsafe) static var gate: EntryPosterGate?
+  private let stateLock = NSLock()
+  private var isCancelled = false
+  private var isFinished = false
+
+  override class func canInit(with request: URLRequest) -> Bool { request.url?.host == host }
+
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    guard let gate = Self.gate, let url = request.url else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    let box = EntryPosterProtocolBox(self)
+    gate.register(url: url) {
+      box.target?.deliver(url: url, data: gate.data(for: url))
+    }
+  }
+
+  func deliver(url: URL, data: Data) {
+    let canFinish = stateLock.withLock { () -> Bool in
+      if isCancelled || isFinished { return false }
+      isFinished = true
+      return true
+    }
+    guard canFinish,
+      let response = HTTPURLResponse(
+        url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])
+    else { return }
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: data)
+    client?.urlProtocolDidFinishLoading(self)
+  }
+
+  override func stopLoading() {
+    let shouldCount = stateLock.withLock {
+      if isCancelled || isFinished { return false }
+      isCancelled = true
+      return true
+    }
+    if shouldCount {
+      Self.gate?.markCancelled()
+    }
+  }
 }
 
 @MainActor

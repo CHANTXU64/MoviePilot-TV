@@ -697,27 +697,45 @@ class HomeViewModel: ObservableObject {
   }
 
   func posterFallbackURL(for item: MediaServerPlayItem, server: String) -> URL? {
-    posterFallbacks.url(for: Self.itemKey(server: server, itemID: item.id))
+    posterFallbackSource(for: item, server: server)?.resolveURLs(using: apiService).first
+  }
+
+  /// 「最近添加」补图的可重算来源；配置切换后详情页按原始 TMDB 海报路径重算地址。
+  func posterFallbackSource(for item: MediaServerPlayItem, server: String) -> MediaDetailEntryPosterSource? {
+    let key = Self.itemKey(server: server, itemID: item.id)
+    if let path = posterFallbacks.path(for: key) {
+      return .mediaPoster(path)
+    }
+    return posterFallbacks.url(for: key).map { .fixed($0) }
   }
 
   /// 海报读不出来（媒体服务器上没有封面，或者图片读不到）时改用这部片的 TMDB 海报：TMDB 编号按读列表时读到、识别到的
   /// （见 `libraryLinks`），不知道时按标题、年份识别；确认没有 TMDB 编号的不找。识别结果和海报路径都在会话里记住
   /// （`APIService.cachedRecognizedTmdbId`、`cachedTmdbPosterPath`），请求失败的下次再找。
   /// `server` 是卡片所在的服务器（建卡片时取），不用回调到达时选中的：条目 ID 只在它自己的服务器上有意义。
-  func loadPosterFallback(for item: MediaServerPlayItem, server: String) {
+  @discardableResult
+  func loadPosterFallback(for item: MediaServerPlayItem, server: String) -> Task<Void, Never>? {
     let key = Self.itemKey(server: server, itemID: item.id)
     let link = posterLink(for: item, server: server)
     let identity = PosterRequestIdentity(item: item, server: server, link: link)
-    guard posterFallbacks.beginLoad(key: key, identity: identity) else { return }
+    guard posterFallbacks.beginLoad(key: key, identity: identity) else { return nil }
     let snapshot = apiService.sessionSnapshot()
-    Task { [weak self] in
+    return Task { [weak self] in
       guard let self else { return }
-      let url = await self.tmdbPosterURL(for: item, link: link)
+      let path = await self.tmdbPosterPath(for: item, link: link)
       guard self.apiService.isSessionUnchanged(from: snapshot) else { return }
-      // TMDb 编号还没读到（link 为 nil）时找失败，保留之前按别的身份找到的图。
-      let resolved = url ?? (link == nil ? self.posterFallbacks.url(for: key) : nil)
+      // 只有新路径能解析出有效海报地址时才替换；TMDb 编号还没读到（link 为 nil）时找失败，
+      // 将之前按别的身份找到的路径和地址一起保留，避免混用无效路径与旧地址。
+      let resolved: (url: URL?, path: String?)
+      if let path, let url = self.apiService.getPosterImageUrl(posterPath: path) {
+        resolved = (url, path)
+      } else if link == nil {
+        resolved = (self.posterFallbacks.url(for: key), self.posterFallbacks.path(for: key))
+      } else {
+        resolved = (nil, nil)
+      }
       var updated = self.posterFallbacks
-      if updated.apply(url: resolved, for: key, identity: identity) {
+      if updated.apply(url: resolved.url, path: resolved.path, for: key, identity: identity) {
         self.objectWillChange.send()
         self.posterFallbacks = updated
       }
@@ -753,7 +771,7 @@ class HomeViewModel: ObservableObject {
     }
   }
 
-  private func tmdbPosterURL(for item: MediaServerPlayItem, link: LibraryItemLink?) async -> URL? {
+  private func tmdbPosterPath(for item: MediaServerPlayItem, link: LibraryItemLink?) async -> String? {
     let tmdbID: Int?
     var mediaType = item.type
     switch link {
@@ -769,14 +787,25 @@ class HomeViewModel: ObservableObject {
     guard let tmdbID, !Task.isCancelled,
       let path = (try? await apiService.cachedTmdbPosterPath(tmdbID: tmdbID, type: mediaType)) ?? nil
     else { return nil }
-    return apiService.getPosterImageUrl(posterPath: path)
+    return path
   }
 
   // MARK: - 「继续观看」的补图
 
   /// 「继续观看」卡片的剧照读不出来时改用的 TMDB 背景图（详情页同一张）；还没找到时为 nil。
   func continueWatchingPosterFallbackURL(for item: MediaServerPlayItem, server: String) -> URL? {
-    continueWatchingPosterFallbacks.url(for: Self.itemKey(server: server, itemID: item.id))
+    continueWatchingPosterFallbackSource(for: item, server: server)?.resolveURLs(using: apiService).first
+  }
+
+  /// 「继续观看」补图的可重算来源；配置切换后详情页按原始 TMDB 背景路径重算地址。
+  func continueWatchingPosterFallbackSource(
+    for item: MediaServerPlayItem, server: String
+  ) -> MediaDetailEntryPosterSource? {
+    let key = Self.itemKey(server: server, itemID: item.id)
+    if let path = continueWatchingPosterFallbacks.path(for: key) {
+      return .backdrop(path)
+    }
+    return continueWatchingPosterFallbacks.url(for: key).map { .fixed($0) }
   }
 
   /// 剧照读不出来（媒体服务器上没有封面，或者图片读不到）时改用这部片在详情页顶部那张 TMDB 背景图
@@ -795,10 +824,13 @@ class HomeViewModel: ObservableObject {
     let snapshot = apiService.sessionSnapshot()
     Task { [weak self] in
       guard let self else { return }
-      let url = await self.tmdbBackdropURL(for: identity)
+      let path = await self.tmdbBackdropPath(for: identity)
       guard self.apiService.isSessionUnchanged(from: snapshot) else { return }
+      // 与详情页 Hero 用同一个 URL（original）：开启全局图片缓存时共用 MP 服务端缓存，否则两边都直连 TMDB；
+      // 客户端由 DownsamplingImageProcessor 按卡片尺寸缩放。
+      let url = path.flatMap { self.apiService.getBackdropImageUrl(backdropPath: $0) }
       var updated = self.continueWatchingPosterFallbacks
-      if updated.apply(url: url, for: key, identity: identity) {
+      if updated.apply(url: url, path: path, for: key, identity: identity) {
         self.objectWillChange.send()
         self.continueWatchingPosterFallbacks = updated
       }
@@ -812,16 +844,14 @@ class HomeViewModel: ObservableObject {
     let type: String?
   }
 
-  private func tmdbBackdropURL(for identity: ContinueWatchingPosterIdentity) async -> URL? {
+  private func tmdbBackdropPath(for identity: ContinueWatchingPosterIdentity) async -> String? {
     guard
       let tmdbID = (try? await apiService.cachedRecognizedTmdbId(
         title: identity.title, year: identity.year, type: identity.type)) ?? nil,
       !Task.isCancelled,
       let path = (try? await apiService.cachedTmdbBackdropPath(tmdbID: tmdbID, type: identity.type)) ?? nil
     else { return nil }
-    // 与详情页 Hero 用同一个 URL（original）：开启全局图片缓存时共用 MP 服务端缓存，否则两边都直连 TMDB；
-    // 客户端由 DownsamplingImageProcessor 按卡片尺寸缩放。
-    return apiService.getBackdropImageUrl(backdropPath: path)
+    return path
   }
 
   /// 该服务器类型是否已知支持在 tvOS 打开媒体库深链（静态能力，不依赖具体链接）
@@ -854,8 +884,10 @@ class HomeViewModel: ObservableObject {
 struct ImageFallbackStore<Identity: Equatable> {
   private var requests: [String: Identity] = [:]
   private var urls: [String: URL] = [:]
+  private var paths: [String: String] = [:]
 
   func url(for key: String) -> URL? { urls[key] }
+  func path(for key: String) -> String? { paths[key] }
 
   var isEmpty: Bool { requests.isEmpty && urls.isEmpty }
 
@@ -870,14 +902,19 @@ struct ImageFallbackStore<Identity: Equatable> {
   }
 
   /// 写回结果；身份变了或结果没变时返回 false，调用方据此决定是否重绘。
-  mutating func apply(url: URL?, for key: String, identity: Identity) -> Bool {
-    guard requests[key] == identity, urls[key] != url else { return false }
+  mutating func apply(
+    url: URL?, path: String? = nil, for key: String, identity: Identity
+  ) -> Bool {
+    let resolvedPath = (url != nil && path?.isEmpty == false) ? path : nil
+    guard requests[key] == identity, urls[key] != url || paths[key] != resolvedPath else { return false }
     urls[key] = url
+    paths[key] = resolvedPath
     return true
   }
 
   mutating func clear() {
     requests = [:]
     urls = [:]
+    paths = [:]
   }
 }

@@ -247,6 +247,9 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
     if demands[demandID] == true, pageAllowsImage {
       if let decodedImage {
         surface.install(decodedImage, fadeDuration: 0)
+        scheduleNotifySuccess(on: surface, generation: generation)
+      } else if didFail {
+        scheduleNotifyFailure(on: surface, generation: generation)
       }
     } else {
       surface.clearRenderedImage()
@@ -396,10 +399,7 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
         case .success(let value):
           self.acceptRetrievedImage(value.image, fromMemoryCache: value.cacheType == .memory)
         case .failure:
-          self.downloadTask = nil
-          self.isRetrieving = false
-          self.didFail = true
-          self.notifyFailureOnSurfaces()
+          self.acceptRetrievalFailure()
         }
       }
     }
@@ -416,7 +416,16 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
     let preview = role.isDetailBackdrop ? lifecycle?.backdropPreview(for: key) : nil
     // 每次解码都按这张图重做缩略图；上面已经拿到正在显示的旧缩略图，下面仍从它淡入新原图。
     prepareBackdropPreviewIfNeeded(from: image, refreshesSameKey: true)
-    let imageFadeDuration = cachesGridImageInMemory && fromMemoryCache ? 0 : fadeDuration
+    let defaultFadeDuration = cachesGridImageInMemory && fromMemoryCache ? 0 : fadeDuration
+    let imageFadeDuration: TimeInterval
+    if role.isDetailBackdrop, let lifecycle {
+      imageFadeDuration = MediaDetailBackgroundPresentation.backdropInstallFadeDuration(
+        defaultFadeDuration: defaultFadeDuration,
+        presentation: lifecycle.detailBackdropPresentation
+      )
+    } else {
+      imageFadeDuration = defaultFadeDuration
+    }
     for surface in liveDemandingSurfaces {
       if let preview, surface.image === preview {
         surface.install(image, fadeDuration: Self.backdropPreviewCrossfadeDuration, replacesCurrentImage: true)
@@ -425,6 +434,15 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
       }
       surface.notifySuccess(for: key)
     }
+  }
+
+  /// 接收一次失败结果。下载回调与状态机测试共用同一生产转换入口。
+  func acceptRetrievalFailure() {
+    downloadTask = nil
+    isRetrieving = false
+    guard shouldLoadImage else { return }
+    didFail = true
+    notifyFailureOnSurfaces()
   }
 
   /// 详情背景的缩略图：长边 320 像素并模糊过，放大到全屏也只是柔和的模糊背景，不会像马赛克。
@@ -488,7 +506,38 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
   private func restoreDecodedImage(for demandID: UUID) {
     guard pageAllowsImage, let decodedImage else { return }
     for (surfaceID, surface) in surfaces where surfaceDemandIDs[surfaceID] == demandID {
-      surface.value?.install(decodedImage, fadeDuration: 0)
+      guard let surface = surface.value else { continue }
+      surface.install(decodedImage, fadeDuration: 0)
+      scheduleNotifySuccess(on: surface, generation: generation)
+    }
+  }
+
+  private func isSurfaceActivelyDemanding(_ surface: PageManagedImageView) -> Bool {
+    let id = ObjectIdentifier(surface)
+    guard pageAllowsImage, surfaces[id]?.value === surface,
+      let demandID = surfaceDemandIDs[id], demands[demandID] == true
+    else { return false }
+    return true
+  }
+
+  /// 复装已解码或已失败状态时延后到下一轮主线程回调，避免在 SwiftUI `updateUIView` 期间同步改状态。
+  private func scheduleNotifySuccess(on surface: PageManagedImageView, generation expectedGeneration: UInt) {
+    let key = self.key
+    Task { @MainActor [weak self, weak surface] in
+      guard let self, let surface, self.generation == expectedGeneration,
+        self.decodedImage != nil, self.isSurfaceActivelyDemanding(surface)
+      else { return }
+      surface.notifySuccess(for: key)
+    }
+  }
+
+  private func scheduleNotifyFailure(on surface: PageManagedImageView, generation expectedGeneration: UInt) {
+    let key = self.key
+    Task { @MainActor [weak self, weak surface] in
+      guard let self, let surface, self.generation == expectedGeneration,
+        self.didFail, self.isSurfaceActivelyDemanding(surface)
+      else { return }
+      surface.notifyFailure(for: key)
     }
   }
 
@@ -531,6 +580,7 @@ final class PageManagedImageView: UIImageView {
   private weak var demandLease: PageImageDemandLease?
   private var successHandler: (() -> Void)?
   private var failureHandler: (() -> Void)?
+  private(set) var lastInstallFadeDuration: TimeInterval?
 
   func configure(
     url: URL?,
@@ -643,6 +693,7 @@ final class PageManagedImageView: UIImageView {
   /// `replacesCurrentImage` 为 true 时，已有画面也淡入替换（缩略图换原图）；否则只有空白时才淡入。
   fileprivate func install(_ image: UIImage, fadeDuration: TimeInterval, replacesCurrentImage: Bool = false) {
     layer.removeAllAnimations()
+    lastInstallFadeDuration = fadeDuration
     guard fadeDuration > 0, self.image == nil || replacesCurrentImage else {
       self.image = image
       (superview as? PageBackdropImageContainer)?.setNeedsLayout()
@@ -660,6 +711,7 @@ final class PageManagedImageView: UIImageView {
 
   fileprivate func clearRenderedImage() {
     layer.removeAllAnimations()
+    lastInstallFadeDuration = nil
     image = nil
     layer.contents = nil
   }

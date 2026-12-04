@@ -781,6 +781,10 @@ struct MediaDetailView: View {
           .easeInOut(duration: Self.contentPageBackgroundFadeDuration),
           value: showContentPage
         )
+        .animation(
+          .easeInOut(duration: Self.contentPageBackgroundFadeDuration),
+          value: hidesBackgroundImage
+        )
 
       // 首屏动态阴影
       ZStack {
@@ -1797,9 +1801,12 @@ struct MediaDetailView: View {
                     )
                   }
                   if let target {
+                    let images = viewModel.detail.imageURLs
                     navigationCoordinator.push(
                       target,
-                      loadingPosterURL: viewModel.detail.imageURLs.poster,
+                      loadingPosterURL: images.poster,
+                      sourcePosterSources: MediaDetailPlaceholderImage.posterSources(
+                        for: viewModel.detail, using: apiService),
                       ifCurrent: navigationSource
                     )
                   }
@@ -1829,9 +1836,12 @@ struct MediaDetailView: View {
                   let doubanTarget = viewModel.doubanJumpTarget
                 else { return }
                 let navigationSource = navigationCoordinator.sourceToken()
+                let images = viewModel.detail.imageURLs
                 navigationCoordinator.push(
                   doubanTarget,
-                  loadingPosterURL: viewModel.detail.imageURLs.poster,
+                  loadingPosterURL: images.poster,
+                  sourcePosterSources: MediaDetailPlaceholderImage.posterSources(
+                    for: viewModel.detail, using: apiService),
                   ifCurrent: navigationSource
                 )
               } label: {
@@ -1860,9 +1870,12 @@ struct MediaDetailView: View {
               Button {
                 guard allowsRequests, !isEntryLoading else { return }
                 let navigationSource = navigationCoordinator.sourceToken()
+                let images = viewModel.detail.imageURLs
                 navigationCoordinator.push(
                   sourceJumpTarget,
-                  loadingPosterURL: viewModel.detail.imageURLs.poster,
+                  loadingPosterURL: images.poster,
+                  sourcePosterSources: MediaDetailPlaceholderImage.posterSources(
+                    for: viewModel.detail, using: apiService),
                   ifCurrent: navigationSource
                 )
               } label: {
