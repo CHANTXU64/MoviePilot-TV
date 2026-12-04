@@ -2429,9 +2429,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
-  func testOrganizationIsNudgedAgainWhenTheDownloadNeverShowedUpDuringTheGrace() async throws {
-    // 刚提交、下载器里还没列出来时叫过一次整理；它在两次刷新之间就下完了，从没看到它在下：
-    // 宽限过了再叫一次，那一次是在它下完之前叫的。
+  func testFirstMissingCheckAfterTheGraceLeavesTheRetryForALateDownload() async throws {
     let clock = ClockBox()
     try await withService(now: { clock.now }) { api, service, _, request in
       _ = try await api.fetchEpisodeTrialDownloadClients()
@@ -2440,15 +2438,69 @@ final class EpisodeTrialServiceTests: XCTestCase {
       backend.finishDownload("target-hash")
       let notListedYet = await service.refresh(request)
       XCTAssertEqual(notListedYet, .downloading(progress: nil))
-      try await waitUntil { backend.scheduledJobs.count == 1 }
+      await service.waitForNudgesForTesting()
+      XCTAssertEqual(backend.scheduledJobs, ["transfer"])
 
       clock.advance(by: EpisodeTrialService.downloadAppearGrace)
       let afterGrace = await service.refresh(request)
       XCTAssertEqual(afterGrace, .waitingForOrganization)
-      try await waitUntil { backend.scheduledJobs.count == 2 }
+      await service.waitForNudgesForTesting()
+      XCTAssertEqual(backend.scheduledJobs, ["transfer"], "第一次查空留一轮给下载器")
+
+      clock.advance(by: 5)
+      backend.setProgress("target-hash", 42)
+      let downloading = await service.refresh(request)
+      XCTAssertEqual(downloading, .downloading(progress: 42))
+      await service.waitForNudgesForTesting()
+      XCTAssertEqual(backend.scheduledJobs, ["transfer"], "任务已出现，等下完再催")
+
+      backend.finishDownload("target-hash")
+      let finished = await service.refresh(request)
+      XCTAssertEqual(finished, .waitingForOrganization)
+      await service.waitForNudgesForTesting()
+      XCTAssertEqual(backend.scheduledJobs, ["transfer", "transfer"])
+    }
+  }
+
+  func testOrganizationIsNudgedAgainAfterConfirmingTheDownloadNeverAppeared() async throws {
+    let clock = ClockBox()
+    try await withService(now: { clock.now }) { api, service, _, request in
+      _ = try await api.fetchEpisodeTrialDownloadClients()
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      backend.finishDownload("target-hash")
+      let notListedYet = await service.refresh(request)
+      XCTAssertEqual(notListedYet, .downloading(progress: nil))
+      await service.waitForNudgesForTesting()
+      XCTAssertEqual(backend.scheduledJobs, ["transfer"])
+
+      clock.advance(by: EpisodeTrialService.downloadAppearGrace)
+      let afterGrace = await service.refresh(request)
+      XCTAssertEqual(afterGrace, .waitingForOrganization)
+      backend.hold("GET history/transfer")
+      let immediateRefresh = Task { await service.refresh(request) }
+      do {
+        defer { backend.releaseHold() }
+        try await waitUntil { backend.isHolding }
+        clock.advance(by: 5)
+      }
+      _ = await immediateRefresh.value
+      await service.waitForNudgesForTesting()
+      XCTAssertEqual(backend.scheduledJobs, ["transfer"], "整理历史较慢时，连刷也不能提前用掉补催机会")
+
+      backend.failDownloader(true)
+      _ = await service.refresh(request)
+      await service.waitForNudgesForTesting()
+      XCTAssertEqual(backend.scheduledJobs, ["transfer"], "查询失败不算确认查空")
+
+      clock.advance(by: 5)
+      backend.failDownloader(false)
+      _ = await service.refresh(request)
+      await service.waitForNudgesForTesting()
+      XCTAssertEqual(backend.scheduledJobs, ["transfer", "transfer"], "恢复查询后仍查空，补催一次")
 
       _ = await service.refresh(request)
-      try await Task.sleep(for: .milliseconds(200))
+      await service.waitForNudgesForTesting()
       XCTAssertEqual(backend.scheduledJobs, ["transfer", "transfer"], "只补这一次")
     }
   }
