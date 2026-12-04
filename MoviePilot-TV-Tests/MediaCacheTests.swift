@@ -110,6 +110,23 @@ final class MediaCacheTests: XCTestCase {
     XCTAssertEqual(stub.requestCount("/api/v1/media/211"), 2, "不能显示的详情不缓存")
   }
 
+  /// 补海报只要图片路径：整份详情不进详情缓存，之后同一地址的详情请求照常重新读取；图片路径仍由自己的缓存复用。
+  func testArtworkLookupDoesNotFillTheDetailCache() async throws {
+    stubResponse(
+      "/api/v1/media/214",
+      #"{"success":true,"data":{"title":"补图电影","tmdb_id":214,"type":"电影","poster_path":"/p.jpg","backdrop_path":"/b.jpg"}}"#
+    )
+    let poster = try await service.cachedTmdbPosterPath(tmdbID: 214, type: "电影")
+    let backdrop = try await service.cachedTmdbBackdropPath(tmdbID: 214, type: "电影")
+    XCTAssertEqual(poster, "/p.jpg")
+    XCTAssertEqual(backdrop, "/b.jpg")
+    XCTAssertEqual(stub.requestCount("/api/v1/media/214"), 1, "海报和背景图共用一次请求")
+
+    let media = MediaInfo(tmdb_id: 214, source: "themoviedb", media_id: "214", type: "电影")
+    _ = try await service.fetchMediaDetail(media: media)
+    XCTAssertEqual(stub.requestCount("/api/v1/media/214"), 2, "补图读过的详情不留在详情缓存里")
+  }
+
   func testDetailCacheIsClearedWhenTheAccountChanges() async throws {
     let media = MediaInfo(
       tmdb_id: 212, source: "themoviedb", media_id: "212", title: "测试电影", type: "电影")

@@ -97,9 +97,10 @@ final class SessionScope {
     ttl: SessionCacheLifetime.mappingMiss, capacity: 1024, renewsTTLOnAccess: false,
     ttlForValue: { $0 == .miss ? SessionCacheLifetime.mappingMiss : nil })
   /// 完整媒体详情：12 小时，读取不续期。详情请求需要登录态，只在会话内存里，换账号随作用域拆除。
+  /// 每条带整份原始回包（剧集详情可达几百 KB），容量只留 32 条：够重新进入最近看过的详情，不让内存跟着浏览量涨。
   /// 最后一个等待者离开时取消在途请求：预载被 Top Shelf 的本地完整详情接管后，不再为空请求占着连接。
   let mediaDetailCache = CoalescingCache<String, MediaInfo>(
-    ttl: SessionCacheLifetime.mediaDetail, capacity: 256, renewsTTLOnAccess: false,
+    ttl: SessionCacheLifetime.mediaDetail, capacity: 32, renewsTTLOnAccess: false,
     cancelsAbandonedLoads: true,
     ttlForValue: { $0.hasDisplayableDetail ? SessionCacheLifetime.mediaDetail : nil })
 

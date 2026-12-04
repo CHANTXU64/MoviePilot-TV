@@ -2356,7 +2356,8 @@ class APIService: ObservableObject {
   private func cachedTmdbArtwork(tmdbID: Int, type: String?) async throws -> TmdbArtwork {
     try await sessionCachedValue(sessionScope.tmdbArtworkCache, key: "\(type ?? "")|\(tmdbID)") {
       let media = MediaInfo(tmdb_id: tmdbID, source: "themoviedb", media_id: String(tmdbID), type: type)
-      let detail = try await self.fetchMediaDetail(media: media)
+      // 只要两个图片路径：整份详情不进详情缓存（补图的请求地址不带片名，详情页也共用不上）。
+      let detail = try await self.fetchMediaDetail(media: media, cachesDetail: false)
       return TmdbArtwork(posterPath: detail.poster_path, backdropPath: detail.backdrop_path)
     }
   }
@@ -3686,10 +3687,13 @@ class APIService: ObservableObject {
   /// - 对应前端: MoviePilot-Frontend/src/views/discover/MediaDetailView.vue
   /// - 应用场景: 影视剧详情页的主接口，获取最全的媒体信息。
   ///
-  /// 结果在会话内共享 12 小时（读取不续期）：详情页预载、图片路径补查、播放元数据查询和 Top Shelf 自动按同一请求地址共用。
-  /// v2 的详情请求还会带片名/年份兜底，补图等入口不带时是另一个地址、会各自缓存。
+  /// 结果在会话内共享 12 小时（读取不续期）：详情页预载、播放元数据查询和 Top Shelf 按同一请求地址共用。
   /// 请求需要登录态，所以缓存只在会话内存里，换账号随作用域拆除；不能显示的空详情不缓存。
-  func fetchMediaDetail(media: MediaInfo, forceRefresh: Bool = false) async throws -> MediaInfo {
+  /// 每条详情带着整份原始回包，占内存不小：只取个别字段的入口（例如补海报）传 `cachesDetail: false`，
+  /// 只把要用的字段记进自己的小缓存。
+  func fetchMediaDetail(
+    media: MediaInfo, forceRefresh: Bool = false, cachesDetail: Bool = true
+  ) async throws -> MediaInfo {
     guard media.identity != nil else {
       // 遵循 Vue 逻辑，如果无法生成媒体身份，则不发起请求，并可能导致上层视图显示“无数据”。
       throw APIError.invalidURL
@@ -3705,6 +3709,10 @@ class APIService: ObservableObject {
       media: media,
       extraParams: params
     )
+    guard cachesDetail else {
+      let data = try await makeRequest(endpoint: endpoint)
+      return try await decodeOrUnwrap(MediaInfo.self, from: data)
+    }
     return try await sessionCachedValue(
       sessionScope.mediaDetailCache, key: endpoint, forceRefresh: forceRefresh
     ) { [weak self] in
