@@ -899,7 +899,7 @@ class MediaPreloadTask: ObservableObject {
     }
     self.tmdbId = tmdbId
     if let target = MediaActionHandler.recognizedTMDBTarget(
-      for: media, tmdbId: tmdbId, season: season, apiService: apiService)
+      for: media, tmdbId: tmdbId, season: season)
     {
       tmdbResolution = target
     }

@@ -2431,6 +2431,111 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.count, 1)
   }
 
+  /// 来源页切到详情自带条目的另一季、两个开关都关着：详情 ID 不能把已在屏幕上的来源内容换掉。
+  func testDetailDoubanIDCannotReplaceRouteContentWhenTogglesOff() async throws {
+    setDoubanFeatureToggles(comments: false, recommendations: false)
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 100, douban_id: "999", source: "themoviedb",
+      title: "测试剧", type: "电视剧", season: 2,
+      rawPayload: ["number_of_seasons": .int(2)])
+    let routeMedia = MediaInfo(
+      tmdb_id: 100, source: "themoviedb", title: "测试剧", type: "电视剧", season: 1)
+    let origin = routeOrigin(
+      mediaID: "1292052", sourceType: "电视剧", tmdbID: 100, tmdbType: "tv", tmdbSeason: 1)
+    let viewModel = makeViewModel(
+      detail: detail, lookups: lookups, origin: origin, routeMedia: routeMedia)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("来源短评") { viewModel.doubanCommentsPaginator.items.count == 1 }
+    XCTAssertEqual(viewModel.doubanChipTitle(for: .comment), "第1季 短评 1")
+
+    viewModel.doubanSeasonDidChange(2)
+    try await Task.sleep(for: .milliseconds(200))
+
+    XCTAssertEqual(
+      viewModel.doubanChipTitle(for: .comment), "第1季 短评 1",
+      "没有消费者的详情条目不能替换来源内容")
+    XCTAssertEqual(viewModel.doubanCommentsPaginator.items.count, 1)
+    XCTAssertTrue(viewModel.hasDoubanComments)
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["1292052"])
+  }
+
+  /// 推荐首屏失败后切到详情自带条目的另一季：不能为了重试推荐把已显示的来源短评换掉。
+  func testFailedRecommendationDoesNotReplaceVisibleRouteComments() async throws {
+    setDoubanFeatureToggles(comments: false, recommendations: true)
+    DoubanResolutionStubURLProtocol.failRecommend = true
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 100, douban_id: "999", source: "themoviedb",
+      title: "测试剧", type: "电视剧", season: 2,
+      rawPayload: ["number_of_seasons": .int(2)])
+    let routeMedia = MediaInfo(
+      tmdb_id: 100, source: "themoviedb", title: "测试剧", type: "电视剧", season: 1)
+    let origin = routeOrigin(
+      mediaID: "1292052", sourceType: "电视剧", tmdbID: 100, tmdbType: "tv", tmdbSeason: 1)
+    let viewModel = makeViewModel(
+      detail: detail, lookups: lookups, origin: origin, routeMedia: routeMedia)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("来源短评和推荐失败") {
+      viewModel.doubanCommentsPaginator.items.count == 1
+        && viewModel.doubanRecommendPaginator.hasError
+        && !viewModel.hasDoubanRecommendations
+    }
+    XCTAssertTrue(viewModel.hasDoubanComments)
+
+    viewModel.doubanSeasonDidChange(2)
+    try await Task.sleep(for: .milliseconds(200))
+
+    XCTAssertEqual(viewModel.doubanChipTitle(for: .comment), "第1季 短评 1")
+    XCTAssertEqual(viewModel.doubanCommentsPaginator.items.count, 1)
+    XCTAssertTrue(viewModel.hasDoubanComments)
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["1292052"])
+    XCTAssertEqual(
+      DoubanResolutionStubURLProtocol.recommendCalls.count, 1,
+      "推荐重试不能替掉当前短评来源")
+
+    viewModel.loadDoubanDiscussionIfNeeded()
+    try await waitUntil("重新激活后重试推荐") {
+      DoubanResolutionStubURLProtocol.recommendCalls.count == 2
+    }
+    XCTAssertEqual(viewModel.doubanChipTitle(for: .comment), "第1季 短评 1")
+    XCTAssertEqual(viewModel.doubanCommentsPaginator.items.count, 1)
+  }
+
+  /// 来源短评为空/失败时没有内容可保护：推荐失败后切季应允许详情条目接手并重试推荐。
+  func testFailedRecommendationCanRetryWhenRouteCommentsAreEmpty() async throws {
+    setDoubanFeatureToggles(comments: false, recommendations: true)
+    DoubanResolutionStubURLProtocol.failRecommend = true
+    DoubanResolutionStubURLProtocol.commentIDs = []
+    DoubanResolutionStubURLProtocol.reviewIDs = []
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 100, douban_id: "999", source: "themoviedb",
+      title: "测试剧", type: "电视剧", season: 2,
+      rawPayload: ["number_of_seasons": .int(2)])
+    let routeMedia = MediaInfo(
+      tmdb_id: 100, source: "themoviedb", title: "测试剧", type: "电视剧", season: 1)
+    let origin = routeOrigin(
+      mediaID: "1292052", sourceType: "电视剧", tmdbID: 100, tmdbType: "tv", tmdbSeason: 1)
+    let viewModel = makeViewModel(
+      detail: detail, lookups: lookups, origin: origin, routeMedia: routeMedia)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("来源短评为空且推荐失败") {
+      viewModel.doubanCommentsPaginator.items.isEmpty
+        && !viewModel.doubanCommentsPaginator.isFirstLoading
+        && viewModel.doubanRecommendPaginator.hasError
+        && !viewModel.hasDoubanRecommendations
+    }
+
+    viewModel.doubanSeasonDidChange(2)
+    try await waitUntil("推荐按详情条目重试") {
+      DoubanResolutionStubURLProtocol.recommendCalls.count == 2
+    }
+  }
+
   /// 只开推荐开关：从豆瓣卡片进来切季后仍不反向识别，评论保持来源条目。
   func testRouteDoubanSeasonChangeWithOnlyRecommendationsOnDoesNotResolve() async throws {
     setDoubanFeatureToggles(comments: false, recommendations: true)
@@ -2488,6 +2593,35 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
       DoubanResolutionStubURLProtocol.interestCalls.filter { $0.doubanID == "1292052" }.count == 2
     }
     XCTAssertEqual(viewModel.doubanJumpTarget?.douban_id, "1292052")
+  }
+
+  /// 切到别的季没查到、又切回来源季：同一条来源内容已经显示，不应清空重拉。
+  func testReturningToSourceSeasonKeepsAlreadyLoadedComments() async throws {
+    setDoubanFeatureToggles(comments: true, recommendations: false)
+    let lookups = FakeDoubanLookups()
+    lookups.recognitionResult = .success(nil)
+    let detail = MediaInfo(
+      tmdb_id: 100, source: "themoviedb", title: "测试剧", type: "电视剧", season: 1)
+    let origin = routeOrigin(
+      mediaID: "1292052", sourceType: "电视剧", tmdbID: 100, tmdbType: "tv", tmdbSeason: 1)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups, origin: origin)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("来源短评") { viewModel.doubanCommentsPaginator.items.count == 1 }
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.count, 1)
+
+    viewModel.doubanSeasonDidChange(2)
+    try await waitUntil("第 2 季识别完成") { lookups.recognitionCalls.count == 1 }
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.count, 1, "没查到时应保留来源内容")
+
+    viewModel.doubanSeasonDidChange(1)
+    try await Task.sleep(for: .milliseconds(200))
+
+    XCTAssertEqual(
+      DoubanResolutionStubURLProtocol.interestCalls.count, 1,
+      "同一条来源内容不应重新拉取")
+    XCTAssertEqual(viewModel.doubanCommentsPaginator.items.count, 1)
+    XCTAssertTrue(viewModel.hasDoubanComments)
   }
 
   /// 确认季是第 1 季时，切到第 2 季会按新季识别；切回第 1 季直接用来源 ID，不再发识别请求。
@@ -2557,6 +2691,74 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertNil(viewModel.tmdbRouteOrigin)
     XCTAssertNil(viewModel.sourceJumpTarget)
     XCTAssertEqual(viewModel.doubanJumpButtonState, .hidden)
+  }
+
+  /// 完整详情不是 TMDB 来源时，即使 TMDB 编号相同也撤掉来源，不能只隐藏货架却留下按钮/请求。
+  func testNonTMDBFullDetailInvalidatesRouteOrigin() async throws {
+    setDoubanFeatureToggles(comments: false, recommendations: false)
+    let fullDetail = MediaInfo(
+      tmdb_id: 278, source: "douban", title: "同名电影", type: "电影")
+    let origin = routeOrigin(
+      source: "bangumi", mediaID: "456", sourceType: "movie", tmdbID: 278, tmdbType: "movie")
+    let viewModel = makeViewModel(
+      detail: fullDetail, lookups: FakeDoubanLookups(), origin: origin)
+
+    viewModel.applyFullDetail(fullDetail)
+    try await Task.sleep(for: .milliseconds(100))
+
+    XCTAssertNil(viewModel.tmdbRouteOrigin)
+    XCTAssertNil(viewModel.sourceJumpTarget)
+    XCTAssertTrue(DoubanResolutionStubURLProtocol.sourceRecommendCalls.isEmpty)
+  }
+
+  /// 完整详情的来源是 TMDB 的常见写法时，不能把合法来源误作废。
+  func testTMDBDetailSourceVariantsKeepRouteOrigin() {
+    setDoubanFeatureToggles(comments: false, recommendations: false)
+    for source in ["themoviedb", "tmdb", " TheMovieDB "] {
+      let detail = MediaInfo(
+        tmdb_id: 278, source: source, title: "同名电影", type: "电影")
+      let origin = routeOrigin(
+        source: "bangumi", mediaID: "456", sourceType: "movie", tmdbID: 278,
+        tmdbType: "movie")
+      let viewModel = makeViewModel(
+        detail: detail, lookups: FakeDoubanLookups(), origin: origin)
+
+      viewModel.applyFullDetail(detail)
+
+      XCTAssertNotNil(viewModel.tmdbRouteOrigin, source)
+      XCTAssertNotNil(viewModel.sourceJumpTarget, source)
+    }
+  }
+
+  /// 来源推荐/来源按钮只在 TMDB 详情页生效；非 TMDB 页即使带着来源也不能发请求或显示按钮。
+  func testSourceRecommendationsRequireTMDBDetailPage() async throws {
+    setDoubanFeatureToggles(comments: false, recommendations: false)
+    let detail = MediaInfo(
+      tmdb_id: 278, source: "douban", title: "同名电影", type: "电影")
+    let viewModel = makeViewModel(detail: detail, lookups: FakeDoubanLookups())
+    viewModel.applyFullDetail(detail)
+    viewModel.setTMDBRouteOrigin(
+      routeOrigin(
+        source: "bangumi", mediaID: "456", sourceType: "movie", tmdbID: 278,
+        tmdbType: "movie"))
+
+    viewModel.loadSourceRecommendationsIfNeeded()
+    try await Task.sleep(for: .milliseconds(100))
+
+    XCTAssertNil(viewModel.sourceJumpTarget)
+    XCTAssertTrue(DoubanResolutionStubURLProtocol.sourceRecommendCalls.isEmpty)
+  }
+
+  /// 来源按钮和推荐路径共用正整数校验：带符号或零的来源 ID 不显示按钮。
+  func testSourceJumpTargetRejectsNonCanonicalNumericID() {
+    let detail = MediaInfo(
+      tmdb_id: 100, source: "themoviedb", title: "测试剧", type: "电视剧")
+    let viewModel = makeViewModel(
+      detail: detail, lookups: FakeDoubanLookups(),
+      origin: routeOrigin(
+        source: "bangumi", mediaID: "+123", sourceType: "tv", tmdbID: 100, tmdbType: "tv"))
+
+    XCTAssertNil(viewModel.sourceJumpTarget)
   }
 
   /// 作废后才到的旧解析结果被丢弃，不会给新条目挂上来源内容。
@@ -2978,6 +3180,37 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertEqual(viewModel.tmdbRouteOrigin?.needsSeasonConfirmation, true)
   }
 
+  /// 后台确认遇到临时失败时放开标记，页面重新激活可以再确认一次。
+  func testRouteSeasonConfirmationRetriesAfterTransientFailure() async throws {
+    setDoubanFeatureToggles(comments: false, recommendations: false)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    DoubanResolutionStubURLProtocol.mappingBody = Data("not-json".utf8)
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 654321, source: "themoviedb", title: "测试剧", type: "电视剧")
+    let origin = routeOrigin(
+      mediaID: "770011", sourceType: "tv", tmdbID: 654321, tmdbType: "tv",
+      tmdbSeason: nil, sourceSeason: 2, needsSeasonConfirmation: true)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups, origin: origin)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("失败后放开确认标记") {
+      !viewModel.hasRequestedRouteSeasonConfirmationForTesting
+    }
+    XCTAssertNil(viewModel.tmdbRouteOrigin?.tmdbSeason)
+
+    DoubanResolutionStubURLProtocol.mappingBody = Data(
+      """
+      {"success":true,"data":{"media_source":"douban","media_id":"770011","type":"tv",
+       "season":2,"tmdb_id":654321,"tmdb_type":"tv","tmdb_season":3}}
+      """.utf8)
+    viewModel.loadDoubanDiscussionIfNeeded()
+    try await waitUntil("重新确认到第 3 季") {
+      viewModel.tmdbRouteOrigin?.tmdbSeason == 3
+    }
+    XCTAssertEqual(viewModel.tmdbRouteOrigin?.needsSeasonConfirmation, false)
+  }
+
   /// 来源作废后晚到的后台确认结果被丢弃。
   func testCardTMDBIDSeasonConfirmationDroppedAfterInvalidation() async throws {
     setDoubanFeatureToggles(comments: false, recommendations: false)
@@ -3062,6 +3295,23 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     }
     XCTAssertEqual(lookups.recognitionCalls.first?.season, 1)
     XCTAssertEqual(viewModel.doubanJumpTarget?.douban_id, "123")
+  }
+
+  /// 特别篇（第 0 季）的胶囊沿用全应用的「特别篇」，不能显示成「第0季」。
+  func testDoubanChipTitleLabelsSeasonZeroAsSpecials() async throws {
+    setDoubanFeatureToggles(comments: false, recommendations: false)
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 100, source: "themoviedb", title: "测试剧", type: "电视剧",
+      season: 0, rawPayload: ["number_of_seasons": .int(2)])
+    let origin = routeOrigin(
+      mediaID: "1292052", sourceType: "电视剧", tmdbID: 100, tmdbType: "tv", tmdbSeason: 0)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups, origin: origin)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("特别篇来源短评") { viewModel.doubanCommentsPaginator.items.count == 1 }
+
+    XCTAssertEqual(viewModel.doubanChipTitle(for: .comment), "特别篇 短评 1")
   }
 
   /// 后台确认晚到时不改剧集行已经选好的季，也不把来源内容塞进当前季。

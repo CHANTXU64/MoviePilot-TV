@@ -1891,6 +1891,10 @@ struct MediaDetailView: View {
                 .foregroundColor(.primary)
                 .opacity(isEntryLoading ? 0.35 : 1)
               }
+              .disabled(isEntryLoading || !allowsRequests)
+              .accessibilityValue(
+                isEntryStillLoading ? "加载中"
+                  : (preloadTask.isDetailFailed || !allowsRequests ? "不可用" : ""))
               .transition(.opacity)
               .focused($focusedAuxiliaryHeader, equals: .source)
             }

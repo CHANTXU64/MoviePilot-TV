@@ -2849,8 +2849,7 @@ class APIService: ObservableObject {
   static func sourceRecommendationPath(source: String, mediaID: String) -> String? {
     guard let source = MediaIdentifier.normalizeSource(source),
       source == "bangumi" || source == "anilist",
-      let mediaID = MediaIdentifier.normalizedString(mediaID),
-      mediaID.allSatisfy({ $0.isASCII && $0.isNumber }),
+      let mediaID = MediaIdentifier.positiveNumericSourceIdentifier(mediaID),
       let encodedID = encodeMediaIDPathSegment(mediaID)
     else { return nil }
     return "\(source)/recommend/\(encodedID)"

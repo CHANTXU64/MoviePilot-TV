@@ -130,6 +130,12 @@ final class DoubanDiscussionRequestTests: XCTestCase {
       "anilist/recommend/154587")
     XCTAssertNil(APIService.sourceRecommendationPath(source: "bangumi", mediaID: "12/34"))
     XCTAssertNil(APIService.sourceRecommendationPath(source: "anilist", mediaID: "154 587"))
+    XCTAssertNil(APIService.sourceRecommendationPath(source: "bangumi", mediaID: "0"))
+    XCTAssertNil(APIService.sourceRecommendationPath(source: "bangumi", mediaID: "+123"))
+    XCTAssertNil(APIService.sourceRecommendationPath(source: "anilist", mediaID: "12.3"))
+    XCTAssertEqual(
+      APIService.sourceRecommendationPath(source: "bangumi", mediaID: "00123"),
+      "bangumi/recommend/123")
     XCTAssertNil(APIService.sourceRecommendationPath(source: "douban", mediaID: "123"))
   }
 
