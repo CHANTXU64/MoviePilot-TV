@@ -1805,7 +1805,8 @@ struct MediaDetailView: View {
                     navigationCoordinator.push(
                       target,
                       loadingPosterURL: images.poster,
-                      sourcePosterURLs: MediaDetailPlaceholderImage.urls(for: images),
+                      sourcePosterSources: MediaDetailPlaceholderImage.posterSources(
+                        for: viewModel.detail, using: apiService),
                       ifCurrent: navigationSource
                     )
                   }
@@ -1839,7 +1840,8 @@ struct MediaDetailView: View {
                 navigationCoordinator.push(
                   doubanTarget,
                   loadingPosterURL: images.poster,
-                  sourcePosterURLs: MediaDetailPlaceholderImage.urls(for: images),
+                  sourcePosterSources: MediaDetailPlaceholderImage.posterSources(
+                    for: viewModel.detail, using: apiService),
                   ifCurrent: navigationSource
                 )
               } label: {
@@ -1872,7 +1874,8 @@ struct MediaDetailView: View {
                 navigationCoordinator.push(
                   sourceJumpTarget,
                   loadingPosterURL: images.poster,
-                  sourcePosterURLs: MediaDetailPlaceholderImage.urls(for: images),
+                  sourcePosterSources: MediaDetailPlaceholderImage.posterSources(
+                    for: viewModel.detail, using: apiService),
                   ifCurrent: navigationSource
                 )
               } label: {

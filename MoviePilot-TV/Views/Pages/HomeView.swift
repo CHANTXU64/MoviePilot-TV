@@ -429,16 +429,45 @@ private struct MediaSectionView: View {
     HomeViewModel.supportsMediaLibraryDeepLink(serverType: item.server_type)
   }
 
-  private func cardImageURLs(for item: MediaServerPlayItem, server: String) -> (primary: URL?, fallback: URL?) {
+  /// 卡片显示和进详情占位共用同一份图片来源定义，避免两处各写一遍后漂移。
+  private func cardImageSources(
+    for item: MediaServerPlayItem, server: String
+  ) -> (primary: MediaDetailEntryPosterSource?, fallback: MediaDetailEntryPosterSource?) {
+    let image = item.image?.isEmpty == false ? item.image : nil
+    let useCookies = item.use_cookies?.value
     switch content {
     case .latest:
       return (
-        item.imageURLs(cardPosterPixelWidth: Self.cardPosterPixelWidth).image,
-        viewModel.posterFallbackURL(for: item, server: server)
+        image.map {
+          .mediaServer(image: $0, useCookies: useCookies, cardPosterPixelWidth: Self.cardPosterPixelWidth)
+        },
+        viewModel.posterFallbackSource(for: item, server: server)
       )
     case .continueWatching:
-      return (item.imageURLs().image, viewModel.continueWatchingPosterFallbackURL(for: item, server: server))
+      return (
+        image.map { .mediaServer(image: $0, useCookies: useCookies, cardPosterPixelWidth: nil) },
+        viewModel.continueWatchingPosterFallbackSource(for: item, server: server)
+      )
     }
+  }
+
+  private func cardImageURLs(for item: MediaServerPlayItem, server: String) -> (primary: URL?, fallback: URL?) {
+    let sources = cardImageSources(for: item, server: server)
+    return (
+      sources.primary?.resolveURLs(using: .shared).first,
+      sources.fallback?.resolveURLs(using: .shared).first
+    )
+  }
+
+  private func cardPosterSources(
+    for item: MediaServerPlayItem, server: String
+  ) -> [MediaDetailEntryPosterSource] {
+    let sources = cardImageSources(for: item, server: server)
+    var result = [sources.primary, sources.fallback].compactMap { $0 }
+    if content == .latest, let image = item.image, !image.isEmpty {
+      result.append(.mediaServer(image: image, useCookies: item.use_cookies?.value, cardPosterPixelWidth: nil))
+    }
+    return result
   }
 
   /// 在应用内打开条目（见 `HomeViewModel.cardDestination`）：打开详情页，没有 TMDB 编号的直接播放。
@@ -462,11 +491,9 @@ private struct MediaSectionView: View {
       }
       switch destination {
       case .detail(let target):
-        let cardImages = cardImageURLs(for: item, server: server)
-        let sourcePosterURLs = MediaDetailPlaceholderImage.urls(
-          primary: cardImages.primary, fallback: cardImages.fallback)
+        let sourcePosterSources = cardPosterSources(for: item, server: server)
         navigationCoordinator.push(
-          target, loadingPosterURL: loadingPosterURL, sourcePosterURLs: sourcePosterURLs,
+          target, loadingPosterURL: loadingPosterURL, sourcePosterSources: sourcePosterSources,
           ifCurrent: navigationSource)
       case .play(let target):
         guard navigationCoordinator.isCurrent(navigationSource) else { return }

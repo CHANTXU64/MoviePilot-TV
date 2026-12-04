@@ -789,6 +789,45 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     let url = try XCTUnwrap(viewModel.posterFallbackURL(for: item, server: "emby"))
     XCTAssertTrue(url.absoluteString.contains("latest-poster.jpg"), "用的是 TMDB 海报")
     XCTAssertTrue(url.absoluteString.hasPrefix("https://image.tmdb.org/t/p/w500/"))
+    let source = try XCTUnwrap(viewModel.posterFallbackSource(for: item, server: "emby"))
+    XCTAssertEqual(source, .mediaPoster("https://image.tmdb.org/t/p/original/latest-poster.jpg"))
+
+    // 切换图片代理后，补图地址与详情入口来源都应按新代理重算。
+    service.useImageCache = true
+    let proxiedCardURL = try XCTUnwrap(viewModel.posterFallbackURL(for: item, server: "emby"))
+    let proxiedEntryURL = try XCTUnwrap(source.resolveURLs(using: service).first)
+    XCTAssertEqual(proxiedCardURL, proxiedEntryURL)
+    XCTAssertTrue(proxiedEntryURL.absoluteString.contains("/api/v1/system/cache/image"))
+  }
+
+  /// 首页「继续观看」补图保留原始背景路径，切换图片代理后卡片与详情入口占位都按新配置解析。
+  func testContinueWatchingFallbackSourceReResolvesWhenImageProxyChanges() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    await viewModel.refreshData()
+
+    let item = try XCTUnwrap(viewModel.continueWatching.first)
+    HomeContinueWatchingURLProtocol.stub.setMediaSearchBody(
+      #"[{"tmdb_id":209867,"source":"themoviedb","media_id":"209867","title":"某剧","type":"电视剧","year":"2024"}]"#)
+    HomeContinueWatchingURLProtocol.stub.setMediaDetailBody(
+      path: "/api/v1/media/209867",
+      #"{"tmdb_id":209867,"source":"themoviedb","media_id":"209867","title":"某剧","type":"电视剧","backdrop_path":"https://image.tmdb.org/t/p/original/cw-backdrop.jpg"}"#)
+
+    viewModel.loadContinueWatchingPosterFallback(for: item, server: "emby")
+    try await waitUntil {
+      viewModel.continueWatchingPosterFallbackSource(for: item, server: "emby") != nil
+    }
+
+    let source = try XCTUnwrap(viewModel.continueWatchingPosterFallbackSource(for: item, server: "emby"))
+    XCTAssertEqual(source, .backdrop("https://image.tmdb.org/t/p/original/cw-backdrop.jpg"))
+    let directURL = try XCTUnwrap(viewModel.continueWatchingPosterFallbackURL(for: item, server: "emby"))
+    XCTAssertTrue(directURL.absoluteString.hasPrefix("https://image.tmdb.org/t/p/original/"))
+
+    service.useImageCache = true
+    let proxiedCardURL = try XCTUnwrap(viewModel.continueWatchingPosterFallbackURL(for: item, server: "emby"))
+    let proxiedEntryURL = try XCTUnwrap(source.resolveURLs(using: service).first)
+    XCTAssertEqual(proxiedCardURL, proxiedEntryURL)
+    XCTAssertTrue(proxiedEntryURL.absoluteString.contains("/api/v1/system/cache/image"))
   }
 
   /// 撤销超管权限清空「最近添加」时，已缓存的补图结果也要一并清掉，与「继续观看」一致。
@@ -1215,10 +1254,27 @@ final class ImageFallbackStoreTests: XCTestCase {
     var store = ImageFallbackStore<TestIdentity>()
     let identity = TestIdentity(id: "1")
     XCTAssertTrue(store.beginLoad(key: "k", identity: identity))
-    XCTAssertTrue(store.apply(url: url("a"), for: "k", identity: identity))
+    XCTAssertTrue(store.apply(url: url("a"), path: "/a.jpg", for: "k", identity: identity))
+    XCTAssertEqual(store.path(for: "k"), "/a.jpg")
     store.clear()
     XCTAssertNil(store.url(for: "k"))
+    XCTAssertNil(store.path(for: "k"))
     XCTAssertTrue(store.beginLoad(key: "k", identity: identity), "clear 后可以重新找")
+  }
+
+  func testPathTracksRawSourceAndClearsWithNilURL() {
+    var store = ImageFallbackStore<TestIdentity>()
+    let identity = TestIdentity(id: "1")
+    XCTAssertTrue(store.beginLoad(key: "k", identity: identity))
+    XCTAssertTrue(store.apply(url: url("a"), path: "/first.jpg", for: "k", identity: identity))
+    XCTAssertEqual(store.path(for: "k"), "/first.jpg")
+    XCTAssertFalse(store.apply(url: url("a"), path: "/first.jpg", for: "k", identity: identity))
+    XCTAssertTrue(store.apply(url: url("a"), path: "/second.jpg", for: "k", identity: identity))
+    XCTAssertEqual(store.path(for: "k"), "/second.jpg")
+    XCTAssertTrue(store.apply(url: url("a"), path: "", for: "k", identity: identity))
+    XCTAssertNil(store.path(for: "k"), "空路径不会写入原始路径缓存")
+    XCTAssertTrue(store.apply(url: nil, path: "/ignored.jpg", for: "k", identity: identity))
+    XCTAssertNil(store.path(for: "k"))
   }
 }
 

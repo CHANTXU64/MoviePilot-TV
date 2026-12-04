@@ -5623,6 +5623,50 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(again.libraryJumpSnapshot?.isConfirmedByNavigation, true)
   }
 
+  /// 「最近添加」已有补图后，若 TMDB 对应关系暂时不可用且按片名重新查回空路径，
+  /// 必须把旧路径和旧 URL 一起保留，不能写进空路径导致卡片和详情占位都取不到图。
+  func testLatestPosterFallbackKeepsPreviousPathAndURLWhenUnlinkedLookupReturnsEmptyPath() async throws {
+    let (home, own, _) = try await makeLatestCardHome(listsLatestItems: true)
+    try await waitUntil {
+      home.libraryLink(for: own, server: "a") == .detail(tmdbID: 222, mediaType: "电影")
+    }
+
+    let originalPath = "https://image.tmdb.org/t/p/original/own-poster.jpg"
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/media/222"] =
+        #"{"tmdb_id":222,"source":"themoviedb","media_id":"222","title":"测试电影","type":"电影","poster_path":"\#(originalPath)"}"#
+    }
+    let initialLoad = try XCTUnwrap(home.loadPosterFallback(for: own, server: "a"))
+    await initialLoad.value
+    XCTAssertEqual(home.posterFallbackSource(for: own, server: "a"), .mediaPoster(originalPath))
+    let initialURL = try XCTUnwrap(home.posterFallbackURL(for: own, server: "a"))
+    XCTAssertTrue(initialURL.absoluteString.contains("own-poster.jpg"))
+
+    // 令条目暂时处于 link == nil，按片名重查返回空 poster_path。
+    UserDefaults.standard.set(false, forKey: PlaybackPreferences.inAppPlaybackKey)
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/media/search"] =
+        #"[{"tmdb_id":999,"source":"themoviedb","media_id":"999","title":"测试电影","type":"电影"}]"#
+      $0.mediaDetails["/api/v1/media/999"] =
+        #"{"tmdb_id":999,"source":"themoviedb","media_id":"999","title":"测试电影","type":"电影","poster_path":""}"#
+    }
+    let fallbackReload = try XCTUnwrap(home.loadPosterFallback(for: own, server: "a"))
+    await fallbackReload.value
+    XCTAssertTrue(
+      PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/999" },
+      "应实际完成一次按片名重查详情的补图请求")
+
+    XCTAssertEqual(
+      home.posterFallbackSource(for: own, server: "a"), .mediaPoster(originalPath),
+      "空路径不能覆盖之前有效的原始补图路径")
+    let preservedURL = try XCTUnwrap(home.posterFallbackURL(for: own, server: "a"))
+    XCTAssertTrue(preservedURL.absoluteString.contains("own-poster.jpg"), "原有补图地址应继续可用")
+
+    services.last?.useImageCache = true
+    let proxiedURL = try XCTUnwrap(home.posterFallbackURL(for: own, server: "a"))
+    XCTAssertTrue(proxiedURL.absoluteString.contains("/api/v1/system/cache/image"))
+  }
+
   /// 一台 Emby（a）上两张「最近添加」卡：731 自带 TMDB 222，800 没有编号、片名能识别成 TMDB 444。
   /// `listsLatestItems` 为 true 时「最近添加」接口返回这两张卡，读列表时就把链接读好。
   private func makeLatestCardHome(listsLatestItems: Bool) async throws

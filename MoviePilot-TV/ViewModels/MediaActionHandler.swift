@@ -207,15 +207,19 @@ class MediaActionHandler: ObservableObject {
     _ item: MediaInfo,
     in coordinator: ImageNavigationCoordinator,
     sourceToken: ImageNavigationSourceToken,
-    loadingPosterURL: URL? = nil
+    loadingPosterURL: URL? = nil,
+    sourcePosterSources: [MediaDetailEntryPosterSource] = []
   ) async -> ImageNavigationEntry? {
     guard !Task.isCancelled, coordinator.isCurrent(sourceToken) else { return nil }
     let sessionSnapshot = apiService.sessionSnapshot()
     let images = item.imageURLs
     let posterURL = loadingPosterURL ?? images.poster
-    // 卡片的主图加载失败时会改显示原图。TMDB 目标清空了图片路径，要在切换目标前记下卡片这两张图，
-    // 详情占位才能复用卡片正在显示的那张，不再重试失败的地址。
-    let sourcePosterURLs = MediaDetailPlaceholderImage.urls(for: images, primary: posterURL)
+    // 卡片的主图加载失败时会改显示原图，且 TMDB 目标会清空图片路径；保留可重算的来源输入，
+    // 既能复用卡片正在显示的那张，也能在图片配置刷新后按当前配置重算，不丢失有效入口图。
+    let resolvedPosterSources = sourcePosterSources.isEmpty
+      ? MediaDetailPlaceholderImage.posterSources(
+        for: item, explicitPosterURL: loadingPosterURL, using: apiService)
+      : sourcePosterSources
 
     switch TMDBDetailOpenPolicy.decision(
       for: item,
@@ -223,7 +227,7 @@ class MediaActionHandler: ObservableObject {
       hasRecognitionReporting: apiService.supportsTMDBRecognitionReporting
     ) {
     case .openSource:
-      return pushIfCurrent(item, posterURL: posterURL, sourcePosterURLs: sourcePosterURLs,
+      return pushIfCurrent(item, posterURL: posterURL, sourcePosterSources: resolvedPosterSources,
           sourceToken: sourceToken, in: coordinator)
 
     case .openTMDB(let tmdbId):
@@ -231,7 +235,7 @@ class MediaActionHandler: ObservableObject {
       if let target = apiService.mediaPreloader.confirmedTMDBTarget(for: item),
         TMDBDetailOpenPolicy.targetKeepsConfirmedSeason(target, for: item)
       {
-        return pushIfCurrent(target, posterURL: posterURL, sourcePosterURLs: sourcePosterURLs,
+        return pushIfCurrent(target, posterURL: posterURL, sourcePosterSources: resolvedPosterSources,
           sourceToken: sourceToken, in: coordinator)
       }
       // 来源季号不能直接当成 TMDB 季：先推入来源页，由后端确认后再切换。
@@ -241,7 +245,7 @@ class MediaActionHandler: ObservableObject {
           in: coordinator,
           sourceToken: sourceToken,
           posterURL: posterURL,
-          sourcePosterURLs: sourcePosterURLs,
+          sourcePosterSources: resolvedPosterSources,
           sessionSnapshot: sessionSnapshot
         )
       }
@@ -250,7 +254,7 @@ class MediaActionHandler: ObservableObject {
         for: item, tmdbId: tmdbId,
         season: item.type == "电视剧" ? nil : .some(nil))
       target.tmdbRouteOrigin = Self.routeOrigin(for: item, tmdbId: tmdbId)
-      return pushIfCurrent(target, posterURL: posterURL, sourcePosterURLs: sourcePosterURLs,
+      return pushIfCurrent(target, posterURL: posterURL, sourcePosterSources: resolvedPosterSources,
           sourceToken: sourceToken, in: coordinator)
 
     case .recognize:
@@ -258,7 +262,7 @@ class MediaActionHandler: ObservableObject {
       if let target = apiService.mediaPreloader.confirmedTMDBTarget(for: item),
         TMDBDetailOpenPolicy.targetKeepsConfirmedSeason(target, for: item)
       {
-        return pushIfCurrent(target, posterURL: posterURL, sourcePosterURLs: sourcePosterURLs,
+        return pushIfCurrent(target, posterURL: posterURL, sourcePosterSources: resolvedPosterSources,
           sourceToken: sourceToken, in: coordinator)
       }
       return pushPendingDetail(
@@ -266,7 +270,7 @@ class MediaActionHandler: ObservableObject {
         in: coordinator,
         sourceToken: sourceToken,
         posterURL: posterURL,
-        sourcePosterURLs: sourcePosterURLs,
+        sourcePosterSources: resolvedPosterSources,
         sessionSnapshot: sessionSnapshot
       )
     }
@@ -277,14 +281,14 @@ class MediaActionHandler: ObservableObject {
     in coordinator: ImageNavigationCoordinator,
     sourceToken: ImageNavigationSourceToken,
     posterURL: URL?,
-    sourcePosterURLs: [URL],
+    sourcePosterSources: [MediaDetailEntryPosterSource],
     sessionSnapshot: APIServiceSessionSnapshot
   ) -> ImageNavigationEntry? {
     guard
       let entry = coordinator.push(
         item,
         loadingPosterURL: posterURL,
-        sourcePosterURLs: sourcePosterURLs,
+        sourcePosterSources: sourcePosterSources,
         ifCurrent: sourceToken,
         awaitsTargetResolution: true
       )
@@ -315,13 +319,14 @@ class MediaActionHandler: ObservableObject {
   private func pushIfCurrent(
     _ target: MediaInfo,
     posterURL: URL?,
-    sourcePosterURLs: [URL],
+    sourcePosterSources: [MediaDetailEntryPosterSource],
     sourceToken: ImageNavigationSourceToken,
     in coordinator: ImageNavigationCoordinator
   ) -> ImageNavigationEntry? {
     guard !Task.isCancelled else { return nil }
     return coordinator.push(
-      target, loadingPosterURL: posterURL, sourcePosterURLs: sourcePosterURLs, ifCurrent: sourceToken)
+      target, loadingPosterURL: posterURL, sourcePosterSources: sourcePosterSources,
+      ifCurrent: sourceToken)
   }
 
   /// 只向后端要确认过的 TMDB 目标，最多等 `timeout`；不在这里做名称识别。

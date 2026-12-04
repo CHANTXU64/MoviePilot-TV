@@ -2,6 +2,42 @@ import ImageIO
 import Kingfisher
 import UIKit
 
+/// 详情页入口海报的可重算来源：图片配置（代理开关、Bangumi 代理、媒体服务器缩略图能力）
+/// 变化后按当前 `APIService` 重新解析候选地址，而不是无差别丢弃仍有效的远程入口海报。
+nonisolated enum MediaDetailEntryPosterSource: Equatable {
+  /// 普通媒体海报路径：按当前配置展开为降尺寸海报与原图回退。
+  case mediaPoster(String)
+  /// 背景/剧照路径（如「继续观看」补图）：按当前配置解析。
+  case backdrop(String)
+  /// 订阅卡片海报路径：按订阅海报配置解析。
+  case subscribePoster(String)
+  /// 媒体服务器卡片图片：按当前缩略图支持情况解析。
+  case mediaServer(image: String, useCookies: Bool?, cardPosterPixelWidth: Int?)
+  /// 本地文件或无原始路径可重算的固定地址。
+  case fixed(URL)
+
+  @MainActor
+  func resolveURLs(using apiService: APIService) -> [URL] {
+    switch self {
+    case .mediaPoster(let path):
+      return MediaDetailPlaceholderImage.urls(
+        primary: apiService.getPosterImageUrl(posterPath: path),
+        fallback: apiService.getPosterImageUrlOriginal(posterPath: path)
+      )
+    case .backdrop(let path):
+      return apiService.getBackdropImageUrl(backdropPath: path).map { [$0] } ?? []
+    case .subscribePoster(let path):
+      return apiService.getSubscribePosterImageUrl(poster: path).map { [$0] } ?? []
+    case .mediaServer(let image, let useCookies, let width):
+      return apiService.getMediaServerPosterImageURL(
+        image: image, useCookies: useCookies, cardPosterPixelWidth: width
+      ).map { [$0] } ?? []
+    case .fixed(let url):
+      return [url]
+    }
+  }
+}
+
 /// 焦点预载和导航条目用同一份 320 像素海报缓存。
 nonisolated enum MediaDetailPlaceholderImage {
   static let longEdge: CGFloat = 320
@@ -55,10 +91,39 @@ nonisolated enum MediaDetailPlaceholderImage {
   }
 
   @MainActor
-  static func urls(for images: MediaInfo.ImageURLs, primary: URL? = nil) -> [URL] {
-    let resolvedPrimary = primary ?? images.poster
-    let fallback = resolvedPrimary == images.poster ? images.posterFallback : nil
-    return urls(primary: resolvedPrimary, fallback: fallback)
+  static func posterSources(
+    for media: MediaInfo,
+    explicitPosterURL: URL? = nil,
+    using apiService: APIService
+  ) -> [MediaDetailEntryPosterSource] {
+    if let posterPath = media.poster_path, !posterPath.isEmpty {
+      let mediaPoster = apiService.getPosterImageUrl(posterPath: posterPath)
+      if explicitPosterURL == nil || explicitPosterURL == mediaPoster
+        || explicitPosterURL == media.imageURLs.poster
+      {
+        return [.mediaPoster(posterPath)]
+      }
+    }
+    return explicitPosterURL.map { [.fixed($0)] } ?? []
+  }
+
+  static func subscribePosterSources(for subscribe: Subscribe) -> [MediaDetailEntryPosterSource] {
+    guard let poster = subscribe.poster, !poster.isEmpty else { return [] }
+    return [.subscribePoster(poster)]
+  }
+
+  @MainActor
+  static func resolveURLs(
+    from sources: [MediaDetailEntryPosterSource],
+    using apiService: APIService
+  ) -> [URL] {
+    var resolved: [URL] = []
+    for source in sources {
+      for url in source.resolveURLs(using: apiService) where !resolved.contains(url) {
+        resolved.append(url)
+      }
+    }
+    return resolved
   }
 
   @MainActor
@@ -110,6 +175,7 @@ nonisolated struct MediaDetailBackgroundRequest: Equatable {
 
   let backdrop: BackdropIdentity
   let posterURLs: [URL]
+  let allowsRequests: Bool
   let revealsPosterWithoutBackdrop: Bool
 
   init(
@@ -118,6 +184,7 @@ nonisolated struct MediaDetailBackgroundRequest: Equatable {
   ) {
     backdrop = BackdropIdentity(configuration: configuration, url: backdropURL)
     self.posterURLs = posterURLs
+    self.allowsRequests = allowsRequests
     revealsPosterWithoutBackdrop = allowsRequests && !hasLocalBackground && backdropURL == nil
       && (hasResolvedDetail || detailFailed)
   }

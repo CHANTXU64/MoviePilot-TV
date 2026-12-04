@@ -133,7 +133,8 @@ struct MediaContextMenuItems: View {
               navigationCoordinator.push(
                 target,
                 loadingPosterURL: images.poster,
-                sourcePosterURLs: MediaDetailPlaceholderImage.urls(for: images),
+                sourcePosterSources: MediaDetailPlaceholderImage.posterSources(
+                  for: item, using: APIService.shared),
                 ifCurrent: navigationSource
               )
             }
