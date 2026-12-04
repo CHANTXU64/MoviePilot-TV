@@ -595,7 +595,10 @@ class MediaActionHandler: ObservableObject {
         tmdbIdToUse = try await apiService.cachedRecognizedTmdbId(
           title: title,
           year: item.year,
-          type: item.type
+          type: item.type,
+          originalTitle: item.original_title,
+          season: (mappingMedia ?? item).season,
+          origin: MediaRecognitionOrigin(media: item)
         )
       } catch is CancellationError {
         return nil
@@ -637,6 +640,13 @@ class MediaActionHandler: ObservableObject {
     if usesItemTmdbId {
       target.tmdbRouteOrigin = Self.routeOrigin(
         for: item, tmdbId: tmdbId, sourceSeason: routeSourceSeason)
+    } else {
+      // 编号来自名称识别（没有来源身份的条目，例如媒体库卡片）：详情页按年份核对。
+      target.nameRecognitionCheck = NameRecognitionCheck(
+        origin: MediaRecognitionOrigin(media: item), originYear: item.year,
+        originSeason: MediaTitleMatching.sourceSeason(
+          title: item.title, season: item.season, isTV: MediaTitleMatching.mediaKind(target.type) == "tv"),
+        tmdbID: tmdbId, tmdbType: target.type)
     }
     return target
   }
@@ -706,6 +716,12 @@ class MediaActionHandler: ObservableObject {
     var target = tmdbJumpTarget(
       for: item, tmdbId: tmdbId, type: isTV ? "电视剧" : "电影", season: .some(seasonHint))
     target.tmdbSeasonHint = seasonHint
+    // 编号只凭片名猜出：详情页加载完按年份核对，明显不是同一部的记进反向缓存。
+    target.nameRecognitionCheck = NameRecognitionCheck(
+      origin: MediaRecognitionOrigin(media: item), originYear: item.year,
+      originSeason: isTV
+        ? MediaTitleMatching.sourceSeason(title: item.title, season: season ?? item.season, isTV: true) : nil,
+      tmdbID: tmdbId, tmdbType: request.mediaType)
     return TMDBTargetResolution(origin: request.identity, target: target, isNameRecognized: true)
   }
 

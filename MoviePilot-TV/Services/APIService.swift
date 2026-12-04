@@ -390,6 +390,8 @@ class APIService: ObservableObject {
     var episodeTrialDownloadClientsCacheClock: () -> Date = Date.init
     /// 测试用：在首次使用前指定确认关系的缓存文件，避免同一用例组共用生产缓存。
     var mediaMappingStoreFileURLForTesting: URL?
+    /// 测试用：在首次使用前指定名称识别反向缓存的文件。
+    var recognitionRejectionStoreFileURLForTesting: URL?
   #endif
 
   /// 后端确认过的跨来源 → TMDB 关系：按服务器隔离、跨账号复用、存 30 天，不随会话作用域拆除。
@@ -404,6 +406,18 @@ class APIService: ObservableObject {
   }()
 
   var mediaMappingStore: MediaMappingStore { mediaMappingStoreStorage }
+
+  /// 名称识别的反向缓存：跳过去后年份明显对不上的 TMDB 条目，这个来源以后不再用。
+  /// 和确认关系一样按服务器隔离、不随会话作用域拆除；测试实例默认只存内存。
+  private lazy var recognitionRejectionStoreStorage: MediaRecognitionRejectionStore = {
+    #if TESTING
+      MediaRecognitionRejectionStore(fileURL: recognitionRejectionStoreFileURLForTesting)
+    #else
+      return MediaRecognitionRejectionStore()
+    #endif
+  }()
+
+  var recognitionRejectionStore: MediaRecognitionRejectionStore { recognitionRejectionStoreStorage }
 
   var baseURL: String { session.baseURL }
   var token: String? { session.token }
@@ -2327,20 +2341,59 @@ class APIService: ObservableObject {
     return nil
   }
 
-  /// 同 `recognizeTmdbId`，结果在会话里记住（`libraryRecognitionCache`）：认出存 7 天、认不出存 1 小时；
-  /// 请求失败不记，下次再识别。键里的媒体类型先归一化，「电视剧」和「tv」共用同一结论。
-  func cachedRecognizedTmdbId(title: String, year: String?, type: String?) async throws -> Int? {
+  /// 按片名、年份识别 TMDB 编号（规则见 `recognizeTmdbId`），结果在会话里记住（`libraryRecognitionCache`）：
+  /// 认出存 7 天、认不出存 1 小时；请求失败不记，下次再识别。
+  ///
+  /// 缓存键包含参与识别的全部输入：片名、原名、年份、季号、归一化后的类型（「电视剧」和「tv」共用同一结论），
+  /// 以及反向缓存里这个来源已经排除的条目——排除项变了就重新识别，不会继续给出已经证实认错的编号。
+  /// 读反向缓存之前冻结会话：期间换了账号或服务器就放弃，不拿旧页面的输入用新会话发请求。
+  func cachedRecognizedTmdbId(
+    title: String,
+    year: String?,
+    type: String?,
+    originalTitle: String? = nil,
+    season: Int? = nil,
+    origin: MediaRecognitionOrigin? = nil
+  ) async throws -> Int? {
     // 空白的年份、类型和“没给”是一个意思：识别对 nil 不设限，对空串却会拒掉所有带年份的候选。
     // 先统一成 nil，缓存键和实际识别用同一份输入，nil 与空串不会共用一条错误的结论。
     guard let title = trimmedNonEmpty([title]) else { return nil }
     let year = trimmedNonEmpty([year])
     let type = trimmedNonEmpty([type])
-    let key = [type.map { normalizeMediaType($0) } ?? "", year ?? "", title]
-      .map { $0.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? $0 }
-      .joined(separator: "|")
+    let originalTitle = trimmedNonEmpty([originalTitle])
+    let snapshot = sessionSnapshot()
+    let excluded = await rejectedRecognitionTargets(for: origin, serverKey: session.baseURL)
+    try validateSessionSnapshot(snapshot)
+    let excludedKey = excluded.map { "\($0.type)\($0.id)" }.sorted().joined(separator: ",")
+    let key = [
+      type.map { normalizeMediaType($0) } ?? "", year ?? "", season.map(String.init) ?? "", title,
+      originalTitle ?? "", excludedKey,
+    ]
+    .map { $0.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? $0 }
+    .joined(separator: "|")
     return try await sessionCachedValue(sessionScope.libraryRecognitionCache, key: key) {
-      try await self.recognizeTmdbId(title: title, year: year, type: type)
+      try await self.recognizeTmdbId(
+        title: title, year: year, type: type, originalTitle: originalTitle, season: season,
+        excluding: excluded)
     }
+  }
+
+  /// 反向缓存里这个来源已经排除的 TMDB 条目；没有来源时为空。不给服务器键时按当前会话的服务器。
+  func rejectedRecognitionTargets(
+    for origin: MediaRecognitionOrigin?, serverKey: String? = nil
+  ) async -> Set<TMDBRef> {
+    guard let origin else { return [] }
+    return await recognitionRejectionStore.rejectedTargets(
+      for: origin, serverKey: serverKey ?? session.baseURL)
+  }
+
+  /// 名称识别跳过去后核对出认错了：记进反向缓存（用核对开始时冻结的服务器键），
+  /// 再通知还拿着这个结果的预载任务和首页卡片丢掉它，下次按下时重新识别。
+  func rejectNameRecognition(_ check: NameRecognitionCheck, serverKey: String) async {
+    await recognitionRejectionStore.reject(check.target, for: check.origin, serverKey: serverKey)
+    Logger.info(
+      "[APIService] 名称识别认错，已记入反向缓存: \(check.origin.key) → \(check.target.type)/\(check.target.id)")
+    NotificationCenter.default.post(name: .nameRecognitionRejected, object: check)
   }
 
   /// TMDB 条目的海报路径（读 MoviePilot 详情），在会话里记住（`tmdbArtworkCache`），没有海报也记住。
@@ -2362,157 +2415,128 @@ class APIService: ObservableObject {
     }
   }
 
-  /// 优化后的 TMDB ID 识别逻辑 (移植并增强自 MediaIdSelector.vue)
-  /// 结合了 searchMedia (基于影视数据库的精确搜索) 和 recognizeMedia (基于名称规则的模糊猜测)
-  /// 旨在提升 Douban、Bangumi、媒体库项目的识别准确率。
+  /// 按片名识别 TMDB 编号，用于豆瓣 / Bangumi / AniList 来源和没有外部编号的媒体库条目。
+  ///
+  /// 1. TMDB 搜索：片名和原名各查一次（电视剧的「片名2」再用去掉季号的片名查一次），候选的标题、原名或别名
+  ///    必须和已知片名一致（规则见 `MediaTitleMatching`），类型一致；年份规则见 `pickTMDBSearchCandidate`。
+  ///    找到同年的候选就停；否则几次查询的候选合在一起再挑。
+  /// 2. 搜索没有结果时回退到后端识别接口（适合带季、集、制作组信息的原始文件名）。后端会先把片名
+  ///    重新解析一遍（例如把「99.9：…」解析成「99」），所以它给出的结果还要再核对：片名或别名必须对上，
+  ///    年份不能明显对不上（见 `MediaTitleMatching.isImpossibleCandidate`）。
+  /// `season` 是来源条目的季号（没给时从片名后缀解析）；`excluded` 里的条目（反向缓存记下的认错结果）两段都不接受。
   func recognizeTmdbId(
     title: String,
     year: String? = nil,
-    type: String? = nil
+    type: String? = nil,
+    originalTitle: String? = nil,
+    season: Int? = nil,
+    excluding excluded: Set<TMDBRef> = []
   ) async throws -> Int? {
     let snapshot = sessionSnapshot()
-    var queryTitle = title.trimmingCharacters(in: .whitespaces)
     let searchYear = year?.trimmingCharacters(in: .whitespaces)
+    let normalizedTargetType = type.map { normalizeMediaType($0) }
+    let isTV = normalizedTargetType == "tv"
+    let sourceSeason = MediaTitleMatching.sourceSeason(title: title, season: season, isTV: isTV)
 
-    guard !queryTitle.isEmpty else { return nil }
-
-    // 1. 媒体库标题清洗逻辑：如果标题包含年份（常见于 Emby/Plex），则剥离年份以提高搜索准度
-    if let sy = searchYear, sy.count == 4, queryTitle.contains(sy) {
-      // 包含半角、全角及空格的年份后缀模式
-      let patterns = [
-        "(\(sy))", "[\(sy)]", " \(sy)",
-        "（\(sy)）", "【\(sy)】", "　\(sy)"
-      ]
-      for pattern in patterns {
-        queryTitle = queryTitle.replacingOccurrences(of: pattern, with: "")
+    // 媒体库标题常带年份（Emby/Plex 的「片名 (2016)」），剥掉年份、再去掉季号后缀，才能对上 TMDB 的系列标题。
+    let queryTitles = [title, originalTitle].compactMap { raw -> String? in
+      guard var text = raw?.trimmingCharacters(in: .whitespaces), !text.isEmpty else { return nil }
+      if let sy = searchYear, sy.count == 4, text.contains(sy) {
+        for pattern in ["(\(sy))", "[\(sy)]", " \(sy)", "（\(sy)）", "【\(sy)】", "　\(sy)"] {
+          text = text.replacingOccurrences(of: pattern, with: "")
+        }
       }
+      let stripped = MediaTitleMatching.removingSeasonSuffix(text)
+      return stripped.isEmpty ? nil : stripped
+    }
+    // 片名整个是季号（例如只有「第二季」）时没有可查的片名。
+    guard let primaryQuery = queryTitles.first,
+      MediaTitleMatching.normalized(primaryQuery) != nil
+    else { return nil }
+    let knownTitles = MediaTitleMatching.bases(queryTitles)
+    // 豆瓣「片名2」式分季（只看电视剧）：再用去掉尾部季号的片名查、比对整剧，
+    // 跳过去后由详情页按各季首播年核对。
+    let numberedSeasonTitles =
+      isTV ? queryTitles.compactMap(MediaTitleMatching.removingSeasonNumberSuffix) : []
+    let numberedSeasonBases = MediaTitleMatching.bases(numberedSeasonTitles).subtracting(knownTitles)
+    // 原名和片名归一化后一样时只查一次。
+    var queries: [String] = []
+    var seenQueries = Set<String>()
+    for query in queryTitles + numberedSeasonTitles {
+      guard let normalized = MediaTitleMatching.normalized(query),
+        seenQueries.insert(normalized).inserted
+      else { continue }
+      queries.append(query)
+    }
+    // 第二季起豆瓣条目的年份是那一季的，常比整剧首播晚好几年：这时才接受首播更早的同名剧。
+    let allowsEarlierPremiere = isTV && (sourceSeason ?? 0) >= 2
+    func pick(_ candidates: [MediaInfo], exactYearOnly: Bool) -> TMDBSearchPick? {
+      Self.pickTMDBSearchCandidate(
+        candidates, knownTitles: knownTitles, numberedSeasonBases: numberedSeasonBases,
+        targetType: normalizedTargetType, year: searchYear,
+        allowsEarlierPremiere: allowsEarlierPremiere, exactYearOnly: exactYearOnly,
+        excluded: excluded, normalizeType: normalizeMediaType)
     }
 
-    // 1.5 电视剧季数清洗逻辑：移除 "第二季"、"Season 2"、"S02" 等后缀，以便匹配 TMDB 原始系列标题
-    let seasonPatterns = ["\\s*第[一二三四五六七八九十\\d]+季$", "\\s*Season\\s*\\d+$", "\\s*S\\d+$"]
-    for pattern in seasonPatterns {
-      if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
-        let range = NSRange(queryTitle.startIndex..., in: queryTitle)
-        queryTitle = regex.stringByReplacingMatches(in: queryTitle, options: [], range: range, withTemplate: "")
-      }
-    }
-    queryTitle = queryTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-
-    guard !queryTitle.isEmpty else { return nil }
-
-    // 2. 尝试使用 searchMedia 进行精确搜索
-    // 首段失败不直接返回：暂存错误并继续 fallback，fallback 也无结果时抛出，避免伪装 no-match。
+    // 搜索失败不直接返回：暂存错误并继续 fallback，fallback 也无结果时抛出，避免伪装 no-match。
     var firstStageError: Error?
-    do {
-      Logger.debug("[APIService] 开始 TMDB 搜索识别: '\(title)' -> 清洗后: '\(queryTitle)'", metadata: ["year": searchYear ?? "n/a", "type": type ?? "n/a"])
-      
-      // 不传 type，保持与 Web 搜索接口一致；显式锁定 TMDB，避免受后端默认识别源影响。
-      let results = try await searchMedia(query: queryTitle, source: .themoviedb)
-      guard isSessionUnchanged(from: snapshot) else { throw CancellationError() }
-      let targetTitle = queryTitle.lowercased().trimmingCharacters(in: .whitespaces)
-
-      let normalizedTargetType = type.map { normalizeMediaType($0) }
-
-      // 第一轮：最严格匹配（标题 + 类型 + 年份完全一致）
-      for result in results {
-        let rTitle = (result.title ?? "").lowercased().trimmingCharacters(in: .whitespaces)
-        let rOrigTitle = (result.original_title ?? "").lowercased().trimmingCharacters(
-          in: .whitespaces)
-        let rOrigName = (result.original_name ?? "").lowercased().trimmingCharacters(
-          in: .whitespaces)
-
-        let titleMatch =
-          (rTitle == targetTitle || rOrigTitle == targetTitle || rOrigName == targetTitle)
-
-        let typeMatch: Bool = {
-          guard let targetT = normalizedTargetType, let resultT = result.type else { return true }
-          return targetT == normalizeMediaType(resultT)
-        }()
-
-        // 年份必须完全一致（如果都有年份的话）
-        let yearMatch = (searchYear == nil || result.year == nil || searchYear == result.year)
-
-        if titleMatch && typeMatch && yearMatch {
-          if let tmdbId = MediaIdentifier.validNumericIdentifier(result.tmdb_id) {
-            Logger.info("[APIService] Search 识别成功 (严格匹配): \(rTitle), TMDB: \(tmdbId)")
-            return tmdbId
-          }
+    var candidates: [MediaInfo] = []
+    var seenCandidates = Set<String>()
+    for query in queries {
+      do {
+        Logger.debug(
+          "[APIService] 开始 TMDB 搜索识别: '\(title)' -> 查询: '\(query)'",
+          metadata: ["year": searchYear ?? "n/a", "type": type ?? "n/a"])
+        // 不传 type，保持与 Web 搜索接口一致；显式锁定 TMDB，避免受后端默认识别源影响。
+        let results = try await searchMedia(query: query, source: .themoviedb)
+        guard isSessionUnchanged(from: snapshot) else { throw CancellationError() }
+        for result in results {
+          let key = "\(MediaTitleMatching.mediaKind(result.type) ?? "")|\(result.tmdb_id.map(String.init) ?? "")"
+          if seenCandidates.insert(key).inserted { candidates.append(result) }
         }
-      }
-
-      // 第二轮：允许1年误差的匹配（标题 + 类型 + 年份误差1年）
-      for result in results {
-        let rTitle = (result.title ?? "").lowercased().trimmingCharacters(in: .whitespaces)
-        let rOrigTitle = (result.original_title ?? "").lowercased().trimmingCharacters(
-          in: .whitespaces)
-        let rOrigName = (result.original_name ?? "").lowercased().trimmingCharacters(
-          in: .whitespaces)
-
-        let titleMatch =
-          (rTitle == targetTitle || rOrigTitle == targetTitle || rOrigName == targetTitle)
-
-        let typeMatch: Bool = {
-          guard let targetT = normalizedTargetType, let resultT = result.type else { return true }
-          return targetT == normalizeMediaType(resultT)
-        }()
-
-        // 允许年份有 1 年的误差（上映 vs 制作）
-        let yearMatch: Bool = {
-          guard let sy = searchYear, let ry = result.year else { return true }
-          if sy == ry { return true }
-          if let siy = Int(sy), let riy = Int(ry) {
-            return abs(siy - riy) <= 1
-          }
-          return false
-        }()
-
-        if titleMatch && typeMatch && yearMatch {
-          if let tmdbId = MediaIdentifier.validNumericIdentifier(result.tmdb_id) {
-            Logger.info("[APIService] Search 识别成功 (年份误差匹配): \(rTitle), TMDB: \(tmdbId)")
-            return tmdbId
-          }
+        if let found = pick(candidates, exactYearOnly: true) {
+          Logger.info("[APIService] Search 识别成功（\(found.rule)）: '\(query)' → \(found.title ?? ""), TMDB: \(found.id)")
+          return found.id
         }
+      } catch is CancellationError {
+        throw CancellationError()
+      } catch {
+        firstStageError = firstStageError ?? error
+        Logger.error("[APIService] searchMedia during recognition failed: \(error)")
       }
-    } catch is CancellationError {
-      throw CancellationError()
-    } catch {
-      firstStageError = error
-      Logger.error("[APIService] searchMedia during recognition failed: \(error)")
+    }
+    if let found = pick(candidates, exactYearOnly: false) {
+      Logger.info("[APIService] Search 识别成功（\(found.rule)）: '\(title)' → \(found.title ?? ""), TMDB: \(found.id)")
+      return found.id
     }
 
-    // 3. Fallback 到 recognizeMedia
-    // 适用于包含季、集、制作组信息的原始文件名字符串
+    // 回退到后端识别接口：适用于包含季、集、制作组信息的原始文件名字符串。
     guard isSessionUnchanged(from: snapshot) else { throw CancellationError() }
     do {
       Logger.debug("[APIService] Search 未命中，尝试 Fallback 到后端 Recognize 接口: \(title)")
       let recognizeQuery =
         (searchYear != nil && !title.contains(searchYear!)) ? "\(title) \(searchYear!)" : title
       let result = try await recognizeMedia(title: recognizeQuery, source: .themoviedb)
+      guard isSessionUnchanged(from: snapshot) else { throw CancellationError() }
 
-      // 检查识别出的类型是否匹配（如果已知 type）
-      if let targetType = type, let recognizedType = result.media_info?.type {
-        if normalizeMediaType(targetType) == normalizeMediaType(recognizedType) {
-          if let tmdbId = MediaIdentifier.validNumericIdentifier(result.media_info?.tmdb_id) {
-             Logger.info("[APIService] Recognize 识别成功: \(result.media_info?.title ?? ""), TMDB: \(tmdbId)")
-             return tmdbId
-          }
-        } else {
-          // 识别出的类型不符，属于误报，拒绝该结果。
-          //
-          // F-122：但「拒绝这个结果」不等于「媒体不存在」—— 只有首段**查完过**才谈得上
-          // 无匹配。首段失败（超时/500）时这里的 nil 会被 `getTMDBJumpTarget` 当成
-          // 「媒体不存在」，弹出误导性的「未识别到此媒体的TMDB信息」，而首段其实从没
-          // 得出过结论。故沿用本方法尾部的同一口径：首段失败过就抛出它的原始错误。
-          Logger.warning("[APIService] recognizeMedia 类型不匹配: 期望 \(targetType), 实际 \(recognizedType)")
-          if let firstStageError {
-            throw firstStageError
-          }
+      if let info = result.media_info,
+        let tmdbId = MediaIdentifier.validNumericIdentifier(info.tmdb_id)
+      {
+        // 识别出的类型不符、片名对不上、年份明显对不上或已被反向缓存排除，都按「不是这部」拒绝。
+        //
+        // 但「拒绝这个结果」不等于「媒体不存在」—— 只有首段**查完过**才谈得上无匹配。
+        // 首段失败（超时/500）时这里的 nil 会被 `getTMDBJumpTarget` 当成「媒体不存在」，
+        // 弹出误导性的「未识别到此媒体的TMDB信息」，故首段失败过就抛出它的原始错误。
+        if let reason = Self.recognizedCandidateRejection(
+          info, tmdbId: tmdbId, knownTitles: knownTitles.union(numberedSeasonBases),
+          targetType: normalizedTargetType,
+          year: searchYear, excluded: excluded, normalizeType: normalizeMediaType)
+        {
+          Logger.warning("[APIService] 拒绝后端识别结果 \(info.title ?? "")（TMDB \(tmdbId)）：\(reason)")
+          if let firstStageError { throw firstStageError }
           return nil
         }
-      }
-
-      if let tmdbId = MediaIdentifier.validNumericIdentifier(result.media_info?.tmdb_id) {
-        Logger.info("[APIService] Recognize 识别成功: \(result.media_info?.title ?? ""), TMDB: \(tmdbId)")
+        Logger.info("[APIService] Recognize 识别成功: \(info.title ?? ""), TMDB: \(tmdbId)")
         return tmdbId
       }
     } catch is CancellationError {
@@ -2524,14 +2548,102 @@ class APIService: ObservableObject {
       throw firstStageError ?? error
     }
 
-    // F-122：兜底请求本身成功、却没给出可用 ID。若首段曾失败，此刻手上只有「一次不完整的
-    // 查询」，不能据此断言「媒体不存在」—— 抛出首段原始错误，让调用方按识别失败处理，
-    // 而不是弹误导性的「媒体不存在」。
+    // 兜底请求本身成功、却没给出可用 ID。若首段曾失败，此刻手上只有「一次不完整的查询」，
+    // 不能据此断言「媒体不存在」—— 抛出首段原始错误，让调用方按识别失败处理。
     if let firstStageError {
       throw firstStageError
     }
 
     Logger.info("[APIService] 识别失败: \(title)")
+    return nil
+  }
+
+  /// 搜索阶段选中的候选，连同命中的是哪一档规则（写进日志，便于排查认错）。
+  nonisolated struct TMDBSearchPick: Equatable, Sendable {
+    let id: Int
+    let title: String?
+    let rule: String
+  }
+
+  /// 从 TMDB 搜索结果里挑：片名（标题、原名、别名）与已知片名一致、类型一致、没被排除。
+  ///
+  /// 年份按档挑，同一档按搜索顺序取第一个：年份相同 > 候选没写年份 > 相差一年 >
+  /// （`allowsEarlierPremiere` 时）首播更早的电视剧、取年份最近的——豆瓣第二季起的条目年份是那一季的，
+  /// 跳过去后由详情页按各季首播年核对。`exactYearOnly` 时只看第一档，用来决定能不能提前结束查询。
+  /// 来源没有年份时直接取第一个。`numberedSeasonBases` 是「片名2」式分季去掉尾部季号的片名，只拿来比对电视剧。
+  nonisolated static func pickTMDBSearchCandidate(
+    _ results: [MediaInfo],
+    knownTitles: Set<String>,
+    numberedSeasonBases: Set<String> = [],
+    targetType: String?,
+    year: String?,
+    allowsEarlierPremiere: Bool = false,
+    exactYearOnly: Bool = false,
+    excluded: Set<TMDBRef>,
+    normalizeType: (String) -> String
+  ) -> TMDBSearchPick? {
+    let wantedYear = MediaTitleMatching.year(year)
+    let matched = results.compactMap { result -> (pick: (Int, String?), year: Int?, isTV: Bool)? in
+      guard let tmdbId = MediaIdentifier.validNumericIdentifier(result.tmdb_id) else { return nil }
+      if let targetType, let resultType = result.type, targetType != normalizeType(resultType) {
+        return nil
+      }
+      let kind = MediaTitleMatching.mediaKind(result.type) ?? targetType
+      if let kind, excluded.contains(TMDBRef(type: kind, id: tmdbId)) { return nil }
+      let names = MediaTitleMatching.bases(
+        [result.title, result.original_title, result.original_name] + (result.names ?? []).map { $0 as String? })
+      let isTV = kind == "tv"
+      guard !knownTitles.isDisjoint(with: names)
+        || (isTV && !numberedSeasonBases.isDisjoint(with: names))
+      else { return nil }
+      return ((tmdbId, result.title), MediaTitleMatching.year(result.year), isTV)
+    }
+    func make(_ candidate: (pick: (Int, String?), year: Int?, isTV: Bool)?, _ rule: String) -> TMDBSearchPick? {
+      candidate.map { TMDBSearchPick(id: $0.pick.0, title: $0.pick.1, rule: rule) }
+    }
+    guard let wantedYear else { return make(matched.first, "来源无年份") }
+    if let exact = make(matched.first { $0.year == wantedYear }, "同年") { return exact }
+    guard !exactYearOnly else { return nil }
+    if let undated = make(matched.first { $0.year == nil }, "候选无年份") { return undated }
+    if let near = make(
+      matched.first { $0.year.map { abs($0 - wantedYear) <= MediaTitleMatching.yearTolerance } == true },
+      "相差一年")
+    {
+      return near
+    }
+    guard allowsEarlierPremiere else { return nil }
+    let earlier = matched.filter { $0.isTV && ($0.year ?? .max) < wantedYear }
+    return make(earlier.max { ($0.year ?? 0) < ($1.year ?? 0) }, "首播更早")
+  }
+
+  /// 后端识别结果为什么不能用；能用时为 nil。
+  nonisolated static func recognizedCandidateRejection(
+    _ info: MediaInfo,
+    tmdbId: Int,
+    knownTitles: Set<String>,
+    targetType: String?,
+    year: String?,
+    excluded: Set<TMDBRef>,
+    normalizeType: (String) -> String
+  ) -> String? {
+    if let targetType, let recognizedType = info.type, targetType != normalizeType(recognizedType) {
+      return "类型不符（期望 \(targetType)，实际 \(recognizedType)）"
+    }
+    let kind = MediaTitleMatching.mediaKind(info.type) ?? targetType
+    if let kind, excluded.contains(TMDBRef(type: kind, id: tmdbId)) {
+      return "已被反向缓存排除"
+    }
+    let names = MediaTitleMatching.bases(
+      [info.title, info.original_title, info.original_name] + (info.names ?? []).map { $0 as String? })
+    if knownTitles.isDisjoint(with: names) {
+      return "片名和别名都对不上"
+    }
+    let candidateYear = MediaTitleMatching.year(info.year) ?? MediaTitleMatching.year(info.release_date)
+    if MediaTitleMatching.isImpossibleCandidate(
+      originYear: MediaTitleMatching.year(year), candidateYear: candidateYear, isTV: kind == "tv")
+    {
+      return "年份对不上（来源 \(year ?? "")，候选 \(candidateYear.map(String.init) ?? "")）"
+    }
     return nil
   }
 
@@ -3554,23 +3666,32 @@ class APIService: ObservableObject {
           query += " \(year)"
         }
         query += seasonHint
-        return try await self.recognizeDoubanIDByRecognition(
-          query: query, title: trimmed, aliases: aliases, year: year, type: type)
+        if let doubanID = try await self.recognizeDoubanIDByRecognition(
+          query: query, title: trimmed, aliases: aliases, year: year, type: type, season: season)
+        {
+          return doubanID
+        }
+        // 后端识别会先把片名重新解析一遍，豆瓣「片名2」这种分季命名、带标点的片名常被它筛掉；
+        // 识别没结果时改用搜索拿候选，在客户端按片名、季号和年份挑。
+        return try await self.searchDoubanID(
+          title: trimmed, aliases: aliases, year: year, type: type, season: season)
       }
       // 电影和无季号的剧集：`/media/recognize` 拿不到类型，后端会按「未知类型」把候选全部筛掉，
       // 改用官方搜索接口拿候选，在客户端按已知类型和年份挑选。
-      return try await self.searchDoubanID(title: trimmed, aliases: aliases, year: year, type: type)
+      return try await self.searchDoubanID(
+        title: trimmed, aliases: aliases, year: year, type: type, season: nil)
     }
   }
 
-  /// 带季号的查询走识别接口；返回的条目除了类型，还要核对片名（含别名）和年份。
+  /// 带季号的查询走识别接口；返回的条目除了类型，还要核对片名（含别名）、季号和年份。
   /// `/media/recognize` 是种子识别入口，会经过识别词和同名作品匹配，光看「是电视剧 + 有豆瓣 ID」不够。
   private func recognizeDoubanIDByRecognition(
     query: String,
     title: String,
     aliases: [String],
     year: String?,
-    type: String?
+    type: String?,
+    season: Int?
   ) async throws -> String? {
     let snapshot = sessionSnapshot()
     let result = try await recognizeMedia(title: query, source: .douban)
@@ -3582,35 +3703,36 @@ class APIService: ObservableObject {
     if let type, normalizeMediaType(type) != normalizeMediaType(recognizedType) {
       return nil
     }
-    // 片名（去「第N季」后缀）必须和详情里的片名或别名一致，年份（有的话）也要对得上。
-    let acceptableTitles = Set(
-      ([title] + aliases).compactMap { DoubanDiscussionLookupPlan.normalizedCandidateTitle($0) })
-    guard !acceptableTitles.isEmpty,
-      let recognizedTitle = DoubanDiscussionLookupPlan.normalizedCandidateTitle(info.title),
-      acceptableTitles.contains(recognizedTitle)
+    // 片名必须和详情里的片名或别名对上（规则见 `MediaTitleMatching.matchedSeason`），
+    // 片名写明的季号要是这一季，年份（有的话）相差不超过一年。
+    let knownTitles = MediaTitleMatching.bases([title] + aliases)
+    guard let match = MediaTitleMatching.matchedSeason(
+      of: info.title, knownBases: knownTitles, allowsNumberedSeason: (season ?? 0) >= 2),
+      match.fits(season)
     else { return nil }
-    if let rawYear = year?.trimmingCharacters(in: .whitespacesAndNewlines),
-      rawYear.count == 4, let recognizedYear = info.year, recognizedYear != rawYear
+    if let wantedYear = MediaTitleMatching.year(year),
+      let recognizedYear = MediaTitleMatching.year(info.year),
+      abs(recognizedYear - wantedYear) > MediaTitleMatching.yearTolerance
     {
       return nil
     }
     return doubanID
   }
 
-  /// 搜索豆瓣候选，按片名（含别名）、类型和年份挑选。
+  /// 搜索豆瓣候选，按片名（含别名）、季号、类型和年份挑选。
   ///
   /// 后端豆瓣搜索是「标题包含查询词」的匹配（`归途` 会带回 `归途之夜`），只按主标题查还会漏掉
   /// 只用原名/别名收录的条目，所以主标题和别名分别查一次（最多 3 条查询），
-  /// 候选再按归一化片名、类型和年份核对。
+  /// 候选再按归一化片名、季号、类型和年份核对。
   private func searchDoubanID(
     title: String,
     aliases: [String],
     year: String?,
-    type: String?
+    type: String?,
+    season: Int?
   ) async throws -> String? {
-    let acceptableTitles = Set(
-      ([title] + aliases).compactMap { DoubanDiscussionLookupPlan.normalizedCandidateTitle($0) })
-    guard !acceptableTitles.isEmpty else { return nil }
+    let knownTitles = MediaTitleMatching.bases([title] + aliases)
+    guard !knownTitles.isEmpty else { return nil }
     let wantedType = type.map { normalizeMediaType($0) }
 
     var queries: [String] = []
@@ -3636,29 +3758,31 @@ class APIService: ObservableObject {
       }
       // 这一批里有同年候选就定了；只有容差候选时先留着，等后面的查询（别名）有没有同年的。
       if let doubanID = pickDoubanCandidate(
-        candidates, acceptableTitles: acceptableTitles, wantedType: wantedType, year: year,
+        candidates, knownTitles: knownTitles, season: season, wantedType: wantedType, year: year,
         allowYearTolerance: false)
       {
         return doubanID
       }
     }
     return pickDoubanCandidate(
-      candidates, acceptableTitles: acceptableTitles, wantedType: wantedType, year: year,
+      candidates, knownTitles: knownTitles, season: season, wantedType: wantedType, year: year,
       allowYearTolerance: true)
   }
 
-  /// 从候选里挑出可用条目：片名（含季/年后缀归一）必须与已知片名或别名完全一致，
-  /// 类型必须一致；给了年份时先找同年，`allowYearTolerance` 时才接受 1 年误差，都对不上就不凑数。
+  /// 从候选里挑出可用条目：片名必须与已知片名或别名对上、写明的季号是要找的这一季，类型一致；
+  /// 给了年份时先找同年，`allowYearTolerance` 时才接受相差一年，都对不上就不凑数。
   private func pickDoubanCandidate(
     _ candidates: [MediaInfo],
-    acceptableTitles: Set<String>,
+    knownTitles: Set<String>,
+    season: Int?,
     wantedType: String?,
     year: String?,
     allowYearTolerance: Bool
   ) -> String? {
     let matched = candidates.filter { result in
-      guard let resultTitle = DoubanDiscussionLookupPlan.normalizedCandidateTitle(result.title),
-        acceptableTitles.contains(resultTitle)
+      guard let match = MediaTitleMatching.matchedSeason(
+        of: result.title, knownBases: knownTitles, allowsNumberedSeason: (season ?? 0) >= 2),
+        match.fits(season)
       else { return false }
       guard let wantedType else { return true }
       guard let resultType = result.type else { return false }
@@ -3666,18 +3790,16 @@ class APIService: ObservableObject {
     }
     guard !matched.isEmpty else { return nil }
 
-    guard let rawYear = year?.trimmingCharacters(in: .whitespacesAndNewlines),
-      rawYear.count == 4, let wantedYear = Int(rawYear)
-    else {
+    guard let wantedYear = MediaTitleMatching.year(year) else {
       return DoubanDiscussionAvailability.normalizedDoubanID(matched[0].douban_id)
     }
-    if let exact = matched.first(where: { $0.year == rawYear }) {
+    if let exact = matched.first(where: { MediaTitleMatching.year($0.year) == wantedYear }) {
       return DoubanDiscussionAvailability.normalizedDoubanID(exact.douban_id)
     }
     guard allowYearTolerance else { return nil }
     let nearMatch = matched.first { candidate in
-      guard let candidateYear = candidate.year.flatMap(Int.init) else { return false }
-      return abs(candidateYear - wantedYear) <= 1
+      guard let candidateYear = MediaTitleMatching.year(candidate.year) else { return false }
+      return abs(candidateYear - wantedYear) <= MediaTitleMatching.yearTolerance
     }
     return nearMatch.flatMap {
       DoubanDiscussionAvailability.normalizedDoubanID($0.douban_id)

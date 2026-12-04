@@ -1277,6 +1277,59 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertEqual(DoubanResolutionStubURLProtocol.recognizeCalls.first?.mediaSource, "douban")
   }
 
+  /// 后端识别筛掉了豆瓣「片名2」式的分季条目：改用搜索拿候选，按已知片名加季号挑出第 2 季，
+  /// 第一季条目不能拿来凑数。
+  func testRecognizeDoubanIDFindsNumberedSeasonThroughSearch() async throws {
+    DoubanResolutionStubURLProtocol.searchBody = DoubanSearchStub.body([
+      ("胜者即是正义", "电视剧", "2012", "10463953"),
+      ("胜者即是正义2", "电视剧", "2013", "23997724"),
+    ])
+
+    let doubanID = try await service.recognizeDoubanID(
+      title: "胜者即是正义", aliases: ["リーガル・ハイ"], year: "2013", type: "电视剧", season: 2)
+
+    XCTAssertEqual(doubanID, "23997724")
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.recognizeCalls.count, 1)
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.searchCalls.first?.title, "胜者即是正义")
+  }
+
+  /// 电影不拆「片名2」：续集「战狼2」不能当成「战狼」。
+  func testRecognizeDoubanIDRejectsMovieSequel() async throws {
+    DoubanResolutionStubURLProtocol.searchBody = DoubanSearchStub.body([
+      ("战狼2", "电影", "2016", "26363254")
+    ])
+
+    let doubanID = try await service.recognizeDoubanID(
+      title: "战狼", year: "2015", type: "电影", season: nil)
+
+    XCTAssertNil(doubanID)
+  }
+
+  /// 第一季请求不能接受「片名2」；只有第二季条目时不凑数。
+  func testRecognizeDoubanIDRejectsNumberedSeasonForFirstSeason() async throws {
+    DoubanResolutionStubURLProtocol.searchBody = DoubanSearchStub.body([
+      ("胜者即是正义2", "电视剧", "2013", "23997724")
+    ])
+
+    let doubanID = try await service.recognizeDoubanID(
+      title: "胜者即是正义", year: "2012", type: "电视剧", season: 1)
+
+    XCTAssertNil(doubanID)
+  }
+
+  /// 标点写法不同（TMDB「99.9 -刑事专业律师-」、豆瓣「99.9：刑事专业律师 第一季」）也能对上。
+  func testRecognizeDoubanIDMatchesTitleIgnoringPunctuation() async throws {
+    DoubanResolutionStubURLProtocol.searchBody = DoubanSearchStub.body([
+      ("99.9：刑事专业律师 第一季", "电视剧", "2016", "26838327"),
+      ("99.9：刑事专业律师 第二季", "电视剧", "2018", "27077231"),
+    ])
+
+    let doubanID = try await service.recognizeDoubanID(
+      title: "99.9 -刑事专业律师-", year: "2016", type: "电视剧", season: 1)
+
+    XCTAssertEqual(doubanID, "26838327")
+  }
+
   /// 第 2 季取不到季首播年时不带年份，只带季号。
   func testRecognizeDoubanIDOmitsYearWhenSeasonYearUnknown() async throws {
     DoubanResolutionStubURLProtocol.recognizeBody = RecognizeDoubanStub.body(

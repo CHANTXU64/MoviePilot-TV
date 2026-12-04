@@ -8,6 +8,9 @@ extension Notification.Name {
   static let subscriptionDidUpdate = Notification.Name("subscriptionDidUpdate")
   /// 用户在保存订阅期间返回，保存最终成功后显示一次成功提示
   static let subscriptionSaveDidComplete = Notification.Name("subscriptionSaveDidComplete")
+  /// 名称识别跳过去后核对出认错，已记进反向缓存；object 是 `NameRecognitionCheck`。
+  /// 还拿着这个识别结果的预载任务和首页卡片据此丢掉它，下次按下时重新识别。
+  static let nameRecognitionRejected = Notification.Name("nameRecognitionRejected")
   /// 试看的一集入库可以播放了，且当时没有页面在显示它；object 是所属的 APIService
   static let episodeTrialDidBecomeReady = Notification.Name("episodeTrialDidBecomeReady")
   /// 会话登出通知（主动登出或自动重连失败后发送，用于清理会话相关缓存）
@@ -617,6 +620,9 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   /// 这次导航来自哪个豆瓣 / Bangumi / AniList 条目（只在本机导航时携带，不编码）。
   /// 只有后端确认过关系（共享映射、按需查找）或编号直接来自条目本身的合法 `tmdb_id` 时才挂。
   var tmdbRouteOrigin: TMDBRouteOrigin? = nil
+  /// 编号来自名称识别时带的核对信息（只在本机导航时携带，不编码、不参与身份比较）：
+  /// 详情加载完按年份核对，明显不是同一部的记进反向缓存。不当作来源条目使用。
+  var nameRecognitionCheck: NameRecognitionCheck? = nil
   /// Web 会把插件媒体对象直接作为 `media_in` 回传；保留未建模字段以免丢失插件契约。
   private let rawPayload: [String: JSONValue]?
 

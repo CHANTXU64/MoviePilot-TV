@@ -875,7 +875,10 @@ class MediaPreloadTask: ObservableObject {
       result = try await apiService.cachedRecognizedTmdbId(
         title: media.title ?? "",
         year: media.year,
-        type: media.type
+        type: media.type,
+        originalTitle: media.original_title,
+        season: media.season,
+        origin: MediaRecognitionOrigin(media: media)
       )
     } catch is CancellationError {
       throw CancellationError()
@@ -890,7 +893,7 @@ class MediaPreloadTask: ObservableObject {
     _ result: Int?, for media: MediaInfo, season: Int?? = nil, apiService: APIService
   ) {
     guard let tmdbId = MediaIdentifier.validNumericIdentifier(result) else {
-      let query = RecognitionQuery(media)
+      let query = RecognitionQuery(media, season: season ?? media.season)
       unrecognizedQuery = query.title.isEmpty ? nil : query
       return
     }
@@ -924,7 +927,9 @@ class MediaPreloadTask: ObservableObject {
         tmdbResolution = target
       } else {
         let result = try await apiService.cachedRecognizedTmdbId(
-          title: detail.title ?? "", year: detail.year, type: detail.type)
+          title: detail.title ?? "", year: detail.year, type: detail.type,
+          originalTitle: detail.original_title, season: mappingMedia.season,
+          origin: MediaRecognitionOrigin(media: detail))
         try apiService.validateSessionSnapshot(snapshot)
         applyRecognition(
           result, for: detail, season: .some(mappingMedia.season), apiService: apiService)
@@ -953,7 +958,26 @@ class MediaPreloadTask: ObservableObject {
   /// 已确认按 `media` 当前的片名、年份和类型识别不到。卡片用简称没识别到时，
   /// 完整详情的正式片名还要再识别一次。
   func isTMDBUnrecognized(for media: MediaInfo) -> Bool {
-    unrecognizedQuery != nil && unrecognizedQuery == RecognitionQuery(media)
+    unrecognizedQuery != nil && unrecognizedQuery == RecognitionQuery(media, season: media.season)
+  }
+
+  #if TESTING
+    func setTMDBResolutionForTesting(_ resolution: TMDBTargetResolution?) {
+      tmdbResolution = resolution
+    }
+  #endif
+
+  /// 反向缓存记下这个来源不是某个 TMDB 条目：手里按片名识别出的同一个结果作废，
+  /// 下次按 TMDB 时重新识别（会排除它）。后端确认过的目标不动。
+  func discardRejectedNameRecognition(_ check: NameRecognitionCheck) {
+    guard let resolution = tmdbResolution, resolution.isNameRecognized,
+      MediaIdentifier.validNumericIdentifier(resolution.target.tmdb_id) == check.target.id,
+      MediaTitleMatching.mediaKind(resolution.target.type) == check.target.type,
+      MediaRecognitionOrigin(media: partialMedia) == check.origin
+        || fullDetail.flatMap(MediaRecognitionOrigin.init(media:)) == check.origin
+    else { return }
+    tmdbResolution = nil
+    tmdbId = nil
   }
 
   /// 等预载和打开详情后的 TMDB 识别结束；调用方随后读取 `tmdbTarget` / `tmdbId`。
@@ -966,16 +990,21 @@ class MediaPreloadTask: ObservableObject {
   }
 }
 
-/// 名称识别实际使用的参数，用来判断“没有匹配”的结论是否适用于另一份详情。
+/// 名称识别实际使用的参数（同 `APIService.cachedRecognizedTmdbId` 的输入），
+/// 用来判断“没有匹配”的结论是否适用于另一份详情。
 private struct RecognitionQuery: Equatable {
   let title: String
+  let originalTitle: String?
   let year: String?
   let type: String?
+  let season: Int?
 
-  init(_ media: MediaInfo) {
+  init(_ media: MediaInfo, season: Int?) {
     title = media.title?.trimmingCharacters(in: .whitespaces) ?? ""
+    originalTitle = trimmedNonEmpty([media.original_title])
     year = media.year
     type = media.type
+    self.season = season
   }
 }
 
@@ -1113,6 +1142,14 @@ class MediaPreloader: ObservableObject {
         self.subscriptionRefreshTask = Task { [weak self] in
           await self?.refreshAllSubscriptionStatus()
         }
+      }
+      .store(in: &cancellables)
+    // 名称识别核对出认错：拿着这个结果的预载任务丢掉它，返回来源页再按 TMDB 时重新识别。
+    NotificationCenter.default.publisher(for: .nameRecognitionRejected)
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] notification in
+        guard let self, let check = notification.object as? NameRecognitionCheck else { return }
+        for task in self.cache.values { task.discardRejectedNameRecognition(check) }
       }
       .store(in: &cancellables)
   }
