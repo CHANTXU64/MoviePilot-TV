@@ -1935,6 +1935,45 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertTrue(viewModel.isSeasonHeldByEpisodeTrial(3))
   }
 
+  func testTrialEndingBeforeConfirmationDoesNotWidenTheDeletion() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
+
+    let service = APIService.testingInstance()
+    let snapshot = SubscriptionSnapshotServiceSnapshot.capture(service: service)
+    let preloader = APIService.shared.mediaPreloader
+    preloader.clearAll()
+    defer {
+      preloader.clearAll()
+      snapshot.restore(to: service)
+    }
+
+    // 打开确认框时同季还有试看订阅，按规则只删 A；确认前试看结束了，刷新后只剩 A、B 两条正式订阅。
+    await SubscriptionSnapshotURLProtocol.stub.reset()
+    try await SubscriptionSnapshotURLProtocol.stub.setDefaultSubscriptions([
+      Subscribe(id: 66, name: "航海王", type: "电视剧", season: 3, tmdbid: 12_345),
+      Subscribe(id: 67, name: "航海王", type: "电视剧", season: 3, tmdbid: 12_345, episode_group: "group-b"),
+    ])
+    await SubscriptionSnapshotURLProtocol.stub.setMediaDeleteResponse(#"{"success":true}"#)
+    service.baseURLForTesting = "http://subscription-snapshot-tests.local"
+    configureSubscriptionSnapshotAccess(service)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.10")
+
+    let viewModel = SubscribeSeasonViewModel(
+      mediaInfo: MediaInfo(tmdb_id: 12_345, title: "航海王", type: "电视剧"),
+      apiService: service
+    )
+    var confirmed = SeasonSubscriptionSummary(id: 66, season: 3, episodeGroup: nil)
+    confirmed.sharesSeasonWithTrial = true
+    await viewModel.unsubscribeSeason(confirmed)
+
+    let deletes = await SubscriptionSnapshotURLProtocol.stub.deleteRequestCount()
+    let byID = await SubscriptionSnapshotURLProtocol.stub.requestCount(path: "/api/v1/subscribe/66")
+    XCTAssertEqual(deletes, 1)
+    XCTAssertEqual(byID, 1, "只删确认框里的 A，不按季把 B 一起删掉")
+    XCTAssertNil(viewModel.errorMessage)
+  }
+
   func testUnsubscribingAFormalSubscriptionLeavesTheTrialInAnotherEpisodeGroupAlone() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
@@ -1952,7 +1991,9 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     let marker = EpisodeTrialTemporarySubscription.makeMarker(at: Date())
     try await SubscriptionSnapshotURLProtocol.stub.setDefaultSubscriptions([
       Subscribe(id: 63, name: "航海王", type: "电视剧", season: 3, state: "S", tmdbid: 12_345, start_episode: 5, filter: marker),
-      Subscribe(id: 64, name: "航海王", type: "电视剧", season: 3, tmdbid: 12_345, episode_group: "group-a"),
+      Subscribe(
+        id: 64, name: "航海王", type: "电视剧", season: 3, username: "alice", date: "2026-12-04 10:00:00",
+        tmdbid: 12_345, episode_group: "group-a"),
     ])
     await SubscriptionSnapshotURLProtocol.stub.setMediaDeleteResponse(#"{"success":true}"#)
     service.baseURLForTesting = "http://subscription-snapshot-tests.local"
@@ -1980,6 +2021,25 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     await viewModel.unsubscribeSeason(SeasonSubscriptionSummary(id: 65, season: 3, episodeGroup: "group-old"))
     let staleDeletes = await SubscriptionSnapshotURLProtocol.stub.deleteRequestCount()
     XCTAssertEqual(staleDeletes, 0)
+    XCTAssertNotNil(viewModel.errorMessage)
+    viewModel.errorMessage = nil
+
+    // ID 一样、剧集组变了：MoviePilot 把删掉的 ID 分给了另一个剧集组的新订阅，也不能删。
+    var otherGroup = SeasonSubscriptionSummary(id: 64, season: 3, episodeGroup: "group-old")
+    otherGroup.createdAt = "2026-12-04 10:00:00"
+    otherGroup.owner = "alice"
+    await viewModel.unsubscribeSeason(otherGroup)
+    let reusedIDDeletes = await SubscriptionSnapshotURLProtocol.stub.deleteRequestCount()
+    XCTAssertEqual(reusedIDDeletes, 0)
+    XCTAssertNotNil(viewModel.errorMessage)
+    viewModel.errorMessage = nil
+
+    // ID 和剧集组都一样，只有创建时间变了：原订阅在 Web 上删了又重新订阅，拿回了同一个 ID。旧确认不能删掉新订阅。
+    var recreated = try XCTUnwrap(viewModel.seasonSubscriptions[3])
+    recreated.createdAt = "2026-12-04 09:00:00"
+    await viewModel.unsubscribeSeason(recreated)
+    let recreatedDeletes = await SubscriptionSnapshotURLProtocol.stub.deleteRequestCount()
+    XCTAssertEqual(recreatedDeletes, 0)
     XCTAssertNotNil(viewModel.errorMessage)
     viewModel.errorMessage = nil
 
@@ -2078,13 +2138,21 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     let unrelated = await SubscriptionSnapshotURLProtocol.stub.requestCount(path: path)
     XCTAssertEqual(unrelated, before, "别的剧入库、这部剧还在下载时不重查")
 
+    // 第一次重查卡在请求上时，另一集入库、随即又被详情页重读清掉：查完要再补查一次。
+    let gate = SubscriptionSnapshotAsyncGate()
+    await SubscriptionSnapshotURLProtocol.stub.setSeasonAvailabilityGate(gate)
     trials.setProgressForTesting(.ready(server: "客厅"), key: "12345|3||234|5")
-    var rechecked = false
-    for _ in 0..<50 where !rechecked {
+    await gate.waitForWaiter()
+    trials.setProgressForTesting(.ready(server: "客厅"), key: "12345|3||235|6")
+    trials.setProgressForTesting(nil, key: "12345|3||235|6")
+    await gate.open()
+
+    var rechecks = 0
+    for _ in 0..<50 where rechecks < 2 {
       try await Task.sleep(nanoseconds: 20_000_000)
-      rechecked = await SubscriptionSnapshotURLProtocol.stub.requestCount(path: path) > before
+      rechecks = await SubscriptionSnapshotURLProtocol.stub.requestCount(path: path) - before
     }
-    XCTAssertTrue(rechecked, "这部剧的试看入库后重查各季入库状态")
+    XCTAssertEqual(rechecks, 2, "这部剧的试看入库后重查各季入库状态，查的途中又有集入库时查完再补一次")
   }
 
   func testEpisodeTrialSubscriptionCardNamesTheEpisode() {

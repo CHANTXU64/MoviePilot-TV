@@ -8,6 +8,9 @@ struct SeasonSubscriptionSummary: Equatable, Hashable {
   /// 本机试看一集用的临时订阅占着这一季：标成「试看中」，按季取消订阅时改为取消试看。
   /// 别的设备留下的试看订阅按普通订阅处理。
   let trialState: EpisodeTrialState?
+  /// 订阅的创建时间和归属账号。MoviePilot 会把删掉的最大 ID 分给下一条新订阅，取消前靠它们认出是不是同一条。
+  var createdAt: String?
+  var owner: String?
 
   /// 这条是正式订阅，同一季另一个剧集组还有本机的试看订阅（页面上只显示正式订阅）。
   /// 取消时只能按订阅 ID 删这一条：按季删除不分剧集组，会把试看订阅一起删掉，也不会先停搜索。
@@ -25,6 +28,13 @@ struct SeasonSubscriptionSummary: Equatable, Hashable {
   init?(subscribe: Subscribe, trialState: EpisodeTrialState? = nil) {
     guard let id = subscribe.id, let season = subscribe.season else { return nil }
     self.init(id: id, season: season, episodeGroup: subscribe.episode_group, trialState: trialState)
+    createdAt = subscribe.date
+    owner = subscribe.username
+  }
+
+  /// 刷新后读到的还是确认框里那一条订阅：ID 一样不够，剧集组、创建时间和归属账号也要一样。
+  func isSameSubscription(as other: SeasonSubscriptionSummary) -> Bool {
+    id == other.id && episodeGroup == other.episodeGroup && createdAt == other.createdAt && owner == other.owner
   }
 
   static func indexBySeason(
@@ -636,16 +646,18 @@ class SubscribeSeasonViewModel: ObservableObject {
         episodeTrialNoticeSeason = seasonNumber
         return
       }
-      // 确认框里说的是哪一条就只取消哪一条：那条在别处被删了、这一季现在显示的是另一条时不动，让用户重新确认。
-      guard summary.id == confirmed.id else {
+      // 确认框里说的是哪一条就只取消哪一条：那条在别处被删了（或删了重建、拿回同一个 ID）、
+      // 这一季现在显示的是另一条时不动，让用户重新确认。
+      guard summary.isSameSubscription(as: confirmed) else {
         showUnsubscribeConfirm = nil
         errorMessage = "这一季的订阅刚刚有变化，请确认后重新取消"
         return
       }
 
       // 平时和 Web 一样按季删除；同季还有本机试看订阅时只删这条正式订阅，试看留给试看服务收尾。
+      // 打开确认框时只删一条的，确认前试看结束了也只删这一条：刷新只能收窄范围，不能扩大成整季删除。
       let result: (success: Bool, message: String?)
-      if summary.sharesSeasonWithTrial {
+      if confirmed.sharesSeasonWithTrial || summary.sharesSeasonWithTrial {
         result = (try await apiService.deleteSubscription(id: summary.id), nil)
       } else {
         result = try await apiService.deleteSubscriptionResult(media: mediaInfo, season: seasonNumber)
@@ -715,12 +727,20 @@ class SubscribeSeasonViewModel: ObservableObject {
     func readyKeys(_ progress: [String: EpisodeTrialProgress]) -> Set<String> {
       Set(progress.filter { $0.value.isReady && prefix.map($0.key.hasPrefix) != false }.keys)
     }
+    // 进度一变就记下要重查：查的途中又有集入库（随后可能被详情页重读清掉），查完再补一次。
+    let (rechecks, continuation) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
     var ready = readyKeys(trials.progress)
-    for await progress in trials.$progress.dropFirst().values {
+    let observation = trials.$progress.dropFirst().sink { progress in
       let current = readyKeys(progress)
-      let hasNewlyReady = !current.isSubset(of: ready)
+      if !current.isSubset(of: ready) { continuation.yield() }
       ready = current
-      if hasNewlyReady { await checkSeasonsStatus() }
+    }
+    defer {
+      observation.cancel()
+      continuation.finish()
+    }
+    for await _ in rechecks {
+      await checkSeasonsStatus()
     }
   }
 

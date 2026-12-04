@@ -1404,7 +1404,7 @@ final class EpisodeTrialService: ObservableObject {
     }
     if wasOrganizing {
       // 整理失败的回执是明确结论，优先于“保留整理中”。
-      if Self.organizationFailed(transfer.record, downloads: downloads) {
+      if Self.organizationFailed(transfer.record, downloads: downloads, queueRead: queue != nil) {
         return conclude(key, .concluded(.organizationFailed))
       }
       // 历史读取失败、队列没读成或下载查询失败时保留已确认阶段；
@@ -1426,7 +1426,7 @@ final class EpisodeTrialService: ObservableObject {
       guard owner != nil else { return .submissionUnconfirmed }
       return downloadProgress(key, active: task, operation: operation)
     }
-    if Self.organizationFailed(transfer.record, downloads: downloads) {
+    if Self.organizationFailed(transfer.record, downloads: downloads, queueRead: queue != nil) {
       return conclude(key, .concluded(.organizationFailed))
     }
     if let failure = downloads.failure {
@@ -1782,10 +1782,13 @@ final class EpisodeTrialService: ObservableObject {
     let isSingleEpisode: Bool
   }
 
-  /// 可以按整理失败结束试看：整理记录是失败，而且这一轮下载器查成了。下载器暂时没查成时，
-  /// 不知道资源包是不是还在下（还在下的话 MoviePilot 下完会重新整理，见 `checkOrganize`），这一轮不下结论。
-  private static func organizationFailed(_ record: EpisodeTrialHistoryRecord?, downloads: DownloadLookup) -> Bool {
-    record?.status == false && downloads.failure == nil
+  /// 可以按整理失败结束试看：整理记录是失败，而且这一轮下载器和整理队列都查成了（调用方已确认这一集不在队列里）。
+  /// 有一处没查成时，资源包可能还在下、这一集也可能已经重新排队（MoviePilot 会在重试次数内重新整理，
+  /// 见 `checkOrganize`），这一轮不下结论。
+  private static func organizationFailed(
+    _ record: EpisodeTrialHistoryRecord?, downloads: DownloadLookup, queueRead: Bool
+  ) -> Bool {
+    record?.status == false && downloads.failure == nil && queueRead
   }
 
   private struct DownloadLookup {

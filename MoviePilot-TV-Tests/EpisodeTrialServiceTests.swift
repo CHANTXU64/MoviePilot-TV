@@ -1822,8 +1822,15 @@ final class EpisodeTrialServiceTests: XCTestCase {
       XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
 
       backend.failDownloader(false)
+      // 整理队列这一轮超时：这一集可能已经重新排队，也不下结论。
+      backend.failTransferQueue(true)
+      let queueUnsure = await service.refresh(request)
+      XCTAssertNotEqual(queueUnsure, .concluded(.organizationFailed))
+      XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
+
+      backend.failTransferQueue(false)
       let failed = await service.refresh(request)
-      XCTAssertEqual(failed, .concluded(.organizationFailed), "下载器确认任务不在了，才按整理失败结束")
+      XCTAssertEqual(failed, .concluded(.organizationFailed), "下载器和整理队列都确认这一集不在了，才按整理失败结束")
     }
   }
 
@@ -3036,6 +3043,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   private var transfers: [String: (succeeded: Bool, date: String)] = [:]
   /// 整理历史接口暂时不可读。
   private var transferHistoryFails = false
+  private var transferQueueFails = false
   private var requests: [String] = []
   private var allRequests: [String] = []
   private var scheduled: [String] = []
@@ -3140,6 +3148,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       queue = [:]
       transfers = [:]
       transferHistoryFails = false
+      transferQueueFails = false
       requests = []
       allRequests = []
       scheduled = []
@@ -3292,6 +3301,8 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   func failDownloader(_ fails: Bool) { lock.withLock { downloaderFails = fails } }
   /// 整理历史接口暂时不可读（请求失败，不是没有记录）。
   func failTransferHistory(_ fails: Bool) { lock.withLock { transferHistoryFails = fails } }
+  /// 整理队列接口暂时不可读。
+  func failTransferQueue(_ fails: Bool) { lock.withLock { transferQueueFails = fails } }
   func finishDownload(_ hash: String) { lock.withLock { _ = downloading.removeValue(forKey: hash) } }
   func setLeftTime(_ hash: String, _ text: String) { lock.withLock { leftTimes[hash] = text } }
   func setDownloaderType(_ type: String) { lock.withLock { downloaderType = type } }
@@ -3494,6 +3505,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       scheduled.append(query["jobid"] ?? "")
       return accepted
     case ("GET", "transfer/queue"):
+      if transferQueueFails { throw URLError(.timedOut) }
       return queue.map { hash, entry -> [String: Any] in
         let season: Any = entry.season.map { $0 as Any } ?? NSNull()
         var meta: [String: Any] = ["begin_season": season, "episode_list": [entry.episode]]
