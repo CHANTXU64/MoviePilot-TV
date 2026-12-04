@@ -310,6 +310,7 @@ final class EpisodeTrialService: ObservableObject {
   /// 用户在「下载任务」页删掉了一个任务：正在跟这个下载的试看直接结束，可以马上重新试看。
   /// 只有 TV 上的删除能这样认：下载列表只列在下的任务，刚下完、还没进整理队列的任务从服务器上看也是不见了。
   /// 认不出试看的任务在哪台下载器上时不动，按 `missingDownloadLimit` 等；已确认整理成功、在等入库的也不动。
+  /// 只是打开面板时接上的别处下载（用户没按过「试看」）不留结局，只是不再跟。
   func downloadTaskDeleted(hash: String, downloader: String) async {
     let matched = observations.values.filter { observation in
       guard let receipt = observation.receipt else { return false }
@@ -322,6 +323,11 @@ final class EpisodeTrialService: ObservableObject {
         guard let current = service.observations[key], current.receipt?.hash == observation.receipt?.hash,
           current.reconciled?.stage != .library
         else { return service.progress[key] ?? .notStarted }
+        guard current.isOwnTrial else {
+          service.clearObservation(key)
+          service.progress[key] = nil
+          return .notStarted
+        }
         let ended = service.conclude(key, Self.downloadDeleted)
         service.progress[key] = ended
         return ended
@@ -819,13 +825,17 @@ final class EpisodeTrialService: ObservableObject {
 
   private func isRelated(_ row: Subscribe, to request: EpisodeTrialRequest) -> Bool {
     guard row.type == "电视剧", row.season == nil || row.season == request.season else { return false }
-    if let identity = row.identity {
-      if request.knownIdentities.contains(identity) { return true }
-      // 同一个来源的编号对不上：明确是另一部剧（比如同名翻拍），不再按片名猜。跨来源认不出时才看片名和年份。
-      if request.knownIdentities.contains(where: { $0.source == identity.source }) { return false }
-    }
     let names = [request.media.title, request.media.original_title].compactMap { trimmedNonEmpty([$0]) }
     let sameTitle = names.contains { $0.caseInsensitiveCompare(row.name) == .orderedSame }
+    if let identity = row.identity {
+      if request.knownIdentities.contains(identity) { return true }
+      // 同一个来源的编号对不上：多半是另一部剧（比如同名翻拍，年份不同）。但 TMDB 合并重复条目后，旧订阅会留着旧编号，
+      // MoviePilot 不会把它和新的试看订阅合并；片名和年份都对得上时仍算同一部，免得重复下载。
+      if request.knownIdentities.contains(where: { $0.source == identity.source }) {
+        return sameTitle && row.year != nil && row.year == request.media.year
+      }
+    }
+    // 跨来源认不出时看片名和年份。
     return sameTitle && (row.year == nil || request.media.year == nil || row.year == request.media.year)
   }
 

@@ -472,6 +472,12 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(other.otherEpisodeInSeason, 3)
     XCTAssertNil(other.subscriptionID)
 
+    // 第 3 集创建没确认：服务不为它轮询，换第 5 集试看时沿用它的标记，不挡第 5 集。
+    let unconfirmed = EpisodeTrialCredential(marker: "m", target: target, owner: "admin")
+    let notBlocked = EpisodeTrialSnapshot(
+      key: "91|2||235|5", seasonKey: "91|2|", progress: [:], endings: [], credentials: [unconfirmed])
+    XCTAssertNil(notBlocked.otherEpisodeInSeason)
+
     let refreshed = EpisodeTrialSnapshot(
       key: "91|2||235|5", seasonKey: "91|2|", progress: ["91|2||235|5": .searching], endings: [ending],
       credentials: [])

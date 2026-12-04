@@ -39,8 +39,9 @@ nonisolated struct EpisodeTrialSnapshot: Equatable, Sendable {
     subscriptionID = own?.subscriptionID
     isFollowingDownload = followedDownloads.contains(key)
     isCancelRequested = own?.cancelRequested == true
+    // 只算已经确认了订阅的：创建没确认的凭据服务不为它轮询，同季换一集试看时沿用它的标记，不挡别的集。
     otherEpisodeInSeason = credentials.first {
-      $0.target.seasonKey == seasonKey && $0.target.episodeKey != key
+      $0.target.seasonKey == seasonKey && $0.target.episodeKey != key && $0.subscriptionID != nil
     }?.target.episodeNumber
   }
 

@@ -4141,9 +4141,11 @@ class APIService: ObservableObject {
     let data = try await makeRequest(endpoint: "/subscribe/search/\(id)", method: "POST")
     let response = try JSONDecoder().decode(ApiResponse<Receipt>.self, from: data)
     if response.success == false, response.data == nil { return .rejected }
-    guard response.success == true, let receipt = response.data, receipt.single,
-      receipt.target_count == 1, let batchID = receipt.batch_id, receipt.batch_ids == [batchID],
-      EpisodeTrialBatch.isValidID(batchID)
+    // MoviePilot v3.2.10 起只填 `batch_ids`，`batch_id` 一直是空；单条订阅的搜索列表里只有这一次的批次。
+    // 试看订阅是暂停的，不会被并进全量搜索的批次。
+    guard response.success == true, let receipt = response.data, receipt.single, receipt.target_count == 1,
+      let batchID = receipt.batch_id ?? (receipt.batch_ids.count == 1 ? receipt.batch_ids.first : nil),
+      receipt.batch_ids == [batchID], EpisodeTrialBatch.isValidID(batchID)
     else { return .unconfirmed }
     invalidateSubscriptionCaches()
     return .scheduled(batchID)
