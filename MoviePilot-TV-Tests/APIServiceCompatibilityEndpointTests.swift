@@ -2601,6 +2601,49 @@ final class MediaMappingTests: XCTestCase {
     XCTAssertEqual(paths.filter { $0 == "/api/v1/media/mapping/match" }.count, 1)
   }
 
+  /// 同键 GET 晚于 POST 返回、只带整剧回退时，不能覆盖 POST 已确认的分季结果；GET 的调用方也拿到确认结果。
+  func testLateSeasonFallbackDoesNotReplaceConfirmedTarget() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    let stub = CompatibilityEndpointURLProtocol.stub
+    await stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    try configure(service, backendVersion: "v3.2.9")
+    let getGate = CompatibilityEndpointAsyncGate()
+    await stub.setMediaMappingResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":null,"tmdb_id":456,"tmdb_type":"tv","tmdb_season":1}}"#
+          .utf8),
+      waitFor: getGate)
+    await stub.setMediaMappingMatchResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":2,"tmdb_id":456,"tmdb_type":"tv","tmdb_season":4}}"#
+          .utf8))
+    let identity = MediaIdentity(source: "douban", mediaId: "123")
+
+    let lateGET = Task {
+      try await service.fetchMediaMapping(identity: identity, type: "电视剧", season: 2)
+    }
+    await getGate.waitForWaiter()
+    let matched = try await service.fetchMediaMappingMatch(
+      identity: identity, type: "电视剧", season: 2)
+    XCTAssertEqual(matched?.tmdb_season, 4)
+    await getGate.open()
+
+    let lateResult = try await lateGET.value
+    XCTAssertEqual(lateResult?.tmdb_season, 4, "回退不能覆盖已确认的分季结果")
+    let season = try await service.fetchMediaMapping(
+      identity: identity, type: "电视剧", season: 2)
+    XCTAssertEqual(season?.tmdb_season, 4)
+    let seasonOne = await service.confirmedSourceID(
+      source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 1)
+    let seasonFour = await service.confirmedSourceID(
+      source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 4)
+    XCTAssertNil(seasonOne)
+    XCTAssertEqual(seasonFour, "123")
+  }
+
   /// 确认关系按服务器隔离、不按账号：同一台服务器换账号继续用，换服务器要重新查。
   func testConfirmedMappingIsReusedAcrossAccountsButNotAcrossServers() async throws {
     installStub()

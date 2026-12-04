@@ -274,6 +274,83 @@ final class MediaMappingStoreTests: XCTestCase {
       source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 3, serverKey: mappingServerA)
     XCTAssertEqual(hit, "123")
   }
+
+  // MARK: - 分季回退
+
+  /// 明确查某季只拿到整剧回退：按原请求键短存 1 小时，不写进无季入口，过期后再打开会重新查找。
+  func testSeasonFallbackIsShortLivedAndStaysOnTheSeasonKey() async {
+    let store = makeStore()
+    let fallback = mapping(season: nil, tmdbSeason: 1)
+    await record(store, fallback, season: 2)
+
+    let seasonKey = await store.confirmedMapping(
+      forwardKey: forwardKey(season: 2), serverKey: mappingServerA)
+    let wholeShowKey = await store.confirmedMapping(
+      forwardKey: forwardKey(season: nil), serverKey: mappingServerA)
+    XCTAssertEqual(seasonKey, fallback)
+    XCTAssertNil(wholeShowKey, "分季回退不能串进无季入口")
+
+    clock.now = clock.now.addingTimeInterval(3601)
+    let expired = await store.confirmedMapping(
+      forwardKey: forwardKey(season: 2), serverKey: mappingServerA)
+    XCTAssertNil(expired, "回退短存 1 小时后重新查找")
+  }
+
+  /// 同一个查询键已有分季确认时，晚到的整剧回退（例如同键 GET 慢于 POST）不覆盖它，并返回已确认的关系。
+  func testLateSeasonFallbackDoesNotOverrideAConfirmedSeasonTarget() async {
+    let store = makeStore()
+    let confirmed = mapping(season: 2, tmdbSeason: 4)
+    await record(store, confirmed, season: 2)
+    let returned = await store.record(
+      mapping(season: nil, tmdbSeason: 1), source: "douban", mediaID: "123",
+      mediaType: "tv", requestedSeason: 2, serverKey: mappingServerA)
+
+    let stored = await store.confirmedMapping(
+      forwardKey: forwardKey(season: 2), serverKey: mappingServerA)
+    let seasonFour = await store.confirmedSourceID(
+      source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 4, serverKey: mappingServerA)
+    XCTAssertEqual(returned, confirmed)
+    XCTAssertEqual(stored, confirmed)
+    XCTAssertEqual(seasonFour, "123")
+
+    clock.now = clock.now.addingTimeInterval(3601)
+    let afterAnHour = await store.confirmedMapping(
+      forwardKey: forwardKey(season: 2), serverKey: mappingServerA)
+    XCTAssertEqual(afterAnHour, confirmed, "确认关系仍按 30 天保存")
+  }
+
+  /// 分季回退之后拿到分季确认：直接替换，并按 30 天保存。
+  func testConfirmedSeasonReplacesAnEarlierFallback() async {
+    let store = makeStore()
+    await record(store, mapping(season: nil, tmdbSeason: 1), season: 2)
+    let confirmed = mapping(season: 2, tmdbSeason: 4)
+    await record(store, confirmed, season: 2)
+
+    clock.now = clock.now.addingTimeInterval(3601)
+    let stored = await store.confirmedMapping(
+      forwardKey: forwardKey(season: 2), serverKey: mappingServerA)
+    XCTAssertEqual(stored, confirmed)
+  }
+
+  /// 同一个查询键拿到不同的分季确认时，新结果覆盖旧结果；别的查询键不受影响。
+  func testNewConfirmedResultReplacesOnlyItsOwnKey() async {
+    let store = makeStore()
+    let unseasoned = mapping(season: nil, tmdbSeason: 3)
+    await record(store, unseasoned, season: nil)
+    await record(store, mapping(season: 2, tmdbSeason: 3), season: 2)
+    let corrected = mapping(season: 2, tmdbSeason: 4)
+    await record(store, corrected, season: 2)
+
+    let seasonKey = await store.confirmedMapping(
+      forwardKey: forwardKey(season: 2), serverKey: mappingServerA)
+    let wholeShowKey = await store.confirmedMapping(
+      forwardKey: forwardKey(season: nil), serverKey: mappingServerA)
+    let seasonThree = await store.confirmedSourceID(
+      source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 3, serverKey: mappingServerA)
+    XCTAssertEqual(seasonKey, corrected)
+    XCTAssertEqual(wholeShowKey, unseasoned, "只写原查询键")
+    XCTAssertNil(seasonThree, "旧的分季确认被替换后不再反查")
+  }
 }
 
 private final class MappingTestClock: @unchecked Sendable {

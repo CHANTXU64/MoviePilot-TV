@@ -2093,7 +2093,7 @@ class APIService: ObservableObject {
       let data = try await self.makeRequest(endpoint: endpoint, timeoutInterval: 1.5)
       let mapping = try self.decodeOptionalOrUnwrap(MediaMapping.self, from: data)
       if let mapping {
-        await self.mediaMappingStore.record(
+        let stored = await self.mediaMappingStore.record(
           mapping,
           source: query.source,
           mediaID: query.mediaId,
@@ -2101,7 +2101,7 @@ class APIService: ObservableObject {
           requestedSeason: query.season,
           serverKey: serverKey)
         self.invalidateMediaMappingMissCaches(forForwardKey: forwardKey)
-        return .mapping(mapping)
+        return .mapping(stored)
       }
       // 这条请求在途时，另一条路径（GET / POST）可能刚确认了关系：返回未命中前复查一次，
       // 让当前调用方也直接用上，不必等下一次读取。会话校验仍由外层缓存负责。
@@ -2177,7 +2177,7 @@ class APIService: ObservableObject {
       )
       let mapping = try self.decodeOptionalOrUnwrap(MediaMapping.self, from: data)
       if let mapping {
-        await self.mediaMappingStore.record(
+        let stored = await self.mediaMappingStore.record(
           mapping,
           source: query.source,
           mediaID: query.mediaId,
@@ -2185,7 +2185,7 @@ class APIService: ObservableObject {
           requestedSeason: query.season,
           serverKey: serverKey)
         self.invalidateMediaMappingMissCaches(forForwardKey: forwardKey)
-        return .mapping(mapping)
+        return .mapping(stored)
       }
       if let confirmed = await self.mediaMappingStore.confirmedMapping(
         forwardKey: forwardKey, serverKey: serverKey)
@@ -3520,10 +3520,10 @@ class APIService: ObservableObject {
     guard !trimmed.isEmpty else { return nil }
     let normalizedType = type.map { normalizeMediaType($0) } ?? ""
     let normalizedYear = year?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    // 保留别名原顺序：实际搜索按原顺序取最多三个查询，顺序不同可能得到不同的豆瓣条目，不能合并成同一缓存键。
     let normalizedAliases = aliases
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       .filter { !$0.isEmpty }
-      .sorted()
     let key =
       ([normalizedType, season.map(String.init) ?? "nil", normalizedYear, trimmed] + normalizedAliases)
       .map { $0.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? $0 }

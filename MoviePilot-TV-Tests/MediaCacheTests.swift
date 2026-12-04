@@ -149,6 +149,7 @@ final class MediaCacheTests: XCTestCase {
     XCTAssertEqual(stub.requestCount("/api/v1/media/search"), 2, "请求失败不写缓存，下次重新识别")
   }
 
+  /// 类型归一化和首尾空白共用同一结论；别名顺序另算（见 `testDoubanRecognitionCacheRespectsAliasOrder`）。
   func testDoubanRecognitionIsCachedByNormalizedQuery() async throws {
     stubResponse(
       "/api/v1/media/search",
@@ -157,10 +158,28 @@ final class MediaCacheTests: XCTestCase {
     let first = try await service.recognizeDoubanID(
       title: "测试电影", aliases: ["别名B", "别名A"], year: "2020", type: "电影")
     let second = try await service.recognizeDoubanID(
-      title: " 测试电影 ", aliases: ["别名A", "别名B"], year: "2020", type: "movie")
+      title: " 测试电影 ", aliases: ["别名B", "别名A"], year: "2020", type: "movie")
     XCTAssertEqual(first, "1292052")
     XCTAssertEqual(second, first)
     XCTAssertEqual(stub.requestCount("/api/v1/media/search"), 1)
+  }
+
+  /// 搜索按别名原顺序取查询：交换顺序可能命中不同条目，不能共用同一缓存键。
+  func testDoubanRecognitionCacheRespectsAliasOrder() async throws {
+    stubResponse("/api/v1/media/search", #"{"success":true,"data":[]}"#)
+    stub.setSearchTitleResponse(
+      "别名A",
+      Data(
+        #"{"success":true,"data":[{"douban_id":"111","title":"别名A","type":"电影","year":"2020","media_source":"douban","media_id":"111"}]}"#
+          .utf8))
+    let first = try await service.recognizeDoubanID(
+      title: "测试电影", aliases: ["别名A", "别名B"], year: "2020", type: "电影")
+    let second = try await service.recognizeDoubanID(
+      title: "测试电影", aliases: ["别名B", "别名A"], year: "2020", type: "电影")
+    XCTAssertEqual(first, "111")
+    XCTAssertEqual(second, "111")
+    XCTAssertEqual(
+      stub.requestCount("/api/v1/media/search"), 5, "交换别名顺序后按新的查询顺序重新搜索")
   }
 
   func testDoubanRecognitionMissIsCachedButFailureIsNot() async throws {
@@ -182,12 +201,14 @@ final class MediaCacheTests: XCTestCase {
 private final class MediaCacheURLProtocolStub: @unchecked Sendable {
   private let lock = NSLock()
   private var responses: [String: (statusCode: Int, data: Data)] = [:]
+  private var searchTitleResponses: [String: (statusCode: Int, data: Data)] = [:]
   private var requests: [String] = []
 
   func reset() {
     lock.lock()
     defer { lock.unlock() }
     responses.removeAll()
+    searchTitleResponses.removeAll()
     requests.removeAll()
   }
 
@@ -197,11 +218,24 @@ private final class MediaCacheURLProtocolStub: @unchecked Sendable {
     responses[path] = (statusCode, data)
   }
 
+  func setSearchTitleResponse(_ title: String, _ data: Data, statusCode: Int = 200) {
+    lock.lock()
+    defer { lock.unlock() }
+    searchTitleResponses[title] = (statusCode, data)
+  }
+
   func response(for request: URLRequest) -> (statusCode: Int, data: Data) {
     lock.lock()
     defer { lock.unlock() }
     let path = request.url?.path ?? ""
     requests.append(path)
+    if path == "/api/v1/media/search", let url = request.url,
+      let title = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+        .queryItems?.first(where: { $0.name == "title" })?.value,
+      let stubbed = searchTitleResponses[title]
+    {
+      return stubbed
+    }
     return responses[path] ?? (200, Data(#"{"success":true,"data":null}"#.utf8))
   }
 
