@@ -327,7 +327,6 @@ nonisolated struct EpisodeTrialDownloadETA {
   /// qBittorrent 两个样本之间至少隔这么久（秒）。
   static let sampleInterval: TimeInterval = 10
 
-  /// 最近一次采样时的进度。
   /// 最近一次看到的进度和时间。样本至少隔 `sampleInterval` 才记一个，界面上的进度可能已经比最后一个样本新。
   private(set) var lastProgress: Double?
   private var lastSeenAt: Date?

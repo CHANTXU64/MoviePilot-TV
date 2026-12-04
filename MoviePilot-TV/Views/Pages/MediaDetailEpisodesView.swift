@@ -917,8 +917,11 @@ private struct EpisodeBrowser: View {
   /// 入库时也不会在用户看着这一季时弹离页提示；单集面板开着的那一集由面板刷新，不重复请求。
   private var polledTrialRequests: [EpisodeTrialRequest] {
     guard let seasonNumber, case .loaded(let episodes) = group.episodeStates[seasonNumber] else { return [] }
+    var keys = Set<String>()
+    // TMDB 偶尔重复给同一集：按试看的键去重，ForEach 的标识不能重复。
     return episodes.filter { $0.id != panelEpisode?.id && entry(for: $0)?.trial.isInProgress == true }
       .compactMap(trialRequest(for:))
+      .filter { keys.insert($0.key).inserted }
   }
 
   /// 当前这一季里试看已经入库的集。集列表还没加载好时 `keys` 为 nil。

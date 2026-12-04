@@ -675,30 +675,29 @@ class SubscribeSeasonViewModel: ObservableObject {
         episodeTrialNoticeSeason = seasonNumber
         return
       }
-      // 确认框里说的是哪一条就只取消哪一条：那条在别处被删了（或删了重建、拿回同一个 ID）、
-      // 这一季现在显示的是另一条时不动，让用户重新确认。
-      guard summary.isSameSubscription(as: confirmed) else {
+      // 平时和 Web 一样按季删除；同季还有本机试看订阅时只删这条正式订阅，试看留给试看服务收尾。
+      // 打开确认框时只删一条的，确认前试看结束了也只删这一条：刷新只能收窄范围，不能扩大成整季删除。
+      let deletesWholeSeason = confirmed.deletesWholeSeason && summary.deletesWholeSeason
+      // 确认框里说要删哪些就只删哪些，有变化时不动，让用户重新确认。
+      // 只删一条：那条在别处被删了（或删了重建、拿回同一个 ID）、这一季现在显示的是另一条。
+      // 按季删除会把这一季的正式订阅全删掉：比对整季的订阅，别处又建了（或删了）同季的订阅时不能照原样删；
+      // 显示哪一条不影响删除范围，不用比。
+      // 强刷之后、MoviePilot 执行删除之前别处新建的同季订阅仍会被一起删掉（按季删除在服务器上重新挑选）。
+      // 这段只有一次请求的时间，还要别人恰好在这一刻给同一季建了另一个剧集组或另一个账号的订阅，
+      // 重新订阅即可恢复；为它改成逐条删除要处理部分删除和权限，按已知情况接受。
+      let unchanged =
+        deletesWholeSeason
+        ? summary.seasonMembers == confirmed.seasonMembers : summary.isSameSubscription(as: confirmed)
+      guard unchanged else {
         closeConfirmation()
         errorMessage = "这一季的订阅刚刚有变化，请确认后重新取消"
         return
       }
-
-      // 平时和 Web 一样按季删除；同季还有本机试看订阅时只删这条正式订阅，试看留给试看服务收尾。
-      // 打开确认框时只删一条的，确认前试看结束了也只删这一条：刷新只能收窄范围，不能扩大成整季删除。
       let result: (success: Bool, message: String?)
-      if !confirmed.deletesWholeSeason || !summary.deletesWholeSeason {
-        result = try await apiService.deleteSubscriptionResult(id: summary.id)
-      } else {
-        // 按季删除会把这一季的正式订阅全删掉：确认后别处又建了（或删了）同季的订阅时不能照原样删。
-        // 强刷之后、MoviePilot 执行删除之前别处新建的同季订阅仍会被一起删掉（按季删除在服务器上重新挑选）。
-        // 这段只有一次请求的时间，还要别人恰好在这一刻给同一季建了另一个剧集组或另一个账号的订阅，
-        // 重新订阅即可恢复；为它改成逐条删除要处理部分删除和权限，按已知情况接受。
-        guard summary.seasonMembers == confirmed.seasonMembers else {
-          closeConfirmation()
-          errorMessage = "这一季的订阅刚刚有变化，请确认后重新取消"
-          return
-        }
+      if deletesWholeSeason {
         result = try await apiService.deleteSubscriptionResult(media: mediaInfo, season: seasonNumber)
+      } else {
+        result = try await apiService.deleteSubscriptionResult(id: summary.id)
       }
       guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
       if result.success {
@@ -715,6 +714,7 @@ class SubscribeSeasonViewModel: ObservableObject {
     } catch is CancellationError {
       return
     } catch {
+      guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
       errorMessage = error.localizedDescription
     }
   }

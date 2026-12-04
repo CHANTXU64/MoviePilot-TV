@@ -401,8 +401,10 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     ) -> Panel {
       guard let unidentified else { return Panel(tone, headline, detail, buttons: buttons, trialNote: note) }
       let combined = [unidentified.detail, detail].compactMap { $0 }.joined(separator: "。")
+      // 能按的在上，灰着的「试看」和下面的原因放在最后，和其他面板一致。
+      let ordered = buttons.filter(\.isEnabled) + [.recheck] + buttons.filter { !$0.isEnabled }
       return Panel(
-        .caution, unidentified.headline, combined.isEmpty ? nil : combined, buttons: buttons + [.recheck],
+        .caution, unidentified.headline, combined.isEmpty ? nil : combined, buttons: ordered,
         proceedsDespiteWarning: true, trialNote: note)
     }
     // 不能重新试看时按钮灰着留在原位，下面写原因。

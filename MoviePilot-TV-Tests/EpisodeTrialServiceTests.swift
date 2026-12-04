@@ -2311,6 +2311,87 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testOrganizingFinishedBetweenHistoryAndQueueReadsGoesStraightToTheLibrary() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      backend.moveToQueue("target-hash")
+      let organizing = await service.refresh(request)
+      XCTAssertEqual(organizing, .organizing)
+
+      // 读完整理历史（还是空的）后这一集整理完、移出队列，再读队列也是空的。
+      backend.organizeRightAfterNextHistoryRead("target-hash")
+      let current = await service.refresh(request)
+      XCTAssertEqual(current, .waitingForLibrary, "退出整理中之前按读完队列后的记录再看一次，不退回等整理")
+    }
+  }
+
+  func testSeasonPackOrganizedBetweenBackgroundHistoryAndQueueReadsDoesNotFallBackToTheDownload() async throws {
+    try await withService { api, service, _, request in
+      _ = try await api.fetchEpisodeTrialDownloadClients()
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
+      backend.moveToQueue("target-hash", keepDownloading: true)
+      _ = await service.refresh(request)
+      try await waitUntil { service.progress[request.key] == .organizing }
+      try await waitUntil { !service.isCheckingOrganizationForTesting(request.key) }
+
+      // 后台核对读完整理历史（还是空的）后，这一集整理完、移出队列；同包其他集还在下。
+      backend.organizeRightAfterNextHistoryRead("target-hash", keepDownloading: true)
+      _ = await service.refresh(request)
+      try await waitUntil {
+        !backend.hasPendingOrganizeAfterHistoryRead && !service.isCheckingOrganizationForTesting(request.key)
+      }
+      XCTAssertEqual(service.progress[request.key], .waitingForLibrary, "不退回下载进度，也不等下一轮核对")
+    }
+  }
+
+  func testExternalSeasonPackStillDownloadingAfterAFailedOrganizationKeepsWaiting() async throws {
+    // 别处提交的季包，这一集整理失败退出了队列，其余的集还在下：包下完 MoviePilot 会重新整理，
+    // 不能按“查不到下载”计时，过了期限也不写“一直没有等到这一集开始整理”。
+    let clock = ClockBox()
+    backend.addDownload(hash: "pack-hash", progress: 30, seasonEpisode: "S02")
+    backend.moveToQueue("pack-hash", keepDownloading: true)
+    try await withService(now: { clock.now }) { _, service, _, request in
+      let adopted = await service.refresh(request)
+      XCTAssertEqual(adopted, .organizing)
+
+      backend.organize("pack-hash", succeeded: false, keepDownloading: true)
+      let failed = await service.refresh(request)
+      XCTAssertEqual(failed, .waitingForOrganization)
+
+      clock.advance(by: EpisodeTrialService.missingDownloadLimit + 1)
+      let later = await service.refresh(request)
+      XCTAssertEqual(later, .waitingForOrganization)
+      XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
+    }
+  }
+
+  func testOrganizationIsNudgedAgainWhenTheDownloadNeverShowedUpDuringTheGrace() async throws {
+    // 刚提交、下载器里还没列出来时叫过一次整理；它在两次刷新之间就下完了，从没看到它在下：
+    // 宽限过了再叫一次，那一次是在它下完之前叫的。
+    let clock = ClockBox()
+    try await withService(now: { clock.now }) { api, service, _, request in
+      _ = try await api.fetchEpisodeTrialDownloadClients()
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      backend.finishDownload("target-hash")
+      let notListedYet = await service.refresh(request)
+      XCTAssertEqual(notListedYet, .downloading(progress: nil))
+      try await waitUntil { backend.scheduledJobs.count == 1 }
+
+      clock.advance(by: EpisodeTrialService.downloadAppearGrace)
+      let afterGrace = await service.refresh(request)
+      XCTAssertEqual(afterGrace, .waitingForOrganization)
+      try await waitUntil { backend.scheduledJobs.count == 2 }
+
+      _ = await service.refresh(request)
+      try await Task.sleep(for: .milliseconds(200))
+      XCTAssertEqual(backend.scheduledJobs, ["transfer", "transfer"], "只补这一次")
+    }
+  }
+
   func testDeletingADownloadFromElsewhereLeavesNoTrialEnding() async throws {
     // 打开面板时接上的是别的入口在下的这一集，用户没按过「试看」：删掉后只是不再跟，不显示“试看结束”。
     backend.addDownload(hash: "earlier-hash", progress: 30)
@@ -3354,7 +3435,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   private var transfers: [String: (succeeded: Bool, date: String)] = [:]
   /// 整理历史接口暂时不可读。
   private var transferHistoryFails = false
-  private var organizesAfterHistoryRead: String?
+  private var organizesAfterHistoryRead: (hash: String, keepsDownloading: Bool)?
   private var downloadClientsFail = false
   private var transferQueueFails = false
   private var omitsExecutionStatusOnSearch = false
@@ -3632,7 +3713,11 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   /// 整理历史接口暂时不可读（请求失败，不是没有记录）。
   func failTransferHistory(_ fails: Bool) { lock.withLock { transferHistoryFails = fails } }
   /// 下一次整理历史读完、回复发出之后，这个任务马上整理成功并移出队列（TV 先读历史、后读队列）。
-  func organizeRightAfterNextHistoryRead(_ hash: String) { lock.withLock { organizesAfterHistoryRead = hash } }
+  /// `keepDownloading`：季包里其他集还在下，任务留在下载器里。
+  func organizeRightAfterNextHistoryRead(_ hash: String, keepDownloading: Bool = false) {
+    lock.withLock { organizesAfterHistoryRead = (hash, keepDownloading) }
+  }
+  var hasPendingOrganizeAfterHistoryRead: Bool { lock.withLock { organizesAfterHistoryRead != nil } }
   /// 补搜后订阅行上还没写手动搜索的批次：只能从补搜回复里拿批次号。
   func omitExecutionStatusOnSearch() { lock.withLock { omitsExecutionStatusOnSearch = true } }
   /// 补搜回复不填 `batch_id`，只有 `batch_ids`。
@@ -3866,9 +3951,9 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
           "dest": "/media/旧字段/E05.mkv", "dest_fileitem": ["path": Self.organizedPath],
         ]
       }
-      if let hash = organizesAfterHistoryRead {
+      if let (hash, keepsDownloading) = organizesAfterHistoryRead {
         organizesAfterHistoryRead = nil
-        downloading.removeValue(forKey: hash)
+        if !keepsDownloading { downloading.removeValue(forKey: hash) }
         queue.removeValue(forKey: hash)
         transfers[hash] = (true, "2026-11-21 12:05:00")
       }

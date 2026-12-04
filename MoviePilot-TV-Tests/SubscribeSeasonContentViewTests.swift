@@ -1898,6 +1898,40 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertEqual(viewModel.errorMessage, "这一季的订阅刚刚有变化，请确认后重新取消")
   }
 
+  func testWholeSeasonUnsubscribeDoesNotCareWhichSubscriptionIsShownFirst() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
+
+    let service = APIService.testingInstance()
+    let snapshot = SubscriptionSnapshotServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SubscriptionSnapshotURLProtocol.stub.reset()
+    let media = MediaInfo(tmdb_id: 12_345, title: "航海王", type: "电视剧")
+    let groupA = Subscribe(
+      id: 61, name: "航海王", type: "电视剧", season: 3, tmdbid: 12_345, episode_group: "group-a")
+    let groupB = Subscribe(
+      id: 62, name: "航海王", type: "电视剧", season: 3, tmdbid: 12_345, episode_group: "group-b")
+    // 确认后强刷，列表顺序变了，页面改显示 B；这一季的订阅还是这两条。
+    try await SubscriptionSnapshotURLProtocol.stub.enqueueSubscriptions([groupB, groupA])
+    try await SubscriptionSnapshotURLProtocol.stub.enqueueSubscriptions([])
+    await SubscriptionSnapshotURLProtocol.stub.setMediaDeleteResponse(#"{"success":true}"#)
+    service.baseURLForTesting = "http://subscription-snapshot-tests.local"
+    configureSubscriptionSnapshotAccess(service)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+
+    let viewModel = SubscribeSeasonViewModel(mediaInfo: media, apiService: service)
+    viewModel.seasonSubscriptions = SeasonSubscriptionSummary.indexBySeason(from: [groupA, groupB], matching: media)
+    viewModel.subscribedSeasons = [3]
+
+    viewModel.requestUnsubscribe(season: 3)
+    await viewModel.unsubscribeSeason(try XCTUnwrap(viewModel.showUnsubscribeConfirm))
+
+    let deleteCount = await SubscriptionSnapshotURLProtocol.stub.deleteRequestCount()
+    XCTAssertEqual(deleteCount, 1, "要删的还是确认框里那两条：照常按季删除")
+    XCTAssertNil(viewModel.errorMessage)
+  }
+
   func testEpisodeTrialSeasonIsMarkedButFormalSubscriptionWins() {
     let media = MediaInfo(tmdb_id: 12_345, title: "航海王", type: "电视剧")
     let marker = EpisodeTrialTemporarySubscription.makeMarker(at: Date())

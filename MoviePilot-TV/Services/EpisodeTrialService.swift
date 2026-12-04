@@ -167,6 +167,8 @@ final class EpisodeTrialService: ObservableObject {
     var downloadSeen = false
     /// 已经因为看到任务在下而补过一次「马上整理」的机会：最多补一次，下载列表时有时无时不反复叫整个整理任务。
     var organizationRetryGranted = false
+    /// 叫「马上整理」时还在刚提交的宽限里（任务还没在下载器里出现）：那次多半叫早了。
+    var organizationRequestedInGrace = false
 
     private enum CodingKeys: String, CodingKey {
       case target, subscriptionID, isOwnTrial, missingEnding, notBefore, receipt, missingSince
@@ -512,8 +514,8 @@ final class EpisodeTrialService: ObservableObject {
     }
     switch current {
     case .downloading(nil, _, _):
-      // 包括刚提交、下载器里还没列出来的时候：页面上很快再看一次。
-      return isVisible ? Self.visibleTransitionPollInterval : Self.slowPollInterval
+      // 包括刚提交、下载器里还没列出来的时候：页面上很快再看一次；不在页面上也要在宽限期内看一次。
+      return isVisible ? Self.visibleTransitionPollInterval : Self.backgroundWaitingPollInterval
     case .downloading: return isVisible ? Self.downloadPollInterval : Self.activePollInterval
     case .downloadingResource: return isVisible ? Self.downloadPollInterval : Self.slowPollInterval
     case .searching, .organizing: return isVisible ? Self.visibleTransitionPollInterval : Self.activePollInterval
@@ -1470,9 +1472,9 @@ final class EpisodeTrialService: ObservableObject {
       confirmOrganizing(key: key, receipt: receipt)
       return .organizing
     }
-    // 要按整理记录写结局（整理失败，或用户在 TV 上删了下载）时，用读完队列之后的记录：先读的历史、后读的队列，
+    // 要按整理记录退出整理中或写结局（整理失败，或用户在 TV 上删了下载）时，用读完队列之后的记录：先读的历史、后读的队列，
     // 这一集可能在两次读取之间整理完（包括上次失败后重试成功）并移出了队列。
-    if queue != nil, transfer.record?.status == false || observations[key]?.deletedInTV == true {
+    if queue != nil, wasOrganizing || transfer.record?.status == false || observations[key]?.deletedInTV == true {
       transfer = try await transferRecord(receipt: receipt, target: observation.target, operation: operation)
       try operation.check()
       if let record = transfer.record, record.status == true {
@@ -1528,25 +1530,40 @@ final class EpisodeTrialService: ObservableObject {
       }
       return conclude(key, Self.downloadDeleted)
     }
+    if transfer.record?.status == false, downloads.task != nil {
+      // 这一集整理失败、同一个包还在下（别处提交的季包，其余的集还在下）：包下完 MoviePilot 会重新整理
+      // （见 `organizationFailed`），不算查不到下载，不开始计时。没有整理记录时同 hash 的任务不能证明还和这一集有关。
+      try setMissingSince(nil, for: key)
+      return .waitingForOrganization
+    }
     let checkedAt = now()
     let since = observation.missingSince ?? checkedAt
     guard checkedAt.timeIntervalSince(since) < Self.missingDownloadLimit else {
       return conclude(key, Self.downloadGone)
     }
     try setMissingSince(since, for: key)
-    // 照常催一次整理：可能很快就下完了；还没下完的任务 MoviePilot 不会整理，看到它在下以后下完会再催（见 `noteDownloadSeen`）。
-    if downloads.task == nil { requestOrganization(key: key) }
     // 还没在下载器里看到过这个任务：多半是刚加进去、下载列表还没列出来，宽限内先按正在下载显示，不跳到整理再退回下载。
-    if observations[key]?.downloadSeen != true, checkedAt.timeIntervalSince(since) < Self.downloadAppearGrace {
-      return .downloading(progress: nil)
+    let awaitingAppearance =
+      observations[key]?.downloadSeen != true && checkedAt.timeIntervalSince(since) < Self.downloadAppearGrace
+    // 宽限过了也没看到它在下：可能在两次刷新之间就下完了，宽限里叫的那次整理是在它下完前叫的，再叫一次。
+    if observations[key]?.organizationRequestedInGrace == true, !awaitingAppearance { grantOrganizationRetry(key) }
+    // 照常催一次整理：可能很快就下完了；还没下完的任务 MoviePilot 不会整理，看到它在下以后下完会再催（见 `noteDownloadSeen`）。
+    requestOrganization(key: key)
+    if awaitingAppearance, observations[key]?.organizationRequested == true {
+      observations[key]?.organizationRequestedInGrace = true
     }
-    return .waitingForOrganization
+    return awaitingAppearance ? .downloading(progress: nil) : .waitingForOrganization
   }
 
   /// 在下载器里看到了这个任务在下。之前叫过的「马上整理」是在它还没下完时叫的，下完以后要再叫一次。
-  /// 只补这一次：下载器读不出来时 MoviePilot 可能给空列表，任务时有时无时不能每次消失都叫一次整个整理任务。
   private func noteDownloadSeen(_ key: String) {
     observations[key]?.downloadSeen = true
+    grantOrganizationRetry(key)
+  }
+
+  /// 允许再叫一次「马上整理」。整个试看只补这一次：下载器读不出来时 MoviePilot 可能给空列表，
+  /// 任务时有时无时不能每次消失都叫一次整个整理任务。
+  private func grantOrganizationRetry(_ key: String) {
     guard observations[key]?.organizationRequested == true, observations[key]?.organizationRetryGranted != true else {
       return
     }
@@ -1658,14 +1675,23 @@ final class EpisodeTrialService: ObservableObject {
         if queuedDownloader(in: queue, target: target, receipt: receipt) != nil {
           resetMissingSince(key)
           confirmOrganizing(key: key, receipt: receipt)
-        } else if transfer.isComplete {
+        } else if transfer.isComplete, observations[key]?.reconciled?.stage == .organize {
           // 队列确认这一集已退出，整理历史也读完了：不能再停在整理中。能查到同包任务就立刻回到下载快照；
           // 整理历史没读成时截至目前的证据不足，保留上次确认的「整理中」，下一轮再查。
           // 整理失败也一样回到下载：资源包下完时 MoviePilot 会在失败重试次数内重新整理这一集，
           // 所以包还在下就继续等；下完离开下载列表后由完整对账按整理记录判定成功或失败。
+          // 先读的历史、后读的队列，这一集可能在两次读取之间整理完：退出前按读完队列之后的记录再看一次。
+          let latest = try await transferRecord(receipt: receipt, target: target, operation: operation)
+          try operation.check()
+          guard isCurrentDownload(key: key, receipt: receipt) else { return }
+          if let record = latest.record, record.status == true {
+            resetMissingSince(key)
+            confirmLibrary(record.location, key: key, receipt: receipt, request: request)
+            return
+          }
           await leaveOrganizing(
             key: key, receipt: receipt, target: target,
-            transferHistoryComplete: transfer.isComplete, queueReadSucceeded: true,
+            transferHistoryComplete: latest.isComplete, queueReadSucceeded: true,
             operation: operation)
         }
       }

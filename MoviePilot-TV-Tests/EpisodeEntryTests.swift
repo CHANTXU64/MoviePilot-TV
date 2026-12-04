@@ -89,13 +89,13 @@ final class EpisodeEntryTests: XCTestCase {
     let note = "这一集可能已经入库。有文件认不出是哪一集，刷新元数据后再检查"
     let unaired = entry(.unmatched(server: "客厅"), block: .notAired("2099-01-01"))
     XCTAssertEqual(unaired.panel.message, note + "。这一集 2099-01-01 播出，播出后才能试看")
-    XCTAssertEqual(unaired.panel.buttons, [.trialUnavailable(isRetry: false), .recheck])
+    XCTAssertEqual(unaired.panel.buttons, [.recheck, .trialUnavailable(isRetry: false)], "能按的在上，灰着的在下")
     XCTAssertNil(unaired.panel.trialNote, "说明里已经写了原因")
-    XCTAssertEqual(unaired.panel.defaultButtonIndex, 1, "焦点给能按的「重新检查」")
+    XCTAssertEqual(unaired.panel.defaultButtonIndex, 0, "焦点给能按的「重新检查」")
 
     let blocked = entry(.unmatched(server: "客厅"), trial: trial(otherEpisode: 3))
     XCTAssertEqual(blocked.panel.message, note + "。这一季的第 3 集正在试看，结束后才能试看这一集")
-    XCTAssertEqual(blocked.panel.buttons, [.trialUnavailable(isRetry: false), .recheck])
+    XCTAssertEqual(blocked.panel.buttons, [.recheck, .trialUnavailable(isRetry: false)])
 
     let failed = entry(.unmatched(server: "客厅"), trial: trial(.unavailable("MoviePilot 拒绝创建试看订阅")))
     XCTAssertEqual(failed.panel.message, note + "。MoviePilot 拒绝创建试看订阅")
