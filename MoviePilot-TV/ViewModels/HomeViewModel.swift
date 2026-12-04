@@ -347,6 +347,10 @@ class HomeViewModel: ObservableObject {
     latestLoadFailed = false
     if selectedLatestMediaServer != "" { selectedLatestMediaServer = "" }
     if !latestMedia.isEmpty { latestMedia = [] }
+    if !posterFallbacks.isEmpty {
+      objectWillChange.send()
+      posterFallbacks.clear()
+    }
   }
 
   private func clearContinueWatching() {
@@ -356,7 +360,10 @@ class HomeViewModel: ObservableObject {
     continueWatchingLoadFailed = false
     if selectedContinueWatchingServer != "" { selectedContinueWatchingServer = "" }
     if !continueWatching.isEmpty { continueWatching = [] }
-    continueWatchingPosterFallbacks.clear()
+    if !continueWatchingPosterFallbacks.isEmpty {
+      objectWillChange.send()
+      continueWatchingPosterFallbacks.clear()
+    }
   }
 
   /// 这一行要显示的条目就是选中服务器的快照；没有选中服务器时这一行为空。
@@ -563,11 +570,16 @@ class HomeViewModel: ObservableObject {
     for item: MediaServerPlayItem, server: String, using handler: MediaActionHandler,
     source: MediaActionSource?
   ) async -> MediaInfo? {
+    if trimmedNonEmpty([item.item_id?.value]) == nil {
+      let byTitle = ContinueWatchingDisplay.mediaInfo(
+        title: item.title, type: item.type, subtitle: item.subtitle)
+      return await handler.getTMDBJumpTarget(for: byTitle, source: source)
+    }
     let attempt = handler.beginRecognition(source: source)
     defer { handler.endRecognition(attempt) }
     let info = await continueWatchingMediaInfo(for: item, server: server)
     guard let info else { return nil }
-    return await handler.getTMDBJumpTarget(for: info, attempt: attempt)
+    return await handler.getTMDBJumpTarget(for: info, source: source, attempt: attempt)
   }
 
   /// 「最近添加」卡片按下（没跳到媒体服务器 App 时）去哪里。
@@ -584,13 +596,16 @@ class HomeViewModel: ObservableObject {
     for item: MediaServerPlayItem, server: String, using handler: MediaActionHandler,
     source: MediaActionSource?
   ) async -> CardDestination? {
-    let attempt = handler.beginRecognition(source: source)
-    defer { handler.endRecognition(attempt) }
+    var ownedAttempt: MediaActionAttempt?
+    defer {
+      if let ownedAttempt { handler.endRecognition(ownedAttempt) }
+    }
     let snapshot = apiService.sessionSnapshot()
     if let itemID = inAppPlaybackItemID(item, server: server) {
       let key = Self.itemKey(server: server, itemID: itemID)
       var resolved = libraryLinks[key]
       if resolved == nil {
+        ownedAttempt = handler.beginRecognition(source: source)
         var hasEntry = false
         var fresh: ResolvedLibraryLink?
         if let raw = await apiService.sessionScope.playbackCoordinator.libraryItemLinks(
@@ -629,7 +644,9 @@ class HomeViewModel: ObservableObject {
       }
     }
     let info = MediaInfo(title: item.title, type: item.type, year: item.subtitle)
-    guard var target = await handler.getTMDBJumpTarget(for: info, attempt: attempt) else {
+    guard var target = await handler.getTMDBJumpTarget(
+      for: info, source: source, attempt: ownedAttempt)
+    else {
       return nil
     }
     // 服务器暂时读不到时也带上这份文件：MoviePilot 还没同步到它、之后服务器恢复时，详情页仍能播放（起播前按编号核对）。
@@ -694,8 +711,10 @@ class HomeViewModel: ObservableObject {
       guard self.apiService.isSessionUnchanged(from: snapshot) else { return }
       // TMDb 编号还没读到（link 为 nil）时找失败，保留之前按别的身份找到的图。
       let resolved = url ?? (link == nil ? self.posterFallbacks.url(for: key) : nil)
-      if self.posterFallbacks.apply(url: resolved, for: key, identity: identity) {
+      var updated = self.posterFallbacks
+      if updated.apply(url: resolved, for: key, identity: identity) {
         self.objectWillChange.send()
+        self.posterFallbacks = updated
       }
     }
   }
@@ -773,8 +792,10 @@ class HomeViewModel: ObservableObject {
       guard let self else { return }
       let url = await self.tmdbBackdropURL(for: identity)
       guard self.apiService.isSessionUnchanged(from: snapshot) else { return }
-      if self.continueWatchingPosterFallbacks.apply(url: url, for: key, identity: identity) {
+      var updated = self.continueWatchingPosterFallbacks
+      if updated.apply(url: url, for: key, identity: identity) {
         self.objectWillChange.send()
+        self.continueWatchingPosterFallbacks = updated
       }
     }
   }
@@ -830,6 +851,8 @@ struct ImageFallbackStore<Identity: Equatable> {
   private var urls: [String: URL] = [:]
 
   func url(for key: String) -> URL? { urls[key] }
+
+  var isEmpty: Bool { requests.isEmpty && urls.isEmpty }
 
   /// 报过缺图的身份（「最近添加」读到新编号后据此重找）。
   var identities: [Identity] { Array(requests.values) }

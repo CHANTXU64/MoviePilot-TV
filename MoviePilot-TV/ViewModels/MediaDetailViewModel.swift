@@ -188,7 +188,10 @@ class MediaDetailViewModel: ObservableObject {
   /// 这条媒体已经开始过豆瓣解析；详情换条目时清掉。
   @Published private var hasStartedDoubanResolution = false
   /// 剧集行报不出默认顺序的季号（选着剧集组，或季目录读完为空、读失败）：还在等季号的电视剧暂时不会开始豆瓣解析。
-  @Published private var episodeRowCannotReportSeason = false
+  /// 剧集行报不出默认顺序季号时对应的 TMDB 编号（与剧集行 `.id(episodeTMDBID)` 对齐）。
+  /// 同一部剧作废来源或身份变化但 TMDB 编号不变时，剧集行不会重建也不会重报，保留该编号下的结论；
+  /// 换成不同 TMDB 编号或非剧集时自动失效，不在 `resetDoubanDiscussion()` 里无条件清空。
+  @Published private var episodeRowCannotReportSeasonTMDBID: Int?
   /// 豆瓣推荐是否已经发起过（重置时清掉，重新解析后再发）。
   @Published private(set) var hasDoubanRecommendationsSource = false
   private var hasRequestedDoubanRecommendations = false
@@ -864,16 +867,27 @@ class MediaDetailViewModel: ObservableObject {
     guard hasAppliedFullDetail else { return true }
     guard canStartDoubanResolution(season: pageSeason()) else { return false }
     if isWaitingForEpisodeSeason {
-      // 剧集行只在有 TMDB 编号时挂载；没有剧集行、或剧集行报不出季号，就等不到季号。
-      return MediaDetailEpisodeSeasons.tmdbID(for: detail) != nil && !episodeRowCannotReportSeason
+      // 剧集行只在有 TMDB 编号时挂载；没有剧集行、或当前 TMDB 编号的剧集行报不出季号，就等不到季号。
+      guard let tmdbID = MediaDetailEpisodeSeasons.tmdbID(for: detail) else { return false }
+      return episodeRowCannotReportSeasonTMDBID != tmdbID
     }
     return true
   }
 
-  /// 剧集行能不能报出默认顺序的季号：报不出时豆瓣按钮不再等季号；切回默认顺序或季目录读到后恢复。
-  func episodeRowCannotReportSeasonDidChange(_ cannotReport: Bool) {
-    guard episodeRowCannotReportSeason != cannotReport else { return }
-    episodeRowCannotReportSeason = cannotReport
+  /// 剧集行能不能报出默认顺序的季号：报不出时记下对应的 TMDB 编号，豆瓣按钮不再等季号；
+  /// 切回默认顺序或季目录读到后恢复。忽略旧剧集行实例迟到的回调。
+  func episodeRowCannotReportSeasonDidChange(_ cannotReport: Bool, tmdbID: Int? = nil) {
+    guard let currentTMDBID = MediaDetailEpisodeSeasons.tmdbID(for: detail) else {
+      if episodeRowCannotReportSeasonTMDBID != nil {
+        episodeRowCannotReportSeasonTMDBID = nil
+      }
+      return
+    }
+    let reportedTMDBID = tmdbID ?? currentTMDBID
+    guard reportedTMDBID == currentTMDBID else { return }
+    let next: Int? = cannotReport ? currentTMDBID : nil
+    guard episodeRowCannotReportSeasonTMDBID != next else { return }
+    episodeRowCannotReportSeasonTMDBID = next
   }
 
   /// 头部「豆瓣」跳转按钮的目标。
@@ -1567,6 +1581,11 @@ class MediaDetailViewModel: ObservableObject {
     let previousIdentity = detail.identity
     self.detail = fullDetail
     detailBox.value = fullDetail  // 同步更新引用盒子，让 Paginator 闭包读取最新数据
+    // 剧集行按 `episodeTMDBID` 决定是否重建：只有 TMDB 编号变化（或变成非剧集卸载）时旧结论才失效；
+    // 编号未变（例如作废来源、或同编号身份变化）时剧集行不会重报，保留已记录的结论避免豆瓣按钮一直转圈。
+    if episodeRowCannotReportSeasonTMDBID != MediaDetailEpisodeSeasons.tmdbID(for: fullDetail) {
+      episodeRowCannotReportSeasonTMDBID = nil
+    }
     // 详情换成另一条媒体（重试拿到了别的条目）或本文来源被作废时，旧的豆瓣条目结论不能再沿用。
     if hasAppliedFullDetail,
       previousIdentity != fullDetail.identity || routeOriginInvalidated

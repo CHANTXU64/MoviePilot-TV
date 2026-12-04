@@ -1580,7 +1580,10 @@ final class EpisodeTrialService: ObservableObject {
     let task = active.task
     guard let percent = task.progress, (0...100).contains(percent) else {
       observations[key]?.downloadETA = nil
-      return .downloading(progress: nil)
+      let speed = task.state == "downloading" ? EpisodeTrialDownloadETA.positiveSpeed(task.dlspeed) : nil
+      return active.isSingleEpisode
+        ? .downloading(progress: nil, remainingSeconds: nil, speed: speed)
+        : .downloadingResource(progress: nil, remainingSeconds: nil, speed: speed)
     }
     let packType = active.isSingleEpisode ? nil : downloaderType(of: active, operation: operation)
     let reportsSelectedProgress = packType.flatMap(EpisodeTrialDownloadETA.Source.init(rawValue:)) != nil
@@ -1600,14 +1603,18 @@ final class EpisodeTrialService: ObservableObject {
         let size = task.selectedSize, size.isFinite, size > 0
       {
         let reported = source == .transmission ? EpisodeTrialDownloadETA.reportedSeconds(task.left_time) : nil
+        let previous = progress[key]?.stage == .download ? observations[key]?.downloadETA : nil
         if source == .qbittorrent || reported != nil {
-          let previous = progress[key]?.stage == .download ? observations[key]?.downloadETA : nil
           if let previous, previous.source == source, previous.selectedSize == size {
             estimator = previous
           } else {
             estimator = EpisodeTrialDownloadETA(source: source, selectedSize: size)
           }
           remaining = estimator?.record(progress: percent, reportedSeconds: reported, now: now())
+        } else if var previous, previous.source == source, previous.selectedSize == size {
+          // Transmission 单次未报有效剩余时间时本次不显示 ETA；进度或时间未回退且样本未过期时保留，恢复后继续平滑。
+          previous.noteUnavailableReport(progress: percent, now: now())
+          if previous.hasSamples { estimator = previous }
         }
       }
     } else if percent < 100, progress[key]?.stage == .download,
@@ -1778,7 +1785,7 @@ final class EpisodeTrialService: ObservableObject {
     key: String, receipt: DownloadReceipt, target: EpisodeTrialTarget,
     transferHistoryComplete: Bool, queueReadSucceeded: Bool, operation: Operation
   ) async {
-    guard !isTornDown, observations[key]?.receipt?.hash == receipt.hash,
+    guard !isTornDown, observations[key]?.receipt?.hash == receipt.hash, !isCancelling(key),
       observations[key]?.reconciled?.stage == .organize
     else { return }
     let downloads: DownloadLookup
@@ -1792,7 +1799,9 @@ final class EpisodeTrialService: ObservableObject {
       }
       return
     }
-    guard isCurrentDownload(key: key, receipt: receipt), observations[key]?.reconciled?.stage == .organize else {
+    guard isCurrentDownload(key: key, receipt: receipt), !isCancelling(key),
+      observations[key]?.reconciled?.stage == .organize
+    else {
       return
     }
     guard Self.canLeaveOrganizing(

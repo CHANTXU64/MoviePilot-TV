@@ -1003,6 +1003,84 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     try await waitUntil("报季后解析完成") { viewModel.doubanJumpButtonState == .ready }
   }
 
+  /// 详情换成不同 TMDB 编号的剧集后，旧剧留下的「剧集行报不出季号」自动失效且拒绝旧编号迟到回调；
+  /// 豆瓣按钮恢复等待而不是直接灰掉。
+  func testApplyingDifferentMediaResetsEpisodeRowCannotReportSeason() async throws {
+    let lookups = FakeDoubanLookups()
+    let firstTV = MediaInfo(
+      tmdb_id: 66732,
+      imdb_id: "tt4574334",
+      source: "themoviedb",
+      title: "怪奇物语",
+      type: "电视剧",
+      year: "2016"
+    )
+    let secondTV = MediaInfo(
+      tmdb_id: 94997,
+      imdb_id: "tt11198330",
+      source: "themoviedb",
+      title: "龙之家族",
+      type: "电视剧",
+      year: "2022"
+    )
+    let viewModel = makeViewModel(detail: firstTV, lookups: lookups)
+    viewModel.applyFullDetail(firstTV)
+    viewModel.episodeRowCannotReportSeasonDidChange(true, tmdbID: 66732)
+    XCTAssertEqual(viewModel.doubanJumpButtonState, .unavailable)
+
+    viewModel.applyFullDetail(secondTV)
+    XCTAssertEqual(viewModel.doubanJumpButtonState, .pending, "换不同 TMDB 编号后不能沿用旧剧的无法报季状态")
+
+    // 旧剧集行实例迟到的回调不能污染新剧集。
+    viewModel.episodeRowCannotReportSeasonDidChange(true, tmdbID: 66732)
+    XCTAssertEqual(viewModel.doubanJumpButtonState, .pending)
+  }
+
+  /// 同一个 TMDB 编号下仅身份变化或作废来源时，剧集行（.id(episodeTMDBID)）不会重建也不会重报；
+  /// 必须保留该编号对应的「剧集行报不出季号」结论，防止豆瓣按钮重新开始无限转圈。
+  func testSameTMDBIdentityChangeAndRouteOriginInvalidationKeepEpisodeRowCannotReportSeason() async throws {
+    let lookups = FakeDoubanLookups()
+    let initialTV = MediaInfo(
+      tmdb_id: 66732,
+      imdb_id: "tt4574334",
+      source: "themoviedb",
+      media_id: "66732-card",
+      title: "怪奇物语",
+      type: "电视剧",
+      year: "2016"
+    )
+    let refreshedSameTMDB = MediaInfo(
+      tmdb_id: 66732,
+      imdb_id: "tt4574334",
+      source: "themoviedb",
+      media_id: "66732",
+      title: "怪奇物语",
+      type: "电视剧",
+      year: "2016"
+    )
+    XCTAssertNotEqual(initialTV.identity, refreshedSameTMDB.identity)
+    let viewModel = makeViewModel(detail: initialTV, lookups: lookups)
+    viewModel.applyFullDetail(initialTV)
+    viewModel.episodeRowCannotReportSeasonDidChange(true, tmdbID: 66732)
+    XCTAssertEqual(viewModel.doubanJumpButtonState, .unavailable)
+
+    // 路径 1：身份变化但 TMDB 编号未变，剧集行不会重建。
+    viewModel.applyFullDetail(refreshedSameTMDB)
+    XCTAssertEqual(
+      viewModel.doubanJumpButtonState, .unavailable,
+      "同一 TMDB 编号身份变化时剧集行不会重报，不能把豆瓣按钮打回转圈")
+
+    // 路径 2：作废来源触发 resetDoubanDiscussion()，但 TMDB 编号未变。
+    let mismatchedOrigin = TMDBRouteOrigin(
+      source: "douban", mediaID: "26359270", sourceType: "电视剧",
+      tmdbID: 99999, tmdbType: "tv", tmdbSeason: nil)
+    viewModel.setTMDBRouteOrigin(mismatchedOrigin)
+    viewModel.applyFullDetail(refreshedSameTMDB)
+    XCTAssertEqual(
+      viewModel.doubanJumpButtonState, .unavailable,
+      "作废来源后 TMDB 编号未变，剧集行不会重报，豆瓣按钮必须继续保持不可用而非无限转圈")
+  }
+
   /// 首次解析失败：按钮从转圈变成不可用（灰掉），不会一直转。
   func testDoubanJumpButtonBecomesUnavailableAfterFailure() async throws {
     let lookups = FakeDoubanLookups()

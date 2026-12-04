@@ -410,12 +410,19 @@ private struct MediaSectionView: View {
           Label("跳转媒体库", systemImage: AppSymbol.openInLibrary)
         }
       }
-      // 剧集的副标题是季集和集名，不是年份；按下时再按服务器上的外部编号认出是哪部片。
+      // 剧集的副标题是季集和集名，不是年份；有服务器条目 ID 时按下再按外部编号认出是哪部片。
       MediaServerSearchMenuItems(
         info: ContinueWatchingDisplay.mediaInfo(
           title: item.title, type: item.type, subtitle: item.subtitle),
-        resolveIdentity: { await viewModel.continueWatchingMediaInfo(for: item, server: server) })
+        resolveIdentity: continueWatchingIdentityResolver(for: item, server: server))
     }
+  }
+
+  private func continueWatchingIdentityResolver(
+    for item: MediaServerPlayItem, server: String
+  ) -> (@MainActor () async -> MediaInfo?)? {
+    guard trimmedNonEmpty([item.item_id?.value]) != nil else { return nil }
+    return { await viewModel.continueWatchingMediaInfo(for: item, server: server) }
   }
 
   private func canOpenMediaLibrary(_ item: MediaServerPlayItem) -> Bool {
@@ -511,26 +518,26 @@ private struct MediaServerSearchMenuItems: View {
           coordinator: navigationCoordinator, token: navigationSource)
         Task {
           guard APIService.shared.canAccess(.search) else { return }
-          let attempt = mediaActionHandler.beginRecognition(source: actionSource)
-          defer { mediaActionHandler.endRecognition(attempt) }
           let sessionSnapshot = APIService.shared.sessionSnapshot()
-          var info = self.info
-          if let resolved = await resolveIdentity?() { info = resolved }
-          // 期间换了账号就终止整个操作：不能拿旧账号的媒体标题向新会话发识别请求。
-          guard APIService.shared.isSessionUnchanged(from: sessionSnapshot) else { return }
+          // 识别进度只在外部身份查询和 TMDB 识别期间显示；拿到目标后立刻结束，不覆盖后续站点接口耗时。
           // 识别不出来会退回按标题搜索，动作照样完成，所以这里不弹「未识别到此媒体的TMDB信息」：
           // 否则弹窗与跳转同时发生。
-          if let target = await mediaActionHandler.getTMDBJumpTarget(
-            for: info, notifyWhenUnrecognized: false, useSharedMapping: false,
-            attempt: attempt)
-          {
+          let (info, target) = await mediaActionHandler.recognizeMediaServerTarget(
+            for: self.info,
+            resolveIdentity: resolveIdentity,
+            notifyWhenUnrecognized: false, useSharedMapping: false,
+            source: actionSource,
+            sessionSnapshot: sessionSnapshot
+          )
+          // 期间换了账号就终止整个操作：不能拿旧账号的媒体标题向新会话发识别请求。
+          guard APIService.shared.isSessionUnchanged(from: sessionSnapshot) else { return }
+          if let target {
             if let request = await mediaActionHandler.searchResourcesTargetUsingDefaultSites(
               for: target)
             {
               navigationCoordinator.push(request, ifCurrent: navigationSource)
             }
           } else {
-            guard APIService.shared.isSessionUnchanged(from: sessionSnapshot) else { return }
             let sites = await SystemViewModel.normalizedDefaultSearchSitesString()
             guard APIService.shared.isSessionUnchanged(from: sessionSnapshot) else { return }
             let request = ResourceSearchRequest(
@@ -548,14 +555,10 @@ private struct MediaServerSearchMenuItems: View {
           let actionSource = MediaActionSource(
             coordinator: navigationCoordinator, token: navigationSource)
           Task {
-            let attempt = mediaActionHandler.beginRecognition(source: actionSource)
-            defer { mediaActionHandler.endRecognition(attempt) }
-            let sessionSnapshot = APIService.shared.sessionSnapshot()
-            var info = self.info
-            if let resolved = await resolveIdentity?() { info = resolved }
-            guard APIService.shared.isSessionUnchanged(from: sessionSnapshot) else { return }
             if let request = await mediaActionHandler.subtitleSearchRequestUsingDefaultSites(
-              for: info, recognizeIfNeeded: true, attempt: attempt
+              for: info, recognizeIfNeeded: true,
+              resolveIdentity: resolveIdentity,
+              source: actionSource
             ) {
               navigationCoordinator.push(request, ifCurrent: navigationSource)
             }

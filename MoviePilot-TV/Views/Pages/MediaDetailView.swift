@@ -868,7 +868,7 @@ struct MediaDetailView: View {
                         viewModel.doubanSeasonDidChange($0, allowsRequests: allowsRequests)
                       },
                       onCannotReportSeasonChange: {
-                        viewModel.episodeRowCannotReportSeasonDidChange($0)
+                        viewModel.episodeRowCannotReportSeasonDidChange($0, tmdbID: episodeTMDBID)
                       }
                     )
                     .id(episodeTMDBID)
@@ -1000,6 +1000,9 @@ struct MediaDetailView: View {
     }
     .task(id: pageRequestsAllowed) {
       guard pageRequestsAllowed else { return }
+      // 会话准备好之前剧集行就报了季号、或完整详情早已应用时，立即补一次解析，不等下方站点和空区刷新。
+      viewModel.loadDoubanDiscussionIfNeeded()
+      viewModel.loadSourceRecommendationsIfNeeded()
       // 如果 fullDetail 已经就绪（预加载命中），立即应用（网络加载自动在后台启动）
       hasRefreshedSubscriptionAfterFullDetail = await Self.applyReadyPreloadedDetail(
         from: preloadTask,
@@ -1010,20 +1013,17 @@ struct MediaDetailView: View {
       if presentationStyle == .direct, preloadTask.fullDetail != nil {
         isContentReady = true
       }
+      // 刚应用完完整详情或版本等条件晚到时补发一次（已启动时内部幂等跳过）。
+      viewModel.loadDoubanDiscussionIfNeeded()
+      viewModel.loadSourceRecommendationsIfNeeded()
       if canSearchResources {
         await viewModel.siteFilter.loadSites()
       }
       // 重新激活时自动恢复成功空终态的推荐/相似/演员区域
       await viewModel.refreshSuccessEmptySections()
-      // 进详情页就拉短评/影评第一页（不预载）；版本等条件晚到时由这里补发。
-      viewModel.loadDoubanDiscussionIfNeeded()
-      viewModel.loadSourceRecommendationsIfNeeded()
     }
     .task(id: pageRequestsAllowed) {
       guard pageRequestsAllowed else { return }
-      // 会话准备好之前剧集行就报了季号：这里补一次解析。
-      viewModel.loadDoubanDiscussionIfNeeded()
-      viewModel.loadSourceRecommendationsIfNeeded()
       await Self.runActiveSubscriptionRefreshLoop {
         guard Self.shouldRefreshActiveSubscriptionStatus(
           preloadTask: preloadTask,
@@ -1035,6 +1035,11 @@ struct MediaDetailView: View {
       }
     }
     .onChange(of: focusedButton) { _, value in
+      if value != nil {
+        onEntryFocusReady()
+      }
+    }
+    .onChange(of: focusedAuxiliaryHeader) { _, value in
       if value != nil {
         onEntryFocusReady()
       }
@@ -1746,12 +1751,15 @@ struct MediaDetailView: View {
                 let navigationSource = navigationCoordinator.sourceToken()
                 let actionSource = MediaActionSource(
                   coordinator: navigationCoordinator, token: navigationSource)
-                let attempt = mediaActionHandler.beginRecognition(source: actionSource)
                 let waitsForIdentification = isButtonLoading
+                // 只有确实在等预载识别时才提前开启识别进度；已有预载目标或 TMDB 编号时不触发进度抖动。
+                let attempt = waitsForIdentification
+                  ? mediaActionHandler.beginRecognition(source: actionSource)
+                  : nil
                 tmdbJumpTask = Task {
                   defer {
                     tmdbJumpTask = nil
-                    mediaActionHandler.endRecognition(attempt)
+                    if let attempt { mediaActionHandler.endRecognition(attempt) }
                   }
                   // 识别还没结束时等它的结果，不另起一次；按钮一直在转圈。
                   if waitsForIdentification { await preloadTask.waitForTMDBIdentification() }
@@ -1769,13 +1777,13 @@ struct MediaDetailView: View {
                     preloadTask.isTMDBUnrecognized(for: viewModel.detail)
                   {
                     // 刚等完的识别已按当前片名、年份和类型确认没有匹配，直接提示。
-                    if attempt.canPublish {
+                    if attempt?.canPublish ?? true {
                       mediaActionHandler.showTMDBNotFoundAlert = true
                     }
                     target = nil
                   } else {
                     // 编号直接在条目上时按条目身份处理并带来源；否则优先用预载编号，
-                    // 两边都没有时按完整详情的片名和年份识别。
+                    // 两边都没有时按完整详情的片名和年份识别（由 getTMDBJumpTarget 按需绑定 source 进度）。
                     target = await mediaActionHandler.getTMDBJumpTarget(
                       for: targetMedia,
                       targetTmdbId: MediaIdentifier.validNumericIdentifier(preloadTask.tmdbId),
@@ -1784,6 +1792,7 @@ struct MediaDetailView: View {
                         for: viewModel.detail, card: preloadTask.partialMedia),
                       routeSourceSeason: MediaActionHandler.routeSourceSeason(
                         for: viewModel.detail, card: preloadTask.partialMedia),
+                      source: actionSource,
                       attempt: attempt
                     )
                   }

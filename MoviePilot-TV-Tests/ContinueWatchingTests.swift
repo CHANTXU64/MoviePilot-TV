@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 
 @testable import MoviePilot_TV
@@ -788,6 +789,77 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     let url = try XCTUnwrap(viewModel.posterFallbackURL(for: item, server: "emby"))
     XCTAssertTrue(url.absoluteString.contains("latest-poster.jpg"), "用的是 TMDB 海报")
     XCTAssertTrue(url.absoluteString.hasPrefix("https://image.tmdb.org/t/p/w500/"))
+  }
+
+  /// 撤销超管权限清空「最近添加」时，已缓存的补图结果也要一并清掉，与「继续观看」一致。
+  func testRevokingSuperUserClearsLatestPosterFallbacks() async throws {
+    let service = makeService()
+    let latestSelectionKey = service.profileKey.map { "home.latestMedia.selectedServer.v2_\($0)" }
+    defer {
+      if let latestSelectionKey { UserDefaults.standard.removeObject(forKey: latestSelectionKey) }
+    }
+    let viewModel = HomeViewModel(apiService: service)
+    viewModel.selectedLatestMediaServer = "emby"
+    HomeContinueWatchingURLProtocol.stub.setLatestResult(server: "emby", .success)
+    await viewModel.refreshData()
+
+    let item = try XCTUnwrap(viewModel.latestMedia.first)
+    HomeContinueWatchingURLProtocol.stub.setMediaSearchBody(
+      #"[{"tmdb_id":123,"source":"themoviedb","media_id":"123","title":"Emby Latest","type":"电影"}]"#)
+    HomeContinueWatchingURLProtocol.stub.setMediaDetailBody(
+      path: "/api/v1/media/123",
+      #"{"tmdb_id":123,"source":"themoviedb","media_id":"123","title":"Emby Latest","type":"电影","poster_path":"https://image.tmdb.org/t/p/original/latest-poster.jpg"}"#)
+
+    viewModel.loadPosterFallback(for: item, server: "emby")
+    try await waitUntil { viewModel.posterFallbackURL(for: item, server: "emby") != nil }
+
+    // 切为非超管权限后刷新：两行都应清空各自的补图缓存。
+    let nonAdmin = Token(
+      access_token: "non-admin-token",
+      token_type: "bearer",
+      super_user: FlexibleBool(false),
+      permissions: ["discovery": true],
+      user_id: 1,
+      user_name: "normal",
+      avatar: nil
+    )
+    service.replaceSessionForTesting(
+      baseURL: "http://home-continue-watching.local",
+      token: nonAdmin.access_token,
+      currentUser: nonAdmin
+    )
+    await viewModel.refreshData()
+
+    XCTAssertTrue(viewModel.latestMedia.isEmpty)
+    XCTAssertNil(viewModel.posterFallbackURL(for: item, server: "emby"), "清空最近添加时应同步清掉补图缓存")
+  }
+
+  /// 补图写回必须在状态变更前发出 `objectWillChange`，满足 ObservableObject 契约。
+  func testPosterFallbackPublishesObjectWillChangeBeforeMutation() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    await viewModel.refreshData()
+
+    let item = try XCTUnwrap(viewModel.continueWatching.first)
+    HomeContinueWatchingURLProtocol.stub.setMediaSearchBody(
+      #"[{"tmdb_id":209867,"source":"themoviedb","media_id":"209867","title":"某剧","type":"电视剧","year":"2024"}]"#)
+    HomeContinueWatchingURLProtocol.stub.setMediaDetailBody(
+      path: "/api/v1/media/209867",
+      #"{"tmdb_id":209867,"source":"themoviedb","media_id":"209867","title":"某剧","type":"电视剧","backdrop_path":"https://image.tmdb.org/t/p/original/cw-backdrop.jpg"}"#)
+
+    var observedURLAtWillChange: [URL?] = []
+    let cancellable = viewModel.objectWillChange.sink {
+      observedURLAtWillChange.append(viewModel.continueWatchingPosterFallbackURL(for: item, server: "emby"))
+    }
+    defer { cancellable.cancel() }
+
+    viewModel.loadContinueWatchingPosterFallback(for: item, server: "emby")
+    try await waitUntil {
+      viewModel.continueWatchingPosterFallbackURL(for: item, server: "emby") != nil
+    }
+
+    XCTAssertEqual(observedURLAtWillChange.count, 1)
+    XCTAssertNil(observedURLAtWillChange.first ?? nil, "objectWillChange 必须在写回新 URL 之前发出")
   }
 
   /// 源码守卫（只证明接线，不代表 UI 行为）：卡片必须同时拿到兜底 URL 和缺图回调，否则补图永远不会发生。

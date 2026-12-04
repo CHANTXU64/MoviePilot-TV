@@ -104,9 +104,7 @@ struct MediaContextMenuItems: View {
           let actionSource = MediaActionSource(
             coordinator: navigationCoordinator, token: navigationSource)
           Task {
-            let attempt = mediaActionHandler.beginRecognition(source: actionSource)
-            defer { mediaActionHandler.endRecognition(attempt) }
-            // 优先传入预加载的映射目标或 tmdbId，避免重复网络请求
+            // 优先传入预加载的映射目标或 tmdbId，避免重复网络请求；真正需要发识别请求时才开启进度。
             // ⚠️ 此处在 Button 操作中（非 body 渲染），可安全使用 getTask
             let preloadTask = APIService.shared.mediaPreloader.getTask(for: item)
             let preloadedTarget = preloadTask?.tmdbTarget
@@ -127,7 +125,7 @@ struct MediaContextMenuItems: View {
                 targetTmdbId: preloadedTmdbId,
                 mappingMedia: MediaActionHandler.mappingMedia(for: detail, card: item),
                 routeSourceSeason: MediaActionHandler.routeSourceSeason(for: detail, card: item),
-                attempt: attempt
+                source: actionSource
               )
             }
             if let target {

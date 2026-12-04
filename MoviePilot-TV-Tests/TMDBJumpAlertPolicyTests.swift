@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import XCTest
 
@@ -111,15 +112,194 @@ final class TMDBJumpAlertPolicyTests: XCTestCase {
     return service
   }
 
-  /// 已知 TMDB ID 时根本不走识别，两条路径都不该弹。
+  /// 已知 TMDB ID 时根本不走识别（即使传入 source），两条路径都不该弹，也不应触发 isRecognizingTmdb 抖动。
   func testResolvedIdNeverNotifies() async throws {
-    let handler = MediaActionHandler()
+    let service = APIService.isolatedTestingInstance()
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
+    defer { coordinator.retire() }
+    let handler = MediaActionHandler(apiService: service)
+    let source = MediaActionSource(coordinator: coordinator, token: coordinator.sourceToken())
+    var recognizingHistory: [Bool] = []
+    let cancellable = handler.$isRecognizingTmdb.sink { recognizingHistory.append($0) }
+    defer { cancellable.cancel() }
 
     let target = await handler.getTMDBJumpTarget(
-      for: MediaInfo(title: "这个杀手不太冷", type: "电影"), targetTmdbId: 101)
+      for: MediaInfo(title: "这个杀手不太冷", type: "电影"), targetTmdbId: 101, source: source)
 
     XCTAssertEqual(target?.tmdb_id, 101)
     XCTAssertFalse(handler.showTMDBNotFoundAlert)
+    XCTAssertEqual(recognizingHistory, [false], "同步快速路径不应触发 isRecognizingTmdb 状态抖动")
+    XCTAssertEqual(handler.activeCoordinatorObservationCountForTesting, 0, "未启动识别时不应挂协调器监听")
+  }
+
+  /// 「继续观看」/「最近添加」搜索拿到现成编号后应立即结束识别进度，后续站点接口慢时不再显示「正在识别媒体信息」。
+  func testMediaServerSearchEndsRecognitionBeforeFetchingSites() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(TMDBRecognitionGatedURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(TMDBRecognitionGatedURLProtocol.self) }
+
+    let service = makeGatedService()
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
+    defer { coordinator.retire() }
+    let handler = MediaActionHandler(apiService: service)
+    let source = MediaActionSource(coordinator: coordinator, token: coordinator.sourceToken())
+
+    // 1. 搜索资源（继续观看场景）：resolveIdentity 返回已有 tmdb_id，在读取站点前识别进度必须已经撤下。
+    TMDBRecognitionGatedURLProtocol.stub.reset(mode: .empty)
+    let (_, target) = await handler.recognizeMediaServerTarget(
+      for: MediaInfo(title: "黑客帝国", type: "电影"),
+      resolveIdentity: {
+        MediaInfo(tmdb_id: 603, source: "themoviedb", media_id: "603", title: "黑客帝国", type: "电影")
+      },
+      notifyWhenUnrecognized: false,
+      useSharedMapping: false,
+      source: source
+    )
+    XCTAssertEqual(target?.tmdb_id, 603)
+    XCTAssertFalse(handler.isRecognizingTmdb, "识别阶段返回后进度必须已关闭")
+
+    let resourceSiteTask = Task {
+      await handler.searchResourcesTargetUsingDefaultSites(for: target!)
+    }
+    for _ in 0..<100 where !TMDBRecognitionGatedURLProtocol.stub.hasInFlightRequest {
+      try? await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertTrue(TMDBRecognitionGatedURLProtocol.stub.hasInFlightRequest)
+    XCTAssertFalse(handler.isRecognizingTmdb, "站点接口慢时不该继续显示「正在识别媒体信息」")
+    TMDBRecognitionGatedURLProtocol.stub.release()
+    let resourceRequest = await resourceSiteTask.value
+    XCTAssertEqual(resourceRequest?.keyword, "tmdb:603")
+
+    // 2. 搜索字幕（继续观看场景）：resolveIdentity 返回已有 tmdb_id，等待字幕站点接口期间识别进度必须已关闭。
+    TMDBRecognitionGatedURLProtocol.stub.reset(mode: .empty)
+    let subtitleTask = Task {
+      await handler.subtitleSearchRequestUsingDefaultSites(
+        for: MediaInfo(title: "黑客帝国", type: "电影"),
+        recognizeIfNeeded: true,
+        resolveIdentity: {
+          MediaInfo(tmdb_id: 603, source: "themoviedb", media_id: "603", title: "黑客帝国", type: "电影")
+        },
+        source: source
+      )
+    }
+    for _ in 0..<100 where !TMDBRecognitionGatedURLProtocol.stub.hasInFlightRequest {
+      try? await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertTrue(TMDBRecognitionGatedURLProtocol.stub.hasInFlightRequest)
+    XCTAssertFalse(handler.isRecognizingTmdb, "字幕搜索等待站点接口期间不应继续持有识别进度")
+    TMDBRecognitionGatedURLProtocol.stub.release()
+    let subtitleRequest = await subtitleTask.value
+    XCTAssertNotNil(subtitleRequest)
+  }
+
+  /// 发起识别时仍在当前页；在网络请求挂起期间切走页面，请求返回网络失败时不再弹提示。
+  func testInFlightRecognitionFailureAfterLeavingPageDoesNotNotify() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(TMDBRecognitionGatedURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(TMDBRecognitionGatedURLProtocol.self) }
+    TMDBRecognitionGatedURLProtocol.stub.reset(mode: .failure)
+
+    let service = makeGatedService()
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
+    defer { coordinator.retire() }
+    let handler = MediaActionHandler(apiService: service)
+    let source = MediaActionSource(coordinator: coordinator, token: coordinator.sourceToken())
+
+    let jumpTask = Task {
+      await handler.getTMDBJumpTarget(
+        for: MediaInfo(title: "这个杀手不太冷", type: "电影", year: "1994"),
+        useSharedMapping: false,
+        source: source)
+    }
+    for _ in 0..<100 where !TMDBRecognitionGatedURLProtocol.stub.hasInFlightRequest {
+      try? await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertTrue(TMDBRecognitionGatedURLProtocol.stub.hasInFlightRequest)
+    XCTAssertTrue(handler.isRecognizingTmdb)
+
+    // 请求在途期间切走 Tab，随后再放行失败响应。
+    coordinator.setStackPresentation(isSelected: false, scenePhase: .active)
+    for _ in 0..<50 where handler.isRecognizingTmdb {
+      try? await Task.sleep(for: .milliseconds(20))
+    }
+    XCTAssertFalse(handler.isRecognizingTmdb)
+
+    TMDBRecognitionGatedURLProtocol.stub.release()
+    let target = await jumpTask.value
+    XCTAssertNil(target)
+    XCTAssertEqual(handler.tmdbRecognitionFailureCount, 0, "请求在途离页后返回失败不能弹提示")
+    XCTAssertFalse(handler.showTMDBNotFoundAlert)
+  }
+
+  /// 发起识别时仍在当前页；在网络请求挂起期间切走页面，请求返回有效空识别响应（无匹配）时不再弹「未识别」。
+  func testInFlightRecognitionUnrecognizedAfterLeavingPageDoesNotNotify() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(TMDBRecognitionGatedURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(TMDBRecognitionGatedURLProtocol.self) }
+
+    // 先做正例对照：同款空响应在不离页时确实命中「未识别」而非解码失败。
+    TMDBRecognitionGatedURLProtocol.stub.reset(mode: .empty)
+    TMDBRecognitionGatedURLProtocol.stub.release()
+    let controlService = makeGatedService()
+    let controlHandler = MediaActionHandler(apiService: controlService)
+    let controlTarget = await controlHandler.getTMDBJumpTarget(
+      for: MediaInfo(title: "无匹配影片对照", type: "电影", year: "2026"),
+      useSharedMapping: false)
+    XCTAssertNil(controlTarget)
+    XCTAssertTrue(controlHandler.showTMDBNotFoundAlert, "空识别响应必须走真正的无匹配分支")
+    XCTAssertEqual(controlHandler.tmdbRecognitionFailureCount, 0, "空识别响应不能误走解码失败分支")
+
+    // 再测在途离页：请求挂起期间切走页面，放行同样的空识别响应后不再弹「未识别」。
+    TMDBRecognitionGatedURLProtocol.stub.reset(mode: .empty)
+    let service = makeGatedService()
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
+    defer { coordinator.retire() }
+    let handler = MediaActionHandler(apiService: service)
+    let source = MediaActionSource(coordinator: coordinator, token: coordinator.sourceToken())
+
+    let jumpTask = Task {
+      await handler.getTMDBJumpTarget(
+        for: MediaInfo(title: "无匹配影片", type: "电影", year: "2026"),
+        useSharedMapping: false,
+        source: source)
+    }
+    for _ in 0..<100 where !TMDBRecognitionGatedURLProtocol.stub.hasInFlightRequest {
+      try? await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertTrue(TMDBRecognitionGatedURLProtocol.stub.hasInFlightRequest)
+    XCTAssertTrue(handler.isRecognizingTmdb)
+
+    coordinator.setStackPresentation(isSelected: false, scenePhase: .active)
+    for _ in 0..<50 where handler.isRecognizingTmdb {
+      try? await Task.sleep(for: .milliseconds(20))
+    }
+    XCTAssertFalse(handler.isRecognizingTmdb)
+
+    TMDBRecognitionGatedURLProtocol.stub.release()
+    let target = await jumpTask.value
+    XCTAssertNil(target)
+    XCTAssertFalse(handler.showTMDBNotFoundAlert, "请求在途离页后返回无匹配不能弹提示")
+    XCTAssertEqual(handler.tmdbRecognitionFailureCount, 0)
+  }
+
+  private func makeGatedService() -> APIService {
+    let service = APIService.isolatedTestingInstance()
+    let account = Token(
+      access_token: "tmdb-recognition-gated-token",
+      token_type: "bearer",
+      super_user: FlexibleBool(false),
+      permissions: ["discovery": true, "search": true, "subscribe": false, "manage": false],
+      user_id: 903,
+      user_name: "tmdb-recognition-gated-user",
+      avatar: nil
+    )
+    service.replaceSessionForTesting(
+      baseURL: "http://\(TMDBRecognitionGatedURLProtocol.host)",
+      token: account.access_token,
+      currentUser: account
+    )
+    return service
   }
 }
 
@@ -142,8 +322,12 @@ final class TMDBJumpAlertCallSiteTests: XCTestCase {
       "Home「搜索资源」识别失败会自愈为标题搜索，必须显式不弹提示，且不为辅助映射多等查询"
     )
     XCTAssertTrue(
-      homeView.contains("attempt: attempt"),
-      "Home「搜索资源」的进度、弹窗和跳转必须共用同一次动作归属"
+      homeView.contains("source: actionSource"),
+      "Home「搜索资源」的进度、弹窗和跳转必须绑定当前页面来源"
+    )
+    XCTAssertFalse(
+      homeView.contains("mediaActionHandler.beginRecognition("),
+      "Home 搜索菜单不应把识别进度拉长覆盖到后续读取默认站点阶段"
     )
     // 首页卡片按下即打开详情页，长按菜单不再有「TMDB详情页」，也就不再有默认弹提示的调用。
     XCTAssertFalse(homeView.contains("Label(\"TMDB详情页\""))
@@ -161,6 +345,14 @@ final class TMDBJumpAlertCallSiteTests: XCTestCase {
         "\(name) 是「TMDB详情页」动作，不得关闭无匹配提示"
       )
     }
+    XCTAssertFalse(
+      contextMenu.contains("mediaActionHandler.beginRecognition("),
+      "长按菜单在复用预载目标或已知 TMDB 编号前不应提前开启识别进度"
+    )
+    XCTAssertTrue(
+      detailView.contains("let attempt = waitsForIdentification\n                  ? mediaActionHandler.beginRecognition(source: actionSource)"),
+      "详情页 TMDB 按钮只在等待预载识别时提前开启识别进度"
+    )
   }
 }
 
@@ -206,6 +398,84 @@ private final class TMDBRecognitionFailureURLProtocol: URLProtocol {
   override func stopLoading() {}
 }
 
+/// 可门控的识别桩：测试请求在途期间离页后再放行失败或无匹配响应。
+private final class TMDBRecognitionGatedStub: @unchecked Sendable {
+  enum Mode {
+    case failure
+    case empty
+  }
+
+  private let lock = NSLock()
+  private var mode: Mode = .failure
+  private var gate = DispatchSemaphore(value: 0)
+  private var isReleased = false
+  private var waitingCount = 0
+
+  var hasInFlightRequest: Bool {
+    lock.withLock { waitingCount > 0 }
+  }
+
+  func reset(mode: Mode) {
+    lock.withLock {
+      self.mode = mode
+      self.gate = DispatchSemaphore(value: 0)
+      self.isReleased = false
+      self.waitingCount = 0
+    }
+  }
+
+  func release() {
+    let (semaphore, count) = lock.withLock {
+      isReleased = true
+      return (gate, max(waitingCount, 1))
+    }
+    for _ in 0..<count { semaphore.signal() }
+  }
+
+  func awaitOutcome() -> Mode {
+    let (shouldWait, semaphore, currentMode) = lock.withLock { () -> (Bool, DispatchSemaphore, Mode) in
+      if isReleased { return (false, gate, mode) }
+      waitingCount += 1
+      return (true, gate, mode)
+    }
+    if shouldWait { semaphore.wait() }
+    return currentMode
+  }
+}
+
+private final class TMDBRecognitionGatedURLProtocol: URLProtocol {
+  static let host = "tmdb-recognition-gated.local"
+  static let stub = TMDBRecognitionGatedStub()
+
+  override class func canInit(with request: URLRequest) -> Bool {
+    request.url?.host == host
+  }
+
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+    request
+  }
+
+  override func startLoading() {
+    guard let url = request.url else { return }
+    DispatchQueue.global().async { [self] in
+      switch Self.stub.awaitOutcome() {
+      case .failure:
+        client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+      case .empty:
+        let body = url.path.contains("/media/recognize") ? #"{"media_info":null}"# : "[]"
+        let response = HTTPURLResponse(
+          url: url, statusCode: 200, httpVersion: nil,
+          headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+      }
+    }
+  }
+
+  override func stopLoading() {}
+}
+
 /// 识别进度、未识别弹窗和跳转共用同一份动作归属：并发不误关，离页不误弹。
 @MainActor
 final class MediaActionAttemptTests: XCTestCase {
@@ -242,5 +512,28 @@ final class MediaActionAttemptTests: XCTestCase {
     _ = await handler.getTMDBJumpTarget(
       for: MediaInfo(title: "第二季", type: "电视剧"), attempt: attempt)
     XCTAssertFalse(handler.showTMDBNotFoundAlert, "旧动作不能再把弹窗补到新页面上")
+  }
+
+  /// 来源协调器在识别期间被释放时，必须立即撤下进度并回收观察订阅，不留僵尸条目。
+  func testCoordinatorDeallocationInvalidatesAttemptAndPrunesObservation() async {
+    let service = APIService.isolatedTestingInstance()
+    let handler = MediaActionHandler(apiService: service)
+    var coordinator: ImageNavigationCoordinator? = ImageNavigationCoordinator(apiService: service)
+    coordinator?.setStackPresentation(isSelected: true, scenePhase: .active)
+
+    let token = coordinator!.sourceToken()
+    let attempt = handler.beginRecognition(
+      source: MediaActionSource(coordinator: coordinator, token: token))
+    XCTAssertTrue(handler.isRecognizingTmdb)
+    XCTAssertEqual(handler.activeCoordinatorObservationCountForTesting, 1)
+
+    coordinator = nil
+    for _ in 0..<50 where handler.isRecognizingTmdb || handler.activeCoordinatorObservationCountForTesting > 0 {
+      try? await Task.sleep(for: .milliseconds(20))
+    }
+
+    XCTAssertFalse(attempt.canPublish)
+    XCTAssertFalse(handler.isRecognizingTmdb, "来源栈销毁后进度必须立即撤下")
+    XCTAssertEqual(handler.activeCoordinatorObservationCountForTesting, 0, "观察订阅不能泄漏")
   }
 }
