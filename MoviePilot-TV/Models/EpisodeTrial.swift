@@ -322,9 +322,15 @@ nonisolated struct EpisodeTrialDownloadETA {
   private var pauses: [Pause] = []
   /// 当前这次停顿还没被恢复采样关掉：暂停期间的零速轮询会一直延长它。
   private var pauseOpen = false
+  /// qBittorrent 上一次按样本算出的剩余秒数，两次样本之间沿用。
+  private var lastEstimate: Int?
+  /// qBittorrent 两个样本之间至少隔这么久（秒）。
+  static let sampleInterval: TimeInterval = 10
 
   /// 最近一次采样时的进度。
-  var lastProgress: Double? { samples.last?.progress }
+  /// 最近一次看到的进度和时间。样本至少隔 `sampleInterval` 才记一个，界面上的进度可能已经比最后一个样本新。
+  private(set) var lastProgress: Double?
+  private var lastSeenAt: Date?
 
   init(source: Source, selectedSize: Double) {
     self.source = source
@@ -339,19 +345,31 @@ nonisolated struct EpisodeTrialDownloadETA {
       pauses[pauses.count - 1] = last
       return
     }
-    let start = samples.last?.time ?? now
+    // 从最后一次看到进度在动的时候算起：样本隔得稀，最后一个样本之后可能还下了一段。
+    let start = lastSeenAt ?? samples.last?.time ?? now
     guard now >= start else { return }
     pauses.append(Pause(start: start, end: now))
     pauseOpen = true
   }
 
   mutating func record(progress: Double, reportedSeconds: Int? = nil, now: Date) -> Int? {
-    if let last = samples.last, now < last.time || progress < last.progress {
+    // 进度回退（重新校验、换了选中的文件）：和最近一次看到的进度比，样本隔得稀，界面上的进度可能已经比最后一个样本新。
+    if let last = samples.last, now < last.time || progress < max(last.progress, lastProgress ?? last.progress) {
       samples.removeAll()
       pauses.removeAll()
+      lastEstimate = nil
     }
+    lastProgress = progress
+    lastSeenAt = now
     // 恢复采样说明这次停顿已经结束；后续再看到零速会另记一段。
     pauseOpen = false
+    // 页面上每 3 秒刷新一次，百分比的精度跟不上（大资源包、慢速下载时一个刻度要十几秒）：相邻样本百分比相同
+    // 会被当成停顿扣掉，剩余时间一直估不出来。样本至少隔 `sampleInterval` 才记一个，中间沿用上次的估计。
+    if source == .qbittorrent, let last = samples.last, now >= last.time, progress >= last.progress,
+      now.timeIntervalSince(last.time) < Self.sampleInterval
+    {
+      return progress < 100 ? lastEstimate : nil
+    }
     // 保留约一分钟的样本，给后台轮询间隔留一点余量。
     samples.removeAll { now.timeIntervalSince($0.time) > 90 }
     if samples.last?.time == now { samples.removeLast() }
@@ -385,8 +403,12 @@ nonisolated struct EpisodeTrialDownloadETA {
       }
       let elapsed = now.timeIntervalSince(first.time) - idle
       let done = progress - first.progress
-      guard elapsed >= 30, done > 0, progress < 100 else { return nil }
-      return Int(exactly: (elapsed * (100 - progress) / done).rounded(.up))
+      guard elapsed >= 30, done > 0, progress < 100 else {
+        lastEstimate = nil
+        return nil
+      }
+      lastEstimate = Int(exactly: (elapsed * (100 - progress) / done).rounded(.up))
+      return lastEstimate
     case .transmission:
       let values = samples.suffix(3).compactMap(\.reportedSeconds).sorted()
       return values.isEmpty ? nil : values[values.count / 2]

@@ -231,6 +231,51 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertNil(eta.record(progress: 100, now: start.addingTimeInterval(180)), "已经下完")
   }
 
+  func testRemainingTimeAppearsWhenPolledFasterThanThePercentageUpdates() {
+    // 页面每 3 秒刷新，资源包的百分比每 10 秒才跳一个刻度、下载速度一直为正：相同的读数不能当成停顿，剩余时间要能估出来。
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    var eta = EpisodeTrialDownloadETA(source: .qbittorrent, selectedSize: 1_000)
+    var firstEstimateAt: Int?
+    var lastEstimate: Int?
+    for second in stride(from: 0, through: 240, by: 3) {
+      let percent = 10 + Double(second / 10)
+      lastEstimate = eta.record(progress: percent, now: start.addingTimeInterval(TimeInterval(second)))
+      if lastEstimate != nil, firstEstimateAt == nil { firstEstimateAt = second }
+      if firstEstimateAt != nil { XCTAssertNotNil(lastEstimate, "估出来以后不再消失（第 \(second) 秒）") }
+    }
+    XCTAssertNotNil(firstEstimateAt)
+    XCTAssertLessThanOrEqual(firstEstimateAt ?? .max, 45, "和 10 秒刷新时一样，半分钟多一点就能估出来")
+  }
+
+  func testPauseCheckUsesTheLatestProgressBetweenSamples() {
+    // 样本至少隔 10 秒才记一个，界面上的进度会比最后一个样本新：暂停判断要拿最新看到的进度比，
+    // 否则在新进度上短暂停住时会清掉估算器，恢复后要重新攒样本。
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    var eta = EpisodeTrialDownloadETA(source: .qbittorrent, selectedSize: 1_000)
+    XCTAssertNil(eta.record(progress: 10, now: start))
+    _ = eta.record(progress: 11, now: start.addingTimeInterval(12))
+    _ = eta.record(progress: 12, now: start.addingTimeInterval(24))
+    let estimate = eta.record(progress: 13, now: start.addingTimeInterval(36))
+    XCTAssertNotNil(estimate)
+    XCTAssertEqual(eta.record(progress: 14, now: start.addingTimeInterval(39)), estimate, "不到 10 秒不记样本，沿用上次的估计")
+    XCTAssertEqual(eta.lastProgress, 14, "暂停判断按最新看到的进度")
+    eta.notePaused(now: start.addingTimeInterval(45))
+    eta.notePaused(now: start.addingTimeInterval(60))
+    XCTAssertNotNil(eta.record(progress: 15, now: start.addingTimeInterval(63)), "恢复下载时剩余时间马上还在")
+  }
+
+  func testProgressGoingBackBelowTheLatestReadingResetsTheEstimate() {
+    // 样本是 40%，界面已经走到 45%，随后退回 42%（重新校验）：退回要按最近一次看到的进度判断，不能沿用旧的剩余时间。
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    var eta = EpisodeTrialDownloadETA(source: .qbittorrent, selectedSize: 1_000)
+    XCTAssertNil(eta.record(progress: 30, now: start))
+    _ = eta.record(progress: 35, now: start.addingTimeInterval(12))
+    let estimate = eta.record(progress: 40, now: start.addingTimeInterval(36))
+    XCTAssertNotNil(estimate)
+    XCTAssertEqual(eta.record(progress: 45, now: start.addingTimeInterval(39)), estimate)
+    XCTAssertNil(eta.record(progress: 42, now: start.addingTimeInterval(42)), "进度退回，重新攒样本")
+  }
+
   func testRemainingTimeExcludesObservedPauses() {
     let start = Date(timeIntervalSince1970: 1_800_000_000)
     var eta = EpisodeTrialDownloadETA(source: .qbittorrent, selectedSize: 1_000)
