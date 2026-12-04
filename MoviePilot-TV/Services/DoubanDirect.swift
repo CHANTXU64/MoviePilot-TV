@@ -131,8 +131,13 @@ nonisolated final class DoubanDirectLookup: @unchecked Sendable {
     let id: String?
 
     var doubanID: String? {
-      guard let id, let match = id.firstMatch(of: #/(\d+)$/#) else { return nil }
-      return String(match.output.1)
+      // 末尾数字必须是完整路径段或以 `/` 分隔（正常的豆瓣回包是 `https://api.douban.com/movie/1292052`），
+      // 且不能是 0：`error404` 不能被当成编号 `404`，`0` 不是合法条目，都不能写进 7 天正缓存。
+      // 也接受裸数字 ID，避免接口形态变化时把能用的结果判成结构错误。
+      guard let id, let match = id.firstMatch(of: #/(?:^|\/)(\d+)\/?$/#),
+        let number = Int(match.output.1), number > 0
+      else { return nil }
+      return String(number)
     }
   }
 }

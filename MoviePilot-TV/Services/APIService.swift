@@ -2815,9 +2815,12 @@ class APIService: ObservableObject {
       else { return [] }
       path = "tmdb/recommend/\(identity.mediaId)/\(type)"
     } else if identity.source == "douban" {
-      guard let type = detail.type?.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
+      // 豆瓣 ID 只接受纯数字、类型按单段编码：与 `fetchDoubanRecommendations` 共用同一份路径规则，
+      // 避免 `relativeBackendEndpoint` 重建 path 时把 `%2F` 还原成多段。
+      guard let doubanPath = Self.doubanRecommendPath(
+        doubanID: identity.mediaId, typeName: detail.type ?? "")
       else { return [] }
-      path = "douban/recommend/\(identity.mediaId)/\(type)"
+      path = doubanPath
     }
 
     guard let finalPath = path else { return [] }
@@ -2858,10 +2861,24 @@ class APIService: ObservableObject {
     typeName: String,
     page: Int = 1
   ) async throws -> [MediaInfo] {
-    guard let encodedID = encodeMediaIDPathSegment(doubanID),
-      let type = typeName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
-    else { return [] }
-    return try await fetchRecommend(path: "douban/recommend/\(encodedID)/\(type)", page: page)
+    guard let path = Self.doubanRecommendPath(doubanID: doubanID, typeName: typeName) else {
+      return []
+    }
+    return try await fetchRecommend(path: path, page: page)
+  }
+
+  /// 豆瓣推荐路径：`douban/recommend/{id}/{type}`。豆瓣条目 ID 是纯数字，含分隔符的 ID
+  /// 直接拒绝，避免经 `relativeBackendEndpoint` 重建 path 时把 `%2F` 还原成真实 `/`
+  /// （同 `sourceRecommendationPath`）。`fetchMediaRecommendations` 的豆瓣分支与
+  /// `fetchDoubanRecommendations` 共用，防止两处规则漂移。
+  static func doubanRecommendPath(doubanID: String, typeName: String) -> String? {
+    guard let normalizedID = MediaIdentifier.normalizedString(doubanID),
+      normalizedID.allSatisfy({ $0.isASCII && $0.isNumber }),
+      let encodedID = encodeMediaIDPathSegment(normalizedID),
+      let encodedType = encodeMediaIDPathSegment(typeName),
+      !encodedType.isEmpty
+    else { return nil }
+    return "douban/recommend/\(encodedID)/\(encodedType)"
   }
 
   /// 获取类似媒体
@@ -3680,7 +3697,7 @@ class APIService: ObservableObject {
         // 年份由调用方决定：第一季传整剧首播年，后续季传那一季的首播年（取不到就不传）。
         var query = trimmed
         if let year = year?.trimmingCharacters(in: .whitespacesAndNewlines),
-          year.count == 4, !query.contains(year)
+          year.count == 4, year.allSatisfy(\.isNumber), !query.contains(year)
         {
           query += " \(year)"
         }

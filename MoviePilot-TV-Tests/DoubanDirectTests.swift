@@ -43,6 +43,42 @@ final class DoubanDirectTests: XCTestCase {
     XCTAssertEqual(DoubanDirectStubURLProtocol.calls.count, 1)
   }
 
+  /// 末尾数字必须是一个完整路径段：`error404` 不能被当成编号 `404`，`0` 也不是合法条目。
+  /// 两者都要抛错，不能写进 7 天正缓存。
+  func testIDNeedsPathSegmentBoundaryAndPositiveValue() async throws {
+    DoubanDirectStubURLProtocol.enqueue(
+      status: 200, body: #"{"id":"https://api.douban.com/movie/error404"}"#)
+    DoubanDirectStubURLProtocol.enqueue(
+      status: 200, body: #"{"id":"https://api.douban.com/movie/0"}"#)
+    DoubanDirectStubURLProtocol.enqueue(
+      status: 200, body: #"{"id":"https://api.douban.com/movie/1292052/"}"#)
+    let lookup = makeLookup()
+
+    do {
+      _ = try await lookup.doubanID(forIMDbID: "tt0111161")
+      XCTFail("末尾数字前必须有 `/`")
+    } catch let error as DoubanDirectError {
+      XCTAssertEqual(error, .unreadable)
+    }
+    do {
+      _ = try await lookup.doubanID(forIMDbID: "tt0111162")
+      XCTFail("0 不是合法豆瓣条目")
+    } catch let error as DoubanDirectError {
+      XCTAssertEqual(error, .unreadable)
+    }
+    let doubledSlash = try await lookup.doubanID(forIMDbID: "tt0111163")
+    XCTAssertEqual(doubledSlash, "1292052")
+  }
+
+  /// 接口回包只有裸数字 ID 时也要接受。
+  func testBareNumericIDIsAccepted() async throws {
+    DoubanDirectStubURLProtocol.enqueue(status: 200, body: #"{"id":"1292052"}"#)
+
+    let doubanID = try await makeLookup().doubanID(forIMDbID: "tt0111161")
+
+    XCTAssertEqual(doubanID, "1292052")
+  }
+
   func testNotFoundIsMiss() async throws {
     DoubanDirectStubURLProtocol.enqueue(status: 404, body: #"{"msg":"not found"}"#)
 
