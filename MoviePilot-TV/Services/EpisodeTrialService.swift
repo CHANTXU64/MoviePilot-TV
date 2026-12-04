@@ -25,14 +25,16 @@ final class EpisodeTrialService: ObservableObject {
   static let untrackable = EpisodeTrialProgress.concluded(.lostTrack("没有查到这一集的下载，可以重新试看"))
   static let batchLost = EpisodeTrialProgress.concluded(.lostTrack("MoviePilot 找不到这次试看搜索的记录，可以重新试看"))
   static let downloadGone = EpisodeTrialProgress.concluded(.lostTrack("一直没有等到这一集开始整理，可以重新试看"))
+  static let downloadDeleted = EpisodeTrialProgress.concluded(.lostTrack("下载任务已经删除，可以重新试看"))
   static let libraryWaitExpired = EpisodeTrialProgress.concluded(
     .lostTrack("整理完成，但媒体库一直没有这一集，可以刷新媒体库后重新试看"))
   /// 整理成功后等媒体服务器入库；连续这么久确认媒体服务器上没有这一集（读取失败、核对中不算）就结束试看，
   /// 避免整理记录和文件在 MoviePilot 里被删掉后永远停在等待入库。
   nonisolated static let libraryWaitLimit: TimeInterval = 30 * 60
   /// MoviePilot 每 5 分钟整理一次下载器里下完的任务；下载列表、整理队列和整理记录连续这么久都明确查不到，
-  /// 就当下载任务已经不在了（比如在下载器里删掉了）。留半小时，整理积压或下载器晚标记下完时不至于过早放弃。
-  nonisolated static let missingDownloadLimit: TimeInterval = 30 * 60
+  /// 就当下载任务已经不在了（比如在下载器里删掉了）。留三轮整理的时间，整理稍有积压时不至于过早放弃。
+  /// 在 TV 的「下载任务」页删掉的不用等，见 `downloadTaskDeleted`。
+  nonisolated static let missingDownloadLimit: TimeInterval = 15 * 60
   /// 叫媒体服务器按位置刷新以后，这么久还没入库就叫每台刷新整个库（可能刷错了地方，比如新的一集整理到了另一个目录）。
   /// 刷新一部剧、读完新文件一般用不了这么久。
   nonisolated static let libraryScanFallbackDelay: TimeInterval = 2 * 60
@@ -301,6 +303,28 @@ final class EpisodeTrialService: ObservableObject {
         do { try await sleep(delay) } catch { return }
       } else if await wakeUps.next() == nil {
         return
+      }
+    }
+  }
+
+  /// 用户在「下载任务」页删掉了一个任务：正在跟这个下载的试看直接结束，可以马上重新试看。
+  /// 只有 TV 上的删除能这样认：下载列表只列在下的任务，刚下完、还没进整理队列的任务从服务器上看也是不见了。
+  /// 认不出试看的任务在哪台下载器上时不动，按 `missingDownloadLimit` 等；已确认整理成功、在等入库的也不动。
+  func downloadTaskDeleted(hash: String, downloader: String) async {
+    let matched = observations.values.filter { observation in
+      guard let receipt = observation.receipt else { return false }
+      return receipt.hash.caseInsensitiveCompare(hash) == .orderedSame && receipt.downloader == downloader
+    }
+    for observation in matched {
+      let key = observation.target.episodeKey
+      // 排在同一季的推进后面：在途的刷新写回进度、下载跟踪之后再结束，不会被它盖回去。
+      _ = await enqueue(seasonKey: observation.target.seasonKey, key: "deleted-\(key)", kind: .start) { service in
+        guard let current = service.observations[key], current.receipt?.hash == observation.receipt?.hash,
+          current.reconciled?.stage != .library
+        else { return service.progress[key] ?? .notStarted }
+        let ended = service.conclude(key, Self.downloadDeleted)
+        service.progress[key] = ended
+        return ended
       }
     }
   }
@@ -792,7 +816,11 @@ final class EpisodeTrialService: ObservableObject {
 
   private func isRelated(_ row: Subscribe, to request: EpisodeTrialRequest) -> Bool {
     guard row.type == "电视剧", row.season == nil || row.season == request.season else { return false }
-    if let identity = row.identity, request.knownIdentities.contains(identity) { return true }
+    if let identity = row.identity {
+      if request.knownIdentities.contains(identity) { return true }
+      // 同一个来源的编号对不上：明确是另一部剧（比如同名翻拍），不再按片名猜。跨来源认不出时才看片名和年份。
+      if request.knownIdentities.contains(where: { $0.source == identity.source }) { return false }
+    }
     let names = [request.media.title, request.media.original_title].compactMap { trimmedNonEmpty([$0]) }
     let sameTitle = names.contains { $0.caseInsensitiveCompare(row.name) == .orderedSame }
     return sameTitle && (row.year == nil || request.media.year == nil || row.year == request.media.year)
@@ -1514,6 +1542,8 @@ final class EpisodeTrialService: ObservableObject {
         } else if transfer.isComplete {
           // 队列确认这一集已退出，整理历史也读完了：不能再停在整理中。能查到同包任务就立刻回到下载快照；
           // 整理历史没读成时截至目前的证据不足，保留上次确认的「整理中」，下一轮再查。
+          // 整理失败也一样回到下载：资源包下完时 MoviePilot 会在失败重试次数内重新整理这一集，
+          // 所以包还在下就继续等；下完离开下载列表后由完整对账按整理记录判定成功或失败。
           await leaveOrganizing(
             key: key, receipt: receipt, target: target,
             transferHistoryComplete: transfer.isComplete, queueReadSucceeded: true,

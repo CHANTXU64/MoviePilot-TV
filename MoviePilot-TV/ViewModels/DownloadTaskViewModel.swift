@@ -315,8 +315,11 @@ class DownloadTaskViewModel: ObservableObject {
         clientName: clientName, hash: hash)
       guard canOperateDownloads, loadedClient == clientName else { return }
 
-      if success, let index = downloads.firstIndex(where: { $0.hash == hash }) {
-        downloads.remove(at: index)
+      if success {
+        downloads.removeAll { $0.hash == hash }
+        // 正在试看的下载被删了：试看马上结束，不用等它查不到下载的期限。
+        let trials = apiService.sessionScope.episodeTrial
+        Task { await trials.downloadTaskDeleted(hash: hash, downloader: clientName) }
       } else {
         errorMessage = message ?? "删除下载失败，请稍后重试。"
         Logger.error("Failed to delete download: \(message ?? "Unknown error")")

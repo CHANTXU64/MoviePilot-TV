@@ -2814,7 +2814,8 @@ class APIService: ObservableObject {
     struct Page: Decodable {
       let list: [EpisodeTrialHistoryRecord]
     }
-    return try await transferHistoryPage(Page.self, page: 1, count: 30, title: title).list
+    // 一次整理一整季长篇时，同一部剧的记录会把要找的那一集挤到后面：按标题查时多取一些。
+    return try await transferHistoryPage(Page.self, page: 1, count: 100, title: title).list
   }
 
   func fetchEpisodeTrialTransferQueue() async throws -> [EpisodeTrialTransferJob] {

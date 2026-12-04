@@ -23,6 +23,19 @@ nonisolated enum EpisodeTrialAvailability {
   static var requirementMessage: String {
     "试看需要 MoviePilot \(minimumBackendVersion) 或更高版本和管理员账号"
   }
+
+  /// 当前账号、服务器为什么用不了试看，写给用户看；能用时为 nil。
+  static func unavailableReason(canRequestSuperUserEndpoints: Bool, backendVersion: String?) -> String? {
+    switch (canRequestSuperUserEndpoints, supports(backendVersion: backendVersion)) {
+    case (true, true): nil
+    case (false, true): "试看需要管理员账号"
+    case (true, false): "试看需要 MoviePilot \(minimumBackendVersion) 或更高版本"
+    case (false, false): requirementMessage
+    }
+  }
+
+  /// 缺少媒体或单集的 TMDB 编号、集号时，确定不了试看的是哪一集。
+  static let missingIdentityMessage = "缺少这一集的 TMDB 编号，不能试看"
 }
 
 /// 与服务器和账号绑定的试看订阅配置，具体的季集来自每次请求。没指定的项保留 MoviePilot 默认订阅配置的值。
@@ -97,10 +110,10 @@ nonisolated struct EpisodeTrialRule: Codable, Equatable, Sendable {
 
   /// 只写规则里指定了的项，没指定的保留草稿原值：试看订阅上是 MoviePilot 新建时按默认订阅配置填好的值，
   /// 规则编辑表单上是空。包含规则例外：试看订阅创建时写成了拒绝所有资源，没指定就换成 `includeFallback`。
-  /// IMDb 搜索只有开和不指定两种，不指定时沿用原值。
+  /// IMDb 搜索是开关，界面上关着就写关，不沿用默认订阅配置里打开的值。
   func apply(to draft: inout Subscribe, includeFallback: String? = nil) {
     if let sites = sites, !sites.isEmpty { draft.sites = sites }
-    if searchByIMDb { draft.search_imdbid = 1 }
+    draft.search_imdbid = searchByIMDb ? 1 : 0
     draft.include = specified(include) ?? includeFallback
     if let exclude = specified(exclude) { draft.exclude = exclude }
     if var groups = filterGroups {

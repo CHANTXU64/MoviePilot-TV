@@ -552,9 +552,14 @@ private struct EpisodeBrowser: View {
     .task(id: availabilityRequest) {
       await loadAvailability(availabilityRequest)
     }
-    .task(id: allowsRequests ? polledTrialRequest?.key : nil) {
-      guard allowsRequests, let request = polledTrialRequest else { return }
-      await trial.poll(request)
+    .task(id: allowsRequests ? polledTrialRequests.map(\.key) : []) {
+      guard allowsRequests else { return }
+      let service = trial
+      await withTaskGroup(of: Void.self) { group in
+        for request in polledTrialRequests {
+          group.addTask { await service.poll(request) }
+        }
+      }
     }
     // initial: 首帧也要上报：导航季号在季目录里不存在时，剧集行会回退到实际存在的季，
     // 只在「变化」时上报会让豆瓣解析继续用那个失效的导航季。
@@ -568,15 +573,19 @@ private struct EpisodeBrowser: View {
       panel(for: episode)
     }
     .alert(EpisodeTrialFilterProvisioning.Notice.deletedTitle, isPresented: $showsTrialGroupDeletedAlert) {
-      Button("好") {}
+      // 用户自己关掉才算提示过（Menu 键走取消按钮）；页面离开、被外部跳转关掉的，下次试看再说明。
+      Button("好", role: .cancel) { trial.markFilterGroupDeletedNoticed() }
     } message: {
       Text(
         EpisodeTrialFilterProvisioning.Notice.deletedAlert(
           hasOtherGroups: trial.rule.filterGroups?.contains { $0 != EpisodeTrialFilterProvisioning.groupName } == true))
     }
-    .onChange(of: showsTrialGroupDeletedAlert) { _, shown in
-      // 弹窗关掉才算提示过；没弹出来（页面离开、面板挡着）下次试看再说明。
-      if !shown { trial.markFilterGroupDeletedNoticed() }
+    // 试看的集入库时整季重读一次：同一个资源包可能把邻集也一起入了库，服务器上的时长也要补上。
+    // 试看刚确认入库时已经强制重读过集索引，这里读缓存即可；重读后试看的进度交给 `libraryRechecked` 处理。
+    .onChange(of: readyTrials) { old, new in
+      // 换季时这一季的读取本来就会开始，不另外重读。
+      guard new.season == old.season, !new.keys.isSubset(of: old.keys) else { return }
+      group.availabilityUpdates += 1
     }
     .onReceive(apiService.sessionScope.playbackCoordinator.evidenceUpdates) { updated in
       guard updated == tmdbID else { return }
@@ -591,6 +600,7 @@ private struct EpisodeBrowser: View {
       afterPanelDismiss = nil
       pendingPanel = nil
       panelEpisode = nil
+      showsTrialGroupDeletedAlert = false
     }
     // 焦点停在状态卡上时集列表到了：交给第一集，状态卡被移除时焦点不会跳出本行。
     .onChange(of: firstEpisodeID) { _, firstID in
@@ -903,15 +913,26 @@ private struct EpisodeBrowser: View {
     source.context(media: media, episodeGroup: groupID, seasons: seasons.compactMap(\.season_number))
   }
 
-  /// 这一季里正在试看的那一集。本行显示着时由本行按页面的间隔刷新它的进度（见 `EpisodeTrialService.poll`），
-  /// 卡片正中的进度跟得上；单集面板开着这一集时由面板刷新，不重复请求。
-  private var polledTrialRequest: EpisodeTrialRequest? {
-    guard let seasonNumber, case .loaded(let episodes) = group.episodeStates[seasonNumber],
-      let episode = episodes.first(where: {
-        $0.id != panelEpisode?.id && entry(for: $0)?.trial.isInProgress == true
-      })
-    else { return nil }
-    return trialRequest(for: episode)
+  /// 这一季里正在试看的集：试看订阅下载提交后就删掉了，同一季可以有几集同时在下载、整理。
+  /// 本行显示着时由本行按页面的间隔刷新它们的进度（见 `EpisodeTrialService.poll`），卡片正中的进度跟得上，
+  /// 入库时也不会在用户看着这一季时弹离页提示；单集面板开着的那一集由面板刷新，不重复请求。
+  private var polledTrialRequests: [EpisodeTrialRequest] {
+    guard let seasonNumber, case .loaded(let episodes) = group.episodeStates[seasonNumber] else { return [] }
+    return episodes.filter { $0.id != panelEpisode?.id && entry(for: $0)?.trial.isInProgress == true }
+      .compactMap(trialRequest(for:))
+  }
+
+  /// 当前这一季里试看已经入库的集。
+  private var readyTrials: ReadyTrials {
+    guard let seasonNumber, case .loaded(let episodes) = group.episodeStates[seasonNumber] else {
+      return ReadyTrials(season: seasonNumber, keys: [])
+    }
+    return ReadyTrials(season: seasonNumber, keys: trial.readyEpisodes(among: episodes.compactMap(trialKey(for:))))
+  }
+
+  private struct ReadyTrials: Equatable {
+    let season: Int?
+    let keys: Set<String>
   }
 
   private func trialRequest(for episode: MoviePilotEpisode) -> EpisodeTrialRequest? {
@@ -929,17 +950,17 @@ private struct EpisodeBrowser: View {
     let state = currentAvailability(season: episode.seasonNumber)
     if state?.isOffered == false { return nil }
     var snapshot = EpisodeTrialSnapshot()
-    var block: EpisodeTrialBlock? = .unsupported
+    // 账号和版本的限制先说：换哪一集都一样，用户要知道缺的是什么。
+    let accountReason = EpisodeTrialAvailability.unavailableReason(
+      canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
+      backendVersion: apiService.settings?.BACKEND_VERSION)
+    var block: EpisodeTrialBlock? = .unsupported(accountReason ?? EpisodeTrialAvailability.missingIdentityMessage)
     if let key = trialKey(for: episode) {
       let seasonKey = EpisodeTrialRequest.seasonKey(
         tmdbID: tmdbID, season: episode.seasonNumber, episodeGroup: groupID)
       snapshot = trial.snapshot(key: key, seasonKey: seasonKey)
       snapshot.isStarting = startingTrials.contains(key)
-      if media.identity != nil,
-        EpisodeTrialAvailability.isAvailable(
-          canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-          backendVersion: apiService.settings?.BACKEND_VERSION)
-      {
+      if accountReason == nil, media.identity != nil {
         block = EpisodeEntry.notAiredDate(episode.airDate).map(EpisodeTrialBlock.notAired)
       }
     }
@@ -989,6 +1010,7 @@ private struct EpisodeBrowser: View {
       startTrial(episode)
     case .cancelTrial(let id): cancelTrial(id)
     case .recheck: retryAvailability(season: episode.seasonNumber)
+    case .trialUnavailable: break
     }
   }
 

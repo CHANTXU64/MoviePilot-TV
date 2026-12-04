@@ -505,6 +505,27 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testSameTitleWithADifferentIDFromTheSameSourceIsNotRelated() async throws {
+    // 同名翻拍：编号来源相同、编号不同，明确是另一部剧，不挡试看。
+    backend.addFormal(state: "R", mediaID: "999")
+    try await withService { _, service, _, request in
+      let start = await service.start(request)
+      XCTAssertEqual(start, .searching)
+      XCTAssertFalse(backend.mutations.contains { $0.hasSuffix("subscribe/70") }, "别人的订阅不碰")
+    }
+  }
+
+  func testIMDbSearchSwitchedOffOverridesTheDefaultSubscriptionConfig() async throws {
+    // MoviePilot 新建订阅时按默认订阅配置打开了 IMDb 搜索；试看规则里关着，就要写成关。
+    backend.overrideOnCreate("search_imdbid", 1)
+    try await withService(rule: EpisodeTrialRule(sites: [7], searchByIMDb: false, filterGroups: nil)) {
+      _, service, _, request in
+      let start = await service.start(request)
+      XCTAssertEqual(start, .searching)
+      XCTAssertEqual(try XCTUnwrap(backend.searched.first)["search_imdbid"] as? Int, 0)
+    }
+  }
+
   func testOtherDevicesTrialIsTreatedAsAnOrdinarySubscription() async throws {
     let other = backend.addFormal(state: "S", marker: EpisodeTrialTemporarySubscription.makeMarker(at: Date()))
     try await withService { _, service, _, request in
@@ -2006,6 +2027,31 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testDeletingTheDownloadInTVEndsTheTrialRightAway() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
+
+      // 同一个 hash 在别的下载器上删掉的不算：认的是这次试看提交到的那台。
+      backend.finishDownload("target-hash")
+      await service.downloadTaskDeleted(hash: "target-hash", downloader: "other-client")
+      XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
+
+      await service.downloadTaskDeleted(hash: "TARGET-HASH", downloader: "fixture-client")
+      let snapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+      XCTAssertFalse(snapshot.isTracked, "不用等查不到下载的期限")
+      XCTAssertEqual(snapshot.progress, EpisodeTrialService.downloadDeleted)
+      let refreshed = await service.refresh(request)
+      XCTAssertEqual(refreshed, EpisodeTrialService.downloadDeleted, "结局留着，直到用户重新试看")
+
+      let again = await service.start(request)
+      XCTAssertEqual(again, .searching)
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe" }.count, 2)
+    }
+  }
+
   func testPermanentFailureCleansUpInsteadOfRetrying() async throws {
     let scenarios: [(String, () -> Void, String)] = [
       ("普通订阅", { FakeMoviePilot.shared.overrideOnCreate("best_version", 1) }, "试看订阅没有按普通订阅创建，已停止试看"),
@@ -3123,14 +3169,14 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
 
   /// 同季已有的订阅（ID 70）。带标记时就是别的设备留下的试看订阅。
   @discardableResult
-  func addFormal(state: String, marker: String? = nil) -> Subscribe {
-    lock.withLock { rows[70] = Self.formalRow(state: state, marker: marker) }
+  func addFormal(state: String, marker: String? = nil, mediaID: String = "91") -> Subscribe {
+    lock.withLock { rows[70] = Self.formalRow(state: state, marker: marker, mediaID: mediaID) }
     return subscribe(70)!
   }
 
-  private static func formalRow(state: String, marker: String?) -> [String: Any] {
+  private static func formalRow(state: String, marker: String?, mediaID: String) -> [String: Any] {
     var row: [String: Any] = [
-      "id": 70, "name": "试看测试", "type": "电视剧", "season": 2, "media_source": "tmdb", "media_id": "91",
+      "id": 70, "name": "试看测试", "type": "电视剧", "season": 2, "media_source": "tmdb", "media_id": mediaID,
       "username": "other", "state": state,
     ]
     if let marker {
@@ -3460,7 +3506,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   private func create(_ body: [String: Any]) throws -> Any {
     createdBodies.append(body)
     if let state = existingOnCreate {
-      rows[70] = Self.formalRow(state: state, marker: nil)
+      rows[70] = Self.formalRow(state: state, marker: nil, mediaID: "91")
       return ["success": true, "message": "订阅已存在", "data": ["id": 70]] as [String: Any]
     }
     if createLoss == false { throw URLError(.timedOut) }

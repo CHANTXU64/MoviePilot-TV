@@ -9,6 +9,10 @@ struct SeasonSubscriptionSummary: Equatable, Hashable {
   /// 别的设备留下的试看订阅按普通订阅处理。
   let trialState: EpisodeTrialState?
 
+  /// 这条是正式订阅，同一季另一个剧集组还有本机的试看订阅（页面上只显示正式订阅）。
+  /// 取消时只能按订阅 ID 删这一条：按季删除不分剧集组，会把试看订阅一起删掉，也不会先停搜索。
+  var sharesSeasonWithTrial = false
+
   var isEpisodeTrial: Bool { trialState != nil }
 
   init(id: Int, season: Int, episodeGroup: String?, trialState: EpisodeTrialState? = nil) {
@@ -28,14 +32,19 @@ struct SeasonSubscriptionSummary: Equatable, Hashable {
     trialState: (Subscribe) -> EpisodeTrialState? = { _ in nil }
   ) -> [Int: SeasonSubscriptionSummary] {
     var summaries: [Int: SeasonSubscriptionSummary] = [:]
+    var trialSeasons: Set<Int> = []
 
     for subscription in subscriptions where matches(subscription, media: media) {
       guard let summary = SeasonSubscriptionSummary(subscribe: subscription, trialState: trialState(subscription))
       else { continue }
+      if summary.isEpisodeTrial { trialSeasons.insert(summary.season) }
       // 不同剧集组可以各有一条：正式订阅优先显示，试看订阅只在这一季没有正式订阅时出现。
       if summaries[summary.season].map({ $0.isEpisodeTrial && !summary.isEpisodeTrial }) ?? true {
         summaries[summary.season] = summary
       }
+    }
+    for season in trialSeasons where summaries[season]?.isEpisodeTrial == false {
+      summaries[season]?.sharesSeasonWithTrial = true
     }
 
     return summaries
@@ -626,10 +635,13 @@ class SubscribeSeasonViewModel: ObservableObject {
         return
       }
 
-      let result = try await apiService.deleteSubscriptionResult(
-        media: mediaInfo,
-        season: seasonNumber
-      )
+      // 平时和 Web 一样按季删除；同季还有本机试看订阅时只删这条正式订阅，试看留给试看服务收尾。
+      let result: (success: Bool, message: String?)
+      if summary.sharesSeasonWithTrial {
+        result = (try await apiService.deleteSubscription(id: summary.id), nil)
+      } else {
+        result = try await apiService.deleteSubscriptionResult(media: mediaInfo, season: seasonNumber)
+      }
       guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
       if result.success {
         // 删除已经落到远端；后续列表刷新失败也不能吞掉订阅变更通知。

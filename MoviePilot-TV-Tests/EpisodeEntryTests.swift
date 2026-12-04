@@ -52,7 +52,9 @@ final class EpisodeEntryTests: XCTestCase {
       let unsure = entry(availability)
       XCTAssertFalse(unsure.canStartTrial, "\(availability)")
       XCTAssertEqual(unsure.menuActions, [.details], "\(availability)")
-      XCTAssertEqual(unsure.panel.buttons, [.recheck], "\(availability)")
+      XCTAssertEqual(unsure.panel.buttons, [.recheck, .trialUnavailable(isRetry: false)], "\(availability)")
+      XCTAssertEqual(unsure.panel.trialNote, "确认服务器上没有这一集后才能试看", "\(availability)")
+      XCTAssertEqual(unsure.panel.defaultButtonIndex, 0, "\(availability)")
       XCTAssertEqual(unsure.panel.message, availability.statusText?.joined, "\(availability)")
       XCTAssertEqual(unsure.panel.tone, .caution, "\(availability)")
     }
@@ -82,11 +84,13 @@ final class EpisodeEntryTests: XCTestCase {
     let note = "这一集可能已经入库。有文件认不出是哪一集，刷新元数据后再检查"
     let unaired = entry(.unmatched(server: "客厅"), block: .notAired("2099-01-01"))
     XCTAssertEqual(unaired.panel.message, note + "。这一集 2099-01-01 播出，播出后才能试看")
-    XCTAssertEqual(unaired.panel.buttons, [.recheck])
+    XCTAssertEqual(unaired.panel.buttons, [.trialUnavailable(isRetry: false), .recheck])
+    XCTAssertNil(unaired.panel.trialNote, "说明里已经写了原因")
+    XCTAssertEqual(unaired.panel.defaultButtonIndex, 1, "焦点给能按的「重新检查」")
 
     let blocked = entry(.unmatched(server: "客厅"), trial: trial(otherEpisode: 3))
     XCTAssertEqual(blocked.panel.message, note + "。这一季的第 3 集正在试看，结束后才能试看这一集")
-    XCTAssertEqual(blocked.panel.buttons, [.recheck])
+    XCTAssertEqual(blocked.panel.buttons, [.trialUnavailable(isRetry: false), .recheck])
 
     let failed = entry(.unmatched(server: "客厅"), trial: trial(.unavailable("MoviePilot 拒绝创建试看订阅")))
     XCTAssertEqual(failed.panel.message, note + "。MoviePilot 拒绝创建试看订阅")
@@ -99,26 +103,46 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(ended.panel.buttons, [.startTrial(isRetry: true), .recheck])
     XCTAssertEqual(ended.menuActions, [.details])
 
-    let unsupported = entry(.unmatched(server: "客厅"), block: .unsupported)
+    let unsupported = entry(.unmatched(server: "客厅"), block: .unsupported("试看需要管理员账号"))
     XCTAssertFalse(unsupported.canStartTrial)
     XCTAssertEqual(unsupported.panel.message, EpisodeAvailability.unmatchedMessage(server: "客厅"))
-    XCTAssertEqual(unsupported.panel.buttons, [.recheck])
+    XCTAssertEqual(unsupported.panel.buttons, [.recheck, .trialUnavailable(isRetry: false)])
+    XCTAssertEqual(unsupported.panel.trialNote, "试看需要管理员账号")
   }
 
-  func testUnsupportedOrUnairedEpisodesDoNotOfferTrial() {
-    let unsupported = entry(.notOnServer, block: .unsupported)
+  func testUnsupportedOrUnairedEpisodesShowADisabledTrialWithTheReason() {
+    // 用不了也把「试看」灰着放在面板里，让用户知道有这个功能、缺的是什么；长按菜单只列能做的。
+    let unsupported = entry(.notOnServer, block: .unsupported("试看需要 MoviePilot v3.2.10 或更高版本"))
     XCTAssertEqual(unsupported.menuActions, [.details])
-    XCTAssertEqual(unsupported.panel.buttons, [])
+    XCTAssertEqual(unsupported.panel.buttons, [.trialUnavailable(isRetry: false)])
+    XCTAssertEqual(unsupported.panel.trialNote, "试看需要 MoviePilot v3.2.10 或更高版本")
+    XCTAssertNil(unsupported.panel.defaultButtonIndex, "没有能按的按钮，焦点给简介")
     XCTAssertEqual(unsupported.panel.message, EpisodeAvailability.notOnServerMessage)
 
     let unaired = entry(.notOnServer, block: .notAired("2099-01-01"))
     XCTAssertEqual(unaired.menuActions, [.details])
-    XCTAssertEqual(unaired.panel.buttons, [])
+    XCTAssertEqual(unaired.panel.buttons, [.trialUnavailable(isRetry: false)])
+    XCTAssertNil(unaired.panel.trialNote, "说明里已经写了播出日期")
     XCTAssertEqual(unaired.panel.message, "服务器上没有这一集。这一集 2099-01-01 播出，播出后才能试看")
   }
 
+  func testUnsupportedReasonTellsTheUserWhatIsMissing() {
+    let reason = EpisodeTrialAvailability.unavailableReason
+    XCTAssertNil(reason(true, "v3.2.10"))
+    XCTAssertEqual(reason(false, "v3.2.10"), "试看需要管理员账号")
+    XCTAssertEqual(reason(true, "v3.2.9"), "试看需要 MoviePilot v3.2.10 或更高版本")
+    XCTAssertEqual(reason(true, nil), "试看需要 MoviePilot v3.2.10 或更高版本", "读不出版本按不支持")
+    XCTAssertEqual(reason(false, nil), EpisodeTrialAvailability.requirementMessage)
+  }
+
+  func testEndedTrialThatCannotBeRetriedKeepsADisabledRetryButton() {
+    let ended = entry(.notOnServer, trial: trial(.concluded(.noEligibleResource), otherEpisode: 4))
+    XCTAssertEqual(ended.panel.buttons, [.trialUnavailable(isRetry: true)])
+    XCTAssertEqual(ended.panel.trialNote, "这一季的第 4 集正在试看，结束后才能试看这一集")
+  }
+
   func testWithoutInAppPlaybackThePanelOnlyShowsTheOverview() {
-    let none = entry(nil, block: .unsupported)
+    let none = entry(nil, block: .unsupported(EpisodeTrialAvailability.requirementMessage))
     XCTAssertEqual(none.primaryAction, .openPanel)
     XCTAssertNil(none.panel.message)
     XCTAssertEqual(none.panel.buttons, [])
@@ -351,7 +375,7 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(uncertain.panel.tone, .caution)
     XCTAssertTrue(uncertain.panel.proceedsDespiteWarning, "按钮写「仍要播放」")
     XCTAssertEqual(
-      entry(.uncertain(server: "客厅", match: numberMatch), block: .unsupported).panel.message,
+      entry(.uncertain(server: "客厅", match: numberMatch), block: .unsupported("试看需要管理员账号")).panel.message,
       numberMatch.message(server: "客厅"), "能不能试看都是同一段说明")
     let noMetadata = UncertainEpisodeMatch(
       season: 1, episode: 5, episodeGroup: nil, airDate: .unknown, serverHasNoMetadata: true)
@@ -412,7 +436,7 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertFalse(blocked.canStartTrial)
     XCTAssertEqual(blocked.menuActions, [.details])
     XCTAssertEqual(blocked.panel.detail, "这一季的第 3 集正在试看，结束后才能试看这一集")
-    XCTAssertEqual(blocked.panel.buttons, [])
+    XCTAssertEqual(blocked.panel.buttons, [.trialUnavailable(isRetry: false)])
 
     let subscribed = entry(.notOnServer, trial: trial(.waitingForSubscription))
     XCTAssertFalse(subscribed.canStartTrial)
