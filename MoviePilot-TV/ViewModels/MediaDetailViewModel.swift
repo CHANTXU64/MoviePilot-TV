@@ -74,7 +74,7 @@ class MediaDetailViewModel: ObservableObject {
   @Published var uniqueDirectors: [Person] = []
 
   /// 「跳转媒体库」按钮：已入库、且所在服务器能在 tvOS 打开 App（Emby、Plex）时 ready，带要打开的 App 深链
-  /// 和这条深链属于哪台服务器上的哪个条目。首页带入库快照时先 pending，深链到了再 ready，避免就绪后按钮才凭空出现；
+  /// 和这条深链是按哪个条目取得的。首页带入库快照时先 pending，深链到了再 ready，避免就绪后按钮才凭空出现；
   /// 确认服务器不支持时 hidden，取链接失败时保持可见的 unavailable。
   @Published private(set) var libraryJumpState: LibraryJumpButtonState = .hidden
   nonisolated enum LibraryJumpButtonState: Equatable {
@@ -88,7 +88,9 @@ class MediaDetailViewModel: ObservableObject {
       return nil
     }
 
-    /// 可点的深链属于哪个条目。
+    /// 可点的深链是按哪个条目取得的（入库查询给的条目，或首页卡片的条目）。只用来判断请求失败时旧链接还能不能代表
+    /// 这次查到的条目，不保证链接一定指向它：`/mediaserver/play` 按条目编号逐台查、取第一台查到的，
+    /// 多台服务器编号撞上时可能给出别台的链接，回包也不带配置名可供核对，这是上游接口的限制（Web 同样如此）。
     var item: MediaServerItemRef? {
       if case .ready(_, let item) = self { return item }
       return nil
@@ -1809,7 +1811,7 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   private enum LibraryAppURLResult {
-    /// 能打开的深链，和它属于哪个条目。
+    /// 能打开的深链，和它是按哪个条目取得的（见 `LibraryJumpButtonState.item`）。
     case ready(URL, item: MediaServerItemRef)
     /// 条目所在服务器确认打不开 App（或类型认不出）。
     case unsupported
