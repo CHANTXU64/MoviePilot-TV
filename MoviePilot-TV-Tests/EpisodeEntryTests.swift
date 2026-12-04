@@ -52,12 +52,17 @@ final class EpisodeEntryTests: XCTestCase {
       let unsure = entry(availability)
       XCTAssertFalse(unsure.canStartTrial, "\(availability)")
       XCTAssertEqual(unsure.menuActions, [.details], "\(availability)")
-      XCTAssertEqual(unsure.panel.buttons, [.recheck, .trialUnavailable(isRetry: false)], "\(availability)")
       XCTAssertEqual(unsure.panel.trialNote, "确认服务器上没有这一集后才能试看", "\(availability)")
-      XCTAssertEqual(unsure.panel.defaultButtonIndex, 0, "\(availability)")
       XCTAssertEqual(unsure.panel.message, availability.statusText?.joined, "\(availability)")
       XCTAssertEqual(unsure.panel.tone, .caution, "\(availability)")
     }
+    let failed = entry(.failed("连不上“客厅”")).panel
+    XCTAssertEqual(failed.buttons, [.recheck, .trialUnavailable(isRetry: false)], "读取失败，重查可能查成")
+    XCTAssertEqual(failed.defaultButtonIndex, 0)
+    // 缺编号是 MoviePilot 的集列表没给，重新检查只会再读一遍服务器，按了不会有变化。
+    let unidentified = entry(.unidentifiable(.missingEpisodeID)).panel
+    XCTAssertEqual(unidentified.buttons, [.trialUnavailable(isRetry: false)])
+    XCTAssertNil(unidentified.defaultButtonIndex, "没有能按的按钮，焦点给简介")
     XCTAssertNil(entry(.failed("连不上")).cardStatus, "读取失败在行头提示一次，不盖在每张卡上")
     XCTAssertEqual(entry(.unidentifiable(.missingEpisodeID)).cardStatus, .attention)
   }
@@ -441,12 +446,35 @@ final class EpisodeEntryTests: XCTestCase {
     let subscribed = entry(.notOnServer, trial: trial(.waitingForSubscription))
     XCTAssertFalse(subscribed.canStartTrial)
     XCTAssertEqual(subscribed.panel.headline, "这一季已经有订阅")
-    XCTAssertEqual(subscribed.panel.detail, "等订阅下载这一集")
+    XCTAssertEqual(subscribed.panel.detail, "不能再单独试看这一集", "正式订阅不一定包含这一集，不承诺会下载")
+    let paused = entry(.notOnServer, trial: trial(.subscriptionPaused))
+    XCTAssertEqual(paused.panel.detail, "订阅已暂停，不能单独试看这一集")
+  }
+
+  func testConcludedTrialExplainsWhyRetryIsUnavailableWhileCheckingOrAfterReadFailure() {
+    let ending = trial(.concluded(.noEligibleResource))
+    let loading = entry(nil, trial: ending, checking: true).panel
+    XCTAssertEqual(loading.headline, "试看结束")
+    XCTAssertEqual(loading.buttons, [.trialUnavailable(isRetry: true)])
+    XCTAssertEqual(loading.trialNote, "正在检查服务器上有没有这一集，查完才能试看")
+
+    let verifying = entry(.checking(server: "客厅", files: 3), trial: ending).panel
+    XCTAssertEqual(verifying.buttons, [.trialUnavailable(isRetry: true)])
+    XCTAssertEqual(verifying.trialNote, "正在核对服务器上的文件，核对完才能试看")
+
+    let failed = entry(.failed("连不上“客厅”"), trial: ending).panel
+    XCTAssertEqual(failed.headline, "试看结束")
+    XCTAssertEqual(failed.buttons, [.recheck, .trialUnavailable(isRetry: true)], "读取失败时能重新检查")
+    XCTAssertEqual(failed.defaultButtonIndex, 0)
+    XCTAssertEqual(failed.trialNote, "确认服务器上没有这一集后才能试看")
+
+    let unidentified = entry(.unidentifiable(.missingEpisodeID), trial: ending).panel
+    XCTAssertEqual(unidentified.buttons, [.trialUnavailable(isRetry: true)])
   }
 
   func testStartFeedbackOnlyCoversResultsTheCardCannotShow() {
     XCTAssertEqual(EpisodeEntry.startFeedback(.unavailable("MoviePilot 拒绝创建试看订阅")), "MoviePilot 拒绝创建试看订阅")
-    XCTAssertEqual(EpisodeEntry.startFeedback(.subscriptionPaused), "这一季已经有订阅，但订阅已暂停")
+    XCTAssertEqual(EpisodeEntry.startFeedback(.subscriptionPaused), "这一季的订阅已暂停，不能单独试看这一集")
     XCTAssertNil(EpisodeEntry.startFeedback(.searching))
     XCTAssertNil(EpisodeEntry.startFeedback(.concluded(.noEligibleResource)))
   }

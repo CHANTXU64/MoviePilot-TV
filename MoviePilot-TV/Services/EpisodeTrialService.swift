@@ -150,6 +150,9 @@ final class EpisodeTrialService: ObservableObject {
     var libraryScanLocation: TransferredFileLocation? = nil
     /// 等待入库期间，媒体服务器从什么时候起连续确认没有这一集；只在本会话有效。
     var libraryMissingSince: Date? = nil
+    /// 用户在 TV 的「下载任务」页删掉了这份下载：整理队列和整理记录都查不到这一集时直接结束，不等
+    /// `missingDownloadLimit`。只在本会话有效，重启后按查不到下载的期限处理。
+    var deletedInTV = false
 
     private enum CodingKeys: String, CodingKey {
       case target, subscriptionID, isOwnTrial, missingEnding, notBefore, receipt, missingSince
@@ -307,30 +310,39 @@ final class EpisodeTrialService: ObservableObject {
     }
   }
 
-  /// 用户在「下载任务」页删掉了一个任务：正在跟这个下载的试看直接结束，可以马上重新试看。
+  /// 用户在「下载任务」页删掉了一个任务：记下这份下载是用户删的，马上按现有流程对账一次。
+  /// 已经在整理队列里、整理成功或整理失败的，照整理结果走（季包还在下时其中一集可能已经排进了整理，
+  /// TV 这边的队列查询还没回来）；整理队列和整理记录都查不到这一集时直接结束，可以马上重新试看。
   /// 只有 TV 上的删除能这样认：下载列表只列在下的任务，刚下完、还没进整理队列的任务从服务器上看也是不见了。
-  /// 认不出试看的任务在哪台下载器上时不动，按 `missingDownloadLimit` 等；已确认整理成功、在等入库的也不动。
-  /// 只是打开面板时接上的别处下载（用户没按过「试看」）不留结局，只是不再跟。
+  /// 认不出试看的任务在哪台下载器上时不动，按 `missingDownloadLimit` 等。
   func downloadTaskDeleted(hash: String, downloader: String) async {
-    let matched = observations.values.filter { observation in
-      guard let receipt = observation.receipt else { return false }
+    #if TESTING
+      deletedDownloadsForTesting.append("\(downloader)|\(hash)")
+    #endif
+    func matches(_ receipt: DownloadReceipt?) -> Bool {
+      guard let receipt else { return false }
       return receipt.hash.caseInsensitiveCompare(hash) == .orderedSame && receipt.downloader == downloader
     }
-    for observation in matched {
+    // 回执还没写上的也排进去：同一季在途的刷新可能正在写，排在它后面再认。
+    let candidates = observations.values.filter { $0.receipt == nil || matches($0.receipt) }
+    for observation in candidates {
       let key = observation.target.episodeKey
-      // 排在同一季的推进后面：在途的刷新写回进度、下载跟踪之后再结束，不会被它盖回去。
       _ = await enqueue(seasonKey: observation.target.seasonKey, key: "deleted-\(key)", kind: .start) { service in
-        guard let current = service.observations[key], current.receipt?.hash == observation.receipt?.hash,
-          current.reconciled?.stage != .library
-        else { return service.progress[key] ?? .notStarted }
-        guard current.isOwnTrial else {
-          service.clearObservation(key)
-          service.progress[key] = nil
-          return .notStarted
+        guard let current = service.observations[key], matches(current.receipt) else {
+          return service.progress[key] ?? .notStarted
         }
-        let ended = service.conclude(key, Self.downloadDeleted)
-        service.progress[key] = ended
-        return ended
+        service.observations[key]?.deletedInTV = true
+        guard let api = service.managingAPI() else { return service.progress[key] ?? .notStarted }
+        let operation = Operation(api: api, session: api.sessionSnapshot())
+        do {
+          let result = try await service.observe(key, request: nil, operation: operation)
+          try operation.check()
+          service.progress[key] = result == .notStarted ? nil : result
+          return result
+        } catch {
+          // 这次没查成：标记留着，下一轮刷新接着按删除处理。
+          return service.progress[key] ?? .notStarted
+        }
       }
     }
   }
@@ -396,6 +408,9 @@ final class EpisodeTrialService: ObservableObject {
   }
 
   #if TESTING
+    /// 测试用：收到过的删除下载通知（`下载器|hash`），下载任务页的测试据此确认删除会通知试看。
+    private(set) var deletedDownloadsForTesting: [String] = []
+
     /// 测试用：把一条凭据记成本机的，订阅面板和季订阅页的测试据此构造“本机正在试看”的订阅。
     func recordCredentialForTesting(_ credential: EpisodeTrialCredential) throws { try store(credential) }
 
@@ -727,12 +742,18 @@ final class EpisodeTrialService: ObservableObject {
 
     var reusableMarker: String?
     var ended: EpisodeTrialProgress?
-    if let credential = credential(forSeason: request.seasonKey) {
+    if var credential = credential(forSeason: request.seasonKey) {
+      // 同一季另一集的创建没确认、用户改按这一集：凭据先改成这一集再对账。旧集的占位已经落库时，
+      // 准备阶段按集数对不上停止并删掉它，接着为这一集新建；不能按旧集推进，替用户下载他已经换掉的那一集。
+      if mayCreate, credential.subscriptionID == nil, credential.target.episodeKey != key {
+        progress[credential.target.episodeKey] = nil
+        credential.target = request.target
+        try store(credential)
+      }
       switch try await drive(credential, operation: operation) {
       case .unconfirmed:
         // 创建没确认：再按「试看」时沿用同一个标记，不论哪次请求落了库，订阅上都是同一个标记。
         // 同一季改试看别的集也沿用：换新标记会让已落库的旧占位没人认领，MoviePilot 按季去重时还会把新请求合到它上面。
-        // 认回的是旧集的占位时，准备阶段按集数对不上停止并删掉它，用户再按一次即可。
         if mayCreate {
           reusableMarker = credential.marker
         } else if credential.target.episodeKey == key {
@@ -743,6 +764,8 @@ final class EpisodeTrialService: ObservableObject {
       case .ended(let result):
         if credential.target.episodeKey == key { ended = result }
       }
+      // 用户按了「试看」：对账刚结束的旧试看不留结局，下面接着按服务器现状发起，结局会挡住新的进度。
+      if mayCreate { clearEnding(key) }
     }
 
     // 只按季号集号对上也算入库：这一步只看媒体服务器上有没有这一集的文件（试看订阅在搜索结束时已经删掉），
@@ -826,17 +849,22 @@ final class EpisodeTrialService: ObservableObject {
   private func isRelated(_ row: Subscribe, to request: EpisodeTrialRequest) -> Bool {
     guard row.type == "电视剧", row.season == nil || row.season == request.season else { return false }
     let names = [request.media.title, request.media.original_title].compactMap { trimmedNonEmpty([$0]) }
-    let sameTitle = names.contains { $0.caseInsensitiveCompare(row.name) == .orderedSame }
+    let rowName = trimmedNonEmpty([row.name])
+    let sameTitle = rowName.map { name in names.contains { $0.caseInsensitiveCompare(name) == .orderedSame } } ?? false
+    // 年份可能是空字符串，和没有年份一样处理。
+    let rowYear = trimmedNonEmpty([row.year])
+    let mediaYear = trimmedNonEmpty([request.media.year])
     if let identity = row.identity {
       if request.knownIdentities.contains(identity) { return true }
       // 同一个来源的编号对不上：多半是另一部剧（比如同名翻拍，年份不同）。但 TMDB 合并重复条目后，旧订阅会留着旧编号，
       // MoviePilot 不会把它和新的试看订阅合并；片名和年份都对得上时仍算同一部，免得重复下载。
+      // 任一边没有年份时不认：宁可漏挡一条旧编号的订阅，也不把同名的另一部剧当成同一部挡住试看。
       if request.knownIdentities.contains(where: { $0.source == identity.source }) {
-        return sameTitle && row.year != nil && row.year == request.media.year
+        return sameTitle && rowYear != nil && rowYear == mediaYear
       }
     }
     // 跨来源认不出时看片名和年份。
-    return sameTitle && (row.year == nil || request.media.year == nil || row.year == request.media.year)
+    return sameTitle && (rowYear == nil || mediaYear == nil || rowYear == mediaYear)
   }
 
   /// 这一集是不是已经在下载或整理（不论哪个入口提交的）。尽力而为：只看最近几页下载记录。
@@ -1096,7 +1124,9 @@ final class EpisodeTrialService: ObservableObject {
     }
     let episode = credential.target.episodeNumber
     // 占位订阅从目标集开始、总集数比目标集多一集；总集数改成目标集才会启用后端的手动集数锁。
-    // 对不上说明这条订阅是为别的集建的（例如创建回执丢了以后同一季改试看另一集），重试也锁不住。
+    // 对不上说明这条订阅是为别的集建的（创建回执丢了以后同一季改试看另一集），重试也锁不住。
+    // 建好后没来得及暂停（App 退出、网络断开）又赶上 MoviePilot 刷新订阅时，总集数会改成这一季的集数，
+    // 试看的恰好是最后一集时也会走到这里。几种条件要同时满足，按停止试看处理，用户可以重新试看。
     guard paused.start_episode == episode, paused.total_episode != episode else {
       throw Failure(message: "试看订阅的集数和要试看的这一集对不上，已停止试看", isPermanent: true)
     }
@@ -1448,6 +1478,26 @@ final class EpisodeTrialService: ObservableObject {
       try setMissingSince(nil, for: key)
       return .submissionUnconfirmed
     }
+    if observations[key]?.deletedInTV == true {
+      // 用户在 TV 上删掉了下载，整理队列和整理记录也查不到：不用等查不到下载的期限。
+      // 先读的整理历史、后读的队列，这一集可能刚好在两次读取之间整理完、移出队列：结束前再查一次整理记录。
+      // 这次没查全时不下结论，标记留着，下一轮接着核对。
+      let recheck = try await transferRecord(receipt: receipt, target: observation.target, operation: operation)
+      try operation.check()
+      if let record = recheck.record, record.status == true {
+        try setMissingSince(nil, for: key)
+        confirmLibrary(record.location, key: key, receipt: receipt, request: request)
+        return .waitingForLibrary
+      }
+      if recheck.record?.status == false { return conclude(key, .concluded(.organizationFailed)) }
+      guard recheck.isComplete else { return .waitingForOrganization }
+      // 只是打开面板时接上的别处下载（用户没按过「试看」）不留结局，只是不再跟。
+      guard observation.isOwnTrial else {
+        clearObservation(key)
+        return .notStarted
+      }
+      return conclude(key, Self.downloadDeleted)
+    }
     let checkedAt = now()
     let since = observation.missingSince ?? checkedAt
     guard checkedAt.timeIntervalSince(since) < Self.missingDownloadLimit else {
@@ -1792,13 +1842,13 @@ final class EpisodeTrialService: ObservableObject {
     let isSingleEpisode: Bool
   }
 
-  /// 可以按整理失败结束试看：整理记录是失败，而且这一轮下载器和整理队列都查成了（调用方已确认这一集不在队列里）。
-  /// 有一处没查成时，资源包可能还在下、这一集也可能已经重新排队（MoviePilot 会在重试次数内重新整理，
-  /// 见 `checkOrganize`），这一轮不下结论。
+  /// 可以按整理失败结束试看：整理记录是失败，这一轮下载器和整理队列都查成了（调用方已确认这一集不在队列里），
+  /// 同一个包也没有还在下的任务。有一处没查成、或资源包还在下时，这一集可能还会重新整理
+  /// （MoviePilot 会在重试次数内重新整理，见 `checkOrganize`），这一轮不下结论。
   private static func organizationFailed(
     _ record: EpisodeTrialHistoryRecord?, downloads: DownloadLookup, queueRead: Bool
   ) -> Bool {
-    record?.status == false && downloads.failure == nil && queueRead
+    record?.status == false && downloads.failure == nil && downloads.task == nil && queueRead
   }
 
   private struct DownloadLookup {

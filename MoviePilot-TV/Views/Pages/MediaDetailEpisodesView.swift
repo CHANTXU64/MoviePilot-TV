@@ -580,8 +580,10 @@ private struct EpisodeBrowser: View {
     // 试看的集入库时整季重读一次：同一个资源包可能把邻集也一起入了库，服务器上的时长也要补上。
     // 试看刚确认入库时已经强制重读过集索引，这里读缓存即可；重读后试看的进度交给 `libraryRechecked` 处理。
     .onChange(of: readyTrials) { old, new in
-      // 换季时这一季的读取本来就会开始，不另外重读。
-      guard new.season == old.season, !new.keys.isSubset(of: old.keys) else { return }
+      // 换季、换剧集组或集列表刚加载完时，这一季的读取本来就会开始，不另外重读。
+      guard new.season == old.season, new.groupID == old.groupID, let oldKeys = old.keys, let newKeys = new.keys,
+        !newKeys.isSubset(of: oldKeys)
+      else { return }
       group.availabilityUpdates += 1
     }
     .onReceive(apiService.sessionScope.playbackCoordinator.evidenceUpdates) { updated in
@@ -919,17 +921,19 @@ private struct EpisodeBrowser: View {
       .compactMap(trialRequest(for:))
   }
 
-  /// 当前这一季里试看已经入库的集。
+  /// 当前这一季里试看已经入库的集。集列表还没加载好时 `keys` 为 nil。
   private var readyTrials: ReadyTrials {
     guard let seasonNumber, case .loaded(let episodes) = group.episodeStates[seasonNumber] else {
-      return ReadyTrials(season: seasonNumber, keys: [])
+      return ReadyTrials(season: seasonNumber, groupID: groupID, keys: nil)
     }
-    return ReadyTrials(season: seasonNumber, keys: trial.readyEpisodes(among: episodes.compactMap(trialKey(for:))))
+    return ReadyTrials(
+      season: seasonNumber, groupID: groupID, keys: trial.readyEpisodes(among: episodes.compactMap(trialKey(for:))))
   }
 
   private struct ReadyTrials: Equatable {
     let season: Int?
-    let keys: Set<String>
+    let groupID: String?
+    let keys: Set<String>?
   }
 
   private func trialRequest(for episode: MoviePilotEpisode) -> EpisodeTrialRequest? {

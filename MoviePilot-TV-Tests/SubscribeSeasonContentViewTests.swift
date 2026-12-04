@@ -1860,6 +1860,44 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertTrue(viewModel.subscribedSeasons.contains(3))
   }
 
+  func testSeasonUnsubscribeStopsWhenAnotherSubscriptionJoinedTheSeasonAfterConfirmation() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
+
+    let service = APIService.testingInstance()
+    let snapshot = SubscriptionSnapshotServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SubscriptionSnapshotURLProtocol.stub.reset()
+    let groupA = Subscribe(
+      id: 61, name: "航海王", type: "电视剧", season: 3, tmdbid: 12_345, episode_group: "group-a")
+    // 确认框打开后，别处在同一季建了另一个剧集组的订阅；分季摘要仍显示先建的 A。
+    try await SubscriptionSnapshotURLProtocol.stub.enqueueSubscriptions([
+      groupA,
+      Subscribe(id: 62, name: "航海王", type: "电视剧", season: 3, tmdbid: 12_345, episode_group: "group-b"),
+    ])
+    service.baseURLForTesting = "http://subscription-snapshot-tests.local"
+    configureSubscriptionSnapshotAccess(service)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+
+    let viewModel = SubscribeSeasonViewModel(
+      mediaInfo: MediaInfo(tmdb_id: 12_345, title: "航海王", type: "电视剧"),
+      apiService: service
+    )
+    viewModel.seasonSubscriptions = SeasonSubscriptionSummary.indexBySeason(
+      from: [groupA], matching: MediaInfo(tmdb_id: 12_345, title: "航海王", type: "电视剧"))
+    viewModel.subscribedSeasons = [3]
+
+    viewModel.requestUnsubscribe(season: 3)
+    let confirmed = try XCTUnwrap(viewModel.showUnsubscribeConfirm)
+    await viewModel.unsubscribeSeason(confirmed)
+
+    XCTAssertEqual(viewModel.seasonSubscriptions[3]?.id, 61, "页面上显示的还是 A")
+    let deleteCount = await SubscriptionSnapshotURLProtocol.stub.deleteRequestCount()
+    XCTAssertEqual(deleteCount, 0, "按季删除会把新建的 B 一起删掉，不能照原样删")
+    XCTAssertEqual(viewModel.errorMessage, "这一季的订阅刚刚有变化，请确认后重新取消")
+  }
+
   func testEpisodeTrialSeasonIsMarkedButFormalSubscriptionWins() {
     let media = MediaInfo(tmdb_id: 12_345, title: "航海王", type: "电视剧")
     let marker = EpisodeTrialTemporarySubscription.makeMarker(at: Date())
@@ -2246,6 +2284,26 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
       SubscriptionCancelConfirmation.message(for: subscribe),
       "是否取消《迷宫饭》第 1 季订阅？\n当前订阅使用：默认剧集组"
     )
+  }
+
+  func testWholeSeasonUnsubscribeConfirmationListsEverySubscriptionItWillDelete() throws {
+    let media = MediaInfo(tmdb_id: 12_345, title: "航海王", type: "电视剧")
+    let viewModel = SubscribeSeasonViewModel(mediaInfo: media, apiService: APIService.testingInstance())
+    let summaries = SeasonSubscriptionSummary.indexBySeason(
+      from: [
+        Subscribe(id: 61, name: "航海王", type: "电视剧", season: 3, tmdbid: 12_345),
+        Subscribe(id: 62, name: "航海王", type: "电视剧", season: 3, tmdbid: 12_345, episode_group: "group-b"),
+        Subscribe(id: 63, name: "航海王", type: "电视剧", season: 4, tmdbid: 12_345),
+      ],
+      matching: media)
+
+    // 按季删除会把同季另一个剧集组的订阅一起删掉：确认框要写出来。
+    XCTAssertEqual(
+      viewModel.unsubscribeConfirmationMessage(for: try XCTUnwrap(summaries[3])),
+      "是否取消《航海王》第 3 季订阅？\n这一季有 2 条订阅，会一起取消：默认剧集组、剧集组：group-b")
+    XCTAssertEqual(
+      viewModel.unsubscribeConfirmationMessage(for: try XCTUnwrap(summaries[4])),
+      "是否取消《航海王》第 4 季订阅？\n当前订阅使用：默认剧集组")
   }
 
   func testUnsubscribeConfirmationMessageUsesSpecialsNameForSeasonZero() {

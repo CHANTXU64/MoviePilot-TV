@@ -173,18 +173,16 @@ struct SubscribeSeasonContentView: View {
       isPresented: Binding(
         get: { viewModel.showUnsubscribeConfirm != nil },
         set: { if !$0 { viewModel.showUnsubscribeConfirm = nil } }
-      )
-    ) {
+      ),
+      // 按钮拿到的是打开确认框时的那一份：点按时确认框可能已经先把状态清掉了。
+      presenting: viewModel.showUnsubscribeConfirm
+    ) { confirmed in
       Button("取消", role: .cancel) {}
       Button(SubscriptionCancelConfirmation.confirmButtonTitle, role: .destructive) {
-        if let confirmed = viewModel.showUnsubscribeConfirm {
-          Task { await viewModel.unsubscribeSeason(confirmed) }
-        }
+        Task { await viewModel.unsubscribeSeason(confirmed) }
       }
-    } message: {
-      if let confirmed = viewModel.showUnsubscribeConfirm {
-        Text(viewModel.unsubscribeConfirmationMessage(for: confirmed))
-      }
+    } message: { confirmed in
+      Text(viewModel.unsubscribeConfirmationMessage(for: confirmed))
     }
     .episodeTrialNotice(
       isPresented: Binding(

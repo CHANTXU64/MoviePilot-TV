@@ -45,12 +45,25 @@ final class EpisodeTrialServiceTests: XCTestCase {
   }
 
   func testSearchBatchComesFromTheSearchReplyAlone() async throws {
-    // MoviePilot 的补搜回复只填 `batch_ids`；订阅行上还没有执行状态时也要直接认下这次批次，不再补搜第二次。
+    // 订阅行上还没有执行状态时，按补搜回复认下这次批次，不再补搜第二次。
     backend.omitExecutionStatusOnSearch()
     try await withService { _, service, _, request in
       let start = await service.start(request)
       XCTAssertEqual(start, .searching)
-      XCTAssertNotNil(service.credentials.first?.batchID)
+      XCTAssertEqual(service.credentials.first?.batchID, FakeMoviePilot.batchID)
+      _ = await service.refresh(request)
+      XCTAssertEqual(backend.searched.count, 1, "认下了批次，不重复补搜")
+    }
+  }
+
+  func testSearchReplyWithOnlyBatchIDsIsStillAccepted() async throws {
+    // 回复没填 `batch_id`、`batch_ids` 里只有一个批次时也认。
+    backend.omitExecutionStatusOnSearch()
+    backend.omitBatchIDOnSearch()
+    try await withService { _, service, _, request in
+      let start = await service.start(request)
+      XCTAssertEqual(start, .searching)
+      XCTAssertEqual(service.credentials.first?.batchID, FakeMoviePilot.batchID)
       _ = await service.refresh(request)
       XCTAssertEqual(backend.searched.count, 1, "认下了批次，不重复补搜")
     }
@@ -538,6 +551,28 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testEmptyYearIsTreatedAsMissingWhenMatchingRelatedSubscriptions() async throws {
+    // 后端给的年份是空字符串：同来源不同编号时不能当成“年份相同”挡住试看。
+    backend.addFormal(state: "R", mediaID: "999", year: "")
+    let media = MediaInfo(tmdb_id: 91, title: "试看测试", type: "电视剧", year: "")
+    try await withService(media: media) { _, service, _, request in
+      let start = await service.start(request)
+      XCTAssertEqual(start, .searching)
+    }
+  }
+
+  func testEmptyYearDoesNotHideACrossSourceSubscriptionWithTheSameTitle() async throws {
+    // 跨来源只能看片名和年份：一边年份是空字符串时按没有年份算，同名就挡住，免得重复下载。
+    backend.addFormal(state: "R", mediaID: "12345", year: "")
+    backend.setFormalSource("douban")
+    let media = MediaInfo(tmdb_id: 91, title: "试看测试", type: "电视剧", year: "2024")
+    try await withService(media: media) { _, service, _, request in
+      let start = await service.start(request)
+      XCTAssertEqual(start, .unavailable("已有相关订阅，无法确认与当前季集使用同一套编号"))
+      XCTAssertFalse(backend.mutations.contains("POST subscribe"))
+    }
+  }
+
   func testIMDbSearchSwitchedOffOverridesTheDefaultSubscriptionConfig() async throws {
     // MoviePilot 新建订阅时按默认订阅配置打开了 IMDb 搜索；试看规则里关着，就要写成关。
     backend.overrideOnCreate("search_imdbid", 1)
@@ -763,6 +798,36 @@ final class EpisodeTrialServiceTests: XCTestCase {
       XCTAssertEqual(searched["total_episode"] as? Int, 5)
       XCTAssertNotEqual(service.credentials.first?.marker, marker, "重试换新标记")
       XCTAssertEqual(service.credentials.first?.target.episodeNumber, 5)
+    }
+  }
+
+  func testSwitchingEpisodeAfterUnconfirmedCreateLandedDeletesOldPlaceholderAndStartsNewEpisode() async throws {
+    backend.loseCreateReceipt(afterStoring: true)
+    try await withService { _, service, _, e05 in
+      let e03 = try XCTUnwrap(EpisodeTrialRequest(
+        media: MediaInfo(tmdb_id: 91, title: "试看测试", type: "电视剧"),
+        episode: MoviePilotEpisode(TmdbEpisode(id: 232, episodeNumber: 3), season: 2, index: 2)
+      ))
+      let lost = await service.start(e03)
+      XCTAssertEqual(lost, .submissionUnconfirmed)
+      let marker = try XCTUnwrap(service.credentials.first?.marker)
+      XCTAssertNotNil(backend.subscribe(81), "E03 的占位已经落库，只是回执丢了")
+      XCTAssertNil(service.snapshot(key: e05.key, seasonKey: e05.seasonKey).otherEpisodeInSeason, "没确认的 E03 不挡 E05")
+
+      backend.loseCreateReceipt(afterStoring: nil)
+      let started = await service.start(e05)
+      XCTAssertEqual(started, .searching, "同一次按下就为 E05 发起")
+      XCTAssertTrue(backend.mutations.contains("DELETE subscribe/81"), "E03 的占位核对后删掉")
+      XCTAssertEqual(backend.searched.count, 1, "只补搜了一次")
+      let searched = try XCTUnwrap(backend.searched.first)
+      XCTAssertEqual(searched["start_episode"] as? Int, 5, "补搜的是 E05，不是用户换掉的 E03")
+      XCTAssertEqual(searched["total_episode"] as? Int, 5)
+      XCTAssertEqual(service.credentials.count, 1)
+      XCTAssertEqual(service.credentials.first?.target.episodeNumber, 5)
+      XCTAssertNotEqual(service.credentials.first?.marker, marker)
+      XCTAssertNil(service.snapshot(key: e05.key, seasonKey: e05.seasonKey).progress.flatMap(EpisodeTrialEnding.init),
+        "没有留下“集数对不上”的结局")
+      XCTAssertNil(service.snapshot(key: e03.key, seasonKey: e03.seasonKey).progress, "E03 不再显示没确认")
     }
   }
 
@@ -2100,6 +2165,78 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testDeletingASeasonPackWhileTheEpisodeIsOrganizingLeavesItToTheOrganizeQueue() async throws {
+    try await withService { api, service, _, request in
+      _ = try await api.fetchEpisodeTrialDownloadClients()
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
+      backend.moveToQueue("target-hash", keepDownloading: true)
+      _ = await service.refresh(request)
+      try await waitUntil { service.progress[request.key] == .organizing }
+
+      // 季包还在下，这一集已经在整理：删掉下载不能直接写“下载任务已经删除”，交给整理收尾。
+      backend.finishDownload("target-hash")
+      await service.downloadTaskDeleted(hash: "target-hash", downloader: "fixture-client")
+      let snapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+      XCTAssertTrue(snapshot.isTracked)
+      XCTAssertEqual(snapshot.progress, .organizing)
+
+      // 文件随下载一起删掉，整理失败。
+      backend.organize("target-hash", succeeded: false)
+      var current = await service.refresh(request)
+      for _ in 0..<50 where current != .concluded(.organizationFailed) {
+        try await Task.sleep(for: .milliseconds(20))
+        current = await service.refresh(request)
+      }
+      XCTAssertEqual(current, .concluded(.organizationFailed))
+    }
+  }
+
+  func testDeletingASeasonPackBeforeTVSeesTheEpisodeInTheOrganizeQueueStillFollowsTheOrganizing() async throws {
+    try await withService { api, service, _, request in
+      _ = try await api.fetchEpisodeTrialDownloadClients()
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true, seasonEpisode: "S02 E01-E10")
+      _ = await service.refresh(request)
+      XCTAssertNotEqual(service.progress[request.key], .organizing)
+
+      // MoviePilot 已经把这一集排进整理队列，TV 还没查到；这时用户删掉了季包。
+      backend.moveToQueue("target-hash")
+      await service.downloadTaskDeleted(hash: "target-hash", downloader: "fixture-client")
+      let snapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+      XCTAssertEqual(snapshot.progress, .organizing, "照整理队列走，不写“下载任务已经删除”")
+      XCTAssertTrue(snapshot.isTracked)
+
+      // 整理成功：接着等入库。
+      backend.organize("target-hash", succeeded: true)
+      var current = await service.refresh(request)
+      for _ in 0..<50 where current != .waitingForLibrary {
+        try await Task.sleep(for: .milliseconds(20))
+        current = await service.refresh(request)
+      }
+      XCTAssertEqual(current, .waitingForLibrary)
+    }
+  }
+
+  func testDeletingTheDownloadJustAsTheEpisodeFinishesOrganizingKeepsWaitingForTheLibrary() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+
+      // 删除后核对时，整理历史读到的还是空的；紧接着这一集整理完、移出队列，再读队列也是空的。
+      backend.moveToQueue("target-hash")
+      backend.organizeRightAfterNextHistoryRead("target-hash")
+      let before = backend.requestLog.count
+      await service.downloadTaskDeleted(hash: "target-hash", downloader: "fixture-client")
+      let historyReads = backend.requestLog.dropFirst(before).filter { $0 == "GET history/transfer" }.count
+      XCTAssertEqual(historyReads, 2, "队列没命中后又查了一次整理记录")
+      let snapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+      XCTAssertEqual(snapshot.progress, .waitingForLibrary, "结束前再查一次整理记录，不写“下载任务已经删除”")
+      XCTAssertTrue(snapshot.isTracked)
+    }
+  }
+
   func testDeletingADownloadFromElsewhereLeavesNoTrialEnding() async throws {
     // 打开面板时接上的是别的入口在下的这一集，用户没按过「试看」：删掉后只是不再跟，不显示“试看结束”。
     backend.addDownload(hash: "earlier-hash", progress: 30)
@@ -3095,8 +3232,10 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   private var transfers: [String: (succeeded: Bool, date: String)] = [:]
   /// 整理历史接口暂时不可读。
   private var transferHistoryFails = false
+  private var organizesAfterHistoryRead: String?
   private var transferQueueFails = false
   private var omitsExecutionStatusOnSearch = false
+  private var omitsBatchIDOnSearch = false
   private var requests: [String] = []
   private var allRequests: [String] = []
   private var scheduled: [String] = []
@@ -3201,8 +3340,10 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       queue = [:]
       transfers = [:]
       transferHistoryFails = false
+      organizesAfterHistoryRead = nil
       transferQueueFails = false
       omitsExecutionStatusOnSearch = false
+      omitsBatchIDOnSearch = false
       requests = []
       allRequests = []
       scheduled = []
@@ -3257,6 +3398,9 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
     }
     return subscribe(70)!
   }
+
+  /// 把 `addFormal` 那条订阅改成另一个编号来源。
+  func setFormalSource(_ source: String) { lock.withLock { rows[70]?["media_source"] = source } }
 
   private static func formalRow(state: String, marker: String?, mediaID: String) -> [String: Any] {
     var row: [String: Any] = [
@@ -3358,8 +3502,12 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   func failDownloader(_ fails: Bool) { lock.withLock { downloaderFails = fails } }
   /// 整理历史接口暂时不可读（请求失败，不是没有记录）。
   func failTransferHistory(_ fails: Bool) { lock.withLock { transferHistoryFails = fails } }
+  /// 下一次整理历史读完、回复发出之后，这个任务马上整理成功并移出队列（TV 先读历史、后读队列）。
+  func organizeRightAfterNextHistoryRead(_ hash: String) { lock.withLock { organizesAfterHistoryRead = hash } }
   /// 补搜后订阅行上还没写手动搜索的批次：只能从补搜回复里拿批次号。
   func omitExecutionStatusOnSearch() { lock.withLock { omitsExecutionStatusOnSearch = true } }
+  /// 补搜回复不填 `batch_id`，只有 `batch_ids`。
+  func omitBatchIDOnSearch() { lock.withLock { omitsBatchIDOnSearch = true } }
   /// 整理队列接口暂时不可读。
   func failTransferQueue(_ fails: Bool) { lock.withLock { transferQueueFails = fails } }
   func finishDownload(_ hash: String) { lock.withLock { _ = downloading.removeValue(forKey: hash) } }
@@ -3586,6 +3734,12 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
           "dest": "/media/旧字段/E05.mkv", "dest_fileitem": ["path": Self.organizedPath],
         ]
       }
+      if let hash = organizesAfterHistoryRead {
+        organizesAfterHistoryRead = nil
+        downloading.removeValue(forKey: hash)
+        queue.removeValue(forKey: hash)
+        transfers[hash] = (true, "2026-11-21 12:05:00")
+      }
       return ["success": true, "data": ["list": list]] as [String: Any]
     default:
       throw URLError(.unsupportedURL)
@@ -3684,10 +3838,11 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       rows[id]?["execution_status"] = ["source": "manual", "batch_id": Self.batchID]
     }
     if searchLoss == true { throw URLError(.networkConnectionLost) }
-    // 和 MoviePilot v3.2.10 起的回复一样：`batch_id` 不填，只有 `batch_ids`。
+    // 和 MoviePilot 的回复一样：`batch_id` 是 `batch_ids` 的第一项。
+    let batchID: Any = omitsBatchIDOnSearch ? NSNull() : Self.batchID
     return [
       "success": true,
-      "data": ["batch_id": NSNull(), "batch_ids": [Self.batchID], "single": true, "target_count": 1],
+      "data": ["batch_id": batchID, "batch_ids": [Self.batchID], "single": true, "target_count": 1],
     ] as [String: Any]
   }
 
