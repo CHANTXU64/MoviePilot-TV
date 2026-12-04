@@ -567,7 +567,7 @@ final class ImageNavigationCoordinator: ObservableObject {
     removedLifecycleRetention: Duration = PresentationTransitionRetention.duration,
     tabTransitionImageRetention: Duration = PresentationTransitionRetention.duration,
     detailHandoffHostFocusFallback: Duration = .milliseconds(250),
-    detailHandoffTargetFocusFallback: Duration = .milliseconds(500),
+    detailHandoffTargetFocusFallback: Duration = .seconds(1),
     initialEntry: ImageNavigationEntry? = nil,
     startsInitialMediaLoad: Bool = true
   ) {
