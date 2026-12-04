@@ -7,18 +7,31 @@ import XCTest
 final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
   private static let mpBase = "https://mp.detail-placeholder.local"
   private var services: [APIService] = []
+  private var viewModels: [MediaDetailViewModel] = []
+  private var savedInAppPlayback: Any?
 
-  override func setUp() {
-    super.setUp()
+  override func setUp() async throws {
+    try await super.setUp()
     XCTAssertTrue(APIService.installURLProtocolForTesting(DetailPlaceholderURLProtocol.self))
     DetailPlaceholderURLProtocol.stub.reset()
+    // 详情页读真实的本机开关：固定为开，结束后还原。
+    savedInAppPlayback = UserDefaults.standard.object(forKey: PlaybackPreferences.inAppPlaybackKey)
+    UserDefaults.standard.set(true, forKey: PlaybackPreferences.inAppPlaybackKey)
   }
 
-  override func tearDown() {
+  override func tearDown() async throws {
+    // 核对、相关内容等后台任务随页面出栈停止，不跑到下一个用例里。
+    viewModels.forEach { $0.cancelForPop() }
+    viewModels = []
     services = []
     APIService.removeURLProtocolForTesting(DetailPlaceholderURLProtocol.self)
     DetailPlaceholderURLProtocol.stub.reset()
-    super.tearDown()
+    if let savedInAppPlayback {
+      UserDefaults.standard.set(savedInAppPlayback, forKey: PlaybackPreferences.inAppPlaybackKey)
+    } else {
+      UserDefaults.standard.removeObject(forKey: PlaybackPreferences.inAppPlaybackKey)
+    }
+    try await super.tearDown()
   }
 
   // MARK: - 播放占位
@@ -26,7 +39,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
   /// 回前台刷新到新的后端版本时，完整详情还没应用，不能提前发起入库核对。
   func testSettingsRefreshBeforeFullDetailDoesNotStartLibraryCheck() async {
     let service = makeService()
-    let viewModel = MediaDetailViewModel(
+    let viewModel = makeViewModel(
       detail: movie(title: "占位电影"),
       apiService: service,
       libraryItemHint: MediaServerItemRef(itemID: "m1", server: "Emby"))
@@ -45,7 +58,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
   func testFailedLibraryCheckEndsPlayPlaceholder() async {
     DetailPlaceholderURLProtocol.stub.configure { $0.failsMediaServerConfig = true }
     let service = makeService()
-    let viewModel = MediaDetailViewModel(
+    let viewModel = makeViewModel(
       detail: movie(title: "占位电影"),
       apiService: service,
       libraryItemHint: MediaServerItemRef(itemID: "m1", server: "Emby"))
@@ -56,12 +69,16 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     let cleared = await waitUntil { !viewModel.showsPlayButtonPlaceholder }
     XCTAssertTrue(cleared, "核对失败后播放按钮应回到隐藏状态，不能一直显示加载中")
     XCTAssertNil(viewModel.inAppPlaybackTarget)
+    XCTAssertTrue(
+      DetailPlaceholderURLProtocol.stub.requests().contains {
+        $0.path == "/api/v1/system/setting/MediaServers"
+      }, "要确实走到读服务器配置这一步，而不是因为不提供播放直接收起")
   }
 
   /// 详情最终加载失败时结束待定占位；已经确认的播放目标不受影响。
   func testDetailFailureEndsPendingPlaceholders() {
     let service = makeService()
-    let viewModel = MediaDetailViewModel(
+    let viewModel = makeViewModel(
       detail: movie(title: "占位电影"),
       apiService: service,
       libraryItemHint: MediaServerItemRef(itemID: "m1", server: "Emby"),
@@ -78,7 +95,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
   /// 完整详情缺身份：既没有播放条目也没有可核对的入库状态，占位必须结束。
   func testMissingIdentityEndsPlaceholders() async {
     let service = makeService()
-    let viewModel = MediaDetailViewModel(
+    let viewModel = makeViewModel(
       detail: movie(title: "无身份"),
       apiService: service,
       libraryItemHint: MediaServerItemRef(itemID: "m1", server: "Emby"),
@@ -98,7 +115,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     DetailPlaceholderURLProtocol.stub.configure {
       $0.mediaServers = Self.embyServerJSON
     }
-    let viewModel = MediaDetailViewModel(
+    let viewModel = makeViewModel(
       detail: MediaInfo(title: "纪录片", type: "纪录片"),
       apiService: service,
       libraryItemHint: MediaServerItemRef(itemID: "d1", server: "Emby"))
@@ -135,16 +152,16 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     }
     let service = makeService()
     let detail = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "测试剧", type: "电视剧")
-    let viewModel = MediaDetailViewModel(detail: detail, apiService: service)
+    let viewModel = makeViewModel(detail: detail, apiService: service)
     viewModel.applyFullDetail(detail)
 
     let ready = await waitUntil {
-      viewModel.libraryJumpState == .ready && viewModel.episodePlayback?.libraryItem != nil
+      viewModel.libraryJumpState.url != nil && viewModel.episodePlayback?.libraryItem != nil
     }
     XCTAssertTrue(ready, "先要拿到一次确认结果")
     let confirmedURL = viewModel.libraryAppURL
     let confirmedSource = viewModel.episodePlayback
-    XCTAssertEqual(viewModel.libraryJumpState, .ready)
+    XCTAssertNotNil(viewModel.libraryJumpState.url)
 
     DetailPlaceholderURLProtocol.stub.configure { $0.existsStatus = 500 }
     let existsReads = DetailPlaceholderURLProtocol.stub.requests().filter {
@@ -160,7 +177,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     await settle()
 
     XCTAssertEqual(viewModel.libraryAppURL, confirmedURL)
-    XCTAssertEqual(viewModel.libraryJumpState, .ready)
+    XCTAssertNotNil(viewModel.libraryJumpState.url)
     XCTAssertEqual(viewModel.episodePlayback, confirmedSource)
   }
 
@@ -173,9 +190,9 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     }
     let service = makeService()
     let detail = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "测试剧", type: "电视剧")
-    let viewModel = MediaDetailViewModel(detail: detail, apiService: service)
+    let viewModel = makeViewModel(detail: detail, apiService: service)
     viewModel.applyFullDetail(detail)
-    let ready = await waitUntil { viewModel.libraryJumpState == .ready }
+    let ready = await waitUntil { viewModel.libraryJumpState.url != nil }
     XCTAssertTrue(ready)
 
     DetailPlaceholderURLProtocol.stub.configure { $0.existsResponse = Self.existsJSON(itemID: nil) }
@@ -193,6 +210,84 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertEqual(viewModel.libraryJumpState, .hidden)
     XCTAssertNil(viewModel.libraryAppURL)
     XCTAssertEqual(viewModel.episodePlayback?.libraryItem, nil)
+  }
+
+  /// 重新核对时取播放地址临时失败（500）：没有得出结论，已经可点的链接保留。
+  func testTransientPlayLinkFailureKeepsReadyLink() async throws {
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.existsResponse = Self.existsJSON(itemID: "tv1", server: "Emby")
+      $0.playLinks["tv1"] = Self.embyPlayJSON(itemID: "tv1")
+    }
+    let service = makeService()
+    let detail = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "测试剧", type: "电视剧")
+    let viewModel = makeViewModel(detail: detail, apiService: service)
+    viewModel.applyFullDetail(detail)
+    let ready = await waitUntil { viewModel.libraryJumpState.url != nil }
+    XCTAssertTrue(ready)
+    let confirmedURL = try XCTUnwrap(viewModel.libraryAppURL)
+
+    DetailPlaceholderURLProtocol.stub.configure { $0.playLinkStatus = 500 }
+    let playReads = playLinkRequestCount()
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.7")
+    let reread = await waitUntil { self.playLinkRequestCount() > playReads }
+    XCTAssertTrue(reread, "要确实重新取了一次播放地址")
+    await settle()
+
+    XCTAssertEqual(viewModel.libraryJumpState, .ready(confirmedURL))
+  }
+
+  /// 重新核对时取播放地址回 `success:false`「未找到播放地址」：后端连不上媒体服务器时也这样回，
+  /// 和条目确实不在分不开，按没有结论处理，已经可点的链接保留。
+  func testPlayLinkNotFoundMessageKeepsReadyLink() async throws {
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.existsResponse = Self.existsJSON(itemID: "tv1", server: "Emby")
+      $0.playLinks["tv1"] = Self.embyPlayJSON(itemID: "tv1")
+    }
+    let service = makeService()
+    let detail = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "测试剧", type: "电视剧")
+    let viewModel = makeViewModel(detail: detail, apiService: service)
+    viewModel.applyFullDetail(detail)
+    let ready = await waitUntil { viewModel.libraryJumpState.url != nil }
+    XCTAssertTrue(ready)
+    let confirmedURL = try XCTUnwrap(viewModel.libraryAppURL)
+
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.playLinks["tv1"] = #"{"success":false,"message":"未找到播放地址","data":null}"#
+    }
+    let playReads = playLinkRequestCount()
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.7")
+    let reread = await waitUntil { self.playLinkRequestCount() > playReads }
+    XCTAssertTrue(reread, "要确实重新取了一次播放地址")
+    await settle()
+
+    XCTAssertEqual(viewModel.libraryJumpState, .ready(confirmedURL))
+  }
+
+  /// 重新核对时播放地址正常返回、却只能打开 App 首页：这是确定的结论，按原语义收起。
+  func testHomeOnlyPlayLinkOnRecheckHidesJump() async {
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.mediaServers = Self.plexServerJSON
+      $0.existsResponse = Self.existsJSON(itemID: "raw-123", server: "Plex")
+      $0.playLinks["raw-123"] = Self.plexPlayJSON(itemID: "raw-123")
+    }
+    let service = makeService()
+    let viewModel = makeViewModel(detail: movie(title: "Plex 电影"), apiService: service)
+    viewModel.applyFullDetail(movie(title: "Plex 电影"))
+    let ready = await waitUntil { viewModel.libraryJumpState.url != nil }
+    XCTAssertTrue(ready)
+
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.playLinks["raw-123"] = Self.plexHomeOnlyPlayJSON(itemID: "raw-123")
+    }
+    let playReads = playLinkRequestCount()
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.7")
+    let reread = await waitUntil { self.playLinkRequestCount() > playReads }
+    XCTAssertTrue(reread)
+    await settle()
+
+    XCTAssertEqual(viewModel.libraryJumpState, .hidden)
   }
 
   // MARK: - 首页快照
@@ -260,7 +355,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     }
     let service = makeService()
     let snapshot = embySnapshot(confirmedByNavigation: false)
-    let viewModel = MediaDetailViewModel(
+    let viewModel = makeViewModel(
       detail: movie(title: "同名电影"),
       apiService: service,
       libraryItemHint: MediaServerItemRef(itemID: "e1", server: "Emby"),
@@ -287,13 +382,12 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     }
     let service = makeService()
     let detail = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "同名剧", type: "电视剧")
-    let viewModel = MediaDetailViewModel(
+    let viewModel = makeViewModel(
       detail: detail,
       apiService: service,
       libraryItemHint: MediaServerItemRef(itemID: "tv1", server: "Emby"),
       libraryJumpSnapshot: LibraryJumpSnapshot(
-        server: "Emby", serverType: .emby, itemID: "tv1", link: nil,
-        serverID: "srv", rawID: nil,
+        server: "Emby", serverType: .emby, itemID: "tv1",
         appLink: URL(string: "emby://items?serverId=srv&itemId=tv1"),
         isConfirmedByNavigation: false))
     XCTAssertEqual(viewModel.libraryJumpState, .pending)
@@ -321,9 +415,8 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     }
     let service = makeService()
     let snapshot = LibraryJumpSnapshot(
-      server: "Plex", serverType: .plex, itemID: "raw-123", link: nil,
-      serverID: nil, rawID: "raw-123", appLink: nil, isConfirmedByNavigation: false)
-    let viewModel = MediaDetailViewModel(
+      server: "Plex", serverType: .plex, itemID: "raw-123", appLink: nil, isConfirmedByNavigation: false)
+    let viewModel = makeViewModel(
       detail: movie(title: "Plex 电影"),
       apiService: service,
       libraryJumpSnapshot: snapshot)
@@ -343,21 +436,20 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     }
     let service = makeService()
     let snapshot = LibraryJumpSnapshot(
-      server: "Emby", serverType: .emby, itemID: "m1", link: nil,
-      serverID: "srv", rawID: nil,
+      server: "Emby", serverType: .emby, itemID: "m1",
       appLink: URL(string: "emby://items?serverId=srv&itemId=m1"),
       isConfirmedByNavigation: true)
-    let viewModel = MediaDetailViewModel(
+    let viewModel = makeViewModel(
       detail: movie(title: "占位电影"),
       apiService: service,
       libraryItemHint: MediaServerItemRef(itemID: "m1", server: "Emby"),
       libraryJumpSnapshot: snapshot)
-    XCTAssertEqual(viewModel.libraryJumpState, .ready)
+    XCTAssertNotNil(viewModel.libraryJumpState.url)
 
     viewModel.applyFullDetail(movie(title: "占位电影"))
     await settle()
 
-    XCTAssertEqual(viewModel.libraryJumpState, .ready)
+    XCTAssertNotNil(viewModel.libraryJumpState.url)
     XCTAssertEqual(viewModel.libraryAppURL, snapshot.appLink)
   }
 
@@ -369,7 +461,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     }
     let service = makeService()
     let snapshot = embySnapshot(confirmedByNavigation: true)
-    let viewModel = MediaDetailViewModel(
+    let viewModel = makeViewModel(
       detail: movie(title: "占位电影"),
       apiService: service,
       libraryJumpSnapshot: snapshot)
@@ -377,7 +469,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     viewModel.applyFullDetail(movie(title: "占位电影"))
     await settle()
 
-    XCTAssertEqual(viewModel.libraryJumpState, .ready)
+    XCTAssertNotNil(viewModel.libraryJumpState.url)
     XCTAssertEqual(viewModel.libraryAppURL, snapshot.appLink)
   }
 
@@ -389,7 +481,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     }
     let service = makeService()
     let snapshot = embySnapshot(confirmedByNavigation: true)
-    let viewModel = MediaDetailViewModel(
+    let viewModel = makeViewModel(
       detail: movie(title: "占位电影"),
       apiService: service,
       libraryJumpSnapshot: snapshot)
@@ -397,7 +489,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     viewModel.applyFullDetail(movie(title: "占位电影"))
     await settle()
 
-    XCTAssertEqual(viewModel.libraryJumpState, .ready)
+    XCTAssertNotNil(viewModel.libraryJumpState.url)
     XCTAssertEqual(viewModel.libraryAppURL, snapshot.appLink)
   }
 
@@ -407,12 +499,12 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
   func testConfirmedSnapshotShowsJumpReadyBeforeCheck() {
     let snapshot = plexSnapshot(confirmedByNavigation: true)
     let service = makeService()
-    let viewModel = MediaDetailViewModel(
+    let viewModel = makeViewModel(
       detail: movie(title: "占位电影"),
       apiService: service,
       libraryJumpSnapshot: snapshot)
 
-    XCTAssertEqual(viewModel.libraryJumpState, .ready)
+    XCTAssertNotNil(viewModel.libraryJumpState.url)
     XCTAssertEqual(viewModel.libraryAppURL, snapshot.appLink)
     XCTAssertTrue(DetailPlaceholderURLProtocol.stub.requests().isEmpty)
   }
@@ -425,14 +517,14 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       $0.existsResponse = Self.existsJSON(itemID: "raw-123", server: "Plex")
     }
     let service = makeService()
-    let viewModel = MediaDetailViewModel(
+    let viewModel = makeViewModel(
       detail: movie(title: "Plex 电影"),
       apiService: service,
       libraryJumpSnapshot: plexSnapshot(confirmedByNavigation: false))
 
     viewModel.applyFullDetail(movie(title: "Plex 电影"))
 
-    let ready = await waitUntil { viewModel.libraryJumpState == .ready }
+    let ready = await waitUntil { viewModel.libraryJumpState.url != nil }
     XCTAssertTrue(ready)
     XCTAssertEqual(viewModel.libraryAppURL, plexSnapshot(confirmedByNavigation: false).appLink)
     XCTAssertFalse(
@@ -450,14 +542,14 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       $0.playLinks["raw-999"] = Self.plexPlayJSON(itemID: "raw-999")
     }
     let service = makeService()
-    let viewModel = MediaDetailViewModel(
+    let viewModel = makeViewModel(
       detail: movie(title: "Plex 电影"),
       apiService: service,
       libraryJumpSnapshot: snapshot)
 
     viewModel.applyFullDetail(movie(title: "Plex 电影"))
 
-    let ready = await waitUntil { viewModel.libraryJumpState == .ready }
+    let ready = await waitUntil { viewModel.libraryJumpState.url != nil }
     XCTAssertTrue(ready)
     XCTAssertNotEqual(viewModel.libraryAppURL, snapshot.appLink)
     XCTAssertTrue(
@@ -478,9 +570,8 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     }
     let service = makeService()
     let snapshot = LibraryJumpSnapshot(
-      server: "Plex", serverType: .plex, itemID: "raw-123", link: nil,
-      serverID: nil, rawID: "raw-123", appLink: nil, isConfirmedByNavigation: false)
-    let viewModel = MediaDetailViewModel(
+      server: "Plex", serverType: .plex, itemID: "raw-123", appLink: nil, isConfirmedByNavigation: false)
+    let viewModel = makeViewModel(
       detail: movie(title: "Plex 电影"),
       apiService: service,
       libraryJumpSnapshot: snapshot)
@@ -488,7 +579,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
 
     viewModel.applyFullDetail(movie(title: "Plex 电影"))
 
-    let ready = await waitUntil { viewModel.libraryJumpState == .ready }
+    let ready = await waitUntil { viewModel.libraryJumpState.url != nil }
     XCTAssertTrue(ready)
     let parts = preplayParts(viewModel.libraryAppURL)
     XCTAssertEqual(parts.metadataKey, "/library/metadata/raw-123")
@@ -503,9 +594,8 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     }
     let service = makeService()
     let snapshot = LibraryJumpSnapshot(
-      server: "Plex", serverType: .plex, itemID: "raw-123", link: nil,
-      serverID: nil, rawID: "raw-123", appLink: nil, isConfirmedByNavigation: false)
-    let viewModel = MediaDetailViewModel(
+      server: "Plex", serverType: .plex, itemID: "raw-123", appLink: nil, isConfirmedByNavigation: false)
+    let viewModel = makeViewModel(
       detail: movie(title: "Plex 电影"),
       apiService: service,
       libraryJumpSnapshot: snapshot)
@@ -520,6 +610,25 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
 
   // MARK: - 辅助
 
+  private func playLinkRequestCount() -> Int {
+    DetailPlaceholderURLProtocol.stub.requests().filter {
+      $0.path.hasPrefix("/api/v1/mediaserver/play/")
+    }.count
+  }
+
+  private func makeViewModel(
+    detail: MediaInfo,
+    apiService: APIService,
+    libraryItemHint: MediaServerItemRef? = nil,
+    libraryJumpSnapshot: LibraryJumpSnapshot? = nil
+  ) -> MediaDetailViewModel {
+    let viewModel = MediaDetailViewModel(
+      detail: detail, apiService: apiService,
+      libraryItemHint: libraryItemHint, libraryJumpSnapshot: libraryJumpSnapshot)
+    viewModels.append(viewModel)
+    return viewModel
+  }
+
   private func makeService() -> APIService {
     let service = APIService.isolatedTestingInstance()
     service.baseURLForTesting = Self.mpBase
@@ -528,6 +637,12 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       access_token: "mp-token", token_type: "bearer", super_user: FlexibleBool(true),
       permissions: nil, user_id: 1, user_name: "admin", avatar: nil)
     service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.6")
+    // 媒体服务器请求走本地替身（一律连不上），不向本机端口发起真实连接；也不直连 TMDB。
+    service.makePlaybackCoordinatorForTesting = {
+      PlaybackCoordinator(
+        apiService: $0, mediaServerSession: DetailPlaceholderOfflineMediaServerURLProtocol.session,
+        isEnabledInSettings: { true }, tmdbDirectory: DetailPlaceholderOfflineTmdbDirectory())
+    }
     services.append(service)
     return service
   }
@@ -541,9 +656,6 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       server: "Emby",
       serverType: .emby,
       itemID: "e1",
-      link: nil,
-      serverID: "srv",
-      rawID: nil,
       appLink: URL(string: "emby://items?serverId=srv&itemId=e1"),
       isConfirmedByNavigation: confirmedByNavigation)
   }
@@ -553,9 +665,6 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       server: "Plex",
       serverType: .plex,
       itemID: "raw-123",
-      link: nil,
-      serverID: "srv",
-      rawID: "raw-123",
       appLink: URL(
         string: "plex://preplay?metadataKey=%2Flibrary%2Fmetadata%2Fraw-123&server=srv"),
       isConfirmedByNavigation: confirmedByNavigation)
@@ -631,6 +740,7 @@ private final class DetailPlaceholderStub: @unchecked Sendable {
     var existsStatus = 200
     var existsResponse = #"{"success":true,"data":{"item":{}}}"#
     var playLinks: [String: String] = [:]
+    var playLinkStatus = 200
   }
 
   private let lock = NSLock()
@@ -690,7 +800,9 @@ private final class DetailPlaceholderURLProtocol: URLProtocol {
       respond(statusCode: scenario.existsStatus, body: scenario.existsResponse)
     } else if url.path.hasPrefix("/api/v1/mediaserver/play/") {
       let itemID = url.lastPathComponent
-      if let body = scenario.playLinks[itemID] {
+      if scenario.playLinkStatus != 200 {
+        respond(statusCode: scenario.playLinkStatus, body: #"{"detail":"play unavailable"}"#)
+      } else if let body = scenario.playLinks[itemID] {
         respond(statusCode: 200, body: body)
       } else {
         respond(statusCode: 404, body: "{}")
@@ -714,5 +826,43 @@ private final class DetailPlaceholderURLProtocol: URLProtocol {
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
     client?.urlProtocol(self, didLoad: Data(body.utf8))
     client?.urlProtocolDidFinishLoading(self)
+  }
+}
+
+/// 媒体服务器一律连不上：详情页核对走到连媒体服务器这一步时，不发起真实连接。
+private final class DetailPlaceholderOfflineMediaServerURLProtocol: URLProtocol {
+  static let session: URLSession = {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [DetailPlaceholderOfflineMediaServerURLProtocol.self]
+    return URLSession(configuration: configuration)
+  }()
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+  }
+
+  override func stopLoading() {}
+}
+
+/// 测试不直接请求 TMDB。
+private struct DetailPlaceholderOfflineTmdbDirectory: TmdbEpisodeDirectory {
+  func findEpisodes(source: String, value: String, access: TmdbAccess?, deadline: ContinuousClock.Instant?)
+    async throws -> [TmdbFoundEpisode]
+  {
+    throw TmdbDirectError.unreachable
+  }
+
+  func seasonEpisodes(
+    tvID: Int, season: Int, language: String, access: TmdbAccess?, deadline: ContinuousClock.Instant?
+  ) async throws -> [TmdbEpisode] {
+    throw TmdbDirectError.unreachable
+  }
+
+  func originalLanguage(tvID: Int, access: TmdbAccess?, deadline: ContinuousClock.Instant?) async throws -> String? {
+    throw TmdbDirectError.unreachable
   }
 }

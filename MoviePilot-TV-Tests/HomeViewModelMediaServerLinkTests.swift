@@ -245,6 +245,13 @@ final class HomeViewModelMediaServerLinkTests: XCTestCase {
     XCTAssertEqual(url.absoluteString, "plex://")
   }
 
+  /// 媒体库页按下卡片直接打开 App：解析不出条目时仍打开 Plex 首页（详情页的跳转按钮才不接受它）。
+  func testOpenMediaItemStillOpensPlexHomeWhenNoItemTarget() throws {
+    let item = try decodePlayItem(
+      #"{"id":"raw-1","title":"Plex Item","link":"http://plex.local/web/index.html","server_type":"plex"}"#)
+    XCTAssertEqual(openMediaItemURL(item)?.absoluteString, "plex://")
+  }
+
   /// 能解析出条目时仍是条目深链，不能被当成 App 首页。
   func testPlexPreplayLinkIsItemLink() throws {
     let outcome = MediaLibraryAppLink.resolve(

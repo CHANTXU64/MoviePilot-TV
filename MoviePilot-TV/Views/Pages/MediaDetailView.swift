@@ -1044,20 +1044,14 @@ struct MediaDetailView: View {
         onEntryFocusReady()
       }
     }
-    // 详情最终失败：结束仍在等待的占位。目标页还在确认 TMDB 目标时，来源页失败不代表目标失败，不能提前收起。
-    // 页面出现时失败已经发生（例如目标页建立前详情任务就结束了）也补一次。
-    .onAppear {
-      guard
-        Self.shouldEndPlaceholdersOnDetailFailure(
-          isDetailFailed: preloadTask.isDetailFailed, isAwaitingDetailTarget: isAwaitingDetailTarget)
-      else { return }
-      viewModel.detailLoadDidFail()
-    }
-    .onChange(of: preloadTask.isDetailFailed) { _, failed in
-      guard
-        Self.shouldEndPlaceholdersOnDetailFailure(
-          isDetailFailed: failed, isAwaitingDetailTarget: isAwaitingDetailTarget)
-      else { return }
+    // 详情最终失败：结束仍在等待的占位。目标页还在确认 TMDB 目标时，来源页失败不代表目标失败，不能提前收起；
+    // 确认结束、原位回到来源页（页面不重建）时按当时的失败状态补上。页面出现时失败已经发生也补一次。
+    .onChange(
+      of: Self.shouldEndPlaceholdersOnDetailFailure(
+        isDetailFailed: preloadTask.isDetailFailed, isAwaitingDetailTarget: isAwaitingDetailTarget),
+      initial: true
+    ) { _, shouldEnd in
+      guard shouldEnd else { return }
       viewModel.detailLoadDidFail()
     }
     .onChange(of: scenePhase) { _, phase in
@@ -1878,10 +1872,9 @@ struct MediaDetailView: View {
             if libraryJumpState != .hidden {
               // 已入库：打开媒体服务器 App（与媒体库页「跳转媒体库」同一个深链和图标）。
               // 首页带入库快照时首帧先给 pending，深链到了再可点，不在页面就绪后凭空出现。
+              let libraryAppURL = libraryJumpState.url
               Button {
-                guard allowsRequests, !isEntryLoading, libraryJumpState == .ready,
-                  let libraryAppURL = viewModel.libraryAppURL
-                else { return }
+                guard allowsRequests, !isEntryLoading, let libraryAppURL else { return }
                 openURL(libraryAppURL) { accepted in
                   if !accepted {
                     notificationManager.show(message: MediaLibraryAppLink.openFailureMessage, type: .error)
@@ -1889,15 +1882,15 @@ struct MediaDetailView: View {
                 }
               } label: {
                 Image(systemName: AppSymbol.openInLibrary)
-                  .foregroundColor(libraryJumpState == .ready ? .primary : .secondary)
+                  .foregroundColor(libraryAppURL != nil ? .primary : .secondary)
                   .opacity(isEntryLoading ? 0.35 : 1)
               }
               // 只有图标的按钮用正圆，系统默认是胶囊。
               .buttonBorderShape(.circle)
-              .disabled(libraryJumpState != .ready || isEntryLoading || !allowsRequests)
+              .disabled(libraryAppURL == nil || isEntryLoading || !allowsRequests)
               .accessibilityLabel("跳转媒体库")
               .accessibilityValue(
-                libraryJumpState == .pending
+                isEntryStillLoading || libraryJumpState == .pending
                   ? "加载中" : (libraryJumpState == .unavailable ? "不可用" : ""))
               .transition(.opacity)
               .focused($focusedAuxiliaryHeader, equals: .library)

@@ -489,16 +489,13 @@ nonisolated struct TMDBRouteOrigin: Equatable, Hashable {
 }
 
 /// 首页「最近添加」卡片带来的「跳转媒体库」快照（只在本机导航时携带，不编码、不参与身份比较）。
-/// 播放线索单独放在 `MediaInfo.libraryItemHint`，这里只用于跳转；Plex 的 `raw_id` 和卡片链接都留在这边。
+/// 播放线索单独放在 `MediaInfo.libraryItemHint`，这里只用于跳转；Plex 的 `raw_id` 只作为这里的条目编号。
 nonisolated struct LibraryJumpSnapshot: Hashable, Sendable {
   /// 卡片所在服务器名（MoviePilot 配置里的名字）。
   var server: String
   var serverType: MediaServerType?
   /// 卡片的入库条目编号：有 `item_id` 时用它，Plex 卡片用 `raw_id`。
   var itemID: String
-  var link: String?
-  var serverID: String?
-  var rawID: String?
   /// 卡片链接对应的精确深链。裸 `plex://` 只打开 App 首页，不算条目链接，这里是 nil。
   var appLink: URL?
   /// 详情页的 TMDB 目标就是从这张卡片的入库条目确认出来的，不是按同名识别猜的。

@@ -665,7 +665,6 @@ class HomeViewModel: ObservableObject {
     }
     return LibraryJumpSnapshot(
       server: server, serverType: item.server_type, itemID: itemID,
-      link: item.link, serverID: item.server_id?.value, rawID: item.raw_id?.value,
       appLink: appLink, isConfirmedByNavigation: confirmedByNavigation)
   }
 

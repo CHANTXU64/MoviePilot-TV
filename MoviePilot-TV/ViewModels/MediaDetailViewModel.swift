@@ -73,17 +73,23 @@ class MediaDetailViewModel: ObservableObject {
   @Published var heroTopStaff: [GroupedStaff] = []
   @Published var uniqueDirectors: [Person] = []
 
-  /// 已入库、且所在服务器能在 tvOS 打开 App（Emby、Plex）时，「跳转媒体库」按钮打开的 App 深链。
-  @Published private(set) var libraryAppURL: URL?
-  /// 「跳转媒体库」按钮的首帧状态：首页带入库快照时先 pending，深链到了再 ready，
-  /// 避免就绪后按钮才凭空出现；确认服务器不支持时 hidden，取链接失败时保持可见的 unavailable。
+  /// 「跳转媒体库」按钮：已入库、且所在服务器能在 tvOS 打开 App（Emby、Plex）时 ready，带要打开的 App 深链。
+  /// 首页带入库快照时先 pending，深链到了再 ready，避免就绪后按钮才凭空出现；
+  /// 确认服务器不支持时 hidden，取链接失败时保持可见的 unavailable。
   @Published private(set) var libraryJumpState: LibraryJumpButtonState = .hidden
   nonisolated enum LibraryJumpButtonState: Equatable {
     case hidden
     case pending
-    case ready
+    case ready(URL)
     case unavailable
+
+    var url: URL? {
+      if case .ready(let url) = self { return url }
+      return nil
+    }
   }
+  /// 「跳转媒体库」按钮可点时打开的 App 深链。
+  var libraryAppURL: URL? { libraryJumpState.url }
   /// 管理员且条目在（或无法确认不在）可在应用内播放的服务器上时，应用内播放的目标。
   @Published private(set) var inAppPlaybackTarget: PlaybackTarget?
   /// 电视剧集列表的按集播放和试看，应用内播放可用时才有；这部剧不在媒体库里时也有（每集都可以试看）。
@@ -381,15 +387,12 @@ class MediaDetailViewModel: ObservableObject {
     guard apiService.canRequestSuperUserEndpoints else { return }
     // 播放占位只来自原流程认可的 item_id；Plex 的 raw_id 不进入播放。
     showsPlayButtonPlaceholder = libraryItemHint != nil
-    guard let snapshot = libraryJumpSnapshot else { return }
+    guard let snapshot = libraryJumpSnapshot, jumpSnapshotSupportsAppLink != false else { return }
     // 只有导航时已确认属于当前作品的精确深链才能首帧可点；按同名识别进来的卡片
     // 还要等详情页核对服务器和条目，避免跳到另一部同名作品。
-    if let appLink = snapshot.appLink, snapshot.isConfirmedByNavigation,
-      snapshot.serverType.map(MediaLibraryAppLink.isSupported) != false
-    {
-      libraryAppURL = appLink
-      libraryJumpState = .ready
-    } else if snapshot.serverType.map(MediaLibraryAppLink.isSupported) != false {
+    if let appLink = snapshot.appLink, snapshot.isConfirmedByNavigation {
+      libraryJumpState = .ready(appLink)
+    } else {
       libraryJumpState = .pending
     }
     // 不在这里发起入库查询：沿用完整详情应用后的原有核对时序，避免用不完整编号构造临时播放目标。
@@ -1505,11 +1508,6 @@ class MediaDetailViewModel: ObservableObject {
     }
   }
 
-  /// 应用内播放只支持电影和电视剧（同 `InAppPlaybackAvailability.offers`）。
-  private static func supportsInAppPlaybackType(_ type: String?) -> Bool {
-    type == "电影" || type == "电视剧"
-  }
-
   /// 应用完整的媒体详情数据并加载辅助内容。
   /// 在 fullDetail 加载完成后调用，负责：
   /// 1. 设置 detail、更新背景图、派生演职员等所有依赖属性（同步，立即生效）
@@ -1536,9 +1534,14 @@ class MediaDetailViewModel: ObservableObject {
 
     guard !hasAppliedFullDetail else { return }
     hasAppliedFullDetail = true
-    // 完整详情没有可用身份或媒体类型不支持播放：播放占位到此为止，不再等入库核对的结果。
-    if fullDetail.identity == nil || !Self.supportsInAppPlaybackType(fullDetail.type) {
-      endPlayButtonPlaceholderIfNoTarget()
+    // 完整详情没有可用身份或不提供应用内播放（如媒体类型不支持）：播放占位到此为止，不再等入库核对的结果。
+    if fullDetail.identity == nil
+      || !InAppPlaybackAvailability.offers(
+        mediaType: fullDetail.type,
+        canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
+        backendVersion: apiService.settings?.BACKEND_VERSION)
+    {
+      endPlayButtonPlaceholder()
     }
     // 卡片自带 tmdb_id 的来源季 ≥ 2：后台确认一次，不阻塞首屏。
     confirmRouteSeasonIfNeeded()
@@ -1684,13 +1687,13 @@ class MediaDetailViewModel: ObservableObject {
   /// 详情最终加载失败：结束两个待定占位；已确认的播放目标和跳转链接由原流程处置。
   func detailLoadDidFail() {
     endPendingLibraryJump()
-    endPlayButtonPlaceholderIfNoTarget()
+    endPlayButtonPlaceholder()
   }
 
-  /// 播放没有已确认的目标时收起首帧占位；已经确认的目标照常显示。
-  private func endPlayButtonPlaceholderIfNoTarget() {
-    guard inAppPlaybackTarget == nil, showsPlayButtonPlaceholder else { return }
-    showsPlayButtonPlaceholder = false
+  /// 收起首帧播放占位：占位只等第一次核对，核对有了结果（或不再进行）就结束。
+  /// 已经确认的播放目标不受影响，按钮由目标接着显示。
+  private func endPlayButtonPlaceholder() {
+    if showsPlayButtonPlaceholder { showsPlayButtonPlaceholder = false }
   }
 
   /// 跳转按钮还停在「加载中」时结束它：保留按钮但改成「不可用」，不让它永远转圈。
@@ -1703,7 +1706,7 @@ class MediaDetailViewModel: ObservableObject {
     // 入库状态只用于应用内播放和「跳转媒体库」，两者都只对管理员（能读媒体服务器配置）提供。
     guard detail.identity != nil, apiService.canRequestSuperUserEndpoints else {
       endPendingLibraryJump()
-      endPlayButtonPlaceholderIfNoTarget()
+      endPlayButtonPlaceholder()
       return
     }
     let offersPlayback = InAppPlaybackAvailability.offers(
@@ -1721,14 +1724,12 @@ class MediaDetailViewModel: ObservableObject {
       Logger.error("检查媒体入库状态失败: \(error)")
       guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return }
       endPendingLibraryJump()
-      // 已经确认的播放目标或剧集来源保持原样。目标还没定下时占位必须结束；
-      // 只有剧集来源也还没有，才用播放线索重试原核对流程。
-      if inAppPlaybackTarget == nil {
-        if offersPlayback, episodePlayback == nil, let libraryItemHint {
-          await publishPlaybackTarget(libraryItemHint, snapshot: snapshot)
-        } else {
-          endPlayButtonPlaceholderIfNoTarget()
-        }
+      // 已经确认的播放目标或剧集来源保持原样；两者都还没有时，才用播放线索重试原核对流程。
+      // 其余情况核对到此结束，占位一并收起。
+      if inAppPlaybackTarget == nil, offersPlayback, episodePlayback == nil, let libraryItemHint {
+        await publishPlaybackTarget(libraryItemHint, snapshot: snapshot)
+      } else {
+        endPlayButtonPlaceholder()
       }
       return
     }
@@ -1741,7 +1742,7 @@ class MediaDetailViewModel: ObservableObject {
       // 条目播放；起播前照常按编号核对（见 `PlaybackCoordinator.findLibraryItem`）。
       await publishPlaybackTarget(itemRef ?? libraryItemHint, snapshot: snapshot)
     } else {
-      endPlayButtonPlaceholderIfNoTarget()
+      endPlayButtonPlaceholder()
     }
     await libraryAppURLPublished
   }
@@ -1753,31 +1754,35 @@ class MediaDetailViewModel: ObservableObject {
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return }
     switch result {
     case .ready(let url):
-      if libraryAppURL != url { libraryAppURL = url }
-      libraryJumpState = .ready
+      setLibraryJumpState(.ready(url))
     case .unsupported:
       // 查询到的另一份条目打不开时，不收回导航时已确认的卡片链接。
       if !restoreConfirmedNavigationAppLink() {
         // 服务器类型确认打不开：收起（包括首帧按未知先给出的 pending）。
-        libraryAppURL = nil
-        libraryJumpState = .hidden
+        setLibraryJumpState(.hidden)
       }
     case .unavailable:
-      libraryAppURL = nil
-      libraryJumpState = .unavailable
-    case .failed:
-      // 取链接失败时，导航时已确认的卡片链接仍然有效，不能变成不可用。
-      if !restoreConfirmedNavigationAppLink() {
-        libraryAppURL = nil
-        // 首页带跳转快照时按钮已经显示，取链接失败保留可见的不可用态，不当成按钮没存在过；
-        // 没有快照的旧入口维持原语义：查不到就不显示。
-        libraryJumpState =
-          (libraryJumpSnapshot != nil && jumpSnapshotSupportsAppLink != false) ? .unavailable : .hidden
-      }
+      setLibraryJumpState(.unavailable)
+    case .noItemLink:
+      settleLibraryJumpWithoutLink()
+    case .requestFailed:
+      // 读不到不等于没有（同入库查询失败）：已经可点的链接保留，只结束还没定下的状态。
+      if libraryAppURL == nil { settleLibraryJumpWithoutLink() }
     case .hidden:
-      libraryAppURL = nil
-      libraryJumpState = .hidden
+      setLibraryJumpState(.hidden)
     }
+  }
+
+  /// 取不到条目深链时：导航时已确认的卡片链接仍然有效，不能变成不可用；否则首页带跳转快照时
+  /// 按钮已经显示，保留可见的不可用态，不当成按钮没存在过；没有快照的旧入口维持原语义：查不到就不显示。
+  private func settleLibraryJumpWithoutLink() {
+    guard !restoreConfirmedNavigationAppLink() else { return }
+    setLibraryJumpState(
+      libraryJumpSnapshot != nil && jumpSnapshotSupportsAppLink != false ? .unavailable : .hidden)
+  }
+
+  private func setLibraryJumpState(_ state: LibraryJumpButtonState) {
+    if libraryJumpState != state { libraryJumpState = state }
   }
 
   /// 后面查到的另一份条目打不开时，恢复导航时已确认属于当前作品的卡片深链。
@@ -1786,8 +1791,7 @@ class MediaDetailViewModel: ObservableObject {
     guard let snapshot = libraryJumpSnapshot, snapshot.isConfirmedByNavigation,
       let appLink = snapshot.appLink, jumpSnapshotSupportsAppLink != false
     else { return false }
-    if libraryAppURL != appLink { libraryAppURL = appLink }
-    libraryJumpState = .ready
+    setLibraryJumpState(.ready(appLink))
     return true
   }
 
@@ -1799,9 +1803,14 @@ class MediaDetailViewModel: ObservableObject {
 
   private enum LibraryAppURLResult {
     case ready(URL)
+    /// 条目所在服务器确认打不开 App（或类型认不出）。
     case unsupported
+    /// 没有入库条目，卡片链接又不能确认属于当前作品。
     case unavailable
-    case failed
+    /// 接口正常返回，但给不出能定位到条目的深链（如只能打开 App 首页的裸 `plex://`）。
+    case noItemLink
+    /// 读服务器配置或播放地址失败，没有得出结论。
+    case requestFailed
     case hidden
   }
 
@@ -1830,40 +1839,37 @@ class MediaDetailViewModel: ObservableObject {
       guard let serverType = MediaLibraryAppLink.serverType(named: ref.server, in: servers),
         MediaLibraryAppLink.isSupported(serverType: serverType)
       else { return .unsupported }
-      // `appURL` 只返回能定位到条目的深链；只能打开 App 首页时按失败处理。
+      // `appURL` 只返回能定位到条目的深链；只能打开 App 首页时不算。
       guard let url = try await apiService.fetchMediaServerPlayLink(itemID: ref.itemID)
         .appURL(serverType: serverType)
-      else { return .failed }
+      else { return .noItemLink }
       return .ready(url)
     } catch is CancellationError {
       return .hidden
     } catch {
       Logger.warning("读取媒体服务器播放地址失败: \(error.localizedDescription)")
-      return .failed
+      return .requestFailed
     }
   }
 
   private func publishPlaybackTarget(_ libraryRef: MediaServerItemRef?, snapshot: APIServiceSessionSnapshot) async {
     let target = await locatePlaybackTarget(libraryRef, snapshot: snapshot)
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return }
-    guard case .some(let target) = target else {
-      // 这次没有结论（读不到服务器配置、没有能播放的服务器、没有入库条目）：核对任务已经结束，
-      // 首帧占位到此为止，沿用没有播放入口时隐藏按钮的行为，不能把按钮永久留在禁用的加载态。
-      endPlayButtonPlaceholderIfNoTarget()
-      return
+    // 外层 nil 是这次没有结论（读不到服务器配置、没有能播放的服务器）：保留原来的入口。
+    if case .some(let target) = target {
+      if inAppPlaybackTarget != target {
+        seriesProgressDecided = false
+        isPlayLabelReady = false
+      }
+      inAppPlaybackTarget = target
+      if let target {
+        startWatchProgressLoad(target)
+        observePlaybackEnd(target)
+      }
     }
-    if inAppPlaybackTarget != target {
-      seriesProgressDecided = false
-      isPlayLabelReady = false
-    }
-    inAppPlaybackTarget = target
-    if let target {
-      startWatchProgressLoad(target)
-      observePlaybackEnd(target)
-    } else {
-      // 核对确认不能在应用内播放：收起首帧占位。
-      endPlayButtonPlaceholderIfNoTarget()
-    }
+    // 核对已经结束：首帧占位到此为止。有目标时按钮由目标接着显示；没有时沿用没有播放入口时隐藏按钮的行为，
+    // 不能把按钮永久留在禁用的加载态。
+    endPlayButtonPlaceholder()
   }
 
   /// 应用内播放的目标。外层 nil 表示这次没有结论（读不到服务器配置、没有能播放的服务器、被取消），保留原来的入口；
