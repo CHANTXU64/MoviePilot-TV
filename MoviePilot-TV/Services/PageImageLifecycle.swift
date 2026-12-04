@@ -478,7 +478,7 @@ struct ImageNavigationEntry: Identifiable, Hashable {
 }
 
 struct ImageNavigationSourceToken: Equatable {
-  fileprivate let stackID: UUID
+  let stackID: UUID
   fileprivate let revision: UInt
   fileprivate let topEntryID: UUID?
 }
@@ -527,8 +527,15 @@ final class ImageNavigationCoordinator: ObservableObject {
       case waitingForTarget
     }
     var handoffPhase: HandoffPhase = .none
+    /// 目标交接各阶段的超时兜底任务（等待宿主获焦 / 等待新目标页获焦）；切换阶段或退出时取消。
+    var handoffFallbackTask: Task<Void, Never>?
 
     var isHandingOff: Bool { handoffPhase != .none }
+
+    mutating func cancelHandoffFallback() {
+      handoffFallbackTask?.cancel()
+      handoffFallbackTask = nil
+    }
   }
   @Published private var detailStates: [UUID: DetailEntryState] = [:]
   private var removedLifecycleCleanupTasks: [UUID: Task<Void, Never>] = [:]
@@ -549,6 +556,9 @@ final class ImageNavigationCoordinator: ObservableObject {
   /// 焦点宿主获焦确认的兜底上限。正常路径由宿主获焦回调立即换页；
   /// 这个超时只防止焦点写入被系统丢弃时页面一直停在骨架。
   private let detailHandoffHostFocusFallback: Duration
+  /// 新目标页接走焦点的兜底上限。正常路径由新页的首焦点回调立即撤掉焦点宿主；
+  /// 超时只防止首焦写入被系统丢弃或目标详情失败时透明宿主一直留在页面中央。
+  private let detailHandoffTargetFocusFallback: Duration
   private var cancellables = Set<AnyCancellable>()
 
   init(
@@ -557,6 +567,7 @@ final class ImageNavigationCoordinator: ObservableObject {
     removedLifecycleRetention: Duration = PresentationTransitionRetention.duration,
     tabTransitionImageRetention: Duration = PresentationTransitionRetention.duration,
     detailHandoffHostFocusFallback: Duration = .milliseconds(250),
+    detailHandoffTargetFocusFallback: Duration = .seconds(1),
     initialEntry: ImageNavigationEntry? = nil,
     startsInitialMediaLoad: Bool = true
   ) {
@@ -565,6 +576,7 @@ final class ImageNavigationCoordinator: ObservableObject {
     self.removedLifecycleRetention = removedLifecycleRetention
     self.tabTransitionImageRetention = tabTransitionImageRetention
     self.detailHandoffHostFocusFallback = detailHandoffHostFocusFallback
+    self.detailHandoffTargetFocusFallback = detailHandoffTargetFocusFallback
     rootLifecycle.objectWillChange
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
@@ -636,6 +648,7 @@ final class ImageNavigationCoordinator: ObservableObject {
     let size = UIScreen.main.bounds.size
     for (entryID, state) in detailStates {
       state.resolution?.task?.cancel()
+      state.handoffFallbackTask?.cancel()
       if state.media.shouldPreloadDetail {
         mediaPreloader.releaseNavigation(
           for: state.media, owner: entryID, stackID: id, size: size)
@@ -718,14 +731,18 @@ final class ImageNavigationCoordinator: ObservableObject {
 
   private func settlePendingDetailResolutions() {
     let entryIDs = detailStates.compactMap { id, state in
-      state.resolution == nil ? nil : id
+      state.resolution != nil || state.handoffPhase != .none ? id : nil
     }
     for entryID in entryIDs {
-      guard var state = detailStates[entryID], let resolution = state.resolution else {
-        continue
+      guard var state = detailStates[entryID] else { continue }
+      if let resolution = state.resolution {
+        resolution.task?.cancel()
+        settleDetailTargetToSource(entryID: entryID, state: &state)
+      } else if state.handoffPhase != .none {
+        state.cancelHandoffFallback()
+        state.handoffPhase = .none
+        detailStates[entryID] = state
       }
-      resolution.task?.cancel()
-      settleDetailTargetToSource(entryID: entryID, state: &state)
     }
   }
 
@@ -798,6 +815,7 @@ final class ImageNavigationCoordinator: ObservableObject {
       state.handoffPhase == .waitingForTarget,
       state.media.id == pageMediaID
     else { return }
+    state.cancelHandoffFallback()
     state.handoffPhase = .none
     detailStates[entryID] = state
   }
@@ -823,17 +841,37 @@ final class ImageNavigationCoordinator: ObservableObject {
     // 超时兜底只防焦点写入被系统丢弃。
     state.resolution?.target = target
     state.handoffPhase = .waitingForHost
+    state.cancelHandoffFallback()
+    state.handoffFallbackTask = makeHostFocusFallbackTask(entryID: entryID)
     detailStates[entryID] = state
-    scheduleHostFocusFallback(entryID: entryID)
   }
 
-  private func scheduleHostFocusFallback(entryID: UUID) {
+  private func makeHostFocusFallbackTask(entryID: UUID) -> Task<Void, Never> {
     let fallback = detailHandoffHostFocusFallback
-    Task { @MainActor [weak self] in
+    return Task { @MainActor [weak self] in
       try? await Task.sleep(for: fallback)
       guard let self, !Task.isCancelled else { return }
       self.commitDetailTargetHandoff(entryID: entryID)
     }
+  }
+
+  private func makeTargetFocusFallbackTask(entryID: UUID) -> Task<Void, Never> {
+    let fallback = detailHandoffTargetFocusFallback
+    return Task { @MainActor [weak self] in
+      try? await Task.sleep(for: fallback)
+      guard let self, !Task.isCancelled else { return }
+      self.finishDetailTargetHandoffOnTimeout(entryID: entryID)
+    }
+  }
+
+  private func finishDetailTargetHandoffOnTimeout(entryID: UUID) {
+    guard !isRetired, entries.contains(where: { $0.id == entryID }),
+      var state = detailStates[entryID],
+      state.handoffPhase == .waitingForTarget
+    else { return }
+    state.handoffFallbackTask = nil
+    state.handoffPhase = .none
+    detailStates[entryID] = state
   }
 
   private func commitDetailTargetHandoff(entryID: UUID) {
@@ -864,12 +902,14 @@ final class ImageNavigationCoordinator: ObservableObject {
     mediaPreloader.releaseReplacedNavigation(
       for: state.source, owner: entryID, size: UIScreen.main.bounds.size)
 
+    state.cancelHandoffFallback()
     state.media = target
     state.preloadTask = targetTask
     state.startMode = .full
     state.resolution = nil
-    // 目标已切换，等目标页写回首焦点后再撤掉焦点宿主。
+    // 目标已切换，等目标页写回首焦点后再撤掉焦点宿主；超时兜底防止焦点宿主永久滞留。
     state.handoffPhase = .waitingForTarget
+    state.handoffFallbackTask = makeTargetFocusFallbackTask(entryID: entryID)
     detailStates[entryID] = state
     // 旧页面的 source token 随目标切换失效，避免旧内容继续发布动作。
     navigationRevision &+= 1
@@ -878,6 +918,7 @@ final class ImageNavigationCoordinator: ObservableObject {
   private func settleDetailTargetToSource(
     entryID: UUID, state: inout DetailEntryState
   ) {
+    state.cancelHandoffFallback()
     state.resolution = nil
     state.handoffPhase = .none
     if state.startMode == .baseDetailOnly {
@@ -1109,8 +1150,9 @@ final class ImageNavigationCoordinator: ObservableObject {
         lifecycle?.markRemoved()
         scheduleRemovedLifecycleCleanup(for: entry.id, lifecycle: lifecycle)
         if let state = detailStates[entry.id] {
-          // 页面已移除：确认任务立即取消，但状态保留到 Pop 转场结束，避免旧页在动画中闪回来源。
+          // 页面已移除：确认任务和交接兜底立即取消，但状态保留到 Pop 转场结束，避免旧页在动画中闪回来源。
           state.resolution?.task?.cancel()
+          state.handoffFallbackTask?.cancel()
           if state.media.shouldPreloadDetail {
             mediaPreloader.releaseNavigation(
               for: state.media,
@@ -1143,6 +1185,7 @@ final class ImageNavigationCoordinator: ObservableObject {
       lifecycle?.finishRemoval()
       self?.lifecycles.removeValue(forKey: id)
       self?.detailStates[id]?.resolution?.task?.cancel()
+      self?.detailStates[id]?.handoffFallbackTask?.cancel()
       self?.detailStates.removeValue(forKey: id)
       self?.removedLifecycleCleanupTasks.removeValue(forKey: id)
       self?.reconcileLifecycles()
@@ -1158,6 +1201,7 @@ final class ImageNavigationCoordinator: ObservableObject {
       lifecycles[id]?.finishRemoval()
       lifecycles.removeValue(forKey: id)
       detailStates[id]?.resolution?.task?.cancel()
+      detailStates[id]?.handoffFallbackTask?.cancel()
       detailStates.removeValue(forKey: id)
       removedLifecycleCleanupTasks.removeValue(forKey: id)
     }

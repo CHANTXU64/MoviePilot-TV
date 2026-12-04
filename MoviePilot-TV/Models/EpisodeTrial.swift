@@ -331,6 +331,9 @@ nonisolated struct EpisodeTrialDownloadETA {
   private(set) var lastProgress: Double?
   private var lastSeenAt: Date?
 
+  /// 是否仍有可用于平滑或估算的样本。
+  var hasSamples: Bool { !samples.isEmpty }
+
   init(source: Source, selectedSize: Double) {
     self.source = source
     self.selectedSize = selectedSize
@@ -351,9 +354,31 @@ nonisolated struct EpisodeTrialDownloadETA {
     pauseOpen = true
   }
 
+  /// Transmission 本轮未报有效剩余时间时核对时间与进度是否连续：
+  /// 时间倒退或进度回退（例如重新校验、切换选中文件）时清空历史样本，避免恢复上报后混入回退前的估算；
+  /// 否则保留未过期样本并记录最新观测进度与时间，防止后续小幅回退漏判。
+  mutating func noteUnavailableReport(progress: Double, now: Date) {
+    let latestTime = lastSeenAt ?? samples.last?.time
+    let latestProgress = max(samples.last?.progress ?? progress, lastProgress ?? progress)
+    if (latestTime.map { now < $0 } == true) || progress < latestProgress {
+      samples.removeAll()
+      pauses.removeAll()
+      lastEstimate = nil
+    }
+    lastProgress = progress
+    lastSeenAt = now
+    pauseOpen = false
+    samples.removeAll { now.timeIntervalSince($0.time) > 90 }
+    if let first = samples.first { pauses.removeAll { $0.end <= first.time } }
+  }
+
   mutating func record(progress: Double, reportedSeconds: Int? = nil, now: Date) -> Int? {
     // 进度回退（重新校验、换了选中的文件）：和最近一次看到的进度比，样本隔得稀，界面上的进度可能已经比最后一个样本新。
-    if let last = samples.last, now < last.time || progress < max(last.progress, lastProgress ?? last.progress) {
+    // 同时检查 lastSeenAt，避免在未报剩余时间观测之后时间倒退被漏判。
+    let latestTime = lastSeenAt ?? samples.last?.time
+    if (latestTime.map { now < $0 } == true)
+      || (samples.last.map { progress < max($0.progress, lastProgress ?? $0.progress) } == true)
+    {
       samples.removeAll()
       pauses.removeAll()
       lastEstimate = nil

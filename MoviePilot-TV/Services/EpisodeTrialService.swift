@@ -129,6 +129,12 @@ final class EpisodeTrialService: ObservableObject {
     func mayBeOn(_ name: String) -> Bool { possibleDownloaders?.contains(name) ?? true }
   }
 
+  /// 宽限内已经催过整理。宽限结束仍查不到下载时，留一轮给下载器再确认。
+  nonisolated private enum OrganizationGraceRetry {
+    case waitingForGraceEnd
+    case waitingForConfirmation(notBefore: Date)
+  }
+
   /// 本机试看在删订阅后保留下载回执，打开该集时可以恢复跟踪。
   nonisolated private struct Observation: Codable {
     let target: EpisodeTrialTarget
@@ -144,7 +150,7 @@ final class EpisodeTrialService: ObservableObject {
     var receipt: DownloadReceipt?
     /// 从什么时候起下载列表、整理队列和整理记录都明确查不到这一集。
     var missingSince: Date?
-    /// 已经叫过 MoviePilot 马上整理：每次观察叫一次。
+    /// 这次触发整理的机会是否已用掉。得到补催机会时重置。
     var organizationRequested = false
     /// 当前选中文件范围的近期下载样本，仅供本机估算剩余时间。
     var downloadETA: EpisodeTrialDownloadETA?
@@ -165,10 +171,9 @@ final class EpisodeTrialService: ObservableObject {
     var deletedInTV = false
     /// 本次运行里在下载器里看到过这个任务在下。没看到过时查不到任务，多半是刚加进去还没列出来。
     var downloadSeen = false
-    /// 已经因为看到任务在下而补过一次「马上整理」的机会：最多补一次，下载列表时有时无时不反复叫整个整理任务。
+    /// 每次观察最多补催一次，避免下载列表时有时无时反复叫整个整理任务。
     var organizationRetryGranted = false
-    /// 叫「马上整理」时还在刚提交的宽限里（任务还没在下载器里出现）：那次多半叫早了。
-    var organizationRequestedInGrace = false
+    var organizationGraceRetry: OrganizationGraceRetry?
 
     private enum CodingKeys: String, CodingKey {
       case target, subscriptionID, isOwnTrial, missingEnding, notBefore, receipt, missingSince
@@ -422,6 +427,11 @@ final class EpisodeTrialService: ObservableObject {
   #if TESTING
     /// 测试用：这一集的后台整理核对是否还没结束。
     func isCheckingOrganizationForTesting(_ key: String) -> Bool { organizeChecks[key] != nil }
+
+    /// 等到本轮已发起的后台请求收尾，便于核对实际发给后端的请求。
+    func waitForNudgesForTesting() async {
+      for task in nudges.values { await task.value }
+    }
 
     /// 测试用：收到过的删除下载通知（`下载器|hash`），下载任务页的测试据此确认删除会通知试看。
     private(set) var deletedDownloadsForTesting: [String] = []
@@ -1413,6 +1423,7 @@ final class EpisodeTrialService: ObservableObject {
     // 继续驱动入库扫描，直到媒体库确认入库（`advance` 在 observe 之前返回 ready）或这份回执被替换。
     if let waiting = confirmedLibraryProgress(key, request: request) { return waiting }
 
+    let downloadLookupStartedAt = now()
     let downloads: DownloadLookup
     do {
       downloads = try await lookupDownloads(
@@ -1545,13 +1556,18 @@ final class EpisodeTrialService: ObservableObject {
     // 还没在下载器里看到过这个任务：多半是刚加进去、下载列表还没列出来，宽限内先按正在下载显示，不跳到整理再退回下载。
     let awaitingAppearance =
       observations[key]?.downloadSeen != true && checkedAt.timeIntervalSince(since) < Self.downloadAppearGrace
-    // 宽限过了也没看到它在下：可能在两次刷新之间就下完了，宽限里叫的那次整理是在它下完前叫的，再叫一次。
-    if observations[key]?.organizationRequestedInGrace == true, !awaitingAppearance { grantOrganizationRetry(key) }
-    // 照常催一次整理：可能很快就下完了；还没下完的任务 MoviePilot 不会整理，看到它在下以后下完会再催（见 `noteDownloadSeen`）。
-    requestOrganization(key: key)
-    if awaitingAppearance, observations[key]?.organizationRequested == true {
-      observations[key]?.organizationRequestedInGrace = true
+    // 这里只处理下载器、整理历史和队列均确认查空的结果。下一次下载查询须在一个前台轮询间隔之后发起，
+    // 避免连刷时把慢的整理历史查询误当成等过一轮。
+    switch observations[key]?.organizationGraceRetry {
+    case .waitingForGraceEnd where !awaitingAppearance:
+      let confirmAt = checkedAt.addingTimeInterval(Self.visibleTransitionPollInterval.seconds)
+      observations[key]?.organizationGraceRetry = .waitingForConfirmation(notBefore: confirmAt)
+    case .waitingForConfirmation(let notBefore) where downloadLookupStartedAt >= notBefore:
+      grantOrganizationRetry(key)
+    default:
+      break
     }
+    requestOrganization(key: key, duringGrace: awaitingAppearance)
     return awaitingAppearance ? .downloading(progress: nil) : .waitingForOrganization
   }
 
@@ -1569,6 +1585,7 @@ final class EpisodeTrialService: ObservableObject {
     }
     observations[key]?.organizationRequested = false
     observations[key]?.organizationRetryGranted = true
+    observations[key]?.organizationGraceRetry = nil
   }
 
   /// 季包的百分比要看下载器口径：qBittorrent 按选中文件、Transmission 按 `sizeWhenDone`，rTorrent 按整个种子。
@@ -1580,7 +1597,10 @@ final class EpisodeTrialService: ObservableObject {
     let task = active.task
     guard let percent = task.progress, (0...100).contains(percent) else {
       observations[key]?.downloadETA = nil
-      return .downloading(progress: nil)
+      let speed = task.state == "downloading" ? EpisodeTrialDownloadETA.positiveSpeed(task.dlspeed) : nil
+      return active.isSingleEpisode
+        ? .downloading(progress: nil, remainingSeconds: nil, speed: speed)
+        : .downloadingResource(progress: nil, remainingSeconds: nil, speed: speed)
     }
     let packType = active.isSingleEpisode ? nil : downloaderType(of: active, operation: operation)
     let reportsSelectedProgress = packType.flatMap(EpisodeTrialDownloadETA.Source.init(rawValue:)) != nil
@@ -1600,14 +1620,18 @@ final class EpisodeTrialService: ObservableObject {
         let size = task.selectedSize, size.isFinite, size > 0
       {
         let reported = source == .transmission ? EpisodeTrialDownloadETA.reportedSeconds(task.left_time) : nil
+        let previous = progress[key]?.stage == .download ? observations[key]?.downloadETA : nil
         if source == .qbittorrent || reported != nil {
-          let previous = progress[key]?.stage == .download ? observations[key]?.downloadETA : nil
           if let previous, previous.source == source, previous.selectedSize == size {
             estimator = previous
           } else {
             estimator = EpisodeTrialDownloadETA(source: source, selectedSize: size)
           }
           remaining = estimator?.record(progress: percent, reportedSeconds: reported, now: now())
+        } else if var previous, previous.source == source, previous.selectedSize == size {
+          // Transmission 单次未报有效剩余时间时本次不显示 ETA；进度或时间未回退且样本未过期时保留，恢复后继续平滑。
+          previous.noteUnavailableReport(progress: percent, now: now())
+          if previous.hasSamples { estimator = previous }
         }
       }
     } else if percent < 100, progress[key]?.stage == .download,
@@ -1778,7 +1802,7 @@ final class EpisodeTrialService: ObservableObject {
     key: String, receipt: DownloadReceipt, target: EpisodeTrialTarget,
     transferHistoryComplete: Bool, queueReadSucceeded: Bool, operation: Operation
   ) async {
-    guard !isTornDown, observations[key]?.receipt?.hash == receipt.hash,
+    guard !isTornDown, observations[key]?.receipt?.hash == receipt.hash, !isCancelling(key),
       observations[key]?.reconciled?.stage == .organize
     else { return }
     let downloads: DownloadLookup
@@ -1792,7 +1816,9 @@ final class EpisodeTrialService: ObservableObject {
       }
       return
     }
-    guard isCurrentDownload(key: key, receipt: receipt), observations[key]?.reconciled?.stage == .organize else {
+    guard isCurrentDownload(key: key, receipt: receipt), !isCancelling(key),
+      observations[key]?.reconciled?.stage == .organize
+    else {
       return
     }
     guard Self.canLeaveOrganizing(
@@ -1831,9 +1857,12 @@ final class EpisodeTrialService: ObservableObject {
 
   /// 下载不在实时列表时可尝试提前执行定时整理，下载可能已在两次查询之间完成。
   /// 会顺带整理下载器里其他下完还没整理的任务（本来 5 分钟内也会整理）。
-  private func requestOrganization(key: String) {
+  private func requestOrganization(key: String, duringGrace: Bool) {
     guard let observation = observations[key], observation.isOwnTrial, !observation.organizationRequested else { return }
     observations[key]?.organizationRequested = true
+    if duringGrace, !observation.organizationRetryGranted {
+      observations[key]?.organizationGraceRetry = .waitingForGraceEnd
+    }
     nudge("叫 MoviePilot 马上整理") { api in
       let result = try await api.runDownloadTransfer()
       if !result.success {

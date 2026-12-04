@@ -95,6 +95,12 @@ class MediaActionHandler: ObservableObject {
   private var activeAttempts: [UUID: MediaActionAttempt] = [:]
   private var coordinatorObservations: [UUID: AnyCancellable] = [:]
 
+  #if TESTING
+    var activeCoordinatorObservationCountForTesting: Int {
+      coordinatorObservations.count
+    }
+  #endif
+
   init(
     apiService: APIService = .shared,
     openRecognitionTimeout: Duration = MediaActionHandler.defaultOpenRecognitionTimeout
@@ -119,19 +125,32 @@ class MediaActionHandler: ObservableObject {
 
   /// 每次识别各自计数；不做按入口去重。重复导航由各入口的 source token /
   /// 按钮单飞状态拦截，按条目去重反而会把同名不同年份的两张卡合并掉。
+  /// 来源页面在登记前已经失效（含协调器已释放）时直接返回已结束的归属对象，不拉起识别进度。
   func beginRecognition(source: MediaActionSource?) -> MediaActionAttempt {
     let attempt = MediaActionAttempt(source: source)
+    if let source, !source.isCurrent {
+      attempt.isFinished = true
+      return attempt
+    }
     activeAttempts[attempt.id] = attempt
     observeCoordinatorIfNeeded(source?.coordinator)
     updateRecognitionState()
     return attempt
   }
 
+  /// 当前动作是否仍归属于有效页面；识别进度提前结束后仍可按 `source.isCurrent` 约束后续阶段。
+  private func isActionActive(
+    source: MediaActionSource?,
+    attempt: MediaActionAttempt? = nil
+  ) -> Bool {
+    (attempt?.canPublish ?? true) && (source?.isCurrent ?? true)
+  }
+
   func endRecognition(_ attempt: MediaActionAttempt) {
     guard activeAttempts.removeValue(forKey: attempt.id) != nil else { return }
     attempt.isFinished = true
     updateRecognitionState()
-    pruneCoordinatorObservation(coordinator: attempt.source?.coordinator)
+    pruneCoordinatorObservation(stackID: attempt.source?.token.stackID)
   }
 
   private func updateRecognitionState() {
@@ -140,39 +159,40 @@ class MediaActionHandler: ObservableObject {
     isRecognizingTmdb = isActive
   }
 
-  /// 来源栈变化后旧动作失去发布资格：进度撤下，后续不再弹窗或抢先跳转。
+  /// 来源栈变化或释放后旧动作失去发布资格：进度撤下，后续不再弹窗或抢先跳转。
+  /// 按值类型 `stackID` 捕获而非只依赖弱引用 coordinator：coordinator 在 `deinit` 里触发
+  /// `retire()` 发出 `objectWillChange` 时，弱引用已为 nil，按 `stackID` 仍可立即失效并回收订阅。
   private func observeCoordinatorIfNeeded(_ coordinator: ImageNavigationCoordinator?) {
     guard let coordinator else { return }
-    let key = coordinator.id
-    guard coordinatorObservations[key] == nil else { return }
-    coordinatorObservations[key] = coordinator.objectWillChange
-      .sink { [weak self, weak coordinator] _ in
+    let stackID = coordinator.id
+    guard coordinatorObservations[stackID] == nil else { return }
+    coordinatorObservations[stackID] = coordinator.objectWillChange
+      .sink { [weak self] _ in
         Task { @MainActor in
-          guard let self, let coordinator else { return }
-          self.invalidateAttempts(for: coordinator)
+          self?.invalidateAttempts(forStackID: stackID)
         }
       }
   }
 
-  private func invalidateAttempts(for coordinator: ImageNavigationCoordinator) {
+  private func invalidateAttempts(forStackID stackID: UUID) {
     let stale = activeAttempts.values.filter { attempt in
-      guard let source = attempt.source, source.coordinator === coordinator else { return false }
+      guard let source = attempt.source, source.token.stackID == stackID else { return false }
       return !source.isCurrent
     }
     for attempt in stale {
       endRecognition(attempt)
     }
+    pruneCoordinatorObservation(stackID: stackID)
   }
 
-  private func pruneCoordinatorObservation(coordinator: ImageNavigationCoordinator?) {
-    guard let coordinator else { return }
-    let key = coordinator.id
+  private func pruneCoordinatorObservation(stackID: UUID?) {
+    guard let stackID else { return }
     guard
       !activeAttempts.values.contains(where: {
-        $0.source?.coordinator === coordinator
+        $0.source?.token.stackID == stackID
       })
     else { return }
-    coordinatorObservations.removeValue(forKey: key)?.cancel()
+    coordinatorObservations.removeValue(forKey: stackID)?.cancel()
   }
 
   // MARK: - 打开媒体详情
@@ -342,10 +362,16 @@ class MediaActionHandler: ObservableObject {
     )
   }
 
-  func searchResourcesTargetUsingDefaultSites(for item: MediaInfo) async -> ResourceSearchRequest? {
+  func searchResourcesTargetUsingDefaultSites(
+    for item: MediaInfo,
+    source: MediaActionSource? = nil
+  ) async -> ResourceSearchRequest? {
+    guard source?.isCurrent ?? true else { return nil }
     let snapshot = apiService.sessionSnapshot()
     let sites = await SystemViewModel.normalizedDefaultSearchSitesString(apiService: apiService)
-    guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return nil }
+    guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
+      source?.isCurrent ?? true
+    else { return nil }
     return searchResourcesTarget(for: item, sites: sites)
   }
 
@@ -369,26 +395,108 @@ class MediaActionHandler: ObservableObject {
     )
   }
 
-  /// 快捷入口共用：可选识别、默认站点、标题回退都属于同一次动作。
+  /// 快捷入口共用：外部身份查询与可选 TMDB 识别共用同一段识别进度，并在读取默认站点前结束，
+  /// 避免拿到现成编号后仍把站点接口耗时显示成「正在识别媒体信息」。
   func subtitleSearchRequestUsingDefaultSites(
     for item: MediaInfo, recognizeIfNeeded: Bool = false,
+    resolveIdentity: (@MainActor () async -> MediaInfo?)? = nil,
+    source: MediaActionSource? = nil,
     attempt: MediaActionAttempt? = nil
   ) async -> SubtitleSearchRequest? {
-    guard apiService.canAccess(.search), SubtitleSearchRequest.supportsSubtitleSearch(item) else { return nil }
+    guard apiService.canAccess(.search), SubtitleSearchRequest.supportsSubtitleSearch(item),
+      isActionActive(source: source, attempt: attempt)
+    else { return nil }
     let snapshot = apiService.sessionSnapshot()
+    var resolvedItem = item
     var target = item
-    if recognizeIfNeeded, item.identity == nil,
+    if let resolveIdentity {
+      let ownedAttempt = attempt == nil ? beginRecognition(source: source) : nil
+      let activeAttempt = attempt ?? ownedAttempt
+      defer {
+        if let ownedAttempt { endRecognition(ownedAttempt) }
+      }
+      guard isActionActive(source: source, attempt: activeAttempt) else { return nil }
+      if let resolved = await resolveIdentity() {
+        resolvedItem = resolved
+        target = resolved
+      }
+      guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
+        isActionActive(source: source, attempt: activeAttempt)
+      else { return nil }
+      guard SubtitleSearchRequest.supportsSubtitleSearch(resolvedItem) else { return nil }
+      if recognizeIfNeeded, resolvedItem.identity == nil,
+        let recognized = await getTMDBJumpTarget(
+          for: resolvedItem, notifyWhenUnrecognized: false, useSharedMapping: false,
+          source: source, attempt: activeAttempt)
+      {
+        target = recognized
+      }
+    } else if recognizeIfNeeded, item.identity == nil,
       let recognized = await getTMDBJumpTarget(
         for: item, notifyWhenUnrecognized: false, useSharedMapping: false,
-        attempt: attempt)
+        source: source, attempt: attempt)
     {
       target = recognized
     }
-    guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return nil }
+    guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
+      isActionActive(source: source, attempt: attempt)
+    else { return nil }
     let sites = await SystemViewModel.normalizedDefaultSubtitleSearchSitesString(apiService: apiService)
-    guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return nil }
+    guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
+      isActionActive(source: source, attempt: attempt)
+    else { return nil }
     return subtitleSearchRequest(for: target, sites: sites)
-      ?? Self.titleSubtitleSearchRequest(keyword: item.title ?? "", sites: sites)
+      ?? Self.titleSubtitleSearchRequest(keyword: resolvedItem.title ?? "", sites: sites)
+  }
+
+  /// 媒体服务器条目（「最近添加」「继续观看」）搜索前识别：
+  /// 外部身份查询与 TMDB 识别共用同一段识别进度，返回前立刻结束；
+  /// 这样后续读取默认站点时不再把站点接口耗时显示成「正在识别媒体信息」。
+  func recognizeMediaServerTarget(
+    for item: MediaInfo,
+    resolveIdentity: (@MainActor () async -> MediaInfo?)? = nil,
+    notifyWhenUnrecognized: Bool = false,
+    useSharedMapping: Bool = false,
+    source: MediaActionSource? = nil,
+    sessionSnapshot: APIServiceSessionSnapshot? = nil
+  ) async -> (info: MediaInfo, target: MediaInfo?) {
+    guard isActionActive(source: source) else { return (item, nil) }
+    let snapshot = sessionSnapshot ?? apiService.sessionSnapshot()
+    var resolvedInfo = item
+    if let resolveIdentity {
+      let attempt = beginRecognition(source: source)
+      defer { endRecognition(attempt) }
+      guard isActionActive(source: source, attempt: attempt) else { return (resolvedInfo, nil) }
+      if let resolved = await resolveIdentity() {
+        resolvedInfo = resolved
+      }
+      // 期间换了账号或离开了原页面就终止整个操作：不能拿旧动作继续向后端发识别请求。
+      guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
+        isActionActive(source: source, attempt: attempt)
+      else {
+        return (resolvedInfo, nil)
+      }
+      let target = await getTMDBJumpTarget(
+        for: resolvedInfo,
+        notifyWhenUnrecognized: notifyWhenUnrecognized,
+        useSharedMapping: useSharedMapping,
+        source: source,
+        attempt: attempt
+      )
+      return (resolvedInfo, target)
+    }
+    guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
+      isActionActive(source: source)
+    else {
+      return (resolvedInfo, nil)
+    }
+    let target = await getTMDBJumpTarget(
+      for: resolvedInfo,
+      notifyWhenUnrecognized: notifyWhenUnrecognized,
+      useSharedMapping: useSharedMapping,
+      source: source
+    )
+    return (resolvedInfo, target)
   }
 
   static func titleSubtitleSearchRequest(keyword: String, sites: String?) -> SubtitleSearchRequest? {
@@ -421,14 +529,9 @@ class MediaActionHandler: ObservableObject {
     useSharedMapping: Bool = true,
     mappingMedia: MediaInfo? = nil,
     routeSourceSeason: Int? = nil,
+    source: MediaActionSource? = nil,
     attempt: MediaActionAttempt? = nil
   ) async -> MediaInfo? {
-    let actionAttempt = attempt ?? beginRecognition(source: nil)
-    let ownsAttempt = attempt == nil
-    defer {
-      if ownsAttempt { endRecognition(actionAttempt) }
-    }
-
     let snapshot = apiService.sessionSnapshot()
     let validTargetTmdbId = MediaIdentifier.validNumericIdentifier(targetTmdbId)
     let validItemTmdbId = MediaIdentifier.validNumericIdentifier(item.tmdb_id)
@@ -443,7 +546,25 @@ class MediaActionHandler: ObservableObject {
       tmdbIdToUse = validTargetTmdbId
     }
 
+    var ownedAttempt: MediaActionAttempt?
+    defer {
+      if let ownedAttempt { endRecognition(ownedAttempt) }
+    }
+    var actionAttempt = attempt
+
+    guard isActionActive(source: source, attempt: actionAttempt) else { return nil }
+
     if tmdbIdToUse == nil {
+      let title = item.title?.trimmingCharacters(in: .whitespaces) ?? ""
+      // 只有真正需要发映射或名称识别请求时才激活识别进度，避免同步快速路径触发状态抖动。
+      guard useSharedMapping || !title.isEmpty else { return nil }
+      if actionAttempt == nil {
+        let created = beginRecognition(source: source)
+        ownedAttempt = created
+        actionAttempt = created
+      }
+      guard isActionActive(source: source, attempt: actionAttempt) else { return nil }
+
       // 先用映射关系；映射没有结果（含查找失败）时，照旧按名称识别。
       if useSharedMapping {
         do {
@@ -451,16 +572,20 @@ class MediaActionHandler: ObservableObject {
           if let target = try await Self.mappedTMDBTarget(
             for: mappingItem, apiService: apiService)
           {
-            guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return nil }
+            guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
+              isActionActive(source: source, attempt: actionAttempt)
+            else { return nil }
             return target.target
           }
         } catch {
           return nil
         }
+        guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
+          isActionActive(source: source, attempt: actionAttempt)
+        else { return nil }
       }
 
       // 无标题且映射未命中，不属于"媒体不存在"，直接返回不弹提示。
-      let title = item.title?.trimmingCharacters(in: .whitespaces) ?? ""
       guard !title.isEmpty else { return nil }
       do {
         tmdbIdToUse = try await apiService.cachedRecognizedTmdbId(
@@ -474,7 +599,7 @@ class MediaActionHandler: ObservableObject {
         // 网络/后端/解码失败不是"媒体不存在"：不弹「未识别」，改为提示识别失败，用户可以再按一次重试。
         Logger.error("TMDB 识别失败: \(error)")
         if notifyWhenUnrecognized, apiService.isSessionUnchanged(from: snapshot),
-          !Task.isCancelled, actionAttempt.canPublish
+          !Task.isCancelled, isActionActive(source: source, attempt: actionAttempt)
         {
           tmdbRecognitionFailureCount &+= 1
         }
@@ -482,12 +607,14 @@ class MediaActionHandler: ObservableObject {
       }
     }
 
-    guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return nil }
+    guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
+      isActionActive(source: source, attempt: actionAttempt)
+    else { return nil }
 
     guard let tmdbId = tmdbIdToUse else {
-      // 识别确实无匹配。但「搜索资源」这类调用方会自愈为标题搜索，弹窗只会拦住用户（F-122）。
+      // 识别确实无匹配。「搜索资源」这类调用方会自愈为标题搜索，不弹提示以免拦住跳转。
       // 旧动作在离页或切换 Tab 后才返回时，不能再把弹窗补到新页面上。
-      if notifyWhenUnrecognized, actionAttempt.canPublish {
+      if notifyWhenUnrecognized, isActionActive(source: source, attempt: actionAttempt) {
         showTMDBNotFoundAlert = true
       }
       return nil
