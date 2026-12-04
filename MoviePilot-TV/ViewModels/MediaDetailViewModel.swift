@@ -1350,11 +1350,15 @@ class MediaDetailViewModel: ObservableObject {
     else { return nil }
     let tmdbSeason = tmdbType == "tv" ? season : nil
     if tmdbType == "tv", tmdbSeason == nil { return nil }
-    guard let doubanID = await apiService.confirmedSourceID(
+    guard let source = await apiService.confirmedSource(
       source: "douban", tmdbType: tmdbType, tmdbID: tmdbID, tmdbSeason: tmdbSeason)
     else { return nil }
+    // 豆瓣接口和跳转按豆瓣条目自己的类型：跨类型关系（豆瓣剧集 ↔ TMDB 电影等）不能套用 TMDB 页的类型。
+    // 豆瓣条目是电影时不带季号。
+    let sourceMediaType = TMDBRouteOrigin.doubanMediaType(forSourceType: source.type) ?? mediaType
     return DoubanDiscussionResolution(
-      doubanID: doubanID, mediaType: mediaType, season: season, origin: .mapping)
+      doubanID: source.mediaID, mediaType: sourceMediaType,
+      season: sourceMediaType == "电影" ? nil : season, origin: .mapping)
   }
 
   /// 某一季的首播年：分季数据、剧目录、详情自带的季详情，谁有就用谁。

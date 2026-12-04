@@ -62,27 +62,6 @@ final class DoubanDirectTests: XCTestCase {
     XCTAssertTrue(DoubanDirectStubURLProtocol.calls.isEmpty)
   }
 
-  /// 同一个 IMDb ID 的并发反查只发一次请求，后到的调用等同一个结果。
-  func testConcurrentLookupsShareOneRequest() async throws {
-    DoubanDirectStubURLProtocol.enqueue(
-      status: 200, body: #"{"id":"https://api.douban.com/movie/1292052"}"#)
-    let gate = DispatchSemaphore(value: 0)
-    DoubanDirectStubURLProtocol.holdResponses(with: gate)
-    let lookup = makeLookup()
-
-    let first = Task { try await lookup.doubanID(forIMDbID: "tt0111161") }
-    while DoubanDirectStubURLProtocol.calls.isEmpty { await Task.yield() }
-    let second = Task { try await lookup.doubanID(forIMDbID: " tt0111161 ") }
-    try await Task.sleep(for: .milliseconds(50))
-    gate.signal()
-
-    let firstValue = try await first.value
-    let secondValue = try await second.value
-    XCTAssertEqual(firstValue, "1292052")
-    XCTAssertEqual(secondValue, "1292052")
-    XCTAssertEqual(DoubanDirectStubURLProtocol.calls.count, 1, "同一 IMDb ID 的在途请求合并")
-  }
-
   // MARK: - key 失效
 
   func testInvalidKeyFallsBackToNextKey() async throws {
@@ -199,7 +178,6 @@ private final class DoubanDirectStubURLProtocol: URLProtocol {
   nonisolated(unsafe) static var responses: [StubResponse] = []
   nonisolated(unsafe) static var transportError: URLError?
   nonisolated(unsafe) static var calls: [Call] = []
-  nonisolated(unsafe) static var responseGate: DispatchSemaphore?
 
   private static let lock = NSLock()
 
@@ -209,13 +187,6 @@ private final class DoubanDirectStubURLProtocol: URLProtocol {
     responses = []
     transportError = nil
     calls = []
-    responseGate = nil
-  }
-
-  static func holdResponses(with semaphore: DispatchSemaphore) {
-    lock.lock()
-    defer { lock.unlock() }
-    responseGate = semaphore
   }
 
   static func enqueue(status: Int, body: String) {
@@ -252,7 +223,6 @@ private final class DoubanDirectStubURLProtocol: URLProtocol {
 
   override func startLoading() {
     Self.record(Call(apiKey: Self.apiKey(in: request), method: request.httpMethod))
-    Self.responseGate?.wait(timeout: .now() + 1)
 
     if let error = Self.transportError {
       client?.urlProtocol(self, didFailWithError: error)

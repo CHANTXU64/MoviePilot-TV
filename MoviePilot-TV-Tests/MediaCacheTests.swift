@@ -140,6 +140,20 @@ final class MediaCacheTests: XCTestCase {
     XCTAssertEqual(stub.requestCount("/api/v1/media/search"), 1, "归一化后的类型共用同一结论")
   }
 
+  /// 空白年份按“没给年份”识别并共用同一条结论：首页卡片的年份可能是空串，不能因此认不出、
+  /// 也不能留一条“没认出”挡住其他入口。
+  func testNameRecognitionTreatsBlankYearAsMissing() async throws {
+    stubResponse(
+      "/api/v1/media/search",
+      #"{"success":true,"data":[{"tmdb_id":301,"title":"无年份剧","original_title":"无年份剧","type":"电视剧","year":"2019","media_source":"themoviedb","media_id":"301"}]}"#
+    )
+    let blank = try await service.cachedRecognizedTmdbId(title: " 无年份剧 ", year: " ", type: "电视剧")
+    let missing = try await service.cachedRecognizedTmdbId(title: "无年份剧", year: nil, type: "电视剧")
+    XCTAssertEqual(blank, 301)
+    XCTAssertEqual(missing, 301)
+    XCTAssertEqual(stub.requestCount("/api/v1/media/search"), 1)
+  }
+
   func testNameRecognitionFailureIsNotCached() async throws {
     stubResponse("/api/v1/media/search", #"{"success":false,"message":"search failed"}"#, statusCode: 500)
     stubResponse("/api/v1/media/recognize", #"{"success":false,"message":"recognize failed"}"#, statusCode: 500)

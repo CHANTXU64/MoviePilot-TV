@@ -84,15 +84,22 @@ actor MediaMappingStore {
     return record.mapping
   }
 
-  /// 从已确认的 TMDB 条目反查来源编号：同一反向键下有两个以上不同来源编号时不返回（有冲突就不用）。
-  func confirmedSourceID(
+  /// 反查得到的来源条目：编号和来源侧类型（movie / tv）。来源类型可能和 TMDB 类型不同
+  /// （例如豆瓣按剧集收录、TMDB 按电影收录），豆瓣接口和跳转要用来源类型。
+  nonisolated struct ConfirmedSource: Equatable, Sendable {
+    let mediaID: String
+    let type: String
+  }
+
+  /// 从已确认的 TMDB 条目反查来源条目：同一反向键下有两个以上不同来源条目（编号或类型不同）时不返回（有冲突就不用）。
+  func confirmedSource(
     source: String, tmdbType: String, tmdbID: Int, tmdbSeason: Int?, serverKey: String
-  ) -> String? {
+  ) -> ConfirmedSource? {
     loadIfNeeded()
     guard let reverseKey = Self.reverseKey(tmdbType: tmdbType, tmdbID: tmdbID, tmdbSeason: tmdbSeason),
       let forwardKeys = reverseIndex[serverKey]?[reverseKey], !forwardKeys.isEmpty
     else { return nil }
-    var sourceIDs = Set<String>()
+    var sources: [ConfirmedSource] = []
     for forwardKey in forwardKeys {
       guard let record = servers?[serverKey]?[forwardKey], isLive(record) else { continue }
       let mapping = record.mapping
@@ -104,9 +111,10 @@ actor MediaMappingStore {
       else { continue }
       // 电影只按 TMDB 编号登记；剧集还要求确认季一致，整剧关系不能被某一季的反查命中。
       if tmdbType == "tv", mapping.tmdb_season != tmdbSeason { continue }
-      sourceIDs.insert(mapping.media_id)
+      let candidate = ConfirmedSource(mediaID: mapping.media_id, type: mapping.type)
+      if !sources.contains(candidate) { sources.append(candidate) }
     }
-    return sourceIDs.count == 1 ? sourceIDs.first : nil
+    return sources.count == 1 ? sources.first : nil
   }
 
   // MARK: - 写入
@@ -165,6 +173,8 @@ actor MediaMappingStore {
 
   /// 立即写盘。正常写入延迟 2 秒合并；测试和退出前可以直接调用。
   func flush() {
+    // 手动写盘时撤掉排队中的延迟写盘，免得 2 秒后重复写、或清掉之后新排的那一次。
+    saveTask?.cancel()
     saveTask = nil
     guard let fileURL else { return }
     loadIfNeeded()
@@ -209,7 +219,13 @@ actor MediaMappingStore {
   private func scheduleSave() {
     guard saveTask == nil, fileURL != nil else { return }
     saveTask = Task {
-      try? await Task.sleep(for: .seconds(2))
+      do {
+        try await Task.sleep(for: .seconds(2))
+      } catch {
+        return
+      }
+      // sleep 已经结束、还没轮到执行时被手动 flush() 撤掉：不再写，也不去动之后新排的那次写盘。
+      guard !Task.isCancelled else { return }
       await self.flush()
     }
   }
@@ -231,6 +247,10 @@ actor MediaMappingStore {
   }
 
   private func trimToCapacity(_ records: inout [String: Record]) {
+    guard records.count > capacityPerServer else { return }
+    // 先清过期的：1 小时的分季回退保存得晚，但不能因此挤掉更早保存、仍在 30 天内的确认关系。
+    let current = now()
+    records = records.filter { isLive($0.value, at: current) }
     let overflow = records.count - capacityPerServer
     guard overflow > 0 else { return }
     let oldest = records.sorted { $0.value.savedAt < $1.value.savedAt }.prefix(overflow)

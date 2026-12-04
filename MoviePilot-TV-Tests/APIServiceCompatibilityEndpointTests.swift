@@ -2636,12 +2636,12 @@ final class MediaMappingTests: XCTestCase {
     let season = try await service.fetchMediaMapping(
       identity: identity, type: "电视剧", season: 2)
     XCTAssertEqual(season?.tmdb_season, 4)
-    let seasonOne = await service.confirmedSourceID(
+    let seasonOne = await service.confirmedSource(
       source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 1)
-    let seasonFour = await service.confirmedSourceID(
+    let seasonFour = await service.confirmedSource(
       source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 4)
     XCTAssertNil(seasonOne)
-    XCTAssertEqual(seasonFour, "123")
+    XCTAssertEqual(seasonFour?.mediaID, "123")
   }
 
   /// 确认关系按服务器隔离、不按账号：同一台服务器换账号继续用，换服务器要重新查。
@@ -2746,7 +2746,7 @@ final class MediaMappingTests: XCTestCase {
     XCTAssertEqual(target.season, 3)
     XCTAssertEqual(target.tmdbSeasonHint, 3)
 
-    let reverse = await service.confirmedSourceID(
+    let reverse = await service.confirmedSource(
       source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 3)
     XCTAssertNil(reverse, "整剧回包里的季号不能当反查证据")
   }
@@ -2774,7 +2774,7 @@ final class MediaMappingTests: XCTestCase {
     await stub.setMediaMappingResponse(Data(#"{"success":true,"data":null}"#.utf8))
     let gated = try await service.fetchMediaMapping(
       identity: identity, type: "电视剧", season: 2)
-    let reverse = await service.confirmedSourceID(
+    let reverse = await service.confirmedSource(
       source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 3)
     XCTAssertNil(gated)
     XCTAssertNil(reverse)

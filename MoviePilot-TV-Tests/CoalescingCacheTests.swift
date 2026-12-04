@@ -871,13 +871,13 @@ final class CoalescingCacheTests: XCTestCase {
   }
 
   /// 只删一个键，不影响其他键，也不推进代际。
-  func testInvalidateKeyOnlyDropsThatKeysValue() async throws {
+  func testRemoveCachedValueOnlyDropsThatKeysValue() async throws {
     let cache = CoalescingCache<String, String>(ttl: 60, capacity: 10)
     let probe = LoadProbe()
 
     _ = try await cache.value(for: "a", validate: {}, load: countingLoad("a1", probe: probe))
     _ = try await cache.value(for: "b", validate: {}, load: countingLoad("b1", probe: probe))
-    cache.invalidate(key: "a")
+    cache.removeCachedValue(forKey: "a")
 
     let a = try await cache.value(for: "a", validate: {}, load: countingLoad("a2", probe: probe))
     let b = try await cache.value(for: "b", validate: {}, load: countingLoad("b2", probe: probe))

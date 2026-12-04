@@ -105,7 +105,7 @@ final class MediaMappingStoreTests: XCTestCase {
     let afterExpiry = await store.confirmedMapping(
       forwardKey: forwardKey(), serverKey: mappingServerA)
     XCTAssertNil(afterExpiry)
-    let reverseAfterExpiry = await store.confirmedSourceID(
+    let reverseAfterExpiry = await store.confirmedSource(
       source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 3, serverKey: mappingServerA)
     XCTAssertNil(reverseAfterExpiry)
   }
@@ -146,13 +146,13 @@ final class MediaMappingStoreTests: XCTestCase {
     let store = makeStore()
     await record(store, mapping())
 
-    let hit = await store.confirmedSourceID(
+    let hit = await store.confirmedSource(
       source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 3, serverKey: mappingServerA)
-    let otherSeason = await store.confirmedSourceID(
+    let otherSeason = await store.confirmedSource(
       source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 2, serverKey: mappingServerA)
-    let wholeShow = await store.confirmedSourceID(
+    let wholeShow = await store.confirmedSource(
       source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: nil, serverKey: mappingServerA)
-    XCTAssertEqual(hit, "123")
+    XCTAssertEqual(hit?.mediaID, "123")
     XCTAssertNil(otherSeason)
     XCTAssertNil(wholeShow)
   }
@@ -164,7 +164,7 @@ final class MediaMappingStoreTests: XCTestCase {
 
     let forward = await store.confirmedMapping(
       forwardKey: forwardKey(season: nil), serverKey: mappingServerA)
-    let reverse = await store.confirmedSourceID(
+    let reverse = await store.confirmedSource(
       source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 3, serverKey: mappingServerA)
     XCTAssertEqual(forward, wholeShow)
     XCTAssertNil(reverse, "整剧关系不进反向索引，不能当成某一季的对应")
@@ -177,7 +177,7 @@ final class MediaMappingStoreTests: XCTestCase {
     await record(store, mapping, mediaID: "123", season: 2)
 
     let forward = await store.confirmedMapping(forwardKey: forwardKey(), serverKey: mappingServerA)
-    let reverse = await store.confirmedSourceID(
+    let reverse = await store.confirmedSource(
       source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 3, serverKey: mappingServerA)
     XCTAssertEqual(forward, mapping, "正查仍能拿到整剧关系")
     XCTAssertNil(reverse, "回显不是请求的那一季，不能当成分季确认")
@@ -191,7 +191,7 @@ final class MediaMappingStoreTests: XCTestCase {
 
     let forward = await store.confirmedMapping(
       forwardKey: forwardKey(season: nil), serverKey: mappingServerA)
-    let reverse = await store.confirmedSourceID(
+    let reverse = await store.confirmedSource(
       source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 3, serverKey: mappingServerA)
     XCTAssertEqual(forward, mapping, "正向仍可用它做选季提示")
     XCTAssertNil(reverse, "没有分季证据，不能反查选定某一季的豆瓣条目")
@@ -203,9 +203,9 @@ final class MediaMappingStoreTests: XCTestCase {
     let mapping = mapping(season: 2, tmdbSeason: 3)
     await record(store, mapping, season: nil)
 
-    let reverse = await store.confirmedSourceID(
+    let reverse = await store.confirmedSource(
       source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 3, serverKey: mappingServerA)
-    XCTAssertEqual(reverse, "123")
+    XCTAssertEqual(reverse?.mediaID, "123")
   }
 
   /// 明确确认的第 0 季仍进反向索引。
@@ -214,9 +214,9 @@ final class MediaMappingStoreTests: XCTestCase {
     let mapping = mapping(season: 0, tmdbSeason: 0)
     await record(store, mapping, season: 0)
 
-    let reverse = await store.confirmedSourceID(
+    let reverse = await store.confirmedSource(
       source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 0, serverKey: mappingServerA)
-    XCTAssertEqual(reverse, "123")
+    XCTAssertEqual(reverse?.mediaID, "123")
   }
 
   func testMovieRelationUsesUnseasonedReverseKey() async {
@@ -224,9 +224,9 @@ final class MediaMappingStoreTests: XCTestCase {
     let movie = mapping(type: "movie", season: nil, tmdbType: "movie", tmdbSeason: nil)
     await record(store, movie, mediaType: "movie", season: nil)
 
-    let hit = await store.confirmedSourceID(
+    let hit = await store.confirmedSource(
       source: "douban", tmdbType: "movie", tmdbID: 456, tmdbSeason: nil, serverKey: mappingServerA)
-    XCTAssertEqual(hit, "123")
+    XCTAssertEqual(hit?.mediaID, "123")
   }
 
   func testConflictingSourceIDsAreNotUsedInReverse() async {
@@ -235,7 +235,7 @@ final class MediaMappingStoreTests: XCTestCase {
     await record(
       store, mapping(mediaID: "456", season: 3), mediaID: "456", season: 3)
 
-    let conflicted = await store.confirmedSourceID(
+    let conflicted = await store.confirmedSource(
       source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 3, serverKey: mappingServerA)
     XCTAssertNil(conflicted, "同一反向键下有两个不同编号时不猜")
   }
@@ -245,12 +245,12 @@ final class MediaMappingStoreTests: XCTestCase {
     await record(store, mapping())
     await record(store, mapping(tmdbID: 789))
 
-    let oldTarget = await store.confirmedSourceID(
+    let oldTarget = await store.confirmedSource(
       source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 3, serverKey: mappingServerA)
-    let newTarget = await store.confirmedSourceID(
+    let newTarget = await store.confirmedSource(
       source: "douban", tmdbType: "tv", tmdbID: 789, tmdbSeason: 3, serverKey: mappingServerA)
     XCTAssertNil(oldTarget)
-    XCTAssertEqual(newTarget, "123")
+    XCTAssertEqual(newTarget?.mediaID, "123")
   }
 
   func testRelationsThatDoNotEchoTheRequestAreNotRecorded() async {
@@ -270,9 +270,51 @@ final class MediaMappingStoreTests: XCTestCase {
     // 同一个豆瓣条目的另一季也确认到同一 TMDB 季：编号相同，仍可用。
     await record(store, mapping(mediaID: "123", season: 3), mediaID: "123", season: 3)
 
-    let hit = await store.confirmedSourceID(
+    let hit = await store.confirmedSource(
       source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 3, serverKey: mappingServerA)
-    XCTAssertEqual(hit, "123")
+    XCTAssertEqual(hit?.mediaID, "123")
+  }
+
+  /// 跨类型关系（豆瓣剧集 → TMDB 电影）：反查带回来源自己的类型，豆瓣接口按它拼地址。
+  func testReverseLookupReturnsTheSourceType() async {
+    let store = makeStore()
+    let crossType = mapping(type: "tv", season: nil, tmdbType: "movie", tmdbSeason: nil)
+    await record(store, crossType, season: nil)
+
+    let hit = await store.confirmedSource(
+      source: "douban", tmdbType: "movie", tmdbID: 456, tmdbSeason: nil, serverKey: mappingServerA)
+    XCTAssertEqual(hit, MediaMappingStore.ConfirmedSource(mediaID: "123", type: "tv"))
+  }
+
+  /// 同一编号按两种类型确认到同一 TMDB 电影：分不清该用哪种类型，按冲突处理。
+  func testSameSourceIDWithDifferentTypesIsAConflict() async {
+    let store = makeStore()
+    await record(
+      store, mapping(type: "tv", season: nil, tmdbType: "movie", tmdbSeason: nil), season: nil)
+    await record(
+      store, mapping(type: "movie", season: nil, tmdbType: "movie", tmdbSeason: nil),
+      mediaType: "movie", season: nil)
+
+    let hit = await store.confirmedSource(
+      source: "douban", tmdbType: "movie", tmdbID: 456, tmdbSeason: nil, serverKey: mappingServerA)
+    XCTAssertNil(hit)
+  }
+
+  /// 超出容量时先清过期记录：保存得晚但已过期的分季回退，不能挤掉更早保存、仍有效的确认关系。
+  func testCapacityDropsExpiredRecordsBeforeEvictingLiveOnes() async {
+    let store = makeStore(capacityPerServer: 2)
+    await record(store, mapping(mediaID: "1"), mediaID: "1")
+    clock.now = clock.now.addingTimeInterval(10)
+    await record(store, mapping(mediaID: "2", season: nil, tmdbSeason: nil), mediaID: "2")
+    clock.now = clock.now.addingTimeInterval(2 * 3600)
+    await record(store, mapping(mediaID: "3"), mediaID: "3")
+
+    let first = await store.confirmedMapping(
+      forwardKey: forwardKey(mediaID: "1"), serverKey: mappingServerA)
+    let third = await store.confirmedMapping(
+      forwardKey: forwardKey(mediaID: "3"), serverKey: mappingServerA)
+    XCTAssertEqual(first, mapping(mediaID: "1"), "仍有效的确认关系保留")
+    XCTAssertEqual(third, mapping(mediaID: "3"))
   }
 
   // MARK: - 分季回退
@@ -307,11 +349,11 @@ final class MediaMappingStoreTests: XCTestCase {
 
     let stored = await store.confirmedMapping(
       forwardKey: forwardKey(season: 2), serverKey: mappingServerA)
-    let seasonFour = await store.confirmedSourceID(
+    let seasonFour = await store.confirmedSource(
       source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 4, serverKey: mappingServerA)
     XCTAssertEqual(returned, confirmed)
     XCTAssertEqual(stored, confirmed)
-    XCTAssertEqual(seasonFour, "123")
+    XCTAssertEqual(seasonFour?.mediaID, "123")
 
     clock.now = clock.now.addingTimeInterval(3601)
     let afterAnHour = await store.confirmedMapping(
@@ -345,7 +387,7 @@ final class MediaMappingStoreTests: XCTestCase {
       forwardKey: forwardKey(season: 2), serverKey: mappingServerA)
     let wholeShowKey = await store.confirmedMapping(
       forwardKey: forwardKey(season: nil), serverKey: mappingServerA)
-    let seasonThree = await store.confirmedSourceID(
+    let seasonThree = await store.confirmedSource(
       source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: 3, serverKey: mappingServerA)
     XCTAssertEqual(seasonKey, corrected)
     XCTAssertEqual(wholeShowKey, unseasoned, "只写原查询键")

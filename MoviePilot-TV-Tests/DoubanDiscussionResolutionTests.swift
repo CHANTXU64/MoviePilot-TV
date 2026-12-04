@@ -2564,6 +2564,28 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertFalse(viewModel.hasDoubanComments)
   }
 
+  /// 跨类型确认关系（豆瓣剧集 → TMDB 电影）：反查后按豆瓣条目自己的类型请求短评，不套用 TMDB 页的“电影”。
+  func testCrossTypeMappingUsesTheDoubanSourceType() async throws {
+    setDoubanFeatureToggles(comments: true, recommendations: false)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    DoubanResolutionStubURLProtocol.mappingBody = Data(
+      #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":null,"tmdb_id":456,"tmdb_type":"movie","tmdb_season":null}}"#
+        .utf8)
+    let seeded = try await service.fetchMediaMapping(
+      identity: MediaIdentity(source: "douban", mediaId: "123"), type: "电视剧", season: nil)
+    XCTAssertEqual(seeded?.tmdb_type, "movie")
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(tmdb_id: 456, source: "themoviedb", title: "测试片", type: "电影")
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("跨类型反查短评") { viewModel.doubanCommentsPaginator.items.count == 1 }
+
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.first?.doubanID, "123")
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.first?.typeName, "电视剧")
+    XCTAssertTrue(lookups.recognitionCalls.isEmpty)
+  }
+
   /// 请求明确 S2、回包却是整剧（season: null）：`tmdb_season` 只是提示，不能当 S3 的分季确认。
   func testWholeShowEchoDoesNotResolveAReverseSeason() async throws {
     setDoubanFeatureToggles(comments: true, recommendations: false)

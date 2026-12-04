@@ -175,9 +175,10 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     latestFlights.removeAll()
   }
 
-  /// 只删掉这个键的缓存值。用于同一次查询已经有更新的确认结果时，清掉别的路径留下的未命中缓存；
-  /// 不影响其他键，也不推进代际：这个键在途的加载完成时仍按自己的结果写入。
-  func invalidate(key: Key) {
+  /// 只删掉这个键已经存下的值，不影响其他键，也不推进代际。
+  /// 和 `invalidateAll()` 不同：这个键在途的加载完成时仍会按自己的结果写入，不能用来阻止旧结果回写。
+  /// 只适合“有别的权威来源会先被读到”的场景（例如映射的未命中缓存，读取时先查确认关系）。
+  func removeCachedValue(forKey key: Key) {
     entries.removeValue(forKey: key)
   }
 

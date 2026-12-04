@@ -63,12 +63,7 @@ nonisolated final class DoubanDirectLookup: @unchecked Sendable {
     case .missing: return nil
     case nil: break
     }
-    // 同一个 IMDb ID 的在途反查合并成一次：后到的调用等前一次的结果，
-    // 避免先发后到的 404 把另一次已经拿到的命中覆盖成未命中。
-    let resolved = try await cache.resolve(for: normalized) {
-      try await self.request(normalized)
-    }
-    try Task.checkCancellation()
+    let resolved = try await request(normalized)
     await cache.store(resolved.map(DoubanDirectCache.Entry.found) ?? .missing, for: normalized)
     return resolved
   }
@@ -157,22 +152,9 @@ private actor DoubanDirectCache {
 
   private let capacity: Int
   private var records: [String: Record] = [:]
-  private var inFlight: [String: Task<String?, Error>] = [:]
 
   init(capacity: Int = 512) {
     self.capacity = capacity
-  }
-
-  /// 同一个键的在途请求只发一次，其他调用等同一个结果。
-  func resolve(
-    for key: String,
-    load: @escaping @Sendable () async throws -> String?
-  ) async throws -> String? {
-    if let task = inFlight[key] { return try await task.value }
-    let task = Task { try await load() }
-    inFlight[key] = task
-    defer { inFlight[key] = nil }
-    return try await task.value
   }
 
   func entry(for key: String) -> Entry? {
