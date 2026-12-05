@@ -39,6 +39,9 @@ struct HomeView: View {
                   }
                 }
                 .padding(.horizontal)
+                // 失败提示的退场必须瞬时：重试成功时焦点还停在「重试」上，
+                // 让它跟着行动画淡出会把焦点按在正在消失的视图里，新行要等动画结束才拿得到焦点。
+                .transition(.identity)
               }
 
               // 第1节：继续观看。这一行没有条目时不接标签栏下来的焦点，交给下面的行（条件见各行的 isFirstRow）。
@@ -82,6 +85,8 @@ struct HomeView: View {
                     }
                   }
                   .frame(maxWidth: .infinity, minHeight: 200)
+                  // 同上：重试成功后这块立即退场，焦点才能马上落到新插进来的行。
+                  .transition(.identity)
                 } else {
                   Text("暂无内容")
                     .font(.headline)

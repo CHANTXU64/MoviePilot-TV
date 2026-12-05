@@ -21,21 +21,48 @@ import SwiftUI
 /// }
 /// ```
 enum RowInsertionAnimation {
-  /// 与详情页头部按钮出现同一个时长和曲线（见 `MediaDetailView.heroButtonsAnimationKey`）。
-  static let animation = Animation.easeInOut(duration: 0.3)
+  /// 行让位的位移比头部按钮大（一整行高度），时长取 0.45s；曲线沿用
+  /// `MediaDetailView.heroButtonsAnimationKey` 那套 `easeInOut`，不引入第二种运动语言。
+  static let animation = Animation.easeInOut(duration: 0.45)
 
-  /// 出现时淡入；移除不带过渡。
+  /// 出现时延迟淡入；移除不带过渡。
   ///
-  /// 不加 `.move`：整行插到已有行上方时，新行从下方移入的轨迹会和正在下移的下一行完全重合、穿过去，
-  /// 行里还有 `scrollClipDisabled` 的内容，越界一多就穿帮。行头的胶囊位移动画靠 zIndex 遮住卡片，
-  /// 整行没有这层遮盖，不能套用同一写法。
+  /// 前 40% 保持透明，等下面的行让开再淡入：新行从最终位置开始显示，而下一行是从原位置逐帧下移，
+  /// 两段同时可见会在中间帧互相穿插。
   ///
-  /// 移除动画会把「焦点还停在正在消失的行上」的窗口从 0 拉到 0.3s，而详情页和媒体库页都没有
-  /// 行级焦点交接代码（焦点由系统重挑），所以移除保持瞬时，与 `SwiftfinPlayerAdapter` 揭开播放器同理。
+  /// 不用 `.move`：整行从下方移入会和正在下移的下一行同轨迹穿过去，行里还有 `scrollClipDisabled` 的内容。
+  /// 也不用 mask：mask 会把行永久裁到自己的边界，页头上移和卡片光晕本来要画出边界。
+  ///
+  /// 移除动画会把「焦点还停在正在消失的行上」的窗口从 0 拉到 0.45s，所以移除保持瞬时，
+  /// 与 `SwiftfinPlayerAdapter` 揭开播放器同理。
   static let transition = AnyTransition.asymmetric(
-    insertion: .opacity,
+    insertion: .modifier(
+      active: RowInsertionFade(fraction: 0),
+      identity: RowInsertionFade(fraction: 1)
+    ),
     removal: .identity
   )
+}
+
+/// 把插入进度映射成透明度：先让下方行让开，再淡入。
+private struct RowInsertionFade: ViewModifier, Animatable {
+  var fraction: CGFloat
+
+  var animatableData: CGFloat {
+    get { fraction }
+    set { fraction = newValue }
+  }
+
+  func body(content: Content) -> some View {
+    content.opacity(Self.opacity(for: fraction))
+  }
+
+  /// 前 40% 完全不显示（此时下一行还盖在它上面），之后线性淡入。
+  static func opacity(for fraction: CGFloat) -> CGFloat {
+    let fadeStart: CGFloat = 0.4
+    guard fraction > fadeStart else { return 0 }
+    return min(1, (fraction - fadeStart) / (1 - fadeStart))
+  }
 }
 
 /// 行是否存在的等值键：只收行 id，不收条目数量或内容。

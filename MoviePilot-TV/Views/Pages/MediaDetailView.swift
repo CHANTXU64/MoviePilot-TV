@@ -631,13 +631,19 @@ struct MediaDetailView: View {
   private var showsDoubanDiscussionRow: Bool { showsDoubanDiscussionSection }
   private var showsCreditsRow: Bool { creditKind != nil }
   private var showsDoubanRecommendationsRow: Bool {
-    viewModel.hasDoubanRecommendations && !viewModel.doubanRecommendPaginator.items.isEmpty
+    viewModel.hasDoubanRecommendations
+      && DetailMediaShelf.shows(viewModel.doubanRecommendPaginator)
   }
   private var showsSourceRecommendationsRow: Bool {
-    viewModel.hasSourceRecommendations && !viewModel.sourceRecommendPaginator.items.isEmpty
+    viewModel.hasSourceRecommendations
+      && DetailMediaShelf.shows(viewModel.sourceRecommendPaginator)
   }
-  private var showsRecommendationsRow: Bool { !viewModel.recommendPaginator.items.isEmpty }
-  private var showsSimilarRow: Bool { !viewModel.similarPaginator.items.isEmpty }
+  private var showsRecommendationsRow: Bool {
+    DetailMediaShelf.shows(viewModel.recommendPaginator)
+  }
+  private var showsSimilarRow: Bool {
+    DetailMediaShelf.shows(viewModel.similarPaginator)
+  }
 
   /// 第二页行存在性的动画键。只收「哪几行在」：行内追加卡片、图片加载完成都不改变它。
   private var contentRowKey: RowInsertionKey {
@@ -974,7 +980,7 @@ struct MediaDetailView: View {
                   .accessibilityHidden(isEntryLoading || locksContentPage)
                 }
                 // 后到的行（豆瓣评论、推荐等）插进来时让下面的行平滑让位。
-                // 挂在行容器上：插入和让位在同一个子树里，也和外层 0.6s 翻页动画分层。
+                // 挂在行容器上：插入和让位在同一个子树里，也和外层 0.5s 翻页动画分层。
                 .rowInsertionAnimation(contentRowKey)
               }
             }
@@ -2335,7 +2341,9 @@ struct MediaDetailView: View {
         // 否则实心胶囊会在滑动途中挡住头像；纯文字标题本来就画在卡片下面，效果与之一致。
         .zIndex(2)
       }
-      .transition(.opacity)
+      // 行首次出现和移除由下面的 reveal 机制决定（首行直接显示、首次淡入、移除瞬时）；
+      // 这里显式 identity，别让行容器的插入动画把它接管成一次过渡。
+      .transition(.identity)
       .focusLiftRow(cardImageSize: PersonCard.imageSize)
       // 行第一次真正出现在第二页时淡入；之后切换演员/职员、分页补位都不再重播。
       // Reduce Motion 下直接显示，不做透明度动画。还没显示时同时退出焦点和无障碍，
