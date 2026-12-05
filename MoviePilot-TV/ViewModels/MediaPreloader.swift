@@ -1156,10 +1156,12 @@ class MediaPreloader: ObservableObject {
       }
       .store(in: &cancellables)
     // 名称识别核对出认错：拿着这个结果的预载任务丢掉它，返回来源页再按 TMDB 时重新识别。
-    NotificationCenter.default.publisher(for: .nameRecognitionRejected, object: apiService)
+    NotificationCenter.default.publisher(for: .nameRecognitionRejected)
       .receive(on: DispatchQueue.main)
       .sink { [weak self] notification in
-        guard let self, let check = NameRecognitionCheck(rejectionNotification: notification) else { return }
+        guard let self,
+          let check = NameRecognitionCheck(rejectionNotification: notification, from: self.apiService)
+        else { return }
         for task in self.cache.values { task.discardRejectedNameRecognition(check) }
       }
       .store(in: &cancellables)

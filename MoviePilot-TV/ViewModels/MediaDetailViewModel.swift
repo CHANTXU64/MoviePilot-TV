@@ -208,9 +208,26 @@ class MediaDetailViewModel: ObservableObject {
   private var seasonOverride: Int?
   private var hasSeasonOverride = false
   /// 最近一次**有结论**的解析季（成功、确认没有、失败）。用来判断是否值得因换季重新解析。
-  private var lastResolutionSeason: Int?
+  /// 每次写入都清掉失败标记：标记只属于写入时的这一季。
+  private var lastResolutionSeason: Int? {
+    didSet { lastResolutionFailed = false }
+  }
+  /// `lastResolutionSeason` 这一季上次解析是出错（不是确认没有）。页面可能还显示着上一季或兜底条目，
+  /// 重新进入页面时据此再试一次。
+  private var lastResolutionFailed = false
   /// 正在解析的季；取消或完成后清空。用来区分「在途」和「已有结论」，取消后同一季仍可重试。
   private var resolvingSeason: Int?
+  /// 已经确认「这一季没有豆瓣条目」的季 → 结论时间。来源和识别都给出了结论后，
+  /// 同一季重入不再重跑解析；结论只沿用识别/映射未命中缓存的有效期（1 小时），
+  /// 缓存过期后允许再查一次。电影和无季号用 `nil` 作键。
+  private var missingDoubanSeasons: [Int?: Date] = [:]
+  /// 「查空」结论的有效期，与 `SessionCacheLifetime.mediaRecognitionMiss` / `mappingMiss` 一致。
+  private static let missingDoubanSourceLifetime: TimeInterval = 3600
+  /// 当前时间源：测试注入后可以验证成果有效期，生产用 `Date.init`。
+  private let now: () -> Date
+  /// 正在做的「确认映射」复查；切季或换目标时取消并替换，旧目标的结论不能吞掉新目标。
+  private var confirmedMappingRecheckTask: Task<Void, Never>?
+  private var confirmedMappingRecheckGeneration: UInt64 = 0
 
   /// 可变引用盒子：让分页器闭包读到解析结果，解析完成前是 nil（闭包按「取消」处理）。
   private final class DoubanSourceBox {
@@ -247,13 +264,15 @@ class MediaDetailViewModel: ObservableObject {
     apiService: APIService = .shared,
     doubanLookups: (any DoubanDiscussionLookups)? = nil,
     libraryItemHint: MediaServerItemRef? = nil,
-    libraryJumpSnapshot: LibraryJumpSnapshot? = nil
+    libraryJumpSnapshot: LibraryJumpSnapshot? = nil,
+    now: @escaping () -> Date = Date.init
   ) {
     self.detail = detail
     self.routeMedia = routeMedia ?? detail
     self.apiService = apiService
     self.libraryItemHint = libraryItemHint
     self.libraryJumpSnapshot = libraryJumpSnapshot
+    self.now = now
     self.doubanLookups = doubanLookups ?? DefaultDoubanDiscussionLookups(apiService: apiService)
     self.siteFilter = SiteFilterViewModel(apiService: apiService)
     let box = DetailBox(detail)
@@ -516,6 +535,11 @@ class MediaDetailViewModel: ObservableObject {
     return Paginator<MediaInfo>(
       threshold: 10,
       fetcher: { @MainActor [apiService, sourceBox, pinnedSourceBox] page in
+        // 入口条件中途失效（后端版本掉回门槛下）时按「取消」处理，和短评/影评分页器一致。
+        guard
+          DoubanDiscussionAvailability.supports(
+            backendVersion: apiService.settings?.BACKEND_VERSION)
+        else { throw CancellationError() }
         // 设置关掉按「取消」处理：返回空数组会被分页器当成成功到达终页。
         // 固定条目来自来源时不看开关；来自反向识别时才看推荐开关。
         if pinnedSourceBox.value == nil { pinnedSourceBox.value = sourceBox.value }
@@ -591,7 +615,8 @@ class MediaDetailViewModel: ObservableObject {
     guard hasMultipleSeasons,
       let season = (doubanSourceBox.value ?? lastResolvedDoubanSource)?.season
     else { return nil }
-    return "第\(season)季"
+    // 特别篇（第 0 季）与全 App 其他位置一致显示「特别篇」；负季号等非法值不显示。
+    return DoubanDiscussionAvailability.seasonPrefix(season)
   }
 
   /// 详情里可用于核对豆瓣候选的片名：原名、译名和别名。豆瓣搜索是包含匹配，必须逐个比对。
@@ -666,18 +691,42 @@ class MediaDetailViewModel: ObservableObject {
     // 详情自带且可直接使用的豆瓣条目可以先加载。
     if isWaitingForEpisodeSeason { return }
     if doubanSourceBox.value != nil {
+      let currentSeason = pageSeason()
       // 换季时开关关着、之后才打开：上次有结论的季和当前季不一致就补一次。
       // 和「最近一次有结论的季」比，不是和条目自带的季比：新季查不到时会保留上一季的条目，
       // 按条目的季比会每次都重新识别一遍；被取消的在途请求不算结论，重新打开开关后仍会重试。
       let seasonChanged =
         MediaDetailEpisodeSeasons.tmdbID(for: detail) != nil
-        && lastResolutionSeason != pageSeason()
+        && lastResolutionSeason != currentSeason
       if seasonChanged {
         startDoubanDiscussionResolution()
         return
       }
-      startDoubanCommentIfEnabled()
+      // 按当前展示的分类补齐，而不是固定只拉短评：重开开关时用户可能正停在「影评」，
+      // 只发短评会让影评留在 idle，视图一直显示「正在加载影评…」且没有重试入口。
+      startDoubanDiscussionIfNeeded(doubanDiscussionKind)
       startDoubanRecommendIfNeeded()
+      // 这一季查空或出错、页面展示的是别处的条目（沿用上一季，或详情给的是不分季兜底条目）：
+      // 有效查空只复查本地映射；出错、查空已过期或这一季现在有了来源则重新解析。
+      // 不按展示条目的季号判断：豆瓣详情页的剧集没有选中季、条目却标着第 1 季，每次重入都会清空评论重拉。
+      if missingDoubanSeasons[currentSeason] != nil || lastResolutionFailed {
+        if hasCurrentDoubanSource(season: currentSeason)
+          || !hasConcludedMissingDoubanSource(for: currentSeason)
+        {
+          startDoubanDiscussionResolution()
+        } else {
+          recheckConfirmedDoubanMappingIfNeeded(season: currentSeason)
+        }
+      }
+      return
+    }
+    // 这一季已经确认没有豆瓣条目，且现在也没有新的可用来源：每次返回页面不重跑识别
+    // （失败仍可重试，见下方）。补全后的详情带来了豆瓣 ID 时，上面的来源判断会把它放行。
+    let season = pageSeason()
+    if hasConcludedMissingDoubanSource(for: season), !hasCurrentDoubanSource(season: season) {
+      // 别的入口可能刚确认了 TMDB → 豆瓣映射：重入时读一次本地确认关系，命中就重新解析；
+      // 没命中保持隐藏，不翻 loading 状态（Hero 按钮不闪）。
+      recheckConfirmedDoubanMappingIfNeeded(season: season)
       return
     }
     startDoubanDiscussionResolution()
@@ -969,14 +1018,6 @@ class MediaDetailViewModel: ObservableObject {
     runDoubanDiscussionFirstPage(kind)
   }
 
-  /// 评论开关打开、或当前条目来自来源时才拉短评第一页（推荐单独走 `startDoubanRecommendIfNeeded`）。
-  private func startDoubanCommentIfEnabled() {
-    guard let source = doubanSourceBox.value,
-      source.origin == .route || SystemViewModel.shouldShowDoubanCommentsInDetail
-    else { return }
-    startDoubanDiscussionIfNeeded(.comment)
-  }
-
   /// 豆瓣推荐：固定条目来自来源时直接加载；来自反向识别时看推荐开关。
   /// 同一份详情只发起一次，重置后再来。
   private func startDoubanRecommendIfNeeded() {
@@ -1062,6 +1103,7 @@ class MediaDetailViewModel: ObservableObject {
     lastResolutionSeason = season
     resolvingSeason = nil
     doubanResolutionFailed = false
+    missingDoubanSeasons.removeValue(forKey: season)
     doubanSourceBox.value = resolution
     lastResolvedDoubanSource = resolution
     hasDoubanDiscussionSource = true
@@ -1099,7 +1141,8 @@ class MediaDetailViewModel: ObservableObject {
   /// 解析豆瓣条目：详情自带 → IMDb 直查 → 后端名称识别。成功后才拉评论第一页。
   /// 只在详情页进入后执行，预载链路不调用。
   private func startDoubanDiscussionResolution() {
-    guard doubanResolutionTask == nil else { return }
+    // 所有解析都经过这里：版本和开关在这里统一拦，映射复查等路径不用各自再查。
+    guard doubanResolutionTask == nil, canResolveDoubanSources else { return }
     let season = pageSeason()
     // 首次加载、换季、重新激活、重试共用同一份准入判断。
     guard canStartDoubanResolution(season: season) else { return }
@@ -1130,14 +1173,24 @@ class MediaDetailViewModel: ObservableObject {
       case .stale:
         return
       case .resolved(let resolution):
+        self.missingDoubanSeasons.removeValue(forKey: season)
         self.lastResolutionSeason = season
         self.applyResolvedDoubanDiscussion(resolution)
       case .notFound:
         self.lastResolutionSeason = season
         self.doubanResolutionFailed = false
         self.handleMissingDoubanResolution()
+        // 结论属于「当前选中季」：只有页面上剩下的条目就是这一季自己的条目时才不记。
+        // 详情给的未分季兜底条目、保留的上一季条目都不算这一季的专属条目，仍要记下来。
+        let hasOwnSeasonSource = self.doubanSourceBox.value.map { $0.season == season } ?? false
+        if !hasOwnSeasonSource {
+          self.missingDoubanSeasons[season] = self.now()
+        }
       case .failed:
+        // 出错不是「确认没有」：下次进入页面仍可自动重试，不能记成无条目。
+        self.missingDoubanSeasons.removeValue(forKey: season)
         self.lastResolutionSeason = season
+        self.lastResolutionFailed = true
         self.doubanResolutionFailed = true
         self.handleMissingDoubanResolution()
       }
@@ -1171,7 +1224,7 @@ class MediaDetailViewModel: ObservableObject {
         current.doubanID == fallback.doubanID
       {
         doubanResolutionFailed = false
-        startDoubanCommentIfEnabled()
+        startDoubanDiscussionIfNeeded(doubanDiscussionKind)
         startDoubanRecommendIfNeeded()
         return
       }
@@ -1182,7 +1235,7 @@ class MediaDetailViewModel: ObservableObject {
       // 保留上一季的条目：这时也要补上评论/推荐加载（例如换季时短评开关是关的，
       // 解析查不到后回来，区块得能显示出来）。
       doubanResolutionFailed = false
-      startDoubanCommentIfEnabled()
+      startDoubanDiscussionIfNeeded(doubanDiscussionKind)
       startDoubanRecommendIfNeeded()
       return
     }
@@ -1198,11 +1251,76 @@ class MediaDetailViewModel: ObservableObject {
     hasDoubanRecommendationsSource = false
     hasRequestedDoubanRecommendations = false
     pinnedDoubanSourceBox.value = nil
-    doubanRecommendPaginator.cancel()
+    // 清空而不只是取消：条目已作废，旧推荐条目不能留在内存里被下一次页面读到。
+    doubanRecommendPaginator.clear()
     requestedDoubanKinds.removeAll()
     // 短评和影评一起失效：否则当前分类是影评时，视图会继续渲染上一季的旧影评，也看不到失败卡。
     doubanCommentsPaginator.clear()
     doubanReviewsPaginator.clear()
+  }
+
+  /// 这一季是否还有有效的「确认没有豆瓣条目」结论。电影用 `nil` 季。
+  /// 超过识别未命中缓存的有效期后按「没查过」处理，允许再查一次。
+  private func hasConcludedMissingDoubanSource(for season: Int?) -> Bool {
+    guard let concludedAt = missingDoubanSeasons[season] else { return false }
+    return now().timeIntervalSince(concludedAt) < Self.missingDoubanSourceLifetime
+  }
+
+  /// 当前页这一季是否已经有可用的豆瓣来源（来源条目或详情自带）。
+  /// 「确认没有」的结论只对当时的输入成立：详情后来补全了豆瓣 ID、或来源季晚到确认时，
+  /// 这一季重新变成可解析，不能被旧结论挡住。
+  private func hasCurrentDoubanSource(season: Int?) -> Bool {
+    if routeDoubanResolution(season: season) != nil { return true }
+    guard let mediaType = DoubanDiscussionAvailability.normalizedMediaType(detail.type) else {
+      return false
+    }
+    return detailDoubanResolution(mediaType: mediaType, season: season) != nil
+  }
+
+  /// 已确认「没有条目」的季重入时，读一次本地已确认的 TMDB → 豆瓣映射。
+  /// 映射可能在别的入口（豆瓣卡片 → TMDB、按需识别）刚被确认，不能继续用旧的空结论挡住评论。
+  /// 没命中时保持隐藏且不进入 loading，Hero 按钮不会因为这次复查闪转圈。
+  private func recheckConfirmedDoubanMappingIfNeeded(season: Int?) {
+    guard !isPopped, apiService.supportsSharedMediaMapping, allowsDoubanReverseRecognition else {
+      return
+    }
+    guard let tmdbType = Self.normalizedTMDBType(detail.type),
+      let tmdbID = MediaIdentifier.validNumericIdentifier(detail.tmdb_id)
+    else { return }
+    let tmdbSeason = tmdbType == "tv" ? season : nil
+    if tmdbType == "tv", tmdbSeason == nil { return }
+    let identity = detail.identity
+    // 新目标取代旧目标：前一季的复查还没回来时，不能挡住当前季的复查。
+    confirmedMappingRecheckTask?.cancel()
+    confirmedMappingRecheckGeneration &+= 1
+    let generation = confirmedMappingRecheckGeneration
+    confirmedMappingRecheckTask = Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer {
+        // 只有仍是当前这次复查时才清句柄；已被新目标替换时不能动新的任务。
+        if self.confirmedMappingRecheckGeneration == generation {
+          self.confirmedMappingRecheckTask = nil
+        }
+      }
+      let source = await self.apiService.confirmedSource(
+        source: "douban", tmdbType: tmdbType, tmdbID: tmdbID, tmdbSeason: tmdbSeason)
+      // 复查期间页面可能换了媒体、换了季、又发起了新的复查或已出栈：结论只归当时的目标。
+      guard !Task.isCancelled, source != nil, !self.isPopped,
+        self.confirmedMappingRecheckGeneration == generation,
+        self.detail.identity == identity, self.pageSeason() == season,
+        self.hasConcludedMissingDoubanSource(for: season),
+        !self.hasCurrentDoubanSource(season: season)
+      else { return }
+      self.startDoubanDiscussionResolution()
+    }
+  }
+
+  /// 详情自带、未标季的豆瓣条目：对非特别篇的任何一季都能当兜底。
+  private var unscopedDetailFallback: DoubanDiscussionResolution? {
+    guard pageSeason() != 0, let fallback = episodeDetailDoubanSource, fallback.season == nil else {
+      return nil
+    }
+    return fallback
   }
 
   /// 详情页当前显示的季：与剧集行默认选季同一规则（`initialSeason` 的来源）。
@@ -1240,10 +1358,36 @@ class MediaDetailViewModel: ObservableObject {
     seasonOverride = season
     // 同一季正在解析：不重复启动，也不取消在途任务。
     if resolvingSeason == season, doubanResolutionTask != nil { return }
-    // 这一季已经有结论：如果是别的季在途，取消它；已经显示的内容保持这一季。
-    if lastResolutionSeason == season {
+    // 这一季已经有结论且内容还在：如果是别的季在途，取消它；已经显示的内容保持这一季。
+    // 没有内容时（这一季失败过，切走时失败卡已清掉）不能直接返回，否则评论区不加载、也没有重试入口。
+    if lastResolutionSeason == season, doubanSourceBox.value != nil {
       cancelDoubanResolution()
       return
+    }
+    // 确认过没有条目的季：切走再切回来不重复识别；但如果这一季现在已有可用来源
+    // （例如来源季晚到确认），继续走下面的来源判断，不能再用旧结论挡住。
+    if hasConcludedMissingDoubanSource(for: season), !hasCurrentDoubanSource(season: season) {
+      // 详情给的未分季兜底条目现在没显示（例如刚从另一季切回）：仍要按这一季试一次专属识别，
+      // 失败后会重新落回兜底条目；兜底已经显示、或没有兜底时才直接返回。
+      let fallback = unscopedDetailFallback
+      // 和 `handleMissingDoubanResolution` 同一判据：只有季号为空的同一条目才算「兜底已展示」，
+      // 别的季识别出同一个豆瓣 ID 时不能当成兜底，否则切回来会沿用带季号的内容。
+      let currentSource = doubanSourceBox.value
+      let isShowingFallback =
+        fallback.map {
+          currentSource?.season == nil && currentSource?.doubanID == $0.doubanID
+        } ?? false
+      if fallback == nil || isShowingFallback {
+        cancelDoubanResolution()
+        // 结论状态也要切回这一季：否则上一季返回的失败卡和重试按钮会留在这一季画面上。
+        doubanResolutionFailed = false
+        lastResolutionSeason = season
+        // 别的入口可能刚确认了映射：和页面重入走同一次复查，命中就重新解析。
+        if allowsRequests {
+          recheckConfirmedDoubanMappingIfNeeded(season: season)
+        }
+        return
+      }
     }
     // 门禁不满足（会话未就绪）时也要取消在途解析，否则旧季的结果仍会落到新季页面。
     cancelDoubanResolution()
@@ -1308,7 +1452,9 @@ class MediaDetailViewModel: ObservableObject {
       let imdbID = DoubanDiscussionLookupPlan.normalizedIMDbID(detail.imdb_id)
     {
       do {
-        if let doubanID = try await lookups.doubanID(imdbID: imdbID) {
+        if let doubanID = DoubanDiscussionAvailability.normalizedDoubanID(
+          try await lookups.doubanID(imdbID: imdbID))
+        {
           guard apiService.isSessionUnchanged(from: snapshot) else { return .stale }
           return .resolved(
             DoubanDiscussionResolution(
@@ -1361,7 +1507,9 @@ class MediaDetailViewModel: ObservableObject {
     guard let doubanID = DoubanDiscussionAvailability.normalizedDoubanID(detail.douban_id)
     else { return nil }
     return DoubanDiscussionResolution(
-      doubanID: doubanID, mediaType: mediaType, season: detail.season, origin: .detail)
+      doubanID: doubanID, mediaType: mediaType,
+      // 负季号是脏数据：胶囊不能渲染成「第-1季」，按无季处理。
+      season: detail.season.flatMap { $0 >= 0 ? $0 : nil }, origin: .detail)
   }
 
   /// 后端确认过的 TMDB → 豆瓣关系反查。剧集必须有明确的 TMDB 季（整剧关系不进反向索引）；
@@ -1405,15 +1553,20 @@ class MediaDetailViewModel: ObservableObject {
   /// 详情换成另一条媒体时丢掉旧条目的解析结论和已请求记录，整块重新来。
   private func resetDoubanDiscussion() {
     cancelDoubanResolution()
+    confirmedMappingRecheckTask?.cancel()
+    confirmedMappingRecheckTask = nil
+    confirmedMappingRecheckGeneration &+= 1
     doubanSourceBox.value = nil
     lastResolvedDoubanSource = nil
     fixedDoubanJumpSource = nil
     hasStartedDoubanResolution = false
     hasDoubanDiscussionSource = false
     doubanResolutionFailed = false
+    lastResolutionFailed = false
     requestedDoubanKinds.removeAll()
     hasUserChosenDoubanKind = false
     doubanDiscussionKind = .comment
+    missingDoubanSeasons.removeAll()
     hasRequestedDoubanRecommendations = false
     hasDoubanRecommendationsSource = false
     pinnedDoubanSourceBox.value = nil
@@ -1524,10 +1677,15 @@ class MediaDetailViewModel: ObservableObject {
   /// 重新拉取某一类的第一页。分页器同步进入首屏加载中，状态卡不会在任务启动前闪成失败；
   /// 再次重试或离页取消会让上一轮加载提前结束，结束时的状态不是「空」，不会误切分类。
   private func runDoubanDiscussionFirstPage(_ kind: DoubanDiscussionEntry.Kind) {
-    let load = doubanPaginator(for: kind).startRefresh()
+    let paginator = doubanPaginator(for: kind)
+    let load = paginator.startRefresh()
+    // 记下这一轮的分页代际：期间换条目/换季重置过分页器时，旧回调的「空」结论不属于当前条目。
+    let token = paginator.listIdentity
     Task { @MainActor [weak self] in
       await load.value
-      guard let self, self.doubanRowState(for: kind) == .empty else { return }
+      guard let self, paginator.listIdentity == token,
+        self.doubanRowState(for: kind) == .empty
+      else { return }
       let other: DoubanDiscussionEntry.Kind = kind == .comment ? .review : .comment
       let otherState = self.doubanRowState(for: other)
       // 另一类还没请求过就先补一次：确认它也没有内容之前，不能只剩空状态卡、甚至整块隐藏。
@@ -1761,6 +1919,9 @@ class MediaDetailViewModel: ObservableObject {
     sourceRecommendPaginator.cancel()
     routeSeasonConfirmationTask?.cancel()
     routeSeasonConfirmationTask = nil
+    confirmedMappingRecheckTask?.cancel()
+    confirmedMappingRecheckTask = nil
+    confirmedMappingRecheckGeneration &+= 1
     cancelDoubanResolution()
     preloadTask = nil
   }
@@ -2385,7 +2546,7 @@ class MediaDetailViewModel: ObservableObject {
       state: "N",
       last_update: nil,
       tmdbid: MediaIdentifier.validNumericIdentifier(detail.tmdb_id)
-        ?? preloadTask?.mappedMovieTarget(for: detail)?.tmdb_id ?? recognizedSeriesTmdbId,
+        ?? preloadTask?.mappedMovieTarget(for: detail)?.tmdb_id,
       doubanid: detail.douban_id,
       bangumiid: detail.bangumi_id,
       anilistid: detail.anilist_id,
@@ -2422,9 +2583,7 @@ class MediaDetailViewModel: ObservableObject {
         return false
       }
     } else {
-      // 确认框只按当前已知的身份写出要取消的订阅：按下确认时详情可能刚加载完、多出片名猜出的编号，不临时改用它去删。
-      didCancel = await deleteResolvedSubscription(
-        snapshot: snapshot, usesRecognizedTmdbId: confirmation == nil)
+      didCancel = await deleteResolvedSubscription(snapshot: snapshot)
     }
     guard apiService.isSessionUnchanged(from: snapshot) else { return false }
 
@@ -2516,157 +2675,50 @@ class MediaDetailViewModel: ObservableObject {
       )
     }
 
-    let message = await headerUnsubscribeConfirmationMessage()
     try apiService.validateSessionSnapshot(snapshot)
-    return UnsubscribeConfirmation(message: message, subscriptionID: nil, snapshot: snapshot)
+    return UnsubscribeConfirmation(
+      message: SubscriptionCancelConfirmation.headerMessage(for: detail), subscriptionID: nil,
+      snapshot: snapshot)
   }
 
-  private func deleteResolvedSubscription(
-    snapshot: APIServiceSessionSnapshot, usesRecognizedTmdbId: Bool
-  ) async -> Bool {
+  /// 按当前条目自己的身份找到订阅并取消：归属已确认、身份能按媒体删除时按媒体删除（不带季号），
+  /// 否则按查到的订阅编号删除。片名识别猜出的 TMDB 编号不用来找或删订阅：可能是同名的另一部。
+  private func deleteResolvedSubscription(snapshot: APIServiceSessionSnapshot) async -> Bool {
     guard apiService.canAccess(.subscribe) else { return false }
-    var fallbackSubscriptionId: Int?
-    for media in usesRecognizedTmdbId ? subscriptionLookupCandidates() : [detail] {
-      do {
-        guard apiService.isSessionUnchanged(from: snapshot) else { return false }
-        guard
-          let subscription = try await apiService.fetchSubscriptionLookup(
-            media: media,
-            includeVideoMetadataFallback: false
-          )
-        else {
-          continue
-        }
-        guard apiService.isSessionUnchanged(from: snapshot) else { return false }
-        if canDeleteByMediaId(subscription.mediaId),
-          subscription.isResolvedMediaId || media.apiMediaId?.hasPrefix("tmdb:") == true
-        {
-          return try await apiService.deleteSubscriptionResult(
-            mediaId: subscription.mediaId,
-            season: nil
-          ).success
-        }
-        fallbackSubscriptionId = subscription.id
-      } catch is CancellationError {
-        return false
-      } catch APIError.backendVersionUnavailable {
-        // 该删的是媒体级目标，不能退回去删前一个候选查到的订阅 ID；等版本读到后再取消。
-        Logger.error("[MediaDetailViewModel] 取消订阅失败: 后端版本未知，不按媒体删除")
-        return false
-      } catch {
-        Logger.error("[MediaDetailViewModel] 取消订阅失败: \(error)")
-      }
-    }
-    if let fallbackSubscriptionId {
-      do {
-        guard apiService.isSessionUnchanged(from: snapshot) else { return false }
-        return try await apiService.deleteSubscription(id: fallbackSubscriptionId)
-      } catch is CancellationError {
-        return false
-      } catch {
-        Logger.error("[MediaDetailViewModel] 取消订阅失败: \(error)")
-      }
-    }
-    return false
-  }
-
-  func headerUnsubscribeConfirmationMessage() async -> String {
-    let baseMessage = SubscriptionCancelConfirmation.headerMessage(for: detail)
-    let snapshot = apiService.sessionSnapshot()
-    guard let warning = await resolvedTMDBMultiSeasonCancellationWarning(snapshot: snapshot),
-      apiService.isSessionUnchanged(from: snapshot)
-    else {
-      return baseMessage
-    }
-    return "\(baseMessage)\n\n\(warning)"
-  }
-
-  private func resolvedTMDBMultiSeasonCancellationWarning(
-    snapshot: APIServiceSessionSnapshot
-  ) async -> String? {
-    guard detail.tmdb_id == nil, detail.douban_id != nil || detail.bangumi_id != nil else {
-      return nil
-    }
-    guard let mediaId = await resolvedMediaDeleteTargetForHeaderUnsubscribe(snapshot: snapshot),
-      apiService.isSessionUnchanged(from: snapshot),
-      mediaId.hasPrefix("tmdb:"),
-      let tmdbId = Int(mediaId.dropFirst("tmdb:".count))
-    else {
-      return nil
-    }
-
     do {
-      let subscriptions = try await apiService.fetchSubscriptions(forceRefresh: true)
-      guard apiService.isSessionUnchanged(from: snapshot) else { return nil }
-      let targetMediaId = "tmdb:\(tmdbId)"
-      let matchingSubscriptions = subscriptions.filter {
-        $0.type == "电视剧"
-          && MediaIdentifier.normalizedMediaIdentifier($0.apiMediaId) == targetMediaId
-      }
-      guard matchingSubscriptions.count > 1 else { return nil }
-      let seasons = Array(Set(matchingSubscriptions.compactMap(\.season))).sorted()
-      guard seasons.count > 1 else {
-        return "当前内容匹配到 TMDB 下 \(matchingSubscriptions.count) 条订阅，确认后会一并取消。"
-      }
-      return "当前内容匹配到 TMDB 下多个分季订阅：\(seasonListText(seasons))。确认后会一并取消。"
-    } catch is CancellationError {
-      return nil
-    } catch {
-      Logger.error("[MediaDetailViewModel] 读取订阅取消影响范围失败: \(error)")
-      return nil
-    }
-  }
-
-  private func resolvedMediaDeleteTargetForHeaderUnsubscribe(
-    snapshot: APIServiceSessionSnapshot
-  ) async -> String? {
-    for media in subscriptionLookupCandidates() {
-      do {
-        guard apiService.isSessionUnchanged(from: snapshot) else { return nil }
-        guard let subscription = try await apiService.fetchSubscriptionLookup(
-          media: media,
+      guard apiService.isSessionUnchanged(from: snapshot) else { return false }
+      guard
+        let subscription = try await apiService.fetchSubscriptionLookup(
+          media: detail,
           includeVideoMetadataFallback: false
-        ) else {
-          continue
-        }
-        guard apiService.isSessionUnchanged(from: snapshot) else { return nil }
-        if canDeleteByMediaId(subscription.mediaId),
-          subscription.isResolvedMediaId || media.apiMediaId?.hasPrefix("tmdb:") == true
-        {
-          return subscription.mediaId
-        }
-      } catch is CancellationError {
-        return nil
-      } catch {
-        Logger.error("[MediaDetailViewModel] 读取订阅取消目标失败: \(error)")
+        )
+      else {
+        return false
       }
+      guard apiService.isSessionUnchanged(from: snapshot) else { return false }
+      if canDeleteByMediaId(subscription.mediaId),
+        subscription.isResolvedMediaId || detail.apiMediaId?.hasPrefix("tmdb:") == true
+      {
+        return try await apiService.deleteSubscriptionResult(
+          mediaId: subscription.mediaId,
+          season: nil
+        ).success
+      }
+      return try await apiService.deleteSubscription(id: subscription.id)
+    } catch is CancellationError {
+      return false
+    } catch APIError.backendVersionUnavailable {
+      // 该删的是媒体级目标，不改用订阅编号删；等版本读到后再取消。
+      Logger.error("[MediaDetailViewModel] 取消订阅失败: 后端版本未知，不按媒体删除")
+      return false
+    } catch {
+      Logger.error("[MediaDetailViewModel] 取消订阅失败: \(error)")
+      return false
     }
-    return nil
-  }
-
-  private func seasonListText(_ seasons: [Int]) -> String {
-    guard seasons.allSatisfy({ $0 > 0 }) else {
-      return seasons.map { $0 == 0 ? "特别篇" : "第 \($0) 季" }.joined(separator: "、")
-    }
-    return "第 \(seasons.map(String.init).joined(separator: "、")) 季"
   }
 
   private func canDeleteByMediaId(_ mediaId: String) -> Bool {
     !mediaId.hasPrefix("bangumi:")
-  }
-
-  private func subscriptionLookupCandidates() -> [MediaInfo] {
-    var candidates = [detail]
-    if detail.tmdb_id == nil, let tmdbId = recognizedSeriesTmdbId {
-      candidates.append(MediaInfo(tmdb_id: tmdbId, type: detail.type))
-    }
-    return candidates
-  }
-
-  /// 名称识别猜出的编号。电影等直接订阅的条目不用：可能猜中同名同年的另一部，
-  /// 订阅状态也不按它补查，新建和取消随之不用；剧集沿用，取消前会列出受影响的分季。
-  private var recognizedSeriesTmdbId: Int? {
-    detail.canDirectlySubscribe ? nil : preloadTask?.tmdbId
   }
 }
 

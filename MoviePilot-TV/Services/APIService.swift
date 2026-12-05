@@ -2542,6 +2542,8 @@ class APIService: ObservableObject {
         // 但「拒绝这个结果」不等于「媒体不存在」—— 只有首段**查完过**才谈得上无匹配。
         // 首段失败（超时/500）时这里的 nil 会被 `getTMDBJumpTarget` 当成「媒体不存在」，
         // 弹出误导性的「未识别到此媒体的TMDB信息」，故首段失败过就抛出它的原始错误。
+        // 只对明确是第 1 季的来源收紧首播年；没写季号的保持宽松：没写季号的后续季（Bangumi「第二期」等）
+        // 靠这里才认得出，认错的由跳转后的年份核对排除。
         if let reason = Self.recognizedCandidateRejection(
           info, tmdbId: tmdbId, knownTitles: knownTitles.union(numberedSeasonBases),
           targetType: normalizedTargetType,
@@ -2588,6 +2590,8 @@ class APIService: ObservableObject {
   /// （`allowsEarlierPremiere` 时）首播更早的电视剧、取年份最近的——豆瓣第二季起的条目年份是那一季的，
   /// 跳过去后由详情页按各季首播年核对。`exactYearOnly` 时只看第一档，用来决定能不能提前结束查询。
   /// 来源没有年份时直接取第一个。`numberedSeasonBases` 是「片名2」式分季去掉尾部季号的片名，只拿来比对电视剧。
+  /// 同名同年的几个候选按搜索顺序取第一个：年份分不出它们，跳转后的核对也一样分不出。
+  /// 候选年份只读 `year`：MoviePilot 的搜索结果总按首播或上映日期填好年份。
   nonisolated static func pickTMDBSearchCandidate(
     _ results: [MediaInfo],
     knownTitles: Set<String>,
@@ -2815,9 +2819,12 @@ class APIService: ObservableObject {
       else { return [] }
       path = "tmdb/recommend/\(identity.mediaId)/\(type)"
     } else if identity.source == "douban" {
-      guard let type = detail.type?.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
+      // 豆瓣 ID 只接受纯数字、类型按单段编码：与 `fetchDoubanRecommendations` 共用同一份路径规则，
+      // 避免 `relativeBackendEndpoint` 重建 path 时把 `%2F` 还原成多段。
+      guard let doubanPath = Self.doubanRecommendPath(
+        doubanID: identity.mediaId, typeName: detail.type ?? "")
       else { return [] }
-      path = "douban/recommend/\(identity.mediaId)/\(type)"
+      path = doubanPath
     }
 
     guard let finalPath = path else { return [] }
@@ -2858,10 +2865,27 @@ class APIService: ObservableObject {
     typeName: String,
     page: Int = 1
   ) async throws -> [MediaInfo] {
-    guard let encodedID = encodeMediaIDPathSegment(doubanID),
-      let type = typeName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
-    else { return [] }
-    return try await fetchRecommend(path: "douban/recommend/\(encodedID)/\(type)", page: page)
+    guard let path = Self.doubanRecommendPath(doubanID: doubanID, typeName: typeName) else {
+      return []
+    }
+    return try await fetchRecommend(path: path, page: page)
+  }
+
+  /// 豆瓣推荐路径：`douban/recommend/{id}/{type}`。豆瓣条目 ID 是纯数字，含分隔符的 ID
+  /// 直接拒绝，避免经 `relativeBackendEndpoint` 重建 path 时把 `%2F` 还原成真实 `/`
+  /// （同 `sourceRecommendationPath`）。`fetchMediaRecommendations` 的豆瓣分支与
+  /// `fetchDoubanRecommendations` 共用，防止两处规则漂移。
+  /// 后端会回 `"0"` 表示没有豆瓣编号，和其他豆瓣入口一样按没有处理。
+  static func doubanRecommendPath(doubanID: String, typeName: String) -> String? {
+    let typeName = typeName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !typeName.contains("/"),
+      let normalizedID = DoubanDiscussionAvailability.normalizedDoubanID(doubanID),
+      normalizedID.allSatisfy({ $0.isASCII && $0.isNumber }),
+      let encodedID = encodeMediaIDPathSegment(normalizedID),
+      let encodedType = encodeMediaIDPathSegment(typeName),
+      !encodedType.isEmpty
+    else { return nil }
+    return "douban/recommend/\(encodedID)/\(encodedType)"
   }
 
   /// 获取类似媒体
@@ -3680,7 +3704,7 @@ class APIService: ObservableObject {
         // 年份由调用方决定：第一季传整剧首播年，后续季传那一季的首播年（取不到就不传）。
         var query = trimmed
         if let year = year?.trimmingCharacters(in: .whitespacesAndNewlines),
-          year.count == 4, !query.contains(year)
+          year.count == 4, year.allSatisfy(\.isNumber), !query.contains(year)
         {
           query += " \(year)"
         }
@@ -3722,11 +3746,15 @@ class APIService: ObservableObject {
     if let type, normalizeMediaType(type) != normalizeMediaType(recognizedType) {
       return nil
     }
+    // 后端明确给了 `media_info.season` 时也要和请求季一致（见 `doubanSeasonFieldConflicts`）。
+    if Self.doubanSeasonFieldConflicts(info.season, wanted: season) {
+      return nil
+    }
     // 片名必须和详情里的片名或别名对上（规则见 `MediaTitleMatching.matchedSeason`），
     // 片名写明的季号要是这一季，年份（有的话）相差不超过一年。
     let knownTitles = MediaTitleMatching.bases([title] + aliases)
     guard let match = MediaTitleMatching.matchedSeason(
-      of: info.title, knownBases: knownTitles, allowsNumberedSeason: (season ?? 0) >= 2),
+      of: info.title, knownBases: knownTitles, allowsNumberedSeason: (season ?? 0) >= 1),
       match.fits(season)
     else { return nil }
     if let wantedYear = MediaTitleMatching.year(year),
@@ -3750,14 +3778,21 @@ class APIService: ObservableObject {
     type: String?,
     season: Int?
   ) async throws -> String? {
-    let knownTitles = MediaTitleMatching.bases([title] + aliases)
+    // TMDB 原名有「毛骗 第二季 (2011)」这种季号后再跟年份的写法：先去掉和条目年份相同的年份，
+    // 季号才在末尾。搜索词和比对候选用的片名都从这一份来，否则搜到了正确条目也对不上。
+    // 季号夹在片名中间的（「某剧 第二季 English Title」）不处理：去掉中间的字容易误删正常片名。
+    let titles = ([title] + aliases).map { MediaTitleMatching.removingYear($0, year: year) ?? $0 }
+    let knownTitles = MediaTitleMatching.bases(titles)
     guard !knownTitles.isEmpty else { return nil }
     let wantedType = type.map { normalizeMediaType($0) }
 
     var queries: [String] = []
     var seenQueries = Set<String>()
-    for raw in [title] + aliases {
-      guard let value = DoubanDiscussionIdentity.normalized(raw) else { continue }
+    for raw in titles {
+      // 搜索词去掉写明的季号：后端搜到的电视剧会全部被补上搜索词里的「第N季」并写进 `season`
+      // （不管条目实际是哪一季），片名里的季号就不再可信。后端按不带季号的片名匹配，去掉不影响召回。
+      guard let value = DoubanDiscussionIdentity.normalized(MediaTitleMatching.removingSeasonSuffix(raw))
+      else { continue }
       guard seenQueries.insert(value.lowercased()).inserted else { continue }
       queries.append(value)
       if queries.count >= 3 { break }
@@ -3788,6 +3823,13 @@ class APIService: ObservableObject {
       allowYearTolerance: true)
   }
 
+  /// 豆瓣候选自带的季号字段和要找的季冲突：识别和搜索两个入口共用。片名比对只看标题写明的季，
+  /// 识别词或服务端缓存改写查询后可能出现标题写这一季、字段却是另一季的回包，两边都给了才比。
+  nonisolated static func doubanSeasonFieldConflicts(_ candidateSeason: Int?, wanted: Int?) -> Bool {
+    guard let candidateSeason, let wanted else { return false }
+    return candidateSeason != wanted
+  }
+
   /// 从候选里挑出可用条目：片名必须与已知片名或别名对上、写明的季号是要找的这一季，类型一致；
   /// 给了年份时先找同年，`allowYearTolerance` 时才接受相差一年，都对不上就不凑数。
   private func pickDoubanCandidate(
@@ -3799,8 +3841,9 @@ class APIService: ObservableObject {
     allowYearTolerance: Bool
   ) -> String? {
     let matched = candidates.filter { result in
+      guard !Self.doubanSeasonFieldConflicts(result.season, wanted: season) else { return false }
       guard let match = MediaTitleMatching.matchedSeason(
-        of: result.title, knownBases: knownTitles, allowsNumberedSeason: (season ?? 0) >= 2),
+        of: result.title, knownBases: knownTitles, allowsNumberedSeason: (season ?? 0) >= 1),
         match.fits(season)
       else { return false }
       guard let wantedType else { return true }

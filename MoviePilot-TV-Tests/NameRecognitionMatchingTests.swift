@@ -38,6 +38,11 @@ final class NameRecognitionMatchingTests: XCTestCase {
     XCTAssertEqual(MediaTitleMatching.form("Stranger Things S2"), .init(base: "strangerthings", season: 2))
     // 英文季号前没有空格时不拆，避免把片名尾巴当成季号。
     XCTAssertEqual(MediaTitleMatching.form("Mass2"), .init(base: "mass2", season: nil))
+    // 原审查点名的反例：单词末尾的字母 + 数字不能被当成季号；`/` 归一化后同样不拆。
+    XCTAssertEqual(MediaTitleMatching.form("Cars2"), .init(base: "cars2", season: nil))
+    XCTAssertEqual(MediaTitleMatching.form("Jaws2"), .init(base: "jaws2", season: nil))
+    XCTAssertEqual(MediaTitleMatching.form("Macross7"), .init(base: "macross7", season: nil))
+    XCTAssertEqual(MediaTitleMatching.form("V/H/S2"), .init(base: "vhs2", season: nil))
     // 整个片名都是季号时没有基础片名。
     XCTAssertNil(MediaTitleMatching.form("第二季"))
     XCTAssertEqual(MediaTitleMatching.removingSeasonSuffix("99.9：刑事专业律师 第一季"), "99.9：刑事专业律师")
@@ -116,7 +121,9 @@ final class NameRecognitionMatchingTests: XCTestCase {
     let second = MediaTitleMatching.matchedSeason(of: "胜者即是正义2", knownBases: known, allowsNumberedSeason: true)
     XCTAssertEqual(second?.season, 2)
     XCTAssertEqual(second?.fits(2), true)
-    // 不找第 2 季以后时照旧按完全对上处理。
+    // 找第 1 季时同样认出它是第 2 季，排除掉。
+    XCTAssertEqual(second?.fits(1), false)
+    // 不分季的请求（电影、整部）照旧按完全对上处理。
     XCTAssertEqual(
       MediaTitleMatching.matchedSeason(of: "胜者即是正义2", knownBases: known, allowsNumberedSeason: false),
       .init(season: nil))
@@ -289,7 +296,7 @@ final class NameRecognitionMatchingTests: XCTestCase {
     let viewModel = MediaDetailViewModel(detail: route, routeMedia: route, apiService: service)
 
     let notified = expectation(forNotification: .nameRecognitionRejected, object: service) { notification in
-      NameRecognitionCheck(rejectionNotification: notification) == check
+      NameRecognitionCheck(rejectionNotification: notification, from: service) == check
     }
     viewModel.applyFullDetail(try show(tmdbID: 99, year: "2024", seasons: [(1, "2024-01-10")]))
     await fulfillment(of: [notified], timeout: 2)

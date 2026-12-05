@@ -131,8 +131,17 @@ nonisolated final class DoubanDirectLookup: @unchecked Sendable {
     let id: String?
 
     var doubanID: String? {
-      guard let id, let match = id.firstMatch(of: #/(\d+)$/#) else { return nil }
-      return String(match.output.1)
+      guard let id else { return nil }
+      // 正常的豆瓣回包是 `https://api.douban.com/movie/1292052`，也可能只有裸数字。
+      // 先按百分号编码的 path 取最后一段、再解码：先取 `URL.path` 会把 `%2F` 解码成斜杠，
+      // 把一段拆成多段（`/movie/error%2F1292052` 会被误认成条目 1292052）。
+      // 查询参数不进 path，`?tag=/999/` 也不会被当成条目 ID。0 不是合法条目。
+      let encodedPath = URLComponents(string: id)?.percentEncodedPath ?? id
+      guard let encodedSegment = encodedPath.split(separator: "/").last,
+        let segment = String(encodedSegment).removingPercentEncoding,
+        let number = Int(segment), number > 0
+      else { return nil }
+      return String(number)
     }
   }
 }

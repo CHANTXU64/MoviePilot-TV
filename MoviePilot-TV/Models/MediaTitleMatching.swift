@@ -5,6 +5,10 @@ import Foundation
 /// - 片名先全角转半角、去标点和空白、统一大小写；数字之间的小数点保留，
 ///   「99.9」不会变成「999」或和「9.9」「99」混在一起；各种间隔点（`·`、`・` 等）一并去掉。
 /// - 季号后缀「第N季 / Season N / SN」单独解析出来；豆瓣「片名2」这种分季命名在比对候选时按已知片名加季号识别。
+///
+/// 覆盖范围按实际数据定：TMDB 片名与别名、豆瓣条目标题、媒体库标题（可带「(年份)」）的真实写法。
+/// 只能靠拼出来的组合或极少见的写法（中文后紧贴「S2」、季号夹在中英文片名中间等）不额外处理：
+/// 漏认只会按「未识别」处理，不会跳错；真跳错了由跳转后的年份核对排除。
 nonisolated enum MediaTitleMatching {
   // MARK: - 片名归一化
 
@@ -238,15 +242,17 @@ nonisolated enum MediaTitleMatching {
   /// - 基础片名和已知片名相同：季号取后缀写明的（没写为 nil）。
   /// - 豆瓣「片名2」式分季：已知片名后面直接跟 2 以上的一到两位数字（或罗马数字），按它算季号；
   ///   候选和某个别名完全相同、又能拆成更短的已知片名加季号时，也按拆出的季号算。
-  ///   只在要找第 2 季以后（`allowsNumberedSeason`）且已知片名本身已经对上时才这样拆：
-  ///   电影续集（「战狼2」）和「请回答1988」「1917」这类片名不受影响。
+  ///   只在按季找（`allowsNumberedSeason`，第 1 季也算）且已知片名本身已经对上时才这样拆：
+  ///   找第 1 季时也要认出「片名2」是第 2 季、把它排除（TMDB 别名里常收录「片名2」）；
+  ///   不分季的请求和电影续集（「战狼2」）、「请回答1988」「1917」这类片名不受影响。
   /// - 对不上时为 nil。
   static func matchedSeason(
     of candidate: String?, knownBases: Set<String>, allowsNumberedSeason: Bool
   ) -> SeasonMatch? {
     guard let form = form(candidate) else { return nil }
-    // 找第 2 季以后、候选没写季号时，先看能不能拆成「更短的已知片名 + 季号」：
-    // TMDB 别名里常同时收录「胜者即是正义」和「胜者即是正义2」，和后者完全对上也要按第 2 季算。
+    // 按季找、候选没写季号时，先看能不能拆成「更短的已知片名 + 季号」：
+    // TMDB 别名里常同时收录「胜者即是正义」和「胜者即是正义2」，和后者完全对上也要按第 2 季算
+    // ——找第 2 季时用它，找第 1 季时排除它。
     let numbered =
       allowsNumberedSeason && form.season == nil
       ? numberedSeason(of: form.base, knownBases: knownBases) : nil
@@ -337,6 +343,7 @@ nonisolated struct TMDBRef: Hashable, Codable, Sendable {
 ///
 /// 有非 TMDB 的来源身份（豆瓣、Bangumi、AniList、插件）时按身份记；
 /// 媒体库条目等没有来源身份的，按归一化片名、年份和类型记——同样的输入总会识别出同样的结果。
+/// 键里不含季号：记进来的前提是目标各季的年份都对不上来源，结论针对整部剧，换一季也成立。
 nonisolated struct MediaRecognitionOrigin: Hashable, Sendable {
   let key: String
 
@@ -374,8 +381,11 @@ nonisolated struct NameRecognitionCheck: Hashable, Sendable {
   /// `.nameRecognitionRejected` 通知里放核对信息的键；通知的 object 是记下认错的 `APIService`。
   static let notificationUserInfoKey = "nameRecognitionCheck"
 
-  init?(rejectionNotification notification: Notification) {
-    guard let check = notification.userInfo?[Self.notificationUserInfoKey] as? NameRecognitionCheck
+  /// 只认 `service` 发的通知（别的会话记下的认错不归这里管）。监听方订阅时不要用
+  /// `publisher(for:object:)` 过滤：它会强持有 object，服务 → 预载器/首页 → 订阅 → 服务成环，会话结束后释放不掉。
+  init?(rejectionNotification notification: Notification, from service: AnyObject?) {
+    guard let service, notification.object as AnyObject? === service,
+      let check = notification.userInfo?[Self.notificationUserInfoKey] as? NameRecognitionCheck
     else { return nil }
     self = check
   }
@@ -396,7 +406,9 @@ nonisolated struct NameRecognitionCheck: Hashable, Sendable {
 
   /// 完整详情是这次跳转的目标、年份又明显对不上时为 true；数据不全时不下结论。
   ///
-  /// 剧集只要任意一季对上就算（豆瓣和 TMDB 的季号常常对不上，不只看同号的那一季）。对不上时：
+  /// 剧集只要任意一季对上就算：豆瓣和 TMDB 的季号常常对不上，只看同号那一季会把对的剧排除 30 天，
+  /// 而放过一次错的只是多跳错一次。也不因为某一季没写日期就整体不下结论：TMDB 上已宣布未定档的新季很常见，
+  /// 那样同名的错剧就永远排除不掉。对不上时：
   /// - 来源是特别篇（第 0 季）：不下结论。
   /// - TMDB 有来源这一季、但没写日期：这一季哪年播的不知道，不下结论。
   /// - 季列表比声明的常规季数少：缺的那些季哪年播的不知道，季号又可能错位（真正对应的正好是缺的那季），不下结论。

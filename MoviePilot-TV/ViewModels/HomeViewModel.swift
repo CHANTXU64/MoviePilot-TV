@@ -103,11 +103,13 @@ class HomeViewModel: ObservableObject {
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
     // 名称识别跳过去后核对出认错：按片名识别出这个编号的卡片链接作废，下次按下（和补海报）时重新识别。
-    NotificationCenter.default.publisher(for: .nameRecognitionRejected, object: service)
+    NotificationCenter.default.publisher(for: .nameRecognitionRejected)
       .receive(on: DispatchQueue.main)
       .sink { [weak self] notification in
-        guard let check = NameRecognitionCheck(rejectionNotification: notification) else { return }
-        self?.discardRejectedRecognition(check)
+        guard let self,
+          let check = NameRecognitionCheck(rejectionNotification: notification, from: self.apiService)
+        else { return }
+        self.discardRejectedRecognition(check)
       }
       .store(in: &cancellables)
   }
@@ -125,6 +127,7 @@ class HomeViewModel: ObservableObject {
       guard case .detail(let id, let mediaType) = link else { return false }
       return id == check.target.id && MediaTitleMatching.mediaKind(mediaType) == check.target.type
     }
+    // 按目标编号清、不逐张比来源：同一编号的其他卡片多清了，重新识别会拿回同样的结果；认错本身也很少。
     let kept = libraryLinks.filter { _, resolved in resolved.isConfirmedByItem || !isRejected(resolved.link) }
     if kept.count != libraryLinks.count { libraryLinks = kept }
     // 海报：链接指向被拒的条目，或没读到链接、直接按这个来源的片名识别补的。先丢掉已经补上的图再重找：

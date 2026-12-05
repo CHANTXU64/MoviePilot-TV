@@ -338,6 +338,13 @@ nonisolated enum DoubanDiscussionAvailability {
     let quiet: Set<DoubanDiscussionRowState> = [.idle, .empty]
     return !(quiet.contains(comments) && quiet.contains(reviews))
   }
+
+  /// 短评/影评胶囊前的季号。特别篇（第 0 季）与全 App 统一显示「特别篇」；
+  /// 负季号等非法值返回 nil，不渲染成「第-1季」。
+  static func seasonPrefix(_ season: Int?) -> String? {
+    guard let season, season >= 0 else { return nil }
+    return season == 0 ? "特别篇" : "第\(season)季"
+  }
 }
 
 nonisolated enum DoubanDiscussionRowState: Hashable, Sendable {
