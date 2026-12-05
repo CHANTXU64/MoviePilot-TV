@@ -510,6 +510,46 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
     )
   }
 
+  /// 用户看过确认框后按下确认：确认框是按当时已知的身份写的，不临时改用片名猜出的编号去删。
+  @MainActor
+  func testConfirmedCancellationDoesNotFallBackToRecognizedTmdbId() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DetailHeaderSubscriptionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await DetailHeaderSubscriptionURLProtocol.stub.reset()
+    await DetailHeaderSubscriptionURLProtocol.stub.setMinimalSubscriptionPayload(tmdbId: 998_877)
+    service.baseURLForTesting = "http://detail-header-subscription-tests.local"
+    configureDetailHeaderSubscriptionAccess(service)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+
+    let detail = MediaInfo(
+      douban_id: "detail-header-douban",
+      title: "详情页取消订阅",
+      type: "电视剧",
+      year: "2026"
+    )
+    let preloadTask = MediaPreloadTask(partialMedia: detail, apiService: service)
+    preloadTask.tmdbId = 998_877
+    preloadTask.isSubscribed = true
+    let viewModel = MediaDetailViewModel(detail: detail, apiService: service)
+    viewModel.preloadTask = preloadTask
+
+    let confirmation = MediaDetailViewModel.UnsubscribeConfirmation(
+      message: "是否取消《详情页取消订阅》订阅？", subscriptionID: nil, snapshot: service.sessionSnapshot())
+    await viewModel.cancelSubscription(confirmation: confirmation)
+
+    let deletedMediaRequests = await DetailHeaderSubscriptionURLProtocol.stub.deletedMediaRequests()
+    let fallbackLookupCount = await DetailHeaderSubscriptionURLProtocol.stub.lookupRequestCount(
+      tmdbId: 998_877
+    )
+    XCTAssertTrue(deletedMediaRequests.isEmpty)
+    XCTAssertEqual(fallbackLookupCount, 0)
+  }
+
   /// 电影名称识别出的编号可能是同名同年的另一部：详情页取消不按它查找，也不按它删除。
   @MainActor
   func testMovieCancelIgnoresNameRecognizedTmdbId() async throws {

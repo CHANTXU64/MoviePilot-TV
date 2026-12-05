@@ -102,6 +102,61 @@ class HomeViewModel: ObservableObject {
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
+    // 名称识别跳过去后核对出认错：按片名识别出这个编号的卡片链接作废，下次按下（和补海报）时重新识别。
+    NotificationCenter.default.publisher(for: .nameRecognitionRejected, object: service)
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] notification in
+        guard let check = NameRecognitionCheck(rejectionNotification: notification) else { return }
+        self?.discardRejectedRecognition(check)
+      }
+      .store(in: &cancellables)
+  }
+
+  /// 名称识别被证实认错：丢掉按片名识别、指向这个 TMDB 条目的卡片链接（条目自己带编号的不动），
+  /// 用它补出来的海报和剧照也作废——重新识别没有别的结果时不能留着另一部作品的图。
+  private func discardRejectedRecognition(_ check: NameRecognitionCheck) {
+    // 首页卡片只有按片名记的来源；豆瓣、Bangumi 等按来源身份记的认错和这里无关。
+    guard check.origin.isTitleBased else { return }
+    // 还在识别的那批链接可能带着这个编号，发布后会把刚清掉的链接写回去：整批作废，等下一轮重读。
+    // 还没有链接的卡片按下时现读，不受影响。
+    libraryLinksTask?.cancel()
+    libraryLinksTask = nil
+    let isRejected: (LibraryItemLink?) -> Bool = { link in
+      guard case .detail(let id, let mediaType) = link else { return false }
+      return id == check.target.id && MediaTitleMatching.mediaKind(mediaType) == check.target.type
+    }
+    let kept = libraryLinks.filter { _, resolved in resolved.isConfirmedByItem || !isRejected(resolved.link) }
+    if kept.count != libraryLinks.count { libraryLinks = kept }
+    // 海报：链接指向被拒的条目，或没读到链接、直接按这个来源的片名识别补的。先丢掉已经补上的图再重找：
+    // 没读到链接的卡片重找时身份不变，不丢的话会当成已经找到、不再找。
+    let affected = posterFallbacks.identities.filter { request in
+      isRejected(request.link)
+        || (request.link == nil
+          && Self.recognitionOrigin(title: request.item.title, year: request.item.subtitle, type: request.item.type)
+            == check.origin)
+    }
+    var posters = posterFallbacks
+    let isAffected: (PosterRequestIdentity) -> Bool = { identity in
+      affected.contains { $0.server == identity.server && $0.item.id == identity.item.id }
+    }
+    if posters.forget(where: isAffected) {
+      objectWillChange.send()
+      posterFallbacks = posters
+    }
+    for request in affected {
+      loadPosterFallback(for: request.item, server: request.server)
+    }
+    // 剧照：按这个来源的片名识别补的那些清掉，卡片再显示时重新补。
+    var stills = continueWatchingPosterFallbacks
+    if stills.forget(where: { Self.recognitionOrigin(title: $0.title, year: $0.year, type: $0.type) == check.origin }) {
+      objectWillChange.send()
+      continueWatchingPosterFallbacks = stills
+    }
+  }
+
+  /// 媒体库条目没有来源身份，名称识别的反向缓存按片名、年份和类型记。
+  private static func recognitionOrigin(title: String?, year: String?, type: String?) -> MediaRecognitionOrigin? {
+    MediaRecognitionOrigin(identity: nil, title: title, year: year, type: type)
   }
 
   /// 页面每次成为当前 Tab 时调用（见 `HomeView` 的 `.task(id: isSelected)`）：两个板块各自刷新、各自发布。
@@ -493,7 +548,9 @@ class HomeViewModel: ObservableObject {
     guard link == .libraryOnly else { return link }
     do {
       guard
-        let tmdbID = try await apiService.cachedRecognizedTmdbId(title: item.title, year: item.subtitle, type: item.type)
+        let tmdbID = try await apiService.cachedRecognizedTmdbId(
+          title: item.title, year: item.subtitle, type: item.type,
+          origin: Self.recognitionOrigin(title: item.title, year: item.subtitle, type: item.type))
       else { return .libraryOnly }
       return .detail(tmdbID: tmdbID, mediaType: item.type ?? "")
     } catch {
@@ -647,6 +704,17 @@ class HomeViewModel: ObservableObject {
           for: item, server: server, confirmedByNavigation: resolved?.isConfirmedByItem == true)
         target.libraryItemHint = entry.hint
         target.libraryJumpSnapshot = entry.jumpSnapshot
+        if resolved?.isConfirmedByItem != true {
+          // 编号按片名识别出来：详情页按年份核对，明显不是同一部的记进反向缓存。
+          // 片名写明了季号（「某剧 第二季」）时按那一季核对，和其他入口一致。
+          target.nameRecognitionCheck = NameRecognitionCheck(
+            origin: Self.recognitionOrigin(title: item.title, year: item.subtitle, type: mediaType),
+            originYear: item.subtitle,
+            originSeason: MediaTitleMatching.sourceSeason(
+              title: item.title, season: nil, isTV: MediaTitleMatching.mediaKind(mediaType) == "tv",
+              year: item.subtitle),
+            tmdbID: tmdbID, tmdbType: mediaType)
+        }
         return .detail(target)
       case .libraryOnly:
         return .play(.serverItem(serverName: server, itemID: itemID))
@@ -724,7 +792,7 @@ class HomeViewModel: ObservableObject {
     let key = Self.itemKey(server: server, itemID: item.id)
     let link = posterLink(for: item, server: server)
     let identity = PosterRequestIdentity(item: item, server: server, link: link)
-    guard posterFallbacks.beginLoad(key: key, identity: identity) else { return nil }
+    guard let ticket = posterFallbacks.beginLoad(key: key, identity: identity) else { return nil }
     let snapshot = apiService.sessionSnapshot()
     return Task { [weak self] in
       guard let self else { return }
@@ -741,7 +809,7 @@ class HomeViewModel: ObservableObject {
         resolved = (nil, nil)
       }
       var updated = self.posterFallbacks
-      if updated.apply(url: resolved.url, path: resolved.path, for: key, identity: identity) {
+      if updated.apply(url: resolved.url, path: resolved.path, for: ticket) {
         self.objectWillChange.send()
         self.posterFallbacks = updated
       }
@@ -787,7 +855,9 @@ class HomeViewModel: ObservableObject {
     case .libraryOnly:
       return nil
     case nil:
-      tmdbID = (try? await apiService.cachedRecognizedTmdbId(title: item.title, year: item.subtitle, type: item.type))
+      tmdbID = (try? await apiService.cachedRecognizedTmdbId(
+        title: item.title, year: item.subtitle, type: item.type,
+        origin: Self.recognitionOrigin(title: item.title, year: item.subtitle, type: item.type)))
         ?? nil
     }
     guard let tmdbID, !Task.isCancelled,
@@ -826,7 +896,7 @@ class HomeViewModel: ObservableObject {
       title: item.title, type: item.type, subtitle: item.subtitle)
     let identity = ContinueWatchingPosterIdentity(
       title: info.title ?? "", year: info.year, type: info.type)
-    guard continueWatchingPosterFallbacks.beginLoad(key: key, identity: identity) else { return }
+    guard let ticket = continueWatchingPosterFallbacks.beginLoad(key: key, identity: identity) else { return }
     let snapshot = apiService.sessionSnapshot()
     Task { [weak self] in
       guard let self else { return }
@@ -836,7 +906,7 @@ class HomeViewModel: ObservableObject {
       // 客户端由 DownsamplingImageProcessor 按卡片尺寸缩放。
       let url = path.flatMap { self.apiService.getBackdropImageUrl(backdropPath: $0) }
       var updated = self.continueWatchingPosterFallbacks
-      if updated.apply(url: url, path: path, for: key, identity: identity) {
+      if updated.apply(url: url, path: path, for: ticket) {
         self.objectWillChange.send()
         self.continueWatchingPosterFallbacks = updated
       }
@@ -853,7 +923,9 @@ class HomeViewModel: ObservableObject {
   private func tmdbBackdropPath(for identity: ContinueWatchingPosterIdentity) async -> String? {
     guard
       let tmdbID = (try? await apiService.cachedRecognizedTmdbId(
-        title: identity.title, year: identity.year, type: identity.type)) ?? nil,
+        title: identity.title, year: identity.year, type: identity.type,
+        origin: Self.recognitionOrigin(title: identity.title, year: identity.year, type: identity.type)))
+        ?? nil,
       !Task.isCancelled,
       let path = (try? await apiService.cachedTmdbBackdropPath(tmdbID: tmdbID, type: identity.type)) ?? nil
     else { return nil }
@@ -888,9 +960,18 @@ class HomeViewModel: ObservableObject {
 /// 用值类型保存，避免 `HomeViewModel` 的 `nonisolated deinit` 释放引用类型时触发 tvOS 18 的
 /// 隔离析构崩溃；异步取图、会话复核和写回通知由 `HomeViewModel` 在 MainActor 上完成。
 struct ImageFallbackStore<Identity: Equatable> {
-  private var requests: [String: Identity] = [:]
+  /// 一次取图：卡片、身份和发起序号。写回时要是这张卡最新的一次，之后重新发起或被清掉的都写不回来——
+  /// 清图后同一身份马上重找时，清图前发出的那次也不能把旧结果写回去。
+  struct Ticket: Equatable {
+    let key: String
+    let identity: Identity
+    fileprivate let serial: Int
+  }
+
+  private var requests: [String: Ticket] = [:]
   private var urls: [String: URL] = [:]
   private var paths: [String: String] = [:]
+  private var nextSerial = 0
 
   func url(for key: String) -> URL? { urls[key] }
   func path(for key: String) -> String? { paths[key] }
@@ -898,24 +979,37 @@ struct ImageFallbackStore<Identity: Equatable> {
   var isEmpty: Bool { requests.isEmpty && urls.isEmpty }
 
   /// 报过缺图的身份（「最近添加」读到新编号后据此重找）。
-  var identities: [Identity] { Array(requests.values) }
+  var identities: [Identity] { requests.values.map(\.identity) }
 
-  /// 开始一次取图；同一身份已经找到了就不再找（卡片滚回来会再报一次）。
-  mutating func beginLoad(key: String, identity: Identity) -> Bool {
-    if requests[key] == identity, urls[key] != nil { return false }
-    requests[key] = identity
-    return true
+  /// 开始一次取图；同一身份已经找到了就不再找（卡片滚回来会再报一次），返回 nil。
+  mutating func beginLoad(key: String, identity: Identity) -> Ticket? {
+    if requests[key]?.identity == identity, urls[key] != nil { return nil }
+    nextSerial += 1
+    let ticket = Ticket(key: key, identity: identity, serial: nextSerial)
+    requests[key] = ticket
+    return ticket
   }
 
-  /// 写回结果；身份变了或结果没变时返回 false，调用方据此决定是否重绘。
-  mutating func apply(
-    url: URL?, path: String? = nil, for key: String, identity: Identity
-  ) -> Bool {
+  /// 写回结果；这次取图已经不是这张卡最新的一次、或结果没变时返回 false，调用方据此决定是否重绘。
+  mutating func apply(url: URL?, path: String? = nil, for ticket: Ticket) -> Bool {
+    let key = ticket.key
     let resolvedPath = (url != nil && path?.isEmpty == false) ? path : nil
-    guard requests[key] == identity, urls[key] != url || paths[key] != resolvedPath else { return false }
+    guard requests[key] == ticket, urls[key] != url || paths[key] != resolvedPath else { return false }
     urls[key] = url
     paths[key] = resolvedPath
     return true
+  }
+
+  /// 丢掉身份满足条件的结果（例如它依据的名称识别被证实认错），同一身份之后可以重找，
+  /// 还没返回的取图也作废。有丢掉时返回 true。
+  mutating func forget(where shouldForget: (Identity) -> Bool) -> Bool {
+    let keys = requests.filter { shouldForget($0.value.identity) }.map(\.key)
+    for key in keys {
+      requests[key] = nil
+      urls[key] = nil
+      paths[key] = nil
+    }
+    return !keys.isEmpty
   }
 
   mutating func clear() {

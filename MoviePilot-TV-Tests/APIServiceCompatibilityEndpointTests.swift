@@ -2228,10 +2228,20 @@ private actor CompatibilityEndpointURLProtocolStub {
           .data(using: .utf8)!
       }
     } else if url.path == "/api/v1/media/recognize" {
+      // 识别结果回显查询的片名（去掉末尾拼上的年份），不带年份：这里的用例测映射与回退流程，
+      // 片名和年份核对见 `TmdbRecognitionPositiveIDTests`。
+      let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+        .queryItems?
+        .first(where: { $0.name == "title" })?
+        .value ?? ""
+      let echoedTitle = query.replacingOccurrences(
+        of: #"\s+\d{4}$"#, with: "", options: .regularExpression)
       statusCode = 200
-      data =
-        #"{"media_info":{"source":"themoviedb","tmdb_id":209867,"title":"搜索未命中","type":"电视剧","year":"2026"}}"#
-        .data(using: .utf8)!
+      data = try! JSONSerialization.data(withJSONObject: [
+        "media_info": [
+          "source": "themoviedb", "tmdb_id": 209867, "title": echoedTitle, "type": "电视剧",
+        ]
+      ])
     } else if url.path == "/api/v1/subscribe/shares" && request.httpMethod == "GET" {
       statusCode = 200
       data =

@@ -5623,6 +5623,39 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(again.libraryJumpSnapshot?.isConfirmedByNavigation, true)
   }
 
+  /// 读列表那批链接还在识别时，详情页核对出按片名识别的编号认错：这批结果不能再把它写回卡片。
+  func testRejectionDuringLinkBatchKeepsRejectedLinkOut() async throws {
+    let (home, _, guessed) = try await makeLatestCardHome(listsLatestItems: false)
+    let service = try XCTUnwrap(services.last)
+    let gate = DispatchSemaphore(value: 0)
+    let host = "lan.playback-tests.local"
+    let guessedJSON =
+      #"{"id":"800","item_id":"800","title":"同名电影","type":"电影","link":"http://\#(host)/web/index.html#!/item?id=800&serverId=srv","server_id":"srv","server_type":"emby"}"#
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetailGates["/api/v1/media/search"] = gate
+      $0.mediaDetails["/api/v1/mediaserver/latest"] = "[\(guessedJSON)]"
+    }
+    defer { gate.signal() }
+
+    await home.refreshData(includeContinueWatching: false)
+    try await waitUntil {
+      PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/search" }
+    }
+
+    let origin = MediaRecognitionOrigin(identity: nil, title: guessed.title, year: guessed.subtitle, type: guessed.type)
+    let check = try XCTUnwrap(
+      NameRecognitionCheck(origin: origin, originYear: "2020", tmdbID: 444, tmdbType: "电影"))
+    await service.rejectNameRecognition(check, serverKey: service.baseURL)
+    // 排除通知在主队列上分发：等它处理完再放行卡住的识别。
+    try await Task.sleep(for: .milliseconds(50))
+
+    gate.signal()
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertNotEqual(
+      home.libraryLink(for: guessed, server: "a"), .detail(tmdbID: 444, mediaType: "电影"),
+      "认错的编号不能被那批识别写回")
+  }
+
   /// 「最近添加」已有补图后，若 TMDB 对应关系暂时不可用且按片名重新查回空路径，
   /// 必须把旧路径和旧 URL 一起保留，不能写进空路径导致卡片和详情占位都取不到图。
   func testLatestPosterFallbackKeepsPreviousPathAndURLWhenUnlinkedLookupReturnsEmptyPath() async throws {

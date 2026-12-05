@@ -906,6 +906,50 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertTrue(proxiedEntryURL.absoluteString.contains("/api/v1/system/cache/image"))
   }
 
+  /// 按片名补的海报被证实认错：已经显示的那张要清掉，重找时不能因为身份没变就当成已经找到。
+  func testRejectedNameRecognitionClearsLatestPosterFallback() async throws {
+    let service = makeService()
+    let latestSelectionKey = service.profileKey.map { "home.latestMedia.selectedServer.v2_\($0)" }
+    defer {
+      if let latestSelectionKey { UserDefaults.standard.removeObject(forKey: latestSelectionKey) }
+    }
+    let viewModel = HomeViewModel(apiService: service)
+    viewModel.selectedLatestMediaServer = "emby"
+    HomeContinueWatchingURLProtocol.stub.setLatestResult(server: "emby", .success)
+    await viewModel.refreshData()
+
+    let item = try XCTUnwrap(viewModel.latestMedia.first)
+    HomeContinueWatchingURLProtocol.stub.setMediaSearchBody(
+      #"[{"tmdb_id":123,"source":"themoviedb","media_id":"123","title":"Emby Latest","type":"电影"}]"#)
+    HomeContinueWatchingURLProtocol.stub.setMediaDetailBody(
+      path: "/api/v1/media/123",
+      #"{"tmdb_id":123,"source":"themoviedb","media_id":"123","title":"Emby Latest","type":"电影","poster_path":"https://image.tmdb.org/t/p/original/latest-poster.jpg"}"#)
+
+    viewModel.loadPosterFallback(for: item, server: "emby")
+    try await waitUntil { viewModel.posterFallbackURL(for: item, server: "emby") != nil }
+    let searchesBeforeReject = requestCount(path: "/api/v1/media/search")
+
+    // 豆瓣等按来源身份记的认错和首页卡片无关：补好的海报不动。
+    let doubanOrigin = MediaRecognitionOrigin(
+      identity: MediaIdentity(source: "douban", mediaId: "1"), title: nil, year: nil, type: nil)
+    let doubanCheck = try XCTUnwrap(
+      NameRecognitionCheck(origin: doubanOrigin, originYear: "2020", tmdbID: 123, tmdbType: "电影"))
+    await service.rejectNameRecognition(doubanCheck, serverKey: service.baseURL)
+    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertNotNil(viewModel.posterFallbackURL(for: item, server: "emby"), "别的来源认错不影响首页")
+
+    let origin = MediaRecognitionOrigin(identity: nil, title: item.title, year: item.subtitle, type: item.type)
+    let check = try XCTUnwrap(
+      NameRecognitionCheck(origin: origin, originYear: "2020", tmdbID: 123, tmdbType: "电影"))
+    await service.rejectNameRecognition(check, serverKey: service.baseURL)
+
+    try await waitUntil { viewModel.posterFallbackURL(for: item, server: "emby") == nil }
+    // 排除这部后重新识别，没有别的结果：不能把那张错图补回来。
+    try await waitUntil { requestCount(path: "/api/v1/media/search") > searchesBeforeReject }
+    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertNil(viewModel.posterFallbackURL(for: item, server: "emby"))
+  }
+
   /// 首页「继续观看」补图保留原始背景路径，切换图片代理后卡片与详情入口占位都按新配置解析。
   func testContinueWatchingFallbackSourceReResolvesWhenImageProxyChanges() async throws {
     let service = makeService()
@@ -1318,68 +1362,80 @@ final class ImageFallbackStoreTests: XCTestCase {
     URL(string: "https://image.local/\(name).jpg")!
   }
 
-  func testSameIdentityFoundOnce() {
+  func testSameIdentityFoundOnce() throws {
     var store = ImageFallbackStore<TestIdentity>()
     let identity = TestIdentity(id: "1")
-    XCTAssertTrue(store.beginLoad(key: "k", identity: identity))
-    XCTAssertTrue(store.apply(url: url("a"), for: "k", identity: identity))
+    let ticket = try XCTUnwrap(store.beginLoad(key: "k", identity: identity))
+    XCTAssertTrue(store.apply(url: url("a"), for: ticket))
     XCTAssertEqual(store.url(for: "k"), url("a"))
-    XCTAssertFalse(store.beginLoad(key: "k", identity: identity), "同一身份已有图就不再找")
+    XCTAssertNil(store.beginLoad(key: "k", identity: identity), "同一身份已有图就不再找")
   }
 
-  func testChangedIdentityResolvesAgainAndNilClears() {
+  func testChangedIdentityResolvesAgainAndNilClears() throws {
     var store = ImageFallbackStore<TestIdentity>()
-    let first = TestIdentity(id: "1")
-    XCTAssertTrue(store.beginLoad(key: "k", identity: first))
-    XCTAssertTrue(store.apply(url: url("a"), for: "k", identity: first))
+    let first = try XCTUnwrap(store.beginLoad(key: "k", identity: TestIdentity(id: "1")))
+    XCTAssertTrue(store.apply(url: url("a"), for: first))
 
-    let second = TestIdentity(id: "2")
-    XCTAssertTrue(store.beginLoad(key: "k", identity: second), "身份变了要按新身份重找")
-    XCTAssertTrue(store.apply(url: nil, for: "k", identity: second))
+    let second = try XCTUnwrap(
+      store.beginLoad(key: "k", identity: TestIdentity(id: "2")), "身份变了要按新身份重找")
+    XCTAssertTrue(store.apply(url: nil, for: second))
     XCTAssertNil(store.url(for: "k"))
   }
 
-  func testUnchangedResultDoesNotRedraw() {
+  func testUnchangedResultDoesNotRedraw() throws {
     var store = ImageFallbackStore<TestIdentity>()
-    let identity = TestIdentity(id: "1")
-    XCTAssertTrue(store.beginLoad(key: "k", identity: identity))
-    XCTAssertTrue(store.apply(url: url("a"), for: "k", identity: identity))
-    XCTAssertFalse(store.apply(url: url("a"), for: "k", identity: identity), "结果没变不重复通知")
+    let ticket = try XCTUnwrap(store.beginLoad(key: "k", identity: TestIdentity(id: "1")))
+    XCTAssertTrue(store.apply(url: url("a"), for: ticket))
+    XCTAssertFalse(store.apply(url: url("a"), for: ticket), "结果没变不重复通知")
   }
 
-  func testStaleIdentityResultIsDropped() {
+  func testStaleIdentityResultIsDropped() throws {
     var store = ImageFallbackStore<TestIdentity>()
-    let old = TestIdentity(id: "1")
-    XCTAssertTrue(store.beginLoad(key: "k", identity: old))
-    XCTAssertTrue(store.beginLoad(key: "k", identity: TestIdentity(id: "2")))
-    XCTAssertFalse(store.apply(url: url("stale"), for: "k", identity: old), "旧身份的结果不写回")
+    let old = try XCTUnwrap(store.beginLoad(key: "k", identity: TestIdentity(id: "1")))
+    XCTAssertNotNil(store.beginLoad(key: "k", identity: TestIdentity(id: "2")))
+    XCTAssertFalse(store.apply(url: url("stale"), for: old), "旧身份的结果不写回")
     XCTAssertNil(store.url(for: "k"))
   }
 
-  func testClearDropsStateAndAllowsLoadingAgain() {
+  /// 清掉后同一身份马上重找：清图前发出、晚返回的那次不能把旧图写回，也不能盖掉重找的结果。
+  func testForgottenLoadCannotWriteBackEvenWithSameIdentity() throws {
     var store = ImageFallbackStore<TestIdentity>()
     let identity = TestIdentity(id: "1")
-    XCTAssertTrue(store.beginLoad(key: "k", identity: identity))
-    XCTAssertTrue(store.apply(url: url("a"), path: "/a.jpg", for: "k", identity: identity))
+    let stale = try XCTUnwrap(store.beginLoad(key: "k", identity: identity))
+    XCTAssertTrue(store.forget { $0 == identity })
+    let fresh = try XCTUnwrap(store.beginLoad(key: "k", identity: identity))
+
+    XCTAssertFalse(store.apply(url: url("wrong"), for: stale), "清图前的取图作废")
+    XCTAssertNil(store.url(for: "k"))
+    XCTAssertTrue(store.apply(url: url("right"), for: fresh))
+    XCTAssertFalse(store.apply(url: url("wrong"), for: stale))
+    XCTAssertEqual(store.url(for: "k"), url("right"))
+  }
+
+  func testClearDropsStateAndAllowsLoadingAgain() throws {
+    var store = ImageFallbackStore<TestIdentity>()
+    let identity = TestIdentity(id: "1")
+    let ticket = try XCTUnwrap(store.beginLoad(key: "k", identity: identity))
+    XCTAssertTrue(store.apply(url: url("a"), path: "/a.jpg", for: ticket))
     XCTAssertEqual(store.path(for: "k"), "/a.jpg")
     store.clear()
     XCTAssertNil(store.url(for: "k"))
     XCTAssertNil(store.path(for: "k"))
-    XCTAssertTrue(store.beginLoad(key: "k", identity: identity), "clear 后可以重新找")
+    XCTAssertNotNil(store.beginLoad(key: "k", identity: identity), "clear 后可以重新找")
+    XCTAssertFalse(store.apply(url: url("a"), for: ticket), "clear 前的取图写不回")
   }
 
-  func testPathTracksRawSourceAndClearsWithNilURL() {
+  func testPathTracksRawSourceAndClearsWithNilURL() throws {
     var store = ImageFallbackStore<TestIdentity>()
-    let identity = TestIdentity(id: "1")
-    XCTAssertTrue(store.beginLoad(key: "k", identity: identity))
-    XCTAssertTrue(store.apply(url: url("a"), path: "/first.jpg", for: "k", identity: identity))
+    let ticket = try XCTUnwrap(store.beginLoad(key: "k", identity: TestIdentity(id: "1")))
+    XCTAssertTrue(store.apply(url: url("a"), path: "/first.jpg", for: ticket))
     XCTAssertEqual(store.path(for: "k"), "/first.jpg")
-    XCTAssertFalse(store.apply(url: url("a"), path: "/first.jpg", for: "k", identity: identity))
-    XCTAssertTrue(store.apply(url: url("a"), path: "/second.jpg", for: "k", identity: identity))
+    XCTAssertFalse(store.apply(url: url("a"), path: "/first.jpg", for: ticket))
+    XCTAssertTrue(store.apply(url: url("a"), path: "/second.jpg", for: ticket))
     XCTAssertEqual(store.path(for: "k"), "/second.jpg")
-    XCTAssertTrue(store.apply(url: url("a"), path: "", for: "k", identity: identity))
+    XCTAssertTrue(store.apply(url: url("a"), path: "", for: ticket))
     XCTAssertNil(store.path(for: "k"), "空路径不会写入原始路径缓存")
-    XCTAssertTrue(store.apply(url: nil, path: "/ignored.jpg", for: "k", identity: identity))
+    XCTAssertTrue(store.apply(url: nil, path: "/ignored.jpg", for: ticket))
     XCTAssertNil(store.path(for: "k"))
   }
 }

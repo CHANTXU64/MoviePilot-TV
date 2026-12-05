@@ -1570,6 +1570,17 @@ class MediaDetailViewModel: ObservableObject {
     }
   }
 
+  /// 这一页是名称识别跳过来的：按年份核对一次，明显不是同一部（来源年份和这部的首播、各季首播或上映年
+  /// 都差一年以上）的记进反向缓存，来源以后不再跳到这里。页面照常显示，不打断用户。
+  private func verifyNameRecognizedRoute(against fullDetail: MediaInfo) {
+    guard let check = routeMedia.nameRecognitionCheck, check.isContradicted(by: fullDetail) else {
+      return
+    }
+    let apiService = apiService
+    let serverKey = apiService.baseURL
+    Task { await apiService.rejectNameRecognition(check, serverKey: serverKey) }
+  }
+
   /// 应用完整的媒体详情数据并加载辅助内容。
   /// 在 fullDetail 加载完成后调用，负责：
   /// 1. 设置 detail、更新背景图、派生演职员等所有依赖属性（同步，立即生效）
@@ -1601,6 +1612,7 @@ class MediaDetailViewModel: ObservableObject {
 
     guard !hasAppliedFullDetail else { return }
     hasAppliedFullDetail = true
+    verifyNameRecognizedRoute(against: fullDetail)
     // 完整详情没有可用身份或不提供应用内播放（如媒体类型不支持）：播放占位到此为止，不再等入库核对的结果。
     if fullDetail.identity == nil
       || !InAppPlaybackAvailability.offers(
@@ -2410,7 +2422,9 @@ class MediaDetailViewModel: ObservableObject {
         return false
       }
     } else {
-      didCancel = await deleteResolvedSubscription(snapshot: snapshot)
+      // 确认框只按当前已知的身份写出要取消的订阅：按下确认时详情可能刚加载完、多出片名猜出的编号，不临时改用它去删。
+      didCancel = await deleteResolvedSubscription(
+        snapshot: snapshot, usesRecognizedTmdbId: confirmation == nil)
     }
     guard apiService.isSessionUnchanged(from: snapshot) else { return false }
 
@@ -2507,10 +2521,12 @@ class MediaDetailViewModel: ObservableObject {
     return UnsubscribeConfirmation(message: message, subscriptionID: nil, snapshot: snapshot)
   }
 
-  private func deleteResolvedSubscription(snapshot: APIServiceSessionSnapshot) async -> Bool {
+  private func deleteResolvedSubscription(
+    snapshot: APIServiceSessionSnapshot, usesRecognizedTmdbId: Bool
+  ) async -> Bool {
     guard apiService.canAccess(.subscribe) else { return false }
     var fallbackSubscriptionId: Int?
-    for media in subscriptionLookupCandidates() {
+    for media in usesRecognizedTmdbId ? subscriptionLookupCandidates() : [detail] {
       do {
         guard apiService.isSessionUnchanged(from: snapshot) else { return false }
         guard
