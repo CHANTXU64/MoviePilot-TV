@@ -931,6 +931,44 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertFalse(viewModel.isResolvingDoubanSource)
   }
 
+  /// 第 2 季的兜底条目和另一季识别出同一个豆瓣 ID：切回第 2 季不能把带季号的结果当成兜底。
+  func testSameIDFromOtherSeasonIsNotTreatedAsDisplayedFallback() async throws {
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 66732,
+      douban_id: "26359270",
+      source: "themoviedb",
+      title: "怪奇物语",
+      type: "电视剧",
+      rawPayload: ["number_of_seasons": .int(2)]
+    )
+    let routeMedia = MediaInfo(
+      tmdb_id: 66732, source: "themoviedb", title: "怪奇物语", type: "电视剧", season: 2)
+    let viewModel = makeViewModel(
+      detail: detail, lookups: lookups, origin: nil, routeMedia: routeMedia)
+
+    // 第 2 季查空，落回详情自带的未分季条目。
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("第 2 季落到详情条目") {
+      viewModel.doubanChipTitle(for: .comment) == "短评 1"
+    }
+
+    // 第 1 季识别回同一个豆瓣 ID，条目带第 1 季标签。
+    lookups.recognitionResult = .success("26359270")
+    viewModel.doubanSeasonDidChange(1)
+    try await waitUntil("第 1 季识别成功") {
+      viewModel.doubanChipTitle(for: .comment) == "第1季 短评 1"
+    }
+
+    // 切回第 2 季：应重新按第 2 季解析并回到未分季兜底，不能把第 1 季的结果当成兜底。
+    lookups.recognitionResult = .success(nil)
+    viewModel.doubanSeasonDidChange(2)
+    try await waitUntil("切回第 2 季重新落回兜底") {
+      viewModel.doubanChipTitle(for: .comment) == "短评 1"
+    }
+    XCTAssertEqual(lookups.recognitionCalls.map(\.season), [2, 1, 2])
+  }
+
   // MARK: - 失败与重试
 
   /// 两个来源都出错时不算「确认没有」：评论区块显示可重试的失败卡，点重试能重新解析。
@@ -2022,6 +2060,17 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   func testRecognizeDoubanIDRejectsDifferentSeasonFromRecognition() async throws {
     DoubanResolutionStubURLProtocol.recognizeBody = RecognizeDoubanStub.body(
       doubanID: "11111111", type: "电视剧", title: "怪奇物语 第1季", year: "2017", season: 1)
+
+    let doubanID = try await service.recognizeDoubanID(
+      title: "怪奇物语", year: "2017", type: "电视剧", season: 2)
+
+    XCTAssertNil(doubanID)
+  }
+
+  /// 标题写的是这一季、但 `media_info.season` 明确是另一季：冲突回包不能采信。
+  func testRecognizeDoubanIDRejectsConflictingSeasonField() async throws {
+    DoubanResolutionStubURLProtocol.recognizeBody = RecognizeDoubanStub.body(
+      doubanID: "11111111", type: "电视剧", title: "怪奇物语 第2季", year: "2017", season: 1)
 
     let doubanID = try await service.recognizeDoubanID(
       title: "怪奇物语", year: "2017", type: "电视剧", season: 2)

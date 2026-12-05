@@ -1361,8 +1361,13 @@ class MediaDetailViewModel: ObservableObject {
       // 详情给的未分季兜底条目现在没显示（例如刚从另一季切回）：仍要按这一季试一次专属识别，
       // 失败后会重新落回兜底条目；兜底已经显示、或没有兜底时才直接返回。
       let fallback = unscopedDetailFallback
+      // 和 `handleMissingDoubanResolution` 同一判据：只有季号为空的同一条目才算「兜底已展示」，
+      // 别的季识别出同一个豆瓣 ID 时不能当成兜底，否则切回来会沿用带季号的内容。
+      let currentSource = doubanSourceBox.value
       let isShowingFallback =
-        fallback.map { doubanSourceBox.value?.doubanID == $0.doubanID } ?? false
+        fallback.map {
+          currentSource?.season == nil && currentSource?.doubanID == $0.doubanID
+        } ?? false
       if fallback == nil || isShowingFallback {
         cancelDoubanResolution()
         // 结论状态也要切回这一季：否则上一季返回的失败卡和重试按钮会留在这一季画面上。

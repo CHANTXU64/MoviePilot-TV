@@ -3740,6 +3740,11 @@ class APIService: ObservableObject {
     if let type, normalizeMediaType(type) != normalizeMediaType(recognizedType) {
       return nil
     }
+    // 后端明确给了 `media_info.season` 时也要和请求季一致：共享片名匹配只看标题写明的季，
+    // 识别词或服务端缓存改写查询后可能出现标题写这一季、字段却是另一季的冲突回包。
+    if let season, let recognizedSeason = info.season, recognizedSeason != season {
+      return nil
+    }
     // 片名必须和详情里的片名或别名对上（规则见 `MediaTitleMatching.matchedSeason`），
     // 片名写明的季号要是这一季，年份（有的话）相差不超过一年。
     let knownTitles = MediaTitleMatching.bases([title] + aliases)
