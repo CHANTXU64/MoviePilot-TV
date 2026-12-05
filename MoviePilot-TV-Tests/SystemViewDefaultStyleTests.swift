@@ -447,6 +447,15 @@ final class SystemViewDefaultStyleTests: XCTestCase {
         "!allowsRequests || isEntryLoading",  // 搜索菜单里的菜单项，菜单按钮本身仍可聚焦
       ].sorted(),
       "加载期新增 disabled 前先确认焦点仍能进详情页，再登记到这里")
+    // 搜索菜单的 disabled 只挂在菜单项上：挪到外层菜单按钮，加载期按钮就失去焦点资格。
+    let searchItemsDisabled = try XCTUnwrap(source.range(of: ".disabled(!allowsRequests || isEntryLoading)"))
+    let afterSearchItems = source[searchItemsDisabled.upperBound...]
+      .drop(while: { $0.isWhitespace })
+    XCTAssertTrue(afterSearchItems.hasPrefix("} label: {"), "disabled 必须紧接在搜索菜单内容的末尾")
+    XCTAssertTrue(
+      afterSearchItems.dropFirst("} label: {".count).drop(while: { $0.isWhitespace })
+        .hasPrefix("Image(systemName: AppSymbol.searchMenu)"),
+      "紧随其后的是搜索菜单按钮本身")
     XCTAssertTrue(containerSource.contains("isEntryLoading: !isReady"))
     XCTAssertFalse(containerSource.contains(".allowsHitTesting(!isReady)"))
     XCTAssertFalse(containerSource.contains("isLoadingFocusAnchorFocused"))

@@ -473,6 +473,13 @@ class ContentViewModel: ObservableObject {
     return !navigation(for: route.targetTab).containsEntry(id: route.id)
   }
 
+  /// 挂起的入口要不要逐帧等呈现就绪。启动校验期间只能 `.wait` 的入口不用轮询：
+  /// 每帧推进都只会得到 `.wait`，校验结束时 `ContentView` 会主动推进一次。
+  var needsTopShelfResumePolling: Bool {
+    guard needsTopShelfResume, let route = topShelfRoute else { return false }
+    return disposition(for: route) != .wait
+  }
+
   /// 入口已入栈、但用户已经点进子页面把它盖住：交接在语义上结束了，
   /// 只剩 `didPresent` 或看门狗还没到。看门狗、Tab 回写和 `$session` 换栈都按这一条判断。
   private func isTopShelfHandoffCoveredByChildPage(_ route: PendingTopShelfRoute) -> Bool {

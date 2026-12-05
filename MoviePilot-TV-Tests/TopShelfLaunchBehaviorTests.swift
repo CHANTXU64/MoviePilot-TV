@@ -1016,6 +1016,8 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service)))
     model.prepareTopShelfRoute(route)
     XCTAssertEqual(model.acceptTopShelfRoute(route), .wait)
+    XCTAssertTrue(model.needsTopShelfResume)
+    XCTAssertFalse(model.needsTopShelfResumePolling, "启动校验期间只能等待的入口不逐帧轮询")
     model.selectedTab = .system
     model.topShelfTabSelectionDidChange(to: .system)
     XCTAssertEqual(model.selectedTab, .system, "未入栈时不切 Tab（目标不可见时也不退回首页）")
@@ -1182,6 +1184,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     try await Task.sleep(for: .milliseconds(200))
     XCTAssertNotNil(model.topShelfRoute)
     XCTAssertTrue(model.needsTopShelfResume, "入口应当停在等弹窗关闭")
+    XCTAssertTrue(model.needsTopShelfResumePolling, "被弹窗挂起的入口要逐帧等呈现就绪")
     XCTAssertEqual(model.recommendNavigation.path.count, 0)
 
     // 贵弹窗登记：轮询的预检必须在弹窗仍然开着时就放弃这次交接
@@ -1350,9 +1353,6 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertEqual(viewModel.recommendNavigation.path.count, 1)
   }
 
-  /// 回归：同一账号只改权限时，`$session` 发布会把导航栈整棵换掉（retire + 换新）。
-  /// 卡片按账号仍然有效，但入口必须跟着栈一起撤销，否则 route 还在、栈已经没了，
-  /// 看门狗永远等不到 `topEntryID`，`isOpeningTopShelf` 卡死、货架同步被永久压住。
   /// 回归：同一账号只改权限时，`$session` 发布会把导航栈整棵换掉。
   /// 入口本身仍然有效（账号没变、目标 Tab 还在）：必须在新栈里重新交接，
   /// 既不能留下"route 还在、栈没了"的卡死，也不能把用户这次点击丢掉。
@@ -1477,7 +1477,6 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertEqual(coordinator.path.count, 1)
   }
 
-  /// 贵弹窗（订阅/Fork）登记有效时，挂起的入口必须放弃，不能插到弹窗下面。
   /// 交接还没结束、用户已经点进子页面时，回前台不能把原卡片当成"还没入栈"再入栈一次，
   /// 否则 `openExternal` 会把两层路径换成一层，子页面的生命周期被释放。
   func testResumeDoesNotReplayCardAlreadyCoveredByChildPage() throws {
@@ -1744,6 +1743,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
         cancelsEditing: false, canCancelEditing: { true }))
   }
 
+  /// 贵弹窗（订阅/Fork）登记有效时，挂起的入口必须放弃，不能插到弹窗下面。
   func testCostlyModalAbandonsParkedHandoff() async throws {
     CostlyModalPresentation.reset()
     defer { CostlyModalPresentation.reset() }
