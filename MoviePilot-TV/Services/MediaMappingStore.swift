@@ -110,7 +110,7 @@ actor MediaMappingStore {
         mapping.tmdb_id == tmdbID
       else { continue }
       // 电影只按 TMDB 编号登记；剧集还要求确认季一致，整剧关系不能被某一季的反查命中。
-      if tmdbType == "tv", mapping.tmdb_season != tmdbSeason { continue }
+      if tmdbType == "tv", mapping.confirmedTMDBSeason != tmdbSeason { continue }
       let candidate = ConfirmedSource(mediaID: mapping.media_id, type: mapping.type)
       if !sources.contains(candidate) { sources.append(candidate) }
     }
@@ -170,7 +170,7 @@ actor MediaMappingStore {
   ) -> Bool {
     guard let requestedSeason else { return false }
     if mapping.season != requestedSeason { return true }
-    return mapping.tmdb_type == "tv" && mapping.tmdb_season == nil
+    return mapping.tmdb_type == "tv" && mapping.confirmedTMDBSeason == nil
   }
 
   // MARK: - 磁盘
@@ -243,7 +243,7 @@ actor MediaMappingStore {
         let reverseKey = Self.reverseKey(
           tmdbType: record.mapping.tmdb_type,
           tmdbID: record.mapping.tmdb_id,
-          tmdbSeason: record.mapping.tmdb_season)
+          tmdbSeason: record.mapping.confirmedTMDBSeason)
       else { continue }
       index[reverseKey, default: []].insert(forwardKey)
     }

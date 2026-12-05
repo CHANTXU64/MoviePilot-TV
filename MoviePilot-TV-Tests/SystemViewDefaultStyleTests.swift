@@ -421,15 +421,32 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(source.contains(".focused($focusedAuxiliaryHeader, equals: .library)"))
     XCTAssertEqual(
       source.components(separatedBy: ".disabled(isEntryLoading || locksContentPage)").count - 1, 1)
-    // 加载期只有第二页内容被 disabled，头部按钮必须保持可聚焦（防将来给某个头部按钮加回 disabled）。
-    // 来源跳转按钮是有意保留的例外：其他头部按钮仍可聚焦，焦点照样能进详情页。
-    let sourceButtonDisabled = try XCTUnwrap(source.range(of: ".disabled(isEntryLoading || !allowsRequests)"))
-    let afterSourceButton = source[sourceButtonDisabled.upperBound...]
-    let nextFocus = try XCTUnwrap(afterSourceButton.range(of: ".focused("))
-    XCTAssertTrue(
-      afterSourceButton[nextFocus.lowerBound...].hasPrefix(".focused($focusedAuxiliaryHeader, equals: .source)"),
-      "加载期唯一允许 disabled 的头部按钮是来源跳转")
-    XCTAssertEqual(source.components(separatedBy: ".disabled(isEntryLoading").count - 1, 2)
+    // 加载期被 disabled 的位置逐条登记：订阅、搜索菜单按钮和 TMDB 按钮保持可聚焦，焦点照样能进详情页。
+    // 按 `.disabled(...)` 的完整参数比对，不依赖条件的书写顺序或换行；新增一处就会失败。
+    var entryLoadingDisables: [String] = []
+    var searchStart = source.startIndex
+    while let open = source.range(of: ".disabled(", range: searchStart..<source.endIndex) {
+      var depth = 1
+      var index = open.upperBound
+      while index < source.endIndex, depth > 0 {
+        if source[index] == "(" { depth += 1 } else if source[index] == ")" { depth -= 1 }
+        index = source.index(after: index)
+      }
+      let argument = String(source[open.upperBound..<source.index(before: index)])
+      if argument.contains("isEntryLoading") { entryLoadingDisables.append(argument) }
+      searchStart = index
+    }
+    XCTAssertEqual(
+      entryLoadingDisables.sorted(),
+      [
+        "isEntryLoading || locksContentPage",  // 第二页内容
+        "playbackTarget == nil || isEntryLoading || !allowsRequests",  // 播放
+        "!isDoubanButtonReady || isEntryLoading",  // 豆瓣
+        "isEntryLoading || !allowsRequests",  // 来源跳转
+        "libraryAppURL == nil || isEntryLoading || !allowsRequests",  // 跳转媒体库
+        "!allowsRequests || isEntryLoading",  // 搜索菜单里的菜单项，菜单按钮本身仍可聚焦
+      ].sorted(),
+      "加载期新增 disabled 前先确认焦点仍能进详情页，再登记到这里")
     XCTAssertTrue(containerSource.contains("isEntryLoading: !isReady"))
     XCTAssertFalse(containerSource.contains(".allowsHitTesting(!isReady)"))
     XCTAssertFalse(containerSource.contains("isLoadingFocusAnchorFocused"))

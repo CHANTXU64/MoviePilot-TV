@@ -3174,6 +3174,34 @@ final class MediaMappingTests: XCTestCase {
     XCTAssertNil(origin.sourceSeason)
   }
 
+  /// 电影映射永远不带 TMDB 季（上游 schema 本来就拒绝电影带季号）。季号统一由
+  /// `confirmedTMDBSeason` 取值后，守住电影目标不带选季提示这条约束。
+  func testMovieMappingNeverCarriesTMDBSeason() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    await CompatibilityEndpointURLProtocol.stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    try configure(service, backendVersion: "v3.2.7")
+    // 违反上游合同的回包：电影类型却带了 tmdb_season。
+    await CompatibilityEndpointURLProtocol.stub.setMediaMappingResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"movie","season":null,"tmdb_id":456,"tmdb_type":"movie","tmdb_season":3}}"#
+          .utf8
+      )
+    )
+    let item = MediaInfo(douban_id: "123", source: "douban", title: "测试电影", type: "电影")
+    let handler = MediaActionHandler(apiService: service)
+
+    let target = await handler.getTMDBJumpTarget(for: item)
+
+    let resolved = try XCTUnwrap(target)
+    XCTAssertEqual(resolved.type, "电影")
+    XCTAssertNil(resolved.tmdbSeasonHint, "电影不能带 TMDB 季提示")
+    XCTAssertNil(resolved.season, "电影导航目标不能带季号")
+    XCTAssertNil(resolved.tmdbRouteOrigin?.tmdbSeason)
+  }
+
   /// 完整详情只描述整剧、映射未命中：按完整详情片名识别，选季提示沿用卡片的季，不挂来源条目。
   func testNameRecognitionFallbackKeepsCardSeasonHint() async throws {
     installStub()

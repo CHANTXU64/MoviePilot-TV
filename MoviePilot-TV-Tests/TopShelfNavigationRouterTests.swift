@@ -251,6 +251,37 @@ final class TopShelfNavigationRouterTests: XCTestCase {
     XCTAssertEqual(expired.rejection, .staleSession)
   }
 
+  /// `.wait` 不是丢弃：目标 Tab 只是启动校验期间还没出现，等条件成熟会重新判定。
+  /// 携带拒绝原因会让调用方把一个仍然有效的入口上报成过期，触发不必要的货架重建。
+  func testWaitingForTabAvailabilityCarriesNoRejection() throws {
+    var payload = routePayload(sessionID: "session-a")
+    payload.accountKey = "0011223344556677"
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload))
+
+    let waiting = TopShelfNavigationPolicy.decision(
+      for: route,
+      isPreparingStartupSession: true,
+      isLoggedIn: true,
+      currentSessionID: "session-a",
+      currentAccountKey: "0011223344556677",
+      visibleTabs: [.home, .system]
+    )
+    XCTAssertEqual(waiting.disposition, .wait)
+    XCTAssertNil(waiting.rejection, "等待中的入口不能带拒绝原因")
+
+    // 启动校验结束仍不可见才是真正的拒绝，这时必须带原因。
+    let rejected = TopShelfNavigationPolicy.decision(
+      for: route,
+      isPreparingStartupSession: false,
+      isLoggedIn: true,
+      currentSessionID: "session-a",
+      currentAccountKey: "0011223344556677",
+      visibleTabs: [.home, .system]
+    )
+    XCTAssertEqual(rejected.disposition, .discard)
+    XCTAssertEqual(rejected.rejection, .tabUnavailable)
+  }
+
   private func routePayload(sessionID: String) -> TopShelfRoutePayload {
     TopShelfRoutePayload(
       sessionID: sessionID, entryOrigin: .recommend,

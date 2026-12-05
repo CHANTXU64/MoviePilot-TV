@@ -178,9 +178,11 @@ nonisolated enum TopShelfNavigationPolicy {
       return TopShelfNavigationDecision(disposition: .discard, rejection: rejection)
     }
     guard visibleTabs.contains(route.targetTab) else {
+      // `.wait` 不是丢弃：目标 Tab 只是启动校验期间还没出现，等条件成熟会重新判定。
+      // 拒绝原因只属于 `.discard`，等待中的入口不带原因。
       return TopShelfNavigationDecision(
         disposition: isPreparingStartupSession ? .wait : .discard,
-        rejection: .tabUnavailable
+        rejection: isPreparingStartupSession ? nil : .tabUnavailable
       )
     }
     return TopShelfNavigationDecision(

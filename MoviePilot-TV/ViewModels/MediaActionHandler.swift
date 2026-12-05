@@ -822,9 +822,8 @@ class MediaActionHandler: ObservableObject {
     // 卡片没写季、回包给了具体来源季：这是后端对这个来源条目明确给出的分季关系，按回包算。
     let confirmsSourceSeason = MediaMapping.confirmsSourceSeason(
       mapping, requestedSeason: request.season)
-    let targetSeason = mapping.tmdb_type == "tv" && confirmsSourceSeason
-      ? MediaIdentifier.validSeason(mapping.tmdb_season)
-      : nil
+    // 只有剧集映射才有 TMDB 季，负季号按缺失处理（见 `confirmedTMDBSeason`）。
+    let targetSeason = confirmsSourceSeason ? mapping.confirmedTMDBSeason : nil
     var target = tmdbJumpTarget(
       for: item, tmdbId: mapping.tmdb_id, type: targetType, season: .some(targetSeason))
     target.tmdbSeasonHint = targetSeason

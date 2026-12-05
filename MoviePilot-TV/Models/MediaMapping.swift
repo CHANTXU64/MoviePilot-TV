@@ -43,10 +43,18 @@ extension MediaMapping {
     requestedSeason == nil || mapping.season == requestedSeason
   }
 
+  /// 剧集映射能当作「已确认 TMDB 季」用的季号：负值按缺失处理。
+  ///
+  /// 「字段存在」不等于「后端确认了这一季」：反查和缓存登记只认合法季号，
+  /// 否则脏数据会被当成某一季的确认关系。
+  nonisolated var confirmedTMDBSeason: Int? {
+    tmdb_type == "tv" ? MediaIdentifier.validSeason(tmdb_season) : nil
+  }
+
   /// 反查分季关系是否有分季证据：剧集回包必须自己带来源季和 TMDB 季。
   /// 后端可以从标题推断 `tmdb_season`，整剧匹配回退时也可能保留这个季号；
   /// 它只能当正查的选季提示，不能拿来选中某一季的豆瓣条目。电影不需要分季证据。
   nonisolated static func hasSeasonEvidence(_ mapping: MediaMapping) -> Bool {
-    mapping.tmdb_type == "tv" && mapping.season != nil && mapping.tmdb_season != nil
+    mapping.tmdb_type == "tv" && mapping.season != nil && mapping.confirmedTMDBSeason != nil
   }
 }

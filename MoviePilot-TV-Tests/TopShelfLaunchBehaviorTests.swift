@@ -1569,6 +1569,67 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertNil(viewModel.staleTopShelfSignal, "已完成交接的旧入口不该在换账号时报过期")
   }
 
+  /// 入口已被子页面覆盖、但看门狗还没到时换栈：交接在语义上已经结束，
+  /// 不能把用户已经离开的原卡片在新栈里重新打开。
+  func testSessionChangeDoesNotReplayHandoffCoveredByChildPage() async throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload(
+          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+    XCTAssertTrue(viewModel.isOpeningTopShelf)
+
+    // 交接还没收到 `didPresent`/看门狗，用户已经点进下一层。
+    viewModel.recommendNavigation.push(MediaInfo(tmdb_id: 99, title: "子页面", type: "电影"))
+    XCTAssertEqual(viewModel.recommendNavigation.path.count, 2)
+
+    // 同账号权限变化：整棵换栈，但已离开的入口不能续接。
+    service.replaceSessionForTesting(
+      baseURL: service.baseURL, token: "launch-token",
+      currentUser: Token(
+        access_token: "launch-token", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": true, "search": true, "subscribe": true, "manage": true],
+        user_id: 901, user_name: "launch-user", avatar: nil))
+    // 换栈后的续接在下一个主线程任务里执行，等它跑完再看新栈有没有被重放。
+    await settleMainQueue()
+
+    XCTAssertNil(viewModel.topShelfRoute, "被子页面覆盖的入口必须随换栈结束")
+    XCTAssertFalse(viewModel.isOpeningTopShelf)
+    XCTAssertEqual(viewModel.recommendNavigation.path.count, 0, "不能在新栈重放已离开的入口")
+    XCTAssertFalse(viewModel.needsTopShelfResume)
+    XCTAssertNil(viewModel.staleTopShelfSignal, "用户自己走开的入口不该报过期")
+    XCTAssertEqual(viewModel.selectedTab, .home, "旧栈整棵换掉，和已完成的交接一样回到首页")
+  }
+
+  /// 入口已被子页面覆盖时换账号：同样不能报过期、触发货架重建。
+  func testForeignAccountChangeDoesNotReportStaleForCoveredHandoff() throws {
+    let service = makeService()
+    let viewModel = ContentViewModel(
+      apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let route = try XCTUnwrap(
+      PendingTopShelfRoute(
+        payload: payload(
+          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+    XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
+    viewModel.recommendNavigation.push(MediaInfo(tmdb_id: 99, title: "子页面", type: "电影"))
+
+    service.replaceSessionForTesting(
+      baseURL: service.baseURL, token: "other-token",
+      currentUser: Token(
+        access_token: "other-token", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": true], user_id: 902, user_name: "other-user", avatar: nil))
+
+    XCTAssertNil(viewModel.topShelfRoute)
+    XCTAssertFalse(viewModel.isOpeningTopShelf)
+    XCTAssertNil(
+      viewModel.staleTopShelfSignal,
+      "用户已经离开的入口在换账号时不该报过期，否则会白白重建货架")
+    XCTAssertEqual(viewModel.selectedTab, .home, "换账号不能停在旧账号入口所属的 Tab")
+  }
+
   /// 预检必须在模态/转场判定之前执行：贵弹窗期间也要能取消交接，且取消后本帧不再继续。
   func testPresentationReadyRunsPreflightBeforeModalCheck() throws {
     var preflights = 0
