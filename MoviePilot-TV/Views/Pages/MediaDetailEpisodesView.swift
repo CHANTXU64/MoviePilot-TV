@@ -139,7 +139,7 @@ private enum EpisodeRowFocus: Hashable {
   case episode(MoviePilotEpisode.ID)
 }
 
-/// 行头右侧的控件。焦点停在它们上面时，入口重定向条要让路，往上移动才能回到上一行。
+/// 行头右侧的控件。
 private enum EpisodeHeaderControl: Hashable {
   case page, seasonRetry, availabilityRetry, group, expand
 }
@@ -151,8 +151,8 @@ enum EpisodeShelfHeader {
     seasonNumber != nil && seasonCount > 1
   }
 
-  /// 下移要不要跳过行头：左边没有选季控件、右边却确实有可聚焦控件时才跳。
-  /// 行头只有文字标题时直接进卡片，跳转条只占位。
+  /// 移进这一行时要不要跳过行头：左边没有选季控件、右边却确实有可聚焦控件时才跳。
+  /// 行头只有文字标题时本来就直接进卡片，不用跳。
   static func redirectsFocusDown(seasonNumber: Int?, seasonCount: Int, hasHeaderControls: Bool) -> Bool {
     hasHeaderControls && !showsSeasonControls(seasonNumber: seasonNumber, seasonCount: seasonCount)
   }
@@ -486,10 +486,6 @@ private struct EpisodeBrowser: View {
     return state.results?.values.contains(where: { if case .failed = $0 { true } else { false } }) == true
   }
 
-  private var hasShelfFocus: Bool {
-    focus != nil || focusedSeason != nil || focusedHeaderControl != nil
-  }
-
   private func shelfRowID(for page: ArraySlice<MoviePilotEpisode>) -> EpisodeShelfHeader.RowID {
     EpisodeShelfHeader.RowID(groupID: groupID, firstEpisodeID: page.first?.id)
   }
@@ -544,14 +540,6 @@ private struct EpisodeBrowser: View {
       case .shelf(let showsHeader, _):
         VStack(alignment: .leading, spacing: 0) {
           if showsHeader {
-            // 行头左边只有文字标题，右边只有按钮：从上方下移先落到这里再交给集卡片，
-            // 不停在右侧按钮上（否则再下移会落到按钮正下方的那一集）。
-            // 焦点在卡片或行头按钮上时禁用，往上移动照常回到行头、再回到上一行。
-            FocusRedirector(
-              isEnabled: skipsHeaderOnFocusDown && !hasShelfFocus && headerEntryEpisodeID != nil
-            ) {
-              if let id = headerEntryEpisodeID { focus = .episode(id) }
-            }
             shelfHeader
               .transition(.opacity.combined(with: .move(edge: .bottom)))
           }
@@ -560,6 +548,14 @@ private struct EpisodeBrowser: View {
             .zIndex(2)
         }
         .focusLiftRow(cardImageSize: EpisodeCardLayout.stillSize)
+        // 行头左边只有文字标题、右边只有按钮时，焦点从别的行移进来直接落到入口那一集，
+        // 不停在右侧按钮上（否则再下移会落到按钮正下方的那一集）。行内移动不受影响，往上照常能到行头按钮。
+        // 行头没显示（第二页首行在第一页底部预露）时没有按钮要躲，照常落到正下方的卡片。
+        // 用系统的默认焦点而不是落地后再用代码转交：代码转交会让系统在页面按行滚动之后再补滚一次，把它盖掉。
+        .defaultFocus(
+          $focus,
+          showsHeader && skipsHeaderOnFocusDown ? headerEntryEpisodeID.map { .episode($0) } : nil,
+          priority: .userInitiated)
       }
     }
     .task(id: allowsRequests && needsSeasonLookup

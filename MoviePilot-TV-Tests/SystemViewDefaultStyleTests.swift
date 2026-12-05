@@ -860,14 +860,17 @@ final class SystemViewDefaultStyleTests: XCTestCase {
   func testMediaDetailKeepsFirstRowPeekAndShortContentScrollRange() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/MediaDetailView.swift")
 
+    // 第一页底部露出第二页首行。
     XCTAssertTrue(source.contains(".frame(height: UIScreen.main.bounds.height * 0.94)"))
-    XCTAssertTrue(
+    // 第二页至少一屏高：短内容也能滚到第二页顶部；内容末尾就是滚动区末尾，按行滚动到底时停住，
+    // 不再在末尾垫一屏空白。
+    XCTAssertTrue(source.contains(".frame(minHeight: UIScreen.main.bounds.height, alignment: .top)"))
+    XCTAssertFalse(
       containsTrimmedLineSequence(
         source,
         ["Color.clear", ".frame(height: UIScreen.main.bounds.height)"]
       )
     )
-    XCTAssertFalse(source.contains(".frame(minHeight: UIScreen.main.bounds.height, alignment: .top)"))
   }
 
   func testMediaDetailNavigationUsesUnifiedImageLifecycleInSource() throws {

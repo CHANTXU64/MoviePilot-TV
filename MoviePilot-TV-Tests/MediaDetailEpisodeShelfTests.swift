@@ -210,22 +210,22 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
     XCTAssertFalse(adopts(next, selectedSeason: true), "用户选过季后不再跟随")
   }
 
-  /// 行头只有文字标题时关闭跳转条的聚焦能力，保留布局占位。
+  /// 只有行头右边有按钮、左边没有选季控件时，移进这一行才跳过行头。
   func testFocusDownRedirectOnlyWhenTheHeaderHasControlsButNoSeasonPicker() {
     XCTAssertTrue(EpisodeShelfHeader.redirectsFocusDown(seasonNumber: 1, seasonCount: 1, hasHeaderControls: true))
     XCTAssertTrue(EpisodeShelfHeader.redirectsFocusDown(seasonNumber: nil, seasonCount: 3, hasHeaderControls: true))
     XCTAssertFalse(
       EpisodeShelfHeader.redirectsFocusDown(seasonNumber: 1, seasonCount: 1, hasHeaderControls: false),
-      "行头只有文字标题时跳转条不可聚焦")
+      "行头只有文字标题时本来就直接进卡片")
     XCTAssertFalse(
       EpisodeShelfHeader.redirectsFocusDown(seasonNumber: 1, seasonCount: 2, hasHeaderControls: true),
       "有选季控件时照常进入行头")
   }
 
-  /// 入口重定向条必须在行头之上（比右侧按钮更近才抢得到下移），一直占位、只切换能否聚焦，
-  /// 且焦点在卡片或行头按钮上时让路。锚点由横排自己持有，随 `.id` 重建清空后再报给行容器。
+  /// 移进这一行时由系统默认焦点直接落到入口那一集，不在落地后用代码转交（转交会让系统补滚一次，
+  /// 盖掉详情页的按行滚动）。锚点由横排自己持有，随 `.id` 重建清空后再报给行容器。
   /// 只钉住接线，Focus Engine 的实际落点和重建时序仍需模拟器/真机验收。
-  func testEpisodeHeaderFocusEntryRedirectorSitsAboveHeaderInSource() throws {
+  func testEpisodeShelfEntersThroughDefaultFocusInSource() throws {
     let repositoryRoot = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
@@ -237,16 +237,13 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
       source.range(of: ".focusLiftRow(cardImageSize: EpisodeCardLayout.stillSize)", range: start.upperBound..<source.endIndex))
     let shelf = String(source[start.lowerBound..<end.lowerBound])
 
-    let redirector = try XCTUnwrap(shelf.range(of: "FocusRedirector("))
-    let header = try XCTUnwrap(shelf.range(of: "shelfHeader"))
-    XCTAssertLessThan(redirector.lowerBound, header.lowerBound, "重定向条在行头之上")
-    XCTAssertFalse(
-      shelf[..<redirector.lowerBound].contains("if skipsHeaderOnFocusDown"),
-      "重定向条不按条件插入，行不会跟着上下动 1pt")
+    XCTAssertFalse(shelf.contains("FocusRedirector("), "不再落地后用代码转交焦点")
+    let modifiers = source[end.upperBound...].prefix(600)
     XCTAssertTrue(
-      shelf.contains("isEnabled: skipsHeaderOnFocusDown && !hasShelfFocus")
-        && shelf.contains("&& headerEntryEpisodeID != nil"),
-      "焦点在卡片或行头按钮上时重定向条禁用，往上移动才回得到上一行")
+      modifiers.contains(".defaultFocus(")
+        && modifiers.contains("showsHeader && skipsHeaderOnFocusDown ? headerEntryEpisodeID.map { .episode($0) } : nil")
+        && modifiers.contains("priority: .userInitiated"),
+      "行头显示时，用户移进这一行由系统默认焦点落到入口那一集")
 
     let contentStart = try XCTUnwrap(source.range(of: "private var shelfContent: some View {"))
     let statusStart = try XCTUnwrap(
