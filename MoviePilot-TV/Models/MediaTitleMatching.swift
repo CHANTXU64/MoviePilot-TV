@@ -231,10 +231,13 @@ nonisolated enum MediaTitleMatching {
   }
 
   /// 识别当场就能排除的候选：剧比来源这一季开播还晚一年以上（这一季播出时这部剧还不存在），
-  /// 电影上映年差一年以上。候选只有整剧首播年，看不到各季年份，更早开播的剧要等到详情页再核对。
-  static func isImpossibleCandidate(originYear: Int?, candidateYear: Int?, isTV: Bool) -> Bool {
+  /// 电影上映年差一年以上。候选只有整剧首播年，看不到各季年份，更早开播的剧要等到详情页再核对；
+  /// 但来源明确是第 1 季时，它的年份就是首播年，早一年以上的同名剧只会是另一部（比如翻拍前的旧版）。
+  static func isImpossibleCandidate(
+    originYear: Int?, candidateYear: Int?, isTV: Bool, isFirstSeason: Bool = false
+  ) -> Bool {
     guard let originYear, let candidateYear else { return false }
-    if isTV { return candidateYear > originYear + yearTolerance }
+    if isTV, !isFirstSeason { return candidateYear > originYear + yearTolerance }
     return abs(candidateYear - originYear) > yearTolerance
   }
 
@@ -306,8 +309,10 @@ nonisolated struct NameRecognitionCheck: Hashable, Sendable {
 
   /// 完整详情是这次跳转的目标、年份又明显对不上时为 true；数据不全时不下结论。
   ///
-  /// 剧集的来源年份比所有已知年份都晚：可能是 TMDB 还没收录或还没排定日期的新一季，
-  /// 只有 TMDB 已经有这一季、而且这一季有日期时才算对不上。
+  /// 剧集只要任意一季对上就算（豆瓣和 TMDB 的季号常常对不上，不只看同号的那一季）。对不上时：
+  /// - TMDB 有来源这一季、但没写日期：这一季哪年播的不知道，不下结论。
+  /// - 季列表比声明的常规季数少：缺的那些季哪年播的不知道，季号又可能错位（真正对应的正好是缺的那季），不下结论。
+  /// - 来源年份比所有已知年份都晚：可能是 TMDB 还没收录的新一季，TMDB 已经有这一季时才算对不上。
   func isContradicted(by detail: MediaInfo) -> Bool {
     guard MediaIdentifier.validNumericIdentifier(detail.tmdb_id) == target.id,
       MediaTitleMatching.mediaKind(detail.type) == target.type
@@ -315,13 +320,17 @@ nonisolated struct NameRecognitionCheck: Hashable, Sendable {
     let years = MediaTitleMatching.targetYears(of: detail)
     guard MediaTitleMatching.yearEvidence(originYear: originYear, targetYears: years) == .mismatch
     else { return false }
-    if target.type == "tv", let latest = years.max(),
-      originYear > latest + MediaTitleMatching.yearTolerance
+    guard target.type == "tv" else { return true }
+    let season = originSeason ?? 1
+    let entry = detail.season_info?.first { $0.season_number == season }
+    if let entry, MediaTitleMatching.year(entry.air_date) == nil { return false }
+    if let expected = detail.reportedSeasonCount,
+      Set((detail.season_info ?? []).compactMap(\.season_number).filter { $0 > 0 }).count < expected
     {
-      let season = originSeason ?? 1
-      return detail.season_info?.contains {
-        $0.season_number == season && MediaTitleMatching.year($0.air_date) != nil
-      } == true
+      return false
+    }
+    if let latest = years.max(), originYear > latest + MediaTitleMatching.yearTolerance {
+      return entry != nil
     }
     return true
   }

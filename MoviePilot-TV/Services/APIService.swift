@@ -2362,7 +2362,8 @@ class APIService: ObservableObject {
     let type = trimmedNonEmpty([type])
     let originalTitle = trimmedNonEmpty([originalTitle])
     let snapshot = sessionSnapshot()
-    let excluded = await rejectedRecognitionTargets(for: origin, serverKey: session.baseURL)
+    let serverKey = session.baseURL
+    let excluded = await rejectedRecognitionTargets(for: origin, serverKey: serverKey)
     try validateSessionSnapshot(snapshot)
     let excludedKey = excluded.map { "\($0.type)\($0.id)" }.sorted().joined(separator: ",")
     let key = [
@@ -2371,11 +2372,26 @@ class APIService: ObservableObject {
     ]
     .map { $0.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? $0 }
     .joined(separator: "|")
-    return try await sessionCachedValue(sessionScope.libraryRecognitionCache, key: key) {
+    let recognized = try await sessionCachedValue(sessionScope.libraryRecognitionCache, key: key) {
       try await self.recognizeTmdbId(
         title: title, year: year, type: type, originalTitle: originalTitle, season: season,
         excluding: excluded)
     }
+    // 识别期间这个来源可能刚被核对出认错（排除前发出、排除后才返回）：返回前按最新的排除记录再看一次，
+    // 被排除了就带上新记录重新识别。所有按片名识别的入口都经过这里，各自不用再补检查。
+    // 排除记录没变时结果已经按类型和编号排除过，直接用（来源没有类型时只能比编号，电影和剧集可能撞号）；
+    // 记录只增不减，变了才重来，所以一定会停。
+    guard let recognized, origin != nil else { return recognized }
+    let kind = type.flatMap(MediaTitleMatching.mediaKind)
+    let latest = await rejectedRecognitionTargets(for: origin, serverKey: serverKey)
+    try validateSessionSnapshot(snapshot)
+    guard latest != excluded,
+      latest.contains(where: { $0.id == recognized && (kind == nil || $0.type == kind) })
+    else {
+      return recognized
+    }
+    return try await cachedRecognizedTmdbId(
+      title: title, year: year, type: type, originalTitle: originalTitle, season: season, origin: origin)
   }
 
   /// 反向缓存里这个来源已经排除的 TMDB 条目；没有来源时为空。不给服务器键时按当前会话的服务器。
@@ -2530,7 +2546,8 @@ class APIService: ObservableObject {
         if let reason = Self.recognizedCandidateRejection(
           info, tmdbId: tmdbId, knownTitles: knownTitles.union(numberedSeasonBases),
           targetType: normalizedTargetType,
-          year: searchYear, excluded: excluded, normalizeType: normalizeMediaType)
+          year: searchYear, isFirstSeason: isTV && sourceSeason == 1,
+          excluded: excluded, normalizeType: normalizeMediaType)
         {
           Logger.warning("[APIService] 拒绝后端识别结果 \(info.title ?? "")（TMDB \(tmdbId)）：\(reason)")
           if let firstStageError { throw firstStageError }
@@ -2567,7 +2584,8 @@ class APIService: ObservableObject {
 
   /// 从 TMDB 搜索结果里挑：片名（标题、原名、别名）与已知片名一致、类型一致、没被排除。
   ///
-  /// 年份按档挑，同一档按搜索顺序取第一个：年份相同 > 候选没写年份 > 相差一年 >
+  /// 年份按档挑，同一档按搜索顺序取第一个：年份相同 > 相差一年 > 候选没写年份
+  /// （已播出的作品 TMDB 基本有日期，没写年份的多是未定档的同名新作，跳过去也核对不了）>
   /// （`allowsEarlierPremiere` 时）首播更早的电视剧、取年份最近的——豆瓣第二季起的条目年份是那一季的，
   /// 跳过去后由详情页按各季首播年核对。`exactYearOnly` 时只看第一档，用来决定能不能提前结束查询。
   /// 来源没有年份时直接取第一个。`numberedSeasonBases` 是「片名2」式分季去掉尾部季号的片名，只拿来比对电视剧。
@@ -2604,13 +2622,13 @@ class APIService: ObservableObject {
     guard let wantedYear else { return make(matched.first, "来源无年份") }
     if let exact = make(matched.first { $0.year == wantedYear }, "同年") { return exact }
     guard !exactYearOnly else { return nil }
-    if let undated = make(matched.first { $0.year == nil }, "候选无年份") { return undated }
     if let near = make(
       matched.first { $0.year.map { abs($0 - wantedYear) <= MediaTitleMatching.yearTolerance } == true },
       "相差一年")
     {
       return near
     }
+    if let undated = make(matched.first { $0.year == nil }, "候选无年份") { return undated }
     guard allowsEarlierPremiere else { return nil }
     let earlier = matched.filter { $0.isTV && ($0.year ?? .max) < wantedYear }
     return make(earlier.max { ($0.year ?? 0) < ($1.year ?? 0) }, "首播更早")
@@ -2623,6 +2641,7 @@ class APIService: ObservableObject {
     knownTitles: Set<String>,
     targetType: String?,
     year: String?,
+    isFirstSeason: Bool = false,
     excluded: Set<TMDBRef>,
     normalizeType: (String) -> String
   ) -> String? {
@@ -2640,7 +2659,8 @@ class APIService: ObservableObject {
     }
     let candidateYear = MediaTitleMatching.year(info.year) ?? MediaTitleMatching.year(info.release_date)
     if MediaTitleMatching.isImpossibleCandidate(
-      originYear: MediaTitleMatching.year(year), candidateYear: candidateYear, isTV: kind == "tv")
+      originYear: MediaTitleMatching.year(year), candidateYear: candidateYear, isTV: kind == "tv",
+      isFirstSeason: isFirstSeason)
     {
       return "年份对不上（来源 \(year ?? "")，候选 \(candidateYear.map(String.init) ?? "")）"
     }

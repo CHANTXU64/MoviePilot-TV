@@ -2399,8 +2399,6 @@ class MediaDetailViewModel: ObservableObject {
     let message: String
     let subscriptionID: Int?
     let snapshot: APIServiceSessionSnapshot
-    /// 订阅是按名称识别的编号找到的：确认框列出的那几条订阅，确认后只逐条删除它们。
-    var nameRecognizedSubscriptionIDs: [Int]? = nil
   }
 
   /// 取消当前媒体的订阅
@@ -2423,12 +2421,10 @@ class MediaDetailViewModel: ObservableObject {
         Logger.error("[MediaDetailViewModel] 取消订阅失败: \(error)")
         return false
       }
-    } else if let subscriptionIDs = confirmation?.nameRecognizedSubscriptionIDs {
-      didCancel = await deleteNameRecognizedSubscriptions(subscriptionIDs, snapshot: snapshot)
     } else {
-      // 用户看过确认框、框里没有写明按名称识别找到的订阅：按下确认时不再临时改用猜出的编号去删。
+      // 确认框只按当前已知的身份写出要取消的订阅：按下确认时详情可能刚加载完、多出片名猜出的编号，不临时改用它去删。
       didCancel = await deleteResolvedSubscription(
-        snapshot: snapshot, includesNameRecognized: confirmation == nil)
+        snapshot: snapshot, usesRecognizedTmdbId: confirmation == nil)
     }
     guard apiService.isSessionUnchanged(from: snapshot) else { return false }
 
@@ -2520,40 +2516,17 @@ class MediaDetailViewModel: ObservableObject {
       )
     }
 
-    let confirmation = await headerUnsubscribeConfirmation(snapshot: snapshot)
+    let message = await headerUnsubscribeConfirmationMessage()
     try apiService.validateSessionSnapshot(snapshot)
-    return UnsubscribeConfirmation(
-      message: confirmation.message, subscriptionID: nil, snapshot: snapshot,
-      nameRecognizedSubscriptionIDs: confirmation.nameRecognizedSubscriptionIDs)
-  }
-
-  /// 逐条删除确认框里列出的、按名称识别找到的订阅；不按媒体删除，确认后新出现的订阅或同编号的电影订阅不受影响。
-  /// 有一条没删成就停下按失败处理，刷新后的订阅状态会反映已经删掉的那些。
-  private func deleteNameRecognizedSubscriptions(
-    _ subscriptionIDs: [Int], snapshot: APIServiceSessionSnapshot
-  ) async -> Bool {
-    guard apiService.canAccess(.subscribe), !subscriptionIDs.isEmpty else { return false }
-    for subscriptionID in subscriptionIDs {
-      do {
-        try apiService.validateSessionSnapshot(snapshot)
-        guard try await apiService.deleteSubscription(id: subscriptionID) else { return false }
-      } catch is CancellationError {
-        return false
-      } catch {
-        Logger.error("[MediaDetailViewModel] 取消订阅失败: \(error)")
-        return false
-      }
-    }
-    return true
+    return UnsubscribeConfirmation(message: message, subscriptionID: nil, snapshot: snapshot)
   }
 
   private func deleteResolvedSubscription(
-    snapshot: APIServiceSessionSnapshot, includesNameRecognized: Bool
+    snapshot: APIServiceSessionSnapshot, usesRecognizedTmdbId: Bool
   ) async -> Bool {
     guard apiService.canAccess(.subscribe) else { return false }
     var fallbackSubscriptionId: Int?
-    let candidates = subscriptionLookupCandidates().filter { includesNameRecognized || !$0.isNameRecognized }
-    for media in candidates.map(\.media) {
+    for media in usesRecognizedTmdbId ? subscriptionLookupCandidates() : [detail] {
       do {
         guard apiService.isSessionUnchanged(from: snapshot) else { return false }
         guard
@@ -2598,45 +2571,27 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   func headerUnsubscribeConfirmationMessage() async -> String {
-    await headerUnsubscribeConfirmation(snapshot: apiService.sessionSnapshot()).message
-  }
-
-  /// 确认框文案，以及要冻结的删除目标：订阅只能按名称识别的编号找到时，确认框写出实际命中的订阅，
-  /// 确认后只删这几条，不在按下确认时重新挑选。
-  private func headerUnsubscribeConfirmation(
-    snapshot: APIServiceSessionSnapshot
-  ) async -> (message: String, nameRecognizedSubscriptionIDs: [Int]?) {
     let baseMessage = SubscriptionCancelConfirmation.headerMessage(for: detail)
-    guard let scope = await resolvedTMDBCancellationScope(snapshot: snapshot),
+    let snapshot = apiService.sessionSnapshot()
+    guard let warning = await resolvedTMDBMultiSeasonCancellationWarning(snapshot: snapshot),
       apiService.isSessionUnchanged(from: snapshot)
     else {
-      return (baseMessage, nil)
+      return baseMessage
     }
-    let message = scope.warning.map { "\(baseMessage)\n\n\($0)" } ?? baseMessage
-    return (message, scope.nameRecognizedSubscriptionIDs)
+    return "\(baseMessage)\n\n\(warning)"
   }
 
-  private struct TMDBCancellationScope {
-    let warning: String?
-    /// 删除目标来自名称识别猜出的编号（来源身份自己查不到订阅）时，确认框列出的订阅编号。
-    var nameRecognizedSubscriptionIDs: [Int]? = nil
-  }
-
-  /// 来源页按 TMDB 编号删除时会一并删掉的范围：多季订阅要写出来；编号来自名称识别时，
-  /// 还要写出实际命中的订阅片名、年份和季，让用户确认是同一部。
-  private func resolvedTMDBCancellationScope(
+  private func resolvedTMDBMultiSeasonCancellationWarning(
     snapshot: APIServiceSessionSnapshot
-  ) async -> TMDBCancellationScope? {
-    guard detail.tmdb_id == nil else { return nil }
-    guard let resolved = await resolvedMediaDeleteTargetForHeaderUnsubscribe(snapshot: snapshot),
-      apiService.isSessionUnchanged(from: snapshot),
-      resolved.mediaId.hasPrefix("tmdb:"),
-      let tmdbId = Int(resolved.mediaId.dropFirst("tmdb:".count))
-    else {
+  ) async -> String? {
+    guard detail.tmdb_id == nil, detail.douban_id != nil || detail.bangumi_id != nil else {
       return nil
     }
-    // 多季范围提醒只针对豆瓣 / Bangumi 来源；按名称识别找到的订阅任何来源都要写明。
-    guard resolved.isNameRecognized || detail.douban_id != nil || detail.bangumi_id != nil else {
+    guard let mediaId = await resolvedMediaDeleteTargetForHeaderUnsubscribe(snapshot: snapshot),
+      apiService.isSessionUnchanged(from: snapshot),
+      mediaId.hasPrefix("tmdb:"),
+      let tmdbId = Int(mediaId.dropFirst("tmdb:".count))
+    else {
       return nil
     }
 
@@ -2648,57 +2603,37 @@ class MediaDetailViewModel: ObservableObject {
         $0.type == "电视剧"
           && MediaIdentifier.normalizedMediaIdentifier($0.apiMediaId) == targetMediaId
       }
-      let seasons = Array(Set(matchingSubscriptions.compactMap(\.season))).sorted()
-      if resolved.isNameRecognized {
-        // 只删确认框列出的这几条；一条也列不出来时不按猜出的编号删除。
-        let ids = matchingSubscriptions.compactMap(\.id)
-        guard let first = matchingSubscriptions.first, !ids.isEmpty else { return nil }
-        return TMDBCancellationScope(
-          warning: nameRecognizedCancellationWarning(first, seasons: seasons),
-          nameRecognizedSubscriptionIDs: ids)
-      }
       guard matchingSubscriptions.count > 1 else { return nil }
+      let seasons = Array(Set(matchingSubscriptions.compactMap(\.season))).sorted()
       guard seasons.count > 1 else {
-        return TMDBCancellationScope(
-          warning: "当前内容匹配到 TMDB 下 \(matchingSubscriptions.count) 条订阅，确认后会一并取消。")
+        return "当前内容匹配到 TMDB 下 \(matchingSubscriptions.count) 条订阅，确认后会一并取消。"
       }
-      return TMDBCancellationScope(
-        warning: "当前内容匹配到 TMDB 下多个分季订阅：\(seasonListText(seasons))。确认后会一并取消。")
+      return "当前内容匹配到 TMDB 下多个分季订阅：\(seasonListText(seasons))。确认后会一并取消。"
     } catch is CancellationError {
       return nil
     } catch {
-      // 读不到订阅列表时写不出实际命中的是哪一条：不提供按猜出的编号删除。
       Logger.error("[MediaDetailViewModel] 读取订阅取消影响范围失败: \(error)")
       return nil
     }
   }
 
-  private func nameRecognizedCancellationWarning(_ first: Subscribe, seasons: [Int]) -> String {
-    let name = first.name.trimmingCharacters(in: .whitespacesAndNewlines)
-    var target = name.isEmpty ? "这条订阅" : "《\(name)》"
-    if let year = trimmedNonEmpty([first.year]) { target += "（\(year)）" }
-    if !seasons.isEmpty { target += seasonListText(seasons) }
-    return "这条订阅是按片名找到的：\(target)。确认后会一并取消，请先确认和当前页面是同一部作品。"
-  }
-
-  /// 能按媒体删除的订阅目标，以及它是不是靠名称识别猜出的编号找到的。
   private func resolvedMediaDeleteTargetForHeaderUnsubscribe(
     snapshot: APIServiceSessionSnapshot
-  ) async -> (mediaId: String, isNameRecognized: Bool)? {
-    for candidate in subscriptionLookupCandidates() {
+  ) async -> String? {
+    for media in subscriptionLookupCandidates() {
       do {
         guard apiService.isSessionUnchanged(from: snapshot) else { return nil }
         guard let subscription = try await apiService.fetchSubscriptionLookup(
-          media: candidate.media,
+          media: media,
           includeVideoMetadataFallback: false
         ) else {
           continue
         }
         guard apiService.isSessionUnchanged(from: snapshot) else { return nil }
         if canDeleteByMediaId(subscription.mediaId),
-          subscription.isResolvedMediaId || candidate.media.apiMediaId?.hasPrefix("tmdb:") == true
+          subscription.isResolvedMediaId || media.apiMediaId?.hasPrefix("tmdb:") == true
         {
-          return (subscription.mediaId, candidate.isNameRecognized)
+          return subscription.mediaId
         }
       } catch is CancellationError {
         return nil
@@ -2720,17 +2655,16 @@ class MediaDetailViewModel: ObservableObject {
     !mediaId.hasPrefix("bangumi:")
   }
 
-  /// 查订阅的候选：先按当前媒体自己的身份，查不到时剧集再按名称识别猜出的 TMDB 编号。
-  private func subscriptionLookupCandidates() -> [(media: MediaInfo, isNameRecognized: Bool)] {
-    var candidates = [(media: detail, isNameRecognized: false)]
+  private func subscriptionLookupCandidates() -> [MediaInfo] {
+    var candidates = [detail]
     if detail.tmdb_id == nil, let tmdbId = recognizedSeriesTmdbId {
-      candidates.append((media: MediaInfo(tmdb_id: tmdbId, type: detail.type), isNameRecognized: true))
+      candidates.append(MediaInfo(tmdb_id: tmdbId, type: detail.type))
     }
     return candidates
   }
 
   /// 名称识别猜出的编号。电影等直接订阅的条目不用：可能猜中同名同年的另一部，
-  /// 订阅状态也不按它补查，新建和取消随之不用；剧集沿用，取消前写出按它找到的订阅片名、年份和季。
+  /// 订阅状态也不按它补查，新建和取消随之不用；剧集沿用，取消前会列出受影响的分季。
   private var recognizedSeriesTmdbId: Int? {
     detail.canDirectlySubscribe ? nil : preloadTask?.tmdbId
   }

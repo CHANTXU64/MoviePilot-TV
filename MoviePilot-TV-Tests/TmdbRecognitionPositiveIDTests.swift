@@ -284,6 +284,17 @@ final class TmdbRecognitionPositiveIDTests: XCTestCase {
     XCTAssertEqual(recognized, 2)
   }
 
+  /// 相差一年的候选排在没写年份的前面：豆瓣和 TMDB 差一年很常见，没写年份的多是未定档的同名新作。
+  func testOneYearOffWinsOverUndatedCandidate() async throws {
+    TmdbRecognitionURLProtocol.stub.setSearchResults(
+      #"[{"tmdb_id":1,"title":"同名电影","type":"电影"},{"tmdb_id":2,"title":"同名电影","type":"电影","year":"2017"}]"#)
+
+    let service = makeService()
+    let recognized = try await service.recognizeTmdbId(title: "同名电影", year: "2018", type: "电影")
+
+    XCTAssertEqual(recognized, 2)
+  }
+
   /// 电影不按「首播更早」放宽：上映年差一年以上就不是同一部。
   func testMovieDoesNotAcceptEarlierRelease() async throws {
     TmdbRecognitionURLProtocol.stub.setSearchResults(
@@ -332,6 +343,22 @@ final class TmdbRecognitionPositiveIDTests: XCTestCase {
       title: "99.9：刑事专业律师 第一季", year: "2016", type: "电视剧")
 
     XCTAssertNil(recognized)
+  }
+
+  /// 来源明确是第 1 季：后端识别回退给出首播早得多的同名剧（翻拍前的旧版）也拒绝，和搜索阶段一致；
+  /// 没有季号的来源（媒体库条目、没写季号的后续季）照旧接受，留给详情页核对。
+  func testRecognizeFallbackRejectsEarlierPremiereForFirstSeason() async throws {
+    TmdbRecognitionURLProtocol.stub.setSearchResults("[]")
+    TmdbRecognitionURLProtocol.stub.setRecognizeResult(
+      #"{"media_info":{"tmdb_id":7,"title":"白色巨塔","type":"电视剧","year":"1991"}}"#)
+
+    let service = makeService()
+    let firstSeason = try await service.recognizeTmdbId(
+      title: "白色巨塔 第一季", year: "2018", type: "电视剧")
+    let unseasoned = try await service.recognizeTmdbId(title: "白色巨塔", year: "2018", type: "电视剧")
+
+    XCTAssertNil(firstSeason)
+    XCTAssertEqual(unseasoned, 7)
   }
 
   /// 后端识别给出同年、片名只是被包含的《99》：片名或别名对不上就拒绝，不靠年份兜底。
@@ -438,6 +465,65 @@ final class TmdbRecognitionPositiveIDTests: XCTestCase {
     let other = try await service.cachedRecognizedTmdbId(title: "同名剧", year: "2016", type: "电视剧")
     XCTAssertEqual(other, 99)
   }
+
+  /// 来源没有类型时复查只能比编号：只排除了电影 101，识别出剧集 101 是合法结果，直接返回，不反复重来。
+  func testUntypedRecognitionWithSameIDOfOtherTypeDoesNotRetryForever() async throws {
+    TmdbRecognitionURLProtocol.stub.setSearchResults(
+      #"[{"tmdb_id":101,"title":"撞号作品","type":"电视剧","year":"2016"}]"#)
+    let service = makeService()
+    let origin = try XCTUnwrap(
+      MediaRecognitionOrigin(
+        identity: MediaIdentity(source: "douban", mediaId: "456"), title: nil, year: nil, type: nil))
+    let check = try XCTUnwrap(
+      NameRecognitionCheck(origin: origin, originYear: "2016", tmdbID: 101, tmdbType: "电影"))
+    await service.rejectNameRecognition(check, serverKey: service.baseURL)
+
+    let lookup = Task {
+      try await service.cachedRecognizedTmdbId(title: "撞号作品", year: "2016", type: nil, origin: origin)
+    }
+    let watchdog = Task {
+      try await Task.sleep(for: .seconds(5))
+      lookup.cancel()
+    }
+    defer { watchdog.cancel() }
+    let recognized = try await lookup.value
+    XCTAssertEqual(recognized, 101)
+    XCTAssertEqual(TmdbRecognitionURLProtocol.stub.recordedSearchQueries().count, 1, "只识别一次")
+  }
+
+  /// 识别在核对出认错之前发出、之后才返回：返回前按最新排除记录再看一次，不交出已被排除的编号，改为重新识别。
+  func testRecognitionFinishingAfterRejectionReRecognizes() async throws {
+    TmdbRecognitionURLProtocol.stub.setSearchResults(
+      """
+      [
+        {"tmdb_id":99,"title":"同名剧","type":"电视剧","year":"2016"},
+        {"tmdb_id":101,"title":"同名剧","type":"电视剧","year":"2016"}
+      ]
+      """)
+    let gate = DispatchSemaphore(value: 0)
+    TmdbRecognitionURLProtocol.stub.setSearchGate(gate)
+    defer { gate.signal() }
+    let service = makeService()
+    let origin = try XCTUnwrap(
+      MediaRecognitionOrigin(
+        identity: MediaIdentity(source: "douban", mediaId: "123"), title: nil, year: nil, type: nil))
+
+    let pending = Task {
+      try await service.cachedRecognizedTmdbId(title: "同名剧", year: "2016", type: "电视剧", origin: origin)
+    }
+    for _ in 0..<400 where TmdbRecognitionURLProtocol.stub.recordedSearchQueries().isEmpty {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertFalse(TmdbRecognitionURLProtocol.stub.recordedSearchQueries().isEmpty, "搜索已经发出")
+
+    let check = try XCTUnwrap(
+      NameRecognitionCheck(origin: origin, originYear: "2016", tmdbID: 99, tmdbType: "电视剧"))
+    await service.rejectNameRecognition(check, serverKey: service.baseURL)
+    gate.signal()
+
+    let recognized = try await pending.value
+    XCTAssertEqual(recognized, 101)
+  }
 }
 
 private final class TmdbRecognitionURLProtocolStub: @unchecked Sendable {
@@ -448,6 +534,7 @@ private final class TmdbRecognitionURLProtocolStub: @unchecked Sendable {
   private var recognizeResult = #"{"media_info":null}"#
   private var searchStatusCode = 200
   private var recognizeStatusCode = 200
+  private var searchGate: DispatchSemaphore?
 
   func reset() {
     lock.lock()
@@ -458,6 +545,21 @@ private final class TmdbRecognitionURLProtocolStub: @unchecked Sendable {
     recognizeResult = #"{"media_info":null}"#
     searchStatusCode = 200
     recognizeStatusCode = 200
+    searchGate = nil
+  }
+
+  /// 下一次搜索卡在这里，直到测试放行；只卡一次。
+  func setSearchGate(_ gate: DispatchSemaphore) {
+    lock.lock()
+    defer { lock.unlock() }
+    searchGate = gate
+  }
+
+  func takeSearchGate() -> DispatchSemaphore? {
+    lock.lock()
+    defer { lock.unlock() }
+    defer { searchGate = nil }
+    return searchGate
   }
 
   func setSearchResults(_ json: String) {
@@ -542,8 +644,9 @@ private final class TmdbRecognitionURLProtocol: URLProtocol {
     case "/api/v1/media/search":
       let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?
         .queryItems?.first { $0.name == "title" }?.value
-      respond(
-        statusCode: Self.stub.searchStatusCodeValue(), body: Self.stub.searchResultsValue(query: query))
+      let body = Self.stub.searchResultsValue(query: query)
+      Self.stub.takeSearchGate()?.wait()
+      respond(statusCode: Self.stub.searchStatusCodeValue(), body: body)
     case "/api/v1/media/recognize":
       respond(
         statusCode: Self.stub.recognizeStatusCodeValue(),

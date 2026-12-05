@@ -119,6 +119,11 @@ final class NameRecognitionMatchingTests: XCTestCase {
     XCTAssertTrue(MediaTitleMatching.isImpossibleCandidate(originYear: 2016, candidateYear: 2018, isTV: false))
     XCTAssertFalse(MediaTitleMatching.isImpossibleCandidate(originYear: 2016, candidateYear: 2015, isTV: false))
     XCTAssertFalse(MediaTitleMatching.isImpossibleCandidate(originYear: nil, candidateYear: 2024, isTV: true))
+    XCTAssertTrue(
+      MediaTitleMatching.isImpossibleCandidate(originYear: 2018, candidateYear: 1991, isTV: true, isFirstSeason: true),
+      "明确是第 1 季时首播年就是来源年份")
+    XCTAssertFalse(
+      MediaTitleMatching.isImpossibleCandidate(originYear: 2018, candidateYear: 2017, isTV: true, isFirstSeason: true))
   }
 
   func testRecognitionOriginPrefersSourceIdentity() {
@@ -184,6 +189,44 @@ final class NameRecognitionMatchingTests: XCTestCase {
       thirdSeason.isContradicted(
         by: try show(tmdbID: 99, year: "2001", seasons: [(1, "2001-01-01"), (3, "2003-01-01")])),
       "第 3 季有日期却差得很远")
+    // 来源这一季在 TMDB 上没写日期：前后两季夹着也不知道它哪年播的，不下结论。
+    let secondSeason = try XCTUnwrap(
+      NameRecognitionCheck(
+        origin: doubanOrigin, originYear: "2020", originSeason: 2, tmdbID: 99, tmdbType: "电视剧"))
+    let middleUndated = try JSONDecoder().decode(
+      [TmdbSeason].self,
+      from: Data(
+        #"[{"season_number":1,"air_date":"2015-04-17"},{"season_number":2},{"season_number":3,"air_date":"2022-01-14"}]"#
+          .utf8))
+    XCTAssertFalse(
+      secondSeason.isContradicted(
+        by: MediaInfo(
+          tmdb_id: 99, source: "themoviedb", media_id: "99", title: "测试剧", type: "电视剧", year: "2015",
+          season_info: middleUndated)),
+      "第 2 季没有日期")
+    XCTAssertTrue(
+      secondSeason.isContradicted(
+        by: try show(tmdbID: 99, year: "2015", seasons: [(1, "2015-04-17"), (2, "2016-04-17"), (3, "2022-01-14")])),
+      "第 2 季有日期、各季都对不上")
+    // 季列表不完整（声明 3 季、只给了第 1、3 季）又缺来源这一季：不下结论；列表完整时缺这一季照样算对不上。
+    let gapped = try show(tmdbID: 99, year: "2015", seasons: [(1, "2015-04-17"), (3, "2022-01-14")])
+    let incomplete = MediaInfo(
+      tmdb_id: 99, source: "themoviedb", media_id: "99", title: "测试剧", type: "电视剧", year: "2015",
+      season_info: gapped.season_info, rawPayload: ["number_of_seasons": .int(3)])
+    XCTAssertFalse(secondSeason.isContradicted(by: incomplete), "季列表不完整")
+    let complete = MediaInfo(
+      tmdb_id: 99, source: "themoviedb", media_id: "99", title: "测试剧", type: "电视剧", year: "2015",
+      season_info: gapped.season_info, rawPayload: ["number_of_seasons": .int(2)])
+    XCTAssertTrue(secondSeason.isContradicted(by: complete), "声明的季数都在列表里")
+    // 季号错位：同号的第 2 季在列表里但年份不对，真正对应的第 3 季正好缺了。列表不完整就不下结论。
+    let misaligned = try show(
+      tmdbID: 99, year: "2015", seasons: [(1, "2015-04-17"), (2, "2016-04-17"), (4, "2023-01-14")])
+    XCTAssertFalse(
+      secondSeason.isContradicted(
+        by: MediaInfo(
+          tmdb_id: 99, source: "themoviedb", media_id: "99", title: "测试剧", type: "电视剧", year: "2015",
+          season_info: misaligned.season_info, rawPayload: ["number_of_seasons": .int(4)])),
+      "同号季在、但缺了别的季")
     // 没有季号（媒体库条目、整部）按第 1 季：首播差得很远就是认错。
     let library = try XCTUnwrap(
       NameRecognitionCheck(origin: doubanOrigin, originYear: "2020", tmdbID: 99, tmdbType: "电视剧"))
