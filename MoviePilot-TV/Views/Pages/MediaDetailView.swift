@@ -407,6 +407,13 @@ struct MediaDetailView: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.openURL) private var openURL
   @State private var showContentPage = false
+  /// 这一页替换了刚确认完目标的来源页：首帧照来源页摆跳转按钮（来源页有 TMDB 就摆，豆瓣和来源不摆），
+  /// 出现后在一次动画里换成本页的，看起来是 TMDB 按钮原位换成豆瓣或来源、或者淡出。
+  @State private var showsReplacedSourceButtons: Bool
+  /// 被替换的来源页有没有 TMDB 按钮（和来源页的显示条件一致）。
+  @State private var replacedSourceShowsTMDB: Bool
+  /// 减弱动态效果时不画过渡这一帧，直接显示本页的按钮。
+  private var keepsReplacedSourceButtons: Bool { showsReplacedSourceButtons && !reduceMotion }
   // 跟随当前导航条目的身份。返回同一条目时保留当前翻页行为。
   @State private var didReceiveInitialFocus = false
   /// 第二页开着内存优化：淡掉背景并释放大图。
@@ -665,7 +672,8 @@ struct MediaDetailView: View {
     return actors + "#" + staff
   }
 
-  /// 按钮行里会在加载后改变的内容：播放、跳转媒体库按钮出现，播放写上文字，订阅状态变化。变化时其余按钮平滑让位。
+  /// 按钮行里会在加载后改变的内容：播放、跳转媒体库按钮出现，播放写上文字，订阅状态变化，
+  /// 以及替换来源页后跳转按钮换成本页的。变化时其余按钮平滑让位。
   private var heroButtonsAnimationKey: HeroButtonsAnimationKey {
     HeroButtonsAnimationKey(
       showsPlay: viewModel.inAppPlaybackTarget != nil || viewModel.showsPlayButtonPlaceholder,
@@ -673,7 +681,8 @@ struct MediaDetailView: View {
       showsLibraryApp: viewModel.libraryJumpState != .hidden,
       showsDouban: viewModel.doubanJumpButtonState != .hidden,
       showsSource: viewModel.sourceJumpTarget != nil,
-      isSubscribed: isSubscribed
+      isSubscribed: isSubscribed,
+      showsReplacedSourceButtons: keepsReplacedSourceButtons
     )
   }
 
@@ -692,6 +701,7 @@ struct MediaDetailView: View {
     allowsRequests: Bool = true,
     allowsPageRequests: Bool = true,
     isAwaitingDetailTarget: Bool = false,
+    replacedSource: MediaInfo? = nil,
     isEntryLoading: Bool = false,
     entryStatusMessage: String? = nil,
     onEntryFocusReady: @escaping () -> Void = {}
@@ -721,6 +731,8 @@ struct MediaDetailView: View {
     self.allowsRequests = allowsRequests
     self.allowsPageRequests = allowsPageRequests
     self.isAwaitingDetailTarget = isAwaitingDetailTarget
+    _showsReplacedSourceButtons = State(initialValue: replacedSource != nil)
+    _replacedSourceShowsTMDB = State(initialValue: replacedSource?.canJumpToTMDB == true)
   }
 
   nonisolated static let contentPageBackgroundFadeDuration: TimeInterval = 0.4
@@ -1471,6 +1483,7 @@ struct MediaDetailView: View {
     let showsDouban: Bool
     let showsSource: Bool
     let isSubscribed: Bool
+    let showsReplacedSourceButtons: Bool
   }
 
   /// 头部「播放」按钮的文字和进度条；进度第一次读完前为 nil，按钮只有播放图标。
@@ -1829,12 +1842,22 @@ struct MediaDetailView: View {
               .transition(.opacity)
               .accessibilityValue(isEntryStillLoading || isButtonLoading ? "加载中" : "")
               .focused($focusedAuxiliaryHeader, equals: .tmdb)
+            } else if keepsReplacedSourceButtons, replacedSourceShowsTMDB {
+              // 来源页的 TMDB 按钮：只在替换后的首帧摆着，随即淡出，豆瓣或来源按钮在原位淡入。
+              Button(action: {}) {
+                Label(title: { Text("TMDB") }, icon: { Image(systemName: AppSymbol.link) })
+                  .foregroundColor(.primary)
+                  .opacity(isEntryLoading ? 0.35 : 1)
+              }
+              .disabled(true)
+              .accessibilityHidden(true)
+              .transition(.opacity)
             }
 
             // 豆瓣跳转按钮：固定占位，解析中就灰着转圈，解析好才可点。
             // 用 tvOS 原生的 `.disabled` 变灰并跳过焦点，不学 TMDB 按钮那种「仍可聚焦 + 点击拦截」。
             let doubanButtonState = viewModel.doubanJumpButtonState
-            if doubanButtonState != .hidden {
+            if doubanButtonState != .hidden, !keepsReplacedSourceButtons {
               let isDoubanButtonReady = doubanButtonState == .ready
               Button {
                 guard allowsRequests, isDoubanButtonReady,
@@ -1869,7 +1892,8 @@ struct MediaDetailView: View {
             }
 
             // 来源条目按钮：从 Bangumi / AniList 卡片进来时直接打开来源详情页，不随季切换。
-            if let sourceJumpTarget = viewModel.sourceJumpTarget,
+            if !keepsReplacedSourceButtons,
+              let sourceJumpTarget = viewModel.sourceJumpTarget,
               let sourceTitle = viewModel.sourceJumpButtonTitle
             {
               Button {
@@ -2013,6 +2037,12 @@ struct MediaDetailView: View {
           .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: heroButtonsAnimationKey)
           .animation(.easeInOut(duration: 0.3), value: isEntryLoading)
           .animation(.easeInOut(duration: 0.3), value: preloadTask.fullDetail != nil)
+          // 首帧按来源页摆好，推迟一轮主线程再换成本页的跳转按钮：同一轮改会和首帧合并，看不到动画。
+          // 变化走上面的按钮动画。
+          .onAppear {
+            guard showsReplacedSourceButtons else { return }
+            DispatchQueue.main.async { showsReplacedSourceButtons = false }
+          }
           .disabled(!allowsRequests && presentationStyle == .standard)
         }
         .padding(.bottom, 40)
