@@ -284,6 +284,40 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertFalse(viewModel.isResolvingDoubanSource)
   }
 
+  /// 空结论只沿用识别负缓存的有效期：1 小时内重入不重查，超过后允许重查。
+  func testNotFoundMarkExpiresAfterNegativeCacheLifetime() async throws {
+    final class Clock {
+      var now = Date()
+    }
+    let clock = Clock()
+    let lookups = FakeDoubanLookups()
+    let movie = MediaInfo(
+      tmdb_id: 278,
+      imdb_id: "tt0111161",
+      source: "themoviedb",
+      title: "肖申克的救赎",
+      type: "电影",
+      year: "1994"
+    )
+    let viewModel = MediaDetailViewModel(
+      detail: movie, apiService: service, doubanLookups: lookups, now: { clock.now })
+
+    viewModel.applyFullDetail(movie)
+    try await waitUntil("首次确认没有") {
+      !viewModel.isResolvingDoubanSource && lookups.recognitionCalls.count == 1
+    }
+
+    // 有效期内：重入不重查。
+    viewModel.loadDoubanDiscussionIfNeeded()
+    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertEqual(lookups.recognitionCalls.count, 1)
+
+    // 超过 1 小时：负缓存已过期，允许重新解析。
+    clock.now = clock.now.addingTimeInterval(3601)
+    viewModel.loadDoubanDiscussionIfNeeded()
+    try await waitUntil("过期后重新解析") { lookups.recognitionCalls.count == 2 }
+  }
+
   /// 解析出错不是「确认没有」：再次激活页面仍会自动重试。
   func testResolutionFailureIsRetriedOnNextLoad() async throws {
     let lookups = FakeDoubanLookups()
@@ -402,6 +436,234 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     try await waitUntil("用补全后的豆瓣 ID 拉短评") {
       DoubanResolutionStubURLProtocol.interestCalls.contains { $0.doubanID == "1292052" }
     }
+  }
+
+  /// 别的入口确认了 TMDB → 豆瓣映射后，带着旧「查空」结论的详情页重入要能加载短评。
+  func testNotFoundMarkPicksUpConfirmedMappingOnReentry() async throws {
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    let lookups = FakeDoubanLookups()
+    let movie = MediaInfo(
+      tmdb_id: 278,
+      imdb_id: "tt0111161",
+      source: "themoviedb",
+      title: "肖申克的救赎",
+      type: "电影",
+      year: "1994"
+    )
+    let viewModel = makeViewModel(detail: movie, lookups: lookups)
+
+    viewModel.applyFullDetail(movie)
+    try await waitUntil("首次确认没有") {
+      !viewModel.isResolvingDoubanSource && lookups.recognitionCalls.count == 1
+    }
+
+    // 模拟另一个入口（豆瓣卡片 → TMDB）刚确认了这条关系。
+    await service.mediaMappingStore.record(
+      MediaMapping(
+        media_source: "douban", media_id: "1292052", type: "movie",
+        season: nil, tmdb_id: 278, tmdb_type: "movie", tmdb_season: nil),
+      source: "douban", mediaID: "1292052", mediaType: "movie",
+      requestedSeason: nil, serverKey: "http://douban-resolution.local")
+
+    viewModel.loadDoubanDiscussionIfNeeded()
+    try await waitUntil("用确认映射加载短评") {
+      DoubanResolutionStubURLProtocol.interestCalls.contains { $0.doubanID == "1292052" }
+    }
+  }
+
+  /// 切回查空的季会沿用另一季短评：页面重入仍要按当前选中季复查映射，不能被兜底内容挡住。
+  func testFallbackContentStillRechecksMappingForSelectedSeason() async throws {
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 66732,
+      imdb_id: "tt4574334",
+      source: "themoviedb",
+      title: "怪奇物语",
+      type: "电视剧",
+      year: "2016",
+      season: 1
+    )
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    // 第 1 季查空，第 2 季解析成功并展示短评。
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("第 1 季查空") {
+      !viewModel.isResolvingDoubanSource && lookups.recognitionCalls.count == 1
+    }
+    lookups.recognitionResult = .success("22222222")
+    viewModel.doubanSeasonDidChange(2)
+    try await waitUntil("第 2 季短评") {
+      DoubanResolutionStubURLProtocol.interestCalls.contains { $0.doubanID == "22222222" }
+    }
+
+    // 切回第 1 季：沿用第 2 季短评，第 1 季仍是「查空」结论。
+    viewModel.doubanSeasonDidChange(1)
+    // 等切回时那次复查结束（此时还没有映射），确保下面验证的是页面重入路径的复查。
+    try await Task.sleep(for: .milliseconds(200))
+
+    // 另一个入口确认了第 1 季的映射。
+    await service.mediaMappingStore.record(
+      MediaMapping(
+        media_source: "douban", media_id: "11111111", type: "tv",
+        season: 1, tmdb_id: 66732, tmdb_type: "tv", tmdb_season: 1),
+      source: "douban", mediaID: "11111111", mediaType: "tv",
+      requestedSeason: 1, serverKey: "http://douban-resolution.local")
+
+    viewModel.loadDoubanDiscussionIfNeeded()
+    try await waitUntil("按当前季的确认映射加载短评") {
+      DoubanResolutionStubURLProtocol.interestCalls.contains { $0.doubanID == "11111111" }
+    }
+  }
+
+  /// 连续切换两个查空的季：前一季在途的复查不能吞掉后一季的复查。
+  func testRecheckTargetFollowsSelectedSeason() async throws {
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 66732,
+      imdb_id: "tt4574334",
+      source: "themoviedb",
+      title: "怪奇物语",
+      type: "电视剧",
+      year: "2016",
+      season: 1
+    )
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("第 1 季查空") {
+      !viewModel.isResolvingDoubanSource && lookups.recognitionCalls.count == 1
+    }
+    viewModel.doubanSeasonDidChange(2)
+    try await waitUntil("第 2 季查空") {
+      !viewModel.isResolvingDoubanSource && lookups.recognitionCalls.count == 2
+    }
+
+    // 确认第 2 季的映射。
+    await service.mediaMappingStore.record(
+      MediaMapping(
+        media_source: "douban", media_id: "22222222", type: "tv",
+        season: 2, tmdb_id: 66732, tmdb_type: "tv", tmdb_season: 2),
+      source: "douban", mediaID: "22222222", mediaType: "tv",
+      requestedSeason: 2, serverKey: "http://douban-resolution.local")
+
+    // 同一轮里连续切换：第 1 季的复查还在途，第 2 季必须能替换它。
+    viewModel.doubanSeasonDidChange(1)
+    viewModel.doubanSeasonDidChange(2)
+
+    try await waitUntil("第 2 季用确认映射加载") {
+      DoubanResolutionStubURLProtocol.interestCalls.contains { $0.doubanID == "22222222" }
+    }
+  }
+
+  /// 第 1 季有短评、第 2 季首次查空后保留第 1 季内容：确认第 2 季映射后重入要按第 2 季加载。
+  func testFallbackAfterFirstMissRechecksMappingForSelectedSeason() async throws {
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    let lookups = FakeDoubanLookups()
+    lookups.imdbResult = .success("11111111")
+    let detail = MediaInfo(
+      tmdb_id: 66732,
+      imdb_id: "tt4574334",
+      source: "themoviedb",
+      title: "怪奇物语",
+      type: "电视剧",
+      year: "2016",
+      season: 1
+    )
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("第 1 季短评") {
+      DoubanResolutionStubURLProtocol.interestCalls.contains { $0.doubanID == "11111111" }
+    }
+
+    // 第 2 季首次解析：识别不到，保留第 1 季短评。
+    lookups.recognitionResult = .success(nil)
+    viewModel.doubanSeasonDidChange(2)
+    try await waitUntil("第 2 季查空") {
+      !viewModel.isResolvingDoubanSource && lookups.recognitionCalls.count == 1
+    }
+    XCTAssertTrue(viewModel.hasDoubanComments, "第 1 季短评应继续展示")
+
+    await service.mediaMappingStore.record(
+      MediaMapping(
+        media_source: "douban", media_id: "22222222", type: "tv",
+        season: 2, tmdb_id: 66732, tmdb_type: "tv", tmdb_season: 2),
+      source: "douban", mediaID: "22222222", mediaType: "tv",
+      requestedSeason: 2, serverKey: "http://douban-resolution.local")
+
+    viewModel.loadDoubanDiscussionIfNeeded()
+    try await waitUntil("按第 2 季映射加载") {
+      DoubanResolutionStubURLProtocol.interestCalls.contains { $0.doubanID == "22222222" }
+    }
+  }
+
+  /// 兜底内容还在、查空结论已过期：重入要重新解析，不能一直用兜底内容。
+  func testExpiredMissWithFallbackReResolvesOnLoad() async throws {
+    final class Clock {
+      var now = Date()
+    }
+    let clock = Clock()
+    let lookups = FakeDoubanLookups()
+    lookups.imdbResult = .success("11111111")
+    let detail = MediaInfo(
+      tmdb_id: 66732,
+      imdb_id: "tt4574334",
+      source: "themoviedb",
+      title: "怪奇物语",
+      type: "电视剧",
+      year: "2016",
+      season: 1
+    )
+    let viewModel = MediaDetailViewModel(
+      detail: detail, apiService: service, doubanLookups: lookups, now: { clock.now })
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("第 1 季短评") {
+      DoubanResolutionStubURLProtocol.interestCalls.contains { $0.doubanID == "11111111" }
+    }
+
+    lookups.recognitionResult = .success(nil)
+    viewModel.doubanSeasonDidChange(2)
+    try await waitUntil("第 2 季查空") {
+      !viewModel.isResolvingDoubanSource && lookups.recognitionCalls.count == 1
+    }
+
+    clock.now = clock.now.addingTimeInterval(3601)
+    viewModel.loadDoubanDiscussionIfNeeded()
+    try await waitUntil("过期后重新解析第 2 季") { lookups.recognitionCalls.count == 2 }
+  }
+
+  /// 第 1 季查空、第 2 季解析失败后切回第 1 季：不能留着第 2 季的失败卡。
+  func testSwitchingBackToNotFoundSeasonClearsFailureCard() async throws {
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 66732,
+      imdb_id: "tt4574334",
+      source: "themoviedb",
+      title: "怪奇物语",
+      type: "电视剧",
+      year: "2016",
+      season: 1
+    )
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("第 1 季查空") {
+      !viewModel.isResolvingDoubanSource && lookups.recognitionCalls.count == 1
+    }
+
+    lookups.recognitionResult = .failure(URLError(.timedOut))
+    viewModel.doubanSeasonDidChange(2)
+    try await waitUntil("第 2 季失败") {
+      viewModel.doubanRowState(for: .comment) == .failed
+    }
+
+    viewModel.doubanSeasonDidChange(1)
+    XCTAssertEqual(
+      viewModel.doubanRowState(for: .comment), .idle,
+      "切回查空的季要回到隐藏态，不能留着上一季的失败卡")
   }
 
   /// 后端版本不满足时连解析都不做：不发 IMDb 请求，也不发识别请求。
@@ -637,6 +899,36 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertEqual(lookups.recognitionCalls.map(\.season), [2, 1])
     XCTAssertEqual(
       DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["26853828", "26359270"])
+  }
+
+  /// 详情自带未分季条目当兜底时：有效期内的重入只复查映射，不能每次重新识别。
+  func testUnscopedFallbackDoesNotReResolveOnEveryLoad() async throws {
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 66732,
+      douban_id: "26359270",
+      source: "themoviedb",
+      title: "怪奇物语",
+      type: "电视剧",
+      rawPayload: ["number_of_seasons": .int(2)]
+    )
+    let routeMedia = MediaInfo(
+      tmdb_id: 66732, source: "themoviedb", title: "怪奇物语", type: "电视剧", season: 1)
+    let viewModel = makeViewModel(
+      detail: detail, lookups: lookups, origin: nil, routeMedia: routeMedia)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("第 1 季落到详情条目") {
+      viewModel.doubanChipTitle(for: .comment) == "短评 1"
+    }
+    let recognitionCalls = lookups.recognitionCalls.count
+
+    viewModel.loadDoubanDiscussionIfNeeded()
+    viewModel.loadDoubanDiscussionIfNeeded()
+    try await Task.sleep(for: .milliseconds(150))
+
+    XCTAssertEqual(lookups.recognitionCalls.count, recognitionCalls, "有效期内重入不能重新识别")
+    XCTAssertFalse(viewModel.isResolvingDoubanSource)
   }
 
   // MARK: - 失败与重试
@@ -1064,6 +1356,14 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
 
     XCTAssertTrue(items.isEmpty)
     XCTAssertTrue(DoubanResolutionStubURLProtocol.recommendCalls.isEmpty)
+  }
+
+  /// 类型段里的 `/` 同样不能经路径重建拆段。
+  func testDoubanRecommendationRejectsTypeWithSeparator() {
+    XCTAssertNil(APIService.doubanRecommendPath(doubanID: "1292052", typeName: "电/影"))
+    XCTAssertEqual(
+      APIService.doubanRecommendPath(doubanID: "1292052", typeName: "电影"),
+      "douban/recommend/1292052/%E7%94%B5%E5%BD%B1")
   }
 
   /// 设置变化通知只刷新显示，不能把后台详情页拉起来发请求。
@@ -1703,10 +2003,10 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertNil(doubanID)
   }
 
-  /// 识别回包明确给的是别的季：去掉季后缀的片名虽然一致，也不能采信。
+  /// 识别回包标题写明的季和请求的不是同一季：去掉季后缀的片名虽然一致，也不能采信。
   func testRecognizeDoubanIDRejectsDifferentSeasonFromRecognition() async throws {
     DoubanResolutionStubURLProtocol.recognizeBody = RecognizeDoubanStub.body(
-      doubanID: "11111111", type: "电视剧", title: "怪奇物语 第2季", year: "2017", season: 1)
+      doubanID: "11111111", type: "电视剧", title: "怪奇物语 第1季", year: "2017", season: 1)
 
     let doubanID = try await service.recognizeDoubanID(
       title: "怪奇物语", year: "2017", type: "电视剧", season: 2)
@@ -3298,6 +3598,9 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
 
   /// 当前这请求的延迟回包；`stopLoading()` 撤销它。
   private var pendingDelivery: DispatchWorkItem?
+  /// 回包交付与取消共用一把串行锁：`stopLoading()` 返回后不能再有 client 回调。
+  private let deliveryLock = NSLock()
+  private var isStopped = false
 
   private static let lock = NSLock()
 
@@ -3454,15 +3757,29 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
   /// 延迟回包要被 `stopLoading()` 撤销：请求已取消后不能再给 client 回调。
   private func schedule(_ deliver: @escaping () -> Void, afterMilliseconds milliseconds: Int) {
     let item = DispatchWorkItem { [weak self] in
-      guard let self, self.pendingDelivery?.isCancelled == false else { return }
+      guard let self else { return }
+      // 与 stopLoading 共用同一把锁：已经进入交付时取消会等它结束；
+      // 取消先拿到锁时这里直接放弃，不会在停止加载后再回调 client。
+      self.deliveryLock.lock()
+      defer { self.deliveryLock.unlock() }
+      guard !self.isStopped, self.pendingDelivery?.isCancelled == false else { return }
       self.pendingDelivery = nil
       deliver()
     }
+    deliveryLock.lock()
+    guard !isStopped else {
+      deliveryLock.unlock()
+      return
+    }
     pendingDelivery = item
+    deliveryLock.unlock()
     DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(milliseconds), execute: item)
   }
 
   override func stopLoading() {
+    deliveryLock.lock()
+    defer { deliveryLock.unlock() }
+    isStopped = true
     pendingDelivery?.cancel()
     pendingDelivery = nil
   }

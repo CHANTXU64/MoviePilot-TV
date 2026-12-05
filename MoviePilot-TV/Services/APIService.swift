@@ -2872,7 +2872,8 @@ class APIService: ObservableObject {
   /// （同 `sourceRecommendationPath`）。`fetchMediaRecommendations` 的豆瓣分支与
   /// `fetchDoubanRecommendations` 共用，防止两处规则漂移。
   static func doubanRecommendPath(doubanID: String, typeName: String) -> String? {
-    guard let normalizedID = MediaIdentifier.normalizedString(doubanID),
+    guard !typeName.contains("/"),
+      let normalizedID = MediaIdentifier.normalizedString(doubanID),
       normalizedID.allSatisfy({ $0.isASCII && $0.isNumber }),
       let encodedID = encodeMediaIDPathSegment(normalizedID),
       let encodedType = encodeMediaIDPathSegment(typeName),

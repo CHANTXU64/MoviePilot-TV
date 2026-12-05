@@ -79,6 +79,29 @@ final class DoubanDirectTests: XCTestCase {
     XCTAssertEqual(doubanID, "1292052")
   }
 
+  /// 回包 URL 带查询参数时只取 path 的最后一段，不能把参数里的数字当成条目 ID。
+  func testIDIgnoresQueryString() async throws {
+    DoubanDirectStubURLProtocol.enqueue(
+      status: 200, body: #"{"id":"https://api.douban.com/movie/1292052?tag=/999/"}"#)
+
+    let doubanID = try await makeLookup().doubanID(forIMDbID: "tt0111161")
+
+    XCTAssertEqual(doubanID, "1292052")
+  }
+
+  /// `%2F` 是段内字符：先解码再切段会把 `/movie/error%2F1292052` 误认成条目 1292052。
+  func testEncodedSlashIsNotTreatedAsPathSeparator() async throws {
+    DoubanDirectStubURLProtocol.enqueue(
+      status: 200, body: #"{"id":"https://api.douban.com/movie/error%2F1292052"}"#)
+
+    do {
+      _ = try await makeLookup().doubanID(forIMDbID: "tt0111161")
+      XCTFail("段内 %2F 不能当成路径分隔符")
+    } catch let error as DoubanDirectError {
+      XCTAssertEqual(error, .unreadable)
+    }
+  }
+
   func testNotFoundIsMiss() async throws {
     DoubanDirectStubURLProtocol.enqueue(status: 404, body: #"{"msg":"not found"}"#)
 
