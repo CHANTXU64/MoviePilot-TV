@@ -2542,6 +2542,8 @@ class APIService: ObservableObject {
         // 但「拒绝这个结果」不等于「媒体不存在」—— 只有首段**查完过**才谈得上无匹配。
         // 首段失败（超时/500）时这里的 nil 会被 `getTMDBJumpTarget` 当成「媒体不存在」，
         // 弹出误导性的「未识别到此媒体的TMDB信息」，故首段失败过就抛出它的原始错误。
+        // 只对明确是第 1 季的来源收紧首播年；没写季号的保持宽松：没写季号的后续季（Bangumi「第二期」等）
+        // 靠这里才认得出，认错的由跳转后的年份核对排除。
         if let reason = Self.recognizedCandidateRejection(
           info, tmdbId: tmdbId, knownTitles: knownTitles.union(numberedSeasonBases),
           targetType: normalizedTargetType,
@@ -2588,6 +2590,8 @@ class APIService: ObservableObject {
   /// （`allowsEarlierPremiere` 时）首播更早的电视剧、取年份最近的——豆瓣第二季起的条目年份是那一季的，
   /// 跳过去后由详情页按各季首播年核对。`exactYearOnly` 时只看第一档，用来决定能不能提前结束查询。
   /// 来源没有年份时直接取第一个。`numberedSeasonBases` 是「片名2」式分季去掉尾部季号的片名，只拿来比对电视剧。
+  /// 同名同年的几个候选按搜索顺序取第一个：年份分不出它们，跳转后的核对也一样分不出。
+  /// 候选年份只读 `year`：MoviePilot 的搜索结果总按首播或上映日期填好年份。
   nonisolated static func pickTMDBSearchCandidate(
     _ results: [MediaInfo],
     knownTitles: Set<String>,
@@ -3781,7 +3785,10 @@ class APIService: ObservableObject {
     for raw in [title] + aliases {
       // 搜索词去掉写明的季号：后端搜到的电视剧会全部被补上搜索词里的「第N季」并写进 `season`
       // （不管条目实际是哪一季），片名里的季号就不再可信。后端按不带季号的片名匹配，去掉不影响召回。
-      guard let value = DoubanDiscussionIdentity.normalized(MediaTitleMatching.removingSeasonSuffix(raw))
+      // TMDB 原名有「毛骗 第二季 (2011)」这种季号后再跟年份的写法，先去掉和条目年份相同的年份，季号才在末尾。
+      // 季号夹在片名中间的（「某剧 第二季 English Title」）不处理：去掉中间的字容易误删正常片名。
+      let withoutYear = MediaTitleMatching.removingYear(raw, year: year) ?? raw
+      guard let value = DoubanDiscussionIdentity.normalized(MediaTitleMatching.removingSeasonSuffix(withoutYear))
       else { continue }
       guard seenQueries.insert(value.lowercased()).inserted else { continue }
       queries.append(value)

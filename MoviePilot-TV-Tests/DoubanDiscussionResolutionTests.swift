@@ -2103,6 +2103,14 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
       DoubanResolutionStubURLProtocol.searchCalls.map(\.title), ["胜者即是正义", "Legal High"])
   }
 
+  /// TMDB 原名真有季号后再跟年份的写法（TMDB 259602「毛骗 第二季 (2011)」），先去年份才去得掉季号。
+  func testSearchDoubanIDDropsSeasonSuffixFollowedByYear() async throws {
+    _ = try await service.recognizeDoubanID(
+      title: "毛骗 第二季 (2011)", year: "2011", type: "电视剧", season: 2)
+
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.searchCalls.map(\.title), ["毛骗"])
+  }
+
   /// 同一季的识别回包仍然可用。
   func testRecognizeDoubanIDAcceptsMatchingSeasonFromRecognition() async throws {
     DoubanResolutionStubURLProtocol.recognizeBody = RecognizeDoubanStub.body(
