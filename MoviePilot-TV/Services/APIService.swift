@@ -3744,7 +3744,7 @@ class APIService: ObservableObject {
     // 片名写明的季号要是这一季，年份（有的话）相差不超过一年。
     let knownTitles = MediaTitleMatching.bases([title] + aliases)
     guard let match = MediaTitleMatching.matchedSeason(
-      of: info.title, knownBases: knownTitles, allowsNumberedSeason: (season ?? 0) >= 2),
+      of: info.title, knownBases: knownTitles, allowsNumberedSeason: (season ?? 0) >= 1),
       match.fits(season)
     else { return nil }
     if let wantedYear = MediaTitleMatching.year(year),
@@ -3818,7 +3818,7 @@ class APIService: ObservableObject {
   ) -> String? {
     let matched = candidates.filter { result in
       guard let match = MediaTitleMatching.matchedSeason(
-        of: result.title, knownBases: knownTitles, allowsNumberedSeason: (season ?? 0) >= 2),
+        of: result.title, knownBases: knownTitles, allowsNumberedSeason: (season ?? 0) >= 1),
         match.fits(season)
       else { return false }
       guard let wantedType else { return true }

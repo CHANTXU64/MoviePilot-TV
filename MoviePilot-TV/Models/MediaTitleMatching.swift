@@ -238,15 +238,17 @@ nonisolated enum MediaTitleMatching {
   /// - 基础片名和已知片名相同：季号取后缀写明的（没写为 nil）。
   /// - 豆瓣「片名2」式分季：已知片名后面直接跟 2 以上的一到两位数字（或罗马数字），按它算季号；
   ///   候选和某个别名完全相同、又能拆成更短的已知片名加季号时，也按拆出的季号算。
-  ///   只在要找第 2 季以后（`allowsNumberedSeason`）且已知片名本身已经对上时才这样拆：
-  ///   电影续集（「战狼2」）和「请回答1988」「1917」这类片名不受影响。
+  ///   只在按季找（`allowsNumberedSeason`，第 1 季也算）且已知片名本身已经对上时才这样拆：
+  ///   找第 1 季时也要认出「片名2」是第 2 季、把它排除（TMDB 别名里常收录「片名2」）；
+  ///   不分季的请求和电影续集（「战狼2」）、「请回答1988」「1917」这类片名不受影响。
   /// - 对不上时为 nil。
   static func matchedSeason(
     of candidate: String?, knownBases: Set<String>, allowsNumberedSeason: Bool
   ) -> SeasonMatch? {
     guard let form = form(candidate) else { return nil }
-    // 找第 2 季以后、候选没写季号时，先看能不能拆成「更短的已知片名 + 季号」：
-    // TMDB 别名里常同时收录「胜者即是正义」和「胜者即是正义2」，和后者完全对上也要按第 2 季算。
+    // 按季找、候选没写季号时，先看能不能拆成「更短的已知片名 + 季号」：
+    // TMDB 别名里常同时收录「胜者即是正义」和「胜者即是正义2」，和后者完全对上也要按第 2 季算
+    // ——找第 2 季时用它，找第 1 季时排除它。
     let numbered =
       allowsNumberedSeason && form.season == nil
       ? numberedSeason(of: form.base, knownBases: knownBases) : nil

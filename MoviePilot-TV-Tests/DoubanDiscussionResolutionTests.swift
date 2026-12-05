@@ -1847,6 +1847,21 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertNil(doubanID)
   }
 
+  /// TMDB 别名里同时收录「胜者即是正义」和「胜者即是正义2」：找第 1 季时，后端识别和搜索都只给出
+  /// 「胜者即是正义2」（2013，和第一季只差一年）。它和别名完全相同，也要认出是第 2 季、拒绝，不能拿第二季的评论凑数。
+  func testRecognizeDoubanIDFirstSeasonRejectsSecondSeasonEvenWhenItIsAnAlias() async throws {
+    DoubanResolutionStubURLProtocol.recognizeBody = RecognizeDoubanStub.body(
+      doubanID: "23997724", type: "电视剧", title: "胜者即是正义2", year: "2013")
+    DoubanResolutionStubURLProtocol.searchBody = DoubanSearchStub.body([
+      ("胜者即是正义2", "电视剧", "2013", "23997724")
+    ])
+
+    let doubanID = try await service.recognizeDoubanID(
+      title: "胜者即是正义", aliases: ["胜者即是正义2"], year: "2012", type: "电视剧", season: 1)
+
+    XCTAssertNil(doubanID)
+  }
+
   /// 标点写法不同（TMDB「99.9 -刑事专业律师-」、豆瓣「99.9：刑事专业律师 第一季」）也能对上。
   func testRecognizeDoubanIDMatchesTitleIgnoringPunctuation() async throws {
     DoubanResolutionStubURLProtocol.searchBody = DoubanSearchStub.body([

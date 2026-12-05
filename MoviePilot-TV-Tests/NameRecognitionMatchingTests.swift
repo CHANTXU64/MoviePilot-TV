@@ -116,7 +116,9 @@ final class NameRecognitionMatchingTests: XCTestCase {
     let second = MediaTitleMatching.matchedSeason(of: "胜者即是正义2", knownBases: known, allowsNumberedSeason: true)
     XCTAssertEqual(second?.season, 2)
     XCTAssertEqual(second?.fits(2), true)
-    // 不找第 2 季以后时照旧按完全对上处理。
+    // 找第 1 季时同样认出它是第 2 季，排除掉。
+    XCTAssertEqual(second?.fits(1), false)
+    // 不分季的请求（电影、整部）照旧按完全对上处理。
     XCTAssertEqual(
       MediaTitleMatching.matchedSeason(of: "胜者即是正义2", knownBases: known, allowsNumberedSeason: false),
       .init(season: nil))
