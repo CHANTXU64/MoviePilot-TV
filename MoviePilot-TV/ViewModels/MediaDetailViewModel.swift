@@ -700,9 +700,10 @@ class MediaDetailViewModel: ObservableObject {
       // 只发短评会让影评留在 idle，视图一直显示「正在加载影评…」且没有重试入口。
       startDoubanDiscussionIfNeeded(doubanDiscussionKind)
       startDoubanRecommendIfNeeded()
-      // 正在展示的条目不属于当前选中季（沿用上一季，或详情给的是不分季兜底条目）：
-      // 这一季自己的结论才算数。有效查空只复查本地映射；没有结论或已过期则正常重解析。
-      if doubanSourceBox.value?.season != currentSeason {
+      // 这一季查空、页面展示的是别处的条目（沿用上一季，或详情给的是不分季兜底条目）：
+      // 有效查空只复查本地映射；已过期或这一季现在有了来源则重新解析。
+      // 不按展示条目的季号判断：豆瓣详情页的剧集没有选中季、条目却标着第 1 季，每次重入都会清空评论重拉。
+      if missingDoubanSeasons[currentSeason] != nil {
         if hasCurrentDoubanSource(season: currentSeason)
           || !hasConcludedMissingDoubanSource(for: currentSeason)
         {
@@ -1350,8 +1351,9 @@ class MediaDetailViewModel: ObservableObject {
     seasonOverride = season
     // 同一季正在解析：不重复启动，也不取消在途任务。
     if resolvingSeason == season, doubanResolutionTask != nil { return }
-    // 这一季已经有结论：如果是别的季在途，取消它；已经显示的内容保持这一季。
-    if lastResolutionSeason == season {
+    // 这一季已经有结论且内容还在：如果是别的季在途，取消它；已经显示的内容保持这一季。
+    // 没有内容时（这一季失败过，切走时失败卡已清掉）不能直接返回，否则评论区不加载、也没有重试入口。
+    if lastResolutionSeason == season, doubanSourceBox.value != nil {
       cancelDoubanResolution()
       return
     }

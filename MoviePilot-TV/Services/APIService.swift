@@ -2875,9 +2875,11 @@ class APIService: ObservableObject {
   /// 直接拒绝，避免经 `relativeBackendEndpoint` 重建 path 时把 `%2F` 还原成真实 `/`
   /// （同 `sourceRecommendationPath`）。`fetchMediaRecommendations` 的豆瓣分支与
   /// `fetchDoubanRecommendations` 共用，防止两处规则漂移。
+  /// 后端会回 `"0"` 表示没有豆瓣编号，和其他豆瓣入口一样按没有处理。
   static func doubanRecommendPath(doubanID: String, typeName: String) -> String? {
+    let typeName = typeName.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !typeName.contains("/"),
-      let normalizedID = MediaIdentifier.normalizedString(doubanID),
+      let normalizedID = DoubanDiscussionAvailability.normalizedDoubanID(doubanID),
       normalizedID.allSatisfy({ $0.isASCII && $0.isNumber }),
       let encodedID = encodeMediaIDPathSegment(normalizedID),
       let encodedType = encodeMediaIDPathSegment(typeName),

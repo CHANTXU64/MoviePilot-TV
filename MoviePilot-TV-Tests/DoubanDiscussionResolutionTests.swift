@@ -666,6 +666,55 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
       "切回查空的季要回到隐藏态，不能留着上一季的失败卡")
   }
 
+  /// 第 1 季失败后切到第 2 季，第 2 季没回来就切回第 1 季：要重新解析第 1 季，评论区不能静默消失。
+  func testSwitchingBackToFailedSeasonWhileOtherSeasonIsResolvingRetries() async throws {
+    let lookups = FakeDoubanLookups()
+    lookups.recognitionResult = .failure(URLError(.timedOut))
+    let detail = MediaInfo(
+      tmdb_id: 66732,
+      imdb_id: "tt4574334",
+      source: "themoviedb",
+      title: "怪奇物语",
+      type: "电视剧",
+      year: "2016",
+      season: 1
+    )
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("第 1 季失败") { viewModel.doubanRowState(for: .comment) == .failed }
+
+    lookups.delay = .milliseconds(300)
+    viewModel.doubanSeasonDidChange(2)
+    try await waitUntil("第 2 季识别开始") { lookups.recognitionCalls.last?.season == 2 }
+
+    lookups.recognitionResult = .success("11111111")
+    viewModel.doubanSeasonDidChange(1)
+    try await waitUntil("重新解析第 1 季") {
+      DoubanResolutionStubURLProtocol.interestCalls.contains { $0.doubanID == "11111111" }
+    }
+  }
+
+  /// 豆瓣详情页的剧集（条目标着第 1 季、页面没有选季）重新进入：不清空评论重拉。
+  func testDoubanDetailTVReentryKeepsLoadedComments() async throws {
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      douban_id: "26359270", source: "douban", title: "怪奇物语", type: "电视剧", year: "2016",
+      season: 1)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("短评第一页") { viewModel.doubanCommentsPaginator.items.count == 1 }
+
+    viewModel.loadDoubanDiscussionIfNeeded()
+    viewModel.loadDoubanDiscussionIfNeeded()
+    try await Task.sleep(for: .milliseconds(150))
+
+    XCTAssertEqual(viewModel.doubanCommentsPaginator.items.count, 1)
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.count, 1, "重入不重拉短评")
+    XCTAssertTrue(lookups.recognitionCalls.isEmpty)
+  }
+
   /// 后端版本不满足时连解析都不做：不发 IMDb 请求，也不发识别请求。
   func testVersionGateSkipsResolutionEntirely() async throws {
     service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.0")
@@ -1399,6 +1448,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 类型段里的 `/` 同样不能经路径重建拆段。
   func testDoubanRecommendationRejectsTypeWithSeparator() {
     XCTAssertNil(APIService.doubanRecommendPath(doubanID: "1292052", typeName: "电/影"))
+    XCTAssertNil(APIService.doubanRecommendPath(doubanID: "0", typeName: "电影"), "0 表示没有豆瓣编号")
     XCTAssertEqual(
       APIService.doubanRecommendPath(doubanID: "1292052", typeName: "电影"),
       "douban/recommend/1292052/%E7%94%B5%E5%BD%B1")
