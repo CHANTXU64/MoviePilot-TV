@@ -624,33 +624,62 @@ struct MediaDetailView: View {
     )
   }
 
+  /// 第二页各行是否存在。行自己的 `if` 和插入动画的键共用这一份判断：
+  /// 两边分开写迟早漂移，键说在、`if` 说不在时动画就空转或干脆不出现。
+  private var showsSeasonRow: Bool { shouldShowSeasonSubscriptionSection }
+  private var showsEpisodesRow: Bool { episodeTMDBID != nil }
+  private var showsDoubanDiscussionRow: Bool { showsDoubanDiscussionSection }
+  private var showsCreditsRow: Bool { creditKind != nil }
+  private var showsDoubanRecommendationsRow: Bool {
+    viewModel.hasDoubanRecommendations && !viewModel.doubanRecommendPaginator.items.isEmpty
+  }
+  private var showsSourceRecommendationsRow: Bool {
+    viewModel.hasSourceRecommendations && !viewModel.sourceRecommendPaginator.items.isEmpty
+  }
+  private var showsRecommendationsRow: Bool { !viewModel.recommendPaginator.items.isEmpty }
+  private var showsSimilarRow: Bool { !viewModel.similarPaginator.items.isEmpty }
+
+  /// 第二页行存在性的动画键。只收「哪几行在」：行内追加卡片、图片加载完成都不改变它。
+  private var contentRowKey: RowInsertionKey {
+    var key = RowInsertionKey()
+    key.insert("season", if: showsSeasonRow)
+    key.insert("episodes", if: showsEpisodesRow)
+    key.insert("doubanDiscussion", if: showsDoubanDiscussionRow)
+    key.insert("credits", if: showsCreditsRow)
+    key.insert("doubanRecommendations", if: showsDoubanRecommendationsRow)
+    key.insert("sourceRecommendations", if: showsSourceRecommendationsRow)
+    key.insert("recommendations", if: showsRecommendationsRow)
+    key.insert("similar", if: showsSimilarRow)
+    return key
+  }
+
   /// 第二页第一个能聚焦的行。没有分季时分季订阅行只有说明、没有可聚焦内容，从它下面一行算起。
   private var firstVisibleRow: String {
-    if shouldShowSeasonSubscriptionSection && !isSeasonInformationUnavailable {
+    if showsSeasonRow && !isSeasonInformationUnavailable {
       return "season"
     }
-    if episodeTMDBID != nil {
+    if showsEpisodesRow {
       return "episodes"
     }
-    if placesDoubanDiscussionBeforeCredits && showsDoubanDiscussionSection {
+    if placesDoubanDiscussionBeforeCredits && showsDoubanDiscussionRow {
       return "doubanDiscussion"
     }
-    if creditKind != nil {
+    if showsCreditsRow {
       return "credits"
     }
-    if showsDoubanDiscussionSection {
+    if showsDoubanDiscussionRow {
       return "doubanDiscussion"
     }
-    if viewModel.hasDoubanRecommendations, !viewModel.doubanRecommendPaginator.items.isEmpty {
+    if showsDoubanRecommendationsRow {
       return "doubanRecommendations"
     }
-    if viewModel.hasSourceRecommendations, !viewModel.sourceRecommendPaginator.items.isEmpty {
+    if showsSourceRecommendationsRow {
       return "sourceRecommendations"
     }
-    if !viewModel.recommendPaginator.items.isEmpty {
+    if showsRecommendationsRow {
       return "recommendations"
     }
-    if !viewModel.similarPaginator.items.isEmpty {
+    if showsSimilarRow {
       return "similar"
     }
     return ""
@@ -899,48 +928,54 @@ struct MediaDetailView: View {
               // 第二页等完整详情应用后再挂载：避免剧集行用卡片数据提前查询，
               // 同时仍早于入口就绪，保留与首行准备并行的窗口。
               if viewModel.hasAppliedFullDetail {
-                Group {
-                  contentRow("season") { seasonSubscriptionSection }
-                  if let episodeTMDBID {
-                    contentRow("episodes") {
-                      MediaDetailEpisodesView(
-                        media: viewModel.detail,
-                        tmdbID: episodeTMDBID,
-                        subscriptionSeasons: shouldShowSeasonSubscriptionSection
-                          ? preloadTask.seasonViewModel : nil,
-                        playback: viewModel.episodePlayback,
-                        initialSeason: initialEpisodeSeason,
-                        rowHint: viewModel.episodeRowHint,
-                        panelRequest: viewModel.episodePanelRequest,
-                        defaultSeasons: viewModel.episodeSeasons,
-                        allowsRequests: allowsRequests,
-                        isContentVisible: showContentPage,
-                        showsHeader: showContentPage || firstVisibleRow != "episodes",
-                        onExpand: { navigationCoordinator.push($0) },
-                        onSeasonChange: {
-                          viewModel.doubanSeasonDidChange($0, allowsRequests: allowsRequests)
-                        },
-                        onCannotReportSeasonChange: {
-                          viewModel.episodeRowCannotReportSeasonDidChange($0, tmdbID: episodeTMDBID)
-                        }
-                      )
-                      .id(episodeTMDBID)
+                VStack(alignment: .leading, spacing: 30) {
+                  Group {
+                    contentRow("season") { seasonSubscriptionSection }
+                    if let episodeTMDBID {
+                      contentRow("episodes") {
+                        MediaDetailEpisodesView(
+                          media: viewModel.detail,
+                          tmdbID: episodeTMDBID,
+                          subscriptionSeasons: shouldShowSeasonSubscriptionSection
+                            ? preloadTask.seasonViewModel : nil,
+                          playback: viewModel.episodePlayback,
+                          initialSeason: initialEpisodeSeason,
+                          rowHint: viewModel.episodeRowHint,
+                          panelRequest: viewModel.episodePanelRequest,
+                          defaultSeasons: viewModel.episodeSeasons,
+                          allowsRequests: allowsRequests,
+                          isContentVisible: showContentPage,
+                          showsHeader: showContentPage || firstVisibleRow != "episodes",
+                          onExpand: { navigationCoordinator.push($0) },
+                          onSeasonChange: {
+                            viewModel.doubanSeasonDidChange($0, allowsRequests: allowsRequests)
+                          },
+                          onCannotReportSeasonChange: {
+                            viewModel.episodeRowCannotReportSeasonDidChange($0, tmdbID: episodeTMDBID)
+                          }
+                        )
+                        .id(episodeTMDBID)
+                      }
+                      .rowInsertion()
                     }
+                    if placesDoubanDiscussionBeforeCredits {
+                      contentRow("doubanDiscussion") { doubanDiscussionSection }
+                    }
+                    contentRow("credits") { creditsSection }
+                    if !placesDoubanDiscussionBeforeCredits {
+                      contentRow("doubanDiscussion") { doubanDiscussionSection }
+                    }
+                    contentRow("doubanRecommendations") { doubanRecommendationsSection }
+                    contentRow("sourceRecommendations") { sourceRecommendationsSection }
+                    contentRow("recommendations") { recommendationsSection }
+                    contentRow("similar") { similarSection }
                   }
-                  if placesDoubanDiscussionBeforeCredits {
-                    contentRow("doubanDiscussion") { doubanDiscussionSection }
-                  }
-                  contentRow("credits") { creditsSection }
-                  if !placesDoubanDiscussionBeforeCredits {
-                    contentRow("doubanDiscussion") { doubanDiscussionSection }
-                  }
-                  contentRow("doubanRecommendations") { doubanRecommendationsSection }
-                  contentRow("sourceRecommendations") { sourceRecommendationsSection }
-                  contentRow("recommendations") { recommendationsSection }
-                  contentRow("similar") { similarSection }
+                  .disabled(isEntryLoading || locksContentPage)
+                  .accessibilityHidden(isEntryLoading || locksContentPage)
                 }
-                .disabled(isEntryLoading || locksContentPage)
-                .accessibilityHidden(isEntryLoading || locksContentPage)
+                // 后到的行（豆瓣评论、推荐等）插进来时让下面的行平滑让位。
+                // 挂在行容器上：插入和让位在同一个子树里，也和外层 0.6s 翻页动画分层。
+                .rowInsertionAnimation(contentRowKey)
               }
             }
             .id("contentTop")
@@ -2204,6 +2239,7 @@ struct MediaDetailView: View {
         }
       }
       .id("seasonSubscriptionSection")
+      .rowInsertion()
     }
   }
 
@@ -2501,6 +2537,7 @@ struct MediaDetailView: View {
           focusedDiscussionId = firstId
         }
       }
+      .rowInsertion()
     }
   }
 

@@ -99,6 +99,8 @@ struct DetailMediaShelf: View {
       .onDisappear {
         preloadDebounce?.cancel()
       }
+      // 条目晚到时这一整行才出现：淡入并让下面的行让位。
+      .rowInsertion()
     }
   }
 
