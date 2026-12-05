@@ -2901,6 +2901,100 @@ final class MediaMappingTests: XCTestCase {
     XCTAssertFalse(origin.canUseSourceSeason(2))
   }
 
+  /// 卡片类型是 tv / 剧集 / 带空白时，后台季确认的判断要和归一化后的 TMDB 类型一致。
+  func testRouteOriginNormalizesTypeAliasesForSeasonConfirmation() {
+    for type in ["tv", "电视剧", "剧集", " 电视剧 "] {
+      let item = MediaInfo(
+        douban_id: "123", source: "douban", title: "测试剧", type: type, season: 2)
+      let origin = MediaActionHandler.routeOrigin(for: item, tmdbId: 456)
+      XCTAssertEqual(origin?.sourceSeason, 2, type)
+      XCTAssertTrue(origin?.needsSeasonConfirmation == true, type)
+    }
+
+    let movie = MediaInfo(
+      douban_id: "123", source: "douban", title: "测试电影", type: "电影", season: -1)
+    let movieOrigin = MediaActionHandler.routeOrigin(for: movie, tmdbId: 456)
+    XCTAssertNil(movieOrigin?.sourceSeason, "电影不应带来源季")
+    XCTAssertFalse(movieOrigin?.needsSeasonConfirmation == true, "电影不做后台季确认")
+  }
+
+  /// 完整详情和卡片类型写法不同（电视剧 / tv）时仍要保留卡片季，不能因此丢掉分季证据。
+  func testMappingMediaKeepsCardSeasonAcrossTypeAliases() {
+    let detail = MediaInfo(
+      douban_id: "123", source: "douban", title: "测试剧", type: "电视剧")
+    let card = MediaInfo(
+      douban_id: "123", source: "douban", title: "测试剧", type: "tv", season: 2)
+
+    XCTAssertEqual(MediaActionHandler.routeSourceSeason(for: detail, card: card), 2)
+    XCTAssertEqual(MediaActionHandler.mappingMedia(for: detail, card: card).season, 2)
+  }
+
+  /// 无法归一成 movie / tv 的两个类型不能因为 nil == nil 被当成同类型。
+  func testMappingMediaDoesNotKeepCardSeasonForUnknownTypes() {
+    let detail = MediaInfo(
+      douban_id: "123", source: "douban", title: "测试", type: "音乐")
+    let card = MediaInfo(
+      douban_id: "123", source: "douban", title: "测试", type: "合集", season: 2)
+
+    XCTAssertNil(MediaActionHandler.routeSourceSeason(for: detail, card: card))
+    XCTAssertEqual(MediaActionHandler.mappingMedia(for: detail, card: card).type, "音乐")
+  }
+
+  /// 卡片类型带首尾空白时，映射请求仍要按归一化后的 tv 发出，不能退回名称识别。
+  func testMappingRequestAcceptsWhitespaceTVType() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    await CompatibilityEndpointURLProtocol.stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    try configure(service, backendVersion: "v3.2.7")
+    await CompatibilityEndpointURLProtocol.stub.setMediaMappingResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":2,"tmdb_id":456,"tmdb_type":"tv","tmdb_season":3}}"#
+          .utf8))
+    let item = MediaInfo(
+      douban_id: "123", source: "douban", title: "测试剧", type: " 电视剧 ", season: 2)
+    let handler = MediaActionHandler(apiService: service)
+
+    let target = await handler.getTMDBJumpTarget(for: item)
+    let origin = try XCTUnwrap(target?.tmdbRouteOrigin)
+    XCTAssertEqual(target?.tmdb_id, 456)
+    XCTAssertEqual(origin.sourceSeason, 2)
+    XCTAssertEqual(origin.tmdbSeason, 3)
+  }
+
+  /// 详情带负季号是脏数据：应继承卡片里的有效季，否则来源季会变成 nil 并被当成第 1 季可用。
+  func testNegativeDetailSeasonInheritsValidCardSeason() {
+    let detail = MediaInfo(
+      douban_id: "123", source: "douban", title: "测试剧", type: "电视剧", season: -1)
+    let card = MediaInfo(
+      douban_id: "123", source: "douban", title: "测试剧", type: "电视剧", season: 2)
+
+    XCTAssertEqual(MediaActionHandler.routeSourceSeason(for: detail, card: card), 2)
+    XCTAssertEqual(MediaActionHandler.mappingMedia(for: detail, card: card).season, 2)
+
+    let inheritedSeason = MediaActionHandler.routeSourceSeason(for: detail, card: card)
+    let origin = MediaActionHandler.routeOrigin(
+      for: detail, tmdbId: 456, sourceSeason: inheritedSeason)
+    XCTAssertEqual(origin?.sourceSeason, 2)
+    XCTAssertTrue(origin?.needsSeasonConfirmation == true)
+    XCTAssertFalse(origin?.canUseSourceSeason(1) == true)
+  }
+
+  /// 卡片类型是 tv / 剧集 / 带空白时，季确认策略也要按归一化后的 TV 处理。
+  func testConfirmedSeasonPolicyTreatsTVTypeAliasesAsTV() {
+    for type in ["tv", "剧集", " 电视剧 "] {
+      let item = MediaInfo(
+        douban_id: "123", source: "douban", title: "测试剧", type: type, season: 2)
+      let target = MediaInfo(
+        tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧")
+
+      XCTAssertFalse(
+        TMDBDetailOpenPolicy.targetKeepsConfirmedSeason(target, for: item),
+        "\(type) 带来源季时不能放行未确认季的目标")
+    }
+  }
+
   /// 完整详情丢了卡片季时，Hero 兜底映射要用卡片季查询，来源季不能退化成 nil。
   func testGetTMDBJumpTargetUsesCardSeasonForMapping() async throws {
     installStub()
@@ -3055,6 +3149,29 @@ final class MediaMappingTests: XCTestCase {
     XCTAssertNil(origin.tmdbSeason)
     XCTAssertFalse(origin.canUseSourceSeason(1))
     XCTAssertFalse(origin.canUseSourceSeason(2))
+  }
+
+  /// 映射回包带负季号时按缺失处理，不能把 -1 带进选季提示或来源季。
+  func testMappingTargetDropsNegativeSeasonValues() async throws {
+    installStub()
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+    await CompatibilityEndpointURLProtocol.stub.reset()
+
+    let service = APIService.isolatedTestingInstance()
+    try configure(service, backendVersion: "v3.2.7")
+    await CompatibilityEndpointURLProtocol.stub.setMediaMappingResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":-1,"tmdb_id":456,"tmdb_type":"tv","tmdb_season":-1}}"#
+          .utf8))
+    let item = MediaInfo(
+      douban_id: "123", source: "douban", title: "测试剧", type: "电视剧", season: -1)
+    let handler = MediaActionHandler(apiService: service)
+
+    let target = await handler.getTMDBJumpTarget(for: item)
+    let origin = try XCTUnwrap(target?.tmdbRouteOrigin)
+    XCTAssertNil(target?.tmdbSeasonHint)
+    XCTAssertNil(origin.tmdbSeason)
+    XCTAssertNil(origin.sourceSeason)
   }
 
   /// 完整详情只描述整剧、映射未命中：按完整详情片名识别，选季提示沿用卡片的季，不挂来源条目。
@@ -3987,6 +4104,18 @@ final class MediaMappingTests: XCTestCase {
       XCTAssertEqual(target.season, season)
       XCTAssertEqual(MediaDetailEpisodeSeasons.navigationSeason(for: detail, routeMedia: target), season)
     }
+  }
+
+  /// 名称识别路径也不能把负季号写进选季提示。
+  func testRecognizedTargetDropsNegativeSeasonHint() {
+    let item = MediaInfo(
+      douban_id: "123", source: "douban", title: "测试剧", type: "电视剧", season: -1)
+
+    let resolution = MediaActionHandler.recognizedTMDBTarget(
+      for: item, tmdbId: 456)
+
+    XCTAssertNil(resolution?.target.season)
+    XCTAssertNil(resolution?.target.tmdbSeasonHint)
   }
 
   func testFocusPreloadDefersMatchUntilOpeningDetailAndSeasonsDoNotWaitForMatch() async throws {

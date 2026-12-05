@@ -141,6 +141,31 @@ nonisolated enum MediaIdentifier {
     return normalized
   }
 
+  /// Bangumi / AniList 推荐与跳转只接受纯 ASCII 数字且大于 0 的来源 ID。
+  /// 返回去掉前导零后的十进制字符串，保证路径和跳转目标用同一个值。
+  static func positiveNumericSourceIdentifier(_ value: String?) -> String? {
+    guard let normalized = normalizedString(value),
+      normalized.allSatisfy({ $0.isASCII && $0.isNumber }),
+      let numeric = Int(normalized), numeric > 0
+    else { return nil }
+    return String(numeric)
+  }
+
+  /// 季号：负数是脏数据，按缺失处理；0 是特别篇，保留。
+  static func validSeason(_ season: Int?) -> Int? {
+    season.flatMap { $0 >= 0 ? $0 : nil }
+  }
+
+  /// TMDB 接口/页面使用的 movie / tv；无法识别的类型返回 nil。
+  /// 各入口共用这一份归一化，避免「routeOrigin 认 tv、策略层只认电视剧」的分叉。
+  static func normalizedTMDBType(_ type: String?) -> String? {
+    switch normalizedString(type)?.lowercased() {
+    case "movie", "电影": return "movie"
+    case "tv", "电视剧", "剧集": return "tv"
+    default: return nil
+    }
+  }
+
   static func normalizedString(_ value: String?) -> String? {
     guard let value else { return nil }
     let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -26,7 +26,9 @@ nonisolated enum TMDBDetailOpenPolicy {
 
   /// 条目带来源季号时，只有后端确认了 TMDB 季的目标才能用；否则回原来源页，不替用户猜一季。
   static func targetKeepsConfirmedSeason(_ target: MediaInfo, for item: MediaInfo) -> Bool {
-    guard item.type == "电视剧", let season = item.season, season >= 0 else { return true }
+    guard MediaIdentifier.normalizedTMDBType(item.type) == "tv",
+      let season = item.season, season >= 0
+    else { return true }
     return target.tmdbSeasonHint != nil
   }
 
@@ -220,6 +222,7 @@ class MediaActionHandler: ObservableObject {
       ? MediaDetailPlaceholderImage.posterSources(
         for: item, explicitPosterURL: loadingPosterURL, using: apiService)
       : sourcePosterSources
+    let isTV = MediaIdentifier.normalizedTMDBType(item.type) == "tv"
 
     switch TMDBDetailOpenPolicy.decision(
       for: item,
@@ -239,7 +242,7 @@ class MediaActionHandler: ObservableObject {
           sourceToken: sourceToken, in: coordinator)
       }
       // 来源季号不能直接当成 TMDB 季：先推入来源页，由后端确认后再切换。
-      if item.type == "电视剧", let season = item.season, season >= 0 {
+      if isTV, let season = item.season, season >= 0 {
         return pushPendingDetail(
           item,
           in: coordinator,
@@ -252,7 +255,7 @@ class MediaActionHandler: ObservableObject {
       // 电影没有 TMDB 季；条目上残留的季号不能带进 TMDB 目标。编号直接来自卡片，视为已确认。
       var target = Self.tmdbJumpTarget(
         for: item, tmdbId: tmdbId,
-        season: item.type == "电视剧" ? nil : .some(nil))
+        season: isTV ? nil : .some(nil))
       target.tmdbRouteOrigin = Self.routeOrigin(for: item, tmdbId: tmdbId)
       return pushIfCurrent(target, posterURL: posterURL, sourcePosterSources: resolvedPosterSources,
           sourceToken: sourceToken, in: coordinator)
@@ -384,7 +387,7 @@ class MediaActionHandler: ObservableObject {
     guard SubtitleSearchRequest.supportsSubtitleSearch(item), let identity = item.identity else {
       return nil
     }
-    let season = item.season.flatMap { $0 >= 0 ? $0 : nil }
+    let season = MediaIdentifier.validSeason(item.season)
     return SubtitleSearchRequest(
       kind: .media(
         source: identity.source,
@@ -632,7 +635,7 @@ class MediaActionHandler: ObservableObject {
       let recognized = Self.recognizedTMDBTarget(
         for: item, tmdbId: tmdbId,
         // 完整详情只描述整剧时沿用卡片的季作为选季提示（与预载的名称识别一致）；不挂来源条目。
-        season: .some((mappingMedia ?? item).season), apiService: apiService)
+        season: .some((mappingMedia ?? item).season))
     {
       return recognized.target
     }
@@ -653,11 +656,14 @@ class MediaActionHandler: ObservableObject {
   }
 
   /// 映射关系给出的 TMDB 目标：先查共享映射；没有时，后端能转换的来源再按需查找。
-  /// 返回 nil 表示映射这条路没有结果（含查询失败），调用方改用名称识别；只抛出取消。
+  /// 返回 nil 表示映射这条路没有结果，调用方改用名称识别。默认只抛出取消；
+  /// `propagatesFailure` 为 true 时，共享映射和按需查找都失败会把错误抛给调用方，用来区分
+  /// 「确认没有映射」和「这次查询失败」。默认 false，保持原有「失败也当没有结果」的调用方行为。
   static func mappedTMDBTarget(
     for item: MediaInfo,
     apiService: APIService,
-    expectedSession: APIServiceSessionSnapshot? = nil
+    expectedSession: APIServiceSessionSnapshot? = nil,
+    propagatesFailure: Bool = false
   ) async throws -> TMDBTargetResolution? {
     // 默认入口把点击时的快照传进来：确认任务排队到凭据刷新之后才真正执行时，
     // 不要在子任务里重新取新会话后发出旧动作的请求。
@@ -667,6 +673,7 @@ class MediaActionHandler: ObservableObject {
       return nil
     }
     let snapshot = expectedSession ?? apiService.sessionSnapshot()
+    var queryFailure: Error?
     do {
       if let target = try await sharedTMDBTarget(for: item, apiService: apiService) {
         return target
@@ -674,26 +681,38 @@ class MediaActionHandler: ObservableObject {
     } catch is CancellationError {
       throw CancellationError()
     } catch {
+      queryFailure = error
       Logger.error("TMDB 共享映射查询失败: \(error)")
     }
     try apiService.validateSessionSnapshot(snapshot)
-    guard canMatchTMDB(for: item, apiService: apiService) else { return nil }
+    guard canMatchTMDB(for: item, apiService: apiService) else {
+      if propagatesFailure, let failure = queryFailure { throw failure }
+      return nil
+    }
+    let matched: TMDBTargetResolution?
     do {
-      return try await matchTMDBTarget(for: item, apiService: apiService)
+      matched = try await matchTMDBTarget(for: item, apiService: apiService)
     } catch is CancellationError {
       throw CancellationError()
     } catch {
       try apiService.validateSessionSnapshot(snapshot)
+      if propagatesFailure {
+        Logger.error("TMDB 按需查找失败: \(error)")
+        throw error
+      }
       Logger.error("TMDB 按需查找失败，改用名称识别: \(error)")
       return nil
     }
+    // 共享映射失败、按需查找也没有结果：这次不能断定「没有映射」，让调用方重试。
+    if matched == nil, propagatesFailure, let failure = queryFailure { throw failure }
+    return matched
   }
 
   /// 条目能否请后端按需查找；不能时直接按名称识别。
   static func canMatchTMDB(for item: MediaInfo, apiService: APIService) -> Bool {
-    guard let request = mappingRequest(for: item, apiService: apiService) else { return false }
+    guard let request = mappingRequest(for: item) else { return false }
     return apiService.canRequestMediaMappingMatch(
-      identity: request.identity, type: request.rawType, season: item.season)
+      identity: request.identity, type: request.mediaType, season: request.season)
   }
 
   /// 来源在后端有内置的 TMDB 转换（豆瓣、Bangumi、AniList）；预载只对这些来源做名称识别。
@@ -708,12 +727,12 @@ class MediaActionHandler: ObservableObject {
   static func recognizedTMDBTarget(
     for item: MediaInfo,
     tmdbId: Int,
-    season: Int?? = nil,
-    apiService: APIService
+    season: Int?? = nil
   ) -> TMDBTargetResolution? {
-    guard let request = mappingRequest(for: item, apiService: apiService) else { return nil }
+    guard let request = mappingRequest(for: item) else { return nil }
     let isTV = request.mediaType == "tv"
-    let seasonHint = isTV ? (season ?? item.season) : nil
+    let seasonHint =
+      isTV ? MediaIdentifier.validSeason(season ?? item.season) : nil
     var target = tmdbJumpTarget(
       for: item, tmdbId: tmdbId, type: isTV ? "电视剧" : "电影", season: .some(seasonHint))
     target.tmdbSeasonHint = seasonHint
@@ -732,9 +751,9 @@ class MediaActionHandler: ObservableObject {
     for item: MediaInfo,
     apiService: APIService
   ) async throws -> TMDBTargetResolution? {
-    guard let request = mappingRequest(for: item, apiService: apiService),
+    guard let request = mappingRequest(for: item),
       let mapping = try await apiService.fetchMediaMapping(
-        identity: request.identity, type: request.rawType, season: item.season)
+        identity: request.identity, type: request.mediaType, season: request.season)
     else {
       return nil
     }
@@ -746,9 +765,9 @@ class MediaActionHandler: ObservableObject {
     for item: MediaInfo,
     apiService: APIService
   ) async throws -> TMDBTargetResolution? {
-    guard let request = mappingRequest(for: item, apiService: apiService),
+    guard let request = mappingRequest(for: item),
       let mapping = try await apiService.fetchMediaMappingMatch(
-        identity: request.identity, type: request.rawType, season: item.season)
+        identity: request.identity, type: request.mediaType, season: request.season)
     else {
       return nil
     }
@@ -757,31 +776,27 @@ class MediaActionHandler: ObservableObject {
 
   private struct MappingRequest {
     let identity: MediaIdentity
-    let rawType: String
+    /// 已归一化的 movie / tv，直接用于映射接口，避免带空白/中文别名被 API 归一化丢掉。
     let mediaType: String
     /// 请求时带的来源季号；映射回显它时，给出的 TMDB 季才能拿来给分季卡片选季。
     let season: Int?
   }
 
-  private static func mappingRequest(
-    for item: MediaInfo,
-    apiService: APIService
-  ) -> MappingRequest? {
+  private static func mappingRequest(for item: MediaInfo) -> MappingRequest? {
     guard let identity = item.identity,
       let source = MediaIdentifier.normalizeSource(identity.source),
       source != "themoviedb",
       let mediaId = MediaIdentifier.normalizedString(identity.mediaId),
-      let rawType = item.type
+      let mediaType = MediaIdentifier.normalizedTMDBType(item.type)
     else {
       return nil
     }
-    let mediaType = apiService.normalizeMediaType(rawType)
-    guard mediaType == "movie" || mediaType == "tv" else { return nil }
+    // 负季号是脏数据，按缺失处理，不拿它去查询或回显。
+    let season = mediaType == "tv" ? MediaIdentifier.validSeason(item.season) : nil
     return MappingRequest(
       identity: MediaIdentity(source: source, mediaId: mediaId),
-      rawType: rawType,
       mediaType: mediaType,
-      season: mediaType == "tv" ? item.season : nil)
+      season: season)
   }
 
   private static func mappingTMDBTarget(
@@ -807,7 +822,9 @@ class MediaActionHandler: ObservableObject {
     // 卡片没写季、回包给了具体来源季：这是后端对这个来源条目明确给出的分季关系，按回包算。
     let confirmsSourceSeason = MediaMapping.confirmsSourceSeason(
       mapping, requestedSeason: request.season)
-    let targetSeason = mapping.tmdb_type == "tv" && confirmsSourceSeason ? mapping.tmdb_season : nil
+    let targetSeason = mapping.tmdb_type == "tv" && confirmsSourceSeason
+      ? MediaIdentifier.validSeason(mapping.tmdb_season)
+      : nil
     var target = tmdbJumpTarget(
       for: item, tmdbId: mapping.tmdb_id, type: targetType, season: .some(targetSeason))
     target.tmdbSeasonHint = targetSeason
@@ -820,7 +837,7 @@ class MediaActionHandler: ObservableObject {
         tmdbID: mapping.tmdb_id,
         tmdbType: mapping.tmdb_type,
         tmdbSeason: targetSeason,
-        sourceSeason: request.season ?? mapping.season
+        sourceSeason: MediaIdentifier.validSeason(request.season ?? mapping.season)
       )
     }
     return TMDBTargetResolution(origin: request.identity, target: target)
@@ -842,13 +859,22 @@ class MediaActionHandler: ObservableObject {
 
   /// 完整详情丢了卡片季时，来源信息应使用的季；只用于目标来源，不影响 TMDB 选季。
   nonisolated static func routeSourceSeason(for detail: MediaInfo, card: MediaInfo) -> Int? {
-    keepsCardSeason(detail: detail, card: card) ? card.season : nil
+    guard keepsCardSeason(detail: detail, card: card) else { return nil }
+    return MediaIdentifier.validSeason(card.season)
   }
 
   /// 完整详情只描述整剧、卡片带明确季，且两者是同一来源条目、同一类型。
+  /// 详情带的负季号是脏数据，按缺失处理，不能因此挡住卡片里的有效季。
+  /// 类型先归一：详情回包常用「电视剧」，卡片可能用「tv / 剧集」，不能因此丢掉卡片季。
   private nonisolated static func keepsCardSeason(detail: MediaInfo, card: MediaInfo) -> Bool {
-    detail.season == nil && card.season != nil
-      && detail.identity == card.identity && detail.type == card.type
+    let detailSeason = MediaIdentifier.validSeason(detail.season)
+    let cardSeason = MediaIdentifier.validSeason(card.season)
+    guard detailSeason == nil, cardSeason != nil,
+      detail.identity == card.identity,
+      let detailType = normalizedTMDBType(detail.type),
+      let cardType = normalizedTMDBType(card.type)
+    else { return false }
+    return detailType == cardType
   }
 
   /// 条目自带合法 TMDB 编号时，给导航目标挂上来源身份。
@@ -863,7 +889,11 @@ class MediaActionHandler: ObservableObject {
       let sourceType = MediaIdentifier.normalizedString(item.type),
       let tmdbType = normalizedTMDBType(item.type)
     else { return nil }
-    let resolvedSourceSeason = sourceSeason ?? item.season
+    // 负季号是脏数据，按缺失处理；电影没有来源季。
+    let resolvedSourceSeason: Int? =
+      tmdbType == "tv"
+      ? MediaIdentifier.validSeason(sourceSeason ?? item.season)
+      : nil
     return TMDBRouteOrigin(
       source: source,
       mediaID: mediaID,
@@ -872,18 +902,14 @@ class MediaActionHandler: ObservableObject {
       tmdbType: tmdbType,
       tmdbSeason: nil,
       sourceSeason: resolvedSourceSeason,
-      needsSeasonConfirmation: source == "douban" && item.type == "电视剧"
+      needsSeasonConfirmation: source == "douban" && tmdbType == "tv"
         && (resolvedSourceSeason ?? 0) >= 2
     )
   }
 
-  /// 卡片/条目类型归一成 TMDB 接口使用的 movie / tv。
-  private static func normalizedTMDBType(_ type: String?) -> String? {
-    switch type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-    case "movie", "电影": return "movie"
-    case "tv", "电视剧", "剧集": return "tv"
-    default: return nil
-    }
+  /// 卡片/条目类型归一成 TMDB 接口使用的 movie / tv；实现由 `MediaIdentifier` 共用。
+  private nonisolated static func normalizedTMDBType(_ type: String?) -> String? {
+    MediaIdentifier.normalizedTMDBType(type)
   }
 
   static func tmdbJumpTarget(
