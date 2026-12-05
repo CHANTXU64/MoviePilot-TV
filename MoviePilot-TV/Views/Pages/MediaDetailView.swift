@@ -595,8 +595,9 @@ struct MediaDetailView: View {
   /// 首行回到第二页顶部，把大标题一起带回来，和从 Hero 进来时位置一致。
   /// 第二页内容末尾就是滚动区末尾，靠后的行居中时由滚动区自己停在末尾：到底以后再换行页面不动；
   /// 内容不满一屏时，滚动区最远只到第二页顶部，也不会露出 Hero。
+  /// 减弱动态效果时照样定位，只是不带动画。
   private func scrollToFocusedContentRow(_ row: String, proxy: ScrollViewProxy) {
-    withAnimation(Self.contentRowScrollAnimation) {
+    withAnimation(reduceMotion ? nil : Self.contentRowScrollAnimation) {
       if row == firstVisibleRow {
         proxy.scrollTo("contentTop", anchor: .top)
       } else {
