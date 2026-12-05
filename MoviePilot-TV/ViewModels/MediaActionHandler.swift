@@ -87,7 +87,7 @@ class MediaActionHandler: ObservableObject {
   nonisolated deinit {}
 
   /// 默认打开详情时等待后端确认 TMDB 目标的上限；超过就显示原来源详情页。
-  nonisolated static let defaultOpenRecognitionTimeout: Duration = .seconds(10)
+  nonisolated static let defaultOpenRecognitionTimeout: Duration = .seconds(5)
 
   private let apiService: APIService
   private let openRecognitionTimeout: Duration
