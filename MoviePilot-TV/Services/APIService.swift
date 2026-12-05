@@ -2409,7 +2409,9 @@ class APIService: ObservableObject {
     await recognitionRejectionStore.reject(check.target, for: check.origin, serverKey: serverKey)
     Logger.info(
       "[APIService] 名称识别认错，已记入反向缓存: \(check.origin.key) → \(check.target.type)/\(check.target.id)")
-    NotificationCenter.default.post(name: .nameRecognitionRejected, object: check)
+    NotificationCenter.default.post(
+      name: .nameRecognitionRejected, object: self,
+      userInfo: [NameRecognitionCheck.notificationUserInfoKey: check])
   }
 
   /// TMDB 条目的海报路径（读 MoviePilot 详情），在会话里记住（`tmdbArtworkCache`），没有海报也记住。
@@ -2452,16 +2454,13 @@ class APIService: ObservableObject {
     let searchYear = year?.trimmingCharacters(in: .whitespaces)
     let normalizedTargetType = type.map { normalizeMediaType($0) }
     let isTV = normalizedTargetType == "tv"
-    let sourceSeason = MediaTitleMatching.sourceSeason(title: title, season: season, isTV: isTV)
-
-    // 媒体库标题常带年份（Emby/Plex 的「片名 (2016)」），剥掉年份、再去掉季号后缀，才能对上 TMDB 的系列标题。
-    let queryTitles = [title, originalTitle].compactMap { raw -> String? in
-      guard var text = raw?.trimmingCharacters(in: .whitespaces), !text.isEmpty else { return nil }
-      if let sy = searchYear, sy.count == 4, text.contains(sy) {
-        for pattern in ["(\(sy))", "[\(sy)]", " \(sy)", "（\(sy)）", "【\(sy)】", "　\(sy)"] {
-          text = text.replacingOccurrences(of: pattern, with: "")
-        }
-      }
+    // 媒体库标题常带年份（Emby/Plex 的「片名 (2016)」），先剥掉年份：季号后缀在年份前面，
+    // 「某剧 第二季 (2018)」剥掉年份才拆得出季号；再去掉季号后缀，才能对上 TMDB 的系列标题。
+    let sourceSeason = MediaTitleMatching.sourceSeason(
+      title: title, season: season, isTV: isTV, year: searchYear)
+    let queryTitles = [title, originalTitle].compactMap {
+      MediaTitleMatching.removingYear($0, year: searchYear)
+    }.compactMap { text -> String? in
       let stripped = MediaTitleMatching.removingSeasonSuffix(text)
       return stripped.isEmpty ? nil : stripped
     }

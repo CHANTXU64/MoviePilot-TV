@@ -104,21 +104,39 @@ nonisolated enum MediaTitleMatching {
   }
 
   /// 豆瓣「片名2」式分季命名去掉尾部季号后的原文：尾部是 2 以上的一到两位数字、前面不是数字或小数点时才拆，
-  /// 「请回答1988」「1917」「86」「99.9」都不拆。拆不出时为 nil。
+  /// 「请回答1988」「1917」「86」「99.9」都不拆。尾部的罗马数字（「灵能百分百 II」「…Ⅲ」）同样算季号，
+  /// 见 `romanSeason`。拆不出时为 nil。
   static func removingSeasonNumberSuffix(_ raw: String) -> String? {
     splitSeasonNumberSuffix(raw)?.title
   }
 
   /// 来源条目是第几季：卡片自带的季号优先，其次片名后缀写明的；电视剧再认「片名2」式分季。
-  static func sourceSeason(title: String?, season: Int?, isTV: Bool) -> Int? {
+  /// 先去掉片名里和 `year` 相同的年份（见 `removingYear`），「某剧 第二季 (2018)」才拆得出季号。
+  /// `year` 必填：识别和跳转后的核对要按同一个季号，漏传会让核对按错的季比年份。
+  static func sourceSeason(title: String?, season: Int?, isTV: Bool, year: String?) -> Int? {
     if let season, season >= 0 { return season }
-    guard let title else { return nil }
+    guard let raw = title else { return nil }
+    let title = removingYear(raw, year: year) ?? raw
     if let suffixed = form(title)?.season { return suffixed }
     return isTV ? splitSeasonNumberSuffix(title)?.season : nil
   }
 
+  /// 去掉片名里写的年份：媒体库标题常带年份（Emby/Plex 的「片名 (2016)」）。
+  /// 只去掉和 `year` 相同的四位年份；去完什么都不剩、或没给片名时为 nil。
+  static func removingYear(_ raw: String?, year: String?) -> String? {
+    guard var text = raw?.trimmingCharacters(in: .whitespaces), !text.isEmpty else { return nil }
+    if let year = year?.trimmingCharacters(in: .whitespaces), year.count == 4, text.contains(year) {
+      for pattern in ["(\(year))", "[\(year)]", " \(year)", "（\(year)）", "【\(year)】", "　\(year)"] {
+        text = text.replacingOccurrences(of: pattern, with: "")
+      }
+    }
+    text = text.trimmingCharacters(in: .whitespaces)
+    return text.isEmpty ? nil : text
+  }
+
   private static func splitSeasonNumberSuffix(_ raw: String) -> (title: String, season: Int)? {
     let characters = Array(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+    if let roman = splitRomanSeasonSuffix(characters) { return roman }
     var digitCount = 0
     while digitCount < characters.count, isASCIIDigit(characters[characters.count - 1 - digitCount]) {
       digitCount += 1
@@ -130,6 +148,64 @@ nonisolated enum MediaTitleMatching {
     guard let last = prefix.last, last != ".", last != "．" else { return nil }
     let title = String(prefix).trimmingCharacters(in: .whitespacesAndNewlines)
     return normalized(title) == nil ? nil : (title, number)
+  }
+
+  /// 尾部罗马数字季号：Unicode 的 Ⅱ–Ⅻ 直接认；ASCII 的要大写、两个字母以上（II、III、IV、VI…XII），
+  /// 前面是空格或中日文字符——单个 V、X 不认，「机动新世纪高达X」这类片名不拆。
+  private static func splitRomanSeasonSuffix(_ characters: [Character]) -> (title: String, season: Int)? {
+    guard let last = characters.last else { return nil }
+    var suffixCount = 0
+    var season: Int?
+    if let value = unicodeRomanValues[last] {
+      suffixCount = 1
+      season = value
+    } else {
+      while suffixCount < characters.count, "IVX".contains(characters[characters.count - 1 - suffixCount]) {
+        suffixCount += 1
+      }
+      guard suffixCount < characters.count else { return nil }
+      let before = characters[characters.count - 1 - suffixCount]
+      guard before.isWhitespace || !before.isASCII else { return nil }
+      season = asciiRomanValues[String(characters.suffix(suffixCount))]
+    }
+    guard let season, season >= 2, suffixCount < characters.count else { return nil }
+    let title = String(characters.dropLast(suffixCount)).trimmingCharacters(in: .whitespacesAndNewlines)
+    return normalized(title) == nil ? nil : (title, season)
+  }
+
+  private static let asciiRomanValues: [String: Int] = [
+    "II": 2, "III": 3, "IV": 4, "VI": 6, "VII": 7, "VIII": 8, "IX": 9, "XI": 11, "XII": 12,
+  ]
+  /// Ⅰ–Ⅻ（U+2160–216B）和小写 ⅰ–ⅻ（U+2170–217B）。
+  private static let unicodeRomanValues: [Character: Int] = {
+    var values: [Character: Int] = [:]
+    for offset in 0..<12 {
+      for base in [0x2160, 0x2170] {
+        if let scalar = Unicode.Scalar(base + offset) { values[Character(scalar)] = offset + 1 }
+      }
+    }
+    return values
+  }()
+
+  /// 归一化片名（已转小写、去掉空格）尾部剩下的那段是不是季号：2 以上的一到两位数字，或罗马数字。
+  private static func numberedSeason(_ rest: Substring) -> Int? {
+    if (1...2).contains(rest.count), rest.allSatisfy(isASCIIDigit), let number = Int(rest), number >= 2 {
+      return number
+    }
+    if rest.count == 1, let first = rest.first, let value = unicodeRomanValues[first], value >= 2 {
+      return value
+    }
+    return asciiRomanValues[rest.uppercased()]
+  }
+
+  /// 候选片名能拆成「已知片名 + 季号」时的季号。已知片名从长到短、同样长按字典序试，结果固定。
+  private static func numberedSeason(of base: String, knownBases: Set<String>) -> Int? {
+    let prefixes = knownBases.filter { $0.count < base.count && base.hasPrefix($0) }
+      .sorted { $0.count != $1.count ? $0.count > $1.count : $0 < $1 }
+    for prefix in prefixes {
+      if let season = numberedSeason(base.dropFirst(prefix.count)) { return season }
+    }
+    return nil
   }
 
   /// 若干片名（片名、原名、别名）的基础片名集合，去掉了季号后缀。
@@ -160,7 +236,8 @@ nonisolated enum MediaTitleMatching {
   /// 豆瓣候选片名对上已知片名时给出的季号。
   ///
   /// - 基础片名和已知片名相同：季号取后缀写明的（没写为 nil）。
-  /// - 豆瓣「片名2」式分季：已知片名后面直接跟 2 以上的一到两位数字，按这个数字算季号。
+  /// - 豆瓣「片名2」式分季：已知片名后面直接跟 2 以上的一到两位数字（或罗马数字），按它算季号；
+  ///   候选和某个别名完全相同、又能拆成更短的已知片名加季号时，也按拆出的季号算。
   ///   只在要找第 2 季以后（`allowsNumberedSeason`）且已知片名本身已经对上时才这样拆：
   ///   电影续集（「战狼2」）和「请回答1988」「1917」这类片名不受影响。
   /// - 对不上时为 nil。
@@ -168,15 +245,13 @@ nonisolated enum MediaTitleMatching {
     of candidate: String?, knownBases: Set<String>, allowsNumberedSeason: Bool
   ) -> SeasonMatch? {
     guard let form = form(candidate) else { return nil }
+    // 找第 2 季以后、候选没写季号时，先看能不能拆成「更短的已知片名 + 季号」：
+    // TMDB 别名里常同时收录「胜者即是正义」和「胜者即是正义2」，和后者完全对上也要按第 2 季算。
+    let numbered =
+      allowsNumberedSeason && form.season == nil
+      ? numberedSeason(of: form.base, knownBases: knownBases) : nil
+    if let numbered { return SeasonMatch(season: numbered) }
     if knownBases.contains(form.base) { return SeasonMatch(season: form.season) }
-    guard allowsNumberedSeason, form.season == nil else { return nil }
-    for base in knownBases where form.base.count > base.count && form.base.hasPrefix(base) {
-      let rest = form.base.dropFirst(base.count)
-      guard (1...2).contains(rest.count), rest.allSatisfy(isASCIIDigit),
-        let number = Int(rest), number >= 2
-      else { continue }
-      return SeasonMatch(season: number)
-    }
     return nil
   }
 
@@ -281,6 +356,9 @@ nonisolated struct MediaRecognitionOrigin: Hashable, Sendable {
   init?(media: MediaInfo) {
     self.init(identity: media.identity, title: media.title, year: media.year, type: media.type)
   }
+
+  /// 按片名、年份和类型记的来源（媒体库条目等没有来源身份的）。
+  var isTitleBased: Bool { key.hasPrefix("title|") }
 }
 
 /// 名称识别跳到 TMDB 详情时带过去的核对信息（只在本机导航时携带，不编码、不参与身份比较）。
@@ -292,6 +370,15 @@ nonisolated struct NameRecognitionCheck: Hashable, Sendable {
   /// 来源条目是第几季（剧集）；没有季号时按第 1 季核对。
   let originSeason: Int?
   let target: TMDBRef
+
+  /// `.nameRecognitionRejected` 通知里放核对信息的键；通知的 object 是记下认错的 `APIService`。
+  static let notificationUserInfoKey = "nameRecognitionCheck"
+
+  init?(rejectionNotification notification: Notification) {
+    guard let check = notification.userInfo?[Self.notificationUserInfoKey] as? NameRecognitionCheck
+    else { return nil }
+    self = check
+  }
 
   /// 来源有年份、目标类型明确时才带；否则详情页没法核对。
   init?(
@@ -310,6 +397,7 @@ nonisolated struct NameRecognitionCheck: Hashable, Sendable {
   /// 完整详情是这次跳转的目标、年份又明显对不上时为 true；数据不全时不下结论。
   ///
   /// 剧集只要任意一季对上就算（豆瓣和 TMDB 的季号常常对不上，不只看同号的那一季）。对不上时：
+  /// - 来源是特别篇（第 0 季）：不下结论。
   /// - TMDB 有来源这一季、但没写日期：这一季哪年播的不知道，不下结论。
   /// - 季列表比声明的常规季数少：缺的那些季哪年播的不知道，季号又可能错位（真正对应的正好是缺的那季），不下结论。
   /// - 来源年份比所有已知年份都晚：可能是 TMDB 还没收录的新一季，TMDB 已经有这一季时才算对不上。
@@ -322,6 +410,8 @@ nonisolated struct NameRecognitionCheck: Hashable, Sendable {
     else { return false }
     guard target.type == "tv" else { return true }
     let season = originSeason ?? 1
+    // 来源是特别篇：上面的年份不算第 0 季，拿它判断会自相矛盾，不下结论。
+    if season == 0 { return false }
     let entry = detail.season_info?.first { $0.season_number == season }
     if let entry, MediaTitleMatching.year(entry.air_date) == nil { return false }
     if let expected = detail.reportedSeasonCount,

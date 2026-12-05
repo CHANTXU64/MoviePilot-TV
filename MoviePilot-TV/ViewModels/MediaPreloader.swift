@@ -957,8 +957,10 @@ class MediaPreloadTask: ObservableObject {
 
   /// 已确认按 `media` 当前的片名、年份和类型识别不到。卡片用简称没识别到时，
   /// 完整详情的正式片名还要再识别一次。
-  func isTMDBUnrecognized(for media: MediaInfo) -> Bool {
-    unrecognizedQuery != nil && unrecognizedQuery == RecognitionQuery(media, season: media.season)
+  /// `season` 要和写下结论时用的季号一致：打开详情后的识别按 `MediaActionHandler.mappingMedia` 的季号记，
+  /// 完整详情自己常常没有季号。缺省用 `media` 自己的季号。
+  func isTMDBUnrecognized(for media: MediaInfo, season: Int?? = nil) -> Bool {
+    unrecognizedQuery != nil && unrecognizedQuery == RecognitionQuery(media, season: season ?? media.season)
   }
 
   #if TESTING
@@ -970,12 +972,21 @@ class MediaPreloadTask: ObservableObject {
   /// 反向缓存记下这个来源不是某个 TMDB 条目：手里按片名识别出的同一个结果作废，
   /// 下次按 TMDB 时重新识别（会排除它）。后端确认过的目标不动。
   func discardRejectedNameRecognition(_ check: NameRecognitionCheck) {
-    guard let resolution = tmdbResolution, resolution.isNameRecognized,
-      MediaIdentifier.validNumericIdentifier(resolution.target.tmdb_id) == check.target.id,
-      MediaTitleMatching.mediaKind(resolution.target.type) == check.target.type,
-      MediaRecognitionOrigin(media: partialMedia) == check.origin
-        || fullDetail.flatMap(MediaRecognitionOrigin.init(media:)) == check.origin
+    guard MediaRecognitionOrigin(media: partialMedia) == check.origin
+      || fullDetail.flatMap(MediaRecognitionOrigin.init(media:)) == check.origin
     else { return }
+    if let resolution = tmdbResolution {
+      guard resolution.isNameRecognized,
+        MediaIdentifier.validNumericIdentifier(resolution.target.tmdb_id) == check.target.id,
+        MediaTitleMatching.mediaKind(resolution.target.type) == check.target.type
+      else { return }
+    } else {
+      // 条目类型认不出时建不了目标，预载只记下了名称识别的编号（`applyRecognition`）：同样作废。
+      // 条目自己带 TMDB 编号的不是识别来的，不动。
+      guard MediaIdentifier.validNumericIdentifier(partialMedia.tmdb_id) == nil,
+        tmdbId == check.target.id
+      else { return }
+    }
     tmdbResolution = nil
     tmdbId = nil
   }
@@ -1145,10 +1156,10 @@ class MediaPreloader: ObservableObject {
       }
       .store(in: &cancellables)
     // 名称识别核对出认错：拿着这个结果的预载任务丢掉它，返回来源页再按 TMDB 时重新识别。
-    NotificationCenter.default.publisher(for: .nameRecognitionRejected)
+    NotificationCenter.default.publisher(for: .nameRecognitionRejected, object: apiService)
       .receive(on: DispatchQueue.main)
       .sink { [weak self] notification in
-        guard let self, let check = notification.object as? NameRecognitionCheck else { return }
+        guard let self, let check = NameRecognitionCheck(rejectionNotification: notification) else { return }
         for task in self.cache.values { task.discardRejectedNameRecognition(check) }
       }
       .store(in: &cancellables)

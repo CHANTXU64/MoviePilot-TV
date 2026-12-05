@@ -929,6 +929,15 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     try await waitUntil { viewModel.posterFallbackURL(for: item, server: "emby") != nil }
     let searchesBeforeReject = requestCount(path: "/api/v1/media/search")
 
+    // 豆瓣等按来源身份记的认错和首页卡片无关：补好的海报不动。
+    let doubanOrigin = MediaRecognitionOrigin(
+      identity: MediaIdentity(source: "douban", mediaId: "1"), title: nil, year: nil, type: nil)
+    let doubanCheck = try XCTUnwrap(
+      NameRecognitionCheck(origin: doubanOrigin, originYear: "2020", tmdbID: 123, tmdbType: "电影"))
+    await service.rejectNameRecognition(doubanCheck, serverKey: service.baseURL)
+    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertNotNil(viewModel.posterFallbackURL(for: item, server: "emby"), "别的来源认错不影响首页")
+
     let origin = MediaRecognitionOrigin(identity: nil, title: item.title, year: item.subtitle, type: item.type)
     let check = try XCTUnwrap(
       NameRecognitionCheck(origin: origin, originYear: "2020", tmdbID: 123, tmdbType: "电影"))

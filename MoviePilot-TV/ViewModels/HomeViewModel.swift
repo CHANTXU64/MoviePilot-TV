@@ -103,10 +103,10 @@ class HomeViewModel: ObservableObject {
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
     // 名称识别跳过去后核对出认错：按片名识别出这个编号的卡片链接作废，下次按下（和补海报）时重新识别。
-    NotificationCenter.default.publisher(for: .nameRecognitionRejected)
+    NotificationCenter.default.publisher(for: .nameRecognitionRejected, object: service)
       .receive(on: DispatchQueue.main)
       .sink { [weak self] notification in
-        guard let check = notification.object as? NameRecognitionCheck else { return }
+        guard let check = NameRecognitionCheck(rejectionNotification: notification) else { return }
         self?.discardRejectedRecognition(check)
       }
       .store(in: &cancellables)
@@ -115,6 +115,8 @@ class HomeViewModel: ObservableObject {
   /// 名称识别被证实认错：丢掉按片名识别、指向这个 TMDB 条目的卡片链接（条目自己带编号的不动），
   /// 用它补出来的海报和剧照也作废——重新识别没有别的结果时不能留着另一部作品的图。
   private func discardRejectedRecognition(_ check: NameRecognitionCheck) {
+    // 首页卡片只有按片名记的来源；豆瓣、Bangumi 等按来源身份记的认错和这里无关。
+    guard check.origin.isTitleBased else { return }
     // 还在识别的那批链接可能带着这个编号，发布后会把刚清掉的链接写回去：整批作废，等下一轮重读。
     // 还没有链接的卡片按下时现读，不受影响。
     libraryLinksTask?.cancel()
@@ -704,9 +706,14 @@ class HomeViewModel: ObservableObject {
         target.libraryJumpSnapshot = entry.jumpSnapshot
         if resolved?.isConfirmedByItem != true {
           // 编号按片名识别出来：详情页按年份核对，明显不是同一部的记进反向缓存。
+          // 片名写明了季号（「某剧 第二季」）时按那一季核对，和其他入口一致。
           target.nameRecognitionCheck = NameRecognitionCheck(
             origin: Self.recognitionOrigin(title: item.title, year: item.subtitle, type: mediaType),
-            originYear: item.subtitle, tmdbID: tmdbID, tmdbType: mediaType)
+            originYear: item.subtitle,
+            originSeason: MediaTitleMatching.sourceSeason(
+              title: item.title, season: nil, isTV: MediaTitleMatching.mediaKind(mediaType) == "tv",
+              year: item.subtitle),
+            tmdbID: tmdbID, tmdbType: mediaType)
         }
         return .detail(target)
       case .libraryOnly:

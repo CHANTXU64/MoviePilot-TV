@@ -345,6 +345,29 @@ final class TmdbRecognitionPositiveIDTests: XCTestCase {
     XCTAssertNil(recognized)
   }
 
+  /// 罗马数字分季「灵能百分百 II」（2019）：去掉尾号补搜，按第 2 季接受 2016 年开播的整剧。
+  func testRomanNumeralSeasonTitleFindsShow() async throws {
+    TmdbRecognitionURLProtocol.stub.setSearchResults(
+      #"[{"tmdb_id":67075,"title":"灵能百分百","original_name":"モブサイコ100","type":"电视剧","year":"2016"}]"#)
+
+    let service = makeService()
+    let recognized = try await service.recognizeTmdbId(
+      title: "灵能百分百 II", year: "2019", type: "电视剧", originalTitle: "モブサイコ100 II")
+
+    XCTAssertEqual(recognized, 67075)
+  }
+
+  /// 媒体库标题「某剧 第二季 (2018)」：先剥掉年份再拆季号，按第 2 季接受首播更早的整剧。
+  func testSeasonSuffixBeforeYearIsParsed() async throws {
+    TmdbRecognitionURLProtocol.stub.setSearchResults(
+      #"[{"tmdb_id":31,"title":"某剧","type":"电视剧","year":"2015"}]"#)
+
+    let service = makeService()
+    let recognized = try await service.recognizeTmdbId(title: "某剧 第二季 (2018)", year: "2018", type: "电视剧")
+
+    XCTAssertEqual(recognized, 31)
+  }
+
   /// 来源明确是第 1 季：后端识别回退给出首播早得多的同名剧（翻拍前的旧版）也拒绝，和搜索阶段一致；
   /// 没有季号的来源（媒体库条目、没写季号的后续季）照旧接受，留给详情页核对。
   func testRecognizeFallbackRejectsEarlierPremiereForFirstSeason() async throws {

@@ -1778,7 +1778,12 @@ struct MediaDetailView: View {
                   {
                     target = reused
                   } else if waitsForIdentification,
-                    preloadTask.isTMDBUnrecognized(for: viewModel.detail)
+                    preloadTask.isTMDBUnrecognized(
+                      for: viewModel.detail,
+                      season: .some(
+                        MediaActionHandler.mappingMedia(
+                          for: viewModel.detail, card: preloadTask.partialMedia
+                        ).season))
                   {
                     // 刚等完的识别已按当前片名、年份和类型确认没有匹配，直接提示。
                     if attempt?.canPublish ?? true {

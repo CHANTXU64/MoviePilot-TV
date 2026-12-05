@@ -645,7 +645,8 @@ class MediaActionHandler: ObservableObject {
       target.nameRecognitionCheck = NameRecognitionCheck(
         origin: MediaRecognitionOrigin(media: item), originYear: item.year,
         originSeason: MediaTitleMatching.sourceSeason(
-          title: item.title, season: item.season, isTV: MediaTitleMatching.mediaKind(target.type) == "tv"),
+          title: item.title, season: item.season, isTV: MediaTitleMatching.mediaKind(target.type) == "tv",
+          year: item.year),
         tmdbID: tmdbId, tmdbType: target.type)
     }
     return target
@@ -720,7 +721,8 @@ class MediaActionHandler: ObservableObject {
     target.nameRecognitionCheck = NameRecognitionCheck(
       origin: MediaRecognitionOrigin(media: item), originYear: item.year,
       originSeason: isTV
-        ? MediaTitleMatching.sourceSeason(title: item.title, season: season ?? item.season, isTV: true) : nil,
+        ? MediaTitleMatching.sourceSeason(
+          title: item.title, season: season ?? item.season, isTV: true, year: item.year) : nil,
       tmdbID: tmdbId, tmdbType: request.mediaType)
     return TMDBTargetResolution(origin: request.identity, target: target, isNameRecognized: true)
   }

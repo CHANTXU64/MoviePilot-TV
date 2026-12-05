@@ -90,12 +90,51 @@ final class NameRecognitionMatchingTests: XCTestCase {
     }
   }
 
+  /// 罗马数字尾号也是分季写法（只对剧集）：「灵能百分百 II」是第 2 季。单个 V、X 和前面紧贴英文字母的不拆。
+  func testRomanNumeralSeasonSuffix() {
+    XCTAssertEqual(MediaTitleMatching.removingSeasonNumberSuffix("灵能百分百 II"), "灵能百分百")
+    XCTAssertEqual(MediaTitleMatching.removingSeasonNumberSuffix("灵能百分百II"), "灵能百分百")
+    XCTAssertEqual(MediaTitleMatching.removingSeasonNumberSuffix("モブサイコ100 III"), "モブサイコ100")
+    XCTAssertEqual(MediaTitleMatching.removingSeasonNumberSuffix("灵能百分百Ⅲ"), "灵能百分百")
+    for title in ["机动新世纪高达X", "Gundam X", "Mob Psycho 100", "BLEACH", "Final Fantasy XV", "MacGyverII", "Ⅰ"] {
+      XCTAssertNil(MediaTitleMatching.removingSeasonNumberSuffix(title), title)
+    }
+    XCTAssertEqual(MediaTitleMatching.sourceSeason(title: "灵能百分百 II", season: nil, isTV: true, year: nil), 2)
+    XCTAssertNil(MediaTitleMatching.sourceSeason(title: "冰雪奇缘 II", season: nil, isTV: false, year: nil), "电影续集不算季号")
+
+    let mob = MediaTitleMatching.bases(["灵能百分百", "モブサイコ100"])
+    XCTAssertEqual(
+      MediaTitleMatching.matchedSeason(of: "灵能百分百 II", knownBases: mob, allowsNumberedSeason: true)?.season, 2)
+    XCTAssertEqual(
+      MediaTitleMatching.matchedSeason(of: "モブサイコ100 Ⅲ", knownBases: mob, allowsNumberedSeason: true)?.season, 3)
+    XCTAssertNil(MediaTitleMatching.matchedSeason(of: "灵能百分百 II", knownBases: mob, allowsNumberedSeason: false))
+  }
+
+  /// TMDB 别名同时收录「片名」和「片名2」：找第 2 季时，和「片名2」完全对上的豆瓣条目也按第 2 季算。
+  func testAliasWithSeasonNumberStillCountsAsThatSeason() {
+    let known = MediaTitleMatching.bases(["胜者即是正义", "胜者即是正义2", "リーガル・ハイ"])
+    let second = MediaTitleMatching.matchedSeason(of: "胜者即是正义2", knownBases: known, allowsNumberedSeason: true)
+    XCTAssertEqual(second?.season, 2)
+    XCTAssertEqual(second?.fits(2), true)
+    // 不找第 2 季以后时照旧按完全对上处理。
+    XCTAssertEqual(
+      MediaTitleMatching.matchedSeason(of: "胜者即是正义2", knownBases: known, allowsNumberedSeason: false),
+      .init(season: nil))
+  }
+
   func testSourceSeason() {
-    XCTAssertEqual(MediaTitleMatching.sourceSeason(title: "任意", season: 3, isTV: true), 3)
-    XCTAssertEqual(MediaTitleMatching.sourceSeason(title: "99.9：刑事专业律师 第二季", season: nil, isTV: true), 2)
-    XCTAssertEqual(MediaTitleMatching.sourceSeason(title: "胜者即是正义2", season: nil, isTV: true), 2)
-    XCTAssertNil(MediaTitleMatching.sourceSeason(title: "玩具总动员2", season: nil, isTV: false))
-    XCTAssertNil(MediaTitleMatching.sourceSeason(title: "请回答1988", season: nil, isTV: true))
+    XCTAssertEqual(MediaTitleMatching.sourceSeason(title: "任意", season: 3, isTV: true, year: nil), 3)
+    XCTAssertEqual(MediaTitleMatching.sourceSeason(title: "99.9：刑事专业律师 第二季", season: nil, isTV: true, year: nil), 2)
+    XCTAssertEqual(MediaTitleMatching.sourceSeason(title: "胜者即是正义2", season: nil, isTV: true, year: nil), 2)
+    XCTAssertNil(MediaTitleMatching.sourceSeason(title: "玩具总动员2", season: nil, isTV: false, year: nil))
+    XCTAssertNil(MediaTitleMatching.sourceSeason(title: "请回答1988", season: nil, isTV: true, year: nil))
+    // 媒体库标题带年份：给了年份时先去掉再拆季号（识别和首页卡片核对用同一个规则）。
+    XCTAssertEqual(
+      MediaTitleMatching.sourceSeason(title: "某剧 第二季 (2018)", season: nil, isTV: true, year: "2018"), 2)
+    XCTAssertEqual(
+      MediaTitleMatching.sourceSeason(title: "胜者即是正义2 (2013)", season: nil, isTV: true, year: "2013"), 2)
+    XCTAssertEqual(MediaTitleMatching.removingYear("某剧 (2018)", year: "2018"), "某剧")
+    XCTAssertEqual(MediaTitleMatching.removingYear("2012", year: "2012"), "2012", "片名本身就是年份时不动")
   }
 
   func testYearRules() {
@@ -228,6 +267,13 @@ final class NameRecognitionMatchingTests: XCTestCase {
           season_info: misaligned.season_info, rawPayload: ["number_of_seasons": .int(4)])),
       "同号季在、但缺了别的季")
     // 没有季号（媒体库条目、整部）按第 1 季：首播差得很远就是认错。
+    // 来源是特别篇（第 0 季）：年份不算第 0 季，不下结论。
+    let special = try XCTUnwrap(
+      NameRecognitionCheck(
+        origin: doubanOrigin, originYear: "2021", originSeason: 0, tmdbID: 99, tmdbType: "电视剧"))
+    XCTAssertFalse(
+      special.isContradicted(
+        by: try show(tmdbID: 99, year: "2016", seasons: [(0, "2021-12-29"), (1, "2016-04-17"), (2, "2018-01-14")])))
     let library = try XCTUnwrap(
       NameRecognitionCheck(origin: doubanOrigin, originYear: "2020", tmdbID: 99, tmdbType: "电视剧"))
     XCTAssertTrue(library.isContradicted(by: try show(tmdbID: 99, year: "1991", seasons: [(1, "1991-01-07")])))
@@ -242,8 +288,8 @@ final class NameRecognitionMatchingTests: XCTestCase {
     route.nameRecognitionCheck = check
     let viewModel = MediaDetailViewModel(detail: route, routeMedia: route, apiService: service)
 
-    let notified = expectation(forNotification: .nameRecognitionRejected, object: nil) { notification in
-      (notification.object as? NameRecognitionCheck) == check
+    let notified = expectation(forNotification: .nameRecognitionRejected, object: service) { notification in
+      NameRecognitionCheck(rejectionNotification: notification) == check
     }
     viewModel.applyFullDetail(try show(tmdbID: 99, year: "2024", seasons: [(1, "2024-01-10")]))
     await fulfillment(of: [notified], timeout: 2)
@@ -293,6 +339,36 @@ final class NameRecognitionMatchingTests: XCTestCase {
     task.discardRejectedNameRecognition(check)
     XCTAssertNil(task.tmdbTarget)
     XCTAssertNil(task.tmdbId)
+  }
+
+  /// 条目类型认不出时预载只记下了名称识别的编号、没有目标：认错后编号同样作废；条目自己带的编号不动。
+  func testPreloadTaskDropsBareRecognizedTmdbID() throws {
+    let service = makeService()
+    let source = MediaInfo(douban_id: "26838327", title: "99.9：刑事专业律师 第一季", year: "2016")
+    let task = MediaPreloadTask(partialMedia: source, apiService: service)
+    task.tmdbId = 99
+    XCTAssertNil(task.tmdbTarget)
+    let check = try XCTUnwrap(
+      NameRecognitionCheck(origin: doubanOrigin, originYear: "2016", tmdbID: 99, tmdbType: "电视剧"))
+    task.discardRejectedNameRecognition(check)
+    XCTAssertNil(task.tmdbId)
+
+    let tmdbItem = MediaInfo(tmdb_id: 99, source: "themoviedb", media_id: "99", title: "99", year: "2024")
+    let ownTask = MediaPreloadTask(partialMedia: tmdbItem, apiService: service)
+    ownTask.tmdbId = 99
+    let titleOrigin = try XCTUnwrap(MediaRecognitionOrigin(media: tmdbItem))
+    ownTask.discardRejectedNameRecognition(
+      try XCTUnwrap(NameRecognitionCheck(origin: titleOrigin, originYear: "2024", tmdbID: 99, tmdbType: "电视剧")))
+    XCTAssertEqual(ownTask.tmdbId, 99, "条目自己带的编号不是识别来的")
+  }
+
+  /// 标题带年份的分季条目「某剧 第二季 (2018)」：跳转目标的核对信息按第 2 季，和识别时拆出的季号一致。
+  func testRecognizedTargetCheckParsesSeasonBeforeYear() throws {
+    let service = makeService()
+    let source = MediaInfo(douban_id: "30000001", title: "某剧 第二季 (2018)", type: "电视剧", year: "2018")
+    let resolution = try XCTUnwrap(
+      MediaActionHandler.recognizedTMDBTarget(for: source, tmdbId: 31, apiService: service))
+    XCTAssertEqual(resolution.target.nameRecognitionCheck?.originSeason, 2)
   }
 
   /// 名称识别得到的跳转目标带上核对信息，来源年份取自来源条目。
