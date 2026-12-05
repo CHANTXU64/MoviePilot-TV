@@ -3244,6 +3244,31 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertEqual(viewModel.tmdbRouteOrigin?.needsSeasonConfirmation, false)
   }
 
+  /// 后台季确认的任务还没执行就换了服务器：不能拿新会话把旧页面的映射查询发出去。
+  func testRouteSeasonConfirmationDoesNotRequestAfterSessionChange() async throws {
+    setDoubanFeatureToggles(comments: false, recommendations: false)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 654321, source: "themoviedb", title: "测试剧", type: "电视剧")
+    let origin = routeOrigin(
+      mediaID: "770011", sourceType: "tv", tmdbID: 654321, tmdbType: "tv",
+      tmdbSeason: nil, sourceSeason: 2, needsSeasonConfirmation: true)
+    let viewModel = makeViewModel(detail: detail, lookups: lookups, origin: origin)
+
+    viewModel.applyFullDetail(detail)
+    XCTAssertTrue(viewModel.hasRequestedRouteSeasonConfirmationForTesting, "确认任务已排队")
+    service.replaceSessionForTesting(
+      baseURL: "http://douban-resolution.local",
+      token: "another-session-token",
+      currentUser: account
+    )
+    try await Task.sleep(for: .milliseconds(200))
+
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.mappingCallCount, 0)
+    XCTAssertNil(viewModel.tmdbRouteOrigin?.tmdbSeason)
+  }
+
   /// 来源作废后晚到的后台确认结果被丢弃。
   func testCardTMDBIDSeasonConfirmationDroppedAfterInvalidation() async throws {
     setDoubanFeatureToggles(comments: false, recommendations: false)
@@ -4066,6 +4091,7 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
   nonisolated(unsafe) static var recognizeCalls: [RecognizeCall] = []
   nonisolated(unsafe) static var searchCalls: [SearchCall] = []
   nonisolated(unsafe) static var recommendCalls: [RecommendCall] = []
+  nonisolated(unsafe) static var mappingCallCount = 0
   nonisolated(unsafe) static var sourceRecommendCalls: [SourceRecommendCall] = []
 
   /// 当前这请求的延迟回包；`stopLoading()` 撤销它。
@@ -4084,6 +4110,7 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
   static func reset() {
     lock.lock()
     defer { lock.unlock() }
+    mappingCallCount = 0
     recognizeBody = nil
     interestCalls = []
     reviewCalls = []
@@ -4188,6 +4215,7 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
         ]}
         """.utf8)
     } else if path.hasPrefix("/api/v1/media/mapping") {
+      Self.recordMapping()
       payload = Self.mappingBody ?? Data(#"{"success":true,"data":null}"#.utf8)
     } else if path.hasPrefix("/api/v1/media/search") {
       Self.recordSearch(
@@ -4270,6 +4298,12 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
     } else {
       interestCalls.append(call)
     }
+  }
+
+  private static func recordMapping() {
+    lock.lock()
+    defer { lock.unlock() }
+    mappingCallCount += 1
   }
 
   private static func recordRecommend(_ call: RecommendCall) {

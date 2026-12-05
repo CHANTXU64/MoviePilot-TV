@@ -1674,8 +1674,10 @@ class MediaDetailViewModel: ObservableObject {
       defer { self.routeSeasonConfirmationTask = nil }
       let resolution: TMDBTargetResolution?
       do {
+        // 带上发起时的会话：任务排队期间换了服务器时不发请求，旧页面的按需查找不能写进新服务器。
         resolution = try await MediaActionHandler.mappedTMDBTarget(
-          for: confirmationItem, apiService: self.apiService, propagatesFailure: true)
+          for: confirmationItem, apiService: self.apiService, expectedSession: snapshot,
+          propagatesFailure: true)
       } catch is CancellationError {
         self.resetRouteSeasonConfirmationAttempt(origin: origin)
         return
