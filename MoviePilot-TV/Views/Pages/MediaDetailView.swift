@@ -1621,10 +1621,12 @@ struct MediaDetailView: View {
 
           // Detailed metadata line
           // 第二行元数据组装见 `MediaMetadataText.secondaryLine`（同上）。
-          let metadataTexts2: [String] = MediaMetadataText.secondaryLine(for: detail)
+          // 来源排在最前；这一行加载完才显示，默认 TMDB 详情确认目标期间不会先露出来源页的名字。
+          let metadataTexts2: [String] = MediaMetadataText.secondaryLine(
+            for: detail, fallbackSource: viewModel.routeSource)
 
           if isEntryLoading {
-            placeholderLine(width: 280)
+            placeholderLine(width: 420)
               .modifier(PlaceholderShimmer(isActive: !preloadTask.isDetailFailed))
               .transition(.opacity)
           } else if !metadataTexts2.isEmpty {

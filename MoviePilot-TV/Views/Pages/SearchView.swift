@@ -673,7 +673,7 @@ private struct BestResultRow: View {
                 item: media
               )
             case .person(let person):
-              let sourceStr = BestResultCard.sourceTitle(for: person.source)
+              let sourceStr = MediaMetadataText.sourceTitle(for: person.source)
               let jobOrChar =
                 (person.job != nil && !person.job!.isEmpty) ? person.job : person.character
               let subtitleParts = ["人物", jobOrChar, sourceStr].compactMap { $0 }.filter {
