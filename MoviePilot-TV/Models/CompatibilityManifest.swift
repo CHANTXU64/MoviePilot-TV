@@ -204,17 +204,17 @@ struct CompatibilityManifestService {
 
     let result = await fetch()
     guard case .document(let data) = result, let document = CompatibilityManifest.supportedDocument(from: data) else {
-      schedule.record(in: defaults, at: now(), completed: result == .notFound)
+      schedule.record(result == .notFound ? .settled : .retrySoon, in: defaults, at: now())
       return cached?.parsedVersions ?? []
     }
     guard let match = CompatibilityManifest.matchingSegment(in: document, appVersion: version),
       match.isExact || cached?.wasExactMatch != true
     else {
-      schedule.record(in: defaults, at: now(), completed: true)
+      schedule.record(.settled, in: defaults, at: now())
       return cached?.parsedVersions ?? []
     }
     guard let fetched = match.segment.versions else {
-      schedule.record(in: defaults, at: now(), completed: false)
+      schedule.record(.retrySoon, in: defaults, at: now())
       return cached?.parsedVersions ?? []
     }
 
@@ -223,7 +223,7 @@ struct CompatibilityManifestService {
     if let encoded = try? JSONEncoder().encode(store) {
       defaults.set(encoded, forKey: Self.storeKey)
     }
-    schedule.record(in: defaults, at: now(), completed: true)
+    schedule.record(.settled, in: defaults, at: now())
     return fetched
   }
 

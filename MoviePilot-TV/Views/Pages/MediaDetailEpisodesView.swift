@@ -157,6 +157,15 @@ enum EpisodeShelfHeader {
     hasHeaderControls && !showsSeasonControls(seasonNumber: seasonNumber, seasonCount: seasonCount)
   }
 
+  /// 观看进度带来的新停靠提示，只在用户还没碰本行时采用：焦点停在卡片、选季或行头按钮上，
+  /// 或用户已经选过季，横排都不跟着移动。
+  static func adoptsRowHint(
+    _ hint: EpisodeRowHint?, applied: EpisodeRowHint?,
+    focusesCard: Bool, focusesSeason: Bool, focusesHeaderControl: Bool, hasSelectedSeason: Bool
+  ) -> Bool {
+    hint != applied && !focusesCard && !focusesSeason && !focusesHeaderControl && !hasSelectedSeason
+  }
+
   struct RowID: Hashable {
     let groupID: String?
     let firstEpisodeID: MoviePilotEpisode.ID?
@@ -648,7 +657,11 @@ private struct EpisodeBrowser: View {
       if unreachable { pendingPanel = nil }
     }
     .onChange(of: rowHint, initial: true) { _, hint in
-      guard hint != appliedHint, !hasShelfFocus, group.selectedSeason == nil else { return }
+      guard
+        EpisodeShelfHeader.adoptsRowHint(
+          hint, applied: appliedHint, focusesCard: focus != nil, focusesSeason: focusedSeason != nil,
+          focusesHeaderControl: focusedHeaderControl != nil, hasSelectedSeason: group.selectedSeason != nil)
+      else { return }
       appliedHint = hint
     }
     // 起播的那一集：盖播放器前交回焦点，准备期取消时补写回来。

@@ -17,6 +17,7 @@ nonisolated struct AppUpdateRelease: Decodable, Equatable {
 }
 
 nonisolated enum AppUpdateCheckResult: Equatable, Sendable {
+  /// 已经过 `AppUpdatePolicy.releaseVersion` 规范化的版本号。
   case installable(String)
   case noRelease
   case waitingForIPA
@@ -151,20 +152,20 @@ struct AppUpdateService {
 
     let result = await fetch()
     switch result {
-    case .installable(let rawTag):
-      guard let tag = AppUpdatePolicy.releaseVersion(rawTag) else {
-        Self.schedule.record(in: defaults, at: now(), completed: false)
-        return cached
-      }
+    case .installable(let tag):
       defaults.set(tag, forKey: Keys.latestTag)
-      Self.schedule.record(in: defaults, at: now(), completed: true)
+      Self.schedule.record(.settled, in: defaults, at: now())
       return tag
-    case .noRelease, .waitingForIPA:
+    case .noRelease:
       defaults.removeObject(forKey: Keys.latestTag)
-      Self.schedule.record(in: defaults, at: now(), completed: result == .noRelease)
+      Self.schedule.record(.settled, in: defaults, at: now())
+      return nil
+    case .waitingForIPA:
+      defaults.removeObject(forKey: Keys.latestTag)
+      Self.schedule.record(.retrySoon, in: defaults, at: now())
       return nil
     case .failed:
-      Self.schedule.record(in: defaults, at: now(), completed: false)
+      Self.schedule.record(.retrySoon, in: defaults, at: now())
       return cached
     }
   }

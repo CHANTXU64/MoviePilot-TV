@@ -421,8 +421,15 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(source.contains(".focused($focusedAuxiliaryHeader, equals: .library)"))
     XCTAssertEqual(
       source.components(separatedBy: ".disabled(isEntryLoading || locksContentPage)").count - 1, 1)
-    // 加载期只有第二页内容被 disabled：头部按钮必须保持可聚焦（防将来给某个头部按钮加回 disabled）。
-    XCTAssertEqual(source.components(separatedBy: ".disabled(isEntryLoading").count - 1, 1)
+    // 加载期只有第二页内容被 disabled，头部按钮必须保持可聚焦（防将来给某个头部按钮加回 disabled）。
+    // 来源跳转按钮是有意保留的例外：其他头部按钮仍可聚焦，焦点照样能进详情页。
+    let sourceButtonDisabled = try XCTUnwrap(source.range(of: ".disabled(isEntryLoading || !allowsRequests)"))
+    let afterSourceButton = source[sourceButtonDisabled.upperBound...]
+    let nextFocus = try XCTUnwrap(afterSourceButton.range(of: ".focused("))
+    XCTAssertTrue(
+      afterSourceButton[nextFocus.lowerBound...].hasPrefix(".focused($focusedAuxiliaryHeader, equals: .source)"),
+      "加载期唯一允许 disabled 的头部按钮是来源跳转")
+    XCTAssertEqual(source.components(separatedBy: ".disabled(isEntryLoading").count - 1, 2)
     XCTAssertTrue(containerSource.contains("isEntryLoading: !isReady"))
     XCTAssertFalse(containerSource.contains(".allowsHitTesting(!isReady)"))
     XCTAssertFalse(containerSource.contains("isLoadingFocusAnchorFocused"))

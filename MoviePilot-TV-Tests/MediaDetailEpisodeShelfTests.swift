@@ -189,6 +189,27 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
       episodes[0].id)
   }
 
+  /// 观看进度更新时，焦点停在行头按钮上也不能把横排拉走。
+  func testRowHintIsIgnoredWhileUserIsOnTheRow() {
+    let applied = EpisodeRowHint(season: 1, episodeNumber: 3)
+    let next = EpisodeRowHint(season: 1, episodeNumber: 4)
+    func adopts(
+      _ hint: EpisodeRowHint?, card: Bool = false, season: Bool = false, header: Bool = false,
+      selectedSeason: Bool = false
+    ) -> Bool {
+      EpisodeShelfHeader.adoptsRowHint(
+        hint, applied: applied, focusesCard: card, focusesSeason: season, focusesHeaderControl: header,
+        hasSelectedSeason: selectedSeason)
+    }
+
+    XCTAssertTrue(adopts(next), "焦点不在本行时采用新的观看进度")
+    XCTAssertFalse(adopts(applied), "提示没变时不重复采用")
+    XCTAssertFalse(adopts(next, card: true))
+    XCTAssertFalse(adopts(next, season: true))
+    XCTAssertFalse(adopts(next, header: true), "操作行头按钮时横排不跟着观看进度移动")
+    XCTAssertFalse(adopts(next, selectedSeason: true), "用户选过季后不再跟随")
+  }
+
   /// 行头只有文字标题时关闭跳转条的聚焦能力，保留布局占位。
   func testFocusDownRedirectOnlyWhenTheHeaderHasControlsButNoSeasonPicker() {
     XCTAssertTrue(EpisodeShelfHeader.redirectsFocusDown(seasonNumber: 1, seasonCount: 1, hasHeaderControls: true))
