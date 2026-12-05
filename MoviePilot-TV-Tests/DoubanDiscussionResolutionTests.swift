@@ -1161,6 +1161,38 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
       DoubanResolutionStubURLProtocol.interestCalls.count, 1, "沿用上一季内容，没有重发短评请求")
   }
 
+  /// 换季出错时保留上一季内容；重新进入页面要再试一次这一季，不能一直停在上一季。
+  func testReentryRetriesSeasonThatFailedWhileKeepingPreviousContent() async throws {
+    let lookups = FakeDoubanLookups()
+    lookups.imdbResult = .success("26359270")
+    let detail = MediaInfo(
+      tmdb_id: 66732,
+      imdb_id: "tt4574334",
+      source: "themoviedb",
+      title: "怪奇物语",
+      type: "电视剧",
+      year: "2016",
+      season: 1
+    )
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("第 1 季短评") { viewModel.doubanCommentsPaginator.items.count == 1 }
+
+    lookups.recognitionResult = .failure(URLError(.timedOut))
+    viewModel.doubanSeasonDidChange(2)
+    try await waitUntil("第 2 季出错") {
+      lookups.recognitionCalls.count == 1 && !viewModel.isResolvingDoubanSource
+    }
+    XCTAssertEqual(viewModel.doubanCommentsPaginator.items.count, 1, "出错时保留第 1 季内容")
+
+    lookups.recognitionResult = .success("26853828")
+    viewModel.loadDoubanDiscussionIfNeeded()
+    try await waitUntil("重新进入后第 2 季短评") {
+      DoubanResolutionStubURLProtocol.interestCalls.contains { $0.doubanID == "26853828" }
+    }
+  }
+
   /// 豆瓣推荐不随季刷新：切季后保持第一次加载的内容。
   func testSeasonChangeDoesNotRefetchRecommendations() async throws {
     let lookups = FakeDoubanLookups()
@@ -2153,12 +2185,20 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
       DoubanResolutionStubURLProtocol.searchCalls.map(\.title), ["胜者即是正义", "Legal High"])
   }
 
-  /// TMDB 原名真有季号后再跟年份的写法（TMDB 259602「毛骗 第二季 (2011)」），先去年份才去得掉季号。
+  /// TMDB 原名真有季号后再跟年份的写法（TMDB 259602「毛骗 第二季 (2011)」，只有第 2、3 季）：
+  /// 先去年份才去得掉季号；比对候选也用去掉年份的片名，搜到的「毛骗 第二季」要能选中。
   func testSearchDoubanIDDropsSeasonSuffixFollowedByYear() async throws {
-    _ = try await service.recognizeDoubanID(
+    DoubanResolutionStubURLProtocol.searchBody = Data(
+      #"""
+      {"success":true,"data":[{"id":"6082561","douban_id":"6082561","title":"毛骗 第二季","type":"电视剧",
+       "year":"2011","season":2,"media_source":"douban","media_id":"6082561"}]}
+      """#.utf8)
+
+    let doubanID = try await service.recognizeDoubanID(
       title: "毛骗 第二季 (2011)", year: "2011", type: "电视剧", season: 2)
 
     XCTAssertEqual(DoubanResolutionStubURLProtocol.searchCalls.map(\.title), ["毛骗"])
+    XCTAssertEqual(doubanID, "6082561")
   }
 
   /// 同一季的识别回包仍然可用。

@@ -208,7 +208,13 @@ class MediaDetailViewModel: ObservableObject {
   private var seasonOverride: Int?
   private var hasSeasonOverride = false
   /// 最近一次**有结论**的解析季（成功、确认没有、失败）。用来判断是否值得因换季重新解析。
-  private var lastResolutionSeason: Int?
+  /// 每次写入都清掉失败标记：标记只属于写入时的这一季。
+  private var lastResolutionSeason: Int? {
+    didSet { lastResolutionFailed = false }
+  }
+  /// `lastResolutionSeason` 这一季上次解析是出错（不是确认没有）。页面可能还显示着上一季或兜底条目，
+  /// 重新进入页面时据此再试一次。
+  private var lastResolutionFailed = false
   /// 正在解析的季；取消或完成后清空。用来区分「在途」和「已有结论」，取消后同一季仍可重试。
   private var resolvingSeason: Int?
   /// 已经确认「这一季没有豆瓣条目」的季 → 结论时间。来源和识别都给出了结论后，
@@ -700,10 +706,10 @@ class MediaDetailViewModel: ObservableObject {
       // 只发短评会让影评留在 idle，视图一直显示「正在加载影评…」且没有重试入口。
       startDoubanDiscussionIfNeeded(doubanDiscussionKind)
       startDoubanRecommendIfNeeded()
-      // 这一季查空、页面展示的是别处的条目（沿用上一季，或详情给的是不分季兜底条目）：
-      // 有效查空只复查本地映射；已过期或这一季现在有了来源则重新解析。
+      // 这一季查空或出错、页面展示的是别处的条目（沿用上一季，或详情给的是不分季兜底条目）：
+      // 有效查空只复查本地映射；出错、查空已过期或这一季现在有了来源则重新解析。
       // 不按展示条目的季号判断：豆瓣详情页的剧集没有选中季、条目却标着第 1 季，每次重入都会清空评论重拉。
-      if missingDoubanSeasons[currentSeason] != nil {
+      if missingDoubanSeasons[currentSeason] != nil || lastResolutionFailed {
         if hasCurrentDoubanSource(season: currentSeason)
           || !hasConcludedMissingDoubanSource(for: currentSeason)
         {
@@ -1135,7 +1141,8 @@ class MediaDetailViewModel: ObservableObject {
   /// 解析豆瓣条目：详情自带 → IMDb 直查 → 后端名称识别。成功后才拉评论第一页。
   /// 只在详情页进入后执行，预载链路不调用。
   private func startDoubanDiscussionResolution() {
-    guard doubanResolutionTask == nil else { return }
+    // 所有解析都经过这里：版本和开关在这里统一拦，映射复查等路径不用各自再查。
+    guard doubanResolutionTask == nil, canResolveDoubanSources else { return }
     let season = pageSeason()
     // 首次加载、换季、重新激活、重试共用同一份准入判断。
     guard canStartDoubanResolution(season: season) else { return }
@@ -1174,8 +1181,7 @@ class MediaDetailViewModel: ObservableObject {
         self.doubanResolutionFailed = false
         self.handleMissingDoubanResolution()
         // 结论属于「当前选中季」：只有页面上剩下的条目就是这一季自己的条目时才不记。
-        // 详情给的未分季兜底条目、保留的上一季条目都不算这一季的专属条目，仍要记下来；
-        // 读取方用展示条目的季号区分「展示的是不是当前季」。
+        // 详情给的未分季兜底条目、保留的上一季条目都不算这一季的专属条目，仍要记下来。
         let hasOwnSeasonSource = self.doubanSourceBox.value.map { $0.season == season } ?? false
         if !hasOwnSeasonSource {
           self.missingDoubanSeasons[season] = self.now()
@@ -1184,6 +1190,7 @@ class MediaDetailViewModel: ObservableObject {
         // 出错不是「确认没有」：下次进入页面仍可自动重试，不能记成无条目。
         self.missingDoubanSeasons.removeValue(forKey: season)
         self.lastResolutionSeason = season
+        self.lastResolutionFailed = true
         self.doubanResolutionFailed = true
         self.handleMissingDoubanResolution()
       }
@@ -1555,6 +1562,7 @@ class MediaDetailViewModel: ObservableObject {
     hasStartedDoubanResolution = false
     hasDoubanDiscussionSource = false
     doubanResolutionFailed = false
+    lastResolutionFailed = false
     requestedDoubanKinds.removeAll()
     hasUserChosenDoubanKind = false
     doubanDiscussionKind = .comment

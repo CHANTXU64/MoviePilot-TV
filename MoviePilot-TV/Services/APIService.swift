@@ -3778,19 +3778,20 @@ class APIService: ObservableObject {
     type: String?,
     season: Int?
   ) async throws -> String? {
-    let knownTitles = MediaTitleMatching.bases([title] + aliases)
+    // TMDB 原名有「毛骗 第二季 (2011)」这种季号后再跟年份的写法：先去掉和条目年份相同的年份，
+    // 季号才在末尾。搜索词和比对候选用的片名都从这一份来，否则搜到了正确条目也对不上。
+    // 季号夹在片名中间的（「某剧 第二季 English Title」）不处理：去掉中间的字容易误删正常片名。
+    let titles = ([title] + aliases).map { MediaTitleMatching.removingYear($0, year: year) ?? $0 }
+    let knownTitles = MediaTitleMatching.bases(titles)
     guard !knownTitles.isEmpty else { return nil }
     let wantedType = type.map { normalizeMediaType($0) }
 
     var queries: [String] = []
     var seenQueries = Set<String>()
-    for raw in [title] + aliases {
+    for raw in titles {
       // 搜索词去掉写明的季号：后端搜到的电视剧会全部被补上搜索词里的「第N季」并写进 `season`
       // （不管条目实际是哪一季），片名里的季号就不再可信。后端按不带季号的片名匹配，去掉不影响召回。
-      // TMDB 原名有「毛骗 第二季 (2011)」这种季号后再跟年份的写法，先去掉和条目年份相同的年份，季号才在末尾。
-      // 季号夹在片名中间的（「某剧 第二季 English Title」）不处理：去掉中间的字容易误删正常片名。
-      let withoutYear = MediaTitleMatching.removingYear(raw, year: year) ?? raw
-      guard let value = DoubanDiscussionIdentity.normalized(MediaTitleMatching.removingSeasonSuffix(withoutYear))
+      guard let value = DoubanDiscussionIdentity.normalized(MediaTitleMatching.removingSeasonSuffix(raw))
       else { continue }
       guard seenQueries.insert(value.lowercased()).inserted else { continue }
       queries.append(value)
