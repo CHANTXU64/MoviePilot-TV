@@ -2078,6 +2078,31 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertNil(doubanID)
   }
 
+  /// 识别没结果时走搜索兜底：候选标题写第 2 季、`season` 字段却是第 1 季，同样不采信（和识别入口同一个检查）。
+  func testSearchDoubanIDRejectsConflictingSeasonField() async throws {
+    DoubanResolutionStubURLProtocol.searchBody = Data(
+      #"""
+      {"success":true,"data":[{"id":"11111111","douban_id":"11111111","title":"怪奇物语 第2季","type":"电视剧",
+       "year":"2017","season":1,"media_source":"douban","media_id":"11111111"}]}
+      """#.utf8)
+
+    let doubanID = try await service.recognizeDoubanID(
+      title: "怪奇物语", year: "2017", type: "电视剧", season: 2)
+
+    XCTAssertNil(doubanID)
+  }
+
+  /// 搜索词去掉写明的季号：后端会给搜到的电视剧全部补上搜索词里的「第N季」，带季号搜会让片名里的季号失真。
+  /// 别名去掉季号后和片名相同时只搜一次。
+  func testSearchDoubanIDDropsSeasonSuffixFromQueries() async throws {
+    _ = try await service.recognizeDoubanID(
+      title: "胜者即是正义", aliases: ["胜者即是正义 第一季", "Legal High Season 2"], year: "2012",
+      type: "电视剧", season: 1)
+
+    XCTAssertEqual(
+      DoubanResolutionStubURLProtocol.searchCalls.map(\.title), ["胜者即是正义", "Legal High"])
+  }
+
   /// 同一季的识别回包仍然可用。
   func testRecognizeDoubanIDAcceptsMatchingSeasonFromRecognition() async throws {
     DoubanResolutionStubURLProtocol.recognizeBody = RecognizeDoubanStub.body(

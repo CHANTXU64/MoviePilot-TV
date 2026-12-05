@@ -3740,9 +3740,8 @@ class APIService: ObservableObject {
     if let type, normalizeMediaType(type) != normalizeMediaType(recognizedType) {
       return nil
     }
-    // 后端明确给了 `media_info.season` 时也要和请求季一致：共享片名匹配只看标题写明的季，
-    // 识别词或服务端缓存改写查询后可能出现标题写这一季、字段却是另一季的冲突回包。
-    if let season, let recognizedSeason = info.season, recognizedSeason != season {
+    // 后端明确给了 `media_info.season` 时也要和请求季一致（见 `doubanSeasonFieldConflicts`）。
+    if Self.doubanSeasonFieldConflicts(info.season, wanted: season) {
       return nil
     }
     // 片名必须和详情里的片名或别名对上（规则见 `MediaTitleMatching.matchedSeason`），
@@ -3780,7 +3779,10 @@ class APIService: ObservableObject {
     var queries: [String] = []
     var seenQueries = Set<String>()
     for raw in [title] + aliases {
-      guard let value = DoubanDiscussionIdentity.normalized(raw) else { continue }
+      // 搜索词去掉写明的季号：后端搜到的电视剧会全部被补上搜索词里的「第N季」并写进 `season`
+      // （不管条目实际是哪一季），片名里的季号就不再可信。后端按不带季号的片名匹配，去掉不影响召回。
+      guard let value = DoubanDiscussionIdentity.normalized(MediaTitleMatching.removingSeasonSuffix(raw))
+      else { continue }
       guard seenQueries.insert(value.lowercased()).inserted else { continue }
       queries.append(value)
       if queries.count >= 3 { break }
@@ -3811,6 +3813,13 @@ class APIService: ObservableObject {
       allowYearTolerance: true)
   }
 
+  /// 豆瓣候选自带的季号字段和要找的季冲突：识别和搜索两个入口共用。片名比对只看标题写明的季，
+  /// 识别词或服务端缓存改写查询后可能出现标题写这一季、字段却是另一季的回包，两边都给了才比。
+  nonisolated static func doubanSeasonFieldConflicts(_ candidateSeason: Int?, wanted: Int?) -> Bool {
+    guard let candidateSeason, let wanted else { return false }
+    return candidateSeason != wanted
+  }
+
   /// 从候选里挑出可用条目：片名必须与已知片名或别名对上、写明的季号是要找的这一季，类型一致；
   /// 给了年份时先找同年，`allowYearTolerance` 时才接受相差一年，都对不上就不凑数。
   private func pickDoubanCandidate(
@@ -3822,6 +3831,7 @@ class APIService: ObservableObject {
     allowYearTolerance: Bool
   ) -> String? {
     let matched = candidates.filter { result in
+      guard !Self.doubanSeasonFieldConflicts(result.season, wanted: season) else { return false }
       guard let match = MediaTitleMatching.matchedSeason(
         of: result.title, knownBases: knownTitles, allowsNumberedSeason: (season ?? 0) >= 1),
         match.fits(season)
