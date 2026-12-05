@@ -155,10 +155,9 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(source.contains("## 更新内容"))
     XCTAssertTrue(source.contains("### 新增功能"))
     XCTAssertFalse(source.contains("## 主要更新"))
+    XCTAssertTrue(source.contains("### 兼容版本"))
     XCTAssertTrue(
-      source.contains(
-        "兼容摘要按下一节「兼容范围」写。最高版本相对上一发布版没有变化时，省略兼容摘要。"
-      )
+      source.contains("自 v0.100.0 起，摘要（`highlights`）不写兼容 MoviePilot 版本。")
     )
     XCTAssertTrue(source.contains("写成：`兼容 MoviePilot 后端 v最低 至 v最高。`"))
     XCTAssertTrue(
