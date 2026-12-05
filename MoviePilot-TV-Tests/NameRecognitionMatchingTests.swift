@@ -266,7 +266,6 @@ final class NameRecognitionMatchingTests: XCTestCase {
           tmdb_id: 99, source: "themoviedb", media_id: "99", title: "测试剧", type: "电视剧", year: "2015",
           season_info: misaligned.season_info, rawPayload: ["number_of_seasons": .int(4)])),
       "同号季在、但缺了别的季")
-    // 没有季号（媒体库条目、整部）按第 1 季：首播差得很远就是认错。
     // 来源是特别篇（第 0 季）：年份不算第 0 季，不下结论。
     let special = try XCTUnwrap(
       NameRecognitionCheck(
@@ -274,6 +273,7 @@ final class NameRecognitionMatchingTests: XCTestCase {
     XCTAssertFalse(
       special.isContradicted(
         by: try show(tmdbID: 99, year: "2016", seasons: [(0, "2021-12-29"), (1, "2016-04-17"), (2, "2018-01-14")])))
+    // 没有季号（媒体库条目、整部）按第 1 季：首播差得很远就是认错。
     let library = try XCTUnwrap(
       NameRecognitionCheck(origin: doubanOrigin, originYear: "2020", tmdbID: 99, tmdbType: "电视剧"))
     XCTAssertTrue(library.isContradicted(by: try show(tmdbID: 99, year: "1991", seasons: [(1, "1991-01-07")])))
