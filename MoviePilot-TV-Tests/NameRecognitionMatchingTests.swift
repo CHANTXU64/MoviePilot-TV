@@ -296,7 +296,7 @@ final class NameRecognitionMatchingTests: XCTestCase {
     let viewModel = MediaDetailViewModel(detail: route, routeMedia: route, apiService: service)
 
     let notified = expectation(forNotification: .nameRecognitionRejected, object: service) { notification in
-      NameRecognitionCheck(rejectionNotification: notification) == check
+      NameRecognitionCheck(rejectionNotification: notification, from: service) == check
     }
     viewModel.applyFullDetail(try show(tmdbID: 99, year: "2024", seasons: [(1, "2024-01-10")]))
     await fulfillment(of: [notified], timeout: 2)

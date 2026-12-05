@@ -381,8 +381,11 @@ nonisolated struct NameRecognitionCheck: Hashable, Sendable {
   /// `.nameRecognitionRejected` 通知里放核对信息的键；通知的 object 是记下认错的 `APIService`。
   static let notificationUserInfoKey = "nameRecognitionCheck"
 
-  init?(rejectionNotification notification: Notification) {
-    guard let check = notification.userInfo?[Self.notificationUserInfoKey] as? NameRecognitionCheck
+  /// 只认 `service` 发的通知（别的会话记下的认错不归这里管）。监听方订阅时不要用
+  /// `publisher(for:object:)` 过滤：它会强持有 object，服务 → 预载器/首页 → 订阅 → 服务成环，会话结束后释放不掉。
+  init?(rejectionNotification notification: Notification, from service: AnyObject?) {
+    guard let service, notification.object as AnyObject? === service,
+      let check = notification.userInfo?[Self.notificationUserInfoKey] as? NameRecognitionCheck
     else { return nil }
     self = check
   }

@@ -103,11 +103,13 @@ class HomeViewModel: ObservableObject {
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
     // 名称识别跳过去后核对出认错：按片名识别出这个编号的卡片链接作废，下次按下（和补海报）时重新识别。
-    NotificationCenter.default.publisher(for: .nameRecognitionRejected, object: service)
+    NotificationCenter.default.publisher(for: .nameRecognitionRejected)
       .receive(on: DispatchQueue.main)
       .sink { [weak self] notification in
-        guard let check = NameRecognitionCheck(rejectionNotification: notification) else { return }
-        self?.discardRejectedRecognition(check)
+        guard let self,
+          let check = NameRecognitionCheck(rejectionNotification: notification, from: self.apiService)
+        else { return }
+        self.discardRejectedRecognition(check)
       }
       .store(in: &cancellables)
   }
