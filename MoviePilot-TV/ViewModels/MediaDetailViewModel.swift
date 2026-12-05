@@ -716,6 +716,7 @@ class MediaDetailViewModel: ObservableObject {
       // 这一季查空或出错、页面展示的是别处的条目（沿用上一季，或详情给的是不分季兜底条目）：
       // 有效查空只复查本地映射；出错、查空已过期或这一季现在有了来源则重新解析。
       // 不按展示条目的季号判断：豆瓣详情页的剧集没有选中季、条目却标着第 1 季，每次重入都会清空评论重拉。
+      // 重新解析仍经过 `startDoubanDiscussionResolution` 里的 `canStartDoubanResolution`，不会绕过来源内容保护。
       if missingDoubanSeasons[currentSeason] != nil || lastResolutionFailed {
         if hasCurrentDoubanSource(season: currentSeason)
           || !hasConcludedMissingDoubanSource(for: currentSeason)
@@ -752,7 +753,7 @@ class MediaDetailViewModel: ObservableObject {
       let doubanID = DoubanDiscussionAvailability.normalizedDoubanID(detail.douban_id)
     else { return nil }
     return DoubanDiscussionResolution(
-      doubanID: doubanID, mediaType: "电视剧", season: detail.season.flatMap { $0 >= 0 ? $0 : nil },
+      doubanID: doubanID, mediaType: "电视剧", season: MediaIdentifier.validSeason(detail.season),
       origin: .detail)
   }
 
@@ -1369,14 +1370,10 @@ class MediaDetailViewModel: ObservableObject {
       && !hasDisplayedRouteDoubanContent
   }
 
-  /// 来源条目是否真的有短评/影评在显示或正在加载首屏。只看 `hasDoubanComments`
-  /// 会把「来源条目已挂上但短评失败/为空」也当成有内容，过度拦住推荐重试。
+  /// 来源条目的评论区块是否还在屏幕上：加载中、有内容、失败可重试都算。
+  /// 短评和影评都确认为空（区块已隐藏）时才放行推荐重试，不另写一套分页状态判断。
   private var hasDisplayedRouteDoubanContent: Bool {
-    guard isCurrentDoubanFromRoute else { return false }
-    return !doubanCommentsPaginator.items.isEmpty
-      || !doubanReviewsPaginator.items.isEmpty
-      || doubanCommentsPaginator.isFirstLoading
-      || doubanReviewsPaginator.isFirstLoading
+    isCurrentDoubanFromRoute && isDoubanDiscussionSectionVisible
   }
 
   /// 剧集行换季后，按新季解析豆瓣短评和影评。
@@ -1543,7 +1540,7 @@ class MediaDetailViewModel: ObservableObject {
     return DoubanDiscussionResolution(
       doubanID: doubanID, mediaType: mediaType,
       // 负季号是脏数据：胶囊不能渲染成「第-1季」，按无季处理。
-      season: detail.season.flatMap { $0 >= 0 ? $0 : nil }, origin: .detail)
+      season: MediaIdentifier.validSeason(detail.season), origin: .detail)
   }
 
   /// 后端确认过的 TMDB → 豆瓣关系反查。剧集必须有明确的 TMDB 季（整剧关系不进反向索引）；

@@ -2504,7 +2504,38 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertEqual(viewModel.doubanCommentsPaginator.items.count, 1)
   }
 
-  /// 来源短评为空/失败时没有内容可保护：推荐失败后切季应允许详情条目接手并重试推荐。
+  /// 来源短评加载失败、失败卡还在屏幕上：切到详情自带豆瓣条目的季，不能为了推荐重试把可重试的失败卡换掉。
+  func testRouteCommentFailureCardSurvivesSeasonChangeForRecommendRetry() async throws {
+    setDoubanFeatureToggles(comments: false, recommendations: true)
+    DoubanResolutionStubURLProtocol.failRecommend = true
+    DoubanResolutionStubURLProtocol.failInterest = true
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 100, douban_id: "999", source: "themoviedb",
+      title: "测试剧", type: "电视剧", season: 2,
+      rawPayload: ["number_of_seasons": .int(2)])
+    let routeMedia = MediaInfo(
+      tmdb_id: 100, source: "themoviedb", title: "测试剧", type: "电视剧", season: 1)
+    let origin = routeOrigin(
+      mediaID: "1292052", sourceType: "电视剧", tmdbID: 100, tmdbType: "tv", tmdbSeason: 1)
+    let viewModel = makeViewModel(
+      detail: detail, lookups: lookups, origin: origin, routeMedia: routeMedia)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("来源短评失败卡且推荐失败") {
+      viewModel.doubanRowState(for: .comment) == .failed
+        && viewModel.doubanRecommendPaginator.hasError
+    }
+
+    viewModel.doubanSeasonDidChange(2)
+    try await Task.sleep(for: .milliseconds(200))
+
+    XCTAssertEqual(viewModel.doubanRowState(for: .comment), .failed, "失败卡仍在，可以重试")
+    XCTAssertFalse(DoubanResolutionStubURLProtocol.interestCalls.contains { $0.doubanID == "999" })
+    XCTAssertFalse(DoubanResolutionStubURLProtocol.recommendCalls.contains { $0.doubanID == "999" })
+  }
+
+  /// 来源短评和影评都为空时没有内容可保护：推荐失败后切季应允许详情条目接手并重试推荐。
   func testFailedRecommendationCanRetryWhenRouteCommentsAreEmpty() async throws {
     setDoubanFeatureToggles(comments: false, recommendations: true)
     DoubanResolutionStubURLProtocol.failRecommend = true
@@ -2523,9 +2554,10 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
       detail: detail, lookups: lookups, origin: origin, routeMedia: routeMedia)
 
     viewModel.applyFullDetail(detail)
-    try await waitUntil("来源短评为空且推荐失败") {
+    // 短评回空后会自动去拉影评：等两边都结算、区块隐藏后再切季，否则影评加载中会被来源内容保护拦住。
+    try await waitUntil("来源短评影评为空且推荐失败") {
       viewModel.doubanCommentsPaginator.items.isEmpty
-        && !viewModel.doubanCommentsPaginator.isFirstLoading
+        && !viewModel.isDoubanDiscussionSectionVisible
         && viewModel.doubanRecommendPaginator.hasError
         && !viewModel.hasDoubanRecommendations
     }
@@ -2534,6 +2566,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     try await waitUntil("推荐按详情条目重试") {
       DoubanResolutionStubURLProtocol.recommendCalls.count == 2
     }
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.recommendCalls.last?.doubanID, "999")
   }
 
   /// 只开推荐开关：从豆瓣卡片进来切季后仍不反向识别，评论保持来源条目。
@@ -4023,6 +4056,8 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
   nonisolated(unsafe) static var commentIDs: [String] = ["c1"]
   nonisolated(unsafe) static var reviewIDs: [String] = ["r1"]
   nonisolated(unsafe) static var failRecommend = false
+  /// 短评首屏返回 500（失败卡、可重试）。
+  nonisolated(unsafe) static var failInterest = false
   nonisolated(unsafe) static var recommendDelay: Duration?
   nonisolated(unsafe) static var mappingBody: Data?
   nonisolated(unsafe) static var mappingDelay: Duration?
@@ -4061,6 +4096,7 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
     recommendCalls = []
     sourceRecommendCalls = []
     failRecommend = false
+    failInterest = false
     recommendDelay = nil
     mappingBody = nil
     mappingDelay = nil
@@ -4094,7 +4130,12 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
           start: Self.queryValue("start", in: url).flatMap(Int.init)),
         isReview: false
       )
-      payload = Self.commentPage(ids: Self.commentIDs)
+      if Self.failInterest {
+        statusCode = 500
+        payload = Data(#"{"success":false,"message":"interest boom"}"#.utf8)
+      } else {
+        payload = Self.commentPage(ids: Self.commentIDs)
+      }
     } else if path.hasPrefix("/api/v1/douban/reviews/") {
       let components = path.split(separator: "/").map(String.init)
       let doubanID = components.count > 4 ? components[4] : ""

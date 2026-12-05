@@ -387,7 +387,7 @@ class MediaActionHandler: ObservableObject {
     guard SubtitleSearchRequest.supportsSubtitleSearch(item), let identity = item.identity else {
       return nil
     }
-    let season = item.season.flatMap { $0 >= 0 ? $0 : nil }
+    let season = MediaIdentifier.validSeason(item.season)
     return SubtitleSearchRequest(
       kind: .media(
         source: identity.source,
@@ -727,13 +727,12 @@ class MediaActionHandler: ObservableObject {
   static func recognizedTMDBTarget(
     for item: MediaInfo,
     tmdbId: Int,
-    season: Int?? = nil,
-    apiService: APIService? = nil
+    season: Int?? = nil
   ) -> TMDBTargetResolution? {
     guard let request = mappingRequest(for: item) else { return nil }
     let isTV = request.mediaType == "tv"
     let seasonHint =
-      isTV ? (season ?? item.season).flatMap { $0 >= 0 ? $0 : nil } : nil
+      isTV ? MediaIdentifier.validSeason(season ?? item.season) : nil
     var target = tmdbJumpTarget(
       for: item, tmdbId: tmdbId, type: isTV ? "电视剧" : "电影", season: .some(seasonHint))
     target.tmdbSeasonHint = seasonHint
@@ -793,7 +792,7 @@ class MediaActionHandler: ObservableObject {
       return nil
     }
     // 负季号是脏数据，按缺失处理，不拿它去查询或回显。
-    let season = mediaType == "tv" ? item.season.flatMap { $0 >= 0 ? $0 : nil } : nil
+    let season = mediaType == "tv" ? MediaIdentifier.validSeason(item.season) : nil
     return MappingRequest(
       identity: MediaIdentity(source: source, mediaId: mediaId),
       mediaType: mediaType,
@@ -824,7 +823,7 @@ class MediaActionHandler: ObservableObject {
     let confirmsSourceSeason = MediaMapping.confirmsSourceSeason(
       mapping, requestedSeason: request.season)
     let targetSeason = mapping.tmdb_type == "tv" && confirmsSourceSeason
-      ? mapping.tmdb_season.flatMap { $0 >= 0 ? $0 : nil }
+      ? MediaIdentifier.validSeason(mapping.tmdb_season)
       : nil
     var target = tmdbJumpTarget(
       for: item, tmdbId: mapping.tmdb_id, type: targetType, season: .some(targetSeason))
@@ -838,7 +837,7 @@ class MediaActionHandler: ObservableObject {
         tmdbID: mapping.tmdb_id,
         tmdbType: mapping.tmdb_type,
         tmdbSeason: targetSeason,
-        sourceSeason: (request.season ?? mapping.season).flatMap { $0 >= 0 ? $0 : nil }
+        sourceSeason: MediaIdentifier.validSeason(request.season ?? mapping.season)
       )
     }
     return TMDBTargetResolution(origin: request.identity, target: target)
@@ -861,15 +860,15 @@ class MediaActionHandler: ObservableObject {
   /// 完整详情丢了卡片季时，来源信息应使用的季；只用于目标来源，不影响 TMDB 选季。
   nonisolated static func routeSourceSeason(for detail: MediaInfo, card: MediaInfo) -> Int? {
     guard keepsCardSeason(detail: detail, card: card) else { return nil }
-    return card.season.flatMap { $0 >= 0 ? $0 : nil }
+    return MediaIdentifier.validSeason(card.season)
   }
 
   /// 完整详情只描述整剧、卡片带明确季，且两者是同一来源条目、同一类型。
   /// 详情带的负季号是脏数据，按缺失处理，不能因此挡住卡片里的有效季。
   /// 类型先归一：详情回包常用「电视剧」，卡片可能用「tv / 剧集」，不能因此丢掉卡片季。
   private nonisolated static func keepsCardSeason(detail: MediaInfo, card: MediaInfo) -> Bool {
-    let detailSeason = detail.season.flatMap { $0 >= 0 ? $0 : nil }
-    let cardSeason = card.season.flatMap { $0 >= 0 ? $0 : nil }
+    let detailSeason = MediaIdentifier.validSeason(detail.season)
+    let cardSeason = MediaIdentifier.validSeason(card.season)
     guard detailSeason == nil, cardSeason != nil,
       detail.identity == card.identity,
       let detailType = normalizedTMDBType(detail.type),
@@ -893,7 +892,7 @@ class MediaActionHandler: ObservableObject {
     // 负季号是脏数据，按缺失处理；电影没有来源季。
     let resolvedSourceSeason: Int? =
       tmdbType == "tv"
-      ? (sourceSeason ?? item.season).flatMap { $0 >= 0 ? $0 : nil }
+      ? MediaIdentifier.validSeason(sourceSeason ?? item.season)
       : nil
     return TMDBRouteOrigin(
       source: source,

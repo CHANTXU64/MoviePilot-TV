@@ -151,6 +151,11 @@ nonisolated enum MediaIdentifier {
     return String(numeric)
   }
 
+  /// 季号：负数是脏数据，按缺失处理；0 是特别篇，保留。
+  static func validSeason(_ season: Int?) -> Int? {
+    season.flatMap { $0 >= 0 ? $0 : nil }
+  }
+
   /// TMDB 接口/页面使用的 movie / tv；无法识别的类型返回 nil。
   /// 各入口共用这一份归一化，避免「routeOrigin 认 tv、策略层只认电视剧」的分叉。
   static func normalizedTMDBType(_ type: String?) -> String? {

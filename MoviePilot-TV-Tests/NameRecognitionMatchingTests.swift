@@ -331,7 +331,7 @@ final class NameRecognitionMatchingTests: XCTestCase {
     let source = MediaInfo(douban_id: "26838327", title: "99.9：刑事专业律师 第一季", type: "电视剧", year: "2016")
     let task = MediaPreloadTask(partialMedia: source, apiService: service)
     task.setTMDBResolutionForTesting(
-      try XCTUnwrap(MediaActionHandler.recognizedTMDBTarget(for: source, tmdbId: 99, apiService: service)))
+      try XCTUnwrap(MediaActionHandler.recognizedTMDBTarget(for: source, tmdbId: 99)))
     task.tmdbId = 99
     let check = try XCTUnwrap(
       NameRecognitionCheck(origin: doubanOrigin, originYear: "2016", tmdbID: 99, tmdbType: "电视剧"))
@@ -371,19 +371,17 @@ final class NameRecognitionMatchingTests: XCTestCase {
 
   /// 标题带年份的分季条目「某剧 第二季 (2018)」：跳转目标的核对信息按第 2 季，和识别时拆出的季号一致。
   func testRecognizedTargetCheckParsesSeasonBeforeYear() throws {
-    let service = makeService()
     let source = MediaInfo(douban_id: "30000001", title: "某剧 第二季 (2018)", type: "电视剧", year: "2018")
     let resolution = try XCTUnwrap(
-      MediaActionHandler.recognizedTMDBTarget(for: source, tmdbId: 31, apiService: service))
+      MediaActionHandler.recognizedTMDBTarget(for: source, tmdbId: 31))
     XCTAssertEqual(resolution.target.nameRecognitionCheck?.originSeason, 2)
   }
 
   /// 名称识别得到的跳转目标带上核对信息，来源年份取自来源条目。
   func testRecognizedTargetCarriesCheck() throws {
-    let service = makeService()
     let source = MediaInfo(douban_id: "26838327", title: "99.9：刑事专业律师 第一季", type: "电视剧", year: "2016")
     let target = try XCTUnwrap(
-      MediaActionHandler.recognizedTMDBTarget(for: source, tmdbId: 99, apiService: service)
+      MediaActionHandler.recognizedTMDBTarget(for: source, tmdbId: 99)
     ).target
     XCTAssertEqual(target.nameRecognitionCheck?.origin, doubanOrigin)
     XCTAssertEqual(target.nameRecognitionCheck?.originYear, 2016)
