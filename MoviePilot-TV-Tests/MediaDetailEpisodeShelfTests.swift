@@ -163,30 +163,69 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
       (1...60).map { TmdbEpisode(id: 500 + $0, episodeNumber: $0) }, season: 1)
     let page = episodes[50..<60]
 
-    XCTAssertEqual(EpisodeShelfHeader.entryTarget(preferredID: nil, page: page), episodes[50].id)
-    XCTAssertEqual(EpisodeShelfHeader.entryTarget(preferredID: episodes[55].id, page: page), episodes[55].id)
+    let rowID = EpisodeShelfHeader.RowID(groupID: nil, firstEpisodeID: page.first?.id)
+    let anchor = EpisodeShelfHeader.Anchor(rowID: rowID, episodeID: episodes[55].id)
     XCTAssertEqual(
-      EpisodeShelfHeader.entryTarget(preferredID: episodes[3].id, page: page), episodes[50].id,
-      "刚才聚焦的那一集不在当前页时停当前页第一集")
-    XCTAssertNil(EpisodeShelfHeader.entryTarget(preferredID: episodes[3].id, page: episodes[0..<0]))
+      EpisodeShelfHeader.entryTarget(rowID: rowID, anchor: nil, hintedID: nil, page: page), episodes[50].id)
+    XCTAssertEqual(
+      EpisodeShelfHeader.entryTarget(rowID: rowID, anchor: anchor, hintedID: nil, page: page), episodes[55].id)
+    XCTAssertEqual(
+      EpisodeShelfHeader.entryTarget(rowID: rowID, anchor: nil, hintedID: episodes[3].id, page: page),
+      episodes[50].id, "目标不在当前页时停当前页第一集")
+    XCTAssertNil(
+      EpisodeShelfHeader.entryTarget(rowID: rowID, anchor: anchor, hintedID: nil, page: episodes[0..<0]))
   }
 
-  /// 行头左边只有文字标题、右边也没有按钮时不插重定向条：这种行本来下移就直接进卡片。
+  func testHeaderFocusRejectsAnOldGroupAnchorEvenWhenEpisodeIDsStillMatch() {
+    let episodes = MoviePilotEpisode.list(
+      (1...10).map { TmdbEpisode(id: 500 + $0, episodeNumber: $0) }, season: 1)
+    let page = episodes[...]
+    let oldGroup = EpisodeShelfHeader.RowID(groupID: "previous", firstEpisodeID: page.first?.id)
+    let newGroup = EpisodeShelfHeader.RowID(groupID: "current", firstEpisodeID: page.first?.id)
+    let oldAnchor = EpisodeShelfHeader.Anchor(rowID: oldGroup, episodeID: episodes[8].id)
+
+    XCTAssertEqual(
+      EpisodeShelfHeader.entryTarget(rowID: newGroup, anchor: oldAnchor, hintedID: nil, page: page),
+      episodes[0].id)
+  }
+
+  /// 观看进度更新时，焦点停在行头按钮上也不能把横排拉走。
+  func testRowHintIsIgnoredWhileUserIsOnTheRow() {
+    let applied = EpisodeRowHint(season: 1, episodeNumber: 3)
+    let next = EpisodeRowHint(season: 1, episodeNumber: 4)
+    func adopts(
+      _ hint: EpisodeRowHint?, card: Bool = false, season: Bool = false, header: Bool = false,
+      selectedSeason: Bool = false
+    ) -> Bool {
+      EpisodeShelfHeader.adoptsRowHint(
+        hint, applied: applied, focusesCard: card, focusesSeason: season, focusesHeaderControl: header,
+        hasSelectedSeason: selectedSeason)
+    }
+
+    XCTAssertTrue(adopts(next), "焦点不在本行时采用新的观看进度")
+    XCTAssertFalse(adopts(applied), "提示没变时不重复采用")
+    XCTAssertFalse(adopts(next, card: true))
+    XCTAssertFalse(adopts(next, season: true))
+    XCTAssertFalse(adopts(next, header: true), "操作行头按钮时横排不跟着观看进度移动")
+    XCTAssertFalse(adopts(next, selectedSeason: true), "用户选过季后不再跟随")
+  }
+
+  /// 只有行头右边有按钮、左边没有选季控件时，移进这一行才跳过行头。
   func testFocusDownRedirectOnlyWhenTheHeaderHasControlsButNoSeasonPicker() {
     XCTAssertTrue(EpisodeShelfHeader.redirectsFocusDown(seasonNumber: 1, seasonCount: 1, hasHeaderControls: true))
     XCTAssertTrue(EpisodeShelfHeader.redirectsFocusDown(seasonNumber: nil, seasonCount: 3, hasHeaderControls: true))
     XCTAssertFalse(
       EpisodeShelfHeader.redirectsFocusDown(seasonNumber: 1, seasonCount: 1, hasHeaderControls: false),
-      "行头只有文字标题时不插透明焦点节点")
+      "行头只有文字标题时本来就直接进卡片")
     XCTAssertFalse(
       EpisodeShelfHeader.redirectsFocusDown(seasonNumber: 1, seasonCount: 2, hasHeaderControls: true),
       "有选季控件时照常进入行头")
   }
 
-  /// 入口重定向条必须在行头之上（比右侧按钮更近才抢得到下移），一直占位、只切换能否聚焦，
-  /// 且焦点在卡片或行头按钮上时让路。锚点由横排自己持有，随 `.id` 重建清空后再报给行容器。
+  /// 移进这一行时由系统默认焦点直接落到入口那一集，不在落地后用代码转交（转交会让系统补滚一次，
+  /// 盖掉详情页的按行滚动）。锚点由横排自己持有，随 `.id` 重建清空后再报给行容器。
   /// 只钉住接线，Focus Engine 的实际落点和重建时序仍需模拟器/真机验收。
-  func testEpisodeHeaderFocusEntryRedirectorSitsAboveHeaderInSource() throws {
+  func testEpisodeShelfEntersThroughDefaultFocusInSource() throws {
     let repositoryRoot = URL(fileURLWithPath: #filePath)
       .deletingLastPathComponent()
       .deletingLastPathComponent()
@@ -198,16 +237,24 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
       source.range(of: ".focusLiftRow(cardImageSize: EpisodeCardLayout.stillSize)", range: start.upperBound..<source.endIndex))
     let shelf = String(source[start.lowerBound..<end.lowerBound])
 
-    let redirector = try XCTUnwrap(shelf.range(of: "FocusRedirector("))
-    let header = try XCTUnwrap(shelf.range(of: "shelfHeader"))
-    XCTAssertLessThan(redirector.lowerBound, header.lowerBound, "重定向条在行头之上")
-    XCTAssertFalse(
-      shelf[..<redirector.lowerBound].contains("if skipsHeaderOnFocusDown"),
-      "重定向条不按条件插入，行不会跟着上下动 1pt")
+    XCTAssertFalse(shelf.contains("FocusRedirector("), "不再落地后用代码转交焦点")
+    let modifiers = source[end.upperBound...].prefix(600)
     XCTAssertTrue(
-      shelf.contains("isEnabled: skipsHeaderOnFocusDown && focus == nil && focusedHeaderControl == nil")
-        && shelf.contains("&& headerEntryEpisodeID != nil"),
-      "焦点在卡片或行头按钮上时重定向条禁用，往上移动才回得到上一行")
+      modifiers.contains(".defaultFocus(")
+        && modifiers.contains("showsHeader && skipsHeaderOnFocusDown ? headerEntryEpisodeID.map { .episode($0) } : nil")
+        && modifiers.contains("priority: .userInitiated"),
+      "行头显示时，用户移进这一行由系统默认焦点落到入口那一集")
+
+    let contentStart = try XCTUnwrap(source.range(of: "private var shelfContent: some View {"))
+    let statusStart = try XCTUnwrap(
+      source.range(of: "case .status", range: contentStart.upperBound..<source.endIndex))
+    let episodeRow = source[contentStart.upperBound..<statusStart.lowerBound]
+    XCTAssertTrue(
+      episodeRow.contains("let rowID = shelfRowID(for: page)") && episodeRow.contains(".id(rowID)"),
+      "横排以当前剧集组和页首集为身份，组或页改变时重建")
+    XCTAssertTrue(
+      episodeRow.contains("else if rowAnchor?.rowID == rowID") && episodeRow.contains("rowAnchor = nil"),
+      "横排上报空锚点时只清除同一横排的副本")
 
     let rowStart = try XCTUnwrap(source.range(of: "private struct EpisodeShelfRow<Card: View>: View {"))
     let rowEnd = try XCTUnwrap(source.range(of: "var body: some View {", range: rowStart.upperBound..<source.endIndex))
@@ -215,7 +262,7 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
       source[rowStart.upperBound..<rowEnd.lowerBound].contains("@State private var imageAnchorID"),
       "锚点跟着横排的身份走，换页、换剧集组重建时清空")
     XCTAssertTrue(source.contains(".onChange(of: imageAnchorID, initial: true) { _, id in onAnchorChange?(id) }"))
-    XCTAssertFalse(source.contains("$rowAnchorID"), "行容器只读副本，不把锚点写回横排")
+    XCTAssertFalse(source.contains("$rowAnchor"), "行容器只读副本，不把锚点写回横排")
   }
 
   func testMoreThanFourSeasonsOrLongGroupSeasonNamesUseMenuInsteadOfChips() {

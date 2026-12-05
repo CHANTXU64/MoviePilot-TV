@@ -70,7 +70,7 @@ struct ContentView: View {
     }
     .background(PresentationReadyAction(
       isEnabled: scenePhase == .active && (
-        viewModel.needsTopShelfResume || viewModel.pendingBackendVersionWarning != nil
+        viewModel.needsTopShelfResumePolling || viewModel.pendingBackendVersionWarning != nil
       ),
       cancelsEditing: true,
       // 轮询可能早于 SwiftUI 重算 `isEnabled`，所以取消编辑也要看当前登记：

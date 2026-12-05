@@ -1111,6 +1111,13 @@ final class ImageNavigationCoordinator: ObservableObject {
     detailStates[entryID]?.isHandingOff == true
   }
 
+  /// 来源页刚被目标页替换、目标页还没写回首焦点时，返回被替换的来源条目（确认期间来源页显示的就是它）。
+  /// 目标页据此在首帧照来源页摆跳转按钮，再动画换成自己的。
+  func replacedDetailSource(entryID: UUID) -> MediaInfo? {
+    guard let state = detailStates[entryID], state.handoffPhase == .waitingForTarget else { return nil }
+    return state.source
+  }
+
   /// 该条目已经从来源切换到确认过的目标。旧页面在目标交接后不会走 Pop，需要据此主动清理。
   func hasReplacedDetailTarget(entryID: UUID) -> Bool {
     guard let state = detailStates[entryID] else { return false }

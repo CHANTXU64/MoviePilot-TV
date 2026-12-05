@@ -136,10 +136,10 @@ python3 scripts/test-tvos.py --runtime 27.2 \
 发布专属的版本信息改动不要再跑三版本全套。先看业务提交的记录和对应 PR 的 CI。那些提交已经通过 CI，或本机已经对它们跑过三版本全套，就只在最新一个 tvOS 上兜底：
 
 ```bash
-python3 scripts/test-tvos.py --only-testing MoviePilot-TV-Tests/AppChangelogTests
+TEST_RUNNER_MOVIEPILOT_VALIDATE_RELEASE_MANIFEST=1 python3 scripts/test-tvos.py --only-testing MoviePilot-TV-Tests/AppChangelogTests
 ```
 
-这次只覆盖更新说明和对应断言。汇报时写明看过的提交、CI 结果，以及这次只跑了这个测试，不能写成三版本全套刚刚又通过。对不上已通过的提交、CI 未通过，或改动里还有版本信息以外的代码时，改为上面的 `--full`。
+这次只覆盖更新说明、仓库根目录的兼容清单和对应断言。汇报时写明看过的提交、CI 结果，以及这次只跑了这个测试，不能写成三版本全套刚刚又通过。对不上已通过的提交、CI 未通过，或改动里还有版本信息以外的代码时，保留发布校验环境变量，改用 `--full`。
 
 Xcode 的 Test action 使用独立 `Testing` 配置，安装 `org.chantxu.MoviePilot-TV.Testing` 和对应的 Top Shelf 扩展，使用独立 App Group、钥匙串访问组与偏好/缓存容器。Run action 继续使用正常 Debug App。共享版本和默认身份由 `Configuration/Base.xcconfig` 定义，Testing 继承 Debug 并覆盖独立身份；深链 scheme 由主 App 与扩展 Info.plist 的 `TopShelfURLScheme` 读取，不在代码中写死。测试目标拒绝在普通 Debug/Release 配置编译，以免误用 `xcodebuild test -configuration Debug` 覆盖日常 App。命令行测试统一使用上面的入口；需要手动诊断时，必须使用自己新建的测试设备、`-configuration Testing` 和串行参数。
 

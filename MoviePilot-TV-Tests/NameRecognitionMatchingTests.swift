@@ -295,7 +295,10 @@ final class NameRecognitionMatchingTests: XCTestCase {
     route.nameRecognitionCheck = check
     let viewModel = MediaDetailViewModel(detail: route, routeMedia: route, apiService: service)
 
-    let notified = expectation(forNotification: .nameRecognitionRejected, object: service) { notification in
+    // 等待对象不持有服务：XCTest 会在后台线程释放它，持有的话服务会跟着在后台析构，触发析构里的主线程断言。
+    // object 传 nil（传了也会被强持有），发送者由回调核对。
+    let notified = expectation(forNotification: .nameRecognitionRejected, object: nil) {
+      [weak service] notification in
       NameRecognitionCheck(rejectionNotification: notification, from: service) == check
     }
     viewModel.applyFullDetail(try show(tmdbID: 99, year: "2024", seasons: [(1, "2024-01-10")]))

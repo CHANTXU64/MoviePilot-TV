@@ -208,6 +208,29 @@ final class MediaMappingStoreTests: XCTestCase {
     XCTAssertEqual(reverse?.mediaID, "123")
   }
 
+  /// 负值 `tmdb_season` 不是分季证据：对同一查询键要按整剧回退短存，
+  /// 既不能登记成 30 天的分季确认，也不能被反查选中某一季。
+  func testNegativeTmdbSeasonIsNotSeasonEvidence() async {
+    let store = makeStore()
+    let negative = mapping(season: 2, tmdbSeason: -1)
+    await record(store, negative, season: 2)
+
+    let reverse = await store.confirmedSource(
+      source: "douban", tmdbType: "tv", tmdbID: 456, tmdbSeason: -1,
+      serverKey: mappingServerA)
+    XCTAssertNil(reverse, "负值季号不能当成分季证据反查来源条目")
+
+    // 正向仍能读到这条关系（它确实是后端给的那条），但按回退短存。
+    let forward = await store.confirmedMapping(
+      forwardKey: forwardKey(), serverKey: mappingServerA)
+    XCTAssertEqual(forward, negative)
+
+    clock.now = clock.now.addingTimeInterval(3601)
+    let expired = await store.confirmedMapping(
+      forwardKey: forwardKey(), serverKey: mappingServerA)
+    XCTAssertNil(expired, "负值季号按整剧回退短存 1 小时，过期后重新查找")
+  }
+
   /// 明确确认的第 0 季仍进反向索引。
   func testConfirmedSpecialSeasonIsIndexed() async {
     let store = makeStore()

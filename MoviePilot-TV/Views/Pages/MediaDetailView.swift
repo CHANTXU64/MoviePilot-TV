@@ -407,6 +407,13 @@ struct MediaDetailView: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.openURL) private var openURL
   @State private var showContentPage = false
+  /// 这一页替换了刚确认完目标的来源页：首帧照来源页摆跳转按钮（来源页有 TMDB 就摆，豆瓣和来源不摆），
+  /// 出现后在一次动画里换成本页的，看起来是 TMDB 按钮原位换成豆瓣或来源、或者淡出。
+  @State private var showsReplacedSourceButtons: Bool
+  /// 被替换的来源页有没有 TMDB 按钮（和来源页的显示条件一致）。
+  @State private var replacedSourceShowsTMDB: Bool
+  /// 减弱动态效果时不画过渡这一帧，直接显示本页的按钮。
+  private var keepsReplacedSourceButtons: Bool { showsReplacedSourceButtons && !reduceMotion }
   // 跟随当前导航条目的身份。返回同一条目时保留当前翻页行为。
   @State private var didReceiveInitialFocus = false
   /// 第二页开着内存优化：淡掉背景并释放大图。
@@ -530,7 +537,10 @@ struct MediaDetailView: View {
     return nil
   }
 
-  private static let pageTransitionAnimation = Animation.easeInOut(duration: 0.6)
+  /// 第一页 ⇄ 第二页的翻页动画。
+  private static let pageTransitionAnimation = Animation.easeInOut(duration: 0.5)
+  /// 第二页内换行的滚动：比翻页短，连续换行时跟得上遥控器。
+  private static let contentRowScrollAnimation = Animation.easeInOut(duration: 0.45)
 
   /// 第一页显示、焦点又不在头部按钮上（例如停在顶部 Tab 栏）时，第二页的行要退出焦点树。
   ///
@@ -558,6 +568,40 @@ struct MediaDetailView: View {
       guard showContentPage == expectedContentPage else { return }
       withAnimation(Self.pageTransitionAnimation) {
         proxy.scrollTo(id, anchor: .top)
+      }
+    }
+  }
+
+  /// 第二页的一行：登记焦点所属的行，并放一个和行等大的滚动定位点。
+  /// 定位点放在背景里，不占用行自身的 `id`（剧集行用 `id` 在换剧时重建）。
+  private func contentRow<Row: View>(
+    _ name: String, @ViewBuilder _ row: () -> Row
+  ) -> some View {
+    row()
+      .focused($focusedContentRow, equals: name)
+      .background {
+        Color.clear.id(Self.contentRowAnchorID(name))
+      }
+  }
+
+  private static func contentRowAnchorID(_ name: String) -> String {
+    "contentRow.\(name)"
+  }
+
+  /// 焦点换到第二页某一行时，把整行滚到屏幕正中。
+  ///
+  /// 系统只滚到刚好露出焦点：下一行的标题按钮（例如剧集行的切换季）一露头焦点就能落上去，
+  /// 下面的卡片还在屏幕外。这里按行居中，每次换行整行都完整显示。
+  /// 首行回到第二页顶部，把大标题一起带回来，和从 Hero 进来时位置一致。
+  /// 第二页内容末尾就是滚动区末尾，靠后的行居中时由滚动区自己停在末尾：到底以后再换行页面不动；
+  /// 内容不满一屏时，滚动区最远只到第二页顶部，也不会露出 Hero。
+  /// 减弱动态效果时照样定位，只是不带动画。
+  private func scrollToFocusedContentRow(_ row: String, proxy: ScrollViewProxy) {
+    withAnimation(reduceMotion ? nil : Self.contentRowScrollAnimation) {
+      if row == firstVisibleRow {
+        proxy.scrollTo("contentTop", anchor: .top)
+      } else {
+        proxy.scrollTo(Self.contentRowAnchorID(row), anchor: .center)
       }
     }
   }
@@ -665,7 +709,8 @@ struct MediaDetailView: View {
     return actors + "#" + staff
   }
 
-  /// 按钮行里会在加载后改变的内容：播放、跳转媒体库按钮出现，播放写上文字，订阅状态变化。变化时其余按钮平滑让位。
+  /// 按钮行里会在加载后改变的内容：播放、跳转媒体库按钮出现，播放写上文字，订阅状态变化，
+  /// 以及替换来源页后跳转按钮换成本页的。变化时其余按钮平滑让位。
   private var heroButtonsAnimationKey: HeroButtonsAnimationKey {
     HeroButtonsAnimationKey(
       showsPlay: viewModel.inAppPlaybackTarget != nil || viewModel.showsPlayButtonPlaceholder,
@@ -673,7 +718,8 @@ struct MediaDetailView: View {
       showsLibraryApp: viewModel.libraryJumpState != .hidden,
       showsDouban: viewModel.doubanJumpButtonState != .hidden,
       showsSource: viewModel.sourceJumpTarget != nil,
-      isSubscribed: isSubscribed
+      isSubscribed: isSubscribed,
+      showsReplacedSourceButtons: keepsReplacedSourceButtons
     )
   }
 
@@ -692,6 +738,7 @@ struct MediaDetailView: View {
     allowsRequests: Bool = true,
     allowsPageRequests: Bool = true,
     isAwaitingDetailTarget: Bool = false,
+    replacedSource: MediaInfo? = nil,
     isEntryLoading: Bool = false,
     entryStatusMessage: String? = nil,
     onEntryFocusReady: @escaping () -> Void = {}
@@ -721,6 +768,8 @@ struct MediaDetailView: View {
     self.allowsRequests = allowsRequests
     self.allowsPageRequests = allowsPageRequests
     self.isAwaitingDetailTarget = isAwaitingDetailTarget
+    _showsReplacedSourceButtons = State(initialValue: replacedSource != nil)
+    _replacedSourceShowsTMDB = State(initialValue: replacedSource?.canJumpToTMDB == true)
   }
 
   nonisolated static let contentPageBackgroundFadeDuration: TimeInterval = 0.4
@@ -851,51 +900,44 @@ struct MediaDetailView: View {
               // 同时仍早于入口就绪，保留与首行准备并行的窗口。
               if viewModel.hasAppliedFullDetail {
                 Group {
-                  seasonSubscriptionSection
-                    .focused($focusedContentRow, equals: "season")
+                  contentRow("season") { seasonSubscriptionSection }
                   if let episodeTMDBID {
-                    MediaDetailEpisodesView(
-                      media: viewModel.detail,
-                      tmdbID: episodeTMDBID,
-                      subscriptionSeasons: shouldShowSeasonSubscriptionSection
-                        ? preloadTask.seasonViewModel : nil,
-                      playback: viewModel.episodePlayback,
-                      initialSeason: initialEpisodeSeason,
-                      rowHint: viewModel.episodeRowHint,
-                      panelRequest: viewModel.episodePanelRequest,
-                      defaultSeasons: viewModel.episodeSeasons,
-                      allowsRequests: allowsRequests,
-                      isContentVisible: showContentPage,
-                      showsHeader: showContentPage || firstVisibleRow != "episodes",
-                      onExpand: { navigationCoordinator.push($0) },
-                      onSeasonChange: {
-                        viewModel.doubanSeasonDidChange($0, allowsRequests: allowsRequests)
-                      },
-                      onCannotReportSeasonChange: {
-                        viewModel.episodeRowCannotReportSeasonDidChange($0, tmdbID: episodeTMDBID)
-                      }
-                    )
-                    .id(episodeTMDBID)
-                    .focused($focusedContentRow, equals: "episodes")
+                    contentRow("episodes") {
+                      MediaDetailEpisodesView(
+                        media: viewModel.detail,
+                        tmdbID: episodeTMDBID,
+                        subscriptionSeasons: shouldShowSeasonSubscriptionSection
+                          ? preloadTask.seasonViewModel : nil,
+                        playback: viewModel.episodePlayback,
+                        initialSeason: initialEpisodeSeason,
+                        rowHint: viewModel.episodeRowHint,
+                        panelRequest: viewModel.episodePanelRequest,
+                        defaultSeasons: viewModel.episodeSeasons,
+                        allowsRequests: allowsRequests,
+                        isContentVisible: showContentPage,
+                        showsHeader: showContentPage || firstVisibleRow != "episodes",
+                        onExpand: { navigationCoordinator.push($0) },
+                        onSeasonChange: {
+                          viewModel.doubanSeasonDidChange($0, allowsRequests: allowsRequests)
+                        },
+                        onCannotReportSeasonChange: {
+                          viewModel.episodeRowCannotReportSeasonDidChange($0, tmdbID: episodeTMDBID)
+                        }
+                      )
+                      .id(episodeTMDBID)
+                    }
                   }
                   if placesDoubanDiscussionBeforeCredits {
-                    doubanDiscussionSection
-                      .focused($focusedContentRow, equals: "doubanDiscussion")
+                    contentRow("doubanDiscussion") { doubanDiscussionSection }
                   }
-                  creditsSection
-                    .focused($focusedContentRow, equals: "credits")
+                  contentRow("credits") { creditsSection }
                   if !placesDoubanDiscussionBeforeCredits {
-                    doubanDiscussionSection
-                      .focused($focusedContentRow, equals: "doubanDiscussion")
+                    contentRow("doubanDiscussion") { doubanDiscussionSection }
                   }
-                  doubanRecommendationsSection
-                    .focused($focusedContentRow, equals: "doubanRecommendations")
-                  sourceRecommendationsSection
-                    .focused($focusedContentRow, equals: "sourceRecommendations")
-                  recommendationsSection
-                    .focused($focusedContentRow, equals: "recommendations")
-                  similarSection
-                    .focused($focusedContentRow, equals: "similar")
+                  contentRow("doubanRecommendations") { doubanRecommendationsSection }
+                  contentRow("sourceRecommendations") { sourceRecommendationsSection }
+                  contentRow("recommendations") { recommendationsSection }
+                  contentRow("similar") { similarSection }
                 }
                 .disabled(isEntryLoading || locksContentPage)
                 .accessibilityHidden(isEntryLoading || locksContentPage)
@@ -906,6 +948,8 @@ struct MediaDetailView: View {
             // 分季的剧集组按钮）离顶部不到 180pt，焦点从卡片移上去会再滚几 pt；实测 72pt 起不再滚。
             .padding(.top, showContentPage ? 72 : 0)
             .padding(.bottom, 80)
+            // 第二页至少一屏高，保证能滚到第二页顶部；内容更长时末尾就是滚动区末尾，不再多留空白。
+            .frame(minHeight: UIScreen.main.bounds.height, alignment: .top)
             .focused($isContentFocused)
             .animation(Self.pageTransitionAnimation, value: showContentPage)
             .onChange(of: isHeroFocused) { _, focused in
@@ -925,17 +969,12 @@ struct MediaDetailView: View {
               }
               scrollAfterPageLayout(proxy, to: "contentTop", whenContentPage: true)
             }
-            // 第二页从下面的行回到首行时，系统只把聚焦的卡片滚进可视区，首行上方的胶囊标题
-            // 和页面大标题会被截掉。焦点一进首行就回到第二页顶部，与从 Hero 进来时位置一致。
-            .onChange(of: focusedContentRow) { _, row in
-              guard showContentPage, let row, row == firstVisibleRow else { return }
-              withAnimation(Self.pageTransitionAnimation) {
-                proxy.scrollTo("contentTop", anchor: .top)
-              }
+            // 只处理焦点在第二页内换行。焦点从页外进来（Hero 下移、返回、关掉弹窗、回到 App）时不滚：
+            // 翻页有自己的滚动；其余几种焦点回到原来的位置，页面也该留在原处，不在转场中途另起滚动。
+            .onChange(of: focusedContentRow) { oldRow, row in
+              guard showContentPage, oldRow != nil, let row else { return }
+              scrollToFocusedContentRow(row, proxy: proxy)
             }
-
-            Color.clear
-              .frame(height: UIScreen.main.bounds.height)
           }
         }
         // 首次获焦前，系统可能提出离开 Hero 顶部的滚动目标，预载命中时也一样。
@@ -1471,6 +1510,7 @@ struct MediaDetailView: View {
     let showsDouban: Bool
     let showsSource: Bool
     let isSubscribed: Bool
+    let showsReplacedSourceButtons: Bool
   }
 
   /// 头部「播放」按钮的文字和进度条；进度第一次读完前为 nil，按钮只有播放图标。
@@ -1608,10 +1648,12 @@ struct MediaDetailView: View {
 
           // Detailed metadata line
           // 第二行元数据组装见 `MediaMetadataText.secondaryLine`（同上）。
-          let metadataTexts2: [String] = MediaMetadataText.secondaryLine(for: detail)
+          // 来源排在最前；这一行加载完才显示，默认 TMDB 详情确认目标期间不会先露出来源页的名字。
+          let metadataTexts2: [String] = MediaMetadataText.secondaryLine(
+            for: detail, fallbackSource: viewModel.routeSource)
 
           if isEntryLoading {
-            placeholderLine(width: 280)
+            placeholderLine(width: 420)
               .modifier(PlaceholderShimmer(isActive: !preloadTask.isDetailFailed))
               .transition(.opacity)
           } else if !metadataTexts2.isEmpty {
@@ -1829,12 +1871,22 @@ struct MediaDetailView: View {
               .transition(.opacity)
               .accessibilityValue(isEntryStillLoading || isButtonLoading ? "加载中" : "")
               .focused($focusedAuxiliaryHeader, equals: .tmdb)
+            } else if keepsReplacedSourceButtons, replacedSourceShowsTMDB {
+              // 来源页的 TMDB 按钮：只在替换后的首帧摆着，随即淡出，豆瓣或来源按钮在原位淡入。
+              Button(action: {}) {
+                Label(title: { Text("TMDB") }, icon: { Image(systemName: AppSymbol.link) })
+                  .foregroundColor(.primary)
+                  .opacity(isEntryLoading ? 0.35 : 1)
+              }
+              .disabled(true)
+              .accessibilityHidden(true)
+              .transition(.opacity)
             }
 
             // 豆瓣跳转按钮：固定占位，解析中就灰着转圈，解析好才可点。
             // 用 tvOS 原生的 `.disabled` 变灰并跳过焦点，不学 TMDB 按钮那种「仍可聚焦 + 点击拦截」。
             let doubanButtonState = viewModel.doubanJumpButtonState
-            if doubanButtonState != .hidden {
+            if doubanButtonState != .hidden, !keepsReplacedSourceButtons {
               let isDoubanButtonReady = doubanButtonState == .ready
               Button {
                 guard allowsRequests, isDoubanButtonReady,
@@ -1869,7 +1921,8 @@ struct MediaDetailView: View {
             }
 
             // 来源条目按钮：从 Bangumi / AniList 卡片进来时直接打开来源详情页，不随季切换。
-            if let sourceJumpTarget = viewModel.sourceJumpTarget,
+            if !keepsReplacedSourceButtons,
+              let sourceJumpTarget = viewModel.sourceJumpTarget,
               let sourceTitle = viewModel.sourceJumpButtonTitle
             {
               Button {
@@ -2013,6 +2066,12 @@ struct MediaDetailView: View {
           .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: heroButtonsAnimationKey)
           .animation(.easeInOut(duration: 0.3), value: isEntryLoading)
           .animation(.easeInOut(duration: 0.3), value: preloadTask.fullDetail != nil)
+          // 首帧按来源页摆好，推迟一轮主线程再换成本页的跳转按钮：同一轮改会和首帧合并，看不到动画。
+          // 变化走上面的按钮动画。
+          .onAppear {
+            guard showsReplacedSourceButtons else { return }
+            DispatchQueue.main.async { showsReplacedSourceButtons = false }
+          }
           .disabled(!allowsRequests && presentationStyle == .standard)
         }
         .padding(.bottom, 40)

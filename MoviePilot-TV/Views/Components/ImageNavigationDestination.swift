@@ -40,6 +40,7 @@ struct ImageNavigationDestination: View {
             allowsRequests: allowsRequests,
             isAwaitingDetailTarget: navigationCoordinator.isResolvingDetailTarget(
               entryID: entry.id),
+            replacedSource: navigationCoordinator.replacedDetailSource(entryID: entry.id),
             onInitialContentReady: onInitialContentReady,
             onEntryFocusReady: {
               navigationCoordinator.detailTargetHandoffDidFocus(

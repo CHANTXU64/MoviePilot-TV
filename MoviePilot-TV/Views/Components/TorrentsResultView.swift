@@ -306,6 +306,6 @@ struct TorrentResultsGrid<Item: Identifiable, Card: View>: View {
         card(item).focused($focusedItem, equals: item.id)
       }
     }
-    FocusRedirector { focusedItem = items.last?.id }
+    FocusRedirector(isEnabled: !items.isEmpty) { focusedItem = items.last?.id }
   }
 }

@@ -106,7 +106,18 @@ class ContentViewModel: ObservableObject {
         self.sessionUIIdentity = session.uiIdentity
         // 已完成的交接随旧导航栈一起结束：先清理再判有效性，
         // 否则换账号会为一个早已结束的入口报过期、触发货架重建和提示。
-        if sessionChanged, !self.isOpeningTopShelf { self.topShelfRoute = nil }
+        if sessionChanged {
+          if !self.isOpeningTopShelf {
+            self.topShelfRoute = nil
+          } else if let route = self.topShelfRoute,
+            self.isTopShelfHandoffCoveredByChildPage(route)
+          {
+            // 入口已被子页面覆盖：交接在语义上已经结束，只是还没等到 `didPresent`/看门狗。
+            // 按已完成的交接处理：不在新栈里重新打开用户已经离开的卡片，也不报过期；
+            // 导航栈随后整棵换掉，Tab 和其他换会话一样回到首页。
+            self.endTopShelfPresentation(id: route.id)
+          }
+        }
         if let route = self.topShelfRoute {
           // 一律用本次发布的 `session` 判定：`$session` 的 sink 在 willSet 阶段执行，
           // 这里读 `apiService.session` 拿到的还是上一个账号。
@@ -402,12 +413,12 @@ class ContentViewModel: ObservableObject {
       endTopShelfPresentation()
       return
     }
-    let navigation = navigation(for: route.targetTab)
     // 入口被子页面覆盖：用户已经自己往下走并切走了 Tab，交接到此结束，且不能再把 Tab 抢回来。
-    guard navigation.topEntryID == route.id else {
-      if navigation.containsEntry(id: route.id) { endTopShelfPresentation(id: route.id) }
+    if isTopShelfHandoffCoveredByChildPage(route) {
+      endTopShelfPresentation(id: route.id)
       return
     }
+    guard navigation(for: route.targetTab).topEntryID == route.id else { return }
     correctSelectedTabToTopShelfTarget()
   }
 
@@ -462,6 +473,20 @@ class ContentViewModel: ObservableObject {
     return !navigation(for: route.targetTab).containsEntry(id: route.id)
   }
 
+  /// 挂起的入口要不要逐帧等呈现就绪。启动校验期间只能 `.wait` 的入口不用轮询：
+  /// 每帧推进都只会得到 `.wait`，校验结束时 `ContentView` 会主动推进一次。
+  var needsTopShelfResumePolling: Bool {
+    guard needsTopShelfResume, let route = topShelfRoute else { return false }
+    return disposition(for: route) != .wait
+  }
+
+  /// 入口已入栈、但用户已经点进子页面把它盖住：交接在语义上结束了，
+  /// 只剩 `didPresent` 或看门狗还没到。看门狗、Tab 回写和 `$session` 换栈都按这一条判断。
+  private func isTopShelfHandoffCoveredByChildPage(_ route: PendingTopShelfRoute) -> Bool {
+    let navigation = navigation(for: route.targetTab)
+    return navigation.containsEntry(id: route.id) && navigation.topEntryID != route.id
+  }
+
   /// 交接的唯一推进口：深链到达、启动完成、会话换栈、弹窗关闭都走这里。
   /// 由它统一决定等待（保留意图）、入栈（同一次点击只入一次）和放弃（清状态）。
   func advanceTopShelfHandoff() {
@@ -469,7 +494,7 @@ class ContentViewModel: ObservableObject {
     let navigation = navigation(for: route.targetTab)
     guard !navigation.containsEntry(id: route.id) else {
       // 入口还在栈里但已经被子页面覆盖：交接已经完成，不能一直等 `didPresent`。
-      if navigation.topEntryID != route.id { finishTopShelfOpening(id: route.id) }
+      if isTopShelfHandoffCoveredByChildPage(route) { finishTopShelfOpening(id: route.id) }
       return
     }
     // 订阅/Fork 这类贵弹窗：和深链入口同一条规则，直接放弃，不打断用户正在做的工作。

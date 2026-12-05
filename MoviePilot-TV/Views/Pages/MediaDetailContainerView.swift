@@ -35,6 +35,8 @@ struct MediaDetailContainerView: View {
   let allowsRequests: Bool
   /// 默认详情入口正在确认 TMDB 目标：只显示来源海报和骨架，页面级请求等目标落定再启动。
   let isAwaitingDetailTarget: Bool
+  /// 这一页替换掉的来源条目（只在页面创建时起作用）。
+  let replacedSource: MediaInfo?
   let onInitialContentReady: () -> Void
   let onEntryFocusReady: () -> Void
 
@@ -50,6 +52,7 @@ struct MediaDetailContainerView: View {
     presentationStyle: MediaDetailPresentationStyle = .standard,
     allowsRequests: Bool = true,
     isAwaitingDetailTarget: Bool = false,
+    replacedSource: MediaInfo? = nil,
     onInitialContentReady: @escaping () -> Void = {},
     onEntryFocusReady: @escaping () -> Void = {}
   ) {
@@ -59,6 +62,7 @@ struct MediaDetailContainerView: View {
     self.presentationStyle = presentationStyle
     self.allowsRequests = allowsRequests
     self.isAwaitingDetailTarget = isAwaitingDetailTarget
+    self.replacedSource = replacedSource
     self.onInitialContentReady = onInitialContentReady
     self.onEntryFocusReady = onEntryFocusReady
     // task 由导航 entry 在 Push 时取得；转场重求值不能创建无 owner task。
@@ -99,6 +103,7 @@ struct MediaDetailContainerView: View {
       presentationStyle: presentationStyle,
       allowsRequests: allowsRequests,
       isAwaitingDetailTarget: isAwaitingDetailTarget,
+      replacedSource: replacedSource,
       onInitialContentReady: onInitialContentReady,
       onEntryFocusReady: onEntryFocusReady
     )
@@ -115,6 +120,7 @@ private struct MediaDetailContainerContent: View {
   let presentationStyle: MediaDetailPresentationStyle
   let allowsRequests: Bool
   let isAwaitingDetailTarget: Bool
+  let replacedSource: MediaInfo?
   let onInitialContentReady: () -> Void
   let onEntryFocusReady: () -> Void
 
@@ -131,6 +137,7 @@ private struct MediaDetailContainerContent: View {
     presentationStyle: MediaDetailPresentationStyle,
     allowsRequests: Bool,
     isAwaitingDetailTarget: Bool,
+    replacedSource: MediaInfo?,
     onInitialContentReady: @escaping () -> Void,
     onEntryFocusReady: @escaping () -> Void
   ) {
@@ -141,6 +148,7 @@ private struct MediaDetailContainerContent: View {
     self.presentationStyle = presentationStyle
     self.allowsRequests = allowsRequests
     self.isAwaitingDetailTarget = isAwaitingDetailTarget
+    self.replacedSource = replacedSource
     self.onInitialContentReady = onInitialContentReady
     self.onEntryFocusReady = onEntryFocusReady
     _isContentReady = State(
@@ -218,6 +226,7 @@ private struct MediaDetailContainerContent: View {
       allowsRequests: allowsRequests,
       allowsPageRequests: !isAwaitingDetailTarget,
       isAwaitingDetailTarget: isAwaitingDetailTarget,
+      replacedSource: replacedSource,
       isEntryLoading: !isReady,
       entryStatusMessage: loadingStatusMessage,
       onEntryFocusReady: onEntryFocusReady

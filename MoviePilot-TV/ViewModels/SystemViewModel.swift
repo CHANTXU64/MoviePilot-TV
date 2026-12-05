@@ -90,17 +90,17 @@ class SystemViewModel: ObservableObject {
     ].compactMap { $0 }
   }
 
-  /// 切到设置页时检查一次；节流由 `AppUpdateService` 负责，失败静默。
+  /// 进入设置页或在设置页回到前台时检查。节流由 `AppUpdateService` 负责，失败静默。
   func checkAppUpdateIfNeeded() async {
     let tag = await appUpdateService.refreshIfNeeded()
-    guard let tag, latestAppReleaseTag != tag else { return }
+    guard !Task.isCancelled, latestAppReleaseTag != tag else { return }
     latestAppReleaseTag = tag
   }
 
   /// 进入设置页时刷新远端兼容清单；失败时沿用上次成功结果，没有缓存才用内置登记表。
   func checkCompatibilityManifestIfNeeded() async {
     let versions = await manifestService.refreshIfNeeded(appVersion: appVersion)
-    guard versions != remoteCompatibleMoviePilotVersions else { return }
+    guard !Task.isCancelled, versions != remoteCompatibleMoviePilotVersions else { return }
     remoteCompatibleMoviePilotVersions = versions
   }
 
@@ -372,8 +372,8 @@ class SystemViewModel: ObservableObject {
     // 成功读到设置但版本字段为空时也要清空：这与“没有版本号时不显示”一致；读取失败沿用旧值，不下发空设置。
     apiService.$settings
       .sink { [weak self] settings in
-        guard let self, let settings else { return }
-        let version = normalizedBackendVersion(settings.BACKEND_VERSION)
+        guard let self else { return }
+        let version = normalizedBackendVersion(settings?.BACKEND_VERSION)
         guard backendVersion != version else { return }
         backendVersion = version
       }

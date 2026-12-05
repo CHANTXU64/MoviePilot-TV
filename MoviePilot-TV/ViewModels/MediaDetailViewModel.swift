@@ -872,6 +872,10 @@ class MediaDetailViewModel: ObservableObject {
 
   /// 是否是 TMDB 详情页（从「TMDB详情页」入口进来的页面）。
   /// 豆瓣推荐行、豆瓣跳转按钮和「TMDB推荐」标题只在这种页面加；其他来源的详情页保持原样。
+  /// 入口条目解析出的来源（详情请求用的也是它）：完整详情没带 `source` 时，详情页元数据行用它标来源。
+  /// 只有 `mediaid_prefix` 的插件条目也能拿到来源。
+  var routeSource: String? { routeMedia.identity?.source }
+
   private var isTMDBDetailPage: Bool {
     MediaIdentifier.normalizeSource(detail.source) == "themoviedb"
   }

@@ -2,26 +2,30 @@ import Foundation
 
 /// GitHub 最新发布（`/releases/latest`，不含预发布和草稿）。只用于设置页的一行提示。
 nonisolated struct AppUpdateRelease: Decodable, Equatable {
-  let tagName: String?
-  let publishedAt: String?
-  let assets: [Asset]?
+  let tagName: String
+  let assets: [Asset]
 
   struct Asset: Decodable, Equatable {
-    let name: String?
+    let name: String
+    let state: String
   }
 
   enum CodingKeys: String, CodingKey {
     case tagName = "tag_name"
-    case publishedAt = "published_at"
     case assets
   }
 }
 
-/// 更新检查的纯逻辑：版本比较与节流判定。
-nonisolated enum AppUpdatePolicy {
-  /// 两次检查的最小间隔。GitHub 匿名访问每个 IP 每小时 60 次，这个间隔完全够用。
-  static let checkInterval: TimeInterval = 12 * 60 * 60
+nonisolated enum AppUpdateCheckResult: Equatable, Sendable {
+  /// 已经过 `AppUpdatePolicy.releaseVersion` 规范化的版本号。
+  case installable(String)
+  case noRelease
+  case waitingForIPA
+  case failed
+}
 
+/// 更新检查的纯逻辑：版本比较与发布响应判定。
+nonisolated enum AppUpdatePolicy {
   /// 去掉首尾空白；空标签按没有处理。
   static func trimmedTag(_ rawTag: String?) -> String? {
     guard let tag = rawTag?.trimmingCharacters(in: .whitespacesAndNewlines), !tag.isEmpty else {
@@ -51,34 +55,21 @@ nonisolated enum AppUpdatePolicy {
     return latest
   }
 
-  /// 超过间隔才再查；上次检查时间晚于现在（设备时钟被往回调过）也重新查，否则会一直卡在节流里。
-  static func shouldCheck(
-    lastCheckedAt: Date?,
-    now: Date,
-    interval: TimeInterval = checkInterval
-  ) -> Bool {
-    guard let lastCheckedAt else { return true }
-    let elapsed = now.timeIntervalSince(lastCheckedAt)
-    return elapsed < 0 || elapsed >= interval
-  }
-
-  /// Release 先创建、构建完成后再上传 IPA：没有可安装资产时不提示，避免把用户带到还没有下载包的页面。
-  static func hasInstallableAsset(_ release: AppUpdateRelease) -> Bool {
-    release.assets?.contains { asset in
-      (asset.name ?? "").lowercased().hasSuffix(".ipa")
-    } ?? false
-  }
-
-  static func latestTag(fromReleaseData data: Data, statusCode: Int = 200) -> String? {
+  /// Release 先创建，构建完成后才上传 IPA。
+  static func checkResult(from data: Data, statusCode: Int) -> AppUpdateCheckResult {
+    if statusCode == 404 { return .noRelease }
     guard (200..<300).contains(statusCode),
       let release = try? JSONDecoder().decode(AppUpdateRelease.self, from: data),
-      hasInstallableAsset(release)
-    else { return nil }
-    return releaseVersion(release.tagName)
+      let tag = releaseVersion(release.tagName)
+    else { return .failed }
+    let hasIPA = release.assets.contains { asset in
+      asset.state == "uploaded" && asset.name.lowercased().hasSuffix(".ipa")
+    }
+    return hasIPA ? .installable(tag) : .waitingForIPA
   }
 }
 
-/// 读取 MoviePilot-TV 在 GitHub 上的最新发布。失败时静默返回 nil，只写日志。
+/// 读取 MoviePilot-TV 在 GitHub 上的最新发布。
 nonisolated enum AppUpdateClient {
   static let releasesEndpoint = URL(
     string: "https://api.github.com/repos/CHANTXU64/MoviePilot-TV/releases/latest")!
@@ -98,24 +89,21 @@ nonisolated enum AppUpdateClient {
     return URLSession(configuration: configuration)
   }
 
-  static func fetchLatestTag(using session: URLSession = AppUpdateClient.session) async -> String? {
+  static func check(using session: URLSession = AppUpdateClient.session) async -> AppUpdateCheckResult {
     var request = URLRequest(url: releasesEndpoint)
     request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
     request.setValue("MoviePilot-TV", forHTTPHeaderField: "User-Agent")
     do {
       let (data, response) = try await session.data(for: request)
-      guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-        Logger.info("[AppUpdate] GitHub 未返回可用发布，忽略本次检查")
-        return nil
+      guard let http = response as? HTTPURLResponse else { return .failed }
+      let result = AppUpdatePolicy.checkResult(from: data, statusCode: http.statusCode)
+      if result == .failed {
+        Logger.info("[AppUpdate] GitHub 返回无效的发布响应，HTTP \(http.statusCode)")
       }
-      guard let tag = AppUpdatePolicy.latestTag(fromReleaseData: data) else {
-        Logger.info("[AppUpdate] GitHub 最新发布没有可用的标签，忽略本次检查")
-        return nil
-      }
-      return tag
+      return result
     } catch {
       Logger.info("[AppUpdate] 检查 GitHub 最新版本失败：\(error.localizedDescription)")
-      return nil
+      return .failed
     }
   }
 }
@@ -128,19 +116,19 @@ struct AppUpdateService {
 
   private enum Keys {
     static let latestTag = "appUpdateLatestReleaseTag"
-    static let lastCheckedAt = "appUpdateLastCheckedAt"
   }
 
   private static let inFlight = InFlightCheck<String?>()
+  private static let schedule = VersionCheckSchedule(key: "appUpdateLastCheckedAt")
 
   let defaults: UserDefaults
   let now: () -> Date
-  let fetch: @Sendable () async -> String?
+  let fetch: @Sendable () async -> AppUpdateCheckResult
 
   init(
     defaults: UserDefaults = .standard,
     now: @escaping () -> Date = { Date() },
-    fetch: @escaping @Sendable () async -> String? = { await AppUpdateClient.fetchLatestTag() }
+    fetch: @escaping @Sendable () async -> AppUpdateCheckResult = { await AppUpdateClient.check() }
   ) {
     self.defaults = defaults
     self.now = now
@@ -148,11 +136,10 @@ struct AppUpdateService {
   }
 
   var cachedLatestTag: String? {
-    AppUpdatePolicy.trimmedTag(defaults.string(forKey: Keys.latestTag))
+    AppUpdatePolicy.releaseVersion(defaults.string(forKey: Keys.latestTag))
   }
 
-  /// 节流期内直接返回缓存；否则请求一次。失败也记录检查时间，避免网络不好时反复请求。
-  /// 同一实例在途时复用同一个请求：重建的设置页等结果，而不是再发一次、也不会让旧结果覆盖新结果。
+  /// 复用同一存储的在途检查。已确认的发布结果走常规间隔，等待 IPA 或检查失败时较早重查。
   @discardableResult
   func refreshIfNeeded() async -> String? {
     let key = "app-update-\(ObjectIdentifier(defaults))"
@@ -161,15 +148,25 @@ struct AppUpdateService {
 
   private func performRefresh() async -> String? {
     let cached = cachedLatestTag
-    let checkedAt = now()
-    let lastCheckedAt = defaults.object(forKey: Keys.lastCheckedAt) as? Date
-    guard AppUpdatePolicy.shouldCheck(lastCheckedAt: lastCheckedAt, now: checkedAt) else {
+    guard Self.schedule.shouldCheck(defaults: defaults, now: now()) else { return cached }
+
+    let result = await fetch()
+    switch result {
+    case .installable(let tag):
+      defaults.set(tag, forKey: Keys.latestTag)
+      Self.schedule.record(.settled, in: defaults, at: now())
+      return tag
+    case .noRelease:
+      defaults.removeObject(forKey: Keys.latestTag)
+      Self.schedule.record(.settled, in: defaults, at: now())
+      return nil
+    case .waitingForIPA:
+      defaults.removeObject(forKey: Keys.latestTag)
+      Self.schedule.record(.retrySoon, in: defaults, at: now())
+      return nil
+    case .failed:
+      Self.schedule.record(.retrySoon, in: defaults, at: now())
       return cached
     }
-    let tag = AppUpdatePolicy.trimmedTag(await fetch())
-    defaults.set(now(), forKey: Keys.lastCheckedAt)
-    guard let tag else { return cached }
-    defaults.set(tag, forKey: Keys.latestTag)
-    return tag
   }
 }

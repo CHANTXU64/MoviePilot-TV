@@ -434,12 +434,11 @@ final class TopShelfManager: ObservableObject {
     let state = apiService.session
     let willResync = isAvailableForCurrentBackend && state.token != nil
       && selection != nil && isSelectionPermitted(in: state)
-    // 已发布批次就是当前会话的：过期卡片只可能来自系统缓存，让系统重读一次即可。
-    // 不能为此清空一版有效货架——清空后刷新若被延后或失败，首页会直接没有卡片。
-    if let store, let published = try? store.loadState(),
-      published.snapshot != nil,
-      published.activeSessionID == state.imageNamespace
-    {
+    // 已发布批次必须同时属于当前会话和当前来源、并且仍可显示，才能让系统重读一次。
+    // 主屏设为不显示、撤权或 v2 后端时这里为 false：旧卡片必须真正撤下，
+    // 否则系统会继续读到一份已经不该发布的快照，用户看到的还是旧卡片。
+    // 也不能为此清空一版有效货架——清空后刷新若被延后或失败，首页会直接没有卡片。
+    if publishedScopeMatches(state, requiresSnapshot: true) {
       notifyChange()
       scheduleRefresh()
       return willResync
@@ -483,12 +482,15 @@ final class TopShelfManager: ObservableObject {
     if shouldRefresh { scheduleRefresh() }
   }
 
-  private func publishedScopeMatches(_ state: APIServiceSessionState) -> Bool {
+  private func publishedScopeMatches(
+    _ state: APIServiceSessionState, requiresSnapshot: Bool = false
+  ) -> Bool {
     guard isAvailableForCurrentBackend, let store, let selection,
       state.token != nil,
       isSelectionPermitted(in: state),
       let published = try? store.loadState()
     else { return false }
+    guard !requiresSnapshot || published.snapshot != nil else { return false }
     return published.activeSessionID == state.imageNamespace
       && published.selection == selection
   }

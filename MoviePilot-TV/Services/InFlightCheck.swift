@@ -11,10 +11,11 @@ final class InFlightCheck<Value: Sendable> {
     if let task = tasks[key] {
       return await task.value
     }
-    let task = Task { @MainActor in await operation() }
+    let task = Task { @MainActor in
+      defer { tasks.removeValue(forKey: key) }
+      return await operation()
+    }
     tasks[key] = task
-    let value = await task.value
-    tasks.removeValue(forKey: key)
-    return value
+    return await task.value
   }
 }

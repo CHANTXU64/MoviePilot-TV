@@ -421,8 +421,41 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(source.contains(".focused($focusedAuxiliaryHeader, equals: .library)"))
     XCTAssertEqual(
       source.components(separatedBy: ".disabled(isEntryLoading || locksContentPage)").count - 1, 1)
-    // 加载期只有第二页内容被 disabled：头部按钮必须保持可聚焦（防将来给某个头部按钮加回 disabled）。
-    XCTAssertEqual(source.components(separatedBy: ".disabled(isEntryLoading").count - 1, 1)
+    // 加载期被 disabled 的位置逐条登记：订阅、搜索菜单按钮和 TMDB 按钮保持可聚焦，焦点照样能进详情页。
+    // 按 `.disabled(...)` 的完整参数比对，不依赖条件的书写顺序或换行；新增一处就会失败。
+    var entryLoadingDisables: [String] = []
+    var searchStart = source.startIndex
+    while let open = source.range(of: ".disabled(", range: searchStart..<source.endIndex) {
+      var depth = 1
+      var index = open.upperBound
+      while index < source.endIndex, depth > 0 {
+        if source[index] == "(" { depth += 1 } else if source[index] == ")" { depth -= 1 }
+        index = source.index(after: index)
+      }
+      let argument = String(source[open.upperBound..<source.index(before: index)])
+      if argument.contains("isEntryLoading") { entryLoadingDisables.append(argument) }
+      searchStart = index
+    }
+    XCTAssertEqual(
+      entryLoadingDisables.sorted(),
+      [
+        "isEntryLoading || locksContentPage",  // 第二页内容
+        "playbackTarget == nil || isEntryLoading || !allowsRequests",  // 播放
+        "!isDoubanButtonReady || isEntryLoading",  // 豆瓣
+        "isEntryLoading || !allowsRequests",  // 来源跳转
+        "libraryAppURL == nil || isEntryLoading || !allowsRequests",  // 跳转媒体库
+        "!allowsRequests || isEntryLoading",  // 搜索菜单里的菜单项，菜单按钮本身仍可聚焦
+      ].sorted(),
+      "加载期新增 disabled 前先确认焦点仍能进详情页，再登记到这里")
+    // 搜索菜单的 disabled 只挂在菜单项上：挪到外层菜单按钮，加载期按钮就失去焦点资格。
+    let searchItemsDisabled = try XCTUnwrap(source.range(of: ".disabled(!allowsRequests || isEntryLoading)"))
+    let afterSearchItems = source[searchItemsDisabled.upperBound...]
+      .drop(while: { $0.isWhitespace })
+    XCTAssertTrue(afterSearchItems.hasPrefix("} label: {"), "disabled 必须紧接在搜索菜单内容的末尾")
+    XCTAssertTrue(
+      afterSearchItems.dropFirst("} label: {".count).drop(while: { $0.isWhitespace })
+        .hasPrefix("Image(systemName: AppSymbol.searchMenu)"),
+      "紧随其后的是搜索菜单按钮本身")
     XCTAssertTrue(containerSource.contains("isEntryLoading: !isReady"))
     XCTAssertFalse(containerSource.contains(".allowsHitTesting(!isReady)"))
     XCTAssertFalse(containerSource.contains("isLoadingFocusAnchorFocused"))
@@ -827,14 +860,17 @@ final class SystemViewDefaultStyleTests: XCTestCase {
   func testMediaDetailKeepsFirstRowPeekAndShortContentScrollRange() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/MediaDetailView.swift")
 
+    // 第一页底部露出第二页首行。
     XCTAssertTrue(source.contains(".frame(height: UIScreen.main.bounds.height * 0.94)"))
-    XCTAssertTrue(
+    // 第二页至少一屏高：短内容也能滚到第二页顶部；内容末尾就是滚动区末尾，按行滚动到底时停住，
+    // 不再在末尾垫一屏空白。
+    XCTAssertTrue(source.contains(".frame(minHeight: UIScreen.main.bounds.height, alignment: .top)"))
+    XCTAssertFalse(
       containsTrimmedLineSequence(
         source,
         ["Color.clear", ".frame(height: UIScreen.main.bounds.height)"]
       )
     )
-    XCTAssertFalse(source.contains(".frame(minHeight: UIScreen.main.bounds.height, alignment: .top)"))
   }
 
   func testMediaDetailNavigationUsesUnifiedImageLifecycleInSource() throws {
