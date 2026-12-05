@@ -17,6 +17,7 @@ struct SystemView: View {
 
   private let isSelected: Bool
 
+  @Environment(\.scenePhase) private var scenePhase
   @Environment(\.topShelfPresentation) private var topShelfPresentation
   @StateObject private var viewModel: SystemViewModel
   @StateObject private var recommendViewModel: RecommendViewModel
@@ -115,6 +116,7 @@ struct SystemView: View {
   var body: some View {
     let activePage = route.last ?? .root
     let pages = [.root] + displayedRoute
+    let shouldCheckVersions = isSelected && scenePhase == .active
 
     HStack(alignment: .top, spacing: Self.columnSpacing) {
       preview(for: activePage, focusedItem: focusedItem)
@@ -163,11 +165,6 @@ struct SystemView: View {
       viewModel.checkKeychainStatus()
       refreshFilterRulesForEntryIfNeeded()
       presentUpdateNoticeIfNeeded()
-      // 首次出现时 isSelected 已是 true，下面的 onChange 不会触发，这里补一次。
-      if isSelected {
-        Task { await viewModel.checkAppUpdateIfNeeded() }
-        Task { await viewModel.checkCompatibilityManifestIfNeeded() }
-      }
     }
     .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: apiService)) { _ in
       showAppInfo = false
@@ -183,8 +180,12 @@ struct SystemView: View {
       guard selected else { return }
       refreshFilterRulesForEntryIfNeeded()
       presentUpdateNoticeIfNeeded()
-      Task { await viewModel.checkAppUpdateIfNeeded() }
-      Task { await viewModel.checkCompatibilityManifestIfNeeded() }
+    }
+    .task(id: shouldCheckVersions) {
+      guard shouldCheckVersions else { return }
+      async let appUpdate: Void = viewModel.checkAppUpdateIfNeeded()
+      async let compatibility: Void = viewModel.checkCompatibilityManifestIfNeeded()
+      _ = await (appUpdate, compatibility)
     }
     .task {
       await viewModel.loadSystemInfo()

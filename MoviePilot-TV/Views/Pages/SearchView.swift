@@ -23,8 +23,6 @@ struct SearchView: View {
   @FocusState private var focusedField: Field?
   @State private var lastFocusedField: Field?
 
-  // TV 端特有的焦点重定向器：用于在原生搜索栏和自定义内容之间平滑过渡焦点
-
   private var visibleFilterSearchType: SearchType {
     switch focusedField ?? lastFocusedField {
     case .searchType(let type):

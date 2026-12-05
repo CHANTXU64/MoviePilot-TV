@@ -3,6 +3,33 @@ import XCTest
 @testable import MoviePilot_TV
 
 final class AppChangelogTests: XCTestCase {
+  @MainActor
+  func testPublishedCompatibilityManifestContainsTheCurrentExactAppVersion() throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+    let data = try Data(contentsOf: root.appendingPathComponent("compatibility.json"))
+    let document = try XCTUnwrap(
+      CompatibilityManifest.supportedDocument(from: data),
+      "compatibility.json 的格式、TV 版本号和版本段唯一性必须有效")
+    for segment in document.segments {
+      XCTAssertNotNil(segment.versions, "compatibility.json 的 \(segment.tvVersion) 含无效的 MoviePilot 版本")
+    }
+
+    let appVersion = AppVersionInfo.currentAppVersion()
+    let entry = try XCTUnwrap(AppChangelog.entries.first)
+    XCTAssertEqual(appVersion, entry.version)
+    let version = try XCTUnwrap(CompatibilityManifest.TVVersion(appVersion: appVersion))
+    let match = try XCTUnwrap(CompatibilityManifest.matchingSegment(in: document, appVersion: version))
+    XCTAssertTrue(match.isExact, "发布版本 \(appVersion) 必须有三段精确登记")
+
+    if ProcessInfo.processInfo.environment["MOVIEPILOT_VALIDATE_RELEASE_MANIFEST"] == "1" {
+      try XCTContext.runActivity(named: "校验新发布清单包含更新说明中的 MoviePilot 版本") { _ in
+        let expected = try XCTUnwrap(MoviePilotVersion(entry.compatibleMoviePilotVersion))
+        let versions = try XCTUnwrap(match.segment.versions)
+        XCTAssertTrue(versions.contains(expected), "发布版本 \(appVersion) 的精确段必须登记 \(expected)")
+      }
+    }
+  }
+
   func testHistoryContainsEveryPublishedVersionAndCompatibilityBaseline() {
     let expectedVersions = [
       "v0.99.1", "v0.99.0", "v0.4.2", "v0.4.1", "v0.4.0", "v0.3.9", "v0.3.8", "v0.3.7", "v0.3.6", "v0.3.5",

@@ -206,7 +206,6 @@ struct FilterPickersView: View {
   @State private var popularFocusedIndex: Int = 0
   @State private var shareFocusedIndex: Int = 0
 
-  // Focus redirectors
   @FocusState private var focusedPickerIndex: Int?
   @FocusState private var isSaveDefaultFocused: Bool
 

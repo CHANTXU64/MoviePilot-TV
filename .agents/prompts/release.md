@@ -76,7 +76,7 @@
 3. 发布之外验证了新的 MoviePilot 版本，只改 `compatibility.json`，不需要发 TV 版；仍按 `AGENTS.md` 的普通 Git 工作流从最新 `main` 建 `ai/xxx` 分支、提交 Pull Request，合并到 `main` 后客户端才拉得到。客户端会用对应段的数组整体替换本机结果，所以只追加已验证的号，不要用新号覆盖旧号，漏写旧号等于撤销；登记标准同 `docs/backend-version-compatibility.md`。
 4. 远端数组可以补登内置登记表遗漏的中间版本或热修复版本，也可以登记比内置最新版本更新的号；低于内置最早版本的号不会生效。
 5. 撤销错误登记：同样走普通分支和 Pull Request，从对应段的数组里删掉那个号并保留这一段；段已被清理的老 TV 版本，把这一段加回来、只列正确的号。
-6. 清单只保留最近 3 个 TV 版本或最近 2 个月的条目即可：远端没有某个 TV 版本的段时，客户端沿用上次拉取的结果，删掉旧段不会影响已经拉取过的客户端。
+6. 清单只保留最近 3 个 TV 版本或最近 2 个月的条目即可：远端没有匹配段时，客户端沿用上次拉取的结果。只要仍保留能覆盖旧精确段的两段兜底，就同时保留该精确段，防止旧客户端回落到兜底后重新获得已撤销的版本。
 7. 远端清单只影响设置页展示；功能门禁和“版本过低”弹窗仍由内置登记表决定。
 
 ## Release Notes 固定格式
@@ -140,7 +140,7 @@ Release Notes 必须使用下面的固定 Markdown 格式。不得自行更改�
 
 - 最低版本沿用已经发布的向后兼容下限。目前是 v2.15.6（自包含 `BackendProtocol/MoviePilotV2` 的版本起），除非用户明确改这个下限。
 - 最高版本是本版新登记、且高于上一发布版的最新版本。上一版已经是这个最高版本时，不要再写兼容摘要。
-- `compatibleMoviePilotVersion` 仍然只保存最高版本这一个版本号。设置页「最新兼容 MoviePilot 版本」用它。不要把区间写进这个字段。
+- `compatibleMoviePilotVersion` 仍然只保存最高版本这一个版本号。设置页「最新兼容 MoviePilot 版本」使用内置登记表与远端清单合并后的最新版本。不要把区间写进这个字段。
 - 区间里未登记的个别版本不要在说明里展开成清单。
 
 ### `### 新增功能`
@@ -187,10 +187,17 @@ Release Notes 必须使用下面的固定 Markdown 格式。不得自行更改�
 6. README Release 徽章和安装示例 tag 是否已经同步到用户提供的版本号。
 7. `MoviePilot-TV` 主 App 与 Top Shelf 扩展的 Debug / Release / Testing `MARKETING_VERSION` 是否已经同步到用户提供的不带 `v` 版本号。
 8. `main` 中是否已有版本号、发布日期和兼容后端版本一致的 `AppChangelogEntry`，且更新摘要和完整小节已经用户确认。
-9. GitHub Release Notes 草稿是否逐项复用了该条目，而不是重新从提交记录生成。
-10. 如果运行在真实 Mac/Xcode 环境，按 `AGENTS.md` 完成本地验证。发布专属的版本信息改动先看业务提交的记录和对应 PR CI。那些提交已经通过 CI，或本机已经对它们跑过三版本全套时，不要再跑三版本全套；改为 `python3 scripts/test-tvos.py --only-testing MoviePilot-TV-Tests/AppChangelogTests`，只在最新一个 tvOS 上跑更新说明测试。汇报时写明提交、CI 结果和这次只跑了这个测试，不能写成三版本全套刚刚又通过。对不上已通过的提交、CI 未通过，或还有版本信息以外的改动时，必须跑 `python3 scripts/test-tvos.py --full` 并等它结束。
-11. 如果运行在非真实开发环境，必须说明无法本地测试，并确认 GitHub Actions 或真实 Mac/Xcode 环境已经完成验证。
-12. 如果检查失败，必须停止发布，并向用户列出阻塞项。
+9. `compatibility.json` 是否有本次版本的三段精确条目，且登记数组包含更新说明里的兼容版本。下面的发布模式会自动核对清单格式、版本段唯一性、当前精确条目和更新说明中的兼容版本。
+10. GitHub Release Notes 草稿是否逐项复用了该条目，而不是重新从提交记录生成。
+11. 如果运行在真实 Mac/Xcode 环境，按 `AGENTS.md` 完成本地验证。发布专属的版本信息改动先看业务提交的记录和对应 PR CI，业务提交已有通过的 CI 或本机三版本结果时，只在最新 tvOS 跑更新说明和发布清单检查：
+
+    ```bash
+    TEST_RUNNER_MOVIEPILOT_VALIDATE_RELEASE_MANIFEST=1 python3 scripts/test-tvos.py --only-testing MoviePilot-TV-Tests/AppChangelogTests
+    ```
+
+    汇报实际检查的提交、CI 结果和本次测试范围。对不上已通过的提交、CI 未通过，或还改了版本信息以外的内容时，保留同一环境变量，把定向参数换成 `--full`。日常 CI 校验清单格式和精确条目，发布后单独维护清单时，可按「兼容清单维护」撤销远端登记。
+12. 如果运行在非真实开发环境，必须说明无法本地测试，并确认 GitHub Actions 或真实 Mac/Xcode 环境已经完成验证。
+13. 如果检查失败，必须停止发布，并向用户列出阻塞项。
 
 ## 本项目发布事实
 
@@ -213,7 +220,7 @@ Release Notes 必须使用下面的固定 Markdown 格式。不得自行更改�
 2. 确认待发布的业务功能已经按普通分支/PR 流程合并到最新 `main`；不要为新版本信息另建分支或 Pull Request。
 3. 确认用户已审核并批准 Release Notes 内容。
 4. 直接在最新 `main` 写入对应 `AppChangelogEntry`，同步 README、工程级共享的 `MARKETING_VERSION`（主 App 与 Top Shelf 扩展继承）、`compatibility.json` 的本版本条目和对应版本断言。
-5. 确认测试/CI 状态满足发布门禁。版本信息改动先看业务提交和对应 PR CI；已经通过时只跑 `python3 scripts/test-tvos.py --only-testing MoviePilot-TV-Tests/AppChangelogTests`。按实际看到的提交、CI 和这次测试范围记录。对不上或还有其他改动时，等 `python3 scripts/test-tvos.py --full` 结束。
+5. 确认测试/CI 状态满足发布门禁。版本信息改动先看业务提交和对应 PR CI；按上方「发布前检查」第 11 条选择定向或全套命令并开启发布清单校验，然后记录实际检查的提交、CI 和测试范围。
 6. 取得用户对 commit、Push 的明确授权后，将新版本信息直接提交并推送 `main`。
 7. 再次取得用户创建 GitHub Release 的明确确认。
 8. 使用 `main` 中 Changelog 的对应内容创建 GitHub Release。
