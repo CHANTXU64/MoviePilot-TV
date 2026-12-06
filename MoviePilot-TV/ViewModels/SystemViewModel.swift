@@ -51,7 +51,7 @@ enum CredentialRefreshFailure: Equatable {
   case noStoredCredentials
   /// 本地还有凭据，但服务端已不接受这个会话（token 失效、认证挑战未通过）。
   case sessionExpired
-  /// 本机就能判定的失败：地址无效、服务器返回的内容不是登录结果。
+  /// 配置类失败：地址无效、服务器返回的内容不是登录结果、代理或地址配置挡住了登录请求。
   /// 同一个按钮再按一次不会得到不同结果，不能提示重试。
   case unretryable(String)
 
@@ -151,17 +151,25 @@ enum CredentialRefreshFailure: Equatable {
     case .serverMessage(let message):
       // `serverMessage` 有多个来源：`serverMessageError` 写的是 "429: …"，也有的只有后端文案。
       // 先 trim 再解析状态码；判断类型靠状态码，不能靠首字符——后端业务文案可能以 5 开头（如「5 分钟内…」）。
-      // 带状态码的只说「服务器拒绝登录」，状态码进日志，不在界面上显示。
+      //
+      // MoviePilot 登录接口自己只回 429（限流）和 401（密码错误 / 需要二次验证，已在 APIService 分类）。
+      // 其余带状态码的 4xx（认不出文案的 401/403、404、405 等）来自反向代理、代理认证或地址配置，
+      // 再按一次结果不变，引导去查服务器或代理；408 是代理等不到上游，按超时处理。
+      // 状态码进日志，不在界面上显示。
       let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
       if let status = APIService.httpStatusCode(fromServerMessage: trimmed) {
-        if status == 429 {
+        switch status {
+        case 429:
           self = .rateLimited
-        } else if (500...599).contains(status) {
+        case 408:
+          self = .timedOut
+        case 500...599:
           self = .serverUnavailable
-        } else {
-          self = .rejected("服务器拒绝登录")
+        default:
+          self = .unretryable("服务器拒绝登录")
         }
       } else {
+        // 没有状态码的业务文案（登录接口不会产生，保留给其他来源）。
         self = .rejected(trimmed.isEmpty ? "服务器拒绝登录" : trimmed)
       }
     case .credentialsUnavailable:

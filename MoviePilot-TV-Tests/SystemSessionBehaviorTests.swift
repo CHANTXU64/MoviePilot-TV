@@ -643,7 +643,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
 
     // 服务端拒绝可能随时间变化（例如限频），仍算可重试。
     for failure in [CredentialRefreshFailure.unreachable, .timedOut, .serverUnavailable,
-      .rejected("服务器拒绝登录")] {
+      .rejected("MoviePilot 版本未知")] {
       viewModel.refreshOutcome = .failed(failure)
       let text = viewModel.refreshOutcomeText(at: Date())
       XCTAssertEqual(failure.isRetryable, true)
@@ -704,10 +704,14 @@ final class SystemSessionBehaviorTests: XCTestCase {
       .rateLimited)
     XCTAssertEqual(CredentialRefreshFailure(error: APIError.serverMessage("429: 稍后再试")), .rateLimited)
 
-    // 有状态码的服务端错误只说「服务器拒绝登录」，状态码进日志，不在界面上显示。
-    XCTAssertEqual(
-      CredentialRefreshFailure(error: APIError.serverMessage("403: 无权访问该接口")),
-      .rejected("服务器拒绝登录"))
+    // 登录接口上其余带状态码的 4xx 来自代理或地址配置，再按一次不会变：引导去查服务器或代理。
+    for message in ["401: Unauthorized", "403: 无权访问该接口", "404", "405: Method Not Allowed"] {
+      let failure = CredentialRefreshFailure(error: APIError.serverMessage(message))
+      XCTAssertEqual(failure, .unretryable("服务器拒绝登录"), message)
+      XCTAssertEqual(failure.recoveryText, "检查服务器或代理", message)
+    }
+    // 408 是代理等不到上游，按超时处理，可以重试。
+    XCTAssertEqual(CredentialRefreshFailure(error: APIError.serverMessage("408")), .timedOut)
     // 前导空白不能把 5xx 挤成业务拒绝。
     XCTAssertEqual(
       CredentialRefreshFailure(error: APIError.serverMessage(" 500: 内部错误")), .serverUnavailable)
@@ -768,7 +772,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
   func testFailureGuidanceDoesNotRepeatTheShortReason() {
     let failures: [CredentialRefreshFailure] = [
       .unretryable("服务器返回异常"),
-      .rejected("服务器拒绝登录"),
+      .unretryable("服务器拒绝登录"),
       .sessionExpired,
       .noStoredCredentials,
     ]
@@ -779,7 +783,8 @@ final class SystemSessionBehaviorTests: XCTestCase {
     }
   }
 
-  /// 服务端长文案行内截短，完整原文留给预览栏和 VoiceOver。
+  /// 没有状态码的业务文案行内截短，完整原文留给预览栏和 VoiceOver。
+  /// 登录接口不产生这类文案（带状态码的走上面的分类），这里只钉住截短规则本身。
   func testLongServerMessageIsShortenedInlineButKeptInFull() {
     let failure = CredentialRefreshFailure(
       error: APIError.serverMessage("5 分钟内不允许重复登录"))
@@ -795,13 +800,55 @@ final class SystemSessionBehaviorTests: XCTestCase {
   /// Apple TV 用遥控器按，提示里不能说「点」。
   func testFailureTextsUseRemotePressWording() {
     let failures: [CredentialRefreshFailure] = [
-      .unreachable, .timedOut, .serverUnavailable, .rejected("服务器拒绝登录"), .rateLimited,
+      .unreachable, .timedOut, .serverUnavailable, .rejected("MoviePilot 版本未知"), .rateLimited,
       .credentialsRejected, .mfaRequired, .noStoredCredentials, .sessionExpired,
       .unretryable("服务器地址无效"),
     ]
     for failure in failures {
       XCTAssertFalse(failure.recoveryText.contains("点"), "\(failure)：\(failure.recoveryText)")
       XCTAssertFalse(failure.guidance.contains("点"), "\(failure)：\(failure.guidance)")
+    }
+  }
+
+  /// 真实登录请求带状态码失败时，从 `relogin()` 入口按状态码给下一步，会话不被清掉。
+  func testReloginHTTPFailuresShowStatusSpecificNextStep() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
+
+    let cases: [(status: Int, body: String, expected: CredentialRefreshFailure, text: String)] = [
+      // 地址或反代路径错了。
+      (404, #"{"detail":"Not Found"}"#, .unretryable("服务器拒绝登录"), "服务器拒绝登录 · 检查服务器或代理"),
+      // 代理认证或访问控制挡住，返回的是 HTML 页面。
+      (403, "<html><body>Forbidden</body></html>", .unretryable("服务器拒绝登录"),
+        "服务器拒绝登录 · 检查服务器或代理"),
+      // 代理自己的 401，文案不是 MoviePilot 的「用户名或密码错误」。
+      (401, #"{"detail":"Unauthorized"}"#, .unretryable("服务器拒绝登录"),
+        "服务器拒绝登录 · 检查服务器或代理"),
+      // 代理等不到上游。
+      (408, "", .timedOut, "连接超时 · 按下重试"),
+    ]
+    for testCase in cases {
+      await SessionRefreshURLProtocol.stub.reset()
+      await SessionRefreshURLProtocol.stub.setLoginFailure(
+        statusCode: testCase.status, json: testCase.body)
+      let service = APIService.isolatedTestingInstance()
+      let snapshot = SystemSessionServiceSnapshot.capture(service: service)
+      defer { snapshot.restore(to: service) }
+      let user = sessionToken(userId: 1, accessToken: "stored-token", userName: "test-user")
+      service.replaceSessionForTesting(
+        baseURL: "https://session-refresh-tests.local",
+        token: user.access_token,
+        currentUser: user
+      )
+      service.setStoredCredentialsForTesting(username: "test-user", password: "saved-password")
+
+      let viewModel = SystemViewModel(apiService: service)
+      await viewModel.relogin()
+
+      XCTAssertEqual(viewModel.refreshOutcome, .failed(testCase.expected), "HTTP \(testCase.status)")
+      XCTAssertEqual(
+        viewModel.refreshOutcomeText(at: Date()), testCase.text, "HTTP \(testCase.status)")
+      XCTAssertEqual(service.token, "stored-token", "HTTP \(testCase.status) 不该清掉会话")
     }
   }
 

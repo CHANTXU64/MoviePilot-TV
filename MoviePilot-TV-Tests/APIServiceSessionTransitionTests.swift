@@ -380,7 +380,7 @@ extension SystemSessionBehaviorTests {
         if entry == "settings" {
           let viewModel = SystemViewModel(apiService: service)
           await viewModel.relogin()
-          // 限流单独成一类：行内只提示稍后再试，完整文案在日志里。
+          // 限流单独成一类：行内只提示稍后再试；日志只记状态码，不记服务端正文。
           XCTAssertEqual(viewModel.refreshOutcome, .failed(.rateLimited))
         } else {
           do {
