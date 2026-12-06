@@ -63,18 +63,6 @@ nonisolated enum PlaybackFailureMessage {
   static let playerInitializationFailed = "播放器初始化失败，请稍后重试"
   static let playbackFailedGeneric = "播放器出错，无法播放该影片"
 
-  /// 片源里有轨道用了这版 FFmpeg 解不开的封装压缩（MKV 的 zlib 压缩轨）时，可能因此失败的类别：
-  /// 解码、出画面阶段的失败。打不开片源、服务器拒绝等另有原因，不归到压缩上。
-  static func mayBeCausedByCompressedTracks(_ failure: PlaybackFailure) -> Bool {
-    switch failure.kind.map(PlaybackErrorKind.init(rawValue:)) {
-    case .nativeItemFailed?, .softwarePipelineFailed?, .audioBridgeProducedNoOutput?, .noPlayableTrackWithinBudget?,
-      .masterPlaylistRejected?:
-      return !isNetworkFailure(failure)
-    default:
-      return false
-    }
-  }
-
   /// FFmpeg 的 `AVERROR_INVALIDDATA`（`FFERRTAG('I','N','D','A')`）：数据不是认得的格式。
   static let invalidDataCode = -1_094_995_529
 

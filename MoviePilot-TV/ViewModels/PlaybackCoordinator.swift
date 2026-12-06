@@ -2483,9 +2483,6 @@ final class PlaybackSession: Identifiable {
   private var loggedEngineMessages = 0
   /// 登记给引擎在系统日志里遮盖的值（见 `PlaybackEngineLog.register`），换条目或停止时注销。
   private var registeredLogSecrets: [String] = []
-  /// FFmpeg 打开当前文件时报过有轨道的封装压缩解不开（MKV 的 zlib 压缩轨：这版 FFmpeg 没编 zlib）。
-  /// 只是字幕轨压缩时字幕不显示；画面或声音压缩时解不出来，播放失败时据此说明原因。
-  private var sawUnsupportedTrackEncoding = false
   /// 播放出错时回调提示文字。正常播完由播放界面处理（自动播下一集或退出）。
   var onFailure: ((String) -> Void)?
   /// 按集播放时，播放界面的队列从这里取上一集、下一集和同季列表。
@@ -2538,9 +2535,10 @@ final class PlaybackSession: Identifiable {
 
   /// FFmpeg 的警告和错误写进日志：播放失败时看得出卡在哪一步，比如读不到数据、解不了码。
   /// 解码出错时可能每帧都报，每个条目只记前 `engineLogLimit` 条。流地址和密钥照常隐去。测试也直接调用它模拟引擎。
+  /// MKV 里用 zlib 压缩的字幕轨会让 FFmpeg 报 `Unsupported encoding type`（这版 FFmpeg 没编 zlib），但引擎
+  /// 自己解压这类字幕包（AetherEngine `EmbeddedSubtitleDecoder`），字幕照常显示；这行只进日志，不作为失败原因。
   func recordEngineLog(_ line: String) {
     guard !isStopped else { return }
-    if line.contains("Unsupported encoding type") { sawUnsupportedTrackEncoding = true }
     guard loggedEngineMessages < Self.engineLogLimit else { return }
     loggedEngineMessages += 1
     let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2591,7 +2589,6 @@ final class PlaybackSession: Identifiable {
     endCurrentItem()
     player?.handOverForItemReplacement()
     loggedEngineMessages = 0
-    sawUnsupportedTrackEncoding = false
     prepared = next
     self.startPosition = startPosition
     confirmedPosition = nil
@@ -2698,7 +2695,7 @@ final class PlaybackSession: Identifiable {
       Logger.error(
         "[Playback] 播放失败: \(failure.kind ?? "unknown") \(failure.underlyingDomain ?? "") "
           + "\(failure.underlyingCode.map(String.init) ?? "") \(PlaybackLog.redacted(failure.message))")
-      onFailure?(Self.failureMessage(for: failure, sawUnsupportedTrackEncoding: sawUnsupportedTrackEncoding))
+      onFailure?(PlaybackFailureMessage.message(for: failure))
     case .statusChanged(.paused):
       handlePauseChange(isPaused: true)
     case .statusChanged(.playing):
@@ -2710,16 +2707,6 @@ final class PlaybackSession: Identifiable {
     case .statusChanged, .updated:
       break
     }
-  }
-
-  /// 播放失败时给用户的说明。FFmpeg 报过有轨道的封装压缩解不开、失败又出在解码和出画面阶段时单独说：
-  /// FFmpeg 只说解不开，不说是哪条、哪类轨道，所以只说有轨道压缩，不断言画面和声音都在里面。
-  /// 其他失败按类别说明（见 `PlaybackFailureMessage`）。提示在全局通知里单行显示，同样不超过 30 字。
-  static func failureMessage(for failure: PlaybackFailure, sawUnsupportedTrackEncoding: Bool) -> String {
-    if sawUnsupportedTrackEncoding, PlaybackFailureMessage.mayBeCausedByCompressedTracks(failure) {
-      return "有轨道用了 zlib 压缩，无法解码，请用媒体服务器 App"
-    }
-    return PlaybackFailureMessage.message(for: failure)
   }
 
   private func handlePauseChange(isPaused: Bool) {
