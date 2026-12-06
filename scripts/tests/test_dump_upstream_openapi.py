@@ -126,6 +126,19 @@ class DiffTests(unittest.TestCase):
         unfiltered = self.module.diff_snapshots(self.left, right)
         self.assertEqual(unfiltered["pathsAdded"], ["/api/v1/mcp/keys"])
 
+    def test_parameter_description_is_ignored(self):
+        left = {
+            "paths": {"/a": {"get": {"parameters": [
+                {"name": "page", "description": "旧说明", "schema": {"type": "integer"}},
+            ]}}},
+        }
+        right = {
+            "paths": {"/a": {"get": {"parameters": [
+                {"name": "page", "description": "新说明", "schema": {"type": "integer"}},
+            ]}}},
+        }
+        self.assertEqual(self.module.diff_snapshots(left, right)["operationsChanged"], [])
+
     def test_property_named_title_is_compared(self):
         left = {
             "paths": {},

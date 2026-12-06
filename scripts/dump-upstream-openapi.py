@@ -325,7 +325,9 @@ def signature(node, name_map=False):
             result[key] = signature(value, name_map=key in NAME_MAP_KEYS)
         return result
     if isinstance(node, list):
-        return [signature(item, name_map=name_map) for item in node]
+        # 列表项是值而不是名字；即使外层是名字映射（例如 parameters 列表），
+        # 也不能把 name_map 带进元素，否则元素里的 description 会被当成字段名保留。
+        return [signature(item, name_map=False) for item in node]
     return node
 
 

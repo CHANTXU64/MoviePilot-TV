@@ -10,6 +10,20 @@
 
 契约检查不再读取运行中后端的 `/api/v1/openapi.json`，也不再要求后端开启 API 文档：上游改了什么用 `scripts/dump-upstream-openapi.py` 从 MoviePilot 源码 tag 生成快照离线比对（见 `docs/backend-version-compatibility.md`「上游 OpenAPI 快照对比」与 `docs/upstream-openapi-matrix.md`）。检查规则本身（解析、分级、基线比较）仍由 `OpenAPIContractOfflineTests` 覆盖，走普通 CI，不访问真实后端。
 
+### 用上游快照做契约核对
+
+拿到 `scripts/dump-upstream-openapi.py` 生成的快照后，可以不连后端直接跑一次 TV 契约检查：
+
+```sh
+MOVIEPILOT_COMPAT_UPSTREAM_SNAPSHOT=.upstream-contracts/openapi-v3.3.1.json \
+MOVIEPILOT_COMPAT_UPSTREAM_BASELINE=.upstream-contracts/openapi-v3.3.0.json \
+python3 scripts/test-tvos.py --runtime 27.2 \
+  --only-testing MoviePilot-TV-Tests/UpstreamContractSnapshotTests
+```
+
+- 不提供 `MOVIEPILOT_COMPAT_UPSTREAM_SNAPSHOT` 时整体跳过，所以它不会变成 CI 的隐性依赖；省略基线时用仓库里的 `openapi-baseline.json`。
+- failure 和 review 都会判失败，用来逼人复核新版本带来的字段变化。实测 v3.3.1 相对 v3.3.0 会报 6 条 review（`MetaInfo.content_variant` 等新增可选字段）；同版本自比为 0。
+
 配置完成后，通过临时测试模拟器运行只读套件：
 
 ```sh
