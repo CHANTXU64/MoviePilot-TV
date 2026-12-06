@@ -2631,62 +2631,33 @@ final class PlaybackCoordinatorTests: XCTestCase {
     return session
   }
 
-  /// FFmpeg 打开 MKV 时遇到解不开的封装压缩（zlib 压缩轨）报的错误。FFmpeg 只说解不开，不说是哪条轨道。
-  private func recordUnsupportedTrackEncoding(in session: PlaybackSession) {
+  /// FFmpeg 打开 MKV 时遇到没编进来的封装压缩（zlib 压缩轨）报的错误。字幕轨由引擎自己解压，这行只进日志。
+  private func recordCompressedSubtitleTrackWarning(in session: PlaybackSession) {
     session.recordEngineLog("[matroska,webm @ 0x10a8c4000] Unsupported encoding type")
   }
 
-  func testDecodeFailureAfterCompressedTrackWarningSaysSoInsteadOfBlamingTheNetwork() async throws {
-    // 这版 FFmpeg 没编 zlib：画面和声音压缩了的 MKV 解不出来。FFmpeg 先报解不开，之后系统播放器解码失败。
-    let coordinator = makeCoordinator(makeService())
-    let session = try await startEpisodeSession(coordinator)
-    recordUnsupportedTrackEncoding(in: session)
-    session.handleCurrent(
-      .failed(
+  func testCompressedSubtitleTrackWarningDoesNotChangeTheFailureMessage() async throws {
+    // 字幕轨的 zlib 压缩由引擎解压，FFmpeg 仍会报这行；播放失败要按错误类别说，不能归因到 zlib。
+    // 逐类覆盖旧实现会改写的失败类别：换条目或换播放器时，晚到的旧逻辑不能把提示带回来。
+    let failures: [(PlaybackFailure, String)] = [
+      (
         PlaybackFailure(
           kind: "nativeItemFailed", underlyingDomain: "AVFoundationErrorDomain", underlyingCode: -11821,
-          message: "Cannot Decode")))
+          message: "Cannot Decode"), PlaybackFailureMessage.formatUnsupported
+      ),
+      (PlaybackFailure(kind: "softwarePipelineFailed", message: ""), PlaybackFailureMessage.decodeFailed),
+      (PlaybackFailure(kind: "audioBridgeProducedNoOutput", message: ""), PlaybackFailureMessage.audioUndecodable),
+    ]
+    for (failure, expected) in failures {
+      let coordinator = makeCoordinator(makeService())
+      let session = try await startEpisodeSession(coordinator)
+      recordCompressedSubtitleTrackWarning(in: session)
+      session.handleCurrent(.failed(failure))
 
-    XCTAssertEqual(coordinator.failure?.message, "有轨道用了 zlib 压缩，无法解码，请用媒体服务器 App")
-    XCTAssertNil(coordinator.session, "播放失败后结束会话")
-  }
-
-  func testCompressedTrackWarningOnlyExplainsDecodeFailures() {
-    // 解不开的压缩轨只会让解码失败；打不开片源、服务器拒绝、网络中断另有原因，照常按类别说。
-    let zlib = "有轨道用了 zlib 压缩，无法解码，请用媒体服务器 App"
-    func message(_ kind: String, domain: String? = nil) -> String {
-      PlaybackSession.failureMessage(
-        for: PlaybackFailure(kind: kind, underlyingDomain: domain, message: ""), sawUnsupportedTrackEncoding: true)
+      XCTAssertEqual(coordinator.failure?.message, expected, "失败类别：\(failure.kind ?? "nil")")
+      XCTAssertFalse(coordinator.failure?.message.contains("zlib") ?? true, "不能归因到 zlib")
+      XCTAssertNil(coordinator.session, "播放失败后结束会话")
     }
-    XCTAssertEqual(message("softwarePipelineFailed"), zlib)
-    XCTAssertEqual(message("nativeItemFailed"), zlib)
-    XCTAssertEqual(message("audioBridgeProducedNoOutput"), zlib)
-    XCTAssertEqual(message("nativeItemFailed", domain: NSURLErrorDomain), PlaybackFailureMessage.sourceInterrupted)
-    XCTAssertEqual(message("sourceRefused"), PlaybackFailureMessage.sourceRefused)
-    XCTAssertEqual(message("sourceOpenFailed", domain: NSURLErrorDomain), PlaybackFailureMessage.sourceUnreachable)
-    XCTAssertEqual(message("dolbyVisionRequiresHardware"), PlaybackFailureMessage.dolbyVisionUnavailable)
-    XCTAssertLessThanOrEqual(zlib.count, 30, "提示在全局通知里单行显示")
-  }
-
-  func testFailuresWithoutCompressedTrackWarningUseTheCategoryMessage() async throws {
-    XCTAssertEqual(
-      PlaybackSession.failureMessage(
-        for: PlaybackFailure(kind: "softwarePipelineFailed", message: ""), sawUnsupportedTrackEncoding: false),
-      PlaybackFailureMessage.decodeFailed, "没看到解不开的压缩轨时不猜原因，按错误类别说")
-
-    // 上一集报过解不开的压缩轨，换到下一集后不再算到它头上。
-    let coordinator = makeCoordinator(makeService())
-    let session = try await startEpisodeSession(coordinator)
-    recordUnsupportedTrackEncoding(in: session)
-    var result: PlaybackCoordinator.SwitchResult?
-    coordinator.switchItem(to: "e2", startPosition: 0, in: session) { result = $0 }
-    await coordinator.switchTaskForTesting?.value
-    guard case .switched = result else { return XCTFail("应切到下一集，实际 \(String(describing: result))") }
-    var received: [String] = []
-    session.onFailure = { received.append($0) }
-    session.handleCurrent(.failed(PlaybackFailure(kind: "softwarePipelineFailed", message: "")))
-    XCTAssertEqual(received, [PlaybackFailureMessage.decodeFailed])
-    coordinator.endCurrentSession()
   }
 
   func testReportsOfOnePlaybackAreSentInOrderWithEventNames() async throws {
