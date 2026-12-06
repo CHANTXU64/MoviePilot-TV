@@ -32,12 +32,9 @@ BACKEND_SUITES = (
     "BackendCompatibilitySideEffectTests",
 )
 
-# 同一分支后续 Push（增量没碰 Top Shelf）时用 --skip-top-shelf 跳过这个域。8 个套件 197 个
-# 用例，实测占测试段 127 秒。这些套件不只覆盖 Top Shelf 扩展：TopShelfLaunchBehaviorTests
-# 驱动 ContentViewModel 交接、ContentView/MainContentView、外部导航取消和昂贵弹窗；
-# TopShelfRefreshClientTests 会渲染 SystemView、CollectionDetailView 并走 MediaPreloader；
-# TopShelfSharedTests 在运行期校验 Configuration/ 里的 App Group、ATS 与 TopShelfURLScheme
-# 在主 App 和扩展两侧是否一致。碰这些路径、构建身份配置，或 merge/rebase 带来的累计改动时跑全套。
+# 同一分支后续 Push 且未改 Top Shelf 代码（TopShelfShared/、MoviePilot-TV-TopShelf/、TopShelf*）时，
+# 可用 --skip-top-shelf 跳过这 8 个套件（197 例，实测 127 秒）。首次 Push 跑全套；共享界面和配置等
+# 边缘影响由 PR CI 的全套验收兜底。
 TOP_SHELF_SUITES = (
     "TopShelfRefreshClientTests",
     "TopShelfLaunchBehaviorTests",

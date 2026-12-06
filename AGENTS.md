@@ -118,20 +118,13 @@ python3 scripts/test-tvos.py
 python3 scripts/test-tvos.py --full --runtime 27.2
 ```
 
-分支第一次 Push 用上面这条全套。同一分支后续 Push，如果这轮增量没碰 Top Shelf，可以加 `--skip-top-shelf` 跳过 8 个 Top Shelf 套件（197 个用例，实测 127 秒）：
+分支第一次 Push 用上面这条全套。同一分支后续 Push，只要没改 Top Shelf 相关代码（`TopShelfShared/`、`MoviePilot-TV-TopShelf/`、`TopShelf*`），可以直接加 `--skip-top-shelf` 跳过 8 个 Top Shelf 套件（197 个用例，实测 127 秒）：
 
 ```bash
 python3 scripts/test-tvos.py --full --runtime 27.2 --skip-top-shelf
 ```
 
-碰了下列任何位置时必须用不带这个参数的全套：
-
-- `TopShelfShared/`、`MoviePilot-TV-TopShelf/`，以及 `MoviePilot-TV/` 下所有 `TopShelf*`（`Services/` 和 `ViewModels/` 都算）；
-- 交接与共享 UI：`ContentViewModel` 的外部打开、深链、切 Tab、冷启动，`ExploreViewModel` 源策略，`APIService` 会话与 `serverURL` 持久化，`ContentView`/`MainContentView`、`ImageNavigationDestination`、`CancelOnExternalNavigation`、`PageImageLifecycle`、`MediaPreloader`、`SystemView`、`CollectionDetailView`、`CostlyModal`；
-- 构建与身份配置：`Configuration/`（App Group、ATS、`TopShelfURLScheme` 对应的 Info.plist 与 entitlements）和 `MoviePilot-TV.xcodeproj` 的身份设置——`TopShelfSharedTests` 会在运行期核对主 App 与扩展两侧是否一致；
-- 判断依据是「上次全套通过的点 → 当前 HEAD」的累计 diff；merge 或 rebase 带进上游改动时不能只看本轮提交，拿不准就跑全套。
-
-`--skip-top-shelf` 只接受单版本，三版本矩阵仍然跑全套。
+共享界面和配置等边缘影响由 PR CI 的全套验收兜底。`--skip-top-shelf` 只接受单版本，三版本矩阵仍然跑全套。
 
 改动涉及渲染、布局、调度、播放或系统版本门禁时，去掉 `--runtime` 加跑三版本矩阵：`--full` 在 **tvOS 18.5、26.5、最新已安装的 27.x** 上运行完整验证，**默认逐个版本串行运行**：一个版本跑完、删掉自己的模拟器后再开始下一个。这样消除并行资源争用——两套编译加两个模拟器会争用 CPU/GPU，导致离屏字幕渲染（`ImageRenderer`）画空或度量漂移、基于 `Task.yield` 的调度用例竞态、模拟器启动失败，矩阵长期无法干净跑完。跑三版本矩阵时，开始前必须确认三个 runtime 都可用，缺少任何一个就报错，不允许悄悄退化成只跑最新版本。多版本矩阵的依赖只解析一次（放在建任何模拟器之前），每个版本使用独立的 `tvos-<版本>` 构建目录，避免争用 `build.db`。某一版本的依赖解析、Debug 构建或 Testing 宿主构建失败时停止后续版本；只有测试执行阶段的普通离线用例失败才跑完其余版本并汇总。取消会停掉本次已经启动的版本，后续版本不再开始。每个版本单独创建临时 Apple TV 模拟器，按本次返回的 UDID 执行构建和测试；成功、失败或取消后只关闭并删除自己创建的设备。不要用日常模拟器的名称或 UDID 执行测试，也不要使用 `erase`、`shutdown all` 或 `delete all`。需要提速时加 `--parallel` 改回最多两个版本同时运行（接受上述抖动风险）；`--serial` 已是默认，保留以兼容旧命令。
 
@@ -199,7 +192,7 @@ PR CI 只执行 Simulator 构建、测试和脚本回归，不编译或打包发
 在真实开发环境中：
 
 1. 日常修改不自动运行全量；只有用户明确要求 Push 后，才进入推送前完整验证。用户查看效果期间优先保障日常 Xcode 可用，不并发占用其构建目录。
-2. 用户明确要求 Push Swift / tvOS 修改时，运行上方 `python3 scripts/test-tvos.py --full --runtime <最新版本>` 完成依赖解析、Simulator 完整构建和测试；单版本定向验证不能替代这一步。分支第一次 Push 与碰到 Top Shelf 相关路径时必须用全套；同一分支后续 Push 未碰 Top Shelf 时可加 `--skip-top-shelf`。改动涉及渲染、布局、调度、播放或系统版本门禁时，去掉 `--runtime` 加跑三版本矩阵（该矩阵不接受 `--skip-top-shelf`）。只要求提交（commit）时，只做默认单版本构建或相关用例验证，不跑 `--full`。发布专属的版本信息改动除外：先看业务提交和对应 PR CI，已经通过时只跑上一节的 `AppChangelogTests`，并按实际范围汇报。对不上已通过的提交、CI 未通过，或还有其他代码改动时，仍跑 `--full`。
+2. 用户明确要求 Push Swift / tvOS 修改时，运行上方 `python3 scripts/test-tvos.py --full --runtime <最新版本>` 完成依赖解析、Simulator 完整构建和测试；单版本定向验证不能替代这一步。分支第一次 Push 或改了 Top Shelf 代码时必须用全套；同一分支后续 Push 未改 Top Shelf 时可加 `--skip-top-shelf`。改动涉及渲染、布局、调度、播放或系统版本门禁时，去掉 `--runtime` 加跑三版本矩阵（该矩阵不接受 `--skip-top-shelf`）。只要求提交（commit）时，只做默认单版本构建或相关用例验证，不跑 `--full`。发布专属的版本信息改动除外：先看业务提交和对应 PR CI，已经通过时只跑上一节的 `AppChangelogTests`，并按实际范围汇报。对不上已通过的提交、CI 未通过，或还有其他代码改动时，仍跑 `--full`。
 3. 对文档或 Prompt 修改，也应运行仓库可用的轻量检查；如果没有适用检查，必须说明“文档-only 变更，无可运行测试”。
 4. 单版本构建或定向测试失败时禁止提交；完整验收（默认单版本全套，跑三版本矩阵时按三版本）失败时禁止 Push。除非用户明确要求保留失败状态用于审查，并且提交说明中必须写清楚失败命令与失败原因。
 5. Commit 与 Push 前必须在最终回复或提交说明中列出实际运行过的命令和结果。
