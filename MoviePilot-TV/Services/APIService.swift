@@ -14,6 +14,8 @@ nonisolated enum APIError: Error {
   case confirmedForbidden(statusCode: Int, message: String?)
   case credentialsRejected
   case mfaUnsupported
+  /// 本机没有保存可登录的用户名或密码，请求还没发出就失败。
+  case credentialsUnavailable
   case unauthorized
   /// 后端版本还没读到或解析不了，无法安全选择订阅写回或按媒体删除的请求形状。
   case backendVersionUnavailable
@@ -38,6 +40,8 @@ extension APIError: LocalizedError {
       return "用户名或密码错误"
     case .mfaUnsupported:
       return "当前账号已开启 MFA，TV 端暂不支持"
+    case .credentialsUnavailable:
+      return "未找到保存的凭据"
     case .unauthorized:
       return "登录已失效"
     case .backendVersionUnavailable:
@@ -1914,7 +1918,7 @@ class APIService: ObservableObject {
     guard let storedUsername, let storedPassword,
       !storedUsername.isEmpty, !storedPassword.isEmpty
     else {
-      throw APIError.serverMessage("未找到保存的凭据")
+      throw APIError.credentialsUnavailable
     }
     let startingEpoch = session.epoch
     do {

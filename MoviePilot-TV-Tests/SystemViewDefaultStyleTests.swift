@@ -339,6 +339,33 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(viewModelSource.contains("guard !isRefreshing else { return }"))
   }
 
+  /// 刷新凭据的结果必须落在按钮那一行内，不能退回下方另起一行的「最近状态」。
+  func testRefreshCredentialOutcomeRendersInsideTheButtonRowInSource() throws {
+    let source = try Self.source(at: "MoviePilot-TV/Views/Pages/SystemView.swift")
+
+    // 结果有产出处，并且真的被按钮行引用（定义本身算一次，所以至少要出现两次）。
+    XCTAssertGreaterThanOrEqual(
+      source.components(separatedBy: "refreshCredentialValue").count - 1, 2,
+      "刷新结论必须有产出处和按钮行内的使用处")
+
+    // 旧的「最近状态」staticRow 必须已经移除，否则会出现两处结论。
+    XCTAssertFalse(source.contains("\"最近状态\""))
+
+    // 失败用现成的「图标 + 文本」标签表达，不再把「刷新失败」写成字。
+    XCTAssertTrue(source.contains("SheetInfoTag(systemImage: AppSymbol.failure"))
+
+    // 相对时间要跟时钟走；.everyMinute 固定在分钟边界，不会随 body 重算重新锚定。
+    XCTAssertTrue(source.contains("TimelineView(.everyMinute)"))
+
+    // 标题优先保宽只给这一行开；共享 row 的其它行仍是同优先级，动态长标题不会挤掉右侧状态。
+    XCTAssertTrue(source.contains("prioritizesTitle: true"))
+    XCTAssertTrue(source.contains(".layoutPriority(prioritizesTitle ? 1 : 0)"))
+
+    // VoiceOver 读不到左侧预览栏，失败的下一步要接到这一行的提示上。
+    XCTAssertTrue(source.contains(".accessibilityHint(refreshAccessibilityHint)"))
+    XCTAssertTrue(source.contains("return failure.guidance"))
+  }
+
   func testMissingPersistedFilterRuleDoesNotDisplayAsNoFilter() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/SystemView.swift")
 

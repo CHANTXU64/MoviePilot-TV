@@ -225,7 +225,8 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
     case .serverMessage, .authenticationChallenge, .confirmedForbidden, .unauthorized,
       .credentialsRejected, .decodingError, .mfaUnsupported:
       return true
-    case .gatewayStatus, .networkError, .invalidURL, .backendVersionUnavailable, .unknown, .none:
+    case .gatewayStatus, .networkError, .invalidURL, .backendVersionUnavailable, .unknown,
+      .credentialsUnavailable, .none:
       return false
     }
   }
