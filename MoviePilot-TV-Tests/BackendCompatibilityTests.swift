@@ -2062,67 +2062,6 @@ final class BackendSubtitleSearchSampleTests: XCTestCase {
 
 final class BackendCompatibilityReadOnlyTests: XCTestCase {
   @MainActor
-  func testReadOnlyOpenAPIContractCompatibility() async throws {
-    let config = try BackendCompatibilityConfig.loadOrSkip()
-
-    let service = APIService.shared
-    let snapshot = BackendServiceSnapshot.capture(service: service)
-    defer { snapshot.restore(to: service) }
-    service.baseURLForTesting = config.baseURL
-    service.tokenForTesting = nil
-    service.currentUserForTesting = nil
-
-    var verifiedBackendVersion: String?
-    do {
-      // OpenAPI 是否可用不能反过来证明后端身份；先从业务全局设置核实精确版本。
-      let settings = try await service.fetchSettings()
-      let backendVersion = try XCTUnwrap(
-        settings.BACKEND_VERSION?.nilIfBlank,
-        "\u{002F}system\u{002F}global 未返回 BACKEND_VERSION，不能判定 OpenAPI 404 的语义。"
-      )
-      verifiedBackendVersion = backendVersion
-      let status = BackendCompatibilityRegistry.current.status(for: backendVersion)
-      guard status == .registered else {
-        XCTFail(
-          "OpenAPI 检查前端点版本必须是已登记精确版本：\(backendVersion)，状态为 \(status.rawValue)。"
-        )
-        return
-      }
-
-      let fetched = try await OpenAPIContractSupport.fetchOpenAPI(baseURL: config.baseURL)
-      let baseline = try OpenAPIContractSupport.loadDocument("openapi-baseline.json")
-      let exceptions = try OpenAPIContractSupport.loadExceptions()
-      let report = OpenAPIContractChecker.check(
-        live: fetched.document,
-        baseline: baseline,
-        catalog: TVAPIContractCatalog.operations(backendVersion: backendVersion),
-        exceptions: exceptions,
-        sourceGaps: TVAPIContractSourceScanner.coverageGaps()
-      )
-      print(report.formattedDescription)
-      print(
-        "OpenAPI contract backend version=\(fetched.version ?? "unknown"); document title=\(fetched.document.title ?? "unknown")"
-      )
-      if report.hasBlockingFindings {
-        XCTFail(report.formattedDescription)
-      }
-    } catch let skip as XCTSkip {
-      throw skip
-    } catch {
-      if case let OpenAPIFetchError.httpStatus(statusCode, isJSON) = error,
-        statusCode == 404, isJSON
-      {
-        let version = verifiedBackendVersion ?? "unknown"
-        XCTFail(
-          "\(version) 的 OpenAPI 文档端点返回 JSON 404。兼容检查要求开启 API 文档，不能跳过。"
-        )
-        return
-      }
-      XCTFail("OpenAPI 契约检查未完成，不能当作通过：\(error)")
-    }
-  }
-
-  @MainActor
   func testReadOnlySystemEnvCompatibility() async throws {
     try await withReadOnlyBackend(requiring: ["/system/env"]) { service, config in
       await runBackendCompatibilityStep(

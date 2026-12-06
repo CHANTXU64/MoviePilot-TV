@@ -8,7 +8,7 @@
 
 真实后端兼容测试分为只读套件和副作用套件。副作用套件默认关闭；只有显式设置 `MOVIEPILOT_COMPAT_ENABLE_SIDE_EFFECTS=true` 才会触发订阅搜索、原参数保存订阅、暂停/恢复订阅、重置订阅、手动重新整理和 AI 重新整理等真实后台动作。字幕下载另外要求 `MOVIEPILOT_COMPAT_TEST_SUBTITLE_DOWNLOAD=true`，总开关打开时它仍然默认关闭。
 
-只读套件还包含独立的 OpenAPI 契约检查：对配置的同一个后端读取一次 `GET {baseURL}/api/v1/openapi.json`，核对 TV 已用接口的路径、方法、参数、必填性和响应结构，并输出覆盖缺口与待审查变更。它不执行保存、删除、下载等写操作，也不能代替真实调用测试。读取失败、返回登录页或遇到暂不支持的 schema 记为该项失败，不会改走公共文档站。已确认兼容的 OpenAPI 基线保存在 `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`；发现差异后必须经审查再更新基线，测试本身不会自动覆盖。解析、分级和基线比较的离线用例走普通 CI，不访问真实后端。
+契约检查不再读取运行中后端的 `/api/v1/openapi.json`，也不再要求后端开启 API 文档：上游改了什么用 `scripts/dump-upstream-openapi.py` 从 MoviePilot 源码 tag 生成快照离线比对（见 `docs/backend-version-compatibility.md`「上游 OpenAPI 快照对比」与 `docs/upstream-openapi-matrix.md`）。检查规则本身（解析、分级、基线比较）仍由 `OpenAPIContractOfflineTests` 覆盖，走普通 CI，不访问真实后端。
 
 配置完成后，通过临时测试模拟器运行只读套件：
 
@@ -31,7 +31,7 @@ python3 scripts/test-tvos.py --include-backend-tests \
 
 图片巡检尤其要遵守这一点。TV 图片请求失败时，测试应按 MP Web 的图片 URL 规则生成等价请求；若 Web 等价请求也失败，或原始图片值为空、非可请求 URL，导致 Web 本来也没有可下载图片，则应计入 Web 对齐失败并继续。只有 MP Web 等价图片能正常获取，而 TV 端图片失败，才应判定为 TV 端兼容问题。
 
-GitHub CI 没有真实后端账号，`ci.yml` 通过标准入口显式跳过只读、权限行为和副作用三个真实后端套件。真实后端兼容测试应在本机或用户指定的带后端配置环境中运行。OpenAPI 离线契约测试属于普通 XCTest，CI 会运行；针对真实实例的 `testReadOnlyOpenAPIContractCompatibility` 仍留在只读套件内，随真实后端配置执行。
+GitHub CI 没有真实后端账号，`ci.yml` 通过标准入口显式跳过只读、权限行为和副作用三个真实后端套件。真实后端兼容测试应在本机或用户指定的带后端配置环境中运行。OpenAPI 契约的规则测试属于普通 XCTest，CI 会运行；它不读取任何真实实例。
 
 ## 真实后端只读套件
 
@@ -85,20 +85,19 @@ python3 scripts/test-tvos.py --include-backend-tests \
 
 MoviePilot v3.1.2 新增手动资源分页参数，TV 从 v3.1.2-1 起使用。`testReadOnlyResourceTitlePagingCompatibility` 和 `testReadOnlyResourceMediaPagingCompatibility` 分别通过生产 `APIService.readResourceSearchPage` 和 `ResourceSearchPage` 验证两个 SSE 端点：第 0 页完整最终包、分块顺序与总数、`sources` 的不透明来源、页号和 `can_continue`，再选择一个成功来源读取下一页并原页重试。若所有成功来源均已结束，则仅验证该来源第 0 页重试，并在日志中明确续页未覆盖；下一页合法空结果不算失败。测试使用已有的 `MOVIEPILOT_COMPAT_TEST_RESOURCE_SEARCH_STREAMS` 开关，两个入口各自要求配置标题查询、媒体 ID，单次请求最多等待 180 秒。它们不验证完整页面交互，不触发下载或订阅，但会访问站点并更新后端搜索缓存和上次搜索记录。
 
-仅运行这次新增的分页检查及 OpenAPI 检查：
+仅运行这次新增的分页检查：
 
 ```sh
 MOVIEPILOT_COMPAT_ENABLE_SIDE_EFFECTS=false python3 scripts/test-tvos.py --include-backend-tests \
   --only-testing MoviePilot-TV-Tests/BackendCompatibilityReadOnlyTests/testReadOnlyResourceTitlePagingCompatibility \
-  --only-testing MoviePilot-TV-Tests/BackendCompatibilityReadOnlyTests/testReadOnlyResourceMediaPagingCompatibility \
-  --only-testing MoviePilot-TV-Tests/BackendCompatibilityReadOnlyTests/testReadOnlyOpenAPIContractCompatibility
+  --only-testing MoviePilot-TV-Tests/BackendCompatibilityReadOnlyTests/testReadOnlyResourceMediaPagingCompatibility
 ```
 
-OpenAPI 清单按 `/system/global` 返回的后端版本选择搜索参数；v3.1.2-1 及以上核对 `manual_paging`（布尔）、`page`（整数）和 `source`（字符串），旧版仍按 TV 实际使用的旧协议检查。OpenAPI 不能描述完整 SSE 事件，事件契约由上述真实调用测试验证。
+v3.1.2-1 及以上使用 `manual_paging`（布尔）、`page`（整数）和 `source`（字符串），旧版仍按 TV 实际使用的旧协议检查。OpenAPI 不能描述完整 SSE 事件，事件契约由上述真实调用测试验证。
 
 分页用例属于固定的只读套件，新后端版本无需另加一份测试。开启 SSE 检查且后端支持分页时，缺少标题查询或媒体 ID 会明确失败，不能以跳过代替覆盖。关闭该开关或连接旧后端仍会按说明跳过分页项；普通离线/CI 测试继续不访问真实后端。测试脚本将命令行 `MOVIEPILOT_COMPAT_*` 覆盖传入 XCTest，包括外部配置路径和副作用关闭开关，不改写工作区的 `.env.compatibility`。
 
-兼容测试要求 OpenAPI 文档可用。`/api/v1/openapi.json` 返回 404、401、HTML 或畸形响应时，该项失败，不再因后端默认关闭 `API_DOCS_ENABLE` 而跳过。运行前需要在 MoviePilot 设置中打开 API 文档。只读测试各步骤保留当前登录会话的资源 Cookie，以便 SSE 使用与 Web 一致的认证；切换账号时不沿用上一账号 Cookie。
+只读测试各步骤保留当前登录会话的资源 Cookie，以便 SSE 使用与 Web 一致的认证；切换账号时不沿用上一账号 Cookie。
 
 如果在独立 worktree 中运行测试，可以用 `MOVIEPILOT_COMPAT_ENV_FILE=/absolute/path/.env.compatibility` 指向已有配置文件；命令行环境变量会覆盖配置文件中的同名值。`MOVIEPILOT_COMPAT_ENABLE_SIDE_EFFECTS=false` 时会强制关闭所有副作用子项，即使配置文件中某个 `MOVIEPILOT_COMPAT_TEST_*` 仍为 `true`，也不会发起真实后台动作；这只是总开关的关闭优先级，不是禁止副作用测试，副作用套件仍可在明确接受真实后台影响时启用。
 

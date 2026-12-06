@@ -29,7 +29,6 @@ enum OpenAPIFindingKind: String, Equatable, CaseIterable {
   case unusedEndpoint
   case coverageGap
   case unverifiedSchema
-  case fetchFailed
   case catalogMissing
 }
 
