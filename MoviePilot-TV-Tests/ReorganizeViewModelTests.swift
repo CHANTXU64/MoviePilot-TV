@@ -607,7 +607,7 @@ final class ReorganizeViewModelTests: XCTestCase {
 
     for (version, expectsCross) in [
       (Optional<String>.none, false), ("unknown", false), ("v3.2.18", false),
-      ("v3.3.0", true), ("v3.3.1", true),
+      ("v3.3.0", true), ("v3.3.2", true),
     ] {
       service.settings = GlobalSettings(BACKEND_VERSION: version)
       viewModel.selectTargetPath("")

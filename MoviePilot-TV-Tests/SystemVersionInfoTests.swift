@@ -9,7 +9,7 @@ final class SystemVersionInfoTests: XCTestCase {
     XCTAssertEqual(AppVersionInfo.displayAppVersion(shortVersion: "   "), "未知")
     XCTAssertEqual(AppVersionInfo.displayAppVersion(shortVersion: nil), "未知")
     XCTAssertEqual(AppVersionInfo.minimumCompatibleMoviePilotVersion, "v2.15.6")
-    XCTAssertEqual(AppVersionInfo.latestCompatibleMoviePilotVersion, "v3.3.0")
+    XCTAssertEqual(AppVersionInfo.latestCompatibleMoviePilotVersion, "v3.3.1")
   }
 
   func testProductionRegistryListsSourceReviewedVersions() {
@@ -21,7 +21,7 @@ final class SystemVersionInfoTests: XCTestCase {
         "v3.1.4", "v3.1.6", "v3.1.7", "v3.1.8", "v3.1.9", "v3.2.0", "v3.2.1", "v3.2.2", "v3.2.3",
         "v3.2.4", "v3.2.5", "v3.2.6", "v3.2.7", "v3.2.8", "v3.2.9",
         "v3.2.10", "v3.2.11", "v3.2.12", "v3.2.13", "v3.2.14",
-        "v3.2.15", "v3.2.16", "v3.2.17", "v3.2.18", "v3.3.0",
+        "v3.2.15", "v3.2.16", "v3.2.17", "v3.2.18", "v3.3.0", "v3.3.1",
       ]
     )
     for version in BackendCompatibilityRegistry.current.versions {
@@ -99,7 +99,8 @@ final class SystemVersionInfoTests: XCTestCase {
       ("v3.2.16-1", .unregistered), ("v3.2.17", .registered), ("3.2.17", .registered),
       ("v3.2.17-1", .unregistered), ("v3.2.18", .registered), ("3.2.18", .registered),
       ("v3.2.18-1", .unregistered), ("v3.3.0", .registered), ("3.3.0", .registered),
-      ("v3.3.0-1", .newerThanRegistry), ("v3.2.1-beta", .unparseable),
+      ("v3.3.0-1", .unregistered), ("v3.3.1", .registered), ("3.3.1", .registered),
+      ("v3.3.1-1", .newerThanRegistry), ("v3.2.1-beta", .unparseable),
       ("v4.0.0", .newerThanRegistry),
     ]
     for (version, status) in cases {
@@ -126,8 +127,8 @@ final class SystemVersionInfoTests: XCTestCase {
     XCTAssertNil(BackendVersionStatusText.line(for: "v3.2.14"))
     XCTAssertNil(BackendVersionStatusText.line(for: nil))
     XCTAssertNil(BackendVersionStatusText.line(for: "   "))
-    XCTAssertEqual(BackendVersionStatusText.line(for: "v3.3.1"),
-      "当前连接的是较新的 MoviePilot v3.3.1，可能有兼容性问题")
+    XCTAssertEqual(BackendVersionStatusText.line(for: "v3.3.2"),
+      "当前连接的是较新的 MoviePilot v3.3.2，可能有兼容性问题")
     XCTAssertEqual(BackendVersionStatusText.line(for: "v3.0.8"),
       "当前连接的 MoviePilot v3.0.8 未经测试，可能有兼容性问题")
     XCTAssertEqual(
