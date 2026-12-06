@@ -22,7 +22,7 @@ python3 scripts/test-tvos.py --runtime 27.2 \
 ```
 
 - 不提供 `MOVIEPILOT_COMPAT_UPSTREAM_SNAPSHOT` 时整体跳过，所以它不会变成 CI 的隐性依赖；省略基线时用仓库里的 `openapi-baseline.json`。
-- 入口会校验快照同目录的 `provenance-<tag>.json`（sha256 与 tag），来路不明或被改过的快照直接失败；手动指定的基线文件不校验。
+- 入口要求 live 快照按 `openapi-<tag>.json` 命名，并校验同目录的 `provenance-<tag>.json`（sha256、tag 与文档 `info.version`），来路不明、改名或被改过的快照直接失败；手动指定的基线文件不校验。
 - failure 和 review 都会判失败，用来逼人复核新版本带来的字段变化。实测 v3.3.1 相对 v3.3.0 会报 6 条 review（`MetaInfo.content_variant` 等新增可选字段）；同版本自比为 0。
 
 契约检查只核对声明，不证明运行行为一定兼容。自定义 Response、权限实际执行、字段间业务约束、SSE 结束语义，以及“保存成功后是否正确启用订阅”等，仍由原有真实调用测试覆盖。分级规则：

@@ -24,9 +24,9 @@ python3 scripts/dump-upstream-openapi.py --tag v3.3.0 --tag v3.2.18
 python3 scripts/dump-upstream-openapi.py --diff v3.2.18 v3.3.0 --filter storage
 ```
 
-- 快照写到 `.upstream-contracts/`（已被 Git 忽略），每份附 `provenance-<tag>.json` 记录 tag、commit、`sha256`、path/schema 数量。MoviePilot 是 GPL-3.0，派生文档不签入 CC0 仓库。
+- 历史多版本快照写到 `.upstream-contracts/`（已被 Git 忽略），每份附 `provenance-<tag>.json` 记录 tag、commit、`sha256`、path/schema 数量，不随仓库签入；仓库仅保留一份最新单版本契约基线 `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json` 供离线测试使用。
 - 前置条件：本地 `../MoviePilot` 有 `.venv` 或 `venv`，且能借到一个 `app/application/site/sites.*.so`（该模块是 Cython 编译产物，git 里只有 `.pyi`）。它只影响运行期逻辑，不参与路由与 schema 定义。
-- `--diff` 比较路径、方法、`components` 全部子项（含安全方案、公共参数、请求体）和顶层 `security`；只忽略处在 schema 关键字位置的展示元数据（`description`/`title`/`examples` 等），报路径与方法的新增/移除、类型/可空/必填/默认值和 `deprecated` 变化；`properties` 里同名的业务字段照常比较。`--filter` 按对象名（路径/`schema` 名）过滤，不看属性名。加了 `--fail-on-difference` 时存在结构差异就以 1 退出，可用于脚本或 CI。
+- `--diff` 比较路径、方法、`components` 全部子项（含安全方案、公共参数、请求体）和顶层 `security`；只忽略处在 schema 关键字位置的展示元数据（`description`/`title`/`examples` 等），报路径与方法的新增/移除、类型/可空/必填/默认值和 `deprecated` 变化；`properties` 里同名的业务字段照常比较。`--filter` 按对象名（路径/`schema`/组件名）过滤，不看属性名，启用时跳过顶层 `security`。加了 `--fail-on-difference` 时存在结构差异就以 1 退出，可用于脚本或 CI。
 - 边界：这只能证明**接口定义层**是否兼容。语义层面的坑（例如同类型多实例存储下旧代码落错实例）不会体现在 schema 里，仍要靠版本门禁或行为用例判断。
 - 已生成的逐版差异见 `docs/upstream-openapi-matrix.md`。仓库里的契约基线已刷新到 v3.3.1；再登记新版本时用最新快照替换 `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`，并同步 `OpenAPIContractOfflineTests` 里钉住的版本号。
 
@@ -87,7 +87,7 @@ python3 scripts/dump-upstream-openapi.py --diff v3.2.18 v3.3.0 --filter storage
 | v3.3.0 | 22de9825a2f700e3fa56217eec10420a4675c6e7 | v3.3.0 | 存储全链路改为多实例并以实例 ID 为准（旧类型别名等价配置首实例），正在观看与媒体库列表严格使用个人绑定令牌、允许无密码绑定，新增 `/mediaserver/chapter-image`、`/storage/instances`、`/mcp/keys`，代理流透传客户端 UA、推送通知带来源图标、工作流分享缓存 60s TTL。TV 已改用实例引用提交整理目标并同步转移历史显示；新增接口无 TV 入口 |
 | v3.3.1 | b7ceb95d48e3b3bb8f44b9f69d63cb1f0fdb3c74 | v3.3.1 | 存储快照别名校验修正、非 ASCII 类型补确定性实例 ID，整理前解析存储别名；`/media/status` 增加 TMDB 关系回退；`MetaInfo` 新增可选 `content_variant`；用户全局设置新增 `APP_RESOURCE_SEARCH_ENABLE`；其余为订阅/搜索/识别性能修复。TV 已用接口与字段未变 |
 
-v3.2.10 的源码核对以当前 v3.2.9 标签 `b186df432` 为基准；表中 v3.2.9 的 `195747fae` 是首次登记时的标签提交，官方后来前移，差异见上文单集试看说明。
+v3.2.10 的源码核对以当前 v3.2.9 标签 `b186df432` 为基准；表中 v3.2.9 的 `195747fae` 是首次登记时的标签提交，官方后来前移，差异见上文单集试看说明。同理，表中 v3.3.0 的 `22de9825a` 为 2026-12-03 首次登记时的标签提交，官方后来前移至 `39e6617a9`（纳入了 9 个后续修复/维护提交，包含下节 v3.3.1 记录的存储别名修正、`/media/status` 回退与 `APP_RESOURCE_SEARCH_ENABLE`，未改变 TV 已用 HTTP 契约；`docs/upstream-openapi-manifest.json` 记录的是前移后的 `39e6617a9`；若后续按版本门禁接入 `APP_RESOURCE_SEARCH_ENABLE`，仍须以 `v3.3.1` 为起点以兼容早期 `v3.3.0` 构建）。
 
 订阅数据结构（`app/schemas/subscribe.py`）在 v3.0.4 到 v3.1.0 之间一致。保存订阅的写回规则写在 `SubscriptionWriteDTO.swift` 的注释和 `docs/subscription-compatibility-checklist.md` 中。
 

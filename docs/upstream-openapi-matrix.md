@@ -10,9 +10,9 @@
 - `其它组件` 统计 `components` 里除 `schemas` 之外的部分（安全方案、公共参数、请求体等）以及顶层 `security` 的变化。认证方案改一个 header 名就会影响所有请求，所以这部分宁可多报也不能漏。
 - `改 schema` 只统计类型、可空、必填、默认值这类结构变化，纯文案改动不计。
 - 最后一列只列与本项目关系最大的存储/整理相关对象。
-- 快照不签入仓库：MoviePilot 是 GPL-3.0，生成物体积也大，只在本地产出。每份快照旁的 `provenance-<tag>.json` 记录实际解析到的 commit 与 sha256；`--diff` 与 Swift 快照入口读取时都会校验 sha256 与版本，来路不明或被改过的快照直接判失败。
+- 历史多版本快照不签入仓库，只在本地产出（仓库只保留一份最新单版本契约基线 `openapi-baseline.json` 供离线测试使用）。每份快照旁的 `provenance-<tag>.json` 记录实际解析到的 commit 与 sha256；`--diff`、`--write-manifest` 与 Swift 快照入口读取时都会校验 sha256、tag 与文档 `info.version`，来路不明、改名或被改过的快照直接判失败。
 - 每个版本的来源（tag / commit / sha256 / 规模）汇总在 `docs/upstream-openapi-manifest.json`，由 `--write-manifest` 生成；用例或矩阵需要追溯时看这份清单，不看本地缓存。
-- 上游把 `v3.2.9` 标签前移过（`195747fae` → `b186df432`）。本页 `v3.2.9` 用的是前移后的构建；如果你手上的实例是早期构建，同一版本号的接口可能与这里不同。
+- 上游把 `v3.2.9` 标签前移过（`195747fae` → `b186df432`），也把 `v3.3.0` 标签前移过（`22de9825a` → `39e6617a9`，追加了 9 个修复/维护提交，包含 `APP_RESOURCE_SEARCH_ENABLE` 与 `/media/status` TMDB 回退，但未改变 HTTP OpenAPI schema）。本页与 `docs/upstream-openapi-manifest.json` 使用的都是前移后的构建；如果你手上的实例是早期构建，同一版本号的接口或行为可能与这里不同。
 
 ## 矩阵
 
@@ -77,7 +77,7 @@
 
 这说明契约检查只能抓住"破坏性"改动——路径消失、必有参数新增、类型/可空性反转。像 `storage` 从"类型"扩展为"实例 ID 或旧类型别名"这种**向后兼容的语义扩展**，schema 上仍然成立，检查器没有理由报错。
 
-仓库里提交的基线已刷新到 **v3.3.1**（由 `--tag v3.3.1` 生成，2026-12-06），默认对照对象就是它。刷新前用旧基线（v3.0.8）重放得到的 4 个 failure 与 85 个 review 已逐类裁决，记录在 `docs/upstream-openapi-baseline-review.md`。旧基线停在 2026-10-23 的 v3.0.8，跨了十几个版本才刷新一次，因此会产生大量相对旧基线的累积发现——这正是要按版本推进基线的原因。以后登记新版本时，用最新快照替换 `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`，并同步 `OpenAPIContractOfflineTests` 里钉住的基线版本号。
+仓库里提交的基线已刷新到 **v3.3.1**（由 `--tag v3.3.1` 生成后按紧凑单行格式保存，2026-12-06；JSON 结构与 `.upstream-contracts/openapi-v3.3.1.json` 完全一致，因去掉空白分隔字节 sha256 与清单不同），默认对照对象就是它。刷新前用旧基线（v3.0.8）重放得到的 4 个 failure 与 85 个 review（路径匹配修复后为 1 个 failure 与 84 个 review）已逐类裁决，记录在 `docs/upstream-openapi-baseline-review.md`。旧基线停在 2026-10-23 的 v3.0.8，跨了十几个版本才刷新一次，因此会产生大量相对旧基线的累积发现——这正是要按版本推进基线的原因。以后登记新版本时，用最新快照替换 `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`，并同步 `OpenAPIContractOfflineTests` 里钉住的基线版本号。
 
 ## 重跑
 

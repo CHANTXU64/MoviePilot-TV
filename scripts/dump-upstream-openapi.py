@@ -8,8 +8,8 @@
 这样拿到的文档覆盖后端 `/api/v1/openapi.json` 的静态路由部分，可用于回答"上游这一版
 改了哪些接口/字段"。注意它是服务器文档的**真子集**：运行期安装的插件路由
 （`/api/v1/plugin/*`）不会出现在生成文档里，所以生成快照不要和"从服务器实抓的文档"
-互相做基线比较，否则插件路由会全部报成"移除路径"。快照写进 `.upstream-contracts/`
-（已被 Git 忽略）：MoviePilot 是 GPL-3.0，把派生文档签进 CC0 仓库没有意义。
+互相做基线比较，否则插件路由会全部报成"移除路径"。历史多版本快照写进 `.upstream-contracts/`
+（已被 Git 忽略），仓库只保留一份最新单版本契约基线供离线测试使用。
 
 已知约束：`app/application/site/sites` 是 Cython 编译模块，git 里只有 `.pyi` 存根。
 从本地 checkout 借一个已编译的 `.so` 即可导入；它只影响运行期逻辑，不参与路由与
@@ -20,6 +20,7 @@ schema 定义，所以快照仍然可信。没有可借的 `.so` 时加 `--sites
     python3 scripts/dump-upstream-openapi.py --tag v3.3.0
     python3 scripts/dump-upstream-openapi.py --tag v3.2.18 --tag v3.3.0
     python3 scripts/dump-upstream-openapi.py --diff v3.2.18 v3.3.0 --filter storage
+    python3 scripts/dump-upstream-openapi.py --write-manifest
 """
 
 import argparse
@@ -250,16 +251,24 @@ def dump_spec(tree, python):
 
 
 def validate_spec(spec, expected_version):
+    if not isinstance(spec, dict):
+        raise DumpError("OpenAPI 文档不是 JSON 对象")
     paths = spec.get("paths")
-    schemas = (spec.get("components") or {}).get("schemas")
+    components = spec.get("components")
+    if components is not None and not isinstance(components, dict):
+        raise DumpError("OpenAPI 文档的 components 不是 JSON 对象")
+    schemas = (components or {}).get("schemas")
     if not isinstance(paths, dict) or not paths:
         raise DumpError("生成的文档没有 paths，装配没生效")
     if not isinstance(schemas, dict) or not schemas:
         raise DumpError("生成的文档没有 components.schemas")
-    actual = (spec.get("info") or {}).get("version")
+    info = spec.get("info")
+    if info is not None and not isinstance(info, dict):
+        raise DumpError("OpenAPI 文档的 info 不是 JSON 对象")
+    actual = (info or {}).get("version")
     if expected_version and actual != expected_version:
         raise DumpError(
-            f"文档版本 {actual!r} 与 version.py 的 {expected_version!r} 不一致，拒绝写入快照"
+            f"文档版本 {actual!r} 与期望的 {expected_version!r} 不一致，拒绝使用快照"
         )
     return actual
 
@@ -276,8 +285,8 @@ def write_atomically(path, payload):
 
 
 def snapshot_path(tag):
-    if "/" in tag or "\\" in tag or ".." in tag:
-        raise DumpError(f"不支持的 tag 名（含路径分隔符或 ..）：{tag}")
+    if not tag or not tag.strip() or "/" in tag or "\\" in tag or ".." in tag:
+        raise DumpError(f"不支持的 tag 名（为空、含路径分隔符或 ..）：{tag!r}")
     return OUTPUT_DIR / f"openapi-{tag}.json"
 
 
@@ -403,7 +412,7 @@ def diff_snapshots(left, right, name_filter=None):
         left_section = left_components.get(section) or {}
         right_section = right_components.get(section) or {}
         if not isinstance(left_section, dict) or not isinstance(right_section, dict):
-            if signature(left_section) != signature(right_section):
+            if keep(section) and signature(left_section) != signature(right_section):
                 report["componentsChanged"].append(f"{section} 变化")
             continue
         for name in sorted(set(left_section) | set(right_section)):
@@ -415,7 +424,7 @@ def diff_snapshots(left, right, name_filter=None):
                 report["componentsChanged"].append(f"{section}/{name} 移除")
             elif signature(left_section[name]) != signature(right_section[name]):
                 report["componentsChanged"].append(f"{section}/{name} 变化")
-    if signature(left.get("security")) != signature(right.get("security")):
+    if name_filter is None and signature(left.get("security")) != signature(right.get("security")):
         report["securityChanged"].append("顶层 security 变化")
     for name in sorted(set(left_schemas) & set(right_schemas)):
         if not keep(name):
@@ -427,6 +436,8 @@ def diff_snapshots(left, right, name_filter=None):
             continue
         methods = sorted(set(left_paths[path]) | set(right_paths[path]))
         for method in methods:
+            if method in IGNORED_KEYS:
+                continue
             left_operation = left_paths[path].get(method)
             right_operation = right_paths[path].get(method)
             if left_operation is None:
@@ -471,26 +482,76 @@ def version_sort_key(tag):
     body = tag[1:] if tag.startswith("v") else tag
     main, _, hotfix = body.partition("-")
     parts = tuple(int(part) if part.isdigit() else 0 for part in main.split("."))
-    return (parts, int(hotfix) if hotfix.isdigit() else 0)
+    return (parts, int(hotfix) if hotfix.isdigit() else 0, tag)
+
+
+def load_snapshot_with_provenance(tag):
+    """读取快照并校验来源、sha256 与结构；宁可报错也不放行无效快照。"""
+    path = snapshot_path(tag)
+    if not path.is_file():
+        raise DumpError(f"缺少快照 {path}；先运行 --tag {tag}")
+    provenance_path = OUTPUT_DIR / f"provenance-{tag}.json"
+    if not provenance_path.is_file():
+        raise DumpError(f"缺少 {provenance_path.name}，无法确认快照来源；拒绝使用未校验的快照")
+    try:
+        provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise DumpError(f"{provenance_path.name} 不是合法 JSON：{error}") from error
+    if not isinstance(provenance, dict):
+        raise DumpError(f"{provenance_path.name} 不是 JSON 对象")
+    data = path.read_bytes()
+    actual = hashlib.sha256(data).hexdigest()
+    recorded = provenance.get("sha256")
+    if not isinstance(recorded, str) or recorded != actual:
+        raise DumpError(
+            f"{tag} 快照与 provenance 记录的 sha256 不一致：记录 {recorded}，实际 {actual}；"
+            "快照可能被修改过，重新用 --tag 生成"
+        )
+    if provenance.get("tag") != tag:
+        raise DumpError(f"{provenance_path.name} 记录的 tag 是 {provenance.get('tag')!r}，与 {tag!r} 不符")
+    try:
+        spec = json.loads(data)
+    except json.JSONDecodeError as error:
+        raise DumpError(f"{path.name} 不是合法 JSON：{error}") from error
+    validate_spec(spec, provenance.get("appVersion") or tag)
+    return spec, provenance
+
+
+def load_snapshot(tag):
+    """读取快照并校验来源；宁可报错也不把无效快照当成"没有差异"。"""
+    spec, _ = load_snapshot_with_provenance(tag)
+    return spec
 
 
 def build_manifest():
-    """汇总本地快照的来源清单；仓库里保存一份，方便核对每个版本对应的提交与哈希。"""
+    """汇总本地快照的来源清单；逐份复核 provenance 与 sha256，坏快照直接失败。"""
     entries = []
-    for path in OUTPUT_DIR.glob("openapi-*.json"):
+    for path in sorted(OUTPUT_DIR.glob("openapi-*.json")):
         tag = path.stem[len("openapi-"):]
-        provenance_path = OUTPUT_DIR / f"provenance-{tag}.json"
-        if not provenance_path.is_file():
-            continue
-        provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+        spec, provenance = load_snapshot_with_provenance(tag)
+        commit = provenance.get("commit")
+        if not isinstance(commit, str) or not commit.strip():
+            raise DumpError(f"provenance-{tag}.json 缺少有效 commit，拒绝写入清单")
+        actual_paths = len(spec["paths"])
+        actual_schemas = len(spec["components"]["schemas"])
+        recorded_paths = provenance.get("pathCount")
+        recorded_schemas = provenance.get("schemaCount")
+        if recorded_paths is not None and recorded_paths != actual_paths:
+            raise DumpError(
+                f"provenance-{tag}.json 记录的 pathCount ({recorded_paths}) 与实际 ({actual_paths}) 不符"
+            )
+        if recorded_schemas is not None and recorded_schemas != actual_schemas:
+            raise DumpError(
+                f"provenance-{tag}.json 记录的 schemaCount ({recorded_schemas}) 与实际 ({actual_schemas}) 不符"
+            )
         entries.append(
             {
                 "tag": tag,
-                "commit": provenance.get("commit"),
-                "appVersion": provenance.get("appVersion"),
-                "sha256": provenance.get("sha256"),
-                "pathCount": provenance.get("pathCount"),
-                "schemaCount": provenance.get("schemaCount"),
+                "commit": commit,
+                "appVersion": provenance.get("appVersion") or spec["info"]["version"],
+                "sha256": provenance["sha256"],
+                "pathCount": actual_paths,
+                "schemaCount": actual_schemas,
             }
         )
     entries.sort(key=lambda entry: version_sort_key(entry["tag"]))
@@ -512,33 +573,6 @@ def write_manifest(target):
     return manifest
 
 
-def load_snapshot(tag):
-    """读取快照并校验来源；宁可报错也不把无效快照当成"没有差异"。"""
-    path = snapshot_path(tag)
-    if not path.is_file():
-        raise DumpError(f"缺少快照 {path}；先运行 --tag {tag}")
-    provenance_path = OUTPUT_DIR / f"provenance-{tag}.json"
-    if not provenance_path.is_file():
-        raise DumpError(f"缺少 {provenance_path.name}，无法确认快照来源；拒绝比较未校验的快照")
-    try:
-        provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as error:
-        raise DumpError(f"{provenance_path.name} 不是合法 JSON：{error}") from error
-    data = path.read_bytes()
-    actual = hashlib.sha256(data).hexdigest()
-    recorded = provenance.get("sha256")
-    if recorded != actual:
-        raise DumpError(
-            f"{tag} 快照与 provenance 记录的 sha256 不一致：记录 {recorded}，实际 {actual}；"
-            "快照可能被修改过，重新用 --tag 生成"
-        )
-    if provenance.get("tag") != tag:
-        raise DumpError(f"{provenance_path.name} 记录的 tag 是 {provenance.get('tag')!r}，与 {tag!r} 不符")
-    spec = json.loads(data)
-    validate_spec(spec, provenance.get("appVersion") or tag)
-    return spec
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -550,7 +584,8 @@ def main(argv=None):
         "--diff", nargs=2, metavar=("LEFT", "RIGHT"), help="比较两份已生成快照"
     )
     parser.add_argument(
-        "--filter", help="只报告名称包含该子串的路径与 schema（按对象名匹配，不看属性名）"
+        "--filter",
+        help="只报告名称包含该子串的路径、schema 与组件（按对象名匹配，不看属性名；启用时跳过顶层 security）",
     )
     parser.add_argument(
         "--fail-on-difference", action="store_true", help="--diff 有结构差异时以 1 退出"
@@ -565,13 +600,25 @@ def main(argv=None):
     parser.add_argument("--python", help="生成用的 Python 解释器，默认取上游 .venv")
     parser.add_argument("--sites-so", help="Cython sites 模块的 .so 路径，默认从上游 checkout 借")
     args = parser.parse_args(argv)
-    if args.diff and args.tag:
-        parser.error("--diff 与 --tag 不能同时使用")
-    if args.list_tags and (args.diff or args.tag):
-        parser.error("--list-tags 不能与 --diff 或 --tag 同时使用")
+    modes = [
+        name
+        for name, enabled in (
+            ("--tag", bool(args.tag)),
+            ("--diff", bool(args.diff)),
+            ("--list-tags", args.list_tags),
+            ("--write-manifest", args.write_manifest is not None),
+        )
+        if enabled
+    ]
+    if len(modes) > 1:
+        parser.error(f"{' 与 '.join(modes)} 不能同时使用")
+    if not modes:
+        parser.error("需要 --tag、--diff、--list-tags 或 --write-manifest")
 
     try:
-        if args.write_manifest:
+        if args.write_manifest is not None:
+            if not args.write_manifest.strip():
+                raise DumpError("--write-manifest 路径不能为空")
             manifest = write_manifest(Path(args.write_manifest))
             print(f"清单已写出：{args.write_manifest}（{len(manifest['versions'])} 个版本）")
             return 0
@@ -591,8 +638,6 @@ def main(argv=None):
             for tag in list_tags(source):
                 print(tag)
             return 0
-        if not args.tag:
-            parser.error("需要 --tag、--diff 或 --list-tags")
         python = find_python(source, args.python)
         sites_so = find_sites_so(source, args.sites_so, python)
         for tag in args.tag:

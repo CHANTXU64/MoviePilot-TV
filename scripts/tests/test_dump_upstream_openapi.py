@@ -176,6 +176,15 @@ class DiffTests(unittest.TestCase):
         right = {"paths": {"/a": {"get": {}}}, "security": [], "components": {"schemas": {}}}
         report = self.module.diff_snapshots(left, right)
         self.assertEqual(report["securityChanged"], ["顶层 security 变化"])
+        filtered = self.module.diff_snapshots(left, right, "storage")
+        self.assertEqual(filtered["securityChanged"], [])
+
+    def test_path_item_presentation_keys_are_ignored(self):
+        left = {"paths": {"/api/v1/a": {"description": "旧路径说明", "summary": "旧摘要", "get": {}}}}
+        right = {"paths": {"/api/v1/a": {"description": "新路径说明", "summary": "新摘要", "get": {}}}}
+        report = self.module.diff_snapshots(left, right)
+        self.assertEqual(report["operationsChanged"], [])
+        self.assertFalse(self.module.has_differences(report))
 
     def test_boolean_default_changing_to_number_is_reported(self):
         def document(value):
@@ -259,7 +268,7 @@ class CliTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.module.OUTPUT_DIR = Path(self.directory.name)
 
-    def write_snapshot(self, tag, paths, schemas, components=None):
+    def write_snapshot(self, tag, paths, schemas, components=None, commit="0123456789abcdef"):
         document = {
             "info": {"version": tag},
             "paths": paths,
@@ -270,7 +279,10 @@ class CliTests(unittest.TestCase):
         target.write_bytes(payload)
         provenance = {
             "tag": tag,
+            "commit": commit,
             "appVersion": tag,
+            "pathCount": len(paths),
+            "schemaCount": len(schemas),
             "sha256": hashlib.sha256(payload).hexdigest(),
         }
         (Path(self.directory.name) / f"provenance-{tag}.json").write_text(
@@ -285,15 +297,92 @@ class CliTests(unittest.TestCase):
         return code, stdout.getvalue(), stderr.getvalue()
 
     def test_write_manifest_lists_snapshots_without_upstream(self):
-        self.write_snapshot("v3.2.9", {"/a": {}}, {"A": {}})
-        self.write_snapshot("v3.3.0", {"/a": {}}, {"A": {}})
+        self.write_snapshot("v3.2.9", {"/a": {}}, {"A": {}}, commit="aaaa1111")
+        self.write_snapshot("v3.3.0", {"/a": {}, "/b": {}}, {"A": {}}, commit="bbbb2222")
         target = Path(self.directory.name) / "manifest.json"
         code, stdout, stderr = self.run_cli(
             ["--write-manifest", str(target), "--source", "/nonexistent/upstream"])
         self.assertEqual(code, 0, stderr)
         manifest = json.loads(target.read_text(encoding="utf-8"))
         self.assertEqual([item["tag"] for item in manifest["versions"]], ["v3.2.9", "v3.3.0"])
+        self.assertEqual(manifest["versions"][0]["commit"], "aaaa1111")
+        self.assertEqual(manifest["versions"][1]["pathCount"], 2)
+        self.assertEqual(manifest["versions"][1]["schemaCount"], 1)
+        self.assertTrue(manifest["versions"][0]["sha256"])
         self.assertIn("清单已写出", stdout)
+
+    def test_write_manifest_rejects_missing_provenance(self):
+        self.write_snapshot("v3.2.9", {"/a": {}}, {"A": {}})
+        (Path(self.directory.name) / "openapi-v3.3.0.json").write_text(
+            json.dumps({"info": {"version": "v3.3.0"}, "paths": {"/a": {}}, "components": {"schemas": {"A": {}}}}),
+            encoding="utf-8",
+        )
+        target = Path(self.directory.name) / "manifest.json"
+        code, _, stderr = self.run_cli(["--write-manifest", str(target)])
+        self.assertEqual(code, 2)
+        self.assertIn("provenance-v3.3.0.json", stderr)
+        self.assertFalse(target.exists())
+
+    def test_write_manifest_rejects_tampered_snapshot(self):
+        self.write_snapshot("v3.3.0", {"/a": {}}, {"A": {}})
+        (Path(self.directory.name) / "openapi-v3.3.0.json").write_text(
+            json.dumps({"info": {"version": "v3.3.0"}, "paths": {"/tampered": {}}, "components": {"schemas": {"A": {}}}}),
+            encoding="utf-8",
+        )
+        target = Path(self.directory.name) / "manifest.json"
+        code, _, stderr = self.run_cli(["--write-manifest", str(target)])
+        self.assertEqual(code, 2)
+        self.assertIn("sha256", stderr)
+        self.assertFalse(target.exists())
+
+    def test_write_manifest_rejects_missing_commit(self):
+        self.write_snapshot("v3.3.0", {"/a": {}}, {"A": {}}, commit="")
+        target = Path(self.directory.name) / "manifest.json"
+        code, _, stderr = self.run_cli(["--write-manifest", str(target)])
+        self.assertEqual(code, 2)
+        self.assertIn("commit", stderr)
+        self.assertFalse(target.exists())
+
+    def test_write_manifest_conflicts_with_tag_and_diff(self):
+        for argv in (
+            ["--write-manifest", "--tag", "v3.3.0"],
+            ["--write-manifest", "--diff", "v1", "v2"],
+            ["--write-manifest", "--list-tags"],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as context:
+                    self.module.main(argv)
+            self.assertEqual(context.exception.code, 2, argv)
+
+    def test_non_object_json_exits_two_without_attribute_error(self):
+        # provenance 为数组而非对象
+        (Path(self.directory.name) / "openapi-v1.json").write_text("{}", encoding="utf-8")
+        (Path(self.directory.name) / "provenance-v1.json").write_text("[]", encoding="utf-8")
+        code, _, stderr = self.run_cli(["--diff", "v1", "v1", "--source", "/nonexistent"])
+        self.assertEqual(code, 2)
+        self.assertIn("JSON 对象", stderr)
+
+        # 快照顶层为数组
+        payload = b"[]"
+        (Path(self.directory.name) / "openapi-v2.json").write_bytes(payload)
+        (Path(self.directory.name) / "provenance-v2.json").write_text(
+            json.dumps({"tag": "v2", "appVersion": "v2", "sha256": hashlib.sha256(payload).hexdigest()}),
+            encoding="utf-8",
+        )
+        code, _, stderr = self.run_cli(["--diff", "v2", "v2", "--source", "/nonexistent"])
+        self.assertEqual(code, 2)
+        self.assertIn("JSON 对象", stderr)
+
+        # components 为数组
+        payload = json.dumps({"info": {"version": "v3"}, "paths": {"/a": {}}, "components": []}).encode("utf-8")
+        (Path(self.directory.name) / "openapi-v3.json").write_bytes(payload)
+        (Path(self.directory.name) / "provenance-v3.json").write_text(
+            json.dumps({"tag": "v3", "appVersion": "v3", "sha256": hashlib.sha256(payload).hexdigest()}),
+            encoding="utf-8",
+        )
+        code, _, stderr = self.run_cli(["--diff", "v3", "v3", "--source", "/nonexistent"])
+        self.assertEqual(code, 2)
+        self.assertIn("components", stderr)
 
     def test_version_sort_orders_hotfix_after_release(self):
         self.assertEqual(

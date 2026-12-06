@@ -89,6 +89,76 @@ final class OpenAPIContractOfflineTests: XCTestCase {
     XCTAssertFalse(OpenAPIPathIndex.templatesMatch("/subscribe/123", "/subscribe/{id}"))
   }
 
+  /// 经 `OpenAPIContractChecker.check` 入口验证静态路径不会被同级参数路径顶替。
+  func testCheckerDoesNotMatchStaticPathToParameterizedSibling() throws {
+    let mediaDetailOp: JSONValue = .object([
+      "parameters": .array([
+        .object([
+          "name": .string("media_id"),
+          "in": .string("path"),
+          "required": .bool(true),
+          "schema": .object(["type": .string("string")]),
+        ])
+      ]),
+      "responses": successResponse(schema: .object(["type": .string("object")])),
+    ])
+    let mediaMappingOp: JSONValue = .object([
+      "parameters": .array([
+        .object([
+          "name": .string("media_id"),
+          "in": .string("query"),
+          "required": .bool(true),
+          "schema": .object(["type": .string("string")]),
+        ])
+      ]),
+      "responses": successResponse(schema: .object(["type": .string("object")])),
+    ])
+    let mappingCatalog = [
+      TVAPIOperationBuilder.get(
+        "/media/mapping",
+        query: [TVAPIParam.query("media_id", alwaysSent: true)],
+        coverage: [.liveReadOnly]
+      )
+    ]
+
+    // 1) live 删除了 /media/mapping、只剩 /media/{media_id}：必须报 pathMissing，不得误配。
+    let missingLive = try makeDocument(paths: [
+      "/api/v1/media/{media_id}": .object(["get": mediaDetailOp])
+    ])
+    let missingReport = OpenAPIContractChecker.check(
+      live: missingLive, baseline: nil, catalog: mappingCatalog)
+    XCTAssertTrue(
+      missingReport.failures.contains {
+        $0.kind == .pathMissing && $0.operationID == "GET /media/mapping"
+      },
+      missingReport.formattedDescription
+    )
+
+    // 2) baseline 只有 /media/{media_id}，live 新增 /media/mapping：
+    //    应报 catalogMissing（review），不能把 /media/mapping 拿去跟 /media/{media_id} 比出 failure。
+    let addedLive = try makeDocument(paths: [
+      "/api/v1/media/{media_id}": .object(["get": mediaDetailOp]),
+      "/api/v1/media/mapping": .object(["get": mediaMappingOp]),
+      "/api/v1/media/unregistered_static": .object(["get": simpleGET()]),
+    ])
+    let addedReport = OpenAPIContractChecker.check(
+      live: addedLive, baseline: missingLive, catalog: mappingCatalog)
+    XCTAssertTrue(addedReport.failures.isEmpty, addedReport.formattedDescription)
+    XCTAssertTrue(
+      addedReport.reviews.contains {
+        $0.kind == .catalogMissing && $0.operationID == "GET /media/mapping"
+      },
+      addedReport.formattedDescription
+    )
+    // 3) 同族新增的未登记静态接口不能被 catalogMatches 误当成已登记的 /media/{media_id} 吞掉。
+    XCTAssertTrue(
+      addedReport.infos.contains {
+        $0.kind == .relatedEndpointAdded && $0.operationID == "GET /media/unregistered_static"
+      },
+      addedReport.formattedDescription
+    )
+  }
+
   func testMissingPathIsFailure() throws {
     let live = try makeDocument(paths: [:])
     let catalog = [
