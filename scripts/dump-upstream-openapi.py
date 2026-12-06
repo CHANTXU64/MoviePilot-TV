@@ -40,7 +40,19 @@ OUTPUT_DIR = REPO / ".upstream-contracts"
 DUMP_TIMEOUT_SECONDS = 300
 # 只忽略纯展示字段；类型、必填、可空、枚举、默认值、废弃标记一律参与比较。
 # deprecated 是语义信号（项目内的 OpenAPIContractChecker 把它记为 review），不能当展示字段丢掉。
-IGNORED_KEYS = frozenset({"description", "title", "examples", "example", "summary"})
+IGNORED_KEYS = frozenset(
+    {
+        "description",
+        "title",
+        "examples",
+        "example",
+        "summary",
+        # 自动生成的标识：不受契约约束，且 FastAPI 多方法路由的取值受 PYTHONHASHSEED 影响。
+        "operationId",
+    }
+)
+# 这些键的值是数据本身（默认值、常量、枚举），不能当作 schema 继续剔除内部键。
+VALUE_KEYS = frozenset({"default", "const", "enum"})
 # 这些键下面的字典以"名字"为 key（属性名、类型名、状态码、媒体类型等），key 必须保留。
 NAME_MAP_KEYS = frozenset({
     "properties",
@@ -134,12 +146,12 @@ def find_python(source, override):
     )
 
 
-def interpreter_abi(python):
+def interpreter_suffix(python):
     result = subprocess.run(
         [
             str(python),
             "-c",
-            "import sys; print(f'cpython-{sys.version_info[0]}{sys.version_info[1]}')",
+            "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX') or '')",
         ],
         capture_output=True,
         text=True,
@@ -157,24 +169,24 @@ def find_sites_so(source, override, python):
     candidates = sorted((source / "app" / "application" / "site").glob("sites.*.so"))
     if not candidates:
         return None
-    abi = interpreter_abi(python)
-    matching = [candidate for candidate in candidates if abi and abi in candidate.name]
+    suffix = interpreter_suffix(python)
+    matching = [candidate for candidate in candidates if suffix and candidate.name.endswith(suffix)]
     if matching:
         return matching[0]
     raise DumpError(
-        f"找到的 sites 模块（{candidates[0].name}）与 {python} 的 ABI 不匹配"
-        f"（期望文件名包含 {abi or '未知 ABI'}）；用 --sites-so 指定匹配的模块"
+        f"找到的 sites 模块（{candidates[0].name}）与 {python} 的扩展后缀不匹配"
+        f"（期望以 {suffix or '未知后缀'} 结尾）；用 --sites-so 指定匹配的模块"
     )
 
 
-def extract_tag(source, tag, destination):
+def extract_revision(source, revision, destination):
     archived = subprocess.run(
-        ["git", "-C", str(source), "archive", "--format=tar", tag],
+        ["git", "-C", str(source), "archive", "--format=tar", revision],
         capture_output=True,
     )
     if archived.returncode:
         detail = archived.stderr.decode("utf-8", "replace").strip()
-        raise DumpError(f"git archive {tag} 失败：{detail}")
+        raise DumpError(f"git archive {revision} 失败：{detail}")
     extracted = subprocess.run(
         ["tar", "-xf", "-", "-C", str(destination)],
         input=archived.stdout,
@@ -182,7 +194,7 @@ def extract_tag(source, tag, destination):
     )
     if extracted.returncode:
         detail = extracted.stderr.decode("utf-8", "replace").strip()
-        raise DumpError(f"解包 {tag} 失败：{detail}")
+        raise DumpError(f"解包 {revision} 失败：{detail}")
 
 
 def install_sites_module(tree, sites_so):
@@ -224,6 +236,9 @@ def dump_spec(tree, python):
             capture_output=True,
             text=True,
             timeout=DUMP_TIMEOUT_SECONDS,
+            # 多方法路由（GET/HEAD 同一路径）的 operationId 受哈希种子影响；
+            # 固定种子让同一 commit 的快照可复现。
+            env={**os.environ, "PYTHONHASHSEED": "0"},
         )
     except subprocess.TimeoutExpired as error:
         raise DumpError(f"生成 OpenAPI 超过 {DUMP_TIMEOUT_SECONDS} 秒，已中止") from error
@@ -261,19 +276,20 @@ def write_atomically(path, payload):
 
 
 def snapshot_path(tag):
+    if "/" in tag or "\\" in tag or ".." in tag:
+        raise DumpError(f"不支持的 tag 名（含路径分隔符或 ..）：{tag}")
     return OUTPUT_DIR / f"openapi-{tag}.json"
 
 
 def generate(source, tag, python, sites_so):
-    if "/" in tag or "\\" in tag or ".." in tag:
-        raise DumpError(f"不支持的 tag 名（含路径分隔符或 ..）：{tag}")
+    snapshot_path(tag)  # 先校验 tag 名，避免写到缓存目录之外
     commit = resolve_commit(source, tag)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f"mp-{tag.lstrip('v')}-"))
     try:
         tree = staging / "tree"
         tree.mkdir()
-        extract_tag(source, tag, tree)
+        extract_revision(source, commit, tree)
         borrowed = install_sites_module(tree, sites_so)
         expected = read_app_version(tree)
         spec = dump_spec(tree, python)
@@ -322,7 +338,12 @@ def signature(node, name_map=False):
         for key, value in node.items():
             if not name_map and key in IGNORED_KEYS:
                 continue
-            result[key] = signature(value, name_map=key in NAME_MAP_KEYS)
+            if not name_map and key in VALUE_KEYS:
+                result[key] = value
+                continue
+            # 已经处在名字映射里时，key 是业务字段名；即使它恰好叫 content/responses，
+            # 也不能因此把它自己的 schema 当成名字映射，否则字段里的 description 会漏忽略。
+            result[key] = signature(value, name_map=(not name_map) and key in NAME_MAP_KEYS)
         return result
     if isinstance(node, list):
         # 列表项是值而不是名字；即使外层是名字映射（例如 parameters 列表），

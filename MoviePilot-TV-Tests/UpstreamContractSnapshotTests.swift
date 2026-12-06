@@ -23,14 +23,26 @@ final class UpstreamContractSnapshotTests: XCTestCase {
     }
   }
 
+  /// 绝对路径直接使用；相对路径按仓库根解析（XCTest 进程的工作目录不是仓库根）。
+  private func resolvedURL(for raw: String) throws -> URL {
+    if raw.hasPrefix("/") {
+      return URL(fileURLWithPath: raw)
+    }
+    guard let root = OpenAPIContractSupport.repositoryRoot() else {
+      throw SnapshotError.missing(raw)
+    }
+    return root.appendingPathComponent(raw)
+  }
+
   private func document(fromEnvironment key: String) throws -> OpenAPIDocument? {
     guard
-      let path = ProcessInfo.processInfo.environment[key],
-      !path.isEmpty
+      let raw = ProcessInfo.processInfo.environment[key]?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+      !raw.isEmpty
     else {
       return nil
     }
-    let url = URL(fileURLWithPath: path)
+    let url = try resolvedURL(for: raw)
     guard FileManager.default.fileExists(atPath: url.path) else {
       throw SnapshotError.missing(url.path)
     }

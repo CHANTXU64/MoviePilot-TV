@@ -126,6 +126,38 @@ class DiffTests(unittest.TestCase):
         unfiltered = self.module.diff_snapshots(self.left, right)
         self.assertEqual(unfiltered["pathsAdded"], ["/api/v1/mcp/keys"])
 
+    def test_property_named_content_only_changing_description_is_ignored(self):
+        left = {
+            "paths": {},
+            "components": {"schemas": {"AnthropicMessage": {"properties": {
+                "content": {"$ref": "#/components/schemas/JsonData-Input"},
+            }}}},
+        }
+        right = {
+            "paths": {},
+            "components": {"schemas": {"AnthropicMessage": {"properties": {
+                "content": {
+                    "$ref": "#/components/schemas/JsonData-Input",
+                    "description": "消息内容",
+                },
+            }}}},
+        }
+        self.assertEqual(self.module.diff_snapshots(left, right)["schemasChanged"], [])
+
+    def test_default_value_inside_schema_is_compared_verbatim(self):
+        left = {"paths": {}, "components": {"schemas": {
+            "A": {"properties": {"x": {"type": "object", "default": {"title": "旧"}}}},
+        }}}
+        right = {"paths": {}, "components": {"schemas": {
+            "A": {"properties": {"x": {"type": "object", "default": {"title": "新"}}}},
+        }}}
+        self.assertEqual(self.module.diff_snapshots(left, right)["schemasChanged"], ["A"])
+
+    def test_operation_id_is_not_a_contract_change(self):
+        left = {"paths": {"/a": {"get": {"operationId": "a_get"}}}}
+        right = {"paths": {"/a": {"get": {"operationId": "a_head"}}}}
+        self.assertEqual(self.module.diff_snapshots(left, right)["operationsChanged"], [])
+
     def test_parameter_description_is_ignored(self):
         left = {
             "paths": {"/a": {"get": {"parameters": [
@@ -228,6 +260,13 @@ class CliTests(unittest.TestCase):
             self.run_cli(["--diff", "v1", "v2", "--fail-on-difference", "--source", "/nonexistent"])[0],
             1,
         )
+
+    def test_invalid_tag_is_rejected_for_diff(self):
+        code, _, stderr = self.run_cli(
+            ["--diff", "../escape", "v2", "--source", "/nonexistent"]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("不支持的 tag 名", stderr)
 
     def test_list_tags_conflicts_with_tag(self):
         with contextlib.redirect_stderr(io.StringIO()):
