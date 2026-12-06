@@ -440,9 +440,6 @@ struct MediaDetailView: View {
   /// 「演员 / 职员」行选中的分类。默认演员；演员确认为空、退到职员后记成职员，
   /// 之后演员重新加载（如页面重新激活时重试空结果）也不会让这一行消失或被换掉。
   @State private var selectedCreditKind: MediaDetailCreditKind = .cast
-  /// 第二页「演员 / 职员」行只在第一次翻到第二页时淡入；之后切换演员/职员不再重播。
-  /// 它是第二页首行时（电影常见）第一页底部会露出来，这时直接显示，不能等翻页。
-  @State private var creditsRowDidFadeIn = false
   @State private var directorImageAnchorId: Person.ID?
   @State private var actorImageAnchorId: Person.ID?
 
@@ -2182,30 +2179,6 @@ struct MediaDetailView: View {
     .frame(height: UIScreen.main.bounds.height * 0.94)
   }
 
-  /// 「演员 / 职员」是不是第二页第一个能聚焦的行。是的话第一页底部会露出它，
-  /// 不能等到翻页才显示。
-  private var creditsRowIsFirstVisibleRow: Bool {
-    firstVisibleRow == "credits"
-  }
-
-  /// 「演员 / 职员」行已经显示：淡入过，或者是第二页首行（第一页底部露出来，直接显示）。
-  private var isCreditsRowRevealed: Bool {
-    creditsRowDidFadeIn || creditsRowIsFirstVisibleRow
-  }
-
-  /// 第二页「演员 / 职员」行第一次可见时淡入一次；之后不再重播。
-  /// 首行直接显示（不淡入），避免第一页底部露出的那一截先是空白。
-  private func revealCreditsRowIfNeeded(animated: Bool = true) {
-    guard !creditsRowDidFadeIn else { return }
-    if !animated || reduceMotion {
-      creditsRowDidFadeIn = true
-    } else {
-      withAnimation(.easeInOut(duration: 0.25)) {
-        creditsRowDidFadeIn = true
-      }
-    }
-  }
-
   // MARK: - 分季订阅（使用预加载的 SubscribeSeasonViewModel）
 
   @ViewBuilder
@@ -2341,31 +2314,10 @@ struct MediaDetailView: View {
         // 否则实心胶囊会在滑动途中挡住头像；纯文字标题本来就画在卡片下面，效果与之一致。
         .zIndex(2)
       }
-      // 行首次出现和移除由下面的 reveal 机制决定（首行直接显示、首次淡入、移除瞬时）；
-      // 这里显式 identity，别让行容器的插入动画把它接管成一次过渡。
-      .transition(.identity)
       .focusLiftRow(cardImageSize: PersonCard.imageSize)
-      // 行第一次真正出现在第二页时淡入；之后切换演员/职员、分页补位都不再重播。
-      // Reduce Motion 下直接显示，不做透明度动画。还没显示时同时退出焦点和无障碍，
-      // 不让遥控器或 VoiceOver 落到看不见的人物卡上；这时它也不是第二页的首个落点。
-      .opacity(isCreditsRowRevealed ? 1 : 0)
-      .disabled(!isCreditsRowRevealed)
-      .accessibilityHidden(!isCreditsRowRevealed)
-      .onAppear {
-        if creditsRowIsFirstVisibleRow {
-          revealCreditsRowIfNeeded(animated: false)
-        } else if showContentPage {
-          revealCreditsRowIfNeeded()
-        }
-      }
-      .onChange(of: creditsRowIsFirstVisibleRow) { _, isFirst in
-        guard isFirst else { return }
-        revealCreditsRowIfNeeded(animated: false)
-      }
-      .onChange(of: showContentPage) { _, shown in
-        guard shown else { return }
-        revealCreditsRowIfNeeded()
-      }
+      // 首次出现时走统一的行插入动画（前 40% 透明等下方行让开再淡入，移除瞬时）；
+      // 切换演员/职员或分页补位不改变 `contentRowKey`，不会重播动画。
+      .rowInsertion()
     }
   }
 

@@ -25,6 +25,15 @@ enum RowInsertionAnimation {
   /// `MediaDetailView.heroButtonsAnimationKey` 那套 `easeInOut`，不引入第二种运动语言。
   static let animation = Animation.easeInOut(duration: 0.45)
 
+  /// 插入动画的前 40% 保持透明，等下面的行让开再淡入。
+  nonisolated static let fadeStartFraction: CGFloat = 0.4
+
+  /// 把插入动画进度映射到透明度：前 40% 完全不显示，之后线性淡入到 1。
+  nonisolated static func insertionOpacity(for fraction: CGFloat) -> CGFloat {
+    guard fraction > fadeStartFraction else { return 0 }
+    return min(1, (fraction - fadeStartFraction) / (1 - fadeStartFraction))
+  }
+
   /// 出现时延迟淡入；移除不带过渡。
   ///
   /// 前 40% 保持透明，等下面的行让开再淡入：新行从最终位置开始显示，而下一行是从原位置逐帧下移，
@@ -46,22 +55,15 @@ enum RowInsertionAnimation {
 
 /// 把插入进度映射成透明度：先让下方行让开，再淡入。
 private struct RowInsertionFade: ViewModifier, Animatable {
-  var fraction: CGFloat
+  nonisolated var fraction: CGFloat
 
-  var animatableData: CGFloat {
+  nonisolated var animatableData: CGFloat {
     get { fraction }
     set { fraction = newValue }
   }
 
   func body(content: Content) -> some View {
-    content.opacity(Self.opacity(for: fraction))
-  }
-
-  /// 前 40% 完全不显示（此时下一行还盖在它上面），之后线性淡入。
-  static func opacity(for fraction: CGFloat) -> CGFloat {
-    let fadeStart: CGFloat = 0.4
-    guard fraction > fadeStart else { return 0 }
-    return min(1, (fraction - fadeStart) / (1 - fadeStart))
+    content.opacity(RowInsertionAnimation.insertionOpacity(for: fraction))
   }
 }
 

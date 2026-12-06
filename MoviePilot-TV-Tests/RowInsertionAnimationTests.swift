@@ -3,6 +3,7 @@ import XCTest
 @testable import MoviePilot_TV
 
 /// 行插入动画的键只比较「哪些行存在」：顺序、重复不影响；行出现 / 消失必须改变键。
+/// 延迟淡入曲线前 40% 保持透明，等下方行让开后再线性淡入到 1。
 final class RowInsertionAnimationTests: XCTestCase {
   func testKeyIgnoresOrderAndRepeatedInserts() {
     var first = RowInsertionKey()
@@ -36,5 +37,41 @@ final class RowInsertionAnimationTests: XCTestCase {
     var key = RowInsertionKey()
     key.insert("similar", if: false)
     XCTAssertEqual(key, RowInsertionKey())
+  }
+
+  func testInsertionOpacityWaitsDuringLeadWindowThenFadesLinearly() {
+    let start = RowInsertionAnimation.fadeStartFraction
+    XCTAssertEqual(RowInsertionAnimation.insertionOpacity(for: -0.2), 0, accuracy: 0.0001)
+    XCTAssertEqual(RowInsertionAnimation.insertionOpacity(for: 0), 0, accuracy: 0.0001)
+    XCTAssertEqual(RowInsertionAnimation.insertionOpacity(for: start / 2), 0, accuracy: 0.0001)
+    XCTAssertEqual(RowInsertionAnimation.insertionOpacity(for: start), 0, accuracy: 0.0001)
+
+    let quarter = start + (1 - start) * 0.25
+    let midpoint = start + (1 - start) * 0.5
+    XCTAssertEqual(RowInsertionAnimation.insertionOpacity(for: quarter), 0.25, accuracy: 0.0001)
+    XCTAssertEqual(RowInsertionAnimation.insertionOpacity(for: midpoint), 0.5, accuracy: 0.0001)
+    XCTAssertEqual(RowInsertionAnimation.insertionOpacity(for: 1), 1, accuracy: 0.0001)
+    XCTAssertEqual(RowInsertionAnimation.insertionOpacity(for: 1.25), 1, accuracy: 0.0001)
+  }
+
+  @MainActor
+  func testDetailMediaShelfShowsMatchesNonEmptyItems() async {
+    var fetchedItems: [MediaInfo] = []
+    let paginator = Paginator<MediaInfo>(
+      threshold: 10,
+      fetcher: { _ in fetchedItems },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+    XCTAssertFalse(DetailMediaShelf.shows(paginator))
+
+    fetchedItems = [MediaInfo(title: "测试影片", type: "电影", year: "2026")]
+    await paginator.refresh()
+    XCTAssertTrue(DetailMediaShelf.shows(paginator))
+
+    paginator.clear()
+    XCTAssertFalse(DetailMediaShelf.shows(paginator))
   }
 }
