@@ -23,6 +23,7 @@ schema 定义，所以快照仍然可信。没有可借的 `.so` 时加 `--sites
 """
 
 import argparse
+import ast
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -40,6 +41,22 @@ DUMP_TIMEOUT_SECONDS = 300
 # 只忽略纯展示字段；类型、必填、可空、枚举、默认值、废弃标记一律参与比较。
 # deprecated 是语义信号（项目内的 OpenAPIContractChecker 把它记为 review），不能当展示字段丢掉。
 IGNORED_KEYS = frozenset({"description", "title", "examples", "example", "summary"})
+# 这些键下面的字典以"名字"为 key（属性名、类型名、状态码、媒体类型等），key 必须保留。
+NAME_MAP_KEYS = frozenset({
+    "properties",
+    "patternProperties",
+    "definitions",
+    "$defs",
+    "headers",
+    "schemas",
+    "responses",
+    "callbacks",
+    "links",
+    "content",
+    "parameters",
+    "requestBodies",
+    "securitySchemes",
+})
 
 DUMP_DRIVER = """
 import json
@@ -117,34 +134,55 @@ def find_python(source, override):
     )
 
 
-def find_sites_so(source, override):
+def interpreter_abi(python):
+    result = subprocess.run(
+        [
+            str(python),
+            "-c",
+            "import sys; print(f'cpython-{sys.version_info[0]}{sys.version_info[1]}')",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def find_sites_so(source, override, python):
     if override is not None:
         path = Path(override)
         if not path.is_file():
             raise DumpError(f"--sites-so 指向的文件不存在：{path}")
         return path
     # 首次运行时这份 .so 只在本地 checkout 里，tag 树里没有；从最近的构建借。
-    for candidate in sorted((source / "app" / "application" / "site").glob("sites.*.so")):
-        return candidate
-    return None
+    candidates = sorted((source / "app" / "application" / "site").glob("sites.*.so"))
+    if not candidates:
+        return None
+    abi = interpreter_abi(python)
+    matching = [candidate for candidate in candidates if abi and abi in candidate.name]
+    if matching:
+        return matching[0]
+    raise DumpError(
+        f"找到的 sites 模块（{candidates[0].name}）与 {python} 的 ABI 不匹配"
+        f"（期望文件名包含 {abi or '未知 ABI'}）；用 --sites-so 指定匹配的模块"
+    )
 
 
 def extract_tag(source, tag, destination):
-    archive = subprocess.Popen(
+    archived = subprocess.run(
         ["git", "-C", str(source), "archive", "--format=tar", tag],
-        stdout=subprocess.PIPE,
+        capture_output=True,
     )
-    try:
-        extracted = subprocess.run(
-            ["tar", "-xf", "-", "-C", str(destination)],
-            stdin=archive.stdout,
-        )
-    finally:
-        if archive.stdout is not None:
-            archive.stdout.close()
-        archive_exit = archive.wait()
-    if archive_exit or extracted.returncode:
-        raise DumpError(f"解包 {tag} 失败（git archive 退出码 {archive_exit}）")
+    if archived.returncode:
+        detail = archived.stderr.decode("utf-8", "replace").strip()
+        raise DumpError(f"git archive {tag} 失败：{detail}")
+    extracted = subprocess.run(
+        ["tar", "-xf", "-", "-C", str(destination)],
+        input=archived.stdout,
+        capture_output=True,
+    )
+    if extracted.returncode:
+        detail = extracted.stderr.decode("utf-8", "replace").strip()
+        raise DumpError(f"解包 {tag} 失败：{detail}")
 
 
 def install_sites_module(tree, sites_so):
@@ -160,10 +198,20 @@ def read_app_version(tree):
     version_file = tree / "version.py"
     if not version_file.is_file():
         return None
-    for line in version_file.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if stripped.startswith("APP_VERSION") and "=" in stripped:
-            return stripped.split("=", 1)[1].strip().strip("'\"")
+    try:
+        module = ast.parse(version_file.read_text(encoding="utf-8"))
+    except SyntaxError:
+        return None
+    for node in module.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        if not any(
+            isinstance(target, ast.Name) and target.id == "APP_VERSION"
+            for target in node.targets
+        ):
+            continue
+        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            return node.value.value
     return None
 
 
@@ -217,6 +265,8 @@ def snapshot_path(tag):
 
 
 def generate(source, tag, python, sites_so):
+    if "/" in tag or "\\" in tag or ".." in tag:
+        raise DumpError(f"不支持的 tag 名（含路径分隔符或 ..）：{tag}")
     commit = resolve_commit(source, tag)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f"mp-{tag.lstrip('v')}-"))
@@ -260,16 +310,22 @@ def generate(source, tag, python, sites_so):
         shutil.rmtree(staging, ignore_errors=True)
 
 
-def signature(node):
-    """去掉纯展示字段后的结构签名，用于判断"接口定义是否真的变了"。"""
+def signature(node, name_map=False):
+    """去掉纯展示字段后的结构签名，用于判断"接口定义是否真的变了"。
+
+    `name_map=True` 表示当前字典的 key 是对象名（`properties` 里的属性名、
+    `definitions`/`schemas` 里的类型名等），必须原样保留——影视模型里 `title`、
+    `description`、`summary` 本身就是业务字段，按名字一律剔除会漏掉它们的结构变化。
+    """
     if isinstance(node, dict):
-        return {
-            key: signature(value)
-            for key, value in node.items()
-            if key not in IGNORED_KEYS
-        }
+        result = {}
+        for key, value in node.items():
+            if not name_map and key in IGNORED_KEYS:
+                continue
+            result[key] = signature(value, name_map=key in NAME_MAP_KEYS)
+        return result
     if isinstance(node, list):
-        return [signature(item) for item in node]
+        return [signature(item, name_map=name_map) for item in node]
     return node
 
 
@@ -298,9 +354,13 @@ def diff_snapshots(left, right, name_filter=None):
     for path in sorted(set(left_paths) & set(right_paths)):
         if not keep(path):
             continue
-        for method, left_operation in left_paths[path].items():
+        methods = sorted(set(left_paths[path]) | set(right_paths[path]))
+        for method in methods:
+            left_operation = left_paths[path].get(method)
             right_operation = right_paths[path].get(method)
-            if right_operation is None:
+            if left_operation is None:
+                report["operationsChanged"].append(f"{method.upper()} {path} 新增")
+            elif right_operation is None:
                 report["operationsChanged"].append(f"{method.upper()} {path} 移除")
             elif signature(left_operation) != signature(right_operation):
                 report["operationsChanged"].append(f"{method.upper()} {path} 变化")
@@ -361,16 +421,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.diff and args.tag:
         parser.error("--diff 与 --tag 不能同时使用")
+    if args.list_tags and (args.diff or args.tag):
+        parser.error("--list-tags 不能与 --diff 或 --tag 同时使用")
 
-    source = args.source.resolve()
-    if not source.is_dir():
-        print(f"错误：上游仓库不存在：{source}", file=sys.stderr)
-        return 2
     try:
-        if args.list_tags:
-            for tag in list_tags(source):
-                print(tag)
-            return 0
         if args.diff:
             left, right = args.diff
             report = diff_snapshots(load_snapshot(left), load_snapshot(right), args.filter)
@@ -379,10 +433,18 @@ def main(argv=None):
             if args.fail_on_difference and has_differences(report):
                 return 1
             return 0
+        source = args.source.resolve()
+        if not source.is_dir():
+            print(f"错误：上游仓库不存在：{source}", file=sys.stderr)
+            return 2
+        if args.list_tags:
+            for tag in list_tags(source):
+                print(tag)
+            return 0
         if not args.tag:
             parser.error("需要 --tag、--diff 或 --list-tags")
         python = find_python(source, args.python)
-        sites_so = find_sites_so(source, args.sites_so)
+        sites_so = find_sites_so(source, args.sites_so, python)
         for tag in args.tag:
             generate(source, tag, python, sites_so)
         return 0

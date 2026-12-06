@@ -126,6 +126,27 @@ class DiffTests(unittest.TestCase):
         unfiltered = self.module.diff_snapshots(self.left, right)
         self.assertEqual(unfiltered["pathsAdded"], ["/api/v1/mcp/keys"])
 
+    def test_property_named_title_is_compared(self):
+        left = {
+            "paths": {},
+            "components": {"schemas": {"TransferHistory-Output": {
+                "properties": {"title": {"type": "string"}},
+            }}},
+        }
+        right = {
+            "paths": {},
+            "components": {"schemas": {"TransferHistory-Output": {
+                "properties": {"title": {"type": "integer"}},
+            }}},
+        }
+        report = self.module.diff_snapshots(left, right)
+        self.assertEqual(report["schemasChanged"], ["TransferHistory-Output"])
+
+    def test_schema_level_description_is_still_ignored(self):
+        left = {"paths": {}, "components": {"schemas": {"A": {"description": "旧", "type": "object"}}}}
+        right = {"paths": {}, "components": {"schemas": {"A": {"description": "新", "type": "object"}}}}
+        self.assertEqual(self.module.diff_snapshots(left, right)["schemasChanged"], [])
+
     def test_deprecated_is_a_semantic_change(self):
         left = {"paths": {"/api/v1/message/web": {"get": {}}}, "components": {"schemas": {}}}
         right = {
@@ -134,6 +155,13 @@ class DiffTests(unittest.TestCase):
         }
         report = self.module.diff_snapshots(left, right)
         self.assertEqual(report["operationsChanged"], ["GET /api/v1/message/web 变化"])
+
+    def test_method_added_on_existing_path_is_reported(self):
+        left = {"paths": {"/api/v1/history/transfer": {"get": {}}}}
+        right = {"paths": {"/api/v1/history/transfer": {"get": {}, "post": {}}}}
+        report = self.module.diff_snapshots(left, right)
+        self.assertEqual(report["operationsChanged"], ["POST /api/v1/history/transfer 新增"])
+        self.assertTrue(self.module.has_differences(report))
 
     def test_removed_operation_is_reported(self):
         left = {"paths": {"/api/v1/x": {"post": {}, "get": {}}}}
@@ -166,15 +194,33 @@ class CliTests(unittest.TestCase):
         return code, stdout.getvalue(), stderr.getvalue()
 
     def test_missing_snapshot_exits_two(self):
-        code, _, stderr = self.run_cli(["--diff", "v1", "v2"])
+        code, _, stderr = self.run_cli(["--diff", "v1", "v2", "--source", "/nonexistent/upstream"])
         self.assertEqual(code, 2)
         self.assertIn("缺少快照", stderr)
+
+    def test_diff_does_not_require_upstream_checkout(self):
+        self.write_snapshot("v1", {"/a": {}}, {})
+        self.write_snapshot("v2", {"/a": {}}, {})
+        code, stdout, stderr = self.run_cli(
+            ["--diff", "v1", "v2", "--source", "/nonexistent/upstream"]
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("无结构差异", stdout)
 
     def test_diff_and_fail_on_difference_exit_codes(self):
         self.write_snapshot("v1", {"/a": {}}, {"A": {"properties": {}}})
         self.write_snapshot("v2", {"/a": {}, "/b": {}}, {"A": {"properties": {}}})
-        self.assertEqual(self.run_cli(["--diff", "v1", "v2"])[0], 0)
-        self.assertEqual(self.run_cli(["--diff", "v1", "v2", "--fail-on-difference"])[0], 1)
+        self.assertEqual(self.run_cli(["--diff", "v1", "v2", "--source", "/nonexistent"])[0], 0)
+        self.assertEqual(
+            self.run_cli(["--diff", "v1", "v2", "--fail-on-difference", "--source", "/nonexistent"])[0],
+            1,
+        )
+
+    def test_list_tags_conflicts_with_tag(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as context:
+                self.module.main(["--list-tags", "--tag", "v3.3.0"])
+        self.assertEqual(context.exception.code, 2)
 
     def test_diff_and_tag_together_is_usage_error(self):
         stderr = io.StringIO()
@@ -193,6 +239,15 @@ class SpecValidationTests(unittest.TestCase):
             tree = Path(directory)
             (tree / "version.py").write_text(
                 '"""doc"""\nAPP_VERSION = \'v3.3.0\'\nFRONTEND_VERSION = \'v3.3.0\'\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(self.module.read_app_version(tree), "v3.3.0")
+
+    def test_read_app_version_ignores_prefixed_names_and_comments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory)
+            (tree / "version.py").write_text(
+                "APP_VERSION_MAJOR = 'v9.9.9'\nAPP_VERSION = 'v3.3.0'  # 发布版本\n",
                 encoding="utf-8",
             )
             self.assertEqual(self.module.read_app_version(tree), "v3.3.0")
