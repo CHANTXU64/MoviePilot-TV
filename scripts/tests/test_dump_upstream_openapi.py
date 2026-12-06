@@ -1,6 +1,9 @@
 """Exercise the upstream OpenAPI dumper offline; no network and no upstream checkout needed."""
 
+import contextlib
 import importlib.util
+import io
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -123,11 +126,62 @@ class DiffTests(unittest.TestCase):
         unfiltered = self.module.diff_snapshots(self.left, right)
         self.assertEqual(unfiltered["pathsAdded"], ["/api/v1/mcp/keys"])
 
+    def test_deprecated_is_a_semantic_change(self):
+        left = {"paths": {"/api/v1/message/web": {"get": {}}}, "components": {"schemas": {}}}
+        right = {
+            "paths": {"/api/v1/message/web": {"get": {"deprecated": True}}},
+            "components": {"schemas": {}},
+        }
+        report = self.module.diff_snapshots(left, right)
+        self.assertEqual(report["operationsChanged"], ["GET /api/v1/message/web 变化"])
+
     def test_removed_operation_is_reported(self):
         left = {"paths": {"/api/v1/x": {"post": {}, "get": {}}}}
         right = {"paths": {"/api/v1/x": {"get": {}}}}
         report = self.module.diff_snapshots(left, right)
         self.assertEqual(report["operationsChanged"], ["POST /api/v1/x 移除"])
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        self.module = load_module()
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.module.OUTPUT_DIR = Path(self.directory.name)
+
+    def write_snapshot(self, tag, paths, schemas):
+        document = {
+            "info": {"version": tag},
+            "paths": paths,
+            "components": {"schemas": schemas},
+        }
+        target = Path(self.directory.name) / f"openapi-{tag}.json"
+        target.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+
+    def run_cli(self, argv):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = self.module.main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_missing_snapshot_exits_two(self):
+        code, _, stderr = self.run_cli(["--diff", "v1", "v2"])
+        self.assertEqual(code, 2)
+        self.assertIn("缺少快照", stderr)
+
+    def test_diff_and_fail_on_difference_exit_codes(self):
+        self.write_snapshot("v1", {"/a": {}}, {"A": {"properties": {}}})
+        self.write_snapshot("v2", {"/a": {}, "/b": {}}, {"A": {"properties": {}}})
+        self.assertEqual(self.run_cli(["--diff", "v1", "v2"])[0], 0)
+        self.assertEqual(self.run_cli(["--diff", "v1", "v2", "--fail-on-difference"])[0], 1)
+
+    def test_diff_and_tag_together_is_usage_error(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as context:
+                self.module.main(["--diff", "v1", "v2", "--tag", "v3.3.0"])
+        self.assertEqual(context.exception.code, 2)
 
 
 class SpecValidationTests(unittest.TestCase):

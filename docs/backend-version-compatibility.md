@@ -16,7 +16,7 @@
 
 ## 上游 OpenAPI 快照对比
 
-不用升级服务器、也不用起容器，就能看清上游某一版实际改了哪些接口和字段：`scripts/dump-upstream-openapi.py` 从 `../MoviePilot` 的 tag 里装配 FastAPI 应用（`create_app()` + `init_routers()`）后直接 dump `app.openapi()`，与后端 `/api/v1/openapi.json` 同源。
+不用升级服务器、也不用起容器，就能看清上游某一版实际改了哪些接口和字段：`scripts/dump-upstream-openapi.py` 从 `../MoviePilot` 的 tag 里装配 FastAPI 应用（`create_app()` + `init_routers()`）后直接 dump `app.openapi()`。它覆盖 `/api/v1/openapi.json` 的静态路由部分，是服务器文档的**真子集**：运行期安装的插件路由（`/api/v1/plugin/*`）不在其中。因此生成快照不要和从服务器实抓的文档互相做基线，否则插件路由会整批报成移除路径。
 
 ```bash
 python3 scripts/dump-upstream-openapi.py --list-tags
@@ -26,7 +26,7 @@ python3 scripts/dump-upstream-openapi.py --diff v3.2.18 v3.3.0 --filter storage
 
 - 快照写到 `.upstream-contracts/`（已被 Git 忽略），每份附 `provenance-<tag>.json` 记录 tag、commit、`sha256`、path/schema 数量。MoviePilot 是 GPL-3.0，派生文档不签入 CC0 仓库。
 - 前置条件：本地 `../MoviePilot` 有 `.venv` 或 `venv`，且能借到一个 `app/application/site/sites.*.so`（该模块是 Cython 编译产物，git 里只有 `.pyi`）。它只影响运行期逻辑，不参与路由与 schema 定义。
-- `--diff` 忽略 `description`/`title`/`examples` 等展示字段，只报新增、移除、类型/可空/必填/默认值变化；加了 `--fail-on-difference` 时存在结构差异就以 1 退出，可用于脚本或 CI。
+- `--diff` 忽略 `description`/`title`/`examples` 等纯展示字段，报新增、移除、类型/可空/必填/默认值和 `deprecated` 变化；`--filter` 按对象名（路径/`schema` 名）过滤，不看属性名。加了 `--fail-on-difference` 时存在结构差异就以 1 退出，可用于脚本或 CI。
 - 边界：这只能证明**接口定义层**是否兼容。语义层面的坑（例如同类型多实例存储下旧代码落错实例）不会体现在 schema 里，仍要靠版本门禁或行为用例判断。
 - 已生成的逐版差异见 `docs/upstream-openapi-matrix.md`。
 

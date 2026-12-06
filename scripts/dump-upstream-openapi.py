@@ -5,9 +5,11 @@
 
     create_app() + init_routers(app) -> app.openapi()
 
-这样拿到的文档与后端 `/api/v1/openapi.json` 同源，可用于回答"上游这一版改了哪些
-接口/字段"。快照写进 `.upstream-contracts/`（已被 Git 忽略）：MoviePilot 是 GPL-3.0，
-把派生文档签进 CC0 仓库没有意义，运行期生成更干净。
+这样拿到的文档覆盖后端 `/api/v1/openapi.json` 的静态路由部分，可用于回答"上游这一版
+改了哪些接口/字段"。注意它是服务器文档的**真子集**：运行期安装的插件路由
+（`/api/v1/plugin/*`）不会出现在生成文档里，所以生成快照不要和"从服务器实抓的文档"
+互相做基线比较，否则插件路由会全部报成"移除路径"。快照写进 `.upstream-contracts/`
+（已被 Git 忽略）：MoviePilot 是 GPL-3.0，把派生文档签进 CC0 仓库没有意义。
 
 已知约束：`app/application/site/sites` 是 Cython 编译模块，git 里只有 `.pyi` 存根。
 从本地 checkout 借一个已编译的 `.so` 即可导入；它只影响运行期逻辑，不参与路由与
@@ -35,10 +37,9 @@ import tempfile
 REPO = Path(__file__).resolve().parents[1]
 OUTPUT_DIR = REPO / ".upstream-contracts"
 DUMP_TIMEOUT_SECONDS = 300
-# 只忽略纯展示字段；类型、必填、可空、枚举、默认值一律参与比较。
-IGNORED_KEYS = frozenset(
-    {"description", "title", "examples", "example", "summary", "deprecated"}
-)
+# 只忽略纯展示字段；类型、必填、可空、枚举、默认值、废弃标记一律参与比较。
+# deprecated 是语义信号（项目内的 OpenAPIContractChecker 把它记为 review），不能当展示字段丢掉。
+IGNORED_KEYS = frozenset({"description", "title", "examples", "example", "summary"})
 
 DUMP_DRIVER = """
 import json
@@ -141,7 +142,7 @@ def extract_tag(source, tag, destination):
     finally:
         if archive.stdout is not None:
             archive.stdout.close()
-    archive_exit = archive.wait()
+        archive_exit = archive.wait()
     if archive_exit or extracted.returncode:
         raise DumpError(f"解包 {tag} 失败（git archive 退出码 {archive_exit}）")
 
@@ -249,7 +250,11 @@ def generate(source, tag, python, sites_so):
             f"-> {target}"
         )
         if not borrowed:
-            print(f"{tag}: 没有找到可借的 sites 模块，按源码可用处理", file=sys.stderr)
+            print(
+                f"{tag}: 未找到可借的 sites 编译模块；该版本不需要它时才能这样生成"
+                "（需要时会在装配阶段报 ImportError）",
+                file=sys.stderr,
+            )
         return target
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -345,13 +350,17 @@ def main(argv=None):
     parser.add_argument(
         "--diff", nargs=2, metavar=("LEFT", "RIGHT"), help="比较两份已生成快照"
     )
-    parser.add_argument("--filter", help="只报告名称包含该子串的路径与 schema")
+    parser.add_argument(
+        "--filter", help="只报告名称包含该子串的路径与 schema（按对象名匹配，不看属性名）"
+    )
     parser.add_argument(
         "--fail-on-difference", action="store_true", help="--diff 有结构差异时以 1 退出"
     )
     parser.add_argument("--python", help="生成用的 Python 解释器，默认取上游 .venv")
     parser.add_argument("--sites-so", help="Cython sites 模块的 .so 路径，默认从上游 checkout 借")
     args = parser.parse_args(argv)
+    if args.diff and args.tag:
+        parser.error("--diff 与 --tag 不能同时使用")
 
     source = args.source.resolve()
     if not source.is_dir():
@@ -377,7 +386,7 @@ def main(argv=None):
         for tag in args.tag:
             generate(source, tag, python, sites_so)
         return 0
-    except DumpError as error:
+    except (DumpError, OSError, ValueError) as error:
         print(f"错误：{error}", file=sys.stderr)
         return 2
 
