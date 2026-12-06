@@ -81,6 +81,84 @@ final class OpenAPIContractOfflineTests: XCTestCase {
     )
   }
 
+  /// 契约模板匹配必须拒绝"静态段 ↔ 参数段"：`/media/mapping` 不是 `/media/{media_id}`。
+  func testTemplateMatchingSeparatesLiteralFromParameter() {
+    XCTAssertTrue(OpenAPIPathIndex.templatesMatch("/media/{id}", "/media/{media_id}"))
+    XCTAssertTrue(OpenAPIPathIndex.templatesMatch("/media/mapping", "/media/mapping"))
+    XCTAssertFalse(OpenAPIPathIndex.templatesMatch("/media/mapping", "/media/{media_id}"))
+    XCTAssertFalse(OpenAPIPathIndex.templatesMatch("/subscribe/123", "/subscribe/{id}"))
+  }
+
+  /// 经 `OpenAPIContractChecker.check` 入口验证静态路径不会被同级参数路径顶替。
+  func testCheckerDoesNotMatchStaticPathToParameterizedSibling() throws {
+    let mediaDetailOp: JSONValue = .object([
+      "parameters": .array([
+        .object([
+          "name": .string("media_id"),
+          "in": .string("path"),
+          "required": .bool(true),
+          "schema": .object(["type": .string("string")]),
+        ])
+      ]),
+      "responses": successResponse(schema: .object(["type": .string("object")])),
+    ])
+    let mediaMappingOp: JSONValue = .object([
+      "parameters": .array([
+        .object([
+          "name": .string("media_id"),
+          "in": .string("query"),
+          "required": .bool(true),
+          "schema": .object(["type": .string("string")]),
+        ])
+      ]),
+      "responses": successResponse(schema: .object(["type": .string("object")])),
+    ])
+    let mappingCatalog = [
+      TVAPIOperationBuilder.get(
+        "/media/mapping",
+        query: [TVAPIParam.query("media_id", alwaysSent: true)],
+        coverage: [.liveReadOnly]
+      )
+    ]
+
+    // 1) live 删除了 /media/mapping、只剩 /media/{media_id}：必须报 pathMissing，不得误配。
+    let missingLive = try makeDocument(paths: [
+      "/api/v1/media/{media_id}": .object(["get": mediaDetailOp])
+    ])
+    let missingReport = OpenAPIContractChecker.check(
+      live: missingLive, baseline: nil, catalog: mappingCatalog)
+    XCTAssertTrue(
+      missingReport.failures.contains {
+        $0.kind == .pathMissing && $0.operationID == "GET /media/mapping"
+      },
+      missingReport.formattedDescription
+    )
+
+    // 2) baseline 只有 /media/{media_id}，live 新增 /media/mapping：
+    //    应报 catalogMissing（review），不能把 /media/mapping 拿去跟 /media/{media_id} 比出 failure。
+    let addedLive = try makeDocument(paths: [
+      "/api/v1/media/{media_id}": .object(["get": mediaDetailOp]),
+      "/api/v1/media/mapping": .object(["get": mediaMappingOp]),
+      "/api/v1/media/unregistered_static": .object(["get": simpleGET()]),
+    ])
+    let addedReport = OpenAPIContractChecker.check(
+      live: addedLive, baseline: missingLive, catalog: mappingCatalog)
+    XCTAssertTrue(addedReport.failures.isEmpty, addedReport.formattedDescription)
+    XCTAssertTrue(
+      addedReport.reviews.contains {
+        $0.kind == .catalogMissing && $0.operationID == "GET /media/mapping"
+      },
+      addedReport.formattedDescription
+    )
+    // 3) 同族新增的未登记静态接口不能被 catalogMatches 误当成已登记的 /media/{media_id} 吞掉。
+    XCTAssertTrue(
+      addedReport.infos.contains {
+        $0.kind == .relatedEndpointAdded && $0.operationID == "GET /media/unregistered_static"
+      },
+      addedReport.formattedDescription
+    )
+  }
+
   func testMissingPathIsFailure() throws {
     let live = try makeDocument(paths: [:])
     let catalog = [
@@ -353,91 +431,6 @@ final class OpenAPIContractOfflineTests: XCTestCase {
     XCTAssertTrue(withException.infos.contains { $0.excepted && $0.kind == .parameterTypeMismatch })
   }
 
-  func testHTMLResponseIsDetected() {
-    let html = Data("<!DOCTYPE html><html><body>login</body></html>".utf8)
-    XCTAssertTrue(OpenAPIContractSupport.isProbablyHTML(data: html, contentType: "text/html"))
-    XCTAssertTrue(OpenAPIContractSupport.isProbablyHTML(data: html, contentType: "application/json"))
-    XCTAssertFalse(
-      OpenAPIContractSupport.isProbablyHTML(
-        data: Data("{\"openapi\":\"3.1.0\"}".utf8),
-        contentType: "application/json"
-      )
-    )
-  }
-
-  func testOpenAPIFetchRejectsMissingDocument() async throws {
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.protocolClasses = [OpenAPIResponseURLProtocol.self]
-    let session = URLSession(configuration: configuration)
-    defer { OpenAPIResponseURLProtocol.reset() }
-
-    let statusScenarios: [(status: Int, contentType: String, body: Data, isJSON: Bool)] = [
-      (404, "application/json", Data(#"{"detail":"Not Found"}"#.utf8), true),
-      (401, "application/json", Data(#"{"detail":"Unauthorized"}"#.utf8), true),
-      (404, "application/json", Data("not-json".utf8), false),
-    ]
-
-    for scenario in statusScenarios {
-      OpenAPIResponseURLProtocol.configure(
-        statusCode: scenario.status,
-        contentType: scenario.contentType,
-        body: scenario.body
-      )
-      do {
-        _ = try await OpenAPIContractSupport.fetchOpenAPI(
-          baseURL: "https://openapi-offline.local",
-          session: session
-        )
-        XCTFail("HTTP \(scenario.status) should not produce an OpenAPI document")
-      } catch let error as OpenAPIFetchError {
-        guard case let .httpStatus(statusCode, isJSON) = error else {
-          XCTFail("HTTP \(scenario.status) should surface as an HTTP status, got \(error)")
-          continue
-        }
-        XCTAssertEqual(statusCode, scenario.status)
-        XCTAssertEqual(isJSON, scenario.isJSON)
-      } catch {
-        XCTFail("HTTP \(scenario.status) should surface as OpenAPIFetchError, got \(error)")
-      }
-    }
-
-    OpenAPIResponseURLProtocol.configure(
-      statusCode: 404,
-      contentType: "text/html",
-      body: Data("<!DOCTYPE html><html>login</html>".utf8)
-    )
-    do {
-      _ = try await OpenAPIContractSupport.fetchOpenAPI(
-        baseURL: "https://openapi-offline.local",
-        session: session
-      )
-      XCTFail("HTML 404 should not produce an OpenAPI document")
-    } catch let error as OpenAPIFetchError {
-      XCTAssertEqual(error, .htmlLoginPage(statusCode: 404))
-    } catch {
-      XCTFail("HTML 404 should surface as OpenAPIFetchError, got \(error)")
-    }
-  }
-
-  func testOpenAPIFetchStillParsesSuccessfulDocument() async throws {
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.protocolClasses = [OpenAPIResponseURLProtocol.self]
-    let session = URLSession(configuration: configuration)
-    defer { OpenAPIResponseURLProtocol.reset() }
-    OpenAPIResponseURLProtocol.configure(
-      statusCode: 200,
-      contentType: "application/json",
-      body: Data(#"{"openapi":"3.1.0","paths":{}}"#.utf8)
-    )
-
-    let fetched = try await OpenAPIContractSupport.fetchOpenAPI(
-      baseURL: "https://openapi-offline.local",
-      session: session
-    )
-    XCTAssertEqual(fetched.document.openAPIVersion, "3.1.0")
-    XCTAssertEqual(fetched.document.paths, [:])
-  }
-
   func testUnsupportedSchemaIsFailureNotPass() throws {
     let live = try makeDocument(
       paths: [
@@ -496,9 +489,10 @@ final class OpenAPIContractOfflineTests: XCTestCase {
     XCTAssertTrue(exceptions.contains { $0.id == "media.search.media_source-query-array" })
     XCTAssertTrue(exceptions.contains { $0.id == "subscribe.fork.id-int-or-string" })
 
+    // 基线刷新是有意为之的摩擦：换基线时必须同时改这一处期望值，避免快照被悄悄替换。
     let baseline = try OpenAPIContractSupport.loadDocument("openapi-baseline.json")
     XCTAssertEqual(baseline.title, "MoviePilot")
-    XCTAssertEqual(baseline.version, "v3.0.8")
+    XCTAssertEqual(baseline.version, "v3.3.1")
     XCTAssertFalse(baseline.paths.isEmpty)
 
     let fork = try XCTUnwrap(
@@ -1903,43 +1897,4 @@ private func assertUnionReorderIsNotBlocking(
     file: file,
     line: line
   )
-}
-
-private final class OpenAPIResponseURLProtocol: URLProtocol, @unchecked Sendable {
-  nonisolated(unsafe) private static var statusCode = 200
-  nonisolated(unsafe) private static var contentType = "application/json"
-  nonisolated(unsafe) private static var body = Data()
-
-  static func configure(statusCode: Int, contentType: String, body: Data) {
-    Self.statusCode = statusCode
-    Self.contentType = contentType
-    Self.body = body
-  }
-
-  static func reset() {
-    configure(statusCode: 200, contentType: "application/json", body: Data())
-  }
-
-  override class func canInit(with request: URLRequest) -> Bool { true }
-
-  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-
-  override func startLoading() {
-    guard let url = request.url,
-      let response = HTTPURLResponse(
-        url: url,
-        statusCode: Self.statusCode,
-        httpVersion: nil,
-        headerFields: ["Content-Type": Self.contentType]
-      )
-    else {
-      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
-      return
-    }
-    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-    client?.urlProtocol(self, didLoad: Self.body)
-    client?.urlProtocolDidFinishLoading(self)
-  }
-
-  override func stopLoading() {}
 }

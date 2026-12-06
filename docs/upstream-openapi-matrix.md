@@ -1,0 +1,94 @@
+# 上游 OpenAPI 版本差异矩阵
+
+本页记录"声称兼容"的每个 MoviePilot 版本之间，接口定义到底变了什么。数据由 `scripts/dump-upstream-openapi.py` 从 `../MoviePilot` 的 tag 直接生成 OpenAPI 后逐版对比得到（2026-12-06 执行，登记 36 个版本中 35 个可生成）。
+
+## 怎么读
+
+- 对比口径：只比接口定义，忽略 `description`/`title`/`examples` 这类**展示元数据**。只忽略出现在 schema 关键字位置的键；`properties` 里叫 `title`/`description`/`summary`/`content` 的是业务字段，照常参与比较，这些字段值里的 `default`/`const`/`enum` 也按原值比较。
+- 自动生成的 `operationId` 不参与比较：FastAPI 的多方法路由（同一路径的 `GET`/`HEAD`）会按哈希种子在 `..._get`/`..._head` 之间翻面，它不是 HTTP 契约的一部分。生成时固定 `PYTHONHASHSEED=0`，同一 tag 重跑可复现。
+- `+路径`/`-路径` 是路径级新增与移除；`改操作` 覆盖方法级变化（同一路径新增 `POST`、`HEAD` 也会算作变化）。
+- `其它组件` 统计 `components` 里除 `schemas` 之外的部分（安全方案、公共参数、请求体等）以及顶层 `security` 的变化。认证方案改一个 header 名就会影响所有请求，所以这部分宁可多报也不能漏。
+- `改 schema` 只统计类型、可空、必填、默认值这类结构变化，纯文案改动不计。
+- 最后一列只列与本项目关系最大的存储/整理相关对象。
+- 历史多版本快照不签入仓库，只在本地产出（仓库只保留一份最新单版本契约基线 `openapi-baseline.json` 供离线测试使用）。每份快照旁的 `provenance-<tag>.json` 记录实际解析到的 commit 与 sha256；`--diff`、`--write-manifest` 与 Swift 快照入口读取时都会校验 sha256、tag 与文档 `info.version`，来路不明、改名或被改过的快照直接判失败。
+- 每个版本的来源（tag / commit / sha256 / 规模）汇总在 `docs/upstream-openapi-manifest.json`，由 `--write-manifest` 生成；用例或矩阵需要追溯时看这份清单，不看本地缓存。
+- 上游把 `v3.2.9` 标签前移过（`195747fae` → `b186df432`），也把 `v3.3.0` 标签前移过（`22de9825a` → `39e6617a9`，追加了 9 个修复/维护提交，包含 `APP_RESOURCE_SEARCH_ENABLE` 与 `/media/status` TMDB 回退，但未改变 HTTP OpenAPI schema）。本页与 `docs/upstream-openapi-manifest.json` 使用的都是前移后的构建；如果你手上的实例是早期构建，同一版本号的接口或行为可能与这里不同。
+
+## 矩阵
+
+| 版本 | paths | schemas | +路径 | -路径 | 改 schema | 其它组件 | 改操作 | 该版动到的存储/整理接口 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| v3.0.4 | 369 | 570 | — | — | — | — | — | 首个可生成版本（v2.15.6 无法生成） |
+| v3.0.5 | 369 | 570 | 0 | 0 | 0 | 0 | 1 | — |
+| v3.0.7 | 379 | 578 | 10 | 0 | 0 | 0 | 0 | — |
+| v3.0.10 | 379 | 578 | 0 | 0 | 5 | 0 | 1 | — |
+| v3.0.10-1 | 379 | 578 | 0 | 0 | 0 | 0 | 0 | — |
+| v3.1.0 | 379 | 580 | 0 | 0 | 7 | 0 | 1 | `ManualTransferItem`、`ManualTransferPreviewItem`、`TransferManualReviewRequest` |
+| v3.1.1 | 381 | 586 | 2 | 0 | 0 | 0 | 0 | `/api/v1/transfer/queue/page` |
+| v3.1.2 | 381 | 586 | 0 | 0 | 1 | 0 | 2 | `ManualTransferItem` |
+| v3.1.2-1 | 381 | 586 | 0 | 0 | 0 | 0 | 0 | — |
+| v3.1.4 | 382 | 588 | 1 | 0 | 0 | 0 | 1 | — |
+| v3.1.6 | 387 | 594 | 5 | 0 | 2 | 0 | 0 | — |
+| v3.1.7 | 389 | 601 | 2 | 0 | 1 | 0 | 5 | — |
+| v3.1.8 | 389 | 601 | 0 | 0 | 0 | 0 | 0 | — |
+| v3.1.9 | 390 | 602 | 1 | 0 | 8 | 0 | 0 | `/api/v1/history/transfer/{history_id}/replan`、`ManualTransferItem`、`TransferHistory-Input` |
+| v3.2.0 | 398 | 616 | 8 | 0 | 4 | 1 | 0 | `/api/v1/transfer/tasks/{task_id}/manual-review/discard`、`FileItem-Input`、`FileItem-Output` |
+| v3.2.1 | 401 | 626 | 3 | 0 | 3 | 0 | 3 | — |
+| v3.2.2 | 401 | 626 | 0 | 0 | 0 | 0 | 1 | — |
+| v3.2.3 | 401 | 626 | 0 | 0 | 1 | 0 | 0 | — |
+| v3.2.4 | 401 | 637 | 0 | 0 | 6 | 0 | 2 | `TransferHistory-Input`、`TransferHistory-Output` |
+| v3.2.5 | 401 | 637 | 0 | 0 | 0 | 0 | 0 | — |
+| v3.2.6 | 401 | 637 | 0 | 0 | 3 | 0 | 2 | `ManualTransferItem` |
+| v3.2.7 | 414 | 657 | 13 | 0 | 1 | 0 | 1 | — |
+| v3.2.8 | 415 | 658 | 1 | 0 | 1 | 0 | 0 | — |
+| v3.2.9 | 416 | 659 | 1 | 0 | 1 | 0 | 1 | — |
+| v3.2.10 | 423 | 673 | 7 | 0 | 3 | 0 | 3 | — |
+| v3.2.11 | 423 | 673 | 0 | 0 | 0 | 0 | 0 | — |
+| v3.2.12 | 425 | 673 | 2 | 0 | 2 | 0 | 6 | `/api/v1/transfer/name/preview` |
+| v3.2.13 | 425 | 673 | 0 | 0 | 2 | 0 | 0 | — |
+| v3.2.14 | 436 | 702 | 11 | 0 | 3 | 0 | 3 | — |
+| v3.2.15 | 440 | 710 | 4 | 0 | 0 | 0 | 0 | — |
+| v3.2.16 | 441 | 713 | 1 | 0 | 6 | 0 | 0 | — |
+| v3.2.17 | 441 | 713 | 0 | 0 | 1 | 0 | 1 | — |
+| v3.2.18 | 446 | 719 | 5 | 0 | 2 | 0 | 0 | — |
+| v3.3.0 | 453 | 727 | 7 | 0 | 3 | 1 | 7 | `/api/v1/storage/instances`、`StorageOption` |
+| v3.3.1 | 453 | 727 | 0 | 0 | 1 | 0 | 0 | — |
+
+## 从矩阵能直接看出的结论
+
+1. **路径只增不删**：v3.0.4 → v3.3.1 全程 `-路径` 为 0，上游在路径层面是纯增量的。
+2. **存储/整理真正变过的版本**：v3.1.0、v3.1.1、v3.1.2、v3.1.9、v3.2.0、v3.2.4、v3.2.6、v3.2.12、v3.3.0。其中 v3.3.0 是唯一一次动到"存储选择"语义的版本：新增 `/api/v1/storage/instances` 与 `StorageOption.id`，而 `storage` 字段类型仍是 `string | null`，旧类型别名继续被后端接受。
+3. **v3.3.0 新增了一个安全方案**（`McpPersonalBearer`），TV 不使用 MCP，但这类变化现在会进 `其它组件`，不再被漏掉。
+4. **方法级变化也真实存在**：v3.2.4 在既有路径上新增 `POST /api/v1/history/transfer`（整理历史外部登记），v3.2.14 新增 `HEAD /api/v1/mediaserver/stream`。只比路径集合会漏掉这类变化。
+5. **热修复版本结构变化很小或为零**：v3.2.15、v3.3.1 的 `改操作` 为 0，v3.3.1 只有 `MetaInfo` 一个 schema 变化（新增可选字段，见下节实测）。登记仍按精确版本逐个确认。
+6. `v2.15.6` 无法生成：该版本依赖 `zhconv_rs` 等旧编译依赖，现有 venv 不满足。v2 协议由 `BackendProtocol/MoviePilotV2` 整层替换，不在本矩阵的评价范围。
+
+## 契约检查对 v3.3.0 的实测结果
+
+把快照当成"后端实际文档"喂给测试目标里的 `OpenAPIContractChecker`，用的是同一套 TV 接口清单、例外表和分级规则（服务器端 OpenAPI 检查已移除，见 `docs/backend-compatibility-tests.md`）：
+
+| 对比 | 检查操作数 | failure | review | info | blocking |
+| --- | ---: | ---: | ---: | ---: | --- |
+| v3.2.18 作 live、v3.2.18 作基线（自比对照） | 114 | 0 | 0 | 221 | false |
+| **v3.3.0 作 live、v3.2.18 作基线（本次增量）** | 114 | **0** | **0** | 222 | **false** |
+| v3.3.1 作 live、v3.3.0 作基线（热修复复核） | 114 | 0 | 6 | 222 | **true** |
+
+结论：**v3.3.0 相对 v3.2.18 的整理/存储变化，契约检查判为兼容，不会红。** 与存储/整理相关的发现共 20 条，全部是 `unusedEndpoint`（TV 没有使用的整理类接口），属于 info 级。v3.3.1 则新增 `MetaInfo.content_variant` 等可选字段，被判 6 条 review，属于需要人工确认的变化。
+
+这说明契约检查只能抓住"破坏性"改动——路径消失、必有参数新增、类型/可空性反转。像 `storage` 从"类型"扩展为"实例 ID 或旧类型别名"这种**向后兼容的语义扩展**，schema 上仍然成立，检查器没有理由报错。
+
+仓库里提交的基线已刷新到 **v3.3.1**（由 `--tag v3.3.1` 生成后按紧凑单行格式保存，2026-12-06；JSON 结构与 `.upstream-contracts/openapi-v3.3.1.json` 完全一致，因去掉空白分隔字节 sha256 与清单不同），默认对照对象就是它。刷新前用旧基线（v3.0.8）重放得到的 4 个 failure 与 85 个 review（路径匹配修复后为 1 个 failure 与 84 个 review）已逐类裁决，记录在 `docs/upstream-openapi-baseline-review.md`。旧基线停在 2026-10-23 的 v3.0.8，跨了十几个版本才刷新一次，因此会产生大量相对旧基线的累积发现——这正是要按版本推进基线的原因。以后登记新版本时，用最新快照替换 `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`，并同步 `OpenAPIContractOfflineTests` 里钉住的基线版本号。
+
+## 重跑
+
+```bash
+python3 scripts/dump-upstream-openapi.py --list-tags
+# 比较两边都要有快照；从空缓存开始时一次生成两个版本
+python3 scripts/dump-upstream-openapi.py --tag v3.3.0 --tag v3.3.1
+python3 scripts/dump-upstream-openapi.py --diff v3.3.0 v3.3.1 --filter storage
+python3 scripts/dump-upstream-openapi.py --write-manifest   # 汇总来源清单
+```
+
+需要整表时，对登记表里的版本逐个 `--tag` 生成，再按相邻顺序 `--diff`。`--diff` 只读本地快照，不需要上游检出。
+
+边界：本矩阵只说明**接口定义层**是否兼容。语义层面的问题（例如同类型多存储实例下旧代码静默落到第一个实例）不会体现在这里，仍需版本门禁或行为用例判断。
