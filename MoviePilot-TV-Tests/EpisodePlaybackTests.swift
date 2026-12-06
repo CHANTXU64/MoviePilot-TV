@@ -16,7 +16,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: "v3.2.6"))
     XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: "3.2.6"))
     XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: "v3.2.6-1"), "热修复版本照常提供")
-    XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: "v3.3.0"), "未登记的更新版本照常提供")
+    XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: "v3.3.2"), "未登记的更新版本照常提供")
     XCTAssertFalse(InAppPlaybackAvailability.supports(backendVersion: nil), "读不出版本时不提供")
     XCTAssertFalse(InAppPlaybackAvailability.supports(backendVersion: "dev"), "无法解析的版本不提供")
     XCTAssertTrue(

@@ -69,6 +69,7 @@
 | v3.2.17 | de733bd30e18cbc919b495b65a9fd2d5ca55ebd0 | v3.2.17 | 订阅活动支持起止时间筛选（`since`/`until` 与 `days` 互斥），Plex 请求标识保留，插件旧 API 路由声明保留，Docker 停机等待 supervisor。TV 不调用订阅活动接口，已用请求与返回字段未变 |
 | v3.2.18 | ec3887f6ce94308e6fab131318f21ea1256dea5a | v3.2.18 | 音乐艺人规范名与稳定别名、原生通行密钥协议与迁移、插件默认侧栏权限（先收紧后回退）、SMB 同名覆盖重命名、TriMeMedia 图片鉴权、订阅活动无归属回收与完成/删除竞态修复。TV 已用接口与写回字段未变，通行密钥无 TV 入口 |
 | v3.3.0 | 22de9825a2f700e3fa56217eec10420a4675c6e7 | v3.3.0 | 存储全链路改为多实例并以实例 ID 为准（旧类型别名等价配置首实例），正在观看与媒体库列表严格使用个人绑定令牌、允许无密码绑定，新增 `/mediaserver/chapter-image`、`/storage/instances`、`/mcp/keys`，代理流透传客户端 UA、推送通知带来源图标、工作流分享缓存 60s TTL。TV 已改用实例引用提交整理目标并同步转移历史显示；新增接口无 TV 入口 |
+| v3.3.1 | b7ceb95d48e3b3bb8f44b9f69d63cb1f0fdb3c74 | v3.3.1 | 存储快照别名校验修正、非 ASCII 类型补确定性实例 ID，整理前解析存储别名；`/media/status` 增加 TMDB 关系回退；`MetaInfo` 新增可选 `content_variant`；用户全局设置新增 `APP_RESOURCE_SEARCH_ENABLE`；其余为订阅/搜索/识别性能修复。TV 已用接口与字段未变 |
 
 v3.2.10 的源码核对以当前 v3.2.9 标签 `b186df432` 为基准；表中 v3.2.9 的 `195747fae` 是首次登记时的标签提交，官方后来前移，差异见上文单集试看说明。
 
@@ -335,6 +336,20 @@ v3.1.2 与 v3.1.2-1 均精确登记为兼容，配套 Web 均为 v3.1.2。TV 在
 - **验证边界**：契约部分为源码对照，未运行真实后端兼容测试。
 
 **登记验证**：在 tvOS 27.2 Simulator 上运行 `python3 scripts/test-tvos.py --only-testing MoviePilot-TV-Tests/SystemVersionInfoTests --only-testing MoviePilot-TV-Tests/ReorganizeViewModelTests --only-testing MoviePilot-TV-Tests/TransferHistoryViewModelTests --only-testing MoviePilot-TV-Tests/CompatibilityManifestTests --only-testing MoviePilot-TV-Tests/CompatibilityManifestServiceTests --only-testing MoviePilot-TV-Tests/AppUpdateTests --only-testing MoviePilot-TV-Tests/PermissionScopedLoadViewModelTests`，7 个套件共 134 个用例 0 失败（含随登记表推进需要同步改动的 App 更新与远端清单用例，以及整理目录按存储过滤的用例）。`--full` 在 tvOS 18.5 / 26.5 / 27.2 上各 2864 个用例 0 失败；未连真实后端、未做 UI 视觉验收。
+
+### v3.3.0 → v3.3.1 核对范围与边界
+
+对照官方后端 [v3.3.0 → v3.3.1](https://github.com/jxxghp/MoviePilot/compare/v3.3.0...v3.3.1) 及各标签 `version.py` 指定的 Web [v3.3.0 → v3.3.1](https://github.com/jxxghp/MoviePilot-Frontend/compare/v3.3.0...v3.3.1)。后端目标提交 `b7ceb95d48e3b3bb8f44b9f69d63cb1f0fdb3c74`（28 个提交），Web 目标提交 `3db5e9f6`（4 个提交）。核对时点 2026-12-06。
+
+- **存储**：`StorageSnapshot` 两处修复——`from_payload` 的 ASCII 校验改为只对真实实例 ID 生效（`c286157b8`），`__init__` 在「非 ASCII 类型且缺少 id」时补确定性 legacy id（`c76323f56`）；`/system/setting/public/Storages` 的投影未变（v3.3.0 起已返回 `id`），TV 的实例引用契约不受影响，整理执行侧受益。
+- **整理**：`transhandler` 在源清理前解析存储别名（`b32519dd6`），属后端执行细节；`content_variant` 成为一等语义（`ecc01f559`），影响 latest 版本清理与订阅入库同步，TV 不读取该字段。
+- **媒体与搜索**：`/media/status` 在来源未入库时用已有 TMDB 关系回查（TV 未调用该端点）；`MetaInfo` 新增可选 `content_variant`。区间其余提交为订阅 RSS、识别、搜索、站点缓存、数据库与转移历史的内部修复（含「失败且无目标记录允许删除」这类放宽），`app/api`、`app/schemas` 的改动只涉及 `media.py`、`system.py`、`context.py`、`event.py`、`exports.py`、`types.py`，TV 的请求与返回字段未变。
+- **设置**：`APP_RESOURCE_SEARCH_ENABLE`（默认 true）加在 `GET /system/global/user` 的白名单（`get_user_global_setting`），不是 `/system/global`；TV 两个端点都读，新增键是可选字段。
+- **Web 配套**：v3.3.1 的 4 个 Web 提交（手动复核面板重做、资源页返回保留结果、MediaCard 状态查询、下载器 Windows 路径）都没有 TV 对应页面，不构成兼容问题。
+- **必须修与候选**：必须修 = 无。功能候选 =「资源搜索总开关」写入 `docs/frontend-update-todo.md`（按 `>= v3.3.1` 门禁）。人工复核面板、音乐身份事件、内容变体暂不跟进。
+- **验证边界**：契约部分为源码对照，未运行真实后端兼容测试。
+
+**登记验证**：在 tvOS 27.2 Simulator 上运行 `scripts/test-tvos.py --runtime 27.2 --only-testing MoviePilot-TV-Tests/SystemVersionInfoTests --only-testing MoviePilot-TV-Tests/AppUpdateTests --only-testing MoviePilot-TV-Tests/CompatibilityManifestTests --only-testing MoviePilot-TV-Tests/CompatibilityManifestServiceTests --only-testing MoviePilot-TV-Tests/ReorganizeViewModelTests --only-testing MoviePilot-TV-Tests/EpisodePlaybackTests`，6 个套件共 103 个用例 0 失败。本轮按用户要求直接推送，未运行 `--full` 三版本矩阵；未连真实后端、未做 UI 视觉验收。
 
 ## v2 后端协议适配（v2.15.6）
 
