@@ -3,7 +3,7 @@ import XCTest
 @testable import MoviePilot_TV
 
 /// 行插入动画的键只比较「哪些行存在」：顺序、重复不影响；行出现 / 消失必须改变键。
-/// 延迟淡入曲线前 40% 保持透明，等下方行让开后再线性淡入到 1。
+/// 插入前 40% 保持透明等下方行让开再淡入；移除前 40% 快速淡出并立刻退出焦点与无障碍。
 final class RowInsertionAnimationTests: XCTestCase {
   func testKeyIgnoresOrderAndRepeatedInserts() {
     var first = RowInsertionKey()
@@ -70,6 +70,31 @@ final class RowInsertionAnimationTests: XCTestCase {
     XCTAssertFalse(RowInsertionAnimation.isHiddenFromInteraction(for: 0.7))
     XCTAssertFalse(RowInsertionAnimation.isHiddenFromInteraction(for: 1))
     XCTAssertFalse(RowInsertionAnimation.isHiddenFromInteraction(for: 1.2))
+  }
+
+  func testRemovalOpacityFadesOutQuicklyThenStaysInvisible() {
+    let fade = RowInsertionAnimation.removalFadeFraction
+    let invisibleThreshold = 1 - fade
+
+    XCTAssertEqual(RowInsertionAnimation.removalOpacity(for: 1.25), 1, accuracy: 0.0001)
+    XCTAssertEqual(RowInsertionAnimation.removalOpacity(for: 1), 1, accuracy: 0.0001)
+    XCTAssertEqual(RowInsertionAnimation.removalOpacity(for: 1 - fade * 0.25), 0.75, accuracy: 0.0001)
+    XCTAssertEqual(RowInsertionAnimation.removalOpacity(for: 1 - fade * 0.5), 0.5, accuracy: 0.0001)
+    XCTAssertEqual(RowInsertionAnimation.removalOpacity(for: invisibleThreshold), 0, accuracy: 0.0001)
+    XCTAssertEqual(RowInsertionAnimation.removalOpacity(for: invisibleThreshold / 2), 0, accuracy: 0.0001)
+    XCTAssertEqual(RowInsertionAnimation.removalOpacity(for: 0), 0, accuracy: 0.0001)
+    XCTAssertEqual(RowInsertionAnimation.removalOpacity(for: -0.2), 0, accuracy: 0.0001)
+  }
+
+  func testRemovalHiddenFromInteractionImmediatelyOnceRemovalStarts() {
+    XCTAssertFalse(RowInsertionAnimation.isRemovalHiddenFromInteraction(for: 1.2))
+    XCTAssertFalse(RowInsertionAnimation.isRemovalHiddenFromInteraction(for: 1))
+
+    XCTAssertTrue(RowInsertionAnimation.isRemovalHiddenFromInteraction(for: 0.999))
+    XCTAssertTrue(RowInsertionAnimation.isRemovalHiddenFromInteraction(for: 0.8))
+    XCTAssertTrue(RowInsertionAnimation.isRemovalHiddenFromInteraction(for: 0.6))
+    XCTAssertTrue(RowInsertionAnimation.isRemovalHiddenFromInteraction(for: 0))
+    XCTAssertTrue(RowInsertionAnimation.isRemovalHiddenFromInteraction(for: -0.1))
   }
 
   @MainActor

@@ -30,6 +30,9 @@ enum RowInsertionAnimation {
   /// 插入动画的前 40% 保持透明，等下面的行让开再淡入。
   nonisolated static let fadeStartFraction: CGFloat = 0.4
 
+  /// 移除动画的前 40% 快速淡出到透明，等它淡完再让下面的行完全补位。
+  nonisolated static let removalFadeFraction: CGFloat = 0.4
+
   /// 把插入动画进度映射到透明度：前 40% 完全不显示，之后线性淡入到 1。
   nonisolated static func insertionOpacity(for fraction: CGFloat) -> CGFloat {
     guard fraction > fadeStartFraction else { return 0 }
@@ -42,22 +45,34 @@ enum RowInsertionAnimation {
     insertionOpacity(for: fraction) == 0
   }
 
-  /// 出现时延迟淡入；移除不带过渡。
+  /// 把移除动画剩余进度（1 → 0）映射到透明度：前 40%（1 → 0.6）线性淡出到 0，之后保持透明。
+  nonisolated static func removalOpacity(for remainingFraction: CGFloat) -> CGFloat {
+    let invisibleThreshold = 1 - removalFadeFraction
+    guard remainingFraction > invisibleThreshold else { return 0 }
+    return min(1, (remainingFraction - invisibleThreshold) / removalFadeFraction)
+  }
+
+  /// 进入移除动画（`remainingFraction < 1`）后立即退出焦点与无障碍，避免焦点被拖在正在淡出的行上。
+  nonisolated static func isRemovalHiddenFromInteraction(for remainingFraction: CGFloat) -> Bool {
+    remainingFraction < 1
+  }
+
+  /// 出现时延迟淡入；移除时快速先淡出并立即退出焦点与无障碍。
   ///
-  /// 前 40% 保持透明，等下面的行让开再淡入：新行从最终位置开始显示，而下一行是从原位置逐帧下移，
-  /// 两段同时可见会在中间帧互相穿插。
+  /// 插入前 40% 保持透明，等下面的行让开再淡入；移除镜像相反，前 40% 快速淡出到透明，
+  /// 下面的行起步阶段位移还小，基本不会与正在退场的行互相穿插。
   ///
-  /// 不用 `.move`：整行从下方移入会和正在下移的下一行同轨迹穿过去，行里还有 `scrollClipDisabled` 的内容。
+  /// 不用 `.move`：整行移入移出会和正在补位的下一行同轨迹穿过去，行里还有 `scrollClipDisabled` 的内容。
   /// 也不用 mask：mask 会把行永久裁到自己的边界，页头上移和卡片光晕本来要画出边界。
-  ///
-  /// 移除动画会把「焦点还停在正在消失的行上」的窗口从 0 拉到 0.45s，所以移除保持瞬时，
-  /// 与 `SwiftfinPlayerAdapter` 揭开播放器同理。
   static let transition = AnyTransition.asymmetric(
     insertion: .modifier(
       active: RowInsertionFade(fraction: 0),
       identity: RowInsertionFade(fraction: 1)
     ),
-    removal: .identity
+    removal: .modifier(
+      active: RowRemovalFade(remainingFraction: 0),
+      identity: RowRemovalFade(remainingFraction: 1)
+    )
   )
 }
 
@@ -73,6 +88,25 @@ private struct RowInsertionFade: ViewModifier, Animatable {
   func body(content: Content) -> some View {
     let opacity = RowInsertionAnimation.insertionOpacity(for: fraction)
     let isHidden = RowInsertionAnimation.isHiddenFromInteraction(for: fraction)
+    content
+      .opacity(opacity)
+      .disabled(isHidden)
+      .accessibilityHidden(isHidden)
+  }
+}
+
+/// 把移除剩余进度（1 → 0）映射成快速淡出，并立刻退出焦点与无障碍。
+private struct RowRemovalFade: ViewModifier, Animatable {
+  nonisolated var remainingFraction: CGFloat
+
+  nonisolated var animatableData: CGFloat {
+    get { remainingFraction }
+    set { remainingFraction = newValue }
+  }
+
+  func body(content: Content) -> some View {
+    let opacity = RowInsertionAnimation.removalOpacity(for: remainingFraction)
+    let isHidden = RowInsertionAnimation.isRemovalHiddenFromInteraction(for: remainingFraction)
     content
       .opacity(opacity)
       .disabled(isHidden)
@@ -116,7 +150,7 @@ extension View {
     modifier(RowInsertionContainer(key: key))
   }
 
-  /// 可能后到的行：出现时淡入并让下面的行让位。
+  /// 可能后到或移除的行：出现时延迟淡入并让下面的行让位，移除时快速淡出并让下面的行补位。
   func rowInsertion() -> some View {
     modifier(RowInsertionTransition())
   }

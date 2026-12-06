@@ -2319,7 +2319,7 @@ struct MediaDetailView: View {
         .zIndex(2)
       }
       .focusLiftRow(cardImageSize: PersonCard.imageSize)
-      // 首次出现时走统一的行插入动画（前 40% 透明等下方行让开再淡入，移除瞬时）；
+      // 出现/移除走统一的行过渡（插入延迟淡入、移除快速淡出并立即退出焦点）；
       // 切换演员/职员或分页补位不改变 `contentRowKey`，不会重播动画。
       .rowInsertion()
     }
