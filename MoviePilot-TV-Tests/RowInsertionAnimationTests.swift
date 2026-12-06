@@ -35,8 +35,13 @@ final class RowInsertionAnimationTests: XCTestCase {
 
   func testAbsentRowDoesNotEnterKey() {
     var key = RowInsertionKey()
+    XCTAssertTrue(key.isEmpty)
     key.insert("similar", if: false)
+    XCTAssertTrue(key.isEmpty)
     XCTAssertEqual(key, RowInsertionKey())
+
+    key.insert("credits", if: true)
+    XCTAssertFalse(key.isEmpty)
   }
 
   func testInsertionOpacityWaitsDuringLeadWindowThenFadesLinearly() {
@@ -54,12 +59,24 @@ final class RowInsertionAnimationTests: XCTestCase {
     XCTAssertEqual(RowInsertionAnimation.insertionOpacity(for: 1.25), 1, accuracy: 0.0001)
   }
 
+  func testHiddenFromInteractionOnlyDuringInvisibleLeadWindow() {
+    let start = RowInsertionAnimation.fadeStartFraction
+    XCTAssertTrue(RowInsertionAnimation.isHiddenFromInteraction(for: -0.1))
+    XCTAssertTrue(RowInsertionAnimation.isHiddenFromInteraction(for: 0))
+    XCTAssertTrue(RowInsertionAnimation.isHiddenFromInteraction(for: start / 2))
+    XCTAssertTrue(RowInsertionAnimation.isHiddenFromInteraction(for: start))
+
+    XCTAssertFalse(RowInsertionAnimation.isHiddenFromInteraction(for: start + 0.001))
+    XCTAssertFalse(RowInsertionAnimation.isHiddenFromInteraction(for: 0.7))
+    XCTAssertFalse(RowInsertionAnimation.isHiddenFromInteraction(for: 1))
+    XCTAssertFalse(RowInsertionAnimation.isHiddenFromInteraction(for: 1.2))
+  }
+
   @MainActor
   func testDetailMediaShelfShowsMatchesNonEmptyItems() async {
-    var fetchedItems: [MediaInfo] = []
     let paginator = Paginator<MediaInfo>(
       threshold: 10,
-      fetcher: { _ in fetchedItems },
+      fetcher: { _ in [MediaInfo(title: "测试影片", type: "电影", year: "2026")] },
       processor: { items, newItems in
         items.append(contentsOf: newItems)
         return !newItems.isEmpty
@@ -67,7 +84,6 @@ final class RowInsertionAnimationTests: XCTestCase {
     )
     XCTAssertFalse(DetailMediaShelf.shows(paginator))
 
-    fetchedItems = [MediaInfo(title: "测试影片", type: "电影", year: "2026")]
     await paginator.refresh()
     XCTAssertTrue(DetailMediaShelf.shows(paginator))
 

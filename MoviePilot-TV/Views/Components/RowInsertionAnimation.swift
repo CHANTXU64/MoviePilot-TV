@@ -12,6 +12,8 @@ import SwiftUI
 /// ```
 /// 必须挂在真正的布局容器上：`Group` 是透明的，挂在它上面只有各子视图各自拿到修饰符，
 /// 插入的行和让位的行拿不到同一个 transaction。
+/// 没有任何行时不要提前挂载行容器（`!rowKey.isEmpty` 再挂），否则首行到达会从空键变成非空键，
+/// 下面没有需要让位的行也会白等前 40% 的透明窗口。
 ///
 /// 可能后到的行（必须加在 `if` 里面那一层，加在 `if` 外面不生效——被插入的是里面的视图）：
 /// ```swift
@@ -32,6 +34,12 @@ enum RowInsertionAnimation {
   nonisolated static func insertionOpacity(for fraction: CGFloat) -> CGFloat {
     guard fraction > fadeStartFraction else { return 0 }
     return min(1, (fraction - fadeStartFraction) / (1 - fadeStartFraction))
+  }
+
+  /// 插入动画前 40% 完全透明时退出焦点与无障碍，避免遥控器或 VoiceOver 落到看不见的卡片上；
+  /// 跨过 40% 开始显影时同步解锁。
+  nonisolated static func isHiddenFromInteraction(for fraction: CGFloat) -> Bool {
+    insertionOpacity(for: fraction) == 0
   }
 
   /// 出现时延迟淡入；移除不带过渡。
@@ -63,7 +71,12 @@ private struct RowInsertionFade: ViewModifier, Animatable {
   }
 
   func body(content: Content) -> some View {
-    content.opacity(RowInsertionAnimation.insertionOpacity(for: fraction))
+    let opacity = RowInsertionAnimation.insertionOpacity(for: fraction)
+    let isHidden = RowInsertionAnimation.isHiddenFromInteraction(for: fraction)
+    content
+      .opacity(opacity)
+      .disabled(isHidden)
+      .accessibilityHidden(isHidden)
   }
 }
 
@@ -71,6 +84,9 @@ private struct RowInsertionFade: ViewModifier, Animatable {
 /// 纯值类型，不进主线程隔离（与 `FocusLiftSpan` 等同一写法），测试和视图都能直接用。
 nonisolated struct RowInsertionKey: Equatable, Sendable {
   private(set) var rows: Set<String> = []
+
+  /// 当前是否还没有任何行。空时暂不挂载行容器，首行到达直接显示、不走延迟淡入。
+  var isEmpty: Bool { rows.isEmpty }
 
   mutating func insert(_ row: String, if isPresent: Bool) {
     if isPresent { rows.insert(row) }
