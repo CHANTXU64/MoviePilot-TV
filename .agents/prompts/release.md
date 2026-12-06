@@ -167,7 +167,7 @@ Release Notes 必须使用下面的固定 Markdown 格式。不得自行更改�
     TEST_RUNNER_MOVIEPILOT_VALIDATE_RELEASE_MANIFEST=1 python3 scripts/test-tvos.py --only-testing MoviePilot-TV-Tests/AppChangelogTests
     ```
 
-    汇报实际检查的提交、CI 结果和本次测试范围。对不上已通过的提交、CI 未通过，或还改了版本信息以外的内容时，保留同一环境变量，把定向参数换成 `--full`。日常 CI 校验清单格式和精确条目，发布后单独维护清单时，可按「兼容清单维护」撤销远端登记。
+    汇报实际检查的提交、CI 结果和本次测试范围。对不上已通过的提交、CI 未通过，或还改了版本信息以外的内容时，保留同一环境变量，把定向参数换成 `--full`（三版本，发布兜底不缩减）。日常 CI 校验清单格式和精确条目，发布后单独维护清单时，可按「兼容清单维护」撤销远端登记。
 12. 如果运行在非真实开发环境，必须说明无法本地测试，并确认 GitHub Actions 或真实 Mac/Xcode 环境已经完成验证。
 13. 如果检查失败，必须停止发布，并向用户列出阻塞项。
 
