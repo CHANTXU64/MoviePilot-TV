@@ -466,6 +466,52 @@ def print_report(report):
         print("无结构差异（描述类改动已忽略）")
 
 
+def version_sort_key(tag):
+    """把 v3.2.9 / v3.2.9-1 排成可比较的键。"""
+    body = tag[1:] if tag.startswith("v") else tag
+    main, _, hotfix = body.partition("-")
+    parts = tuple(int(part) if part.isdigit() else 0 for part in main.split("."))
+    return (parts, int(hotfix) if hotfix.isdigit() else 0)
+
+
+def build_manifest():
+    """汇总本地快照的来源清单；仓库里保存一份，方便核对每个版本对应的提交与哈希。"""
+    entries = []
+    for path in OUTPUT_DIR.glob("openapi-*.json"):
+        tag = path.stem[len("openapi-"):]
+        provenance_path = OUTPUT_DIR / f"provenance-{tag}.json"
+        if not provenance_path.is_file():
+            continue
+        provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+        entries.append(
+            {
+                "tag": tag,
+                "commit": provenance.get("commit"),
+                "appVersion": provenance.get("appVersion"),
+                "sha256": provenance.get("sha256"),
+                "pathCount": provenance.get("pathCount"),
+                "schemaCount": provenance.get("schemaCount"),
+            }
+        )
+    entries.sort(key=lambda entry: version_sort_key(entry["tag"]))
+    return {
+        "generatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "versions": entries,
+    }
+
+
+def write_manifest(target):
+    manifest = build_manifest()
+    if not manifest["versions"]:
+        raise DumpError(f"{OUTPUT_DIR} 里没有可汇总的快照；先运行 --tag")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    write_atomically(
+        target,
+        (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+    )
+    return manifest
+
+
 def load_snapshot(tag):
     """读取快照并校验来源；宁可报错也不把无效快照当成"没有差异"。"""
     path = snapshot_path(tag)
@@ -509,6 +555,13 @@ def main(argv=None):
     parser.add_argument(
         "--fail-on-difference", action="store_true", help="--diff 有结构差异时以 1 退出"
     )
+    parser.add_argument(
+        "--write-manifest",
+        nargs="?",
+        const=str(REPO / "docs" / "upstream-openapi-manifest.json"),
+        metavar="PATH",
+        help="把本地快照的来源清单写到 PATH（默认 docs/upstream-openapi-manifest.json）后退出",
+    )
     parser.add_argument("--python", help="生成用的 Python 解释器，默认取上游 .venv")
     parser.add_argument("--sites-so", help="Cython sites 模块的 .so 路径，默认从上游 checkout 借")
     args = parser.parse_args(argv)
@@ -518,6 +571,10 @@ def main(argv=None):
         parser.error("--list-tags 不能与 --diff 或 --tag 同时使用")
 
     try:
+        if args.write_manifest:
+            manifest = write_manifest(Path(args.write_manifest))
+            print(f"清单已写出：{args.write_manifest}（{len(manifest['versions'])} 个版本）")
+            return 0
         if args.diff:
             left, right = args.diff
             report = diff_snapshots(load_snapshot(left), load_snapshot(right), args.filter)

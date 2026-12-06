@@ -1,0 +1,285 @@
+{
+  "generatedAt": "2026-12-06T09:37:55+00:00",
+  "versions": [
+    {
+      "tag": "v3.0.4",
+      "commit": "e195cc164fc8ff869ffee0ea44a49c7ec475310c",
+      "appVersion": "v3.0.4",
+      "sha256": "729b8c331fc42bb2fb6438558d028c61a8b204336d01cab9258b3d2d50626c24",
+      "pathCount": 369,
+      "schemaCount": 570
+    },
+    {
+      "tag": "v3.0.5",
+      "commit": "ce3489ae75ff06119f076550f72df57e6f92a6bf",
+      "appVersion": "v3.0.5",
+      "sha256": "3b4b5b3711c3a9f5a4055c882b629d7ed11fce007fdc62fc0dea3c067b1cfa04",
+      "pathCount": 369,
+      "schemaCount": 570
+    },
+    {
+      "tag": "v3.0.7",
+      "commit": "e2e6ff0dc467fe13ceb9dba8e32573edbf352d86",
+      "appVersion": "v3.0.7",
+      "sha256": "7b7541408c4779e12647222eaa80c87f74208d18a34c7de950b1609389f3973c",
+      "pathCount": 379,
+      "schemaCount": 578
+    },
+    {
+      "tag": "v3.0.10",
+      "commit": "82eeef1681801da98e433bf3c0a9bf04147b8564",
+      "appVersion": "v3.0.10",
+      "sha256": "69ed7090bf2232149265dd4f8d1fd61d6ea03895813046b30de3fb2cf9dd6c60",
+      "pathCount": 379,
+      "schemaCount": 578
+    },
+    {
+      "tag": "v3.0.10-1",
+      "commit": "0aa857173f77de31c7c8d9d2e12052d99f37bcc1",
+      "appVersion": "v3.0.10-1",
+      "sha256": "f75067caafe3959e34bbc8bea08e62b7e8700a7455d78a48f2d204e47e15a228",
+      "pathCount": 379,
+      "schemaCount": 578
+    },
+    {
+      "tag": "v3.1.0",
+      "commit": "0a7368bce8d28f60ee795b38da0ac7a844c7e085",
+      "appVersion": "v3.1.0",
+      "sha256": "27a4315cb3867c7a2f2123cf78bc6088fb821c3fddf23a1def169f3158afc20f",
+      "pathCount": 379,
+      "schemaCount": 580
+    },
+    {
+      "tag": "v3.1.1",
+      "commit": "6ff7dd86a14c403b0e408f778aa3174e13e15ef1",
+      "appVersion": "v3.1.1",
+      "sha256": "37d012357780cd4ca5ff6d295b925d3f4be201a2bd4579dfcf9ccbf09019e6c0",
+      "pathCount": 381,
+      "schemaCount": 586
+    },
+    {
+      "tag": "v3.1.2",
+      "commit": "d208e7b38a94f58ccfd4c88c4f134916da9a24b2",
+      "appVersion": "v3.1.2",
+      "sha256": "7733f63cd66955875d683703d1b6ffafa5ad3ef8d12d2272613156000bd69877",
+      "pathCount": 381,
+      "schemaCount": 586
+    },
+    {
+      "tag": "v3.1.2-1",
+      "commit": "161fabbf831135c6f5fb14fa9d4900bd0740eb6b",
+      "appVersion": "v3.1.2-1",
+      "sha256": "c1fcb01026b7c9f247b25950c32017eb05192dc781987636d3f15d3d7298ec44",
+      "pathCount": 381,
+      "schemaCount": 586
+    },
+    {
+      "tag": "v3.1.4",
+      "commit": "09f62ff87e196df9e39a6422f23c23860610d96a",
+      "appVersion": "v3.1.4",
+      "sha256": "a822ecda8afec3376e6706e1098deae1e7cc2c0f9181527c76e7c86e481ddfc4",
+      "pathCount": 382,
+      "schemaCount": 588
+    },
+    {
+      "tag": "v3.1.6",
+      "commit": "dd4d83a00933d21772709212dc24d1b80f0e48ad",
+      "appVersion": "v3.1.6",
+      "sha256": "d87066192c44fb16ee3131b621d9b84e944bad7ae9901113df1172ddd338aca4",
+      "pathCount": 387,
+      "schemaCount": 594
+    },
+    {
+      "tag": "v3.1.7",
+      "commit": "1f7bddc8372d7ff63d10122efb2b0873b2bfd499",
+      "appVersion": "v3.1.7",
+      "sha256": "0216b15345ea584412b66f4280caa334b842c7dd0d4e92229d44ad7bfbea2f8f",
+      "pathCount": 389,
+      "schemaCount": 601
+    },
+    {
+      "tag": "v3.1.8",
+      "commit": "015df3826503329f3b185847bd8a3e0b13c8559f",
+      "appVersion": "v3.1.8",
+      "sha256": "b0d48ddd566064efcf95c008634156a33c42c1781e188ca31cd19bac1d679690",
+      "pathCount": 389,
+      "schemaCount": 601
+    },
+    {
+      "tag": "v3.1.9",
+      "commit": "811503b709f6207ee12ce17fd3a1a113effee723",
+      "appVersion": "v3.1.9",
+      "sha256": "400f555c9044a127ee9057704ee8071f64a8b4cba1fcafb588c6c1a758bd7bde",
+      "pathCount": 390,
+      "schemaCount": 602
+    },
+    {
+      "tag": "v3.2.0",
+      "commit": "94b0681cfc62d2e6b6577594f9ad6ae1e6aa5478",
+      "appVersion": "v3.2.0",
+      "sha256": "3a63da1aa9cca394b077d6736d5bbece25c18950d82678dcb8c5b8b44c90345e",
+      "pathCount": 398,
+      "schemaCount": 616
+    },
+    {
+      "tag": "v3.2.1",
+      "commit": "daa9212ba161d4573baf3744e2f13b99c2a90516",
+      "appVersion": "v3.2.1",
+      "sha256": "1192b4a83286aa6babc319c0538f3f2dc16d5859fc5ed3e2911c2cd04d8cadd1",
+      "pathCount": 401,
+      "schemaCount": 626
+    },
+    {
+      "tag": "v3.2.2",
+      "commit": "c609abc782978eb81efe1da1dcf259bd3ff6e635",
+      "appVersion": "v3.2.2",
+      "sha256": "a42f6d5774efc45399e8f4293efc773fae2ecee35eb14917eaebd5006d10533d",
+      "pathCount": 401,
+      "schemaCount": 626
+    },
+    {
+      "tag": "v3.2.3",
+      "commit": "5662004dca2be1151de7b50784e3aca6a81544d5",
+      "appVersion": "v3.2.3",
+      "sha256": "6c99689bbcb68c05494e8c9437578349dc6b46c09866d38d090e7fc343eb15d7",
+      "pathCount": 401,
+      "schemaCount": 626
+    },
+    {
+      "tag": "v3.2.4",
+      "commit": "3b156a545f14fea0285cd3ed3ea4aa49d97faa57",
+      "appVersion": "v3.2.4",
+      "sha256": "ca40c9ecdc496b7adb41533e0570b92b7aa9a3e53ff5ab4954cbd4ae8a0bf9ca",
+      "pathCount": 401,
+      "schemaCount": 637
+    },
+    {
+      "tag": "v3.2.5",
+      "commit": "4ed5fa079897e4b02615abb01b78efc1d1272cae",
+      "appVersion": "v3.2.5",
+      "sha256": "da0244b02da7af813dc9a612500c2c26511e0ae3ba1d23010245b054880811bc",
+      "pathCount": 401,
+      "schemaCount": 637
+    },
+    {
+      "tag": "v3.2.6",
+      "commit": "9afe190cdc22ffbd680b40925d26dec1ddb22bd4",
+      "appVersion": "v3.2.6",
+      "sha256": "d92ce70892ed41f08e98fe082cf8c7a0ba5e322f2e9468664575860d1646d7f2",
+      "pathCount": 401,
+      "schemaCount": 637
+    },
+    {
+      "tag": "v3.2.7",
+      "commit": "742533080577622dd91efd786b96104e847e4eda",
+      "appVersion": "v3.2.7",
+      "sha256": "b22825c1ecdecb4ff0ae462ceac159f04ddab91f06d7665d15f14081888ae3c8",
+      "pathCount": 414,
+      "schemaCount": 657
+    },
+    {
+      "tag": "v3.2.8",
+      "commit": "b88c7295d9a4711c87478f9d6307762c8ca73233",
+      "appVersion": "v3.2.8",
+      "sha256": "ab42d89350910b548dc9deff4cf765c78683ff2f7f178fd30809f8c9518821b4",
+      "pathCount": 415,
+      "schemaCount": 658
+    },
+    {
+      "tag": "v3.2.9",
+      "commit": "b186df432f2f1657f2e2e70e1fdedf78b4f3bde8",
+      "appVersion": "v3.2.9",
+      "sha256": "fc7e772ce634475550ad81496adf22cfa18cec8ed9cd6c6c6f687ef46f299d63",
+      "pathCount": 416,
+      "schemaCount": 659
+    },
+    {
+      "tag": "v3.2.10",
+      "commit": "36f88df7900fd0c3c8fed419767ef7c3d25c37f6",
+      "appVersion": "v3.2.10",
+      "sha256": "f18df1647938551e439093e445f401f0cffc4975ac9004ec2b37dcbedcc5bba8",
+      "pathCount": 423,
+      "schemaCount": 673
+    },
+    {
+      "tag": "v3.2.11",
+      "commit": "b80965ef921534dc9a4e476c6a3a9a557111ba7c",
+      "appVersion": "v3.2.11",
+      "sha256": "75c6f85a5ef6b71bdac5a74a35915378dfc019b2f55a58c92307c195c6ed920a",
+      "pathCount": 423,
+      "schemaCount": 673
+    },
+    {
+      "tag": "v3.2.12",
+      "commit": "505dc910119bf931aad1d473d65d121ac32fa059",
+      "appVersion": "v3.2.12",
+      "sha256": "075a4bfdd308339f542087f03dcb49f47868620c9ce72b09bf89ff44ee16749f",
+      "pathCount": 425,
+      "schemaCount": 673
+    },
+    {
+      "tag": "v3.2.13",
+      "commit": "0caa7fc3935d8b958a49b671bb06c4472f5f6e70",
+      "appVersion": "v3.2.13",
+      "sha256": "f6cd035144b65ba78e39879c270f9f42ba6335b2045198558e9548d2d60a8d50",
+      "pathCount": 425,
+      "schemaCount": 673
+    },
+    {
+      "tag": "v3.2.14",
+      "commit": "d644a9e904893f243d347fb266054636f68d321d",
+      "appVersion": "v3.2.14",
+      "sha256": "70b5bb382497c242b1433181cb9f68de146c7a548b349f7fa2c70e1d117b36de",
+      "pathCount": 436,
+      "schemaCount": 702
+    },
+    {
+      "tag": "v3.2.15",
+      "commit": "750b4c4f4881a8fe32f689bddf2413552bdd89df",
+      "appVersion": "v3.2.15",
+      "sha256": "d6ea4701d2c30b3ab23204d21ee8d6827d56cf20b95705d5d73131477f8a2177",
+      "pathCount": 440,
+      "schemaCount": 710
+    },
+    {
+      "tag": "v3.2.16",
+      "commit": "aa638c06179bc6ec0fa50df810b2b0088d424091",
+      "appVersion": "v3.2.16",
+      "sha256": "0e69cdb2d667f1bf226295a03007f160ccabf9b574eefe4fe2d0e28179d616c2",
+      "pathCount": 441,
+      "schemaCount": 713
+    },
+    {
+      "tag": "v3.2.17",
+      "commit": "de733bd30e18cbc919b495b65a9fd2d5ca55ebd0",
+      "appVersion": "v3.2.17",
+      "sha256": "1462d5558e0a6f14907f7027faefc1290dadf62f7685f97eaaf62656cbe1b31c",
+      "pathCount": 441,
+      "schemaCount": 713
+    },
+    {
+      "tag": "v3.2.18",
+      "commit": "ec3887f6ce94308e6fab131318f21ea1256dea5a",
+      "appVersion": "v3.2.18",
+      "sha256": "d9ddc3c5cac420ad49d0deadde4aec16749c4c0de63d3b9278e271561daff9d3",
+      "pathCount": 446,
+      "schemaCount": 719
+    },
+    {
+      "tag": "v3.3.0",
+      "commit": "39e6617a975078f17c1ab649cc6afdd6235f9e72",
+      "appVersion": "v3.3.0",
+      "sha256": "05e341d3ad18dc97ef40c48a2b6322b95ed4f085a152121e81ff3203dd2a715a",
+      "pathCount": 453,
+      "schemaCount": 727
+    },
+    {
+      "tag": "v3.3.1",
+      "commit": "b7ceb95d48e3b3bb8f44b9f69d63cb1f0fdb3c74",
+      "appVersion": "v3.3.1",
+      "sha256": "c28426169afbd7df1e4f0ee2bb0ff575a106d4a1c2923eccf69593b7c7e44e26",
+      "pathCount": 453,
+      "schemaCount": 727
+    }
+  ]
+}

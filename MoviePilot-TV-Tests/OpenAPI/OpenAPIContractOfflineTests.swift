@@ -81,6 +81,14 @@ final class OpenAPIContractOfflineTests: XCTestCase {
     )
   }
 
+  /// 契约模板匹配必须拒绝"静态段 ↔ 参数段"：`/media/mapping` 不是 `/media/{media_id}`。
+  func testTemplateMatchingSeparatesLiteralFromParameter() {
+    XCTAssertTrue(OpenAPIPathIndex.templatesMatch("/media/{id}", "/media/{media_id}"))
+    XCTAssertTrue(OpenAPIPathIndex.templatesMatch("/media/mapping", "/media/mapping"))
+    XCTAssertFalse(OpenAPIPathIndex.templatesMatch("/media/mapping", "/media/{media_id}"))
+    XCTAssertFalse(OpenAPIPathIndex.templatesMatch("/subscribe/123", "/subscribe/{id}"))
+  }
+
   func testMissingPathIsFailure() throws {
     let live = try makeDocument(paths: [:])
     let catalog = [

@@ -10,7 +10,8 @@
 - `其它组件` 统计 `components` 里除 `schemas` 之外的部分（安全方案、公共参数、请求体等）以及顶层 `security` 的变化。认证方案改一个 header 名就会影响所有请求，所以这部分宁可多报也不能漏。
 - `改 schema` 只统计类型、可空、必填、默认值这类结构变化，纯文案改动不计。
 - 最后一列只列与本项目关系最大的存储/整理相关对象。
-- 快照不签入仓库：MoviePilot 是 GPL-3.0，生成物体积也大，只在本地产出。每份快照旁的 `provenance-<tag>.json` 记录实际解析到的 commit 与 sha256；`--diff` 读取时会校验 sha256 与版本，来路不明或被改过的快照直接判失败。
+- 快照不签入仓库：MoviePilot 是 GPL-3.0，生成物体积也大，只在本地产出。每份快照旁的 `provenance-<tag>.json` 记录实际解析到的 commit 与 sha256；`--diff` 与 Swift 快照入口读取时都会校验 sha256 与版本，来路不明或被改过的快照直接判失败。
+- 每个版本的来源（tag / commit / sha256 / 规模）汇总在 `docs/upstream-openapi-manifest.json`，由 `--write-manifest` 生成；用例或矩阵需要追溯时看这份清单，不看本地缓存。
 - 上游把 `v3.2.9` 标签前移过（`195747fae` → `b186df432`）。本页 `v3.2.9` 用的是前移后的构建；如果你手上的实例是早期构建，同一版本号的接口可能与这里不同。
 
 ## 矩阵
@@ -85,6 +86,7 @@ python3 scripts/dump-upstream-openapi.py --list-tags
 # 比较两边都要有快照；从空缓存开始时一次生成两个版本
 python3 scripts/dump-upstream-openapi.py --tag v3.3.0 --tag v3.3.1
 python3 scripts/dump-upstream-openapi.py --diff v3.3.0 v3.3.1 --filter storage
+python3 scripts/dump-upstream-openapi.py --write-manifest   # 汇总来源清单
 ```
 
 需要整表时，对登记表里的版本逐个 `--tag` 生成，再按相邻顺序 `--diff`。`--diff` 只读本地快照，不需要上游检出。

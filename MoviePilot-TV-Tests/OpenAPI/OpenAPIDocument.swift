@@ -121,12 +121,31 @@ enum OpenAPIPathIndex {
     return true
   }
 
+  /// 契约模板匹配：两侧都必须是 OpenAPI 路径模板。
+  ///
+  /// 只允许"参数段 ↔ 参数段"互相匹配（参数名无所谓），静态段必须逐字相等。
+  /// 不能复用 `pathsMatch`：它为了把源码里的具体 URL（如 `/subscribe/123`）对上模板，
+  /// 允许任意一侧是参数段就算匹配——那会把 `/media/mapping` 和 `/media/{media_id}`
+  /// 当成同一个接口，既产生误报，也可能掩盖静态接口被删除。
+  static func templatesMatch(_ lhs: String, _ rhs: String) -> Bool {
+    let left = segments(lhs)
+    let right = segments(rhs)
+    guard left.count == right.count else { return false }
+    for (leftSegment, rightSegment) in zip(left, right) {
+      if leftSegment == rightSegment { continue }
+      if isParameterSegment(leftSegment) != isParameterSegment(rightSegment) { return false }
+      if isParameterSegment(leftSegment) { continue }
+      return false
+    }
+    return true
+  }
+
   static func findPath(_ template: String, in paths: [String: JSONValue]) -> (path: String, item: JSONValue)? {
     let normalizedTemplate = normalizeAPIPath(template)
     if let exact = paths.first(where: { normalizeAPIPath($0.key) == normalizedTemplate }) {
       return (exact.key, exact.value)
     }
-    for (path, item) in paths where pathsMatch(normalizedTemplate, path) {
+    for (path, item) in paths where templatesMatch(normalizedTemplate, path) {
       return (path, item)
     }
     return nil

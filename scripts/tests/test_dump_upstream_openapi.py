@@ -284,6 +284,23 @@ class CliTests(unittest.TestCase):
             code = self.module.main(argv)
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def test_write_manifest_lists_snapshots_without_upstream(self):
+        self.write_snapshot("v3.2.9", {"/a": {}}, {"A": {}})
+        self.write_snapshot("v3.3.0", {"/a": {}}, {"A": {}})
+        target = Path(self.directory.name) / "manifest.json"
+        code, stdout, stderr = self.run_cli(
+            ["--write-manifest", str(target), "--source", "/nonexistent/upstream"])
+        self.assertEqual(code, 0, stderr)
+        manifest = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual([item["tag"] for item in manifest["versions"]], ["v3.2.9", "v3.3.0"])
+        self.assertIn("清单已写出", stdout)
+
+    def test_version_sort_orders_hotfix_after_release(self):
+        self.assertEqual(
+            sorted(["v3.2.10", "v3.2.9-1", "v3.2.9"], key=self.module.version_sort_key),
+            ["v3.2.9", "v3.2.9-1", "v3.2.10"],
+        )
+
     def test_missing_snapshot_exits_two(self):
         code, _, stderr = self.run_cli(["--diff", "v1", "v2", "--source", "/nonexistent/upstream"])
         self.assertEqual(code, 2)
