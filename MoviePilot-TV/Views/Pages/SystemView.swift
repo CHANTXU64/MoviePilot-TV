@@ -664,7 +664,7 @@ struct SystemView: View {
         .focused($focusedItem, equals: .relogin)
         // 刷新中保持可聚焦：tvOS 上聚焦元素变 disabled 会导致焦点跳走并触发滚动；
         // 防重入由 SystemViewModel.relogin() 内的 guard !isRefreshing 保证。
-        .accessibilityHint(viewModel.isRefreshing ? "正在刷新登录凭据" : "重新获取登录凭据")
+        .accessibilityHint(refreshAccessibilityHint)
 
         Button {
           showLogoutConfirmation = true
@@ -723,11 +723,13 @@ struct SystemView: View {
           Text(text)
         }
       }
-    } else if let text = viewModel.refreshFailureText {
+    } else if let text = viewModel.refreshFailureText,
+      case .failed(let failure) = viewModel.refreshOutcome
+    {
       SheetInfoTag(systemImage: AppSymbol.failure, text: text)
-        // 图标不承载含义，VoiceOver 仍要听到「刷新失败」。
+        // 图标读不出来，VoiceOver 要听到「刷新失败」；用完整原因，也不念行内的「·」。
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("刷新失败，\(text)")
+        .accessibilityLabel("刷新失败，\(failure.reasonText)，\(failure.recoveryText)")
     } else {
       EmptyView()
     }
@@ -738,7 +740,15 @@ struct SystemView: View {
     guard case .failed(let failure) = viewModel.refreshOutcome else {
       return "重新获取登录凭据，解决服务器重启或登录失效；结果会显示在这一行右侧。"
     }
-    return "上次刷新登录凭据失败：\(failure.shortText)。\(failure.guidance)"
+    return "上次刷新登录凭据失败：\(failure.reasonText)。\(failure.guidance)"
+  }
+
+  /// VoiceOver 读不到左侧预览栏，下一步要放进提示里。
+  /// 刷新中不给提示：行内的「正在刷新…」已经是状态，提示再说一遍就重复了。
+  private var refreshAccessibilityHint: String {
+    if viewModel.isRefreshing { return "" }
+    if case .failed(let failure) = viewModel.refreshOutcome { return failure.guidance }
+    return "解决服务器重启或登录失效"
   }
 
   private var appInfoSheet: some View {

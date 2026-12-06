@@ -40,22 +40,38 @@ enum CredentialRefreshFailure: Equatable {
   /// 服务器返回 5xx / 网关错误。可重试。
   case serverUnavailable
   /// 服务端明确拒绝（业务 4xx 等）。状态可能随时间变化，例如限频过后可以再试。
+  /// 存完整文案：行内按宽度截短，左侧预览栏和 VoiceOver 要能读到全文。
   case rejected(String)
   /// 服务端限流（429）。重试有意义，但要等过了限流窗口。
   case rateLimited
   /// 用户名或密码被拒。重试同样的凭据没用，要去登录页。
   case credentialsRejected
   case mfaRequired
-  /// 本机没有保存可用的用户名或密码。
+  /// 本机没有可用的用户名或密码：没保存，或保存的内容无法编码进登录请求。
   case noStoredCredentials
   /// 本地还有凭据，但服务端已不接受这个会话（token 失效、认证挑战未通过）。
   case sessionExpired
-  /// 本机就能判定的失败：地址无效、响应结构不对、请求构造失败。
+  /// 本机就能判定的失败：地址无效、服务器返回的内容不是登录结果。
   /// 同一个按钮再按一次不会得到不同结果，不能提示重试。
   case unretryable(String)
 
+  /// 行内的服务端文案最多保留几个字。按钮行宽 780，左边是固定标题，右边还有失败图标和
+  /// 「 · 按下重试」，再长就会被中间截断，出现两个省略号。
+  private static let inlineMessageLimit = 8
+
   /// 行内展示的短原因。控制在几个字内：前面由状态图标表达「刷新失败」，后面紧跟下一步。
   var shortText: String {
+    switch self {
+    case .rejected(let message):
+      return message.count <= Self.inlineMessageLimit
+        ? message : String(message.prefix(Self.inlineMessageLimit)) + "…"
+    default:
+      return reasonText
+    }
+  }
+
+  /// 完整原因，给左侧预览栏和 VoiceOver 用；只有服务端文案会比 `shortText` 长。
+  var reasonText: String {
     switch self {
     case .unreachable:
       return "无法连接服务器"
@@ -68,7 +84,7 @@ enum CredentialRefreshFailure: Equatable {
     case .mfaRequired:
       return "账号已开启 MFA"
     case .noStoredCredentials:
-      return "没有保存的凭据"
+      return "没有可用的凭据"
     case .sessionExpired:
       return "登录已失效"
     case .rateLimited:
@@ -90,9 +106,10 @@ enum CredentialRefreshFailure: Equatable {
     }
   }
 
-  /// 失败后该让用户做什么。不可重试的失败不能挂「点击重试」，
+  /// 失败后该让用户做什么。不可重试的失败不能挂「按下重试」，
   /// 否则用户会照着提示反复按同一个按钮、永远得到同一个失败。
   /// 限流要等窗口过去，地址/代理类问题只能改配置，两者都不该引导成「重新登录」。
+  /// Apple TV 用遥控器按，文案说「按」，不说「点」。
   var recoveryText: String {
     switch self {
     case .rateLimited:
@@ -102,7 +119,7 @@ enum CredentialRefreshFailure: Equatable {
     case .unretryable:
       return "检查服务器或代理"
     case .unreachable, .timedOut, .serverUnavailable, .rejected:
-      return "点击重试"
+      return "按下重试"
     }
   }
 
@@ -111,7 +128,7 @@ enum CredentialRefreshFailure: Equatable {
       // 非 APIError 要先认解码失败：`APIService.login` 直接 `JSONDecoder().decode`，
       // 200 但结构不对时抛的是裸 `DecodingError`，报成「无法连接服务器」会把人引向网络。
       if error is DecodingError {
-        self = .unretryable("响应无法解析")
+        self = .unretryable("服务器返回异常")
         return
       }
       let nsError = error as NSError
@@ -134,6 +151,7 @@ enum CredentialRefreshFailure: Equatable {
     case .serverMessage(let message):
       // `serverMessage` 有多个来源：`serverMessageError` 写的是 "429: …"，也有的只有后端文案。
       // 先 trim 再解析状态码；判断类型靠状态码，不能靠首字符——后端业务文案可能以 5 开头（如「5 分钟内…」）。
+      // 带状态码的只说「服务器拒绝登录」，状态码进日志，不在界面上显示。
       let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
       if let status = APIService.httpStatusCode(fromServerMessage: trimmed) {
         if status == 429 {
@@ -141,10 +159,10 @@ enum CredentialRefreshFailure: Equatable {
         } else if (500...599).contains(status) {
           self = .serverUnavailable
         } else {
-          self = .rejected(Self.shortenedServerMessage(trimmed))
+          self = .rejected("服务器拒绝登录")
         }
       } else {
-        self = .rejected(Self.shortenedServerMessage(trimmed))
+        self = .rejected(trimmed.isEmpty ? "服务器拒绝登录" : trimmed)
       }
     case .credentialsUnavailable:
       self = .noStoredCredentials
@@ -152,61 +170,50 @@ enum CredentialRefreshFailure: Equatable {
       // 认证挑战未通过：服务端不再接受这个会话，再按一次不会改变结论。
       self = .sessionExpired
     case .confirmedForbidden(_, let message):
-      // token 已确认有效，业务 403 可能随权限变化；空白文案退回「无权访问」，长文案截短。
-      self = .rejected(
-        trimmedNonEmpty([message]).map(Self.shortenedServerMessage) ?? "无权访问")
+      // token 已确认有效，业务 403 可能随权限变化；空白文案退回「无权访问」。
+      self = .rejected(trimmedNonEmpty([message]) ?? "无权访问")
     case .unauthorized:
       // 语义是「登录已失效」，不是密码错，也不是本机缺凭据。
       self = .sessionExpired
     case .invalidURL:
       self = .unretryable("服务器地址无效")
     case .decodingError:
-      self = .unretryable("响应无法解析")
+      self = .unretryable("服务器返回异常")
     case .backendVersionUnavailable:
       // 版本读取会随会话恢复重试，保留可重试语义。
-      self = .rejected("后端版本未知")
+      self = .rejected("MoviePilot 版本未知")
     case .unknown:
-      // `unknown` 由 `login()` 的编码/构造失败抛出，重试不会改变结果。
-      self = .unretryable("请求构造失败")
+      // `login()` 只在保存的用户名或密码无法编码进登录请求时抛 `unknown`：
+      // 问题在凭据本身，和服务器、代理无关，重新输入才能解决。
+      self = .noStoredCredentials
     }
   }
 
-  /// 聚焦这一行时左侧预览栏说明里的下一步。
+  /// 聚焦这一行时左侧预览栏说明里的下一步，也是 VoiceOver 的提示。
   /// 只写动作，不重复 `shortText`：预览文案是「原因。动作」拼起来的，这里再复述一遍就重复了。
   var guidance: String {
     switch self {
     case .unreachable:
-      return "确认 Apple TV 能访问服务器地址后再点这一行重试。"
+      return "确认 Apple TV 能访问服务器地址后，再按一下这一行重试。"
     case .timedOut:
-      return "服务器没有在超时前响应，确认网络或反向代理后再点这一行重试。"
+      return "服务器没有在超时前响应，确认网络或反向代理后，再按一下这一行重试。"
     case .serverUnavailable:
-      return "MoviePilot 或网关暂时不可用，稍后点这一行重试。"
+      return "MoviePilot 或网关暂时不可用，稍后再按一下这一行重试。"
     case .rejected:
-      return "服务器拒绝了这次登录，确认账号状态或服务器限制后再试。"
+      return "确认账号状态或服务器限制后，再按一下这一行重试。"
     case .rateLimited:
-      return "MoviePilot 正在限流，等几分钟再点这一行。"
+      return "MoviePilot 正在限流，等几分钟再按一下这一行。"
     case .credentialsRejected:
       return "保存的用户名或密码已不可用，退出登录后重新输入。"
     case .mfaRequired:
       return "当前账号开启了 MFA，TV 端无法自动续期，退出登录后重新登录。"
     case .noStoredCredentials:
-      return "本机没有保存可用的密码，退出登录后重新输入。"
+      return "本机保存的用户名或密码无法使用，退出登录后重新输入。"
     case .sessionExpired:
       return "退出登录后重新登录。"
     case .unretryable:
       return "再按一次不会改变结果，请检查服务器地址或反向代理配置。"
     }
-  }
-
-  /// 服务端文案原样塞进单行会被截断；保留可识别的 HTTP 状态码，其余截短。
-  private static func shortenedServerMessage(_ message: String) -> String {
-    let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return "未知错误" }
-    if let status = APIService.httpStatusCode(fromServerMessage: trimmed) {
-      return "请求被拒绝（\(status)）"
-    }
-    // 没有状态码的是后端业务文案，短则原样用，长则截断避免挤爆一行。
-    return trimmed.count <= 12 ? trimmed : String(trimmed.prefix(12)) + "…"
   }
 }
 

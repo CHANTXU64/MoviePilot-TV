@@ -615,14 +615,14 @@ final class SystemSessionBehaviorTests: XCTestCase {
   func testRefreshingHidesPreviousOutcomeText() {
     let viewModel = SystemViewModel()
     viewModel.refreshOutcome = .failed(.unreachable)
-    XCTAssertEqual(viewModel.refreshOutcomeText(at: Date()), "无法连接服务器 · 点击重试")
+    XCTAssertEqual(viewModel.refreshOutcomeText(at: Date()), "无法连接服务器 · 按下重试")
 
     viewModel.isRefreshing = true
 
     XCTAssertNil(viewModel.refreshOutcomeText(at: Date()))
   }
 
-  /// 行内文案必须按原因分流：不可重试的失败不能挂「点击重试」，
+  /// 行内文案必须按原因分流：不可重试的失败不能挂「按下重试」，
   /// 否则用户会照着提示反复按同一个按钮、永远得到同一个失败。
   func testOutcomeTextNeverOffersRetryForUnrecoverableFailures() {
     let viewModel = SystemViewModel()
@@ -632,22 +632,22 @@ final class SystemSessionBehaviorTests: XCTestCase {
       viewModel.refreshOutcome = .failed(failure)
       let text = viewModel.refreshOutcomeText(at: Date())
       XCTAssertEqual(failure.isRetryable, false)
-      XCTAssertEqual(text?.contains("点击重试"), false, "\(failure) 不该提示点击重试：\(text ?? "nil")")
+      XCTAssertEqual(text?.contains("按下重试"), false, "\(failure) 不该提示按下重试：\(text ?? "nil")")
       XCTAssertEqual(text?.contains("请重新登录"), true, "\(failure) 应引导去登录：\(text ?? "nil")")
     }
 
-    // 地址、解析、请求构造类失败再按一次不会变，也不该把人引向登录页。
-    viewModel.refreshOutcome = .failed(.unretryable("响应无法解析"))
+    // 地址、返回内容类失败再按一次不会变，也不该把人引向登录页。
+    viewModel.refreshOutcome = .failed(.unretryable("服务器返回异常"))
     XCTAssertEqual(
-      viewModel.refreshOutcomeText(at: Date()), "响应无法解析 · 检查服务器或代理")
+      viewModel.refreshOutcomeText(at: Date()), "服务器返回异常 · 检查服务器或代理")
 
     // 服务端拒绝可能随时间变化（例如限频），仍算可重试。
     for failure in [CredentialRefreshFailure.unreachable, .timedOut, .serverUnavailable,
-      .rejected("请求被拒绝（403）")] {
+      .rejected("服务器拒绝登录")] {
       viewModel.refreshOutcome = .failed(failure)
       let text = viewModel.refreshOutcomeText(at: Date())
       XCTAssertEqual(failure.isRetryable, true)
-      XCTAssertEqual(text?.contains("点击重试"), true, "\(failure) 应提示点击重试：\(text ?? "nil")")
+      XCTAssertEqual(text?.contains("按下重试"), true, "\(failure) 应提示按下重试：\(text ?? "nil")")
     }
 
     // 限流要等窗口过去，不能催着用户连点。
@@ -674,7 +674,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
 
     XCTAssertEqual(viewModel.refreshOutcome, .failed(.noStoredCredentials))
     let text = viewModel.refreshOutcomeText(at: Date())
-    XCTAssertEqual(text?.contains("点击重试"), false)
+    XCTAssertEqual(text?.contains("按下重试"), false)
     XCTAssertEqual(text?.contains("请重新登录"), true)
   }
 
@@ -689,7 +689,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
     XCTAssertEqual(CredentialRefreshFailure(error: APIError.networkError(timedOut)), .timedOut)
     XCTAssertEqual(CredentialRefreshFailure(error: APIError.gatewayStatus(502, "502")), .serverUnavailable)
 
-    // 凭据被拒重试同样的密码没有意义，不能只给一个「点击重试」。
+    // 凭据被拒重试同样的密码没有意义，不能只给一个「按下重试」。
     XCTAssertEqual(CredentialRefreshFailure(error: APIError.credentialsRejected), .credentialsRejected)
     XCTAssertFalse(CredentialRefreshFailure(error: APIError.credentialsRejected).isRetryable)
     XCTAssertEqual(CredentialRefreshFailure(error: APIError.mfaUnsupported), .mfaRequired)
@@ -704,10 +704,10 @@ final class SystemSessionBehaviorTests: XCTestCase {
       .rateLimited)
     XCTAssertEqual(CredentialRefreshFailure(error: APIError.serverMessage("429: 稍后再试")), .rateLimited)
 
-    // 有状态码的服务端错误只保留「哪一类拒绝」，原文进日志，避免长文案在一行里被截断。
+    // 有状态码的服务端错误只说「服务器拒绝登录」，状态码进日志，不在界面上显示。
     XCTAssertEqual(
       CredentialRefreshFailure(error: APIError.serverMessage("403: 无权访问该接口")),
-      .rejected("请求被拒绝（403）"))
+      .rejected("服务器拒绝登录"))
     // 前导空白不能把 5xx 挤成业务拒绝。
     XCTAssertEqual(
       CredentialRefreshFailure(error: APIError.serverMessage(" 500: 内部错误")), .serverUnavailable)
@@ -722,21 +722,21 @@ final class SystemSessionBehaviorTests: XCTestCase {
 
     // 裸 DecodingError 不是网络问题，也不是重按一次就能好的失败。
     let decoding = DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "bad"))
-    XCTAssertEqual(CredentialRefreshFailure(error: decoding), .unretryable("响应无法解析"))
+    XCTAssertEqual(CredentialRefreshFailure(error: decoding), .unretryable("服务器返回异常"))
 
-    // 地址无效、请求构造失败由本机决定，重试同一个按钮只会得到同一个结果。
+    // 地址无效由本机决定，重试同一个按钮只会得到同一个结果。
     XCTAssertEqual(
       CredentialRefreshFailure(error: APIError.invalidURL), .unretryable("服务器地址无效"))
     XCTAssertFalse(CredentialRefreshFailure(error: APIError.invalidURL).isRetryable)
-    XCTAssertEqual(
-      CredentialRefreshFailure(error: APIError.unknown), .unretryable("请求构造失败"))
+    // `unknown` 只在保存的凭据无法编码时出现：问题在凭据，引导重新输入，不让人去查服务器。
+    XCTAssertEqual(CredentialRefreshFailure(error: APIError.unknown), .noStoredCredentials)
 
     // token 失效不是「没保存凭据」：凭据还在，只是会话过期了，按会话过期引导重新登录。
     XCTAssertEqual(CredentialRefreshFailure(error: APIError.unauthorized), .sessionExpired)
     XCTAssertEqual(CredentialRefreshFailure(error: APIError.unauthorized).shortText, "登录已失效")
     XCTAssertFalse(CredentialRefreshFailure(error: APIError.unauthorized).isRetryable)
 
-    // 业务 403 的空白文案不能拼出「刷新失败 ·  · 点击重试」。
+    // 业务 403 的空白文案不能拼出「 · 按下重试」。
     XCTAssertEqual(
       CredentialRefreshFailure(error: APIError.confirmedForbidden(statusCode: 403, message: "   ")),
       .rejected("无权访问"))
@@ -767,8 +767,8 @@ final class SystemSessionBehaviorTests: XCTestCase {
   /// 预览说明是「原因。动作」拼起来的，动作里不能再复述原因。
   func testFailureGuidanceDoesNotRepeatTheShortReason() {
     let failures: [CredentialRefreshFailure] = [
-      .unretryable("响应无法解析"),
-      .rejected("请求被拒绝（403）"),
+      .unretryable("服务器返回异常"),
+      .rejected("服务器拒绝登录"),
       .sessionExpired,
       .noStoredCredentials,
     ]
@@ -776,6 +776,32 @@ final class SystemSessionBehaviorTests: XCTestCase {
       XCTAssertFalse(
         failure.guidance.contains(failure.shortText),
         "\(failure) 的说明重复了原因：\(failure.guidance)")
+    }
+  }
+
+  /// 服务端长文案行内截短，完整原文留给预览栏和 VoiceOver。
+  func testLongServerMessageIsShortenedInlineButKeptInFull() {
+    let failure = CredentialRefreshFailure(
+      error: APIError.serverMessage("5 分钟内不允许重复登录"))
+    XCTAssertEqual(failure, .rejected("5 分钟内不允许重复登录"))
+    XCTAssertEqual(failure.reasonText, "5 分钟内不允许重复登录")
+    XCTAssertEqual(failure.shortText, "5 分钟内不允许…")
+
+    let viewModel = SystemViewModel()
+    viewModel.refreshOutcome = .failed(failure)
+    XCTAssertEqual(viewModel.refreshOutcomeText(at: Date()), "5 分钟内不允许… · 按下重试")
+  }
+
+  /// Apple TV 用遥控器按，提示里不能说「点」。
+  func testFailureTextsUseRemotePressWording() {
+    let failures: [CredentialRefreshFailure] = [
+      .unreachable, .timedOut, .serverUnavailable, .rejected("服务器拒绝登录"), .rateLimited,
+      .credentialsRejected, .mfaRequired, .noStoredCredentials, .sessionExpired,
+      .unretryable("服务器地址无效"),
+    ]
+    for failure in failures {
+      XCTAssertFalse(failure.recoveryText.contains("点"), "\(failure)：\(failure.recoveryText)")
+      XCTAssertFalse(failure.guidance.contains("点"), "\(failure)：\(failure.guidance)")
     }
   }
 

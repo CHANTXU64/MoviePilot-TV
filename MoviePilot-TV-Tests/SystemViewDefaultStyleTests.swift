@@ -360,6 +360,10 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     // 标题优先保宽只给这一行开；共享 row 的其它行仍是同优先级，动态长标题不会挤掉右侧状态。
     XCTAssertTrue(source.contains("prioritizesTitle: true"))
     XCTAssertTrue(source.contains(".layoutPriority(prioritizesTitle ? 1 : 0)"))
+
+    // VoiceOver 读不到左侧预览栏，失败的下一步要接到这一行的提示上。
+    XCTAssertTrue(source.contains(".accessibilityHint(refreshAccessibilityHint)"))
+    XCTAssertTrue(source.contains("return failure.guidance"))
   }
 
   func testMissingPersistedFilterRuleDoesNotDisplayAsNoFilter() throws {
