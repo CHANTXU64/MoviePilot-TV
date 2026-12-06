@@ -14,6 +14,21 @@
 
 单集试看入口最低要求 v3.2.10。试看依赖 MoviePilot PR 7505（`b8c3465de`）在复用季包时按目标追加选集并记录本次受理。官方在 2026-11-21 将 `v3.2.9` 标签从 `195747fae` 前移至 `b186df432`，早期安装的构建缺少修复，两种构建都报告 `v3.2.9`。按「新行为版本限制」，TV 从可区分的 `v3.2.10` 起显示入口。登记表与 v3.2.6、v3.2.7 核对记录里提到的单集试看 v3.2.6 门禁是原先的开放版本，已由本段取代。
 
+## 上游 OpenAPI 快照对比
+
+不用升级服务器、也不用起容器，就能看清上游某一版实际改了哪些接口和字段：`scripts/dump-upstream-openapi.py` 从 `../MoviePilot` 的 tag 里装配 FastAPI 应用（`create_app()` + `init_routers()`）后直接 dump `app.openapi()`，与后端 `/api/v1/openapi.json` 同源。
+
+```bash
+python3 scripts/dump-upstream-openapi.py --list-tags
+python3 scripts/dump-upstream-openapi.py --tag v3.3.0 --tag v3.2.18
+python3 scripts/dump-upstream-openapi.py --diff v3.2.18 v3.3.0 --filter storage
+```
+
+- 快照写到 `.upstream-contracts/`（已被 Git 忽略），每份附 `provenance-<tag>.json` 记录 tag、commit、`sha256`、path/schema 数量。MoviePilot 是 GPL-3.0，派生文档不签入 CC0 仓库。
+- 前置条件：本地 `../MoviePilot` 有 `.venv` 或 `venv`，且能借到一个 `app/application/site/sites.*.so`（该模块是 Cython 编译产物，git 里只有 `.pyi`）。它只影响运行期逻辑，不参与路由与 schema 定义。
+- `--diff` 忽略 `description`/`title`/`examples` 等展示字段，只报新增、移除、类型/可空/必填/默认值变化；加了 `--fail-on-difference` 时存在结构差异就以 1 退出，可用于脚本或 CI。
+- 边界：这只能证明**接口定义层**是否兼容。语义层面的坑（例如同类型多实例存储下旧代码落错实例）不会体现在 schema 里，仍要靠版本门禁或行为用例判断。
+
 ## 远端兼容清单
 
 仓库根目录的 `compatibility.json` 按 TV 补丁版本记录这个版本验证过的 MoviePilot 精确版本。TV 在设置页拉取它，MoviePilot 没有接口变化时，不发新版 TV 也能更新“最新兼容 MoviePilot 版本”。

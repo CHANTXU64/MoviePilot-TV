@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""从 MoviePilot 源码 tag 生成 OpenAPI 快照，不需要起容器，也不需要运行后端。
+
+做法是只装配 FastAPI 应用和路由，不启动 Uvicorn：
+
+    create_app() + init_routers(app) -> app.openapi()
+
+这样拿到的文档与后端 `/api/v1/openapi.json` 同源，可用于回答"上游这一版改了哪些
+接口/字段"。快照写进 `.upstream-contracts/`（已被 Git 忽略）：MoviePilot 是 GPL-3.0，
+把派生文档签进 CC0 仓库没有意义，运行期生成更干净。
+
+已知约束：`app/application/site/sites` 是 Cython 编译模块，git 里只有 `.pyi` 存根。
+从本地 checkout 借一个已编译的 `.so` 即可导入；它只影响运行期逻辑，不参与路由与
+schema 定义，所以快照仍然可信。没有可借的 `.so` 时加 `--sites-so <路径>`。
+
+用法：
+    python3 scripts/dump-upstream-openapi.py --list-tags
+    python3 scripts/dump-upstream-openapi.py --tag v3.3.0
+    python3 scripts/dump-upstream-openapi.py --tag v3.2.18 --tag v3.3.0
+    python3 scripts/dump-upstream-openapi.py --diff v3.2.18 v3.3.0 --filter storage
+"""
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+REPO = Path(__file__).resolve().parents[1]
+OUTPUT_DIR = REPO / ".upstream-contracts"
+DUMP_TIMEOUT_SECONDS = 300
+# 只忽略纯展示字段；类型、必填、可空、枚举、默认值一律参与比较。
+IGNORED_KEYS = frozenset(
+    {"description", "title", "examples", "example", "summary", "deprecated"}
+)
+
+DUMP_DRIVER = """
+import json
+import sys
+
+from app.factory import create_app
+from app.startup.initializers.routers import init_routers
+
+app = create_app()
+init_routers(app)
+with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    json.dump(app.openapi(), handle, ensure_ascii=False)
+"""
+
+
+class DumpError(RuntimeError):
+    """上游快照生成失败。"""
+
+
+def default_source():
+    """默认上游路径；在独立 worktree 里运行时回退到主检出旁边的 MoviePilot。"""
+    sibling = REPO.parent / "MoviePilot"
+    if sibling.is_dir():
+        return sibling
+    try:
+        common = subprocess.run(
+            ["git", "-C", str(REPO), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        fallback = Path(common).parent.parent / "MoviePilot"
+        if fallback.is_dir():
+            return fallback
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return sibling
+
+
+def git(source, *arguments):
+    result = subprocess.run(
+        ["git", "-C", str(source), *arguments],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode:
+        raise DumpError(
+            f"git {' '.join(arguments)} 失败：{(result.stderr or result.stdout).strip()}"
+        )
+    return result.stdout.strip()
+
+
+def list_tags(source):
+    output = git(source, "tag", "--list", "v*", "--sort=-v:refname")
+    return [line.strip() for line in output.splitlines() if line.strip()]
+
+
+def resolve_commit(source, tag):
+    try:
+        return git(source, "rev-parse", "--verify", f"{tag}^{{commit}}")
+    except DumpError as error:
+        raise DumpError(f"上游仓库里没有 tag {tag}：{error}") from error
+
+
+def find_python(source, override):
+    if override is not None:
+        if not Path(override).exists():
+            raise DumpError(f"--python 指向的解释器不存在：{override}")
+        return Path(override)
+    for candidate in (source / ".venv" / "bin" / "python", source / "venv" / "bin" / "python"):
+        if candidate.exists():
+            return candidate
+    raise DumpError(
+        f"找不到 {source}/.venv 或 venv 里的 Python；先在该仓库装好依赖，或用 --python 指定"
+    )
+
+
+def find_sites_so(source, override):
+    if override is not None:
+        path = Path(override)
+        if not path.is_file():
+            raise DumpError(f"--sites-so 指向的文件不存在：{path}")
+        return path
+    # 首次运行时这份 .so 只在本地 checkout 里，tag 树里没有；从最近的构建借。
+    for candidate in sorted((source / "app" / "application" / "site").glob("sites.*.so")):
+        return candidate
+    return None
+
+
+def extract_tag(source, tag, destination):
+    archive = subprocess.Popen(
+        ["git", "-C", str(source), "archive", "--format=tar", tag],
+        stdout=subprocess.PIPE,
+    )
+    try:
+        extracted = subprocess.run(
+            ["tar", "-xf", "-", "-C", str(destination)],
+            stdin=archive.stdout,
+        )
+    finally:
+        if archive.stdout is not None:
+            archive.stdout.close()
+    archive_exit = archive.wait()
+    if archive_exit or extracted.returncode:
+        raise DumpError(f"解包 {tag} 失败（git archive 退出码 {archive_exit}）")
+
+
+def install_sites_module(tree, sites_so):
+    if sites_so is None:
+        return False
+    target = tree / "app" / "application" / "site" / sites_so.name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(sites_so, target)
+    return True
+
+
+def read_app_version(tree):
+    version_file = tree / "version.py"
+    if not version_file.is_file():
+        return None
+    for line in version_file.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("APP_VERSION") and "=" in stripped:
+            return stripped.split("=", 1)[1].strip().strip("'\"")
+    return None
+
+
+def dump_spec(tree, python):
+    spec_path = tree.parent / "openapi.json"
+    try:
+        result = subprocess.run(
+            [str(python), "-c", DUMP_DRIVER, str(spec_path)],
+            cwd=str(tree),
+            capture_output=True,
+            text=True,
+            timeout=DUMP_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise DumpError(f"生成 OpenAPI 超过 {DUMP_TIMEOUT_SECONDS} 秒，已中止") from error
+    if result.returncode or not spec_path.is_file():
+        detail = (result.stderr or result.stdout).strip().splitlines()
+        tail = detail[-6:] if detail else ["没有输出"]
+        raise DumpError("装配 FastAPI 应用失败：\n" + "\n".join(tail))
+    return json.loads(spec_path.read_text(encoding="utf-8"))
+
+
+def validate_spec(spec, expected_version):
+    paths = spec.get("paths")
+    schemas = (spec.get("components") or {}).get("schemas")
+    if not isinstance(paths, dict) or not paths:
+        raise DumpError("生成的文档没有 paths，装配没生效")
+    if not isinstance(schemas, dict) or not schemas:
+        raise DumpError("生成的文档没有 components.schemas")
+    actual = (spec.get("info") or {}).get("version")
+    if expected_version and actual != expected_version:
+        raise DumpError(
+            f"文档版本 {actual!r} 与 version.py 的 {expected_version!r} 不一致，拒绝写入快照"
+        )
+    return actual
+
+
+def write_atomically(path, payload):
+    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(payload)
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def snapshot_path(tag):
+    return OUTPUT_DIR / f"openapi-{tag}.json"
+
+
+def generate(source, tag, python, sites_so):
+    commit = resolve_commit(source, tag)
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f"mp-{tag.lstrip('v')}-"))
+    try:
+        tree = staging / "tree"
+        tree.mkdir()
+        extract_tag(source, tag, tree)
+        borrowed = install_sites_module(tree, sites_so)
+        expected = read_app_version(tree)
+        spec = dump_spec(tree, python)
+        version = validate_spec(spec, expected)
+        payload = json.dumps(spec, ensure_ascii=False).encode("utf-8")
+        target = snapshot_path(tag)
+        write_atomically(target, payload)
+        provenance = {
+            "tag": tag,
+            "commit": commit,
+            "appVersion": version,
+            "pathCount": len(spec["paths"]),
+            "schemaCount": len(spec["components"]["schemas"]),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "borrowedSitesModule": bool(borrowed),
+            "generatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        write_atomically(
+            OUTPUT_DIR / f"provenance-{tag}.json",
+            (json.dumps(provenance, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+        )
+        print(
+            f"{tag}: {provenance['pathCount']} paths / {provenance['schemaCount']} schemas "
+            f"-> {target}"
+        )
+        if not borrowed:
+            print(f"{tag}: 没有找到可借的 sites 模块，按源码可用处理", file=sys.stderr)
+        return target
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def signature(node):
+    """去掉纯展示字段后的结构签名，用于判断"接口定义是否真的变了"。"""
+    if isinstance(node, dict):
+        return {
+            key: signature(value)
+            for key, value in node.items()
+            if key not in IGNORED_KEYS
+        }
+    if isinstance(node, list):
+        return [signature(item) for item in node]
+    return node
+
+
+def diff_snapshots(left, right, name_filter=None):
+    """比较两份快照；只报新增/删除/结构变化，忽略描述类改动。"""
+
+    def keep(name):
+        return name_filter is None or name_filter.lower() in name.lower()
+
+    left_paths, right_paths = left.get("paths") or {}, right.get("paths") or {}
+    left_schemas = (left.get("components") or {}).get("schemas") or {}
+    right_schemas = (right.get("components") or {}).get("schemas") or {}
+    report = {
+        "pathsAdded": sorted(p for p in set(right_paths) - set(left_paths) if keep(p)),
+        "pathsRemoved": sorted(p for p in set(left_paths) - set(right_paths) if keep(p)),
+        "schemasAdded": sorted(s for s in set(right_schemas) - set(left_schemas) if keep(s)),
+        "schemasRemoved": sorted(s for s in set(left_schemas) - set(right_schemas) if keep(s)),
+        "schemasChanged": [],
+        "operationsChanged": [],
+    }
+    for name in sorted(set(left_schemas) & set(right_schemas)):
+        if not keep(name):
+            continue
+        if signature(left_schemas[name]) != signature(right_schemas[name]):
+            report["schemasChanged"].append(name)
+    for path in sorted(set(left_paths) & set(right_paths)):
+        if not keep(path):
+            continue
+        for method, left_operation in left_paths[path].items():
+            right_operation = right_paths[path].get(method)
+            if right_operation is None:
+                report["operationsChanged"].append(f"{method.upper()} {path} 移除")
+            elif signature(left_operation) != signature(right_operation):
+                report["operationsChanged"].append(f"{method.upper()} {path} 变化")
+    return report
+
+
+def has_differences(report):
+    return any(report[key] for key in report)
+
+
+def print_report(report):
+    labels = {
+        "pathsAdded": "新增路径",
+        "pathsRemoved": "移除路径",
+        "schemasAdded": "新增 schema",
+        "schemasRemoved": "移除 schema",
+        "schemasChanged": "结构变化的 schema",
+        "operationsChanged": "变化的操作",
+    }
+    empty = True
+    for key, label in labels.items():
+        items = report[key]
+        if not items:
+            continue
+        empty = False
+        print(f"{label}（{len(items)}）:")
+        for item in items:
+            print(f"  - {item}")
+    if empty:
+        print("无结构差异（描述类改动已忽略）")
+
+
+def load_snapshot(tag):
+    path = snapshot_path(tag)
+    if not path.is_file():
+        raise DumpError(f"缺少快照 {path}；先运行 --tag {tag}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--source", type=Path, default=default_source(), help="MoviePilot 仓库路径"
+    )
+    parser.add_argument("--tag", action="append", default=[], help="要生成快照的上游 tag，可重复")
+    parser.add_argument("--list-tags", action="store_true", help="列出上游可用 tag 后退出")
+    parser.add_argument(
+        "--diff", nargs=2, metavar=("LEFT", "RIGHT"), help="比较两份已生成快照"
+    )
+    parser.add_argument("--filter", help="只报告名称包含该子串的路径与 schema")
+    parser.add_argument(
+        "--fail-on-difference", action="store_true", help="--diff 有结构差异时以 1 退出"
+    )
+    parser.add_argument("--python", help="生成用的 Python 解释器，默认取上游 .venv")
+    parser.add_argument("--sites-so", help="Cython sites 模块的 .so 路径，默认从上游 checkout 借")
+    args = parser.parse_args(argv)
+
+    source = args.source.resolve()
+    if not source.is_dir():
+        print(f"错误：上游仓库不存在：{source}", file=sys.stderr)
+        return 2
+    try:
+        if args.list_tags:
+            for tag in list_tags(source):
+                print(tag)
+            return 0
+        if args.diff:
+            left, right = args.diff
+            report = diff_snapshots(load_snapshot(left), load_snapshot(right), args.filter)
+            print(f"{left} -> {right}")
+            print_report(report)
+            if args.fail_on_difference and has_differences(report):
+                return 1
+            return 0
+        if not args.tag:
+            parser.error("需要 --tag、--diff 或 --list-tags")
+        python = find_python(source, args.python)
+        sites_so = find_sites_so(source, args.sites_so)
+        for tag in args.tag:
+            generate(source, tag, python, sites_so)
+        return 0
+    except DumpError as error:
+        print(f"错误：{error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
