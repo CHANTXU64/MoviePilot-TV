@@ -32,6 +32,20 @@ BACKEND_SUITES = (
     "BackendCompatibilitySideEffectTests",
 )
 
+# 同一分支后续 Push（增量没碰 Top Shelf）时用 --skip-top-shelf 跳过这个域。8 个套件 197 个
+# 用例，实测占测试段 127 秒。它们同时驱动 ContentViewModel 交接、ExploreViewModel 的 topShelf
+# 源策略和 APIService 会话持久化，所以首次 Push 和碰到这些路径时必须跑全套。
+TOP_SHELF_SUITES = (
+    "TopShelfRefreshClientTests",
+    "TopShelfLaunchBehaviorTests",
+    "TopShelfImageRequestTests",
+    "TopShelfManagerTests",
+    "TopShelfExploreTests",
+    "TopShelfSharedTests",
+    "TopShelfNavigationRouterTests",
+    "TopShelfSelectionPolicyTests",
+)
+
 
 # Only used with --parallel. Limits load on the Mac: each version builds and tests on its own
 # simulator. The third version starts when one of the first two has finished and removed its simulator.
@@ -328,13 +342,15 @@ def main(argv=None):
     parser.add_argument("--runtime", help="指定一个 tvOS 版本；日常默认使用最新可用版本")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--full", action="store_true",
-                      help="提交验收：完整构建与全套测试；三个 tvOS 版本，默认逐个运行")
+                      help="Push 验收：完整构建与全套测试；带 --runtime 只跑该版本，不带则跑 18.5、26.5、最新 27.x 三版本")
     mode.add_argument("--only-testing", action="append", default=[], metavar="TEST_ID",
                       help="只构建测试宿主并运行指定用例，默认单版本")
     parser.add_argument("--include-backend-tests", action="store_true",
                         help="包含真实后端套件；矩阵始终逐版本运行")
     parser.add_argument("--skip-build", action="store_true",
                         help="仅用于 --full：跳过依赖解析与 Debug 构建；测试宿主仍会构建")
+    parser.add_argument("--skip-top-shelf", action="store_true",
+                        help="仅用于 --full --runtime <单个版本>：Push 验收跳过 8 个 Top Shelf 套件；三版本矩阵不接受")
     parser.add_argument("--parallel", action="store_true",
                         help="离线三版本矩阵改为最多两个同时运行（更快，但渲染/调度类用例可能因资源争用抖动）")
     parser.add_argument("--serial", action="store_true",
@@ -344,9 +360,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     runs_tests = args.full or args.only_testing
     if not runs_tests and (args.skip_build or args.include_backend_tests or args.result_bundle_path):
-        parser.error("运行测试须指定 --only-testing；仅提交验收使用 --full")
+        parser.error("运行测试须指定 --only-testing；Push 验收使用 --full")
     if args.skip_build and not args.full:
         parser.error("--skip-build 只用于 --full；定向测试始终构建测试宿主")
+    if args.skip_top_shelf and (not args.full or not args.runtime):
+        parser.error("--skip-top-shelf 只用于单版本 Push 验收：--full --runtime <版本>；三版本矩阵必须跑全套")
     with build_directory(args.derived_data_path) as directory:
         args.derived_data_path = directory
         return run_selected(args)
@@ -367,6 +385,8 @@ def run_selected(args):
         selections = [select_runtime(runtimes["runtimes"])]
     versions = [runtime["version"] for runtime, _ in selections]
     emit("tvOS 测试版本：" + "、".join(versions))
+    if args.skip_top_shelf:
+        emit("跳过 Top Shelf 域：" + "、".join(TOP_SHELF_SUITES))
     # 默认逐个运行：并行会让两套编译＋两个模拟器争用 CPU/GPU，渲染与调度类用例随之抖动。
     # --parallel 显式提速；真实后端矩阵始终逐个。--serial 已是默认，保留兼容。
     parallel = args.parallel and len(selections) > 1 and not args.serial and not args.include_backend_tests
@@ -519,6 +539,8 @@ def run_on_simulator(args, runtime, device, result_path, derived_path, packages_
         ]
         if not args.include_backend_tests:
             test += [f"-skip-testing:MoviePilot-TV-Tests/{suite}" for suite in BACKEND_SUITES]
+        if args.skip_top_shelf:
+            test += [f"-skip-testing:MoviePilot-TV-Tests/{suite}" for suite in TOP_SHELF_SUITES]
         test += [f"-only-testing:{test_id}" for test_id in args.only_testing]
         if result_path:
             test += ["-resultBundlePath", str(result_path)]

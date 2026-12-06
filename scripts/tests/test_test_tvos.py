@@ -256,6 +256,37 @@ class TestTVOSRunnerTests(unittest.TestCase):
         self.assertTrue(all("Testing" in args for args in builds))
         self.assert_owned_cleanup()
 
+    def test_skip_top_shelf_is_only_allowed_on_single_version_full_run(self):
+        cases = (
+            (["--skip-top-shelf"], {}),
+            # 三版本矩阵不注入 --runtime，才能验证矩阵被拒绝。
+            (["--full", "--skip-top-shelf"], {"matrix": True}),
+            (["--only-testing", "MoviePilot-TV-Tests/TestIsolationTests", "--skip-top-shelf"], {}),
+        )
+        for arguments, options in cases:
+            with self.subTest(arguments=arguments):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                result = self.run_script("success", *arguments, full=False, **options)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(self.calls(), [])
+
+    def test_skip_top_shelf_filters_the_domain_and_keeps_full_build(self):
+        result = self.run_script("success", "--skip-top-shelf")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        builds = [call["args"] for call in self.calls() if call["tool"] == "xcodebuild"]
+        # 单版本 Push 验收仍走 --full 的完整构建，只是测试段少一个域。
+        self.assertIn("Debug", builds[1])
+        test = builds[-1]
+        skipped = {arg.split("/")[-1] for arg in test if arg.startswith("-skip-testing:")}
+        self.assertEqual(len(skipped), 3 + 8)
+        self.assertEqual(
+            {name for name in skipped if name.startswith("TopShelf")},
+            {"TopShelfRefreshClientTests", "TopShelfLaunchBehaviorTests", "TopShelfImageRequestTests",
+             "TopShelfManagerTests", "TopShelfExploreTests", "TopShelfSharedTests",
+             "TopShelfNavigationRouterTests", "TopShelfSelectionPolicyTests"})
+        self.assertIn("BackendCompatibilityReadOnlyTests", skipped)
+        self.assert_owned_cleanup()
+
     def test_resolve_failure_stops_before_any_simulator(self):
         result = self.run_script("resolve_failure", matrix=True)
         self.assertEqual(result.returncode, 65, result.stderr)
