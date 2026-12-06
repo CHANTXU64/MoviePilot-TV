@@ -80,7 +80,8 @@
 
 ```bash
 python3 scripts/dump-upstream-openapi.py --list-tags
-python3 scripts/dump-upstream-openapi.py --tag v3.3.1
+# 比较两边都要有快照；从空缓存开始时一次生成两个版本
+python3 scripts/dump-upstream-openapi.py --tag v3.3.0 --tag v3.3.1
 python3 scripts/dump-upstream-openapi.py --diff v3.3.0 v3.3.1 --filter storage
 ```
 

@@ -326,6 +326,26 @@ def generate(source, tag, python, sites_so):
         shutil.rmtree(staging, ignore_errors=True)
 
 
+def literal(node):
+    """把 JSON 值转成可精确比较的形式：标量带上 JSON 类型，容器原样保留。
+
+    Python 里 `False == 0`、`True == 1`，直接比较会把布尔与数字的互换判成相等。
+    """
+    if node is None:
+        return ("null", None)
+    if isinstance(node, bool):
+        return ("bool", node)
+    if isinstance(node, (int, float)):
+        return (type(node).__name__, node)
+    if isinstance(node, str):
+        return ("str", node)
+    if isinstance(node, list):
+        return [literal(item) for item in node]
+    if isinstance(node, dict):
+        return {key: literal(value) for key, value in node.items()}
+    return node
+
+
 def signature(node, name_map=False):
     """去掉纯展示字段后的结构签名，用于判断"接口定义是否真的变了"。
 
@@ -339,7 +359,9 @@ def signature(node, name_map=False):
             if not name_map and key in IGNORED_KEYS:
                 continue
             if not name_map and key in VALUE_KEYS:
-                result[key] = value
+                # 默认值/常量/枚举是数据本身：原样保留结构，但标量仍按 JSON 类型打标签，
+                # 否则 false → 0 这类类型变化会因为 True == 1 被判成相等。
+                result[key] = literal(value)
                 continue
             # 已经处在名字映射里时，key 是业务字段名；即使它恰好叫 content/responses，
             # 也不能因此把它自己的 schema 当成名字映射，否则字段里的 description 会漏忽略。
@@ -349,7 +371,7 @@ def signature(node, name_map=False):
         # 列表项是值而不是名字；即使外层是名字映射（例如 parameters 列表），
         # 也不能把 name_map 带进元素，否则元素里的 description 会被当成字段名保留。
         return [signature(item, name_map=False) for item in node]
-    return node
+    return literal(node)
 
 
 def diff_snapshots(left, right, name_filter=None):

@@ -153,6 +153,19 @@ class DiffTests(unittest.TestCase):
         }}}
         self.assertEqual(self.module.diff_snapshots(left, right)["schemasChanged"], ["A"])
 
+    def test_boolean_default_changing_to_number_is_reported(self):
+        def document(value):
+            return {
+                "paths": {},
+                "components": {"schemas": {"A": {"properties": {
+                    "x": {"type": "boolean", "default": value},
+                }}}},
+            }
+
+        self.assertEqual(self.module.diff_snapshots(document(False), document(0))["schemasChanged"], ["A"])
+        self.assertEqual(self.module.diff_snapshots(document(True), document(1))["schemasChanged"], ["A"])
+        self.assertEqual(self.module.diff_snapshots(document(False), document(False))["schemasChanged"], [])
+
     def test_operation_id_is_not_a_contract_change(self):
         left = {"paths": {"/a": {"get": {"operationId": "a_get"}}}}
         right = {"paths": {"/a": {"get": {"operationId": "a_head"}}}}
