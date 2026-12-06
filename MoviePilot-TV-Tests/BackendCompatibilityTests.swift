@@ -491,7 +491,8 @@ private extension Error {
           || message.localizedCaseInsensitiveContains("unauthorized")
       case .unknown, .gatewayStatus:
         return false
-      case .invalidURL, .networkError, .decodingError, .backendVersionUnavailable:
+      case .invalidURL, .networkError, .decodingError, .backendVersionUnavailable,
+        .credentialsUnavailable:
         return false
       }
     }

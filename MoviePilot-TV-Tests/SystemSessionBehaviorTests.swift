@@ -567,7 +567,11 @@ final class SystemSessionBehaviorTests: XCTestCase {
 
     await viewModel.relogin()
 
-    XCTAssertEqual(viewModel.refreshMessage, "刷新成功")
+    guard case .succeeded(let finishedAt) = viewModel.refreshOutcome else {
+      return XCTFail("刷新成功后应记录成功终态，实际 \(String(describing: viewModel.refreshOutcome))")
+    }
+    XCTAssertLessThanOrEqual(abs(finishedAt.timeIntervalSinceNow), 5)
+    XCTAssertEqual(viewModel.refreshOutcomeText(at: finishedAt), "已刷新 · 刚刚")
     XCTAssertEqual(viewModel.serverURL, "https://session-refresh-tests.local")
     XCTAssertEqual(viewModel.username, "test-user")
     XCTAssertEqual(viewModel.backendVersion, "v2.15.5")
@@ -580,12 +584,318 @@ final class SystemSessionBehaviorTests: XCTestCase {
   func testReloginReturnsWithoutMutatingStateWhenRefreshIsAlreadyRunning() async {
     let viewModel = SystemViewModel()
     viewModel.isRefreshing = true
-    viewModel.refreshMessage = "保持现有状态"
+    let kept = CredentialRefreshOutcome.succeeded(finishedAt: Date(timeIntervalSince1970: 1_000))
+    viewModel.refreshOutcome = kept
 
     await viewModel.relogin()
 
     XCTAssertTrue(viewModel.isRefreshing)
-    XCTAssertEqual(viewModel.refreshMessage, "保持现有状态")
+    XCTAssertEqual(viewModel.refreshOutcome, kept)
+  }
+
+  /// 成功态的文案随时间推进：刚刷完是「刚刚」，之后交给相对时间表达。
+  /// 用固定时刻传入 `now`，不依赖真实时钟，避免用例随运行速度抖动。
+  func testSuccessfulRefreshTextMovesFromJustNowToRelativeTime() {
+    let viewModel = SystemViewModel()
+    let finishedAt = Date(timeIntervalSince1970: 1_000_000)
+    viewModel.refreshOutcome = .succeeded(finishedAt: finishedAt)
+
+    XCTAssertEqual(viewModel.refreshOutcomeText(at: finishedAt), "已刷新 · 刚刚")
+    XCTAssertEqual(
+      viewModel.refreshOutcomeText(at: finishedAt.addingTimeInterval(59)), "已刷新 · 刚刚")
+    // 只断言“含有分钟前”，不钉死具体字形：RelativeDateTimeFormatter 的本地化输出
+    // 属于 OS 资产，18.5 / 26.5 / 27.x 三版本矩阵上漂移就会假失败。
+    let fiveMinutes = viewModel.refreshOutcomeText(at: finishedAt.addingTimeInterval(300))
+    XCTAssertEqual(fiveMinutes?.hasPrefix("已刷新 · "), true)
+    XCTAssertEqual(fiveMinutes?.contains("5"), true)
+    XCTAssertEqual(fiveMinutes?.contains("分钟前"), true)
+  }
+
+  /// 进行中这一行只显示转圈，不叠加上一次的结论文案。
+  func testRefreshingHidesPreviousOutcomeText() {
+    let viewModel = SystemViewModel()
+    viewModel.refreshOutcome = .failed(.unreachable)
+    XCTAssertEqual(viewModel.refreshOutcomeText(at: Date()), "无法连接服务器 · 点击重试")
+
+    viewModel.isRefreshing = true
+
+    XCTAssertNil(viewModel.refreshOutcomeText(at: Date()))
+  }
+
+  /// 行内文案必须按原因分流：不可重试的失败不能挂「点击重试」，
+  /// 否则用户会照着提示反复按同一个按钮、永远得到同一个失败。
+  func testOutcomeTextNeverOffersRetryForUnrecoverableFailures() {
+    let viewModel = SystemViewModel()
+
+    for failure in [CredentialRefreshFailure.credentialsRejected, .mfaRequired, .noStoredCredentials,
+      .sessionExpired] {
+      viewModel.refreshOutcome = .failed(failure)
+      let text = viewModel.refreshOutcomeText(at: Date())
+      XCTAssertEqual(failure.isRetryable, false)
+      XCTAssertEqual(text?.contains("点击重试"), false, "\(failure) 不该提示点击重试：\(text ?? "nil")")
+      XCTAssertEqual(text?.contains("请重新登录"), true, "\(failure) 应引导去登录：\(text ?? "nil")")
+    }
+
+    // 地址、解析、请求构造类失败再按一次不会变，也不该把人引向登录页。
+    viewModel.refreshOutcome = .failed(.unretryable("响应无法解析"))
+    XCTAssertEqual(
+      viewModel.refreshOutcomeText(at: Date()), "响应无法解析 · 检查服务器或代理")
+
+    // 服务端拒绝可能随时间变化（例如限频），仍算可重试。
+    for failure in [CredentialRefreshFailure.unreachable, .timedOut, .serverUnavailable,
+      .rejected("请求被拒绝（403）")] {
+      viewModel.refreshOutcome = .failed(failure)
+      let text = viewModel.refreshOutcomeText(at: Date())
+      XCTAssertEqual(failure.isRetryable, true)
+      XCTAssertEqual(text?.contains("点击重试"), true, "\(failure) 应提示点击重试：\(text ?? "nil")")
+    }
+
+    // 限流要等窗口过去，不能催着用户连点。
+    viewModel.refreshOutcome = .failed(.rateLimited)
+    XCTAssertEqual(viewModel.refreshOutcomeText(at: Date()), "请求频繁 · 稍后再试")
+  }
+
+  /// 不可重试的失败必须真的从 `relogin()` 入口走到行内文案，而不只是纯函数成立。
+  func testReloginFailureWithoutStoredCredentialsDoesNotOfferRetry() async {
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    let user = sessionToken(userId: 1, accessToken: "stored-token", userName: "test-user")
+    service.replaceSessionForTesting(
+      baseURL: "https://session-refresh-tests.local",
+      token: user.access_token,
+      currentUser: user
+    )
+    // 清掉已保存的用户名/密码：reloginStoredSession 会直接抛「未找到保存的凭据」。
+    service.setStoredCredentialsForTesting(username: nil, password: nil)
+
+    let viewModel = SystemViewModel(apiService: service)
+    await viewModel.relogin()
+
+    XCTAssertEqual(viewModel.refreshOutcome, .failed(.noStoredCredentials))
+    let text = viewModel.refreshOutcomeText(at: Date())
+    XCTAssertEqual(text?.contains("点击重试"), false)
+    XCTAssertEqual(text?.contains("请重新登录"), true)
+  }
+
+  /// 失败原因要短到能放进一行，且区分「值得重试」和「该去登录」两类。
+  func testRefreshFailureClassifiesErrorsIntoActionableShortReasons() {
+    let network = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotConnectToHost)
+    XCTAssertEqual(CredentialRefreshFailure(error: APIError.networkError(network)), .unreachable)
+    XCTAssertEqual(CredentialRefreshFailure(error: APIError.networkError(network)).shortText, "无法连接服务器")
+    XCTAssertTrue(CredentialRefreshFailure(error: APIError.networkError(network)).isRetryable)
+
+    let timedOut = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
+    XCTAssertEqual(CredentialRefreshFailure(error: APIError.networkError(timedOut)), .timedOut)
+    XCTAssertEqual(CredentialRefreshFailure(error: APIError.gatewayStatus(502, "502")), .serverUnavailable)
+
+    // 凭据被拒重试同样的密码没有意义，不能只给一个「点击重试」。
+    XCTAssertEqual(CredentialRefreshFailure(error: APIError.credentialsRejected), .credentialsRejected)
+    XCTAssertFalse(CredentialRefreshFailure(error: APIError.credentialsRejected).isRetryable)
+    XCTAssertEqual(CredentialRefreshFailure(error: APIError.mfaUnsupported), .mfaRequired)
+    XCTAssertFalse(CredentialRefreshFailure(error: APIError.mfaUnsupported).isRetryable)
+    // 缺凭据是类型化错误，不靠匹配后端文案。
+    XCTAssertEqual(
+      CredentialRefreshFailure(error: APIError.credentialsUnavailable), .noStoredCredentials)
+
+    // 限流单独成一类：重试有意义，但提示要等。
+    XCTAssertEqual(
+      CredentialRefreshFailure(error: APIError.serverMessage("429: 请求过于频繁，请稍后再试")),
+      .rateLimited)
+    XCTAssertEqual(CredentialRefreshFailure(error: APIError.serverMessage("429: 稍后再试")), .rateLimited)
+
+    // 有状态码的服务端错误只保留「哪一类拒绝」，原文进日志，避免长文案在一行里被截断。
+    XCTAssertEqual(
+      CredentialRefreshFailure(error: APIError.serverMessage("403: 无权访问该接口")),
+      .rejected("请求被拒绝（403）"))
+    // 前导空白不能把 5xx 挤成业务拒绝。
+    XCTAssertEqual(
+      CredentialRefreshFailure(error: APIError.serverMessage(" 500: 内部错误")), .serverUnavailable)
+
+    // 5xx 靠状态码判定，不看首字符。
+    XCTAssertEqual(
+      CredentialRefreshFailure(error: APIError.serverMessage("500: 内部错误")), .serverUnavailable)
+    // 后端业务文案以 5 开头时不能被误判成 5xx。
+    XCTAssertEqual(
+      CredentialRefreshFailure(error: APIError.serverMessage("5 分钟内不允许重复登录")),
+      .rejected("5 分钟内不允许重复登录"))
+
+    // 裸 DecodingError 不是网络问题，也不是重按一次就能好的失败。
+    let decoding = DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "bad"))
+    XCTAssertEqual(CredentialRefreshFailure(error: decoding), .unretryable("响应无法解析"))
+
+    // 地址无效、请求构造失败由本机决定，重试同一个按钮只会得到同一个结果。
+    XCTAssertEqual(
+      CredentialRefreshFailure(error: APIError.invalidURL), .unretryable("服务器地址无效"))
+    XCTAssertFalse(CredentialRefreshFailure(error: APIError.invalidURL).isRetryable)
+    XCTAssertEqual(
+      CredentialRefreshFailure(error: APIError.unknown), .unretryable("请求构造失败"))
+
+    // token 失效不是「没保存凭据」：凭据还在，只是会话过期了，按会话过期引导重新登录。
+    XCTAssertEqual(CredentialRefreshFailure(error: APIError.unauthorized), .sessionExpired)
+    XCTAssertEqual(CredentialRefreshFailure(error: APIError.unauthorized).shortText, "登录已失效")
+    XCTAssertFalse(CredentialRefreshFailure(error: APIError.unauthorized).isRetryable)
+
+    // 业务 403 的空白文案不能拼出「刷新失败 ·  · 点击重试」。
+    XCTAssertEqual(
+      CredentialRefreshFailure(error: APIError.confirmedForbidden(statusCode: 403, message: "   ")),
+      .rejected("无权访问"))
+  }
+
+  /// 失败日志只留结构化摘要：URL 里的凭据、查询参数和服务端正文都不能写进本地日志。
+  func testFailureLogDescriptionOmitsURLQueryAndServerText() {
+    let url = URL(string: "https://alice:s3cret@example.com:3000/api/v1/login?token=abc123")!
+    let networkError = NSError(
+      domain: NSURLErrorDomain,
+      code: NSURLErrorCannotConnectToHost,
+      userInfo: [
+        NSURLErrorFailingURLErrorKey: url,
+        "NSErrorFailingURLStringKey": url.absoluteString,
+      ])
+    let networkText = SystemViewModel.logDescription(of: APIError.networkError(networkError))
+    XCTAssertEqual(networkText, "networkError(NSURLErrorDomain -1004)")
+
+    let serverText = SystemViewModel.logDescription(
+      of: APIError.serverMessage("500: 内部错误 alice"))
+    XCTAssertEqual(serverText, "serverMessage(500)")
+    XCTAssertFalse(serverText.contains("alice"))
+
+    XCTAssertEqual(
+      SystemViewModel.logDescription(of: APIError.credentialsRejected), "credentialsRejected")
+  }
+
+  /// 预览说明是「原因。动作」拼起来的，动作里不能再复述原因。
+  func testFailureGuidanceDoesNotRepeatTheShortReason() {
+    let failures: [CredentialRefreshFailure] = [
+      .unretryable("响应无法解析"),
+      .rejected("请求被拒绝（403）"),
+      .sessionExpired,
+      .noStoredCredentials,
+    ]
+    for failure in failures {
+      XCTAssertFalse(
+        failure.guidance.contains(failure.shortText),
+        "\(failure) 的说明重复了原因：\(failure.guidance)")
+    }
+  }
+
+  /// 同账号自动续期（epoch 推进、账号不变）也要清掉上一次刷新的结论。
+  func testSameAccountRenewalClearsPreviousRefreshOutcome() {
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    let user = sessionToken(userId: 1, accessToken: "stored-token", userName: "test-user")
+    service.replaceSessionForTesting(
+      baseURL: "https://session-refresh-tests.local",
+      token: user.access_token,
+      currentUser: user
+    )
+    let viewModel = SystemViewModel(apiService: service)
+    viewModel.refreshOutcome = .succeeded(finishedAt: Date())
+
+    let renewed = sessionToken(userId: 1, accessToken: "renewed-token", userName: "test-user")
+    service.replaceSessionForTesting(
+      baseURL: "https://session-refresh-tests.local",
+      token: renewed.access_token,
+      currentUser: renewed
+    )
+
+    XCTAssertNil(viewModel.refreshOutcome)
+  }
+
+  /// 手动刷新在途时，同账号自动续期已经把会话推进了一代：
+  /// 迟到的 503 不能再写到新会话上（只比对账号身份的判定会漏掉这条路径）。
+  func testLateReloginFailureDoesNotPublishAfterSessionAdvances() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
+
+    await SessionRefreshURLProtocol.stub.reset()
+    await SessionRefreshURLProtocol.stub.setHoldLoginResponses(true)
+    await SessionRefreshURLProtocol.stub.setLoginFailure(statusCode: 503)
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    let user = sessionToken(userId: 1, accessToken: "stored-token", userName: "test-user")
+    service.replaceSessionForTesting(
+      baseURL: "https://session-refresh-tests.local",
+      token: user.access_token,
+      currentUser: user
+    )
+    service.setStoredCredentialsForTesting(username: "test-user", password: "test-password")
+
+    let viewModel = SystemViewModel(apiService: service)
+    let refreshTask = Task { await viewModel.relogin() }
+    await SessionRefreshURLProtocol.stub.waitForLoginRequest()
+
+    // 同账号续期：账号没变，只是换 token 并推进 epoch。
+    let renewed = sessionToken(userId: 1, accessToken: "renewed-token", userName: "test-user")
+    service.replaceSessionForTesting(
+      baseURL: "https://session-refresh-tests.local",
+      token: renewed.access_token,
+      currentUser: renewed
+    )
+    await SessionRefreshURLProtocol.stub.releaseLoginResponses()
+    await refreshTask.value
+
+    XCTAssertNil(viewModel.refreshOutcome)
+    XCTAssertNil(viewModel.refreshOutcomeText(at: Date()))
+  }
+
+  /// 登出后上一次刷新的结论必须消失：它描述的是已经结束的会话。
+  func testLogoutClearsPreviousRefreshOutcome() {
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    let user = sessionToken(userId: 1, accessToken: "stored-token", userName: "test-user")
+    service.replaceSessionForTesting(
+      baseURL: "https://session-refresh-tests.local",
+      token: user.access_token,
+      currentUser: user
+    )
+
+    let viewModel = SystemViewModel(apiService: service)
+    viewModel.refreshOutcome = .succeeded(finishedAt: Date())
+
+    service.logout()
+
+    XCTAssertNil(viewModel.refreshOutcome)
+    XCTAssertNil(viewModel.refreshOutcomeText(at: Date()))
+  }
+
+  /// 刷新在途时登出：晚到的结果不能写回，也不能把取消报成网络失败。
+  /// 终态写入发生在 await 之后，必须按发起时的会话代际复核。
+  func testInFlightReloginDoesNotWriteOutcomeAfterLogout() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
+
+    await SessionRefreshURLProtocol.stub.reset()
+    await SessionRefreshURLProtocol.stub.setHoldLoginResponses(true)
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    let user = sessionToken(userId: 1, accessToken: "stored-token", userName: "test-user")
+    service.replaceSessionForTesting(
+      baseURL: "https://session-refresh-tests.local",
+      token: user.access_token,
+      currentUser: user
+    )
+    service.setStoredCredentialsForTesting(username: "test-user", password: "test-password")
+
+    let viewModel = SystemViewModel(apiService: service)
+    let refreshTask = Task { await viewModel.relogin() }
+    // 等登录请求真的发出，确认刷新确实在途，再登出制造交错。
+    await SessionRefreshURLProtocol.stub.waitForLoginRequest()
+
+    service.logout()
+    await SessionRefreshURLProtocol.stub.releaseLoginResponses()
+    await refreshTask.value
+
+    // 会话已结束：既不能留下「已刷新」，也不能把取消/失效报成网络失败。
+    XCTAssertNil(viewModel.refreshOutcome)
+    XCTAssertNil(viewModel.refreshOutcomeText(at: Date()))
   }
 
   func waitUntil(

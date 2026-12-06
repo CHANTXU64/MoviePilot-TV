@@ -380,7 +380,8 @@ extension SystemSessionBehaviorTests {
         if entry == "settings" {
           let viewModel = SystemViewModel(apiService: service)
           await viewModel.relogin()
-          XCTAssertTrue(viewModel.refreshMessage?.contains("429: \(message)") == true)
+          // 限流单独成一类：行内只提示稍后再试，完整文案在日志里。
+          XCTAssertEqual(viewModel.refreshOutcome, .failed(.rateLimited))
         } else {
           do {
             if entry == "automatic" {
@@ -911,7 +912,9 @@ extension SystemSessionBehaviorTests {
 
     XCTAssertEqual(service.token, "fresh-token")
     XCTAssertEqual(service.currentUser?.user_name, "locked")
-    XCTAssertEqual(viewModel.refreshMessage, "刷新成功")
+    guard case .succeeded = viewModel.refreshOutcome else {
+      return XCTFail("刷新成功后应记录成功终态，实际 \(String(describing: viewModel.refreshOutcome))")
+    }
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1)
   }
@@ -947,7 +950,8 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(service.loginDraft?.username, "test-user")
     XCTAssertEqual(service.loginDraft?.password, "wrong-password")
     XCTAssertEqual(service.loginDraft?.reason, .credentialsRejected)
-    XCTAssertTrue(viewModel.refreshMessage?.contains("刷新失败") == true)
+    // 凭据被拒会清空会话，ContentView 随即切到登录页，设置页和行内结论一起销毁。
+    XCTAssertNil(viewModel.refreshOutcome)
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1)
   }
@@ -986,7 +990,8 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(service.loginDraft?.username, "test-user")
     XCTAssertEqual(service.loginDraft?.password, "saved-password")
     XCTAssertEqual(service.loginDraft?.reason, .mfaUnsupported)
-    XCTAssertTrue(viewModel.refreshMessage?.contains("TV 端暂不支持") == true)
+    // MFA 同样会清空会话并切到登录页，结论没有可显示的宿主。
+    XCTAssertNil(viewModel.refreshOutcome)
   }
 
   func testSystemStorageDescriptionTracksSessionLogoutWithoutManualRefresh() {

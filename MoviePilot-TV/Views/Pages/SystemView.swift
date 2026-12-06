@@ -652,15 +652,19 @@ struct SystemView: View {
             await viewModel.relogin()
           }
         } label: {
+          // 结果就地回到这一行右侧：转圈和结论在同一个位置，用户不用把视线挪到下面的「登录信息」区。
           row(
             "刷新登录凭据",
-            value: viewModel.isRefreshing ? "正在刷新…" : nil,
-            showsProgress: viewModel.isRefreshing
-          )
+            showsProgress: viewModel.isRefreshing,
+            prioritizesTitle: true
+          ) {
+            refreshCredentialValue
+          }
         }
         .focused($focusedItem, equals: .relogin)
         // 刷新中保持可聚焦：tvOS 上聚焦元素变 disabled 会导致焦点跳走并触发滚动；
         // 防重入由 SystemViewModel.relogin() 内的 guard !isRefreshing 保证。
+        .accessibilityHint(viewModel.isRefreshing ? "正在刷新登录凭据" : "重新获取登录凭据")
 
         Button {
           showLogoutConfirmation = true
@@ -680,10 +684,6 @@ struct SystemView: View {
           staticRow("服务器", viewModel.serverURL.isEmpty ? "未连接" : viewModel.serverURL)
           staticRow("登录用户", viewModel.username.isEmpty ? "未知" : viewModel.username)
           staticRow("MoviePilot 版本", viewModel.backendVersion ?? "未知")
-
-          if let refreshMessage = viewModel.refreshMessage {
-            staticRow("最近状态", refreshMessage)
-          }
         }
 
         Text(
@@ -704,6 +704,41 @@ struct SystemView: View {
     } message: {
       Text("确定要退出当前账号吗？")
     }
+  }
+
+  /// 「刷新登录凭据」这一行右侧的状态。
+  ///
+  /// 失败用 `AppSymbol.failure` 图标代替「刷新失败」四个字，文案只剩「原因 · 下一步」，
+  /// 图标和文本都走 `SheetInfoTag`（不单独设字号，随行内 body 字号，不会撑大行）；
+  /// 只有成功态跟时钟，`TimelineView` 只包住文本本身，避免每分钟重建焦点所在的控件。
+  /// 用 `.everyMinute` 而不是 `.periodic(from: .now)`：后者在 body 每次重算时都重新锚定，
+  /// 焦点移动会不断重置下一跳，「刚刚」可能永远不前进。
+  @ViewBuilder
+  private var refreshCredentialValue: some View {
+    if viewModel.isRefreshing {
+      Text("正在刷新…")
+    } else if case .succeeded = viewModel.refreshOutcome {
+      TimelineView(.everyMinute) { timeline in
+        if let text = viewModel.refreshOutcomeText(at: timeline.date) {
+          Text(text)
+        }
+      }
+    } else if let text = viewModel.refreshFailureText {
+      SheetInfoTag(systemImage: AppSymbol.failure, text: text)
+        // 图标不承载含义，VoiceOver 仍要听到「刷新失败」。
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("刷新失败，\(text)")
+    } else {
+      EmptyView()
+    }
+  }
+
+  /// 聚焦「刷新登录凭据」时左侧预览栏的说明：长原因和下一步放这里，行内只留几个字。
+  private var refreshPreviewDescription: String {
+    guard case .failed(let failure) = viewModel.refreshOutcome else {
+      return "重新获取登录凭据，解决服务器重启或登录失效；结果会显示在这一行右侧。"
+    }
+    return "上次刷新登录凭据失败：\(failure.shortText)。\(failure.guidance)"
   }
 
   private var appInfoSheet: some View {
@@ -1304,12 +1339,35 @@ struct SystemView: View {
     _ title: String,
     value: String? = nil,
     showsProgress: Bool = false,
-    showsDisclosure: Bool = false
+    showsDisclosure: Bool = false,
+    prioritizesTitle: Bool = false
+  ) -> some View {
+    row(
+      title, showsProgress: showsProgress, showsDisclosure: showsDisclosure,
+      prioritizesTitle: prioritizesTitle
+    ) {
+      if let value { Text(value) }
+    }
+  }
+
+  /// 右侧内容由调用方给视图：需要它跟随时钟（相对时间）时用这个重载，
+  /// 避免为了刷新一格文案而重建整行（含转圈控件和焦点所在的 label）。
+  ///
+  /// `prioritizesTitle` 默认关闭：站点名、规则名这类动态长标题和右侧「已选择」同优先级时，
+  /// SwiftUI 会先给短状态分宽、只截断标题；反过来先保标题会把右侧状态挤没。
+  /// 只有固定短标题、右侧状态可能很长的行（如「刷新登录凭据」）才打开。
+  private func row<Value: View>(
+    _ title: String,
+    showsProgress: Bool = false,
+    showsDisclosure: Bool = false,
+    prioritizesTitle: Bool = false,
+    @ViewBuilder value: () -> Value
   ) -> some View {
     HStack {
       Text(title)
         .font(.body.bold())
         .lineLimit(1)
+        .layoutPriority(prioritizesTitle ? 1 : 0)
 
       Spacer()
 
@@ -1318,14 +1376,12 @@ struct SystemView: View {
           LoadingIcon(systemImage: AppSymbol.loading, isLoading: true)
         }
 
-        if let value {
-          Text(value)
-            .font(.body.bold())
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .multilineTextAlignment(.trailing)
-            .truncationMode(.middle)
-        }
+        value()
+          .font(.body.bold())
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+          .multilineTextAlignment(.trailing)
+          .truncationMode(.middle)
 
         if showsDisclosure {
           Image(systemName: AppSymbol.disclosure)
@@ -1646,6 +1702,8 @@ struct SystemView: View {
       return "开启后，首页“最近添加”中的电影和剧集点击后直接在应用内播放（剧集从第一集开始）；关闭时跳转媒体服务器 App。长按卡片两种方式都可以选。（只影响 TV 端）"
     case (.memoryOptimization, .memoryOptimizationMode(let mode)):
       return memoryOptimizationModeDescription(for: mode)
+    case (.connection, .relogin):
+      return refreshPreviewDescription
     default:
       break
     }
