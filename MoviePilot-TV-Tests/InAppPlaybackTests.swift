@@ -2638,7 +2638,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
 
   func testCompressedSubtitleTrackWarningDoesNotChangeTheFailureMessage() async throws {
     // 字幕轨的 zlib 压缩由引擎解压，FFmpeg 仍会报这行；播放失败要按错误类别说，不能归因到 zlib。
-    // 逐类覆盖旧实现会改写的失败类别：换条目或换播放器时，晚到的旧逻辑不能把提示带回来。
+    // 逐类覆盖旧实现会改写的失败类别。
     let failures: [(PlaybackFailure, String)] = [
       (
         PlaybackFailure(
@@ -2647,6 +2647,14 @@ final class PlaybackCoordinatorTests: XCTestCase {
       ),
       (PlaybackFailure(kind: "softwarePipelineFailed", message: ""), PlaybackFailureMessage.decodeFailed),
       (PlaybackFailure(kind: "audioBridgeProducedNoOutput", message: ""), PlaybackFailureMessage.audioUndecodable),
+      (
+        PlaybackFailure(kind: "noPlayableTrackWithinBudget", message: ""),
+        PlaybackFailureMessage.formatUnsupported
+      ),
+      (
+        PlaybackFailure(kind: "masterPlaylistRejected", message: ""),
+        PlaybackFailureMessage.formatUnsupported
+      ),
     ]
     for (failure, expected) in failures {
       let coordinator = makeCoordinator(makeService())
