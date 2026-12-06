@@ -124,11 +124,18 @@ python3 scripts/test-tvos.py --full --runtime 27.2
 python3 scripts/test-tvos.py --full --runtime 27.2 --skip-top-shelf
 ```
 
-碰了 Top Shelf 相关位置时（`TopShelfShared/`、`MoviePilot-TV-TopShelf/`、主 App 的 `TopShelf*` 服务，以及 `ContentViewModel` 交接、`ExploreViewModel` 源策略、`APIService` 会话持久化），必须用不带这个参数的全套。`--skip-top-shelf` 只接受单版本，三版本矩阵仍然跑全套。
+碰了下列任何位置时必须用不带这个参数的全套：
+
+- `TopShelfShared/`、`MoviePilot-TV-TopShelf/`，以及 `MoviePilot-TV/` 下所有 `TopShelf*`（`Services/` 和 `ViewModels/` 都算）；
+- 交接与共享 UI：`ContentViewModel` 的外部打开、深链、切 Tab、冷启动，`ExploreViewModel` 源策略，`APIService` 会话与 `serverURL` 持久化，`ContentView`/`MainContentView`、`ImageNavigationDestination`、`CancelOnExternalNavigation`、`PageImageLifecycle`、`MediaPreloader`、`SystemView`、`CollectionDetailView`、`CostlyModal`；
+- 构建与身份配置：`Configuration/`（App Group、ATS、`TopShelfURLScheme` 对应的 Info.plist 与 entitlements）和 `MoviePilot-TV.xcodeproj` 的身份设置——`TopShelfSharedTests` 会在运行期核对主 App 与扩展两侧是否一致；
+- 判断依据是「上次全套通过的点 → 当前 HEAD」的累计 diff；merge 或 rebase 带进上游改动时不能只看本轮提交，拿不准就跑全套。
+
+`--skip-top-shelf` 只接受单版本，三版本矩阵仍然跑全套。
 
 改动涉及渲染、布局、调度、播放或系统版本门禁时，去掉 `--runtime` 加跑三版本矩阵：`--full` 在 **tvOS 18.5、26.5、最新已安装的 27.x** 上运行完整验证，**默认逐个版本串行运行**：一个版本跑完、删掉自己的模拟器后再开始下一个。这样消除并行资源争用——两套编译加两个模拟器会争用 CPU/GPU，导致离屏字幕渲染（`ImageRenderer`）画空或度量漂移、基于 `Task.yield` 的调度用例竞态、模拟器启动失败，矩阵长期无法干净跑完。跑三版本矩阵时，开始前必须确认三个 runtime 都可用，缺少任何一个就报错，不允许悄悄退化成只跑最新版本。多版本矩阵的依赖只解析一次（放在建任何模拟器之前），每个版本使用独立的 `tvos-<版本>` 构建目录，避免争用 `build.db`。某一版本的依赖解析、Debug 构建或 Testing 宿主构建失败时停止后续版本；只有测试执行阶段的普通离线用例失败才跑完其余版本并汇总。取消会停掉本次已经启动的版本，后续版本不再开始。每个版本单独创建临时 Apple TV 模拟器，按本次返回的 UDID 执行构建和测试；成功、失败或取消后只关闭并删除自己创建的设备。不要用日常模拟器的名称或 UDID 执行测试，也不要使用 `erase`、`shutdown all` 或 `delete all`。需要提速时加 `--parallel` 改回最多两个版本同时运行（接受上述抖动风险）；`--serial` 已是默认，保留以兼容旧命令。
 
-CI 使用 GitHub 提供的 `xcode-27` runner，并固定执行 `python3 scripts/test-tvos.py --full --runtime 27.2`；该镜像提供 Xcode 27 与 tvOS 27.0、27.2 runtime，见[官方镜像说明](https://github.com/actions/runner-images/issues/14404)。Push 前完整验收默认使用最新一个 tvOS，与 CI 执行的是同一套版本；三版本矩阵只在改动涉及渲染、布局、调度、播放或系统版本门禁时使用。日常构建、定向测试与提交（commit）使用单版本，不要求提前完成提交验收。实际使用的型号、版本和 UDID 会输出在日志中。矩阵模式下，`--result-bundle-path /tmp/tests.xcresult` 会分别生成 `tests-tvos-18.5.xcresult`、`tests-tvos-26.5.xcresult` 和对应 27.x 的结果包。
+CI 使用 GitHub 提供的 `xcode-27` runner，并固定执行 `python3 scripts/test-tvos.py --full --runtime 27.2`；该镜像提供 Xcode 27 与 tvOS 27.0、27.2 runtime，见[官方镜像说明](https://github.com/actions/runner-images/issues/14404)。Push 前完整验收默认使用最新一个 tvOS，与 CI 执行的是同一套版本；三版本矩阵只在改动涉及渲染、布局、调度、播放或系统版本门禁时使用。日常构建、定向测试与提交（commit）使用单版本，不要求提前完成 Push 验收。实际使用的型号、版本和 UDID 会输出在日志中。矩阵模式下，`--result-bundle-path /tmp/tests.xcresult` 会分别生成 `tests-tvos-18.5.xcresult`、`tests-tvos-26.5.xcresult` 和对应 27.x 的结果包。
 
 脚本保留 `CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=-` 和串行测试参数，默认跳过三个真实后端套件。定向验证示例：
 
@@ -147,7 +154,7 @@ python3 scripts/test-tvos.py --runtime 27.2 \
 TEST_RUNNER_MOVIEPILOT_VALIDATE_RELEASE_MANIFEST=1 python3 scripts/test-tvos.py --only-testing MoviePilot-TV-Tests/AppChangelogTests
 ```
 
-这次只覆盖更新说明、仓库根目录的兼容清单和对应断言。汇报时写明看过的提交、CI 结果，以及这次只跑了这个测试，不能写成三版本全套刚刚又通过。对不上已通过的提交、CI 未通过，或改动里还有版本信息以外的代码时，保留发布校验环境变量，改用 `--full`。
+这次只覆盖更新说明、仓库根目录的兼容清单和对应断言。汇报时写明看过的提交、CI 结果，以及这次只跑了这个测试，不能写成三版本全套刚刚又通过。对不上已通过的提交、CI 未通过，或改动里还有版本信息以外的代码时，保留发布校验环境变量，改用 `--full`（三版本，发布兜底不缩减）。
 
 Xcode 的 Test action 使用独立 `Testing` 配置，安装 `org.chantxu.MoviePilot-TV.Testing` 和对应的 Top Shelf 扩展，使用独立 App Group、钥匙串访问组与偏好/缓存容器。Run action 继续使用正常 Debug App。共享版本和默认身份由 `Configuration/Base.xcconfig` 定义，Testing 继承 Debug 并覆盖独立身份；深链 scheme 由主 App 与扩展 Info.plist 的 `TopShelfURLScheme` 读取，不在代码中写死。测试目标拒绝在普通 Debug/Release 配置编译，以免误用 `xcodebuild test -configuration Debug` 覆盖日常 App。命令行测试统一使用上面的入口；需要手动诊断时，必须使用自己新建的测试设备、`-configuration Testing` 和串行参数。
 

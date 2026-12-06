@@ -33,8 +33,11 @@ BACKEND_SUITES = (
 )
 
 # 同一分支后续 Push（增量没碰 Top Shelf）时用 --skip-top-shelf 跳过这个域。8 个套件 197 个
-# 用例，实测占测试段 127 秒。它们同时驱动 ContentViewModel 交接、ExploreViewModel 的 topShelf
-# 源策略和 APIService 会话持久化，所以首次 Push 和碰到这些路径时必须跑全套。
+# 用例，实测占测试段 127 秒。这些套件不只覆盖 Top Shelf 扩展：TopShelfLaunchBehaviorTests
+# 驱动 ContentViewModel 交接、ContentView/MainContentView、外部导航取消和昂贵弹窗；
+# TopShelfRefreshClientTests 会渲染 SystemView、CollectionDetailView 并走 MediaPreloader；
+# TopShelfSharedTests 在运行期校验 Configuration/ 里的 App Group、ATS 与 TopShelfURLScheme
+# 在主 App 和扩展两侧是否一致。碰这些路径、构建身份配置，或 merge/rebase 带来的累计改动时跑全套。
 TOP_SHELF_SUITES = (
     "TopShelfRefreshClientTests",
     "TopShelfLaunchBehaviorTests",

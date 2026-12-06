@@ -1,8 +1,10 @@
 """Exercise the test entry point with command substitutes; no user's simulator is touched."""
 
 import fcntl
+import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -256,6 +258,20 @@ class TestTVOSRunnerTests(unittest.TestCase):
         self.assertTrue(all("Testing" in args for args in builds))
         self.assert_owned_cleanup()
 
+    def top_shelf_test_classes(self):
+        """MoviePilot-TV-Tests 里真实存在的 TopShelf* XCTestCase 类名。"""
+        declared = set()
+        for path in (REPO / "MoviePilot-TV-Tests").glob("*.swift"):
+            declared.update(re.findall(r"class\s+(TopShelf[A-Za-z0-9_]*Tests)\s*:", path.read_text()))
+        return declared
+
+    def test_top_shelf_skip_list_matches_the_swift_test_classes(self):
+        spec = importlib.util.spec_from_file_location("test_tvos_runner", self.script)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        self.assertEqual(set(runner.TOP_SHELF_SUITES), self.top_shelf_test_classes(),
+                         "TOP_SHELF_SUITES 与 MoviePilot-TV-Tests 里的 TopShelf* 套件不同步")
+
     def test_skip_top_shelf_is_only_allowed_on_single_version_full_run(self):
         cases = (
             (["--skip-top-shelf"], {}),
@@ -274,17 +290,18 @@ class TestTVOSRunnerTests(unittest.TestCase):
         result = self.run_script("success", "--skip-top-shelf")
         self.assertEqual(result.returncode, 0, result.stderr)
         builds = [call["args"] for call in self.calls() if call["tool"] == "xcodebuild"]
-        # 单版本 Push 验收仍走 --full 的完整构建，只是测试段少一个域。
+        # 单版本 Push 验收仍走 --full 的完整构建顺序，只是测试段少一个域。
+        self.assertEqual([args[0] for args in builds],
+                         ["-resolvePackageDependencies", "build", "build-for-testing", "test-without-building"])
         self.assertIn("Debug", builds[1])
         test = builds[-1]
-        skipped = {arg.split("/")[-1] for arg in test if arg.startswith("-skip-testing:")}
-        self.assertEqual(len(skipped), 3 + 8)
-        self.assertEqual(
-            {name for name in skipped if name.startswith("TopShelf")},
-            {"TopShelfRefreshClientTests", "TopShelfLaunchBehaviorTests", "TopShelfImageRequestTests",
-             "TopShelfManagerTests", "TopShelfExploreTests", "TopShelfSharedTests",
-             "TopShelfNavigationRouterTests", "TopShelfSelectionPolicyTests"})
-        self.assertIn("BackendCompatibilityReadOnlyTests", skipped)
+        declared = self.top_shelf_test_classes()
+        skipped = {arg for arg in test if arg.startswith("-skip-testing:")}
+        self.assertEqual({arg for arg in skipped if "TopShelf" in arg},
+                         {f"-skip-testing:MoviePilot-TV-Tests/{name}" for name in declared})
+        self.assertEqual(len(skipped), 3 + len(declared))
+        self.assertIn("-skip-testing:MoviePilot-TV-Tests/BackendCompatibilityReadOnlyTests", skipped)
+        self.assertIn("跳过 Top Shelf 域", result.stdout)
         self.assert_owned_cleanup()
 
     def test_resolve_failure_stops_before_any_simulator(self):
