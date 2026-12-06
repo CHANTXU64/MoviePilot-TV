@@ -21,6 +21,7 @@ schema 定义，所以快照仍然可信。没有可借的 `.so` 时加 `--sites
     python3 scripts/dump-upstream-openapi.py --tag v3.2.18 --tag v3.3.0
     python3 scripts/dump-upstream-openapi.py --diff v3.2.18 v3.3.0 --filter storage
     python3 scripts/dump-upstream-openapi.py --write-manifest
+    python3 scripts/dump-upstream-openapi.py --write-baseline v3.3.1
 """
 
 import argparse
@@ -38,6 +39,8 @@ import tempfile
 
 REPO = Path(__file__).resolve().parents[1]
 OUTPUT_DIR = REPO / ".upstream-contracts"
+DEFAULT_MANIFEST_PATH = REPO / "docs" / "upstream-openapi-manifest.json"
+DEFAULT_BASELINE_PATH = REPO / "MoviePilot-TV-Tests" / "OpenAPI" / "Fixtures" / "openapi-baseline.json"
 DUMP_TIMEOUT_SECONDS = 300
 # 只忽略纯展示字段；类型、必填、可空、枚举、默认值、废弃标记一律参与比较。
 # deprecated 是语义信号（项目内的 OpenAPIContractChecker 把它记为 review），不能当展示字段丢掉。
@@ -89,9 +92,9 @@ class DumpError(RuntimeError):
     """上游快照生成失败。"""
 
 
-def default_source():
-    """默认上游路径；在独立 worktree 里运行时回退到主检出旁边的 MoviePilot。"""
-    sibling = REPO.parent / "MoviePilot"
+def default_source(name="MoviePilot"):
+    """默认上游路径；在独立 worktree 里运行时回退到主检出旁边的上游仓库。"""
+    sibling = REPO.parent / name
     if sibling.is_dir():
         return sibling
     try:
@@ -101,12 +104,56 @@ def default_source():
             text=True,
             check=True,
         ).stdout.strip()
-        fallback = Path(common).parent.parent / "MoviePilot"
+        fallback = Path(common).parent.parent / name
         if fallback.is_dir():
             return fallback
     except (OSError, subprocess.CalledProcessError):
         pass
     return sibling
+
+
+def _parse_non_negative_decimal(text):
+    if not text or not text.isascii() or not text.isdigit():
+        return None
+    if len(text) > 1 and text[0] == "0":
+        return None
+    return int(text)
+
+
+def parse_stable_version(raw):
+    """按 MoviePilotVersion（BackendCompatibility.swift）规则解析官方稳定版本。
+
+    返回 (major, minor, patch, hotfix_or_0) 或 None；拒绝 beta/rc/前导零/零热修复。
+    """
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip()
+    if not value:
+        return None
+    if value[0] in ("v", "V"):
+        value = value[1:]
+    parts = value.split("-")
+    if len(parts) not in (1, 2):
+        return None
+    core = parts[0].split(".")
+    if len(core) != 3:
+        return None
+    numbers = [_parse_non_negative_decimal(part) for part in core]
+    if any(number is None for number in numbers):
+        return None
+    hotfix = 0
+    if len(parts) == 2:
+        parsed_hotfix = _parse_non_negative_decimal(parts[1])
+        if parsed_hotfix is None or parsed_hotfix <= 0:
+            return None
+        hotfix = parsed_hotfix
+    return (numbers[0], numbers[1], numbers[2], hotfix)
+
+
+def format_stable_version(parsed):
+    major, minor, patch, hotfix = parsed
+    base = f"v{major}.{minor}.{patch}"
+    return f"{base}-{hotfix}" if hotfix else base
 
 
 def git(source, *arguments):
@@ -207,25 +254,66 @@ def install_sites_module(tree, sites_so):
     return True
 
 
+def parse_version_py(text):
+    """解析上游 version.py 顶层字符串常量，返回 APP_VERSION 与 FRONTEND_VERSION。"""
+    try:
+        module = ast.parse(text)
+    except SyntaxError:
+        return {"appVersion": None, "frontendVersion": None}
+    values = {}
+    for node in module.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        if not (isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)):
+            continue
+        for target in node.targets:
+            if isinstance(target, ast.Name) and target.id in ("APP_VERSION", "FRONTEND_VERSION"):
+                values[target.id] = node.value.value
+    return {
+        "appVersion": values.get("APP_VERSION"),
+        "frontendVersion": values.get("FRONTEND_VERSION"),
+    }
+
+
 def read_app_version(tree):
     version_file = tree / "version.py"
     if not version_file.is_file():
         return None
+    return parse_version_py(version_file.read_text(encoding="utf-8"))["appVersion"]
+
+
+def read_version_info(source, revision):
+    """直接从指定 git 提交读取上游 version.py，无需解包工作树。"""
     try:
-        module = ast.parse(version_file.read_text(encoding="utf-8"))
-    except SyntaxError:
-        return None
-    for node in module.body:
-        if not isinstance(node, ast.Assign):
-            continue
-        if not any(
-            isinstance(target, ast.Name) and target.id == "APP_VERSION"
-            for target in node.targets
-        ):
-            continue
-        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-            return node.value.value
-    return None
+        content = git(source, "show", f"{revision}:version.py")
+    except DumpError:
+        return {"appVersion": None, "frontendVersion": None}
+    return parse_version_py(content)
+
+
+def isolated_dump_env(staging, python):
+    """构造隔离的最小子进程环境，不继承宿主凭据或配置，且将 HOME/TMPDIR/CONFIG_DIR 限制在临时目录。"""
+    home_dir = staging / "home"
+    tmp_dir = staging / "tmp"
+    config_dir = staging / "config"
+    for directory in (home_dir, tmp_dir, config_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(home_dir),
+        "TMPDIR": str(tmp_dir),
+        "CONFIG_DIR": str(config_dir),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        # 多方法路由（GET/HEAD 同一路径）的 operationId 受哈希种子影响；
+        # 固定种子让同一 commit 的快照可复现。
+        "PYTHONHASHSEED": "0",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONNOUSERSITE": "1",
+    }
+    python_path = Path(python)
+    if python_path.parent.name == "bin" and (python_path.parent.parent / "pyvenv.cfg").is_file():
+        env["VIRTUAL_ENV"] = str(python_path.parent.parent)
+    return env
 
 
 def dump_spec(tree, python):
@@ -237,9 +325,7 @@ def dump_spec(tree, python):
             capture_output=True,
             text=True,
             timeout=DUMP_TIMEOUT_SECONDS,
-            # 多方法路由（GET/HEAD 同一路径）的 operationId 受哈希种子影响；
-            # 固定种子让同一 commit 的快照可复现。
-            env={**os.environ, "PYTHONHASHSEED": "0"},
+            env=isolated_dump_env(tree.parent, python),
         )
     except subprocess.TimeoutExpired as error:
         raise DumpError(f"生成 OpenAPI 超过 {DUMP_TIMEOUT_SECONDS} 秒，已中止") from error
@@ -290,11 +376,12 @@ def snapshot_path(tag):
     return OUTPUT_DIR / f"openapi-{tag}.json"
 
 
-def generate(source, tag, python, sites_so):
+def generate(source, tag, python, sites_so, commit=None, log_stream=None):
     snapshot_path(tag)  # 先校验 tag 名，避免写到缓存目录之外
-    commit = resolve_commit(source, tag)
+    commit = commit or resolve_commit(source, tag)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f"mp-{tag.lstrip('v')}-"))
+    stream = sys.stdout if log_stream is None else log_stream
     try:
         tree = staging / "tree"
         tree.mkdir()
@@ -322,7 +409,8 @@ def generate(source, tag, python, sites_so):
         )
         print(
             f"{tag}: {provenance['pathCount']} paths / {provenance['schemaCount']} schemas "
-            f"-> {target}"
+            f"-> {target}",
+            file=stream,
         )
         if not borrowed:
             print(
@@ -561,7 +649,8 @@ def build_manifest():
     }
 
 
-def write_manifest(target):
+def write_manifest(target=None):
+    target = Path(target) if target is not None else DEFAULT_MANIFEST_PATH
     manifest = build_manifest()
     if not manifest["versions"]:
         raise DumpError(f"{OUTPUT_DIR} 里没有可汇总的快照；先运行 --tag")
@@ -571,6 +660,16 @@ def write_manifest(target):
         (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
     )
     return manifest
+
+
+def write_baseline(tag, target=None):
+    """校验已生成的快照并以紧凑单行格式写入离线契约基线夹具。"""
+    target = Path(target) if target is not None else DEFAULT_BASELINE_PATH
+    spec, provenance = load_snapshot_with_provenance(tag)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(spec, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    write_atomically(target, payload)
+    return spec, provenance, target
 
 
 def main(argv=None):
@@ -593,9 +692,20 @@ def main(argv=None):
     parser.add_argument(
         "--write-manifest",
         nargs="?",
-        const=str(REPO / "docs" / "upstream-openapi-manifest.json"),
+        const=str(DEFAULT_MANIFEST_PATH),
         metavar="PATH",
         help="把本地快照的来源清单写到 PATH（默认 docs/upstream-openapi-manifest.json）后退出",
+    )
+    parser.add_argument(
+        "--write-baseline",
+        metavar="TAG",
+        help="校验本地 TAG 快照并以紧凑格式写到契约基线后退出（可配合 --baseline-output）",
+    )
+    parser.add_argument(
+        "--baseline-output",
+        default=str(DEFAULT_BASELINE_PATH),
+        metavar="PATH",
+        help="配合 --write-baseline 使用的输出路径（默认 MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json）",
     )
     parser.add_argument("--python", help="生成用的 Python 解释器，默认取上游 .venv")
     parser.add_argument("--sites-so", help="Cython sites 模块的 .so 路径，默认从上游 checkout 借")
@@ -607,13 +717,14 @@ def main(argv=None):
             ("--diff", bool(args.diff)),
             ("--list-tags", args.list_tags),
             ("--write-manifest", args.write_manifest is not None),
+            ("--write-baseline", args.write_baseline is not None),
         )
         if enabled
     ]
     if len(modes) > 1:
         parser.error(f"{' 与 '.join(modes)} 不能同时使用")
     if not modes:
-        parser.error("需要 --tag、--diff、--list-tags 或 --write-manifest")
+        parser.error("需要 --tag、--diff、--list-tags、--write-manifest 或 --write-baseline")
 
     try:
         if args.write_manifest is not None:
@@ -621,6 +732,15 @@ def main(argv=None):
                 raise DumpError("--write-manifest 路径不能为空")
             manifest = write_manifest(Path(args.write_manifest))
             print(f"清单已写出：{args.write_manifest}（{len(manifest['versions'])} 个版本）")
+            return 0
+        if args.write_baseline is not None:
+            if not args.baseline_output.strip():
+                raise DumpError("--baseline-output 路径不能为空")
+            spec, _, target = write_baseline(args.write_baseline, Path(args.baseline_output))
+            print(
+                f"基线已写出：{target}（{spec['info']['version']}，"
+                f"{len(spec['paths'])} paths / {len(spec['components']['schemas'])} schemas）"
+            )
             return 0
         if args.diff:
             left, right = args.diff

@@ -37,6 +37,7 @@
 | --- | --- |
 | 普通 PR Review、检查最近提交、检查分支、临时检查某个文件 | 查看对应 diff / 提交 / 源码；按下方防复发检查表读取工程不变量相关章节 |
 | 检查 `MoviePilot-Frontend` / `MoviePilot` 上游更新对 TV 端影响 | `.agents/prompts/frontend-update.md` |
+| 无人值守自动检测上游新版本、无破坏变更时自动登记并提 PR | `.agents/prompts/auto-compat-pr.md`（须同时遵守 `.agents/prompts/frontend-update.md` 的核对标准，提交前按 `.agents/prompts/auto-compat-pr-reviewer.md` 独立复核） |
 | 新增功能、修 Bug、重构、修改生产代码或回归测试 | 先按下方防复发检查表确定相关主题，再读取 `.agents/engineering-invariants.md` 对应章节 |
 | 准备发布、生成 Release Notes、创建 GitHub Release | `.agents/prompts/release.md`；起草或修改发布说明时再加载 `release-notes` Skill（`.agents/skills/release-notes/SKILL.md`） |
 | 整理 Prompt、文档、工作流 | 读取被修改的相关文件；如新增专项 Prompt，同步更新本路由表 |
@@ -118,7 +119,7 @@ python3 scripts/test-tvos.py
 python3 scripts/test-tvos.py --full --runtime 27.2
 ```
 
-分支第一次 Push 用上面这条全套。同一分支后续 Push，只要没改 Top Shelf 相关代码（`TopShelfShared/`、`MoviePilot-TV-TopShelf/`、`TopShelf*`），可以直接加 `--skip-top-shelf` 跳过 8 个 Top Shelf 套件（197 个用例，实测 127 秒）：
+分支第一次 Push 用上面这条全套。同一分支后续 Push，只要没改 Top Shelf 相关代码（`TopShelfShared/`、`MoviePilot-TV-TopShelf/`、`TopShelf*`），可以直接加 `--skip-top-shelf` 跳过 8 个 Top Shelf 套件（197 个用例，实测 127 秒）；纯兼容版本登记分支（仅改 `BackendCompatibility.swift`、`compatibility.json`、OpenAPI 基线/清单、文档及对应测试断言，未改业务 UI、渲染或 Top Shelf 代码）首次 Push 也允许使用该参数，由 PR CI 兜底 Top Shelf 全套：
 
 ```bash
 python3 scripts/test-tvos.py --full --runtime 27.2 --skip-top-shelf
@@ -228,7 +229,7 @@ PR CI 只执行 Simulator 构建、测试和脚本回归，不编译或打包发
 
 对本仓库进行任何代码、配置、文档或工作流修改时，必须遵守：
 
-1. 禁止在未获得用户明确允许的情况下执行 `git commit`、`git push` 或创建 Pull Request；其中私自创建 PR 属于严重违规。用户要求“写好”“整理好”“提交到 GitHub”不足以自动推导为允许 commit/push/开 PR，必须先单独确认。
+1. 禁止在未获得用户明确允许的情况下执行 `git commit`、`git push` 或创建 Pull Request；其中私自创建 PR 属于严重违规。用户要求“写好”“整理好”“提交到 GitHub”不足以自动推导为允许 commit/push/开 PR，必须先单独确认。唯一例外是用户显式配置为无人值守定时自动化并严格按 `.agents/prompts/auto-compat-pr.md` 执行的无破坏变更自动登记任务：在独立 worktree 的 `ai/compat-<tag>` 分支中满足全部安全门禁、仅改动白名单登记文件、本地验证全部通过且经 `.agents/prompts/auto-compat-pr-reviewer.md` 独立只读子代理审查返回 `VERDICT: APPROVE` 后，可自动 commit、push 并创建 PR 供用户审查，仍严禁自动合并或推送 `main`。交互式对话中即使执行 `.agents/prompts/auto-compat-pr.md`，未经用户明确授权仍须在提交前暂停确认。
 2. 禁止直接向 `main` 分支提交任何修改。唯一例外是 `.agents/prompts/release.md` 定义的正式发布流程：用户确认 Release Notes 后，发布专属的新版本信息改动（`AppChangelog.swift`、对应版本断言、README 版本标记、供三种配置的主 App 与 Top Shelf 扩展继承的 `Configuration/Base.xcconfig` 版本号，以及 `compatibility.json` 里本次发布版本的新条目）必须直接在最新 `main` 上修改，不要创建发布分支或 Pull Request；commit、Push 和创建 GitHub Release 仍分别需要用户明确授权。发布之外单独更新 `compatibility.json`（例如登记新验证的 MoviePilot 版本）不属于该例外，仍走普通分支和 Pull Request。
 3. 除上述正式发布及其新版本信息同步例外外，每次开始修改前，必须基于最新 `main` 创建独立分支。
 4. AI 创建的分支名必须使用 `ai/xxx` 格式，例如：

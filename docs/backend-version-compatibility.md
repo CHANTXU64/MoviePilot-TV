@@ -28,7 +28,7 @@ python3 scripts/dump-upstream-openapi.py --diff v3.2.18 v3.3.0 --filter storage
 - 前置条件：本地 `../MoviePilot` 有 `.venv` 或 `venv`，且能借到一个 `app/application/site/sites.*.so`（该模块是 Cython 编译产物，git 里只有 `.pyi`）。它只影响运行期逻辑，不参与路由与 schema 定义。
 - `--diff` 比较路径、方法、`components` 全部子项（含安全方案、公共参数、请求体）和顶层 `security`；只忽略处在 schema 关键字位置的展示元数据（`description`/`title`/`examples` 等），报路径与方法的新增/移除、类型/可空/必填/默认值和 `deprecated` 变化；`properties` 里同名的业务字段照常比较。`--filter` 按对象名（路径/`schema`/组件名）过滤，不看属性名，启用时跳过顶层 `security`。加了 `--fail-on-difference` 时存在结构差异就以 1 退出，可用于脚本或 CI。
 - 边界：这只能证明**接口定义层**是否兼容。语义层面的坑（例如同类型多实例存储下旧代码落错实例）不会体现在 schema 里，仍要靠版本门禁或行为用例判断。
-- 已生成的逐版差异见 `docs/upstream-openapi-matrix.md`。仓库里的契约基线已刷新到 v3.3.1；再登记新版本时用最新快照替换 `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`，并同步 `OpenAPIContractOfflineTests` 里钉住的版本号。
+- 已生成的逐版差异见 `docs/upstream-openapi-matrix.md`。仓库里的契约基线已刷新到 v3.3.1；再登记新版本时可用 `scripts/bump-compat-version.py` 机械同步登记表、远端清单、README、测试断言、紧凑基线（`openapi-baseline.json`）、来源清单与差异矩阵，再用 `scripts/bump-compat-version.py --check` 校验跨文件一致。
 
 ## 远端兼容清单
 
@@ -415,6 +415,6 @@ MoviePilot v3.0.0 把媒体身份从单值键 `source:id`（`/media/tmdb:123` �
 
 ## 跟进一个新版本
 
-1. 取目标后端标签和它 `version.py` 里的配套 Web 版本，与上一个登记版本对比差异。
-2. 判断差异是否影响 TV 实际用到的接口、字段和写回。没有影响，就在登记表里加上这个精确版本，并在上表补一行；有影响，先适配再登记。
-3. 同步 README 的版本说明和 `SystemVersionInfoTests` 中的登记表断言，运行仓库的模拟器构建和测试。
+1. 运行 `python3 scripts/compat-preflight.py --fetch --run-contract-check` 收集新稳定标签、配套 Web 版本、OpenAPI 差异、TV 契约检查结果与敏感域变更（脚本默认强制校验官方 GitHub 远端主机与路径并自动匹配对应远端名），再对照官方源码完成完整语义核对与功能候选清点。
+2. 判断差异是否影响 TV 实际用到的接口、字段、权限和写回。有影响则先适配再登记（此时同步脚本需加 `--skip-remote-manifest`，不动已发布二进制的 `compatibility.json`）；无影响则可直接登记。
+3. 运行 `python3 scripts/bump-compat-version.py --version <tag> --frontend-version <web_tag> --summary "<说明>"` 机械同步登记表、远端清单、README、测试断言、OpenAPI 基线/清单/矩阵和上表，再补写本页核对小节与 `docs/frontend-update-todo.md`，运行 `python3 scripts/bump-compat-version.py --check` 与仓库模拟器测试。无人值守自动登记流程见 `.agents/prompts/auto-compat-pr.md`。

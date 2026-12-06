@@ -348,11 +348,40 @@ class CliTests(unittest.TestCase):
             ["--write-manifest", "--tag", "v3.3.0"],
             ["--write-manifest", "--diff", "v1", "v2"],
             ["--write-manifest", "--list-tags"],
+            ["--write-baseline", "v3.3.0", "--tag", "v3.3.0"],
+            ["--write-baseline", "v3.3.0", "--write-manifest"],
         ):
             with contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as context:
                     self.module.main(argv)
             self.assertEqual(context.exception.code, 2, argv)
+
+    def test_write_baseline_writes_compact_json_after_validation(self):
+        self.write_snapshot("v3.3.1", {"/api/v1/a": {"get": {}}}, {"A": {"type": "object"}})
+        target = Path(self.directory.name) / "baseline.json"
+        code, stdout, stderr = self.run_cli(
+            ["--write-baseline", "v3.3.1", "--baseline-output", str(target), "--source", "/nonexistent"]
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("基线已写出", stdout)
+        raw = target.read_text(encoding="utf-8")
+        self.assertNotIn("\n", raw)
+        self.assertNotIn(": ", raw)
+        self.assertEqual(json.loads(raw)["info"]["version"], "v3.3.1")
+
+    def test_write_baseline_rejects_tampered_snapshot(self):
+        self.write_snapshot("v3.3.1", {"/api/v1/a": {"get": {}}}, {"A": {"type": "object"}})
+        (Path(self.directory.name) / "openapi-v3.3.1.json").write_text(
+            json.dumps({"info": {"version": "v3.3.1"}, "paths": {"/tampered": {}}, "components": {"schemas": {"A": {}}}}),
+            encoding="utf-8",
+        )
+        target = Path(self.directory.name) / "baseline.json"
+        code, _, stderr = self.run_cli(
+            ["--write-baseline", "v3.3.1", "--baseline-output", str(target), "--source", "/nonexistent"]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("sha256", stderr)
+        self.assertFalse(target.exists())
 
     def test_non_object_json_exits_two_without_attribute_error(self):
         # provenance 为数组而非对象
@@ -505,6 +534,49 @@ class SpecValidationTests(unittest.TestCase):
         spec = {"info": {"version": "v3.3.0"}, "paths": {}, "components": {"schemas": {"A": {}}}}
         with self.assertRaises(self.module.DumpError):
             self.module.validate_spec(spec, "v3.3.0")
+
+    def test_parse_version_py_reads_app_and_frontend_versions(self):
+        info = self.module.parse_version_py(
+            "APP_VERSION = 'v3.3.1'\nFRONTEND_VERSION = 'v3.3.1'\n"
+        )
+        self.assertEqual(info, {"appVersion": "v3.3.1", "frontendVersion": "v3.3.1"})
+
+    def test_parse_stable_version_matches_swift_rules(self):
+        self.assertEqual(self.module.parse_stable_version("v3.3.1"), (3, 3, 1, 0))
+        self.assertEqual(self.module.parse_stable_version(" V3.0.10-1 \n"), (3, 0, 10, 1))
+        self.assertLess(
+            self.module.parse_stable_version("v3.0.10"),
+            self.module.parse_stable_version("v3.0.10-1"),
+        )
+        for bad in (
+            None, "", "v3.0", "v3.0.10-beta", "v3.0.10-rc.1", "v3.0.10-0",
+            "v3.0.10-01", "v03.0.10", "v3.0.10+build", "v３.0.10",
+        ):
+            self.assertIsNone(self.module.parse_stable_version(bad), repr(bad))
+
+    def test_isolated_dump_env_drops_host_secrets_and_isolates_home(self):
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as directory:
+            staging = Path(directory)
+            fake_python = staging / ".venv" / "bin" / "python"
+            fake_python.parent.mkdir(parents=True)
+            (staging / ".venv" / "pyvenv.cfg").write_text("", encoding="utf-8")
+            with mock.patch.dict(
+                os.environ,
+                {"GH_TOKEN": "secret-token", "API_DOCS_ENABLE": "true", "CUSTOM_SECRET": "xyz"},
+                clear=False,
+            ):
+                env = self.module.isolated_dump_env(staging, fake_python)
+            self.assertNotIn("GH_TOKEN", env)
+            self.assertNotIn("API_DOCS_ENABLE", env)
+            self.assertNotIn("CUSTOM_SECRET", env)
+            self.assertEqual(env["PYTHONHASHSEED"], "0")
+            self.assertEqual(env["HOME"], str(staging / "home"))
+            self.assertEqual(env["TMPDIR"], str(staging / "tmp"))
+            self.assertEqual(env["CONFIG_DIR"], str(staging / "config"))
+            self.assertEqual(env["VIRTUAL_ENV"], str(staging / ".venv"))
 
 
 if __name__ == "__main__":

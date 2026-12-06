@@ -127,8 +127,8 @@ final class SystemVersionInfoTests: XCTestCase {
     XCTAssertNil(BackendVersionStatusText.line(for: "v3.2.14"))
     XCTAssertNil(BackendVersionStatusText.line(for: nil))
     XCTAssertNil(BackendVersionStatusText.line(for: "   "))
-    XCTAssertEqual(BackendVersionStatusText.line(for: "v3.3.2"),
-      "当前连接的是较新的 MoviePilot v3.3.2，可能有兼容性问题")
+    XCTAssertEqual(BackendVersionStatusText.line(for: "v9.9.9"),
+      "当前连接的是较新的 MoviePilot v9.9.9，可能有兼容性问题")
     XCTAssertEqual(BackendVersionStatusText.line(for: "v3.0.8"),
       "当前连接的 MoviePilot v3.0.8 未经测试，可能有兼容性问题")
     XCTAssertEqual(
