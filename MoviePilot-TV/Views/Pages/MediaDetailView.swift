@@ -440,9 +440,6 @@ struct MediaDetailView: View {
   /// 「演员 / 职员」行选中的分类。默认演员；演员确认为空、退到职员后记成职员，
   /// 之后演员重新加载（如页面重新激活时重试空结果）也不会让这一行消失或被换掉。
   @State private var selectedCreditKind: MediaDetailCreditKind = .cast
-  /// 第二页「演员 / 职员」行只在第一次翻到第二页时淡入；之后切换演员/职员不再重播。
-  /// 它是第二页首行时（电影常见）第一页底部会露出来，这时直接显示，不能等翻页。
-  @State private var creditsRowDidFadeIn = false
   @State private var directorImageAnchorId: Person.ID?
   @State private var actorImageAnchorId: Person.ID?
 
@@ -624,33 +621,68 @@ struct MediaDetailView: View {
     )
   }
 
+  /// 第二页各行是否存在。行自己的 `if` 和插入动画的键共用这一份判断：
+  /// 两边分开写迟早漂移，键说在、`if` 说不在时动画就空转或干脆不出现。
+  private var showsSeasonRow: Bool { shouldShowSeasonSubscriptionSection }
+  private var showsEpisodesRow: Bool { episodeTMDBID != nil }
+  private var showsDoubanDiscussionRow: Bool { showsDoubanDiscussionSection }
+  private var showsCreditsRow: Bool { creditKind != nil }
+  private var showsDoubanRecommendationsRow: Bool {
+    viewModel.hasDoubanRecommendations
+      && DetailMediaShelf.shows(viewModel.doubanRecommendPaginator)
+  }
+  private var showsSourceRecommendationsRow: Bool {
+    viewModel.hasSourceRecommendations
+      && DetailMediaShelf.shows(viewModel.sourceRecommendPaginator)
+  }
+  private var showsRecommendationsRow: Bool {
+    DetailMediaShelf.shows(viewModel.recommendPaginator)
+  }
+  private var showsSimilarRow: Bool {
+    DetailMediaShelf.shows(viewModel.similarPaginator)
+  }
+
+  /// 第二页行存在性的动画键。只收「哪几行在」：行内追加卡片、图片加载完成都不改变它。
+  private var contentRowKey: RowInsertionKey {
+    var key = RowInsertionKey()
+    key.insert("season", if: showsSeasonRow)
+    key.insert("episodes", if: showsEpisodesRow)
+    key.insert("doubanDiscussion", if: showsDoubanDiscussionRow)
+    key.insert("credits", if: showsCreditsRow)
+    key.insert("doubanRecommendations", if: showsDoubanRecommendationsRow)
+    key.insert("sourceRecommendations", if: showsSourceRecommendationsRow)
+    key.insert("recommendations", if: showsRecommendationsRow)
+    key.insert("similar", if: showsSimilarRow)
+    return key
+  }
+
   /// 第二页第一个能聚焦的行。没有分季时分季订阅行只有说明、没有可聚焦内容，从它下面一行算起。
   private var firstVisibleRow: String {
-    if shouldShowSeasonSubscriptionSection && !isSeasonInformationUnavailable {
+    if showsSeasonRow && !isSeasonInformationUnavailable {
       return "season"
     }
-    if episodeTMDBID != nil {
+    if showsEpisodesRow {
       return "episodes"
     }
-    if placesDoubanDiscussionBeforeCredits && showsDoubanDiscussionSection {
+    if placesDoubanDiscussionBeforeCredits && showsDoubanDiscussionRow {
       return "doubanDiscussion"
     }
-    if creditKind != nil {
+    if showsCreditsRow {
       return "credits"
     }
-    if showsDoubanDiscussionSection {
+    if showsDoubanDiscussionRow {
       return "doubanDiscussion"
     }
-    if viewModel.hasDoubanRecommendations, !viewModel.doubanRecommendPaginator.items.isEmpty {
+    if showsDoubanRecommendationsRow {
       return "doubanRecommendations"
     }
-    if viewModel.hasSourceRecommendations, !viewModel.sourceRecommendPaginator.items.isEmpty {
+    if showsSourceRecommendationsRow {
       return "sourceRecommendations"
     }
-    if !viewModel.recommendPaginator.items.isEmpty {
+    if showsRecommendationsRow {
       return "recommendations"
     }
-    if !viewModel.similarPaginator.items.isEmpty {
+    if showsSimilarRow {
       return "similar"
     }
     return ""
@@ -899,48 +931,58 @@ struct MediaDetailView: View {
               // 第二页等完整详情应用后再挂载：避免剧集行用卡片数据提前查询，
               // 同时仍早于入口就绪，保留与首行准备并行的窗口。
               if viewModel.hasAppliedFullDetail {
-                Group {
-                  contentRow("season") { seasonSubscriptionSection }
-                  if let episodeTMDBID {
-                    contentRow("episodes") {
-                      MediaDetailEpisodesView(
-                        media: viewModel.detail,
-                        tmdbID: episodeTMDBID,
-                        subscriptionSeasons: shouldShowSeasonSubscriptionSection
-                          ? preloadTask.seasonViewModel : nil,
-                        playback: viewModel.episodePlayback,
-                        initialSeason: initialEpisodeSeason,
-                        rowHint: viewModel.episodeRowHint,
-                        panelRequest: viewModel.episodePanelRequest,
-                        defaultSeasons: viewModel.episodeSeasons,
-                        allowsRequests: allowsRequests,
-                        isContentVisible: showContentPage,
-                        showsHeader: showContentPage || firstVisibleRow != "episodes",
-                        onExpand: { navigationCoordinator.push($0) },
-                        onSeasonChange: {
-                          viewModel.doubanSeasonDidChange($0, allowsRequests: allowsRequests)
-                        },
-                        onCannotReportSeasonChange: {
-                          viewModel.episodeRowCannotReportSeasonDidChange($0, tmdbID: episodeTMDBID)
+                // 至少已有一行时再挂载行容器：第一行到达（例如冷加载电影的演员行）直接显示，
+                // 避免第一页底部露出的那一截先空等前 40%；已有行后再晚到新行才触发让位和延迟淡入。
+                if !contentRowKey.isEmpty {
+                  VStack(alignment: .leading, spacing: 30) {
+                    Group {
+                      contentRow("season") { seasonSubscriptionSection }
+                      if let episodeTMDBID {
+                        contentRow("episodes") {
+                          MediaDetailEpisodesView(
+                            media: viewModel.detail,
+                            tmdbID: episodeTMDBID,
+                            subscriptionSeasons: shouldShowSeasonSubscriptionSection
+                              ? preloadTask.seasonViewModel : nil,
+                            playback: viewModel.episodePlayback,
+                            initialSeason: initialEpisodeSeason,
+                            rowHint: viewModel.episodeRowHint,
+                            panelRequest: viewModel.episodePanelRequest,
+                            defaultSeasons: viewModel.episodeSeasons,
+                            allowsRequests: allowsRequests,
+                            isContentVisible: showContentPage,
+                            showsHeader: showContentPage || firstVisibleRow != "episodes",
+                            onExpand: { navigationCoordinator.push($0) },
+                            onSeasonChange: {
+                              viewModel.doubanSeasonDidChange($0, allowsRequests: allowsRequests)
+                            },
+                            onCannotReportSeasonChange: {
+                              viewModel.episodeRowCannotReportSeasonDidChange($0, tmdbID: episodeTMDBID)
+                            }
+                          )
+                          .id(episodeTMDBID)
                         }
-                      )
-                      .id(episodeTMDBID)
+                        .rowInsertion()
+                      }
+                      if placesDoubanDiscussionBeforeCredits {
+                        contentRow("doubanDiscussion") { doubanDiscussionSection }
+                      }
+                      contentRow("credits") { creditsSection }
+                      if !placesDoubanDiscussionBeforeCredits {
+                        contentRow("doubanDiscussion") { doubanDiscussionSection }
+                      }
+                      contentRow("doubanRecommendations") { doubanRecommendationsSection }
+                      contentRow("sourceRecommendations") { sourceRecommendationsSection }
+                      contentRow("recommendations") { recommendationsSection }
+                      contentRow("similar") { similarSection }
                     }
+                    .disabled(isEntryLoading || locksContentPage)
+                    .accessibilityHidden(isEntryLoading || locksContentPage)
                   }
-                  if placesDoubanDiscussionBeforeCredits {
-                    contentRow("doubanDiscussion") { doubanDiscussionSection }
-                  }
-                  contentRow("credits") { creditsSection }
-                  if !placesDoubanDiscussionBeforeCredits {
-                    contentRow("doubanDiscussion") { doubanDiscussionSection }
-                  }
-                  contentRow("doubanRecommendations") { doubanRecommendationsSection }
-                  contentRow("sourceRecommendations") { sourceRecommendationsSection }
-                  contentRow("recommendations") { recommendationsSection }
-                  contentRow("similar") { similarSection }
+                  // 后到的行（豆瓣评论、演员、推荐等）插进来时让下面的行平滑让位。
+                  // 挂在行容器上：插入和让位在同一个子树里，也和外层 0.5s 翻页动画分层。
+                  .rowInsertionAnimation(contentRowKey)
                 }
-                .disabled(isEntryLoading || locksContentPage)
-                .accessibilityHidden(isEntryLoading || locksContentPage)
               }
             }
             .id("contentTop")
@@ -2141,30 +2183,6 @@ struct MediaDetailView: View {
     .frame(height: UIScreen.main.bounds.height * 0.94)
   }
 
-  /// 「演员 / 职员」是不是第二页第一个能聚焦的行。是的话第一页底部会露出它，
-  /// 不能等到翻页才显示。
-  private var creditsRowIsFirstVisibleRow: Bool {
-    firstVisibleRow == "credits"
-  }
-
-  /// 「演员 / 职员」行已经显示：淡入过，或者是第二页首行（第一页底部露出来，直接显示）。
-  private var isCreditsRowRevealed: Bool {
-    creditsRowDidFadeIn || creditsRowIsFirstVisibleRow
-  }
-
-  /// 第二页「演员 / 职员」行第一次可见时淡入一次；之后不再重播。
-  /// 首行直接显示（不淡入），避免第一页底部露出的那一截先是空白。
-  private func revealCreditsRowIfNeeded(animated: Bool = true) {
-    guard !creditsRowDidFadeIn else { return }
-    if !animated || reduceMotion {
-      creditsRowDidFadeIn = true
-    } else {
-      withAnimation(.easeInOut(duration: 0.25)) {
-        creditsRowDidFadeIn = true
-      }
-    }
-  }
-
   // MARK: - 分季订阅（使用预加载的 SubscribeSeasonViewModel）
 
   @ViewBuilder
@@ -2204,6 +2222,7 @@ struct MediaDetailView: View {
         }
       }
       .id("seasonSubscriptionSection")
+      .rowInsertion()
     }
   }
 
@@ -2299,29 +2318,10 @@ struct MediaDetailView: View {
         // 否则实心胶囊会在滑动途中挡住头像；纯文字标题本来就画在卡片下面，效果与之一致。
         .zIndex(2)
       }
-      .transition(.opacity)
       .focusLiftRow(cardImageSize: PersonCard.imageSize)
-      // 行第一次真正出现在第二页时淡入；之后切换演员/职员、分页补位都不再重播。
-      // Reduce Motion 下直接显示，不做透明度动画。还没显示时同时退出焦点和无障碍，
-      // 不让遥控器或 VoiceOver 落到看不见的人物卡上；这时它也不是第二页的首个落点。
-      .opacity(isCreditsRowRevealed ? 1 : 0)
-      .disabled(!isCreditsRowRevealed)
-      .accessibilityHidden(!isCreditsRowRevealed)
-      .onAppear {
-        if creditsRowIsFirstVisibleRow {
-          revealCreditsRowIfNeeded(animated: false)
-        } else if showContentPage {
-          revealCreditsRowIfNeeded()
-        }
-      }
-      .onChange(of: creditsRowIsFirstVisibleRow) { _, isFirst in
-        guard isFirst else { return }
-        revealCreditsRowIfNeeded(animated: false)
-      }
-      .onChange(of: showContentPage) { _, shown in
-        guard shown else { return }
-        revealCreditsRowIfNeeded()
-      }
+      // 出现/移除走统一的行过渡（插入延迟淡入、移除快速淡出并立即退出焦点）；
+      // 切换演员/职员或分页补位不改变 `contentRowKey`，不会重播动画。
+      .rowInsertion()
     }
   }
 
@@ -2501,6 +2501,7 @@ struct MediaDetailView: View {
           focusedDiscussionId = firstId
         }
       }
+      .rowInsertion()
     }
   }
 

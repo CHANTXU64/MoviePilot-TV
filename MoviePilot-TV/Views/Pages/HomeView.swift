@@ -24,66 +24,77 @@ struct HomeView: View {
           if viewModel.showsLoadingPlaceholder {
             // 整页加载的转圈由 ScrollView 外层的 pageLoadingOverlay 居中显示。
             EmptyView()
-          } else {
-            // 部分数据失败：保留旧快照并提示（成功空不算失败）
+          } else if !showsContinueWatchingRow && !showsLatestMediaRow {
+            // 全页失败或空态不放进行容器：重试成功或轮询拿到第一行时直接挂载行容器，
+            // 不走延迟淡入（避免整屏先闪空、焦点落到透明行），也不让「暂无内容」下移淡出。
             if viewModel.latestLoadFailed || viewModel.continueWatchingLoadFailed {
-              HStack {
-                Text("部分数据加载失败，当前显示的是旧数据")
-                  .font(.body)
+              VStack(spacing: 12) {
+                Text("加载失败，请重试")
+                  .font(.headline)
                   .foregroundColor(.secondary)
                 Button("重试") {
                   Task { await viewModel.refreshData() }
                 }
               }
-              .padding(.horizontal)
+              .frame(maxWidth: .infinity, minHeight: 200)
+            } else {
+              Text("暂无内容")
+                .font(.headline)
+                .foregroundColor(.secondary)
+                .frame(maxWidth: .infinity, minHeight: 200)
             }
-
-            // 第1节：继续观看。这一行没有条目时不接标签栏下来的焦点，交给下面的行（条件见各行的 isFirstRow）。
-            if !viewModel.continueWatchingServers.isEmpty {
-              MediaSectionView(
-                content: .continueWatching,
-                title: "继续观看",
-                items: viewModel.continueWatching,
-                servers: viewModel.continueWatchingServers,
-                selectedServer: $viewModel.selectedContinueWatchingServer,
-                isFirstRow: !viewModel.continueWatching.isEmpty,
-                loadsPageImages: true,
-                viewModel: viewModel
-              )
-            }
-
-            // 第2节：最近添加
-            if !viewModel.latestMediaServers.isEmpty {
-              MediaSectionView(
-                content: .latest,
-                title: "最近添加",
-                items: viewModel.latestMedia,
-                servers: viewModel.latestMediaServers,
-                selectedServer: $viewModel.selectedLatestMediaServer,
-                isFirstRow: viewModel.continueWatching.isEmpty,
-                loadsPageImages: true,
-                viewModel: viewModel
-              )
-            }
-
-            if viewModel.continueWatchingServers.isEmpty && viewModel.latestMediaServers.isEmpty {
+          } else {
+            // 行容器：至少已有一行时才挂载；两行在同一个子树里，后到的行插入和下方让位才会同时走动画。
+            // 加载中、全页失败和空态时不挂载这里，首次出内容和重试成功都不会空等延迟淡入。
+            VStack(alignment: .leading, spacing: 30) {
+              // 部分数据失败：保留旧快照并提示（成功空不算失败）
               if viewModel.latestLoadFailed || viewModel.continueWatchingLoadFailed {
-                VStack(spacing: 12) {
-                  Text("加载失败，请重试")
-                    .font(.headline)
+                HStack {
+                  Text("部分数据加载失败，当前显示的是旧数据")
+                    .font(.body)
                     .foregroundColor(.secondary)
                   Button("重试") {
                     Task { await viewModel.refreshData() }
                   }
                 }
-                .frame(maxWidth: .infinity, minHeight: 200)
-              } else {
-                Text("暂无内容")
-                  .font(.headline)
-                  .foregroundColor(.secondary)
-                  .frame(maxWidth: .infinity, minHeight: 200)
+                .padding(.horizontal)
+                // 失败提示的退场必须瞬时：重试成功时焦点还停在「重试」上，
+                // 让它跟着行动画淡出会把焦点按在正在消失的视图里，新行要等动画结束才拿得到焦点。
+                .transition(.identity)
+              }
+
+              // 第1节：继续观看。这一行没有条目时不接标签栏下来的焦点，交给下面的行（条件见各行的 isFirstRow）。
+              if showsContinueWatchingRow {
+                MediaSectionView(
+                  content: .continueWatching,
+                  title: "继续观看",
+                  items: viewModel.continueWatching,
+                  servers: viewModel.continueWatchingServers,
+                  selectedServer: $viewModel.selectedContinueWatchingServer,
+                  isFirstRow: !viewModel.continueWatching.isEmpty,
+                  loadsPageImages: true,
+                  viewModel: viewModel
+                )
+                .rowInsertion()
+              }
+
+              // 第2节：最近添加
+              if showsLatestMediaRow {
+                MediaSectionView(
+                  content: .latest,
+                  title: "最近添加",
+                  items: viewModel.latestMedia,
+                  servers: viewModel.latestMediaServers,
+                  selectedServer: $viewModel.selectedLatestMediaServer,
+                  isFirstRow: viewModel.continueWatching.isEmpty,
+                  loadsPageImages: true,
+                  viewModel: viewModel
+                )
+                .rowInsertion()
               }
             }
+            // 「继续观看」晚到时会插到「最近添加」上面：只按「哪几行在」带动画。
+            .rowInsertionAnimation(rowInsertionKey)
           }
         }
       }
@@ -125,6 +136,20 @@ struct HomeView: View {
     .onChange(of: scenePhase) { _, _ in
       updateStackForeground()
     }
+  }
+
+  // MARK: - 行的存在性
+
+  /// 两行是否存在。行自己的 `if` 和插入动画的键共用这一份判断。
+  private var showsContinueWatchingRow: Bool { !viewModel.continueWatchingServers.isEmpty }
+  private var showsLatestMediaRow: Bool { !viewModel.latestMediaServers.isEmpty }
+
+  /// 插入动画的键：只收「哪几行在」，行内条目变化、10 秒轮询刷新都不改变它。
+  private var rowInsertionKey: RowInsertionKey {
+    var key = RowInsertionKey()
+    key.insert("continueWatching", if: showsContinueWatchingRow)
+    key.insert("latest", if: showsLatestMediaRow)
+    return key
   }
 
   // MARK: - 动作

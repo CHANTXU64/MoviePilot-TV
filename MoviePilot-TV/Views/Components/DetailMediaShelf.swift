@@ -30,8 +30,14 @@ struct DetailMediaShelf: View {
     showContentPage || firstVisibleRow != rowID
   }
 
+  /// 这一行是否已经有内容、应该渲染。行内部的 `if` 和详情页的插入动画键共用这一份判断，
+  /// 避免以后货架加了「有错误也显示重试卡」之类的分支后，键和实际插入漂移。
+  static func shows(_ paginator: Paginator<MediaInfo>) -> Bool {
+    !paginator.items.isEmpty
+  }
+
   var body: some View {
-    if !paginator.items.isEmpty {
+    if Self.shows(paginator) {
       VStack(alignment: .leading, spacing: 0) {
         if showsHeader {
           Text(title)
@@ -99,6 +105,8 @@ struct DetailMediaShelf: View {
       .onDisappear {
         preloadDebounce?.cancel()
       }
+      // 条目晚到时这一整行才出现：淡入并让下面的行让位。
+      .rowInsertion()
     }
   }
 
