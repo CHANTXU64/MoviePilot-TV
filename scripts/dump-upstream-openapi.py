@@ -381,16 +381,42 @@ def diff_snapshots(left, right, name_filter=None):
         return name_filter is None or name_filter.lower() in name.lower()
 
     left_paths, right_paths = left.get("paths") or {}, right.get("paths") or {}
-    left_schemas = (left.get("components") or {}).get("schemas") or {}
-    right_schemas = (right.get("components") or {}).get("schemas") or {}
+    left_components = left.get("components") or {}
+    right_components = right.get("components") or {}
+    left_schemas = left_components.get("schemas") or {}
+    right_schemas = right_components.get("schemas") or {}
     report = {
         "pathsAdded": sorted(p for p in set(right_paths) - set(left_paths) if keep(p)),
         "pathsRemoved": sorted(p for p in set(left_paths) - set(right_paths) if keep(p)),
         "schemasAdded": sorted(s for s in set(right_schemas) - set(left_schemas) if keep(s)),
         "schemasRemoved": sorted(s for s in set(left_schemas) - set(right_schemas) if keep(s)),
         "schemasChanged": [],
+        "componentsChanged": [],
+        "securityChanged": [],
         "operationsChanged": [],
     }
+    # schemas 之外的所有组件（安全方案、公共参数、请求体、响应等）同样参与比较：
+    # 认证方案改一个 header 名就能影响所有请求，漏掉它等于假通过。
+    for section in sorted(set(left_components) | set(right_components)):
+        if section == "schemas":
+            continue
+        left_section = left_components.get(section) or {}
+        right_section = right_components.get(section) or {}
+        if not isinstance(left_section, dict) or not isinstance(right_section, dict):
+            if signature(left_section) != signature(right_section):
+                report["componentsChanged"].append(f"{section} 变化")
+            continue
+        for name in sorted(set(left_section) | set(right_section)):
+            if not keep(name):
+                continue
+            if name not in left_section:
+                report["componentsChanged"].append(f"{section}/{name} 新增")
+            elif name not in right_section:
+                report["componentsChanged"].append(f"{section}/{name} 移除")
+            elif signature(left_section[name]) != signature(right_section[name]):
+                report["componentsChanged"].append(f"{section}/{name} 变化")
+    if signature(left.get("security")) != signature(right.get("security")):
+        report["securityChanged"].append("顶层 security 变化")
     for name in sorted(set(left_schemas) & set(right_schemas)):
         if not keep(name):
             continue
@@ -423,6 +449,8 @@ def print_report(report):
         "schemasAdded": "新增 schema",
         "schemasRemoved": "移除 schema",
         "schemasChanged": "结构变化的 schema",
+        "componentsChanged": "其它组件变化（安全方案等）",
+        "securityChanged": "全局认证要求变化",
         "operationsChanged": "变化的操作",
     }
     empty = True
@@ -439,10 +467,30 @@ def print_report(report):
 
 
 def load_snapshot(tag):
+    """读取快照并校验来源；宁可报错也不把无效快照当成"没有差异"。"""
     path = snapshot_path(tag)
     if not path.is_file():
         raise DumpError(f"缺少快照 {path}；先运行 --tag {tag}")
-    return json.loads(path.read_text(encoding="utf-8"))
+    provenance_path = OUTPUT_DIR / f"provenance-{tag}.json"
+    if not provenance_path.is_file():
+        raise DumpError(f"缺少 {provenance_path.name}，无法确认快照来源；拒绝比较未校验的快照")
+    try:
+        provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise DumpError(f"{provenance_path.name} 不是合法 JSON：{error}") from error
+    data = path.read_bytes()
+    actual = hashlib.sha256(data).hexdigest()
+    recorded = provenance.get("sha256")
+    if recorded != actual:
+        raise DumpError(
+            f"{tag} 快照与 provenance 记录的 sha256 不一致：记录 {recorded}，实际 {actual}；"
+            "快照可能被修改过，重新用 --tag 生成"
+        )
+    if provenance.get("tag") != tag:
+        raise DumpError(f"{provenance_path.name} 记录的 tag 是 {provenance.get('tag')!r}，与 {tag!r} 不符")
+    spec = json.loads(data)
+    validate_spec(spec, provenance.get("appVersion") or tag)
+    return spec
 
 
 def main(argv=None):

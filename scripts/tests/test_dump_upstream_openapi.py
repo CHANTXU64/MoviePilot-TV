@@ -1,6 +1,7 @@
 """Exercise the upstream OpenAPI dumper offline; no network and no upstream checkout needed."""
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -153,6 +154,29 @@ class DiffTests(unittest.TestCase):
         }}}
         self.assertEqual(self.module.diff_snapshots(left, right)["schemasChanged"], ["A"])
 
+    def test_security_scheme_change_is_reported(self):
+        left = {
+            "paths": {"/a": {"get": {}}},
+            "components": {"schemas": {}, "securitySchemes": {
+                "HTTPBearer": {"type": "http", "scheme": "bearer"},
+            }},
+        }
+        right = {
+            "paths": {"/a": {"get": {}}},
+            "components": {"schemas": {}, "securitySchemes": {
+                "HTTPBearer": {"type": "apiKey", "in": "header", "name": "Authorization"},
+            }},
+        }
+        report = self.module.diff_snapshots(left, right)
+        self.assertEqual(report["componentsChanged"], ["securitySchemes/HTTPBearer 变化"])
+        self.assertTrue(self.module.has_differences(report))
+
+    def test_top_level_security_change_is_reported(self):
+        left = {"paths": {"/a": {"get": {}}}, "security": [{"HTTPBearer": []}], "components": {"schemas": {}}}
+        right = {"paths": {"/a": {"get": {}}}, "security": [], "components": {"schemas": {}}}
+        report = self.module.diff_snapshots(left, right)
+        self.assertEqual(report["securityChanged"], ["顶层 security 变化"])
+
     def test_boolean_default_changing_to_number_is_reported(self):
         def document(value):
             return {
@@ -235,14 +259,23 @@ class CliTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.module.OUTPUT_DIR = Path(self.directory.name)
 
-    def write_snapshot(self, tag, paths, schemas):
+    def write_snapshot(self, tag, paths, schemas, components=None):
         document = {
             "info": {"version": tag},
             "paths": paths,
-            "components": {"schemas": schemas},
+            "components": {"schemas": schemas, **(components or {})},
         }
+        payload = json.dumps(document, ensure_ascii=False).encode("utf-8")
         target = Path(self.directory.name) / f"openapi-{tag}.json"
-        target.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+        target.write_bytes(payload)
+        provenance = {
+            "tag": tag,
+            "appVersion": tag,
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }
+        (Path(self.directory.name) / f"provenance-{tag}.json").write_text(
+            json.dumps(provenance), encoding="utf-8"
+        )
 
     def run_cli(self, argv):
         stdout = io.StringIO()
@@ -257,8 +290,8 @@ class CliTests(unittest.TestCase):
         self.assertIn("缺少快照", stderr)
 
     def test_diff_does_not_require_upstream_checkout(self):
-        self.write_snapshot("v1", {"/a": {}}, {})
-        self.write_snapshot("v2", {"/a": {}}, {})
+        self.write_snapshot("v1", {"/a": {}}, {"A": {"properties": {}}})
+        self.write_snapshot("v2", {"/a": {}}, {"A": {"properties": {}}})
         code, stdout, stderr = self.run_cli(
             ["--diff", "v1", "v2", "--source", "/nonexistent/upstream"]
         )
@@ -286,6 +319,38 @@ class CliTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as context:
                 self.module.main(["--list-tags", "--tag", "v3.3.0"])
         self.assertEqual(context.exception.code, 2)
+
+    def test_snapshot_without_provenance_is_rejected(self):
+        document = {"info": {"version": "v1"}, "paths": {"/a": {}}, "components": {"schemas": {}}}
+        (Path(self.directory.name) / "openapi-v1.json").write_text(
+            json.dumps(document), encoding="utf-8"
+        )
+        code, _, stderr = self.run_cli(["--diff", "v1", "v1", "--source", "/nonexistent"])
+        self.assertEqual(code, 2)
+        self.assertIn("provenance", stderr)
+
+    def test_tampered_snapshot_is_rejected(self):
+        self.write_snapshot("v1", {"/a": {}}, {"A": {}})
+        target = Path(self.directory.name) / "openapi-v1.json"
+        target.write_text(
+            json.dumps({"info": {"version": "v1"}, "paths": {"/b": {}}, "components": {"schemas": {}}}),
+            encoding="utf-8",
+        )
+        code, _, stderr = self.run_cli(["--diff", "v1", "v1", "--source", "/nonexistent"])
+        self.assertEqual(code, 2)
+        self.assertIn("sha256", stderr)
+
+    def test_empty_snapshot_is_rejected(self):
+        payload = b"{}"
+        target = Path(self.directory.name) / "openapi-v1.json"
+        target.write_bytes(payload)
+        (Path(self.directory.name) / "provenance-v1.json").write_text(
+            json.dumps({"tag": "v1", "appVersion": "v1", "sha256": hashlib.sha256(payload).hexdigest()}),
+            encoding="utf-8",
+        )
+        code, _, stderr = self.run_cli(["--diff", "v1", "v1", "--source", "/nonexistent"])
+        self.assertEqual(code, 2)
+        self.assertIn("paths", stderr)
 
     def test_diff_and_tag_together_is_usage_error(self):
         stderr = io.StringIO()
