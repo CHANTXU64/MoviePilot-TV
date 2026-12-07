@@ -148,12 +148,77 @@ final class InAppPlaybackModelTests: XCTestCase {
       XCTAssertEqual(presentation.snapshot?.texts.map(\.id), [2], "结束时间不含在内")
 
       presentation.delay = 2
-      XCTAssertEqual(presentation.snapshot?.texts.map(\.id), [1], "字幕偏移 +2 秒：12 秒时显示 10 秒那句")
+      XCTAssertEqual(presentation.snapshot?.texts.map(\.id), [1], "字幕延迟 +2 秒：12 秒时显示 10 秒那句")
+      presentation.update(time: 9)
+      presentation.delay = -1
+      XCTAssertEqual(presentation.snapshot?.texts.map(\.id), [1], "字幕延迟 -1 秒：9 秒时提前显示 10 秒那句")
       presentation.reset()
       XCTAssertNil(presentation.snapshot, "换条目时清空")
       presentation.update(time: 11)
       XCTAssertNil(presentation.snapshot, "清空后没有字幕可显示")
     }
+  }
+
+  @MainActor
+  func testSubtitleAdvancePrefetchOnlyRunsForNegativeDelayAndResetsOnStopAndLoad() throws {
+    let player = AetherPlayer()
+    defer { player.stop() }
+    let item = MediaPlayerItem(
+      baseItem: BaseItemDto(id: "m1"),
+      source: ServerMediaSource(id: "src1", container: "mkv"),
+      player: player,
+      startSeconds: 0)
+
+    XCTAssertEqual(try XCTUnwrap(player.subtitleAdvanceSecondsForTesting), 0, "起播前不开启前向预读")
+
+    item.subtitleOffset = .milliseconds(1500)
+    XCTAssertEqual(player.subtitles.delay, 1.5, accuracy: 0.0001)
+    XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, 0, "正延迟只需要身后已解码的字幕，不开启前向预读")
+
+    item.subtitleOffset = .milliseconds(-500)
+    XCTAssertEqual(player.subtitles.delay, -0.5, accuracy: 0.0001)
+    XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, AetherPlayer.subtitleOffsetLimit, "负延迟开启前向预读")
+
+    item.subtitleOffset = .milliseconds(-8000)
+    XCTAssertEqual(player.subtitles.delay, -AetherPlayer.subtitleOffsetLimit, accuracy: 0.0001)
+    XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, AetherPlayer.subtitleOffsetLimit)
+
+    item.subtitleOffset = .zero
+    XCTAssertEqual(player.subtitles.delay, 0, accuracy: 0.0001)
+    XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, 0, "调回 0 立刻关闭前向预读")
+
+    item.subtitleOffset = .milliseconds(-1000)
+    XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, AetherPlayer.subtitleOffsetLimit)
+    player.stop()
+    XCTAssertEqual(player.subtitles.delay, 0, accuracy: 0.0001)
+    XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, 0, "停止播放时关闭前向预读")
+
+    item.subtitleOffset = .milliseconds(-1000)
+    XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, AetherPlayer.subtitleOffsetLimit)
+    let nextURL = try XCTUnwrap(URL(string: "http://127.0.0.1:1/next.mkv"))
+    player.load(nextURL, startTime: nil)
+    XCTAssertEqual(player.subtitles.delay, 0, accuracy: 0.0001)
+    XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, 0, "载入新条目时关闭前向预读")
+  }
+
+  @MainActor
+  func testSubtitleDelaySupplementAddsExtraContainerHeightWhileOtherAdjustmentsDoNot() {
+    let subtitle = PlaybackAdjustmentSupplement.subtitleOffset
+    let secondarySubtitle = PlaybackAdjustmentSupplement.secondarySubtitleOffset
+    let audio = PlaybackAdjustmentSupplement.audioOffset
+    let speed = PlaybackAdjustmentSupplement.playbackSpeed(range: 0.5 ... 2)
+
+    XCTAssertGreaterThan(PlayerPanelLayout.subtitleOffsetExtraHeight, 0)
+    XCTAssertEqual(subtitle.extraContainerHeight, PlayerPanelLayout.subtitleOffsetExtraHeight)
+    XCTAssertEqual(secondarySubtitle.extraContainerHeight, PlayerPanelLayout.subtitleOffsetExtraHeight)
+    XCTAssertEqual(audio.extraContainerHeight, 0)
+    XCTAssertEqual(speed.extraContainerHeight, 0)
+
+    XCTAssertEqual(subtitle.displayTitle, L10n.subtitleDelay)
+    XCTAssertEqual(secondarySubtitle.displayTitle, L10n.secondarySubtitleDelay)
+    XCTAssertEqual(audio.displayTitle, L10n.audioDelay)
+    XCTAssertEqual(VideoPlayerActionButton.subtitleOffset.displayTitle, L10n.subtitleDelay)
+    XCTAssertEqual(VideoPlayerActionButton.audioOffset.displayTitle, L10n.audioDelay)
   }
 
   func testBitmapSubtitleCanvasIsMappedOntoThePicture() {

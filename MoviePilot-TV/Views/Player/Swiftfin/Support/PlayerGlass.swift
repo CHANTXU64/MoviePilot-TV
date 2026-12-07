@@ -92,6 +92,14 @@ enum PlayerPanelLayout {
     static let tabTopInset: CGFloat = 20
     /// 标签一行的高度（玻璃胶囊按钮：body 字一行，上下各留 12）。
     static let tabHeight: CGFloat = 60
+    /// 字幕延迟面板额外撑高的量，让面板内容整块抬到画面字幕上方。
+    ///
+    /// 内容贴标签行下面排（`scrollIfLargerThanContainer(alignment: .top)`），所以撑高多少就上移多少：
+    /// 容器高 446 + 114.5 = 560.5（顶边 519.5），内容落在 623.5–886；两行字幕顶约 928，中间留 42 点。
+    /// 这个值按 1080 屏、全画幅 16:9、系统字幕默认字号、两行字幕算出来的。
+    /// **已知边界**：宽银幕片源（2.39:1 等）画面更矮、字幕顶要高出 120 多点，这个固定值不够，字幕仍会被压；
+    /// 需要按画面比例动态计算才能覆盖，属于未做的工作。
+    static let subtitleOffsetExtraHeight: CGFloat = 114.5
     /// 简介面板里海报的高度：标题两行、简介三行加信息行正好放得下，面板高度不随文字变。
     static let infoPosterHeight: CGFloat = 226
     static let infoPanelHeight: CGFloat = infoPosterHeight + padding * 2

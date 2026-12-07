@@ -27,12 +27,18 @@ protocol VideoPlayerSupplement: Displayable, Identifiable, View {
 
     var presentationStyle: VideoPlayerSupplementPresentationStyle { get }
     var preferredFocusID: String { get }
+    /// 打开这个面板时额外让出的高度（点）：面板整体上移这么多，底部空出来留给画面上的字幕。
+    var extraContainerHeight: CGFloat { get }
 }
 
 extension VideoPlayerSupplement {
 
     var presentationStyle: VideoPlayerSupplementPresentationStyle {
         .regular
+    }
+
+    var extraContainerHeight: CGFloat {
+        0
     }
 
     var preferredFocusID: String {

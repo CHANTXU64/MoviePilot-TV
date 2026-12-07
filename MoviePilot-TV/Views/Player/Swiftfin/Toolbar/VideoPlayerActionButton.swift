@@ -33,7 +33,7 @@ enum VideoPlayerActionButton: String, CaseIterable, Displayable, Equatable, Iden
         case .audio:
             L10n.audio
         case .audioOffset:
-            L10n.audioOffset
+            L10n.audioDelay
         case .pictureInPicture:
             L10n.pictureInPicture
         case .playbackSpeed:
@@ -51,7 +51,7 @@ enum VideoPlayerActionButton: String, CaseIterable, Displayable, Equatable, Iden
         case .subtitles:
             L10n.subtitles
         case .subtitleOffset:
-            L10n.subtitleOffset
+            L10n.subtitleDelay
         }
     }
 

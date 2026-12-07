@@ -283,8 +283,10 @@ extension VideoPlayer {
 
             if !isCompact {
                 // 大屏按标签和面板的实际尺寸定高（见 `PlayerPanelLayout`）。
+                // 字幕偏移面板要额外撑高，把底部让出来给画面上的字幕（见 `extraContainerHeight`）。
+                let extra = viewState.selectedSupplement?.extraContainerHeight ?? 0
                 let height = viewLayout.isLarge
-                    ? PlayerPanelLayout.expandedHeight(bottomInset: viewLayout.edgePadding)
+                    ? PlayerPanelLayout.expandedHeight(bottomInset: viewLayout.edgePadding) + extra
                     : 200 + viewLayout.edgePadding * 2
                 return min(availableHeight, height)
             }
