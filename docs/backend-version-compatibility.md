@@ -418,3 +418,5 @@ MoviePilot v3.0.0 把媒体身份从单值键 `source:id`（`/media/tmdb:123` �
 1. 取目标后端标签和它 `version.py` 里的配套 Web 版本，与上一个登记版本对比差异。
 2. 判断差异是否影响 TV 实际用到的接口、字段和写回。没有影响，就在登记表里加上这个精确版本，并在上表补一行；有影响，先适配再登记。
 3. 同步 README 的版本说明和 `SystemVersionInfoTests` 中的登记表断言，运行仓库的模拟器构建和测试。
+
+定时任务自动检测新版本并提登记 PR 的流程见 `.agents/prompts/auto-compat-pr.md`。
