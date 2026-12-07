@@ -72,11 +72,12 @@ struct PlaybackAdjustmentSlider: View {
             Text(formatValue(value))
                 .font(viewLayout.isLarge ? .title3.weight(.semibold) : .subheadline.weight(.semibold))
                 .monospacedDigit()
+                .foregroundStyle(.primary)
                 .contentTransition(.numericText(value: value))
                 .animation(.easeInOut(duration: 0.15), value: value)
                 .padding(.horizontal, viewLayout.isLarge ? 24 : 16)
                 .padding(.vertical, viewLayout.isLarge ? 12 : 8)
-                .background { PlayerGlassBackground(shape: Capsule()) }
+                .playerGlass(in: Capsule())
 
             HStack(spacing: viewLayout.isLarge ? 32 : 12) {
                 Button { sliderValue.wrappedValue = value - step } label: {

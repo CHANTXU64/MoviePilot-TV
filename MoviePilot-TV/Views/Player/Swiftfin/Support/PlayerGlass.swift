@@ -11,8 +11,9 @@
 //
 // Liquid Glass 从 tvOS 26 起才有，Apple TV HD 和第一代 Apple TV 4K 升到 tvOS 26 也没有；这些情况退回浅色半透明的模糊底，
 // 形状、尺寸和各状态都一样，只是材质不同。
-// 状态按 HIG 的 tvOS 聚焦规范：未聚焦是玻璃、白字；聚焦时放大，换成不透明白底黑字并加投影；
-// 按下时回到原大小；选中但没聚焦（当前面板的标签）叠一层淡白；不可用时变淡。
+// 状态按 HIG 的 tvOS 聚焦规范：未聚焦是玻璃，前景用 `.primary` 并把 `.glassEffect` 直接套在内容上
+// （亮画面下系统自动把玻璃切浅、文字与图标翻深，暗画面下保持白字，不再和白画面撞色）；
+// 聚焦时放大，盖一层不透明白底并改黑字、加投影；按下时回到原大小；选中但没聚焦（当前面板的标签）叠一层淡白；不可用时变淡。
 //
 
 import Foundation
@@ -60,7 +61,46 @@ enum PlayerGlass {
     }()
 }
 
-/// 玻璃底。
+/// 玻璃修饰器：在支持 Liquid Glass 的设备上直接把 `.glassEffect` 套在内容视图上，
+/// 让系统按背后画面明暗自动切换内容里的语义前景色（`.primary` / `.secondary`）；旧系统回退为深色半透明模糊底。
+private struct PlayerGlassModifier<S: InsettableShape>: ViewModifier {
+
+    let shape: S
+
+    func body(content: Content) -> some View {
+        if #available(tvOS 26.0, *), PlayerGlass.isLiquidGlassAvailable {
+            content
+                .glassEffect(PlayerGlass.glass, in: shape)
+        } else {
+            content
+                .background {
+                    PlayerGlassFallbackBackground(shape: shape)
+                }
+        }
+    }
+}
+
+private struct PlayerGlassFallbackBackground<S: InsettableShape>: View {
+
+    let shape: S
+
+    var body: some View {
+        shape
+            .fill(Color.white.opacity(0.14))
+            .background { shape.fill(.ultraThinMaterial) }
+            .overlay { shape.strokeBorder(Color.white.opacity(0.22), lineWidth: 1) }
+    }
+}
+
+extension View {
+
+    /// 给内容套上播放界面统一的玻璃外观，让系统按背后明暗自适应前景文字与图标对比度。
+    func playerGlass<S: InsettableShape>(in shape: S) -> some View {
+        modifier(PlayerGlassModifier(shape: shape))
+    }
+}
+
+/// 纯占位用的玻璃底（无前景语义内容，如海报缺图占位）。有文字或图标时改用 `.playerGlass(in:)`。
 struct PlayerGlassBackground<S: InsettableShape>: View {
 
     let shape: S
@@ -70,10 +110,7 @@ struct PlayerGlassBackground<S: InsettableShape>: View {
             Color.clear
                 .glassEffect(PlayerGlass.glass, in: shape)
         } else {
-            shape
-                .fill(Color.white.opacity(0.14))
-                .background { shape.fill(.ultraThinMaterial) }
-                .overlay { shape.strokeBorder(Color.white.opacity(0.22), lineWidth: 1) }
+            PlayerGlassFallbackBackground(shape: shape)
         }
     }
 }
@@ -92,14 +129,41 @@ enum PlayerPanelLayout {
     static let tabTopInset: CGFloat = 20
     /// 标签一行的高度（玻璃胶囊按钮：body 字一行，上下各留 12）。
     static let tabHeight: CGFloat = 60
-    /// 字幕延迟面板额外撑高的量，让面板内容整块抬到画面字幕上方。
+    /// 16:9 全幅、默认字号下字幕延迟面板额外撑高的基准量，让面板内容整块抬到画面字幕上方。
     ///
     /// 内容贴标签行下面排（`scrollIfLargerThanContainer(alignment: .top)`），所以撑高多少就上移多少：
     /// 容器高 446 + 114.5 = 560.5（顶边 519.5），内容落在 623.5–886；两行字幕顶约 928，中间留 42 点。
-    /// 这个值按 1080 屏、全画幅 16:9、系统字幕默认字号、两行字幕算出来的。
-    /// **已知边界**：宽银幕片源（2.39:1 等）画面更矮、字幕顶要高出 120 多点，这个固定值不够，字幕仍会被压；
-    /// 需要按画面比例动态计算才能覆盖，属于未做的工作。
+    /// 宽银幕片源（2.39:1 等）在此基础上再叠加字幕底边相对全屏基准的上移量，见 `subtitleAvoidanceExtraHeight`。
     static let subtitleOffsetExtraHeight: CGFloat = 114.5
+
+    /// 字幕延迟面板按实际视频画面额外撑高的量（点），让面板内容整块抬到有效画面底部的字幕上方。
+    ///
+    /// - 全幅 16:9、4:3、填充模式（`.fill`）以及还没读到画面尺寸（`.zero`）时，返回基准量 `subtitleOffsetExtraHeight`。
+    /// - 宽银幕片源（如 2.39:1）在适应画面（`.fit`）下有效画面更矮，字幕按 Apple TV 行为留在有效画面底边内侧
+    ///   （`TextSubtitleLayer` 距有效画面底边 `SubtitleAnchor.verticalPaddingFraction`），这里把字幕底边相对
+    ///   全屏基准多抬出的距离一并加上，使面板底边与两行字幕保持同样的留白；最终容器高度由调用方钳位在可用高度内。
+    static func subtitleAvoidanceExtraHeight(
+        in viewportSize: CGSize,
+        videoSize: CGSize,
+        aspectFillBehavior: VideoPlayer.ViewState.AspectFillBehavior = .fit
+    ) -> CGFloat {
+        guard viewportSize.width > 0, viewportSize.height > 0 else {
+            return subtitleOffsetExtraHeight
+        }
+
+        let bounds = CGRect(origin: .zero, size: viewportSize)
+        let videoFrame = VideoPlayer.VideoLayout(
+            videoSize: videoSize,
+            viewportSize: viewportSize,
+            behavior: aspectFillBehavior
+        ).videoFrame(in: bounds)
+
+        let baselineSubtitleBottom = viewportSize.height * (1 - SubtitleAnchor.verticalPaddingFraction)
+        let actualSubtitleBottom = videoFrame.maxY - videoFrame.height * SubtitleAnchor.verticalPaddingFraction
+        let letterboxShift = max(0, baselineSubtitleBottom - actualSubtitleBottom)
+
+        return subtitleOffsetExtraHeight + letterboxShift
+    }
     /// 简介面板里海报的高度：标题两行、简介三行加信息行正好放得下，面板高度不随文字变。
     static let infoPosterHeight: CGFloat = 226
     static let infoPanelHeight: CGFloat = infoPosterHeight + padding * 2
@@ -125,11 +189,7 @@ struct PlayerGlassPanel<Content: View>: View {
     var body: some View {
         content
             .padding(PlayerPanelLayout.padding)
-            .background {
-                PlayerGlassBackground(
-                    shape: RoundedRectangle(cornerRadius: PlayerPanelLayout.cornerRadius, style: .continuous)
-                )
-            }
+            .playerGlass(in: RoundedRectangle(cornerRadius: PlayerPanelLayout.cornerRadius, style: .continuous))
     }
 }
 
@@ -166,16 +226,14 @@ struct PlayerGlassControl<S: InsettableShape, Label: View>: View {
 
     var body: some View {
         label
-            .foregroundStyle(isHighlighted ? Color.black : Color.white)
+            .foregroundStyle(isHighlighted ? AnyShapeStyle(Color.black) : AnyShapeStyle(.primary))
             .background {
-                // 玻璃一直挂着，聚焦时在上面盖不透明白底；只改透明度，焦点移动时不重建玻璃。
-                PlayerGlassBackground(shape: shape)
-                    .overlay {
-                        shape
-                            .fill(Color.white)
-                            .opacity(whiteFillOpacity)
-                    }
+                // 玻璃一直挂在最外层，聚焦时在内容下盖不透明白底；只改透明度，焦点移动时不重建玻璃。
+                shape
+                    .fill(Color.white)
+                    .opacity(whiteFillOpacity)
             }
+            .playerGlass(in: shape)
             .contentShape(shape)
             .scaleEffect(scale)
             .shadow(color: .black.opacity(isHighlighted ? PlayerGlass.focusedShadowOpacity : 0), radius: 14, y: 8)

@@ -27,8 +27,8 @@ protocol VideoPlayerSupplement: Displayable, Identifiable, View {
 
     var presentationStyle: VideoPlayerSupplementPresentationStyle { get }
     var preferredFocusID: String { get }
-    /// 打开这个面板时额外让出的高度（点）：面板整体上移这么多，底部空出来留给画面上的字幕。
-    var extraContainerHeight: CGFloat { get }
+    /// 打开这个面板时是否要整体抬高，把有效画面底部的字幕区域让出来（见 `PlayerPanelLayout.subtitleAvoidanceExtraHeight`）。
+    var avoidsBottomSubtitles: Bool { get }
 }
 
 extension VideoPlayerSupplement {
@@ -37,8 +37,8 @@ extension VideoPlayerSupplement {
         .regular
     }
 
-    var extraContainerHeight: CGFloat {
-        0
+    var avoidsBottomSubtitles: Bool {
+        false
     }
 
     var preferredFocusID: String {

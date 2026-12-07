@@ -26,8 +26,8 @@ struct PlaybackAdjustmentSupplement {
     let presets: [Double]
     let resetValue: Double
     let formatValue: (Double) -> String
-    /// 这个面板要把容器额外撑高多少（点），见 `VideoPlayerSupplement.extraContainerHeight`。
-    var extraContainerHeight: CGFloat = 0
+    /// 打开这个面板时是否抬高容器避让有效画面底部的字幕，见 `VideoPlayerSupplement.avoidsBottomSubtitles`。
+    var avoidsBottomSubtitles: Bool = false
 
     var preferredFocusID: String {
         "\(VideoPlayer.ViewState.Focus.supplementContent(id)).slider"
@@ -71,8 +71,8 @@ extension PlaybackAdjustmentSupplement: @MainActor VideoPlayerSupplement {
             .padding(.vertical, viewLayout.isLarge ? 24 : 12)
             .padding(.leading, viewState.supplementInsets.leading)
             .padding(.trailing, viewState.supplementInsets.trailing)
-            // 撑高的面板（字幕延迟）要贴着标签行下面排，才能整块上移；其余面板保持原来的居中。
-            .scrollIfLargerThanContainer(alignment: supplement.extraContainerHeight > 0 ? .top : .center)
+            // 避让字幕的面板（字幕延迟）要贴着标签行下面排，才能整块上移；其余面板保持原来的居中。
+            .scrollIfLargerThanContainer(alignment: supplement.avoidsBottomSubtitles ? .top : .center)
             .padding(.bottom, viewState.supplementInsets.bottom)
         }
 
@@ -104,8 +104,8 @@ extension PlaybackAdjustmentSupplement {
             title: L10n.subtitleDelay,
             keyPath: \.subtitleOffset,
             limit: AetherPlayer.subtitleOffsetLimit,
-            // 调字幕延迟要盯着画面上的字幕看，面板整体抬高，把底部让给字幕（算式见 `subtitleOffsetExtraHeight`）。
-            extraContainerHeight: PlayerPanelLayout.subtitleOffsetExtraHeight
+            // 调字幕延迟要盯着画面上的字幕看，按实际画面比例整体抬高（见 `PlayerPanelLayout.subtitleAvoidanceExtraHeight`）。
+            avoidsBottomSubtitles: true
         )
     }
 
@@ -115,7 +115,7 @@ extension PlaybackAdjustmentSupplement {
             title: L10n.secondarySubtitleDelay,
             keyPath: \.secondarySubtitleOffset,
             limit: AetherPlayer.subtitleOffsetLimit,
-            extraContainerHeight: PlayerPanelLayout.subtitleOffsetExtraHeight
+            avoidsBottomSubtitles: true
         )
     }
 
@@ -139,7 +139,7 @@ extension PlaybackAdjustmentSupplement {
         title: String,
         keyPath: ReferenceWritableKeyPath<MediaPlayerItem, Duration>,
         limit: Double,
-        extraContainerHeight: CGFloat = 0
+        avoidsBottomSubtitles: Bool = false
     ) -> Self {
         Self(
             id: id,
@@ -158,7 +158,7 @@ extension PlaybackAdjustmentSupplement {
                 Duration.milliseconds(Int64(value.rounded()))
                     .formatted(.playbackOffset)
             },
-            extraContainerHeight: extraContainerHeight
+            avoidsBottomSubtitles: avoidsBottomSubtitles
         )
     }
 }

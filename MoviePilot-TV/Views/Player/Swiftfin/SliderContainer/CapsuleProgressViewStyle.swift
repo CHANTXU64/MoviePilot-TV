@@ -8,7 +8,7 @@
 // 本文件改自 Swiftfin：Shared/Extensions/ProgressViewStyle/CapsuleProgressViewStyle.swift
 // Modifications for MoviePilot-TV are also licensed under MPL-2.0.
 //
-// 修改：底槽改用播放界面统一的玻璃（`PlayerGlassBackground`）。
+// 修改：底槽改用播放界面统一的玻璃（`.playerGlass(in:)`），进度填充和中点刻度随玻璃明暗自适应。
 //
 
 import SwiftUI
@@ -53,39 +53,40 @@ struct CapsuleProgressViewStyle: ProgressViewStyle {
     }
 
     func makeBody(configuration: Configuration) -> some View {
-        // 底槽是和按钮同一种玻璃（见 `PlayerGlassBackground`），已播部分是白色。
-        PlayerGlassBackground(shape: Capsule())
-            .overlay(alignment: .leading) {
-                ZStack(alignment: .leading) {
+        // 底槽是和按钮同一种玻璃（见 `.playerGlass`），轨道衬底、进度填充、中点刻度和描边都放在玻璃里用语义色，
+        // 亮暗画面下整条轨道与进度都会自动保持对比度。
+        ZStack(alignment: .leading) {
+            Capsule()
+                .fill(.primary.opacity(0.14))
 
-                    if showsProgress {
-                        if let secondaryProgress, secondaryProgress > (configuration.fractionCompleted ?? 0) {
-                            buildCapsule(for: secondaryProgress)
-                                .foregroundStyle(.tertiary)
-                        }
+            if showsProgress {
+                if let secondaryProgress, secondaryProgress > (configuration.fractionCompleted ?? 0) {
+                    buildCapsule(for: secondaryProgress)
+                        .foregroundStyle(.tertiary)
+                }
 
-                        if let fractionCompleted = configuration.fractionCompleted {
-                            buildCapsule(for: fractionCompleted)
-                                .foregroundStyle(.primary)
-                        }
-                    }
-
-                    if let tickProgress, tickProgress.isFinite {
-                        let width = contentSize.width.isFinite ? max(0, contentSize.width) : 0
-                        let tickWidth = min(3, width)
-                        let offset = clamp(width * tickProgress - tickWidth / 2, min: 0, max: width - tickWidth)
-
-                        Rectangle()
-                            .foregroundStyle(.primary)
-                            .frame(width: tickWidth)
-                            .offset(x: offset)
-                    }
+                if let fractionCompleted = configuration.fractionCompleted {
+                    buildCapsule(for: fractionCompleted)
+                        .foregroundStyle(.primary)
                 }
             }
-            .trackingSize($contentSize)
-            .clipShape(Capsule())
-            .overlay {
-                Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.5)
+
+            if let tickProgress, tickProgress.isFinite {
+                let width = contentSize.width.isFinite ? max(0, contentSize.width) : 0
+                let tickWidth = min(3, width)
+                let offset = clamp(width * tickProgress - tickWidth / 2, min: 0, max: width - tickWidth)
+
+                Rectangle()
+                    .foregroundStyle(.primary)
+                    .frame(width: tickWidth)
+                    .offset(x: offset)
             }
+        }
+        .trackingSize($contentSize)
+        .clipShape(Capsule())
+        .overlay {
+            Capsule().strokeBorder(.primary.opacity(0.22), lineWidth: 0.5)
+        }
+        .playerGlass(in: Capsule())
     }
 }
