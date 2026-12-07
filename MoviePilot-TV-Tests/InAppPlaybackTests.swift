@@ -255,6 +255,48 @@ final class InAppPlaybackModelTests: XCTestCase {
       base, accuracy: 0.01, "填充模式没有上下黑边，回归基准高度")
   }
 
+  /// 进度条拖到接近或到达片尾时，进度填充宽 `width * progress + height` 不能反过来撑宽整条轨道。
+  @MainActor
+  func testCapsuleProgressViewStyleKeepsTrackWidthAtAndNearEnd() async throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+
+    for (label, progress, secondary, neutral) in [
+      ("片尾前 98%", 0.98, nil as Double?, nil as Double?),
+      ("片尾 100%", 1.0, nil as Double?, nil as Double?),
+      ("拖动预览到 100%", 0.5, 1.0 as Double?, nil as Double?),
+      ("双向滑杆满幅", 1.0, nil as Double?, 0.5 as Double?),
+    ] {
+      var measuredWidths: [CGFloat] = []
+      let view = ProgressView(value: progress, total: 1)
+        .progressViewStyle(
+          CapsuleProgressViewStyle(
+            secondaryProgress: secondary,
+            cornerStyle: .round,
+            tickProgress: neutral,
+            neutralProgress: neutral
+          )
+        )
+        .onGeometryChange(for: CGFloat.self, of: \.size.width) { width in
+          measuredWidths.append(width)
+        }
+        .frame(width: 800, height: 20)
+
+      let host = UIHostingController(rootView: view)
+      let window = UIWindow(windowScene: scene)
+      window.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+      window.rootViewController = host
+      window.makeKeyAndVisible()
+      host.view.layoutIfNeeded()
+      try await Task.sleep(for: .milliseconds(300))
+      host.view.layoutIfNeeded()
+      window.isHidden = true
+      window.rootViewController = nil
+
+      let maxWidth = try XCTUnwrap(measuredWidths.max(), "\(label) 应测量到轨道宽度")
+      XCTAssertEqual(maxWidth, 800, accuracy: 0.5, "\(label) 轨道宽度不得超出提议宽度 800（实测 \(measuredWidths.suffix(5))）")
+    }
+  }
+
   func testBitmapSubtitleCanvasIsMappedOntoThePicture() {
     // 1920x1080 的 PGS 画布放到裁过黑边的 1920x800 画面上：按宽度对齐、上下居中，底部黑边里的字幕落到画面之外。
     let frame = SubtitlePresentation.pictureFrame(
