@@ -56,12 +56,6 @@
 
 ### 2. 确认后端目标版本与配套前端版本
 
-- 可先运行确定性预检脚本汇总版本跨度、OpenAPI 变化、敏感域改动与已登记标签前移告警（脚本默认强制校验官方远端 `github.com/jxxghp/MoviePilot` 与 `github.com/jxxghp/MoviePilot-Frontend` 并自动匹配对应远端名；只作辅助聚焦，不能替代第 3–5 节的完整源码审查）：
-
-```bash
-python3 scripts/compat-preflight.py --fetch --run-contract-check
-```
-
 - 在 `../MoviePilot` 目录下获取最新发布标签，记录为 `<后端最新版本>`；兼容目标只由这个版本决定。
 - 分别读取 `<当前兼容版本>` 和 `<后端最新版本>` 对应后端标签中的 `version.py`，将其中的 `FRONTEND_VERSION` 记录为 `<当前前端版本>` 和 `<目标前端版本>`。
 - 在 `../MoviePilot-Frontend` 中只获取并检查 `<当前前端版本>`、`<目标前端版本>` 对应的标签和源码。不要查询或采用高于 `<目标前端版本>` 的前端独立最新标签或 `HEAD`。
@@ -189,7 +183,7 @@ python3 scripts/compat-preflight.py --fetch --run-contract-check
 
 ## 📝 文档更新
 
-- [ ] 只要兼容目标版本变化，AI 对照官方源码确认无影响（或完成适配）后，优先运行 `scripts/bump-compat-version.py --version <tag> --frontend-version <目标前端版本> --summary "<说明>"` 机械同步：`BackendCompatibilityRegistry.current`、`compatibility.json`（仅无破坏变更、无需修改 TV 生产代码时更新；若伴随 TV 代码适配必须加 `--skip-remote-manifest`）、`README.md` 版本徽章、`SystemVersionInfoTests` 登记表断言、OpenAPI 紧凑基线 `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`、`OpenAPIContractOfflineTests` 基线版本号、`docs/upstream-openapi-manifest.json`、`docs/upstream-openapi-matrix.md` 矩阵行及 `docs/backend-version-compatibility.md` 版本表行；然后补写 `docs/backend-version-compatibility.md` 核对小节，并运行 `python3 scripts/bump-compat-version.py --check` 确认全仓版本一致。不得只更新 README。若 README 单独记录配套前端版本，则使用 `<目标前端版本>`。
+- [ ] 只要兼容目标版本变化，AI 对照官方源码确认无影响后，在 `BackendCompatibilityRegistry.current` 加入精确版本，并同步更新 `README.md` 的版本徽章和兼容说明、`docs/backend-version-compatibility.md` 的版本表、`SystemVersionInfoTests` 的登记表断言；不得只更新 README。若 README 单独记录配套前端版本，则使用 `<目标前端版本>`。
 - [ ] 如果真实后端兼容测试流程、环境变量或覆盖范围发生变化，必须同步更新 `docs/backend-compatibility-tests.md`；不要把测试说明写回 `README.md`。
 - [ ] 如果订阅契约、媒体 ID、`episode_group`、Header 取消、订阅缓存或刷新时机发生变化，必须同步更新 `docs/subscription-compatibility-checklist.md`，并在报告中说明本次是否触发订阅专项风险。
 - [ ] 新增功能候选清点完成后，只有判定为功能候选的条目才进入 `docs/frontend-update-todo.md`，并由本分析直接写入。不得用“无”跳过未清点的候选，也不得把暂不跟进或必须修写成新的功能候选。
