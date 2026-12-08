@@ -6,7 +6,7 @@
 
 ## 红线
 
-- 不合并 PR，不推 `main`，不 `--force`。
+- 不合并 PR，不推 `main`，不对远端强制推送（不 `push --force`）。
 - 只改下方“登记要改的文件”。需要改 TV 业务代码、模型、请求或新增版本门禁时，不属于本流程，写报告交给用户。
 - 只在专用 worktree `../MoviePilot-TV-auto-compat` 里改。主工作区只允许往被 Git 忽略的 `.upstream-contracts/` 写快照。
 - 交互式对话里跑本流程时，commit、push、开 PR 前先停下来问用户（`AGENTS.md` Git 工作流第 1 条）。
@@ -22,11 +22,29 @@ gh pr list --state open --json headRefName,url \
 
 ## 2. 确定这一轮登记哪个版本
 
-1. 主仓库执行 `git fetch origin main --tags`，从 `origin/main:MoviePilot-TV/Models/BackendCompatibility.swift` 读出最新登记版本 `<prev>`。
-2. 拉取上游官方标签。`../MoviePilot` 和 `../MoviePilot-Frontend` 各用 `git remote -v` 找到指向 `github.com/jxxghp/MoviePilot`、`github.com/jxxghp/MoviePilot-Frontend` 的远端（不一定叫 `origin`），然后 `git fetch <官方远端> --tags`。**不要加 `--force`**：报 `would clobber existing tag` 说明上游前移了已有标签（v3.2.9 出过这种事），写进报告，这一轮不登记。
-3. 只看官方稳定版本：三段数字加可选的 `-N` 热修复后缀，beta、rc 等跳过。目标版本 `<tag>` 取**比 `<prev>` 新的最早一个**。上游连发多个版本时，一轮只登记一个，下一个等这次的 PR 合并后再处理，不要跳号。没有更新的版本就报告“已是最新”并结束。
+1. 主仓库执行 `git fetch origin main --tags`，从 `origin/main:MoviePilot-TV/Models/BackendCompatibility.swift` 读出最新登记版本 `<prev>`，再从 `origin/main:docs/upstream-openapi-manifest.json` 读出 `<prev>` 登记时的 40 位提交 `<prev_recorded_commit>`（清单里缺少 `<prev>` 时停下报告）。
+2. 查询官方远端标签，**不要整库执行 `git fetch --tags`**（上游 CI 会在发布时强推覆盖已有标签，整库拉取会被 `v3.0.0` 等无关老标签或未登记版本重指的 `would clobber existing tag` 误拦）：
+   - 在 `../MoviePilot` 和 `../MoviePilot-Frontend` 各用 `git remote -v` 找到指向 `github.com/jxxghp/MoviePilot`、`github.com/jxxghp/MoviePilot-Frontend` 的官方远端（不一定叫 `origin`）。
+   - 在 `../MoviePilot` 执行 `git ls-remote --tags <官方远端>`（有 `^{}` 行时取剥离后的 commit 哈希）：
+     - 确认 `<prev>` 仍在官方远端（若已消失，写报告停下），记下其当前远端提交 `<prev_remote_commit>`；
+     - 只看官方稳定版本（三段数字加可选的 `-N` 热修复后缀，跳过 beta、rc 等），找出**比 `<prev>` 新的最早一个**稳定版本 `<tag>` 及其远端提交 `<tag_remote_commit>`。上游连发多个版本时，一轮只登记最早一个，下一个等这次的 PR 合并后再处理，不要跳号。
+3. 如果没有比 `<prev>` 新的稳定版本：
+   - `<prev_remote_commit> == <prev_recorded_commit>` 时，报告“已是最新”并结束；
+   - `<prev_remote_commit> != <prev_recorded_commit>` 时，**不要报告“已是最新”**：拉取 `<prev_remote_commit>`（及本地缺失时的 `<prev_recorded_commit>`，均不动本地 `<prev>` 标签）查看 `<prev_recorded_commit>..<prev_remote_commit>`，写报告告知用户 `<prev>` 被上游前移及变更摘要（含 `version.py` 的 `FRONTEND_VERSION` 是否变化、是否影响 TV 接口），本轮不登记。
 4. 已有 `ai/compat-<tag>` 的已关闭 PR，说明用户拒绝过，报告后结束。远端已有 `ai/compat-<tag>` 分支却没有 PR，报告给用户处理，不要自己续跑。
-5. 用 `git rev-parse <prev>^{commit}` 核对 `<prev>` 的提交和 `docs/upstream-openapi-manifest.json` 里记录的是否一致。不一致同样说明标签被前移过，写进报告，这一轮不登记。
+5. 按需拉取后端提交与标签，并核验 `<prev>` 是否合法前移：
+   - 同步尚未登记的候选标签：`git fetch <官方远端> +refs/tags/<tag>:refs/tags/<tag>`；
+   - 确认本地存在 `<prev_recorded_commit>`（`git cat-file -e <prev_recorded_commit>^{commit}`；缺失时执行 `git fetch <官方远端> <prev_recorded_commit>`，仍拉不到就写报告停下）；
+   - 若 `<prev_remote_commit> != <prev_recorded_commit>`（`<prev>` 被上游前移），额外拉取提交对象 `git fetch <官方远端> <prev_remote_commit>`（**不要覆盖本地 `<prev>` 标签**），并检查三个反向区间：
+     - `git log --oneline <prev_remote_commit>..<prev_recorded_commit>`
+     - `git log --oneline <tag>..<prev_recorded_commit>`
+     - `git log --oneline <tag>..<prev_remote_commit>`
+
+     上游发布标签通常是挂在 `v3` 主线上的单个 `build(plugin-market):` 快照提交（只改默认插件市场配置）。这三个反向区间必须各自为空，或仅含那个自动插件市场快照提交（无任何业务代码提交）；否则说明发布历史被回退、重写或 `<prev>` 越过了 `<tag>`，写报告停下，本轮不登记。校验通过时继续，并将本轮后端核对基线固定为 **`<prev_recorded_commit>`**（绝不用前移后的 `<prev>` 标签当起点）。
+6. 确定并按需拉取配套 Web 版本：
+   - 从 **`<prev_recorded_commit>:version.py`**（不是前移后的 `<prev>` 标签）读出 `<prev_web>`，从 `<tag>:version.py` 读出 `<target_web>`；任一侧缺少有效 `FRONTEND_VERSION` 时写报告停下。
+   - 在 `../MoviePilot-Frontend` 用 `git ls-remote --tags <官方远端>` 确认 `<target_web>` 存在，执行 `git fetch <官方远端> +refs/tags/<target_web>:refs/tags/<target_web>`。
+   - 确定 Web 核对起点 `<prev_web_base>`：优先取 `origin/main:docs/backend-version-compatibility.md` 上一节记录的 Web 目标提交（如能在本地解析，可顺带覆盖 `<prev_web>` 标签自身被上游前移引入的改动）；上一节未记录或本地解析不到时，若本地缺少 `<prev_web>` 再按需拉取 `refs/tags/<prev_web>:refs/tags/<prev_web>`，以 `<prev_web>` 为起点并在报告/文档写明。确认 `<prev_web_base>` 在 `<target_web>` 历史上（若出现业务分叉或回退，写报告停下）。
 
 ## 3. 准备 worktree
 
@@ -41,28 +59,28 @@ git -C "$WT" clean -fd
 
 ## 4. 核对上游改动
 
-1. 按 `.agents/prompts/frontend-update.md` 第 3–5 节完整核对：后端看 `<prev>..<tag>` 的全部提交；Web 看两个标签各自 `version.py` 里 `FRONTEND_VERSION` 之间的提交。不要只看 OpenAPI 差异就下结论。
-2. OpenAPI 结构差异，在主仓库运行，快照写进主仓库共享的 `.upstream-contracts/`：
+1. 按 `.agents/prompts/frontend-update.md` 第 3–5 节完整核对：后端看 `<prev_recorded_commit>..<tag>` 的全部提交（`<prev>` 前移时自然包含 `<prev_recorded_commit>..<prev_remote_commit>` 的全部前移提交）；Web 看 `<prev_web_base>..<target_web>` 的全部提交。不要只看 OpenAPI 差异就下结论。
+2. OpenAPI 结构差异，在主仓库运行，快照写进主仓库共享的 `.upstream-contracts/`（只生成 `<tag>`，不要用 `--tag <prev>` 覆盖已有旧快照）：
 
    ```bash
-   python3 scripts/dump-upstream-openapi.py --tag <prev> --tag <tag>
-   python3 scripts/dump-upstream-openapi.py --diff <prev> <tag>
+   python3 scripts/dump-upstream-openapi.py --tag <tag>
+   python3 scripts/dump-upstream-openapi.py --diff-baseline <tag> \
+     --baseline ../MoviePilot-TV-auto-compat/MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json
    ```
 
-   已有快照时，`provenance-<版本>.json` 里的 `commit` 等于 `git rev-parse <版本>^{commit}` 才能复用，否则重新生成。
+   已有 `<tag>` 快照时，`provenance-<tag>.json` 里的 `commit` 等于 `git rev-parse <tag>^{commit}` 才能复用，否则重新生成。确认 `--diff-baseline` 首行打印的基线版本等于 `<prev>`（worktree 刚重置到 `origin/main`，该基线钉死在 `<prev_recorded_commit>`，不受 `<prev>` 标签前移影响）。
 
-3. TV 契约检查，在 worktree 里运行，用 `<prev>` 快照作基线（路径写主仓库的绝对路径）：
+3. TV 契约检查，在 worktree 里运行（在修改 `openapi-baseline.json` 之前；不设 `MOVIEPILOT_COMPAT_UPSTREAM_BASELINE` 时默认加载 worktree 里的 `openapi-baseline.json` 作为 `<prev_recorded_commit>` 基线）：
 
    ```bash
    MOVIEPILOT_COMPAT_UPSTREAM_SNAPSHOT=<主仓库>/.upstream-contracts/openapi-<tag>.json \
-   MOVIEPILOT_COMPAT_UPSTREAM_BASELINE=<主仓库>/.upstream-contracts/openapi-<prev>.json \
    python3 scripts/test-tvos.py --runtime 27.2 \
      --only-testing MoviePilot-TV-Tests/UpstreamContractSnapshotTests
    ```
 
    有 review 时这个用例会断言失败，这是正常的：逐条看报告，判断属于哪一类。同一份报告会打印两遍（一次直接输出，一次在断言信息里），不要重复计数。编译失败、快照加载失败、报告不完整，都不算“只有 review”，按失败处理。
 
-**以下任一情况只写报告、不开 PR**：有必须修的问题；需要改 TV 代码或新增门禁；契约检查有 failure；OpenAPI 删了路径或 schema、改了顶层 `security`；有 `defaultChanged`、`deprecated` 类 review 而说不清影响；语义变化拿不准（认证、权限、订阅写回、整理目标、SSE 等）。报告格式沿用 `frontend-update.md`，开头写明为什么停下。停下时不往任何地方写 `docs/frontend-update-todo.md`，清点出的功能候选只列在报告里；只有进入第 5 节登记时，才写进 worktree 里的这个文件。
+**以下任一情况只写报告、不开 PR**：有必须修的问题；需要改 TV 代码或新增门禁；契约检查有 failure；OpenAPI 删了路径或 schema、改了顶层 `security`；有 `defaultChanged`、`deprecated` 类 review 而说不清影响；语义变化拿不准（认证、权限、订阅写回、整理目标、SSE 等）。报告格式沿用 `frontend-update.md`，开头写明为什么停下；如果 `<prev>` 被上游前移且问题已出现在前移区间内，在开头醒目提醒用户评估是否从 `compatibility.json` 撤销 `<prev>`。停下时不往任何地方写 `docs/frontend-update-todo.md`，清点出的功能候选只列在报告里；只有进入第 5 节登记时，才写进 worktree 里的这个文件。
 
 ## 5. 登记要改的文件
 
@@ -71,16 +89,16 @@ git -C "$WT" clean -fd
 - `MoviePilot-TV/Models/BackendCompatibility.swift`：登记表末尾加 `<tag>`。
 - `MoviePilot-TV-Tests/SystemVersionInfoTests.swift`：`latestCompatibleMoviePilotVersion` 断言、登记表数组、边界用例（原来标 `.newerThanRegistry` 的 `<prev>` 下一个热修复：如果它就是 `<tag>`，改为 `.registered`，否则改为 `.unregistered`；加上 `<tag>` 和不带 v 的写法为 `.registered`；`<tag>` 的下一个热修复为 `.newerThanRegistry`，例如 v3.3.2 → v3.3.2-1，v3.3.1-1 → v3.3.1-2）。
 - `README.md`：MoviePilot 版本徽章。
-- `docs/backend-version-compatibility.md`：“已登记版本”表加一行（40 位提交、配套 Web、一句话说明）；加一节 `### <prev> → <tag> 核对范围与边界`，照上一节的格式，写明提交范围、各域结论、必须修与功能候选、`compatibility.json` 的决定和验证边界；同步“契约基线已刷新到”那句的版本号。
+- `docs/backend-version-compatibility.md`：“已登记版本”表**保留 `<prev>` 首次登记时的行不动**，末尾加 `<tag>` 一行（40 位提交、配套 Web、一句话说明）；若本轮 `<prev>` 被上游前移，在表下方的前移说明段记明 `<prev>` 从 `<prev_recorded_commit>` 前移到 `<prev_remote_commit>`（含前移提交数和 `FRONTEND_VERSION` 是否变化），并注明前移区间里引入的新能力若日后按版本门禁接入，起始版本必须定为 `<tag>`；加一节 `### <prev> → <tag> 核对范围与边界`，照上一节的格式，写明实际提交范围（前端起止提交写完整 40 位哈希；`<prev>` 前移时注明以 `<prev_recorded_commit>` 为起点覆盖了前移区间）、各域结论、必须修与功能候选、`compatibility.json` 的决定和验证边界；同步“契约基线已刷新到”那句的版本号。
 - `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`：换成 `<tag>` 快照的紧凑单行格式：
   `python3 -c 'import json,sys; s=json.load(open(sys.argv[1],encoding="utf-8")); open(sys.argv[2],"w",encoding="utf-8").write(json.dumps(s,ensure_ascii=False,separators=(",",":")))' <主仓库>/.upstream-contracts/openapi-<tag>.json MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`
 - `MoviePilot-TV-Tests/OpenAPI/OpenAPIContractOfflineTests.swift`：`baseline.version` 断言改为 `<tag>`。
-- `docs/upstream-openapi-manifest.json`：按 `provenance-<tag>.json` 追加一条（tag、commit、appVersion、sha256、pathCount、schemaCount），更新 `generatedAt`。不要用 `--write-manifest` 重建。
-- `docs/upstream-openapi-matrix.md`：矩阵表加一行（数字取自 `--diff`），同步顶部的执行日期与版本计数、“路径只增不删”的版本区间和基线段落里的版本号。
+- `docs/upstream-openapi-manifest.json`：保留 `<prev>` 旧条目不动，按 `provenance-<tag>.json` 追加 `<tag>` 一条（tag、commit、appVersion、sha256、pathCount、schemaCount），更新 `generatedAt`。不要用 `--write-manifest` 重建。
+- `docs/upstream-openapi-matrix.md`：矩阵表给 `<tag>` 加一行（数字取自 `--diff-baseline`，即从 `<prev_recorded_commit>` 到 `<tag>` 的完整增量），同步顶部的执行日期与版本计数、“路径只增不删”的版本区间和基线段落里的版本号；若 `<prev>` 被上游前移，在顶部说明段补充一句，写明 `<prev>` 行保留首次登记快照，`<tag>` 行统计从 `<prev_recorded_commit>` 到 `<tag>` 的完整增量。
 - `compatibility.json`：自己判断。合并后这个文件会直接下发给已安装的用户，所以看的是**已发布的那版 App**，不是 `main`。同时满足以下三条才把 `<tag>` 追加到当前 `MARKETING_VERSION`（`Configuration/Base.xcconfig`）对应的段：
   - 这一段已经包含 `<prev>`；
   - `origin` 上有标签 `v<MARKETING_VERSION>`；
-  - 对照这个标签的源码，那版 App 本身就兼容 `<tag>`，不依赖之后还没发布的 TV 改动。
+  - 对照这个标签的源码，那版 App 本身就兼容从 `<prev_recorded_commit>` 到 `<tag>` 的完整区间，不依赖之后还没发布的 TV 改动（满足此条件时，`<prev>` 的快进前移本身不阻碍追加 `<tag>`）。
 
   标签不存在或判断不了就不改，不改也要在 PR 里写明原因。
 - `docs/frontend-update-todo.md`：只有清点出新的功能候选才写。
@@ -100,8 +118,8 @@ python3 scripts/test-tvos.py --full --runtime 27.2 --skip-top-shelf 2>&1 | tee "
 
 commit 之前，启动一个**新的子代理**，要求它读 `.agents/prompts/auto-compat-pr-reviewer.md` 并照做。它必须能读到 worktree 和 `../MoviePilot`、`../MoviePilot-Frontend`。交给它的只是事实：
 
-- worktree 路径、`<prev>` → `<tag>`、前后端的提交范围；
-- 第 4 步的 `--diff` 输出和契约检查报告；
+- worktree 路径、`<prev>` → `<tag>`、前后端实际提交范围（含 `<prev_recorded_commit>`、若 `<prev>` 前移则附 `<prev_remote_commit>`，以及 `<prev_web_base>` → `<target_web>`）；
+- 第 4 步的 `--diff-baseline` 输出和契约检查报告；
 - 第 6 步的命令和日志路径 `$LOG`；
 - 拟用的 commit message 和 PR 正文。
 
@@ -125,7 +143,8 @@ PR 正文开头先放一屏摘要，让用户扫一眼就能判断：
 
 ```markdown
 ## 结论
-- `<prev>` → `<tag>`：后端 N 个提交，Web `<prev_web>` → `<target_web>` M 个提交；无破坏性变化，未改 TV 业务代码。
+- `<prev>` → `<tag>`：后端 N 个提交（基线 `<prev_recorded_commit 短哈希>`），Web `<prev_web>` → `<target_web>` M 个提交；无破坏性变化，未改 TV 业务代码。
+- （仅当 `<prev>` 被上游前移时保留本行）**注意：`<prev>` 曾被上游前移**（`<prev_recorded_commit 短哈希>` → `<prev_remote_commit 短哈希>`，多 K 个提交，配套 Web 是否变化），本轮已从旧基线全量核对；前移区间内的新能力若日后加版本门禁须自 `<tag>` 起算。
 - `compatibility.json`：<已追加到 X.Y.Z 段 / 未改，原因>
 - 功能候选：<无 / 条目>
 - 验证：`test-tvos.py --full --runtime 27.2 --skip-top-shelf` Y 个用例 0 失败；独立审查 APPROVE<（返工过一次：…）>

@@ -465,6 +465,141 @@ class CliTests(unittest.TestCase):
                 self.module.main(["--diff", "v1", "v2", "--tag", "v3.3.0"])
         self.assertEqual(context.exception.code, 2)
 
+    def write_baseline(self, name, document):
+        path = Path(self.directory.name) / name
+        path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+        return path
+
+    def test_diff_baseline_compares_against_baseline_file_without_upstream(self):
+        baseline = self.write_baseline(
+            "baseline.json",
+            {
+                "info": {"version": "v3.3.1"},
+                "paths": {"/api/v1/a": {"get": {}}},
+                "components": {"schemas": {"A": {"properties": {}}}},
+            },
+        )
+        self.write_snapshot(
+            "v3.3.2",
+            {"/api/v1/a": {"get": {}}, "/api/v1/b": {"get": {}}},
+            {"A": {"properties": {}}, "B": {"properties": {}}},
+        )
+        code, stdout, stderr = self.run_cli(
+            [
+                "--diff-baseline",
+                "v3.3.2",
+                "--baseline",
+                str(baseline),
+                "--source",
+                "/nonexistent/upstream",
+            ]
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("v3.3.1 (baseline) -> v3.3.2", stdout)
+        self.assertIn("/api/v1/b", stdout)
+        self.assertEqual(
+            self.run_cli(
+                [
+                    "--diff-baseline",
+                    "v3.3.2",
+                    "--baseline",
+                    str(baseline),
+                    "--fail-on-difference",
+                    "--source",
+                    "/nonexistent/upstream",
+                ]
+            )[0],
+            1,
+        )
+        # 过滤后无匹配变化时返回 0
+        code, stdout, stderr = self.run_cli(
+            [
+                "--diff-baseline",
+                "v3.3.2",
+                "--baseline",
+                str(baseline),
+                "--filter",
+                "storage",
+                "--fail-on-difference",
+                "--source",
+                "/nonexistent/upstream",
+            ]
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("无结构差异", stdout)
+
+    def test_diff_baseline_uses_default_baseline(self):
+        baseline = self.write_baseline(
+            "default-baseline.json",
+            {
+                "info": {"version": "v3.3.1"},
+                "paths": {"/api/v1/a": {"get": {}}},
+                "components": {"schemas": {"A": {"properties": {}}}},
+            },
+        )
+        self.module.DEFAULT_BASELINE = baseline
+        self.write_snapshot("v3.3.2", {"/api/v1/a": {"get": {}}}, {"A": {"properties": {}}})
+        code, stdout, stderr = self.run_cli(
+            ["--diff-baseline", "v3.3.2", "--source", "/nonexistent/upstream"]
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("v3.3.1 (baseline) -> v3.3.2", stdout)
+        self.assertIn("无结构差异", stdout)
+
+    def test_diff_baseline_rejects_invalid_baseline_and_untrusted_target(self):
+        self.write_snapshot("v3.3.2", {"/api/v1/a": {}}, {"A": {}})
+
+        # 基线不存在 / 为空路径
+        code, _, stderr = self.run_cli(
+            ["--diff-baseline", "v3.3.2", "--baseline", str(Path(self.directory.name) / "missing.json")]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("基线快照不存在", stderr)
+
+        code, _, stderr = self.run_cli(["--diff-baseline", "v3.3.2", "--baseline", "   "])
+        self.assertEqual(code, 2)
+        self.assertIn("不能为空", stderr)
+
+        # 基线缺少有效 info.version
+        no_version = self.write_baseline(
+            "no-version.json",
+            {"info": {"version": "  "}, "paths": {"/a": {}}, "components": {"schemas": {"A": {}}}},
+        )
+        code, _, stderr = self.run_cli(["--diff-baseline", "v3.3.2", "--baseline", str(no_version)])
+        self.assertEqual(code, 2)
+        self.assertIn("info.version", stderr)
+
+        # 非法目标 tag 与被篡改的目标快照照样拦截
+        valid_baseline = self.write_baseline(
+            "valid.json",
+            {"info": {"version": "v3.3.1"}, "paths": {"/a": {}}, "components": {"schemas": {"A": {}}}},
+        )
+        code, _, stderr = self.run_cli(["--diff-baseline", "../escape", "--baseline", str(valid_baseline)])
+        self.assertEqual(code, 2)
+        self.assertIn("不支持的 tag 名", stderr)
+
+        (Path(self.directory.name) / "openapi-v3.3.2.json").write_text(
+            json.dumps({"info": {"version": "v3.3.2"}, "paths": {"/tampered": {}}, "components": {"schemas": {"A": {}}}}),
+            encoding="utf-8",
+        )
+        code, _, stderr = self.run_cli(["--diff-baseline", "v3.3.2", "--baseline", str(valid_baseline)])
+        self.assertEqual(code, 2)
+        self.assertIn("sha256", stderr)
+
+    def test_diff_baseline_and_baseline_flag_conflicts(self):
+        for argv in (
+            ["--baseline", "x.json", "--diff", "v1", "v2"],
+            ["--baseline", "x.json", "--list-tags"],
+            ["--diff-baseline", "v3.3.2", "--diff", "v1", "v2"],
+            ["--diff-baseline", "v3.3.2", "--tag", "v3.3.2"],
+            ["--diff-baseline", "v3.3.2", "--list-tags"],
+            ["--diff-baseline", "v3.3.2", "--write-manifest"],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as context:
+                    self.module.main(argv)
+            self.assertEqual(context.exception.code, 2, argv)
+
 
 class SpecValidationTests(unittest.TestCase):
     def setUp(self):

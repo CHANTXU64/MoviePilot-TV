@@ -20,6 +20,7 @@ schema 定义，所以快照仍然可信。没有可借的 `.so` 时加 `--sites
     python3 scripts/dump-upstream-openapi.py --tag v3.3.0
     python3 scripts/dump-upstream-openapi.py --tag v3.2.18 --tag v3.3.0
     python3 scripts/dump-upstream-openapi.py --diff v3.2.18 v3.3.0 --filter storage
+    python3 scripts/dump-upstream-openapi.py --diff-baseline v3.3.2
     python3 scripts/dump-upstream-openapi.py --write-manifest
 """
 
@@ -38,6 +39,9 @@ import tempfile
 
 REPO = Path(__file__).resolve().parents[1]
 OUTPUT_DIR = REPO / ".upstream-contracts"
+DEFAULT_BASELINE = (
+    REPO / "MoviePilot-TV-Tests" / "OpenAPI" / "Fixtures" / "openapi-baseline.json"
+)
 DUMP_TIMEOUT_SECONDS = 300
 # 只忽略纯展示字段；类型、必填、可空、枚举、默认值、废弃标记一律参与比较。
 # deprecated 是语义信号（项目内的 OpenAPIContractChecker 把它记为 review），不能当展示字段丢掉。
@@ -523,6 +527,23 @@ def load_snapshot(tag):
     return spec
 
 
+def load_baseline(path):
+    """读取仓库基线快照（如 openapi-baseline.json）并校验基本结构与版本。"""
+    if not str(path).strip():
+        raise DumpError("基线快照路径不能为空")
+    target = Path(path)
+    if not target.is_file():
+        raise DumpError(f"基线快照不存在：{target}")
+    try:
+        spec = json.loads(target.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise DumpError(f"基线快照 {target} 不是合法 JSON：{error}") from error
+    version = validate_spec(spec, expected_version=None)
+    if not isinstance(version, str) or not version.strip():
+        raise DumpError(f"基线快照 {target} 缺少有效的 info.version，拒绝作为对比基线")
+    return spec, version.strip()
+
+
 def build_manifest():
     """汇总本地快照的来源清单；逐份复核 provenance 与 sha256，坏快照直接失败。"""
     entries = []
@@ -584,6 +605,16 @@ def main(argv=None):
         "--diff", nargs=2, metavar=("LEFT", "RIGHT"), help="比较两份已生成快照"
     )
     parser.add_argument(
+        "--diff-baseline",
+        metavar="TAG",
+        help="拿仓库基线快照（默认 MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json）与已生成快照 TAG 比较",
+    )
+    parser.add_argument(
+        "--baseline",
+        metavar="PATH",
+        help="配合 --diff-baseline 使用，指定基线快照文件路径",
+    )
+    parser.add_argument(
         "--filter",
         help="只报告名称包含该子串的路径、schema 与组件（按对象名匹配，不看属性名；启用时跳过顶层 security）",
     )
@@ -605,6 +636,7 @@ def main(argv=None):
         for name, enabled in (
             ("--tag", bool(args.tag)),
             ("--diff", bool(args.diff)),
+            ("--diff-baseline", args.diff_baseline is not None),
             ("--list-tags", args.list_tags),
             ("--write-manifest", args.write_manifest is not None),
         )
@@ -613,7 +645,9 @@ def main(argv=None):
     if len(modes) > 1:
         parser.error(f"{' 与 '.join(modes)} 不能同时使用")
     if not modes:
-        parser.error("需要 --tag、--diff、--list-tags 或 --write-manifest")
+        parser.error("需要 --tag、--diff、--diff-baseline、--list-tags 或 --write-manifest")
+    if args.baseline is not None and args.diff_baseline is None:
+        parser.error("--baseline 只能与 --diff-baseline 一起使用")
 
     try:
         if args.write_manifest is not None:
@@ -626,6 +660,16 @@ def main(argv=None):
             left, right = args.diff
             report = diff_snapshots(load_snapshot(left), load_snapshot(right), args.filter)
             print(f"{left} -> {right}")
+            print_report(report)
+            if args.fail_on_difference and has_differences(report):
+                return 1
+            return 0
+        if args.diff_baseline is not None:
+            baseline_path = args.baseline if args.baseline is not None else DEFAULT_BASELINE
+            baseline_spec, baseline_version = load_baseline(baseline_path)
+            right_spec = load_snapshot(args.diff_baseline)
+            report = diff_snapshots(baseline_spec, right_spec, args.filter)
+            print(f"{baseline_version} (baseline) -> {args.diff_baseline}")
             print_report(report)
             if args.fail_on_difference and has_differences(report):
                 return 1
