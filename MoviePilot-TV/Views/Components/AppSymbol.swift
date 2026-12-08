@@ -13,6 +13,8 @@ nonisolated enum AppSymbol {
   static let tabExplore = "safari"
   static let tabStatus = "slider.horizontal.3"
   static let tabSettings = "gear"
+  /// 订阅页里切到「日历」：按播出日期看订阅的更新。
+  static let subscribeCalendar = "calendar"
 
   // MARK: 媒体类型与分类
 

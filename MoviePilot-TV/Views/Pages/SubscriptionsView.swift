@@ -1,7 +1,7 @@
 import Combine
 import SwiftUI
 
-/// 「订阅」Tab：电影订阅、电视剧订阅两行。按下卡片编辑订阅，长按给详情、搜索、暂停/启用、重置和取消。
+/// 「订阅」Tab：顶部切换订阅列表和订阅日历。列表是电影订阅、电视剧订阅两行，按下卡片编辑订阅，长按给详情、搜索、暂停/启用、重置和取消。
 @MainActor
 struct SubscriptionsView: View {
   private let isSelected: Bool
@@ -9,6 +9,7 @@ struct SubscriptionsView: View {
   @Environment(\.scenePhase) private var scenePhase
 
   @State private var selectedSubscribe: Subscribe?
+  @State private var pageMode: SubscriptionsPageMode = .list
   @StateObject private var navigationCoordinator = ImageNavigationCoordinator()
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
 
@@ -21,54 +22,17 @@ struct SubscriptionsView: View {
     NavigationStack(path: $navigationCoordinator.path) {
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 30) {
-          if viewModel.showsLoadingPlaceholder {
-            // 整页加载的转圈由 ScrollView 外层的 pageLoadingOverlay 居中显示。
-            EmptyView()
-          } else if viewModel.movieSubscriptions.isEmpty && viewModel.tvSubscriptions.isEmpty {
-            emptyState
-          } else {
-            // 刷新失败：保留旧列表并提示（成功空不算失败）
-            if viewModel.subscriptionsLoadFailed {
-              HStack {
-                Text("订阅加载失败，当前显示的是旧数据")
-                  .font(.body)
-                  .foregroundColor(.secondary)
-                Button("重试") {
-                  Task { await viewModel.refreshSubscriptions(forceRefresh: true) }
-                }
-              }
-              .padding(.horizontal)
-            }
+          pageModePicker
 
-            if !viewModel.movieSubscriptions.isEmpty {
-              SubscribeSectionView(
-                title: "电影订阅",
-                items: viewModel.movieSubscriptions,
-                isFirstRow: true,
-                loadsPageImages: true,
-                viewModel: viewModel,
-                onEdit: presentEditSheet,
-                onViewDetail: navigateToDetail,
-                onViewSourceDetail: navigateToSourceDetail
-              )
-            }
-
-            if !viewModel.tvSubscriptions.isEmpty {
-              SubscribeSectionView(
-                title: "电视剧订阅",
-                items: viewModel.tvSubscriptions,
-                isFirstRow: viewModel.movieSubscriptions.isEmpty,
-                loadsPageImages: true,
-                viewModel: viewModel,
-                onEdit: presentEditSheet,
-                onViewDetail: navigateToDetail,
-                onViewSourceDetail: navigateToSourceDetail
-              )
-            }
+          switch pageMode {
+          case .list:
+            listContent
+          case .calendar:
+            SubscribeCalendarView()
           }
         }
       }
-      .pageLoadingOverlay(viewModel.showsLoadingPlaceholder)
+      .pageLoadingOverlay(pageMode == .list && viewModel.showsLoadingPlaceholder)
       .task(id: isSelected) {
         // 成为当前 Tab 时加载，之后每 10 秒刷新一次，跟上下载进度和状态变化。切走时任务取消，轮询不再在后台空转。
         guard isSelected else { return }
@@ -100,6 +64,69 @@ struct SubscriptionsView: View {
     .onChange(of: scenePhase) { _, _ in
       updateStackForeground()
     }
+  }
+
+  /// 订阅列表：电影、电视剧两行；加载中、失败和空列表的提示也在这里。
+  @ViewBuilder
+  private var listContent: some View {
+    if viewModel.showsLoadingPlaceholder {
+      // 整页加载的转圈由 ScrollView 外层的 pageLoadingOverlay 居中显示。
+      EmptyView()
+    } else if viewModel.movieSubscriptions.isEmpty && viewModel.tvSubscriptions.isEmpty {
+      emptyState
+    } else {
+      // 刷新失败：保留旧列表并提示（成功空不算失败）
+      if viewModel.subscriptionsLoadFailed {
+        HStack {
+          Text("订阅加载失败，当前显示的是旧数据")
+            .font(.body)
+            .foregroundColor(.secondary)
+          Button("重试") {
+            Task { await viewModel.refreshSubscriptions(forceRefresh: true) }
+          }
+        }
+        .padding(.horizontal)
+      }
+
+      if !viewModel.movieSubscriptions.isEmpty {
+        SubscribeSectionView(
+          title: "电影订阅",
+          items: viewModel.movieSubscriptions,
+          isFirstRow: true,
+          loadsPageImages: true,
+          viewModel: viewModel,
+          onEdit: presentEditSheet,
+          onViewDetail: navigateToDetail,
+          onViewSourceDetail: navigateToSourceDetail
+        )
+      }
+
+      if !viewModel.tvSubscriptions.isEmpty {
+        SubscribeSectionView(
+          title: "电视剧订阅",
+          items: viewModel.tvSubscriptions,
+          isFirstRow: viewModel.movieSubscriptions.isEmpty,
+          loadsPageImages: true,
+          viewModel: viewModel,
+          onEdit: presentEditSheet,
+          onViewDetail: navigateToDetail,
+          onViewSourceDetail: navigateToSourceDetail
+        )
+      }
+    }
+  }
+
+  /// 切换订阅列表和订阅日历。
+  private var pageModePicker: some View {
+    Picker("订阅视图", selection: $pageMode) {
+      ForEach(SubscriptionsPageMode.allCases, id: \.self) { mode in
+        Label(mode.title, systemImage: mode.systemImage)
+          .tag(mode)
+      }
+    }
+    .pickerStyle(.segmented)
+    .fixedSize()
+    .frame(maxWidth: .infinity)
   }
 
   /// 没有订阅可显示：读失败时给重试，读成功但为空时说明订阅从哪里来。
@@ -158,6 +185,26 @@ struct SubscriptionsView: View {
 
   private func updateStackForeground() {
     navigationCoordinator.setStackPresentation(isSelected: isSelected, scenePhase: scenePhase)
+  }
+}
+
+/// 订阅页的两种看法：按电影、电视剧分行的订阅列表，和按播出日期排的日历。
+enum SubscriptionsPageMode: Hashable, CaseIterable {
+  case list
+  case calendar
+
+  var title: String {
+    switch self {
+    case .list: "订阅"
+    case .calendar: "日历"
+    }
+  }
+
+  var systemImage: String {
+    switch self {
+    case .list: AppSymbol.tabSubscriptions
+    case .calendar: AppSymbol.subscribeCalendar
+    }
   }
 }
 
