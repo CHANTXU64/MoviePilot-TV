@@ -160,8 +160,10 @@ final class InAppPlaybackModelTests: XCTestCase {
     }
   }
 
+  /// 只断言交给引擎的前向预读窗口（`maximumSubtitleAdvanceSeconds`）在各时机设对；
+  /// 设值后引擎是否真的开始或停止读取由 AetherEngine 自己的测试覆盖，这里不起播真实片源。
   @MainActor
-  func testSubtitleAdvancePrefetchOnlyRunsForNegativeDelayAndResetsOnStopAndLoad() throws {
+  func testSubtitleAdvanceReachIsDeclaredOnlyForNegativeDelayAndResetsOnStopAndLoad() throws {
     let player = AetherPlayer()
     defer { player.stop() }
     let item = MediaPlayerItem(
@@ -7581,8 +7583,8 @@ extension PlaybackCoordinatorTests {
     var size: CGSize = .zero
   }
 
-  /// 字幕延迟面板打开时按实际视频尺寸抬高；起播后刚读出宽银幕尺寸时容器自动跟着抬高，切回其他面板时回落。
-  func testSubtitleDelayContainerUpdatesHeightWhenVideoSizeResolvesToWidescreen() async throws {
+  /// 字幕延迟面板打开时按实际视频尺寸抬高；起播后刚读出宽银幕尺寸、切换填充/适应画面时容器自动跟着更新，切回其他面板时回落。
+  func testSubtitleDelayContainerUpdatesHeightWithVideoSizeAndAspectFill() async throws {
     PlaybackURLProtocol.stub.configure {
       $0.mediaServers = "[\(Self.embyServer(name: "emby", host: "lan.playback-tests.local"))]"
       $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
@@ -7634,12 +7636,26 @@ extension PlaybackCoordinatorTests {
     viewState.presentGuestSupplement(PlaybackAdjustmentSupplement.subtitleOffset)
     XCTAssertEqual(container.supplementHeightForTesting, baseSubtitleHeight, accuracy: 0.5, "尺寸未就绪先按 16:9 基准抬高")
 
-    box.size = CGSize(width: 1920, height: 803)
-    // 等待 ObservationToken 在下一轮主线程送达尺寸变化并刷新容器高度。
-    for _ in 0 ..< 20 where abs(container.supplementHeightForTesting - scopeSubtitleHeight) > 0.5 {
-      try await Task.sleep(for: .milliseconds(25))
+    XCTAssertEqual(scopeSubtitleHeight - baseExpanded, 239.15, accuracy: 0.2, "2.39:1 额外高度 = 基准 114.5 + 黑边上移 124.65")
+
+    // ObservationToken 在下一轮主线程才送达变化，轮询到目标高度或超时。
+    func waitForHeight(_ target: CGFloat) async throws {
+      for _ in 0 ..< 20 where abs(container.supplementHeightForTesting - target) > 0.5 {
+        try await Task.sleep(for: .milliseconds(25))
+      }
     }
+
+    box.size = CGSize(width: 1920, height: 803)
+    try await waitForHeight(scopeSubtitleHeight)
     XCTAssertEqual(container.supplementHeightForTesting, scopeSubtitleHeight, accuracy: 0.5, "读出 2.39:1 宽银幕尺寸后自动抬高")
+
+    viewState.fillVideo()
+    try await waitForHeight(baseSubtitleHeight)
+    XCTAssertEqual(container.supplementHeightForTesting, baseSubtitleHeight, accuracy: 0.5, "切到填充画面后没有黑边，回到 16:9 基准")
+
+    viewState.fitVideo()
+    try await waitForHeight(scopeSubtitleHeight)
+    XCTAssertEqual(container.supplementHeightForTesting, scopeSubtitleHeight, accuracy: 0.5, "切回适应画面后重新按黑边抬高")
 
     viewState.presentGuestSupplement(PlaybackAdjustmentSupplement.audioOffset)
     XCTAssertEqual(container.supplementHeightForTesting, baseExpanded, accuracy: 0.5, "切到音频延迟后回落到常规面板高度")
