@@ -1,6 +1,6 @@
 # 上游 OpenAPI 版本差异矩阵
 
-本页记录"声称兼容"的每个 MoviePilot 版本之间，接口定义到底变了什么。数据由 `scripts/dump-upstream-openapi.py` 从 `../MoviePilot` 的 tag 直接生成 OpenAPI 后逐版对比得到（2026-12-06 执行，登记 36 个版本中 35 个可生成）。
+本页记录"声称兼容"的每个 MoviePilot 版本之间，接口定义到底变了什么。数据由 `scripts/dump-upstream-openapi.py` 从 `../MoviePilot` 的 tag 直接生成 OpenAPI 后逐版对比得到（2026-12-08 执行，登记 37 个版本中 36 个可生成）。
 
 ## 怎么读
 
@@ -12,7 +12,7 @@
 - 最后一列只列与本项目关系最大的存储/整理相关对象。
 - 历史多版本快照不签入仓库，只在本地产出（仓库只保留一份最新单版本契约基线 `openapi-baseline.json` 供离线测试使用）。每份快照旁的 `provenance-<tag>.json` 记录实际解析到的 commit 与 sha256；`--diff`、`--write-manifest` 与 Swift 快照入口读取时都会校验 sha256、tag 与文档 `info.version`，来路不明、改名或被改过的快照直接判失败。
 - 每个版本的来源（tag / commit / sha256 / 规模）汇总在 `docs/upstream-openapi-manifest.json`，由 `--write-manifest` 生成；用例或矩阵需要追溯时看这份清单，不看本地缓存。
-- 上游把 `v3.2.9` 标签前移过（`195747fae` → `b186df432`），也把 `v3.3.0` 标签前移过（`22de9825a` → `39e6617a9`，追加了 9 个修复/维护提交，包含 `APP_RESOURCE_SEARCH_ENABLE` 与 `/media/status` TMDB 回退，但未改变 HTTP OpenAPI schema）。本页与 `docs/upstream-openapi-manifest.json` 使用的都是前移后的构建；如果你手上的实例是早期构建，同一版本号的接口或行为可能与这里不同。
+- 上游把 `v3.2.9` 标签前移过（`195747fae` → `b186df432`），也把 `v3.3.0` 标签前移过（`22de9825a` → `39e6617a9`，追加了 9 个修复/维护提交，包含 `APP_RESOURCE_SEARCH_ENABLE` 与 `/media/status` TMDB 回退，但未改变 HTTP OpenAPI schema）。本页与 `docs/upstream-openapi-manifest.json` 使用的都是前移后的构建；如果你手上的实例是早期构建，同一版本号的接口或行为可能与这里不同。上游也把 `v3.3.1` 标签前移过（`b7ceb95d4` → `2990dc7b3`，198 个提交、114 个合并，`FRONTEND_VERSION` 从 `v3.3.1` 变为 `v3.3.2`）；本页 v3.3.1 行保留首次登记快照，v3.3.2 行统计从 `b7ceb95d4` 到 `v3.3.2` 的完整增量。
 
 ## 矩阵
 
@@ -53,10 +53,13 @@
 | v3.2.18 | 446 | 719 | 5 | 0 | 2 | 0 | 0 | — |
 | v3.3.0 | 453 | 727 | 7 | 0 | 3 | 1 | 7 | `/api/v1/storage/instances`、`StorageOption` |
 | v3.3.1 | 453 | 727 | 0 | 0 | 1 | 0 | 0 | — |
+| v3.3.2 | 467 | 779 | 14 | 0 | 4 | 0 | 2 | `/api/v1/transfer/queue/all`、`TransferQueuePageData` |
+
+v3.3.2 另外移除了 1 个 schema（`Subscription`）：`POST /message/webpush/subscribe` 的请求体改为 `WebPushSubscription`，路径未减；矩阵的 `改 schema` 列只统计结构变化，不含移除项。
 
 ## 从矩阵能直接看出的结论
 
-1. **路径只增不删**：v3.0.4 → v3.3.1 全程 `-路径` 为 0，上游在路径层面是纯增量的。
+1. **路径只增不删**：v3.0.4 → v3.3.2 全程 `-路径` 为 0，上游在路径层面是纯增量的。
 2. **存储/整理真正变过的版本**：v3.1.0、v3.1.1、v3.1.2、v3.1.9、v3.2.0、v3.2.4、v3.2.6、v3.2.12、v3.3.0。其中 v3.3.0 是唯一一次动到"存储选择"语义的版本：新增 `/api/v1/storage/instances` 与 `StorageOption.id`，而 `storage` 字段类型仍是 `string | null`，旧类型别名继续被后端接受。
 3. **v3.3.0 新增了一个安全方案**（`McpPersonalBearer`），TV 不使用 MCP，但这类变化现在会进 `其它组件`，不再被漏掉。
 4. **方法级变化也真实存在**：v3.2.4 在既有路径上新增 `POST /api/v1/history/transfer`（整理历史外部登记），v3.2.14 新增 `HEAD /api/v1/mediaserver/stream`。只比路径集合会漏掉这类变化。
@@ -72,12 +75,13 @@
 | v3.2.18 作 live、v3.2.18 作基线（自比对照） | 114 | 0 | 0 | 221 | false |
 | **v3.3.0 作 live、v3.2.18 作基线（本次增量）** | 114 | **0** | **0** | 222 | **false** |
 | v3.3.1 作 live、v3.3.0 作基线（热修复复核） | 114 | 0 | 6 | 222 | **true** |
+| **v3.3.2 作 live、v3.3.1 作基线（本轮增量）** | 114 | **0** | **8** | 239 | **true** |
 
-结论：**v3.3.0 相对 v3.2.18 的整理/存储变化，契约检查判为兼容，不会红。** 与存储/整理相关的发现共 20 条，全部是 `unusedEndpoint`（TV 没有使用的整理类接口），属于 info 级。v3.3.1 则新增 `MetaInfo.content_variant` 等可选字段，被判 6 条 review，属于需要人工确认的变化。
+结论：**v3.3.0 相对 v3.2.18 的整理/存储变化，契约检查判为兼容，不会红。** 与存储/整理相关的发现共 20 条，全部是 `unusedEndpoint`（TV 没有使用的整理类接口），属于 info 级。v3.3.1 则新增 `MetaInfo.content_variant` 等可选字段，被判 6 条 review，属于需要人工确认的变化。v3.3.2 的 8 条 review 全部是订阅归属字段，按已裁决的例外处理。
 
 这说明契约检查只能抓住"破坏性"改动——路径消失、必有参数新增、类型/可空性反转。像 `storage` 从"类型"扩展为"实例 ID 或旧类型别名"这种**向后兼容的语义扩展**，schema 上仍然成立，检查器没有理由报错。
 
-仓库里提交的基线已刷新到 **v3.3.1**（由 `--tag v3.3.1` 生成后按紧凑单行格式保存，2026-12-06；JSON 结构与 `.upstream-contracts/openapi-v3.3.1.json` 完全一致，因去掉空白分隔字节 sha256 与清单不同），默认对照对象就是它。刷新前用旧基线（v3.0.8）重放得到的 4 个 failure 与 85 个 review（路径匹配修复后为 1 个 failure 与 84 个 review）已逐类裁决，记录在 `docs/upstream-openapi-baseline-review.md`。旧基线停在 2026-10-23 的 v3.0.8，跨了十几个版本才刷新一次，因此会产生大量相对旧基线的累积发现——这正是要按版本推进基线的原因。以后登记新版本时，用最新快照替换 `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`，并同步 `OpenAPIContractOfflineTests` 里钉住的基线版本号。
+仓库里提交的基线已刷新到 **v3.3.2**（由 `--tag v3.3.2` 生成后按紧凑单行格式保存，2026-12-08；JSON 结构与 `.upstream-contracts/openapi-v3.3.2.json` 完全一致，因去掉空白分隔字节 sha256 与清单不同），默认对照对象就是它。刷新前用旧基线（v3.0.8）重放得到的 4 个 failure 与 85 个 review（路径匹配修复后为 1 个 failure 与 84 个 review）已逐类裁决，记录在 `docs/upstream-openapi-baseline-review.md`。旧基线停在 2026-10-23 的 v3.0.8，跨了十几个版本才刷新一次，因此会产生大量相对旧基线的累积发现——这正是要按版本推进基线的原因。以后登记新版本时，用最新快照替换 `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`，并同步 `OpenAPIContractOfflineTests` 里钉住的基线版本号。本轮 v3.3.2 相对 v3.3.1 的 8 条 review 全部是 `ownership_pending`/`ownership_revision` 新增字段，已按 TV 不声明、后端禁止公共写入裁决。
 
 ## 重跑
 

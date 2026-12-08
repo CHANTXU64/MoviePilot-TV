@@ -28,7 +28,7 @@ python3 scripts/dump-upstream-openapi.py --diff v3.2.18 v3.3.0 --filter storage
 - 前置条件：本地 `../MoviePilot` 有 `.venv` 或 `venv`，且能借到一个 `app/application/site/sites.*.so`（该模块是 Cython 编译产物，git 里只有 `.pyi`）。它只影响运行期逻辑，不参与路由与 schema 定义。
 - `--diff` 比较路径、方法、`components` 全部子项（含安全方案、公共参数、请求体）和顶层 `security`；只忽略处在 schema 关键字位置的展示元数据（`description`/`title`/`examples` 等），报路径与方法的新增/移除、类型/可空/必填/默认值和 `deprecated` 变化；`properties` 里同名的业务字段照常比较。`--filter` 按对象名（路径/`schema`/组件名）过滤，不看属性名，启用时跳过顶层 `security`。加了 `--fail-on-difference` 时存在结构差异就以 1 退出，可用于脚本或 CI。
 - 边界：这只能证明**接口定义层**是否兼容。语义层面的坑（例如同类型多实例存储下旧代码落错实例）不会体现在 schema 里，仍要靠版本门禁或行为用例判断。
-- 已生成的逐版差异见 `docs/upstream-openapi-matrix.md`。仓库里的契约基线已刷新到 v3.3.1；再登记新版本时用最新快照替换 `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`，并同步 `OpenAPIContractOfflineTests` 里钉住的版本号。
+- 已生成的逐版差异见 `docs/upstream-openapi-matrix.md`。仓库里的契约基线已刷新到 v3.3.2；再登记新版本时用最新快照替换 `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`，并同步 `OpenAPIContractOfflineTests` 里钉住的版本号。
 
 ## 远端兼容清单
 
@@ -86,8 +86,11 @@ python3 scripts/dump-upstream-openapi.py --diff v3.2.18 v3.3.0 --filter storage
 | v3.2.18 | ec3887f6ce94308e6fab131318f21ea1256dea5a | v3.2.18 | 音乐艺人规范名与稳定别名、原生通行密钥协议与迁移、插件默认侧栏权限（先收紧后回退）、SMB 同名覆盖重命名、TriMeMedia 图片鉴权、订阅活动无归属回收与完成/删除竞态修复。TV 已用接口与写回字段未变，通行密钥无 TV 入口 |
 | v3.3.0 | 22de9825a2f700e3fa56217eec10420a4675c6e7 | v3.3.0 | 存储全链路改为多实例并以实例 ID 为准（旧类型别名等价配置首实例），正在观看与媒体库列表严格使用个人绑定令牌、允许无密码绑定，新增 `/mediaserver/chapter-image`、`/storage/instances`、`/mcp/keys`，代理流透传客户端 UA、推送通知带来源图标、工作流分享缓存 60s TTL。TV 已改用实例引用提交整理目标并同步转移历史显示；新增接口无 TV 入口 |
 | v3.3.1 | b7ceb95d48e3b3bb8f44b9f69d63cb1f0fdb3c74 | v3.3.1 | 存储快照别名校验修正、非 ASCII 类型补确定性实例 ID，整理前解析存储别名；`/media/status` 增加 TMDB 关系回退；`MetaInfo` 新增可选 `content_variant`；用户全局设置新增 `APP_RESOURCE_SEARCH_ENABLE`；其余为订阅/搜索/识别性能修复。TV 已用接口与字段未变 |
+| v3.3.2 | 44f966f8e2ce125f21e26b68ea8e7156603bf91f | v3.3.2 | 订阅归属改为按 `owner_identity` 核对并新增 `/subscribe/ownership/*` 与 Web 确认入口，旧订阅回填不上时非管理员暂不可见；通知渠道/授权配置重构；整理队列新增 `/transfer/queue/all`；`MUSIC_ENABLE` 过滤音乐来源，WebPush 订阅请求体改为 `WebPushSubscription`。TV 已用接口与字段未变，新增字段可选 |
 
 v3.2.10 的源码核对以当前 v3.2.9 标签 `b186df432` 为基准；表中 v3.2.9 的 `195747fae` 是首次登记时的标签提交，官方后来前移，差异见上文单集试看说明。同理，表中 v3.3.0 的 `22de9825a` 为 2026-12-03 首次登记时的标签提交，官方后来前移至 `39e6617a9`（纳入了 9 个后续修复/维护提交，包含下节 v3.3.1 记录的存储别名修正、`/media/status` 回退与 `APP_RESOURCE_SEARCH_ENABLE`，未改变 TV 已用 HTTP 契约；`docs/upstream-openapi-manifest.json` 记录的是前移后的 `39e6617a9`；若后续按版本门禁接入 `APP_RESOURCE_SEARCH_ENABLE`，仍须以 `v3.3.1` 为起点以兼容早期 `v3.3.0` 构建）。
+
+v3.3.1 的标签也被上游前移：首次登记的 `b7ceb95d4` 现在指向 `2990dc7b3`，相隔 198 个提交（114 个合并），`version.py` 的 `FRONTEND_VERSION` 从 `v3.3.1` 变为 `v3.3.2`。这些提交属于 v3.3.2 的发布内容，不是 v3.3.1 的修补；本轮核对以首次登记提交 `b7ceb95d4` 为起点全量覆盖。若日后把前移区间内的新能力（订阅归属确认、音乐总开关、整理队列批量停止）接成门禁，起始版本必须定为 `v3.3.2`，不能写成 `v3.3.1`。
 
 订阅数据结构（`app/schemas/subscribe.py`）在 v3.0.4 到 v3.1.0 之间一致。保存订阅的写回规则写在 `SubscriptionWriteDTO.swift` 的注释和 `docs/subscription-compatibility-checklist.md` 中。
 
@@ -366,6 +369,21 @@ v3.1.2 与 v3.1.2-1 均精确登记为兼容，配套 Web 均为 v3.1.2。TV 在
 - **验证边界**：契约部分为源码对照，未运行真实后端兼容测试。
 
 **登记验证**：在 tvOS 27.2 Simulator 上运行 `scripts/test-tvos.py --runtime 27.2 --only-testing MoviePilot-TV-Tests/SystemVersionInfoTests --only-testing MoviePilot-TV-Tests/AppUpdateTests --only-testing MoviePilot-TV-Tests/CompatibilityManifestTests --only-testing MoviePilot-TV-Tests/CompatibilityManifestServiceTests --only-testing MoviePilot-TV-Tests/ReorganizeViewModelTests --only-testing MoviePilot-TV-Tests/EpisodePlaybackTests`，6 个套件共 103 个用例 0 失败。本轮按用户要求直接推送，未运行 `--full` 三版本矩阵；未连真实后端、未做 UI 视觉验收。
+
+### v3.3.1 → v3.3.2 核对范围与边界
+
+对照官方后端 [b7ceb95d4...v3.3.2](https://github.com/jxxghp/MoviePilot/compare/b7ceb95d4...v3.3.2)（自首次登记提交起的实际范围，203 个提交；其中 `v3.3.1` 标签前移区间 198 个提交、114 个合并）及 Web [3db5e9f6...dca773e3](https://github.com/jxxghp/MoviePilot-Frontend/compare/3db5e9f6...dca773e3)（18 个提交）。后端目标提交 `44f966f8e2ce125f21e26b68ea8e7156603bf91f`，Web 起点 `3db5e9f6aa41da5e13ca8267371196732e0ab6aa`、目标提交 `dca773e386c7697beb4384769ff57109666c2021`。核对时点 2026-12-08。
+
+- **认证与权限**：新增通知渠道/连接/凭据/规则与授权批量接口（`/notification/channels/*`、`/authorization/batch`）。订阅归属改为后端按 `owner_identity` 核对，新增 `GET /subscribe/ownership/accounts` 与 `PUT /subscribe/ownership/{kind}/{record_id}`；迁移 `62c91ad8b057` 只把用户名能唯一映射到单个本地账号的旧记录回填，回填不上的旧订阅对非管理员暂不可见，直到管理员在 Web 确认归属。TV 不调用消息、通知、授权和归属确认接口；订阅列表路径与字段未变，新增的 `ownership_pending`/`ownership_revision` 是可选响应字段，TV 模型未声明，解码时忽略。非管理员历史订阅暂时不可见与 Web 行为一致，按上游设计接受。
+- **订阅写回**：`ownership_pending`/`ownership_revision` 列入 `PUBLIC_WRITE_EXCLUDED_FIELDS`，公共创建/更新接口不接受写入；TV 的 `SubscriptionWriteDTO` 不发送这两个字段，`PUT /subscribe/` 请求体新增字段为可选。
+- **整理与存储**：`/transfer/queue` 形状未变；新增 `DELETE /transfer/queue/all`，`GET /transfer/queue/page` 增加可选 `pending_total`（`TransferQueuePageData`）；TV 仍只用 `/transfer/queue` 的既有字段，未跟进批量停止。
+- **媒体与设置**：`MediaServerItemDetail` 新增可选 `part_count`/`parts`（TV 不调用该详情接口）；`MUSIC_ENABLE` 关闭后 `/media/source`、`/recommend/source`、`/mediaserver/library` 过滤音乐类型，TV 只取影视来源；`/system/setting/Notifications` 改走渠道配置兼容层，TV 读取的 `public/*`、`MediaServers`、`UserFilterRuleGroups` 等设置未变。WebPush 订阅请求体由 `Subscription` 改为 `WebPushSubscription`/`WebPushKeys`，TV 不调用 `/message/*`。
+- **Web 配套**：v3.3.2 的 18 个 Web 提交包括渠道设置与通知规则重构、音乐总开关、深色主题、整理队列“全部停止”、订阅活动日期显示修正和订阅归属确认弹窗；这些页面没有 TV 对应入口。Web 普通账号同样按 `ownership_pending` 过滤，归属确认由管理员在 Web 完成。
+- **必须修与候选**：必须修 = 无。功能候选 = 无新增必跟项；新增能力均为 Web/管理员侧或后端内部，TV 现有入口不变。
+- **`compatibility.json`**：追加到 `0.100.0` 段。`v0.100.0` 标签（`d704b7a1`）存在，该段原本已包含 `v3.3.1`；对照标签源码，`v0.100.0` 的订阅写回、`/transfer/queue`、媒体服务器等 TV 生产代码没有为 v3.3.2 改动过（标签之后只有播放器、设置文案与 v3.3.1 登记等无关提交），发布版不依赖本轮未发布的 TV 改动。
+- **验证边界**：契约部分为源码与 OpenAPI 对照；`UpstreamContractSnapshotTests` 对 v3.3.2 快照报 0 failure、8 条 `newWritableField`（全部是归属字段，已按“TV 不声明、后端禁止公共写入”裁决）、20 条覆盖缺口、239 条信息；未运行真实后端兼容测试，未做 UI 视觉验收。
+
+**登记验证**：`python3 scripts/test-tvos.py --full --runtime 27.2 --skip-top-shelf` 执行 3063 个用例、1 个跳过、0 失败（跳过的是未提供 `MOVIEPILOT_COMPAT_UPSTREAM_SNAPSHOT` 的上游快照用例；契约检查已用 v3.3.2 快照单独跑过）；未连真实后端、未做 UI 视觉验收。
 
 ## v2 后端协议适配（v2.15.6）
 
