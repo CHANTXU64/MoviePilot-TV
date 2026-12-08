@@ -262,8 +262,10 @@ final class AetherPlayer {
     guard let engine else { return }
     // 应用自己不放别的声音：停止播放时交还音频会话，功放不会一直循环最后一帧 Atmos。
     engine.deactivatesAudioSessionOnStop = true
-    // 关闭持续的字幕提前预读，避免重复读取远端文件。文字靠主读取，跳转可能错过落点前已开始的那句。
-    // PGS 等图片轨仍会在起播和跳转落点补读，远端可能为此额外传输一个 32 MiB 的 Range。
+    // 字幕偏移前后各能调到 `subtitleOffsetLimit` 秒。往后调只需要身后已有的字幕，不额外读取；
+    // 往前调要靠引擎的前向预读先把字幕解码出来，而那个读器会把远端片源再读一遍，
+    // 所以起播时按单向声明，等用户真的往负偏移调时再由 `setSubtitleDelay` 临时打开（见那里的说明）。
+    // 图片轨（PGS 等）在起播和跳转落点仍会补读一次，远端可能为此额外传输一个 32 MiB 的 Range。
     engine.maximumSubtitleDelaySeconds = Self.subtitleOffsetLimit
     engine.maximumSubtitleAdvanceSeconds = 0
     subscribe(to: engine, signals: signals ?? EngineSignals(engine))
@@ -336,6 +338,9 @@ final class AetherPlayer {
     // 上一条目的就绪和播完状态不留给新条目。
     setStatus(.loading)
     subtitles.reset()
+    // 换集走原位交接时引擎尚未执行 `stopInternal`，图片字幕若正处于负延迟，这里会短暂触发一次落点补读，
+    // 随后立刻被下面异步 `engine.load` 取消；必须在 `engine.load` 自动选字幕前清零，避免新条目继续前向预读。
+    resetSubtitleAdvance()
     audioDelay = 0
     hasDroppedAudio = false
     resolveSeekWaiter(false)
@@ -376,6 +381,9 @@ final class AetherPlayer {
     resolveSeekWaiter(false)
     subtitles.reset()
     engine?.stop(resetDisplayCriteria: !keepsDisplayMode, finalTeardown: !keepsDisplayMode)
+    // 放在引擎停止之后：图片字幕正处于负延迟时，先清零会同步触发引擎从前向预读重建为落点补读，
+    // 刚起一个后台任务又立刻被停止。
+    resetSubtitleAdvance()
   }
 
   /// 换条目：停住当前画面，交给下一次载入原位替换。原生解码（`VideoRoute.loopback`/`.remoteBypass`）旧画面保留到新条目就绪、不出黑帧；
@@ -414,9 +422,33 @@ final class AetherPlayer {
     engine?.setAudioDelay(clamped)
   }
 
-  /// 字幕偏移（秒），正数让字幕晚出。只改应用自己绘制的时间，不重载。
+  /// 字幕延迟（秒），正数让字幕晚出。字幕仍由应用自己按片源时间绘制，调这个值不会重载片源。
+  ///
+  /// 往前调（负数）要引擎提前解码出还没播到的字幕：设 `maximumSubtitleAdvanceSeconds` 会立刻开启
+  /// 前向预读（引擎在 `didSet` 里同步）。**只要负延迟保持不放回，这次播放剩余的时间里远端片源
+  /// 都会被并发多读一遍**，不是一次性的代价；调回 0 或正数才停。文字字幕此后仍由主读取器提供，
+  /// 停掉的是前向预读；图片轨（PGS 等）会在调回当下立刻按当前位置重建一次 15 秒落点补读，之后退回
+  /// 「每次跳转落点补读 15 秒」的角色，也不是零成本。刚拖到负值的头几句仍可能要等读器追上。
   func setSubtitleDelay(_ seconds: Double) {
-    subtitles.delay = min(max(seconds, -Self.subtitleOffsetLimit), Self.subtitleOffsetLimit)
+    let clamped = min(max(seconds, -Self.subtitleOffsetLimit), Self.subtitleOffsetLimit)
+    subtitles.delay = clamped
+
+    let advance = clamped < 0 ? Self.subtitleOffsetLimit : 0
+    if engine?.maximumSubtitleAdvanceSeconds != advance {
+      engine?.maximumSubtitleAdvanceSeconds = advance
+    }
+  }
+
+  /// 延迟随条目回到 0：换集、退出时把为负延迟打开的前向预读停掉，否则下一次载入会继续多读一遍远端片源。
+  private func resetSubtitleAdvance() {
+    if engine?.maximumSubtitleAdvanceSeconds != 0 {
+      engine?.maximumSubtitleAdvanceSeconds = 0
+    }
+  }
+
+  /// 测试用：当前向引擎声明的字幕前向预读窗口（秒）。
+  var subtitleAdvanceSecondsForTesting: Double? {
+    engine?.maximumSubtitleAdvanceSeconds
   }
 
   func selectAudioTrack(_ id: Int) {

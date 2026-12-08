@@ -283,8 +283,18 @@ extension VideoPlayer {
 
             if !isCompact {
                 // 大屏按标签和面板的实际尺寸定高（见 `PlayerPanelLayout`）。
+                // 字幕延迟面板按实际视频画面动态抬高，把有效画面底部的字幕让出来（见 `avoidsBottomSubtitles`）。
+                let extra: CGFloat = if viewState.selectedSupplement?.avoidsBottomSubtitles == true {
+                    PlayerPanelLayout.subtitleAvoidanceExtraHeight(
+                        in: view.bounds.size,
+                        videoSize: videoSize(),
+                        aspectFillBehavior: viewState.aspectFillBehavior
+                    )
+                } else {
+                    0
+                }
                 let height = viewLayout.isLarge
-                    ? PlayerPanelLayout.expandedHeight(bottomInset: viewLayout.edgePadding)
+                    ? PlayerPanelLayout.expandedHeight(bottomInset: viewLayout.edgePadding) + extra
                     : 200 + viewLayout.edgePadding * 2
                 return min(availableHeight, height)
             }
@@ -319,6 +329,11 @@ extension VideoPlayer {
             didSet {
                 supplementHeightAnchor?.constant = supplementHeight
             }
+        }
+
+        /// 测试用：当前补充面板容器的目标高度（点）。
+        var supplementHeightForTesting: CGFloat {
+            supplementHeight
         }
 
         private var supplementOffset: CGFloat = 0 {
@@ -576,6 +591,7 @@ extension VideoPlayer {
             setupOnLoadViews()
             setupOnLoadConstraints()
             observeSupplementInteraction()
+            observeSubtitleAvoidanceLayout()
 
             let gesture = UITapGestureRecognizer(target: self, action: #selector(handleMenuEnded))
             gesture.allowedPressTypes = [NSNumber(value: UIPress.PressType.menu.rawValue)]
@@ -870,6 +886,7 @@ extension VideoPlayer {
         }
 
         private var supplementInteractionObservation: ObservationToken?
+        private var subtitleAvoidanceObservation: ObservationToken?
 
         /// 原版在 tvOS 26 的 `updateProperties()` 里同步；这里在可见元素变化时同步。
         private func observeSupplementInteraction() {
@@ -877,6 +894,24 @@ extension VideoPlayer {
                 self?.viewState.visibleElements.contains(.supplements) ?? false
             } onChange: { [weak self] isVisible in
                 self?.supplementContainerView.isUserInteractionEnabled = isVisible
+            }
+        }
+
+        /// 打开字幕延迟面板期间，如果视频尺寸刚读出或画面填充模式改变，同步更新避让高度。
+        private func observeSubtitleAvoidanceLayout() {
+            subtitleAvoidanceObservation = ObservationToken { [weak self] in
+                guard let self else { return (CGSize.zero, ViewState.AspectFillBehavior.fit) }
+                return (self.videoSize(), self.viewState.aspectFillBehavior)
+            } onChange: { [weak self] _ in
+                guard let self,
+                      self.viewState.isPresentingSupplement,
+                      self.viewState.selectedSupplement?.avoidsBottomSubtitles == true
+                else { return }
+
+                let targetHeight = self.supplementContainerOffset()
+                if abs(self.supplementHeight - targetHeight) > 0.5 {
+                    self.presentSupplementContainer(true)
+                }
             }
         }
 

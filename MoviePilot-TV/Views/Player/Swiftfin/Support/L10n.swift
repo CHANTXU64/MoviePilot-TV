@@ -20,9 +20,9 @@ nonisolated enum L10n {
     static let audio = "音频"
     static let audioBitrate = "音频码率"
     static let audioCodec = "音频编码"
+    static let audioDelay = "音频延迟"
     static let audioDropped = "此片源的音频无法播放，可尝试其他版本或媒体服务器 App。"
     static let audioDroppedWithTracks = "当前音频无法播放，可在「音频」菜单切换音轨。"
-    static let audioOffset = "音频偏移"
     static let audioSampleRate = "音频采样率"
     static let auto = "自动"
     static let bitrate = "比特率"
@@ -88,7 +88,7 @@ nonisolated enum L10n {
     static func seasonAndEpisode(_ p1: Any, _ p2: Any) -> String {
         String(format: "第 %1$@ 季第 %2$@ 集", String(describing: p1), String(describing: p2))
     }
-    static let secondarySubtitleOffset = "辅助字幕偏移"
+    static let secondarySubtitleDelay = "辅助字幕延迟"
     static let secondarySubtitles = "辅助字幕"
     static let session = "详情"
     static let showOnSkipBack = "向后跳转时显示"
@@ -100,7 +100,7 @@ nonisolated enum L10n {
     static func streamInfoWithMethod(_ p1: Any) -> String {
         String(format: "%@ 信息", String(describing: p1))
     }
-    static let subtitleOffset = "字幕偏移"
+    static let subtitleDelay = "字幕延迟"
     static let subtitleTrack = "轨道"
     static let subtitles = "字幕"
     static let system = "跟随系统"

@@ -2,6 +2,7 @@ import enum AetherEngine.AudioDelivery
 import struct AetherEngine.SeekEvent
 import Combine
 import CoreGraphics
+import Observation
 import SwiftUI
 import XCTest
 
@@ -148,11 +149,153 @@ final class InAppPlaybackModelTests: XCTestCase {
       XCTAssertEqual(presentation.snapshot?.texts.map(\.id), [2], "结束时间不含在内")
 
       presentation.delay = 2
-      XCTAssertEqual(presentation.snapshot?.texts.map(\.id), [1], "字幕偏移 +2 秒：12 秒时显示 10 秒那句")
+      XCTAssertEqual(presentation.snapshot?.texts.map(\.id), [1], "字幕延迟 +2 秒：12 秒时显示 10 秒那句")
+      presentation.update(time: 9)
+      presentation.delay = -1
+      XCTAssertEqual(presentation.snapshot?.texts.map(\.id), [1], "字幕延迟 -1 秒：9 秒时提前显示 10 秒那句")
       presentation.reset()
       XCTAssertNil(presentation.snapshot, "换条目时清空")
       presentation.update(time: 11)
       XCTAssertNil(presentation.snapshot, "清空后没有字幕可显示")
+    }
+  }
+
+  /// 只断言交给引擎的前向预读窗口（`maximumSubtitleAdvanceSeconds`）在各时机设对；
+  /// 设值后引擎是否真的开始或停止读取由 AetherEngine 自己的测试覆盖，这里不起播真实片源。
+  @MainActor
+  func testSubtitleAdvanceReachIsDeclaredOnlyForNegativeDelayAndResetsOnStopAndLoad() throws {
+    let player = AetherPlayer()
+    defer { player.stop() }
+    let item = MediaPlayerItem(
+      baseItem: BaseItemDto(id: "m1"),
+      source: ServerMediaSource(id: "src1", container: "mkv"),
+      player: player,
+      startSeconds: 0)
+
+    XCTAssertEqual(try XCTUnwrap(player.subtitleAdvanceSecondsForTesting), 0, "起播前不开启前向预读")
+
+    item.subtitleOffset = .milliseconds(1500)
+    XCTAssertEqual(player.subtitles.delay, 1.5, accuracy: 0.0001)
+    XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, 0, "正延迟只需要身后已解码的字幕，不开启前向预读")
+
+    item.subtitleOffset = .milliseconds(-500)
+    XCTAssertEqual(player.subtitles.delay, -0.5, accuracy: 0.0001)
+    XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, AetherPlayer.subtitleOffsetLimit, "负延迟开启前向预读")
+
+    item.subtitleOffset = .milliseconds(-8000)
+    XCTAssertEqual(player.subtitles.delay, -AetherPlayer.subtitleOffsetLimit, accuracy: 0.0001)
+    XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, AetherPlayer.subtitleOffsetLimit)
+
+    item.subtitleOffset = .zero
+    XCTAssertEqual(player.subtitles.delay, 0, accuracy: 0.0001)
+    XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, 0, "调回 0 立刻关闭前向预读")
+
+    item.subtitleOffset = .milliseconds(-1000)
+    XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, AetherPlayer.subtitleOffsetLimit)
+    player.stop()
+    XCTAssertEqual(player.subtitles.delay, 0, accuracy: 0.0001)
+    XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, 0, "停止播放时关闭前向预读")
+
+    item.subtitleOffset = .milliseconds(-1000)
+    XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, AetherPlayer.subtitleOffsetLimit)
+    let nextURL = try XCTUnwrap(URL(string: "http://127.0.0.1:1/next.mkv"))
+    player.load(nextURL, startTime: nil)
+    XCTAssertEqual(player.subtitles.delay, 0, accuracy: 0.0001)
+    XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, 0, "载入新条目时关闭前向预读")
+  }
+
+  @MainActor
+  func testSubtitleDelaySupplementAvoidsBottomSubtitlesAndScalesForLetterboxVideo() {
+    let subtitle = PlaybackAdjustmentSupplement.subtitleOffset
+    let secondarySubtitle = PlaybackAdjustmentSupplement.secondarySubtitleOffset
+    let audio = PlaybackAdjustmentSupplement.audioOffset
+    let speed = PlaybackAdjustmentSupplement.playbackSpeed(range: 0.5 ... 2)
+
+    XCTAssertGreaterThan(PlayerPanelLayout.subtitleOffsetExtraHeight, 0)
+    XCTAssertTrue(subtitle.avoidsBottomSubtitles)
+    XCTAssertTrue(secondarySubtitle.avoidsBottomSubtitles)
+    XCTAssertFalse(audio.avoidsBottomSubtitles)
+    XCTAssertFalse(speed.avoidsBottomSubtitles)
+
+    XCTAssertEqual(subtitle.displayTitle, L10n.subtitleDelay)
+    XCTAssertEqual(secondarySubtitle.displayTitle, L10n.secondarySubtitleDelay)
+    XCTAssertEqual(audio.displayTitle, L10n.audioDelay)
+    XCTAssertEqual(VideoPlayerActionButton.subtitleOffset.displayTitle, L10n.subtitleDelay)
+    XCTAssertEqual(VideoPlayerActionButton.audioOffset.displayTitle, L10n.audioDelay)
+
+    let viewport = CGSize(width: 1920, height: 1080)
+    let base = PlayerPanelLayout.subtitleOffsetExtraHeight
+
+    XCTAssertEqual(
+      PlayerPanelLayout.subtitleAvoidanceExtraHeight(in: viewport, videoSize: CGSize(width: 1920, height: 1080)),
+      base, accuracy: 0.01, "16:9 全幅沿用基准额外高度")
+    XCTAssertEqual(
+      PlayerPanelLayout.subtitleAvoidanceExtraHeight(in: viewport, videoSize: CGSize(width: 1440, height: 1080)),
+      base, accuracy: 0.01, "4:3 画面底边与屏幕齐平，不额外多抬")
+    XCTAssertEqual(
+      PlayerPanelLayout.subtitleAvoidanceExtraHeight(in: viewport, videoSize: .zero),
+      base, accuracy: 0.01, "还没读到视频尺寸时回退基准值")
+
+    // 2.39:1（1920×803）在适应画面下有效画面落在 y=138.5..941.5，字幕底边上移 124.65pt。
+    let scopeExtra = PlayerPanelLayout.subtitleAvoidanceExtraHeight(
+      in: viewport, videoSize: CGSize(width: 1920, height: 803))
+    XCTAssertEqual(scopeExtra, base + 124.65, accuracy: 0.2, "2.39:1 宽银幕叠加字幕底边相对全屏的上移量")
+    XCTAssertLessThan(
+      PlayerPanelLayout.expandedHeight(bottomInset: ViewLayout.platformDefault.edgePadding) + scopeExtra,
+      viewport.height - ViewLayout.platformDefault.edgePadding,
+      "2.39:1 抬高后容器仍落在顶部安全区内")
+
+    // 1.85:1（1920×1038）只按实际黑边略微抬高。
+    let flatExtra = PlayerPanelLayout.subtitleAvoidanceExtraHeight(
+      in: viewport, videoSize: CGSize(width: 1920, height: 1038))
+    XCTAssertEqual(flatExtra, base + 18.9, accuracy: 0.2)
+
+    // 宽银幕切到填充模式后画面铺满屏高，不再按黑边多抬。
+    XCTAssertEqual(
+      PlayerPanelLayout.subtitleAvoidanceExtraHeight(
+        in: viewport, videoSize: CGSize(width: 1920, height: 803), aspectFillBehavior: .fill),
+      base, accuracy: 0.01, "填充模式没有上下黑边，回归基准高度")
+  }
+
+  /// 进度条拖到接近或到达片尾时，进度填充宽 `width * progress + height` 不能反过来撑宽整条轨道。
+  @MainActor
+  func testCapsuleProgressViewStyleKeepsTrackWidthAtAndNearEnd() async throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+
+    for (label, progress, secondary, neutral) in [
+      ("片尾前 98%", 0.98, nil as Double?, nil as Double?),
+      ("片尾 100%", 1.0, nil as Double?, nil as Double?),
+      ("拖动预览到 100%", 0.5, 1.0 as Double?, nil as Double?),
+      ("双向滑杆满幅", 1.0, nil as Double?, 0.5 as Double?),
+    ] {
+      var measuredWidths: [CGFloat] = []
+      let view = ProgressView(value: progress, total: 1)
+        .progressViewStyle(
+          CapsuleProgressViewStyle(
+            secondaryProgress: secondary,
+            cornerStyle: .round,
+            tickProgress: neutral,
+            neutralProgress: neutral
+          )
+        )
+        .onGeometryChange(for: CGFloat.self, of: \.size.width) { width in
+          measuredWidths.append(width)
+        }
+        .frame(width: 800, height: 20)
+
+      let host = UIHostingController(rootView: view)
+      let window = UIWindow(windowScene: scene)
+      window.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+      window.rootViewController = host
+      window.makeKeyAndVisible()
+      host.view.layoutIfNeeded()
+      try await Task.sleep(for: .milliseconds(300))
+      host.view.layoutIfNeeded()
+      window.isHidden = true
+      window.rootViewController = nil
+
+      let maxWidth = try XCTUnwrap(measuredWidths.max(), "\(label) 应测量到轨道宽度")
+      XCTAssertEqual(maxWidth, 800, accuracy: 0.5, "\(label) 轨道宽度不得超出提议宽度 800（实测 \(measuredWidths.suffix(5))）")
     }
   }
 
@@ -7431,6 +7574,91 @@ extension PlaybackCoordinatorTests {
     coordinator.endCurrentSession()
     // 起播上报了开始、退出排进了停止和写回：发完再结束，免得请求落到后面的用例里。
     await reporter.waitForQueued()
+  }
+
+  @MainActor
+  @Observable
+  fileprivate final class VideoSizeBox {
+    nonisolated deinit {}
+    var size: CGSize = .zero
+  }
+
+  /// 字幕延迟面板打开时按实际视频尺寸抬高；起播后刚读出宽银幕尺寸、切换填充/适应画面时容器自动跟着更新，切回其他面板时回落。
+  func testSubtitleDelayContainerUpdatesHeightWithVideoSizeAndAspectFill() async throws {
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: "lan.playback-tests.local"))]"
+      $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+      $0.items = ["lan.playback-tests.local|m1": Self.movie()]
+      $0.playbackInfo =
+        #"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src1","Container":"mkv","Protocol":"File","RunTimeTicks":72000000000,"MediaStreams":[]}]}"#
+    }
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+    let session = try XCTUnwrap(coordinator.session)
+    let mediaSession = MediaSession(
+      session: session, onExit: { _ in }, onSwitchItem: { _, _, _, _, completion in completion(.discarded) })
+    defer {
+      mediaSession.stop()
+      coordinator.endCurrentSession()
+    }
+
+    let box = VideoSizeBox()
+    let viewState = VideoPlayer.ViewState()
+    let container = VideoPlayer.UIContainerViewController(
+      viewState: viewState,
+      mediaSession: mediaSession,
+      videoSize: { box.size },
+      player: { _ in Color.black.eraseToAnyView() },
+      playbackControls: Color.clear.eraseToAnyView()
+    )
+
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let window = UIWindow(windowScene: scene)
+    window.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+    window.rootViewController = container
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+    }
+    container.view.layoutIfNeeded()
+    // 等 `viewDidAppear` 完成 `setupPlayerView()`（生产中在这之前有 `initialHitBlockView` 拦截交互）。
+    try await Task.sleep(for: .milliseconds(50))
+
+    let baseExpanded = PlayerPanelLayout.expandedHeight(bottomInset: ViewLayout.platformDefault.edgePadding)
+    let baseSubtitleHeight = baseExpanded + PlayerPanelLayout.subtitleOffsetExtraHeight
+    let scopeSubtitleHeight =
+      baseExpanded
+      + PlayerPanelLayout.subtitleAvoidanceExtraHeight(
+        in: CGSize(width: 1920, height: 1080),
+        videoSize: CGSize(width: 1920, height: 803))
+
+    viewState.presentGuestSupplement(PlaybackAdjustmentSupplement.subtitleOffset)
+    XCTAssertEqual(container.supplementHeightForTesting, baseSubtitleHeight, accuracy: 0.5, "尺寸未就绪先按 16:9 基准抬高")
+
+    XCTAssertEqual(scopeSubtitleHeight - baseExpanded, 239.15, accuracy: 0.2, "2.39:1 额外高度 = 基准 114.5 + 黑边上移 124.65")
+
+    // ObservationToken 在下一轮主线程才送达变化，轮询到目标高度或超时。
+    func waitForHeight(_ target: CGFloat) async throws {
+      for _ in 0 ..< 20 where abs(container.supplementHeightForTesting - target) > 0.5 {
+        try await Task.sleep(for: .milliseconds(25))
+      }
+    }
+
+    box.size = CGSize(width: 1920, height: 803)
+    try await waitForHeight(scopeSubtitleHeight)
+    XCTAssertEqual(container.supplementHeightForTesting, scopeSubtitleHeight, accuracy: 0.5, "读出 2.39:1 宽银幕尺寸后自动抬高")
+
+    viewState.fillVideo()
+    try await waitForHeight(baseSubtitleHeight)
+    XCTAssertEqual(container.supplementHeightForTesting, baseSubtitleHeight, accuracy: 0.5, "切到填充画面后没有黑边，回到 16:9 基准")
+
+    viewState.fitVideo()
+    try await waitForHeight(scopeSubtitleHeight)
+    XCTAssertEqual(container.supplementHeightForTesting, scopeSubtitleHeight, accuracy: 0.5, "切回适应画面后重新按黑边抬高")
+
+    viewState.presentGuestSupplement(PlaybackAdjustmentSupplement.audioOffset)
+    XCTAssertEqual(container.supplementHeightForTesting, baseExpanded, accuracy: 0.5, "切到音频延迟后回落到常规面板高度")
   }
 
   /// 播放界面上的章节：「章节」面板（不显示时为 nil）和播放界面持有的章节列表。

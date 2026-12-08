@@ -70,11 +70,11 @@ struct StillCard<Item: Poster>: View {
   private var still: some View {
     ZStack(alignment: .bottomLeading) {
       // 图片盖在玻璃和图标上面：加载出来之前、没有图或加载失败时露出玻璃和图标。
-      PlayerGlassBackground(shape: RoundedRectangle(cornerRadius: EpisodeCardLayout.stillCornerRadius))
       Image(systemName: item.systemImage)
         .font(.title3)
         .foregroundStyle(.secondary)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .playerGlass(in: RoundedRectangle(cornerRadius: EpisodeCardLayout.stillCornerRadius))
       if let imageURL {
         if item.fitsPosterImage, loadedURL == imageURL {
           Color.black

@@ -6,6 +6,9 @@
 // Copyright (c) 2026 Jellyfin & Jellyfin Contributors
 //
 // 本文件改自 Swiftfin：Shared/Views/VideoPlayer/Components/Toolbar/ActionButtons/SubtitleOffsetActionButton.swift
+// Modifications for MoviePilot-TV are also licensed under MPL-2.0.
+//
+// 修改：按钮文案由「字幕偏移 / 辅助字幕偏移」统一为「字幕延迟 / 辅助字幕延迟」（`L10n.subtitleDelay` / `L10n.secondarySubtitleDelay`）。
 //
 
 import SwiftUI
@@ -28,14 +31,14 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
             } label: {
                 if isInMenu {
                     Label(
-                        L10n.subtitleOffset,
+                        L10n.subtitleDelay,
                         systemImage: VideoPlayerActionButton.subtitleOffset.systemImage
                     )
 
                     Text(mediaSession.playbackItem?.subtitleOffset ?? .zero, format: .playbackOffset)
                 } else {
                     Label(
-                        L10n.subtitleOffset,
+                        L10n.subtitleDelay,
                         systemImage: VideoPlayerActionButton.subtitleOffset.systemImage
                     )
                 }
@@ -44,13 +47,13 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
 
         var body: some View {
             if mediaSession.playbackItem?.supportsSecondarySubtitles == true {
-                Menu(L10n.subtitleOffset, systemImage: VideoPlayerActionButton.subtitleOffset.systemImage) {
+                Menu(L10n.subtitleDelay, systemImage: VideoPlayerActionButton.subtitleOffset.systemImage) {
                     primaryOffsetButton
 
                     Button {
                         viewState.presentGuestSupplement(PlaybackAdjustmentSupplement.secondarySubtitleOffset)
                     } label: {
-                        Text(L10n.secondarySubtitleOffset)
+                        Text(L10n.secondarySubtitleDelay)
 
                         Text(mediaSession.playbackItem?.secondarySubtitleOffset ?? .zero, format: .playbackOffset)
                     }

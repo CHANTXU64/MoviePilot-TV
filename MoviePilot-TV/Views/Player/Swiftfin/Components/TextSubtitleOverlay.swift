@@ -132,7 +132,7 @@ struct TextSubtitleLayer: View {
                         }
                     }
                     .frame(maxWidth: frame.width * SubtitleAnchor.maximumWidthFraction)
-                    .padding(.vertical, frame.height * 0.05)
+                    .padding(.vertical, frame.height * SubtitleAnchor.verticalPaddingFraction)
                     .frame(width: frame.width, height: frame.height, alignment: SubtitleAnchor.frameAlignment(group.alignment))
                     .position(x: frame.midX, y: frame.midY)
                 }
@@ -194,6 +194,8 @@ private struct PositionedCaptionLayout: Layout {
 nonisolated enum SubtitleAnchor {
     /// 字幕最宽占画面宽度的比例。
     static let maximumWidthFraction: CGFloat = 0.9
+    /// 无定位字幕距有效画面上下边的留白比例（文字排版与面板避让共用）。
+    static let verticalPaddingFraction: CGFloat = 0.05
     /// 带 `\pos` 的字幕锚点贴近画面边缘时，至少按这个比例的画面宽度换行。
     static let minimumPositionedWidthFraction: CGFloat = 1.0 / 3
 
