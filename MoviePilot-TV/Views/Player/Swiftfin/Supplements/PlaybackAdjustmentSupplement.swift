@@ -114,8 +114,7 @@ extension PlaybackAdjustmentSupplement {
             id: "PlaybackAdjustment-secondarySubtitleOffset",
             title: L10n.secondarySubtitleDelay,
             keyPath: \.secondarySubtitleOffset,
-            limit: AetherPlayer.subtitleOffsetLimit,
-            avoidsBottomSubtitles: true
+            limit: AetherPlayer.subtitleOffsetLimit
         )
     }
 

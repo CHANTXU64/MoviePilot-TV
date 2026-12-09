@@ -213,7 +213,8 @@ final class InAppPlaybackModelTests: XCTestCase {
 
     XCTAssertGreaterThan(PlayerPanelLayout.subtitleOffsetExtraHeight, 0)
     XCTAssertTrue(subtitle.avoidsBottomSubtitles)
-    XCTAssertTrue(secondarySubtitle.avoidsBottomSubtitles)
+    // 第二字幕面板不可达（`supportsSecondarySubtitles` 恒 false），保持默认不避让。
+    XCTAssertFalse(secondarySubtitle.avoidsBottomSubtitles)
     XCTAssertFalse(audio.avoidsBottomSubtitles)
     XCTAssertFalse(speed.avoidsBottomSubtitles)
 
