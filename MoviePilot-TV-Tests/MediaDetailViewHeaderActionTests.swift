@@ -1104,6 +1104,46 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
     XCTAssertTrue(task.isDirectSubscriptionStatusPending, "取消前已冻结，按钮停在最后一帧")
   }
 
+  /// 在途查询被取消后，「查过至少一次」落成 true：没有冻结值按钮这时就会停转。
+  @MainActor
+  func testReleaseNavigationFreezesPendingSubscriptionWhenCancelledQuerySettles() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DetailHeaderSubscriptionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    let tmdbId = 776_664
+    let gate = DetailHeaderSubscriptionAsyncGate()
+    await DetailHeaderSubscriptionURLProtocol.stub.reset()
+    await DetailHeaderSubscriptionURLProtocol.stub.enqueueResolvedSubscription(
+      tmdbId: tmdbId, id: 7009, waitFor: gate)
+    service.baseURLForTesting = "http://detail-header-subscription-tests.local"
+    configureDetailHeaderSubscriptionAccess(service)
+
+    let detail = MediaInfo(tmdb_id: tmdbId, title: "取消收尾后仍在等", type: "电影")
+    let preloader = service.mediaPreloader
+    defer { preloader.tearDown() }
+    let owner = UUID()
+    let task = try XCTUnwrap(
+      preloader.acquireNavigation(for: detail, owner: owner, startImmediately: false))
+    XCTAssertTrue(task.isDirectSubscriptionStatusPending)
+
+    let check = Task { await task.refreshDirectSubscription(for: detail) }
+    await gate.waitForWaiter()
+    preloader.releaseNavigation(
+      for: detail, owner: owner, stackID: UUID(), size: CGSize(width: 1920, height: 1080))
+
+    // 取消会直接结束这次请求；先等它收尾，再放行门控，避免响应抢在取消前面到达。
+    check.cancel()
+    _ = await check.value
+    await gate.open()
+
+    XCTAssertTrue(task.hasFinishedDirectSubscriptionCheck, "取消收尾确实落定了")
+    XCTAssertTrue(task.isDirectSubscriptionStatusPending, "冻结值让按钮停在最后一帧")
+  }
+
   /// 同一任务还被另一个页面持有时释放其中一个 owner：不冻结、不取消，共享任务照常收尾。
   @MainActor
   func testReleasingOneOwnerDoesNotFreezeSharedPreloadTask() async throws {

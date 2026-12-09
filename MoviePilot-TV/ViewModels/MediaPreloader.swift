@@ -810,7 +810,7 @@ class MediaPreloadTask: ObservableObject {
       var subscribed = try await apiService.checkSubscription(
         media: detail, forceRefresh: forceRefresh
       )
-      if !subscribed, let target = mappedMovieTarget(for: detail) {
+      if !subscribed, !isFrozenForRemoval, let target = mappedMovieTarget(for: detail) {
         subscribed = try await apiService.checkSubscription(
           media: target, forceRefresh: forceRefresh, requireExactMovieIdentity: true
         )

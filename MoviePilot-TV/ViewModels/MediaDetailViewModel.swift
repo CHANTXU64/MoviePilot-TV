@@ -1756,7 +1756,8 @@ class MediaDetailViewModel: ObservableObject {
     let token = paginator.listIdentity
     Task { @MainActor [weak self] in
       await load.value
-      guard let self, paginator.listIdentity == token,
+      // 页面已离场：不再补拉另一类，也不在退场画面上切换分类。
+      guard let self, !self.isPopped, paginator.listIdentity == token,
         self.doubanRowState(for: kind) == .empty
       else { return }
       let other: DoubanDiscussionEntry.Kind = kind == .comment ? .review : .comment
