@@ -9,42 +9,77 @@ nonisolated enum PlaybackFailureMessage {
   /// 播放器没能创建时用的类别（不是引擎的类别）。
   static let initializationKind = "playerInitializationFailed"
 
+  /// 引擎的每个已知类别都对应一句话；`default` 只接引擎下一个版本新加的类别。
   static func message(for failure: PlaybackFailure) -> String {
     if failure.kind == initializationKind { return playerInitializationFailed }
     switch failure.kind.map(PlaybackErrorKind.init(rawValue:)) {
-    case .dolbyVisionRequiresHardware?:
-      return dolbyVisionUnavailable
+    // MARK: 打不开片源
+
+    case .sourceOpenFailed?:
+      // 只有底层是网络错误时才提网络；FFmpeg 认不出数据是格式问题。
+      if isNetworkFailure(failure) { return sourceUnreachable }
+      if failure.ffmpegErrorCode == invalidDataCode { return unknownFormat }
+      return loadFailedGeneric
     case .sourceRefused?:
       return sourceRefused
     case .sourceRateLimited?:
       return sourceRateLimited
     case .sourceCertificateRejected?:
       return certificateRejected
-    case .sourceOpenFailed?:
-      // 只有底层是网络错误时才提网络；FFmpeg 认不出数据是格式问题。
-      if isNetworkFailure(failure) { return sourceUnreachable }
-      if failure.ffmpegErrorCode == invalidDataCode { return unknownFormat }
+    case .sourceFabricatesRanges?:
+      // 源把不位于请求偏移的字节当成该偏移返回（IPTV 时移常见），本应用不按地址重读，播不下去。
+      return sourceRangesUnreliable
+    case .customSourceProbeFailed?:
+      // 只出现在宿主自建 `IOReader` 的片源；本应用只用 URL 片源，列出来免得落到通用提示。
       return loadFailedGeneric
+    case .encryptedWithoutKey?:
+      return encryptedSource
+    case .decryptionFailed?:
+      return decryptionFailed
+    case .dolbyVisionRequiresHardware?:
+      return dolbyVisionUnavailable
+
+    // MARK: 直播
+
+    case .hlsFormatUnsupported?, .hlsPlaylistOnRawLivePath?:
+      return liveFormatUnsupported
+    case .hlsIngestFailed?:
+      return liveStreamFailed
+    case .liveSourceUnavailable?:
+      return liveSourceUnavailable
+    case .liveReloadNeverReady?:
+      return liveReconnectFailed
+    case .demuxedAudioLiveUnsupported?:
+      return liveAudioUnsupported
+
+    // MARK: 播放中
+
+    case .nativeItemFailed?:
+      // 系统播放器失败：底层是网络错误才提网络，否则是格式问题（错误原文按设备语言翻译过，不拿来分类）。
+      return isNetworkFailure(failure) ? sourceInterrupted : formatUnsupported
     case .vodSourceFailed?:
       return isNetworkFailure(failure) ? sourceInterrupted : playbackInterrupted
-    case .nativeItemFailed?:
-      return isNetworkFailure(failure) ? sourceInterrupted : formatUnsupported
     case .noPlayableTrackWithinBudget?, .masterPlaylistRejected?:
       return formatUnsupported
     case .softwarePipelineFailed?:
       return decodeFailed
-    case .audioBridgeProducedNoOutput?:
-      return audioUndecodable
+    case .audioSessionFailed?:
+      return audioPlaybackFailed
     case .audioTrackSwitchFailed?:
       return audioSwitchFailed
-    case .storageExhausted?:
-      return storageExhausted
+    case .audioBridgeProducedNoOutput?:
+      return audioUndecodable
     case .reloadFailed?:
       return playbackInterrupted
+    case .storageExhausted?:
+      return storageExhausted
+
     default:
       return playbackFailedGeneric
     }
   }
+
+  // MARK: 文案
 
   static let dolbyVisionUnavailable = "该片源为杜比视界格式，这台设备无法硬件解码"
   static let sourceUnreachable = "无法从媒体服务器读取片源，请检查网络和服务器状态"
@@ -52,9 +87,18 @@ nonisolated enum PlaybackFailureMessage {
   static let sourceRefused = "媒体服务器拒绝提供片源，请检查服务器状态"
   static let sourceRateLimited = "媒体服务器暂时限制访问，请稍后重试"
   static let certificateRejected = "媒体服务器的证书不受信任，无法读取片源"
+  static let sourceRangesUnreliable = "片源读取位置异常，无法播放"
+  static let encryptedSource = "该片源受加密保护，无法播放"
+  static let decryptionFailed = "片源解密失败，无法播放"
   static let unknownFormat = "无法识别该片源的格式，文件可能已损坏"
   static let formatUnsupported = "这台设备无法播放该片源的格式"
+  static let liveFormatUnsupported = "该直播源的格式不受支持"
+  static let liveStreamFailed = "直播流读取失败，无法继续播放"
+  static let liveSourceUnavailable = "直播源连接失败，请检查网络或源状态"
+  static let liveReconnectFailed = "直播重新连接后未能起播"
+  static let liveAudioUnsupported = "该直播源的音轨格式不受支持"
   static let decodeFailed = "解码失败，无法播放该片源"
+  static let audioPlaybackFailed = "音频播放失败，无法继续播放"
   static let audioUndecodable = "该片源的音轨无法解码，无法播放"
   static let audioSwitchFailed = "切换音轨失败，无法继续播放"
   static let storageExhausted = "设备存储空间不足，无法播放"
