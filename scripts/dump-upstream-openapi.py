@@ -74,6 +74,9 @@ NAME_MAP_KEYS = frozenset({
     "requestBodies",
     "securitySchemes",
 })
+HTTP_METHODS = frozenset(
+    {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
+)
 
 DUMP_DRIVER = """
 import json
@@ -387,6 +390,175 @@ def signature(node, name_map=False):
     return literal(node)
 
 
+def unescape_json_pointer(token):
+    """按 RFC 6901 解码 JSON Pointer 段（先 ~1 再 ~0）。"""
+    return token.replace("~1", "/").replace("~0", "~")
+
+
+def resolve_json_pointer(root, pointer):
+    """按 JSON Pointer 解析文档内引用，返回 (是否命中, 目标节点)。"""
+    if not isinstance(pointer, str):
+        return False, None
+    if pointer == "#":
+        return True, root
+    if not pointer.startswith("#/"):
+        return False, None
+    current = root
+    for raw in pointer[2:].split("/"):
+        token = unescape_json_pointer(raw)
+        if isinstance(current, dict) and token in current:
+            current = current[token]
+        elif isinstance(current, list) and token.isdigit():
+            index = int(token)
+            if 0 <= index < len(current):
+                current = current[index]
+            else:
+                return False, None
+        else:
+            return False, None
+    return True, current
+
+
+def parse_component_ref(ref):
+    """把 '#/components/<section>/<name>' 解析为 (section, name)；其他引用返回 None。"""
+    if not isinstance(ref, str) or not ref.startswith("#/components/"):
+        return None
+    parts = ref[len("#/components/") :].split("/")
+    if len(parts) < 2 or not parts[0] or not parts[1]:
+        return None
+    return unescape_json_pointer(parts[0]), unescape_json_pointer(parts[1])
+
+
+NON_REF_KEYS = frozenset({"default", "const", "enum", "example", "examples"})
+
+
+def schema_reference_paths(spec, target_schemas):
+    """反查旧快照中每个目标 schema 被哪些端点/Webhook 传递引用，并报告未解析 $ref。"""
+    targets = set(target_schemas)
+    if not targets:
+        return {}, []
+
+    refs_by_schema = {name: set() for name in targets}
+    unresolved_refs = set()
+
+    def resolve_ref(ref, local_scopes):
+        hit, node = resolve_json_pointer(spec, ref)
+        if hit:
+            return True, node, ()
+        if ref.startswith("#/$defs/") or ref.startswith("#/definitions/"):
+            for index in range(len(local_scopes) - 1, -1, -1):
+                scope = local_scopes[index]
+                hit, node = resolve_json_pointer(scope, ref)
+                if hit:
+                    return True, node, local_scopes[: index + 1]
+        return False, None, ()
+
+    def trace_node(label, start_node):
+        visited_refs = set()
+        stack = [(start_node, (), False)]
+        while stack:
+            node, local_scopes, name_map = stack.pop()
+            if isinstance(node, dict):
+                next_scopes = (
+                    local_scopes + (node,)
+                    if not name_map
+                    and (
+                        isinstance(node.get("$defs"), dict)
+                        or isinstance(node.get("definitions"), dict)
+                    )
+                    else local_scopes
+                )
+                if not name_map:
+                    ref = node.get("$ref")
+                    if isinstance(ref, str):
+                        component = parse_component_ref(ref)
+                        if (
+                            component is not None
+                            and component[0] == "schemas"
+                            and component[1] in targets
+                        ):
+                            refs_by_schema[component[1]].add(label)
+                        hit, target_node, target_scopes = resolve_ref(ref, next_scopes)
+                        if hit:
+                            ref_key = (id(target_scopes[-1]) if target_scopes else 0, ref)
+                            if ref_key not in visited_refs:
+                                visited_refs.add(ref_key)
+                                stack.append((target_node, target_scopes, False))
+                        else:
+                            unresolved_refs.add(ref)
+                for key, value in node.items():
+                    if not name_map and (key == "$ref" or key in NON_REF_KEYS):
+                        continue
+                    child_name_map = (not name_map) and key in NAME_MAP_KEYS
+                    stack.append((value, next_scopes, child_name_map))
+            elif isinstance(node, list):
+                for item in node:
+                    stack.append((item, local_scopes, False))
+
+    def expand_path_item(item):
+        """展开 path item 上的直接 $ref 链，保留本地覆盖键并防止循环。"""
+        merged = {}
+        seen = set()
+        chain = []
+        current = item
+        while isinstance(current, dict):
+            chain.append(current)
+            ref = current.get("$ref")
+            if not isinstance(ref, str) or ref in seen:
+                break
+            seen.add(ref)
+            hit, target = resolve_json_pointer(spec, ref)
+            if not hit:
+                unresolved_refs.add(ref)
+                break
+            if not isinstance(target, dict):
+                break
+            current = target
+        for layer in reversed(chain):
+            for key, value in layer.items():
+                if key == "$ref":
+                    continue
+                if key == "parameters" and isinstance(value, list) and isinstance(merged.get(key), list):
+                    merged[key] = merged[key] + value
+                else:
+                    merged[key] = value
+        return merged
+
+    def scan_path_collection(collection, prefix):
+        if not isinstance(collection, dict):
+            return
+        for path, raw_item in collection.items():
+            if not isinstance(raw_item, dict):
+                continue
+            item = expand_path_item(raw_item)
+            path_shared = {
+                key: value
+                for key, value in item.items()
+                if key.lower() not in HTTP_METHODS and key not in IGNORED_KEYS
+            }
+            methods = [
+                (method, operation)
+                for method, operation in item.items()
+                if method.lower() in HTTP_METHODS
+            ]
+            if methods:
+                for method, operation in methods:
+                    label = f"{prefix}{method.upper()} {path}"
+                    trace_node(label, operation)
+                    if path_shared:
+                        trace_node(label, path_shared)
+            elif path_shared:
+                trace_node(f"{prefix}{path}", path_shared)
+
+    scan_path_collection(spec.get("paths"), "")
+    scan_path_collection(spec.get("webhooks"), "WEBHOOK ")
+
+    return (
+        {name: sorted(refs_by_schema[name]) for name in sorted(targets)},
+        sorted(unresolved_refs),
+    )
+
+
 def diff_snapshots(left, right, name_filter=None):
     """比较两份快照；只报新增/删除/结构变化，忽略描述类改动。"""
 
@@ -398,11 +570,17 @@ def diff_snapshots(left, right, name_filter=None):
     right_components = right.get("components") or {}
     left_schemas = left_components.get("schemas") or {}
     right_schemas = right_components.get("schemas") or {}
+    schemas_removed = sorted(s for s in set(left_schemas) - set(right_schemas) if keep(s))
+    schemas_removed_refs, schemas_removed_unresolved = schema_reference_paths(
+        left, schemas_removed
+    )
     report = {
         "pathsAdded": sorted(p for p in set(right_paths) - set(left_paths) if keep(p)),
         "pathsRemoved": sorted(p for p in set(left_paths) - set(right_paths) if keep(p)),
         "schemasAdded": sorted(s for s in set(right_schemas) - set(left_schemas) if keep(s)),
-        "schemasRemoved": sorted(s for s in set(left_schemas) - set(right_schemas) if keep(s)),
+        "schemasRemoved": schemas_removed,
+        "schemasRemovedRefs": schemas_removed_refs,
+        "schemasRemovedUnresolvedRefs": schemas_removed_unresolved,
         "schemasChanged": [],
         "componentsChanged": [],
         "securityChanged": [],
@@ -469,6 +647,8 @@ def print_report(report):
         "operationsChanged": "变化的操作",
     }
     empty = True
+    schema_refs = report.get("schemasRemovedRefs") or {}
+    unresolved_refs = report.get("schemasRemovedUnresolvedRefs") or []
     for key, label in labels.items():
         items = report[key]
         if not items:
@@ -476,7 +656,21 @@ def print_report(report):
         empty = False
         print(f"{label}（{len(items)}）:")
         for item in items:
-            print(f"  - {item}")
+            if key == "schemasRemoved" and item in schema_refs:
+                refs = schema_refs[item]
+                if refs:
+                    detail = "、".join(refs)
+                elif unresolved_refs:
+                    detail = "未找到直接/传递路径（存在未解析 $ref，分析不完整）"
+                else:
+                    detail = "无路径引用"
+                print(f"  - {item}（旧基线引用：{detail}）")
+            else:
+                print(f"  - {item}")
+        if key == "schemasRemoved" and unresolved_refs:
+            print(
+                f"  ! 注意：旧基线存在未解析 $ref，移除 schema 引用分析不完整：{'、'.join(unresolved_refs)}"
+            )
     if empty:
         print("无结构差异（描述类改动已忽略）")
 

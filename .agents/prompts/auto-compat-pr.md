@@ -80,7 +80,14 @@ git -C "$WT" clean -fd
 
    有 review 时这个用例会断言失败，这是正常的：逐条看报告，判断属于哪一类。同一份报告会打印两遍（一次直接输出，一次在断言信息里），不要重复计数。编译失败、快照加载失败、报告不完整，都不算“只有 review”，按失败处理。
 
-**以下任一情况只写报告、不开 PR**：有必须修的问题；需要改 TV 代码或新增门禁；契约检查有 failure；OpenAPI 删了路径或 schema、改了顶层 `security`；有 `defaultChanged`、`deprecated` 类 review 而说不清影响；语义变化拿不准（认证、权限、订阅写回、整理目标、SSE 等）。报告格式沿用 `frontend-update.md`，开头写明为什么停下；如果 `<prev>` 被上游前移且问题已出现在前移区间内，在开头醒目提醒用户评估是否从 `compatibility.json` 撤销 `<prev>`。停下时不往任何地方写 `docs/frontend-update-todo.md`，清点出的功能候选只列在报告里；只有进入第 5 节登记时，才写进 worktree 里的这个文件。
+**以下任一情况只写报告、不开 PR**：有必须修的问题；需要改 TV 代码或新增门禁；契约检查有 failure；OpenAPI 改了顶层 `security`；OpenAPI 删了路径或 schema 且无法证明与 TV 调用链完全隔离（见下）；有 `defaultChanged`、`deprecated` 类 review 而说不清影响；语义变化拿不准（认证、权限、订阅写回、整理目标、SSE 等）。
+
+**OpenAPI 删路径 / 删 schema 零引用放行门槛**（全部满足才继续，任一条不满足或存在未解析 `$ref` 即停）：
+- 契约检查 `0 failure`；
+- 对被删路径本身，以及 `--diff-baseline` 列出的被删 schema 全部旧基线引用路径，确认在 `TVAPIContractCatalog`（含 `dynamicFamilies` 对应的动态探索/推荐路径）、`MoviePilot-TV/`、`TopShelfShared/` 与 `MoviePilot-TV-TopShelf/` 均不可达（静态零引用且不属于服务端动态下发或 Top Shelf 持久化的路径族；旧基线无路径引用但属共享基础类型且拿不准时仍停）；
+- 在 `docs/backend-version-compatibility.md` 与 PR 正文「结论」列明被删项及旧基线引用路径，交独立审查子代理复核。
+
+报告格式沿用 `frontend-update.md`，开头写明为什么停下；如果 `<prev>` 被上游前移且问题已出现在前移区间内，在开头醒目提醒用户评估是否从 `compatibility.json` 撤销 `<prev>`；如果因权限、可见范围或业务语义变化停下，必须同时对照配套 Web 源码写明 Web 端是否同样受限、是否多了管理员侧处理入口，方便用户直接判断。停下时不往任何地方写 `docs/frontend-update-todo.md`，清点出的功能候选只列在报告里；只有进入第 5 节登记时，才写进 worktree 里的这个文件。
 
 ## 5. 登记要改的文件
 
@@ -89,12 +96,12 @@ git -C "$WT" clean -fd
 - `MoviePilot-TV/Models/BackendCompatibility.swift`：登记表末尾加 `<tag>`。
 - `MoviePilot-TV-Tests/SystemVersionInfoTests.swift`：`latestCompatibleMoviePilotVersion` 断言、登记表数组、边界用例（原来标 `.newerThanRegistry` 的 `<prev>` 下一个热修复：如果它就是 `<tag>`，改为 `.registered`，否则改为 `.unregistered`；加上 `<tag>` 和不带 v 的写法为 `.registered`；`<tag>` 的下一个热修复为 `.newerThanRegistry`，例如 v3.3.2 → v3.3.2-1，v3.3.1-1 → v3.3.1-2）。
 - `README.md`：MoviePilot 版本徽章。
-- `docs/backend-version-compatibility.md`：“已登记版本”表**保留 `<prev>` 首次登记时的行不动**，末尾加 `<tag>` 一行（40 位提交、配套 Web、一句话说明）；若本轮 `<prev>` 被上游前移，在表下方的前移说明段记明 `<prev>` 从 `<prev_recorded_commit>` 前移到 `<prev_remote_commit>`（含前移提交数和 `FRONTEND_VERSION` 是否变化），并注明前移区间里引入的新能力若日后按版本门禁接入，起始版本必须定为 `<tag>`；加一节 `### <prev> → <tag> 核对范围与边界`，照上一节的格式，写明实际提交范围（前端起止提交写完整 40 位哈希；`<prev>` 前移时注明以 `<prev_recorded_commit>` 为起点覆盖了前移区间）、各域结论、必须修与功能候选、`compatibility.json` 的决定和验证边界；同步“契约基线已刷新到”那句的版本号。
+- `docs/backend-version-compatibility.md`：“已登记版本”表**保留 `<prev>` 首次登记时的行不动**，末尾加 `<tag>` 一行（40 位提交、配套 Web、一句话说明）；若本轮 `<prev>` 被上游前移，在表下方的前移说明段记明 `<prev>` 从 `<prev_recorded_commit>` 前移到 `<prev_remote_commit>`（含前移提交数和 `FRONTEND_VERSION` 是否变化），并注明前移区间里引入的新能力若日后按版本门禁接入，起始版本必须定为 `<tag>`；加一节 `### <prev> → <tag> 核对范围与边界`，照上一节的格式，写明实际提交范围（前端起止提交写完整 40 位哈希；`<prev>` 前移时注明以 `<prev_recorded_commit>` 为起点覆盖了前移区间）、各域结论（按零引用门槛放行的路径/schema 删除须写明旧基线引用路径）、必须修与功能候选、`compatibility.json` 的决定和验证边界；同步「上游 OpenAPI 快照对比」段里“仓库里的契约基线已刷新到”那句的版本号。**不要在本文件回填第 6 节 `--full` 的总用例数，也不要留占位文字**（测试命令与用例数只写在 commit message 和 PR 正文，避免跑完测试再改文件导致日志过期被迫重跑）。
 - `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`：换成 `<tag>` 快照的紧凑单行格式：
   `python3 -c 'import json,sys; s=json.load(open(sys.argv[1],encoding="utf-8")); open(sys.argv[2],"w",encoding="utf-8").write(json.dumps(s,ensure_ascii=False,separators=(",",":")))' <主仓库>/.upstream-contracts/openapi-<tag>.json MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`
 - `MoviePilot-TV-Tests/OpenAPI/OpenAPIContractOfflineTests.swift`：`baseline.version` 断言改为 `<tag>`。
 - `docs/upstream-openapi-manifest.json`：保留 `<prev>` 旧条目不动，按 `provenance-<tag>.json` 追加 `<tag>` 一条（tag、commit、appVersion、sha256、pathCount、schemaCount），更新 `generatedAt`。不要用 `--write-manifest` 重建。
-- `docs/upstream-openapi-matrix.md`：矩阵表给 `<tag>` 加一行（数字取自 `--diff-baseline`，即从 `<prev_recorded_commit>` 到 `<tag>` 的完整增量），同步顶部的执行日期与版本计数、“路径只增不删”的版本区间和基线段落里的版本号；若 `<prev>` 被上游前移，在顶部说明段补充一句，写明 `<prev>` 行保留首次登记快照，`<tag>` 行统计从 `<prev_recorded_commit>` 到 `<tag>` 的完整增量。
+- `docs/upstream-openapi-matrix.md`：矩阵表给 `<tag>` 加一行（数字取自 `--diff-baseline`，即从 `<prev_recorded_commit>` 到 `<tag>` 的完整增量），同步顶部的执行日期与版本计数、“路径只增不删”的版本区间（若本轮有路径移除则同步改写）以及底部“仓库里提交的基线已刷新到”段落里的版本号；若 `<prev>` 被上游前移，在顶部说明段补充一句，写明 `<prev>` 行保留首次登记快照，`<tag>` 行统计从 `<prev_recorded_commit>` 到 `<tag>` 的完整增量。
 - `compatibility.json`：自己判断。合并后这个文件会直接下发给已安装的用户，所以看的是**已发布的那版 App**，不是 `main`。同时满足以下三条才把 `<tag>` 追加到当前 `MARKETING_VERSION`（`Configuration/Base.xcconfig`）对应的段：
   - 这一段已经包含 `<prev>`；
   - `origin` 上有标签 `v<MARKETING_VERSION>`；
@@ -105,7 +112,7 @@ git -C "$WT" clean -fd
 
 ## 6. 验证
 
-在 worktree 里运行：
+全部第 5 节文件改完且确认没有占位文字后，再在 worktree 里一次性运行（跑完后不要再改 worktree 里的文档去回填用例数）：
 
 ```bash
 LOG=/tmp/mp-tv-auto-compat-<tag>-full.log
@@ -145,6 +152,8 @@ PR 正文开头先放一屏摘要，让用户扫一眼就能判断：
 ## 结论
 - `<prev>` → `<tag>`：后端 N 个提交（基线 `<prev_recorded_commit 短哈希>`），Web `<prev_web>` → `<target_web>` M 个提交；无破坏性变化，未改 TV 业务代码。
 - （仅当 `<prev>` 被上游前移时保留本行）**注意：`<prev>` 曾被上游前移**（`<prev_recorded_commit 短哈希>` → `<prev_remote_commit 短哈希>`，多 K 个提交，配套 Web 是否变化），本轮已从旧基线全量核对；前移区间内的新能力若日后加版本门禁须自 `<tag>` 起算。
+- （仅当本轮按零引用放行了 OpenAPI 路径/schema 删除时保留本行）**OpenAPI 零引用删除**：<被删路径/schema 名>，旧基线传递引用路径 `<METHOD /path>`，TV 目录与源码零引用、契约检查 0 failure。
+- （仅当交互式会话中用户明确拍板放行了其他临时例外时保留本行）**用户确认例外**：<例外内容与理由>。
 - `compatibility.json`：<已追加到 X.Y.Z 段 / 未改，原因>
 - 功能候选：<无 / 条目>
 - 验证：`test-tvos.py --full --runtime 27.2 --skip-top-shelf` Y 个用例 0 失败；独立审查 APPROVE<（返工过一次：…）>

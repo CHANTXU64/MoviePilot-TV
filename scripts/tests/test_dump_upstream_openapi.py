@@ -260,6 +260,331 @@ class DiffTests(unittest.TestCase):
         report = self.module.diff_snapshots(left, right)
         self.assertEqual(report["operationsChanged"], ["POST /api/v1/x 移除"])
 
+    def test_removed_schema_reports_direct_and_transitive_refs_with_cycles(self):
+        left = {
+            "paths": {
+                "/api/v1/message/webpush/subscribe": {
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/Subscription"}
+                                }
+                            }
+                        }
+                    }
+                },
+                "/api/v1/media/detail": {
+                    "parameters": [
+                        {"name": "q", "schema": {"$ref": "#/components/schemas/PathParamModel"}}
+                    ],
+                    "get": {
+                        "responses": {
+                            "200": {"$ref": "#/components/responses/WrappedResponse"}
+                        }
+                    },
+                },
+            },
+            "components": {
+                "responses": {
+                    "WrappedResponse": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/CycleA"}
+                            }
+                        }
+                    }
+                },
+                "schemas": {
+                    "Subscription": {"type": "object", "properties": {"endpoint": {"type": "string"}}},
+                    "CycleA": {
+                        "type": "object",
+                        "properties": {
+                            "self": {"$ref": "#/components/schemas/CycleA"},
+                            "next": {"$ref": "#/components/schemas/CycleB"},
+                        },
+                    },
+                    "CycleB": {
+                        "type": "object",
+                        "properties": {
+                            "back": {"$ref": "#/components/schemas/CycleA"},
+                            "leaf": {"$ref": "#/components/schemas/DeepLeaf"},
+                        },
+                    },
+                    "DeepLeaf": {"type": "object", "properties": {"$ref": {"type": "string"}}},
+                    "PathParamModel": {"type": "string"},
+                    "OrphanModel": {"type": "object"},
+                },
+            },
+        }
+        right = {
+            "paths": left["paths"],
+            "components": {
+                "responses": left["components"]["responses"],
+                "schemas": {
+                    "CycleA": left["components"]["schemas"]["CycleA"],
+                    "CycleB": left["components"]["schemas"]["CycleB"],
+                },
+            },
+        }
+        report = self.module.diff_snapshots(left, right)
+        self.assertEqual(
+            report["schemasRemoved"],
+            ["DeepLeaf", "OrphanModel", "PathParamModel", "Subscription"],
+        )
+        self.assertEqual(
+            report["schemasRemovedRefs"],
+            {
+                "DeepLeaf": ["GET /api/v1/media/detail"],
+                "OrphanModel": [],
+                "PathParamModel": ["GET /api/v1/media/detail"],
+                "Subscription": ["POST /api/v1/message/webpush/subscribe"],
+            },
+        )
+        # 即使按 schema 名过滤，引用路径仍来自完整旧基线，不因路径不含过滤词而漏报。
+        filtered = self.module.diff_snapshots(left, right, name_filter="deepleaf")
+        self.assertEqual(filtered["schemasRemoved"], ["DeepLeaf"])
+        self.assertEqual(filtered["schemasRemovedRefs"], {"DeepLeaf": ["GET /api/v1/media/detail"]})
+
+        # print_report 展示每个被删 schema 的旧基线引用路径
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.module.print_report(report)
+        rendered = output.getvalue()
+        self.assertIn(
+            "Subscription（旧基线引用：POST /api/v1/message/webpush/subscribe）", rendered
+        )
+        self.assertIn("DeepLeaf（旧基线引用：GET /api/v1/media/detail）", rendered)
+        self.assertIn("OrphanModel（旧基线引用：无路径引用）", rendered)
+
+    def test_parse_component_ref_unescapes_json_pointer_tokens(self):
+        self.assertEqual(
+            self.module.parse_component_ref("#/components/schemas/Foo~1Bar~0Baz"),
+            ("schemas", "Foo/Bar~Baz"),
+        )
+        self.assertIsNone(self.module.parse_component_ref("#/paths/a"))
+        self.assertIsNone(self.module.parse_component_ref({"type": "string"}))
+
+    def test_removed_schema_traces_request_bodies_webhooks_path_items_paths_defs_and_escaped_names(self):
+        left = {
+            "paths": {
+                "/api/v1/submit": {
+                    "post": {
+                        "requestBody": {"$ref": "#/components/requestBodies/SubmitBody"},
+                    }
+                },
+                "/api/v1/alias": {
+                    "get": {
+                        "responses": {
+                            "200": {"$ref": "#/paths/~1api~1v1~1submit/post/requestBody"}
+                        }
+                    }
+                },
+                "/api/v1/mcp": {
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "$defs": {
+                                            "LocalNode": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "self": {"$ref": "#/$defs/LocalNode"},
+                                                    "escaped": {
+                                                        "$ref": "#/components/schemas/Foo~1Bar~0Baz"
+                                                    },
+                                                },
+                                            }
+                                        },
+                                        "anyOf": [{"$ref": "#/$defs/LocalNode"}],
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            },
+            "webhooks": {
+                "directEvent": {
+                    "parameters": [
+                        {
+                            "name": "id",
+                            "in": "query",
+                            "schema": {"$ref": "#/components/schemas/WebhookParamModel"},
+                        }
+                    ],
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/WebhookBodyModel"}
+                                }
+                            }
+                        }
+                    },
+                },
+                "refEvent": {"$ref": "#/components/pathItems/SharedWebhookItem"},
+            },
+            "components": {
+                "requestBodies": {
+                    "SubmitBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/BodyModel"}
+                            }
+                        }
+                    }
+                },
+                "pathItems": {
+                    "SharedWebhookItem": {
+                        "parameters": [
+                            {
+                                "name": "token",
+                                "in": "header",
+                                "schema": {"$ref": "#/components/schemas/PathItemParamModel"},
+                            }
+                        ],
+                        "post": {
+                            "requestBody": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "$ref": "#/components/schemas/PathItemBodyModel"
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    }
+                },
+                "schemas": {
+                    "BodyModel": {"type": "object"},
+                    "Foo/Bar~Baz": {"type": "object"},
+                    "WebhookParamModel": {"type": "string"},
+                    "WebhookBodyModel": {"type": "object"},
+                    "PathItemParamModel": {"type": "string"},
+                    "PathItemBodyModel": {"type": "object"},
+                },
+            },
+        }
+        right = {
+            "paths": left["paths"],
+            "webhooks": left["webhooks"],
+            "components": {
+                "requestBodies": left["components"]["requestBodies"],
+                "pathItems": left["components"]["pathItems"],
+                "schemas": {},
+            },
+        }
+        report = self.module.diff_snapshots(left, right)
+        self.assertEqual(report["schemasRemovedUnresolvedRefs"], [])
+        self.assertEqual(
+            report["schemasRemovedRefs"],
+            {
+                "BodyModel": ["GET /api/v1/alias", "POST /api/v1/submit"],
+                "Foo/Bar~Baz": ["POST /api/v1/mcp"],
+                "PathItemBodyModel": ["WEBHOOK POST refEvent"],
+                "PathItemParamModel": ["WEBHOOK POST refEvent"],
+                "WebhookBodyModel": ["WEBHOOK POST directEvent"],
+                "WebhookParamModel": ["WEBHOOK POST directEvent"],
+            },
+        )
+
+    def test_removed_schema_reports_unresolved_refs_instead_of_claiming_zero_refs(self):
+        left = {
+            "paths": {
+                "/api/v1/external": {
+                    "post": {
+                        "requestBody": {"$ref": "external.yaml#/components/requestBodies/Ext"}
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    "MaybeUsed": {"type": "object"},
+                }
+            },
+        }
+        right = {"paths": left["paths"], "components": {"schemas": {}}}
+        report = self.module.diff_snapshots(left, right)
+        self.assertEqual(report["schemasRemoved"], ["MaybeUsed"])
+        self.assertEqual(report["schemasRemovedRefs"], {"MaybeUsed": []})
+        self.assertEqual(
+            report["schemasRemovedUnresolvedRefs"],
+            ["external.yaml#/components/requestBodies/Ext"],
+        )
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.module.print_report(report)
+        rendered = output.getvalue()
+        self.assertNotIn("无路径引用", rendered)
+        self.assertIn("分析不完整", rendered)
+        self.assertIn("external.yaml#/components/requestBodies/Ext", rendered)
+
+    def test_removed_schema_distinguishes_business_field_names_from_schema_value_keywords(self):
+        left = {
+            "paths": {
+                "/api/v1/items": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {"$ref": "#/components/schemas/Holder"}
+                                    }
+                                }
+                            },
+                            "default": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {"$ref": "#/components/schemas/DefaultErrorModel"}
+                                    }
+                                }
+                            },
+                        }
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    "Holder": {
+                        "type": "object",
+                        "properties": {
+                            "default": {"$ref": "#/components/schemas/DefaultPropModel"},
+                            "examples": {"$ref": "#/components/schemas/ExamplesPropModel"},
+                            "literal": {
+                                "type": "object",
+                                "default": {"$ref": "#/components/schemas/LiteralOnlyModel"},
+                                "examples": [{"$ref": "fake-external.yaml#/Ignored"}],
+                            },
+                        },
+                    },
+                    "DefaultPropModel": {"type": "string"},
+                    "ExamplesPropModel": {"type": "string"},
+                    "DefaultErrorModel": {"type": "object"},
+                    "LiteralOnlyModel": {"type": "object"},
+                }
+            },
+        }
+        right = {
+            "paths": left["paths"],
+            "components": {"schemas": {"Holder": left["components"]["schemas"]["Holder"]}},
+        }
+        report = self.module.diff_snapshots(left, right)
+        # properties.default / properties.examples / responses.default 里的真实 $ref 必须命中
+        # Schema 关键字 default / examples 中的字面数据伪 $ref 不应命中，也不应误报未解析 $ref
+        self.assertEqual(report["schemasRemovedUnresolvedRefs"], [])
+        self.assertEqual(
+            report["schemasRemovedRefs"],
+            {
+                "DefaultErrorModel": ["GET /api/v1/items"],
+                "DefaultPropModel": ["GET /api/v1/items"],
+                "ExamplesPropModel": ["GET /api/v1/items"],
+                "LiteralOnlyModel": [],
+            },
+        )
+
 
 class CliTests(unittest.TestCase):
     def setUp(self):
