@@ -31,10 +31,27 @@ class HomeViewModel: ObservableObject {
       applyContinueWatchingSelection()
     }
   }
-  /// 最近播放加载失败标记（成功空视为有效结果；失败保留旧快照并置位）
+  /// 最近播放加载失败标记（成功空视为有效结果；失败保留旧快照并置位）。整行级，含读不到服务器配置；
+  /// 行里按服务器的提示看 `latestFailures`。
   @Published var latestLoadFailed = false
   /// 「继续观看」加载失败标记，与「最近添加」分开：一行失败不影响另一行的提示
   @Published var continueWatchingLoadFailed = false
+  /// 「最近添加」各服务器没读到的原因，行里只提示选中的那台（见 `latestSelectedFailure`）。
+  @Published private(set) var latestFailures: [String: RowFailure] = [:]
+  /// 「继续观看」各服务器没读到的原因，行里只提示选中的那台（见 `continueWatchingSelectedFailure`）。
+  @Published private(set) var continueWatchingFailures: [String: RowFailure] = [:]
+
+  /// 一台服务器这一行没读到的原因，决定行里怎么提示、重试有没有用。
+  nonisolated enum RowFailure: Equatable, Sendable {
+    /// 当前 MoviePilot 账号绑定的媒体服务器账号已失效。MoviePilot v3.3.0 起「继续观看」严格使用个人绑定，
+    /// 绑定失效时不再回退配置账号；重试没用，要到网页端重新绑定。
+    case bindingInvalid
+    /// 其他失败（超时、服务器出错、读不到配置等），重试可能恢复。
+    case other
+  }
+
+  var latestSelectedFailure: RowFailure? { latestFailures[selectedLatestMediaServer] }
+  var continueWatchingSelectedFailure: RowFailure? { continueWatchingFailures[selectedContinueWatchingServer] }
   /// 这个页面的首轮加载还没跑完。只在页面第一次加载时为 true：再次进入页面时在后台刷新，
   /// 保留已显示的内容（包括空态和失败提示），不再整页转圈。
   @Published private(set) var isLoading = true
@@ -73,6 +90,9 @@ class HomeViewModel: ObservableObject {
   private var continueWatchingByServer: [String: [MediaServerPlayItem]] = [:]
   /// 「继续观看」已发布过一次读取结果，`continueWatchingServers` 就是那次读到的启用服务器。
   private var hasReadContinueWatching = false
+  /// 「继续观看」这一行的失败来自读不到服务器配置：本轮没到各服务器核对，条目和失败原因都还是上一轮的。
+  /// 轮询读到配置后要按它补读一次，这一行没有别的重读时机，否则失败态会一直留着。
+  private var continueWatchingConfigFailed = false
   /// 「继续观看」的整次读取（服务器列表 + 条目）走「最新者胜出」：页面激活、手动重试、进度写回通知三个入口
   /// 可能同时在读，慢的旧请求不得覆盖快的新请求——这一行不跟轮询，覆盖错了旧进度会一直显示。
   /// 复用 `CoalescingCache` 的强刷取代链，不手写代际计数器。ttl 0：不留缓存，每次都现读。
@@ -212,7 +232,9 @@ class HomeViewModel: ObservableObject {
         Logger.debug("加载媒体服务器配置被取消")
       } else {
         Logger.error("加载媒体服务器配置失败: \(error)")
-        latestLoadFailed = true
+        if !latestLoadFailed { latestLoadFailed = true }
+        let failed = Self.markingAllFailed(latestMediaServers)
+        if latestFailures != failed { latestFailures = failed }
       }
       return
     }
@@ -224,13 +246,14 @@ class HomeViewModel: ObservableObject {
 
     let read = await readServerItems(enabledServers, row: .latest)
     guard apiService.isSessionUnchanged(from: session) else { return }
-    // 全部完成（无取消）时按结果刷新失败标记；有取消保持原值。
-    if !read.anyCancelled { latestLoadFailed = read.anyFailed }
 
     let merged = Self.mergedRow(
       read, enabledServers: enabledServers, previous: latestMediaByServer,
-      selected: selectedLatestMediaServer)
+      previousFailures: latestFailures, selected: selectedLatestMediaServer)
     latestMediaByServer = merged.byServer
+    let hasFailure = !merged.failures.isEmpty
+    if latestLoadFailed != hasFailure { latestLoadFailed = hasFailure }
+    if latestFailures != merged.failures { latestFailures = merged.failures }
     loadLibraryLinks(read.byServer, playableServers: playableServers, session: session)
     if latestMediaServers != merged.servers { latestMediaServers = merged.servers }
     selectedLatestMediaServer = merged.selected
@@ -238,9 +261,12 @@ class HomeViewModel: ObservableObject {
 
     // 「继续观看」不跟轮询，但它的服务器列表要跟着配置变：这次读到的启用服务器和它上次读到的不一样
     // （在 Web 端停用或启用了服务器），就整行重读一次，服务器列表和条目仍出自同一次读取。
-    // 它还没读完过一次时不管，首轮由页面激活那次负责；同一轮也在读它时不重复触发。
-    if followsServerChangesInContinueWatching, hasReadContinueWatching,
-      continueWatchingServers != merged.servers
+    // 同一轮也在读它时不重复触发。这一行上次是因读不到服务器配置而失败的（首轮或之后任何一次），
+    // 本轮读到了配置就补读一次：那一轮没到各服务器核对，失败原因不作数；列表还是空的时候这一行不显示，
+    // 也没有别处能清掉全页失败态。
+    if followsServerChangesInContinueWatching,
+      continueWatchingConfigFailed
+        || (hasReadContinueWatching && continueWatchingServers != merged.servers)
     {
       await loadContinueWatching(keepsShownOrder: true)
     }
@@ -274,11 +300,13 @@ class HomeViewModel: ObservableObject {
     } catch {
       guard apiService.isSessionUnchanged(from: session) else { return }
       Logger.error("加载媒体服务器配置失败: \(error)")
-      continueWatchingLoadFailed = true
+      if !continueWatchingConfigFailed { continueWatchingConfigFailed = true }
+      if !continueWatchingLoadFailed { continueWatchingLoadFailed = true }
+      let failed = Self.markingAllFailed(continueWatchingServers)
+      if continueWatchingFailures != failed { continueWatchingFailures = failed }
       return
     }
     guard apiService.isSessionUnchanged(from: session) else { return }
-    if !read.items.anyCancelled { continueWatchingLoadFailed = read.items.anyFailed }
 
     var items = read.items
     if keepsShownOrder {
@@ -288,10 +316,14 @@ class HomeViewModel: ObservableObject {
     }
     let merged = Self.mergedRow(
       items, enabledServers: read.enabledServers, previous: continueWatchingByServer,
-      selected: selectedContinueWatchingServer)
+      previousFailures: continueWatchingFailures, selected: selectedContinueWatchingServer)
     continueWatchingByServer = merged.byServer
+    let hasFailure = !merged.failures.isEmpty
+    if continueWatchingLoadFailed != hasFailure { continueWatchingLoadFailed = hasFailure }
+    if continueWatchingFailures != merged.failures { continueWatchingFailures = merged.failures }
     if continueWatchingServers != merged.servers { continueWatchingServers = merged.servers }
     hasReadContinueWatching = true
+    if continueWatchingConfigFailed { continueWatchingConfigFailed = false }
     selectedContinueWatchingServer = merged.selected
     applyContinueWatchingSelection()
   }
@@ -323,17 +355,48 @@ class HomeViewModel: ObservableObject {
 
   /// 两行共用的快照与选择规则：这一轮读成功的服务器覆盖旧快照，失败/取消的保留上一轮，停用的随新列表移除；
   /// 没有可选服务器时选择清空（这一行随之为空），否则保留仍有效的旧选择，无效时选第一个。
+  /// 失败原因同理：读成功的去掉，失败的换成这次的原因，取消的保留上一轮，停用的移除。
   private static func mergedRow(
     _ read: ServerItemsRead, enabledServers: [MediaServerConf],
-    previous: [String: [MediaServerPlayItem]], selected: String
-  ) -> (byServer: [String: [MediaServerPlayItem]], servers: [String], selected: String) {
+    previous: [String: [MediaServerPlayItem]], previousFailures: [String: RowFailure], selected: String
+  ) -> (
+    byServer: [String: [MediaServerPlayItem]], failures: [String: RowFailure], servers: [String], selected: String
+  ) {
     let enabledServerNames = Set(enabledServers.map(\.name))
     var byServer = previous.filter { enabledServerNames.contains($0.key) }
+    var failures = previousFailures.filter { enabledServerNames.contains($0.key) }
     for (serverName, items) in read.byServer {
       byServer[serverName] = items
+      failures[serverName] = nil
     }
+    failures.merge(read.failures) { _, new in new }
     let servers = enabledServers.map(\.name)
-    return (byServer, servers, servers.contains(selected) ? selected : (servers.first ?? ""))
+    return (byServer, failures, servers, servers.contains(selected) ? selected : (servers.first ?? ""))
+  }
+
+  /// 整行没读成（读不到服务器配置）：本轮根本没到各服务器核对，已显示的每台服务器都按本轮普通失败提示，
+  /// 不保留上一轮的绑定失效（避免用户重新绑定后重试遇超时仍被要求重新绑定）。
+  private static func markingAllFailed(_ servers: [String]) -> [String: RowFailure] {
+    Dictionary(servers.map { ($0, RowFailure.other) }, uniquingKeysWith: { first, _ in first })
+  }
+
+  /// 个人绑定严格生效、`/mediaserver/playing` 在绑定失效时回 403 的起始版本。这句文案从 v3.2.16 才有，
+  /// 但 v3.3.0 之前只给 `/browse` 等端点用，这个端点不会这样回；已解析的更低版本仍按普通失败提示。
+  nonisolated static let bindingInvalidMinimumBackendVersion = "v3.3.0"
+
+  /// MoviePilot `_browse_user_options` 在绑定失效时返回的原文。只认这一句：反代、WAF 也可能回 403，
+  /// 不能都叫用户去重新绑定。
+  private nonisolated static let bindingInvalidMessage = "媒体服务器账号绑定已失效，请重新绑定"
+
+  /// 版本读不出时按普通失败提示：宁可少一条重绑引导，也不叫错人重绑。
+  nonisolated static func rowFailure(for error: Error, backendVersion: String?) -> RowFailure {
+    guard
+      BackendVersionGate.isAvailable(
+        since: bindingInvalidMinimumBackendVersion, backendVersion: backendVersion),
+      case .confirmedForbidden(statusCode: 403, let message)? = error as? APIError,
+      message?.trimmingCharacters(in: .whitespacesAndNewlines) == bindingInvalidMessage
+    else { return .other }
+    return .bindingInvalid
   }
 
   /// 媒体库页两行读的是同一个形状：按服务器并发读同一个列表。
@@ -360,14 +423,15 @@ class HomeViewModel: ObservableObject {
 
   private struct ServerItemsRead {
     var byServer: [String: [MediaServerPlayItem]] = [:]
-    var anyFailed = false
-    var anyCancelled = false
+    var failures: [String: RowFailure] = [:]
   }
 
-  /// 并发读各台已启用服务器的同一个列表。只有成功结果（含成功空）进快照；失败和取消分别记账，
-  /// 由调用方决定保留旧快照还是置失败标记。
+  /// 并发读各台已启用服务器的同一个列表。只有成功结果（含成功空）进快照；失败记录原因，
+  /// 取消不写入（合并时保留该服务器上一轮快照与失败原因）。
   private func readServerItems(_ servers: [MediaServerConf], row: MediaServerItemRow) async -> ServerItemsRead {
-    await withTaskGroup(of: (String, ServerItemOutcome).self) { group in
+    // 版本在进任务组前读一次：任务组闭包不在 MainActor 上，读不到 `settings`。
+    let backendVersion = apiService.settings?.BACKEND_VERSION
+    return await withTaskGroup(of: (String, ServerItemOutcome).self) { group in
       for server in servers {
         group.addTask {
           let label = row.logName
@@ -378,7 +442,7 @@ class HomeViewModel: ObservableObject {
             return (server.name, .cancelled)
           } catch {
             Logger.error("加载服务器 \(server.name) \(label)失败: \(error)")
-            return (server.name, .failed)
+            return (server.name, .failed(Self.rowFailure(for: error, backendVersion: backendVersion)))
           }
         }
       }
@@ -388,10 +452,10 @@ class HomeViewModel: ObservableObject {
         switch outcome {
         case .success(let items):
           read.byServer[serverName] = items
-        case .failed:
-          read.anyFailed = true
+        case .failed(let failure):
+          read.failures[serverName] = failure
         case .cancelled:
-          read.anyCancelled = true
+          break
         }
       }
       return read
@@ -400,7 +464,7 @@ class HomeViewModel: ObservableObject {
 
   private enum ServerItemOutcome {
     case success([MediaServerPlayItem])
-    case failed
+    case failed(RowFailure)
     case cancelled
   }
 
@@ -409,6 +473,7 @@ class HomeViewModel: ObservableObject {
     latestMediaByServer = [:]
     latestMediaServers = []
     latestLoadFailed = false
+    if !latestFailures.isEmpty { latestFailures = [:] }
     if selectedLatestMediaServer != "" { selectedLatestMediaServer = "" }
     if !latestMedia.isEmpty { latestMedia = [] }
     if !posterFallbacks.isEmpty {
@@ -421,7 +486,9 @@ class HomeViewModel: ObservableObject {
     continueWatchingByServer = [:]
     continueWatchingServers = []
     hasReadContinueWatching = false
+    continueWatchingConfigFailed = false
     continueWatchingLoadFailed = false
+    if !continueWatchingFailures.isEmpty { continueWatchingFailures = [:] }
     if selectedContinueWatchingServer != "" { selectedContinueWatchingServer = "" }
     if !continueWatching.isEmpty { continueWatching = [] }
     if !continueWatchingPosterFallbacks.isEmpty {

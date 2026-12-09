@@ -7100,13 +7100,21 @@ extension PlaybackCoordinatorTests {
     configureDefaultOrderLibrary()
     let viewModel = makeSeriesDetailViewModel(makeService())
     try await waitUntil { viewModel.inAppPlaybackTarget != nil }
+    // 播放目标和「跳转媒体库」的深链由同一次入库查询分出来：逐 2 毫秒采样的请求数曲线是
+    // 0,1,2,5,6*，第 6 条和目标出现落在同一刻。用例 10 毫秒轮询等到目标就取基线，这一条可能还没
+    // 落地（CI 上取到 5、随后补成 6 就红了）。先等请求数不再增长再取基线，否则基线本身还在涨，
+    // 出栈后多出来的那条分不清是出栈前的余量还是开关又触发了什么。
+    try await waitUntilStubRequestsSettle()
 
     viewModel.cancelForPop()
     let requestCount = PlaybackURLProtocol.stub.requests().count
     PlaybackPreferences.setInAppPlaybackEnabled(false)
     PlaybackPreferences.setInAppPlaybackEnabled(true)
     try await Task.sleep(for: .milliseconds(100))
-    XCTAssertEqual(PlaybackURLProtocol.stub.requests().count, requestCount, "出栈后不再查入库状态、不连媒体服务器")
+    let requestsAfterPop = PlaybackURLProtocol.stub.requests()
+    XCTAssertEqual(
+      requestsAfterPop.count, requestCount,
+      "出栈后不再查入库状态、不连媒体服务器；多出来的请求：\(requestsAfterPop.dropFirst(requestCount).map(\.url.absoluteString))")
   }
 
   /// 旧核对已写入剧集来源、但播放目标还没查完时被设置刷新取代，新的 /exists 又失败：
@@ -7160,6 +7168,20 @@ extension PlaybackCoordinatorTests {
       try await Task.sleep(for: .milliseconds(10))
     }
     XCTAssertTrue(condition(), "等待超时")
+  }
+
+  /// 等播放桩不再收到新请求：连续两次采样（间隔 100 毫秒）数量一样才算稳定，最多等 2 秒。
+  /// 详情页自己的并行加载（演员、推荐、相似、跳转深链）不归出栈控制，只能等它们发完再取基线。
+  private func waitUntilStubRequestsSettle() async throws {
+    var last = PlaybackURLProtocol.stub.requests().count
+    var quietSamples = 0
+    for _ in 0..<20 {
+      try await Task.sleep(for: .milliseconds(100))
+      let current = PlaybackURLProtocol.stub.requests().count
+      quietSamples = current == last ? quietSamples + 1 : 0
+      if quietSamples >= 2 { return }
+      last = current
+    }
   }
 
   func testOtherEntriesHaveNoEpisodeQueue() async throws {

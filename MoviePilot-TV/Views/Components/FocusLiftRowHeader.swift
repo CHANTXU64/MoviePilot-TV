@@ -172,6 +172,7 @@ private struct FocusLiftRowContainer: ViewModifier {
 }
 
 private struct FocusLiftHeaderPart: ViewModifier {
+  let isEnabled: Bool
   @State private var id = UUID()
   @State private var span: FocusLiftSpan?
   @Environment(\.focusLiftLiftedParts) private var liftedParts
@@ -179,15 +180,17 @@ private struct FocusLiftHeaderPart: ViewModifier {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   func body(content: Content) -> some View {
-    let isLifted = liftedParts.contains(id)
+    let isLifted = isEnabled && liftedParts.contains(id)
     content
       .onGeometryChange(for: FocusLiftSpan.self) { proxy in
         FocusLiftSpan(proxy.frame(in: .named(focusLiftRowSpace)))
       } action: { span = $0 }
-      // 宽度不到 1pt 的空块不算页头内容。
+      // 宽度不到 1pt 的空块或关闭时不算页头内容。
       .preference(
         key: FocusLiftHeaderPartsKey.self,
-        value: span.map { $0.hasContent ? [FocusLiftHeaderPartFrame(id: id, span: $0)] : [] } ?? []
+        value: isEnabled
+          ? (span.map { $0.hasContent ? [FocusLiftHeaderPartFrame(id: id, span: $0)] : [] } ?? [])
+          : []
       )
       .offset(y: isLifted ? -lift : 0)
       .animation(reduceMotion ? nil : PosterCardFocus.animation, value: isLifted)
@@ -224,8 +227,9 @@ extension View {
   }
 
   /// 页头的纯文字标题；聚焦卡片在它正下方时上移。按钮和选择器不挂，保持在原位。
-  func focusLiftHeaderPart() -> some View {
-    modifier(FocusLiftHeaderPart())
+  /// 当旁侧出现紧邻控件并改由静态留白隔开时可传 `isEnabled: false` 关闭上移，保持视图身份稳定。
+  func focusLiftHeaderPart(isEnabled: Bool = true) -> some View {
+    modifier(FocusLiftHeaderPart(isEnabled: isEnabled))
   }
 
   /// 一张图片卡片；`isFocused` 用卡片自己的焦点状态。只在卡片组件内部挂，调用方不用管。
