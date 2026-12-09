@@ -9,7 +9,7 @@ struct MoviePilot_TVApp: App {
 
   init() {
     KingfisherCachePolicy.apply(memoryOptimizationEnabled: true)
-    KingfisherCachePolicy.scheduleLaunchDiskCacheCleanupIfNeeded()
+    KingfisherCachePolicy.startDiskCacheMaintenance()
     Self.bootstrapLogging()
   }
 

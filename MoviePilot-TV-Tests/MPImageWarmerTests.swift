@@ -424,22 +424,59 @@ final class MPImageWarmerTests: XCTestCase {
     let directory = cache.diskStorage.directoryURL
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     for index in 0..<3 {
-      try Data(repeating: 0xAB, count: 1024)
-        .write(to: directory.appendingPathComponent("cleanup-\(index)"))
+      try writeUnexpiredCacheFile("trim-\(index)", in: directory)
     }
+    setSizeLimit(2 * 1024, on: cache)
 
+    await cleanDiskCache(cache)
+    let trimmedSize = try cache.diskStorage.totalSize()
+    XCTAssertEqual(trimmedSize, 1024)
+
+    // 关掉上限后同样的条目不会被删，证明上一段走的是按尺寸裁剪而不是过期清理。
+    try writeUnexpiredCacheFile("keep-0", in: directory)
+    try writeUnexpiredCacheFile("keep-1", in: directory)
+    setSizeLimit(0, on: cache)
+
+    await cleanDiskCache(cache)
+    let keptSize = try cache.diskStorage.totalSize()
+    XCTAssertEqual(keptSize, 3 * 1024)
+  }
+
+  private func writeUnexpiredCacheFile(_ name: String, in directory: URL) throws {
+    let fileURL = directory.appendingPathComponent(name)
+    try Data(repeating: 0xAB, count: 1024).write(to: fileURL)
+    // Kingfisher 把文件修改时间当作预计过期时间，这里写成未来，避免被过期清理提前删掉。
+    try FileManager.default.setAttributes(
+      [.modificationDate: Date().addingTimeInterval(60 * 60)],
+      ofItemAtPath: fileURL.path)
+  }
+
+  private func setSizeLimit(_ bytes: UInt, on cache: ImageCache) {
     var config = cache.diskStorage.config
-    config.sizeLimit = 2 * 1024
+    config.sizeLimit = bytes
     cache.diskStorage.config = config
+  }
 
+  private func cleanDiskCache(_ cache: ImageCache) async {
     await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
       KingfisherCachePolicy.cleanDiskCache(in: cache) {
         continuation.resume()
       }
     }
+  }
 
-    let size = try cache.diskStorage.totalSize()
-    XCTAssertLessThanOrEqual(size, 1024)
+  func testKingfisherDiskCachePolicyUsesDetectedVolumeCapacityByDefault() {
+    let cache = ImageCache(name: "disk-cache-default-\(UUID().uuidString)")
+    defer {
+      cache.clearMemoryCache()
+      cache.clearDiskCache()
+    }
+
+    KingfisherCachePolicy.apply(memoryOptimizationEnabled: false, to: cache)
+
+    let expected = KingfisherCachePolicy.diskSizeLimitBytes(
+      totalCapacityBytes: KingfisherCachePolicy.deviceTotalCapacityBytes())
+    XCTAssertEqual(cache.diskStorage.config.sizeLimit, UInt(expected))
   }
 
   func testDeviceTotalCapacityIsReadable() {

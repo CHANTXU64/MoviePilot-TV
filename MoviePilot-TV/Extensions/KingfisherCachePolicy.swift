@@ -21,7 +21,7 @@ nonisolated struct DiskCacheCleanupSchedule {
 enum KingfisherCachePolicy {
   static let memoryExpirationSeconds: TimeInterval = 300
 
-  /// 32GB 机身按不高于 48GB 判定；64GB 及以上使用更大的磁盘上限。
+  /// 32GB 机身按低于 48GB 判定；64GB 及以上使用更大的磁盘上限。
   private static let smallCapacityThresholdBytes: Int64 = 48 * 1024 * 1024 * 1024
   static let smallDeviceDiskSizeLimitBytes = 1 * 1024 * 1024 * 1024
   static let regularDeviceDiskSizeLimitBytes = 2 * 1024 * 1024 * 1024
@@ -29,6 +29,8 @@ enum KingfisherCachePolicy {
   static let cleanupScheduleKey = "kingfisherDiskCacheLastCleanupAt"
   /// 延后到首屏之后清理，避免和图片磁盘读抢同一个串行队列。
   static let launchCleanupDelay: Duration = .seconds(8)
+  /// 前台驻留时每 30 分钟兜底清理一次，避免长时间浏览把磁盘写超上限。
+  static let cleanupInterval: Duration = .seconds(30 * 60)
 
   /// 32GB 机型磁盘缓存上限 1GB，其余 2GB；容量读不出时按 32GB 机型保守处理。
   static func diskSizeLimitBytes(totalCapacityBytes: Int64?) -> Int {
@@ -53,21 +55,38 @@ enum KingfisherCachePolicy {
     cache.diskStorage.config = diskConfig
   }
 
-  /// Kingfisher 会在进入后台或终止时自动清理；tvOS 上这两个时机是否总会到达不确定，
-  /// 这里再加一个冷启动兜底，并按天节流、延后到首屏之后执行。
-  static func scheduleLaunchDiskCacheCleanupIfNeeded(now: Date = Date()) {
+  /// Kingfisher 会在进入后台或终止时自动清理；tvOS 上这两个时机是否总会到达不确定。
+  /// 这里冷启动按天节流兜底一次，之后前台每 30 分钟清理一次，覆盖长时间驻留的情况。
+  static func startDiskCacheMaintenance() {
     guard NSClassFromString("XCTestCase") == nil else { return }
-    let schedule = DiskCacheCleanupSchedule(key: cleanupScheduleKey)
-    guard schedule.isDue(defaults: .standard, now: now) else { return }
-
     Task { @MainActor in
-      try? await Task.sleep(for: launchCleanupDelay)
-      cleanDiskCache(in: KingfisherManager.shared.cache) {
-        Task { @MainActor in
-          schedule.record(in: .standard, at: Date())
+      do {
+        try await Task.sleep(for: launchCleanupDelay)
+      } catch {
+        return
+      }
+      let schedule = DiskCacheCleanupSchedule(key: cleanupScheduleKey)
+      if schedule.isDue(defaults: .standard, now: Date()) {
+        await runDiskCacheCleanup(schedule)
+      }
+      while !Task.isCancelled {
+        do {
+          try await Task.sleep(for: cleanupInterval)
+        } catch {
+          break
         }
+        await runDiskCacheCleanup(schedule)
       }
     }
+  }
+
+  private static func runDiskCacheCleanup(_ schedule: DiskCacheCleanupSchedule) async {
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      cleanDiskCache(in: KingfisherManager.shared.cache) {
+        continuation.resume()
+      }
+    }
+    schedule.record(in: .standard, at: Date())
   }
 
   /// 清理入口单独暴露，便于用例用命名 cache 验证真实裁剪行为。
