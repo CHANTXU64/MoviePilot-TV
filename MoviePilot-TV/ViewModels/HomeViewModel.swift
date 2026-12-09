@@ -90,6 +90,9 @@ class HomeViewModel: ObservableObject {
   private var continueWatchingByServer: [String: [MediaServerPlayItem]] = [:]
   /// 「继续观看」已发布过一次读取结果，`continueWatchingServers` 就是那次读到的启用服务器。
   private var hasReadContinueWatching = false
+  /// 「继续观看」这一行的失败来自读不到服务器配置：本轮没到各服务器核对，条目和失败原因都还是上一轮的。
+  /// 轮询读到配置后要按它补读一次，这一行没有别的重读时机，否则失败态会一直留着。
+  private var continueWatchingConfigFailed = false
   /// 「继续观看」的整次读取（服务器列表 + 条目）走「最新者胜出」：页面激活、手动重试、进度写回通知三个入口
   /// 可能同时在读，慢的旧请求不得覆盖快的新请求——这一行不跟轮询，覆盖错了旧进度会一直显示。
   /// 复用 `CoalescingCache` 的强刷取代链，不手写代际计数器。ttl 0：不留缓存，每次都现读。
@@ -258,11 +261,11 @@ class HomeViewModel: ObservableObject {
 
     // 「继续观看」不跟轮询，但它的服务器列表要跟着配置变：这次读到的启用服务器和它上次读到的不一样
     // （在 Web 端停用或启用了服务器），就整行重读一次，服务器列表和条目仍出自同一次读取。
-    // 首轮还没读完时不管，由页面激活那次负责；同一轮也在读它时不重复触发。首轮读服务器配置就失败了的，
-    // 这一行没有服务器、不显示，也就没有「重试」可按：轮询读回配置时无论是否启用了服务器都要补读一次，
-    // 让有服务器时恢复内容、全停用时清掉全页失败态。
+    // 同一轮也在读它时不重复触发。这一行上次是因读不到服务器配置而失败的（首轮或之后任何一次），
+    // 本轮读到了配置就补读一次：那一轮没到各服务器核对，失败原因不作数；列表还是空的时候这一行不显示，
+    // 也没有别处能清掉全页失败态。
     if followsServerChangesInContinueWatching,
-      (!hasReadContinueWatching && continueWatchingLoadFailed)
+      continueWatchingConfigFailed
         || (hasReadContinueWatching && continueWatchingServers != merged.servers)
     {
       await loadContinueWatching(keepsShownOrder: true)
@@ -297,6 +300,7 @@ class HomeViewModel: ObservableObject {
     } catch {
       guard apiService.isSessionUnchanged(from: session) else { return }
       Logger.error("加载媒体服务器配置失败: \(error)")
+      if !continueWatchingConfigFailed { continueWatchingConfigFailed = true }
       if !continueWatchingLoadFailed { continueWatchingLoadFailed = true }
       let failed = Self.markingAllFailed(continueWatchingServers)
       if continueWatchingFailures != failed { continueWatchingFailures = failed }
@@ -319,6 +323,7 @@ class HomeViewModel: ObservableObject {
     if continueWatchingFailures != merged.failures { continueWatchingFailures = merged.failures }
     if continueWatchingServers != merged.servers { continueWatchingServers = merged.servers }
     hasReadContinueWatching = true
+    if continueWatchingConfigFailed { continueWatchingConfigFailed = false }
     selectedContinueWatchingServer = merged.selected
     applyContinueWatchingSelection()
   }
@@ -375,13 +380,20 @@ class HomeViewModel: ObservableObject {
     Dictionary(servers.map { ($0, RowFailure.other) }, uniquingKeysWith: { first, _ in first })
   }
 
+  /// 个人绑定严格生效、`/mediaserver/playing` 在绑定失效时回 403 的起始版本。这句文案从 v3.2.16 才有，
+  /// 但 v3.3.0 之前只给 `/browse` 等端点用，这个端点不会这样回；已解析的更低版本仍按普通失败提示。
+  nonisolated static let bindingInvalidMinimumBackendVersion = "v3.3.0"
+
   /// MoviePilot `_browse_user_options` 在绑定失效时返回的原文。只认这一句：反代、WAF 也可能回 403，
-  /// 不能都叫用户去重新绑定。不另做版本限制：这句话是服务器自己的回答，v3.3.0 起 `/mediaserver/playing`
-  /// 才调用 `_browse_user_options`（v3.2.18 已有这个函数但只给 `/browse` 等用，v3.2.6 没有），更早的后端不会这样回。
+  /// 不能都叫用户去重新绑定。
   private nonisolated static let bindingInvalidMessage = "媒体服务器账号绑定已失效，请重新绑定"
 
-  nonisolated static func rowFailure(for error: Error) -> RowFailure {
-    guard case .confirmedForbidden(statusCode: 403, let message)? = error as? APIError,
+  /// 版本读不出时按普通失败提示：宁可少一条重绑引导，也不叫错人重绑。
+  nonisolated static func rowFailure(for error: Error, backendVersion: String?) -> RowFailure {
+    guard
+      BackendVersionGate.isAvailable(
+        since: bindingInvalidMinimumBackendVersion, backendVersion: backendVersion),
+      case .confirmedForbidden(statusCode: 403, let message)? = error as? APIError,
       message?.trimmingCharacters(in: .whitespacesAndNewlines) == bindingInvalidMessage
     else { return .other }
     return .bindingInvalid
@@ -417,7 +429,9 @@ class HomeViewModel: ObservableObject {
   /// 并发读各台已启用服务器的同一个列表。只有成功结果（含成功空）进快照；失败记录原因，
   /// 取消不写入（合并时保留该服务器上一轮快照与失败原因）。
   private func readServerItems(_ servers: [MediaServerConf], row: MediaServerItemRow) async -> ServerItemsRead {
-    await withTaskGroup(of: (String, ServerItemOutcome).self) { group in
+    // 版本在进任务组前读一次：任务组闭包不在 MainActor 上，读不到 `settings`。
+    let backendVersion = apiService.settings?.BACKEND_VERSION
+    return await withTaskGroup(of: (String, ServerItemOutcome).self) { group in
       for server in servers {
         group.addTask {
           let label = row.logName
@@ -428,7 +442,7 @@ class HomeViewModel: ObservableObject {
             return (server.name, .cancelled)
           } catch {
             Logger.error("加载服务器 \(server.name) \(label)失败: \(error)")
-            return (server.name, .failed(Self.rowFailure(for: error)))
+            return (server.name, .failed(Self.rowFailure(for: error, backendVersion: backendVersion)))
           }
         }
       }
@@ -472,6 +486,7 @@ class HomeViewModel: ObservableObject {
     continueWatchingByServer = [:]
     continueWatchingServers = []
     hasReadContinueWatching = false
+    continueWatchingConfigFailed = false
     continueWatchingLoadFailed = false
     if !continueWatchingFailures.isEmpty { continueWatchingFailures = [:] }
     if selectedContinueWatchingServer != "" { selectedContinueWatchingServer = "" }

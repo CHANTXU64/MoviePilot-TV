@@ -217,6 +217,36 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .other)
   }
 
+  /// 绑定失效提示要同时满足版本门禁和文案匹配：v3.3.0 起这个端点才会这样回，已解析的更低版本仍走普通提示。
+  func testBindingInvalidHintIsVersionGated() {
+    let forbidden = APIError.confirmedForbidden(statusCode: 403, message: Self.bindingInvalidDetail)
+    let cases: [(version: String?, expected: HomeViewModel.RowFailure)] = [
+      ("v3.3.0", .bindingInvalid),
+      ("v3.3.2", .bindingInvalid),
+      ("v3.4.0", .bindingInvalid),
+      ("v3.2.16", .other),
+      ("v3.2.18", .other),
+      (nil, .other),
+      ("custom-build", .other),
+    ]
+    for entry in cases {
+      XCTAssertEqual(
+        HomeViewModel.rowFailure(for: forbidden, backendVersion: entry.version), entry.expected,
+        "版本 \(entry.version ?? "未知")")
+    }
+  }
+
+  /// 门禁要真的接进读取链路：同样的 403 文案，已解析的旧版本只给普通失败提示。
+  func testBindingInvalidHintFallsBackOnOlderBackend() async throws {
+    let service = makeService(backendVersion: "v3.2.18")
+    let viewModel = HomeViewModel(apiService: service)
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "emby", .forbidden(Self.bindingInvalidDetail))
+
+    await viewModel.refreshData()
+
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .other)
+  }
+
   /// 取消不改提示；重新绑定后读成功，提示消失。
   func testBindingFailureKeptOnCancellationAndClearedBySuccess() async throws {
     let service = makeService(backendVersion: "v3.3.2")
@@ -276,6 +306,54 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertFalse(viewModel.latestLoadFailed)
     XCTAssertFalse(viewModel.continueWatchingLoadFailed, "配置恢复为空列表后应清除全页失败态")
     XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/playing"), playingBefore, "没有启用服务器时不请求 playing")
+  }
+
+  /// 先成功读到空配置、之后一次配置请求失败：轮询读回空列表后，两行的失败态都要清除，
+  /// 不能因为启用列表前后都是空数组就跳过补读、让页面一直停在「加载失败，请重试」。
+  func testPollingClearsFailureAfterEmptyConfigWasReadBefore() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    HomeContinueWatchingURLProtocol.stub.setServersBody(#"{"value":[]}"#)
+    await viewModel.loadData()
+    XCTAssertTrue(viewModel.continueWatchingServers.isEmpty)
+    XCTAssertFalse(viewModel.continueWatchingLoadFailed)
+
+    HomeContinueWatchingURLProtocol.stub.setConfigFails(true)
+    await viewModel.refreshData()
+    XCTAssertTrue(viewModel.continueWatchingLoadFailed)
+    XCTAssertTrue(viewModel.latestLoadFailed)
+
+    let playingBefore = requestCount(path: "/api/v1/mediaserver/playing")
+    HomeContinueWatchingURLProtocol.stub.setConfigFails(false)
+    await viewModel.refreshData(includeContinueWatching: false)
+
+    XCTAssertTrue(viewModel.continueWatchingServers.isEmpty)
+    XCTAssertFalse(viewModel.continueWatchingLoadFailed, "配置恢复为空列表后应清除这一行的失败态")
+    XCTAssertFalse(viewModel.latestLoadFailed)
+    XCTAssertEqual(
+      requestCount(path: "/api/v1/mediaserver/playing"), playingBefore, "没有启用服务器时补读也不请求 playing")
+  }
+
+  /// 配置读取失败会把已显示的每台服务器都标成普通失败；轮询读回同一份配置后补读一次，
+  /// 让行头的「刷新失败」自动消失，恢复后不再每轮重读。
+  func testPollingReReadsRowAfterConfigFailure() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    await viewModel.refreshData()
+    XCTAssertNil(viewModel.continueWatchingSelectedFailure)
+
+    HomeContinueWatchingURLProtocol.stub.setConfigFails(true)
+    await viewModel.refreshData()
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .other)
+
+    HomeContinueWatchingURLProtocol.stub.setConfigFails(false)
+    await viewModel.refreshData(includeContinueWatching: false)
+    XCTAssertNil(viewModel.continueWatchingSelectedFailure, "轮询读到配置后补读这一行")
+
+    let playingAfterRecovery = requestCount(path: "/api/v1/mediaserver/playing")
+    await viewModel.refreshData(includeContinueWatching: false)
+    XCTAssertEqual(
+      requestCount(path: "/api/v1/mediaserver/playing"), playingAfterRecovery, "失败态清掉后轮询不再重读这一行")
   }
 
   /// 上一轮报了绑定失效，用户在网页重绑后点重试但这次配置读取失败：

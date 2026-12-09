@@ -274,7 +274,7 @@ private struct MediaSectionView: View {
     failure == .bindingInvalid ? "账号绑定已失效，请到 MoviePilot 网页端重新绑定" : "刷新失败，显示的是之前的内容"
   }
 
-  /// 没有卡片可显示时的失败说明，占「暂无内容」的位置。字号小于行标题栏（`.callout.bold()`）。
+  /// 没有卡片可显示时的失败说明，占「暂无内容」的位置；字号沿用行内正文，不另设一套层级。
   @ViewBuilder
   private func failureState(_ failure: HomeViewModel.RowFailure) -> some View {
     VStack(spacing: 12) {
