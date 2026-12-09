@@ -43,7 +43,7 @@ struct DiskCacheMaintenanceRunner {
 
   /// 每次进入前台：先等首屏稳定，按天决定是否做一次兜底清理，然后每 2 小时清理一次。
   /// 离开前台时由调用方取消，下次回来重新计时，避免挂起回来后立刻扫盘。
-  mutating func run() async {
+  func run() async {
     do {
       try await sleep(KingfisherCachePolicy.launchCleanupDelay)
     } catch {
@@ -63,7 +63,7 @@ struct DiskCacheMaintenanceRunner {
   }
 
   /// Kingfisher 的清理回调不区分成功失败，这里记录的是最近一次清理完成时间。
-  private mutating func cleanAndRecord() async {
+  private func cleanAndRecord() async {
     await clean()
     schedule.record(in: defaults, at: now())
   }
@@ -96,7 +96,7 @@ enum KingfisherCachePolicy {
   /// 由根视图绑定 `scenePhase == .active` 调用；测试宿主不跑真实维护循环。
   static func runDiskCacheMaintenance() async {
     guard NSClassFromString("XCTestCase") == nil else { return }
-    var runner = DiskCacheMaintenanceRunner()
+    let runner = DiskCacheMaintenanceRunner()
     await runner.run()
   }
 }

@@ -405,15 +405,15 @@ final class MPImageWarmerTests: XCTestCase {
     defer { defaults.removePersistentDomain(forName: suiteName) }
 
     let now = Date()
-    var sleepCount = 0
+    var sleptDurations: [Duration] = []
     var cleanCount = 0
-    var runner = DiskCacheMaintenanceRunner(
+    let runner = DiskCacheMaintenanceRunner(
       schedule: DiskCacheCleanupSchedule(key: "cleanup"),
       defaults: defaults,
       now: { now },
-      sleep: { _ in
-        sleepCount += 1
-        if sleepCount > 1 { throw CancellationError() }
+      sleep: { duration in
+        sleptDurations.append(duration)
+        if sleptDurations.count > 1 { throw CancellationError() }
       },
       clean: { cleanCount += 1 }
     )
@@ -422,6 +422,10 @@ final class MPImageWarmerTests: XCTestCase {
 
     XCTAssertEqual(cleanCount, 1)
     XCTAssertEqual(defaults.object(forKey: "cleanup") as? Date, now)
+    XCTAssertEqual(
+      sleptDurations,
+      [KingfisherCachePolicy.launchCleanupDelay, KingfisherCachePolicy.cleanupInterval]
+    )
   }
 
   func testDiskCacheMaintenanceSkipsCleanWhenNotDue() async throws {
@@ -432,15 +436,15 @@ final class MPImageWarmerTests: XCTestCase {
     let now = Date()
     DiskCacheCleanupSchedule(key: "cleanup").record(in: defaults, at: now)
 
-    var sleepCount = 0
+    var sleptDurations: [Duration] = []
     var cleanCount = 0
-    var runner = DiskCacheMaintenanceRunner(
+    let runner = DiskCacheMaintenanceRunner(
       schedule: DiskCacheCleanupSchedule(key: "cleanup"),
       defaults: defaults,
       now: { now },
-      sleep: { _ in
-        sleepCount += 1
-        if sleepCount > 1 { throw CancellationError() }
+      sleep: { duration in
+        sleptDurations.append(duration)
+        if sleptDurations.count > 1 { throw CancellationError() }
       },
       clean: { cleanCount += 1 }
     )
@@ -448,6 +452,10 @@ final class MPImageWarmerTests: XCTestCase {
     await runner.run()
 
     XCTAssertEqual(cleanCount, 0)
+    XCTAssertEqual(
+      sleptDurations,
+      [KingfisherCachePolicy.launchCleanupDelay, KingfisherCachePolicy.cleanupInterval]
+    )
   }
 
   func testDiskCacheMaintenanceCleansAgainAfterInterval() async throws {
@@ -455,18 +463,23 @@ final class MPImageWarmerTests: XCTestCase {
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
     defer { defaults.removePersistentDomain(forName: suiteName) }
 
-    let now = Date()
-    DiskCacheCleanupSchedule(key: "cleanup").record(in: defaults, at: now)
+    var currentNow = Date()
+    DiskCacheCleanupSchedule(key: "cleanup").record(in: defaults, at: currentNow)
+    var refreshedNow = currentNow
 
-    var sleepCount = 0
+    var sleptDurations: [Duration] = []
     var cleanCount = 0
-    var runner = DiskCacheMaintenanceRunner(
+    let runner = DiskCacheMaintenanceRunner(
       schedule: DiskCacheCleanupSchedule(key: "cleanup"),
       defaults: defaults,
-      now: { now },
-      sleep: { _ in
-        sleepCount += 1
-        if sleepCount > 2 { throw CancellationError() }
+      now: { currentNow },
+      sleep: { duration in
+        sleptDurations.append(duration)
+        if sleptDurations.count == 2 {
+          currentNow = currentNow.addingTimeInterval(60)
+          refreshedNow = currentNow
+        }
+        if sleptDurations.count > 2 { throw CancellationError() }
       },
       clean: { cleanCount += 1 }
     )
@@ -474,6 +487,14 @@ final class MPImageWarmerTests: XCTestCase {
     await runner.run()
 
     XCTAssertEqual(cleanCount, 1)
+    XCTAssertEqual(defaults.object(forKey: "cleanup") as? Date, refreshedNow)
+    XCTAssertEqual(
+      sleptDurations,
+      [
+        KingfisherCachePolicy.launchCleanupDelay, KingfisherCachePolicy.cleanupInterval,
+        KingfisherCachePolicy.cleanupInterval,
+      ]
+    )
   }
 
   func testDiskCacheMaintenanceStopsWhenCancelledDuringLaunchDelay() async throws {
@@ -481,11 +502,15 @@ final class MPImageWarmerTests: XCTestCase {
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
     defer { defaults.removePersistentDomain(forName: suiteName) }
 
+    var sleptDurations: [Duration] = []
     var cleanCount = 0
-    var runner = DiskCacheMaintenanceRunner(
+    let runner = DiskCacheMaintenanceRunner(
       schedule: DiskCacheCleanupSchedule(key: "cleanup"),
       defaults: defaults,
-      sleep: { _ in throw CancellationError() },
+      sleep: { duration in
+        sleptDurations.append(duration)
+        throw CancellationError()
+      },
       clean: { cleanCount += 1 }
     )
 
@@ -493,6 +518,7 @@ final class MPImageWarmerTests: XCTestCase {
 
     XCTAssertEqual(cleanCount, 0)
     XCTAssertNil(defaults.object(forKey: "cleanup"))
+    XCTAssertEqual(sleptDurations, [KingfisherCachePolicy.launchCleanupDelay])
   }
 
   func testDiskCacheCleanupTrimsToHalfLimit() async throws {
