@@ -370,6 +370,84 @@ final class MPImageWarmerTests: XCTestCase {
     XCTAssertEqual(seconds, 300)
   }
 
+  func testKingfisherDiskCachePolicyUsesDeviceCapacity() {
+    let cache = ImageCache(name: "disk-cache-policy-\(UUID().uuidString)")
+    defer {
+      cache.clearMemoryCache()
+      cache.clearDiskCache()
+    }
+
+    KingfisherCachePolicy.apply(
+      memoryOptimizationEnabled: false,
+      totalCapacityBytes: 32 * 1024 * 1024 * 1024,
+      to: cache
+    )
+    XCTAssertEqual(cache.diskStorage.config.sizeLimit, 1 * 1024 * 1024 * 1024)
+
+    KingfisherCachePolicy.apply(
+      memoryOptimizationEnabled: false,
+      totalCapacityBytes: 64 * 1024 * 1024 * 1024,
+      to: cache
+    )
+    XCTAssertEqual(cache.diskStorage.config.sizeLimit, 2 * 1024 * 1024 * 1024)
+
+    KingfisherCachePolicy.apply(
+      memoryOptimizationEnabled: false,
+      totalCapacityBytes: nil,
+      to: cache
+    )
+    XCTAssertEqual(cache.diskStorage.config.sizeLimit, 1 * 1024 * 1024 * 1024)
+  }
+
+  func testDiskCacheCleanupScheduleRunsOncePerDay() throws {
+    let suiteName = "disk-cache-schedule-\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let schedule = DiskCacheCleanupSchedule(key: "cleanup")
+    let now = Date()
+    XCTAssertTrue(schedule.isDue(defaults: defaults, now: now))
+
+    schedule.record(in: defaults, at: now)
+    XCTAssertFalse(schedule.isDue(defaults: defaults, now: now.addingTimeInterval(23 * 60 * 60)))
+    XCTAssertTrue(schedule.isDue(defaults: defaults, now: now.addingTimeInterval(25 * 60 * 60)))
+    XCTAssertTrue(schedule.isDue(defaults: defaults, now: now.addingTimeInterval(-60)))
+  }
+
+  func testDiskCacheCleanupTrimsToHalfLimit() async throws {
+    let cache = ImageCache(name: "disk-cache-cleanup-\(UUID().uuidString)")
+    defer {
+      cache.clearMemoryCache()
+      try? FileManager.default.removeItem(at: cache.diskStorage.directoryURL)
+    }
+
+    let directory = cache.diskStorage.directoryURL
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    for index in 0..<3 {
+      try Data(repeating: 0xAB, count: 1024)
+        .write(to: directory.appendingPathComponent("cleanup-\(index)"))
+    }
+
+    var config = cache.diskStorage.config
+    config.sizeLimit = 2 * 1024
+    cache.diskStorage.config = config
+
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      KingfisherCachePolicy.cleanDiskCache(in: cache) {
+        continuation.resume()
+      }
+    }
+
+    let size = try cache.diskStorage.totalSize()
+    XCTAssertLessThanOrEqual(size, 1024)
+  }
+
+  func testDeviceTotalCapacityIsReadable() {
+    let capacity = KingfisherCachePolicy.deviceTotalCapacityBytes()
+    XCTAssertNotNil(capacity)
+    XCTAssertGreaterThan(capacity ?? 0, 0)
+  }
+
   func testDetailHeroDownsamplesToTwoKLongEdge() {
     let size = CGSize(width: 1920, height: 1080)
     XCTAssertEqual(MediaDetailBackgroundImage.targetLongEdgePixels, 2560)
