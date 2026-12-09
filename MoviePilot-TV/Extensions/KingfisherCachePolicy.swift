@@ -28,8 +28,8 @@ enum KingfisherCachePolicy {
   static let cleanupScheduleKey = "kingfisherDiskCacheLastCleanupAt"
   /// 延后到首屏之后清理，避免和图片磁盘读抢同一个串行队列。
   static let launchCleanupDelay: Duration = .seconds(8)
-  /// 前台驻留时每 30 分钟兜底清理一次，避免长时间浏览把磁盘写超上限。
-  static let cleanupInterval: Duration = .seconds(30 * 60)
+  /// 前台驻留时每 2 小时兜底清理一次，避免长时间浏览把磁盘写超上限。
+  static let cleanupInterval: Duration = .seconds(2 * 60 * 60)
 
   static func apply(memoryOptimizationEnabled: Bool, to cache: ImageCache = .default) {
     var config = cache.memoryStorage.config
@@ -43,7 +43,7 @@ enum KingfisherCachePolicy {
   }
 
   /// Kingfisher 会在进入后台或终止时自动清理；tvOS 上这两个时机是否总会到达不确定。
-  /// 这里冷启动按天节流兜底一次，之后前台每 30 分钟清理一次，覆盖长时间驻留的情况。
+  /// 这里冷启动按天节流兜底一次，之后前台每 2 小时清理一次，覆盖长时间驻留的情况。
   static func startDiskCacheMaintenance() {
     guard NSClassFromString("XCTestCase") == nil else { return }
     Task { @MainActor in
