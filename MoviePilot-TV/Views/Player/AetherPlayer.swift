@@ -243,6 +243,9 @@ final class AetherPlayer {
   @ObservationIgnored private var seekWaiter: SeekWaiter?
   @ObservationIgnored private var seekWaiterID: UInt64 = 0
 
+  /// 测试用：替换引擎的缓冲读数。真实播放时保持 nil，始终读引擎。
+  @ObservationIgnored var bufferingForTesting: (isBuffering: Bool, fraction: Double?)?
+
   convenience init() {
     self.init(signals: nil)
   }
@@ -282,10 +285,12 @@ final class AetherPlayer {
   }
 
   var isSeekable: Bool { engine?.canSeek ?? false }
-  var isBuffering: Bool { engine?.isBuffering ?? false }
+  var isBuffering: Bool { bufferingForTesting?.isBuffering ?? engine?.isBuffering ?? false }
   /// 缓冲已走到恢复阈值的百分比（0…1）；引擎量不出目标的路径为 nil，界面退回转圈。
   /// 引擎只在软件解码路径和直播的 `liveRebufferResumeSeconds` 下给得出目标，原生点播路径始终是 nil。
-  var rebufferFraction: Double? { engine?.rebufferProgress?.fraction }
+  var rebufferFraction: Double? {
+    bufferingForTesting?.fraction ?? engine?.rebufferProgress?.fraction
+  }
   var isSeeking: Bool { engine?.isSeeking ?? false }
   /// 片长（秒）；还没读到时为 0。
   var duration: Double { engine?.duration ?? 0 }

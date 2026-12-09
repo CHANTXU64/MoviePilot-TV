@@ -2805,6 +2805,45 @@ final class PlaybackCoordinatorTests: XCTestCase {
     await reporter.waitForQueued()
   }
 
+  /// 缓冲状态带进 `PlaybackState`：只有真的在缓冲且有百分比时才带，缓冲结束必须清掉，
+  /// 否则控制条会停在最后一格进度上。走的是控制条真实的事件入口，不是直接读常量。
+  func testPlaybackStateCarriesRebufferFractionOnlyWhileBuffering() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let reporter = coordinator.reporterForTesting
+    let session = try await startEpisodeSession(coordinator)
+    session.onFailure = { _ in }
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals)
+    session.usePlayerForTesting(player)
+    let screen = MediaSession(
+      session: session,
+      onExit: { _ in coordinator.endSession(session) },
+      onSwitchItem: { _, _, _, _, completion in completion(.discarded) })
+
+    screen.start()
+    signals.finishReading(chapters: [])
+    try await waitUntil { screen.state == .playback }
+
+    player.bufferingForTesting = (isBuffering: true, fraction: 0.4)
+    screen.handlePlayerEvent(.updated, generation: player.generation)
+    XCTAssertTrue(screen.playbackState.isBuffering)
+    XCTAssertEqual(screen.playbackState.rebufferFraction, 0.4)
+
+    player.bufferingForTesting = (isBuffering: true, fraction: nil)
+    screen.handlePlayerEvent(.updated, generation: player.generation)
+    XCTAssertTrue(screen.playbackState.isBuffering, "量不出恢复目标时仍然算在缓冲")
+    XCTAssertNil(screen.playbackState.rebufferFraction, "没有百分比就退回转圈")
+
+    player.bufferingForTesting = (isBuffering: false, fraction: 0.9)
+    screen.handlePlayerEvent(.updated, generation: player.generation)
+    XCTAssertFalse(screen.playbackState.isBuffering)
+    XCTAssertNil(screen.playbackState.rebufferFraction, "缓冲结束后残留的百分比会让界面画错进度")
+
+    screen.stop()
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+  }
+
   private func requestPaths(after count: Int) -> [String] {
     PlaybackURLProtocol.stub.requests().dropFirst(count).map { "\($0.method) \($0.url.path)" }
   }
