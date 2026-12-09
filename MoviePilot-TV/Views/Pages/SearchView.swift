@@ -293,6 +293,12 @@ struct UnifiedSearchResult<Header: View>: View {
       || !(viewModel.subscriptionSharePaginator?.items.isEmpty ?? true)
   }
 
+  /// 结果行行尾状态：直接读分页器的实时值，搜索页没有出栈转场，不需要冻结。
+  private static func rowTail<Item: Identifiable>(for paginator: Paginator<Item>?) -> DetailShelfTail {
+    guard let paginator else { return .none }
+    return .resolve(isLoadingMore: paginator.isLoadingMore, hasError: paginator.hasError)
+  }
+
   @ViewBuilder
   private func mediaResultRow(
     title: String,
@@ -305,11 +311,12 @@ struct UnifiedSearchResult<Header: View>: View {
         title: title,
         rowId: rowId,
         items: items,
-        isLoadingMore: paginator?.isLoadingMore ?? false,
+        tail: Self.rowTail(for: paginator),
         loadsPageImages: true,
         onLoadMore: { focusedId in
           Task { await paginator?.loadMore(focusedId) }
         },
+        onRetry: { Task { await paginator?.retryAfterError() } },
         scrollPosition: $scrollPosition,
         onShareTapped: onShareTapped
       )
@@ -381,11 +388,12 @@ struct UnifiedSearchResult<Header: View>: View {
             title: "演职人员",
             rowId: "persons",
             items: personResults,
-            isLoadingMore: viewModel.personPaginator?.isLoadingMore ?? false,
+            tail: Self.rowTail(for: viewModel.personPaginator),
             loadsPageImages: true,
             onLoadMore: { focusedId in
               Task { await viewModel.personPaginator?.loadMore(focusedId) }
             },
+            onRetry: { Task { await viewModel.personPaginator?.retryAfterError() } },
             scrollPosition: $scrollPosition
           )
           .id("persons")
@@ -406,9 +414,10 @@ private struct ResultRow: View {
   let title: String
   let rowId: String
   let items: [MediaInfo]
-  let isLoadingMore: Bool
+  let tail: DetailShelfTail
   let loadsPageImages: Bool
   let onLoadMore: (MediaInfo.ID?) -> Void
+  let onRetry: () -> Void
   @Binding var scrollPosition: String?
   let onShareTapped: (SubscribeShare) -> Void
   @EnvironmentObject var subscriptionHandler: SubscriptionHandler
@@ -476,8 +485,20 @@ private struct ResultRow: View {
             )
           }
 
-          if isLoadingMore {
+          switch tail {
+          case .loading:
             RowLoadingTail(height: 384)
+          case .retry:
+            // 加载更多失败：连续失败到上限后移动焦点不会再请求，这里给一个手动恢复入口。
+            ShelfRetryTail(height: 384) {
+              // 先把焦点交给最后一张卡：按下后按钮换成加载指示，焦点不能跟着掉出本区块。
+              if let lastId = items.last?.id {
+                focusedItemId = lastId
+              }
+              onRetry()
+            }
+          case .none:
+            EmptyView()
           }
         }
         .padding(.top, 25)
@@ -519,9 +540,10 @@ private struct PersonResultRow: View {
   let title: String
   let rowId: String
   let items: [Person]
-  let isLoadingMore: Bool
+  let tail: DetailShelfTail
   let loadsPageImages: Bool
   let onLoadMore: (Person.ID?) -> Void
+  let onRetry: () -> Void
   @Binding var scrollPosition: String?
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
 
@@ -568,8 +590,20 @@ private struct PersonResultRow: View {
             }
           }
 
-          if isLoadingMore {
+          switch tail {
+          case .loading:
             RowLoadingTail(height: 315)
+          case .retry:
+            // 加载更多失败：连续失败到上限后移动焦点不会再请求，这里给一个手动恢复入口。
+            ShelfRetryTail(height: 315) {
+              // 先把焦点交给最后一张卡：按下后按钮换成加载指示，焦点不能跟着掉出本区块。
+              if let lastId = items.last?.id {
+                focusedItemId = lastId
+              }
+              onRetry()
+            }
+          case .none:
+            EmptyView()
           }
         }
         .padding(.top, 25)

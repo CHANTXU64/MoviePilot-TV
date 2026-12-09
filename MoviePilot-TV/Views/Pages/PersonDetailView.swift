@@ -29,8 +29,10 @@ struct PersonDetailView: View {
       items: viewModel.paginator.items,
       isLoading: viewModel.isLoadingDetails || viewModel.paginator.isFirstLoading,
       isLoadingMore: viewModel.paginator.isLoadingMore,
+      hasError: viewModel.paginator.hasError,
+      onRetry: { Task { await viewModel.paginator.refresh() } },
       onLoadMore: { currentItem in
-        Task { await viewModel.paginator.loadMore(currentItem) }
+        Task { await viewModel.paginator.loadMoreOrRetryAfterError(currentItem) }
       },
       header: {
         VStack(alignment: .leading, spacing: 40) {

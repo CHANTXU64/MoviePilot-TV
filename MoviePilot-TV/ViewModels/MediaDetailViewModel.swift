@@ -1062,7 +1062,8 @@ class MediaDetailViewModel: ObservableObject {
 
   /// 已有内容、加载更多失败时行尾的「重试」按钮：只重试当前分类的下一批。
   func retryDoubanDiscussionNextPage() {
-    guard hasAppliedFullDetail, canLoadDoubanDiscussion, doubanSourceBox.value != nil else { return }
+    guard !isPopped, hasAppliedFullDetail, canLoadDoubanDiscussion, doubanSourceBox.value != nil
+    else { return }
     let paginator = doubanPaginator(for: doubanDiscussionKind)
     Task { await paginator.retryAfterError() }
   }
@@ -2054,7 +2055,7 @@ class MediaDetailViewModel: ObservableObject {
     relatedContentTask = nil
     relatedContentChildTasks.forEach { $0.cancel() }
     relatedContentChildTasks.removeAll()
-    // 转场里还会渲染：先记下两处行尾的展示状态，取消分页后尾部指示、重试入口和失败卡都不变。
+    // 转场里还会渲染：先记下五条货架行与豆瓣两行的展示状态，取消分页后尾部指示、重试入口和失败卡都不变。
     freezeRowTailsForPop()
     actorsPaginator.cancel()
     recommendPaginator.cancel()

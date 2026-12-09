@@ -155,6 +155,9 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
   let items: [MediaInfo]
   let isLoading: Bool
   let isLoadingMore: Bool
+  /// 首屏加载失败：空网格没有卡片可触底，只能给一个可聚焦的恢复入口。
+  let hasError: Bool
+  let onRetry: () -> Void
   let onLoadMore: (MediaInfo.ID?) -> Void
   let header: Header
   let contextMenu: ((MediaInfo) -> ContextMenu)?
@@ -175,6 +178,8 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
     items: [MediaInfo],
     isLoading: Bool,
     isLoadingMore: Bool,
+    hasError: Bool = false,
+    onRetry: @escaping () -> Void = {},
     onLoadMore: @escaping (MediaInfo.ID?) -> Void,
     loadMoreThreshold: Int = 24,
     loadsImages: Bool = true,
@@ -187,6 +192,8 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
     self.items = items
     self.isLoading = isLoading
     self.isLoadingMore = isLoadingMore
+    self.hasError = hasError
+    self.onRetry = onRetry
     self.onLoadMore = onLoadMore
     self.loadMoreThreshold = loadMoreThreshold
     self.loadsImages = loadsImages
@@ -217,6 +224,8 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
     items: [MediaInfo],
     isLoading: Bool,
     isLoadingMore: Bool,
+    hasError: Bool = false,
+    onRetry: @escaping () -> Void = {},
     onLoadMore: @escaping (MediaInfo.ID?) -> Void,
     loadMoreThreshold: Int = 24,
     loadsImages: Bool = true,
@@ -228,6 +237,8 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
     self.items = items
     self.isLoading = isLoading
     self.isLoadingMore = isLoadingMore
+    self.hasError = hasError
+    self.onRetry = onRetry
     self.onLoadMore = onLoadMore
     self.loadMoreThreshold = loadMoreThreshold
     self.loadsImages = loadsImages
@@ -271,13 +282,27 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
           // 整页加载的转圈由 ScrollView 外层的 pageLoadingOverlay 居中显示。
           EmptyView()
         } else if items.isEmpty {
-          HStack {
-            Spacer()
-            Text("暂无数据")
-              .foregroundColor(.secondary)
-              .padding()
-              .focusable()
-            Spacer()
+          if hasError {
+            // 首屏加载失败没有卡片可触底，「加载更多」那条自动重试路径到不了这里。
+            VStack(spacing: 12) {
+              Text("加载失败")
+                .font(.body)
+                .foregroundStyle(.secondary)
+              Button("重试", action: onRetry)
+            }
+            .frame(maxWidth: .infinity, minHeight: 120)
+            .padding(.top, 25)
+            // 整块撑满宽度当焦点区域：从上下哪一列按过来都能进到「重试」。
+            .focusSection()
+          } else {
+            HStack {
+              Spacer()
+              Text("暂无数据")
+                .foregroundColor(.secondary)
+                .padding()
+                .focusable()
+              Spacer()
+            }
           }
         } else {
 

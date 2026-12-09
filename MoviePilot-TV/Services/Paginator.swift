@@ -229,6 +229,18 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     await runLoadSequence()
   }
 
+  /// 触底加载：连续失败到上限、移动焦点不再自动加载后，下一次触底直接重试。
+  ///
+  /// 网格没有行尾重试入口，用它代替 `loadMore`。每次触底最多重发一次，重试次数由用户的
+  /// 触底操作决定：没有后台定时重试，失败次数清零后重新累计。
+  public func loadMoreOrRetryAfterError(_ currentItemId: ItemType.ID? = nil) async {
+    guard hasError, !hasMore else {
+      await loadMore(currentItemId)
+      return
+    }
+    await retryAfterError()
+  }
+
   /// 取消当前数据加载，并让已恢复的旧请求结果失效。
   public func cancel() {
     generation += 1

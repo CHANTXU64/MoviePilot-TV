@@ -1060,6 +1060,41 @@ final class PaginatorTests: XCTestCase {
     XCTAssertEqual(probe.cursors.last, PageCursor(page: 2, offset: 1))
   }
 
+  /// 网格触底：失败到上限后 `loadMore` 不再请求，`loadMoreOrRetryAfterError` 在下一次触底自动恢复；
+  /// 正常状态下它与 `loadMore` 同一条路径，不额外多发请求。
+  @MainActor
+  func testLoadMoreOrRetryAfterErrorResumesAtTail() async throws {
+    let probe = CursorProbe()
+    var failsAfterFirstPage = true
+    let paginator = Paginator<TestItem>(
+      threshold: 1,
+      cursorFetcher: { cursor in
+        probe.cursors.append(cursor)
+        if cursor.page >= 2, failsAfterFirstPage { throw TestFailure.expected }
+        return PaginatedBatch(items: [TestItem(id: cursor.page)], total: 3)
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+
+    await paginator.refresh()
+    for _ in 0..<3 { await paginator.loadMore() }
+    XCTAssertTrue(paginator.hasError)
+    XCTAssertFalse(paginator.hasMore, "连续失败 3 次后停止加载")
+
+    failsAfterFirstPage = false
+    await paginator.loadMoreOrRetryAfterError()
+    XCTAssertEqual(paginator.items.map(\.id), [1, 2], "触底自动恢复并从当前游标继续")
+    XCTAssertFalse(paginator.hasError)
+
+    await paginator.loadMoreOrRetryAfterError()
+    XCTAssertEqual(paginator.items.map(\.id), [1, 2, 3], "正常状态走 loadMore，不多发空请求")
+    XCTAssertFalse(paginator.hasMore)
+    XCTAssertEqual(probe.cursors.count, 6)
+  }
+
   /// 没有错误时手动重试不发请求：成功到底的列表不会被重新打开。
   @MainActor
   func testRetryAfterErrorIgnoresSuccessfulEnd() async {

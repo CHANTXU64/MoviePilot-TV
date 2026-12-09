@@ -38,10 +38,15 @@ struct CollectionDetailView: View {
       items: viewModel.paginator.items,
       isLoading: viewModel.paginator.isFirstLoading,
       isLoadingMore: viewModel.paginator.isLoadingMore,
+      hasError: viewModel.paginator.hasError,
+      onRetry: {
+        guard allowsRequests else { return }
+        Task { await viewModel.paginator.refresh() }
+      },
       onLoadMore: { currentItem in
         guard allowsRequests else { return }
         Task {
-          await viewModel.paginator.loadMore(currentItem)
+          await viewModel.paginator.loadMoreOrRetryAfterError(currentItem)
         }
       },
       loadsImages: allowsRequests,
