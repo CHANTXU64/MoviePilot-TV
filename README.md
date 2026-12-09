@@ -125,7 +125,7 @@ UI 预览测试请切到 `ai/ui-preview-mode` 分支，该分支不计划合并�
 
 播放界面的部分代码改自 [Swiftfin](https://github.com/jellyfin/Swiftfin)，这些文件按 MPL-2.0 提供。应用还内置了播放内核 [AetherEngine](https://github.com/superuser404notfound/AetherEngine)、FFmpeg 等第三方组件，各自遵循原有许可，完整列表和许可原文见应用内「设置 → 第三方软件许可」。
 
-两类文件在仓库里并存，仓库整体不能按其中一种协议理解，以各文件头部的许可声明为准。
+两类文件在仓库里并存，仓库整体不能按其中一种协议理解：改自 Swiftfin 的文件在头部标注了 MPL-2.0，其余本项目原创代码（未标注的文件）适用根目录的 CC0 1.0 Universal。
 
 ## 鸣谢
 

@@ -34,9 +34,10 @@ nonisolated enum ThirdPartyNotices {
   static let all: [ThirdPartyNotice] = [
     ThirdPartyNotice(
       name: "AetherEngine",
-      license: "LGPL-3.0（含商店/DRM 例外）",
+      license: "LGPL-3.0 + 例外",
       details: [
         "播放内核，负责应用内播放。",
+        "许可例外：可经第三方应用商店/测试分发平台分发，覆盖平台签名、DRM 和重链接限制；原文见 APP STORE / DRM EXCEPTION。",
         "Copyright (C) 2026 Vincent Herbst",
         "源码（\(aetherEngineVersion)）：https://github.com/superuser404notfound/AetherEngine/tree/\(aetherEngineVersion)",
       ],
