@@ -1286,6 +1286,16 @@ struct SystemView: View {
           )
           .font(.body.bold())
           .focused($focusedItem, equals: .homeMediaTapPlaysInApp)
+        case .upscalesFullHDVideo:
+          Toggle(
+            "1080p 画面放大到电视分辨率",
+            isOn: Binding(
+              get: { viewModel.upscalesFullHDVideo },
+              set: { viewModel.upscalesFullHDVideo = $0 }
+            )
+          )
+          .font(.body.bold())
+          .focused($focusedItem, equals: .upscalesFullHDVideo)
         }
       }
     }
@@ -1686,6 +1696,7 @@ struct SystemView: View {
         .topShelfExploreField, .topShelfExploreOption, .topShelfExploreSourceOption,
         .topShelfExploreSave, .topShelfExploreReset, .logRecording, .logDownRedirector, .logLevelFilter,
         .homeMediaTapPlaysInApp, .inAppPlayback, .memoryOptimizationMode,
+        .upscalesFullHDVideo,
         .logTimeFilter:
         break
       }
@@ -1710,6 +1721,8 @@ struct SystemView: View {
       return "开启后，管理员可以在应用内直接播放 \(MediaServerAdapters.supportedNames) 中的电影和剧集；关闭后详情页和首页都不再提供应用内播放。（只影响 TV 端）"
     case (.playback, .homeMediaTapPlaysInApp):
       return "开启后，首页“最近添加”中的电影和剧集点击后直接在应用内播放（剧集从第一集开始）；关闭时跳转媒体服务器 App。长按卡片两种方式都可以选。（只影响 TV 端）"
+    case (.playback, .upscalesFullHDVideo):
+      return "开启后，SDR 的 1080p 片源会放大到电视分辨率（Lanczos-3），画质更细；这类片源同时改用软件解码，功耗和发热会略高，E-AC-3 的杜比全景声也会按解码后的声道播放、失去对象音频。HDR、杜比视界和 720p 及以下的片源不受影响。（只影响 TV 端）"
     case (.memoryOptimization, .memoryOptimizationMode(let mode)):
       return memoryOptimizationModeDescription(for: mode)
     case (.connection, .relogin):
@@ -1886,6 +1899,7 @@ enum SystemSettingsFocus: Hashable {
   case homeMediaTapPlaysInApp
   case playbackSettings
   case inAppPlayback
+  case upscalesFullHDVideo
   case defaultOpenTMDBDetail
   case preloadTMDBDetails
   case doubanCommentsInDetail

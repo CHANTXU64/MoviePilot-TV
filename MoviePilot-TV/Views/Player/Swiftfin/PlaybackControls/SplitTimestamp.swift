@@ -79,10 +79,18 @@ extension VideoPlayer.PlaybackControls {
                     "\(scan.direction == .forward ? "快进" : "快退") \(scan.rate.formatted(.playbackRate))"
                 )
             } else if mediaSession.activity == .loading || mediaSession.playbackState.isBuffering {
-                SizedProgressView(diameter: statusIndicatorSize)
-                    .progressViewStyle(.circular)
-                    .tint(.primary)
-                    .accessibilityLabel(mediaSession.activity == .loading ? "加载中" : "缓冲中")
+                if mediaSession.activity != .loading,
+                    let fraction = mediaSession.playbackState.rebufferFraction
+                {
+                    bufferingRing(fraction)
+                        .accessibilityLabel("缓冲中")
+                        .accessibilityValue("\(Int((min(1, max(0, fraction)) * 100).rounded()))%")
+                } else {
+                    SizedProgressView(diameter: statusIndicatorSize)
+                        .progressViewStyle(.circular)
+                        .tint(.primary)
+                        .accessibilityLabel(mediaSession.activity == .loading ? "加载中" : "缓冲中")
+                }
             } else if mediaSession.playbackRequestStatus == .paused {
                 Image(systemName: AppSymbol.playbackPaused)
                     .resizable()
@@ -90,6 +98,20 @@ extension VideoPlayer.PlaybackControls {
                     .frame(width: statusIndicatorSize, height: statusIndicatorSize)
                     .accessibilityLabel("暂停")
             }
+        }
+
+        /// 缓冲有真实进度时画圆环（和卡片上的进度同一写法）；引擎量不出恢复阈值时仍是转圈。
+        private func bufferingRing(_ fraction: Double) -> some View {
+            let lineWidth = max(3, statusIndicatorSize * 0.1)
+            return ZStack {
+                Circle()
+                    .stroke(.primary.opacity(0.25), lineWidth: lineWidth)
+                Circle()
+                    .trim(from: 0, to: max(0.02, min(1, fraction)))
+                    .stroke(.primary, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+            }
+            .frame(width: statusIndicatorSize, height: statusIndicatorSize)
         }
 
         var body: some View {

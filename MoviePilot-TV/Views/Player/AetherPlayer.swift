@@ -283,6 +283,9 @@ final class AetherPlayer {
 
   var isSeekable: Bool { engine?.canSeek ?? false }
   var isBuffering: Bool { engine?.isBuffering ?? false }
+  /// 缓冲已走到恢复阈值的百分比（0…1）；引擎量不出目标的路径为 nil，界面退回转圈。
+  /// 引擎只在软件解码路径和直播的 `liveRebufferResumeSeconds` 下给得出目标，原生点播路径始终是 nil。
+  var rebufferFraction: Double? { engine?.rebufferProgress?.fraction }
   var isSeeking: Bool { engine?.isSeeking ?? false }
   /// 片长（秒）；还没读到时为 0。
   var duration: Double { engine?.duration ?? 0 }
@@ -358,6 +361,7 @@ final class AetherPlayer {
     options.preferredSubtitleLanguages = Self.preferredSubtitleLanguages
     options.skipsContainerAttachments = true
     options.matchContentEnabled = DisplayModeGate.currentDisplay?.isDisplayCriteriaMatchingEnabled ?? true
+    options.upscalesFullHDVideo = PlaybackPreferences.upscalesFullHDVideo
     loadTask = Task { [weak self] in
       do {
         try await engine.load(url: url, startPosition: startTime, options: options)
@@ -531,6 +535,7 @@ final class AetherPlayer {
       engine.$sourceVideoWidth.map { _ in () }.eraseToAnyPublisher(),
       engine.$sourceVideoHeight.map { _ in () }.eraseToAnyPublisher(),
       engine.$softwareDisplaySize.map { _ in () }.eraseToAnyPublisher(),
+      engine.$rebufferProgress.map { _ in () }.eraseToAnyPublisher(),
     ] {
       publisher.sink { [weak self] in self?.scheduleUpdate() }.store(in: &subscriptions)
     }

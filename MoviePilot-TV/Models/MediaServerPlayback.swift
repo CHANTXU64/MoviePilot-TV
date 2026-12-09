@@ -176,8 +176,32 @@ nonisolated enum PlaybackPreferences {
     NotificationCenter.default.post(name: inAppPlaybackDidChangeNotification, object: nil)
   }
 
+  static let upscalesFullHDVideoKey = "upscalesFullHDVideo"
+  /// 1080p 上采样默认关：引擎为此把会话切到软件解码路径，GPU 每帧多几毫秒，让用户自己权衡。
+  static let defaultUpscalesFullHDVideo = false
+
+  /// 把 SDR 1080p 片源用 Lanczos-3 放大到显示尺寸（`LoadOptions.upscalesFullHDVideo`）。
+  /// 引擎按「任一轴大于 1280x720 且不超过 1920x1080」取片源，所以 720p 及以下才真的不受影响；
+  /// HDR、杜比视界、显示尺寸不大于片源、无线 AirPlay 的会话也由引擎另走原路。
+  static var upscalesFullHDVideo: Bool {
+    bool(forKey: upscalesFullHDVideoKey, default: defaultUpscalesFullHDVideo)
+  }
+
+  static func setUpscalesFullHDVideo(_ enabled: Bool) {
+    UserDefaults.standard.set(enabled, forKey: upscalesFullHDVideoKey)
+  }
+
   private static func bool(forKey key: String, default defaultValue: Bool) -> Bool {
     UserDefaults.standard.object(forKey: key) as? Bool ?? defaultValue
+  }
+}
+
+/// 引擎的上采样阶段只在 tvOS 26 及以后编入，更早的系统上这个开关不会有任何效果，
+/// 设置页据此隐藏这一行，免得用户打开一个空转的开关。
+nonisolated enum UpscaleAvailability {
+  static var isSupported: Bool {
+    if #available(tvOS 26.0, *) { return true }
+    return false
   }
 }
 

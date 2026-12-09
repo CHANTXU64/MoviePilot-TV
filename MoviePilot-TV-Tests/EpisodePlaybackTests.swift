@@ -282,11 +282,39 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(backendVersion: nil, inAppPlaybackEnabled: true), [.versionRequirement])
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(backendVersion: "v3.2.6", inAppPlaybackEnabled: true),
-      [.inAppPlayback, .homeMediaTap])
+      SystemViewModel.playbackSettingRows(
+        backendVersion: "v3.2.6", inAppPlaybackEnabled: true, upscalingAvailable: true),
+      [.inAppPlayback, .homeMediaTap, .upscalesFullHDVideo])
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(backendVersion: "v3.2.6", inAppPlaybackEnabled: false), [.inAppPlayback],
-      "关掉后只在应用内播放才有意义的两项不显示")
+      SystemViewModel.playbackSettingRows(
+        backendVersion: "v3.2.6", inAppPlaybackEnabled: false, upscalingAvailable: true),
+      [.inAppPlayback, .upscalesFullHDVideo],
+      "关掉应用内播放后只隐藏「首页点击行为」；1080p 上采样与本开关无关，仍然显示")
+    XCTAssertEqual(
+      SystemViewModel.playbackSettingRows(
+        backendVersion: "v3.2.6", inAppPlaybackEnabled: true, upscalingAvailable: false),
+      [.inAppPlayback, .homeMediaTap],
+      "系统低于 tvOS 26 时引擎没有上采样阶段，这一行不显示")
+  }
+
+  /// 1080p 上采样开关的默认值与往返：默认关，写入后读得到，关回去也读得到。
+  func testUpscalesFullHDVideoPreferenceDefaultsOffAndRoundTrips() {
+    let key = PlaybackPreferences.upscalesFullHDVideoKey
+    let original = UserDefaults.standard.object(forKey: key)
+    defer {
+      if let original {
+        UserDefaults.standard.set(original, forKey: key)
+      } else {
+        UserDefaults.standard.removeObject(forKey: key)
+      }
+    }
+    UserDefaults.standard.removeObject(forKey: key)
+    XCTAssertFalse(
+      PlaybackPreferences.upscalesFullHDVideo, "默认关闭，避免默默把 1080p 片源切到软件解码")
+    PlaybackPreferences.setUpscalesFullHDVideo(true)
+    XCTAssertTrue(PlaybackPreferences.upscalesFullHDVideo)
+    PlaybackPreferences.setUpscalesFullHDVideo(false)
+    XCTAssertFalse(PlaybackPreferences.upscalesFullHDVideo)
   }
 
   func testBackendVersionGatePolarities() {

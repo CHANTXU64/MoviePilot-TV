@@ -165,6 +165,8 @@ final class MediaSession {
     var isReady = false
     var isSeekable = false
     var isBuffering = false
+    /// 缓冲已走到恢复阈值的百分比（0…1）；引擎量不出目标的路径为 nil。
+    var rebufferFraction: Double?
     var duration: Duration?
   }
 
@@ -666,6 +668,7 @@ final class MediaSession {
       isReady: hasStarted && enginePlayer.isPlaybackReady,
       isSeekable: enginePlayer.isSeekable || enginePlayer.status == .ended,
       isBuffering: enginePlayer.isBuffering,
+      rebufferFraction: enginePlayer.isBuffering ? enginePlayer.rebufferFraction : nil,
       duration: duration.isFinite && duration > 0 ? .milliseconds(Int64(duration * 1000)) : nil)
     if playbackState != next {
       playbackState = next
