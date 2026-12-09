@@ -1039,6 +1039,60 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
     XCTAssertFalse(preloadTask.isDirectSubscriptionStatusPending, "查询被取消后不再转圈")
   }
 
+  /// 转场中这一页还会渲染 `PresentationTransitionRetention.duration` 那么久：
+  /// 出栈清理只取消任务，头部不能从「已订阅」翻回「订阅」。
+  @MainActor
+  func testCancelForPopKeepsSubscribedHeaderDuringExitTransition() {
+    let detail = MediaInfo(tmdb_id: 776_661, title: "已订阅电影", type: "电影")
+    let preloadTask = MediaPreloadTask(partialMedia: detail)
+    preloadTask.isSubscribed = true
+
+    let viewModel = MediaDetailViewModel(detail: detail)
+    viewModel.preloadTask = preloadTask
+
+    viewModel.cancelForPop()
+
+    XCTAssertTrue(viewModel.preloadTask === preloadTask, "出栈不清展示所读的预载任务")
+    XCTAssertTrue(viewModel.isSubscribed)
+    XCTAssertEqual(
+      MediaDetailView.headerSubscribeButtonTitle(
+        isSubscribed: viewModel.isSubscribed, detail: detail),
+      "已订阅")
+  }
+
+  /// 首次订阅查询还在途时出栈：按钮停在转圈那一帧，查询被取消后也不停转。
+  @MainActor
+  func testCancelForPopKeepsPendingSubscriptionIconDuringExitTransition() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DetailHeaderSubscriptionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    let tmdbId = 776_662
+    await DetailHeaderSubscriptionURLProtocol.stub.reset()
+    await DetailHeaderSubscriptionURLProtocol.stub.setResolvedSubscription(tmdbId: tmdbId, id: 7007)
+    service.baseURLForTesting = "http://detail-header-subscription-tests.local"
+    configureDetailHeaderSubscriptionAccess(service)
+
+    let detail = MediaInfo(tmdb_id: tmdbId, title: "查询途中出栈", type: "电影")
+    let preloadTask = MediaPreloadTask(partialMedia: detail, apiService: service)
+    let viewModel = MediaDetailViewModel(detail: detail, apiService: service)
+    viewModel.preloadTask = preloadTask
+    XCTAssertTrue(viewModel.isDirectSubscriptionStatusPending)
+
+    // 真实顺序：出栈取消查询（标记取消）→ 页面清理冻结展示 → 取消的请求随后收尾。
+    let check = Task { await preloadTask.refreshDirectSubscription(for: detail) }
+    check.cancel()
+    viewModel.cancelForPop()
+    let didRefresh = await check.value
+    XCTAssertFalse(didRefresh)
+    XCTAssertFalse(preloadTask.isDirectSubscriptionStatusPending)
+
+    XCTAssertTrue(viewModel.isDirectSubscriptionStatusPending, "出栈后按钮停在最后一帧")
+  }
+
   @MainActor
   func testSubscriptionUpdateRefreshesPinnedPreloadTaskWithoutRefreshingPosterWallCache()
     async throws

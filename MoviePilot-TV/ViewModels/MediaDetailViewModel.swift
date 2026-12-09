@@ -1072,10 +1072,13 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   /// 取消在途解析并推进代际：旧任务即使还在跑，完成时也会被丢弃。
-  private func cancelDoubanResolution() {
+  /// `keepsDisplayState`：页面离场时用。转场中这一页还会再渲染
+  /// `PresentationTransitionRetention.duration` 那么久，「豆瓣」按钮的转圈要停在最后一帧。
+  private func cancelDoubanResolution(keepsDisplayState: Bool = false) {
     doubanResolutionTask?.cancel()
     doubanResolutionTask = nil
     doubanResolutionGeneration &+= 1
+    guard !keepsDisplayState else { return }
     isResolvingDoubanSource = false
     resolvingSeason = nil
   }
@@ -1955,8 +1958,15 @@ class MediaDetailViewModel: ObservableObject {
     }
   }
 
-  /// 仅在页面已确认被 Pop 出 NavigationPath 后调用。
+  /// 页面离场后调用：Pop 出 NavigationPath，或被目标交接替换。
+  /// 这里只取消本页的在途工作，不改写本页的结论与等待状态（订阅、豆瓣解析等）：
+  /// 转场中 SwiftUI 还会重绘这一页 `PresentationTransitionRetention.duration` 那么久，
+  /// 出栈时落下的状态会在退场画面里闪一下。
   func cancelForPop() {
+    // 转场中页面还会再渲染：还在等待的订阅查询停在最后一帧，取消后的收尾不再拨动按钮。
+    if frozenDirectSubscriptionStatusPending == nil {
+      frozenDirectSubscriptionStatusPending = preloadTask?.isDirectSubscriptionStatusPending
+    }
     playbackAvailabilityObservation = nil
     playbackEndObservations.removeAll()
     mediaServerExistsTask?.cancel()
@@ -1982,8 +1992,10 @@ class MediaDetailViewModel: ObservableObject {
     confirmedMappingRecheckTask?.cancel()
     confirmedMappingRecheckTask = nil
     confirmedMappingRecheckGeneration &+= 1
-    cancelDoubanResolution()
-    preloadTask = nil
+    cancelDoubanResolution(keepsDisplayState: true)
+    // 预载任务留在这里不置空：任务由页面容器持有，取消与释放归预载器的 owner 计数
+    // （Pop 走 `releaseNavigation`，目标交接走 `releaseReplacedNavigation`）。
+    // 清掉这份引用只会让 `isSubscribed` 在转场里读成未订阅，把「已订阅」翻回「订阅」。
   }
 
   /// 详情最终加载失败：结束两个待定占位；已确认的播放目标和跳转链接由原流程处置。
@@ -2580,6 +2592,13 @@ class MediaDetailViewModel: ObservableObject {
   var isSubscribed: Bool {
     preloadTask?.isSubscribed ?? false
   }
+
+  /// 首次订阅查询是否还在等结论（从 preloadTask 读取）。
+  /// 出栈后返回冻结值：转场里查询被取消时，头部按钮不能在这里停转。
+  var isDirectSubscriptionStatusPending: Bool {
+    frozenDirectSubscriptionStatusPending ?? preloadTask?.isDirectSubscriptionStatusPending ?? false
+  }
+  private var frozenDirectSubscriptionStatusPending: Bool?
 
   /// 取消订阅状态标记
   @Published var isUnsubscribing = false

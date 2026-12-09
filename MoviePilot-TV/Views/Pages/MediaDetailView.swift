@@ -1722,7 +1722,7 @@ struct MediaDetailView: View {
                 isDirect: isDirect,
                 isEntryLoading: isEntryLoading,
                 isAwaitingDetailTarget: isAwaitingDetailTarget,
-                isDirectSubscriptionStatusPending: preloadTask.isDirectSubscriptionStatusPending,
+                isDirectSubscriptionStatusPending: viewModel.isDirectSubscriptionStatusPending,
                 isSeasonLoading: isSeasonLoading,
                 isSeasonDataLoaded: preloadTask.isSeasonDataLoaded,
                 hasSeasonLoadError: hasSeasonLoadError,

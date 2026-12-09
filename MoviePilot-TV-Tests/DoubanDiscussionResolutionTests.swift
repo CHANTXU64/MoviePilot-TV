@@ -1583,6 +1583,36 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertEqual(tvViewModel.doubanJumpButtonState, .ready, "换季重解析期间仍指向第 1 季")
   }
 
+  /// 页面离场时只取消解析、不清等待状态：转场中这一页还会渲染
+  /// `PresentationTransitionRetention.duration` 那么久，「豆瓣」按钮要停在转圈那一帧。
+  func testCancelForPopKeepsDoubanJumpButtonPending() async throws {
+    let lookups = FakeDoubanLookups()
+    lookups.imdbResult = .success("1292052")
+    lookups.delay = .milliseconds(300)
+    let movie = MediaInfo(
+      tmdb_id: 278,
+      imdb_id: "tt0111161",
+      source: "themoviedb",
+      title: "肖申克的救赎",
+      type: "电影",
+      year: "1994"
+    )
+    let viewModel = makeViewModel(detail: movie, lookups: lookups)
+
+    viewModel.applyFullDetail(movie)
+    XCTAssertEqual(viewModel.doubanJumpButtonState, .pending)
+    // 替身在发结果前先记下调用：等到这一步才说明直查真的发出去了，取消发生在请求在途时。
+    try await waitUntil("IMDb 直查在途") { lookups.imdbCalls.count == 1 }
+
+    viewModel.cancelForPop()
+
+    XCTAssertTrue(viewModel.isResolvingDoubanSource, "出栈不清等待状态，按钮停在转圈那一帧")
+    // 被取消的解析随后结束，也不能把转圈落成不可用。
+    try await Task.sleep(for: .milliseconds(450))
+    XCTAssertTrue(viewModel.isResolvingDoubanSource)
+    XCTAssertEqual(viewModel.doubanJumpButtonState, .pending)
+  }
+
   /// 电视剧等剧集行报季：等的时候转圈；剧集行报不出季号（没有季、选着剧集组）时不再转，报上季号后照常解析。
   func testDoubanJumpButtonWaitsForEpisodeRowSeason() async throws {
     let lookups = FakeDoubanLookups()
