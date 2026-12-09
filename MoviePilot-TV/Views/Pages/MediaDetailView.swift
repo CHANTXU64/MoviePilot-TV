@@ -2460,9 +2460,9 @@ struct MediaDetailView: View {
                   )
                   .focused($focusedDiscussionId, equals: entry.id)
                 }
-                if paginator.isLoadingMore {
+                if viewModel.doubanIsLoadingMore(for: kind) {
                   RowLoadingTail(height: DoubanDiscussionCard.cardHeight)
-                } else if paginator.hasError {
+                } else if viewModel.doubanHasError(for: kind) {
                   // 加载更多失败：连续失败到上限后移动焦点不会再请求，这里给一个手动恢复入口。
                   Button {
                     // 先把焦点交给最后一张卡：按下后按钮换成加载指示，焦点不能跟着掉出本区块。

@@ -167,8 +167,13 @@ class MediaDetailViewModel: ObservableObject {
   private var relatedContentChildTasks: [Task<Void, Never>] = []
   /// 已发起过首屏请求的分类；离页前不会自动重发，失败只能由用户在状态卡上重试。
   private var requestedDoubanKinds: Set<DoubanDiscussionEntry.Kind> = []
-  /// 出栈时冻结的两行状态：取消分页会把首屏加载翻成失败卡，退场画面要停在最后一帧。
-  private var frozenDoubanRowStates: [DoubanDiscussionEntry.Kind: DoubanDiscussionRowState] = [:]
+  /// 出栈时冻结的两行展示：取消分页会同时清掉首屏状态和尾部加载态，退场画面要停在最后一帧。
+  private struct FrozenDoubanRowDisplay {
+    let state: DoubanDiscussionRowState
+    let isLoadingMore: Bool
+    let hasError: Bool
+  }
+  private var frozenDoubanRows: [DoubanDiscussionEntry.Kind: FrozenDoubanRowDisplay] = [:]
   /// 用户亲手切换过分类后，不再因为短评为空自动改看影评。
   private var hasUserChosenDoubanKind = false
   /// 解析出的豆瓣条目；短评/影评分页器从盒子里读，详情换过条目时整块重来。
@@ -659,7 +664,7 @@ class MediaDetailViewModel: ObservableObject {
 
   func doubanRowState(for kind: DoubanDiscussionEntry.Kind) -> DoubanDiscussionRowState {
     // 页面已离场：停在退场前那一帧，不把取消分页当成失败。
-    if let frozen = frozenDoubanRowStates[kind] { return frozen }
+    if let frozen = frozenDoubanRows[kind] { return frozen.state }
     // 重新解析期间（例如点失败卡上的重试）还没有条目：显示加载卡，区块和焦点都不消失。
     if isResolvingDoubanSource, doubanSourceBox.value == nil { return .loading }
     // 豆瓣条目解析失败（网络/接口错误）时给可重试的失败卡，而不是整块消失。
@@ -672,6 +677,18 @@ class MediaDetailViewModel: ObservableObject {
       hasError: paginator.hasError,
       hasMore: paginator.hasMore
     )
+  }
+
+  /// 豆瓣行尾部是否在加载下一页；出栈后返回冻结值，退场时尾部的加载指示不会消失。
+  func doubanIsLoadingMore(for kind: DoubanDiscussionEntry.Kind) -> Bool {
+    if let frozen = frozenDoubanRows[kind] { return frozen.isLoadingMore }
+    return doubanPaginator(for: kind).isLoadingMore
+  }
+
+  /// 豆瓣行尾部是否加载失败；出栈后返回冻结值，退场时重试入口不会被撤掉。
+  func doubanHasError(for kind: DoubanDiscussionEntry.Kind) -> Bool {
+    if let frozen = frozenDoubanRows[kind] { return frozen.hasError }
+    return doubanPaginator(for: kind).hasError
   }
 
   /// 区块是否可见（不含入口条件；入口条件由视图结合当前设置判断）。
@@ -1990,11 +2007,19 @@ class MediaDetailViewModel: ObservableObject {
     actorsPaginator.cancel()
     recommendPaginator.cancel()
     similarPaginator.cancel()
-    // 转场里还会渲染：先记下豆瓣两行的状态，取消分页后不再翻成失败卡。
-    frozenDoubanRowStates = [
-      .comment: doubanRowState(for: .comment),
-      .review: doubanRowState(for: .review),
-    ]
+    // 转场里还会渲染：先记下豆瓣两行的展示状态，取消分页后不再翻成失败卡、尾部的加载指示也不消失。
+    frozenDoubanRows = Dictionary(
+      uniqueKeysWithValues: DoubanDiscussionEntry.Kind.allCases.map { kind in
+        let paginator = doubanPaginator(for: kind)
+        return (
+          kind,
+          FrozenDoubanRowDisplay(
+            state: doubanRowState(for: kind),
+            isLoadingMore: paginator.isLoadingMore,
+            hasError: paginator.hasError
+          )
+        )
+      })
     doubanCommentsPaginator.cancel()
     doubanReviewsPaginator.cancel()
     doubanRecommendPaginator.cancel()
@@ -2686,6 +2711,8 @@ class MediaDetailViewModel: ObservableObject {
   /// 刷新订阅状态：同时更新全局订阅和分季订阅（preloadTask 是唯一数据源）
   @discardableResult
   func refreshSubscriptionStatus(forceRefresh: Bool = true) async -> Bool {
+    // 页面已离场：不再刷新订阅与分季状态（保留下来的预载引用仍能摸到分季 ViewModel）。
+    guard !isPopped else { return false }
     guard apiService.canAccess(.subscribe) else {
       preloadTask?.isSubscribed = false
       return true

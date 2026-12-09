@@ -1642,6 +1642,39 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
       viewModel.doubanRowState(for: .comment), .loading, "取消分页不翻成失败卡")
   }
 
+  /// 短评已有内容、下一页还在加载时出栈：尾部加载指示停在最后一帧，不随取消消失。
+  func testCancelForPopKeepsDoubanTailLoading() async throws {
+    let lookups = FakeDoubanLookups()
+    lookups.imdbResult = .success("1292052")
+    let movie = MediaInfo(
+      tmdb_id: 278,
+      imdb_id: "tt0111161",
+      source: "themoviedb",
+      title: "肖申克的救赎",
+      type: "电影",
+      year: "1994"
+    )
+    let viewModel = makeViewModel(detail: movie, lookups: lookups)
+
+    // 声明还有 3 条：首屏只回 1 条，保留「还有下一页」。
+    DoubanResolutionStubURLProtocol.interestTotal = 3
+    defer { DoubanResolutionStubURLProtocol.interestTotal = nil }
+    viewModel.applyFullDetail(movie)
+    try await waitUntil("短评首屏") { viewModel.doubanCommentsPaginator.items.count == 1 }
+
+    DoubanResolutionStubURLProtocol.interestDelay = .milliseconds(400)
+    defer { DoubanResolutionStubURLProtocol.interestDelay = nil }
+    let nextPage = Task { await viewModel.doubanCommentsPaginator.loadMore() }
+    try await waitUntil("下一页在途") { viewModel.doubanIsLoadingMore(for: .comment) }
+
+    viewModel.cancelForPop()
+
+    XCTAssertTrue(
+      viewModel.doubanIsLoadingMore(for: .comment), "取消分页不撤掉尾部加载指示")
+    nextPage.cancel()
+    _ = await nextPage.value
+  }
+
   /// 出栈后迟到的季号回报：不重启识别，也不改掉退场时的等待态。
   func testDoubanSeasonChangeAfterPopDoesNotRestartResolution() async throws {
     let lookups = FakeDoubanLookups()
@@ -4174,6 +4207,8 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
   nonisolated(unsafe) static var recommendDelay: Duration?
   /// 短评/影评首屏请求人为拉长，用来观察加载中的行状态。
   nonisolated(unsafe) static var interestDelay: Duration?
+  /// 短评/影评声明的总数：大于返回条数时保留「还有下一页」，用来驱动尾部分页加载。
+  nonisolated(unsafe) static var interestTotal: Int?
   nonisolated(unsafe) static var mappingBody: Data?
   nonisolated(unsafe) static var mappingDelay: Duration?
   nonisolated(unsafe) static var interestCalls: [InterestCall] = []
@@ -4216,6 +4251,7 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
     failInterest = false
     recommendDelay = nil
     interestDelay = nil
+    interestTotal = nil
     mappingBody = nil
     mappingDelay = nil
   }
@@ -4432,7 +4468,7 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
     }
     return Data(
       """
-      {"success":true,"data":{"start":0,"count":\(ids.count),"total":\(ids.count),
+      {"success":true,"data":{"start":0,"count":\(ids.count),"total":\(Self.interestTotal ?? ids.count),
        "items":[\(items.joined(separator: ","))]}}
       """.utf8)
   }
@@ -4446,7 +4482,7 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
     }
     return Data(
       """
-      {"success":true,"data":{"start":0,"count":\(ids.count),"total":\(ids.count),
+      {"success":true,"data":{"start":0,"count":\(ids.count),"total":\(Self.interestTotal ?? ids.count),
        "items":[\(items.joined(separator: ","))]}}
       """.utf8)
   }
