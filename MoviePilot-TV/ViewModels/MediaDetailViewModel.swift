@@ -167,6 +167,8 @@ class MediaDetailViewModel: ObservableObject {
   private var relatedContentChildTasks: [Task<Void, Never>] = []
   /// 已发起过首屏请求的分类；离页前不会自动重发，失败只能由用户在状态卡上重试。
   private var requestedDoubanKinds: Set<DoubanDiscussionEntry.Kind> = []
+  /// 出栈时冻结的两行状态：取消分页会把首屏加载翻成失败卡，退场画面要停在最后一帧。
+  private var frozenDoubanRowStates: [DoubanDiscussionEntry.Kind: DoubanDiscussionRowState] = [:]
   /// 用户亲手切换过分类后，不再因为短评为空自动改看影评。
   private var hasUserChosenDoubanKind = false
   /// 解析出的豆瓣条目；短评/影评分页器从盒子里读，详情换过条目时整块重来。
@@ -656,6 +658,8 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   func doubanRowState(for kind: DoubanDiscussionEntry.Kind) -> DoubanDiscussionRowState {
+    // 页面已离场：停在退场前那一帧，不把取消分页当成失败。
+    if let frozen = frozenDoubanRowStates[kind] { return frozen }
     // 重新解析期间（例如点失败卡上的重试）还没有条目：显示加载卡，区块和焦点都不消失。
     if isResolvingDoubanSource, doubanSourceBox.value == nil { return .loading }
     // 豆瓣条目解析失败（网络/接口错误）时给可重试的失败卡，而不是整块消失。
@@ -687,6 +691,8 @@ class MediaDetailViewModel: ObservableObject {
   /// - 条件在调用时重新求值，「设置晚到」时后续调用仍能补发；发起后不再重发。
   /// - 调用方负责 `allowsRequests` 门禁：启动会话准备期间不得调用。
   func loadDoubanDiscussionIfNeeded() {
+    // 页面已离场：退场里不再发起或重启解析，按钮停在最后一帧。
+    guard !isPopped else { return }
     guard hasAppliedFullDetail else { return }
     // 版本晚到时也在这里补一次来源季确认；能力未就绪不会标记为已请求。
     // 只走这个入口（视图在 allowsRequests 下调用），不订阅设置变化，后台页面不能被通知拉起请求。
@@ -1164,6 +1170,8 @@ class MediaDetailViewModel: ObservableObject {
   /// 解析豆瓣条目：详情自带 → IMDb 直查 → 后端名称识别。成功后才拉评论第一页。
   /// 只在详情页进入后执行，预载链路不调用。
   private func startDoubanDiscussionResolution() {
+    // 页面已离场：退场里不再起新的解析请求。
+    guard !isPopped else { return }
     // 所有解析都经过这里：版本和开关在这里统一拦，映射复查等路径不用各自再查。
     guard doubanResolutionTask == nil, canResolveDoubanSources else { return }
     let season = pageSeason()
@@ -1387,6 +1395,8 @@ class MediaDetailViewModel: ObservableObject {
   ///
   /// - 剧集行刚加载时会把进入时的季报一遍；与正在解析的季相同就跳过，避免页面刚打开就白重置一次。
   func doubanSeasonDidChange(_ season: Int?, allowsRequests: Bool = true) {
+    // 页面已离场：退场里迟到的季号不重起解析，也不把已保住的等待态取消掉。
+    guard !isPopped else { return }
     guard hasAppliedFullDetail, MediaDetailEpisodeSeasons.tmdbID(for: detail) != nil else { return }
     // 季还没算出来（切剧集组、季列表加载中）不算换季：等真实的季报上来再处理，
     // 否则会先按「无季」解析一次、再按真实季解析一次。
@@ -1963,10 +1973,6 @@ class MediaDetailViewModel: ObservableObject {
   /// 转场中 SwiftUI 还会重绘这一页 `PresentationTransitionRetention.duration` 那么久，
   /// 出栈时落下的状态会在退场画面里闪一下。
   func cancelForPop() {
-    // 转场中页面还会再渲染：还在等待的订阅查询停在最后一帧，取消后的收尾不再拨动按钮。
-    if frozenDirectSubscriptionStatusPending == nil {
-      frozenDirectSubscriptionStatusPending = preloadTask?.isDirectSubscriptionStatusPending
-    }
     playbackAvailabilityObservation = nil
     playbackEndObservations.removeAll()
     mediaServerExistsTask?.cancel()
@@ -1983,6 +1989,11 @@ class MediaDetailViewModel: ObservableObject {
     actorsPaginator.cancel()
     recommendPaginator.cancel()
     similarPaginator.cancel()
+    // 转场里还会渲染：先记下豆瓣两行的状态，取消分页后不再翻成失败卡。
+    frozenDoubanRowStates = [
+      .comment: doubanRowState(for: .comment),
+      .review: doubanRowState(for: .review),
+    ]
     doubanCommentsPaginator.cancel()
     doubanReviewsPaginator.cancel()
     doubanRecommendPaginator.cancel()
@@ -2592,13 +2603,6 @@ class MediaDetailViewModel: ObservableObject {
   var isSubscribed: Bool {
     preloadTask?.isSubscribed ?? false
   }
-
-  /// 首次订阅查询是否还在等结论（从 preloadTask 读取）。
-  /// 出栈后返回冻结值：转场里查询被取消时，头部按钮不能在这里停转。
-  var isDirectSubscriptionStatusPending: Bool {
-    frozenDirectSubscriptionStatusPending ?? preloadTask?.isDirectSubscriptionStatusPending ?? false
-  }
-  private var frozenDirectSubscriptionStatusPending: Bool?
 
   /// 取消订阅状态标记
   @Published var isUnsubscribing = false

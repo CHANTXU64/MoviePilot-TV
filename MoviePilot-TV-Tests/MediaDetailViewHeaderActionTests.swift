@@ -1060,9 +1060,10 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
       "已订阅")
   }
 
-  /// 首次订阅查询还在途时出栈：按钮停在转圈那一帧，查询被取消后也不停转。
+  /// 首次订阅查询在途时退场：预载器在取消任务前冻结等待态，
+  /// 迟到的查询结果也不能再改写展示状态。
   @MainActor
-  func testCancelForPopKeepsPendingSubscriptionIconDuringExitTransition() async throws {
+  func testReleaseNavigationFreezesPendingSubscriptionWhileRequestInFlight() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
 
@@ -1071,26 +1072,73 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
     defer { snapshot.restore(to: service) }
 
     let tmdbId = 776_662
+    let gate = DetailHeaderSubscriptionAsyncGate()
     await DetailHeaderSubscriptionURLProtocol.stub.reset()
-    await DetailHeaderSubscriptionURLProtocol.stub.setResolvedSubscription(tmdbId: tmdbId, id: 7007)
+    await DetailHeaderSubscriptionURLProtocol.stub.enqueueResolvedSubscription(
+      tmdbId: tmdbId, id: 7007, waitFor: gate)
     service.baseURLForTesting = "http://detail-header-subscription-tests.local"
     configureDetailHeaderSubscriptionAccess(service)
 
     let detail = MediaInfo(tmdb_id: tmdbId, title: "查询途中出栈", type: "电影")
-    let preloadTask = MediaPreloadTask(partialMedia: detail, apiService: service)
-    let viewModel = MediaDetailViewModel(detail: detail, apiService: service)
-    viewModel.preloadTask = preloadTask
-    XCTAssertTrue(viewModel.isDirectSubscriptionStatusPending)
+    let preloader = service.mediaPreloader
+    defer { preloader.tearDown() }
+    let owner = UUID()
+    let task = try XCTUnwrap(
+      preloader.acquireNavigation(for: detail, owner: owner, startImmediately: false))
+    XCTAssertTrue(task.isDirectSubscriptionStatusPending)
 
-    // 真实顺序：出栈取消查询（标记取消）→ 页面清理冻结展示 → 取消的请求随后收尾。
-    let check = Task { await preloadTask.refreshDirectSubscription(for: detail) }
-    check.cancel()
-    viewModel.cancelForPop()
+    // 查询真的在途时才出栈：冻结同步早于取消，取消也早于结果回来。
+    let check = Task { await task.refreshDirectSubscription(for: detail) }
+    await gate.waitForWaiter()
+    preloader.releaseNavigation(
+      for: detail, owner: owner, stackID: UUID(), size: CGSize(width: 1920, height: 1080))
+
+    // 放行查询：结果回到已离场的任务，不能再把按钮写成别的样子。
+    await gate.open()
     let didRefresh = await check.value
+    let lookupCount = await DetailHeaderSubscriptionURLProtocol.stub.lookupRequestCount(
+      tmdbId: tmdbId)
+    XCTAssertEqual(lookupCount, 1, "查询确实发出过")
     XCTAssertFalse(didRefresh)
-    XCTAssertFalse(preloadTask.isDirectSubscriptionStatusPending)
+    XCTAssertNil(task.isSubscribed, "离场后的查询结果不写订阅状态")
+    XCTAssertTrue(task.isDirectSubscriptionStatusPending, "取消前已冻结，按钮停在最后一帧")
+  }
 
-    XCTAssertTrue(viewModel.isDirectSubscriptionStatusPending, "出栈后按钮停在最后一帧")
+  /// 同一任务还被另一个页面持有时释放其中一个 owner：不冻结、不取消，共享任务照常收尾。
+  @MainActor
+  func testReleasingOneOwnerDoesNotFreezeSharedPreloadTask() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DetailHeaderSubscriptionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    let tmdbId = 776_663
+    await DetailHeaderSubscriptionURLProtocol.stub.reset()
+    await DetailHeaderSubscriptionURLProtocol.stub.setResolvedSubscription(tmdbId: tmdbId, id: 7008)
+    service.baseURLForTesting = "http://detail-header-subscription-tests.local"
+    configureDetailHeaderSubscriptionAccess(service)
+
+    let detail = MediaInfo(tmdb_id: tmdbId, title: "两个页面共用", type: "电影")
+    let preloader = service.mediaPreloader
+    defer { preloader.tearDown() }
+    let firstOwner = UUID()
+    let secondOwner = UUID()
+    let task = try XCTUnwrap(
+      preloader.acquireNavigation(for: detail, owner: firstOwner, startImmediately: false))
+    XCTAssertTrue(
+      preloader.acquireNavigation(for: detail, owner: secondOwner, startImmediately: false) === task,
+      "同一媒体共用一份预载任务")
+
+    preloader.releaseNavigation(
+      for: detail, owner: firstOwner, stackID: UUID(), size: CGSize(width: 1920, height: 1080))
+
+    // 仍被另一个 owner 持有：取消的查询收尾照常落定，不能被冻结挡住。
+    let check = Task { await task.refreshDirectSubscription(for: detail) }
+    check.cancel()
+    _ = await check.value
+    XCTAssertFalse(task.isDirectSubscriptionStatusPending, "共享任务不能被冻结")
   }
 
   @MainActor
