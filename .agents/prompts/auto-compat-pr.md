@@ -80,13 +80,12 @@ git -C "$WT" clean -fd
 
    有 review 时这个用例会断言失败，这是正常的：逐条看报告，判断属于哪一类。同一份报告会打印两遍（一次直接输出，一次在断言信息里），不要重复计数。编译失败、快照加载失败、报告不完整，都不算“只有 review”，按失败处理。
 
-**以下任一情况只写报告、不开 PR**：有必须修的问题；需要改 TV 代码或新增门禁；契约检查有 failure；OpenAPI 改了顶层 `security`；OpenAPI 删了路径或 schema 且不满足下方零引用放行门槛；有 `defaultChanged`、`deprecated` 类 review 而说不清影响；语义变化拿不准（认证、权限、订阅写回、整理目标、SSE 等）。
+**以下任一情况只写报告、不开 PR**：有必须修的问题；需要改 TV 代码或新增门禁；契约检查有 failure；OpenAPI 改了顶层 `security`；OpenAPI 删了路径或 schema 且无法证明与 TV 调用链完全隔离（见下）；有 `defaultChanged`、`deprecated` 类 review 而说不清影响；语义变化拿不准（认证、权限、订阅写回、整理目标、SSE 等）。
 
-**OpenAPI 删路径 / 删 schema 零引用放行门槛**（全部满足才可继续自动登记，任一条不满足即停）：
+**OpenAPI 删路径 / 删 schema 零引用放行门槛**（全部满足才继续，任一条不满足或存在未解析 `$ref` 即停）：
 - 契约检查 `0 failure`；
-- 删路径时：在 `TVAPIContractCatalog` 与 `MoviePilot-TV/` 源码中确认零引用（含路径模板匹配）；
-- 删 schema 时：核对 `--diff-baseline` 打印的旧基线传递引用路径（含多跳 `$ref` 和非 schema 组件），确认全部引用路径在 `TVAPIContractCatalog` 与 `MoviePilot-TV/` 源码中均为零引用（旧基线无路径引用但属共享基础类型且拿不准时仍停）；
-- 在 `docs/backend-version-compatibility.md` 与 PR 正文「结论」中列明被删项及旧基线引用路径证据，交独立审查子代理复核。
+- 对被删路径本身，以及 `--diff-baseline` 列出的被删 schema 全部旧基线引用路径，确认在 `TVAPIContractCatalog`（含 `dynamicFamilies` 对应的动态探索/推荐路径）、`MoviePilot-TV/`、`TopShelfShared/` 与 `MoviePilot-TV-TopShelf/` 均不可达（静态零引用且不属于服务端动态下发或 Top Shelf 持久化的路径族；旧基线无路径引用但属共享基础类型且拿不准时仍停）；
+- 在 `docs/backend-version-compatibility.md` 与 PR 正文「结论」列明被删项及旧基线引用路径，交独立审查子代理复核。
 
 报告格式沿用 `frontend-update.md`，开头写明为什么停下；如果 `<prev>` 被上游前移且问题已出现在前移区间内，在开头醒目提醒用户评估是否从 `compatibility.json` 撤销 `<prev>`；如果因权限、可见范围或业务语义变化停下，必须同时对照配套 Web 源码写明 Web 端是否同样受限、是否多了管理员侧处理入口，方便用户直接判断。停下时不往任何地方写 `docs/frontend-update-todo.md`，清点出的功能候选只列在报告里；只有进入第 5 节登记时，才写进 worktree 里的这个文件。
 

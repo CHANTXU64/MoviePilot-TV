@@ -365,6 +365,163 @@ class DiffTests(unittest.TestCase):
         self.assertIsNone(self.module.parse_component_ref("#/paths/a"))
         self.assertIsNone(self.module.parse_component_ref({"type": "string"}))
 
+    def test_removed_schema_traces_request_bodies_webhooks_path_items_paths_defs_and_escaped_names(self):
+        left = {
+            "paths": {
+                "/api/v1/submit": {
+                    "post": {
+                        "requestBody": {"$ref": "#/components/requestBodies/SubmitBody"},
+                    }
+                },
+                "/api/v1/alias": {
+                    "get": {
+                        "responses": {
+                            "200": {"$ref": "#/paths/~1api~1v1~1submit/post/requestBody"}
+                        }
+                    }
+                },
+                "/api/v1/mcp": {
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "$defs": {
+                                            "LocalNode": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "self": {"$ref": "#/$defs/LocalNode"},
+                                                    "escaped": {
+                                                        "$ref": "#/components/schemas/Foo~1Bar~0Baz"
+                                                    },
+                                                },
+                                            }
+                                        },
+                                        "anyOf": [{"$ref": "#/$defs/LocalNode"}],
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            },
+            "webhooks": {
+                "directEvent": {
+                    "parameters": [
+                        {
+                            "name": "id",
+                            "in": "query",
+                            "schema": {"$ref": "#/components/schemas/WebhookParamModel"},
+                        }
+                    ],
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/WebhookBodyModel"}
+                                }
+                            }
+                        }
+                    },
+                },
+                "refEvent": {"$ref": "#/components/pathItems/SharedWebhookItem"},
+            },
+            "components": {
+                "requestBodies": {
+                    "SubmitBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/BodyModel"}
+                            }
+                        }
+                    }
+                },
+                "pathItems": {
+                    "SharedWebhookItem": {
+                        "parameters": [
+                            {
+                                "name": "token",
+                                "in": "header",
+                                "schema": {"$ref": "#/components/schemas/PathItemParamModel"},
+                            }
+                        ],
+                        "post": {
+                            "requestBody": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "$ref": "#/components/schemas/PathItemBodyModel"
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    }
+                },
+                "schemas": {
+                    "BodyModel": {"type": "object"},
+                    "Foo/Bar~Baz": {"type": "object"},
+                    "WebhookParamModel": {"type": "string"},
+                    "WebhookBodyModel": {"type": "object"},
+                    "PathItemParamModel": {"type": "string"},
+                    "PathItemBodyModel": {"type": "object"},
+                },
+            },
+        }
+        right = {
+            "paths": left["paths"],
+            "webhooks": left["webhooks"],
+            "components": {
+                "requestBodies": left["components"]["requestBodies"],
+                "pathItems": left["components"]["pathItems"],
+                "schemas": {},
+            },
+        }
+        report = self.module.diff_snapshots(left, right)
+        self.assertEqual(report["schemasRemovedUnresolvedRefs"], [])
+        self.assertEqual(
+            report["schemasRemovedRefs"],
+            {
+                "BodyModel": ["GET /api/v1/alias", "POST /api/v1/submit"],
+                "Foo/Bar~Baz": ["POST /api/v1/mcp"],
+                "PathItemBodyModel": ["WEBHOOK POST refEvent"],
+                "PathItemParamModel": ["WEBHOOK POST refEvent"],
+                "WebhookBodyModel": ["WEBHOOK POST directEvent"],
+                "WebhookParamModel": ["WEBHOOK POST directEvent"],
+            },
+        )
+
+    def test_removed_schema_reports_unresolved_refs_instead_of_claiming_zero_refs(self):
+        left = {
+            "paths": {
+                "/api/v1/external": {
+                    "post": {
+                        "requestBody": {"$ref": "external.yaml#/components/requestBodies/Ext"}
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    "MaybeUsed": {"type": "object"},
+                }
+            },
+        }
+        right = {"paths": left["paths"], "components": {"schemas": {}}}
+        report = self.module.diff_snapshots(left, right)
+        self.assertEqual(report["schemasRemoved"], ["MaybeUsed"])
+        self.assertEqual(report["schemasRemovedRefs"], {"MaybeUsed": []})
+        self.assertEqual(
+            report["schemasRemovedUnresolvedRefs"],
+            ["external.yaml#/components/requestBodies/Ext"],
+        )
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.module.print_report(report)
+        rendered = output.getvalue()
+        self.assertNotIn("无路径引用", rendered)
+        self.assertIn("分析不完整", rendered)
+        self.assertIn("external.yaml#/components/requestBodies/Ext", rendered)
+
 
 class CliTests(unittest.TestCase):
     def setUp(self):
