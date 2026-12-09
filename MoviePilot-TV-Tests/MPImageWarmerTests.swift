@@ -370,33 +370,18 @@ final class MPImageWarmerTests: XCTestCase {
     XCTAssertEqual(seconds, 300)
   }
 
-  func testKingfisherDiskCachePolicyUsesDeviceCapacity() {
+  func testKingfisherDiskCachePolicyUsesFixedTwoGigabyteDiskLimit() {
     let cache = ImageCache(name: "disk-cache-policy-\(UUID().uuidString)")
     defer {
       cache.clearMemoryCache()
       cache.clearDiskCache()
     }
 
-    KingfisherCachePolicy.apply(
-      memoryOptimizationEnabled: false,
-      totalCapacityBytes: 32 * 1024 * 1024 * 1024,
-      to: cache
-    )
-    XCTAssertEqual(cache.diskStorage.config.sizeLimit, 1 * 1024 * 1024 * 1024)
-
-    KingfisherCachePolicy.apply(
-      memoryOptimizationEnabled: false,
-      totalCapacityBytes: 64 * 1024 * 1024 * 1024,
-      to: cache
-    )
+    KingfisherCachePolicy.apply(memoryOptimizationEnabled: false, to: cache)
     XCTAssertEqual(cache.diskStorage.config.sizeLimit, 2 * 1024 * 1024 * 1024)
 
-    KingfisherCachePolicy.apply(
-      memoryOptimizationEnabled: false,
-      totalCapacityBytes: nil,
-      to: cache
-    )
-    XCTAssertEqual(cache.diskStorage.config.sizeLimit, 1 * 1024 * 1024 * 1024)
+    KingfisherCachePolicy.apply(memoryOptimizationEnabled: true, to: cache)
+    XCTAssertEqual(cache.diskStorage.config.sizeLimit, 2 * 1024 * 1024 * 1024)
   }
 
   func testDiskCacheCleanupScheduleRunsOncePerDay() throws {
@@ -463,26 +448,6 @@ final class MPImageWarmerTests: XCTestCase {
         continuation.resume()
       }
     }
-  }
-
-  func testKingfisherDiskCachePolicyUsesDetectedVolumeCapacityByDefault() {
-    let cache = ImageCache(name: "disk-cache-default-\(UUID().uuidString)")
-    defer {
-      cache.clearMemoryCache()
-      cache.clearDiskCache()
-    }
-
-    KingfisherCachePolicy.apply(memoryOptimizationEnabled: false, to: cache)
-
-    let expected = KingfisherCachePolicy.diskSizeLimitBytes(
-      totalCapacityBytes: KingfisherCachePolicy.deviceTotalCapacityBytes())
-    XCTAssertEqual(cache.diskStorage.config.sizeLimit, UInt(expected))
-  }
-
-  func testDeviceTotalCapacityIsReadable() {
-    let capacity = KingfisherCachePolicy.deviceTotalCapacityBytes()
-    XCTAssertNotNil(capacity)
-    XCTAssertGreaterThan(capacity ?? 0, 0)
   }
 
   func testDetailHeroDownsamplesToTwoKLongEdge() {

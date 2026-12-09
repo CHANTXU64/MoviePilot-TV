@@ -21,10 +21,9 @@ nonisolated struct DiskCacheCleanupSchedule {
 enum KingfisherCachePolicy {
   static let memoryExpirationSeconds: TimeInterval = 300
 
-  /// 32GB 机身按低于 48GB 判定；64GB 及以上使用更大的磁盘上限。
-  private static let smallCapacityThresholdBytes: Int64 = 48 * 1024 * 1024 * 1024
-  static let smallDeviceDiskSizeLimitBytes = 1 * 1024 * 1024 * 1024
-  static let regularDeviceDiskSizeLimitBytes = 2 * 1024 * 1024 * 1024
+  /// 磁盘缓存固定 2GB：热数据只有几十 MB，32GB 机型的稳态 1–2GB 也可接受；
+  /// 不读取机身容量，避免使用 Required Reason 的磁盘空间 API。
+  static let diskSizeLimitBytes = 2 * 1024 * 1024 * 1024
 
   static let cleanupScheduleKey = "kingfisherDiskCacheLastCleanupAt"
   /// 延后到首屏之后清理，避免和图片磁盘读抢同一个串行队列。
@@ -32,26 +31,14 @@ enum KingfisherCachePolicy {
   /// 前台驻留时每 30 分钟兜底清理一次，避免长时间浏览把磁盘写超上限。
   static let cleanupInterval: Duration = .seconds(30 * 60)
 
-  /// 32GB 机型磁盘缓存上限 1GB，其余 2GB；容量读不出时按 32GB 机型保守处理。
-  static func diskSizeLimitBytes(totalCapacityBytes: Int64?) -> Int {
-    guard let totalCapacityBytes else { return smallDeviceDiskSizeLimitBytes }
-    return totalCapacityBytes < smallCapacityThresholdBytes
-      ? smallDeviceDiskSizeLimitBytes
-      : regularDeviceDiskSizeLimitBytes
-  }
-
-  static func apply(
-    memoryOptimizationEnabled: Bool,
-    totalCapacityBytes: Int64? = deviceTotalCapacityBytes(),
-    to cache: ImageCache = .default
-  ) {
+  static func apply(memoryOptimizationEnabled: Bool, to cache: ImageCache = .default) {
     var config = cache.memoryStorage.config
     config.totalCostLimit = (memoryOptimizationEnabled ? 250 : 300) * 1024 * 1024
     config.expiration = .seconds(memoryExpirationSeconds)
     cache.memoryStorage.config = config
 
     var diskConfig = cache.diskStorage.config
-    diskConfig.sizeLimit = UInt(diskSizeLimitBytes(totalCapacityBytes: totalCapacityBytes))
+    diskConfig.sizeLimit = UInt(diskSizeLimitBytes)
     cache.diskStorage.config = diskConfig
   }
 
@@ -95,11 +82,5 @@ enum KingfisherCachePolicy {
     completion: (@Sendable () -> Void)? = nil
   ) {
     cache.cleanExpiredDiskCache(completion: completion)
-  }
-
-  static func deviceTotalCapacityBytes() -> Int64? {
-    let values = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(
-      forKeys: [.volumeTotalCapacityKey])
-    return values?.volumeTotalCapacity.map { Int64($0) }
   }
 }
