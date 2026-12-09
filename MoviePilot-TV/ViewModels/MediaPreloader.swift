@@ -224,9 +224,23 @@ class MediaPreloadTask: ObservableObject {
   @Published private(set) var isRecheckingMappedSubscription = false
   /// 共享映射及其可能触发的电影订阅补查已经结束。
   @Published private var hasFinishedSharedMappingSubscriptionCheck = false
+  /// 页面移除时冻结的等待态：取消随后才会落定，退场页面不能再看到变化。
+  private var frozenDirectSubscriptionStatusPending: Bool?
+
+  /// 页面被移除、任务即将取消前调用：先记下按钮此刻的等待态，再让取消去改其余状态。
+  /// 取消清理与 SwiftUI 的 `onChange` / `onDisappear` 谁先到并不确定，
+  /// 只有这里是同步早于取消的时机。只在 `MediaPreloader` 释放任务时调用。
+  fileprivate func freezeDirectSubscriptionStatusPendingForRemoval() {
+    guard frozenDirectSubscriptionStatusPending == nil else { return }
+    frozenDirectSubscriptionStatusPending = isDirectSubscriptionStatusPending
+  }
+
+  /// 任务已随页面移除被冻结：不再发起查询，也不再改写订阅展示状态。
+  private var isFrozenForRemoval: Bool { frozenDirectSubscriptionStatusPending != nil }
 
   /// 来源编号未确认已订阅时，等首次查询，以及能为当前电影找到已有订阅的映射和补查。
   var isDirectSubscriptionStatusPending: Bool {
+    if let frozenDirectSubscriptionStatusPending { return frozenDirectSubscriptionStatusPending }
     guard !isDetailFailed, isSubscribed != true else { return false }
     if isSubscribed == nil && !hasFinishedDirectSubscriptionCheck { return true }
 
@@ -721,6 +735,9 @@ class MediaPreloadTask: ObservableObject {
     let vm = SubscribeSeasonViewModel(mediaInfo: detail, apiService: apiService)
     self.seasonViewModel = vm
     await vm.loadData(forceRefreshSubscriptions: false)
+    // 页面已离场、任务被取消：不要写"分季已加载"，退场里的「分季订阅」要停在转圈那一帧，
+    // 也不能让分季信息被判定成"查不到"而闪成提示图标。
+    guard !Task.isCancelled else { return }
     self.isSeasonDataLoaded = true
   }
 
@@ -779,6 +796,8 @@ class MediaPreloadTask: ObservableObject {
   }
 
   func refreshDirectSubscription(for detail: MediaInfo, forceRefresh: Bool = false) async -> Bool {
+    // 页面已离场、任务已冻结：不再发起查询，迟到的结果也不写回。
+    guard !isFrozenForRemoval else { return false }
     guard let apiService else { return false }
     guard apiService.canAccess(.subscribe) else {
       isSubscribed = false
@@ -791,12 +810,14 @@ class MediaPreloadTask: ObservableObject {
       var subscribed = try await apiService.checkSubscription(
         media: detail, forceRefresh: forceRefresh
       )
-      if !subscribed, let target = mappedMovieTarget(for: detail) {
+      if !subscribed, !isFrozenForRemoval, let target = mappedMovieTarget(for: detail) {
         subscribed = try await apiService.checkSubscription(
           media: target, forceRefresh: forceRefresh, requireExactMovieIdentity: true
         )
       }
       try apiService.validateSessionSnapshot(snapshot)
+      // 查询在途时页面可能已经离场：不把结论写到退场画面上。
+      guard !isFrozenForRemoval else { return false }
       isSubscribed = subscribed
       hasFinishedDirectSubscriptionCheck = true
       return true
@@ -834,7 +855,8 @@ class MediaPreloadTask: ObservableObject {
 
   private func preloadTMDBTarget(using media: MediaInfo) async throws {
     guard let apiService else { throw CancellationError() }
-    defer { isTmdbRecognitionFinished = true }
+    // 页面已离场、任务被取消：不要写"识别结束"，退场里的 TMDB 按钮要停在转圈那一帧。
+    defer { if !Task.isCancelled { isTmdbRecognitionFinished = true } }
 
     do {
       if let target = try await MediaActionHandler.sharedTMDBTarget(
@@ -1611,6 +1633,8 @@ class MediaPreloader: ObservableObject {
   ) {
     guard !isTaskRetained(key) else { return }
     let task = cache.removeValue(forKey: key)
+    // 页面移除后转场里还会渲染：先冻结按钮的等待态，再让取消去落定查询状态。
+    task?.freezeDirectSubscriptionStatusPendingForRemoval()
     let detail = task?.fullDetail ?? fallbackMedia ?? task?.partialMedia
     task?.cancel()
 

@@ -1583,6 +1583,127 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertEqual(tvViewModel.doubanJumpButtonState, .ready, "换季重解析期间仍指向第 1 季")
   }
 
+  /// 页面离场时只取消解析、不清等待状态：转场中这一页还会渲染
+  /// `PresentationTransitionRetention.duration` 那么久，「豆瓣」按钮要停在转圈那一帧。
+  func testCancelForPopKeepsDoubanJumpButtonPending() async throws {
+    let lookups = FakeDoubanLookups()
+    lookups.imdbResult = .success("1292052")
+    lookups.delay = .milliseconds(300)
+    let movie = MediaInfo(
+      tmdb_id: 278,
+      imdb_id: "tt0111161",
+      source: "themoviedb",
+      title: "肖申克的救赎",
+      type: "电影",
+      year: "1994"
+    )
+    let viewModel = makeViewModel(detail: movie, lookups: lookups)
+
+    viewModel.applyFullDetail(movie)
+    XCTAssertEqual(viewModel.doubanJumpButtonState, .pending)
+    // 替身在发结果前先记下调用：等到这一步才说明直查真的发出去了，取消发生在请求在途时。
+    try await waitUntil("IMDb 直查在途") { lookups.imdbCalls.count == 1 }
+
+    viewModel.cancelForPop()
+
+    XCTAssertTrue(viewModel.isResolvingDoubanSource, "出栈不清等待状态，按钮停在转圈那一帧")
+    // 被取消的解析随后结束，也不能把转圈落成不可用。
+    try await Task.sleep(for: .milliseconds(450))
+    XCTAssertTrue(viewModel.isResolvingDoubanSource)
+    XCTAssertEqual(viewModel.doubanJumpButtonState, .pending)
+  }
+
+  /// 短评首屏还在加载时出栈：行状态停在加载中，不把取消分页当成失败卡。
+  func testCancelForPopKeepsDoubanRowLoading() async throws {
+    DoubanResolutionStubURLProtocol.interestDelay = .milliseconds(400)
+    defer { DoubanResolutionStubURLProtocol.interestDelay = nil }
+
+    let lookups = FakeDoubanLookups()
+    lookups.imdbResult = .success("1292052")
+    let movie = MediaInfo(
+      tmdb_id: 278,
+      imdb_id: "tt0111161",
+      source: "themoviedb",
+      title: "肖申克的救赎",
+      type: "电影",
+      year: "1994"
+    )
+    let viewModel = makeViewModel(detail: movie, lookups: lookups)
+
+    viewModel.applyFullDetail(movie)
+    try await waitUntil("短评首屏在途") {
+      DoubanResolutionStubURLProtocol.interestCalls.count == 1
+        && viewModel.doubanRowState(for: .comment) == .loading
+    }
+
+    viewModel.cancelForPop()
+
+    XCTAssertEqual(
+      viewModel.doubanRowState(for: .comment), .loading, "取消分页不翻成失败卡")
+  }
+
+  /// 短评已有内容、下一页还在加载时出栈：尾部加载指示停在最后一帧，不随取消消失。
+  func testCancelForPopKeepsDoubanTailLoading() async throws {
+    let lookups = FakeDoubanLookups()
+    lookups.imdbResult = .success("1292052")
+    let movie = MediaInfo(
+      tmdb_id: 278,
+      imdb_id: "tt0111161",
+      source: "themoviedb",
+      title: "肖申克的救赎",
+      type: "电影",
+      year: "1994"
+    )
+    let viewModel = makeViewModel(detail: movie, lookups: lookups)
+
+    // 声明还有 3 条：首屏只回 1 条，保留「还有下一页」。
+    DoubanResolutionStubURLProtocol.interestTotal = 3
+    defer { DoubanResolutionStubURLProtocol.interestTotal = nil }
+    viewModel.applyFullDetail(movie)
+    try await waitUntil("短评首屏") { viewModel.doubanCommentsPaginator.items.count == 1 }
+
+    DoubanResolutionStubURLProtocol.interestDelay = .milliseconds(400)
+    defer { DoubanResolutionStubURLProtocol.interestDelay = nil }
+    let nextPage = Task { await viewModel.doubanCommentsPaginator.loadMore() }
+    try await waitUntil("下一页在途") { viewModel.doubanIsLoadingMore(for: .comment) }
+
+    viewModel.cancelForPop()
+
+    XCTAssertTrue(
+      viewModel.doubanIsLoadingMore(for: .comment), "取消分页不撤掉尾部加载指示")
+    nextPage.cancel()
+    _ = await nextPage.value
+  }
+
+  /// 出栈后迟到的季号回报：不重启识别，也不改掉退场时的等待态。
+  func testDoubanSeasonChangeAfterPopDoesNotRestartResolution() async throws {
+    let lookups = FakeDoubanLookups()
+    lookups.imdbResult = .success("26359270")
+    lookups.delay = .milliseconds(300)
+    let tv = MediaInfo(
+      tmdb_id: 66732,
+      imdb_id: "tt4574334",
+      source: "themoviedb",
+      title: "怪奇物语",
+      type: "电视剧",
+      year: "2016",
+      season: 1
+    )
+    let viewModel = makeViewModel(detail: tv, lookups: lookups)
+
+    viewModel.applyFullDetail(tv)
+    try await waitUntil("IMDb 直查在途") { lookups.imdbCalls.count == 1 }
+    let imdbCalls = lookups.imdbCalls.count
+
+    viewModel.cancelForPop()
+    viewModel.doubanSeasonDidChange(2)
+    try await Task.sleep(for: .milliseconds(250))
+
+    XCTAssertEqual(lookups.imdbCalls.count, imdbCalls, "退场后不再起新的直查")
+    XCTAssertTrue(lookups.recognitionCalls.isEmpty, "退场后不再起名称识别")
+    XCTAssertTrue(viewModel.isResolvingDoubanSource, "退场时的等待态不被迟到回调改掉")
+  }
+
   /// 电视剧等剧集行报季：等的时候转圈；剧集行报不出季号（没有季、选着剧集组）时不再转，报上季号后照常解析。
   func testDoubanJumpButtonWaitsForEpisodeRowSeason() async throws {
     let lookups = FakeDoubanLookups()
@@ -4084,6 +4205,10 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
   /// 短评首屏返回 500（失败卡、可重试）。
   nonisolated(unsafe) static var failInterest = false
   nonisolated(unsafe) static var recommendDelay: Duration?
+  /// 短评/影评首屏请求人为拉长，用来观察加载中的行状态。
+  nonisolated(unsafe) static var interestDelay: Duration?
+  /// 短评/影评声明的总数：大于返回条数时保留「还有下一页」，用来驱动尾部分页加载。
+  nonisolated(unsafe) static var interestTotal: Int?
   nonisolated(unsafe) static var mappingBody: Data?
   nonisolated(unsafe) static var mappingDelay: Duration?
   nonisolated(unsafe) static var interestCalls: [InterestCall] = []
@@ -4125,6 +4250,8 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
     failRecommend = false
     failInterest = false
     recommendDelay = nil
+    interestDelay = nil
+    interestTotal = nil
     mappingBody = nil
     mappingDelay = nil
   }
@@ -4251,7 +4378,9 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
       client?.urlProtocol(self, didLoad: payload)
       client?.urlProtocolDidFinishLoading(self)
     }
-    if let delay = Self.recommendDelay, path.hasPrefix("/api/v1/douban/recommend/") {
+    if let delay = Self.interestDelay, path.hasPrefix("/api/v1/douban/interests/") {
+      schedule(deliver, afterMilliseconds: Self.milliseconds(delay))
+    } else if let delay = Self.recommendDelay, path.hasPrefix("/api/v1/douban/recommend/") {
       schedule(deliver, afterMilliseconds: Self.milliseconds(delay))
     } else if let delay = Self.mappingDelay, path.hasPrefix("/api/v1/media/mapping") {
       schedule(deliver, afterMilliseconds: Self.milliseconds(delay))
@@ -4339,7 +4468,7 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
     }
     return Data(
       """
-      {"success":true,"data":{"start":0,"count":\(ids.count),"total":\(ids.count),
+      {"success":true,"data":{"start":0,"count":\(ids.count),"total":\(Self.interestTotal ?? ids.count),
        "items":[\(items.joined(separator: ","))]}}
       """.utf8)
   }
@@ -4353,7 +4482,7 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
     }
     return Data(
       """
-      {"success":true,"data":{"start":0,"count":\(ids.count),"total":\(ids.count),
+      {"success":true,"data":{"start":0,"count":\(ids.count),"total":\(Self.interestTotal ?? ids.count),
        "items":[\(items.joined(separator: ","))]}}
       """.utf8)
   }
