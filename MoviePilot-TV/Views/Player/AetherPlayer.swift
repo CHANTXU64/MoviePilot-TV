@@ -154,7 +154,7 @@ final class AetherPlayer {
     case positionConfirmed(Double, isPlaying: Bool)
   }
 
-  /// 播放器跟随的四个引擎发布值：状态、会话就绪、解码方式和文件里的章节。平时取自引擎；
+  /// 播放器跟随的引擎发布值：状态、会话就绪、解码方式、文件里的章节和缓冲百分比。平时取自引擎；
   /// 测试换成自己的 `@Published` 替身（同样在赋值前发出新值），经同一套订阅进入播放器。
   struct EngineSignals {
     var state: AnyPublisher<PlaybackState, Never>
@@ -162,15 +162,19 @@ final class AetherPlayer {
     var videoRoute: AnyPublisher<VideoRoute, Never>
     /// 引擎的 `mediaChapters`，逐条经 `AetherPlayer.fileChapter` 换好。
     var mediaChapters: AnyPublisher<[ServerChapter], Never>
+    /// 缓冲百分比。缓冲中 `isBuffering` 和时钟都不变，控制条的圆环只靠这个发布值刷新。
+    var rebufferProgress: AnyPublisher<RebufferProgress?, Never>
 
     init(
       state: AnyPublisher<PlaybackState, Never>, isSessionReady: AnyPublisher<Bool, Never>,
-      videoRoute: AnyPublisher<VideoRoute, Never>, mediaChapters: AnyPublisher<[ServerChapter], Never>
+      videoRoute: AnyPublisher<VideoRoute, Never>, mediaChapters: AnyPublisher<[ServerChapter], Never>,
+      rebufferProgress: AnyPublisher<RebufferProgress?, Never>
     ) {
       self.state = state
       self.isSessionReady = isSessionReady
       self.videoRoute = videoRoute
       self.mediaChapters = mediaChapters
+      self.rebufferProgress = rebufferProgress
     }
 
     init(_ engine: AetherEngine) {
@@ -180,7 +184,8 @@ final class AetherPlayer {
         videoRoute: engine.$videoRoute.eraseToAnyPublisher(),
         mediaChapters: engine.$mediaChapters
           .map { $0.map { AetherPlayer.fileChapter(name: $0.name, startSeconds: $0.startSeconds) } }
-          .eraseToAnyPublisher())
+          .eraseToAnyPublisher(),
+        rebufferProgress: engine.$rebufferProgress.eraseToAnyPublisher())
     }
   }
 
@@ -540,10 +545,11 @@ final class AetherPlayer {
       engine.$sourceVideoWidth.map { _ in () }.eraseToAnyPublisher(),
       engine.$sourceVideoHeight.map { _ in () }.eraseToAnyPublisher(),
       engine.$softwareDisplaySize.map { _ in () }.eraseToAnyPublisher(),
-      engine.$rebufferProgress.map { _ in () }.eraseToAnyPublisher(),
     ] {
       publisher.sink { [weak self] in self?.scheduleUpdate() }.store(in: &subscriptions)
     }
+    // 缓冲中 `isBuffering` 和时钟都不变，控制条的圆环只靠这个发布值刷新。
+    signals.rebufferProgress.sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &subscriptions)
     engine.seekEvents.sink { [weak self] in self?.seekDidChange($0) }.store(in: &subscriptions)
     engine.clock.$currentTime.sink { [weak self, weak engine] time in
       guard let self, let engine else { return }

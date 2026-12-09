@@ -1,4 +1,5 @@
 import enum AetherEngine.AudioDelivery
+import struct AetherEngine.RebufferProgress
 import struct AetherEngine.SeekEvent
 import Combine
 import CoreGraphics
@@ -2837,6 +2838,39 @@ final class PlaybackCoordinatorTests: XCTestCase {
     screen.handlePlayerEvent(.updated, generation: player.generation)
     XCTAssertFalse(screen.playbackState.isBuffering)
     XCTAssertNil(screen.playbackState.rebufferFraction, "缓冲结束后残留的百分比会让界面画错进度")
+
+    screen.stop()
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+  }
+
+  /// 缓冲中的百分比只靠引擎的 `rebufferProgress` 发布值送到控制条：缓冲中 `isBuffering` 和时钟都不变，
+  /// 这条订阅断掉时圆环会停在第一格。删掉 `AetherPlayer` 对 `signals.rebufferProgress` 的订阅，本用例必须转挂。
+  func testRebufferProgressSubscriptionDrivesTheControls() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let reporter = coordinator.reporterForTesting
+    let session = try await startEpisodeSession(coordinator)
+    session.onFailure = { _ in }
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals)
+    session.usePlayerForTesting(player)
+    let screen = MediaSession(
+      session: session,
+      onExit: { _ in coordinator.endSession(session) },
+      onSwitchItem: { _, _, _, _, completion in completion(.discarded) })
+
+    screen.start()
+    signals.finishReading(chapters: [])
+    try await waitUntil { screen.state == .playback }
+
+    // 只推百分比：`isBuffering` 和时钟都不动，控制条只能靠这条订阅刷新。
+    player.bufferingForTesting = (isBuffering: true, fraction: 0.25)
+    signals.rebufferProgress = RebufferProgress(bufferedSeconds: 1, targetSeconds: 4)
+    try await waitUntil { screen.playbackState.rebufferFraction == 0.25 }
+
+    player.bufferingForTesting = (isBuffering: true, fraction: 0.75)
+    signals.rebufferProgress = RebufferProgress(bufferedSeconds: 3, targetSeconds: 4)
+    try await waitUntil { screen.playbackState.rebufferFraction == 0.75 }
 
     screen.stop()
     coordinator.endCurrentSession()
