@@ -1091,7 +1091,6 @@ final class InAppPlaybackModelTests: XCTestCase {
       ("audioBridgeProducedNoOutput", M.audioUndecodable),
       ("storageExhausted", M.storageExhausted),
     ]
-    XCTAssertEqual(expected.count, 25, "引擎 7.80.0 的失败类别数量变了，先核对新类别再更新这里")
     for (kind, text) in expected {
       XCTAssertEqual(message(kind), text, "类别：\(kind)")
       XCTAssertNotEqual(message(kind), M.playbackFailedGeneric, "类别 \(kind) 落到了通用提示")

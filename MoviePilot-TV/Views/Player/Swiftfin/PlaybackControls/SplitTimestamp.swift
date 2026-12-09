@@ -101,6 +101,7 @@ extension VideoPlayer.PlaybackControls {
         }
 
         /// 缓冲有真实进度时画圆环（和卡片上的进度同一写法）；引擎量不出恢复阈值时仍是转圈。
+        /// 圆环内缩半个线宽，外径和转圈一样大，两者切换时旁边的数字不会跳。
         private func bufferingRing(_ fraction: Double) -> some View {
             let lineWidth = max(3, statusIndicatorSize * 0.1)
             return ZStack {
@@ -111,6 +112,7 @@ extension VideoPlayer.PlaybackControls {
                     .stroke(.primary, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
                     .rotationEffect(.degrees(-90))
             }
+            .frame(width: statusIndicatorSize - lineWidth, height: statusIndicatorSize - lineWidth)
             .frame(width: statusIndicatorSize, height: statusIndicatorSize)
         }
 

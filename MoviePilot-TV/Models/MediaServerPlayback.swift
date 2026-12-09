@@ -200,8 +200,14 @@ nonisolated enum PlaybackPreferences {
 /// 设置页据此隐藏这一行，免得用户打开一个空转的开关。
 nonisolated enum UpscaleAvailability {
   static var isSupported: Bool {
+    #if targetEnvironment(simulator)
+    // 引擎的放大阶段不给模拟器编译（`FrameUpscaler` 整文件被 `#if !targetEnvironment(simulator)` 包住），
+    // 但路由判断仍会把它算成支持：开了开关只会切到软件解码，画面不会放大。模拟器上直接当作不支持。
+    return false
+    #else
     if #available(tvOS 26.0, *) { return true }
     return false
+    #endif
   }
 }
 
