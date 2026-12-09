@@ -74,6 +74,9 @@ NAME_MAP_KEYS = frozenset({
     "requestBodies",
     "securitySchemes",
 })
+HTTP_METHODS = frozenset(
+    {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
+)
 
 DUMP_DRIVER = """
 import json
@@ -387,6 +390,112 @@ def signature(node, name_map=False):
     return literal(node)
 
 
+def parse_component_ref(ref):
+    """把 '#/components/<section>/<name>' 解析为 (section, name)；其他引用返回 None。"""
+    if not isinstance(ref, str) or not ref.startswith("#/components/"):
+        return None
+    parts = ref[len("#/components/") :].split("/")
+    if len(parts) < 2 or not parts[0] or not parts[1]:
+        return None
+    return (
+        parts[0].replace("~1", "/").replace("~0", "~"),
+        parts[1].replace("~1", "/").replace("~0", "~"),
+    )
+
+
+def collect_component_refs(node, refs=None):
+    """递归收集节点内所有直接指向 #/components/<section>/<name> 的 $ref。"""
+    if refs is None:
+        refs = set()
+    if isinstance(node, dict):
+        target = parse_component_ref(node.get("$ref"))
+        if target is not None:
+            refs.add(target)
+        for value in node.values():
+            collect_component_refs(value, refs)
+    elif isinstance(node, list):
+        for item in node:
+            collect_component_refs(item, refs)
+    return refs
+
+
+def schema_reference_paths(spec, target_schemas):
+    """反查旧快照中每个目标 schema 被哪些端点（含多跳 $ref 与其他组件）传递引用。"""
+    targets = set(target_schemas)
+    if not targets:
+        return {}
+    components = spec.get("components")
+    if not isinstance(components, dict):
+        components = {}
+    component_graph = {}
+    for section, entries in components.items():
+        if not isinstance(entries, dict):
+            continue
+        for name, definition in entries.items():
+            component_graph[(section, name)] = collect_component_refs(definition)
+
+    reachable_cache = {}
+
+    def reachable_schemas(start):
+        if start in reachable_cache:
+            return reachable_cache[start]
+        visited = {start}
+        stack = [start]
+        found = set()
+        while stack:
+            current = stack.pop()
+            if current[0] == "schemas":
+                found.add(current[1])
+            for nxt in component_graph.get(current, ()):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    stack.append(nxt)
+        reachable_cache[start] = found
+        return found
+
+    refs_by_schema = {name: set() for name in targets}
+
+    def record(label, node):
+        for component_key in collect_component_refs(node):
+            for schema_name in reachable_schemas(component_key) & targets:
+                refs_by_schema[schema_name].add(label)
+
+    paths = spec.get("paths")
+    if isinstance(paths, dict):
+        for path, item in paths.items():
+            if not isinstance(item, dict):
+                continue
+            path_shared = {
+                key: value
+                for key, value in item.items()
+                if key.lower() not in HTTP_METHODS and key not in IGNORED_KEYS
+            }
+            methods = [
+                (method, operation)
+                for method, operation in item.items()
+                if method.lower() in HTTP_METHODS
+            ]
+            if methods:
+                for method, operation in methods:
+                    label = f"{method.upper()} {path}"
+                    record(label, operation)
+                    if path_shared:
+                        record(label, path_shared)
+            elif path_shared:
+                record(path, path_shared)
+
+    webhooks = spec.get("webhooks")
+    if isinstance(webhooks, dict):
+        for hook, item in webhooks.items():
+            if not isinstance(item, dict):
+                continue
+            for method, operation in item.items():
+                if method.lower() in HTTP_METHODS:
+                    record(f"WEBHOOK {method.upper()} {hook}", operation)
+
+    return {name: sorted(refs_by_schema[name]) for name in sorted(targets)}
+
+
 def diff_snapshots(left, right, name_filter=None):
     """比较两份快照；只报新增/删除/结构变化，忽略描述类改动。"""
 
@@ -398,11 +507,13 @@ def diff_snapshots(left, right, name_filter=None):
     right_components = right.get("components") or {}
     left_schemas = left_components.get("schemas") or {}
     right_schemas = right_components.get("schemas") or {}
+    schemas_removed = sorted(s for s in set(left_schemas) - set(right_schemas) if keep(s))
     report = {
         "pathsAdded": sorted(p for p in set(right_paths) - set(left_paths) if keep(p)),
         "pathsRemoved": sorted(p for p in set(left_paths) - set(right_paths) if keep(p)),
         "schemasAdded": sorted(s for s in set(right_schemas) - set(left_schemas) if keep(s)),
-        "schemasRemoved": sorted(s for s in set(left_schemas) - set(right_schemas) if keep(s)),
+        "schemasRemoved": schemas_removed,
+        "schemasRemovedRefs": schema_reference_paths(left, schemas_removed),
         "schemasChanged": [],
         "componentsChanged": [],
         "securityChanged": [],
@@ -469,6 +580,7 @@ def print_report(report):
         "operationsChanged": "变化的操作",
     }
     empty = True
+    schema_refs = report.get("schemasRemovedRefs") or {}
     for key, label in labels.items():
         items = report[key]
         if not items:
@@ -476,7 +588,12 @@ def print_report(report):
         empty = False
         print(f"{label}（{len(items)}）:")
         for item in items:
-            print(f"  - {item}")
+            if key == "schemasRemoved" and item in schema_refs:
+                refs = schema_refs[item]
+                detail = "、".join(refs) if refs else "无路径引用"
+                print(f"  - {item}（旧基线引用：{detail}）")
+            else:
+                print(f"  - {item}")
     if empty:
         print("无结构差异（描述类改动已忽略）")
 

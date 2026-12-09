@@ -260,6 +260,111 @@ class DiffTests(unittest.TestCase):
         report = self.module.diff_snapshots(left, right)
         self.assertEqual(report["operationsChanged"], ["POST /api/v1/x 移除"])
 
+    def test_removed_schema_reports_direct_and_transitive_refs_with_cycles(self):
+        left = {
+            "paths": {
+                "/api/v1/message/webpush/subscribe": {
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/Subscription"}
+                                }
+                            }
+                        }
+                    }
+                },
+                "/api/v1/media/detail": {
+                    "parameters": [
+                        {"name": "q", "schema": {"$ref": "#/components/schemas/PathParamModel"}}
+                    ],
+                    "get": {
+                        "responses": {
+                            "200": {"$ref": "#/components/responses/WrappedResponse"}
+                        }
+                    },
+                },
+            },
+            "components": {
+                "responses": {
+                    "WrappedResponse": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/CycleA"}
+                            }
+                        }
+                    }
+                },
+                "schemas": {
+                    "Subscription": {"type": "object", "properties": {"endpoint": {"type": "string"}}},
+                    "CycleA": {
+                        "type": "object",
+                        "properties": {
+                            "self": {"$ref": "#/components/schemas/CycleA"},
+                            "next": {"$ref": "#/components/schemas/CycleB"},
+                        },
+                    },
+                    "CycleB": {
+                        "type": "object",
+                        "properties": {
+                            "back": {"$ref": "#/components/schemas/CycleA"},
+                            "leaf": {"$ref": "#/components/schemas/DeepLeaf"},
+                        },
+                    },
+                    "DeepLeaf": {"type": "object", "properties": {"$ref": {"type": "string"}}},
+                    "PathParamModel": {"type": "string"},
+                    "OrphanModel": {"type": "object"},
+                },
+            },
+        }
+        right = {
+            "paths": left["paths"],
+            "components": {
+                "responses": left["components"]["responses"],
+                "schemas": {
+                    "CycleA": left["components"]["schemas"]["CycleA"],
+                    "CycleB": left["components"]["schemas"]["CycleB"],
+                },
+            },
+        }
+        report = self.module.diff_snapshots(left, right)
+        self.assertEqual(
+            report["schemasRemoved"],
+            ["DeepLeaf", "OrphanModel", "PathParamModel", "Subscription"],
+        )
+        self.assertEqual(
+            report["schemasRemovedRefs"],
+            {
+                "DeepLeaf": ["GET /api/v1/media/detail"],
+                "OrphanModel": [],
+                "PathParamModel": ["GET /api/v1/media/detail"],
+                "Subscription": ["POST /api/v1/message/webpush/subscribe"],
+            },
+        )
+        # 即使按 schema 名过滤，引用路径仍来自完整旧基线，不因路径不含过滤词而漏报。
+        filtered = self.module.diff_snapshots(left, right, name_filter="deepleaf")
+        self.assertEqual(filtered["schemasRemoved"], ["DeepLeaf"])
+        self.assertEqual(filtered["schemasRemovedRefs"], {"DeepLeaf": ["GET /api/v1/media/detail"]})
+
+        # print_report 展示每个被删 schema 的旧基线引用路径
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.module.print_report(report)
+        rendered = output.getvalue()
+        self.assertIn(
+            "Subscription（旧基线引用：POST /api/v1/message/webpush/subscribe）", rendered
+        )
+        self.assertIn("DeepLeaf（旧基线引用：GET /api/v1/media/detail）", rendered)
+        self.assertIn("OrphanModel（旧基线引用：无路径引用）", rendered)
+
+    def test_parse_component_ref_unescapes_json_pointer_tokens(self):
+        self.assertEqual(
+            self.module.parse_component_ref("#/components/schemas/Foo~1Bar~0Baz"),
+            ("schemas", "Foo/Bar~Baz"),
+        )
+        self.assertIsNone(self.module.parse_component_ref("#/paths/a"))
+        self.assertIsNone(self.module.parse_component_ref({"type": "string"}))
+
 
 class CliTests(unittest.TestCase):
     def setUp(self):
