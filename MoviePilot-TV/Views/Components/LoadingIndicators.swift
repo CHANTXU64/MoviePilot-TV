@@ -51,6 +51,18 @@ struct RowLoadingTail: View {
   }
 }
 
+/// 货架行尾的「加载更多失败，可重试」入口：与 `RowLoadingTail` 同一行位，只放文字按钮，
+/// 不占卡片高度，转圈换成它时行高不变。详情页的推荐、类似、演员与豆瓣讨论行共用。
+struct ShelfRetryTail: View {
+  let onRetry: () -> Void
+
+  var body: some View {
+    Button(action: onRetry) {
+      Label("重试", systemImage: AppSymbol.retry)
+    }
+  }
+}
+
 /// 页面/区块首次加载的统一指示：居中裸转圈，不配文字（转圈本身已表示进行中）。
 /// minHeight 用于预留区块高度防跳；maxHeight 传 .infinity 时撑满整页。
 struct FirstLoadIndicator: View {
