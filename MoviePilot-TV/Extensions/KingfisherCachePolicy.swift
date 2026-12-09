@@ -18,11 +18,30 @@ nonisolated struct DiskCacheCleanupSchedule {
   }
 }
 
+/// 防止维护任务被取消、Kingfisher 仍在清理时，下一次前台又发起重复扫盘。
+@MainActor
+final class DiskCacheCleanupGate {
+  private(set) var isCleaning = false
+
+  /// 已有清理在进行时直接跳过；返回是否真的执行了操作。
+  @discardableResult
+  func run(_ operation: () async -> Void) async -> Bool {
+    guard !isCleaning else { return false }
+    isCleaning = true
+    defer { isCleaning = false }
+    await operation()
+    return true
+  }
+
+  static let shared = DiskCacheCleanupGate()
+}
+
 /// 磁盘缓存维护循环。依赖全部可注入，便于覆盖调度路径。
 @MainActor
 struct DiskCacheMaintenanceRunner {
   let schedule: DiskCacheCleanupSchedule
   let defaults: UserDefaults
+  let gate: DiskCacheCleanupGate
   let now: () -> Date
   let sleep: (Duration) async throws -> Void
   let clean: () async -> Void
@@ -30,12 +49,14 @@ struct DiskCacheMaintenanceRunner {
   init(
     schedule: DiskCacheCleanupSchedule = .init(key: KingfisherCachePolicy.cleanupScheduleKey),
     defaults: UserDefaults = .standard,
+    gate: DiskCacheCleanupGate = .shared,
     now: @escaping () -> Date = Date.init,
     sleep: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
     clean: @escaping () async -> Void = { await ImageCache.default.cleanExpiredDiskCache() }
   ) {
     self.schedule = schedule
     self.defaults = defaults
+    self.gate = gate
     self.now = now
     self.sleep = sleep
     self.clean = clean
@@ -62,9 +83,12 @@ struct DiskCacheMaintenanceRunner {
     }
   }
 
-  /// Kingfisher 的清理回调不区分成功失败，这里记录的是最近一次清理完成时间。
+  /// Kingfisher 的清理回调不区分成功失败，这里记录的是最近一次清理完成时间；
+  /// 失败重试依赖同进程的下一次周期清理，或下一次冷启动的每日兜底。
+  /// 已有清理在进行时直接跳过，避免任务取消后重复扫盘。
   private func cleanAndRecord() async {
-    await clean()
+    guard !Task.isCancelled else { return }
+    guard await gate.run(clean) else { return }
     schedule.record(in: defaults, at: now())
   }
 }
@@ -72,7 +96,8 @@ struct DiskCacheMaintenanceRunner {
 enum KingfisherCachePolicy {
   static let memoryExpirationSeconds: TimeInterval = 300
 
-  /// 磁盘缓存固定 2GB：热数据只有几十 MB，32GB 机型的稳态 1–2GB 也可接受；
+  /// 磁盘缓存的清理触发阈值：达到 2GB 后由维护循环按 LRU 裁到约 1GB。
+  /// Kingfisher 写入时不会检查这个值，两次清理之间没有硬上限；
   /// 不读取机身容量，避免使用 Required Reason 的磁盘空间 API。
   static let diskSizeLimitBytes = 2 * 1024 * 1024 * 1024
 

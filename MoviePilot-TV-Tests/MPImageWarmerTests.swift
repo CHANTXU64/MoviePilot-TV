@@ -410,6 +410,7 @@ final class MPImageWarmerTests: XCTestCase {
     let runner = DiskCacheMaintenanceRunner(
       schedule: DiskCacheCleanupSchedule(key: "cleanup"),
       defaults: defaults,
+      gate: DiskCacheCleanupGate(),
       now: { now },
       sleep: { duration in
         sleptDurations.append(duration)
@@ -441,6 +442,7 @@ final class MPImageWarmerTests: XCTestCase {
     let runner = DiskCacheMaintenanceRunner(
       schedule: DiskCacheCleanupSchedule(key: "cleanup"),
       defaults: defaults,
+      gate: DiskCacheCleanupGate(),
       now: { now },
       sleep: { duration in
         sleptDurations.append(duration)
@@ -472,6 +474,7 @@ final class MPImageWarmerTests: XCTestCase {
     let runner = DiskCacheMaintenanceRunner(
       schedule: DiskCacheCleanupSchedule(key: "cleanup"),
       defaults: defaults,
+      gate: DiskCacheCleanupGate(),
       now: { currentNow },
       sleep: { duration in
         sleptDurations.append(duration)
@@ -507,6 +510,7 @@ final class MPImageWarmerTests: XCTestCase {
     let runner = DiskCacheMaintenanceRunner(
       schedule: DiskCacheCleanupSchedule(key: "cleanup"),
       defaults: defaults,
+      gate: DiskCacheCleanupGate(),
       sleep: { duration in
         sleptDurations.append(duration)
         throw CancellationError()
@@ -519,6 +523,61 @@ final class MPImageWarmerTests: XCTestCase {
     XCTAssertEqual(cleanCount, 0)
     XCTAssertNil(defaults.object(forKey: "cleanup"))
     XCTAssertEqual(sleptDurations, [KingfisherCachePolicy.launchCleanupDelay])
+  }
+
+  func testDiskCacheMaintenanceStopsWhenCancelledDuringIntervalWait() async throws {
+    let suiteName = "disk-cache-maintenance-\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let now = Date()
+    DiskCacheCleanupSchedule(key: "cleanup").record(in: defaults, at: now)
+
+    var sleptDurations: [Duration] = []
+    var cleanCount = 0
+    let runner = DiskCacheMaintenanceRunner(
+      schedule: DiskCacheCleanupSchedule(key: "cleanup"),
+      defaults: defaults,
+      gate: DiskCacheCleanupGate(),
+      now: { now },
+      sleep: { duration in
+        sleptDurations.append(duration)
+        if sleptDurations.count > 1 { throw CancellationError() }
+      },
+      clean: { cleanCount += 1 }
+    )
+
+    await runner.run()
+
+    XCTAssertEqual(cleanCount, 0)
+    XCTAssertEqual(
+      sleptDurations,
+      [KingfisherCachePolicy.launchCleanupDelay, KingfisherCachePolicy.cleanupInterval]
+    )
+  }
+
+  func testDiskCacheCleanupGateSkipsWhileCleanupIsRunning() async {
+    let gate = DiskCacheCleanupGate()
+    let first = Task { @MainActor in
+      await gate.run {
+        try? await Task.sleep(for: .milliseconds(200))
+      }
+    }
+
+    var spins = 0
+    while !gate.isCleaning && spins < 1_000 {
+      await Task.yield()
+      spins += 1
+    }
+    XCTAssertTrue(gate.isCleaning)
+
+    var secondRan = false
+    let didRun = await gate.run { secondRan = true }
+    XCTAssertFalse(didRun)
+    XCTAssertFalse(secondRan)
+
+    await first.value
+    XCTAssertFalse(gate.isCleaning)
   }
 
   func testDiskCacheCleanupTrimsToHalfLimit() async throws {
