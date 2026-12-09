@@ -36,6 +36,10 @@ struct ContentView: View {
       topShelfManager.start()
       await viewModel.prepareStartupIfNeeded()
     }
+    .task(id: scenePhase == .active) {
+      guard scenePhase == .active else { return }
+      await KingfisherCachePolicy.runDiskCacheMaintenance()
+    }
     .onChange(of: memoryOptimization.isEnabled, initial: true) { _, enabled in
       KingfisherCachePolicy.apply(memoryOptimizationEnabled: enabled)
       DetailBackdropReturnPolicy.waitsForRemovedPageBackdrop = enabled
