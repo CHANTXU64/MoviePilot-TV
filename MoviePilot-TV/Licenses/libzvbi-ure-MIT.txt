@@ -3,7 +3,7 @@ libzvbi: src/ure.c and src/ure.h (Unicode regular expression matcher)
 
 These two files are part of the shipped Libzvbi framework and carry their
 own MIT license rather than libzvbi's LGPL. The notice below is reproduced
-verbatim from src/ure.c of libzvbi v0.2.44.
+verbatim from src/ure.c of libzvbi v0.2.46.
 
     Copyright 1997, 1998, 1999 Computing Research Labs,
     New Mexico State University

@@ -2,7 +2,7 @@ import Foundation
 
 /// 应用里带着的一个第三方组件和它的许可，系统页「第三方软件许可」逐个列出。
 nonisolated struct ThirdPartyNotice: Identifiable, Hashable, Sendable {
-  /// 一份许可原文：随应用打包的 `Licenses/<resource>.txt`，从组件发布的许可文件原样复制，不改动。
+  /// 一份许可原文：随应用打包的 `Licenses/<resource>.txt`，照组件发布时附带的许可文件或源码里的版权通知，不改许可条文。
   nonisolated struct LicenseText: Hashable, Sendable {
     /// 一个组件有多份原文时的标题。
     let title: String?
@@ -34,7 +34,7 @@ nonisolated enum ThirdPartyNotices {
   static let all: [ThirdPartyNotice] = [
     ThirdPartyNotice(
       name: "AetherEngine",
-      license: "LGPL-3.0",
+      license: "LGPL-3.0（含商店/DRM 例外）",
       details: [
         "播放内核，负责应用内播放。",
         "Copyright (C) 2026 Vincent Herbst",
@@ -42,7 +42,7 @@ nonisolated enum ThirdPartyNotices {
       ],
       texts: [
         .init(title: "AetherEngine 许可", resource: "AetherEngine-LICENSE"),
-        .init(title: "GNU General Public License v3", resource: "GPL-3.0"),
+        .init(title: "GNU GPL v3（LGPL v3 引用）", resource: "GPL-3.0"),
       ]),
     ThirdPartyNotice(
       name: "FFmpeg",
@@ -53,7 +53,10 @@ nonisolated enum ThirdPartyNotices {
       name: "dav1d",
       license: "BSD-2-Clause",
       details: ["解码 AV1 视频。", "项目主页：https://code.videolan.org/videolan/dav1d"],
-      texts: [.init(title: nil, resource: "dav1d-BSD-2-Clause")]),
+      texts: [
+        .init(title: "dav1d 库许可", resource: "dav1d-BSD-2-Clause"),
+        .init(title: "AetherEngine 里的胶片颗粒合成（移植自 dav1d）", resource: "dav1d-FilmGrain-BSD-2-Clause"),
+      ]),
     ThirdPartyNotice(
       name: "zimg",
       license: "WTFPL",
