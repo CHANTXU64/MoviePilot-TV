@@ -2357,7 +2357,7 @@ struct MediaDetailView: View {
       RowLoadingTail(height: 315)
     case .retry:
       // 加载更多失败：连续失败到上限后移动焦点不会再请求，这里给一个手动恢复入口。
-      ShelfRetryTail {
+      ShelfRetryTail(height: 315) {
         // 先把焦点交给最后一张卡：按下后按钮换成加载指示，焦点不能跟着掉出本区块。
         if let lastId = actors.last?.id {
           focusedActorId = lastId
@@ -2476,7 +2476,7 @@ struct MediaDetailView: View {
                   RowLoadingTail(height: DoubanDiscussionCard.cardHeight)
                 } else if viewModel.doubanHasError(for: kind) {
                   // 加载更多失败：连续失败到上限后移动焦点不会再请求，这里给一个手动恢复入口。
-                  ShelfRetryTail {
+                  ShelfRetryTail(height: DoubanDiscussionCard.cardHeight) {
                     // 先把焦点交给最后一张卡：按下后按钮换成加载指示，焦点不能跟着掉出本区块。
                     if let lastId = paginator.items.last?.id {
                       focusedDiscussionId = lastId

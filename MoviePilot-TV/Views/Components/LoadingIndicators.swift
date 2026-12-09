@@ -51,14 +51,27 @@ struct RowLoadingTail: View {
   }
 }
 
-/// 货架行尾的「加载更多失败，可重试」入口：与 `RowLoadingTail` 同一行位，只放文字按钮，
-/// 不占卡片高度，转圈换成它时行高不变。详情页的推荐、类似、演员与豆瓣讨论行共用。
+/// 货架行尾的「加载更多失败，可重试」入口：骨架与 `RowLoadingTail` 相同——按钮占同一张海报的
+/// 槽位、下面同样预留卡片文字槽，所以转圈换成按钮时行高不变、按钮与转圈的中心线重合。
+/// 详情页的推荐、类似、演员与豆瓣讨论行共用。
 struct ShelfRetryTail: View {
+  let height: CGFloat
   let onRetry: () -> Void
 
   var body: some View {
-    Button(action: onRetry) {
-      Label("重试", systemImage: AppSymbol.retry)
+    VStack(spacing: 10) {
+      // 按钮用 overlay 居中放进海报槽：焦点范围仍是标签大小，不随槽位撑大。
+      Color.clear
+        .frame(width: 160, height: height)
+        .overlay {
+          Button(action: onRetry) {
+            Label("重试", systemImage: AppSymbol.retry)
+          }
+          // 槽位只有 160 宽：不让按钮跟着收缩换行，标签始终保持一行。
+          .fixedSize()
+        }
+      Color.clear
+        .frame(width: 160, height: 44)
     }
   }
 }
