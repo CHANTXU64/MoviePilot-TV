@@ -32,11 +32,11 @@ struct HomeView: View {
                 Text("加载失败，请重试")
                   .font(.headline)
                   .foregroundColor(.secondary)
-                Button("重试") {
-                  Task { await viewModel.refreshData() }
-                }
+                Button("重试", action: retry)
               }
               .frame(maxWidth: .infinity, minHeight: 200)
+              // 整块撑满宽度当作焦点区域：上下按时不管从哪一列过来，都能进到唯一的「重试」。
+              .focusSection()
             } else {
               Text("暂无内容")
                 .font(.headline)
@@ -47,23 +47,9 @@ struct HomeView: View {
             // 行容器：至少已有一行时才挂载；两行在同一个子树里，后到的行插入和下方让位才会同时走动画。
             // 加载中、全页失败和空态时不挂载这里，首次出内容和重试成功都不会空等延迟淡入。
             VStack(alignment: .leading, spacing: 30) {
-              // 部分数据失败：保留旧快照并提示（成功空不算失败）
-              if viewModel.latestLoadFailed || viewModel.continueWatchingLoadFailed {
-                HStack {
-                  Text("部分数据加载失败，当前显示的是旧数据")
-                    .font(.body)
-                    .foregroundColor(.secondary)
-                  Button("重试") {
-                    Task { await viewModel.refreshData() }
-                  }
-                }
-                .padding(.horizontal)
-                // 失败提示的退场必须瞬时：重试成功时焦点还停在「重试」上，
-                // 让它跟着行动画淡出会把焦点按在正在消失的视图里，新行要等动画结束才拿得到焦点。
-                .transition(.identity)
-              }
-
-              // 第1节：继续观看。这一行没有条目时不接标签栏下来的焦点，交给下面的行（条件见各行的 isFirstRow）。
+              // 读取失败的提示放在出问题的那一行里（见 `MediaSectionView` 的 `failure`），不在页顶汇总。
+              // 第1节：继续观看。这一行没有条目时不把标签栏下来的焦点重定向到卡片，交给下面的行（条件见各行的 isFirstRow）；
+              // 行里有失败提示时，它的「重试」在最上面，往下按会先落到它。
               if showsContinueWatchingRow {
                 MediaSectionView(
                   content: .continueWatching,
@@ -71,6 +57,8 @@ struct HomeView: View {
                   items: viewModel.continueWatching,
                   servers: viewModel.continueWatchingServers,
                   selectedServer: $viewModel.selectedContinueWatchingServer,
+                  failure: viewModel.continueWatchingSelectedFailure,
+                  onRetry: retry,
                   isFirstRow: !viewModel.continueWatching.isEmpty,
                   loadsPageImages: true,
                   viewModel: viewModel
@@ -86,7 +74,9 @@ struct HomeView: View {
                   items: viewModel.latestMedia,
                   servers: viewModel.latestMediaServers,
                   selectedServer: $viewModel.selectedLatestMediaServer,
-                  isFirstRow: viewModel.continueWatching.isEmpty,
+                  failure: viewModel.latestSelectedFailure,
+                  onRetry: retry,
+                  isFirstRow: viewModel.continueWatching.isEmpty && !viewModel.latestMedia.isEmpty,
                   loadsPageImages: true,
                   viewModel: viewModel
                 )
@@ -153,6 +143,11 @@ struct HomeView: View {
   }
 
   // MARK: - 动作
+
+  /// 手动重试：两行一起重读（与进入页面相同）。
+  private func retry() {
+    Task { await viewModel.refreshData() }
+  }
 
   private func updateStackForeground() {
     navigationCoordinator.setStackPresentation(isSelected: isSelected, scenePhase: scenePhase)
@@ -234,6 +229,9 @@ private struct MediaSectionView: View {
   let items: [MediaServerPlayItem]
   let servers: [String]
   @Binding var selectedServer: String
+  /// 选中的服务器这次没读到的原因；nil 为读到了（含成功空）或正在读。
+  let failure: HomeViewModel.RowFailure?
+  let onRetry: () -> Void
   var isFirstRow: Bool = false
   let loadsPageImages: Bool
   @ObservedObject var viewModel: HomeViewModel
@@ -259,9 +257,9 @@ private struct MediaSectionView: View {
     content == .continueWatching ? .episode : .media
   }
 
-  /// 服务器选择器不上移，聚焦的卡片长高后靠这段留白隔开；只有文字标题时标题自己上移，不用补。
+  /// 服务器选择器和「重试」不上移，聚焦的卡片长高后靠这段留白隔开；只有文字标题时标题自己上移，不用补。
   private var headerControlClearance: CGFloat {
-    guard servers.count > 1 else { return 0 }
+    guard servers.count > 1 || showsHeaderRetry else { return 0 }
     return PosterCardFocus.extraTopClearance(forImageSize: cardImageSize, existingInset: 25)
   }
 
@@ -269,14 +267,60 @@ private struct MediaSectionView: View {
     content == .continueWatching ? "该服务器暂无继续观看内容" : "该服务器暂无最近内容"
   }
 
+  /// 有之前读到的卡片但这次没刷新：卡片照常显示，行标题旁说明并给「重试」。
+  private var showsHeaderRetry: Bool { failure != nil && !items.isEmpty }
+
+  private var staleHint: String {
+    failure == .bindingInvalid ? "账号绑定已失效，请到 MoviePilot 网页端重新绑定" : "刷新失败，显示的是之前的内容"
+  }
+
+  /// 没有卡片可显示时的失败说明，占「暂无内容」的位置。字号小于行标题栏（`.callout.bold()`）。
+  @ViewBuilder
+  private func failureState(_ failure: HomeViewModel.RowFailure) -> some View {
+    VStack(spacing: 12) {
+      switch failure {
+      case .bindingInvalid:
+        Text("媒体服务器账号绑定已失效")
+          .font(.body)
+          .foregroundStyle(.secondary)
+        Text("请在 MoviePilot 网页端打开「个人信息」，点「绑定媒体服务器账号」重新绑定 \(selectedServer)，然后重试。")
+          .font(.caption)
+          .foregroundStyle(.tertiary)
+          .multilineTextAlignment(.center)
+      case .other:
+        Text("\(title)加载失败")
+          .font(.body)
+          .foregroundStyle(.secondary)
+      }
+      Button("重试", action: onRetry)
+    }
+    .frame(maxWidth: .infinity, minHeight: 120)
+    .padding(.top, 25)
+    // 整块撑满宽度当作焦点区域：从上下哪一列按过来都能进到「重试」，不必正好在按钮正上方或正下方。
+    .focusSection()
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 12) {
-        Text(title)
-          .font(.callout)
-          .bold()
-          .foregroundStyle(.secondary)
-          .focusLiftHeaderPart()
+        HStack(spacing: 16) {
+          Text(title)
+            .font(.callout)
+            .bold()
+          if showsHeaderRetry {
+            Text(staleHint)
+              .font(.caption)
+          }
+        }
+        .foregroundStyle(.secondary)
+        // 有紧邻的「重试」按钮时已由 `headerControlClearance` 补足静态留白；关掉文字上移，避免与按钮垂直错位。
+        .focusLiftHeaderPart(isEnabled: !showsHeaderRetry)
+
+        if showsHeaderRetry {
+          Button("重试", action: onRetry)
+            // 退场必须瞬时：重试成功时焦点还停在「重试」上，跟着动画淡出会把焦点按在正在消失的视图里。
+            .transition(.identity)
+        }
 
         Spacer()
 
@@ -295,16 +339,19 @@ private struct MediaSectionView: View {
 
       if isFirstRow {
         // 顶部焦点重定向器：确保在首次加载时来自标签栏的焦点进入第一个项目，然后禁用自身。
-        FocusRedirector(isEnabled: !hasRedirectedFocus) {
+        FocusRedirector(isEnabled: !hasRedirectedFocus && !items.isEmpty) {
           focusedItemId = items.first?.id
           hasRedirectedFocus = true
         }
       }
 
-      if items.isEmpty {
+      if items.isEmpty, let failure {
+        failureState(failure)
+          .transition(.identity)
+      } else if items.isEmpty {
         Text(emptyText)
-          .font(.headline)
-          .foregroundColor(.secondary)
+          .font(.body)
+          .foregroundStyle(.secondary)
           .frame(maxWidth: .infinity, minHeight: 120)
           .padding(.top, 25)
       } else {

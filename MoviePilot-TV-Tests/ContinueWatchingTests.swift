@@ -180,6 +180,156 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(viewModel.continueWatching.map(\.title), ["某剧"], "失败服务器保留上一轮卡片")
     XCTAssertTrue(viewModel.continueWatchingLoadFailed)
     XCTAssertFalse(viewModel.latestLoadFailed, "另一行读成功，不跟着报失败")
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .other, "服务器出错按普通失败提示，可以重试")
+    XCTAssertNil(viewModel.latestSelectedFailure)
+  }
+
+  private static let bindingInvalidDetail = "媒体服务器账号绑定已失效，请重新绑定"
+
+  /// MoviePilot v3.3.0 起，绑定失效时 `/mediaserver/playing` 回 403。行里要说清楚是绑定失效（重试没用），
+  /// 而且只算在那台服务器上：切到正常的服务器不带提示。
+  func testBindingInvalidForbiddenIsReportedOnlyForThatServer() async throws {
+    let service = makeService(backendVersion: "v3.3.2")
+    let viewModel = HomeViewModel(apiService: service)
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "emby", .forbidden(Self.bindingInvalidDetail))
+
+    await viewModel.refreshData()
+
+    XCTAssertEqual(viewModel.selectedContinueWatchingServer, "emby")
+    XCTAssertTrue(viewModel.continueWatching.isEmpty)
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .bindingInvalid)
+    XCTAssertEqual(viewModel.continueWatchingFailures, ["emby": .bindingInvalid])
+    XCTAssertNil(viewModel.latestSelectedFailure, "「最近添加」不受影响")
+
+    viewModel.selectedContinueWatchingServer = "jellyfin"
+    XCTAssertEqual(viewModel.continueWatching.map(\.title), ["某片"])
+    XCTAssertNil(viewModel.continueWatchingSelectedFailure, "正常的服务器不带失败提示")
+  }
+
+  /// 反代、WAF 等其他 403 不能叫用户去重新绑定。
+  func testOtherForbiddenIsNotTreatedAsBindingInvalid() async throws {
+    let service = makeService(backendVersion: "v3.3.2")
+    let viewModel = HomeViewModel(apiService: service)
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "emby", .forbidden("Forbidden"))
+
+    await viewModel.refreshData()
+
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .other)
+  }
+
+  /// 取消不改提示；重新绑定后读成功，提示消失。
+  func testBindingFailureKeptOnCancellationAndClearedBySuccess() async throws {
+    let service = makeService(backendVersion: "v3.3.2")
+    let viewModel = HomeViewModel(apiService: service)
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "emby", .forbidden(Self.bindingInvalidDetail))
+    await viewModel.refreshData()
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .bindingInvalid)
+
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "emby", .cancelled)
+    await viewModel.refreshData()
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .bindingInvalid, "取消不算结果")
+
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "emby", .success)
+    await viewModel.refreshData()
+    XCTAssertNil(viewModel.continueWatchingSelectedFailure)
+    XCTAssertTrue(viewModel.continueWatchingFailures.isEmpty)
+    XCTAssertEqual(viewModel.continueWatching.map(\.title), ["某剧"])
+  }
+
+  /// 首轮读服务器配置失败：这一行没有服务器、不显示，也就没有「重试」。轮询读回配置时要补读这一行，
+  /// 不能只恢复「最近添加」。
+  func testPollingRecoversRowAfterFirstConfigFailure() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    HomeContinueWatchingURLProtocol.stub.setConfigFails(true)
+    await viewModel.loadData()
+    XCTAssertTrue(viewModel.continueWatchingServers.isEmpty)
+    XCTAssertTrue(viewModel.continueWatchingLoadFailed)
+
+    HomeContinueWatchingURLProtocol.stub.setConfigFails(false)
+    await viewModel.refreshData(includeContinueWatching: false)
+
+    XCTAssertEqual(viewModel.latestMediaServers, ["emby", "jellyfin"])
+    XCTAssertEqual(viewModel.continueWatchingServers, ["emby", "jellyfin"], "轮询读回配置时补读「继续观看」")
+    XCTAssertEqual(viewModel.continueWatching.map(\.title), ["某剧"])
+    XCTAssertFalse(viewModel.continueWatchingLoadFailed)
+  }
+
+  /// 首轮读服务器配置失败后，轮询读回空配置（所有服务器停用）：两行的失败态都要清除，
+  /// 不能因为启用列表前后都是空数组就跳过补读、让页面一直停在「加载失败，请重试」。
+  func testPollingClearsFailureWhenConfigRecoversEmpty() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    HomeContinueWatchingURLProtocol.stub.setConfigFails(true)
+    await viewModel.loadData()
+    XCTAssertTrue(viewModel.latestLoadFailed)
+    XCTAssertTrue(viewModel.continueWatchingLoadFailed)
+    XCTAssertTrue(viewModel.continueWatchingServers.isEmpty)
+
+    let playingBefore = requestCount(path: "/api/v1/mediaserver/playing")
+    HomeContinueWatchingURLProtocol.stub.setConfigFails(false)
+    HomeContinueWatchingURLProtocol.stub.setServersBody(#"{"value":[]}"#)
+    await viewModel.refreshData(includeContinueWatching: false)
+
+    XCTAssertTrue(viewModel.latestMediaServers.isEmpty)
+    XCTAssertTrue(viewModel.continueWatchingServers.isEmpty)
+    XCTAssertFalse(viewModel.latestLoadFailed)
+    XCTAssertFalse(viewModel.continueWatchingLoadFailed, "配置恢复为空列表后应清除全页失败态")
+    XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/playing"), playingBefore, "没有启用服务器时不请求 playing")
+  }
+
+  /// 上一轮报了绑定失效，用户在网页重绑后点重试但这次配置读取失败：
+  /// 本轮没到服务器核对，应按配置读取失败（`.other`）提示，不再继续显示旧的绑定失效。
+  func testConfigFailureAfterBindingInvalidReplacesWithOther() async throws {
+    let service = makeService(backendVersion: "v3.3.2")
+    let viewModel = HomeViewModel(apiService: service)
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "emby", .forbidden(Self.bindingInvalidDetail))
+    await viewModel.refreshData()
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .bindingInvalid)
+
+    HomeContinueWatchingURLProtocol.stub.setConfigFails(true)
+    await viewModel.refreshData()
+
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .other)
+    XCTAssertEqual(viewModel.continueWatchingFailures, ["emby": .other, "jellyfin": .other])
+  }
+
+  /// 多台服务器里一台失败或恢复、另一台被取消时，`continueWatchingLoadFailed` 与 `continueWatchingFailures` 保持一致。
+  func testPartialCancellationKeepsLoadFailedAlignedWithFailures() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    await viewModel.refreshData()
+    XCTAssertFalse(viewModel.continueWatchingLoadFailed)
+
+    // 正常 -> emby 失败、jellyfin 取消：行级标记与按服务器字典同步置位。
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "emby", .httpStatus500)
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "jellyfin", .cancelled)
+    await viewModel.refreshData()
+    XCTAssertEqual(viewModel.continueWatchingFailures, ["emby": .other])
+    XCTAssertTrue(viewModel.continueWatchingLoadFailed)
+
+    // emby 恢复成功、jellyfin 仍被取消：已无失败服务器，行级标记一并清除。
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "emby", .success)
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "jellyfin", .cancelled)
+    await viewModel.refreshData()
+    XCTAssertTrue(viewModel.continueWatchingFailures.isEmpty)
+    XCTAssertFalse(viewModel.continueWatchingLoadFailed)
+  }
+
+  /// 停用的服务器从选择器里移除，它的失败记录一起移除。
+  func testDisabledServerFailureIsDropped() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "jellyfin", .networkError)
+    await viewModel.refreshData()
+    XCTAssertEqual(viewModel.continueWatchingFailures, ["jellyfin": .other])
+
+    HomeContinueWatchingURLProtocol.stub.setServersBody(
+      HomeContinueWatchingURLProtocol.serversBody(jellyfinEnabled: false))
+    await viewModel.refreshData()
+
+    XCTAssertEqual(viewModel.continueWatchingServers, ["emby"])
+    XCTAssertTrue(viewModel.continueWatchingFailures.isEmpty)
   }
 
   func testSuccessEmptyClearsOnlyThatServer() async throws {
@@ -1091,6 +1241,9 @@ private enum HomePlayingResult {
   case httpStatus500
   case networkError
   case cancelled
+  /// 业务 403，按 MoviePilot `localized_http_exception_handler` 真实响应体返回 `{"success": false, "message": ...}`。
+  /// `/user/current` 照常成功，APIService 判为 `confirmedForbidden`。
+  case forbidden(String)
 }
 
 private enum HomeLatestRowResult {
@@ -1114,6 +1267,7 @@ private final class HomeContinueWatchingURLProtocolStub: @unchecked Sendable {
   private var playingFirstGates: [String: DispatchSemaphore] = [:]
   private var playingSeen: Set<String> = []
   private var configGate: DispatchSemaphore?
+  private var configFails = false
   private var serversBody: String?
   private var mediaSearchBody: String?
   private var mediaDetailBodies: [String: String] = [:]
@@ -1128,6 +1282,7 @@ private final class HomeContinueWatchingURLProtocolStub: @unchecked Sendable {
     playingFirstGates = [:]
     playingSeen = []
     configGate = nil
+    configFails = false
     serversBody = nil
     mediaSearchBody = nil
     mediaDetailBodies = [:]
@@ -1182,6 +1337,18 @@ private final class HomeContinueWatchingURLProtocolStub: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     playingFirstGates[server] = gate
+  }
+
+  func setConfigFails(_ fails: Bool) {
+    lock.lock()
+    defer { lock.unlock() }
+    configFails = fails
+  }
+
+  func configShouldFail() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return configFails
   }
 
   func gateNextConfigRead(_ gate: DispatchSemaphore) {
@@ -1260,6 +1427,8 @@ private final class HomeContinueWatchingURLProtocol: URLProtocol {
       HomePlayingRequest(path: url.path, server: server, count: queryItem(named: "count", in: url)))
 
     switch url.path {
+    case "/api/v1/system/setting/MediaServers" where Self.stub.configShouldFail():
+      respond(statusCode: 500, body: #"{"message":"server unavailable"}"#)
     case "/api/v1/system/setting/MediaServers":
       respond(
         statusCode: 200,
@@ -1281,7 +1450,18 @@ private final class HomeContinueWatchingURLProtocol: URLProtocol {
         client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
       case .cancelled:
         client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+      case .forbidden(let message):
+        let body = try! JSONSerialization.data(
+          withJSONObject: ["success": false, "message": message, "data": NSNull()])
+        respond(statusCode: 403, body: String(decoding: body, as: UTF8.self))
       }
+    case "/api/v1/user/current":
+      // 403 后 APIService 用它核对 token：与测试登录的管理员一致，token 仍有效。
+      respond(
+        statusCode: 200,
+        body:
+          #"{"id":7,"name":"cw-admin","is_superuser":true,"permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#
+      )
     case "/api/v1/mediaserver/latest":
       switch Self.stub.latestResult(for: server ?? "") {
       case .success:
