@@ -522,6 +522,69 @@ class DiffTests(unittest.TestCase):
         self.assertIn("分析不完整", rendered)
         self.assertIn("external.yaml#/components/requestBodies/Ext", rendered)
 
+    def test_removed_schema_distinguishes_business_field_names_from_schema_value_keywords(self):
+        left = {
+            "paths": {
+                "/api/v1/items": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {"$ref": "#/components/schemas/Holder"}
+                                    }
+                                }
+                            },
+                            "default": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {"$ref": "#/components/schemas/DefaultErrorModel"}
+                                    }
+                                }
+                            },
+                        }
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    "Holder": {
+                        "type": "object",
+                        "properties": {
+                            "default": {"$ref": "#/components/schemas/DefaultPropModel"},
+                            "examples": {"$ref": "#/components/schemas/ExamplesPropModel"},
+                            "literal": {
+                                "type": "object",
+                                "default": {"$ref": "#/components/schemas/LiteralOnlyModel"},
+                                "examples": [{"$ref": "fake-external.yaml#/Ignored"}],
+                            },
+                        },
+                    },
+                    "DefaultPropModel": {"type": "string"},
+                    "ExamplesPropModel": {"type": "string"},
+                    "DefaultErrorModel": {"type": "object"},
+                    "LiteralOnlyModel": {"type": "object"},
+                }
+            },
+        }
+        right = {
+            "paths": left["paths"],
+            "components": {"schemas": {"Holder": left["components"]["schemas"]["Holder"]}},
+        }
+        report = self.module.diff_snapshots(left, right)
+        # properties.default / properties.examples / responses.default 里的真实 $ref 必须命中
+        # Schema 关键字 default / examples 中的字面数据伪 $ref 不应命中，也不应误报未解析 $ref
+        self.assertEqual(report["schemasRemovedUnresolvedRefs"], [])
+        self.assertEqual(
+            report["schemasRemovedRefs"],
+            {
+                "DefaultErrorModel": ["GET /api/v1/items"],
+                "DefaultPropModel": ["GET /api/v1/items"],
+                "ExamplesPropModel": ["GET /api/v1/items"],
+                "LiteralOnlyModel": [],
+            },
+        )
+
 
 class CliTests(unittest.TestCase):
     def setUp(self):

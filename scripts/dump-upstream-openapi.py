@@ -455,36 +455,45 @@ def schema_reference_paths(spec, target_schemas):
 
     def trace_node(label, start_node):
         visited_refs = set()
-        stack = [(start_node, ())]
+        stack = [(start_node, (), False)]
         while stack:
-            node, local_scopes = stack.pop()
+            node, local_scopes, name_map = stack.pop()
             if isinstance(node, dict):
                 next_scopes = (
                     local_scopes + (node,)
-                    if isinstance(node.get("$defs"), dict)
-                    or isinstance(node.get("definitions"), dict)
+                    if not name_map
+                    and (
+                        isinstance(node.get("$defs"), dict)
+                        or isinstance(node.get("definitions"), dict)
+                    )
                     else local_scopes
                 )
-                ref = node.get("$ref")
-                if isinstance(ref, str):
-                    component = parse_component_ref(ref)
-                    if component is not None and component[0] == "schemas" and component[1] in targets:
-                        refs_by_schema[component[1]].add(label)
-                    hit, target_node, target_scopes = resolve_ref(ref, next_scopes)
-                    if hit:
-                        ref_key = (id(target_scopes[-1]) if target_scopes else 0, ref)
-                        if ref_key not in visited_refs:
-                            visited_refs.add(ref_key)
-                            stack.append((target_node, target_scopes))
-                    else:
-                        unresolved_refs.add(ref)
+                if not name_map:
+                    ref = node.get("$ref")
+                    if isinstance(ref, str):
+                        component = parse_component_ref(ref)
+                        if (
+                            component is not None
+                            and component[0] == "schemas"
+                            and component[1] in targets
+                        ):
+                            refs_by_schema[component[1]].add(label)
+                        hit, target_node, target_scopes = resolve_ref(ref, next_scopes)
+                        if hit:
+                            ref_key = (id(target_scopes[-1]) if target_scopes else 0, ref)
+                            if ref_key not in visited_refs:
+                                visited_refs.add(ref_key)
+                                stack.append((target_node, target_scopes, False))
+                        else:
+                            unresolved_refs.add(ref)
                 for key, value in node.items():
-                    if key == "$ref" or key in NON_REF_KEYS:
+                    if not name_map and (key == "$ref" or key in NON_REF_KEYS):
                         continue
-                    stack.append((value, next_scopes))
+                    child_name_map = (not name_map) and key in NAME_MAP_KEYS
+                    stack.append((value, next_scopes, child_name_map))
             elif isinstance(node, list):
                 for item in node:
-                    stack.append((item, local_scopes))
+                    stack.append((item, local_scopes, False))
 
     def expand_path_item(item):
         """展开 path item 上的直接 $ref 链，保留本地覆盖键并防止循环。"""
