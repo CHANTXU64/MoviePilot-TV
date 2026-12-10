@@ -161,6 +161,8 @@ struct PersonDetailView: View {
     .task {
       await viewModel.loadInitialData()
     }
+    .onAppear { viewModel.setPageActive(true) }
+    .onDisappear { viewModel.setPageActive(false) }
     .defaultFocus($focusedElement, .biography)
     .sheet(isPresented: $showFullBio) {
       let person = viewModel.person

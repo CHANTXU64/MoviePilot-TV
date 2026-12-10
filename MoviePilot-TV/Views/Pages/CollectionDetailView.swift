@@ -85,5 +85,7 @@ struct CollectionDetailView: View {
       guard !Task.isCancelled else { return }
       onInitialContentReady()
     }
+    .onAppear { viewModel.setPageActive(true) }
+    .onDisappear { viewModel.setPageActive(false) }
   }
 }

@@ -30,6 +30,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   deinit {
     // 保留显式 deinit，维持既有 SIL 生成路径；同时清理未完成的数据加载任务。
     inFlightLoadTask?.cancel()
+    pendingAutoRetryTask?.cancel()
   }
 
   // MARK: - 公开状态
@@ -76,8 +77,14 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   private var pendingAutoRetryTask: Task<Void, Never>?
   /// 是否启用冷却到期的定时自动重试：只有触底自动重试的网格显式开启，手动重试的页面保持关闭。
   public var scheduledAutoRetryEnabled = false
-  /// 定时重试前的页面活动性检查：页面切走或不可交互时由页面侧关掉。
-  public var isAutoRetryWakeUpAllowed = true
+  /// 定时重试前的页面活动性检查：Tab 切走或页面被覆盖时由页面侧关掉。
+  /// 重新活跃时如果还停在错误终态，会补排一次恢复检查。
+  public var isAutoRetryWakeUpAllowed = true {
+    didSet {
+      guard isAutoRetryWakeUpAllowed, !oldValue else { return }
+      scheduleRecoveryOnActivationIfNeeded()
+    }
+  }
   private var generation: Int = 0
   private var inFlightLoadTask: Task<Void, Never>?
   private var inFlightLoadTaskToken: Int = 0
@@ -298,19 +305,27 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
 
   /// 冷却到期的一次性检查：用户停在最后一张卡片、不再产生焦点事件时也能恢复一次。
   /// 只排一次；这次再失败就停在错误终态，不会变成后台轮询。取消或换列表时停掉。
-  private func scheduleCooldownWakeUp() {
+  private func scheduleCooldownWakeUp(immediate: Bool = false) {
     guard scheduledAutoRetryEnabled, pendingAutoRetryTask == nil, autoRetryCooldown > 0 else { return }
     let startGeneration = generation
-    let delay = autoRetryCooldown
+    let delay: TimeInterval = immediate ? 0 : autoRetryCooldown
     pendingAutoRetryTask = Task { @MainActor [weak self] in
       try? await Task.sleep(for: .seconds(delay))
       guard let self, !Task.isCancelled, self.generation == startGeneration else { return }
       self.pendingAutoRetryTask = nil
-      guard self.isAutoRetryWakeUpAllowed,
+      guard self.scheduledAutoRetryEnabled, self.isAutoRetryWakeUpAllowed,
         self.hasError, !self.hasMore, !self.isLoading else { return }
       self.lastAutoRetryAt = Date()
       await self.retryAfterError(autoSettle: true)
     }
+  }
+
+  /// 页面重新活跃时，若仍停在错误终态且没有排期，补一次恢复检查。
+  private func scheduleRecoveryOnActivationIfNeeded() {
+    guard scheduledAutoRetryEnabled, pendingAutoRetryTask == nil,
+      hasError, !hasMore, !isLoading
+    else { return }
+    scheduleCooldownWakeUp(immediate: true)
   }
 
   /// 自动重试的冷却期是否还没过。

@@ -82,6 +82,11 @@ class PersonDetailViewModel: ObservableObject {
     }
   }
 
+  /// 页面可见性：被详情页覆盖或出栈时关掉定时恢复检查。
+  func setPageActive(_ active: Bool) {
+    paginator.isAutoRetryWakeUpAllowed = active
+  }
+
   private var hasLoaded = false
 
   func loadInitialData() async {

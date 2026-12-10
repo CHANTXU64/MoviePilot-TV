@@ -65,12 +65,33 @@ final class ShelfRetryWiringInSourceTests: XCTestCase {
     XCTAssertTrue(source.contains("Button(\"重试\", action: onRetry)"))
   }
 
-  func testTabPagesGateScheduledRetryInSource() throws {
+  func testPageActivityWiringInSource() throws {
     for page in ["RecommendView", "ExploreView"] {
       let source = try Self.source(at: "MoviePilot-TV/Views/Pages/\(page).swift")
       XCTAssertTrue(
-        source.contains("viewModel.setPageActive(isSelected)"),
-        "\(page) 没有把页面活动状态传给分页器")
+        source.contains(
+          "viewModel.setPageActive(isSelected)\n      guard isSelected else { return }"),
+        "\(page) 的页面活动状态没有在提前返回之前传下去")
+    }
+    for page in ["CollectionDetailView", "PersonDetailView"] {
+      let source = try Self.source(at: "MoviePilot-TV/Views/Pages/\(page).swift")
+      XCTAssertTrue(source.contains("viewModel.setPageActive(true)"), "\(page) 没有在出现时打开")
+      XCTAssertTrue(source.contains("viewModel.setPageActive(false)"), "\(page) 没有在离场时关掉")
+    }
+    for viewModel in ["RecommendViewModel", "ExploreViewModel"] {
+      let source = try Self.source(at: "MoviePilot-TV/ViewModels/\(viewModel).swift")
+      XCTAssertTrue(
+        source.contains("paginator?.isAutoRetryWakeUpAllowed = active"),
+        "\(viewModel) 没有把活动状态写到当前分页器")
+      XCTAssertTrue(
+        source.contains("newPaginator.isAutoRetryWakeUpAllowed = isPageActive"),
+        "\(viewModel) 重建分页器后没有恢复活动状态")
+    }
+    for viewModel in ["CollectionDetailViewModel", "PersonDetailViewModel"] {
+      let source = try Self.source(at: "MoviePilot-TV/ViewModels/\(viewModel).swift")
+      XCTAssertTrue(
+        source.contains("isAutoRetryWakeUpAllowed = active"),
+        "\(viewModel) 没有把活动状态写到分页器")
     }
   }
 
@@ -83,10 +104,12 @@ final class ShelfRetryWiringInSourceTests: XCTestCase {
         source.contains("scheduledAutoRetryEnabled = true"),
         "\(viewModel) 没有显式启用定时自动重试")
     }
-    let detail = try Self.source(at: "MoviePilot-TV/ViewModels/MediaDetailViewModel.swift")
-    XCTAssertFalse(
-      detail.contains("scheduledAutoRetryEnabled = true"),
-      "详情页应保持手动重试，不启用定时自动重试")
+    for viewModel in ["MediaDetailViewModel", "SearchViewModel", "TransferHistoryViewModel"] {
+      let source = try Self.source(at: "MoviePilot-TV/ViewModels/\(viewModel).swift")
+      XCTAssertFalse(
+        source.contains("scheduledAutoRetryEnabled = true"),
+        "\(viewModel) 应保持原有分页行为，不启用定时自动重试")
+    }
   }
 
   private static func source(at path: String) throws -> String {
