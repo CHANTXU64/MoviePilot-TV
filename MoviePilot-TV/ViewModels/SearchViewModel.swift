@@ -512,7 +512,8 @@ class SearchViewModel: ObservableObject {
   var subscriptionShareTimeoutNanoseconds: UInt64 = 3_000_000_000
 
   /// 聚合搜索的自动检索防抖；打字过程中只有最后一次会真正发出请求。
-  var unifiedSearchDebounceNanoseconds: UInt64 = 500_000_000
+  /// 取 3 秒：输入期间不触发整轮检索，停顿后才会真的去取。
+  var unifiedSearchDebounceNanoseconds: UInt64 = 3_000_000_000
 
   var availableSearchTypes: [SearchType] {
     SearchType.allCases.filter(canAccess)
@@ -584,6 +585,9 @@ class SearchViewModel: ObservableObject {
   var unifiedResultsMatchQuery: Bool {
     unifiedHasSearched && unifiedQuery == normalizedQuery
   }
+
+  /// 上一次检索没有结果时的提示。这时保留上一轮列表不动，只在固定槽里浮一行说明。
+  @Published private(set) var unifiedEmptyResultHint: String?
 
   /// 搜索框有词但还没拿到对应的聚合结果：防抖等待和请求在途都算，界面据此显示进度。
   /// 失败后不再显示进度，否则会和失败提示一起挂在屏幕上。
@@ -752,6 +756,7 @@ class SearchViewModel: ObservableObject {
     unifiedHasSearched = false
     isUnifiedSearching = false
     unifiedErrorMessage = nil
+    unifiedEmptyResultHint = nil
   }
 
   /// 搜索失败后由用户主动重试；与自动检索共用同一条发布门禁。
@@ -768,7 +773,8 @@ class SearchViewModel: ObservableObject {
 
     let run = unifiedRuns.begin()
     var didPublish = false
-    defer { endUnifiedRun(run, didPublish: didPublish) }
+    var didComplete = false
+    defer { endUnifiedRun(run, didComplete: didComplete) }
 
     isUnifiedSearching = true
     // 加载中保留上一轮结果，只把「已搜过」放下来，避免旧结果被当成新查询的结果。
@@ -783,6 +789,7 @@ class SearchViewModel: ObservableObject {
     inFlightPaginators?.cancelAll()
     inFlightPaginators = nil
     unifiedErrorMessage = nil
+    unifiedEmptyResultHint = nil
 
     // 先在旁边把这一轮的分页器建好并拉一次，成功后才换到界面上。
     let paginators = makePaginators(query: searchQuery)
@@ -834,6 +841,17 @@ class SearchViewModel: ObservableObject {
       return
     }
 
+    let hasNoResult =
+      moviePag.items.isEmpty && tvPag.items.isEmpty && collectionPag.items.isEmpty
+      && personPag.items.isEmpty && (sharePag?.items.isEmpty ?? true)
+    guard !hasNoResult else {
+      // 搜过但没结果：上一轮列表保持不动，只给一行说明，避免整块空态闪一下。
+      unifiedQuery = searchQuery
+      unifiedEmptyResultHint = "没有找到“\(searchQuery)”相关结果"
+      didComplete = true
+      return
+    }
+
     // 结果就绪后才整体换入，这一屏从此对应新的搜索词。
     installPaginators(paginators)
     unifiedQuery = searchQuery
@@ -847,14 +865,15 @@ class SearchViewModel: ObservableObject {
       shares: sharePag?.items ?? []
     )
     didPublish = true
+    didComplete = true
   }
 
   /// 收尾只清 loading；`hasSearched` 只在本次运行成功且仍成立时置位，
   /// 这样切会话、撤权、取消或失败后不会留下一个「已搜过」的空页面。
-  private func endUnifiedRun(_ run: SearchRunGate.Run, didPublish: Bool) {
+  private func endUnifiedRun(_ run: SearchRunGate.Run, didComplete: Bool) {
     guard unifiedRuns.owns(run) else { return }
     isUnifiedSearching = false
-    unifiedHasSearched = didPublish && unifiedRuns.isCurrent(run)
+    unifiedHasSearched = didComplete && unifiedRuns.isCurrent(run)
     unifiedRuns.end(run)
   }
 
@@ -1343,6 +1362,8 @@ actor SharedMediaFetcher {
 
   private var apiPage: Int = 0
   private var hasMore: Bool = true
+  /// 已经切分过首屏那一页的分类，避免第二个分类再为凑数去拉后续页。
+  private var initialPageServedTargets = Set<String>()
   private var movieBuffer: [MediaInfo] = []
   private var tvBuffer: [MediaInfo] = []
 
@@ -1364,6 +1385,18 @@ actor SharedMediaFetcher {
   }
 
   private func fetchUntil(targetType: String) async throws -> [MediaInfo] {
+    // 首屏只取第 1 页：打字期间不再连带拉第 2 页。电影和电视剧各从这一页切分一次，
+    // 之后由用户把焦点移到结果行（loadMore）再往后补。
+    if apiPage == 0 {
+      try await fetchNextApiPage()
+      initialPageServedTargets.insert(targetType)
+      return extractAllFromBuffer(for: targetType)
+    }
+    if apiPage == 1, !initialPageServedTargets.contains(targetType) {
+      initialPageServedTargets.insert(targetType)
+      return extractAllFromBuffer(for: targetType)
+    }
+
     let minTargetCount = 8
     var fetchCount = 0
     let maxFetchCount = 5  // 每次最多查 5 页，避免遇到极端数据时死锁
@@ -1421,17 +1454,14 @@ actor SharedMediaFetcher {
         }
       }
       if isInitialFetch {
-        // 首次搜索时，并发获取前两页，大幅度提升混排首屏加载速度
-        async let fetchPage1 = apiService.searchMedia(query: query, page: 1, source: source)
-        async let fetchPage2 = apiService.searchMedia(query: query, page: 2, source: source)
+        // 首屏只取第 1 页；第 2 页等用户把焦点移到结果行再补。
+        let page1Items = try await apiService.searchMedia(
+          query: query, page: 1, source: source)
 
-        let (page1Items, page2Items) = try await (fetchPage1, fetchPage2)
-        let allItems = page1Items + page2Items
+        self.appendAllItems(page1Items)
 
-        self.appendAllItems(allItems)
-
-        self.apiPage = 2
-        if page1Items.isEmpty || page2Items.isEmpty {
+        self.apiPage = 1
+        if page1Items.isEmpty {
           self.hasMore = false
         }
       } else {

@@ -155,8 +155,7 @@ final class SearchRecordStoreTests: XCTestCase {
     let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
     await store.prepare()
     store.record(["流浪地球"], profileKey: "p")
-    // 攒批写盘是异步的；等一小会儿再读。
-    try await Task.sleep(nanoseconds: 200_000_000)
+    await store.persistNow()
 
     let reopened = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
     await reopened.prepare()
@@ -192,12 +191,11 @@ final class SearchRecordStoreTests: XCTestCase {
     let writer = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
     await writer.prepare()
     writer.record(["流浪地球"], profileKey: "p")
-    try await Task.sleep(nanoseconds: 200_000_000)
+    await writer.persistNow()
 
     // 新实例模拟「这次启动还没读过盘」。
     let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
     await store.clear(profileKey: "p")
-    try await Task.sleep(nanoseconds: 200_000_000)
 
     let reopened = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
     await reopened.prepare()
@@ -212,13 +210,12 @@ final class SearchRecordStoreTests: XCTestCase {
     await writer.prepare()
     writer.record(["甲片"], profileKey: "a")
     writer.record(["乙片"], profileKey: "b")
-    try await Task.sleep(nanoseconds: 200_000_000)
+    await writer.persistNow()
 
     let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
     // 只缓冲了 a 的记录、还没读盘，此时清空 a。
     store.record(["丙片"], profileKey: "a")
     await store.clear(profileKey: "a")
-    try await Task.sleep(nanoseconds: 200_000_000)
 
     let reopened = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
     await reopened.prepare()
@@ -233,8 +230,8 @@ final class SearchRecordStoreTests: XCTestCase {
   func testNamesRecordedBeforePrepareArePersisted() async throws {
     let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
     store.record(["流浪地球"], profileKey: "p")
-    // record 会自己排一次读盘，读完后并入并写盘。
-    try await Task.sleep(nanoseconds: 400_000_000)
+    // record 会自己排一次读盘，读完后并入；这里等它真的写盘。
+    await store.persistNow()
 
     let reopened = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
     await reopened.prepare()

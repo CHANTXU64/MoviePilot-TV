@@ -5,7 +5,6 @@ struct SearchView: View {
   @StateObject private var viewModel = SearchViewModel()
   @ObservedObject private var apiService = APIService.shared
   @StateObject private var navigationCoordinator = ImageNavigationCoordinator()
-  @StateObject private var trending = SearchTrendingModel()
   @ObservedObject private var searchHistory = SearchHistoryStore.shared
   @ObservedObject private var suggestionStore = SearchSuggestionStore.shared
   @State private var subscriptionHandler = SubscriptionHandler()
@@ -26,35 +25,6 @@ struct SearchView: View {
   /// 资源与字幕是手动检索，标签下面给一行站点筛选和搜索按钮。
   private var showsActionRow: Bool {
     viewModel.searchType == .resource || viewModel.searchType == .subtitle
-  }
-
-  /// 热门行取的是主屏货架当前那一档；用户关掉货架时用默认档。
-  private var trendingRequest: SearchTrendingModel.Request? {
-    guard let profileKey = apiService.profileKey else { return nil }
-    let selection =
-      topShelfManager.selection
-      ?? TopShelfSelectionPolicy.resolve(saved: nil, shelves: RecommendViewModel.allShelves)
-    guard let selection else { return nil }
-    return SearchTrendingModel.Request(
-      shelfID: selection.id,
-      title: selection.title,
-      requestPath: selection.requestPath,
-      isSubscriptionShare: selection.isSubscriptionShare,
-      profileKey: profileKey
-    )
-  }
-
-  /// 进入聚合标签、搜索框为空时取一次热门；换账号或换货架后 key 变化，作废重取。
-  private struct TrendingTaskKey: Equatable {
-    let request: SearchTrendingModel.Request?
-    let showsTrending: Bool
-  }
-
-  private var trendingTaskKey: TrendingTaskKey {
-    TrendingTaskKey(
-      request: trendingRequest,
-      showsTrending: viewModel.searchType == .unified && viewModel.normalizedQuery.isEmpty
-    )
   }
 
   var body: some View {
@@ -96,10 +66,6 @@ struct SearchView: View {
       }
       .onSubmit(of: .search) {
         Task { await viewModel.submitCurrentSearch() }
-      }
-      .task(id: trendingTaskKey) {
-        guard trendingTaskKey.showsTrending, let request = trendingTaskKey.request else { return }
-        await trending.load(request)
       }
       .task {
         viewModel.normalizeSearchTypeForPermissions()
@@ -231,61 +197,28 @@ struct SearchView: View {
 
   // MARK: - 热门海报行
 
+  /// 搜索框为空时显示主屏货架已经取到的那批卡片。
+  /// 这里只读 `TopShelfManager` 的结果，不自己发推荐请求。
   @ViewBuilder
   private var trendingContent: some View {
-    if trending.isLoading {
-      VStack(spacing: 0) {
-        Spacer()
-        ProgressView()
-        Spacer()
-      }
-      .frame(maxWidth: .infinity)
-    } else if let message = trending.errorMessage {
-      trendingFailure(message)
-    } else if !trending.items.isEmpty, let request = trendingRequest {
-      trendingRow(request)
-    } else {
+    let items = topShelfManager.publishedShelfMedia
+    if items.isEmpty {
       searchPlaceholder
+    } else {
+      ResultRow(
+        title: topShelfManager.publishedShelfTitle ?? "热门",
+        rowId: "trending",
+        items: items,
+        // 复用货架那一批，没有分页，也就没有行尾的加载或重试。
+        tail: .none,
+        loadsPageImages: true,
+        onLoadMore: { _ in },
+        onRetry: {},
+        scrollPosition: $trendingScrollPosition,
+        onShareTapped: { _ in }
+      )
+      .padding(.top, 20)
     }
-  }
-
-  private func trendingRow(_ request: SearchTrendingModel.Request) -> some View {
-    // 订阅分享那一档在主屏也按普通媒体展示，这里同样只进详情，不弹复用订阅。
-    ResultRow(
-      title: request.title,
-      rowId: "trending",
-      items: trending.items,
-      // 热门行只取第一页，没有加载更多，也就不会出现行尾的加载或重试。
-      tail: .none,
-      loadsPageImages: true,
-      onLoadMore: { _ in },
-      onRetry: {},
-      scrollPosition: $trendingScrollPosition,
-      onShareTapped: { _ in }
-    )
-    .padding(.top, 20)
-  }
-
-  /// 热门加载失败要能看见并重试，不能静默留白。
-  private func trendingFailure(_ message: String) -> some View {
-    VStack(spacing: 24) {
-      HStack(spacing: 12) {
-        Image(systemName: AppSymbol.warning)
-        Text(message)
-      }
-      .font(.callout)
-      .foregroundColor(.secondary)
-
-      Button("重试") {
-        guard let request = trendingRequest else { return }
-        Task { await trending.reload(request) }
-      }
-      // 换账号或货架失效时没有可重取的目标，别留一个按了没反应的按钮。
-      .disabled(trendingRequest == nil)
-    }
-    .frame(maxWidth: .infinity)
-    .padding(.top, 40)
-    .focusSection()
   }
 
   // MARK: - 最近搜索
@@ -368,10 +301,6 @@ struct UnifiedSearchResult: View {
     self.onShareTapped = onShareTapped
   }
 
-  private var hasAnyResults: Bool {
-    viewModel.unifiedHasAnyResults
-  }
-
   /// 结果行行尾状态：直接读分页器的实时值，搜索页没有出栈转场，不需要冻结。
   private static func rowTail<Item: Identifiable>(for paginator: Paginator<Item>?) -> DetailShelfTail {
     guard let paginator else { return .none }
@@ -403,6 +332,25 @@ struct UnifiedSearchResult: View {
     }
   }
 
+  /// 固定高度的状态槽：同一时间只显示一种状态，切换时不改变布局高度。
+  @ViewBuilder
+  private var statusSlot: some View {
+    ZStack {
+      if viewModel.isUnifiedPending {
+        ProgressView()
+      } else if let hint = viewModel.unifiedEmptyResultHint {
+        Text(hint)
+          .font(.callout)
+          .foregroundColor(.secondary)
+      } else if let partialFailure = viewModel.unifiedPartialFailureMessage {
+        Text(partialFailure)
+          .font(.caption)
+          .foregroundColor(.orange)
+      }
+    }
+    .frame(height: 44)
+  }
+
   /// 失败与空结果是两个状态：失败给出可重试的提示，不再显示成「没有结果」。
   @ViewBuilder
   private func statusContent() -> some View {
@@ -414,14 +362,6 @@ struct UnifiedSearchResult: View {
         actionTitle: "重试",
         action: { Task { await viewModel.retryUnifiedSearch() } }
       )
-      .padding(.top, 50)
-    } else if viewModel.unifiedHasSearched && !hasAnyResults {
-      ContentUnavailableView {
-        Label(
-          "没有找到“\(viewModel.unifiedQuery)”相关结果",
-          systemImage: AppSymbol.search
-        )
-      }
       .padding(.top, 50)
     } else {
       // 最佳结果
@@ -442,20 +382,11 @@ struct UnifiedSearchResult: View {
   var body: some View {
     ScrollView(.vertical) {
       VStack(spacing: 30) {
-        // 加载中不清空已有结果，只在原位置显示进度，避免每打一个字页面就闪一下。
-        if viewModel.isUnifiedPending {
-          ProgressView()
-            .padding(.top, 40)
-        }
+        // 固定高度的状态槽：进度、空结果提示、部分失败提示共用同一块，
+        // 状态切换时下面的结果行不会被推上推下。
+        statusSlot
 
         statusContent()
-
-        // 只有部分分类失败时给一行说明：失败的那一行不会出现在结果里。
-        if let partialFailure = viewModel.unifiedPartialFailureMessage {
-          Text(partialFailure)
-            .font(.caption)
-            .foregroundColor(.orange)
-        }
 
         // 订阅分享结果行
         mediaResultRow(

@@ -102,8 +102,14 @@ final class SearchSuggestionStore: ObservableObject {
         containsMatches.append(record)
       }
     }
-    prefixMatches.sort { $0.lastSeen > $1.lastSeen }
-    containsMatches.sort { $0.lastSeen > $1.lastSeen }
+    // 同一批收集到的名字 lastSeen 完全相同，只比时间会退化成字典遍历顺序；
+    // 用名字本身做稳定的次级排序，不额外增加落盘字段。
+    func isOrderedBefore(_ lhs: Record, _ rhs: Record) -> Bool {
+      if lhs.lastSeen != rhs.lastSeen { return lhs.lastSeen > rhs.lastSeen }
+      return lhs.name.lowercased() < rhs.name.lowercased()
+    }
+    prefixMatches.sort(by: isOrderedBefore)
+    containsMatches.sort(by: isOrderedBefore)
     return (prefixMatches + containsMatches).prefix(limit).map(\.name)
   }
 
@@ -155,6 +161,23 @@ final class SearchSuggestionStore: ObservableObject {
     guard didChange else { return }
     revision &+= 1
     flushNow()
+    // 清空要等真的落盘：登出后 App 可能马上退出，只是排队会在下次启动读回旧记录。
+    await waitForPendingWrites()
+  }
+
+  /// 把攒着的改动立刻写盘并等它落完：登出清理和测试要确认数据真的到了盘上。
+  func persistNow() async {
+    // 没读盘前的一批还在 pending 里，先读盘并入再写，否则会写出空库。
+    await prepare()
+    flushTask?.cancel()
+    flushTask = nil
+    flush()
+    await waitForPendingWrites()
+  }
+
+  /// 等待已排队的写盘完成。
+  func waitForPendingWrites() async {
+    await writeTask?.value
   }
 
   /// 「清除搜索记录」用：立即落盘，不等攒批。
