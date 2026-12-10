@@ -1719,13 +1719,13 @@ struct SystemView: View {
       case .focusEmphasis:
         return "海报、剧照、搜索结果这些成排的卡片，遥控器停在哪张，就给哪张加一圈白边，更容易看清。系统打开「增强对比度」时会自动加上。"
       case .preloadTMDBDetails:
-        return "进入豆瓣、Bangumi 或 AniList 详情页并识别到对应 TMDB 条目后，提前加载其详情，以缩短后续跳转等待时间。"
+        return "打开豆瓣、Bangumi 或 AniList 的详情页后，提前加载对应的 TMDB 详情。"
       case .defaultOpenTMDBDetail:
-        return "打开豆瓣、Bangumi 或 AniList 条目时，先进入详情页并在加载画面中识别对应的 TMDB 条目；5 秒内没有结果或识别失败时继续显示原来源详情页。长按卡片可选择原来源详情页。"
+        return "打开豆瓣、Bangumi 或 AniList 的影片时，直接进入对应的 TMDB 详情页，找不到时仍打开原来的页面。长按卡片可以选择打开原来的页面。"
       case .doubanCommentsInDetail:
-        return "在媒体详情页显示豆瓣短评和影评，按当前观看的季显示对应条目的评论；找不到时沿用上一季已显示的评论。从豆瓣卡片打开的 TMDB 详情页，会显示这张卡片对应条目的内容；切到其他季时，是否查找对应条目仍由这个开关决定。普通 TMDB 页两个豆瓣开关都关闭后，也不再显示豆瓣跳转按钮。"
+        return "在 TMDB 详情页也显示豆瓣上的短评和影评。"
       case .doubanRecommendationsInDetail:
-        return "在媒体详情页显示豆瓣推荐，放在「TMDB推荐」行上面；同一部剧的推荐默认按首次加载的条目显示，切季不换；之后首次切到能直接使用卡片条目的季时，会换成卡片条目一次。首次加载时，当前季能直接使用卡片条目则不受这个开关影响，需要反查时仍由这个开关控制。"
+        return "在 TMDB 详情页也显示豆瓣推荐的相关影片。"
       case .mediaSourceSelection:
         return "设置聚合搜索默认使用的媒体来源；未选择时沿用 MoviePilot 后端搜索设置。（只影响 TV 端）"
       case .siteSelection:
