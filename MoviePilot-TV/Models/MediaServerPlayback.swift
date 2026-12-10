@@ -196,9 +196,10 @@ nonisolated enum PlaybackPreferences {
   /// 老 ARC 收不了多声道 PCM，开了反而只剩立体声；默认的 E-AC-3 5.1 在任何音响上都有环绕声。
   static let defaultLosslessSurroundAudio = false
 
-  /// AVPlayer 不能直接播、要由引擎转码的音轨（TrueHD、DTS-HD MA、DTS、多声道 PCM）用 FLAC 无损输出，最多 7.1
-  /// （`LoadOptions.audioBridgeMode = .lossless`）；关闭时转 E-AC-3，最多 5.1。
-  /// E-AC-3（含 JOC 全景声）、AC-3、AAC 等直接拷贝的音轨两种设置都不受影响。
+  /// AVPlayer 不能直接播、要由引擎转码的多声道音轨（TrueHD、DTS-HD MA、DTS、多声道 PCM）用 FLAC 无损输出，最多 7.1
+  /// （`LoadOptions.audioBridgeMode = .lossless`），FLAC 标不了的声道布局改用 PCM，7.1.4 / 9.1.6 的 PCM 保留原布局；
+  /// 关闭时转 E-AC-3，最多 5.1。立体声及以下两种设置都用 FLAC；E-AC-3（含 JOC 全景声）、AC-3、AAC 等直接拷贝的音轨不受影响。
+  /// TrueHD 全景声的对象和 DTS:X 的高度声道两种设置都保不住（要引擎的可选组件，本应用没开）。
   static var losslessSurroundAudio: Bool {
     bool(forKey: losslessSurroundAudioKey, default: defaultLosslessSurroundAudio)
   }

@@ -493,13 +493,16 @@ final class InAppPlaybackModelTests: XCTestCase {
     let twoHours: Int64 = 7200 * 10_000_000
     func source(
       _ id: String, video: String?, profile: String? = nil, interlaced: Bool? = nil, width: Int? = 3840,
-      hdr: String? = "None", runtime: Int64? = twoHours, protocol sourceProtocol: String = "File"
+      hdr: String? = "None", runtime: Int64? = twoHours, protocol sourceProtocol: String = "File",
+      withoutProfile: Bool = false
     ) -> EmbyMediaSource {
       var streams = [EmbyMediaStream(type: "Audio", codec: "aac")]
       if let video {
+        // 没指定档次时按 Emby 常见值补上：H.264 是 High，HEVC 是 Main。
+        let resolvedProfile = withoutProfile ? nil : profile ?? ["h264": "High", "hevc": "Main"][video]
         streams.append(
           EmbyMediaStream(
-            type: "Video", codec: video, profile: profile, isInterlaced: interlaced, width: width,
+            type: "Video", codec: video, profile: resolvedProfile, isInterlaced: interlaced, width: width,
             extendedVideoType: hdr))
       }
       return EmbyMediaSource(
@@ -535,6 +538,12 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(
       selected(source("av1", video: "av1"), source("unknown", video: nil), source("hevc", video: "hevc")), "hevc",
       "读不到编码的版本不拿来顶替，也不挡住后面的硬件版本")
+    XCTAssertEqual(
+      selected(source("av1", video: "av1"), source("no-profile", video: "h264", withoutProfile: true), source("hevc", video: "hevc")),
+      "hevc", "没有档次说不准是不是 Hi10P，不拿来顶替，也不挡住后面的硬件版本")
+    XCTAssertEqual(
+      selected(source("av1", video: "av1"), source("odd", video: "hevc", profile: "Scc"), source("h264", video: "h264")),
+      "h264", "不认得的档次不算硬件")
 
     // 不换。
     XCTAssertEqual(
@@ -556,6 +565,9 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(
       selected(source("av1", video: "av1", hdr: nil), source("hevc", video: "hevc")), "av1",
       "读不到 HDR 类型不换（旧版 Emby）")
+    XCTAssertEqual(
+      selected(source("av1", video: "av1"), source("no-profile", video: "hevc", withoutProfile: true)), "av1",
+      "候选没有档次时不换")
     XCTAssertEqual(selected(source("av1", video: "av1"), source("vc1", video: "vc1")), "av1", "全都要软件解码时取第一个")
     XCTAssertEqual(selected(source("hevc", video: "hevc"), source("h264", video: "h264")), "hevc", "默认版本能硬件解码时不动")
     XCTAssertEqual(selected(source("unknown", video: nil), source("h264", video: "h264")), "unknown", "读不到编码时不动")

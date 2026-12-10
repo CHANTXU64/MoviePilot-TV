@@ -617,17 +617,21 @@ nonisolated enum EmbyDirectPlay {
   /// 这个版本的画面在 Apple TV 上怎么解码（按 AetherEngine 7.80 的 docs/formats.md）。
   /// 只有 H.264 和 HEVC 交给硬件；AV1 在 tvOS 上一律软件解码，VC-1、MPEG-2 等也是。
   /// H.264 的 High 10 / 4:2:2 / 4:4:4、3D 蓝光 MVC（Stereo High / Multiview High）、隔行 H.264 和 HEVC 的 Rext 同样走软件。
+  /// 只有认得的档次才算硬件：H.264 的 Baseline / Main / High，HEVC 的 Main / Main 10；没有档次或不认得时算读不到。
   static func videoDecode(of source: EmbyMediaSource) -> VideoDecode {
     guard let video = videoStream(of: source),
       let codec = video.codec?.trimmingCharacters(in: .whitespaces).lowercased(), !codec.isEmpty
     else { return .unknown }
-    let profile = video.profile?.lowercased() ?? ""
+    let profile = video.profile?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
     switch codec {
     case "h264", "avc":
-      let software = video.isInterlaced == true || ["10", "4:2:2", "4:4:4", "stereo", "multiview"].contains { profile.contains($0) }
-      return software ? .software : .hardware
+      if video.isInterlaced == true || ["10", "4:2:2", "4:4:4", "stereo", "multiview"].contains(where: profile.contains) {
+        return .software
+      }
+      return ["baseline", "constrained baseline", "main", "high"].contains(profile) ? .hardware : .unknown
     case "hevc", "h265":
-      return ["rext", "4:2:2", "4:4:4", "12"].contains { profile.contains($0) } ? .software : .hardware
+      if ["rext", "4:2:2", "4:4:4", "12"].contains(where: profile.contains) { return .software }
+      return ["main", "main 10"].contains(profile) ? .hardware : .unknown
     case "vp9":
       return .unknown
     default:
