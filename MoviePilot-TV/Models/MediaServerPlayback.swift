@@ -191,6 +191,22 @@ nonisolated enum PlaybackPreferences {
     UserDefaults.standard.set(enabled, forKey: upscalesFullHDVideoKey)
   }
 
+  static let losslessSurroundAudioKey = "losslessSurroundAudio"
+  /// 无损环绕声默认关：引擎看不出音响接的是 eARC 还是老 ARC（开着「连续音频连接」时 tvOS 对所有 HDMI 设备都报 32 声道），
+  /// 老 ARC 收不了多声道 PCM，开了反而只剩立体声；默认的 E-AC-3 5.1 在任何音响上都有环绕声。
+  static let defaultLosslessSurroundAudio = false
+
+  /// AVPlayer 不能直接播、要由引擎转码的音轨（TrueHD、DTS-HD MA、DTS、多声道 PCM）用 FLAC 无损输出，最多 7.1
+  /// （`LoadOptions.audioBridgeMode = .lossless`）；关闭时转 E-AC-3，最多 5.1。
+  /// E-AC-3（含 JOC 全景声）、AC-3、AAC 等直接拷贝的音轨两种设置都不受影响。
+  static var losslessSurroundAudio: Bool {
+    bool(forKey: losslessSurroundAudioKey, default: defaultLosslessSurroundAudio)
+  }
+
+  static func setLosslessSurroundAudio(_ enabled: Bool) {
+    UserDefaults.standard.set(enabled, forKey: losslessSurroundAudioKey)
+  }
+
   private static func bool(forKey key: String, default defaultValue: Bool) -> Bool {
     UserDefaults.standard.object(forKey: key) as? Bool ?? defaultValue
   }

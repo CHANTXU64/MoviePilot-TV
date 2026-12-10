@@ -1323,6 +1323,16 @@ struct SystemView: View {
             .focused($focusedItem, equals: .upscalesFullHDVideo)
             .accessibilityHint(upscaleUnavailableHint)
           }
+        case .losslessSurroundAudio:
+          Toggle(
+            "无损环绕声",
+            isOn: Binding(
+              get: { viewModel.losslessSurroundAudio },
+              set: { viewModel.losslessSurroundAudio = $0 }
+            )
+          )
+          .font(.body.bold())
+          .focused($focusedItem, equals: .losslessSurroundAudio)
         }
       }
     }
@@ -1723,7 +1733,7 @@ struct SystemView: View {
         .topShelfExploreField, .topShelfExploreOption, .topShelfExploreSourceOption,
         .topShelfExploreSave, .topShelfExploreReset, .logRecording, .logDownRedirector, .logLevelFilter,
         .homeMediaTapPlaysInApp, .inAppPlayback, .memoryOptimizationMode,
-        .upscalesFullHDVideo,
+        .upscalesFullHDVideo, .losslessSurroundAudio,
         .logTimeFilter:
         break
       }
@@ -1754,6 +1764,8 @@ struct SystemView: View {
         return summary + upscaleUnavailableHint
       }
       return summary + "开启后会换一套解码方式：Apple TV 更耗电，换集时会黑一下，杜比全景声会降成普通环绕声。HDR 片源不受影响。（只影响 TV 端）"
+    case (.playback, .losslessSurroundAudio):
+      return "蓝光原盘的 TrueHD、DTS-HD 等音轨按无损多声道播放，需要接功放或支持 eARC 的回音壁。音响只支持 ARC 时，打开后会失去环绕声，只剩左右两个声道；不确定请保持关闭。（只影响 TV 端）"
     case (.memoryOptimization, .memoryOptimizationMode(let mode)):
       return memoryOptimizationModeDescription(for: mode)
     case (.connection, .relogin):
@@ -1931,6 +1943,7 @@ enum SystemSettingsFocus: Hashable {
   case playbackSettings
   case inAppPlayback
   case upscalesFullHDVideo
+  case losslessSurroundAudio
   case defaultOpenTMDBDetail
   case preloadTMDBDetails
   case doubanCommentsInDetail

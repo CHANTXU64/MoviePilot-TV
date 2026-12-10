@@ -204,7 +204,8 @@ final class AetherPlayer {
   /// 一次载入的选项。抽成生产方法，测试直接断言最终传给引擎的值，而不是只测一句布尔判断。
   static func makeLoadOptions(
     matchContentEnabled: Bool,
-    upscalePreference: Bool = PlaybackPreferences.upscalesFullHDVideo
+    upscalePreference: Bool = PlaybackPreferences.upscalesFullHDVideo,
+    losslessAudioPreference: Bool = PlaybackPreferences.losslessSurroundAudio
   ) -> LoadOptions {
     var options = LoadOptions()
     options.preferredSubtitleLanguages = preferredSubtitleLanguages
@@ -212,6 +213,7 @@ final class AetherPlayer {
     options.matchContentEnabled = matchContentEnabled
     // 当前设备用不了时不传：存量偏好可能是 true，而引擎在这样的平台上仍会把它算成「要放大」并切到软件解码。
     options.upscalesFullHDVideo = UpscaleAvailability.resolved(preference: upscalePreference)
+    options.audioBridgeMode = losslessAudioPreference ? .lossless : .surroundCompat
     return options
   }
 
