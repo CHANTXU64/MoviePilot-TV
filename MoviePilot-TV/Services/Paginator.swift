@@ -258,10 +258,13 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     let startGeneration = generation
     lastAutoRetryAt = Date()
     await retryAfterError()
-    // 冷却期间可能被 reset/refresh 取代：旧一轮不能改写新一轮的状态。
-    guard generation == startGeneration, !Task.isCancelled else { return }
+    // 取消分页器（cancel/reset/refresh）都会推进 generation；旧一轮不能改写新一轮的状态。
+    // 不判 `Task.isCancelled`：在途任务是非结构化的，外层调用方取消不代表分页器这一轮被取消。
+    guard generation == startGeneration else { return }
     if hasError {
       hasMore = false
+      // 慢超时会吃掉冷却：从这次失败结束时重新计时。
+      lastAutoRetryAt = Date()
     }
   }
 

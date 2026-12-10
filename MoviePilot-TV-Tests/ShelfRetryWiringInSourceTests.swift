@@ -22,7 +22,10 @@ final class ShelfRetryWiringInSourceTests: XCTestCase {
       source.contains("viewModel.retryShelf(viewModel.actorsPaginator)"),
       "演员行的重试没有接到演员分页器")
     XCTAssertTrue(
-      source.contains("height: DoubanDiscussionCard.cardHeight, footerHeight: 0"),
+      source.contains("RowLoadingTail(height: DoubanDiscussionCard.cardHeight, footerHeight: 0)"),
+      "豆瓣讨论行的加载尾巴没有去掉文字槽")
+    XCTAssertTrue(
+      source.contains("ShelfRetryTail(height: DoubanDiscussionCard.cardHeight, footerHeight: 0)"),
       "豆瓣讨论行的行尾重试没有共用组件或没去掉文字槽")
     XCTAssertTrue(source.contains("viewModel.retryDoubanDiscussionNextPage()"))
   }

@@ -2473,13 +2473,10 @@ struct MediaDetailView: View {
                   .focused($focusedDiscussionId, equals: entry.id)
                 }
                 if viewModel.doubanIsLoadingMore(for: kind) {
-                  RowLoadingTail(
-                    height: DoubanDiscussionCard.cardHeight, footerHeight: 0)
+                  RowLoadingTail(height: DoubanDiscussionCard.cardHeight, footerHeight: 0)
                 } else if viewModel.doubanHasError(for: kind) {
                   // 加载更多失败后给手动恢复入口；连续失败到上限、自动加载停止后，它是唯一的恢复入口。
-                  ShelfRetryTail(
-                    height: DoubanDiscussionCard.cardHeight, footerHeight: 0
-                  ) {
+                  ShelfRetryTail(height: DoubanDiscussionCard.cardHeight, footerHeight: 0) {
                     // 先把焦点交给最后一张卡：按下后按钮换成加载指示，焦点不能跟着掉出本区块。
                     if let lastId = paginator.items.last?.id {
                       focusedDiscussionId = lastId

@@ -1193,6 +1193,50 @@ final class PaginatorTests: XCTestCase {
     XCTAssertFalse(paginator.hasError)
   }
 
+  /// 自动重试在途被 refresh() 取代：旧一轮不能把新一轮的 hasMore 写回 false。
+  @MainActor
+  func testAutoRetryDoesNotClobberAfterRefresh() async throws {
+    let probe = CursorProbe()
+    var holds = false
+    let paginator = Paginator<TestItem>(
+      threshold: 1,
+      cursorFetcher: { cursor in
+        probe.cursors.append(cursor)
+        if cursor.page == 1 {
+          return PaginatedBatch(items: (1...3).map { TestItem(id: $0) }, total: 10)
+        }
+        if holds {
+          try await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        throw TestFailure.expected
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+
+    await paginator.refresh()
+    for _ in 0..<3 { await paginator.loadMore() }
+    XCTAssertTrue(paginator.hasError)
+    XCTAssertFalse(paginator.hasMore)
+
+    holds = true
+    let autoRetry = Task { await paginator.loadMoreOrRetryAfterError() }
+    let deadline = Date().addingTimeInterval(2)
+    while !paginator.isLoading, Date() < deadline {
+      try await Task.sleep(nanoseconds: 5_000_000)
+    }
+    XCTAssertTrue(paginator.isLoading, "自动重试没有进入在途状态")
+
+    await paginator.refresh()
+    await autoRetry.value
+
+    XCTAssertFalse(paginator.hasError, "新一轮首屏成功")
+    XCTAssertTrue(paginator.hasMore, "旧一轮没有把新一轮的 hasMore 写回 false")
+    XCTAssertEqual(paginator.items.map(\.id), [1, 2, 3])
+  }
+
   /// 没有错误时手动重试不发请求：成功到底的列表不会被重新打开。
   @MainActor
   func testRetryAfterErrorIgnoresSuccessfulEnd() async {
