@@ -370,6 +370,259 @@ final class MPImageWarmerTests: XCTestCase {
     XCTAssertEqual(seconds, 300)
   }
 
+  func testKingfisherDiskCachePolicyUsesFixedTwoGigabyteDiskLimit() {
+    let cache = ImageCache(name: "disk-cache-policy-\(UUID().uuidString)")
+    defer {
+      cache.clearMemoryCache()
+      cache.clearDiskCache()
+    }
+
+    KingfisherCachePolicy.apply(memoryOptimizationEnabled: false, to: cache)
+    XCTAssertEqual(cache.diskStorage.config.sizeLimit, 2 * 1024 * 1024 * 1024)
+
+    KingfisherCachePolicy.apply(memoryOptimizationEnabled: true, to: cache)
+    XCTAssertEqual(cache.diskStorage.config.sizeLimit, 2 * 1024 * 1024 * 1024)
+  }
+
+  func testDiskCacheCleanupScheduleRunsOncePerDay() throws {
+    let suiteName = "disk-cache-schedule-\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let schedule = DiskCacheCleanupSchedule(key: "cleanup")
+    let now = Date()
+    XCTAssertTrue(schedule.isDue(defaults: defaults, now: now))
+
+    schedule.record(in: defaults, at: now)
+    XCTAssertFalse(schedule.isDue(defaults: defaults, now: now.addingTimeInterval(23 * 60 * 60)))
+    XCTAssertTrue(schedule.isDue(defaults: defaults, now: now.addingTimeInterval(25 * 60 * 60)))
+    XCTAssertTrue(schedule.isDue(defaults: defaults, now: now.addingTimeInterval(-60)))
+  }
+
+  func testDiskCacheMaintenanceCleansWhenDueAndRecordsCompletion() async throws {
+    let suiteName = "disk-cache-maintenance-\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let now = Date()
+    var sleptDurations: [Duration] = []
+    var cleanCount = 0
+    let runner = DiskCacheMaintenanceRunner(
+      schedule: DiskCacheCleanupSchedule(key: "cleanup"),
+      defaults: defaults,
+      gate: DiskCacheCleanupGate(),
+      now: { now },
+      sleep: { duration in
+        sleptDurations.append(duration)
+        if sleptDurations.count > 1 { throw CancellationError() }
+      },
+      clean: { cleanCount += 1 }
+    )
+
+    await runner.run()
+
+    XCTAssertEqual(cleanCount, 1)
+    XCTAssertEqual(defaults.object(forKey: "cleanup") as? Date, now)
+    XCTAssertEqual(
+      sleptDurations,
+      [KingfisherCachePolicy.launchCleanupDelay, KingfisherCachePolicy.cleanupInterval]
+    )
+  }
+
+  func testDiskCacheMaintenanceSkipsCleanWhenNotDue() async throws {
+    let suiteName = "disk-cache-maintenance-\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let now = Date()
+    DiskCacheCleanupSchedule(key: "cleanup").record(in: defaults, at: now)
+
+    var sleptDurations: [Duration] = []
+    var cleanCount = 0
+    let runner = DiskCacheMaintenanceRunner(
+      schedule: DiskCacheCleanupSchedule(key: "cleanup"),
+      defaults: defaults,
+      gate: DiskCacheCleanupGate(),
+      now: { now },
+      sleep: { duration in
+        sleptDurations.append(duration)
+        if sleptDurations.count > 1 { throw CancellationError() }
+      },
+      clean: { cleanCount += 1 }
+    )
+
+    await runner.run()
+
+    XCTAssertEqual(cleanCount, 0)
+    XCTAssertEqual(
+      sleptDurations,
+      [KingfisherCachePolicy.launchCleanupDelay, KingfisherCachePolicy.cleanupInterval]
+    )
+  }
+
+  func testDiskCacheMaintenanceCleansAgainAfterInterval() async throws {
+    let suiteName = "disk-cache-maintenance-\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    var currentNow = Date()
+    DiskCacheCleanupSchedule(key: "cleanup").record(in: defaults, at: currentNow)
+    var refreshedNow = currentNow
+
+    var sleptDurations: [Duration] = []
+    var cleanCount = 0
+    let runner = DiskCacheMaintenanceRunner(
+      schedule: DiskCacheCleanupSchedule(key: "cleanup"),
+      defaults: defaults,
+      gate: DiskCacheCleanupGate(),
+      now: { currentNow },
+      sleep: { duration in
+        sleptDurations.append(duration)
+        if sleptDurations.count == 2 {
+          currentNow = currentNow.addingTimeInterval(60)
+          refreshedNow = currentNow
+        }
+        if sleptDurations.count > 2 { throw CancellationError() }
+      },
+      clean: { cleanCount += 1 }
+    )
+
+    await runner.run()
+
+    XCTAssertEqual(cleanCount, 1)
+    XCTAssertEqual(defaults.object(forKey: "cleanup") as? Date, refreshedNow)
+    XCTAssertEqual(
+      sleptDurations,
+      [
+        KingfisherCachePolicy.launchCleanupDelay, KingfisherCachePolicy.cleanupInterval,
+        KingfisherCachePolicy.cleanupInterval,
+      ]
+    )
+  }
+
+  func testDiskCacheMaintenanceStopsWhenCancelledDuringLaunchDelay() async throws {
+    let suiteName = "disk-cache-maintenance-\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    var sleptDurations: [Duration] = []
+    var cleanCount = 0
+    let runner = DiskCacheMaintenanceRunner(
+      schedule: DiskCacheCleanupSchedule(key: "cleanup"),
+      defaults: defaults,
+      gate: DiskCacheCleanupGate(),
+      sleep: { duration in
+        sleptDurations.append(duration)
+        throw CancellationError()
+      },
+      clean: { cleanCount += 1 }
+    )
+
+    await runner.run()
+
+    XCTAssertEqual(cleanCount, 0)
+    XCTAssertNil(defaults.object(forKey: "cleanup"))
+    XCTAssertEqual(sleptDurations, [KingfisherCachePolicy.launchCleanupDelay])
+  }
+
+  func testDiskCacheMaintenanceStopsWhenCancelledDuringIntervalWait() async throws {
+    let suiteName = "disk-cache-maintenance-\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let now = Date()
+    DiskCacheCleanupSchedule(key: "cleanup").record(in: defaults, at: now)
+
+    var sleptDurations: [Duration] = []
+    var cleanCount = 0
+    let runner = DiskCacheMaintenanceRunner(
+      schedule: DiskCacheCleanupSchedule(key: "cleanup"),
+      defaults: defaults,
+      gate: DiskCacheCleanupGate(),
+      now: { now },
+      sleep: { duration in
+        sleptDurations.append(duration)
+        if sleptDurations.count > 1 { throw CancellationError() }
+      },
+      clean: { cleanCount += 1 }
+    )
+
+    await runner.run()
+
+    XCTAssertEqual(cleanCount, 0)
+    XCTAssertEqual(
+      sleptDurations,
+      [KingfisherCachePolicy.launchCleanupDelay, KingfisherCachePolicy.cleanupInterval]
+    )
+  }
+
+  func testDiskCacheCleanupGateSkipsWhileCleanupIsRunning() async {
+    let gate = DiskCacheCleanupGate()
+    let first = Task { @MainActor in
+      await gate.run {
+        try? await Task.sleep(for: .milliseconds(200))
+      }
+    }
+
+    var spins = 0
+    while !gate.isCleaning && spins < 1_000 {
+      await Task.yield()
+      spins += 1
+    }
+    XCTAssertTrue(gate.isCleaning)
+
+    var secondRan = false
+    let didRun = await gate.run { secondRan = true }
+    XCTAssertFalse(didRun)
+    XCTAssertFalse(secondRan)
+
+    await first.value
+    XCTAssertFalse(gate.isCleaning)
+  }
+
+  func testDiskCacheCleanupTrimsToHalfLimit() async throws {
+    let cache = ImageCache(name: "disk-cache-cleanup-\(UUID().uuidString)")
+    defer {
+      cache.clearMemoryCache()
+      try? FileManager.default.removeItem(at: cache.diskStorage.directoryURL)
+    }
+
+    let directory = cache.diskStorage.directoryURL
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    for index in 0..<3 {
+      try writeUnexpiredCacheFile("trim-\(index)", in: directory)
+    }
+    setSizeLimit(2 * 1024, on: cache)
+
+    await cache.cleanExpiredDiskCache()
+    let trimmedSize = try cache.diskStorage.totalSize()
+    XCTAssertEqual(trimmedSize, 1024)
+
+    // 关掉上限后同样的条目不会被删，证明上一段走的是按尺寸裁剪而不是过期清理。
+    try writeUnexpiredCacheFile("keep-0", in: directory)
+    try writeUnexpiredCacheFile("keep-1", in: directory)
+    setSizeLimit(0, on: cache)
+
+    await cache.cleanExpiredDiskCache()
+    let keptSize = try cache.diskStorage.totalSize()
+    XCTAssertEqual(keptSize, 3 * 1024)
+  }
+
+  private func writeUnexpiredCacheFile(_ name: String, in directory: URL) throws {
+    let fileURL = directory.appendingPathComponent(name)
+    try Data(repeating: 0xAB, count: 1024).write(to: fileURL)
+    // Kingfisher 把文件修改时间当作预计过期时间，这里写成未来，避免被过期清理提前删掉。
+    try FileManager.default.setAttributes(
+      [.modificationDate: Date().addingTimeInterval(60 * 60)],
+      ofItemAtPath: fileURL.path)
+  }
+
+  private func setSizeLimit(_ bytes: UInt, on cache: ImageCache) {
+    var config = cache.diskStorage.config
+    config.sizeLimit = bytes
+    cache.diskStorage.config = config
+  }
+
   func testDetailHeroDownsamplesToTwoKLongEdge() {
     let size = CGSize(width: 1920, height: 1080)
     XCTAssertEqual(MediaDetailBackgroundImage.targetLongEdgePixels, 2560)

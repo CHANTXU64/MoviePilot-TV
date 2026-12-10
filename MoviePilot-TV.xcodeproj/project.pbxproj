@@ -480,7 +480,7 @@
 			repositoryURL = "https://github.com/onevcat/Kingfisher.git";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 8.6.2;
+				minimumVersion = 8.17.1;
 			};
 		};
 		7EEC865C2F27CB99001AD31C /* XCRemoteSwiftPackageReference "SwiftDate" */ = {
