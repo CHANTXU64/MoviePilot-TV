@@ -2,23 +2,18 @@ import SwiftUI
 
 struct SearchView: View {
   private let isSelected: Bool
-  @StateObject private var viewModel: SearchViewModel
-  @ObservedObject private var apiService: APIService
-  @StateObject private var navigationCoordinator: ImageNavigationCoordinator
-  @StateObject private var trending = SearchTrendingModel()
+  @StateObject private var viewModel = SearchViewModel()
+  @ObservedObject private var apiService = APIService.shared
+  @StateObject private var navigationCoordinator = ImageNavigationCoordinator()
   @ObservedObject private var searchHistory = SearchHistoryStore.shared
   @ObservedObject private var suggestionStore = SearchSuggestionStore.shared
-  @State private var subscriptionHandler: SubscriptionHandler
+  @State private var subscriptionHandler = SubscriptionHandler()
   @State private var trendingScrollPosition: String?
   @Environment(\.scenePhase) private var scenePhase
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
   @EnvironmentObject private var topShelfManager: TopShelfManager
 
-  init(apiService: APIService, isSelected: Bool = true) {
-    self.apiService = apiService
-    _viewModel = StateObject(wrappedValue: SearchViewModel(apiService: apiService))
-    _navigationCoordinator = StateObject(wrappedValue: ImageNavigationCoordinator(apiService: apiService))
-    _subscriptionHandler = State(initialValue: SubscriptionHandler(apiService: apiService))
+  init(isSelected: Bool = true) {
     self.isSelected = isSelected
   }
 
@@ -30,35 +25,6 @@ struct SearchView: View {
   /// 资源与字幕是手动检索，标签下面给一行站点筛选和搜索按钮。
   private var showsActionRow: Bool {
     viewModel.searchType == .resource || viewModel.searchType == .subtitle
-  }
-
-  /// 热门行取的是主屏货架当前那一档；用户关掉货架时用默认档。
-  private var trendingRequest: SearchTrendingModel.Request? {
-    guard let profileKey = apiService.profileKey else { return nil }
-    let selection =
-      topShelfManager.selection
-      ?? TopShelfSelectionPolicy.resolve(saved: nil, shelves: RecommendViewModel.allShelves)
-    guard let selection else { return nil }
-    return SearchTrendingModel.Request(
-      shelfID: selection.id,
-      title: selection.title,
-      requestPath: selection.requestPath,
-      isSubscriptionShare: selection.isSubscriptionShare,
-      profileKey: profileKey
-    )
-  }
-
-  /// 进入聚合标签、搜索框为空时取一次热门；换账号或换货架后 key 变化，作废重取。
-  private struct TrendingTaskKey: Equatable {
-    let request: SearchTrendingModel.Request?
-    let showsTrending: Bool
-  }
-
-  private var trendingTaskKey: TrendingTaskKey {
-    TrendingTaskKey(
-      request: trendingRequest,
-      showsTrending: viewModel.searchType == .unified && viewModel.normalizedQuery.isEmpty
-    )
   }
 
   var body: some View {
@@ -73,9 +39,9 @@ struct SearchView: View {
       .navigationDestination(for: ImageNavigationEntry.self) { entry in
         ImageNavigationDestination(entry: entry)
       }
-      .onReceive(apiService.navigationResets) { _ in
+      .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: APIService.shared)) { _ in
         subscriptionHandler.cancelPresentation()
-        subscriptionHandler = SubscriptionHandler(apiService: apiService)
+        subscriptionHandler = SubscriptionHandler()
       }
       .mediaSubscriptionAlerts(using: subscriptionHandler)
 
@@ -101,14 +67,7 @@ struct SearchView: View {
       .onSubmit(of: .search) {
         Task { await viewModel.submitCurrentSearch() }
       }
-      // 登录账号换了搜索站点来源时重载站点，避免沿用上一个账号的站点列表。
-      .onChange(of: apiService.accessPolicy.searchSiteSource) { _, source in
-        if source != .unavailable, isSelected, scenePhase == .active {
-          Task { await viewModel.siteFilter.loadSites() }
-        }
-      }
-      .task(id: isSelected && scenePhase == .active) {
-        guard isSelected, scenePhase == .active else { return }
+      .task {
         viewModel.normalizeSearchTypeForPermissions()
         // 补全库在后台读盘，读完再按当前搜索框算一次候选。
         await SearchSuggestionStore.shared.prepare()
@@ -119,10 +78,6 @@ struct SearchView: View {
           await viewModel.siteFilter.loadSites()
         }
       }
-      .task(id: trendingTaskKey) {
-        guard trendingTaskKey.showsTrending, let request = trendingTaskKey.request else { return }
-        await trending.load(request)
-      }
     }
     .environment(\.pageImageLifecycle, navigationCoordinator.rootLifecycle)
     .environmentObject(navigationCoordinator)
@@ -132,12 +87,14 @@ struct SearchView: View {
       updateStackForeground()
       if !selected {
         viewModel.pagedSearch?.deactivate()
+        viewModel.subtitleSearch?.deactivate()
       } else {
         viewModel.pagedSearch?.refreshRuleAvailability()
       }
     }
     .onDisappear {
       viewModel.pagedSearch?.deactivate()
+      viewModel.subtitleSearch?.deactivate()
     }
     .onChange(of: scenePhase) { _, _ in updateStackForeground() }
     // 设置页清空搜索记录后，正在显示的补全候选要立刻撤下。
@@ -191,7 +148,7 @@ struct SearchView: View {
         viewModel: viewModel,
         imageLifecycle: navigationCoordinator.rootLifecycle,
         onShareTapped: { share in
-          guard apiService.accessPolicy.canViewShares else { return }
+          guard APIService.shared.canAccess(.subscribe) else { return }
           subscriptionHandler.forkSheetRequest = share
         }
       )
@@ -227,7 +184,9 @@ struct SearchView: View {
       SubtitleResultsBody(
         search: search,
         imageLifecycle: navigationCoordinator.rootLifecycle,
-        onCancel: { viewModel.cancelSubtitleSearch() }
+        onCancel: { viewModel.cancelSubtitleSearch() },
+        // 切到别的搜索范围只是把本视图换下去，字幕搜索要继续跑。
+        stopsSearchOnDisappear: false
       ) {
         EmptyView()
       }
@@ -238,57 +197,28 @@ struct SearchView: View {
 
   // MARK: - 热门海报行
 
+  /// 搜索框为空时显示主屏货架已经取到的那批卡片。
+  /// 这里只读 `TopShelfManager` 的结果，不自己发推荐请求。
   @ViewBuilder
   private var trendingContent: some View {
-    if trending.isLoading {
-      VStack(spacing: 0) {
-        Spacer()
-        ProgressView()
-        Spacer()
-      }
-      .frame(maxWidth: .infinity)
-    } else if let message = trending.errorMessage {
-      trendingFailure(message)
-    } else if !trending.items.isEmpty, let request = trendingRequest {
-      trendingRow(request)
-    } else {
+    let items = topShelfManager.publishedShelfMedia
+    if items.isEmpty {
       searchPlaceholder
+    } else {
+      ResultRow(
+        title: topShelfManager.publishedShelfTitle ?? "热门",
+        rowId: "trending",
+        items: items,
+        // 复用货架那一批，没有分页，也就没有行尾的加载或重试。
+        tail: .none,
+        loadsPageImages: true,
+        onLoadMore: { _ in },
+        onRetry: {},
+        scrollPosition: $trendingScrollPosition,
+        onShareTapped: { _ in }
+      )
+      .padding(.top, 20)
     }
-  }
-
-  private func trendingRow(_ request: SearchTrendingModel.Request) -> some View {
-    // 订阅分享那一档在主屏也按普通媒体展示，这里同样只进详情，不弹复用订阅。
-    ResultRow(
-      title: request.title,
-      rowId: "trending",
-      items: trending.items,
-      isLoadingMore: false,
-      loadsPageImages: true,
-      onLoadMore: { _ in },
-      scrollPosition: $trendingScrollPosition,
-      onShareTapped: { _ in }
-    )
-    .padding(.top, 20)
-  }
-
-  /// 热门加载失败要能看见并重试，不能静默留白。
-  private func trendingFailure(_ message: String) -> some View {
-    VStack(spacing: 24) {
-      HStack(spacing: 12) {
-        Image(systemName: AppSymbol.warning)
-        Text(message)
-      }
-      .font(.callout)
-      .foregroundColor(.secondary)
-
-      Button("重试") {
-        guard let request = trendingRequest else { return }
-        Task { await trending.reload(request) }
-      }
-    }
-    .frame(maxWidth: .infinity)
-    .padding(.top, 40)
-    .focusSection()
   }
 
   // MARK: - 最近搜索
@@ -371,10 +301,6 @@ struct UnifiedSearchResult: View {
     self.onShareTapped = onShareTapped
   }
 
-  private var hasAnyResults: Bool {
-    viewModel.unifiedHasAnyResults
-  }
-
   /// 结果行行尾状态：直接读分页器的实时值，搜索页没有出栈转场，不需要冻结。
   private static func rowTail<Item: Identifiable>(for paginator: Paginator<Item>?) -> DetailShelfTail {
     guard let paginator else { return .none }
@@ -406,6 +332,25 @@ struct UnifiedSearchResult: View {
     }
   }
 
+  /// 固定高度的状态槽：同一时间只显示一种状态，切换时不改变布局高度。
+  @ViewBuilder
+  private var statusSlot: some View {
+    ZStack {
+      if viewModel.isUnifiedPending {
+        ProgressView()
+      } else if let hint = viewModel.unifiedEmptyResultHint {
+        Text(hint)
+          .font(.callout)
+          .foregroundColor(.secondary)
+      } else if let partialFailure = viewModel.unifiedPartialFailureMessage {
+        Text(partialFailure)
+          .font(.caption)
+          .foregroundColor(.orange)
+      }
+    }
+    .frame(height: 44)
+  }
+
   /// 失败与空结果是两个状态：失败给出可重试的提示，不再显示成「没有结果」。
   @ViewBuilder
   private func statusContent() -> some View {
@@ -417,14 +362,6 @@ struct UnifiedSearchResult: View {
         actionTitle: "重试",
         action: { Task { await viewModel.retryUnifiedSearch() } }
       )
-      .padding(.top, 50)
-    } else if viewModel.unifiedHasSearched && !hasAnyResults {
-      ContentUnavailableView {
-        Label(
-          "没有找到“\(viewModel.unifiedQuery)”相关结果",
-          systemImage: AppSymbol.search
-        )
-      }
       .padding(.top, 50)
     } else {
       // 最佳结果
@@ -445,11 +382,9 @@ struct UnifiedSearchResult: View {
   var body: some View {
     ScrollView(.vertical) {
       VStack(spacing: 30) {
-        // 加载中不清空已有结果，只在原位置显示进度，避免每打一个字页面就闪一下。
-        if viewModel.isUnifiedPending || viewModel.isUnifiedSearching {
-          ProgressView()
-            .padding(.top, 40)
-        }
+        // 固定高度的状态槽：进度、空结果提示、部分失败提示共用同一块，
+        // 状态切换时下面的结果行不会被推上推下。
+        statusSlot
 
         statusContent()
 
@@ -512,7 +447,6 @@ struct UnifiedSearchResult: View {
 
 // MARK: - 媒体/系列结果行
 private struct ResultRow: View {
-  @EnvironmentObject private var apiService: APIService
   private var memoryOptimization = MemoryOptimizationSettings()
   let title: String
   let rowId: String
@@ -548,8 +482,8 @@ private struct ResultRow: View {
             let item = entry.element
             MediaCard(
               title: item.cleanedTitle ?? "",
-              posterUrl: item.imageURLs(using: apiService).poster,
-              posterFallbackUrl: item.imageURLs(using: apiService).posterFallback,
+              posterUrl: item.imageURLs.poster,
+              posterFallbackUrl: item.imageURLs.posterFallback,
               typeText: item.displayTypeText,
               ratingText: item.vote_average.map { String(format: "%.1f", $0) },
               bottomLeftText: nil,
@@ -563,7 +497,7 @@ private struct ResultRow: View {
                     items.firstIndex(where: { $0.id == id })
                   },
                   cardKind: .media,
-                  usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
+                  usesFocusWindow: memoryOptimization.isEnabled
                 ),
               action: {
                 if let share = item.subscribeShare {
@@ -576,7 +510,7 @@ private struct ResultRow: View {
                       item,
                       in: navigationCoordinator,
                       sourceToken: sourceToken,
-                      loadingPosterURL: item.imageURLs(using: apiService).poster
+                      loadingPosterURL: item.imageURLs.poster
                     )
                   }
                 }
@@ -611,14 +545,14 @@ private struct ResultRow: View {
           preloadDebounceTask?.cancel()
           if let newId = newId, let item = items.first(where: { $0.id == newId }) {
             imageAnchorId = newId
-            apiService.mediaPreloader.focusDidMove(to: newId, stackID: navigationCoordinator.id)
+            APIService.shared.mediaPreloader.focusDidMove(to: newId, stackID: navigationCoordinator.id)
             // 只有带 collection_id 的合集走 CollectionDetailView，不预加载普通详情。
             // collection-like type 但缺少 collection_id 时仍按普通媒体处理，和 Web 保持一致。
             if item.shouldPreloadDetail {
               preloadDebounceTask = Task {
                 try? await Task.sleep(for: .milliseconds(300))
                 guard !Task.isCancelled else { return }
-                apiService.mediaPreloader.preloadFocusedCandidateIfNeeded(
+                APIService.shared.mediaPreloader.preloadFocusedCandidateIfNeeded(
                   for: item,
                   stackID: navigationCoordinator.id
                 )
@@ -639,7 +573,6 @@ private struct ResultRow: View {
 
 // MARK: - 人物结果行
 private struct PersonResultRow: View {
-  @EnvironmentObject private var apiService: APIService
   private var memoryOptimization = MemoryOptimizationSettings()
   let title: String
   let rowId: String
@@ -678,7 +611,7 @@ private struct PersonResultRow: View {
                     items.firstIndex(where: { $0.id == id })
                   },
                   cardKind: .person,
-                  usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
+                  usesFocusWindow: memoryOptimization.isEnabled
                 )
             ) {
               navigationCoordinator.push(item)
@@ -715,7 +648,7 @@ private struct PersonResultRow: View {
         .onChange(of: focusedItemId) { _, newId in
           if let newId = newId {
             imageAnchorId = newId
-            apiService.mediaPreloader.focusDidMove(
+            APIService.shared.mediaPreloader.focusDidMove(
               to: "person:\(newId)",
               stackID: navigationCoordinator.id
             )
@@ -733,7 +666,6 @@ private struct PersonResultRow: View {
 
 // MARK: - 最佳结果行
 private struct BestResultRow: View {
-  @EnvironmentObject private var apiService: APIService
   private var memoryOptimization = MemoryOptimizationSettings()
   let title: String
   let items: [BestResultItem]
@@ -777,7 +709,7 @@ private struct BestResultRow: View {
                   items.firstIndex(where: { $0.id == id })
                 },
                 cardKind: .media,
-                usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
+                usesFocusWindow: memoryOptimization.isEnabled
               )
             switch item {
             case .media(let media):
@@ -786,8 +718,8 @@ private struct BestResultRow: View {
               BestResultCard(
                 title: media.cleanedTitle ?? "",
                 type: media.displayTypeText,
-                posterUrl: media.imageURLs(using: apiService).poster,
-                posterFallbackUrl: media.imageURLs(using: apiService).posterFallback,
+                posterUrl: media.imageURLs.poster,
+                posterFallbackUrl: media.imageURLs.posterFallback,
                 subtitle: subtitle,
                 loadsImage: loadsImage,
                 action: {
@@ -801,7 +733,7 @@ private struct BestResultRow: View {
                         media,
                         in: navigationCoordinator,
                         sourceToken: sourceToken,
-                        loadingPosterURL: media.imageURLs(using: apiService).poster
+                        loadingPosterURL: media.imageURLs.poster
                       )
                     }
                   }
@@ -823,7 +755,7 @@ private struct BestResultRow: View {
               BestResultCard(
                 title: person.name ?? "未知",
                 type: "人物",
-                posterUrl: person.imageURLs(using: apiService).profile,
+                posterUrl: person.imageURLs.profile,
                 subtitle: subtitle,
                 loadsImage: loadsImage,
                 action: { navigationCoordinator.push(person) }
@@ -852,20 +784,20 @@ private struct BestResultRow: View {
           imageAnchorId = newId
           // 仅对媒体类型预加载，人物类型走 PersonDetailView，不需要 MediaPreloader
           if case .media(let media) = item, media.shouldPreloadDetail {
-            apiService.mediaPreloader.focusDidMove(
+            APIService.shared.mediaPreloader.focusDidMove(
               to: media.id,
               stackID: navigationCoordinator.id
             )
             preloadDebounceTask = Task {
               try? await Task.sleep(for: .milliseconds(300))
               guard !Task.isCancelled else { return }
-              apiService.mediaPreloader.preloadFocusedCandidateIfNeeded(
+              APIService.shared.mediaPreloader.preloadFocusedCandidateIfNeeded(
                 for: media,
                 stackID: navigationCoordinator.id
               )
             }
           } else {
-            apiService.mediaPreloader.focusDidMove(
+            APIService.shared.mediaPreloader.focusDidMove(
               to: newId,
               stackID: navigationCoordinator.id
             )

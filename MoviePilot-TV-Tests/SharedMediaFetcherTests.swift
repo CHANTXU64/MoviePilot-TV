@@ -174,7 +174,7 @@ final class SharedMediaFetcherTests: XCTestCase {
     APIService.removeURLProtocolForTesting(SharedMediaFetcherURLProtocol.self)
   }
 
-  func testSharedTaskRetiresBeforeWaitersRecoverSoPage3IsFetched() async throws {
+  func testSharedTaskRetiresBeforeWaitersRecoverSoNextPageIsFetched() async throws {
     let service = APIService.isolatedTestingInstance()
     configureSharedFetcherSession(service)
 
@@ -184,7 +184,7 @@ final class SharedMediaFetcherTests: XCTestCase {
       mediaJSON(type: "电影", count: 4, startId: 1), forPage: 1)
     await SharedFetcherURLProtocolStub.shared.setMedia(
       mediaJSON(type: "电影", count: 4, startId: 100), forPage: 2)
-    // 页 3 才出现电视剧：只有共享 task 及时退休，电视剧 waiter 才会继续抓页 3
+    // 页 3 才出现电视剧：只有共享 task 及时退休，后续取数才会推进到页 3
     await SharedFetcherURLProtocolStub.shared.setMedia(
       mediaJSON(type: "电视剧", count: 8, startId: 200), forPage: 3)
 
@@ -211,8 +211,16 @@ final class SharedMediaFetcherTests: XCTestCase {
     let movies = try await movieTask.value
     let tvs = try await tvTask.value
 
-    XCTAssertEqual(movies.count, 8, "电影应拿到页 1+2 共 8 条")
-    XCTAssertEqual(tvs.count, 8, "电视剧应在共享 task 退休后继续抓页 3，拿到 8 条")
+    XCTAssertEqual(movies.count, 4, "首屏只取第 1 页")
+    XCTAssertEqual(tvs.count, 0, "第 1 页没有电视剧，首屏不再额外抓后续页")
+
+    // 用户把焦点移到结果行后才会继续往后抓；共享 task 若没及时退休，这里页码不会推进。
+    let moreMovies = try await fetcher.fetchMovies()
+    XCTAssertEqual(moreMovies.count, 4, "续抓页 2 后再拿到 4 条电影（页 1 的 4 条已经返回过）")
+
+    let moreTVs = try await fetcher.fetchTVShows()
+    XCTAssertEqual(moreTVs.count, 8, "续抓页 3 后应拿到 8 条电视剧")
+
     let page1Count = await SharedFetcherURLProtocolStub.shared.requestCount(page: 1)
     let page2Count = await SharedFetcherURLProtocolStub.shared.requestCount(page: 2)
     let page3Count = await SharedFetcherURLProtocolStub.shared.requestCount(page: 3)

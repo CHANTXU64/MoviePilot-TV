@@ -155,8 +155,7 @@ final class SearchRecordStoreTests: XCTestCase {
     let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
     await store.prepare()
     store.record(["流浪地球"], profileKey: "p")
-    // 攒批写盘是异步的；等一小会儿再读。
-    try await Task.sleep(nanoseconds: 200_000_000)
+    await store.persistNow()
 
     let reopened = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
     await reopened.prepare()
@@ -184,6 +183,59 @@ final class SearchRecordStoreTests: XCTestCase {
 
     XCTAssertEqual(store.suggestions(for: "片", profileKey: "a"), [])
     XCTAssertEqual(store.suggestions(for: "片", profileKey: "b"), ["乙片"])
+  }
+
+
+  /// 本次启动没进过搜索页（补全库还没读盘）就清空：盘上该账号的记录必须真的被删掉。
+  func testClearingBeforePrepareStillDeletesStoredRecords() async throws {
+    let writer = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await writer.prepare()
+    writer.record(["流浪地球"], profileKey: "p")
+    await writer.persistNow()
+
+    // 新实例模拟「这次启动还没读过盘」。
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await store.clear(profileKey: "p")
+
+    let reopened = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await reopened.prepare()
+    XCTAssertEqual(
+      reopened.suggestions(for: "流浪", profileKey: "p"), [],
+      "没读过盘就清空，也必须在盘上真的删掉，否则下次进搜索页又被读回来")
+  }
+
+  /// 没读过盘时清空一个账号，不能把盘上其他账号的记录一起覆盖掉。
+  func testClearingBeforePrepareKeepsOtherProfilesOnDisk() async throws {
+    let writer = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await writer.prepare()
+    writer.record(["甲片"], profileKey: "a")
+    writer.record(["乙片"], profileKey: "b")
+    await writer.persistNow()
+
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    // 只缓冲了 a 的记录、还没读盘，此时清空 a。
+    store.record(["丙片"], profileKey: "a")
+    await store.clear(profileKey: "a")
+
+    let reopened = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await reopened.prepare()
+    XCTAssertEqual(reopened.suggestions(for: "甲", profileKey: "a"), [])
+    XCTAssertEqual(reopened.suggestions(for: "丙", profileKey: "a"), [])
+    XCTAssertEqual(
+      reopened.suggestions(for: "乙", profileKey: "b"), ["乙片"],
+      "清空一个账号不得动到盘上其他账号的记录")
+  }
+
+  /// 浏览页面时收集到的名字，即使没进过搜索页，也要在收集后就落下。
+  func testNamesRecordedBeforePrepareArePersisted() async throws {
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    store.record(["流浪地球"], profileKey: "p")
+    // record 会自己排一次读盘，读完后并入；这里等它真的写盘。
+    await store.persistNow()
+
+    let reopened = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await reopened.prepare()
+    XCTAssertEqual(reopened.suggestions(for: "流浪", profileKey: "p"), ["流浪地球"])
   }
 
   func testMediaCollectionUsesCleanedTitleOnly() async {
