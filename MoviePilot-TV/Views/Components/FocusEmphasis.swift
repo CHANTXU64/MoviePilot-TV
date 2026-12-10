@@ -11,7 +11,7 @@ enum FocusEmphasis {
   static let defaultEnabled = false
 
   /// 白色描边的宽度，画在卡片边缘以内，不占布局。
-  static let lineWidth: CGFloat = 5
+  static let lineWidth: CGFloat = 3.5
   /// 白色描边内侧的黑色细线：亮海报上也能把白边和画面分开。
   static let innerLineWidth: CGFloat = 1.5
   static let innerLineOpacity = 0.6
