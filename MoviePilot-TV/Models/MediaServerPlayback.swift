@@ -119,7 +119,7 @@ nonisolated enum PlaybackLog {
       .replacingOccurrences(
         of: #"(?i)\b(?:https?|rtsp|rtmp|ftp|file)://[^\s]+"#, with: "<URL>", options: .regularExpression)
       .replacingOccurrences(
-        of: #"api_key=[^&\s"']*"#, with: "api_key=<redacted>", options: .regularExpression)
+        of: #"(?i)api_key=[^&\s"']*"#, with: "api_key=<redacted>", options: .regularExpression)
   }
 }
 

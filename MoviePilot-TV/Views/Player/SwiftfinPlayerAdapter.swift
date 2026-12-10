@@ -64,7 +64,7 @@ enum VideoPlayerDefaults {
   static let confirmClose = false
   static let appMaximumBitrate: PlaybackBitrate = .auto
   static let supplements: [VideoPlayerSupplementType] = VideoPlayerSupplementType.supportedCases
-  /// 工具栏按钮。Swiftfin 默认还有「填充」（`.aspectFill`），这里不放；字幕选择直接放工具栏，不进「…」菜单。
+  /// 工具栏按钮：字幕选择直接放工具栏，不进「…」菜单。
   static let barActionButtons: [VideoPlayerActionButton] = [.playPreviousItem, .playNextItem, .subtitles]
   static let menuActionButtons: [VideoPlayerActionButton] = [
     .audio, .audioOffset, .subtitleOffset, .playbackSpeed, .pictureInPicture, .playbackSettings,
@@ -304,9 +304,6 @@ final class MediaSession {
   }
 
   var videoSize: CGSize { playerAdapter.videoState.videoSize }
-
-  /// 投屏只在 iOS 上有。
-  var isRemotePlayback: Bool { false }
 
   var playbackBitrate: PlaybackBitrate { VideoPlayerDefaults.appMaximumBitrate }
 

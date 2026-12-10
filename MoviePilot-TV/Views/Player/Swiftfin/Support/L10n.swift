@@ -16,7 +16,6 @@ import Foundation
 // swiftlint:disable all
 nonisolated enum L10n {
 
-    static let aspectFill = "保持纵横比填充"
     static let audio = "音频"
     static let audioBitrate = "音频码率"
     static let audioCodec = "音频编码"

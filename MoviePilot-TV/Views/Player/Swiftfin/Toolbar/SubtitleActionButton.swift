@@ -164,7 +164,6 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
                     }
                     .pickerStyle(.inline)
                     .labelsHidden()
-//                    .disabled(profiles.isEmpty || mediaSession.player?.mediaPlayerType != .mpv)
 
                     Section {
                         SystemSettingsButton(title: L10n.captionStyleSettings, destination: .captionStyles)

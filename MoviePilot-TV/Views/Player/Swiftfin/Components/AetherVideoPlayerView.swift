@@ -27,7 +27,6 @@ struct AetherVideoPlayerView: View {
         player.surface
             .frame(width: layout.renderSize.width, height: layout.renderSize.height)
             .scaleEffect(layout.renderScale)
-            .offset(layout.renderOffset)
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
             .overlay {
                 if let snapshot = player.subtitles.snapshot {

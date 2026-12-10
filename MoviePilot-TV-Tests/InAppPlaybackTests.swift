@@ -250,11 +250,6 @@ final class InAppPlaybackModelTests: XCTestCase {
       in: viewport, videoSize: CGSize(width: 1920, height: 1038))
     XCTAssertEqual(flatExtra, base + 18.9, accuracy: 0.2)
 
-    // 宽银幕切到填充模式后画面铺满屏高，不再按黑边多抬。
-    XCTAssertEqual(
-      PlayerPanelLayout.subtitleAvoidanceExtraHeight(
-        in: viewport, videoSize: CGSize(width: 1920, height: 803), aspectFillBehavior: .fill),
-      base, accuracy: 0.01, "填充模式没有上下黑边，回归基准高度")
   }
 
   /// 进度条拖到接近或到达片尾时，进度填充宽 `width * progress + height` 不能反过来撑宽整条轨道。
@@ -599,6 +594,10 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(
       PlaybackLog.redacted("lavf: Static=true&api_key=abc123&DeviceId=d"),
       "lavf: Static=true&api_key=<redacted>&DeviceId=d")
+    XCTAssertEqual(
+      PlaybackLog.redacted("lavf: Static=true&API_KEY=abc123&DeviceId=d"),
+      "lavf: Static=true&api_key=<redacted>&DeviceId=d",
+      "参数名大小写不同也要脱敏")
   }
 
   func testCompletionFollowsCreditsStartButNeverLaterThanNinetyPercent() {
@@ -7910,8 +7909,8 @@ extension PlaybackCoordinatorTests {
     var size: CGSize = .zero
   }
 
-  /// 字幕延迟面板打开时按实际视频尺寸抬高；起播后刚读出宽银幕尺寸、切换填充/适应画面时容器自动跟着更新，切回其他面板时回落。
-  func testSubtitleDelayContainerUpdatesHeightWithVideoSizeAndAspectFill() async throws {
+  /// 字幕延迟面板打开时按实际视频尺寸抬高；起播后刚读出宽银幕尺寸时容器自动跟着更新，切回其他面板时回落。
+  func testSubtitleDelayContainerUpdatesHeightWithVideoSize() async throws {
     PlaybackURLProtocol.stub.configure {
       $0.mediaServers = "[\(Self.embyServer(name: "emby", host: "lan.playback-tests.local"))]"
       $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
@@ -7975,14 +7974,6 @@ extension PlaybackCoordinatorTests {
     box.size = CGSize(width: 1920, height: 803)
     try await waitForHeight(scopeSubtitleHeight)
     XCTAssertEqual(container.supplementHeightForTesting, scopeSubtitleHeight, accuracy: 0.5, "读出 2.39:1 宽银幕尺寸后自动抬高")
-
-    viewState.fillVideo()
-    try await waitForHeight(baseSubtitleHeight)
-    XCTAssertEqual(container.supplementHeightForTesting, baseSubtitleHeight, accuracy: 0.5, "切到填充画面后没有黑边，回到 16:9 基准")
-
-    viewState.fitVideo()
-    try await waitForHeight(scopeSubtitleHeight)
-    XCTAssertEqual(container.supplementHeightForTesting, scopeSubtitleHeight, accuracy: 0.5, "切回适应画面后重新按黑边抬高")
 
     viewState.presentGuestSupplement(PlaybackAdjustmentSupplement.audioOffset)
     XCTAssertEqual(container.supplementHeightForTesting, baseExpanded, accuracy: 0.5, "切到音频延迟后回落到常规面板高度")

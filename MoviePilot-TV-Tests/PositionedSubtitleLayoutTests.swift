@@ -257,7 +257,7 @@ final class PositionedSubtitleLayoutTests: XCTestCase {
       id: 1, spans: [SubtitleSpan(text: text)], alignment: alignment, position: normalized)
     let layer = TextSubtitleLayer(
       snapshot: SubtitleSnapshot(texts: [cue]),
-      videoLayout: VideoPlayer.VideoLayout(videoSize: video, viewportSize: Self.screen, behavior: .fit),
+      videoLayout: VideoPlayer.VideoLayout(videoSize: video, viewportSize: Self.screen),
       style: Self.captionStyle(sizeScale: sizeScale),
       basePointSize: Self.basePointSize
     )

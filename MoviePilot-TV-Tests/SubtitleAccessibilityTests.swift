@@ -1,0 +1,99 @@
+import AetherEngine
+import CoreGraphics
+import XCTest
+
+@testable import MoviePilot_TV
+
+/// 图片字幕（PGS 等）的识别文字怎么进读屏和系统字幕上报：快照全文要带上识别结果，
+/// 没识别出来时保持静音，识别文本晚到要算作快照变化，载入选项只在要求时打开识别。
+@MainActor
+final class SubtitleAccessibilityTests: XCTestCase {
+  private static let onePixel: CGImage = {
+    let context = CGContext(
+      data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    return context.makeImage()!
+  }()
+
+  private func imageCue(_ recognizedText: String?) -> SubtitleSnapshot.ImageCue {
+    SubtitleSnapshot.ImageCue(
+      id: 2, image: Self.onePixel, frame: CGRect(x: 0.1, y: 0.8, width: 0.2, height: 0.1),
+      recognizedText: recognizedText)
+  }
+
+  func testSnapshotTextIncludesRecognizedImageText() {
+    var snapshot = SubtitleSnapshot()
+    snapshot.texts = [.init(id: 1, spans: [SubtitleSpan(text: "对白")], alignment: nil, position: nil)]
+    snapshot.images = [imageCue("门上的字")]
+
+    XCTAssertEqual(snapshot.captionTexts, ["对白", "门上的字"])
+    XCTAssertEqual(snapshot.text, "对白\n门上的字")
+  }
+
+  /// 没开识别或还没读出来：图片字幕只有画面、没有可读文字，读屏和系统字幕都不该拿到内容。
+  func testImageOnlySnapshotStaysSilentWithoutRecognizedText() {
+    var snapshot = SubtitleSnapshot()
+    snapshot.images = [imageCue(nil)]
+
+    XCTAssertFalse(snapshot.isEmpty, "画面还在，只是没有文字")
+    XCTAssertTrue(snapshot.captionTexts.isEmpty)
+    XCTAssertTrue(snapshot.text.isEmpty)
+  }
+
+  /// 识别结果是后补发布的：文本变了必须算快照变化，否则界面不会重新发布、读屏仍拿到旧内容。
+  func testImageCueEqualityTracksRecognizedText() {
+    XCTAssertNotEqual(imageCue(nil), imageCue("门上的字"))
+    XCTAssertEqual(imageCue("门上的字"), imageCue("门上的字"))
+  }
+
+  /// 引擎 cue 的识别文字要真的带到界面数据里（`TimedSubtitle.init(_:)` 的搬运）。
+  func testTimedSubtitleCarriesRecognizedTextFromEngineCue() {
+    let recognized = SubtitleRecognizedText(
+      lines: [.init(text: "门上的字", confidence: 1, boundingBox: .zero)],
+      language: "zh",
+      level: .accurate)
+    let image = SubtitleImage(
+      cgImage: Self.onePixel, position: .zero, canvasSize: CGSize(width: 1920, height: 1080),
+      recognizedText: recognized)
+    let cue = SubtitleCue(id: 7, startTime: 1, endTime: 2, body: .image(image))
+
+    let timed = TimedSubtitle(cue)
+    guard case .image(let id, _, _, _, let recognizedText) = timed.content else {
+      return XCTFail("图片 cue 应转成图片内容")
+    }
+    XCTAssertEqual(id, 7)
+    XCTAssertEqual(timed.start, 1)
+    XCTAssertEqual(recognizedText, "门上的字")
+  }
+
+  /// 同一条图片 cue 先没有识别文字、后补上：快照要重新发布，读屏和系统上报才拿得到。
+  func testSnapshotRepublishesWhenRecognizedTextArrives() {
+    let presentation = SubtitlePresentation()
+    func cues(text: String?) -> [TimedSubtitle] {
+      [TimedSubtitle(start: 0, end: 10, content: .image(
+        id: 1, image: Self.onePixel, position: .zero, canvas: .zero, recognizedText: text))]
+    }
+
+    presentation.update(cues: cues(text: nil))
+    presentation.update(time: 1)
+    let before = presentation.snapshot
+    XCTAssertEqual(before?.images.first?.recognizedText, nil)
+    XCTAssertEqual(before?.text, "")
+
+    presentation.update(cues: cues(text: "门上的字"))
+    presentation.update(time: 1)
+    let after = presentation.snapshot
+
+    XCTAssertEqual(after?.images.first?.recognizedText, "门上的字")
+    XCTAssertEqual(after?.text, "门上的字")
+    XCTAssertNotEqual(before, after, "识别文字晚到要算一次快照变化")
+    presentation.reset()
+  }
+
+  func testLoadOptionsEnableBitmapRecognitionOnlyWhenRequested() {
+    XCTAssertFalse(AetherPlayer.makeLoadOptions(matchContentEnabled: false).recognizesBitmapSubtitleText)
+    XCTAssertTrue(
+      AetherPlayer.makeLoadOptions(matchContentEnabled: false, recognizesBitmapSubtitleText: true)
+        .recognizesBitmapSubtitleText)
+  }
+}
