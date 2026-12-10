@@ -1254,6 +1254,23 @@ struct SystemView: View {
   }
 
   /// 「播放」设置页，显示哪些行见 `SystemViewModel.playbackSettingRows`。
+  /// 设备用不了上采样时右侧显示这一句，完整原因见 `upscaleUnavailableHint` 和聚焦说明。
+  private var upscaleUnavailableShort: String {
+    #if targetEnvironment(simulator)
+    return "模拟器不支持"
+    #else
+    return "需要 tvOS 26"
+    #endif
+  }
+
+  private var upscaleUnavailableHint: String {
+    #if targetEnvironment(simulator)
+    return "这一项只能在真机上用。"
+    #else
+    return "系统升级到 tvOS 26 就能用。"
+    #endif
+  }
+
   private var playbackPage: some View {
     section("播放") {
       ForEach(viewModel.playbackSettingRows, id: \.self) { item in
@@ -1287,27 +1304,25 @@ struct SystemView: View {
           .font(.body.bold())
           .focused($focusedItem, equals: .homeMediaTapPlaysInApp)
         case .upscalesFullHDVideo:
-          VStack(alignment: .leading, spacing: 4) {
+          if UpscaleAvailability.isSupported {
             Toggle(
-              "1080p 画面放大到电视分辨率",
+              "1080P 超分",
               isOn: Binding(
                 get: { viewModel.upscalesFullHDVideo },
                 set: { viewModel.upscalesFullHDVideo = $0 }
               )
             )
             .font(.body.bold())
-            // 引擎的放大阶段需要 tvOS 26 及以后、且不给模拟器编译；这些设备上保留这一行但禁用，靠说明解释原因。
-            .disabled(!UpscaleAvailability.isSupported)
             .focused($focusedItem, equals: .upscalesFullHDVideo)
-
-            if !UpscaleAvailability.isSupported {
-              // 禁用的控件在 tvOS 上拿不到焦点，聚焦说明读不到，这里常驻一行。
-              Text("需要 tvOS 26 及以后的真机，这台设备上用不了。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+          } else {
+            // 禁用的 Toggle 在 tvOS 上既拿不到焦点，样子也和可用时差不多，看不出区别。
+            // 这里改成一行只读设置：右侧直接写清缺什么，聚焦时的说明仍可读。
+            Button {} label: {
+              row("1080P 超分", value: upscaleUnavailableShort, showsDisclosure: false)
             }
+            .focused($focusedItem, equals: .upscalesFullHDVideo)
+            .accessibilityHint(upscaleUnavailableHint)
           }
-          .frame(maxWidth: .infinity, alignment: .leading)
         }
       }
     }
@@ -1735,9 +1750,9 @@ struct SystemView: View {
       return "开启后，首页“最近添加”中的电影和剧集点击后直接在应用内播放（剧集从第一集开始）；关闭时跳转媒体服务器 App。长按卡片两种方式都可以选。（只影响 TV 端）"
     case (.playback, .upscalesFullHDVideo):
       guard UpscaleAvailability.isSupported else {
-        return "这台设备上用不了这个开关：引擎的放大阶段需要 tvOS 26 及以后，模拟器上不编入。即使之前打开过，播放时也不会生效，不会因此切到软件解码。"
+        return upscaleUnavailableHint
       }
-      return "开启后，SDR 的 1080p 片源会放大到电视分辨率；这类片源改用软件解码，功耗略高，E-AC-3 全景声会失去对象音频。HDR、杜比视界、720p 及以下、超过 1080p、电视分辨率不高于片源或走无线 AirPlay 时不放大。（只影响 TV 端）"
+      return "把 1080p 电影放大到电视分辨率，画面更清晰。开启后会换一套解码方式：电视更耗电，换集时会黑一下，杜比全景声会降成普通环绕声。HDR 片源不受影响。"
     case (.memoryOptimization, .memoryOptimizationMode(let mode)):
       return memoryOptimizationModeDescription(for: mode)
     case (.connection, .relogin):

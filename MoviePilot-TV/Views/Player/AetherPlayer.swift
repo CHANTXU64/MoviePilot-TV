@@ -257,7 +257,7 @@ final class AetherPlayer {
     self.init(signals: nil)
   }
 
-  /// 测试用：状态、会话就绪和章节改由 `signals` 发出，引擎的这三个值不再跟随；其余照常读引擎。
+  /// 测试用：状态、会话就绪、解码方式、章节和缓冲读数改由 `signals` 发出，引擎的这几项不再跟随；其余照常读引擎。
   convenience init(signalsForTesting signals: EngineSignals) {
     self.init(signals: signals)
   }
@@ -272,6 +272,9 @@ final class AetherPlayer {
     guard let engine else { return }
     // 应用自己不放别的声音：停止播放时交还音频会话，功放不会一直循环最后一帧 Atmos。
     engine.deactivatesAudioSessionOnStop = true
+    // 播放界面是裸 `AVPlayerLayer`（`AetherPlayerSurface`），没有 AVKit 视图在 `play()` 时替我们激活会话。
+    // 让引擎在播放门之后、第一次起播之前激活：在显示模式切换之后协商 HDMI 音频链路，中断恢复和远程 Play 也会补激活。
+    engine.nativeAudioSessionActivationEnabled = true
     // 字幕偏移前后各能调到 `subtitleOffsetLimit` 秒。往后调只需要身后已有的字幕，不额外读取；
     // 往前调要靠引擎的前向预读先把字幕解码出来，而那个读器会把远端片源再读一遍，
     // 所以起播时按单向声明，等用户真的往负偏移调时再由 `setSubtitleDelay` 临时打开（见那里的说明）。
@@ -361,6 +364,7 @@ final class AetherPlayer {
     // 引擎异步载入完成前 chapters 仍返回旧值，不在这里清就会被 refreshPlaybackState 写回界面缓存，带进新条目。
     hasVideoRoute = false
     fileChapters = []
+    latestRebufferProgress = nil
     guard let engine else {
       reportFailure(
         PlaybackFailure(kind: PlaybackFailureMessage.initializationKind, message: "AetherEngine init failed"),
@@ -372,7 +376,7 @@ final class AetherPlayer {
     options.skipsContainerAttachments = true
     options.matchContentEnabled = DisplayModeGate.currentDisplay?.isDisplayCriteriaMatchingEnabled ?? true
     // 当前设备用不了时不传：存量偏好可能是 true，而引擎在这样的平台上仍会把它算成「要放大」并切到软件解码。
-    options.upscalesFullHDVideo = UpscaleAvailability.isSupported && PlaybackPreferences.upscalesFullHDVideo
+    options.upscalesFullHDVideo = UpscaleAvailability.resolved(preference: PlaybackPreferences.upscalesFullHDVideo)
     loadTask = Task { [weak self] in
       do {
         try await engine.load(url: url, startPosition: startTime, options: options)
@@ -393,6 +397,7 @@ final class AetherPlayer {
     generation += 1
     returnedLoadGeneration = nil
     hasDroppedAudio = false
+    latestRebufferProgress = nil
     resolveSeekWaiter(false)
     subtitles.reset()
     engine?.stop(resetDisplayCriteria: !keepsDisplayMode, finalTeardown: !keepsDisplayMode)

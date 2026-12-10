@@ -286,8 +286,46 @@ final class EpisodePlaybackModelTests: XCTestCase {
       [.inAppPlayback, .homeMediaTap, .upscalesFullHDVideo])
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(backendVersion: "v3.2.6", inAppPlaybackEnabled: false),
-      [.inAppPlayback, .upscalesFullHDVideo],
-      "关掉应用内播放后只隐藏「首页点击行为」；1080p 上采样始终显示，用开关的禁用状态区分能不能用")
+      [.inAppPlayback],
+      "关掉应用内播放后只留应用内播放开关：首页点击行为和 1080p 上采样都只作用于应用内播放器")
+  }
+
+  /// 上采样只在设备支持且偏好打开时才传给引擎；设备不支持时存量 true 必须被拦住，
+  /// 否则引擎会判定「要放大」并切到软件解码，画面却不会放大。
+  func testUpscaleOptionIsDroppedWhereTheStageIsMissing() {
+    XCTAssertFalse(
+      UpscaleAvailability.resolved(preference: true, isSupported: false),
+      "不支持的设备上即使偏好是 true 也不能传下去")
+    XCTAssertFalse(UpscaleAvailability.resolved(preference: false, isSupported: false))
+    XCTAssertTrue(UpscaleAvailability.resolved(preference: true, isSupported: true))
+    XCTAssertFalse(UpscaleAvailability.resolved(preference: false, isSupported: true))
+  }
+
+  /// 重新进入「播放设置」时重读上采样偏好，不沿用创建视图模型时读到的旧值。
+  @MainActor
+  func testReloadPlaybackSettingsPicksUpUpscalePreference() {
+    let key = PlaybackPreferences.upscalesFullHDVideoKey
+    let original = UserDefaults.standard.object(forKey: key)
+    defer {
+      if let original {
+        UserDefaults.standard.set(original, forKey: key)
+      } else {
+        UserDefaults.standard.removeObject(forKey: key)
+      }
+    }
+
+    UserDefaults.standard.set(false, forKey: key)
+    let viewModel = SystemViewModel()
+    XCTAssertFalse(viewModel.upscalesFullHDVideo)
+
+    // 偏好被别处改过：重新进入设置页要读到新值，不能展示陈旧状态。
+    UserDefaults.standard.set(true, forKey: key)
+    viewModel.reloadPlaybackSettings()
+    XCTAssertTrue(viewModel.upscalesFullHDVideo)
+
+    UserDefaults.standard.set(false, forKey: key)
+    viewModel.reloadPlaybackSettings()
+    XCTAssertFalse(viewModel.upscalesFullHDVideo)
   }
 
   /// 1080p 上采样开关的默认值与往返：默认关，写入后读得到，关回去也读得到。

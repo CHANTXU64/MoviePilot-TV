@@ -196,8 +196,8 @@ nonisolated enum PlaybackPreferences {
   }
 }
 
-/// 引擎的上采样阶段只在 tvOS 26 及以后编入，更早的系统上这个开关不会有任何效果，
-/// 设置页据此隐藏这一行，免得用户打开一个空转的开关。
+/// 引擎的上采样阶段只在 tvOS 26 及以后编入，模拟器上整个 `FrameUpscaler` 都不编译。
+/// 这些设备上开关仍然显示但被禁用，并常驻一行说明，不隐藏。
 nonisolated enum UpscaleAvailability {
   static var isSupported: Bool {
     #if targetEnvironment(simulator)
@@ -208,6 +208,12 @@ nonisolated enum UpscaleAvailability {
     if #available(tvOS 26.0, *) { return true }
     return false
     #endif
+  }
+
+  /// 实际传给引擎的值：设备用不了这个阶段时，既往存下的 `true` 也不会传下去
+  /// （引擎在这样的平台上仍会把它算成「要放大」并切到软件解码）。
+  static func resolved(preference: Bool, isSupported: Bool = UpscaleAvailability.isSupported) -> Bool {
+    isSupported && preference
   }
 }
 

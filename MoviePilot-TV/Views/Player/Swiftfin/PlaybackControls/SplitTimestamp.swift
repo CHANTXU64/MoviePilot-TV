@@ -83,6 +83,7 @@ extension VideoPlayer.PlaybackControls {
                     let fraction = mediaSession.playbackState.rebufferFraction
                 {
                     bufferingRing(fraction)
+                        .accessibilityElement(children: .ignore)
                         .accessibilityLabel("缓冲中")
                         .accessibilityValue("\(Int((min(1, max(0, fraction)) * 100).rounded()))%")
                 } else {

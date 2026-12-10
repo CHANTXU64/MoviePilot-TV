@@ -438,13 +438,11 @@ class SystemViewModel: ObservableObject {
       backendVersion: apiService.settings?.BACKEND_VERSION, inAppPlaybackEnabled: inAppPlaybackEnabled)
   }
 
-  /// 后端低于 v3.2.6 时只有版本说明，开关打不开；开关关着时，「首页点击行为」不显示（只在应用内播放才有意义）。
-  /// 1080p 上采样始终显示，当前设备用不了时靠开关的禁用状态和说明区分，不隐藏。
+  /// 后端低于 v3.2.6 时只有版本说明，开关打不开；开关关着时，「首页点击行为」和「1080p 上采样」都不显示
+  /// ——两个都只作用于应用内播放器，功能没启用时摆出来没有意义。
   static func playbackSettingRows(backendVersion: String?, inAppPlaybackEnabled: Bool) -> [PlaybackSettingRow] {
     guard InAppPlaybackAvailability.supports(backendVersion: backendVersion) else { return [.versionRequirement] }
-    return inAppPlaybackEnabled
-      ? [.inAppPlayback, .homeMediaTap, .upscalesFullHDVideo]
-      : [.inAppPlayback, .upscalesFullHDVideo]
+    return inAppPlaybackEnabled ? [.inAppPlayback, .homeMediaTap, .upscalesFullHDVideo] : [.inAppPlayback]
   }
 
   @Published private(set) var isCheckingBackendVersion = false
@@ -476,6 +474,8 @@ class SystemViewModel: ObservableObject {
     if inAppPlaybackEnabled != enabled { inAppPlaybackEnabled = enabled }
     let homeTap = Self.shouldPlayHomeMediaInApp
     if homeMediaTapPlaysInApp != homeTap { homeMediaTapPlaysInApp = homeTap }
+    let upscales = PlaybackPreferences.upscalesFullHDVideo
+    if upscalesFullHDVideo != upscales { upscalesFullHDVideo = upscales }
   }
 
   // MARK: - 站点设置
