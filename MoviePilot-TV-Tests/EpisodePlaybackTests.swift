@@ -282,19 +282,12 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(backendVersion: nil, inAppPlaybackEnabled: true), [.versionRequirement])
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(
-        backendVersion: "v3.2.6", inAppPlaybackEnabled: true, upscalingAvailable: true),
+      SystemViewModel.playbackSettingRows(backendVersion: "v3.2.6", inAppPlaybackEnabled: true),
       [.inAppPlayback, .homeMediaTap, .upscalesFullHDVideo])
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(
-        backendVersion: "v3.2.6", inAppPlaybackEnabled: false, upscalingAvailable: true),
+      SystemViewModel.playbackSettingRows(backendVersion: "v3.2.6", inAppPlaybackEnabled: false),
       [.inAppPlayback, .upscalesFullHDVideo],
-      "关掉应用内播放后只隐藏「首页点击行为」；1080p 上采样与本开关无关，仍然显示")
-    XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(
-        backendVersion: "v3.2.6", inAppPlaybackEnabled: true, upscalingAvailable: false),
-      [.inAppPlayback, .homeMediaTap],
-      "系统低于 tvOS 26 时引擎没有上采样阶段，这一行不显示")
+      "关掉应用内播放后只隐藏「首页点击行为」；1080p 上采样始终显示，用开关的禁用状态区分能不能用")
   }
 
   /// 1080p 上采样开关的默认值与往返：默认关，写入后读得到，关回去也读得到。

@@ -248,8 +248,10 @@ final class AetherPlayer {
   @ObservationIgnored private var seekWaiter: SeekWaiter?
   @ObservationIgnored private var seekWaiterID: UInt64 = 0
 
-  /// 测试用：替换引擎的缓冲读数。真实播放时保持 nil，始终读引擎。
-  @ObservationIgnored var bufferingForTesting: (isBuffering: Bool, fraction: Double?)?
+  /// 测试用：替换引擎的「正在缓冲」标志。真实播放时保持 nil，始终读引擎。
+  @ObservationIgnored var isBufferingForTesting: Bool?
+  /// 最近一次发布的缓冲读数。百分比从这里算，界面和测试走同一个来源，不再另读引擎。
+  @ObservationIgnored private var latestRebufferProgress: RebufferProgress?
 
   convenience init() {
     self.init(signals: nil)
@@ -290,12 +292,10 @@ final class AetherPlayer {
   }
 
   var isSeekable: Bool { engine?.canSeek ?? false }
-  var isBuffering: Bool { bufferingForTesting?.isBuffering ?? engine?.isBuffering ?? false }
+  var isBuffering: Bool { isBufferingForTesting ?? engine?.isBuffering ?? false }
   /// 缓冲已走到恢复阈值的百分比（0…1）；引擎量不出目标的路径为 nil，界面退回转圈。
   /// 引擎只在软件解码路径和直播的 `liveRebufferResumeSeconds` 下给得出目标，原生点播路径始终是 nil。
-  var rebufferFraction: Double? {
-    bufferingForTesting?.fraction ?? engine?.rebufferProgress?.fraction
-  }
+  var rebufferFraction: Double? { latestRebufferProgress?.fraction }
   var isSeeking: Bool { engine?.isSeeking ?? false }
   /// 片长（秒）；还没读到时为 0。
   var duration: Double { engine?.duration ?? 0 }
@@ -371,7 +371,8 @@ final class AetherPlayer {
     options.preferredSubtitleLanguages = Self.preferredSubtitleLanguages
     options.skipsContainerAttachments = true
     options.matchContentEnabled = DisplayModeGate.currentDisplay?.isDisplayCriteriaMatchingEnabled ?? true
-    options.upscalesFullHDVideo = PlaybackPreferences.upscalesFullHDVideo
+    // 当前设备用不了时不传：存量偏好可能是 true，而引擎在这样的平台上仍会把它算成「要放大」并切到软件解码。
+    options.upscalesFullHDVideo = UpscaleAvailability.isSupported && PlaybackPreferences.upscalesFullHDVideo
     loadTask = Task { [weak self] in
       do {
         try await engine.load(url: url, startPosition: startTime, options: options)
@@ -548,8 +549,14 @@ final class AetherPlayer {
     ] {
       publisher.sink { [weak self] in self?.scheduleUpdate() }.store(in: &subscriptions)
     }
-    // 缓冲中 `isBuffering` 和时钟都不变，控制条的圆环只靠这个发布值刷新。
-    signals.rebufferProgress.sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &subscriptions)
+    // 缓冲中 `isBuffering` 和时钟都不变，控制条的圆环只靠这个发布值刷新。引擎按缓冲变化的最小步长自己节流，
+    // 这里只存下读数（结构体拷贝），刷新仍由 `scheduleUpdate` 合并到下一轮主线程。
+    signals.rebufferProgress.sink { [weak self] progress in
+      guard let self else { return }
+      self.latestRebufferProgress = progress
+      self.scheduleUpdate()
+    }
+    .store(in: &subscriptions)
     engine.seekEvents.sink { [weak self] in self?.seekDidChange($0) }.store(in: &subscriptions)
     engine.clock.$currentTime.sink { [weak self, weak engine] time in
       guard let self, let engine else { return }

@@ -2824,20 +2824,21 @@ final class PlaybackCoordinatorTests: XCTestCase {
     signals.finishReading(chapters: [])
     try await waitUntil { screen.state == .playback }
 
-    player.bufferingForTesting = (isBuffering: true, fraction: 0.4)
-    screen.handlePlayerEvent(.updated, generation: player.generation)
+    // 缓冲中：百分比由发布的 `RebufferProgress` 算出，界面和生产代码走同一个来源。
+    player.isBufferingForTesting = true
+    signals.rebufferProgress = RebufferProgress(bufferedSeconds: 1, targetSeconds: 4)
+    try await waitUntil { screen.playbackState.rebufferFraction == 0.25 }
     XCTAssertTrue(screen.playbackState.isBuffering)
-    XCTAssertEqual(screen.playbackState.rebufferFraction, 0.4)
 
-    player.bufferingForTesting = (isBuffering: true, fraction: nil)
-    screen.handlePlayerEvent(.updated, generation: player.generation)
+    // 量不出恢复目标：仍在缓冲，但退回转圈。
+    signals.rebufferProgress = RebufferProgress(bufferedSeconds: 2, targetSeconds: nil)
+    try await waitUntil { screen.playbackState.rebufferFraction == nil }
     XCTAssertTrue(screen.playbackState.isBuffering, "量不出恢复目标时仍然算在缓冲")
-    XCTAssertNil(screen.playbackState.rebufferFraction, "没有百分比就退回转圈")
 
-    player.bufferingForTesting = (isBuffering: false, fraction: 0.9)
-    screen.handlePlayerEvent(.updated, generation: player.generation)
-    XCTAssertFalse(screen.playbackState.isBuffering)
-    XCTAssertNil(screen.playbackState.rebufferFraction, "缓冲结束后残留的百分比会让界面画错进度")
+    // 缓冲结束：即使读数里还有百分比，控制条也不能留着。
+    player.isBufferingForTesting = false
+    signals.rebufferProgress = RebufferProgress(bufferedSeconds: 3, targetSeconds: 4)
+    try await waitUntil { !screen.playbackState.isBuffering && screen.playbackState.rebufferFraction == nil }
 
     screen.stop()
     coordinator.endCurrentSession()
@@ -2864,11 +2865,10 @@ final class PlaybackCoordinatorTests: XCTestCase {
     try await waitUntil { screen.state == .playback }
 
     // 只推百分比：`isBuffering` 和时钟都不动，控制条只能靠这条订阅刷新。
-    player.bufferingForTesting = (isBuffering: true, fraction: 0.25)
+    player.isBufferingForTesting = true
     signals.rebufferProgress = RebufferProgress(bufferedSeconds: 1, targetSeconds: 4)
     try await waitUntil { screen.playbackState.rebufferFraction == 0.25 }
 
-    player.bufferingForTesting = (isBuffering: true, fraction: 0.75)
     signals.rebufferProgress = RebufferProgress(bufferedSeconds: 3, targetSeconds: 4)
     try await waitUntil { screen.playbackState.rebufferFraction == 0.75 }
 

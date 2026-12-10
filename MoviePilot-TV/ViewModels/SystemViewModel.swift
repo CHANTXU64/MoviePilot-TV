@@ -439,15 +439,12 @@ class SystemViewModel: ObservableObject {
   }
 
   /// 后端低于 v3.2.6 时只有版本说明，开关打不开；开关关着时，「首页点击行为」不显示（只在应用内播放才有意义）。
-  /// 1080p 上采样只在引擎编入了这一阶段的系统上显示（见 `UpscaleAvailability`）。
-  static func playbackSettingRows(
-    backendVersion: String?, inAppPlaybackEnabled: Bool,
-    upscalingAvailable: Bool = UpscaleAvailability.isSupported
-  ) -> [PlaybackSettingRow] {
+  /// 1080p 上采样始终显示，当前设备用不了时靠开关的禁用状态和说明区分，不隐藏。
+  static func playbackSettingRows(backendVersion: String?, inAppPlaybackEnabled: Bool) -> [PlaybackSettingRow] {
     guard InAppPlaybackAvailability.supports(backendVersion: backendVersion) else { return [.versionRequirement] }
-    var rows: [PlaybackSettingRow] = inAppPlaybackEnabled ? [.inAppPlayback, .homeMediaTap] : [.inAppPlayback]
-    if upscalingAvailable { rows.append(.upscalesFullHDVideo) }
-    return rows
+    return inAppPlaybackEnabled
+      ? [.inAppPlayback, .homeMediaTap, .upscalesFullHDVideo]
+      : [.inAppPlayback, .upscalesFullHDVideo]
   }
 
   @Published private(set) var isCheckingBackendVersion = false

@@ -1287,15 +1287,27 @@ struct SystemView: View {
           .font(.body.bold())
           .focused($focusedItem, equals: .homeMediaTapPlaysInApp)
         case .upscalesFullHDVideo:
-          Toggle(
-            "1080p 画面放大到电视分辨率",
-            isOn: Binding(
-              get: { viewModel.upscalesFullHDVideo },
-              set: { viewModel.upscalesFullHDVideo = $0 }
+          VStack(alignment: .leading, spacing: 4) {
+            Toggle(
+              "1080p 画面放大到电视分辨率",
+              isOn: Binding(
+                get: { viewModel.upscalesFullHDVideo },
+                set: { viewModel.upscalesFullHDVideo = $0 }
+              )
             )
-          )
-          .font(.body.bold())
-          .focused($focusedItem, equals: .upscalesFullHDVideo)
+            .font(.body.bold())
+            // 引擎的放大阶段需要 tvOS 26 及以后、且不给模拟器编译；这些设备上保留这一行但禁用，靠说明解释原因。
+            .disabled(!UpscaleAvailability.isSupported)
+            .focused($focusedItem, equals: .upscalesFullHDVideo)
+
+            if !UpscaleAvailability.isSupported {
+              // 禁用的控件在 tvOS 上拿不到焦点，聚焦说明读不到，这里常驻一行。
+              Text("需要 tvOS 26 及以后的真机，这台设备上用不了。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
         }
       }
     }
@@ -1722,7 +1734,10 @@ struct SystemView: View {
     case (.playback, .homeMediaTapPlaysInApp):
       return "开启后，首页“最近添加”中的电影和剧集点击后直接在应用内播放（剧集从第一集开始）；关闭时跳转媒体服务器 App。长按卡片两种方式都可以选。（只影响 TV 端）"
     case (.playback, .upscalesFullHDVideo):
-      return "开启后，SDR 的 1080p 片源会放大到电视分辨率（Lanczos-3），画质更细；这类片源同时改用软件解码，功耗和发热会略高，E-AC-3 的杜比全景声也会按解码后的声道播放、失去对象音频。HDR、杜比视界、720p 及以下和超过 1080p 的片源不放大；电视分辨率不高于片源、或走无线 AirPlay 时也不放大。（只影响 TV 端）"
+      guard UpscaleAvailability.isSupported else {
+        return "这台设备上用不了这个开关：引擎的放大阶段需要 tvOS 26 及以后，模拟器上不编入。即使之前打开过，播放时也不会生效，不会因此切到软件解码。"
+      }
+      return "开启后，SDR 的 1080p 片源会放大到电视分辨率；这类片源改用软件解码，功耗略高，E-AC-3 全景声会失去对象音频。HDR、杜比视界、720p 及以下、超过 1080p、电视分辨率不高于片源或走无线 AirPlay 时不放大。（只影响 TV 端）"
     case (.memoryOptimization, .memoryOptimizationMode(let mode)):
       return memoryOptimizationModeDescription(for: mode)
     case (.connection, .relogin):
