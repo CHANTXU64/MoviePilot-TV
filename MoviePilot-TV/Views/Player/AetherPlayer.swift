@@ -154,7 +154,7 @@ final class AetherPlayer {
     case positionConfirmed(Double, isPlaying: Bool)
   }
 
-  /// 播放器跟随的四个引擎发布值：状态、会话就绪、解码方式和文件里的章节。平时取自引擎；
+  /// 播放器跟随的引擎发布值：状态、会话就绪、解码方式、文件里的章节和缓冲百分比。平时取自引擎；
   /// 测试换成自己的 `@Published` 替身（同样在赋值前发出新值），经同一套订阅进入播放器。
   struct EngineSignals {
     var state: AnyPublisher<PlaybackState, Never>
@@ -162,15 +162,19 @@ final class AetherPlayer {
     var videoRoute: AnyPublisher<VideoRoute, Never>
     /// 引擎的 `mediaChapters`，逐条经 `AetherPlayer.fileChapter` 换好。
     var mediaChapters: AnyPublisher<[ServerChapter], Never>
+    /// 缓冲百分比。缓冲中 `isBuffering` 和时钟都不变，控制条的圆环只靠这个发布值刷新。
+    var rebufferProgress: AnyPublisher<RebufferProgress?, Never>
 
     init(
       state: AnyPublisher<PlaybackState, Never>, isSessionReady: AnyPublisher<Bool, Never>,
-      videoRoute: AnyPublisher<VideoRoute, Never>, mediaChapters: AnyPublisher<[ServerChapter], Never>
+      videoRoute: AnyPublisher<VideoRoute, Never>, mediaChapters: AnyPublisher<[ServerChapter], Never>,
+      rebufferProgress: AnyPublisher<RebufferProgress?, Never>
     ) {
       self.state = state
       self.isSessionReady = isSessionReady
       self.videoRoute = videoRoute
       self.mediaChapters = mediaChapters
+      self.rebufferProgress = rebufferProgress
     }
 
     init(_ engine: AetherEngine) {
@@ -180,7 +184,8 @@ final class AetherPlayer {
         videoRoute: engine.$videoRoute.eraseToAnyPublisher(),
         mediaChapters: engine.$mediaChapters
           .map { $0.map { AetherPlayer.fileChapter(name: $0.name, startSeconds: $0.startSeconds) } }
-          .eraseToAnyPublisher())
+          .eraseToAnyPublisher(),
+        rebufferProgress: engine.$rebufferProgress.eraseToAnyPublisher())
     }
   }
 
@@ -195,6 +200,20 @@ final class AetherPlayer {
   static let audioOffsetLimit: Double = 2
   /// 优先选中文字幕（简体在前）；没有中文字幕时选片源标了默认的字幕轨（与原先 mpv 内核的默认行为相同）。
   static let preferredSubtitleLanguages = ["zh-Hans", "zh"]
+
+  /// 一次载入的选项。抽成生产方法，测试直接断言最终传给引擎的值，而不是只测一句布尔判断。
+  static func makeLoadOptions(
+    matchContentEnabled: Bool,
+    upscalePreference: Bool = PlaybackPreferences.upscalesFullHDVideo
+  ) -> LoadOptions {
+    var options = LoadOptions()
+    options.preferredSubtitleLanguages = preferredSubtitleLanguages
+    options.skipsContainerAttachments = true
+    options.matchContentEnabled = matchContentEnabled
+    // 当前设备用不了时不传：存量偏好可能是 true，而引擎在这样的平台上仍会把它算成「要放大」并切到软件解码。
+    options.upscalesFullHDVideo = UpscaleAvailability.resolved(preference: upscalePreference)
+    return options
+  }
 
   /// 字幕：引擎交来的字幕按播放时间筛出此刻要显示的。
   let subtitles = SubtitlePresentation()
@@ -243,11 +262,16 @@ final class AetherPlayer {
   @ObservationIgnored private var seekWaiter: SeekWaiter?
   @ObservationIgnored private var seekWaiterID: UInt64 = 0
 
+  /// 测试用：替换引擎的「正在缓冲」标志。真实播放时保持 nil，始终读引擎。
+  @ObservationIgnored var isBufferingForTesting: Bool?
+  /// 最近一次发布的缓冲读数。百分比从这里算，界面和测试走同一个来源，不再另读引擎。
+  @ObservationIgnored private var latestRebufferProgress: RebufferProgress?
+
   convenience init() {
     self.init(signals: nil)
   }
 
-  /// 测试用：状态、会话就绪和章节改由 `signals` 发出，引擎的这三个值不再跟随；其余照常读引擎。
+  /// 测试用：状态、会话就绪、解码方式、章节和缓冲读数改由 `signals` 发出，引擎的这几项不再跟随；其余照常读引擎。
   convenience init(signalsForTesting signals: EngineSignals) {
     self.init(signals: signals)
   }
@@ -262,6 +286,9 @@ final class AetherPlayer {
     guard let engine else { return }
     // 应用自己不放别的声音：停止播放时交还音频会话，功放不会一直循环最后一帧 Atmos。
     engine.deactivatesAudioSessionOnStop = true
+    // 播放界面是裸 `AVPlayerLayer`（`AetherPlayerSurface`），没有 AVKit 视图在 `play()` 时替我们激活会话。
+    // 让引擎在播放门之后、第一次起播之前激活：在显示模式切换之后协商 HDMI 音频链路，中断恢复和远程 Play 也会补激活。
+    engine.nativeAudioSessionActivationEnabled = true
     // 字幕偏移前后各能调到 `subtitleOffsetLimit` 秒。往后调只需要身后已有的字幕，不额外读取；
     // 往前调要靠引擎的前向预读先把字幕解码出来，而那个读器会把远端片源再读一遍，
     // 所以起播时按单向声明，等用户真的往负偏移调时再由 `setSubtitleDelay` 临时打开（见那里的说明）。
@@ -282,7 +309,10 @@ final class AetherPlayer {
   }
 
   var isSeekable: Bool { engine?.canSeek ?? false }
-  var isBuffering: Bool { engine?.isBuffering ?? false }
+  var isBuffering: Bool { isBufferingForTesting ?? engine?.isBuffering ?? false }
+  /// 缓冲已走到恢复阈值的百分比（0…1）；引擎量不出目标的路径为 nil，界面退回转圈。
+  /// 引擎只在软件解码路径和直播的 `liveRebufferResumeSeconds` 下给得出目标，原生点播路径始终是 nil。
+  var rebufferFraction: Double? { latestRebufferProgress?.fraction }
   var isSeeking: Bool { engine?.isSeeking ?? false }
   /// 片长（秒）；还没读到时为 0。
   var duration: Double { engine?.duration ?? 0 }
@@ -348,16 +378,15 @@ final class AetherPlayer {
     // 引擎异步载入完成前 chapters 仍返回旧值，不在这里清就会被 refreshPlaybackState 写回界面缓存，带进新条目。
     hasVideoRoute = false
     fileChapters = []
+    latestRebufferProgress = nil
     guard let engine else {
       reportFailure(
         PlaybackFailure(kind: PlaybackFailureMessage.initializationKind, message: "AetherEngine init failed"),
         generation: loadGeneration)
       return
     }
-    var options = LoadOptions()
-    options.preferredSubtitleLanguages = Self.preferredSubtitleLanguages
-    options.skipsContainerAttachments = true
-    options.matchContentEnabled = DisplayModeGate.currentDisplay?.isDisplayCriteriaMatchingEnabled ?? true
+    let options = Self.makeLoadOptions(
+      matchContentEnabled: DisplayModeGate.currentDisplay?.isDisplayCriteriaMatchingEnabled ?? true)
     loadTask = Task { [weak self] in
       do {
         try await engine.load(url: url, startPosition: startTime, options: options)
@@ -378,6 +407,7 @@ final class AetherPlayer {
     generation += 1
     returnedLoadGeneration = nil
     hasDroppedAudio = false
+    latestRebufferProgress = nil
     resolveSeekWaiter(false)
     subtitles.reset()
     engine?.stop(resetDisplayCriteria: !keepsDisplayMode, finalTeardown: !keepsDisplayMode)
@@ -534,6 +564,14 @@ final class AetherPlayer {
     ] {
       publisher.sink { [weak self] in self?.scheduleUpdate() }.store(in: &subscriptions)
     }
+    // 缓冲中 `isBuffering` 和时钟都不变，控制条的圆环只靠这个发布值刷新。引擎按缓冲变化的最小步长自己节流，
+    // 这里只存下读数（结构体拷贝），刷新仍由 `scheduleUpdate` 合并到下一轮主线程。
+    signals.rebufferProgress.sink { [weak self] progress in
+      guard let self else { return }
+      self.latestRebufferProgress = progress
+      self.scheduleUpdate()
+    }
+    .store(in: &subscriptions)
     engine.seekEvents.sink { [weak self] in self?.seekDidChange($0) }.store(in: &subscriptions)
     engine.clock.$currentTime.sink { [weak self, weak engine] time in
       guard let self, let engine else { return }

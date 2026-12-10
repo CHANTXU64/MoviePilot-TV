@@ -1,3 +1,4 @@
+import AetherEngine
 import Combine
 import XCTest
 
@@ -283,10 +284,92 @@ final class EpisodePlaybackModelTests: XCTestCase {
       SystemViewModel.playbackSettingRows(backendVersion: nil, inAppPlaybackEnabled: true), [.versionRequirement])
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(backendVersion: "v3.2.6", inAppPlaybackEnabled: true),
-      [.inAppPlayback, .homeMediaTap])
+      [.inAppPlayback, .homeMediaTap, .upscalesFullHDVideo])
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(backendVersion: "v3.2.6", inAppPlaybackEnabled: false), [.inAppPlayback],
-      "关掉后只在应用内播放才有意义的两项不显示")
+      SystemViewModel.playbackSettingRows(backendVersion: "v3.2.6", inAppPlaybackEnabled: false),
+      [.inAppPlayback],
+      "关掉应用内播放后只留应用内播放开关：首页点击行为和 1080p 上采样都只作用于应用内播放器")
+  }
+
+  /// 上采样只在设备支持且偏好打开时才传给引擎；设备不支持时存量 true 必须被拦住，
+  /// 否则引擎会判定「要放大」并切到软件解码，画面却不会放大。
+  func testUpscaleOptionIsDroppedWhereTheStageIsMissing() {
+    XCTAssertFalse(
+      UpscaleAvailability.resolved(preference: true, isSupported: false),
+      "不支持的设备上即使偏好是 true 也不能传下去")
+    XCTAssertFalse(UpscaleAvailability.resolved(preference: false, isSupported: false))
+    XCTAssertTrue(UpscaleAvailability.resolved(preference: true, isSupported: true))
+    XCTAssertFalse(UpscaleAvailability.resolved(preference: false, isSupported: true))
+  }
+
+  /// 载入选项按真实平台门禁决定是否传上采样，并保留字幕与附件的既有设置。
+  /// 有人把 `load()` 里的门禁去掉、直接读偏好时，模拟器上这条会挂。
+  @MainActor
+  func testLoadOptionsCarryUpscalingOnlyWhereTheStageExists() {
+    let options = AetherPlayer.makeLoadOptions(matchContentEnabled: false, upscalePreference: true)
+    #if targetEnvironment(simulator)
+    XCTAssertFalse(options.upscalesFullHDVideo, "模拟器上引擎没有放大阶段，不能把偏好传下去")
+    #else
+    if #available(tvOS 26.0, *) {
+      XCTAssertTrue(options.upscalesFullHDVideo)
+    } else {
+      XCTAssertFalse(options.upscalesFullHDVideo, "tvOS 26 以下没有放大阶段，不能把偏好传下去")
+    }
+    #endif
+    XCTAssertTrue(options.skipsContainerAttachments, "附件读取的既有设置不能丢")
+    XCTAssertEqual(options.preferredSubtitleLanguages, AetherPlayer.preferredSubtitleLanguages)
+    XCTAssertFalse(options.matchContentEnabled)
+
+    let off = AetherPlayer.makeLoadOptions(matchContentEnabled: true, upscalePreference: false)
+    XCTAssertFalse(off.upscalesFullHDVideo)
+    XCTAssertTrue(off.matchContentEnabled)
+  }
+
+  /// 重新进入「播放设置」时重读上采样偏好，不沿用创建视图模型时读到的旧值。
+  @MainActor
+  func testReloadPlaybackSettingsPicksUpUpscalePreference() {
+    let key = PlaybackPreferences.upscalesFullHDVideoKey
+    let original = UserDefaults.standard.object(forKey: key)
+    defer {
+      if let original {
+        UserDefaults.standard.set(original, forKey: key)
+      } else {
+        UserDefaults.standard.removeObject(forKey: key)
+      }
+    }
+
+    UserDefaults.standard.set(false, forKey: key)
+    let viewModel = SystemViewModel()
+    XCTAssertFalse(viewModel.upscalesFullHDVideo)
+
+    // 偏好被别处改过：重新进入设置页要读到新值，不能展示陈旧状态。
+    UserDefaults.standard.set(true, forKey: key)
+    viewModel.reloadPlaybackSettings()
+    XCTAssertTrue(viewModel.upscalesFullHDVideo)
+
+    UserDefaults.standard.set(false, forKey: key)
+    viewModel.reloadPlaybackSettings()
+    XCTAssertFalse(viewModel.upscalesFullHDVideo)
+  }
+
+  /// 1080p 上采样开关的默认值与往返：默认关，写入后读得到，关回去也读得到。
+  func testUpscalesFullHDVideoPreferenceDefaultsOffAndRoundTrips() {
+    let key = PlaybackPreferences.upscalesFullHDVideoKey
+    let original = UserDefaults.standard.object(forKey: key)
+    defer {
+      if let original {
+        UserDefaults.standard.set(original, forKey: key)
+      } else {
+        UserDefaults.standard.removeObject(forKey: key)
+      }
+    }
+    UserDefaults.standard.removeObject(forKey: key)
+    XCTAssertFalse(
+      PlaybackPreferences.upscalesFullHDVideo, "默认关闭，避免默默把 1080p 片源切到软件解码")
+    PlaybackPreferences.setUpscalesFullHDVideo(true)
+    XCTAssertTrue(PlaybackPreferences.upscalesFullHDVideo)
+    PlaybackPreferences.setUpscalesFullHDVideo(false)
+    XCTAssertFalse(PlaybackPreferences.upscalesFullHDVideo)
   }
 
   func testBackendVersionGatePolarities() {

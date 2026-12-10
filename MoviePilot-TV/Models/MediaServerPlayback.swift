@@ -176,8 +176,44 @@ nonisolated enum PlaybackPreferences {
     NotificationCenter.default.post(name: inAppPlaybackDidChangeNotification, object: nil)
   }
 
+  static let upscalesFullHDVideoKey = "upscalesFullHDVideo"
+  /// 1080p 上采样默认关：引擎为此把会话切到软件解码路径，GPU 每帧多几毫秒，让用户自己权衡。
+  static let defaultUpscalesFullHDVideo = false
+
+  /// 把 SDR 1080p 片源用 Lanczos-3 放大到显示尺寸（`LoadOptions.upscalesFullHDVideo`）。
+  /// 引擎按「任一轴大于 1280x720 且不超过 1920x1080」取片源，所以 720p 及以下才真的不受影响；
+  /// HDR、杜比视界、显示尺寸不大于片源、无线 AirPlay 的会话也由引擎另走原路。
+  static var upscalesFullHDVideo: Bool {
+    bool(forKey: upscalesFullHDVideoKey, default: defaultUpscalesFullHDVideo)
+  }
+
+  static func setUpscalesFullHDVideo(_ enabled: Bool) {
+    UserDefaults.standard.set(enabled, forKey: upscalesFullHDVideoKey)
+  }
+
   private static func bool(forKey key: String, default defaultValue: Bool) -> Bool {
     UserDefaults.standard.object(forKey: key) as? Bool ?? defaultValue
+  }
+}
+
+/// 引擎的上采样阶段只在 tvOS 26 及以后编入，模拟器上整个 `FrameUpscaler` 都不编译。
+/// 这些设备上显示成一行只读设置，右侧写清缺什么，聚焦时说明原因。
+nonisolated enum UpscaleAvailability {
+  static var isSupported: Bool {
+    #if targetEnvironment(simulator)
+    // 引擎的放大阶段不给模拟器编译（`FrameUpscaler` 整文件被 `#if !targetEnvironment(simulator)` 包住），
+    // 但路由判断仍会把它算成支持：开了开关只会切到软件解码，画面不会放大。模拟器上直接当作不支持。
+    return false
+    #else
+    if #available(tvOS 26.0, *) { return true }
+    return false
+    #endif
+  }
+
+  /// 实际传给引擎的值：设备用不了这个阶段时，既往存下的 `true` 也不会传下去
+  /// （引擎在这样的平台上仍会把它算成「要放大」并切到软件解码）。
+  static func resolved(preference: Bool, isSupported: Bool = UpscaleAvailability.isSupported) -> Bool {
+    isSupported && preference
   }
 }
 

@@ -413,6 +413,11 @@ class SystemViewModel: ObservableObject {
     didSet { PlaybackPreferences.setInAppPlaybackEnabled(inAppPlaybackEnabled) }
   }
 
+  /// 1080p 上采样到显示尺寸。引擎为此把会话切到软件解码路径（GPU 每帧多几毫秒），默认关。
+  @Published var upscalesFullHDVideo: Bool = PlaybackPreferences.upscalesFullHDVideo {
+    didSet { PlaybackPreferences.setUpscalesFullHDVideo(upscalesFullHDVideo) }
+  }
+
   /// 后端版本是否支持应用内播放。
   var backendSupportsInAppPlayback: Bool {
     InAppPlaybackAvailability.supports(backendVersion: apiService.settings?.BACKEND_VERSION)
@@ -424,6 +429,8 @@ class SystemViewModel: ObservableObject {
     case versionRequirement
     case inAppPlayback
     case homeMediaTap
+    /// 1080p 上采样到显示尺寸。只在应用内播放可用时才列出：它只作用于应用内播放器。
+    case upscalesFullHDVideo
   }
 
   var playbackSettingRows: [PlaybackSettingRow] {
@@ -431,10 +438,11 @@ class SystemViewModel: ObservableObject {
       backendVersion: apiService.settings?.BACKEND_VERSION, inAppPlaybackEnabled: inAppPlaybackEnabled)
   }
 
-  /// 后端低于 v3.2.6 时只有版本说明，开关打不开；开关关着时，「首页点击行为」不显示（只在应用内播放才有意义）。
+  /// 后端低于 v3.2.6 时只有版本说明，开关打不开；开关关着时，「首页点击行为」和「1080p 上采样」都不显示
+  /// ——两个都只作用于应用内播放器，功能没启用时摆出来没有意义。
   static func playbackSettingRows(backendVersion: String?, inAppPlaybackEnabled: Bool) -> [PlaybackSettingRow] {
     guard InAppPlaybackAvailability.supports(backendVersion: backendVersion) else { return [.versionRequirement] }
-    return inAppPlaybackEnabled ? [.inAppPlayback, .homeMediaTap] : [.inAppPlayback]
+    return inAppPlaybackEnabled ? [.inAppPlayback, .homeMediaTap, .upscalesFullHDVideo] : [.inAppPlayback]
   }
 
   @Published private(set) var isCheckingBackendVersion = false
@@ -466,6 +474,8 @@ class SystemViewModel: ObservableObject {
     if inAppPlaybackEnabled != enabled { inAppPlaybackEnabled = enabled }
     let homeTap = Self.shouldPlayHomeMediaInApp
     if homeMediaTapPlaysInApp != homeTap { homeMediaTapPlaysInApp = homeTap }
+    let upscales = PlaybackPreferences.upscalesFullHDVideo
+    if upscalesFullHDVideo != upscales { upscalesFullHDVideo = upscales }
   }
 
   // MARK: - 站点设置

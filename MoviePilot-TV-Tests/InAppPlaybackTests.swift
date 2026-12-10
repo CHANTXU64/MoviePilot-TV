@@ -1,4 +1,5 @@
 import enum AetherEngine.AudioDelivery
+import struct AetherEngine.RebufferProgress
 import struct AetherEngine.SeekEvent
 import Combine
 import CoreGraphics
@@ -1016,13 +1017,31 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(message("softwarePipelineFailed"), M.decodeFailed)
     XCTAssertEqual(message("audioBridgeProducedNoOutput"), M.audioUndecodable)
     XCTAssertEqual(message("storageExhausted", code: -28), M.storageExhausted)
+    // 7.80.0 新增的类别。
+    XCTAssertEqual(message("sourceFabricatesRanges", code: 206), M.sourceRangesUnreliable)
+    XCTAssertEqual(message("encryptedWithoutKey"), M.encryptedSource)
+    XCTAssertEqual(message("decryptionFailed"), M.decryptionFailed)
+    XCTAssertEqual(message("customSourceProbeFailed"), M.loadFailedGeneric)
+    // 直播相关的类别。
+    XCTAssertEqual(message("hlsFormatUnsupported"), M.liveFormatUnsupported)
+    XCTAssertEqual(message("hlsPlaylistOnRawLivePath"), M.liveFormatUnsupported)
+    XCTAssertEqual(message("hlsIngestFailed"), M.liveStreamFailed)
+    XCTAssertEqual(message("liveSourceUnavailable"), M.liveSourceUnavailable)
+    XCTAssertEqual(message("liveReloadNeverReady"), M.liveReconnectFailed)
+    XCTAssertEqual(message("demuxedAudioLiveUnsupported"), M.liveAudioUnsupported)
+    XCTAssertEqual(message("audioSessionFailed"), M.audioPlaybackFailed)
     XCTAssertEqual(message(M.initializationKind), M.playerInitializationFailed)
     XCTAssertEqual(message(nil), M.playbackFailedGeneric, "引擎没给类别时给通用提示")
     XCTAssertEqual(message("someKindAddedLater"), M.playbackFailedGeneric, "引擎以后新增的类别不会让提示出错")
 
+    // `liveSourceUnavailable` 不在里面：引擎只报重连预算用尽，提示给的是「检查网络或源状态」的排查建议，
+    // 不是把失败归因给网络（归因性的网络提示只在底层确实是 `NSURLErrorDomain` 时出现）。
     let withoutNetworkEvidence: [String?] = [
       "dolbyVisionRequiresHardware", "nativeItemFailed", "softwarePipelineFailed", "audioBridgeProducedNoOutput",
-      "storageExhausted", "vodSourceFailed", "reloadFailed", "masterPlaylistRejected", nil,
+      "storageExhausted", "vodSourceFailed", "reloadFailed", "masterPlaylistRejected",
+      "sourceFabricatesRanges", "encryptedWithoutKey", "decryptionFailed", "customSourceProbeFailed",
+      "hlsFormatUnsupported", "hlsPlaylistOnRawLivePath", "hlsIngestFailed",
+      "liveReloadNeverReady", "demuxedAudioLiveUnsupported", "audioSessionFailed", nil,
     ]
     for kind in withoutNetworkEvidence {
       XCTAssertFalse(message(kind).contains("网络"), "没有指向网络的证据时不提网络：\(String(describing: kind))")
@@ -1031,9 +1050,51 @@ final class InAppPlaybackModelTests: XCTestCase {
       M.dolbyVisionUnavailable, M.sourceUnreachable, M.sourceInterrupted, M.sourceRefused, M.sourceRateLimited,
       M.certificateRejected, M.unknownFormat, M.formatUnsupported, M.decodeFailed, M.audioUndecodable,
       M.audioSwitchFailed, M.storageExhausted, M.loadFailedGeneric, M.playbackInterrupted, M.playerInitializationFailed,
-      M.playbackFailedGeneric,
+      M.playbackFailedGeneric, M.sourceRangesUnreliable, M.encryptedSource, M.decryptionFailed,
+      M.liveFormatUnsupported, M.liveStreamFailed, M.liveSourceUnavailable, M.liveReconnectFailed,
+      M.liveAudioUnsupported, M.audioPlaybackFailed,
     ] {
       XCTAssertLessThanOrEqual(text.count, 30, "提示在全局通知里单行显示：\(text)")
+    }
+  }
+
+  /// 引擎 7.80.0 的全部失败类别都有专门提示：只有 `sourceOpenFailed` 的通用分支和
+  /// `customSourceProbeFailed`（本应用不产生）复用「读取片源失败」。
+  func testEveryEngineErrorKindHasItsOwnMessage() {
+    typealias M = PlaybackFailureMessage
+    func message(_ kind: String) -> String {
+      M.message(for: PlaybackFailure(kind: kind, message: "engine text"))
+    }
+    let expected: [(String, String)] = [
+      ("sourceOpenFailed", M.loadFailedGeneric),
+      ("sourceRefused", M.sourceRefused),
+      ("sourceCertificateRejected", M.certificateRejected),
+      ("sourceFabricatesRanges", M.sourceRangesUnreliable),
+      ("customSourceProbeFailed", M.loadFailedGeneric),
+      ("hlsFormatUnsupported", M.liveFormatUnsupported),
+      ("hlsIngestFailed", M.liveStreamFailed),
+      ("liveSourceUnavailable", M.liveSourceUnavailable),
+      ("hlsPlaylistOnRawLivePath", M.liveFormatUnsupported),
+      ("dolbyVisionRequiresHardware", M.dolbyVisionUnavailable),
+      ("demuxedAudioLiveUnsupported", M.liveAudioUnsupported),
+      ("encryptedWithoutKey", M.encryptedSource),
+      ("decryptionFailed", M.decryptionFailed),
+      ("nativeItemFailed", M.formatUnsupported),
+      ("noPlayableTrackWithinBudget", M.formatUnsupported),
+      ("masterPlaylistRejected", M.formatUnsupported),
+      ("vodSourceFailed", M.playbackInterrupted),
+      ("sourceRateLimited", M.sourceRateLimited),
+      ("softwarePipelineFailed", M.decodeFailed),
+      ("audioSessionFailed", M.audioPlaybackFailed),
+      ("reloadFailed", M.playbackInterrupted),
+      ("liveReloadNeverReady", M.liveReconnectFailed),
+      ("audioTrackSwitchFailed", M.audioSwitchFailed),
+      ("audioBridgeProducedNoOutput", M.audioUndecodable),
+      ("storageExhausted", M.storageExhausted),
+    ]
+    for (kind, text) in expected {
+      XCTAssertEqual(message(kind), text, "类别：\(kind)")
+      XCTAssertNotEqual(message(kind), M.playbackFailedGeneric, "类别 \(kind) 落到了通用提示")
     }
   }
 }
@@ -2738,6 +2799,78 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let chaptersAfter: [ChapterInfo.FullInfo] = screen.chapters.loaded
     let leaked = chaptersAfter.filter { $0.chapterInfo.name == "序幕" || $0.chapterInfo.name == "正片" }
     XCTAssertTrue(leaked.isEmpty, "换集载入期间不应显示上一集的内嵌章节")
+
+    screen.stop()
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+  }
+
+  /// 缓冲状态带进 `PlaybackState`：只有真的在缓冲且有百分比时才带，缓冲结束必须清掉，
+  /// 否则控制条会停在最后一格进度上。走的是控制条真实的事件入口，不是直接读常量。
+  func testPlaybackStateCarriesRebufferFractionOnlyWhileBuffering() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let reporter = coordinator.reporterForTesting
+    let session = try await startEpisodeSession(coordinator)
+    session.onFailure = { _ in }
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals)
+    session.usePlayerForTesting(player)
+    let screen = MediaSession(
+      session: session,
+      onExit: { _ in coordinator.endSession(session) },
+      onSwitchItem: { _, _, _, _, completion in completion(.discarded) })
+
+    screen.start()
+    signals.finishReading(chapters: [])
+    try await waitUntil { screen.state == .playback }
+
+    // 缓冲中：百分比由发布的 `RebufferProgress` 算出，界面和生产代码走同一个来源。
+    player.isBufferingForTesting = true
+    signals.rebufferProgress = RebufferProgress(bufferedSeconds: 1, targetSeconds: 4)
+    try await waitUntil { screen.playbackState.rebufferFraction == 0.25 }
+    XCTAssertTrue(screen.playbackState.isBuffering)
+
+    // 量不出恢复目标：仍在缓冲，但退回转圈。
+    signals.rebufferProgress = RebufferProgress(bufferedSeconds: 2, targetSeconds: nil)
+    try await waitUntil { screen.playbackState.rebufferFraction == nil }
+    XCTAssertTrue(screen.playbackState.isBuffering, "量不出恢复目标时仍然算在缓冲")
+
+    // 缓冲结束：即使读数里还有百分比，控制条也不能留着。
+    player.isBufferingForTesting = false
+    signals.rebufferProgress = RebufferProgress(bufferedSeconds: 3, targetSeconds: 4)
+    try await waitUntil { !screen.playbackState.isBuffering && screen.playbackState.rebufferFraction == nil }
+
+    screen.stop()
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+  }
+
+  /// 缓冲中的百分比只靠引擎的 `rebufferProgress` 发布值送到控制条：缓冲中 `isBuffering` 和时钟都不变，
+  /// 这条订阅断掉时圆环会停在第一格。删掉 `AetherPlayer` 对 `signals.rebufferProgress` 的订阅，本用例必须转挂。
+  func testRebufferProgressSubscriptionDrivesTheControls() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let reporter = coordinator.reporterForTesting
+    let session = try await startEpisodeSession(coordinator)
+    session.onFailure = { _ in }
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals)
+    session.usePlayerForTesting(player)
+    let screen = MediaSession(
+      session: session,
+      onExit: { _ in coordinator.endSession(session) },
+      onSwitchItem: { _, _, _, _, completion in completion(.discarded) })
+
+    screen.start()
+    signals.finishReading(chapters: [])
+    try await waitUntil { screen.state == .playback }
+
+    // 只推百分比：`isBuffering` 和时钟都不动，控制条只能靠这条订阅刷新。
+    player.isBufferingForTesting = true
+    signals.rebufferProgress = RebufferProgress(bufferedSeconds: 1, targetSeconds: 4)
+    try await waitUntil { screen.playbackState.rebufferFraction == 0.25 }
+
+    signals.rebufferProgress = RebufferProgress(bufferedSeconds: 3, targetSeconds: 4)
+    try await waitUntil { screen.playbackState.rebufferFraction == 0.75 }
 
     screen.stop()
     coordinator.endCurrentSession()

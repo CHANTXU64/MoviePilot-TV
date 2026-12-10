@@ -1253,6 +1253,23 @@ struct SystemView: View {
     }
   }
 
+  /// 设备用不了上采样时右侧显示这一句，完整原因见 `upscaleUnavailableHint` 和聚焦说明。
+  private var upscaleUnavailableShort: String {
+    #if targetEnvironment(simulator)
+    return "模拟器不支持"
+    #else
+    return "需要 tvOS 26"
+    #endif
+  }
+
+  private var upscaleUnavailableHint: String {
+    #if targetEnvironment(simulator)
+    return "这一项只能在真机上用。"
+    #else
+    return "系统升级到 tvOS 26 就能用。"
+    #endif
+  }
+
   /// 「播放」设置页，显示哪些行见 `SystemViewModel.playbackSettingRows`。
   private var playbackPage: some View {
     section("播放") {
@@ -1286,6 +1303,26 @@ struct SystemView: View {
           )
           .font(.body.bold())
           .focused($focusedItem, equals: .homeMediaTapPlaysInApp)
+        case .upscalesFullHDVideo:
+          if UpscaleAvailability.isSupported {
+            Toggle(
+              "1080P 超分",
+              isOn: Binding(
+                get: { viewModel.upscalesFullHDVideo },
+                set: { viewModel.upscalesFullHDVideo = $0 }
+              )
+            )
+            .font(.body.bold())
+            .focused($focusedItem, equals: .upscalesFullHDVideo)
+          } else {
+            // 禁用的 Toggle 在 tvOS 上既拿不到焦点，样子也和可用时差不多，看不出区别。
+            // 这里改成一行只读设置：右侧直接写清缺什么，聚焦时的说明仍可读。
+            Button {} label: {
+              row("1080P 超分", value: upscaleUnavailableShort, showsDisclosure: false)
+            }
+            .focused($focusedItem, equals: .upscalesFullHDVideo)
+            .accessibilityHint(upscaleUnavailableHint)
+          }
         }
       }
     }
@@ -1686,6 +1723,7 @@ struct SystemView: View {
         .topShelfExploreField, .topShelfExploreOption, .topShelfExploreSourceOption,
         .topShelfExploreSave, .topShelfExploreReset, .logRecording, .logDownRedirector, .logLevelFilter,
         .homeMediaTapPlaysInApp, .inAppPlayback, .memoryOptimizationMode,
+        .upscalesFullHDVideo,
         .logTimeFilter:
         break
       }
@@ -1710,6 +1748,12 @@ struct SystemView: View {
       return "开启后，管理员可以在应用内直接播放 \(MediaServerAdapters.supportedNames) 中的电影和剧集；关闭后详情页和首页都不再提供应用内播放。（只影响 TV 端）"
     case (.playback, .homeMediaTapPlaysInApp):
       return "开启后，首页“最近添加”中的电影和剧集点击后直接在应用内播放（剧集从第一集开始）；关闭时跳转媒体服务器 App。长按卡片两种方式都可以选。（只影响 TV 端）"
+    case (.playback, .upscalesFullHDVideo):
+      let summary = "把 1080P 影片放大到电视分辨率，画面更清晰。"
+      guard UpscaleAvailability.isSupported else {
+        return summary + upscaleUnavailableHint
+      }
+      return summary + "开启后会换一套解码方式：Apple TV 更耗电，换集时会黑一下，杜比全景声会降成普通环绕声。HDR 片源不受影响。（只影响 TV 端）"
     case (.memoryOptimization, .memoryOptimizationMode(let mode)):
       return memoryOptimizationModeDescription(for: mode)
     case (.connection, .relogin):
@@ -1886,6 +1930,7 @@ enum SystemSettingsFocus: Hashable {
   case homeMediaTapPlaysInApp
   case playbackSettings
   case inAppPlayback
+  case upscalesFullHDVideo
   case defaultOpenTMDBDetail
   case preloadTMDBDetails
   case doubanCommentsInDetail
