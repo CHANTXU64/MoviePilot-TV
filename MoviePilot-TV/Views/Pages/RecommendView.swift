@@ -60,7 +60,7 @@ private struct RecommendRootContent: View {
           isLoading: paginator.isFirstLoading,
           isLoadingMore: paginator.isLoadingMore,
           hasError: paginator.hasError,
-          onRetry: { Task { await paginator.refresh() } },
+          onRetry: { paginator.startRefresh() },
           onLoadMore: { newId in
             Task {
               await paginator.loadMoreOrRetryAfterError(newId)

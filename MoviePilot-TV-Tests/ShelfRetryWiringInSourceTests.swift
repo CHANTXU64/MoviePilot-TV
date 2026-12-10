@@ -5,7 +5,7 @@ import XCTest
 /// 接线守卫：行尾重试与网格自动重试没有可直接调用的 UI 入口，只能锁住源码里的接线。
 /// 这些用例只证明接线存在、传的是哪个分页器，不证明焦点可达或实际渲染。
 final class ShelfRetryWiringInSourceTests: XCTestCase {
-  func testDetailShelvesPassTheirOwnPaginator() throws {
+  func testDetailShelvesPassTheirOwnPaginatorInSource() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/MediaDetailView.swift")
     for paginator in [
       "recommendPaginator", "doubanRecommendPaginator", "sourceRecommendPaginator", "similarPaginator",
@@ -22,12 +22,12 @@ final class ShelfRetryWiringInSourceTests: XCTestCase {
       source.contains("viewModel.retryShelf(viewModel.actorsPaginator)"),
       "演员行的重试没有接到演员分页器")
     XCTAssertTrue(
-      source.contains("ShelfRetryTail(height: DoubanDiscussionCard.cardHeight)"),
-      "豆瓣讨论行的行尾重试没有共用组件")
+      source.contains("height: DoubanDiscussionCard.cardHeight, footerHeight: 0"),
+      "豆瓣讨论行的行尾重试没有共用组件或没去掉文字槽")
     XCTAssertTrue(source.contains("viewModel.retryDoubanDiscussionNextPage()"))
   }
 
-  func testSearchRowsRenderRetryTail() throws {
+  func testSearchRowsRenderRetryTailInSource() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/SearchView.swift")
     XCTAssertTrue(source.contains("ShelfRetryTail(height: 384)"), "媒体结果行没有行尾重试")
     XCTAssertTrue(source.contains("ShelfRetryTail(height: 315)"), "人物结果行没有行尾重试")
@@ -35,7 +35,7 @@ final class ShelfRetryWiringInSourceTests: XCTestCase {
     XCTAssertTrue(source.contains("await viewModel.personPaginator?.retryAfterError()"))
   }
 
-  func testGridsRetryAutomaticallyAtTail() throws {
+  func testGridsRetryAutomaticallyAtTailInSource() throws {
     let expectations: [(page: String, paginator: String)] = [
       ("RecommendView", "paginator"),
       ("ExploreView", "paginator"),
@@ -51,12 +51,12 @@ final class ShelfRetryWiringInSourceTests: XCTestCase {
         source.contains("hasError: \(item.paginator).hasError"),
         "\(item.page) 没有把首屏失败传进网格")
       XCTAssertTrue(
-        source.contains("await \(item.paginator).refresh()"),
+        source.contains("\(item.paginator).startRefresh()"),
         "\(item.page) 的首屏重试没有重新加载")
     }
   }
 
-  func testGridOnlyShowsRetryWhenFirstPageFails() throws {
+  func testGridOnlyShowsRetryWhenFirstPageFailsInSource() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Components/MediaGridView.swift")
     XCTAssertTrue(source.contains("if hasError {"), "首屏失败没有和空数据分开")
     XCTAssertTrue(source.contains("Button(\"重试\", action: onRetry)"))

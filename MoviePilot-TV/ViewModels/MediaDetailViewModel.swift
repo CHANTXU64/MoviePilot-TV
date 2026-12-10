@@ -175,7 +175,7 @@ class MediaDetailViewModel: ObservableObject {
   }
   private var frozenDoubanRows: [DoubanDiscussionEntry.Kind: FrozenDoubanRowDisplay] = [:]
   /// 离场后货架行尾的展示状态；键是分页器身份，页面正常时为空。
-  private var frozenShelfTails: [GridListIdentity: DetailShelfTail] = [:]
+  private var frozenShelfTails: [UUID: DetailShelfTail] = [:]
   /// 用户亲手切换过分类后，不再因为短评为空自动改看影评。
   private var hasUserChosenDoubanKind = false
   /// 解析出的豆瓣条目；短评/影评分页器从盒子里读，详情换过条目时整块重来。
@@ -695,7 +695,7 @@ class MediaDetailViewModel: ObservableObject {
 
   /// 货架行尾状态：出栈后返回冻结值，退场时尾部的加载指示和重试入口都不会被撤掉。
   func shelfTail<Item: Identifiable>(for paginator: Paginator<Item>) -> DetailShelfTail {
-    frozenShelfTails[paginator.listIdentity] ?? Self.liveShelfTail(for: paginator)
+    frozenShelfTails[paginator.listID] ?? Self.liveShelfTail(for: paginator)
   }
 
   /// 货架行尾的「重试」：只在失败状态下生效；出栈后不再发请求。
@@ -2015,11 +2015,11 @@ class MediaDetailViewModel: ObservableObject {
   private func freezeRowTailsForPop() {
     guard !isPopped else { return }
     frozenShelfTails = [
-      actorsPaginator.listIdentity: Self.liveShelfTail(for: actorsPaginator),
-      recommendPaginator.listIdentity: Self.liveShelfTail(for: recommendPaginator),
-      similarPaginator.listIdentity: Self.liveShelfTail(for: similarPaginator),
-      doubanRecommendPaginator.listIdentity: Self.liveShelfTail(for: doubanRecommendPaginator),
-      sourceRecommendPaginator.listIdentity: Self.liveShelfTail(for: sourceRecommendPaginator),
+      actorsPaginator.listID: Self.liveShelfTail(for: actorsPaginator),
+      recommendPaginator.listID: Self.liveShelfTail(for: recommendPaginator),
+      similarPaginator.listID: Self.liveShelfTail(for: similarPaginator),
+      doubanRecommendPaginator.listID: Self.liveShelfTail(for: doubanRecommendPaginator),
+      sourceRecommendPaginator.listID: Self.liveShelfTail(for: sourceRecommendPaginator),
     ]
     frozenDoubanRows = Dictionary(
       uniqueKeysWithValues: DoubanDiscussionEntry.Kind.allCases.map { kind in

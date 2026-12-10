@@ -68,8 +68,10 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   private let maxDuplicateBatchesTowardTotal: Int = 3
   private var consecutiveErrorCount: Int = 0
   private let maxConsecutiveErrors: Int = 3
-  /// 本轮错误已经用过自动重试：再用就得等下一次成功加载把它清掉。
-  private var usedAutoRetryAfterError = false
+  /// 自动重试的最小冷却时间：断网时不会每次触底都重发；网络恢复后最多等这么久就能再试。
+  /// 测试可以调小，覆盖「冷却过后恢复」的路径。
+  var autoRetryCooldown: TimeInterval = 30
+  private var lastAutoRetryAt: Date?
   private var generation: Int = 0
   private var inFlightLoadTask: Task<Void, Never>?
   private var inFlightLoadTaskToken: Int = 0
@@ -242,16 +244,22 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 网格没有行尾重试入口，用它代替 `loadMore`。错误态同样只在触底时重试，不会因为焦点
   /// 落在更早的位置就多请求一次。
   ///
-  /// 自动重试每轮只给一次机会：这次也失败就回到停止状态，不会每次触底都重发，也不会
-  /// 反复弹出同一条失败提示。下一次成功加载会重新给它一次机会。
+  /// 自动重试有冷却：同一次断网不会每次触底都重发，也不会反复弹同一条失败提示；冷却过后
+  /// 再触底就能继续，网络恢复后不需要退出页面重进。
   public func loadMoreOrRetryAfterError(_ currentItemId: ItemType.ID? = nil) async {
     guard hasError, !hasMore else {
       await loadMore(currentItemId)
       return
     }
-    guard !usedAutoRetryAfterError, reachesLoadThreshold(currentItemId) else { return }
-    usedAutoRetryAfterError = true
+    guard !isLoading, reachesLoadThreshold(currentItemId) else { return }
+    if let lastAutoRetryAt, Date().timeIntervalSince(lastAutoRetryAt) < autoRetryCooldown {
+      return
+    }
+    let startGeneration = generation
+    lastAutoRetryAt = Date()
     await retryAfterError()
+    // 冷却期间可能被 reset/refresh 取代：旧一轮不能改写新一轮的状态。
+    guard generation == startGeneration, !Task.isCancelled else { return }
     if hasError {
       hasMore = false
     }
@@ -457,7 +465,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     if lastError != nil {
       lastError = nil
     }
-    usedAutoRetryAfterError = false
+    lastAutoRetryAt = nil
   }
 
   private func consumeRestartAfterCancellationIfNeeded(for completedTaskToken: Int) -> Bool {

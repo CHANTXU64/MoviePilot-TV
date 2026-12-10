@@ -72,7 +72,7 @@ private struct ExploreRootContent: View {
             isLoading: paginator.isFirstLoading,
             isLoadingMore: paginator.isLoadingMore,
             hasError: paginator.hasError,
-            onRetry: { Task { await paginator.refresh() } },
+            onRetry: { paginator.startRefresh() },
             onLoadMore: { itemId in
               Task { await paginator.loadMoreOrRetryAfterError(itemId) }
             },

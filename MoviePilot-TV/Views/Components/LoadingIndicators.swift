@@ -36,47 +36,56 @@ struct SizedProgressView: View {
   }
 }
 
-/// 行尾槽位宽度：加载指示与重试按钮共用，两者中心重合，切换时行宽不变。
+/// 行尾槽位的共用尺寸：加载指示与重试按钮用同一份，切换时中心线和行高都不变。
 enum ShelfTailMetrics {
+  /// 海报槽的最小宽度；重试按钮比它宽时槽位跟着变宽，不会压到前一张卡片。
   static let slotWidth: CGFloat = 160
+  /// 卡片下方文字槽的高度（含与海报之间的 10pt 间距）；没有文字槽的卡片传 0。
+  static let titleFooterHeight: CGFloat = 54
 }
 
-/// 货架行尾的「加载更多」指示：转圈占一张海报的高度，下面预留卡片文字槽，
+/// 货架行尾的「加载更多」指示：转圈占一张海报的高度，带文字槽的卡片下面再预留文字槽，
 /// 内容到达时行高不跳。详情页与搜索页的多处行尾共用这一种写法。
 struct RowLoadingTail: View {
   let height: CGFloat
+  var footerHeight: CGFloat = ShelfTailMetrics.titleFooterHeight
 
   var body: some View {
-    VStack(spacing: 10) {
+    VStack(spacing: 0) {
       ProgressView()
         .frame(width: ShelfTailMetrics.slotWidth, height: height)
-      Color.clear
-        .frame(width: ShelfTailMetrics.slotWidth, height: 44)
+      if footerHeight > 0 {
+        Color.clear
+          .frame(width: ShelfTailMetrics.slotWidth, height: footerHeight)
+      }
     }
   }
 }
 
-/// 货架行尾的「加载更多失败，可重试」入口：骨架与 `RowLoadingTail` 相同——同宽的海报槽里居中、
-/// 下面同样预留卡片文字槽，所以转圈换成按钮时行高不变、中心线重合。
+/// 货架行尾的「加载更多失败，可重试」入口：骨架与 `RowLoadingTail` 相同——海报槽里居中、
+/// 带文字槽的卡片下面预留同样高度，所以转圈换成按钮时行高不变、中心线重合。
 /// 详情页的推荐、类似、演员、豆瓣讨论行与搜索页结果行共用。
 struct ShelfRetryTail: View {
   let height: CGFloat
+  var footerHeight: CGFloat = ShelfTailMetrics.titleFooterHeight
   let onRetry: () -> Void
 
   var body: some View {
-    VStack(spacing: 10) {
-      // 按钮用 overlay 居中放进海报槽：焦点范围仍是标签大小，不随槽位撑大。
-      Color.clear
-        .frame(width: ShelfTailMetrics.slotWidth, height: height)
-        .overlay {
-          Button(action: onRetry) {
-            Label("重试", systemImage: AppSymbol.retry)
-          }
-          // 槽位与转圈同宽：按钮居中，标签按自身宽度保持一行，不跟着收缩换行。
-          .fixedSize()
+    VStack(spacing: 0) {
+      // 按钮参与宽度计算：大字号下槽位跟着变宽，不会压到前一张卡片；
+      // 焦点范围仍是标签本身，不随槽位撑大。
+      ZStack {
+        Button(action: onRetry) {
+          Label("重试", systemImage: AppSymbol.retry)
         }
-      Color.clear
-        .frame(width: ShelfTailMetrics.slotWidth, height: 44)
+        .fixedSize()
+      }
+      // 不要放弹性子视图：HStack 会把剩余宽度都给 `Color.clear`，槽位被撑开、整行错位。
+      .frame(minWidth: ShelfTailMetrics.slotWidth, minHeight: height)
+      if footerHeight > 0 {
+        Color.clear
+          .frame(width: ShelfTailMetrics.slotWidth, height: footerHeight)
+      }
     }
   }
 }

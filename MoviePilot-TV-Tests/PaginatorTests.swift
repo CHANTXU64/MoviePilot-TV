@@ -1143,9 +1143,9 @@ final class PaginatorTests: XCTestCase {
     XCTAssertEqual(probe.cursors.count, before + 1, "触底才重试")
   }
 
-  /// 自动重试每轮只给一次机会：这次也失败就回到停止状态，后续触底不再请求、也不再弹提示。
+  /// 自动重试有冷却：同一次断网只重发一次、不反复弹提示；冷却过后触底即可恢复。
   @MainActor
-  func testAutoRetryGivesUpAfterOneAttempt() async throws {
+  func testAutoRetryCoolsDownAndRecovers() async throws {
     let notices = ErrorLimitNoticeProbe()
     let token = NotificationCenter.default.addObserver(
       forName: .paginatorDidReachErrorLimit, object: nil, queue: nil
@@ -1153,11 +1153,16 @@ final class PaginatorTests: XCTestCase {
     defer { NotificationCenter.default.removeObserver(token) }
 
     let probe = CursorProbe()
+    var fails = true
     let paginator = Paginator<TestItem>(
       threshold: 1,
       cursorFetcher: { cursor in
         probe.cursors.append(cursor)
-        throw TestFailure.expected
+        if cursor.page == 1 {
+          return PaginatedBatch(items: (1...3).map { TestItem(id: $0) }, total: 10)
+        }
+        if fails { throw TestFailure.expected }
+        return PaginatedBatch(items: [TestItem(id: 4)], total: 10)
       },
       processor: { items, newItems in
         items.append(contentsOf: newItems)
@@ -1177,8 +1182,15 @@ final class PaginatorTests: XCTestCase {
 
     let afterAutoRetry = probe.cursors.count
     for _ in 0..<3 { await paginator.loadMoreOrRetryAfterError() }
-    XCTAssertEqual(probe.cursors.count, afterAutoRetry, "只给一次机会，后续触底不再请求")
+    XCTAssertEqual(probe.cursors.count, afterAutoRetry, "冷却期内不再重发")
     XCTAssertEqual(notices.count, 1, "同一轮失败只弹一次失败提示")
+
+    // 冷却过后网络恢复：再触底就能继续，不需要退出页面。
+    paginator.autoRetryCooldown = 0
+    fails = false
+    await paginator.loadMoreOrRetryAfterError()
+    XCTAssertEqual(paginator.items.map(\.id), [1, 2, 3, 4])
+    XCTAssertFalse(paginator.hasError)
   }
 
   /// 没有错误时手动重试不发请求：成功到底的列表不会被重新打开。

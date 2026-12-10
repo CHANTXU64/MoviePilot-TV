@@ -41,7 +41,7 @@ struct CollectionDetailView: View {
       hasError: viewModel.paginator.hasError,
       onRetry: {
         guard allowsRequests else { return }
-        Task { await viewModel.paginator.refresh() }
+        viewModel.paginator.startRefresh()
       },
       onLoadMore: { currentItem in
         guard allowsRequests else { return }
