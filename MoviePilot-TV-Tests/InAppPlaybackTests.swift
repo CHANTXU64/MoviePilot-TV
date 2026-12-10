@@ -210,14 +210,12 @@ final class InAppPlaybackModelTests: XCTestCase {
     let subtitle = PlaybackAdjustmentSupplement.subtitleOffset
     let secondarySubtitle = PlaybackAdjustmentSupplement.secondarySubtitleOffset
     let audio = PlaybackAdjustmentSupplement.audioOffset
-    let speed = PlaybackAdjustmentSupplement.playbackSpeed(range: 0.5 ... 2)
 
     XCTAssertGreaterThan(PlayerPanelLayout.subtitleOffsetExtraHeight, 0)
     XCTAssertTrue(subtitle.avoidsBottomSubtitles)
     // 第二字幕面板不可达（`supportsSecondarySubtitles` 恒 false），保持默认不避让。
     XCTAssertFalse(secondarySubtitle.avoidsBottomSubtitles)
     XCTAssertFalse(audio.avoidsBottomSubtitles)
-    XCTAssertFalse(speed.avoidsBottomSubtitles)
 
     XCTAssertEqual(subtitle.displayTitle, L10n.subtitleDelay)
     XCTAssertEqual(secondarySubtitle.displayTitle, L10n.secondarySubtitleDelay)

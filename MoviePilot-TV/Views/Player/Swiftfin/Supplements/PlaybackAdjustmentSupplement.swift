@@ -118,21 +118,6 @@ extension PlaybackAdjustmentSupplement {
         )
     }
 
-    static func playbackSpeed(range: ClosedRange<Double>) -> Self {
-        Self(
-            id: "PlaybackAdjustment-speed",
-            displayTitle: L10n.playbackSpeed,
-            value: { mediaSession in
-                Binding(get: { mediaSession.effectiveRate }, set: { mediaSession.rate = $0 })
-            },
-            range: range,
-            step: 0.05,
-            presets: [0.5, 0.75, 1, 1.25, 1.5, 2],
-            resetValue: 1,
-            formatValue: { $0.formatted(.playbackRate(precision: 2)) }
-        )
-    }
-
     private static func offset(
         id: String,
         title: String,
