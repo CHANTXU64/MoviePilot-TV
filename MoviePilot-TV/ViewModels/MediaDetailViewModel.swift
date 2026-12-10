@@ -174,6 +174,8 @@ class MediaDetailViewModel: ObservableObject {
     let hasError: Bool
   }
   private var frozenDoubanRows: [DoubanDiscussionEntry.Kind: FrozenDoubanRowDisplay] = [:]
+  /// 离场后货架行尾的展示状态；键是分页器身份，页面正常时为空。
+  private var frozenShelfTails: [UUID: DetailShelfTail] = [:]
   /// 用户亲手切换过分类后，不再因为短评为空自动改看影评。
   private var hasUserChosenDoubanKind = false
   /// 解析出的豆瓣条目；短评/影评分页器从盒子里读，详情换过条目时整块重来。
@@ -691,6 +693,24 @@ class MediaDetailViewModel: ObservableObject {
     return doubanPaginator(for: kind).hasError
   }
 
+  /// 货架行尾状态：出栈后返回冻结值，退场时尾部的加载指示和重试入口都不会被撤掉。
+  func shelfTail<Item: Identifiable>(for paginator: Paginator<Item>) -> DetailShelfTail {
+    frozenShelfTails[paginator.listID] ?? Self.liveShelfTail(for: paginator)
+  }
+
+  /// 货架行尾的「重试」：只在失败状态下生效；出栈后不再发请求。
+  @discardableResult
+  func retryShelf<Item: Identifiable>(_ paginator: Paginator<Item>) -> Task<Void, Never>? {
+    guard !isPopped else { return nil }
+    return paginator.startRetryAfterError()
+  }
+
+  private static func liveShelfTail<Item: Identifiable>(
+    for paginator: Paginator<Item>
+  ) -> DetailShelfTail {
+    .resolve(isLoadingMore: paginator.isLoadingMore, hasError: paginator.hasError)
+  }
+
   /// 区块是否可见（不含入口条件；入口条件由视图结合当前设置判断）。
   var isDoubanDiscussionSectionVisible: Bool {
     DoubanDiscussionAvailability.isSectionVisible(
@@ -1040,9 +1060,9 @@ class MediaDetailViewModel: ObservableObject {
 
   /// 已有内容、加载更多失败时行尾的「重试」按钮：只重试当前分类的下一批。
   func retryDoubanDiscussionNextPage() {
-    guard hasAppliedFullDetail, canLoadDoubanDiscussion, doubanSourceBox.value != nil else { return }
-    let paginator = doubanPaginator(for: doubanDiscussionKind)
-    Task { await paginator.retryAfterError() }
+    guard !isPopped, hasAppliedFullDetail, canLoadDoubanDiscussion, doubanSourceBox.value != nil
+    else { return }
+    retryShelf(doubanPaginator(for: doubanDiscussionKind))
   }
 
   private func startDoubanDiscussionIfNeeded(_ kind: DoubanDiscussionEntry.Kind) {
@@ -1986,6 +2006,34 @@ class MediaDetailViewModel: ObservableObject {
     }
   }
 
+  /// 离场前抄一份行尾展示状态：`cancel()` 之后 `isLoadingMore` 立刻变 false。
+  ///
+  /// 用 `isPopped` 做一次性门禁：目标交接替换来源页的分支没有一次性标记，重复调用时不能再用
+  /// 取消后的实时值覆盖冻结值，否则退场帧上的加载指示会被冲成空。调用点必须在
+  /// `isPopped = true` 之前。
+  private func freezeRowTailsForPop() {
+    guard !isPopped else { return }
+    frozenShelfTails = [
+      actorsPaginator.listID: Self.liveShelfTail(for: actorsPaginator),
+      recommendPaginator.listID: Self.liveShelfTail(for: recommendPaginator),
+      similarPaginator.listID: Self.liveShelfTail(for: similarPaginator),
+      doubanRecommendPaginator.listID: Self.liveShelfTail(for: doubanRecommendPaginator),
+      sourceRecommendPaginator.listID: Self.liveShelfTail(for: sourceRecommendPaginator),
+    ]
+    frozenDoubanRows = Dictionary(
+      uniqueKeysWithValues: DoubanDiscussionEntry.Kind.allCases.map { kind in
+        let paginator = doubanPaginator(for: kind)
+        return (
+          kind,
+          FrozenDoubanRowDisplay(
+            state: doubanRowState(for: kind),
+            isLoadingMore: paginator.isLoadingMore,
+            hasError: paginator.hasError
+          )
+        )
+      })
+  }
+
   /// 页面离场后调用：Pop 出 NavigationPath，或被目标交接替换。
   /// 这里只取消本页的在途工作，不改写本页的结论与等待状态（订阅、豆瓣解析等）：
   /// 转场中 SwiftUI 还会重绘这一页 `PresentationTransitionRetention.duration` 那么久，
@@ -1999,27 +2047,17 @@ class MediaDetailViewModel: ObservableObject {
     seriesProgressTask = nil
     seriesProgressLoadID = nil
     seriesProgressReloadPending = false
-    isPopped = true
     relatedContentTask?.cancel()
     relatedContentTask = nil
     relatedContentChildTasks.forEach { $0.cancel() }
     relatedContentChildTasks.removeAll()
+    // 转场里还会渲染：先记下五条货架行与豆瓣两行的展示状态，取消分页后尾部指示、重试入口和失败卡都不变。
+    // 冻结用 `isPopped` 做一次性门禁，所以必须排在置位之前。
+    freezeRowTailsForPop()
+    isPopped = true
     actorsPaginator.cancel()
     recommendPaginator.cancel()
     similarPaginator.cancel()
-    // 转场里还会渲染：先记下豆瓣两行的展示状态，取消分页后不再翻成失败卡、尾部的加载指示也不消失。
-    frozenDoubanRows = Dictionary(
-      uniqueKeysWithValues: DoubanDiscussionEntry.Kind.allCases.map { kind in
-        let paginator = doubanPaginator(for: kind)
-        return (
-          kind,
-          FrozenDoubanRowDisplay(
-            state: doubanRowState(for: kind),
-            isLoadingMore: paginator.isLoadingMore,
-            hasError: paginator.hasError
-          )
-        )
-      })
     doubanCommentsPaginator.cancel()
     doubanReviewsPaginator.cancel()
     doubanRecommendPaginator.cancel()

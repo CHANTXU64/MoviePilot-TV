@@ -59,10 +59,10 @@ private struct RecommendRootContent: View {
           items: paginator.items,
           isLoading: paginator.isFirstLoading,
           isLoadingMore: paginator.isLoadingMore,
+          hasError: paginator.hasError,
+          onRetry: { paginator.startRefresh() },
           onLoadMore: { newId in
-            Task {
-              await paginator.loadMore(newId)
-            }
+            paginator.startLoadMoreOrRetryAfterError(newId)
           },
           header: {
             VStack(spacing: 20) {
@@ -122,6 +122,7 @@ private struct RecommendRootContent: View {
     .mediaSubscriptionAlerts(using: subscriptionHandler)
     .onAppear { viewModel.reloadLocalConfig() }
     .task(id: isSelected) {
+      viewModel.setPageActive(isSelected)
       guard isSelected else { return }
       await viewModel.refreshSources()
     }

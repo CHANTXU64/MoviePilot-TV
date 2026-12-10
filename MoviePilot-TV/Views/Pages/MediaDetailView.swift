@@ -2352,8 +2352,20 @@ struct MediaDetailView: View {
         }
       }
     }
-    if viewModel.actorsPaginator.isLoadingMore {
+    switch viewModel.shelfTail(for: viewModel.actorsPaginator) {
+    case .loading:
       RowLoadingTail(height: 315)
+    case .retry:
+      // 加载更多失败后给手动恢复入口；连续失败到上限、自动加载停止后，它是唯一的恢复入口。
+      ShelfRetryTail(height: 315) {
+        // 先把焦点交给最后一张卡：按下后按钮换成加载指示，焦点不能跟着掉出本区块。
+        if let lastId = actors.last?.id {
+          focusedActorId = lastId
+        }
+        viewModel.retryShelf(viewModel.actorsPaginator)
+      }
+    case .none:
+      EmptyView()
     }
   }
 
@@ -2461,17 +2473,15 @@ struct MediaDetailView: View {
                   .focused($focusedDiscussionId, equals: entry.id)
                 }
                 if viewModel.doubanIsLoadingMore(for: kind) {
-                  RowLoadingTail(height: DoubanDiscussionCard.cardHeight)
+                  RowLoadingTail(height: DoubanDiscussionCard.cardHeight, footerHeight: 0)
                 } else if viewModel.doubanHasError(for: kind) {
-                  // 加载更多失败：连续失败到上限后移动焦点不会再请求，这里给一个手动恢复入口。
-                  Button {
+                  // 加载更多失败后给手动恢复入口；连续失败到上限、自动加载停止后，它是唯一的恢复入口。
+                  ShelfRetryTail(height: DoubanDiscussionCard.cardHeight, footerHeight: 0) {
                     // 先把焦点交给最后一张卡：按下后按钮换成加载指示，焦点不能跟着掉出本区块。
                     if let lastId = paginator.items.last?.id {
                       focusedDiscussionId = lastId
                     }
                     viewModel.retryDoubanDiscussionNextPage()
-                  } label: {
-                    Label("重试", systemImage: AppSymbol.retry)
                   }
                 }
               }
@@ -2521,6 +2531,8 @@ struct MediaDetailView: View {
       title: viewModel.recommendationsShelfTitle,
       rowID: "recommendations",
       paginator: viewModel.recommendPaginator,
+      tail: viewModel.shelfTail(for: viewModel.recommendPaginator),
+      onRetry: { viewModel.retryShelf(viewModel.recommendPaginator) },
       showContentPage: showContentPage,
       firstVisibleRow: firstVisibleRow,
       imageConfigurationIdentity: apiService.imageConfigurationIdentity,
@@ -2536,6 +2548,8 @@ struct MediaDetailView: View {
         title: "豆瓣推荐",
         rowID: "doubanRecommendations",
         paginator: viewModel.doubanRecommendPaginator,
+        tail: viewModel.shelfTail(for: viewModel.doubanRecommendPaginator),
+        onRetry: { viewModel.retryShelf(viewModel.doubanRecommendPaginator) },
         showContentPage: showContentPage,
         firstVisibleRow: firstVisibleRow,
         imageConfigurationIdentity: apiService.imageConfigurationIdentity,
@@ -2553,6 +2567,8 @@ struct MediaDetailView: View {
         title: title,
         rowID: "sourceRecommendations",
         paginator: viewModel.sourceRecommendPaginator,
+        tail: viewModel.shelfTail(for: viewModel.sourceRecommendPaginator),
+        onRetry: { viewModel.retryShelf(viewModel.sourceRecommendPaginator) },
         showContentPage: showContentPage,
         firstVisibleRow: firstVisibleRow,
         imageConfigurationIdentity: apiService.imageConfigurationIdentity,
@@ -2567,6 +2583,8 @@ struct MediaDetailView: View {
       title: "类似",
       rowID: "similar",
       paginator: viewModel.similarPaginator,
+      tail: viewModel.shelfTail(for: viewModel.similarPaginator),
+      onRetry: { viewModel.retryShelf(viewModel.similarPaginator) },
       showContentPage: showContentPage,
       firstVisibleRow: firstVisibleRow,
       imageConfigurationIdentity: apiService.imageConfigurationIdentity,

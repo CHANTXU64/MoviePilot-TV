@@ -98,6 +98,24 @@ private func withTimeout<T: Sendable>(
   }
 }
 
+/// 线程安全的失败提示计数：用于断言「同一轮失败只弹一次」。
+private final class ErrorLimitNoticeProbe: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value = 0
+
+  var count: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return value
+  }
+
+  func record() {
+    lock.lock()
+    value += 1
+    lock.unlock()
+  }
+}
+
 final class PaginatorTests: XCTestCase {
 
   @MainActor
@@ -1058,6 +1076,383 @@ final class PaginatorTests: XCTestCase {
     XCTAssertFalse(paginator.hasError)
     XCTAssertTrue(paginator.hasMore)
     XCTAssertEqual(probe.cursors.last, PageCursor(page: 2, offset: 1))
+  }
+
+  /// 网格触底：失败到上限后 `loadMore` 不再请求，`loadMoreOrRetryAfterError` 在下一次触底自动恢复；
+  /// 正常状态下它与 `loadMore` 同一条路径，不额外多发请求。
+  @MainActor
+  func testLoadMoreOrRetryAfterErrorResumesAtTail() async throws {
+    let probe = CursorProbe()
+    var failsAfterFirstPage = true
+    let paginator = Paginator<TestItem>(
+      threshold: 1,
+      cursorFetcher: { cursor in
+        probe.cursors.append(cursor)
+        if cursor.page >= 2, failsAfterFirstPage { throw TestFailure.expected }
+        return PaginatedBatch(items: [TestItem(id: cursor.page)], total: 3)
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+
+    await paginator.refresh()
+    for _ in 0..<3 { await paginator.loadMore() }
+    XCTAssertTrue(paginator.hasError)
+    XCTAssertFalse(paginator.hasMore, "连续失败 3 次后停止加载")
+
+    failsAfterFirstPage = false
+    await paginator.loadMoreOrRetryAfterError()
+    XCTAssertEqual(paginator.items.map(\.id), [1, 2], "触底自动恢复并从当前游标继续")
+    XCTAssertFalse(paginator.hasError)
+
+    await paginator.loadMoreOrRetryAfterError()
+    XCTAssertEqual(paginator.items.map(\.id), [1, 2, 3], "正常状态走 loadMore，不多发空请求")
+    XCTAssertFalse(paginator.hasMore)
+    XCTAssertEqual(probe.cursors.count, 6)
+  }
+
+  /// 网格错误态下的触底重试也遵守分页器自己的阈值：焦点落在离尾部更远的位置不发请求。
+  @MainActor
+  func testLoadMoreOrRetryAfterErrorHonorsThreshold() async throws {
+    let probe = CursorProbe()
+    let paginator = Paginator<TestItem>(
+      threshold: 2,
+      cursorFetcher: { cursor in
+        probe.cursors.append(cursor)
+        if cursor.page >= 2 { throw TestFailure.expected }
+        return PaginatedBatch(items: (1...3).map { TestItem(id: $0) }, total: 10)
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+
+    await paginator.refresh()
+    for _ in 0..<3 { await paginator.loadMore() }
+    XCTAssertTrue(paginator.hasError)
+    XCTAssertFalse(paginator.hasMore)
+
+    let before = probe.cursors.count
+    await paginator.loadMoreOrRetryAfterError(paginator.items.first?.id)
+    XCTAssertEqual(probe.cursors.count, before, "离尾部还远，错误态也不重试")
+
+    await paginator.loadMoreOrRetryAfterError(paginator.items.last?.id)
+    XCTAssertEqual(probe.cursors.count, before + 1, "触底才重试")
+  }
+
+  /// 自动重试有冷却：同一次断网只重发一次、不反复弹提示；冷却过后触底即可恢复。
+  @MainActor
+  func testAutoRetryCoolsDownAndRecovers() async throws {
+    let notices = ErrorLimitNoticeProbe()
+    let token = NotificationCenter.default.addObserver(
+      forName: .paginatorDidReachErrorLimit, object: nil, queue: nil
+    ) { _ in notices.record() }
+    defer { NotificationCenter.default.removeObserver(token) }
+
+    let probe = CursorProbe()
+    var fails = true
+    let paginator = Paginator<TestItem>(
+      threshold: 1,
+      cursorFetcher: { cursor in
+        probe.cursors.append(cursor)
+        if cursor.page == 1 {
+          return PaginatedBatch(items: (1...3).map { TestItem(id: $0) }, total: 10)
+        }
+        if fails { throw TestFailure.expected }
+        return PaginatedBatch(items: [TestItem(id: 4)], total: 10)
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+
+    await paginator.refresh()
+    for _ in 0..<3 { await paginator.loadMore() }
+    XCTAssertTrue(paginator.hasError)
+    XCTAssertFalse(paginator.hasMore, "连续失败 3 次后停止加载")
+
+    let beforeAutoRetry = probe.cursors.count
+    await paginator.loadMoreOrRetryAfterError()
+    XCTAssertEqual(probe.cursors.count, beforeAutoRetry + 1, "到上限后自动重试一次")
+    XCTAssertFalse(paginator.hasMore, "自动重试也失败后回到停止状态")
+
+    let afterAutoRetry = probe.cursors.count
+    for _ in 0..<3 { await paginator.loadMoreOrRetryAfterError() }
+    XCTAssertEqual(probe.cursors.count, afterAutoRetry, "冷却期内不再重发")
+    XCTAssertEqual(notices.count, 1, "同一轮失败只弹一次失败提示")
+
+    // 冷却过后网络恢复：再触底就能继续，不需要退出页面。
+    paginator.autoRetryCooldown = 0
+    fails = false
+    await paginator.loadMoreOrRetryAfterError()
+    XCTAssertEqual(paginator.items.map(\.id), [1, 2, 3, 4])
+    XCTAssertFalse(paginator.hasError)
+  }
+
+  /// 自动重试在途被 refresh() 取代：旧一轮不能把新一轮的 hasMore 写回 false。
+  @MainActor
+  func testAutoRetryDoesNotClobberAfterRefresh() async throws {
+    let probe = CursorProbe()
+    var holds = false
+    let paginator = Paginator<TestItem>(
+      threshold: 1,
+      cursorFetcher: { cursor in
+        probe.cursors.append(cursor)
+        if cursor.page == 1 {
+          return PaginatedBatch(items: (1...3).map { TestItem(id: $0) }, total: 10)
+        }
+        if holds {
+          try await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        throw TestFailure.expected
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+
+    await paginator.refresh()
+    for _ in 0..<3 { await paginator.loadMore() }
+    XCTAssertTrue(paginator.hasError)
+    XCTAssertFalse(paginator.hasMore)
+
+    holds = true
+    let autoRetry = Task { await paginator.loadMoreOrRetryAfterError() }
+    let deadline = Date().addingTimeInterval(2)
+    while !paginator.isLoading, Date() < deadline {
+      try await Task.sleep(nanoseconds: 5_000_000)
+    }
+    XCTAssertTrue(paginator.isLoading, "自动重试没有进入在途状态")
+
+    await paginator.refresh()
+    await autoRetry.value
+
+    XCTAssertFalse(paginator.hasError, "新一轮首屏成功")
+    XCTAssertTrue(paginator.hasMore, "旧一轮没有把新一轮的 hasMore 写回 false")
+    XCTAssertEqual(paginator.items.map(\.id), [1, 2, 3])
+  }
+
+  /// 分页器被替换（换搜索词、换分类）后，排队中的触底任务不再启动。
+  @MainActor
+  func testQueuedAutoRetryDoesNotStartAfterReset() async throws {
+    let probe = CursorProbe()
+    let paginator = Paginator<TestItem>(
+      threshold: 1,
+      cursorFetcher: { cursor in
+        probe.cursors.append(cursor)
+        throw TestFailure.expected
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+
+    let queued = paginator.startLoadMoreOrRetryAfterError()
+    await paginator.refresh()
+    await queued.value
+
+    XCTAssertEqual(probe.cursors.count, 1, "只有新一轮自己的请求，排队任务没有启动")
+  }
+
+  /// 冷却到期的一次性检查：不需要新的焦点事件也能再试一次，而且只试一次。
+  @MainActor
+  func testCooldownWakeUpRetriesOnceWithoutNewFocus() async throws {
+    let probe = CursorProbe()
+    let paginator = Paginator<TestItem>(
+      threshold: 1,
+      cursorFetcher: { cursor in
+        probe.cursors.append(cursor)
+        if cursor.page == 1 {
+          return PaginatedBatch(items: (1...3).map { TestItem(id: $0) }, total: 10)
+        }
+        throw TestFailure.expected
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+
+    await paginator.refresh()
+    for _ in 0..<3 { await paginator.loadMore() }
+    XCTAssertTrue(paginator.hasError)
+    XCTAssertFalse(paginator.hasMore)
+
+    paginator.scheduledAutoRetryEnabled = true
+    paginator.autoRetryCooldown = 0.05
+    await paginator.loadMoreOrRetryAfterError()
+    XCTAssertFalse(paginator.hasMore)
+    let afterAutoRetry = probe.cursors.count
+
+    try await Task.sleep(nanoseconds: 300_000_000)
+    XCTAssertEqual(probe.cursors.count, afterAutoRetry + 1, "冷却到期自动再试一次")
+    try await Task.sleep(nanoseconds: 300_000_000)
+    XCTAssertEqual(probe.cursors.count, afterAutoRetry + 1, "只试一次，不会变成后台轮询")
+  }
+
+  /// 普通加载首次进入错误终态就排一次恢复检查：用户不再移动焦点也能恢复。
+  @MainActor
+  func testCooldownWakeUpAfterFirstErrorTerminalWithoutFocus() async throws {
+    let probe = CursorProbe()
+    let paginator = Paginator<TestItem>(
+      threshold: 1,
+      cursorFetcher: { cursor in
+        probe.cursors.append(cursor)
+        if cursor.page == 1 {
+          return PaginatedBatch(items: (1...3).map { TestItem(id: $0) }, total: 10)
+        }
+        throw TestFailure.expected
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+
+    await paginator.refresh()
+    paginator.scheduledAutoRetryEnabled = true
+    paginator.autoRetryCooldown = 0.05
+    for _ in 0..<3 { await paginator.loadMore() }
+    XCTAssertFalse(paginator.hasMore)
+    let atLimit = probe.cursors.count
+
+    try await Task.sleep(nanoseconds: 300_000_000)
+    XCTAssertEqual(probe.cursors.count, atLimit + 1, "终态后自动补一次重试")
+    try await Task.sleep(nanoseconds: 300_000_000)
+    XCTAssertEqual(probe.cursors.count, atLimit + 1, "只补一次")
+  }
+
+  /// 定时重试遵守页面活动状态：页面切走后不再补请求。
+  @MainActor
+  func testCooldownWakeUpRespectsPageActivity() async throws {
+    let probe = CursorProbe()
+    let paginator = Paginator<TestItem>(
+      threshold: 1,
+      cursorFetcher: { cursor in
+        probe.cursors.append(cursor)
+        if cursor.page == 1 {
+          return PaginatedBatch(items: (1...3).map { TestItem(id: $0) }, total: 10)
+        }
+        throw TestFailure.expected
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+
+    await paginator.refresh()
+    paginator.scheduledAutoRetryEnabled = true
+    paginator.autoRetryCooldown = 0.05
+    for _ in 0..<3 { await paginator.loadMore() }
+    paginator.isAutoRetryWakeUpAllowed = false
+    let atLimit = probe.cursors.count
+
+    try await Task.sleep(nanoseconds: 300_000_000)
+    XCTAssertEqual(probe.cursors.count, atLimit, "页面不活跃时不补请求")
+  }
+
+  /// 未显式启用定时重试的分页器（手动重试的页面）不会在错误终态后补请求。
+  @MainActor
+  func testScheduledAutoRetryIsOffByDefault() async throws {
+    let probe = CursorProbe()
+    let paginator = Paginator<TestItem>(
+      threshold: 1,
+      cursorFetcher: { cursor in
+        probe.cursors.append(cursor)
+        if cursor.page == 1 {
+          return PaginatedBatch(items: (1...3).map { TestItem(id: $0) }, total: 10)
+        }
+        throw TestFailure.expected
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+
+    await paginator.refresh()
+    paginator.autoRetryCooldown = 0.05
+    for _ in 0..<3 { await paginator.loadMore() }
+    XCTAssertFalse(paginator.hasMore)
+    let atLimit = probe.cursors.count
+
+    try await Task.sleep(nanoseconds: 300_000_000)
+    XCTAssertEqual(probe.cursors.count, atLimit, "默认不安排定时重试")
+  }
+
+  /// 到点的检查遇到页面失活会被丢弃；页面重新活跃时补一次恢复，且只补一次。
+  @MainActor
+  func testWakeUpDroppedWhileInactiveRetriesOnReactivate() async throws {
+    let probe = CursorProbe()
+    let paginator = Paginator<TestItem>(
+      threshold: 1,
+      cursorFetcher: { cursor in
+        probe.cursors.append(cursor)
+        if cursor.page == 1 {
+          return PaginatedBatch(items: (1...3).map { TestItem(id: $0) }, total: 10)
+        }
+        throw TestFailure.expected
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+
+    await paginator.refresh()
+    paginator.scheduledAutoRetryEnabled = true
+    paginator.autoRetryCooldown = 0.05
+    paginator.isAutoRetryWakeUpAllowed = false
+    for _ in 0..<3 { await paginator.loadMore() }
+    XCTAssertFalse(paginator.hasMore)
+    let atLimit = probe.cursors.count
+
+    try await Task.sleep(nanoseconds: 300_000_000)
+    XCTAssertEqual(probe.cursors.count, atLimit, "页面不活跃时到点不补请求")
+
+    paginator.isAutoRetryWakeUpAllowed = true
+    try await Task.sleep(nanoseconds: 300_000_000)
+    XCTAssertEqual(probe.cursors.count, atLimit + 1, "重新活跃后补一次")
+    try await Task.sleep(nanoseconds: 300_000_000)
+    XCTAssertEqual(probe.cursors.count, atLimit + 1, "只补一次")
+  }
+
+  /// 用户主动自动重试会撤销终态排期，不会在旧窗口再补一次。
+  @MainActor
+  func testManualAutoRetryCancelsScheduledWakeUp() async throws {
+    let probe = CursorProbe()
+    let paginator = Paginator<TestItem>(
+      threshold: 1,
+      cursorFetcher: { cursor in
+        probe.cursors.append(cursor)
+        if cursor.page == 1 {
+          return PaginatedBatch(items: (1...3).map { TestItem(id: $0) }, total: 10)
+        }
+        throw TestFailure.expected
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+
+    await paginator.refresh()
+    paginator.scheduledAutoRetryEnabled = true
+    paginator.autoRetryCooldown = 0.2
+    for _ in 0..<3 { await paginator.loadMore() }
+    let atLimit = probe.cursors.count
+
+    await paginator.loadMoreOrRetryAfterError()
+    try await Task.sleep(nanoseconds: 600_000_000)
+    XCTAssertEqual(
+      probe.cursors.count, atLimit + 2, "手动一次 + 重排一次；终态那次排期已被撤销")
   }
 
   /// 没有错误时手动重试不发请求：成功到底的列表不会被重新打开。

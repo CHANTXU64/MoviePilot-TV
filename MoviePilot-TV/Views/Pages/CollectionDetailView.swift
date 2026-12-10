@@ -38,11 +38,14 @@ struct CollectionDetailView: View {
       items: viewModel.paginator.items,
       isLoading: viewModel.paginator.isFirstLoading,
       isLoadingMore: viewModel.paginator.isLoadingMore,
+      hasError: viewModel.paginator.hasError,
+      onRetry: {
+        guard allowsRequests else { return }
+        viewModel.paginator.startRefresh()
+      },
       onLoadMore: { currentItem in
         guard allowsRequests else { return }
-        Task {
-          await viewModel.paginator.loadMore(currentItem)
-        }
+        viewModel.paginator.startLoadMoreOrRetryAfterError(currentItem)
       },
       loadsImages: allowsRequests,
       header: {
@@ -82,5 +85,7 @@ struct CollectionDetailView: View {
       guard !Task.isCancelled else { return }
       onInitialContentReady()
     }
+    .onAppear { viewModel.setPageActive(true) }
+    .onDisappear { viewModel.setPageActive(false) }
   }
 }

@@ -48,6 +48,7 @@ class PersonDetailViewModel: ObservableObject {
         seenKeys.removeAll()  // 重置时清空 seenKeys
       }
     )
+    self.paginator.scheduledAutoRetryEnabled = true
 
     self.paginator.objectWillChange
       .sink { [weak self] _ in
@@ -79,6 +80,11 @@ class PersonDetailViewModel: ObservableObject {
     } catch {
       Logger.error("加载人物作品出错: \(error)")
     }
+  }
+
+  /// 页面可见性：被详情页覆盖或出栈时关掉定时恢复检查。
+  func setPageActive(_ active: Bool) {
+    paginator.isAutoRetryWakeUpAllowed = active
   }
 
   private var hasLoaded = false

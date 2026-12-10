@@ -29,8 +29,10 @@ struct PersonDetailView: View {
       items: viewModel.paginator.items,
       isLoading: viewModel.isLoadingDetails || viewModel.paginator.isFirstLoading,
       isLoadingMore: viewModel.paginator.isLoadingMore,
+      hasError: viewModel.paginator.hasError,
+      onRetry: { viewModel.paginator.startRefresh() },
       onLoadMore: { currentItem in
-        Task { await viewModel.paginator.loadMore(currentItem) }
+        viewModel.paginator.startLoadMoreOrRetryAfterError(currentItem)
       },
       header: {
         VStack(alignment: .leading, spacing: 40) {
@@ -159,6 +161,8 @@ struct PersonDetailView: View {
     .task {
       await viewModel.loadInitialData()
     }
+    .onAppear { viewModel.setPageActive(true) }
+    .onDisappear { viewModel.setPageActive(false) }
     .defaultFocus($focusedElement, .biography)
     .sheet(isPresented: $showFullBio) {
       let person = viewModel.person

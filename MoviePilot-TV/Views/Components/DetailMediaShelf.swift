@@ -11,6 +11,9 @@ struct DetailMediaShelf: View {
   let rowID: String
   /// 行数据。
   @ObservedObject var paginator: Paginator<MediaInfo>
+  /// 行尾状态由详情页统一给出：离场后是冻结值，不跟着取消分页闪掉。
+  let tail: DetailShelfTail
+  let onRetry: () -> Void
   let showContentPage: Bool
   let firstVisibleRow: String
   /// 图片地址规则变化时卡片要重载，取值见 `APIService.imageConfigurationIdentity`。
@@ -66,8 +69,20 @@ struct DetailMediaShelf: View {
               .focused($focusedId, equals: media.id)
               .mediaContextMenu(item: media)
             }
-            if paginator.isLoadingMore {
+            switch tail {
+            case .loading:
               RowLoadingTail(height: 384)
+            case .retry:
+              // 加载更多失败后给手动恢复入口；连续失败到上限、自动加载停止后，它是唯一的恢复入口。
+              ShelfRetryTail(height: 384) {
+                // 先把焦点交给最后一张卡：按下后按钮换成加载指示，焦点不能跟着掉出本区块。
+                if let lastId = paginator.items.last?.id {
+                  focusedId = lastId
+                }
+                onRetry()
+              }
+            case .none:
+              EmptyView()
             }
           }
           .padding(.horizontal, 81)

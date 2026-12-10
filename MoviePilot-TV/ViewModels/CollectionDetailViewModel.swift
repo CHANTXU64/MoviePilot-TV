@@ -41,6 +41,8 @@ class CollectionDetailViewModel: ObservableObject {
         seenKeys.removeAll()  // 重置时清空 seenKeys
       }
     )
+    // 网格在错误终态后由分页器按冷却补一次恢复检查。
+    self.paginator.scheduledAutoRetryEnabled = true
     hasLoaded = preparedItems != nil
 
     self.paginator.objectWillChange
@@ -48,6 +50,11 @@ class CollectionDetailViewModel: ObservableObject {
         self?.objectWillChange.send()
       }
       .store(in: &cancellables)
+  }
+
+  /// 页面可见性：被详情页覆盖或出栈时关掉定时恢复检查。
+  func setPageActive(_ active: Bool) {
+    paginator.isAutoRetryWakeUpAllowed = active
   }
 
   private var hasLoaded = false
