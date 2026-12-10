@@ -1807,6 +1807,10 @@ final class PlaybackCoordinatorTests: XCTestCase {
     defer { coordinator.endSession(session) }
 
     let engineRange: ClosedRange<Double> = 0.5 ... 2
+    XCTAssertEqual(
+      VideoPlayerDefaults.playbackRates,
+      [0.5, 0.75, 1.0, 1.25, 1.5, 2.0],
+      "菜单固定六档；少一档或多一档都是产品行为变化")
     XCTAssertTrue(
       VideoPlayerDefaults.playbackRates.allSatisfy(engineRange.contains),
       "菜单里的倍速都要在引擎范围内")
@@ -1814,12 +1818,15 @@ final class PlaybackCoordinatorTests: XCTestCase {
     for rate in VideoPlayerDefaults.playbackRates {
       screen.rate = rate
       XCTAssertEqual(screen.effectiveRate, rate, "\(rate) 应原样生效")
+      XCTAssertEqual(screen.enginePlayer.rateForTesting, rate, "\(rate) 应送到播放器")
     }
 
     screen.rate = engineRange.upperBound + 1
     XCTAssertEqual(screen.effectiveRate, engineRange.upperBound, "超过引擎上限时夹到上限")
+    XCTAssertEqual(screen.enginePlayer.rateForTesting, engineRange.upperBound, "播放器收到的是夹后的值")
     screen.rate = engineRange.lowerBound - 0.4
     XCTAssertEqual(screen.effectiveRate, engineRange.lowerBound, "低于引擎下限时夹到下限")
+    XCTAssertEqual(screen.enginePlayer.rateForTesting, engineRange.lowerBound, "播放器收到的是夹后的值")
   }
 
   func testMKVPlaysDirectlyWithoutTranscoding() async throws {
