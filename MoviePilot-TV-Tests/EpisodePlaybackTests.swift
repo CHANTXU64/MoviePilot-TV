@@ -310,7 +310,11 @@ final class EpisodePlaybackModelTests: XCTestCase {
     #if targetEnvironment(simulator)
     XCTAssertFalse(options.upscalesFullHDVideo, "模拟器上引擎没有放大阶段，不能把偏好传下去")
     #else
-    XCTAssertTrue(options.upscalesFullHDVideo)
+    if #available(tvOS 26.0, *) {
+      XCTAssertTrue(options.upscalesFullHDVideo)
+    } else {
+      XCTAssertFalse(options.upscalesFullHDVideo, "tvOS 26 以下没有放大阶段，不能把偏好传下去")
+    }
     #endif
     XCTAssertTrue(options.skipsContainerAttachments, "附件读取的既有设置不能丢")
     XCTAssertEqual(options.preferredSubtitleLanguages, AetherPlayer.preferredSubtitleLanguages)
