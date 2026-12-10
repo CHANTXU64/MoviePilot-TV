@@ -1061,6 +1061,14 @@ class ExploreViewModel: ObservableObject {
 
   // MARK: - 数据加载
 
+  /// 页面是否在前台：切走 Tab 后不再执行已排的定时重试。
+  private var isPageActive = true
+
+  func setPageActive(_ active: Bool) {
+    isPageActive = active
+    paginator?.isAutoRetryWakeUpAllowed = active
+  }
+
   private func setupPaginator(for path: String) {
     paginator?.cancel()
     paginatorCancellable?.cancel()
@@ -1115,6 +1123,7 @@ class ExploreViewModel: ObservableObject {
         seenKeys.removeAll()
       }
     )
+    newPaginator.isAutoRetryWakeUpAllowed = isPageActive
     paginator = newPaginator
 
     paginatorCancellable = newPaginator.objectWillChange

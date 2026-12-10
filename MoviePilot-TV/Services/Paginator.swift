@@ -74,6 +74,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   private var lastAutoRetryAt: Date?
   /// 冷却到期的一次性检查；换列表或取消时停掉。
   private var pendingAutoRetryTask: Task<Void, Never>?
+  /// 定时重试前的页面活动性检查：页面切走或不可交互时由页面侧关掉。
+  public var isAutoRetryWakeUpAllowed = true
   private var generation: Int = 0
   private var inFlightLoadTask: Task<Void, Never>?
   private var inFlightLoadTaskToken: Int = 0
@@ -270,6 +272,9 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
       return
     }
     guard !isLoading, reachesLoadThreshold(currentItemId) else { return }
+    // 用户主动触发了一次自动重试：撤销已排的检查，避免同一轮排两次。
+    pendingAutoRetryTask?.cancel()
+    pendingAutoRetryTask = nil
     let startGeneration = generation
     lastAutoRetryAt = Date()
     await retryAfterError(autoSettle: true)
@@ -299,7 +304,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
       try? await Task.sleep(for: .seconds(delay))
       guard let self, !Task.isCancelled, self.generation == startGeneration else { return }
       self.pendingAutoRetryTask = nil
-      guard self.hasError, !self.hasMore, !self.isLoading else { return }
+      guard self.isAutoRetryWakeUpAllowed,
+        self.hasError, !self.hasMore, !self.isLoading else { return }
       self.lastAutoRetryAt = Date()
       await self.retryAfterError(autoSettle: true)
     }
@@ -509,6 +515,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
         Logger.error("连续发生 \(consecutiveErrorCount) 次错误，停止后续加载")
         hasMore = false
         NotificationCenter.default.post(name: .paginatorDidReachErrorLimit, object: nil)
+        // 首次进入错误终态就排一次恢复检查：用户停在这里、不再移动焦点时也能恢复。
+        scheduleCooldownWakeUp()
       }
     }
   }

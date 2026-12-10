@@ -124,6 +124,7 @@ private struct ExploreRootContent: View {
     .mediaSubscriptionAlerts(using: subscriptionHandler)
     .onAppear { viewModel.reloadLocalConfig() }
     .task(id: ExploreLoadKey(isSelected: isSelected, session: viewModel.editingSessionID)) {
+      viewModel.setPageActive(isSelected)
       guard isSelected else { return }
       // 刷新来源：目录成功时解析最新描述，失败时保留旧快照。
       await viewModel.refreshSources()

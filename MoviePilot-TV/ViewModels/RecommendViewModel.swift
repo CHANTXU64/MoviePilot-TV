@@ -176,6 +176,14 @@ class RecommendViewModel: ObservableObject {
     onCategoryChanged()
   }
 
+  /// 页面是否在前台：切走 Tab 后不再执行已排的定时重试。
+  private var isPageActive = true
+
+  func setPageActive(_ active: Bool) {
+    isPageActive = active
+    paginator?.isAutoRetryWakeUpAllowed = active
+  }
+
   private func setupPaginator(for shelf: RecommendShelf) {
     paginator?.cancel()
     paginatorCancellable?.cancel()
@@ -207,6 +215,7 @@ class RecommendViewModel: ObservableObject {
         seenKeys.removeAll()
       }
     )
+    newPaginator.isAutoRetryWakeUpAllowed = isPageActive
     self.paginator = newPaginator
 
     // 桥接：paginator 内部变化 → ViewModel.objectWillChange

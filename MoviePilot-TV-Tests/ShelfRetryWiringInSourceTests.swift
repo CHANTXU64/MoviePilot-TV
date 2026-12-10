@@ -65,6 +65,15 @@ final class ShelfRetryWiringInSourceTests: XCTestCase {
     XCTAssertTrue(source.contains("Button(\"重试\", action: onRetry)"))
   }
 
+  func testTabPagesGateScheduledRetryInSource() throws {
+    for page in ["RecommendView", "ExploreView"] {
+      let source = try Self.source(at: "MoviePilot-TV/Views/Pages/\(page).swift")
+      XCTAssertTrue(
+        source.contains("viewModel.setPageActive(isSelected)"),
+        "\(page) 没有把页面活动状态传给分页器")
+    }
+  }
+
   private static func source(at path: String) throws -> String {
     let testFileURL = URL(fileURLWithPath: #filePath)
     let repositoryRoot = testFileURL.deletingLastPathComponent().deletingLastPathComponent()

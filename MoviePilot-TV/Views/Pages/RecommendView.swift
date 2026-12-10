@@ -122,6 +122,7 @@ private struct RecommendRootContent: View {
     .mediaSubscriptionAlerts(using: subscriptionHandler)
     .onAppear { viewModel.reloadLocalConfig() }
     .task(id: isSelected) {
+      viewModel.setPageActive(isSelected)
       guard isSelected else { return }
       await viewModel.refreshSources()
     }

@@ -1295,6 +1295,66 @@ final class PaginatorTests: XCTestCase {
     XCTAssertEqual(probe.cursors.count, afterAutoRetry + 1, "只试一次，不会变成后台轮询")
   }
 
+  /// 普通加载首次进入错误终态就排一次恢复检查：用户不再移动焦点也能恢复。
+  @MainActor
+  func testCooldownWakeUpAfterFirstErrorTerminalWithoutFocus() async throws {
+    let probe = CursorProbe()
+    let paginator = Paginator<TestItem>(
+      threshold: 1,
+      cursorFetcher: { cursor in
+        probe.cursors.append(cursor)
+        if cursor.page == 1 {
+          return PaginatedBatch(items: (1...3).map { TestItem(id: $0) }, total: 10)
+        }
+        throw TestFailure.expected
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+
+    await paginator.refresh()
+    paginator.autoRetryCooldown = 0.05
+    for _ in 0..<3 { await paginator.loadMore() }
+    XCTAssertFalse(paginator.hasMore)
+    let atLimit = probe.cursors.count
+
+    try await Task.sleep(nanoseconds: 300_000_000)
+    XCTAssertEqual(probe.cursors.count, atLimit + 1, "终态后自动补一次重试")
+    try await Task.sleep(nanoseconds: 300_000_000)
+    XCTAssertEqual(probe.cursors.count, atLimit + 1, "只补一次")
+  }
+
+  /// 定时重试遵守页面活动状态：页面切走后不再补请求。
+  @MainActor
+  func testCooldownWakeUpRespectsPageActivity() async throws {
+    let probe = CursorProbe()
+    let paginator = Paginator<TestItem>(
+      threshold: 1,
+      cursorFetcher: { cursor in
+        probe.cursors.append(cursor)
+        if cursor.page == 1 {
+          return PaginatedBatch(items: (1...3).map { TestItem(id: $0) }, total: 10)
+        }
+        throw TestFailure.expected
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+
+    await paginator.refresh()
+    paginator.autoRetryCooldown = 0.05
+    for _ in 0..<3 { await paginator.loadMore() }
+    paginator.isAutoRetryWakeUpAllowed = false
+    let atLimit = probe.cursors.count
+
+    try await Task.sleep(nanoseconds: 300_000_000)
+    XCTAssertEqual(probe.cursors.count, atLimit, "页面不活跃时不补请求")
+  }
+
   /// 没有错误时手动重试不发请求：成功到底的列表不会被重新打开。
   @MainActor
   func testRetryAfterErrorIgnoresSuccessfulEnd() async {
