@@ -35,7 +35,6 @@ nonisolated enum L10n {
     static let closePlayer = "关闭播放器"
     static let closePlayerWarning = "您确定要关闭播放器吗？"
     static let container = "格式"
-    static let custom = "自定义设置"
     static let decrease = "递减"
     static let direct = "直接串流播放"
     static let directPlay = "直接播放"

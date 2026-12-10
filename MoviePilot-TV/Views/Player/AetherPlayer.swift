@@ -483,6 +483,11 @@ final class AetherPlayer {
     engine?.maximumSubtitleAdvanceSeconds
   }
 
+  /// 测试用：播放器当前记下的速度，用来确认界面设的倍速真的送到了这一层。
+  var rateForTesting: Double {
+    rate
+  }
+
   func selectAudioTrack(_ id: Int) {
     engine?.selectAudioTrack(index: id)
   }

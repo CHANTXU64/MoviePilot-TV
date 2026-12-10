@@ -210,14 +210,12 @@ final class InAppPlaybackModelTests: XCTestCase {
     let subtitle = PlaybackAdjustmentSupplement.subtitleOffset
     let secondarySubtitle = PlaybackAdjustmentSupplement.secondarySubtitleOffset
     let audio = PlaybackAdjustmentSupplement.audioOffset
-    let speed = PlaybackAdjustmentSupplement.playbackSpeed(range: 0.5 ... 2)
 
     XCTAssertGreaterThan(PlayerPanelLayout.subtitleOffsetExtraHeight, 0)
     XCTAssertTrue(subtitle.avoidsBottomSubtitles)
     // 第二字幕面板不可达（`supportsSecondarySubtitles` 恒 false），保持默认不避让。
     XCTAssertFalse(secondarySubtitle.avoidsBottomSubtitles)
     XCTAssertFalse(audio.avoidsBottomSubtitles)
-    XCTAssertFalse(speed.avoidsBottomSubtitles)
 
     XCTAssertEqual(subtitle.displayTitle, L10n.subtitleDelay)
     XCTAssertEqual(secondarySubtitle.displayTitle, L10n.secondarySubtitleDelay)
@@ -1790,6 +1788,45 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(
       try body("POST /Users/u-admin/Items/m1/UserData")["PlaybackPositionTicks"] as? Int64, 18_000_000_000,
       "续播点不被写成 0")
+  }
+
+  /// 倍速菜单只有六档：每一档都原样生效；越界值仍被引擎支持范围夹住。
+  func testPlaybackRateMenuStepsReachThePlayerAndClampToEngineRange() async throws {
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: "lan.playback-tests.local"))]"
+      $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+      $0.items = ["lan.playback-tests.local|m1": Self.movie()]
+      $0.playbackInfo = Self.playbackInfo(container: "mkv")
+    }
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+    let session = try XCTUnwrap(coordinator.session)
+    session.onFailure = { _ in }
+    let screen = MediaSession(
+      session: session, onExit: { _ in }, onSwitchItem: { _, _, _, _, completion in completion(.discarded) })
+    defer { coordinator.endSession(session) }
+
+    let engineRange: ClosedRange<Double> = 0.5 ... 2
+    XCTAssertEqual(
+      VideoPlayerDefaults.playbackRates,
+      [0.5, 0.75, 1.0, 1.25, 1.5, 2.0],
+      "菜单固定六档；少一档或多一档都是产品行为变化")
+    XCTAssertTrue(
+      VideoPlayerDefaults.playbackRates.allSatisfy(engineRange.contains),
+      "菜单里的倍速都要在引擎范围内")
+
+    for rate in VideoPlayerDefaults.playbackRates {
+      screen.rate = rate
+      XCTAssertEqual(screen.effectiveRate, rate, "\(rate) 应原样生效")
+      XCTAssertEqual(screen.enginePlayer.rateForTesting, rate, "\(rate) 应送到播放器")
+    }
+
+    screen.rate = engineRange.upperBound + 1
+    XCTAssertEqual(screen.effectiveRate, engineRange.upperBound, "超过引擎上限时夹到上限")
+    XCTAssertEqual(screen.enginePlayer.rateForTesting, engineRange.upperBound, "播放器收到的是夹后的值")
+    screen.rate = engineRange.lowerBound - 0.4
+    XCTAssertEqual(screen.effectiveRate, engineRange.lowerBound, "低于引擎下限时夹到下限")
+    XCTAssertEqual(screen.enginePlayer.rateForTesting, engineRange.lowerBound, "播放器收到的是夹后的值")
   }
 
   func testMKVPlaysDirectlyWithoutTranscoding() async throws {

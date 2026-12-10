@@ -59,7 +59,7 @@ enum VideoPlayerDefaults {
   /// 控制条显示多久后自动收起；只显示进度条（跳转、轻触触控板）时更短。
   static let controlsAutoHideInterval: TimeInterval = 5
   static let progressAutoHideInterval: TimeInterval = 2
-  static let playbackRates: [Double] = [0.5, 1.0, 1.25, 1.5, 2.0]
+  static let playbackRates: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
   /// 控制条收起后再按 Menu 是否先确认再退出。
   static let confirmClose = false
   static let appMaximumBitrate: PlaybackBitrate = .auto
