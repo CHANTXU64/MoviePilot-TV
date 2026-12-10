@@ -2,13 +2,24 @@ import SwiftUI
 
 struct DownloadTaskView: View {
   private let isSelected: Bool
+  /// 焦点回到本区标题行时通知外层把页面滚回顶部（顶部锚点在 `StatusView`）。
+  private let onRevealTop: () -> Void
   @StateObject private var viewModel = DownloadTaskViewModel()
   @ObservedObject private var apiService = APIService.shared
   @EnvironmentObject private var notificationManager: NotificationManager
   @State private var isExpanded = true
+  @FocusState private var focusedHeaderControl: HeaderFocus?
 
-  init(isSelected: Bool = true) {
+  /// 标题行里可聚焦的两个控件：从下面上来到哪一个都把页面滚回顶部。
+  /// 多下载器时先落到选择器，再往右才是「收起/展开」，只绑一个会漏掉选择器那一步。
+  private enum HeaderFocus: Hashable {
+    case clientPicker
+    case expandToggle
+  }
+
+  init(isSelected: Bool = true, onRevealTop: @escaping () -> Void = {}) {
     self.isSelected = isSelected
+    self.onRevealTop = onRevealTop
   }
 
   var body: some View {
@@ -30,6 +41,7 @@ struct DownloadTaskView: View {
               }
             }
             .pickerStyle(.menu)
+            .focused($focusedHeaderControl, equals: .clientPicker)
             .onChange(of: viewModel.selectedClient) { _, _ in
               Task { await viewModel.loadDownloads() }
             }
@@ -39,6 +51,7 @@ struct DownloadTaskView: View {
               isExpanded.toggle()
             }
           }
+          .focused($focusedHeaderControl, equals: .expandToggle)
         }
       }
       .focusSection()
@@ -93,12 +106,33 @@ struct DownloadTaskView: View {
     }
     .onChange(of: isSelected) { _, newValue in
       viewModel.setPresentationActive(newValue)
+      // 和 `TransferHistoryView` 一致：切走时清掉本页焦点，不让非活动页的旧焦点状态参与门禁。
+      if !newValue { focusedHeaderControl = nil }
     }
     .onChange(of: viewModel.errorMessage) { _, message in
       guard let message else { return }
       notificationManager.show(message: message, type: .error)
       viewModel.errorMessage = nil
     }
+    // 焦点进入标题行（选择器或收起/展开）时回顶：此时页面通常停在下面列表的某一行上，
+    // 上方全是不可聚焦的统计卡片，焦点引擎只把焦点滚到刚好露出，不会因此回到页面顶部。
+    // 标题行内左右移动不重复触发；往下离开标题行时不回顶。
+    .onChange(of: focusedHeaderControl) { oldControl, control in
+      guard
+        Self.shouldRevealTop(
+          isSelected: isSelected,
+          hadFocus: oldControl != nil,
+          hasFocus: control != nil
+        )
+      else { return }
+      onRevealTop()
+    }
+  }
+
+  /// 标题行回顶的触发门禁：页面在前台，焦点从别处进入标题行。
+  /// 标题行内左右移动（`hadFocus` 已为 true）不重复回顶；离开标题行（`hasFocus` 为 false）也不回顶。
+  static func shouldRevealTop(isSelected: Bool, hadFocus: Bool, hasFocus: Bool) -> Bool {
+    isSelected && hasFocus && !hadFocus
   }
 
   static let autoRefreshIntervalNanoseconds: UInt64 = 3 * 1_000_000_000

@@ -246,4 +246,36 @@ final class DownloadTaskViewRefreshLoopTests: XCTestCase {
     XCTAssertFalse(didCheckState)
     XCTAssertEqual(refreshCount, 0)
   }
+
+  func testTopRevealGateOnlyFiresWhenFocusEntersHeaderFromOutside() {
+    // 前台、从别处进入标题行：回顶。
+    XCTAssertTrue(
+      DownloadTaskView.shouldRevealTop(isSelected: true, hadFocus: false, hasFocus: true)
+    )
+    // 标题行内左右移动：不重复回顶。
+    XCTAssertFalse(
+      DownloadTaskView.shouldRevealTop(isSelected: true, hadFocus: true, hasFocus: true)
+    )
+    // 离开标题行：不回顶。
+    XCTAssertFalse(
+      DownloadTaskView.shouldRevealTop(isSelected: true, hadFocus: true, hasFocus: false)
+    )
+    // 页面不在前台：不回顶。
+    XCTAssertFalse(
+      DownloadTaskView.shouldRevealTop(isSelected: false, hadFocus: false, hasFocus: true)
+    )
+  }
+
+  func testStatusPageTopRevealIsWiredInSource() throws {
+    let statusSource = try source("MoviePilot-TV/Views/Pages/StatusView.swift")
+    let downloadSource = try source("MoviePilot-TV/Views/Pages/DownloadTaskView.swift")
+
+    XCTAssertTrue(statusSource.contains("ScrollViewReader"))
+    XCTAssertTrue(statusSource.contains(".id(Self.topAnchorID)"))
+    XCTAssertTrue(statusSource.contains("scrollTo(Self.topAnchorID, anchor: .top)"))
+    XCTAssertTrue(statusSource.contains("reduceMotion ? nil"))
+    XCTAssertTrue(downloadSource.contains("$focusedHeaderControl, equals: .clientPicker"))
+    XCTAssertTrue(downloadSource.contains("$focusedHeaderControl, equals: .expandToggle"))
+    XCTAssertTrue(downloadSource.contains("Self.shouldRevealTop("))
+  }
 }
