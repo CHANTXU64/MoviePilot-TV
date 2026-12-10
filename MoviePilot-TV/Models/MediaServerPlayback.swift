@@ -197,7 +197,7 @@ nonisolated enum PlaybackPreferences {
 }
 
 /// 引擎的上采样阶段只在 tvOS 26 及以后编入，模拟器上整个 `FrameUpscaler` 都不编译。
-/// 这些设备上开关仍然显示但被禁用，并常驻一行说明，不隐藏。
+/// 这些设备上显示成一行只读设置，右侧写清缺什么，聚焦时说明原因。
 nonisolated enum UpscaleAvailability {
   static var isSupported: Bool {
     #if targetEnvironment(simulator)

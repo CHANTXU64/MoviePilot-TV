@@ -429,7 +429,7 @@ class SystemViewModel: ObservableObject {
     case versionRequirement
     case inAppPlayback
     case homeMediaTap
-    /// 1080p 上采样到显示尺寸，和 MoviePilot 版本无关。
+    /// 1080p 上采样到显示尺寸。只在应用内播放可用时才列出：它只作用于应用内播放器。
     case upscalesFullHDVideo
   }
 

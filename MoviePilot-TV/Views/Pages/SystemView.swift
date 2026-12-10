@@ -1253,7 +1253,6 @@ struct SystemView: View {
     }
   }
 
-  /// 「播放」设置页，显示哪些行见 `SystemViewModel.playbackSettingRows`。
   /// 设备用不了上采样时右侧显示这一句，完整原因见 `upscaleUnavailableHint` 和聚焦说明。
   private var upscaleUnavailableShort: String {
     #if targetEnvironment(simulator)
@@ -1271,6 +1270,7 @@ struct SystemView: View {
     #endif
   }
 
+  /// 「播放」设置页，显示哪些行见 `SystemViewModel.playbackSettingRows`。
   private var playbackPage: some View {
     section("播放") {
       ForEach(viewModel.playbackSettingRows, id: \.self) { item in
@@ -1749,10 +1749,11 @@ struct SystemView: View {
     case (.playback, .homeMediaTapPlaysInApp):
       return "开启后，首页“最近添加”中的电影和剧集点击后直接在应用内播放（剧集从第一集开始）；关闭时跳转媒体服务器 App。长按卡片两种方式都可以选。（只影响 TV 端）"
     case (.playback, .upscalesFullHDVideo):
+      let summary = "把 1080P 影片放大到电视分辨率，画面更清晰。"
       guard UpscaleAvailability.isSupported else {
-        return upscaleUnavailableHint
+        return summary + upscaleUnavailableHint
       }
-      return "把 1080p 电影放大到电视分辨率，画面更清晰。开启后会换一套解码方式：电视更耗电，换集时会黑一下，杜比全景声会降成普通环绕声。HDR 片源不受影响。"
+      return summary + "开启后会换一套解码方式：Apple TV 更耗电，换集时会黑一下，杜比全景声会降成普通环绕声。HDR 片源不受影响。（只影响 TV 端）"
     case (.memoryOptimization, .memoryOptimizationMode(let mode)):
       return memoryOptimizationModeDescription(for: mode)
     case (.connection, .relogin):
