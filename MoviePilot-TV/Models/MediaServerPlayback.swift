@@ -524,6 +524,22 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   var isDirectlyPlayable: Bool { unsupportedReason == nil }
 }
 
+/// 同一条目的几个版本里，片长不到最长版本一半的多半是花絮、预告或样片（误整理成了正片的另一个版本）。
+/// 只在这几个版本之间比，不看 TMDB 片长；读不到片长的版本不算。自动选版本跳过它们，播放界面的版本菜单把它们排到最后并标出片长。
+nonisolated enum ShortVersionRule {
+  /// 依次返回每个版本是不是短版本。
+  static func flags(_ runtimes: [Double?]) -> [Bool] {
+    let known = runtimes.map { runtime in runtime.flatMap { $0 > 0 ? $0 : nil } }
+    guard let longest = known.compactMap({ $0 }).max() else { return runtimes.map { _ in false } }
+    return known.map { runtime in runtime.map { $0 < longest / 2 } ?? false }
+  }
+
+  /// 版本菜单里标在短版本名字后面的片长。不到 1 分钟的写法同试看的剩余时间。
+  static func lengthText(seconds: Double) -> String {
+    seconds < 60 ? "不到 1 分钟" : "\(Int((seconds / 60).rounded())) 分钟"
+  }
+}
+
 /// 片源里的一个章节。
 nonisolated struct ServerChapter: Equatable, Sendable {
   let name: String?

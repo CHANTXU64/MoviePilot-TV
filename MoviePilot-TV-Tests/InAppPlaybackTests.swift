@@ -80,6 +80,25 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(versions.map(\.displayTitle), ["4K HDR", "1080p"])
   }
 
+  @MainActor
+  func testPlaybackVersionsPutShortVersionsLastWithLength() {
+    let versions = MediaSession.versions(of: [
+      ServerMediaSource(id: "featurette", name: "1080p", runtimeSeconds: 12 * 60 + 20),
+      ServerMediaSource(id: "movie", name: "4K HDR", runtimeSeconds: 7200),
+      ServerMediaSource(id: "unknown", name: "720p"),
+      ServerMediaSource(id: "remote", name: "远程", unsupportedReason: .remoteSource, runtimeSeconds: 7200),
+    ])
+    XCTAssertEqual(versions.map(\.id), ["movie", "unknown", "featurette"], "短版本排到最后，读不到片长的不动")
+    XCTAssertEqual(versions.map(\.displayTitle), ["4K HDR", "720p", "1080p · 12 分钟"])
+
+    let unnamed = MediaSession.versions(of: [
+      ServerMediaSource(id: "movie", runtimeSeconds: 7200), ServerMediaSource(id: "sample", runtimeSeconds: 20),
+      ServerMediaSource(id: "blank", name: "  ", runtimeSeconds: 740),
+    ])
+    XCTAssertEqual(
+      unnamed.map(\.displayTitle), [String.emptyDash, "不到 1 分钟", "12 分钟"], "没有版本名或版本名是空白时只显示片长")
+  }
+
   func testPrimaryIdentityDecidesWhenTheServerMisidentifiedAnotherSource() throws {
     // Emby 把 TVDB 刮成了别的条目（TMDB、IMDb 都对）：MoviePilot 按 TMDB 判断已入库，这里也按主身份认。
     let media = MediaInfo(
@@ -575,6 +594,40 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(
       selected(source("mpeg2", video: "mpeg2video"), source("remote", video: "hevc", protocol: "Http")), "mpeg2",
       "远程链接不能播，不拿来顶替")
+  }
+
+  /// 片长不到最长版本一半的版本（误整理成正片的花絮、预告、样片）不自动播；剩下的再按硬件解码规则挑。
+  func testSelectSkipsVersionsShorterThanHalfTheLongest() {
+    let minute: Int64 = 60 * 10_000_000
+    func source(
+      _ id: String, minutes: Int64?, video: String = "hevc", protocol sourceProtocol: String = "File"
+    ) -> EmbyMediaSource {
+      let streams = [
+        EmbyMediaStream(type: "Video", codec: video, profile: ["h264": "High", "hevc": "Main"][video], width: 3840, extendedVideoType: "None"),
+        EmbyMediaStream(type: "Audio", codec: "aac"),
+      ]
+      return EmbyMediaSource(
+        id: id, container: "mkv", protocol: sourceProtocol, mediaStreams: streams, runTimeTicks: minutes.map { $0 * minute })
+    }
+    func selected(_ sources: EmbyMediaSource...) -> String? {
+      try? EmbyDirectPlay.select(from: sources).get().source.id
+    }
+
+    XCTAssertEqual(selected(source("featurette", minutes: 12), source("movie", minutes: 120)), "movie", "花絮排第一时播正片")
+    XCTAssertEqual(
+      selected(source("sample", minutes: 1), source("episode", minutes: 24)), "episode", "剧集的样片同样跳过")
+    XCTAssertEqual(
+      selected(
+        source("featurette", minutes: 12), source("av1", minutes: 120, video: "av1"), source("hevc", minutes: 120)),
+      "hevc", "跳过花絮后，正片要软件解码时照样换同一剪辑的硬件版本")
+    XCTAssertEqual(
+      selected(source("theatrical", minutes: 180), source("extended", minutes: 240)), "theatrical",
+      "加长版和院线版都是正片，不跳过")
+    XCTAssertEqual(
+      selected(source("unknown", minutes: nil), source("movie", minutes: 120)), "unknown", "读不到片长的版本不跳过")
+    XCTAssertEqual(
+      selected(source("featurette", minutes: 12), source("movie", minutes: 120, protocol: "Http")), "featurette",
+      "正片不能直连时只剩花絮，仍然播它")
   }
 
   /// Emby 播放信息里的编码档次、隔行标记、宽度和 HDR 类型要读出来，选版本靠它们判断 High 10、Rext、隔行、分辨率和 HDR。

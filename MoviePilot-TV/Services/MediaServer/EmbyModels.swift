@@ -584,7 +584,7 @@ nonisolated enum EmbyDirectPlay {
 
   typealias Unsupported = PlaybackUnsupported
 
-  /// 取第一个本地文件版本。它确定要软件解码时，换成后面同一剪辑、分辨率不低、不丢 HDR、确定能硬件解码的版本；
+  /// 取第一个本地文件版本，跳过片长不到最长版本一半的（花絮、预告、样片，见 `ShortVersionRule`）。它确定要软件解码时，换成后面同一剪辑、分辨率不低、不丢 HDR、确定能硬件解码的版本；
   /// 没有这样的版本就仍播第一个。只换同一剪辑，续播位置才对得上；不降分辨率，就不用按机型猜软件解码跟不跟得上。
   /// 用户在播放界面选过的版本不走这里（见 `prepareStream` 的 `preferredSourceID`）。
   static func select(from sources: [EmbyMediaSource]) -> Result<Selection, Unsupported> {
@@ -596,9 +596,16 @@ nonisolated enum EmbyDirectPlay {
       case .failure(let reason): if firstReason == nil { firstReason = reason }
       }
     }
-    guard let first = playable.first else { return .failure(firstReason ?? .noSource) }
+    guard !playable.isEmpty else { return .failure(firstReason ?? .noSource) }
+    // 最长的版本一定留下，所以候选不会为空。
+    let isShort = ShortVersionRule.flags(playable.map { $0.source.runTimeTicks.map(EmbyTicks.seconds) })
+    let candidates = zip(playable, isShort).filter { !$0.1 }.map(\.0)
+    let first = candidates[0]
+    if first.source.id != playable[0].source.id {
+      Logger.info("[Playback] 跳过片长不到最长版本一半的版本，改播 \(first.source.id)")
+    }
     guard videoDecode(of: first.source) == .software else { return .success(first) }
-    let replacement = playable.dropFirst().first {
+    let replacement = candidates.dropFirst().first {
       videoDecode(of: $0.source) == .hardware && isSameCut($0.source, as: first.source)
         && !hasLowerResolution($0.source, than: first.source) && keepsHDR($0.source, of: first.source)
     }

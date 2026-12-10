@@ -11,6 +11,7 @@
 // 修改：去掉 `import JellyfinAPI`；条目、片源换成 MoviePilot-TV 的同名 Emby 适配类型。MoviePilot-TV 只直连原文件：
 // 适配层不提供可选码率，也不把条目报告为可转码的视频（`mediaType` 为 nil），码率与分辨率两项按原逻辑自然隐藏。
 // `prepareItem` 把可直连片源写入 `mediaSources`。多于一个版本时显示「版本」，选中后用当前进度调用 `playNewItem`。
+// 「版本」右侧的当前版本名取列表里的同一项，短版本带上片长。
 // 不要把 `mediaType` 设成 `.video`，否则会露出只对转码有效的分辨率选项。
 //
 
@@ -66,7 +67,11 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
                             }
                         } label: {
                             Text(L10n.version)
-                            Text(playbackItem.mediaSource.displayTitle)
+                            // 用列表里的那一项：当前版本是短版本时，标题和菜单项一样带片长。
+                            Text(
+                                (versions.first { $0.id == playbackItem.mediaSource.id } ?? playbackItem.mediaSource)
+                                    .displayTitle
+                            )
                         }
                         .pickerStyle(.menu)
                     }

@@ -395,8 +395,16 @@ final class MediaSession {
   }
 
   /// 播放设置里可选的版本：只列能直接播放的片源，多于一个时才显示版本选择。
+  /// 片长不到最长版本一半的（多半是花絮，自动选版本也跳过它们）排到最后，名字后面标出片长。
   static func versions(of sources: [ServerMediaSource]) -> [PlaybackMediaSourceInfo] {
-    sources.filter(\.isDirectlyPlayable).map(PlaybackMediaSourceInfo.init(source:))
+    let playable = sources.filter(\.isDirectlyPlayable)
+    let isShort = ShortVersionRule.flags(playable.map(\.runtimeSeconds))
+    let versions = zip(playable, isShort).map { source, isShort in
+      var info = PlaybackMediaSourceInfo(source: source)
+      if isShort, let seconds = source.runtimeSeconds { info.lengthNote = ShortVersionRule.lengthText(seconds: seconds) }
+      return info
+    }
+    return zip(versions, isShort).filter { !$0.1 }.map(\.0) + zip(versions, isShort).filter { $0.1 }.map(\.0)
   }
 
   /// 为当前条目建立 `MediaPlayerItem`、片段与队列观察。
