@@ -201,6 +201,20 @@ final class AetherPlayer {
   /// 优先选中文字幕（简体在前）；没有中文字幕时选片源标了默认的字幕轨（与原先 mpv 内核的默认行为相同）。
   static let preferredSubtitleLanguages = ["zh-Hans", "zh"]
 
+  /// 一次载入的选项。抽成生产方法，测试直接断言最终传给引擎的值，而不是只测一句布尔判断。
+  static func makeLoadOptions(
+    matchContentEnabled: Bool,
+    upscalePreference: Bool = PlaybackPreferences.upscalesFullHDVideo
+  ) -> LoadOptions {
+    var options = LoadOptions()
+    options.preferredSubtitleLanguages = preferredSubtitleLanguages
+    options.skipsContainerAttachments = true
+    options.matchContentEnabled = matchContentEnabled
+    // 当前设备用不了时不传：存量偏好可能是 true，而引擎在这样的平台上仍会把它算成「要放大」并切到软件解码。
+    options.upscalesFullHDVideo = UpscaleAvailability.resolved(preference: upscalePreference)
+    return options
+  }
+
   /// 字幕：引擎交来的字幕按播放时间筛出此刻要显示的。
   let subtitles = SubtitlePresentation()
 
@@ -371,12 +385,8 @@ final class AetherPlayer {
         generation: loadGeneration)
       return
     }
-    var options = LoadOptions()
-    options.preferredSubtitleLanguages = Self.preferredSubtitleLanguages
-    options.skipsContainerAttachments = true
-    options.matchContentEnabled = DisplayModeGate.currentDisplay?.isDisplayCriteriaMatchingEnabled ?? true
-    // 当前设备用不了时不传：存量偏好可能是 true，而引擎在这样的平台上仍会把它算成「要放大」并切到软件解码。
-    options.upscalesFullHDVideo = UpscaleAvailability.resolved(preference: PlaybackPreferences.upscalesFullHDVideo)
+    let options = Self.makeLoadOptions(
+      matchContentEnabled: DisplayModeGate.currentDisplay?.isDisplayCriteriaMatchingEnabled ?? true)
     loadTask = Task { [weak self] in
       do {
         try await engine.load(url: url, startPosition: startTime, options: options)

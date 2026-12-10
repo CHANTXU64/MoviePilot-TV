@@ -1,3 +1,4 @@
+import AetherEngine
 import Combine
 import XCTest
 
@@ -299,6 +300,25 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertFalse(UpscaleAvailability.resolved(preference: false, isSupported: false))
     XCTAssertTrue(UpscaleAvailability.resolved(preference: true, isSupported: true))
     XCTAssertFalse(UpscaleAvailability.resolved(preference: false, isSupported: true))
+  }
+
+  /// 载入选项按真实平台门禁决定是否传上采样，并保留字幕与附件的既有设置。
+  /// 有人把 `load()` 里的门禁去掉、直接读偏好时，模拟器上这条会挂。
+  @MainActor
+  func testLoadOptionsCarryUpscalingOnlyWhereTheStageExists() {
+    let options = AetherPlayer.makeLoadOptions(matchContentEnabled: false, upscalePreference: true)
+    #if targetEnvironment(simulator)
+    XCTAssertFalse(options.upscalesFullHDVideo, "模拟器上引擎没有放大阶段，不能把偏好传下去")
+    #else
+    XCTAssertTrue(options.upscalesFullHDVideo)
+    #endif
+    XCTAssertTrue(options.skipsContainerAttachments, "附件读取的既有设置不能丢")
+    XCTAssertEqual(options.preferredSubtitleLanguages, AetherPlayer.preferredSubtitleLanguages)
+    XCTAssertFalse(options.matchContentEnabled)
+
+    let off = AetherPlayer.makeLoadOptions(matchContentEnabled: true, upscalePreference: false)
+    XCTAssertFalse(off.upscalesFullHDVideo)
+    XCTAssertTrue(off.matchContentEnabled)
   }
 
   /// 重新进入「播放设置」时重读上采样偏好，不沿用创建视图模型时读到的旧值。
