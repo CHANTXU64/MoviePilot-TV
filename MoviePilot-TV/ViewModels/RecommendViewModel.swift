@@ -215,6 +215,7 @@ class RecommendViewModel: ObservableObject {
         seenKeys.removeAll()
       }
     )
+    newPaginator.scheduledAutoRetryEnabled = true
     newPaginator.isAutoRetryWakeUpAllowed = isPageActive
     self.paginator = newPaginator
 

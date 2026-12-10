@@ -41,6 +41,8 @@ class CollectionDetailViewModel: ObservableObject {
         seenKeys.removeAll()  // 重置时清空 seenKeys
       }
     )
+    // 网格在错误终态后由分页器按冷却补一次恢复检查。
+    self.paginator.scheduledAutoRetryEnabled = true
     hasLoaded = preparedItems != nil
 
     self.paginator.objectWillChange

@@ -1284,6 +1284,7 @@ final class PaginatorTests: XCTestCase {
     XCTAssertTrue(paginator.hasError)
     XCTAssertFalse(paginator.hasMore)
 
+    paginator.scheduledAutoRetryEnabled = true
     paginator.autoRetryCooldown = 0.05
     await paginator.loadMoreOrRetryAfterError()
     XCTAssertFalse(paginator.hasMore)
@@ -1315,6 +1316,7 @@ final class PaginatorTests: XCTestCase {
     )
 
     await paginator.refresh()
+    paginator.scheduledAutoRetryEnabled = true
     paginator.autoRetryCooldown = 0.05
     for _ in 0..<3 { await paginator.loadMore() }
     XCTAssertFalse(paginator.hasMore)
@@ -1346,6 +1348,7 @@ final class PaginatorTests: XCTestCase {
     )
 
     await paginator.refresh()
+    paginator.scheduledAutoRetryEnabled = true
     paginator.autoRetryCooldown = 0.05
     for _ in 0..<3 { await paginator.loadMore() }
     paginator.isAutoRetryWakeUpAllowed = false
@@ -1353,6 +1356,35 @@ final class PaginatorTests: XCTestCase {
 
     try await Task.sleep(nanoseconds: 300_000_000)
     XCTAssertEqual(probe.cursors.count, atLimit, "页面不活跃时不补请求")
+  }
+
+  /// 未显式启用定时重试的分页器（手动重试的页面）不会在错误终态后补请求。
+  @MainActor
+  func testScheduledAutoRetryIsOffByDefault() async throws {
+    let probe = CursorProbe()
+    let paginator = Paginator<TestItem>(
+      threshold: 1,
+      cursorFetcher: { cursor in
+        probe.cursors.append(cursor)
+        if cursor.page == 1 {
+          return PaginatedBatch(items: (1...3).map { TestItem(id: $0) }, total: 10)
+        }
+        throw TestFailure.expected
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+
+    await paginator.refresh()
+    paginator.autoRetryCooldown = 0.05
+    for _ in 0..<3 { await paginator.loadMore() }
+    XCTAssertFalse(paginator.hasMore)
+    let atLimit = probe.cursors.count
+
+    try await Task.sleep(nanoseconds: 300_000_000)
+    XCTAssertEqual(probe.cursors.count, atLimit, "默认不安排定时重试")
   }
 
   /// 没有错误时手动重试不发请求：成功到底的列表不会被重新打开。

@@ -74,6 +74,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   private var lastAutoRetryAt: Date?
   /// 冷却到期的一次性检查；换列表或取消时停掉。
   private var pendingAutoRetryTask: Task<Void, Never>?
+  /// 是否启用冷却到期的定时自动重试：只有触底自动重试的网格显式开启，手动重试的页面保持关闭。
+  public var scheduledAutoRetryEnabled = false
   /// 定时重试前的页面活动性检查：页面切走或不可交互时由页面侧关掉。
   public var isAutoRetryWakeUpAllowed = true
   private var generation: Int = 0
@@ -297,7 +299,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 冷却到期的一次性检查：用户停在最后一张卡片、不再产生焦点事件时也能恢复一次。
   /// 只排一次；这次再失败就停在错误终态，不会变成后台轮询。取消或换列表时停掉。
   private func scheduleCooldownWakeUp() {
-    guard pendingAutoRetryTask == nil, autoRetryCooldown > 0 else { return }
+    guard scheduledAutoRetryEnabled, pendingAutoRetryTask == nil, autoRetryCooldown > 0 else { return }
     let startGeneration = generation
     let delay = autoRetryCooldown
     pendingAutoRetryTask = Task { @MainActor [weak self] in
@@ -515,7 +517,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
         Logger.error("连续发生 \(consecutiveErrorCount) 次错误，停止后续加载")
         hasMore = false
         NotificationCenter.default.post(name: .paginatorDidReachErrorLimit, object: nil)
-        // 首次进入错误终态就排一次恢复检查：用户停在这里、不再移动焦点时也能恢复。
+        // 首次进入错误终态就排一次恢复检查：只对显式开启定时重试的网格生效。
         scheduleCooldownWakeUp()
       }
     }

@@ -74,6 +74,21 @@ final class ShelfRetryWiringInSourceTests: XCTestCase {
     }
   }
 
+  func testOnlyGridsEnableScheduledAutoRetryInSource() throws {
+    for viewModel in [
+      "RecommendViewModel", "ExploreViewModel", "CollectionDetailViewModel", "PersonDetailViewModel",
+    ] {
+      let source = try Self.source(at: "MoviePilot-TV/ViewModels/\(viewModel).swift")
+      XCTAssertTrue(
+        source.contains("scheduledAutoRetryEnabled = true"),
+        "\(viewModel) 没有显式启用定时自动重试")
+    }
+    let detail = try Self.source(at: "MoviePilot-TV/ViewModels/MediaDetailViewModel.swift")
+    XCTAssertFalse(
+      detail.contains("scheduledAutoRetryEnabled = true"),
+      "详情页应保持手动重试，不启用定时自动重试")
+  }
+
   private static func source(at path: String) throws -> String {
     let testFileURL = URL(fileURLWithPath: #filePath)
     let repositoryRoot = testFileURL.deletingLastPathComponent().deletingLastPathComponent()

@@ -48,6 +48,7 @@ class PersonDetailViewModel: ObservableObject {
         seenKeys.removeAll()  // 重置时清空 seenKeys
       }
     )
+    self.paginator.scheduledAutoRetryEnabled = true
 
     self.paginator.objectWillChange
       .sink { [weak self] _ in

@@ -1123,6 +1123,7 @@ class ExploreViewModel: ObservableObject {
         seenKeys.removeAll()
       }
     )
+    newPaginator.scheduledAutoRetryEnabled = true
     newPaginator.isAutoRetryWakeUpAllowed = isPageActive
     paginator = newPaginator
 
