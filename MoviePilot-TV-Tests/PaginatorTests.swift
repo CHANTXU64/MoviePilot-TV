@@ -98,6 +98,24 @@ private func withTimeout<T: Sendable>(
   }
 }
 
+/// 线程安全的失败提示计数：用于断言「同一轮失败只弹一次」。
+private final class ErrorLimitNoticeProbe: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value = 0
+
+  var count: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return value
+  }
+
+  func record() {
+    lock.lock()
+    value += 1
+    lock.unlock()
+  }
+}
+
 final class PaginatorTests: XCTestCase {
 
   @MainActor
@@ -1123,6 +1141,44 @@ final class PaginatorTests: XCTestCase {
 
     await paginator.loadMoreOrRetryAfterError(paginator.items.last?.id)
     XCTAssertEqual(probe.cursors.count, before + 1, "触底才重试")
+  }
+
+  /// 自动重试每轮只给一次机会：这次也失败就回到停止状态，后续触底不再请求、也不再弹提示。
+  @MainActor
+  func testAutoRetryGivesUpAfterOneAttempt() async throws {
+    let notices = ErrorLimitNoticeProbe()
+    let token = NotificationCenter.default.addObserver(
+      forName: .paginatorDidReachErrorLimit, object: nil, queue: nil
+    ) { _ in notices.record() }
+    defer { NotificationCenter.default.removeObserver(token) }
+
+    let probe = CursorProbe()
+    let paginator = Paginator<TestItem>(
+      threshold: 1,
+      cursorFetcher: { cursor in
+        probe.cursors.append(cursor)
+        throw TestFailure.expected
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+
+    await paginator.refresh()
+    for _ in 0..<3 { await paginator.loadMore() }
+    XCTAssertTrue(paginator.hasError)
+    XCTAssertFalse(paginator.hasMore, "连续失败 3 次后停止加载")
+
+    let beforeAutoRetry = probe.cursors.count
+    await paginator.loadMoreOrRetryAfterError()
+    XCTAssertEqual(probe.cursors.count, beforeAutoRetry + 1, "到上限后自动重试一次")
+    XCTAssertFalse(paginator.hasMore, "自动重试也失败后回到停止状态")
+
+    let afterAutoRetry = probe.cursors.count
+    for _ in 0..<3 { await paginator.loadMoreOrRetryAfterError() }
+    XCTAssertEqual(probe.cursors.count, afterAutoRetry, "只给一次机会，后续触底不再请求")
+    XCTAssertEqual(notices.count, 1, "同一轮失败只弹一次失败提示")
   }
 
   /// 没有错误时手动重试不发请求：成功到底的列表不会被重新打开。

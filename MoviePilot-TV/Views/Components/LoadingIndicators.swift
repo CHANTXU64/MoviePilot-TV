@@ -36,6 +36,11 @@ struct SizedProgressView: View {
   }
 }
 
+/// 行尾槽位宽度：加载指示与重试按钮共用，两者中心重合，切换时行宽不变。
+enum ShelfTailMetrics {
+  static let slotWidth: CGFloat = 160
+}
+
 /// 货架行尾的「加载更多」指示：转圈占一张海报的高度，下面预留卡片文字槽，
 /// 内容到达时行高不跳。详情页与搜索页的多处行尾共用这一种写法。
 struct RowLoadingTail: View {
@@ -44,9 +49,9 @@ struct RowLoadingTail: View {
   var body: some View {
     VStack(spacing: 10) {
       ProgressView()
-        .frame(width: 100, height: height)
+        .frame(width: ShelfTailMetrics.slotWidth, height: height)
       Color.clear
-        .frame(width: 100, height: 44)
+        .frame(width: ShelfTailMetrics.slotWidth, height: 44)
     }
   }
 }
@@ -62,16 +67,16 @@ struct ShelfRetryTail: View {
     VStack(spacing: 10) {
       // 按钮用 overlay 居中放进海报槽：焦点范围仍是标签大小，不随槽位撑大。
       Color.clear
-        .frame(width: 100, height: height)
+        .frame(width: ShelfTailMetrics.slotWidth, height: height)
         .overlay {
           Button(action: onRetry) {
             Label("重试", systemImage: AppSymbol.retry)
           }
-          // 槽位与转圈同宽（100）：按钮居中，标签按自身宽度保持一行，不跟着收缩换行。
+          // 槽位与转圈同宽：按钮居中，标签按自身宽度保持一行，不跟着收缩换行。
           .fixedSize()
         }
       Color.clear
-        .frame(width: 100, height: 44)
+        .frame(width: ShelfTailMetrics.slotWidth, height: 44)
     }
   }
 }

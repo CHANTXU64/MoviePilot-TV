@@ -68,6 +68,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   private let maxDuplicateBatchesTowardTotal: Int = 3
   private var consecutiveErrorCount: Int = 0
   private let maxConsecutiveErrors: Int = 3
+  /// 本轮错误已经用过自动重试：再用就得等下一次成功加载把它清掉。
+  private var usedAutoRetryAfterError = false
   private var generation: Int = 0
   private var inFlightLoadTask: Task<Void, Never>?
   private var inFlightLoadTaskToken: Int = 0
@@ -238,14 +240,21 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 触底加载：连续失败到上限、移动焦点不再自动加载后，下一次触底直接重试。
   ///
   /// 网格没有行尾重试入口，用它代替 `loadMore`。错误态同样只在触底时重试，不会因为焦点
-  /// 落在更早的位置就多请求一次；每次触底最多重发一次，没有后台定时重试。
+  /// 落在更早的位置就多请求一次。
+  ///
+  /// 自动重试每轮只给一次机会：这次也失败就回到停止状态，不会每次触底都重发，也不会
+  /// 反复弹出同一条失败提示。下一次成功加载会重新给它一次机会。
   public func loadMoreOrRetryAfterError(_ currentItemId: ItemType.ID? = nil) async {
     guard hasError, !hasMore else {
       await loadMore(currentItemId)
       return
     }
-    guard reachesLoadThreshold(currentItemId) else { return }
+    guard !usedAutoRetryAfterError, reachesLoadThreshold(currentItemId) else { return }
+    usedAutoRetryAfterError = true
     await retryAfterError()
+    if hasError {
+      hasMore = false
+    }
   }
 
   /// 取消当前数据加载，并让已恢复的旧请求结果失效。
@@ -448,6 +457,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     if lastError != nil {
       lastError = nil
     }
+    usedAutoRetryAfterError = false
   }
 
   private func consumeRestartAfterCancellationIfNeeded(for completedTaskToken: Int) -> Bool {
