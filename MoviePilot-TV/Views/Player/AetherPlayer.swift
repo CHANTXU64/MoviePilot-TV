@@ -101,9 +101,10 @@ nonisolated struct SubtitleSnapshot: Equatable {
   var images: [ImageCue] = []
 
   var isEmpty: Bool { texts.isEmpty && images.isEmpty }
-  /// 此刻能读出来的字幕文字：文字字幕全文，加上图片字幕的识别文字。
+  /// 此刻能读出来的字幕文字：文字字幕全文，加上图片字幕的识别文字；空白串不算可读内容。
   var captionTexts: [String] {
-    texts.map(\.text) + images.compactMap(\.recognizedText)
+    (texts.map(\.text) + images.compactMap(\.recognizedText))
+      .compactMap { $0.nilIfBlank }
   }
 
   /// 读屏和系统字幕上报用的全文。
@@ -398,6 +399,8 @@ final class AetherPlayer {
         generation: loadGeneration)
       return
     }
+    // 读屏状态在载入时取一次：播放中切换不为它重载画面（会打断），
+    // 回前台重建会按当时的系统状态同步（见 `restoreVideo`）。
     let options = Self.makeLoadOptions(
       matchContentEnabled: DisplayModeGate.currentDisplay?.isDisplayCriteriaMatchingEnabled ?? true,
       recognizesBitmapSubtitleText: UIAccessibility.isVoiceOverRunning)
@@ -761,7 +764,11 @@ final class AetherPlayer {
     let restoringGeneration = generation
     Task { [weak self] in
       do {
-        try await engine.reloadAtCurrentPosition(applying: { $0.autoplay = playing })
+        try await engine.reloadAtCurrentPosition(applying: {
+          $0.autoplay = playing
+          // 去了系统设置开关读屏再回来：这次重建顺带把图片字幕识别换成当前状态，不另开一次重建。
+          $0.recognizesBitmapSubtitleText = UIAccessibility.isVoiceOverRunning
+        })
       } catch is CancellationError {
       } catch {
         guard let self, restoringGeneration == self.generation else { return }

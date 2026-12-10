@@ -28,6 +28,10 @@ final class SubtitleAccessibilityTests: XCTestCase {
 
     XCTAssertEqual(snapshot.captionTexts, ["对白", "门上的字"])
     XCTAssertEqual(snapshot.text, "对白\n门上的字")
+
+    snapshot.texts.append(.init(id: 3, spans: [SubtitleSpan(text: "  \n ")], alignment: nil, position: nil))
+    XCTAssertEqual(snapshot.captionTexts, ["对白", "门上的字"], "空白文字 cue 不算可读内容")
+    XCTAssertEqual(snapshot.text, "对白\n门上的字")
   }
 
   /// 没开识别或还没读出来：图片字幕只有画面、没有可读文字，读屏和系统字幕都不该拿到内容。
@@ -38,6 +42,11 @@ final class SubtitleAccessibilityTests: XCTestCase {
     XCTAssertFalse(snapshot.isEmpty, "画面还在，只是没有文字")
     XCTAssertTrue(snapshot.captionTexts.isEmpty)
     XCTAssertTrue(snapshot.text.isEmpty)
+
+    var blank = SubtitleSnapshot()
+    blank.images = [imageCue("  \n ")]
+    XCTAssertTrue(blank.captionTexts.isEmpty, "只有空白的识别结果不算可读内容")
+    XCTAssertTrue(blank.text.isEmpty)
   }
 
   /// 识别结果是后补发布的：文本变了必须算快照变化，否则界面不会重新发布、读屏仍拿到旧内容。
@@ -81,7 +90,6 @@ final class SubtitleAccessibilityTests: XCTestCase {
     XCTAssertEqual(before?.text, "")
 
     presentation.update(cues: cues(text: "门上的字"))
-    presentation.update(time: 1)
     let after = presentation.snapshot
 
     XCTAssertEqual(after?.images.first?.recognizedText, "门上的字")

@@ -44,8 +44,7 @@ struct TextSubtitleReporting: ViewModifier {
     }
 
     private var captionTexts: [String] {
-        (snapshot?.captionTexts ?? [])
-            .compacted(using: \.nilIfBlank)
+        snapshot?.captionTexts ?? []
     }
 
     private func reportVisibleCaptions() {
