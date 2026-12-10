@@ -259,12 +259,14 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     await retryAfterError()
     // 取消分页器（cancel/reset/refresh）都会推进 generation；旧一轮不能改写新一轮的状态。
     // 不判 `Task.isCancelled`：在途任务是非结构化的，外层调用方取消不代表分页器这一轮被取消。
-    // 也不在别的请求在途时改写 hasMore：那会让它成功追加条目后仍被当成到底。
-    guard generation == startGeneration, !isLoading else { return }
+    guard generation == startGeneration else { return }
     if hasError {
-      hasMore = false
-      // 慢超时会吃掉冷却：从这次失败结束时重新计时。
+      // 冷却总是按这次失败重新计时（慢超时也一样）；别的请求在途时只更新冷却，
+      // 不改写它的 hasMore，避免它成功追加条目后仍被当成到底。
       lastAutoRetryAt = Date()
+      if !isLoading {
+        hasMore = false
+      }
     }
   }
 
@@ -413,6 +415,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
         if processor(&self.items, newItems) {
           hasNewContent = true
           duplicateBatchesInARow = 0
+          // 只有真正拿到新内容才算恢复；只收到重复批次不解冻自动重试的冷却。
+          lastAutoRetryAt = nil
         } else {
           duplicateBatchesInARow += 1
         }
@@ -474,7 +478,6 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     if lastError != nil {
       lastError = nil
     }
-    lastAutoRetryAt = nil
   }
 
   private func consumeRestartAfterCancellationIfNeeded(for completedTaskToken: Int) -> Bool {
@@ -510,6 +513,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
       total = nil
     }
     clearErrorState()
+    lastAutoRetryAt = nil
     page = 1
     sourceOffset = 0
     duplicateBatchesInARow = 0
