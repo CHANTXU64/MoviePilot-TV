@@ -62,9 +62,7 @@ private struct RecommendRootContent: View {
           hasError: paginator.hasError,
           onRetry: { paginator.startRefresh() },
           onLoadMore: { newId in
-            Task {
-              await paginator.loadMoreOrRetryAfterError(newId)
-            }
+            paginator.startLoadMoreOrRetryAfterError(newId)
           },
           header: {
             VStack(spacing: 20) {

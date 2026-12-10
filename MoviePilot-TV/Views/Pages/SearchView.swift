@@ -316,7 +316,7 @@ struct UnifiedSearchResult<Header: View>: View {
         onLoadMore: { focusedId in
           Task { await paginator?.loadMore(focusedId) }
         },
-        onRetry: { Task { await paginator?.retryAfterError() } },
+        onRetry: { paginator?.startRetryAfterError() },
         scrollPosition: $scrollPosition,
         onShareTapped: onShareTapped
       )
@@ -393,7 +393,7 @@ struct UnifiedSearchResult<Header: View>: View {
             onLoadMore: { focusedId in
               Task { await viewModel.personPaginator?.loadMore(focusedId) }
             },
-            onRetry: { Task { await viewModel.personPaginator?.retryAfterError() } },
+            onRetry: { viewModel.personPaginator?.startRetryAfterError() },
             scrollPosition: $scrollPosition
           )
           .id("persons")

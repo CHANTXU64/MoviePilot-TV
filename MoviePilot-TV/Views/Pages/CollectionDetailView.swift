@@ -45,9 +45,7 @@ struct CollectionDetailView: View {
       },
       onLoadMore: { currentItem in
         guard allowsRequests else { return }
-        Task {
-          await viewModel.paginator.loadMoreOrRetryAfterError(currentItem)
-        }
+        viewModel.paginator.startLoadMoreOrRetryAfterError(currentItem)
       },
       loadsImages: allowsRequests,
       header: {

@@ -72,6 +72,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 测试可以调小，覆盖「冷却过后恢复」的路径。
   var autoRetryCooldown: TimeInterval = 30
   private var lastAutoRetryAt: Date?
+  /// 冷却到期的一次性检查；换列表或取消时停掉。
+  private var pendingAutoRetryTask: Task<Void, Never>?
   private var generation: Int = 0
   private var inFlightLoadTask: Task<Void, Never>?
   private var inFlightLoadTaskToken: Int = 0
@@ -233,10 +235,25 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 连续失败达到上限后 `hasMore` 会变成 false，移动焦点不再触发请求；网络恢复后需要这个入口。
   /// 只在当前处于错误状态时生效，成功到底时不会多发请求。
   public func retryAfterError() async {
+    await retryAfterError(autoSettle: false)
+  }
+
+  /// 同步创建受代际约束的重试任务：任务真正开始时复核代际，
+  /// 分页器已被替换（换搜索词、换分类）或取消后不再发请求。
+  @discardableResult
+  public func startRetryAfterError() -> Task<Void, Never> {
+    let startGeneration = generation
+    return Task { @MainActor [weak self] in
+      guard let self, self.generation == startGeneration else { return }
+      await self.retryAfterError()
+    }
+  }
+
+  private func retryAfterError(autoSettle: Bool) async {
     guard hasError, !isLoading else { return }
     consecutiveErrorCount = 0
     hasMore = true
-    await runLoadSequence()
+    await runLoadSequence(autoSettle: autoSettle)
   }
 
   /// 触底加载：连续失败到上限、移动焦点不再自动加载后，下一次触底直接重试。
@@ -247,7 +264,6 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 自动重试有冷却：同一次断网不会每次触底都重发，也不会反复弹同一条失败提示；冷却过后
   /// 再触底就能继续，网络恢复后不需要退出页面重进。
   public func loadMoreOrRetryAfterError(_ currentItemId: ItemType.ID? = nil) async {
-    // 自动重试刚结束、状态还没收敛时，别让另一次触底趁在途句柄已释放的间隙抢跑。
     if hasError, autoRetryCoolingDown { return }
     guard hasError, !hasMore else {
       await loadMore(currentItemId)
@@ -256,17 +272,36 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     guard !isLoading, reachesLoadThreshold(currentItemId) else { return }
     let startGeneration = generation
     lastAutoRetryAt = Date()
-    await retryAfterError()
-    // 取消分页器（cancel/reset/refresh）都会推进 generation；旧一轮不能改写新一轮的状态。
-    // 不判 `Task.isCancelled`：在途任务是非结构化的，外层调用方取消不代表分页器这一轮被取消。
+    await retryAfterError(autoSettle: true)
     guard generation == startGeneration else { return }
-    if hasError {
-      // 冷却总是按这次失败重新计时（慢超时也一样）；别的请求在途时只更新冷却，
-      // 不改写它的 hasMore，避免它成功追加条目后仍被当成到底。
-      lastAutoRetryAt = Date()
-      if !isLoading {
-        hasMore = false
-      }
+    if hasError, !hasMore, !isLoading {
+      scheduleCooldownWakeUp()
+    }
+  }
+
+  /// 同步创建受代际约束的触底加载任务：分页器被替换后，排队中的任务不会再启动。
+  @discardableResult
+  public func startLoadMoreOrRetryAfterError(_ currentItemId: ItemType.ID? = nil) -> Task<Void, Never> {
+    let startGeneration = generation
+    return Task { @MainActor [weak self] in
+      guard let self, self.generation == startGeneration else { return }
+      await self.loadMoreOrRetryAfterError(currentItemId)
+    }
+  }
+
+  /// 冷却到期的一次性检查：用户停在最后一张卡片、不再产生焦点事件时也能恢复一次。
+  /// 只排一次；这次再失败就停在错误终态，不会变成后台轮询。取消或换列表时停掉。
+  private func scheduleCooldownWakeUp() {
+    guard pendingAutoRetryTask == nil, autoRetryCooldown > 0 else { return }
+    let startGeneration = generation
+    let delay = autoRetryCooldown
+    pendingAutoRetryTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: .seconds(delay))
+      guard let self, !Task.isCancelled, self.generation == startGeneration else { return }
+      self.pendingAutoRetryTask = nil
+      guard self.hasError, !self.hasMore, !self.isLoading else { return }
+      self.lastAutoRetryAt = Date()
+      await self.retryAfterError(autoSettle: true)
     }
   }
 
@@ -279,6 +314,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 取消当前数据加载，并让已恢复的旧请求结果失效。
   public func cancel() {
     generation += 1
+    pendingAutoRetryTask?.cancel()
+    pendingAutoRetryTask = nil
     pendingRestartLoadTaskToken = nil
     inFlightLoadTask?.cancel()
     inFlightLoadTask = nil
@@ -318,7 +355,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     runningTask.cancel()
   }
 
-  private func startLoadTask() -> (task: Task<Void, Never>, token: Int) {
+  private func startLoadTask(autoSettle: Bool = false) -> (task: Task<Void, Never>, token: Int) {
     if let runningTask = inFlightLoadTask {
       return (runningTask, inFlightLoadTaskToken)
     }
@@ -327,7 +364,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     let token = inFlightLoadTaskToken
     let task = Task { @MainActor [weak self] in
       guard let self else { return }
-      await self.loadNextPage()
+      await self.loadNextPage(autoSettle: autoSettle)
       if self.inFlightLoadTaskToken == token {
         self.inFlightLoadTask = nil
       }
@@ -336,11 +373,11 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     return (task, token)
   }
 
-  private func runLoadSequence() async {
+  private func runLoadSequence(autoSettle: Bool = false) async {
     var restartRounds = 0
 
     while hasMore {
-      let (task, token) = startLoadTask()
+      let (task, token) = startLoadTask(autoSettle: autoSettle)
       await task.value
 
       let shouldRestart = consumeRestartAfterCancellationIfNeeded(for: token)
@@ -359,7 +396,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   // MARK: - 私有核心逻辑
 
   /// 核心加载逻辑。如果可能，获取并处理下一页。
-  private func loadNextPage() async {
+  private func loadNextPage(autoSettle: Bool = false) async {
     guard hasMore, !isLoading else { return }
 
     let currentGeneration = generation
@@ -463,7 +500,12 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
         hasError = true
       }
       lastError = error
-      if consecutiveErrorCount >= maxConsecutiveErrors {
+      if autoSettle {
+        // 自动重试只给一次机会：失败就在执行请求的这个任务里收敛并重新计时，
+        // 不留给外层补写，避免被别的触底请求抢在中间。
+        lastAutoRetryAt = Date()
+        hasMore = false
+      } else if consecutiveErrorCount >= maxConsecutiveErrors {
         Logger.error("连续发生 \(consecutiveErrorCount) 次错误，停止后续加载")
         hasMore = false
         NotificationCenter.default.post(name: .paginatorDidReachErrorLimit, object: nil)
@@ -500,6 +542,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 重置分页器的状态，清除所有项目并重置标志。
   private func reset() {
     generation += 1
+    pendingAutoRetryTask?.cancel()
+    pendingAutoRetryTask = nil
     listIdentity = listIdentity.advanced()
     pendingRestartLoadTaskToken = nil
     inFlightLoadTask?.cancel()

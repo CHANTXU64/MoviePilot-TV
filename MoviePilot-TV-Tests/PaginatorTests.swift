@@ -1237,6 +1237,64 @@ final class PaginatorTests: XCTestCase {
     XCTAssertEqual(paginator.items.map(\.id), [1, 2, 3])
   }
 
+  /// 分页器被替换（换搜索词、换分类）后，排队中的触底任务不再启动。
+  @MainActor
+  func testQueuedAutoRetryDoesNotStartAfterReset() async throws {
+    let probe = CursorProbe()
+    let paginator = Paginator<TestItem>(
+      threshold: 1,
+      cursorFetcher: { cursor in
+        probe.cursors.append(cursor)
+        throw TestFailure.expected
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+
+    let queued = paginator.startLoadMoreOrRetryAfterError()
+    await paginator.refresh()
+    await queued.value
+
+    XCTAssertEqual(probe.cursors.count, 1, "只有新一轮自己的请求，排队任务没有启动")
+  }
+
+  /// 冷却到期的一次性检查：不需要新的焦点事件也能再试一次，而且只试一次。
+  @MainActor
+  func testCooldownWakeUpRetriesOnceWithoutNewFocus() async throws {
+    let probe = CursorProbe()
+    let paginator = Paginator<TestItem>(
+      threshold: 1,
+      cursorFetcher: { cursor in
+        probe.cursors.append(cursor)
+        if cursor.page == 1 {
+          return PaginatedBatch(items: (1...3).map { TestItem(id: $0) }, total: 10)
+        }
+        throw TestFailure.expected
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+
+    await paginator.refresh()
+    for _ in 0..<3 { await paginator.loadMore() }
+    XCTAssertTrue(paginator.hasError)
+    XCTAssertFalse(paginator.hasMore)
+
+    paginator.autoRetryCooldown = 0.05
+    await paginator.loadMoreOrRetryAfterError()
+    XCTAssertFalse(paginator.hasMore)
+    let afterAutoRetry = probe.cursors.count
+
+    try await Task.sleep(nanoseconds: 300_000_000)
+    XCTAssertEqual(probe.cursors.count, afterAutoRetry + 1, "冷却到期自动再试一次")
+    try await Task.sleep(nanoseconds: 300_000_000)
+    XCTAssertEqual(probe.cursors.count, afterAutoRetry + 1, "只试一次，不会变成后台轮询")
+  }
+
   /// 没有错误时手动重试不发请求：成功到底的列表不会被重新打开。
   @MainActor
   func testRetryAfterErrorIgnoresSuccessfulEnd() async {

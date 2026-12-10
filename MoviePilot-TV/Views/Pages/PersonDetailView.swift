@@ -32,7 +32,7 @@ struct PersonDetailView: View {
       hasError: viewModel.paginator.hasError,
       onRetry: { viewModel.paginator.startRefresh() },
       onLoadMore: { currentItem in
-        Task { await viewModel.paginator.loadMoreOrRetryAfterError(currentItem) }
+        viewModel.paginator.startLoadMoreOrRetryAfterError(currentItem)
       },
       header: {
         VStack(alignment: .leading, spacing: 40) {

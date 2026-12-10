@@ -34,8 +34,8 @@ final class ShelfRetryWiringInSourceTests: XCTestCase {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/SearchView.swift")
     XCTAssertTrue(source.contains("ShelfRetryTail(height: 384)"), "媒体结果行没有行尾重试")
     XCTAssertTrue(source.contains("ShelfRetryTail(height: 315)"), "人物结果行没有行尾重试")
-    XCTAssertTrue(source.contains("await paginator?.retryAfterError()"))
-    XCTAssertTrue(source.contains("await viewModel.personPaginator?.retryAfterError()"))
+    XCTAssertTrue(source.contains("paginator?.startRetryAfterError()"))
+    XCTAssertTrue(source.contains("viewModel.personPaginator?.startRetryAfterError()"))
   }
 
   func testGridsRetryAutomaticallyAtTailInSource() throws {
@@ -48,7 +48,7 @@ final class ShelfRetryWiringInSourceTests: XCTestCase {
     for item in expectations {
       let source = try Self.source(at: "MoviePilot-TV/Views/Pages/\(item.page).swift")
       XCTAssertTrue(
-        source.contains("loadMoreOrRetryAfterError"),
+        source.contains("startLoadMoreOrRetryAfterError"),
         "\(item.page) 的网格触底没有走失败自动重试")
       XCTAssertTrue(
         source.contains("hasError: \(item.paginator).hasError"),

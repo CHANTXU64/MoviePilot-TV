@@ -74,7 +74,7 @@ private struct ExploreRootContent: View {
             hasError: paginator.hasError,
             onRetry: { paginator.startRefresh() },
             onLoadMore: { itemId in
-              Task { await paginator.loadMoreOrRetryAfterError(itemId) }
+              paginator.startLoadMoreOrRetryAfterError(itemId)
             },
             header: { headerView },
             contextMenu: { item in
