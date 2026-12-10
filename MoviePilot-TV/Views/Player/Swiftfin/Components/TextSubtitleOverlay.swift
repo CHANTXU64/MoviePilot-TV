@@ -40,7 +40,7 @@ struct TextSubtitleOverlay: View {
             .allowsHitTesting(false)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(snapshot.text)
-            .accessibilityHidden(snapshot.texts.isEmpty)
+            .accessibilityHidden(snapshot.captionTexts.isEmpty)
     }
 }
 

@@ -157,26 +157,6 @@ extension VideoPlayer {
 
             let playbackControls: AnyView
 
-            private var panGestureDirection: Direction {
-                if viewState.canPanZoom {
-                    .all
-                } else {
-                    if viewState.isPresentingSupplement {
-                        .vertical
-                    } else {
-                        if viewState.isPresentingControls {
-                            if viewState.supplements.isEmpty {
-                                []
-                            } else {
-                                Direction.up
-                            }
-                        } else {
-                            .allButDown
-                        }
-                    }
-                }
-            }
-
             var body: some View {
                 Group {
                     OverlayToastView(proxy: viewState.toastProxy) { playbackControls }
@@ -287,8 +267,7 @@ extension VideoPlayer {
                 let extra: CGFloat = if viewState.selectedSupplement?.avoidsBottomSubtitles == true {
                     PlayerPanelLayout.subtitleAvoidanceExtraHeight(
                         in: view.bounds.size,
-                        videoSize: videoSize(),
-                        aspectFillBehavior: viewState.aspectFillBehavior
+                        videoSize: videoSize()
                     )
                 } else {
                     0
@@ -897,11 +876,11 @@ extension VideoPlayer {
             }
         }
 
-        /// 打开字幕延迟面板期间，如果视频尺寸刚读出或画面填充模式改变，同步更新避让高度。
+        /// 打开字幕延迟面板期间，如果视频尺寸刚读出，同步更新避让高度。
         private func observeSubtitleAvoidanceLayout() {
             subtitleAvoidanceObservation = ObservationToken { [weak self] in
-                guard let self else { return (CGSize.zero, ViewState.AspectFillBehavior.fit) }
-                return (self.videoSize(), self.viewState.aspectFillBehavior)
+                guard let self else { return CGSize.zero }
+                return self.videoSize()
             } onChange: { [weak self] _ in
                 guard let self,
                       self.viewState.isPresentingSupplement,

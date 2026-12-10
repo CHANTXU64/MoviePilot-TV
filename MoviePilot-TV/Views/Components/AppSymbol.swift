@@ -139,9 +139,6 @@ nonisolated enum AppSymbol {
   /// 音频、字幕偏移的增减。
   static let decrease = "minus"
   static let increase = "plus"
-  /// 画面放大填满；放大后按钮换成 `aspectFit`，表示恢复原比例。
-  static let aspectFill = "arrow.up.left.and.arrow.down.right"
-  static let aspectFit = "arrow.down.right.and.arrow.up.left"
   static let audioTrack = "speaker.wave.2"
   static let audioOffset = "waveform.path"
   /// 已选字幕；没选字幕时用 `subtitlesOff`。

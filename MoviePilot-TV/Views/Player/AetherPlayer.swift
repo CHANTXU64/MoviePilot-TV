@@ -89,9 +89,11 @@ nonisolated struct SubtitleSnapshot: Equatable {
     let image: CGImage
     /// 在画面里的位置，按画面宽高归一化。
     let frame: CGRect
+    /// 引擎读出的图片字幕文字（读屏和系统字幕上报用）；nil 表示没开识别或还没读出来。
+    let recognizedText: String?
 
     static func == (lhs: ImageCue, rhs: ImageCue) -> Bool {
-      lhs.id == rhs.id && lhs.frame == rhs.frame
+      lhs.id == rhs.id && lhs.frame == rhs.frame && lhs.recognizedText == rhs.recognizedText
     }
   }
 
@@ -99,8 +101,14 @@ nonisolated struct SubtitleSnapshot: Equatable {
   var images: [ImageCue] = []
 
   var isEmpty: Bool { texts.isEmpty && images.isEmpty }
-  /// 文字字幕的全文，读屏和系统字幕上报用。
-  var text: String { texts.map(\.text).joined(separator: "\n") }
+  /// 此刻能读出来的字幕文字：文字字幕全文，加上图片字幕的识别文字；空白串不算可读内容。
+  var captionTexts: [String] {
+    (texts.map(\.text) + images.compactMap(\.recognizedText))
+      .compactMap { $0.nilIfBlank }
+  }
+
+  /// 读屏和系统字幕上报用的全文。
+  var text: String { captionTexts.joined(separator: "\n") }
 }
 
 /// 一段同样式的字幕文字。
@@ -202,8 +210,11 @@ final class AetherPlayer {
   static let preferredSubtitleLanguages = ["zh-Hans", "zh"]
 
   /// 一次载入的选项。抽成生产方法，测试直接断言最终传给引擎的值，而不是只测一句布尔判断。
+  /// `recognizesBitmapSubtitleText`：让引擎把 PGS 等图片字幕识别成文字，供读屏和系统字幕上报使用；
+  /// 由调用方按读屏状态决定，识别在本机跑，不开读屏时不付这份开销。
   static func makeLoadOptions(
     matchContentEnabled: Bool,
+    recognizesBitmapSubtitleText: Bool = false,
     upscalePreference: Bool = PlaybackPreferences.upscalesFullHDVideo,
     losslessAudioPreference: Bool = PlaybackPreferences.losslessSurroundAudio
   ) -> LoadOptions {
@@ -211,6 +222,7 @@ final class AetherPlayer {
     options.preferredSubtitleLanguages = preferredSubtitleLanguages
     options.skipsContainerAttachments = true
     options.matchContentEnabled = matchContentEnabled
+    options.recognizesBitmapSubtitleText = recognizesBitmapSubtitleText
     // 当前设备用不了时不传：存量偏好可能是 true，而引擎在这样的平台上仍会把它算成「要放大」并切到软件解码。
     options.upscalesFullHDVideo = UpscaleAvailability.resolved(preference: upscalePreference)
     options.audioBridgeMode = losslessAudioPreference ? .lossless : .surroundCompat
@@ -387,8 +399,11 @@ final class AetherPlayer {
         generation: loadGeneration)
       return
     }
+    // 读屏状态在载入时取一次：播放中切换不为它重载画面（会打断），
+    // 回前台重建会按当时的系统状态同步（见 `restoreVideo`）。
     let options = Self.makeLoadOptions(
-      matchContentEnabled: DisplayModeGate.currentDisplay?.isDisplayCriteriaMatchingEnabled ?? true)
+      matchContentEnabled: DisplayModeGate.currentDisplay?.isDisplayCriteriaMatchingEnabled ?? true,
+      recognizesBitmapSubtitleText: UIAccessibility.isVoiceOverRunning)
     loadTask = Task { [weak self] in
       do {
         try await engine.load(url: url, startPosition: startTime, options: options)
@@ -749,7 +764,11 @@ final class AetherPlayer {
     let restoringGeneration = generation
     Task { [weak self] in
       do {
-        try await engine.reloadAtCurrentPosition(applying: { $0.autoplay = playing })
+        try await engine.reloadAtCurrentPosition(applying: {
+          $0.autoplay = playing
+          // 去了系统设置开关读屏再回来：这次重建顺带把图片字幕识别换成当前状态，不另开一次重建。
+          $0.recognizesBitmapSubtitleText = UIAccessibility.isVoiceOverRunning
+        })
       } catch is CancellationError {
       } catch {
         guard let self, restoringGeneration == self.generation else { return }
@@ -814,10 +833,12 @@ final class SubtitlePresentation {
       switch cue.content {
       case .text(let text):
         next.texts.append(text)
-      case .image(let id, let image, let position, let canvas):
+      case .image(let id, let image, let position, let canvas, let recognizedText):
         next.images.append(
           SubtitleSnapshot.ImageCue(
-            id: id, image: image, frame: Self.pictureFrame(of: position, canvas: canvas, codedVideo: codedVideoSize)))
+            id: id, image: image,
+            frame: Self.pictureFrame(of: position, canvas: canvas, codedVideo: codedVideoSize),
+            recognizedText: recognizedText))
       }
     }
     let shown = next.isEmpty ? nil : next
@@ -844,7 +865,8 @@ nonisolated struct TimedSubtitle {
   enum Content {
     case text(SubtitleSnapshot.TextCue)
     /// `position` 按字幕画布归一化，`canvas` 是画布的编码像素尺寸（未知时为零）。
-    case image(id: Int, image: CGImage, position: CGRect, canvas: CGSize)
+    /// `recognizedText` 是引擎读出的字幕文字，没开识别或还没读出来时为 nil。
+    case image(id: Int, image: CGImage, position: CGRect, canvas: CGSize, recognizedText: String?)
   }
 
   let start: Double
@@ -853,7 +875,7 @@ nonisolated struct TimedSubtitle {
 }
 
 extension TimedSubtitle {
-  fileprivate init(_ cue: SubtitleCue) {
+  init(_ cue: SubtitleCue) {
     start = cue.startTime
     end = cue.endTime
     switch cue.body {
@@ -868,7 +890,9 @@ extension TimedSubtitle {
           id: cue.id, spans: runs.map(SubtitleSpan.init), alignment: cue.placement?.alignment,
           position: cue.placement?.position))
     case .image(let image):
-      content = .image(id: cue.id, image: image.cgImage, position: image.position, canvas: image.canvasSize)
+      content = .image(
+        id: cue.id, image: image.cgImage, position: image.position, canvas: image.canvasSize,
+        recognizedText: image.recognizedText?.text)
     }
   }
 }

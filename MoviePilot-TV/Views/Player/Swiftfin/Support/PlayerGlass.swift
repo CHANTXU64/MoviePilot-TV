@@ -138,14 +138,13 @@ enum PlayerPanelLayout {
 
     /// 字幕延迟面板按实际视频画面额外撑高的量（点），让面板内容整块抬到有效画面底部的字幕上方。
     ///
-    /// - 全幅 16:9、4:3、填充模式（`.fill`）以及还没读到画面尺寸（`.zero`）时，返回基准量 `subtitleOffsetExtraHeight`。
-    /// - 宽银幕片源（如 2.39:1）在适应画面（`.fit`）下有效画面更矮，字幕按 Apple TV 行为留在有效画面底边内侧
+    /// - 全幅 16:9、4:3 以及还没读到画面尺寸（`.zero`）时，返回基准量 `subtitleOffsetExtraHeight`。
+    /// - 宽银幕片源（如 2.39:1）下有效画面更矮，字幕按 Apple TV 行为留在有效画面底边内侧
     ///   （`TextSubtitleLayer` 距有效画面底边 `SubtitleAnchor.verticalPaddingFraction`），这里把字幕底边相对
     ///   全屏基准多抬出的距离一并加上，使面板底边与两行字幕保持同样的留白；最终容器高度由调用方钳位在可用高度内。
     static func subtitleAvoidanceExtraHeight(
         in viewportSize: CGSize,
-        videoSize: CGSize,
-        aspectFillBehavior: VideoPlayer.ViewState.AspectFillBehavior = .fit
+        videoSize: CGSize
     ) -> CGFloat {
         guard viewportSize.width > 0, viewportSize.height > 0 else {
             return subtitleOffsetExtraHeight
@@ -154,8 +153,7 @@ enum PlayerPanelLayout {
         let bounds = CGRect(origin: .zero, size: viewportSize)
         let videoFrame = VideoPlayer.VideoLayout(
             videoSize: videoSize,
-            viewportSize: viewportSize,
-            behavior: aspectFillBehavior
+            viewportSize: viewportSize
         ).videoFrame(in: bounds)
 
         let baselineSubtitleBottom = viewportSize.height * (1 - SubtitleAnchor.verticalPaddingFraction)

@@ -13,7 +13,6 @@
 
 enum VideoPlayerActionButton: String, CaseIterable, Displayable, Equatable, Identifiable, SystemImageable {
 
-    case aspectFill
     case audio
     case audioOffset
     case pictureInPicture
@@ -28,8 +27,6 @@ enum VideoPlayerActionButton: String, CaseIterable, Displayable, Equatable, Iden
 
     var displayTitle: String {
         switch self {
-        case .aspectFill:
-            L10n.aspectFill
         case .audio:
             L10n.audio
         case .audioOffset:
@@ -61,7 +58,6 @@ enum VideoPlayerActionButton: String, CaseIterable, Displayable, Equatable, Iden
 
     var systemImage: String {
         switch self {
-        case .aspectFill: AppSymbol.aspectFill
         case .audio: AppSymbol.audioTrack
         case .audioOffset: AppSymbol.audioOffset
         case .pictureInPicture: AppSymbol.pictureInPicture
@@ -78,7 +74,6 @@ enum VideoPlayerActionButton: String, CaseIterable, Displayable, Equatable, Iden
 
     var secondarySystemImage: String {
         switch self {
-        case .aspectFill: AppSymbol.aspectFit
         case .pictureInPicture: AppSymbol.exitPictureInPicture
         case .subtitles: AppSymbol.subtitlesOff
         default:
@@ -90,22 +85,4 @@ enum VideoPlayerActionButton: String, CaseIterable, Displayable, Equatable, Iden
         allCases
     }
 
-    static let defaultBarActionButtons: [VideoPlayerActionButton] = {
-        var buttons: [VideoPlayerActionButton] = [
-            .aspectFill,
-            .playPreviousItem,
-            .playNextItem,
-        ]
-        return buttons
-    }()
-
-    static let defaultMenuActionButtons: [VideoPlayerActionButton] = [
-        .audio,
-        .audioOffset,
-        .subtitles,
-        .subtitleOffset,
-        .playbackSpeed,
-        .pictureInPicture,
-        .playbackSettings,
-    ].filter { supportedCases.contains($0) }
 }
