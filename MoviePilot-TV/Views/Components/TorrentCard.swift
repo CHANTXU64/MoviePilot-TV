@@ -188,7 +188,7 @@ struct TorrentCard: View {
       }
       .padding(20)
       .frame(maxWidth: .infinity, alignment: .leading)
-      .textCardFocusAppearance(isFocused: isButtonFocused)
+      .textCardFocusAppearance(isFocused: isButtonFocused, emphasizesFocus: true)
       .opacity(context.isFilteredOut ? 0.6 : 1.0)
       .grayscale(context.isFilteredOut ? 0.7 : 0.0)
       .focusable(true)

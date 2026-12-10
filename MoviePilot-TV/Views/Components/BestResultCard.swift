@@ -67,7 +67,7 @@ struct BestResultCard: View {
       .padding(20)
       .frame(width: 500, alignment: .leading)
     }
-    .buttonStyle(TextCardButtonStyle())
+    .buttonStyle(TextCardButtonStyle(emphasizesFocus: true))
     .focused($isFocused)
     .frame(width: 500, height: 190)
     .animation(.easeInOut(duration: 0.2), value: isFocused)

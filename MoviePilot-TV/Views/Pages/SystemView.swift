@@ -19,6 +19,8 @@ struct SystemView: View {
 
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.topShelfPresentation) private var topShelfPresentation
+  @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+  @AppStorage(FocusEmphasis.storageKey) private var focusEmphasisEnabled = FocusEmphasis.defaultEnabled
   @StateObject private var viewModel: SystemViewModel
   @StateObject private var recommendViewModel: RecommendViewModel
   @StateObject private var topShelfExplore: ExploreViewModel
@@ -536,6 +538,24 @@ struct SystemView: View {
                 .foregroundStyle(.secondary)
             }
           }
+        }
+      }
+
+      section("显示") {
+        if colorSchemeContrast == .increased {
+          // 系统「增强对比度」打开时一直生效，开关关不掉，照「需要 MoviePilot」的写法只说明原因。
+          HStack {
+            Text("聚焦增强显示")
+              .font(.body.bold())
+            Spacer()
+            Text("已随系统「增强对比度」打开")
+              .font(.body.bold())
+              .foregroundStyle(.secondary)
+          }
+        } else {
+          Toggle("聚焦增强显示", isOn: $focusEmphasisEnabled)
+            .font(.body.bold())
+            .focused($focusedItem, equals: .focusEmphasis)
         }
       }
 
@@ -1689,6 +1709,8 @@ struct SystemView: View {
         return "设置应用内播放和首页点击行为。（只影响 TV 端）"
       case .memoryOptimization:
         return memoryOptimizationDescription
+      case .focusEmphasis:
+        return "海报、剧照、搜索结果这些成排的卡片，遥控器停在哪张，就给哪张加一圈白边，更容易看清。系统打开「增强对比度」时会自动加上。"
       case .preloadTMDBDetails:
         return "进入豆瓣、Bangumi 或 AniList 详情页并识别到对应 TMDB 条目后，提前加载其详情，以缩短后续跳转等待时间。（只影响 TV 端）"
       case .defaultOpenTMDBDetail:
@@ -1946,6 +1968,7 @@ enum SystemSettingsFocus: Hashable {
   case losslessSurroundAudio
   case defaultOpenTMDBDetail
   case preloadTMDBDetails
+  case focusEmphasis
   case doubanCommentsInDetail
   case doubanRecommendationsInDetail
   case hardFilter
