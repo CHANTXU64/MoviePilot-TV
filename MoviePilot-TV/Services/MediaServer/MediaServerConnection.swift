@@ -21,7 +21,7 @@ protocol MediaServerConnection: Sendable {
   func items(matching expected: LibraryItemExpectation) async throws -> [ServerMediaItem]
   /// 剧集的全部集（服务器顺序，带外部编号），不含缺失的集。
   func episodes(seriesID: String) async throws -> [ServerMediaItem]
-  /// 读取条目的播放信息并选定版本：`preferredSourceID` 指定时用它，否则取第一个能直连的版本。
+  /// 读取条目的播放信息并选定版本：`preferredSourceID` 指定时用它，否则按服务器的选版本规则（Emby 见 `EmbyDirectPlay.select`）。
   func prepareStream(for item: ServerMediaItem, preferredSourceID: String?) async throws -> PreparedStream
   /// 播放状态上报，让服务器后台显示“正在播放”。
   func report(_ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool)

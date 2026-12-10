@@ -218,17 +218,35 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
   let type: String?
   let codec: String?
   let isDefault: Bool?
+  /// ffprobe 给的编码档次，如 `High`、`High 10`、`Main 10`、`Rext`。
+  let profile: String?
+  let isInterlaced: Bool?
+  /// 画面宽度，选版本时比较分辨率用。
+  let width: Int?
+  /// HDR 类型：`None`、`Hdr10`、`Hdr10Plus`、`HyperLogGamma`、`DolbyVision`，选版本时不让 HDR 被换掉。
+  let extendedVideoType: String?
 
-  init(type: String?, codec: String?, isDefault: Bool? = nil) {
+  init(
+    type: String?, codec: String?, isDefault: Bool? = nil, profile: String? = nil, isInterlaced: Bool? = nil,
+    width: Int? = nil, extendedVideoType: String? = nil
+  ) {
     self.type = type
     self.codec = codec
     self.isDefault = isDefault
+    self.profile = profile
+    self.isInterlaced = isInterlaced
+    self.width = width
+    self.extendedVideoType = extendedVideoType
   }
 
   private enum CodingKeys: String, CodingKey {
     case type = "Type"
     case codec = "Codec"
     case isDefault = "IsDefault"
+    case profile = "Profile"
+    case isInterlaced = "IsInterlaced"
+    case width = "Width"
+    case extendedVideoType = "ExtendedVideoType"
   }
 
   init(from decoder: Decoder) throws {
@@ -236,6 +254,10 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
     type = try? container.decodeIfPresent(String.self, forKey: .type)
     codec = try? container.decodeIfPresent(String.self, forKey: .codec)
     isDefault = try? container.decodeIfPresent(Bool.self, forKey: .isDefault)
+    profile = try? container.decodeIfPresent(String.self, forKey: .profile)
+    isInterlaced = try? container.decodeIfPresent(Bool.self, forKey: .isInterlaced)
+    width = try? container.decodeIfPresent(Int.self, forKey: .width)
+    extendedVideoType = try? container.decodeIfPresent(String.self, forKey: .extendedVideoType)
   }
 }
 
@@ -562,18 +584,81 @@ nonisolated enum EmbyDirectPlay {
 
   typealias Unsupported = PlaybackUnsupported
 
-  /// 取第一个本地文件版本。
+  /// 取第一个本地文件版本。它确定要软件解码时，换成后面同一剪辑、分辨率不低、不丢 HDR、确定能硬件解码的版本；
+  /// 没有这样的版本就仍播第一个。只换同一剪辑，续播位置才对得上；不降分辨率，就不用按机型猜软件解码跟不跟得上。
+  /// 用户在播放界面选过的版本不走这里（见 `prepareStream` 的 `preferredSourceID`）。
   static func select(from sources: [EmbyMediaSource]) -> Result<Selection, Unsupported> {
     var firstReason: Unsupported?
+    var playable: [Selection] = []
     for source in sources {
       switch evaluate(source) {
-      case .success(let selection):
-        return .success(selection)
-      case .failure(let reason):
-        if firstReason == nil { firstReason = reason }
+      case .success(let selection): playable.append(selection)
+      case .failure(let reason): if firstReason == nil { firstReason = reason }
       }
     }
-    return .failure(firstReason ?? .noSource)
+    guard let first = playable.first else { return .failure(firstReason ?? .noSource) }
+    guard videoDecode(of: first.source) == .software else { return .success(first) }
+    let replacement = playable.dropFirst().first {
+      videoDecode(of: $0.source) == .hardware && isSameCut($0.source, as: first.source)
+        && !hasLowerResolution($0.source, than: first.source) && keepsHDR($0.source, of: first.source)
+    }
+    guard let replacement else { return .success(first) }
+    Logger.info("[Playback] 默认版本需要软件解码，改播同一剪辑的硬件解码版本 \(replacement.source.id)")
+    return .success(replacement)
+  }
+
+  enum VideoDecode: Equatable {
+    case hardware
+    case software
+    /// 读不到画面编码，或说不准（VP9 在软件路径上也可能由硬件解码）：既不被换掉，也不拿来顶替。
+    case unknown
+  }
+
+  /// 这个版本的画面在 Apple TV 上怎么解码（按 AetherEngine 7.80 的 docs/formats.md）。
+  /// 只有 H.264 和 HEVC 交给硬件；AV1 在 tvOS 上一律软件解码，VC-1、MPEG-2 等也是。
+  /// H.264 的 High 10 / 4:2:2 / 4:4:4、3D 蓝光 MVC（Stereo High / Multiview High）、隔行 H.264 和 HEVC 的 Rext 同样走软件。
+  static func videoDecode(of source: EmbyMediaSource) -> VideoDecode {
+    guard let video = videoStream(of: source),
+      let codec = video.codec?.trimmingCharacters(in: .whitespaces).lowercased(), !codec.isEmpty
+    else { return .unknown }
+    let profile = video.profile?.lowercased() ?? ""
+    switch codec {
+    case "h264", "avc":
+      let software = video.isInterlaced == true || ["10", "4:2:2", "4:4:4", "stereo", "multiview"].contains { profile.contains($0) }
+      return software ? .software : .hardware
+    case "hevc", "h265":
+      return ["rext", "4:2:2", "4:4:4", "12"].contains { profile.contains($0) } ? .software : .hardware
+    case "vp9":
+      return .unknown
+    default:
+      return .software
+    }
+  }
+
+  /// 片长相差不到 1 分钟才算同一剪辑；任一版本没有片长时不算（加长版和院线版并存时，换版本会让续播位置对不上）。
+  private static func isSameCut(_ candidate: EmbyMediaSource, as original: EmbyMediaSource) -> Bool {
+    guard let a = candidate.runTimeTicks, let b = original.runTimeTicks, a > 0, b > 0 else { return false }
+    return abs(EmbyTicks.seconds(a) - EmbyTicks.seconds(b)) < 60
+  }
+
+  /// 按画面宽度比：电影压制常裁上下黑边，高度不可比。留 5% 余量，两侧裁掉几个像素的压制（如 1916 宽）不算降低。
+  /// 任一版本读不到宽度时按降低处理，不换。
+  private static func hasLowerResolution(_ candidate: EmbyMediaSource, than original: EmbyMediaSource) -> Bool {
+    guard let a = videoStream(of: candidate)?.width, let b = videoStream(of: original)?.width, a > 0, b > 0
+    else { return true }
+    return Double(a) < Double(b) * 0.95
+  }
+
+  /// 原版本是 SDR 时不限；是 HDR 时候选要同一种 HDR。任一版本读不到 HDR 类型时不换（旧版 Emby 没有这个字段）。
+  private static func keepsHDR(_ candidate: EmbyMediaSource, of original: EmbyMediaSource) -> Bool {
+    guard let a = videoStream(of: candidate)?.extendedVideoType?.lowercased(),
+      let b = videoStream(of: original)?.extendedVideoType?.lowercased()
+    else { return false }
+    return b == "none" || a == b
+  }
+
+  private static func videoStream(of source: EmbyMediaSource) -> EmbyMediaStream? {
+    source.mediaStreams.first { $0.type?.lowercased() == "video" }
   }
 
   static func evaluate(_ source: EmbyMediaSource) -> Result<Selection, Unsupported> {
