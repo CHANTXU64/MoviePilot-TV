@@ -8,7 +8,7 @@
 // 本文件改自 Swiftfin：Shared/Views/VideoPlayer/Components/Toolbar/ActionButtons/PlaybackRateActionButton.swift
 // Modifications for MoviePilot-TV are also licensed under MPL-2.0.
 //
-// 修改：可选速率的 Swiftfin 设置项换成常量 `VideoPlayerDefaults.playbackRates`（取 Swiftfin 默认值）；
+// 修改：可选速率的 Swiftfin 设置项换成常量 `VideoPlayerDefaults.playbackRates`；
 // 删掉「自定义」倍速面板，速率只从这组常量里选。
 //
 
@@ -24,8 +24,6 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
         private var mediaSession
 
         var body: some View {
-            @Bindable
-            var mediaSession = mediaSession
             let supportedRates = mediaSession.player?.supportedRates ?? 0.1 ... 5
             let selection = Binding(get: { mediaSession.effectiveRate }, set: { mediaSession.rate = $0 })
 
@@ -37,13 +35,6 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
                     ForEach(rates.filter { supportedRates.contains($0) }, id: \.self) { rate in
                         Text(rate, format: .playbackRate)
                             .tag(rate)
-                    }
-
-                    if !rates.contains(mediaSession.effectiveRate) {
-                        Divider()
-
-                        Text(mediaSession.effectiveRate, format: .playbackRate)
-                            .tag(mediaSession.effectiveRate)
                     }
                 }
             }
