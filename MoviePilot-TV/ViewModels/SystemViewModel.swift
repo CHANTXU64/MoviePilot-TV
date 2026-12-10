@@ -418,6 +418,11 @@ class SystemViewModel: ObservableObject {
     didSet { PlaybackPreferences.setUpscalesFullHDVideo(upscalesFullHDVideo) }
   }
 
+  /// 要转码的蓝光音轨（TrueHD、DTS-HD 等）用无损多声道输出，默认关（见 `PlaybackPreferences.losslessSurroundAudio`）。
+  @Published var losslessSurroundAudio: Bool = PlaybackPreferences.losslessSurroundAudio {
+    didSet { PlaybackPreferences.setLosslessSurroundAudio(losslessSurroundAudio) }
+  }
+
   /// 后端版本是否支持应用内播放。
   var backendSupportsInAppPlayback: Bool {
     InAppPlaybackAvailability.supports(backendVersion: apiService.settings?.BACKEND_VERSION)
@@ -431,6 +436,8 @@ class SystemViewModel: ObservableObject {
     case homeMediaTap
     /// 1080p 上采样到显示尺寸。只在应用内播放可用时才列出：它只作用于应用内播放器。
     case upscalesFullHDVideo
+    /// 无损环绕声。同样只作用于应用内播放器。
+    case losslessSurroundAudio
   }
 
   var playbackSettingRows: [PlaybackSettingRow] {
@@ -438,11 +445,12 @@ class SystemViewModel: ObservableObject {
       backendVersion: apiService.settings?.BACKEND_VERSION, inAppPlaybackEnabled: inAppPlaybackEnabled)
   }
 
-  /// 后端低于 v3.2.6 时只有版本说明，开关打不开；开关关着时，「首页点击行为」和「1080p 上采样」都不显示
-  /// ——两个都只作用于应用内播放器，功能没启用时摆出来没有意义。
+  /// 后端低于 v3.2.6 时只有版本说明，开关打不开；开关关着时，「首页点击行为」「1080p 上采样」「无损环绕声」都不显示
+  /// ——它们都只作用于应用内播放器，功能没启用时摆出来没有意义。
   static func playbackSettingRows(backendVersion: String?, inAppPlaybackEnabled: Bool) -> [PlaybackSettingRow] {
     guard InAppPlaybackAvailability.supports(backendVersion: backendVersion) else { return [.versionRequirement] }
-    return inAppPlaybackEnabled ? [.inAppPlayback, .homeMediaTap, .upscalesFullHDVideo] : [.inAppPlayback]
+    return inAppPlaybackEnabled ? [.inAppPlayback, .homeMediaTap, .upscalesFullHDVideo, .losslessSurroundAudio]
+      : [.inAppPlayback]
   }
 
   @Published private(set) var isCheckingBackendVersion = false
@@ -476,6 +484,8 @@ class SystemViewModel: ObservableObject {
     if homeMediaTapPlaysInApp != homeTap { homeMediaTapPlaysInApp = homeTap }
     let upscales = PlaybackPreferences.upscalesFullHDVideo
     if upscalesFullHDVideo != upscales { upscalesFullHDVideo = upscales }
+    let lossless = PlaybackPreferences.losslessSurroundAudio
+    if losslessSurroundAudio != lossless { losslessSurroundAudio = lossless }
   }
 
   // MARK: - 站点设置

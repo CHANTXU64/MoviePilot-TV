@@ -284,11 +284,11 @@ final class EpisodePlaybackModelTests: XCTestCase {
       SystemViewModel.playbackSettingRows(backendVersion: nil, inAppPlaybackEnabled: true), [.versionRequirement])
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(backendVersion: "v3.2.6", inAppPlaybackEnabled: true),
-      [.inAppPlayback, .homeMediaTap, .upscalesFullHDVideo])
+      [.inAppPlayback, .homeMediaTap, .upscalesFullHDVideo, .losslessSurroundAudio])
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(backendVersion: "v3.2.6", inAppPlaybackEnabled: false),
       [.inAppPlayback],
-      "关掉应用内播放后只留应用内播放开关：首页点击行为和 1080p 上采样都只作用于应用内播放器")
+      "关掉应用内播放后只留应用内播放开关：首页点击行为、1080p 上采样和无损环绕声都只作用于应用内播放器")
   }
 
   /// 上采样只在设备支持且偏好打开时才传给引擎；设备不支持时存量 true 必须被拦住，
@@ -323,6 +323,44 @@ final class EpisodePlaybackModelTests: XCTestCase {
     let off = AetherPlayer.makeLoadOptions(matchContentEnabled: true, upscalePreference: false)
     XCTAssertFalse(off.upscalesFullHDVideo)
     XCTAssertTrue(off.matchContentEnabled)
+  }
+
+  /// 无损环绕声偏好决定引擎转码音轨的输出方式：关时 E-AC-3 5.1（任何音响都有环绕），开时 FLAC 无损 7.1。
+  @MainActor
+  func testLoadOptionsMapLosslessAudioPreferenceToBridgeMode() {
+    XCTAssertEqual(
+      AetherPlayer.makeLoadOptions(matchContentEnabled: true, losslessAudioPreference: false).audioBridgeMode,
+      .surroundCompat)
+    XCTAssertEqual(
+      AetherPlayer.makeLoadOptions(matchContentEnabled: true, losslessAudioPreference: true).audioBridgeMode,
+      .lossless)
+  }
+
+  /// 无损环绕声默认关（老 ARC 音响开了只剩立体声），写入后读得到；重新进入设置页时视图模型重读。
+  @MainActor
+  func testLosslessSurroundAudioPreferenceDefaultsOffAndReloads() {
+    let key = PlaybackPreferences.losslessSurroundAudioKey
+    let original = UserDefaults.standard.object(forKey: key)
+    defer {
+      if let original {
+        UserDefaults.standard.set(original, forKey: key)
+      } else {
+        UserDefaults.standard.removeObject(forKey: key)
+      }
+    }
+    UserDefaults.standard.removeObject(forKey: key)
+    XCTAssertFalse(PlaybackPreferences.losslessSurroundAudio, "默认关闭，老 ARC 音响开了会只剩立体声")
+    XCTAssertEqual(AetherPlayer.makeLoadOptions(matchContentEnabled: true).audioBridgeMode, .surroundCompat)
+
+    let viewModel = SystemViewModel()
+    XCTAssertFalse(viewModel.losslessSurroundAudio)
+    viewModel.losslessSurroundAudio = true
+    XCTAssertTrue(PlaybackPreferences.losslessSurroundAudio, "设置页的开关要写回偏好")
+    XCTAssertEqual(AetherPlayer.makeLoadOptions(matchContentEnabled: true).audioBridgeMode, .lossless)
+
+    UserDefaults.standard.set(false, forKey: key)
+    viewModel.reloadPlaybackSettings()
+    XCTAssertFalse(viewModel.losslessSurroundAudio, "重新进入设置页要读到别处改过的值")
   }
 
   /// 重新进入「播放设置」时重读上采样偏好，不沿用创建视图模型时读到的旧值。

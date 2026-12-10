@@ -488,6 +488,112 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(EmbyDirectPlay.select(from: []), .failure(.noSource))
   }
 
+  /// 默认版本确定要软件解码时，换成同一剪辑、分辨率不低、HDR 类型不变、确定能硬件解码的版本；否则仍播第一个。
+  func testSelectSwapsSoftwareDecodedDefaultForSameCutHardwareVersion() {
+    let twoHours: Int64 = 7200 * 10_000_000
+    func source(
+      _ id: String, video: String?, profile: String? = nil, interlaced: Bool? = nil, width: Int? = 3840,
+      hdr: String? = "None", runtime: Int64? = twoHours, protocol sourceProtocol: String = "File",
+      withoutProfile: Bool = false
+    ) -> EmbyMediaSource {
+      var streams = [EmbyMediaStream(type: "Audio", codec: "aac")]
+      if let video {
+        // 没指定档次时按 Emby 常见值补上：H.264 是 High，HEVC 是 Main。
+        let resolvedProfile = withoutProfile ? nil : profile ?? ["h264": "High", "hevc": "Main"][video]
+        streams.append(
+          EmbyMediaStream(
+            type: "Video", codec: video, profile: resolvedProfile, isInterlaced: interlaced, width: width,
+            extendedVideoType: hdr))
+      }
+      return EmbyMediaSource(
+        id: id, container: "mkv", protocol: sourceProtocol, mediaStreams: streams, runTimeTicks: runtime)
+    }
+    func selected(_ sources: EmbyMediaSource...) -> String? {
+      try? EmbyDirectPlay.select(from: sources).get().source.id
+    }
+
+    // 换：默认版本确定软件解码，后面有同一剪辑、分辨率不低的硬件版本。
+    XCTAssertEqual(selected(source("av1", video: "av1"), source("hevc", video: "hevc", profile: "Main 10")), "hevc")
+    XCTAssertEqual(
+      selected(source("vc1", video: "vc1", width: 1920), source("h264", video: "h264", profile: "High", width: 1920)),
+      "h264")
+    XCTAssertEqual(selected(source("hi10p", video: "h264", profile: "High 10"), source("h264", video: "h264")), "h264")
+    XCTAssertEqual(selected(source("1080i", video: "h264", interlaced: true), source("hevc", video: "hevc")), "hevc")
+    XCTAssertEqual(selected(source("mvc", video: "h264", profile: "Stereo High"), source("hevc", video: "hevc")), "hevc")
+    XCTAssertEqual(
+      selected(source("av1", video: "av1"), source("mvc", video: "h264", profile: "Multiview High"), source("h264", video: "h264")),
+      "h264", "3D MVC 也要软件解码，不拿来顶替")
+    XCTAssertEqual(selected(source("rext", video: "hevc", profile: "Rext"), source("h264", video: "h264")), "h264")
+    XCTAssertEqual(
+      selected(source("av1", video: "av1", runtime: twoHours), source("hevc", video: "hevc", runtime: twoHours + 30 * 10_000_000)),
+      "hevc", "片长差几十秒仍是同一剪辑")
+    XCTAssertEqual(
+      selected(source("av1", video: "av1", width: 1920), source("hevc", video: "hevc", width: 1916)), "hevc",
+      "两侧裁掉几个像素不算降分辨率")
+    XCTAssertEqual(
+      selected(source("av1", video: "av1", hdr: "Hdr10"), source("hevc", video: "hevc", hdr: "Hdr10")), "hevc")
+    XCTAssertEqual(
+      selected(source("av1", video: "av1", hdr: "None"), source("dv", video: "hevc", hdr: "DolbyVision")), "dv",
+      "原版本是 SDR 时不限 HDR 类型")
+    XCTAssertEqual(
+      selected(source("av1", video: "av1"), source("unknown", video: nil), source("hevc", video: "hevc")), "hevc",
+      "读不到编码的版本不拿来顶替，也不挡住后面的硬件版本")
+    XCTAssertEqual(
+      selected(source("av1", video: "av1"), source("no-profile", video: "h264", withoutProfile: true), source("hevc", video: "hevc")),
+      "hevc", "没有档次说不准是不是 Hi10P，不拿来顶替，也不挡住后面的硬件版本")
+    XCTAssertEqual(
+      selected(source("av1", video: "av1"), source("odd", video: "hevc", profile: "Scc"), source("h264", video: "h264")),
+      "h264", "不认得的档次不算硬件")
+
+    // 不换。
+    XCTAssertEqual(
+      selected(source("av1-4k", video: "av1", width: 3840), source("h264-1080", video: "h264", width: 1920)), "av1-4k",
+      "不为硬件解码降分辨率")
+    XCTAssertEqual(
+      selected(source("extended", video: "av1", runtime: 3 * 3600 * 10_000_000), source("theatrical", video: "hevc")),
+      "extended", "片长不同是另一个剪辑，换了续播位置对不上")
+    XCTAssertEqual(
+      selected(source("av1", video: "av1", runtime: nil), source("hevc", video: "hevc")), "av1", "读不到片长不换")
+    XCTAssertEqual(
+      selected(source("av1", video: "av1"), source("hevc", video: "hevc", width: nil)), "av1", "读不到宽度不换")
+    XCTAssertEqual(
+      selected(source("hdr", video: "av1", hdr: "Hdr10"), source("sdr", video: "hevc", hdr: "None")), "hdr",
+      "不为硬件解码丢掉 HDR")
+    XCTAssertEqual(
+      selected(source("dv", video: "av1", hdr: "DolbyVision"), source("hdr10", video: "hevc", hdr: "Hdr10")), "dv",
+      "杜比视界不换成别的 HDR")
+    XCTAssertEqual(
+      selected(source("av1", video: "av1", hdr: nil), source("hevc", video: "hevc")), "av1",
+      "读不到 HDR 类型不换（旧版 Emby）")
+    XCTAssertEqual(
+      selected(source("av1", video: "av1"), source("no-profile", video: "hevc", withoutProfile: true)), "av1",
+      "候选没有档次时不换")
+    XCTAssertEqual(selected(source("av1", video: "av1"), source("vc1", video: "vc1")), "av1", "全都要软件解码时取第一个")
+    XCTAssertEqual(selected(source("hevc", video: "hevc"), source("h264", video: "h264")), "hevc", "默认版本能硬件解码时不动")
+    XCTAssertEqual(selected(source("unknown", video: nil), source("h264", video: "h264")), "unknown", "读不到编码时不动")
+    XCTAssertEqual(selected(source("vp9", video: "vp9"), source("h264", video: "h264")), "vp9")
+    XCTAssertEqual(
+      selected(source("mpeg2", video: "mpeg2video"), source("remote", video: "hevc", protocol: "Http")), "mpeg2",
+      "远程链接不能播，不拿来顶替")
+  }
+
+  /// Emby 播放信息里的编码档次、隔行标记、宽度和 HDR 类型要读出来，选版本靠它们判断 High 10、Rext、隔行、分辨率和 HDR。
+  func testEmbyMediaStreamDecodesProfileAndInterlacing() throws {
+    let json = Data(
+      #"{"Type":"Video","Codec":"h264","Profile":"High 10","IsInterlaced":true,"Width":1920,"ExtendedVideoType":"Hdr10"}"#
+        .utf8)
+    let stream = try JSONDecoder().decode(EmbyMediaStream.self, from: json)
+    XCTAssertEqual(stream.profile, "High 10")
+    XCTAssertEqual(stream.isInterlaced, true)
+    XCTAssertEqual(stream.width, 1920)
+    XCTAssertEqual(stream.extendedVideoType, "Hdr10")
+    let bare = try JSONDecoder().decode(EmbyMediaStream.self, from: Data(#"{"Type":"Video","Codec":"hevc"}"#.utf8))
+    XCTAssertNil(bare.profile)
+    XCTAssertNil(bare.isInterlaced)
+    XCTAssertNil(bare.width)
+    XCTAssertNil(bare.extendedVideoType)
+  }
+
   func testPlayerLogsDropStreamURLAndAPIKey() {
     XCTAssertEqual(
       PlaybackLog.redacted("open https://e/Videos/1/stream.mkv?Static=true&api_key=abc123&DeviceId=d failed"),
@@ -2682,6 +2788,34 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(session.mediaSource.id, "src2")
     XCTAssertEqual(session.streamURL.path, "/Videos/m1/stream.mkv")
     XCTAssertEqual(session.startSeconds, 30)
+    coordinator.endSession(session)
+  }
+
+  /// 从 Emby 的播放信息起播：默认的 AV1 版本换成同一剪辑的 HEVC 版本，版本列表仍保留全部；
+  /// 手动切回 AV1 时播 AV1，不再被换成 HEVC。
+  func testAutoPicksHardwareVersionButManualSwitchKeepsChoice() async throws {
+    let video = #""Type":"Video","Width":3840,"ExtendedVideoType":"None""#
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: "lan.playback-tests.local"))]"
+      $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+      $0.items = ["lan.playback-tests.local|m1": Self.movie()]
+      $0.playbackInfo =
+        #"{"PlaySessionId":"ps1","MediaSources":[{"Id":"av1","Name":"AV1","Container":"mkv","Protocol":"File","RunTimeTicks":72000000000,"MediaStreams":[{\#(video),"Codec":"av1","Profile":"Main"}]},{"Id":"hevc","Name":"HEVC","Container":"mp4","Protocol":"File","RunTimeTicks":71900000000,"MediaStreams":[{\#(video),"Codec":"hevc","Profile":"Main 10"}]}]}"#
+    }
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.mediaSource.id, "hevc", "默认版本要软件解码，换成同一剪辑的硬件版本")
+    XCTAssertEqual(session.streamURL.path, "/Videos/m1/stream.mp4")
+    XCTAssertEqual(session.mediaSources.map(\.id), ["av1", "hevc"], "版本列表仍保留全部，可以手动切回")
+
+    var result: PlaybackCoordinator.SwitchResult?
+    coordinator.switchItem(to: "m1", mediaSourceID: "av1", startPosition: 30, in: session) { result = $0 }
+    await coordinator.switchTaskForTesting?.value
+
+    guard case .switched = result else { return XCTFail("应切回 AV1，实际 \(String(describing: result))") }
+    XCTAssertEqual(session.mediaSource.id, "av1", "手动选的版本不再被换成硬件版本")
+    XCTAssertEqual(session.streamURL.path, "/Videos/m1/stream.mkv")
     coordinator.endSession(session)
   }
 
