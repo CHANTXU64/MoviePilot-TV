@@ -484,14 +484,9 @@ struct SystemView: View {
           .font(.body.bold())
           .focused($focusedItem, equals: .defaultOpenTMDBDetail)
         } else {
-          HStack {
-            Text("默认打开 TMDB 详情")
-              .font(.body.bold())
-            Spacer()
-            Text("需要 MoviePilot \(APIService.mediaMappingMatchMinimumVersion)")
-              .font(.body.bold())
-              .foregroundStyle(.secondary)
-          }
+          backendVersionGatedRow(
+            "默认打开 TMDB 详情", minimumVersion: APIService.mediaMappingMatchMinimumVersion,
+            focus: .defaultOpenTMDBDetail)
         }
 
         Toggle(
@@ -527,31 +522,19 @@ struct SystemView: View {
           .font(.body.bold())
           .focused($focusedItem, equals: .doubanRecommendationsInDetail)
         } else {
-          // 后端版本不够时开关不会生效，照同组「默认打开 TMDB 详情」的写法说明原因。
-          ForEach(["豆瓣短评与影评", "豆瓣推荐"], id: \.self) { title in
-            HStack {
-              Text(title)
-                .font(.body.bold())
-              Spacer()
-              Text("需要 MoviePilot \(DoubanDiscussionAvailability.minimumBackendVersion)")
-                .font(.body.bold())
-                .foregroundStyle(.secondary)
-            }
-          }
+          backendVersionGatedRow(
+            "豆瓣短评与影评", minimumVersion: DoubanDiscussionAvailability.minimumBackendVersion,
+            focus: .doubanCommentsInDetail)
+          backendVersionGatedRow(
+            "豆瓣推荐", minimumVersion: DoubanDiscussionAvailability.minimumBackendVersion,
+            focus: .doubanRecommendationsInDetail)
         }
       }
 
       section("显示") {
         if colorSchemeContrast == .increased {
-          // 系统「增强对比度」打开时一直生效，开关关不掉，照「需要 MoviePilot」的写法只说明原因。
-          HStack {
-            Text("聚焦增强显示")
-              .font(.body.bold())
-            Spacer()
-            Text("已随系统「增强对比度」打开")
-              .font(.body.bold())
-              .foregroundStyle(.secondary)
-          }
+          // 系统「增强对比度」打开时一直生效，开关关不掉。
+          readOnlySettingRow("聚焦增强显示", value: "已随系统打开", focus: .focusEmphasis)
         } else {
           Toggle("聚焦增强显示", isOn: $focusEmphasisEnabled)
             .font(.body.bold())
@@ -1335,13 +1318,9 @@ struct SystemView: View {
             .font(.body.bold())
             .focused($focusedItem, equals: .upscalesFullHDVideo)
           } else {
-            // 禁用的 Toggle 在 tvOS 上既拿不到焦点，样子也和可用时差不多，看不出区别。
-            // 这里改成一行只读设置：右侧直接写清缺什么，聚焦时的说明仍可读。
-            Button {} label: {
-              row("1080P 超分", value: upscaleUnavailableShort, showsDisclosure: false)
-            }
-            .focused($focusedItem, equals: .upscalesFullHDVideo)
-            .accessibilityHint(upscaleUnavailableHint)
+            readOnlySettingRow(
+              "1080P 超分", value: upscaleUnavailableShort, focus: .upscalesFullHDVideo,
+              accessibilityHint: upscaleUnavailableHint)
           }
         case .losslessSurroundAudio:
           Toggle(
@@ -1383,7 +1362,7 @@ struct SystemView: View {
   private var versionRequirementValue: String {
     if viewModel.isCheckingBackendVersion { return "正在检查…" }
     if viewModel.backendVersionCheckFailed { return "检查失败，按下重试" }
-    return "需要 MoviePilot \(InAppPlaybackAvailability.minimumBackendVersion)"
+    return Self.backendVersionRequirement(InAppPlaybackAvailability.minimumBackendVersion)
   }
 
   private var playbackSummary: String {
@@ -1410,6 +1389,34 @@ struct SystemView: View {
           .padding(.horizontal, 10)
       }
     }
+  }
+
+  /// 现在不能切换的开关：一行只读设置，右侧写清原因，仍可聚焦，聚焦时左侧的说明照常显示。
+  /// 不用禁用的 Toggle：tvOS 上它拿不到焦点，样子也和可用时差不多，看不出区别。
+  private func readOnlySettingRow(
+    _ title: String,
+    value: String,
+    focus: SystemSettingsFocus,
+    accessibilityHint: String? = nil
+  ) -> some View {
+    Button {} label: {
+      row(title, value: value)
+    }
+    .focused($focusedItem, equals: focus)
+    .accessibilityHint(accessibilityHint.map(Text.init) ?? Text(verbatim: ""))
+  }
+
+  /// 后端版本不够、开关不会生效的设置：右侧写需要的 MoviePilot 版本，聚焦时左侧仍说明这一项是做什么的。
+  private func backendVersionGatedRow(
+    _ title: String,
+    minimumVersion: String,
+    focus: SystemSettingsFocus
+  ) -> some View {
+    readOnlySettingRow(title, value: Self.backendVersionRequirement(minimumVersion), focus: focus)
+  }
+
+  private static func backendVersionRequirement(_ minimumVersion: String) -> String {
+    "需要 MoviePilot \(minimumVersion)"
   }
 
   private func row(

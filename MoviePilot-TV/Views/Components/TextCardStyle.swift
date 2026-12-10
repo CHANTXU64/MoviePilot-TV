@@ -33,7 +33,7 @@ struct TextCardFocusAppearance: ViewModifier {
     let focusedFill = isEmphasized ? Self.emphasizedFocusedFillOpacity : Self.focusedFillOpacity
     content
       .background(shape.fill(Color.white.opacity(isFocused ? focusedFill : Self.fillOpacity)))
-      .focusEmphasisRing(isFocused: isFocused && emphasizesFocus, cornerRadius: Self.cornerRadius, style: .continuous)
+      .focusEmphasisRing(isActive: isEmphasized, isFocused: isFocused, shape: shape)
       .clipShape(shape)
       .scaleEffect(isFocused ? (isPressed ? Self.pressedScale : Self.focusedScale) : 1)
       .shadow(color: .black.opacity(isFocused ? 0.45 : 0), radius: 24, y: 14)
