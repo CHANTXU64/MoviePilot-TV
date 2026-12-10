@@ -702,7 +702,11 @@ class MediaDetailViewModel: ObservableObject {
   @discardableResult
   func retryShelf<Item: Identifiable>(_ paginator: Paginator<Item>) -> Task<Void, Never>? {
     guard !isPopped else { return nil }
-    return Task { await paginator.retryAfterError() }
+    return Task { @MainActor [weak self] in
+      // 排队期间页面可能已经出栈：那时分页器还没有在途任务，cancelForPop 取消不到它。
+      guard let self, !self.isPopped else { return }
+      await paginator.retryAfterError()
+    }
   }
 
   private static func liveShelfTail<Item: Identifiable>(
@@ -1063,7 +1067,11 @@ class MediaDetailViewModel: ObservableObject {
     guard !isPopped, hasAppliedFullDetail, canLoadDoubanDiscussion, doubanSourceBox.value != nil
     else { return }
     let paginator = doubanPaginator(for: doubanDiscussionKind)
-    Task { await paginator.retryAfterError() }
+    Task { @MainActor [weak self] in
+      // 排队期间页面可能已经出栈：那时分页器还没有在途任务，cancelForPop 取消不到它。
+      guard let self, !self.isPopped else { return }
+      await paginator.retryAfterError()
+    }
   }
 
   private func startDoubanDiscussionIfNeeded(_ kind: DoubanDiscussionEntry.Kind) {

@@ -247,25 +247,31 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 自动重试有冷却：同一次断网不会每次触底都重发，也不会反复弹同一条失败提示；冷却过后
   /// 再触底就能继续，网络恢复后不需要退出页面重进。
   public func loadMoreOrRetryAfterError(_ currentItemId: ItemType.ID? = nil) async {
+    // 自动重试刚结束、状态还没收敛时，别让另一次触底趁在途句柄已释放的间隙抢跑。
+    if hasError, autoRetryCoolingDown { return }
     guard hasError, !hasMore else {
       await loadMore(currentItemId)
       return
     }
     guard !isLoading, reachesLoadThreshold(currentItemId) else { return }
-    if let lastAutoRetryAt, Date().timeIntervalSince(lastAutoRetryAt) < autoRetryCooldown {
-      return
-    }
     let startGeneration = generation
     lastAutoRetryAt = Date()
     await retryAfterError()
     // 取消分页器（cancel/reset/refresh）都会推进 generation；旧一轮不能改写新一轮的状态。
     // 不判 `Task.isCancelled`：在途任务是非结构化的，外层调用方取消不代表分页器这一轮被取消。
-    guard generation == startGeneration else { return }
+    // 也不在别的请求在途时改写 hasMore：那会让它成功追加条目后仍被当成到底。
+    guard generation == startGeneration, !isLoading else { return }
     if hasError {
       hasMore = false
       // 慢超时会吃掉冷却：从这次失败结束时重新计时。
       lastAutoRetryAt = Date()
     }
+  }
+
+  /// 自动重试的冷却期是否还没过。
+  private var autoRetryCoolingDown: Bool {
+    guard let lastAutoRetryAt else { return false }
+    return Date().timeIntervalSince(lastAutoRetryAt) < autoRetryCooldown
   }
 
   /// 取消当前数据加载，并让已恢复的旧请求结果失效。

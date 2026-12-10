@@ -27,6 +27,8 @@ private actor ShelfTailStub {
     counts[key] = 0
   }
 
+  func requestCount(forPath key: String) -> Int { counts[key, default: 0] }
+
   func response(for request: URLRequest) async throws -> ShelfTailStubResponse {
     guard let url = request.url,
       let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
@@ -219,6 +221,38 @@ final class DetailShelfTailTests: XCTestCase {
       viewModel.shelfTail(for: viewModel.recommendPaginator), .loading,
       "重复离场不覆盖冻结值")
     load.cancel()
+  }
+
+  /// 重试已经排队、页面随即出栈：排队的任务开始时必须复核，不能再发请求。
+  func testQueuedRetryDoesNotStartAfterPop() async throws {
+    let service = APIService.isolatedTestingInstance()
+    configureShelfTailSession(service)
+    await ShelfTailURLProtocol.stub.setResponses(
+      [ShelfTailStubResponse(statusCode: 200, body: shelfTailMediaJSON(id: 11, title: "推荐片"))],
+      forPath: shelfTailRecommendPath
+    )
+
+    let media = try decodeShelfTailMedia(json: shelfTailDetailJSON)
+    let viewModel = MediaDetailViewModel(detail: media, apiService: service)
+    viewModel.applyFullDetail(media)
+    await waitUntilShelfTail {
+      viewModel.recommendPaginator.items.count == 1 && !viewModel.recommendPaginator.isLoading
+    }
+
+    await ShelfTailURLProtocol.stub.setResponses(
+      [ShelfTailStubResponse(statusCode: 500, body: "{}")],
+      forPath: shelfTailRecommendPath
+    )
+    for _ in 0..<3 { await viewModel.recommendPaginator.loadMore() }
+    XCTAssertTrue(viewModel.recommendPaginator.hasError)
+
+    let before = await ShelfTailURLProtocol.stub.requestCount(forPath: shelfTailRecommendPath)
+    let retry = viewModel.retryShelf(viewModel.recommendPaginator)
+    viewModel.cancelForPop()
+    await retry?.value
+
+    let after = await ShelfTailURLProtocol.stub.requestCount(forPath: shelfTailRecommendPath)
+    XCTAssertEqual(after, before, "出栈后排队中的重试不能再发请求")
   }
 
   /// 连续失败到上限后行尾给出重试；手动重试能从当前游标继续，出栈后不再发请求。
