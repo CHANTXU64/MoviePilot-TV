@@ -212,10 +212,16 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
         }
       }
 
-      let thresholdIndex = max(0, items.count - threshold)
-      guard itemIndex >= thresholdIndex else { return }
+      guard reachesLoadThreshold(currentItemId) else { return }
     }
     await runLoadSequence()
+  }
+
+  /// 触底判定：当前条目是否落在加载更多的触发区间里；不传 id 视为无条件触发。
+  private func reachesLoadThreshold(_ currentItemId: ItemType.ID?) -> Bool {
+    guard let currentItemId else { return true }
+    guard let itemIndex = items.firstIndex(where: { $0.id == currentItemId }) else { return false }
+    return itemIndex >= max(0, items.count - threshold)
   }
 
   /// 加载更多失败后由用户手动重试：清零连续失败计数，重新允许向后加载。
@@ -231,13 +237,14 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
 
   /// 触底加载：连续失败到上限、移动焦点不再自动加载后，下一次触底直接重试。
   ///
-  /// 网格没有行尾重试入口，用它代替 `loadMore`。每次触底最多重发一次，重试次数由用户的
-  /// 触底操作决定：没有后台定时重试，失败次数清零后重新累计。
+  /// 网格没有行尾重试入口，用它代替 `loadMore`。错误态同样只在触底时重试，不会因为焦点
+  /// 落在更早的位置就多请求一次；每次触底最多重发一次，没有后台定时重试。
   public func loadMoreOrRetryAfterError(_ currentItemId: ItemType.ID? = nil) async {
     guard hasError, !hasMore else {
       await loadMore(currentItemId)
       return
     }
+    guard reachesLoadThreshold(currentItemId) else { return }
     await retryAfterError()
   }
 

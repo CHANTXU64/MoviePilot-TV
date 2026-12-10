@@ -176,8 +176,6 @@ class MediaDetailViewModel: ObservableObject {
   private var frozenDoubanRows: [DoubanDiscussionEntry.Kind: FrozenDoubanRowDisplay] = [:]
   /// 离场后货架行尾的展示状态；键是分页器身份，页面正常时为空。
   private var frozenShelfTails: [GridListIdentity: DetailShelfTail] = [:]
-  /// 行尾冻结只做一次：重复调用 `cancelForPop()` 不能拿取消后的实时值覆盖冻结值。
-  private var didFreezeRowTailsForPop = false
   /// 用户亲手切换过分类后，不再因为短评为空自动改看影评。
   private var hasUserChosenDoubanKind = false
   /// 解析出的豆瓣条目；短评/影评分页器从盒子里读，详情换过条目时整块重来。
@@ -2011,11 +2009,11 @@ class MediaDetailViewModel: ObservableObject {
 
   /// 离场前抄一份行尾展示状态：`cancel()` 之后 `isLoadingMore` 立刻变 false。
   ///
-  /// 页面离场只冻结一次：目标交接替换来源页的分支没有一次性标记，重复调用时不能再用
-  /// 取消后的实时值覆盖冻结值，否则退场帧上的加载指示会被冲成空。
+  /// 用 `isPopped` 做一次性门禁：目标交接替换来源页的分支没有一次性标记，重复调用时不能再用
+  /// 取消后的实时值覆盖冻结值，否则退场帧上的加载指示会被冲成空。调用点必须在
+  /// `isPopped = true` 之前。
   private func freezeRowTailsForPop() {
-    guard !didFreezeRowTailsForPop else { return }
-    didFreezeRowTailsForPop = true
+    guard !isPopped else { return }
     frozenShelfTails = [
       actorsPaginator.listIdentity: Self.liveShelfTail(for: actorsPaginator),
       recommendPaginator.listIdentity: Self.liveShelfTail(for: recommendPaginator),
@@ -2050,13 +2048,14 @@ class MediaDetailViewModel: ObservableObject {
     seriesProgressTask = nil
     seriesProgressLoadID = nil
     seriesProgressReloadPending = false
-    isPopped = true
     relatedContentTask?.cancel()
     relatedContentTask = nil
     relatedContentChildTasks.forEach { $0.cancel() }
     relatedContentChildTasks.removeAll()
     // 转场里还会渲染：先记下五条货架行与豆瓣两行的展示状态，取消分页后尾部指示、重试入口和失败卡都不变。
+    // 冻结用 `isPopped` 做一次性门禁，所以必须排在置位之前。
     freezeRowTailsForPop()
+    isPopped = true
     actorsPaginator.cancel()
     recommendPaginator.cancel()
     similarPaginator.cancel()

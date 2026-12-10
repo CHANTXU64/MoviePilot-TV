@@ -67,7 +67,7 @@ struct ShelfRetryTail: View {
           Button(action: onRetry) {
             Label("重试", systemImage: AppSymbol.retry)
           }
-          // 槽位只有 160 宽：不让按钮跟着收缩换行，标签始终保持一行。
+          // 槽位与转圈同宽（100）：按钮居中，标签按自身宽度保持一行，不跟着收缩换行。
           .fixedSize()
         }
       Color.clear

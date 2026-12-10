@@ -1095,6 +1095,36 @@ final class PaginatorTests: XCTestCase {
     XCTAssertEqual(probe.cursors.count, 6)
   }
 
+  /// 网格错误态下的触底重试也遵守分页器自己的阈值：焦点落在离尾部更远的位置不发请求。
+  @MainActor
+  func testLoadMoreOrRetryAfterErrorHonorsThreshold() async throws {
+    let probe = CursorProbe()
+    let paginator = Paginator<TestItem>(
+      threshold: 2,
+      cursorFetcher: { cursor in
+        probe.cursors.append(cursor)
+        if cursor.page >= 2 { throw TestFailure.expected }
+        return PaginatedBatch(items: (1...3).map { TestItem(id: $0) }, total: 10)
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      }
+    )
+
+    await paginator.refresh()
+    for _ in 0..<3 { await paginator.loadMore() }
+    XCTAssertTrue(paginator.hasError)
+    XCTAssertFalse(paginator.hasMore)
+
+    let before = probe.cursors.count
+    await paginator.loadMoreOrRetryAfterError(paginator.items.first?.id)
+    XCTAssertEqual(probe.cursors.count, before, "离尾部还远，错误态也不重试")
+
+    await paginator.loadMoreOrRetryAfterError(paginator.items.last?.id)
+    XCTAssertEqual(probe.cursors.count, before + 1, "触底才重试")
+  }
+
   /// 没有错误时手动重试不发请求：成功到底的列表不会被重新打开。
   @MainActor
   func testRetryAfterErrorIgnoresSuccessfulEnd() async {

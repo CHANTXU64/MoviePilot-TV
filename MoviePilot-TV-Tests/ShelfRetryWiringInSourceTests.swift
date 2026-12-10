@@ -36,11 +36,23 @@ final class ShelfRetryWiringInSourceTests: XCTestCase {
   }
 
   func testGridsRetryAutomaticallyAtTail() throws {
-    for page in ["RecommendView", "ExploreView", "CollectionDetailView", "PersonDetailView"] {
-      let source = try Self.source(at: "MoviePilot-TV/Views/Pages/\(page).swift")
+    let expectations: [(page: String, paginator: String)] = [
+      ("RecommendView", "paginator"),
+      ("ExploreView", "paginator"),
+      ("CollectionDetailView", "viewModel.paginator"),
+      ("PersonDetailView", "viewModel.paginator"),
+    ]
+    for item in expectations {
+      let source = try Self.source(at: "MoviePilot-TV/Views/Pages/\(item.page).swift")
       XCTAssertTrue(
         source.contains("loadMoreOrRetryAfterError"),
-        "\(page) 的网格触底没有走失败自动重试")
+        "\(item.page) 的网格触底没有走失败自动重试")
+      XCTAssertTrue(
+        source.contains("hasError: \(item.paginator).hasError"),
+        "\(item.page) 没有把首屏失败传进网格")
+      XCTAssertTrue(
+        source.contains("await \(item.paginator).refresh()"),
+        "\(item.page) 的首屏重试没有重新加载")
     }
   }
 
