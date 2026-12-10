@@ -104,6 +104,19 @@ private struct PageManagedImageSurface: UIViewRepresentable {
     )
   }
 
+  /// 图片只填满调用方给的框，不按图片自身尺寸撑大布局：比例和卡片不同的图（如 4:3 的章节截图）
+  /// 否则会把所在的 ZStack 撑高，压在图片上的角标被挤出卡片。
+  func sizeThatFits(
+    _ proposal: ProposedViewSize,
+    uiView _: UIView,
+    context _: UIViewRepresentableContext<PageManagedImageSurface>
+  ) -> CGSize? {
+    guard let width = proposal.width, let height = proposal.height,
+      width.isFinite, height.isFinite
+    else { return nil }
+    return CGSize(width: width, height: height)
+  }
+
   static func dismantleUIView(_ uiView: UIView, coordinator _: Void) {
     let imageView = (uiView as? PageBackdropImageContainer)?.imageView ?? (uiView as? PageManagedImageView)
     imageView?.detach()

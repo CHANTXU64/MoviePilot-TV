@@ -2,7 +2,7 @@ import SwiftUI
 
 /// 图片类卡片（媒体海报、人物、查看全部、单集剧照）共用的聚焦与按下外观。
 ///
-/// - 聚焦：图片放大、阴影浮起、左上高光淡入，弹簧动画。
+/// - 聚焦：图片放大、阴影浮起、左上高光淡入，弹簧动画；「聚焦增强显示」生效时再描一圈白边（`focusEmphasisRing`）。
 /// - 按下：缩回接近原尺寸、阴影变淡、压暗一点，和聚焦区分开。
 /// - 卡片容器挂 `posterCardFocusAnimation`，图片、高光、阴影在同一次弹簧动画里变化。
 /// - 标题聚焦时加宽并下移，用 `posterCardTitleLayout` 统一排版，加宽单独走不回弹的 easeOut
@@ -120,6 +120,7 @@ private struct PosterCardFocusLift: ViewModifier {
         .allowsHitTesting(false)
         .accessibilityHidden(true)
       }
+      .focusEmphasisRing(isFocused: isFocused, cornerRadius: cornerRadius)
       .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
       .brightness(isPressed ? PosterCardFocus.pressedBrightness : 0)
       .shadow(

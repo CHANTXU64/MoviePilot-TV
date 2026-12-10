@@ -1,7 +1,9 @@
 //
 // 播放器「章节」「选集」面板的剧照卡。
 // 16:9 剧照、圆角 20、聚焦放大并投影（同 App 的图片卡，`posterCardFocusLift`）；
-// 剧照左下角一行小字（章节的起点或第几季第几集），剧照下面一行粗体标题，聚焦时标题变亮。卡片和标题下面都不垫底。
+// 剧照左下角一行小字（章节的起点或第几集），剧照下面一行粗体标题，聚焦时标题变亮。卡片和标题下面都不垫底。
+// 正在播的那一项（已选中）在小字前加播放图标（选集还带这一集的已播放进度），标题一直亮着；
+// 和聚焦分开：聚焦是放大、投影（和「聚焦增强显示」的白边），已选中只在卡片里加标记，不受那个开关影响。
 // 没有图（还没加载出来、没有图或加载失败）时，剧照的位置是一块玻璃加图标，与播放界面其他玻璃同一种。
 // 画面不压暗，文字加一层投影，亮画面上也看得清；剧照上的小字另在剧照底部加一层渐变，没图时不加。
 //
@@ -23,11 +25,16 @@ struct StillCard<Item: Poster>: View {
   private var environment
 
   let item: Item
-  /// 剧照左下角的小字：章节的起点，或「第几季第几集」；没有时不显示。
+  /// 剧照左下角的小字：章节的起点，或「第几集」；没有时不显示。
   let badge: String?
   let title: String
   /// 焦点由所在的卡片行管理（行要把默认焦点放在正在播的那一项上）。
   let isFocused: Bool
+  /// 正在播的那一项。焦点移开后仍然标着。
+  var isSelected = false
+  /// 正在播的那一项的已播放进度（0…1），读不出时返回 nil。只在 `isSelected` 时、由剧照角标里的进度条调用，
+  /// 播放位置变化时只重画那根进度条。
+  var selectedProgress: () -> Double? = { nil }
   var stillSize = StillCardLayout.size
   let action: () -> Void
 
@@ -52,7 +59,7 @@ struct StillCard<Item: Poster>: View {
         still
           .posterCardFocusLift(
             isFocused: isFocused, width: stillSize.width, cornerRadius: EpisodeCardLayout.stillCornerRadius)
-        StillCardTitle(title: title, focusProgress: isFocused ? 1 : 0, stillSize: stillSize)
+        StillCardTitle(title: title, focusProgress: isFocused ? 1 : 0, isSelected: isSelected, stillSize: stillSize)
       }
       .frame(width: stillSize.width, alignment: .leading)
       .contentShape(.rect)
@@ -61,6 +68,7 @@ struct StillCard<Item: Poster>: View {
     .focusEffectDisabled()
     .posterCardFocusAnimation(isFocused: isFocused)
     .posterAccessibility(for: item)
+    .accessibilityAddTraits(isSelected ? .isSelected : [])
   }
 
   private var hasLoadedImage: Bool {
@@ -91,7 +99,7 @@ struct StillCard<Item: Poster>: View {
         )
       }
 
-      if let badge {
+      if badge != nil || isSelected {
         if hasLoadedImage {
           // 只铺剧照下半截，越往下越深：亮的剧照上小字也看得清。
           LinearGradient(
@@ -101,14 +109,23 @@ struct StillCard<Item: Poster>: View {
           )
         }
 
-        Text(badge)
-          .font(.caption2.weight(.semibold))
-          .monospacedDigit()
-          .foregroundStyle(.white)
-          .lineLimit(1)
-          .shadow(color: .black.opacity(0.6), radius: 6, y: 1)
-          .padding(.horizontal, 16)
-          .padding(.bottom, 12)
+        HStack(spacing: 10) {
+          if isSelected {
+            Image(systemName: AppSymbol.play)
+              .imageScale(.small)
+            SelectedProgressBar(progress: selectedProgress)
+          }
+          if let badge {
+            Text(badge)
+              .monospacedDigit()
+              .lineLimit(1)
+          }
+        }
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(.white)
+        .shadow(color: .black.opacity(0.6), radius: 6, y: 1)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 12)
       }
     }
     .frame(width: stillSize.width, height: stillSize.height)
@@ -117,10 +134,23 @@ struct StillCard<Item: Poster>: View {
   }
 }
 
+/// 正在播那一项的已播放进度条。播放位置在这里读，位置变化时只重画这根条，不重画整行卡片。
+private struct SelectedProgressBar: View {
+  let progress: () -> Double?
+
+  var body: some View {
+    if let fraction = progress() {
+      PlaybackProgressBar(fraction: fraction)
+    }
+  }
+}
+
 /// 剧照下面的标题，字号、颜色同详情页选集卡（`EpisodeCardText`）的标题，不加聚焦底板。
+/// 正在播的那一项不聚焦时标题也是亮的。
 private struct StillCardTitle: View, Animatable {
   let title: String
   nonisolated var focusProgress: CGFloat
+  let isSelected: Bool
   let stillSize: CGSize
 
   nonisolated var animatableData: CGFloat {
@@ -134,7 +164,7 @@ private struct StillCardTitle: View, Animatable {
   var body: some View {
     Text(title)
       .font(.caption.bold())
-      .foregroundStyle(Color.secondary.mix(with: .primary, by: clampedProgress))
+      .foregroundStyle(Color.secondary.mix(with: .primary, by: isSelected ? 1 : clampedProgress))
       .lineLimit(1, reservesSpace: true)
       .frame(maxWidth: .infinity, alignment: .leading)
       .shadow(color: .black.opacity(0.6), radius: 6, y: 1)

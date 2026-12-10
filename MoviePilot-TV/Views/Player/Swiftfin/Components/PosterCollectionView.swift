@@ -10,7 +10,7 @@
 //
 // 修改：只保留 tvOS 的横排。不用 Swiftfin 的 CollectionHStack，直接用 ScrollView + LazyHStack 排 App 自己的剧照卡
 // （`StillCard`），左右留白与播放界面其他控件对齐；剧照左下角的小字和下面的标题由调用方给。
-// 每次打开面板都滚到正在播的那一项，焦点从上面的标签移下来时也落在它上面。
+// 每次打开面板都滚到正在播的那一项，焦点从上面的标签移下来时也落在它上面；焦点移开后它仍标着「正在播」（见 `StillCard`）。
 // 离标签的留白放在滚动区域外面，滚动区域只和卡片一样高（见 body 里的说明）。
 //
 
@@ -29,6 +29,7 @@ extension VideoPlayer {
         private let currentElementID: Data.Element.ID?
         private let badge: (Data.Element) -> String?
         private let title: (Data.Element) -> String
+        private let currentProgress: () -> Double?
         private let action: (Data.Element) -> Void
 
         init(
@@ -36,12 +37,14 @@ extension VideoPlayer {
             currentElementID: Data.Element.ID?,
             badge: @escaping (Data.Element) -> String?,
             title: @escaping (Data.Element) -> String,
+            currentProgress: @escaping () -> Double? = { nil },
             action: @escaping (Data.Element) -> Void
         ) {
             self.data = data
             self.currentElementID = currentElementID
             self.badge = badge
             self.title = title
+            self.currentProgress = currentProgress
             self.action = action
         }
 
@@ -55,6 +58,8 @@ extension VideoPlayer {
                                 badge: badge(element),
                                 title: title(element),
                                 isFocused: focusedID == element.id,
+                                isSelected: element.id == currentElementID,
+                                selectedProgress: currentProgress,
                                 action: { action(element) }
                             )
                             .focused($focusedID, equals: element.id)

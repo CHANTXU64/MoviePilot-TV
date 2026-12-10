@@ -19,6 +19,8 @@ struct SystemView: View {
 
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.topShelfPresentation) private var topShelfPresentation
+  @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+  @AppStorage(FocusEmphasis.storageKey) private var focusEmphasisEnabled = FocusEmphasis.defaultEnabled
   @StateObject private var viewModel: SystemViewModel
   @StateObject private var recommendViewModel: RecommendViewModel
   @StateObject private var topShelfExplore: ExploreViewModel
@@ -482,14 +484,9 @@ struct SystemView: View {
           .font(.body.bold())
           .focused($focusedItem, equals: .defaultOpenTMDBDetail)
         } else {
-          HStack {
-            Text("默认打开 TMDB 详情")
-              .font(.body.bold())
-            Spacer()
-            Text("需要 MoviePilot \(APIService.mediaMappingMatchMinimumVersion)")
-              .font(.body.bold())
-              .foregroundStyle(.secondary)
-          }
+          backendVersionGatedRow(
+            "默认打开 TMDB 详情", minimumVersion: APIService.mediaMappingMatchMinimumVersion,
+            focus: .defaultOpenTMDBDetail)
         }
 
         Toggle(
@@ -525,17 +522,23 @@ struct SystemView: View {
           .font(.body.bold())
           .focused($focusedItem, equals: .doubanRecommendationsInDetail)
         } else {
-          // 后端版本不够时开关不会生效，照同组「默认打开 TMDB 详情」的写法说明原因。
-          ForEach(["豆瓣短评与影评", "豆瓣推荐"], id: \.self) { title in
-            HStack {
-              Text(title)
-                .font(.body.bold())
-              Spacer()
-              Text("需要 MoviePilot \(DoubanDiscussionAvailability.minimumBackendVersion)")
-                .font(.body.bold())
-                .foregroundStyle(.secondary)
-            }
-          }
+          backendVersionGatedRow(
+            "豆瓣短评与影评", minimumVersion: DoubanDiscussionAvailability.minimumBackendVersion,
+            focus: .doubanCommentsInDetail)
+          backendVersionGatedRow(
+            "豆瓣推荐", minimumVersion: DoubanDiscussionAvailability.minimumBackendVersion,
+            focus: .doubanRecommendationsInDetail)
+        }
+      }
+
+      section("显示") {
+        if colorSchemeContrast == .increased {
+          // 系统「增强对比度」打开时一直生效，开关关不掉。
+          readOnlySettingRow("聚焦增强显示", value: "已随系统打开", focus: .focusEmphasis)
+        } else {
+          Toggle("聚焦增强显示", isOn: $focusEmphasisEnabled)
+            .font(.body.bold())
+            .focused($focusedItem, equals: .focusEmphasis)
         }
       }
 
@@ -1315,13 +1318,9 @@ struct SystemView: View {
             .font(.body.bold())
             .focused($focusedItem, equals: .upscalesFullHDVideo)
           } else {
-            // 禁用的 Toggle 在 tvOS 上既拿不到焦点，样子也和可用时差不多，看不出区别。
-            // 这里改成一行只读设置：右侧直接写清缺什么，聚焦时的说明仍可读。
-            Button {} label: {
-              row("1080P 超分", value: upscaleUnavailableShort, showsDisclosure: false)
-            }
-            .focused($focusedItem, equals: .upscalesFullHDVideo)
-            .accessibilityHint(upscaleUnavailableHint)
+            readOnlySettingRow(
+              "1080P 超分", value: upscaleUnavailableShort, focus: .upscalesFullHDVideo,
+              accessibilityHint: upscaleUnavailableHint)
           }
         case .losslessSurroundAudio:
           Toggle(
@@ -1363,7 +1362,7 @@ struct SystemView: View {
   private var versionRequirementValue: String {
     if viewModel.isCheckingBackendVersion { return "正在检查…" }
     if viewModel.backendVersionCheckFailed { return "检查失败，按下重试" }
-    return "需要 MoviePilot \(InAppPlaybackAvailability.minimumBackendVersion)"
+    return Self.backendVersionRequirement(InAppPlaybackAvailability.minimumBackendVersion)
   }
 
   private var playbackSummary: String {
@@ -1390,6 +1389,34 @@ struct SystemView: View {
           .padding(.horizontal, 10)
       }
     }
+  }
+
+  /// 现在不能切换的开关：一行只读设置，右侧写清原因，仍可聚焦，聚焦时左侧的说明照常显示。
+  /// 不用禁用的 Toggle：tvOS 上它拿不到焦点，样子也和可用时差不多，看不出区别。
+  private func readOnlySettingRow(
+    _ title: String,
+    value: String,
+    focus: SystemSettingsFocus,
+    accessibilityHint: String? = nil
+  ) -> some View {
+    Button {} label: {
+      row(title, value: value)
+    }
+    .focused($focusedItem, equals: focus)
+    .accessibilityHint(accessibilityHint.map(Text.init) ?? Text(verbatim: ""))
+  }
+
+  /// 后端版本不够、开关不会生效的设置：右侧写需要的 MoviePilot 版本，聚焦时左侧仍说明这一项是做什么的。
+  private func backendVersionGatedRow(
+    _ title: String,
+    minimumVersion: String,
+    focus: SystemSettingsFocus
+  ) -> some View {
+    readOnlySettingRow(title, value: Self.backendVersionRequirement(minimumVersion), focus: focus)
+  }
+
+  private static func backendVersionRequirement(_ minimumVersion: String) -> String {
+    "需要 MoviePilot \(minimumVersion)"
   }
 
   private func row(
@@ -1686,17 +1713,19 @@ struct SystemView: View {
       case .episodeTrialRule:
         return "试看一集时，临时订阅使用的站点、规则组和下载设置。按当前账号保存在这台 Apple TV 上。"
       case .playbackSettings:
-        return "设置应用内播放和首页点击行为。（只影响 TV 端）"
+        return "设置应用内播放和首页点击行为。"
       case .memoryOptimization:
         return memoryOptimizationDescription
+      case .focusEmphasis:
+        return "海报、剧照、搜索结果这些成排的卡片，遥控器停在哪张，就给哪张加一圈白边，更容易看清。系统打开「增强对比度」时会自动加上。"
       case .preloadTMDBDetails:
-        return "进入豆瓣、Bangumi 或 AniList 详情页并识别到对应 TMDB 条目后，提前加载其详情，以缩短后续跳转等待时间。（只影响 TV 端）"
+        return "打开豆瓣、Bangumi 或 AniList 的详情页后，提前加载对应的 TMDB 详情。"
       case .defaultOpenTMDBDetail:
-        return "打开豆瓣、Bangumi 或 AniList 条目时，先进入详情页并在加载画面中识别对应的 TMDB 条目；5 秒内没有结果或识别失败时继续显示原来源详情页。长按卡片可选择原来源详情页。（只影响 TV 端）"
+        return "打开豆瓣、Bangumi 或 AniList 的影片时，直接进入对应的 TMDB 详情页，找不到时仍打开原来的页面。长按卡片可以选择打开原来的页面。"
       case .doubanCommentsInDetail:
-        return "在媒体详情页显示豆瓣短评和影评，按当前观看的季显示对应条目的评论；找不到时沿用上一季已显示的评论。从豆瓣卡片打开的 TMDB 详情页，会显示这张卡片对应条目的内容；切到其他季时，是否查找对应条目仍由这个开关决定。普通 TMDB 页两个豆瓣开关都关闭后，也不再显示豆瓣跳转按钮。（只影响 TV 端）"
+        return "在 TMDB 详情页也显示豆瓣上的短评和影评。"
       case .doubanRecommendationsInDetail:
-        return "在媒体详情页显示豆瓣推荐，放在「TMDB推荐」行上面；同一部剧的推荐默认按首次加载的条目显示，切季不换；之后首次切到能直接使用卡片条目的季时，会换成卡片条目一次。首次加载时，当前季能直接使用卡片条目则不受这个开关影响，需要反查时仍由这个开关控制。（只影响 TV 端）"
+        return "在 TMDB 详情页也显示豆瓣推荐的相关影片。"
       case .mediaSourceSelection:
         return "设置聚合搜索默认使用的媒体来源；未选择时沿用 MoviePilot 后端搜索设置。（只影响 TV 端）"
       case .siteSelection:
@@ -1708,9 +1737,9 @@ struct SystemView: View {
       case .softFilter:
         return "在资源搜索结果中，将不符合要求的资源灰置于结果末尾。（只影响 TV 端）"
       case .recommendation:
-        return "设置推荐页显示哪些货架，以及货架的顺序。（只影响 TV 端）"
+        return "设置推荐页显示哪些货架，以及货架的顺序。"
       case .exploreContent:
-        return "设置探索页显示哪些数据源，以及数据源的顺序。（只影响 TV 端）"
+        return "设置探索页显示哪些数据源，以及数据源的顺序。"
       case .topShelfRecommendation:
         return "选择 Apple TV 主屏幕显示的内容。"
       case .connection:
@@ -1755,17 +1784,17 @@ struct SystemView: View {
         let version = apiService.settings?.BACKEND_VERSION ?? "未读取到"
         return "当前 MoviePilot 版本（\(version)）不支持应用内播放，需要 \(InAppPlaybackAvailability.minimumBackendVersion) 及以上。升级后按一下这里重新检查，通过后就能在这里设置。"
       }
-      return "开启后，管理员可以在应用内直接播放 \(MediaServerAdapters.supportedNames) 中的电影和剧集；关闭后详情页和首页都不再提供应用内播放。（只影响 TV 端）"
+      return "开启后，管理员可以在应用内直接播放 \(MediaServerAdapters.supportedNames) 中的电影和剧集；关闭后详情页和首页都不再提供应用内播放。"
     case (.playback, .homeMediaTapPlaysInApp):
-      return "开启后，首页“最近添加”中的电影和剧集点击后直接在应用内播放（剧集从第一集开始）；关闭时跳转媒体服务器 App。长按卡片两种方式都可以选。（只影响 TV 端）"
+      return "开启后，首页“最近添加”中的电影和剧集点击后直接在应用内播放（剧集从第一集开始）；关闭时跳转媒体服务器 App。长按卡片两种方式都可以选。"
     case (.playback, .upscalesFullHDVideo):
       let summary = "把 1080P 影片放大到电视分辨率，画面更清晰。"
       guard UpscaleAvailability.isSupported else {
         return summary + upscaleUnavailableHint
       }
-      return summary + "开启后会换一套解码方式：Apple TV 更耗电，换集时会黑一下，杜比全景声会降成普通环绕声。HDR 片源不受影响。（只影响 TV 端）"
+      return summary + "开启后会换一套解码方式：Apple TV 更耗电，换集时会黑一下，杜比全景声会降成普通环绕声。HDR 片源不受影响。"
     case (.playback, .losslessSurroundAudio):
-      return "蓝光原盘的 TrueHD、DTS-HD 等音轨按无损多声道播放，需要接功放或支持 eARC 的回音壁。音响只支持 ARC 时，打开后会失去环绕声，只剩左右两个声道；不确定请保持关闭。（只影响 TV 端）"
+      return "蓝光原盘的 TrueHD、DTS-HD 等音轨按无损多声道播放，需要接功放或支持 eARC 的回音壁。音响只支持 ARC 时，打开后会失去环绕声，只剩左右两个声道；不确定请保持关闭。"
     case (.memoryOptimization, .memoryOptimizationMode(let mode)):
       return memoryOptimizationModeDescription(for: mode)
     case (.connection, .relogin):
@@ -1802,28 +1831,28 @@ struct SystemView: View {
     case .topShelfExplore, .topShelfExploreSources, .topShelfExploreField:
       return "按这套探索条件更新主屏内容。保存后生效，不影响探索页的筛选。"
     case .recommendation:
-      return "设置推荐页显示哪些货架，以及货架的顺序。选「调整顺序」后，按一下拿起一行，上下滑动移动，再按一下放下。（只影响 TV 端）"
+      return "设置推荐页显示哪些货架，以及货架的顺序。选「调整顺序」后，按一下拿起一行，上下滑动移动，再按一下放下。"
     case .exploreContent:
-      return "设置探索页显示哪些数据源，以及数据源的顺序。选「调整顺序」后，按一下拿起一行，上下滑动移动，再按一下放下。（只影响 TV 端）"
+      return "设置探索页显示哪些数据源，以及数据源的顺序。选「调整顺序」后，按一下拿起一行，上下滑动移动，再按一下放下。"
     case .playback:
-      return "设置应用内播放。（只影响 TV 端）"
+      return "设置应用内播放。"
     }
   }
 
   private static let licensesDescription = "查看本应用使用的开源软件和它们的许可。"
 
   private var memoryOptimizationDescription: String {
-    "开启后，及时释放暂时看不到的图片，减少内存占用。往回滚动或返回页面时，图片可能需要重新加载。（只影响 TV 端）"
+    "开启后，及时释放暂时看不到的图片，减少内存占用。往回滚动或返回页面时，图片可能需要重新加载。"
   }
 
   private func memoryOptimizationModeDescription(for mode: MemoryOptimizationMode) -> String {
     switch mode {
     case .automatic:
-      return "能在应用内播放时关闭，让浏览更流畅；其他情况下开启。（只影响 TV 端）"
+      return "能在应用内播放时关闭，让浏览更流畅；其他情况下开启。"
     case .enabled:
       return memoryOptimizationDescription
     case .disabled:
-      return "保留已加载的图片，滚动和返回页面更流畅，但占用更多内存。（只影响 TV 端）"
+      return "保留已加载的图片，滚动和返回页面更流畅，但占用更多内存。"
     }
   }
 
@@ -1946,6 +1975,7 @@ enum SystemSettingsFocus: Hashable {
   case losslessSurroundAudio
   case defaultOpenTMDBDetail
   case preloadTMDBDetails
+  case focusEmphasis
   case doubanCommentsInDetail
   case doubanRecommendationsInDetail
   case hardFilter

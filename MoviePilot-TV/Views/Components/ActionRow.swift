@@ -213,6 +213,8 @@ struct ActionRow<Content: View, ProgressBar: View>: View {
       )
       .focused($focusedField, equals: .content)
       .background(Color.white.opacity(0.1))
+      // 下载、整理记录一行行长得很像：「聚焦增强显示」时聚焦的那行描白边。
+      .focusEmphasisRing(isFocused: isContentFocused, cornerRadius: cornerRadius)
       .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
       // 自定义阴影效果：
       // 由于 content 背景是半透明的，原生的 .shadow 效果不佳。
