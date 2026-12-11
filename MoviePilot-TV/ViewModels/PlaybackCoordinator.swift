@@ -1,6 +1,5 @@
 import Combine
 import Foundation
-import UIKit
 
 /// 刚播完的是哪部片：详情页据此判断要不要重读观看进度（见 `PlaybackCoordinator.watchStateUpdates`）。
 nonisolated struct WatchStateChange: Equatable, Sendable {
@@ -146,7 +145,8 @@ struct PreparedPlayback {
   }
 
   var item: ServerMediaItem { stream.item }
-  var streamURL: URL { stream.streamURL }
+  /// 首选路由的地址；按非地址方式读取时为 nil。播放流程读载荷，测试用它核对起播地址。
+  var streamURL: URL? { stream.primary.payload.url }
 
   /// 播放界面显示的信息：MoviePilot 的为准，缺的项用媒体服务器的。
   var metadata: PlaybackMetadata {
@@ -962,7 +962,15 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     let userName = apiService.currentOrStoredUserName
     func refresh(_ scope: MediaLibraryRefreshScope, on server: MediaServerConf) async {
       do {
-        try await withConnection(to: server, preferredUserName: userName) { try await $0.refreshLibrary(scope) }
+        let refreshed = try await withConnection(to: server, preferredUserName: userName) { connection -> Bool in
+          guard let library = Self.libraryManager(connection) else { return false }
+          try await library.refreshLibrary(scope)
+          return true
+        }
+        guard refreshed else {
+          Logger.warning("[Playback] “\(server.name)”不支持叫它入库，跳过")
+          return
+        }
         Logger.info("[Playback] 已叫“\(server.name)”入库（\(Self.describe(scope))）")
       } catch {
         guard !(error is CancellationError) else { return }
@@ -999,7 +1007,15 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     var libraries: [(server: MediaServerConf, id: String)] = []
     for server in reached {
       do {
-        let folders = try await withConnection(to: server, preferredUserName: userName) { try await $0.libraryFolders() }
+        let folders = try await withConnection(to: server, preferredUserName: userName) {
+          connection -> [MediaLibraryFolder]? in
+          guard let library = Self.libraryManager(connection) else { return nil }
+          return try await library.libraryFolders()
+        }
+        guard let folders else {
+          Logger.warning("[Playback] “\(server.name)”不支持读取媒体库，跳过按媒体库刷新")
+          continue
+        }
         if let id = MediaLibraryScan.library(for: file, in: folders) { libraries.append((server, id)) }
       } catch {
         guard !(error is CancellationError), !Task.isCancelled else { return }
@@ -1019,6 +1035,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     case .library: "所在的媒体库"
     case .all: "整个库"
     }
+  }
+
+  /// 这台服务器能不能管理媒体库（列库、刷新）。不能时按“这台不支持”处理，不当成播放失败。
+  private static func libraryManager(_ connection: any MediaServerConnection) -> (any MediaLibraryManaging)? {
+    connection as? any MediaLibraryManaging
   }
 
   /// 一台服务器上这部剧的集索引；取消时为 nil。失败的说明已写明服务器和那一步（见 `MediaServerError`）。
@@ -1305,9 +1326,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     let stored = storedLibraryProfiles(for: connection)
     if let stored, stored.isFresh {
       profiles = stored.profiles
-    } else {
+    } else if let library = Self.libraryManager(connection) {
       do {
-        profiles = try await connection.libraryProfiles()
+        profiles = try await library.libraryProfiles()
         guard !isTornDown, !Task.isCancelled else { return true }
         libraryProfiles[Self.profileKey(connection)] = (profiles, now())
       } catch {
@@ -1320,6 +1341,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         }
         profiles = stored.profiles
       }
+    } else {
+      Logger.warning("[Playback] “\(connection.serverName)”不支持读取媒体库配置，不用单集外部编号和标题核实")
+      guard let stored else { return false }
+      profiles = stored.profiles
     }
     let independent = MediaLibraryProfile.independentFiles(episodes, in: profiles)
     guard
@@ -2386,608 +2411,3 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 }
 
-/// 同时探测多个候选，按给定顺序优先：排在前面的连通即用；后面的先连通时，再给前面仍在探测的候选一段宽限，
-/// 到时取已连通里最靠前的。全部失败时返回各候选的错误。
-nonisolated enum PreferredReachability {
-  struct Failures: Error {
-    let errors: [any Error]
-  }
-
-  private enum ProbeState {
-    case pending
-    case reachable
-    case failed(any Error)
-  }
-
-  private enum Event: Sendable {
-    case probed(Int, (any Error)?)
-    case graceElapsed
-  }
-
-  static func first<Candidate: Sendable>(
-    of candidates: [Candidate], grace: Duration,
-    probe: @escaping @Sendable (Candidate) async throws -> Void
-  ) async -> Result<Candidate, Failures> {
-    await withTaskGroup(of: Event.self) { group in
-      for (index, candidate) in candidates.enumerated() {
-        group.addTask {
-          do {
-            try await probe(candidate)
-            return .probed(index, nil)
-          } catch {
-            return .probed(index, error)
-          }
-        }
-      }
-      var states = [ProbeState](repeating: .pending, count: candidates.count)
-      var isGraceStarted = false
-      var isGraceElapsed = false
-      while let event = await group.next() {
-        switch event {
-        case .probed(let index, .none): states[index] = .reachable
-        case .probed(let index, .some(let error)): states[index] = .failed(error)
-        case .graceElapsed: isGraceElapsed = true
-        }
-        var waitsForEarlier = false
-        scan: for (index, state) in states.enumerated() {
-          switch state {
-          case .pending:
-            waitsForEarlier = true
-          case .failed:
-            continue
-          case .reachable:
-            if !waitsForEarlier || isGraceElapsed {
-              group.cancelAll()
-              return .success(candidates[index])
-            }
-            if !isGraceStarted {
-              isGraceStarted = true
-              group.addTask {
-                try? await Task.sleep(for: grace)
-                return .graceElapsed
-              }
-            }
-            break scan
-          }
-        }
-      }
-      return .failure(
-        Failures(
-          errors: states.compactMap {
-            guard case .failed(let error) = $0 else { return nil }
-            return error
-          }))
-    }
-  }
-}
-
-/// 一次全屏播放：持有播放器（`AetherPlayer`），负责起播位置、进度上报和收尾。播放中换集、换版本只替换条目，界面不重新弹出。
-/// `stop()` 可重复调用。
-@MainActor
-final class PlaybackSession: Identifiable {
-  // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
-  nonisolated deinit {}
-
-  static let progressInterval: Double = 10
-  private static let minimumPlaybackAfterSeek: Double = 10
-
-  private enum ViewingState {
-    case watching
-    case afterSeek(firstPlayingPosition: Double?)
-  }
-
-  let id = UUID()
-  /// 在播放界面出现时创建，未展示就不启动解码。
-  private(set) var player: AetherPlayer?
-  /// 当前条目已经记进日志的 FFmpeg 警告和错误条数（见 `recordEngineLog`）。
-  private var loggedEngineMessages = 0
-  /// 登记给引擎在系统日志里遮盖的值（见 `PlaybackEngineLog.register`），换条目或停止时注销。
-  private var registeredLogSecrets: [String] = []
-  /// 播放出错时回调提示文字。正常播完由播放界面处理（自动播下一集或退出）。
-  var onFailure: ((String) -> Void)?
-  /// 按集播放时，播放界面的队列从这里取上一集、下一集和同季列表。
-  weak var episodeQueue: (any EpisodeQueueProviding)?
-
-  private var prepared: PreparedPlayback
-  private var startPosition: Double
-  private var confirmedPosition: Double?
-  private var viewingState: ViewingState = .watching
-  /// 当前条目已交给播放器；换条目后等播放界面再次调用 `start()`。
-  private var isItemLoaded = false
-  private(set) var isStopped = false
-  private var lastReportedPause = false
-  private var playerObservation: AnyCancellable?
-  private var progressTask: Task<Void, Never>?
-  /// 开始、进度、停止和观看进度写回都排进协调器的队列，按顺序发送，见 `PlaybackReporter`。
-  private let reporter: PlaybackReporter
-
-  init(prepared: PreparedPlayback, startPosition: Double, reporter: PlaybackReporter) {
-    self.prepared = prepared
-    self.startPosition = startPosition
-    self.reporter = reporter
-  }
-
-  /// 直连原文件的地址，可能含密钥，不得写入日志。
-  var streamURL: URL { prepared.streamURL }
-  var titles: (primary: String, secondary: String?) { prepared.titles }
-  /// 以下供播放界面的信息、章节、队列等面板使用。
-  var playback: PreparedPlayback { prepared }
-  var connection: any MediaServerConnection { prepared.connection }
-  var userID: String { prepared.connection.userID }
-  var item: ServerMediaItem { prepared.item }
-  var episode: QueuedEpisode? { prepared.episode }
-  var mediaSource: ServerMediaSource { prepared.stream.source }
-  var mediaSources: [ServerMediaSource] { prepared.stream.sources }
-  var startSeconds: Double { startPosition }
-
-  func makePlayer() -> AetherPlayer {
-    if let player { return player }
-    let player = AetherPlayer()
-    self.player = player
-    return player
-  }
-
-  /// 测试用：在播放界面建立前换成由测试替身驱动的播放器（见 `AetherPlayer.init(signalsForTesting:)`）。
-  func usePlayerForTesting(_ player: AetherPlayer) {
-    precondition(self.player == nil, "播放器已经建立")
-    self.player = player
-  }
-
-  /// FFmpeg 的警告和错误写进日志：播放失败时看得出卡在哪一步，比如读不到数据、解不了码。
-  /// 解码出错时可能每帧都报，每个条目只记前 `engineLogLimit` 条。流地址和密钥照常隐去。测试也直接调用它模拟引擎。
-  /// MKV 里用 zlib 压缩的字幕轨会让 FFmpeg 报 `Unsupported encoding type`（这版 FFmpeg 没编 zlib），但引擎
-  /// 自己解压这类字幕包（AetherEngine `EmbeddedSubtitleDecoder`），字幕照常显示；这行只进日志，不作为失败原因。
-  func recordEngineLog(_ line: String) {
-    guard !isStopped else { return }
-    guard loggedEngineMessages < Self.engineLogLimit else { return }
-    loggedEngineMessages += 1
-    let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
-    Logger.warning("[Playback] ffmpeg \(PlaybackLog.redacted(text))")
-    if loggedEngineMessages == Self.engineLogLimit {
-      Logger.warning("[Playback] FFmpeg 在这个条目上已经记了 \(Self.engineLogLimit) 条警告和错误，后面的不再记")
-    }
-  }
-
-  static let engineLogLimit = 50
-
-  private var currentSeconds: Double {
-    Self.reportedPosition(confirmed: confirmedPosition, startPosition: startPosition)
-  }
-
-  /// 首帧前退出时，继续使用起播位置作为观看进度。
-  nonisolated static func reportedPosition(confirmed: Double?, startPosition: Double) -> Double {
-    let seconds = confirmed ?? startPosition
-    return seconds.isFinite ? max(0, seconds) : 0
-  }
-
-  /// 起播当前条目：播放界面出现时，以及换条目后各调用一次。
-  func start() {
-    guard !isStopped, !isItemLoaded else { return }
-    let player = makePlayer()
-    if playerObservation == nil { observe(player) }
-    PlaybackEngineLog.attach(self)
-    PlaybackEngineLog.unregister(registeredLogSecrets)
-    registeredLogSecrets = PlaybackEngineLog.register(secretsIn: streamURL)
-    player.load(streamURL, startTime: startPosition > 0 ? startPosition : nil)
-    guard !isStopped else { return }
-    itemDidLoad()
-  }
-
-  /// 当前条目已交给播放器：上报开始，之后的暂停、进度和停止也要上报。
-  private func itemDidLoad() {
-    isItemLoaded = true
-    report(.start, isPaused: false, position: startPosition)
-  }
-
-  /// 测试用：不启动播放器，直接进入条目已交给播放器之后的上报流程。
-  func itemDidLoadForTesting() { itemDidLoad() }
-
-  /// 换成另一集或另一个版本：当前条目照常上报停止并保存进度，新条目等播放界面调用 `start()` 后起播。
-  /// 电视保持当前显示模式；播放器交给下一次载入原位替换，旧画面保留到新条目就绪，不出现黑帧。
-  func replaceItem(with next: PreparedPlayback, startPosition: Double) {
-    guard !isStopped else { return }
-    endCurrentItem()
-    player?.handOverForItemReplacement()
-    loggedEngineMessages = 0
-    prepared = next
-    self.startPosition = startPosition
-    confirmedPosition = nil
-    viewingState = .watching
-    lastReportedPause = false
-  }
-
-  func stop() {
-    guard !isStopped else { return }
-    isStopped = true
-    endCurrentItem()
-    playerObservation = nil
-    progressTask?.cancel()
-    progressTask = nil
-    player?.stop()
-    PlaybackEngineLog.detach(self)
-    PlaybackEngineLog.unregister(registeredLogSecrets)
-    registeredLogSecrets = []
-    onFailure = nil
-  }
-
-  /// 上报当前条目停止并保存观看进度；位置和时长须在播放器停止前读取。
-  private func endCurrentItem() {
-    guard isItemLoaded else { return }
-    isItemLoaded = false
-    let position = currentSeconds
-    let ending = EndedItem(stream: prepared.stream, positionSeconds: position, progress: watchProgress(at: position))
-    let connection = prepared.connection
-    reporter.enqueue(.finish, for: reportedItem) { await Self.finishItem(ending, connection: connection) }
-  }
-
-  /// 不结束播放，只写回当前条目的观看进度（App 离开前台时）。
-  func saveProgress() {
-    guard !isStopped, isItemLoaded else { return }
-    let progress = watchProgress(at: currentSeconds)
-    let connection = prepared.connection
-    reporter.enqueue(.saveProgress, for: reportedItem) {
-      await Self.saveWatchProgress(progress, connection: connection)
-    }
-  }
-
-  private var reportedItem: PlaybackReporter.Item {
-    PlaybackReporter.Item(
-      server: prepared.connection.reportingServer, userID: prepared.connection.userID, itemID: prepared.item.id)
-  }
-
-  /// 停在 `position` 时要写回的观看进度（测试也直接调用：测试里播放器不会真的播到这个位置）。
-  func watchProgress(at position: Double) -> WatchProgress {
-    let duration = prepared.durationSeconds(playerSeconds: player?.duration)
-    let completion = completionSeconds(duration: duration)
-    // 从服务端记录的片尾位置续播时，按通常的 90% 判定，避免一打开就清掉续播点。
-    let hasReachedCredits = completion.map { startPosition < $0 && position >= $0 } ?? false
-    return WatchProgress(
-      itemID: prepared.item.id,
-      completed: hasReachedCredits || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration),
-      positionSeconds: position,
-      playedAt: Date())
-  }
-
-  private func completionSeconds(duration: Double?) -> Double? {
-    PlaybackResumePolicy.completionSeconds(
-      durationSeconds: duration, creditsStartSeconds: prepared.stream.source.creditsStartSeconds)
-  }
-
-  private func confirmViewingPosition(_ position: Double, isPlaying: Bool) {
-    if case .afterSeek(let firstPlayingPosition) = viewingState {
-      guard isPlaying else { return }
-      // 跳转后连续播满一小段才采用新位置，落在片尾里也一样：跳到片尾看几秒就退出、拖到最后几秒直接播完，
-      // 都保留跳转前的进度；跳过尾声后接着看下去（含看完片尾）照常算看完。
-      let first = min(firstPlayingPosition ?? position, position)
-      guard position - first >= Self.minimumPlaybackAfterSeek else {
-        viewingState = .afterSeek(firstPlayingPosition: first)
-        return
-      }
-      viewingState = .watching
-    }
-    confirmedPosition = position
-  }
-
-  // MARK: - 播放器
-
-  private func observe(_ player: AetherPlayer) {
-    playerObservation = player.observe { [weak self] event, generation in
-      guard let self, !self.isStopped else { return }
-      self.handle(event, generation: generation)
-    }
-    progressTask = Task { [weak self] in
-      while !Task.isCancelled {
-        try? await Task.sleep(for: .seconds(Self.progressInterval))
-        guard let self, !self.isStopped, !Task.isCancelled else { return }
-        if self.isItemLoaded, self.player?.status == .playing {
-          self.report(.progress(.timeUpdate), isPaused: false, position: self.currentSeconds)
-        }
-      }
-    }
-  }
-
-  /// 处理播放器事件（测试也直接调用它模拟播放器）。`generation` 是事件所属的那次载入（`AetherPlayer.generation`）：
-  /// 换条目后才处理到的上一条目的失败或暂停不能算到新条目头上，直接丢弃。
-  func handle(_ event: AetherPlayer.Event, generation: UInt64) {
-    guard generation == player?.generation else { return }
-    switch event {
-    case .failed(let failure):
-      Logger.error(
-        "[Playback] 播放失败: \(failure.kind ?? "unknown") \(failure.underlyingDomain ?? "") "
-          + "\(failure.underlyingCode.map(String.init) ?? "") \(PlaybackLog.redacted(failure.message))")
-      onFailure?(PlaybackFailureMessage.message(for: failure))
-    case .statusChanged(.paused):
-      handlePauseChange(isPaused: true)
-    case .statusChanged(.playing):
-      handlePauseChange(isPaused: false)
-    case .seekStarted:
-      if isItemLoaded { viewingState = .afterSeek(firstPlayingPosition: nil) }
-    case .positionConfirmed(let position, let isPlaying):
-      if isItemLoaded { confirmViewingPosition(position, isPlaying: isPlaying) }
-    case .statusChanged, .updated:
-      break
-    }
-  }
-
-  private func handlePauseChange(isPaused: Bool) {
-    guard isItemLoaded, isPaused != lastReportedPause else { return }
-    lastReportedPause = isPaused
-    report(.progress(isPaused ? .pause : .unpause), isPaused: isPaused, position: currentSeconds)
-  }
-
-  // MARK: - 上报（排进 `PlaybackReporter` 按顺序发送，调用方不等结果，失败只记日志）
-
-  private func report(_ event: PlaybackReportEvent, isPaused: Bool, position: Double) {
-    let stream = prepared.stream
-    let connection = prepared.connection
-    let kind: PlaybackReporter.Kind = event == .start ? .start : .progress
-    reporter.enqueue(kind, for: reportedItem) {
-      await Self.send(event, for: stream, positionSeconds: position, isPaused: isPaused, connection: connection)
-    }
-  }
-
-  private static func send(
-    _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool,
-    connection: any MediaServerConnection
-  ) async {
-    do {
-      try await connection.report(event, for: stream, positionSeconds: positionSeconds, isPaused: isPaused)
-    } catch {
-      Logger.warning("[Playback] 播放状态上报失败: \(error.localizedDescription)")
-    }
-  }
-
-  /// 停止播放的条目：停止上报用的流和位置，以及要写回的观看进度。
-  struct EndedItem {
-    let stream: PreparedStream
-    let positionSeconds: Double
-    let progress: WatchProgress
-  }
-
-  /// 先上报停止，再写回观看进度；按顺序发，写回不会被停止上报刚更新的数据盖掉。
-  static func finishItem(_ ending: EndedItem, connection: any MediaServerConnection) async {
-    await send(.stopped, for: ending.stream, positionSeconds: ending.positionSeconds, isPaused: true, connection: connection)
-    await saveWatchProgress(ending.progress, connection: connection)
-  }
-
-  static func saveWatchProgress(_ progress: WatchProgress, connection: any MediaServerConnection) async {
-    do {
-      try await connection.saveWatchProgress(progress)
-    } catch {
-      Logger.warning("[Playback] 保存观看进度失败: \(error.localizedDescription)")
-    }
-  }
-}
-
-/// 向媒体服务器发送播放状态上报和观看进度写回的队列。由协调器持有，所有播放会话共用，按排队顺序逐条发送：
-/// 同一次播放的开始、进度、停止、写回不会乱序（后发的停止先到，服务器后台就一直显示“正在播放”），
-/// 上一次播放的写回也不会晚于下一次播放的写回，把较新的续播点盖回旧值。
-/// 每个请求最多等 15 秒（`MediaServerHTTP.sharedSession`），所以不能让积压无限增长：还没发出的进度只留同一条目最新的一条，
-/// 排进停止或保存进度时，同一条目还没发出的进度（和更早的保存进度）直接丢弃，停止上报不必排在一串过期进度后面。
-@MainActor
-final class PlaybackReporter {
-  // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
-  nonisolated deinit {}
-
-  enum Kind {
-    case start
-    case progress
-    /// 只写回观看进度，播放继续。
-    case saveProgress
-    /// 停止上报和观看进度写回。
-    case finish
-  }
-
-  /// 上报针对的条目：同一台服务器、同一个服务器用户的同一个条目。
-  struct Item: Hashable {
-    let server: URL
-    let userID: String
-    let itemID: String
-  }
-
-  private struct Job {
-    let sequence: Int
-    let kind: Kind
-    let item: Item
-    let work: @MainActor () async -> Void
-  }
-
-  private struct Waiter {
-    let id: UUID
-    let sequence: Int
-    let continuation: CheckedContinuation<Void, Never>
-  }
-
-  private var pending: [Job] = []
-  private var runningSequence: Int?
-  private var nextSequence = 0
-  private var drainTask: Task<Void, Never>?
-  private var waiters: [Waiter] = []
-
-  func enqueue(_ kind: Kind, for item: Item, _ work: @escaping @MainActor () async -> Void) {
-    let superseded: Set<Kind>
-    switch kind {
-    case .start: superseded = []
-    case .progress: superseded = [.progress]
-    case .saveProgress, .finish: superseded = [.progress, .saveProgress]
-    }
-    if !superseded.isEmpty {
-      pending.removeAll { $0.item == item && superseded.contains($0.kind) }
-    }
-    pending.append(Job(sequence: nextSequence, kind: kind, item: item, work: work))
-    nextSequence += 1
-    resumeFinishedWaiters()
-    if drainTask == nil {
-      drainTask = Task { await self.drain() }
-    }
-  }
-
-  /// 等此刻已排进队的上报和写回发完（或被同一条目更新的一条取代）。任务取消时立即返回。
-  func waitForQueued() async {
-    await wait(through: nextSequence - 1)
-  }
-
-  /// 同 `waitForQueued()`，但最多等 `limit`。
-  func waitForQueued(atMost limit: Duration) async {
-    let sequence = nextSequence - 1
-    guard !isFinished(through: sequence) else { return }
-    await withTaskGroup(of: Void.self) { group in
-      group.addTask { await self.wait(through: sequence) }
-      group.addTask { try? await Task.sleep(for: limit) }
-      await group.next()
-      group.cancelAll()
-    }
-  }
-
-  private func drain() async {
-    while !pending.isEmpty {
-      let job = pending.removeFirst()
-      runningSequence = job.sequence
-      await job.work()
-      runningSequence = nil
-      resumeFinishedWaiters()
-    }
-    drainTask = nil
-  }
-
-  /// 队列先进先出：序号不大于 `sequence` 的都已发完或被丢弃，等价于正在发送的和排在最前的都比它新。
-  private func isFinished(through sequence: Int) -> Bool {
-    if let runningSequence, runningSequence <= sequence { return false }
-    guard let first = pending.first else { return true }
-    return first.sequence > sequence
-  }
-
-  private func wait(through sequence: Int) async {
-    guard !isFinished(through: sequence) else { return }
-    let id = UUID()
-    await withTaskCancellationHandler {
-      await withCheckedContinuation { continuation in
-        if Task.isCancelled || isFinished(through: sequence) {
-          continuation.resume()
-        } else {
-          waiters.append(Waiter(id: id, sequence: sequence, continuation: continuation))
-        }
-      }
-    } onCancel: {
-      Task { @MainActor in self.resumeWaiter(id) }
-    }
-  }
-
-  private func resumeFinishedWaiters() {
-    let finished = waiters.filter { isFinished(through: $0.sequence) }
-    guard !finished.isEmpty else { return }
-    waiters.removeAll { isFinished(through: $0.sequence) }
-    finished.forEach { $0.continuation.resume() }
-  }
-
-  private func resumeWaiter(_ id: UUID) {
-    guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
-    waiters.remove(at: index).continuation.resume()
-  }
-}
-
-/// 申请一段后台执行时间，`work` 完成或系统收回时结束。
-enum BackgroundExecution {
-  private final class Assertion {
-    // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
-    nonisolated deinit {}
-
-    var id = UIBackgroundTaskIdentifier.invalid
-
-    func end() {
-      guard id != .invalid else { return }
-      UIApplication.shared.endBackgroundTask(id)
-      id = .invalid
-    }
-  }
-
-  static func run(named name: String, _ work: @escaping @MainActor () async -> Void) {
-    let assertion = Assertion()
-    assertion.id = UIApplication.shared.beginBackgroundTask(withName: name) { assertion.end() }
-    Task {
-      await work()
-      assertion.end()
-    }
-  }
-}
-
-/// 一次播放判断（详情页「继续播放」的一次读取、集列表行的一次重试）里读 MoviePilot 的结果：每个查询只读一次，成功、
-/// 空列表、出错都留到这一次结束，详情页和各台集索引都从这里取，看到的必定是同一份（不会一处读到失败、另一处稍后读到
-/// 恢复后的列表）。`forced`（按「播放」重试）时第一次读跳过会话缓存。下一次判断用新的一份，重新读。
-/// 集列表按剧集组和季号区分，季列表按剧集组区分。调用方取消后不再发起新的读取；已发出的照常读完（会话缓存里共享）。
-@MainActor
-final class MoviePilotReads {
-  private let apiService: APIService
-  private let context: EpisodePlaybackContext
-  private let forced: Bool
-  private var lists: [EpisodeListKey: Task<Result<[TmdbEpisode], Error>, Never>] = [:]
-  private var catalogs: [String: Task<Result<[TmdbSeason], Error>, Never>] = [:]
-
-  init(apiService: APIService, context: EpisodePlaybackContext, forced: Bool) {
-    self.apiService = apiService
-    self.context = context
-    self.forced = forced
-  }
-
-  nonisolated deinit {}
-
-  /// 一份集列表（`key.episodeGroup` 为 nil 是默认顺序）。
-  func seasonList(_ key: EpisodeListKey) async throws -> [TmdbEpisode] {
-    let read: Task<Result<[TmdbEpisode], Error>, Never>
-    if let existing = lists[key] {
-      read = existing
-    } else {
-      // 调用方已取消（离开了页面）：不再发起新的读取。
-      try Task.checkCancellation()
-      let apiService = apiService, tmdbID = context.tmdbID, forced = forced
-      read = Task {
-        do {
-          return .success(
-            try await apiService.fetchTmdbEpisodes(
-              tmdbID: tmdbID, season: key.season, episodeGroup: key.episodeGroup, forceRefresh: forced))
-        } catch {
-          return .failure(error)
-        }
-      }
-      lists[key] = read
-    }
-    let result = await read.value
-    try Task.checkCancellation()
-    return try result.get()
-  }
-
-  /// 一套编号有哪几季：`episodeGroup` 为 nil 是 MoviePilot 给的全部季（默认顺序，含特别篇第 0 季）。
-  func seasons(episodeGroup: String?) async throws -> [TmdbSeason] {
-    let key = episodeGroup ?? ""
-    let read: Task<Result<[TmdbSeason], Error>, Never>
-    if let existing = catalogs[key] {
-      read = existing
-    } else {
-      try Task.checkCancellation()
-      let apiService = apiService, context = context, forced = forced
-      read = Task {
-        do {
-          return .success(
-            try await Self.seasons(of: context, episodeGroup: episodeGroup, apiService: apiService, forceRefresh: forced))
-        } catch {
-          return .failure(error)
-        }
-      }
-      catalogs[key] = read
-    }
-    let result = await read.value
-    try Task.checkCancellation()
-    return try result.get()
-  }
-
-  /// 按 TMDB 身份读季列表（MoviePilot 直接给 TMDB 的季列表，不按剧名识别）；`episodeGroup` 不为 nil 时读剧集组的季。
-  static func seasons(
-    of context: EpisodePlaybackContext, episodeGroup: String?, apiService: APIService, forceRefresh: Bool = false
-  ) async throws -> [TmdbSeason] {
-    if let episodeGroup { return try await apiService.getGroupSeasons(groupId: episodeGroup, forceRefresh: forceRefresh) }
-    let media = MediaInfo(
-      tmdb_id: context.tmdbID, source: "themoviedb", media_id: String(context.tmdbID), title: context.seriesName,
-      type: "电视剧")
-    return try await apiService.getMediaSeasons(media: media, allSeasons: true, forceRefresh: forceRefresh)
-  }
-}

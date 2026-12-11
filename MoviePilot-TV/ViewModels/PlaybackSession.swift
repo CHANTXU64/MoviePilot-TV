@@ -1,0 +1,303 @@
+import Combine
+import Foundation
+
+/// 一次全屏播放：持有播放器（`AetherPlayer`），负责起播位置、进度上报和收尾。播放中换集、换版本只替换条目，界面不重新弹出。
+/// `stop()` 可重复调用。
+@MainActor
+final class PlaybackSession: Identifiable {
+  // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
+  nonisolated deinit {}
+
+  static let progressInterval: Double = 10
+  private static let minimumPlaybackAfterSeek: Double = 10
+
+  private enum ViewingState {
+    case watching
+    case afterSeek(firstPlayingPosition: Double?)
+  }
+
+  let id = UUID()
+  /// 在播放界面出现时创建，未展示就不启动解码。
+  private(set) var player: AetherPlayer?
+  /// 当前条目已经记进日志的 FFmpeg 警告和错误条数（见 `recordEngineLog`）。
+  private var loggedEngineMessages = 0
+  /// 登记给引擎在系统日志里遮盖的值（见 `PlaybackEngineLog.register`），换条目或停止时注销。
+  private var registeredLogSecrets: [String] = []
+  /// 播放出错时回调提示文字。正常播完由播放界面处理（自动播下一集或退出）。
+  var onFailure: ((String) -> Void)?
+  /// 按集播放时，播放界面的队列从这里取上一集、下一集和同季列表。
+  weak var episodeQueue: (any EpisodeQueueProviding)?
+
+  private var prepared: PreparedPlayback
+  private var startPosition: Double
+  private var confirmedPosition: Double?
+  private var viewingState: ViewingState = .watching
+  /// 当前条目已交给播放器；换条目后等播放界面再次调用 `start()`。
+  private var isItemLoaded = false
+  private(set) var isStopped = false
+  private var lastReportedPause = false
+  private var playerObservation: AnyCancellable?
+  private var progressTask: Task<Void, Never>?
+  /// 开始、进度、停止和观看进度写回都排进协调器的队列，按顺序发送，见 `PlaybackReporter`。
+  private let reporter: PlaybackReporter
+
+  init(prepared: PreparedPlayback, startPosition: Double, reporter: PlaybackReporter) {
+    self.prepared = prepared
+    self.startPosition = startPosition
+    self.reporter = reporter
+  }
+
+  /// 首选路由的地址；按非地址方式读取时为 nil。可能含密钥，不得写入日志；播放流程读载荷，测试用它核对起播地址。
+  var streamURL: URL? { prepared.streamURL }
+  var titles: (primary: String, secondary: String?) { prepared.titles }
+  /// 以下供播放界面的信息、章节、队列等面板使用。
+  var playback: PreparedPlayback { prepared }
+  var connection: any MediaServerConnection { prepared.connection }
+  var userID: String { prepared.connection.userID }
+  var item: ServerMediaItem { prepared.item }
+  var episode: QueuedEpisode? { prepared.episode }
+  var mediaSource: ServerMediaSource { prepared.stream.source }
+  var mediaSources: [ServerMediaSource] { prepared.stream.sources }
+  var startSeconds: Double { startPosition }
+
+  func makePlayer() -> AetherPlayer {
+    if let player { return player }
+    let player = AetherPlayer()
+    self.player = player
+    return player
+  }
+
+  /// 测试用：在播放界面建立前换成由测试替身驱动的播放器（见 `AetherPlayer.init(signalsForTesting:)`）。
+  func usePlayerForTesting(_ player: AetherPlayer) {
+    precondition(self.player == nil, "播放器已经建立")
+    self.player = player
+  }
+
+  /// FFmpeg 的警告和错误写进日志：播放失败时看得出卡在哪一步，比如读不到数据、解不了码。
+  /// 解码出错时可能每帧都报，每个条目只记前 `engineLogLimit` 条。流地址和密钥照常隐去。测试也直接调用它模拟引擎。
+  /// MKV 里用 zlib 压缩的字幕轨会让 FFmpeg 报 `Unsupported encoding type`（这版 FFmpeg 没编 zlib），但引擎
+  /// 自己解压这类字幕包（AetherEngine `EmbeddedSubtitleDecoder`），字幕照常显示；这行只进日志，不作为失败原因。
+  func recordEngineLog(_ line: String) {
+    guard !isStopped else { return }
+    guard loggedEngineMessages < Self.engineLogLimit else { return }
+    loggedEngineMessages += 1
+    let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
+    Logger.warning("[Playback] ffmpeg \(PlaybackLog.redacted(text))")
+    if loggedEngineMessages == Self.engineLogLimit {
+      Logger.warning("[Playback] FFmpeg 在这个条目上已经记了 \(Self.engineLogLimit) 条警告和错误，后面的不再记")
+    }
+  }
+
+  static let engineLogLimit = 50
+
+  private var currentSeconds: Double {
+    Self.reportedPosition(confirmed: confirmedPosition, startPosition: startPosition)
+  }
+
+  /// 首帧前退出时，继续使用起播位置作为观看进度。
+  nonisolated static func reportedPosition(confirmed: Double?, startPosition: Double) -> Double {
+    let seconds = confirmed ?? startPosition
+    return seconds.isFinite ? max(0, seconds) : 0
+  }
+
+  /// 起播当前条目：播放界面出现时，以及换条目后各调用一次。
+  func start() {
+    guard !isStopped, !isItemLoaded else { return }
+    let player = makePlayer()
+    if playerObservation == nil { observe(player) }
+    PlaybackEngineLog.attach(self)
+    PlaybackEngineLog.unregister(registeredLogSecrets)
+    let payload = prepared.stream.primary.payload
+    registeredLogSecrets = PlaybackEngineLog.register(secretsIn: payload)
+    player.load(
+      payload, startTime: startPosition > 0 ? startPosition : nil,
+      preferences: TrackSelectionPolicy.loadPreferences())
+    guard !isStopped else { return }
+    itemDidLoad()
+  }
+
+  /// 当前条目已交给播放器：上报开始，之后的暂停、进度和停止也要上报。
+  private func itemDidLoad() {
+    isItemLoaded = true
+    report(.start, isPaused: false, position: startPosition)
+  }
+
+  /// 测试用：不启动播放器，直接进入条目已交给播放器之后的上报流程。
+  func itemDidLoadForTesting() { itemDidLoad() }
+
+  /// 换成另一集或另一个版本：当前条目照常上报停止并保存进度，新条目等播放界面调用 `start()` 后起播。
+  /// 电视保持当前显示模式；播放器交给下一次载入原位替换，旧画面保留到新条目就绪，不出现黑帧。
+  func replaceItem(with next: PreparedPlayback, startPosition: Double) {
+    guard !isStopped else { return }
+    endCurrentItem()
+    player?.handOverForItemReplacement()
+    loggedEngineMessages = 0
+    prepared = next
+    self.startPosition = startPosition
+    confirmedPosition = nil
+    viewingState = .watching
+    lastReportedPause = false
+  }
+
+  func stop() {
+    guard !isStopped else { return }
+    isStopped = true
+    endCurrentItem()
+    playerObservation = nil
+    progressTask?.cancel()
+    progressTask = nil
+    player?.stop()
+    PlaybackEngineLog.detach(self)
+    PlaybackEngineLog.unregister(registeredLogSecrets)
+    registeredLogSecrets = []
+    onFailure = nil
+  }
+
+  /// 上报当前条目停止并保存观看进度；位置和时长须在播放器停止前读取。
+  private func endCurrentItem() {
+    guard isItemLoaded else { return }
+    isItemLoaded = false
+    let position = currentSeconds
+    let ending = EndedItem(stream: prepared.stream, positionSeconds: position, progress: watchProgress(at: position))
+    let connection = prepared.connection
+    reporter.enqueue(.finish, for: reportedItem) { await Self.finishItem(ending, connection: connection) }
+  }
+
+  /// 不结束播放，只写回当前条目的观看进度（App 离开前台时）。
+  func saveProgress() {
+    guard !isStopped, isItemLoaded else { return }
+    let progress = watchProgress(at: currentSeconds)
+    let connection = prepared.connection
+    reporter.enqueue(.saveProgress, for: reportedItem) {
+      await Self.saveWatchProgress(progress, connection: connection)
+    }
+  }
+
+  private var reportedItem: PlaybackReporter.Item {
+    PlaybackReporter.Item(
+      server: prepared.connection.reportingServer, userID: prepared.connection.userID, itemID: prepared.item.id)
+  }
+
+  /// 停在 `position` 时要写回的观看进度（测试也直接调用：测试里播放器不会真的播到这个位置）。
+  func watchProgress(at position: Double) -> WatchProgress {
+    let duration = prepared.durationSeconds(playerSeconds: player?.duration)
+    let completion = completionSeconds(duration: duration)
+    // 从服务端记录的片尾位置续播时，按通常的 90% 判定，避免一打开就清掉续播点。
+    let hasReachedCredits = completion.map { startPosition < $0 && position >= $0 } ?? false
+    return WatchProgress(
+      itemID: prepared.item.id,
+      completed: hasReachedCredits || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration),
+      positionSeconds: position,
+      playedAt: Date())
+  }
+
+  private func completionSeconds(duration: Double?) -> Double? {
+    PlaybackResumePolicy.completionSeconds(
+      durationSeconds: duration, creditsStartSeconds: prepared.stream.source.creditsStartSeconds)
+  }
+
+  private func confirmViewingPosition(_ position: Double, isPlaying: Bool) {
+    if case .afterSeek(let firstPlayingPosition) = viewingState {
+      guard isPlaying else { return }
+      // 跳转后连续播满一小段才采用新位置，落在片尾里也一样：跳到片尾看几秒就退出、拖到最后几秒直接播完，
+      // 都保留跳转前的进度；跳过尾声后接着看下去（含看完片尾）照常算看完。
+      let first = min(firstPlayingPosition ?? position, position)
+      guard position - first >= Self.minimumPlaybackAfterSeek else {
+        viewingState = .afterSeek(firstPlayingPosition: first)
+        return
+      }
+      viewingState = .watching
+    }
+    confirmedPosition = position
+  }
+
+  // MARK: - 播放器
+
+  private func observe(_ player: AetherPlayer) {
+    playerObservation = player.observe { [weak self] event, generation in
+      guard let self, !self.isStopped else { return }
+      self.handle(event, generation: generation)
+    }
+    progressTask = Task { [weak self] in
+      while !Task.isCancelled {
+        try? await Task.sleep(for: .seconds(Self.progressInterval))
+        guard let self, !self.isStopped, !Task.isCancelled else { return }
+        if self.isItemLoaded, self.player?.status == .playing {
+          self.report(.progress(.timeUpdate), isPaused: false, position: self.currentSeconds)
+        }
+      }
+    }
+  }
+
+  /// 处理播放器事件（测试也直接调用它模拟播放器）。`generation` 是事件所属的那次载入（`AetherPlayer.generation`）：
+  /// 换条目后才处理到的上一条目的失败或暂停不能算到新条目头上，直接丢弃。
+  func handle(_ event: AetherPlayer.Event, generation: UInt64) {
+    guard generation == player?.generation else { return }
+    switch event {
+    case .failed(let failure):
+      Logger.error(
+        "[Playback] 播放失败: \(failure.kind ?? "unknown") \(failure.underlyingDomain ?? "") "
+          + "\(failure.underlyingCode.map(String.init) ?? "") \(PlaybackLog.redacted(failure.message))")
+      onFailure?(PlaybackFailureMessage.message(for: failure))
+    case .statusChanged(.paused):
+      handlePauseChange(isPaused: true)
+    case .statusChanged(.playing):
+      handlePauseChange(isPaused: false)
+    case .seekStarted:
+      if isItemLoaded { viewingState = .afterSeek(firstPlayingPosition: nil) }
+    case .positionConfirmed(let position, let isPlaying):
+      if isItemLoaded { confirmViewingPosition(position, isPlaying: isPlaying) }
+    case .statusChanged, .updated:
+      break
+    }
+  }
+
+  private func handlePauseChange(isPaused: Bool) {
+    guard isItemLoaded, isPaused != lastReportedPause else { return }
+    lastReportedPause = isPaused
+    report(.progress(isPaused ? .pause : .unpause), isPaused: isPaused, position: currentSeconds)
+  }
+
+  // MARK: - 上报（排进 `PlaybackReporter` 按顺序发送，调用方不等结果，失败只记日志）
+
+  private func report(_ event: PlaybackReportEvent, isPaused: Bool, position: Double) {
+    let stream = prepared.stream
+    let connection = prepared.connection
+    let kind: PlaybackReporter.Kind = event == .start ? .start : .progress
+    reporter.enqueue(kind, for: reportedItem) {
+      await Self.send(event, for: stream, positionSeconds: position, isPaused: isPaused, connection: connection)
+    }
+  }
+
+  private static func send(
+    _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool,
+    connection: any MediaServerConnection
+  ) async {
+    do {
+      try await connection.report(event, for: stream, positionSeconds: positionSeconds, isPaused: isPaused)
+    } catch {
+      Logger.warning("[Playback] 播放状态上报失败: \(error.localizedDescription)")
+    }
+  }
+
+  /// 停止播放的条目：停止上报用的流和位置，以及要写回的观看进度。
+  struct EndedItem {
+    let stream: PreparedStream
+    let positionSeconds: Double
+    let progress: WatchProgress
+  }
+
+  /// 先上报停止，再写回观看进度；按顺序发，写回不会被停止上报刚更新的数据盖掉。
+  static func finishItem(_ ending: EndedItem, connection: any MediaServerConnection) async {
+    await send(.stopped, for: ending.stream, positionSeconds: ending.positionSeconds, isPaused: true, connection: connection)
+    await saveWatchProgress(ending.progress, connection: connection)
+  }
+
+  static func saveWatchProgress(_ progress: WatchProgress, connection: any MediaServerConnection) async {
+    do {
+      try await connection.saveWatchProgress(progress)
+    } catch {
+      Logger.warning("[Playback] 保存观看进度失败: \(error.localizedDescription)")
+    }
+  }
+}

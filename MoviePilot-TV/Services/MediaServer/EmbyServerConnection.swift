@@ -42,7 +42,7 @@ struct EmbyConnector: MediaServerConnector {
 }
 
 /// 一台 Emby 上的连接：把 Emby 接口转换成 `MediaServerConnection`。
-struct EmbyServerConnection: MediaServerConnection {
+struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   let serverName: String
   let config: MediaServerConnectionConfig
   let preferredUserName: String?
@@ -124,7 +124,9 @@ struct EmbyServerConnection: MediaServerConnection {
     return PreparedStream(
       item: item, source: selection.source.serverSource(fallbackItemID: fallbackItemID, chapterImage: chapterImageURL),
       sources: info.mediaSources.map { $0.serverSource(fallbackItemID: fallbackItemID, chapterImage: chapterImageURL) },
-      playSessionID: info.playSessionID, streamURL: streamURL)
+      playSessionID: info.playSessionID,
+      primary: PlaybackRoute(kind: .embyDirect, payload: PlaybackPayload(media: .url(streamURL))),
+      fallbacks: [])
   }
 
   func report(

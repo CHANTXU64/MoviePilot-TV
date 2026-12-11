@@ -1,0 +1,60 @@
+import Foundation
+
+/// 一次播放交给播放器的内容：地址、请求头、光盘标题和外挂字幕。
+/// Emby 直连只有地址（密钥在地址 query 里）；请求头、光盘标题和外挂字幕由各服务器连接按需填写。
+nonisolated struct PlaybackPayload: Sendable, Equatable {
+  enum Media: Sendable, Equatable {
+    /// 按地址读取：本地文件、HTTP 地址。
+    case url(URL)
+  }
+
+  var media: Media
+  /// 视频请求头。Emby 为空（密钥在地址 query 里）；需要同源凭据的路由在这里放认证头。
+  var headers: [String: String] = [:]
+  /// 光盘标题，nil = 主正片。
+  var discTitle: DiscTitle? = nil
+  /// 外挂字幕。
+  var externalSubtitles: [ExternalSubtitle] = []
+
+  /// 按地址播放的地址；不是按地址读取的方式为 nil。
+  var url: URL? {
+    switch media {
+    case .url(let url): url
+    }
+  }
+}
+
+/// 光盘里的一个标题：按播放列表名或标题编号指定。
+nonisolated enum DiscTitle: Sendable, Equatable {
+  case playlist(String)
+  case id(Int)
+}
+
+/// 一条外挂字幕。
+nonisolated struct ExternalSubtitle: Sendable, Equatable {
+  let url: URL
+  let title: String?
+  let language: String?
+  let isForced: Bool
+  let isHearingImpaired: Bool
+  let isDefault: Bool
+  /// nil = 同源时继承视频请求头（引擎规则）；`[:]` = 明确不继承。
+  let headers: [String: String]?
+  /// 地址看不出格式时的扩展名提示（srt、ass、vtt、ssa）。
+  let formatHint: String?
+
+  init(
+    url: URL, title: String? = nil, language: String? = nil, isForced: Bool = false,
+    isHearingImpaired: Bool = false, isDefault: Bool = false, headers: [String: String]? = nil,
+    formatHint: String? = nil
+  ) {
+    self.url = url
+    self.title = title
+    self.language = language
+    self.isForced = isForced
+    self.isHearingImpaired = isHearingImpaired
+    self.isDefault = isDefault
+    self.headers = headers
+    self.formatHint = formatHint
+  }
+}

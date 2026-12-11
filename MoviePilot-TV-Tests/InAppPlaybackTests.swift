@@ -200,7 +200,8 @@ final class InAppPlaybackModelTests: XCTestCase {
     item.subtitleOffset = .milliseconds(-1000)
     XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, AetherPlayer.subtitleOffsetLimit)
     let nextURL = try XCTUnwrap(URL(string: "http://127.0.0.1:1/next.mkv"))
-    player.load(nextURL, startTime: nil)
+    player.load(
+      PlaybackPayload(media: .url(nextURL)), startTime: nil, preferences: TrackSelectionPolicy.loadPreferences())
     XCTAssertEqual(player.subtitles.delay, 0, accuracy: 0.0001)
     XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, 0, "载入新条目时关闭前向预读")
   }
@@ -1840,8 +1841,9 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertNil(coordinator.failure)
     let session = try XCTUnwrap(coordinator.session)
     XCTAssertNil(session.player, "播放器等播放界面出现再创建")
-    XCTAssertEqual(session.streamURL.path, "/Videos/m1/stream.mkv")
-    let query = URLComponents(url: session.streamURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+    let streamURL = try XCTUnwrap(session.streamURL)
+    XCTAssertEqual(streamURL.path, "/Videos/m1/stream.mkv")
+    let query = URLComponents(url: streamURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
     XCTAssertTrue(query.contains(URLQueryItem(name: "Static", value: "true")))
     coordinator.endCurrentSession()
   }
@@ -2730,7 +2732,10 @@ final class PlaybackCoordinatorTests: XCTestCase {
     return PlaybackSession.EndedItem(
       stream: PreparedStream(
         item: item, source: source, sources: [source], playSessionID: "ps1",
-        streamURL: URL(string: "http://lan.playback-tests.local/Videos/e1/stream.mkv")!),
+        primary: PlaybackRoute(
+          kind: .embyDirect,
+          payload: PlaybackPayload(media: .url(URL(string: "http://lan.playback-tests.local/Videos/e1/stream.mkv")!))),
+        fallbacks: []),
       positionSeconds: 60,
       progress: WatchProgress(
         itemID: "e1", completed: completed, positionSeconds: 60, playedAt: Date(timeIntervalSince1970: 0)))
@@ -2822,7 +2827,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     guard case .switched = result else { return XCTFail("应切到另一个版本，实际 \(String(describing: result))") }
     XCTAssertTrue(coordinator.session === session, "同一个会话，全屏界面不重新弹出")
     XCTAssertEqual(session.mediaSource.id, "src2")
-    XCTAssertEqual(session.streamURL.path, "/Videos/m1/stream.mkv")
+    XCTAssertEqual(session.streamURL?.path, "/Videos/m1/stream.mkv")
     XCTAssertEqual(session.startSeconds, 30)
     coordinator.endSession(session)
   }
@@ -2842,7 +2847,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
     let session = try XCTUnwrap(coordinator.session)
     XCTAssertEqual(session.mediaSource.id, "hevc", "默认版本要软件解码，换成同一剪辑的硬件版本")
-    XCTAssertEqual(session.streamURL.path, "/Videos/m1/stream.mp4")
+    XCTAssertEqual(session.streamURL?.path, "/Videos/m1/stream.mp4")
     XCTAssertEqual(session.mediaSources.map(\.id), ["av1", "hevc"], "版本列表仍保留全部，可以手动切回")
 
     var result: PlaybackCoordinator.SwitchResult?
@@ -2851,7 +2856,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
 
     guard case .switched = result else { return XCTFail("应切回 AV1，实际 \(String(describing: result))") }
     XCTAssertEqual(session.mediaSource.id, "av1", "手动选的版本不再被换成硬件版本")
-    XCTAssertEqual(session.streamURL.path, "/Videos/m1/stream.mkv")
+    XCTAssertEqual(session.streamURL?.path, "/Videos/m1/stream.mkv")
     coordinator.endSession(session)
   }
 
@@ -2910,7 +2915,10 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(screen.item.id, "e2", "界面的条目跟着换了")
     XCTAssertNotEqual(screen.state, .loadingItem, "新条目已起播，不再停在加载中")
     XCTAssertEqual(player.generation, firstGeneration + 1, "新条目只载入一次，旧条目不再额外停止")
-    XCTAssertEqual(player.loadedURL, session.streamURL, "交给播放器的是新条目的地址")
+    XCTAssertEqual(
+      try XCTUnwrap(player.loadedPayload), session.playback.stream.primary.payload, "交给播放器的是新条目的载荷")
+    XCTAssertEqual(
+      player.loadedPreferences, TrackSelectionPolicy.loadPreferences(), "起播语言偏好由策略提供，不能在会话层丢失")
     let started = PlaybackURLProtocol.stub.requests().dropFirst(before)
       .filter { "\($0.method) \($0.url.path)" == "POST /Sessions/Playing" }
       .compactMap { (try? JSONSerialization.jsonObject(with: $0.body) as? [String: Any])?["ItemId"] as? String }
@@ -3294,7 +3302,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertTrue(coordinator.session === session, "同一个会话，全屏界面不重新弹出")
     XCTAssertFalse(session.isStopped)
     XCTAssertTrue(session.player === player, "复用同一个播放器")
-    XCTAssertEqual(session.streamURL.path, "/Videos/e2/stream.mkv")
+    XCTAssertEqual(session.streamURL?.path, "/Videos/e2/stream.mkv")
     XCTAssertEqual(session.item.id, "e2")
     XCTAssertNil(coordinator.failure)
 
@@ -3469,7 +3477,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(coordinator.failure)
     let session = try XCTUnwrap(coordinator.session)
     XCTAssertEqual(session.item.id, "e-s2e3", "按 TMDB 单集 ID 找，不按页面上的第 1 季第 10 集找")
-    XCTAssertEqual(session.streamURL.path, "/Videos/e-s2e3/stream.mkv")
+    XCTAssertEqual(session.streamURL?.path, "/Videos/e-s2e3/stream.mkv")
     XCTAssertEqual(session.titles.primary, "第 1 季 第 10 集 · 重逢", "播放器标题与详情页编号一致")
     XCTAssertEqual(session.titles.secondary, "长风渡")
     // 播放界面读的是 `BaseItemDto`：标题、季集号、剧名与续播询问同一来源，都按详情页的编号。
