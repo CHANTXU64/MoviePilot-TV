@@ -8723,6 +8723,7 @@ extension PlaybackCoordinatorTests {
     _ coordinator: PlaybackCoordinator, episode: MoviePilotEpisode, context: EpisodePlaybackContext,
     target: PlaybackTarget
   ) async {
+    let requestsBefore = PlaybackURLProtocol.stub.requests().count
     let availability = await coordinator.episodeAvailability(for: [episode], context: context)
     XCTAssertNil(availability)
     let lookup = await coordinator.episodePlaybackLookup(for: [episode], context: context)
@@ -8731,10 +8732,8 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(progress)
     let continuation = await coordinator.seriesContinuation(context)
     XCTAssertNil(continuation)
-
-    let requestsBefore = PlaybackURLProtocol.stub.requests().count
     await coordinator.requestLibraryScan(context: context, scope: .everything)
-    XCTAssertEqual(PlaybackURLProtocol.stub.requests().count, requestsBefore, "门禁拦截时不应发请求")
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().count, requestsBefore, "门禁拦截时五个入口都不应发请求")
   }
 
 }
