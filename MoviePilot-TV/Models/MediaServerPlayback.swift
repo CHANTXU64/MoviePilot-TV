@@ -493,6 +493,74 @@ nonisolated enum PlaybackUnsupported: Error, Equatable, Sendable {
   }
 }
 
+/// 片源里的一条音轨或字幕轨。播放界面仍以播放器读到的轨道为准；这里保留服务器的说法，
+/// 供按剧记忆选轨和上报选轨序号（见阶段 2）。
+nonisolated struct ServerTrack: Equatable, Sendable, Identifiable {
+  enum Kind: Equatable, Sendable {
+    case audio, subtitle
+
+    fileprivate var identifier: String {
+      switch self {
+      case .audio: "audio"
+      case .subtitle: "subtitle"
+      }
+    }
+  }
+
+  /// 同一次片源轨道列表里的稳定标识：有服务器流序号时用它，没有时用在这份列表里的位置。
+  /// 只用于区分轨道；上报选轨用 `serverStreamIndex`。
+  let id: String
+  /// 这条轨在服务器上的流序号（Emby `MediaStream.Index`）。上报选轨用；服务器没给时为 nil。
+  /// 没有序号的内嵌轨也保留，播放器会列出它们，阶段 2 对默认轨时不能因为缺字段少一条。
+  let serverStreamIndex: Int?
+  let kind: Kind
+  /// 编码名，如 `eac3`、`subrip`、`pgssub`。
+  let codec: String?
+  let language: String?
+  /// 轨道标题：优先片源写的 `Title`，没写时用 `DisplayTitle`；都没有时为 nil。
+  let title: String?
+  let channels: Int?
+  /// 文件里的默认标记（Emby `MediaStream.IsDefault`）。服务器按用户算出的默认轨另存
+  /// （`ServerMediaSource.defaultAudioStreamIndex` / `defaultSubtitleStreamIndex`），两者不是一回事。
+  let isDefault: Bool
+  let isForced: Bool
+  let isHearingImpaired: Bool
+  /// 外挂字幕文件（Emby `IsExternal` 且有可播放的交付地址）。内嵌轨恒为 false。
+  let isExternal: Bool
+
+  /// `position` 是这条轨在服务器轨道列表里的位置，只在没有流序号时用来生成稳定标识。
+  init(
+    kind: Kind, serverStreamIndex: Int?, position: Int, codec: String? = nil, language: String? = nil,
+    title: String? = nil, channels: Int? = nil, isDefault: Bool = false, isForced: Bool = false,
+    isHearingImpaired: Bool = false, isExternal: Bool = false
+  ) {
+    self.id =
+      serverStreamIndex.map { "\(kind.identifier):\($0)" } ?? "\(kind.identifier):pos\(position)"
+    self.serverStreamIndex = serverStreamIndex
+    self.kind = kind
+    self.codec = codec
+    self.language = language
+    self.title = title
+    self.channels = channels
+    self.isDefault = isDefault
+    self.isForced = isForced
+    self.isHearingImpaired = isHearingImpaired
+    self.isExternal = isExternal
+  }
+}
+
+/// 服务器检测出的片头、片尾位置。本阶段只建数据，播放界面以后用它做跳过片头和片尾「下一集」。
+nonisolated struct PlaybackMarker: Equatable, Sendable {
+  enum Kind: Equatable, Sendable {
+    case intro, credits
+  }
+
+  let kind: Kind
+  let startSeconds: Double
+  /// 片头的终点。只有起点、或片尾标记没有终点时为 nil。
+  let endSeconds: Double?
+}
+
 /// 条目的一个版本（片源）。
 nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   let id: String
@@ -505,12 +573,20 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   let runtimeSeconds: Double?
   /// 这个版本的章节，服务器没有时为空。播放界面怎么用见 `PlaybackChapters`。
   let chapters: [ServerChapter]
-  /// 服务器检测出的片尾字幕起点（秒）；没检测或服务器不提供时为 nil。看完的判定见 `PlaybackResumePolicy`。
-  let creditsStartSeconds: Double?
+  /// 服务器检测出的片头、片尾标记；没检测或服务器不提供时为空。
+  let markers: [PlaybackMarker]
+  /// 这个版本的音轨和字幕轨。内嵌字幕轨全部保留；外挂字幕只留引擎能播的。
+  let tracks: [ServerTrack]
+  /// 服务器按当前用户算出的默认音轨（Emby 的 `DefaultAudioStreamIndex`）。和轨道上的文件默认标记是两回事。
+  let defaultAudioStreamIndex: Int?
+  /// 服务器按当前用户算出的默认字幕轨（Emby 的 `DefaultSubtitleStreamIndex`）。和文件默认标记是两回事；
+  /// 首选语言没有匹配的字幕时先用它、再用文件默认轨（阶段 2 的选轨规则）；服务器没给（如以后的 MP）时为 nil。
+  let defaultSubtitleStreamIndex: Int?
 
   init(
     id: String, name: String? = nil, container: String? = nil, unsupportedReason: PlaybackUnsupported? = nil,
-    runtimeSeconds: Double? = nil, chapters: [ServerChapter] = [], creditsStartSeconds: Double? = nil
+    runtimeSeconds: Double? = nil, chapters: [ServerChapter] = [], markers: [PlaybackMarker] = [],
+    tracks: [ServerTrack] = [], defaultAudioStreamIndex: Int? = nil, defaultSubtitleStreamIndex: Int? = nil
   ) {
     self.id = id
     self.name = name
@@ -518,10 +594,19 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
     self.unsupportedReason = unsupportedReason
     self.runtimeSeconds = runtimeSeconds
     self.chapters = chapters
-    self.creditsStartSeconds = creditsStartSeconds
+    self.markers = markers
+    self.tracks = tracks
+    self.defaultAudioStreamIndex = defaultAudioStreamIndex
+    self.defaultSubtitleStreamIndex = defaultSubtitleStreamIndex
   }
 
   var isDirectlyPlayable: Bool { unsupportedReason == nil }
+
+  /// 服务器检测出的片尾起点（秒），由 `markers` 里的片尾标记派生；多个时取最早的（与检测出多个标记时的旧行为一致）。
+  /// 看完判定见 `PlaybackResumePolicy`。
+  var creditsStartSeconds: Double? {
+    markers.filter { $0.kind == .credits }.map(\.startSeconds).min()
+  }
 }
 
 /// 片源里的一个章节。
