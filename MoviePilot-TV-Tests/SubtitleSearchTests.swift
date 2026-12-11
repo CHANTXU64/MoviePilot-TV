@@ -761,7 +761,8 @@ final class SubtitleSearchTests: XCTestCase {
     XCTAssertEqual(model.state, .completed)
     XCTAssertEqual(model.completionDetail, "由 MoviePilot 整理后，播放时才能看到。")
     model.close()
-    XCTAssertNil(model.completionDetail, "关掉面板后不再有成功说明")
+    XCTAssertEqual(model.state, .completed, "关闭成功面板时保持完成态，避免下滑时闪回下载表单")
+    XCTAssertEqual(model.completionDetail, "由 MoviePilot 整理后，播放时才能看到。")
   }
 
   /// 成功标记和 message 类型不对属于畸形响应，必须失败关闭；只有 data 里的落盘路径可以容错。
@@ -1381,7 +1382,7 @@ final class SubtitleSearchTests: XCTestCase {
     XCTAssertEqual(model.state, .completed)
     XCTAssertEqual(downloadedAtCompletion, ["https://sub.example/a#signature"])
     model.close()
-    XCTAssertEqual(model.state, .closed)
+    XCTAssertEqual(model.state, .completed, "关闭成功面板时保持完成态，避免下滑时闪回下载表单")
     XCTAssertEqual(search.downloadedEnclosures, ["https://sub.example/a#signature"])
   }
 

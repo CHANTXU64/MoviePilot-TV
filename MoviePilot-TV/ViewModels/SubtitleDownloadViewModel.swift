@@ -221,6 +221,13 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
   }
 
   func close() {
+    // 成功面板正在滑走时不要切回下载表单，否则会闪一下保存路径、媒体来源那套控件。
+    // 下载任务已经结束，保持完成态直到面板释放即可。
+    if case .completed = state {
+      downloadTask?.cancel()
+      downloadTask = nil
+      return
+    }
     if remoteExchange == .pending {
       remoteExchange = .interrupted
     }
