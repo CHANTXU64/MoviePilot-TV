@@ -494,7 +494,7 @@ nonisolated enum PlaybackUnsupported: Error, Equatable, Sendable {
 }
 
 /// 片源里的一条音轨或字幕轨。播放界面仍以播放器读到的轨道为准；这里保留服务器的说法，
-/// 供按剧记忆选轨和上报选轨序号（见阶段 2）。
+/// 供以后按剧记忆选轨和上报选轨序号。
 nonisolated struct ServerTrack: Equatable, Sendable, Identifiable {
   enum Kind: Equatable, Sendable {
     case audio, subtitle
@@ -511,7 +511,7 @@ nonisolated struct ServerTrack: Equatable, Sendable, Identifiable {
   /// 只用于区分轨道；上报选轨用 `serverStreamIndex`。
   let id: String
   /// 这条轨在服务器上的流序号（Emby `MediaStream.Index`）。上报选轨用；服务器没给时为 nil。
-  /// 没有序号的内嵌轨也保留，播放器会列出它们，阶段 2 对默认轨时不能因为缺字段少一条。
+  /// 没有序号的内嵌轨也保留：播放器本来就会列出它们，对默认轨时不能因为缺字段少一条。
   let serverStreamIndex: Int?
   let kind: Kind
   /// 编码名，如 `eac3`、`subrip`、`pgssub`。
@@ -549,7 +549,7 @@ nonisolated struct ServerTrack: Equatable, Sendable, Identifiable {
   }
 }
 
-/// 服务器检测出的片头、片尾位置。本阶段只建数据，播放界面以后用它做跳过片头和片尾「下一集」。
+/// 服务器检测出的片头、片尾位置。现在只建数据，播放界面以后用它做跳过片头和片尾「下一集」。
 nonisolated struct PlaybackMarker: Equatable, Sendable {
   enum Kind: Equatable, Sendable {
     case intro, credits
@@ -581,7 +581,7 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   /// 服务器给负值（-1 表示没有默认轨）时当作 nil。
   let defaultAudioStreamIndex: Int?
   /// 服务器按当前用户算出的默认字幕轨（Emby 的 `DefaultSubtitleStreamIndex`）。和文件默认标记是两回事；
-  /// 首选语言没有匹配的字幕时先用它、再用文件默认轨（阶段 2 的选轨规则）。三种状态：
+  /// 首选语言没有匹配的字幕时先用它、再用文件默认轨。三种状态：
   /// nil = 服务器没给（如以后的 MP），-1 = 服务器表示关闭字幕，>= 0 = 流序号。
   let defaultSubtitleStreamIndex: Int?
 

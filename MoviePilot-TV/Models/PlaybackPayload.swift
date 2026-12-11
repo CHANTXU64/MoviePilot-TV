@@ -42,7 +42,7 @@ nonisolated struct ExternalSubtitle: Sendable, Equatable {
   let headers: [String: String]?
   /// 地址看不出格式时的扩展名提示（srt、ass、vtt、ssa）。
   let formatHint: String?
-  /// 这条字幕在服务器上的流序号（Emby `MediaStream.Index`）。阶段 2 上报选轨时用它把引擎的外挂轨
+  /// 这条字幕在服务器上的流序号（Emby `MediaStream.Index`）。上报选轨时用它把引擎的外挂轨
   /// （`externalSubtitleTrackIDBase` + 本数组下标）映射回服务器序号；不交给引擎。
   let serverStreamIndex: Int?
 

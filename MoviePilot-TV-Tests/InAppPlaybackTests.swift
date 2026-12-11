@@ -698,7 +698,7 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertNil(plain.serverSource().creditsStartSeconds)
   }
 
-  /// 片源带上音轨、字幕轨和服务器按用户算出的默认轨。内嵌字幕轨全部保留（阶段 2 要对默认轨和上报序号），
+  /// 片源带上音轨、字幕轨和服务器按用户算出的默认轨。内嵌字幕轨全部保留（对上默认轨和上报序号要用），
   /// 外挂字幕只留引擎能播的；内嵌流即使带了交付地址也不能当成外挂再注册一遍。
   func testEmbySourceCarriesTracksAndServerDefaultStreams() throws {
     let info = try decode(
@@ -1583,9 +1583,8 @@ final class EmbyClientTests: XCTestCase {
       "内嵌 SRT 的 Codec 是 subrip，声明了才会按内嵌交付")
   }
 
-  /// 外挂字幕的交付地址：相对路径要接在反代前缀后、原样保留已编码路径，`api_key` 占位符换成本机密钥；
-  /// 绝对地址（外站字幕）原样返回，不能把本机密钥发给第三方主机。
-  /// Emby 实测的 DeliveryUrl 是带真实 api_key 的相对路径；绝对地址原样使用，不碰路径、query 和本机密钥。
+  /// 外挂字幕的交付地址：Emby 实测是带真实 api_key 的相对路径，接反代前缀后去掉旧 api_key、只补本机密钥；
+  /// 绝对地址原样使用，不碰路径、query 和本机密钥。
   func testSubtitleURLUsesServerPathWithOurKeyAndLeavesAbsoluteURLsAlone() throws {
     let resolved = try XCTUnwrap(
       client().subtitleURL(
@@ -3011,8 +3010,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
       userID: "u-admin")
   }
 
-  /// 起播准备把所选版本的外挂字幕放进载荷：地址(反代后缀 / 占位符密钥)已解析、格式提示正确、
-  /// 服务器流序号带上（阶段 2 上报用），引擎播不了的格式不注册。
+  /// 起播准备把所选版本的外挂字幕放进载荷：地址（反代前缀 / 本机密钥）已解析、格式提示正确、
+  /// 服务器流序号带上（上报选轨用），引擎播不了的格式不注册。
   func testPrepareStreamAttachesPlayableExternalSubtitles() async throws {
     PlaybackURLProtocol.stub.configure {
       $0.playbackInfo = #"""
@@ -3046,7 +3045,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(url.path, "/Videos/m1/src1/Subtitles/3/0/Stream.srt")
     let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
     XCTAssertEqual(query.map(\.name), ["api_key"])
-    XCTAssertEqual(query.first?.value, "emby-key", "占位符换成本机密钥")
+    XCTAssertEqual(query.first?.value, "emby-key", "服务器给的 api_key 换成本机密钥")
   }
 
   /// 片源轨道和播放载荷必须用同一份外挂字幕准入：交付地址解析不了的那条，两边都不能出现。

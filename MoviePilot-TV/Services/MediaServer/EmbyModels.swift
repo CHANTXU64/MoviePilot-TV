@@ -431,8 +431,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     return result.sorted { $0.startSeconds < $1.startSeconds }
   }
 
-  /// 这个版本的音轨和字幕轨。内嵌字幕轨全部保留：播放器本来就会列出它们，阶段 2 还要靠它们对上
-  /// 服务器默认轨和上报序号；外挂字幕只留引擎能播的。`playableExternalSubtitlePositions` 是连接层
+  /// 这个版本的音轨和字幕轨。内嵌字幕轨全部保留：播放器本来就会列出它们，对上服务器默认轨和上报序号也要靠它们；外挂字幕只留引擎能播的。`playableExternalSubtitlePositions` 是连接层
   /// 已经解析出交付地址的外挂字幕在 `mediaStreams` 里的位置，保证片源轨道和播放载荷用同一份准入结果。
   func tracks(playableExternalSubtitlePositions: Set<Int>? = nil) -> [ServerTrack] {
     mediaStreams.enumerated().compactMap { position, stream in
@@ -475,7 +474,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
 }
 
 /// 服务器流序号：负值不是有效序号（Emby 用 -1 表示没有默认轨），当作没有，
-/// 免得阶段 2 把 -1 当成一条真实轨道或上报一个不存在的序号。0 是有效序号，保留。
+/// 免得把 -1 当成一条真实轨道或上报一个不存在的序号。0 是有效序号，保留。
 nonisolated private func normalizedStreamIndex(_ index: Int?) -> Int? {
   guard let index, index >= 0 else { return nil }
   return index

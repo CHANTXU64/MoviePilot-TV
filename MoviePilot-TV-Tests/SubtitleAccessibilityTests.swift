@@ -81,7 +81,7 @@ final class SubtitleAccessibilityTests: XCTestCase {
     XCTAssertEqual(presentation.snapshot?.images.first?.isForced, true, "强制标记要进快照")
   }
 
-  /// 强制标记变了也要算快照变化，否则界面不会重新发布、阶段 2 的「仅强制」过滤会拿到旧样式。
+  /// 强制标记变了也要算快照变化，否则界面不会重新发布、以后的「仅强制」过滤会拿到旧样式。
   func testImageCueEqualityTracksForcedFlag() {
     XCTAssertNotEqual(imageCue(nil, isForced: false), imageCue(nil, isForced: true))
     XCTAssertEqual(imageCue("门上的字", isForced: true), imageCue("门上的字", isForced: true))
