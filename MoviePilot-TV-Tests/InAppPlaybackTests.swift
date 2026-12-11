@@ -113,18 +113,33 @@ final class InAppPlaybackModelTests: XCTestCase {
   @MainActor
   func testEngineGeneratedTrackNamesAreNotUsedAsTitles() {
     // 片源没写标题时引擎自己拼名字，不能当成片源写的标题显示（否则界面会出现「CHI (subrip)」这种名字）。
-    XCTAssertNil(PlayerTrack.title(fromEngineName: "CHI (subrip)", language: "chi", codec: "subrip"))
-    XCTAssertNil(PlayerTrack.title(fromEngineName: "Track 3 (hdmv_pgs_subtitle)", language: nil, codec: "hdmv_pgs_subtitle"))
-    XCTAssertNil(PlayerTrack.title(fromEngineName: "  ", language: nil, codec: "aac"))
-    // 外挂轨没有标题时引擎用「External N」或本地化语言名顶上，也不能当成标题。
-    XCTAssertNil(PlayerTrack.title(fromEngineName: "External 1", language: nil, codec: "subrip"))
+    XCTAssertNil(
+      PlayerTrack.title(fromEngineName: "CHI (subrip)", language: "chi", codec: "subrip", isExternal: false))
+    XCTAssertNil(
+      PlayerTrack.title(
+        fromEngineName: "Track 3 (hdmv_pgs_subtitle)", language: nil, codec: "hdmv_pgs_subtitle", isExternal: false))
+    XCTAssertNil(PlayerTrack.title(fromEngineName: "  ", language: nil, codec: "aac", isExternal: false))
+    // 外挂轨没有标题时引擎用「External N」或本地化语言名顶上，也不能当成标题；内嵌轨不过滤这两种。
+    XCTAssertNil(PlayerTrack.title(fromEngineName: "External 1", language: nil, codec: "subrip", isExternal: true))
     if let localized = Locale.current.localizedString(forIdentifier: "chi") {
-      XCTAssertNil(PlayerTrack.title(fromEngineName: localized, language: "chi", codec: "subrip"))
+      XCTAssertNil(PlayerTrack.title(fromEngineName: localized, language: "chi", codec: "subrip", isExternal: true))
     }
-    XCTAssertEqual(PlayerTrack.title(fromEngineName: "简体中文", language: "chi", codec: "ass"), "简体中文")
+    // 内嵌轨的标题是片源真写的：中文系统下 zh-Hans 的本地化名就是「简体中文」，不能当成引擎默认名丢掉。
     XCTAssertEqual(
-      PlayerTrack.title(fromEngineName: "Track 3 (Director)", language: nil, codec: "aac"), "Track 3 (Director)",
-      "片源自己写的标题恰好以 Track 开头时照常显示")
+      PlayerTrack.title(fromEngineName: "简体中文", language: "zh-Hans", codec: "ass", isExternal: false), "简体中文")
+    if let simplified = Locale.current.localizedString(forIdentifier: "zh-Hans"),
+      let traditional = Locale.current.localizedString(forIdentifier: "zh-Hant")
+    {
+      XCTAssertNil(
+        PlayerTrack.title(fromEngineName: simplified, language: "zh-Hans", codec: "ass", isExternal: true))
+      XCTAssertNil(
+        PlayerTrack.title(fromEngineName: traditional, language: "zh-Hant", codec: "ass", isExternal: true))
+    }
+    XCTAssertEqual(
+      PlayerTrack.title(fromEngineName: "简体中文", language: "chi", codec: "ass", isExternal: false), "简体中文")
+    XCTAssertEqual(
+      PlayerTrack.title(fromEngineName: "Track 3 (Director)", language: nil, codec: "aac", isExternal: false),
+      "Track 3 (Director)", "片源自己写的标题恰好以 Track 开头时照常显示")
 
     let untitled = PlayerTrack(id: 2, language: "chi", codec: "subrip", isForced: true)
     XCTAssertTrue(PlayerTrackLabel.text(for: untitled, index: 0).hasSuffix("SUBRIP · 强制"))
@@ -132,10 +147,18 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(PlayerTrackLabel.text(for: titled, index: 1), "国语 5.1 · 外挂", "写了标题就只用标题")
     XCTAssertEqual(PlayerTrackLabel.text(for: PlayerTrack(id: 4, codec: "aac"), index: 2), "轨道 3 · AAC")
     let externalUntitled = PlayerTrack(id: 5, language: "chi", codec: "subrip", isExternal: true)
-    let languageLabel = Locale.current.localizedString(forLanguageCode: "chi") ?? "chi"
+    let languageLabel =
+      Locale.current.localizedString(forIdentifier: "chi")
+      ?? Locale.current.localizedString(forLanguageCode: "chi") ?? "chi"
     XCTAssertEqual(
       PlayerTrackLabel.text(for: externalUntitled, index: 3), "\(languageLabel) · SUBRIP · 外挂",
       "没有标题的外挂轨按语言 + 编码显示，不出现「External N」")
+    // 中文系统下只按语言代码取会把简繁都显示成「中文」，必须按完整标识取本地化名。
+    let simplifiedLabel = PlayerTrackLabel.text(
+      for: PlayerTrack(id: 6, language: "zh-Hans", codec: "ass", isExternal: true), index: 4)
+    let traditionalLabel = PlayerTrackLabel.text(
+      for: PlayerTrack(id: 7, language: "zh-Hant", codec: "ass", isExternal: true), index: 5)
+    XCTAssertNotEqual(simplifiedLabel, traditionalLabel, "简繁中文在菜单里要能分开")
   }
 
   @MainActor

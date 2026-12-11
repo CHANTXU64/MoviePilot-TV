@@ -368,7 +368,7 @@ nonisolated private func decodeSubtitleDownloadResponse(from data: Data) throws 
       success = try container.decodeIfPresent(Bool.self, forKey: .success)
       message = try container.decodeIfPresent(String.self, forKey: .message)
       message_i18n = try container.decodeIfPresent(String.self, forKey: .message_i18n)
-      // data 只是给用户看的落盘路径，形状不对不影响成功判定。
+      // data 只是落盘路径（只写日志），形状不对不影响成功判定。
       data = try? container.decodeIfPresent(Payload.self, forKey: .data)
     }
   }
