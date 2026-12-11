@@ -8641,6 +8641,13 @@ extension PlaybackCoordinatorTests {
     let checking = await coordinator.episodeAvailability(for: [episode], context: context(), forceRefresh: true)
     XCTAssertEqual(checking, [.checking(server: "emby", files: 1)], "先开一轮补查")
 
+    for _ in 0..<300 {
+      if await directory.networkCalls >= 1 { break }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    let lookupsStarted = await directory.networkCalls
+    XCTAssertGreaterThanOrEqual(lookupsStarted, 1, "补查已经发出请求")
+
     coordinator.tearDown()
     await directory.release()
     await fulfillment(of: [noRoundEnd], timeout: 1)
@@ -8658,37 +8665,71 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(PlaybackURLProtocol.stub.requests().count, requestsBefore, "拆除后不再叫服务器入库")
   }
 
+  func testServerPoolRejectsConnectionsAfterTearDown() async throws {
+    configureDefaultOrderLibrary()
+    let service = makeService()
+    let servers = try await service.fetchCachedMediaServers()
+    let server = try XCTUnwrap(servers.first(where: \.supportsInAppPlayback))
+    let pool = PlaybackServerPool(apiService: service, mediaServerSession: PlaybackURLProtocol.session)
+
+    let connected = try await pool.withConnection(to: server, preferredUserName: nil) { _ in 1 }
+    XCTAssertEqual(connected, 1, "拆除前可以正常建连")
+
+    pool.tearDown()
+    let requestsBefore = PlaybackURLProtocol.stub.requests().count
+    do {
+      _ = try await pool.withConnection(to: server, preferredUserName: nil) { _ in 2 }
+      XCTFail("拆除后不应再建连")
+    } catch {
+      XCTAssertTrue(error is CancellationError, "\(error)")
+    }
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().count, requestsBefore, "拆除后不再发建连请求")
+  }
+
   func testEpisodeLookupsAreOffWhenInAppPlaybackIsUnavailable() async throws {
     configureDefaultOrderLibrary()
     let episode = try groupEpisode(0)
     let context = context()
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "s1")
 
     backendVersion = "v3.2.5"
-    let oldBackend = makeCoordinator(makeService())
-    let oldAvailability = await oldBackend.episodeAvailability(for: [episode], context: context)
-    XCTAssertNil(oldAvailability)
-    let oldLookup = await oldBackend.episodePlaybackLookup(for: [episode], context: context)
-    XCTAssertNil(oldLookup)
+    await assertGated(makeCoordinator(makeService()), episode: episode, context: context, target: target)
 
     backendVersion = "v3.2.6"
     enabledInSettings = false
-    let disabled = makeCoordinator(makeService())
-    let disabledAvailability = await disabled.episodeAvailability(for: [episode], context: context)
-    XCTAssertNil(disabledAvailability)
-    let disabledLookup = await disabled.episodePlaybackLookup(for: [episode], context: context)
-    XCTAssertNil(disabledLookup)
+    await assertGated(makeCoordinator(makeService()), episode: episode, context: context, target: target)
 
     enabledInSettings = true
-    let nonAdmin = makeCoordinator(makeService(superUser: false))
-    let nonAdminAvailability = await nonAdmin.episodeAvailability(for: [episode], context: context)
-    XCTAssertNil(nonAdminAvailability)
-    let nonAdminLookup = await nonAdmin.episodePlaybackLookup(for: [episode], context: context)
-    XCTAssertNil(nonAdminLookup)
+    await assertGated(makeCoordinator(makeService(superUser: false)), episode: episode, context: context, target: target)
 
     let allowed = makeCoordinator(makeService())
     let allowedAvailability = await allowed.episodeAvailability(for: [episode], context: context)
     XCTAssertEqual(allowedAvailability, [.playable(server: "emby")], "门禁放行时仍能正常判断")
     let allowedLookup = await allowed.episodePlaybackLookup(for: [episode], context: context)
     XCTAssertNotNil(allowedLookup)
+    let allowedProgress = await allowed.seriesProgress(for: target, context: context)
+    XCTAssertNotNil(allowedProgress)
+    let allowedContinuation = await allowed.seriesContinuation(context)
+    XCTAssertNotNil(allowedContinuation)
+    allowedContinuation?.lookups.cancel()
   }
+
+  private func assertGated(
+    _ coordinator: PlaybackCoordinator, episode: MoviePilotEpisode, context: EpisodePlaybackContext,
+    target: PlaybackTarget
+  ) async {
+    let availability = await coordinator.episodeAvailability(for: [episode], context: context)
+    XCTAssertNil(availability)
+    let lookup = await coordinator.episodePlaybackLookup(for: [episode], context: context)
+    XCTAssertNil(lookup)
+    let progress = await coordinator.seriesProgress(for: target, context: context)
+    XCTAssertNil(progress)
+    let continuation = await coordinator.seriesContinuation(context)
+    XCTAssertNil(continuation)
+
+    let requestsBefore = PlaybackURLProtocol.stub.requests().count
+    await coordinator.requestLibraryScan(context: context, scope: .everything)
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().count, requestsBefore, "门禁拦截时不应发请求")
+  }
+
 }

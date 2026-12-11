@@ -542,7 +542,7 @@ final class EpisodeResolver {
     [connection.serverName, connection.reportingServer.absoluteString, connection.userID].joined(separator: "|")
   }
 
-  /// 读过的媒体库配置和它还新不新（过了 `connectionTTL` 要重读）；没读过时为 nil。过期的照常用到重读成功为止，
+  /// 读过的媒体库配置和它还新不新（过了 `PlaybackServerPool.connectionTTL` 要重读）；没读过时为 nil。过期的照常用到重读成功为止，
   /// 不然每次重读期间，靠编号确认过的集会短暂变回不确定。
   private func storedLibraryProfiles(for connection: any MediaServerConnection) -> (
     profiles: [MediaLibraryProfile], isFresh: Bool
@@ -853,7 +853,7 @@ final class EpisodeResolver {
   }
 
   /// 一台服务器上对得上这部剧的整剧条目：按外部编号找到的（同一部剧可能在几个媒体库里各有一个）都留着，
-  /// 再按入库记录里的 ID 补上那一份（见 `idFallbackStrictness`）。某一步失败时返回读到的那些和失败的原因；
+  /// 再按入库记录里的 ID 补上那一份（见 `PlaybackServerPool.idFallbackStrictness`）。某一步失败时返回读到的那些和失败的原因；
   /// 一份都没找到又有失败时抛出那个错误：无法确认这台上没有。
   private static func seriesCopies(
     _ context: EpisodePlaybackContext, on connection: any MediaServerConnection, strict: Bool
@@ -924,7 +924,7 @@ final class EpisodeResolver {
   /// 却没能播这一集的服务器再试一次：这一集可能刚入库，缓存给的条目可能已经删了或重新刮削成了别的集，也可能上次没读全。
   /// 别的服务器缓存里就能播时，不为所属服务器上刚入库的可能先重读一遍整部剧。服务器报错不自动重试（先试其他副本和服务器）。
   /// 以编号为准：先只试确定的文件，各台都没有确定能播的，才按服务器顺序试只按季号集号对上的。
-  /// 每台服务器的读取和起播都在 `withConnection` 里，缓存的地址连不上时换地址重试。
+  /// 每台服务器的读取和起播都在 `PlaybackServerPool.withConnection` 里，缓存的地址连不上时换地址重试。
   func prepareEpisode(
     _ queued: QueuedEpisode, accepting acceptance: EpisodeMatchAcceptance, servers: [MediaServerConf],
     preferredUserName: String?,
