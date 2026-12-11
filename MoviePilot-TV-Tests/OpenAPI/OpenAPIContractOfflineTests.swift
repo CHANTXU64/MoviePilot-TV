@@ -492,7 +492,7 @@ final class OpenAPIContractOfflineTests: XCTestCase {
     // 基线刷新是有意为之的摩擦：换基线时必须同时改这一处期望值，避免快照被悄悄替换。
     let baseline = try OpenAPIContractSupport.loadDocument("openapi-baseline.json")
     XCTAssertEqual(baseline.title, "MoviePilot")
-    XCTAssertEqual(baseline.version, "v3.3.2")
+    XCTAssertEqual(baseline.version, "v3.3.3")
     XCTAssertFalse(baseline.paths.isEmpty)
 
     let fork = try XCTUnwrap(
