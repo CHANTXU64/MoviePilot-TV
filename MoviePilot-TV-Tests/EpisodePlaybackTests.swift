@@ -551,11 +551,11 @@ final class EpisodePlaybackModelTests: XCTestCase {
 
   @MainActor
   func testLibraryItemIDIsOnlyTriedOnTheServerThatOwnsIt() {
-    XCTAssertEqual(PlaybackCoordinator.idFallbackStrictness(on: "a", owner: "a", strict: true), false, "所属服务器上不要求外部编号")
-    XCTAssertNil(PlaybackCoordinator.idFallbackStrictness(on: "b", owner: "a", strict: true), "别的服务器上同号的是另一部")
-    XCTAssertNil(PlaybackCoordinator.idFallbackStrictness(on: "b", owner: "a", strict: false), "只启用一台也不拿别处的 ID 找")
-    XCTAssertEqual(PlaybackCoordinator.idFallbackStrictness(on: "a", owner: nil, strict: true), true)
-    XCTAssertEqual(PlaybackCoordinator.idFallbackStrictness(on: "a", owner: nil, strict: false), false)
+    XCTAssertEqual(PlaybackServerPool.idFallbackStrictness(on: "a", owner: "a", strict: true), false, "所属服务器上不要求外部编号")
+    XCTAssertNil(PlaybackServerPool.idFallbackStrictness(on: "b", owner: "a", strict: true), "别的服务器上同号的是另一部")
+    XCTAssertNil(PlaybackServerPool.idFallbackStrictness(on: "b", owner: "a", strict: false), "只启用一台也不拿别处的 ID 找")
+    XCTAssertEqual(PlaybackServerPool.idFallbackStrictness(on: "a", owner: nil, strict: true), true)
+    XCTAssertEqual(PlaybackServerPool.idFallbackStrictness(on: "a", owner: nil, strict: false), false)
   }
 
   @MainActor

@@ -13,7 +13,7 @@ final class EpisodeTrialService: ObservableObject {
 
   /// 查这一集在不在媒体库里；`fresh` 时不沿用媒体服务器的集索引缓存。
   typealias Availability = @MainActor (EpisodeTrialRequest, _ fresh: Bool) async -> EpisodeAvailability?
-  /// 叫媒体服务器马上入库整理好的这一集（见 `PlaybackCoordinator.requestLibraryScan`）。
+  /// 叫媒体服务器马上入库整理好的这一集（见 `EpisodeResolver.requestLibraryScan`）。
   typealias LibraryScan = @MainActor (EpisodePlaybackContext, LibraryScanRequest) async -> Void
   typealias Sleep = @Sendable (Duration) async throws -> Void
 

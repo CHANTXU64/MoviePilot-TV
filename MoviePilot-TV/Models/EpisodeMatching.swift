@@ -278,7 +278,7 @@ nonisolated struct UncertainEpisodeMatch: Equatable, Sendable {
   /// 这个文件的外部编号在 TMDB 指向别的剧：很可能不是这一集，上一集、下一集不自动接着播它（面板里仍可选择播放）。
   var identityConflict = false
   /// 核对日期用的 MoviePilot 日期：这个文件第一集在所用编号（默认顺序，或 `episodeGroup` 那套）里的播出日期。
-  /// 起播前重新读到条目、日期变了时按它再核对（见 `PlaybackCoordinator.prepareFirstPlayable`），和建集索引时同一个依据。
+  /// 起播前重新读到条目、日期变了时按它再核对（见 `EpisodeResolver.prepareFirstPlayable`），和建集索引时同一个依据。
   var referenceAirDate: String? = nil
   /// 服务器上的集名和这一集同季唯一的具体标题相同，但不够确认（集名来源不清楚，或编号还没在 TMDB 查空）。只作参考，面板里不写，免得说明太长。
   var titleMatches = false
@@ -822,7 +822,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
       && (fresh.path == nil || recorded.path == nil || fresh.path == recorded.path)
   }
 
-  /// 起播前现读的条目还能不能按之前的判断播。按集起播（`PlaybackCoordinator.prepareFirstPlayable`）和详情页
+  /// 起播前现读的条目还能不能按之前的判断播。按集起播（`EpisodeResolver.prepareFirstPlayable`）和详情页
   /// 「继续播放」按服务器上这份续播（`PlaybackTarget.seriesFile`）都按这一处：
   /// - 当成某一集播的（`judgement.tmdbEpisodeID`）：条目还是对应表里记的那一集（`recheck`）；按季号集号对上、
   ///   要核对日期的（`airDateReference`），重新读到的播出日期也不能和那一集对不上（日期可能刚补上或改了）。
