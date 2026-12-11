@@ -284,11 +284,11 @@ final class EpisodePlaybackModelTests: XCTestCase {
       SystemViewModel.playbackSettingRows(backendVersion: nil, inAppPlaybackEnabled: true), [.versionRequirement])
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(backendVersion: "v3.2.6", inAppPlaybackEnabled: true),
-      [.inAppPlayback, .homeMediaTap, .upscalesFullHDVideo, .losslessSurroundAudio])
+      [.inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio])
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(backendVersion: "v3.2.6", inAppPlaybackEnabled: false),
       [.inAppPlayback],
-      "关掉应用内播放后只留应用内播放开关：首页点击行为、1080p 上采样和无损环绕声都只作用于应用内播放器")
+      "关掉应用内播放后只留应用内播放开关：1080p 上采样和无损环绕声都只作用于应用内播放器")
   }
 
   /// 上采样只在设备支持且偏好打开时才传给引擎；设备不支持时存量 true 必须被拦住，

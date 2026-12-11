@@ -359,7 +359,6 @@ class SystemViewModel: ObservableObject {
   private static let doubanCommentsInDetailKey = "detailDoubanComments"
   private static let doubanRecommendationsInDetailKey = "detailDoubanRecommendations"
   private static let autoSearchNewSubscriptionsKey = "autoSearchNewSubscriptions"
-  private static let homeMediaTapPlaysInAppKey = "homeMediaTapPlaysInApp"
 
   /// 打开豆瓣/Bangumi/AniList 条目时是否先识别 TMDB 并打开 TMDB 详情页；识别不到或超过等待时间再打开原来源详情页。
   /// 只在后端共享映射与按需识别/上报 API 可用（v3.2.9 起且版本可解析）时显示和生效。默认开启。
@@ -400,14 +399,6 @@ class SystemViewModel: ObservableObject {
     }
   }
 
-  /// 首页“最近添加”里能在应用内播放的电影和剧集，按下后打开详情页（在详情页播放）；关闭时跳转媒体服务器 App。
-  /// 默认关闭。键名沿用旧的“点击直接播放”，已打开的用户升级后改为打开详情页。见 `HomeViewModel.opensMediaServerApp`。
-  @Published var homeMediaTapPlaysInApp: Bool = false {
-    didSet {
-      UserDefaults.standard.set(homeMediaTapPlaysInApp, forKey: Self.homeMediaTapPlaysInAppKey)
-    }
-  }
-
   /// 应用内播放开关，默认开；后端低于 v3.2.6 时设置页不让打开，入口也不显示（见 `InAppPlaybackAvailability`）。
   @Published var inAppPlaybackEnabled: Bool = true {
     didSet { PlaybackPreferences.setInAppPlaybackEnabled(inAppPlaybackEnabled) }
@@ -433,7 +424,6 @@ class SystemViewModel: ObservableObject {
     /// 后端版本不够：说明版本要求，按下重新读取后端版本（升级后不用重启 App）。
     case versionRequirement
     case inAppPlayback
-    case homeMediaTap
     /// 1080p 上采样到显示尺寸。只在应用内播放可用时才列出：它只作用于应用内播放器。
     case upscalesFullHDVideo
     /// 无损环绕声。同样只作用于应用内播放器。
@@ -445,11 +435,11 @@ class SystemViewModel: ObservableObject {
       backendVersion: apiService.settings?.BACKEND_VERSION, inAppPlaybackEnabled: inAppPlaybackEnabled)
   }
 
-  /// 后端低于 v3.2.6 时只有版本说明，开关打不开；开关关着时，「首页点击行为」「1080p 上采样」「无损环绕声」都不显示
+  /// 后端低于 v3.2.6 时只有版本说明，开关打不开；开关关着时，「1080p 上采样」「无损环绕声」都不显示
   /// ——它们都只作用于应用内播放器，功能没启用时摆出来没有意义。
   static func playbackSettingRows(backendVersion: String?, inAppPlaybackEnabled: Bool) -> [PlaybackSettingRow] {
     guard InAppPlaybackAvailability.supports(backendVersion: backendVersion) else { return [.versionRequirement] }
-    return inAppPlaybackEnabled ? [.inAppPlayback, .homeMediaTap, .upscalesFullHDVideo, .losslessSurroundAudio]
+    return inAppPlaybackEnabled ? [.inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio]
       : [.inAppPlayback]
   }
 
@@ -480,8 +470,6 @@ class SystemViewModel: ObservableObject {
   func reloadPlaybackSettings() {
     let enabled = PlaybackPreferences.isInAppPlaybackEnabled
     if inAppPlaybackEnabled != enabled { inAppPlaybackEnabled = enabled }
-    let homeTap = Self.shouldPlayHomeMediaInApp
-    if homeMediaTapPlaysInApp != homeTap { homeMediaTapPlaysInApp = homeTap }
     let upscales = PlaybackPreferences.upscalesFullHDVideo
     if upscalesFullHDVideo != upscales { upscalesFullHDVideo = upscales }
     let lossless = PlaybackPreferences.losslessSurroundAudio
@@ -627,7 +615,6 @@ class SystemViewModel: ObservableObject {
     doubanCommentsInDetail = Self.shouldShowDoubanCommentsInDetail
     doubanRecommendationsInDetail = Self.shouldShowDoubanRecommendationsInDetail
     autoSearchNewSubscriptions = Self.shouldAutoSearchNewSubscriptions
-    homeMediaTapPlaysInApp = Self.shouldPlayHomeMediaInApp
     inAppPlaybackEnabled = PlaybackPreferences.isInAppPlaybackEnabled
     // 先记下进入设置页时的会话代际，随后 `$session` 的首次回调才不会把“当前会话”误判成变化。
     lastSessionEpoch = apiService.session.epoch
@@ -994,10 +981,6 @@ class SystemViewModel: ObservableObject {
       return true
     }
     return UserDefaults.standard.bool(forKey: doubanRecommendationsInDetailKey)
-  }
-
-  static var shouldPlayHomeMediaInApp: Bool {
-    UserDefaults.standard.bool(forKey: homeMediaTapPlaysInAppKey)
   }
 
   static var shouldAutoSearchNewSubscriptions: Bool {

@@ -188,7 +188,10 @@ final class TopShelfManager: ObservableObject {
     guard isSynchronizationDeferred != deferred else { return }
     isSynchronizationDeferred = deferred
     if deferred {
-      if refreshTask != nil { refreshPending = true }
+      if refreshTask != nil {
+        refreshPending = true
+        Logger.debug("[TopShelf] 更新暂停，条件恢复后继续")
+      }
       refreshTask?.cancel()
       refreshTask = nil
     } else if refreshPending {
@@ -246,13 +249,22 @@ final class TopShelfManager: ObservableObject {
     guard !isSynchronizationDeferred else { return }
     guard apiService.token != nil, isSelectionPermitted(in: apiService.session) else {
       status = selection == nil ? .disabled : .waitingForSession
+      if selection != nil { Logger.debug("[TopShelf] 暂不更新：未登录或当前账号无权显示主屏推荐") }
       return
     }
     guard let settings = currentSessionSettings else {
       status = selection == nil ? .disabled : .waitingForConfiguration
+      if selection != nil { Logger.debug("[TopShelf] 暂不更新：等服务器设置读到后再更新") }
       return
     }
 
+    // 共享文件在 Caches 里，系统清理后只剩偏好里的恢复记录（不含卡片）。记一笔，主屏推荐突然变空时好查。
+    // 要在下面任何写盘之前看：更新刷新配置、换来源都会把 state.json 重新写出来。
+    if let store, (try? store.loadState()) != nil,
+      !FileManager.default.fileExists(atPath: store.stateFileURL.path)
+    {
+      Logger.info("[TopShelf] 主屏推荐缓存已被系统清理，重新生成")
+    }
     let preparationConfiguration = refreshConfiguration(for: apiService.session, settings: settings)
     updateRefreshConfiguration(for: apiService.session)
     guard await refreshSources() else { return }
@@ -395,6 +407,9 @@ final class TopShelfManager: ObservableObject {
         sessionSnapshot, sessionID: sessionID, selection: selection, revision: revision)
       guard !snapshotItems.isEmpty else {
         status = .failed("没有可用于顶层推荐的海报")
+        Logger.warning(
+          "[TopShelf] 没有可用于顶层推荐的海报：来源「\(selection.title)」"
+            + "（\(redactedEndpointForLogging(selection.shelfID))）返回 \(mediaItems.count) 条，都没能准备好")
         return
       }
 
@@ -409,6 +424,9 @@ final class TopShelfManager: ObservableObject {
       try resources.publish(snapshot, replacing: expectedPublication)
       notifyChange()
       status = .ready
+      Logger.info(
+        "[TopShelf] 主屏推荐已更新：来源「\(selection.title)」"
+          + "（\(redactedEndpointForLogging(selection.shelfID))），\(snapshotItems.count) 张")
     } catch is CancellationError {
       return
     } catch {

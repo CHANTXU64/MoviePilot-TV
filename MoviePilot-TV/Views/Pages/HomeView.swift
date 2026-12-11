@@ -211,7 +211,7 @@ private struct MediaSectionView: View {
 
   /// 这一行是「最近添加」还是「继续观看」。
   enum Content {
-    /// 海报卡；按下打开详情页，或按设置跳到媒体服务器 App。
+    /// 海报卡；能在应用内播放时按下打开详情页，否则跳到媒体服务器 App。
     case latest
     /// 剧照卡（播放图标、进度、季集）；按下接着看。
     case continueWatching
@@ -450,20 +450,12 @@ private struct MediaSectionView: View {
     .compositingGroup()
     .contextMenu {
       // 按下打开的那一种不再重复列出；有详情页的不在这里直接播放，播放从详情页开始。
+      // 跳转媒体服务器 App 只在不能应用内播放时发生，这时没有「直接播放」可选，只给详情。
       if opensApp {
-        // 没有详情页的条目，在应用内打开就是直接播放。
-        if viewModel.playsDirectly(item, server: server) {
-          Button {
-            openDetail(item, server: server)
-          } label: {
-            Label("在应用内播放", systemImage: AppSymbol.play)
-          }
-        } else {
-          Button {
-            openDetail(item, server: server)
-          } label: {
-            Label("详情", systemImage: AppSymbol.details)
-          }
+        Button {
+          openDetail(item, server: server)
+        } label: {
+          Label("详情", systemImage: AppSymbol.details)
         }
       } else if canOpenMediaLibrary(item) {
         Button {
