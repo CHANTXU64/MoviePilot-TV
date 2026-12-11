@@ -60,13 +60,16 @@ nonisolated struct PlayerTrack: Equatable, Identifiable, Sendable {
     self.isExternal = isExternal
   }
 
-  /// 引擎给轨道的名字：片源写了标题就是标题，没写时是它自己拼的「ENG (subrip)」「Track 3 (subrip)」，后者不当标题。
+  /// 引擎给轨道的名字：片源写了标题就是标题，没写时是它自己拼的「ENG (subrip)」「Track 3 (subrip)」，
+  /// 外挂轨还会用「External 1」或本地化语言名顶上。这些拼出来的名字不当标题，交给菜单按语言 + 编码显示。
   static func title(fromEngineName name: String, language: String?, codec: String) -> String? {
     let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !name.isEmpty else { return nil }
     if let language, name == "\(language.uppercased()) (\(codec))" { return nil }
+    if let language, name == Locale.current.localizedString(forIdentifier: language) { return nil }
     let generated = "^Track \\d+ \\(" + NSRegularExpression.escapedPattern(for: codec) + "\\)$"
     if name.range(of: generated, options: .regularExpression) != nil { return nil }
+    if name.range(of: #"^External \d+$"#, options: .regularExpression) != nil { return nil }
     return name
   }
 }

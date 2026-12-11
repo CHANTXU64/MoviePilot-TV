@@ -133,11 +133,19 @@ struct EmbyClient {
     guard !raw.isEmpty, !raw.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
     else { return nil }
 
-    if raw.contains("://") {
-      guard let components = URLComponents(string: raw),
+    // 按 URI scheme 分流：第一个 `/`、`?`、`#` 之前出现 `:` 才算绝对地址。
+    // 不能用 `contains("://")`：`data:`、`javascript:` 没有 `//` 会掉进相对路径分支；
+    // 相对地址的 query 里带 `http://` 又会被误判成绝对地址。
+    let colon = raw.firstIndex(of: ":")
+    let pathStart = raw.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" })
+    let hasScheme = colon.map { colon in pathStart.map { colon < $0 } ?? true } ?? false
+    if hasScheme {
+      guard var components = URLComponents(string: raw),
         let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https",
-        components.host != nil
+        let host = components.host, !host.isEmpty
       else { return nil }
+      // 片段不会发给服务器，去掉以免拼进请求地址。
+      components.fragment = nil
       return components.url
     }
 

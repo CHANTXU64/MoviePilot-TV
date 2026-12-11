@@ -230,8 +230,6 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
   let language: String?
   /// 片源写的轨道标题（`Title`）。
   let title: String?
-  /// Emby 拼好的展示名（`DisplayTitle`），如「Chinese (SRT)」；轨道没写标题时拿它当标题。
-  let displayTitle: String?
   let channels: Int?
   /// 字幕轨的强制标记（`IsForced`），如「只在外语对白处显示」的轨。
   let isForced: Bool?
@@ -245,7 +243,7 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
   init(
     type: String?, codec: String?, isDefault: Bool? = nil, profile: String? = nil, isInterlaced: Bool? = nil,
     width: Int? = nil, extendedVideoType: String? = nil, index: Int? = nil, language: String? = nil,
-    title: String? = nil, displayTitle: String? = nil, channels: Int? = nil, isForced: Bool? = nil,
+    title: String? = nil, channels: Int? = nil, isForced: Bool? = nil,
     isHearingImpaired: Bool? = nil, isExternal: Bool? = nil, deliveryURL: String? = nil
   ) {
     self.type = type
@@ -258,7 +256,6 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
     self.index = index
     self.language = language
     self.title = title
-    self.displayTitle = displayTitle
     self.channels = channels
     self.isForced = isForced
     self.isHearingImpaired = isHearingImpaired
@@ -277,7 +274,6 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
     case index = "Index"
     case language = "Language"
     case title = "Title"
-    case displayTitle = "DisplayTitle"
     case channels = "Channels"
     case isForced = "IsForced"
     case isHearingImpaired = "IsHearingImpaired"
@@ -297,7 +293,6 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
     index = try? container.decodeIfPresent(Int.self, forKey: .index)
     language = try? container.decodeIfPresent(String.self, forKey: .language)
     title = try? container.decodeIfPresent(String.self, forKey: .title)
-    displayTitle = try? container.decodeIfPresent(String.self, forKey: .displayTitle)
     channels = try? container.decodeIfPresent(Int.self, forKey: .channels)
     isForced = try? container.decodeIfPresent(Bool.self, forKey: .isForced)
     isHearingImpaired = try? container.decodeIfPresent(Bool.self, forKey: .isHearingImpaired)
@@ -361,8 +356,10 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     mediaStreams = streams?.compactMap(\.value) ?? []
     runTimeTicks = try? container.decodeIfPresent(Int64.self, forKey: .runTimeTicks)
     itemID = try? container.decodeIfPresent(String.self, forKey: .itemID)
-    defaultAudioStreamIndex = try? container.decodeIfPresent(Int.self, forKey: .defaultAudioStreamIndex)
-    defaultSubtitleStreamIndex = try? container.decodeIfPresent(Int.self, forKey: .defaultSubtitleStreamIndex)
+    defaultAudioStreamIndex = Self.validStreamIndex(
+      try? container.decodeIfPresent(Int.self, forKey: .defaultAudioStreamIndex))
+    defaultSubtitleStreamIndex = Self.validStreamIndex(
+      try? container.decodeIfPresent(Int.self, forKey: .defaultSubtitleStreamIndex))
     // 没有 `ChapterIndex` 时截图序号按服务器列表里的位置，要在丢掉读不出的条目之前记下。
     let chapters = try? container.decodeIfPresent([LossyDecodable<EmbyChapter>].self, forKey: .chapters)
     self.chapters = (chapters ?? []).enumerated().compactMap { offset, entry in
@@ -372,6 +369,13 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
         return chapter
       }
     }
+  }
+
+  /// 服务器默认轨序号：负值不是有效的流序号（Emby 用 -1 表示没有默认轨），当作没有，
+  /// 免得阶段 2 把 -1 当成一条真实轨道交给播放器。0 是有效序号，保留。
+  private static func validStreamIndex(_ index: Int?) -> Int? {
+    guard let index, index >= 0 else { return nil }
+    return index
   }
 
   /// 转成与服务器无关的片源：能否直连在这里按 Emby 的数据算好。
@@ -427,15 +431,16 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     if let start = introStart {
       result.append(PlaybackMarker(kind: .intro, startSeconds: start, endSeconds: nil))
     }
-    return result
+    // 没等到终点的片头在循环结束后才补上，可能排到片尾后面；按起点排一次，保证顺序稳定。
+    return result.sorted { $0.startSeconds < $1.startSeconds }
   }
 
   /// 这个版本的音轨和字幕轨。内嵌字幕轨全部保留：播放器本来就会列出它们，阶段 2 还要靠它们对上
   /// 服务器默认轨和上报序号；外挂字幕只留引擎能播的，选不中的不列进来。
   var tracks: [ServerTrack] {
     mediaStreams.enumerated().compactMap { position, stream in
-      let title = trimmedNonEmpty([stream.title, stream.displayTitle])
-      switch stream.type?.lowercased() {
+      let title = trimmedNonEmpty([stream.title])
+      switch stream.streamType {
       case "audio":
         return ServerTrack(
           kind: .audio, serverStreamIndex: stream.index, position: position, codec: stream.codec,
@@ -479,24 +484,33 @@ nonisolated enum EmbySubtitleFormat {
   /// 编码名或交付地址的后缀 → 交给引擎的 `formatHint`。引擎不支持的格式返回 nil，这条字幕就不列出来。
   /// PGS 必须给 `"sup"`：引擎只认 `sup` 这个扩展名，给 `"pgssub"` 会落到 `subrip` 当文字字幕解。
   static func hint(codec: String?, deliveryURL: String?) -> String? {
-    switch codec?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    let codecName = codec?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    switch codecName {
     case "subrip", "srt": return "srt"
     case "ass": return "ass"
     case "ssa": return "ssa"
     case "webvtt", "vtt": return "vtt"
     case "pgssub", "pgs", "hdmv_pgs_subtitle": return "sup"
-    default: break
+    case "": break
+    // 编码名认得但不支持（sub / dvdsub / smi 等）：不再拿地址后缀猜，免得把错格式交给引擎。
+    default: return nil
     }
-    let path = deliveryURL?.split(separator: "?", maxSplits: 1).first.map(String.init) ?? ""
-    let fileExtension = path.split(separator: ".").last.map { $0.lowercased() } ?? ""
+    guard let path = deliveryURL?.split(separator: "?", maxSplits: 1).first.map(String.init) else { return nil }
+    let fileExtension = (path as NSString).pathExtension.lowercased()
     return ["srt", "ass", "ssa", "vtt", "sup"].contains(fileExtension) ? fileExtension : nil
   }
 }
 
 extension EmbyMediaStream {
+  /// 去掉空白、转小写的流类型（`video` / `audio` / `subtitle`）。
+  nonisolated var streamType: String? {
+    let value = type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    return value.isEmpty ? nil : value
+  }
+
   /// 标成外挂的字幕流，不管能不能播。
   nonisolated var isExternalSubtitle: Bool {
-    type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "subtitle" && isExternal == true
+    streamType == "subtitle" && isExternal == true
   }
 
   /// 外挂字幕流且引擎能播：有 `IsExternal`、有交付地址、格式在白名单里。

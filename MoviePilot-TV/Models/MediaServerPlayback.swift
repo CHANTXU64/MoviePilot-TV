@@ -577,10 +577,12 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   let markers: [PlaybackMarker]
   /// 这个版本的音轨和字幕轨。内嵌字幕轨全部保留；外挂字幕只留引擎能播的。
   let tracks: [ServerTrack]
-  /// 服务器按当前用户算出的默认音轨（Emby 的 `DefaultAudioStreamIndex`）。和轨道上的文件默认标记是两回事。
+  /// 服务器按当前用户算出的默认音轨（Emby 的 `DefaultAudioStreamIndex`）。和轨道上的文件默认标记是两回事；
+  /// 服务器给负值（-1 表示没有默认轨）时当作 nil。
   let defaultAudioStreamIndex: Int?
   /// 服务器按当前用户算出的默认字幕轨（Emby 的 `DefaultSubtitleStreamIndex`）。和文件默认标记是两回事；
-  /// 首选语言没有匹配的字幕时先用它、再用文件默认轨（阶段 2 的选轨规则）；服务器没给（如以后的 MP）时为 nil。
+  /// 首选语言没有匹配的字幕时先用它、再用文件默认轨（阶段 2 的选轨规则）；服务器没给（如以后的 MP）
+  /// 或给负值（-1 表示没有默认轨）时为 nil。
   let defaultSubtitleStreamIndex: Int?
 
   init(

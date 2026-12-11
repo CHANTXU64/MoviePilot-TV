@@ -147,7 +147,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
         return nil
       }
       return ExternalSubtitle(
-        url: url, title: trimmedNonEmpty([stream.title, stream.displayTitle]), language: stream.language,
+        url: url, title: trimmedNonEmpty([stream.title]), language: stream.language,
         isForced: stream.isForced ?? false, isHearingImpaired: stream.isHearingImpaired ?? false,
         isDefault: stream.isDefault ?? false, headers: nil, formatHint: formatHint,
         serverStreamIndex: stream.index)
