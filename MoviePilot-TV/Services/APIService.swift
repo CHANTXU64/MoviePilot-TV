@@ -344,7 +344,7 @@ nonisolated private func decodeStrictActionResponseSync(from data: Data) throws 
   )
 }
 
-/// `/download/subtitle` 的成功标记和落盘路径。`data.files` 只用来给用户看存到了哪里：
+/// `/download/subtitle` 的成功标记和落盘路径。`data.files` 只写日志、不参与成功判定：
 /// 形状不对或旧版没有这个字段时按空数组处理，不能把已经成功的下载判成失败。
 nonisolated private func decodeSubtitleDownloadResponse(from data: Data) throws -> (
   success: Bool, message: String?, files: [String]
@@ -364,9 +364,11 @@ nonisolated private func decodeSubtitleDownloadResponse(from data: Data) throws 
 
     init(from decoder: Decoder) throws {
       let container = try decoder.container(keyedBy: CodingKeys.self)
-      success = try? container.decodeIfPresent(Bool.self, forKey: .success)
-      message = try? container.decodeIfPresent(String.self, forKey: .message)
-      message_i18n = try? container.decodeIfPresent(String.self, forKey: .message_i18n)
+      // success / message 按严格合同解码：类型不对就是畸形响应，失败关闭。
+      success = try container.decodeIfPresent(Bool.self, forKey: .success)
+      message = try container.decodeIfPresent(String.self, forKey: .message)
+      message_i18n = try container.decodeIfPresent(String.self, forKey: .message_i18n)
+      // data 只是给用户看的落盘路径，形状不对不影响成功判定。
       data = try? container.decodeIfPresent(Payload.self, forKey: .data)
     }
   }

@@ -764,6 +764,23 @@ final class SubtitleSearchTests: XCTestCase {
     XCTAssertNil(model.completionDetail, "关掉面板后不再有成功说明")
   }
 
+  /// 成功标记和 message 类型不对属于畸形响应，必须失败关闭；只有 data 里的落盘路径可以容错。
+  func testDownloadFailsClosedForMalformedEnvelopeFields() async throws {
+    let api = service()
+    let info = SubtitleInfo(title: "中字", enclosure: "https://sub.example/a.zip")
+    for body in [#"{"success":true,"message":123}"#, #"{"success":"yes"}"#] {
+      SubtitleSearchURLProtocol.reset()
+      SubtitleSearchURLProtocol.downloadBody = Data(body.utf8)
+      do {
+        _ = try await api.downloadSubtitle(
+          subtitle: info, mediaSource: "themoviedb", mediaId: "550", savePath: nil)
+        XCTFail("畸形响应不应当成下载成功：\(body)")
+      } catch {
+        // 解码失败或通用失败都算失败关闭。
+      }
+    }
+  }
+
   func testSparseSubtitleContractAndRawNumericSizeRoundTrip() throws {
     let input = #"[{"site":1,"site_order":2,"site_proxy":true,"size":12.5,"grabs":3,"subtitle_id":"7","meta_info":{"season":0},"episode_list":[1,2]}, {"title":"稀疏","size":null}]"#
     let items = try JSONDecoder().decode([SubtitleInfo].self, from: Data(input.utf8))

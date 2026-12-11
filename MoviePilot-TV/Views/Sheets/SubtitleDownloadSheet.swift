@@ -5,7 +5,7 @@ import SwiftUI
 /// 左栏是这条字幕的信息（标题、描述，季集 / 大小 / 发布时间 / 下载次数 / 语言 / 站点），
 /// 右栏是保存路径、媒体来源、媒体 ID 和「下载」。字幕必须对应到一部媒体才能下载，
 /// 所以来源和 ID 一直显示；从媒体页搜索时已带入，打开时焦点默认在「下载」上。
-/// 下载成功后右栏换成成功提示（字幕存在哪里、怎么让播放器认到），不再自动关闭。
+/// 下载成功后右栏换成结果和下一步说明，不再自动关闭。
 /// 关闭交给 Menu 键或「关闭」按钮，不放「取消」；关闭时由打开它的页面收尾（见 `SubtitleResultView`）。
 struct SubtitleDownloadSheet: View {
   @ObservedObject var viewModel: SubtitleDownloadViewModel
@@ -29,13 +29,6 @@ struct SubtitleDownloadSheet: View {
     .defaultFocus($isConfirmFocused, true)
     .task { await viewModel.loadDirectories() }
     .task { await sources.load() }
-    .onChange(of: viewModel.state) { _, state in
-      // 成功后面板不再自动关闭：先把字幕存在哪里给用户看清楚，焦点移到「关闭」。
-      if state == .completed {
-        isConfirmFocused = false
-        isCompletionFocused = true
-      }
-    }
     .cancelOnExternalNavigation()
   }
 
@@ -105,6 +98,8 @@ struct SubtitleDownloadSheet: View {
       ) {}
         .padding(.top, 28)
     }
+    // 视图真正出现后再给「关闭」设焦点，比在 state 变化时同步赋值可靠。
+    .onAppear { isCompletionFocused = true }
   }
 
   /// 成功提示两行：第一行说结果，第二行只说怎么让它出现在播放器里。
