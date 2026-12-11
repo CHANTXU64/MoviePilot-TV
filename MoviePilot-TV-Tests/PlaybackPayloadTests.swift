@@ -10,10 +10,11 @@ final class PlaybackPayloadTests: XCTestCase {
     try XCTUnwrap(URL(string: string))
   }
 
-  /// 载荷里的请求头、外挂字幕和语言偏好都要原样进 `LoadOptions`；同源继承规则靠 `headers` 的 nil 表达，不在这里改写。
+  /// 载荷里的请求头、外挂字幕和语言偏好都要原样进 `LoadOptions`；同源继承规则靠 `headers` 的 nil / 空字典区分，不在这里改写。
   func testLoadOptionsMapPayloadToEngine() throws {
     let subtitleURL = try url("https://subs.example.com/e1.zh.srt")
     let inheritedSubtitleURL = try url("https://subs.example.com/e1.en.srt")
+    let explicitlyNotInheritingURL = try url("https://subs.example.com/e1.ja.srt")
     let payload = PlaybackPayload(
       media: .url(try url("http://lan.playback-tests.local/Videos/m1/stream.mkv?api_key=k-456")),
       headers: ["Cookie": "MoviePilot=abc", "User-Agent": "MoviePilot-TV"],
@@ -22,6 +23,7 @@ final class PlaybackPayloadTests: XCTestCase {
           url: subtitleURL, title: "简体中文", language: "zh-Hans", isForced: true, isHearingImpaired: true,
           isDefault: true, headers: ["Authorization": "Bearer t"], formatHint: "srt"),
         ExternalSubtitle(url: inheritedSubtitleURL, language: "en", formatHint: "srt"),
+        ExternalSubtitle(url: explicitlyNotInheritingURL, language: "ja", headers: [:], formatHint: "srt"),
       ])
     let preferences = LoadPreferences(audioLanguages: ["zh"], subtitleLanguages: ["en", "zh"])
     let options = AetherPlayer.makeLoadOptions(payload: payload, preferences: preferences, matchContentEnabled: true)
@@ -29,8 +31,8 @@ final class PlaybackPayloadTests: XCTestCase {
     XCTAssertEqual(options.httpHeaders, payload.headers)
     XCTAssertEqual(options.preferredAudioLanguages, ["zh"])
     XCTAssertEqual(options.preferredSubtitleLanguages, ["en", "zh"])
+    XCTAssertEqual(options.externalSubtitles.count, 3)
     let track = try XCTUnwrap(options.externalSubtitles.first)
-    XCTAssertEqual(options.externalSubtitles.count, 2)
     XCTAssertEqual(track.url, subtitleURL)
     XCTAssertEqual(track.name, "简体中文")
     XCTAssertEqual(track.language, "zh-Hans")
@@ -40,8 +42,9 @@ final class PlaybackPayloadTests: XCTestCase {
     XCTAssertEqual(track.httpHeaders, ["Authorization": "Bearer t"])
     XCTAssertEqual(track.formatHint, "srt")
     XCTAssertNil(
-      try XCTUnwrap(options.externalSubtitles.last).httpHeaders,
-      "headers 为 nil 表示同源时继承视频请求头，不能改写成空字典")
+      options.externalSubtitles[1].httpHeaders, "headers 为 nil 表示同源时继承视频请求头，不能改写成空字典")
+    XCTAssertEqual(
+      options.externalSubtitles[2].httpHeaders, [:], "headers 为 [:] 表示明确不继承视频请求头，不能改写成 nil")
     XCTAssertTrue(options.skipsContainerAttachments, "附件读取的既有设置不能丢")
   }
 
@@ -76,7 +79,9 @@ final class PlaybackPayloadTests: XCTestCase {
       externalSubtitles: [
         ExternalSubtitle(
           url: try url("https://subs.example.com/e1.srt?token=sub-token"),
-          headers: ["X-Emby-Token": "sub-header-token"])
+          headers: ["X-Emby-Token": "sub-header-token"]),
+        // 与视频地址同一个主机名、同一个密钥值：用来验证登记时会去重。
+        ExternalSubtitle(url: try url("http://emby.home.example/e1.srt?token=k-456")),
       ])
     let secrets = PlaybackEngineLog.secrets(in: payload)
 
@@ -92,6 +97,8 @@ final class PlaybackPayloadTests: XCTestCase {
 
     XCTAssertFalse(secrets.contains("MoviePilot-TV/1.0"), "普通请求头不是密钥，不登记")
     XCTAssertFalse(secrets.contains("http://referer.example/page"), "普通请求头的地址不登记")
+    XCTAssertEqual(secrets.filter { $0 == "emby.home.example" }.count, 1, "同一个主机名只登记一次")
+    XCTAssertEqual(secrets.filter { $0 == "k-456" }.count, 1, "同一个密钥值只登记一次")
     XCTAssertEqual(Set(secrets).count, secrets.count, "重复的值只登记一次")
   }
 }
