@@ -239,7 +239,7 @@ final class CompatibilityManifestServiceTests: XCTestCase {
     XCTAssertTrue(legacyRevoked.isEmpty, "迁移后保留旧缓存中的显式撤销")
   }
 
-  func testMissingManifestKeepsCachedVersionsAndWaitsTwelveHours() async throws {
+  func testMissingManifestKeepsCachedVersionsAndWaitsRegularInterval() async throws {
     let suite = "CompatibilityManifestTests.\(UUID().uuidString)"
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -263,7 +263,7 @@ final class CompatibilityManifestServiceTests: XCTestCase {
     XCTAssertEqual(missing, first)
     XCTAssertEqual(service.cachedVersions(appVersion: "v0.99.1"), first)
 
-    clock = clock.addingTimeInterval(12 * 60 * 60 - 1)
+    clock = clock.addingTimeInterval(VersionCheckSchedule.regularInterval - 1)
     let throttled = await service.refreshIfNeeded(appVersion: "v0.99.1")
     XCTAssertEqual(throttled, first)
     XCTAssertEqual(counter.count, 2)
@@ -301,7 +301,7 @@ final class CompatibilityManifestServiceTests: XCTestCase {
     XCTAssertEqual(counter.count, 2)
 
     _ = await service.refreshIfNeeded(appVersion: "0.98.4")
-    XCTAssertEqual(counter.count, 2, "同一 TV 版本仍按 12 小时节流")
+    XCTAssertEqual(counter.count, 2, "同一 TV 版本仍按常规间隔节流")
   }
 
   func testThrottleRechecksWhenClockRolledBack() async throws {

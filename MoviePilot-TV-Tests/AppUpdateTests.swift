@@ -168,7 +168,7 @@ final class AppUpdateTests: XCTestCase {
     XCTAssertEqual(model.availableAppUpdateVersion, "v999.0.0")
   }
 
-  func testMissingReleaseClearsUpdateAndWaitsTwelveHoursBeforeCheckingAgain() async throws {
+  func testMissingReleaseClearsUpdateAndWaitsRegularIntervalBeforeCheckingAgain() async throws {
     let suite = "AppUpdateTests.\(UUID().uuidString)"
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -190,7 +190,7 @@ final class AppUpdateTests: XCTestCase {
     XCTAssertNil(model.availableAppUpdateVersion)
     XCTAssertNil(updates.cachedLatestTag)
 
-    clock = clock.addingTimeInterval(12 * 60 * 60 - 1)
+    clock = clock.addingTimeInterval(VersionCheckSchedule.regularInterval - 1)
     await model.checkAppUpdateIfNeeded()
     XCTAssertEqual(counter.count, 2)
     XCTAssertNil(model.availableAppUpdateVersion)
