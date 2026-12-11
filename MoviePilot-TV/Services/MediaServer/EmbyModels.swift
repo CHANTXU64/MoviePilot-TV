@@ -290,7 +290,7 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
     isInterlaced = try? container.decodeIfPresent(Bool.self, forKey: .isInterlaced)
     width = try? container.decodeIfPresent(Int.self, forKey: .width)
     extendedVideoType = try? container.decodeIfPresent(String.self, forKey: .extendedVideoType)
-    index = try? container.decodeIfPresent(Int.self, forKey: .index)
+    index = normalizedStreamIndex(try? container.decodeIfPresent(Int.self, forKey: .index))
     language = try? container.decodeIfPresent(String.self, forKey: .language)
     title = try? container.decodeIfPresent(String.self, forKey: .title)
     channels = try? container.decodeIfPresent(Int.self, forKey: .channels)
@@ -356,9 +356,9 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     mediaStreams = streams?.compactMap(\.value) ?? []
     runTimeTicks = try? container.decodeIfPresent(Int64.self, forKey: .runTimeTicks)
     itemID = try? container.decodeIfPresent(String.self, forKey: .itemID)
-    defaultAudioStreamIndex = Self.validStreamIndex(
+    defaultAudioStreamIndex = normalizedStreamIndex(
       try? container.decodeIfPresent(Int.self, forKey: .defaultAudioStreamIndex))
-    defaultSubtitleStreamIndex = Self.validStreamIndex(
+    defaultSubtitleStreamIndex = normalizedStreamIndex(
       try? container.decodeIfPresent(Int.self, forKey: .defaultSubtitleStreamIndex))
     // 没有 `ChapterIndex` 时截图序号按服务器列表里的位置，要在丢掉读不出的条目之前记下。
     let chapters = try? container.decodeIfPresent([LossyDecodable<EmbyChapter>].self, forKey: .chapters)
@@ -371,18 +371,14 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     }
   }
 
-  /// 服务器默认轨序号：负值不是有效的流序号（Emby 用 -1 表示没有默认轨），当作没有，
-  /// 免得阶段 2 把 -1 当成一条真实轨道交给播放器。0 是有效序号，保留。
-  private static func validStreamIndex(_ index: Int?) -> Int? {
-    guard let index, index >= 0 else { return nil }
-    return index
-  }
-
   /// 转成与服务器无关的片源：能否直连在这里按 Emby 的数据算好。
   /// `chapterImage` 按条目 ID、章节序号和版本标签给出章节截图地址；不传时章节不带截图。
   /// 片源没给 `ItemId` 时截图挂在 `fallbackItemID` 上：只有一个版本时它就是正在播的条目。
+  /// 外挂字幕的最终准入由调用方给的 `playableExternalSubtitlePositions` 决定：解析交付地址需要服务器地址和密钥，
+  /// 只有连接层知道。不传时按静态格式判断（测试和预览用）。
   func serverSource(
-    fallbackItemID: String? = nil, chapterImage: ((_ itemID: String, _ index: Int, _ tag: String) -> URL?)? = nil
+    fallbackItemID: String? = nil, chapterImage: ((_ itemID: String, _ index: Int, _ tag: String) -> URL?)? = nil,
+    playableExternalSubtitlePositions: Set<Int>? = nil
   ) -> ServerMediaSource {
     let unsupported: PlaybackUnsupported?
     switch EmbyDirectPlay.evaluate(self) {
@@ -394,7 +390,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
       runtimeSeconds: runTimeTicks.map(EmbyTicks.seconds),
       chapters: serverChapters(itemID: trimmedNonEmpty([itemID, fallbackItemID]), image: chapterImage),
       markers: markers,
-      tracks: tracks,
+      tracks: tracks(playableExternalSubtitlePositions: playableExternalSubtitlePositions),
       defaultAudioStreamIndex: defaultAudioStreamIndex,
       defaultSubtitleStreamIndex: defaultSubtitleStreamIndex)
   }
@@ -436,8 +432,9 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
   }
 
   /// 这个版本的音轨和字幕轨。内嵌字幕轨全部保留：播放器本来就会列出它们，阶段 2 还要靠它们对上
-  /// 服务器默认轨和上报序号；外挂字幕只留引擎能播的，选不中的不列进来。
-  var tracks: [ServerTrack] {
+  /// 服务器默认轨和上报序号；外挂字幕只留引擎能播的。`playableExternalSubtitlePositions` 是连接层
+  /// 已经解析出交付地址的外挂字幕在 `mediaStreams` 里的位置，保证片源轨道和播放载荷用同一份准入结果。
+  func tracks(playableExternalSubtitlePositions: Set<Int>? = nil) -> [ServerTrack] {
     mediaStreams.enumerated().compactMap { position, stream in
       let title = trimmedNonEmpty([stream.title])
       switch stream.streamType {
@@ -448,7 +445,11 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
           isDefault: stream.isDefault ?? false, isForced: stream.isForced ?? false,
           isHearingImpaired: stream.isHearingImpaired ?? false, isExternal: false)
       case "subtitle":
-        if stream.isExternal == true, !stream.isPlayableExternalSubtitle { return nil }
+        if stream.isExternal == true {
+          guard stream.isPlayableExternalSubtitle,
+            playableExternalSubtitlePositions?.contains(position) ?? true
+          else { return nil }
+        }
         return ServerTrack(
           kind: .subtitle, serverStreamIndex: stream.index, position: position, codec: stream.codec,
           language: stream.language, title: title, channels: stream.channels,
@@ -458,12 +459,6 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
         return nil
       }
     }
-  }
-
-  /// 这个版本的外挂字幕流，按服务器的顺序。`prepareStream` 把它们放进 `PlaybackPayload.externalSubtitles`；
-  /// 引擎按数组下标给外挂轨编号，`ExternalSubtitle.serverStreamIndex` 负责映射回这里的服务器序号。
-  var externalSubtitleStreams: [EmbyMediaStream] {
-    mediaStreams.filter(\.isPlayableExternalSubtitle)
   }
 
   /// 只取普通章节。Emby 把片头、片尾检测的标记（`IntroStart`、`CreditsStart` 等）也放在章节列表里，它们不是章节。
@@ -477,6 +472,13 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
       return ServerChapter(name: chapter.name, startSeconds: EmbyTicks.seconds(ticks), imageURL: imageURL)
     }
   }
+}
+
+/// 服务器流序号：负值不是有效序号（Emby 用 -1 表示没有默认轨），当作没有，
+/// 免得阶段 2 把 -1 当成一条真实轨道或上报一个不存在的序号。0 是有效序号，保留。
+nonisolated private func normalizedStreamIndex(_ index: Int?) -> Int? {
+  guard let index, index >= 0 else { return nil }
+  return index
 }
 
 /// Emby 的外挂字幕能不能交给应用内播放器：引擎认哪些格式，以及这些格式的 `formatHint` 怎么给。
