@@ -121,7 +121,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       try client.directStreamURL(itemID: item.id, selection: selection, playSessionID: info.playSessionID)
     }
     let fallbackItemID = info.mediaSources.count == 1 ? item.id : nil
-    // 外挂字幕只解析一次：选中的版本用来建载荷，所有版本用同一份位置集合过滤片源轨道，
+    // 选中版本先解析一次用于播放载荷；版本列表再各自解析用于轨道准入。两处用同一套规则，
     // 保证 `ServerMediaSource.tracks` 和 `PlaybackPayload.externalSubtitles` 的准入一致。
     let selectedSubtitles = resolvedExternalSubtitles(of: selection.source)
     logSkippedExternalSubtitles(

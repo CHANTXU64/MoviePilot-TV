@@ -744,18 +744,23 @@ final class InAppPlaybackModelTests: XCTestCase {
       "外挂字幕轨保留，服务器流序号带上")
   }
 
-  /// Emby 的 -1 表示没有默认轨，不能当成流序号；0 是有效序号，要保留。
-  func testEmbyNegativeDefaultStreamIndexesAreTreatedAsMissing() throws {
+  /// 服务器默认轨要区分三种状态：没给（nil）、字幕关闭（-1）、流序号（>=0）。
+  /// 音轨的负值是无效序号，仍当作没有。
+  func testEmbyDefaultStreamIndexKeepsSubtitleClosedState() throws {
     let negative = try decode(
       EmbyMediaSource.self,
       #"{"Id":"src1","Container":"mkv","MediaStreams":[],"DefaultAudioStreamIndex":-1,"DefaultSubtitleStreamIndex":-1}"#)
-    XCTAssertNil(negative.defaultAudioStreamIndex, "负的音轨序号当作没有")
-    XCTAssertNil(negative.defaultSubtitleStreamIndex, "负的字幕轨序号当作没有")
+    XCTAssertNil(negative.defaultAudioStreamIndex, "音轨负值当没有")
+    XCTAssertEqual(negative.defaultSubtitleStreamIndex, -1, "字幕 -1 表示关闭，要单独保留")
     let zero = try decode(
       EmbyMediaSource.self,
       #"{"Id":"src2","Container":"mkv","MediaStreams":[],"DefaultAudioStreamIndex":0,"DefaultSubtitleStreamIndex":0}"#)
     XCTAssertEqual(zero.defaultAudioStreamIndex, 0)
     XCTAssertEqual(zero.defaultSubtitleStreamIndex, 0)
+    let missing = try decode(
+      EmbyMediaSource.self, #"{"Id":"src3","Container":"mkv","MediaStreams":[]}"#)
+    XCTAssertNil(missing.defaultAudioStreamIndex)
+    XCTAssertNil(missing.defaultSubtitleStreamIndex)
   }
 
   /// 内嵌流即使带了交付地址（Emby 开启边播边提取时会给），也不能当成外挂再注册一遍。
@@ -1571,79 +1576,53 @@ final class EmbyClientTests: XCTestCase {
     XCTAssertEqual(
       external, ["srt", "subrip", "ass", "ssa", "vtt", "pgssub"],
       "只声明引擎能播的外挂格式；VobSub（sub / dvdsub / dvbsub）不声明")
+    let embed = Set(
+      subtitleProfiles.filter { $0["Method"] as? String == "Embed" }.compactMap { $0["Format"] as? String })
+    XCTAssertEqual(
+      embed, ["srt", "subrip", "ass", "ssa", "pgssub", "mov_text"],
+      "内嵌 SRT 的 Codec 是 subrip，声明了才会按内嵌交付")
   }
 
   /// 外挂字幕的交付地址：相对路径要接在反代前缀后、原样保留已编码路径，`api_key` 占位符换成本机密钥；
   /// 绝对地址（外站字幕）原样返回，不能把本机密钥发给第三方主机。
-  func testSubtitleURLResolvesDeliveryPathsAndKeepsThirdPartyURIs() throws {
+  /// Emby 实测的 DeliveryUrl 是带真实 api_key 的相对路径；绝对地址原样使用，不碰路径、query 和本机密钥。
+  func testSubtitleURLUsesServerPathWithOurKeyAndLeavesAbsoluteURLsAlone() throws {
     let resolved = try XCTUnwrap(
       client().subtitleURL(
-        deliveryURL: "/Videos/m1/src%201/Subtitles/3/0/Stream.srt?api_key={emby-token}"))
+        deliveryURL: "/Videos/400105/mediasource_400105/Subtitles/5/0/Stream.srt?api_key=server-key"))
     XCTAssertEqual(resolved.host, "wan.playback-tests.local")
-    XCTAssertEqual(resolved.path(percentEncoded: true), "/emby/Videos/m1/src%201/Subtitles/3/0/Stream.srt")
+    XCTAssertEqual(
+      resolved.path(percentEncoded: true),
+      "/emby/Videos/400105/mediasource_400105/Subtitles/5/0/Stream.srt", "路径接在反代前缀后面")
     let query = URLComponents(url: resolved, resolvingAgainstBaseURL: false)?.queryItems ?? []
-    XCTAssertEqual(query.map(\.name), ["api_key"], "占位符丢弃，只留本机密钥")
+    XCTAssertEqual(query.map(\.name), ["api_key"], "服务器给的 api_key 换成配置里的密钥")
     XCTAssertEqual(query.first?.value, "k+&=y", "密钥按 query 规则编码后往返保真")
 
-    let keptQuery = try XCTUnwrap(
-      client().subtitleURL(deliveryURL: "/Videos/m1/Subtitles/3/Stream.srt?start=0&api_key=old"))
-    let keptItems = URLComponents(url: keptQuery, resolvingAgainstBaseURL: false)?.queryItems ?? []
-    XCTAssertEqual(keptItems.map(\.name), ["start", "api_key"], "其他参数原样保留，旧密钥被换掉")
-    XCTAssertEqual(keptItems.last?.value, "k+&=y")
+    let duplicated = try XCTUnwrap(
+      client().subtitleURL(deliveryURL: "/Videos/a.srt?api_key=old&apikey=old&start=0"))
+    let duplicatedItems = URLComponents(url: duplicated, resolvingAgainstBaseURL: false)?.queryItems ?? []
+    XCTAssertEqual(duplicatedItems.map(\.name), ["start", "api_key"], "重复和旧鉴权参数都去掉，只留一个")
+    XCTAssertEqual(duplicatedItems.last?.value, "k+&=y")
 
-    let thirdParty = "https://subs.example.com/a.srt?token=abc"
-    XCTAssertEqual(client().subtitleURL(deliveryURL: thirdParty)?.absoluteString, thirdParty)
+    // 绝对地址原样使用：不改路径、不改 query、不加本机密钥。
+    let absolutePlaceholder = try XCTUnwrap(
+      client().subtitleURL(
+        deliveryURL: "https://wan.playback-tests.local/emby/Videos/a.srt?api_key={emby-token}"))
+    XCTAssertTrue(absolutePlaceholder.absoluteString.contains("emby-token"), "占位符原样保留")
+    XCTAssertFalse(absolutePlaceholder.absoluteString.contains("k%2B"), "不把本机密钥带到绝对地址")
+    for absolute in [
+      "https://wan.playback-tests.local/Videos/a.srt?api_key=real-signature",
+      "https://subs.example.com/a.srt?metadata=%7B%22id%22%3A1%7D",
+    ] {
+      XCTAssertEqual(client().subtitleURL(deliveryURL: absolute)?.absoluteString, absolute, "绝对地址原样使用")
+    }
+
+    XCTAssertNil(client().subtitleURL(deliveryURL: ""))
+    XCTAssertNil(client().subtitleURL(deliveryURL: "  "))
+    XCTAssertNil(client().subtitleURL(deliveryURL: "//other.example/a.srt"), "协议相对地址会换主机，不能带密钥")
     XCTAssertEqual(
       client().subtitleURL(deliveryURL: "/Videos/a%20b.srt")?.path(percentEncoded: true),
       "/emby/Videos/a%20b.srt", "已编码的合法路径原样保留")
-    XCTAssertNil(client().subtitleURL(deliveryURL: ""))
-    XCTAssertNil(client().subtitleURL(deliveryURL: "  "))
-    XCTAssertNil(client().subtitleURL(deliveryURL: "file:///tmp/a.srt"))
-    XCTAssertNil(client().subtitleURL(deliveryURL: "//other.example/a.srt"))
-    // 这些字符直接赋给 percentEncodedPath / percentEncodedQuery 会让 Foundation trap，必须提前判掉。
-    XCTAssertNil(client().subtitleURL(deliveryURL: "/Videos/a b.srt"), "空格")
-    XCTAssertNil(client().subtitleURL(deliveryURL: "/Videos/中文.srt"), "非 ASCII")
-    XCTAssertNil(client().subtitleURL(deliveryURL: "/Videos/a%zz.srt"), "坏掉的百分号转义")
-    XCTAssertNil(client().subtitleURL(deliveryURL: "/Videos/a.srt?x=a%zz"), "query 里的坏转义")
-    XCTAssertNil(client().subtitleURL(deliveryURL: "/Videos/a.srt?x=a#b"), "query 里的 #")
-    XCTAssertNil(client().subtitleURL(deliveryURL: "https:///a.srt"), "空主机")
-    XCTAssertNil(client().subtitleURL(deliveryURL: "data:text/plain,abc"), "非 http scheme")
-
-    let relativeWithSchemeInQuery = try XCTUnwrap(
-      client().subtitleURL(deliveryURL: "/Videos/a.srt?x=http://foo"))
-    XCTAssertEqual(
-      URLComponents(url: relativeWithSchemeInQuery, resolvingAgainstBaseURL: false)?.queryItems?.map(\.name),
-      ["x", "api_key"], "相对地址 query 里的 http:// 不能把它误判成绝对地址")
-    XCTAssertEqual(
-      client().subtitleURL(deliveryURL: "https://subs.example.com/a.srt#frag")?.absoluteString,
-      "https://subs.example.com/a.srt", "片段不留在请求地址里")
-
-    // 同源绝对地址也是这台服务器的交付地址：占位符换成本机密钥，已有有效签名原样保留。
-    let sameOrigin = try XCTUnwrap(
-      client().subtitleURL(
-        deliveryURL: "https://wan.playback-tests.local/emby/Videos/a.srt?api_key={emby-token}"))
-    XCTAssertEqual(
-      URLComponents(url: sameOrigin, resolvingAgainstBaseURL: false)?.queryItems?.first?.value, "k+&=y")
-    // Emby 给的绝对地址通常不带反代前缀，要按配置前缀补上。
-    XCTAssertEqual(
-      client().subtitleURL(
-        deliveryURL: "https://wan.playback-tests.local/Videos/a.srt?api_key={emby-token}")?
-        .path(percentEncoded: true),
-      "/emby/Videos/a.srt")
-    let signed = "https://wan.playback-tests.local/emby/Videos/a.srt?api_key=real-signature"
-    XCTAssertEqual(client().subtitleURL(deliveryURL: signed)?.absoluteString, signed)
-    // 不同端口不是同源：不能带本机密钥；带占位符的未知地址直接跳过。
-    XCTAssertNil(
-      client().subtitleURL(
-        deliveryURL: "https://wan.playback-tests.local:8443/emby/Videos/a.srt?api_key={emby-token}"))
-    XCTAssertEqual(
-      client().subtitleURL(deliveryURL: "https://wan.playback-tests.local:8443/emby/a.srt?token=abc")?
-        .absoluteString,
-      "https://wan.playback-tests.local:8443/emby/a.srt?token=abc")
-    XCTAssertEqual(
-      client().subtitleURL(deliveryURL: "https://wan.playback-tests.local/emby/a%zz.srt")?
-        .path(percentEncoded: true),
-      "/emby/a%25zz.srt", "绝对地址的坏转义被 URLComponents 规范成字面 %，不再当非法值拒绝")
   }
 }
 
@@ -3080,7 +3059,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
             {"Type":"Subtitle","Codec":"subrip","Index":3,"IsExternal":true,
               "DeliveryUrl":"/Videos/m1/src1/Subtitles/3/0/Stream.srt"},
             {"Type":"Subtitle","Codec":"subrip","Index":4,"IsExternal":true,
-              "DeliveryUrl":"/Videos/m1/src1/Subtitles/4/0/a%zz.srt"}
+              "DeliveryUrl":"//other.example/a.srt"}
           ]}]}
         """#
     }

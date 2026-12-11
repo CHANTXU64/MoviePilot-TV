@@ -517,7 +517,7 @@ nonisolated struct ServerTrack: Equatable, Sendable, Identifiable {
   /// 编码名，如 `eac3`、`subrip`、`pgssub`。
   let codec: String?
   let language: String?
-  /// 轨道标题：优先片源写的 `Title`，没写时用 `DisplayTitle`；都没有时为 nil。
+  /// 轨道标题：只用片源写的 `Title`；服务器拼的 `DisplayTitle` 不当标题，没写时为 nil。
   let title: String?
   let channels: Int?
   /// 文件里的默认标记（Emby `MediaStream.IsDefault`）。服务器按用户算出的默认轨另存
@@ -581,8 +581,8 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   /// 服务器给负值（-1 表示没有默认轨）时当作 nil。
   let defaultAudioStreamIndex: Int?
   /// 服务器按当前用户算出的默认字幕轨（Emby 的 `DefaultSubtitleStreamIndex`）。和文件默认标记是两回事；
-  /// 首选语言没有匹配的字幕时先用它、再用文件默认轨（阶段 2 的选轨规则）；服务器没给（如以后的 MP）
-  /// 或给负值（-1 表示没有默认轨）时为 nil。
+  /// 首选语言没有匹配的字幕时先用它、再用文件默认轨（阶段 2 的选轨规则）。三种状态：
+  /// nil = 服务器没给（如以后的 MP），-1 = 服务器表示关闭字幕，>= 0 = 流序号。
   let defaultSubtitleStreamIndex: Int?
 
   init(

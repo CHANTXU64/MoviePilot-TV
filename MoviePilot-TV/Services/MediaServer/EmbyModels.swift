@@ -358,8 +358,8 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     itemID = try? container.decodeIfPresent(String.self, forKey: .itemID)
     defaultAudioStreamIndex = normalizedStreamIndex(
       try? container.decodeIfPresent(Int.self, forKey: .defaultAudioStreamIndex))
-    defaultSubtitleStreamIndex = normalizedStreamIndex(
-      try? container.decodeIfPresent(Int.self, forKey: .defaultSubtitleStreamIndex))
+    // 字幕默认轨保留原始值：nil = 服务器没给，-1 = 服务器表示关闭字幕，>=0 = 流序号。
+    defaultSubtitleStreamIndex = try? container.decodeIfPresent(Int.self, forKey: .defaultSubtitleStreamIndex)
     // 没有 `ChapterIndex` 时截图序号按服务器列表里的位置，要在丢掉读不出的条目之前记下。
     let chapters = try? container.decodeIfPresent([LossyDecodable<EmbyChapter>].self, forKey: .chapters)
     self.chapters = (chapters ?? []).enumerated().compactMap { offset, entry in

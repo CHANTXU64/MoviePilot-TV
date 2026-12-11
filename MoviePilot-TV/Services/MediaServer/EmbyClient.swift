@@ -123,157 +123,51 @@ struct EmbyClient {
 
   /// 外挂字幕流在 `MediaStreams` 里给的交付地址（`DeliveryUrl`）。
   ///
-  /// Emby 给的是服务器根路径下的相对地址（如 `/Videos/{id}/{src}/Subtitles/{n}/0/Stream.srt`），
-  /// 反代部署时要接在 MoviePilot 配置的地址前缀后面，路径原样使用、不重新转义。
-  /// 它可能带一个 `api_key={emby-token}` 占位符，直接拿去请求会 401：
-  /// 相对地址和同源绝对地址都会补上本机密钥（已有非占位符的签名原样保留），
-  /// 第三方绝对地址原样返回、不带本机密钥，免得把凭据发给别的主机。
-  /// 返回 nil 时调用方跳过这一条字幕，不影响播放。
+  /// Emby 实测给的是带真实 `api_key` 的相对路径（如
+  /// `/Videos/400105/mediasource_400105/Subtitles/5/0/Stream.srt?api_key=...`）：
+  /// 相对地址接在配置地址（含反代前缀）后面，去掉所有 `api_key` / `apikey`，只补一个本机密钥；
+  /// 绝对地址原样使用，不改路径和 query，也不带本机密钥（不能把凭据发给别的主机）。
+  /// 地址不合法时返回 nil，调用方跳过这一条字幕，不影响播放。
   func subtitleURL(deliveryURL: String) -> URL? {
     let raw = deliveryURL.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !raw.isEmpty, !raw.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
-    else { return nil }
+    guard !raw.isEmpty else { return nil }
 
-    // 按 URI scheme 分流：第一个 `/`、`?`、`#` 之前出现 `:` 才算绝对地址。
-    // 不能用 `contains("://")`：`data:`、`javascript:` 没有 `//` 会掉进相对路径分支；
-    // 相对地址的 query 里带 `http://` 又会被误判成绝对地址。
-    let colon = raw.firstIndex(of: ":")
-    let pathStart = raw.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" })
-    let hasScheme = colon.map { colon in pathStart.map { colon < $0 } ?? true } ?? false
-    if hasScheme {
-      guard var components = URLComponents(string: raw),
-        let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https",
-        let host = components.host, !host.isEmpty,
-        Self.isValidPercentEncoded(components.percentEncodedPath)
-      else { return nil }
-      // 片段不会发给服务器，去掉以免拼进请求地址。
-      components.fragment = nil
-      if Self.isSameOrigin(components, as: baseURL) {
-        // 同源绝对地址可能没带反代前缀（Emby 不知道外部前缀），补上；已经带了就不重复。
-        if let baseComponents = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) {
-          var prefix = baseComponents.percentEncodedPath
-          while prefix.hasSuffix("/") { prefix.removeLast() }
-          let path = components.percentEncodedPath
-          if !prefix.isEmpty, path != prefix, !path.hasPrefix(prefix + "/") {
-            components.percentEncodedPath = prefix + path
-          }
-        }
-        // 同源绝对地址也是这台服务器发的交付地址；已有非占位符的签名可能是反代签发的，原样保留。
-        guard let query = Self.queryByReplacingAPIKey(
-          components.percentEncodedQuery, apiKey: apiKey, onlyReplacingPlaceholder: true),
-          Self.isValidPercentEncoded(query)
-        else { return nil }
-        components.percentEncodedQuery = query
-      }
-      // 占位符没被替换（例如第三方地址带 `{emby-token}`）时请求一定 401，直接跳过。
-      guard !Self.queryHasUnresolvedPlaceholder(components.percentEncodedQuery) else { return nil }
-      return components.url
+    // 绝对地址原样使用。`URL(string:)` 对非法字符会编码或返回 nil，不会像 percentEncodedPath 的 setter 那样 trap。
+    if let absolute = URL(string: raw), absolute.scheme != nil {
+      return absolute
     }
 
-    let parts = raw.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
-    var path = String(parts.first ?? "")
-    guard !path.isEmpty, !path.hasPrefix("//") else { return nil }
-    if !path.hasPrefix("/") { path = "/" + path }
-
-    let query = parts.count > 1 ? String(parts[1]) : ""
-    guard let queryWithKey = Self.queryByReplacingAPIKey(
-      query, apiKey: apiKey, onlyReplacingPlaceholder: false)
-    else { return nil }
-    // `percentEncodedPath` / `percentEncodedQuery` 只接受合法的 percent-encoded 字符串，空格、非 ASCII、
-    // `#`、坏掉的 `%` 会让 Foundation 直接 trap（不是返回 nil）。DeliveryUrl 是服务器回包，先判一遍，
-    // 不合法就跳过这条字幕。
-    guard Self.isValidPercentEncoded(path), Self.isValidPercentEncoded(queryWithKey) else { return nil }
-    guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { return nil }
-
-    var prefix = components.percentEncodedPath
-    while prefix.hasSuffix("/") { prefix.removeLast() }
-    components.percentEncodedPath = prefix + path
-    components.percentEncodedQuery = queryWithKey
+    // 协议相对地址（`//host/...`）会解析到别的主机；不能把本机密钥带过去。
+    guard !raw.hasPrefix("//") else { return nil }
+    let rootString = baseURL.absoluteString.hasSuffix("/") ? baseURL.absoluteString : baseURL.absoluteString + "/"
+    guard let root = URL(string: rootString) else { return nil }
+    // 去掉开头的 `/`，否则按主机根解析会丢掉配置地址里的反代前缀。
+    let relativeString = raw.hasPrefix("/") ? String(raw.dropFirst()) : raw
+    guard let relative = URL(string: relativeString, relativeTo: root) else { return nil }
+    guard var components = URLComponents(url: relative.absoluteURL, resolvingAgainstBaseURL: false) else {
+      return nil
+    }
+    var items = (components.queryItems ?? []).filter {
+      let name = $0.name.lowercased()
+      return name != "api_key" && name != "apikey"
+    }
+    items.append(URLQueryItem(name: "api_key", value: apiKey))
+    guard let query = Self.percentEncodedQuery(items) else { return nil }
+    components.percentEncodedQuery = query
     return components.url
   }
 
-  /// 同源判断按 scheme、host 和有效端口比较；只比主机名会把别的主机同端口之外的地址当成自己。
-  private static func isSameOrigin(_ components: URLComponents, as base: URL) -> Bool {
-    guard let baseComponents = URLComponents(url: base, resolvingAgainstBaseURL: false),
-      let baseHost = baseComponents.host, !baseHost.isEmpty,
-      let host = components.host, !host.isEmpty,
-      host.caseInsensitiveCompare(baseHost) == .orderedSame,
-      components.scheme?.lowercased() == baseComponents.scheme?.lowercased()
-    else { return false }
-    return effectivePort(components) == effectivePort(baseComponents)
-  }
-
-  /// `api_key` 的值是不是占位符：空、字面花括号，或 `URLComponents` 规范化后的 `%7B` / `%7D`。
-  private static func isAPIKeyPlaceholder(_ value: String) -> Bool {
-    let lower = value.lowercased()
-    return value.isEmpty || value.contains("{") || value.contains("}")
-      || lower.contains("%7b") || lower.contains("%7d")
-  }
-
-  private static func queryHasUnresolvedPlaceholder(_ query: String?) -> Bool {
-    let lower = (query ?? "").lowercased()
-    return lower.contains("{") || lower.contains("}") || lower.contains("%7b") || lower.contains("%7d")
-  }
-
-  private static func effectivePort(_ components: URLComponents) -> Int? {
-    if let port = components.port { return port }
-    switch components.scheme?.lowercased() {
-    case "http": return 80
-    case "https": return 443
-    default: return nil
-    }
-  }
-
-  /// 在 percent-encoded query 里处理 `api_key`。`onlyReplacingPlaceholder` 为真时，已有的有效值原样保留
-  /// （可能是反代签发的签名）；值为空或带花括号的视为占位符。没有这个参数时总是补上本机密钥。
-  private static func queryByReplacingAPIKey(
-    _ query: String?, apiKey: String, onlyReplacingPlaceholder: Bool
-  ) -> String? {
-    guard let encodedKey = encodeURIComponent(apiKey) else { return nil }
-    var replaced = false
+  /// 把 query 项编码成 percent-encoded 字符串：`+`、`&`、`=` 都要转义，避免被当成空格或参数分隔符。
+  private static func percentEncodedQuery(_ items: [URLQueryItem]) -> String? {
     var pairs: [String] = []
-    for pair in (query ?? "").split(separator: "&").map(String.init) {
-      let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-      let name = parts.first.map(String.init)?.lowercased() ?? ""
-      guard name == "api_key" || name == "apikey" else {
-        pairs.append(pair)
-        continue
+    for item in items {
+      guard let name = encodeURIComponent(item.name), let value = encodeURIComponent(item.value ?? "") else {
+        return nil
       }
-      let value = parts.count > 1 ? String(parts[1]) : ""
-      if onlyReplacingPlaceholder, !Self.isAPIKeyPlaceholder(value) {
-        pairs.append(pair)
-      } else {
-        pairs.append("api_key=\(encodedKey)")
-      }
-      replaced = true
+      pairs.append("\(name)=\(value)")
     }
-    if !replaced { pairs.append("api_key=\(encodedKey)") }
     return pairs.joined(separator: "&")
   }
-
-  /// 合法的百分号编码：`%` 后必须跟两位十六进制数字，其余字符只能是 URL 里允许的 ASCII
-  /// （unreserved、sub-delims、`:`、`@`、`/`、`?`）。`%` 本身和空格、非 ASCII 都在此判掉。
-  private static func isValidPercentEncoded(_ value: String) -> Bool {
-    let scalars = Array(value.unicodeScalars)
-    var index = 0
-    while index < scalars.count {
-      let scalar = scalars[index]
-      if scalar == "%" {
-        guard index + 2 < scalars.count, hexDigits.contains(scalars[index + 1]),
-          hexDigits.contains(scalars[index + 2])
-        else { return false }
-        index += 3
-      } else {
-        guard percentEncodedAllowedScalars.contains(scalar) else { return false }
-        index += 1
-      }
-    }
-    return true
-  }
-
-  private static let hexDigits = Set("0123456789abcdefABCDEF".unicodeScalars)
-  private static let percentEncodedAllowedScalars = Set(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=:@/?".unicodeScalars)
 
   // MARK: - 接口
 
@@ -368,6 +262,8 @@ struct EmbyClient {
         "CodecProfiles": .array([]),
         "SubtitleProfiles": .array([
           .object(["Format": .string("srt"), "Method": .string("Embed")]),
+          // Emby 把内嵌 SRT 的 Codec 报成 subrip；只声明 srt 时它会把内嵌流按外挂交付。
+          .object(["Format": .string("subrip"), "Method": .string("Embed")]),
           .object(["Format": .string("ass"), "Method": .string("Embed")]),
           .object(["Format": .string("ssa"), "Method": .string("Embed")]),
           .object(["Format": .string("pgssub"), "Method": .string("Embed")]),
