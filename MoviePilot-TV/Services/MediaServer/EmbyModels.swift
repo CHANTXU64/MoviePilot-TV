@@ -237,6 +237,8 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
   let isHearingImpaired: Bool?
   /// 外挂字幕文件（`IsExternal`）。内嵌流为 false 或没有这个字段。
   let isExternal: Bool?
+  /// Emby 对这条字幕的交付方式（`DeliveryMethod`，如 `External`、`Embed`、`Drop`、`Encode`）。
+  let deliveryMethod: String?
   /// 外挂字幕的交付地址（`DeliveryUrl`），相对路径或绝对地址；内嵌流没有。
   let deliveryURL: String?
 
@@ -244,7 +246,8 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
     type: String?, codec: String?, isDefault: Bool? = nil, profile: String? = nil, isInterlaced: Bool? = nil,
     width: Int? = nil, extendedVideoType: String? = nil, index: Int? = nil, language: String? = nil,
     title: String? = nil, channels: Int? = nil, isForced: Bool? = nil,
-    isHearingImpaired: Bool? = nil, isExternal: Bool? = nil, deliveryURL: String? = nil
+    isHearingImpaired: Bool? = nil, isExternal: Bool? = nil, deliveryMethod: String? = nil,
+    deliveryURL: String? = nil
   ) {
     self.type = type
     self.codec = codec
@@ -260,6 +263,7 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
     self.isForced = isForced
     self.isHearingImpaired = isHearingImpaired
     self.isExternal = isExternal
+    self.deliveryMethod = deliveryMethod
     self.deliveryURL = deliveryURL
   }
 
@@ -278,6 +282,7 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
     case isForced = "IsForced"
     case isHearingImpaired = "IsHearingImpaired"
     case isExternal = "IsExternal"
+    case deliveryMethod = "DeliveryMethod"
     case deliveryURL = "DeliveryUrl"
   }
 
@@ -297,6 +302,7 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
     isForced = try? container.decodeIfPresent(Bool.self, forKey: .isForced)
     isHearingImpaired = try? container.decodeIfPresent(Bool.self, forKey: .isHearingImpaired)
     isExternal = try? container.decodeIfPresent(Bool.self, forKey: .isExternal)
+    deliveryMethod = try? container.decodeIfPresent(String.self, forKey: .deliveryMethod)
     deliveryURL = try? container.decodeIfPresent(String.self, forKey: .deliveryURL)
   }
 }
@@ -514,11 +520,16 @@ extension EmbyMediaStream {
     streamType == "subtitle" && isExternal == true
   }
 
-  /// 外挂字幕流且引擎能播：有 `IsExternal`、有交付地址、格式在白名单里。
-  /// 不能只看有没有 `DeliveryUrl`：Emby 开「边播边提取内嵌字幕」时会给内嵌流也发交付地址，
-  /// 那些流播放器自己会列出来，再注册一遍会出现重复的字幕轨。
+  /// 外挂字幕流且引擎能播：有 `IsExternal`，声明了 `DeliveryMethod` 时必须为 `External`，
+  /// 有交付地址且格式在白名单里。
+  /// 不能只看有没有 `DeliveryUrl` 或 `DeliveryMethod == External`：Emby 开「边播边提取内嵌字幕」或未声明内嵌编码时
+  /// 会给内嵌流也发交付地址，那些流播放器自己会列出来，再注册一遍会出现重复的字幕轨。
   nonisolated var isPlayableExternalSubtitle: Bool {
-    guard isExternalSubtitle, let deliveryURL = trimmedNonEmpty([deliveryURL]),
+    guard isExternalSubtitle else { return false }
+    if let method = trimmedNonEmpty([deliveryMethod]), method.lowercased() != "external" {
+      return false
+    }
+    guard let deliveryURL = trimmedNonEmpty([deliveryURL]),
       EmbySubtitleFormat.hint(codec: codec, deliveryURL: deliveryURL) != nil
     else { return false }
     return true

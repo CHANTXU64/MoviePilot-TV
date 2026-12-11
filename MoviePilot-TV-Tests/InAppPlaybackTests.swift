@@ -763,15 +763,31 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertNil(missing.defaultSubtitleStreamIndex)
   }
 
-  /// 内嵌流即使带了交付地址（Emby 开启边播边提取时会给），也不能当成外挂再注册一遍。
+  /// 内嵌流即使带了交付地址和 DeliveryMethod=External（Emby 开启边播边提取或未声明内嵌编码时会给），
+  /// 也不能当成外挂再注册一遍；外挂流若 DeliveryMethod 不是 External（如 Drop / Encode）须排除，缺失时不排除。
   func testEmbyEmbeddedSubtitleWithDeliveryURLIsNotRegisteredAsExternal() throws {
     let source = try decode(
       EmbyMediaSource.self,
-      #"{"Id":"src","Container":"mkv","MediaStreams":[{"Type":"Subtitle","Codec":"subrip","Index":3,"Language":"chi","DeliveryUrl":"/Videos/src/3/Stream.srt"}]}"#
+      #"""
+      {"Id":"src","Container":"mkv","MediaStreams":[
+        {"Type":"Subtitle","Codec":"subrip","Index":3,"Language":"chi","DeliveryMethod":"External",
+          "DeliveryUrl":"/Videos/src/3/Stream.srt"},
+        {"Type":"Subtitle","Codec":"subrip","Index":4,"Language":"chi","IsExternal":true,"DeliveryMethod":"External",
+          "DeliveryUrl":"/Videos/src/4/Stream.srt"},
+        {"Type":"Subtitle","Codec":"subrip","Index":5,"Language":"chi","IsExternal":true,"DeliveryMethod":"Drop",
+          "DeliveryUrl":"/Videos/src/5/Stream.srt"},
+        {"Type":"Subtitle","Codec":"subrip","Index":6,"Language":"chi","IsExternal":true,"DeliveryMethod":"Encode",
+          "DeliveryUrl":"/Videos/src/6/Stream.srt"},
+        {"Type":"Subtitle","Codec":"subrip","Index":7,"Language":"chi","IsExternal":true,
+          "DeliveryUrl":"/Videos/src/7/Stream.srt"}
+      ]}
+      """#
     ).serverSource()
-    XCTAssertEqual(source.tracks.map(\.serverStreamIndex), [3])
-    XCTAssertEqual(source.tracks.first?.isExternal, false)
-    XCTAssertFalse(source.tracks.contains { $0.isExternal }, "没有 IsExternal 的交付地址不当作外挂")
+    XCTAssertEqual(source.tracks.map(\.serverStreamIndex), [3, 4, 7])
+    XCTAssertEqual(source.tracks.map(\.isExternal), [false, true, true])
+    XCTAssertEqual(
+      source.tracks.filter(\.isExternal).map(\.serverStreamIndex), [4, 7],
+      "DeliveryMethod 仅用于排除非 External 的外挂流，不替代 IsExternal，缺失时不排除")
   }
 
   /// 引擎认哪些外挂字幕格式：编码名优先，编码读不出时看地址后缀；VobSub / SMI 交给引擎播不了，返回 nil。
@@ -826,7 +842,7 @@ final class InAppPlaybackModelTests: XCTestCase {
 
   func testEmbyMediaStreamDecodesTrackFields() throws {
     let json = Data(
-      #"{"Type":"Subtitle","Codec":"subrip","Index":3,"Language":"chi","Title":"简体中文","DisplayTitle":"Chinese (SRT)","Channels":2,"IsDefault":true,"IsForced":true,"IsHearingImpaired":true,"IsExternal":true,"DeliveryUrl":"/Videos/m1/src1/Subtitles/3/0/Stream.srt"}"#
+      #"{"Type":"Subtitle","Codec":"subrip","Index":3,"Language":"chi","Title":"简体中文","DisplayTitle":"Chinese (SRT)","Channels":2,"IsDefault":true,"IsForced":true,"IsHearingImpaired":true,"IsExternal":true,"DeliveryMethod":"External","DeliveryUrl":"/Videos/m1/src1/Subtitles/3/0/Stream.srt"}"#
         .utf8)
     let stream = try JSONDecoder().decode(EmbyMediaStream.self, from: json)
     XCTAssertEqual(stream.index, 3)
@@ -836,6 +852,7 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(stream.isForced, true)
     XCTAssertEqual(stream.isHearingImpaired, true)
     XCTAssertEqual(stream.isExternal, true)
+    XCTAssertEqual(stream.deliveryMethod, "External")
     XCTAssertEqual(stream.deliveryURL, "/Videos/m1/src1/Subtitles/3/0/Stream.srt")
     let bare = try JSONDecoder().decode(EmbyMediaStream.self, from: Data(#"{"Type":"Audio","Codec":"aac"}"#.utf8))
     XCTAssertNil(bare.index)
@@ -843,6 +860,7 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertNil(bare.title)
     XCTAssertNil(bare.isForced)
     XCTAssertNil(bare.isExternal)
+    XCTAssertNil(bare.deliveryMethod)
     XCTAssertNil(bare.deliveryURL)
   }
 
@@ -1619,9 +1637,15 @@ final class EmbyClientTests: XCTestCase {
     XCTAssertNil(client().subtitleURL(deliveryURL: ""))
     XCTAssertNil(client().subtitleURL(deliveryURL: "  "))
     XCTAssertNil(client().subtitleURL(deliveryURL: "//other.example/a.srt"), "协议相对地址会换主机，不能带密钥")
+    XCTAssertNil(client().subtitleURL(deliveryURL: "/http://other.example/a.srt"), "相对路径逃逸到别的主机时不能带密钥")
+    XCTAssertNil(client().subtitleURL(deliveryURL: "file:///tmp/a.srt"), "非 http(s) 协议拒绝")
+    XCTAssertNil(client().subtitleURL(deliveryURL: "data:text/plain,abc"), "非 http(s) 协议拒绝")
+    XCTAssertNil(client().subtitleURL(deliveryURL: "https:///a.srt"), "绝对地址缺主机拒绝")
     XCTAssertEqual(
       client().subtitleURL(deliveryURL: "/Videos/a%20b.srt")?.path(percentEncoded: true),
       "/emby/Videos/a%20b.srt", "已编码的合法路径原样保留")
+    let withoutFragment = try XCTUnwrap(client().subtitleURL(deliveryURL: "/Videos/a.srt?start=0#frag"))
+    XCTAssertNil(withoutFragment.fragment, "相对地址的片段不留在请求里")
   }
 }
 
@@ -3055,10 +3079,12 @@ final class PlaybackCoordinatorTests: XCTestCase {
         {"PlaySessionId":"ps1","MediaSources":[{"Id":"src1","Container":"mkv","Protocol":"File",
           "MediaStreams":[
             {"Type":"Video","Codec":"hevc","Index":0},
-            {"Type":"Subtitle","Codec":"subrip","Index":3,"IsExternal":true,
+            {"Type":"Subtitle","Codec":"subrip","Index":3,"IsExternal":true,"DeliveryMethod":"External",
               "DeliveryUrl":"/Videos/m1/src1/Subtitles/3/0/Stream.srt"},
             {"Type":"Subtitle","Codec":"subrip","Index":4,"IsExternal":true,
-              "DeliveryUrl":"//other.example/a.srt"}
+              "DeliveryUrl":"//other.example/a.srt"},
+            {"Type":"Subtitle","Codec":"subrip","Index":5,"IsExternal":true,"DeliveryMethod":"Drop",
+              "DeliveryUrl":"/Videos/m1/src1/Subtitles/5/0/Stream.srt"}
           ]}]}
         """#
     }

@@ -148,7 +148,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   /// 外挂字幕在服务器流列表里的位置、流本身和已经解析好的交付地址。
   private typealias ResolvedExternalSubtitle = (position: Int, stream: EmbyMediaStream, url: URL)
 
-  /// 解析一个版本的外挂字幕：格式、交付地址一次判定。拿不到可播地址的那条直接跳过。
+  /// 解析一个版本的外挂字幕：格式、交付方式和交付地址一次判定。拿不到可播地址的那条直接跳过。
   private func resolvedExternalSubtitles(of source: EmbyMediaSource) -> [ResolvedExternalSubtitle] {
     source.mediaStreams.enumerated().compactMap { position, stream in
       guard stream.isExternalSubtitle, stream.isPlayableExternalSubtitle,
@@ -174,7 +174,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     }
   }
 
-  /// 外挂字幕没出现在播放器里时，日志要能看出是被格式或交付地址挡住了，而不是服务器没有。
+  /// 外挂字幕没出现在播放器里时，日志要能看出是被格式、交付方式或交付地址挡住了，而不是服务器没有。
   /// 只记序号和编码，不记地址和密钥。
   private func logSkippedExternalSubtitles(in source: EmbyMediaSource, resolvedPositions: Set<Int>) {
     let skipped = source.mediaStreams.enumerated().filter { position, stream in
@@ -185,7 +185,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       "序号 \(stream.index.map { String($0) } ?? "无")，编码 \(stream.codec ?? "无")"
     }
     Logger.info(
-      "[Playback] 跳过 \(skipped.count) 条外挂字幕（格式不支持、缺少交付地址或地址不可用）：\(details.joined(separator: "；"))")
+      "[Playback] 跳过 \(skipped.count) 条外挂字幕（格式不支持、交付方式不符或地址不可用）：\(details.joined(separator: "；"))")
   }
 
   func report(

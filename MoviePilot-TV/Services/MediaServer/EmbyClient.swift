@@ -132,8 +132,12 @@ struct EmbyClient {
     let raw = deliveryURL.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !raw.isEmpty else { return nil }
 
-    // 绝对地址原样使用。`URL(string:)` 对非法字符会编码或返回 nil，不会像 percentEncodedPath 的 setter 那样 trap。
-    if let absolute = URL(string: raw), absolute.scheme != nil {
+    // 绝对地址只接受 http(s) 且主机非空，原样使用（不改路径和 query，也不带本机密钥）。
+    // `URL(string:)` 对非法字符会编码或返回 nil，不会像 percentEncodedPath 的 setter 那样 trap。
+    if let absolute = URL(string: raw), let scheme = absolute.scheme?.lowercased() {
+      guard scheme == "http" || scheme == "https", let host = absolute.host, !host.isEmpty else {
+        return nil
+      }
       return absolute
     }
 
@@ -144,9 +148,13 @@ struct EmbyClient {
     // 去掉开头的 `/`，否则按主机根解析会丢掉配置地址里的反代前缀。
     let relativeString = raw.hasPrefix("/") ? String(raw.dropFirst()) : raw
     guard let relative = URL(string: relativeString, relativeTo: root) else { return nil }
-    guard var components = URLComponents(url: relative.absoluteURL, resolvingAgainstBaseURL: false) else {
+    let resolved = relative.absoluteURL
+    // 相对路径解析结果必须仍在同一台服务器上（例如 `/http://other/...` 去掉 `/` 后会换主机），不能把本机密钥带出去。
+    guard MediaServerBaseURL.Origin(resolved) == MediaServerBaseURL.Origin(baseURL) else { return nil }
+    guard var components = URLComponents(url: resolved, resolvingAgainstBaseURL: false) else {
       return nil
     }
+    components.fragment = nil
     var items = (components.queryItems ?? []).filter {
       let name = $0.name.lowercased()
       return name != "api_key" && name != "apikey"
