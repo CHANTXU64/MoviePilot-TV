@@ -21,7 +21,7 @@ final class PlaybackPayloadTests: XCTestCase {
       externalSubtitles: [
         ExternalSubtitle(
           url: subtitleURL, title: "简体中文", language: "zh-Hans", isForced: true, isHearingImpaired: true,
-          isDefault: true, headers: ["Authorization": "Bearer t"], formatHint: "srt"),
+          isDefault: true, headers: ["Authorization": "Bearer t"], formatHint: "srt", serverStreamIndex: 3),
         ExternalSubtitle(url: inheritedSubtitleURL, language: "en", formatHint: "srt"),
         ExternalSubtitle(url: explicitlyNotInheritingURL, language: "ja", headers: [:], formatHint: "srt"),
       ])
@@ -41,6 +41,7 @@ final class PlaybackPayloadTests: XCTestCase {
     XCTAssertTrue(track.isDefault)
     XCTAssertEqual(track.httpHeaders, ["Authorization": "Bearer t"])
     XCTAssertEqual(track.formatHint, "srt")
+    XCTAssertNil(track.sourceStreamIndex, "服务器流序号只给上报用，不交给引擎")
     XCTAssertNil(
       options.externalSubtitles[1].httpHeaders, "headers 为 nil 表示同源时继承视频请求头，不能改写成空字典")
     XCTAssertEqual(

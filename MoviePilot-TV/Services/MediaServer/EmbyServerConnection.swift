@@ -125,8 +125,28 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       item: item, source: selection.source.serverSource(fallbackItemID: fallbackItemID, chapterImage: chapterImageURL),
       sources: info.mediaSources.map { $0.serverSource(fallbackItemID: fallbackItemID, chapterImage: chapterImageURL) },
       playSessionID: info.playSessionID,
-      primary: PlaybackRoute(kind: .embyDirect, payload: PlaybackPayload(media: .url(streamURL))),
+      primary: PlaybackRoute(
+        kind: .embyDirect,
+        payload: PlaybackPayload(
+          media: .url(streamURL), externalSubtitles: externalSubtitles(of: selection.source))),
       fallbacks: [])
+  }
+
+  /// 所选版本的外挂字幕，按服务器顺序转成播放器的外挂字幕。`headers` 留 nil：地址和视频同源，
+  /// 引擎按同源规则继承视频请求头（Emby 视频请求没有请求头，密钥在地址里）。
+  /// 拿不到可播放的地址或格式的那条直接跳过，不影响播放。
+  private func externalSubtitles(of source: EmbyMediaSource) -> [ExternalSubtitle] {
+    source.externalSubtitleStreams.compactMap { stream in
+      guard let deliveryURL = trimmedNonEmpty([stream.deliveryURL]),
+        let url = client.subtitleURL(deliveryURL: deliveryURL),
+        let formatHint = EmbySubtitleFormat.hint(codec: stream.codec, deliveryURL: deliveryURL)
+      else { return nil }
+      return ExternalSubtitle(
+        url: url, title: trimmedNonEmpty([stream.title, stream.displayTitle]), language: stream.language,
+        isForced: stream.isForced ?? false, isHearingImpaired: stream.isHearingImpaired ?? false,
+        isDefault: stream.isDefault ?? false, headers: nil, formatHint: formatHint,
+        serverStreamIndex: stream.index)
+    }
   }
 
   func report(

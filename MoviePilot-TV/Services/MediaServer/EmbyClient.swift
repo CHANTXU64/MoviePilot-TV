@@ -121,6 +121,77 @@ struct EmbyClient {
       ])
   }
 
+  /// 外挂字幕流在 `MediaStreams` 里给的交付地址（`DeliveryUrl`）。
+  ///
+  /// Emby 给的是服务器根路径下的相对地址（如 `/Videos/{id}/{src}/Subtitles/{n}/0/Stream.srt`），
+  /// 反代部署时要接在 MoviePilot 配置的地址前缀后面，路径原样使用、不重新转义。
+  /// 它可能带一个 `api_key={emby-token}` 占位符，直接拿去请求会 401，这里统一换成本机的密钥。
+  /// 绝对地址（外站字幕）原样返回，不改 query、不带本机密钥，免得把凭据发给第三方主机。
+  /// 返回 nil 时调用方跳过这一条字幕，不影响播放。
+  func subtitleURL(deliveryURL: String) -> URL? {
+    let raw = deliveryURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !raw.isEmpty, !raw.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
+    else { return nil }
+
+    if raw.contains("://") {
+      guard let components = URLComponents(string: raw),
+        let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https",
+        components.host != nil
+      else { return nil }
+      return components.url
+    }
+
+    let parts = raw.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+    var path = String(parts.first ?? "")
+    guard !path.isEmpty, !path.hasPrefix("//") else { return nil }
+    if !path.hasPrefix("/") { path = "/" + path }
+
+    let query = parts.count > 1 ? String(parts[1]) : ""
+    let kept = query.split(separator: "&").map(String.init).filter { pair in
+      let name = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+        .first.map(String.init)?.lowercased() ?? ""
+      return name != "api_key" && name != "apikey"
+    }
+    // `percentEncodedPath` / `percentEncodedQuery` 只接受合法的 percent-encoded 字符串，空格、非 ASCII、
+    // `#`、坏掉的 `%` 会让 Foundation 直接 trap（不是返回 nil）。DeliveryUrl 是服务器回包，先判一遍，
+    // 不合法就跳过这条字幕。
+    guard Self.isValidPercentEncoded(path), Self.isValidPercentEncoded(kept.joined(separator: "&"))
+    else { return nil }
+    guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { return nil }
+
+    var prefix = components.percentEncodedPath
+    while prefix.hasSuffix("/") { prefix.removeLast() }
+    components.percentEncodedPath = prefix + path
+
+    guard let encodedKey = encodeURIComponent(apiKey) else { return nil }
+    components.percentEncodedQuery = (kept + ["api_key=\(encodedKey)"]).joined(separator: "&")
+    return components.url
+  }
+
+  /// 合法的百分号编码：`%` 后必须跟两位十六进制数字，其余字符只能是 URL 里允许的 ASCII
+  /// （unreserved、sub-delims、`:`、`@`、`/`、`?`）。`%` 本身和空格、非 ASCII 都在此判掉。
+  private static func isValidPercentEncoded(_ value: String) -> Bool {
+    let scalars = Array(value.unicodeScalars)
+    var index = 0
+    while index < scalars.count {
+      let scalar = scalars[index]
+      if scalar == "%" {
+        guard index + 2 < scalars.count, hexDigits.contains(scalars[index + 1]),
+          hexDigits.contains(scalars[index + 2])
+        else { return false }
+        index += 3
+      } else {
+        guard percentEncodedAllowedScalars.contains(scalar) else { return false }
+        index += 1
+      }
+    }
+    return true
+  }
+
+  private static let hexDigits = Set("0123456789abcdefABCDEF".unicodeScalars)
+  private static let percentEncodedAllowedScalars = Set(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=:@/?".unicodeScalars)
+
   // MARK: - 接口
 
   static let quickTimeout: TimeInterval = MediaServerHTTP.quickTimeout
@@ -218,6 +289,14 @@ struct EmbyClient {
           .object(["Format": .string("ssa"), "Method": .string("Embed")]),
           .object(["Format": .string("pgssub"), "Method": .string("Embed")]),
           .object(["Format": .string("mov_text"), "Method": .string("Embed")]),
+          // 外挂字幕文件按播放器能读的原格式交付，Emby 才会在 `MediaStreams` 里给 `DeliveryUrl`。
+          // 只声明引擎能播的格式；VobSub（`.idx` + `.sub`）引擎只支持本地文件，不声明。
+          .object(["Format": .string("srt"), "Method": .string("External")]),
+          .object(["Format": .string("subrip"), "Method": .string("External")]),
+          .object(["Format": .string("ass"), "Method": .string("External")]),
+          .object(["Format": .string("ssa"), "Method": .string("External")]),
+          .object(["Format": .string("vtt"), "Method": .string("External")]),
+          .object(["Format": .string("pgssub"), "Method": .string("External")]),
         ]),
       ])
     ])

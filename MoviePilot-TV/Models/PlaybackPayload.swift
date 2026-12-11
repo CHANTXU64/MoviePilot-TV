@@ -42,11 +42,14 @@ nonisolated struct ExternalSubtitle: Sendable, Equatable {
   let headers: [String: String]?
   /// 地址看不出格式时的扩展名提示（srt、ass、vtt、ssa）。
   let formatHint: String?
+  /// 这条字幕在服务器上的流序号（Emby `MediaStream.Index`）。阶段 2 上报选轨时用它把引擎的外挂轨
+  /// （`externalSubtitleTrackIDBase` + 本数组下标）映射回服务器序号；不交给引擎。
+  let serverStreamIndex: Int?
 
   init(
     url: URL, title: String? = nil, language: String? = nil, isForced: Bool = false,
     isHearingImpaired: Bool = false, isDefault: Bool = false, headers: [String: String]? = nil,
-    formatHint: String? = nil
+    formatHint: String? = nil, serverStreamIndex: Int? = nil
   ) {
     self.url = url
     self.title = title
@@ -56,5 +59,6 @@ nonisolated struct ExternalSubtitle: Sendable, Equatable {
     self.isDefault = isDefault
     self.headers = headers
     self.formatHint = formatHint
+    self.serverStreamIndex = serverStreamIndex
   }
 }
