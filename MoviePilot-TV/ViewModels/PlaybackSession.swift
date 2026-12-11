@@ -47,7 +47,7 @@ final class PlaybackSession: Identifiable {
     self.reporter = reporter
   }
 
-  /// 首选路由的地址；按非地址方式读取时为 nil。可能含密钥，不得写入日志。
+  /// 首选路由的地址；按非地址方式读取时为 nil。可能含密钥，不得写入日志；播放流程读载荷，测试用它核对起播地址。
   var streamURL: URL? { prepared.streamURL }
   var titles: (primary: String, secondary: String?) { prepared.titles }
   /// 以下供播放界面的信息、章节、队列等面板使用。

@@ -2916,7 +2916,9 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertNotEqual(screen.state, .loadingItem, "新条目已起播，不再停在加载中")
     XCTAssertEqual(player.generation, firstGeneration + 1, "新条目只载入一次，旧条目不再额外停止")
     XCTAssertEqual(
-      try XCTUnwrap(player.loadedPayload?.url), try XCTUnwrap(session.streamURL), "交给播放器的是新条目的地址")
+      try XCTUnwrap(player.loadedPayload), session.playback.stream.primary.payload, "交给播放器的是新条目的载荷")
+    XCTAssertEqual(
+      player.loadedPreferences, TrackSelectionPolicy.loadPreferences(), "起播语言偏好由策略提供，不能在会话层丢失")
     let started = PlaybackURLProtocol.stub.requests().dropFirst(before)
       .filter { "\($0.method) \($0.url.path)" == "POST /Sessions/Playing" }
       .compactMap { (try? JSONSerialization.jsonObject(with: $0.body) as? [String: Any])?["ItemId"] as? String }

@@ -263,6 +263,8 @@ final class AetherPlayer {
   @ObservationIgnored private(set) var generation: UInt64 = 0
   /// 最近一次交给引擎的内容，可能含密钥，不得写入日志。
   @ObservationIgnored private(set) var loadedPayload: PlaybackPayload?
+  /// 最近一次交给引擎的语言偏好。播放流程不读它，测试用它核对起播时传了什么。
+  @ObservationIgnored private(set) var loadedPreferences: LoadPreferences?
   @ObservationIgnored private let engine: AetherEngine?
   @ObservationIgnored private let events = PassthroughSubject<(Event, UInt64), Never>()
   @ObservationIgnored private let positions = PassthroughSubject<Double, Never>()
@@ -386,6 +388,7 @@ final class AetherPlayer {
     generation += 1
     let loadGeneration = generation
     loadedPayload = payload
+    loadedPreferences = preferences
     returnedLoadGeneration = nil
     // 上一条目的就绪和播完状态不留给新条目。
     setStatus(.loading)
@@ -968,7 +971,10 @@ enum PlaybackEngineLog {
     func add(_ next: [String]) {
       for value in next where !value.isEmpty && seen.insert(value).inserted { values.append(value) }
     }
-    if let url = payload.url { add(secrets(in: url)) }
+    // 按读取方式逐种登记；加新的读取方式时编译器会要求在这里决定遮盖哪些值，不能静默漏掉主机名。
+    switch payload.media {
+    case .url(let url): add(secrets(in: url))
+    }
     add(sensitiveHeaderValues(payload.headers))
     for subtitle in payload.externalSubtitles {
       add(secrets(in: subtitle.url))

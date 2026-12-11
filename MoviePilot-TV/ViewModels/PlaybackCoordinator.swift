@@ -145,7 +145,7 @@ struct PreparedPlayback {
   }
 
   var item: ServerMediaItem { stream.item }
-  /// 首选路由的地址；按非地址方式读取时为 nil。
+  /// 首选路由的地址；按非地址方式读取时为 nil。播放流程读载荷，测试用它核对起播地址。
   var streamURL: URL? { stream.primary.payload.url }
 
   /// 播放界面显示的信息：MoviePilot 的为准，缺的项用媒体服务器的。
