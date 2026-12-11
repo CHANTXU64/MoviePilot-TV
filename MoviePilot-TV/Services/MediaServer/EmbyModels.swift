@@ -494,12 +494,16 @@ nonisolated enum EmbySubtitleFormat {
 }
 
 extension EmbyMediaStream {
+  /// 标成外挂的字幕流，不管能不能播。
+  nonisolated var isExternalSubtitle: Bool {
+    type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "subtitle" && isExternal == true
+  }
+
   /// 外挂字幕流且引擎能播：有 `IsExternal`、有交付地址、格式在白名单里。
   /// 不能只看有没有 `DeliveryUrl`：Emby 开「边播边提取内嵌字幕」时会给内嵌流也发交付地址，
   /// 那些流播放器自己会列出来，再注册一遍会出现重复的字幕轨。
   nonisolated var isPlayableExternalSubtitle: Bool {
-    guard type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "subtitle",
-      isExternal == true, let deliveryURL = trimmedNonEmpty([deliveryURL]),
+    guard isExternalSubtitle, let deliveryURL = trimmedNonEmpty([deliveryURL]),
       EmbySubtitleFormat.hint(codec: codec, deliveryURL: deliveryURL) != nil
     else { return false }
     return true

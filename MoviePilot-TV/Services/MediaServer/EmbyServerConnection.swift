@@ -136,17 +136,34 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   /// 引擎按同源规则继承视频请求头（Emby 视频请求没有请求头，密钥在地址里）。
   /// 拿不到可播放的地址或格式的那条直接跳过，不影响播放。
   private func externalSubtitles(of source: EmbyMediaSource) -> [ExternalSubtitle] {
-    source.externalSubtitleStreams.compactMap { stream in
+    logSkippedExternalSubtitles(in: source)
+    return source.externalSubtitleStreams.compactMap { stream in
       guard let deliveryURL = trimmedNonEmpty([stream.deliveryURL]),
-        let url = client.subtitleURL(deliveryURL: deliveryURL),
         let formatHint = EmbySubtitleFormat.hint(codec: stream.codec, deliveryURL: deliveryURL)
       else { return nil }
+      guard let url = client.subtitleURL(deliveryURL: deliveryURL) else {
+        Logger.info(
+          "[Playback] 跳过外挂字幕：交付地址无法识别（序号 \(stream.index.map { String($0) } ?? "无")）")
+        return nil
+      }
       return ExternalSubtitle(
         url: url, title: trimmedNonEmpty([stream.title, stream.displayTitle]), language: stream.language,
         isForced: stream.isForced ?? false, isHearingImpaired: stream.isHearingImpaired ?? false,
         isDefault: stream.isDefault ?? false, headers: nil, formatHint: formatHint,
         serverStreamIndex: stream.index)
     }
+  }
+
+  /// 外挂字幕没出现在播放器里时，日志要能看出是被格式或交付地址挡住了，而不是服务器没有。
+  /// 只记序号和编码，不记地址和密钥。
+  private func logSkippedExternalSubtitles(in source: EmbyMediaSource) {
+    let skipped = source.mediaStreams.filter { $0.isExternalSubtitle && !$0.isPlayableExternalSubtitle }
+    guard !skipped.isEmpty else { return }
+    let details = skipped.map { stream in
+      "序号 \(stream.index.map { String($0) } ?? "无")，编码 \(stream.codec ?? "无")"
+    }
+    Logger.info(
+      "[Playback] 跳过 \(skipped.count) 条外挂字幕（格式不支持或缺少交付地址）：\(details.joined(separator: "；"))")
   }
 
   func report(

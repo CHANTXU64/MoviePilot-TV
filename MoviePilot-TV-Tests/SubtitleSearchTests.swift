@@ -749,55 +749,19 @@ final class SubtitleSearchTests: XCTestCase {
     }
   }
 
-  /// 下载成功后给用户看字幕存到了哪里；旧版没有路径时只说已下载到下载目录，并都说明要怎么让播放器认到。
-  func testDownloadCompletionMessageListsSavedFilesAndExplainsTheNextStep() async throws {
+  /// 下载成功的提示只有两行：面板固定显示「字幕已下载」，这里只给第二行的说明；关掉面板后不再有。
+  func testDownloadCompletionDetailIsShownOnlyAfterSuccess() async throws {
     let api = service()
     SubtitleSearchURLProtocol.downloadBody = Data(
-      #"{"success":true,"message":"","data":{"files":["/media/A/a.srt","/media/A/b.srt"]}}"#.utf8)
+      #"{"success":true,"message":"","data":{"files":["/media/A/a.srt"]}}"#.utf8)
     let model = downloadModel(api: api)
     model.mediaId = "550"
-    XCTAssertNil(model.completionMessage, "还没完成时没有成功提示")
+    XCTAssertNil(model.completionDetail, "还没完成时没有成功说明")
     await model.submit()?.value
     XCTAssertEqual(model.state, .completed)
-    XCTAssertEqual(
-      model.completionMessage,
-      """
-      字幕已下载到 MoviePilot 的下载目录：
-      /media/A/a.srt
-      等 2 个文件
-      要在 MoviePilot 里整理，或把字幕文件改名后放到视频旁边，播放时才会显示。
-      """)
+    XCTAssertEqual(model.completionDetail, "由 MoviePilot 整理后，播放时才能看到。")
     model.close()
-    XCTAssertNil(model.completionMessage, "关掉面板后不再有成功提示")
-
-    SubtitleSearchURLProtocol.reset()
-    SubtitleSearchURLProtocol.downloadBody = Data(#"{"success":true,"message":"","data":{"files":[]}}"#.utf8)
-    let withoutFiles = downloadModel(api: api)
-    withoutFiles.mediaId = "550"
-    await withoutFiles.submit()?.value
-    XCTAssertEqual(withoutFiles.state, .completed)
-    XCTAssertEqual(
-      withoutFiles.completionMessage,
-      """
-      字幕已下载，保存在 MoviePilot 的下载目录里。
-      要在 MoviePilot 里整理，或把字幕文件改名后放到视频旁边，播放时才会显示。
-      """)
-    XCTAssertFalse(withoutFiles.completionMessage?.contains("/media") ?? true, "没有路径时不编造路径")
-
-    SubtitleSearchURLProtocol.reset()
-    SubtitleSearchURLProtocol.downloadBody = Data(
-      #"{"success":true,"message":"","data":{"files":["/a.srt","/b.srt","/c.srt","/d.srt"]}}"#.utf8)
-    let manyFiles = downloadModel(api: api)
-    manyFiles.mediaId = "550"
-    await manyFiles.submit()?.value
-    XCTAssertEqual(
-      manyFiles.completionMessage,
-      """
-      字幕已下载到 MoviePilot 的下载目录：
-      /a.srt
-      等 4 个文件
-      要在 MoviePilot 里整理，或把字幕文件改名后放到视频旁边，播放时才会显示。
-      """)
+    XCTAssertNil(model.completionDetail, "关掉面板后不再有成功说明")
   }
 
   func testSparseSubtitleContractAndRawNumericSizeRoundTrip() throws {

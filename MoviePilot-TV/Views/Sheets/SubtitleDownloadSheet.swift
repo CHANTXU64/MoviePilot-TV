@@ -107,17 +107,20 @@ struct SubtitleDownloadSheet: View {
     }
   }
 
-  /// 成功提示：版面跟着 `SheetMessageBlock`（`SheetSettingsPanel.swift` 的提示块），
-  /// 换成对勾和左对齐，因为这里要列字幕文件路径。
+  /// 成功提示两行：第一行说结果，第二行只说怎么让它出现在播放器里。
+  /// 字号跟着 `SheetMessageBlock`（`SheetSettingsPanel.swift` 的提示块），换成对勾和左对齐。
   private var completionMessage: some View {
-    HStack(alignment: .firstTextBaseline, spacing: 10) {
-      Image(systemName: AppSymbol.success)
-        .foregroundStyle(.green)
-      Text(viewModel.completionMessage ?? "")
-        .foregroundStyle(.secondary)
-        .multilineTextAlignment(.leading)
-        .lineLimit(6)
-        .minimumScaleFactor(0.75)
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 10) {
+        Image(systemName: AppSymbol.success)
+          .foregroundStyle(.green)
+        Text("字幕已下载")
+      }
+      if let detail = viewModel.completionDetail {
+        Text(detail)
+          .foregroundStyle(.secondary)
+          .lineLimit(2)
+      }
     }
     .font(.caption)
     .frame(maxWidth: .infinity, alignment: .leading)
