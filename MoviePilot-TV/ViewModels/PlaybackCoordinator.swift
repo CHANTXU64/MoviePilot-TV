@@ -826,7 +826,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           // 请详情页按新数据重新判断。
           if let judged, ServerEpisodeIndex.admit(item, as: judged.judgement) != .same {
             Logger.info("[Playback] “\(connection.serverName)”上接着看的那份文件起播前复核不过，不按之前的判断起播，重新判断")
-            self.episodeResolver.episodeIndexRefreshes.send(judged.tmdbID)
+            self.episodeIndexRefreshes.send(judged.tmdbID)
             throw PlaybackError.episodeUnavailable(Self.seriesFileChangedMessage)
           }
           // 「继续观看」补到的整剧详情直接当已知详情用，直播路径不再重跑一遍识别。

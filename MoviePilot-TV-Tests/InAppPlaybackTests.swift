@@ -8662,7 +8662,7 @@ extension PlaybackCoordinatorTests {
 
     let requestsBefore = PlaybackURLProtocol.stub.requests().count
     await coordinator.requestLibraryScan(context: context(), scope: .everything)
-    XCTAssertEqual(PlaybackURLProtocol.stub.requests().count, requestsBefore, "拆除后不再叫服务器入库")
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().count, requestsBefore, "拆除后不再发刷新请求")
   }
 
   func testServerPoolRejectsConnectionsAfterTearDown() async throws {
@@ -8712,6 +8712,11 @@ extension PlaybackCoordinatorTests {
     let allowedContinuation = await allowed.seriesContinuation(context)
     XCTAssertNotNil(allowedContinuation)
     allowedContinuation?.lookups.cancel()
+
+    let requestsBefore = PlaybackURLProtocol.stub.requests().count
+    await allowed.requestLibraryScan(context: context, scope: .everything)
+    XCTAssertGreaterThan(
+      PlaybackURLProtocol.stub.requests().count, requestsBefore, "门禁放行时确实会叫服务器入库")
   }
 
   private func assertGated(
