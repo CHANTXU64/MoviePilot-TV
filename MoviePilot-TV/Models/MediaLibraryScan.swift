@@ -21,7 +21,7 @@ nonisolated enum MediaLibraryRefreshScope: Equatable, Sendable {
 
 /// 试看服务叫媒体服务器入库的范围。
 nonisolated enum LibraryScanRequest: Equatable, Sendable {
-  /// 按 MoviePilot 的规则刷新这一集所在的地方（见 `PlaybackCoordinator.requestLibraryScan`）。
+  /// 按 MoviePilot 的规则刷新这一集所在的地方（见 `EpisodeResolver.requestLibraryScan`）。
   case located(TransferredFileLocation)
   /// 每台都刷新整个库：按位置刷新过、过一阵还没入库时兜底（可能刷错了地方）。
   case everything

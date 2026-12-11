@@ -2394,7 +2394,7 @@ class MediaDetailViewModel: ObservableObject {
     // TMDB 来源的剧：一次判断用一次服务器读取，观看记录和那台的集索引出自同一批集；MoviePilot 的集列表、季列表
     // 这次判断里每个只读一次，和集索引共用（见 `seriesContinuation`）。
     let tmdbContext = MediaDetailEpisodeSeasons.tmdbID(for: detail) != nil ? context : nil
-    var continuation: PlaybackCoordinator.SeriesContinuationRead?
+    var continuation: EpisodeResolver.SeriesContinuationRead?
     if let tmdbContext {
       continuation = await coordinator.seriesContinuation(tmdbContext, forceRefresh: forceRefresh)
     }

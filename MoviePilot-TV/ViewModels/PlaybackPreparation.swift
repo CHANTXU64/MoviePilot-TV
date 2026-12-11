@@ -1,0 +1,48 @@
+import Foundation
+
+/// 从媒体服务器条目准备一次播放：电影、单集直接播，整部剧接着看到的那一集播；按集播放时沿用集列表的 MoviePilot 信息。
+/// 播放协调器和单集对应都要用，放在这里避免两者互相依赖。
+@MainActor
+enum PlaybackPreparation {
+  /// 不是从详情页集列表起播（详情页的「播放」、首页最近入库）：播放信息和 MoviePilot 的条目信息同时取，
+  /// 后者最多等 `PlaybackMetadataLookup.timeout`，取不到就用媒体服务器的。
+  static func prepare(
+    _ requested: ServerMediaItem, on connection: any MediaServerConnection, media: MediaInfo?, api: APIService?
+  ) async throws -> PreparedPlayback {
+    let item = try await playableItem(requested, on: connection)
+    guard let api else { throw CancellationError() }
+    async let moviePilot = PlaybackMetadataLookup.metadata(for: item, media: media, on: connection, api: api)
+    let stream = try await connection.prepareStream(for: item, preferredSourceID: nil)
+    return PreparedPlayback(connection: connection, stream: stream, moviePilot: await moviePilot)
+  }
+
+  /// 按集播放（`episode` 不为 nil）时条目信息来自集列表；换版本时由调用方沿用原来的。
+  static func prepare(
+    _ requested: ServerMediaItem, on connection: any MediaServerConnection, preferredSourceID: String? = nil,
+    episode: QueuedEpisode? = nil
+  ) async throws -> PreparedPlayback {
+    let item = try await playableItem(requested, on: connection)
+    let stream = try await connection.prepareStream(for: item, preferredSourceID: preferredSourceID)
+    return PreparedPlayback(
+      connection: connection, stream: stream, episode: episode,
+      moviePilot: episode.map(PlaybackMetadataLookup.metadata(for:)))
+  }
+
+  /// 电影、单集直接播；整部剧接着看到的那一集播（不带集列表上下文，没有上一集、下一集）。
+  static func playableItem(
+    _ requested: ServerMediaItem, on connection: any MediaServerConnection
+  ) async throws -> ServerMediaItem {
+    switch requested.kind {
+    case .movie, .episode:
+      return requested
+    case .series:
+      // 接着服务器上的观看记录播（见 `PlaybackEpisodeProgress.upNext`）；没看过或已看完时从第一集。
+      let episodes = try await connection.episodes(seriesID: requested.id)
+      guard let first = PlaybackEpisodeProgress.upNext(in: episodes)?.episode ?? PlaybackEpisodeOrder.firstEpisode(in: episodes)
+      else { throw PlaybackError.noEpisodes }
+      return first
+    case .other:
+      throw PlaybackError.unsupportedItemType
+    }
+  }
+}
