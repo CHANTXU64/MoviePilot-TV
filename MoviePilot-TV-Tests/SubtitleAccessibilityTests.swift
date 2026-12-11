@@ -15,10 +15,10 @@ final class SubtitleAccessibilityTests: XCTestCase {
     return context.makeImage()!
   }()
 
-  private func imageCue(_ recognizedText: String?) -> SubtitleSnapshot.ImageCue {
+  private func imageCue(_ recognizedText: String?, isForced: Bool = false) -> SubtitleSnapshot.ImageCue {
     SubtitleSnapshot.ImageCue(
       id: 2, image: Self.onePixel, frame: CGRect(x: 0.1, y: 0.8, width: 0.2, height: 0.1),
-      recognizedText: recognizedText)
+      recognizedText: recognizedText, isForced: isForced)
   }
 
   func testSnapshotTextIncludesRecognizedImageText() {
@@ -55,24 +55,36 @@ final class SubtitleAccessibilityTests: XCTestCase {
     XCTAssertEqual(imageCue("门上的字"), imageCue("门上的字"))
   }
 
-  /// 引擎 cue 的识别文字要真的带到界面数据里（`TimedSubtitle.init(_:)` 的搬运）。
-  func testTimedSubtitleCarriesRecognizedTextFromEngineCue() {
+  /// 引擎 cue 的识别文字和强制标记要真的带到界面数据里（`TimedSubtitle.init(_:)` 的搬运）。
+  func testTimedSubtitleCarriesRecognizedTextAndForcedFlagFromEngineCue() {
     let recognized = SubtitleRecognizedText(
       lines: [.init(text: "门上的字", confidence: 1, boundingBox: .zero)],
       language: "zh",
       level: .accurate)
     let image = SubtitleImage(
       cgImage: Self.onePixel, position: .zero, canvasSize: CGSize(width: 1920, height: 1080),
-      recognizedText: recognized)
+      isForced: true, recognizedText: recognized)
     let cue = SubtitleCue(id: 7, startTime: 1, endTime: 2, body: .image(image))
 
     let timed = TimedSubtitle(cue)
-    guard case .image(let id, _, _, _, let recognizedText) = timed.content else {
+    guard case .image(let id, _, _, _, let recognizedText, let isForced) = timed.content else {
       return XCTFail("图片 cue 应转成图片内容")
     }
     XCTAssertEqual(id, 7)
     XCTAssertEqual(timed.start, 1)
     XCTAssertEqual(recognizedText, "门上的字")
+    XCTAssertTrue(isForced)
+
+    let presentation = SubtitlePresentation()
+    presentation.update(cues: [timed])
+    presentation.update(time: 1.5)
+    XCTAssertEqual(presentation.snapshot?.images.first?.isForced, true, "强制标记要进快照")
+  }
+
+  /// 强制标记变了也要算快照变化，否则界面不会重新发布、以后的「仅强制」过滤会拿到旧样式。
+  func testImageCueEqualityTracksForcedFlag() {
+    XCTAssertNotEqual(imageCue(nil, isForced: false), imageCue(nil, isForced: true))
+    XCTAssertEqual(imageCue("门上的字", isForced: true), imageCue("门上的字", isForced: true))
   }
 
   /// 同一条图片 cue 先没有识别文字、后补上：快照要重新发布，读屏和系统上报才拿得到。
@@ -80,7 +92,7 @@ final class SubtitleAccessibilityTests: XCTestCase {
     let presentation = SubtitlePresentation()
     func cues(text: String?) -> [TimedSubtitle] {
       [TimedSubtitle(start: 0, end: 10, content: .image(
-        id: 1, image: Self.onePixel, position: .zero, canvas: .zero, recognizedText: text))]
+        id: 1, image: Self.onePixel, position: .zero, canvas: .zero, recognizedText: text, isForced: false))]
     }
 
     presentation.update(cues: cues(text: nil))

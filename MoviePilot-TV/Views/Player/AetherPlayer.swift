@@ -60,13 +60,19 @@ nonisolated struct PlayerTrack: Equatable, Identifiable, Sendable {
     self.isExternal = isExternal
   }
 
-  /// 引擎给轨道的名字：片源写了标题就是标题，没写时是它自己拼的「ENG (subrip)」「Track 3 (subrip)」，后者不当标题。
-  static func title(fromEngineName name: String, language: String?, codec: String) -> String? {
+  /// 引擎给轨道的名字：片源写了标题就是标题，没写时是它自己拼的「ENG (subrip)」「Track 3 (subrip)」。
+  /// 外挂轨没标题时引擎还会用「External 1」或本地化语言名顶上；只有外挂轨要过滤这些默认名，
+  /// 内嵌轨的标题是片源真写的，哪怕恰好是「简体中文」也不能丢。
+  static func title(fromEngineName name: String, language: String?, codec: String, isExternal: Bool) -> String? {
     let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !name.isEmpty else { return nil }
     if let language, name == "\(language.uppercased()) (\(codec))" { return nil }
     let generated = "^Track \\d+ \\(" + NSRegularExpression.escapedPattern(for: codec) + "\\)$"
     if name.range(of: generated, options: .regularExpression) != nil { return nil }
+    if isExternal {
+      if let language, name == Locale.current.localizedString(forIdentifier: language) { return nil }
+      if name.range(of: #"^External \d+$"#, options: .regularExpression) != nil { return nil }
+    }
     return name
   }
 }
@@ -91,9 +97,20 @@ nonisolated struct SubtitleSnapshot: Equatable {
     let frame: CGRect
     /// 引擎读出的图片字幕文字（读屏和系统字幕上报用）；nil 表示没开识别或还没读出来。
     let recognizedText: String?
+    /// 这一张图是片源标的强制字幕（画外音、外语对白上的标注）。只对图片字幕有意义，文字字幕恒为 false。
+    let isForced: Bool
+
+    init(id: Int, image: CGImage, frame: CGRect, recognizedText: String?, isForced: Bool = false) {
+      self.id = id
+      self.image = image
+      self.frame = frame
+      self.recognizedText = recognizedText
+      self.isForced = isForced
+    }
 
     static func == (lhs: ImageCue, rhs: ImageCue) -> Bool {
       lhs.id == rhs.id && lhs.frame == rhs.frame && lhs.recognizedText == rhs.recognizedText
+        && lhs.isForced == rhs.isForced
     }
   }
 
@@ -804,7 +821,9 @@ final class AetherPlayer {
 extension PlayerTrack {
   fileprivate init(_ track: TrackInfo) {
     self.init(
-      id: track.id, title: Self.title(fromEngineName: track.name, language: track.language, codec: track.codec),
+      id: track.id,
+      title: Self.title(
+        fromEngineName: track.name, language: track.language, codec: track.codec, isExternal: track.isExternal),
       language: track.language, codec: track.codec, isDefault: track.isDefault, isForced: track.isForced,
       isExternal: track.isExternal)
   }
@@ -856,12 +875,12 @@ final class SubtitlePresentation {
       switch cue.content {
       case .text(let text):
         next.texts.append(text)
-      case .image(let id, let image, let position, let canvas, let recognizedText):
+      case .image(let id, let image, let position, let canvas, let recognizedText, let isForced):
         next.images.append(
           SubtitleSnapshot.ImageCue(
             id: id, image: image,
             frame: Self.pictureFrame(of: position, canvas: canvas, codedVideo: codedVideoSize),
-            recognizedText: recognizedText))
+            recognizedText: recognizedText, isForced: isForced))
       }
     }
     let shown = next.isEmpty ? nil : next
@@ -889,7 +908,9 @@ nonisolated struct TimedSubtitle {
     case text(SubtitleSnapshot.TextCue)
     /// `position` 按字幕画布归一化，`canvas` 是画布的编码像素尺寸（未知时为零）。
     /// `recognizedText` 是引擎读出的字幕文字，没开识别或还没读出来时为 nil。
-    case image(id: Int, image: CGImage, position: CGRect, canvas: CGSize, recognizedText: String?)
+    /// `isForced` 是片源标在图片上的强制标记。
+    case image(
+      id: Int, image: CGImage, position: CGRect, canvas: CGSize, recognizedText: String?, isForced: Bool)
   }
 
   let start: Double
@@ -915,7 +936,7 @@ extension TimedSubtitle {
     case .image(let image):
       content = .image(
         id: cue.id, image: image.cgImage, position: image.position, canvas: image.canvasSize,
-        recognizedText: image.recognizedText?.text)
+        recognizedText: image.recognizedText?.text, isForced: cue.isForced)
     }
   }
 }

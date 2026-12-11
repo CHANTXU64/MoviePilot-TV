@@ -868,7 +868,12 @@ enum PlayerTrackLabel {
       parts.append(title)
     } else {
       if let language = track.language.flatMap({ trimmedNonEmpty([$0]) }) {
-        parts.append(Locale.current.localizedString(forLanguageCode: language) ?? language)
+        // 先按完整标识取本地化名：中文系统下 zh-Hans / zh-Hant 分别是「简体中文」「繁体中文」，
+        // 只按语言代码取会都变成「中文」，分不清简繁。
+        parts.append(
+          Locale.current.localizedString(forIdentifier: language)
+            ?? Locale.current.localizedString(forLanguageCode: language)
+            ?? language)
       } else {
         parts.append("轨道 \(index + 1)")
       }

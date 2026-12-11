@@ -113,19 +113,52 @@ final class InAppPlaybackModelTests: XCTestCase {
   @MainActor
   func testEngineGeneratedTrackNamesAreNotUsedAsTitles() {
     // 片源没写标题时引擎自己拼名字，不能当成片源写的标题显示（否则界面会出现「CHI (subrip)」这种名字）。
-    XCTAssertNil(PlayerTrack.title(fromEngineName: "CHI (subrip)", language: "chi", codec: "subrip"))
-    XCTAssertNil(PlayerTrack.title(fromEngineName: "Track 3 (hdmv_pgs_subtitle)", language: nil, codec: "hdmv_pgs_subtitle"))
-    XCTAssertNil(PlayerTrack.title(fromEngineName: "  ", language: nil, codec: "aac"))
-    XCTAssertEqual(PlayerTrack.title(fromEngineName: "简体中文", language: "chi", codec: "ass"), "简体中文")
+    XCTAssertNil(
+      PlayerTrack.title(fromEngineName: "CHI (subrip)", language: "chi", codec: "subrip", isExternal: false))
+    XCTAssertNil(
+      PlayerTrack.title(
+        fromEngineName: "Track 3 (hdmv_pgs_subtitle)", language: nil, codec: "hdmv_pgs_subtitle", isExternal: false))
+    XCTAssertNil(PlayerTrack.title(fromEngineName: "  ", language: nil, codec: "aac", isExternal: false))
+    // 外挂轨没有标题时引擎用「External N」或本地化语言名顶上，也不能当成标题；内嵌轨不过滤这两种。
+    XCTAssertNil(PlayerTrack.title(fromEngineName: "External 1", language: nil, codec: "subrip", isExternal: true))
+    if let localized = Locale.current.localizedString(forIdentifier: "chi") {
+      XCTAssertNil(PlayerTrack.title(fromEngineName: localized, language: "chi", codec: "subrip", isExternal: true))
+    }
+    // 内嵌轨的标题是片源真写的：中文系统下 zh-Hans 的本地化名就是「简体中文」，不能当成引擎默认名丢掉。
     XCTAssertEqual(
-      PlayerTrack.title(fromEngineName: "Track 3 (Director)", language: nil, codec: "aac"), "Track 3 (Director)",
-      "片源自己写的标题恰好以 Track 开头时照常显示")
+      PlayerTrack.title(fromEngineName: "简体中文", language: "zh-Hans", codec: "ass", isExternal: false), "简体中文")
+    if let simplified = Locale.current.localizedString(forIdentifier: "zh-Hans"),
+      let traditional = Locale.current.localizedString(forIdentifier: "zh-Hant")
+    {
+      XCTAssertNil(
+        PlayerTrack.title(fromEngineName: simplified, language: "zh-Hans", codec: "ass", isExternal: true))
+      XCTAssertNil(
+        PlayerTrack.title(fromEngineName: traditional, language: "zh-Hant", codec: "ass", isExternal: true))
+    }
+    XCTAssertEqual(
+      PlayerTrack.title(fromEngineName: "简体中文", language: "chi", codec: "ass", isExternal: false), "简体中文")
+    XCTAssertEqual(
+      PlayerTrack.title(fromEngineName: "Track 3 (Director)", language: nil, codec: "aac", isExternal: false),
+      "Track 3 (Director)", "片源自己写的标题恰好以 Track 开头时照常显示")
 
     let untitled = PlayerTrack(id: 2, language: "chi", codec: "subrip", isForced: true)
     XCTAssertTrue(PlayerTrackLabel.text(for: untitled, index: 0).hasSuffix("SUBRIP · 强制"))
     let titled = PlayerTrack(id: 3, title: "国语 5.1", language: "chi", codec: "eac3", isExternal: true)
     XCTAssertEqual(PlayerTrackLabel.text(for: titled, index: 1), "国语 5.1 · 外挂", "写了标题就只用标题")
     XCTAssertEqual(PlayerTrackLabel.text(for: PlayerTrack(id: 4, codec: "aac"), index: 2), "轨道 3 · AAC")
+    let externalUntitled = PlayerTrack(id: 5, language: "chi", codec: "subrip", isExternal: true)
+    let languageLabel =
+      Locale.current.localizedString(forIdentifier: "chi")
+      ?? Locale.current.localizedString(forLanguageCode: "chi") ?? "chi"
+    XCTAssertEqual(
+      PlayerTrackLabel.text(for: externalUntitled, index: 3), "\(languageLabel) · SUBRIP · 外挂",
+      "没有标题的外挂轨按语言 + 编码显示，不出现「External N」")
+    // 中文系统下只按语言代码取会把简繁都显示成「中文」，必须按完整标识取本地化名。
+    let simplifiedLabel = PlayerTrackLabel.text(
+      for: PlayerTrack(id: 6, language: "zh-Hans", codec: "ass", isExternal: true), index: 4)
+    let traditionalLabel = PlayerTrackLabel.text(
+      for: PlayerTrack(id: 7, language: "zh-Hant", codec: "ass", isExternal: true), index: 5)
+    XCTAssertNotEqual(simplifiedLabel, traditionalLabel, "简繁中文在菜单里要能分开")
   }
 
   @MainActor
@@ -622,7 +655,7 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertFalse(P.isCompleted(positionSeconds: 7000, durationSeconds: nil, creditsStartSeconds: 5760))
   }
 
-  func testEmbyCreditsMarkerBecomesTheSourceCreditsStart() throws {
+  func testEmbyMarkersPairIntroAndKeepEveryCreditsStart() throws {
     let source = try decode(
       EmbyMediaSource.self,
       #"""
@@ -630,13 +663,205 @@ final class InAppPlaybackModelTests: XCTestCase {
         {"StartPositionTicks":0,"Name":"开场","MarkerType":"Chapter"},
         {"StartPositionTicks":58000000000,"Name":"","MarkerType":"CreditsStart"},
         {"StartPositionTicks":57600000000,"Name":"","MarkerType":"CreditsStart"},
-        {"StartPositionTicks":900000000,"Name":"","MarkerType":"IntroEnd"}]}
+        {"StartPositionTicks":1500000000,"Name":"","MarkerType":"IntroEnd"},
+        {"StartPositionTicks":900000000,"Name":"","MarkerType":"IntroStart"}]}
       """#)
     let server = source.serverSource()
     XCTAssertEqual(server.creditsStartSeconds, 5760, "有多个片尾标记时取最早的")
-    XCTAssertEqual(server.chapters.map(\.name), ["开场"], "片尾标记不当章节")
-    let plain = try decode(EmbyMediaSource.self, #"{"Id":"src2","Container":"mkv","MediaStreams":[]}"#)
+    XCTAssertEqual(
+      server.markers,
+      [
+        PlaybackMarker(kind: .intro, startSeconds: 90, endSeconds: 150),
+        PlaybackMarker(kind: .credits, startSeconds: 5760, endSeconds: nil),
+        PlaybackMarker(kind: .credits, startSeconds: 5800, endSeconds: nil),
+      ], "章节顺序乱也按起点配对；片头终点取其后最近的 IntroEnd；片尾标记全部保留")
+    XCTAssertEqual(server.chapters.map(\.name), ["开场"], "片头片尾标记不当章节")
+  }
+
+  func testEmbyMarkersHandleMissingEndsAndUnpairedIntroEnd() throws {
+    let source = try decode(
+      EmbyMediaSource.self,
+      #"""
+      {"Id":"src2","Container":"mkv","Protocol":"File","MediaStreams":[],"Chapters":[
+        {"StartPositionTicks":100000000,"Name":"","MarkerType":"IntroEnd"},
+        {"StartPositionTicks":24000000000,"Name":"","MarkerType":"CreditsStart"},
+        {"StartPositionTicks":900000000,"Name":"","MarkerType":"IntroStart"}]}
+      """#)
+    XCTAssertEqual(
+      source.serverSource().markers,
+      [
+        PlaybackMarker(kind: .intro, startSeconds: 90, endSeconds: nil),
+        PlaybackMarker(kind: .credits, startSeconds: 2400, endSeconds: nil),
+      ], "没有起点的 IntroEnd 不配；只有起点的片头排在片尾前面")
+    let plain = try decode(EmbyMediaSource.self, #"{"Id":"src3","Container":"mkv","MediaStreams":[]}"#)
+    XCTAssertTrue(plain.serverSource().markers.isEmpty)
     XCTAssertNil(plain.serverSource().creditsStartSeconds)
+  }
+
+  /// 片源带上音轨、字幕轨和服务器按用户算出的默认轨。内嵌字幕轨全部保留（对上默认轨和上报序号要用），
+  /// 外挂字幕只留引擎能播的；内嵌流即使带了交付地址也不能当成外挂再注册一遍。
+  func testEmbySourceCarriesTracksAndServerDefaultStreams() throws {
+    let info = try decode(
+      EmbyPlaybackInfo.self,
+      #"""
+      {"MediaSources":[{"Id":"src1","Container":"mkv","Protocol":"File",
+        "DefaultAudioStreamIndex":1,"DefaultSubtitleStreamIndex":4,
+        "MediaStreams":[
+          {"Type":"Video","Codec":"hevc","Index":0},
+          {"Type":"Audio","Codec":"eac3","Index":1,"Language":"eng","Title":"English 5.1","Channels":6,"IsDefault":true},
+          {"Type":"Audio","Codec":"aac","Index":2,"Language":"chi","Channels":2},
+          {"Type":"Subtitle","Codec":"subrip","Index":3,"Language":"chi","Title":"简体中文","IsExternal":true,
+            "IsDefault":true,"DeliveryUrl":"/Videos/m1/src1/Subtitles/3/0/Stream.srt?api_key={emby-token}"},
+          {"Type":"Subtitle","Codec":"pgssub","Index":4,"Language":"chi","IsForced":true,"IsExternal":true,
+            "DeliveryUrl":"/Videos/m1/src1/Subtitles/4/0/Stream.sup"},
+          {"Type":"Subtitle","Codec":"hdmv_pgs_subtitle","Index":5,"Language":"jpn"},
+          {"Type":"Subtitle","Codec":"sub","Index":6,"Language":"chi","IsExternal":true,
+            "DeliveryUrl":"/Videos/m1/src1/Subtitles/6/0/Stream.sub"},
+          {"Type":"Subtitle","Codec":"subrip","Index":7,"IsExternal":false,
+            "DeliveryUrl":"/Videos/m1/src1/Subtitles/7/0/Stream.srt"},
+          {"Type":"Subtitle","Codec":"subrip","Language":"chi","DisplayTitle":"Chinese (SRT)"}
+        ]}]}
+      """#)
+    let embySource = try XCTUnwrap(info.mediaSources.first)
+    let source = embySource.serverSource()
+    XCTAssertEqual(source.defaultAudioStreamIndex, 1)
+    XCTAssertEqual(source.defaultSubtitleStreamIndex, 4)
+    XCTAssertEqual(
+      source.tracks.map(\.serverStreamIndex), [1, 2, 3, 4, 5, 7, nil],
+      "内嵌字幕全留（含引擎可能解不了的第 5 条、没有 Index 的第 8 条）；外挂只留能播的，第 6 条 .sub 丢掉；第 7 条标的是内嵌，不重复算成外挂")
+    XCTAssertEqual(
+      source.tracks.map(\.id),
+      ["audio:1", "audio:2", "subtitle:3", "subtitle:4", "subtitle:5", "subtitle:7", "subtitle:pos8"],
+      "没有流序号时用列表位置生成稳定标识")
+    XCTAssertEqual(source.tracks.map(\.isExternal), [false, false, true, true, false, false, false])
+    XCTAssertEqual(source.tracks.map(\.isDefault), [true, false, true, false, false, false, false])
+    XCTAssertEqual(source.tracks[0].channels, 6)
+    XCTAssertEqual(source.tracks[2].title, "简体中文")
+    XCTAssertEqual(source.tracks[3].isForced, true)
+    XCTAssertNil(source.tracks.last?.title, "DisplayTitle 是服务器拼的展示名，不拿来当轨道标题")
+    XCTAssertEqual(
+      source.tracks.filter { $0.kind == .subtitle && $0.isExternal }.map(\.serverStreamIndex), [3, 4],
+      "外挂字幕轨保留，服务器流序号带上")
+  }
+
+  /// 服务器默认轨要区分三种状态：没给（nil）、字幕关闭（-1）、流序号（>=0）。
+  /// 音轨的负值是无效序号，仍当作没有。
+  func testEmbyDefaultStreamIndexKeepsSubtitleClosedState() throws {
+    let negative = try decode(
+      EmbyMediaSource.self,
+      #"{"Id":"src1","Container":"mkv","MediaStreams":[],"DefaultAudioStreamIndex":-1,"DefaultSubtitleStreamIndex":-1}"#)
+    XCTAssertNil(negative.defaultAudioStreamIndex, "音轨负值当没有")
+    XCTAssertEqual(negative.defaultSubtitleStreamIndex, -1, "字幕 -1 表示关闭，要单独保留")
+    let zero = try decode(
+      EmbyMediaSource.self,
+      #"{"Id":"src2","Container":"mkv","MediaStreams":[],"DefaultAudioStreamIndex":0,"DefaultSubtitleStreamIndex":0}"#)
+    XCTAssertEqual(zero.defaultAudioStreamIndex, 0)
+    XCTAssertEqual(zero.defaultSubtitleStreamIndex, 0)
+    let missing = try decode(
+      EmbyMediaSource.self, #"{"Id":"src3","Container":"mkv","MediaStreams":[]}"#)
+    XCTAssertNil(missing.defaultAudioStreamIndex)
+    XCTAssertNil(missing.defaultSubtitleStreamIndex)
+  }
+
+  /// 内嵌流即使带了交付地址和 DeliveryMethod=External（Emby 开启边播边提取或未声明内嵌编码时会给），
+  /// 也不能当成外挂再注册一遍；外挂流若 DeliveryMethod 不是 External（如 Drop / Encode）须排除，缺失时不排除。
+  func testEmbyEmbeddedSubtitleWithDeliveryURLIsNotRegisteredAsExternal() throws {
+    let source = try decode(
+      EmbyMediaSource.self,
+      #"""
+      {"Id":"src","Container":"mkv","MediaStreams":[
+        {"Type":"Subtitle","Codec":"subrip","Index":3,"Language":"chi","DeliveryMethod":"External",
+          "DeliveryUrl":"/Videos/src/3/Stream.srt"},
+        {"Type":"Subtitle","Codec":"subrip","Index":4,"Language":"chi","IsExternal":true,"DeliveryMethod":"External",
+          "DeliveryUrl":"/Videos/src/4/Stream.srt"},
+        {"Type":"Subtitle","Codec":"subrip","Index":5,"Language":"chi","IsExternal":true,"DeliveryMethod":"Drop",
+          "DeliveryUrl":"/Videos/src/5/Stream.srt"},
+        {"Type":"Subtitle","Codec":"subrip","Index":6,"Language":"chi","IsExternal":true,"DeliveryMethod":"Encode",
+          "DeliveryUrl":"/Videos/src/6/Stream.srt"},
+        {"Type":"Subtitle","Codec":"subrip","Index":7,"Language":"chi","IsExternal":true,
+          "DeliveryUrl":"/Videos/src/7/Stream.srt"}
+      ]}
+      """#
+    ).serverSource()
+    XCTAssertEqual(source.tracks.map(\.serverStreamIndex), [3, 4, 7])
+    XCTAssertEqual(source.tracks.map(\.isExternal), [false, true, true])
+    XCTAssertEqual(
+      source.tracks.filter(\.isExternal).map(\.serverStreamIndex), [4, 7],
+      "DeliveryMethod 仅用于排除非 External 的外挂流，不替代 IsExternal，缺失时不排除")
+  }
+
+  /// 引擎认哪些外挂字幕格式：编码名优先，编码读不出时看地址后缀；VobSub / SMI 交给引擎播不了，返回 nil。
+  func testEmbySubtitleFormatHintsCoverEngineFormats() {
+    XCTAssertEqual(EmbySubtitleFormat.hint(codec: "subrip", deliveryURL: nil), "srt")
+    XCTAssertEqual(EmbySubtitleFormat.hint(codec: "srt", deliveryURL: nil), "srt")
+    XCTAssertEqual(EmbySubtitleFormat.hint(codec: "ass", deliveryURL: nil), "ass")
+    XCTAssertEqual(EmbySubtitleFormat.hint(codec: "ssa", deliveryURL: nil), "ssa")
+    XCTAssertEqual(EmbySubtitleFormat.hint(codec: "webvtt", deliveryURL: nil), "vtt")
+    XCTAssertEqual(EmbySubtitleFormat.hint(codec: "pgssub", deliveryURL: nil), "sup")
+    XCTAssertEqual(EmbySubtitleFormat.hint(codec: "hdmv_pgs_subtitle", deliveryURL: nil), "sup")
+    XCTAssertEqual(
+      EmbySubtitleFormat.hint(codec: nil, deliveryURL: "/Videos/a.SRT?api_key=k"), "srt", "编码读不出时按地址后缀")
+    XCTAssertNil(EmbySubtitleFormat.hint(codec: "sub", deliveryURL: "/Videos/a.sub"), "远程 VobSub 播不了")
+    XCTAssertNil(EmbySubtitleFormat.hint(codec: "smi", deliveryURL: "/Videos/a.smi"))
+    XCTAssertNil(EmbySubtitleFormat.hint(codec: nil, deliveryURL: "没有后缀"))
+    XCTAssertNil(EmbySubtitleFormat.hint(codec: nil, deliveryURL: "/Videos/srt"), "没有扩展名不算")
+    XCTAssertEqual(EmbySubtitleFormat.hint(codec: "", deliveryURL: "/Videos/a.ass"), "ass", "空编码名按后缀判断")
+    XCTAssertNil(
+      EmbySubtitleFormat.hint(codec: "sub", deliveryURL: "/Videos/a.srt"), "编码名认得但不支持时不再看后缀")
+    XCTAssertNil(EmbySubtitleFormat.hint(codec: "mov_text", deliveryURL: "/Videos/a.srt"))
+  }
+
+  /// 两段片头挨在一起时，前一段按没有终点处理，不会把后一段的终点抢走。
+  func testEmbyMarkersCloseAnUnfinishedIntroBeforeTheNextOne() throws {
+    let source = try decode(
+      EmbyMediaSource.self,
+      #"""
+      {"Id":"src4","Container":"mkv","Protocol":"File","MediaStreams":[],"Chapters":[
+        {"StartPositionTicks":1000000000,"Name":"","MarkerType":"IntroStart"},
+        {"StartPositionTicks":2000000000,"Name":"","MarkerType":"IntroStart"},
+        {"StartPositionTicks":2600000000,"Name":"","MarkerType":"IntroEnd"}]}
+      """#)
+    XCTAssertEqual(
+      source.serverSource().markers,
+      [
+        PlaybackMarker(kind: .intro, startSeconds: 100, endSeconds: nil),
+        PlaybackMarker(kind: .intro, startSeconds: 200, endSeconds: 260),
+      ])
+  }
+
+  /// Emby 的负流序号不是有效序号，不能作为上报序号，也不能让多条轨生成重复 id。
+  func testEmbyNegativeMediaStreamIndexIsTreatedAsMissing() throws {
+    let source = try decode(
+      EmbyMediaSource.self,
+      #"{"Id":"src","Container":"mkv","MediaStreams":[{"Type":"Subtitle","Codec":"subrip","Index":-1,"Title":"字幕"}]}"#)
+    let tracks = source.serverSource().tracks
+    XCTAssertEqual(tracks.count, 1)
+    XCTAssertNil(tracks[0].serverStreamIndex, "负的流序号不能当上报序号")
+    XCTAssertEqual(tracks[0].id, "subtitle:pos0", "序号缺失时用列表位置生成稳定标识")
+  }
+
+  func testEmbyMediaStreamDecodesTrackFields() throws {
+    let json = Data(
+      #"{"Type":"Subtitle","Codec":"subrip","Index":3,"Language":"chi","Title":"简体中文","DisplayTitle":"Chinese (SRT)","Channels":2,"IsDefault":true,"IsForced":true,"IsHearingImpaired":true,"IsExternal":true,"DeliveryMethod":"External","DeliveryUrl":"/Videos/m1/src1/Subtitles/3/0/Stream.srt"}"#
+        .utf8)
+    let stream = try JSONDecoder().decode(EmbyMediaStream.self, from: json)
+    XCTAssertEqual(stream.index, 3)
+    XCTAssertEqual(stream.language, "chi")
+    XCTAssertEqual(stream.title, "简体中文")
+    XCTAssertEqual(stream.channels, 2)
+    XCTAssertEqual(stream.isForced, true)
+    XCTAssertEqual(stream.isHearingImpaired, true)
+    XCTAssertEqual(stream.isExternal, true)
+    XCTAssertEqual(stream.deliveryMethod, "External")
+    XCTAssertEqual(stream.deliveryURL, "/Videos/m1/src1/Subtitles/3/0/Stream.srt")
+    let bare = try JSONDecoder().decode(EmbyMediaStream.self, from: Data(#"{"Type":"Audio","Codec":"aac"}"#.utf8))
+    XCTAssertNil(bare.index)
+    XCTAssertNil(bare.language)
+    XCTAssertNil(bare.title)
+    XCTAssertNil(bare.isForced)
+    XCTAssertNil(bare.isExternal)
+    XCTAssertNil(bare.deliveryMethod)
+    XCTAssertNil(bare.deliveryURL)
   }
 
   func testResumePolicySkipsStartAndNearEnd() {
@@ -1363,6 +1588,64 @@ final class EmbyClientTests: XCTestCase {
     let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: request.body) as? [String: Any])
     let profile = try XCTUnwrap(body["DeviceProfile"] as? [String: Any])
     XCTAssertEqual((profile["TranscodingProfiles"] as? [Any])?.count, 0)
+    let subtitleProfiles = try XCTUnwrap(profile["SubtitleProfiles"] as? [[String: Any]])
+    let external = Set(
+      subtitleProfiles.filter { $0["Method"] as? String == "External" }.compactMap { $0["Format"] as? String })
+    XCTAssertEqual(
+      external, ["srt", "subrip", "ass", "ssa", "vtt", "pgssub"],
+      "只声明引擎能播的外挂格式；VobSub（sub / dvdsub / dvbsub）不声明")
+    let embed = Set(
+      subtitleProfiles.filter { $0["Method"] as? String == "Embed" }.compactMap { $0["Format"] as? String })
+    XCTAssertEqual(
+      embed, ["srt", "subrip", "ass", "ssa", "pgssub", "mov_text"],
+      "内嵌 SRT 的 Codec 是 subrip，声明了才会按内嵌交付")
+  }
+
+  /// 外挂字幕的交付地址：Emby 实测是带真实 api_key 的相对路径，接反代前缀后去掉旧 api_key、只补本机密钥；
+  /// 绝对地址原样使用，不碰路径、query 和本机密钥。
+  func testSubtitleURLUsesServerPathWithOurKeyAndLeavesAbsoluteURLsAlone() throws {
+    let resolved = try XCTUnwrap(
+      client().subtitleURL(
+        deliveryURL: "/Videos/400105/mediasource_400105/Subtitles/5/0/Stream.srt?api_key=server-key"))
+    XCTAssertEqual(resolved.host, "wan.playback-tests.local")
+    XCTAssertEqual(
+      resolved.path(percentEncoded: true),
+      "/emby/Videos/400105/mediasource_400105/Subtitles/5/0/Stream.srt", "路径接在反代前缀后面")
+    let query = URLComponents(url: resolved, resolvingAgainstBaseURL: false)?.queryItems ?? []
+    XCTAssertEqual(query.map(\.name), ["api_key"], "服务器给的 api_key 换成配置里的密钥")
+    XCTAssertEqual(query.first?.value, "k+&=y", "密钥按 query 规则编码后往返保真")
+
+    let duplicated = try XCTUnwrap(
+      client().subtitleURL(deliveryURL: "/Videos/a.srt?api_key=old&apikey=old&start=0"))
+    let duplicatedItems = URLComponents(url: duplicated, resolvingAgainstBaseURL: false)?.queryItems ?? []
+    XCTAssertEqual(duplicatedItems.map(\.name), ["start", "api_key"], "重复和旧鉴权参数都去掉，只留一个")
+    XCTAssertEqual(duplicatedItems.last?.value, "k+&=y")
+
+    // 绝对地址原样使用：不改路径、不改 query、不加本机密钥。
+    let absolutePlaceholder = try XCTUnwrap(
+      client().subtitleURL(
+        deliveryURL: "https://wan.playback-tests.local/emby/Videos/a.srt?api_key={emby-token}"))
+    XCTAssertTrue(absolutePlaceholder.absoluteString.contains("emby-token"), "占位符原样保留")
+    XCTAssertFalse(absolutePlaceholder.absoluteString.contains("k%2B"), "不把本机密钥带到绝对地址")
+    for absolute in [
+      "https://wan.playback-tests.local/Videos/a.srt?api_key=real-signature",
+      "https://subs.example.com/a.srt?metadata=%7B%22id%22%3A1%7D",
+    ] {
+      XCTAssertEqual(client().subtitleURL(deliveryURL: absolute)?.absoluteString, absolute, "绝对地址原样使用")
+    }
+
+    XCTAssertNil(client().subtitleURL(deliveryURL: ""))
+    XCTAssertNil(client().subtitleURL(deliveryURL: "  "))
+    XCTAssertNil(client().subtitleURL(deliveryURL: "//other.example/a.srt"), "协议相对地址会换主机，不能带密钥")
+    XCTAssertNil(client().subtitleURL(deliveryURL: "/http://other.example/a.srt"), "相对路径逃逸到别的主机时不能带密钥")
+    XCTAssertNil(client().subtitleURL(deliveryURL: "file:///tmp/a.srt"), "非 http(s) 协议拒绝")
+    XCTAssertNil(client().subtitleURL(deliveryURL: "data:text/plain,abc"), "非 http(s) 协议拒绝")
+    XCTAssertNil(client().subtitleURL(deliveryURL: "https:///a.srt"), "绝对地址缺主机拒绝")
+    XCTAssertEqual(
+      client().subtitleURL(deliveryURL: "/Videos/a%20b.srt")?.path(percentEncoded: true),
+      "/emby/Videos/a%20b.srt", "已编码的合法路径原样保留")
+    let withoutFragment = try XCTUnwrap(client().subtitleURL(deliveryURL: "/Videos/a.srt?start=0#frag"))
+    XCTAssertNil(withoutFragment.fragment, "相对地址的片段不留在请求里")
   }
 }
 
@@ -2749,6 +3032,72 @@ final class PlaybackCoordinatorTests: XCTestCase {
         baseURL: URL(string: "http://lan.playback-tests.local")!, apiKey: "emby-key", deviceID: "device",
         session: PlaybackURLProtocol.session),
       userID: "u-admin")
+  }
+
+  /// 起播准备把所选版本的外挂字幕放进载荷：地址（反代前缀 / 本机密钥）已解析、格式提示正确、
+  /// 服务器流序号带上（上报选轨用），引擎播不了的格式不注册。
+  func testPrepareStreamAttachesPlayableExternalSubtitles() async throws {
+    PlaybackURLProtocol.stub.configure {
+      $0.playbackInfo = #"""
+        {"PlaySessionId":"ps1","MediaSources":[{"Id":"src1","Container":"mkv","Protocol":"File",
+          "MediaStreams":[
+            {"Type":"Video","Codec":"hevc","Index":0},
+            {"Type":"Audio","Codec":"eac3","Index":1,"Language":"eng"},
+            {"Type":"Subtitle","Codec":"subrip","Index":3,"Language":"chi","Title":"简体中文","IsExternal":true,
+              "IsDefault":true,"DeliveryUrl":"/Videos/m1/src1/Subtitles/3/0/Stream.srt?api_key={emby-token}"},
+            {"Type":"Subtitle","Codec":"pgssub","Index":4,"Language":"chi","IsForced":true,"IsExternal":true,
+              "DisplayTitle":"Chinese (Forced External SUP)",
+              "DeliveryUrl":"/Videos/m1/src1/Subtitles/4/0/Stream.sup"},
+            {"Type":"Subtitle","Codec":"smi","Index":5,"Language":"eng","IsExternal":true,
+              "DeliveryUrl":"/Videos/m1/src1/Subtitles/5/0/Stream.smi"}
+          ]}]}
+        """#
+    }
+    let stream = try await stubEmbyConnection.prepareStream(
+      for: ServerMediaItem(id: "m1", kind: .movie), preferredSourceID: nil)
+    let subtitles = stream.primary.payload.externalSubtitles
+    XCTAssertEqual(subtitles.map(\.serverStreamIndex), [3, 4], "引擎不支持的 .smi 不注册")
+    XCTAssertEqual(subtitles.map(\.formatHint), ["srt", "sup"], "PGS 必须提示 sup，否则会被当成文字字幕")
+    XCTAssertEqual(subtitles.map(\.title), ["简体中文", nil], "只有服务器拼的 DisplayTitle 时不拿来当标题")
+    XCTAssertEqual(subtitles.map(\.isForced), [false, true])
+    XCTAssertEqual(subtitles.map(\.isDefault), [true, false])
+    XCTAssertEqual(subtitles.first?.language, "chi")
+    XCTAssertNil(subtitles.first?.headers, "同源字幕继承视频请求头，这里不另外设置")
+
+    let url = try XCTUnwrap(subtitles.first?.url)
+    XCTAssertEqual(url.host, "lan.playback-tests.local")
+    XCTAssertEqual(url.path, "/Videos/m1/src1/Subtitles/3/0/Stream.srt")
+    let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+    XCTAssertEqual(query.map(\.name), ["api_key"])
+    XCTAssertEqual(query.first?.value, "emby-key", "服务器给的 api_key 换成本机密钥")
+  }
+
+  /// 片源轨道和播放载荷必须用同一份外挂字幕准入：交付地址解析不了的那条，两边都不能出现。
+  func testUnresolvableExternalSubtitleIsDroppedFromTracksAndPayload() async throws {
+    PlaybackURLProtocol.stub.configure {
+      $0.playbackInfo = #"""
+        {"PlaySessionId":"ps1","MediaSources":[{"Id":"src1","Container":"mkv","Protocol":"File",
+          "MediaStreams":[
+            {"Type":"Video","Codec":"hevc","Index":0},
+            {"Type":"Subtitle","Codec":"subrip","Index":3,"IsExternal":true,"DeliveryMethod":"External",
+              "DeliveryUrl":"/Videos/m1/src1/Subtitles/3/0/Stream.srt"},
+            {"Type":"Subtitle","Codec":"subrip","Index":4,"IsExternal":true,
+              "DeliveryUrl":"//other.example/a.srt"},
+            {"Type":"Subtitle","Codec":"subrip","Index":5,"IsExternal":true,"DeliveryMethod":"Drop",
+              "DeliveryUrl":"/Videos/m1/src1/Subtitles/5/0/Stream.srt"}
+          ]}]}
+        """#
+    }
+    let stream = try await stubEmbyConnection.prepareStream(
+      for: ServerMediaItem(id: "m1", kind: .movie), preferredSourceID: nil)
+    XCTAssertEqual(
+      stream.source.tracks.filter(\.isExternal).map(\.serverStreamIndex), [3],
+      "地址不可用的外挂轨不能出现在片源轨道里")
+    XCTAssertEqual(
+      stream.primary.payload.externalSubtitles.map(\.serverStreamIndex), [3], "载荷和片源轨道用同一份准入")
+    XCTAssertEqual(
+      stream.sources.first?.tracks.filter(\.isExternal).map(\.serverStreamIndex), [3],
+      "版本列表里的片源也按同一份判断")
   }
 
   func testStoppingWritesProgressOnTopOfFreshUserData() async throws {

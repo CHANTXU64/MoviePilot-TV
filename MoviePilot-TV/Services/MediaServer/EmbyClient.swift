@@ -121,6 +121,62 @@ struct EmbyClient {
       ])
   }
 
+  /// 外挂字幕流在 `MediaStreams` 里给的交付地址（`DeliveryUrl`）。
+  ///
+  /// Emby 实测给的是带真实 `api_key` 的相对路径（如
+  /// `/Videos/400105/mediasource_400105/Subtitles/5/0/Stream.srt?api_key=...`）：
+  /// 相对地址接在配置地址（含反代前缀）后面，去掉所有 `api_key` / `apikey`，只补一个本机密钥；
+  /// 绝对地址原样使用，不改路径和 query，也不带本机密钥（不能把凭据发给别的主机）。
+  /// 地址不合法时返回 nil，调用方跳过这一条字幕，不影响播放。
+  func subtitleURL(deliveryURL: String) -> URL? {
+    let raw = deliveryURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !raw.isEmpty else { return nil }
+
+    // 绝对地址只接受 http(s) 且主机非空，原样使用（不改路径和 query，也不带本机密钥）。
+    // `URL(string:)` 对非法字符会编码或返回 nil，不会像 percentEncodedPath 的 setter 那样 trap。
+    if let absolute = URL(string: raw), let scheme = absolute.scheme?.lowercased() {
+      guard scheme == "http" || scheme == "https", let host = absolute.host, !host.isEmpty else {
+        return nil
+      }
+      return absolute
+    }
+
+    // 协议相对地址（`//host/...`）会解析到别的主机；不能把本机密钥带过去。
+    guard !raw.hasPrefix("//") else { return nil }
+    let rootString = baseURL.absoluteString.hasSuffix("/") ? baseURL.absoluteString : baseURL.absoluteString + "/"
+    guard let root = URL(string: rootString) else { return nil }
+    // 去掉开头的 `/`，否则按主机根解析会丢掉配置地址里的反代前缀。
+    let relativeString = raw.hasPrefix("/") ? String(raw.dropFirst()) : raw
+    guard let relative = URL(string: relativeString, relativeTo: root) else { return nil }
+    let resolved = relative.absoluteURL
+    // 相对路径解析结果必须仍在同一台服务器上（例如 `/http://other/...` 去掉 `/` 后会换主机），不能把本机密钥带出去。
+    guard MediaServerBaseURL.Origin(resolved) == MediaServerBaseURL.Origin(baseURL) else { return nil }
+    guard var components = URLComponents(url: resolved, resolvingAgainstBaseURL: false) else {
+      return nil
+    }
+    components.fragment = nil
+    var items = (components.queryItems ?? []).filter {
+      let name = $0.name.lowercased()
+      return name != "api_key" && name != "apikey"
+    }
+    items.append(URLQueryItem(name: "api_key", value: apiKey))
+    guard let query = Self.percentEncodedQuery(items) else { return nil }
+    components.percentEncodedQuery = query
+    return components.url
+  }
+
+  /// 把 query 项编码成 percent-encoded 字符串：`+`、`&`、`=` 都要转义，避免被当成空格或参数分隔符。
+  private static func percentEncodedQuery(_ items: [URLQueryItem]) -> String? {
+    var pairs: [String] = []
+    for item in items {
+      guard let name = encodeURIComponent(item.name), let value = encodeURIComponent(item.value ?? "") else {
+        return nil
+      }
+      pairs.append("\(name)=\(value)")
+    }
+    return pairs.joined(separator: "&")
+  }
+
   // MARK: - 接口
 
   static let quickTimeout: TimeInterval = MediaServerHTTP.quickTimeout
@@ -214,10 +270,20 @@ struct EmbyClient {
         "CodecProfiles": .array([]),
         "SubtitleProfiles": .array([
           .object(["Format": .string("srt"), "Method": .string("Embed")]),
+          // Emby 把内嵌 SRT 的 Codec 报成 subrip；只声明 srt 时它会把内嵌流按外挂交付。
+          .object(["Format": .string("subrip"), "Method": .string("Embed")]),
           .object(["Format": .string("ass"), "Method": .string("Embed")]),
           .object(["Format": .string("ssa"), "Method": .string("Embed")]),
           .object(["Format": .string("pgssub"), "Method": .string("Embed")]),
           .object(["Format": .string("mov_text"), "Method": .string("Embed")]),
+          // 外挂字幕文件按播放器能读的原格式交付，Emby 才会在 `MediaStreams` 里给 `DeliveryUrl`。
+          // 只声明引擎能播的格式；VobSub（`.idx` + `.sub`）引擎只支持本地文件，不声明。
+          .object(["Format": .string("srt"), "Method": .string("External")]),
+          .object(["Format": .string("subrip"), "Method": .string("External")]),
+          .object(["Format": .string("ass"), "Method": .string("External")]),
+          .object(["Format": .string("ssa"), "Method": .string("External")]),
+          .object(["Format": .string("vtt"), "Method": .string("External")]),
+          .object(["Format": .string("pgssub"), "Method": .string("External")]),
         ]),
       ])
     ])

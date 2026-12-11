@@ -118,6 +118,13 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
     failure == nil && canEdit && directoryError != nil
   }
 
+  /// 下载成功后的第二行说明。只有 `.completed` 时有值；第一行「字幕已下载」由面板固定显示。
+  /// MoviePilot 把字幕存进下载目录、用站点原名，媒体服务器按文件名对不上，播放时看不到，所以要说清楚这一步。
+  var completionDetail: String? {
+    guard case .completed = state else { return nil }
+    return "由 MoviePilot 整理后，播放时才能看到。"
+  }
+
   var canSubmit: Bool {
     canEdit && !normalizedMediaId.isEmpty && mediaSource.isValidManualId(normalizedMediaId)
   }
@@ -174,7 +181,7 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
     let task = Task { [weak self, apiService, session, subtitle] in
       defer { self?.downloadTask = nil }
       do {
-        try await apiService.downloadSubtitle(
+        let files = try await apiService.downloadSubtitle(
           subtitle: subtitle, mediaSource: target.identity.source,
           mediaId: target.identity.mediaId, savePath: target.savePath
         )
@@ -187,6 +194,10 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
         guard !Task.isCancelled else {
           self.state = .failed(Self.interruptedDownloadMessage)
           return
+        }
+        if !files.isEmpty {
+          // 面板只提示“已下载”，落盘位置记进日志，用户问起时查得到。
+          Logger.info("[Subtitle] 字幕已下载：\(files.joined(separator: "、"))")
         }
         self.onDownloaded(subtitle.enclosure)
         self.state = .completed
@@ -210,6 +221,13 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
   }
 
   func close() {
+    // 成功面板正在滑走时不要切回下载表单，否则会闪一下保存路径、媒体来源那套控件。
+    // 下载任务已经结束，保持完成态直到面板释放即可。
+    if case .completed = state {
+      downloadTask?.cancel()
+      downloadTask = nil
+      return
+    }
     if remoteExchange == .pending {
       remoteExchange = .interrupted
     }
