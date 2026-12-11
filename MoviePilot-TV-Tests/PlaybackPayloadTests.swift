@@ -1,0 +1,97 @@
+import AetherEngine
+import XCTest
+
+@testable import MoviePilot_TV
+
+/// 播放内容到引擎载入选项的映射，以及交给引擎日志遮盖的敏感值选择。
+@MainActor
+final class PlaybackPayloadTests: XCTestCase {
+  private func url(_ string: String) throws -> URL {
+    try XCTUnwrap(URL(string: string))
+  }
+
+  /// 载荷里的请求头、外挂字幕和语言偏好都要原样进 `LoadOptions`；同源继承规则靠 `headers` 的 nil 表达，不在这里改写。
+  func testLoadOptionsMapPayloadToEngine() throws {
+    let subtitleURL = try url("https://subs.example.com/e1.zh.srt")
+    let inheritedSubtitleURL = try url("https://subs.example.com/e1.en.srt")
+    let payload = PlaybackPayload(
+      media: .url(try url("http://lan.playback-tests.local/Videos/m1/stream.mkv?api_key=k-456")),
+      headers: ["Cookie": "MoviePilot=abc", "User-Agent": "MoviePilot-TV"],
+      externalSubtitles: [
+        ExternalSubtitle(
+          url: subtitleURL, title: "简体中文", language: "zh-Hans", isForced: true, isHearingImpaired: true,
+          isDefault: true, headers: ["Authorization": "Bearer t"], formatHint: "srt"),
+        ExternalSubtitle(url: inheritedSubtitleURL, language: "en", formatHint: "srt"),
+      ])
+    let preferences = LoadPreferences(audioLanguages: ["zh"], subtitleLanguages: ["en", "zh"])
+    let options = AetherPlayer.makeLoadOptions(payload: payload, preferences: preferences, matchContentEnabled: true)
+
+    XCTAssertEqual(options.httpHeaders, payload.headers)
+    XCTAssertEqual(options.preferredAudioLanguages, ["zh"])
+    XCTAssertEqual(options.preferredSubtitleLanguages, ["en", "zh"])
+    let track = try XCTUnwrap(options.externalSubtitles.first)
+    XCTAssertEqual(options.externalSubtitles.count, 2)
+    XCTAssertEqual(track.url, subtitleURL)
+    XCTAssertEqual(track.name, "简体中文")
+    XCTAssertEqual(track.language, "zh-Hans")
+    XCTAssertTrue(track.isForced)
+    XCTAssertTrue(track.isHearingImpaired)
+    XCTAssertTrue(track.isDefault)
+    XCTAssertEqual(track.httpHeaders, ["Authorization": "Bearer t"])
+    XCTAssertEqual(track.formatHint, "srt")
+    XCTAssertNil(
+      try XCTUnwrap(options.externalSubtitles.last).httpHeaders,
+      "headers 为 nil 表示同源时继承视频请求头，不能改写成空字典")
+    XCTAssertTrue(options.skipsContainerAttachments, "附件读取的既有设置不能丢")
+  }
+
+  /// 载荷只有地址：选项里与载荷有关的项都是空的，其余按显式参数设置（不读全局偏好，免得别的用例改过的设置影响判断）。
+  func testLoadOptionsWithoutPayloadExtrasKeepNeutralDefaults() throws {
+    let options = AetherPlayer.makeLoadOptions(
+      payload: PlaybackPayload(media: .url(try url("http://lan.playback-tests.local/Videos/m1/stream.mkv"))),
+      preferences: TrackSelectionPolicy.loadPreferences(), matchContentEnabled: false,
+      upscalePreference: false, losslessAudioPreference: false)
+
+    XCTAssertEqual(options.httpHeaders, [:])
+    XCTAssertTrue(options.externalSubtitles.isEmpty)
+    XCTAssertEqual(options.preferredAudioLanguages, [])
+    XCTAssertEqual(options.preferredSubtitleLanguages, ["zh-Hans", "zh"])
+    XCTAssertTrue(options.skipsContainerAttachments)
+    XCTAssertFalse(options.matchContentEnabled)
+    XCTAssertFalse(options.upscalesFullHDVideo)
+    XCTAssertEqual(options.audioBridgeMode, .surroundCompat)
+  }
+
+  /// 日志遮盖只登记地址里的主机名和敏感 query、外挂字幕的同样内容，以及带凭据的请求头；普通请求头不登记。
+  func testSecretsRegisterSensitiveHeadersAndSubtitleHostsOnly() throws {
+    let payload = PlaybackPayload(
+      media: .url(try url("http://emby.home.example/Videos/m1/stream?api_key=k-456&deviceid=dev-123")),
+      headers: [
+        "Authorization": "Bearer secret-token",
+        "Cookie": "MoviePilot=jwt-value",
+        "X-Api-Key": "api-key-value",
+        "User-Agent": "MoviePilot-TV/1.0",
+        "Referer": "http://referer.example/page",
+      ],
+      externalSubtitles: [
+        ExternalSubtitle(
+          url: try url("https://subs.example.com/e1.srt?token=sub-token"),
+          headers: ["X-Emby-Token": "sub-header-token"])
+      ])
+    let secrets = PlaybackEngineLog.secrets(in: payload)
+
+    XCTAssertTrue(secrets.contains("emby.home.example"), "视频地址的主机名")
+    XCTAssertTrue(secrets.contains("k-456"), "视频地址的密钥 query")
+    XCTAssertTrue(secrets.contains("dev-123"), "视频地址的设备标识")
+    XCTAssertTrue(secrets.contains("Bearer secret-token"))
+    XCTAssertTrue(secrets.contains("MoviePilot=jwt-value"))
+    XCTAssertTrue(secrets.contains("api-key-value"))
+    XCTAssertTrue(secrets.contains("subs.example.com"), "外挂字幕的主机名")
+    XCTAssertTrue(secrets.contains("sub-token"), "外挂字幕的密钥 query")
+    XCTAssertTrue(secrets.contains("sub-header-token"), "外挂字幕的敏感请求头")
+
+    XCTAssertFalse(secrets.contains("MoviePilot-TV/1.0"), "普通请求头不是密钥，不登记")
+    XCTAssertFalse(secrets.contains("http://referer.example/page"), "普通请求头的地址不登记")
+    XCTAssertEqual(Set(secrets).count, secrets.count, "重复的值只登记一次")
+  }
+}

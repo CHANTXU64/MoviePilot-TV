@@ -302,11 +302,18 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertFalse(UpscaleAvailability.resolved(preference: false, isSupported: true))
   }
 
+  /// 只验证载入选项时用的空载荷：地址以外都不带。
+  private func emptyLoadPayload() -> PlaybackPayload {
+    PlaybackPayload(media: .url(URL(string: "http://lan.playback-tests.local/Videos/m1/stream.mkv")!))
+  }
+
   /// 载入选项按真实平台门禁决定是否传上采样，并保留字幕与附件的既有设置。
   /// 有人把 `load()` 里的门禁去掉、直接读偏好时，模拟器上这条会挂。
   @MainActor
   func testLoadOptionsCarryUpscalingOnlyWhereTheStageExists() {
-    let options = AetherPlayer.makeLoadOptions(matchContentEnabled: false, upscalePreference: true)
+    let options = AetherPlayer.makeLoadOptions(
+      payload: emptyLoadPayload(), preferences: TrackSelectionPolicy.loadPreferences(),
+      matchContentEnabled: false, upscalePreference: true)
     #if targetEnvironment(simulator)
     XCTAssertFalse(options.upscalesFullHDVideo, "模拟器上引擎没有放大阶段，不能把偏好传下去")
     #else
@@ -317,10 +324,12 @@ final class EpisodePlaybackModelTests: XCTestCase {
     }
     #endif
     XCTAssertTrue(options.skipsContainerAttachments, "附件读取的既有设置不能丢")
-    XCTAssertEqual(options.preferredSubtitleLanguages, AetherPlayer.preferredSubtitleLanguages)
+    XCTAssertEqual(options.preferredSubtitleLanguages, TrackSelectionPolicy.loadPreferences().subtitleLanguages)
     XCTAssertFalse(options.matchContentEnabled)
 
-    let off = AetherPlayer.makeLoadOptions(matchContentEnabled: true, upscalePreference: false)
+    let off = AetherPlayer.makeLoadOptions(
+      payload: emptyLoadPayload(), preferences: TrackSelectionPolicy.loadPreferences(),
+      matchContentEnabled: true, upscalePreference: false)
     XCTAssertFalse(off.upscalesFullHDVideo)
     XCTAssertTrue(off.matchContentEnabled)
   }
@@ -329,10 +338,16 @@ final class EpisodePlaybackModelTests: XCTestCase {
   @MainActor
   func testLoadOptionsMapLosslessAudioPreferenceToBridgeMode() {
     XCTAssertEqual(
-      AetherPlayer.makeLoadOptions(matchContentEnabled: true, losslessAudioPreference: false).audioBridgeMode,
+      AetherPlayer.makeLoadOptions(
+        payload: emptyLoadPayload(), preferences: TrackSelectionPolicy.loadPreferences(),
+        matchContentEnabled: true, losslessAudioPreference: false
+      ).audioBridgeMode,
       .surroundCompat)
     XCTAssertEqual(
-      AetherPlayer.makeLoadOptions(matchContentEnabled: true, losslessAudioPreference: true).audioBridgeMode,
+      AetherPlayer.makeLoadOptions(
+        payload: emptyLoadPayload(), preferences: TrackSelectionPolicy.loadPreferences(),
+        matchContentEnabled: true, losslessAudioPreference: true
+      ).audioBridgeMode,
       .lossless)
   }
 
@@ -350,13 +365,19 @@ final class EpisodePlaybackModelTests: XCTestCase {
     }
     UserDefaults.standard.removeObject(forKey: key)
     XCTAssertFalse(PlaybackPreferences.losslessSurroundAudio, "默认关闭，老 ARC 音响开了会只剩立体声")
-    XCTAssertEqual(AetherPlayer.makeLoadOptions(matchContentEnabled: true).audioBridgeMode, .surroundCompat)
+    XCTAssertEqual(
+      AetherPlayer.makeLoadOptions(
+        payload: emptyLoadPayload(), preferences: TrackSelectionPolicy.loadPreferences(), matchContentEnabled: true
+      ).audioBridgeMode, .surroundCompat)
 
     let viewModel = SystemViewModel()
     XCTAssertFalse(viewModel.losslessSurroundAudio)
     viewModel.losslessSurroundAudio = true
     XCTAssertTrue(PlaybackPreferences.losslessSurroundAudio, "设置页的开关要写回偏好")
-    XCTAssertEqual(AetherPlayer.makeLoadOptions(matchContentEnabled: true).audioBridgeMode, .lossless)
+    XCTAssertEqual(
+      AetherPlayer.makeLoadOptions(
+        payload: emptyLoadPayload(), preferences: TrackSelectionPolicy.loadPreferences(), matchContentEnabled: true
+      ).audioBridgeMode, .lossless)
 
     UserDefaults.standard.set(false, forKey: key)
     viewModel.reloadPlaybackSettings()

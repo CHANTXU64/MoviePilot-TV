@@ -206,20 +206,27 @@ final class AetherPlayer {
   static let subtitleOffsetLimit: Double = 5
   /// 音频偏移能调到的最大幅度（秒）：引擎把音频延迟限制在 ±2 秒。
   static let audioOffsetLimit: Double = 2
-  /// 优先选中文字幕（简体在前）；没有中文字幕时选片源标了默认的字幕轨（与原先 mpv 内核的默认行为相同）。
-  static let preferredSubtitleLanguages = ["zh-Hans", "zh"]
 
   /// 一次载入的选项。抽成生产方法，测试直接断言最终传给引擎的值，而不是只测一句布尔判断。
   /// `recognizesBitmapSubtitleText`：让引擎把 PGS 等图片字幕识别成文字，供读屏和系统字幕上报使用；
   /// 由调用方按读屏状态决定，识别在本机跑，不开读屏时不付这份开销。
   static func makeLoadOptions(
+    payload: PlaybackPayload, preferences: LoadPreferences,
     matchContentEnabled: Bool,
     recognizesBitmapSubtitleText: Bool = false,
     upscalePreference: Bool = PlaybackPreferences.upscalesFullHDVideo,
     losslessAudioPreference: Bool = PlaybackPreferences.losslessSurroundAudio
   ) -> LoadOptions {
     var options = LoadOptions()
-    options.preferredSubtitleLanguages = preferredSubtitleLanguages
+    options.httpHeaders = payload.headers
+    options.externalSubtitles = payload.externalSubtitles.map { subtitle in
+      ExternalSubtitleTrack(
+        url: subtitle.url, name: subtitle.title, language: subtitle.language, isForced: subtitle.isForced,
+        isHearingImpaired: subtitle.isHearingImpaired, isDefault: subtitle.isDefault,
+        httpHeaders: subtitle.headers, formatHint: subtitle.formatHint)
+    }
+    options.preferredAudioLanguages = preferences.audioLanguages
+    options.preferredSubtitleLanguages = preferences.subtitleLanguages
     options.skipsContainerAttachments = true
     options.matchContentEnabled = matchContentEnabled
     options.recognizesBitmapSubtitleText = recognizesBitmapSubtitleText
@@ -254,8 +261,8 @@ final class AetherPlayer {
   @ObservationIgnored private var isSessionReady = false
   /// 每次载入或停止加一，事件带上它。
   @ObservationIgnored private(set) var generation: UInt64 = 0
-  /// 最近一次交给引擎的地址，可能含密钥，不得写入日志。
-  @ObservationIgnored private(set) var loadedURL: URL?
+  /// 最近一次交给引擎的内容，可能含密钥，不得写入日志。
+  @ObservationIgnored private(set) var loadedPayload: PlaybackPayload?
   @ObservationIgnored private let engine: AetherEngine?
   @ObservationIgnored private let events = PassthroughSubject<(Event, UInt64), Never>()
   @ObservationIgnored private let positions = PassthroughSubject<Double, Never>()
@@ -372,12 +379,13 @@ final class AetherPlayer {
 
   // MARK: 控制
 
-  /// 载入并自动起播。`startTime` 为续播位置（秒）。字幕、音频偏移和倍速回到默认，见 `MediaPlayerItem`。
-  func load(_ url: URL, startTime: Double?) {
+  /// 载入并自动起播。`startTime` 为续播位置（秒），`preferences` 是起播前的语言偏好（见 `TrackSelectionPolicy`）。
+  /// 字幕、音频偏移和倍速回到默认，见 `MediaPlayerItem`。
+  func load(_ payload: PlaybackPayload, startTime: Double?, preferences: LoadPreferences) {
     loadTask?.cancel()
     generation += 1
     let loadGeneration = generation
-    loadedURL = url
+    loadedPayload = payload
     returnedLoadGeneration = nil
     // 上一条目的就绪和播完状态不留给新条目。
     setStatus(.loading)
@@ -402,11 +410,23 @@ final class AetherPlayer {
     // 读屏状态在载入时取一次：播放中切换不为它重载画面（会打断），
     // 回前台重建会按当时的系统状态同步（见 `restoreVideo`）。
     let options = Self.makeLoadOptions(
+      payload: payload, preferences: preferences,
       matchContentEnabled: DisplayModeGate.currentDisplay?.isDisplayCriteriaMatchingEnabled ?? true,
       recognizesBitmapSubtitleText: UIAccessibility.isVoiceOverRunning)
+    let (discTitleID, discPlaylist): (Int?, String?) =
+      switch payload.discTitle {
+      case .id(let id): (id, nil)
+      case .playlist(let playlist): (nil, playlist)
+      case nil: (nil, nil)
+      }
     loadTask = Task { [weak self] in
       do {
-        try await engine.load(url: url, startPosition: startTime, options: options)
+        switch payload.media {
+        case .url(let url):
+          try await engine.load(
+            url: url, startPosition: startTime, options: options, discTitleID: discTitleID,
+            discPlaylist: discPlaylist)
+        }
         self?.loadDidReturn(loadGeneration)
       } catch is CancellationError {
         // 被更新的载入或停止取代，不算失败。
@@ -930,14 +950,31 @@ enum PlaybackEngineLog {
     if sink === session { sink = nil }
   }
 
-  /// 引擎写系统日志时只认得出 `api_key` 这类常见密钥名，服务器主机名和设备标识会原样留下。
-  /// 起播时把流地址里这几样登记给引擎遮盖，返回登记成功的值，停止或换条目时交回 `unregister`。
-  static func register(secretsIn url: URL) -> [String] {
-    secrets(in: url).filter { EngineLog.registerSecret($0) }
+  /// 引擎写系统日志时只认得出 `api_key` 这类常见密钥名，服务器主机名、设备标识和请求头里的凭据会原样留下。
+  /// 起播时把播放内容里这几样登记给引擎遮盖，返回登记成功的值，停止或换条目时交回 `unregister`。
+  static func register(secretsIn payload: PlaybackPayload) -> [String] {
+    secrets(in: payload).filter { EngineLog.registerSecret($0) }
   }
 
   static func unregister(_ secrets: [String]) {
     secrets.forEach { EngineLog.unregisterSecret($0) }
+  }
+
+  /// 播放内容里不该进系统日志的值：地址的主机名和敏感 query、外挂字幕地址的同样内容，以及请求头里的凭据。
+  /// 普通请求头（`User-Agent`、`Referer` 等）不是密钥，不登记。
+  nonisolated static func secrets(in payload: PlaybackPayload) -> [String] {
+    var seen = Set<String>()
+    var values: [String] = []
+    func add(_ next: [String]) {
+      for value in next where !value.isEmpty && seen.insert(value).inserted { values.append(value) }
+    }
+    if let url = payload.url { add(secrets(in: url)) }
+    add(sensitiveHeaderValues(payload.headers))
+    for subtitle in payload.externalSubtitles {
+      add(secrets(in: subtitle.url))
+      add(sensitiveHeaderValues(subtitle.headers ?? [:]))
+    }
+    return values
   }
 
   /// 流地址里不该进系统日志的值：主机名、设备标识和访问密钥。
@@ -948,5 +985,14 @@ enum PlaybackEngineLog {
     var seen = Set<String>()
     return ([url.host(percentEncoded: false)].compactMap { $0 } + values)
       .filter { !$0.isEmpty && seen.insert($0).inserted }
+  }
+
+  /// 请求头里带凭据的头（大小写不敏感）。
+  nonisolated private static let sensitiveHeaderNames: Set<String> = [
+    "cookie", "authorization", "x-emby-token", "x-mediabrowser-token", "token", "x-api-key",
+  ]
+
+  nonisolated private static func sensitiveHeaderValues(_ headers: [String: String]) -> [String] {
+    headers.filter { sensitiveHeaderNames.contains($0.key.lowercased()) }.map(\.value)
   }
 }

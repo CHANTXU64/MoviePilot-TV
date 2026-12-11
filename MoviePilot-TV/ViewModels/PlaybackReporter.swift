@@ -1,0 +1,154 @@
+import Foundation
+import UIKit
+
+/// 向媒体服务器发送播放状态上报和观看进度写回的队列。由协调器持有，所有播放会话共用，按排队顺序逐条发送：
+/// 同一次播放的开始、进度、停止、写回不会乱序（后发的停止先到，服务器后台就一直显示“正在播放”），
+/// 上一次播放的写回也不会晚于下一次播放的写回，把较新的续播点盖回旧值。
+/// 每个请求最多等 15 秒（`MediaServerHTTP.sharedSession`），所以不能让积压无限增长：还没发出的进度只留同一条目最新的一条，
+/// 排进停止或保存进度时，同一条目还没发出的进度（和更早的保存进度）直接丢弃，停止上报不必排在一串过期进度后面。
+@MainActor
+final class PlaybackReporter {
+  // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
+  nonisolated deinit {}
+
+  enum Kind {
+    case start
+    case progress
+    /// 只写回观看进度，播放继续。
+    case saveProgress
+    /// 停止上报和观看进度写回。
+    case finish
+  }
+
+  /// 上报针对的条目：同一台服务器、同一个服务器用户的同一个条目。
+  struct Item: Hashable {
+    let server: URL
+    let userID: String
+    let itemID: String
+  }
+
+  private struct Job {
+    let sequence: Int
+    let kind: Kind
+    let item: Item
+    let work: @MainActor () async -> Void
+  }
+
+  private struct Waiter {
+    let id: UUID
+    let sequence: Int
+    let continuation: CheckedContinuation<Void, Never>
+  }
+
+  private var pending: [Job] = []
+  private var runningSequence: Int?
+  private var nextSequence = 0
+  private var drainTask: Task<Void, Never>?
+  private var waiters: [Waiter] = []
+
+  func enqueue(_ kind: Kind, for item: Item, _ work: @escaping @MainActor () async -> Void) {
+    let superseded: Set<Kind>
+    switch kind {
+    case .start: superseded = []
+    case .progress: superseded = [.progress]
+    case .saveProgress, .finish: superseded = [.progress, .saveProgress]
+    }
+    if !superseded.isEmpty {
+      pending.removeAll { $0.item == item && superseded.contains($0.kind) }
+    }
+    pending.append(Job(sequence: nextSequence, kind: kind, item: item, work: work))
+    nextSequence += 1
+    resumeFinishedWaiters()
+    if drainTask == nil {
+      drainTask = Task { await self.drain() }
+    }
+  }
+
+  /// 等此刻已排进队的上报和写回发完（或被同一条目更新的一条取代）。任务取消时立即返回。
+  func waitForQueued() async {
+    await wait(through: nextSequence - 1)
+  }
+
+  /// 同 `waitForQueued()`，但最多等 `limit`。
+  func waitForQueued(atMost limit: Duration) async {
+    let sequence = nextSequence - 1
+    guard !isFinished(through: sequence) else { return }
+    await withTaskGroup(of: Void.self) { group in
+      group.addTask { await self.wait(through: sequence) }
+      group.addTask { try? await Task.sleep(for: limit) }
+      await group.next()
+      group.cancelAll()
+    }
+  }
+
+  private func drain() async {
+    while !pending.isEmpty {
+      let job = pending.removeFirst()
+      runningSequence = job.sequence
+      await job.work()
+      runningSequence = nil
+      resumeFinishedWaiters()
+    }
+    drainTask = nil
+  }
+
+  /// 队列先进先出：序号不大于 `sequence` 的都已发完或被丢弃，等价于正在发送的和排在最前的都比它新。
+  private func isFinished(through sequence: Int) -> Bool {
+    if let runningSequence, runningSequence <= sequence { return false }
+    guard let first = pending.first else { return true }
+    return first.sequence > sequence
+  }
+
+  private func wait(through sequence: Int) async {
+    guard !isFinished(through: sequence) else { return }
+    let id = UUID()
+    await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        if Task.isCancelled || isFinished(through: sequence) {
+          continuation.resume()
+        } else {
+          waiters.append(Waiter(id: id, sequence: sequence, continuation: continuation))
+        }
+      }
+    } onCancel: {
+      Task { @MainActor in self.resumeWaiter(id) }
+    }
+  }
+
+  private func resumeFinishedWaiters() {
+    let finished = waiters.filter { isFinished(through: $0.sequence) }
+    guard !finished.isEmpty else { return }
+    waiters.removeAll { isFinished(through: $0.sequence) }
+    finished.forEach { $0.continuation.resume() }
+  }
+
+  private func resumeWaiter(_ id: UUID) {
+    guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+    waiters.remove(at: index).continuation.resume()
+  }
+}
+
+/// 申请一段后台执行时间，`work` 完成或系统收回时结束。
+enum BackgroundExecution {
+  private final class Assertion {
+    // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
+    nonisolated deinit {}
+
+    var id = UIBackgroundTaskIdentifier.invalid
+
+    func end() {
+      guard id != .invalid else { return }
+      UIApplication.shared.endBackgroundTask(id)
+      id = .invalid
+    }
+  }
+
+  static func run(named name: String, _ work: @escaping @MainActor () async -> Void) {
+    let assertion = Assertion()
+    assertion.id = UIApplication.shared.beginBackgroundTask(withName: name) { assertion.end() }
+    Task {
+      await work()
+      assertion.end()
+    }
+  }
+}

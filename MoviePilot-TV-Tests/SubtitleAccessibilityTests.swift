@@ -98,10 +98,20 @@ final class SubtitleAccessibilityTests: XCTestCase {
     presentation.reset()
   }
 
+  /// 只验证载入选项时用的空载荷：地址以外都不带。
+  private func emptyLoadPayload() -> PlaybackPayload {
+    PlaybackPayload(media: .url(URL(string: "http://lan.playback-tests.local/Videos/m1/stream.mkv")!))
+  }
+
   func testLoadOptionsEnableBitmapRecognitionOnlyWhenRequested() {
-    XCTAssertFalse(AetherPlayer.makeLoadOptions(matchContentEnabled: false).recognizesBitmapSubtitleText)
-    XCTAssertTrue(
-      AetherPlayer.makeLoadOptions(matchContentEnabled: false, recognizesBitmapSubtitleText: true)
+    let payload = emptyLoadPayload()
+    let preferences = TrackSelectionPolicy.loadPreferences()
+    XCTAssertFalse(
+      AetherPlayer.makeLoadOptions(payload: payload, preferences: preferences, matchContentEnabled: false)
         .recognizesBitmapSubtitleText)
+    XCTAssertTrue(
+      AetherPlayer.makeLoadOptions(
+        payload: payload, preferences: preferences, matchContentEnabled: false, recognizesBitmapSubtitleText: true
+      ).recognizesBitmapSubtitleText)
   }
 }
