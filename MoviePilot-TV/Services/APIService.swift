@@ -344,6 +344,40 @@ nonisolated private func decodeStrictActionResponseSync(from data: Data) throws 
   )
 }
 
+/// `/download/subtitle` 的成功标记和落盘路径。`data.files` 只用来给用户看存到了哪里：
+/// 形状不对或旧版没有这个字段时按空数组处理，不能把已经成功的下载判成失败。
+nonisolated private func decodeSubtitleDownloadResponse(from data: Data) throws -> (
+  success: Bool, message: String?, files: [String]
+) {
+  struct Payload: Decodable {
+    let files: [String]?
+  }
+  struct Response: Decodable {
+    let success: Bool?
+    let message: String?
+    let message_i18n: String?
+    let data: Payload?
+
+    private enum CodingKeys: String, CodingKey {
+      case success, message, message_i18n, data
+    }
+
+    init(from decoder: Decoder) throws {
+      let container = try decoder.container(keyedBy: CodingKeys.self)
+      success = try? container.decodeIfPresent(Bool.self, forKey: .success)
+      message = try? container.decodeIfPresent(String.self, forKey: .message)
+      message_i18n = try? container.decodeIfPresent(String.self, forKey: .message_i18n)
+      data = try? container.decodeIfPresent(Payload.self, forKey: .data)
+    }
+  }
+  let response = try JSONDecoder().decode(Response.self, from: data)
+  return (
+    response.success ?? false,
+    trimmedNonEmpty([response.message_i18n, response.message]),
+    response.data?.files ?? []
+  )
+}
+
 /// 媒体服务器图片缩略：`/system/img/{proxy}` 从 v3.2.6 起接受 `maxWidth`，只改写 Emby/Jellyfin 的
 /// `/Items/{id}/Images/...` 地址。新行为版本限制：版本读不出或无法解析时不追加参数，继续取原图。
 nonisolated enum MediaServerImageThumbnail {
@@ -3624,13 +3658,14 @@ class APIService: ObservableObject {
   }
 
   /// 服务端按签名链接自行下载字幕到媒体下载目录，不创建下载器任务。
-  /// 自动目录传 JSON null；空 body 或 success 不为 true 都不是成功。
+  /// 自动目录传 JSON null；空 body 或 success 不为 true 都不是成功。返回服务端写下的文件路径（旧版没有这个字段时为空）。
+  @discardableResult
   func downloadSubtitle(
     subtitle: SubtitleInfo,
     mediaSource: String,
     mediaId: String,
     savePath: String?
-  ) async throws {
+  ) async throws -> [String] {
     let body = try JSONEncoder().encode(SubtitleDownloadRequest(
       subtitle: subtitle,
       mediaSource: mediaSource,
@@ -3639,10 +3674,11 @@ class APIService: ObservableObject {
     ))
     let data = try await makeRequest(endpoint: "/download/subtitle", method: "POST", body: body)
     guard !data.isEmpty else { throw APIError.serverMessage("字幕下载失败") }
-    let response = try decodeStrictActionResponseSync(from: data)
+    let response = try decodeSubtitleDownloadResponse(from: data)
     guard response.success else {
       throw APIError.serverMessage(response.message ?? "字幕下载失败")
     }
+    return response.files
   }
 
   // MARK: - 详情与订阅

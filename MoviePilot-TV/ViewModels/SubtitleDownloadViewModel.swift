@@ -22,6 +22,9 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
   let subtitle: SubtitleInfo
   @Published private(set) var state: State = .editing
   @Published private(set) var remoteExchange: RemoteExchange = .pending
+  /// 服务端写下的字幕文件路径（`/download/subtitle` 的 `data.files`）；旧版没有这个字段时为空。
+  /// 成功提示里用它写明存到了哪里。
+  @Published private(set) var savedFiles: [String] = []
   @Published private(set) var mediaSource: MediaSearchSource
   @Published var mediaId: String
   @Published private(set) var selectedSavePath: String?
@@ -118,6 +121,27 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
     failure == nil && canEdit && directoryError != nil
   }
 
+  /// 下载成功后给用户看的提示：字幕存到了哪里，以及怎么让它出现在播放器里。只有 `.completed` 时有值。
+  /// MoviePilot 把字幕存进下载目录、用站点原名，媒体服务器按文件名对不上，播放时看不到，所以要说清楚这一步。
+  var completionMessage: String? {
+    guard case .completed = state else { return nil }
+    var lines: [String] = []
+    if savedFiles.isEmpty {
+      lines.append("字幕已下载，保存在 MoviePilot 的下载目录里。")
+    } else {
+      lines.append("字幕已下载到 MoviePilot 的下载目录：")
+      lines.append(contentsOf: savedFiles.prefix(Self.completionFileLimit))
+      if savedFiles.count > Self.completionFileLimit {
+        lines.append("等 \(savedFiles.count) 个文件")
+      }
+    }
+    lines.append("要在 MoviePilot 里整理，或把字幕文件改名后放到视频旁边，播放时才会显示。")
+    return lines.joined(separator: "\n")
+  }
+
+  /// 提示里最多列一条路径：面板只放得下几行，剩下的用「等 N 个文件」带过，保证最后那句说明不被截掉。
+  private static let completionFileLimit = 1
+
   var canSubmit: Bool {
     canEdit && !normalizedMediaId.isEmpty && mediaSource.isValidManualId(normalizedMediaId)
   }
@@ -171,10 +195,11 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
     state = .submitting(target)
     // 重试必须从 pending 重新计，否则取消和断线会沿用上一次的已结束状态。
     remoteExchange = .pending
+    savedFiles = []
     let task = Task { [weak self, apiService, session, subtitle] in
       defer { self?.downloadTask = nil }
       do {
-        try await apiService.downloadSubtitle(
+        let files = try await apiService.downloadSubtitle(
           subtitle: subtitle, mediaSource: target.identity.source,
           mediaId: target.identity.mediaId, savePath: target.savePath
         )
@@ -188,6 +213,7 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
           self.state = .failed(Self.interruptedDownloadMessage)
           return
         }
+        self.savedFiles = files
         self.onDownloaded(subtitle.enclosure)
         self.state = .completed
       } catch {
