@@ -1,0 +1,103 @@
+import Combine
+import Foundation
+
+/// 搜索页聚合标签在搜索框为空时显示的「热门」海报行。
+///
+/// 数据与主屏货架取同一档：`TopShelfManager.selection`；用户关掉主屏货架时退回默认档。
+/// 一页内取一次后复用，不因为清空搜索框反复请求；账号或货架那一档变化时整个作废重取。
+@MainActor
+final class SearchTrendingModel: ObservableObject {
+  // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
+  nonisolated deinit {}
+
+  /// 一次取数所需的目标：换账号、换货架都必须重新取。
+  struct Request: Equatable {
+    let shelfID: String
+    let title: String
+    let requestPath: String
+    let isSubscriptionShare: Bool
+    let profileKey: String
+  }
+
+  @Published private(set) var items: [MediaInfo] = []
+  @Published private(set) var isLoading = false
+  @Published private(set) var errorMessage: String?
+
+  private let apiService: APIService
+  private let fetchRecommend: @MainActor (String) async throws -> [MediaInfo]
+  private let fetchSubscriptionShares: @MainActor (String) async throws -> [MediaInfo]
+  private let runs: SearchRunGate
+  private var loadedRequest: Request?
+
+  init(
+    apiService: APIService = .shared,
+    fetchRecommend: (@MainActor (String) async throws -> [MediaInfo])? = nil,
+    fetchSubscriptionShares: (@MainActor (String) async throws -> [MediaInfo])? = nil
+  ) {
+    self.apiService = apiService
+    self.fetchRecommend =
+      fetchRecommend ?? { [apiService] path in
+        try await apiService.fetchRecommend(path: path, page: 1)
+      }
+    self.fetchSubscriptionShares =
+      fetchSubscriptionShares ?? { [apiService] path in
+        try await apiService.fetchSubscriptionShares(path: path, page: 1).map { share in
+          share.toMediaInfo(includeShareMetadata: false)
+        }
+      }
+    self.runs = SearchRunGate(apiService: apiService, permission: .discovery)
+  }
+
+  /// 同一目标只取一次；失败后由用户按「重试」走 `reload`。
+  func load(_ request: Request) async {
+    guard loadedRequest != request else { return }
+    await fetch(request)
+  }
+
+  func reload(_ request: Request) async {
+    await fetch(request)
+  }
+
+  private func fetch(_ request: Request) async {
+    // 推荐请求与推荐页、探索页同一套权限；拿不到就不请求，也不显示成失败。
+    guard apiService.canAccess(.discovery),
+      !request.isSubscriptionShare || apiService.canAccess(.subscribe)
+    else {
+      // 权限变化可能让此前在途的运行仍被当成 current，这里一并作废。
+      runs.end()
+      loadedRequest = request
+      items = []
+      errorMessage = nil
+      isLoading = false
+      return
+    }
+
+    let run = runs.begin()
+    isLoading = true
+    errorMessage = nil
+    defer {
+      if runs.owns(run) {
+        isLoading = false
+        runs.end(run)
+      }
+    }
+
+    do {
+      let fetched = try await (request.isSubscriptionShare
+        ? fetchSubscriptionShares(request.requestPath)
+        : fetchRecommend(request.requestPath))
+      // 切账号后旧请求不得把结果写进新会话的页面。
+      guard runs.isCurrent(run), request.profileKey == apiService.profileKey else { return }
+      items = fetched
+      loadedRequest = request
+      // 热门行和推荐页一样是浏览到的卡片，名字收进补全库。
+      SearchSuggestionStore.shared.recordMedia(fetched, profileKey: request.profileKey)
+    } catch {
+      guard runs.isCurrent(run), request.profileKey == apiService.profileKey else { return }
+      Logger.error("[SearchTrending] 热门内容加载失败: \(error)")
+      items = []
+      errorMessage = "热门内容加载失败。"
+      loadedRequest = request
+    }
+  }
+}

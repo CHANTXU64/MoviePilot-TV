@@ -35,9 +35,6 @@ final class TopShelfManager: ObservableObject {
   @Published private(set) var shelves = RecommendViewModel.allShelves
   /// v2 后端没有成对媒体身份，货架详情取不到，不开放主屏货架；设置页据此隐藏入口。
   @Published private(set) var isAvailableForCurrentBackend = true
-  /// 最近一次为货架取到的媒体列表。搜索页的热门行只读这份数据，不自己发请求。
-  @Published private(set) var publishedShelfMedia: [MediaInfo] = []
-  @Published private(set) var publishedShelfTitle: String?
 
   var savedExploration: ExploreConfiguration? {
     if let exploration = selection?.exploration { return exploration }
@@ -317,9 +314,6 @@ final class TopShelfManager: ObservableObject {
         : fetchRecommendations(selection.requestPath))
       try validateRefresh(
         sessionSnapshot, sessionID: sessionID, selection: selection, revision: revision)
-      // 搜索页的热门行复用同一份数据，不再重复请求推荐接口。
-      publishedShelfMedia = mediaItems
-      publishedShelfTitle = selection.title
 
       var snapshotItems: [TopShelfSnapshotItem] = []
       var seenIdentifiers = Set<String>()
@@ -505,9 +499,6 @@ final class TopShelfManager: ObservableObject {
     if sourceSessionID != state.imageNamespace {
       shelves = RecommendViewModel.allShelves
       sourceSessionID = state.imageNamespace
-      // 换账号后旧货架的卡片不能继续显示在搜索页里。
-      publishedShelfMedia = []
-      publishedShelfTitle = nil
     }
     guard updateBackendAvailability() else { return }
     if state.ownership.pending || state.account == nil {
@@ -569,8 +560,6 @@ final class TopShelfManager: ObservableObject {
 
   @discardableResult
   private func stronglyInvalidate(for state: APIServiceSessionState) -> Bool {
-    publishedShelfMedia = []
-    publishedShelfTitle = nil
     guard let store else {
       status = .unavailable
       return false

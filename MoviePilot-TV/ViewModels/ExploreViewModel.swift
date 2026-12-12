@@ -1128,7 +1128,7 @@ class ExploreViewModel: ObservableObject {
         seenKeys.removeAll()
       },
       onPageLoaded: { @MainActor [apiService] items in
-        SearchSuggestionStore.shared.recordMedia(items, apiService: apiService)
+        SearchSuggestionStore.shared.recordMedia(items, profileKey: apiService.profileKey)
       }
     )
     newPaginator.scheduledAutoRetryEnabled = true

@@ -512,8 +512,14 @@ class SearchViewModel: ObservableObject {
   var subscriptionShareTimeoutNanoseconds: UInt64 = 3_000_000_000
 
   /// 聚合搜索的自动检索防抖；打字过程中只有最后一次会真正发出请求。
-  /// 取 3 秒：输入期间不触发整轮检索，停顿后才会真的去取。
-  var unifiedSearchDebounceNanoseconds: UInt64 = 3_000_000_000
+  /// 拼音组词期间由 `isComposingQuery` 挡住，这里只需要等字上屏后的短暂停顿。
+  var unifiedSearchDebounceNanoseconds: UInt64 = 1_000_000_000
+
+  /// 系统搜索框里还有没选字的拼音（标记文字）。这时搜索框的值混着拼音，不能拿去搜。
+  @Published private(set) var isComposingQuery = false
+
+  /// 上一次记进最近搜索的聚合搜索词；焦点在结果里来回移动时不重复写。
+  private var recordedUnifiedQuery: String?
 
   var availableSearchTypes: [SearchType] {
     SearchType.allCases.filter(canAccess)
@@ -594,6 +600,8 @@ class SearchViewModel: ObservableObject {
   var isUnifiedPending: Bool {
     guard !normalizedQuery.isEmpty, canAccess(.unified) else { return false }
     if isUnifiedSearching { return true }
+    // 还在组词时不会发请求，不显示进度。
+    guard !isComposingQuery else { return false }
     guard unifiedErrorMessage == nil else { return false }
     return !unifiedResultsMatchQuery && unifiedRequestedQuery != normalizedQuery
   }
@@ -676,7 +684,7 @@ class SearchViewModel: ObservableObject {
     await submitCurrentSearch()
   }
 
-  /// 只有资源与字幕的手动提交才进最近搜索；聚合搜索会记下一堆打了一半的词。
+  /// 资源与字幕在按下搜索时记录；聚合搜索边打边搜，等焦点移进结果再记（见 `noteUnifiedResultFocused`）。
   private func recordRecentSearch(_ term: String) {
     guard searchType == .resource || searchType == .subtitle else { return }
     SearchHistoryStore.shared.record(term, profileKey: apiService.profileKey)
@@ -688,7 +696,34 @@ class SearchViewModel: ObservableObject {
     guard searchType == .unified else { return }
     // 换了词，上一轮的失败提示不再对应搜索框里的内容。
     unifiedErrorMessage = nil
+    // 拼音还没选字：等字上屏后由 `updateQueryComposition` 再排。
+    guard !isComposingQuery else { return }
     scheduleUnifiedAutoSearch(afterDebounce: true)
+  }
+
+  /// 系统搜索框每次改动后报告是否还在组词。
+  ///
+  /// 选字时搜索框的值可能先于组词结束变化，那一次会被挡下；组词结束时按当前内容补排一次。
+  func updateQueryComposition(isComposing: Bool) {
+    guard isComposingQuery != isComposing else { return }
+    isComposingQuery = isComposing
+    if isComposing {
+      cancelUnifiedDebounce()
+      return
+    }
+    refreshSuggestions()
+    guard searchType == .unified else { return }
+    scheduleUnifiedAutoSearch(afterDebounce: true)
+  }
+
+  /// 焦点移进聚合结果：这时才算用户认定了这个词，记进最近搜索。
+  /// 只记已经对上结果的词，打到一半、还在组词的词不会进来。
+  func noteUnifiedResultFocused() {
+    guard searchType == .unified, !isComposingQuery, unifiedResultsMatchQuery else { return }
+    let term = normalizedQuery
+    guard recordedUnifiedQuery != term else { return }
+    recordedUnifiedQuery = term
+    SearchHistoryStore.shared.record(term, profileKey: apiService.profileKey)
   }
 
   /// 按当前搜索框内容重算补全候选。三个标签都用同一份库。

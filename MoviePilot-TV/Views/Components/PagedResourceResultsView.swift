@@ -6,6 +6,8 @@ struct PagedResourceResultsView<Header: View>: View {
   @ObservedObject var search: ResourceSearchSession
   var overrideMediaInfo: MediaInfo? = nil
   var onCancel: () -> Void
+  /// 加载中也把标题放进滚动区，和有结果时同一个位置（搜索页用，见 `SubtitleResultsBody`）。
+  var headerScrollsWithContent = false
   @ViewBuilder var header: () -> Header
   @State private var disabledFilterOptions: [String: Set<String>] = [:]
   @State private var downloadPresented = false
@@ -35,26 +37,45 @@ struct PagedResourceResultsView<Header: View>: View {
     }
   }
 
-  private var loadingContent: some View {
+  private var loadingDetails: some View {
     VStack(spacing: 20) {
-      header()
-      // 焦点区域不含标题，从偏离中线的搜索类型按钮下移也能进入。
-      VStack(spacing: 20) {
-        Spacer()
-        ProgressView(search.progressText)
-        if search.isCollecting && search.progress > 0 {
-          ProgressView(value: search.progress, total: 100)
-            .progressViewStyle(.linear)
-            .frame(width: 360)
-        }
-        Text("已保留 \(search.retainedCount) 条 · 本次新增 \(search.newCount) 条")
-          .font(.caption).foregroundColor(.secondary)
-        Button(loadingAction.title) { loadingAction.perform() }
-          .claimsInitialFocus()
-        Spacer()
+      ProgressView(search.progressText)
+      if search.isCollecting && search.progress > 0 {
+        ProgressView(value: search.progress, total: 100)
+          .progressViewStyle(.linear)
+          .frame(width: 360)
       }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .focusSection()
+      Text("已保留 \(search.retainedCount) 条 · 本次新增 \(search.newCount) 条")
+        .font(.caption).foregroundColor(.secondary)
+      Button(loadingAction.title) { loadingAction.perform() }
+        .claimsInitialFocus()
+    }
+  }
+
+  @ViewBuilder
+  private var loadingContent: some View {
+    if headerScrollsWithContent {
+      ScrollView(.vertical) {
+        VStack(spacing: 20) {
+          header()
+          loadingDetails
+            .padding(.top, 40)
+            .frame(maxWidth: .infinity)
+            .focusSection()
+        }
+      }
+    } else {
+      VStack(spacing: 20) {
+        header()
+        // 焦点区域不含标题，从偏离中线的搜索类型按钮下移也能进入。
+        VStack(spacing: 20) {
+          Spacer()
+          loadingDetails
+          Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .focusSection()
+      }
     }
   }
 

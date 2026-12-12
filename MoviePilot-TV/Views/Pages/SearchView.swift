@@ -1,14 +1,15 @@
 import SwiftUI
+import UIKit
 
 struct SearchView: View {
   private let isSelected: Bool
   @StateObject private var viewModel = SearchViewModel()
   @ObservedObject private var apiService = APIService.shared
   @StateObject private var navigationCoordinator = ImageNavigationCoordinator()
+  @StateObject private var trending = SearchTrendingModel()
   @ObservedObject private var searchHistory = SearchHistoryStore.shared
   @ObservedObject private var suggestionStore = SearchSuggestionStore.shared
   @State private var subscriptionHandler = SubscriptionHandler()
-  @State private var trendingScrollPosition: String?
   @Environment(\.scenePhase) private var scenePhase
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
   @EnvironmentObject private var topShelfManager: TopShelfManager
@@ -22,19 +23,42 @@ struct SearchView: View {
     viewModel.availableSearchTypes
   }
 
-  /// 资源与字幕是手动检索，标签下面给一行站点筛选和搜索按钮。
-  private var showsActionRow: Bool {
-    viewModel.searchType == .resource || viewModel.searchType == .subtitle
+  /// 热门行取的是主屏货架当前那一档；用户关掉货架时用默认档。
+  private var trendingRequest: SearchTrendingModel.Request? {
+    guard let profileKey = apiService.profileKey else { return nil }
+    let selection =
+      topShelfManager.selection
+      ?? TopShelfSelectionPolicy.resolve(saved: nil, shelves: RecommendViewModel.allShelves)
+    guard let selection else { return nil }
+    return SearchTrendingModel.Request(
+      shelfID: selection.id,
+      title: selection.title,
+      requestPath: selection.requestPath,
+      isSubscriptionShare: selection.isSubscriptionShare,
+      profileKey: profileKey
+    )
+  }
+
+  /// 进入聚合标签、搜索框为空时取一次热门；换账号或换货架后 key 变化，作废重取。
+  private struct TrendingTaskKey: Equatable {
+    let request: SearchTrendingModel.Request?
+    let showsTrending: Bool
+  }
+
+  private var trendingTaskKey: TrendingTaskKey {
+    TrendingTaskKey(
+      request: trendingRequest,
+      showsTrending: viewModel.searchType == .unified && viewModel.normalizedQuery.isEmpty
+    )
   }
 
   var body: some View {
     NavigationStack(path: $navigationCoordinator.path) {
-      VStack(spacing: 0) {
-        if showsActionRow {
-          actionRow
-        }
-        content
-      }
+      // 每种状态都是一个滚动区，站点那一行放在滚动区最上面。
+      // 系统搜索页只推动内容里的滚动区，键盘和范围栏随它收起，并在它顶部垫出键盘那块高度；
+      // 放在滚动区外的控件不跟着动，会停在键盘展开时的位置；
+      // 有的状态有滚动区、有的没有，切换状态时内容起点不同，整页会上下跳。
+      content
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
       .navigationDestination(for: ImageNavigationEntry.self) { entry in
         ImageNavigationDestination(entry: entry)
@@ -66,6 +90,10 @@ struct SearchView: View {
       }
       .onSubmit(of: .search) {
         Task { await viewModel.submitCurrentSearch() }
+      }
+      .task(id: trendingTaskKey) {
+        guard trendingTaskKey.showsTrending, let request = trendingTaskKey.request else { return }
+        await trending.load(request)
       }
       .task {
         viewModel.normalizeSearchTypeForPermissions()
@@ -99,13 +127,30 @@ struct SearchView: View {
     .onChange(of: scenePhase) { _, _ in updateStackForeground() }
     // 设置页清空搜索记录后，正在显示的补全候选要立刻撤下。
     .onChange(of: suggestionStore.revision) { _, _ in viewModel.refreshSuggestions() }
+
+    // 系统搜索框组词（拼音还没选字）时有标记文字；SwiftUI 的绑定值分不出来，只能从输入框本身读。
+    .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidChangeNotification)) {
+      note in
+      guard isSelected, let field = note.object as? UITextField, field.isInsideSearchBar else {
+        return
+      }
+      viewModel.updateQueryComposition(isComposing: field.markedTextRange != nil)
+    }
   }
 
   // MARK: - 操作行
 
-  /// 站点筛选与「搜索资源／搜索字幕」。改了站点不重搜，按下按钮才生效。
+  /// 「搜索资源／搜索字幕」与站点筛选。改了站点不重搜，按下按钮才生效。
+  /// 焦点区占满整行：从下面任意位置上移都能落到这一行。
   private var actionRow: some View {
     HStack(spacing: 44) {
+      Button {
+        Task { await viewModel.submitCurrentSearch() }
+      } label: {
+        Label(viewModel.searchType.submitTitle, systemImage: AppSymbol.search)
+      }
+      .disabled(!viewModel.canSubmitSearch)
+
       SearchSiteSelectionMenu(viewModel: viewModel.siteFilter) {
         HStack(spacing: 8) {
           Image(systemName: AppSymbol.site)
@@ -115,17 +160,30 @@ struct SearchView: View {
         .foregroundColor(.primary)
       }
       .controlSize(.small)
-
-      Button {
-        Task { await viewModel.submitCurrentSearch() }
-      } label: {
-        Label(viewModel.searchType.submitTitle, systemImage: AppSymbol.search)
-      }
-      .disabled(!viewModel.canSubmitSearch)
     }
-    .padding(.top, 34)
+    .frame(maxWidth: .infinity)
     .padding(.bottom, 6)
     .focusSection()
+  }
+
+  /// 一行词条按钮：放得下就居中，放不下改成横向滚动。
+  private func termChips(_ terms: [String], action: @escaping (String) -> Void) -> some View {
+    ViewThatFits(in: .horizontal) {
+      termChipStack(terms, action: action)
+      ScrollView(.horizontal, showsIndicators: false) {
+        termChipStack(terms, action: action)
+      }
+      .scrollClipDisabled()
+    }
+  }
+
+  private func termChipStack(_ terms: [String], action: @escaping (String) -> Void) -> some View {
+    HStack(spacing: 20) {
+      ForEach(terms, id: \.self) { term in
+        Button(term) { action(term) }
+      }
+    }
+    .padding(.vertical, 10)
   }
 
   // MARK: - 内容区
@@ -160,9 +218,10 @@ struct SearchView: View {
     if let search = viewModel.pagedSearch {
       PagedResourceResultsView(
         search: search,
-        onCancel: { viewModel.cancelPagedSearch() }
+        onCancel: { viewModel.cancelPagedSearch() },
+        headerScrollsWithContent: true
       ) {
-        EmptyView()
+        actionRow
       }
     } else if viewModel.resourceIsLoading {
       resourceProgress
@@ -171,10 +230,10 @@ struct SearchView: View {
         result: viewModel.resourceResults,
         emptyDescription: viewModel.resourceErrorMessage
       ) {
-        EmptyView()
+        actionRow
       }
     } else {
-      recentSearches
+      preSearchContent
     }
   }
 
@@ -186,39 +245,78 @@ struct SearchView: View {
         imageLifecycle: navigationCoordinator.rootLifecycle,
         onCancel: { viewModel.cancelSubtitleSearch() },
         // 切到别的搜索范围只是把本视图换下去，字幕搜索要继续跑。
-        stopsSearchOnDisappear: false
+        stopsSearchOnDisappear: false,
+        headerScrollsWithContent: true
       ) {
-        EmptyView()
+        actionRow
       }
     } else {
-      recentSearches
+      preSearchContent
     }
   }
 
   // MARK: - 热门海报行
 
-  /// 搜索框为空时显示主屏货架已经取到的那批卡片。
-  /// 这里只读 `TopShelfManager` 的结果，不自己发推荐请求。
-  @ViewBuilder
+  /// 搜索框为空时显示主屏货架选的那一档；货架关掉时用默认档。
+  /// 搜索页自己取第一页：主屏货架只在缓存过期时才请求，读它的结果多数时候是空的。
+  /// 和聚合结果一样放进滚动区：打第一个字从热门行换成结果时，内容起点不变。
   private var trendingContent: some View {
-    let items = topShelfManager.publishedShelfMedia
-    if items.isEmpty {
-      searchPlaceholder
-    } else {
-      ResultRow(
-        title: topShelfManager.publishedShelfTitle ?? "热门",
-        rowId: "trending",
-        items: items,
-        // 复用货架那一批，没有分页，也就没有行尾的加载或重试。
-        tail: .none,
-        loadsPageImages: true,
-        onLoadMore: { _ in },
-        onRetry: {},
-        scrollPosition: $trendingScrollPosition,
-        onShareTapped: { _ in }
-      )
-      .padding(.top, 20)
+    ScrollView(.vertical) {
+      trendingBody
+        .frame(maxWidth: .infinity)
     }
+  }
+
+  @ViewBuilder
+  private var trendingBody: some View {
+    if trending.isLoading {
+      ProgressView()
+        .padding(.top, 60)
+    } else if let message = trending.errorMessage {
+      trendingFailure(message)
+    } else if !trending.items.isEmpty, trendingRequest != nil {
+      trendingRow
+    } else {
+      searchPlaceholder
+    }
+  }
+
+  private var trendingRow: some View {
+    // 订阅分享那一档在主屏也按普通媒体展示，这里同样只进详情，不弹复用订阅。
+    // 热门行不显示行标题：搜索框为空时它就是这一页唯一的内容。
+    ResultRow(
+      title: nil,
+      rowId: "trending",
+      items: trending.items,
+      // 热门行只取第一页，没有加载更多，也就不会出现行尾的加载或重试。
+      tail: .none,
+      loadsPageImages: true,
+      onLoadMore: { _ in },
+      onRetry: {},
+      onShareTapped: { _ in }
+    )
+  }
+
+  /// 热门加载失败要能看见并重试，不能静默留白。
+  private func trendingFailure(_ message: String) -> some View {
+    VStack(spacing: 24) {
+      HStack(spacing: 12) {
+        Image(systemName: AppSymbol.warning)
+        Text(message)
+      }
+      .font(.callout)
+      .foregroundColor(.secondary)
+
+      Button("重试") {
+        guard let request = trendingRequest else { return }
+        Task { await trending.reload(request) }
+      }
+      // 换账号或货架失效时没有可重取的目标，别留一个按了没反应的按钮。
+      .disabled(trendingRequest == nil)
+    }
+    .frame(maxWidth: .infinity)
+    .padding(.top, 40)
+    .focusSection()
   }
 
   // MARK: - 最近搜索
@@ -230,52 +328,59 @@ struct SearchView: View {
     if terms.isEmpty {
       searchPlaceholder
     } else {
-      VStack(alignment: .leading, spacing: 12) {
+      // 和上面的站点、搜索按钮一样居中。
+      VStack(spacing: 12) {
         Text("最近搜索")
           .font(.callout)
           .bold()
           .foregroundStyle(.secondary)
-        ScrollView(.horizontal, showsIndicators: false) {
-          HStack(spacing: 20) {
-            ForEach(terms, id: \.self) { term in
-              Button(term) {
-                Task { await viewModel.applyRecentSearch(term) }
-              }
-            }
-          }
-          .padding(.vertical, 10)
+        termChips(terms) { term in
+          Task { await viewModel.applyRecentSearch(term) }
         }
-        .scrollClipDisabled()
       }
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .padding(.top, 40)
+      .frame(maxWidth: .infinity)
+      .padding(.top, 24)
       .focusSection()
     }
   }
 
   /// 不支持分页的旧版资源搜索没有自己的会话，进度由页面显示。
   private var resourceProgress: some View {
-    VStack(spacing: 20) {
-      Spacer()
-      ProgressView(viewModel.searchProgressText)
-      if viewModel.searchProgress > 0 {
-        ProgressView(value: viewModel.searchProgress, total: 100)
-          .progressViewStyle(.linear)
-          .frame(width: 360)
+    ScrollView(.vertical) {
+      VStack(spacing: 0) {
+        actionRow
+        VStack(spacing: 20) {
+          ProgressView(viewModel.searchProgressText)
+          if viewModel.searchProgress > 0 {
+            ProgressView(value: viewModel.searchProgress, total: 100)
+              .progressViewStyle(.linear)
+              .frame(width: 360)
+          }
+          Button("取消") {
+            viewModel.cancelResourceSearch()
+          }
+        }
+        .padding(.top, 40)
+        .frame(maxWidth: .infinity)
+        .focusSection()
       }
-      Button("取消") {
-        viewModel.cancelResourceSearch()
-      }
-      Spacer()
     }
-    .frame(maxWidth: .infinity)
-    .focusSection()
+  }
+
+  /// 资源、字幕还没搜过：站点那一行加最近搜索。
+  private var preSearchContent: some View {
+    ScrollView(.vertical) {
+      VStack(spacing: 0) {
+        actionRow
+        recentSearches
+      }
+    }
   }
 
   /// 还没开始检索时的占位；不放置可聚焦控件，避免焦点停在按了没反应的地方。
   private var searchPlaceholder: some View {
     Color.clear
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .frame(maxWidth: .infinity, minHeight: 0, maxHeight: 0)
   }
 
   private func updateStackForeground() {
@@ -289,7 +394,11 @@ struct UnifiedSearchResult: View {
   @ObservedObject var imageLifecycle: PageImageLifecycle
   let onShareTapped: (SubscribeShare) -> Void
 
-  @State private var scrollPosition: String?
+  /// 焦点所在的结果行；焦点不在任何结果行里（回到搜索框、范围栏）时为 nil。
+  @FocusState private var focusedRow: String?
+  /// 居中标记的高度，按系统给滚动区垫的高度算，见 `centerMarkerHeight(for:)`。
+  @State private var centerMarkerHeight: CGFloat = 0
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   init(
     viewModel: SearchViewModel,
@@ -322,17 +431,18 @@ struct UnifiedSearchResult: View {
         tail: Self.rowTail(for: paginator),
         loadsPageImages: true,
         onLoadMore: { focusedId in
+          viewModel.noteUnifiedResultFocused()
           Task { await paginator?.loadMore(focusedId) }
         },
         onRetry: { paginator?.startRetryAfterError() },
-        scrollPosition: $scrollPosition,
         onShareTapped: onShareTapped
       )
-      .id(rowId)
+      .scrollRow(rowId, focusedRow: $focusedRow, centerMarkerHeight: centerMarkerHeight)
     }
   }
 
-  /// 固定高度的状态槽：同一时间只显示一种状态，切换时不改变布局高度。
+  /// 状态槽：同一时间只显示一种状态。有结果行时浮在第一行标题的右侧，不占高度，
+  /// 进度出现或消失时结果行不会上下跳；还没有任何结果行时就放在顶部。
   @ViewBuilder
   private var statusSlot: some View {
     ZStack {
@@ -371,91 +481,175 @@ struct UnifiedSearchResult: View {
           title: "最佳结果",
           items: bestResults,
           loadsPageImages: true,
-          scrollPosition: $scrollPosition,
-          onShareTapped: onShareTapped
+          onShareTapped: onShareTapped,
+          onItemFocused: { viewModel.noteUnifiedResultFocused() }
         )
-        .id("best")
+        .scrollRow("best", focusedRow: $focusedRow, centerMarkerHeight: centerMarkerHeight)
       }
     }
   }
 
-  var body: some View {
-    ScrollView(.vertical) {
-      VStack(spacing: 30) {
-        // 固定高度的状态槽：进度、空结果提示、部分失败提示共用同一块，
-        // 状态切换时下面的结果行不会被推上推下。
-        statusSlot
+  private static let rowScrollAnimation = Animation.easeInOut(duration: 0.45)
 
-        statusContent()
+  /// 系统搜索页给结果滚动区顶部垫了键盘和范围栏那块高度（实测 684pt），键盘收起后也不撤，
+  /// SwiftUI 只把下面剩的那一条（实测 335pt）当成可视区域，`.center` 会把行放到屏幕底部。
+  ///
+  /// 每行中线上挂一个以中线为中心、看不见的标记，滚动时把标记底边对齐可视区域底边。
+  /// 标记高度取「垫的高度 + 可视高度 - 底部内边距」，底边对齐后行中线正好落在整屏正中，
+  /// 和行本身多高无关。没有垫高时标记等于可视高度，也是居中。
+  private static func centerMarkerHeight(for geometry: ScrollGeometry) -> CGFloat {
+    max(0, geometry.contentInsets.top + geometry.containerSize.height - geometry.contentInsets.bottom)
+  }
 
-        // 订阅分享结果行
-        mediaResultRow(
-          title: "订阅分享",
-          rowId: "shares",
-          items: viewModel.subscriptionSharePaginator?.items ?? [],
-          paginator: viewModel.subscriptionSharePaginator
-        )
+  /// 当前显示出来的结果行，按页面上的先后顺序。只用来判断有没有结果行。
+  private var visibleRowIDs: [String] {
+    var rows: [String] = []
+    if viewModel.unifiedErrorMessage == nil, !viewModel.bestResults.isEmpty { rows.append("best") }
+    if !(viewModel.subscriptionSharePaginator?.items.isEmpty ?? true) { rows.append("shares") }
+    if !(viewModel.moviePaginator?.items.isEmpty ?? true) { rows.append("movies") }
+    if !(viewModel.tvPaginator?.items.isEmpty ?? true) { rows.append("tv") }
+    if !(viewModel.collectionPaginator?.items.isEmpty ?? true) { rows.append("collections") }
+    if !(viewModel.personPaginator?.items.isEmpty ?? true) { rows.append("persons") }
+    return rows
+  }
 
-        // 电影、电视剧、系列结果行
-        mediaResultRow(
-          title: "电影",
-          rowId: "movies",
-          items: viewModel.moviePaginator?.items ?? [],
-          paginator: viewModel.moviePaginator
-        )
-
-        mediaResultRow(
-          title: "电视剧",
-          rowId: "tv",
-          items: viewModel.tvPaginator?.items ?? [],
-          paginator: viewModel.tvPaginator
-        )
-
-        mediaResultRow(
-          title: "系列",
-          rowId: "collections",
-          items: viewModel.collectionPaginator?.items ?? [],
-          paginator: viewModel.collectionPaginator
-        )
-
-        // 人物结果行
-        let personResults = viewModel.personPaginator?.items ?? []
-        if !personResults.isEmpty {
-          PersonResultRow(
-            title: "演职人员",
-            rowId: "persons",
-            items: personResults,
-            tail: Self.rowTail(for: viewModel.personPaginator),
-            loadsPageImages: true,
-            onLoadMore: { focusedId in
-              Task { await viewModel.personPaginator?.loadMore(focusedId) }
-            },
-            onRetry: { viewModel.personPaginator?.startRetryAfterError() },
-            scrollPosition: $scrollPosition
-          )
-          .id("persons")
-        }
-      }
-      .scrollTargetLayout()
+  /// 焦点换到某一行时把整行滚到屏幕正中，和详情页一致。
+  ///
+  /// 系统只滚到刚好露出焦点，焦点行贴在屏幕底部、下一行完全看不见，再往下按会猛跳一大段。
+  /// 第一行交给系统：键盘收起后系统不让内容顶部高过收起的搜索栏，第一行居中会先上去再被系统拉回来。
+  /// 和详情页一样不在末尾留空白，靠后的行居中时由滚动区停在末尾。
+  private func scrollToFocusedRow(_ row: String, proxy: ScrollViewProxy) {
+    guard row != visibleRowIDs.first else { return }
+    withAnimation(reduceMotion ? nil : Self.rowScrollAnimation) {
+      proxy.scrollTo(RowCenterMarker(row: row), anchor: .bottom)
     }
-    .scrollPosition(id: $scrollPosition, anchor: .center)
-    .animation(.snappy, value: scrollPosition)
+  }
+
+  var body: some View {
+    ScrollViewReader { proxy in
+      resultsScrollView
+        // 焦点回到搜索框或范围栏时为 nil，再下来也算换行。
+        .onChange(of: focusedRow) { _, row in
+          guard let row else { return }
+          scrollToFocusedRow(row, proxy: proxy)
+        }
+    }
+  }
+
+  private var resultsScrollView: some View {
+    ScrollView(.vertical) {
+      VStack(spacing: 0) {
+        if visibleRowIDs.isEmpty {
+          statusSlot
+        }
+        resultRows
+          .overlay(alignment: .topTrailing) {
+            if !visibleRowIDs.isEmpty {
+              statusSlot
+                .padding(.trailing, 8)
+            }
+          }
+      }
+    }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    .onScrollGeometryChange(for: CGFloat.self) { geometry in
+      Self.centerMarkerHeight(for: geometry)
+    } action: { _, height in
+      centerMarkerHeight = height
+    }
     .focusSection()
+  }
+
+  private var resultRows: some View {
+    VStack(spacing: 30) {
+      statusContent()
+
+      // 订阅分享结果行
+      mediaResultRow(
+        title: "订阅分享",
+        rowId: "shares",
+        items: viewModel.subscriptionSharePaginator?.items ?? [],
+        paginator: viewModel.subscriptionSharePaginator
+      )
+
+      // 电影、电视剧、系列结果行
+      mediaResultRow(
+        title: "电影",
+        rowId: "movies",
+        items: viewModel.moviePaginator?.items ?? [],
+        paginator: viewModel.moviePaginator
+      )
+
+      mediaResultRow(
+        title: "电视剧",
+        rowId: "tv",
+        items: viewModel.tvPaginator?.items ?? [],
+        paginator: viewModel.tvPaginator
+      )
+
+      mediaResultRow(
+        title: "系列",
+        rowId: "collections",
+        items: viewModel.collectionPaginator?.items ?? [],
+        paginator: viewModel.collectionPaginator
+      )
+
+      // 人物结果行
+      let personResults = viewModel.personPaginator?.items ?? []
+      if !personResults.isEmpty {
+        PersonResultRow(
+          title: "演职人员",
+          rowId: "persons",
+          items: personResults,
+          tail: Self.rowTail(for: viewModel.personPaginator),
+          loadsPageImages: true,
+          onLoadMore: { focusedId in
+            viewModel.noteUnifiedResultFocused()
+            Task { await viewModel.personPaginator?.loadMore(focusedId) }
+          },
+          onRetry: { viewModel.personPaginator?.startRetryAfterError() }
+        )
+        .scrollRow("persons", focusedRow: $focusedRow, centerMarkerHeight: centerMarkerHeight)
+      }
+    }
+  }
+}
+
+/// 聚合结果行的居中标记，见 `UnifiedSearchResult.centerMarkerHeight(for:)`。
+private struct RowCenterMarker: Hashable {
+  let row: String
+}
+
+extension View {
+  /// 给聚合结果行挂上行 ID 和居中标记。标记是覆盖层，不占布局、不可聚焦。
+  fileprivate func scrollRow(
+    _ row: String,
+    focusedRow: FocusState<String?>.Binding,
+    centerMarkerHeight: CGFloat
+  ) -> some View {
+    id(row)
+      .focused(focusedRow, equals: row)
+      .overlay {
+        Color.clear
+          .frame(width: 1, height: centerMarkerHeight)
+          .allowsHitTesting(false)
+          .accessibilityHidden(true)
+          .id(RowCenterMarker(row: row))
+      }
   }
 }
 
 // MARK: - 媒体/系列结果行
 private struct ResultRow: View {
   private var memoryOptimization = MemoryOptimizationSettings()
-  let title: String
+  /// 为 nil 时不显示行标题（搜索页的热门行）。
+  let title: String?
   let rowId: String
   let items: [MediaInfo]
   let tail: DetailShelfTail
   let loadsPageImages: Bool
   let onLoadMore: (MediaInfo.ID?) -> Void
   let onRetry: () -> Void
-  @Binding var scrollPosition: String?
   let onShareTapped: (SubscribeShare) -> Void
   @EnvironmentObject var subscriptionHandler: SubscriptionHandler
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
@@ -468,12 +662,14 @@ private struct ResultRow: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      Text(title)
-        .font(.callout)
-        .bold()
-        .foregroundStyle(.secondary)
-        .focusLiftHeaderPart()
-        .padding(.leading, 8)
+      if let title {
+        Text(title)
+          .font(.callout)
+          .bold()
+          .foregroundStyle(.secondary)
+          .focusLiftHeaderPart()
+          .padding(.leading, 8)
+      }
 
       ScrollView(.horizontal, showsIndicators: false) {
         LazyHStack(spacing: 40) {
@@ -559,7 +755,6 @@ private struct ResultRow: View {
               }
             }
             // 分页加载
-            scrollPosition = rowId
             onLoadMore(newId)
           }
         }
@@ -581,7 +776,6 @@ private struct PersonResultRow: View {
   let loadsPageImages: Bool
   let onLoadMore: (Person.ID?) -> Void
   let onRetry: () -> Void
-  @Binding var scrollPosition: String?
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
 
   @FocusState private var focusedItemId: Person.ID?
@@ -652,7 +846,6 @@ private struct PersonResultRow: View {
               to: "person:\(newId)",
               stackID: navigationCoordinator.id
             )
-            scrollPosition = rowId
             onLoadMore(newId)
           }
         }
@@ -670,8 +863,8 @@ private struct BestResultRow: View {
   let title: String
   let items: [BestResultItem]
   let loadsPageImages: Bool
-  @Binding var scrollPosition: String?
   let onShareTapped: (SubscribeShare) -> Void
+  let onItemFocused: () -> Void
   @EnvironmentObject var subscriptionHandler: SubscriptionHandler
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
@@ -782,6 +975,7 @@ private struct BestResultRow: View {
         preloadDebounceTask?.cancel()
         if let newId = newId, let item = items.first(where: { $0.id == newId }) {
           imageAnchorId = newId
+          onItemFocused()
           // 仅对媒体类型预加载，人物类型走 PersonDetailView，不需要 MediaPreloader
           if case .media(let media) = item, media.shouldPreloadDetail {
             APIService.shared.mediaPreloader.focusDidMove(
@@ -802,10 +996,21 @@ private struct BestResultRow: View {
               stackID: navigationCoordinator.id
             )
           }
-          scrollPosition = "best"
         }
       }
     }
     .padding(.top, 0)
+  }
+}
+
+private extension UIView {
+  /// 只认系统搜索框里的输入框；同一页弹出的 Sheet 里也有 UITextField，不能把它们的组词状态算进来。
+  var isInsideSearchBar: Bool {
+    var view = superview
+    while let current = view {
+      if current is UISearchBar { return true }
+      view = current.superview
+    }
+    return false
   }
 }
