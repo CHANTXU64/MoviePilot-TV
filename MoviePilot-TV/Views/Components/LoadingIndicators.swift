@@ -223,10 +223,10 @@ extension View {
   }
 }
 
-/// 识别类等待的轻量提示：短时间内结束就完全不出现；超过约 0.8 秒才显示一个居中裸转圈。
-/// 不压暗、不带可见文字、不拦截遥控器操作，原页面保持可见。
-/// 依据 HIG《Loading》尽快显示内容，以及《Progress indicators》不加标签、固定位置的写法；
-/// VoiceOver 仍保留一句说明，不靠可见文字传达。
+/// 识别类等待的轻量提示：短时间内结束就完全不出现；超过约 0.8 秒才在屏幕正中显示一块小卡片，
+/// 系统尺寸转圈加「正在识别…」，样子同 `BlockingProgressOverlay` 的卡片，但不压暗、不拦截遥控器操作，原页面保持可见。
+/// 没有整页压暗垫底，卡片自己在材质下叠一层暗色，压在亮海报上转圈和文字也看得清。
+/// 依据 HIG《Loading》尽快显示内容，《Progress indicators》固定位置、说明具体在做什么。
 struct DelayedProgressOverlay: View {
   nonisolated static let delay: Duration = .milliseconds(800)
 
@@ -236,8 +236,18 @@ struct DelayedProgressOverlay: View {
   var body: some View {
     ZStack {
       if isVisible {
-        ProgressView()
-          .transition(.opacity)
+        let shape = RoundedRectangle(cornerRadius: 36, style: .continuous)
+        VStack(spacing: 28) {
+          ProgressView()
+          Text("正在识别…")
+            .font(.headline)
+        }
+        .padding(.horizontal, 56)
+        .padding(.vertical, 40)
+        .background {
+          shape.fill(.black.opacity(0.55)).background(.ultraThinMaterial, in: shape)
+        }
+        .transition(.opacity)
       }
     }
     .allowsHitTesting(false)
