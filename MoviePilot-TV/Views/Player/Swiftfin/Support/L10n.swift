@@ -20,6 +20,7 @@ nonisolated enum L10n {
     static let audioBitrate = "音频码率"
     static let audioCodec = "音频编码"
     static let audioDelay = "音频延迟"
+    static let subtitleLoadFailed = "字幕加载失败。请在「字幕」菜单中重试或选择其他轨道。"
     static let audioDropped = "此片源的音频无法播放，可尝试其他版本或媒体服务器 App。"
     static let audioDroppedWithTracks = "当前音频无法播放，可在「音频」菜单切换音轨。"
     static let audioSampleRate = "音频采样率"

@@ -28,7 +28,7 @@ struct VideoPlayer: View {
     let mediaSession: MediaSession
 
     /// 一句话要读完，比默认的 2 秒长一些。
-    private static let droppedAudioToastDuration: TimeInterval = 5
+    private static let longToastDuration: TimeInterval = 5
 
     /// 引擎报告音频无法交付时的提示；起播遮挡期间先不出，揭开后再出（提示条在遮挡下面）。
     private var droppedAudioMessage: String? {
@@ -57,10 +57,15 @@ struct VideoPlayer: View {
 
             viewState.toastProxy.present(message, systemName: AppSymbol.playbackError)
         }
+        .onChange(of: mediaSession.enginePlayer.subtitleSelectionFailure) { _, failure in
+            guard failure != nil else { return }
+
+            viewState.toastProxy.present(L10n.subtitleLoadFailed, systemName: AppSymbol.playbackError, duration: Self.longToastDuration)
+        }
         .onChange(of: droppedAudioMessage, initial: true) { _, message in
             guard let message else { return }
 
-            viewState.toastProxy.present(message, systemName: AppSymbol.playbackError, duration: Self.droppedAudioToastDuration)
+            viewState.toastProxy.present(message, systemName: AppSymbol.playbackError, duration: Self.longToastDuration)
         }
         .colorScheme(.dark)
         .ignoresSafeArea()
