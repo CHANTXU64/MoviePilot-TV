@@ -58,8 +58,11 @@ class SubscriptionsViewModel: ObservableObject {
       subscriptionsLoadFailed = false
       return true
     }
+    // 请求前记下账号：等待期间换了账号，旧账号的订阅名不能记进新账号。
+    let profileKey = apiService.profileKey
     do {
       let subs = try await apiService.fetchSubscriptions(forceRefresh: forceRefresh)
+      SearchSuggestionStore.shared.record(subs.map(\.name), profileKey: profileKey)
       let newMovies = subs.filter { $0.type == "电影" }
         .sorted { ($0.id ?? 0) > ($1.id ?? 0) }
       if self.movieSubscriptions != newMovies {

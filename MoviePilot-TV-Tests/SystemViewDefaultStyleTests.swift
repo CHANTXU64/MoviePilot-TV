@@ -200,8 +200,13 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     // 搜索类型放进系统范围栏，提示文字与操作行都跟当前标签走；页面不再提供来源选择。
     XCTAssertTrue(searchSource.contains(".searchScopes($viewModel.searchType)"))
     XCTAssertTrue(searchSource.contains("prompt: viewModel.searchType.searchPrompt"))
-    XCTAssertTrue(searchSource.contains("private var showsActionRow: Bool"))
-    XCTAssertTrue(searchSource.contains("viewModel.searchType == .resource || viewModel.searchType == .subtitle"))
+    // 站点那一行要放进各结果滚动区的 header：放在滚动区外，键盘收起时它不跟着动，上面会空出一大块。
+    for resultView in ["PagedResourceResultsView(", "TorrentsResultView(", "SubtitleResultsBody("] {
+      XCTAssertTrue(
+        containsTokensInOrder(searchSource, [resultView, "actionRow", "}"]),
+        "\(resultView) 的 header 要带上站点那一行")
+    }
+    XCTAssertTrue(searchSource.contains("private var preSearchContent: some View"))
     XCTAssertTrue(searchSource.contains(".disabled(!viewModel.canSubmitSearch)"))
     XCTAssertTrue(searchSource.contains("Text(type.scopeTitle).tag(type)"))
     // 范围栏的候选必须来自按权限过滤后的列表，不能写死三种。

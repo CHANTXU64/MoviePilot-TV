@@ -246,6 +246,7 @@ class HomeViewModel: ObservableObject {
 
     let read = await readServerItems(enabledServers, row: .latest)
     guard apiService.isSessionUnchanged(from: session) else { return }
+    recordSuggestionNames(read)
 
     let merged = Self.mergedRow(
       read, enabledServers: enabledServers, previous: latestMediaByServer,
@@ -307,6 +308,7 @@ class HomeViewModel: ObservableObject {
       return
     }
     guard apiService.isSessionUnchanged(from: session) else { return }
+    recordSuggestionNames(read.items)
 
     var items = read.items
     if keepsShownOrder {
@@ -424,6 +426,13 @@ class HomeViewModel: ObservableObject {
   private struct ServerItemsRead {
     var byServer: [String: [MediaServerPlayItem]] = [:]
     var failures: [String: RowFailure] = [:]
+  }
+
+  /// 两行读到的片名交给搜索补全，所有启用的服务器都算，不只是当前选中的那台。
+  /// 继续观看里的单集，上游给的标题就是剧名，不会把单集名收进来。
+  private func recordSuggestionNames(_ read: ServerItemsRead) {
+    let titles = read.byServer.values.flatMap { $0.map(\.title) }
+    SearchSuggestionStore.shared.record(titles, profileKey: apiService.profileKey)
   }
 
   /// 并发读各台已启用服务器的同一个列表。只有成功结果（含成功空）进快照；失败记录原因，

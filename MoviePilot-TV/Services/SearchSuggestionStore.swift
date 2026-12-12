@@ -71,7 +71,8 @@ final class SearchSuggestionStore: ObservableObject {
     var merged = payload
     for (profileKey, names) in pendingNames {
       var bucket = merged[profileKey] ?? [:]
-      merge(names, into: &bucket, at: Date())
+      // 读盘后整份写回，不需要看这次有没有新名字。
+      _ = merge(names, into: &bucket, at: Date())
       merged[profileKey] = bucket
     }
     pendingNames = [:]
@@ -245,11 +246,9 @@ final class SearchSuggestionStore: ObservableObject {
 
   // MARK: - 磁盘
 
+  /// tvOS 不允许 App 写 Application Support，只能放 Caches；系统清理缓存时补全库会跟着清空，可以接受。
   nonisolated static let defaultStorageURL: URL? = {
-    guard
-      let directory = try? FileManager.default.url(
-        for: .applicationSupportDirectory, in: .userDomainMask,
-        appropriateFor: nil, create: true)
+    guard let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
     else { return nil }
     return directory.appendingPathComponent("SearchSuggestions.json", isDirectory: false)
   }()

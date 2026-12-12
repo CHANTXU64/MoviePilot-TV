@@ -2730,6 +2730,81 @@ extension SearchViewModelTests {
       "最后一次输入必须真的把结果发布出来，而不是只留下检索词")
   }
 
+  /// 拼音组词时搜索框的值混着拼音：组词期间不发请求，选完字才按上屏的词检索。
+  func testUnifiedDoesNotSearchWhileComposing() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.unifiedSearchDebounceNanoseconds = 50_000_000
+    viewModel.searchType = .unified
+
+    // 真机上先收到值变化、再收到「组词中」，第一下的防抖要被撤掉。
+    viewModel.query = "l"
+    viewModel.updateQueryComposition(isComposing: true)
+    viewModel.query = "lo"
+    viewModel.query = "lon"
+    try await Task.sleep(nanoseconds: 400_000_000)
+    XCTAssertFalse(viewModel.isUnifiedPending, "组词期间不会发请求，不该显示进度")
+
+    // 选字时值先变成上屏的词，随后才报告组词结束。
+    viewModel.query = "dragon"
+    viewModel.updateQueryComposition(isComposing: false)
+    try await Task.sleep(nanoseconds: 500_000_000)
+
+    for pinyin in ["l", "lo", "lon"] {
+      let requests = await SearchViewModelURLProtocol.stub.sitesValues(
+        path: "/api/v1/media/search", query: pinyin)
+      XCTAssertEqual(requests.count, 0, "组词中的拼音「\(pinyin)」不得发起检索")
+    }
+    let committed = await SearchViewModelURLProtocol.stub.sitesValues(
+      path: "/api/v1/media/search", query: "dragon")
+    XCTAssertGreaterThan(committed.count, 0, "组词结束后要按上屏的词检索")
+    XCTAssertEqual(viewModel.unifiedQuery, "dragon")
+  }
+
+  /// 聚合搜索在焦点移进结果时记进最近搜索；结果还没对上搜索框时不记。
+  func testFocusingUnifiedResultsRecordsRecentSearch() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    let profileKey = service.profileKey
+    SearchHistoryStore.shared.clear(profileKey: profileKey)
+    defer { SearchHistoryStore.shared.clear(profileKey: profileKey) }
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.unifiedSearchDebounceNanoseconds = 50_000_000
+    viewModel.searchType = .unified
+
+    viewModel.query = "recent-unified"
+    viewModel.noteUnifiedResultFocused()
+    XCTAssertEqual(
+      SearchHistoryStore.shared.terms(for: profileKey), [], "结果还没出来时不记")
+
+    await viewModel.autoSearch()
+    XCTAssertTrue(viewModel.unifiedResultsMatchQuery)
+    viewModel.noteUnifiedResultFocused()
+    viewModel.noteUnifiedResultFocused()
+    XCTAssertEqual(
+      SearchHistoryStore.shared.terms(for: profileKey), ["recent-unified"],
+      "焦点移进结果后记下这个词，来回移动不重复记")
+  }
+
   /// 资源与字幕只在按下按钮或回车时检索，打字本身不发起请求。
   func testResourceAndSubtitleDoNotSearchWhileTyping() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
