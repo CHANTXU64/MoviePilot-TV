@@ -1296,16 +1296,6 @@ struct SystemView: View {
           )
           .font(.body.bold())
           .focused($focusedItem, equals: .inAppPlayback)
-        case .homeMediaTap:
-          Toggle(
-            "首页媒体在应用内打开",
-            isOn: Binding(
-              get: { viewModel.homeMediaTapPlaysInApp },
-              set: { viewModel.homeMediaTapPlaysInApp = $0 }
-            )
-          )
-          .font(.body.bold())
-          .focused($focusedItem, equals: .homeMediaTapPlaysInApp)
         case .upscalesFullHDVideo:
           if UpscaleAvailability.isSupported {
             Toggle(
@@ -1713,7 +1703,7 @@ struct SystemView: View {
       case .episodeTrialRule:
         return "试看一集时，临时订阅使用的站点、规则组和下载设置。按当前账号保存在这台 Apple TV 上。"
       case .playbackSettings:
-        return "设置应用内播放和首页点击行为。"
+        return "设置应用内播放、1080P 超分和无损环绕声。"
       case .memoryOptimization:
         return memoryOptimizationDescription
       case .focusEmphasis:
@@ -1761,7 +1751,7 @@ struct SystemView: View {
         .topShelfModeRecommendation, .topShelfModeExplore, .topShelfExploreSource,
         .topShelfExploreField, .topShelfExploreOption, .topShelfExploreSourceOption,
         .topShelfExploreSave, .topShelfExploreReset, .logRecording, .logDownRedirector, .logLevelFilter,
-        .homeMediaTapPlaysInApp, .inAppPlayback, .memoryOptimizationMode,
+        .inAppPlayback, .memoryOptimizationMode,
         .upscalesFullHDVideo, .losslessSurroundAudio,
         .logTimeFilter:
         break
@@ -1784,9 +1774,7 @@ struct SystemView: View {
         let version = apiService.settings?.BACKEND_VERSION ?? "未读取到"
         return "当前 MoviePilot 版本（\(version)）不支持应用内播放，需要 \(InAppPlaybackAvailability.minimumBackendVersion) 及以上。升级后按一下这里重新检查，通过后就能在这里设置。"
       }
-      return "开启后，管理员可以在应用内直接播放 \(MediaServerAdapters.supportedNames) 中的电影和剧集；关闭后详情页和首页都不再提供应用内播放。"
-    case (.playback, .homeMediaTapPlaysInApp):
-      return "开启后，首页“最近添加”中的电影和剧集点击后直接在应用内播放（剧集从第一集开始）；关闭时跳转媒体服务器 App。长按卡片两种方式都可以选。"
+      return "开启后，管理员可以在应用内直接播放 \(MediaServerAdapters.supportedNames) 中的电影和剧集，首页“最近添加”按下打开详情页（认不出是哪部作品的直接播放）；关闭后详情页和首页都不再提供应用内播放。"
     case (.playback, .upscalesFullHDVideo):
       let summary = "把 1080P 影片放大到电视分辨率，画面更清晰。"
       guard UpscaleAvailability.isSupported else {
@@ -1968,7 +1956,6 @@ enum SystemSettingsFocus: Hashable {
   case appInfo
   case autoSearch
   case episodeTrialRule
-  case homeMediaTapPlaysInApp
   case playbackSettings
   case inAppPlayback
   case upscalesFullHDVideo

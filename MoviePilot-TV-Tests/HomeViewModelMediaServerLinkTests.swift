@@ -221,14 +221,13 @@ final class HomeViewModelMediaServerLinkTests: XCTestCase {
   }
 
   func testRecentCardsNeverPlayDirectlyAndOnlyJumpWhenTheServerAppCanOpen() {
-    // 能跳转、没选在应用内打开：跳到媒体服务器 App（卡片带跳转图标）。
-    XCTAssertTrue(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: true, canPlayInApp: true, prefersInApp: false))
-    XCTAssertTrue(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: true, canPlayInApp: false, prefersInApp: true))
-    // 能在应用内播放且选了在应用内打开：打开详情页。
-    XCTAssertFalse(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: true, canPlayInApp: true, prefersInApp: true))
+    // 能跳转、不能在应用内播放（含关掉了「应用内播放」）：跳到媒体服务器 App（卡片带跳转图标）。
+    XCTAssertTrue(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: true, canPlayInApp: false))
+    // 能在应用内播放：打开详情页。
+    XCTAssertFalse(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: true, canPlayInApp: true))
     // 服务器不支持跳转（如 Jellyfin）：一律打开详情页。
-    XCTAssertFalse(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: false, canPlayInApp: false, prefersInApp: false))
-    XCTAssertFalse(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: false, canPlayInApp: true, prefersInApp: false))
+    XCTAssertFalse(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: false, canPlayInApp: false))
+    XCTAssertFalse(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: false, canPlayInApp: true))
   }
 
   /// 解析不出条目时 Plex 只能打开 App 首页：结果必须是 appOnly，不能混进条目深链。

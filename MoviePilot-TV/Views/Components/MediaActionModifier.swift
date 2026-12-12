@@ -17,7 +17,7 @@ struct MediaActionModifier: ViewModifier {
         notificationManager.show(message: MediaActionHandler.tmdbRecognitionFailureMessage, type: .error)
       }
       .overlay {
-        // 次要识别入口仍原地等待，但不再用全屏压暗遮罩挡住页面：短等待不出现，超过延迟只给一个轻量转圈。
+        // 次要识别入口仍原地等待，但不再用全屏压暗遮罩挡住页面：短等待不出现，超过延迟只在正中显示带说明的小卡片。
         DelayedProgressOverlay(isActive: handler.isRecognizingTmdb)
       }
   }

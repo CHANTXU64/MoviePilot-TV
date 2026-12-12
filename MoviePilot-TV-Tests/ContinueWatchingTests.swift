@@ -106,14 +106,12 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(HomeContinueWatchingURLProtocol.self))
     HomeContinueWatchingURLProtocol.stub.reset()
     UserDefaults.standard.removeObject(forKey: PlaybackPreferences.inAppPlaybackKey)
-    UserDefaults.standard.removeObject(forKey: "homeMediaTapPlaysInApp")
   }
 
   override func tearDown() {
     APIService.removeURLProtocolForTesting(HomeContinueWatchingURLProtocol.self)
     HomeContinueWatchingURLProtocol.stub.reset()
     UserDefaults.standard.removeObject(forKey: PlaybackPreferences.inAppPlaybackKey)
-    UserDefaults.standard.removeObject(forKey: "homeMediaTapPlaysInApp")
     if let persistedSelectionKey {
       UserDefaults.standard.removeObject(forKey: persistedSelectionKey)
     }
@@ -551,9 +549,9 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertFalse(viewModel.continueWatchingLoadFailed)
   }
 
-  /// 「首页媒体在应用内打开」只管「最近添加」，而且默认关闭；「继续观看」不受它影响，按下始终接着看。
-  func testHomeTapPreferenceDoesNotChangeContinueWatchingPress() async throws {
-    UserDefaults.standard.set(false, forKey: "homeMediaTapPlaysInApp")
+  /// 首页卡片按下做什么只跟「应用内播放」走：开着时「继续观看」接着看、「最近添加」打开详情页，
+  /// 关掉后两行都跳到媒体服务器 App。没有单独的首页开关。
+  func testHomeCardPressFollowsInAppPlaybackSetting() async throws {
     let service = makeService()
     let viewModel = HomeViewModel(apiService: service)
     await viewModel.refreshData()
@@ -562,7 +560,11 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(
       viewModel.continueWatchingAction(for: item, server: "emby"),
       .play(.serverEpisode(serverName: "emby", itemID: "e1")))
-    XCTAssertTrue(viewModel.opensMediaServerApp(item, server: "emby"), "同一开关下「最近添加」仍然跳转")
+    XCTAssertFalse(viewModel.opensMediaServerApp(item, server: "emby"), "能在应用内播放时「最近添加」打开详情页")
+
+    PlaybackPreferences.setInAppPlaybackEnabled(false)
+    XCTAssertEqual(viewModel.continueWatchingAction(for: item, server: "emby"), .openInServerApp)
+    XCTAssertTrue(viewModel.opensMediaServerApp(item, server: "emby"), "关掉应用内播放后「最近添加」跳到媒体服务器 App")
   }
 
   func testSelectionPersistsAcrossViewModels() async throws {

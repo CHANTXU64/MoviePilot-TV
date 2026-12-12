@@ -547,17 +547,16 @@ class HomeViewModel: ObservableObject {
   }
 
   /// 按下「最近添加」卡片是跳到媒体服务器 App（卡片左下角有跳转图标），还是打开详情页。卡片不直接播放：
-  /// 播放在详情页里（电影按「播放」、剧按单集卡片）。能在应用内播放且设置里选了在应用内打开时打开详情页；
+  /// 播放在详情页里（电影按「播放」、剧按单集卡片）。能在应用内播放（含设置里开着「应用内播放」）时打开详情页；
   /// 否则这类服务器支持跳转就跳过去，不支持跳转（如 Jellyfin）的也打开详情页。
-  static func opensMediaServerApp(canOpenMediaLibrary: Bool, canPlayInApp: Bool, prefersInApp: Bool) -> Bool {
-    canOpenMediaLibrary && !(canPlayInApp && prefersInApp)
+  static func opensMediaServerApp(canOpenMediaLibrary: Bool, canPlayInApp: Bool) -> Bool {
+    canOpenMediaLibrary && !canPlayInApp
   }
 
   func opensMediaServerApp(_ item: MediaServerPlayItem, server: String) -> Bool {
     Self.opensMediaServerApp(
       canOpenMediaLibrary: Self.supportsMediaLibraryDeepLink(serverType: item.server_type),
-      canPlayInApp: inAppPlaybackItemID(item, server: server) != nil,
-      prefersInApp: SystemViewModel.shouldPlayHomeMediaInApp)
+      canPlayInApp: inAppPlaybackItemID(item, server: server) != nil)
   }
 
   /// 读列表后一次读出各台能在应用内播放的服务器上这些条目的 TMDB 编号（见 `PlaybackCoordinator.libraryItemLinks`），
@@ -667,9 +666,8 @@ class HomeViewModel: ObservableObject {
     }
   }
 
-  /// 这一行就是接着看，所以能在应用内播放时直接续播，不经过详情页，也不受「首页媒体在应用内打开」
-  /// 开关影响——那个开关只管「最近添加」，而且默认关闭。不能应用内播放时，支持深链的服务器跳到它自己的
-  /// App（同 Web），不支持深链的打开 MoviePilot 详情页。
+  /// 这一行就是接着看，所以能在应用内播放时直接续播，不经过详情页。不能应用内播放时，支持深链的服务器
+  /// 跳到它自己的 App（同 Web），不支持深链的打开 MoviePilot 详情页。
   func continueWatchingAction(for item: MediaServerPlayItem, server: String) -> ContinueWatchingAction {
     if let itemID = inAppPlaybackItemID(item, server: server) {
       // 电视剧的续播条目是单集：走带剧集上下文的那条，起播前认出这一集就有选集和连播。
