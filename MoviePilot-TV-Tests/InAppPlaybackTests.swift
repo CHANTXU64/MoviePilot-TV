@@ -1387,7 +1387,7 @@ final class InAppPlaybackModelTests: XCTestCase {
     }
   }
 
-  /// 引擎 7.80.0 的全部失败类别都有专门提示：只有 `sourceOpenFailed` 的通用分支和
+  /// 引擎 7.82.0 的全部失败类别都有专门提示：只有 `sourceOpenFailed` 的通用分支和
   /// `customSourceProbeFailed`（本应用不产生）复用「读取片源失败」。
   func testEveryEngineErrorKindHasItsOwnMessage() {
     typealias M = PlaybackFailureMessage
