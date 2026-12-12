@@ -26,7 +26,7 @@ nonisolated struct ThirdPartyNotice: Identifiable, Hashable, Sendable {
 nonisolated enum ThirdPartyNotices {
   /// 和 Package.resolved 里锁定的版本一致（有测试核对）：LGPL 要求指向构建时用的那一版源码。
   static let aetherEngineVersion = "7.82.0"
-  static let ffmpegBuildVersion = "4.1.0"
+  static let ffmpegBuildVersion = "4.1.1"
 
   private static let ffmpegBuildSource =
     "源码（FFmpegBuild \(ffmpegBuildVersion)）：https://github.com/superuser404notfound/FFmpegBuild/tree/\(ffmpegBuildVersion)"
