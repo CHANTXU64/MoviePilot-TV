@@ -262,6 +262,18 @@ final class AetherPlayer {
   private(set) var selectedAudioTrackID: Int?
   /// 正在显示的字幕轨；字幕关闭时为 nil。
   private(set) var selectedSubtitleTrackID: Int?
+  private(set) var loadingSubtitleTrackID: Int?
+  private(set) var subtitleSelectionFailure: UUID?
+  @ObservationIgnored private var subtitleIntent: SubtitleIntent = .automatic(excluding: [])
+  @ObservationIgnored private var subtitleLoadID: UUID?
+  @ObservationIgnored private(set) var lastConfirmedSubtitleTrackID: Int?
+
+  private enum SubtitleIntent {
+    case automatic(excluding: Set<Int>)
+    case manual(restore: Int?)
+    case restoring
+    case settled
+  }
   /// 画面显示的尺寸（已按像素宽高比换算）；还没读到时为零。
   private(set) var videoSize: CGSize = .zero
 
@@ -280,7 +292,7 @@ final class AetherPlayer {
   @ObservationIgnored private(set) var generation: UInt64 = 0
   /// 最近一次交给引擎的内容，可能含密钥，不得写入日志。
   @ObservationIgnored private(set) var loadedPayload: PlaybackPayload?
-  /// 最近一次交给引擎的语言偏好。播放流程不读它，测试用它核对起播时传了什么。
+  /// 最近一次交给引擎的语言偏好。自动字幕回退按它挑候选，测试也用它核对起播时传了什么。
   @ObservationIgnored private(set) var loadedPreferences: LoadPreferences?
   @ObservationIgnored private let engine: AetherEngine?
   @ObservationIgnored private let events = PassthroughSubject<(Event, UInt64), Never>()
@@ -406,6 +418,7 @@ final class AetherPlayer {
     let loadGeneration = generation
     loadedPayload = payload
     loadedPreferences = preferences
+    resetSubtitleSelection()
     returnedLoadGeneration = nil
     // 上一条目的就绪和播完状态不留给新条目。
     setStatus(.loading)
@@ -466,6 +479,7 @@ final class AetherPlayer {
     hasDroppedAudio = false
     latestRebufferProgress = nil
     resolveSeekWaiter(false)
+    resetSubtitleSelection()
     subtitles.reset()
     engine?.stop(resetDisplayCriteria: !keepsDisplayMode, finalTeardown: !keepsDisplayMode)
     // 放在引擎停止之后：图片字幕正处于负延迟时，先清零会同步触发引擎从前向预读重建为落点补读，
@@ -479,6 +493,7 @@ final class AetherPlayer {
   func handOverForItemReplacement() {
     // 与 stop 一致：还在途的旧载入不再返回发布，避免它抢在新条目载入前写回旧状态。
     loadTask?.cancel()
+    resetSubtitleSelection()
     engine?.pause()
     engine?.prepareForItemReplacement()
   }
@@ -547,13 +562,169 @@ final class AetherPlayer {
     engine?.selectAudioTrack(index: id)
   }
 
-  /// 选字幕轨；nil 关闭字幕。
+  /// 选字幕轨；nil 关闭字幕。手动选轨失败时恢复上一次已确认的轨道。
   func selectSubtitleTrack(_ id: Int?) {
     guard let engine else { return }
+    guard id != loadingSubtitleTrackID || id == nil else { return }
     if let id {
+      subtitleIntent = .manual(restore: lastConfirmedSubtitleTrackID)
       engine.selectSubtitleTrack(index: id)
     } else {
+      subtitleIntent = .settled
+      lastConfirmedSubtitleTrackID = nil
       engine.clearSubtitle()
+    }
+  }
+
+  private func resetSubtitleSelection() {
+    subtitleIntent = .automatic(excluding: [])
+    subtitleLoadID = nil
+    subtitleSelectionFailure = nil
+    loadingSubtitleTrackID = nil
+    selectedSubtitleTrackID = nil
+    lastConfirmedSubtitleTrackID = nil
+  }
+
+  /// 在引擎发布轨道编号时，文字外挂还可能在解码。内嵌字幕、外挂图片字幕（`.sup` / `pgssub`）和 AVPlayer 接管的
+  /// `remoteBypass` 路径不会按整文件 `subtitleCues` 交付，按各自的轨道状态直接确认。
+  private func subtitleTrackDidChange(_ id: Int?, on engine: AetherEngine) {
+    subtitleLoadID = nil
+    loadingSubtitleTrackID = nil
+    if let id, waitsForTextSidecar(id, on: engine) {
+      loadingSubtitleTrackID = id
+      selectedSubtitleTrackID = nil
+    } else if let id {
+      confirmSubtitle(id)
+    } else {
+      selectedSubtitleTrackID = nil
+      // 引擎重建管线（换音轨、调音频偏移、回前台）时会先清掉激活轨再自动重选，期间保留上次已确认的轨道。
+      if status != .loading { lastConfirmedSubtitleTrackID = nil }
+    }
+  }
+
+  private func waitsForTextSidecar(_ id: Int, on engine: AetherEngine) -> Bool {
+    guard engine.videoRoute != .remoteBypass, let track = engine.subtitleTracks.first(where: { $0.id == id })
+    else { return false }
+    return track.isExternal && ["subrip", "ass", "webvtt"].contains(track.codec)
+  }
+
+  private func confirmSubtitle(_ id: Int) {
+    loadingSubtitleTrackID = nil
+    selectedSubtitleTrackID = id
+    lastConfirmedSubtitleTrackID = id
+    subtitleIntent = .settled
+  }
+
+  private func subtitleLoadingDidChange(_ isLoading: Bool, on engine: AetherEngine) {
+    guard let id = loadingSubtitleTrackID, engine.activeSubtitleTrackIndex == id else { return }
+    if isLoading {
+      subtitleLoadID = UUID()
+      return
+    }
+    if let loadID = subtitleLoadID {
+      // 引擎在完成文字外挂解码时一次性交付全文件的 cues，然后才结束 loading。
+      // 即使当前播放位置没有字幕，这里仍然读得到该文件解出的全部字幕。
+      let delivered = !engine.subtitleCues.isEmpty
+      let loadGeneration = generation
+      DispatchQueue.main.async { [weak self, weak engine] in
+        guard let self, let engine, self.generation == loadGeneration,
+          self.loadingSubtitleTrackID == id, self.subtitleLoadID == loadID,
+          engine.activeSubtitleTrackIndex == id, !engine.isLoadingSubtitles else { return }
+        self.subtitleLoadID = nil
+        self.finishTextSidecar(id, delivered: delivered, on: engine)
+      }
+      return
+    }
+    // 引擎也可直接从已解码的原生缓存回填整份文字字幕，不经过 loading=true。
+    if !engine.subtitleCues.isEmpty { confirmSubtitle(id) }
+  }
+
+  private func finishTextSidecar(_ id: Int, delivered: Bool, on engine: AetherEngine) {
+    if delivered {
+      confirmSubtitle(id)
+      return
+    }
+    switch subtitleIntent {
+    case .automatic(var excluding):
+      excluding.insert(id)
+      subtitleIntent = .automatic(excluding: excluding)
+      if let next = automaticSubtitleFallback(on: engine, excluding: excluding) {
+        engine.selectSubtitleTrack(index: next)
+        return
+      }
+      if returnedLoadGeneration == generation { subtitleIntent = .settled }
+    case .manual(let restore):
+      subtitleSelectionFailure = UUID()
+      subtitleIntent = .restoring
+      if let restore, restore != id, engine.subtitleTracks.contains(where: { $0.id == restore }) {
+        engine.selectSubtitleTrack(index: restore)
+        return
+      }
+      subtitleIntent = .settled
+    case .settled:
+      // 已生效的外挂字幕在管线重建（换音轨、回前台）时重载失败：提示并关闭，不回跳到更早弃用的轨道。
+      subtitleSelectionFailure = UUID()
+    case .restoring:
+      subtitleIntent = .settled
+    }
+    lastConfirmedSubtitleTrackID = nil
+    engine.clearSubtitle()
+  }
+
+  private func automaticSubtitleFallback(on engine: AetherEngine, excluding: Set<Int>) -> Int? {
+    let tracks = engine.subtitleTracks.filter { !excluding.contains($0.id) }
+    if !excluding.isEmpty {
+      for tag in loadedPreferences?.subtitleLanguages ?? [] {
+        guard let preferred = SubtitleLanguage(tag) else { continue }
+        let ranked = tracks.compactMap { track -> (id: Int, language: Int, disposition: Int, bitmap: Int)? in
+          guard let language = SubtitleLanguage(track.language), let rank = language.rank(for: preferred) else { return nil }
+          let disposition = if track.isCommentary { 3 } else if track.isForced { 2 } else { track.isHearingImpaired ? 1 : 0 }
+          let bitmap = Self.isBitmapSubtitleCodec(track.codec) ? 1 : 0
+          return (track.id, rank, disposition, bitmap)
+        }
+        if let match = ranked.min(by: { ($0.language, $0.disposition, $0.bitmap) < ($1.language, $1.disposition, $1.bitmap) }) {
+          return match.id
+        }
+      }
+    }
+    return tracks.first(where: \.isDefault)?.id
+  }
+
+  private static func isBitmapSubtitleCodec(_ codec: String) -> Bool {
+    let lower = codec.lowercased()
+    return ["pgs", "hdmv", "dvb_sub", "dvbsub", "dvd_sub", "dvdsub", "vobsub", "xsub"].contains(where: lower.contains)
+  }
+
+  private struct SubtitleLanguage {
+    let code: String
+    let script: String?
+    let region: String?
+
+    init?(_ tag: String?) {
+      guard let tag else { return nil }
+      // Components 只读标签明确写出的脚本，普通的 zh 不会被自动补成简体。
+      let components = Locale.Language.Components(identifier: tag.trimmingCharacters(in: .whitespacesAndNewlines))
+      guard let languageCode = components.languageCode?.identifier.lowercased() else { return nil }
+      code = ["chi", "cmn", "zho", "chinese"].contains(languageCode) ? "zh" : languageCode
+      region = components.region?.identifier.uppercased()
+      script = components.script?.identifier.lowercased() ?? Self.chineseScript(code: code, region: region)
+    }
+
+    private static func chineseScript(code: String, region: String?) -> String? {
+      guard code == "zh" else { return nil }
+      switch region {
+      case "CN", "SG": return "hans"
+      case "TW", "HK", "MO": return "hant"
+      default: return nil
+      }
+    }
+
+    func rank(for preferred: Self) -> Int? {
+      guard code == preferred.code else { return nil }
+      if let script, let expected = preferred.script, script != expected { return nil }
+      let scriptRank = script == preferred.script ? 0 : 3
+      let regionRank = if region == preferred.region { 0 } else { region == nil || preferred.region == nil ? 1 : 2 }
+      return scriptRank + regionRank
     }
   }
 
@@ -651,8 +822,16 @@ final class AetherPlayer {
     engine.$subtitleTracks.sink { [weak self] in self?.subtitleTracks = $0.map(PlayerTrack.init) }
       .store(in: &subscriptions)
     engine.$activeAudioTrackIndex.sink { [weak self] in self?.selectedAudioTrackID = $0 }.store(in: &subscriptions)
-    engine.$activeSubtitleTrackIndex.sink { [weak self] in self?.selectedSubtitleTrackID = $0 }
-      .store(in: &subscriptions)
+    engine.$activeSubtitleTrackIndex.sink { [weak self, weak engine] id in
+      guard let engine else { return }
+      self?.subtitleTrackDidChange(id, on: engine)
+    }
+    .store(in: &subscriptions)
+    engine.$isLoadingSubtitles.sink { [weak self, weak engine] isLoading in
+      guard let engine else { return }
+      self?.subtitleLoadingDidChange(isLoading, on: engine)
+    }
+    .store(in: &subscriptions)
     NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in
@@ -726,8 +905,12 @@ final class AetherPlayer {
     }
     if rate != 1 { engine.setRate(Float(rate)) }
     // 没有中文字幕时按片源默认的字幕轨。
-    if !engine.isSubtitleActive, let fallback = engine.subtitleTracks.first(where: \.isDefault) {
-      engine.selectSubtitleTrack(index: fallback.id)
+    if !engine.isSubtitleActive, case .automatic(let excluding) = subtitleIntent {
+      if let fallback = automaticSubtitleFallback(on: engine, excluding: excluding) {
+        engine.selectSubtitleTrack(index: fallback)
+      } else {
+        subtitleIntent = .settled
+      }
     }
     scheduleUpdate()
   }
@@ -816,6 +999,13 @@ final class AetherPlayer {
       }
     }
   }
+
+  #if TESTING
+    /// 测试用：在当前位置重建引擎管线（模拟换音轨或回前台恢复）。
+    func reloadAtCurrentPositionForTesting() async throws {
+      try await engine?.reloadAtCurrentPosition()
+    }
+  #endif
 }
 
 extension PlayerTrack {

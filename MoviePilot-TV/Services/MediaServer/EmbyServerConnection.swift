@@ -2,23 +2,24 @@ import Foundation
 
 /// Emby：同时探测内网和外网地址（内网优先），再按 MoviePilot `Emby.get_user` 的规则选 Emby 用户。
 struct EmbyConnector: MediaServerConnector {
-  func connect(
+  @MainActor func connect(
     server: MediaServerConf, config: MediaServerConnectionConfig, candidateBaseURLs: [URL],
-    preferredUserName: String?, session: URLSession
+    preferredUserName: String?, session: URLSession, validate: @escaping @MainActor @Sendable () throws -> Void
   ) async throws -> any MediaServerConnection {
     guard let apiKey = config.apiKey else { throw PlaybackError.noPlayableServer }
     let clients = candidateBaseURLs.map {
       EmbyClient(baseURL: $0, apiKey: apiKey, session: session)
     }
     let probe = await PreferredReachability.first(of: clients, grace: MediaServerHTTP.preferredAddressGrace) {
+      try await validate()
       _ = try await $0.publicSystemInfo()
     }
+    try validate()
     let client: EmbyClient
     switch probe {
     case .success(let reachable):
       client = reachable
     case .failure(let failures):
-      try Task.checkCancellation()
       // 有地址连上了、但证书、回包或状态码不对时报这个原因，比“连不上”更能说明问题；都只是连不上（或被系统拦截）时报连不上。
       let reasons = failures.errors.compactMap { ($0 as? EmbyClientError)?.reason }
       if let reason = reasons.first(where: { $0 != .unreachable && $0 != .transportSecurity }) {
@@ -32,6 +33,7 @@ struct EmbyConnector: MediaServerConnector {
     // 候选顺序与 MoviePilot 首页的继续观看、最近添加相同：先当前登录的 MoviePilot 用户名，再服务器配置里的用户名。
     // 播放读写的续播点、已看状态因此和首页显示的是同一个 Emby 用户。
     let users = try await EmbyServerConnection.perform(.listUsers, on: server.name) { try await client.users() }
+    try validate()
     guard let user = EmbyUser.select(from: users, preferredNames: [preferredUserName, config.username]) else {
       throw PlaybackError.noServerUser(server: server.name)
     }

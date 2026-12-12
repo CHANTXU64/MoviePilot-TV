@@ -1,5 +1,60 @@
 import Foundation
 
+/// 播放协调器、连接池和单集解析共用的会话权限。换账号时同步失效，同账号刷新继续沿用。
+@MainActor
+final class PlaybackScope {
+  private(set) weak var apiService: APIService?
+
+  init(apiService: APIService) {
+    self.apiService = apiService
+  }
+
+  nonisolated deinit {}
+
+  var isActive: Bool { apiService != nil }
+  var canContinue: Bool { isActive && !Task.isCancelled }
+
+  func invalidate() { apiService = nil }
+
+  func check() throws {
+    guard canContinue else { throw CancellationError() }
+  }
+
+  func withAPI<T>(_ body: (APIService) async throws -> T) async throws -> T {
+    guard let apiService else { throw CancellationError() }
+    return try await run { try await body(apiService) }
+  }
+
+  func run<T>(_ body: () async throws -> T) async throws -> T {
+    try check()
+    let result: T
+    do {
+      result = try await body()
+    } catch {
+      try check()
+      throw error
+    }
+    try check()
+    return result
+  }
+
+  func mediaServers(forceRefresh: Bool = false) async throws -> [MediaServerConf] {
+    try await withAPI { try await $0.fetchCachedMediaServers(forceRefresh: forceRefresh) }
+  }
+
+  /// 失败重试前强制重读媒体服务器配置：取消（含同账号令牌刷新）照常抛出，普通读取失败返回 nil 让调用方报原错。
+  func mediaServersForRetry() async throws -> [MediaServerConf]? {
+    do {
+      return try await mediaServers(forceRefresh: true)
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      try check()
+      return nil
+    }
+  }
+}
+
 /// 播放用到的媒体服务器目录与连接缓存：哪些服务器能在应用内播放、按什么顺序试，以及同一服务器的连接复用和过期重连。
 /// 只负责“找哪台服务器、拿哪条连接”，不关心单集对应和播放阶段；换账号或登出时随会话作用域拆除。
 @MainActor
@@ -16,25 +71,23 @@ final class PlaybackServerPool {
     let restrictedAddresses: [URL]?
   }
 
-  /// 弱引用：`APIService` → `SessionScope` → 播放协调器 → 本对象，强引用会让整个会话在登出后无法释放。
-  private weak var apiService: APIService?
+  let scope: PlaybackScope
   private let mediaServerSession: URLSession
   /// 同一服务器的连接可复用。限制地址的恢复请求只与同样限制的请求共用连接。
   private let connections: CoalescingCache<ConnectionKey, any MediaServerConnection>
-  private var isTornDown = false
 
   init(
     apiService: APIService, mediaServerSession: URLSession = MediaServerHTTP.sharedSession,
     now: @escaping () -> Date = Date.init
   ) {
-    self.apiService = apiService
+    scope = PlaybackScope(apiService: apiService)
     self.mediaServerSession = mediaServerSession
     connections = CoalescingCache(
       ttl: Self.connectionTTL, capacity: 8, renewsTTLOnAccess: false, now: now)
   }
 
   func tearDown() {
-    isTornDown = true
+    scope.invalidate()
     connections.invalidateAll()
   }
 
@@ -66,9 +119,9 @@ final class PlaybackServerPool {
   /// 可恢复的失败交给调用方记下、接着试别的（另一份副本、按 ID 补查）：服务器报错、回包无法识别、条目读取被拒等。
   /// 影响整台服务器的失败（连不上、证书、密钥无效等，见 `MediaServerError.Reason.isServerWide`）和取消照常抛出，
   /// 由 `withConnection` 换地址或重读配置后重试，或者直接报给用户。
-  static func recovering<T>(_ work: () async throws -> T) async throws -> Result<T, Error> {
+  func recovering<T>(_ work: () async throws -> T) async throws -> Result<T, Error> {
     do {
-      return .success(try await work())
+      return .success(try await scope.run(work))
     } catch let error where error is CancellationError || (error as? MediaServerError)?.reason.isServerWide == true {
       throw error
     } catch {
@@ -88,7 +141,7 @@ final class PlaybackServerPool {
       guard !newAddresses.isEmpty else { throw failure }
       let connection = try await connection(
         to: server, preferredUserName: preferredUserName, restrictedAddresses: newAddresses)
-      return try await body(connection)
+      return try await scope.run { try await body(connection) }
     }
     do {
       return try await withConnection(to: server, preferredUserName: preferredUserName, body)
@@ -108,8 +161,9 @@ final class PlaybackServerPool {
   ) async throws -> T {
     func attempt(_ target: MediaServerConf, forceRefresh: Bool = false) async throws -> T {
       do {
-        return try await body(
-          try await connection(to: target, preferredUserName: preferredUserName, forceRefresh: forceRefresh))
+        let connection = try await connection(
+          to: target, preferredUserName: preferredUserName, forceRefresh: forceRefresh)
+        return try await scope.run { try await body(connection) }
       } catch var failure as MediaServerError where failure.reason == .certificate {
         let addresses = (server.config?.candidateBaseURLs ?? []) + (target.config?.candidateBaseURLs ?? [])
         failure.certificateOrigins.formUnion(addresses.map(MediaServerBaseURL.Origin.init))
@@ -119,11 +173,10 @@ final class PlaybackServerPool {
     do {
       return try await attempt(server)
     } catch let error as MediaServerError where error.reason == .unreachable {
-      try Task.checkCancellation()
+      try scope.check()
       return try await attempt(server, forceRefresh: true)
     } catch let error as MediaServerError where error.reason == .unauthorized {
-      try Task.checkCancellation()
-      guard let fresh = try? await apiService?.fetchCachedMediaServers(forceRefresh: true),
+      guard let fresh = try await scope.mediaServersForRetry(),
         let updated = fresh.first(where: { $0.name == server.name }), updated.config != server.config
       else { throw error }
       return try await attempt(updated)
@@ -135,28 +188,26 @@ final class PlaybackServerPool {
   private func connection(
     to server: MediaServerConf, preferredUserName: String?, forceRefresh: Bool = false, restrictedAddresses: [URL]? = nil
   ) async throws -> any MediaServerConnection {
-    guard let config = server.config, config.apiKey != nil,
-      let connector = MediaServerAdapters.connector(for: server.type)
-    else { throw PlaybackError.noPlayableServer }
-    let session = mediaServerSession
-    let load: @MainActor () async throws -> any MediaServerConnection = {
-      try await connector.connect(
-        server: server, config: config, candidateBaseURLs: restrictedAddresses ?? config.candidateBaseURLs,
-        preferredUserName: preferredUserName, session: session)
-    }
-    let key = ConnectionKey(type: server.type.lowercased(), name: server.name, restrictedAddresses: restrictedAddresses)
-    let cached = try await connections.value(
-      for: key, forceRefresh: forceRefresh, validate: validateNotTornDown, load: load)
-    guard !forceRefresh, cached.config != config || cached.preferredUserName != preferredUserName else {
-      return cached
-    }
-    return try await connections.value(for: key, forceRefresh: true, validate: validateNotTornDown, load: load)
-  }
-
-  private var validateNotTornDown: () throws -> Void {
-    { [weak self] in
-      try Task.checkCancellation()
-      guard self?.isTornDown == false else { throw CancellationError() }
+    try await scope.run {
+      guard let config = server.config, config.apiKey != nil,
+        let connector = MediaServerAdapters.connector(for: server.type)
+      else { throw PlaybackError.noPlayableServer }
+      let session = mediaServerSession
+      let scope = scope
+      let load: @MainActor () async throws -> any MediaServerConnection = {
+        try await scope.run {
+          try await connector.connect(
+            server: server, config: config, candidateBaseURLs: restrictedAddresses ?? config.candidateBaseURLs,
+            preferredUserName: preferredUserName, session: session, validate: scope.check)
+        }
+      }
+      let key = ConnectionKey(type: server.type.lowercased(), name: server.name, restrictedAddresses: restrictedAddresses)
+      let cached = try await connections.value(
+        for: key, forceRefresh: forceRefresh, validate: scope.check, load: load)
+      guard !forceRefresh, cached.config != config || cached.preferredUserName != preferredUserName else {
+        return cached
+      }
+      return try await connections.value(for: key, forceRefresh: true, validate: scope.check, load: load)
     }
   }
 }

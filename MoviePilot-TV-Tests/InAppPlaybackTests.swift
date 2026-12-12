@@ -8733,6 +8733,8 @@ private final class PlaybackStub: @unchecked Sendable {
     /// 这些 host 是旧版 Emby：没有 `Query` 接口，只有 `Library/VirtualFolders`。
     var legacyVirtualFolders: Set<String> = []
     var usersGate: DispatchSemaphore?
+    var usersStatus = 200
+    var mediaServersGate: DispatchSemaphore?
     /// 卡住“开始播放”上报（模拟网络慢）
     var reportStartGate: DispatchSemaphore?
     /// 卡住“停止播放”上报
@@ -8814,7 +8816,7 @@ private final class PlaybackURLProtocol: URLProtocol {
 
     if host == "mp.playback-tests.local" {
       if url.path == "/api/v1/system/setting/MediaServers" {
-        respond(200, #"{"value":\#(scenario.mediaServers)}"#)
+        respond(200, #"{"value":\#(scenario.mediaServers)}"#, after: scenario.mediaServersGate)
       } else if let episodes = url.query.flatMap({ scenario.tmdbEpisodes["\(url.path)?\($0)"] })
         ?? scenario.tmdbEpisodes[url.path]
       {
@@ -8868,7 +8870,7 @@ private final class PlaybackURLProtocol: URLProtocol {
       respond(200, #"{"Id":"server","Version":"4.8.0.0"}"#)
     } else if path.hasSuffix("/Users") {
       Self.pass(scenario.usersGate)
-      respond(200, scenario.users)
+      respond(scenario.usersStatus, scenario.users)
     } else if path.hasSuffix("/Episodes") {
       let seriesID = url.deletingLastPathComponent().lastPathComponent
       if let status = scenario.episodesStatus["\(host)|\(seriesID)"] {
@@ -8974,6 +8976,283 @@ private final class PlaybackURLProtocol: URLProtocol {
 // MARK: - 拆除与入口门禁
 
 extension PlaybackCoordinatorTests {
+  func testAccountSwitchDuringReportWaitStopsSeriesContinuation() async throws {
+    configureDefaultOrderLibrary()
+    let service = makeSessionOwnedPlaybackService()
+    let coordinator = service.sessionScope.playbackCoordinator
+    let gate = QueryGate()
+    let key = PlaybackReporter.Item(server: try XCTUnwrap(URL(string: Self.mpBase)), userID: "u-admin", itemID: "s1")
+    coordinator.reporterForTesting.enqueue(.finish, for: key) {
+      await withCheckedContinuation { gate.continuation = $0 }
+    }
+    defer { gate.continuation?.resume() }
+    try await waitUntil { gate.continuation != nil }
+
+    let context = context()
+    var started = false
+    let lookup = Task { @MainActor in
+      started = true
+      return await coordinator.seriesContinuation(context)
+    }
+    try await waitUntil { started }
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().isEmpty)
+
+    replacePlaybackAccount(on: service, switchingUser: true)
+    XCTAssertFalse(coordinator === service.sessionScope.playbackCoordinator)
+    gate.continuation?.resume()
+    gate.continuation = nil
+    let result = await lookup.value
+    XCTAssertNil(result)
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().isEmpty, "换账号后旧任务不再读取服务器配置")
+  }
+
+  func testAccountSwitchBeforeEpisode401DoesNotForceRefresh() async throws {
+    configureDefaultOrderLibrary()
+    let service = makeSessionOwnedPlaybackService()
+    let coordinator = service.sessionScope.playbackCoordinator
+    let episode = try groupEpisode(0)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure {
+      $0.episodesGates[Self.lan] = gate
+      $0.episodesStatus["\(Self.lan)|s1"] = 401
+    }
+    let context = context()
+    let lookup = Task { await coordinator.episodePlaybackLookup(for: [episode], context: context, forceRefresh: true) }
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/Episodes") } }
+    let count = PlaybackURLProtocol.stub.requests().count
+    replacePlaybackAccount(on: service, switchingUser: true)
+    XCTAssertFalse(coordinator === service.sessionScope.playbackCoordinator)
+    gate.signal()
+    let result = await lookup.value
+    XCTAssertNil(result)
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().count, count, "迟到的 401 不发起重试")
+  }
+
+  func testAccountSwitchBeforeConnectionReturnsDiscardsLookupAndNotification() async throws {
+    configureDefaultOrderLibrary()
+    let service = makeSessionOwnedPlaybackService()
+    let coordinator = service.sessionScope.playbackCoordinator
+    let episode = try groupEpisode(0)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.usersGate = gate }
+    var refreshes = [Int]()
+    let subscription = coordinator.episodeIndexRefreshes.sink { refreshes.append($0) }
+    defer { subscription.cancel() }
+
+    let context = context()
+    let lookup = Task { await coordinator.episodePlaybackLookup(for: [episode], context: context, forceRefresh: true) }
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/Users") } }
+    replacePlaybackAccount(on: service, switchingUser: true)
+    XCTAssertFalse(coordinator === service.sessionScope.playbackCoordinator)
+    gate.signal()
+    let result = await lookup.value
+    XCTAssertNil(result)
+    XCTAssertTrue(refreshes.isEmpty)
+  }
+
+  func testAccountSwitchBeforeUsers500DiscardsLocateLibraryItem() async throws {
+    configureDefaultOrderLibrary()
+    let service = makeSessionOwnedPlaybackService()
+    let coordinator = service.sessionScope.playbackCoordinator
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure {
+      $0.usersGate = gate
+      $0.usersStatus = 500
+    }
+    let servers = [
+      MediaServerConf(
+        name: "emby", type: "emby", enabled: FlexibleBool(true),
+        config: MediaServerConnectionConfig(host: "http://\(Self.lan)", playHost: nil, apiKey: "k", username: "admin")),
+      MediaServerConf(name: "plex", type: "plex", enabled: FlexibleBool(true), config: nil),
+    ]
+    let expected = LibraryItemExpectation(mediaType: "电影", externalIDs: ["tmdb": "100"])
+    let locate = Task { await coordinator.locateLibraryItem("m1", expected: expected, in: servers) }
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/Users") } }
+    replacePlaybackAccount(on: service, switchingUser: true)
+    XCTAssertFalse(coordinator === service.sessionScope.playbackCoordinator)
+    gate.signal()
+    let result = await locate.value
+    XCTAssertNil(result, "换账号后 /Users 迟到的 500 不应落成不确定结果返回")
+  }
+
+  func testSameAccountTokenRefreshDuring401MediaServersRetryCancelsLookup() async throws {
+    configureDefaultOrderLibrary()
+    let service = makeSessionOwnedPlaybackService()
+    let coordinator = service.sessionScope.playbackCoordinator
+    let episode = try groupEpisode(0)
+    let episodesGate = DispatchSemaphore(value: 0)
+    let retryGate = DispatchSemaphore(value: 0)
+    defer {
+      episodesGate.signal()
+      retryGate.signal()
+    }
+    PlaybackURLProtocol.stub.configure {
+      $0.episodesGates[Self.lan] = episodesGate
+      $0.episodesStatus["\(Self.lan)|s1"] = 401
+    }
+    var refreshes = [Int]()
+    let subscription = coordinator.episodeIndexRefreshes.sink { refreshes.append($0) }
+    defer { subscription.cancel() }
+
+    let context = context()
+    let lookup = Task { await coordinator.episodePlaybackLookup(for: [episode], context: context, forceRefresh: true) }
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/Episodes") } }
+    let mediaServersBeforeRetry = PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/MediaServers") }.count
+    PlaybackURLProtocol.stub.configure { $0.mediaServersGate = retryGate }
+    episodesGate.signal()
+    try await waitUntil {
+      PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/MediaServers") }.count > mediaServersBeforeRetry
+    }
+    replacePlaybackAccount(on: service, switchingUser: false)
+    XCTAssertTrue(coordinator === service.sessionScope.playbackCoordinator)
+    retryGate.signal()
+
+    let result = await lookup.value
+    XCTAssertNil(result, "401 重试期间同账号刷新取消了重读配置，不应误报密钥无效")
+    XCTAssertTrue(refreshes.isEmpty)
+  }
+
+  func testEpisodeMetadataReturnsNilWhenScopeInvalidatedDuringSeasonRead() async throws {
+    configureDefaultOrderLibrary()
+    let service = makeSessionOwnedPlaybackService()
+    let scope = PlaybackScope(apiService: service)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    let seasonPath = "/api/v1/tmdb/100/2"
+    PlaybackURLProtocol.stub.configure {
+      $0.tmdbEpisodes[seasonPath] = #"[{"episode_number":1,"name":"第一集"}]"#
+      $0.tmdbEpisodesGates[seasonPath] = gate
+    }
+    let connection = EmbyServerConnection(
+      serverName: "emby",
+      config: MediaServerConnectionConfig(host: "http://\(Self.lan)", playHost: nil, apiKey: "k", username: "admin"),
+      preferredUserName: "admin",
+      client: EmbyClient(baseURL: try XCTUnwrap(URL(string: "http://\(Self.lan)")), apiKey: "k", session: PlaybackURLProtocol.session),
+      userID: "u-admin")
+    let item = ServerMediaItem(
+      id: "e1", kind: .episode, name: "第一集", seasonNumber: 2, episodeNumber: 1,
+      externalIDs: ["tmdb": "1001"], seriesID: "s1")
+    let media = MediaInfo(tmdb_id: 100, source: "themoviedb", title: "长风渡", type: "电视剧")
+
+    let lookup = Task {
+      await PlaybackMetadataLookup.metadata(for: item, media: media, on: connection, scope: scope)
+    }
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path == seasonPath } }
+    scope.invalidate()
+    gate.signal()
+    let result = await lookup.value
+    XCTAssertNil(result, "作用域在查季集列表期间失效时，不应返回半成品剧名元数据")
+  }
+
+  func testPlaybackLookupKeepsScopeAfterSameAccountTokenRefresh() async throws {
+    configureDefaultOrderLibrary()
+    let service = makeSessionOwnedPlaybackService()
+    let coordinator = service.sessionScope.playbackCoordinator
+    replacePlaybackAccount(on: service, switchingUser: false)
+    service.settings = GlobalSettings(BACKEND_VERSION: backendVersion)
+    XCTAssertTrue(coordinator === service.sessionScope.playbackCoordinator)
+    let result = await coordinator.episodePlaybackLookup(for: [try groupEpisode(0)], context: context(), forceRefresh: true)
+    XCTAssertEqual(result?.availability, [.playable(server: "emby")])
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.hasSuffix("/MediaServers") && $0.headers["Authorization"] == "Bearer refreshed-token"
+    })
+  }
+
+  func testTokenRefreshDuringTmdbAccessReadLeavesLookupRoundIncomplete() async throws {
+    // 补查读 MoviePilot 的 TMDB 配置时同账号刷新令牌：旧请求被取消，这一轮没查成，不能算查全。
+    // 要在重查间隔后通知详情页重读，下一轮用新令牌查到这一集。
+    configureLibraryWithoutEpisodeIDs(
+      #"{"Id":"e-bg","Type":"Episode","ParentIndexNumber":2,"IndexNumber":3,"Name":"Other","Path":"/emby/长风渡/Season 2/03.mkv","ProviderIds":{"Tvdb":"8001"}}"#)
+    configureTvdbOnlyLibraryWithTmdbAccess()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.mediaDetailGates["/api/v1/system/env"] = gate }
+    let episode = try groupEpisode(0)
+    let tmdbEpisodeID = try XCTUnwrap(episode.tmdbEpisodeID)
+    let directory = ScriptedTmdbDirectory(found: ["tvdb 8001": [TmdbFoundEpisode(id: tmdbEpisodeID, showID: 100)]])
+    nonisolated(unsafe) var clock = Date()
+    let service = makeService()
+    let coordinator = makeCoordinator(service, tmdb: directory, retryDelay: .milliseconds(300), now: { clock })
+    let (first, firstSubscription) = lookupRoundEnd(coordinator)
+
+    let checking = await coordinator.episodeAvailability(for: [episode], context: context())
+    guard case .uncertain? = checking?.first else { return XCTFail("TMDB 配置还没读到时先按本地结果显示") }
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/system/env" } }
+    replacePlaybackAccount(on: service, switchingUser: false)
+    service.settings = GlobalSettings(BACKEND_VERSION: backendVersion)
+    PlaybackURLProtocol.stub.configure { $0.mediaDetailGates["/api/v1/system/env"] = nil }
+    gate.signal()
+    await fulfillment(of: [first], timeout: 5)
+    firstSubscription.cancel()
+    let firstCalls = await directory.networkCalls
+    XCTAssertEqual(firstCalls, 0, "旧令牌读配置被取消，这一轮没去 TMDB")
+
+    clock += EpisodeResolver.lookupRoundRetryInterval + 1
+    let (retry, retrySubscription) = lookupRoundEnd(coordinator)
+    await fulfillment(of: [retry], timeout: 5)
+    retrySubscription.cancel()
+    let (second, secondSubscription) = lookupRoundEnd(coordinator)
+    defer { secondSubscription.cancel() }
+    _ = await coordinator.episodeAvailability(for: [episode], context: context())
+    await fulfillment(of: [second], timeout: 5)
+    let after = await coordinator.episodeAvailability(for: [episode], context: context())
+    XCTAssertEqual(after, [.playable(server: "emby")])
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path == "/api/v1/system/env" && $0.headers["Authorization"] == "Bearer refreshed-token"
+    })
+  }
+
+  func testCancelledChildLookupDoesNotReportEpisodeMissingAfterTokenRefresh() async throws {
+    configureLibraryWithoutEpisodeIDs(Self.embyEpisode("unnumbered", season: 2, episode: 3, tmdb: nil))
+    let service = makeSessionOwnedPlaybackService()
+    let coordinator = service.sessionScope.playbackCoordinator
+    let episode = try groupEpisode(0)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure {
+      $0.transferHistoryPages["长风渡*|1"] = #"{"list":[],"total":0}"#
+      $0.transferHistoryGate = gate
+    }
+    var refreshes = [Int]()
+    let subscription = coordinator.episodeIndexRefreshes.sink { refreshes.append($0) }
+    defer { subscription.cancel() }
+
+    let context = context()
+    let lookup = Task { await coordinator.episodePlaybackLookup(for: [episode], context: context, forceRefresh: true) }
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/history/transfer" } }
+    replacePlaybackAccount(on: service, switchingUser: false)
+    XCTAssertTrue(coordinator === service.sessionScope.playbackCoordinator)
+    gate.signal()
+
+    let result = await lookup.value
+    XCTAssertNil(result, "旧令牌的子查询被取消，不能解释为媒体服务器上没有这一集")
+    XCTAssertTrue(refreshes.isEmpty)
+  }
+
+  private func makeSessionOwnedPlaybackService() -> APIService {
+    let service = makeService()
+    service.makePlaybackCoordinatorForTesting = {
+      PlaybackCoordinator(
+        apiService: $0, mediaServerSession: PlaybackURLProtocol.session, isEnabledInSettings: { true },
+        tmdbDirectory: OfflineTmdbDirectory())
+    }
+    return service
+  }
+
+  private func replacePlaybackAccount(on service: APIService, switchingUser: Bool) {
+    let name = switchingUser ? "viewer" : "admin"
+    let token = "refreshed-token"
+    service.replaceSessionForTesting(
+      baseURL: Self.mpBase, token: token,
+      currentUser: Token(
+        access_token: token, token_type: "bearer", super_user: FlexibleBool(!switchingUser), permissions: nil,
+        user_id: switchingUser ? 2 : 1, user_name: name, avatar: nil),
+      username: name)
+  }
+
   func testTearDownStopsLookupRoundsAndEpisodeLookups() async throws {
     configureLibraryWithoutEpisodeIDs(
       #"{"Id":"far","Type":"Episode","ParentIndexNumber":2,"IndexNumber":38,"Path":"/emby/长风渡/Season 2/38.mkv","ProviderIds":{"Tvdb":"8038"}}"#)

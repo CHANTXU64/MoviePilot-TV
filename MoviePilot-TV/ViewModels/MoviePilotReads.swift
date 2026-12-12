@@ -6,14 +6,14 @@ import Foundation
 /// 集列表按剧集组和季号区分，季列表按剧集组区分。调用方取消后不再发起新的读取；已发出的照常读完（会话缓存里共享）。
 @MainActor
 final class MoviePilotReads {
-  private let apiService: APIService
+  private let scope: PlaybackScope
   private let context: EpisodePlaybackContext
   private let forced: Bool
   private var lists: [EpisodeListKey: Task<Result<[TmdbEpisode], Error>, Never>] = [:]
   private var catalogs: [String: Task<Result<[TmdbSeason], Error>, Never>] = [:]
 
-  init(apiService: APIService, context: EpisodePlaybackContext, forced: Bool) {
-    self.apiService = apiService
+  init(scope: PlaybackScope, context: EpisodePlaybackContext, forced: Bool) {
+    self.scope = scope
     self.context = context
     self.forced = forced
   }
@@ -22,18 +22,18 @@ final class MoviePilotReads {
 
   /// 一份集列表（`key.episodeGroup` 为 nil 是默认顺序）。
   func seasonList(_ key: EpisodeListKey) async throws -> [TmdbEpisode] {
+    try scope.check()
     let read: Task<Result<[TmdbEpisode], Error>, Never>
     if let existing = lists[key] {
       read = existing
     } else {
-      // 调用方已取消（离开了页面）：不再发起新的读取。
-      try Task.checkCancellation()
-      let apiService = apiService, tmdbID = context.tmdbID, forced = forced
+      let scope = scope, tmdbID = context.tmdbID, forced = forced
       read = Task {
         do {
-          return .success(
-            try await apiService.fetchTmdbEpisodes(
-              tmdbID: tmdbID, season: key.season, episodeGroup: key.episodeGroup, forceRefresh: forced))
+          return .success(try await scope.withAPI {
+            try await $0.fetchTmdbEpisodes(
+              tmdbID: tmdbID, season: key.season, episodeGroup: key.episodeGroup, forceRefresh: forced)
+          })
         } catch {
           return .failure(error)
         }
@@ -41,23 +41,24 @@ final class MoviePilotReads {
       lists[key] = read
     }
     let result = await read.value
-    try Task.checkCancellation()
+    try scope.check()
     return try result.get()
   }
 
   /// 一套编号有哪几季：`episodeGroup` 为 nil 是 MoviePilot 给的全部季（默认顺序，含特别篇第 0 季）。
   func seasons(episodeGroup: String?) async throws -> [TmdbSeason] {
     let key = episodeGroup ?? ""
+    try scope.check()
     let read: Task<Result<[TmdbSeason], Error>, Never>
     if let existing = catalogs[key] {
       read = existing
     } else {
-      try Task.checkCancellation()
-      let apiService = apiService, context = context, forced = forced
+      let scope = scope, context = context, forced = forced
       read = Task {
         do {
-          return .success(
-            try await Self.seasons(of: context, episodeGroup: episodeGroup, apiService: apiService, forceRefresh: forced))
+          return .success(try await scope.withAPI {
+            try await Self.seasons(of: context, episodeGroup: episodeGroup, apiService: $0, forceRefresh: forced)
+          })
         } catch {
           return .failure(error)
         }
@@ -65,7 +66,7 @@ final class MoviePilotReads {
       catalogs[key] = read
     }
     let result = await read.value
-    try Task.checkCancellation()
+    try scope.check()
     return try result.get()
   }
 

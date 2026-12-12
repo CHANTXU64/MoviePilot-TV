@@ -46,9 +46,9 @@ protocol MediaLibraryManaging: Sendable {
 
 /// 按 MoviePilot 的服务器配置建立连接：探测地址、选用户。
 protocol MediaServerConnector: Sendable {
-  func connect(
+  @MainActor func connect(
     server: MediaServerConf, config: MediaServerConnectionConfig, candidateBaseURLs: [URL],
-    preferredUserName: String?, session: URLSession
+    preferredUserName: String?, session: URLSession, validate: @escaping @MainActor @Sendable () throws -> Void
   ) async throws -> any MediaServerConnection
 }
 

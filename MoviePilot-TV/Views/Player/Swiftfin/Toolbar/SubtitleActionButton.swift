@@ -78,7 +78,7 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
 
         private var isEnabled: Binding<Bool> {
             Binding(
-                get: { playbackItem.subtitlesEnabled },
+                get: { playbackItem.subtitlesRequested },
                 set: { playbackItem.setSubtitlesEnabled($0) }
             )
         }

@@ -7,11 +7,10 @@ enum PlaybackPreparation {
   /// 不是从详情页集列表起播（详情页的「播放」、首页最近入库）：播放信息和 MoviePilot 的条目信息同时取，
   /// 后者最多等 `PlaybackMetadataLookup.timeout`，取不到就用媒体服务器的。
   static func prepare(
-    _ requested: ServerMediaItem, on connection: any MediaServerConnection, media: MediaInfo?, api: APIService?
+    _ requested: ServerMediaItem, on connection: any MediaServerConnection, media: MediaInfo?, scope: PlaybackScope
   ) async throws -> PreparedPlayback {
-    let item = try await playableItem(requested, on: connection)
-    guard let api else { throw CancellationError() }
-    async let moviePilot = PlaybackMetadataLookup.metadata(for: item, media: media, on: connection, api: api)
+    let item = try await scope.run { try await playableItem(requested, on: connection) }
+    async let moviePilot = PlaybackMetadataLookup.metadata(for: item, media: media, on: connection, scope: scope)
     let stream = try await connection.prepareStream(for: item, preferredSourceID: nil)
     return PreparedPlayback(connection: connection, stream: stream, moviePilot: await moviePilot)
   }

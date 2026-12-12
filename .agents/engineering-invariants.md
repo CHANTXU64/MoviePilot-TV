@@ -29,6 +29,7 @@
 | 页面图片与导航栈生命周期 | `ImageNavigationCoordinator`、`PageImageLifecycle`、`PageManagedImage` |
 | 详情预载的 owner 计数 | `MediaPreloader.acquireNavigation` / `releaseNavigation` |
 | 会话内共享的协作对象与接口缓存 | `SessionScope`：`APIService` 按 `uiIdentity` 持有，同账号刷新沿用、换账号或登出时同步拆除；作用域内的对象不再各自监听会话变化自清 |
+| 播放内的跨阶段请求与发布 | 协调器、连接池和单集解析共用 `PlaybackScope`。拆除时立即收回 API 访问，重试、异步读取和结果发布沿用发起作用域 |
 | 会话切换后的界面重建 | `ContentView` 以 `sessionUIIdentity` 作为 TabView 身份 |
 | 用户可见失败与日志 | `NotificationManager`、`Logger`（§8） |
 | 按后端版本开放新行为、提示新副作用 | `BackendVersionGate`：`isAvailable(since:)` 读不出版本时不开放，`mayHaveSideEffect(since:)` 读不出时照常提示；起始版本登记在使用处（§7） |

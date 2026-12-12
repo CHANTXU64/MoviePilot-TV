@@ -808,14 +808,12 @@ final class MediaPlayerItem {
     player.selectedSubtitleTrackID != nil
   }
 
+  var subtitlesRequested: Bool { subtitlesEnabled || player.loadingSubtitleTrackID != nil }
+
   func subtitleTrackIndex(secondary: Bool) -> Int {
     guard !secondary else { return -1 }
-    let index: Int =
-      if subtitlesEnabled {
-        player.selectedSubtitleTrackID ?? -1
-      } else {
-        disabledSubtitleTrackIndex ?? defaultSubtitleTrackIndex
-      }
+    let index = player.loadingSubtitleTrackID ?? player.selectedSubtitleTrackID
+      ?? disabledSubtitleTrackIndex ?? defaultSubtitleTrackIndex
     guard player.subtitleTracks.contains(where: { $0.id == index }) else { return -1 }
     return index
   }
@@ -829,26 +827,30 @@ final class MediaPlayerItem {
     guard !secondary, canSelectTracks,
       index == -1 || player.subtitleTracks.contains(where: { $0.id == index })
     else { return }
-    let wasEnabled = subtitlesEnabled
-    disabledSubtitleTrackIndex = index
-    if wasEnabled { selectSubtitle(index) }
-  }
-
-  func setSubtitlesEnabled(_ enabled: Bool) {
-    guard canSelectTracks, enabled != subtitlesEnabled else { return }
-    var index = subtitleTrackIndex(secondary: false)
-    if enabled {
-      if index < 0 { index = defaultSubtitleTrackIndex }
+    if subtitlesRequested {
+      if index == -1 { disabledSubtitleTrackIndex = -1 }
       selectSubtitle(index)
     } else {
       disabledSubtitleTrackIndex = index
+    }
+  }
+
+  func setSubtitlesEnabled(_ enabled: Bool) {
+    guard canSelectTracks, enabled != subtitlesRequested else { return }
+    var index = subtitleTrackIndex(secondary: false)
+    if enabled {
+      if index < 0 { index = defaultSubtitleTrackIndex }
+      disabledSubtitleTrackIndex = nil
+      selectSubtitle(index)
+    } else {
+      disabledSubtitleTrackIndex = player.selectedSubtitleTrackID ?? player.lastConfirmedSubtitleTrackID
       selectSubtitle(-1)
     }
   }
 
   private func selectSubtitle(_ index: Int) {
     let track = player.subtitleTracks.first { $0.id == index }
-    if player.selectedSubtitleTrackID != track?.id {
+    if player.loadingSubtitleTrackID != nil || player.selectedSubtitleTrackID != track?.id {
       player.selectSubtitleTrack(track?.id)
     }
   }
