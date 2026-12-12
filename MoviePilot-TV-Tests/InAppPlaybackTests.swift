@@ -9161,6 +9161,50 @@ extension PlaybackCoordinatorTests {
     })
   }
 
+  func testTokenRefreshDuringTmdbAccessReadLeavesLookupRoundIncomplete() async throws {
+    // 补查读 MoviePilot 的 TMDB 配置时同账号刷新令牌：旧请求被取消，这一轮没查成，不能算查全。
+    // 要在重查间隔后通知详情页重读，下一轮用新令牌查到这一集。
+    configureLibraryWithoutEpisodeIDs(
+      #"{"Id":"e-bg","Type":"Episode","ParentIndexNumber":2,"IndexNumber":3,"Name":"Other","Path":"/emby/长风渡/Season 2/03.mkv","ProviderIds":{"Tvdb":"8001"}}"#)
+    configureTvdbOnlyLibraryWithTmdbAccess()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.mediaDetailGates["/api/v1/system/env"] = gate }
+    let episode = try groupEpisode(0)
+    let tmdbEpisodeID = try XCTUnwrap(episode.tmdbEpisodeID)
+    let directory = ScriptedTmdbDirectory(found: ["tvdb 8001": [TmdbFoundEpisode(id: tmdbEpisodeID, showID: 100)]])
+    nonisolated(unsafe) var clock = Date()
+    let service = makeService()
+    let coordinator = makeCoordinator(service, tmdb: directory, retryDelay: .milliseconds(300), now: { clock })
+    let (first, firstSubscription) = lookupRoundEnd(coordinator)
+
+    let checking = await coordinator.episodeAvailability(for: [episode], context: context())
+    guard case .uncertain? = checking?.first else { return XCTFail("TMDB 配置还没读到时先按本地结果显示") }
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/system/env" } }
+    replacePlaybackAccount(on: service, switchingUser: false)
+    service.settings = GlobalSettings(BACKEND_VERSION: backendVersion)
+    PlaybackURLProtocol.stub.configure { $0.mediaDetailGates["/api/v1/system/env"] = nil }
+    gate.signal()
+    await fulfillment(of: [first], timeout: 5)
+    firstSubscription.cancel()
+    let firstCalls = await directory.networkCalls
+    XCTAssertEqual(firstCalls, 0, "旧令牌读配置被取消，这一轮没去 TMDB")
+
+    clock += EpisodeResolver.lookupRoundRetryInterval + 1
+    let (retry, retrySubscription) = lookupRoundEnd(coordinator)
+    await fulfillment(of: [retry], timeout: 5)
+    retrySubscription.cancel()
+    let (second, secondSubscription) = lookupRoundEnd(coordinator)
+    defer { secondSubscription.cancel() }
+    _ = await coordinator.episodeAvailability(for: [episode], context: context())
+    await fulfillment(of: [second], timeout: 5)
+    let after = await coordinator.episodeAvailability(for: [episode], context: context())
+    XCTAssertEqual(after, [.playable(server: "emby")])
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path == "/api/v1/system/env" && $0.headers["Authorization"] == "Bearer refreshed-token"
+    })
+  }
+
   func testCancelledChildLookupDoesNotReportEpisodeMissingAfterTokenRefresh() async throws {
     configureLibraryWithoutEpisodeIDs(Self.embyEpisode("unnumbered", season: 2, episode: 3, tmdb: nil))
     let service = makeSessionOwnedPlaybackService()

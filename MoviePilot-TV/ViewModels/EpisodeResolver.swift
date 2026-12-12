@@ -693,7 +693,8 @@ final class EpisodeResolver {
     evidenceUpdates.send(tmdbID)
   }
 
-  /// 返回这一轮是否查全：没有要查的、或该查的都有了答案为 true；读不到配置、请求失败、限流时为 false。会话结束、取消时为 true（不再重试）。
+  /// 返回这一轮是否查全：没有要查的、或该查的都有了答案为 true；读不到配置、请求失败、限流、同账号刷新令牌取消了请求时为 false。
+  /// 会话结束、这一轮被取消时为 true（不再重试）。
   private func runLookupRound(
     tmdbID: Int, episodes: [ServerMediaItem], local: ServerEpisodeIndex, on connection: any MediaServerConnection,
     deadline: ContinuousClock.Instant
@@ -708,11 +709,14 @@ final class EpisodeResolver {
         guard scope.canContinue else { return true }
         libraryProfiles[Self.profileKey(connection)] = (profiles, now())
       } catch {
-        if error is CancellationError || !scope.canContinue { return true }
-        // 重读失败时沿用读过的；从没读到过就不核实。
+        // 会话结束或这一轮被收尾：结果没人要了。作用域还在时的取消（同账号刷新令牌）和读取失败一样处理。
+        guard scope.canContinue else { return true }
+        // 重读失败时沿用读过的；从没读到过就不核实，算没查全。
         guard let stored else {
-          Logger.warning(
-            "[Playback] 没能读取“\(connection.serverName)”的媒体库配置，不用单集外部编号和标题核实: \(PlaybackError.message(for: error))")
+          if !(error is CancellationError) {
+            Logger.warning(
+              "[Playback] 没能读取“\(connection.serverName)”的媒体库配置，不用单集外部编号和标题核实: \(PlaybackError.message(for: error))")
+          }
           return false
         }
         profiles = stored.profiles
@@ -731,12 +735,12 @@ final class EpisodeResolver {
       access = try await scope.withAPI { try await $0.fetchTmdbAccess() }
       tmdbLocale = access.locale
     } catch {
-      if !(error is CancellationError), scope.canContinue {
+      guard scope.canContinue else { return true }
+      if !(error is CancellationError) {
         let reason = (error as? TmdbDirectError)?.message ?? PlaybackError.message(for: error)
         Logger.warning("[Playback] 没有去 TMDB 补查单集：\(reason)")
-        return false
       }
-      return true
+      return false
     }
     return await TmdbEpisodeEvidence.collect(request, access: access, directory: tmdbDirectory, deadline: deadline)
       .isComplete
