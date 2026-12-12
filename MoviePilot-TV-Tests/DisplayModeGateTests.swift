@@ -42,6 +42,18 @@ final class DisplayModeGateTests: XCTestCase {
     XCTAssertEqual(covers.shown, [], "没有切换时一直是准备中的转圈")
   }
 
+  /// 开了「匹配内容」时播放器一就绪就返回，不再多轮询（曾固定多等 200ms）。用调用次数判断，不依赖墙钟。
+  func testReturnsOnFirstSettledCheckWithMatchingEnabled() async {
+    let display = FakeDisplay()
+    display.isDisplayCriteriaMatchingEnabled = true
+    var checks = 0
+    await DisplayModeGate.wait(for: display, timing: timing) {
+      checks += 1
+      return true
+    }
+    XCTAssertEqual(checks, 1)
+  }
+
   /// 实机：电视 59.94Hz 播 29.97 帧，系统报「正在切换」两三秒，引擎认定没真切换先开播。
   /// 播放器就绪就揭开，不能等标记清掉，否则声音先播一两秒才见画面。
   func testRevealsWhenPlayerSettlesWhileSwitchFlagStillOn() async {

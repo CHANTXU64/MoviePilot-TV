@@ -1774,7 +1774,7 @@ struct SystemView: View {
         let version = apiService.settings?.BACKEND_VERSION ?? "未读取到"
         return "当前 MoviePilot 版本（\(version)）不支持应用内播放，需要 \(InAppPlaybackAvailability.minimumBackendVersion) 及以上。升级后按一下这里重新检查，通过后就能在这里设置。"
       }
-      return "开启后，管理员可以在应用内直接播放 \(MediaServerAdapters.supportedNames) 中的电影和剧集，首页“最近添加”按下打开详情页；关闭后详情页和首页都不再提供应用内播放。"
+      return "开启后，管理员可以在应用内直接播放 \(MediaServerAdapters.supportedNames) 中的电影和剧集，首页“最近添加”按下打开详情页（认不出是哪部作品的直接播放）；关闭后详情页和首页都不再提供应用内播放。"
     case (.playback, .upscalesFullHDVideo):
       let summary = "把 1080P 影片放大到电视分辨率，画面更清晰。"
       guard UpscaleAvailability.isSupported else {

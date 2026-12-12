@@ -258,12 +258,12 @@ final class TopShelfManager: ObservableObject {
       return
     }
 
-    // 共享文件在 Caches 里，系统清理后只剩偏好里的恢复记录（不含卡片）。记一笔，主屏推荐突然变空时好查。
+    // 共享文件在 Caches 里，被系统清理或上次没写成时只剩偏好里的恢复记录（不含卡片）。记一笔，主屏推荐突然变空时好查。
     // 要在下面任何写盘之前看：更新刷新配置、换来源都会把 state.json 重新写出来。
-    if let store, (try? store.loadState()) != nil,
+    if selection != nil, let store, (try? store.loadState()) != nil,
       !FileManager.default.fileExists(atPath: store.stateFileURL.path)
     {
-      Logger.info("[TopShelf] 主屏推荐缓存已被系统清理，重新生成")
+      Logger.info("[TopShelf] 主屏推荐缓存文件缺失，重新生成")
     }
     let preparationConfiguration = refreshConfiguration(for: apiService.session, settings: settings)
     updateRefreshConfiguration(for: apiService.session)
@@ -564,8 +564,12 @@ final class TopShelfManager: ObservableObject {
 
   private func scheduleRefresh() {
     guard started else { return }
-    refreshPending = true
-    guard !isSynchronizationDeferred else { return }
+    guard !isSynchronizationDeferred else {
+      // 冷启动时先进入暂停、后 start，`setSynchronizationDeferred` 那时没有任务可记；同一次暂停只记一笔。
+      if !refreshPending, selection != nil { Logger.debug("[TopShelf] 更新暂停，条件恢复后继续") }
+      refreshPending = true
+      return
+    }
     refreshTask?.cancel()
     refreshPending = false
     refreshTask = Task { @MainActor [weak self] in

@@ -225,7 +225,7 @@ extension View {
 
 /// 识别类等待的轻量提示：短时间内结束就完全不出现；超过约 0.8 秒才在屏幕正中显示一块小卡片，
 /// 系统尺寸转圈加「正在识别…」，样子同 `BlockingProgressOverlay` 的卡片，但不压暗、不拦截遥控器操作，原页面保持可见。
-/// 没有整页压暗垫底，卡片自己在材质下叠一层暗色，压在亮海报上转圈和文字也看得清。
+/// 没有整页压暗垫底，卡片自己在材质上叠一层暗色，压在亮海报上转圈和文字也看得清。
 /// 依据 HIG《Loading》尽快显示内容，《Progress indicators》固定位置、说明具体在做什么。
 struct DelayedProgressOverlay: View {
   nonisolated static let delay: Duration = .milliseconds(800)
@@ -247,6 +247,8 @@ struct DelayedProgressOverlay: View {
         .background {
           shape.fill(.black.opacity(0.55)).background(.ultraThinMaterial, in: shape)
         }
+        // 底色固定是暗的，文字和转圈也固定按深色外观，浅色外观下才看得清（同 `PlaybackLoadingScreen`）。
+        .environment(\.colorScheme, .dark)
         .transition(.opacity)
       }
     }
