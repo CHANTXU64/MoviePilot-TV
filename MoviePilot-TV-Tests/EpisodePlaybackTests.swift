@@ -323,6 +323,8 @@ final class EpisodePlaybackModelTests: XCTestCase {
       XCTAssertFalse(options.upscalesFullHDVideo, "tvOS 26 以下没有放大阶段，不能把偏好传下去")
     }
     #endif
+    // EWA 跟着传下去的超分一起出现：本机支持时设，不支持时两件都不传，不让选项带上没生效的设置。
+    XCTAssertEqual(options.ewaLanczos, UpscaleAvailability.isSupported ? EWALanczosSettings() : nil)
     XCTAssertTrue(options.skipsContainerAttachments, "附件读取的既有设置不能丢")
     XCTAssertEqual(options.preferredSubtitleLanguages, TrackSelectionPolicy.loadPreferences().subtitleLanguages)
     XCTAssertFalse(options.matchContentEnabled)
@@ -331,7 +333,21 @@ final class EpisodePlaybackModelTests: XCTestCase {
       payload: emptyLoadPayload(), preferences: TrackSelectionPolicy.loadPreferences(),
       matchContentEnabled: true, upscalePreference: false)
     XCTAssertFalse(off.upscalesFullHDVideo)
+    XCTAssertNil(off.ewaLanczos, "关掉超分时不设 EWA：载入选项只带生效的意图")
     XCTAssertTrue(off.matchContentEnabled)
+
+    // 设备支持与否由参数注入，模拟器上也能跑到「支持 + 开」这条正向分支。
+    let supported = AetherPlayer.makeLoadOptions(
+      payload: emptyLoadPayload(), preferences: TrackSelectionPolicy.loadPreferences(),
+      matchContentEnabled: false, upscalePreference: true, upscaleSupported: true)
+    XCTAssertTrue(supported.upscalesFullHDVideo)
+    XCTAssertEqual(supported.ewaLanczos, EWALanczosSettings(), "超分传下去时按引擎默认档位用 EWA Lanczos")
+
+    let unsupported = AetherPlayer.makeLoadOptions(
+      payload: emptyLoadPayload(), preferences: TrackSelectionPolicy.loadPreferences(),
+      matchContentEnabled: false, upscalePreference: true, upscaleSupported: false)
+    XCTAssertFalse(unsupported.upscalesFullHDVideo)
+    XCTAssertNil(unsupported.ewaLanczos, "设备没有放大阶段时不设 EWA")
   }
 
   /// 无损环绕声偏好决定引擎转码音轨的输出方式：关时 E-AC-3 5.1（任何音响都有环绕），开时 FLAC 无损 7.1。

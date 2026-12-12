@@ -227,11 +227,13 @@ final class AetherPlayer {
   /// 一次载入的选项。抽成生产方法，测试直接断言最终传给引擎的值，而不是只测一句布尔判断。
   /// `recognizesBitmapSubtitleText`：让引擎把 PGS 等图片字幕识别成文字，供读屏和系统字幕上报使用；
   /// 由调用方按读屏状态决定，识别在本机跑，不开读屏时不付这份开销。
+  /// `upscaleSupported`：本机有没有引擎的放大阶段，生产用 `UpscaleAvailability.isSupported`，测试注入用。
   static func makeLoadOptions(
     payload: PlaybackPayload, preferences: LoadPreferences,
     matchContentEnabled: Bool,
     recognizesBitmapSubtitleText: Bool = false,
     upscalePreference: Bool = PlaybackPreferences.upscalesFullHDVideo,
+    upscaleSupported: Bool = UpscaleAvailability.isSupported,
     losslessAudioPreference: Bool = PlaybackPreferences.losslessSurroundAudio
   ) -> LoadOptions {
     var options = LoadOptions()
@@ -248,7 +250,12 @@ final class AetherPlayer {
     options.matchContentEnabled = matchContentEnabled
     options.recognizesBitmapSubtitleText = recognizesBitmapSubtitleText
     // 当前设备用不了时不传：存量偏好可能是 true，而引擎在这样的平台上仍会把它算成「要放大」并切到软件解码。
-    options.upscalesFullHDVideo = UpscaleAvailability.resolved(preference: upscalePreference)
+    options.upscalesFullHDVideo = UpscaleAvailability.resolved(
+      preference: upscalePreference, isSupported: upscaleSupported)
+    // 放大时换成 libplacebo 的 EWA Lanczos：缩放比能重复时（1080p 到 4K 的 2x）替掉可分离 Lanczos-3，
+    // 其他比例照旧，持续超帧预算时引擎自己回落。只在放大真的传下去时设，让载入选项只带生效的意图
+    // （没走放大时引擎并不看这个字段）。
+    if options.upscalesFullHDVideo { options.ewaLanczos = EWALanczosSettings() }
     options.audioBridgeMode = losslessAudioPreference ? .lossless : .surroundCompat
     return options
   }
