@@ -224,8 +224,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 播放结束时的说明（比如下一集在另一台服务器上），不是错误。
   @Published var notice: Failure?
 
-  /// 弱引用：`APIService` → `SessionScope` → 本对象，强引用会让整个会话在登出后无法释放。
-  private weak var apiService: APIService?
+  private var scope: PlaybackScope { serverPool.scope }
+  private var apiService: APIService? { scope.apiService }
   /// 所有播放会话共用的上报队列：上一次播放的写回不会晚于下一次播放的上报和写回。
   private let reporter = PlaybackReporter()
   private var switchTask: Task<Void, Never>?
@@ -254,7 +254,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   private var isInBackground = false
   /// 设置页「播放」里的应用内播放开关。
   private let isEnabledInSettings: () -> Bool
-  private var isTornDown = false
 
   init(
     apiService: APIService, mediaServerSession: URLSession = MediaServerHTTP.sharedSession,
@@ -265,12 +264,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     lookupRetryDelay: Duration = .seconds(EpisodeResolver.lookupRoundRetryInterval + 5),
     now: @escaping () -> Date = Date.init
   ) {
-    self.apiService = apiService
     self.isEnabledInSettings = isEnabledInSettings
     let pool = PlaybackServerPool(apiService: apiService, mediaServerSession: mediaServerSession, now: now)
     serverPool = pool
     episodeResolver = EpisodeResolver(
-      apiService: apiService, serverPool: pool, tmdbDirectory: tmdbDirectory,
+      serverPool: pool, tmdbDirectory: tmdbDirectory,
       lookupRoundBudget: lookupRoundBudget, lookupRetryDelay: lookupRetryDelay, now: now)
   }
 
@@ -314,7 +312,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 先等调用方定下播什么再起播（详情页剧的「播放」在观看进度读完前按下时），期间同样显示「正在准备播放」、可以取消。
   /// `decide` 返回 nil 时不起播：调用方改做了别的（比如打开那一集的面板）；抛错时照常提示失败原因。
   func play(media: MediaInfo? = nil, deciding decide: @escaping @MainActor () async throws -> PlaybackTarget?) {
-    guard !isTornDown, !isBusy, let apiService else { return }
+    guard scope.canContinue, !isBusy, let apiService else { return }
     guard apiService.canRequestSuperUserEndpoints else {
       fail(PlaybackError.notAllowed)
       return
@@ -327,7 +325,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       fail(PlaybackError.disabledInSettings)
       return
     }
-    // 只在发布结果时复核会话：中间的服务器请求与 MoviePilot 会话无关，换账号时由作用域拆除取消。
+    // 起播还要校验本次会话快照，避免令牌更新前的准备结果接管播放器。
     let snapshot = apiService.sessionSnapshot()
     let userName = apiService.currentOrStoredUserName
     let task = Task { [weak self] in
@@ -370,6 +368,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 告诉用户一件事（不是播放失败），比如「继续播放」为什么没法直接播。
   func inform(_ message: String) {
+    guard scope.canContinue else { return }
     notice = Failure(message: message)
   }
 
@@ -405,7 +404,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     watchStateRefreshTask = Task { [weak self] in
       guard let self else { return }
       await self.reporter.waitForQueued(atMost: Self.pendingReportWait)
-      guard !Task.isCancelled, !self.isTornDown else { return }
+      guard self.scope.canContinue else { return }
       self.episodeResolver.invalidateEpisodeIndexes()
       let changes = self.pendingWatchStateChanges
       self.pendingWatchStateChanges = []
@@ -425,7 +424,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     isInBackground = false
     guard returnsFromBackground, session == nil else { return }
     returnsFromBackground = false
-    guard !isTornDown else { return }
+    guard scope.canContinue else { return }
     refreshWatchStateAfterReports(.unknown)
   }
 
@@ -439,7 +438,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   func tearDown() {
-    isTornDown = true
+    serverPool.tearDown()
     switchTask?.cancel()
     switchTask = nil
     watchStateRefreshTask?.cancel()
@@ -451,8 +450,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     case .idle: break
     }
     phase = .idle
-    // 连接池和单集对应各自持有拆除标志与缓存；必须和协调器同批拆除，避免一边已拆、另一边还能回填。
-    serverPool.tearDown()
     episodeResolver.tearDown()
   }
 
@@ -467,7 +464,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     _ itemID: String, expected: LibraryItemExpectation, in servers: [MediaServerConf],
     preferredServer: String? = nil
   ) async -> PlaybackTarget? {
-    guard !isTornDown, allowsPlayback, let apiService else { return nil }
+    guard scope.canContinue, allowsPlayback, let apiService else { return nil }
     let enabled = servers.filter(\.isEnabled)
     let playable = PlaybackServerPool.playableServers(in: servers, preferring: preferredServer)
     guard !playable.isEmpty else { return nil }
@@ -479,11 +476,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     for server in playable {
       do {
         let found = try await serverPool.withConnection(to: server, preferredUserName: userName) {
-          try await Self.findLibraryItem(itemID, expected: expected, owner: preferredServer, strict: strict, on: $0)
+          try await self.findLibraryItem(itemID, expected: expected, owner: preferredServer, strict: strict, on: $0)
         }
         if let found { return .libraryItem(itemID: found.id, expected: expected, owner: server.name) }
       } catch {
-        if error is CancellationError || Task.isCancelled { return nil }
+        if error is CancellationError || !scope.canContinue { return nil }
         isUncertain = true
       }
     }
@@ -506,7 +503,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 读到这部剧在服务器上的观看进度（有 TMDB 编号时读各份副本）。调用方在进入前复核门禁并等过进度写回。
   private func seriesProgress(_ context: EpisodePlaybackContext) async -> EpisodeResolver.SeriesProgress? {
-    guard !isTornDown, allowsPlayback else { return nil }
+    guard scope.canContinue, allowsPlayback else { return nil }
     await reporter.waitForQueued(atMost: Self.pendingReportWait)
     return await episodeResolver.seriesProgress(context)
   }
@@ -515,12 +512,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 详情页每一集能不能播，与 `episodes` 一一对应：在各台可播放的服务器上找，确定有的优先，其次第一台有的（见 `EpisodeAvailability.resolve`）。
   /// 不提供应用内播放（非管理员、后端版本过低、没有可播放的服务器）时返回 nil，详情页不显示播放状态。
-  /// 结果不含会话校验，调用方在发布时复核会话。
   /// `forceRefresh` 时重新读各服务器上这部剧的集（比如重新进入详情页），不沿用缓存。
   func episodeAvailability(
     for episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, forceRefresh: Bool = false
   ) async -> [EpisodeAvailability]? {
-    guard !isTornDown, allowsPlayback else { return nil }
+    guard scope.canContinue, allowsPlayback else { return nil }
     return await episodeResolver.episodeAvailability(
       for: episodes, context: context, forceRefresh: forceRefresh)
   }
@@ -529,7 +525,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   func episodePlaybackLookup(
     for episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, forceRefresh: Bool = false
   ) async -> EpisodePlaybackLookup? {
-    guard !isTornDown, allowsPlayback else { return nil }
+    guard scope.canContinue, allowsPlayback else { return nil }
     return await episodeResolver.episodePlaybackLookup(
       for: episodes, context: context, forceRefresh: forceRefresh)
   }
@@ -539,14 +535,14 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   func seriesContinuation(_ context: EpisodePlaybackContext, forceRefresh: Bool = false) async
     -> EpisodeResolver.SeriesContinuationRead?
   {
-    guard !isTornDown, allowsPlayback else { return nil }
+    guard scope.canContinue, allowsPlayback else { return nil }
     await reporter.waitForQueued(atMost: Self.pendingReportWait)
     return await episodeResolver.seriesContinuation(context, forceRefresh: forceRefresh)
   }
 
   /// 试看的这一集整理好了：叫媒体服务器马上入库，不等它自己发现新文件（规则见 `EpisodeResolver.requestLibraryScan`）。
   func requestLibraryScan(context: EpisodePlaybackContext, scope: LibraryScanRequest) async {
-    guard !isTornDown, allowsPlayback else { return }
+    guard self.scope.canContinue, allowsPlayback else { return }
     await episodeResolver.requestLibraryScan(context: context, scope: scope)
   }
 
@@ -558,11 +554,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   func adjacentEpisode(
     _ direction: EpisodeNavigator.Direction, from playback: PreparedPlayback, refresh: Bool = false
   ) async throws -> EpisodeNavigator.Outcome {
-    try await episodeResolver.adjacentEpisode(direction, from: playback, refresh: refresh)
+    try await scope.run { try await episodeResolver.adjacentEpisode(direction, from: playback, refresh: refresh) }
   }
 
   func playableEpisodes(inSeason season: Int, from playback: PreparedPlayback) async throws -> [EpisodeQueueEntry] {
-    try await episodeResolver.playableEpisodes(inSeason: season, from: playback)
+    try await scope.run { try await episodeResolver.playableEpisodes(inSeason: season, from: playback) }
   }
 
   /// 详情页电影看到了哪里（0…1，规则见 `PlaybackResumePolicy.progressFraction`），「继续播放」按钮画已播放进度条用。
@@ -588,9 +584,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     _ target: PlaybackTarget,
     _ body: @escaping (MediaServerConf, any MediaServerConnection, ServerMediaItem) async throws -> T?
   ) async -> T? {
-    guard !isTornDown, allowsPlayback, let apiService else { return nil }
+    guard scope.canContinue, allowsPlayback, let apiService else { return nil }
     await reporter.waitForQueued(atMost: Self.pendingReportWait)
-    guard !Task.isCancelled, let servers = try? await apiService.fetchCachedMediaServers() else { return nil }
+    guard let servers = try? await scope.mediaServers() else { return nil }
     let itemID: String
     let expected: LibraryItemExpectation?
     let owner: String?
@@ -616,16 +612,17 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         let result = try await serverPool.withConnection(to: server, preferredUserName: userName) { connection -> T? in
           let found: ServerMediaItem?
           if let expected {
-            found = try await Self.findLibraryItem(itemID, expected: expected, owner: owner, strict: strict, on: connection)
+            found = try await self.findLibraryItem(itemID, expected: expected, owner: owner, strict: strict, on: connection)
           } else {
             found = try await connection.item(id: itemID, timeout: MediaServerHTTP.quickTimeout)
           }
+          try self.scope.check()
           guard let found else { return nil }
           return try await body(server, connection, found)
         }
         if let result { return result }
       } catch {
-        if error is CancellationError || Task.isCancelled { return nil }
+        if error is CancellationError || !scope.canContinue { return nil }
         Logger.warning("[Playback] 读观看进度失败（\(server.name)）：\(PlaybackError.message(for: error))")
       }
     }
@@ -636,14 +633,14 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 条目上的编号就是 MoviePilot 同步媒体库时读的那个，按它打开的详情页与这份文件一一对应。
   /// 返回读到的条目（不在服务器上、不是电影或剧的不在里面）；应用内播放不可用、服务器读不到时为 nil，调用方改按标题识别。
   func libraryItemLinks(serverName: String, itemIDs: [String]) async -> [String: LibraryItemLink]? {
-    guard !isTornDown, allowsPlayback, let apiService, !itemIDs.isEmpty else { return nil }
-    guard let servers = try? await apiService.fetchCachedMediaServers(),
+    guard scope.canContinue, allowsPlayback, let apiService, !itemIDs.isEmpty else { return nil }
+    guard let servers = try? await scope.mediaServers(),
       let server = servers.first(where: { $0.name == serverName }), server.supportsInAppPlayback
     else { return nil }
     let items = try? await serverPool.withConnection(to: server, preferredUserName: apiService.currentOrStoredUserName) {
       try await $0.items(ids: itemIDs)
     }
-    guard let items, !Task.isCancelled else { return nil }
+    guard let items, scope.canContinue else { return nil }
     var links: [String: LibraryItemLink] = [:]
     for item in items {
       if let link = LibraryItemLink(item: item) { links[item.id] = link }
@@ -657,8 +654,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 不要求应用内播放可用——这条路正是应用内播放不可用、服务器又不支持深链时才走的，所以不能用 `libraryItemLinks`。
   /// 读不到、认不出或超时返回 nil，调用方退回按标题识别。
   func resumeItemIdentity(serverName: String, itemID: String) async -> MediaInfo? {
-    guard !isTornDown, let apiService,
-      let servers = try? await apiService.fetchCachedMediaServers(),
+    guard scope.canContinue, let apiService,
+      let servers = try? await scope.mediaServers(),
       let server = servers.first(where: { $0.name == serverName }), server.supportsInAppPlayback
     else { return nil }
     let userName = apiService.currentOrStoredUserName
@@ -671,7 +668,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         case .episode:
           // 单集自己的编号不是剧的编号，详情页要的是整剧。
           return await PlaybackMetadataLookup.seriesDetail(
-            for: item, media: nil, on: connection, api: apiService)
+            for: item, media: nil, on: connection, scope: self.scope)
         case .movie, .series:
           let type = item.kind == .movie ? "电影" : "电视剧"
           guard let query = PlaybackMetadataLookup.lookupMedia(externalIDs: item.externalIDs, type: type)
@@ -680,7 +677,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
             return MediaInfo(tmdb_id: tmdbID, source: "themoviedb", title: item.name, type: type)
           }
           // 只有豆瓣编号：查 MoviePilot 详情（同单集查整剧那一跳），和单集的身份规则一致。
-          return await PlaybackMetadataLookup.mediaDetail(of: item, type: type, api: apiService)
+          return await PlaybackMetadataLookup.mediaDetail(of: item, type: type, scope: self.scope)
         case .other:
           return nil
         }
@@ -691,12 +688,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 在一台服务器上找详情页的条目（电影或整部剧），返回这台服务器自己的条目（ID 可能与 MoviePilot 给的不同）。
   /// 先按外部编号找（同一部片在各台服务器上 ID 不同也能找到），找到就用；找不到再按 MoviePilot 给的 ID 兜底（见 `PlaybackServerPool.idFallbackStrictness`）。
   /// 都没找到、但其中一步出错时抛出那个错误（先报按外部编号查找的）：无法确认这台上没有。
-  private static func findLibraryItem(
+  private func findLibraryItem(
     _ itemID: String, expected: LibraryItemExpectation, owner: String?, strict: Bool,
     on connection: any MediaServerConnection
   ) async throws -> ServerMediaItem? {
     var searchFailure: Error?
-    switch try await PlaybackServerPool.recovering({ try await connection.items(matching: expected) }) {
+    switch try await serverPool.recovering({ try await connection.items(matching: expected) }) {
     case .success(let items):
       if let item = items.first(where: { expected.accepts($0, strict: true) }) { return item }
     case .failure(let error):
@@ -706,7 +703,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       if let searchFailure { throw searchFailure }
       return nil
     }
-    switch try await PlaybackServerPool.recovering({ try await connection.item(id: itemID, timeout: MediaServerHTTP.quickTimeout) }) {
+    switch try await serverPool.recovering({ try await connection.item(id: itemID, timeout: MediaServerHTTP.quickTimeout) }) {
     case .success(let item?) where expected.accepts(item, strict: strictness):
       return item
     case .success:
@@ -730,18 +727,14 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     _ target: PlaybackTarget, media: MediaInfo?, preferredUserName: String?
   ) async throws -> PreparedPlayback {
     await reporter.waitForQueued(atMost: Self.pendingReportWait)
-    try Task.checkCancellation()
-    guard let apiService else { throw CancellationError() }
-    let servers = try await apiService.fetchCachedMediaServers()
+    let servers = try await scope.mediaServers()
     var certificateFailures: [String: MediaServerError] = [:]
     do {
       return try await prepare(
         target, servers: servers, media: media, preferredUserName: preferredUserName,
         certificateFailures: &certificateFailures)
     } catch let error where !(error is CancellationError) {
-      let fresh = try? await apiService.fetchCachedMediaServers(forceRefresh: true)
-      try Task.checkCancellation()
-      guard let fresh, fresh != servers else { throw error }
+      guard let fresh = try await scope.mediaServersForRetry(), fresh != servers else { throw error }
       return try await prepare(
         target, servers: fresh, media: media, preferredUserName: preferredUserName,
         certificateFailures: &certificateFailures)
@@ -816,11 +809,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           connection -> PreparedPlayback? in
           let found: ServerMediaItem?
           if let expected {
-            found = try await Self.findLibraryItem(
+            found = try await self.findLibraryItem(
               itemID, expected: expected, owner: owner, strict: strict, on: connection)
           } else {
             found = try await connection.item(id: itemID, timeout: MediaServerHTTP.quickTimeout)
           }
+          try self.scope.check()
           guard let item = found else { return nil }
           // 「继续播放」判断之后这份文件过不了起播复核（和按集起播同一处）：之前的判断不算数，不原样播，
           // 请详情页按新数据重新判断。
@@ -831,7 +825,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           }
           // 「继续观看」补到的整剧详情直接当已知详情用，直播路径不再重跑一遍识别。
           var prepared = try await PlaybackPreparation.prepare(
-            item, on: connection, media: media ?? seriesDetail, api: apiService)
+            item, on: connection, media: media ?? seriesDetail, scope: self.scope)
           if let episodeContext, item.id == episodeContext.preferredFile?.itemID {
             prepared.episode = episodeContext
           }
@@ -859,9 +853,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   private func resolvedServerEpisode(
     serverName: String, itemID: String, servers: [MediaServerConf], preferredUserName: String?
   ) async -> (queued: QueuedEpisode, detail: MediaInfo)? {
-    guard let server = servers.first(where: { $0.name == serverName }), server.supportsInAppPlayback,
-      let apiService
-    else { return nil }
+    guard let server = servers.first(where: { $0.name == serverName }), server.supportsInAppPlayback else { return nil }
     return await PlaybackMetadataLookup.withinTimeout(Self.serverEpisodeContextTimeout) {
       try? await self.serverPool.withConnection(to: server, preferredUserName: preferredUserName) {
         connection -> (queued: QueuedEpisode, detail: MediaInfo)? in
@@ -869,8 +861,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           item.kind == .episode, let seriesID = trimmedNonEmpty([item.seriesID])
         else { return nil }
         guard let detail = await PlaybackMetadataLookup.seriesDetail(
-          for: item, media: nil, on: connection, api: apiService),
-          let found = await PlaybackMetadataLookup.episodeInSeason(for: item, detail: detail, api: apiService)
+          for: item, media: nil, on: connection, scope: self.scope),
+          let found = await PlaybackMetadataLookup.episodeInSeason(for: item, detail: detail, scope: self.scope)
         else { return nil }
         // 跨季的上一集/下一集按详情页那份季目录走；详情没给当前季时至少带上它。
         var seasons = MediaDetailEpisodeSeasons.selectable(detail.season_info ?? [])
@@ -927,16 +919,19 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     switchTask = Task { [weak self] in
       let outcome: Result<PreparedPlayback, Error>
       do {
+        guard let coordinator = self else { throw CancellationError() }
+        try coordinator.scope.check()
         if let queued, mediaSourceID == nil {
-          guard let coordinator = self else { throw CancellationError() }
           outcome = .success(try await coordinator.episodeResolver.prepareSwitchedEpisode(itemID, queued, on: connection))
         } else {
           guard let item = try await connection.item(id: itemID, timeout: nil) else {
             throw PlaybackError.notFound
           }
           outcome = .success(
-            try await PlaybackPreparation.prepare(
-              item, on: connection, preferredSourceID: mediaSourceID, episode: queued))
+            try await coordinator.scope.run {
+              try await PlaybackPreparation.prepare(
+                item, on: connection, preferredSourceID: mediaSourceID, episode: queued)
+            })
         }
       } catch {
         outcome = .failure(error)
