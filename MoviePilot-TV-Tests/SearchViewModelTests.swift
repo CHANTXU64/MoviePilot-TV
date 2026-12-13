@@ -3489,6 +3489,140 @@ extension SearchViewModelTests {
     await firstSearch.value
   }
 
+  /// 在途时改了来源、新的搜索还没开始：这一轮的结果不能按新来源发布出去。
+  func testInFlightResultIsNotPublishedAfterSourceChange() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    let profileKey = try XCTUnwrap(service.profileKey)
+
+    let gate = SearchAsyncGate()
+    await SearchViewModelURLProtocol.stub.setGate(gate, forQuery: "gate-source")
+
+    let viewModel = SearchViewModel(apiService: service)
+    // 防抖拉长：改来源之后新的搜索不会马上开始，能单独观察发布门禁。
+    viewModel.unifiedSearchDebounceNanoseconds = 5_000_000_000
+    viewModel.unifiedSearchCommitDebounceNanoseconds = 5_000_000_000
+    viewModel.searchType = .unified
+    viewModel.query = "gate-source"
+    let searchTask = Task { @MainActor in await viewModel.autoSearch() }
+    defer { searchTask.cancel() }
+    try await withTimeout("search to start", seconds: 3) {
+      await SearchViewModelURLProtocol.stub.waitForRequest(query: "gate-source")
+    }
+
+    let target: MediaSearchSource = viewModel.mediaSearchSource == .douban ? .themoviedb : .douban
+    NotificationCenter.default.post(
+      name: .searchDefaultsDidChange,
+      object: SearchDefaultsChange(
+        profileKey: profileKey, defaultMediaSearchSource: target))
+    try await Task.sleep(nanoseconds: 100_000_000)
+
+    await gate.open()
+    await searchTask.value
+
+    XCTAssertEqual(viewModel.unifiedQuery, "", "旧来源的结果不能发布")
+    XCTAssertTrue(viewModel.bestResults.isEmpty, "旧来源的结果不能进入最佳结果")
+    XCTAssertNil(viewModel.unifiedEmptyResultHint)
+    viewModel.pauseAutoSearch()
+  }
+
+  /// 连续改来源：只按最后一个来源发一次，不能每个中间来源都发一轮。
+  func testRapidSourceChangesIssueOnlyOneSearch() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    let profileKey = try XCTUnwrap(service.profileKey)
+
+    // 一页里同时给电影和电视剧：首屏不用往后补看，一轮检索只会发一次 type=media 请求，
+    // 这样请求数才能直接当成“跑了几轮”来断言。
+    await SearchViewModelURLProtocol.stub.setMediaResults(
+      #"""
+      [{"tmdb_id": 5001, "title": "电影", "type": "电影", "year": "2026"},
+       {"tmdb_id": 5002, "title": "电视剧", "type": "电视剧", "year": "2026"}]
+      """#, forQuery: "burst-source")
+
+    let viewModel = SearchViewModel(apiService: service)
+    // 固定初始来源：别依赖 UserDefaults 里可能已经存在的默认值，否则这个用例会失去区分力。
+    viewModel.mediaSearchSource = .anilist
+    viewModel.unifiedSearchDebounceNanoseconds = 500_000_000
+    viewModel.unifiedSearchCommitDebounceNanoseconds = 500_000_000
+    viewModel.searchType = .unified
+    viewModel.query = "burst-source"
+    await viewModel.autoSearch()
+
+    let first: MediaSearchSource = .douban
+    let second: MediaSearchSource = .themoviedb
+    for target in [first, second, first] {
+      NotificationCenter.default.post(
+        name: .searchDefaultsDidChange,
+        object: SearchDefaultsChange(
+          profileKey: profileKey, defaultMediaSearchSource: target))
+      try await Task.sleep(nanoseconds: 10_000_000)
+    }
+    try await Task.sleep(nanoseconds: 1_200_000_000)
+
+    let sources = await SearchViewModelURLProtocol.stub.sourceValues(
+      path: "/api/v1/media/search", type: "media")
+    XCTAssertEqual(
+      sources.filter { $0 == first.rawValue }.count, 1,
+      "连续改来源只该按最后一个来源发一次；实际来源=\(sources)")
+    XCTAssertEqual(
+      sources.filter { $0 == second.rawValue }.count, 0,
+      "中间来源不该发请求；实际来源=\(sources)")
+    viewModel.pauseAutoSearch()
+  }
+
+  /// 换来源之后，上一轮“没有找到”的提示不能还挂在屏幕上。
+  func testEmptyResultHintHidesAfterSourceChange() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    let profileKey = try XCTUnwrap(service.profileKey)
+    await SearchViewModelURLProtocol.stub.setMediaResults("[]", forQuery: "hint-source")
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.unifiedSearchDebounceNanoseconds = 5_000_000_000
+    viewModel.unifiedSearchCommitDebounceNanoseconds = 5_000_000_000
+    viewModel.searchType = .unified
+    viewModel.query = "hint-source"
+    await viewModel.autoSearch()
+    XCTAssertNotNil(viewModel.unifiedEmptyResultHint, "没命中要给提示")
+
+    let target: MediaSearchSource = viewModel.mediaSearchSource == .douban ? .themoviedb : .douban
+    NotificationCenter.default.post(
+      name: .searchDefaultsDidChange,
+      object: SearchDefaultsChange(
+        profileKey: profileKey, defaultMediaSearchSource: target))
+    try await Task.sleep(nanoseconds: 100_000_000)
+
+    XCTAssertNil(
+      viewModel.unifiedEmptyResultHint,
+      "换了来源就是另一次搜索，上一轮的“没有找到”要撤下")
+    viewModel.pauseAutoSearch()
+  }
+
   /// 一次检索是一次记录边界：同一个词重新搜过之后，焦点再进来要能重新记录。
   func testRecordingRecentSearchResetsPerSearchRun() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
