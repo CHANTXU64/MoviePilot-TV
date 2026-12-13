@@ -378,6 +378,23 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     cancel()
   }
 
+  /// 把外部已经拿到的一批内容直接发布，不发起任何请求。
+  ///
+  /// 只用于**忽略页游标**的分页器：取数器自己维护上游页号，这里不推进 `page` / `sourceOffset`，
+  /// 所以调用方必须保证下一次真正加载仍从正确的位置开始。
+  /// 补上内容说明这一行已经恢复，错误态一并清掉，行尾不会同时出现“重试”。
+  func adoptItems(_ newItems: [ItemType], hasMore: Bool) {
+    guard !isRetired, !newItems.isEmpty else { return }
+    consecutiveErrorCount = 0
+    clearErrorState()
+    let countBefore = items.count
+    _ = processor(&items, newItems)
+    self.hasMore = hasMore
+    if items.count > countBefore {
+      onPageLoaded?(Array(items[countBefore...]))
+    }
+  }
+
   /// 将下一次加载的页游标向后推进指定页数。
   /// 适用于外部已通过其它方式消费了最新若干页的场景（如增量轮询）。
   /// 仅调整游标，不触发实际请求。
@@ -428,6 +445,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   }
 
   private func runLoadSequence(autoSettle: Bool = false) async {
+    // 退役的分页器只作展示快照：所有加载入口（含 refresh / loadMore / 各种重试）都收口在这里。
+    guard !isRetired else { return }
     var restartRounds = 0
 
     while hasMore {

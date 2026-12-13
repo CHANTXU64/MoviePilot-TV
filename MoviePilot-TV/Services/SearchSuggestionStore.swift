@@ -32,6 +32,8 @@ final class SearchSuggestionStore: ObservableObject {
   private var loaded = false
   /// 盘上有文件但读不出来。这时既不能当成空库，也不能拿新库覆盖原文件。
   private var loadFailed = false
+  /// 只给测试用：真正发起过几次读盘。用来确认读失败后不会每收集一批就重读坏文件。
+  private(set) var diskReadAttempts = 0
   private var loadingTask: Task<DiskRead, Never>?
   /// 还没读完盘时先收下名字，读完后一并并入，避免用空库覆盖已有记录。
   private var pendingNames: [String: [String]] = [:]
@@ -64,6 +66,7 @@ final class SearchSuggestionStore: ObservableObject {
       return
     }
     let url = storageURL
+    diskReadAttempts += 1
     let task = Task.detached(priority: .utility) { Self.readFromDisk(url) }
     loadingTask = task
     let read = await task.value
@@ -140,6 +143,11 @@ final class SearchSuggestionStore: ObservableObject {
     return !(byProfile[profileKey]?.isEmpty ?? true) || !(pendingNames[profileKey]?.isEmpty ?? true)
   }
 
+  /// 只给测试用：还没读盘时先收下的名字条数。
+  func pendingNameCount(profileKey: String) -> Int {
+    pendingNames[profileKey]?.count ?? 0
+  }
+
   // MARK: - 记录
 
   func record(_ names: [String], profileKey: String?) {
@@ -148,10 +156,20 @@ final class SearchSuggestionStore: ObservableObject {
     guard !cleaned.isEmpty else { return }
 
     guard loaded else {
-      pendingNames[profileKey, default: []].append(contentsOf: cleaned)
+      // 待处理也走去重与容量上限：读盘一直失败时不能无限堆积，也不能每批都重试读坏文件。
+      var pending = pendingNames[profileKey] ?? []
+      var seen = Set(pending.map { $0.lowercased() })
+      for name in cleaned where seen.insert(name.lowercased()).inserted {
+        pending.append(name)
+      }
+      if pending.count > Self.maximumCount {
+        pending = Array(pending.suffix(Self.maximumCount))
+      }
+      pendingNames[profileKey] = pending
       // 没进过搜索页也可能在浏览推荐/探索/详情时收集到名字；这里补一次读盘，
       // 读完后 `finishLoading` 会并入 pending 并排写盘，否则这批名字重启就丢。
-      if loadingTask == nil { Task { await self.prepare() } }
+      // 已经确认读失败的话不再自动重试，等页面主动 `prepare()`。
+      if loadingTask == nil, !loadFailed { Task { await self.prepare() } }
       return
     }
     var bucket = byProfile[profileKey] ?? [:]

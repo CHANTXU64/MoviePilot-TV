@@ -506,7 +506,7 @@ struct UnifiedSearchResult: View {
           Task {
             await paginator?.loadMore(focusedId)
             // 翻过一页之后，另一类可能刚在共享缓冲里拿到第一批：给它一次补上的机会。
-            await viewModel.refillEmptyMediaRows()
+            await viewModel.refillExhaustedMediaRows()
           }
         },
         onRetry: { paginator?.startRetryAfterError() },

@@ -249,8 +249,23 @@ class SearchViewModel: ObservableObject {
 
   /// 当前**显示的**聚合结果对应的搜索词。只有结果真的换入后才更新。
   @Published private(set) var unifiedQuery: String = ""
-  /// 最近一次发出的聚合请求词。用来在加载中挡住同一个词的重复请求。
-  private var unifiedRequestedQuery: String = ""
+  /// 一次聚合搜索的身份：搜索词 + 媒体来源。两者任一变化都算另一次搜索。
+  struct UnifiedSearchTarget: Equatable {
+    let query: String
+    let source: MediaSearchSource?
+  }
+
+  /// 正在跑（或刚发起）的那一次检索。
+  private var requestedTarget: UnifiedSearchTarget?
+  /// 屏幕上这批内容对应的检索；只有真的换入内容才更新。
+  private var displayedTarget: UnifiedSearchTarget?
+  /// 最近一次跑完（有结果，或确认没有结果）的检索，用来挡住同一个目标的重复请求。
+  private var completedTarget: UnifiedSearchTarget?
+
+  /// 搜索框此刻对应的检索身份。
+  private var currentTarget: UnifiedSearchTarget {
+    UnifiedSearchTarget(query: normalizedQuery, source: mediaSearchSource)
+  }
   /// 还没换入显示的那一轮分页器：换词时要把它们的在途请求一起停掉。
   private var inFlightPaginators: UnifiedPaginators?
   private var inFlightPaginatorsToken = 0
@@ -540,11 +555,6 @@ class SearchViewModel: ObservableObject {
   /// 搜索页不在前台时暂停自动检索：离开页面后搜索框仍可能收到上屏词。
   private var isAutoSearchSuspended = false
 
-  /// 屏幕上这批内容是对哪个词搜出来的。空结果不换内容，所以它不会跟着 `unifiedQuery` 变。
-  private var displayedResultsQuery = ""
-  /// 屏幕上这批内容用的是哪个媒体来源。来源是聚合搜索身份的一部分：换了来源就是另一批结果。
-  private var displayedResultsSource: MediaSearchSource?
-
   var availableSearchTypes: [SearchType] {
     SearchType.allCases.filter(canAccess)
   }
@@ -611,10 +621,9 @@ class SearchViewModel: ObservableObject {
     !normalizedQuery.isEmpty && canAccess(searchType)
   }
 
-  /// 当前聚合结果是否已经对应搜索框里的文字。
+  /// 当前聚合结果是否已经对应搜索框里的词和媒体来源。
   var unifiedResultsMatchQuery: Bool {
-    unifiedHasSearched && unifiedQuery == normalizedQuery
-      && displayedResultsSource == mediaSearchSource
+    unifiedHasSearched && displayedTarget == currentTarget
   }
 
   /// 上一次检索没有结果时的提示。这时保留上一轮列表不动，只在固定槽里浮一行说明。
@@ -632,7 +641,7 @@ class SearchViewModel: ObservableObject {
     // 还在组词时不会发请求，不显示进度。
     guard !isComposingQuery else { return false }
     guard unifiedErrorMessage == nil else { return false }
-    return !unifiedResultsMatchQuery && unifiedRequestedQuery != normalizedQuery
+    return !unifiedResultsMatchQuery && requestedTarget != currentTarget
   }
 
   /// 屏幕上还留着上一轮的结果、新一轮检索正在进行：标题上要给一个加载指示。
@@ -785,11 +794,9 @@ class SearchViewModel: ObservableObject {
   /// 焦点移进聚合结果：这时才算用户认定了这个词，记进最近搜索。
   /// 只记已经对上结果的词，打到一半、还在组词的词不会进来。
   func noteUnifiedResultFocused() {
-    // 屏幕上的卡片必须真的来自当前这个词。搜过的词没命中时，页面留着上一轮的卡片，
-    // 这时 `unifiedResultsMatchQuery` 仍然是 true，但聚焦到的是上一个词的结果。
-    guard searchType == .unified, !isComposingQuery, unifiedResultsMatchQuery,
-      displayedResultsQuery == unifiedQuery
-    else { return }
+    // `unifiedResultsMatchQuery` 现在比的是「屏幕上这批内容的检索身份」和「搜索框此刻的身份」：
+    // 没命中的词不会更新显示身份，所以聚焦上一轮的旧卡片不会被记成新词。
+    guard searchType == .unified, !isComposingQuery, unifiedResultsMatchQuery else { return }
     let term = normalizedQuery
     guard recordedUnifiedQuery != term else { return }
     recordedUnifiedQuery = term
@@ -831,9 +838,11 @@ class SearchViewModel: ObservableObject {
       return
     }
     guard canAccess(.unified) else { return }
-    // 这个词已经搜过：结果就在手边，或者请求还在路上，都不用再发一次。
-    if unifiedQuery == searchQuery && unifiedResultsMatchQuery { return }
-    if unifiedRequestedQuery == searchQuery && isUnifiedSearching { return }
+    let target = UnifiedSearchTarget(query: searchQuery, source: mediaSearchSource)
+    // 这个目标已经搜过：结果就在手边，或者请求还在路上，都不用再发一次。
+    // 比的是「词 + 来源」，所以只改默认来源也会重新搜一次。
+    if requestedTarget == target, isUnifiedSearching { return }
+    if completedTarget == target, unifiedHasSearched { return }
 
     guard afterDebounce else {
       Task { @MainActor [weak self] in
@@ -868,9 +877,9 @@ class SearchViewModel: ObservableObject {
     inFlightPaginators = nil
     bestResults = []
     unifiedQuery = ""
-    displayedResultsQuery = ""
-    displayedResultsSource = nil
-    unifiedRequestedQuery = ""
+    requestedTarget = nil
+    displayedTarget = nil
+    completedTarget = nil
     unifiedHasSearched = false
     isUnifiedSearching = false
     unifiedErrorMessage = nil
@@ -883,22 +892,28 @@ class SearchViewModel: ObservableObject {
     await performUnifiedSearch(query: normalizedQuery)
   }
 
-  /// 电影/电视剧共用一份取数：一行往后翻页时，另一行可能刚在缓冲区里拿到第一批。
+  /// 分页器被判定“没有更多”之后，用共享缓冲里属于它的条目把它恢复过来；不发任何请求。
   ///
-  /// 首屏的有界扫描只往后看几页，某一类翻得很靠后才会出现时，那一行在首屏已经判成终页、
-  /// 整行不显示；这里在另一行翻过页之后给它一次补上的机会。
-  /// 缓冲区里没有它就不重建，不会额外发请求。
-  func refillEmptyMediaRows() async {
+  /// 电影和电视剧共用一次取数：另一行往后翻页时会把这一类的新条目带进共享缓冲，
+  /// 但这一类的分页器可能早已因为一批空结果被判成终页——不管它本来一条都没有，
+  /// 还是已经有首屏结果，都会漏。判定条件是“被判终页”而不是“整行为空”。
+  func refillExhaustedMediaRows() async {
+    // 三个引用先一起取好：换轮会把 fetcher 和两个分页器同步换掉，
+    // 中途换了就不能再补，否则上一轮的内容会被写进新一轮的行。
     guard let fetcher = sharedMediaFetcher else { return }
-    if let movie = moviePaginator, movie.items.isEmpty,
-      await fetcher.hasBufferedItems(for: "电影")
-    {
-      await movie.refresh()
+    let movie = moviePaginator
+    let tv = tvPaginator
+    let exhausted = await fetcher.isExhausted
+    guard sharedMediaFetcher === fetcher else { return }
+    if let movie, !movie.hasMore {
+      let buffered = await fetcher.drainBuffer(for: "电影")
+      guard sharedMediaFetcher === fetcher else { return }
+      if !buffered.isEmpty { movie.adoptItems(buffered, hasMore: !exhausted) }
     }
-    if let tv = tvPaginator, tv.items.isEmpty,
-      await fetcher.hasBufferedItems(for: "电视剧")
-    {
-      await tv.refresh()
+    if let tv, !tv.hasMore {
+      let buffered = await fetcher.drainBuffer(for: "电视剧")
+      guard sharedMediaFetcher === fetcher else { return }
+      if !buffered.isEmpty { tv.adoptItems(buffered, hasMore: !exhausted) }
     }
   }
 
@@ -911,6 +926,10 @@ class SearchViewModel: ObservableObject {
     // 只挡输入变化那一条路的话，另外几个入口照样会把拼音发出去。
     guard !isComposingQuery else { return }
 
+    // 这一轮的身份（词 + 来源）在这里冻结：之后设置里改了默认来源，
+    // 也不会把这一轮的旧来源结果标成新来源。
+    let target = UnifiedSearchTarget(query: searchQuery, source: mediaSearchSource)
+
     let run = unifiedRuns.begin()
     var didPublish = false
     var didComplete = false
@@ -919,7 +938,7 @@ class SearchViewModel: ObservableObject {
     isUnifiedSearching = true
     // 加载中保留上一轮结果，只把「已搜过」放下来，避免旧结果被当成新查询的结果。
     unifiedHasSearched = false
-    unifiedRequestedQuery = searchQuery
+    requestedTarget = target
     // 一次检索就是一次记录边界：同一个词重新搜过之后，焦点再进来还能再记一次
     // （设置页清空记录后重新搜索也靠它）。
     recordedUnifiedQuery = nil
@@ -1006,8 +1025,9 @@ class SearchViewModel: ObservableObject {
       && personPag.items.isEmpty && (sharePag?.items.isEmpty ?? true)
     guard !hasNoResult else {
       // 搜过但没结果：上一轮列表保持不动，只给一行说明，避免整块空态闪一下。
-      // `unifiedQuery` 照旧记成这次搜的词（对外就是“搜过了”），但屏幕上的卡片并不是它的，
-      // 所以另外记一份 `displayedResultsQuery`，聚焦旧卡片时据此判断该不该进最近搜索。
+      // 屏幕上的卡片不是这次搜索的，所以只记「跑完了」，不动 `displayedTarget`：
+      // 聚焦旧卡片时不会被记成这个词，也不会把这批旧内容标到新词上。
+      completedTarget = target
       unifiedQuery = searchQuery
       // 分享是等到上限被停掉的：说清楚是超时，别把它写成“就是没有”。
       emptyResultHint =
@@ -1021,8 +1041,8 @@ class SearchViewModel: ObservableObject {
     // 结果就绪后才整体换入，这一屏从此对应新的搜索词。
     installPaginators(paginators)
     unifiedQuery = searchQuery
-    displayedResultsQuery = searchQuery
-    displayedResultsSource = mediaSearchSource
+    displayedTarget = target
+    completedTarget = target
     unifiedErrorMessage = nil
     // 基于第一页的结果计算"最佳结果"
     // 由于 media 是电影+电视剧的混合，我们需要把它们组合起来传递
@@ -1569,7 +1589,7 @@ actor SharedMediaFetcher {
   }
 
   /// 首屏这一页没有某个分类时，往后看几页再让分页器判终页。
-  /// 取 3：再往后就交给“缓冲区里有货时重建这一行”（见 `refillEmptyMediaRows`），
+  /// 取 3：再往后就交给“缓冲区里有货就补上这一行”（见 `refillExhaustedMediaRows`），
   /// 用有界扫描保证首屏不被拖太久，同时不让分类因为翻得远就永远漏掉。
   private static let initialLookaheadPageLimit = 3
 
@@ -1628,9 +1648,14 @@ actor SharedMediaFetcher {
   }
 
   /// 这个分类在缓冲区里还有没被取走的条目（首屏有界扫描停在这一页之后攒下的）。
-  func hasBufferedItems(for type: String) -> Bool {
-    getBufferCount(for: type) > 0
+  /// 只把缓冲区里已有的条目交出去，不发任何请求。
+  /// 分页器被误判终页后，用它把已经被带回来的内容补上。
+  func drainBuffer(for type: String) -> [MediaInfo] {
+    extractAllFromBuffer(for: type)
   }
+
+  /// 上游是否已经真的没有下一页了（和“这一批里没有这一类”是两件事）。
+  var isExhausted: Bool { !hasMore }
 
   private func extractAllFromBuffer(for type: String) -> [MediaInfo] {
     if type == "电影" {
