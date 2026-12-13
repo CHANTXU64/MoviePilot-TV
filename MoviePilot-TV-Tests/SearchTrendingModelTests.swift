@@ -171,6 +171,32 @@ final class SearchTrendingModelTests: XCTestCase {
     XCTAssertEqual(model.errorMessage, "热门内容加载失败。")
   }
 
+  /// 换货架时旧内容先撤下，并显示加载中：不能把上一档的海报当成新档。
+  func testTrendingSwitchingShelfClearsItemsWhileLoading() async throws {
+    let service = makeService()
+    let gate = TrendingGate()
+    let model = SearchTrendingModel(
+      apiService: service,
+      fetchRecommend: { path in
+        if path == "recommend/slow" { await gate.wait() }
+        return [MediaInfo(tmdb_id: 8, title: "上一档", type: "电影")]
+      },
+      fetchSubscriptionShares: { _ in [] }
+    )
+
+    await model.load(makeRequest(service, path: "recommend/good"))
+    XCTAssertEqual(model.items.map(\.title), ["上一档"])
+
+    let reloadTask = Task { await model.reload(makeRequest(service, path: "recommend/slow")) }
+    try await Task.sleep(nanoseconds: 100_000_000)
+
+    XCTAssertTrue(model.items.isEmpty, "换档后不能留着上一档的卡片冒充新档")
+    XCTAssertTrue(model.isLoading, "换档期间要能看到加载中")
+
+    await gate.open()
+    await reloadTask.value
+  }
+
   func testTrendingDropsResultsAfterSessionChange() async throws {
     let service = makeService()
     let gate = TrendingGate()

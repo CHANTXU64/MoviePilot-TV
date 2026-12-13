@@ -30,7 +30,9 @@ final class SearchSuggestionStore: ObservableObject {
 
   private var byProfile: [String: SearchSuggestionBucket] = [:]
   private var loaded = false
-  private var loadingTask: Task<[String: SearchSuggestionBucket], Never>?
+  /// 盘上有文件但读不出来。这时既不能当成空库，也不能拿新库覆盖原文件。
+  private var loadFailed = false
+  private var loadingTask: Task<DiskRead, Never>?
   /// 还没读完盘时先收下名字，读完后一并并入，避免用空库覆盖已有记录。
   private var pendingNames: [String: [String]] = [:]
   private var writeTask: Task<Void, Never>?
@@ -58,21 +60,33 @@ final class SearchSuggestionStore: ObservableObject {
   func prepare() async {
     guard !loaded else { return }
     if let loadingTask {
-      let payload = await loadingTask.value
-      finishLoading(payload)
+      finishLoading(await loadingTask.value)
       return
     }
     let url = storageURL
     let task = Task.detached(priority: .utility) { Self.readFromDisk(url) }
     loadingTask = task
-    let payload = await task.value
+    let read = await task.value
     loadingTask = nil
-    finishLoading(payload)
+    finishLoading(read)
   }
 
-  private func finishLoading(_ payload: [String: SearchSuggestionBucket]) {
+  private func finishLoading(_ read: DiskRead) {
     guard !loaded else { return }
-    var merged = payload
+    var merged: [String: SearchSuggestionBucket]
+    switch read {
+    case .failed:
+      // 读不出盘上已有的记录时不能当成空库：之后清除会假成功，写盘还会把别的账号覆盖掉。
+      // 保持未加载状态，下次再试；这期间既不写盘，也不宣称清空成功。
+      loadFailed = true
+      Logger.error("[SearchSuggestions] 补全库读取失败，暂不写盘")
+      return
+    case .missing:
+      merged = [:]
+    case .loaded(let payload):
+      merged = payload
+    }
+    loadFailed = false
     let hasPendingNames = !pendingNames.isEmpty
     for (profileKey, names) in pendingNames {
       var bucket = merged[profileKey] ?? [:]
@@ -171,6 +185,11 @@ final class SearchSuggestionStore: ObservableObject {
   func clear(profileKey: String?) async -> Bool {
     guard let profileKey else { return false }
     await prepare()
+    guard !loadFailed else {
+      // 盘上原来有什么都读不出来，就无从确认“已经清干净了”，更不能拿内存覆盖原文件。
+      Logger.error("[SearchSuggestions] 读不到盘上已有的记录，清除未完成")
+      return false
+    }
 
     // 不取消排着的攒批写盘：它轮到执行时才取快照，不会写回已删的账号；
     // 取消反而会把其他账号还没落盘的新名字一起丢掉。
@@ -301,15 +320,29 @@ final class SearchSuggestionStore: ObservableObject {
     return directory.appendingPathComponent("SearchSuggestions.json", isDirectory: false)
   }()
 
-  private nonisolated static func readFromDisk(_ url: URL?) -> [String: SearchSuggestionBucket] {
-    guard let url, let data = try? Data(contentsOf: url) else { return [:] }
+  /// 读盘结果。缺文件是正常情况（首次启动），读失败不能当成空库。
+  private nonisolated enum DiskRead: Sendable {
+    case missing
+    case loaded([String: SearchSuggestionBucket])
+    case failed
+  }
+
+  private nonisolated static func readFromDisk(_ url: URL?) -> DiskRead {
+    guard let url else { return .missing }
+    guard let data = try? Data(contentsOf: url) else {
+      // 文件不存在是正常情况；存在却读不出来才算失败。
+      return FileManager.default.fileExists(atPath: url.path) ? .failed : .missing
+    }
     do {
       let payload = try JSONDecoder().decode(SearchSuggestionPayload.self, from: data)
-      guard payload.version == 1 else { return [:] }
-      return payload.profiles
+      guard payload.version == 1 else {
+        Logger.error("[SearchSuggestions] 落盘版本不支持: \(payload.version)")
+        return .failed
+      }
+      return .loaded(payload.profiles)
     } catch {
       Logger.error("[SearchSuggestions] 读取失败: \(error)")
-      return [:]
+      return .failed
     }
   }
 

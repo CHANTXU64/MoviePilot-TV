@@ -333,6 +333,24 @@ final class SearchRecordStoreTests: XCTestCase {
     XCTAssertEqual(reopened.suggestions(for: "丙", profileKey: "c"), ["丙片"])
   }
 
+  /// 盘上文件读不出来：不能当成空库把原文件覆盖掉，也不能宣称清除成功。
+  func testUnreadableStoreIsNotOverwrittenAndClearFails() async throws {
+    try Data("not-json".utf8).write(to: temporaryFile)
+
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await store.prepare()
+    let cleared = await store.clear(profileKey: "a")
+    XCTAssertFalse(cleared, "读不到原文件时不能宣称清除成功")
+
+    store.record(["新名字"], profileKey: "a")
+    await store.waitForPendingWrites()
+
+    let onDisk = try Data(contentsOf: temporaryFile)
+    XCTAssertEqual(
+      String(decoding: onDisk, as: UTF8.self), "not-json",
+      "读失败时不能用内存里的新库覆盖原文件")
+  }
+
   /// 写盘失败时不能把内存里的记录先删掉，否则再点一次清除也无从重试。
   func testClearKeepsRecordsWhenWriteFailsSoRetryWorks() async throws {
     let directory = FileManager.default.temporaryDirectory

@@ -72,6 +72,10 @@ final class SearchTrendingModel: ObservableObject {
       return
     }
 
+    // 换货架就是换了一份内容：先把上一档清掉，别让旧海报冒充新档，也别让加载指示看不见。
+    // 同一档重试时不清，失败时再按 `loadedRequest` 决定要不要保留。
+    if loadedRequest != request { items = [] }
+
     let run = runs.begin()
     isLoading = true
     errorMessage = nil

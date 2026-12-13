@@ -480,6 +480,8 @@ struct UnifiedSearchResult: View {
   /// 结果行行尾状态：直接读分页器的实时值，搜索页没有出栈转场，不需要冻结。
   private static func rowTail<Item: Identifiable>(for paginator: Paginator<Item>?) -> DetailShelfTail {
     guard let paginator else { return .none }
+    // 退役的分页器不再加载，也不给重试入口：行尾只该是空的。
+    guard !paginator.isRetired else { return .none }
     return .resolve(isLoadingMore: paginator.isLoadingMore, hasError: paginator.hasError)
   }
 
@@ -501,7 +503,11 @@ struct UnifiedSearchResult: View {
         isUpdating: isUpdating,
         onLoadMore: { focusedId in
           viewModel.noteUnifiedResultFocused()
-          Task { await paginator?.loadMore(focusedId) }
+          Task {
+            await paginator?.loadMore(focusedId)
+            // 翻过一页之后，另一类可能刚在共享缓冲里拿到第一批：给它一次补上的机会。
+            await viewModel.refillEmptyMediaRows()
+          }
         },
         onRetry: { paginator?.startRetryAfterError() },
         onShareTapped: onShareTapped

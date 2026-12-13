@@ -542,6 +542,8 @@ class SearchViewModel: ObservableObject {
 
   /// 屏幕上这批内容是对哪个词搜出来的。空结果不换内容，所以它不会跟着 `unifiedQuery` 变。
   private var displayedResultsQuery = ""
+  /// 屏幕上这批内容用的是哪个媒体来源。来源是聚合搜索身份的一部分：换了来源就是另一批结果。
+  private var displayedResultsSource: MediaSearchSource?
 
   var availableSearchTypes: [SearchType] {
     SearchType.allCases.filter(canAccess)
@@ -612,6 +614,7 @@ class SearchViewModel: ObservableObject {
   /// 当前聚合结果是否已经对应搜索框里的文字。
   var unifiedResultsMatchQuery: Bool {
     unifiedHasSearched && unifiedQuery == normalizedQuery
+      && displayedResultsSource == mediaSearchSource
   }
 
   /// 上一次检索没有结果时的提示。这时保留上一轮列表不动，只在固定槽里浮一行说明。
@@ -676,6 +679,8 @@ class SearchViewModel: ObservableObject {
         guard let self, change.profileKey == self.apiService.profileKey else { return }
         guard self.mediaSearchSource != change.defaultMediaSearchSource else { return }
         self.mediaSearchSource = change.defaultMediaSearchSource
+        // 来源是聚合搜索身份的一部分：同一个词在不同来源下是另一批结果，得重搜一次。
+        self.scheduleUnifiedAutoSearch(afterDebounce: true)
       }
       .store(in: &cancellables)
   }
@@ -864,6 +869,7 @@ class SearchViewModel: ObservableObject {
     bestResults = []
     unifiedQuery = ""
     displayedResultsQuery = ""
+    displayedResultsSource = nil
     unifiedRequestedQuery = ""
     unifiedHasSearched = false
     isUnifiedSearching = false
@@ -875,6 +881,25 @@ class SearchViewModel: ObservableObject {
   func retryUnifiedSearch() async {
     unifiedErrorMessage = nil
     await performUnifiedSearch(query: normalizedQuery)
+  }
+
+  /// 电影/电视剧共用一份取数：一行往后翻页时，另一行可能刚在缓冲区里拿到第一批。
+  ///
+  /// 首屏的有界扫描只往后看几页，某一类翻得很靠后才会出现时，那一行在首屏已经判成终页、
+  /// 整行不显示；这里在另一行翻过页之后给它一次补上的机会。
+  /// 缓冲区里没有它就不重建，不会额外发请求。
+  func refillEmptyMediaRows() async {
+    guard let fetcher = sharedMediaFetcher else { return }
+    if let movie = moviePaginator, movie.items.isEmpty,
+      await fetcher.hasBufferedItems(for: "电影")
+    {
+      await movie.refresh()
+    }
+    if let tv = tvPaginator, tv.items.isEmpty,
+      await fetcher.hasBufferedItems(for: "电视剧")
+    {
+      await tv.refresh()
+    }
   }
 
   // MARK: - 聚合搜索
@@ -895,12 +920,17 @@ class SearchViewModel: ObservableObject {
     // 加载中保留上一轮结果，只把「已搜过」放下来，避免旧结果被当成新查询的结果。
     unifiedHasSearched = false
     unifiedRequestedQuery = searchQuery
+    // 一次检索就是一次记录边界：同一个词重新搜过之后，焦点再进来还能再记一次
+    // （设置页清空记录后重新搜索也靠它）。
+    recordedUnifiedQuery = nil
     // 上一轮还没回来的请求不再有意义：已显示的结果保留，在跑的请求停掉。
-    moviePaginator?.cancel()
-    tvPaginator?.cancel()
-    collectionPaginator?.cancel()
-    personPaginator?.cancel()
-    subscriptionSharePaginator?.cancel()
+    // 上一轮的分页器退役：旧卡片留在页面上只做展示，不再翻页、不再重试。
+    // 只 `cancel()` 的话，在旧行里触底还会重新发起旧词的请求。
+    moviePaginator?.retire()
+    tvPaginator?.retire()
+    collectionPaginator?.retire()
+    personPaginator?.retire()
+    subscriptionSharePaginator?.retire()
     // 已装到页面上的那一轮，共用的取数任务要单独取消：
     // 只取消分页器的话，电影/电视剧共用的 `type=media` 请求会一直跑到响应回来。
     if let sharedMediaFetcher {
@@ -992,6 +1022,7 @@ class SearchViewModel: ObservableObject {
     installPaginators(paginators)
     unifiedQuery = searchQuery
     displayedResultsQuery = searchQuery
+    displayedResultsSource = mediaSearchSource
     unifiedErrorMessage = nil
     // 基于第一页的结果计算"最佳结果"
     // 由于 media 是电影+电视剧的混合，我们需要把它们组合起来传递
@@ -1538,9 +1569,9 @@ actor SharedMediaFetcher {
   }
 
   /// 首屏这一页没有某个分类时，往后看几页再让分页器判终页。
-  /// 取 5 与 `fetchUntil` 续抓时的页数上限一致：分类要翻到很多页之后才出现的情况极少，
-  /// 但不能停在两页——第 4 页才出现的分类同样会被整行漏掉。
-  private static let initialLookaheadPageLimit = 5
+  /// 取 3：再往后就交给“缓冲区里有货时重建这一行”（见 `refillEmptyMediaRows`），
+  /// 用有界扫描保证首屏不被拖太久，同时不让分类因为翻得远就永远漏掉。
+  private static let initialLookaheadPageLimit = 3
 
   private func fetchUntil(targetType: String) async throws -> [MediaInfo] {
     // 首屏只取第 1 页：打字期间不再连带拉第 2 页。电影和电视剧各从这一页切分一次，
@@ -1594,6 +1625,11 @@ actor SharedMediaFetcher {
 
   private func getBufferCount(for type: String) -> Int {
     type == "电影" ? movieBuffer.count : tvBuffer.count
+  }
+
+  /// 这个分类在缓冲区里还有没被取走的条目（首屏有界扫描停在这一页之后攒下的）。
+  func hasBufferedItems(for type: String) -> Bool {
+    getBufferCount(for: type) > 0
   }
 
   private func extractAllFromBuffer(for type: String) -> [MediaInfo] {
