@@ -228,4 +228,28 @@ final class SharedMediaFetcherTests: XCTestCase {
     XCTAssertEqual(page3Count, 1, "首屏为电视剧往后看的第 2 页")
     XCTAssertEqual(page4Count, 1, "电影缓冲不足 8 条，续抓继续往后取到空页")
   }
+
+  /// 另一类为了找内容已经往后翻了几页，这一类第一次来时仍按首屏交出缓冲，不再为凑 8 条续抓。
+  func testSecondCategoryFirstCallAfterLookaheadServesBufferWithoutExtraPages() async throws {
+    let service = APIService.isolatedTestingInstance()
+    configureSharedFetcherSession(service)
+
+    await SharedFetcherURLProtocolStub.shared.setMedia(
+      mediaJSON(type: "电影", count: 3, startId: 1), forPage: 1)
+    await SharedFetcherURLProtocolStub.shared.setMedia(
+      mediaJSON(type: "电视剧", count: 8, startId: 100), forPage: 2)
+
+    let fetcher = SharedMediaFetcher(query: "测试", source: nil, apiService: service)
+
+    // 电视剧先来：第 1 页没有电视剧，往后看到第 2 页。
+    let tvs = try await fetcher.fetchTVShows()
+    XCTAssertEqual(tvs.count, 8)
+
+    // 电影第一次来时页码已经是 2：第 1 页攒下的 3 部电影就是它的首屏。
+    let movies = try await fetcher.fetchMovies()
+    XCTAssertEqual(movies.count, 3)
+
+    let page3Count = await SharedFetcherURLProtocolStub.shared.requestCount(page: 3)
+    XCTAssertEqual(page3Count, 0, "首屏不该为凑满 8 条再往后拉")
+  }
 }

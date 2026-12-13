@@ -73,16 +73,18 @@ final class SearchSuggestionStore: ObservableObject {
   private func finishLoading(_ payload: [String: SearchSuggestionBucket]) {
     guard !loaded else { return }
     var merged = payload
+    let hasPendingNames = !pendingNames.isEmpty
     for (profileKey, names) in pendingNames {
       var bucket = merged[profileKey] ?? [:]
-      // 读盘后整份写回，不需要看这次有没有新名字。
       _ = merge(names, into: &bucket, at: Date())
+      trimIfNeeded(&bucket)
       merged[profileKey] = bucket
     }
     pendingNames = [:]
     byProfile = merged
     loaded = true
-    if !merged.isEmpty { scheduleFlush() }
+    // 只有读盘前收下了新名字才需要写回；单纯读盘不重写整份文件。
+    if hasPendingNames { scheduleFlush() }
   }
 
   // MARK: - 查询
@@ -116,6 +118,12 @@ final class SearchSuggestionStore: ObservableObject {
     prefixMatches.sort(by: isOrderedBefore)
     containsMatches.sort(by: isOrderedBefore)
     return (prefixMatches + containsMatches).prefix(limit).map(\.name)
+  }
+
+  /// 这个账号有没有补全记录（含还没读盘时先收下的名字）。设置页据此决定是否显示「无记录」。
+  func hasRecords(profileKey: String?) -> Bool {
+    guard let profileKey else { return false }
+    return !(byProfile[profileKey]?.isEmpty ?? true) || !(pendingNames[profileKey]?.isEmpty ?? true)
   }
 
   // MARK: - 记录
@@ -164,10 +172,8 @@ final class SearchSuggestionStore: ObservableObject {
     guard let profileKey else { return false }
     await prepare()
 
-    // 攒批任务写的是它启动那一刻的快照，留着它会在删除之后把名字写回去。
-    flushTask?.cancel()
-    flushTask = nil
-
+    // 不取消排着的攒批写盘：它轮到执行时才取快照，不会写回已删的账号；
+    // 取消反而会把其他账号还没落盘的新名字一起丢掉。
     let previous = writeTask
     let outcome = CommitOutcome()
     let job = Task { @MainActor [weak self] in

@@ -68,6 +68,7 @@ struct SearchView: View {
       .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: APIService.shared)) { _ in
         subscriptionHandler.cancelPresentation()
         subscriptionHandler = SubscriptionHandler()
+        deactivateManualSearches()
       }
       .mediaSubscriptionAlerts(using: subscriptionHandler)
 
@@ -112,15 +113,19 @@ struct SearchView: View {
     .environment(\.pageImageLifecycle, navigationCoordinator.rootLifecycle)
     .environmentObject(navigationCoordinator)
     .environmentObject(subscriptionHandler)
-    .onAppear { updateStackForeground() }
+    .onAppear {
+      updateStackForeground()
+      // 下面的 `onDisappear` 会暂停自动检索，但页面消失不一定伴随切 Tab
+      // （例如被全屏播放器盖住）：重新出现时也要恢复，否则打字不再自动搜。
+      if isSelected { viewModel.resumeAutoSearch() }
+    }
     .onChange(of: isSelected) { _, selected in
       updateStackForeground()
       if !selected {
         // 组词中切走时，系统把拼音提交成中文发出的那次改动会被下面的可见性判断丢掉，
         // 状态就永远停在“组词中”：必须在这里收尾，否则回来以后自动检索整段失效。
         viewModel.pauseAutoSearch()
-        viewModel.pagedSearch?.deactivate()
-        viewModel.subtitleSearch?.deactivate()
+        deactivateManualSearches()
       } else {
         // 回来时按当前内容补排一次：离开期间提交的词不会自己再搜。
         viewModel.resumeAutoSearch()
@@ -129,27 +134,43 @@ struct SearchView: View {
     }
     .onDisappear {
       viewModel.pauseAutoSearch()
-      viewModel.pagedSearch?.deactivate()
-      viewModel.subtitleSearch?.deactivate()
+      deactivateManualSearches()
     }
-    .onChange(of: scenePhase) { _, _ in updateStackForeground() }
+    .onChange(of: scenePhase) { _, phase in
+      updateStackForeground()
+      if phase != .active { deactivateManualSearches() }
+    }
     // 设置页清空搜索记录后，正在显示的补全候选要立刻撤下。
     .onChange(of: suggestionStore.revision) { _, _ in viewModel.refreshSuggestions() }
 
     // 系统搜索框组词（拼音还没选字）时有标记文字；SwiftUI 的绑定值分不出来，只能从输入框本身读。
     .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidChangeNotification)) {
       note in
-      guard isSelected, let field = note.object as? UITextField, field.isInsideSearchBar else {
-        return
-      }
+      guard let field = searchField(from: note) else { return }
       // 这条接不上就等于没有组词保护，会退回“拼音也算搜索词”的老行为，而且看不出来。
       // 连通时记一次，排查时以日志里有没有这一行为准。
       if !didLogCompositionWiring {
         didLogCompositionWiring = true
         Logger.info("[Search] 组词检测已接通")
       }
-      viewModel.updateQueryComposition(isComposing: field.markedTextRange != nil)
+      viewModel.updateQueryComposition(
+        isComposing: field.markedTextRange != nil, text: field.text)
     }
+    // 结束编辑时组词一定结束了。点补全候选等由代码改值的路径不会发上面那条通知，
+    // 不在这里收尾，“组词中”会一直挂着，聚合搜索的所有入口都被挡住。
+    .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidEndEditingNotification)) {
+      note in
+      guard let field = searchField(from: note) else { return }
+      viewModel.updateQueryComposition(isComposing: false, text: field.text)
+    }
+  }
+
+  /// 通知来自当前页面的系统搜索框时返回它；别的输入框、或搜索页不在前台时返回 nil。
+  private func searchField(from note: Notification) -> UITextField? {
+    guard isSelected, let field = note.object as? UITextField, field.isInsideSearchBar else {
+      return nil
+    }
+    return field
   }
 
   // MARK: - 操作行
@@ -421,6 +442,14 @@ struct SearchView: View {
       .frame(maxWidth: .infinity, minHeight: 0, maxHeight: 0)
   }
 
+  /// 停掉资源与字幕搜索。切到别的搜索范围时它们照常跑，结果视图已经不在屏幕上，
+  /// 视图自己的停搜（退后台、导航重置、离场）都不会触发，由页面在这里统一收口；
+  /// 视图还在时两边都会调到，`deactivate()` 对已停的搜索不起作用。
+  private func deactivateManualSearches() {
+    viewModel.pagedSearch?.deactivate()
+    viewModel.subtitleSearch?.deactivate()
+  }
+
   private func updateStackForeground() {
     navigationCoordinator.setStackPresentation(isSelected: isSelected, scenePhase: scenePhase)
   }
@@ -491,6 +520,18 @@ struct UnifiedSearchResult: View {
     ZStack {
       if includesProgress, viewModel.isUnifiedPending {
         ProgressView()
+      } else if !includesProgress, let message = viewModel.unifiedErrorMessage {
+        // 屏幕上还留着上一轮结果：失败也放在这里，不推动结果行；没有结果时由整块失败页负责。
+        HStack(spacing: 12) {
+          Image(systemName: AppSymbol.warning)
+          Text(message)
+          Button("重试") {
+            Task { await viewModel.retryUnifiedSearch() }
+          }
+          .controlSize(.small)
+        }
+        .font(.caption)
+        .foregroundColor(.orange)
       } else if let hint = viewModel.unifiedEmptyResultHint {
         Text(hint)
           .font(.callout)
@@ -505,9 +546,10 @@ struct UnifiedSearchResult: View {
   }
 
   /// 失败与空结果是两个状态：失败给出可重试的提示，不再显示成「没有结果」。
+  /// 屏幕上还留着上一轮结果时，失败放进状态槽（见 `statusSlot`），结果整组保留；没有结果才给整块失败页。
   @ViewBuilder
   private func statusContent(isUpdating: Bool) -> some View {
-    if let message = viewModel.unifiedErrorMessage {
+    if let message = viewModel.unifiedErrorMessage, !viewModel.unifiedHasAnyResults {
       EmptyDataView(
         title: "聚合搜索失败",
         systemImage: AppSymbol.search,
@@ -548,7 +590,7 @@ struct UnifiedSearchResult: View {
   /// 当前显示出来的结果行，按页面上的先后顺序。只用来判断有没有结果行。
   private var visibleRowIDs: [String] {
     var rows: [String] = []
-    if viewModel.unifiedErrorMessage == nil, !viewModel.bestResults.isEmpty { rows.append("best") }
+    if !viewModel.bestResults.isEmpty { rows.append("best") }
     if !(viewModel.subscriptionSharePaginator?.items.isEmpty ?? true) { rows.append("shares") }
     if !(viewModel.moviePaginator?.items.isEmpty ?? true) { rows.append("movies") }
     if !(viewModel.tvPaginator?.items.isEmpty ?? true) { rows.append("tv") }
@@ -589,8 +631,12 @@ struct UnifiedSearchResult: View {
         resultRows
           .overlay(alignment: .topTrailing) {
             if !visibleRowIDs.isEmpty {
+              // 横向占满第一行标题那一条并设成焦点区：失败时从第一行任意位置往上按，
+              // 都能落到右边的「重试」；没有按钮时这里没有可聚焦的控件，不会拦焦点。
               statusSlot(includesProgress: false)
                 .padding(.trailing, 8)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .focusSection()
             }
           }
       }

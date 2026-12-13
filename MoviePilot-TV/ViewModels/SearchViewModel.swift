@@ -523,8 +523,16 @@ class SearchViewModel: ObservableObject {
   /// 拼音组词期间由 `isComposingQuery` 挡住，这里只需要等字上屏后的短暂停顿。
   var unifiedSearchDebounceNanoseconds: UInt64 = 1_000_000_000
 
+  /// 选字上屏后的防抖。上屏说明一个词已经打完，比逐字母输入可信，等得短一些；
+  /// 不直接搜，是给连续选词（「流浪」→「流浪地球」）留一点时间，免得中间那个词先换上屏幕。
+  var unifiedSearchCommitDebounceNanoseconds: UInt64 = 400_000_000
+
   /// 系统搜索框里还有没选字的拼音（标记文字）。这时搜索框的值混着拼音，不能拿去搜。
   @Published private(set) var isComposingQuery = false
+
+  /// 最近一次选字上屏后搜索框里的完整内容。搜索词等于它时按上屏防抖排；
+  /// 按内容比而不是记“刚上屏”标记：组词结束的通知和绑定值更新谁先到不固定。
+  private var committedQuery: String?
 
   /// 上一次记进最近搜索的聚合搜索词；焦点在结果里来回移动时不重复写。
   private var recordedUnifiedQuery: String?
@@ -607,7 +615,11 @@ class SearchViewModel: ObservableObject {
   }
 
   /// 上一次检索没有结果时的提示。这时保留上一轮列表不动，只在固定槽里浮一行说明。
-  @Published private(set) var unifiedEmptyResultHint: String?
+  /// 只在搜索框还是那个词时显示：改了词就撤下，改回来不用重搜也能再显示。
+  var unifiedEmptyResultHint: String? {
+    normalizedQuery == unifiedQuery ? emptyResultHint : nil
+  }
+  @Published private var emptyResultHint: String?
 
   /// 搜索框有词但还没拿到对应的聚合结果：防抖等待和请求在途都算，界面据此显示进度。
   /// 失败后不再显示进度，否则会和失败提示一起挂在屏幕上。
@@ -700,6 +712,8 @@ class SearchViewModel: ObservableObject {
 
   /// 点最近搜索里的一条：把词填进搜索框，并按当前标签立即检索。
   func applyRecentSearch(_ term: String) async {
+    // 代码改搜索框不会收到输入框通知；整串换掉后也不可能还在组词。
+    isComposingQuery = false
     query = term
     await submitCurrentSearch()
   }
@@ -724,15 +738,20 @@ class SearchViewModel: ObservableObject {
   /// 系统搜索框每次改动后报告是否还在组词。
   ///
   /// 选字时搜索框的值可能先于组词结束变化，那一次会被挡下；组词结束时按当前内容补排一次。
-  func updateQueryComposition(isComposing: Bool) {
+  /// `text` 是输入框此刻的完整内容，组词结束时用来认出上屏的词。
+  func updateQueryComposition(isComposing: Bool, text: String? = nil) {
     guard isComposingQuery != isComposing else { return }
     isComposingQuery = isComposing
     if isComposing {
       cancelUnifiedDebounce()
       return
     }
+    let committed = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let committed { committedQuery = committed }
     refreshSuggestions()
     guard searchType == .unified else { return }
+    // 通知先于绑定值到达：搜索框的值还是组词前的内容，等值变过来由 `handleQueryChange` 排。
+    if let committed, committed != normalizedQuery { return }
     scheduleUnifiedAutoSearch(afterDebounce: true)
   }
 
@@ -747,8 +766,10 @@ class SearchViewModel: ObservableObject {
     cancelUnifiedDebounce()
   }
 
-  /// 回到搜索页：恢复自动检索，并按当前内容补排一次。
+  /// 回到搜索页：恢复自动检索，并按当前内容补排一次。没暂停过就什么都不做，
+  /// 页面每次出现都会调它，不能借此把失败的检索自动重发一遍。
   func resumeAutoSearch() {
+    guard isAutoSearchSuspended else { return }
     isAutoSearchSuspended = false
     isComposingQuery = false
     refreshSuggestions()
@@ -819,7 +840,9 @@ class SearchViewModel: ObservableObject {
       }
       return
     }
-    let delay = unifiedSearchDebounceNanoseconds
+    let delay =
+      searchQuery == committedQuery
+      ? unifiedSearchCommitDebounceNanoseconds : unifiedSearchDebounceNanoseconds
     unifiedDebounceTask = Task { @MainActor [weak self] in
       try? await Task.sleep(nanoseconds: delay)
       guard !Task.isCancelled, let self else { return }
@@ -845,7 +868,7 @@ class SearchViewModel: ObservableObject {
     unifiedHasSearched = false
     isUnifiedSearching = false
     unifiedErrorMessage = nil
-    unifiedEmptyResultHint = nil
+    emptyResultHint = nil
   }
 
   /// 搜索失败后由用户主动重试；与自动检索共用同一条发布门禁。
@@ -886,7 +909,7 @@ class SearchViewModel: ObservableObject {
     inFlightPaginators?.cancelAll()
     inFlightPaginators = nil
     unifiedErrorMessage = nil
-    unifiedEmptyResultHint = nil
+    emptyResultHint = nil
 
     // 先在旁边把这一轮的分页器建好并拉一次，成功后才换到界面上。
     let paginators = makePaginators(query: searchQuery)
@@ -904,15 +927,13 @@ class SearchViewModel: ObservableObject {
     let personPag = paginators.person
     let sharePag = paginators.share
 
-    // 并发刷新所有分页器
-    let movieTask = Task { @MainActor in await moviePag.refresh() }
-    let tvTask = Task { @MainActor in await tvPag.refresh() }
-    let collectionTask = Task { @MainActor in await collectionPag.refresh() }
-    let personTask = Task { @MainActor in await personPag.refresh() }
+    // 并发刷新所有分页器。`startRefresh` 返回时已进入加载中；任务开始前被取消就不再发请求。
+    let movieTask = moviePag.startRefresh()
+    let tvTask = tvPag.startRefresh()
+    let collectionTask = collectionPag.startRefresh()
+    let personTask = personPag.startRefresh()
     // “订阅分享”是可选锦上添花：与核心分类并发刷新，晚到结果只填充“订阅分享”行。
-    if let sharePag {
-      Task { @MainActor in await sharePag.refresh() }
-    }
+    sharePag?.startRefresh()
     _ = await (
       movieTask.value, tvTask.value, collectionTask.value, personTask.value
     )
@@ -959,7 +980,7 @@ class SearchViewModel: ObservableObject {
       // 所以另外记一份 `displayedResultsQuery`，聚焦旧卡片时据此判断该不该进最近搜索。
       unifiedQuery = searchQuery
       // 分享是等到上限被停掉的：说清楚是超时，别把它写成“就是没有”。
-      unifiedEmptyResultHint =
+      emptyResultHint =
         shareWaitTimedOut
         ? "订阅分享没有在时限内返回，没有找到“\(searchQuery)”的其他结果"
         : "没有找到“\(searchQuery)”相关结果"
@@ -1022,14 +1043,7 @@ class SearchViewModel: ObservableObject {
     timeoutNanoseconds: UInt64?
   ) async -> Bool {
     guard let sharePaginator else { return false }
-    // 分享刷新是刚创建出来的 `Task`：还没轮到它跑时 `isLoading` 也是 false，
-    // 直接返回会把它当成“已经完成”。核心四类全空时那就是一次错的“没有找到”，
-    // 所以先让出几次执行权，等它真的开始。
-    for _ in 0..<64 {
-      if sharePaginator.isLoading || sharePaginator.isFirstLoading { break }
-      if Task.isCancelled { return false }
-      await Task.yield()
-    }
+    // 分享由 `startRefresh` 发起，发起时已同步进入加载中，这里看到的不会是“还没开始”。
     let deadline = timeoutNanoseconds.map { DispatchTime.now().uptimeNanoseconds + $0 }
     while sharePaginator.isLoading || sharePaginator.isFirstLoading {
       // 取消后 `Task.sleep` 会立刻返回，不在这里退出会变成空转。
@@ -1531,12 +1545,11 @@ actor SharedMediaFetcher {
   private func fetchUntil(targetType: String) async throws -> [MediaInfo] {
     // 首屏只取第 1 页：打字期间不再连带拉第 2 页。电影和电视剧各从这一页切分一次，
     // 之后由用户把焦点移到结果行（loadMore）再往后补。
+    // 按“这一类切过首屏没有”判断，不看页码：另一类为了找内容可能已经往后翻了几页，
+    // 这一类第一次来时缓冲里已经攒着那几页属于它的条目，直接交出去。
     var servedInitialPage = false
-    if apiPage == 0 {
-      try await fetchNextApiPage()
-      initialPageServedTargets.insert(targetType)
-      servedInitialPage = true
-    } else if apiPage == 1, !initialPageServedTargets.contains(targetType) {
+    if !initialPageServedTargets.contains(targetType) {
+      if apiPage == 0 { try await fetchNextApiPage() }
       initialPageServedTargets.insert(targetType)
       servedInitialPage = true
     }
@@ -1546,7 +1559,8 @@ actor SharedMediaFetcher {
       if !served.isEmpty { return served }
       // 首屏这一页没有这一类，不等于数据源已经耗尽。分页器拿到空批会把整行判成终页，
       // 之后再没有人会来取它，后续页里属于这一类的条目就永远漏掉了。
-      // 这里往后最多看两页：找到就返回，仍没有才让分页器判终页。
+      // 这里往后最多看 `initialLookaheadPageLimit` 页：找到就返回，仍没有才让分页器判终页。
+      // 首屏要等各分类都回来才一起换上，这几页会直接拖慢出结果；通常下一页就是空页，只多一次请求。
       var lookahead = 0
       while hasMore, lookahead < Self.initialLookaheadPageLimit {
         let pageBeforeFetch = apiPage

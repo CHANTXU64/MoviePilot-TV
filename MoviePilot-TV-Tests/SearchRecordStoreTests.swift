@@ -185,6 +185,64 @@ final class SearchRecordStoreTests: XCTestCase {
     XCTAssertEqual(store.suggestions(for: "片", profileKey: "b"), ["乙片"])
   }
 
+  /// 清除一个没有记录的账号，不能把别的账号排着的写盘一起取消掉。
+  func testClearingEmptyProfileKeepsOtherProfilesPendingFlush() async throws {
+    let store = SearchSuggestionStore(
+      storageURL: temporaryFile, flushDelayNanoseconds: 100_000_000)
+    await store.prepare()
+    store.record(["乙片"], profileKey: "b")
+    await store.clear(profileKey: "a")
+
+    try await Task.sleep(nanoseconds: 400_000_000)
+    await store.waitForPendingWrites()
+
+    let reopened = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await reopened.prepare()
+    XCTAssertEqual(reopened.suggestions(for: "乙", profileKey: "b"), ["乙片"])
+  }
+
+  /// 单纯读盘不重写文件；读盘前收下的名字合并后也要守住上限。
+  func testPrepareWithoutPendingNamesDoesNotRewriteAndPendingNamesAreTrimmed() async throws {
+    let writer = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await writer.prepare()
+    writer.record(["流浪地球"], profileKey: "p")
+    await writer.persistNow()
+
+    let reader = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await reader.prepare()
+    try FileManager.default.removeItem(at: temporaryFile)
+    try await Task.sleep(nanoseconds: 100_000_000)
+    await reader.waitForPendingWrites()
+    XCTAssertFalse(
+      FileManager.default.fileExists(atPath: temporaryFile.path), "读盘后没有新名字不该写盘")
+
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    let names = (0..<(SearchSuggestionStore.maximumCount + 5)).map { "作品\($0)" }
+    store.record(names, profileKey: "q")
+    await store.prepare()
+    XCTAssertEqual(
+      store.suggestions(
+        for: "作品", profileKey: "q", limit: SearchSuggestionStore.maximumCount + 100
+      ).count,
+      SearchSuggestionStore.maximumCount)
+  }
+
+  /// 设置页按它显示「有补全记录」：清空后这个账号必须变回没有，别的账号不受影响。
+  func testHasRecordsFollowsRecordAndClear() async {
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    XCTAssertFalse(store.hasRecords(profileKey: "a"))
+    store.record(["甲片"], profileKey: "a")
+    XCTAssertTrue(store.hasRecords(profileKey: "a"), "还没读盘时先收下的名字也算")
+
+    await store.prepare()
+    store.record(["乙片"], profileKey: "b")
+    await store.clear(profileKey: "a")
+
+    XCTAssertFalse(store.hasRecords(profileKey: "a"))
+    XCTAssertTrue(store.hasRecords(profileKey: "b"))
+    XCTAssertFalse(store.hasRecords(profileKey: nil))
+  }
+
 
   /// 本次启动没进过搜索页（补全库还没读盘）就清空：盘上该账号的记录必须真的被删掉。
   func testClearingBeforePrepareStillDeletesStoredRecords() async throws {
