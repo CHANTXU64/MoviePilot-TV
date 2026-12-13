@@ -36,6 +36,16 @@ final class PlaybackTrackSelectionTests: XCTestCase {
     }
     XCTAssertNil(map.playerID(1, kind: .subtitle))
     XCTAssertNil(map.serverIndex(external, kind: .audio))
+
+    let dvbSource = try self.source(#"""
+      {"Id":"d","Container":"ts","MediaStreams":[
+        {"Type":"Subtitle","Index":2,"Codec":"dvbsub","Language":"chi"}]}
+      """#)
+    let dvbMap = PlaybackTrackIndexMap(
+      source: dvbSource, external: [], audio: [],
+      subtitles: [PlayerTrack(id: 2, language: "zho", codec: "dvb_subtitle")])
+    XCTAssertEqual(dvbMap.playerID(2, kind: .subtitle), 2)
+    XCTAssertEqual(dvbMap.serverIndex(2, kind: .subtitle), 2)
   }
 
   func testMismatchedAndAmbiguousIndicesAreNotGuessed() throws {
@@ -117,6 +127,32 @@ final class PlaybackTrackSelectionTests: XCTestCase {
       PlayerTrack(id: 2, language: "ja", codec: "aac"),
     ]
     XCTAssertEqual(policy.audioDecision(tracks: tracks, map: .init(), selected: 1), 2)
+
+    // 记忆了带标题的解说轨或引擎标成 zh-CN 而服务器标成 chi 的音轨时，起播前按服务器可比字段唯一命中。
+    let commentary = PlayerTrack(id: 5, title: "导演解说", language: "eng", codec: "aac", isCommentary: true)
+    let commentarySource = ServerMediaSource(id: "v", container: "mkv", tracks: [
+      ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", language: "eng", title: "原声"),
+      ServerTrack(kind: .audio, serverStreamIndex: 2, position: 2, codec: "aac", language: "eng", title: "导演解说"),
+    ])
+    XCTAssertEqual(
+      TrackSelectionPolicy(source: commentarySource, memory: .init(audio: TrackFeatures(commentary)))
+        .loadPreferences().audioSourceStreamIndex, 2)
+    let ambiguousCommentarySource = ServerMediaSource(id: "v", container: "mkv", tracks: [
+      ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", language: "eng"),
+      ServerTrack(kind: .audio, serverStreamIndex: 2, position: 2, codec: "aac", language: "eng"),
+    ])
+    let untitledCommentary = PlayerTrack(id: 5, language: "eng", codec: "aac", isCommentary: true)
+    XCTAssertNil(
+      TrackSelectionPolicy(source: ambiguousCommentarySource, memory: .init(audio: TrackFeatures(untitledCommentary)))
+        .loadPreferences().audioSourceStreamIndex, "服务器无法区分的两条无标题同语轨不猜起播编号")
+
+    let zhCN = PlayerTrack(id: 9, language: "zh-CN", codec: "aac")
+    let chiSource = ServerMediaSource(id: "v", container: "mkv", tracks: [
+      ServerTrack(kind: .audio, serverStreamIndex: 3, position: 1, codec: "aac", language: "chi")
+    ])
+    XCTAssertEqual(
+      TrackSelectionPolicy(source: chiSource, memory: .init(audio: TrackFeatures(zhCN)))
+        .loadPreferences().audioSourceStreamIndex, 3)
   }
 
   func testEquallySuitableAudioDoesNotTriggerRebuild() {
@@ -179,6 +215,14 @@ final class PlaybackTrackSelectionTests: XCTestCase {
     let cantonese = PlayerTrack(id: 10, title: "粤语", language: "chi", codec: "aac")
     XCTAssertEqual(TrackSelectionPolicy(settings: .init(audio: .cantonese))
       .audioDecision(tracks: [full, cantonese], map: .init(), selected: 4), 10)
+    // 「开」模式下，哪怕强制轨字形更精确（zh-Hans），同语族的完整字幕轨（chi / zh-Hant）也优先于强制轨。
+    let genericChineseFull = PlayerTrack(id: 11, language: "chi", codec: "srt")
+    XCTAssertEqual(
+      TrackSelectionPolicy(settings: .init(subtitle: .simplified, mode: .on))
+        .subtitleDecision(tracks: [forced, genericChineseFull], map: .init()).id, 11)
+    XCTAssertEqual(
+      TrackSelectionPolicy(settings: .init(subtitle: .simplified, mode: .on))
+        .subtitleDecision(tracks: [forced, traditional], map: .init()).id, 9)
   }
 
   func testAccountAndWorkIsolationPersistenceAndLRU() throws {

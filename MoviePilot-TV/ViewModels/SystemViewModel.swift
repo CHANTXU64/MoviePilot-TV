@@ -429,8 +429,12 @@ class SystemViewModel: ObservableObject {
   }
 
   private func reloadTrackSettings() {
-    trackProfile = apiService.profileKey
-    trackSettings = TrackMemoryStore(profile: trackProfile).settings
+    reloadTrackSettings(profile: apiService.profileKey)
+  }
+
+  private func reloadTrackSettings(profile: String?) {
+    trackProfile = profile
+    trackSettings = TrackMemoryStore(profile: profile).settings
   }
 
   /// 后端版本是否支持应用内播放。
@@ -654,7 +658,12 @@ class SystemViewModel: ObservableObject {
     // 不清掉的话「已刷新 · 5 分钟前」会挂在别的会话上，看起来像刚验证过。
     apiService.$session
       .sink { [weak self] session in
-        self?.clearRefreshOutcomeIfSessionChanged(session)
+        guard let self else { return }
+        self.clearRefreshOutcomeIfSessionChanged(session)
+        let profile = self.apiService.profileKey(for: session)
+        if self.trackProfile != profile {
+          self.reloadTrackSettings(profile: profile)
+        }
       }
       .store(in: &cancellables)
 

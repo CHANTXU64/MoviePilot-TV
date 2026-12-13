@@ -59,7 +59,8 @@ nonisolated struct EmbyItem: Decodable, Sendable {
   let name: String?
   let type: String?
   let runTimeTicks: Int64?
-  /// 条目正好按花絮时长计时且响应中有版本列表时，用自动选择的正片时长算观看进度。
+  /// 条目正好按花絮时长计时且响应带了 `MediaSources`（单条读取或按外部编号找电影）时，用自动选择的正片时长算观看进度。
+  /// 整剧集列表（`/Shows/{id}/Episodes`）不拉 `MediaSources`，这里保持 nil。
   private let mainRuntimeTicks: Int64?
   /// 原样保留的用户数据（续播位置等）。剧集列表里的 `PlayCount` 恒为 0，写回观看进度以重新读取的单条条目为准
   /// （见 `EmbyServerConnection.saveWatchProgress`）。
@@ -787,7 +788,7 @@ nonisolated enum EmbyDirectPlay {
     let matching = sources.filter { $0.runTimeTicks == ticks }
     guard !matching.isEmpty, matching.allSatisfy({ $0.versionHint == .extra }),
       matching.contains(where: { (try? evaluate($0).get()) != nil }),
-      let main = try? select(from: sources).get().source, let duration = main.runTimeTicks,
+      let main = try? choose(from: sources).get().selection.source, let duration = main.runTimeTicks,
       PlaybackVersionPolicy.roles([
         (EmbyTicks.seconds(ticks), .extra), (EmbyTicks.seconds(duration), main.versionHint),
       ]).first == .extra
@@ -797,6 +798,18 @@ nonisolated enum EmbyDirectPlay {
 
   /// 自动播放跳过已确认的附加内容，再在同一剪辑内优先硬解。手动指定的版本直接走 evaluate。
   static func select(from sources: [EmbyMediaSource]) -> Result<Selection, Unsupported> {
+    choose(from: sources).map { chosen in
+      if chosen.replacedForHardware {
+        Logger.info("[Playback] 默认版本需要软件解码，改播同一剪辑的硬件解码版本 \(chosen.selection.source.id)")
+      }
+      return chosen.selection
+    }
+  }
+
+  /// 纯选版决策（不记日志），供 `select(from:)` 和条目解码时的 `mainRuntime` 共用。
+  private static func choose(
+    from sources: [EmbyMediaSource]
+  ) -> Result<(selection: Selection, replacedForHardware: Bool), Unsupported> {
     var firstReason: Unsupported?
     var playable: [Selection] = []
     for source in sources {
@@ -810,14 +823,13 @@ nonisolated enum EmbyDirectPlay {
       playable.map { ($0.source.runTimeTicks.map(EmbyTicks.seconds), $0.source.versionHint) })
     let candidates = zip(playable, roles).compactMap { $1 == .extra ? nil : $0 }
     guard let first = candidates.first else { return .failure(.noSource) }
-    guard videoDecode(of: first.source) == .software else { return .success(first) }
+    guard videoDecode(of: first.source) == .software else { return .success((first, false)) }
     let replacement = candidates.dropFirst().first {
       videoDecode(of: $0.source) == .hardware && isSameCut($0.source, as: first.source)
         && !hasLowerResolution($0.source, than: first.source) && keepsHDR($0.source, of: first.source)
     }
-    guard let replacement else { return .success(first) }
-    Logger.info("[Playback] 默认版本需要软件解码，改播同一剪辑的硬件解码版本 \(replacement.source.id)")
-    return .success(replacement)
+    guard let replacement else { return .success((first, false)) }
+    return .success((replacement, true))
   }
 
   enum VideoDecode: Equatable {

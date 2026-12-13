@@ -10,16 +10,25 @@ import XCTest
 final class ExternalSubtitleSelectionTests: XCTestCase {
   private let firstExternalID = AetherEngine.externalSubtitleTrackIDBase
 
-  func testForcedSidecarCanSwitchToFullSubtitlesAndReportsItsServerIndex() async throws {
+  func testForcedSidecarSwitchesToPreferredFullTrackAndMemorizesFullTrack() async throws {
     let server = try await SubtitleHTTPFixture.start()
     defer { server.cancel() }
     let player = AetherPlayer()
     defer { player.stop() }
+    var manual: [ManualTrackChoice] = []
+    let observation = player.observe { event, _ in
+      if case .tracksConfirmed(let choice?) = event { manual.append(choice) }
+    }
+    defer { observation.cancel() }
     let source = ServerMediaSource(id: "v", container: "mkv")
-    var video = try payload(port: server.port, tracks: [("ok", "zh")])
+    var video = try payload(port: server.port, tracks: [("forced", "zh"), ("full", "zh")])
     video.externalSubtitles = [
-      ExternalSubtitle(url: try XCTUnwrap(video.externalSubtitles.first?.url), language: "zh",
-        isForced: true, formatHint: "srt", serverStreamIndex: 7)
+      ExternalSubtitle(
+        url: try XCTUnwrap(video.externalSubtitles[0].url), language: "zh-Hans",
+        isForced: true, formatHint: "srt", serverStreamIndex: 7),
+      ExternalSubtitle(
+        url: try XCTUnwrap(video.externalSubtitles[1].url), language: "chi",
+        isForced: false, formatHint: "srt", serverStreamIndex: 8),
     ]
     player.load(video, startTime: nil, selection: TrackSelectionPolicy(source: source, settings: .init(mode: .forcedOnly)))
     let item = MediaPlayerItem(baseItem: BaseItemDto(id: "m"), source: source, player: player, startSeconds: 0)
@@ -27,12 +36,132 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
     XCTAssertEqual(item.subtitleMode, .forcedOnly)
     XCTAssertFalse(player.subtitles.forcedOnly, "独立强制轨应全量显示")
     XCTAssertEqual(player.reportedTracks.subtitle, 7)
+    XCTAssertTrue(manual.isEmpty)
+
     item.setSubtitlesEnabled(true)
+    try await waitUntil { player.selectedSubtitleTrackID == firstExternalID + 1 }
     XCTAssertEqual(item.subtitleMode, .on)
-    XCTAssertEqual(player.reportedTracks.subtitle, 7)
+    XCTAssertEqual(player.reportedTracks.subtitle, 8)
+    let fullTrack = try XCTUnwrap(player.subtitleTracks.first { $0.id == firstExternalID + 1 })
+    XCTAssertFalse(fullTrack.isForced)
+    XCTAssertEqual(manual, [.subtitle(fullTrack)], "从独立强制轨点「开」应切到完整轨并记住完整轨")
+
     item.setSubtitlesEnabled(false)
     XCTAssertEqual(item.subtitleMode, .off)
     XCTAssertEqual(player.reportedTracks.subtitle, -1)
+    XCTAssertEqual(manual, [.subtitle(fullTrack), .subtitle(nil)])
+  }
+
+  func testForcedBitmapTrackKeepsSameTrackWhenSwitchingToOn() async throws {
+    let server = try await SubtitleHTTPFixture.start()
+    defer { server.cancel() }
+    let player = AetherPlayer()
+    defer { player.stop() }
+    var manual: [ManualTrackChoice] = []
+    let observation = player.observe { event, _ in
+      if case .tracksConfirmed(let choice?) = event { manual.append(choice) }
+    }
+    defer { observation.cancel() }
+    let source = ServerMediaSource(id: "v", container: "mkv")
+    var video = try payload(port: server.port, tracks: [("bitmap", "zh", "sup")])
+    video.externalSubtitles = [
+      ExternalSubtitle(
+        url: try XCTUnwrap(video.externalSubtitles.first?.url), language: "zh",
+        isForced: false, formatHint: "sup", serverStreamIndex: 9)
+    ]
+    player.load(video, startTime: nil, selection: TrackSelectionPolicy(source: source, settings: .init(mode: .forcedOnly)))
+    let item = MediaPlayerItem(baseItem: BaseItemDto(id: "m"), source: source, player: player, startSeconds: 0)
+    try await waitUntil { player.isPlaybackReady && player.selectedSubtitleTrackID == firstExternalID }
+    XCTAssertEqual(item.subtitleMode, .forcedOnly)
+    XCTAssertTrue(player.subtitles.forcedOnly, "完整 PGS 轨在仅强制模式下只显示强制画面")
+    XCTAssertEqual(player.reportedTracks.subtitle, 9)
+
+    item.setSubtitlesEnabled(true)
+    XCTAssertEqual(player.selectedSubtitleTrackID, firstExternalID)
+    XCTAssertEqual(item.subtitleMode, .on)
+    XCTAssertFalse(player.subtitles.forcedOnly, "切到「开」应去掉强制画面过滤，沿用同一条完整轨")
+    XCTAssertEqual(player.reportedTracks.subtitle, 9)
+    let bitmapTrack = try XCTUnwrap(player.subtitleTracks.first { $0.id == firstExternalID })
+    XCTAssertEqual(manual, [.subtitle(bitmapTrack)])
+  }
+
+  func testSwitchingToOnWhileLoneForcedSidecarIsLoadingConfirmsAsOn() async throws {
+    let server = try await SubtitleHTTPFixture.start()
+    defer { server.cancel() }
+    server.setDelayMilliseconds(120, for: "forced.srt")
+    let player = AetherPlayer()
+    defer { player.stop() }
+    var confirmed: [ManualTrackChoice?] = []
+    let observation = player.observe { event, _ in
+      if case .tracksConfirmed(let choice) = event { confirmed.append(choice) }
+    }
+    defer { observation.cancel() }
+    let source = ServerMediaSource(id: "v", container: "mkv")
+    var video = try payload(port: server.port, tracks: [("forced", "zh")])
+    video.externalSubtitles = [
+      ExternalSubtitle(
+        url: try XCTUnwrap(video.externalSubtitles.first?.url), language: "zh",
+        isForced: true, formatHint: "srt", serverStreamIndex: 7)
+    ]
+    player.load(video, startTime: nil, selection: TrackSelectionPolicy(source: source, settings: .init(mode: .forcedOnly)))
+    let item = MediaPlayerItem(baseItem: BaseItemDto(id: "m"), source: source, player: player, startSeconds: 0)
+    try await waitUntil { player.isPlaybackReady && player.loadingSubtitleTrackID == firstExternalID }
+    XCTAssertEqual(item.subtitleMode, .forcedOnly)
+
+    item.setSubtitlesEnabled(true)
+    XCTAssertEqual(item.subtitleMode, .on, "外挂强制轨加载中点「开」不能被静默忽略")
+    try await waitUntil { player.selectedSubtitleTrackID == firstExternalID }
+    let forcedTrack = try XCTUnwrap(player.subtitleTracks.first { $0.id == firstExternalID })
+    XCTAssertEqual(confirmed, [.subtitle(forcedTrack)], "初次确认前手动完成选轨时只发一次切轨确认，不连发重复 TimeUpdate")
+    XCTAssertEqual(player.reportedTracks.subtitle, 7)
+  }
+
+  func testExternalSubtitleReloadDuringAudioCorrectionAndSwitchKeepsSubtitleIndex() async throws {
+    let server = try await SubtitleHTTPFixture.start()
+    defer { server.cancel() }
+    server.setDelayMilliseconds(120, for: "ok.srt")
+    let player = AetherPlayer()
+    defer { player.stop() }
+    var confirmed: [(ManualTrackChoice?, PlaybackTrackIndices)] = []
+    let observation = player.observe { event, _ in
+      if case .tracksConfirmed(let choice) = event {
+        confirmed.append((choice, player.reportedTracks))
+      }
+    }
+    defer { observation.cancel() }
+
+    let port = try XCTUnwrap(server.port)
+    let video = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "track-selection", withExtension: "mkv"))
+    let subtitleURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port.rawValue)/ok.srt"))
+    let source = ServerMediaSource(
+      id: "v", container: "mkv",
+      tracks: [
+        ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", language: "eng", isDefault: true),
+        ServerTrack(kind: .audio, serverStreamIndex: 2, position: 2, codec: "aac", language: "jpn"),
+        ServerTrack(kind: .subtitle, serverStreamIndex: 3, position: 3, codec: "srt", language: "eng", isDefault: true),
+      ],
+      defaultAudioStreamIndex: 2, defaultSubtitleStreamIndex: 3)
+    let payload = PlaybackPayload(
+      media: .url(video),
+      externalSubtitles: [ExternalSubtitle(url: subtitleURL, language: "zh-Hans", formatHint: "srt", serverStreamIndex: 7)])
+    let policy = TrackSelectionPolicy(
+      source: source, settings: TrackSettings(audio: .french, subtitle: .simplified, mode: .on))
+    player.load(payload, startTime: nil, selection: policy)
+
+    try await waitUntil { !confirmed.isEmpty && player.selectedSubtitleTrackID == firstExternalID }
+    XCTAssertEqual(confirmed.count, 1)
+    XCTAssertNil(confirmed[0].0)
+    XCTAssertEqual(confirmed[0].1, PlaybackTrackIndices(audio: 2, subtitle: 7), "初次确认必须等外挂重载落定，不能丢字幕序号")
+
+    let item = MediaPlayerItem(baseItem: BaseItemDto(id: "m"), source: source, player: player, startSeconds: 0)
+    item.selectedAudioStreamIndex = 1
+    try await waitUntil { confirmed.count >= 2 && player.selectedSubtitleTrackID == firstExternalID }
+    XCTAssertEqual(confirmed.count, 2)
+    guard case .audio(let switched)? = confirmed[1].0 else {
+      return XCTFail("手动切音轨应上报 AudioTrackChange")
+    }
+    XCTAssertEqual(switched.id, 1)
+    XCTAssertEqual(confirmed[1].1, PlaybackTrackIndices(audio: 1, subtitle: 7), "切音轨时外挂字幕仍在重载也不能漏报已确认字幕")
   }
 
   func testAutomaticHTTPFailureFallsBackToEmbeddedDefault() async throws {
@@ -231,6 +360,7 @@ private final class SubtitleHTTPFixture: @unchecked Sendable {
   private let listener: NWListener
   private let lock = NSLock()
   private var failOK = false
+  private var delaysMilliseconds: [String: Int] = [:]
 
   var port: NWEndpoint.Port? { listener.port }
 
@@ -244,14 +374,27 @@ private final class SubtitleHTTPFixture: @unchecked Sendable {
     failOK = value
   }
 
+  func setDelayMilliseconds(_ ms: Int, for file: String) {
+    lock.lock()
+    defer { lock.unlock() }
+    delaysMilliseconds[file] = ms
+  }
+
   func cancel() {
     listener.cancel()
   }
 
-  private func shouldServeOK() -> Bool {
+  private func shouldServe(_ file: String) -> Bool {
     lock.lock()
     defer { lock.unlock() }
-    return !failOK
+    if file == "ok.srt" { return !failOK }
+    return file == "forced.srt" || file == "full.srt"
+  }
+
+  private func delayMilliseconds(for file: String) -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return delaysMilliseconds[file] ?? 0
   }
 
   /// 本机 HTTP 替身，播放器的 FFmpeg 请求不会经过 XCTest 的 URLProtocol。
@@ -266,11 +409,21 @@ private final class SubtitleHTTPFixture: @unchecked Sendable {
       connection.start(queue: queue)
       connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, _ in
         let request = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-        let success = request.hasPrefix("GET /ok.srt ") && (currentFixture?.shouldServeOK() ?? false)
+        let path = request.split(separator: " ").dropFirst().first.map(String.init) ?? ""
+        let file = path.hasPrefix("/") ? String(path.dropFirst()) : path
+        let success = currentFixture?.shouldServe(file) ?? false
+        let delay = currentFixture?.delayMilliseconds(for: file) ?? 0
         let status = success ? "200 OK" : "404 Not Found"
         let body = success ? "1\n00:00:04,000 --> 00:00:05,500\nExternal fixture\n" : ""
         let response = "HTTP/1.1 \(status)\r\nContent-Type: text/plain\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
-        connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
+        let send = {
+          connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
+        }
+        if delay > 0 {
+          queue.asyncAfter(deadline: .now() + .milliseconds(delay), execute: send)
+        } else {
+          send()
+        }
       }
     }
     listener.start(queue: queue)

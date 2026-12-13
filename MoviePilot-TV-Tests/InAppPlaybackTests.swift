@@ -682,31 +682,37 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(try EmbyDirectPlay.select(from: Array(info.mediaSources[2...3])).get().source.id, "part")
     XCTAssertEqual(PlaybackVersionPolicy.Hint(name: "PART 2 - Extra", container: "mkv"), .part)
     XCTAssertEqual(PlaybackVersionPolicy.Hint(name: "正片", container: "mkv", path: "/extras/Film.mkv"), .ordinary)
+    XCTAssertEqual(PlaybackVersionPolicy.Hint(name: "幕后花絮", container: "mkv"), .extra)
+    XCTAssertEqual(PlaybackVersionPolicy.Hint(name: "官方预告", container: "mkv"), .extra)
+    XCTAssertEqual(PlaybackVersionPolicy.Hint(name: "终极预告片", container: "mkv"), .extra)
+    XCTAssertEqual(PlaybackVersionPolicy.Hint(name: "花絮特辑", container: "mkv"), .extra)
+    XCTAssertEqual(
+      PlaybackVersionPolicy.Hint(name: "1080p", container: "mkv", path: "/media/电影名-制作花絮.mkv"), .extra)
+    XCTAssertEqual(
+      PlaybackVersionPolicy.Hint(name: "Extraordinary", container: "mkv", path: "/media/Sampler.mkv"), .ordinary)
     XCTAssertEqual(PlaybackVersionPolicy.roles([(60, .extra), (120, .ordinary)]), [.regular, .regular])
     XCTAssertEqual(PlaybackVersionPolicy.roles([(5, .extra), (120, .extra)]), [.regular, .regular])
     XCTAssertEqual(PlaybackVersionPolicy.roles([(0, .extra), (120, .ordinary)]), [.regular, .regular])
   }
 
-  func testItemUsingTrailerDurationKeepsMainMovieAndEpisodeResumePosition() throws {
+  func testItemUsingTrailerDurationKeepsMainMovieResumePosition() throws {
     let raw = #"""
-      {"Id":"e1","Type":"Episode","ParentIndexNumber":1,"IndexNumber":1,"RunTimeTicks":7200000000,
+      {"Id":"m1","Type":"Movie","RunTimeTicks":7200000000,
         "UserData":{"PlaybackPositionTicks":27000000000},"MediaSources":[
-        {"Id":"short","Name":"花絮","Container":"mkv","RunTimeTicks":7200000000},
+        {"Id":"short","Name":"幕后花絮","Container":"mkv","RunTimeTicks":7200000000},
         {"Id":"main","Name":"正片","Container":"mkv","RunTimeTicks":72000000000}]}
       """#
     let item = try decode(EmbyItem.self, raw).serverItem()
     XCTAssertEqual(item.runtimeSeconds, 7200)
     XCTAssertEqual(PlaybackResumePolicy.progressFraction(
       positionSeconds: item.resumePositionSeconds, durationSeconds: item.runtimeSeconds), 0.375)
-    let next = ServerMediaItem(id: "e2", kind: .episode, seasonNumber: 1, episodeNumber: 2)
-    XCTAssertEqual(PlaybackEpisodeProgress.upNext(in: [item, next])?.episode.id, "e1")
-    let unmarked = try decode(EmbyItem.self, raw.replacingOccurrences(of: "花絮", with: "1080p")).serverItem()
+    let unmarked = try decode(EmbyItem.self, raw.replacingOccurrences(of: "幕后花絮", with: "1080p")).serverItem()
     XCTAssertEqual(unmarked.runtimeSeconds, 720, "不确定是不是花絮时不能用最长版本替换条目时长")
     let ambiguous = raw.replacingOccurrences(
       of: #"{"Id":"main""#,
       with: #"{"Id":"clip","Name":"剪辑版","Container":"mkv","RunTimeTicks":7200000000},{"Id":"main""#)
     XCTAssertEqual(try decode(EmbyItem.self, ambiguous).serverItem().runtimeSeconds, 720, "同片长还有普通版本时保持条目时长")
-    let remote = raw.replacingOccurrences(of: #""Name":"花絮""#, with: #""Name":"花絮","Protocol":"Http""#)
+    let remote = raw.replacingOccurrences(of: #""Name":"幕后花絮""#, with: #""Name":"幕后花絮","Protocol":"Http""#)
     XCTAssertEqual(try decode(EmbyItem.self, remote).serverItem().runtimeSeconds, 720, "不可播花絮不参与判断")
   }
 
@@ -2338,6 +2344,29 @@ final class PlaybackCoordinatorTests: XCTestCase {
     PlaybackURLProtocol.stub.configure { $0.items["lan.playback-tests.local|m1"] = Self.movie(positionSeconds: 0) }
     let unwatched = await coordinator.movieProgress(for: .serverItem(serverName: "emby", itemID: "m1"))
     XCTAssertNil(unwatched, "没看过不画进度条")
+  }
+
+  func testMovieProgressViaProviderSearchRequestsMediaSourcesAndUsesMainRuntime() async throws {
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: "lan.playback-tests.local"))]"
+      $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+      $0.providerSearch = [
+        "lan.playback-tests.local|tmdb.555": #"""
+          {"Id":"m1","Type":"Movie","ProviderIds":{"Tmdb":"555"},"RunTimeTicks":7200000000,
+            "UserData":{"PlaybackPositionTicks":27000000000},"MediaSources":[
+            {"Id":"extra","Name":"幕后花絮","Container":"mkv","RunTimeTicks":7200000000},
+            {"Id":"main","Name":"正片","Container":"mkv","RunTimeTicks":72000000000}]}
+          """#
+      ]
+    }
+    let coordinator = makeCoordinator(makeService())
+    let expected = LibraryItemExpectation(media: MediaInfo(tmdb_id: 555, type: "电影"))
+    let progress = await coordinator.movieProgress(for: .libraryItem(itemID: "m1", expected: expected, owner: "emby"))
+    XCTAssertEqual(progress, 0.375, "按外部编号查找电影也要带 MediaSources，花絮排首位时用正片片长算进度")
+    let search = try XCTUnwrap(PlaybackURLProtocol.stub.requests().first { $0.url.path.hasSuffix("/Items") })
+    let fields = URLComponents(url: search.url, resolvingAgainstBaseURL: false)?
+      .queryItems?.first { $0.name == "Fields" }?.value?.split(separator: ",") ?? []
+    XCTAssertTrue(fields.contains("MediaSources"))
   }
 
   func testSeriesWithoutPlayableEpisodesExplains() async {

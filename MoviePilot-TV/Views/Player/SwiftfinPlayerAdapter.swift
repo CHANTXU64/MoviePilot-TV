@@ -849,8 +849,11 @@ final class MediaPlayerItem {
 
   func setSubtitlesEnabled(_ enabled: Bool) {
     guard canSelectTracks, enabled != subtitlesRequested || (enabled && subtitleMode == .forcedOnly) else { return }
-    var index = subtitleTrackIndex(secondary: false)
     if enabled {
+      let current = subtitleTrackIndex(secondary: false)
+      var index = subtitleMode == .forcedOnly
+        ? (player.fullSubtitleTrackID(fallback: current >= 0 ? current : nil) ?? -1)
+        : current
       if index < 0 { index = defaultSubtitleTrackIndex }
       disabledSubtitleTrackIndex = nil
       selectSubtitle(index)

@@ -283,13 +283,19 @@ final class AetherPlayer {
   private(set) var subtitleMode: TrackSettings.Mode = .off
   @ObservationIgnored private var selection = TrackSelectionPolicy()
   @ObservationIgnored private var trackMap = PlaybackTrackIndexMap()
-  @ObservationIgnored private var pendingAudio: (id: Int, manual: Bool)?
+  @ObservationIgnored private var pendingAudio: PendingAudio?
   @ObservationIgnored private var didConfirmInitialTracks = false
   @ObservationIgnored private(set) var loadReturnedAt: ContinuousClock.Instant?
   @ObservationIgnored private(set) var firstFrameAt: ContinuousClock.Instant?
   @ObservationIgnored private var subtitleIntent: SubtitleIntent = .automatic(excluding: [])
   @ObservationIgnored private var subtitleLoadID: UUID?
   @ObservationIgnored private(set) var lastConfirmedSubtitleTrackID: Int?
+
+  private struct PendingAudio {
+    let id: Int
+    let manual: Bool
+    var sawLoading = false
+  }
 
   private enum SubtitleIntent {
     case automatic(excluding: Set<Int>)
@@ -589,25 +595,43 @@ final class AetherPlayer {
 
   /// 只有菜单走手动入口。换音轨需要异步重建，不能把请求编号直接当成已选。
   func selectAudioTrack(_ id: Int) {
-    guard engine?.videoRoute != .remoteBypass, audioTracks.contains(where: { $0.id == id }) else { return }
-    pendingAudio = (id, true)
-    engine?.selectAudioTrack(index: id)
+    guard let engine, engine.videoRoute != .remoteBypass, audioTracks.contains(where: { $0.id == id }) else { return }
+    if id == selectedAudioTrackID, pendingAudio == nil { return }
+    pendingAudio = PendingAudio(id: id, manual: true)
+    engine.selectAudioTrack(index: id)
   }
 
   private func confirmAudioIfReady() {
     guard returnedLoadGeneration == generation, isPlaybackReady else { return }
-    if let pendingAudio {
-      guard pendingAudio.id == selectedAudioTrackID,
-        let track = audioTracks.first(where: { $0.id == pendingAudio.id }) else { return }
-      self.pendingAudio = nil
-      if pendingAudio.manual { events.send((.tracksConfirmed(.audio(track)), generation)) }
+    if let pending = pendingAudio {
+      if pending.id == selectedAudioTrackID,
+        let track = audioTracks.first(where: { $0.id == pending.id })
+      {
+        pendingAudio = nil
+        if pending.manual {
+          if canConfirmInitialTracks { didConfirmInitialTracks = true }
+          events.send((.tracksConfirmed(.audio(track)), generation))
+          return
+        }
+      } else if pending.sawLoading {
+        // 引擎完成重建后回落到另一条音轨：结束等待、不写记忆，后续上报按实际音轨发送。
+        pendingAudio = nil
+      } else {
+        return
+      }
     }
     confirmInitialTracksIfReady()
   }
 
-  private func confirmInitialTracksIfReady() {
+  private var canConfirmInitialTracks: Bool {
     guard !didConfirmInitialTracks, returnedLoadGeneration == generation, pendingAudio == nil,
-      isPlaybackReady, case .settled = subtitleIntent else { return }
+      isPlaybackReady, loadingSubtitleTrackID == nil, case .settled = subtitleIntent
+    else { return false }
+    return true
+  }
+
+  private func confirmInitialTracksIfReady() {
+    guard canConfirmInitialTracks else { return }
     didConfirmInitialTracks = true
     events.send((.tracksConfirmed(nil), generation))
   }
@@ -620,15 +644,31 @@ final class AetherPlayer {
       indices.audio = trackMap.serverIndex(selectedAudioTrackID, kind: .audio)
     }
     if case .settled = subtitleIntent {
-      indices.subtitle = subtitleMode == .off ? -1 : trackMap.serverIndex(selectedSubtitleTrackID, kind: .subtitle)
+      // 音轨重建或回前台重载已生效的外挂字幕期间保留上次已确认的轨道，避免切音轨上报漏掉字幕序号。
+      let activeSubtitle = selectedSubtitleTrackID
+        ?? (loadingSubtitleTrackID != nil ? lastConfirmedSubtitleTrackID : nil)
+      indices.subtitle = subtitleMode == .off ? -1 : trackMap.serverIndex(activeSubtitle, kind: .subtitle)
     }
     return indices
   }
 
+  /// 从「仅强制」切到「开」时要启用的字幕轨：
+  /// 用完整图片轨过滤强制画面时保留当前轨（去掉过滤）；当前是独立强制轨时，按「开」的规则重新挑首选语言的完整轨。
+  func fullSubtitleTrackID(fallback: Int?) -> Int? {
+    if subtitles.forcedOnly {
+      return selectedSubtitleTrackID ?? loadingSubtitleTrackID ?? fallback
+    }
+    var full = selection
+    full.settings.mode = .on
+    full.memory.subtitle = nil
+    return full.subtitleDecision(tracks: subtitleTracks, map: trackMap).id ?? fallback
+  }
+
   /// 手动选字幕失败时，连同上一次的强制字幕过滤方式一起恢复。
   func selectSubtitleTrack(_ id: Int?) {
-    guard let engine, id != loadingSubtitleTrackID || id == nil else { return }
+    guard let engine else { return }
     if let id {
+      guard id != loadingSubtitleTrackID || subtitleMode == .forcedOnly else { return }
       guard subtitleTracks.contains(where: { $0.id == id }) else { return }
       if case .manual(_, let restore, let mode, let filter) = subtitleIntent {
         subtitleIntent = .manual(id: id, restore: restore, mode: mode, filter: filter)
@@ -640,23 +680,27 @@ final class AetherPlayer {
       if selectedSubtitleTrackID == id {
         subtitles.forcedOnly = false
         confirmSubtitle(id)
+      } else if loadingSubtitleTrackID == id {
+        subtitles.forcedOnly = false
       } else {
         engine.selectSubtitleTrack(index: id)
         subtitles.forcedOnly = false
       }
     } else {
-      closeSubtitles(on: engine)
+      closeSubtitles(on: engine, confirmInitial: false)
+      if canConfirmInitialTracks { didConfirmInitialTracks = true }
       events.send((.tracksConfirmed(.subtitle(nil)), generation))
     }
   }
 
-  private func closeSubtitles(on engine: AetherEngine) {
+  private func closeSubtitles(on engine: AetherEngine, confirmInitial: Bool = true) {
     subtitleIntent = .settled
     subtitleMode = .off
+    loadingSubtitleTrackID = nil
     lastConfirmedSubtitleTrackID = nil
     engine.clearSubtitle()
     subtitles.forcedOnly = false
-    confirmInitialTracksIfReady()
+    if confirmInitial { confirmInitialTracksIfReady() }
   }
 
   private func resetTrackSelection() {
@@ -702,13 +746,15 @@ final class AetherPlayer {
     selectedSubtitleTrackID = id
     lastConfirmedSubtitleTrackID = id
     if case .manual(let requested, _, _, _) = subtitleIntent, requested == id,
-      let track = subtitleTracks.first(where: { $0.id == id }) {
+      let track = subtitleTracks.first(where: { $0.id == id })
+    {
       subtitleIntent = .settled
+      if canConfirmInitialTracks { didConfirmInitialTracks = true }
       events.send((.tracksConfirmed(.subtitle(track)), generation))
     } else {
       subtitleIntent = .settled
+      confirmInitialTracksIfReady()
     }
-    confirmInitialTracksIfReady()
   }
 
   private func subtitleLoadingDidChange(_ isLoading: Bool, on engine: AetherEngine) {
@@ -950,6 +996,7 @@ final class AetherPlayer {
         reportFailure(Self.failure(engine?.errorInfo, message: message), generation: generation)
       }
     }
+    if next == .loading, pendingAudio != nil { pendingAudio?.sawLoading = true }
     setStatus(next)
     if pendingAudio != nil || !didConfirmInitialTracks { scheduleUpdate() }
   }
@@ -970,7 +1017,7 @@ final class AetherPlayer {
     if pendingAudio == nil, engine.videoRoute != .remoteBypass,
       let id = selection.audioDecision(tracks: audioTracks, map: trackMap, selected: selectedAudioTrackID),
       id != selectedAudioTrackID {
-      pendingAudio = (id, false)
+      pendingAudio = PendingAudio(id: id, manual: false)
       engine.selectAudioTrack(index: id)
     }
     returnedLoadGeneration = loadGeneration

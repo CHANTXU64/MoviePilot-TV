@@ -61,12 +61,13 @@ nonisolated struct TrackFeatures: Codable, Equatable, Sendable {
     case "dvdsub", "dvd_subtitle", "vobsub": "dvd"
     case "vtt", "webvtt": "vtt"
     case "ssa", "ass": "ass"
+    case "dvbsub", "dvb_subtitle": "dvb"
     case "dca", "dts": "dts"
     default: name.lowercased()
     }
   }
 
-  var isBitmap: Bool { ["pgs", "dvd", "dvb_subtitle", "dvbsub", "xsub"].contains(codec) }
+  var isBitmap: Bool { ["pgs", "dvd", "dvb", "xsub"].contains(codec) }
   var supportsForcedCues: Bool { codec == "pgs" || codec == "dvd" }
 
   /// 服务器可能只给中文，文件里却有脚本或地区。已明确且冲突的脚本不能互配。
@@ -75,6 +76,11 @@ nonisolated struct TrackFeatures: Codable, Equatable, Sendable {
     return language == other.language
       || (language == "zh" && other.language?.hasPrefix("zh-") == true)
       || (other.language == "zh" && language?.hasPrefix("zh-") == true)
+  }
+
+  /// 仅比较服务器轨道与引擎轨道双方都能提供的字段（Emby 不给解说、口述影像标记）。
+  func matchesServerTrack(_ other: Self) -> Bool {
+    corresponds(to: other) && title == other.title && forced == other.forced && hearingImpaired == other.hearingImpaired
   }
 }
 
@@ -134,13 +140,9 @@ nonisolated struct PlaybackTrackIndexMap: Equatable, Sendable {
         result[index] = target.id
         continue
       }
-      // Emby 不给解说、口述影像标记。回查时只比较两边都能提供的字段。
-      func same(_ a: TrackFeatures, _ b: TrackFeatures) -> Bool {
-        a.corresponds(to: b) && a.title == b.title && a.forced == b.forced && a.hearingImpaired == b.hearingImpaired
-      }
-      let exact = matches.filter { same(feature, $0.1) }
+      let exact = matches.filter { feature.matchesServerTrack($0.1) }
       guard exact.count == 1, let (target, actual) = exact.first,
-        server.filter({ same(actual, $0.1) }).count == 1 else { continue }
+        server.filter({ actual.matchesServerTrack($0.1) }).count == 1 else { continue }
       result[index] = target.id
     }
     return result

@@ -211,7 +211,8 @@ struct EmbyClient {
 
   /// 按外部编号找条目（`AnyProviderIdEquals`，如 `tmdb.12345`），返回的是这台服务器自己的条目 ID。
   /// 不认识这个参数的服务器会返回不相干的条目，调用方须再核对返回条目的类型和编号。
-  /// 详情页起播时找到的条目直接拿去播，所以和单条读取一样带上简介、首播日期，MoviePilot 缺这些时播放界面用它们。
+  /// 详情页起播和电影进度查询都用它找到服务器条目：带上简介、首播日期和版本列表，
+  /// MoviePilot 缺展示信息时用前两项，花絮排首位时靠版本列表取回正片片长。
   func items(
     withAnyProviderID keys: [String], type: String?, userID: String, timeout: TimeInterval? = nil
   ) async throws -> [EmbyItem] {
@@ -222,7 +223,7 @@ struct EmbyClient {
           "Recursive": "true",
           "AnyProviderIdEquals": keys.joined(separator: ","),
           "IncludeItemTypes": type,
-          "Fields": "ProviderIds,Overview,PremiereDate",
+          "Fields": "ProviderIds,Overview,PremiereDate,MediaSources",
           "Limit": "20",
         ]),
       timeout: timeout)

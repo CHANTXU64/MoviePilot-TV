@@ -162,15 +162,18 @@ extension SystemSessionBehaviorTests {
     let pendingClear = service.sessionSnapshot()
 
     login(2)
-    viewModel.reloadPlaybackSettings()
-    XCTAssertEqual(viewModel.trackSettings, TrackSettings())
+    XCTAssertEqual(viewModel.trackSettings, TrackSettings(), "切换账号后设置应随会话自动切换，不必等重进播放页")
+    viewModel.setTrackSetting(\.audio, to: .japanese)
     let b = TrackMemoryStore(profile: try XCTUnwrap(service.profileKey))
-    defer { b.clear() }
+    defer {
+      b.clear()
+      UserDefaults.standard.removeObject(forKey: "playback.trackSettings.\(service.baseURL)|user:2")
+    }
+    XCTAssertEqual(b.settings.audio, .japanese)
     b.remember(.subtitle(nil), for: key)
     viewModel.clearTrackMemory(for: pendingClear)
     XCTAssertEqual(b.memory(for: key).subtitle, .off)
     login(1)
-    viewModel.reloadPlaybackSettings()
     XCTAssertEqual(viewModel.trackSettings, TrackSettings(audio: .cantonese, subtitle: .traditional, mode: .forcedOnly))
     viewModel.clearTrackMemory(for: pendingClear)
     XCTAssertEqual(a.memory(for: key).subtitle, .off, "A → B → A 后旧确认已失效")

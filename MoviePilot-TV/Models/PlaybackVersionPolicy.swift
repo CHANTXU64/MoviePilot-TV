@@ -23,7 +23,7 @@ nonisolated enum PlaybackVersionPolicy {
     private static let partPattern =
       #"(?:^|[^\p{L}\d])(?:disc|disk|cd|part|pt|vol(?:ume)?)[ ._-]*\d+|第[一二三四五六七八九十\d]+[碟盘部卷]|[上中下][集部篇卷]"#
     private static let extraPattern =
-      #"(?:^|[^\p{L}\d])(?:trailers?|samples?|featurettes?|extras?|花絮|预告片?|预览片|样片)(?:$|[^\p{L}])"#
+      #"(?:^|[^\p{L}\d])(?:trailers?|samples?|featurettes?|extras?)(?:$|[^\p{L}])|花絮|预告片?|预览片|样片"#
   }
 
   enum Role: Equatable {

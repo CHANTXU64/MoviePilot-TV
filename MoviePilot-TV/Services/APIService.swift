@@ -464,6 +464,11 @@ class APIService: ObservableObject {
   var currentUser: Token? { session.currentUser }
 
   var profileKey: String? {
+    profileKey(for: session)
+  }
+
+  /// 按指定会话状态计算账号键；`$session` 的 `willSet` 回调里 `self.session` 还是旧值，须传回调给的新 `session`。
+  func profileKey(for session: APIServiceSessionState) -> String? {
     if let key = session.profileKey {
       return key
     }

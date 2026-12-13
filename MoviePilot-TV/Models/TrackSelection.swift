@@ -26,7 +26,7 @@ nonisolated struct TrackSelectionPolicy: Sendable {
     guard let source else { return options }
     let tracks = source.tracks.filter { $0.kind == .audio && !$0.isExternal }
     let remembered = memory.audio.flatMap { feature -> ServerTrack? in
-      let matches = tracks.filter { TrackFeatures($0) == feature }
+      let matches = tracks.filter { TrackFeatures($0).matchesServerTrack(feature) }
       return matches.count == 1 ? matches.first : nil
     }
     // 显式编号压过语言。只有记忆明确或完全没有语言要求时才传给引擎。
@@ -97,9 +97,9 @@ nonisolated struct TrackSelectionPolicy: Sendable {
     return feature.language.flatMap { preferred($0, in: choices, selected: selected) }
   }
 
-  /// 简繁明确标注优先，其次只标中文，最后才考虑另一种字形。国语和粤语分开。
+  /// 正常轨优先于强制/解说轨；同档位下简繁明确标注优先，其次只标中文，最后才考虑另一种字形。国语和粤语分开。
   private static func preferred(_ language: String, in choices: [Choice], selected: Int? = nil) -> Int? {
-    var best: (id: Int, rank: (Int, Int, Int, Int))?
+    var best: (id: Int, rank: (Int, Int, Int, Int, Int))?
     for choice in choices {
       let f = choice.feature
       guard let tag = f.language else { continue }
@@ -107,10 +107,10 @@ nonisolated struct TrackSelectionPolicy: Sendable {
       if tag == language { match = 0 }
       else if tag.hasPrefix("zh") && language.hasPrefix("zh") { match = tag == "zh" || language == "zh" ? 1 : 2 }
       else { continue }
-      let role = f.commentary || f.visualImpaired ? 3 : f.forced ? 2 : f.hearingImpaired ? 1 : 0
+      let tier = f.commentary || f.visualImpaired ? 2 : f.forced ? 1 : 0
       // 同等合适的音轨沿用引擎实际选中的一条，避免只为排序差异重建播放管线。
       let tie = choice.track.id == selected ? 0 : choice.track.isDefault ? 1 : 2
-      let rank = (match, role, f.isBitmap ? 1 : 0, tie)
+      let rank = (tier, match, f.hearingImpaired ? 1 : 0, f.isBitmap ? 1 : 0, tie)
       if let best, best.rank <= rank { continue }
       best = (choice.track.id, rank)
     }
