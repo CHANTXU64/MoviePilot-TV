@@ -44,9 +44,12 @@ final class PlaybackSession: Identifiable {
 
   private var prepared: PreparedPlayback
   private var startPosition: Double
-  /// 手动切进花絮时已结束并写回正片。在同一条目的花絮之间只携带这一个返回位置。
-  private var mainPositionBeforeExtra: Double?
-  var isPlayingExtra: Bool { mainPositionBeforeExtra != nil }
+  /// 手动切进花絮时已结束并写回正片。在同一条目的花絮之间只携带这一个返回快照。
+  private var mainProgressBeforeExtra: WatchProgress?
+  /// 同条目切到更短的普通剪辑（从 0 起播）后、尚未确认实际播放前保留的正片进度快照。
+  /// 剪辑首帧前退出或切后台时用它保底，防止 0 覆盖刚写回的正片续播点；确认播出后清空。
+  private var preservedProgressBeforeReset: WatchProgress?
+  var isPlayingExtra: Bool { prepared.stream.isExtra }
   private var confirmedPosition: Double?
   private var viewingState: ViewingState = .watching
   /// 当前条目已交给播放器；换条目后等播放界面再次调用 `start()`。
@@ -74,8 +77,14 @@ final class PlaybackSession: Identifiable {
     self.trackStore = trackStore
     self.startup = startup
     self.prepared = prepared
-    mainPositionBeforeExtra = prepared.stream.isExtra ? startPosition : nil
-    self.startPosition = mainPositionBeforeExtra == nil ? startPosition : 0
+    if prepared.stream.isExtra {
+      mainProgressBeforeExtra = WatchProgress(
+        itemID: prepared.item.id, completed: false, positionSeconds: startPosition, playedAt: Date())
+      self.startPosition = 0
+    } else {
+      mainProgressBeforeExtra = nil
+      self.startPosition = startPosition
+    }
     self.reporter = reporter
   }
 
@@ -162,18 +171,20 @@ final class PlaybackSession: Identifiable {
   func replaceItem(with next: PreparedPlayback, startPosition: Double, startup: PlaybackStartup) {
     guard !isStopped else { return }
     let sameItem = next.item.id == item.id && next.connection.serverName == connection.serverName
-    let savedPosition = sameItem ? mainPositionBeforeExtra : nil
-    let returnPosition = savedPosition ?? (sameItem ? currentSeconds : 0)
+    let saved = sameItem ? (mainProgressBeforeExtra ?? preservedProgressBeforeReset) : nil
+    let currentProgress = sameItem && !isPlayingExtra ? watchProgress(at: currentSeconds) : nil
+    let preserved = saved ?? currentProgress
     endCurrentItem()
     player?.handOverForItemReplacement()
     loggedEngineMessages = 0
     self.startup = startup
     prepared = next
-    mainPositionBeforeExtra = next.stream.isExtra ? returnPosition : nil
-    let position = savedPosition ?? startPosition
+    mainProgressBeforeExtra = next.stream.isExtra ? preserved : nil
+    let position = saved?.positionSeconds ?? startPosition
     // 普通版本之间沿用播放位置；切到更短的剪辑时不能用超出片长的位置起播和写回。
     let exceedsDuration = next.stream.source.runtimeSeconds.map { $0 > 0 && position >= $0 } ?? false
     self.startPosition = isPlayingExtra || exceedsDuration ? 0 : position
+    preservedProgressBeforeReset = !isPlayingExtra && sameItem && exceedsDuration ? preserved : nil
     confirmedPosition = nil
     viewingState = .watching
     lastReportedPause = false
@@ -199,8 +210,10 @@ final class PlaybackSession: Identifiable {
     isItemLoaded = false
     guard !isPlayingExtra else { return }
     let position = currentSeconds
+    // 短剪辑尚未确认出帧就退出时，仍发 Stopped(0) 结束播放会话，但写回切入前的正片进度，避免 Emby 清零续播点。
+    let progress = preservedProgressBeforeReset ?? watchProgress(at: position)
     let ending = EndedItem(
-      stream: prepared.stream, positionSeconds: position, progress: watchProgress(at: position),
+      stream: prepared.stream, positionSeconds: position, progress: progress,
       tracks: player?.reportedTracks ?? .init())
     let connection = prepared.connection
     reporter.enqueue(.finish, for: reportedItem) { await Self.finishItem(ending, connection: connection) }
@@ -208,7 +221,7 @@ final class PlaybackSession: Identifiable {
 
   /// 不结束播放，只写回当前条目的观看进度（App 离开前台时）。
   func saveProgress() {
-    guard !isStopped, isItemLoaded, !isPlayingExtra else { return }
+    guard !isStopped, isItemLoaded, !isPlayingExtra, preservedProgressBeforeReset == nil else { return }
     let progress = watchProgress(at: currentSeconds)
     let connection = prepared.connection
     reporter.enqueue(.saveProgress, for: reportedItem) {
@@ -252,6 +265,7 @@ final class PlaybackSession: Identifiable {
       viewingState = .watching
     }
     confirmedPosition = position
+    preservedProgressBeforeReset = nil
   }
 
   // MARK: - 播放器

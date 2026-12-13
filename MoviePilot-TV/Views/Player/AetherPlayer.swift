@@ -646,9 +646,8 @@ final class AetherPlayer {
       indices.audio = trackMap.serverIndex(selectedAudioTrackID, kind: .audio)
     }
     if case .settled = subtitleIntent {
-      // 音轨重建或回前台重载已生效的外挂字幕期间保留上次已确认的轨道，避免切音轨上报漏掉字幕序号。
-      let activeSubtitle = selectedSubtitleTrackID
-        ?? (loadingSubtitleTrackID != nil ? lastConfirmedSubtitleTrackID : nil)
+      // 引擎重建（换音轨、回前台、调音频偏移）及外挂重载期间保留上次已确认的轨道，避免暂停、切轨或退出上报漏掉字幕序号。
+      let activeSubtitle = selectedSubtitleTrackID ?? lastConfirmedSubtitleTrackID
       indices.subtitle = subtitleMode == .off ? -1 : trackMap.serverIndex(activeSubtitle, kind: .subtitle)
     }
     return indices
@@ -732,8 +731,9 @@ final class AetherPlayer {
       confirmSubtitle(id)
     } else {
       selectedSubtitleTrackID = nil
-      // 引擎重建管线（换音轨、调音频偏移、回前台）时会先清掉激活轨再自动重选，期间保留上次已确认的轨道。
-      if status != .loading { lastConfirmedSubtitleTrackID = nil }
+      // 回前台和调音频偏移的引擎重载会先经 stopInternal 清空激活轨再切到 .loading，不能用 status 判断；
+      // 显式关闭和新载入已由 closeSubtitles / resetTrackSelection 清理。
+      if subtitleMode == .off { lastConfirmedSubtitleTrackID = nil }
     }
   }
 

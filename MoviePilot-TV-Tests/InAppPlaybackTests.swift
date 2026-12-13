@@ -3355,6 +3355,110 @@ final class PlaybackCoordinatorTests: XCTestCase {
     coordinator.endCurrentSession()
     await reporter.waitForQueued()
     XCTAssertTrue(requestPaths(after: beforeExit).isEmpty, "退出花絮不再发停止或写回正片")
+
+    // 跨条目切入花絮片源（无同条目正片快照）时，isPlayingExtra 仍以当前片源为准，不记进度也不写选轨记忆。
+    let crossItemSession = try await startEpisodeSession(coordinator, playbackInfo: #"""
+      {"MediaSources":[{"Id":"main","Name":"正片","Container":"mkv","RunTimeTicks":72000000000}]}
+      """#)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["lan.playback-tests.local|e2"] =
+        #"{"Id":"e2","Type":"Episode","SeriesId":"s1","UserData":{"Played":false,"PlayCount":0}}"#
+      $0.playbackInfo = #"""
+        {"MediaSources":[
+          {"Id":"main2","Name":"正片","Container":"mkv","RunTimeTicks":72000000000},
+          {"Id":"x2","Name":"花絮","Container":"mkv","RunTimeTicks":3000000000}]}
+        """#
+    }
+    coordinator.switchItem(to: "e2", mediaSourceID: "x2", startPosition: 45, in: crossItemSession)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(crossItemSession.item.id, "e2")
+    XCTAssertEqual(crossItemSession.mediaSource.id, "x2")
+    XCTAssertTrue(crossItemSession.isPlayingExtra)
+    XCTAssertEqual(crossItemSession.startSeconds, 0)
+    XCTAssertNil(crossItemSession.trackKey)
+    let beforeCrossExtra = PlaybackURLProtocol.stub.requests().count
+    crossItemSession.itemDidLoadForTesting()
+    crossItemSession.saveProgress()
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+    XCTAssertTrue(requestPaths(after: beforeCrossExtra).isEmpty, "跨条目切入花絮同样不得上报开始、停止或写回进度")
+  }
+
+  func testExitingShortCutBeforeFirstFramePreservesMainProgress() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let playbackInfo = #"""
+      {"MediaSources":[
+        {"Id":"main","Name":"正片","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"cut","Name":"剪辑版","Container":"mkv","RunTimeTicks":9000000000}]}
+      """#
+    let session = try await startEpisodeSession(coordinator, playbackInfo: playbackInfo)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["lan.playback-tests.local|e1"] =
+        #"{"Id":"e1","Type":"Episode","SeriesId":"s1","UserData":{"Played":false,"PlayCount":1}}"#
+    }
+    let reporter = coordinator.reporterForTesting
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(2700, isPlaying: true))
+
+    coordinator.switchItem(to: "e1", mediaSourceID: "cut", startPosition: 2700, in: session)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.mediaSource.id, "cut")
+    XCTAssertEqual(session.startSeconds, 0)
+    session.itemDidLoadForTesting()
+    await reporter.waitForQueued()
+
+    let beforeBackground = PlaybackURLProtocol.stub.requests().count
+    session.saveProgress()
+    await reporter.waitForQueued()
+    let bgUserData = PlaybackURLProtocol.stub.requests().dropFirst(beforeBackground)
+      .filter { $0.method == "POST" && $0.url.path == "/Users/u-admin/Items/e1/UserData" }
+    XCTAssertTrue(bgUserData.isEmpty, "短剪辑尚未出帧时退后台不能把 0 写回正片")
+
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+    let userDataPosts = PlaybackURLProtocol.stub.requests()
+      .filter { $0.method == "POST" && $0.url.path == "/Users/u-admin/Items/e1/UserData" }
+      .compactMap { try? JSONSerialization.jsonObject(with: $0.body) as? [String: Any] }
+    XCTAssertFalse(userDataPosts.isEmpty)
+    XCTAssertEqual(userDataPosts.last?["PlaybackPositionTicks"] as? Int, 27_000_000_000, "短剪辑首帧前退出不能把正片续播点清零")
+    XCTAssertEqual(userDataPosts.last?["Played"] as? Bool, false)
+
+    // 短剪辑首帧前直接切回正片时，应恢复正片原来的 2700 秒续播点，不能被短剪辑的 0 盖掉。
+    let returnSession = try await startEpisodeSession(coordinator, playbackInfo: playbackInfo)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["lan.playback-tests.local|e1"] =
+        #"{"Id":"e1","Type":"Episode","SeriesId":"s1","UserData":{"Played":false,"PlayCount":1}}"#
+    }
+    returnSession.itemDidLoadForTesting()
+    returnSession.handleCurrent(.positionConfirmed(2700, isPlaying: true))
+    coordinator.switchItem(to: "e1", mediaSourceID: "cut", startPosition: 2700, in: returnSession)
+    await coordinator.switchTaskForTesting?.value
+    returnSession.itemDidLoadForTesting()
+    coordinator.switchItem(to: "e1", mediaSourceID: "main", startPosition: 0, in: returnSession)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(returnSession.mediaSource.id, "main")
+    XCTAssertEqual(returnSession.startSeconds, 2700)
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+
+    // 反向对照：短剪辑真正确认播出后退出，照常保存短剪辑进度。
+    let confirmedSession = try await startEpisodeSession(coordinator, playbackInfo: playbackInfo)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["lan.playback-tests.local|e1"] =
+        #"{"Id":"e1","Type":"Episode","SeriesId":"s1","UserData":{"Played":false,"PlayCount":1}}"#
+    }
+    confirmedSession.itemDidLoadForTesting()
+    confirmedSession.handleCurrent(.positionConfirmed(2700, isPlaying: true))
+    coordinator.switchItem(to: "e1", mediaSourceID: "cut", startPosition: 2700, in: confirmedSession)
+    await coordinator.switchTaskForTesting?.value
+    confirmedSession.itemDidLoadForTesting()
+    confirmedSession.handleCurrent(.positionConfirmed(120, isPlaying: true))
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+    let afterConfirmed = PlaybackURLProtocol.stub.requests()
+      .filter { $0.method == "POST" && $0.url.path == "/Users/u-admin/Items/e1/UserData" }
+      .compactMap { try? JSONSerialization.jsonObject(with: $0.body) as? [String: Any] }
+    XCTAssertEqual(afterConfirmed.last?["PlaybackPositionTicks"] as? Int, 1_200_000_000)
   }
 
   func testDisappearingManualVersionDoesNotSilentlySelectAnotherFile() async throws {

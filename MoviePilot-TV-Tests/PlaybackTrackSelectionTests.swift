@@ -300,6 +300,55 @@ final class PlaybackTrackSelectionTests: XCTestCase {
       3)
   }
 
+  func testAmbiguousMetadataKeepsPreselectedServerDefaultAudioWithoutRollback() {
+    let source = ServerMediaSource(id: "v", container: "mkv", tracks: [
+      ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", language: "eng", channels: 2, isDefault: true),
+      ServerTrack(kind: .audio, serverStreamIndex: 2, position: 2, codec: "aac", language: "eng", channels: 2),
+    ], defaultAudioStreamIndex: 2)
+    let first = PlayerTrack(id: 1, language: "eng", codec: "aac", isDefault: true, channels: 2)
+    let second = PlayerTrack(id: 2, language: "eng", codec: "aac", channels: 2)
+    let map = PlaybackTrackIndexMap(source: source, external: [], audio: [first, second], subtitles: [])
+    XCTAssertNil(map.playerID(2, kind: .audio), "特征完全相同时不上报猜测的序号")
+    XCTAssertNil(map.serverIndex(2, kind: .audio))
+
+    let policy = TrackSelectionPolicy(source: source)
+    XCTAssertEqual(policy.loadPreferences().audioSourceStreamIndex, 2)
+    XCTAssertEqual(
+      policy.audioDecision(tracks: [first, second], map: map, selected: 2), 2,
+      "起播已按服务器默认候选选中且特征兼容，不能撤回文件默认轨触发重建")
+
+    // 反例：候选编号撞到不同语言音轨（附件空洞）时不能采纳。
+    let mismatched = ServerMediaSource(id: "v", container: "mkv", tracks: [
+      ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", language: "eng", channels: 2, isDefault: true),
+      ServerTrack(kind: .audio, serverStreamIndex: 2, position: 2, codec: "aac", language: "jpn", channels: 2),
+    ], defaultAudioStreamIndex: 2)
+    XCTAssertEqual(
+      TrackSelectionPolicy(source: mismatched).audioDecision(tracks: [first, second], map: .init(), selected: 2), 1,
+      "服务器默认轨特征与当前选中轨不兼容时，必须退回文件默认")
+
+    // 反例：候选编号误撞到同语言同编码的解说 / 口述影像轨时，有正片主轨就不能采纳。
+    let commentary = PlayerTrack(id: 2, language: "eng", codec: "aac", isCommentary: true, channels: 2)
+    XCTAssertEqual(
+      policy.audioDecision(tracks: [first, commentary], map: .init(), selected: 2), 1,
+      "服务器不提供解说标记，候选撞到解说轨时不能压过文件默认正片轨")
+    let firstCommentary = PlayerTrack(id: 1, language: "eng", codec: "aac", isDefault: true, isCommentary: true, channels: 2)
+    XCTAssertEqual(
+      policy.audioDecision(tracks: [firstCommentary, commentary], map: .init(), selected: 2), 2,
+      "全员都是辅助轨时照常保留预选的服务器默认候选")
+
+    // 反例：起播前并未预选服务器默认候选（例如有未标语言音轨导致未传显式编号）时，不能把引擎选中当成服务器默认核验通过。
+    let withUntagged = ServerMediaSource(id: "v", container: "mkv", tracks: [
+      ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", language: "eng", channels: 2, isDefault: true),
+      ServerTrack(kind: .audio, serverStreamIndex: 2, position: 2, codec: "aac", language: "eng", channels: 2),
+      ServerTrack(kind: .audio, serverStreamIndex: 3, position: 3, codec: "aac", language: nil, channels: 2),
+    ], defaultAudioStreamIndex: 2)
+    let japanesePolicy = TrackSelectionPolicy(source: withUntagged, settings: .init(audio: .japanese))
+    XCTAssertNil(japanesePolicy.loadPreferences().audioSourceStreamIndex)
+    XCTAssertEqual(
+      japanesePolicy.audioDecision(tracks: [first, second], map: .init(), selected: 2), 1,
+      "未向引擎预选服务器默认候选时，不能绕过映射直接接受 selected")
+  }
+
   func testAccountAndWorkIsolationPersistenceAndLRU() throws {
     let suite = UUID().uuidString
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

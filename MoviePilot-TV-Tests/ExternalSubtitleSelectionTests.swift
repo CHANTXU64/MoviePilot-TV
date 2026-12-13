@@ -331,6 +331,61 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
     XCTAssertNil(player.selectedSubtitleTrackID, "已确认的外挂字幕重建重载失败时应关闭，不再回跳到更早的轨道")
   }
 
+  func testReloadAtCurrentPositionPreservesConfirmedExternalSubtitleDuringReload() async throws {
+    let server = try await SubtitleHTTPFixture.start()
+    defer { server.cancel() }
+    let player = AetherPlayer()
+    defer { player.stop() }
+
+    let port = try XCTUnwrap(server.port)
+    let video = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "track-selection", withExtension: "mkv"))
+    let subtitleURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port.rawValue)/ok.srt"))
+    let source = ServerMediaSource(
+      id: "v", container: "mkv",
+      tracks: [
+        ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", language: "eng", isDefault: true),
+        ServerTrack(kind: .audio, serverStreamIndex: 2, position: 2, codec: "aac", language: "jpn"),
+        ServerTrack(kind: .subtitle, serverStreamIndex: 3, position: 3, codec: "srt", language: "eng", isDefault: true),
+      ],
+      defaultAudioStreamIndex: 1, defaultSubtitleStreamIndex: 3)
+    let payload = PlaybackPayload(
+      media: .url(video),
+      externalSubtitles: [ExternalSubtitle(url: subtitleURL, language: "zh-Hans", formatHint: "srt", serverStreamIndex: 7)])
+    let policy = TrackSelectionPolicy(
+      source: source, settings: TrackSettings(audio: .automatic, subtitle: .simplified, mode: .on))
+    player.load(payload, startTime: nil, selection: policy)
+
+    try await waitUntil { player.isPlaybackReady && player.selectedSubtitleTrackID == firstExternalID }
+    XCTAssertEqual(player.lastConfirmedSubtitleTrackID, firstExternalID)
+    XCTAssertEqual(player.reportedTracks.subtitle, 7)
+
+    // 回前台 / 调音频偏移走 reloadAtCurrentPosition()：先 stopInternal 清空激活轨再进 .loading。
+    // 外挂字幕慢速重载期间必须保留上次已确认轨道，不能清空 lastConfirmedSubtitleTrackID 或漏报字幕序号。
+    server.hold("ok.srt")
+    try await player.reloadAtCurrentPositionForTesting()
+    try await waitUntil { player.loadingSubtitleTrackID == firstExternalID }
+    XCTAssertNil(player.selectedSubtitleTrackID)
+    XCTAssertEqual(player.lastConfirmedSubtitleTrackID, firstExternalID, "reloadAtCurrentPosition 重建期间不能清空上次已确认字幕")
+    XCTAssertEqual(player.reportedTracks.subtitle, 7, "reloadAtCurrentPosition 外挂重载期间上报不能丢失字幕序号")
+
+    server.release("ok.srt")
+    try await waitUntil { player.selectedSubtitleTrackID == firstExternalID && player.loadingSubtitleTrackID == nil }
+    XCTAssertEqual(player.reportedTracks.subtitle, 7)
+
+    // 再次重载并卡在外挂加载中时关字幕，应记住这条外挂轨而不是退回默认内嵌轨。
+    let item = MediaPlayerItem(baseItem: BaseItemDto(id: "m"), source: source, player: player, startSeconds: 0)
+    server.hold("ok.srt")
+    try await player.reloadAtCurrentPositionForTesting()
+    try await waitUntil { player.isPlaybackReady && player.loadingSubtitleTrackID == firstExternalID }
+    item.setSubtitlesEnabled(false)
+    XCTAssertNil(player.loadingSubtitleTrackID)
+    XCTAssertFalse(item.subtitlesRequested)
+    XCTAssertEqual(item.subtitleTrackIndex(secondary: false), firstExternalID, "重载加载中关闭字幕应保留上次已生效的外挂轨")
+    server.release("ok.srt")
+    item.setSubtitlesEnabled(true)
+    try await waitUntil { player.selectedSubtitleTrackID == firstExternalID }
+  }
+
   private func payload(
     port: NWEndpoint.Port?, tracks: [(name: String, language: String, formatHint: String)]
   ) throws -> PlaybackPayload {
@@ -359,14 +414,18 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
 
 private final class SubtitleHTTPFixture: @unchecked Sendable {
   private let listener: NWListener
+  private let queue: DispatchQueue
   private let lock = NSLock()
   private var failOK = false
   private var delaysMilliseconds: [String: Int] = [:]
+  private var heldFiles: Set<String> = []
+  private var heldResponses: [String: [() -> Void]] = [:]
 
   var port: NWEndpoint.Port? { listener.port }
 
-  private init(listener: NWListener) {
+  private init(listener: NWListener, queue: DispatchQueue) {
     self.listener = listener
+    self.queue = queue
   }
 
   func setFailOK(_ value: Bool) {
@@ -381,7 +440,35 @@ private final class SubtitleHTTPFixture: @unchecked Sendable {
     delaysMilliseconds[file] = ms
   }
 
+  func hold(_ file: String) {
+    lock.lock()
+    defer { lock.unlock() }
+    heldFiles.insert(file)
+  }
+
+  func release(_ file: String) {
+    lock.lock()
+    heldFiles.remove(file)
+    let pending = heldResponses.removeValue(forKey: file) ?? []
+    lock.unlock()
+    pending.forEach { queue.async(execute: $0) }
+  }
+
+  private func enqueueIfHeld(_ file: String, send: @escaping () -> Void) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard heldFiles.contains(file) else { return false }
+    heldResponses[file, default: []].append(send)
+    return true
+  }
+
   func cancel() {
+    lock.lock()
+    heldFiles.removeAll()
+    let pending = heldResponses.values.flatMap { $0 }
+    heldResponses.removeAll()
+    lock.unlock()
+    pending.forEach { queue.async(execute: $0) }
     listener.cancel()
   }
 
@@ -403,8 +490,8 @@ private final class SubtitleHTTPFixture: @unchecked Sendable {
     let parameters = NWParameters.tcp
     parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
     let listener = try NWListener(using: parameters)
-    let fixture = SubtitleHTTPFixture(listener: listener)
     let queue = DispatchQueue(label: "ExternalSubtitleSelectionTests.HTTP")
+    let fixture = SubtitleHTTPFixture(listener: listener, queue: queue)
     listener.newConnectionHandler = { [weak fixture] connection in
       let currentFixture = fixture
       connection.start(queue: queue)
@@ -419,6 +506,9 @@ private final class SubtitleHTTPFixture: @unchecked Sendable {
         let response = "HTTP/1.1 \(status)\r\nContent-Type: text/plain\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
         let send = {
           connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
+        }
+        if let currentFixture, currentFixture.enqueueIfHeld(file, send: send) {
+          return
         }
         if delay > 0 {
           queue.asyncAfter(deadline: .now() + .milliseconds(delay), execute: send)

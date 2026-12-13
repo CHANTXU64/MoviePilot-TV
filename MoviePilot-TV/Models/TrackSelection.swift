@@ -47,10 +47,30 @@ nonisolated struct TrackSelectionPolicy: Sendable {
     if let remembered = Self.remembered(memory.audio, in: choices, selected: selected) { return remembered }
     if let language = settings.audio.language, let id = Self.preferred(language, in: choices, selected: selected) { return id }
     if let id = map.playerID(source?.defaultAudioStreamIndex, kind: .audio) { return id }
+    if let id = acceptedServerDefaultAudio(in: choices, selected: selected) { return id }
     if let track = tracks.first(where: \.isDefault) { return track.id }
     // 错误的显式编号也可能指向有效音轨。未能核实时不能把该候选当成引擎的自主选择。
     if loadPreferences().audioSourceStreamIndex != nil { return tracks.first?.id }
     return selected ?? tracks.first?.id
+  }
+
+  /// 多条音轨元数据完全相同而无法建立唯一上报映射时，只要本次起播确实预选了服务器默认轨的候选编号、
+  /// 该轨特征与服务器默认轨兼容且不是误撞到的解说 / 口述影像轨，就保留当前音轨，不撤回文件默认并触发多余重建。
+  private func acceptedServerDefaultAudio(in choices: [Choice], selected: Int?) -> Int? {
+    guard let source, let index = source.defaultAudioStreamIndex, let selected,
+      let candidate = PlaybackTrackIndexMap.candidate(index, in: source, kind: .audio),
+      selected == candidate,
+      loadPreferences().audioSourceStreamIndex == Int32(exactly: selected)
+    else { return nil }
+    let serverTracks = source.tracks.filter { $0.serverStreamIndex == index && $0.kind == .audio && !$0.isExternal }
+    guard serverTracks.count == 1, let serverTrack = serverTracks.first,
+      let selectedChoice = choices.first(where: { $0.track.id == selected }),
+      TrackFeatures(serverTrack).matchesServerTrack(selectedChoice.feature)
+    else { return nil }
+    let isAuxiliary = selectedChoice.feature.commentary || selectedChoice.feature.visualImpaired
+    let hasMainTrack = choices.contains { !$0.feature.commentary && !$0.feature.visualImpaired }
+    guard !isAuxiliary || !hasMainTrack else { return nil }
+    return selected
   }
 
   func subtitleDecision(
