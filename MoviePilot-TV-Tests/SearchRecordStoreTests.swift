@@ -204,6 +204,117 @@ final class SearchRecordStoreTests: XCTestCase {
       "没读过盘就清空，也必须在盘上真的删掉，否则下次进搜索页又被读回来")
   }
 
+  /// 同时清除两个账号：两次都得真的删掉，不能各拿一份旧快照写回、互相把对方带回来。
+  func testConcurrentClearsDoNotResurrectEachOther() async throws {
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await store.prepare()
+    store.record(["甲片"], profileKey: "a")
+    store.record(["乙片"], profileKey: "b")
+    await store.persistNow()
+
+    async let clearedA = store.clear(profileKey: "a")
+    async let clearedB = store.clear(profileKey: "b")
+    let results = await (clearedA, clearedB)
+
+    XCTAssertTrue(results.0, "第一次清除要确认落盘")
+    XCTAssertTrue(results.1, "第二次清除要确认落盘")
+    XCTAssertEqual(store.suggestions(for: "甲", profileKey: "a"), [], "内存里不能留下 a")
+    XCTAssertEqual(store.suggestions(for: "乙", profileKey: "b"), [], "内存里不能留下 b")
+
+    let reopened = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await reopened.prepare()
+    XCTAssertEqual(reopened.suggestions(for: "甲", profileKey: "a"), [], "盘上不能留下 a")
+    XCTAssertEqual(reopened.suggestions(for: "乙", profileKey: "b"), [], "盘上不能留下 b")
+  }
+
+  /// 清除 A 期间别的账号刚收进新名字：不能拿写盘前那份快照把内存整份盖回去。
+  func testClearDoesNotDropRecordsAddedWhileWriting() async throws {
+    let store = SearchSuggestionStore(
+      storageURL: temporaryFile, flushDelayNanoseconds: 0, writeDelayNanoseconds: 200_000_000)
+    await store.prepare()
+    store.record(["甲片"], profileKey: "a")
+    await store.persistNow()
+
+    let clearTask = Task { await store.clear(profileKey: "a") }
+    // 让清空走到写盘那一步（被 writeDelay 卡住），再把另一个账号的新名字塞进来。
+    try await Task.sleep(nanoseconds: 50_000_000)
+    store.record(["乙片"], profileKey: "b")
+
+    let cleared = await clearTask.value
+    XCTAssertTrue(cleared)
+    XCTAssertEqual(store.suggestions(for: "甲", profileKey: "a"), [], "目标账号要清掉")
+    XCTAssertEqual(
+      store.suggestions(for: "乙", profileKey: "b"), ["乙片"],
+      "写盘期间新增的其他账号记录不能被写盘前的快照盖掉")
+  }
+
+  /// 排队的普通写盘不能把刚清掉的账号写回盘上。
+  ///
+  /// 普通写盘如果入队时就取快照，清除还在路上时取到的那份仍然含 A；
+  /// 轮到它执行时清除早已完成，它再把旧快照写下去，重启就会读到 A。
+  func testQueuedFlushDoesNotRestoreTheClearedProfileOnDisk() async throws {
+    let store = SearchSuggestionStore(
+      storageURL: temporaryFile, flushDelayNanoseconds: 0, writeDelayNanoseconds: 150_000_000)
+    await store.prepare()
+    store.record(["甲片"], profileKey: "a")
+    await store.persistNow()
+
+    let clearTask = Task { await store.clear(profileKey: "a") }
+    // 让清除走进写盘（被 writeDelay 卡住），此时再排一次普通写盘。
+    try await Task.sleep(nanoseconds: 30_000_000)
+    store.record(["丙片"], profileKey: "c")
+    let cleared = await clearTask.value
+    XCTAssertTrue(cleared)
+    await store.waitForPendingWrites()
+
+    let reopened = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await reopened.prepare()
+    XCTAssertEqual(
+      reopened.suggestions(for: "甲", profileKey: "a"), [],
+      "重启后不能又读回已经清除的账号")
+    XCTAssertEqual(reopened.suggestions(for: "丙", profileKey: "c"), ["丙片"])
+  }
+
+  /// 写盘失败时不能把内存里的记录先删掉，否则再点一次清除也无从重试。
+  func testClearKeepsRecordsWhenWriteFailsSoRetryWorks() async throws {
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("SearchSuggestions-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("SearchSuggestions.json")
+
+    let store = SearchSuggestionStore(storageURL: url, flushDelayNanoseconds: 0)
+    await store.prepare()
+    store.record(["流浪地球"], profileKey: "p")
+    await store.persistNow()
+    XCTAssertEqual(store.suggestions(for: "流浪", profileKey: "p"), ["流浪地球"])
+
+    // 让写盘必然失败：把目录换成同名普通文件，下面再也写不出文件。
+    try FileManager.default.removeItem(at: directory)
+    try Data("blocked".utf8).write(to: directory)
+
+    let firstAttempt = await store.clear(profileKey: "p")
+    XCTAssertFalse(firstAttempt, "写盘失败不能当成已清除")
+    XCTAssertEqual(
+      store.suggestions(for: "流浪", profileKey: "p"), ["流浪地球"],
+      "写盘失败时要保留内存记录，否则再点一次也没有东西可删")
+
+    let secondAttempt = await store.clear(profileKey: "p")
+    XCTAssertFalse(
+      secondAttempt, "第二次仍要真的尝试写盘，不能因为内存已空就直接返回成功")
+
+    // 恢复可写后重试成功，重启也读不回旧名字。
+    try FileManager.default.removeItem(at: directory)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let thirdAttempt = await store.clear(profileKey: "p")
+    XCTAssertTrue(thirdAttempt)
+    XCTAssertEqual(store.suggestions(for: "流浪", profileKey: "p"), [])
+
+    let reopened = SearchSuggestionStore(storageURL: url, flushDelayNanoseconds: 0)
+    await reopened.prepare()
+    XCTAssertEqual(reopened.suggestions(for: "流浪", profileKey: "p"), [])
+  }
+
   /// 没读过盘时清空一个账号，不能把盘上其他账号的记录一起覆盖掉。
   func testClearingBeforePrepareKeepsOtherProfilesOnDisk() async throws {
     let writer = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)

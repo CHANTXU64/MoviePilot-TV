@@ -10,6 +10,8 @@ struct SearchView: View {
   @ObservedObject private var searchHistory = SearchHistoryStore.shared
   @ObservedObject private var suggestionStore = SearchSuggestionStore.shared
   @State private var subscriptionHandler = SubscriptionHandler()
+  /// 组词检测的接线是否已确认过一次，见 `.onReceive` 里那行日志。
+  @State private var didLogCompositionWiring = false
   @Environment(\.scenePhase) private var scenePhase
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
   @EnvironmentObject private var topShelfManager: TopShelfManager
@@ -114,13 +116,19 @@ struct SearchView: View {
     .onChange(of: isSelected) { _, selected in
       updateStackForeground()
       if !selected {
+        // 组词中切走时，系统把拼音提交成中文发出的那次改动会被下面的可见性判断丢掉，
+        // 状态就永远停在“组词中”：必须在这里收尾，否则回来以后自动检索整段失效。
+        viewModel.pauseAutoSearch()
         viewModel.pagedSearch?.deactivate()
         viewModel.subtitleSearch?.deactivate()
       } else {
+        // 回来时按当前内容补排一次：离开期间提交的词不会自己再搜。
+        viewModel.resumeAutoSearch()
         viewModel.pagedSearch?.refreshRuleAvailability()
       }
     }
     .onDisappear {
+      viewModel.pauseAutoSearch()
       viewModel.pagedSearch?.deactivate()
       viewModel.subtitleSearch?.deactivate()
     }
@@ -133,6 +141,12 @@ struct SearchView: View {
       note in
       guard isSelected, let field = note.object as? UITextField, field.isInsideSearchBar else {
         return
+      }
+      // 这条接不上就等于没有组词保护，会退回“拼音也算搜索词”的老行为，而且看不出来。
+      // 连通时记一次，排查时以日志里有没有这一行为准。
+      if !didLogCompositionWiring {
+        didLogCompositionWiring = true
+        Logger.info("[Search] 组词检测已接通")
       }
       viewModel.updateQueryComposition(isComposing: field.markedTextRange != nil)
     }
@@ -269,13 +283,19 @@ struct SearchView: View {
 
   @ViewBuilder
   private var trendingBody: some View {
-    if trending.isLoading {
+    // 有内容就先把内容留住：刷新失败只在上面加一行提示和重试，不把已经看到的一排清掉。
+    if !trending.items.isEmpty, trendingRequest != nil {
+      VStack(spacing: 0) {
+        if let message = trending.errorMessage {
+          trendingFailureLine(message)
+        }
+        trendingRow
+      }
+    } else if trending.isLoading {
       ProgressView()
         .padding(.top, 60)
     } else if let message = trending.errorMessage {
       trendingFailure(message)
-    } else if !trending.items.isEmpty, trendingRequest != nil {
-      trendingRow
     } else {
       searchPlaceholder
     }
@@ -307,16 +327,34 @@ struct SearchView: View {
       .font(.callout)
       .foregroundColor(.secondary)
 
-      Button("重试") {
-        guard let request = trendingRequest else { return }
-        Task { await trending.reload(request) }
-      }
-      // 换账号或货架失效时没有可重取的目标，别留一个按了没反应的按钮。
-      .disabled(trendingRequest == nil)
+      trendingRetryButton
     }
     .frame(maxWidth: .infinity)
     .padding(.top, 40)
     .focusSection()
+  }
+
+  /// 已经有内容时失败只在上面加这一行：内容不清空，重试入口照样在。
+  private func trendingFailureLine(_ message: String) -> some View {
+    HStack(spacing: 16) {
+      Image(systemName: AppSymbol.warning)
+      Text(message)
+      trendingRetryButton
+    }
+    .font(.callout)
+    .foregroundColor(.secondary)
+    .frame(maxWidth: .infinity)
+    .padding(.top, 24)
+    .focusSection()
+  }
+
+  private var trendingRetryButton: some View {
+    Button("重试") {
+      guard let request = trendingRequest else { return }
+      Task { await trending.reload(request) }
+    }
+    // 换账号或货架失效时没有可重取的目标，别留一个按了没反应的按钮。
+    .disabled(trendingRequest == nil)
   }
 
   // MARK: - 最近搜索
@@ -421,7 +459,8 @@ struct UnifiedSearchResult: View {
     title: String,
     rowId: String,
     items: [MediaInfo],
-    paginator: Paginator<MediaInfo>?
+    paginator: Paginator<MediaInfo>?,
+    isUpdating: Bool = false
   ) -> some View {
     if !items.isEmpty {
       ResultRow(
@@ -430,6 +469,7 @@ struct UnifiedSearchResult: View {
         items: items,
         tail: Self.rowTail(for: paginator),
         loadsPageImages: true,
+        isUpdating: isUpdating,
         onLoadMore: { focusedId in
           viewModel.noteUnifiedResultFocused()
           Task { await paginator?.loadMore(focusedId) }
@@ -442,11 +482,14 @@ struct UnifiedSearchResult: View {
   }
 
   /// 状态槽：同一时间只显示一种状态。有结果行时浮在第一行标题的右侧，不占高度，
-  /// 进度出现或消失时结果行不会上下跳；还没有任何结果行时就放在顶部。
+  /// 提示出现或消失时结果行不会上下跳；还没有任何结果行时就放在顶部。
+  ///
+  /// `includesProgress`：只有还没有任何结果行时才在这里转圈；已经有上一轮结果时，
+  /// 加载指示挂到第一行的标题上（见 `ResultRow.isUpdating`），避免同一个进度出现两处。
   @ViewBuilder
-  private var statusSlot: some View {
+  private func statusSlot(includesProgress: Bool) -> some View {
     ZStack {
-      if viewModel.isUnifiedPending {
+      if includesProgress, viewModel.isUnifiedPending {
         ProgressView()
       } else if let hint = viewModel.unifiedEmptyResultHint {
         Text(hint)
@@ -463,7 +506,7 @@ struct UnifiedSearchResult: View {
 
   /// 失败与空结果是两个状态：失败给出可重试的提示，不再显示成「没有结果」。
   @ViewBuilder
-  private func statusContent() -> some View {
+  private func statusContent(isUpdating: Bool) -> some View {
     if let message = viewModel.unifiedErrorMessage {
       EmptyDataView(
         title: "聚合搜索失败",
@@ -481,6 +524,7 @@ struct UnifiedSearchResult: View {
           title: "最佳结果",
           items: bestResults,
           loadsPageImages: true,
+          isUpdating: isUpdating,
           onShareTapped: onShareTapped,
           onItemFocused: { viewModel.noteUnifiedResultFocused() }
         )
@@ -540,12 +584,12 @@ struct UnifiedSearchResult: View {
     ScrollView(.vertical) {
       VStack(spacing: 0) {
         if visibleRowIDs.isEmpty {
-          statusSlot
+          statusSlot(includesProgress: true)
         }
         resultRows
           .overlay(alignment: .topTrailing) {
             if !visibleRowIDs.isEmpty {
-              statusSlot
+              statusSlot(includesProgress: false)
                 .padding(.trailing, 8)
             }
           }
@@ -561,15 +605,19 @@ struct UnifiedSearchResult: View {
   }
 
   private var resultRows: some View {
-    VStack(spacing: 30) {
-      statusContent()
+    // 新一轮检索还在跑、屏幕上是上一轮的卡片：只在最上面那一行的标题上给加载指示。
+    let firstRow = visibleRowIDs.first
+    let showsUpdating = viewModel.isUnifiedRefreshing
+    return VStack(spacing: 30) {
+      statusContent(isUpdating: showsUpdating && firstRow == "best")
 
       // 订阅分享结果行
       mediaResultRow(
         title: "订阅分享",
         rowId: "shares",
         items: viewModel.subscriptionSharePaginator?.items ?? [],
-        paginator: viewModel.subscriptionSharePaginator
+        paginator: viewModel.subscriptionSharePaginator,
+        isUpdating: showsUpdating && firstRow == "shares"
       )
 
       // 电影、电视剧、系列结果行
@@ -577,21 +625,24 @@ struct UnifiedSearchResult: View {
         title: "电影",
         rowId: "movies",
         items: viewModel.moviePaginator?.items ?? [],
-        paginator: viewModel.moviePaginator
+        paginator: viewModel.moviePaginator,
+        isUpdating: showsUpdating && firstRow == "movies"
       )
 
       mediaResultRow(
         title: "电视剧",
         rowId: "tv",
         items: viewModel.tvPaginator?.items ?? [],
-        paginator: viewModel.tvPaginator
+        paginator: viewModel.tvPaginator,
+        isUpdating: showsUpdating && firstRow == "tv"
       )
 
       mediaResultRow(
         title: "系列",
         rowId: "collections",
         items: viewModel.collectionPaginator?.items ?? [],
-        paginator: viewModel.collectionPaginator
+        paginator: viewModel.collectionPaginator,
+        isUpdating: showsUpdating && firstRow == "collections"
       )
 
       // 人物结果行
@@ -648,6 +699,8 @@ private struct ResultRow: View {
   let items: [MediaInfo]
   let tail: DetailShelfTail
   let loadsPageImages: Bool
+  /// 新一轮检索还在跑、这一行显示的仍是上一轮的卡片：标题上给一个加载指示。
+  var isUpdating: Bool = false
   let onLoadMore: (MediaInfo.ID?) -> Void
   let onRetry: () -> Void
   let onShareTapped: (SubscribeShare) -> Void
@@ -663,12 +716,19 @@ private struct ResultRow: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       if let title {
-        Text(title)
-          .font(.callout)
-          .bold()
-          .foregroundStyle(.secondary)
-          .focusLiftHeaderPart()
-          .padding(.leading, 8)
+        HStack(spacing: 10) {
+          Text(title)
+            .font(.callout)
+            .bold()
+            .foregroundStyle(.secondary)
+            .focusLiftHeaderPart()
+          if isUpdating {
+            // 转圈挂在标题这一行上：出现和消失都不改变行高，卡片不会被推上推下。
+            SizedProgressView(diameter: 18)
+              .accessibilityLabel("正在检索")
+          }
+        }
+        .padding(.leading, 8)
       }
 
       ScrollView(.horizontal, showsIndicators: false) {
@@ -863,6 +923,8 @@ private struct BestResultRow: View {
   let title: String
   let items: [BestResultItem]
   let loadsPageImages: Bool
+  /// 新一轮检索还在跑、这一行显示的仍是上一轮的卡片：标题上给一个加载指示。
+  let isUpdating: Bool
   let onShareTapped: (SubscribeShare) -> Void
   let onItemFocused: () -> Void
   @EnvironmentObject var subscriptionHandler: SubscriptionHandler
@@ -883,11 +945,17 @@ private struct BestResultRow: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      Text(title)
-        .font(.callout)
-        .bold()
-        .foregroundStyle(.secondary)
-        .padding(.leading, 8)
+      HStack(spacing: 10) {
+        Text(title)
+          .font(.callout)
+          .bold()
+          .foregroundStyle(.secondary)
+        if isUpdating {
+          SizedProgressView(diameter: 18)
+            .accessibilityLabel("正在检索")
+        }
+      }
+      .padding(.leading, 8)
 
       ScrollView(.horizontal, showsIndicators: false) {
         LazyHGrid(rows: gridRows, spacing: 26) {

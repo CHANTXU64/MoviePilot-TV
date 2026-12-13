@@ -10,7 +10,11 @@ enum SearchRecordsCleanup {
     guard let profileKey else { return }
     SearchHistoryStore.shared.clear(profileKey: profileKey)
     // 补全库要先读盘再清：没读过盘时直接落盘会漏删或多删别的账号。
-    await SearchSuggestionStore.shared.clear(profileKey: profileKey)
+    // 写盘失败时它保持内存不变，用户可以再点一次；这里至少要让失败留痕，不能静默当成已清干净。
+    let written = await SearchSuggestionStore.shared.clear(profileKey: profileKey)
+    if !written {
+      Logger.warning("[Search] 补全记录未确认落盘，已保留内存中的记录，可再点一次清除")
+    }
   }
 }
 

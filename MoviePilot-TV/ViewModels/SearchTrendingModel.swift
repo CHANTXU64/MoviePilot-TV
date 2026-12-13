@@ -95,7 +95,9 @@ final class SearchTrendingModel: ObservableObject {
     } catch {
       guard runs.isCurrent(run), request.profileKey == apiService.profileKey else { return }
       Logger.error("[SearchTrending] 热门内容加载失败: \(error)")
-      items = []
+      // 只有同一档重试失败才保留已经显示的那一排；换了货架还留着上一档的卡片，
+      // 就变成把别的档的内容当成本档的了。
+      if loadedRequest != request { items = [] }
       errorMessage = "热门内容加载失败。"
       loadedRequest = request
     }
