@@ -12,6 +12,7 @@
 // 及其“剩余/总时长”切换设置项；无障碍文案换成中文（取自 Swiftfin 的简体中文翻译）。
 // 图标名改从 AppSymbol 取（项目统一图标来源），图标本身不变。
 // 快退、快进时在当前时间旁显示方向和倍速；控制条下面不再压暗画面，时间文字加投影，未聚焦时也保持白色。
+// 慢跳转超过延迟阈值未落定时（`viewState.showsSeekingIndicator`），同步显示转圈。
 //
 
 import SwiftUI
@@ -78,8 +79,12 @@ extension VideoPlayer.PlaybackControls {
                 .accessibilityLabel(
                     "\(scan.direction == .forward ? "快进" : "快退") \(scan.rate.formatted(.playbackRate))"
                 )
-            } else if mediaSession.activity == .loading || mediaSession.playbackState.isBuffering {
+            } else if mediaSession.activity == .loading
+                || mediaSession.playbackState.isBuffering
+                || viewState.showsSeekingIndicator
+            {
                 if mediaSession.activity != .loading,
+                    mediaSession.playbackState.isBuffering,
                     let fraction = mediaSession.playbackState.rebufferFraction
                 {
                     bufferingRing(fraction)
@@ -90,7 +95,9 @@ extension VideoPlayer.PlaybackControls {
                     SizedProgressView(diameter: statusIndicatorSize)
                         .progressViewStyle(.circular)
                         .tint(.primary)
-                        .accessibilityLabel(mediaSession.activity == .loading ? "加载中" : "缓冲中")
+                        .accessibilityLabel(
+                            mediaSession.activity != .loading && mediaSession.playbackState.isBuffering ? "缓冲中" : "加载中"
+                        )
                 }
             } else if mediaSession.playbackRequestStatus == .paused {
                 Image(systemName: AppSymbol.playbackPaused)

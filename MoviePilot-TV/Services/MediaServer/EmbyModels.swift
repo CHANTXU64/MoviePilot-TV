@@ -323,6 +323,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
   let name: String?
   let container: String?
   let `protocol`: String?
+  let isRemoteFlag: Bool?
   let supportsDirectPlay: Bool?
   let mediaStreams: [EmbyMediaStream]
   let versionHint: PlaybackVersionPolicy.Hint
@@ -343,6 +344,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     self.name = name
     self.container = container
     self.protocol = `protocol`
+    isRemoteFlag = nil
     supportsDirectPlay = nil
     self.mediaStreams = mediaStreams
     versionHint = .init(name: name, container: container)
@@ -358,6 +360,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     case name = "Name"
     case container = "Container"
     case `protocol` = "Protocol"
+    case isRemoteFlag = "IsRemote"
     case mediaStreams = "MediaStreams"
     case path = "Path"
     case videoType = "VideoType"
@@ -387,6 +390,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     versionHint = .init(name: name, container: self.container, path: path)
     supportsDirectPlay = try? container.decode(Bool.self, forKey: .supportsDirectPlay)
     self.protocol = try? container.decodeIfPresent(String.self, forKey: .protocol)
+    isRemoteFlag = try? container.decodeIfPresent(Bool.self, forKey: .isRemoteFlag)
     let streams = try? container.decodeIfPresent([LossyDecodable<EmbyMediaStream>].self, forKey: .mediaStreams)
     mediaStreams = streams?.compactMap(\.value) ?? []
     runTimeTicks = try? container.decodeIfPresent(Int64.self, forKey: .runTimeTicks)
@@ -408,7 +412,12 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
 
   var isISO: Bool { container?.lowercased() == "iso" }
   var isUnresolvedSTRM: Bool { container?.lowercased() == "strm" }
-  var isRemote: Bool { trimmedNonEmpty([self.protocol]).map { $0.lowercased() != "file" } ?? false }
+  /// 远端片源：显式声明 `IsRemote: true`，或 `Protocol` 非 `File` 时视为远端。
+  /// 两者均缺失时按本地处理，避免老版本或稀疏回包误触发 STRM 文案与本地降权。
+  var isRemote: Bool {
+    if isRemoteFlag == true { return true }
+    return trimmedNonEmpty([self.protocol]).map { $0.lowercased() != "file" } ?? false
+  }
 
   /// 版本备注与容器、文件名分开处理。Emby 自动拼出的刮削编号和格式后缀不当作备注。
   private var versionName: String? {
@@ -936,23 +945,19 @@ nonisolated enum EmbyDirectPlay {
         && keepsHDR($0.selection.source, of: first.selection.source)
     } : nil
     let chosen = replacement ?? first
-    // D6：只在 ISO 具有明确宽度和 HDR 类型、且非短版本（如副盘/特典）时才能压过普通正片。
-    // 排在普通版本之前的已探测 ISO 不被排在后面且缺少流信息的普通版本挤掉。
+    // D6：同池内有非短版本（非副盘/特典）原盘 ISO 时优先原盘；
+    // 仅当双方在分辨率或 HDR 上都明确已知、且原盘确认降画质或丢 HDR 时才退回普通版本。
+    // Emby 默认不对 ISO 探测流信息，缺宽度或 HDR 类型不阻挡优先原盘。
     if let image = images.first(where: { candidate in
-      guard candidate.role == .regular,
-        let imageVideo = videoStream(of: candidate.selection.source),
-        let imageWidth = imageVideo.width, imageWidth > 0,
-        imageVideo.knownVideoRange != nil
-      else { return false }
+      guard candidate.role == .regular else { return false }
+      let imageVideo = videoStream(of: candidate.selection.source)
       let chosenSource = chosen.selection.source
-      if candidate.offset < chosen.offset {
-        let chosenVideo = videoStream(of: chosenSource)
-        let resolutionOK = (chosenVideo?.width ?? 0) <= 0 || !hasLowerResolution(candidate.selection.source, than: chosenSource)
-        let hdrOK = chosenVideo?.knownVideoRange == nil || keepsHDR(candidate.selection.source, of: chosenSource)
-        return resolutionOK && hdrOK
-      }
-      return !hasLowerResolution(candidate.selection.source, than: chosenSource)
-        && keepsHDR(candidate.selection.source, of: chosenSource)
+      let chosenVideo = videoStream(of: chosenSource)
+      let knownLowerResolution = (imageVideo?.width ?? 0) > 0 && (chosenVideo?.width ?? 0) > 0
+        && hasLowerResolution(candidate.selection.source, than: chosenSource)
+      let knownLostHDR = imageVideo?.knownVideoRange != nil && chosenVideo?.knownVideoRange != nil
+        && !keepsHDR(candidate.selection.source, of: chosenSource)
+      return !knownLowerResolution && !knownLostHDR
     }) {
       return .success((image.selection, false))
     }

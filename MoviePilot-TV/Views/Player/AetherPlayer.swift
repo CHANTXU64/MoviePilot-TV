@@ -208,6 +208,7 @@ final class AetherPlayer {
     var state: AnyPublisher<PlaybackState, Never>
     var isSessionReady: AnyPublisher<Bool, Never>
     var videoRoute: AnyPublisher<VideoRoute, Never>
+    var activeAudioTrackIndex: AnyPublisher<Int?, Never>
     /// 引擎的 `mediaChapters`，逐条经 `AetherPlayer.fileChapter` 换好。
     var mediaChapters: AnyPublisher<[ServerChapter], Never>
     var discChapters: AnyPublisher<[ServerChapter], Never>
@@ -218,13 +219,15 @@ final class AetherPlayer {
 
     init(
       state: AnyPublisher<PlaybackState, Never>, isSessionReady: AnyPublisher<Bool, Never>,
-      videoRoute: AnyPublisher<VideoRoute, Never>, mediaChapters: AnyPublisher<[ServerChapter], Never>,
+      videoRoute: AnyPublisher<VideoRoute, Never>, activeAudioTrackIndex: AnyPublisher<Int?, Never>,
+      mediaChapters: AnyPublisher<[ServerChapter], Never>,
       discChapters: AnyPublisher<[ServerChapter], Never>, discTitles: AnyPublisher<[PlayerDiscTitle], Never>,
       selectedDiscTitleID: AnyPublisher<Int?, Never>, rebufferProgress: AnyPublisher<RebufferProgress?, Never>
     ) {
       self.state = state
       self.isSessionReady = isSessionReady
       self.videoRoute = videoRoute
+      self.activeAudioTrackIndex = activeAudioTrackIndex
       self.mediaChapters = mediaChapters
       self.discChapters = discChapters
       self.discTitles = discTitles
@@ -237,6 +240,7 @@ final class AetherPlayer {
       self.init(
         state: engine.$state.eraseToAnyPublisher(), isSessionReady: engine.$isSessionReady.eraseToAnyPublisher(),
         videoRoute: engine.$videoRoute.eraseToAnyPublisher(),
+        activeAudioTrackIndex: engine.$activeAudioTrackIndex.eraseToAnyPublisher(),
         mediaChapters: engine.$mediaChapters
           .map { $0.map { AetherPlayer.fileChapter(name: $0.name, startSeconds: $0.startSeconds) } }
           .eraseToAnyPublisher(),
@@ -670,8 +674,10 @@ final class AetherPlayer {
           events.send((.tracksConfirmed(.audio(track)), generation))
           return
         }
-      } else if pending.sawLoading {
-        // 引擎完成重建后回落到另一条音轨：结束等待、不写记忆，后续上报按实际音轨发送。
+      } else if pending.sawLoading, hasVideoRoute {
+        // 引擎完成重建并定下解码方式后仍回落到另一条音轨：结束等待、不写记忆，后续上报按实际音轨发送。
+        // 暂停态走软件解码重建时会先就绪、稍后才定下解码方式并写回 `activeAudioTrackIndex`，
+        // 解码方式未定前不能提前清空等待。
         pendingAudio = nil
       } else {
         return
@@ -1004,7 +1010,7 @@ final class AetherPlayer {
       if ready, self.firstFrameAt == nil { self.firstFrameAt = .now }
       self.scheduleUpdate()
     }.store(in: &subscriptions)
-    engine.$activeAudioTrackIndex.sink { [weak self] id in
+    signals.activeAudioTrackIndex.sink { [weak self] id in
       self?.selectedAudioTrackID = id
       self?.scheduleUpdate()
     }.store(in: &subscriptions)
@@ -1050,8 +1056,9 @@ final class AetherPlayer {
   func clockDidChange(_ time: Double, status: Status, hasFirstFrame: Bool, isSeeking: Bool, isBuffering: Bool) {
     positions.send(time)
     guard time.isFinite, hasFirstFrame, !isSeeking, seekWaiter == nil else { return }
-    if case .id(let target) = loadedPayload?.discTitle {
-      guard selectedDiscTitleID == target, returnedLoadGeneration == generation else { return }
+    // 切标题重载返回前拦截旧标题残留的时钟采样；返回后以引擎实际选中的标题为准，避免引擎夹取标题编号时永久阻塞进度确认。
+    if loadedPayload?.discTitle != nil {
+      guard returnedLoadGeneration == generation else { return }
     }
     switch status {
     case .playing, .paused, .ended:
@@ -1094,6 +1101,13 @@ final class AetherPlayer {
       reportFailure(Self.failure(engine.errorInfo, message: message), generation: loadGeneration)
       return
     }
+    if case .id(let requested) = loadedPayload?.discTitle, selectedDiscTitleID != requested {
+      Logger.warning(
+        "[Playback] 请求的光盘标题 \(requested) 与引擎实际选中的标题 \(selectedDiscTitleID.map(String.init) ?? "无") 不一致")
+      displayedDiscTitleID = selectedDiscTitleID
+    }
+    // 同盘重载期间 `signals.discTitles` 刻意保留旧列表防菜单闪烁；AetherEngine 在 `load` 返回前同步发布
+    // 本次探测到的标题与选中编号，返回后若仍无选中标题（非光盘或未识别出标题），在此兜底清空残留列表。
     if selectedDiscTitleID == nil {
       discTitles = []
       displayedDiscTitleID = nil

@@ -18,6 +18,7 @@ final class EngineSignalsStandIn {
   @Published private(set) var state: PlaybackState = .idle
   @Published private(set) var isSessionReady = false
   @Published private(set) var videoRoute: VideoRoute = .none
+  @Published var activeAudioTrackIndex: Int?
   @Published private(set) var mediaChapters: [ServerChapter] = []
   @Published var discChapters: [ServerChapter] = []
   @Published var discTitles: [PlayerDiscTitle] = []
@@ -28,7 +29,9 @@ final class EngineSignalsStandIn {
   var signals: AetherPlayer.EngineSignals {
     AetherPlayer.EngineSignals(
       state: $state.eraseToAnyPublisher(), isSessionReady: $isSessionReady.eraseToAnyPublisher(),
-      videoRoute: $videoRoute.eraseToAnyPublisher(), mediaChapters: $mediaChapters.eraseToAnyPublisher(),
+      videoRoute: $videoRoute.eraseToAnyPublisher(),
+      activeAudioTrackIndex: $activeAudioTrackIndex.eraseToAnyPublisher(),
+      mediaChapters: $mediaChapters.eraseToAnyPublisher(),
       discChapters: $discChapters.eraseToAnyPublisher(), discTitles: $discTitles.eraseToAnyPublisher(),
       selectedDiscTitleID: $selectedDiscTitleID.eraseToAnyPublisher(), rebufferProgress: $rebufferProgress.eraseToAnyPublisher())
   }
@@ -66,6 +69,14 @@ final class EngineSignalsStandIn {
   func becomeReadyPaused() {
     isSessionReady = true
     state = .paused
+  }
+
+  /// 换音轨等内部重建（`stopInternal` 不清章节）：进入 `.loading`，会话不就绪、解码方式回到 `.none`、激活音轨清空。
+  func beginAudioReload() {
+    state = .loading
+    isSessionReady = false
+    videoRoute = .none
+    activeAudioTrackIndex = nil
   }
 
   /// 换音轨等内部重建（`stopInternal` 不清章节）：会话不就绪、解码方式回到 `.none`，章节留着上次的。

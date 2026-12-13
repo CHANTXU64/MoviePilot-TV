@@ -386,6 +386,111 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
     try await waitUntil { player.selectedSubtitleTrackID == firstExternalID }
   }
 
+  /// 暂停态下走软件解码换音轨时，引擎在 `loadSoftware` 返回前就先发布 `isSessionReady = true` 和 `.paused`，
+  /// 此时 `videoRoute` 还是 `.none`、`activeAudioTrackIndex` 还是 `nil`；播放器必须等解码方式定下后再判断，
+  /// 不能提前把 `pendingAudio` 清掉导致手动音轨选择丢记忆。
+  func testPausedSoftwareAudioSwitchWaitsForVideoRouteBeforeConfirming() async throws {
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals)
+    defer { player.stop() }
+    var confirmed: [(ManualTrackChoice?, PlaybackTrackIndices)] = []
+    let observation = player.observe { event, _ in
+      if case .tracksConfirmed(let choice) = event {
+        confirmed.append((choice, player.reportedTracks))
+      }
+    }
+    defer { observation.cancel() }
+
+    let video = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "track-selection", withExtension: "mkv"))
+    let source = ServerMediaSource(
+      id: "v", container: "mkv",
+      tracks: [
+        ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", language: "eng", isDefault: true),
+        ServerTrack(kind: .audio, serverStreamIndex: 5, position: 2, codec: "aac", language: "jpn"),
+      ],
+      defaultAudioStreamIndex: 1)
+    let policy = TrackSelectionPolicy(
+      source: source, settings: TrackSettings(audio: .automatic, subtitle: .simplified, mode: .off))
+    player.load(PlaybackPayload(media: .url(video)), startTime: nil, selection: policy)
+    try await waitUntil { player.loadReturnedAt != nil && player.audioTracks.count == 2 }
+
+    signals.activeAudioTrackIndex = 1
+    signals.settleRoute(chapters: [], route: .software)
+    signals.becomeReadyPaused()
+    try await waitUntil { confirmed.count == 1 && player.isPlaybackReady && player.selectedAudioTrackID == 1 }
+    XCTAssertNil(confirmed[0].0)
+    XCTAssertEqual(confirmed[0].1.audio, 1)
+
+    let item = MediaPlayerItem(baseItem: BaseItemDto(id: "m"), source: source, player: player, startSeconds: 0)
+    item.selectedAudioStreamIndex = 2
+
+    // 复现 `reloadWithAudioOverride` 走 `loadSoftware`（暂停态）的真实发布顺序：先 `.loading` 清空路由与音轨，
+    // 再在路由尚未定下时先就绪为 `.paused`，最后才定下 `.software` 路由并写回新音轨。
+    signals.beginAudioReload()
+    try await waitUntil { !player.isPlaybackReady && player.selectedAudioTrackID == nil }
+
+    signals.becomeReadyPaused()
+    try await waitUntil { player.isPlaybackReady }
+    // 让 `scheduleUpdate()` 派发的 `confirmAudioIfReady()` 完整跑过主线程，确认未提前清空等待。
+    try await Task.sleep(for: .milliseconds(40))
+    XCTAssertEqual(confirmed.count, 1, "解码方式与新音轨尚未发布时不应误判回落或提前确认")
+
+    signals.settleRoute(chapters: [], route: .software)
+    signals.activeAudioTrackIndex = 2
+    try await waitUntil { confirmed.count == 2 }
+    guard confirmed.count == 2, case .audio(let switched)? = confirmed[1].0 else {
+      return XCTFail("暂停态软件解码切音轨落定后必须发出手动音轨确认以写入记忆")
+    }
+    XCTAssertEqual(switched.id, 2)
+    XCTAssertEqual(confirmed[1].1.audio, 5)
+  }
+
+  /// 暂停态软件解码换音轨真正回落到另一条音轨时：等解码方式定下后必须结束等待、不写记忆，并恢复正常上报。
+  func testPausedSoftwareAudioSwitchFallbackClearsPendingOnceVideoRouteSettles() async throws {
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals)
+    defer { player.stop() }
+    var manual: [ManualTrackChoice] = []
+    let observation = player.observe { event, _ in
+      if case .tracksConfirmed(let choice?) = event { manual.append(choice) }
+    }
+    defer { observation.cancel() }
+
+    let video = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "track-selection", withExtension: "mkv"))
+    let source = ServerMediaSource(
+      id: "v", container: "mkv",
+      tracks: [
+        ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", language: "eng", isDefault: true),
+        ServerTrack(kind: .audio, serverStreamIndex: 5, position: 2, codec: "aac", language: "jpn"),
+      ],
+      defaultAudioStreamIndex: 1)
+    let policy = TrackSelectionPolicy(
+      source: source, settings: TrackSettings(audio: .automatic, subtitle: .simplified, mode: .off))
+    player.load(PlaybackPayload(media: .url(video)), startTime: nil, selection: policy)
+    try await waitUntil { player.loadReturnedAt != nil && player.audioTracks.count == 2 }
+
+    signals.activeAudioTrackIndex = 1
+    signals.settleRoute(chapters: [], route: .software)
+    signals.becomeReadyPaused()
+    try await waitUntil { player.isPlaybackReady && player.reportedTracks.audio == 1 }
+
+    let item = MediaPlayerItem(baseItem: BaseItemDto(id: "m"), source: source, player: player, startSeconds: 0)
+    item.selectedAudioStreamIndex = 2
+
+    signals.beginAudioReload()
+    try await waitUntil { !player.isPlaybackReady }
+    signals.becomeReadyPaused()
+    try await waitUntil { player.isPlaybackReady }
+    try await Task.sleep(for: .milliseconds(40))
+    XCTAssertNil(player.reportedTracks.audio, "路由未定前仍处于等待中，不提前按空音轨结束等待")
+
+    signals.settleRoute(chapters: [], route: .software)
+    signals.activeAudioTrackIndex = 1
+    try await waitUntil { player.reportedTracks.audio == 1 }
+    try await Task.sleep(for: .milliseconds(40))
+    XCTAssertTrue(manual.isEmpty, "引擎回落到旧音轨时不能把失败的手动切换写入记忆")
+  }
+
   private func payload(
     port: NWEndpoint.Port?, tracks: [(name: String, language: String, formatHint: String)]
   ) throws -> PlaybackPayload {

@@ -59,6 +59,8 @@ enum VideoPlayerDefaults {
   /// 控制条显示多久后自动收起；只显示进度条（跳转、轻触触控板）时更短。
   static let controlsAutoHideInterval: TimeInterval = 5
   static let progressAutoHideInterval: TimeInterval = 2
+  /// 播中缓冲自动露出进度条与慢跳转显示加载转圈前的延迟，避免短暂抖动或本地短跳转闪烁。
+  static let activityIndicatorDelay: Duration = .milliseconds(500)
   static let playbackRates: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
   /// 控制条收起后再按 Menu 是否先确认再退出。
   static let confirmClose = false
@@ -164,6 +166,7 @@ final class MediaSession {
   struct PlaybackState: Equatable {
     var isReady = false
     var isSeekable = false
+    var isSeeking = false
     var isBuffering = false
     /// 缓冲已走到恢复阈值的百分比（0…1）；引擎量不出目标的路径为 nil。
     var rebufferFraction: Double?
@@ -210,6 +213,7 @@ final class MediaSession {
   private(set) var startupCover: StartupCover? = .loading
 
   @ObservationIgnored private let playerAdapter: AetherPlayerAdapter
+  @ObservationIgnored private let startupTiming: DisplayModeGate.Timing
   @ObservationIgnored private let onExit: Exit
   @ObservationIgnored private let onSwitchItem: SwitchItem
   @ObservationIgnored private var pendingPlaybackStatus: PlaybackRequestStatus?
@@ -228,10 +232,12 @@ final class MediaSession {
 
   init(
     session: PlaybackSession,
+    startupTiming: DisplayModeGate.Timing = DisplayModeGate.Timing(),
     onExit: @escaping Exit,
     onSwitchItem: @escaping SwitchItem
   ) {
     self.session = session
+    self.startupTiming = startupTiming
     self.onExit = onExit
     self.onSwitchItem = onSwitchItem
     let player = session.makePlayer()
@@ -304,7 +310,7 @@ final class MediaSession {
     case .error, .stopped: return nil
     case .preparing, .playback: break
     }
-    if pendingSeek != nil || enginePlayer.isSeeking { return .seeking }
+    if pendingSeek != nil || playbackState.isSeeking { return .seeking }
     return playbackState.isBuffering ? .buffering : nil
   }
 
@@ -358,9 +364,11 @@ final class MediaSession {
     guard startupCover != nil else { return }
     startupCover = .loading
     let display = DisplayModeGate.currentDisplay
+    let timing = startupTiming
     displayTask = Task { [weak self] in
       await DisplayModeGate.wait(
         for: display,
+        timing: timing,
         show: { [weak self] cover in self?.startupCover = cover },
         isPlayerSettled: { [weak self] in
           guard let self else { return true }
@@ -700,6 +708,7 @@ final class MediaSession {
     let next = PlaybackState(
       isReady: hasStarted && enginePlayer.isPlaybackReady,
       isSeekable: enginePlayer.isSeekable || enginePlayer.status == .ended,
+      isSeeking: enginePlayer.isSeeking,
       isBuffering: enginePlayer.isBuffering,
       rebufferFraction: enginePlayer.isBuffering ? enginePlayer.rebufferFraction : nil,
       duration: duration.isFinite && duration > 0 ? .milliseconds(Int64(duration * 1000)) : nil)

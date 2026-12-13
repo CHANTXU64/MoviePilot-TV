@@ -536,10 +536,29 @@ final class InAppPlaybackModelTests: XCTestCase {
        "1080p 蓝光", "蓝光", "1080p MKV"])
     XCTAssertNil(sources[1].runTimeTicks)
     XCTAssertTrue(sources[1].mediaStreams.isEmpty)
-    XCTAssertEqual(try EmbyDirectPlay.select(from: [sources[1], sources[0]]).get().source.id, "m")
+    XCTAssertEqual(try EmbyDirectPlay.select(from: [sources[0], sources[1]]).get().source.id, "i",
+      "Emby 未探测流信息的原盘默认优先于普通版本")
+    XCTAssertEqual(try EmbyDirectPlay.select(from: [sources[1], sources[0]]).get().source.id, "i")
     XCTAssertEqual(try EmbyDirectPlay.select(from: [sources[1]]).get().source.id, "i")
     XCTAssertEqual(PlaybackResumePolicy.resumePosition(positionSeconds: 2700, durationSeconds: nil), 2700)
     XCTAssertFalse(PlaybackResumePolicy.isCompleted(positionSeconds: 2700, durationSeconds: 0))
+  }
+
+  func testEmbyMediaSourceDetectsRemoteFromIsRemoteFlagOrProtocol() throws {
+    let info = try decode(EmbyPlaybackInfo.self, #"""
+      {"MediaSources":[
+        {"Id":"flag-only","Container":"mkv","IsRemote":true,
+         "MediaStreams":[{"Type":"Video","Codec":"hevc","Width":3840,"ExtendedVideoType":"Hdr10"}]},
+        {"Id":"http-false","Container":"mkv","Protocol":"Http","IsRemote":false,
+         "MediaStreams":[{"Type":"Video","Codec":"hevc","Width":3840,"ExtendedVideoType":"Hdr10"}]},
+        {"Id":"legacy-local","Container":"mkv",
+         "MediaStreams":[{"Type":"Video","Codec":"h264","Profile":"High","Width":1920,"ExtendedVideoType":"None"}]}
+      ]}
+      """#)
+    XCTAssertEqual(info.mediaSources.map(\.isRemote), [true, true, false])
+    XCTAssertEqual(
+      try EmbyDirectPlay.select(from: [info.mediaSources[0], info.mediaSources[2]]).get().source.id, "legacy-local",
+      "只标 IsRemote: true 的源仍按远程处理，不顶替本地版本")
   }
 
   private func selected(_ sources: EmbyMediaSource...) -> String? {
@@ -562,17 +581,19 @@ final class InAppPlaybackModelTests: XCTestCase {
     let localLink = EmbyMediaSource(id: "local-link", container: "strm", protocol: "File", mediaStreams: [])
     XCTAssertEqual(selected(file, image), "iso")
     XCTAssertEqual(selected(image, file), "iso", "不对原盘做软件解码替换")
-    XCTAssertEqual(selected(version("iso", nil, "Hdr10"), file), "file")
-    XCTAssertEqual(selected(version("iso", 3840, nil), file), "file")
-    XCTAssertEqual(selected(file, version("iso", 1920, "Hdr10")), "file")
-    XCTAssertEqual(selected(file, version("iso", 3840, "None")), "file")
-    XCTAssertEqual(selected(version("iso", 3840, "Unknown"), version("sdr", 1920, "None")), "sdr")
+    XCTAssertEqual(selected(version("iso", nil, "Hdr10"), file), "iso", "缺宽度不阻挡优先原盘")
+    XCTAssertEqual(selected(version("iso", 3840, nil), file), "iso", "缺 HDR 类型不阻挡优先原盘")
+    XCTAssertEqual(selected(file, version("iso", nil, nil)), "iso", "Emby 未探测流信息的原盘优先于普通版本")
+    XCTAssertEqual(selected(file, version("iso", 1920, "Hdr10")), "file", "明确分辨率更低的原盘不顶替高画质普通版本")
+    XCTAssertEqual(selected(file, version("iso", 3840, "None")), "file", "明确丢失 HDR 的原盘不顶替 HDR 普通版本")
+    XCTAssertEqual(selected(version("iso", 3840, "Unknown"), version("sdr", 1920, "None")), "iso",
+      "未知动态范围标记不视为丢 HDR，且原盘分辨率不低于普通版本")
     XCTAssertEqual(selected(file, version("iso-short", 3840, "Hdr10", runtime: 9_000_000_000)), "file",
       "短片长的副盘/特典原盘不能顶替长正片普通版本")
     XCTAssertEqual(selected(image, version("unprobed", nil, nil)), "iso",
-      "排在前面的已探测原盘不被排在后面、缺少流信息的普通版本挤掉")
-    XCTAssertEqual(selected(version("unprobed", nil, nil), image), "unprobed",
-      "排在后面的原盘遇到流信息未知的在先版本保持保守不换")
+      "原盘排在前面且普通版本缺少流信息时优先原盘")
+    XCTAssertEqual(selected(version("unprobed", nil, nil), image), "iso",
+      "原盘排在后面且普通版本缺少流信息时同样优先原盘，保持顺序无关")
     XCTAssertEqual(selected(version("iso", 1920, "Hdr10"), file), "file",
       "排在前面的低分辨率原盘仍不压过已知更高画质的普通版本")
     XCTAssertEqual(selected(link, file), "file")
@@ -584,7 +605,10 @@ final class InAppPlaybackModelTests: XCTestCase {
       "本地文件（含本地原盘）优先于远程代转")
     XCTAssertEqual(selected(version("local", 1920, "None"), version("iso-remote", 3840, "Hdr10", protocol: "Http")), "local",
       "远程原盘不顶替本地文件")
-    XCTAssertEqual(selected(link, version("av1", 3840, "Hdr10", "av1"), version("iso", nil, nil), file), "file")
+    XCTAssertEqual(selected(link, version("av1", 3840, "Hdr10", "av1"), file), "file",
+      "没有合资格原盘时，普通文件继续应用同一剪辑硬解替换")
+    XCTAssertEqual(selected(link, version("av1", 3840, "Hdr10", "av1"), version("iso", nil, nil), file), "iso",
+      "同池内存在常规原盘时优先原盘")
     XCTAssertEqual(try EmbyDirectPlay.evaluate(link).get().source.id, "link", "仍可手动选中")
   }
 
@@ -2395,14 +2419,19 @@ final class PlaybackCoordinatorTests: XCTestCase {
         {"Id":"iso","Container":"iso","Size":0,"MediaStreams":[]},
         {"Id":"film","Container":"mkv","RunTimeTicks":72000000000}]}
       """#)
-    XCTAssertEqual(session.mediaSource.id, "film")
-    for (id, path) in [("iso", "stream.iso"), ("broken", "stream")] {
+    XCTAssertEqual(session.mediaSource.id, "iso", "未探测原盘优先于普通版本，未解析 STRM 仍保持可手动切换")
+    XCTAssertEqual(session.streamURL?.lastPathComponent, "stream.iso")
+    for (id, path, hasDuration) in [("film", "stream.mkv", true), ("broken", "stream", false)] {
       coordinator.switchItem(to: "e1", mediaSourceID: id, startPosition: 2700, in: session)
       await coordinator.switchTaskForTesting?.value
       XCTAssertEqual(session.mediaSource.id, id)
       XCTAssertEqual(session.streamURL?.lastPathComponent, path)
       XCTAssertEqual(session.startSeconds, 2700)
-      XCTAssertNil(session.watchProgress(at: 2700).durationSeconds)
+      if hasDuration {
+        XCTAssertEqual(session.watchProgress(at: 2700).durationSeconds, 7200)
+      } else {
+        XCTAssertNil(session.watchProgress(at: 2700).durationSeconds)
+      }
       XCTAssertFalse(session.watchProgress(at: 2700).completed)
     }
     coordinator.endCurrentSession()
@@ -3612,8 +3641,9 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
       {"MediaSources":[
         {"Id":"long","Name":"正片","Container":"mkv","RunTimeTicks":72000000000},
-        {"Id":"short-iso","Name":"DISC2/ISO","Container":"iso","RunTimeTicks":36000000000}]}
+        {"Id":"short-iso","Name":"DISC2/ISO","Container":"iso","RunTimeTicks":30000000000}]}
       """#)
+    XCTAssertEqual(session.mediaSource.id, "long")
     PlaybackURLProtocol.stub.configure {
       $0.items["lan.playback-tests.local|e1"] =
         #"{"Id":"e1","Type":"Episode","SeriesId":"s1","UserData":{"Played":false,"PlayCount":1}}"#
@@ -3791,6 +3821,83 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let posts = PlaybackURLProtocol.stub.requests().filter { $0.method == "POST" }
     XCTAssertEqual(posts.filter { $0.url.path == "/Sessions/Playing" }.count, 1)
     XCTAssertEqual(posts.filter { $0.url.path == "/Sessions/Playing/Stopped" }.count, 1)
+  }
+
+  /// 引擎对越界 `discTitleID` 会夹取回有效编号：重载返回后必须同步界面显示标题，并继续放出 `.positionConfirmed`，
+  /// 不得因为 `selectedDiscTitleID != requested` 而永久卡住冻结的正片进度。
+  func testDiscClampedTitleSyncsDisplayedTitleAndUnfreezesMainProgress() async throws {
+    let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "disc-selection", withExtension: "deflate"))
+    let compressed = try XCTUnwrap(NSData(contentsOf: fixture))
+    let image = try compressed.decompressed(using: .zlib) as Data
+    let server = try await PlaybackHTTPFixture.start { request in
+      let field = request.split(whereSeparator: \.isNewline).first { $0.lowercased().hasPrefix("range:") }
+      let bounds = field?.split(separator: "=").last?.split(separator: "-", omittingEmptySubsequences: false)
+      let size = image.count
+      guard let bounds, bounds.count == 2, let start = Int(bounds[0]), start >= 0, start < size else {
+        return Data("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+      }
+      let end = max(start, min(Int(bounds[1]) ?? size - 1, size - 1))
+      let headers = "HTTP/1.1 206 Partial Content\r\nContent-Type: video/iso\r\nAccept-Ranges: bytes\r\n"
+        + "Content-Range: bytes \(start)-\(end)/\(size)\r\nContent-Length: \(end - start + 1)\r\nConnection: close\r\n\r\n"
+      return Data(headers.utf8) + image[start...end]
+    }
+    defer { server.cancel() }
+    let port = try XCTUnwrap(server.port)
+    let client = EmbyClient(
+      baseURL: try XCTUnwrap(URL(string: "http://127.0.0.1:\(port.rawValue)/emby")), apiKey: "fixture-key",
+      deviceID: "fixture", session: PlaybackURLProtocol.session)
+    let selection = try EmbyDirectPlay.select(from: [
+      EmbyMediaSource(id: "image", container: "iso", mediaStreams: [])
+    ]).get()
+    let url = try client.directStreamURL(itemID: "e1", selection: selection, playSessionID: "disc-clamp")
+    let source = selection.source.serverSource()
+    let item = ServerMediaItem(id: "e1", kind: .episode)
+    let stream = PreparedStream(
+      item: item, source: source, sources: [source], playSessionID: "disc-clamp",
+      primary: PlaybackRoute(kind: .embyDirect, payload: PlaybackPayload(media: .url(url))), fallbacks: [])
+    let reporter = PlaybackReporter()
+    let session = PlaybackSession(
+      prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
+      reporter: reporter, trackStore: TrackMemoryStore(profile: nil), startup: .init(requested: .now))
+    let screen = MediaSession(
+      session: session, onExit: { _ in session.stop() }, onSwitchItem: { _, _, _, _, completion in completion(.discarded) })
+    let player = screen.enginePlayer
+    var confirmedPositions: [Double] = []
+    let observation = player.observe { event, _ in
+      if case .positionConfirmed(let seconds, _) = event { confirmedPositions.append(seconds) }
+    }
+    var failure: String?
+    session.onFailure = { failure = $0 }
+    defer {
+      observation.cancel()
+      screen.stop()
+    }
+    func waitForDisc(_ ready: () -> Bool) async throws {
+      for _ in 0..<500 where !ready() && failure == nil { try await Task.sleep(for: .milliseconds(20)) }
+      XCTAssertNil(failure)
+      XCTAssertTrue(ready(), "标题 \(String(describing: player.selectedDiscTitleID))，显示 \(String(describing: player.displayedDiscTitleID))")
+    }
+
+    screen.start()
+    try await waitForDisc { player.selectedDiscTitleID == 0 && player.hasFirstFrame && screen.canSeek }
+    session.handleCurrent(.positionConfirmed(12, isPlaying: true))
+    screen.selectDiscTitle(1)
+    try await waitForDisc { player.selectedDiscTitleID == 1 && player.hasFirstFrame }
+
+    // 请求一个不存在的标题编号 99：引擎夹取回正片 0 后，界面显示与位置确认都应跟随引擎真实标题，解冻正片进度。
+    confirmedPositions.removeAll()
+    var clampedPayload = stream.primary.payload
+    clampedPayload.discTitle = .id(99)
+    player.load(clampedPayload, startTime: 6, selection: TrackSelectionPolicy())
+    try await waitForDisc {
+      player.selectedDiscTitleID == 0 && player.displayedDiscTitleID == 0 && !confirmedPositions.isEmpty
+    }
+    XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 0)
+    XCTAssertFalse(session.isPlayingExtra)
+    // 解冻后不再卡在冻结时的 12 秒，后续写入采用新确认的正片位置。
+    XCTAssertEqual(session.watchProgress(at: 18).positionSeconds, 18)
+    screen.stop()
+    await reporter.waitForQueued()
   }
 
   func testManualExtrasKeepMainProgressAndDoNotOverwriteSeriesMemory() async throws {
@@ -4214,6 +4321,148 @@ final class PlaybackCoordinatorTests: XCTestCase {
 
     screen.stop()
     coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+  }
+
+  /// 起播遮挡超时撤下、以及播中持续缓冲时，控制条会自动露出进度条展示加载/缓冲指示；
+  /// 短暂缓冲抖动不闪烁，用户主动收起或正在浏览补充面板时也不强行打断。
+  func testBufferingAndStartupTimeoutRevealProgressWithoutFlicker() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let reporter = coordinator.reporterForTesting
+    let session = try await startEpisodeSession(coordinator)
+    session.onFailure = { _ in }
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals)
+    session.usePlayerForTesting(player)
+    let shortStartup = DisplayModeGate.Timing(
+      loadingResumeDelay: .milliseconds(20), blankLimit: .milliseconds(40),
+      loadingTimeout: .milliseconds(50), poll: .milliseconds(10))
+    let screen = MediaSession(
+      session: session,
+      startupTiming: shortStartup,
+      onExit: { _ in coordinator.endSession(session) },
+      onSwitchItem: { _, _, _, _, completion in completion(.discarded) })
+    let viewState = VideoPlayer.ViewState(activityIndicatorDelay: .milliseconds(60))
+    viewState.connect(mediaSession: screen)
+    defer {
+      viewState.disconnect()
+      screen.stop()
+      coordinator.endCurrentSession()
+    }
+
+    screen.start()
+    XCTAssertNotNil(screen.startupCover)
+    XCTAssertEqual(viewState.presentation, .hidden, "起播遮挡未撤前不提前露出进度条")
+
+    // 起播遮挡超时撤下但播放器仍在加载：立刻接管并露出进度条转圈。
+    try await waitUntil { screen.startupCover == nil && viewState.presentation == .progress }
+
+    // 起播就绪并收起控制条。
+    signals.finishReading(chapters: [])
+    try await waitUntil { screen.state == .playback && screen.activity == nil }
+    viewState.hideControls()
+    XCTAssertEqual(viewState.presentation, .hidden)
+
+    // 短暂缓冲抖动（小于延迟阈值）：不闪烁露出进度条。
+    player.isBufferingForTesting = true
+    signals.rebufferProgress = RebufferProgress(bufferedSeconds: 1, targetSeconds: 4)
+    try await waitUntil { screen.activity == .buffering }
+    player.isBufferingForTesting = false
+    signals.rebufferProgress = nil
+    try await waitUntil { screen.activity == nil }
+    try await Task.sleep(for: .milliseconds(90))
+    XCTAssertEqual(viewState.presentation, .hidden, "瞬时缓冲恢复后不应闪出进度条")
+
+    // 持续缓冲超过延迟阈值：自动露出进度条。
+    player.isBufferingForTesting = true
+    signals.rebufferProgress = RebufferProgress(bufferedSeconds: 1, targetSeconds: 4)
+    try await waitUntil { viewState.presentation == .progress }
+
+    // 同一轮缓冲中用户按返回键收起进度条：不再反复弹出对抗用户。
+    viewState.hideControls()
+    XCTAssertEqual(viewState.presentation, .hidden)
+    try await Task.sleep(for: .milliseconds(90))
+    XCTAssertEqual(viewState.presentation, .hidden)
+
+    // 恢复播放，进入补充面板后再发生缓冲：不强行关闭正在浏览的面板。
+    player.isBufferingForTesting = false
+    signals.rebufferProgress = nil
+    try await waitUntil { screen.activity == nil }
+    let supplementID = try XCTUnwrap(viewState.supplements.first?.id)
+    viewState.selectedSupplementID = supplementID
+    XCTAssertEqual(viewState.presentation, .supplement(supplementID))
+    player.isBufferingForTesting = true
+    signals.rebufferProgress = RebufferProgress(bufferedSeconds: 1, targetSeconds: 4)
+    try await waitUntil { screen.activity == .buffering }
+    try await Task.sleep(for: .milliseconds(90))
+    XCTAssertEqual(viewState.presentation, .supplement(supplementID), "浏览补充面板期间缓冲不能强行关闭面板")
+
+    viewState.disconnect()
+    screen.stop()
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+  }
+
+  /// 慢跳转超过延迟阈值未落定时在进度条显示转圈，开始拖动或跳转落定后立即清除；快跳转在阈值内落定时不闪烁。
+  func testDelayedSeekIndicatorShowsOnlyForSlowSeeksAndClearsOnLanding() async throws {
+    let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "track-selection", withExtension: "mkv"))
+    let prepared = PreparedPlayback(
+      connection: stubEmbyConnection,
+      stream: PreparedStream(
+        item: ServerMediaItem(id: "m1", kind: .movie, name: "片", runtimeSeconds: 6),
+        source: ServerMediaSource(id: "src1", container: "mkv", runtimeSeconds: 6),
+        sources: [ServerMediaSource(id: "src1", container: "mkv", runtimeSeconds: 6)],
+        playSessionID: "ps1",
+        primary: PlaybackRoute(kind: .embyDirect, payload: PlaybackPayload(media: .url(fixture))),
+        fallbacks: []),
+      moviePilot: nil)
+    let reporter = PlaybackReporter()
+    let session = PlaybackSession(
+      prepared: prepared, startPosition: 0, reporter: reporter,
+      trackStore: TrackMemoryStore(profile: nil), startup: PlaybackStartup(requested: .now))
+    let screen = MediaSession(
+      session: session,
+      onExit: { _ in session.stop() },
+      onSwitchItem: { _, _, _, _, completion in completion(.discarded) })
+    let slowViewState = VideoPlayer.ViewState(activityIndicatorDelay: .milliseconds(30))
+    slowViewState.connect(mediaSession: screen)
+    defer {
+      slowViewState.disconnect()
+      screen.stop()
+    }
+
+    screen.start()
+    try await waitUntil { screen.state == .playback && screen.canSeek && screen.startupCover == nil }
+    XCTAssertFalse(slowViewState.showsSeekingIndicator)
+
+    // 真实跳转经 80ms 合并窗与引擎 seek，在 30ms 延迟阈值后会触发慢跳转转圈，落定后自动清掉。
+    XCTAssertTrue(screen.seek(to: .seconds(2)))
+    XCTAssertFalse(slowViewState.showsSeekingIndicator, "刚发起跳转时先不闪烁转圈")
+    try await waitUntil { slowViewState.showsSeekingIndicator }
+    try await waitUntil { !screen.isSeeking && screen.activity == nil && !slowViewState.showsSeekingIndicator }
+
+    // 延迟阈值高于实际跳转耗时：快跳转不闪烁转圈。
+    slowViewState.disconnect()
+    let fastViewState = VideoPlayer.ViewState(activityIndicatorDelay: .seconds(5))
+    fastViewState.connect(mediaSession: screen)
+    defer { fastViewState.disconnect() }
+    XCTAssertTrue(screen.seek(to: .seconds(3)))
+    try await waitUntil { !screen.isSeeking && screen.activity == nil }
+    XCTAssertFalse(fastViewState.showsSeekingIndicator, "在延迟阈值内落定的短跳转不应显示转圈")
+
+    // 进入拖动状态会立即清掉慢跳转转圈，避免拖动中同时叠加跳转转圈。
+    fastViewState.disconnect()
+    let scrubViewState = VideoPlayer.ViewState(activityIndicatorDelay: .milliseconds(20))
+    scrubViewState.connect(mediaSession: screen)
+    defer { scrubViewState.disconnect() }
+    XCTAssertTrue(screen.seek(to: .seconds(1)))
+    try await waitUntil { scrubViewState.showsSeekingIndicator }
+    scrubViewState.beginScrub()
+    XCTAssertFalse(scrubViewState.showsSeekingIndicator, "开始拖动后立即清除慢跳转转圈")
+    scrubViewState.discardScrub()
+
+    scrubViewState.disconnect()
+    screen.stop()
     await reporter.waitForQueued()
   }
 

@@ -18,6 +18,7 @@
 // - 遥控器行为按系统播放器：去掉长按右键的 2 倍速，改为按住左右键快退、快进（`Scan`，见 VideoPlayer+RemoteCommands.swift）；
 //   拖动分「确认」「取消（回到原处）」「丢弃（换集、退出时直接清掉）」三种结束方式。
 // - 控制条不再压黑色渐变，只有打开面板时才压暗画面；控制条 5 秒、只显示进度条时 2 秒后自动收起。
+// - 起播遮挡撤下后、控制条隐藏期间遇到加载或持续缓冲，自动露出进度条显示转圈/缓冲环；慢跳转超时未落定也在进度条补显示转圈。
 //
 
 import Combine
@@ -45,6 +46,13 @@ extension VideoPlayer {
             case progress
             case controls
             case supplement(String, showsPlaybackButtons: Bool = true)
+        }
+
+        enum ActivityProgressReveal: Equatable {
+
+            case none
+            case immediate
+            case delayed
         }
 
         enum Element {
@@ -175,6 +183,8 @@ extension VideoPlayer {
 
         /// 单独存一份，只在开始、结束拖动时变：拖动和快退快进中位置每秒变好几次，只读这个的视图不必跟着重算。
         private(set) var isScrubbing = false
+        /// 跳转耗时超过 `activityIndicatorDelay` 时为真，供进度条显示转圈，避开本地短跳转闪烁。
+        private(set) var showsSeekingIndicator = false
 
         var selectedSupplementID: String? {
             get {
@@ -328,6 +338,7 @@ extension VideoPlayer {
                 if (oldValue == nil) != (scrubPosition == nil) {
                     isScrubbing = scrubPosition != nil
                     freezePlaybackTimeIfHidden()
+                    syncSeekingIndicator()
                     refreshAutoDismiss()
                 }
             }
@@ -359,11 +370,16 @@ extension VideoPlayer {
         private(set) weak var mediaSession: MediaSession?
 
         private let timer: PokeIntervalTimer
+        private let activityIndicatorDelay: Duration
         private var interactions: Set<Interaction> = []
         @ObservationIgnored
         private var cancellables: Set<AnyCancellable> = []
         @ObservationIgnored
         private var sessionObservations: Set<AnyCancellable> = []
+        @ObservationIgnored
+        private var bufferingRevealTask: Task<Void, Never>?
+        @ObservationIgnored
+        private var seekIndicatorTask: Task<Void, Never>?
 
 
         var isPresentingCloseConfirmation: Bool = false {
@@ -520,8 +536,12 @@ extension VideoPlayer {
             }
         }
 
-        init(timer: PokeIntervalTimer? = nil) {
+        init(
+            timer: PokeIntervalTimer? = nil,
+            activityIndicatorDelay: Duration = VideoPlayerDefaults.activityIndicatorDelay
+        ) {
             self.timer = timer ?? .init(defaultInterval: VideoPlayerDefaults.controlsAutoHideInterval)
+            self.activityIndicatorDelay = activityIndicatorDelay
 
             self.timer
                 .sink { [weak self] in
@@ -577,10 +597,12 @@ extension VideoPlayer {
 
         func connect(mediaSession: MediaSession) {
             sessionObservations.removeAll()
+            cancelActivityIndicatorTasks()
             self.mediaSession = mediaSession
             freezePlaybackTimeIfHidden()
 
-            var previousActivity: (MediaSession.Activity?, Bool)?
+            var previousActivity: (MediaSession.Activity?, Bool, Bool)?
+            var previousRevealInput: (MediaSession.Activity?, Bool)?
 
             let observations = [
                 ObservationToken { [weak mediaSession] in
@@ -611,21 +633,21 @@ extension VideoPlayer {
                     refreshAutoDismiss()
                 },
                 ObservationToken { [weak mediaSession] in
-                    (mediaSession?.activity, mediaSession?.canSeek == true)
-                } onChange: { [weak self] activity in
+                    (mediaSession?.activity, mediaSession?.canSeek == true, mediaSession?.startupCover != nil)
+                } onChange: { [weak self] state in
                     guard let self else { return }
 
-                    if let previousActivity, previousActivity == activity {
+                    if let previousActivity, previousActivity == state {
                         return
                     }
 
-                    previousActivity = activity
+                    previousActivity = state
 
-                    if activity.1, isAwaitingPlaybackFocus, isPresentingProgress {
+                    if state.1, isAwaitingPlaybackFocus, isPresentingProgress {
                         focusPlaybackControls()
                     }
 
-                    if !activity.1 {
+                    if !state.1 {
                         // 不能再跳转了（重新载入、换集）：只清状态。快退快进时暂停是这里加的，恢复播放。
                         let resumesPlayback = scanResumesPlayback
                         discardScrub()
@@ -634,6 +656,12 @@ extension VideoPlayer {
                         }
                     }
 
+                    let revealInput = (state.0, state.2)
+                    if previousRevealInput == nil || previousRevealInput! != revealInput {
+                        previousRevealInput = revealInput
+                        syncBufferingProgressReveal(activity: state.0, isStartupCovered: state.2)
+                    }
+                    syncSeekingIndicator()
                     refreshAutoDismiss()
                 },
                 // 换集、换版本开始加载：加载转圈在进度条上，要让它看得见，用户才知道操作已受理。
@@ -654,6 +682,7 @@ extension VideoPlayer {
 
         func disconnect() {
             sessionObservations.removeAll()
+            cancelActivityIndicatorTasks()
             discardScrub()
             timer.stop()
 
@@ -681,12 +710,29 @@ extension VideoPlayer {
             }
         }
 
+        /// 起播遮挡撤下后、控制条隐藏期间遇到加载或缓冲时，是否自动露出进度条显示转圈/缓冲环：
+        /// `.loading`（如起播遮挡超时或回前台重建）立刻露出；`.buffering` 延迟片刻仍未恢复再露出，避免瞬时抖动闪烁。
+        /// 已经显示进度条、控制条，或用户正在浏览补充面板时不动，不强行打断面板。
+        static func progressReveal(
+            for activity: MediaSession.Activity?,
+            from presentation: Presentation,
+            isStartupCovered: Bool
+        ) -> ActivityProgressReveal {
+            guard !isStartupCovered, presentation == .hidden else { return .none }
+
+            switch activity {
+            case .loading: return .immediate
+            case .buffering: return .delayed
+            case .seeking, .switchingDisplay, nil: return .none
+            }
+        }
+
         /// Reveal the least UI needed for a seek, retaining an already open overlay.
-        func showProgress(keepingControls: Bool = true) {
+        func showProgress(keepingControls: Bool = true, stealsOverlayActionFocus: Bool = true) {
             guard !isGestureLocked else { return }
 
             if presentation == .hidden || !keepingControls {
-                transition(to: .progress)
+                transition(to: .progress, focusesProgress: stealsOverlayActionFocus || !isOverlayActionFocused)
             } else {
                 refreshAutoDismiss()
             }
@@ -752,13 +798,17 @@ extension VideoPlayer {
             }
         }
 
-        private func transition(to presentation: Presentation) {
+        private func transition(to presentation: Presentation, focusesProgress: Bool = true) {
 
             let wasPresentingSupplement = isPresentingSupplement
             let wasPresentingProgress = isPresentingProgress
             let previousSupplementID = selectedSupplementID
 
             self.presentation = presentation
+            if presentation != .hidden {
+                bufferingRevealTask?.cancel()
+                bufferingRevealTask = nil
+            }
             freezePlaybackTimeIfHidden()
 
             if selectedSupplementID != guestSupplement?.id {
@@ -773,7 +823,7 @@ extension VideoPlayer {
                 containerView?.presentSupplementContainer(isPresentingSupplement)
             }
 
-            if isPresentingProgress, !wasPresentingProgress {
+            if isPresentingProgress, !wasPresentingProgress, focusesProgress {
                 focusPlaybackControls()
             }
 
@@ -782,6 +832,71 @@ extension VideoPlayer {
             }
 
             refreshAutoDismiss()
+        }
+
+        private func syncBufferingProgressReveal(activity: MediaSession.Activity?, isStartupCovered: Bool) {
+            switch Self.progressReveal(for: activity, from: presentation, isStartupCovered: isStartupCovered) {
+            case .none:
+                bufferingRevealTask?.cancel()
+                bufferingRevealTask = nil
+            case .immediate:
+                bufferingRevealTask?.cancel()
+                bufferingRevealTask = nil
+                showProgress(keepingControls: false, stealsOverlayActionFocus: false)
+            case .delayed:
+                guard bufferingRevealTask == nil else { return }
+
+                let delay = activityIndicatorDelay
+                bufferingRevealTask = Task { [weak self] in
+                    try? await Task.sleep(for: delay)
+                    guard !Task.isCancelled, let self,
+                          Self.progressReveal(
+                              for: self.mediaSession?.activity,
+                              from: self.presentation,
+                              isStartupCovered: self.mediaSession?.startupCover != nil
+                          ) == .delayed
+                    else { return }
+
+                    self.bufferingRevealTask = nil
+                    self.showProgress(keepingControls: false, stealsOverlayActionFocus: false)
+                }
+            }
+        }
+
+        private func syncSeekingIndicator() {
+            guard mediaSession?.activity == .seeking, !isScrubbing, mediaSession?.startupCover == nil else {
+                seekIndicatorTask?.cancel()
+                seekIndicatorTask = nil
+                if showsSeekingIndicator {
+                    showsSeekingIndicator = false
+                }
+                return
+            }
+
+            guard !showsSeekingIndicator, seekIndicatorTask == nil else { return }
+
+            let delay = activityIndicatorDelay
+            seekIndicatorTask = Task { [weak self] in
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled, let self,
+                      self.mediaSession?.activity == .seeking,
+                      !self.isScrubbing,
+                      self.mediaSession?.startupCover == nil
+                else { return }
+
+                self.seekIndicatorTask = nil
+                self.showsSeekingIndicator = true
+            }
+        }
+
+        private func cancelActivityIndicatorTasks() {
+            bufferingRevealTask?.cancel()
+            bufferingRevealTask = nil
+            seekIndicatorTask?.cancel()
+            seekIndicatorTask = nil
+            if showsSeekingIndicator {
+                showsSeekingIndicator = false
+            }
         }
 
         private func freezePlaybackTimeIfHidden() {
