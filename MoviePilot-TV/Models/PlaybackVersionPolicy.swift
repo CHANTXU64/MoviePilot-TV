@@ -2,6 +2,13 @@ import Foundation
 
 /// 只比较同一条目可播放的版本。片长差异可用于提示，改变播放和观看记录则需要明确标注。
 nonisolated enum PlaybackVersionPolicy {
+  /// 当次指定的版本必须命中，历史选择仅在仍可播放且属于正片时优先。
+  enum Preference: Equatable, Sendable {
+    case automatic
+    case remembered(String)
+    case manual(String)
+  }
+
   enum Hint: Sendable {
     case ordinary, part, extra
 
@@ -62,5 +69,55 @@ nonisolated enum PlaybackVersionPolicy {
 
   static func lengthText(seconds: Double) -> String {
     seconds < 60 ? "不到 1 分钟" : "\(Int((seconds / 60).rounded())) 分钟"
+  }
+}
+
+/// 版本编号只在一台服务器上的一个条目内有效。电影、各集和各媒体库副本分别记忆。
+@MainActor
+struct PlaybackVersionStore {
+  private struct Entry: Codable {
+    let file: ServerFileRef
+    let sourceID: String
+  }
+
+  private let defaults: UserDefaults
+  private let key: String?
+  private let limit: Int
+
+  init(profile: String?, defaults: UserDefaults = .standard, limit: Int = 200) {
+    self.defaults = defaults
+    key = profile?.nilIfBlank.map { "playback.versionMemory.\($0)" }
+    self.limit = limit
+  }
+
+  private var entries: [Entry] {
+    guard let key, let data = defaults.data(forKey: key) else { return [] }
+    return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
+  }
+
+  func preference(for file: ServerFileRef) -> PlaybackVersionPolicy.Preference {
+    guard let entry = entries.last(where: { $0.file == file }) else { return .automatic }
+    return .remembered(entry.sourceID)
+  }
+
+  /// 只保留最近手动选过的条目。重播、自动回退都不改变顺序。
+  func remember(_ sourceID: String, for file: ServerFileRef) {
+    guard let key, file.server.nilIfBlank != nil, file.itemID.nilIfBlank != nil, sourceID.nilIfBlank != nil else { return }
+    var list = entries.filter { $0.file != file }
+    list.append(Entry(file: file, sourceID: sourceID))
+    defaults.set(try? JSONEncoder().encode(list.suffix(limit)), forKey: key)
+  }
+
+  /// 已记版本首帧前失败时，避免下次仍被同一坏源挡住。只移除当时命中的记录。
+  func forget(_ sourceID: String, for file: ServerFileRef) {
+    guard let key else { return }
+    var list = entries
+    guard let index = list.firstIndex(where: { $0.file == file && $0.sourceID == sourceID }) else { return }
+    list.remove(at: index)
+    defaults.set(try? JSONEncoder().encode(list), forKey: key)
+  }
+
+  func clear() {
+    if let key { defaults.removeObject(forKey: key) }
   }
 }

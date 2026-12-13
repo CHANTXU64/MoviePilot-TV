@@ -1156,7 +1156,7 @@ final class EpisodeResolver {
           file: fromIndex ? candidate : nil, tmdbEpisodeID: tmdbEpisodeID, basis: confirmedBy[candidate.id],
           airDateReference: rechecksAirDate[candidate.id])
         switch ServerEpisodeIndex.admit(fresh, as: judgement) {
-        case .same: return .prepared(try await PlaybackPreparation.prepare(fresh, on: connection, episode: episode))
+        case .same: return .prepared(try await PlaybackPreparation.prepare(fresh, on: connection, scope: scope, episode: episode))
         case .airDateDiffers: return .airDateDiffers
         case .changed: return .stale
         case .lostEpisodeID: return .missingEpisodeID

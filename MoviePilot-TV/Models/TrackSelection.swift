@@ -44,7 +44,7 @@ nonisolated struct TrackSelectionPolicy: Sendable {
 
   func audioDecision(tracks: [PlayerTrack], map: PlaybackTrackIndexMap, selected: Int?) -> Int? {
     let choices = tracks.map(Choice.init)
-    if let remembered = Self.remembered(memory.audio, in: choices, selected: selected) { return remembered }
+    if let id = Self.remembered(memory.audio, ordinal: memory.audioOrdinal, in: choices, selected: selected) { return id }
     if let language = settings.audio.language, let id = Self.preferred(language, in: choices, selected: selected) { return id }
     if let id = map.playerID(source?.defaultAudioStreamIndex, kind: .audio) { return id }
     if let id = acceptedServerDefaultAudio(in: choices, selected: selected) { return id }
@@ -76,14 +76,17 @@ nonisolated struct TrackSelectionPolicy: Sendable {
   func subtitleDecision(
     tracks: [PlayerTrack], map: PlaybackTrackIndexMap, excluding: Set<Int> = []
   ) -> SubtitleDecision {
-    let choices = tracks.filter { !excluding.contains($0.id) }.map(Choice.init)
+    let all = tracks.map(Choice.init)
     switch memory.subtitle {
     case .off: return .off
     case .track(let feature):
-      if let id = Self.remembered(feature, in: choices) { return SubtitleDecision(id: id, mode: .on) }
+      if let id = Self.remembered(feature, ordinal: memory.subtitleOrdinal, in: all, excluding: excluding) {
+        return SubtitleDecision(id: id, mode: .on)
+      }
     case nil: break
     }
 
+    let choices = all.filter { !excluding.contains($0.track.id) }
     let language = settings.subtitle.language
     switch settings.mode {
     case .off: return .off
@@ -121,11 +124,20 @@ nonisolated struct TrackSelectionPolicy: Sendable {
     }
   }
 
-  private static func remembered(_ feature: TrackFeatures?, in choices: [Choice], selected: Int? = nil) -> Int? {
+  private static func remembered(
+    _ feature: TrackFeatures?, ordinal: TrackMemory.Ordinal?, in choices: [Choice],
+    selected: Int? = nil, excluding: Set<Int> = []
+  ) -> Int? {
     guard let feature else { return nil }
+    // 先在完整轨道表核对组内位置。外挂加载失败后先删掉一条会让其余轨道的序号前移。
     let exact = choices.filter { $0.feature == feature }
-    if exact.count == 1 { return exact[0].track.id }
-    return feature.language.flatMap { preferred($0, in: choices, selected: selected) }
+    if exact.count == 1, !excluding.contains(exact[0].track.id) { return exact[0].track.id }
+    if let ordinal, exact.count == ordinal.count, exact.indices.contains(ordinal.offset) {
+      let track = exact[ordinal.offset].track
+      if track.isExternal == ordinal.isExternal, !excluding.contains(track.id) { return track.id }
+    }
+    let available = choices.filter { !excluding.contains($0.track.id) }
+    return feature.language.flatMap { preferred($0, in: available, selected: selected) }
   }
 
   private static func languageMatchRank(_ tag: String?, for preferred: String) -> Int? {

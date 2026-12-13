@@ -48,6 +48,22 @@ nonisolated struct TrackSettings: Codable, Equatable, Sendable {
 }
 
 nonisolated struct TrackMemory: Codable, Equatable, Sendable {
+  /// 引擎轨道表中，完整特征相同的几条轨道里的相对位置。与文件流编号、服务器上报序号无关。
+  struct Ordinal: Codable, Equatable, Sendable {
+    let offset: Int
+    let count: Int
+    let isExternal: Bool
+
+    init?(_ selected: PlayerTrack, in tracks: [PlayerTrack]) {
+      let feature = TrackFeatures(selected)
+      let group = tracks.filter { TrackFeatures($0) == feature }
+      guard group.count > 1, let index = group.firstIndex(where: { $0.id == selected.id }) else { return nil }
+      offset = index
+      count = group.count
+      isExternal = selected.isExternal
+    }
+  }
+
   enum Subtitle: Codable, Equatable, Sendable {
     case off
     case track(TrackFeatures)
@@ -55,6 +71,8 @@ nonisolated struct TrackMemory: Codable, Equatable, Sendable {
 
   var audio: TrackFeatures?
   var subtitle: Subtitle?
+  var audioOrdinal: Ordinal?
+  var subtitleOrdinal: Ordinal?
 }
 
 /// 账号随播放会话冻结。每次写入只更新手动选择的那一项，不把另一项的自动决策一起记下。
@@ -152,12 +170,14 @@ struct TrackMemoryStore {
     access(key, serverKey: serverKey, change: nil)
   }
 
-  func remember(_ change: ManualTrackChoice, for key: Key?, serverKey: Key? = nil) {
-    _ = access(key, serverKey: serverKey, change: change)
+  func remember(_ change: ManualTrackChoice, for key: Key?, serverKey: Key? = nil, tracks: [PlayerTrack] = []) {
+    _ = access(key, serverKey: serverKey, change: change, tracks: tracks)
   }
 
   /// 读写共用身份解析。只认出服务器编号时沿用已有关联，补齐 TMDB 编号时合并旧记录。
-  private func access(_ key: Key?, serverKey: Key?, change: ManualTrackChoice?) -> TrackMemory {
+  private func access(
+    _ key: Key?, serverKey: Key?, change: ManualTrackChoice?, tracks: [PlayerTrack] = []
+  ) -> TrackMemory {
     guard let key, profile != nil else { return .init() }
     let original = entries
     var list = original
@@ -170,8 +190,14 @@ struct TrackMemoryStore {
         if list[index].key == serverKey {
           // 旧版可能分开存过两条。保留作品已有的手动选择，逐项补全缺失的音轨或字幕。
           let local = list.remove(at: index).memory
-          entry.memory.audio = entry.memory.audio ?? local.audio
-          entry.memory.subtitle = entry.memory.subtitle ?? local.subtitle
+          if entry.memory.audio == nil {
+            entry.memory.audio = local.audio
+            entry.memory.audioOrdinal = local.audioOrdinal
+          }
+          if entry.memory.subtitle == nil {
+            entry.memory.subtitle = local.subtitle
+            entry.memory.subtitleOrdinal = local.subtitleOrdinal
+          }
         } else {
           // 服务器条目重新刮削到了另一部作品，只解除旧关联，不把旧作品的选择带过来。
           list[index].serverKeys?.remove(serverKey)
@@ -180,8 +206,12 @@ struct TrackMemoryStore {
       entry.serverKeys = (entry.serverKeys ?? []).union([serverKey])
     }
     switch change {
-    case .audio(let track): entry.memory.audio = TrackFeatures(track)
-    case .subtitle(let track): entry.memory.subtitle = track.map { .track(TrackFeatures($0)) } ?? .off
+    case .audio(let track):
+      entry.memory.audio = TrackFeatures(track)
+      entry.memory.audioOrdinal = TrackMemory.Ordinal(track, in: tracks)
+    case .subtitle(let track):
+      entry.memory.subtitle = track.map { .track(TrackFeatures($0)) } ?? .off
+      entry.memory.subtitleOrdinal = track.flatMap { TrackMemory.Ordinal($0, in: tracks) }
     case nil: break
     }
     if entry.memory != TrackMemory() { list.append(entry) }

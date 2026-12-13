@@ -887,8 +887,8 @@ nonisolated enum EmbyDirectPlay {
   }
 
   /// 自动播放跳过已确认的附加内容，再在同一剪辑内优先硬解。手动指定的版本直接走 evaluate。
-  static func select(from sources: [EmbyMediaSource]) -> Result<Selection, Unsupported> {
-    choose(from: sources).map { chosen in
+  static func select(from sources: [EmbyMediaSource], rememberedSourceID: String? = nil) -> Result<Selection, Unsupported> {
+    choose(from: sources, rememberedSourceID: rememberedSourceID).map { chosen in
       if chosen.replacedForHardware {
         Logger.info("[Playback] 默认版本需要软件解码，改播同一剪辑的硬件解码版本 \(chosen.selection.source.id)")
       }
@@ -898,7 +898,7 @@ nonisolated enum EmbyDirectPlay {
 
   /// 纯选版决策（不记日志），供 `select(from:)` 和条目解码时的 `mainRuntime` 共用。
   private static func choose(
-    from sources: [EmbyMediaSource]
+    from sources: [EmbyMediaSource], rememberedSourceID: String? = nil
   ) -> Result<(selection: Selection, replacedForHardware: Bool), Unsupported> {
     var firstReason: Unsupported?
     var playable: [Selection] = []
@@ -914,6 +914,11 @@ nonisolated enum EmbyDirectPlay {
     typealias Version = (selection: Selection, role: PlaybackVersionPolicy.Role)
     let candidates: [Version] = zip(playable, roles).filter { $0.1 != .extra }
     guard !candidates.isEmpty else { return .failure(.noSource) }
+    // 用户上次确认播出的版本优先于本地、原盘和硬解排序。消失、重号或改成花絮时照常自动选版。
+    if let id = rememberedSourceID, sources.filter({ $0.id == id }).count == 1,
+      let remembered = candidates.first(where: { $0.selection.source.id == id }) {
+      return .success((remembered.selection, false))
+    }
     // 已解析版本里本地文件优先于远程代转（也不让远程版顶替本地软解）；
     // 只有未解析 STRM 时才回落到它们（本地优先）。
     let resolved = candidates.filter { !$0.selection.source.isUnresolvedSTRM }

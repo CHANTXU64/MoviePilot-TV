@@ -901,7 +901,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   private func start(_ prepared: PreparedPlayback, at position: Double, requested: ContinuousClock.Instant) {
     let session = PlaybackSession(
       prepared: prepared, startPosition: position, reporter: reporter,
-      trackStore: TrackMemoryStore(profile: apiService?.profileKey), startup: PlaybackStartup(requested: requested))
+      trackStore: TrackMemoryStore(profile: apiService?.profileKey), versionStore: scope.versionStore,
+      startup: PlaybackStartup(requested: requested))
     session.episodeQueue = self
     session.onFailure = { [weak self, weak session] message in
       guard let self, let session else { return }
@@ -948,7 +949,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           outcome = .success(
             try await coordinator.scope.run {
               try await PlaybackPreparation.prepare(
-                item, on: connection, preferredSourceID: mediaSourceID, episode: queued)
+                item, on: connection, scope: coordinator.scope, preferredSourceID: mediaSourceID, episode: queued)
             })
         }
       } catch {

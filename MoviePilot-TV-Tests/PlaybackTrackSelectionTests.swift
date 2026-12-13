@@ -380,6 +380,57 @@ final class PlaybackTrackSelectionTests: XCTestCase {
       "未向引擎预选服务器默认候选时，不能绕过映射直接接受 selected")
   }
 
+  func testDuplicateTracksRestoreOnlyWithinAnUnchangedFeatureGroup() throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = TrackMemoryStore(profile: "a", defaults: defaults)
+    let native = TrackMemoryStore.Key.server(name: "emby", type: "tv", id: "s")
+    let work = TrackMemoryStore.Key.tmdb(TMDBRef(type: "tv", id: 100))
+    let pg = [3, 7].map { PlayerTrack(id: $0, language: "chi", codec: "pgssub") }
+    let dts = [1, 2].map { PlayerTrack(id: $0, language: "chi", codec: "dca", channels: 6) }
+    store.remember(.subtitle(pg[1]), for: native, tracks: pg)
+    store.remember(.audio(dts[1]), for: native, tracks: dts)
+    let memory = TrackMemoryStore(profile: "a", defaults: defaults).memory(for: work, serverKey: native)
+    let policy = TrackSelectionPolicy(memory: memory)
+    let other = PlayerTrack(id: 3, language: "en", codec: "pgs")
+    let subtitles = [8, 10, 13].map { PlayerTrack(id: $0, language: "zh", codec: "hdmv_pgs_subtitle") }
+    let audio = [4, 6, 8].map { PlayerTrack(id: $0, language: "zho", codec: "dts", channels: 6) }
+    XCTAssertEqual(policy.subtitleDecision(tracks: [subtitles[0], other, subtitles[1]], map: .init()).id, 10)
+    XCTAssertEqual(policy.audioDecision(tracks: [audio[0], audio[1]], map: .init(), selected: 4), 6)
+    XCTAssertNil(policy.loadPreferences().audioSourceStreamIndex, "不能把组内序号当成文件流编号")
+    XCTAssertEqual(policy.subtitleDecision(tracks: subtitles, map: .init()).id, 8, "同特征数量变了，回退语言")
+    XCTAssertEqual(policy.audioDecision(tracks: audio, map: .init(), selected: 4), 4)
+    XCTAssertEqual(policy.subtitleDecision(tracks: [subtitles[2]], map: .init()).id, 13, "唯一命中仍有效")
+    XCTAssertEqual(policy.subtitleDecision(tracks: pg, map: .init(), excluding: [7]).id, 3)
+    let legacy = TrackMemory(audio: memory.audio, subtitle: memory.subtitle)
+    let old = try JSONDecoder().decode(TrackMemory.self, from: JSONEncoder().encode(legacy))
+    XCTAssertEqual(TrackSelectionPolicy(memory: old).subtitleDecision(tracks: pg, map: .init()).id, 3)
+
+    store.remember(.subtitle(nil), for: work)
+    XCTAssertNil(store.memory(for: native).subtitleOrdinal)
+    XCTAssertEqual(store.memory(for: work).subtitle, .off)
+    XCTAssertEqual(store.memory(for: work).audioOrdinal, memory.audioOrdinal)
+    store.remember(.audio(audio[0]), for: native, tracks: [audio[0]])
+    XCTAssertNil(store.memory(for: work).audioOrdinal)
+  }
+
+  func testFailedSidecarDoesNotShiftRememberedOrdinal() throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = TrackMemoryStore(profile: "a", defaults: defaults)
+    let key = TrackMemoryStore.Key.tmdb(TMDBRef(type: "movie", id: 1))
+    let tracks = [10, 11, 12].map { PlayerTrack(id: $0, language: "chi", codec: "srt", isExternal: true) }
+    store.remember(.subtitle(tracks[1]), for: key, tracks: Array(tracks.prefix(2)))
+    let policy = TrackSelectionPolicy(memory: store.memory(for: key))
+    XCTAssertEqual(policy.subtitleDecision(tracks: tracks, map: .init(), excluding: [10]).id, 11,
+      "完整列表是三条，排除失败项后不能当成原来两条的第二条")
+    let embedded = PlayerTrack(id: 9, language: "zh", codec: "subrip")
+    XCTAssertEqual(policy.subtitleDecision(tracks: [tracks[0], embedded], map: .init()).id, 10,
+      "原先记住的外挂位置不能直接套到内嵌轨")
+  }
+
   func testServerAliasesMergeExistingChoicesAndDetachWhenWorkChanges() throws {
     let suite = UUID().uuidString
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

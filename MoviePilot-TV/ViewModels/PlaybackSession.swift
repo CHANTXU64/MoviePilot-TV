@@ -74,6 +74,8 @@ final class PlaybackSession: Identifiable {
   /// 开始、进度、停止和观看进度写回都排进协调器的队列，按顺序发送，见 `PlaybackReporter`。
   private let reporter: PlaybackReporter
   private let trackStore: TrackMemoryStore
+  private let versionStore: PlaybackVersionStore
+  private var currentFile: ServerFileRef { ServerFileRef(server: connection.serverName, itemID: item.id) }
   private var startup: PlaybackStartup?
 
   var trackKey: TrackMemoryStore.Key? {
@@ -89,9 +91,10 @@ final class PlaybackSession: Identifiable {
 
   init(
     prepared: PreparedPlayback, startPosition: Double, reporter: PlaybackReporter,
-    trackStore: TrackMemoryStore, startup: PlaybackStartup
+    trackStore: TrackMemoryStore, versionStore: PlaybackVersionStore = .init(profile: nil), startup: PlaybackStartup
   ) {
     self.trackStore = trackStore
+    self.versionStore = versionStore
     self.startup = startup
     self.prepared = prepared
     if prepared.stream.isExtra {
@@ -316,6 +319,11 @@ final class PlaybackSession: Identifiable {
       }
       viewingState = .watching
     }
+    // 沿用当前载入代际的首个正片位置确认。请求受理、轨道就绪、首帧前退出都不产生版本记忆。
+    if confirmedPosition == nil, case .manual(let id) = prepared.stream.versionPreference,
+      id == mediaSource.id, !isPlayingExtra {
+      versionStore.remember(id, for: currentFile)
+    }
     confirmedPosition = position
     if !prepared.stream.isExtra { previousVersionProgress = nil }
   }
@@ -343,6 +351,10 @@ final class PlaybackSession: Identifiable {
     guard !isStopped, generation == player?.generation else { return }
     switch event {
     case .failed(let failure):
+      if isItemLoaded, confirmedPosition == nil, player?.firstFrameAt == nil, !isPlayingExtra,
+        case .remembered(let id) = prepared.stream.versionPreference, id == mediaSource.id {
+        versionStore.forget(id, for: currentFile)
+      }
       Logger.error(
         "[Playback] 播放失败: \(failure.kind ?? "unknown") \(failure.underlyingDomain ?? "") "
           + "\(failure.underlyingCode.map(String.init) ?? "") \(PlaybackLog.redacted(failure.message))")
@@ -368,7 +380,11 @@ final class PlaybackSession: Identifiable {
     case .tracksConfirmed(let choice):
       guard isItemLoaded, !isPlayingExtra else { return }
       if let choice, let identity = mainTrackIdentity {
-        trackStore.remember(choice, for: identity.key, serverKey: identity.serverKey)
+        let tracks = switch choice {
+        case .audio: player?.audioTracks
+        case .subtitle: player?.subtitleTracks
+        }
+        trackStore.remember(choice, for: identity.key, serverKey: identity.serverKey, tracks: tracks ?? [])
       }
       if var snapshot = frozenMain {
         snapshot.tracks = player?.reportedTracks ?? .init()

@@ -22,8 +22,8 @@ protocol MediaServerConnection: Sendable {
   func items(matching expected: LibraryItemExpectation) async throws -> [ServerMediaItem]
   /// 剧集的全部集（服务器顺序，带外部编号），不含缺失的集。
   func episodes(seriesID: String) async throws -> [ServerMediaItem]
-  /// 读取条目的播放信息并选定版本：`preferredSourceID` 指定时用它，否则按服务器的选版本规则（Emby 见 `EmbyDirectPlay.select`）。
-  func prepareStream(for item: ServerMediaItem, preferredSourceID: String?) async throws -> PreparedStream
+  /// 一次读取最新版本列表，依次考虑本次指定、历史选择和自动选版。
+  func prepareStream(for item: ServerMediaItem, version: PlaybackVersionPolicy.Preference) async throws -> PreparedStream
   /// 播放状态上报，让服务器后台显示“正在播放”。
   func report(
     _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool,
@@ -181,6 +181,7 @@ struct PreparedStream: Sendable {
   let primary: PlaybackRoute
   /// 首选路由不可用时可以再试的路由；现在恒为空。
   let fallbacks: [PlaybackRoute]
+  var versionPreference: PlaybackVersionPolicy.Preference = .automatic
 
   var allRoutes: [PlaybackRoute] { [primary] + fallbacks }
 
