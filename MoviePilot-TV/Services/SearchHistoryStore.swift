@@ -1,9 +1,9 @@
 import Combine
 import Foundation
 
-/// 搜索页的「最近搜索」：只存搜索词，不存类型，资源与字幕搜索共用一份。
+/// 搜索页的「最近搜索」：只存搜索词，不存类型，三种搜索共用一份。
 ///
-/// 聚合搜索不往这里记录：打字自动检索会记下一堆打了一半的词。
+/// 资源与字幕在按下搜索时记录；聚合搜索边打边搜，等焦点移进对上的结果才记，避免记下打了一半的词。
 /// 按 `profileKey` 分开存，`profileKey` 为 nil（还没拿到用户信息）时不记录也不显示。
 @MainActor
 final class SearchHistoryStore: ObservableObject {

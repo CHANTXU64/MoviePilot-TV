@@ -29,6 +29,8 @@ struct SystemView: View {
   @StateObject private var mediaSources = MediaSourceOptionsModel()
   @ObservedObject private var apiService: APIService
   @ObservedObject private var searchHistory = SearchHistoryStore.shared
+  /// 清空后 `revision` 递增，「清除搜索记录」那一行据此刷新。
+  @ObservedObject private var searchSuggestions = SearchSuggestionStore.shared
   private var memoryOptimization: MemoryOptimizationSettings
   @EnvironmentObject private var topShelfManager: TopShelfManager
   @State private var showAppInfo = false
@@ -84,8 +86,10 @@ struct SystemView: View {
   }
 
   private var searchHistorySummary: String {
-    let count = searchHistory.terms(for: apiService.profileKey).count
-    return count == 0 ? "无记录" : "最近搜索 \(count) 条"
+    let profileKey = apiService.profileKey
+    let count = searchHistory.terms(for: profileKey).count
+    if count > 0 { return "最近搜索 \(count) 条" }
+    return searchSuggestions.hasRecords(profileKey: profileKey) ? "有补全记录" : "无记录"
   }
 
   /// 应用内播放需要读取媒体服务器配置，只有管理员可用。

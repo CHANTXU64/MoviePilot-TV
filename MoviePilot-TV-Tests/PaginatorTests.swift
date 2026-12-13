@@ -1697,7 +1697,7 @@ final class PaginatorTests: XCTestCase {
   }
 
   /// `preparedFirstPage` 直接走 `processor`、不经过 `loadNextPage`，这条路径不触发回调。
-  /// 目前使用它的只有无收集器的合集详情页；将来接收集器时要记得单独补。
+  /// 用它的调用方（目前是合集详情页）要自己把预备好的第一页交给收集器。
   @MainActor
   func testPreparedFirstPageDoesNotFireOnPageLoaded() async {
     var loadedBatches: [[TestItem]] = []
