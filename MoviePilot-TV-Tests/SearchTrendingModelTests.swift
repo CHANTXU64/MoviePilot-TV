@@ -197,6 +197,38 @@ final class SearchTrendingModelTests: XCTestCase {
     await reloadTask.value
   }
 
+  /// A → B → A：B 还在路上时切回 A，不能因为“已经加载过 A”而永远空着。
+  func testTrendingSwitchingBackToFirstShelfReloads() async throws {
+    let service = makeService()
+    let gate = TrendingGate()
+    let model = SearchTrendingModel(
+      apiService: service,
+      fetchRecommend: { path in
+        if path == "recommend/slow" { await gate.wait() }
+        return [MediaInfo(tmdb_id: 9, title: path, type: "电影")]
+      },
+      fetchSubscriptionShares: { _ in [] }
+    )
+
+    let requestA = makeRequest(service, path: "recommend/good-a")
+    await model.load(requestA)
+    XCTAssertEqual(model.items.map(\.title), ["recommend/good-a"])
+
+    let requestB = makeRequest(service, path: "recommend/slow")
+    let bTask = Task { await model.reload(requestB) }
+    try await Task.sleep(nanoseconds: 100_000_000)
+    XCTAssertTrue(model.items.isEmpty, "切到 B 时先把上一档清掉")
+
+    // B 还没回来就切回 A：必须重新拉，不能因为“已经加载过 A”而空着。
+    await model.load(requestA)
+    XCTAssertEqual(
+      model.items.map(\.title), ["recommend/good-a"],
+      "切回上一档要能重新拿到内容")
+
+    await gate.open()
+    await bTask.value
+  }
+
   func testTrendingDropsResultsAfterSessionChange() async throws {
     let service = makeService()
     let gate = TrendingGate()

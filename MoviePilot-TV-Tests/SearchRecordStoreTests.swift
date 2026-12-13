@@ -333,6 +333,35 @@ final class SearchRecordStoreTests: XCTestCase {
     XCTAssertEqual(reopened.suggestions(for: "丙", profileKey: "c"), ["丙片"])
   }
 
+  /// 读失败期间收集的名字也要去重、守上限，不能无限堆积。
+  func testPendingNamesAreBoundedWhileStoreIsUnreadable() async throws {
+    try Data("not-json".utf8).write(to: temporaryFile)
+
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await store.prepare()
+    XCTAssertFalse(store.hasRecords(profileKey: "p"))
+    XCTAssertEqual(store.diskReadAttempts, 1, "第一次读盘失败")
+
+    let names = (0..<(SearchSuggestionStore.maximumCount + 20)).map { "作品\($0)" }
+    store.record(names, profileKey: "p")
+    store.record(names, profileKey: "p")  // 重复收集同一批
+    for index in 0..<3 { store.record(["作品额外\(index)"], profileKey: "p") }
+
+    XCTAssertEqual(store.diskReadAttempts, 1, "读失败后不能每收集一批就重读坏文件")
+    XCTAssertEqual(
+      store.pendingNameCount(profileKey: "p"), SearchSuggestionStore.maximumCount,
+      "待处理记录也要守每账号上限，重复名字只算一份")
+
+    // 文件修好后重新读盘：并入内存的记录同样守住上限。
+    try FileManager.default.removeItem(at: temporaryFile)
+    await store.prepare()
+    let suggestions = store.suggestions(
+      for: "作品", profileKey: "p", limit: SearchSuggestionStore.maximumCount + 100)
+    XCTAssertEqual(
+      suggestions.count, SearchSuggestionStore.maximumCount,
+      "读失败期间收集的名字也不能突破每账号上限")
+  }
+
   /// 盘上文件读不出来：不能当成空库把原文件覆盖掉，也不能宣称清除成功。
   func testUnreadableStoreIsNotOverwrittenAndClearFails() async throws {
     try Data("not-json".utf8).write(to: temporaryFile)

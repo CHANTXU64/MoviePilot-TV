@@ -3294,7 +3294,7 @@ extension SearchViewModelTests {
 
     // 用户翻电影行：这一页同时把电视剧带进共享缓冲，补回它那一行。
     await viewModel.moviePaginator?.loadMore(nil)
-    await viewModel.refillEmptyMediaRows()
+    await viewModel.refillExhaustedMediaRows()
 
     XCTAssertEqual(
       viewModel.tvPaginator?.items.map(\.title), ["第 5 页电视剧"],
@@ -3332,9 +3332,13 @@ extension SearchViewModelTests {
     }
 
     XCTAssertTrue(oldPaginator.isRetired, "新一轮开始后旧分页器要退役")
+    // 所有加载入口都要被挡住，不只是 refresh / loadMore。
     await oldPaginator.loadMore(nil)
     await oldPaginator.startRetryAfterError().value
     await oldPaginator.refresh()
+    await oldPaginator.retryAfterError()
+    await oldPaginator.loadMoreOrRetryAfterError(nil)
+    await oldPaginator.startLoadMoreOrRetryAfterError(nil).value
 
     let after = await SearchViewModelURLProtocol.stub.sitesValues(
       path: "/api/v1/media/search", query: "old").count
@@ -3342,6 +3346,58 @@ extension SearchViewModelTests {
 
     await gate.open()
     await searchTask.value
+  }
+
+  /// 分类已经有结果、后续页又被判成终页时，另一行翻到的内容也要能补进来，且不额外发请求。
+  func testRefillRecoversCategoryThatAlreadyHasResults() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    await SearchViewModelURLProtocol.stub.setMediaResults(
+      [
+        "1": #"[{"tmdb_id": 4001, "title": "首屏电影", "type": "电影", "year": "2026"},{"tmdb_id": 4101, "title": "首屏电视剧", "type": "电视剧", "year": "2026"}]"#,
+        "2": #"[{"tmdb_id": 4002, "title": "第 2 页电影", "type": "电影", "year": "2026"}]"#,
+        "3": #"[{"tmdb_id": 4003, "title": "第 3 页电影", "type": "电影", "year": "2026"}]"#,
+        "4": #"[{"tmdb_id": 4004, "title": "第 4 页电影", "type": "电影", "year": "2026"}]"#,
+        "5": #"[{"tmdb_id": 4005, "title": "第 5 页电影", "type": "电影", "year": "2026"}]"#,
+        "6": #"[{"tmdb_id": 4006, "title": "第 6 页电影", "type": "电影", "year": "2026"}]"#,
+        "7": #"[{"tmdb_id": 4107, "title": "第 7 页电视剧", "type": "电视剧", "year": "2026"}]"#,
+      ], forQuery: "deep-mixed")
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.searchType = .unified
+    viewModel.query = "deep-mixed"
+    await viewModel.autoSearch()
+
+    let tvPaginator = try XCTUnwrap(viewModel.tvPaginator)
+    XCTAssertEqual(tvPaginator.items.map(\.title), ["首屏电视剧"])
+
+    // 电视剧行先触底：后面几页都没有它 → 被判成“没有更多”。
+    await tvPaginator.loadMore(nil)
+    XCTAssertFalse(tvPaginator.hasMore, "扫完几页没有新内容后会被判成没有更多")
+
+    // 电影行继续往后翻，把第 7 页的电视剧带进共享缓冲。
+    await viewModel.moviePaginator?.loadMore(nil)
+
+    let requestsBeforeRefill = await SearchViewModelURLProtocol.stub.requestCount(
+      path: "/api/v1/media/search")
+    await viewModel.refillExhaustedMediaRows()
+    let requestsAfterRefill = await SearchViewModelURLProtocol.stub.requestCount(
+      path: "/api/v1/media/search")
+
+    XCTAssertEqual(
+      tvPaginator.items.map(\.title), ["首屏电视剧", "第 7 页电视剧"],
+      "已有结果的分页器被判终页后，也要能用共享缓冲里的内容补回来")
+    XCTAssertEqual(
+      requestsAfterRefill, requestsBeforeRefill,
+      "补行只用缓冲里已有的内容，不该再发请求")
   }
 
   /// 默认来源变了：同一个词要按新来源重搜，不能继续用旧结果。
@@ -3379,6 +3435,58 @@ extension SearchViewModelTests {
       path: "/api/v1/media/search", type: "media")
     XCTAssertGreaterThan(after.count, before.count, "来源变了要按新来源重搜同一个词")
     XCTAssertEqual(after.last ?? nil, target.rawValue, "新请求要带上新来源")
+  }
+
+  /// 来源在途时被改：不能因为“词没变”就把新来源的搜索挡掉。
+  func testChangingSourceWhileSearchInFlightStartsNewSourceSearch() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    let profileKey = try XCTUnwrap(service.profileKey)
+
+    let gate = SearchAsyncGate()
+    await SearchViewModelURLProtocol.stub.setGate(gate, forQuery: "inflight-source")
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.unifiedSearchDebounceNanoseconds = 50_000_000
+    viewModel.unifiedSearchCommitDebounceNanoseconds = 50_000_000
+    viewModel.searchType = .unified
+    viewModel.query = "inflight-source"
+    let firstSearch = Task { @MainActor in await viewModel.autoSearch() }
+    defer { firstSearch.cancel() }
+    try await withTimeout("first search to start", seconds: 3) {
+      await SearchViewModelURLProtocol.stub.waitForRequest(query: "inflight-source")
+    }
+
+    let target: MediaSearchSource = viewModel.mediaSearchSource == .douban ? .themoviedb : .douban
+    NotificationCenter.default.post(
+      name: .searchDefaultsDidChange,
+      object: SearchDefaultsChange(
+        profileKey: profileKey, defaultMediaSearchSource: target))
+
+    // 同一个词、新来源：必须真的再发一次，而不是被「这个词还在跑」挡住。
+    var sources = await SearchViewModelURLProtocol.stub.sourceValues(
+      path: "/api/v1/media/search", type: "media")
+    let deadline = Date().addingTimeInterval(3)
+    while !sources.contains(where: { $0 == target.rawValue }), Date() < deadline {
+      try await Task.sleep(nanoseconds: 30_000_000)
+      sources = await SearchViewModelURLProtocol.stub.sourceValues(
+        path: "/api/v1/media/search", type: "media")
+    }
+    XCTAssertEqual(viewModel.mediaSearchSource, target, "设置变更要同步到聚合搜索")
+    XCTAssertTrue(
+      sources.contains { $0 == target.rawValue },
+      "新请求要带上新来源；实际来源=\(sources)，期望=\(target.rawValue)")
+
+    await gate.open()
+    await firstSearch.value
   }
 
   /// 一次检索是一次记录边界：同一个词重新搜过之后，焦点再进来要能重新记录。

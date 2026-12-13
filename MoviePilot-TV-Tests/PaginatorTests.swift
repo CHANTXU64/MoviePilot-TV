@@ -1715,6 +1715,42 @@ final class PaginatorTests: XCTestCase {
     XCTAssertEqual(paginator.items, [TestItem(id: 1)])
     XCTAssertTrue(loadedBatches.isEmpty, "预置首页不触发回调")
   }
+
+  /// 退役后所有加载与重试入口都不能再发请求，包括错误终态下的那几条。
+  @MainActor
+  func testRetiredPaginatorStopsEveryLoadAndRetryEntry() async {
+    var fetchCount = 0
+    let paginator = Paginator<TestItem>(
+      threshold: 1,
+      fetcher: { _ in
+        fetchCount += 1
+        throw TestFailure.expected
+      },
+      processor: { items, incoming in
+        items.append(contentsOf: incoming)
+        return !incoming.isEmpty
+      },
+      onReset: {}
+    )
+
+    await paginator.refresh()
+    XCTAssertGreaterThan(fetchCount, 0, "先真的发一次请求")
+    XCTAssertTrue(paginator.hasError, "失败后进入错误态")
+
+    let countBeforeRetire = fetchCount
+    paginator.retire()
+    XCTAssertTrue(paginator.isRetired)
+
+    // 这些入口在 grep 出来的实现里都最终落到 runLoadSequence，退役后必须全部无效。
+    await paginator.retryAfterError()
+    await paginator.loadMoreOrRetryAfterError(nil)
+    await paginator.startLoadMoreOrRetryAfterError(nil).value
+    await paginator.startRetryAfterError().value
+    await paginator.refresh()
+    await paginator.loadMore(nil)
+
+    XCTAssertEqual(fetchCount, countBeforeRetire, "退役后任何入口都不能再发请求")
+  }
 }
 
 @MainActor
