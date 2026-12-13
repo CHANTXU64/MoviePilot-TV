@@ -627,9 +627,11 @@ class SearchViewModel: ObservableObject {
   }
 
   /// 上一次检索没有结果时的提示。这时保留上一轮列表不动，只在固定槽里浮一行说明。
-  /// 只在搜索框还是那个词时显示：改了词就撤下，改回来不用重搜也能再显示。
+  /// 只在搜索框里的词**和媒体来源**都还是那一次检索时显示：改词或改来源都撤下，
+  /// 改回来不用重搜也能再显示。
   var unifiedEmptyResultHint: String? {
-    normalizedQuery == unifiedQuery ? emptyResultHint : nil
+    // 用完整身份比：换了来源就是另一次搜索，上一轮“没有找到”的话不能再挂在屏幕上。
+    completedTarget == currentTarget ? emptyResultHint : nil
   }
   @Published private var emptyResultHint: String?
 
@@ -846,9 +848,8 @@ class SearchViewModel: ObservableObject {
 
     guard afterDebounce else {
       Task { @MainActor [weak self] in
-        // 这个 Task 无人持有：真正跑起来前要复核，避免切标签或清空搜索框后还多打一次请求。
-        guard let self, self.searchType == .unified,
-          self.normalizedQuery == searchQuery
+        // 这个 Task 无人持有：真正跑起来前要复核身份，避免切标签、换来源或清空后还多打一次请求。
+        guard let self, self.searchType == .unified, target == self.currentTarget
         else { return }
         await self.performUnifiedSearch(query: searchQuery)
       }
@@ -857,10 +858,12 @@ class SearchViewModel: ObservableObject {
     let delay =
       searchQuery == committedQuery
       ? unifiedSearchCommitDebounceNanoseconds : unifiedSearchDebounceNanoseconds
+    // 排新的之前先撤掉旧的：连续改来源时不能留下几个都按“词没变”通过的防抖任务。
+    cancelUnifiedDebounce()
     unifiedDebounceTask = Task { @MainActor [weak self] in
       try? await Task.sleep(nanoseconds: delay)
       guard !Task.isCancelled, let self else { return }
-      guard self.searchType == .unified, self.normalizedQuery == searchQuery,
+      guard self.searchType == .unified, target == self.currentTarget,
         !self.isAutoSearchSuspended
       else { return }
       self.unifiedDebounceTask = nil
@@ -889,6 +892,8 @@ class SearchViewModel: ObservableObject {
   /// 搜索失败后由用户主动重试；与自动检索共用同一条发布门禁。
   func retryUnifiedSearch() async {
     unifiedErrorMessage = nil
+    // 手动重试取代还在等的那次防抖：不然同一个身份会前后各跑一轮。
+    cancelUnifiedDebounce()
     await performUnifiedSearch(query: normalizedQuery)
   }
 
@@ -1004,8 +1009,8 @@ class SearchViewModel: ObservableObject {
       sharePag.cancel()
     }
     guard unifiedRuns.isCurrent(run) else { return }
-    // 搜索框已经换成别的词：这一轮的结果和失败都不再对应界面上的文字。
-    guard searchQuery == normalizedQuery else { return }
+    // 这一轮的身份必须仍然是搜索框此刻的身份：词或来源任一变了，结果和提示都不该再发布。
+    guard target == currentTarget else { return }
 
     let failure = unifiedFailureMessage(
       movie: moviePag,
