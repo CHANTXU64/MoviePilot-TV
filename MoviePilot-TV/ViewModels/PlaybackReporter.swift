@@ -14,6 +14,8 @@ final class PlaybackReporter {
   enum Kind {
     case start
     case progress
+    /// 初次确认和手动切轨各自携带当时的轨道，不能与周期进度合并。
+    case tracks
     /// 只写回观看进度，播放继续。
     case saveProgress
     /// 停止上报和观看进度写回。
@@ -49,7 +51,7 @@ final class PlaybackReporter {
   func enqueue(_ kind: Kind, for item: Item, _ work: @escaping @MainActor () async -> Void) {
     let superseded: Set<Kind>
     switch kind {
-    case .start: superseded = []
+    case .start, .tracks: superseded = []
     case .progress: superseded = [.progress]
     case .saveProgress, .finish: superseded = [.progress, .saveProgress]
     }

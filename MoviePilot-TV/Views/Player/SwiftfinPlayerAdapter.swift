@@ -642,7 +642,7 @@ final class MediaSession {
     case .statusChanged, .updated:
       refreshPlaybackState()
       syncPlaybackRequestStatus()
-    case .failed, .seekStarted, .positionConfirmed:
+    case .failed, .seekStarted, .positionConfirmed, .tracksConfirmed:
       break
     }
   }
@@ -804,8 +804,10 @@ final class MediaPlayerItem {
 
   var selectedSecondarySubtitleStreamIndex: Int? { nil }
 
+  var subtitleMode: TrackSettings.Mode { player.subtitleMode }
+
   var subtitlesEnabled: Bool {
-    player.selectedSubtitleTrackID != nil
+    subtitleMode != .off && player.selectedSubtitleTrackID != nil
   }
 
   var subtitlesRequested: Bool { subtitlesEnabled || player.loadingSubtitleTrackID != nil }
@@ -836,7 +838,7 @@ final class MediaPlayerItem {
   }
 
   func setSubtitlesEnabled(_ enabled: Bool) {
-    guard canSelectTracks, enabled != subtitlesRequested else { return }
+    guard canSelectTracks, enabled != subtitlesRequested || (enabled && subtitleMode == .forcedOnly) else { return }
     var index = subtitleTrackIndex(secondary: false)
     if enabled {
       if index < 0 { index = defaultSubtitleTrackIndex }
@@ -850,7 +852,7 @@ final class MediaPlayerItem {
 
   private func selectSubtitle(_ index: Int) {
     let track = player.subtitleTracks.first { $0.id == index }
-    if player.loadingSubtitleTrackID != nil || player.selectedSubtitleTrackID != track?.id {
+    if subtitleMode == .forcedOnly || player.loadingSubtitleTrackID != nil || player.selectedSubtitleTrackID != track?.id {
       player.selectSubtitleTrack(track?.id)
     }
   }

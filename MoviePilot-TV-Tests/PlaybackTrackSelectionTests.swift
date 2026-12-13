@@ -1,0 +1,225 @@
+import class AetherEngine.AetherEngine
+import XCTest
+
+@testable import MoviePilot_TV
+
+@MainActor
+final class PlaybackTrackSelectionTests: XCTestCase {
+  private func source(_ json: String) throws -> ServerMediaSource {
+    try JSONDecoder().decode(EmbyMediaSource.self, from: Data(json.utf8)).serverSource()
+  }
+
+  // capture-400105 的流字段和 ffprobe 给出的内嵌序号。省略地址和凭据。
+  func testEmbeddedThenSidecarRoundTrip() throws {
+    let source = try source(#"""
+      {"Id":"v","Container":"mkv","DefaultAudioStreamIndex":1,"DefaultSubtitleStreamIndex":3,"MediaStreams":[
+        {"Type":"Video","Index":0,"Codec":"h264"},
+        {"Type":"Audio","Index":1,"Codec":"aac","Language":"chi","Title":"国语 2.0","IsDefault":true},
+        {"Type":"Audio","Index":2,"Codec":"aac","Language":"jpn","Title":"日语 2.0"},
+        {"Type":"Subtitle","Index":3,"Codec":"subrip","Language":"chi","Title":"简体中文","IsDefault":true},
+        {"Type":"Subtitle","Index":4,"Codec":"ass","Language":"eng","Title":"English Forced","IsForced":true},
+        {"Type":"Subtitle","Index":5,"Codec":"srt","Language":"en","IsExternal":true,"DeliveryUrl":"/en.srt"}]}
+      """#)
+    let external = AetherEngine.externalSubtitleTrackIDBase
+    let map = PlaybackTrackIndexMap(
+      source: source, external: [ExternalSubtitle(url: URL(fileURLWithPath: "/en.srt"), serverStreamIndex: 5)],
+      audio: [PlayerTrack(id: 1, language: "zho", codec: "aac"), PlayerTrack(id: 2, language: "ja", codec: "aac")],
+      subtitles: [
+        PlayerTrack(id: 3, language: "zh-CN", codec: "srt"),
+        PlayerTrack(id: 4, language: "en", codec: "ass", isForced: true),
+        PlayerTrack(id: external, language: "en", codec: "subrip", isExternal: true),
+      ])
+    for (index, kind, id) in [(1, ServerTrack.Kind.audio, 1), (2, .audio, 2), (3, .subtitle, 3),
+      (4, .subtitle, 4), (5, .subtitle, external)] {
+      XCTAssertEqual(map.playerID(index, kind: kind), id)
+      XCTAssertEqual(map.serverIndex(id, kind: kind), index)
+    }
+    XCTAssertNil(map.playerID(1, kind: .subtitle))
+    XCTAssertNil(map.serverIndex(external, kind: .audio))
+  }
+
+  func testMismatchedAndAmbiguousIndicesAreNotGuessed() throws {
+    let source = try source(#"""
+      {"Id":"v","Container":"mkv","DefaultAudioStreamIndex":1,"MediaStreams":[
+        {"Type":"Audio","Index":1,"Codec":"aac","Language":"en","Title":"main"},
+        {"Type":"Audio","Index":2,"Codec":"aac","Language":"en","Title":"other"},
+        {"Type":"Subtitle","Index":4,"Codec":"pgssub","Language":"de"}]}
+      """#)
+    let audio = [PlayerTrack(id: 1, title: "other", language: "eng", codec: "AAC"),
+                 PlayerTrack(id: 7, title: "main", language: "en", codec: "aac")]
+    let map = PlaybackTrackIndexMap(source: source, external: [], audio: audio, subtitles: [
+      PlayerTrack(id: 4, language: "en", codec: "pgssub"),
+      PlayerTrack(id: 5, language: "deu", codec: "hdmv_pgs_subtitle"),
+    ])
+    XCTAssertEqual(map.playerID(1, kind: .audio), 7)
+    XCTAssertEqual(map.serverIndex(1, kind: .audio), 2)
+    XCTAssertEqual(map.playerID(4, kind: .subtitle), 5)
+    XCTAssertNil(map.serverIndex(4, kind: .subtitle))
+    let policy = TrackSelectionPolicy(source: source)
+    XCTAssertEqual(policy.loadPreferences().audioSourceStreamIndex, 1)
+    XCTAssertEqual(policy.audioDecision(tracks: audio, map: map, selected: 1), 7)
+    let ambiguous = PlaybackTrackIndexMap(
+      source: source, external: [],
+      audio: [1, 2].map { PlayerTrack(id: $0, title: "main", language: "en", codec: "aac") }, subtitles: [])
+    XCTAssertNil(ambiguous.playerID(1, kind: .audio))
+    XCTAssertNil(ambiguous.serverIndex(2, kind: .audio))
+    XCTAssertNil(ambiguous.playerID(4, kind: .subtitle))
+    let noServer = PlaybackTrackIndexMap(source: ServerMediaSource(id: "v", container: nil), external: [],
+      audio: audio, subtitles: [])
+    XCTAssertNil(noServer.serverIndex(1, kind: .audio))
+  }
+
+  func testAudioPriorityAcrossMemoryPreferenceServerAndFile() {
+    let japanese = PlayerTrack(id: 2, language: "jpn", codec: "aac")
+    let commentary = PlayerTrack(id: 3, language: "eng", codec: "opus", isCommentary: true)
+    let memories: [(TrackFeatures?, Int?)] = [
+      (TrackFeatures(commentary), 3),
+      (TrackFeatures(PlayerTrack(id: 8, language: "en", codec: "ac3")), 1),
+      (TrackFeatures(PlayerTrack(id: 6, language: "ko", codec: "aac")), nil),
+      (nil, nil),
+    ]
+    let preferences: [(TrackSettings.Audio, Int?)] = [(.english, 1), (.french, nil), (.automatic, nil)]
+    for (memory, remembered) in memories {
+      for (preference, preferred) in preferences {
+        for server in [2, 88, nil] {
+          for hasDefault in [false, true] {
+            let english = PlayerTrack(id: 1, language: "eng", codec: "aac", isDefault: hasDefault)
+            let tracks = [commentary, english, japanese]
+            let source = ServerMediaSource(id: "v", container: "mkv", tracks: [
+              ServerTrack(kind: .audio, serverStreamIndex: 2, position: 1, codec: "aac", language: "ja")
+            ], defaultAudioStreamIndex: server)
+            let map = PlaybackTrackIndexMap(source: source, external: [], audio: tracks, subtitles: [])
+            let policy = TrackSelectionPolicy(source: source, settings: .init(audio: preference),
+              memory: TrackMemory(audio: memory))
+            let before = policy.loadPreferences()
+            XCTAssertEqual(before.subtitleLanguages, [])
+            XCTAssertEqual(before.audioLanguages, [memory?.language, preference.language].compactMap { $0 })
+            XCTAssertEqual(before.audioSourceStreamIndex, memory == nil && preference == .automatic && server == 2 ? 2 : nil)
+            let fallback = server == 2 ? 2 : (hasDefault ? 1 : 3)
+            XCTAssertEqual(policy.audioDecision(tracks: tracks, map: map, selected: 3), remembered ?? preferred ?? fallback)
+          }
+        }
+      }
+    }
+  }
+
+  func testAudioMemoryUsesCurrentFileIndexAndPrefersMainTrack() {
+    let remembered = PlayerTrack(id: 71, title: "日语", language: "jpn", codec: "aac")
+    let source = ServerMediaSource(id: "v", container: "mkv", tracks: [
+      ServerTrack(kind: .audio, serverStreamIndex: 2, position: 1, codec: "aac", language: "ja", title: "日语")
+    ], defaultAudioStreamIndex: 1)
+    let policy = TrackSelectionPolicy(source: source, settings: .init(audio: .english),
+      memory: .init(audio: TrackFeatures(remembered)))
+    XCTAssertEqual(policy.loadPreferences().audioSourceStreamIndex, 2)
+    XCTAssertEqual(policy.loadPreferences().audioLanguages, ["ja", "en"])
+    let tracks = [
+      PlayerTrack(id: 1, language: "ja", codec: "aac", isDefault: true, isVisualImpaired: true),
+      PlayerTrack(id: 2, language: "ja", codec: "aac"),
+    ]
+    XCTAssertEqual(policy.audioDecision(tracks: tracks, map: .init(), selected: 1), 2)
+  }
+
+  func testEquallySuitableAudioDoesNotTriggerRebuild() {
+    let tracks = [
+      PlayerTrack(id: 1, language: "eng", codec: "aac", isDefault: true),
+      PlayerTrack(id: 2, language: "eng", codec: "truehd"),
+    ]
+    let policy = TrackSelectionPolicy(settings: .init(audio: .english))
+    XCTAssertEqual(policy.audioDecision(tracks: tracks, map: .init(), selected: 2), 2)
+  }
+
+  func testSubtitlePriorityAcrossModesAndDefaults() {
+    let preferred = PlayerTrack(id: 1, language: "chi", codec: "srt")
+    let remembered = PlayerTrack(id: 3, language: "ja", codec: "ass")
+    let memories: [(TrackMemory.Subtitle?, Int?)] = [
+      (.off, -1), (.track(TrackFeatures(remembered)), 3),
+      (.track(TrackFeatures(PlayerTrack(id: 7, language: "jpn", codec: "srt"))), 3),
+      (.track(TrackFeatures(PlayerTrack(id: 9, language: "fr", codec: "ass"))), nil), (nil, nil),
+    ]
+    for (memory, expected) in memories {
+      for mode in TrackSettings.Mode.allCases {
+        for hasLanguage in [true, false] {
+          for server in [-1, 3, 99, nil] {
+            for hasDefault in [true, false] {
+              let file = PlayerTrack(id: 2, language: "en", codec: "srt", isDefault: hasDefault)
+              let tracks = (hasLanguage ? [preferred] : []) + [file, remembered]
+              let source = ServerMediaSource(id: "v", container: "mkv", tracks: [
+                ServerTrack(kind: .subtitle, serverStreamIndex: 3, position: 0, codec: "ass", language: "jpn")
+              ], defaultSubtitleStreamIndex: server)
+              let map = PlaybackTrackIndexMap(source: source, external: [], audio: [], subtitles: tracks)
+              let policy = TrackSelectionPolicy(source: source, settings: .init(mode: mode), memory: .init(subtitle: memory))
+              let fallback = server == -1 ? -1 : (server == 3 ? 3 : (hasDefault ? 2 : -1))
+              let wanted = expected ?? (mode == .on ? (hasLanguage ? 1 : fallback) : -1)
+              let decision = policy.subtitleDecision(tracks: tracks, map: map)
+              XCTAssertEqual(decision.id ?? -1, wanted)
+              XCTAssertEqual(decision.mode, wanted == -1 ? .off : .on)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  func testForcedOnlyAndLanguageAliases() {
+    let full = PlayerTrack(id: 4, language: "zho", codec: "pgssub")
+    let forced = PlayerTrack(id: 5, language: "zh-Hans", codec: "srt", isForced: true)
+    let text = PlayerTrack(id: 6, language: "zh-CN", codec: "subrip")
+    let other = PlayerTrack(id: 7, language: "eng", codec: "dvdsub")
+    let policy = TrackSelectionPolicy(settings: .init(mode: .forcedOnly))
+    XCTAssertEqual(policy.subtitleDecision(tracks: [full, text, forced], map: .init()),
+      .init(id: 5, mode: .forcedOnly))
+    XCTAssertEqual(policy.subtitleDecision(tracks: [other, full, text], map: .init()),
+      .init(id: 4, mode: .forcedOnly, filterImages: true))
+    XCTAssertEqual(policy.subtitleDecision(tracks: [other, text], map: .init()), .off)
+    let traditional = PlayerTrack(id: 9, language: "zh-TW", codec: "ass")
+    let choices = [traditional, full, text]
+    XCTAssertEqual(TrackSelectionPolicy().subtitleDecision(tracks: choices, map: .init()).id, 6)
+    XCTAssertEqual(TrackSelectionPolicy(settings: .init(subtitle: .traditional))
+      .subtitleDecision(tracks: choices, map: .init()).id, 9)
+    let cantonese = PlayerTrack(id: 10, title: "粤语", language: "chi", codec: "aac")
+    XCTAssertEqual(TrackSelectionPolicy(settings: .init(audio: .cantonese))
+      .audioDecision(tracks: [full, cantonese], map: .init(), selected: 4), 10)
+  }
+
+  func testAccountAndWorkIsolationPersistenceAndLRU() throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let a = TrackMemoryStore(profile: "a", defaults: defaults, limit: 2)
+    let b = TrackMemoryStore(profile: "b", defaults: defaults)
+    let none = TrackMemoryStore(profile: nil, defaults: defaults)
+    let tv = TrackMemoryStore.Key(item: .init(id: "ep", kind: .episode, externalIDs: ["tmdb": "8"],
+      seriesID: "series"), server: "a", workTMDBID: 1)
+    let movie = TrackMemoryStore.Key(item: .init(id: "movie", kind: .movie, externalIDs: ["tmdb": "1"]),
+      server: "b", workTMDBID: nil)
+    let local = TrackMemoryStore.Key(item: .init(id: "movie", kind: .movie), server: "a", workTMDBID: nil)
+    XCTAssertEqual(tv, .tmdb(TMDBRef(type: "tv", id: 1)))
+    XCTAssertEqual(movie, .tmdb(TMDBRef(type: "movie", id: 1)))
+    XCTAssertEqual(local, .server(name: "a", type: "movie", id: "movie"))
+    XCTAssertNil(TrackMemoryStore.Key(item: .init(id: "ep", kind: .episode, externalIDs: ["tmdb":"8"]),
+      server: "a", workTMDBID: nil))
+    let audio = PlayerTrack(id: 2, title: "口述", language: "eng", codec: "aac", isVisualImpaired: true)
+    a.settings = TrackSettings(audio: .english, subtitle: .japanese, mode: .off)
+    a.remember(.subtitle(nil), for: tv)
+    a.remember(.audio(audio), for: tv)
+    a.remember(.subtitle(nil), for: movie)
+    let reopened = TrackMemoryStore(profile: "a", defaults: defaults, limit: 2)
+    XCTAssertEqual(reopened.settings, a.settings)
+    XCTAssertEqual(reopened.memory(for: tv), TrackMemory(audio: TrackFeatures(audio), subtitle: .off))
+    XCTAssertNil(b.memory(for: tv).subtitle)
+    XCTAssertEqual(b.settings, TrackSettings())
+    reopened.remember(.audio(audio), for: local)
+    XCTAssertNil(a.memory(for: movie).subtitle)
+    XCTAssertNotNil(a.memory(for: tv).audio)
+    XCTAssertNotNil(a.memory(for: local).audio)
+    b.remember(.audio(audio), for: local)
+    a.clear()
+    XCTAssertEqual(a.memory(for: local), .init())
+    XCTAssertEqual(a.settings.mode, .off)
+    XCTAssertNotNil(b.memory(for: local).audio)
+    none.remember(.audio(audio), for: local)
+    none.settings = a.settings
+    XCTAssertEqual(none.settings, .init())
+    XCTAssertEqual(none.memory(for: local), .init())
+  }
+}

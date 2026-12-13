@@ -42,7 +42,9 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
                 } label: {
                     Label(L10n.subtitles, systemImage: systemImage)
 
-                    if playbackItem.isShowingSubtitlesOnSkipBack {
+                    if playbackItem.subtitleMode == .forcedOnly {
+                        Text("仅强制")
+                    } else if playbackItem.isShowingSubtitlesOnSkipBack {
                         Text(L10n.showOnSkipBack)
                     }
                 }
@@ -76,10 +78,10 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
                 .filter { !secondary || $0.index != playbackItem.subtitleTrackIndex(secondary: false) }
         }
 
-        private var isEnabled: Binding<Bool> {
+        private var mode: Binding<TrackSettings.Mode> {
             Binding(
-                get: { playbackItem.subtitlesRequested },
-                set: { playbackItem.setSubtitlesEnabled($0) }
+                get: { playbackItem.subtitlesRequested ? playbackItem.subtitleMode : .off },
+                set: { if $0 != .forcedOnly { playbackItem.setSubtitlesEnabled($0 != .off) } }
             )
         }
 
@@ -127,20 +129,13 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
 
         var body: some View {
             Section {
-                Picker(L10n.subtitles, selection: isEnabled) {
-                    Button {
-                        playbackItem.setSubtitlesEnabled(true)
-                    } label: {
-                        Text(L10n.on)
-
-                        if playbackItem.isShowingSubtitlesOnSkipBack {
-                            Text(L10n.showOnSkipBack)
-                        }
+                Picker(L10n.subtitles, selection: mode) {
+                    Text(L10n.on).tag(TrackSettings.Mode.on)
+                        .disabled(streams(secondary: false).isEmpty)
+                    if playbackItem.subtitleMode == .forcedOnly {
+                        Text("仅强制").tag(TrackSettings.Mode.forcedOnly)
                     }
-                    .tag(true)
-                    .disabled(streams(secondary: false).isEmpty)
-
-                    Text(L10n.off).tag(false)
+                    Text(L10n.off).tag(TrackSettings.Mode.off)
                 }
                 .pickerStyle(.inline)
                 .labelsHidden()

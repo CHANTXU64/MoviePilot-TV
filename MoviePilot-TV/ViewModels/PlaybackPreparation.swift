@@ -12,7 +12,13 @@ enum PlaybackPreparation {
     let item = try await scope.run { try await playableItem(requested, on: connection) }
     async let moviePilot = PlaybackMetadataLookup.metadata(for: item, media: media, on: connection, scope: scope)
     let stream = try await connection.prepareStream(for: item, preferredSourceID: nil)
-    return PreparedPlayback(connection: connection, stream: stream, moviePilot: await moviePilot)
+    let resolved = await moviePilot
+    var prepared = PreparedPlayback(connection: connection, stream: stream, moviePilot: resolved?.metadata)
+    let type = item.kind == .movie ? "电影" : "电视剧"
+    let known = media?.type == type ? MediaIdentifier.validNumericIdentifier(media?.tmdb_id) : nil
+    let seriesID = requested.kind == .series ? requested.externalIDs["tmdb"].flatMap(Int.init) : nil
+    prepared.workTMDBID = known ?? MediaIdentifier.validNumericIdentifier(seriesID) ?? resolved?.workTMDBID
+    return prepared
   }
 
   /// 按集播放（`episode` 不为 nil）时条目信息来自集列表；换版本时由调用方沿用原来的。

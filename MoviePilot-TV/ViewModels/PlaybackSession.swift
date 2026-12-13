@@ -1,6 +1,20 @@
 import Combine
 import Foundation
 
+/// 首次播放、换集和换版本分别计时。重建管线不会重置本次起播的首帧。
+struct PlaybackStartup {
+  let requested: ContinuousClock.Instant
+  var prepared: ContinuousClock.Instant = .now
+
+  func summary(loaded: ContinuousClock.Instant, firstFrame: ContinuousClock.Instant) -> String {
+    func milliseconds(_ time: ContinuousClock.Instant) -> Int64 {
+      let elapsed = requested.duration(to: time).components
+      return elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
+    }
+    return "[Playback] 起播耗时 准备完成 \(milliseconds(prepared)) ms，载入返回 \(milliseconds(loaded)) ms，首帧 \(milliseconds(firstFrame)) ms"
+  }
+}
+
 /// 一次全屏播放：持有播放器（`AetherPlayer`），负责起播位置、进度上报和收尾。播放中换集、换版本只替换条目，界面不重新弹出。
 /// `stop()` 可重复调用。
 @MainActor
@@ -40,8 +54,21 @@ final class PlaybackSession: Identifiable {
   private var progressTask: Task<Void, Never>?
   /// 开始、进度、停止和观看进度写回都排进协调器的队列，按顺序发送，见 `PlaybackReporter`。
   private let reporter: PlaybackReporter
+  private let trackStore: TrackMemoryStore
+  private var startup: PlaybackStartup?
 
-  init(prepared: PreparedPlayback, startPosition: Double, reporter: PlaybackReporter) {
+  var trackKey: TrackMemoryStore.Key? {
+    TrackMemoryStore.Key(
+      item: item, server: connection.serverName,
+      workTMDBID: episode?.context.tmdbID ?? prepared.workTMDBID)
+  }
+
+  init(
+    prepared: PreparedPlayback, startPosition: Double, reporter: PlaybackReporter,
+    trackStore: TrackMemoryStore, startup: PlaybackStartup
+  ) {
+    self.trackStore = trackStore
+    self.startup = startup
     self.prepared = prepared
     self.startPosition = startPosition
     self.reporter = reporter
@@ -111,7 +138,7 @@ final class PlaybackSession: Identifiable {
     registeredLogSecrets = PlaybackEngineLog.register(secretsIn: payload)
     player.load(
       payload, startTime: startPosition > 0 ? startPosition : nil,
-      preferences: TrackSelectionPolicy.loadPreferences())
+      selection: TrackSelectionPolicy(source: mediaSource, settings: trackStore.settings, memory: trackStore.memory(for: trackKey)))
     guard !isStopped else { return }
     itemDidLoad()
   }
@@ -127,11 +154,12 @@ final class PlaybackSession: Identifiable {
 
   /// 换成另一集或另一个版本：当前条目照常上报停止并保存进度，新条目等播放界面调用 `start()` 后起播。
   /// 电视保持当前显示模式；播放器交给下一次载入原位替换，旧画面保留到新条目就绪，不出现黑帧。
-  func replaceItem(with next: PreparedPlayback, startPosition: Double) {
+  func replaceItem(with next: PreparedPlayback, startPosition: Double, startup: PlaybackStartup) {
     guard !isStopped else { return }
     endCurrentItem()
     player?.handOverForItemReplacement()
     loggedEngineMessages = 0
+    self.startup = startup
     prepared = next
     self.startPosition = startPosition
     confirmedPosition = nil
@@ -158,7 +186,9 @@ final class PlaybackSession: Identifiable {
     guard isItemLoaded else { return }
     isItemLoaded = false
     let position = currentSeconds
-    let ending = EndedItem(stream: prepared.stream, positionSeconds: position, progress: watchProgress(at: position))
+    let ending = EndedItem(
+      stream: prepared.stream, positionSeconds: position, progress: watchProgress(at: position),
+      tracks: player?.reportedTracks ?? .init())
     let connection = prepared.connection
     reporter.enqueue(.finish, for: reportedItem) { await Self.finishItem(ending, connection: connection) }
   }
@@ -215,8 +245,7 @@ final class PlaybackSession: Identifiable {
 
   private func observe(_ player: AetherPlayer) {
     playerObservation = player.observe { [weak self] event, generation in
-      guard let self, !self.isStopped else { return }
-      self.handle(event, generation: generation)
+      self?.handle(event, generation: generation)
     }
     progressTask = Task { [weak self] in
       while !Task.isCancelled {
@@ -232,7 +261,7 @@ final class PlaybackSession: Identifiable {
   /// 处理播放器事件（测试也直接调用它模拟播放器）。`generation` 是事件所属的那次载入（`AetherPlayer.generation`）：
   /// 换条目后才处理到的上一条目的失败或暂停不能算到新条目头上，直接丢弃。
   func handle(_ event: AetherPlayer.Event, generation: UInt64) {
-    guard generation == player?.generation else { return }
+    guard !isStopped, generation == player?.generation else { return }
     switch event {
     case .failed(let failure):
       Logger.error(
@@ -247,7 +276,21 @@ final class PlaybackSession: Identifiable {
       if isItemLoaded { viewingState = .afterSeek(firstPlayingPosition: nil) }
     case .positionConfirmed(let position, let isPlaying):
       if isItemLoaded { confirmViewingPosition(position, isPlaying: isPlaying) }
-    case .statusChanged, .updated:
+    case .tracksConfirmed(let choice):
+      guard isItemLoaded else { return }
+      if let choice { trackStore.remember(choice, for: trackKey) }
+      let progress: PlaybackReportEvent.Progress = switch choice {
+      case .audio: .audioTrackChange
+      case .subtitle: .subtitleTrackChange
+      case nil: .timeUpdate
+      }
+      report(.progress(progress), isPaused: player?.status == .paused, position: currentSeconds, kind: .tracks)
+    case .updated:
+      if isItemLoaded, let startup, let loaded = player?.loadReturnedAt, let frame = player?.firstFrameAt {
+        Logger.info(startup.summary(loaded: loaded, firstFrame: frame))
+        self.startup = nil
+      }
+    case .statusChanged:
       break
     }
   }
@@ -260,21 +303,23 @@ final class PlaybackSession: Identifiable {
 
   // MARK: - 上报（排进 `PlaybackReporter` 按顺序发送，调用方不等结果，失败只记日志）
 
-  private func report(_ event: PlaybackReportEvent, isPaused: Bool, position: Double) {
+  private func report(
+    _ event: PlaybackReportEvent, isPaused: Bool, position: Double, kind: PlaybackReporter.Kind = .progress
+  ) {
     let stream = prepared.stream
     let connection = prepared.connection
-    let kind: PlaybackReporter.Kind = event == .start ? .start : .progress
-    reporter.enqueue(kind, for: reportedItem) {
-      await Self.send(event, for: stream, positionSeconds: position, isPaused: isPaused, connection: connection)
+    let tracks = event == .start ? PlaybackTrackIndices() : player?.reportedTracks ?? .init()
+    reporter.enqueue(event == .start ? .start : kind, for: reportedItem) {
+      await Self.send(event, for: stream, positionSeconds: position, isPaused: isPaused, tracks: tracks, connection: connection)
     }
   }
 
   private static func send(
     _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool,
-    connection: any MediaServerConnection
+    tracks: PlaybackTrackIndices, connection: any MediaServerConnection
   ) async {
     do {
-      try await connection.report(event, for: stream, positionSeconds: positionSeconds, isPaused: isPaused)
+      try await connection.report(event, for: stream, positionSeconds: positionSeconds, isPaused: isPaused, tracks: tracks)
     } catch {
       Logger.warning("[Playback] 播放状态上报失败: \(error.localizedDescription)")
     }
@@ -285,11 +330,14 @@ final class PlaybackSession: Identifiable {
     let stream: PreparedStream
     let positionSeconds: Double
     let progress: WatchProgress
+    var tracks = PlaybackTrackIndices()
   }
 
   /// 先上报停止，再写回观看进度；按顺序发，写回不会被停止上报刚更新的数据盖掉。
   static func finishItem(_ ending: EndedItem, connection: any MediaServerConnection) async {
-    await send(.stopped, for: ending.stream, positionSeconds: ending.positionSeconds, isPaused: true, connection: connection)
+    await send(
+      .stopped, for: ending.stream, positionSeconds: ending.positionSeconds, isPaused: true,
+      tracks: ending.tracks, connection: connection)
     await saveWatchProgress(ending.progress, connection: connection)
   }
 

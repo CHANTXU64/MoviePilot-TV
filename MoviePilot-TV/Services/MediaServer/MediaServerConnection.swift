@@ -25,8 +25,10 @@ protocol MediaServerConnection: Sendable {
   /// 读取条目的播放信息并选定版本：`preferredSourceID` 指定时用它，否则按服务器的选版本规则（Emby 见 `EmbyDirectPlay.select`）。
   func prepareStream(for item: ServerMediaItem, preferredSourceID: String?) async throws -> PreparedStream
   /// 播放状态上报，让服务器后台显示“正在播放”。
-  func report(_ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool)
-    async throws
+  func report(
+    _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool,
+    tracks: PlaybackTrackIndices
+  ) async throws
   /// 写回观看进度（续播点、已看完、最后播放时间）。
   func saveWatchProgress(_ progress: WatchProgress) async throws
   /// 拖动预览图的图集地址（如 Jellyfin trickplay）；服务器没有时为 nil。
@@ -183,6 +185,12 @@ struct PreparedStream: Sendable {
   var allRoutes: [PlaybackRoute] { [primary] + fallbacks }
 }
 
+/// 发出事件时已核实的服务器流序号。nil 不上报，字幕 -1 表示确定关闭。
+nonisolated struct PlaybackTrackIndices: Equatable, Sendable {
+  var audio: Int?
+  var subtitle: Int?
+}
+
 /// 播放状态上报。
 enum PlaybackReportEvent: Equatable, Sendable {
   case start
@@ -194,6 +202,8 @@ enum PlaybackReportEvent: Equatable, Sendable {
     case timeUpdate
     case pause
     case unpause
+    case audioTrackChange
+    case subtitleTrackChange
   }
 }
 

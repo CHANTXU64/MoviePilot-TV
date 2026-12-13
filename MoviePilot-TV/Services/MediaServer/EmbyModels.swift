@@ -396,6 +396,9 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
       runtimeSeconds: runTimeTicks.map(EmbyTicks.seconds),
       chapters: serverChapters(itemID: trimmedNonEmpty([itemID, fallbackItemID]), image: chapterImage),
       markers: markers,
+      streams: mediaStreams.map {
+        ServerStream(index: $0.index, type: $0.streamType, isExternal: $0.isExternal == true)
+      },
       tracks: tracks(playableExternalSubtitlePositions: playableExternalSubtitlePositions),
       defaultAudioStreamIndex: defaultAudioStreamIndex,
       defaultSubtitleStreamIndex: defaultSubtitleStreamIndex)
@@ -444,6 +447,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
       let title = trimmedNonEmpty([stream.title])
       switch stream.streamType {
       case "audio":
+        guard stream.isExternal != true else { return nil }
         return ServerTrack(
           kind: .audio, serverStreamIndex: stream.index, position: position, codec: stream.codec,
           language: stream.language, title: title, channels: stream.channels,

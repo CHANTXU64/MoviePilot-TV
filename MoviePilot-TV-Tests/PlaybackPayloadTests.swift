@@ -53,13 +53,13 @@ final class PlaybackPayloadTests: XCTestCase {
   func testLoadOptionsWithoutPayloadExtrasKeepNeutralDefaults() throws {
     let options = AetherPlayer.makeLoadOptions(
       payload: PlaybackPayload(media: .url(try url("http://lan.playback-tests.local/Videos/m1/stream.mkv"))),
-      preferences: TrackSelectionPolicy.loadPreferences(), matchContentEnabled: false,
+      preferences: TrackSelectionPolicy().loadPreferences(), matchContentEnabled: false,
       upscalePreference: false, losslessAudioPreference: false)
 
     XCTAssertEqual(options.httpHeaders, [:])
     XCTAssertTrue(options.externalSubtitles.isEmpty)
     XCTAssertEqual(options.preferredAudioLanguages, [])
-    XCTAssertEqual(options.preferredSubtitleLanguages, ["zh-Hans", "zh"])
+    XCTAssertEqual(options.preferredSubtitleLanguages, [], "起播后统一决定字幕，避免闪出错误轨道")
     XCTAssertTrue(options.skipsContainerAttachments)
     XCTAssertFalse(options.matchContentEnabled)
     XCTAssertFalse(options.upscalesFullHDVideo)

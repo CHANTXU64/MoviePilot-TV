@@ -34,6 +34,7 @@ struct SystemView: View {
   @State private var selectedDetail: SystemSettingsDetailItem?
   @State private var updateNotice: AppChangelogEntry?
   @State private var showLogoutConfirmation = false
+  @State private var clearingTracks: APIServiceSessionSnapshot?
   @State private var showsEpisodeTrialRule = false
   /// 「货架与顺序」「数据源与顺序」是否处于排序模式；同一时间只有一个排序页在前台。
   @State private var isOrderingContent = false
@@ -173,6 +174,7 @@ struct SystemView: View {
       selectedDetail = nil
       updateNotice = nil
       showLogoutConfirmation = false
+      clearingTracks = nil
       showsEpisodeTrialRule = false
     }
     .onChange(of: pendingPage) { _, _ in
@@ -283,7 +285,7 @@ struct SystemView: View {
       .frame(maxHeight: .infinity, alignment: .top)
       .allowsHitTesting(isActive)
       .systemSettingsExitCommand(
-        isEnabled: !topShelfPresentation.blocksInteraction && isSelected && isActive && page != .root
+        isEnabled: !topShelfPresentation.blocksInteraction && isSelected && isActive && page != .root && clearingTracks == nil
       ) {
         // 排序时拿起了一行：返回键先放下，留在本页。
         if movingContentID != nil {
@@ -386,7 +388,7 @@ struct SystemView: View {
           // 会同时触发 scrollTo(top)，随后焦点恢复又滚回原行，形成"先上滑再下滑"。
           isEnabled: !topShelfPresentation.blocksInteraction && isSelected && isActive && page == .root
             && !showAppInfo && updateNotice == nil && selectedDetail == nil
-            && !showLogoutConfirmation && !showsEpisodeTrialRule,
+            && !showLogoutConfirmation && clearingTracks == nil && !showsEpisodeTrialRule,
           onExitPress: {
             focusedItem = nil
             withAnimation(.easeInOut(duration: 0.24)) {
@@ -1273,6 +1275,27 @@ struct SystemView: View {
     #endif
   }
 
+  private func trackMenu<Value: Hashable & RawRepresentable>(
+    _ title: String, _ path: WritableKeyPath<TrackSettings, Value>, values: [Value], focus: SystemSettingsFocus
+  ) -> some View where Value.RawValue == String {
+    Menu {
+      Picker(title, selection: Binding(
+        get: { viewModel.trackSettings[keyPath: path] },
+        set: { viewModel.setTrackSetting(path, to: $0) }
+      )) {
+        ForEach(values, id: \.self) { value in
+          Text(value.rawValue).tag(value)
+        }
+      }
+      .pickerStyle(.inline)
+    } label: {
+      row(title, value: viewModel.trackSettings[keyPath: path].rawValue)
+    }
+    .menuOrder(.fixed)
+    .disabled(apiService.profileKey == nil)
+    .focused($focusedItem, equals: focus)
+  }
+
   /// 「播放」设置页，显示哪些行见 `SystemViewModel.playbackSettingRows`。
   private var playbackPage: some View {
     section("播放") {
@@ -1322,8 +1345,32 @@ struct SystemView: View {
           )
           .font(.body.bold())
           .focused($focusedItem, equals: .losslessSurroundAudio)
+        case .audioLanguage:
+          trackMenu("首选音频语言", \.audio, values: TrackSettings.Audio.allCases, focus: .audioLanguage)
+        case .subtitleLanguage:
+          trackMenu("首选字幕语言", \.subtitle, values: TrackSettings.Subtitle.allCases, focus: .subtitleLanguage)
+        case .subtitleMode:
+          trackMenu("字幕模式", \.mode, values: TrackSettings.Mode.allCases, focus: .subtitleMode)
+        case .clearTrackMemory:
+          Button {
+            clearingTracks = apiService.sessionSnapshot()
+          } label: {
+            row("清除选轨记忆")
+          }
+          .disabled(apiService.profileKey == nil)
+          .focused($focusedItem, equals: .clearTrackMemory)
         }
       }
+    }
+    .alert(
+      "清除选轨记忆？",
+      isPresented: Binding(get: { clearingTracks != nil }, set: { if !$0 { clearingTracks = nil } }),
+      presenting: clearingTracks
+    ) { snapshot in
+      Button("清除", role: .destructive) { viewModel.clearTrackMemory(for: snapshot) }
+      Button("取消", role: .cancel) {}
+    } message: { _ in
+      Text("将清除当前账号在这台 Apple TV 上为所有电影和剧集记住的音轨和字幕选择。首选语言和字幕模式会保留。")
     }
   }
 
@@ -1752,7 +1799,7 @@ struct SystemView: View {
         .topShelfExploreField, .topShelfExploreOption, .topShelfExploreSourceOption,
         .topShelfExploreSave, .topShelfExploreReset, .logRecording, .logDownRedirector, .logLevelFilter,
         .inAppPlayback, .memoryOptimizationMode,
-        .upscalesFullHDVideo, .losslessSurroundAudio,
+        .upscalesFullHDVideo, .losslessSurroundAudio, .audioLanguage, .subtitleLanguage, .subtitleMode, .clearTrackMemory,
         .logTimeFilter:
         break
       }
@@ -1781,6 +1828,14 @@ struct SystemView: View {
         return summary + upscaleUnavailableHint
       }
       return summary + "开启后会换一套解码方式：Apple TV 更耗电，换集时会黑一下，杜比全景声会降成普通环绕声。HDR 片源不受影响。"
+    case (.playback, .audioLanguage):
+      return "下次播放时优先使用这种语言。选“自动”时优先使用媒体服务器的默认音轨。手动选过音轨的电影或剧集会沿用上次的选择。"
+    case (.playback, .subtitleLanguage):
+      return "下次播放时优先显示这种语言的字幕。手动选过字幕的电影或剧集会沿用上次的选择。"
+    case (.playback, .subtitleMode):
+      return "“仅强制”平时不出字幕，只在外语对白等片段显示片源标记的翻译。手动选择的字幕优先于这里的设置。"
+    case (.playback, .clearTrackMemory):
+      return "清除当前账号在这台 Apple TV 上记住的音轨和字幕选择。下次播放时按首选语言和字幕模式重新选择。"
     case (.playback, .losslessSurroundAudio):
       return "蓝光原盘的 TrueHD、DTS-HD 等音轨按无损多声道播放，需要接功放或支持 eARC 的回音壁。音响只支持 ARC 时，打开后会失去环绕声，只剩左右两个声道；不确定请保持关闭。"
     case (.memoryOptimization, .memoryOptimizationMode(let mode)):
@@ -1960,6 +2015,7 @@ enum SystemSettingsFocus: Hashable {
   case inAppPlayback
   case upscalesFullHDVideo
   case losslessSurroundAudio
+  case audioLanguage, subtitleLanguage, subtitleMode, clearTrackMemory
   case defaultOpenTMDBDetail
   case preloadTMDBDetails
   case focusEmphasis

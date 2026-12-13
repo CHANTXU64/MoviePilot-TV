@@ -136,6 +136,50 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(service.settings?.BACKEND_VERSION, "v9.9.9")
   }
 
+  func testTrackSettingsAndClearRemainBoundToTheActiveProfile() throws {
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "https://\(UUID().uuidString).local"
+    service.tokenForTesting = "test"
+    func login(_ id: Int) {
+      service.currentUserForTesting = Token(
+        access_token: "test", token_type: "bearer", super_user: FlexibleBool(true), permissions: nil,
+        user_id: id, user_name: "test", avatar: nil)
+    }
+    login(1)
+    let viewModel = SystemViewModel(apiService: service)
+    let a = TrackMemoryStore(profile: try XCTUnwrap(service.profileKey))
+    let key = TrackMemoryStore.Key.tmdb(TMDBRef(type: "tv", id: 1))
+    defer {
+      a.clear()
+      UserDefaults.standard.removeObject(forKey: "playback.trackSettings.\(service.baseURL)|user:1")
+    }
+    viewModel.setTrackSetting(\.audio, to: .cantonese)
+    viewModel.setTrackSetting(\.subtitle, to: .traditional)
+    viewModel.setTrackSetting(\.mode, to: .forcedOnly)
+    a.remember(.subtitle(nil), for: key)
+    let pendingClear = service.sessionSnapshot()
+
+    login(2)
+    viewModel.reloadPlaybackSettings()
+    XCTAssertEqual(viewModel.trackSettings, TrackSettings())
+    let b = TrackMemoryStore(profile: try XCTUnwrap(service.profileKey))
+    defer { b.clear() }
+    b.remember(.subtitle(nil), for: key)
+    viewModel.clearTrackMemory(for: pendingClear)
+    XCTAssertEqual(b.memory(for: key).subtitle, .off)
+    login(1)
+    viewModel.reloadPlaybackSettings()
+    XCTAssertEqual(viewModel.trackSettings, TrackSettings(audio: .cantonese, subtitle: .traditional, mode: .forcedOnly))
+    viewModel.clearTrackMemory(for: pendingClear)
+    XCTAssertEqual(a.memory(for: key).subtitle, .off, "A → B → A 后旧确认已失效")
+    viewModel.clearTrackMemory(for: service.sessionSnapshot())
+    XCTAssertEqual(a.memory(for: key), TrackMemory())
+    XCTAssertEqual(b.memory(for: key).subtitle, .off)
+    XCTAssertEqual(a.settings.mode, .forcedOnly)
+  }
+
   func testAutomaticMemoryOptimizationFollowsPlaybackAvailableToCurrentSession() {
     let defaults = UserDefaults.standard
     let modeKey = MemoryOptimizationSettings.modeKey

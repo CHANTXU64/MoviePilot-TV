@@ -1,4 +1,5 @@
 import class AetherEngine.AetherEngine
+import Combine
 import Foundation
 import Network
 import XCTest
@@ -9,6 +10,31 @@ import XCTest
 final class ExternalSubtitleSelectionTests: XCTestCase {
   private let firstExternalID = AetherEngine.externalSubtitleTrackIDBase
 
+  func testForcedSidecarCanSwitchToFullSubtitlesAndReportsItsServerIndex() async throws {
+    let server = try await SubtitleHTTPFixture.start()
+    defer { server.cancel() }
+    let player = AetherPlayer()
+    defer { player.stop() }
+    let source = ServerMediaSource(id: "v", container: "mkv")
+    var video = try payload(port: server.port, tracks: [("ok", "zh")])
+    video.externalSubtitles = [
+      ExternalSubtitle(url: try XCTUnwrap(video.externalSubtitles.first?.url), language: "zh",
+        isForced: true, formatHint: "srt", serverStreamIndex: 7)
+    ]
+    player.load(video, startTime: nil, selection: TrackSelectionPolicy(source: source, settings: .init(mode: .forcedOnly)))
+    let item = MediaPlayerItem(baseItem: BaseItemDto(id: "m"), source: source, player: player, startSeconds: 0)
+    try await waitUntil { player.isPlaybackReady && player.selectedSubtitleTrackID == firstExternalID }
+    XCTAssertEqual(item.subtitleMode, .forcedOnly)
+    XCTAssertFalse(player.subtitles.forcedOnly, "独立强制轨应全量显示")
+    XCTAssertEqual(player.reportedTracks.subtitle, 7)
+    item.setSubtitlesEnabled(true)
+    XCTAssertEqual(item.subtitleMode, .on)
+    XCTAssertEqual(player.reportedTracks.subtitle, 7)
+    item.setSubtitlesEnabled(false)
+    XCTAssertEqual(item.subtitleMode, .off)
+    XCTAssertEqual(player.reportedTracks.subtitle, -1)
+  }
+
   func testAutomaticHTTPFailureFallsBackToEmbeddedDefault() async throws {
     let server = try await SubtitleHTTPFixture.start()
     defer { server.cancel() }
@@ -17,7 +43,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
 
     player.load(
       try payload(port: server.port, tracks: [("gone", "zh-Hans")]), startTime: nil,
-      preferences: TrackSelectionPolicy.loadPreferences())
+      selection: TrackSelectionPolicy())
 
     try await waitUntil { player.isPlaybackReady && player.selectedSubtitleTrackID == 1 }
     XCTAssertNil(player.loadingSubtitleTrackID)
@@ -32,7 +58,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
 
     player.load(
       try payload(port: server.port, tracks: [("gone", "zh-Hans"), ("ok", "chi")]), startTime: nil,
-      preferences: TrackSelectionPolicy.loadPreferences())
+      selection: TrackSelectionPolicy())
 
     try await waitUntil { player.isPlaybackReady && player.selectedSubtitleTrackID == firstExternalID + 1 }
     player.subtitles.update(time: 4.5)
@@ -45,13 +71,18 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
     defer { server.cancel() }
     let player = AetherPlayer()
     defer { player.stop() }
+    var manual: [ManualTrackChoice] = []
+    let observation = player.observe { event, _ in
+      if case .tracksConfirmed(let choice?) = event { manual.append(choice) }
+    }
+    defer { observation.cancel() }
     let item = MediaPlayerItem(
       baseItem: BaseItemDto(id: "movie"), source: ServerMediaSource(id: "source", container: "mkv"),
       player: player, startSeconds: 0)
 
     player.load(
       try payload(port: server.port, tracks: [("gone", "zh-Hans"), ("ok", "zh")]),
-      startTime: nil, preferences: LoadPreferences())
+      startTime: nil, selection: TrackSelectionPolicy(settings: .init(subtitle: .english)))
     try await waitUntil { player.isPlaybackReady && player.selectedSubtitleTrackID == 1 }
 
     item.setSubtitleTrack(index: firstExternalID, secondary: false)
@@ -61,12 +92,15 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
     try await waitUntil { player.subtitleSelectionFailure != nil && item.selectedSubtitleStreamIndex == 1 }
     XCTAssertTrue(item.subtitlesEnabled)
     let firstFailure = player.subtitleSelectionFailure
+    XCTAssertTrue(manual.isEmpty, "手动外挂失败、恢复旧轨都不能记成新的手动选择")
 
     item.setSubtitleTrack(index: firstExternalID, secondary: false)
     try await waitUntil { player.subtitleSelectionFailure != firstFailure && player.selectedSubtitleTrackID == 1 }
 
     item.setSubtitleTrack(index: firstExternalID + 1, secondary: false)
     try await waitUntil { player.selectedSubtitleTrackID == firstExternalID + 1 }
+    let confirmed = try XCTUnwrap(player.subtitleTracks.first { $0.id == firstExternalID + 1 })
+    XCTAssertEqual(manual, [.subtitle(confirmed)])
     player.subtitles.update(time: 4.5)
     XCTAssertEqual(player.subtitles.snapshot?.texts.map(\.text), ["External fixture"])
   }
@@ -82,7 +116,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
 
     player.load(
       try payload(port: server.port, tracks: [("gone", "zh-Hans"), ("ok", "zh")]),
-      startTime: nil, preferences: LoadPreferences())
+      startTime: nil, selection: TrackSelectionPolicy(settings: .init(subtitle: .english)))
     try await waitUntil { player.isPlaybackReady && player.selectedSubtitleTrackID == 1 }
 
     item.setSubtitleTrack(index: firstExternalID, secondary: false)
@@ -108,7 +142,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
       try payload(
         port: server.port,
         tracks: [("gone", "zh-Hans", "srt"), ("bitmap", "zh-Hans", "sup"), ("ok", "zh-Hans", "srt")]),
-      startTime: nil, preferences: TrackSelectionPolicy.loadPreferences())
+      startTime: nil, selection: TrackSelectionPolicy())
 
     try await waitUntil { player.isPlaybackReady && player.selectedSubtitleTrackID == firstExternalID + 2 }
     player.subtitles.update(time: 4.5)
@@ -127,7 +161,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
 
     player.load(
       try payload(port: server.port, tracks: [("gone", "zh-Hans", "srt"), ("ok", "zh", "srt")]),
-      startTime: nil, preferences: LoadPreferences())
+      startTime: nil, selection: TrackSelectionPolicy(settings: .init(subtitle: .english)))
     try await waitUntil { player.isPlaybackReady && player.selectedSubtitleTrackID == 1 }
 
     item.setSubtitleTrack(index: firstExternalID + 1, secondary: false)
@@ -153,7 +187,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
 
     player.load(
       try payload(port: server.port, tracks: [("ok", "zh", "srt")]),
-      startTime: nil, preferences: LoadPreferences())
+      startTime: nil, selection: TrackSelectionPolicy(settings: .init(subtitle: .english)))
     try await waitUntil { player.isPlaybackReady && player.selectedSubtitleTrackID == 1 }
 
     player.selectSubtitleTrack(firstExternalID)
