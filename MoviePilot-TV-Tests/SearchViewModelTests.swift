@@ -1487,6 +1487,8 @@ private actor SearchViewModelURLProtocolStub {
   private var customFilterRulesFailure = false
   private var searchFailures: [String: Int] = [:]
   private var mediaResultsByQuery: [String: String] = [:]
+  /// query -> page -> JSON。用来造出“首屏那一页没有某个分类、后续页才有”的数据。
+  private var mediaResultsByPage: [String: [String: String]] = [:]
   private var gatesByPath: [String: SearchAsyncGate] = [:]
   private var shareResultsByQuery: [String: String] = [:]
   private var personResultsByQuery: [String: String] = [:]
@@ -1501,6 +1503,7 @@ private actor SearchViewModelURLProtocolStub {
     customFilterRulesFailure = false
     searchFailures.removeAll()
     mediaResultsByQuery.removeAll()
+    mediaResultsByPage.removeAll()
     gatesByPath.removeAll()
     shareResultsByQuery.removeAll()
     personResultsByQuery.removeAll()
@@ -1539,6 +1542,11 @@ private actor SearchViewModelURLProtocolStub {
   /// 覆盖 /media/search 返回的媒体 JSON 数组（按 title 参数匹配）。
   func setMediaResults(_ json: String, forQuery query: String) {
     mediaResultsByQuery[query] = json
+  }
+
+  /// 按页覆盖 /media/search?type=media 的返回（query -> page -> JSON）。
+  func setMediaResults(_ jsonByPage: [String: String], forQuery query: String) {
+    mediaResultsByPage[query] = jsonByPage
   }
 
   /// 覆盖“订阅分享”接口返回的分享 JSON 数组（按名称参数匹配）。
@@ -1643,9 +1651,12 @@ private actor SearchViewModelURLProtocolStub {
     )
   }
 
-  func waitForCancellation(path: String, query: String? = nil) async {
+  /// 等某个请求被取消。五类检索都走 `/media/search`，只比路径和词的话，
+  /// 系列或人物被取消也能满足断言，所以要点名 `type`。
+  func waitForCancellation(path: String, query: String? = nil, type: String? = nil) async {
     while !cancelledRequests.contains(where: { request in
       request.path == path && (query == nil || request.query == query)
+        && (type == nil || request.type == type)
     }) {
       if Task.isCancelled { return }
       try? await Task.sleep(nanoseconds: 1_000_000)
@@ -1728,6 +1739,10 @@ private actor SearchViewModelURLProtocolStub {
     }
     guard type == nil || type == "media" else {
       return Data("[]".utf8)
+    }
+
+    if let jsonByPage = mediaResultsByPage[query], let json = jsonByPage[page] {
+      return Data(json.utf8)
     }
 
     guard page == "1" else {
@@ -2838,6 +2853,305 @@ extension SearchViewModelTests {
       "焦点移进结果后记下这个词，来回移动不重复记")
   }
 
+  /// 搜 A 有结果、再搜没命中的 B：页面留着 A 的卡片，聚焦它们不能把 B 记进最近搜索。
+  func testFocusingStaleResultsDoesNotRecordTheEmptyQuery() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    let profileKey = service.profileKey
+    SearchHistoryStore.shared.clear(profileKey: profileKey)
+    defer { SearchHistoryStore.shared.clear(profileKey: profileKey) }
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.unifiedSearchDebounceNanoseconds = 50_000_000
+    viewModel.searchType = .unified
+    viewModel.query = "old"
+    await viewModel.autoSearch()
+    XCTAssertEqual(Self.mediaTitles(of: viewModel), ["Old Result"])
+
+    // B 没命中：结果保留上一轮的卡片，只给一行说明。
+    await SearchViewModelURLProtocol.stub.setMediaResults("[]", forQuery: "empty-b")
+    viewModel.query = "empty-b"
+    await viewModel.autoSearch()
+    XCTAssertNotNil(viewModel.unifiedEmptyResultHint, "没命中要给提示")
+    XCTAssertEqual(Self.mediaTitles(of: viewModel), ["Old Result"], "旧卡片保留")
+
+    // 此时聚焦到的是 A 的卡片。
+    viewModel.noteUnifiedResultFocused()
+    XCTAssertFalse(
+      SearchHistoryStore.shared.terms(for: profileKey).contains("empty-b"),
+      "没命中的词不能因为聚焦旧卡片被记进最近搜索")
+  }
+
+  /// 首屏那几页都只有电影、电视剧到第 4 页才出现：不能把电视剧判成终页，整行漏掉。
+  func testUnifiedFindsCategoryThatAppearsOnLaterPage() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    await SearchViewModelURLProtocol.stub.setMediaResults(
+      [
+        "1": """
+          [{"tmdb_id": 2001, "title": "首屏电影", "type": "电影", "year": "2026"}]
+          """,
+        "2": """
+          [{"tmdb_id": 2003, "title": "第 2 页电影", "type": "电影", "year": "2026"}]
+          """,
+        "3": """
+          [{"tmdb_id": 2004, "title": "第 3 页电影", "type": "电影", "year": "2026"}]
+          """,
+        "4": """
+          [{"tmdb_id": 2002, "title": "第 4 页电视剧", "type": "电视剧", "year": "2026"}]
+          """,
+      ], forQuery: "mixed")
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.searchType = .unified
+    viewModel.query = "mixed"
+    await viewModel.autoSearch()
+
+    XCTAssertFalse(
+      viewModel.moviePaginator?.items.isEmpty ?? true,
+      "电影行要有内容（先跑哪一类不确定，电影可能来自首屏页，也可能连带取回来）")
+    XCTAssertEqual(
+      viewModel.tvPaginator?.items.map(\.title), ["第 4 页电视剧"],
+      "首屏这一页没有这一类时必须往后看，不能把空批当成数据源耗尽")
+  }
+
+  /// 核心四类全空时，晚到的“订阅分享”是唯一命中：不能提前报“没有找到”把它丢掉。
+  func testUnifiedWaitsForShareWhenCoreCategoriesAreEmpty() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureDiscoveryAndSubscribePermissionSession(service)
+    await SearchViewModelURLProtocol.stub.setShareResults(shareRowsJSON(), forQuery: "share-only")
+    // 核心四类必须真的全空，否则会走“核心先收口”的正常路径。
+    await SearchViewModelURLProtocol.stub.setMediaResults("[]", forQuery: "share-only")
+
+    let shareGate = SearchAsyncGate()
+    await SearchViewModelURLProtocol.stub.setGate(shareGate, forPath: "/api/v1/subscribe/shares")
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.searchType = .unified
+    viewModel.query = "share-only"
+    // 常规窗口设得很短：核心全空时用的是另一个上限（默认 8 秒），分享在它之内到达。
+    viewModel.subscriptionShareTimeoutNanoseconds = 100_000_000
+
+    let searchTask = Task { @MainActor in await viewModel.autoSearch() }
+    defer { searchTask.cancel() }
+
+    try await withTimeout("subscription-share request to start") {
+      await SearchViewModelURLProtocol.stub.waitForRequest(path: "/api/v1/subscribe/shares")
+    }
+    // 常规窗口（100ms）早已过去，这里才放行分享。
+    try await Task.sleep(nanoseconds: 300_000_000)
+    await shareGate.open()
+
+    try await withTimeout("search to finish after the share arrives", seconds: 6) {
+      await searchTask.value
+    }
+
+    XCTAssertNil(viewModel.unifiedEmptyResultHint, "分享还没落定就不能报没有找到")
+    XCTAssertEqual(
+      viewModel.subscriptionSharePaginator?.items.map(\.title), ["Shared Old Pick"],
+      "唯一的分享命中必须能显示出来")
+  }
+
+  /// 核心全空、分享一直不回来：到上限就停掉它并说明超时，不能一直转圈等网络层超时。
+  func testUnifiedStopsWaitingForShareAfterEmptyResultTimeout() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureDiscoveryAndSubscribePermissionSession(service)
+    await SearchViewModelURLProtocol.stub.setMediaResults("[]", forQuery: "share-slow")
+
+    let shareGate = SearchAsyncGate()
+    await SearchViewModelURLProtocol.stub.setGate(shareGate, forPath: "/api/v1/subscribe/shares")
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.searchType = .unified
+    viewModel.query = "share-slow"
+    viewModel.subscriptionShareTimeoutNanoseconds = 50_000_000
+    viewModel.subscriptionShareEmptyResultTimeoutNanoseconds = 200_000_000
+
+    let searchTask = Task { @MainActor in await viewModel.autoSearch() }
+    defer { searchTask.cancel() }
+
+    try await withTimeout("search to give up on the share", seconds: 5) {
+      await searchTask.value
+    }
+
+    let hint = try XCTUnwrap(viewModel.unifiedEmptyResultHint)
+    XCTAssertTrue(hint.contains("时限"), "要说清是分享超时，而不是结论性的没有找到：\(hint)")
+    try await withTimeout("share request to be cancelled", seconds: 3) {
+      await SearchViewModelURLProtocol.stub.waitForCancellation(path: "/api/v1/subscribe/shares")
+    }
+    let requestsAfterTimeout = await SearchViewModelURLProtocol.stub.requestCount(
+      path: "/api/v1/subscribe/shares")
+    XCTAssertEqual(requestsAfterTimeout, 1, "停掉以后不能再发新的分享请求")
+
+    await shareGate.open()
+  }
+
+  /// 组词中按提交：不能把没上屏的拼音发出去。
+  func testUnifiedBlocksSubmitWhileComposing() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.unifiedSearchDebounceNanoseconds = 50_000_000
+    viewModel.searchType = .unified
+    viewModel.query = "long"
+    viewModel.updateQueryComposition(isComposing: true)
+
+    await viewModel.submitCurrentSearch()
+    try await Task.sleep(nanoseconds: 300_000_000)
+
+    let requests = await SearchViewModelURLProtocol.stub.sitesValues(
+      path: "/api/v1/media/search", query: "long")
+    XCTAssertEqual(requests.count, 0, "组词中提交不能发请求")
+    XCTAssertFalse(viewModel.isUnifiedSearching)
+  }
+
+  /// 组词中从别的标签切回聚合：不能立刻按带拼音的内容检索。
+  func testUnifiedBlocksScopeSwitchWhileComposing() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.unifiedSearchDebounceNanoseconds = 50_000_000
+    viewModel.searchType = .resource
+    viewModel.query = "long"
+    viewModel.updateQueryComposition(isComposing: true)
+
+    viewModel.searchType = .unified
+    try await Task.sleep(nanoseconds: 300_000_000)
+
+    let requests = await SearchViewModelURLProtocol.stub.sitesValues(
+      path: "/api/v1/media/search", query: "long")
+    XCTAssertEqual(requests.count, 0, "组词中切回聚合不能发请求")
+  }
+
+  /// 组词中切走再回来：离开期间收到的上屏词不能在后台检索，回到页面才补排。
+  func testPausingAutoSearchOnTabSwitchStopsBackgroundSearchAndResumes() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.unifiedSearchDebounceNanoseconds = 50_000_000
+    viewModel.searchType = .unified
+    viewModel.updateQueryComposition(isComposing: true)
+
+    // 切走 Tab 时页面做的收尾。
+    viewModel.pauseAutoSearch()
+    XCTAssertFalse(viewModel.isComposingQuery, "切走后不能还停在组词中")
+
+    // 离开页面之后系统才把上屏词写进绑定：不能在后台自己发起检索。
+    viewModel.query = "dragon"
+    try await Task.sleep(nanoseconds: 300_000_000)
+    let backgroundRequests = await SearchViewModelURLProtocol.stub.sitesValues(
+      path: "/api/v1/media/search", query: "dragon")
+    XCTAssertEqual(backgroundRequests.count, 0, "离开搜索页后不能发检索请求")
+
+    // 回来时补排一次。
+    viewModel.resumeAutoSearch()
+    try await Task.sleep(nanoseconds: 500_000_000)
+
+    let requests = await SearchViewModelURLProtocol.stub.sitesValues(
+      path: "/api/v1/media/search", query: "dragon")
+    XCTAssertGreaterThan(requests.count, 0, "回到搜索页要按已经上屏的词继续检索")
+  }
+
+  /// 旧结果还在屏幕上、新一轮检索在跑：标题上要有加载指示。
+  func testUnifiedRefreshingWhileStaleResultsAreShown() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.unifiedSearchDebounceNanoseconds = 50_000_000
+    viewModel.searchType = .unified
+    viewModel.query = "old"
+    await viewModel.autoSearch()
+    XCTAssertFalse(viewModel.isUnifiedRefreshing, "没有在跑的检索时不给加载指示")
+
+    let gate = SearchAsyncGate()
+    await SearchViewModelURLProtocol.stub.setGate(gate, forQuery: "new")
+    viewModel.query = "new"
+    let searchTask = Task { @MainActor in await viewModel.autoSearch() }
+    defer { searchTask.cancel() }
+
+    try await withTimeout("new search to start", seconds: 3) {
+      await SearchViewModelURLProtocol.stub.waitForRequest(query: "new")
+    }
+    XCTAssertTrue(
+      viewModel.isUnifiedRefreshing,
+      "上一轮的卡片还在屏幕上时，标题要显示正在检索")
+    XCTAssertEqual(
+      Self.mediaTitles(of: viewModel), ["Old Result"],
+      "旧结果本身不能因为新一轮在跑就被清掉")
+
+    await gate.open()
+    await searchTask.value
+    XCTAssertFalse(viewModel.isUnifiedRefreshing)
+  }
+
   /// 资源与字幕只在按下按钮或回车时检索，打字本身不发起请求。
   func testResourceAndSubtitleDoNotSearchWhileTyping() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
@@ -2898,6 +3212,117 @@ extension SearchViewModelTests {
     let requestsAfter = await SearchViewModelURLProtocol.stub.requestCount(
       path: "/api/v1/search/title/stream")
     XCTAssertEqual(requestsAfter, requestsBefore, "改站点不得自动重搜")
+  }
+
+  /// 只有部分分类失败时，其余结果要保留，同时给一行可见说明。
+  func testPartialCategoryFailureIsVisibleAndKeepsOtherRows() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureDiscoveryPermissionSession(service)
+    await SearchViewModelURLProtocol.stub.setMediaSearchFailure(type: "collection")
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.searchType = .unified
+    // 合集只认 TMDB；不固定来源时，环境里的默认来源会让系列请求直接跳过、测不到失败。
+    viewModel.mediaSearchSource = .themoviedb
+    viewModel.query = "partial"
+    await viewModel.autoSearch()
+
+    XCTAssertFalse(
+      Self.mediaTitles(of: viewModel).isEmpty,
+      "只有系列分类失败时，电影/电视剧的结果仍要显示")
+    XCTAssertNil(viewModel.unifiedErrorMessage, "这不是整体失败")
+    XCTAssertEqual(
+      viewModel.unifiedPartialFailureMessage, "部分结果加载失败，可以重新搜索。",
+      "失败的那一行不会出现在结果里，必须有可见说明")
+  }
+
+  /// 起新一轮聚合检索时，上一轮还没回来的请求要被取消，旧词的结果也不能换入。
+  func testNewUnifiedSearchCancelsPreviousRunsInFlightRequests() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureDiscoveryPermissionSession(service)
+
+    let oldGate = SearchAsyncGate()
+    await SearchViewModelURLProtocol.stub.setGate(oldGate, forQuery: "old")
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.searchType = .unified
+    viewModel.query = "old"
+    let oldTask = Task { await viewModel.autoSearch() }
+    defer { oldTask.cancel() }
+
+    try await withTimeout("old search request to start") {
+      await SearchViewModelURLProtocol.stub.waitForRequest(query: "old")
+    }
+
+    viewModel.query = "new"
+    await viewModel.autoSearch()
+
+    try await withTimeout("old request to be cancelled", seconds: 3) {
+      // 五类检索都打 /media/search，只比路径和词的话系列或人物被取消也能过；
+      // 这里点名 type=media，证明电影/电视剧共用的那个取数请求真的被取消了。
+      await SearchViewModelURLProtocol.stub.waitForCancellation(
+        path: "/api/v1/media/search", query: "old", type: "media")
+    }
+    XCTAssertEqual(viewModel.unifiedQuery, "new", "只有新词的结果会换入")
+    XCTAssertEqual(Self.mediaTitles(of: viewModel), ["New Result"], "新词的结果已经就位")
+
+    await oldGate.open()
+    await oldTask.value
+  }
+
+  /// 直接清空搜索框：在途的 `type=media` 请求要跟着停，不能继续跑完。
+  func testClearingTheQueryCancelsInFlightMediaRequest() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureDiscoveryPermissionSession(service)
+
+    let gate = SearchAsyncGate()
+    await SearchViewModelURLProtocol.stub.setGate(gate, forQuery: "old")
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.searchType = .unified
+    viewModel.query = "old"
+    let searchTask = Task { await viewModel.autoSearch() }
+    defer { searchTask.cancel() }
+
+    try await withTimeout("media request to start", seconds: 3) {
+      await SearchViewModelURLProtocol.stub.waitForRequest(
+        path: "/api/v1/media/search", query: "old")
+    }
+
+    // 清空搜索框：这一轮还没换到页面上，取消已装的分页器管不到它。
+    viewModel.query = ""
+
+    try await withTimeout("media request to be cancelled", seconds: 3) {
+      await SearchViewModelURLProtocol.stub.waitForCancellation(
+        path: "/api/v1/media/search", query: "old", type: "media")
+    }
+
+    await gate.open()
+    await searchTask.value
   }
 
   private static func mediaTitles(of viewModel: SearchViewModel) -> [String] {

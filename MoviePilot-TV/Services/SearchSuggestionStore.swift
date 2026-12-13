@@ -37,15 +37,19 @@ final class SearchSuggestionStore: ObservableObject {
   private var flushTask: Task<Void, Never>?
   private let storageURL: URL?
   private let flushDelayNanoseconds: UInt64
+  /// 真正写盘前的人为延迟，只给测试用来把“写盘期间又收到记录”这个窗口撑开。
+  private let writeDelayNanoseconds: UInt64
 
   /// `storageURL` 与写盘延迟可注入：测试用临时文件和更短的攒批窗口，
   /// 避免碰到真实账号的记录，也不用等 4 秒。
   init(
     storageURL: URL? = SearchSuggestionStore.defaultStorageURL,
-    flushDelayNanoseconds: UInt64 = 4_000_000_000
+    flushDelayNanoseconds: UInt64 = 4_000_000_000,
+    writeDelayNanoseconds: UInt64 = 0
   ) {
     self.storageURL = storageURL
     self.flushDelayNanoseconds = flushDelayNanoseconds
+    self.writeDelayNanoseconds = writeDelayNanoseconds
   }
 
   // MARK: - 读取
@@ -147,23 +151,60 @@ final class SearchSuggestionStore: ObservableObject {
 
   /// 清空必须先把盘上的记录读进来：否则本次启动没读过盘时会漏删，
   /// 或者拿着空快照写盘，把其他账号的记录一起删掉。
-  func clear(profileKey: String?) async {
-    guard let profileKey else { return }
+  ///
+  /// 先写盘、成功后再改内存：写失败时内存保持原样，用户再点一次还能重来。
+  /// 反过来先删内存再写，失败后第二次点会因为“内存里已经没有了”直接返回，
+  /// 重启后旧名字又会从盘上读回来。
+  ///
+  /// 必须串到同一条写盘链上：并发的两次清除各拿一份旧快照各写一次，
+  /// 后写的那个会把先删掉的账号整份带回来（内存和盘上各剩一个账号）。
+  /// - Returns: 是否已经确认落盘；没有配置存储路径也算成功。
+  @discardableResult
+  func clear(profileKey: String?) async -> Bool {
+    guard let profileKey else { return false }
     await prepare()
-    var didChange = false
-    if pendingNames[profileKey] != nil {
-      pendingNames[profileKey] = nil
-      didChange = true
+
+    // 攒批任务写的是它启动那一刻的快照，留着它会在删除之后把名字写回去。
+    flushTask?.cancel()
+    flushTask = nil
+
+    let previous = writeTask
+    let outcome = CommitOutcome()
+    let job = Task { @MainActor [weak self] in
+      // 轮到这一次时再取快照，而不是排队前就取好。
+      await previous?.value
+      guard let self else { return }
+      guard self.byProfile[profileKey] != nil || self.pendingNames[profileKey] != nil else {
+        outcome.value = true
+        return
+      }
+      var next = self.byProfile
+      next[profileKey] = nil
+      let url = self.storageURL
+      let writeDelay = self.writeDelayNanoseconds
+      let written = await Task.detached(priority: .utility) {
+        if writeDelay > 0 { try? await Task.sleep(nanoseconds: writeDelay) }
+        return Self.writeToDisk(next, url)
+      }.value
+      guard written else {
+        Logger.error("[SearchSuggestions] 清除记录未写入磁盘，保留内存中的记录以便重试")
+        return
+      }
+      // 只摘掉目标账号，不能整份换成写盘前那份快照：
+      // 写盘期间别的账号可能刚收进新名字，整份覆盖会把它们丢掉。
+      self.byProfile[profileKey] = nil
+      self.pendingNames[profileKey] = nil
+      self.revision &+= 1
+      outcome.value = true
     }
-    if byProfile[profileKey] != nil {
-      byProfile[profileKey] = nil
-      didChange = true
-    }
-    guard didChange else { return }
-    revision &+= 1
-    flushNow()
-    // 清空要等真的落盘：登出后 App 可能马上退出，只是排队会在下次启动读回旧记录。
-    await waitForPendingWrites()
+    writeTask = job
+    await job.value
+    return outcome.value
+  }
+
+  /// `clear` 的结论要带回主 actor，走不了 Task 的返回值。
+  private final class CommitOutcome {
+    var value = false
   }
 
   /// 把攒着的改动立刻写盘并等它落完：登出清理和测试要确认数据真的到了盘上。
@@ -179,13 +220,6 @@ final class SearchSuggestionStore: ObservableObject {
   /// 等待已排队的写盘完成。
   func waitForPendingWrites() async {
     await writeTask?.value
-  }
-
-  /// 「清除搜索记录」用：立即落盘，不等攒批。
-  private func flushNow() {
-    flushTask?.cancel()
-    flushTask = nil
-    flush()
   }
 
   // MARK: - 内部
@@ -227,14 +261,22 @@ final class SearchSuggestionStore: ObservableObject {
 
   /// 写盘串在上一次之后，避免旧快照后落盘把新记录盖回去。
   /// 没读盘前 `byProfile` 还是空的，此时落盘会把盘上（含其他账号）的记录覆盖掉，一律不写。
+  ///
+  /// 快照要在**轮到这一次时**才取（不是入队时）：排队期间可能正好清空了某个账号，
+  /// 入队时取好的旧快照会在清除之后把那个账号的名字又写回盘上，重启就复活了。
   private func flush() {
     guard loaded else { return }
-    let snapshot = byProfile
     let url = storageURL
+    let writeDelay = writeDelayNanoseconds
     let previous = writeTask
-    writeTask = Task.detached(priority: .utility) {
+    writeTask = Task { @MainActor [weak self] in
       await previous?.value
-      Self.writeToDisk(snapshot, url)
+      guard let self else { return }
+      let snapshot = self.byProfile
+      await Task.detached(priority: .utility) {
+        if writeDelay > 0 { try? await Task.sleep(nanoseconds: writeDelay) }
+        _ = Self.writeToDisk(snapshot, url)
+      }.value
     }
   }
 
@@ -265,13 +307,17 @@ final class SearchSuggestionStore: ObservableObject {
     }
   }
 
-  private nonisolated static func writeToDisk(_ payload: [String: SearchSuggestionBucket], _ url: URL?) {
-    guard let url else { return }
+  private nonisolated static func writeToDisk(
+    _ payload: [String: SearchSuggestionBucket], _ url: URL?
+  ) -> Bool {
+    guard let url else { return true }
     do {
       let data = try JSONEncoder().encode(SearchSuggestionPayload(version: 1, profiles: payload))
       try data.write(to: url, options: .atomic)
+      return true
     } catch {
       Logger.error("[SearchSuggestions] 写入失败: \(error)")
+      return false
     }
   }
 }

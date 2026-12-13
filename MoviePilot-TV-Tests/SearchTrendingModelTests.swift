@@ -127,6 +127,50 @@ final class SearchTrendingModelTests: XCTestCase {
     XCTAssertEqual(recorder.paths.count, 2)
   }
 
+  /// 刷新失败要保留已经显示的这一排，只在上面加一条错误提示。
+  func testTrendingReloadFailureKeepsShownItems() async throws {
+    let service = makeService()
+    var shouldFail = false
+    let model = SearchTrendingModel(
+      apiService: service,
+      fetchRecommend: { _ in
+        if shouldFail { throw URLError(.notConnectedToInternet) }
+        return [MediaInfo(tmdb_id: 5, title: "保留", type: "电影")]
+      },
+      fetchSubscriptionShares: { _ in [] }
+    )
+
+    let request = makeRequest(service)
+    await model.load(request)
+    XCTAssertEqual(model.items.map(\.title), ["保留"])
+
+    shouldFail = true
+    await model.reload(request)
+
+    XCTAssertEqual(model.items.map(\.title), ["保留"], "刷新失败不能把已经在显示的内容清掉")
+    XCTAssertEqual(model.errorMessage, "热门内容加载失败。", "失败仍要有可见提示")
+  }
+
+  /// 换了一档以后失败：不能把上一档的卡片留在屏幕上冒充新档。
+  func testTrendingSwitchingShelfFailureDropsPreviousItems() async throws {
+    let service = makeService()
+    let model = SearchTrendingModel(
+      apiService: service,
+      fetchRecommend: { path in
+        if path == "recommend/broken" { throw URLError(.timedOut) }
+        return [MediaInfo(tmdb_id: 6, title: "上一档", type: "电影")]
+      },
+      fetchSubscriptionShares: { _ in [] }
+    )
+
+    await model.load(makeRequest(service, path: "recommend/good"))
+    XCTAssertEqual(model.items.map(\.title), ["上一档"])
+
+    await model.reload(makeRequest(service, path: "recommend/broken", title: "坏档"))
+    XCTAssertTrue(model.items.isEmpty, "换档失败不能把上一档的卡片留着")
+    XCTAssertEqual(model.errorMessage, "热门内容加载失败。")
+  }
+
   func testTrendingDropsResultsAfterSessionChange() async throws {
     let service = makeService()
     let gate = TrendingGate()

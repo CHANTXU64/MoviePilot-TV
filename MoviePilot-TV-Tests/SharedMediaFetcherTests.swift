@@ -211,21 +211,21 @@ final class SharedMediaFetcherTests: XCTestCase {
     let movies = try await movieTask.value
     let tvs = try await tvTask.value
 
-    XCTAssertEqual(movies.count, 4, "首屏只取第 1 页")
-    XCTAssertEqual(tvs.count, 0, "第 1 页没有电视剧，首屏不再额外抓后续页")
+    XCTAssertEqual(movies.count, 4, "首屏先给第 1 页的电影")
+    XCTAssertEqual(
+      tvs.count, 8,
+      "第 1 页没有电视剧时要往后看：页 3 才出现的电视剧不能被首屏的空批判成终页")
 
-    // 用户把焦点移到结果行后才会继续往后抓；共享 task 若没及时退休，这里页码不会推进。
-    let moreMovies = try await fetcher.fetchMovies()
-    XCTAssertEqual(moreMovies.count, 4, "续抓页 2 后再拿到 4 条电影（页 1 的 4 条已经返回过）")
-
-    let moreTVs = try await fetcher.fetchTVShows()
-    XCTAssertEqual(moreTVs.count, 8, "续抓页 3 后应拿到 8 条电视剧")
+    // 用户把焦点移到结果行后才会继续往后抓；共享 task 若没及时退休，页码不会推进到这里。
+    _ = try await fetcher.fetchMovies()
 
     let page1Count = await SharedFetcherURLProtocolStub.shared.requestCount(page: 1)
     let page2Count = await SharedFetcherURLProtocolStub.shared.requestCount(page: 2)
     let page3Count = await SharedFetcherURLProtocolStub.shared.requestCount(page: 3)
+    let page4Count = await SharedFetcherURLProtocolStub.shared.requestCount(page: 4)
     XCTAssertEqual(page1Count, 1)
-    XCTAssertEqual(page2Count, 1)
-    XCTAssertEqual(page3Count, 1)
+    XCTAssertEqual(page2Count, 1, "首屏为电视剧往后看的第 1 页")
+    XCTAssertEqual(page3Count, 1, "首屏为电视剧往后看的第 2 页")
+    XCTAssertEqual(page4Count, 1, "电影缓冲不足 8 条，续抓继续往后取到空页")
   }
 }
