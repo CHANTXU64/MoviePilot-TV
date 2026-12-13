@@ -6,7 +6,7 @@ import Foundation
 
 @testable import MoviePilot_TV
 
-/// 播放器跟随的引擎发布值（状态、会话就绪、解码方式、文件里的章节、缓冲百分比）的替身。
+/// 播放器跟随的引擎发布值（状态、会话就绪、跳转、解码方式、文件里的章节、缓冲百分比）的替身。
 /// 测试里真实引擎打不开测试地址，读不到文件，也到不了就绪；替身和引擎一样用 `@Published`（赋值前发出新值），
 /// 按引擎的赋值顺序发值，经 `AetherPlayer` 生产代码里的同一套订阅进入播放器，再由播放器的事件交给播放界面。
 /// 需要界面在两步之间处理事件的，测试分步调用并在中间等待。
@@ -17,6 +17,7 @@ final class EngineSignalsStandIn {
 
   @Published private(set) var state: PlaybackState = .idle
   @Published private(set) var isSessionReady = false
+  @Published var isSeeking = false
   @Published private(set) var videoRoute: VideoRoute = .none
   @Published var activeAudioTrackIndex: Int?
   @Published private(set) var mediaChapters: [ServerChapter] = []
@@ -29,7 +30,7 @@ final class EngineSignalsStandIn {
   var signals: AetherPlayer.EngineSignals {
     AetherPlayer.EngineSignals(
       state: $state.eraseToAnyPublisher(), isSessionReady: $isSessionReady.eraseToAnyPublisher(),
-      videoRoute: $videoRoute.eraseToAnyPublisher(),
+      isSeeking: $isSeeking.eraseToAnyPublisher(), videoRoute: $videoRoute.eraseToAnyPublisher(),
       activeAudioTrackIndex: $activeAudioTrackIndex.eraseToAnyPublisher(),
       mediaChapters: $mediaChapters.eraseToAnyPublisher(),
       discChapters: $discChapters.eraseToAnyPublisher(), discTitles: $discTitles.eraseToAnyPublisher(),

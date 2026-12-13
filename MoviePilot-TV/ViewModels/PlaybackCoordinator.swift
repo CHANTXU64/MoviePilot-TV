@@ -134,6 +134,7 @@ enum PlaybackError: LocalizedError, Equatable {
 struct PreparedPlayback {
   let connection: any MediaServerConnection
   let stream: PreparedStream
+  private let fallbackDuration: Double?
   /// 按集播放时有：上一集、下一集从它往前后找。
   var episode: QueuedEpisode?
   /// 电影或所属剧的 TMDB 编号。直接播放服务器文件时可能没有队列。
@@ -147,6 +148,16 @@ struct PreparedPlayback {
   ) {
     self.connection = connection
     self.stream = stream
+    // 剧集列表可能不带版本。起播时已有完整的可播版本，未探测的片源不能沿用花絮时长。
+    if let duration = stream.item.runtimeSeconds,
+      PlaybackVersionPolicy.isExtraRuntime(duration, in: stream.sources.map {
+        ($0.runtimeSeconds, $0.versionHint, $0.isDirectlyPlayable)
+      })
+    {
+      fallbackDuration = nil
+    } else {
+      fallbackDuration = stream.item.runtimeSeconds
+    }
     self.episode = episode
     self.moviePilot = moviePilot
   }
@@ -174,7 +185,7 @@ struct PreparedPlayback {
   /// 所播文件的时长（秒），见 `PlaybackDuration`。`playerSeconds` 是播放器读到的时长，还没读到时传 nil。
   func durationSeconds(playerSeconds: Double?) -> Double? {
     PlaybackDuration.seconds(
-      player: playerSeconds, source: stream.source.runtimeSeconds, item: item.runtimeSeconds)
+      player: playerSeconds, source: stream.source.runtimeSeconds, item: fallbackDuration)
   }
 }
 

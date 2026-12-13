@@ -48,6 +48,37 @@ final class PlaybackTrackSelectionTests: XCTestCase {
     XCTAssertEqual(dvbMap.serverIndex(2, kind: .subtitle), 2)
   }
 
+  func testUniqueCandidateRequiresCompatibleMetadataButAllowsMissingFields() throws {
+    let source = try source(#"""
+      {"Id":"v","Container":"mkv","DefaultSubtitleStreamIndex":3,"MediaStreams":[
+        {"Type":"Audio","Index":1,"Codec":"aac","Language":"eng","Channels":6},
+        {"Type":"Subtitle","Index":3,"Codec":"subrip","Language":"eng","Title":"Full",
+         "IsForced":false,"IsHearingImpaired":false}]}
+      """#)
+    let stereo = PlayerTrack(id: 1, language: "en", codec: "aac", channels: 2)
+    for subtitle in [
+      PlayerTrack(id: 3, title: "Foreign", language: "en", codec: "srt"),
+      PlayerTrack(id: 3, title: "Full", language: "en", codec: "srt", isForced: true),
+      PlayerTrack(id: 3, title: "Full", language: "en", codec: "srt", isHearingImpaired: true),
+    ] {
+      let map = PlaybackTrackIndexMap(source: source, external: [], audio: [stereo], subtitles: [subtitle])
+      XCTAssertNil(map.playerID(1, kind: .audio))
+      XCTAssertNil(map.serverIndex(1, kind: .audio))
+      XCTAssertNil(map.playerID(3, kind: .subtitle))
+      XCTAssertNil(map.serverIndex(3, kind: .subtitle))
+      XCTAssertNil(TrackSelectionPolicy(source: source).subtitleDecision(tracks: [subtitle], map: map).id)
+    }
+    let sparse = try self.source(#"""
+      {"Id":"s","Container":"mkv","MediaStreams":[
+        {"Type":"Audio","Index":1,"Codec":"aac","Language":"eng"},
+        {"Type":"Subtitle","Index":3,"Codec":"srt","Language":"eng"}]}
+      """#)
+    let actual = PlayerTrack(id: 3, title: "Foreign", language: "en", codec: "srt", isForced: true, isHearingImpaired: true)
+    let map = PlaybackTrackIndexMap(source: sparse, external: [], audio: [stereo], subtitles: [actual])
+    XCTAssertEqual(map.serverIndex(1, kind: .audio), 1)
+    XCTAssertEqual(map.serverIndex(3, kind: .subtitle), 3)
+  }
+
   func testMismatchedAndAmbiguousIndicesAreNotGuessed() throws {
     let source = try source(#"""
       {"Id":"v","Container":"mkv","DefaultAudioStreamIndex":1,"MediaStreams":[
@@ -349,6 +380,38 @@ final class PlaybackTrackSelectionTests: XCTestCase {
       "未向引擎预选服务器默认候选时，不能绕过映射直接接受 selected")
   }
 
+  func testServerAliasesMergeExistingChoicesAndDetachWhenWorkChanges() throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = TrackMemoryStore(profile: "a", defaults: defaults, limit: 2)
+    let native = TrackMemoryStore.Key.server(name: "one", type: "movie", id: "7")
+    let another = TrackMemoryStore.Key.server(name: "two", type: "movie", id: "7")
+    let movie = TrackMemoryStore.Key.tmdb(TMDBRef(type: "movie", id: 1))
+    let corrected = TrackMemoryStore.Key.tmdb(TMDBRef(type: "movie", id: 2))
+    let audio = PlayerTrack(id: 1, language: "ja", codec: "aac")
+    store.remember(.audio(audio), for: native)
+    store.remember(.subtitle(nil), for: movie)
+    let expected = TrackMemory(audio: TrackFeatures(audio), subtitle: .off)
+    XCTAssertEqual(store.memory(for: movie, serverKey: native), expected)
+    XCTAssertEqual(store.memory(for: another), .init())
+    XCTAssertEqual(store.memory(for: movie, serverKey: another), expected)
+    XCTAssertEqual(TrackMemoryStore(profile: "b", defaults: defaults).memory(for: native), .init())
+
+    let reopened = TrackMemoryStore(profile: "a", defaults: defaults, limit: 2)
+    XCTAssertEqual(reopened.memory(for: native), expected)
+    XCTAssertEqual(reopened.memory(for: corrected, serverKey: native), .init())
+    XCTAssertEqual(reopened.memory(for: native), .init(), "重新刮削不能串用原作品的选轨")
+    XCTAssertEqual(reopened.memory(for: another), expected)
+    reopened.remember(.subtitle(nil), for: corrected, serverKey: native)
+    reopened.remember(.audio(audio), for: native)
+    XCTAssertEqual(reopened.memory(for: corrected), expected)
+    reopened.remember(.subtitle(nil), for: .tmdb(TMDBRef(type: "movie", id: 3)))
+    XCTAssertEqual(reopened.memory(for: another), .init(), "淘汰作品时同时清掉别名")
+    reopened.clear()
+    XCTAssertEqual(reopened.memory(for: native), .init())
+  }
+
   func testAccountAndWorkIsolationPersistenceAndLRU() throws {
     let suite = UUID().uuidString
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -356,15 +419,15 @@ final class PlaybackTrackSelectionTests: XCTestCase {
     let a = TrackMemoryStore(profile: "a", defaults: defaults, limit: 2)
     let b = TrackMemoryStore(profile: "b", defaults: defaults)
     let none = TrackMemoryStore(profile: nil, defaults: defaults)
-    let tv = TrackMemoryStore.Key(item: .init(id: "ep", kind: .episode, externalIDs: ["tmdb": "8"],
-      seriesID: "series"), server: "a", workTMDBID: 1)
-    let movie = TrackMemoryStore.Key(item: .init(id: "movie", kind: .movie, externalIDs: ["tmdb": "1"]),
-      server: "b", workTMDBID: nil)
-    let local = TrackMemoryStore.Key(item: .init(id: "movie", kind: .movie), server: "a", workTMDBID: nil)
+    let tv = TrackMemoryStore.Identity(item: .init(id: "ep", kind: .episode, externalIDs: ["tmdb": "8"],
+      seriesID: "series"), server: "a", workTMDBID: 1)?.key
+    let movie = TrackMemoryStore.Identity(item: .init(id: "movie", kind: .movie, externalIDs: ["tmdb": "1"]),
+      server: "b", workTMDBID: nil)?.key
+    let local = TrackMemoryStore.Identity(item: .init(id: "movie", kind: .movie), server: "a", workTMDBID: nil)?.key
     XCTAssertEqual(tv, .tmdb(TMDBRef(type: "tv", id: 1)))
     XCTAssertEqual(movie, .tmdb(TMDBRef(type: "movie", id: 1)))
     XCTAssertEqual(local, .server(name: "a", type: "movie", id: "movie"))
-    XCTAssertNil(TrackMemoryStore.Key(item: .init(id: "ep", kind: .episode, externalIDs: ["tmdb":"8"]),
+    XCTAssertNil(TrackMemoryStore.Identity(item: .init(id: "ep", kind: .episode, externalIDs: ["tmdb":"8"]),
       server: "a", workTMDBID: nil))
     let audio = PlayerTrack(id: 2, title: "口述", language: "eng", codec: "aac", isVisualImpaired: true)
     a.settings = TrackSettings(audio: .english, subtitle: .japanese, mode: .off)

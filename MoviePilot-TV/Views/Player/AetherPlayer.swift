@@ -202,11 +202,12 @@ final class AetherPlayer {
     case positionConfirmed(Double, isPlaying: Bool)
   }
 
-  /// 播放器跟随的引擎发布值：状态、会话就绪、解码方式、文件里的章节和缓冲百分比。平时取自引擎；
+  /// 播放器跟随的引擎发布值：状态、会话就绪、跳转、解码方式、文件里的章节和缓冲百分比。平时取自引擎；
   /// 测试换成自己的 `@Published` 替身（同样在赋值前发出新值），经同一套订阅进入播放器。
   struct EngineSignals {
     var state: AnyPublisher<PlaybackState, Never>
     var isSessionReady: AnyPublisher<Bool, Never>
+    var isSeeking: AnyPublisher<Bool, Never>
     var videoRoute: AnyPublisher<VideoRoute, Never>
     var activeAudioTrackIndex: AnyPublisher<Int?, Never>
     /// 引擎的 `mediaChapters`，逐条经 `AetherPlayer.fileChapter` 换好。
@@ -219,13 +220,15 @@ final class AetherPlayer {
 
     init(
       state: AnyPublisher<PlaybackState, Never>, isSessionReady: AnyPublisher<Bool, Never>,
-      videoRoute: AnyPublisher<VideoRoute, Never>, activeAudioTrackIndex: AnyPublisher<Int?, Never>,
+      isSeeking: AnyPublisher<Bool, Never>, videoRoute: AnyPublisher<VideoRoute, Never>,
+      activeAudioTrackIndex: AnyPublisher<Int?, Never>,
       mediaChapters: AnyPublisher<[ServerChapter], Never>,
       discChapters: AnyPublisher<[ServerChapter], Never>, discTitles: AnyPublisher<[PlayerDiscTitle], Never>,
       selectedDiscTitleID: AnyPublisher<Int?, Never>, rebufferProgress: AnyPublisher<RebufferProgress?, Never>
     ) {
       self.state = state
       self.isSessionReady = isSessionReady
+      self.isSeeking = isSeeking
       self.videoRoute = videoRoute
       self.activeAudioTrackIndex = activeAudioTrackIndex
       self.mediaChapters = mediaChapters
@@ -239,7 +242,7 @@ final class AetherPlayer {
       // 引擎的章节类型与 Swiftfin 的 `ChapterInfo` 同名，引擎模块又与引擎类同名，写不出它的类型，就地换掉。
       self.init(
         state: engine.$state.eraseToAnyPublisher(), isSessionReady: engine.$isSessionReady.eraseToAnyPublisher(),
-        videoRoute: engine.$videoRoute.eraseToAnyPublisher(),
+        isSeeking: engine.$isSeeking.eraseToAnyPublisher(), videoRoute: engine.$videoRoute.eraseToAnyPublisher(),
         activeAudioTrackIndex: engine.$activeAudioTrackIndex.eraseToAnyPublisher(),
         mediaChapters: engine.$mediaChapters
           .map { $0.map { AetherPlayer.fileChapter(name: $0.name, startSeconds: $0.startSeconds) } }
@@ -393,7 +396,7 @@ final class AetherPlayer {
     self.init(signals: nil)
   }
 
-  /// 测试用：状态、会话就绪、解码方式、章节和缓冲读数改由 `signals` 发出，引擎的这几项不再跟随；其余照常读引擎。
+  /// 测试用：状态、会话就绪、跳转、解码方式、章节和缓冲读数改由 `signals` 发出，引擎的这几项不再跟随；其余照常读引擎。
   convenience init(signalsForTesting signals: EngineSignals) {
     self.init(signals: signals)
   }
@@ -435,7 +438,7 @@ final class AetherPlayer {
   /// 缓冲已走到恢复阈值的百分比（0…1）；引擎量不出目标的路径为 nil，界面退回转圈。
   /// 引擎只在软件解码路径和直播的 `liveRebufferResumeSeconds` 下给得出目标，原生点播路径始终是 nil。
   var rebufferFraction: Double? { latestRebufferProgress?.fraction }
-  var isSeeking: Bool { engine?.isSeeking ?? false }
+  @ObservationIgnored private(set) var isSeeking = false
   /// 片长（秒）；还没读到时为 0。
   var duration: Double { engine?.duration ?? 0 }
   /// 播放位置（秒），与进度条同一轴。
@@ -946,6 +949,10 @@ final class AetherPlayer {
       self.scheduleUpdate()
     }
     .store(in: &subscriptions)
+    signals.isSeeking.sink { [weak self] seeking in
+      self?.isSeeking = seeking
+      self?.scheduleUpdate()
+    }.store(in: &subscriptions)
     signals.videoRoute.sink { [weak self] in self?.videoRouteDidChange($0) }.store(in: &subscriptions)
     signals.mediaChapters.sink { [weak self] in self?.mediaChaptersDidChange($0) }.store(in: &subscriptions)
     signals.discChapters.sink { [weak self] chapters in
@@ -969,7 +976,6 @@ final class AetherPlayer {
     }.store(in: &subscriptions)
     for publisher in [
       engine.$isBuffering.map { _ in () }.eraseToAnyPublisher(),
-      engine.$isSeeking.map { _ in () }.eraseToAnyPublisher(),
       engine.$isSourceSeekable.map { _ in () }.eraseToAnyPublisher(),
       engine.$duration.map { _ in () }.eraseToAnyPublisher(),
       engine.$isAwaitingDisplaySwitch.map { _ in () }.eraseToAnyPublisher(),

@@ -63,6 +63,12 @@ struct TrackMemoryStore {
   nonisolated enum Key: Hashable, Codable, Sendable {
     case tmdb(TMDBRef)
     case server(name: String, type: String, id: String)
+  }
+
+  /// 一次起播可以同时认出两种身份。服务器编号只在当前账号和该服务器内有效。
+  nonisolated struct Identity {
+    let key: Key
+    let serverKey: Key?
 
     init?(item: ServerMediaItem, server: String, workTMDBID: Int?) {
       let type: String
@@ -81,19 +87,30 @@ struct TrackMemoryStore {
         tmdb = MediaIdentifier.validNumericIdentifier(workTMDBID)
       case .series, .other: return nil
       }
+      let local = server.nilIfBlank.flatMap { name in
+        id?.nilIfBlank.map { Key.server(name: name, type: type, id: $0) }
+      }
       if let tmdb {
-        self = .tmdb(TMDBRef(type: type, id: tmdb))
-      } else if let name = server.nilIfBlank, let id = id?.nilIfBlank {
-        self = .server(name: name, type: type, id: id)
+        key = .tmdb(TMDBRef(type: type, id: tmdb))
+        serverKey = local
+      } else if let local {
+        key = local
+        serverKey = nil
       } else {
         return nil
       }
     }
   }
 
-  private struct Entry: Codable {
+  private struct Entry: Codable, Equatable {
     let key: Key
     var memory: TrackMemory
+    // 随作品一起淘汰或清除。旧记录没有这个字段，下次同时认出两种身份时补上。
+    var serverKeys: Set<Key>?
+
+    func matches(_ key: Key) -> Bool {
+      self.key == key || serverKeys?.contains(key) == true
+    }
   }
 
   private let defaults: UserDefaults
@@ -131,27 +148,45 @@ struct TrackMemoryStore {
     }
   }
 
-  func memory(for key: Key?) -> TrackMemory {
-    guard let key, profile != nil else { return .init() }
-    var list = entries
-    guard let index = list.firstIndex(where: { $0.key == key }) else { return .init() }
-    let entry = list.remove(at: index)
-    if index < list.count { entries = list + [entry] }
-    return entry.memory
+  func memory(for key: Key?, serverKey: Key? = nil) -> TrackMemory {
+    access(key, serverKey: serverKey, change: nil)
   }
 
-  func remember(_ change: ManualTrackChoice, for key: Key?) {
-    guard let key, profile != nil else { return }
-    var list = entries
-    var memory = TrackMemory()
-    if let index = list.firstIndex(where: { $0.key == key }) {
-      memory = list.remove(at: index).memory
+  func remember(_ change: ManualTrackChoice, for key: Key?, serverKey: Key? = nil) {
+    _ = access(key, serverKey: serverKey, change: change)
+  }
+
+  /// 读写共用身份解析。只认出服务器编号时沿用已有关联，补齐 TMDB 编号时合并旧记录。
+  private func access(_ key: Key?, serverKey: Key?, change: ManualTrackChoice?) -> TrackMemory {
+    guard let key, profile != nil else { return .init() }
+    let original = entries
+    var list = original
+    var entry = Entry(key: key, memory: .init())
+    if let index = list.firstIndex(where: { $0.matches(key) }) {
+      entry = list.remove(at: index)
+    }
+    if case .tmdb = key, let serverKey, case .server = serverKey {
+      if let index = list.firstIndex(where: { $0.matches(serverKey) }) {
+        if list[index].key == serverKey {
+          // 旧版可能分开存过两条。保留作品已有的手动选择，逐项补全缺失的音轨或字幕。
+          let local = list.remove(at: index).memory
+          entry.memory.audio = entry.memory.audio ?? local.audio
+          entry.memory.subtitle = entry.memory.subtitle ?? local.subtitle
+        } else {
+          // 服务器条目重新刮削到了另一部作品，只解除旧关联，不把旧作品的选择带过来。
+          list[index].serverKeys?.remove(serverKey)
+        }
+      }
+      entry.serverKeys = (entry.serverKeys ?? []).union([serverKey])
     }
     switch change {
-    case .audio(let track): memory.audio = TrackFeatures(track)
-    case .subtitle(let track): memory.subtitle = track.map { .track(TrackFeatures($0)) } ?? .off
+    case .audio(let track): entry.memory.audio = TrackFeatures(track)
+    case .subtitle(let track): entry.memory.subtitle = track.map { .track(TrackFeatures($0)) } ?? .off
+    case nil: break
     }
-    entries = list + [Entry(key: key, memory: memory)]
+    if entry.memory != TrackMemory() { list.append(entry) }
+    if list != original { entries = list }
+    return entry.memory
   }
 
   func clear() {

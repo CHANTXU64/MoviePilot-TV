@@ -53,6 +53,13 @@ nonisolated enum PlaybackVersionPolicy {
     return Array(zip(playable, roles))
   }
 
+  /// 即使同片长的普通版本不可播，条目时长也可能来自它。只有可播版本能作为判定花絮的参照。
+  static func isExtraRuntime(_ seconds: Double, in versions: [(seconds: Double?, hint: Hint, playable: Bool)]) -> Bool {
+    guard !versions.contains(where: { $0.seconds == seconds && $0.hint != .extra }) else { return false }
+    let playable = versions.filter(\.playable).map { (seconds: $0.seconds, hint: $0.hint) }
+    return zip(playable, roles(playable)).contains { version, role in version.seconds == seconds && role == .extra }
+  }
+
   static func lengthText(seconds: Double) -> String {
     seconds < 60 ? "不到 1 分钟" : "\(Int((seconds / 60).rounded())) 分钟"
   }

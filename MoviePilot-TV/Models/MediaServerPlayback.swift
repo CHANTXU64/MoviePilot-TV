@@ -521,16 +521,17 @@ nonisolated struct ServerTrack: Equatable, Sendable, Identifiable {
   /// 文件里的默认标记（Emby `MediaStream.IsDefault`）。服务器按用户算出的默认轨另存
   /// （`ServerMediaSource.defaultAudioStreamIndex` / `defaultSubtitleStreamIndex`），两者不是一回事。
   let isDefault: Bool
-  let isForced: Bool
-  let isHearingImpaired: Bool
+  /// 未提供标记时保留 nil，核对候选序号时只排斥明确冲突。
+  let isForced: Bool?
+  let isHearingImpaired: Bool?
   /// 外挂字幕文件（Emby `IsExternal` 且有可播放的交付地址）。内嵌轨恒为 false。
   let isExternal: Bool
 
   /// `position` 是这条轨在服务器轨道列表里的位置，只在没有流序号时用来生成稳定标识。
   init(
     kind: Kind, serverStreamIndex: Int?, position: Int, codec: String? = nil, language: String? = nil,
-    title: String? = nil, channels: Int? = nil, isDefault: Bool = false, isForced: Bool = false,
-    isHearingImpaired: Bool = false, isExternal: Bool = false
+    title: String? = nil, channels: Int? = nil, isDefault: Bool = false, isForced: Bool? = nil,
+    isHearingImpaired: Bool? = nil, isExternal: Bool = false
   ) {
     self.id =
       serverStreamIndex.map { "\(kind.identifier):\($0)" } ?? "\(kind.identifier):pos\(position)"

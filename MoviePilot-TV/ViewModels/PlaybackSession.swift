@@ -44,11 +44,9 @@ final class PlaybackSession: Identifiable {
 
   private var prepared: PreparedPlayback
   private var startPosition: Double
-  /// 手动切进花絮时已结束并写回正片。在同一条目的花絮之间只携带这一个返回快照。
-  private var mainProgressBeforeExtra: WatchProgress?
-  /// 同条目切到更短的普通剪辑（从 0 起播）后、尚未确认实际播放前保留的正片进度快照。
-  /// 剪辑首帧前退出或切后台时用它保底，防止 0 覆盖刚写回的正片续播点；确认播出后清空。
-  private var preservedProgressBeforeReset: WatchProgress?
+  /// 同条目换版时保留上次正片的完整进度，直到新正片确认位置。即使续播点没有越界，
+  /// 换用新版片长也可能提前达到已看阈值。独立花絮沿用此快照，不能用花絮的位置解冻。
+  private var previousVersionProgress: WatchProgress?
   /// 光盘内的标题共用同一个 Emby 会话。离开正片后直到重新确认正片画面，停止、后台保存和换版
   /// 只使用离开时的正片位置、时长与轨道，不从另一个标题补数据。
   private struct DiscSnapshot {
@@ -79,12 +77,12 @@ final class PlaybackSession: Identifiable {
   private var startup: PlaybackStartup?
 
   var trackKey: TrackMemoryStore.Key? {
-    isPlayingSecondaryTitle ? nil : mainTrackKey
+    isPlayingSecondaryTitle ? nil : mainTrackIdentity?.key
   }
 
-  private var mainTrackKey: TrackMemoryStore.Key? {
+  private var mainTrackIdentity: TrackMemoryStore.Identity? {
     guard !prepared.stream.isExtra else { return nil }
-    return TrackMemoryStore.Key(
+    return TrackMemoryStore.Identity(
       item: item, server: connection.serverName,
       workTMDBID: episode?.context.tmdbID ?? prepared.workTMDBID)
   }
@@ -97,11 +95,10 @@ final class PlaybackSession: Identifiable {
     self.startup = startup
     self.prepared = prepared
     if prepared.stream.isExtra {
-      mainProgressBeforeExtra = WatchProgress(
+      previousVersionProgress = WatchProgress(
         itemID: prepared.item.id, completed: false, positionSeconds: startPosition, durationSeconds: nil, playedAt: Date())
       self.startPosition = 0
     } else {
-      mainProgressBeforeExtra = nil
       self.startPosition = startPosition
     }
     self.reporter = reporter
@@ -177,8 +174,10 @@ final class PlaybackSession: Identifiable {
   }
 
   private func trackSelection(forMainTitle: Bool) -> TrackSelectionPolicy {
-    TrackSelectionPolicy(
-      source: forMainTitle ? mediaSource : nil, settings: trackStore.settings, memory: trackStore.memory(for: mainTrackKey))
+    let identity = forMainTitle ? mainTrackIdentity : nil
+    return TrackSelectionPolicy(
+      source: forMainTitle ? mediaSource : nil, settings: trackStore.settings,
+      memory: trackStore.memory(for: identity?.key, serverKey: identity?.serverKey))
   }
 
   /// 切光盘标题只重建引擎管线。返回正片时直接从保存的位置打开，避免先从头播放再与自动换轨争抢跳转。
@@ -188,7 +187,7 @@ final class PlaybackSession: Identifiable {
       let current = player.selectedDiscTitleID, current != id, player.discTitles.contains(where: { $0.id == id })
     else { return false }
     if frozenMain == nil {
-      // 保留当前短版本在首帧前的 `preservedProgressBeforeReset` 独立兜底，不把更长版本的进度当作本盘续播点。
+      // 盘内恢复只用本盘的位置，不能把上一版本的进度当作本盘续播点。
       frozenMain = DiscSnapshot(
         mainID: current, progress: watchProgress(at: currentSeconds),
         tracks: player.reportedTracks)
@@ -221,21 +220,19 @@ final class PlaybackSession: Identifiable {
   func replaceItem(with next: PreparedPlayback, startPosition: Double, startup: PlaybackStartup) {
     guard !isStopped else { return }
     let sameItem = next.item.id == item.id && next.connection.serverName == connection.serverName
-    let saved = sameItem ? (mainProgressBeforeExtra ?? preservedProgressBeforeReset ?? frozenMain?.progress) : nil
-    let currentProgress = sameItem && !isPlayingExtra ? watchProgress(at: currentSeconds) : nil
-    let preserved = saved ?? currentProgress
-    endCurrentItem()
+      && next.connection.userID == userID
+    let saved = sameItem ? (previousVersionProgress ?? frozenMain?.progress) : nil
+    let endedProgress = endCurrentItem()
     frozenMain = nil
     player?.handOverForItemReplacement()
     loggedEngineMessages = 0
     self.startup = startup
     prepared = next
-    mainProgressBeforeExtra = next.stream.isExtra ? preserved : nil
+    previousVersionProgress = sameItem ? (saved ?? endedProgress) : nil
     let position = saved?.positionSeconds ?? startPosition
     // 普通版本之间沿用播放位置；切到更短的剪辑时不能用超出片长的位置起播和写回。
     let exceedsDuration = next.stream.source.runtimeSeconds.map { $0 > 0 && position >= $0 } ?? false
     self.startPosition = isPlayingExtra || exceedsDuration ? 0 : position
-    preservedProgressBeforeReset = !isPlayingExtra && sameItem && exceedsDuration ? preserved : nil
     confirmedPosition = nil
     viewingState = .watching
     lastReportedPause = false
@@ -256,24 +253,27 @@ final class PlaybackSession: Identifiable {
   }
 
   /// 上报当前条目停止并保存观看进度；位置和时长须在播放器停止前读取。
-  private func endCurrentItem() {
-    guard isItemLoaded else { return }
+  @discardableResult
+  private func endCurrentItem() -> WatchProgress? {
+    guard isItemLoaded else { return nil }
     isItemLoaded = false
-    guard !prepared.stream.isExtra else { return }
+    guard !prepared.stream.isExtra else { return nil }
     let position = frozenMain?.progress.positionSeconds ?? currentSeconds
-    // 短剪辑尚未确认出帧就退出时，仍发 Stopped(0) 结束播放会话，但写回切入前的正片进度，避免 Emby 清零续播点。
-    let progress = preservedProgressBeforeReset ?? watchProgress(at: position)
+    // 停止上报带当前版本的位置，条目观看记录沿用已确认的正片进度。
+    let progress = previousVersionProgress ?? watchProgress(at: position)
     let ending = EndedItem(
       stream: prepared.stream, positionSeconds: position, progress: progress,
       tracks: frozenMain?.tracks ?? player?.reportedTracks ?? .init())
     let connection = prepared.connection
     reporter.enqueue(.finish, for: reportedItem) { await Self.finishItem(ending, connection: connection) }
+    return progress
   }
 
   /// 不结束播放，只写回当前条目的观看进度（App 离开前台时）。
   func saveProgress() {
-    guard !isStopped, isItemLoaded, !prepared.stream.isExtra, preservedProgressBeforeReset == nil else { return }
-    let progress = watchProgress(at: currentSeconds)
+    guard !isStopped, isItemLoaded, !prepared.stream.isExtra else { return }
+    // 排在已发起的开始和切轨上报之后。后台可能直接被回收，不能等到 stop 才恢复续播点。
+    let progress = previousVersionProgress ?? watchProgress(at: currentSeconds)
     let connection = prepared.connection
     reporter.enqueue(.saveProgress, for: reportedItem) {
       await Self.saveWatchProgress(progress, connection: connection)
@@ -317,7 +317,7 @@ final class PlaybackSession: Identifiable {
       viewingState = .watching
     }
     confirmedPosition = position
-    preservedProgressBeforeReset = nil
+    if !prepared.stream.isExtra { previousVersionProgress = nil }
   }
 
   // MARK: - 播放器
@@ -367,7 +367,9 @@ final class PlaybackSession: Identifiable {
       confirmViewingPosition(position, isPlaying: isPlaying)
     case .tracksConfirmed(let choice):
       guard isItemLoaded, !isPlayingExtra else { return }
-      if let choice { trackStore.remember(choice, for: trackKey) }
+      if let choice, let identity = mainTrackIdentity {
+        trackStore.remember(choice, for: identity.key, serverKey: identity.serverKey)
+      }
       if var snapshot = frozenMain {
         snapshot.tracks = player?.reportedTracks ?? .init()
         frozenMain = snapshot
