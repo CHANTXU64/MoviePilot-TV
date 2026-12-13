@@ -194,6 +194,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 将分页器重置到其初始状态并加载第一页内容。
   /// 适用于初始加载或“下拉刷新”操作。
   public func refresh() async {
+    guard !isRetired else { return }
     beginRefresh()
     await runLoadSequence()
   }
@@ -204,6 +205,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 看到既不在加载、也没有结果的状态。任务开始前被 `cancel()` 或再次刷新取代时不再加载。
   @discardableResult
   func startRefresh() -> Task<Void, Never> {
+    guard !isRetired else { return Task {} }
     beginRefresh()
     let startGeneration = generation
     return Task { @MainActor [weak self] in
@@ -217,6 +219,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// - 参数:
   ///   - currentItemId: 当前显示或聚焦的项目的 ID。如果提供，将根据 threshold 判断是否需要加载。
   public func loadMore(_ currentItemId: ItemType.ID? = nil) async {
+    guard !isRetired else { return }
     if let currentItemId = currentItemId {
       guard let itemIndex = items.firstIndex(where: { $0.id == currentItemId }) else { return }
 
@@ -261,6 +264,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 分页器已被替换（换搜索词、换分类）或取消后不再发请求。
   @discardableResult
   public func startRetryAfterError() -> Task<Void, Never> {
+    guard !isRetired else { return Task {} }
     let startGeneration = generation
     return Task { @MainActor [weak self] in
       guard let self, self.generation == startGeneration else { return }
@@ -353,6 +357,18 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     isLoading = false
     isFirstLoading = false
     isLoadingMore = false
+  }
+
+  /// 被新一轮搜索取代、只作为展示快照留在页面上的分页器。
+  ///
+  /// 卡片还能正常聚焦、进详情，但它不再加载下一页、也不再重试：
+  /// `cancel()` 只停当前请求，之后触底仍会重新发起旧词的请求。
+  public private(set) var isRetired = false
+
+  /// 退役：取消在途请求，并让后续的加载与重试全部失效。
+  public func retire() {
+    isRetired = true
+    cancel()
   }
 
   /// 将下一次加载的页游标向后推进指定页数。

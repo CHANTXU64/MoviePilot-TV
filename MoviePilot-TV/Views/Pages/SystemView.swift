@@ -33,6 +33,7 @@ struct SystemView: View {
   @ObservedObject private var searchSuggestions = SearchSuggestionStore.shared
   private var memoryOptimization: MemoryOptimizationSettings
   @EnvironmentObject private var topShelfManager: TopShelfManager
+  @EnvironmentObject private var notificationManager: NotificationManager
   @State private var showAppInfo = false
   @State private var selectedDetail: SystemSettingsDetailItem?
   @State private var updateNotice: AppChangelogEntry?
@@ -621,7 +622,15 @@ struct SystemView: View {
       if canConfigureSearch || canConfigureRecommendations {
         section("搜索记录") {
           Button {
-            Task { await SearchRecordsCleanup.clear(profileKey: apiService.profileKey) }
+            Task {
+              // 补全库可能没清干净（写盘失败或读不到原文件）：给用户一句可见的提示，别只留日志。
+              let cleared = await SearchRecordsCleanup.clear(profileKey: apiService.profileKey)
+              if !cleared {
+                notificationManager.show(
+                  message: "部分搜索记录未能清除，可以再点一次",
+                  type: .warning)
+              }
+            }
           } label: {
             row("清除搜索记录", value: searchHistorySummary)
           }

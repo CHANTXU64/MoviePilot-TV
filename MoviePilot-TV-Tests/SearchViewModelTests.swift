@@ -3262,6 +3262,157 @@ extension SearchViewModelTests {
     XCTAssertFalse(viewModel.isUnifiedRefreshing)
   }
 
+  /// 分类出现在首屏有界扫描之外：翻过另一行之后要能把这一行补回来。
+  func testRefillRebuildsCategoryFoundBeyondInitialLookahead() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    await SearchViewModelURLProtocol.stub.setMediaResults(
+      [
+        "1": #"[{"tmdb_id": 3001, "title": "第 1 页电影", "type": "电影", "year": "2026"}]"#,
+        "2": #"[{"tmdb_id": 3002, "title": "第 2 页电影", "type": "电影", "year": "2026"}]"#,
+        "3": #"[{"tmdb_id": 3003, "title": "第 3 页电影", "type": "电影", "year": "2026"}]"#,
+        "4": #"[{"tmdb_id": 3004, "title": "第 4 页电影", "type": "电影", "year": "2026"}]"#,
+        "5": #"[{"tmdb_id": 3005, "title": "第 5 页电视剧", "type": "电视剧", "year": "2026"}]"#,
+      ], forQuery: "deep")
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.searchType = .unified
+    viewModel.query = "deep"
+    await viewModel.autoSearch()
+
+    XCTAssertTrue(
+      viewModel.tvPaginator?.items.isEmpty ?? true,
+      "首屏只往后看 3 页，第 5 页的电视剧还没到")
+
+    // 用户翻电影行：这一页同时把电视剧带进共享缓冲，补回它那一行。
+    await viewModel.moviePaginator?.loadMore(nil)
+    await viewModel.refillEmptyMediaRows()
+
+    XCTAssertEqual(
+      viewModel.tvPaginator?.items.map(\.title), ["第 5 页电视剧"],
+      "翻过页之后要能把首屏没等到的分类补出来")
+  }
+
+  /// 新搜索在跑、旧结果还在屏上：旧分页器不能再翻页或重试。
+  func testRetiredPaginatorsStopLoadingOnceNewSearchStarts() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.searchType = .unified
+    viewModel.query = "old"
+    await viewModel.autoSearch()
+    let oldPaginator = try XCTUnwrap(viewModel.moviePaginator)
+    let before = await SearchViewModelURLProtocol.stub.sitesValues(
+      path: "/api/v1/media/search", query: "old").count
+
+    let gate = SearchAsyncGate()
+    await SearchViewModelURLProtocol.stub.setGate(gate, forQuery: "new")
+    viewModel.query = "new"
+    let searchTask = Task { @MainActor in await viewModel.autoSearch() }
+    defer { searchTask.cancel() }
+    try await withTimeout("new search to start", seconds: 3) {
+      await SearchViewModelURLProtocol.stub.waitForRequest(query: "new")
+    }
+
+    XCTAssertTrue(oldPaginator.isRetired, "新一轮开始后旧分页器要退役")
+    await oldPaginator.loadMore(nil)
+    await oldPaginator.startRetryAfterError().value
+    await oldPaginator.refresh()
+
+    let after = await SearchViewModelURLProtocol.stub.sitesValues(
+      path: "/api/v1/media/search", query: "old").count
+    XCTAssertEqual(after, before, "退役的分页器不能再为旧词发请求")
+
+    await gate.open()
+    await searchTask.value
+  }
+
+  /// 默认来源变了：同一个词要按新来源重搜，不能继续用旧结果。
+  func testChangingDefaultSourceResearchesSameQuery() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    let profileKey = try XCTUnwrap(service.profileKey)
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.unifiedSearchDebounceNanoseconds = 50_000_000
+    viewModel.unifiedSearchCommitDebounceNanoseconds = 50_000_000
+    viewModel.searchType = .unified
+    viewModel.query = "source-test"
+    await viewModel.autoSearch()
+
+    let before = await SearchViewModelURLProtocol.stub.sourceValues(
+      path: "/api/v1/media/search", type: "media")
+
+    let target: MediaSearchSource = viewModel.mediaSearchSource == .douban ? .themoviedb : .douban
+    NotificationCenter.default.post(
+      name: .searchDefaultsDidChange,
+      object: SearchDefaultsChange(
+        profileKey: profileKey, defaultMediaSearchSource: target))
+    try await Task.sleep(nanoseconds: 500_000_000)
+
+    let after = await SearchViewModelURLProtocol.stub.sourceValues(
+      path: "/api/v1/media/search", type: "media")
+    XCTAssertGreaterThan(after.count, before.count, "来源变了要按新来源重搜同一个词")
+    XCTAssertEqual(after.last ?? nil, target.rawValue, "新请求要带上新来源")
+  }
+
+  /// 一次检索是一次记录边界：同一个词重新搜过之后，焦点再进来要能重新记录。
+  func testRecordingRecentSearchResetsPerSearchRun() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    let profileKey = service.profileKey
+    SearchHistoryStore.shared.clear(profileKey: profileKey)
+    defer { SearchHistoryStore.shared.clear(profileKey: profileKey) }
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.searchType = .unified
+    viewModel.query = "三体"
+    await viewModel.autoSearch()
+    viewModel.noteUnifiedResultFocused()
+    XCTAssertEqual(SearchHistoryStore.shared.terms(for: profileKey), ["三体"])
+
+    // 设置页清空记录，然后同一个词重新搜一轮。
+    SearchHistoryStore.shared.clear(profileKey: profileKey)
+    await viewModel.retryUnifiedSearch()
+    viewModel.noteUnifiedResultFocused()
+    XCTAssertEqual(
+      SearchHistoryStore.shared.terms(for: profileKey), ["三体"],
+      "新的一轮检索要重新记一次，不能因为上一轮已经记过就被去重挡掉")
+  }
+
   /// 资源与字幕只在按下按钮或回车时检索，打字本身不发起请求。
   func testResourceAndSubtitleDoNotSearchWhileTyping() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))

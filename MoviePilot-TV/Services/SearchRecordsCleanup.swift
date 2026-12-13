@@ -6,8 +6,11 @@ import Foundation
 /// 设置页的「清除搜索记录」和登出都从这里清，避免两处各写一遍要清哪些东西。
 @MainActor
 enum SearchRecordsCleanup {
-  static func clear(profileKey: String?) async {
-    guard let profileKey else { return }
+  /// - Returns: 是否已经把补全库清干净。最近搜索是内存态、必定成功；
+  ///   补全库写盘失败或读不到原文件时返回 false，设置页据此提示用户还能再试一次。
+  @discardableResult
+  static func clear(profileKey: String?) async -> Bool {
+    guard let profileKey else { return false }
     SearchHistoryStore.shared.clear(profileKey: profileKey)
     // 补全库要先读盘再清：没读过盘时直接落盘会漏删或多删别的账号。
     // 写盘失败时它保持内存不变，用户可以再点一次；这里至少要让失败留痕，不能静默当成已清干净。
@@ -15,6 +18,7 @@ enum SearchRecordsCleanup {
     if !written {
       Logger.warning("[Search] 补全记录未确认落盘，已保留内存中的记录，可再点一次清除")
     }
+    return written
   }
 }
 
