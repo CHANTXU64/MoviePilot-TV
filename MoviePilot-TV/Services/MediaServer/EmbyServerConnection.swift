@@ -114,8 +114,16 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       throw PlaybackError.server("媒体服务器“\(serverName)”拒绝播放：\(code)")
     }
     let selection: EmbyDirectPlay.Selection
-    let preferred = preferredSourceID.flatMap { id in info.mediaSources.first { $0.id == id } }
-    switch preferred.map({ EmbyDirectPlay.evaluate($0) }) ?? EmbyDirectPlay.select(from: info.mediaSources) {
+    let result: Result<EmbyDirectPlay.Selection, PlaybackUnsupported>
+    if let preferredSourceID {
+      guard let requested = info.mediaSources.first(where: { $0.id == preferredSourceID }) else {
+        throw PlaybackError.server("所选版本已不可用，请重新选择版本")
+      }
+      result = EmbyDirectPlay.evaluate(requested)
+    } else {
+      result = EmbyDirectPlay.select(from: info.mediaSources)
+    }
+    switch result {
     case .success(let value): selection = value
     case .failure(let reason): throw PlaybackError.unsupported(reason)
     }

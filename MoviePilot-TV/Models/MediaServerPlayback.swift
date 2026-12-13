@@ -579,6 +579,8 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   let unsupportedReason: PlaybackUnsupported?
   /// 这个版本的片长（秒）；服务器没给时为 nil。同一条目的各版本可能长短不一（如加长版）。
   let runtimeSeconds: Double?
+  /// 用版本名和文件名识别明确标注的附加内容。路径本身不进入播放模型。
+  let versionHint: PlaybackVersionPolicy.Hint
   /// 这个版本的章节，服务器没有时为空。播放界面怎么用见 `PlaybackChapters`。
   let chapters: [ServerChapter]
   /// 服务器检测出的片头、片尾标记；没检测或服务器不提供时为空。
@@ -597,13 +599,15 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   init(
     id: String, name: String? = nil, container: String? = nil, unsupportedReason: PlaybackUnsupported? = nil,
     runtimeSeconds: Double? = nil, chapters: [ServerChapter] = [], markers: [PlaybackMarker] = [],
-    streams: [ServerStream] = [], tracks: [ServerTrack] = [], defaultAudioStreamIndex: Int? = nil, defaultSubtitleStreamIndex: Int? = nil
+    streams: [ServerStream] = [], tracks: [ServerTrack] = [], defaultAudioStreamIndex: Int? = nil,
+    defaultSubtitleStreamIndex: Int? = nil, versionHint: PlaybackVersionPolicy.Hint? = nil
   ) {
     self.id = id
     self.name = name
     self.container = container
     self.unsupportedReason = unsupportedReason
     self.runtimeSeconds = runtimeSeconds
+    self.versionHint = versionHint ?? .init(name: name, container: container)
     self.chapters = chapters
     self.markers = markers
     self.streams = streams

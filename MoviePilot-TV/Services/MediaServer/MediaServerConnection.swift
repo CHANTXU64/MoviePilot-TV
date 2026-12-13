@@ -183,6 +183,11 @@ struct PreparedStream: Sendable {
   let fallbacks: [PlaybackRoute]
 
   var allRoutes: [PlaybackRoute] { [primary] + fallbacks }
+
+  /// 只在当前版本列表里有依据时隔离花絮。手动选版重新取得播放信息后再判断。
+  var isExtra: Bool {
+    PlaybackVersionPolicy.playable(sources).contains { $0.role == .extra && $0.source.id == source.id }
+  }
 }
 
 /// 发出事件时已核实的服务器流序号。nil 不上报，字幕 -1 表示确定关闭。

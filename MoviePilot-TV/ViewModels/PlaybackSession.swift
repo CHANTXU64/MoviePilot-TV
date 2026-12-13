@@ -44,6 +44,9 @@ final class PlaybackSession: Identifiable {
 
   private var prepared: PreparedPlayback
   private var startPosition: Double
+  /// 手动切进花絮时已结束并写回正片。在同一条目的花絮之间只携带这一个返回位置。
+  private var mainPositionBeforeExtra: Double?
+  var isPlayingExtra: Bool { mainPositionBeforeExtra != nil }
   private var confirmedPosition: Double?
   private var viewingState: ViewingState = .watching
   /// 当前条目已交给播放器；换条目后等播放界面再次调用 `start()`。
@@ -58,7 +61,8 @@ final class PlaybackSession: Identifiable {
   private var startup: PlaybackStartup?
 
   var trackKey: TrackMemoryStore.Key? {
-    TrackMemoryStore.Key(
+    guard !isPlayingExtra else { return nil }
+    return TrackMemoryStore.Key(
       item: item, server: connection.serverName,
       workTMDBID: episode?.context.tmdbID ?? prepared.workTMDBID)
   }
@@ -70,7 +74,8 @@ final class PlaybackSession: Identifiable {
     self.trackStore = trackStore
     self.startup = startup
     self.prepared = prepared
-    self.startPosition = startPosition
+    mainPositionBeforeExtra = prepared.stream.isExtra ? startPosition : nil
+    self.startPosition = mainPositionBeforeExtra == nil ? startPosition : 0
     self.reporter = reporter
   }
 
@@ -156,12 +161,19 @@ final class PlaybackSession: Identifiable {
   /// 电视保持当前显示模式；播放器交给下一次载入原位替换，旧画面保留到新条目就绪，不出现黑帧。
   func replaceItem(with next: PreparedPlayback, startPosition: Double, startup: PlaybackStartup) {
     guard !isStopped else { return }
+    let sameItem = next.item.id == item.id && next.connection.serverName == connection.serverName
+    let savedPosition = sameItem ? mainPositionBeforeExtra : nil
+    let returnPosition = savedPosition ?? (sameItem ? currentSeconds : 0)
     endCurrentItem()
     player?.handOverForItemReplacement()
     loggedEngineMessages = 0
     self.startup = startup
     prepared = next
-    self.startPosition = startPosition
+    mainPositionBeforeExtra = next.stream.isExtra ? returnPosition : nil
+    let position = savedPosition ?? startPosition
+    // 普通版本之间沿用播放位置；切到更短的剪辑时不能用超出片长的位置起播和写回。
+    let exceedsDuration = next.stream.source.runtimeSeconds.map { $0 > 0 && position >= $0 } ?? false
+    self.startPosition = isPlayingExtra || exceedsDuration ? 0 : position
     confirmedPosition = nil
     viewingState = .watching
     lastReportedPause = false
@@ -185,6 +197,7 @@ final class PlaybackSession: Identifiable {
   private func endCurrentItem() {
     guard isItemLoaded else { return }
     isItemLoaded = false
+    guard !isPlayingExtra else { return }
     let position = currentSeconds
     let ending = EndedItem(
       stream: prepared.stream, positionSeconds: position, progress: watchProgress(at: position),
@@ -195,7 +208,7 @@ final class PlaybackSession: Identifiable {
 
   /// 不结束播放，只写回当前条目的观看进度（App 离开前台时）。
   func saveProgress() {
-    guard !isStopped, isItemLoaded else { return }
+    guard !isStopped, isItemLoaded, !isPlayingExtra else { return }
     let progress = watchProgress(at: currentSeconds)
     let connection = prepared.connection
     reporter.enqueue(.saveProgress, for: reportedItem) {
@@ -306,6 +319,8 @@ final class PlaybackSession: Identifiable {
   private func report(
     _ event: PlaybackReportEvent, isPaused: Bool, position: Double, kind: PlaybackReporter.Kind = .progress
   ) {
+    // Emby 的观看记录属于条目。花絮连开始、停止也不发，避免服务器自行更新正片进度。
+    guard !isPlayingExtra else { return }
     let stream = prepared.stream
     let connection = prepared.connection
     let tracks = event == .start ? PlaybackTrackIndices() : player?.reportedTracks ?? .init()

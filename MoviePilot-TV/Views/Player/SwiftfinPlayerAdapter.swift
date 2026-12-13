@@ -393,8 +393,17 @@ final class MediaSession {
   }
 
   /// 播放设置里可选的版本：只列能直接播放的片源，多于一个时才显示版本选择。
+  /// 只把已确认的附加内容排到最后。其他短版本保留原顺序，标出时长便于辨别。
   static func versions(of sources: [ServerMediaSource]) -> [PlaybackMediaSourceInfo] {
-    sources.filter(\.isDirectlyPlayable).map(PlaybackMediaSourceInfo.init(source:))
+    let versions = PlaybackVersionPolicy.playable(sources)
+    let ordered = versions.filter { $0.role != .extra } + versions.filter { $0.role == .extra }
+    return ordered.map { source, role in
+      var info = PlaybackMediaSourceInfo(source: source)
+      if role != .regular, let seconds = source.runtimeSeconds {
+        info.lengthNote = PlaybackVersionPolicy.lengthText(seconds: seconds)
+      }
+      return info
+    }
   }
 
   /// 为当前条目建立 `MediaPlayerItem`、片段与队列观察。
@@ -442,10 +451,10 @@ final class MediaSession {
   /// 不看“能否控制播放”：播完时播放器可能已经报告不再就绪。
   static func endAction(
     isSwitchingItem: Bool, isSeeking: Bool, isLiveStream: Bool,
-    nextItem: PlaybackIntent?, canLookUpNext: Bool = false, nextNeedsRecheck: Bool = false
+    nextItem: PlaybackIntent?, canLookUpNext: Bool = false, nextNeedsRecheck: Bool = false, isExtra: Bool = false
   ) -> EndAction {
     if isSwitchingItem { return .waitForSwitch }
-    guard !isSeeking, !isLiveStream else { return .exit }
+    guard !isSeeking, !isLiveStream, !isExtra else { return .exit }
     if canLookUpNext, nextItem == nil || nextNeedsRecheck { return .lookUpNext }
     if let nextItem { return .playNext(nextItem) }
     return .exit
@@ -457,7 +466,8 @@ final class MediaSession {
     switch Self.endAction(
       isSwitchingItem: isSwitchingItem, isSeeking: isSeeking, isLiveStream: item.isLiveStream,
       nextItem: queue?.nextItem,
-      canLookUpNext: episodeQueue?.canLookUpNext == true, nextNeedsRecheck: episodeQueue?.nextNeedsRecheck == true)
+      canLookUpNext: episodeQueue?.canLookUpNext == true, nextNeedsRecheck: episodeQueue?.nextNeedsRecheck == true,
+      isExtra: session.isPlayingExtra)
     {
     case .waitForSwitch: break
     case .playNext(let next): playNewItem(intent: next)
