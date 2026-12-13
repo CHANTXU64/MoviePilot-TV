@@ -104,7 +104,9 @@ final class PlaybackTrackSelectionTests: XCTestCase {
             let before = policy.loadPreferences()
             XCTAssertEqual(before.subtitleLanguages, [])
             XCTAssertEqual(before.audioLanguages, [memory?.language, preference.language].compactMap { $0 })
-            XCTAssertEqual(before.audioSourceStreamIndex, memory == nil && preference == .automatic && server == 2 ? 2 : nil)
+            XCTAssertEqual(
+              before.audioSourceStreamIndex, server == 2 ? 2 : nil,
+              "服务器音轨全标了语言且都不命中首选时，起播前直接传服务器默认轨避免多一次重建")
             let fallback = server == 2 ? 2 : (hasDefault ? 1 : 3)
             XCTAssertEqual(policy.audioDecision(tracks: tracks, map: map, selected: 3), remembered ?? preferred ?? fallback)
           }
@@ -223,6 +225,79 @@ final class PlaybackTrackSelectionTests: XCTestCase {
     XCTAssertEqual(
       TrackSelectionPolicy(settings: .init(subtitle: .simplified, mode: .on))
         .subtitleDecision(tracks: [forced, traditional], map: .init()).id, 9)
+
+    // 「仅强制」找不到首选语言的强制轨时，若片源只有唯一一条未标语言的强制轨，应选中它；有多条则不猜，落回完整位图轨。
+    let untaggedForced = PlayerTrack(id: 12, language: "und", codec: "srt", isForced: true)
+    let secondUntaggedForced = PlayerTrack(id: 13, language: nil, codec: "ass", isForced: true)
+    let foreignForced = PlayerTrack(id: 14, language: "fra", codec: "srt", isForced: true)
+    XCTAssertEqual(
+      policy.subtitleDecision(tracks: [full, text, untaggedForced], map: .init()),
+      .init(id: 12, mode: .forcedOnly))
+    XCTAssertEqual(
+      policy.subtitleDecision(tracks: [untaggedForced, forced], map: .init()),
+      .init(id: 5, mode: .forcedOnly), "首选语言的强制轨优先于无语言强制轨")
+    XCTAssertEqual(
+      policy.subtitleDecision(tracks: [full, untaggedForced, secondUntaggedForced], map: .init()),
+      .init(id: 4, mode: .forcedOnly, filterImages: true), "多条无语言强制轨不猜测，退回首选语言的完整图片轨")
+    XCTAssertEqual(
+      policy.subtitleDecision(tracks: [text, foreignForced], map: .init()),
+      .off, "明确标成其他语言的强制轨不能当作无语言强制轨")
+  }
+
+  func testLoadPreferencesPreselectsServerDefaultOnlyWhenAllServerAudioLanguagesMiss() {
+    let tagged = ServerMediaSource(id: "v", container: "mkv", tracks: [
+      ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", language: "eng", isDefault: true),
+      ServerTrack(kind: .audio, serverStreamIndex: 2, position: 2, codec: "aac", language: "jpn"),
+    ], defaultAudioStreamIndex: 2)
+    XCTAssertEqual(
+      TrackSelectionPolicy(source: tagged, settings: .init(audio: .french)).loadPreferences().audioSourceStreamIndex, 2)
+    XCTAssertNil(
+      TrackSelectionPolicy(source: tagged, settings: .init(audio: .english)).loadPreferences().audioSourceStreamIndex,
+      "服务器音轨存在首选语言时不传默认轨，交给引擎按语言选")
+
+    let hasUntagged = ServerMediaSource(id: "v", container: "mkv", tracks: [
+      ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", language: "eng", isDefault: true),
+      ServerTrack(kind: .audio, serverStreamIndex: 2, position: 2, codec: "aac", language: "und"),
+    ], defaultAudioStreamIndex: 2)
+    XCTAssertNil(
+      TrackSelectionPolicy(source: hasUntagged, settings: .init(audio: .french)).loadPreferences().audioSourceStreamIndex,
+      "存在未标语言的音轨时不提前跳到服务器默认轨")
+
+    let chinese = ServerMediaSource(id: "v", container: "mkv", tracks: [
+      ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", language: "zh-CN"),
+      ServerTrack(kind: .audio, serverStreamIndex: 2, position: 2, codec: "aac", language: "eng"),
+    ], defaultAudioStreamIndex: 2)
+    XCTAssertNil(
+      TrackSelectionPolicy(source: chinese, settings: .init(audio: .mandarin)).loadPreferences().audioSourceStreamIndex,
+      "zh 与 zh-CN 属于同一中文族，不能误判成无匹配而跳到英语默认轨")
+  }
+
+  func testChannelsDistinguishSameLanguageTracksAndKeepLegacyMemoryDecodable() throws {
+    let source = ServerMediaSource(id: "v", container: "mkv", tracks: [
+      ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", language: "chi", channels: 2, isDefault: true),
+      ServerTrack(kind: .audio, serverStreamIndex: 2, position: 2, codec: "aac", language: "chi", channels: 6),
+    ], defaultAudioStreamIndex: 1)
+    let stereo = PlayerTrack(id: 1, language: "zh", codec: "aac", isDefault: true, channels: 2)
+    let surround = PlayerTrack(id: 2, language: "zh", codec: "aac", channels: 6)
+    let map = PlaybackTrackIndexMap(source: source, external: [], audio: [stereo, surround], subtitles: [])
+    XCTAssertEqual(map.playerID(1, kind: .audio), 1)
+    XCTAssertEqual(map.playerID(2, kind: .audio), 2)
+    XCTAssertEqual(map.serverIndex(2, kind: .audio), 2)
+
+    let policy = TrackSelectionPolicy(source: source, memory: .init(audio: TrackFeatures(surround)))
+    XCTAssertEqual(policy.loadPreferences().audioSourceStreamIndex, 2, "同语言同编码无标题时按声道数预选 5.1")
+    XCTAssertEqual(policy.audioDecision(tracks: [stereo, surround], map: map, selected: 1), 2)
+
+    // 兼容旧版本未写 channels 字段的持久化记忆：仍能正常解码并按语言兜底选轨。
+    let legacyJSON = #"""
+      {"language":"ja","codec":"aac","forced":false,"hearingImpaired":false,"commentary":false,"visualImpaired":false}
+      """#
+    let legacy = try JSONDecoder().decode(TrackFeatures.self, from: Data(legacyJSON.utf8))
+    XCTAssertNil(legacy.channels)
+    let japanese = PlayerTrack(id: 3, language: "jpn", codec: "aac", channels: 2)
+    XCTAssertEqual(
+      TrackSelectionPolicy(memory: .init(audio: legacy)).audioDecision(tracks: [stereo, japanese], map: .init(), selected: 1),
+      3)
   }
 
   func testAccountAndWorkIsolationPersistenceAndLRU() throws {

@@ -4,6 +4,7 @@ import Foundation
 nonisolated struct TrackFeatures: Codable, Equatable, Sendable {
   let language: String?
   let codec: String
+  let channels: Int?
   let title: String?
   let forced: Bool
   let hearingImpaired: Bool
@@ -13,6 +14,7 @@ nonisolated struct TrackFeatures: Codable, Equatable, Sendable {
   init(_ track: PlayerTrack) {
     language = Self.language(track.language, title: track.title)
     codec = Self.codec(track.codec)
+    channels = track.channels.flatMap { $0 > 0 ? $0 : nil }
     title = track.title?.nilIfBlank?.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
     forced = track.isForced
     hearingImpaired = track.isHearingImpaired
@@ -23,7 +25,7 @@ nonisolated struct TrackFeatures: Codable, Equatable, Sendable {
   init(_ track: ServerTrack) {
     self.init(PlayerTrack(
       id: 0, title: track.title, language: track.language, codec: track.codec ?? "",
-      isForced: track.isForced, isHearingImpaired: track.isHearingImpaired))
+      isForced: track.isForced, isHearingImpaired: track.isHearingImpaired, channels: track.channels))
   }
 
   static func language(_ tag: String?, title: String? = nil) -> String? {
@@ -78,9 +80,11 @@ nonisolated struct TrackFeatures: Codable, Equatable, Sendable {
       || (other.language == "zh" && language?.hasPrefix("zh-") == true)
   }
 
-  /// 仅比较服务器轨道与引擎轨道双方都能提供的字段（Emby 不给解说、口述影像标记）。
+  /// 仅比较服务器轨道与引擎轨道双方都能提供的字段（Emby 不给解说、口述影像标记；任一方缺声道数时不排斥）。
   func matchesServerTrack(_ other: Self) -> Bool {
-    corresponds(to: other) && title == other.title && forced == other.forced && hearingImpaired == other.hearingImpaired
+    let channelsCompatible = channels == nil || other.channels == nil || channels == other.channels
+    return corresponds(to: other) && channelsCompatible && title == other.title
+      && forced == other.forced && hearingImpaired == other.hearingImpaired
   }
 }
 

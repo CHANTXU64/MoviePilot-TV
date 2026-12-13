@@ -1279,20 +1279,23 @@ struct SystemView: View {
     _ title: String, _ path: WritableKeyPath<TrackSettings, Value>, values: [Value], focus: SystemSettingsFocus
   ) -> some View where Value.RawValue == String {
     Menu {
-      Picker(title, selection: Binding(
-        get: { viewModel.trackSettings[keyPath: path] },
-        set: { viewModel.setTrackSetting(path, to: $0) }
-      )) {
-        ForEach(values, id: \.self) { value in
-          Text(value.rawValue).tag(value)
+      if apiService.profileKey == nil {
+        Text("账号信息恢复后才能修改")
+      } else {
+        Picker(title, selection: Binding(
+          get: { viewModel.trackSettings[keyPath: path] },
+          set: { viewModel.setTrackSetting(path, to: $0) }
+        )) {
+          ForEach(values, id: \.self) { value in
+            Text(value.rawValue).tag(value)
+          }
         }
+        .pickerStyle(.inline)
       }
-      .pickerStyle(.inline)
     } label: {
       row(title, value: viewModel.trackSettings[keyPath: path].rawValue)
     }
     .menuOrder(.fixed)
-    .disabled(apiService.profileKey == nil)
     .focused($focusedItem, equals: focus)
   }
 
@@ -1352,13 +1355,18 @@ struct SystemView: View {
         case .subtitleMode:
           trackMenu("字幕模式", \.mode, values: TrackSettings.Mode.allCases, focus: .subtitleMode)
         case .clearTrackMemory:
-          Button {
-            clearingTracks = apiService.sessionSnapshot()
-          } label: {
-            row("清除选轨记忆")
+          if apiService.profileKey == nil {
+            readOnlySettingRow(
+              "清除选轨记忆", value: "暂不可用", focus: .clearTrackMemory,
+              accessibilityHint: "账号信息恢复后才能清除")
+          } else {
+            Button {
+              clearingTracks = apiService.sessionSnapshot()
+            } label: {
+              row("清除选轨记忆")
+            }
+            .focused($focusedItem, equals: .clearTrackMemory)
           }
-          .disabled(apiService.profileKey == nil)
-          .focused($focusedItem, equals: .clearTrackMemory)
         }
       }
     }

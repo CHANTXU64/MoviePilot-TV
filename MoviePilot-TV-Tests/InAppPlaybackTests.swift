@@ -3746,7 +3746,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
     session.start()
     XCTAssertEqual(player.reportedTracks, .init(), "未决定的字幕不能上报为关闭")
-    XCTAssertNil(player.loadedPreferences?.audioSourceStreamIndex)
+    XCTAssertEqual(player.loadedPreferences?.audioSourceStreamIndex, 2, "片源音轨全标了语言且无法语时起播前直接用服务器默认轨")
     try await waitUntil { player.reportedTracks == .init(audio: 2, subtitle: 3) }
     await reporter.waitForQueued()
     let start = try XCTUnwrap(reports("").first)

@@ -29,8 +29,14 @@ nonisolated struct TrackSelectionPolicy: Sendable {
       let matches = tracks.filter { TrackFeatures($0).matchesServerTrack(feature) }
       return matches.count == 1 ? matches.first : nil
     }
-    // 显式编号压过语言。只有记忆明确或完全没有语言要求时才传给引擎。
-    let index = remembered?.serverStreamIndex ?? (languages.isEmpty ? source.defaultAudioStreamIndex : nil)
+    let serverLanguages = tracks.map { TrackFeatures($0).language }
+    let canFallBackToServerDefault = languages.isEmpty
+      || (!tracks.isEmpty && serverLanguages.allSatisfy { $0 != nil }
+        && !languages.contains { wanted in
+          serverLanguages.contains { Self.languageMatchRank($0, for: wanted) != nil }
+        })
+    // 显式编号压过语言。只在记忆明确、没有语言要求，或服务器音轨都标了语言且均不命中首选时传给引擎。
+    let index = remembered?.serverStreamIndex ?? (canFallBackToServerDefault ? source.defaultAudioStreamIndex : nil)
     options.audioSourceStreamIndex = PlaybackTrackIndexMap.candidate(index, in: source, kind: .audio)
       .flatMap(Int32.init(exactly:))
     return options
@@ -62,8 +68,13 @@ nonisolated struct TrackSelectionPolicy: Sendable {
     switch settings.mode {
     case .off: return .off
     case .forcedOnly:
-      if let id = Self.preferred(language, in: choices.filter { $0.feature.forced }) {
+      let forced = choices.filter { $0.feature.forced }
+      if let id = Self.preferred(language, in: forced) {
         return SubtitleDecision(id: id, mode: .forcedOnly)
+      }
+      let untaggedForced = forced.filter { $0.feature.language == nil }
+      if untaggedForced.count == 1 {
+        return SubtitleDecision(id: untaggedForced[0].track.id, mode: .forcedOnly)
       }
       let pictures = choices.filter { $0.feature.supportsForcedCues }
       guard let id = Self.preferred(language, in: pictures) else { return .off }
@@ -97,16 +108,21 @@ nonisolated struct TrackSelectionPolicy: Sendable {
     return feature.language.flatMap { preferred($0, in: choices, selected: selected) }
   }
 
+  private static func languageMatchRank(_ tag: String?, for preferred: String) -> Int? {
+    guard let tag else { return nil }
+    if tag == preferred { return 0 }
+    if tag.hasPrefix("zh"), preferred.hasPrefix("zh") {
+      return tag == "zh" || preferred == "zh" ? 1 : 2
+    }
+    return nil
+  }
+
   /// 正常轨优先于强制/解说轨；同档位下简繁明确标注优先，其次只标中文，最后才考虑另一种字形。国语和粤语分开。
   private static func preferred(_ language: String, in choices: [Choice], selected: Int? = nil) -> Int? {
     var best: (id: Int, rank: (Int, Int, Int, Int, Int))?
     for choice in choices {
       let f = choice.feature
-      guard let tag = f.language else { continue }
-      let match: Int
-      if tag == language { match = 0 }
-      else if tag.hasPrefix("zh") && language.hasPrefix("zh") { match = tag == "zh" || language == "zh" ? 1 : 2 }
-      else { continue }
+      guard let match = languageMatchRank(f.language, for: language) else { continue }
       let tier = f.commentary || f.visualImpaired ? 2 : f.forced ? 1 : 0
       // 同等合适的音轨沿用引擎实际选中的一条，避免只为排序差异重建播放管线。
       let tie = choice.track.id == selected ? 0 : choice.track.isDefault ? 1 : 2

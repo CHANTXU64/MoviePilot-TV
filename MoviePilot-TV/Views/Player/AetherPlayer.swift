@@ -49,11 +49,12 @@ nonisolated struct PlayerTrack: Equatable, Identifiable, Sendable {
   let isHearingImpaired: Bool
   let isCommentary: Bool
   let isVisualImpaired: Bool
+  let channels: Int?
 
   init(
     id: Int, title: String? = nil, language: String? = nil, codec: String, isDefault: Bool = false,
     isForced: Bool = false, isExternal: Bool = false, isHearingImpaired: Bool = false,
-    isCommentary: Bool = false, isVisualImpaired: Bool = false
+    isCommentary: Bool = false, isVisualImpaired: Bool = false, channels: Int? = nil
   ) {
     self.id = id
     self.title = title
@@ -65,6 +66,7 @@ nonisolated struct PlayerTrack: Equatable, Identifiable, Sendable {
     self.isHearingImpaired = isHearingImpaired
     self.isCommentary = isCommentary
     self.isVisualImpaired = isVisualImpaired
+    self.channels = channels.flatMap { $0 > 0 ? $0 : nil }
   }
 
   /// 引擎给轨道的名字：片源写了标题就是标题，没写时是它自己拼的「ENG (subrip)」「Track 3 (subrip)」。
@@ -1134,7 +1136,8 @@ extension PlayerTrack {
         fromEngineName: track.name, language: track.language, codec: track.codec, isExternal: track.isExternal),
       language: track.language, codec: track.codec, isDefault: track.isDefault, isForced: track.isForced,
       isExternal: track.isExternal, isHearingImpaired: track.isHearingImpaired,
-      isCommentary: track.isCommentary, isVisualImpaired: track.isVisualImpaired)
+      isCommentary: track.isCommentary, isVisualImpaired: track.isVisualImpaired,
+      channels: track.channels > 0 ? track.channels : nil)
   }
 }
 

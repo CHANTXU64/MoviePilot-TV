@@ -133,14 +133,15 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
     let port = try XCTUnwrap(server.port)
     let video = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "track-selection", withExtension: "mkv"))
     let subtitleURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port.rawValue)/ok.srt"))
+    // 服务器把日语默认轨标在 5（模拟附件空洞导致起播候选失效，引擎先开默认英语 1，再由 loadDidReturn 触发自动音轨纠正到 2）。
     let source = ServerMediaSource(
       id: "v", container: "mkv",
       tracks: [
         ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", language: "eng", isDefault: true),
-        ServerTrack(kind: .audio, serverStreamIndex: 2, position: 2, codec: "aac", language: "jpn"),
+        ServerTrack(kind: .audio, serverStreamIndex: 5, position: 2, codec: "aac", language: "jpn"),
         ServerTrack(kind: .subtitle, serverStreamIndex: 3, position: 3, codec: "srt", language: "eng", isDefault: true),
       ],
-      defaultAudioStreamIndex: 2, defaultSubtitleStreamIndex: 3)
+      defaultAudioStreamIndex: 5, defaultSubtitleStreamIndex: 3)
     let payload = PlaybackPayload(
       media: .url(video),
       externalSubtitles: [ExternalSubtitle(url: subtitleURL, language: "zh-Hans", formatHint: "srt", serverStreamIndex: 7)])
@@ -151,7 +152,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
     try await waitUntil { !confirmed.isEmpty && player.selectedSubtitleTrackID == firstExternalID }
     XCTAssertEqual(confirmed.count, 1)
     XCTAssertNil(confirmed[0].0)
-    XCTAssertEqual(confirmed[0].1, PlaybackTrackIndices(audio: 2, subtitle: 7), "初次确认必须等外挂重载落定，不能丢字幕序号")
+    XCTAssertEqual(confirmed[0].1, PlaybackTrackIndices(audio: 5, subtitle: 7), "初次确认必须等外挂重载落定，不能丢字幕序号")
 
     let item = MediaPlayerItem(baseItem: BaseItemDto(id: "m"), source: source, player: player, startSeconds: 0)
     item.selectedAudioStreamIndex = 1
