@@ -891,7 +891,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
     }.map(\.element)
   }
 
-  /// 起播时逐个试的条目（第一条不能直连，比如 strm，就换下一条）：有确定的文件只用确定的，否则用按季号集号对上的。
+  /// 起播时逐个试的条目（第一条不能直连就换下一条）：有确定的文件只用确定的，否则用按季号集号对上的。
   /// 上一集、下一集（`forQueue`）不用编号指向别的剧的文件，那种只在用户看过面板后手动播。
   func playableEpisodes(tmdbEpisodeID: Int, forQueue: Bool = false) -> [ServerMediaItem] {
     let confirmed = confirmedEpisodes(tmdbEpisodeID: tmdbEpisodeID)

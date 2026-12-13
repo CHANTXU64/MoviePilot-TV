@@ -49,7 +49,22 @@ final class PlaybackSession: Identifiable {
   /// 同条目切到更短的普通剪辑（从 0 起播）后、尚未确认实际播放前保留的正片进度快照。
   /// 剪辑首帧前退出或切后台时用它保底，防止 0 覆盖刚写回的正片续播点；确认播出后清空。
   private var preservedProgressBeforeReset: WatchProgress?
-  var isPlayingExtra: Bool { prepared.stream.isExtra }
+  /// 光盘内的标题共用同一个 Emby 会话。离开正片后直到重新确认正片画面，停止、后台保存和换版
+  /// 只使用离开时的正片位置、时长与轨道，不从另一个标题补数据。
+  private struct DiscSnapshot {
+    let mainID: Int
+    let progress: WatchProgress
+    var tracks: PlaybackTrackIndices
+  }
+  private var frozenMain: DiscSnapshot?
+  /// 引擎尚未确认回到主标题前都视为副标题：章节、选轨记忆、上报和自动连播按此隔离。
+  /// 回到主标题后，观看记录仍沿用 `frozenMain` 直到正片确认位置，避免写入重载零点。
+  var isPlayingSecondaryTitle: Bool {
+    guard let frozenMain else { return false }
+    return player?.selectedDiscTitleID != frozenMain.mainID
+  }
+
+  var isPlayingExtra: Bool { isPlayingSecondaryTitle || prepared.stream.isExtra }
   private var confirmedPosition: Double?
   private var viewingState: ViewingState = .watching
   /// 当前条目已交给播放器；换条目后等播放界面再次调用 `start()`。
@@ -64,7 +79,11 @@ final class PlaybackSession: Identifiable {
   private var startup: PlaybackStartup?
 
   var trackKey: TrackMemoryStore.Key? {
-    guard !isPlayingExtra else { return nil }
+    isPlayingSecondaryTitle ? nil : mainTrackKey
+  }
+
+  private var mainTrackKey: TrackMemoryStore.Key? {
+    guard !prepared.stream.isExtra else { return nil }
     return TrackMemoryStore.Key(
       item: item, server: connection.serverName,
       workTMDBID: episode?.context.tmdbID ?? prepared.workTMDBID)
@@ -79,7 +98,7 @@ final class PlaybackSession: Identifiable {
     self.prepared = prepared
     if prepared.stream.isExtra {
       mainProgressBeforeExtra = WatchProgress(
-        itemID: prepared.item.id, completed: false, positionSeconds: startPosition, playedAt: Date())
+        itemID: prepared.item.id, completed: false, positionSeconds: startPosition, durationSeconds: nil, playedAt: Date())
       self.startPosition = 0
     } else {
       mainProgressBeforeExtra = nil
@@ -152,9 +171,40 @@ final class PlaybackSession: Identifiable {
     registeredLogSecrets = PlaybackEngineLog.register(secretsIn: payload)
     player.load(
       payload, startTime: startPosition > 0 ? startPosition : nil,
-      selection: TrackSelectionPolicy(source: mediaSource, settings: trackStore.settings, memory: trackStore.memory(for: trackKey)))
+      selection: trackSelection(forMainTitle: true))
     guard !isStopped else { return }
     itemDidLoad()
+  }
+
+  private func trackSelection(forMainTitle: Bool) -> TrackSelectionPolicy {
+    TrackSelectionPolicy(
+      source: forMainTitle ? mediaSource : nil, settings: trackStore.settings, memory: trackStore.memory(for: mainTrackKey))
+  }
+
+  /// 切光盘标题只重建引擎管线。返回正片时直接从保存的位置打开，避免先从头播放再与自动换轨争抢跳转。
+  @discardableResult
+  func selectDiscTitle(_ id: Int) -> Bool {
+    guard isItemLoaded, !isStopped, let player, player.isPlaybackReady, !player.isSeeking,
+      let current = player.selectedDiscTitleID, current != id, player.discTitles.contains(where: { $0.id == id })
+    else { return false }
+    if frozenMain == nil {
+      // 保留当前短版本在首帧前的 `preservedProgressBeforeReset` 独立兜底，不把更长版本的进度当作本盘续播点。
+      frozenMain = DiscSnapshot(
+        mainID: current, progress: watchProgress(at: currentSeconds),
+        tracks: player.reportedTracks)
+      saveProgress()
+    }
+    let returning = id == frozenMain?.mainID
+    if returning { viewingState = .watching }
+    var payload = prepared.stream.primary.payload
+    payload.discTitle = .id(id)
+    // Emby 给的外挂、默认流编号和轨道表只对应正片。
+    if !returning { payload.externalSubtitles = [] }
+    let resumePosition = frozenMain?.progress.positionSeconds ?? 0
+    player.load(
+      payload, startTime: returning && resumePosition > 0 ? resumePosition : nil,
+      selection: trackSelection(forMainTitle: returning))
+    return true
   }
 
   /// 当前条目已交给播放器：上报开始，之后的暂停、进度和停止也要上报。
@@ -171,10 +221,11 @@ final class PlaybackSession: Identifiable {
   func replaceItem(with next: PreparedPlayback, startPosition: Double, startup: PlaybackStartup) {
     guard !isStopped else { return }
     let sameItem = next.item.id == item.id && next.connection.serverName == connection.serverName
-    let saved = sameItem ? (mainProgressBeforeExtra ?? preservedProgressBeforeReset) : nil
+    let saved = sameItem ? (mainProgressBeforeExtra ?? preservedProgressBeforeReset ?? frozenMain?.progress) : nil
     let currentProgress = sameItem && !isPlayingExtra ? watchProgress(at: currentSeconds) : nil
     let preserved = saved ?? currentProgress
     endCurrentItem()
+    frozenMain = nil
     player?.handOverForItemReplacement()
     loggedEngineMessages = 0
     self.startup = startup
@@ -208,20 +259,20 @@ final class PlaybackSession: Identifiable {
   private func endCurrentItem() {
     guard isItemLoaded else { return }
     isItemLoaded = false
-    guard !isPlayingExtra else { return }
-    let position = currentSeconds
+    guard !prepared.stream.isExtra else { return }
+    let position = frozenMain?.progress.positionSeconds ?? currentSeconds
     // 短剪辑尚未确认出帧就退出时，仍发 Stopped(0) 结束播放会话，但写回切入前的正片进度，避免 Emby 清零续播点。
     let progress = preservedProgressBeforeReset ?? watchProgress(at: position)
     let ending = EndedItem(
       stream: prepared.stream, positionSeconds: position, progress: progress,
-      tracks: player?.reportedTracks ?? .init())
+      tracks: frozenMain?.tracks ?? player?.reportedTracks ?? .init())
     let connection = prepared.connection
     reporter.enqueue(.finish, for: reportedItem) { await Self.finishItem(ending, connection: connection) }
   }
 
   /// 不结束播放，只写回当前条目的观看进度（App 离开前台时）。
   func saveProgress() {
-    guard !isStopped, isItemLoaded, !isPlayingExtra, preservedProgressBeforeReset == nil else { return }
+    guard !isStopped, isItemLoaded, !prepared.stream.isExtra, preservedProgressBeforeReset == nil else { return }
     let progress = watchProgress(at: currentSeconds)
     let connection = prepared.connection
     reporter.enqueue(.saveProgress, for: reportedItem) {
@@ -236,6 +287,7 @@ final class PlaybackSession: Identifiable {
 
   /// 停在 `position` 时要写回的观看进度（测试也直接调用：测试里播放器不会真的播到这个位置）。
   func watchProgress(at position: Double) -> WatchProgress {
+    if let frozenMain { return frozenMain.progress }
     let duration = prepared.durationSeconds(playerSeconds: player?.duration)
     let completion = completionSeconds(duration: duration)
     // 从服务端记录的片尾位置续播时，按通常的 90% 判定，避免一打开就清掉续播点。
@@ -243,7 +295,7 @@ final class PlaybackSession: Identifiable {
     return WatchProgress(
       itemID: prepared.item.id,
       completed: hasReachedCredits || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration),
-      positionSeconds: position,
+      positionSeconds: position, durationSeconds: duration,
       playedAt: Date())
   }
 
@@ -278,7 +330,7 @@ final class PlaybackSession: Identifiable {
       while !Task.isCancelled {
         try? await Task.sleep(for: .seconds(Self.progressInterval))
         guard let self, !self.isStopped, !Task.isCancelled else { return }
-        if self.isItemLoaded, self.player?.status == .playing {
+        if self.isItemLoaded, self.frozenMain == nil, self.player?.status == .playing {
           self.report(.progress(.timeUpdate), isPaused: false, position: self.currentSeconds)
         }
       }
@@ -294,24 +346,40 @@ final class PlaybackSession: Identifiable {
       Logger.error(
         "[Playback] 播放失败: \(failure.kind ?? "unknown") \(failure.underlyingDomain ?? "") "
           + "\(failure.underlyingCode.map(String.init) ?? "") \(PlaybackLog.redacted(failure.message))")
-      onFailure?(PlaybackFailureMessage.message(for: failure))
+      onFailure?(PlaybackFailureMessage.message(
+        for: failure, source: mediaSource, beforeFirstFrame: player?.firstFrameAt == nil))
     case .statusChanged(.paused):
       handlePauseChange(isPaused: true)
     case .statusChanged(.playing):
       handlePauseChange(isPaused: false)
     case .seekStarted:
-      if isItemLoaded { viewingState = .afterSeek(firstPlayingPosition: nil) }
+      if isItemLoaded, !isPlayingSecondaryTitle { viewingState = .afterSeek(firstPlayingPosition: nil) }
     case .positionConfirmed(let position, let isPlaying):
-      if isItemLoaded { confirmViewingPosition(position, isPlaying: isPlaying) }
-    case .tracksConfirmed(let choice):
       guard isItemLoaded else { return }
+      if frozenMain != nil {
+        guard !isPlayingSecondaryTitle else { return }
+        frozenMain = nil
+        confirmViewingPosition(position, isPlaying: isPlaying)
+        lastReportedPause = player?.status == .paused
+        report(.progress(.timeUpdate), isPaused: lastReportedPause, position: currentSeconds)
+        return
+      }
+      confirmViewingPosition(position, isPlaying: isPlaying)
+    case .tracksConfirmed(let choice):
+      guard isItemLoaded, !isPlayingExtra else { return }
       if let choice { trackStore.remember(choice, for: trackKey) }
+      if var snapshot = frozenMain {
+        snapshot.tracks = player?.reportedTracks ?? .init()
+        frozenMain = snapshot
+      }
       let progress: PlaybackReportEvent.Progress = switch choice {
       case .audio: .audioTrackChange
       case .subtitle: .subtitleTrackChange
       case nil: .timeUpdate
       }
-      report(.progress(progress), isPaused: player?.status == .paused, position: currentSeconds, kind: .tracks)
+      report(
+        .progress(progress), isPaused: player?.status == .paused,
+        position: frozenMain?.progress.positionSeconds ?? currentSeconds, kind: .tracks)
     case .updated:
       if isItemLoaded, let startup, let loaded = player?.loadReturnedAt, let frame = player?.firstFrameAt {
         Logger.info(startup.summary(loaded: loaded, firstFrame: frame))
@@ -323,7 +391,7 @@ final class PlaybackSession: Identifiable {
   }
 
   private func handlePauseChange(isPaused: Bool) {
-    guard isItemLoaded, isPaused != lastReportedPause else { return }
+    guard isItemLoaded, frozenMain == nil, isPaused != lastReportedPause else { return }
     lastReportedPause = isPaused
     report(.progress(isPaused ? .pause : .unpause), isPaused: isPaused, position: currentSeconds)
   }

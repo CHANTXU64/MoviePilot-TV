@@ -11,7 +11,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
   private let firstExternalID = AetherEngine.externalSubtitleTrackIDBase
 
   func testForcedSidecarSwitchesToPreferredFullTrackAndMemorizesFullTrack() async throws {
-    let server = try await SubtitleHTTPFixture.start()
+    let server = try await PlaybackHTTPFixture.start()
     defer { server.cancel() }
     let player = AetherPlayer()
     defer { player.stop() }
@@ -53,7 +53,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
   }
 
   func testForcedBitmapTrackKeepsSameTrackWhenSwitchingToOn() async throws {
-    let server = try await SubtitleHTTPFixture.start()
+    let server = try await PlaybackHTTPFixture.start()
     defer { server.cancel() }
     let player = AetherPlayer()
     defer { player.stop() }
@@ -86,7 +86,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
   }
 
   func testSwitchingToOnWhileLoneForcedSidecarIsLoadingConfirmsAsOn() async throws {
-    let server = try await SubtitleHTTPFixture.start()
+    let server = try await PlaybackHTTPFixture.start()
     defer { server.cancel() }
     server.setDelayMilliseconds(120, for: "forced.srt")
     let player = AetherPlayer()
@@ -117,7 +117,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
   }
 
   func testExternalSubtitleReloadDuringAudioCorrectionAndSwitchKeepsSubtitleIndex() async throws {
-    let server = try await SubtitleHTTPFixture.start()
+    let server = try await PlaybackHTTPFixture.start()
     defer { server.cancel() }
     server.setDelayMilliseconds(120, for: "ok.srt")
     let player = AetherPlayer()
@@ -166,7 +166,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
   }
 
   func testAutomaticHTTPFailureFallsBackToEmbeddedDefault() async throws {
-    let server = try await SubtitleHTTPFixture.start()
+    let server = try await PlaybackHTTPFixture.start()
     defer { server.cancel() }
     let player = AetherPlayer()
     defer { player.stop() }
@@ -181,7 +181,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
   }
 
   func testAutomaticHTTPFailureTriesNextPreferredTrack() async throws {
-    let server = try await SubtitleHTTPFixture.start()
+    let server = try await PlaybackHTTPFixture.start()
     defer { server.cancel() }
     let player = AetherPlayer()
     defer { player.stop() }
@@ -197,7 +197,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
   }
 
   func testManualHTTPFailureRestoresPreviousTrackAndAllowsRetry() async throws {
-    let server = try await SubtitleHTTPFixture.start()
+    let server = try await PlaybackHTTPFixture.start()
     defer { server.cancel() }
     let player = AetherPlayer()
     defer { player.stop() }
@@ -236,7 +236,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
   }
 
   func testClosingSubtitlesWhileLoadingDiscardsThePendingPick() async throws {
-    let server = try await SubtitleHTTPFixture.start()
+    let server = try await PlaybackHTTPFixture.start()
     defer { server.cancel() }
     let player = AetherPlayer()
     defer { player.stop() }
@@ -263,7 +263,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
   }
 
   func testAutomaticFallbackPrefersTextOverBitmapWhenLanguageMatches() async throws {
-    let server = try await SubtitleHTTPFixture.start()
+    let server = try await PlaybackHTTPFixture.start()
     defer { server.cancel() }
     let player = AetherPlayer()
     defer { player.stop() }
@@ -281,7 +281,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
   }
 
   func testClosingSubtitlesWhileLoadingPreservesPreviousNonDefaultTrack() async throws {
-    let server = try await SubtitleHTTPFixture.start()
+    let server = try await PlaybackHTTPFixture.start()
     defer { server.cancel() }
     let player = AetherPlayer()
     defer { player.stop() }
@@ -310,7 +310,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
   }
 
   func testConfirmedExternalSubtitleReloadFailureDoesNotRevertToOlderTrack() async throws {
-    let server = try await SubtitleHTTPFixture.start()
+    let server = try await PlaybackHTTPFixture.start()
     defer { server.cancel() }
     let player = AetherPlayer()
     defer { player.stop() }
@@ -332,7 +332,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
   }
 
   func testReloadAtCurrentPositionPreservesConfirmedExternalSubtitleDuringReload() async throws {
-    let server = try await SubtitleHTTPFixture.start()
+    let server = try await PlaybackHTTPFixture.start()
     defer { server.cancel() }
     let player = AetherPlayer()
     defer { player.stop() }
@@ -412,7 +412,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
   }
 }
 
-private final class SubtitleHTTPFixture: @unchecked Sendable {
+final class PlaybackHTTPFixture: @unchecked Sendable {
   private let listener: NWListener
   private let queue: DispatchQueue
   private let lock = NSLock()
@@ -486,17 +486,21 @@ private final class SubtitleHTTPFixture: @unchecked Sendable {
   }
 
   /// 本机 HTTP 替身，播放器的 FFmpeg 请求不会经过 XCTest 的 URLProtocol。
-  static func start() async throws -> SubtitleHTTPFixture {
+  static func start(responseForRequest: (@Sendable (String) -> Data)? = nil) async throws -> PlaybackHTTPFixture {
     let parameters = NWParameters.tcp
     parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
     let listener = try NWListener(using: parameters)
     let queue = DispatchQueue(label: "ExternalSubtitleSelectionTests.HTTP")
-    let fixture = SubtitleHTTPFixture(listener: listener, queue: queue)
+    let fixture = PlaybackHTTPFixture(listener: listener, queue: queue)
     listener.newConnectionHandler = { [weak fixture] connection in
       let currentFixture = fixture
       connection.start(queue: queue)
       connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, _ in
         let request = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        if let responseForRequest {
+          connection.send(content: responseForRequest(request), completion: .contentProcessed { _ in connection.cancel() })
+          return
+        }
         let path = request.split(separator: " ").dropFirst().first.map(String.init) ?? ""
         let file = path.hasPrefix("/") ? String(path.dropFirst()) : path
         let success = currentFixture?.shouldServe(file) ?? false

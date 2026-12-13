@@ -31,6 +31,7 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
 
             return item.baseItem.mediaType == .video
                 || (item.baseItem.mediaSources?.count ?? 0) > 1
+                || (item.discTitles.count > 1 && item.selectedDiscTitleID != nil)
                 || item.mediaSource.supportedBitrates.isNotEmpty
         }
 
@@ -45,6 +46,26 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
                     VideoPlayerActionButton.playbackSettings.displayTitle,
                     systemImage: VideoPlayerActionButton.playbackSettings.systemImage
                 ) {
+                    if playbackItem.discTitles.count > 1, let selected = playbackItem.selectedDiscTitleID {
+                        Picker(
+                            selection: Binding(
+                                get: { playbackItem.selectedDiscTitleID ?? selected },
+                                set: { mediaSession.selectDiscTitle($0) }
+                            )
+                        ) {
+                            ForEach(playbackItem.discTitles) { title in
+                                Text(title.displayTitle).tag(title.id)
+                            }
+                        } label: {
+                            Text("标题")
+                            if let current = playbackItem.discTitles.first(where: { $0.id == selected }) {
+                                Text(current.displayTitle)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .disabled(!mediaSession.canControlPlayback || mediaSession.isSeeking)
+                    }
+
                     if hasVersionSection {
                         Picker(
                             selection: Binding(

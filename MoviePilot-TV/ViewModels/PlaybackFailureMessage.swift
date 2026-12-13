@@ -10,17 +10,37 @@ nonisolated enum PlaybackFailureMessage {
   static let initializationKind = "playerInitializationFailed"
 
   /// 引擎的每个已知类别都对应一句话；`default` 只接引擎下一个版本新加的类别。
-  static func message(for failure: PlaybackFailure) -> String {
+  static func message(
+    for failure: PlaybackFailure, source: ServerMediaSource? = nil, beforeFirstFrame: Bool = true
+  ) -> String {
     if failure.kind == initializationKind { return playerInitializationFailed }
-    switch failure.kind.map(PlaybackErrorKind.init(rawValue:)) {
+    let kind = failure.kind.map(PlaybackErrorKind.init(rawValue:))
+    if beforeFirstFrame, source?.container?.lowercased() == "bluray",
+      kind == .sourceRefused || kind == .sourceOpenFailed || kind == .noPlayableTrackWithinBudget,
+      !isNetworkFailure(failure), failure.underlyingCode != 401, failure.underlyingCode != 403
+    {
+      return "暂不支持这种蓝光文件夹，请转成 ISO"
+    }
+    switch kind {
     // MARK: 打不开片源
 
     case .sourceOpenFailed?:
       // 只有底层是网络错误时才提网络；FFmpeg 认不出数据是格式问题。
       if isNetworkFailure(failure) { return sourceUnreachable }
+      if beforeFirstFrame, source?.supportsDirectPlay == false { return directPlayUnavailable }
       if failure.ffmpegErrorCode == invalidDataCode { return unknownFormat }
       return loadFailedGeneric
     case .sourceRefused?:
+      if let source, source.isRemote, let code = failure.underlyingCode, (500...599).contains(code) {
+        return source.container?.lowercased() == "strm"
+          ? "Emby 读不到这个 STRM 指向的地址，请检查链接是否有效"
+          : "Emby 暂时读不到这个 STRM 指向的地址，请稍后再试"
+      }
+      if beforeFirstFrame, source?.supportsDirectPlay == false,
+        failure.underlyingCode != 401, failure.underlyingCode != 403
+      {
+        return directPlayUnavailable
+      }
       return sourceRefused
     case .sourceRateLimited?:
       return sourceRateLimited
@@ -84,6 +104,7 @@ nonisolated enum PlaybackFailureMessage {
   static let dolbyVisionUnavailable = "该片源为杜比视界格式，这台设备无法硬件解码"
   static let sourceUnreachable = "无法从媒体服务器读取片源，请检查网络和服务器状态"
   static let sourceInterrupted = "读取片源中断，请检查网络和服务器状态"
+  static let directPlayUnavailable = "Emby 不提供这个文件的直接播放"
   static let sourceRefused = "媒体服务器拒绝提供片源，请检查服务器状态"
   static let sourceRateLimited = "媒体服务器暂时限制访问，请稍后重试"
   static let certificateRejected = "媒体服务器的证书不受信任，无法读取片源"

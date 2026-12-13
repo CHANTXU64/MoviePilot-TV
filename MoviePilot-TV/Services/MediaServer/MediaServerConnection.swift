@@ -217,5 +217,6 @@ struct WatchProgress: Sendable {
   let itemID: String
   let completed: Bool
   let positionSeconds: Double
+  let durationSeconds: Double?
   let playedAt: Date
 }

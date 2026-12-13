@@ -3,6 +3,7 @@ import struct AetherEngine.RebufferProgress
 import struct AetherEngine.SeekEvent
 import Combine
 import CoreGraphics
+import Network
 import Observation
 import SwiftUI
 import XCTest
@@ -74,9 +75,9 @@ final class InAppPlaybackModelTests: XCTestCase {
   func testPlaybackVersionsListOnlyDirectlyPlayableSourcesWithNames() throws {
     let info = try decode(
       EmbyPlaybackInfo.self,
-      #"{"MediaSources":[{"Id":"a","Name":"4K HDR","Container":"mkv","Protocol":"File","MediaStreams":[]},{"Id":"b","Name":"远程","Protocol":"Http","MediaStreams":[]},{"Id":"c","Name":"1080p","Container":"mp4","Protocol":"File","MediaStreams":[]}]}"#)
+      #"{"MediaSources":[{"Id":"a","Name":"4K HDR","Container":"mkv","Protocol":"File","MediaStreams":[]},{"Id":" ","Name":"缺少编号","Protocol":"Http","MediaStreams":[]},{"Id":"c","Name":"1080p","Container":"mp4","Protocol":"File","MediaStreams":[]}]}"#)
     let versions = MediaSession.versions(of: info.mediaSources.map { $0.serverSource() })
-    XCTAssertEqual(versions.map(\.id), ["a", "c"], "远程片源不能直连，不列出")
+    XCTAssertEqual(versions.map(\.id), ["a", "c"], "缺少有效编号的片源无法指定，不列出")
     XCTAssertEqual(versions.map(\.displayTitle), ["4K HDR", "1080p"])
   }
 
@@ -86,7 +87,7 @@ final class InAppPlaybackModelTests: XCTestCase {
       ServerMediaSource(id: "featurette", name: "1080p 花絮", runtimeSeconds: 12 * 60 + 20),
       ServerMediaSource(id: "movie", name: "4K HDR", runtimeSeconds: 7200),
       ServerMediaSource(id: "unknown", name: "720p"),
-      ServerMediaSource(id: "remote", name: "远程", unsupportedReason: .remoteSource, runtimeSeconds: 7200),
+      ServerMediaSource(id: "", name: "缺少编号", unsupportedReason: .noSource, runtimeSeconds: 7200),
     ])
     XCTAssertEqual(versions.map(\.id), ["movie", "unknown", "featurette"], "短版本排到最后，读不到片长的不动")
     XCTAssertEqual(versions.map(\.displayTitle), ["4K HDR", "720p", "1080p 花絮 · 12 分钟"])
@@ -499,7 +500,115 @@ final class InAppPlaybackModelTests: XCTestCase {
         from: [EmbyUser(id: "1", name: "guest", isAdministrator: false)], preferredNames: ["x"]))
   }
 
-  func testEveryLocalFilePlaysDirectlyWithContainerExtension() {
+  @MainActor
+  func testDiscRecognitionAndVersionLabelsFromPlaybackInfo() throws {
+    let sources = try decode(EmbyPlaybackInfo.self, #"""
+      {"MediaSources":[
+        {"Id":"m","Name":"电影 (2025) - 2160p - tmdbid-1419406","Container":"mkv","Protocol":"File",
+         "MediaStreams":[{"Type":"Video","Codec":"hevc","Width":3840,"ExtendedVideoType":"Hdr10"}]},
+        {"Id":"i","Name":"电影 (2025) - 2160p - tmdbid-1419406/ISO","Container":"iso","Protocol":"File","Size":0},
+        {"Id":"f","Name":"DISC2/Bluray","Container":"bluray","VideoType":"BluRay"},
+        {"Id":"d","Container":"dvd","VideoType":"Dvd"},
+        {"Id":"p","Container":"mpegts","Path":"https://invalid.example/source.ISO?sign=private"},
+        {"Id":"v","Container":"mpegts","VideoType":"Iso"},
+        {"Id":"t","IsoType":"BluRay"},
+        {"Id":"cut","Name":"电影 - 导演剪辑版","Container":"mkv"},
+        {"Id":"d1","Name":"DISC1/ISO","Container":"iso"},
+        {"Id":"d2","Name":"DISC2/ISO","Container":"iso"},
+        {"Id":"titleIso","Name":"电影 (2025)/ISO","Container":"iso"},
+        {"Id":"edIso","Name":"电影 (2025) - 导演剪辑版/ISO","Container":"iso"},
+        {"Id":"emptyIso","Name":"电影 - /ISO","Container":"iso"},
+        {"Id":"bareIso","Name":"电影 - ISO","Container":"iso"},
+        {"Id":"bdTmdb","Name":"电影 (2025) - tmdbid-1419406/Bluray","Container":"bluray",
+         "MediaStreams":[{"Type":"Video","Codec":"h264","Width":1920,"ExtendedVideoType":"None"}]},
+        {"Id":"emptyBd","Name":"/Bluray","Container":"bluray"},
+        {"Id":"imdb","Name":"电影 - imdbid-tt1234567","Container":"mkv",
+         "MediaStreams":[{"Type":"Video","Codec":"h264","Width":1920,"ExtendedVideoType":"None"}]}
+      ]}
+      """#).mediaSources
+    XCTAssertEqual(try sources.map { try EmbyDirectPlay.evaluate($0).get().fileExtension },
+      ["mkv", "iso", "bluray", "dvd", "iso", "iso", "iso", "mkv",
+       "iso", "iso", "iso", "iso", "iso", "iso", "bluray", "bluray", "mkv"])
+    let menu = MediaSession.versions(of: sources.map { $0.serverSource() })
+    XCTAssertEqual(menu.map(\.displayTitle),
+      ["4K HDR MKV", "原盘 ISO", "DISC2 · 蓝光", "DVD", "原盘 ISO", "原盘 ISO", "原盘 ISO", "导演剪辑版",
+       "DISC1 · 原盘 ISO", "DISC2 · 原盘 ISO", "原盘 ISO", "导演剪辑版 · 原盘 ISO", "原盘 ISO", "原盘 ISO",
+       "1080p 蓝光", "蓝光", "1080p MKV"])
+    XCTAssertNil(sources[1].runTimeTicks)
+    XCTAssertTrue(sources[1].mediaStreams.isEmpty)
+    XCTAssertEqual(try EmbyDirectPlay.select(from: [sources[1], sources[0]]).get().source.id, "m")
+    XCTAssertEqual(try EmbyDirectPlay.select(from: [sources[1]]).get().source.id, "i")
+    XCTAssertEqual(PlaybackResumePolicy.resumePosition(positionSeconds: 2700, durationSeconds: nil), 2700)
+    XCTAssertFalse(PlaybackResumePolicy.isCompleted(positionSeconds: 2700, durationSeconds: 0))
+  }
+
+  private func selected(_ sources: EmbyMediaSource...) -> String? {
+    guard case .success(let choice) = EmbyDirectPlay.select(from: sources) else { return nil }
+    return choice.source.id
+  }
+
+  func testDiscPreferenceRespectsPictureQualityAndKeepsHardwareRuleForFiles() throws {
+    func version(
+      _ id: String, _ width: Int?, _ hdr: String?, _ codec: String = "hevc",
+      runtime: Int64? = 72_000_000_000, protocol sourceProtocol: String = "File"
+    ) -> EmbyMediaSource {
+      EmbyMediaSource(id: id, container: id.hasPrefix("iso") ? "iso" : "mkv", protocol: sourceProtocol, mediaStreams: [
+        EmbyMediaStream(type: "Video", codec: codec, profile: "Main", width: width, extendedVideoType: hdr)
+      ], runTimeTicks: runtime)
+    }
+    let file = version("file", 3840, "Hdr10")
+    let image = version("iso", 3840, "Hdr10", "vc1")
+    let link = EmbyMediaSource(id: "link", container: "strm", protocol: "Http", mediaStreams: [])
+    let localLink = EmbyMediaSource(id: "local-link", container: "strm", protocol: "File", mediaStreams: [])
+    XCTAssertEqual(selected(file, image), "iso")
+    XCTAssertEqual(selected(image, file), "iso", "不对原盘做软件解码替换")
+    XCTAssertEqual(selected(version("iso", nil, "Hdr10"), file), "file")
+    XCTAssertEqual(selected(version("iso", 3840, nil), file), "file")
+    XCTAssertEqual(selected(file, version("iso", 1920, "Hdr10")), "file")
+    XCTAssertEqual(selected(file, version("iso", 3840, "None")), "file")
+    XCTAssertEqual(selected(version("iso", 3840, "Unknown"), version("sdr", 1920, "None")), "sdr")
+    XCTAssertEqual(selected(file, version("iso-short", 3840, "Hdr10", runtime: 9_000_000_000)), "file",
+      "短片长的副盘/特典原盘不能顶替长正片普通版本")
+    XCTAssertEqual(selected(image, version("unprobed", nil, nil)), "iso",
+      "排在前面的已探测原盘不被排在后面、缺少流信息的普通版本挤掉")
+    XCTAssertEqual(selected(version("unprobed", nil, nil), image), "unprobed",
+      "排在后面的原盘遇到流信息未知的在先版本保持保守不换")
+    XCTAssertEqual(selected(version("iso", 1920, "Hdr10"), file), "file",
+      "排在前面的低分辨率原盘仍不压过已知更高画质的普通版本")
+    XCTAssertEqual(selected(link, file), "file")
+    XCTAssertEqual(selected(link, image), "iso")
+    XCTAssertEqual(selected(link), "link")
+    XCTAssertEqual(selected(localLink, version("remote", 3840, "Hdr10", protocol: "Http")), "remote",
+      "未解析的本地 STRM 不挡住已解析的远程版本")
+    XCTAssertEqual(selected(version("remote", 3840, "Hdr10", protocol: "Http"), version("iso", nil, nil)), "iso",
+      "本地文件（含本地原盘）优先于远程代转")
+    XCTAssertEqual(selected(version("local", 1920, "None"), version("iso-remote", 3840, "Hdr10", protocol: "Http")), "local",
+      "远程原盘不顶替本地文件")
+    XCTAssertEqual(selected(link, version("av1", 3840, "Hdr10", "av1"), version("iso", nil, nil), file), "file")
+    XCTAssertEqual(try EmbyDirectPlay.evaluate(link).get().source.id, "link", "仍可手动选中")
+  }
+
+  func testSourceFailureMessagesPreserveRateLimitAndOnlyDiagnoseDiscFoldersAtStartup() {
+    let folder = ServerMediaSource(id: "bd", container: "bluray")
+    let denied = ServerMediaSource(id: "d", supportsDirectPlay: false)
+    let refusal = PlaybackFailure(kind: "sourceRefused", underlyingCode: 404, message: "")
+    let forbidden = PlaybackFailure(kind: "sourceRefused", underlyingCode: 403, message: "")
+    XCTAssertEqual(PlaybackFailureMessage.message(for: refusal, source: folder), "暂不支持这种蓝光文件夹，请转成 ISO")
+    XCTAssertEqual(PlaybackFailureMessage.message(for: refusal, source: folder, beforeFirstFrame: false),
+      PlaybackFailureMessage.sourceRefused)
+    XCTAssertEqual(PlaybackFailureMessage.message(for: forbidden, source: folder), PlaybackFailureMessage.sourceRefused)
+    XCTAssertEqual(PlaybackFailureMessage.message(for: refusal, source: denied), "Emby 不提供这个文件的直接播放")
+    XCTAssertEqual(PlaybackFailureMessage.message(for: refusal, source: denied, beforeFirstFrame: false),
+      PlaybackFailureMessage.sourceRefused)
+    XCTAssertEqual(PlaybackFailureMessage.message(for: forbidden, source: denied), PlaybackFailureMessage.sourceRefused)
+    let invalid = PlaybackFailure(kind: "sourceOpenFailed", ffmpegErrorCode: PlaybackFailureMessage.invalidDataCode, message: "")
+    XCTAssertEqual(PlaybackFailureMessage.message(for: invalid, source: denied), PlaybackFailureMessage.directPlayUnavailable)
+    let limited = PlaybackFailure(kind: "sourceRateLimited", underlyingCode: 503, message: "")
+    XCTAssertEqual(PlaybackFailureMessage.message(for: limited, source: ServerMediaSource(id: "s", container: "strm", isRemote: true)),
+      PlaybackFailureMessage.sourceRateLimited)
+  }
+
+  func testLocalAndRemoteFilesUseTheMediaContainerExtension() {
     func source(
       _ container: String?, video: String? = "h264", audio: [String] = ["aac"],
       protocol sourceProtocol: String? = "File", id: String = "s"
@@ -523,14 +632,17 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(fileExtension(source("avi")), "avi")
     XCTAssertEqual(fileExtension(source(nil)), "mkv")
     XCTAssertEqual(fileExtension(source("a/b")), "mkv", "扩展名只保留字母数字")
-    XCTAssertEqual(EmbyDirectPlay.evaluate(source("mp4", protocol: "Http")), .failure(.remoteSource))
+    XCTAssertEqual(fileExtension(source("mp4", protocol: "Http")), "mp4")
 
-    // 多个版本时取第一个本地文件版本。
+    // 本地文件优先于远程代转；只有远程文件时照常按服务器顺序播。
     XCTAssertEqual(try EmbyDirectPlay.select(from: [source("mkv", id: "a"), source("mp4", id: "b")]).get().source.id, "a")
     XCTAssertEqual(
       try EmbyDirectPlay.select(from: [source("mp4", protocol: "Http", id: "a"), source("mkv", id: "b")]).get().source.id,
       "b")
-    XCTAssertEqual(EmbyDirectPlay.select(from: [source("mp4", protocol: "Http")]), .failure(.remoteSource))
+    XCTAssertEqual(
+      try EmbyDirectPlay.select(from: [source("mp4", protocol: "Http", id: "a"), source("mkv", protocol: "Http", id: "b")]).get().source.id,
+      "a")
+    XCTAssertEqual(EmbyDirectPlay.select(from: [source("mp4", id: "")]), .failure(.noSource))
     XCTAssertEqual(EmbyDirectPlay.select(from: []), .failure(.noSource))
   }
 
@@ -553,9 +665,6 @@ final class InAppPlaybackModelTests: XCTestCase {
       }
       return EmbyMediaSource(
         id: id, container: "mkv", protocol: sourceProtocol, mediaStreams: streams, runTimeTicks: runtime)
-    }
-    func selected(_ sources: EmbyMediaSource...) -> String? {
-      try? EmbyDirectPlay.select(from: sources).get().source.id
     }
 
     // 换：默认版本确定软件解码，后面有同一剪辑、分辨率不低的硬件版本。
@@ -620,7 +729,11 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(selected(source("vp9", video: "vp9"), source("h264", video: "h264")), "vp9")
     XCTAssertEqual(
       selected(source("mpeg2", video: "mpeg2video"), source("remote", video: "hevc", protocol: "Http")), "mpeg2",
-      "远程链接不能播，不拿来顶替")
+      "本地文件优先于远程代转，不让远程顶替本地软解")
+    XCTAssertEqual(
+      selected(source("mpeg2", video: "mpeg2video", protocol: "Http"), source("remote", video: "hevc", protocol: "Http")), "remote",
+      "只有远程文件时，同一剪辑仍可换硬解版本")
+    XCTAssertEqual(selected(source("mpeg2", video: "mpeg2video"), source("", video: "hevc")), "mpeg2")
   }
 
   /// 片长不到正片一半，且版本名明确标注的花絮、预告、样片不自动播；剩下的再按硬件解码规则挑。
@@ -637,9 +750,6 @@ final class InAppPlaybackModelTests: XCTestCase {
         id: id, name: id, container: "mkv", protocol: sourceProtocol, mediaStreams: streams,
         runTimeTicks: minutes.map { $0 * minute })
     }
-    func selected(_ sources: EmbyMediaSource...) -> String? {
-      try? EmbyDirectPlay.select(from: sources).get().source.id
-    }
 
     XCTAssertEqual(selected(source("featurette", minutes: 12), source("movie", minutes: 120)), "movie", "花絮排第一时播正片")
     XCTAssertEqual(
@@ -654,7 +764,7 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(
       selected(source("unknown", minutes: nil), source("movie", minutes: 120)), "unknown", "读不到片长的版本不跳过")
     XCTAssertEqual(
-      selected(source("featurette", minutes: 12), source("movie", minutes: 120, protocol: "Http")), "featurette",
+      selected(source("featurette", minutes: 12), source("", minutes: 120, protocol: "Http")), "featurette",
       "正片不能直连时只剩花絮，仍然播它")
   }
 
@@ -712,8 +822,8 @@ final class InAppPlaybackModelTests: XCTestCase {
       of: #"{"Id":"main""#,
       with: #"{"Id":"clip","Name":"剪辑版","Container":"mkv","RunTimeTicks":7200000000},{"Id":"main""#)
     XCTAssertEqual(try decode(EmbyItem.self, ambiguous).serverItem().runtimeSeconds, 720, "同片长还有普通版本时保持条目时长")
-    let remote = raw.replacingOccurrences(of: #""Name":"幕后花絮""#, with: #""Name":"幕后花絮","Protocol":"Http""#)
-    XCTAssertEqual(try decode(EmbyItem.self, remote).serverItem().runtimeSeconds, 720, "不可播花絮不参与判断")
+    let invalid = raw.replacingOccurrences(of: #""Id":"short""#, with: #""Id":"""#)
+    XCTAssertEqual(try decode(EmbyItem.self, invalid).serverItem().runtimeSeconds, 720, "不可播花絮不参与判断")
   }
 
   /// Emby 播放信息里的编码档次、隔行标记、宽度和 HDR 类型要读出来，选版本靠它们判断 High 10、Rext、隔行、分辨率和 HDR。
@@ -2250,16 +2360,64 @@ final class PlaybackCoordinatorTests: XCTestCase {
     coordinator.endCurrentSession()
   }
 
-  func testRemoteSourceExplainsWhyWithoutPresenting() async {
+  func testSTRMSamplesUseEmbyStaticStreamAndClassify500() async throws {
+    // 对应 403422 / 403423 / 403425。路径、会话和凭据都用替身；额外提供直连地址和请求头，确保不会转交。
+    let variants = [
+      ("Http", "mkv", "http://127.0.0.1/source.mkv", "stream.mkv", "Emby 暂时读不到这个 STRM 指向的地址，请稍后再试"),
+      ("File", "mkv", "/library/source.mkv", "stream.mkv", PlaybackFailureMessage.sourceRefused),
+      ("Http", "strm", "http://missing.invalid/404", "stream", "Emby 读不到这个 STRM 指向的地址，请检查链接是否有效"),
+    ]
+    for (proto, container, path, last, expected) in variants {
+      let info = """
+        {"PlaySessionId":"ps","MediaSources":[{"Id":"source","Container":"\(container)","Protocol":"\(proto)",
+          "SupportsDirectPlay":true,"Path":"\(path)","RequiredHttpHeaders":{"X-Origin":"private"},
+          "DirectStreamUrl":"/videos/e1/original.mkv","MediaStreams":\(container == "strm" ? "[]" : #"[{"Type":"Video","Width":1920}]"#)}]}
+        """
+      let coordinator = makeCoordinator(makeService())
+      let session = try await startEpisodeSession(coordinator, playbackInfo: info)
+      let url = try XCTUnwrap(session.streamURL)
+      XCTAssertEqual(url.host, "lan.playback-tests.local")
+      XCTAssertEqual(url.path, "/Videos/e1/\(last)")
+      let query = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+      XCTAssertTrue(query.contains(.init(name: "Static", value: "true")))
+      XCTAssertTrue(query.contains(.init(name: "MediaSourceId", value: "source")))
+      XCTAssertTrue(session.playback.stream.primary.payload.headers.isEmpty)
+      session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "private")))
+      XCTAssertEqual(coordinator.failure?.message, expected)
+      XCTAssertNil(coordinator.session)
+    }
+  }
+
+  func testManualISOAndUnresolvedSTRMRemainAvailableAlongsideOrdinaryFile() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
+      {"MediaSources":[{"Id":"broken","Protocol":"Http","Container":"strm","SupportsDirectPlay":false,"Path":"https://missing.invalid/video.iso"},
+        {"Id":"iso","Container":"iso","Size":0,"MediaStreams":[]},
+        {"Id":"film","Container":"mkv","RunTimeTicks":72000000000}]}
+      """#)
+    XCTAssertEqual(session.mediaSource.id, "film")
+    for (id, path) in [("iso", "stream.iso"), ("broken", "stream")] {
+      coordinator.switchItem(to: "e1", mediaSourceID: id, startPosition: 2700, in: session)
+      await coordinator.switchTaskForTesting?.value
+      XCTAssertEqual(session.mediaSource.id, id)
+      XCTAssertEqual(session.streamURL?.lastPathComponent, path)
+      XCTAssertEqual(session.startSeconds, 2700)
+      XCTAssertNil(session.watchProgress(at: 2700).durationSeconds)
+      XCTAssertFalse(session.watchProgress(at: 2700).completed)
+    }
+    coordinator.endCurrentSession()
+  }
+
+  func testSourceWithoutValidIDExplainsWhyWithoutPresenting() async {
     PlaybackURLProtocol.stub.configure {
       $0.mediaServers = "[\(Self.embyServer(name: "emby", host: "lan.playback-tests.local"))]"
       $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
       $0.items = ["lan.playback-tests.local|m1": Self.movie()]
-      $0.playbackInfo = #"{"PlaySessionId":"ps1","MediaSources":[{"Id":"src1","Container":"mp4","Protocol":"Http","MediaStreams":[]}]}"#
+      $0.playbackInfo = #"{"PlaySessionId":"ps1","MediaSources":[{"Id":" ","Container":"mp4","Protocol":"Http","MediaStreams":[]}]}"#
     }
     let coordinator = makeCoordinator(makeService())
     await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
-    XCTAssertEqual(coordinator.failure?.message, EmbyDirectPlay.Unsupported.remoteSource.message)
+    XCTAssertEqual(coordinator.failure?.message, EmbyDirectPlay.Unsupported.noSource.message)
     XCTAssertNil(coordinator.session)
     XCTAssertFalse(coordinator.isResolving)
   }
@@ -3163,7 +3321,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
         fallbacks: []),
       positionSeconds: 60,
       progress: WatchProgress(
-        itemID: "e1", completed: completed, positionSeconds: 60, playedAt: Date(timeIntervalSince1970: 0)))
+        itemID: "e1", completed: completed, positionSeconds: 60, durationSeconds: nil, playedAt: Date(timeIntervalSince1970: 0)))
   }
 
   private var stubEmbyConnection: EmbyServerConnection {
@@ -3295,6 +3453,344 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertFalse(
       PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/UserData") },
       "读不到用户数据时不写回")
+  }
+
+  func testDiscExtrasFreezeMainAcrossBackgroundExitEpisodeAndVersionChanges() async throws {
+    typealias PlaybackSettingsButton = VideoPlayer.PlaybackControls.Toolbar.ActionButtons.PlaybackSettings
+    for next in ["exit", "episode", "version", "returnBeforeFrame"] {
+      PlaybackURLProtocol.stub.reset()
+      let service = makeService()
+      let trackStore = TrackMemoryStore(profile: service.profileKey)
+      trackStore.clear()
+      defer { trackStore.clear() }
+      let coordinator = makeCoordinator(service)
+      let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
+        {"MediaSources":[{"Id":"disc","Container":"iso","RunTimeTicks":72000000000},
+          {"Id":"copy","Container":"iso","RunTimeTicks":72000000000}]}
+        """#)
+      PlaybackURLProtocol.stub.configure {
+        $0.items["lan.playback-tests.local|e1"] =
+          #"{"Id":"e1","Type":"Episode","SeriesId":"s1","UserData":{"Played":false,"PlayCount":1}}"#
+      }
+      let reporter = coordinator.reporterForTesting
+      let (screen, signals) = startScreenWithEngineStandIn(session)
+      let player = screen.enginePlayer
+      signals.discTitles = [
+        .init(id: 0, durationSeconds: 7200), .init(id: 1, durationSeconds: 300), .init(id: 2, durationSeconds: 100),
+      ]
+      signals.selectedDiscTitleID = 0
+      signals.finishReading(chapters: [])
+      try await waitUntil { screen.canControlPlayback }
+      let mainKey = try XCTUnwrap(session.trackKey)
+      let mainSub = PlayerTrack(id: 3, title: "中文字幕", language: "zh-Hans", codec: "pgssub")
+      trackStore.remember(.subtitle(mainSub), for: mainKey)
+      XCTAssertFalse(session.selectDiscTitle(99))
+      XCTAssertFalse(session.selectDiscTitle(0))
+      session.handleCurrent(.positionConfirmed(2700, isPlaying: true))
+      session.handleCurrent(.seekStarted)
+      session.handleCurrent(.positionConfirmed(7100, isPlaying: true))
+      for id in [1, 2] {
+        let old = player.generation
+        XCTAssertTrue(session.selectDiscTitle(id))
+        XCTAssertEqual(player.loadedPayload?.discTitle, .id(id))
+        // 同盘重载期间引擎 stopInternal 会临时清空标题与选中编号，界面应保留目标标题且不让按钮消失或变空。
+        signals.discTitles = []
+        signals.selectedDiscTitleID = nil
+        XCTAssertTrue(PlaybackSettingsButton.isAvailable(for: screen.playbackItem))
+        XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, id)
+        signals.discTitles = [
+          .init(id: 0, durationSeconds: 7200), .init(id: 1, durationSeconds: 300), .init(id: 2, durationSeconds: 100),
+        ]
+        signals.selectedDiscTitleID = id
+        signals.finishReading(chapters: [])
+        session.handle(.positionConfirmed(7199, isPlaying: true), generation: old)
+        session.handleCurrent(.positionConfirmed(id == 1 ? 299 : 99, isPlaying: true))
+        session.handleCurrent(.statusChanged(.paused))
+        session.handleCurrent(.statusChanged(.playing))
+        session.handleCurrent(.tracksConfirmed(.subtitle(nil)))
+        XCTAssertNil(session.trackKey)
+        XCTAssertEqual(trackStore.memory(for: mainKey).subtitle, .track(TrackFeatures(mainSub)),
+          "光盘花絮上的手动选轨不得覆盖正片记忆")
+        let snapshot = session.watchProgress(at: 299)
+        XCTAssertEqual(snapshot.positionSeconds, 2700)
+        XCTAssertEqual(snapshot.durationSeconds, 7200)
+        XCTAssertFalse(snapshot.completed)
+        await reporter.waitForQueued()
+      }
+      session.saveProgress()
+      await reporter.waitForQueued()
+      func posts(_ path: String) -> [Data] {
+        PlaybackURLProtocol.stub.requests().filter { $0.method == "POST" && $0.url.path == path }.map(\.body)
+      }
+      let userData = "/Users/u-admin/Items/e1/UserData"
+      XCTAssertEqual(posts(userData).count, 2, "切离正片及退后台分别保存，花絮之间切换不保存")
+      XCTAssertTrue(posts("/Sessions/Playing/Stopped").isEmpty)
+      XCTAssertTrue(posts("/Sessions/Playing/Progress").isEmpty)
+      if next == "returnBeforeFrame" {
+        XCTAssertTrue(session.selectDiscTitle(0))
+        XCTAssertEqual(player.loadedPayload?.discTitle, .id(0))
+        signals.selectedDiscTitleID = 0
+        signals.finishReading(chapters: [])
+        XCTAssertFalse(session.isPlayingSecondaryTitle, "章节已经属于返回的正片")
+        XCTAssertEqual(session.trackKey, mainKey, "回到正片后即可记录手动选轨")
+        let switchedSub = PlayerTrack(id: 4, title: "英文字幕", language: "en", codec: "pgssub")
+        session.handleCurrent(.tracksConfirmed(.subtitle(switchedSub)))
+        XCTAssertEqual(trackStore.memory(for: mainKey).subtitle, .track(TrackFeatures(switchedSub)))
+        player.clockDidChange(0, status: .playing, hasFirstFrame: false, isSeeking: false, isBuffering: false)
+        XCTAssertEqual(session.watchProgress(at: 0).positionSeconds, 2700, "返回正片还没出帧，不采用重载的零点")
+        // 返回正片尚未确认位置时立刻跳转，仍须进入跳转后观察期，不直接采用落点。
+        session.handleCurrent(.seekStarted)
+        session.handleCurrent(.positionConfirmed(7150, isPlaying: true))
+        XCTAssertEqual(session.watchProgress(at: 2700).positionSeconds, 2700)
+      } else if next != "exit" {
+        let version = next == "version"
+        coordinator.switchItem(to: version ? "e1" : "e2", mediaSourceID: version ? "copy" : nil,
+          startPosition: version ? 99 : 0, in: session)
+        await coordinator.switchTaskForTesting?.value
+        XCTAssertEqual(session.item.id, version ? "e1" : "e2")
+        XCTAssertEqual(session.startSeconds, version ? 2700 : 0)
+        XCTAssertFalse(session.isPlayingExtra)
+      }
+      screen.stop()
+      coordinator.endCurrentSession()
+      await reporter.waitForQueued()
+      XCTAssertEqual(posts("/Sessions/Playing").count, 1)
+      let stops = posts("/Sessions/Playing/Stopped")
+      XCTAssertEqual(stops.count, 1)
+      let stop = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(stops.first)) as? [String: Any])
+      XCTAssertEqual(stop["PositionTicks"] as? Int, 27_000_000_000)
+      XCTAssertEqual(posts(userData).count, 3)
+      for data in posts(userData) {
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(body["PlaybackPositionTicks"] as? Int, 27_000_000_000)
+        XCTAssertEqual(body["Played"] as? Bool, false)
+      }
+    }
+  }
+
+  func testDiscSettingsButtonStaysAvailableOnSingleSourceDiscAcrossReloads() async throws {
+    typealias PlaybackSettingsButton = VideoPlayer.PlaybackControls.Toolbar.ActionButtons.PlaybackSettings
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
+      {"MediaSources":[{"Id":"disc","Container":"iso","RunTimeTicks":72000000000}]}
+      """#)
+    let (screen, signals) = startScreenWithEngineStandIn(session)
+    let titles: [PlayerDiscTitle] = [.init(id: 0, durationSeconds: 7200), .init(id: 1, durationSeconds: 300)]
+    let chapters = [
+      ServerChapter(name: "章节 1", startSeconds: 0, discChapterID: 0),
+      ServerChapter(name: "章节 2", startSeconds: 600, discChapterID: 1),
+    ]
+    signals.discTitles = titles
+    signals.selectedDiscTitleID = 0
+    signals.discChapters = chapters
+    signals.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback }
+    XCTAssertTrue(PlaybackSettingsButton.isAvailable(for: screen.playbackItem))
+
+    // 唯一版本 ISO 上切标题或引擎内部重建（换音轨、回前台）清空 discTitles 时，工具栏按钮保持可用、不闪空菜单。
+    screen.selectDiscTitle(1)
+    XCTAssertTrue(PlaybackSettingsButton.isAvailable(for: screen.playbackItem))
+    XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 1)
+    signals.discTitles = []
+    signals.selectedDiscTitleID = nil
+    XCTAssertTrue(PlaybackSettingsButton.isAvailable(for: screen.playbackItem))
+    XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 1)
+
+    signals.discTitles = titles
+    signals.selectedDiscTitleID = 0
+    signals.discChapters = chapters
+    signals.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback }
+    XCTAssertEqual(try ShownChapters(screen).panel?.chapters.first?.chapterInfo.discChapterID, 0)
+
+    screen.stop()
+    coordinator.endCurrentSession()
+  }
+
+  func testDiscSwitchBeforeFirstFrameOfShorterISODoesNotLeakLongerCutPosition() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
+      {"MediaSources":[
+        {"Id":"long","Name":"正片","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"short-iso","Name":"DISC2/ISO","Container":"iso","RunTimeTicks":36000000000}]}
+      """#)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["lan.playback-tests.local|e1"] =
+        #"{"Id":"e1","Type":"Episode","SeriesId":"s1","UserData":{"Played":false,"PlayCount":1}}"#
+    }
+    let reporter = coordinator.reporterForTesting
+    let (screen, signals) = startScreenWithEngineStandIn(session)
+    let player = screen.enginePlayer
+    signals.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback }
+    session.handleCurrent(.positionConfirmed(5400, isPlaying: true))
+
+    coordinator.switchItem(to: "e1", mediaSourceID: "short-iso", startPosition: 5400, in: session)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.startSeconds, 0)
+    session.start()
+    let titles: [PlayerDiscTitle] = [.init(id: 0, durationSeconds: 3600), .init(id: 1, durationSeconds: 300)]
+    signals.discTitles = titles
+    signals.selectedDiscTitleID = 0
+    signals.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback }
+
+    // 尚未确认短 ISO 首帧就切去副标题，再切回主标题时不能拿上一版本 5400 秒去打开 3600 秒原盘。
+    XCTAssertTrue(session.selectDiscTitle(1))
+    XCTAssertEqual(session.watchProgress(at: 100).positionSeconds, 0)
+    signals.selectedDiscTitleID = 1
+    signals.finishReading(chapters: [])
+    XCTAssertTrue(session.selectDiscTitle(0))
+    XCTAssertEqual(player.loadedPayload?.discTitle, .id(0))
+    await reporter.waitForQueued()
+    let beforeExit = PlaybackURLProtocol.stub.requests().count
+    screen.stop()
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+    let posts = PlaybackURLProtocol.stub.requests().dropFirst(beforeExit).filter { $0.method == "POST" }
+    let stopData = try XCTUnwrap(posts.first { $0.url.path == "/Sessions/Playing/Stopped" }?.body)
+    let stopBody = try XCTUnwrap(JSONSerialization.jsonObject(with: stopData) as? [String: Any])
+    XCTAssertEqual(stopBody["PositionTicks"] as? Int, 0)
+    let userData = try XCTUnwrap(posts.first { $0.url.path == "/Users/u-admin/Items/e1/UserData" }?.body)
+    let userBody = try XCTUnwrap(JSONSerialization.jsonObject(with: userData) as? [String: Any])
+    XCTAssertEqual(userBody["PlaybackPositionTicks"] as? Int, 54_000_000_000, "仍保留切入短原盘前的正片续播点")
+  }
+
+  func testEngineReportsHTTP500ForBothEmbyStreamPaths() async throws {
+    let server = try await PlaybackHTTPFixture.start { _ in
+      Data("HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+    }
+    defer { server.cancel() }
+    let port = try XCTUnwrap(server.port)
+    for path in ["stream", "stream.mkv"] {
+      let player = AetherPlayer()
+      defer { player.stop() }
+      var failure: PlaybackFailure?
+      let observation = player.observe { event, _ in
+        if case .failed(let error) = event { failure = error }
+      }
+      defer { observation.cancel() }
+      let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port.rawValue)/Videos/e1/\(path)?Static=true"))
+      player.load(PlaybackPayload(media: .url(url)), startTime: nil, selection: TrackSelectionPolicy())
+      for _ in 0..<500 where failure == nil { try await Task.sleep(for: .milliseconds(20)) }
+      XCTAssertEqual(failure?.kind, "sourceRefused", path)
+      XCTAssertEqual(failure?.underlyingCode, 500, path)
+    }
+  }
+
+  /// 本地合成 UDF 蓝光镜像（压缩存储），两个单片段播放列表分别长 24 秒和 12 秒，各有两章。
+  /// 画面为 ffmpeg 生成的黑场，音频为静音 AC-3。这里实际经过光盘解析、选轨、章节时间轴和重载。
+  func testDiscPlaybackReopensTitleReselectsTracksAndReturnsToMain() async throws {
+    let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "disc-selection", withExtension: "deflate"))
+    let compressed = try XCTUnwrap(NSData(contentsOf: fixture))
+    let image = try compressed.decompressed(using: .zlib) as Data
+    // 模拟实测的 Emby 响应。媒体类型 video/iso 本身不足以让引擎认盘，必须保留 URL 后缀。
+    let server = try await PlaybackHTTPFixture.start { request in
+      let field = request.split(whereSeparator: \.isNewline).first { $0.lowercased().hasPrefix("range:") }
+      let bounds = field?.split(separator: "=").last?.split(separator: "-", omittingEmptySubsequences: false)
+      let size = image.count
+      guard let bounds, bounds.count == 2, let start = Int(bounds[0]), start >= 0, start < size else {
+        return Data("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+      }
+      let end = max(start, min(Int(bounds[1]) ?? size - 1, size - 1))
+      let headers = "HTTP/1.1 206 Partial Content\r\nContent-Type: video/iso\r\nAccept-Ranges: bytes\r\n"
+        + "Content-Range: bytes \(start)-\(end)/\(size)\r\nContent-Length: \(end - start + 1)\r\nConnection: close\r\n\r\n"
+      return Data(headers.utf8) + image[start...end]
+    }
+    defer { server.cancel() }
+    let port = try XCTUnwrap(server.port)
+    let client = EmbyClient(
+      baseURL: try XCTUnwrap(URL(string: "http://127.0.0.1:\(port.rawValue)/emby")), apiKey: "fixture-key",
+      deviceID: "fixture", session: PlaybackURLProtocol.session)
+    let selection = try EmbyDirectPlay.select(from: [
+      EmbyMediaSource(id: "image", container: "iso", mediaStreams: [])
+    ]).get()
+    let url = try client.directStreamURL(itemID: "e1", selection: selection, playSessionID: "disc")
+    let source = selection.source.serverSource()
+    let item = ServerMediaItem(id: "e1", kind: .episode)
+    let stream = PreparedStream(
+      item: item, source: source, sources: [source], playSessionID: "disc",
+      primary: PlaybackRoute(kind: .embyDirect, payload: PlaybackPayload(media: .url(url))), fallbacks: [])
+    let reporter = PlaybackReporter()
+    let session = PlaybackSession(
+      prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
+      reporter: reporter, trackStore: TrackMemoryStore(profile: nil), startup: .init(requested: .now))
+    let screen = MediaSession(
+      session: session, onExit: { _ in session.stop() }, onSwitchItem: { _, _, _, _, completion in completion(.discarded) })
+    let player = screen.enginePlayer
+    var decisions: [Int] = []
+    let observation = player.observe { event, _ in
+      if event == .tracksConfirmed(nil), let id = player.selectedDiscTitleID { decisions.append(id) }
+    }
+    var failure: String?
+    session.onFailure = { failure = $0 }
+    defer {
+      observation.cancel()
+      screen.stop()
+    }
+    func waitForDisc(_ ready: () -> Bool) async throws {
+      for _ in 0..<500 where !ready() && failure == nil { try await Task.sleep(for: .milliseconds(20)) }
+      XCTAssertNil(failure)
+      XCTAssertTrue(ready(), "标题 \(String(describing: player.selectedDiscTitleID))，状态 \(player.status)，位置 \(player.position)，选轨 \(decisions)")
+    }
+
+    screen.start()
+    try await waitForDisc { decisions == [0] && screen.canSeek && player.firstFrameAt != nil }
+    let firstFrame = player.firstFrameAt
+    XCTAssertGreaterThan(try XCTUnwrap(session.watchProgress(at: 12).durationSeconds), 20)
+    XCTAssertFalse(session.watchProgress(at: 12).completed)
+    XCTAssertTrue(session.watchProgress(at: 23).completed, "服务器没有片长时，按播放器给的正片时长判断")
+    XCTAssertEqual(player.discTitles.map(\.id), [0, 1])
+    XCTAssertEqual(player.discTitles.map(\.durationSeconds), [24, 12])
+    let panel = try XCTUnwrap(ShownChapters(screen).panel)
+    let first = try XCTUnwrap(panel.chapters.first)
+    XCTAssertEqual(first.chapterInfo.discChapterID, 0)
+    // 停在 0 秒后：普通位置跳转会因目标等于当前位置而去重，光盘章节仍应经引擎校正时间轴发起跳转。
+    screen.setPlaybackRequestStatus(status: .paused)
+    try await waitForDisc { player.status == .paused }
+    if screen.seconds != .zero {
+      screen.seek(to: .zero)
+      try await waitForDisc { !screen.isSeeking && screen.seconds == .zero }
+    }
+    XCTAssertEqual(first.startSeconds, screen.seconds)
+    XCTAssertTrue(screen.seek(to: first.startSeconds))
+    XCTAssertFalse(screen.isSeeking)
+    screen.selectChapter(first)
+    XCTAssertTrue(screen.isSeeking, "光盘章节起点等于当前显示秒数时也不得被普通位置判等短路")
+    try await waitForDisc { !screen.isSeeking && player.status == .playing }
+    XCTAssertNil(screen.commandError)
+
+    let second = try XCTUnwrap(panel.nextChapter(after: .zero))
+    XCTAssertEqual(second.chapterInfo.discChapterID, 1)
+    XCTAssertEqual(panel.previousChapter(before: .seconds(12))?.chapterInfo.discChapterID, 0)
+    screen.selectChapter(second)
+    try await waitForDisc { !screen.isSeeking && player.position >= 11 }
+    XCTAssertNil(screen.commandError)
+    // 跳转落定后模拟连续观看已满 10 秒，取确定的续播位置。
+    session.handleCurrent(.positionConfirmed(2, isPlaying: true))
+    session.handleCurrent(.positionConfirmed(12, isPlaying: true))
+    screen.playbackItem?.subtitleOffset = .seconds(-1)
+    screen.selectDiscTitle(1)
+    XCTAssertTrue(session.isPlayingExtra)
+    XCTAssertTrue(VideoPlayer.PlaybackControls.Toolbar.ActionButtons.PlaybackSettings.isAvailable(for: screen.playbackItem))
+    XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 1)
+    XCTAssertEqual(screen.playbackItem?.subtitleOffset, .zero)
+    XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, 0)
+    try await waitForDisc { decisions == [0, 1] && screen.canSeek && player.hasFirstFrame }
+    XCTAssertEqual(try ShownChapters(screen).panel?.chapters.last?.startSeconds, .seconds(6))
+    XCTAssertLessThan(player.position, 6)
+    XCTAssertGreaterThan(try XCTUnwrap(session.watchProgress(at: 11).durationSeconds), 20)
+    XCTAssertFalse(session.watchProgress(at: 11).completed, "在 12 秒花絮里不能按花絮片长判断正片看完")
+    screen.selectDiscTitle(0)
+    try await waitForDisc { decisions == [0, 1, 0] && !session.isPlayingExtra && player.position >= 11 }
+    XCTAssertTrue(VideoPlayer.PlaybackControls.Toolbar.ActionButtons.PlaybackSettings.isAvailable(for: screen.playbackItem))
+    XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 0)
+    XCTAssertEqual(player.firstFrameAt, firstFrame)
+    screen.stop()
+    await reporter.waitForQueued()
+    let posts = PlaybackURLProtocol.stub.requests().filter { $0.method == "POST" }
+    XCTAssertEqual(posts.filter { $0.url.path == "/Sessions/Playing" }.count, 1)
+    XCTAssertEqual(posts.filter { $0.url.path == "/Sessions/Playing/Stopped" }.count, 1)
   }
 
   func testManualExtrasKeepMainProgressAndDoNotOverwriteSeriesMemory() async throws {
@@ -4756,7 +5252,7 @@ extension PlaybackCoordinatorTests {
     PlaybackURLProtocol.stub.configure {
       $0.tmdbEpisodes["/api/v1/tmdb/100/2"] = Self.datedDefaultSeason2
       $0.playbackInfoByItem["\(Self.lan)|x-ok"] =
-        #"{"MediaSources":[{"Id":"remote","Container":"mkv","Protocol":"Http","MediaStreams":[]}]}"#
+        #"{"MediaSources":[{"Id":"","Container":"mkv","Protocol":"Http","MediaStreams":[]}]}"#
     }
     let coordinator = makeCoordinator(makeService())
     let availability = await coordinator.episodeAvailability(for: [try groupEpisode(0)], context: context())
@@ -5957,7 +6453,7 @@ extension PlaybackCoordinatorTests {
         "\(Self.lan)|x-local": Self.embyEpisode("x-local", season: 2, episode: 3, tmdb: 555),
       ]
       $0.playbackInfoByItem["\(Self.lan)|x-strm"] =
-        #"{"MediaSources":[{"Id":"remote","Container":"mkv","Protocol":"Http","MediaStreams":[]}]}"#
+        #"{"MediaSources":[{"Id":"","Container":"mkv","Protocol":"Http","MediaStreams":[]}]}"#
     }
     let coordinator = makeCoordinator(makeService())
     await run(coordinator, .episode(try queued(0), accepting: .numberMatches))
@@ -6048,14 +6544,14 @@ extension PlaybackCoordinatorTests {
   }
 
   func testSwitchingToAnUnplayableCopyFallsBackToAnotherCopy() async throws {
-    // 第 12 集在两个媒体库各有一份，队列给的是不能直连的 strm 那份：换同一台服务器上的另一份。
+    // 第 12 集在两个媒体库各有一份，队列给的那份缺少片源编号：换同一台服务器上的另一份。
     configureDefaultOrderLibrary()
     PlaybackURLProtocol.stub.configure {
       $0.providerSearch["\(Self.lan)|tmdb.100"] = [Self.series(), Self.series(id: "strm")].joined(separator: ",")
       $0.episodes["\(Self.lan)|strm"] = Self.embyEpisodes(Self.embyEpisode("x-strm", season: 2, episode: 5, tmdb: 557))
       $0.items["\(Self.lan)|x-strm"] = Self.embyEpisode("x-strm", season: 2, episode: 5, tmdb: 557)
       $0.playbackInfoByItem["\(Self.lan)|x-strm"] =
-        #"{"MediaSources":[{"Id":"remote","Container":"mkv","Protocol":"Http","MediaStreams":[]}]}"#
+        #"{"MediaSources":[{"Id":"","Container":"mkv","Protocol":"Http","MediaStreams":[]}]}"#
     }
     let coordinator = makeCoordinator(makeService())
     await run(coordinator, .episode(try queued(0), accepting: .numberMatches))
@@ -8880,8 +9376,8 @@ extension PlaybackCoordinatorTests {
     let panel = try XCTUnwrap(rebased.panel)
     XCTAssertEqual(panel.chapters.map(\.chapterInfo.startSeconds), rebasedStarts.map(Optional.some), "选中章节时按这个起点跳转")
     XCTAssertEqual(rebased.loaded.map(\.startSeconds), rebasedStarts.map(Optional.some), "播放界面和面板同一份章节")
-    XCTAssertEqual(panel.nextChapterStart(after: .seconds(10)), .milliseconds(597_500), "跳到下一章的目标")
-    XCTAssertEqual(panel.previousChapterStart(before: .seconds(5399)), .milliseconds(597_500), "跳到上一章的目标")
+    XCTAssertEqual(panel.nextChapter(after: .seconds(10))?.startSeconds, .milliseconds(597_500), "跳到下一章的目标")
+    XCTAssertEqual(panel.previousChapter(before: .seconds(5399))?.startSeconds, .milliseconds(597_500), "跳到上一章的目标")
 
     // 换音轨：重建期间显示上次的章节；重建完成后换了解码方式，章节换算回 600、5400 秒。
     let unshifted = [

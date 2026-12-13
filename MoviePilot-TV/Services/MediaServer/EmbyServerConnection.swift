@@ -127,6 +127,9 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     case .success(let value): selection = value
     case .failure(let reason): throw PlaybackError.unsupported(reason)
     }
+    if selection.source.isUnresolvedSTRM {
+      Logger.info("[Playback] Emby 尚未读到 STRM 的媒体信息，尝试由服务器取流")
+    }
     let streamURL = try await perform(.readPlaybackInfo) {
       try client.directStreamURL(itemID: item.id, selection: selection, playSessionID: info.playSessionID)
     }

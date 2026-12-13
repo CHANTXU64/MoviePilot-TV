@@ -19,6 +19,9 @@ final class EngineSignalsStandIn {
   @Published private(set) var isSessionReady = false
   @Published private(set) var videoRoute: VideoRoute = .none
   @Published private(set) var mediaChapters: [ServerChapter] = []
+  @Published var discChapters: [ServerChapter] = []
+  @Published var discTitles: [PlayerDiscTitle] = []
+  @Published var selectedDiscTitleID: Int?
   /// 缓冲百分比。缓冲中 `isBuffering` 和时钟都不变，控制条的圆环只靠这个发布值刷新。
   @Published var rebufferProgress: RebufferProgress?
 
@@ -26,7 +29,8 @@ final class EngineSignalsStandIn {
     AetherPlayer.EngineSignals(
       state: $state.eraseToAnyPublisher(), isSessionReady: $isSessionReady.eraseToAnyPublisher(),
       videoRoute: $videoRoute.eraseToAnyPublisher(), mediaChapters: $mediaChapters.eraseToAnyPublisher(),
-      rebufferProgress: $rebufferProgress.eraseToAnyPublisher())
+      discChapters: $discChapters.eraseToAnyPublisher(), discTitles: $discTitles.eraseToAnyPublisher(),
+      selectedDiscTitleID: $selectedDiscTitleID.eraseToAnyPublisher(), rebufferProgress: $rebufferProgress.eraseToAnyPublisher())
   }
 
   /// 首次起播（自动播放）：定下解码方式并发布换算好的章节，会话就绪，然后开始播放。

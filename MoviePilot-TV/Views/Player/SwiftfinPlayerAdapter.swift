@@ -196,7 +196,11 @@ final class MediaSession {
   /// 播放器报告的播放位置，变化满 `positionPublishStep` 才更新（见 `publishPosition`）。只有进度条和时间读它。
   private var observedPosition: Duration = .zero
   /// 界面显示的跳转目标；播放器完成跳转后清空。
-  private var pendingSeek: Duration?
+  private struct SeekTarget: Equatable {
+    let position: Duration
+    let discChapterID: Int?
+  }
+  private var pendingSeek: SeekTarget?
   private(set) var isStopped = false
   /// 播放界面出现后才起播。
   private var hasStarted = false
@@ -260,7 +264,8 @@ final class MediaSession {
   var chapters: PlaybackChapterList {
     guard let playbackItem else { return .chapters([]) }
     switch PlaybackChapters.resolve(
-      server: playbackItem.serverChapters, embedded: embeddedChapters, durationSeconds: runtime?.seconds)
+      server: session.isPlayingSecondaryTitle ? [] : playbackItem.serverChapters,
+      embedded: embeddedChapters, durationSeconds: runtime?.seconds)
     {
     case .waitingForPlayer:
       return .loading
@@ -279,7 +284,7 @@ final class MediaSession {
 
   /// 当前显示的播放位置：有未完成的跳转时是跳转目标。
   var seconds: Duration {
-    pendingSeek ?? observedPosition
+    pendingSeek?.position ?? observedPosition
   }
 
   var isSeeking: Bool { pendingSeek != nil }
@@ -518,19 +523,39 @@ final class MediaSession {
     }
   }
 
+  func selectChapter(_ chapter: ChapterInfo.FullInfo) {
+    guard seek(to: chapter.startSeconds, discChapterID: chapter.chapterInfo.discChapterID) else { return }
+    setPlaybackRequestStatus(status: .playing)
+  }
+
+  func selectDiscTitle(_ id: Int) {
+    guard canControlPlayback, !isSeeking, session.selectDiscTitle(id) else { return }
+    playbackItem?.resetSubtitleSelection()
+    embeddedChapters = nil
+    pendingPlaybackStatus = nil
+    playbackRequestStatus = .playing
+    commandError = nil
+    refreshPlaybackState()
+  }
+
   func togglePlayPause() {
     guard canControlPlayback else { return }
     setPlaybackRequestStatus(status: playbackRequestStatus == .playing ? .paused : .playing)
   }
 
   @discardableResult
-  func seek(to position: Duration) -> Bool {
+  func seek(to position: Duration, discChapterID: Int? = nil) -> Bool {
     guard canSeek else { return false }
     let limit = runtime
     let target = max(.zero, limit.map { min(position, $0) } ?? position)
     commandError = nil
-    guard target != seconds else { return true }
-    pendingSeek = target
+    let next = SeekTarget(position: target, discChapterID: discChapterID)
+    if let pendingSeek {
+      guard pendingSeek != next else { return true }
+    } else if discChapterID == nil, target == observedPosition {
+      return true
+    }
+    pendingSeek = next
     if seekTask == nil {
       seekTask = Task { [weak self] in await self?.performPendingSeeks() }
     }
@@ -556,7 +581,7 @@ final class MediaSession {
         resumeAfterSeek(landed: true)
         return
       }
-      let succeeded = await enginePlayer.seek(to: target.seconds)
+      let succeeded = await enginePlayer.seek(to: target.position.seconds, discChapterID: target.discChapterID)
       guard !Task.isCancelled, !isStopped else { return }
       if pendingSeek == target {
         pendingSeek = nil
@@ -767,6 +792,14 @@ final class MediaPlayerItem {
     configuration.startSeconds = .milliseconds(Int64(startSeconds * 1000))
     configuration.selectMediaSource(id: source.id)
     self.configuration = configuration
+  }
+
+  var discTitles: [PlayerDiscTitle] { player.discTitles }
+  var selectedDiscTitleID: Int? { player.displayedDiscTitleID ?? player.selectedDiscTitleID }
+
+  func resetSubtitleSelection() {
+    disabledSubtitleTrackIndex = nil
+    subtitleOffset = .zero
   }
 
   private var canSelectTracks: Bool { player.isPlaybackReady }

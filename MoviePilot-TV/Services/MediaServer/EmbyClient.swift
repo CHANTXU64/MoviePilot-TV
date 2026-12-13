@@ -111,7 +111,7 @@ struct EmbyClient {
     itemID: String, selection: EmbyDirectPlay.Selection, playSessionID: String?
   ) throws -> URL {
     try url(
-      ["Videos", itemID, "stream.\(selection.fileExtension)"],
+      ["Videos", itemID, selection.fileExtension.map { "stream.\($0)" } ?? "stream"],
       query: [
         "Static": "true",
         "MediaSourceId": selection.source.id,

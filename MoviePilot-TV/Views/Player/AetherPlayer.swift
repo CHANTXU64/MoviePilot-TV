@@ -11,6 +11,18 @@ import UIKit
 
 // MARK: - 与引擎无关的值
 
+/// 标题编号由引擎提供，和服务器的片源编号、章节编号各自独立。
+nonisolated struct PlayerDiscTitle: Identifiable, Equatable, Sendable {
+  let id: Int
+  let durationSeconds: Double
+
+  var displayTitle: String {
+    let name = id == 0 ? "正片" : "标题 \(id + 1)"
+    guard durationSeconds.isFinite, durationSeconds > 0 else { return name }
+    return "\(name) · \(Duration.seconds(durationSeconds).formatted(.runtime))"
+  }
+}
+
 /// 播放失败。由引擎的 `PlaybackErrorInfo` 转来；给用户的提示按 `kind` 分类，见 `PlaybackFailureMessage`。
 nonisolated struct PlaybackFailure: Equatable, Sendable {
   /// 引擎的失败类别（`PlaybackErrorKind.rawValue`，引擎承诺取值不变）；引擎没给类别时为 nil。
@@ -198,18 +210,25 @@ final class AetherPlayer {
     var videoRoute: AnyPublisher<VideoRoute, Never>
     /// 引擎的 `mediaChapters`，逐条经 `AetherPlayer.fileChapter` 换好。
     var mediaChapters: AnyPublisher<[ServerChapter], Never>
+    var discChapters: AnyPublisher<[ServerChapter], Never>
+    var discTitles: AnyPublisher<[PlayerDiscTitle], Never>
+    var selectedDiscTitleID: AnyPublisher<Int?, Never>
     /// 缓冲百分比。缓冲中 `isBuffering` 和时钟都不变，控制条的圆环只靠这个发布值刷新。
     var rebufferProgress: AnyPublisher<RebufferProgress?, Never>
 
     init(
       state: AnyPublisher<PlaybackState, Never>, isSessionReady: AnyPublisher<Bool, Never>,
       videoRoute: AnyPublisher<VideoRoute, Never>, mediaChapters: AnyPublisher<[ServerChapter], Never>,
-      rebufferProgress: AnyPublisher<RebufferProgress?, Never>
+      discChapters: AnyPublisher<[ServerChapter], Never>, discTitles: AnyPublisher<[PlayerDiscTitle], Never>,
+      selectedDiscTitleID: AnyPublisher<Int?, Never>, rebufferProgress: AnyPublisher<RebufferProgress?, Never>
     ) {
       self.state = state
       self.isSessionReady = isSessionReady
       self.videoRoute = videoRoute
       self.mediaChapters = mediaChapters
+      self.discChapters = discChapters
+      self.discTitles = discTitles
+      self.selectedDiscTitleID = selectedDiscTitleID
       self.rebufferProgress = rebufferProgress
     }
 
@@ -221,6 +240,13 @@ final class AetherPlayer {
         mediaChapters: engine.$mediaChapters
           .map { $0.map { AetherPlayer.fileChapter(name: $0.name, startSeconds: $0.startSeconds) } }
           .eraseToAnyPublisher(),
+        discChapters: engine.$discChapters
+          .map { $0.map { ServerChapter(name: $0.name, startSeconds: $0.startSeconds, discChapterID: $0.id) } }
+          .eraseToAnyPublisher(),
+        discTitles: engine.$discTitles
+          .map { $0.map { PlayerDiscTitle(id: $0.id, durationSeconds: $0.durationSeconds) } }
+          .eraseToAnyPublisher(),
+        selectedDiscTitleID: engine.$selectedDiscTitle.map { $0?.id }.eraseToAnyPublisher(),
         rebufferProgress: engine.$rebufferProgress.eraseToAnyPublisher())
     }
   }
@@ -313,7 +339,16 @@ final class AetherPlayer {
   /// nil 表示还不知道：引擎还没定下解码方式（载入、重建中）。引擎定下解码方式时才把章节换算到那条时间轴上发出，
   /// 在那之前给的空列表不代表没有章节，就绪也不代表已经定下（暂停方式重建时先就绪）。
   /// 定下后引擎还可能换算后再发一次（软件解码的时钟按第一帧定下零点、播放中换了解码方式）。这两样变了都发 `.updated`。
-  var chapters: [ServerChapter]? { hasVideoRoute ? fileChapters : nil }
+  var chapters: [ServerChapter]? {
+    guard hasVideoRoute else { return nil }
+    return discChapters.isEmpty ? fileChapters : discChapters
+  }
+  private(set) var discTitles: [PlayerDiscTitle] = []
+  /// 引擎已确认的当前光盘标题编号；同盘重载期间会先变 nil 再由探测回填。
+  private(set) var selectedDiscTitleID: Int?
+  /// 界面菜单展示用的标题编号：同盘重载（切标题、换音轨、回前台）期间保留目标或当前标题，避免菜单闪烁或变空。
+  private(set) var displayedDiscTitleID: Int?
+  @ObservationIgnored private var discChapters: [ServerChapter] = []
   @ObservationIgnored private var fileChapters: [ServerChapter] = []
   /// 引擎已定下解码方式（`videoRoute` 不是 `.none`）。
   @ObservationIgnored private var hasVideoRoute = false
@@ -450,7 +485,10 @@ final class AetherPlayer {
     let loadGeneration = generation
     loadedPayload = payload
     loadedPreferences = preferences
-    resetTrackSelection()
+    // URL 光盘的 selectTitle 也是一次 load，但固定从零开始且没有完成回调。
+    // 直接给 load 传标题和位置，沿用载入后的选轨、失败处理和取消机制。
+    let changesTitle = payload.discTitle != nil
+    resetTrackSelection(keepsStartup: changesTitle)
     returnedLoadGeneration = nil
     // 上一条目的就绪和播完状态不留给新条目。
     setStatus(.loading)
@@ -458,7 +496,15 @@ final class AetherPlayer {
     // 换集走原位交接时引擎尚未执行 `stopInternal`，图片字幕若正处于负延迟，这里会短暂触发一次落点补读，
     // 随后立刻被下面异步 `engine.load` 取消；必须在 `engine.load` 自动选字幕前清零，避免新条目继续前向预读。
     resetSubtitleAdvance()
-    audioDelay = 0
+    if !changesTitle {
+      audioDelay = 0
+      discTitles = []
+      displayedDiscTitleID = nil
+    } else if case .id(let id) = payload.discTitle {
+      displayedDiscTitleID = id
+    }
+    selectedDiscTitleID = nil
+    discChapters = []
     hasDroppedAudio = false
     resolveSeekWaiter(false)
     // 解码方式与内嵌章节同步清掉：换集原位交接保留的是旧画面，不是旧条目的数据。
@@ -474,10 +520,11 @@ final class AetherPlayer {
     }
     // 读屏状态在载入时取一次：播放中切换不为它重载画面（会打断），
     // 回前台重建会按当时的系统状态同步（见 `restoreVideo`）。
-    let options = Self.makeLoadOptions(
+    var options = Self.makeLoadOptions(
       payload: payload, preferences: preferences,
       matchContentEnabled: DisplayModeGate.currentDisplay?.isDisplayCriteriaMatchingEnabled ?? true,
       recognizesBitmapSubtitleText: UIAccessibility.isVoiceOverRunning)
+    options.audioDelaySeconds = audioDelay
     let (discTitleID, discPlaylist): (Int?, String?) =
       switch payload.discTitle {
       case .id(let id): (id, nil)
@@ -514,6 +561,10 @@ final class AetherPlayer {
     returnedLoadGeneration = nil
     hasDroppedAudio = false
     latestRebufferProgress = nil
+    discTitles = []
+    selectedDiscTitleID = nil
+    displayedDiscTitleID = nil
+    discChapters = []
     resolveSeekWaiter(false)
     resetTrackSelection()
     subtitles.reset()
@@ -530,6 +581,10 @@ final class AetherPlayer {
     // 与 stop 一致：还在途的旧载入不再返回发布，避免它抢在新条目载入前写回旧状态。
     loadTask?.cancel()
     returnedLoadGeneration = nil
+    discTitles = []
+    selectedDiscTitleID = nil
+    displayedDiscTitleID = nil
+    discChapters = []
     resetTrackSelection()
     engine?.pause()
     engine?.prepareForItemReplacement()
@@ -704,11 +759,13 @@ final class AetherPlayer {
     if confirmInitial { confirmInitialTracksIfReady() }
   }
 
-  private func resetTrackSelection() {
+  private func resetTrackSelection(keepsStartup: Bool = false) {
     pendingAudio = nil
     didConfirmInitialTracks = false
-    loadReturnedAt = nil
-    firstFrameAt = nil
+    if !keepsStartup {
+      loadReturnedAt = nil
+      firstFrameAt = nil
+    }
     trackMap = PlaybackTrackIndexMap()
     subtitleMode = .off
     subtitleIntent = .automatic(excluding: [])
@@ -825,8 +882,13 @@ final class AetherPlayer {
   }
 
   /// 跳到 `seconds`，等跳转落定（或被拒、卡住、被取代）后返回是否成功。一次只等一个跳转。
-  func seek(to seconds: Double) async -> Bool {
+  func seek(to seconds: Double, discChapterID: Int? = nil) async -> Bool {
     guard let engine else { return false }
+    if let discChapterID {
+      // 引擎会根据播放管线校正章节起点。无效编号没有跳转事件，不进入等待。
+      guard engine.discChapters.contains(where: { $0.id == discChapterID }) else { return false }
+      return await seek(to: seconds) { _ in engine.selectChapter(id: discChapterID) }
+    }
     return await seek(to: seconds) { target in
       // AV1 软件路径需要指定精确模式，章节、片头和快进快退才能按指定位置落点。
       await engine.seek(to: target, exact: true)
@@ -880,6 +942,25 @@ final class AetherPlayer {
     .store(in: &subscriptions)
     signals.videoRoute.sink { [weak self] in self?.videoRouteDidChange($0) }.store(in: &subscriptions)
     signals.mediaChapters.sink { [weak self] in self?.mediaChaptersDidChange($0) }.store(in: &subscriptions)
+    signals.discChapters.sink { [weak self] chapters in
+      self?.discChapters = chapters
+      self?.scheduleUpdate()
+    }.store(in: &subscriptions)
+    signals.discTitles.sink { [weak self] titles in
+      guard let self else { return }
+      // 同条目重载（切标题、换音轨、回前台）期间引擎会先清空再回填；保留当前光盘列表避免工具栏按钮闪烁或丢焦点。
+      if !titles.isEmpty {
+        self.discTitles = titles
+      } else if self.status == .idle {
+        self.discTitles = []
+      }
+    }.store(in: &subscriptions)
+    signals.selectedDiscTitleID.sink { [weak self] id in
+      guard let self else { return }
+      self.selectedDiscTitleID = id
+      if let id { self.displayedDiscTitleID = id }
+      self.scheduleUpdate()
+    }.store(in: &subscriptions)
     for publisher in [
       engine.$isBuffering.map { _ in () }.eraseToAnyPublisher(),
       engine.$isSeeking.map { _ in () }.eraseToAnyPublisher(),
@@ -919,7 +1000,7 @@ final class AetherPlayer {
     engine.$hasFirstFrameReadyForDisplay.dropFirst().sink { [weak self] ready in
       guard let self else { return }
       // 新载入在引擎中先复位首帧。交接时旧画面在那之前的信号不属于新条目。
-      if !ready, self.returnedLoadGeneration == nil { self.firstFrameAt = nil }
+      if !ready, self.loadReturnedAt == nil { self.firstFrameAt = nil }
       if ready, self.firstFrameAt == nil { self.firstFrameAt = .now }
       self.scheduleUpdate()
     }.store(in: &subscriptions)
@@ -969,6 +1050,9 @@ final class AetherPlayer {
   func clockDidChange(_ time: Double, status: Status, hasFirstFrame: Bool, isSeeking: Bool, isBuffering: Bool) {
     positions.send(time)
     guard time.isFinite, hasFirstFrame, !isSeeking, seekWaiter == nil else { return }
+    if case .id(let target) = loadedPayload?.discTitle {
+      guard selectedDiscTitleID == target, returnedLoadGeneration == generation else { return }
+    }
     switch status {
     case .playing, .paused, .ended:
       events.send((.positionConfirmed(max(0, time), isPlaying: status == .playing && !isBuffering), generation))
@@ -1005,10 +1089,14 @@ final class AetherPlayer {
 
   private func loadDidReturn(_ loadGeneration: UInt64) {
     guard loadGeneration == generation, let engine else { return }
-    loadReturnedAt = .now
+    if loadReturnedAt == nil { loadReturnedAt = .now }
     if case .error(let message) = engine.state {
       reportFailure(Self.failure(engine.errorInfo, message: message), generation: loadGeneration)
       return
+    }
+    if selectedDiscTitleID == nil {
+      discTitles = []
+      displayedDiscTitleID = nil
     }
     if rate != 1 { engine.setRate(Float(rate)) }
     if let source = selection.source {

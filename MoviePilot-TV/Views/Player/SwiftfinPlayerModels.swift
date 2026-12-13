@@ -350,6 +350,8 @@ nonisolated struct ChapterInfo: Hashable {
   var startPositionTicks: Int?
   var imageURL: URL?
 
+  var discChapterID: Int?
+
   init(name: String?, startPositionTicks: Int?, imageURL: URL? = nil) {
     self.name = name
     self.startPositionTicks = startPositionTicks
@@ -360,6 +362,7 @@ nonisolated struct ChapterInfo: Hashable {
     self.init(
       name: chapter.name, startPositionTicks: BaseItemDto.ticks(seconds: chapter.startSeconds),
       imageURL: chapter.imageURL)
+    discChapterID = chapter.discChapterID
   }
 
   /// 与 Swiftfin `fullChapterInfo(using:)` 相同：按起点排序，附上章节图。没有截图的章节卡片显示 `placeholderSymbol`。
