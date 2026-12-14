@@ -100,7 +100,7 @@ extension VideoPlayer.PlaybackControls {
             }
             .sliderContainerStyle(.capsule(showsProgressWhenUnfocused: false))
             .frame(height: sliderHeight)
-            .foregroundStyle(mediaSession.canSeek ? Color.primary : Color.gray)
+            .foregroundStyle(mediaSession.canSeek ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
             .disabled(!mediaSession.canSeek)
         }
 
@@ -117,7 +117,6 @@ extension VideoPlayer.PlaybackControls {
                 }
             }
             .coordinatedFocus(ViewState.Focus.progress)
-            .foregroundStyle(Color.white.opacity(0.75))
         }
     }
 }

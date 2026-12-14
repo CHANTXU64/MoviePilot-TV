@@ -252,8 +252,57 @@ extension SystemSessionBehaviorTests {
     do {
       _ = try await service.fetchStorage()
       XCTFail("Expected the original forbidden response")
+    } catch APIError.confirmedForbidden(let statusCode, _) {
+      XCTAssertEqual(statusCode, 403)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    XCTAssertEqual(service.token, "valid-token")
+    XCTAssertNil(service.loginDraft)
+    let paths = await SessionRefreshURLProtocol.stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1)
+    XCTAssertFalse(paths.contains("/api/v1/login/access-token"))
+  }
+
+  func testAmbiguousCurrentUserProbeForbiddenStaysAuthenticationChallenge() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
+
+    await SessionRefreshURLProtocol.stub.reset()
+    await SessionRefreshURLProtocol.stub.setUnauthorizedPath(
+      "/api/v1/dashboard/storage",
+      statusCode: 403
+    )
+    await SessionRefreshURLProtocol.stub.setCurrentUserFailure(
+      statusCode: 403,
+      json: #"{"detail":"无法识别的认证响应"}"#
+    )
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    let user = Token(
+      access_token: "valid-token",
+      token_type: "bearer",
+      super_user: FlexibleBool(false),
+      permissions: ["discovery": true, "search": true, "subscribe": false, "manage": false],
+      user_id: 1,
+      user_name: "token-only-user",
+      avatar: nil
+    )
+    service.replaceSessionForTesting(
+      baseURL: "https://session-refresh-tests.local",
+      token: user.access_token,
+      currentUser: user
+    )
+
+    do {
+      _ = try await service.fetchStorage()
+      XCTFail("Expected an unresolved authentication challenge")
     } catch APIError.authenticationChallenge(let statusCode, _) {
       XCTAssertEqual(statusCode, 403)
+    } catch APIError.confirmedForbidden {
+      XCTFail("无法确认认证状态的 403 不能当成业务权限拒绝")
     } catch {
       XCTFail("Unexpected error: \(error)")
     }
@@ -331,7 +380,8 @@ extension SystemSessionBehaviorTests {
         if entry == "settings" {
           let viewModel = SystemViewModel(apiService: service)
           await viewModel.relogin()
-          XCTAssertTrue(viewModel.refreshMessage?.contains("429: \(message)") == true)
+          // 限流单独成一类：行内只提示稍后再试；日志只记状态码，不记服务端正文。
+          XCTAssertEqual(viewModel.refreshOutcome, .failed(.rateLimited))
         } else {
           do {
             if entry == "automatic" {
@@ -862,7 +912,9 @@ extension SystemSessionBehaviorTests {
 
     XCTAssertEqual(service.token, "fresh-token")
     XCTAssertEqual(service.currentUser?.user_name, "locked")
-    XCTAssertEqual(viewModel.refreshMessage, "刷新成功")
+    guard case .succeeded = viewModel.refreshOutcome else {
+      return XCTFail("刷新成功后应记录成功终态，实际 \(String(describing: viewModel.refreshOutcome))")
+    }
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1)
   }
@@ -898,7 +950,8 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(service.loginDraft?.username, "test-user")
     XCTAssertEqual(service.loginDraft?.password, "wrong-password")
     XCTAssertEqual(service.loginDraft?.reason, .credentialsRejected)
-    XCTAssertTrue(viewModel.refreshMessage?.contains("刷新失败") == true)
+    // 凭据被拒会清空会话，ContentView 随即切到登录页，设置页和行内结论一起销毁。
+    XCTAssertNil(viewModel.refreshOutcome)
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1)
   }
@@ -937,7 +990,8 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(service.loginDraft?.username, "test-user")
     XCTAssertEqual(service.loginDraft?.password, "saved-password")
     XCTAssertEqual(service.loginDraft?.reason, .mfaUnsupported)
-    XCTAssertTrue(viewModel.refreshMessage?.contains("TV 端暂不支持") == true)
+    // MFA 同样会清空会话并切到登录页，结论没有可显示的宿主。
+    XCTAssertNil(viewModel.refreshOutcome)
   }
 
   func testSystemStorageDescriptionTracksSessionLogoutWithoutManualRefresh() {

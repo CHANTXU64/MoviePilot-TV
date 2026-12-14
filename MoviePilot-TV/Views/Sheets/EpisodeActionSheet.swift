@@ -21,13 +21,13 @@ struct EpisodeActionSheet: View {
   var body: some View {
     let panel = entry.panel
     ReadingSheet(
-      title: episode.cardTitle, blocks: Self.blocks(for: episode), focusesBodyByDefault: panel.buttons.isEmpty,
-      size: .compact
+      title: episode.cardTitle, blocks: Self.blocks(for: episode),
+      focusesBodyByDefault: panel.defaultButtonIndex == nil, size: .compact
     ) {
       sidebar(panel)
     }
     // 挂在整个面板上：只挂在左栏时，打开面板的默认焦点仍会落到右上的正文。
-    .defaultFocus($focusedButton, panel.buttons.isEmpty ? nil : 0)
+    .defaultFocus($focusedButton, panel.defaultButtonIndex)
   }
 
   static func blocks(for episode: MoviePilotEpisode) -> [ReadingBlock] {
@@ -59,6 +59,13 @@ struct EpisodeActionSheet: View {
         // 按位置标识按钮：状态变化时（试看 → 取消试看）第一个按钮还是同一个位置，焦点不跳走。
         ForEach(Array(panel.buttons.enumerated()), id: \.offset) { index, button in
           actionButton(button, index: index)
+          if case .trialUnavailable = button, let note = panel.trialNote {
+            Text(note)
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .fixedSize(horizontal: false, vertical: true)
+          }
         }
       }
     }
@@ -123,6 +130,9 @@ struct EpisodeActionSheet: View {
       systemImage = AppSymbol.subscriptionTrial
       loadingTitle = "试看中"
       isLoading = entry.trial.isStarting
+    case .trialUnavailable(let isRetry):
+      title = isRetry ? "重新试看" : "试看"
+      systemImage = AppSymbol.subscriptionTrial
     case .cancelTrial:
       title = EpisodeTrialHoldNotice.cancelTitle
       systemImage = AppSymbol.unsubscribe
@@ -135,7 +145,8 @@ struct EpisodeActionSheet: View {
       isLoading = isRechecking
     }
     return SheetActionButton(
-      title: title, systemImage: systemImage, loadingTitle: loadingTitle, isLoading: isLoading
+      title: title, systemImage: systemImage, loadingTitle: loadingTitle, isLoading: isLoading,
+      isDisabled: !button.isEnabled
     ) {
       onAction(button)
     }

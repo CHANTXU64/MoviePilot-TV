@@ -31,9 +31,15 @@ enum MediaMetadataText {
     return items
   }
 
-  /// 第二行：上映日期/年份、时长、评分、国家、原语言。
-  static func secondaryLine(for media: MediaInfo) -> [String] {
+  /// 第二行：来源、上映日期/年份、时长、评分、国家、原语言。
+  /// 来源用条目自己的 `source`，没有时用 `fallbackSource`（详情页传入口条目的来源）。
+  static func secondaryLine(for media: MediaInfo, fallbackSource: String? = nil) -> [String] {
     var items: [String] = []
+
+    // 同名条目常常豆瓣、TMDB 各开一页，标上来源才分得清。
+    if let source = sourceTitle(for: media.source) ?? sourceTitle(for: fallbackSource) {
+      items.append(source)
+    }
 
     // 年份与上映日期互斥，上映日期优先。
     if let releaseDate = displayValue(media.release_date) {
@@ -69,6 +75,18 @@ enum MediaMetadataText {
     }
 
     return items
+  }
+
+  /// 来源的显示名：内置来源用通用叫法，插件来源显示后端给的原始标识。
+  static func sourceTitle(for source: String?) -> String? {
+    guard let raw = displayValue(source) else { return nil }
+    switch MediaIdentifier.normalizeSource(raw) {
+    case "themoviedb": return "TMDB"
+    case "douban": return "豆瓣"
+    case "bangumi": return "Bangumi"
+    case "anilist": return "AniList"
+    default: return raw
+    }
   }
 
   /// 显示值归一：清理空白与换行，空结果视为「无内容」。

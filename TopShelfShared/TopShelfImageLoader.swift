@@ -333,7 +333,8 @@ nonisolated func appendPercentEncodedQueryParams(
   to components: inout URLComponents,
   params: [String: String?]
 ) {
-  let additions = params.compactMap { name, value -> String? in
+  // 按参数名排序：同一组参数总拼成同一个地址，以完整地址为键的缓存和日志才稳定。
+  let additions = params.sorted { $0.key < $1.key }.compactMap { name, value -> String? in
     guard let value,
       let encodedName = encodeURIComponent(name),
       let encodedValue = encodeURIComponent(value)

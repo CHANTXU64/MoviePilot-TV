@@ -18,7 +18,7 @@ struct DoubanDiscussionCard: View {
     Button(action: onTap) {
       DoubanDiscussionCardContent(entry: entry, avatarURL: avatarURL)
     }
-    .buttonStyle(TextCardButtonStyle())
+    .buttonStyle(TextCardButtonStyle(emphasizesFocus: true))
     .accessibilityLabel(entry.accessibilityLabel)
   }
 }

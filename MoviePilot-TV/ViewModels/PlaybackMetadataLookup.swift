@@ -17,19 +17,37 @@ enum PlaybackMetadataLookup {
     return metadata
   }
 
+  /// 文件入口在查展示信息时已经读到了所属作品，选轨复用同一次读取。
+  struct Resolution: Sendable {
+    let metadata: PlaybackMetadata?
+    let workTMDBID: Int?
+  }
+
   /// 按服务器条目查 MoviePilot。电影查详情；单集查所属剧的详情和这一季的集列表，再找到这一集（见 `episode(matching:in:)`）。
   /// `media` 是详情页已有的 MoviePilot 详情（从详情页起播时），类型对得上就直接用，不再查。
-  /// 认不出、查不到、出错或超过 `timeout` 都返回 nil；单集找不到对应的集时只给剧名和海报。
+  /// 展示信息可以超时。已经认出的所属剧编号仍用于选轨，只有当前播放作用域可以取回结果。
   static func metadata(
-    for item: ServerMediaItem, media: MediaInfo?, on connection: any MediaServerConnection, api: APIService
-  ) async -> PlaybackMetadata? {
-    await withinTimeout {
+    for item: ServerMediaItem, media: MediaInfo?, on connection: any MediaServerConnection, scope: PlaybackScope
+  ) async -> Resolution? {
+    var seriesID: Int?
+    let result = await withinTimeout { () -> Resolution? in
+      guard scope.canContinue else { return nil }
       switch item.kind {
-      case .movie: await movieMetadata(for: item, media: media, api: api)
-      case .episode: await episodeMetadata(for: item, media: media, on: connection, api: api)
-      case .series, .other: nil
+      case .movie:
+        return await movieMetadata(for: item, media: media, scope: scope)
+      case .episode:
+        guard let detail = await seriesDetail(
+          for: item, media: media, on: connection, scope: scope, foundTMDBID: { seriesID = $0 })
+        else { return nil }
+        if seriesID == nil { seriesID = MediaIdentifier.validNumericIdentifier(detail.tmdb_id) }
+        let metadata = await episodeMetadata(for: item, detail: detail, scope: scope)
+        return Resolution(metadata: metadata, workTMDBID: seriesID)
+      case .series, .other:
+        return nil
       }
     }
+    guard scope.canContinue else { return nil }
+    return result ?? seriesID.map { Resolution(metadata: nil, workTMDBID: $0) }
   }
 
   /// 单集对应到 MoviePilot 集列表（TMDB 默认顺序）里的哪一集，身份规则与 `EpisodeMatching` 相同：服务器条目有 TMDB 单集编号时
@@ -63,22 +81,26 @@ enum PlaybackMetadataLookup {
 
   // MARK: - 电影、单集
 
-  private static func movieMetadata(for item: ServerMediaItem, media: MediaInfo?, api: APIService) async
-    -> PlaybackMetadata?
+  private static func movieMetadata(for item: ServerMediaItem, media: MediaInfo?, scope: PlaybackScope) async
+    -> Resolution?
   {
-    guard let detail = await detail(of: item, type: "电影", known: media, api: api) else { return nil }
-    return PlaybackMetadata(
+    guard let detail = await detail(of: item, type: "电影", known: media, scope: scope),
+      let api = scope.apiService else { return nil }
+    let metadata = PlaybackMetadata(
       title: detail.title, overview: detail.overview, premiereDate: detail.release_date,
       communityRating: detail.vote_average, posterURL: api.getPosterImageUrl(posterPath: detail.poster_path),
       thumbnailURL: api.getBackdropImageUrl(backdropPath: detail.backdrop_path))
+    return Resolution(metadata: metadata, workTMDBID: MediaIdentifier.validNumericIdentifier(detail.tmdb_id))
   }
 
   /// 单集所属整剧的 MoviePilot 详情：按 `SeriesId` 取服务器上的整剧条目，再按它的外部编号查详情。
   /// `media` 是详情页已有的详情，类型对得上就直接用。认不出整剧时 nil。
   /// 播放界面信息和「继续观看」的队列上下文共用这一跳。
   static func seriesDetail(
-    for item: ServerMediaItem, media: MediaInfo?, on connection: any MediaServerConnection, api: APIService
+    for item: ServerMediaItem, media: MediaInfo?, on connection: any MediaServerConnection, scope: PlaybackScope,
+    foundTMDBID: (Int) -> Void = { _ in }
   ) async -> MediaInfo? {
+    guard scope.canContinue else { return nil }
     let series: ServerMediaItem?
     if media?.type == "电视剧" {
       series = nil
@@ -86,30 +108,36 @@ enum PlaybackMetadataLookup {
       guard let seriesID = item.seriesID,
         let found = try? await connection.item(id: seriesID, timeout: MediaServerHTTP.quickTimeout)
       else { return nil }
+      guard scope.canContinue, found.id == seriesID, found.kind == .series else { return nil }
       series = found
+      if let id = MediaIdentifier.validNumericIdentifier(found.externalIDs["tmdb"].flatMap(Int.init)) {
+        foundTMDBID(id)
+      }
     }
-    return await detail(of: series, type: "电视剧", known: media, api: api)
+    return await detail(of: series, type: "电视剧", known: media, scope: scope)
   }
 
   /// 这一集的季号、这一季的 TMDB 集列表（默认顺序），以及这一集在列表里的位置。
   /// 身份规则见 `episode(matching:in:)`；季号缺失、列表读不到或对应不上时 nil。
   static func episodeInSeason(
-    for item: ServerMediaItem, detail: MediaInfo, api: APIService
+    for item: ServerMediaItem, detail: MediaInfo, scope: PlaybackScope
   ) async -> (season: Int, list: [TmdbEpisode], index: Int)? {
     guard let tmdbID = MediaIdentifier.validNumericIdentifier(detail.tmdb_id), let season = item.seasonNumber,
-      let list = try? await api.fetchTmdbEpisodes(tmdbID: tmdbID, season: season, episodeGroup: nil),
+      let list = try? await scope.withAPI({ try await $0.fetchTmdbEpisodes(tmdbID: tmdbID, season: season, episodeGroup: nil) }),
       let index = episodeIndex(matching: item, in: list)
     else { return nil }
     return (season, list, index)
   }
 
   private static func episodeMetadata(
-    for item: ServerMediaItem, media: MediaInfo?, on connection: any MediaServerConnection, api: APIService
+    for item: ServerMediaItem, detail: MediaInfo, scope: PlaybackScope
   ) async -> PlaybackMetadata? {
-    guard let detail = await seriesDetail(for: item, media: media, on: connection, api: api) else { return nil }
+    guard let api = scope.apiService else { return nil }
     var metadata = PlaybackMetadata(
       seriesName: detail.title, posterURL: api.getPosterImageUrl(posterPath: detail.poster_path))
-    guard let found = await episodeInSeason(for: item, detail: detail, api: api) else { return metadata }
+    let found = await episodeInSeason(for: item, detail: detail, scope: scope)
+    guard scope.canContinue else { return nil }
+    guard let found else { return metadata }
     let episode = found.list[found.index]
     let still = api.getSeasonPosterURL(posterPath: episode.stillPath, mediaPosterPath: nil)
     metadata = MoviePilotEpisode(episode, season: found.season, index: 0)
@@ -119,17 +147,18 @@ enum PlaybackMetadataLookup {
   }
 
   /// 服务器条目自己（电影、整剧）的 MoviePilot 详情：按条目的外部编号查（TMDB 优先，其次豆瓣）。认不出时 nil。
-  static func mediaDetail(of item: ServerMediaItem, type: String, api: APIService) async -> MediaInfo? {
-    await detail(of: item, type: type, known: nil, api: api)
+  static func mediaDetail(of item: ServerMediaItem, type: String, scope: PlaybackScope) async -> MediaInfo? {
+    await detail(of: item, type: type, known: nil, scope: scope)
   }
 
   /// MoviePilot 详情：详情页给的类型对得上就用它；否则按服务器条目的外部编号查。查到的详情没有标题时当作认不出。
   private static func detail(
-    of item: ServerMediaItem?, type: String, known: MediaInfo?, api: APIService
+    of item: ServerMediaItem?, type: String, known: MediaInfo?, scope: PlaybackScope
   ) async -> MediaInfo? {
+    guard scope.canContinue else { return nil }
     if let known, known.type == type { return known }
     guard let item, let query = lookupMedia(externalIDs: item.externalIDs, type: type),
-      let detail = try? await api.fetchMediaDetail(media: query), trimmedNonEmpty([detail.title]) != nil
+      let detail = try? await scope.withAPI({ try await $0.fetchMediaDetail(media: query) }), trimmedNonEmpty([detail.title]) != nil
     else { return nil }
     return detail
   }

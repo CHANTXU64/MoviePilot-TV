@@ -29,7 +29,6 @@ enum OpenAPIFindingKind: String, Equatable, CaseIterable {
   case unusedEndpoint
   case coverageGap
   case unverifiedSchema
-  case fetchFailed
   case catalogMissing
 }
 
@@ -1387,7 +1386,7 @@ enum OpenAPIContractChecker {
   private static func catalogMatches(method: String, path: String) -> Bool {
     TVAPIContractCatalog.operations.contains {
       $0.method.lowercased() == method.lowercased()
-        && OpenAPIPathIndex.pathsMatch($0.pathTemplate, path)
+        && OpenAPIPathIndex.templatesMatch($0.pathTemplate, path)
     }
   }
 

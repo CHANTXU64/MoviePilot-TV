@@ -480,7 +480,7 @@
 			repositoryURL = "https://github.com/onevcat/Kingfisher.git";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 8.6.2;
+				minimumVersion = 8.17.1;
 			};
 		};
 		7EEC865C2F27CB99001AD31C /* XCRemoteSwiftPackageReference "SwiftDate" */ = {
@@ -504,7 +504,7 @@
 			repositoryURL = "https://github.com/superuser404notfound/AetherEngine";
 			requirement = {
 				kind = exactVersion;
-				version = 7.67.0;
+				version = 7.82.0;
 			};
 		};
 		D1A0B0C02FB0000100000004 /* XCRemoteSwiftPackageReference "MediaAccessibilityKit" */ = {

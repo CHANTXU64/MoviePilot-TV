@@ -9,7 +9,7 @@ final class SystemVersionInfoTests: XCTestCase {
     XCTAssertEqual(AppVersionInfo.displayAppVersion(shortVersion: "   "), "未知")
     XCTAssertEqual(AppVersionInfo.displayAppVersion(shortVersion: nil), "未知")
     XCTAssertEqual(AppVersionInfo.minimumCompatibleMoviePilotVersion, "v2.15.6")
-    XCTAssertEqual(AppVersionInfo.latestCompatibleMoviePilotVersion, "v3.2.9")
+    XCTAssertEqual(AppVersionInfo.latestCompatibleMoviePilotVersion, "v3.3.3")
   }
 
   func testProductionRegistryListsSourceReviewedVersions() {
@@ -20,6 +20,8 @@ final class SystemVersionInfoTests: XCTestCase {
         "v3.0.4", "v3.0.5", "v3.0.7", "v3.0.10", "v3.0.10-1", "v3.1.0", "v3.1.1", "v3.1.2", "v3.1.2-1",
         "v3.1.4", "v3.1.6", "v3.1.7", "v3.1.8", "v3.1.9", "v3.2.0", "v3.2.1", "v3.2.2", "v3.2.3",
         "v3.2.4", "v3.2.5", "v3.2.6", "v3.2.7", "v3.2.8", "v3.2.9",
+        "v3.2.10", "v3.2.11", "v3.2.12", "v3.2.13", "v3.2.14",
+        "v3.2.15", "v3.2.16", "v3.2.17", "v3.2.18", "v3.3.0", "v3.3.1", "v3.3.2", "v3.3.3",
       ]
     )
     for version in BackendCompatibilityRegistry.current.versions {
@@ -87,7 +89,21 @@ final class SystemVersionInfoTests: XCTestCase {
       ("v3.2.6-1", .unregistered), ("v3.2.7", .registered), ("3.2.7", .registered),
       ("v3.2.7-1", .unregistered), ("v3.2.8", .registered), ("3.2.8", .registered),
       ("v3.2.8-1", .unregistered), ("v3.2.9", .registered), ("3.2.9", .registered),
-      ("v3.2.9-1", .newerThanRegistry), ("v3.2.1-beta", .unparseable),
+      ("v3.2.9-1", .unregistered), ("v3.2.10", .registered), ("3.2.10", .registered),
+      ("v3.2.10-1", .unregistered), ("v3.2.11", .registered), ("3.2.11", .registered),
+      ("v3.2.11-1", .unregistered), ("v3.2.12", .registered), ("3.2.12", .registered),
+      ("v3.2.12-1", .unregistered), ("v3.2.13", .registered), ("3.2.13", .registered),
+      ("v3.2.13-1", .unregistered), ("v3.2.14", .registered), ("3.2.14", .registered),
+      ("v3.2.14-1", .unregistered), ("v3.2.15", .registered), ("3.2.15", .registered),
+      ("v3.2.15-1", .unregistered), ("v3.2.16", .registered), ("3.2.16", .registered),
+      ("v3.2.16-1", .unregistered), ("v3.2.17", .registered), ("3.2.17", .registered),
+      ("v3.2.17-1", .unregistered), ("v3.2.18", .registered), ("3.2.18", .registered),
+      ("v3.2.18-1", .unregistered), ("v3.3.0", .registered), ("3.3.0", .registered),
+      ("v3.3.0-1", .unregistered), ("v3.3.1", .registered), ("3.3.1", .registered),
+      ("v3.3.1-1", .unregistered),
+      ("v3.3.2", .registered), ("3.3.2", .registered), ("v3.3.2-1", .unregistered),
+      ("v3.3.3", .registered), ("3.3.3", .registered), ("v3.3.3-1", .newerThanRegistry),
+      ("v3.2.1-beta", .unparseable),
       ("v4.0.0", .newerThanRegistry),
     ]
     for (version, status) in cases {
@@ -95,81 +111,44 @@ final class SystemVersionInfoTests: XCTestCase {
     }
   }
 
-  func testWarningsExplainEachReason() throws {
+  func testWarningOnlyCoversBelowMinimumBackend() throws {
     let below = try XCTUnwrap(BackendVersionWarning(backendVersion: "v2.15.5"))
     XCTAssertEqual(below.title, "MoviePilot 后端版本过低")
-    XCTAssertTrue(below.message.contains("当前后端版本：v2.15.5"))
-    XCTAssertTrue(below.message.contains("最早兼容 v2.15.6"))
-
-    let unregistered = try XCTUnwrap(BackendVersionWarning(backendVersion: "v3.0.8"))
-    XCTAssertEqual(unregistered.title, "兼容性尚未验证")
     XCTAssertEqual(
-      unregistered.message,
-      "当前后端版本：v3.0.8\n已兼容的版本：v3.0.10...v3.2.9"
+      below.message,
+      "当前后端版本：v2.15.5\nMoviePilot-TV 最早兼容 v2.15.6，低版本后端可能出现功能异常，建议升级后端。"
     )
 
-    let newer = try XCTUnwrap(BackendVersionWarning(backendVersion: "v3.2.10"))
-    XCTAssertEqual(newer.title, "MoviePilot 后端版本较新")
-    XCTAssertEqual(newer.message, "当前后端版本：v3.2.10\n已兼容的版本：v2.15.6...v3.2.9")
-
-    let unparseable = try XCTUnwrap(BackendVersionWarning(backendVersion: "v3.0.10-1-beta"))
-    XCTAssertEqual(unparseable.title, "无法确认 MoviePilot 后端版本")
-    XCTAssertTrue(unparseable.message.contains("当前后端版本：v3.0.10-1-beta"))
-    XCTAssertTrue(unparseable.message.contains("无法识别该版本号"))
-    let missing = try XCTUnwrap(BackendVersionWarning(backendVersion: nil))
-    XCTAssertTrue(missing.message.contains("当前后端版本：无法确认"))
-    XCTAssertTrue(missing.message.contains("未取得后端版本号"))
-
-    for warning in [below, unregistered, newer, unparseable, missing] {
-      XCTAssertFalse(warning.message.contains("仍可继续使用"))
-      XCTAssertFalse(warning.message.contains("可留意 MoviePilot-TV 更新"))
-      XCTAssertFalse(warning.message.contains("实测"))
+    for version in ["v3.0.8", "v3.2.14-1", "v4.0.0", "v3.2.1-beta", "v3.0.10-1-beta"] {
+      XCTAssertNil(BackendVersionWarning(backendVersion: version), "\(version) 不应弹窗")
     }
-    for warning in [unparseable, missing] {
-      XCTAssertTrue(warning.message.hasSuffix("已兼容的版本：v2.15.6...v3.2.9"))
-    }
+    XCTAssertNil(BackendVersionWarning(backendVersion: nil), "读不出版本号不弹窗")
+    XCTAssertNil(BackendVersionWarning(backendVersion: "   "), "空版本号不弹窗")
   }
 
-  func testUnverifiedWarningSelectsNearestHigherVersionUsingNumericHotfixOrder() throws {
-    let registry = BackendCompatibilityRegistry(
-      versions: ["v3.1.4", "v3.0.10-10", "v3.0.4", "v3.0.10", "v3.0.10-1", "v3.1.0"]
-        .map { MoviePilotVersion($0)! }
-    )
-    for (version, nextVersion) in [
-      ("v3.0.9", "v3.0.10"),
-      ("v3.0.10-2", "v3.0.10-10"),
-      ("v3.0.10-11", "v3.1.0"),
-    ] {
-      let warning = try XCTUnwrap(BackendVersionWarning(backendVersion: version, registry: registry))
-      XCTAssertEqual(
-        warning.message,
-        "当前后端版本：\(version)\n已兼容的版本：\(nextVersion)...v3.1.4"
-      )
-    }
-  }
-
-  func testUnverifiedWarningListsLatestVersionOnceWhenItIsAlsoNearestHigherVersion() throws {
-    let registry = BackendCompatibilityTestFixtures.registry(extraVersions: ["v3.1.4"])
-    let warning = try XCTUnwrap(
-      BackendVersionWarning(backendVersion: " v3.1.3\n", registry: registry)
-    )
+  func testStatusLineOnlyReportsActionableBackendStates() {
+    XCTAssertNil(BackendVersionStatusText.line(for: "v3.2.14"))
+    XCTAssertNil(BackendVersionStatusText.line(for: nil))
+    XCTAssertNil(BackendVersionStatusText.line(for: "   "))
+    XCTAssertEqual(BackendVersionStatusText.line(for: "v9.9.9"),
+      "当前连接的是较新的 MoviePilot v9.9.9，可能有兼容性问题")
+    XCTAssertEqual(BackendVersionStatusText.line(for: "v3.0.8"),
+      "当前连接的 MoviePilot v3.0.8 未经测试，可能有兼容性问题")
     XCTAssertEqual(
-      warning.message,
-      "当前后端版本：v3.1.3\n已兼容的版本：v3.1.4"
-    )
+      BackendVersionStatusText.line(for: " 2.15.5 "),
+      "当前连接的 MoviePilot v2.15.5 版本过低，可能有兼容性问题，建议升级")
+    XCTAssertEqual(BackendVersionStatusText.line(for: "v3.2.1-beta"),
+      "无法识别当前连接的 MoviePilot 版本，可能有兼容性问题")
   }
 
   func testAcknowledgementIdentityOnlyDependsOnBackendVersion() throws {
     let small = BackendCompatibilityTestFixtures.registry()
     let grown = BackendCompatibilityTestFixtures.registry(extraVersions: ["v3.0.7", "v3.1.0"])
-    let warning = try XCTUnwrap(BackendVersionWarning(backendVersion: "v3.0.9", registry: small))
+    let warning = try XCTUnwrap(BackendVersionWarning(backendVersion: "v3.0.3", registry: small))
     // 新增其他兼容版本或修改提示文字，不能让同一后端版本的已确认提示重新出现。
-    XCTAssertEqual(warning.id, BackendVersionWarning(backendVersion: "v3.0.9", registry: grown)?.id)
-    XCTAssertEqual(warning.id, BackendVersionWarning(backendVersion: " 3.0.9 ", registry: small)?.id)
-    XCTAssertNotEqual(warning.id, BackendVersionWarning(backendVersion: "v3.0.8", registry: small)?.id)
-    XCTAssertEqual(
-      BackendVersionWarning(backendVersion: "v3.0.10-1-beta", registry: small)?.id, "v3.0.10-1-beta")
-    XCTAssertEqual(BackendVersionWarning(backendVersion: nil, registry: small)?.id, "unknown")
+    XCTAssertEqual(warning.id, BackendVersionWarning(backendVersion: "v3.0.3", registry: grown)?.id)
+    XCTAssertEqual(warning.id, BackendVersionWarning(backendVersion: " 3.0.3 ", registry: small)?.id)
+    XCTAssertNotEqual(warning.id, BackendVersionWarning(backendVersion: "v3.0.2", registry: small)?.id)
   }
 
   func testAppVersionComparisonAcceptsTwoComponentVersions() {

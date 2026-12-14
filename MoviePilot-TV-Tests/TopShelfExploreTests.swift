@@ -85,7 +85,7 @@ final class TopShelfExploreTests: XCTestCase {
     saved.tmdbGenre = "18"
     saved.tmdbSortBy = "vote_average.desc"
     manager.select(TopShelfSelection(exploration: saved))
-    let draft = ExploreViewModel(apiService: service, configuration: saved, loadsResults: false)
+    let draft = ExploreViewModel(apiService: service, configuration: saved, sourcePolicy: .topShelf)
     let genre = try XCTUnwrap(draft.settingsFields.first { $0.id == "genre" })
     genre.value.wrappedValue = .string("35")
     try await Task.sleep(for: .milliseconds(150))
@@ -115,7 +115,7 @@ final class TopShelfExploreTests: XCTestCase {
   func testSavedMissingPluginRetainsItsFieldsAndDoesNotSwitchSource() async throws {
     var saved = ExploreConfiguration(source: custom)
     saved.pluginFilterValues = ["opaque": .string("不在当前选项内"), "rating": .int(7)]
-    let draft = ExploreViewModel(apiService: service, configuration: saved, loadsResults: false)
+    let draft = ExploreViewModel(apiService: service, configuration: saved, sourcePolicy: .topShelf)
     await draft.refreshSources()
     XCTAssertEqual(draft.configuration, saved)
     XCTAssertTrue(draft.availableSources.contains { $0.id == custom.id })
@@ -146,7 +146,7 @@ final class TopShelfExploreTests: XCTestCase {
       ], filter_ui: ui, depends: ["company": ["category"]]
     )
     TopShelfExploreURLProtocol.setSources([latest])
-    let draft = ExploreViewModel(apiService: service, configuration: saved, loadsResults: false)
+    let draft = ExploreViewModel(apiService: service, configuration: saved, sourcePolicy: .topShelf)
     await draft.refreshSources()
     XCTAssertEqual(draft.selectedSource, .custom(latest))
     XCTAssertEqual(draft.pluginFilterControls.first?.label, "新版分类")
@@ -212,7 +212,7 @@ final class TopShelfExploreTests: XCTestCase {
         ],
         filter_ui: ui, depends: ["company": ["country"]]))
     let draft = ExploreViewModel(
-      apiService: service, configuration: ExploreConfiguration(source: source), loadsResults: false)
+      apiService: service, configuration: ExploreConfiguration(source: source), sourcePolicy: .topShelf)
     try XCTUnwrap(draft.settingsFields.first { $0.id == "country" }).value.wrappedValue = .string(
       "jpn")
     XCTAssertEqual(draft.pluginFilterValues["company"], .null)
@@ -221,7 +221,7 @@ final class TopShelfExploreTests: XCTestCase {
     genre.value.wrappedValue = .array([])
     let saved = try JSONDecoder().decode(
       ExploreConfiguration.self, from: JSONEncoder().encode(draft.configuration))
-    let reopened = ExploreViewModel(apiService: service, configuration: saved, loadsResults: false)
+    let reopened = ExploreViewModel(apiService: service, configuration: saved, sourcePolicy: .topShelf)
     XCTAssertEqual(reopened.pluginFilterValues["genres"], .array([]))
     XCTAssertEqual(reopened.pluginFilterValues["company"], .null)
     XCTAssertFalse(reopened.buildApiPath().contains("company="))

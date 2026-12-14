@@ -175,7 +175,11 @@ final class DynamicSourceBehaviorTests: XCTestCase {
           "let navigationSource = navigationCoordinator.sourceToken()",
           "let loadingPosterURL = item.imageURLs().image",
           "Task {",
-          "navigationCoordinator.push(target, loadingPosterURL: loadingPosterURL, ifCurrent: navigationSource)",
+          "case .detail(let target):",
+          "navigationCoordinator.push(",
+          "target, loadingPosterURL: loadingPosterURL,",
+          "ifCurrent: navigationSource)",
+          "case .play(let target):",
         ]
       )
     )
@@ -207,7 +211,7 @@ final class DynamicSourceBehaviorTests: XCTestCase {
         subscriptionsSource,
         [
           "private func navigateToDetail(for subscribe: Subscribe)",
-          "navigationCoordinator.push(",
+          "mediaActionHandler.openMediaDetail(",
           "subscribe.navigationMediaInfo()",
           "loadingPosterURL: subscribe.imageURLs.poster",
         ]
@@ -224,7 +228,8 @@ final class DynamicSourceBehaviorTests: XCTestCase {
     let cardSource = try source("MoviePilot-TV/Views/Components/MediaCard.swift")
 
     XCTAssertTrue(lifecycleSource.contains("let loadingPosterURL: URL?"))
-    XCTAssertTrue(destinationSource.contains("loadingPosterURL: entry.loadingPosterURL"))
+    XCTAssertTrue(lifecycleSource.contains("let entryPoster = entry.loadingPosterURL ?? images.poster"))
+    XCTAssertTrue(destinationSource.contains("previewPosterURL: entry.loadingPosterURL"))
     XCTAssertFalse(actionSource.contains("MediaCardTransition.loadingPosterURL"))
     XCTAssertFalse(cardSource.contains("enum MediaCardTransition"))
   }
@@ -236,7 +241,7 @@ final class DynamicSourceBehaviorTests: XCTestCase {
     )
     let prefetchEnd = try XCTUnwrap(
       preloaderSource.range(
-        of: "private func retrieveHeroImage(_ url: URL, fallbackURL: URL?)",
+        of: "private func retrieveHeroImage(_ url: URL, fallbackURL: URL?",
         range: prefetchStart.upperBound..<preloaderSource.endIndex
       )
     )
@@ -980,7 +985,8 @@ final class DynamicSourceBehaviorTests: XCTestCase {
     XCTAssertFalse(exploreView.contains("customFocusedIndex"))
     XCTAssertTrue(exploreView.contains("case .custom: 0"))
     XCTAssertTrue(
-      exploreView.contains(".focusable(hasFocusableFilters && focusedPickerIndex == nil)")
+      exploreView.contains(
+        "isEnabled: hasFocusableFilters && focusedPickerIndex == nil && !isSaveDefaultFocused,")
     )
 
     try assertDiscoveryGuardPrecedesFetch(
@@ -1021,7 +1027,7 @@ final class DynamicSourceBehaviorTests: XCTestCase {
     let mediaDestination = try XCTUnwrap(
       destinationSource.range(of: "MediaDetailContainerView(")
     )
-    XCTAssertTrue(destinationSource.contains("if let collectionID = media.collection_id"))
+    XCTAssertTrue(destinationSource.contains("if let collectionID = routeMedia.collection_id"))
     XCTAssertLessThan(collectionDestination.lowerBound, mediaDestination.lowerBound)
   }
 

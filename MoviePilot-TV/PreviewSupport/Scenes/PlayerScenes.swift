@@ -168,14 +168,13 @@ enum UIPreviewScenesPlayer {
         scene(
           id: "player.speed",
           title: "播放速度",
-          note: "倍速调整面板（真实 PlaybackAdjustmentSupplement.playbackSpeed）：当前 1.25×，预设 0.5×–2×，作用于假会话的播放速率。",
+          note: "倍速已是工具栏「…」里的原生菜单（PlaybackRateMenu，0.5×–2×）：原生菜单需手动展开，本场景把焦点停在「…」按钮，假会话速率为 1.25×。",
           configuration: {
             var value = UIPlayerPreviewConfiguration.playing
             value.rate = 1.25
-            value.guest = .playbackSpeed
+            value.focusAction = toolbarMenuFocusAction
             return value
-          }(),
-          behaviors: [UIPreviewBehaviorKey.playerSpeed: .data]
+          }()
         ),
         scene(
           id: "player.ended",
@@ -506,26 +505,24 @@ enum UIPreviewScenesPlayer {
       scene(
         id: "player.rateSlow",
         title: "倍速 · 0.5×",
-        note: "播放速度 0.5×：直接打开倍速调整面板，滑块与预设停在最慢档，修改只写入假会话的 rate，不调用 mpv。",
+        note: "播放速度 0.5×（原生菜单最慢一档）：菜单需手动展开，本场景把焦点停在「…」按钮，假会话速率为 0.5×，只写入 rate，不调用 mpv。",
         configuration: {
           var value = UIPlayerPreviewConfiguration.playing
           value.rate = 0.5
-          value.guest = .playbackSpeed
+          value.focusAction = toolbarMenuFocusAction
           return value
-        }(),
-        behaviors: [UIPreviewBehaviorKey.playerSpeed: .data]
+        }()
       ),
       scene(
         id: "player.rateFast",
         title: "倍速 · 2.0×",
-        note: "播放速度 2.0×：打开倍速调整面板，检查最右侧预设与数值格式；修改只写入假会话的 rate。",
+        note: "播放速度 2.0×（原生菜单最快一档）：菜单需手动展开，本场景把焦点停在「…」按钮，假会话速率为 2.0×。",
         configuration: {
           var value = UIPlayerPreviewConfiguration.playing
           value.rate = 2.0
-          value.guest = .playbackSpeed
+          value.focusAction = toolbarMenuFocusAction
           return value
-        }(),
-        behaviors: [UIPreviewBehaviorKey.playerSpeed: .data]
+        }()
       ),
       scene(
         id: "player.subtitleOffsetExtreme",
@@ -665,9 +662,6 @@ final class UIPlayerPreviewBox {
         viewState.presentGuestSupplement(PlaybackAdjustmentSupplement.subtitleOffset)
       case .audioOffset:
         viewState.presentGuestSupplement(PlaybackAdjustmentSupplement.audioOffset)
-      case .playbackSpeed:
-        let range = session.player?.supportedRates ?? (0.5...2.0)
-        viewState.presentGuestSupplement(PlaybackAdjustmentSupplement.playbackSpeed(range: range))
       }
     }
 

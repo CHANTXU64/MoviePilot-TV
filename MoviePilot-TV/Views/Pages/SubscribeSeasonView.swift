@@ -173,18 +173,16 @@ struct SubscribeSeasonContentView: View {
       isPresented: Binding(
         get: { viewModel.showUnsubscribeConfirm != nil },
         set: { if !$0 { viewModel.showUnsubscribeConfirm = nil } }
-      )
-    ) {
+      ),
+      // 按钮拿到的是打开确认框时的那一份：点按时确认框可能已经先把状态清掉了。
+      presenting: viewModel.showUnsubscribeConfirm
+    ) { confirmed in
       Button("取消", role: .cancel) {}
       Button(SubscriptionCancelConfirmation.confirmButtonTitle, role: .destructive) {
-        if let season = viewModel.showUnsubscribeConfirm {
-          Task { await viewModel.unsubscribeSeason(season) }
-        }
+        Task { await viewModel.unsubscribeSeason(confirmed) }
       }
-    } message: {
-      if let season = viewModel.showUnsubscribeConfirm {
-        Text(viewModel.unsubscribeConfirmationMessage(for: season))
-      }
+    } message: { confirmed in
+      Text(viewModel.unsubscribeConfirmationMessage(for: confirmed))
     }
     .episodeTrialNotice(
       isPresented: Binding(
@@ -211,6 +209,7 @@ struct SubscribeSeasonContentView: View {
       }
     }
     .task { await viewModel.followEpisodeTrials() }
+    .task { await viewModel.followEpisodeTrialReadiness() }
     .onChange(of: viewModel.errorMessage) { _, newValue in
       if let message = newValue {
         notificationManager.show(message: message, type: .error)
@@ -297,6 +296,17 @@ struct SubscribeSeasonContentView: View {
       }
   }
 
+  /// 行头右边有没有控件：剧集组菜单（含读取失败的重试）或超过 10 季的「展开」。
+  private var shelfHeaderHasControls: Bool {
+    episodeGroupMenu.isVisible || viewModel.seasonInfos.count > 10
+  }
+
+  /// 控件不上移，聚焦的海报长高后靠这段留白隔开；只有文字标题时标题自己上移，不用补。
+  private var headerControlClearance: CGFloat {
+    guard shelfHeaderHasControls else { return 0 }
+    return PosterCardFocus.extraTopClearance(forImageSize: MediaCard.defaultPosterSize, existingInset: 25)
+  }
+
   @ViewBuilder
   private var shelfHeader: some View {
     if let title {
@@ -315,11 +325,11 @@ struct SubscribeSeasonContentView: View {
             Button("展开") { onMoreTapped?() }
           }
         }
-        .focusLiftHeaderPart()
       }
       .padding(.horizontal, 89)
+      .padding(.bottom, headerControlClearance)
 
-      if episodeGroupMenu.isVisible || viewModel.seasonInfos.count > 10 {
+      if shelfHeaderHasControls {
         content.focusSection()
       } else {
         content

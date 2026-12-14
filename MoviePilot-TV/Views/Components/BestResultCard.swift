@@ -6,19 +6,9 @@ struct BestResultCard: View {
   /// 第二行信息的统一写法，两处结果列表都用它。
   static func mediaSubtitle(for media: MediaInfo) -> String {
     let type = media.subscribeShare != nil ? "订阅分享" : media.type
-    return [type, media.year, sourceTitle(for: media.source)]
+    return [type, media.year, MediaMetadataText.sourceTitle(for: media.source)]
       .compactMap { MediaIdentifier.normalizedString($0) }
       .joined(separator: " · ")
-  }
-
-  static func sourceTitle(for source: String?) -> String? {
-    switch source {
-    case "themoviedb": "TMDB"
-    case "douban": "豆瓣"
-    case "bangumi": "Bangumi"
-    case "anilist": "AniList"
-    default: source
-    }
   }
 
   let title: String
@@ -77,7 +67,7 @@ struct BestResultCard: View {
       .padding(20)
       .frame(width: 500, alignment: .leading)
     }
-    .buttonStyle(TextCardButtonStyle())
+    .buttonStyle(TextCardButtonStyle(emphasizesFocus: true))
     .focused($isFocused)
     .frame(width: 500, height: 190)
     .animation(.easeInOut(duration: 0.2), value: isFocused)

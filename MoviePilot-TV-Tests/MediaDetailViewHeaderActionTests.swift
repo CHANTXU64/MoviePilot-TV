@@ -21,6 +21,77 @@ private func restoreDetailSearchDefaultsArray(_ value: [Any]?, forKey key: Strin
 }
 
 final class MediaDetailViewHeaderActionTests: XCTestCase {
+  /// Hero「TMDB」的选择顺序：完整详情有编号用完整详情；否则卡片有编号用卡片；
+  /// 两边都没有则仍用完整详情（按完整详情的片名识别）。
+  @MainActor
+  func testHeroTMDBTargetMediaSelectionOrder() {
+    let detailWithID = MediaInfo(
+      tmdb_id: 456, title: "完整详情", type: "电视剧")
+    let cardWithID = MediaInfo(tmdb_id: 789, title: "卡片", type: "电视剧")
+    XCTAssertEqual(
+      MediaDetailView.heroTMDBTargetMedia(detail: detailWithID, card: cardWithID).tmdb_id, 456)
+
+    let detailWithoutID = MediaInfo(title: "完整详情", type: "电视剧")
+    XCTAssertEqual(
+      MediaDetailView.heroTMDBTargetMedia(detail: detailWithoutID, card: cardWithID).tmdb_id, 789)
+
+    let cardWithoutID = MediaInfo(title: "卡片", type: "电视剧")
+    let selected = MediaDetailView.heroTMDBTargetMedia(
+      detail: detailWithoutID, card: cardWithoutID)
+    XCTAssertEqual(selected.title, "完整详情")
+    XCTAssertNil(selected.tmdb_id)
+  }
+
+  /// 预载名称目标不能压过完整详情里的有效编号。
+  @MainActor
+  func testPreloadedNameTargetDoesNotOverrideFullDetailID() {
+    let fullDetail = MediaInfo(
+      tmdb_id: 456, title: "完整详情", type: "电视剧")
+    let nameTarget = MediaInfo(
+      tmdb_id: 209867, title: "名称识别", type: "电视剧")
+
+    XCTAssertNil(
+      MediaDetailView.heroPreloadedJumpTarget(
+        preloadedTarget: nameTarget, isBackendConfirmed: false, targetMedia: fullDetail))
+  }
+
+  /// 插件映射按设计不带来源信息，但它是后端确认的目标：照样复用，确认的季号保留。
+  @MainActor
+  func testHeroReusesBackendConfirmedPluginTargetWithoutRouteOrigin() {
+    let fullDetail = MediaInfo(
+      tmdb_id: 456, mediaid_prefix: "myplugin", media_id: "x-1", title: "插件剧", type: "电视剧")
+    var preloaded = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "映射目标", type: "电视剧", season: 3)
+    preloaded.tmdbSeasonHint = 3
+
+    let reused = MediaDetailView.heroPreloadedJumpTarget(
+      preloadedTarget: preloaded, isBackendConfirmed: true, targetMedia: fullDetail)
+
+    XCTAssertEqual(reused?.tmdbSeasonHint, 3)
+    XCTAssertNil(reused?.tmdbRouteOrigin)
+  }
+
+  /// 预载已有带来源的映射目标时，Hero 直接复用，不再重新识别。
+  @MainActor
+  func testHeroPreloadedMappingTargetIsReused() {
+    let targetMedia = MediaInfo(
+      douban_id: "123", source: "douban", media_id: "123",
+      title: "卡片", type: "电视剧")
+    var preloaded = MediaInfo(
+      tmdb_id: 456, source: "themoviedb", title: "映射目标", type: "电视剧", season: 3)
+    preloaded.tmdbSeasonHint = 3
+    preloaded.tmdbRouteOrigin = TMDBRouteOrigin(
+      source: "douban", mediaID: "123", sourceType: "tv", tmdbID: 456,
+      tmdbType: "tv", tmdbSeason: 3)
+
+    let reused = MediaDetailView.heroPreloadedJumpTarget(
+      preloadedTarget: preloaded, isBackendConfirmed: true, targetMedia: targetMedia)
+
+    XCTAssertEqual(reused?.id, preloaded.id)
+    XCTAssertEqual(reused?.tmdbRouteOrigin?.source, "douban")
+    XCTAssertEqual(reused?.tmdbSeasonHint, preloaded.tmdbSeasonHint)
+  }
+
   @MainActor
   func testMediaDetailViewModelForwardsSiteFilterChangesToParent() {
     let sharedService = APIService.shared
@@ -213,34 +284,6 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
       URL(string: "http://moviepilot.local/api/v1/system/cache/image?url=https%3A%2F%2Fexample.com%2Fposter.jpg")
     )
     XCTAssertTrue(viewModel.isUsingPosterAsBackdrop)
-    XCTAssertEqual(
-      viewModel.backgroundFallbackUrl,
-      URL(string: "http://moviepilot.local/api/v1/system/cache/image?url=https%3A%2F%2Fexample.com%2Fposter.jpg")
-    )
-  }
-
-  @MainActor
-  func testPosterBackgroundFailureSwitchesToOriginalPosterOnce() throws {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
-    sharedService.baseURLForTesting = "http://moviepilot.local"
-    sharedService.useImageCache = true
-
-    let detail = MediaInfo(
-      title: "Poster fallback",
-      poster_path: "https://image.tmdb.org/t/p/original/poster.jpg",
-      backdrop_path: nil
-    )
-    let viewModel = MediaDetailViewModel(detail: detail)
-    let primary = try XCTUnwrap(viewModel.backgroundUrl)
-    let fallback = try XCTUnwrap(viewModel.backgroundFallbackUrl)
-    XCTAssertNotEqual(primary, fallback)
-
-    viewModel.useBackgroundFallback(afterFailing: primary)
-
-    XCTAssertEqual(viewModel.backgroundUrl, fallback)
-    XCTAssertNil(viewModel.backgroundFallbackUrl)
   }
 
   @MainActor
@@ -318,10 +361,10 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
     )
   }
 
+  /// 剧集详情页取消只按条目自己的身份找订阅（关闭跨来源视频元数据兜底），归属确认后按这个身份删除、不带季号；
+  /// 预载里片名识别猜出的 TMDB 编号不拿来查，也不拿来删。
   @MainActor
-  func testHeaderUnsubscribeConfirmationWarnsWhenFallbackTMDBDeleteAffectsMultipleSeasons()
-    async throws
-  {
+  func testCancelSubscriptionUsesOnlyOwnIdentityWithoutSeason() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
 
@@ -330,99 +373,13 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
     defer { snapshot.restore(to: service) }
 
     await DetailHeaderSubscriptionURLProtocol.stub.reset()
-    await DetailHeaderSubscriptionURLProtocol.stub.setSubscriptionSnapshot([
-      Subscribe(id: 7001, name: "详情页取消订阅", type: "电视剧", season: 1, tmdbid: 998_877),
-      Subscribe(id: 7002, name: "详情页取消订阅", type: "电视剧", season: 2, tmdbid: 998_877),
-    ])
-    service.baseURLForTesting = "http://detail-header-subscription-tests.local"
-    configureDetailHeaderSubscriptionAccess(service)
-
-    let detail = MediaInfo(
-      douban_id: "detail-header-douban",
-      title: "详情页取消订阅",
-      type: "电视剧",
-      season: 1
-    )
-    let preloadTask = MediaPreloadTask(partialMedia: detail, apiService: service)
-    preloadTask.tmdbId = 998_877
-    preloadTask.isSubscribed = true
-
-    let viewModel = MediaDetailViewModel(detail: detail, apiService: service)
-    viewModel.preloadTask = preloadTask
-
-    let message = await viewModel.headerUnsubscribeConfirmationMessage()
-
-    XCTAssertEqual(
-      message,
-      "是否取消《详情页取消订阅》订阅？\n\n当前内容匹配到 TMDB 下多个分季订阅：第 1、2 季。确认后会一并取消。"
-    )
-  }
-
-  @MainActor
-  func testHeaderUnsubscribeConfirmationCountsSubscriptionsMatchedByFallbackMediaId()
-    async throws
-  {
-    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
-    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
-
-    let service = APIService.isolatedTestingInstance()
-    let snapshot = DetailHeaderSubscriptionServiceSnapshot.capture(service: service)
-    defer { snapshot.restore(to: service) }
-
-    await DetailHeaderSubscriptionURLProtocol.stub.reset()
-    await DetailHeaderSubscriptionURLProtocol.stub.setSubscriptionSnapshot([
-      Subscribe(id: 7101, name: "详情页取消订阅", type: "电视剧", season: 1, tmdbid: 998_877),
-      Subscribe(
-        id: 7102,
-        name: "详情页取消订阅",
-        type: "电视剧",
-        season: 2,
-        tmdbid: 0,
-        mediaid: "tmdb:998877"
-      ),
-    ])
-    service.baseURLForTesting = "http://detail-header-subscription-tests.local"
-    configureDetailHeaderSubscriptionAccess(service)
-
-    let detail = MediaInfo(
-      douban_id: "detail-header-douban",
-      title: "详情页取消订阅",
-      type: "电视剧",
-      season: 1
-    )
-    let preloadTask = MediaPreloadTask(partialMedia: detail, apiService: service)
-    preloadTask.tmdbId = 998_877
-    preloadTask.isSubscribed = true
-
-    let viewModel = MediaDetailViewModel(detail: detail, apiService: service)
-    viewModel.preloadTask = preloadTask
-
-    let message = await viewModel.headerUnsubscribeConfirmationMessage()
-
-    XCTAssertEqual(
-      message,
-      "是否取消《详情页取消订阅》订阅？\n\n当前内容匹配到 TMDB 下多个分季订阅：第 1、2 季。确认后会一并取消。"
-    )
-  }
-
-  @MainActor
-  func testCancelSubscriptionDeletesResolvedFallbackMediaWithoutSeason() async throws {
-    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
-    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
-
-    let service = APIService.isolatedTestingInstance()
-    let snapshot = DetailHeaderSubscriptionServiceSnapshot.capture(service: service)
-    defer { snapshot.restore(to: service) }
-
-    await DetailHeaderSubscriptionURLProtocol.stub.reset()
-    await DetailHeaderSubscriptionURLProtocol.stub.setMinimalSubscriptionPayload(tmdbId: 998_877)
     service.baseURLForTesting = "http://detail-header-subscription-tests.local"
     configureDetailHeaderSubscriptionAccess(service)
     // 按媒体删除订阅要求已读到后端版本；版本未知时会被拒绝。
     service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
 
     let detail = MediaInfo(
-      douban_id: "detail-header-douban",
+      douban_id: "detail-header-title-fallback-douban",
       title: "详情页取消订阅",
       type: "电视剧",
       year: "2026"
@@ -439,15 +396,16 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
     let deletedSubscriptionIDs = await DetailHeaderSubscriptionURLProtocol.stub.deletedSubscriptionIDs()
     let deletedMediaRequests = await DetailHeaderSubscriptionURLProtocol.stub.deletedMediaRequests()
     let lookupQueries = await DetailHeaderSubscriptionURLProtocol.stub.lookupQueries(
-      mediaId: "detail-header-douban"
+      mediaId: "detail-header-title-fallback-douban"
     )
-    let fallbackLookupQueries = await DetailHeaderSubscriptionURLProtocol.stub.lookupQueries(
-      mediaId: "998877"
+    let guessedLookupCount = await DetailHeaderSubscriptionURLProtocol.stub.lookupRequestCount(
+      tmdbId: 998_877
     )
 
     XCTAssertEqual(deletedSubscriptionIDs, [])
-    XCTAssertEqual(deletedMediaRequests.map(\.path), ["/api/v1/subscribe/media/998877"])
-    XCTAssertEqual(deletedMediaRequests.map(\.query), ["media_source=themoviedb"])
+    XCTAssertEqual(
+      deletedMediaRequests.map(\.path), ["/api/v1/subscribe/media/detail-header-title-fallback-douban"])
+    XCTAssertEqual(deletedMediaRequests.map(\.query), ["media_source=douban"])
     XCTAssertTrue(
       lookupQueries.contains {
         $0["media_source"] == "douban"
@@ -457,14 +415,47 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
       },
       "详情页取消定位必须关闭跨来源视频元数据兜底"
     )
-    XCTAssertTrue(
-      fallbackLookupQueries.contains {
-        $0["media_source"] == "themoviedb"
-          && $0["year"] == nil
-          && $0["mtype"] == nil
-      },
-      "详情页 TMDB fallback 取消定位也必须保持精确身份查询"
+    XCTAssertEqual(guessedLookupCount, 0, "片名猜出的编号不拿来查订阅")
+  }
+
+  /// 带确认框的取消同样只按条目自己的身份：确认框和删除用的是同一个身份，片名猜出的编号两边都不用。
+  @MainActor
+  func testConfirmedCancellationDoesNotFallBackToRecognizedTmdbId() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DetailHeaderSubscriptionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await DetailHeaderSubscriptionURLProtocol.stub.reset()
+    await DetailHeaderSubscriptionURLProtocol.stub.setMinimalSubscriptionPayload(tmdbId: 998_877)
+    service.baseURLForTesting = "http://detail-header-subscription-tests.local"
+    configureDetailHeaderSubscriptionAccess(service)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+
+    let detail = MediaInfo(
+      douban_id: "detail-header-douban",
+      title: "详情页取消订阅",
+      type: "电视剧",
+      year: "2026"
     )
+    let preloadTask = MediaPreloadTask(partialMedia: detail, apiService: service)
+    preloadTask.tmdbId = 998_877
+    preloadTask.isSubscribed = true
+    let viewModel = MediaDetailViewModel(detail: detail, apiService: service)
+    viewModel.preloadTask = preloadTask
+
+    let confirmation = MediaDetailViewModel.UnsubscribeConfirmation(
+      message: "是否取消《详情页取消订阅》订阅？", subscriptionID: nil, snapshot: service.sessionSnapshot())
+    await viewModel.cancelSubscription(confirmation: confirmation)
+
+    let deletedMediaRequests = await DetailHeaderSubscriptionURLProtocol.stub.deletedMediaRequests()
+    let fallbackLookupCount = await DetailHeaderSubscriptionURLProtocol.stub.lookupRequestCount(
+      tmdbId: 998_877
+    )
+    XCTAssertTrue(deletedMediaRequests.isEmpty)
+    XCTAssertEqual(fallbackLookupCount, 0)
   }
 
   /// 电影名称识别出的编号可能是同名同年的另一部：详情页取消不按它查找，也不按它删除。
@@ -583,60 +574,6 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
     XCTAssertTrue(deletedMediaRequests.isEmpty)
   }
 
-  @MainActor
-  func testHeaderUnsubscribeWarningStopsAfterAccountSwitchDuringSubscriptionSnapshot()
-    async throws
-  {
-    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
-    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
-
-    let sharedService = APIService.shared
-    let persistenceSnapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { persistenceSnapshot.restore(to: sharedService) }
-    let service = APIService.isolatedTestingInstance()
-
-    await DetailHeaderSubscriptionURLProtocol.stub.reset()
-    await DetailHeaderSubscriptionURLProtocol.stub.setSubscriptionSnapshot([
-      Subscribe(id: 7001, name: "切号警告", type: "电视剧", season: 1, tmdbid: 998_877),
-      Subscribe(id: 7002, name: "切号警告", type: "电视剧", season: 2, tmdbid: 998_877),
-    ])
-    let gate = DetailHeaderSubscriptionAsyncGate()
-    await DetailHeaderSubscriptionURLProtocol.stub.setSubscriptionSnapshotGate(gate)
-    service.replaceSessionForTesting(
-      baseURL: "http://detail-header-subscription-tests.local",
-      token: "account-a-token",
-      currentUser: detailHeaderSubscriptionToken(userID: 1, accessToken: "account-a-token")
-    )
-
-    let detail = MediaInfo(
-      douban_id: "detail-header-douban",
-      title: "切号警告",
-      type: "电视剧",
-      season: 1
-    )
-    let preloadTask = MediaPreloadTask(partialMedia: detail, apiService: service)
-    preloadTask.tmdbId = 998_877
-    let viewModel = MediaDetailViewModel(detail: detail, apiService: service)
-    viewModel.preloadTask = preloadTask
-
-    let warningTask = Task { @MainActor in
-      await viewModel.headerUnsubscribeConfirmationMessage()
-    }
-    await gate.waitForWaiter()
-    service.replaceSessionForTesting(
-      baseURL: "http://detail-header-subscription-tests.local",
-      token: "account-b-token",
-      currentUser: detailHeaderSubscriptionToken(userID: 2, accessToken: "account-b-token")
-    )
-    await gate.open()
-
-    let message = await warningTask.value
-    let snapshotRequestCount =
-      await DetailHeaderSubscriptionURLProtocol.stub.subscriptionSnapshotRequestCount()
-    XCTAssertEqual(message, "是否取消《切号警告》订阅？")
-    XCTAssertEqual(snapshotRequestCount, 1)
-  }
-
   /// 响应里回显的身份不再是删除目标：清单要求删除键取自当前媒体自身的身份，
   /// lookup 只用于确认“这个身份下确实有订阅”。v3 后端按身份过滤，回显身份恒等于查询身份。
   @MainActor
@@ -678,8 +615,9 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
     XCTAssertEqual(preloadTask.isSubscribed, false)
   }
 
+  /// 条目自己的身份查到订阅、但归属没确认（最小响应）：按查到的订阅编号删除，不改用片名猜出的编号。
   @MainActor
-  func testCancelSubscriptionContinuesFallbackAfterUnresolvedOriginalLookup() async throws {
+  func testCancelSubscriptionDeletesUnresolvedOwnLookupBySubscriptionID() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
 
@@ -690,7 +628,6 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
     await DetailHeaderSubscriptionURLProtocol.stub.reset()
     service.baseURLForTesting = "http://detail-header-subscription-tests.local"
     configureDetailHeaderSubscriptionAccess(service)
-    // 按媒体删除订阅要求已读到后端版本；版本未知时会被拒绝。
     service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
 
     let detail = MediaInfo(
@@ -709,12 +646,16 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
 
     let deletedSubscriptionIDs = await DetailHeaderSubscriptionURLProtocol.stub.deletedSubscriptionIDs()
     let deletedMediaRequests = await DetailHeaderSubscriptionURLProtocol.stub.deletedMediaRequests()
+    let guessedLookupCount = await DetailHeaderSubscriptionURLProtocol.stub.lookupRequestCount(
+      tmdbId: 998_877
+    )
 
-    XCTAssertEqual(deletedSubscriptionIDs, [])
-    XCTAssertEqual(deletedMediaRequests.map(\.path), ["/api/v1/subscribe/media/998877"])
+    XCTAssertEqual(deletedSubscriptionIDs, [7001])
+    XCTAssertTrue(deletedMediaRequests.isEmpty)
+    XCTAssertEqual(guessedLookupCount, 0)
   }
 
-  /// 版本未知时媒体级删除被拒，不能退回去删前一个候选查到的订阅 ID（这里是 7001）。
+  /// 版本未知时媒体级删除被拒：不改用订阅编号删除（这里是 7001），等版本读到后再取消。
   @MainActor
   func testCancelSubscriptionWithUnknownBackendVersionDoesNotFallBackToSubscriptionID() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
@@ -730,12 +671,11 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
     service.settings = nil
 
     let detail = MediaInfo(
-      douban_id: "detail-header-minimal-alias-douban",
-      title: "原始 ID 最小响应",
+      douban_id: "detail-header-title-fallback-douban",
+      title: "标题兜底订阅",
       type: "电视剧"
     )
     let preloadTask = MediaPreloadTask(partialMedia: detail, apiService: service)
-    preloadTask.tmdbId = 998_877
     preloadTask.isSubscribed = true
 
     let viewModel = MediaDetailViewModel(detail: detail, apiService: service)
@@ -842,44 +782,6 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
   }
 
   @MainActor
-  func testCancelSubscriptionContinuesFallbackWhenBangumiLookupReturnsUnsupportedMediaId()
-    async throws
-  {
-    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
-    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
-
-    let service = APIService.isolatedTestingInstance()
-    let snapshot = DetailHeaderSubscriptionServiceSnapshot.capture(service: service)
-    defer { snapshot.restore(to: service) }
-
-    await DetailHeaderSubscriptionURLProtocol.stub.reset()
-    service.baseURLForTesting = "http://detail-header-subscription-tests.local"
-    configureDetailHeaderSubscriptionAccess(service)
-    // 按媒体删除订阅要求已读到后端版本；版本未知时会被拒绝。
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
-
-    let detail = MediaInfo(
-      bangumi_id: 12_345,
-      title: "Bangumi 详情页取消订阅",
-      type: "电视剧"
-    )
-    let preloadTask = MediaPreloadTask(partialMedia: detail, apiService: service)
-    preloadTask.tmdbId = 998_877
-    preloadTask.isSubscribed = true
-
-    let viewModel = MediaDetailViewModel(detail: detail, apiService: service)
-    viewModel.preloadTask = preloadTask
-
-    await viewModel.cancelSubscription()
-
-    let deletedSubscriptionIDs = await DetailHeaderSubscriptionURLProtocol.stub.deletedSubscriptionIDs()
-    let deletedMediaRequests = await DetailHeaderSubscriptionURLProtocol.stub.deletedMediaRequests()
-
-    XCTAssertEqual(deletedSubscriptionIDs, [])
-    XCTAssertEqual(deletedMediaRequests.map(\.path), ["/api/v1/subscribe/media/998877"])
-  }
-
-  @MainActor
   func testCancelSubscriptionDeletesBangumiLookupBySubscriptionIDWhenNoTMDBFallback() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
@@ -911,46 +813,6 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
     XCTAssertEqual(deletedSubscriptionIDs, [7001])
     XCTAssertTrue(deletedMediaRequests.isEmpty)
     XCTAssertEqual(preloadTask.isSubscribed, false)
-  }
-
-  @MainActor
-  func testCancelSubscriptionBypassesStaleFallbackStatusCacheWhenAlreadyRemoved() async throws {
-    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
-    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
-
-    let service = APIService.isolatedTestingInstance()
-    let snapshot = DetailHeaderSubscriptionServiceSnapshot.capture(service: service)
-    defer { snapshot.restore(to: service) }
-
-    await DetailHeaderSubscriptionURLProtocol.stub.reset()
-    service.baseURLForTesting = "http://detail-header-subscription-tests.local"
-    configureDetailHeaderSubscriptionAccess(service)
-
-    let tmdbMedia = MediaInfo(tmdb_id: 776_655, type: "电影")
-    let cachedSubscriptionStatus = try await service.checkSubscription(media: tmdbMedia)
-    XCTAssertTrue(cachedSubscriptionStatus)
-    await DetailHeaderSubscriptionURLProtocol.stub.setResolvedSubscription(tmdbId: 776_655, id: nil)
-
-    let detail = MediaInfo(
-      douban_id: "detail-header-stale-douban",
-      title: "详情页远端取消",
-      type: "电视剧",
-      season: 1
-    )
-    let preloadTask = MediaPreloadTask(partialMedia: detail, apiService: service)
-    preloadTask.tmdbId = 776_655
-    preloadTask.isSubscribed = true
-
-    let viewModel = MediaDetailViewModel(detail: detail, apiService: service)
-    viewModel.preloadTask = preloadTask
-
-    await viewModel.cancelSubscription()
-
-    let deletedSubscriptionIDs = await DetailHeaderSubscriptionURLProtocol.stub.deletedSubscriptionIDs()
-    let deletedMediaRequests = await DetailHeaderSubscriptionURLProtocol.stub.deletedMediaRequests()
-
-    XCTAssertEqual(deletedSubscriptionIDs, [])
-    XCTAssertTrue(deletedMediaRequests.isEmpty)
   }
 
   @MainActor
@@ -1097,6 +959,226 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
     XCTAssertFalse(didRefreshSubscription)
     XCTAssertEqual(preloadTask.isSubscribed, true)
     XCTAssertEqual(lookupCount, 1)
+  }
+
+  /// 订阅状态查回来之前按钮按加载中显示；查到后结束等待。
+  @MainActor
+  func testDirectSubscriptionStatusPendingUntilFirstCheckSucceeds() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DetailHeaderSubscriptionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    let tmdbId = 776_658
+    await DetailHeaderSubscriptionURLProtocol.stub.reset()
+    await DetailHeaderSubscriptionURLProtocol.stub.setResolvedSubscription(tmdbId: tmdbId, id: 7005)
+    service.baseURLForTesting = "http://detail-header-subscription-tests.local"
+    configureDetailHeaderSubscriptionAccess(service)
+
+    let detail = MediaInfo(tmdb_id: tmdbId, title: "订阅状态晚到", type: "电影")
+    let preloadTask = MediaPreloadTask(partialMedia: detail, apiService: service)
+    XCTAssertTrue(preloadTask.isDirectSubscriptionStatusPending, "还没查过时按加载中")
+
+    let didRefresh = await preloadTask.refreshDirectSubscription(for: detail)
+    XCTAssertTrue(didRefresh)
+    XCTAssertEqual(preloadTask.isSubscribed, true)
+    XCTAssertFalse(preloadTask.isDirectSubscriptionStatusPending)
+  }
+
+  /// 第一次查询失败时结束等待，按钮不会一直转圈。
+  @MainActor
+  func testDirectSubscriptionStatusStopsPendingWhenFirstCheckFails() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DetailHeaderSubscriptionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    let tmdbId = 776_659
+    await DetailHeaderSubscriptionURLProtocol.stub.reset()
+    await DetailHeaderSubscriptionURLProtocol.stub.failLookup(tmdbId: tmdbId)
+    service.baseURLForTesting = "http://detail-header-subscription-tests.local"
+    configureDetailHeaderSubscriptionAccess(service)
+
+    let detail = MediaInfo(tmdb_id: tmdbId, title: "订阅状态查询失败", type: "电影")
+    let preloadTask = MediaPreloadTask(partialMedia: detail, apiService: service)
+
+    let didRefresh = await preloadTask.refreshDirectSubscription(for: detail)
+    XCTAssertFalse(didRefresh)
+    XCTAssertNil(preloadTask.isSubscribed)
+    XCTAssertFalse(preloadTask.isDirectSubscriptionStatusPending, "查询失败后不再转圈")
+  }
+
+  /// 第一次查询被取消（例如同账号重登作废了在途请求）时也结束等待，按钮不会一直转圈。
+  @MainActor
+  func testDirectSubscriptionStatusStopsPendingWhenFirstCheckIsCancelled() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DetailHeaderSubscriptionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    let tmdbId = 776_660
+    await DetailHeaderSubscriptionURLProtocol.stub.reset()
+    await DetailHeaderSubscriptionURLProtocol.stub.setResolvedSubscription(tmdbId: tmdbId, id: 7006)
+    service.baseURLForTesting = "http://detail-header-subscription-tests.local"
+    configureDetailHeaderSubscriptionAccess(service)
+
+    let detail = MediaInfo(tmdb_id: tmdbId, title: "订阅状态查询被取消", type: "电影")
+    let preloadTask = MediaPreloadTask(partialMedia: detail, apiService: service)
+
+    let check = Task { await preloadTask.refreshDirectSubscription(for: detail) }
+    check.cancel()
+    let didRefresh = await check.value
+    XCTAssertFalse(didRefresh)
+    XCTAssertNil(preloadTask.isSubscribed, "被取消的查询不写订阅状态")
+    XCTAssertFalse(preloadTask.isDirectSubscriptionStatusPending, "查询被取消后不再转圈")
+  }
+
+  /// 转场中这一页还会渲染 `PresentationTransitionRetention.duration` 那么久：
+  /// 出栈清理只取消任务，头部不能从「已订阅」翻回「订阅」。
+  @MainActor
+  func testCancelForPopKeepsSubscribedHeaderDuringExitTransition() {
+    let detail = MediaInfo(tmdb_id: 776_661, title: "已订阅电影", type: "电影")
+    let preloadTask = MediaPreloadTask(partialMedia: detail)
+    preloadTask.isSubscribed = true
+
+    let viewModel = MediaDetailViewModel(detail: detail)
+    viewModel.preloadTask = preloadTask
+
+    viewModel.cancelForPop()
+
+    XCTAssertTrue(viewModel.preloadTask === preloadTask, "出栈不清展示所读的预载任务")
+    XCTAssertTrue(viewModel.isSubscribed)
+    XCTAssertEqual(
+      MediaDetailView.headerSubscribeButtonTitle(
+        isSubscribed: viewModel.isSubscribed, detail: detail),
+      "已订阅")
+  }
+
+  /// 首次订阅查询在途时退场：预载器在取消任务前冻结等待态，
+  /// 迟到的查询结果也不能再改写展示状态。
+  @MainActor
+  func testReleaseNavigationFreezesPendingSubscriptionWhileRequestInFlight() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DetailHeaderSubscriptionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    let tmdbId = 776_662
+    let gate = DetailHeaderSubscriptionAsyncGate()
+    await DetailHeaderSubscriptionURLProtocol.stub.reset()
+    await DetailHeaderSubscriptionURLProtocol.stub.enqueueResolvedSubscription(
+      tmdbId: tmdbId, id: 7007, waitFor: gate)
+    service.baseURLForTesting = "http://detail-header-subscription-tests.local"
+    configureDetailHeaderSubscriptionAccess(service)
+
+    let detail = MediaInfo(tmdb_id: tmdbId, title: "查询途中出栈", type: "电影")
+    let preloader = service.mediaPreloader
+    defer { preloader.tearDown() }
+    let owner = UUID()
+    let task = try XCTUnwrap(
+      preloader.acquireNavigation(for: detail, owner: owner, startImmediately: false))
+    XCTAssertTrue(task.isDirectSubscriptionStatusPending)
+
+    // 查询真的在途时才出栈：冻结同步早于取消，取消也早于结果回来。
+    let check = Task { await task.refreshDirectSubscription(for: detail) }
+    await gate.waitForWaiter()
+    preloader.releaseNavigation(
+      for: detail, owner: owner, stackID: UUID(), size: CGSize(width: 1920, height: 1080))
+
+    // 放行查询：结果回到已离场的任务，不能再把按钮写成别的样子。
+    await gate.open()
+    let didRefresh = await check.value
+    let lookupCount = await DetailHeaderSubscriptionURLProtocol.stub.lookupRequestCount(
+      tmdbId: tmdbId)
+    XCTAssertEqual(lookupCount, 1, "查询确实发出过")
+    XCTAssertFalse(didRefresh)
+    XCTAssertNil(task.isSubscribed, "离场后的查询结果不写订阅状态")
+    XCTAssertTrue(task.isDirectSubscriptionStatusPending, "取消前已冻结，按钮停在最后一帧")
+  }
+
+  /// 在途查询被取消后，「查过至少一次」落成 true：没有冻结值按钮这时就会停转。
+  @MainActor
+  func testReleaseNavigationFreezesPendingSubscriptionWhenCancelledQuerySettles() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DetailHeaderSubscriptionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    let tmdbId = 776_664
+    let gate = DetailHeaderSubscriptionAsyncGate()
+    await DetailHeaderSubscriptionURLProtocol.stub.reset()
+    await DetailHeaderSubscriptionURLProtocol.stub.enqueueResolvedSubscription(
+      tmdbId: tmdbId, id: 7009, waitFor: gate)
+    service.baseURLForTesting = "http://detail-header-subscription-tests.local"
+    configureDetailHeaderSubscriptionAccess(service)
+
+    let detail = MediaInfo(tmdb_id: tmdbId, title: "取消收尾后仍在等", type: "电影")
+    let preloader = service.mediaPreloader
+    defer { preloader.tearDown() }
+    let owner = UUID()
+    let task = try XCTUnwrap(
+      preloader.acquireNavigation(for: detail, owner: owner, startImmediately: false))
+    XCTAssertTrue(task.isDirectSubscriptionStatusPending)
+
+    let check = Task { await task.refreshDirectSubscription(for: detail) }
+    await gate.waitForWaiter()
+    preloader.releaseNavigation(
+      for: detail, owner: owner, stackID: UUID(), size: CGSize(width: 1920, height: 1080))
+
+    // 取消会直接结束这次请求；先等它收尾，再放行门控，避免响应抢在取消前面到达。
+    check.cancel()
+    _ = await check.value
+    await gate.open()
+
+    XCTAssertTrue(task.hasFinishedDirectSubscriptionCheck, "取消收尾确实落定了")
+    XCTAssertTrue(task.isDirectSubscriptionStatusPending, "冻结值让按钮停在最后一帧")
+  }
+
+  /// 同一任务还被另一个页面持有时释放其中一个 owner：不冻结、不取消，共享任务照常收尾。
+  @MainActor
+  func testReleasingOneOwnerDoesNotFreezeSharedPreloadTask() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DetailHeaderSubscriptionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    let tmdbId = 776_663
+    await DetailHeaderSubscriptionURLProtocol.stub.reset()
+    await DetailHeaderSubscriptionURLProtocol.stub.setResolvedSubscription(tmdbId: tmdbId, id: 7008)
+    service.baseURLForTesting = "http://detail-header-subscription-tests.local"
+    configureDetailHeaderSubscriptionAccess(service)
+
+    let detail = MediaInfo(tmdb_id: tmdbId, title: "两个页面共用", type: "电影")
+    let preloader = service.mediaPreloader
+    defer { preloader.tearDown() }
+    let firstOwner = UUID()
+    let secondOwner = UUID()
+    let task = try XCTUnwrap(
+      preloader.acquireNavigation(for: detail, owner: firstOwner, startImmediately: false))
+    XCTAssertTrue(
+      preloader.acquireNavigation(for: detail, owner: secondOwner, startImmediately: false) === task,
+      "同一媒体共用一份预载任务")
+
+    preloader.releaseNavigation(
+      for: detail, owner: firstOwner, stackID: UUID(), size: CGSize(width: 1920, height: 1080))
+
+    // 仍被另一个 owner 持有：取消的查询收尾照常落定，不能被冻结挡住。
+    let check = Task { await task.refreshDirectSubscription(for: detail) }
+    check.cancel()
+    _ = await check.value
+    XCTAssertFalse(task.isDirectSubscriptionStatusPending, "共享任务不能被冻结")
   }
 
   @MainActor
@@ -1607,6 +1689,140 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
     XCTAssertEqual(
       MediaDetailView.headerSubscribeButtonTitle(isSubscribed: false, detail: detail),
       "分季订阅"
+    )
+  }
+
+  /// 默认详情入口等 TMDB 目标期间，来源页的共享预载可能已经把来源分季拉回来；
+  /// 这时按钮不能停转，否则目标页重新加载分季时会变成「加载完又加载」两次变化。
+  @MainActor
+  func testHeaderSubscribeKeepsSpinningWhileAwaitingDetailTargetEvenIfSeasonDataLoaded() {
+    XCTAssertTrue(
+      MediaDetailView.headerSubscribeShowsLoadingIcon(
+        isDirect: false,
+        isEntryLoading: true,
+        isAwaitingDetailTarget: true,
+        isDirectSubscriptionStatusPending: false,
+        isSeasonLoading: false,
+        isSeasonDataLoaded: true,
+        hasSeasonLoadError: false,
+        isDetailFailed: false
+      )
+    )
+  }
+
+  @MainActor
+  func testHeaderSubscribeLoadingIconFollowsSeasonAndFailureStates() {
+    let base = (
+      isDirect: false,
+      isEntryLoading: false,
+      isAwaitingDetailTarget: false,
+      isDirectSubscriptionStatusPending: false,
+      isSeasonLoading: false,
+      isSeasonDataLoaded: true,
+      hasSeasonLoadError: false,
+      isDetailFailed: false
+    )
+    // 不等目标、分季已加载：定稿
+    XCTAssertFalse(
+      MediaDetailView.headerSubscribeShowsLoadingIcon(
+        isDirect: base.isDirect,
+        isEntryLoading: base.isEntryLoading,
+        isAwaitingDetailTarget: base.isAwaitingDetailTarget,
+        isDirectSubscriptionStatusPending: base.isDirectSubscriptionStatusPending,
+        isSeasonLoading: base.isSeasonLoading,
+        isSeasonDataLoaded: base.isSeasonDataLoaded,
+        hasSeasonLoadError: base.hasSeasonLoadError,
+        isDetailFailed: base.isDetailFailed
+      )
+    )
+    // 分季加载中：转圈
+    XCTAssertTrue(
+      MediaDetailView.headerSubscribeShowsLoadingIcon(
+        isDirect: false,
+        isEntryLoading: false,
+        isAwaitingDetailTarget: false,
+        isDirectSubscriptionStatusPending: false,
+        isSeasonLoading: true,
+        isSeasonDataLoaded: false,
+        hasSeasonLoadError: false,
+        isDetailFailed: false
+      )
+    )
+    // 分季加载失败：不转，显示警告图标
+    XCTAssertFalse(
+      MediaDetailView.headerSubscribeShowsLoadingIcon(
+        isDirect: false,
+        isEntryLoading: false,
+        isAwaitingDetailTarget: false,
+        isDirectSubscriptionStatusPending: false,
+        isSeasonLoading: false,
+        isSeasonDataLoaded: false,
+        hasSeasonLoadError: true,
+        isDetailFailed: false
+      )
+    )
+    // 等目标期间来源详情失败：不代表目标会失败，继续转圈
+    XCTAssertTrue(
+      MediaDetailView.headerSubscribeShowsLoadingIcon(
+        isDirect: false,
+        isEntryLoading: true,
+        isAwaitingDetailTarget: true,
+        isDirectSubscriptionStatusPending: false,
+        isSeasonLoading: false,
+        isSeasonDataLoaded: true,
+        hasSeasonLoadError: false,
+        isDetailFailed: true
+      )
+    )
+    // 目标落定后详情仍失败：停转，显示失败提示
+    XCTAssertFalse(
+      MediaDetailView.headerSubscribeShowsLoadingIcon(
+        isDirect: false,
+        isEntryLoading: true,
+        isAwaitingDetailTarget: false,
+        isDirectSubscriptionStatusPending: false,
+        isSeasonLoading: false,
+        isSeasonDataLoaded: true,
+        hasSeasonLoadError: false,
+        isDetailFailed: true
+      )
+    )
+    // 直订：页面加载中、订阅状态查询中分别转圈，都完成后定稿
+    XCTAssertTrue(
+      MediaDetailView.headerSubscribeShowsLoadingIcon(
+        isDirect: true,
+        isEntryLoading: true,
+        isAwaitingDetailTarget: false,
+        isDirectSubscriptionStatusPending: false,
+        isSeasonLoading: false,
+        isSeasonDataLoaded: false,
+        hasSeasonLoadError: false,
+        isDetailFailed: false
+      )
+    )
+    XCTAssertTrue(
+      MediaDetailView.headerSubscribeShowsLoadingIcon(
+        isDirect: true,
+        isEntryLoading: false,
+        isAwaitingDetailTarget: false,
+        isDirectSubscriptionStatusPending: true,
+        isSeasonLoading: false,
+        isSeasonDataLoaded: false,
+        hasSeasonLoadError: false,
+        isDetailFailed: false
+      )
+    )
+    XCTAssertFalse(
+      MediaDetailView.headerSubscribeShowsLoadingIcon(
+        isDirect: true,
+        isEntryLoading: false,
+        isAwaitingDetailTarget: false,
+        isDirectSubscriptionStatusPending: false,
+        isSeasonLoading: false,
+        isSeasonDataLoaded: true,
+        hasSeasonLoadError: false,
+        isDetailFailed: false
+      )
     )
   }
 

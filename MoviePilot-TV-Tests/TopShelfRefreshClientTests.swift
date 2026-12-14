@@ -26,7 +26,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
       TopShelfSharedState(
         schemaVersion: 1, activeSessionID: "owner", selection: selection, snapshot: nil,
         refreshConfiguration: TopShelfRefreshConfiguration(
-          sessionID: "owner", baseURL: "http://shelf.local/mp",
+          sessionID: "owner", accountKey: "0011223344556677", baseURL: "http://shelf.local/mp",
           useImageCache: false, bangumiProxyEnabled: false, bangumiImageDomain: nil)))
     originalImageData = TopShelfTestArtwork.landscapeData()
     TopShelfRefreshURLProtocol.configure(image: originalImageData)
@@ -53,6 +53,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
     for item in items {
       let payload = try XCTUnwrap(TopShelfDeepLink.payload(from: item.displayURL))
       let content = try XCTUnwrap(store.cachedContent(for: payload, at: Date()))
+      XCTAssertEqual(payload.accountKey, "0011223344556677", "扩展自己刷新也要写进账号标识")
       XCTAssertEqual(content.detail.source, "custom")
       XCTAssertEqual(content.detail.title, "完整详情")
       XCTAssertFalse(content.backgroundIsPoster)

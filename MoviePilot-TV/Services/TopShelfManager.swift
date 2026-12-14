@@ -188,7 +188,10 @@ final class TopShelfManager: ObservableObject {
     guard isSynchronizationDeferred != deferred else { return }
     isSynchronizationDeferred = deferred
     if deferred {
-      if refreshTask != nil { refreshPending = true }
+      if refreshTask != nil {
+        refreshPending = true
+        Logger.debug("[TopShelf] 更新暂停，条件恢复后继续")
+      }
       refreshTask?.cancel()
       refreshTask = nil
     } else if refreshPending {
@@ -246,13 +249,22 @@ final class TopShelfManager: ObservableObject {
     guard !isSynchronizationDeferred else { return }
     guard apiService.token != nil, isSelectionPermitted(in: apiService.session) else {
       status = selection == nil ? .disabled : .waitingForSession
+      if selection != nil { Logger.debug("[TopShelf] 暂不更新：未登录或当前账号无权显示主屏推荐") }
       return
     }
     guard let settings = currentSessionSettings else {
       status = selection == nil ? .disabled : .waitingForConfiguration
+      if selection != nil { Logger.debug("[TopShelf] 暂不更新：等服务器设置读到后再更新") }
       return
     }
 
+    // 共享文件在 Caches 里，被系统清理或上次没写成时只剩偏好里的恢复记录（不含卡片）。记一笔，主屏推荐突然变空时好查。
+    // 要在下面任何写盘之前看：更新刷新配置、换来源都会把 state.json 重新写出来。
+    if selection != nil, let store, (try? store.loadState()) != nil,
+      !FileManager.default.fileExists(atPath: store.stateFileURL.path)
+    {
+      Logger.info("[TopShelf] 主屏推荐缓存文件缺失，重新生成")
+    }
     let preparationConfiguration = refreshConfiguration(for: apiService.session, settings: settings)
     updateRefreshConfiguration(for: apiService.session)
     guard await refreshSources() else { return }
@@ -309,7 +321,8 @@ final class TopShelfManager: ObservableObject {
       for media in mediaItems {
         if snapshotItems.count >= Self.maximumItems { break }
         let payload = Self.routePayload(
-          for: media, sessionID: sessionID, entryOrigin: selection.entryOrigin)
+          for: media, sessionID: sessionID, entryOrigin: selection.entryOrigin,
+          accountKey: TopShelfAccountKey.make(from: apiService.session.profileKey))
         guard let identifier = payload.cardIdentifier, seenIdentifiers.insert(identifier).inserted,
           media.identity != nil || media.collection_id != nil,
           let title = media.title?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -324,7 +337,7 @@ final class TopShelfManager: ObservableObject {
             collectionItems = try await fetchCollection(media)
           } else {
             detail = try await fetchDetail(media)
-            guard MediaPreloadTask.hasDisplayableDetail(detail) else {
+            guard detail.hasDisplayableDetail else {
               throw TopShelfPreparationError.emptyDetail
             }
           }
@@ -394,6 +407,9 @@ final class TopShelfManager: ObservableObject {
         sessionSnapshot, sessionID: sessionID, selection: selection, revision: revision)
       guard !snapshotItems.isEmpty else {
         status = .failed("没有可用于顶层推荐的海报")
+        Logger.warning(
+          "[TopShelf] 没有可用于顶层推荐的海报：来源「\(selection.title)」"
+            + "（\(redactedEndpointForLogging(selection.shelfID))）返回 \(mediaItems.count) 条，都没能准备好")
         return
       }
 
@@ -408,6 +424,9 @@ final class TopShelfManager: ObservableObject {
       try resources.publish(snapshot, replacing: expectedPublication)
       notifyChange()
       status = .ready
+      Logger.info(
+        "[TopShelf] 主屏推荐已更新：来源「\(selection.title)」"
+          + "（\(redactedEndpointForLogging(selection.shelfID))），\(snapshotItems.count) 张")
     } catch is CancellationError {
       return
     } catch {
@@ -421,6 +440,30 @@ final class TopShelfManager: ObservableObject {
       status = .failed("顶层推荐更新失败")
       Logger.error("[TopShelf] Sync failed: \(error)")
     }
+  }
+
+  /// 深链被判为过期或跨账号时调用：让系统重新取一次货架，必要时作废已发布快照。
+  /// 主屏卡片的生命周期比会话长，用户点到旧卡片时至少要换掉这排旧卡片，
+  /// 否则他会反复点到一个只打开 App、不跳详情的入口。
+  /// 返回是否会重新获取主屏内容；主屏设为不显示或当前账号无权显示时只撤下旧卡片，返回 false。
+  @discardableResult
+  func reloadShelfAfterStaleLink() -> Bool {
+    Logger.warning("[TopShelf] 外部入口已过期，重建货架")
+    let state = apiService.session
+    let willResync = isAvailableForCurrentBackend && state.token != nil
+      && selection != nil && isSelectionPermitted(in: state)
+    // 已发布批次必须同时属于当前会话和当前来源、并且仍可显示，才能让系统重读一次。
+    // 主屏设为不显示、撤权或 v2 后端时这里为 false：旧卡片必须真正撤下，
+    // 否则系统会继续读到一份已经不该发布的快照，用户看到的还是旧卡片。
+    // 也不能为此清空一版有效货架——清空后刷新若被延后或失败，首页会直接没有卡片。
+    if publishedScopeMatches(state, requiresSnapshot: true) {
+      notifyChange()
+      scheduleRefresh()
+      return willResync
+    }
+    guard stronglyInvalidate(for: state) else { return false }
+    scheduleRefresh()
+    return willResync
   }
 
   private func validateRefresh(
@@ -457,12 +500,15 @@ final class TopShelfManager: ObservableObject {
     if shouldRefresh { scheduleRefresh() }
   }
 
-  private func publishedScopeMatches(_ state: APIServiceSessionState) -> Bool {
+  private func publishedScopeMatches(
+    _ state: APIServiceSessionState, requiresSnapshot: Bool = false
+  ) -> Bool {
     guard isAvailableForCurrentBackend, let store, let selection,
       state.token != nil,
       isSelectionPermitted(in: state),
       let published = try? store.loadState()
     else { return false }
+    guard !requiresSnapshot || published.snapshot != nil else { return false }
     return published.activeSessionID == state.imageNamespace
       && published.selection == selection
   }
@@ -518,8 +564,12 @@ final class TopShelfManager: ObservableObject {
 
   private func scheduleRefresh() {
     guard started else { return }
-    refreshPending = true
-    guard !isSynchronizationDeferred else { return }
+    guard !isSynchronizationDeferred else {
+      // 冷启动时先进入暂停、后 start，`setSynchronizationDeferred` 那时没有任务可记；同一次暂停只记一笔。
+      if !refreshPending, selection != nil { Logger.debug("[TopShelf] 更新暂停，条件恢复后继续") }
+      refreshPending = true
+      return
+    }
     refreshTask?.cancel()
     refreshPending = false
     refreshTask = Task { @MainActor [weak self] in
@@ -566,7 +616,9 @@ final class TopShelfManager: ObservableObject {
     for state: APIServiceSessionState, settings: GlobalSettings
   ) -> TopShelfRefreshConfiguration {
     TopShelfRefreshConfiguration(
-      sessionID: state.imageNamespace, baseURL: state.baseURL,
+      sessionID: state.imageNamespace,
+      accountKey: TopShelfAccountKey.make(from: state.profileKey),
+      baseURL: state.baseURL,
       useImageCache: settings.GLOBAL_IMAGE_CACHE?.value == true,
       bangumiProxyEnabled: settings.BANGUMI_PROXY_ENABLE?.value == true,
       bangumiImageDomain: settings.BANGUMI_IMAGE_DOMAIN)
@@ -683,11 +735,13 @@ final class TopShelfManager: ObservableObject {
   private static func routePayload(
     for media: MediaInfo,
     sessionID: String,
-    entryOrigin: TopShelfEntryOrigin
+    entryOrigin: TopShelfEntryOrigin,
+    accountKey: String?
   ) -> TopShelfRoutePayload {
     TopShelfRoutePayload(
       sessionID: sessionID,
       entryOrigin: entryOrigin,
+      accountKey: accountKey,
       source: media.source,
       mediaID: media.media_id,
       mediaIDPrefix: media.mediaid_prefix,

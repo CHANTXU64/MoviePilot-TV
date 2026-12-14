@@ -55,6 +55,15 @@ nonisolated enum SubscribeRuleChoices {
     if groups.isEmpty { return "默认" }
     return groups.count == 1 ? groups[0] : "已选 \(groups.count) 个"
   }
+
+  /// 多选规则组改动后的顺序：MoviePilot 按数组顺序执行规则组，后面的组会覆盖优先级。
+  /// 原来选着的保持原顺序，新勾选的按点选顺序接在后面（一次只勾一个，同时多个时按选项顺序），和 Web 一致。
+  static func filterGroups(current: [String]?, selected: Set<String>, optionOrder: [String]) -> [String] {
+    let kept = (current ?? []).filter(selected.contains)
+    let added = optionOrder.filter { selected.contains($0) && !kept.contains($0) }
+    let unknown = selected.subtracting(kept).subtracting(added).sorted()
+    return kept + added + unknown
+  }
 }
 
 /// 设置行可选的值，来自 MoviePilot 的站点、下载器、目录和规则组配置。
@@ -125,7 +134,10 @@ struct SubscribeRuleFieldRow: View {
         emptySelectionTitle: "默认规则", options: options.filterGroups, id: \.name,
         selected: Binding(
           get: { Set(subscribe.filter_groups ?? []) },
-          set: { subscribe.filter_groups = Array($0) }),
+          set: {
+            subscribe.filter_groups = SubscribeRuleChoices.filterGroups(
+              current: subscribe.filter_groups, selected: $0, optionOrder: options.filterGroups.map(\.name))
+          }),
         label: { $0.name })
     case .customWords:
       SheetInlineTextField(title: field.title, text: optionalText(\.custom_words))

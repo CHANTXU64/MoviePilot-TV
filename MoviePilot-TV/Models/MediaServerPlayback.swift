@@ -119,7 +119,7 @@ nonisolated enum PlaybackLog {
       .replacingOccurrences(
         of: #"(?i)\b(?:https?|rtsp|rtmp|ftp|file)://[^\s]+"#, with: "<URL>", options: .regularExpression)
       .replacingOccurrences(
-        of: #"api_key=[^&\s"']*"#, with: "api_key=<redacted>", options: .regularExpression)
+        of: #"(?i)api_key=[^&\s"']*"#, with: "api_key=<redacted>", options: .regularExpression)
   }
 }
 
@@ -176,8 +176,62 @@ nonisolated enum PlaybackPreferences {
     NotificationCenter.default.post(name: inAppPlaybackDidChangeNotification, object: nil)
   }
 
+  static let upscalesFullHDVideoKey = "upscalesFullHDVideo"
+  /// 1080p 上采样默认关：引擎为此把会话切到软件解码路径，GPU 每帧多几毫秒，让用户自己权衡。
+  static let defaultUpscalesFullHDVideo = false
+
+  /// 把 SDR 1080p 片源放大到显示尺寸（`LoadOptions.upscalesFullHDVideo`）：缩放比能重复时（到 4K 的 2x）走
+  /// libplacebo 的 EWA Lanczos（见 `AetherPlayer.makeLoadOptions`），其他比例和持续超帧预算回落走可分离 Lanczos-3。
+  /// 引擎按「任一轴大于 1280x720 且不超过 1920x1080」取片源，所以 720p 及以下才真的不受影响；
+  /// HDR、杜比视界、显示尺寸不大于片源、无线 AirPlay 的会话也由引擎另走原路。
+  static var upscalesFullHDVideo: Bool {
+    bool(forKey: upscalesFullHDVideoKey, default: defaultUpscalesFullHDVideo)
+  }
+
+  static func setUpscalesFullHDVideo(_ enabled: Bool) {
+    UserDefaults.standard.set(enabled, forKey: upscalesFullHDVideoKey)
+  }
+
+  static let losslessSurroundAudioKey = "losslessSurroundAudio"
+  /// 无损环绕声默认关：引擎看不出音响接的是 eARC 还是老 ARC（开着「连续音频连接」时 tvOS 对所有 HDMI 设备都报 32 声道），
+  /// 老 ARC 收不了多声道 PCM，开了反而只剩立体声；默认的 E-AC-3 5.1 在任何音响上都有环绕声。
+  static let defaultLosslessSurroundAudio = false
+
+  /// AVPlayer 不能直接播、要由引擎转码的多声道音轨（TrueHD、DTS-HD MA、DTS、多声道 PCM）用 FLAC 无损输出，最多 7.1
+  /// （`LoadOptions.audioBridgeMode = .lossless`），FLAC 标不了的声道布局改用 PCM，7.1.4 / 9.1.6 的 PCM 保留原布局；
+  /// 关闭时转 E-AC-3，最多 5.1。立体声及以下两种设置都用 FLAC；E-AC-3（含 JOC 全景声）、AC-3、AAC 等直接拷贝的音轨不受影响。
+  /// TrueHD 全景声的对象和 DTS:X 的高度声道两种设置都保不住（要引擎的可选组件，本应用没开）。
+  static var losslessSurroundAudio: Bool {
+    bool(forKey: losslessSurroundAudioKey, default: defaultLosslessSurroundAudio)
+  }
+
+  static func setLosslessSurroundAudio(_ enabled: Bool) {
+    UserDefaults.standard.set(enabled, forKey: losslessSurroundAudioKey)
+  }
+
   private static func bool(forKey key: String, default defaultValue: Bool) -> Bool {
     UserDefaults.standard.object(forKey: key) as? Bool ?? defaultValue
+  }
+}
+
+/// 引擎的上采样阶段只在 tvOS 26 及以后编入，模拟器上整个 `FrameUpscaler` 都不编译。
+/// 这些设备上显示成一行只读设置，右侧写清缺什么，聚焦时说明原因。
+nonisolated enum UpscaleAvailability {
+  static var isSupported: Bool {
+    #if targetEnvironment(simulator)
+    // 引擎的放大阶段不给模拟器编译（`FrameUpscaler` 整文件被 `#if !targetEnvironment(simulator)` 包住），
+    // 但路由判断仍会把它算成支持：开了开关只会切到软件解码，画面不会放大。模拟器上直接当作不支持。
+    return false
+    #else
+    if #available(tvOS 26.0, *) { return true }
+    return false
+    #endif
+  }
+
+  /// 实际传给引擎的值：设备用不了这个阶段时，既往存下的 `true` 也不会传下去
+  /// （引擎在这样的平台上仍会把它算成「要放大」并切到软件解码）。
+  static func resolved(preference: Bool, isSupported: Bool = UpscaleAvailability.isSupported) -> Bool {
+    isSupported && preference
   }
 }
 
@@ -440,6 +494,81 @@ nonisolated enum PlaybackUnsupported: Error, Equatable, Sendable {
   }
 }
 
+/// 片源里的一条音轨或字幕轨。播放界面仍以播放器读到的轨道为准；这里保留服务器的说法，
+/// 供以后按剧记忆选轨和上报选轨序号。
+nonisolated struct ServerTrack: Equatable, Sendable, Identifiable {
+  enum Kind: Equatable, Sendable {
+    case audio, subtitle
+
+    fileprivate var identifier: String {
+      switch self {
+      case .audio: "audio"
+      case .subtitle: "subtitle"
+      }
+    }
+  }
+
+  /// 同一次片源轨道列表里的稳定标识：有服务器流序号时用它，没有时用在这份列表里的位置。
+  /// 只用于区分轨道；上报选轨用 `serverStreamIndex`。
+  let id: String
+  /// 这条轨在服务器上的流序号（Emby `MediaStream.Index`）。上报选轨用；服务器没给时为 nil。
+  /// 没有序号的内嵌轨也保留：播放器本来就会列出它们，对默认轨时不能因为缺字段少一条。
+  let serverStreamIndex: Int?
+  let kind: Kind
+  /// 编码名，如 `eac3`、`subrip`、`pgssub`。
+  let codec: String?
+  let language: String?
+  /// 轨道标题：只用片源写的 `Title`；服务器拼的 `DisplayTitle` 不当标题，没写时为 nil。
+  let title: String?
+  let channels: Int?
+  /// 文件里的默认标记（Emby `MediaStream.IsDefault`）。服务器按用户算出的默认轨另存
+  /// （`ServerMediaSource.defaultAudioStreamIndex` / `defaultSubtitleStreamIndex`），两者不是一回事。
+  let isDefault: Bool
+  let isForced: Bool
+  let isHearingImpaired: Bool
+  /// 外挂字幕文件（Emby `IsExternal` 且有可播放的交付地址）。内嵌轨恒为 false。
+  let isExternal: Bool
+
+  /// `position` 是这条轨在服务器轨道列表里的位置，只在没有流序号时用来生成稳定标识。
+  init(
+    kind: Kind, serverStreamIndex: Int?, position: Int, codec: String? = nil, language: String? = nil,
+    title: String? = nil, channels: Int? = nil, isDefault: Bool = false, isForced: Bool = false,
+    isHearingImpaired: Bool = false, isExternal: Bool = false
+  ) {
+    self.id =
+      serverStreamIndex.map { "\(kind.identifier):\($0)" } ?? "\(kind.identifier):pos\(position)"
+    self.serverStreamIndex = serverStreamIndex
+    self.kind = kind
+    self.codec = codec
+    self.language = language
+    self.title = title
+    self.channels = channels
+    self.isDefault = isDefault
+    self.isForced = isForced
+    self.isHearingImpaired = isHearingImpaired
+    self.isExternal = isExternal
+  }
+}
+
+/// 服务器检测出的片头、片尾位置。现在只建数据，播放界面以后用它做跳过片头和片尾「下一集」。
+nonisolated struct PlaybackMarker: Equatable, Sendable {
+  enum Kind: Equatable, Sendable {
+    case intro, credits
+  }
+
+  let kind: Kind
+  let startSeconds: Double
+  /// 片头的终点。只有起点、或片尾标记没有终点时为 nil。
+  let endSeconds: Double?
+}
+
+/// 服务器编号时包含的所有流。外挂音轨和不能交付的字幕也占用服务器序号。
+nonisolated struct ServerStream: Equatable, Sendable {
+  let index: Int?
+  let type: String?
+  let isExternal: Bool
+}
+
 /// 条目的一个版本（片源）。
 nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   let id: String
@@ -450,25 +579,50 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   let unsupportedReason: PlaybackUnsupported?
   /// 这个版本的片长（秒）；服务器没给时为 nil。同一条目的各版本可能长短不一（如加长版）。
   let runtimeSeconds: Double?
+  /// 用版本名和文件名识别明确标注的附加内容。路径本身不进入播放模型。
+  let versionHint: PlaybackVersionPolicy.Hint
   /// 这个版本的章节，服务器没有时为空。播放界面怎么用见 `PlaybackChapters`。
   let chapters: [ServerChapter]
-  /// 服务器检测出的片尾字幕起点（秒）；没检测或服务器不提供时为 nil。看完的判定见 `PlaybackResumePolicy`。
-  let creditsStartSeconds: Double?
+  /// 服务器检测出的片头、片尾标记；没检测或服务器不提供时为空。
+  let markers: [PlaybackMarker]
+  /// 这个版本的音轨和字幕轨。内嵌字幕轨全部保留；外挂字幕只留引擎能播的。
+  let streams: [ServerStream]
+  let tracks: [ServerTrack]
+  /// 服务器按当前用户算出的默认音轨（Emby 的 `DefaultAudioStreamIndex`）。和轨道上的文件默认标记是两回事；
+  /// 服务器给负值（-1 表示没有默认轨）时当作 nil。
+  let defaultAudioStreamIndex: Int?
+  /// 服务器按当前用户算出的默认字幕轨（Emby 的 `DefaultSubtitleStreamIndex`）。和文件默认标记是两回事；
+  /// 首选语言没有匹配的字幕时先用它、再用文件默认轨。三种状态：
+  /// nil = 服务器没给（如以后的 MP），-1 = 服务器表示关闭字幕，>= 0 = 流序号。
+  let defaultSubtitleStreamIndex: Int?
 
   init(
     id: String, name: String? = nil, container: String? = nil, unsupportedReason: PlaybackUnsupported? = nil,
-    runtimeSeconds: Double? = nil, chapters: [ServerChapter] = [], creditsStartSeconds: Double? = nil
+    runtimeSeconds: Double? = nil, chapters: [ServerChapter] = [], markers: [PlaybackMarker] = [],
+    streams: [ServerStream] = [], tracks: [ServerTrack] = [], defaultAudioStreamIndex: Int? = nil,
+    defaultSubtitleStreamIndex: Int? = nil, versionHint: PlaybackVersionPolicy.Hint? = nil
   ) {
     self.id = id
     self.name = name
     self.container = container
     self.unsupportedReason = unsupportedReason
     self.runtimeSeconds = runtimeSeconds
+    self.versionHint = versionHint ?? .init(name: name, container: container)
     self.chapters = chapters
-    self.creditsStartSeconds = creditsStartSeconds
+    self.markers = markers
+    self.streams = streams
+    self.tracks = tracks
+    self.defaultAudioStreamIndex = defaultAudioStreamIndex
+    self.defaultSubtitleStreamIndex = defaultSubtitleStreamIndex
   }
 
   var isDirectlyPlayable: Bool { unsupportedReason == nil }
+
+  /// 服务器检测出的片尾起点（秒），由 `markers` 里的片尾标记派生；多个时取最早的（与检测出多个标记时的旧行为一致）。
+  /// 看完判定见 `PlaybackResumePolicy`。
+  var creditsStartSeconds: Double? {
+    markers.filter { $0.kind == .credits }.map(\.startSeconds).min()
+  }
 }
 
 /// 片源里的一个章节。

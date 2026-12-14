@@ -155,10 +155,9 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(source.contains("## 更新内容"))
     XCTAssertTrue(source.contains("### 新增功能"))
     XCTAssertFalse(source.contains("## 主要更新"))
+    XCTAssertTrue(source.contains("### 兼容版本"))
     XCTAssertTrue(
-      source.contains(
-        "兼容摘要按下一节「兼容范围」写。最高版本相对上一发布版没有变化时，省略兼容摘要。"
-      )
+      source.contains("自 v0.100.0 起，摘要（`highlights`）不写兼容 MoviePilot 版本。")
     )
     XCTAssertTrue(source.contains("写成：`兼容 MoviePilot 后端 v最低 至 v最高。`"))
     XCTAssertTrue(
@@ -340,6 +339,33 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(viewModelSource.contains("guard !isRefreshing else { return }"))
   }
 
+  /// 刷新凭据的结果必须落在按钮那一行内，不能退回下方另起一行的「最近状态」。
+  func testRefreshCredentialOutcomeRendersInsideTheButtonRowInSource() throws {
+    let source = try Self.source(at: "MoviePilot-TV/Views/Pages/SystemView.swift")
+
+    // 结果有产出处，并且真的被按钮行引用（定义本身算一次，所以至少要出现两次）。
+    XCTAssertGreaterThanOrEqual(
+      source.components(separatedBy: "refreshCredentialValue").count - 1, 2,
+      "刷新结论必须有产出处和按钮行内的使用处")
+
+    // 旧的「最近状态」staticRow 必须已经移除，否则会出现两处结论。
+    XCTAssertFalse(source.contains("\"最近状态\""))
+
+    // 失败用现成的「图标 + 文本」标签表达，不再把「刷新失败」写成字。
+    XCTAssertTrue(source.contains("SheetInfoTag(systemImage: AppSymbol.failure"))
+
+    // 相对时间要跟时钟走；.everyMinute 固定在分钟边界，不会随 body 重算重新锚定。
+    XCTAssertTrue(source.contains("TimelineView(.everyMinute)"))
+
+    // 标题优先保宽只给这一行开；共享 row 的其它行仍是同优先级，动态长标题不会挤掉右侧状态。
+    XCTAssertTrue(source.contains("prioritizesTitle: true"))
+    XCTAssertTrue(source.contains(".layoutPriority(prioritizesTitle ? 1 : 0)"))
+
+    // VoiceOver 读不到左侧预览栏，失败的下一步要接到这一行的提示上。
+    XCTAssertTrue(source.contains(".accessibilityHint(refreshAccessibilityHint)"))
+    XCTAssertTrue(source.contains("return failure.guidance"))
+  }
+
   func testMissingPersistedFilterRuleDoesNotDisplayAsNoFilter() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/SystemView.swift")
 
@@ -405,13 +431,57 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(source.contains("private var shouldShowOtherInfo: Bool"))
     XCTAssertTrue(source.contains("case play, subscribe, search, otherInfo"))
     // 播放按钮只在可应用内播放时出现，焦点目标随之存在。
-    XCTAssertTrue(source.contains("if let playbackTarget = viewModel.inAppPlaybackTarget"))
+    XCTAssertTrue(source.contains("let playbackTarget = viewModel.inAppPlaybackTarget"))
+    XCTAssertTrue(
+      source.contains("if playbackTarget != nil || viewModel.showsPlayButtonPlaceholder {"))
     XCTAssertFalse(source.contains("equals: .tmdbJump"))
     XCTAssertTrue(source.contains(".focused($focusedButton, equals: .otherInfo)"))
     // 渐进渲染：加载期头部按钮仍可聚焦（保证焦点进详情页、Menu 能 pop 而非退出 App），
     // 但 action 门禁忽略按下；只有第二页内容用 disabled 挡焦点。
     XCTAssertTrue(source.contains("guard allowsRequests, !isEntryLoading else { return }"))
-    XCTAssertEqual(source.components(separatedBy: ".disabled(isEntryLoading)").count - 1, 1)
+    // 第二页内容在加载期、以及第一页显示时焦点不在头部按钮上（例如停在 Tab 栏）时退出焦点树。
+    // 头部按钮有两个焦点来源，TMDB 和跳转媒体库走 `focusedAuxiliaryHeader`，漏一个就会锁死第二页。
+    XCTAssertTrue(source.contains("private var locksContentPage: Bool"))
+    XCTAssertTrue(source.contains("!showContentPage && focusedButton == nil && focusedAuxiliaryHeader == nil"))
+    XCTAssertTrue(source.contains(".focused($focusedAuxiliaryHeader, equals: .tmdb)"))
+    XCTAssertTrue(source.contains(".focused($focusedAuxiliaryHeader, equals: .library)"))
+    XCTAssertEqual(
+      source.components(separatedBy: ".disabled(isEntryLoading || locksContentPage)").count - 1, 1)
+    // 加载期被 disabled 的位置逐条登记：订阅、搜索菜单按钮和 TMDB 按钮保持可聚焦，焦点照样能进详情页。
+    // 按 `.disabled(...)` 的完整参数比对，不依赖条件的书写顺序或换行；新增一处就会失败。
+    var entryLoadingDisables: [String] = []
+    var searchStart = source.startIndex
+    while let open = source.range(of: ".disabled(", range: searchStart..<source.endIndex) {
+      var depth = 1
+      var index = open.upperBound
+      while index < source.endIndex, depth > 0 {
+        if source[index] == "(" { depth += 1 } else if source[index] == ")" { depth -= 1 }
+        index = source.index(after: index)
+      }
+      let argument = String(source[open.upperBound..<source.index(before: index)])
+      if argument.contains("isEntryLoading") { entryLoadingDisables.append(argument) }
+      searchStart = index
+    }
+    XCTAssertEqual(
+      entryLoadingDisables.sorted(),
+      [
+        "isEntryLoading || locksContentPage",  // 第二页内容
+        "playbackTarget == nil || isEntryLoading || !allowsRequests",  // 播放
+        "!isDoubanButtonReady || isEntryLoading",  // 豆瓣
+        "isEntryLoading || !allowsRequests",  // 来源跳转
+        "libraryAppURL == nil || isEntryLoading || !allowsRequests",  // 跳转媒体库
+        "!allowsRequests || isEntryLoading",  // 搜索菜单里的菜单项，菜单按钮本身仍可聚焦
+      ].sorted(),
+      "加载期新增 disabled 前先确认焦点仍能进详情页，再登记到这里")
+    // 搜索菜单的 disabled 只挂在菜单项上：挪到外层菜单按钮，加载期按钮就失去焦点资格。
+    let searchItemsDisabled = try XCTUnwrap(source.range(of: ".disabled(!allowsRequests || isEntryLoading)"))
+    let afterSearchItems = source[searchItemsDisabled.upperBound...]
+      .drop(while: { $0.isWhitespace })
+    XCTAssertTrue(afterSearchItems.hasPrefix("} label: {"), "disabled 必须紧接在搜索菜单内容的末尾")
+    XCTAssertTrue(
+      afterSearchItems.dropFirst("} label: {".count).drop(while: { $0.isWhitespace })
+        .hasPrefix("Image(systemName: AppSymbol.searchMenu)"),
+      "紧随其后的是搜索菜单按钮本身")
     XCTAssertTrue(containerSource.contains("isEntryLoading: !isReady"))
     XCTAssertFalse(containerSource.contains(".allowsHitTesting(!isReady)"))
     XCTAssertFalse(containerSource.contains("isLoadingFocusAnchorFocused"))
@@ -422,11 +492,9 @@ final class SystemViewDefaultStyleTests: XCTestCase {
   func testMediaDetailSeasonInformationButtonStaysEnabled() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/MediaDetailView.swift")
 
-    XCTAssertTrue(
-      source.contains(
-        "guard !(detail.canDirectlySubscribe && viewModel.isUnsubscribing) else { return }"
-      )
-    )
+    // 目标分支把直接订阅门禁收口到 blocksHeaderSubscribe（取消中或订阅状态仍在等结论）。
+    XCTAssertTrue(source.contains("!Self.blocksHeaderSubscribe("))
+    XCTAssertTrue(source.contains("return isUnsubscribing || preloadTask.isDirectSubscriptionStatusPending"))
     XCTAssertFalse(
       source.contains(".disabled(detail.canDirectlySubscribe && viewModel.isUnsubscribing)")
     )
@@ -472,6 +540,17 @@ final class SystemViewDefaultStyleTests: XCTestCase {
         [".padding(.horizontal, 8)", ".focusSection()"]
       )
     )
+  }
+
+  /// 订阅列表的电影/电视剧和试看菜单都要保留记录来源的直接详情入口。
+  func testSubscriptionMenusKeepOriginalSourceEntry() throws {
+    let source = try Self.source(at: "MoviePilot-TV/Views/Pages/SubscriptionsView.swift")
+
+    XCTAssertTrue(source.contains("private func navigateToSourceDetail"))
+    XCTAssertTrue(source.contains("onViewSourceDetail: navigateToSourceDetail"))
+    XCTAssertEqual(source.components(separatedBy: "if let sourceDetailTitle").count - 1, 2)
+    XCTAssertTrue(source.contains("navigationCoordinator.push("))
+    XCTAssertTrue(source.contains("subscribe.navigationMediaInfo()"))
   }
 
   @MainActor
@@ -782,10 +861,12 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
   func testHorizontalLoadMoreIndicatorsAlignToPosterArea() throws {
     let detailSource = try Self.source(at: "MoviePilot-TV/Views/Pages/MediaDetailView.swift")
+    // 媒体卡片行（推荐 / 豆瓣推荐 / 类似）的加载尾巴在共用货架里；人物卡片行仍在详情页。
+    let shelfSource = try Self.source(at: "MoviePilot-TV/Views/Components/DetailMediaShelf.swift")
     let searchSource = try Self.source(at: "MoviePilot-TV/Views/Pages/SearchView.swift")
 
+    XCTAssertTrue(shelfSource.contains("RowLoadingTail(height: 384)"))
     XCTAssertTrue(detailSource.contains("RowLoadingTail(height: 315)"))
-    XCTAssertTrue(detailSource.contains("RowLoadingTail(height: 384)"))
     XCTAssertTrue(searchSource.contains("RowLoadingTail(height: 384)"))
     XCTAssertTrue(searchSource.contains("RowLoadingTail(height: 315)"))
   }
@@ -805,14 +886,17 @@ final class SystemViewDefaultStyleTests: XCTestCase {
   func testMediaDetailKeepsFirstRowPeekAndShortContentScrollRange() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/MediaDetailView.swift")
 
+    // 第一页底部露出第二页首行。
     XCTAssertTrue(source.contains(".frame(height: UIScreen.main.bounds.height * 0.94)"))
-    XCTAssertTrue(
+    // 第二页至少一屏高：短内容也能滚到第二页顶部；内容末尾就是滚动区末尾，按行滚动到底时停住，
+    // 不再在末尾垫一屏空白。
+    XCTAssertTrue(source.contains(".frame(minHeight: UIScreen.main.bounds.height, alignment: .top)"))
+    XCTAssertFalse(
       containsTrimmedLineSequence(
         source,
         ["Color.clear", ".frame(height: UIScreen.main.bounds.height)"]
       )
     )
-    XCTAssertFalse(source.contains(".frame(minHeight: UIScreen.main.bounds.height, alignment: .top)"))
   }
 
   func testMediaDetailNavigationUsesUnifiedImageLifecycleInSource() throws {
@@ -821,7 +905,8 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
     XCTAssertTrue(detailSource.contains("@ObservedObject var imageLifecycle: PageImageLifecycle"))
     XCTAssertTrue(detailSource.contains("navigationCoordinator.push(destination)"))
-    XCTAssertTrue(menuSource.contains("navigationCoordinator.push(item)"))
+    XCTAssertTrue(menuSource.contains("mediaActionHandler.openMediaDetail("))
+    XCTAssertTrue(menuSource.contains("in: navigationCoordinator"))
     XCTAssertFalse(detailSource.contains("navigationPath.count"))
     XCTAssertFalse(detailSource.contains("scheduleBackgroundReleaseAfterNavigationStarts"))
     XCTAssertFalse(menuSource.contains("onDidNavigate"))
@@ -896,22 +981,23 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     let container = try Self.source(at: "MoviePilot-TV/Views/Pages/MediaDetailContainerView.swift")
 
     // 渐进渲染：容器立即渲染详情页，完整详情未到先用卡片媒体；不再整块遮罩交叉淡入。
-    XCTAssertTrue(container.contains("detail: preloadTask.fullDetail ?? media"))
+    XCTAssertTrue(
+      container.contains("isAwaitingDetailTarget ? media : (preloadTask.fullDetail ?? media)"))
+    XCTAssertTrue(container.contains("guard !isAwaitingDetailTarget else { return false }"))
+    XCTAssertTrue(container.contains("allowsPageRequests: !isAwaitingDetailTarget"))
     XCTAssertTrue(container.contains("isEntryLoading: !isReady"))
     XCTAssertTrue(container.contains("MediaDetailLoadingCover.isReady("))
     XCTAssertFalse(container.contains("MediaLoadingView("))
-    // 标题移动进位，不淡入。
-    XCTAssertTrue(view.contains("entryTitleOffset"))
-    XCTAssertTrue(view.contains("initialValue: isEntryLoading && presentationStyle == .standard ? 28 : 0"))
-    XCTAssertTrue(view.contains("guard isEntryLoading, presentationStyle == .standard, !reduceMotion else"))
-    XCTAssertTrue(view.contains("withAnimation(.easeOut(duration: 0.45)) { entryTitleOffset = 0 }"))
+    // 加载期标题不额外上移：只保留内容就绪后真实文本撑高带来的那一次位移。
+    XCTAssertFalse(view.contains("entryTitleOffset"))
+    XCTAssertFalse(view.contains("withAnimation(.easeOut(duration: 0.45)) { entryTitleOffset = 0 }"))
     // 按钮加载期胶囊在、文案透明、action 门禁不可按（但仍可聚焦保返回导航）；就绪后文案淡入。
     XCTAssertTrue(view.contains(".opacity(isEntryLoading ? 0.35 : 1)"))
     XCTAssertTrue(view.contains("guard allowsRequests, !isEntryLoading else { return }"))
     XCTAssertTrue(view.contains(".transition(.opacity)"))
     XCTAssertTrue(view.contains("if viewModel.hasAppliedFullDetail {"))
-    XCTAssertTrue(view.contains(".disabled(isEntryLoading)"))
-    XCTAssertTrue(view.contains(".accessibilityHidden(isEntryLoading)"))
+    XCTAssertTrue(view.contains(".disabled(isEntryLoading || locksContentPage)"))
+    XCTAssertTrue(view.contains(".accessibilityHidden(isEntryLoading || locksContentPage)"))
     XCTAssertTrue(view.contains("guard allowsRequests, presentationStyle == .direct, let detail else { return }"))
     XCTAssertTrue(view.contains("viewModel.applyFullDetail(detail)"))
     // 可变槽位就地占位，行高对齐真实 caption；加载感用占位上的斜向高光扫过，不用加载图标。
@@ -922,12 +1008,30 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(view.contains("timeline.date.timeIntervalSinceReferenceDate / 2.0"))
     XCTAssertTrue(view.contains(".white.opacity(0.5)"))
     XCTAssertTrue(view.contains(".fill(Color.white.opacity(0.18))"))
-    XCTAssertTrue(view.contains(".opacity(isEntryLoading ? 0.22 : 0)"))
+    // 入口压暗跟着背景占位/大图走：占位显示时 0.22，大图解码后撤掉，第二页不用这层。
+    XCTAssertTrue(view.contains("MediaDetailBackgroundPresentation.dimOpacity("))
+    XCTAssertTrue(view.contains("backdrop: backdropPresentation,"))
+    XCTAssertFalse(view.contains(".opacity(isEntryLoading ? 0.22 : 0)"))
     XCTAssertTrue(view.contains(".mask(content)"))
     XCTAssertTrue(view.contains("accessibilityReduceMotion"))
     // 不预填卡片简介/评分。
     XCTAssertFalse(container.contains("media.overview"))
     XCTAssertFalse(container.contains("media.vote_average"))
+  }
+
+  func testDelayedRecognitionProgressStaysLightAndNonBlockingInSource() throws {
+    let indicators = try Self.source(
+      at: "MoviePilot-TV/Views/Components/LoadingIndicators.swift")
+    let modifier = try Self.source(
+      at: "MoviePilot-TV/Views/Components/MediaActionModifier.swift")
+
+    XCTAssertEqual(DelayedProgressOverlay.delay, .milliseconds(800))
+    XCTAssertTrue(indicators.contains("struct DelayedProgressOverlay"))
+    XCTAssertTrue(indicators.contains(".allowsHitTesting(false)"))
+    XCTAssertTrue(indicators.contains(#"accessibilityLabel("正在识别媒体信息")"#))
+    XCTAssertTrue(modifier.contains("DelayedProgressOverlay(isActive: handler.isRecognizingTmdb)"))
+    XCTAssertFalse(modifier.contains(#"BlockingProgressOverlay(text: "正在识别媒体信息…")"#))
+    XCTAssertFalse(modifier.contains("mediaDetailPreparingOverlay"))
   }
 
   func testSystemViewModelRechecksPermissionBeforePublishingCustomRules() throws {

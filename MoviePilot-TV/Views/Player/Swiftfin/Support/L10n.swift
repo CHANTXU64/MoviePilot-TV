@@ -16,13 +16,13 @@ import Foundation
 // swiftlint:disable all
 nonisolated enum L10n {
 
-    static let aspectFill = "保持纵横比填充"
     static let audio = "音频"
     static let audioBitrate = "音频码率"
     static let audioCodec = "音频编码"
+    static let audioDelay = "音频延迟"
+    static let subtitleLoadFailed = "字幕加载失败。请在「字幕」菜单中重试或选择其他轨道。"
     static let audioDropped = "此片源的音频无法播放，可尝试其他版本或媒体服务器 App。"
     static let audioDroppedWithTracks = "当前音频无法播放，可在「音频」菜单切换音轨。"
-    static let audioOffset = "音频偏移"
     static let audioSampleRate = "音频采样率"
     static let auto = "自动"
     static let bitrate = "比特率"
@@ -35,7 +35,6 @@ nonisolated enum L10n {
     static let closePlayer = "关闭播放器"
     static let closePlayerWarning = "您确定要关闭播放器吗？"
     static let container = "格式"
-    static let custom = "自定义设置"
     static let decrease = "递减"
     static let direct = "直接串流播放"
     static let directPlay = "直接播放"
@@ -88,7 +87,7 @@ nonisolated enum L10n {
     static func seasonAndEpisode(_ p1: Any, _ p2: Any) -> String {
         String(format: "第 %1$@ 季第 %2$@ 集", String(describing: p1), String(describing: p2))
     }
-    static let secondarySubtitleOffset = "辅助字幕偏移"
+    static let secondarySubtitleDelay = "辅助字幕延迟"
     static let secondarySubtitles = "辅助字幕"
     static let session = "详情"
     static let showOnSkipBack = "向后跳转时显示"
@@ -100,7 +99,7 @@ nonisolated enum L10n {
     static func streamInfoWithMethod(_ p1: Any) -> String {
         String(format: "%@ 信息", String(describing: p1))
     }
-    static let subtitleOffset = "字幕偏移"
+    static let subtitleDelay = "字幕延迟"
     static let subtitleTrack = "轨道"
     static let subtitles = "字幕"
     static let system = "跟随系统"

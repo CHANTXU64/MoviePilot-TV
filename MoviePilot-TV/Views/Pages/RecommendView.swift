@@ -5,13 +5,15 @@ struct RecommendView: View {
   @ObservedObject var navigationCoordinator: ImageNavigationCoordinator
   var allowsRequests = true
   var onReturnToRoot: (UUID) -> Void = { _ in }
+  /// 空页面「打开设置」：跳到设置里推荐页的「货架与顺序」。
+  var onOpenSettings: () -> Void = {}
   @Environment(\.scenePhase) private var scenePhase
 
   var body: some View {
     NavigationStack(path: $navigationCoordinator.path) {
       Group {
         if allowsRequests {
-          RecommendRootContent(isSelected: isSelected)
+          RecommendRootContent(isSelected: isSelected, onOpenSettings: onOpenSettings)
         } else {
           AppBackground()
         }
@@ -42,6 +44,7 @@ struct RecommendView: View {
 /// 推荐根页独立于详情历史，外部打开也保留列表和滚动状态。
 private struct RecommendRootContent: View {
   let isSelected: Bool
+  let onOpenSettings: () -> Void
   @StateObject private var viewModel = RecommendViewModel()
   @State private var subscriptionHandler = SubscriptionHandler()
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
@@ -56,10 +59,10 @@ private struct RecommendRootContent: View {
           items: paginator.items,
           isLoading: paginator.isFirstLoading,
           isLoadingMore: paginator.isLoadingMore,
+          hasError: paginator.hasError,
+          onRetry: { paginator.startRefresh() },
           onLoadMore: { newId in
-            Task {
-              await paginator.loadMore(newId)
-            }
+            paginator.startLoadMoreOrRetryAfterError(newId)
           },
           header: {
             VStack(spacing: 20) {
@@ -90,7 +93,7 @@ private struct RecommendRootContent: View {
           }
         )
       } else if viewModel.filteredShelves.isEmpty {
-        VStack(spacing: 24) {
+        VStack(spacing: 32) {
           if !viewModel.visibleCategories.isEmpty {
             CategoryPickerView(
               categories: viewModel.visibleCategories,
@@ -100,11 +103,13 @@ private struct RecommendRootContent: View {
               viewModel.onCategoryChanged()
             }
           }
-          Text("没有已启用的推荐货架")
-            .font(.headline)
-            .foregroundStyle(.secondary)
+          EmptyDataView(
+            title: "没有已启用的推荐货架",
+            systemImage: AppSymbol.tabRecommend,
+            description: "在 设置 → 推荐页 → 货架与顺序 里开启",
+            actionTitle: "打开设置",
+            action: onOpenSettings)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
         // 在 Paginator 初始化完成前显示加载指示器
         FirstLoadIndicator(minHeight: nil, maxHeight: .infinity)
@@ -117,6 +122,7 @@ private struct RecommendRootContent: View {
     .mediaSubscriptionAlerts(using: subscriptionHandler)
     .onAppear { viewModel.reloadLocalConfig() }
     .task(id: isSelected) {
+      viewModel.setPageActive(isSelected)
       guard isSelected else { return }
       await viewModel.refreshSources()
     }

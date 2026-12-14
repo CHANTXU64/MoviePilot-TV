@@ -37,19 +37,7 @@ struct ShelfMenuPicker<Value: Hashable>: View {
         }
       }
     } label: {
-      HStack(spacing: 12) {
-        Text(label?(value) ?? value)
-          .lineLimit(1)
-        if let detail = selected?.detail {
-          Text(detail)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: true, vertical: false)
-        }
-        Image(systemName: AppSymbol.menuDisclosure)
-          .font(.caption.bold())
-          .foregroundStyle(.secondary)
-          .accessibilityHidden(true)
-      }
+      MenuButtonLabel(text: label?(value) ?? value, detail: selected?.detail)
     }
     .menuStyle(.button)
     .menuOrder(groups.isEmpty ? .automatic : .fixed)
@@ -76,6 +64,29 @@ struct ShelfMenuPicker<Value: Hashable>: View {
       ForEach(choices) { option in
         Button { selection = option.value } label: { option.menuLabel() }
       }
+    }
+  }
+}
+
+/// 下拉菜单按钮的文字：当前值后面跟上下箭头，表示点开是选项菜单。
+/// `ShelfMenuPicker` 和自己拼菜单的页面按钮（如探索页插件多选）共用。
+struct MenuButtonLabel: View {
+  let text: String
+  var detail: String? = nil
+
+  var body: some View {
+    HStack(spacing: 12) {
+      Text(text)
+        .lineLimit(1)
+      if let detail {
+        Text(detail)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: true, vertical: false)
+      }
+      Image(systemName: AppSymbol.menuDisclosure)
+        .font(.caption.bold())
+        .foregroundStyle(.secondary)
+        .accessibilityHidden(true)
     }
   }
 }

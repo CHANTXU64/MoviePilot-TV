@@ -155,6 +155,9 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
   let items: [MediaInfo]
   let isLoading: Bool
   let isLoadingMore: Bool
+  /// 首屏加载失败：空网格没有卡片可触底，只能给一个可聚焦的恢复入口。
+  let hasError: Bool
+  let onRetry: () -> Void
   let onLoadMore: (MediaInfo.ID?) -> Void
   let header: Header
   let contextMenu: ((MediaInfo) -> ContextMenu)?
@@ -162,6 +165,7 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
   let loadMoreThreshold: Int
   let loadsImages: Bool
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
+  @EnvironmentObject private var mediaActionHandler: MediaActionHandler
 
   /// 预加载防抖器：引用类型，内部状态变化不会触发 View 刷新
   @State private var preloadDebouncer = GridPreloadDebouncer()
@@ -174,6 +178,8 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
     items: [MediaInfo],
     isLoading: Bool,
     isLoadingMore: Bool,
+    hasError: Bool = false,
+    onRetry: @escaping () -> Void = {},
     onLoadMore: @escaping (MediaInfo.ID?) -> Void,
     loadMoreThreshold: Int = 24,
     loadsImages: Bool = true,
@@ -186,6 +192,8 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
     self.items = items
     self.isLoading = isLoading
     self.isLoadingMore = isLoadingMore
+    self.hasError = hasError
+    self.onRetry = onRetry
     self.onLoadMore = onLoadMore
     self.loadMoreThreshold = loadMoreThreshold
     self.loadsImages = loadsImages
@@ -216,6 +224,8 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
     items: [MediaInfo],
     isLoading: Bool,
     isLoadingMore: Bool,
+    hasError: Bool = false,
+    onRetry: @escaping () -> Void = {},
     onLoadMore: @escaping (MediaInfo.ID?) -> Void,
     loadMoreThreshold: Int = 24,
     loadsImages: Bool = true,
@@ -227,6 +237,8 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
     self.items = items
     self.isLoading = isLoading
     self.isLoadingMore = isLoadingMore
+    self.hasError = hasError
+    self.onRetry = onRetry
     self.onLoadMore = onLoadMore
     self.loadMoreThreshold = loadMoreThreshold
     self.loadsImages = loadsImages
@@ -252,7 +264,7 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
 
   /// 页头与网格之间 `VStack` 已有 20pt，这里补足到海报聚焦后需要的距离。
   private static var gridTopInset: CGFloat {
-    max(0, PosterCardFocus.topClearance(forImageSize: MediaCard.defaultPosterSize) - 20)
+    PosterCardFocus.extraTopClearance(forImageSize: MediaCard.defaultPosterSize, existingInset: 20)
   }
 
   var body: some View {
@@ -270,13 +282,27 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
           // 整页加载的转圈由 ScrollView 外层的 pageLoadingOverlay 居中显示。
           EmptyView()
         } else if items.isEmpty {
-          HStack {
-            Spacer()
-            Text("暂无数据")
-              .foregroundColor(.secondary)
-              .padding()
-              .focusable()
-            Spacer()
+          if hasError {
+            // 首屏加载失败没有卡片可触底，「加载更多」那条自动重试路径到不了这里。
+            VStack(spacing: 12) {
+              Text("加载失败")
+                .font(.body)
+                .foregroundStyle(.secondary)
+              Button("重试", action: onRetry)
+            }
+            .frame(maxWidth: .infinity, minHeight: 120)
+            .padding(.top, 25)
+            // 整块撑满宽度当焦点区域：从上下哪一列按过来都能进到「重试」。
+            .focusSection()
+          } else {
+            HStack {
+              Spacer()
+              Text("暂无数据")
+                .foregroundColor(.secondary)
+                .padding()
+                .focusable()
+              Spacer()
+            }
           }
         } else {
 
@@ -412,7 +438,15 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
       onShareTapped?(share)
     } else {
       preloadDebouncer.cancel(itemID: item.id, listIdentity: listIdentity)
-      navigationCoordinator.push(item)
+      let sourceToken = navigationCoordinator.sourceToken()
+      Task { @MainActor in
+        await mediaActionHandler.openMediaDetail(
+          item,
+          in: navigationCoordinator,
+          sourceToken: sourceToken,
+          loadingPosterURL: item.imageURLs.poster
+        )
+      }
     }
   }
 
@@ -488,6 +522,8 @@ extension MediaGridView where Header == EmptyView {
     items: [MediaInfo],
     isLoading: Bool,
     isLoadingMore: Bool,
+    hasError: Bool = false,
+    onRetry: @escaping () -> Void = {},
     onLoadMore: @escaping (MediaInfo.ID?) -> Void,
     loadMoreThreshold: Int = 24,
     loadsImages: Bool = true,
@@ -500,6 +536,8 @@ extension MediaGridView where Header == EmptyView {
       items: items,
       isLoading: isLoading,
       isLoadingMore: isLoadingMore,
+      hasError: hasError,
+      onRetry: onRetry,
       onLoadMore: onLoadMore,
       loadMoreThreshold: loadMoreThreshold,
       loadsImages: loadsImages,
@@ -517,6 +555,8 @@ extension MediaGridView where Header == EmptyView, ContextMenu == EmptyView {
     items: [MediaInfo],
     isLoading: Bool,
     isLoadingMore: Bool,
+    hasError: Bool = false,
+    onRetry: @escaping () -> Void = {},
     onLoadMore: @escaping (MediaInfo.ID?) -> Void,
     loadMoreThreshold: Int = 24,
     loadsImages: Bool = true,
@@ -528,6 +568,8 @@ extension MediaGridView where Header == EmptyView, ContextMenu == EmptyView {
       items: items,
       isLoading: isLoading,
       isLoadingMore: isLoadingMore,
+      hasError: hasError,
+      onRetry: onRetry,
       onLoadMore: onLoadMore,
       loadMoreThreshold: loadMoreThreshold,
       loadsImages: loadsImages,

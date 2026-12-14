@@ -687,23 +687,12 @@ final class ImageLoadWindowTests: XCTestCase {
     parentBackdrop.acceptRetrievedImage(image)
     XCTAssertTrue(parentSurface.image === image)
 
-    let card = makeSlot(key: "card", lifecycle: parent, role: .detailBackdropFallback)
-    let cardSurface = PageManagedImageView()
-    let cardDemand = PageImageDemandLease()
-    card.attach(cardSurface, demandID: cardDemand.id)
-    cardDemand.bind(to: card, isEnabled: true)
-    let cardImage = try XCTUnwrap(UIImage(systemName: "photo"))
-    card.acceptRetrievedImage(cardImage)
-    XCTAssertTrue(cardSurface.image === cardImage)
-
     let child = coordinator.lifecycle(for: coordinator.push(resourceRequest("child")))
     let preview = try XCTUnwrap(parentSurface.image)
     XCTAssertEqual(preview.cgImage?.width, 320)
     XCTAssertEqual(preview.cgImage?.height, 180)
     XCTAssertFalse(preview === image)
     XCTAssertFalse(parentBackdrop.hasLoadedPageImage)
-    XCTAssertFalse(card.hasLoadedPageImage)
-    XCTAssertNil(cardSurface.image)
     let childBackdrop = makeSlot(key: "child", lifecycle: child, role: .detailBackdrop)
     let childSurface = PageManagedImageView()
     let childDemand = PageImageDemandLease()
@@ -836,45 +825,14 @@ final class ImageLoadWindowTests: XCTestCase {
     XCTAssertTrue(parent.backdropPreview(for: "backdrop") === newPreview.image)
   }
 
-  func testDetailBackdropCardCanProvidePreviewAfterPrimaryIsRemoved() throws {
-    let coordinator = ImageNavigationCoordinator(apiService: .testingInstance())
-    coordinator.setStackForeground(true)
-    let parent = coordinator.lifecycle(for: coordinator.push(resourceRequest("parent")))
-    parent.setDetailBackdropVisible(true)
-    let card = makeSlot(key: "card", lifecycle: parent, role: .detailBackdropFallback)
-    let cardSurface = PageManagedImageView()
-    let cardDemand = PageImageDemandLease()
-    card.attach(cardSurface, demandID: cardDemand.id)
-    cardDemand.bind(to: card, isEnabled: true)
-    let cardImage = try XCTUnwrap(UIImage(systemName: "photo"))
-    card.acceptRetrievedImage(cardImage)
-    XCTAssertNotNil(parent.backdropPreview(for: "card"))
-
-    let backdrop = makeSlot(key: "backdrop", lifecycle: parent, role: .detailBackdrop)
-    let backdropSurface = PageManagedImageView()
-    let backdropDemand = PageImageDemandLease()
-    backdrop.attach(backdropSurface, demandID: backdropDemand.id)
-    backdropDemand.bind(to: backdrop, isEnabled: true)
-    backdrop.acceptRetrievedImage(try XCTUnwrap(UIImage(systemName: "film")))
-    XCTAssertNil(parent.backdropPreview(for: "card"))
-    backdropDemand.cancel()
-    backdrop.detach(backdropSurface)
-
-    coordinator.push(resourceRequest("child"))
-    let preview = try XCTUnwrap(cardSurface.image)
-    XCTAssertTrue(preview === parent.backdropPreview(for: "card"))
-    XCTAssertFalse(preview === cardImage)
-    XCTAssertFalse(card.hasLoadedPageImage)
-
-    parent.setDetailBackdropVisible(false)
-    XCTAssertNil(parent.backdropPreview(for: "card"))
-    XCTAssertNil(cardSurface.image)
-  }
-
   func testHidingDetailBackdropClearsAttachedSurfaceAndRejectsLateImage() throws {
     let coordinator = ImageNavigationCoordinator(apiService: .testingInstance())
     coordinator.setStackForeground(true)
     let lifecycle = coordinator.lifecycle(for: coordinator.push(resourceRequest("detail")))
+    let request = MediaDetailBackgroundRequest(
+      configuration: "current", backdropURL: URL(string: "https://example.invalid/detail.jpg"), posterURLs: [],
+      allowsRequests: true, hasResolvedDetail: true, detailFailed: false, hasLocalBackground: false)
+    lifecycle.updateDetailBackground(request)
     let backdrop = makeSlot(key: "detail", lifecycle: lifecycle, role: .detailBackdrop)
     let surface = PageManagedImageView()
     let demand = PageImageDemandLease()
@@ -884,6 +842,11 @@ final class ImageLoadWindowTests: XCTestCase {
     let image = try XCTUnwrap(UIImage(systemName: "film"))
     backdrop.acceptRetrievedImage(image)
     XCTAssertNotNil(lifecycle.backdropPreview(for: "detail"))
+    // 单独一个 detailBackdrop slot 解码成功不算首屏大图已显示（Top Shelf 缓存层也是这个 role），
+    // 要由首屏大图视图的 onSuccess 通知；这里直接调用它代替视图回调。
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .initial)
+    lifecycle.detailBackdropDidDisplay(for: request.backdrop)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .displayed)
     surface.layer.contents = image.cgImage
     XCTAssertTrue(surface.image === image)
 
@@ -893,13 +856,166 @@ final class ImageLoadWindowTests: XCTestCase {
     XCTAssertNil(surface.image)
     XCTAssertNil(surface.layer.contents)
     XCTAssertFalse(backdrop.hasLoadedPageImage)
-    XCTAssertNil(lifecycle.backdropPreview(for: "detail"))
+    XCTAssertNil(lifecycle.backdropPreview(for: "detail"), "翻回 Hero 时直接等原图")
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)
+
+    let refreshedRequest = MediaDetailBackgroundRequest(
+      configuration: "refreshed", backdropURL: request.backdrop.url, posterURLs: [],
+      allowsRequests: true, hasResolvedDetail: true, detailFailed: false, hasLocalBackground: false)
+    lifecycle.updateDetailBackground(refreshedRequest)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring, "第二页换图时继续等新大图")
 
     lifecycle.setDetailBackdropVisible(true)
     XCTAssertEqual(backdrop.retrievalStartCount, 2)
+    XCTAssertNil(surface.image)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)
     backdrop.acceptRetrievedImage(image)
     XCTAssertTrue(surface.image === image)
+    lifecycle.detailBackdropDidFail(for: request.backdrop)
+    lifecycle.detailBackdropDidDisplay(for: request.backdrop)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)
+    lifecycle.detailBackdropDidDisplay(for: refreshedRequest.backdrop)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .displayed)
     XCTAssertNotNil(lifecycle.backdropPreview(for: "detail"))
+  }
+
+  func testRestoringDetailBackdropInstallsWithoutInnerCrossfade() throws {
+    let coordinator = ImageNavigationCoordinator(apiService: .testingInstance())
+    coordinator.setStackForeground(true)
+    let lifecycle = coordinator.lifecycle(for: coordinator.push(resourceRequest("detail")))
+    let request = MediaDetailBackgroundRequest(
+      configuration: "current", backdropURL: URL(string: "https://example.invalid/restore.jpg"), posterURLs: [],
+      allowsRequests: true, hasResolvedDetail: true, detailFailed: false, hasLocalBackground: false)
+    lifecycle.updateDetailBackground(request)
+    let backdrop = makeSlot(
+      key: "restore", lifecycle: lifecycle, role: .detailBackdrop,
+      fadeDuration: MediaDetailView.heroBackdropFadeDuration)
+    let surface = PageManagedImageView()
+    let demand = PageImageDemandLease()
+    backdrop.attach(surface, demandID: demand.id)
+    demand.bind(to: backdrop, isEnabled: true)
+    lifecycle.setDetailBackdropVisible(true)
+    let image = try XCTUnwrap(UIImage(systemName: "film"))
+
+    backdrop.acceptRetrievedImage(image)
+    XCTAssertEqual(surface.lastInstallFadeDuration, MediaDetailView.heroBackdropFadeDuration, "首次加载从占位淡入")
+    lifecycle.detailBackdropDidDisplay(for: request.backdrop)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .displayed)
+
+    lifecycle.setDetailBackdropVisible(false)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)
+    XCTAssertNil(surface.lastInstallFadeDuration)
+
+    lifecycle.setDetailBackdropVisible(true)
+    backdrop.acceptRetrievedImage(image)
+    XCTAssertEqual(surface.lastInstallFadeDuration, 0, "从第二页恢复时直接铺满大图，由外层整体淡入，不透出底层占位")
+  }
+
+  func testReattachingSurfaceToLoadedOrFailedBackdropSlotDeliversCallbacks() async throws {
+    let coordinator = ImageNavigationCoordinator(apiService: .testingInstance())
+    coordinator.setStackForeground(true)
+    let lifecycle = coordinator.lifecycle(for: coordinator.push(resourceRequest("reattach")))
+    let url = try XCTUnwrap(URL(string: "https://example.invalid/reattach-backdrop.jpg"))
+    let processor = DownsamplingImageProcessor(size: CGSize(width: 100, height: 150))
+    let request = MediaDetailBackgroundRequest(
+      configuration: "current", backdropURL: url, posterURLs: [],
+      allowsRequests: true, hasResolvedDetail: true, detailFailed: false, hasLocalBackground: false)
+    lifecycle.updateDetailBackground(request)
+    lifecycle.setDetailBackdropVisible(true)
+
+    let slotKey = PageManagedImageView.slotKey(
+      url: url, processor: processor, role: .detailBackdrop,
+      skipsMemoryCache: true, fadeDuration: MediaDetailView.heroBackdropFadeDuration, scaleFactor: nil)
+    let slot = lifecycle.retainedImageResource(for: slotKey) {
+      PageImageSlot(
+        key: slotKey, url: url, processor: processor, role: .detailBackdrop,
+        skipsMemoryCache: true, loadsDiskFileSynchronously: false,
+        fadeDuration: MediaDetailView.heroBackdropFadeDuration,
+        performsImageRetrieval: false, lifecycle: lifecycle)
+    }
+
+    let demand = PageImageDemandLease()
+    let initialSurface = PageManagedImageView()
+    initialSurface.configure(
+      url: url, processor: processor, isEnabled: true, role: .detailBackdrop,
+      participatesInPageLifecycle: true, skipsMemoryCache: true, loadsDiskFileSynchronously: false,
+      fadeDuration: MediaDetailView.heroBackdropFadeDuration,
+      onSuccess: { lifecycle.detailBackdropDidDisplay(for: request.backdrop) },
+      onFailure: { lifecycle.detailBackdropDidFail(for: request.backdrop) },
+      lifecycle: lifecycle, gridImageDemandContext: nil, demandLease: demand)
+
+    // 先显示一次再退到第二页进入 .restoring，模拟内存优化下翻回首屏等待恢复期间重建视图。
+    let image = try XCTUnwrap(UIImage(systemName: "film"))
+    slot.acceptRetrievedImage(image)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .displayed)
+    lifecycle.setDetailBackdropVisible(false)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)
+    lifecycle.setDetailBackdropVisible(true)
+
+    // 视图在空 surfaces 窗口被拆下，但 demandLease 仍存活；大图在此时完成解码。
+    initialSurface.detach()
+    slot.acceptRetrievedImage(image)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)
+
+    let displayed = expectation(description: "复装已解码图后补发 onSuccess 退出 restoring")
+    let reattachedSurface = PageManagedImageView()
+    reattachedSurface.configure(
+      url: url, processor: processor, isEnabled: true, role: .detailBackdrop,
+      participatesInPageLifecycle: true, skipsMemoryCache: true, loadsDiskFileSynchronously: false,
+      fadeDuration: MediaDetailView.heroBackdropFadeDuration,
+      onSuccess: {
+        lifecycle.detailBackdropDidDisplay(for: request.backdrop)
+        displayed.fulfill()
+      },
+      onFailure: { XCTFail("成功复装不应触发失败回调") },
+      lifecycle: lifecycle, gridImageDemandContext: nil, demandLease: demand)
+    XCTAssertTrue(reattachedSurface.image === image)
+    await fulfillment(of: [displayed], timeout: 5)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .displayed)
+
+    // 同样验证空 surfaces 窗口失败后，复装视图会补发 onFailure 退回占位态。
+    lifecycle.setDetailBackdropVisible(false)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)
+    lifecycle.setDetailBackdropVisible(true)
+    reattachedSurface.detach()
+    slot.acceptRetrievalFailure()
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)
+
+    let failed = expectation(description: "复装已失败 slot 后补发 onFailure 退回 initial")
+    let fallbackSurface = PageManagedImageView()
+    fallbackSurface.configure(
+      url: url, processor: processor, isEnabled: true, role: .detailBackdrop,
+      participatesInPageLifecycle: true, skipsMemoryCache: true, loadsDiskFileSynchronously: false,
+      fadeDuration: MediaDetailView.heroBackdropFadeDuration,
+      onSuccess: { XCTFail("失败复装不应触发成功回调") },
+      onFailure: {
+        lifecycle.detailBackdropDidFail(for: request.backdrop)
+        failed.fulfill()
+      },
+      lifecycle: lifecycle, gridImageDemandContext: nil, demandLease: demand)
+    await fulfillment(of: [failed], timeout: 5)
+    XCTAssertEqual(lifecycle.detailBackdropPresentation, .initial)
+
+    // 旧代际已被释放时，排队的异步通知不再误触。
+    lifecycle.setDetailBackdropVisible(false)
+    lifecycle.setDetailBackdropVisible(true)
+    fallbackSurface.detach()
+    slot.acceptRetrievedImage(image)
+    var staleNotified = false
+    let canceledSurface = PageManagedImageView()
+    canceledSurface.configure(
+      url: url, processor: processor, isEnabled: true, role: .detailBackdrop,
+      participatesInPageLifecycle: true, skipsMemoryCache: true, loadsDiskFileSynchronously: false,
+      fadeDuration: MediaDetailView.heroBackdropFadeDuration,
+      onSuccess: { staleNotified = true },
+      onFailure: nil,
+      lifecycle: lifecycle, gridImageDemandContext: nil, demandLease: demand)
+    lifecycle.setDetailBackdropVisible(false)
+    await Task.yield()
+    await Task.yield()
+    XCTAssertFalse(staleNotified, "已释放代际的异步复装回调应被拦截")
+    canceledSurface.detach()
+    demand.cancel()
   }
 
   func testSameMediaUsesIndependentRouteOwnersAcrossStacks() {
@@ -1001,7 +1117,8 @@ final class ImageLoadWindowTests: XCTestCase {
   private func makeSlot(
     key: String,
     lifecycle: PageImageLifecycle,
-    role: PageImageRole = .content
+    role: PageImageRole = .content,
+    fadeDuration: TimeInterval = 0
   ) -> PageImageSlot {
     lifecycle.retainedImageResource(for: key) {
       PageImageSlot(
@@ -1011,7 +1128,7 @@ final class ImageLoadWindowTests: XCTestCase {
         role: role,
         skipsMemoryCache: true,
         loadsDiskFileSynchronously: false,
-        fadeDuration: 0,
+        fadeDuration: fadeDuration,
         performsImageRetrieval: false,
         lifecycle: lifecycle
       )

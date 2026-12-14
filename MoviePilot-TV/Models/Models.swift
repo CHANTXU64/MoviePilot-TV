@@ -8,6 +8,10 @@ extension Notification.Name {
   static let subscriptionDidUpdate = Notification.Name("subscriptionDidUpdate")
   /// 用户在保存订阅期间返回，保存最终成功后显示一次成功提示
   static let subscriptionSaveDidComplete = Notification.Name("subscriptionSaveDidComplete")
+  /// 名称识别跳过去后核对出认错，已记进反向缓存；object 是记下它的 `APIService`，
+  /// 核对信息见 `NameRecognitionCheck(rejectionNotification:from:)`。
+  /// 还拿着这个识别结果的预载任务和首页卡片据此丢掉它，下次按下时重新识别。
+  static let nameRecognitionRejected = Notification.Name("nameRecognitionRejected")
   /// 试看的一集入库可以播放了，且当时没有页面在显示它；object 是所属的 APIService
   static let episodeTrialDidBecomeReady = Notification.Name("episodeTrialDidBecomeReady")
   /// 会话登出通知（主动登出或自动重连失败后发送，用于清理会话相关缓存）
@@ -392,6 +396,130 @@ nonisolated struct MediaInfoJSON: Decodable {
   }
 }
 
+/// 从豆瓣 / Bangumi / AniList 卡片打开 TMDB 详情页时带上的来源条目。
+///
+/// 只用于本机导航：不编码、不参与 `MediaInfo.id` 和相等判断，也不写回 `douban_id` /
+/// `bangumi_id`。目标页据此直接使用来源条目，而不是再按名称识别一次。
+nonisolated struct TMDBRouteOrigin: Equatable, Hashable {
+  /// 来源站点：douban / bangumi / anilist。
+  let source: String
+  /// 来源原生 ID。
+  let mediaID: String
+  /// 来源条目的类型：映射返回的 type，或卡片自带的 type。
+  let sourceType: String
+  /// 这次导航目标的 TMDB 编号。
+  let tmdbID: Int
+  /// 这次导航目标的 TMDB 类型：movie / tv。
+  let tmdbType: String
+  /// 后端确认的 TMDB 季；整剧映射时为 nil。
+  let tmdbSeason: Int?
+  /// 来源条目自己明确带的季号；整剧卡片或电影为 nil。
+  /// 整剧映射没有确认 TMDB 季时用它避免把第二季条目填到第一季。
+  let sourceSeason: Int?
+  /// 是否需要在完整详情应用后，用来源季再向后端确认一次 TMDB 季。
+  /// 只有编号来自卡片自带的 tmdb_id、且来源季 ≥ 2 时为 true；映射目标已经带着季查过。
+  let needsSeasonConfirmation: Bool
+
+  init(
+    source: String,
+    mediaID: String,
+    sourceType: String,
+    tmdbID: Int,
+    tmdbType: String,
+    tmdbSeason: Int?,
+    sourceSeason: Int? = nil,
+    needsSeasonConfirmation: Bool = false
+  ) {
+    self.source = source
+    self.mediaID = mediaID
+    self.sourceType = sourceType
+    self.tmdbID = tmdbID
+    self.tmdbType = tmdbType
+    self.tmdbSeason = tmdbSeason
+    self.sourceSeason = sourceSeason
+    self.needsSeasonConfirmation = needsSeasonConfirmation
+  }
+
+  var identity: MediaIdentity {
+    MediaIdentity(source: source, mediaId: mediaID)
+  }
+
+  /// 豆瓣评论/推荐接口使用的媒体类型。映射给的是 movie/tv，卡片给的是“电影/电视剧”。
+  var doubanMediaType: String? {
+    Self.doubanMediaType(forSourceType: sourceType)
+  }
+
+  /// 来源侧类型换成豆瓣评论/推荐接口用的“电影/电视剧”；映射反查也用这一条。
+  static func doubanMediaType(forSourceType sourceType: String) -> String? {
+    switch sourceType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "movie", "电影": return "电影"
+    case "tv", "电视剧", "剧集": return "电视剧"
+    default: return nil
+    }
+  }
+
+  /// 打开来源详情页时使用的展示类型。
+  var displaySourceType: String {
+    doubanMediaType ?? sourceType
+  }
+
+  /// 当前页的季能否直接使用来源条目。
+  ///
+  /// 电影始终可以；电视剧优先按后端确认的 TMDB 季精确匹配。没有确认季时，
+  /// 只有来源本身没有明确季或明确是第 1 季，才沿用「第 1 季」的整剧规则；
+  /// 来源明确是第 2 季及以后时，必须先拿到后端确认的 TMDB 季，不能直接使用。
+  func canUseSourceSeason(_ season: Int?) -> Bool {
+    switch tmdbType.lowercased() {
+    case "movie":
+      return true
+    case "tv":
+      guard let season, season >= 0 else { return false }
+      if let tmdbSeason { return season == tmdbSeason }
+      guard sourceSeason == nil || sourceSeason == 1 else { return false }
+      return season == 1
+    default:
+      return false
+    }
+  }
+
+  /// 后端确认 TMDB 季后的新来源信息；不改变来源身份和来源季。
+  func confirmingTMDBSeason(_ season: Int) -> TMDBRouteOrigin {
+    TMDBRouteOrigin(
+      source: source,
+      mediaID: mediaID,
+      sourceType: sourceType,
+      tmdbID: tmdbID,
+      tmdbType: tmdbType,
+      tmdbSeason: season,
+      sourceSeason: sourceSeason,
+      needsSeasonConfirmation: false
+    )
+  }
+}
+
+/// 首页「最近添加」卡片带来的「跳转媒体库」快照（只在本机导航时携带，不编码、不参与身份比较）。
+/// 播放线索单独放在 `MediaInfo.libraryItemHint`，这里只用于跳转；Plex 的 `raw_id` 只作为这里的条目编号。
+nonisolated struct LibraryJumpSnapshot: Hashable, Sendable {
+  /// 卡片所在服务器名（MoviePilot 配置里的名字）。
+  var server: String
+  var serverType: MediaServerType?
+  /// 卡片的入库条目编号：有 `item_id` 时用它，Plex 卡片用 `raw_id`。
+  var itemID: String
+  /// 卡片链接对应的精确深链。裸 `plex://` 只打开 App 首页，不算条目链接，这里是 nil。
+  var appLink: URL?
+  /// 详情页的 TMDB 目标就是从这张卡片的入库条目确认出来的，不是按同名识别猜的。
+  var isConfirmedByNavigation: Bool
+
+  /// 卡片对应的入库条目。
+  var itemRef: MediaServerItemRef { MediaServerItemRef(itemID: itemID, server: server) }
+
+  /// 这份快照是否就是入库查询给出的那条条目（服务器和编号都对得上）。
+  func matches(_ ref: MediaServerItemRef) -> Bool {
+    guard let server = ref.server else { return false }
+    return server == self.server && ref.itemID == itemID
+  }
+}
+
 nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   struct ImageURLs: Hashable {
     let poster: URL?
@@ -483,10 +611,19 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   /// 关联的原始订阅分享对象（如果适用）
   let subscribeShare: SubscribeShare?
   /// 从首页「最近添加」打开时，那张卡在媒体服务器上的条目（只在本机导航时带着，不编码、不参与身份比较）。
-  /// MoviePilot 还没同步到这个条目时（入库查询查不到），详情页用它找到这份文件播放，起播前照常按编号核对。
+  /// 只有原流程认可的 `item_id` 才带；MoviePilot 还没同步到这个条目时（入库查询查不到），详情页用它播放，
+  /// 起播前照常按编号核对。Plex 的 `raw_id` 不进入这里，只放在 `libraryJumpSnapshot`。
   var libraryItemHint: MediaServerItemRef? = nil
+  /// 上面这张卡片带来的「跳转媒体库」快照（只在本机导航时带着，不编码、不参与身份比较）。
+  var libraryJumpSnapshot: LibraryJumpSnapshot? = nil
   /// 共享映射指定的 TMDB 季号，交给目标详情的剧集行选季。只在本机导航时携带。
   var tmdbSeasonHint: Int? = nil
+  /// 这次导航来自哪个豆瓣 / Bangumi / AniList 条目（只在本机导航时携带，不编码）。
+  /// 只有后端确认过关系（共享映射、按需查找）或编号直接来自条目本身的合法 `tmdb_id` 时才挂。
+  var tmdbRouteOrigin: TMDBRouteOrigin? = nil
+  /// 编号来自名称识别时带的核对信息（只在本机导航时携带，不编码、不参与身份比较）：
+  /// 详情加载完按年份核对，明显不是同一部的记进反向缓存。不当作来源条目使用。
+  var nameRecognitionCheck: NameRecognitionCheck? = nil
   /// Web 会把插件媒体对象直接作为 `media_in` 回传；保留未建模字段以免丢失插件契约。
   private let rawPayload: [String: JSONValue]?
 
@@ -954,6 +1091,13 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   }
 }
 
+extension MediaInfo {
+  /// 详情能否直接展示：后端可能返回 200 但 body 为空/残缺，解码后所有字段都是 nil，不能拿去填详情页。
+  nonisolated var hasDisplayableDetail: Bool {
+    title != nil || tmdb_id != nil || douban_id != nil
+  }
+}
+
 struct DownloaderConf: Codable {
   /// 名称
   let name: String
@@ -1019,6 +1163,8 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
   @Published var name: String?
   /// 大小
   @Published var size: Int64?
+  /// 当前选中文件的总大小。追加文件时会变，旧后端或下载器未提供时为空。
+  @Published var selectedSize: Double?
   /// 关联的媒体信息
   @Published var media: DownloadingMediaInfo?
   // 季集格式 (如 S01E01)
@@ -1039,6 +1185,7 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
   enum CodingKeys: String, CodingKey {
     case hash, title, name, state, progress, dlspeed, upspeed, size, left_time, media,
       season_episode, userid, username
+    case selectedSize = "selected_size"
   }
 
   required init(from decoder: Decoder) throws {
@@ -1058,6 +1205,7 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
     title = decodedTitle
     name = decodedName
     size = decodedSize
+    selectedSize = try? container.decodeIfPresent(Double.self, forKey: .selectedSize)
     media = decodedMedia
     season_episode = decodedSeasonEpisode
     userid = decodedUserId
@@ -1097,6 +1245,7 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
     try container.encode(dlspeed, forKey: .dlspeed)
     try container.encode(upspeed, forKey: .upspeed)
     try container.encode(size, forKey: .size)
+    try container.encodeIfPresent(selectedSize, forKey: .selectedSize)
     try container.encode(left_time, forKey: .left_time)
     try container.encode(media, forKey: .media)
     try container.encode(season_episode, forKey: .season_episode)
@@ -1109,6 +1258,7 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
     if title != other.title { title = other.title }
     if name != other.name { name = other.name }
     if size != other.size { size = other.size }
+    if selectedSize != other.selectedSize { selectedSize = other.selectedSize }
     if media != other.media { media = other.media }
     if season_episode != other.season_episode { season_episode = other.season_episode }
     if state != other.state { state = other.state }
@@ -1479,6 +1629,39 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     )
   }
 
+  /// 是不是同一部剧的另一集。剧集卡的 id 是单集的：看完一集后服务器换成下一集，id 跟着变。
+  /// 后端不给剧的编号，各服务器剧集卡的标题都是剧名，只能按标题认；同名的两部剧会被当成一部，
+  /// 所以只能用来决定卡排在哪、焦点给谁，不能用来判定是同一部作品。
+  nonisolated func isOtherEpisode(ofSameShowAs other: MediaServerPlayItem) -> Bool {
+    guard id != other.id, type == "电视剧", other.type == "电视剧", let showTitle else { return false }
+    return showTitle == other.showTitle
+  }
+
+  /// 能用来认剧的剧名。Emby、Jellyfin、极空间适配器缺剧名时会把空值格式化成 "None"，和空标题一样认不出是哪部剧。
+  private nonisolated var showTitle: String? {
+    let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    return title.isEmpty || title == "None" ? nil : title
+  }
+
+  /// 消失的卡由哪张新出现的同一部剧接替：按 `gone` 的顺序，各取 `arrivals` 里第一张还没被领走的同剧条目。
+  /// 「继续观看」的排序和焦点都用它配对，同一次刷新里卡排在哪和焦点给谁一致。返回 消失的 id → 接替的条目。
+  /// 两边的重复 id 都只算一次：同一张卡不会占两个位置。
+  nonisolated static func episodeReplacements(
+    gone: [MediaServerPlayItem], arrivals: [MediaServerPlayItem]
+  ) -> [String: MediaServerPlayItem] {
+    var claimedIDs = Set<String>()
+    var replacements: [String: MediaServerPlayItem] = [:]
+    for old in gone where !replacements.keys.contains(old.id) {
+      if let replacement = arrivals.first(where: {
+        !claimedIDs.contains($0.id) && $0.isOtherEpisode(ofSameShowAs: old)
+      }) {
+        claimedIDs.insert(replacement.id)
+        replacements[old.id] = replacement
+      }
+    }
+    return replacements
+  }
+
   /// 供手动构造使用的 init (常用于 Preview 或 Mock)
   init(
     id: String, title: String, subtitle: String? = nil, type: String? = nil, image: String? = nil,
@@ -1528,9 +1711,22 @@ struct TransferDirectoryConf: Codable, Hashable {
   let library_type_folder: FlexibleBool?
 }
 
-struct FilterRuleGroup: Codable, Hashable {
+nonisolated struct FilterRuleGroup: Codable, Hashable {
   /// 名称
   let name: String
+  /// 规则串：`>` 分隔的优先级层级，命中第一个层级决定种子顺序。
+  let rule_string: String?
+  /// 适用媒体类型：全部/电影/电视剧/音乐。
+  let media_type: String?
+  /// 适用媒体类别。
+  let category: String?
+
+  init(name: String, rule_string: String? = nil, media_type: String? = nil, category: String? = nil) {
+    self.name = name
+    self.rule_string = rule_string
+    self.media_type = media_type
+    self.category = category
+  }
 }
 
 struct SubscribeRequest: Codable {
@@ -2594,6 +2790,14 @@ extension TransferHistory {
     return text.isEmpty ? nil : text.formattedSeasonEpisode()
   }
 
+  /// 重新整理时后端实际使用的源文件所在存储：成功且方式含 `move` 的记录改用目标侧文件
+  /// （`app/api/endpoints/transfer.py` 的 `_resolve_manual_transfer_source_fileitems`），
+  /// 其余记录仍用源侧文件。跨存储判断必须跟这条规则一致，否则同存储会被判成跨存储。
+  var redoSourceStorage: String? {
+    if status.value, (mode ?? "").contains("move") { return dest_storage ?? src_storage }
+    return src_storage
+  }
+
   /// 失败记录的后端失败原因：仅失败记录且 trim 后非空白才返回；成功记录与空白原因一律返回 nil。
   /// maxLength 非 nil 时截取前 maxLength 个字符（列表行概览用），nil 返回完整原因（详情页用）。
   func failureReason(maxLength: Int? = nil) -> String? {
@@ -2616,8 +2820,16 @@ struct FileItem: Codable, Equatable {
 }
 
 struct StorageConf: Codable, Hashable {
+  /// 稳定实例 ID。MoviePilot v3.3.0 起同一类型可以配置多个实例，旧后端没有这个字段。
+  var id: String? = nil
   let name: String
   let type: String
+
+  /// 提交给后端的存储引用：优先实例 ID；旧后端缺 `id` 时回退类型别名（等于该类型的首实例）。
+  var reference: String {
+    if let id, !id.isEmpty { return id }
+    return type
+  }
 }
 
 /// 订阅分享
@@ -3253,7 +3465,7 @@ struct ResourceSearchResultCollector {
 /// 自定义过滤规则
 /// - 对应后端: CustomFilterRules 配置项
 /// - 应用场景: 在搜索资源后，根据用户在设置中选择的规则对结果进行前端过滤。
-struct CustomRule: Codable, Identifiable, Hashable {
+nonisolated struct CustomRule: Codable, Identifiable, Hashable {
   /// 规则ID
   let id: String
   /// 名称

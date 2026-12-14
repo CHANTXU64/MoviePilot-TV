@@ -60,7 +60,9 @@ enum UIPreviewScenesEpisode {
           note: "应用内播放不可用（无权限/未开启）：面板只有单集简介，没有播放与试看按钮。"
         ) {
           UIPreviewEpisodeActionScene(
-            entry: EpisodeEntry(availability: nil, trialBlock: .unsupported))
+            entry: EpisodeEntry(
+              availability: nil,
+              trialBlock: .unsupported(EpisodeTrialAvailability.requirementMessage)))
         },
         .page(
           id: "episode.trialRule.sheet",
@@ -169,23 +171,23 @@ struct UIPreviewEpisodeCardOverlayGrid: View {
     State(label: "需要确认", status: .attention, runtimeText: nil, progress: nil),
     State(
       label: "搜索资源中",
-      status: .trialInProgress(.init(label: "搜索资源中", fraction: nil, stage: .search)),
+      status: .trialInProgress(.init(label: "搜索资源中", percentage: nil, stage: .search)),
       runtimeText: nil, progress: nil),
     State(
       label: "下载 42%",
-      status: .trialInProgress(.init(label: "下载中 42%", fraction: 0.42, stage: .download)),
+      status: .trialInProgress(.init(label: "下载中 42%", percentage: 42, stage: .download)),
       runtimeText: nil, progress: nil),
     State(
       label: "等待整理",
-      status: .trialInProgress(.init(label: "等待整理", fraction: nil, stage: .organize)),
+      status: .trialInProgress(.init(label: "等待整理", percentage: nil, stage: .organize)),
       runtimeText: nil, progress: nil),
     State(
       label: "等待入库",
-      status: .trialInProgress(.init(label: "等待入库", fraction: nil, stage: .library)),
+      status: .trialInProgress(.init(label: "等待入库", percentage: nil, stage: .library)),
       runtimeText: nil, progress: nil),
     State(
       label: "正在取消试看",
-      status: .trialInProgress(.init(label: "正在取消试看", fraction: nil, stage: nil)),
+      status: .trialInProgress(.init(label: "正在取消试看", percentage: nil, stage: nil)),
       runtimeText: nil, progress: nil),
     State(label: "不做状态叠层", status: nil, runtimeText: nil, progress: nil),
   ]

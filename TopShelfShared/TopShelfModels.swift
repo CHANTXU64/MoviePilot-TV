@@ -1,4 +1,31 @@
+import CryptoKit
 import Foundation
+
+/// 深链的账号边界。
+///
+/// `imageNamespace` 是每个会话新生成的随机 UUID，只能用来分区缓存和刷新凭据。用它判断
+/// "这张卡片还能不能打开"，会让改权限、重登、切服后所有旧卡片一起失效，而主屏上的卡片
+/// 生命周期比会话长得多，用户看到的就是"卡片点不动、App 只打开不跳详情"。
+/// 这里用稳定的 profile key（服务地址 + 用户 ID）派生的短哈希做账号标识：同一账号的旧卡片
+/// 仍然可以打开，换账号才失效。派生值本身不含服务地址和用户 ID。
+nonisolated enum TopShelfAccountKey {
+  static func make(from profileKey: String?) -> String? {
+    guard let profileKey else { return nil }
+    let value = profileKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !value.isEmpty else { return nil }
+    return SHA256.hash(data: Data(value.utf8)).prefix(8)
+      .map { String(format: "%02x", $0) }
+      .joined()
+  }
+
+  /// 卡片和当前会话是否属于同一账号。旧卡片没有账号标识时，退回按会话号判断。
+  static func matches(card: String?, current: String?, sessionID: String, currentSessionID: String)
+    -> Bool
+  {
+    if let card, let current { return card == current }
+    return sessionID == currentSessionID
+  }
+}
 
 nonisolated enum TopShelfEntryOrigin: String, Codable, Sendable {
   case recommend
@@ -33,6 +60,8 @@ nonisolated struct TopShelfSelection: Codable, Equatable, Hashable, Identifiable
 nonisolated struct TopShelfRoutePayload: Codable, Equatable, Sendable {
   let sessionID: String
   let entryOrigin: TopShelfEntryOrigin
+  /// 卡片所属账号的稳定标识；旧卡片没有这个字段，打开时退回 `sessionID` 判断。
+  var accountKey: String? = nil
   let source: String?
   let mediaID: String?
   let mediaIDPrefix: String?

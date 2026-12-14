@@ -26,44 +26,30 @@ final class DoubanDiscussionAvailabilityTests: XCTestCase {
 
   // MARK: - 入口条件
 
-  /// 版本、豆瓣 ID、媒体类型三者缺一不可；音乐/合集等类型后端无法解析媒体类型。
-  func testEligibilityRequiresVersionDoubanIDAndSupportedMediaType() {
-    let movie = MediaInfo(
-      douban_id: "1292052",
-      source: "douban",
-      title: "肖申克的救赎",
-      type: "电影"
-    )
-    XCTAssertTrue(DoubanDiscussionAvailability.isEligible(detail: movie, backendVersion: "v3.2.1"))
-    XCTAssertFalse(DoubanDiscussionAvailability.isEligible(detail: movie, backendVersion: "v3.2.0"))
-    XCTAssertFalse(DoubanDiscussionAvailability.isEligible(detail: movie, backendVersion: nil))
+  /// 区块入口只看后端版本和媒体类型：豆瓣 ID 由详情页解析（详情自带 → IMDb 直查 → 名称识别），
+  /// 这里不再要求详情自带豆瓣 ID；音乐、合集等类型后端无法解析媒体类型，不能进。
+  func testCanLoadRequiresSupportedVersionAndMediaType() {
+    XCTAssertTrue(DoubanDiscussionAvailability.canLoad(mediaType: "电影", backendVersion: "v3.2.1"))
+    XCTAssertTrue(DoubanDiscussionAvailability.canLoad(mediaType: "电视剧", backendVersion: "v3.3.0"))
+    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: "电影", backendVersion: "v3.2.0"))
+    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: "电影", backendVersion: nil))
+    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: "音乐", backendVersion: "v3.2.1"))
+    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: "合集", backendVersion: "v3.2.1"))
+    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: nil, backendVersion: "v3.2.1"))
+  }
 
-    let noDouban = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "测试", type: "电影")
-    XCTAssertFalse(
-      DoubanDiscussionAvailability.isEligible(detail: noDouban, backendVersion: "v3.2.1"))
+  /// 豆瓣 ID 与媒体类型的规范化：空白和 "0" 按缺失处理，只认电影/电视剧。
+  func testNormalizationRejectsBlankZeroAndUnsupportedTypes() {
+    XCTAssertEqual(DoubanDiscussionAvailability.normalizedDoubanID(" 1292052 "), "1292052")
+    XCTAssertNil(DoubanDiscussionAvailability.normalizedDoubanID("   "))
+    XCTAssertNil(DoubanDiscussionAvailability.normalizedDoubanID("0"))
+    XCTAssertNil(DoubanDiscussionAvailability.normalizedDoubanID(nil))
 
-    let blankDouban = MediaInfo(douban_id: "   ", source: "douban", title: "测试", type: "电影")
-    XCTAssertFalse(
-      DoubanDiscussionAvailability.isEligible(detail: blankDouban, backendVersion: "v3.2.1"))
-
-    // 与媒体身份的来源 ID 判据一致，"0" 按缺失处理。
-    let zeroDouban = MediaInfo(douban_id: "0", source: "douban", title: "测试", type: "电影")
-    XCTAssertFalse(
-      DoubanDiscussionAvailability.isEligible(detail: zeroDouban, backendVersion: "v3.2.1"))
-
-    let music = MediaInfo(douban_id: "1", source: "douban", title: "测试", type: "音乐")
-    XCTAssertFalse(DoubanDiscussionAvailability.isEligible(detail: music, backendVersion: "v3.2.1"))
-
-    let collection = MediaInfo(douban_id: "1", source: "douban", title: "测试", type: "合集")
-    XCTAssertFalse(
-      DoubanDiscussionAvailability.isEligible(detail: collection, backendVersion: "v3.2.1"))
-
-    let missingType = MediaInfo(douban_id: "1", source: "douban", title: "测试")
-    XCTAssertFalse(
-      DoubanDiscussionAvailability.isEligible(detail: missingType, backendVersion: "v3.2.1"))
-
-    let tv = MediaInfo(douban_id: "1", source: "douban", title: "测试", type: "电视剧")
-    XCTAssertTrue(DoubanDiscussionAvailability.isEligible(detail: tv, backendVersion: "v3.2.1"))
+    XCTAssertEqual(DoubanDiscussionAvailability.normalizedMediaType(" 电影 "), "电影")
+    XCTAssertEqual(DoubanDiscussionAvailability.normalizedMediaType("电视剧"), "电视剧")
+    XCTAssertNil(DoubanDiscussionAvailability.normalizedMediaType("音乐"))
+    XCTAssertNil(DoubanDiscussionAvailability.normalizedMediaType("合集"))
+    XCTAssertNil(DoubanDiscussionAvailability.normalizedMediaType(nil))
   }
 
   // MARK: - 行状态与区块可见性

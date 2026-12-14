@@ -59,12 +59,12 @@ enum VideoPlayerDefaults {
   /// 控制条显示多久后自动收起；只显示进度条（跳转、轻触触控板）时更短。
   static let controlsAutoHideInterval: TimeInterval = 5
   static let progressAutoHideInterval: TimeInterval = 2
-  static let playbackRates: [Double] = [0.5, 1.0, 1.25, 1.5, 2.0]
+  static let playbackRates: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
   /// 控制条收起后再按 Menu 是否先确认再退出。
   static let confirmClose = false
   static let appMaximumBitrate: PlaybackBitrate = .auto
   static let supplements: [VideoPlayerSupplementType] = VideoPlayerSupplementType.supportedCases
-  /// 工具栏按钮。Swiftfin 默认还有「填充」（`.aspectFill`），这里不放；字幕选择直接放工具栏，不进「…」菜单。
+  /// 工具栏按钮：字幕选择直接放工具栏，不进「…」菜单。
   static let barActionButtons: [VideoPlayerActionButton] = [.playPreviousItem, .playNextItem, .subtitles]
   static let menuActionButtons: [VideoPlayerActionButton] = [
     .audio, .audioOffset, .subtitleOffset, .playbackSpeed, .pictureInPicture, .playbackSettings,
@@ -165,6 +165,8 @@ final class MediaSession {
     var isReady = false
     var isSeekable = false
     var isBuffering = false
+    /// 缓冲已走到恢复阈值的百分比（0…1）；引擎量不出目标的路径为 nil。
+    var rebufferFraction: Double?
     var duration: Duration?
   }
 
@@ -337,9 +339,6 @@ final class MediaSession {
     return playerAdapter.videoState.videoSize
   }
 
-  /// 投屏只在 iOS 上有。
-  var isRemotePlayback: Bool { false }
-
   var playbackBitrate: PlaybackBitrate { VideoPlayerDefaults.appMaximumBitrate }
 
   // MARK: 生命周期
@@ -381,8 +380,9 @@ final class MediaSession {
     refreshPlaybackState()
   }
 
-  /// 从起播到首帧备好整屏盖住（Apple TV App 的做法）：准备期间黑底转圈；开了「匹配内容」时电视切换显示模式期间纯黑
-  /// （HDMI 黑屏约 1 秒，之前露出的首帧和控件就像闪了一下），切好直接揭开。只是遮挡，播放照常进行。
+  /// 从起播到首帧备好整屏盖住（Apple TV App 的做法）：准备期间黑底转圈；开了「匹配内容」时电视切换显示模式期间纯黑。
+  /// 引擎切完才开播，开播且首帧备好就揭开。原生解码的首帧通常在开播前就已备好，声音和画面几乎同时出来；
+  /// 首帧晚于开播时，声音最多领先解码出首帧的这点时间。只是遮挡，播放照常进行。
   /// 播放中换集、换版本不盖：保留当前画面和控制条，加载状态由控制条上的转圈表示。
   /// 边界：原位交接保留旧画面只对原生解码（`VideoRoute.loopback`/`.remoteBypass`）成立；软件解码（`.software`）
   /// 不支持原位交接，引擎会释放软件播放器露出黑帧。换到不同格式（如 SDR↔HDR）时显示模式切换的约 1 秒 HDMI 黑屏也会露出。
@@ -443,8 +443,17 @@ final class MediaSession {
   }
 
   /// 播放设置里可选的版本：只列能直接播放的片源，多于一个时才显示版本选择。
+  /// 只把已确认的附加内容排到最后。其他短版本保留原顺序，标出时长便于辨别。
   static func versions(of sources: [ServerMediaSource]) -> [PlaybackMediaSourceInfo] {
-    sources.filter(\.isDirectlyPlayable).map(PlaybackMediaSourceInfo.init(source:))
+    let versions = PlaybackVersionPolicy.playable(sources)
+    let ordered = versions.filter { $0.role != .extra } + versions.filter { $0.role == .extra }
+    return ordered.map { source, role in
+      var info = PlaybackMediaSourceInfo(source: source)
+      if role != .regular, let seconds = source.runtimeSeconds {
+        info.lengthNote = PlaybackVersionPolicy.lengthText(seconds: seconds)
+      }
+      return info
+    }
   }
 
   /// 为当前条目建立 `MediaPlayerItem`、片段与队列观察。
@@ -515,10 +524,10 @@ final class MediaSession {
   /// 不看“能否控制播放”：播完时播放器可能已经报告不再就绪。
   static func endAction(
     isSwitchingItem: Bool, isSeeking: Bool, isLiveStream: Bool,
-    nextItem: PlaybackIntent?, canLookUpNext: Bool = false, nextNeedsRecheck: Bool = false
+    nextItem: PlaybackIntent?, canLookUpNext: Bool = false, nextNeedsRecheck: Bool = false, isExtra: Bool = false
   ) -> EndAction {
     if isSwitchingItem { return .waitForSwitch }
-    guard !isSeeking, !isLiveStream else { return .exit }
+    guard !isSeeking, !isLiveStream, !isExtra else { return .exit }
     if canLookUpNext, nextItem == nil || nextNeedsRecheck { return .lookUpNext }
     if let nextItem { return .playNext(nextItem) }
     return .exit
@@ -530,7 +539,8 @@ final class MediaSession {
     switch Self.endAction(
       isSwitchingItem: isSwitchingItem, isSeeking: isSeeking, isLiveStream: item.isLiveStream,
       nextItem: queue?.nextItem,
-      canLookUpNext: episodeQueue?.canLookUpNext == true, nextNeedsRecheck: episodeQueue?.nextNeedsRecheck == true)
+      canLookUpNext: episodeQueue?.canLookUpNext == true, nextNeedsRecheck: episodeQueue?.nextNeedsRecheck == true,
+      isExtra: session.isPlayingExtra)
     {
     case .waitForSwitch: break
     case .playNext(let next): playNewItem(intent: next)
@@ -730,7 +740,7 @@ final class MediaSession {
     case .statusChanged, .updated:
       refreshPlaybackState()
       syncPlaybackRequestStatus()
-    case .failed, .seekStarted, .positionConfirmed:
+    case .failed, .seekStarted, .positionConfirmed, .tracksConfirmed:
       break
     }
   }
@@ -754,6 +764,7 @@ final class MediaSession {
       isReady: hasStarted && enginePlayer.isPlaybackReady,
       isSeekable: enginePlayer.isSeekable || enginePlayer.status == .ended,
       isBuffering: enginePlayer.isBuffering,
+      rebufferFraction: enginePlayer.isBuffering ? enginePlayer.rebufferFraction : nil,
       duration: duration.isFinite && duration > 0 ? .milliseconds(Int64(duration * 1000)) : nil)
     if playbackState != next {
       playbackState = next
@@ -935,12 +946,16 @@ final class MediaPlayerItem {
 
   var selectedSecondarySubtitleStreamIndex: Int? { nil }
 
+  var subtitleMode: TrackSettings.Mode { player.subtitleMode }
+
   var subtitlesEnabled: Bool {
     #if DEBUG
       if let previewTracks { return previewTracks.subtitlesEnabled }
     #endif
-    return player.selectedSubtitleTrackID != nil
+    return subtitleMode != .off && player.selectedSubtitleTrackID != nil
   }
+
+  var subtitlesRequested: Bool { subtitlesEnabled || player.loadingSubtitleTrackID != nil }
 
   func subtitleTrackIndex(secondary: Bool) -> Int {
     guard !secondary else { return -1 }
@@ -952,12 +967,8 @@ final class MediaPlayerItem {
         return previewTracks.disabledSubtitleIndex ?? previewTracks.defaultSubtitleIndex ?? -1
       }
     #endif
-    let index: Int =
-      if subtitlesEnabled {
-        player.selectedSubtitleTrackID ?? -1
-      } else {
-        disabledSubtitleTrackIndex ?? defaultSubtitleTrackIndex
-      }
+    let index = player.loadingSubtitleTrackID ?? player.selectedSubtitleTrackID
+      ?? disabledSubtitleTrackIndex ?? defaultSubtitleTrackIndex
     guard player.subtitleTracks.contains(where: { $0.id == index }) else { return -1 }
     return index
   }
@@ -989,9 +1000,12 @@ final class MediaPlayerItem {
     guard !secondary, canSelectTracks,
       index == -1 || player.subtitleTracks.contains(where: { $0.id == index })
     else { return }
-    let wasEnabled = subtitlesEnabled
-    disabledSubtitleTrackIndex = index
-    if wasEnabled { selectSubtitle(index) }
+    if subtitlesRequested {
+      if index == -1 { disabledSubtitleTrackIndex = -1 }
+      selectSubtitle(index)
+    } else {
+      disabledSubtitleTrackIndex = index
+    }
   }
 
   func setSubtitlesEnabled(_ enabled: Bool) {
@@ -1007,20 +1021,24 @@ final class MediaPlayerItem {
         return
       }
     #endif
-    guard canSelectTracks, enabled != subtitlesEnabled else { return }
-    var index = subtitleTrackIndex(secondary: false)
+    guard canSelectTracks, enabled != subtitlesRequested || (enabled && subtitleMode == .forcedOnly) else { return }
     if enabled {
+      let current = subtitleTrackIndex(secondary: false)
+      var index = subtitleMode == .forcedOnly
+        ? (player.fullSubtitleTrackID(fallback: current >= 0 ? current : nil) ?? -1)
+        : current
       if index < 0 { index = defaultSubtitleTrackIndex }
+      disabledSubtitleTrackIndex = nil
       selectSubtitle(index)
     } else {
-      disabledSubtitleTrackIndex = index
+      disabledSubtitleTrackIndex = player.selectedSubtitleTrackID ?? player.lastConfirmedSubtitleTrackID
       selectSubtitle(-1)
     }
   }
 
   private func selectSubtitle(_ index: Int) {
     let track = player.subtitleTracks.first { $0.id == index }
-    if player.selectedSubtitleTrackID != track?.id {
+    if subtitleMode == .forcedOnly || player.loadingSubtitleTrackID != nil || player.selectedSubtitleTrackID != track?.id {
       player.selectSubtitleTrack(track?.id)
     }
   }
@@ -1041,7 +1059,12 @@ enum PlayerTrackLabel {
       parts.append(title)
     } else {
       if let language = track.language.flatMap({ trimmedNonEmpty([$0]) }) {
-        parts.append(Locale.current.localizedString(forLanguageCode: language) ?? language)
+        // 先按完整标识取本地化名：中文系统下 zh-Hans / zh-Hant 分别是「简体中文」「繁体中文」，
+        // 只按语言代码取会都变成「中文」，分不清简繁。
+        parts.append(
+          Locale.current.localizedString(forIdentifier: language)
+            ?? Locale.current.localizedString(forLanguageCode: language)
+            ?? language)
       } else {
         parts.append("轨道 \(index + 1)")
       }

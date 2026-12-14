@@ -2,23 +2,24 @@ import Foundation
 
 /// Emby：同时探测内网和外网地址（内网优先），再按 MoviePilot `Emby.get_user` 的规则选 Emby 用户。
 struct EmbyConnector: MediaServerConnector {
-  func connect(
+  @MainActor func connect(
     server: MediaServerConf, config: MediaServerConnectionConfig, candidateBaseURLs: [URL],
-    preferredUserName: String?, session: URLSession
+    preferredUserName: String?, session: URLSession, validate: @escaping @MainActor @Sendable () throws -> Void
   ) async throws -> any MediaServerConnection {
     guard let apiKey = config.apiKey else { throw PlaybackError.noPlayableServer }
     let clients = candidateBaseURLs.map {
       EmbyClient(baseURL: $0, apiKey: apiKey, session: session)
     }
     let probe = await PreferredReachability.first(of: clients, grace: MediaServerHTTP.preferredAddressGrace) {
+      try await validate()
       _ = try await $0.publicSystemInfo()
     }
+    try validate()
     let client: EmbyClient
     switch probe {
     case .success(let reachable):
       client = reachable
     case .failure(let failures):
-      try Task.checkCancellation()
       // 有地址连上了、但证书、回包或状态码不对时报这个原因，比“连不上”更能说明问题；都只是连不上（或被系统拦截）时报连不上。
       let reasons = failures.errors.compactMap { ($0 as? EmbyClientError)?.reason }
       if let reason = reasons.first(where: { $0 != .unreachable && $0 != .transportSecurity }) {
@@ -32,6 +33,7 @@ struct EmbyConnector: MediaServerConnector {
     // 候选顺序与 MoviePilot 首页的继续观看、最近添加相同：先当前登录的 MoviePilot 用户名，再服务器配置里的用户名。
     // 播放读写的续播点、已看状态因此和首页显示的是同一个 Emby 用户。
     let users = try await EmbyServerConnection.perform(.listUsers, on: server.name) { try await client.users() }
+    try validate()
     guard let user = EmbyUser.select(from: users, preferredNames: [preferredUserName, config.username]) else {
       throw PlaybackError.noServerUser(server: server.name)
     }
@@ -42,7 +44,7 @@ struct EmbyConnector: MediaServerConnector {
 }
 
 /// 一台 Emby 上的连接：把 Emby 接口转换成 `MediaServerConnection`。
-struct EmbyServerConnection: MediaServerConnection {
+struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   let serverName: String
   let config: MediaServerConnectionConfig
   let preferredUserName: String?
@@ -112,8 +114,16 @@ struct EmbyServerConnection: MediaServerConnection {
       throw PlaybackError.server("媒体服务器“\(serverName)”拒绝播放：\(code)")
     }
     let selection: EmbyDirectPlay.Selection
-    let preferred = preferredSourceID.flatMap { id in info.mediaSources.first { $0.id == id } }
-    switch preferred.map({ EmbyDirectPlay.evaluate($0) }) ?? EmbyDirectPlay.select(from: info.mediaSources) {
+    let result: Result<EmbyDirectPlay.Selection, PlaybackUnsupported>
+    if let preferredSourceID {
+      guard let requested = info.mediaSources.first(where: { $0.id == preferredSourceID }) else {
+        throw PlaybackError.server("所选版本已不可用，请重新选择版本")
+      }
+      result = EmbyDirectPlay.evaluate(requested)
+    } else {
+      result = EmbyDirectPlay.select(from: info.mediaSources)
+    }
+    switch result {
     case .success(let value): selection = value
     case .failure(let reason): throw PlaybackError.unsupported(reason)
     }
@@ -121,14 +131,76 @@ struct EmbyServerConnection: MediaServerConnection {
       try client.directStreamURL(itemID: item.id, selection: selection, playSessionID: info.playSessionID)
     }
     let fallbackItemID = info.mediaSources.count == 1 ? item.id : nil
+    // 选中版本先解析一次用于播放载荷；版本列表再各自解析用于轨道准入。两处用同一套规则，
+    // 保证 `ServerMediaSource.tracks` 和 `PlaybackPayload.externalSubtitles` 的准入一致。
+    let selectedSubtitles = resolvedExternalSubtitles(of: selection.source)
+    logSkippedExternalSubtitles(
+      in: selection.source, resolvedPositions: Set(selectedSubtitles.map { $0.position }))
     return PreparedStream(
-      item: item, source: selection.source.serverSource(fallbackItemID: fallbackItemID, chapterImage: chapterImageURL),
-      sources: info.mediaSources.map { $0.serverSource(fallbackItemID: fallbackItemID, chapterImage: chapterImageURL) },
-      playSessionID: info.playSessionID, streamURL: streamURL)
+      item: item,
+      source: selection.source.serverSource(
+        fallbackItemID: fallbackItemID, chapterImage: chapterImageURL,
+        playableExternalSubtitlePositions: Set(selectedSubtitles.map { $0.position })),
+      sources: info.mediaSources.map { source in
+        let positions = Set(resolvedExternalSubtitles(of: source).map { $0.position })
+        return source.serverSource(
+          fallbackItemID: fallbackItemID, chapterImage: chapterImageURL,
+          playableExternalSubtitlePositions: positions)
+      },
+      playSessionID: info.playSessionID,
+      primary: PlaybackRoute(
+        kind: .embyDirect,
+        payload: PlaybackPayload(
+          media: .url(streamURL), externalSubtitles: externalSubtitles(selectedSubtitles))),
+      fallbacks: [])
+  }
+
+  /// 外挂字幕在服务器流列表里的位置、流本身和已经解析好的交付地址。
+  private typealias ResolvedExternalSubtitle = (position: Int, stream: EmbyMediaStream, url: URL)
+
+  /// 解析一个版本的外挂字幕：格式、交付方式和交付地址一次判定。拿不到可播地址的那条直接跳过。
+  private func resolvedExternalSubtitles(of source: EmbyMediaSource) -> [ResolvedExternalSubtitle] {
+    source.mediaStreams.enumerated().compactMap { position, stream in
+      guard stream.isExternalSubtitle, stream.isPlayableExternalSubtitle,
+        let deliveryURL = trimmedNonEmpty([stream.deliveryURL]),
+        let url = client.subtitleURL(deliveryURL: deliveryURL)
+      else { return nil }
+      return (position, stream, url)
+    }
+  }
+
+  /// 把已解析的外挂字幕转成播放器的外挂字幕。`headers` 留 nil：地址和视频同源，
+  /// 引擎按同源规则继承视频请求头（Emby 视频请求没有请求头，密钥在地址里）。
+  private func externalSubtitles(_ resolved: [ResolvedExternalSubtitle]) -> [ExternalSubtitle] {
+    resolved.compactMap { entry in
+      guard let deliveryURL = trimmedNonEmpty([entry.stream.deliveryURL]),
+        let formatHint = EmbySubtitleFormat.hint(codec: entry.stream.codec, deliveryURL: deliveryURL)
+      else { return nil }
+      return ExternalSubtitle(
+        url: entry.url, title: trimmedNonEmpty([entry.stream.title]), language: entry.stream.language,
+        isForced: entry.stream.isForced ?? false, isHearingImpaired: entry.stream.isHearingImpaired ?? false,
+        isDefault: entry.stream.isDefault ?? false, headers: nil, formatHint: formatHint,
+        serverStreamIndex: entry.stream.index)
+    }
+  }
+
+  /// 外挂字幕没出现在播放器里时，日志要能看出是被格式、交付方式或交付地址挡住了，而不是服务器没有。
+  /// 只记序号和编码，不记地址和密钥。
+  private func logSkippedExternalSubtitles(in source: EmbyMediaSource, resolvedPositions: Set<Int>) {
+    let skipped = source.mediaStreams.enumerated().filter { position, stream in
+      stream.isExternalSubtitle && !resolvedPositions.contains(position)
+    }
+    guard !skipped.isEmpty else { return }
+    let details = skipped.map { _, stream in
+      "序号 \(stream.index.map { String($0) } ?? "无")，编码 \(stream.codec ?? "无")"
+    }
+    Logger.info(
+      "[Playback] 跳过 \(skipped.count) 条外挂字幕（格式不支持、交付方式不符或地址不可用）：\(details.joined(separator: "；"))")
   }
 
   func report(
-    _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool
+    _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool,
+    tracks: PlaybackTrackIndices
   ) async throws {
     var body: [String: JSONValue] = [
       "ItemId": .string(stream.item.id),
@@ -151,6 +223,10 @@ struct EmbyServerConnection: MediaServerConnection {
       body["EventName"] = .string(Self.eventName(progress))
     case .stopped:
       endpoint = .stopped
+    }
+    if event != .start {
+      if let audio = tracks.audio { body["AudioStreamIndex"] = .int(audio) }
+      if let subtitle = tracks.subtitle { body["SubtitleStreamIndex"] = .int(subtitle) }
     }
     try await perform(.report) { try await client.report(endpoint, body: body) }
   }
@@ -217,6 +293,8 @@ struct EmbyServerConnection: MediaServerConnection {
     case .timeUpdate: "TimeUpdate"
     case .pause: "Pause"
     case .unpause: "Unpause"
+    case .audioTrackChange: "AudioTrackChange"
+    case .subtitleTrackChange: "SubtitleTrackChange"
     }
   }
 }

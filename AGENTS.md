@@ -35,10 +35,11 @@
 
 | 用户意图 | 读取文件 |
 | --- | --- |
-| 普通 PR Review、检查最近提交、检查分支、临时检查某个文件 | 查看对应 diff / 提交 / 源码；按下方防复发检查表读取工程不变量相关章节，不读取历史审计 Prompt |
+| 普通 PR Review、检查最近提交、检查分支、临时检查某个文件 | 查看对应 diff / 提交 / 源码；按下方防复发检查表读取工程不变量相关章节 |
 | 检查 `MoviePilot-Frontend` / `MoviePilot` 上游更新对 TV 端影响 | `.agents/prompts/frontend-update.md` |
+| 定时自动检测上游新版本，无破坏时自动登记并开 PR | `.agents/prompts/auto-compat-pr.md`（它会按需引用 `frontend-update.md` 和审查子代理用的 `auto-compat-pr-reviewer.md`） |
 | 新增功能、修 Bug、重构、修改生产代码或回归测试 | 先按下方防复发检查表确定相关主题，再读取 `.agents/engineering-invariants.md` 对应章节 |
-| 准备发布、生成 Release Notes、创建 GitHub Release | `.agents/prompts/release.md` |
+| 准备发布、生成 Release Notes、创建 GitHub Release | `.agents/prompts/release.md`；起草或修改发布说明时再加载 `release-notes` Skill（`.agents/skills/release-notes/SKILL.md`） |
 | 整理 Prompt、文档、工作流 | 读取被修改的相关文件；如新增专项 Prompt，同步更新本路由表 |
 
 ## 路由边界
@@ -102,7 +103,7 @@ xcodebuild -list -project "MoviePilot-TV.xcodeproj"
 xcrun simctl list devices tvOS available
 ```
 
-日常修改先让用户能构建、运行和查看效果；只做必要的单版本构建或相关用例验证。**只有用户明确说 Push（推送）时，才运行完整三版本构建和全套测试**；用户说提交（commit）时只做单版本构建或相关用例验证，不跑三版本矩阵。普通修改、修 Bug、Review、看效果不构成全量测试授权；不要以提前验收为由反复跑全套。构建失败先修构建，不继续后续版本或测试。
+日常修改先让用户能构建、运行和查看效果；只做必要的单版本构建或相关用例验证。**只有用户明确说 Push（推送）时，才运行完整构建和全套测试**（默认只跑最新一个 tvOS，命令见下）；只有改动涉及渲染、布局、调度、播放或系统版本门禁时，才跑三版本矩阵。用户说提交（commit）时只做单版本构建或相关用例验证。普通修改、修 Bug、Review、看效果不构成全量测试授权；不要以提前验收为由反复跑全套。构建失败先修构建，不继续后续版本或测试。
 
 日常入口（单版本增量 Debug 构建，不运行测试）：
 
@@ -112,15 +113,23 @@ python3 scripts/test-tvos.py
 
 日常默认选择最新可用 tvOS runtime，也可用 `--runtime <版本>` 指定当前调试版本。需要定向回归时使用 `--only-testing <用例或套件>`，只构建 Testing 宿主并运行指定用例。
 
-用户明确要求 Push 前的完整验收入口：
+用户明确要求 Push 前的完整验收入口（默认只跑最新一个 tvOS，与 CI 执行的是同一条命令）：
 
 ```bash
-python3 scripts/test-tvos.py --full
+python3 scripts/test-tvos.py --full --runtime 27.2
 ```
 
-`--full` 在 **tvOS 18.5、26.5、最新已安装的 27.x** 上运行完整验证，**默认逐个版本串行运行**：一个版本跑完、删掉自己的模拟器后再开始下一个。这样消除并行资源争用——两套编译加两个模拟器会争用 CPU/GPU，导致离屏字幕渲染（`ImageRenderer`）画空或度量漂移、基于 `Task.yield` 的调度用例竞态、模拟器启动失败，矩阵长期无法干净跑完。开始前必须确认三个 runtime 都可用，缺少任何一个就报错，不允许悄悄只跑最新版本。多版本矩阵的依赖只解析一次（放在建任何模拟器之前），每个版本使用独立的 `tvos-<版本>` 构建目录，避免争用 `build.db`。某一版本的依赖解析、Debug 构建或 Testing 宿主构建失败时停止后续版本；只有测试执行阶段的普通离线用例失败才跑完其余版本并汇总。取消会停掉本次已经启动的版本，后续版本不再开始。每个版本单独创建临时 Apple TV 模拟器，按本次返回的 UDID 执行构建和测试；成功、失败或取消后只关闭并删除自己创建的设备。不要用日常模拟器的名称或 UDID 执行测试，也不要使用 `erase`、`shutdown all` 或 `delete all`。需要提速时加 `--parallel` 改回最多两个版本同时运行（接受上述抖动风险）；`--serial` 已是默认，保留以兼容旧命令。已知限制：18.5 模拟器上 `PositionedSubtitleLayoutTests.testLargeCaptionStyleKeepsPositionedSubtitlesInsideThePicture` 偶发失败——2 倍大字幕右对齐时实际绘制比 `sizeThatFits` 度量宽约 9px、悬出锚点，是该系统版本的文本渲染度量差异，与并行争用无关，串行也消除不了，按已知限制对待，不靠放宽容差掩盖。
+分支第一次 Push 用上面这条全套。同一分支后续 Push，只要没改 Top Shelf 相关代码（`TopShelfShared/`、`MoviePilot-TV-TopShelf/`、`TopShelf*`），可以直接加 `--skip-top-shelf` 跳过 8 个 Top Shelf 套件（197 个用例，实测 127 秒）；只登记兼容版本的分支（没改业务代码和 Top Shelf）第一次 Push 也可以用，Top Shelf 由 PR CI 跑：
 
-CI 使用 GitHub 提供的 `xcode-27` runner，并固定执行 `python3 scripts/test-tvos.py --full --runtime 27.2`；该镜像提供 Xcode 27 与 tvOS 27.0、27.2 runtime，见[官方镜像说明](https://github.com/actions/runner-images/issues/14404)。Push 前完整验收使用三版本矩阵；日常构建、定向测试与提交（commit）使用单版本，不要求提前完成提交验收。实际使用的型号、版本和 UDID 会输出在日志中。矩阵模式下，`--result-bundle-path /tmp/tests.xcresult` 会分别生成 `tests-tvos-18.5.xcresult`、`tests-tvos-26.5.xcresult` 和对应 27.x 的结果包。
+```bash
+python3 scripts/test-tvos.py --full --runtime 27.2 --skip-top-shelf
+```
+
+共享界面和配置等边缘影响由 PR CI 的全套验收兜底。`--skip-top-shelf` 只接受单版本，三版本矩阵仍然跑全套。
+
+改动涉及渲染、布局、调度、播放或系统版本门禁时，去掉 `--runtime` 加跑三版本矩阵：`--full` 在 **tvOS 18.5、26.5、最新已安装的 27.x** 上运行完整验证，**默认逐个版本串行运行**：一个版本跑完、删掉自己的模拟器后再开始下一个。这样消除并行资源争用——两套编译加两个模拟器会争用 CPU/GPU，导致离屏字幕渲染（`ImageRenderer`）画空或度量漂移、基于 `Task.yield` 的调度用例竞态、模拟器启动失败，矩阵长期无法干净跑完。跑三版本矩阵时，开始前必须确认三个 runtime 都可用，缺少任何一个就报错，不允许悄悄退化成只跑最新版本。多版本矩阵的依赖只解析一次（放在建任何模拟器之前），每个版本使用独立的 `tvos-<版本>` 构建目录，避免争用 `build.db`。某一版本的依赖解析、Debug 构建或 Testing 宿主构建失败时停止后续版本；只有测试执行阶段的普通离线用例失败才跑完其余版本并汇总。取消会停掉本次已经启动的版本，后续版本不再开始。每个版本单独创建临时 Apple TV 模拟器，按本次返回的 UDID 执行构建和测试；成功、失败或取消后只关闭并删除自己创建的设备。不要用日常模拟器的名称或 UDID 执行测试，也不要使用 `erase`、`shutdown all` 或 `delete all`。需要提速时加 `--parallel` 改回最多两个版本同时运行（接受上述抖动风险）；`--serial` 已是默认，保留以兼容旧命令。
+
+CI 使用 GitHub 提供的 `xcode-27` runner，并固定执行 `python3 scripts/test-tvos.py --full --runtime 27.2`；该镜像提供 Xcode 27 与 tvOS 27.0、27.2 runtime，见[官方镜像说明](https://github.com/actions/runner-images/issues/14404)。Push 前完整验收默认使用最新一个 tvOS，与 CI 执行的是同一套版本；三版本矩阵只在改动涉及渲染、布局、调度、播放或系统版本门禁时使用。日常构建、定向测试与提交（commit）使用单版本，不要求提前完成 Push 验收。实际使用的型号、版本和 UDID 会输出在日志中。矩阵模式下，`--result-bundle-path /tmp/tests.xcresult` 会分别生成 `tests-tvos-18.5.xcresult`、`tests-tvos-26.5.xcresult` 和对应 27.x 的结果包。
 
 脚本保留 `CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=-` 和串行测试参数，默认跳过三个真实后端套件。定向验证示例：
 
@@ -136,10 +145,10 @@ python3 scripts/test-tvos.py --runtime 27.2 \
 发布专属的版本信息改动不要再跑三版本全套。先看业务提交的记录和对应 PR 的 CI。那些提交已经通过 CI，或本机已经对它们跑过三版本全套，就只在最新一个 tvOS 上兜底：
 
 ```bash
-python3 scripts/test-tvos.py --only-testing MoviePilot-TV-Tests/AppChangelogTests
+TEST_RUNNER_MOVIEPILOT_VALIDATE_RELEASE_MANIFEST=1 python3 scripts/test-tvos.py --only-testing MoviePilot-TV-Tests/AppChangelogTests
 ```
 
-这次只覆盖更新说明和对应断言。汇报时写明看过的提交、CI 结果，以及这次只跑了这个测试，不能写成三版本全套刚刚又通过。对不上已通过的提交、CI 未通过，或改动里还有版本信息以外的代码时，改为上面的 `--full`。
+这次只覆盖更新说明、仓库根目录的兼容清单和对应断言。汇报时写明看过的提交、CI 结果，以及这次只跑了这个测试，不能写成三版本全套刚刚又通过。对不上已通过的提交、CI 未通过，或改动里还有版本信息以外的代码时，保留发布校验环境变量，改用 `--full`（三版本，发布兜底不缩减）。
 
 Xcode 的 Test action 使用独立 `Testing` 配置，安装 `org.chantxu.MoviePilot-TV.Testing` 和对应的 Top Shelf 扩展，使用独立 App Group、钥匙串访问组与偏好/缓存容器。Run action 继续使用正常 Debug App。共享版本和默认身份由 `Configuration/Base.xcconfig` 定义，Testing 继承 Debug 并覆盖独立身份；深链 scheme 由主 App 与扩展 Info.plist 的 `TopShelfURLScheme` 读取，不在代码中写死。测试目标拒绝在普通 Debug/Release 配置编译，以免误用 `xcodebuild test -configuration Debug` 覆盖日常 App。命令行测试统一使用上面的入口；需要手动诊断时，必须使用自己新建的测试设备、`-configuration Testing` 和串行参数。
 
@@ -184,9 +193,9 @@ PR CI 只执行 Simulator 构建、测试和脚本回归，不编译或打包发
 在真实开发环境中：
 
 1. 日常修改不自动运行全量；只有用户明确要求 Push 后，才进入推送前完整验证。用户查看效果期间优先保障日常 Xcode 可用，不并发占用其构建目录。
-2. 用户明确要求 Push Swift / tvOS 修改时，运行上方 `python3 scripts/test-tvos.py --full` 完成依赖解析、Simulator 完整构建和测试；单版本定向验证不能替代这一步。只要求提交（commit）时，只做默认单版本构建或相关用例验证，不跑 `--full`。发布专属的版本信息改动除外：先看业务提交和对应 PR CI，已经通过时只跑上一节的 `AppChangelogTests`，并按实际范围汇报。对不上已通过的提交、CI 未通过，或还有其他代码改动时，仍跑 `--full`。
+2. 用户明确要求 Push Swift / tvOS 修改时，运行上方 `python3 scripts/test-tvos.py --full --runtime <最新版本>` 完成依赖解析、Simulator 完整构建和测试；单版本定向验证不能替代这一步。分支第一次 Push 或改了 Top Shelf 代码时必须用全套（只登记兼容版本的分支除外，见上一节）；同一分支后续 Push 未改 Top Shelf 时可加 `--skip-top-shelf`。改动涉及渲染、布局、调度、播放或系统版本门禁时，去掉 `--runtime` 加跑三版本矩阵（该矩阵不接受 `--skip-top-shelf`）。只要求提交（commit）时，只做默认单版本构建或相关用例验证，不跑 `--full`。发布专属的版本信息改动除外：先看业务提交和对应 PR CI，已经通过时只跑上一节的 `AppChangelogTests`，并按实际范围汇报。对不上已通过的提交、CI 未通过，或还有其他代码改动时，仍跑 `--full`。
 3. 对文档或 Prompt 修改，也应运行仓库可用的轻量检查；如果没有适用检查，必须说明“文档-only 变更，无可运行测试”。
-4. 单版本构建或定向测试失败时禁止提交；三版本验收失败时禁止 Push。除非用户明确要求保留失败状态用于审查，并且提交说明中必须写清楚失败命令与失败原因。
+4. 单版本构建或定向测试失败时禁止提交；完整验收（默认单版本全套，跑三版本矩阵时按三版本）失败时禁止 Push。除非用户明确要求保留失败状态用于审查，并且提交说明中必须写清楚失败命令与失败原因。
 5. Commit 与 Push 前必须在最终回复或提交说明中列出实际运行过的命令和结果。
 6. 只运行 `swift build`、只运行 `swift test`、只运行依赖解析、只打开 Xcode 不构建，都不能视为通过验证。
 
@@ -220,8 +229,8 @@ PR CI 只执行 Simulator 构建、测试和脚本回归，不编译或打包发
 
 对本仓库进行任何代码、配置、文档或工作流修改时，必须遵守：
 
-1. 禁止在未获得用户明确允许的情况下执行 `git commit`、`git push` 或创建 Pull Request；其中私自创建 PR 属于严重违规。用户要求“写好”“整理好”“提交到 GitHub”不足以自动推导为允许 commit/push/开 PR，必须先单独确认。
-2. 禁止直接向 `main` 分支提交任何修改。唯一例外是 `.agents/prompts/release.md` 定义的正式发布流程：用户确认 Release Notes 后，发布专属的新版本信息改动（`AppChangelog.swift`、对应版本断言、README 版本标记和供三种配置的主 App 与 Top Shelf 扩展继承的 `Configuration/Base.xcconfig` 版本号）必须直接在最新 `main` 上修改，不要创建发布分支或 Pull Request；commit、Push 和创建 GitHub Release 仍分别需要用户明确授权。
+1. 禁止在未获得用户明确允许的情况下执行 `git commit`、`git push` 或创建 Pull Request；其中私自创建 PR 属于严重违规。用户要求“写好”“整理好”“提交到 GitHub”不足以自动推导为允许 commit/push/开 PR，必须先单独确认。唯一例外是用户配置的定时任务按 `.agents/prompts/auto-compat-pr.md` 自动登记上游版本：验证通过且独立审查子代理返回 `VERDICT: APPROVE` 后，可以自动 commit、push 到 `ai/compat-<tag>` 并开 PR，但不得合并或推 `main`。交互式对话里跑这个流程，仍要先问用户。
+2. 禁止直接向 `main` 分支提交任何修改。唯一例外是 `.agents/prompts/release.md` 定义的正式发布流程：用户确认 Release Notes 后，发布专属的新版本信息改动（`AppChangelog.swift`、对应版本断言、README 版本标记、供三种配置的主 App 与 Top Shelf 扩展继承的 `Configuration/Base.xcconfig` 版本号，以及 `compatibility.json` 里本次发布版本的新条目）必须直接在最新 `main` 上修改，不要创建发布分支或 Pull Request；commit、Push 和创建 GitHub Release 仍分别需要用户明确授权。发布之外单独更新 `compatibility.json`（例如登记新验证的 MoviePilot 版本）不属于该例外，仍走普通分支和 Pull Request。
 3. 除上述正式发布及其新版本信息同步例外外，每次开始修改前，必须基于最新 `main` 创建独立分支。
 4. AI 创建的分支名必须使用 `ai/xxx` 格式，例如：
    - `ai/add-github-actions-ci`

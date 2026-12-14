@@ -70,8 +70,6 @@ struct DetailExpansionGrid<Focus: Hashable, Header: View, Status: View, Card: Vi
   @StateObject private var dom: GridDOMRetentionController
   @StateObject private var images: GridImageLifecycleController
   private var memoryOptimization = MemoryOptimizationSettings()
-  @FocusState private var topFocused: Bool
-  @FocusState private var bottomFocused: Bool
 
   init(
     columns: [GridItem],
@@ -110,16 +108,9 @@ struct DetailExpansionGrid<Focus: Hashable, Header: View, Status: View, Card: Vi
         if itemIDs.isEmpty {
           status()
         } else {
-          Color.clear
-            .frame(height: 1)
-            .focusable(cardFocus.wrappedValue == nil && firstFocus != nil)
-            .focused($topFocused)
-            .onChange(of: topFocused) { _, focused in
-              guard focused else { return }
-              cardFocus.wrappedValue = firstFocus
-              topFocused = false
-            }
-            .accessibilityHidden(true)
+          FocusRedirector(isEnabled: cardFocus.wrappedValue == nil && firstFocus != nil) {
+            cardFocus.wrappedValue = firstFocus
+          }
 
           let identity = listIdentity
           let retainedCount = dom.retainedItemCount(for: itemIDs.count, listIdentity: identity)
@@ -139,16 +130,9 @@ struct DetailExpansionGrid<Focus: Hashable, Header: View, Status: View, Card: Vi
           }
           .padding()
 
-          Color.clear
-            .frame(height: 1)
-            .focusable(lastFocus != nil)
-            .focused($bottomFocused)
-            .onChange(of: bottomFocused) { _, focused in
-              guard focused else { return }
-              cardFocus.wrappedValue = lastFocus
-              bottomFocused = false
-            }
-            .accessibilityHidden(true)
+          FocusRedirector(isEnabled: lastFocus != nil) {
+            cardFocus.wrappedValue = lastFocus
+          }
         }
       }
     }

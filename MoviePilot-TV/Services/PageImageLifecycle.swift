@@ -17,10 +17,9 @@ enum PageImageRole: String {
   case content
   case activePage
   case detailBackdrop
-  case detailBackdropFallback
 
   var isDetailBackdrop: Bool {
-    self == .detailBackdrop || self == .detailBackdropFallback
+    self == .detailBackdrop
   }
 }
 
@@ -100,6 +99,192 @@ final class PageImageLifecycle: ObservableObject {
     let key: String
     let image: UIImage
   }
+
+  /// 首屏占位随导航条目存活，详情目标和预载任务可以独立替换。
+  @Published private(set) var detailPlaceholder: UIImage?
+  @Published private(set) var detailBackdropPresentation: MediaDetailBackdropPresentation = .initial
+  private weak var detailImageService: APIService?
+  private var backgroundRequest: MediaDetailBackgroundRequest?
+  private var entryPosterConfiguration: String?
+  private var entryPosterSources: [MediaDetailEntryPosterSource] = []
+  private var entryPosterURLs: [URL] = []
+  private var requestedPosterURLs: [URL] = []
+  private var preparedEntryPoster: UIImage?
+  /// 确认没有大图后允许显示入口海报。入口失败时再尝试这些详情海报地址。
+  private var finalPosterFallbackURLs: [URL]?
+  private var detailPosterTask: Task<Void, Never>?
+
+  fileprivate func prepareDetailPoster(
+    sources: [MediaDetailEntryPosterSource],
+    urls: [URL], cardPoster: UIImage?, apiService: APIService, startsMediaLoad: Bool
+  ) {
+    detailImageService = apiService
+    entryPosterConfiguration = apiService.imageConfigurationIdentity
+    entryPosterSources = sources
+    entryPosterURLs = urls
+    if let cardPoster {
+      detailPlaceholder = cardPoster
+      return
+    }
+    if startsMediaLoad,
+      let cached = MediaDetailPlaceholderImage.cachedImage(for: urls, apiService: apiService)
+    {
+      detailPlaceholder = cached
+      return
+    }
+    if let local = MediaDetailPlaceholderImage.localThumbnail(for: urls) {
+      detailPlaceholder = local
+      return
+    }
+    if startsMediaLoad {
+      loadDetailPoster(urls: entryPosterURLs)
+    }
+  }
+
+  /// 按最新图片配置重算入口海报候选；只有地址确实变化时才失效旧请求与已备好的旧图，
+  /// 地址不变时继续复用在途请求。
+  @discardableResult
+  private func refreshEntryPosterSources(for configuration: String) -> Bool {
+    guard entryPosterConfiguration != configuration else { return false }
+    entryPosterConfiguration = configuration
+    guard let detailImageService else { return false }
+    let refreshedEntryURLs = MediaDetailPlaceholderImage.resolveURLs(
+      from: entryPosterSources, using: detailImageService)
+    guard refreshedEntryURLs != entryPosterURLs else { return false }
+    entryPosterURLs = refreshedEntryURLs
+    resetDetailPosterLoad()
+    return true
+  }
+
+  fileprivate func startEntryPosterLoad() {
+    guard !isRemoved else { return }
+    if let detailImageService {
+      refreshEntryPosterSources(for: detailImageService.imageConfigurationIdentity)
+    }
+    guard detailBackdropPresentation == .initial, detailPlaceholder == nil,
+      finalPosterFallbackURLs == nil,
+      detailPosterTask == nil, preparedEntryPoster == nil,
+      requestedPosterURLs != entryPosterURLs
+    else { return }
+    if let detailImageService,
+      let cached = MediaDetailPlaceholderImage.cachedImage(
+        for: entryPosterURLs, apiService: detailImageService)
+    {
+      detailPlaceholder = cached
+      return
+    }
+    loadDetailPoster(urls: entryPosterURLs)
+  }
+
+  func updateDetailBackground(_ request: MediaDetailBackgroundRequest) {
+    guard !isRemoved else { return }
+    let previousBackdrop = backgroundRequest?.backdrop
+    backgroundRequest = request
+
+    // 设置可能在导航入栈后、详情首次提交背景状态前就已经刷新；
+    // 与延后启动共用同一套重算与失效逻辑，避免两处状态脱节。
+    let entryURLsChanged = refreshEntryPosterSources(for: request.backdrop.configuration)
+
+    if !entryURLsChanged, let previousBackdrop, previousBackdrop != request.backdrop,
+      finalPosterFallbackURLs != nil, !request.revealsPosterWithoutBackdrop
+    {
+      // 新配置或新详情带来了大图候选，但入口地址本身不变：只撤回旧详情回退，
+      // 保留仍在读或已备好的入口海报，等新大图真正失败时再显示。
+      if requestedPosterURLs != entryPosterURLs {
+        detailPosterTask?.cancel()
+        detailPosterTask = nil
+        requestedPosterURLs = entryPosterURLs
+      }
+      finalPosterFallbackURLs = nil
+    }
+
+    if let previousBackdrop, previousBackdrop != request.backdrop {
+      // 从第二页返回时继续等当前大图。新请求的结果决定何时结束等待。
+      if detailBackdropPresentation == .displayed
+        || (detailBackdropPresentation == .restoring && request.backdrop.url == nil)
+      {
+        detailBackdropPresentation = .initial
+      }
+    }
+    if request.revealsPosterWithoutBackdrop || finalPosterFallbackURLs != nil {
+      revealFinalDetailPoster(urls: request.posterURLs)
+    } else if entryURLsChanged, request.allowsRequests {
+      // 入口候选地址随配置更新后，若仍处于首屏等待且允许发起请求，立即按新地址查缓存并开始预读。
+      startEntryPosterLoad()
+    }
+  }
+
+  func detailBackdropDidFail(for backdrop: MediaDetailBackgroundRequest.BackdropIdentity) {
+    guard backdrop.url != nil, let backgroundRequest, backgroundRequest.backdrop == backdrop else { return }
+    revealFinalDetailPoster(urls: backgroundRequest.posterURLs)
+  }
+
+  /// 最终没有大图时，底色可以升级成一张海报。已有的首屏占位保持原样。
+  private func revealFinalDetailPoster(urls: [URL]) {
+    guard !isRemoved else { return }
+    if detailBackdropPresentation != .initial {
+      detailBackdropPresentation = .initial
+    }
+    guard detailPlaceholder == nil else { return }
+    let fallbackURLs = urls.filter { !entryPosterURLs.contains($0) }
+    guard finalPosterFallbackURLs != fallbackURLs else { return }
+    if finalPosterFallbackURLs != nil, requestedPosterURLs != entryPosterURLs {
+      // 详情地址换了。已经尝试完的入口海报无需重试，过期的详情请求也不再显示。
+      detailPosterTask?.cancel()
+      detailPosterTask = nil
+      requestedPosterURLs = entryPosterURLs
+    }
+    finalPosterFallbackURLs = fallbackURLs
+    if let preparedEntryPoster {
+      detailPlaceholder = preparedEntryPoster
+    } else if detailPosterTask == nil {
+      // 入口已读完但失败时直接尝试详情海报。入口仍在读时，等结果回来再决定是否回退。
+      loadDetailPoster(urls: requestedPosterURLs.isEmpty && !entryPosterURLs.isEmpty
+        ? entryPosterURLs : fallbackURLs)
+    }
+    preparedEntryPoster = nil
+  }
+
+  private func loadDetailPoster(urls: [URL]) {
+    guard !isRemoved, detailBackdropPresentation == .initial, detailPosterTask == nil,
+      !urls.isEmpty, requestedPosterURLs != urls, let detailImageService
+    else { return }
+    requestedPosterURLs = urls
+    let session = detailImageService.sessionSnapshot()
+    detailPosterTask = Task { [weak self] in
+      let image = await MediaDetailPlaceholderImage.load(
+        urls: urls, apiService: detailImageService, session: session)
+      guard !Task.isCancelled, let self, !self.isRemoved else { return }
+      self.detailPosterTask = nil
+      guard detailImageService.isSessionUnchanged(from: session) else { return }
+      if let fallbackURLs = self.finalPosterFallbackURLs {
+        if let image {
+          self.detailPlaceholder = image
+        } else if urls == self.entryPosterURLs {
+          self.loadDetailPoster(urls: fallbackURLs)
+        }
+      } else {
+        self.preparedEntryPoster = image
+      }
+    }
+  }
+
+  func detailBackdropDidDisplay(for backdrop: MediaDetailBackgroundRequest.BackdropIdentity) {
+    guard !isRemoved, backdrop.url != nil, backgroundRequest?.backdrop == backdrop,
+      detailBackdropPresentation != .displayed
+    else { return }
+    detailBackdropPresentation = .displayed
+    resetDetailPosterLoad()
+  }
+
+  private func resetDetailPosterLoad() {
+    detailPosterTask?.cancel()
+    detailPosterTask = nil
+    preparedEntryPoster = nil
+    requestedPosterURLs = []
+    finalPosterFallbackURLs = nil
+  }
+
   private var stackObservers: [ObjectIdentifier: WeakPageImageStackObserver] = [:]
 
   init(id: UUID = UUID(), phase: PageImagePhase = .active) {
@@ -124,7 +309,12 @@ final class PageImageLifecycle: ObservableObject {
   func setDetailBackdropVisible(_ isVisible: Bool) {
     guard !isRemoved, isDetailBackdropVisible != isVisible else { return }
     isDetailBackdropVisible = isVisible
-    if !isVisible { detailBackdropPreview = nil }
+    if !isVisible {
+      detailBackdropPreview = nil
+      if detailBackdropPresentation == .displayed {
+        detailBackdropPresentation = .restoring
+      }
+    }
     for resource in imageResources.values where resource.role.isDetailBackdrop {
       updateImageResource(resource)
     }
@@ -141,12 +331,6 @@ final class PageImageLifecycle: ObservableObject {
     for key: String, role: PageImageRole, refreshesSameKey: Bool = false, makePreview: () -> UIImage?
   ) {
     guard !isRemoved, isDetailBackdropVisible, refreshesSameKey || detailBackdropPreview?.key != key else { return }
-    // 本地卡片在详情背景下方。只要主背景仍属于该页，转场也应使用它的小图。
-    if role == .detailBackdropFallback, let preview = detailBackdropPreview,
-      preview.role == .detailBackdrop, imageResources[preview.key] != nil
-    {
-      return
-    }
     guard let image = makePreview() else { return }
     detailBackdropPreview = (key, role, image)
   }
@@ -197,6 +381,21 @@ final class PageImageLifecycle: ObservableObject {
     imageResources[key] = resource
     updateImageResource(resource)
     return resource
+  }
+
+  /// 同一张卡片已有 Hero 缓存时直接复用，缺失时才用已解码图生成占位。
+  fileprivate func detailPosterFromCard(for urls: [URL], apiService: APIService) -> UIImage? {
+    for url in urls {
+      let source = PageImageSlot.SourceIdentity(url: url, apiService: apiService)
+      for case let slot as PageImageSlot in imageResources.values
+      where slot.role == .content && slot.sourceIdentity == source {
+        if let image = slot.decodedImage {
+          return MediaDetailPlaceholderImage.cachedImage(for: [url], apiService: apiService)
+            ?? MediaDetailPlaceholderImage.thumbnail(from: image)
+        }
+      }
+    }
+    return nil
   }
 
   func discardRetainedImageResource(
@@ -253,11 +452,15 @@ final class PageImageLifecycle: ObservableObject {
   fileprivate func markRemoved() {
     guard !isRemoved else { return }
     isRemoved = true
+    detailPosterTask?.cancel()
+    detailPosterTask = nil
+    preparedEntryPoster = nil
   }
 
   /// Pop 动画结束后的终态。即使 SwiftUI 继续持有旧 destination，也会同步清空其图片 surface。
   fileprivate func finishRemoval() {
     detailBackdropPreview = nil
+    detailPlaceholder = nil
     update(
       phase: .released,
       isStackForeground: false,
@@ -279,7 +482,7 @@ final class PageImageLifecycle: ObservableObject {
     let isAllowed = switch resource.role {
     case .content: keepsContentImages
     case .activePage: keepsActivePageImages
-    case .detailBackdrop, .detailBackdropFallback: keepsDetailBackdrop
+    case .detailBackdrop: keepsDetailBackdrop
     }
     resource.setPageImageAllowed(isAllowed)
   }
@@ -340,7 +543,7 @@ struct ImageNavigationEntry: Identifiable, Hashable {
 }
 
 struct ImageNavigationSourceToken: Equatable {
-  fileprivate let stackID: UUID
+  let stackID: UUID
   fileprivate let revision: UInt
   fileprivate let topEntryID: UUID?
 }
@@ -359,8 +562,47 @@ final class ImageNavigationCoordinator: ObservableObject {
 
   private var entries: [ImageNavigationEntry] = []
   var topEntryID: UUID? { entries.last?.id }
+
+  /// 该入口是否仍在当前栈里。入口可能已经被子页面覆盖，不能用栈顶判断。
+  func containsEntry(id: UUID) -> Bool {
+    entries.contains { $0.id == id }
+  }
   private var lifecycles: [UUID: PageImageLifecycle] = [:]
-  private var preloadTasks: [UUID: MediaPreloadTask] = [:]
+  /// 每个已推入媒体详情条目的唯一状态：确认中的 TMDB 目标、当前呈现媒体、预载任务和焦点交接。
+  /// 目标切换只在这里改，页面释放、预载释放和 Top Shelf 交接都读同一份状态。
+  private struct DetailResolution {
+    let id: UUID
+    let token: ImageNavigationSourceToken
+    let sessionSnapshot: APIServiceSessionSnapshot
+    var target: MediaInfo?
+    var task: Task<Void, Never>?
+  }
+  private struct DetailEntryState {
+    let source: MediaInfo
+    var media: MediaInfo
+    var resolution: DetailResolution?
+    var preloadTask: MediaPreloadTask?
+    var startMode: MediaPreloadStartMode
+
+    enum HandoffPhase {
+      case none
+      /// 已开始交接，等待跨子树焦点宿主真正获焦；此时还没换页。
+      case waitingForHost
+      /// 已换到目标，等待目标页写回首焦点。
+      case waitingForTarget
+    }
+    var handoffPhase: HandoffPhase = .none
+    /// 目标交接各阶段的超时兜底任务（等待宿主获焦 / 等待新目标页获焦）；切换阶段或退出时取消。
+    var handoffFallbackTask: Task<Void, Never>?
+
+    var isHandingOff: Bool { handoffPhase != .none }
+
+    mutating func cancelHandoffFallback() {
+      handoffFallbackTask?.cancel()
+      handoffFallbackTask = nil
+    }
+  }
+  @Published private var detailStates: [UUID: DetailEntryState] = [:]
   private var removedLifecycleCleanupTasks: [UUID: Task<Void, Never>] = [:]
   private var stackForegroundReleaseTask: Task<Void, Never>?
   private var isStackForeground = false
@@ -376,6 +618,12 @@ final class ImageNavigationCoordinator: ObservableObject {
   }
   private let removedLifecycleRetention: Duration
   private let tabTransitionImageRetention: Duration
+  /// 焦点宿主获焦确认的兜底上限。正常路径由宿主获焦回调立即换页；
+  /// 这个超时只防止焦点写入被系统丢弃时页面一直停在骨架。
+  private let detailHandoffHostFocusFallback: Duration
+  /// 新目标页接走焦点的兜底上限。正常路径由新页的首焦点回调立即撤掉焦点宿主；
+  /// 超时只防止首焦写入被系统丢弃或目标详情失败时透明宿主一直留在页面中央。
+  private let detailHandoffTargetFocusFallback: Duration
   private var cancellables = Set<AnyCancellable>()
 
   init(
@@ -383,6 +631,8 @@ final class ImageNavigationCoordinator: ObservableObject {
     mediaPreloader: MediaPreloader? = nil,
     removedLifecycleRetention: Duration = PresentationTransitionRetention.duration,
     tabTransitionImageRetention: Duration = PresentationTransitionRetention.duration,
+    detailHandoffHostFocusFallback: Duration = .milliseconds(250),
+    detailHandoffTargetFocusFallback: Duration = .seconds(1),
     initialEntry: ImageNavigationEntry? = nil,
     startsInitialMediaLoad: Bool = true
   ) {
@@ -390,6 +640,8 @@ final class ImageNavigationCoordinator: ObservableObject {
     self.injectedMediaPreloader = mediaPreloader
     self.removedLifecycleRetention = removedLifecycleRetention
     self.tabTransitionImageRetention = tabTransitionImageRetention
+    self.detailHandoffHostFocusFallback = detailHandoffHostFocusFallback
+    self.detailHandoffTargetFocusFallback = detailHandoffTargetFocusFallback
     rootLifecycle.objectWillChange
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
@@ -422,13 +674,7 @@ final class ImageNavigationCoordinator: ObservableObject {
     stackForegroundReleaseTask = nil
     removedLifecycleCleanupTasks.values.forEach { $0.cancel() }
     // 整棵导航树被替换时不会发生 path pop，仍需释放它持有的每个 owner。
-    for entry in entries {
-      if case .media(let media) = entry.route, media.shouldPreloadDetail {
-        mediaPreloader.releaseNavigation(
-          for: media, owner: entry.id, stackID: id, size: UIScreen.main.bounds.size
-        )
-      }
-    }
+    cancelAndReleaseDetailStates()
     mediaPreloader.releaseStack(id)
     for lifecycle in [rootLifecycle] + Array(lifecycles.values) {
       lifecycle.markRemoved()
@@ -436,7 +682,6 @@ final class ImageNavigationCoordinator: ObservableObject {
     }
     entries.removeAll()
     lifecycles.removeAll()
-    preloadTasks.removeAll()
     removedLifecycleCleanupTasks.removeAll()
     cancellables.removeAll()
     path = NavigationPath()
@@ -452,11 +697,7 @@ final class ImageNavigationCoordinator: ObservableObject {
     guard !isRetired else { return }
     navigationRevision &+= 1
     removedLifecycleCleanupTasks.values.forEach { $0.cancel() }
-    for entry in entries {
-      if case .media(let media) = entry.route, media.shouldPreloadDetail {
-        mediaPreloader.releaseNavigation(for: media, owner: entry.id, stackID: id, size: UIScreen.main.bounds.size)
-      }
-    }
+    cancelAndReleaseDetailStates()
     mediaPreloader.releaseStack(id)
     for lifecycle in lifecycles.values {
       lifecycle.markRemoved()
@@ -464,8 +705,21 @@ final class ImageNavigationCoordinator: ObservableObject {
     }
     entries.removeAll()
     lifecycles.removeAll()
-    preloadTasks.removeAll()
     removedLifecycleCleanupTasks.removeAll()
+  }
+
+  /// 终态释放：取消确认任务，按“当前呈现目标”释放预载 owner。
+  private func cancelAndReleaseDetailStates() {
+    let size = UIScreen.main.bounds.size
+    for (entryID, state) in detailStates {
+      state.resolution?.task?.cancel()
+      state.handoffFallbackTask?.cancel()
+      if state.media.shouldPreloadDetail {
+        mediaPreloader.releaseNavigation(
+          for: state.media, owner: entryID, stackID: id, size: size)
+      }
+    }
+    detailStates.removeAll()
   }
 
   func openExternal(_ entry: ImageNavigationEntry, startsMediaLoad: Bool) {
@@ -478,7 +732,11 @@ final class ImageNavigationCoordinator: ObservableObject {
   }
 
   func startDeferredMediaLoads() {
-    for entry in entries { preloadTasks[entry.id]?.start() }
+    for entry in entries {
+      guard let state = detailStates[entry.id] else { continue }
+      lifecycles[entry.id]?.startEntryPosterLoad()
+      state.preloadTask?.start(mode: state.startMode)
+    }
   }
 
   /// 测试及非 Tab 容器使用的立即切换入口。
@@ -529,7 +787,28 @@ final class ImageNavigationCoordinator: ObservableObject {
     guard isStackInteractive != isInteractive else { return }
     isStackInteractive = isInteractive
     navigationRevision &+= 1
+    if !isInteractive {
+      // 失去交互后待确认的任务已无法提交；立即结算到来源，别让用户切回来还看骨架等超时。
+      settlePendingDetailResolutions()
+    }
     reconcileLifecycles()
+  }
+
+  private func settlePendingDetailResolutions() {
+    let entryIDs = detailStates.compactMap { id, state in
+      state.resolution != nil || state.handoffPhase != .none ? id : nil
+    }
+    for entryID in entryIDs {
+      guard var state = detailStates[entryID] else { continue }
+      if let resolution = state.resolution {
+        resolution.task?.cancel()
+        settleDetailTargetToSource(entryID: entryID, state: &state)
+      } else if state.handoffPhase != .none {
+        state.cancelHandoffFallback()
+        state.handoffPhase = .none
+        detailStates[entryID] = state
+      }
+    }
   }
 
   private func applyStackPresentation(
@@ -566,6 +845,156 @@ final class ImageNavigationCoordinator: ObservableObject {
     stackForegroundReleaseTask = nil
   }
 
+  /// 默认详情入口推入后开始确认 TMDB 目标。确认任务归本条目的详情状态所有：
+  /// 离开页面、整栈替换或另一个入口接管时由协调器取消，迟到结果不再发布。
+  func startDetailTargetResolution(
+    entryID: UUID,
+    resolve: @escaping @MainActor () async -> MediaInfo?
+  ) {
+    guard !isRetired, var state = detailStates[entryID],
+      var resolution = state.resolution, resolution.task == nil
+    else { return }
+    let resolutionID = resolution.id
+    resolution.task = Task { @MainActor [weak self] in
+      let target = await resolve()
+      guard !Task.isCancelled, let self else { return }
+      self.finishDetailTargetResolution(
+        entryID: entryID, resolutionID: resolutionID, target: target)
+    }
+    state.resolution = resolution
+    detailStates[entryID] = state
+  }
+
+  /// 跨子树焦点宿主已经真正获焦：这时才提交目标切换。
+  func detailTargetHandoffHostDidFocus(entryID: UUID) {
+    guard let state = detailStates[entryID], state.handoffPhase == .waitingForHost else {
+      return
+    }
+    commitDetailTargetHandoff(entryID: entryID)
+  }
+
+  /// 新详情页已经把焦点接走，撤掉跨目标存活的焦点宿主。
+  /// 只接受交接已经提交后的目标页回调；等待宿主阶段来源页自己报获焦不能撤交接。
+  func detailTargetHandoffDidFocus(entryID: UUID, pageMediaID: MediaInfo.ID) {
+    guard var state = detailStates[entryID],
+      state.handoffPhase == .waitingForTarget,
+      state.media.id == pageMediaID
+    else { return }
+    state.cancelHandoffFallback()
+    state.handoffPhase = .none
+    detailStates[entryID] = state
+  }
+
+  private func finishDetailTargetResolution(
+    entryID: UUID, resolutionID: UUID, target: MediaInfo?
+  ) {
+    guard !isRetired, entries.contains(where: { $0.id == entryID }),
+      var state = detailStates[entryID],
+      let resolution = state.resolution, resolution.id == resolutionID
+    else { return }
+
+    // 已离页、切换 Tab、栈不再可交互或会话已换：只回退来源，不改页、不动其他栈的候选。
+    guard isCurrent(resolution.token),
+      apiService.isSessionUnchanged(from: resolution.sessionSnapshot),
+      let target, target.id != state.media.id
+    else {
+      settleDetailTargetToSource(entryID: entryID, state: &state)
+      return
+    }
+
+    // 两阶段交接：先让焦点宿主获焦，再由宿主回调提交目标切换；
+    // 超时兜底只防焦点写入被系统丢弃。
+    state.resolution?.target = target
+    state.handoffPhase = .waitingForHost
+    state.cancelHandoffFallback()
+    state.handoffFallbackTask = makeHostFocusFallbackTask(entryID: entryID)
+    detailStates[entryID] = state
+  }
+
+  private func makeHostFocusFallbackTask(entryID: UUID) -> Task<Void, Never> {
+    let fallback = detailHandoffHostFocusFallback
+    return Task { @MainActor [weak self] in
+      try? await Task.sleep(for: fallback)
+      guard let self, !Task.isCancelled else { return }
+      self.commitDetailTargetHandoff(entryID: entryID)
+    }
+  }
+
+  private func makeTargetFocusFallbackTask(entryID: UUID) -> Task<Void, Never> {
+    let fallback = detailHandoffTargetFocusFallback
+    return Task { @MainActor [weak self] in
+      try? await Task.sleep(for: fallback)
+      guard let self, !Task.isCancelled else { return }
+      self.finishDetailTargetHandoffOnTimeout(entryID: entryID)
+    }
+  }
+
+  private func finishDetailTargetHandoffOnTimeout(entryID: UUID) {
+    guard !isRetired, entries.contains(where: { $0.id == entryID }),
+      var state = detailStates[entryID],
+      state.handoffPhase == .waitingForTarget
+    else { return }
+    state.handoffFallbackTask = nil
+    state.handoffPhase = .none
+    detailStates[entryID] = state
+  }
+
+  private func commitDetailTargetHandoff(entryID: UUID) {
+    guard !isRetired, entries.contains(where: { $0.id == entryID }),
+      var state = detailStates[entryID],
+      state.handoffPhase == .waitingForHost,
+      let resolution = state.resolution,
+      isCurrent(resolution.token),
+      apiService.isSessionUnchanged(from: resolution.sessionSnapshot),
+      let target = resolution.target
+    else {
+      // 页面已经移除：状态保留到 Pop 转场结束，不能在动画中把加载封面揭示成来源内容。
+      // 仍在栈里但已失效：只回退来源，不改页。
+      guard entries.contains(where: { $0.id == entryID }),
+        var failedState = detailStates[entryID],
+        failedState.handoffPhase == .waitingForHost
+      else { return }
+      settleDetailTargetToSource(entryID: entryID, state: &failedState)
+      return
+    }
+
+    guard let targetTask = mediaPreloader.acquireNavigation(for: target, owner: entryID) else {
+      settleDetailTargetToSource(entryID: entryID, state: &state)
+      return
+    }
+
+    // 来源只作为回退，目标接管后立即释放它的 owner；这不是 Pop，不登记焦点抑制。
+    mediaPreloader.releaseReplacedNavigation(
+      for: state.source, owner: entryID, size: UIScreen.main.bounds.size)
+
+    state.cancelHandoffFallback()
+    state.media = target
+    state.preloadTask = targetTask
+    state.startMode = .full
+    state.resolution = nil
+    // 目标已切换，等目标页写回首焦点后再撤掉焦点宿主；超时兜底防止焦点宿主永久滞留。
+    state.handoffPhase = .waitingForTarget
+    state.handoffFallbackTask = makeTargetFocusFallbackTask(entryID: entryID)
+    detailStates[entryID] = state
+    // 旧页面的 source token 随目标切换失效，避免旧内容继续发布动作。
+    navigationRevision &+= 1
+  }
+
+  private func settleDetailTargetToSource(
+    entryID: UUID, state: inout DetailEntryState
+  ) {
+    state.cancelHandoffFallback()
+    state.resolution = nil
+    state.handoffPhase = .none
+    if state.startMode == .baseDetailOnly {
+      state.startMode = .full
+      if entries.contains(where: { $0.id == entryID }) {
+        state.preloadTask?.resumeAuxiliaryLoads()
+      }
+    }
+    detailStates[entryID] = state
+  }
+
   func sourceToken() -> ImageNavigationSourceToken {
     ImageNavigationSourceToken(
       stackID: id,
@@ -577,19 +1006,27 @@ final class ImageNavigationCoordinator: ObservableObject {
   @discardableResult
   func push(
     _ media: MediaInfo,
-    loadingPosterURL: URL? = nil
+    loadingPosterURL: URL? = nil,
+    sourcePosterSources: [MediaDetailEntryPosterSource] = []
   ) -> ImageNavigationEntry {
-    push(.media(media), loadingPosterURL: loadingPosterURL)
+    push(.media(media), loadingPosterURL: loadingPosterURL, sourcePosterSources: sourcePosterSources)
   }
 
   @discardableResult
   func push(
     _ media: MediaInfo,
     loadingPosterURL: URL? = nil,
-    ifCurrent source: ImageNavigationSourceToken
+    sourcePosterSources: [MediaDetailEntryPosterSource] = [],
+    ifCurrent source: ImageNavigationSourceToken,
+    awaitsTargetResolution: Bool = false
   ) -> ImageNavigationEntry? {
     guard isCurrent(source) else { return nil }
-    return push(media, loadingPosterURL: loadingPosterURL)
+    return push(
+      .media(media),
+      loadingPosterURL: loadingPosterURL,
+      sourcePosterSources: sourcePosterSources,
+      awaitsTargetResolution: awaitsTargetResolution
+    )
   }
 
   @discardableResult
@@ -654,38 +1091,129 @@ final class ImageNavigationCoordinator: ObservableObject {
 
   /// destination 只能读取 Push 时取得的 task，禁止在 View init 中重新创建。
   func preloadTask(for entry: ImageNavigationEntry) -> MediaPreloadTask? {
-    preloadTasks[entry.id]
+    detailStates[entry.id]?.preloadTask
+  }
+
+  /// 当前呈现目标。默认入口确认到 TMDB 后返回目标，其余条目返回推入时的媒体。
+  func detailTarget(for entry: ImageNavigationEntry) -> MediaInfo? {
+    detailStates[entry.id]?.media
+  }
+
+  func detailTarget(forEntryID id: UUID) -> MediaInfo? {
+    detailStates[id]?.media
+  }
+
+  func isResolvingDetailTarget(entryID: UUID) -> Bool {
+    detailStates[entryID]?.resolution != nil
+  }
+
+  func isHandingOffDetailTarget(entryID: UUID) -> Bool {
+    detailStates[entryID]?.isHandingOff == true
+  }
+
+  /// 来源页刚被目标页替换、目标页还没写回首焦点时，返回被替换的来源条目（确认期间来源页显示的就是它）。
+  /// 目标页据此在首帧照来源页摆跳转按钮，再动画换成自己的。
+  func replacedDetailSource(entryID: UUID) -> MediaInfo? {
+    guard let state = detailStates[entryID], state.handoffPhase == .waitingForTarget else { return nil }
+    return state.source
+  }
+
+  /// 该条目已经从来源切换到确认过的目标。旧页面在目标交接后不会走 Pop，需要据此主动清理。
+  func hasReplacedDetailTarget(entryID: UUID) -> Bool {
+    guard let state = detailStates[entryID] else { return false }
+    return state.media.id != state.source.id
   }
 
   private func push(
     _ route: ImageNavigationRoute,
-    loadingPosterURL: URL? = nil
+    loadingPosterURL: URL? = nil,
+    sourcePosterSources: [MediaDetailEntryPosterSource] = [],
+    awaitsTargetResolution: Bool = false
   ) -> ImageNavigationEntry {
     let entry = ImageNavigationEntry(route: route, loadingPosterURL: loadingPosterURL)
-    append(entry, startsMediaLoad: true)
+    append(
+      entry,
+      startsMediaLoad: true,
+      sourcePosterSources: sourcePosterSources,
+      awaitsTargetResolution: awaitsTargetResolution
+    )
     return entry
   }
 
-  private func append(_ entry: ImageNavigationEntry, startsMediaLoad: Bool) {
+  private func append(
+    _ entry: ImageNavigationEntry,
+    startsMediaLoad: Bool,
+    sourcePosterSources: [MediaDetailEntryPosterSource] = [],
+    awaitsTargetResolution: Bool = false
+  ) {
     guard !isRetired else { return }
-    prepareEntry(entry, startsMediaLoad: startsMediaLoad)
+    let sourceLifecycle = topEntryID.flatMap { lifecycles[$0] } ?? rootLifecycle
+    prepareEntry(
+      entry,
+      startsMediaLoad: startsMediaLoad,
+      sourceLifecycle: sourceLifecycle,
+      sourcePosterSources: sourcePosterSources,
+      awaitsTargetResolution: awaitsTargetResolution
+    )
     path.append(entry)
   }
 
-  private func prepareEntry(_ entry: ImageNavigationEntry, startsMediaLoad: Bool) {
+  private func prepareEntry(
+    _ entry: ImageNavigationEntry,
+    startsMediaLoad: Bool,
+    sourceLifecycle: PageImageLifecycle? = nil,
+    sourcePosterSources: [MediaDetailEntryPosterSource] = [],
+    awaitsTargetResolution: Bool = false
+  ) {
     entries.append(entry)
-    lifecycles[entry.id] = PageImageLifecycle(id: entry.id)
-
-    if case .media(let media) = entry.route, media.shouldPreloadDetail,
-      let preloadTask = mediaPreloader.acquireNavigation(
-        for: media, owner: entry.id, startImmediately: startsMediaLoad,
-        preparedContent: entry.cachedContent
-      )
-    {
-      preloadTasks[entry.id] = preloadTask
-    }
-
+    let lifecycle = PageImageLifecycle(id: entry.id)
+    lifecycles[entry.id] = lifecycle
     navigationRevision &+= 1
+
+    if case .media(let media) = entry.route, media.shouldPreloadDetail {
+      let images = media.imageURLs
+      let entryPoster = entry.loadingPosterURL ?? images.poster
+      var posterSources = sourcePosterSources
+      var posterURLs = MediaDetailPlaceholderImage.resolveURLs(
+        from: posterSources, using: apiService)
+      for source in MediaDetailPlaceholderImage.posterSources(
+        for: media, explicitPosterURL: entryPoster, using: apiService)
+      {
+        let newURLs = source.resolveURLs(using: apiService).filter { !posterURLs.contains($0) }
+        if !newURLs.isEmpty {
+          posterSources.append(source)
+          posterURLs.append(contentsOf: newURLs)
+        }
+      }
+      lifecycle.prepareDetailPoster(
+        sources: posterSources,
+        urls: posterURLs,
+        cardPoster: sourceLifecycle?.detailPosterFromCard(for: posterURLs, apiService: apiService),
+        apiService: apiService, startsMediaLoad: startsMediaLoad)
+      // 确认任务归属的是“新条目仍是本栈当前页”这件事，而不是入栈前的来源页 token。
+      let pendingToken = awaitsTargetResolution
+        ? ImageNavigationSourceToken(
+          stackID: id, revision: navigationRevision, topEntryID: entry.id)
+        : nil
+      let mode: MediaPreloadStartMode = pendingToken == nil ? .full : .baseDetailOnly
+      let preloadTask = mediaPreloader.acquireNavigation(
+        for: media,
+        owner: entry.id,
+        startImmediately: startsMediaLoad,
+        preparedContent: entry.cachedContent,
+        mode: mode
+      )
+      detailStates[entry.id] = DetailEntryState(
+        source: media,
+        media: media,
+        resolution: pendingToken.map {
+          DetailResolution(
+            id: UUID(), token: $0, sessionSnapshot: apiService.sessionSnapshot())
+        },
+        preloadTask: preloadTask,
+        startMode: mode
+      )
+    }
   }
 
   private func reconcilePathMutation() {
@@ -704,13 +1232,23 @@ final class ImageNavigationCoordinator: ObservableObject {
         let lifecycle = lifecycles[entry.id]
         lifecycle?.markRemoved()
         scheduleRemovedLifecycleCleanup(for: entry.id, lifecycle: lifecycle)
-        if case .media(let media) = entry.route, media.shouldPreloadDetail {
-          mediaPreloader.releaseNavigation(
-            for: media,
-            owner: entry.id,
-            stackID: id,
-            size: UIScreen.main.bounds.size
-          )
+        if let state = detailStates[entry.id] {
+          // 页面已移除：确认任务和交接兜底立即取消，但状态保留到 Pop 转场结束，避免旧页在动画中闪回来源。
+          state.resolution?.task?.cancel()
+          state.handoffFallbackTask?.cancel()
+          if state.media.shouldPreloadDetail {
+            mediaPreloader.releaseNavigation(
+              for: state.media,
+              owner: entry.id,
+              stackID: id,
+              size: UIScreen.main.bounds.size
+            )
+          }
+          // 目标交接后 releaseNavigation 抑制的是目标媒体；返回列表后的卡片是来源媒体，
+          // 补登来源 key，避免刚退出的卡在焦点落回时立刻重新识别。
+          if state.media.id != state.source.id {
+            mediaPreloader.suppressFocusPreload(for: state.source, stackID: id)
+          }
         }
       }
     }
@@ -729,7 +1267,9 @@ final class ImageNavigationCoordinator: ObservableObject {
       guard !Task.isCancelled, lifecycle?.isRemoved == true else { return }
       lifecycle?.finishRemoval()
       self?.lifecycles.removeValue(forKey: id)
-      self?.preloadTasks.removeValue(forKey: id)
+      self?.detailStates[id]?.resolution?.task?.cancel()
+      self?.detailStates[id]?.handoffFallbackTask?.cancel()
+      self?.detailStates.removeValue(forKey: id)
       self?.removedLifecycleCleanupTasks.removeValue(forKey: id)
       self?.reconcileLifecycles()
     }
@@ -743,7 +1283,9 @@ final class ImageNavigationCoordinator: ObservableObject {
       removedLifecycleCleanupTasks[id]?.cancel()
       lifecycles[id]?.finishRemoval()
       lifecycles.removeValue(forKey: id)
-      preloadTasks.removeValue(forKey: id)
+      detailStates[id]?.resolution?.task?.cancel()
+      detailStates[id]?.handoffFallbackTask?.cancel()
+      detailStates.removeValue(forKey: id)
       removedLifecycleCleanupTasks.removeValue(forKey: id)
     }
   }
@@ -769,15 +1311,25 @@ final class ImageNavigationCoordinator: ObservableObject {
         retainsImagesForSceneReturn: retainsImagesForSceneReturn,
         isDetailBackdropBlocked: phase == .active && isDetailBackdropBlocked
       )
-      if case .media(let media) = entry.route,
+      if case .media = entry.route,
         !(isStackForeground || retainsImagesForSceneReturn) || phase != .active
       {
-        mediaPreloader.setHeroPresented(
-          false,
-          for: media,
-          owner: entry.id,
-          size: UIScreen.main.bounds.size
-        )
+        let media: MediaInfo?
+        if let stateMedia = detailStates[entry.id]?.media {
+          media = stateMedia
+        } else if case .media(let routeMedia) = entry.route {
+          media = routeMedia
+        } else {
+          media = nil
+        }
+        if let media {
+          mediaPreloader.setHeroPresented(
+            false,
+            for: media,
+            owner: entry.id,
+            size: UIScreen.main.bounds.size
+          )
+        }
       }
     }
   }

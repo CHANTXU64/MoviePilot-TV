@@ -15,7 +15,7 @@
 ## 订阅权限与快照
 
 - 重新核对登录响应中 `permissions.subscribe` 的字段、真假值和 Web 入口判断；TV 只同步配套 Web 实际采用的订阅权限规则。
-- 核对 `GET /subscribe/` 是否仍向普通用户返回本人订阅、向超级用户返回其可管理范围内的订阅，以及无 owner 旧记录的可见范围。
+- 核对 `GET /subscribe/` 是否仍向普通用户返回本人订阅、向超级用户返回其可管理范围内的订阅，以及无 owner 旧记录的可见范围。MoviePilot v3.3.2 起，后端对非超级用户改为按 `owner_identity` 过滤（对应迁移 `62c91ad8b057` 仅自动回填用户名能唯一映射到单个本地账号的旧记录）；回填不上的旧记录对普通账号暂不可见（配套 Web 同样按 `ownership_pending` 过滤并呈现空列表），直到管理员在 Web 通过 `/subscribe/ownership/*` 确认归属后恢复可见。TV 跟随上游权限模型，不在客户端单独兜底。
 - `/subscribe/` 仍是首页、详情页和分季页的共享状态来源。若后端改为分页、筛选、增量同步或默认排除某些状态，必须同步重做 TV 快照和刷新逻辑。
 - 持久订阅记录的业务 `id` 必须能稳定、唯一地定位编辑、搜索、暂停、重置和删除目标。若后端改变 ID 类型、可空性或唯一性，必须先适配 TV 模型和动作入口；不要把“过滤异常记录”当成长期契约。
 - 普通用户与超级用户的订阅归属、更新和删除范围以目标版本后端与配套 Web 为准。客户端入口隐藏不能替代后端当前实际授权，也不能据此要求 TV 单独修补上游授权设计。
@@ -65,6 +65,7 @@
 - MoviePilot v3.2.6 没有改动订阅端点、`app/schemas/subscribe.py` 和写入契约（该版本 `app/api` 零路由增删，`app/schemas` 只有 TMDB、媒体服务器、搜索诊断和整理四处可选新增/默认值调整，订阅 schema 无 diff），v3.2.0 的身份唯一键与「修改身份字段重置进度」确认继续按原极性生效。该版本新增的唯一数据库迁移 `a7383c1d9e20_filter_rule_ids` 只重写 `systemconfig` 里的 `CustomFilterRules` 和 `UserFilterRuleGroups`（为解析不了的旧自定义规则 ID 分配稳定新 ID 并同步规则组引用），不触碰订阅表、订阅配置或全局配置。`549f3f32d` 在检查已有媒体时重试订阅身份转换、`020064274` 让整季包只下载订阅范围内的集、`6d9cf0608` 在累计集号映射后接受唯一视频文件，都是后端搜索、匹配与下载链的内部行为，不改变 `/subscribe/*` 与 `/download/*` 的请求与返回结构；TV 的订阅写回、取消确认与整理历史重做路径继续沿用既有门禁。
 - MoviePilot v3.2.7 没有改动订阅 schema 和写入契约（`app/schemas/subscribe.py` 无 diff，`/subscribe/*` 路由未增删），v3.2.0 的身份唯一键与「修改身份字段重置进度」确认继续按原极性生效。`/subscribe/media/{media_id}` 查询新增可选 `episode_group` 过滤和共同 TMDB 身份回退：TV 状态查询仍携带 `mtype`、标题和年份，可能通过共同 TMDB 身份命中跨源订阅；取消订阅仍用 `includeVideoMetadataFallback: false`（不发送 `mtype`/标题/年份）按原生身份查询，不能把状态查询回显的跨源 `media_source`/`media_id` 当作删除键，也不能把媒体级删除未命中时的 `success:true` 当成已删除。TV 不传 `episode_group`；`GET /download/` 的渠道路径只影响渠道成员，TV 的管理员路径不变；`/history/transfer/{history_id}/ai-redo` 的一次性人工身份授权不改变请求/响应结构。
 - MoviePilot v3.2.8 没有改动订阅 schema 和写入契约（`app/schemas/subscribe.py` 无 diff，`/subscribe/*` 路由未增删），v3.2.0 的身份唯一键与「修改身份字段重置进度」确认继续按原极性生效。`ea4d3cada`/`4020a1428` 让订阅补全在媒体库存在性查询失败时保留失败并跳过本轮，而不是把查询失败当成「未找到」；默认路径仍保持原有行为，TV 的订阅状态查询、写回和取消身份选择不受影响。
+- MoviePilot v3.3.2 在 `Subscribe` 响应新增可选的 `ownership_pending` 与 `ownership_revision` 字段，并明确将其列入 `PUBLIC_WRITE_EXCLUDED_FIELDS` 排除出公共创建/更新写入范围；TV 的 `Subscribe` 模型不声明、`SubscriptionWriteDTO` 也不回传这两个字段。管理员在 Web 确认或变更订阅归属后，对应记录对普通账号的可见范围会发生变化，TV 刷新 `/subscribe/` 后以服务端最新结果为准。
 
 ## 订阅匹配与取消
 

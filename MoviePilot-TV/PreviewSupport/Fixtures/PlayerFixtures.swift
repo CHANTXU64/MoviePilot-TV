@@ -22,7 +22,6 @@ extension UIPreviewBehaviorKey {
   /// 播放设置（版本）菜单入口。
   static let playerSettings = "player.settings"
   /// 倍速面板。
-  static let playerSpeed = "player.speed"
   /// 起播失败提示。
   static let playerFailure = "player.failure"
 }
@@ -48,7 +47,6 @@ struct UIPlayerPreviewSession {
   enum Guest {
     case subtitleOffset
     case audioOffset
-    case playbackSpeed
   }
 
   var state: MediaSession.State = .playback
@@ -501,7 +499,10 @@ enum UIPlayerPreviewFixtures {
     let playbackSession = PlaybackSession(
       prepared: prepared,
       startPosition: 0,
-      reporter: PlaybackReporter()
+      reporter: PlaybackReporter(),
+      // 预览不落盘：profile 为 nil 时轨道记忆只在这次预览里生效。
+      trackStore: TrackMemoryStore(profile: nil),
+      startup: PlaybackStartup(requested: .now)
     )
     let session = MediaSession(
       session: playbackSession,
@@ -562,7 +563,11 @@ enum UIPlayerPreviewFixtures {
       source: playable[0],
       sources: playable,
       playSessionID: "ui-preview-session",
-      streamURL: URL(string: "http://moviepilot-ui-preview.local:3000/ui-preview/stream.mkv")!
+      primary: PlaybackRoute(
+        kind: .embyDirect,
+        payload: PlaybackPayload(
+          media: .url(URL(string: "http://moviepilot-ui-preview.local:3000/ui-preview/stream.mkv")!))),
+      fallbacks: []
     )
     let connection = UIPlayerPreviewConnection(item: item, sources: playable)
     let prepared = PreparedPlayback(connection: connection, stream: stream, episode: nil)
@@ -647,7 +652,11 @@ struct UIPlayerPreviewConnection: MediaServerConnection {
       source: source,
       sources: sources,
       playSessionID: "ui-preview-session",
-      streamURL: URL(string: "http://moviepilot-ui-preview.local:3000/ui-preview/stream.mkv")!
+      primary: PlaybackRoute(
+        kind: .embyDirect,
+        payload: PlaybackPayload(
+          media: .url(URL(string: "http://moviepilot-ui-preview.local:3000/ui-preview/stream.mkv")!))),
+      fallbacks: []
     )
   }
 
@@ -655,7 +664,8 @@ struct UIPlayerPreviewConnection: MediaServerConnection {
     _ event: PlaybackReportEvent,
     for stream: PreparedStream,
     positionSeconds: Double,
-    isPaused: Bool
+    isPaused: Bool,
+    tracks: PlaybackTrackIndices
   ) async throws {}
 
   func saveWatchProgress(_ progress: WatchProgress) async throws {}

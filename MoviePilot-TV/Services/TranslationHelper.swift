@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// 支持的语言环境
 enum AppLanguage: String {
@@ -10,8 +11,12 @@ enum AppLanguage: String {
 struct TranslationHelper {
   /// 全局当前语言设置，默认为简体中文。
   /// 之后可以根据系统设置或用户偏好进行修改。
-  /// 起播后不再改写的全局配置，允许 nonisolated 的章节命名（`PlaybackChapters`）读取。
-  nonisolated(unsafe) static var currentLanguage: AppLanguage = .zhHans
+  /// 用锁保护读写：章节命名等非主线程路径会读它，接上语言设置后写和读可能同时发生。
+  private nonisolated static let currentLanguageLock = OSAllocatedUnfairLock(initialState: AppLanguage.zhHans)
+  nonisolated static var currentLanguage: AppLanguage {
+    get { currentLanguageLock.withLock { $0 } }
+    set { currentLanguageLock.withLock { $0 = newValue } }
+  }
 
   // MARK: - 语言翻译
 

@@ -2,6 +2,9 @@ import SwiftUI
 
 /// 系统状态视图：展示媒体库统计、服务器存储空间以及实时下载器状态
 struct StatusView: View {
+  /// 页面顶部锚点：焦点回到下载区标题行时滚回这里，让随内容滚出屏幕的 Tab 栏重新出现。
+  private static let topAnchorID = "StatusPageTopAnchor"
+
   /// 剧集统计投影：后端 nil 表示所有媒体服务均未提供，显示“未获取”；真实 0/正数原样显示。
   static func episodeCountText(_ count: Int?) -> String {
     count.map(String.init) ?? "未获取"
@@ -12,55 +15,69 @@ struct StatusView: View {
   @StateObject private var transferHistoryViewModel = TransferHistoryViewModel()
   @StateObject private var imageLifecycleCoordinator = ImageNavigationCoordinator()
   @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   init(isSelected: Bool = true) {
     self.isSelected = isSelected
   }
 
   var body: some View {
-    ScrollView {
-      VStack(spacing: 0) {
-        // 媒体库统计、存储空间与下载器概览仅对 superuser 展示；
-        // manage-only 不请求这些 Dashboard 数据，隐藏整组。
-        if viewModel.canRequestSuperUserEndpoints {
-          MediaStatCard(
-            statistic: viewModel.statistic,
-            unavailableValueText: viewModel.unavailableValueText
-          )
-          .padding(.bottom, 20)
+    ScrollViewReader { scrollProxy in
+      ScrollView {
+        VStack(spacing: 0) {
+          // 顶部锚点不画内容，只给 `scrollTo` 一个稳定落点。
+          Color.clear
+            .frame(height: 1)
+            .id(Self.topAnchorID)
 
-          HStack(alignment: .top, spacing: 20) {
-            StorageView(
-              storage: viewModel.storage,
-              downloader: viewModel.downloader,
+          // 媒体库统计、存储空间与下载器概览仅对 superuser 展示；
+          // manage-only 不请求这些 Dashboard 数据，隐藏整组。
+          if viewModel.canRequestSuperUserEndpoints {
+            MediaStatCard(
+              statistic: viewModel.statistic,
               unavailableValueText: viewModel.unavailableValueText
             )
-            DownloaderCard(
-              info: viewModel.downloader,
-              unavailableValueText: viewModel.unavailableValueText
-            )
+            .padding(.bottom, 20)
+
+            HStack(alignment: .top, spacing: 20) {
+              StorageView(
+                storage: viewModel.storage,
+                downloader: viewModel.downloader,
+                unavailableValueText: viewModel.unavailableValueText
+              )
+              DownloaderCard(
+                info: viewModel.downloader,
+                unavailableValueText: viewModel.unavailableValueText
+              )
+            }
+            .padding(.bottom, 20)
+
+            Divider()
           }
-          .padding(.bottom, 20)
+
+          DownloadTaskView(isSelected: isSelected) {
+            // 焦点进入下载区标题行时把页面滚回顶部：
+            // Tab 栏随内容一起滚出屏幕，不回到顶部就只能按返回键把它叫回来。
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) {
+              scrollProxy.scrollTo(Self.topAnchorID, anchor: .top)
+            }
+          }
+          .padding(.vertical, 20)
 
           Divider()
-        }
 
-        DownloadTaskView(isSelected: isSelected)
-          .padding(.vertical, 20)
-
-        Divider()
-
-        // --- 4. 媒体整理历史 ---
-        TransferHistoryView(
-          viewModel: transferHistoryViewModel,
-          isSelected: isSelected,
-          keepsRowsMounted: TransferHistoryView.shouldMountRows(
+          // --- 4. 媒体整理历史 ---
+          TransferHistoryView(
+            viewModel: transferHistoryViewModel,
             isSelected: isSelected,
-            isStackForeground: imageLifecycleCoordinator.rootLifecycle.isStackForeground
+            keepsRowsMounted: TransferHistoryView.shouldMountRows(
+              isSelected: isSelected,
+              isStackForeground: imageLifecycleCoordinator.rootLifecycle.isStackForeground
+            )
           )
-        )
-          .padding(.vertical, 20)
+            .padding(.vertical, 20)
 
+        }
       }
     }
     // 挂在 ScrollView 外：整理历史很长时，加载框也居中在当前可视区域，不会随列表滚出屏幕。

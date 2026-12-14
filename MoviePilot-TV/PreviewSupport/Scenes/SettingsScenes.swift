@@ -338,6 +338,21 @@ enum UIPreviewScenesSettings {
           UIPreviewInvalidFilterRuleResult(request: invalidFilterRuleRequest)
         },
 
+        .page(
+          id: "settings.appUpdateAvailable",
+          title: "设置 · 有新版本",
+          note: "GitHub 最新发布比当前版本新时，设置页顶部显示「有新版本 v9.9.9，可前往 GitHub 下载」；版本号来自预览构造的 AppUpdateService，不访问网络。"
+        ) {
+          UIPreviewSettingsUpdatePage()
+        },
+        .page(
+          id: "settings.updateNotice",
+          title: "设置 · 版本更新提示",
+          note: "装上新版本后首次进入设置页弹出的更新说明：标题「已更新到 <版本>」，正文列出本次更新要点并指向「设置 > 版本更新历史」。"
+        ) {
+          UIPreviewSettingsPage(page: .root, updateNotice: AppChangelog.entries.first)
+        },
+
         // MARK: 播放
         settingsScene(
           id: "settings.playback",
@@ -357,8 +372,58 @@ enum UIPreviewScenesSettings {
         settingsScene(
           id: "settings.recommendation",
           title: "设置 · 推荐页显示内容",
-          note: "推荐页货架开关；货架来自真实 /recommend/sources fixture。",
+          note: "推荐页货架与开关：内置货架按分类排在前面，动态来源（真实 /recommend/sources fixture 的「更多推荐」）接在后面，顶部是「调整顺序」入口。",
           initialPage: .recommendation,
+        ),
+        settingsScene(
+          id: "settings.recommendationOrdering",
+          title: "设置 · 推荐页排序模式",
+          note: "按「调整顺序」后的排序模式：每行变成可拿起/放下的系统按钮，「完成」回到普通模式；列表下方的「恢复默认顺序」要滚到底才看得到（已是默认顺序时不可按）。",
+          initialPage: .recommendation,
+          isOrderingContent: true
+        ),
+        settingsScene(
+          id: "settings.recommendationOrderingLifted",
+          title: "设置 · 推荐页拿起一行",
+          note: "排序模式里拿起「流行趋势」：该行放大提亮并提示「上下滑动移动」，其余行和页面按钮暂不可选。",
+          initialPage: .recommendation,
+          isOrderingContent: true,
+          movingContentID: "recommend/tmdb_trending"
+        ),
+        settingsScene(
+          id: "settings.recommendationCatalogFailure",
+          title: "设置 · 推荐页目录加载失败",
+          note: "动态推荐来源接口失败：列表顶部显示「货架列表 · 加载失败，点击重试」，可原地重试；内置货架照常显示。",
+          initialPage: .recommendation,
+          behaviors: [UIPreviewBehaviorKey.recommendSources: .failure]
+        ),
+        settingsScene(
+          id: "settings.exploreContent",
+          title: "设置 · 探索内容",
+          note: "探索页数据源开关：内置来源按类型列出，动态来源来自真实 /discover/sources fixture 的「豆瓣热榜」。",
+          initialPage: .exploreContent,
+        ),
+        settingsScene(
+          id: "settings.exploreContentOrdering",
+          title: "设置 · 探索内容排序模式",
+          note: "探索内容页的排序模式：行可拿起调整顺序，底部「恢复默认顺序」在已是默认顺序时不可按。",
+          initialPage: .exploreContent,
+          isOrderingContent: true
+        ),
+        settingsScene(
+          id: "settings.recommendationResetOrderConfirm",
+          title: "设置 · 确认恢复默认顺序",
+          note: "排序模式里按「恢复默认顺序」弹出的确认框：说明调整过的顺序会被清除、显示与隐藏不受影响。",
+          initialPage: .recommendation,
+          isOrderingContent: true,
+          pendingOrderReset: true
+        ),
+        settingsScene(
+          id: "settings.exploreContentCatalogFailure",
+          title: "设置 · 探索内容目录加载失败",
+          note: "动态探索来源接口失败：顶部显示「来源列表 · 加载失败，点击重试」；已登记来源仍可开关。",
+          initialPage: .exploreContent,
+          behaviors: [UIPreviewBehaviorKey.discoverSources: .failure]
         ),
         settingsScene(
           id: "settings.topShelfSelection",
@@ -634,7 +699,10 @@ enum UIPreviewScenesSettings {
     note: String,
     initialPage: SystemSettingsPage,
     environment: UIPreviewEnvironment = .standard,
-    behaviors: [String: UIPreviewBackend.Behavior] = [:]
+    behaviors: [String: UIPreviewBackend.Behavior] = [:],
+    isOrderingContent: Bool = false,
+    movingContentID: String? = nil,
+    pendingOrderReset: Bool = false
   ) -> UIPreviewScene {
     UIPreviewScene.page(
       id: id,
@@ -643,7 +711,11 @@ enum UIPreviewScenesSettings {
       environment: environment,
       behaviors: behaviors
     ) {
-      UIPreviewSettingsPage(page: initialPage)
+      UIPreviewSettingsPage(
+        page: initialPage,
+        isOrderingContent: isOrderingContent,
+        movingContentID: movingContentID,
+        pendingOrderReset: pendingOrderReset)
     }
   }
 
@@ -720,13 +792,53 @@ enum UIPreviewScenesSettings {
 /// 直接渲染真实设置页，从指定子页开始（不经过设置根页滚动）。
 private struct UIPreviewSettingsPage: View {
   let page: SystemSettingsPage
+  var isOrderingContent = false
+  var movingContentID: String?
+  var pendingOrderReset = false
+  var updateNotice: AppChangelogEntry?
+  var viewModel: SystemViewModel?
 
   var body: some View {
     ZStack {
       AppBackground()
-      SystemView(isSelected: true, apiService: .shared, initialPage: page)
+      SystemView(
+        isSelected: true,
+        apiService: .shared,
+        initialPage: page,
+        previewIsOrderingContent: isOrderingContent,
+        previewMovingContentID: movingContentID,
+        previewPendingOrderReset: pendingOrderReset,
+        previewViewModel: viewModel,
+        previewUpdateNotice: updateNotice
+      )
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+}
+
+/// 设置页「有新版本」一行：用预览构造的 `SystemViewModel`，把 GitHub 最新发布换成假数据，
+/// 不访问网络，也不写真实 `UserDefaults`。
+@MainActor
+private struct UIPreviewSettingsUpdatePage: View {
+  @StateObject private var viewModel: SystemViewModel
+
+  init() {
+    let suite = "ui-preview.appUpdate"
+    let defaults = UserDefaults(suiteName: suite) ?? .standard
+    defaults.removePersistentDomain(forName: suite)
+    _viewModel = StateObject(
+      wrappedValue: SystemViewModel(
+        apiService: .shared,
+        appUpdateService: AppUpdateService(
+          defaults: defaults,
+          fetch: { .installable("v9.9.9") }
+        )
+      )
+    )
+  }
+
+  var body: some View {
+    UIPreviewSettingsPage(page: .root, viewModel: viewModel)
   }
 }
 

@@ -2,6 +2,7 @@ import Foundation
 
 /// 一台媒体服务器上已连通的地址和选中的用户。播放协调器、播放会话和播放界面只通过它访问服务器，
 /// 各类服务器（目前是 Emby）各自实现；新增类型时实现这个协议和 `MediaServerConnector`，并在 `MediaServerAdapters` 登记。
+/// 能管理媒体库的连接再实现 `MediaLibraryManaging`（播放本身不需要这个能力）。
 protocol MediaServerConnection: Sendable {
   /// MoviePilot 里这台服务器的配置名称
   var serverName: String { get }
@@ -21,15 +22,22 @@ protocol MediaServerConnection: Sendable {
   func items(matching expected: LibraryItemExpectation) async throws -> [ServerMediaItem]
   /// 剧集的全部集（服务器顺序，带外部编号），不含缺失的集。
   func episodes(seriesID: String) async throws -> [ServerMediaItem]
-  /// 读取条目的播放信息并选定版本：`preferredSourceID` 指定时用它，否则取第一个能直连的版本。
+  /// 读取条目的播放信息并选定版本：`preferredSourceID` 指定时用它，否则按服务器的选版本规则（Emby 见 `EmbyDirectPlay.select`）。
   func prepareStream(for item: ServerMediaItem, preferredSourceID: String?) async throws -> PreparedStream
   /// 播放状态上报，让服务器后台显示“正在播放”。
-  func report(_ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool)
-    async throws
+  func report(
+    _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool,
+    tracks: PlaybackTrackIndices
+  ) async throws
   /// 写回观看进度（续播点、已看完、最后播放时间）。
   func saveWatchProgress(_ progress: WatchProgress) async throws
   /// 拖动预览图的图集地址（如 Jellyfin trickplay）；服务器没有时为 nil。
   func trickplayTileURL(itemID: String, width: Int, index: Int, mediaSourceID: String) -> URL?
+}
+
+/// 能管理媒体库的服务器连接：列媒体库、读媒体库配置、叫服务器刷新。播放本身不依赖这些能力，
+/// 只有能管理媒体库的服务器类型才实现它（目前是 Emby）。
+protocol MediaLibraryManaging: Sendable {
   /// 服务器上的媒体库和各自的文件夹：叫服务器入库时按整理后的路径找该刷新哪个媒体库。
   func libraryFolders() async throws -> [MediaLibraryFolder]
   /// 各媒体库的文件夹和单集元数据来源：单集对应据此判断服务器上的单集资料是不是从 TMDB 来的。
@@ -40,9 +48,9 @@ protocol MediaServerConnection: Sendable {
 
 /// 按 MoviePilot 的服务器配置建立连接：探测地址、选用户。
 protocol MediaServerConnector: Sendable {
-  func connect(
+  @MainActor func connect(
     server: MediaServerConf, config: MediaServerConnectionConfig, candidateBaseURLs: [URL],
-    preferredUserName: String?, session: URLSession
+    preferredUserName: String?, session: URLSession, validate: @escaping @MainActor @Sendable () throws -> Void
   ) async throws -> any MediaServerConnection
 }
 
@@ -150,6 +158,17 @@ nonisolated struct MediaServerError: LocalizedError, Equatable, Sendable {
   var errorDescription: String? { "媒体服务器“\(server)”\(operation.text)失败：\(reason.text)" }
 }
 
+/// 一条可以尝试的播放路由：怎么读、交给播放器的内容。
+struct PlaybackRoute: Sendable {
+  enum Kind: Sendable {
+    /// Emby 直连原文件。
+    case embyDirect
+  }
+
+  let kind: Kind
+  let payload: PlaybackPayload
+}
+
 /// 选定版本、可以交给播放器的流。
 struct PreparedStream: Sendable {
   let item: ServerMediaItem
@@ -158,8 +177,23 @@ struct PreparedStream: Sendable {
   let sources: [ServerMediaSource]
   /// 服务器分配的播放会话标识（Emby 的 `PlaySessionId`），上报时带上。
   let playSessionID: String?
-  /// 直连原文件的地址，可能含密钥，不得写入日志。
-  let streamURL: URL
+  /// 首选路由。
+  let primary: PlaybackRoute
+  /// 首选路由不可用时可以再试的路由；现在恒为空。
+  let fallbacks: [PlaybackRoute]
+
+  var allRoutes: [PlaybackRoute] { [primary] + fallbacks }
+
+  /// 只在当前版本列表里有依据时隔离花絮。手动选版重新取得播放信息后再判断。
+  var isExtra: Bool {
+    PlaybackVersionPolicy.playable(sources).contains { $0.role == .extra && $0.source.id == source.id }
+  }
+}
+
+/// 发出事件时已核实的服务器流序号。nil 不上报，字幕 -1 表示确定关闭。
+nonisolated struct PlaybackTrackIndices: Equatable, Sendable {
+  var audio: Int?
+  var subtitle: Int?
 }
 
 /// 播放状态上报。
@@ -173,6 +207,8 @@ enum PlaybackReportEvent: Equatable, Sendable {
     case timeUpdate
     case pause
     case unpause
+    case audioTrackChange
+    case subtitleTrackChange
   }
 }
 

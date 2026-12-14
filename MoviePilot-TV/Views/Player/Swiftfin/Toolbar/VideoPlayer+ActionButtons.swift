@@ -42,9 +42,6 @@ extension VideoPlayer.PlaybackControls.Toolbar {
             var filteredButtons = rawButtons
 
             filteredButtons.removeAll(equalTo: .pictureInPicture)
-            if mediaSession.isRemotePlayback {
-                filteredButtons.removeAll { $0 == .aspectFill || $0 == .pictureInPicture }
-            }
 
             if mediaSession.playbackItem?.audioStreams.isEmpty == true {
                 filteredButtons.removeAll { $0 == .audio || $0 == .audioOffset }
@@ -101,8 +98,6 @@ extension VideoPlayer.PlaybackControls.Toolbar {
         @ViewBuilder
         private func view(for button: VideoPlayerActionButton) -> some View {
             switch button {
-            case .aspectFill:
-                AspectFill()
             case .audio:
                 Audio()
             case .audioOffset:

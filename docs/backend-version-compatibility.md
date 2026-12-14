@@ -4,8 +4,8 @@
 
 - 兼容按**精确版本**登记，登记表是 `MoviePilot-TV/Models/BackendCompatibility.swift` 中的 `BackendCompatibilityRegistry.current`。
 - 登记标准：对照官方源码（后端标签及其 `version.py` 指定的配套 Web 版本），确认 TV 实际调用的接口、返回字段、权限和订阅写回没有受影响，即可登记。**不要求真实后端实测**；真实后端兼容测试（`docs/backend-compatibility-tests.md`）只是可选的补充手段。
-- 未登记的版本不推断为兼容。App 只在后端版本低于最早登记版本、落在登记版本之间但未登记、高于最新登记版本或读不出版本号时提示；用户确认后，同一服务器的同一后端版本不再提示，新增登记也不会让已确认的版本重新弹窗。
-- 提示不展开完整登记表。中间未登记版本的标题为“兼容性尚未验证”，正文用“已兼容的版本：X...Y”简写比当前版本高的最近已验证版本和最新已验证版本，两者相同时只显示一次。较新或无法识别的版本用同样格式简写最早与最新登记版本；省略号不表示中间所有版本均已验证。提示正文不再附加“仍可继续使用”。
+- 未登记的版本不推断为兼容。App 只在后端版本**低于最早登记版本**时弹一次提示；比最新登记版本新、落在登记版本之间但未登记、读不出版本号都不弹窗。用户确认后，同一服务器的同一后端版本不再提示，新增登记也不会让已确认的版本重新弹窗。
+- 弹窗只有“版本过低”一种：标题为“MoviePilot 后端版本过低”，正文写明当前后端版本和最早兼容版本。设置页 Logo 下方最多两行状态：后端已登记或没有版本号时不显示；文案面向可能不知道有 MoviePilot 服务器的家人用户，写成“当前连接的……可能有兼容性问题”：比登记新显示“当前连接的是较新的 MoviePilot vX.Y.Z”，中间未登记显示“未经测试”，低于最低版本另加“建议升级”，拿到了版本号却解析不了显示“无法识别当前连接的 MoviePilot 版本”。状态区只影响展示，不改变任何功能可用性；读取失败或加载中不显示，避免一次网络抖动挂出吓人的状态。
 - 版本号只识别官方稳定版本：三段数字加可选的正整数热修复后缀，例如 `v3.0.10 < v3.0.10-1 < v3.1.0`。beta 等其他后缀按“无法识别”处理。
 - 已知缺陷的功能、版本范围与文案集中在 `BackendCapabilities.knownDefects`，入口和操作 Handler 统一通过 `capability(for:backendVersion:)` 判断。已知不可用版本在入口置灰并显示原因；未知版本放行，点击复用不额外刷新全局配置。
 - 旧的“后端版本|最低版本”确认记录在读取时迁移为版本 ID，升级 App 不会重复提示已经确认的同一版本。
@@ -13,6 +13,38 @@
 - v2 与 v3 的媒体身份属于协议级差异（单值媒体键 → 成对参数），不适用上面的“不复制接口”条款：v2 请求形状集中在 `MoviePilot-TV/Services/BackendProtocol/MoviePilotV2/`，由 `BackendEndpointBuilding` 在 `APIService` 之外整体替换，业务代码不感知版本；删除该目录即可退出 v2 兼容，步骤见“v2 后端协议适配”。新增取值或新能力的可用性门禁（如新整理方式 `reflink`）按 `>= 目标版本` 在入口显隐，读不出或低于目标版本时不展示，可解析且 `>=` 目标版本（含热修复和尚未登记的更新版本）仍展示；这类门禁不做接口复制，也不适用缺陷门禁的“未知放行”。只在某个版本起才成立的新功能、新入口或提示，按同一文档的“新行为版本限制”处理：已解析的更低版本不得走这条新行为。破坏性副作用确认在版本缺失或无法解析时仍提示。
 
 单集试看入口最低要求 v3.2.10。试看依赖 MoviePilot PR 7505（`b8c3465de`）在复用季包时按目标追加选集并记录本次受理。官方在 2026-11-21 将 `v3.2.9` 标签从 `195747fae` 前移至 `b186df432`，早期安装的构建缺少修复，两种构建都报告 `v3.2.9`。按「新行为版本限制」，TV 从可区分的 `v3.2.10` 起显示入口。登记表与 v3.2.6、v3.2.7 核对记录里提到的单集试看 v3.2.6 门禁是原先的开放版本，已由本段取代。
+
+## 上游 OpenAPI 快照对比
+
+不用升级服务器、也不用起容器，就能看清上游某一版实际改了哪些接口和字段：`scripts/dump-upstream-openapi.py` 从 `../MoviePilot` 的 tag 里装配 FastAPI 应用（`create_app()` + `init_routers()`）后直接 dump `app.openapi()`。它覆盖 `/api/v1/openapi.json` 的静态路由部分，是服务器文档的**真子集**：运行期安装的插件路由（`/api/v1/plugin/*`）不在其中。因此生成快照不要和从服务器实抓的文档互相做基线，否则插件路由会整批报成移除路径。
+
+```bash
+python3 scripts/dump-upstream-openapi.py --list-tags
+python3 scripts/dump-upstream-openapi.py --tag v3.3.0 --tag v3.2.18
+python3 scripts/dump-upstream-openapi.py --diff v3.2.18 v3.3.0 --filter storage
+```
+
+- 历史多版本快照写到 `.upstream-contracts/`（已被 Git 忽略），每份附 `provenance-<tag>.json` 记录 tag、commit、`sha256`、path/schema 数量，不随仓库签入；仓库仅保留一份最新单版本契约基线 `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json` 供离线测试使用。
+- 前置条件：本地 `../MoviePilot` 有 `.venv` 或 `venv`，且能借到一个 `app/application/site/sites.*.so`（该模块是 Cython 编译产物，git 里只有 `.pyi`）。它只影响运行期逻辑，不参与路由与 schema 定义。
+- `--diff` 比较路径、方法、`components` 全部子项（含安全方案、公共参数、请求体）和顶层 `security`；只忽略处在 schema 关键字位置的展示元数据（`description`/`title`/`examples` 等），报路径与方法的新增/移除、类型/可空/必填/默认值和 `deprecated` 变化；`properties` 里同名的业务字段照常比较。`--filter` 按对象名（路径/`schema`/组件名）过滤，不看属性名，启用时跳过顶层 `security`。加了 `--fail-on-difference` 时存在结构差异就以 1 退出，可用于脚本或 CI。
+- 边界：这只能证明**接口定义层**是否兼容。语义层面的坑（例如同类型多实例存储下旧代码落错实例）不会体现在 schema 里，仍要靠版本门禁或行为用例判断。
+- 已生成的逐版差异见 `docs/upstream-openapi-matrix.md`。仓库里的契约基线已刷新到 v3.3.3；再登记新版本时用最新快照替换 `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`，并同步 `OpenAPIContractOfflineTests` 里钉住的版本号。
+
+## 远端兼容清单
+
+仓库根目录的 `compatibility.json` 按 TV 补丁版本记录这个版本验证过的 MoviePilot 精确版本。TV 在设置页拉取它，MoviePilot 没有接口变化时，不发新版 TV 也能更新“最新兼容 MoviePilot 版本”。
+
+- 格式：`{"segments":[{"tvVersion":"0.99.2","compatibleMoviePilotVersions":["v3.2.15","v3.2.16"]}]}`。`tvVersion` 写三段是精确匹配，写两段（`0.99`、`0.99.x`）是整段兜底。精确匹配优先，同一个版本段只写一次。数组里只追加已验证的号，不要用新号覆盖旧号。
+- 远端有本段就以远端为准：客户端拉到本机 TV 版本的段时，用这一段的数组整体替换本机结果，所以数组必须列全这个 TV 版本所有已验证的号，漏写等于撤销。
+- 撤销错误登记：从对应段的数组里删掉那个号、保留这一段，客户端下次成功拉取后就会撤销；数组清空表示全部撤销，回到内置登记表。段已经被清理掉的老 TV 版本，要撤销时把这一段加回来、只列正确的号。
+- 远端没有本段才沿用本机：结果按 TV 版本分桶保存，远端只保留最近 3 个 TV 版本或最近 2 个月的条目，已缓存精确段的客户端会保留上次结果，包括空数组。为了让旧客户端也保留撤销，只要还有覆盖它的兜底段，就保留精确段。格式错误、版本号解析不了或拉取失败时同样保留上次成功结果。从未成功拉取的设备使用内置登记表，已拉取的设备在离线时可以继续使用缓存。
+- 旧缓存未记录命中的是精确段还是兜底段。同一个 TV 版本继续使用已有缓存时，按精确段保留原结果，直到拉到该版本的新精确段。升级到别的 TV 版本会使用对应的版本缓存。
+- 只影响展示：设置页那行“最新兼容 MoviePilot 版本”和 Logo 下方的后端状态使用合并后的展示用登记表；功能可用性、已知缺陷门禁和首页“版本过低”弹窗仍只看 `BackendCompatibilityRegistry.current`。
+- 合并范围：远端数组里不低于内置最早版本的号都会并入展示用登记表，既能登记比内置最新版本更新的号，也能补登内置表遗漏的中间版本或热修复版本。低于内置最早版本的号不生效，避免设置页和“版本过低”弹窗说法矛盾。内置登记表里没有、远端数组也没列的中间版本仍按未登记显示。
+- 兼容清单按 TV 版本单独计时。成功检查、返回 404 或清单里没有本机版本时，下一次检查间隔为 3 小时。网络失败或数据无效时，至少等 1 小时。选中设置页或留在设置页回到前台时，已到检查时间就会拉取。使用同一缓存桶的设置页复用在途请求，升级 App 后新版本首次进入设置页会立即检查。
+- 设置页检查 App 更新时，已确认有安装包或 Release 返回 404 会按 3 小时间隔检查。IPA 尚未就绪、请求失败或数据无效时，至少等 1 小时。
+- 清单从 `main` 分支读取，合并到 `main` 后才对外生效。验证完新 MoviePilot 版本后，只需改这个文件，不需要发新版 TV，但仍走普通分支和 Pull Request。
+- 每发一个 TV 补丁版，在发布的版本信息改动里为它补一行，随版本号一起直接写入 `main`。上一个 TV 版本登记的号不能无条件抄过来，要先确认本版实际改动没有破坏对应 MoviePilot 版本，流程见 `.agents/prompts/release.md`「兼容清单维护」。想一次覆盖整段，可以额外写一条两段的兜底记录。
 
 ## 已登记版本
 
@@ -43,6 +75,25 @@
 | v3.2.7 | 742533080577622dd91efd786b96104e847e4eda | v3.2.7 | 新增非 TMDB 来源到 TMDB 的共享映射 `/media/mapping`、统一通知渠道授权 `/authorization/*`、媒体服务器流式播放/搜索/单集标识接口、渠道路径的下载可见性与整理历史 AI 重做人工身份授权；订阅身份查询新增可选 `episode_group` 过滤与共同 TMDB 身份回退；TV 接入共享映射（`>= v3.2.7`），其余新增端点无 TV 入口，媒体服务器新端点等待上游成熟后再评估（见下节） |
 | v3.2.8 | b88c7295d9a4711c87478f9d6307762c8ca73233 | v3.2.8 | 原生媒体流改为优先代理媒体服务器上游、新增单集展示元数据端点、媒体状态返回可选所属服务器、插件市场索引失败返回 424、站点认证空参数明确拒绝，以及订阅媒体库查询失败保留、无年份剧集别名消歧、SVG 海报、远端整理恢复和 IMDb 集号父剧集解析等内部修正；TV 已调用接口的参数、返回字段和订阅写回未变，无新增 TV 入口，仅登记版本（见下节） |
 | v3.2.9 | 195747fae33353bdd0d113b3bb9331b98ae13eef | v3.2.9 | 新增 `POST /media/mapping/match`（共享映射未命中后按需查找）、知识库集中存储、通知原生图片/文件与分渠道限制、音乐候选/歌单/播放队列、StarSpace RSS、同步盘客户端和 Discord 绑定等；`app/schemas/subscribe.py` 无 diff，订阅路由、身份与写回未变。TV 自该版本起在 `GET /media/mapping` 未命中后，对豆瓣、Bangumi、AniList 条目调用 Match，没有结果或失败时回退名称识别（见下节） |
+| v3.2.10 | 36f88df7900fd0c3c8fed419767ef7c3d25c37f6 | v3.2.10 | 媒体服务器新增统一浏览/筛选/三级详情/轨道与进度 API，`stream-info` 增媒体源、断点与时长字段；`MediaInfo` 增 `logo_language`、全局设置增 `TMDB_LOCALE`，新增 WebPush 公钥、站点请求头校验与 ColaPT/Fanart/解析修正；TV 已用的 `latest`/`playing`/`exists`/`play` 路由未变，新增字段可选。单集试看入口自该版本起开放（见上文） |
+| v3.2.11 | b80965ef921534dc9a4e476c6a3a9a557111ba7c | v3.2.11 | 按真实登录用户收紧 WebAgent/Web 聊天权限；`/download/` 对仅有全局 `manage`、但没有 `manage.downloading`/`search.resource`/`subscribe` 的用户返回 403，`/history/download` 同步按权限收敛；`POST /message/web` 绑定真实用户；`GET /message/web` 仍只依赖 token。TV 从该版本起仅在 `/download/` 返回官方 `用户权限不足` 时显示无下载管理权限并停止轮询，其他 403 仍按普通失败重试（403 语义仅 v3.2.11+） |
+| v3.2.12 | 505dc910119bf931aad1d473d65d121ac32fa059 | v3.2.12 | 数据库历史/订阅/消息分页改为正整数校验，消息历史新增 `/message/history` 并保留 `/message/web` 兼容入口，日历增 `start_episode`，订阅完成集数计算修正，下载增 TMDB 身份转换与待确认受理，整理增名称/目录预览；TV 列表分页 page 从 1 开始，但整理记录 mutation 前校验由 `count=-1` 改为按目标正数分页定位（见下节），订阅/下载写回与返回字段未变 |
+| v3.2.13 | 0caa7fc3935d8b958a49b671bb06c4472f5f6e70 | v3.2.13 | `stream-info` 增无凭据 STRM 直链 `strm_url`/`direct_url`；修复目录整理字节统计、仅解析集数时的种子重试/告警、未上映缺集释放；TV 不调用 `stream-info`，已用播放/下载/整理请求与返回字段未变 |
+| v3.2.14 | d644a9e904893f243d347fb266054636f68d321d | v3.2.14 | 媒体服务器新增个人账号绑定、实时会话同步、直连路由和弹幕接口，`/stream` 支持 HEAD；下载待确认按同实例历史核验、一次性集数探测改为瞬时冷却、搜索跳过过期分页；订阅名称/类型校验增强。TV 已用 `/mediaserver/play/{itemid}`、下载、整理、订阅和搜索请求与返回字段未变，新接口无 TV 入口 |
+| v3.2.15 | 750b4c4f4881a8fe32f689bddf2413552bdd89df | v3.2.15 | 新增只读插件小组件端点（`GET /plugin/widgets/meta`、`/plugin/widgets/{plugin_id}`）与插件小组件架构门禁，精简 LLM 提供商预设，Bangumi 图片代理地址改写，消息读取按用户可见范围对齐，修复订阅资源冷却后的搜索空转与手动重试，rclone 渐进式 Range 流与远端临时文件清理。TV 已用接口和返回字段未变，插件小组件无 TV 入口 |
+| v3.2.16 | aa638c06179bc6ec0fa50df810b2b0088d424091 | v3.2.16 | 新增 `POST /mediaserver/played` 手动标记已播放、版本感知播放章节、用户维度最近观看计数，`/mediaserver/latest` 开始附带 `USER_STATE` 并返回 `item_type`/`played`/`unplayed_count`；订阅筛选短标签展开为等价正则并新增批次拒绝统计；媒体服务器绑定密钥持久化、SMB 并发读取、多来源评分透传；Jellyfin 最新入库改按入库时间、补齐真实未看集数。TV 存的就是展开后的正则、只解码已用字段，`latest` 新增字段向后兼容 |
+| v3.2.17 | de733bd30e18cbc919b495b65a9fd2d5ca55ebd0 | v3.2.17 | 订阅活动支持起止时间筛选（`since`/`until` 与 `days` 互斥），Plex 请求标识保留，插件旧 API 路由声明保留，Docker 停机等待 supervisor。TV 不调用订阅活动接口，已用请求与返回字段未变 |
+| v3.2.18 | ec3887f6ce94308e6fab131318f21ea1256dea5a | v3.2.18 | 音乐艺人规范名与稳定别名、原生通行密钥协议与迁移、插件默认侧栏权限（先收紧后回退）、SMB 同名覆盖重命名、TriMeMedia 图片鉴权、订阅活动无归属回收与完成/删除竞态修复。TV 已用接口与写回字段未变，通行密钥无 TV 入口 |
+| v3.3.0 | 22de9825a2f700e3fa56217eec10420a4675c6e7 | v3.3.0 | 存储全链路改为多实例并以实例 ID 为准（旧类型别名等价配置首实例），正在观看与媒体库列表严格使用个人绑定令牌、允许无密码绑定，新增 `/mediaserver/chapter-image`、`/storage/instances`、`/mcp/keys`，代理流透传客户端 UA、推送通知带来源图标、工作流分享缓存 60s TTL。TV 已改用实例引用提交整理目标并同步转移历史显示；新增接口无 TV 入口 |
+| v3.3.1 | b7ceb95d48e3b3bb8f44b9f69d63cb1f0fdb3c74 | v3.3.1 | 存储快照别名校验修正、非 ASCII 类型补确定性实例 ID，整理前解析存储别名；`/media/status` 增加 TMDB 关系回退；`MetaInfo` 新增可选 `content_variant`；用户全局设置新增 `APP_RESOURCE_SEARCH_ENABLE`；其余为订阅/搜索/识别性能修复。TV 已用接口与字段未变 |
+| v3.3.2 | 44f966f8e2ce125f21e26b68ea8e7156603bf91f | v3.3.2 | 订阅归属改为按 `owner_identity` 核对并新增 `/subscribe/ownership/*` 与 Web 确认入口，旧订阅回填不上时非管理员暂不可见；通知渠道/授权配置重构；整理队列新增 `/transfer/queue/all`；`MUSIC_ENABLE` 过滤音乐来源，WebPush 订阅请求体改为 `WebPushSubscription`。TV 已用接口与字段未变，新增字段可选 |
+| v3.3.3 | 50a780670081f9341c16c2f5d1aaa85ca328a1c1 | v3.3.3 | 下载任务归属改存内部表（`downloadtask`）、下载器不再打 `mp-task` 标签，下载列表改为按下载器+Hash 绑定账号；`MUSIC_SITE_ACCESS_ENABLE` 让关闭音乐后仍可保留纯音乐站点访问；共享订阅与热门订阅的海报/背景图按实例 TMDB 图片域名归一；新增通知图片中转 `/system/img/{proxy}/{token}`；Telegram/群晖 Chat 投递失败重试与去重提示；`orjson` 换成 `meteorjson[orjson]`。TV 已用接口与字段未变，新增路径无 TV 入口 |
+
+v3.2.10 的源码核对以当前 v3.2.9 标签 `b186df432` 为基准；表中 v3.2.9 的 `195747fae` 是首次登记时的标签提交，官方后来前移，差异见上文单集试看说明。同理，表中 v3.3.0 的 `22de9825a` 为 2026-12-03 首次登记时的标签提交，官方后来前移至 `39e6617a9`（纳入了 9 个后续修复/维护提交，包含下节 v3.3.1 记录的存储别名修正、`/media/status` 回退与 `APP_RESOURCE_SEARCH_ENABLE`，未改变 TV 已用 HTTP 契约；`docs/upstream-openapi-manifest.json` 记录的是前移后的 `39e6617a9`；若后续按版本门禁接入 `APP_RESOURCE_SEARCH_ENABLE`，仍须以 `v3.3.1` 为起点以兼容早期 `v3.3.0` 构建）。
+
+v3.3.1 的标签也被上游前移：首次登记的 `b7ceb95d4` 现在指向 `2990dc7b3`，相隔 198 个提交（114 个合并），`version.py` 的 `FRONTEND_VERSION` 从 `v3.3.1` 变为 `v3.3.2`。这些提交属于 v3.3.2 的发布内容，不是 v3.3.1 的修补；本轮核对以首次登记提交 `b7ceb95d4` 为起点全量覆盖。若日后把前移区间内的新能力（订阅归属确认、音乐总开关、整理队列批量停止）接成门禁，起始版本必须定为 `v3.3.2`，不能写成 `v3.3.1`。
+
+v3.3.2 的标签同样被上游前移：首次登记的 `44f966f8e` 现在指向 `f94db6ee8`，相隔 10 个提交（2 个合并），`version.py` 的 `FRONTEND_VERSION` 从 `v3.3.2` 变为 `v3.3.3`。这些提交属于 v3.3.3 的发布内容，不是 v3.3.2 的修补；本轮以首次登记提交 `44f966f8e` 为起点全量覆盖这 10 个提交。若日后把前移区间内的新能力（`MUSIC_SITE_ACCESS_ENABLE`、下载任务归属内部表）接成门禁，起始版本必须定为 `v3.3.3`，不能写成 `v3.3.2`。
 
 订阅数据结构（`app/schemas/subscribe.py`）在 v3.0.4 到 v3.1.0 之间一致。保存订阅的写回规则写在 `SubscriptionWriteDTO.swift` 的注释和 `docs/subscription-compatibility-checklist.md` 中。
 
@@ -205,7 +256,7 @@ v3.1.2 与 v3.1.2-1 均精确登记为兼容，配套 Web 均为 v3.1.2。TV 在
 
 - **接口与契约（新增路由）**：`app/api` 新增 `/media/mapping`、`/authorization/`（GET/POST）、`/authorization/binding`、`/authorization/{member_id}`，以及 `/mediaserver/stream-ticket`、`/mediaserver/search`、`/mediaserver/stream-info`、`/mediaserver/stream-info/music`、`/mediaserver/stream`、`/mediaserver/stream-subtitle`、`/mediaserver/stream-lyrics`、`/mediaserver/episodes`、`/mediaserver/episodes/{itemid}/{season}`。`app/schemas` 新增 `mapping.py`、`authorization.py`，`mediaserver.py` 增加流式播放/搜索模型与播放条目可选 `year`，`token.py` 增加渠道授权字段，`exception.py` 增加存储操作不确定错误，`exports.py` 同步导出；`app/schemas/subscribe.py` 无 diff，`/subscribe/*` 路由未增删。`/subscribe/media/{media_id}` 查询新增可选 `episode_group` 过滤与共同 TMDB 身份回退（见下条）；`/media/status` 的批量状态查询也按类型过滤并加入共同 TMDB 身份回退，TV 目前不调用该端点。`/download/` 增加渠道成员只读自己任务的路径，`/history/transfer/{history_id}/ai-redo` 启动时登记一次性人工身份授权；管理员调用与响应 envelope 未变。
 - **共享映射（TV 已接入）**：`bb1ced76c feat(media): 共享并缓存非 TMDB 到 TMDB 的转换关系`（#7440）新增 `GET /media/mapping`，`a2f19dd37 fix(media): send shared mappings as JSON`（#7442）修正中心响应的 JSON 读取。查询为已认证的只读关系查询：`media_source` 只接受非 TMDB 来源，`media_id` 长度 1–256 且拒绝 `"0"`，`type` 可选 `movie`/`tv`，`season` 可选 0–10000，`extra="forbid"`；响应 envelope 的 `data` 为 `MediaMapping` 或 `null`，字段为原身份 `media_source`/`media_id`/`type`/`season` 与 `tmdb_id`/`tmdb_type`/`tmdb_season`，电影不得带季号。后端只查本地缓存或中心已有关系，不做名称匹配；共享识别关闭、未配置 `MP_SERVER_HOST`、未命中或中心故障时返回 `null`。后端查询总预算 0.8s，命中缓存 3600s、未命中 600s、故障冷却 30s；Web 以 1500ms、静默、跳过连接状态的方式查询。
-- **TV 共享映射接线**：新增 `MoviePilot-TV/Models/MediaMapping.swift`、`APIService.fetchMediaMapping` 与会话级 `SessionScope.mediaMappingCache`（命中/未命中均缓存 600s）。`MediaActionHandler.sharedTMDBTarget` 统一做映射校验和目标构造，预载与点击共用：`MediaPreloadTask` 在名称识别前先查映射并把完整目标写入 `tmdbTarget`，详情页和长按菜单优先直接使用该目标；预载未命中时才回退名称识别，点击阶段仍保留 `getTMDBJumpTarget` 的兜底映射。映射按 `BackendVersionGate.isAvailable(since: "v3.2.7")` fail-closed；只接受与请求 `media_source`/`media_id`/`type` 回显一致、`tmdb_id > 0`、`tmdb_type` 为 `movie`/`tv` 的结果，TMDB 目标是电影时清空季号，剧集优先使用 `tmdb_season`。TMDB 业务 ID 按 `MediaIdentifier.validNumericIdentifier` 处理，`tmdb_id == 0` 不再同时绕过映射和名称识别。映射只补「TMDB 详情」跳转目标，不改变原来源身份、原季集、订阅和搜索；「搜索资源」入口显式跳过映射，避免辅助查询拖慢主流程。低于 v3.2.7、版本读不出或映射失败时回退原有名称识别，不弹映射失败提示。
+- **TV 共享映射接线**：新增 `MoviePilot-TV/Models/MediaMapping.swift`、`APIService.fetchMediaMapping` 与会话级 `SessionScope.mediaMappingCache`（命中/未命中均缓存 600s）。`MediaActionHandler.sharedTMDBTarget` 统一做映射校验和目标构造，预载与点击共用：`MediaPreloadTask` 在名称识别前先查映射并把完整目标写入 `tmdbTarget`，详情页和长按菜单优先直接使用该目标；预载未命中时才回退名称识别，点击阶段仍保留 `getTMDBJumpTarget` 的兜底映射。映射按 `BackendVersionGate.isAvailable(since: "v3.2.7")` fail-closed；只接受与请求 `media_source`/`media_id`/`type` 回显一致、`tmdb_id > 0`、`tmdb_type` 为 `movie`/`tv` 的结果，TMDB 目标是电影时清空季号，剧集优先使用 `tmdb_season`。季号与后端客户端同规则：回显了另一季的结果不用；带季号查询返回 `season: null` 的整剧关系仍可用作跳转目标，但没确认来源季对应 TMDB 哪一季，不带选季提示。TMDB 业务 ID 按 `MediaIdentifier.validNumericIdentifier` 处理，`tmdb_id == 0` 不再同时绕过映射和名称识别。映射只补「TMDB 详情」跳转目标，不改变原来源身份、原季集、订阅和搜索；「搜索资源」入口显式跳过映射，避免辅助查询拖慢主流程。低于 v3.2.7、版本读不出或映射失败时回退原有名称识别，不弹映射失败提示。「默认打开 TMDB 详情」只对主来源是豆瓣、Bangumi、AniList 的条目生效，需要共享映射和按需识别/上报 API（v3.2.9 起）；低于 v3.2.9、版本读不出或无法解析时不启用，直接打开原来源详情页，默认跳转不额外发识别请求。默认入口不使用名称识别猜测。
 - **订阅身份查询**：`/subscribe/media/{media_id}` 先按原生身份查询，携带 `mtype` 时按类型过滤，再按季号与可选 `episode_group` 过滤；原生未命中且 `mtype` 为电影/电视剧时，按共同 TMDB 身份查询跨源订阅，最后才保留标题/年份回退。TV 状态查询继续携带 `mtype`、标题和年份，因此可能命中同一 TMDB 下的跨源订阅；取消订阅仍用 `includeVideoMetadataFallback: false` 的精确原生身份查询，不把状态查询回显的跨源 `media_source`/`media_id` 当作删除目标。TV 不传 `episode_group`，新参数只在调用方明确指定时生效；该接口的媒体级删除未命中时仍返回 `success:true` 的既有行为不变。
 - **媒体服务器流式接口（暂不跟进）**：新增的 `/mediaserver/stream-ticket`、`/mediaserver/search`、`/mediaserver/stream-info`、`/mediaserver/stream`、字幕/歌词与 `/mediaserver/episodes` 系列接口需要票据、Range、重定向主机校验和额外的播放器接线，TV 现有 `/mediaserver/exists`、`/mediaserver/notexists`、`/mediaserver/latest` 等调用未变。本轮不在 TV 契约目录登记这些端点，也不作为功能候选实现；仅在 `docs/frontend-update-todo.md` 记录「等待上游成熟后再跟进」。
 - **渠道授权与权限**：`914481ad2 feat(auth): unify notification channel authorization` 新增渠道成员授权与审批接口，渠道内部令牌通过 `agent_authorization_id`/`agent_operation` 在下游每次请求重新校验权限；普通登录令牌没有这些字段，仍按原用户解析。TV 只使用普通用户登录，不调用 `/authorization/*`，也不接触渠道内部令牌。`GET /download/` 的渠道路径只影响渠道成员，管理员仍看全局任务；TV 现有管理权限路径不变。
@@ -232,12 +283,125 @@ v3.1.2 与 v3.1.2-1 均精确登记为兼容，配套 Web 均为 v3.1.2。TV 在
 对照官方后端 [v3.2.8 → v3.2.9](https://github.com/jxxghp/MoviePilot/compare/v3.2.8...v3.2.9) 及各标签 `version.py` 指定的 Web [v3.2.8 → v3.2.9](https://github.com/jxxghp/MoviePilot-Frontend/compare/v3.2.8...v3.2.9)。后端基准提交 `b88c7295d9a4711c87478f9d6307762c8ca73233`，目标提交 `195747fae33353bdd0d113b3bb9331b98ae13eef`（33 个提交，含合并提交；`version.py` 将 `APP_VERSION`/`FRONTEND_VERSION` 同步到 `v3.2.9`）；Web 基准提交 `ac4db5264a791291b3819ab9967fdecd442cc2d6`，目标提交 `db17d9cb349e1024e3f9190c0e888704cb62c8ab`（23 个提交）。核对时点 2026-11-20，按仓库内提交对象核对。只新增目标精确版本 v3.2.9，不推断未登记热修复版本兼容。
 
 - **接口与契约（新增按需查找）**：`app/api` 本轮唯一新增是 `POST /media/mapping/match`（`app/api/endpoints/media.py`），请求模型 `MediaMappingMatchQuery` 要求 `media_source`、`media_id`、`type`（仅 `movie`/`tv`），`season` 可选且电影不允许带季号；成功响应为 `Response(success=True, data=MediaMapping | null)`。后端先读共享关系与本地 600 秒记录，未命中再按条目去重后查找，`MATCH_LIMIT=4`、`MATCH_TIMEOUT=180.0`，查找忙/失败/不可用分别映射 429/502/503。`app/schemas/subscribe.py` 无 diff，`/subscribe/*` 路由未增删，TV 已用的订阅、搜索、详情、下载、整理和媒体服务器端点参数/返回结构未变。
-- **TV 接入（v3.2.9 起）**：TV 把 Match 当作识别手段（豆瓣等来源没有集信息，播放要靠 TMDB），不是 Web 那样的手动链接。没有有效 `tmdb_id` 的影视条目预热只查询 `GET /media/mapping`，请求超时为 1.5 秒，命中和未命中都短暂缓存。实际打开详情页或主动选择「TMDB详情页」时，已有映射未命中或查询失败才发 `POST /media/mapping/match`；只对后端有内置转换的来源发（`app/chain/media/projection.py` 的 `_PROJECTION_RULES`：豆瓣、Bangumi、AniList，后两者只接受纯数字 ID），其他来源交给插件转换事件、通常返回 `null`，TV 直接名称识别。客户端与 Web 一样只等 60 秒。Match 返回 `data: null`（例如 `_season_unlisted`：豆瓣第 2 季在 TMDB 默认剧集组里没有）、回显身份不一致、429/502/503、超时或网络失败，都回退原有名称识别；名称识别也没有结果时，主动跳转才提示「未识别到此媒体的TMDB信息」。打开详情后的识别结果写回预载：映射结果用于跳转和预载目标详情，电影订阅补查只认同类型、无季号的精确记录并按记录 ID 取消（媒体级 DELETE 不分电影与剧集）；名称识别结果只用于跳转（与映射一样记下分季卡片的季号，跳转目标页按卡片季号选季、没有这一季时回到默认季），可能猜中同名同年的另一部，电影等直接订阅的条目不用它补查订阅状态、填新建订阅的 `tmdbid` 或取消订阅（剧集详情页取消沿用原有做法，确认时列出受影响的分季）；长按「TMDB详情页」时现场识别的目标同样带卡片季号。订阅状态查询仍与 Web 一样附带片名、年份，由后端做同名同年回退，属上游行为。原来源找不到可安全取消的记录时，提示用户到订阅列表里取消。打开详情后的名称识别用完整详情的片名和年份，只从分季卡片沿用季号。名称识别“没有结果”的结论只用于同一片名、年份和类型：卡片简称没识别到时，按下 TMDB 会用完整详情的正式片名再识别一次。v3.2.9 以前的版本照旧在预载时对豆瓣、Bangumi、AniList 条目做名称识别；插件等其他来源在任何版本都不静默识别，只在用户按下 TMDB 时识别。识别期间详情页 TMDB 按钮转圈，按下会等这次识别的结果，不显示查找过程或失败类别。明确的目标季号传给 TMDB 剧集行选季，包含第 0 季。原来源订阅状态独立加载并保留原身份。「搜索资源」等显式跳过共享映射的入口与纯标题条目沿用名称识别。
+- **TV 接入（v3.2.9 起）**：TV 把 Match 当作识别手段（豆瓣等来源没有集信息，播放要靠 TMDB），不是 Web 那样的手动链接。没有有效 `tmdb_id` 的影视条目预热只查询 `GET /media/mapping`，请求超时为 1.5 秒，命中和未命中都短暂缓存。实际打开详情页或主动选择「TMDB详情页」时，已有映射未命中或查询失败才发 `POST /media/mapping/match`；只对后端有内置转换的来源发（`app/chain/media/projection.py` 的 `_PROJECTION_RULES`：豆瓣、Bangumi、AniList，后两者只接受纯数字 ID），其他来源交给插件转换事件、通常返回 `null`，TV 直接名称识别。客户端与 Web 一样只等 60 秒。TV 默认在打开主来源为豆瓣、Bangumi、AniList 的条目时先进入原来源详情页，在详情页加载画面里请后端确认 TMDB 关系，最多等 5 秒；确认到就在同一个导航条目内切换到 TMDB 详情，无结果、失败、超时或离页则继续显示原来源详情页，迟到结果不再改页。默认入口只接受条目自带的 TMDB 编号或后端共享映射/按需查找确认的结果，不用名称识别猜测；名称识别仍只用于手动「TMDB详情页」。来源季号先由映射确认对应 TMDB 季，并要求映射回显所请求的来源季；确认不到、回显不一致或只拿到整剧关系时回原来源页。这个默认行为只在共享映射与按需识别/上报 API 可用（v3.2.9 起且版本可解析）时启用；更低版本、版本读不出或无法解析时直接打开原来源详情页，默认跳转不额外发识别请求。设置 > 详情页可关闭「默认打开 TMDB 详情」，原来源页仍保留「TMDB详情页」入口。Match 返回 `data: null`（例如 `_season_unlisted`：豆瓣第 2 季在 TMDB 默认剧集组里没有）、回显身份不一致、429/502/503、超时或网络失败，都回退原有名称识别；名称识别也没有结果时，主动跳转才提示「未识别到此媒体的TMDB信息」。打开详情后的识别结果写回预载：映射结果用于跳转和预载目标详情，电影订阅补查只认同类型、无季号的精确记录并按记录 ID 取消（媒体级 DELETE 不分电影与剧集）；名称识别结果只用于跳转（与映射一样记下分季卡片的季号，跳转目标页按卡片季号选季、没有这一季时回到默认季），可能猜中同名同年的另一部，电影等直接订阅的条目不用它补查订阅状态、填新建订阅的 `tmdbid` 或取消订阅；详情页取消订阅只按条目自己的身份找订阅，剧集在分季卡片里按季取消，也不用它；长按「TMDB详情页」时现场识别的目标同样带卡片季号。订阅状态查询仍与 Web 一样附带片名、年份，由后端做同名同年回退，属上游行为。原来源找不到可安全取消的记录时，提示用户到订阅列表里取消。打开详情后的名称识别用完整详情的片名和年份，只从分季卡片沿用季号。名称识别“没有结果”的结论只用于同一片名、年份和类型：卡片简称没识别到时，按下 TMDB 会用完整详情的正式片名再识别一次。v3.2.9 以前的版本照旧在预载时对豆瓣、Bangumi、AniList 条目做名称识别；插件等其他来源在任何版本都不静默识别，只在用户按下 TMDB 时识别。识别期间详情页 TMDB 按钮转圈，按下会等这次识别的结果，不显示查找过程或失败类别。明确的目标季号传给 TMDB 剧集行选季，包含第 0 季。原来源订阅状态独立加载并保留原身份。「搜索资源」等显式跳过共享映射的入口与纯标题条目沿用名称识别。
 - **版本门禁**：新增 `supportsMediaMappingMatch`，按 `BackendVersionGate.isAvailable(since: "v3.2.9")` 判定；已解析的更低版本、版本缺失或无法解析时完全不发 Match，保持原有 `GET /media/mapping` → 名称识别行为。契约目录只在 `>= v3.2.9` 登记 `POST /media/mapping/match`，v3.2.7 的 GET 条目和 `since v3.2.7` 门禁不变。Web 配套 v3.2.9 标签本身还没有 Match 的页面消费提交（`c3c0301b` 在后续分支），TV 按后端已发布的接口契约接入，不以 Web 入口是否存在为条件。
 - **其余后端变化（暂不跟进）**：知识库集中存储与检索、通知原生图片/文件及分渠道限制、音乐候选/歌单/播放队列、StarSpace RSS、同步盘客户端、Discord 绑定、私信与站点适配等，均无 TV 调用链或大屏入口；TV 的通知、媒体库、订阅和播放路径不受影响。`/mediaserver/exists`、`/media/status`、`/site/test` 等 TV 已用端点的字段与语义未变。
 - **Web 配套**：知识库实验室开关、原生音乐队列/封面、原生媒体卡片动作、主题与视觉调整、站点测试范围、插件多实例和智能助手面板高度等改动集中在 Web 界面或 iOS 原生壳；TV 是独立 SwiftUI 实现，不加载 Web 资源，页面层不跟进。
 - **必须修与候选**：必须修 = 无；本轮 Match 接入是用户明确要求的识别能力替换，不是上游破坏性变更。`docs/frontend-update-todo.md` 无需新增候选：Match 已实现，知识库、音乐、通知原生附件、StarSpace、同步盘和 Discord 均不适合当前 tvOS 媒体浏览路径。
 - **验证边界**：契约部分为源码对照，未运行真实后端兼容测试。已在 tvOS 27.2 Simulator 上完成单版本 Debug 构建和定向回归：`python3 scripts/test-tvos.py` 构建通过；`SystemVersionInfoTests` 10 个、`OpenAPIContractCatalogIntegrityTests` 6 个、`APIServiceCompatibilityEndpointTests` 40 个、`MediaMappingTests` 27 个、`TMDBJumpAlertPolicyTests` 3 个，均 0 失败。完整套件、三版本矩阵和真实后端兼容测试未跑；Match 的 180 秒预算与真实后端忙/失败状态只按源码契约核对，未做真实中心压测。
+
+### v3.2.10 核对范围与边界
+
+对照官方后端 [v3.2.9 → v3.2.10](https://github.com/jxxghp/MoviePilot/compare/v3.2.9...v3.2.10) 及各标签 `version.py` 指定的 Web [v3.2.9 → v3.2.10](https://github.com/jxxghp/MoviePilot-Frontend/compare/v3.2.9...v3.2.10)。后端基准提交 `b186df432f2f1657f2e2e70e1fdedf78b4f3bde8`（当前 v3.2.9 标签），目标提交 `36f88df7900fd0c3c8fed419767ef7c3d25c37f6`（32 个提交，无合并；`version.py` 将 `APP_VERSION`/`FRONTEND_VERSION` 同步到 `v3.2.10`）；Web 基准提交 `dbad4059d158eca46b667db359951ce049563fb8`，目标提交 `88078c906bae09231ede02596a651afee7c5e59b`（9 个提交）。核对时点 2026-11-25，按仓库内提交对象核对。只新增目标精确版本 v3.2.10，不推断未登记热修复版本兼容。
+
+- **接口与契约**：`app/api/endpoints/mediaserver.py` 新增统一媒体服务器浏览/筛选、三级详情、轨道选择和播放进度回传；`GET /mediaserver/search` 可按媒体类型、服务器和媒体库筛选，并可返回电影；`GET /mediaserver/stream-info` 新增媒体源标识、服务端断点、时长和服务端外挂字幕，响应模型的新字段均可选。`MediaInfo` 新增可选 `logo_language`，用户全局设置新增 `TMDB_LOCALE`；`GET /system/env` 排除 `VAPID_PRIVATE_KEY`，新增 `GET /message/webpush/public-key`。站点请求头去空白并返回明确错误、ColaPT 索引器、Fanart TV 回退、TMDB 语言选择和季目录/集偏移解析等修正都在后端内部。
+- **TV 影响**：TV 只调用 `GET /mediaserver/latest`、`/mediaserver/playing`、`/mediaserver/exists`、`/mediaserver/play/{itemid}` 和 `/mediaserver/notexists`，这些路由在本版本没有改写；新增媒体服务器字段都是可选，旧 TV 解码不受影响。全局设置新增键不会被现有 `GlobalSettings` 当成必填，`logo_language` 只是详情可选字段。没有必须修。
+- **门禁与候选**：单集试看的 `>= v3.2.10` 门禁已经实现，登记 v3.2.10 后旧版提示消失，入口行为不变；本轮不新增其它版本门禁。媒体服务器浏览、详情和进度回传与 TV 现有「最近添加/继续观看」窄路径不同，暂不跟进。
+- **Web 配套**：Web v3.2.10 的卡片/设置视觉、插件版本历史、UGREEN 配置、媒体卡片入库状态和 WebPush 动态公钥都在 Web 或浏览器侧；TV 不加载 Web 资源，页面层不跟进。
+- **必须修与候选**：必须修 = 无。
+- **验证边界**：契约部分为源码对照，未运行真实后端兼容测试；版本登记由 tvOS 27.2 Simulator 的 `SystemVersionInfoTests` 覆盖（见本节末）。
+
+### v3.2.11 核对范围与边界
+
+对照官方后端 [v3.2.10 → v3.2.11](https://github.com/jxxghp/MoviePilot/compare/v3.2.10...v3.2.11) 及各标签 `version.py` 指定的 Web [v3.2.10 → v3.2.11](https://github.com/jxxghp/MoviePilot-Frontend/compare/v3.2.10...v3.2.11)。后端基准提交 `36f88df7900fd0c3c8fed419767ef7c3d25c37f6`，目标提交 `b80965ef921534dc9a4e476c6a3a9a557111ba7c`（6 个提交，无合并；`version.py` 同步到 `v3.2.11`）；Web 基准提交 `88078c906bae09231ede02596a651afee7c5e59b`，目标提交 `fde4743b304367dd3ef60d7f0cfd5d1c50397e17`（9 个提交）。核对时点 2026-11-25。只新增目标精确版本 v3.2.11。
+
+- **接口与契约**：`app/api/dependencies/auth.py` 的 `get_current_download_viewer` 改为允许超级用户或具备 `manage.downloading` 的用户查看全局下载；仅有 `search.resource` 或 `subscribe` 的用户可查看本人下载；其余用户返回 403。`GET /download/` 对非全局用户只返回自己发起的任务，`GET /history/download` 按同一权限规则收敛。`POST /message/web` 从仅超级用户改为任意激活用户，并绑定真实用户 ID；`GET /message/web` 仍只依赖 token，WebAgent/Web 聊天按实时用户权限收紧。`app/schemas` 无 diff，`/download/clients` 仍只依赖 `verify_token`。
+- **TV 修复（必须修）**：TV 的下载任务页收到 `/download/` 的 403 后，原先按普通失败每 3 秒重试并提示「加载失败」，会被误读成 App 不支持下载监控。本轮在 `DownloadTaskViewModel` 增加 `supportsDownloadPermissionState`（起始 v3.2.11）和 403 识别：APIService 先用 `/user/current` 探测认证状态，只有探测成功、确认 token 仍有效，且 403 消息为官方 `用户权限不足` 时，才把 403 归为已确认的业务拒绝（`APIError.confirmedForbidden`）；门禁通过时保留「下载任务」入口，显示「当前账号无下载管理权限」，停止轮询；切走再切回只重试一次。探测失败、探测返回无法确认语义的 403，或其他 403（如反向代理/WAF 单独拦截 `/download/`）仍按普通失败重试。v3.2.10 及更早、版本缺失或无法解析时继续沿用原失败重试，不显示权限提示。`/history/download` 只被试看路径使用，而试看要求管理员，因此不需要额外门禁。
+- **Web 配套**：Web v3.2.11 的 Agent 诊断入口、玻璃主题、工作台/发现页样式和超级用户命令限制都在 Web 侧；TV 独立实现，不加载 Web 资源。Agent 权限收紧不改变 TV 已用的接口。
+- **必须修与候选**：必须修 = 下载 403 语义；已在本分支修复，并补上 `/user/current` 探测确认、官方 `用户权限不足` 文案匹配与“探测失败/反代 403 仍重试”的回归测试，本轮继续收口分类边界。无新增候选。
+- **验证边界**：403 修复的验证是 tvOS 27.2 的 `DownloadTaskViewModelTests` 与 `SystemSessionBehaviorTests` 定向用例 0 失败；本轮登记只复核源码契约，未连真实后端。
+
+### v3.2.12 核对范围与边界
+
+对照官方后端 [v3.2.11 → v3.2.12](https://github.com/jxxghp/MoviePilot/compare/v3.2.11...v3.2.12) 及各标签 `version.py` 指定的 Web [v3.2.11 → v3.2.12](https://github.com/jxxghp/MoviePilot-Frontend/compare/v3.2.11...v3.2.12)。后端基准提交 `b80965ef921534dc9a4e476c6a3a9a557111ba7c`，目标提交 `505dc910119bf931aad1d473d65d121ac32fa059`（36 个提交，含 1 个合并提交；`version.py` 同步到 `v3.2.12`）；Web 基准提交 `fde4743b304367dd3ef60d7f0cfd5d1c50397e17`，目标提交 `4275a827932d5bc6890684e29d3485146fb62972`（9 个提交）。核对时点 2026-11-25。只新增目标精确版本 v3.2.12。
+
+- **接口与契约**：数据库历史分页（`/history/download`、`/history/transfer`）、订阅历史和消息历史改用正整数校验，`page=0`、负数或非整数会在进入处理前返回 422；消息历史新增 `GET /message/history`，旧 `GET /message/web` 保留为同行为的兼容入口并切换为 `MessageHistoryItem` 响应。`CalendarSubscription` 新增可选 `start_episode`；订阅 `completed_episode` 的派生计算把起始集之前的集数计入完成，不改变字段类型和写回。下载新增非 TMDB 身份转 TMDB 与「已受理未确认」状态机，属于后端内部；整理新增名称/目标目录预览端点；站点默认 User-Agent、`@global` 自定义词和若干元数据解析修正均不改 TV 已用请求/响应形状。
+- **TV 影响**：TV 的列表分页 page 从 1 开始，试看下载历史固定 `page=1`；但 `TransferHistoryViewModel` 在删除、批量删除、整理前校验和 AI 重做前用 `count=-1` 拉全表，v3.2.12 会直接返回 422。本轮已改为 `count=100` 的正数分页，只在分页中定位待操作记录，找到全部目标即停，不再按 `total` 拼接完整快照；空页、跨页 `total` 变化或重复记录都按未知变化拒绝，避免把请求期间变化的列表误当成一致快照。旧版本同样支持正数分页，因此不新增版本门禁。TV 不调用 `/subscribe/history` 和 `/message/*`，消息响应模型变化不影响现有页面。订阅 `completed_episode` 仍是可选展示字段，TV 按原值显示；订阅写回字段、下载请求和整理历史返回结构未变。`/transfer/name/preview` 是新增端点，TV 未调用。
+- **Web 配套**：Web v3.2.12 的订阅/日历跳过集数、站点 User-Agent、发现页筛选、媒体卡片换行、插件市场分页、音乐自动对齐等改动集中在 Web 页面；TV 不使用 Web 资源，页面层不跟进。
+- **必须修与候选**：必须修 = 整理记录 mutation 前校验的 `count=-1`（v3.2.12 起返回 422）；已在本分支修复并补目标命中即停、空页/总数变化回归测试。整理名称预览、消息历史和下载待确认状态机暂不进入 TV 路径。
+- **验证边界**：契约部分为源码对照，未运行真实后端兼容测试；分页修复由 tvOS 27.2 的 `TransferHistoryViewModelTests` 覆盖（含第二页目标、第一页命中即停、空页和总数变化），未做真实后端 422 探针。
+
+### v3.2.13 核对范围与边界
+
+对照官方后端 [v3.2.12 → v3.2.13](https://github.com/jxxghp/MoviePilot/compare/v3.2.12...v3.2.13) 及各标签 `version.py` 指定的 Web [v3.2.12 → v3.2.13](https://github.com/jxxghp/MoviePilot-Frontend/compare/v3.2.12...v3.2.13)。后端基准提交 `505dc910119bf931aad1d473d65d121ac32fa059`，目标提交 `0caa7fc3935d8b958a49b671bb06c4472f5f6e70`（7 个提交，无合并；`version.py` 同步到 `v3.2.13`）；Web 基准提交 `4275a827932d5bc6890684e29d3485146fb62972`，目标提交 `eb4ac5a9878b3875a31841fabb219b0a4949f02b`（1 个提交，仅版本号）。核对时点 2026-11-25。只新增目标精确版本 v3.2.13。
+
+- **接口与契约**：`GET /mediaserver/stream-info` 的响应新增可选 `strm_url`，媒体源新增可选 `direct_url`，用于无内嵌凭据的 HTTP(S) STRM 直链；普通文件或需要代理鉴权的流仍返回 `None`，现有 `content_url` 和播放路径不变。下载批量读取种子时关闭仅解析集数场景的重试/告警，搜索在剩余缺集均未上映时释放已覆盖集，目录整理补累计字节数；这些都在后端下载、搜索和整理内部，不改变 TV 请求或返回字段。
+- **TV 影响**：TV 不调用 `/mediaserver/stream-info`，现有应用内播放仍走 `/mediaserver/play/{itemid}` 和内容/字幕代理；新增字段不会被解码，旧路径不受影响。没有必须修，也没有新增版本门禁。
+- **Web 配套**：Web v3.2.13 只有版本号提交，没有页面行为变化。
+- **必须修与候选**：必须修 = 无。STRM 直链可作为后续播放优化候选，但本轮不接入。
+- **验证边界**：契约部分为源码对照，未运行真实后端兼容测试；未新增 TV 运行时代码。
+
+**登记验证**：在 tvOS 27.2 Simulator 上运行 `python3 scripts/test-tvos.py --runtime 27.2 --only-testing MoviePilot-TV-Tests/SystemVersionInfoTests`，`SystemVersionInfoTests` 10 个用例 0 失败。未运行 `--full` 三版本矩阵、未连真实后端、未做 UI 视觉验收。
+
+### v3.2.14 核对范围与边界
+
+对照官方后端 [v3.2.13 → v3.2.14](https://github.com/jxxghp/MoviePilot/compare/v3.2.13...v3.2.14) 及各标签 `version.py` 指定的 Web [v3.2.13 → v3.2.14](https://github.com/jxxghp/MoviePilot-Frontend/compare/v3.2.13...v3.2.14)。后端基准提交 `0caa7fc3935d8b958a49b671bb06c4472f5f6e70`，目标提交 `d644a9e904893f243d347fb266054636f68d321d`（31 个提交，含 2 个合并提交；`version.py` 同步到 `v3.2.14`）；Web 基准提交 `eb4ac5a9878b3875a31841fabb219b0a4949f02b`，目标提交 `98a71572f98858289459eabd37d543e73f9737d8`（8 个提交）。核对时点 2026-11-26。只新增目标精确版本 v3.2.14。
+
+- **接口与契约**：媒体服务器新增 `/mediaserver/account-bindings`，`stream-info` 增加可选的播放路由、播放会话和进度同步字段，`/mediaserver/progress` 增加 `started` 会话事件，`/mediaserver/stream` 接受 HEAD；新增 `/danmaku/*` 匹配、评论、绑定和缓存接口。TV 不调用这些端点，且新增 JSON 字段均为可选。`app/api/endpoints/download.py`、`history.py`、`media.py`、`system.py`、`user.py`、`login.py` 的 Diff 为空；下载待确认按同一下载器实例匹配历史、一次性集数探测失败改为瞬时冷却、搜索跳过过期分页和 Piggo 链接解析均在后端内部完成，不改变 TV 的请求或成功响应。
+- **订阅**：`POST/PUT /subscribe/` 对空白 `name` 和非法 `type` 增加明确校验，非法值返回 `success:false` 和中文错误，不再抛 500；TV 始终发送合法“电影/电视剧”类型，创建、编辑和错误展示路径不受影响，订阅 schema、媒体身份和写回契约未变。
+- **TV 影响**：TV 现有应用内播放仍走 `/mediaserver/play/{itemid}`，该路由及其响应未变；`/mediaserver/latest`、`/playing`、`/exists`、`/notexists`、`/clients`、`/download*`、`/history/*`、`/subscribe*`、`/search/title` 和 `/system/global` 的 TV 已用字段未变。没有必须修，也没有新增版本门禁。
+- **Web 配套**：Web v3.2.14 新增个人资料页媒体服务器账号绑定、插件独立联邦宿主、设置页 LLM 代理开关和移动端插件 SDK；这些页面 TV 不使用，不构成 TV 兼容问题。
+- **必须修与候选**：必须修 = 无。弹幕播放列为功能候选并写入 `docs/frontend-update-todo.md`；媒体服务器账号绑定、实时会话/直连路由、插件宿主、插件版本/hash 和 LLM 代理开关暂不跟进。
+- **验证边界**：契约部分为源码对照，未运行真实后端兼容测试；未新增 TV 运行时代码。
+
+**登记验证**：在 tvOS 27.2 Simulator 上运行 `python3 scripts/test-tvos.py --runtime 27.2 --only-testing MoviePilot-TV-Tests/SystemVersionInfoTests`，`SystemVersionInfoTests` 10 个用例 0 失败。未运行 `--full` 三版本矩阵、未连真实后端、未做 UI 视觉验收。
+
+### v3.2.15 → v3.3.0 核对范围与边界
+
+对照官方后端 [v3.2.14 → v3.3.0](https://github.com/jxxghp/MoviePilot/compare/v3.2.14...v3.3.0) 及各标签 `version.py` 指定的 Web [v3.2.14 → v3.3.0](https://github.com/jxxghp/MoviePilot-Frontend/compare/v3.2.14...v3.3.0)。后端基准提交 `d644a9e904893f243d347fb266054636f68d321d`，目标提交 `22de9825a2f700e3fa56217eec10420a4675c6e7`（82 个提交）；区间内 v3.2.15、v3.2.16、v3.2.17、v3.2.18 四个正式版本的发布提交（`chore(release): publish ...`）都在目标提交历史内；四个标签的标签提交本身都是 `build(plugin-market): sync ...`，相对其父提交只改 `app/runtime/config.py` 的内嵌市场数据（父提交不一定是发布提交）；它们的发布提交都在目标提交历史内，因此一次源码核对同时登记这五个精确版本。Web 仓库有 `v3.2.14`–`v3.2.19` 的标签，本次按后端各标签 `version.py` 指定的区间整体核对，没有逐标签复现。Web 目标提交 `c630c799`（29 个提交）。核对时点 2026-12-03。
+
+- **存储契约（本轮唯一必须修）**：`Storages` 配置改为多实例，返回项新增 `id`；`FileItem.storage`、`TransferDirectoryConf` 的 `storage`/`library_storage`、整理与转移历史接口的存储字段都接受实例 ID，旧类型别名等价于配置里的首个同类型实例（`app/application/storage.py` 的 `get_storage_id`）。TV 原来只按 `type` 选择和显示，同类型多实例时无法区分并静默落到首实例；本轮给 `StorageConf` 增加 `id` 与 `reference`，整理目标存储按实例引用提交，目的目录按「路径 + 存储实例」区分（同一路径挂在多个存储下时标题带存储名，切换存储会重新对齐路径），转移历史同时按 `id` 和 `type` 建显示名，跨存储时不再提供硬链接、软链接和引用链接（v3.3.0 以下仍会显示这些选项：旧后端跨存储同样只支持复制/移动，保留只是不改旧版 UI，提交时不会立刻被拒，而是在执行阶段失败，后台整理会先返回受理，失败要去转移历史里看）；历史重做按后端 `_resolve_manual_transfer_source_fileitems` 的规则取源存储（成功且方式含 `move` 的记录用 `dest_storage`），避免把同存储判成跨存储。
+- **媒体服务器**：`/mediaserver/latest` 从 v3.2.16 起附带 `USER_STATE`，条目新增 `item_type`/`played`/`unplayed_count`（`percent` 字段更早就存在，但此前 `latest` 不返回）；`POST /mediaserver/played` 与版本感知播放章节同为 v3.2.16 起。v3.3.0 新增 `/mediaserver/chapter-image`，并把 `playing`/`library` 改为严格使用个人绑定令牌：已绑定但凭据失效时返回 403（`_browse_user_options`），未绑定仍按用户名回退。TV 不解析新增字段、也未实现账号绑定，所以「最近入库」请求与渲染不变；但 Web 绑定过期后 TV 的「继续观看」整行会进入失败态且无法在 TV 上自助恢复，这是 v3.3.0 的已知限制。
+- **订阅与搜索**：端点未变；后端把界面短标签展开为等价正则，TV 发送的本来就是展开后的正则，`normalize_filter_pattern` 对已展开表达式原样返回，运行期匹配只是放宽了 HDR/SDR/DV 的词边界。`SubscriptionBatchStatus` 新增批次级拒绝统计，`SubscriptionActivityPage` 新增日期筛选标记，都是向后兼容的可选字段。
+- **认证与其他**：`/login/access-token`、`/user/current` 未改；通行密钥改动集中在 `mfa.py`，TV 仍不支持 MFA/通行密钥。`/message/*` 收紧为按用户可见范围返回，TV 未调用消息接口。插件小组件、MCP 密钥、推送图标、音乐艺人规范名均无 TV 入口。
+- **必须修与候选**：必须修 = 存储实例引用（本轮已修）。功能候选 =「媒体服务器条目的已播放状态」和「最近入库与继续观看的未看集数」写入 `docs/frontend-update-todo.md`，并把批次拒绝统计补进既有「资源搜索诊断面板」条目。章节缩略图、多来源评分、订阅活动日期筛选、MCP、通行密钥、音乐、推送、消息暂不跟进。
+- **验证边界**：契约部分为源码对照，未运行真实后端兼容测试。
+
+**登记验证**：在 tvOS 27.2 Simulator 上运行 `python3 scripts/test-tvos.py --only-testing MoviePilot-TV-Tests/SystemVersionInfoTests --only-testing MoviePilot-TV-Tests/ReorganizeViewModelTests --only-testing MoviePilot-TV-Tests/TransferHistoryViewModelTests --only-testing MoviePilot-TV-Tests/CompatibilityManifestTests --only-testing MoviePilot-TV-Tests/CompatibilityManifestServiceTests --only-testing MoviePilot-TV-Tests/AppUpdateTests --only-testing MoviePilot-TV-Tests/PermissionScopedLoadViewModelTests`，7 个套件共 134 个用例 0 失败（含随登记表推进需要同步改动的 App 更新与远端清单用例，以及整理目录按存储过滤的用例）。`--full` 在 tvOS 18.5 / 26.5 / 27.2 上各 2864 个用例 0 失败；未连真实后端、未做 UI 视觉验收。
+
+### v3.3.0 → v3.3.1 核对范围与边界
+
+对照官方后端 [v3.3.0 → v3.3.1](https://github.com/jxxghp/MoviePilot/compare/v3.3.0...v3.3.1) 及各标签 `version.py` 指定的 Web [v3.3.0 → v3.3.1](https://github.com/jxxghp/MoviePilot-Frontend/compare/v3.3.0...v3.3.1)。后端目标提交 `b7ceb95d48e3b3bb8f44b9f69d63cb1f0fdb3c74`（28 个提交），Web 目标提交 `3db5e9f6`（4 个提交）。核对时点 2026-12-06。
+
+- **存储**：`StorageSnapshot` 两处修复——`from_payload` 的 ASCII 校验改为只对真实实例 ID 生效（`c286157b8`），`__init__` 在「非 ASCII 类型且缺少 id」时补确定性 legacy id（`c76323f56`）；`/system/setting/public/Storages` 的投影未变（v3.3.0 起已返回 `id`），TV 的实例引用契约不受影响，整理执行侧受益。
+- **整理**：`transhandler` 在源清理前解析存储别名（`b32519dd6`），属后端执行细节；`content_variant` 成为一等语义（`ecc01f559`），影响 latest 版本清理与订阅入库同步，TV 不读取该字段。
+- **媒体与搜索**：`/media/status` 在来源未入库时用已有 TMDB 关系回查（TV 未调用该端点）；`MetaInfo` 新增可选 `content_variant`。区间其余提交为订阅 RSS、识别、搜索、站点缓存、数据库与转移历史的内部修复（含「失败且无目标记录允许删除」这类放宽），`app/api`、`app/schemas` 的改动只涉及 `media.py`、`system.py`、`context.py`、`event.py`、`exports.py`、`types.py`，TV 的请求与返回字段未变。
+- **设置**：`APP_RESOURCE_SEARCH_ENABLE`（默认 true）加在 `GET /system/global/user` 的白名单（`get_user_global_setting`），不是 `/system/global`；TV 两个端点都读，新增键是可选字段。
+- **Web 配套**：v3.3.1 的 4 个 Web 提交（手动复核面板重做、资源页返回保留结果、MediaCard 状态查询、下载器 Windows 路径）都没有 TV 对应页面，不构成兼容问题。
+- **必须修与候选**：必须修 = 无。功能候选 =「资源搜索总开关」写入 `docs/frontend-update-todo.md`（按 `>= v3.3.1` 门禁）。人工复核面板、音乐身份事件、内容变体暂不跟进。
+- **验证边界**：契约部分为源码对照，未运行真实后端兼容测试。
+
+**登记验证**：在 tvOS 27.2 Simulator 上运行 `scripts/test-tvos.py --runtime 27.2 --only-testing MoviePilot-TV-Tests/SystemVersionInfoTests --only-testing MoviePilot-TV-Tests/AppUpdateTests --only-testing MoviePilot-TV-Tests/CompatibilityManifestTests --only-testing MoviePilot-TV-Tests/CompatibilityManifestServiceTests --only-testing MoviePilot-TV-Tests/ReorganizeViewModelTests --only-testing MoviePilot-TV-Tests/EpisodePlaybackTests`，6 个套件共 103 个用例 0 失败。本轮按用户要求直接推送，未运行 `--full` 三版本矩阵；未连真实后端、未做 UI 视觉验收。
+
+### v3.3.1 → v3.3.2 核对范围与边界
+
+对照官方后端 [b7ceb95d4...v3.3.2](https://github.com/jxxghp/MoviePilot/compare/b7ceb95d4...v3.3.2)（自首次登记提交起的实际范围，203 个提交；其中 `v3.3.1` 标签前移区间 198 个提交、114 个合并）及 Web [3db5e9f6...dca773e3](https://github.com/jxxghp/MoviePilot-Frontend/compare/3db5e9f6...dca773e3)（18 个提交）。后端目标提交 `44f966f8e2ce125f21e26b68ea8e7156603bf91f`，Web 起点 `3db5e9f6aa41da5e13ca8267371196732e0ab6aa`、目标提交 `dca773e386c7697beb4384769ff57109666c2021`。核对时点 2026-12-08。
+
+- **认证与权限**：新增通知渠道/连接/凭据/规则与授权批量接口（`/notification/channels/*`、`/authorization/batch`）。订阅归属改为后端按 `owner_identity` 核对，新增 `GET /subscribe/ownership/accounts` 与 `PUT /subscribe/ownership/{kind}/{record_id}`；迁移 `62c91ad8b057` 只把用户名能唯一映射到单个本地账号的旧记录回填，回填不上的旧订阅对非管理员暂不可见，直到管理员在 Web 确认归属。TV 不调用消息、通知、授权和归属确认接口；订阅列表路径与字段未变，新增的 `ownership_pending`/`ownership_revision` 是可选响应字段，TV 模型未声明，解码时忽略。非管理员历史订阅暂时不可见与 Web 行为一致，按上游设计接受。
+- **订阅写回**：`ownership_pending`/`ownership_revision` 列入 `PUBLIC_WRITE_EXCLUDED_FIELDS`，公共创建/更新接口不接受写入；TV 的 `SubscriptionWriteDTO` 不发送这两个字段，`PUT /subscribe/` 请求体新增字段为可选。
+- **整理与存储**：`/transfer/queue` 形状未变；新增 `DELETE /transfer/queue/all`，`GET /transfer/queue/page` 增加可选 `pending_total`（`TransferQueuePageData`）；TV 仍只用 `/transfer/queue` 的既有字段，未跟进批量停止。
+- **媒体与设置**：`MediaServerItemDetail` 新增可选 `part_count`/`parts`（TV 不调用该详情接口）；`MUSIC_ENABLE` 关闭后 `/media/source`、`/recommend/source`、`/mediaserver/library` 过滤音乐类型，TV 只取影视来源；`/system/setting/Notifications` 改走渠道配置兼容层，TV 读取的 `public/*`、`MediaServers`、`UserFilterRuleGroups` 等设置未变。WebPush 订阅请求体由 `Subscription` 改为 `WebPushSubscription`/`WebPushKeys`，TV 不调用 `/message/*`。
+- **Web 配套**：v3.3.2 的 18 个 Web 提交包括渠道设置与通知规则重构、音乐总开关、深色主题、整理队列“全部停止”、订阅活动日期显示修正和订阅归属确认弹窗；这些页面没有 TV 对应入口。Web 普通账号同样按 `ownership_pending` 过滤，归属确认由管理员在 Web 完成。
+- **必须修与候选**：必须修 = 无。功能候选 = 无新增必跟项；新增能力均为 Web/管理员侧或后端内部，TV 现有入口不变。
+- **`compatibility.json`**：追加到 `0.100.0` 段。`v0.100.0` 标签（`d704b7a1`）存在，该段原本已包含 `v3.3.1`；对照标签源码，`v0.100.0` 的订阅写回、`/transfer/queue`、媒体服务器等 TV 生产代码没有为 v3.3.2 改动过（标签之后只有播放器、设置文案与 v3.3.1 登记等无关提交），发布版不依赖本轮未发布的 TV 改动。
+- **验证边界**：契约部分为源码与 OpenAPI 对照；`UpstreamContractSnapshotTests` 对 v3.3.2 快照报 0 failure、8 条 `newWritableField`（全部是归属字段，已按“TV 不声明、后端禁止公共写入”裁决）、20 条覆盖缺口、239 条信息；未运行真实后端兼容测试，未做 UI 视觉验收。
+
+**登记验证**：`python3 scripts/test-tvos.py --full --runtime 27.2 --skip-top-shelf` 执行 3063 个用例、1 个跳过、0 失败（跳过的是未提供 `MOVIEPILOT_COMPAT_UPSTREAM_SNAPSHOT` 的上游快照用例；契约检查已用 v3.3.2 快照单独跑过）；未连真实后端、未做 UI 视觉验收。
+
+### v3.3.2 → v3.3.3 核对范围与边界
+
+对照官方后端 [44f966f8e...v3.3.3](https://github.com/jxxghp/MoviePilot/compare/44f966f8e...v3.3.3)（34 个提交，含 7 个合并；其中 `v3.3.2` 标签前移区间 10 个提交、2 个合并）及 Web [dca773e3...678e79b0](https://github.com/jxxghp/MoviePilot-Frontend/compare/dca773e3...678e79b0)（3 个提交）。后端目标提交 `50a780670081f9341c16c2f5d1aaa85ca328a1c1`，Web 起点 `dca773e386c7697beb4384769ff57109666c2021`、目标提交 `678e79b074d72b2ed6bd8d493bdc6b9381a64355`。核对时点 2026-12-11。
+
+- **认证与权限**：登录、`/user/current`、权限字段和错误文案零变化（`app/api/endpoints/login.py`、`user.py` 在区间内无提交）。`/download/` 的可见范围逻辑未改，但本人任务匹配从下载器标签换成内部绑定表（见下条）。
+- **下载任务归属**：`app/application/download/tasks.py` 改为从新表 `downloadtask`（迁移 `9b7a2e4c6d81`）按 `owner_identity` + 下载器 + Hash 判定归属，不再往下载器写 `mp-task-` 标签；无 `manage.downloading` 的用户只看到本人提交的任务，判据从标签变为内部表，响应结构与字段未变。TV 下载列表只解码 `hash`/`title`/`state`/`progress`/`media` 等既有字段，不读标签、不推断归属，继续沿用。迁移只回填最近一次明确新建的归属，重复执行不重放旧历史；旧版带 `task_reference` 的历史继续有效。
+- **订阅与分享图片**：`GET /subscribe/shares` 与 `GET /subscribe/popular` 返回的 `poster`/`backdrop` 改为按当前实例 `TMDB_IMAGE_DOMAIN` 归一（仅改写 `image.tmdb.org`/`images.tmdb.org` 主机，其它来源原样返回）。TV 取到完整 URL 后由 `displayImageURL` 处理：开启图片缓存时统一走后端 `/system/cache/image`，未开启时保留原样，因此改为实例域名后仍可显示；TV 只是展示，不依赖主机名做判断。字段名、类型、分页与响应包裹均未变。
+- **站点与音乐开关**：新增 `MUSIC_SITE_ACCESS_ENABLE`，关闭 `MUSIC_ENABLE` 后仍可保留纯音乐站点访问（签到、账号状态刷新）。`/site/`、`/site/rss` 的权限与返回结构未变；TV 的站点列表、订阅站点选择不受影响，TV 也不读这个新设置。
+- **通知与消息**：新增 `/system/img/{proxy}/{token}` 通知图片中转（群晖 Chat 限时凭证），Telegram 持久通知连接阶段失败重试，任务结果投递失败改为每类每天提示一次。TV 不调用 `/message/*`、通知渠道和图片中转接口；`/system/img/0`、`/system/img/1`、`/system/cache/image` 三个 TV 在用的图片路径行为未变。
+- **依赖与内部结构**：`orjson==3.12.0` 换成 `meteorjson[orjson]==3.13.0`（保留 `import orjson` 兼容导入），`app/doctor/dependencies.py` 增加一条探测；Emby 剧集搜索改为按已配置用户查 `emby/Users/{user}/Items`；torrent 候选索引缓存复用、无年份续集别名匹配、TMDB 年份回退不缓存等均为订阅/搜索内部性能与正确性修复。均不影响 TV 已用 HTTP 契约。
+- **Web 配套**：3 个 Web 提交为群晖连接「查看详情」开关、音乐关闭时保留站点访问的设置项与三语文案、以及版本号升到 3.3.3；都是设置页能力，无 TV 对应入口。
+- **必须修与候选**：必须修 = 无。功能候选 = 无；下载归属、音乐站点访问、通知图片中转都是后端内部或 Web 管理侧能力，TV 现有入口不变。
+- **`compatibility.json`**：追加到 `0.100.0` 段。`v0.100.0` 标签（`d704b7a1`）存在，该段原本已包含 `v3.3.2`；对照标签源码，那版 TV 的下载列表只解码既有字段、不读下载器标签，站点与订阅分享请求也未变，兼容 `44f966f8e` 到 `v3.3.3` 的完整区间，不依赖本轮之后未发布的 TV 改动。
+- **验证边界**：OpenAPI 对照为 `44f966f8e`（`v3.3.2` 首次登记提交，`--tag v3.3.2` 重新生成）→ `v3.3.3`，新增 1 条路径（`/api/v1/system/img/{proxy}/{token}`），schema 结构零变化，无删路径、无删 schema、顶层 `security` 未变；契约检查 0 failure、0 条待审查、18 条覆盖缺口、240 条信息。上一轮的紧凑基线漏掉了 `SubscriptionOwnerAccount.additionalProperties`，直接用它比对会多报 1 条 schema 变化；本轮已用重新生成的 v3.3.3 快照替换，基线不再带这份偏差。未运行真实后端兼容测试，未做 UI 视觉验收。
 
 ## v2 后端协议适配（v2.15.6）
 
@@ -290,3 +454,5 @@ MoviePilot v3.0.0 把媒体身份从单值键 `source:id`（`/media/tmdb:123` �
 1. 取目标后端标签和它 `version.py` 里的配套 Web 版本，与上一个登记版本对比差异。
 2. 判断差异是否影响 TV 实际用到的接口、字段和写回。没有影响，就在登记表里加上这个精确版本，并在上表补一行；有影响，先适配再登记。
 3. 同步 README 的版本说明和 `SystemVersionInfoTests` 中的登记表断言，运行仓库的模拟器构建和测试。
+
+定时任务自动检测新版本并提登记 PR 的流程见 `.agents/prompts/auto-compat-pr.md`。

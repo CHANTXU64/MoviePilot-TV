@@ -325,6 +325,11 @@ class SubscribeSheetViewModel: ObservableObject {
           : "订阅没有准备完成，请关闭后重新打开。"
         return false
       }
+    } else if !isNewSubscription, let state = episodeTrials.trialState(of: subscribe) {
+      // 打开的就是本机正在试看的订阅（比如复用分享时 MoviePilot 按季去重拿回了它）：只提示等试看结束，
+      // 不让编辑。保存它会被当成用户改过的订阅放手，原样保存又会在试看结束时被删掉。
+      showEpisodeTrialInProgress(id: subscribe.id, state: state)
+      return false
     }
 
     // 2. 加载配置选项

@@ -18,56 +18,26 @@ extension VideoPlayer {
     struct VideoLayout {
 
         private let aspectRatio: CGFloat?
-        private let behavior: ViewState.AspectFillBehavior
         let renderSize: CGSize
         let renderScale: CGFloat
-        let renderOffset: CGSize
-        private let zoomFrame: CGRect?
 
-        init(
-            videoSize: CGSize,
-            viewportSize: CGSize,
-            behavior: ViewState.AspectFillBehavior,
-            zoom: VideoZoom = VideoZoom()
-        ) {
+        init(videoSize: CGSize, viewportSize: CGSize) {
             self.aspectRatio = videoSize.aspectRatio
-
-            if let geometry = zoom.geometry, let transform = zoom.transform {
-                let frame = geometry.frame(at: transform.scale, offset: transform.offset)
-                self.behavior = .fit
-                self.renderSize = geometry.fitFrame.size
-                self.renderScale = transform.scale
-
-                self.renderOffset = CGSize(
-                    width: frame.midX - geometry.viewportSize.width / 2,
-                    height: frame.midY - geometry.viewportSize.height / 2
-                )
-
-                self.zoomFrame = frame
-            } else {
-                let geometry = Self.renderGeometry(aspectRatio: aspectRatio, viewportSize: viewportSize, behavior: behavior)
-                self.behavior = behavior
-                self.renderSize = geometry.size
-                self.renderScale = geometry.scale
-                self.renderOffset = .zero
-                self.zoomFrame = nil
-            }
+            let geometry = Self.renderGeometry(aspectRatio: aspectRatio, viewportSize: viewportSize)
+            self.renderSize = geometry.size
+            self.renderScale = geometry.scale
         }
 
         private static func renderGeometry(
             aspectRatio: CGFloat?,
-            viewportSize: CGSize,
-            behavior: ViewState.AspectFillBehavior
+            viewportSize: CGSize
         ) -> (size: CGSize, scale: CGFloat) {
             if let aspectRatio, viewportSize.aspectRatio != nil {
                 let height = viewportSize.width / aspectRatio
                 let heightScale = viewportSize.height / height
 
                 if height.isFinite, height > 0, heightScale.isFinite {
-                    return (
-                        CGSize(width: viewportSize.width, height: height),
-                        behavior == .fill ? max(1, heightScale) : min(1, heightScale)
-                    )
+                    return (CGSize(width: viewportSize.width, height: height), min(1, heightScale))
                 }
             }
 
@@ -75,11 +45,7 @@ extension VideoPlayer {
         }
 
         func videoFrame(in bounds: CGRect) -> CGRect {
-            if let zoomFrame {
-                return zoomFrame.offsetBy(dx: bounds.minX, dy: bounds.minY)
-            }
-
-            let geometry = Self.renderGeometry(aspectRatio: aspectRatio, viewportSize: bounds.size, behavior: behavior)
+            let geometry = Self.renderGeometry(aspectRatio: aspectRatio, viewportSize: bounds.size)
             let size = CGSize(width: geometry.size.width * geometry.scale, height: geometry.size.height * geometry.scale)
             guard size.width.isFinite, size.height.isFinite else { return bounds }
 
@@ -95,9 +61,6 @@ extension VideoPlayer {
 
     struct VideoViewport<Content: View>: View {
 
-        @Environment(ViewState.self)
-        private var viewState
-
         let videoSize: () -> CGSize
 
         @ViewBuilder
@@ -107,23 +70,14 @@ extension VideoPlayer {
             GeometryReader { viewport in
                 content(VideoLayout(
                     videoSize: videoSize(),
-                    viewportSize: viewport.size,
-                    behavior: viewState.aspectFillBehavior,
-                    zoom: viewState.zoom
+                    viewportSize: viewport.size
                 ))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .transaction { transaction in
-                    if viewState.zoom.isInteracting {
-                        transaction.animation = nil
-                        transaction.disablesAnimations = true
-                    }
-                }
             }
         }
 
         var body: some View {
             viewport
-                .animation(.easeInOut(duration: 0.2), value: viewState.aspectFillBehavior)
                 .ignoresSafeArea(.container)
         }
     }

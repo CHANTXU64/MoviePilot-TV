@@ -56,16 +56,9 @@ extension VideoPlayer {
             case supplements
         }
 
-        enum AspectFillBehavior {
-
-            case fit
-            case fill
-        }
-
         enum Interaction: Hashable {
 
             case pan
-            case pinch
             case button(UUID)
             case menu(UUID)
         }
@@ -168,30 +161,10 @@ extension VideoPlayer {
 
         private(set) var presentation: Presentation = .hidden
 
-        private(set) var aspectFillBehavior: AspectFillBehavior = .fit
-
-        var zoom = VideoZoom()
-
-        var canPanZoom: Bool {
-            !isGestureLocked && !isPresentingSupplement && zoom.canPan
-        }
-
-        func resetZoom() {
-            if zoom.isPanning {
-                setInteraction(.pan, active: false)
-            }
-
-            zoom.reset()
-            setInteraction(.pinch, active: false)
-        }
-
         var isGestureLocked: Bool = false {
             didSet {
                 if isGestureLocked {
                     discardScrub()
-                    zoom.endInteraction()
-                    setInteraction(.pan, active: false)
-                    setInteraction(.pinch, active: false)
                     hideControls()
                 }
             }
@@ -619,8 +592,6 @@ extension VideoPlayer {
 
                     discardScrub()
                     freezePlaybackTimeIfHidden()
-
-                    fitVideo()
                 },
                 // 章节可能在播放中途从有变成没有（播放器读出的片长更短、读完发现文件里也没有章节），「章节」面板随之消失。
                 ObservationToken { [weak mediaSession] in
@@ -689,28 +660,6 @@ extension VideoPlayer {
 
             mediaSession = nil
             hiddenPlaybackSeconds = .zero
-        }
-
-        func fillVideo() {
-            resetZoom()
-            aspectFillBehavior = .fill
-        }
-
-        func fitVideo() {
-            resetZoom()
-            aspectFillBehavior = .fit
-        }
-
-        var isVideoEnlarged: Bool {
-            zoom.transform.map { $0.scale > 1 } ?? (aspectFillBehavior == .fill)
-        }
-
-        func toggleAspectFillBehavior() {
-            if isVideoEnlarged {
-                fitVideo()
-            } else {
-                fillVideo()
-            }
         }
 
         func showControls() {
@@ -804,10 +753,6 @@ extension VideoPlayer {
         }
 
         private func transition(to presentation: Presentation) {
-
-            if case .supplement = presentation {
-                resetZoom()
-            }
 
             let wasPresentingSupplement = isPresentingSupplement
             let wasPresentingProgress = isPresentingProgress

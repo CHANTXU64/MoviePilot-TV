@@ -11,6 +11,7 @@
 // 修改：删去 iOS 分支（系统 Slider）。
 // 图标名改从 AppSymbol 取（项目统一图标来源），图标本身不变。
 // 按钮和数值底换成播放界面统一的玻璃样式（`PlayerGlass.swift`）。
+// 调节面板不垫整块玻璃、画面不压暗，两端刻度改用白字加投影（同进度条时间）。
 //
 
 import SwiftUI
@@ -71,11 +72,12 @@ struct PlaybackAdjustmentSlider: View {
             Text(formatValue(value))
                 .font(viewLayout.isLarge ? .title3.weight(.semibold) : .subheadline.weight(.semibold))
                 .monospacedDigit()
+                .foregroundStyle(.primary)
                 .contentTransition(.numericText(value: value))
                 .animation(.easeInOut(duration: 0.15), value: value)
                 .padding(.horizontal, viewLayout.isLarge ? 24 : 16)
                 .padding(.vertical, viewLayout.isLarge ? 12 : 8)
-                .background { PlayerGlassBackground(shape: Capsule()) }
+                .playerGlass(in: Capsule())
 
             HStack(spacing: viewLayout.isLarge ? 32 : 12) {
                 Button { sliderValue.wrappedValue = value - step } label: {
@@ -105,7 +107,9 @@ struct PlaybackAdjustmentSlider: View {
                     }
                     .font(viewLayout.isLarge ? .caption : .caption2)
                     .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.white)
+                    .opacity(0.8)
+                    .shadow(color: .black.opacity(0.6), radius: 6, y: 1)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                     .accessibilityHidden(true)

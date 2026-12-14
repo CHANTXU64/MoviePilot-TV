@@ -28,13 +28,163 @@ final class TopShelfManagerTests: XCTestCase {
     let snapshot = try XCTUnwrap(try fixture.store.loadState()?.snapshot)
     XCTAssertEqual(snapshot.items.count, 6)
     XCTAssertEqual(preparedIDs, Array(1...6))
+    // 卡片深链必须带上稳定的账号标识：扩展自己刷新和主 App 写快照用的是同一份派生值。
+    let accountKey = try XCTUnwrap(TopShelfAccountKey.make(from: service.profileKey))
     for item in snapshot.items {
       let payload = try XCTUnwrap(TopShelfDeepLink.payload(from: item.displayURL))
+      XCTAssertEqual(payload.accountKey, accountKey)
       let cache = try XCTUnwrap(fixture.store.cachedContent(for: payload, at: Date()))
       XCTAssertEqual(cache.detail.title, item.title)
       XCTAssertTrue(cache.backgroundURL.isFileURL)
     }
     XCTAssertEqual(fixture.store.presentation(at: Date())?.items.count, 6)
+  }
+
+  /// 过期卡片触发的重建不能把当前会话的有效批次清掉：清掉之后刷新若被延后或失败，
+  /// 首页就只剩空货架。已发布的批次属于当前会话时，只让系统重读一次。
+  func testStaleLinkReloadKeepsCurrentPublishedBatch() async throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let service = makeService(userID: 861)
+    var notifications = 0
+    let manager = TopShelfManager(
+      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      fetchSources: { [] },
+      fetchRecommendations: { _ in
+        [self.media(id: 1, title: "卡片", poster: "https://images.local/1.jpg")]
+      },
+      fetchDetail: { $0 },
+      fetchImage: { _ in
+        TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
+      },
+      notifyChange: { notifications += 1 }
+    )
+    await manager.refreshNow()
+    let published = try XCTUnwrap(try fixture.store.loadState()?.snapshot)
+    XCTAssertEqual(published.sessionID, service.session.imageNamespace)
+    let notificationsAfterPublish = notifications
+
+    XCTAssertTrue(manager.reloadShelfAfterStaleLink(), "主屏有内容时会重新获取，可以提示用户")
+
+    let after = try XCTUnwrap(try fixture.store.loadState()?.snapshot)
+    XCTAssertEqual(after.items.count, published.items.count)
+    XCTAssertGreaterThan(notifications, notificationsAfterPublish, "仍要让系统重读一次货架")
+
+    manager.select(nil)
+    XCTAssertFalse(
+      manager.reloadShelfAfterStaleLink(), "主屏设为不显示时只撤下旧卡片，不提示正在更新")
+  }
+
+  /// 主屏被关掉后，磁盘上仍残留着上一次的批次（例如关屏时清除失败、或扩展又把状态写了回去）。
+  /// 这时不能走「让系统重读」的快速分支：那会把一份已经不该发布的批次继续暴露给系统，
+  /// 用户点到的还是旧卡片。必须真正作废。
+  ///
+  /// 注意不能让同一个 manager 先 `select(nil)` 再回写快照：`select(nil)` 自己就会走
+  /// `stronglyInvalidate` 清空磁盘，之后的回写会让用例在修复前也通过（假回归）。
+  func testStaleLinkInvalidatesPublishedBatchWhenDisplayIsNoLongerPermitted() async throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let service = makeService(userID: 862)
+    var notifications = 0
+
+    // 先正常发布一版批次，拿到真实的快照和来源。
+    let publishing = TopShelfManager(
+      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      fetchSources: { [] },
+      fetchRecommendations: { _ in
+        [self.media(id: 1, title: "卡片", poster: "https://images.local/1.jpg")]
+      },
+      fetchDetail: { $0 },
+      fetchImage: { _ in
+        TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
+      },
+      notifyChange: { notifications += 1 }
+    )
+    await publishing.refreshNow()
+    let published = try XCTUnwrap(try fixture.store.loadState()?.snapshot)
+    let selection = try XCTUnwrap(publishing.selection)
+    let sessionID = service.session.imageNamespace
+
+    // 主屏是关闭状态，但磁盘上还留着这份属于当前会话的旧批次。
+    fixture.defaults.set(true, forKey: TopShelfManager.selectionDisabledDefaultsKey)
+    try fixture.store.saveState(
+      TopShelfSharedState(
+        schemaVersion: TopShelfSharedState.currentSchemaVersion,
+        activeSessionID: sessionID,
+        selection: selection,
+        snapshot: published
+      ))
+    XCTAssertNotNil(try fixture.store.loadState()?.snapshot)
+
+    let closedManager = TopShelfManager(
+      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      fetchSources: { [] },
+      fetchRecommendations: { _ in [] },
+      fetchDetail: { $0 },
+      fetchImage: { _ in
+        TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
+      },
+      notifyChange: { notifications += 1 }
+    )
+    XCTAssertNil(closedManager.selection, "主屏关闭时 manager 不该选出展示来源")
+    let notificationsBeforeInvalidate = notifications
+
+    XCTAssertFalse(closedManager.reloadShelfAfterStaleLink(), "主屏已关闭时不应声称会重新获取")
+
+    XCTAssertNil(
+      try fixture.store.loadState()?.snapshot,
+      "主屏关闭后旧批次必须真正撤下，不能继续让系统重读")
+    XCTAssertGreaterThan(
+      notifications, notificationsBeforeInvalidate, "撤下旧批次仍要让系统重读一次")
+  }
+
+  /// 撤权后同样不能走快速分支：`isSelectionPermitted` 为 false 时系统继续读旧快照，
+  /// 会把无权显示的卡片留在主屏上。
+  func testStaleLinkInvalidatesPublishedBatchAfterPermissionRevoked() async throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let service = makeService(userID: 863)
+    var notifications = 0
+    let manager = TopShelfManager(
+      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      fetchSources: { [] },
+      fetchRecommendations: { _ in
+        [self.media(id: 1, title: "卡片", poster: "https://images.local/1.jpg")]
+      },
+      fetchDetail: { $0 },
+      fetchImage: { _ in
+        TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
+      },
+      notifyChange: { notifications += 1 }
+    )
+    await manager.refreshNow()
+    let published = try XCTUnwrap(try fixture.store.loadState()?.snapshot)
+    let selection = manager.selection
+
+    // 撤掉 discovery 权限：会话身份变化（权限指纹）但不换账号。
+    service.replaceSessionForTesting(
+      baseURL: service.baseURL,
+      token: service.token,
+      currentUser: Token(
+        access_token: service.token ?? "", token_type: "bearer",
+        super_user: FlexibleBool(false), permissions: ["discovery": false],
+        user_id: 863, user_name: "user-863", avatar: nil))
+    // 旧快照仍在磁盘上：权限变化本身不改写共享状态里已经发布的内容。
+    try fixture.store.saveState(
+      TopShelfSharedState(
+        schemaVersion: TopShelfSharedState.currentSchemaVersion,
+        activeSessionID: service.session.imageNamespace,
+        selection: selection,
+        snapshot: published
+      ))
+    let notificationsBeforeInvalidate = notifications
+
+    XCTAssertFalse(manager.reloadShelfAfterStaleLink(), "无权显示时不应声称会重新获取")
+
+    XCTAssertNil(
+      try fixture.store.loadState()?.snapshot,
+      "撤权后旧批次必须真正撤下")
+    XCTAssertGreaterThan(notifications, notificationsBeforeInvalidate)
   }
 
   func testCancelledPreparationPreservesCurrentAndPreviousBytesAndReclaimsEachFailedBatch()

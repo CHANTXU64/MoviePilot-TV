@@ -13,6 +13,7 @@
 .build/
 /build
 /.test-tvos-cache/
+/.upstream-contracts/
 /renew.log
 __pycache__/
 .env

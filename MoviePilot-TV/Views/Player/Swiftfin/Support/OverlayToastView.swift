@@ -8,7 +8,7 @@
 // 本文件改自 Swiftfin：Shared/Components/OverlayToastView.swift
 // Modifications for MoviePilot-TV are also licensed under MPL-2.0.
 //
-// 修改：工程开启 MemberImportVisibility，补 `import Combine`；底换成播放界面统一的玻璃底（`PlayerGlassBackground`），各系统版本同一套。
+// 修改：工程开启 MemberImportVisibility，补 `import Combine`；底换成播放界面统一的玻璃（`.playerGlass(in:)`），亮暗画面自适应前景对比度。
 //
 
 import Combine
@@ -112,7 +112,8 @@ struct OverlayToastContent: View {
         }
         .padding(contentPadding)
         .frame(minHeight: minHeight)
-        .background { PlayerGlassBackground(shape: Capsule()) }
+        .foregroundStyle(.primary)
+        .playerGlass(in: Capsule())
     }
 
     private var contentPadding: EdgeInsets {

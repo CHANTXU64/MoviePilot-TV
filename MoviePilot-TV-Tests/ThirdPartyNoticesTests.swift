@@ -4,7 +4,7 @@ import XCTest
 
 /// 系统页「第三方软件许可」：许可原文真的打包进了应用，源码指向的版本和实际构建用的一致，新加依赖不会漏列。
 final class ThirdPartyNoticesTests: XCTestCase {
-  /// 每份原文里必须有的版权行或标题，证明打包进应用的是对应组件的原文。
+  /// 每份原文里必须有的版权行、版本行或标题，证明打包进应用的是对应组件的原文。
   private static let markers: [String: [String]] = [
     "AetherEngine-LICENSE": [
       "Copyright (C) 2026 Vincent Herbst", "APP STORE / DRM EXCEPTION", "GNU LESSER GENERAL PUBLIC LICENSE",
@@ -12,8 +12,11 @@ final class ThirdPartyNoticesTests: XCTestCase {
     "GPL-3.0": ["GNU GENERAL PUBLIC LICENSE", "Version 3, 29 June 2007", "END OF TERMS AND CONDITIONS"],
     "LGPL-2.1": ["GNU LESSER GENERAL PUBLIC LICENSE", "Version 2.1, February 1999", "END OF TERMS AND CONDITIONS"],
     "dav1d-BSD-2-Clause": ["VideoLAN and dav1d authors"],
+    "dav1d-FilmGrain-BSD-2-Clause": [
+      "Niklas Haas", "VideoLAN and dav1d authors", "Two Orioles, LLC",
+    ],
     "zimg-WTFPL": ["DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE"],
-    "libzvbi-ure-MIT": ["Computing Research Labs"],
+    "libzvbi-ure-MIT": ["Computing Research Labs", "v0.2.46"],
     "LibDovi-LICENSE": ["Copyright (c) quietvoid and contributors"],
     "Anime4K-MIT": ["Copyright (c) 2019-2021 bloc97"],
     "Kingfisher-LICENSE": ["Copyright (c) 2019 Wei Wang"],

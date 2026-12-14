@@ -8,7 +8,7 @@
 // 本文件改自 Swiftfin：Shared/Views/VideoPlayer/Components/TextSubtitleReporting.swift
 // Modifications for MoviePilot-TV are also licensed under MPL-2.0.
 //
-// 修改：字幕来自 AetherEngine（`SubtitleSnapshot`），没有第二字幕，按显示顺序上报文字字幕；图片字幕没有文字，不上报。
+// 修改：字幕来自 AetherEngine（`SubtitleSnapshot`），没有第二字幕，按显示顺序上报文字字幕；图片字幕有引擎识别文字时一并上报，没开识别或还没读出来时不上报。
 // 析构显式标为 `nonisolated`（tvOS 18.4–26.2 上，隔离析构在主线程、Task 之外执行会崩溃）。
 //
 
@@ -44,9 +44,7 @@ struct TextSubtitleReporting: ViewModifier {
     }
 
     private var captionTexts: [String] {
-        (snapshot?.texts ?? [])
-            .map(\.text)
-            .compacted(using: \.nilIfBlank)
+        snapshot?.captionTexts ?? []
     }
 
     private func reportVisibleCaptions() {

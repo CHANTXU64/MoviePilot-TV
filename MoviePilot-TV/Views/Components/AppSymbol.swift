@@ -37,6 +37,8 @@ nonisolated enum AppSymbol {
   static let details = "info.circle"
   /// 订阅：订阅后会自动下载、可以观看，用加号表示「加进来」，不用爱心（容易误解成收藏）。
   static let subscribe = "plus.circle"
+  /// 在 MoviePilot 上添加试看规则组。
+  static let addFilterGroup = "plus.circle"
   static let unsubscribe = "minus.circle"
   /// 电视剧按季选择订阅。
   static let chooseSeasons = "list.bullet.circle"
@@ -137,9 +139,6 @@ nonisolated enum AppSymbol {
   /// 音频、字幕偏移的增减。
   static let decrease = "minus"
   static let increase = "plus"
-  /// 画面放大填满；放大后按钮换成 `aspectFit`，表示恢复原比例。
-  static let aspectFill = "arrow.up.left.and.arrow.down.right"
-  static let aspectFit = "arrow.down.right.and.arrow.up.left"
   static let audioTrack = "speaker.wave.2"
   static let audioOffset = "waveform.path"
   /// 已选字幕；没选字幕时用 `subtitlesOff`。
@@ -168,5 +167,12 @@ nonisolated enum AppSymbol {
   static let unselected = "circle"
   static let disclosure = "chevron.right"
   static let menuDisclosure = "chevron.up.chevron.down"
+  /// 排序模式里可以拿起移动的行；拿起后换成 `reorderMoving`。
+  static let reorderHandle = "line.3.horizontal"
+  /// 已拿起、上下滑动移动位置：和传输总量同一个上下箭头。
+  static let reorderMoving = transferTotal
+  /// 把当前浏览条件设为默认；已是默认时换成实心的 `isDefault`。
+  static let setDefault = "pin"
+  static let isDefault = "pin.fill"
   static let arrowRight = "arrow.right"
 }

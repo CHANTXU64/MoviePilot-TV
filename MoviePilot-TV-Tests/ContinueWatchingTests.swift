@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 
 @testable import MoviePilot_TV
@@ -105,14 +106,12 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(HomeContinueWatchingURLProtocol.self))
     HomeContinueWatchingURLProtocol.stub.reset()
     UserDefaults.standard.removeObject(forKey: PlaybackPreferences.inAppPlaybackKey)
-    UserDefaults.standard.removeObject(forKey: "homeMediaTapPlaysInApp")
   }
 
   override func tearDown() {
     APIService.removeURLProtocolForTesting(HomeContinueWatchingURLProtocol.self)
     HomeContinueWatchingURLProtocol.stub.reset()
     UserDefaults.standard.removeObject(forKey: PlaybackPreferences.inAppPlaybackKey)
-    UserDefaults.standard.removeObject(forKey: "homeMediaTapPlaysInApp")
     if let persistedSelectionKey {
       UserDefaults.standard.removeObject(forKey: persistedSelectionKey)
     }
@@ -179,6 +178,234 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(viewModel.continueWatching.map(\.title), ["某剧"], "失败服务器保留上一轮卡片")
     XCTAssertTrue(viewModel.continueWatchingLoadFailed)
     XCTAssertFalse(viewModel.latestLoadFailed, "另一行读成功，不跟着报失败")
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .other, "服务器出错按普通失败提示，可以重试")
+    XCTAssertNil(viewModel.latestSelectedFailure)
+  }
+
+  private static let bindingInvalidDetail = "媒体服务器账号绑定已失效，请重新绑定"
+
+  /// MoviePilot v3.3.0 起，绑定失效时 `/mediaserver/playing` 回 403。行里要说清楚是绑定失效（重试没用），
+  /// 而且只算在那台服务器上：切到正常的服务器不带提示。
+  func testBindingInvalidForbiddenIsReportedOnlyForThatServer() async throws {
+    let service = makeService(backendVersion: "v3.3.2")
+    let viewModel = HomeViewModel(apiService: service)
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "emby", .forbidden(Self.bindingInvalidDetail))
+
+    await viewModel.refreshData()
+
+    XCTAssertEqual(viewModel.selectedContinueWatchingServer, "emby")
+    XCTAssertTrue(viewModel.continueWatching.isEmpty)
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .bindingInvalid)
+    XCTAssertEqual(viewModel.continueWatchingFailures, ["emby": .bindingInvalid])
+    XCTAssertNil(viewModel.latestSelectedFailure, "「最近添加」不受影响")
+
+    viewModel.selectedContinueWatchingServer = "jellyfin"
+    XCTAssertEqual(viewModel.continueWatching.map(\.title), ["某片"])
+    XCTAssertNil(viewModel.continueWatchingSelectedFailure, "正常的服务器不带失败提示")
+  }
+
+  /// 反代、WAF 等其他 403 不能叫用户去重新绑定。
+  func testOtherForbiddenIsNotTreatedAsBindingInvalid() async throws {
+    let service = makeService(backendVersion: "v3.3.2")
+    let viewModel = HomeViewModel(apiService: service)
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "emby", .forbidden("Forbidden"))
+
+    await viewModel.refreshData()
+
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .other)
+  }
+
+  /// 绑定失效提示要同时满足版本门禁和文案匹配：v3.3.0 起这个端点才会这样回，已解析的更低版本仍走普通提示。
+  func testBindingInvalidHintIsVersionGated() {
+    let forbidden = APIError.confirmedForbidden(statusCode: 403, message: Self.bindingInvalidDetail)
+    let cases: [(version: String?, expected: HomeViewModel.RowFailure)] = [
+      ("v3.3.0", .bindingInvalid),
+      ("v3.3.2", .bindingInvalid),
+      ("v3.4.0", .bindingInvalid),
+      ("v3.2.16", .other),
+      ("v3.2.18", .other),
+      (nil, .other),
+      ("custom-build", .other),
+    ]
+    for entry in cases {
+      XCTAssertEqual(
+        HomeViewModel.rowFailure(for: forbidden, backendVersion: entry.version), entry.expected,
+        "版本 \(entry.version ?? "未知")")
+    }
+  }
+
+  /// 门禁要真的接进读取链路：同样的 403 文案，已解析的旧版本只给普通失败提示。
+  func testBindingInvalidHintFallsBackOnOlderBackend() async throws {
+    let service = makeService(backendVersion: "v3.2.18")
+    let viewModel = HomeViewModel(apiService: service)
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "emby", .forbidden(Self.bindingInvalidDetail))
+
+    await viewModel.refreshData()
+
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .other)
+  }
+
+  /// 取消不改提示；重新绑定后读成功，提示消失。
+  func testBindingFailureKeptOnCancellationAndClearedBySuccess() async throws {
+    let service = makeService(backendVersion: "v3.3.2")
+    let viewModel = HomeViewModel(apiService: service)
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "emby", .forbidden(Self.bindingInvalidDetail))
+    await viewModel.refreshData()
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .bindingInvalid)
+
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "emby", .cancelled)
+    await viewModel.refreshData()
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .bindingInvalid, "取消不算结果")
+
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "emby", .success)
+    await viewModel.refreshData()
+    XCTAssertNil(viewModel.continueWatchingSelectedFailure)
+    XCTAssertTrue(viewModel.continueWatchingFailures.isEmpty)
+    XCTAssertEqual(viewModel.continueWatching.map(\.title), ["某剧"])
+  }
+
+  /// 首轮读服务器配置失败：这一行没有服务器、不显示，也就没有「重试」。轮询读回配置时要补读这一行，
+  /// 不能只恢复「最近添加」。
+  func testPollingRecoversRowAfterFirstConfigFailure() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    HomeContinueWatchingURLProtocol.stub.setConfigFails(true)
+    await viewModel.loadData()
+    XCTAssertTrue(viewModel.continueWatchingServers.isEmpty)
+    XCTAssertTrue(viewModel.continueWatchingLoadFailed)
+
+    HomeContinueWatchingURLProtocol.stub.setConfigFails(false)
+    await viewModel.refreshData(includeContinueWatching: false)
+
+    XCTAssertEqual(viewModel.latestMediaServers, ["emby", "jellyfin"])
+    XCTAssertEqual(viewModel.continueWatchingServers, ["emby", "jellyfin"], "轮询读回配置时补读「继续观看」")
+    XCTAssertEqual(viewModel.continueWatching.map(\.title), ["某剧"])
+    XCTAssertFalse(viewModel.continueWatchingLoadFailed)
+  }
+
+  /// 首轮读服务器配置失败后，轮询读回空配置（所有服务器停用）：两行的失败态都要清除，
+  /// 不能因为启用列表前后都是空数组就跳过补读、让页面一直停在「加载失败，请重试」。
+  func testPollingClearsFailureWhenConfigRecoversEmpty() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    HomeContinueWatchingURLProtocol.stub.setConfigFails(true)
+    await viewModel.loadData()
+    XCTAssertTrue(viewModel.latestLoadFailed)
+    XCTAssertTrue(viewModel.continueWatchingLoadFailed)
+    XCTAssertTrue(viewModel.continueWatchingServers.isEmpty)
+
+    let playingBefore = requestCount(path: "/api/v1/mediaserver/playing")
+    HomeContinueWatchingURLProtocol.stub.setConfigFails(false)
+    HomeContinueWatchingURLProtocol.stub.setServersBody(#"{"value":[]}"#)
+    await viewModel.refreshData(includeContinueWatching: false)
+
+    XCTAssertTrue(viewModel.latestMediaServers.isEmpty)
+    XCTAssertTrue(viewModel.continueWatchingServers.isEmpty)
+    XCTAssertFalse(viewModel.latestLoadFailed)
+    XCTAssertFalse(viewModel.continueWatchingLoadFailed, "配置恢复为空列表后应清除全页失败态")
+    XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/playing"), playingBefore, "没有启用服务器时不请求 playing")
+  }
+
+  /// 先成功读到空配置、之后一次配置请求失败：轮询读回空列表后，两行的失败态都要清除，
+  /// 不能因为启用列表前后都是空数组就跳过补读、让页面一直停在「加载失败，请重试」。
+  func testPollingClearsFailureAfterEmptyConfigWasReadBefore() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    HomeContinueWatchingURLProtocol.stub.setServersBody(#"{"value":[]}"#)
+    await viewModel.loadData()
+    XCTAssertTrue(viewModel.continueWatchingServers.isEmpty)
+    XCTAssertFalse(viewModel.continueWatchingLoadFailed)
+
+    HomeContinueWatchingURLProtocol.stub.setConfigFails(true)
+    await viewModel.refreshData()
+    XCTAssertTrue(viewModel.continueWatchingLoadFailed)
+    XCTAssertTrue(viewModel.latestLoadFailed)
+
+    let playingBefore = requestCount(path: "/api/v1/mediaserver/playing")
+    HomeContinueWatchingURLProtocol.stub.setConfigFails(false)
+    await viewModel.refreshData(includeContinueWatching: false)
+
+    XCTAssertTrue(viewModel.continueWatchingServers.isEmpty)
+    XCTAssertFalse(viewModel.continueWatchingLoadFailed, "配置恢复为空列表后应清除这一行的失败态")
+    XCTAssertFalse(viewModel.latestLoadFailed)
+    XCTAssertEqual(
+      requestCount(path: "/api/v1/mediaserver/playing"), playingBefore, "没有启用服务器时补读也不请求 playing")
+  }
+
+  /// 配置读取失败会把已显示的每台服务器都标成普通失败；轮询读回同一份配置后补读一次，
+  /// 让行头的「刷新失败」自动消失，恢复后不再每轮重读。
+  func testPollingReReadsRowAfterConfigFailure() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    await viewModel.refreshData()
+    XCTAssertNil(viewModel.continueWatchingSelectedFailure)
+
+    HomeContinueWatchingURLProtocol.stub.setConfigFails(true)
+    await viewModel.refreshData()
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .other)
+
+    HomeContinueWatchingURLProtocol.stub.setConfigFails(false)
+    await viewModel.refreshData(includeContinueWatching: false)
+    XCTAssertNil(viewModel.continueWatchingSelectedFailure, "轮询读到配置后补读这一行")
+
+    let playingAfterRecovery = requestCount(path: "/api/v1/mediaserver/playing")
+    await viewModel.refreshData(includeContinueWatching: false)
+    XCTAssertEqual(
+      requestCount(path: "/api/v1/mediaserver/playing"), playingAfterRecovery, "失败态清掉后轮询不再重读这一行")
+  }
+
+  /// 上一轮报了绑定失效，用户在网页重绑后点重试但这次配置读取失败：
+  /// 本轮没到服务器核对，应按配置读取失败（`.other`）提示，不再继续显示旧的绑定失效。
+  func testConfigFailureAfterBindingInvalidReplacesWithOther() async throws {
+    let service = makeService(backendVersion: "v3.3.2")
+    let viewModel = HomeViewModel(apiService: service)
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "emby", .forbidden(Self.bindingInvalidDetail))
+    await viewModel.refreshData()
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .bindingInvalid)
+
+    HomeContinueWatchingURLProtocol.stub.setConfigFails(true)
+    await viewModel.refreshData()
+
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .other)
+    XCTAssertEqual(viewModel.continueWatchingFailures, ["emby": .other, "jellyfin": .other])
+  }
+
+  /// 多台服务器里一台失败或恢复、另一台被取消时，`continueWatchingLoadFailed` 与 `continueWatchingFailures` 保持一致。
+  func testPartialCancellationKeepsLoadFailedAlignedWithFailures() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    await viewModel.refreshData()
+    XCTAssertFalse(viewModel.continueWatchingLoadFailed)
+
+    // 正常 -> emby 失败、jellyfin 取消：行级标记与按服务器字典同步置位。
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "emby", .httpStatus500)
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "jellyfin", .cancelled)
+    await viewModel.refreshData()
+    XCTAssertEqual(viewModel.continueWatchingFailures, ["emby": .other])
+    XCTAssertTrue(viewModel.continueWatchingLoadFailed)
+
+    // emby 恢复成功、jellyfin 仍被取消：已无失败服务器，行级标记一并清除。
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "emby", .success)
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "jellyfin", .cancelled)
+    await viewModel.refreshData()
+    XCTAssertTrue(viewModel.continueWatchingFailures.isEmpty)
+    XCTAssertFalse(viewModel.continueWatchingLoadFailed)
+  }
+
+  /// 停用的服务器从选择器里移除，它的失败记录一起移除。
+  func testDisabledServerFailureIsDropped() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "jellyfin", .networkError)
+    await viewModel.refreshData()
+    XCTAssertEqual(viewModel.continueWatchingFailures, ["jellyfin": .other])
+
+    HomeContinueWatchingURLProtocol.stub.setServersBody(
+      HomeContinueWatchingURLProtocol.serversBody(jellyfinEnabled: false))
+    await viewModel.refreshData()
+
+    XCTAssertEqual(viewModel.continueWatchingServers, ["emby"])
+    XCTAssertTrue(viewModel.continueWatchingFailures.isEmpty)
   }
 
   func testSuccessEmptyClearsOnlyThatServer() async throws {
@@ -322,9 +549,9 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertFalse(viewModel.continueWatchingLoadFailed)
   }
 
-  /// 「首页媒体在应用内打开」只管「最近添加」，而且默认关闭；「继续观看」不受它影响，按下始终接着看。
-  func testHomeTapPreferenceDoesNotChangeContinueWatchingPress() async throws {
-    UserDefaults.standard.set(false, forKey: "homeMediaTapPlaysInApp")
+  /// 首页卡片按下做什么只跟「应用内播放」走：开着时「继续观看」接着看、「最近添加」打开详情页，
+  /// 关掉后两行都跳到媒体服务器 App。没有单独的首页开关。
+  func testHomeCardPressFollowsInAppPlaybackSetting() async throws {
     let service = makeService()
     let viewModel = HomeViewModel(apiService: service)
     await viewModel.refreshData()
@@ -333,7 +560,11 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(
       viewModel.continueWatchingAction(for: item, server: "emby"),
       .play(.serverEpisode(serverName: "emby", itemID: "e1")))
-    XCTAssertTrue(viewModel.opensMediaServerApp(item, server: "emby"), "同一开关下「最近添加」仍然跳转")
+    XCTAssertFalse(viewModel.opensMediaServerApp(item, server: "emby"), "能在应用内播放时「最近添加」打开详情页")
+
+    PlaybackPreferences.setInAppPlaybackEnabled(false)
+    XCTAssertEqual(viewModel.continueWatchingAction(for: item, server: "emby"), .openInServerApp)
+    XCTAssertTrue(viewModel.opensMediaServerApp(item, server: "emby"), "关掉应用内播放后「最近添加」跳到媒体服务器 App")
   }
 
   func testSelectionPersistsAcrossViewModels() async throws {
@@ -446,9 +677,115 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertNil(HomeRowFocus.neighbor(of: nil, from: ["a", "b"], in: ["b"]), "焦点不在这一行，不抢焦点")
   }
 
+  /// 页面显示期间看完一集、服务器换成下一集（单集 id 变了，并按最近播放排到第一位）：
+  /// 新的那集占旧卡的位置，既不接到末尾，也不跳到第一位。
+  func testRefreshWhileShownPutsTheNextEpisodeInTheFinishedEpisodesSlot() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    HomeContinueWatchingURLProtocol.stub.setPlayingBody(
+      server: "emby", Self.itemsBody([("b", 20, "剧乙"), ("a1", 90, "剧甲"), ("c", 30, "剧丙")]))
+    await viewModel.loadData()
+
+    HomeContinueWatchingURLProtocol.stub.setPlayingBody(
+      server: "emby", Self.itemsBody([("a2", 1, "剧甲"), ("b", 20, "剧乙"), ("c", 30, "剧丙")]))
+    await viewModel.refreshContinueWatching()
+
+    XCTAssertEqual(viewModel.continueWatching.map(\.item_id?.value), ["b", "a2", "c"])
+  }
+
+  /// 换集占位的边界：同一部剧多出几集时最近播放的那集占位；旧的那集还在时不占位；
+  /// 电影、类型未知、标题不同或没有标题的不算同一部剧；新条目重复时同一张卡只占一个位置。
+  func testKeepingShownOrderEpisodeSlotBoundaries() {
+    func item(_ id: String, _ title: String, type: String? = "电视剧") -> MediaServerPlayItem {
+      MediaServerPlayItem(id: id, title: title, type: type)
+    }
+    func order(_ fresh: [MediaServerPlayItem], shown: [MediaServerPlayItem]) -> [String?] {
+      HomeViewModel.keepingShownOrder(fresh, shown: shown).map(\.raw_id?.value)
+    }
+    let a1 = item("a1", "剧甲"), b = item("b", "剧乙")
+
+    XCTAssertEqual(
+      order([item("a3", "剧甲"), b, item("a2", "剧甲")], shown: [a1, b]), ["a3", "b", "a2"],
+      "服务器顺序靠前的是最近播放的，由它占位，其余接末尾")
+    XCTAssertEqual(order([item("a2", "剧甲"), a1, b], shown: [a1, b]), ["a1", "b", "a2"], "旧的那集还在，两张都留")
+    XCTAssertEqual(
+      order([item("m2", "某片", type: "电影"), b], shown: [item("m1", "某片", type: "电影"), b]), ["b", "m2"],
+      "电影不按标题合并")
+    XCTAssertEqual(order([item("x", "剧丁"), b], shown: [a1, b]), ["b", "x"], "不同的剧不占位")
+    XCTAssertEqual(order([item("n2", " "), b], shown: [item("n1", ""), b]), ["b", "n2"], "没有标题认不出是哪部剧")
+    XCTAssertEqual(
+      order([item("n2", "None"), b], shown: [item("n1", "None"), b]), ["b", "n2"],
+      "缺剧名时适配器给的 \"None\" 也认不出是哪部剧")
+    XCTAssertEqual(
+      order([item("u2", "剧戊", type: nil), b], shown: [item("u1", "剧戊", type: nil), b]), ["b", "u2"],
+      "类型未知不当剧集")
+    XCTAssertEqual(
+      order([item("u2", "剧戊"), b], shown: [item("u1", "剧戊", type: nil), b]), ["b", "u2"],
+      "一边类型未知也不合并")
+    let a2 = item("a2", "剧甲")
+    XCTAssertEqual(
+      order([item("a3", "剧甲"), item("a3", "剧甲"), item("a4", "剧甲")], shown: [a1, a2]), ["a3", "a4"],
+      "重复的新条目只占一个位置")
+  }
+
+  /// 聚焦的卡换成同一部剧的下一集时焦点交给新的那集；其他情况仍交给相邻卡。
+  func testFocusFollowsTheNextEpisodeOfTheFocusedCard() {
+    func item(_ id: String, _ title: String) -> MediaServerPlayItem {
+      MediaServerPlayItem(id: id, title: title, type: "电视剧")
+    }
+    let a1 = item("a1", "剧甲"), a2 = item("a2", "剧甲"), b = item("b", "剧乙"), c = item("c", "剧丙")
+
+    XCTAssertEqual(
+      HomeRowFocus.target(of: a1.id, from: [a1, b, c], in: [a2, b, c], followsEpisodes: true), a2.id)
+    XCTAssertEqual(
+      HomeRowFocus.target(of: a1.id, from: [a1, b, c], in: [b, c, item("d", "剧丁")], followsEpisodes: true),
+      b.id, "整部剧没了，交给相邻卡")
+    XCTAssertEqual(
+      HomeRowFocus.target(of: a1.id, from: [a1, b, c], in: [a2, b, c], followsEpisodes: false), b.id,
+      "「最近添加」或换了服务器：不跟同名剧，交给相邻卡")
+    let m1 = MediaServerPlayItem(id: "m1", title: "某片", type: "电影")
+    XCTAssertEqual(
+      HomeRowFocus.target(of: m1.id, from: [a1, m1], in: [a2], followsEpisodes: true), a2.id,
+      "聚焦的卡没了、相邻位置被下一集接替：交给那集，不丢焦点")
+    XCTAssertEqual(
+      HomeRowFocus.target(of: m1.id, from: [m1, a1, c], in: [a2, c], followsEpisodes: true), a2.id,
+      "不越过被下一集接替的相邻位置")
+    XCTAssertNil(
+      HomeRowFocus.target(of: b.id, from: [a1, b, c], in: [a2, b, c], followsEpisodes: true), "聚焦的卡还在，不换焦点")
+    XCTAssertNil(
+      HomeRowFocus.target(of: nil, from: [a1, b], in: [a2, b], followsEpisodes: true), "焦点不在这一行，不抢焦点")
+  }
+
+  /// 同一部剧的两张卡同时换集：排序后各自的焦点交给占了自己位置的那集，不交给同名的另一张。
+  func testFocusFollowsTheEpisodeThatTookTheSlotWhenTwoCardsOfAShowChange() {
+    func item(_ id: String, _ title: String) -> MediaServerPlayItem {
+      MediaServerPlayItem(id: id, title: title, type: "电视剧")
+    }
+    let a1 = item("a1", "剧甲"), b = item("b", "剧乙"), a2 = item("a2", "剧甲"), c = item("c", "剧丙")
+    let shown = [a1, b, a2, c]
+
+    for serverOrder in [["a3", "a4", "b", "c"], ["a4", "a3", "b", "c"]] {
+      let fresh = serverOrder.map { $0 == "b" ? b : $0 == "c" ? c : item($0, "剧甲") }
+      let ordered = HomeViewModel.keepingShownOrder(fresh, shown: shown)
+      XCTAssertEqual(ordered.count, 4)
+      XCTAssertEqual(ordered[1].id, b.id)
+      XCTAssertEqual(ordered[3].id, c.id)
+      XCTAssertEqual(
+        HomeRowFocus.target(of: a1.id, from: shown, in: ordered, followsEpisodes: true), ordered[0].id,
+        "服务器顺序 \(serverOrder)：a1 的焦点给占了第 1 位的那集")
+      XCTAssertEqual(
+        HomeRowFocus.target(of: a2.id, from: shown, in: ordered, followsEpisodes: true), ordered[2].id,
+        "服务器顺序 \(serverOrder)：a2 的焦点给占了第 3 位的那集")
+    }
+  }
+
   private static func itemsBody(_ items: [(id: String, percent: Int)]) -> String {
+    itemsBody(items.map { ($0.id, $0.percent, "剧 \($0.id)") })
+  }
+
+  private static func itemsBody(_ items: [(id: String, percent: Int, title: String)]) -> String {
     let entries = items.map {
-      #"{"id":"\#($0.id)","item_id":"\#($0.id)","title":"剧 \#($0.id)","type":"电视剧","subtitle":"S1:1 - 集名","percent":\#($0.percent),"server_type":"emby"}"#
+      #"{"id":"\#($0.id)","item_id":"\#($0.id)","title":"\#($0.title)","type":"电视剧","subtitle":"S1:1 - 集名","percent":\#($0.percent),"server_type":"emby"}"#
     }
     return "[" + entries.joined(separator: ",") + "]"
   }
@@ -705,6 +1042,254 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTFail("等待条件超时", file: file, line: line)
   }
 
+  /// 媒体服务器没给剧照时，用标题识别出的 TMDB 背景图（详情页同一张）补上；同一身份重复报缺图不再重新识别。
+  func testMissingStillFallsBackToTmdbBackdrop() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    await viewModel.refreshData()
+
+    let item = try XCTUnwrap(viewModel.continueWatching.first)
+    XCTAssertNil(item.imageURLs().image, "这条没有剧照")
+
+    HomeContinueWatchingURLProtocol.stub.setMediaSearchBody(
+      #"[{"tmdb_id":209867,"source":"themoviedb","media_id":"209867","title":"某剧","type":"电视剧","year":"2024"}]"#)
+    HomeContinueWatchingURLProtocol.stub.setMediaDetailBody(
+      path: "/api/v1/media/209867",
+      #"{"tmdb_id":209867,"source":"themoviedb","media_id":"209867","title":"某剧","type":"电视剧","backdrop_path":"https://image.tmdb.org/t/p/original/cw-backdrop.jpg"}"#)
+
+    viewModel.loadContinueWatchingPosterFallback(for: item, server: "emby")
+    try await waitUntil {
+      viewModel.continueWatchingPosterFallbackURL(for: item, server: "emby") != nil
+    }
+
+    let url = try XCTUnwrap(
+      viewModel.continueWatchingPosterFallbackURL(for: item, server: "emby"))
+    XCTAssertTrue(url.absoluteString.contains("cw-backdrop.jpg"), "用的是详情页那张背景图")
+    XCTAssertTrue(
+      url.absoluteString.hasPrefix("https://image.tmdb.org/t/p/original/"), "与详情页 Hero 同一个 URL，共享 MP 缓存")
+    XCTAssertEqual(requestCount(path: "/api/v1/media/search"), 1)
+    XCTAssertEqual(requestCount(path: "/api/v1/media/209867"), 1)
+
+    // 「最近添加」的海报和这张背景图共用同一次详情请求。
+    _ = try? await service.cachedTmdbPosterPath(tmdbID: 209867, type: "电视剧")
+    XCTAssertEqual(requestCount(path: "/api/v1/media/209867"), 1, "海报与背景图共用一次详情请求")
+
+    // 清掉两层会话缓存后再报一次：若没有调用点去重，会重新识别并新增搜索请求。
+    service.sessionScope.libraryRecognitionCache.invalidateAll()
+    service.sessionScope.tmdbArtworkCache.invalidateAll()
+    viewModel.loadContinueWatchingPosterFallback(for: item, server: "emby")
+    try await Task.sleep(for: .milliseconds(50))
+    XCTAssertEqual(requestCount(path: "/api/v1/media/search"), 1, "同一身份只识别一次")
+  }
+
+  /// 标题识别不出 TMDB 的条目不补图，卡片保持占位（同「最近添加」的兜底口径）。
+  func testUnrecognizedResumeItemKeepsPlaceholder() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    await viewModel.refreshData()
+
+    let item = try XCTUnwrap(viewModel.continueWatching.first)
+    XCTAssertNil(item.imageURLs().image)
+
+    viewModel.loadContinueWatchingPosterFallback(for: item, server: "emby")
+    try await waitUntil { requestCount(path: "/api/v1/media/recognize") > 0 }
+    try await Task.sleep(for: .milliseconds(50))
+
+    XCTAssertNil(viewModel.continueWatchingPosterFallbackURL(for: item, server: "emby"))
+  }
+
+  /// 抽取共享补图 store 后，「最近添加」的海报兜底仍能按标题识别补上。
+  func testLatestRowStillFallsBackToTmdbPoster() async throws {
+    let service = makeService()
+    let latestSelectionKey = service.profileKey.map { "home.latestMedia.selectedServer.v2_\($0)" }
+    defer {
+      if let latestSelectionKey { UserDefaults.standard.removeObject(forKey: latestSelectionKey) }
+    }
+    let viewModel = HomeViewModel(apiService: service)
+    viewModel.selectedLatestMediaServer = "emby"
+    HomeContinueWatchingURLProtocol.stub.setLatestResult(server: "emby", .success)
+    await viewModel.refreshData()
+
+    let item = try XCTUnwrap(viewModel.latestMedia.first)
+    XCTAssertNil(item.imageURLs(cardPosterPixelWidth: 384).image, "这条没有海报")
+
+    HomeContinueWatchingURLProtocol.stub.setMediaSearchBody(
+      #"[{"tmdb_id":123,"source":"themoviedb","media_id":"123","title":"Emby Latest","type":"电影"}]"#)
+    HomeContinueWatchingURLProtocol.stub.setMediaDetailBody(
+      path: "/api/v1/media/123",
+      #"{"tmdb_id":123,"source":"themoviedb","media_id":"123","title":"Emby Latest","type":"电影","poster_path":"https://image.tmdb.org/t/p/original/latest-poster.jpg"}"#)
+
+    viewModel.loadPosterFallback(for: item, server: "emby")
+    try await waitUntil { viewModel.posterFallbackURL(for: item, server: "emby") != nil }
+
+    let url = try XCTUnwrap(viewModel.posterFallbackURL(for: item, server: "emby"))
+    XCTAssertTrue(url.absoluteString.contains("latest-poster.jpg"), "用的是 TMDB 海报")
+    XCTAssertTrue(url.absoluteString.hasPrefix("https://image.tmdb.org/t/p/w500/"))
+    let source = try XCTUnwrap(viewModel.posterFallbackSource(for: item, server: "emby"))
+    XCTAssertEqual(source, .mediaPoster("https://image.tmdb.org/t/p/original/latest-poster.jpg"))
+
+    // 切换图片代理后，补图地址与详情入口来源都应按新代理重算。
+    service.useImageCache = true
+    let proxiedCardURL = try XCTUnwrap(viewModel.posterFallbackURL(for: item, server: "emby"))
+    let proxiedEntryURL = try XCTUnwrap(source.resolveURLs(using: service).first)
+    XCTAssertEqual(proxiedCardURL, proxiedEntryURL)
+    XCTAssertTrue(proxiedEntryURL.absoluteString.contains("/api/v1/system/cache/image"))
+  }
+
+  /// 按片名补的海报被证实认错：已经显示的那张要清掉，重找时不能因为身份没变就当成已经找到。
+  func testRejectedNameRecognitionClearsLatestPosterFallback() async throws {
+    let service = makeService()
+    let latestSelectionKey = service.profileKey.map { "home.latestMedia.selectedServer.v2_\($0)" }
+    defer {
+      if let latestSelectionKey { UserDefaults.standard.removeObject(forKey: latestSelectionKey) }
+    }
+    let viewModel = HomeViewModel(apiService: service)
+    viewModel.selectedLatestMediaServer = "emby"
+    HomeContinueWatchingURLProtocol.stub.setLatestResult(server: "emby", .success)
+    await viewModel.refreshData()
+
+    let item = try XCTUnwrap(viewModel.latestMedia.first)
+    HomeContinueWatchingURLProtocol.stub.setMediaSearchBody(
+      #"[{"tmdb_id":123,"source":"themoviedb","media_id":"123","title":"Emby Latest","type":"电影"}]"#)
+    HomeContinueWatchingURLProtocol.stub.setMediaDetailBody(
+      path: "/api/v1/media/123",
+      #"{"tmdb_id":123,"source":"themoviedb","media_id":"123","title":"Emby Latest","type":"电影","poster_path":"https://image.tmdb.org/t/p/original/latest-poster.jpg"}"#)
+
+    viewModel.loadPosterFallback(for: item, server: "emby")
+    try await waitUntil { viewModel.posterFallbackURL(for: item, server: "emby") != nil }
+    let searchesBeforeReject = requestCount(path: "/api/v1/media/search")
+
+    // 豆瓣等按来源身份记的认错和首页卡片无关：补好的海报不动。
+    let doubanOrigin = MediaRecognitionOrigin(
+      identity: MediaIdentity(source: "douban", mediaId: "1"), title: nil, year: nil, type: nil)
+    let doubanCheck = try XCTUnwrap(
+      NameRecognitionCheck(origin: doubanOrigin, originYear: "2020", tmdbID: 123, tmdbType: "电影"))
+    await service.rejectNameRecognition(doubanCheck, serverKey: service.baseURL)
+    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertNotNil(viewModel.posterFallbackURL(for: item, server: "emby"), "别的来源认错不影响首页")
+
+    let origin = MediaRecognitionOrigin(identity: nil, title: item.title, year: item.subtitle, type: item.type)
+    let check = try XCTUnwrap(
+      NameRecognitionCheck(origin: origin, originYear: "2020", tmdbID: 123, tmdbType: "电影"))
+    await service.rejectNameRecognition(check, serverKey: service.baseURL)
+
+    try await waitUntil { viewModel.posterFallbackURL(for: item, server: "emby") == nil }
+    // 排除这部后重新识别，没有别的结果：不能把那张错图补回来。
+    try await waitUntil { requestCount(path: "/api/v1/media/search") > searchesBeforeReject }
+    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertNil(viewModel.posterFallbackURL(for: item, server: "emby"))
+  }
+
+  /// 首页「继续观看」补图保留原始背景路径，切换图片代理后卡片与详情入口占位都按新配置解析。
+  func testContinueWatchingFallbackSourceReResolvesWhenImageProxyChanges() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    await viewModel.refreshData()
+
+    let item = try XCTUnwrap(viewModel.continueWatching.first)
+    HomeContinueWatchingURLProtocol.stub.setMediaSearchBody(
+      #"[{"tmdb_id":209867,"source":"themoviedb","media_id":"209867","title":"某剧","type":"电视剧","year":"2024"}]"#)
+    HomeContinueWatchingURLProtocol.stub.setMediaDetailBody(
+      path: "/api/v1/media/209867",
+      #"{"tmdb_id":209867,"source":"themoviedb","media_id":"209867","title":"某剧","type":"电视剧","backdrop_path":"https://image.tmdb.org/t/p/original/cw-backdrop.jpg"}"#)
+
+    viewModel.loadContinueWatchingPosterFallback(for: item, server: "emby")
+    try await waitUntil {
+      viewModel.continueWatchingPosterFallbackSource(for: item, server: "emby") != nil
+    }
+
+    let source = try XCTUnwrap(viewModel.continueWatchingPosterFallbackSource(for: item, server: "emby"))
+    XCTAssertEqual(source, .backdrop("https://image.tmdb.org/t/p/original/cw-backdrop.jpg"))
+    let directURL = try XCTUnwrap(viewModel.continueWatchingPosterFallbackURL(for: item, server: "emby"))
+    XCTAssertTrue(directURL.absoluteString.hasPrefix("https://image.tmdb.org/t/p/original/"))
+
+    service.useImageCache = true
+    let proxiedCardURL = try XCTUnwrap(viewModel.continueWatchingPosterFallbackURL(for: item, server: "emby"))
+    let proxiedEntryURL = try XCTUnwrap(source.resolveURLs(using: service).first)
+    XCTAssertEqual(proxiedCardURL, proxiedEntryURL)
+    XCTAssertTrue(proxiedEntryURL.absoluteString.contains("/api/v1/system/cache/image"))
+  }
+
+  /// 撤销超管权限清空「最近添加」时，已缓存的补图结果也要一并清掉，与「继续观看」一致。
+  func testRevokingSuperUserClearsLatestPosterFallbacks() async throws {
+    let service = makeService()
+    let latestSelectionKey = service.profileKey.map { "home.latestMedia.selectedServer.v2_\($0)" }
+    defer {
+      if let latestSelectionKey { UserDefaults.standard.removeObject(forKey: latestSelectionKey) }
+    }
+    let viewModel = HomeViewModel(apiService: service)
+    viewModel.selectedLatestMediaServer = "emby"
+    HomeContinueWatchingURLProtocol.stub.setLatestResult(server: "emby", .success)
+    await viewModel.refreshData()
+
+    let item = try XCTUnwrap(viewModel.latestMedia.first)
+    HomeContinueWatchingURLProtocol.stub.setMediaSearchBody(
+      #"[{"tmdb_id":123,"source":"themoviedb","media_id":"123","title":"Emby Latest","type":"电影"}]"#)
+    HomeContinueWatchingURLProtocol.stub.setMediaDetailBody(
+      path: "/api/v1/media/123",
+      #"{"tmdb_id":123,"source":"themoviedb","media_id":"123","title":"Emby Latest","type":"电影","poster_path":"https://image.tmdb.org/t/p/original/latest-poster.jpg"}"#)
+
+    viewModel.loadPosterFallback(for: item, server: "emby")
+    try await waitUntil { viewModel.posterFallbackURL(for: item, server: "emby") != nil }
+
+    // 切为非超管权限后刷新：两行都应清空各自的补图缓存。
+    let nonAdmin = Token(
+      access_token: "non-admin-token",
+      token_type: "bearer",
+      super_user: FlexibleBool(false),
+      permissions: ["discovery": true],
+      user_id: 1,
+      user_name: "normal",
+      avatar: nil
+    )
+    service.replaceSessionForTesting(
+      baseURL: "http://home-continue-watching.local",
+      token: nonAdmin.access_token,
+      currentUser: nonAdmin
+    )
+    await viewModel.refreshData()
+
+    XCTAssertTrue(viewModel.latestMedia.isEmpty)
+    XCTAssertNil(viewModel.posterFallbackURL(for: item, server: "emby"), "清空最近添加时应同步清掉补图缓存")
+  }
+
+  /// 补图写回必须在状态变更前发出 `objectWillChange`，满足 ObservableObject 契约。
+  func testPosterFallbackPublishesObjectWillChangeBeforeMutation() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    await viewModel.refreshData()
+
+    let item = try XCTUnwrap(viewModel.continueWatching.first)
+    HomeContinueWatchingURLProtocol.stub.setMediaSearchBody(
+      #"[{"tmdb_id":209867,"source":"themoviedb","media_id":"209867","title":"某剧","type":"电视剧","year":"2024"}]"#)
+    HomeContinueWatchingURLProtocol.stub.setMediaDetailBody(
+      path: "/api/v1/media/209867",
+      #"{"tmdb_id":209867,"source":"themoviedb","media_id":"209867","title":"某剧","type":"电视剧","backdrop_path":"https://image.tmdb.org/t/p/original/cw-backdrop.jpg"}"#)
+
+    var observedURLAtWillChange: [URL?] = []
+    let cancellable = viewModel.objectWillChange.sink {
+      observedURLAtWillChange.append(viewModel.continueWatchingPosterFallbackURL(for: item, server: "emby"))
+    }
+    defer { cancellable.cancel() }
+
+    viewModel.loadContinueWatchingPosterFallback(for: item, server: "emby")
+    try await waitUntil {
+      viewModel.continueWatchingPosterFallbackURL(for: item, server: "emby") != nil
+    }
+
+    XCTAssertEqual(observedURLAtWillChange.count, 1)
+    XCTAssertNil(observedURLAtWillChange.first ?? nil, "objectWillChange 必须在写回新 URL 之前发出")
+  }
+
+  /// 源码守卫（只证明接线，不代表 UI 行为）：卡片必须同时拿到兜底 URL 和缺图回调，否则补图永远不会发生。
+  func testContinueWatchingCardWiresFallbackInSource() throws {
+    let source = try Self.homeViewSource()
+    let start = try XCTUnwrap(source.range(of: "ContinueWatchingCard("))
+    let call = String(source[start.lowerBound...].prefix(1400))
+    XCTAssertTrue(call.contains("fallbackURL:"), "缺图时要有替代图")
+    XCTAssertTrue(call.contains("onImageUnavailable:"), "缺图时要能触发补图")
+  }
+
   /// 刷新信号的接线（源码守卫，不代表真机验收）：数据刷新等进度写回完成，焦点恢复仍用播放器刚关那个信号。
   func testContinueWatchingRefreshWaitsForProgressWriteBackInSource() throws {
     let source = try Self.homeViewSource()
@@ -736,6 +1321,9 @@ private enum HomePlayingResult {
   case httpStatus500
   case networkError
   case cancelled
+  /// 业务 403，按 MoviePilot `localized_http_exception_handler` 真实响应体返回 `{"success": false, "message": ...}`。
+  /// `/user/current` 照常成功，APIService 判为 `confirmedForbidden`。
+  case forbidden(String)
 }
 
 private enum HomeLatestRowResult {
@@ -759,7 +1347,10 @@ private final class HomeContinueWatchingURLProtocolStub: @unchecked Sendable {
   private var playingFirstGates: [String: DispatchSemaphore] = [:]
   private var playingSeen: Set<String> = []
   private var configGate: DispatchSemaphore?
+  private var configFails = false
   private var serversBody: String?
+  private var mediaSearchBody: String?
+  private var mediaDetailBodies: [String: String] = [:]
 
   func reset() {
     lock.lock()
@@ -771,7 +1362,37 @@ private final class HomeContinueWatchingURLProtocolStub: @unchecked Sendable {
     playingFirstGates = [:]
     playingSeen = []
     configGate = nil
+    configFails = false
     serversBody = nil
+    mediaSearchBody = nil
+    mediaDetailBodies = [:]
+  }
+
+  func setMediaSearchBody(_ json: String) {
+    lock.lock()
+    defer { lock.unlock() }
+    mediaSearchBody = json
+  }
+
+  /// 搜索识别只请求一次：取走后就按未命中处理，用来断言同一身份不会重复识别。
+  func takeMediaSearchBody() -> String? {
+    lock.lock()
+    defer { lock.unlock() }
+    let body = mediaSearchBody
+    mediaSearchBody = nil
+    return body
+  }
+
+  func setMediaDetailBody(path: String, _ json: String) {
+    lock.lock()
+    defer { lock.unlock() }
+    mediaDetailBodies[path] = json
+  }
+
+  func mediaDetailBody(for path: String) -> String? {
+    lock.lock()
+    defer { lock.unlock() }
+    return mediaDetailBodies[path]
   }
 
   func setServersBody(_ json: String) {
@@ -796,6 +1417,18 @@ private final class HomeContinueWatchingURLProtocolStub: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     playingFirstGates[server] = gate
+  }
+
+  func setConfigFails(_ fails: Bool) {
+    lock.lock()
+    defer { lock.unlock() }
+    configFails = fails
+  }
+
+  func configShouldFail() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return configFails
   }
 
   func gateNextConfigRead(_ gate: DispatchSemaphore) {
@@ -874,6 +1507,8 @@ private final class HomeContinueWatchingURLProtocol: URLProtocol {
       HomePlayingRequest(path: url.path, server: server, count: queryItem(named: "count", in: url)))
 
     switch url.path {
+    case "/api/v1/system/setting/MediaServers" where Self.stub.configShouldFail():
+      respond(statusCode: 500, body: #"{"message":"server unavailable"}"#)
     case "/api/v1/system/setting/MediaServers":
       respond(
         statusCode: 200,
@@ -895,7 +1530,18 @@ private final class HomeContinueWatchingURLProtocol: URLProtocol {
         client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
       case .cancelled:
         client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+      case .forbidden(let message):
+        let body = try! JSONSerialization.data(
+          withJSONObject: ["success": false, "message": message, "data": NSNull()])
+        respond(statusCode: 403, body: String(decoding: body, as: UTF8.self))
       }
+    case "/api/v1/user/current":
+      // 403 后 APIService 用它核对 token：与测试登录的管理员一致，token 仍有效。
+      respond(
+        statusCode: 200,
+        body:
+          #"{"id":7,"name":"cw-admin","is_superuser":true,"permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#
+      )
     case "/api/v1/mediaserver/latest":
       switch Self.stub.latestResult(for: server ?? "") {
       case .success:
@@ -905,6 +1551,13 @@ private final class HomeContinueWatchingURLProtocol: URLProtocol {
       case .empty:
         respond(statusCode: 200, body: "[]")
       }
+    case "/api/v1/media/search":
+      respond(statusCode: 200, body: Self.stub.takeMediaSearchBody() ?? "[]")
+    case "/api/v1/media/recognize":
+      // 与 default 一致：识别接口没有桩时按未命中处理。
+      respond(statusCode: 200, body: "[]")
+    case let path where path.hasPrefix("/api/v1/media/"):
+      respond(statusCode: 200, body: Self.stub.mediaDetailBody(for: path) ?? "[]")
     default:
       respond(statusCode: 200, body: "[]")
     }
@@ -956,5 +1609,139 @@ private final class HomeContinueWatchingURLProtocol: URLProtocol {
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
     client?.urlProtocol(self, didLoad: Data(body.utf8))
     client?.urlProtocolDidFinishLoading(self)
+  }
+}
+/// 补图缓存的去重、身份切换、写回和清理。两行补图共用这段时序，单独钉住。
+@MainActor
+final class ImageFallbackStoreTests: XCTestCase {
+  private struct TestIdentity: Equatable {
+    let id: String
+  }
+
+  private func url(_ name: String) -> URL {
+    URL(string: "https://image.local/\(name).jpg")!
+  }
+
+  func testSameIdentityFoundOnce() throws {
+    var store = ImageFallbackStore<TestIdentity>()
+    let identity = TestIdentity(id: "1")
+    let ticket = try XCTUnwrap(store.beginLoad(key: "k", identity: identity))
+    XCTAssertTrue(store.apply(url: url("a"), for: ticket))
+    XCTAssertEqual(store.url(for: "k"), url("a"))
+    XCTAssertNil(store.beginLoad(key: "k", identity: identity), "同一身份已有图就不再找")
+  }
+
+  func testChangedIdentityResolvesAgainAndNilClears() throws {
+    var store = ImageFallbackStore<TestIdentity>()
+    let first = try XCTUnwrap(store.beginLoad(key: "k", identity: TestIdentity(id: "1")))
+    XCTAssertTrue(store.apply(url: url("a"), for: first))
+
+    let second = try XCTUnwrap(
+      store.beginLoad(key: "k", identity: TestIdentity(id: "2")), "身份变了要按新身份重找")
+    XCTAssertTrue(store.apply(url: nil, for: second))
+    XCTAssertNil(store.url(for: "k"))
+  }
+
+  func testUnchangedResultDoesNotRedraw() throws {
+    var store = ImageFallbackStore<TestIdentity>()
+    let ticket = try XCTUnwrap(store.beginLoad(key: "k", identity: TestIdentity(id: "1")))
+    XCTAssertTrue(store.apply(url: url("a"), for: ticket))
+    XCTAssertFalse(store.apply(url: url("a"), for: ticket), "结果没变不重复通知")
+  }
+
+  func testStaleIdentityResultIsDropped() throws {
+    var store = ImageFallbackStore<TestIdentity>()
+    let old = try XCTUnwrap(store.beginLoad(key: "k", identity: TestIdentity(id: "1")))
+    XCTAssertNotNil(store.beginLoad(key: "k", identity: TestIdentity(id: "2")))
+    XCTAssertFalse(store.apply(url: url("stale"), for: old), "旧身份的结果不写回")
+    XCTAssertNil(store.url(for: "k"))
+  }
+
+  /// 清掉后同一身份马上重找：清图前发出、晚返回的那次不能把旧图写回，也不能盖掉重找的结果。
+  func testForgottenLoadCannotWriteBackEvenWithSameIdentity() throws {
+    var store = ImageFallbackStore<TestIdentity>()
+    let identity = TestIdentity(id: "1")
+    let stale = try XCTUnwrap(store.beginLoad(key: "k", identity: identity))
+    XCTAssertTrue(store.forget { $0 == identity })
+    let fresh = try XCTUnwrap(store.beginLoad(key: "k", identity: identity))
+
+    XCTAssertFalse(store.apply(url: url("wrong"), for: stale), "清图前的取图作废")
+    XCTAssertNil(store.url(for: "k"))
+    XCTAssertTrue(store.apply(url: url("right"), for: fresh))
+    XCTAssertFalse(store.apply(url: url("wrong"), for: stale))
+    XCTAssertEqual(store.url(for: "k"), url("right"))
+  }
+
+  func testClearDropsStateAndAllowsLoadingAgain() throws {
+    var store = ImageFallbackStore<TestIdentity>()
+    let identity = TestIdentity(id: "1")
+    let ticket = try XCTUnwrap(store.beginLoad(key: "k", identity: identity))
+    XCTAssertTrue(store.apply(url: url("a"), path: "/a.jpg", for: ticket))
+    XCTAssertEqual(store.path(for: "k"), "/a.jpg")
+    store.clear()
+    XCTAssertNil(store.url(for: "k"))
+    XCTAssertNil(store.path(for: "k"))
+    XCTAssertNotNil(store.beginLoad(key: "k", identity: identity), "clear 后可以重新找")
+    XCTAssertFalse(store.apply(url: url("a"), for: ticket), "clear 前的取图写不回")
+  }
+
+  func testPathTracksRawSourceAndClearsWithNilURL() throws {
+    var store = ImageFallbackStore<TestIdentity>()
+    let ticket = try XCTUnwrap(store.beginLoad(key: "k", identity: TestIdentity(id: "1")))
+    XCTAssertTrue(store.apply(url: url("a"), path: "/first.jpg", for: ticket))
+    XCTAssertEqual(store.path(for: "k"), "/first.jpg")
+    XCTAssertFalse(store.apply(url: url("a"), path: "/first.jpg", for: ticket))
+    XCTAssertTrue(store.apply(url: url("a"), path: "/second.jpg", for: ticket))
+    XCTAssertEqual(store.path(for: "k"), "/second.jpg")
+    XCTAssertTrue(store.apply(url: url("a"), path: "", for: ticket))
+    XCTAssertNil(store.path(for: "k"), "空路径不会写入原始路径缓存")
+    XCTAssertTrue(store.apply(url: nil, path: "/ignored.jpg", for: ticket))
+    XCTAssertNil(store.path(for: "k"))
+  }
+}
+
+/// 剧照加载失败且补图为空时，卡片重新进入图片窗口要再次请求补图。
+final class ContinueWatchingCardFallbackTests: XCTestCase {
+  func testNeedsFallbackRequestCoversFailedStillAndMissingFallback() {
+    let still = URL(string: "https://example.com/still.jpg")
+    let fallback = URL(string: "https://example.com/fallback.jpg")
+
+    XCTAssertTrue(
+      ContinueWatchingCard.needsFallbackRequest(
+        stillURL: nil, imageLoadFailed: false, fallbackURL: nil, loadsImage: true),
+      "没有剧照地址时要找补图"
+    )
+    XCTAssertTrue(
+      ContinueWatchingCard.needsFallbackRequest(
+        stillURL: still, imageLoadFailed: true, fallbackURL: nil, loadsImage: true),
+      "剧照地址存在但加载失败、补图仍为空时，重新进入窗口要再试"
+    )
+    XCTAssertFalse(
+      ContinueWatchingCard.needsFallbackRequest(
+        stillURL: still, imageLoadFailed: false, fallbackURL: nil, loadsImage: true),
+      "剧照还没失败，不要提前找补图"
+    )
+    XCTAssertFalse(
+      ContinueWatchingCard.needsFallbackRequest(
+        stillURL: still, imageLoadFailed: true, fallbackURL: fallback, loadsImage: true),
+      "已有补图不再重复请求"
+    )
+    XCTAssertFalse(
+      ContinueWatchingCard.needsFallbackRequest(
+        stillURL: still, imageLoadFailed: true, fallbackURL: nil, loadsImage: false),
+      "不在图片窗口时不请求"
+    )
+  }
+}
+
+private extension DispatchSemaphore {
+  /// 在后台等门，不阻塞调用方的 MainActor。
+  func waitAsync() async {
+    await withCheckedContinuation { continuation in
+      DispatchQueue.global().async {
+        self.wait()
+        continuation.resume()
+      }
+    }
   }
 }

@@ -212,12 +212,7 @@ struct PlaybackLoadingScreen: View {
     ZStack {
       Color.black.ignoresSafeArea()
       if showsIndicator {
-        // 系统转圈是 64pt 的位图，这里整体放大到 `indicatorDiameter`。
-        ProgressView()
-          .visualEffect { content, geometry in
-            content.scaleEffect(Self.indicatorDiameter / max(geometry.size.width, 1))
-          }
-          .frame(width: Self.indicatorDiameter, height: Self.indicatorDiameter)
+        SizedProgressView(diameter: Self.indicatorDiameter)
           .transition(.opacity)
       }
     }

@@ -292,6 +292,21 @@ enum TVAPIFields {
     field("episode_priority", .object),
   ]
 
+  /// 试看默认过滤规则：新建自定义规则（`POST /rule/custom`）。
+  static let customFilterRuleCreate: [TVAPIField] = [
+    field("rule_id", .string, required: true),
+    field("name", .string, required: true),
+    field("include", .string),
+    field("seeders", .string),
+  ]
+
+  /// 试看优先级规则组的新增请求体。
+  static let filterRuleGroupCreate: [TVAPIField] = [
+    field("name", .string, required: true),
+    field("rule_string", .string, required: true),
+    field("media_type", .string),
+  ]
+
   static let subscribeCreate: [TVAPIField] = [
     field("name", .string, required: true),
     field("type", .string, required: true),
@@ -1115,6 +1130,18 @@ enum TVAPIContractCatalog {
         "/subscribe/",
         body: TVAPIFields.subscribeCreate,
         dependedResponse: [TVAPIFields.field("id", .integer)],
+        coverage: mutationUnit
+      ),
+      TVAPIOperationBuilder.mutation(
+        "POST",
+        "/rule/custom",
+        body: TVAPIFields.customFilterRuleCreate,
+        coverage: mutationUnit
+      ),
+      TVAPIOperationBuilder.mutation(
+        "POST",
+        "/rule/groups",
+        body: TVAPIFields.filterRuleGroupCreate,
         coverage: mutationUnit
       ),
       TVAPIOperationBuilder.mutation(

@@ -173,6 +173,14 @@ struct MediaDetailHeroDownsamplingProcessor: ImageProcessor {
 
 // MARK: - 单个媒体的预加载任务
 
+/// 预载启动范围。默认详情入口在确认 TMDB 目标期间只拉基础详情作为回退，
+/// 分季、订阅和 TMDB 辅助识别等页面级数据等目标落定后再启动。
+/// 已由焦点预载以 `.full` 启动的共享任务无法降级，确认期间仍按既有预载继续。
+nonisolated enum MediaPreloadStartMode: Hashable {
+  case full
+  case baseDetailOnly
+}
+
 /// 管理单个媒体项的所有预加载数据。
 /// 作为 DetailView 和右键菜单的唯一数据源 (Single Source of Truth)。
 @MainActor
@@ -198,6 +206,11 @@ class MediaPreloadTask: ObservableObject {
   @Published var tmdbId: Int?
   /// TMDB 跳转和目标详情预载使用的完整目标，保留独立的类型和季号。
   var tmdbTarget: MediaInfo? { tmdbResolution?.target }
+  /// 后端确认过的 TMDB 目标；名称识别猜出的不算。默认详情入口只接受这个。
+  var backendConfirmedTMDBTarget: MediaInfo? {
+    guard let resolution = tmdbResolution, !resolution.isNameRecognized else { return nil }
+    return resolution.target
+  }
   @Published private var tmdbResolution: TMDBTargetResolution?
   @Published var isTmdbRecognitionFinished = false
   /// 打开详情后才做的 TMDB 识别（按需查找，没找到再按名称识别）还没结束。
@@ -205,6 +218,46 @@ class MediaPreloadTask: ObservableObject {
   /// 名称识别已确认没有匹配时用的片名、年份和类型。
   @Published private var unrecognizedQuery: RecognitionQuery?
   @Published var isSubscribed: Bool?
+  /// 直接订阅状态已经查过至少一次（成功、失败、被取消都算）。
+  @Published private(set) var hasFinishedDirectSubscriptionCheck = false
+  /// 打开详情后的 TMDB 按需查找找到了映射目标，正按 TMDB 编号补查订阅状态。
+  @Published private(set) var isRecheckingMappedSubscription = false
+  /// 共享映射及其可能触发的电影订阅补查已经结束。
+  @Published private var hasFinishedSharedMappingSubscriptionCheck = false
+  /// 页面移除时冻结的等待态：取消随后才会落定，退场页面不能再看到变化。
+  private var frozenDirectSubscriptionStatusPending: Bool?
+
+  /// 页面被移除、任务即将取消前调用：先记下按钮此刻的等待态，再让取消去改其余状态。
+  /// 取消清理与 SwiftUI 的 `onChange` / `onDisappear` 谁先到并不确定，
+  /// 只有这里是同步早于取消的时机。只在 `MediaPreloader` 释放任务时调用。
+  fileprivate func freezeDirectSubscriptionStatusPendingForRemoval() {
+    guard frozenDirectSubscriptionStatusPending == nil else { return }
+    frozenDirectSubscriptionStatusPending = isDirectSubscriptionStatusPending
+  }
+
+  /// 任务已随页面移除被冻结：不再发起查询，也不再改写订阅展示状态。
+  private var isFrozenForRemoval: Bool { frozenDirectSubscriptionStatusPending != nil }
+
+  /// 来源编号未确认已订阅时，等首次查询，以及能为当前电影找到已有订阅的映射和补查。
+  var isDirectSubscriptionStatusPending: Bool {
+    if let frozenDirectSubscriptionStatusPending { return frozenDirectSubscriptionStatusPending }
+    guard !isDetailFailed, isSubscribed != true else { return false }
+    if isSubscribed == nil && !hasFinishedDirectSubscriptionCheck { return true }
+
+    let detail = fullDetail ?? partialMedia
+    guard let apiService,
+      let origin = movieSubscriptionMappingOrigin(for: detail, apiService: apiService)
+    else { return false }
+    if isOpenedDetailTMDBPending || isRecheckingMappedSubscription { return true }
+    guard isStarted, !hasFinishedSharedMappingSubscriptionCheck,
+      apiService.supportsSharedMediaMapping
+    else { return false }
+    if tmdbResolution != nil { return mappedMovieTarget(for: detail) != nil }
+
+    let candidate = Self.canPreloadTMDBTarget(for: partialMedia) ? partialMedia : detail
+    return Self.canPreloadTMDBTarget(for: candidate)
+      && movieSubscriptionMappingOrigin(for: candidate, apiService: apiService) == origin
+  }
   @Published var seasonViewModel: SubscribeSeasonViewModel? {
     didSet { observeSeasonViewModel() }
   }
@@ -218,10 +271,18 @@ class MediaPreloadTask: ObservableObject {
   /// 分季数据是否已实际加载完毕（seasonViewModel 创建时 isLoading=true，loadData 完成后才设为 true）
   @Published var isSeasonDataLoaded = false
 
+  private var entryPosterWarmTask: Task<Void, Never>?
+
   /// 编排识别、详情等待、分季、单集预览与订阅的任务（用于取消）
   private var internalTasks: [Task<Void, Never>] = []
   private var detailTask: Task<Void, Never>?
+  /// 焦点候选的后台背景预载：只利用点开前的空闲时间下载，不阻塞 isDetailReady；
+  /// 真正打开详情后由 cancelImageWarm 收尾，详情页自己加载大图。
+  private var backgroundPrefetchTask: Task<Void, Never>?
   private var isStarted = false
+  private var startMode: MediaPreloadStartMode = .full
+  private var didStartAuxiliaryLoads = false
+  private var didStartEpisodePreview = false
 
   /// 当前正在进行的 Kingfisher 图片下载任务（用于取消时中断 HTTP 请求）
   /// nonisolated(unsafe) 因为需要在 withTaskCancellationHandler 的 onCancel 闭包中访问，
@@ -246,14 +307,14 @@ class MediaPreloadTask: ObservableObject {
   private(set) var preparedContent: TopShelfCachedContent?
 
   func installPreparedContentIfNeeded(_ content: TopShelfCachedContent?) {
-    guard fullDetail == nil, let content, Self.hasDisplayableDetail(content.detail) else { return }
+    guard fullDetail == nil, let content, content.detail.hasDisplayableDetail else { return }
     // 本地完整详情可接管其他导航栈的在途请求，保留共享任务及其辅助数据。
     detailTask?.cancel()
     detailTask = nil
     preparedContent = content
     fullDetail = content.detail
-    if isStarted {
-      startEpisodePreview(for: content.detail)
+    if isStarted, startMode == .full {
+      startEpisodePreviewIfNeeded(for: content.detail)
     }
     isDetailReady = true
     isDetailFailed = false
@@ -261,44 +322,88 @@ class MediaPreloadTask: ObservableObject {
     detailFailureReason = nil
   }
 
-  nonisolated static func hasDisplayableDetail(_ detail: MediaInfo) -> Bool {
-    detail.title != nil || detail.tmdb_id != nil || detail.douban_id != nil
-  }
-
-  /// 启动所有预加载任务（幂等，多次调用不会重复启动）
-  func start() {
-    guard !isStarted else { return }
+  /// 启动所有预加载任务（幂等，多次调用不会重复启动）。
+  /// `baseDetailOnly` 只拉基础详情：默认详情入口在确认 TMDB 目标期间用它保留回退数据，
+  /// 分季、订阅、单集预览和 TMDB 辅助识别都等 `resumeAuxiliaryLoads()` 再启动。
+  /// 已经以 `.full` 启动的共享任务（常见于焦点预载）不会降级；此时辅助负载仍按既有预载继续。
+  func start(mode: MediaPreloadStartMode = .full) {
+    if !isStarted || mode == .full {
+      startMode = mode
+    }
+    guard !isStarted else {
+      if startMode == .full { startAuxiliaryLoadsIfNeeded() }
+      return
+    }
     isStarted = true
 
     // 只有带 collection_id 的合集走 CollectionDetailView，没有普通 media detail。
     // type 显示为合集但缺少 collection_id 时仍按普通媒体预加载，避免空合集 ID 卡住。
     guard partialMedia.shouldPreloadDetail else { return }
 
-    if let fullDetail {
-      startEpisodePreview(for: fullDetail)
+    if startMode == .full, let fullDetail {
+      startEpisodePreviewIfNeeded(for: fullDetail)
     }
     let detailLoad = Task { await self.loadDetail() }
     detailTask = detailLoad
+    if startMode == .full {
+      startAuxiliaryLoads(after: detailLoad)
+    }
+  }
+
+  /// 焦点只预热图片缓存，实际呈现由导航条目决定。
+  fileprivate func warmEntryPoster(_ images: MediaInfo.ImageURLs) {
+    guard entryPosterWarmTask == nil, let apiService else { return }
+    let urls = MediaDetailPlaceholderImage.urls(primary: images.poster, fallback: images.posterFallback)
+    guard !urls.isEmpty, MediaDetailPlaceholderImage.cachedImage(for: urls, apiService: apiService) == nil
+    else { return }
+    let session = apiService.sessionSnapshot()
+    entryPosterWarmTask = Task { [weak self] in
+      _ = await MediaDetailPlaceholderImage.load(urls: urls, apiService: apiService, session: session)
+      if !Task.isCancelled { self?.entryPosterWarmTask = nil }
+    }
+  }
+
+  /// 目标已落定在来源条目：补启动确认期间推迟的分季、订阅和辅助识别。
+  func resumeAuxiliaryLoads() {
+    startMode = .full
+    guard isStarted else {
+      start(mode: .full)
+      return
+    }
+    startAuxiliaryLoadsIfNeeded()
+  }
+
+  private func startAuxiliaryLoadsIfNeeded() {
+    guard isStarted else { return }
+    startAuxiliaryLoads(after: detailTask)
+  }
+
+  private func startAuxiliaryLoads(after detailLoad: Task<Void, Never>?) {
+    guard !didStartAuxiliaryLoads else { return }
+    didStartAuxiliaryLoads = true
     internalTasks.append(
-      Task {
+      Task { [weak self] in
+        guard let self else { return }
         // 预读跳转映射，或对内置来源执行名称识别。打开详情后的按需查找独立运行。
         async let tmdbRecognition: Void = {
-          if MediaIdentifier.validNumericIdentifier(self.partialMedia.tmdb_id) == nil,
-            self.partialMedia.canJumpToTMDB
-          {
+          if Self.canPreloadTMDBTarget(for: self.partialMedia) {
             try await self.preloadTMDBTarget(using: self.partialMedia)
           }
         }()
         // 识别可能先抛出取消；基础详情结束前必须保留其取消句柄。
-        await detailLoad.value
+        await detailLoad?.value
         self.detailTask = nil
         try? await tmdbRecognition
-        guard !Task.isCancelled, let canonical = fullDetail else { return }
+        guard !Task.isCancelled, let canonical = self.fullDetail else {
+          self.hasFinishedSharedMappingSubscriptionCheck = true
+          return
+        }
+
+        self.startEpisodePreviewIfNeeded(for: canonical)
 
         // 卡片缺少可识别身份时，用完整详情补查，让 TMDB 按钮能够结束加载。
         if self.tmdbId == nil, !self.isTmdbRecognitionFinished,
-          MediaIdentifier.validNumericIdentifier(canonical.tmdb_id) == nil,
-          canonical.canJumpToTMDB
+          Self.canPreloadTMDBTarget(for: canonical)
         {
           try? await self.preloadTMDBTarget(using: canonical)
         }
@@ -307,7 +412,7 @@ class MediaPreloadTask: ObservableObject {
           // ③ 分季信息（仅电视剧）
           group.addTask { await self.loadSeasonData(for: canonical) }
           // ④ 直接订阅状态，电视剧由分季流程处理。
-          group.addTask { _ = await self.refreshDirectSubscription(for: canonical) }
+          group.addTask { await self.loadInitialDirectSubscription(for: canonical) }
         }
       })
   }
@@ -319,9 +424,13 @@ class MediaPreloadTask: ObservableObject {
     internalTasks.removeAll()
     detailTask?.cancel()
     detailTask = nil
+    backgroundPrefetchTask?.cancel()
+    backgroundPrefetchTask = nil
     // 主动中断 Kingfisher 下载，释放网络资源和内存
     activeImageDownload?.cancel()
     activeImageDownload = nil
+    entryPosterWarmTask?.cancel()
+    entryPosterWarmTask = nil
     cancelImageWarm()
   }
 
@@ -336,6 +445,9 @@ class MediaPreloadTask: ObservableObject {
   /// 当前媒体即将真正显示时，停止仅用于服务器缓存的 warm，并把已解码的候选背景交给前台复用。
   func cancelImageWarm() {
     allowsImageWarm = false
+    // 焦点候选的后台预载到此为止：详情页自己下载大图，不再重复同一张。
+    backgroundPrefetchTask?.cancel()
+    backgroundPrefetchTask = nil
     if let activeImageWarmHandle, let imageWarmer {
       imageWarmer.cancel(activeImageWarmHandle)
       self.activeImageWarmHandle = nil
@@ -382,12 +494,22 @@ class MediaPreloadTask: ObservableObject {
         guard apiService.isSessionUnchanged(from: snapshot) else { throw CancellationError() }
         // 校验返回数据有效性：API 可能返回 200 但 body 是空/残缺 JSON
         // 此时 Codable 解码成功但所有字段为 nil，导致详情页显示 "Unknown" 空白页
-        if Self.hasDisplayableDetail(fetched) {
+        if fetched.hasDisplayableDetail {
           self.fullDetail = fetched
-          startEpisodePreview(for: fetched)
-          let backgroundImageTimeout: Duration =
-            SystemViewModel.shouldWaitMediaDetailBackgroundImage ? .seconds(3) : .milliseconds(100)
-          await self.prefetchBackgroundImage(for: fetched, timeout: backgroundImageTimeout)
+          if startMode == .full {
+            startEpisodePreviewIfNeeded(for: fetched)
+          }
+          // 已点开的详情不等背景：只查本机缓存、最多等 100ms，大图由详情页自己下载。
+          // 只是焦点候选时在后台真正下载/预热，既不配 100ms 上限也不阻塞 isDetailReady，
+          // 点开前用空闲时间把背景图准备好；打开后再由 cancelImageWarm 收尾。
+          if isNavigationOwned() {
+            await self.prefetchBackgroundImage(for: fetched, timeout: .milliseconds(100))
+          } else {
+            backgroundPrefetchTask?.cancel()
+            backgroundPrefetchTask = Task { [weak self] in
+              await self?.prefetchBackgroundImage(for: fetched)
+            }
+          }
           try Task.checkCancellation()
           detailRetryNumber = nil
           self.isDetailReady = true
@@ -442,8 +564,9 @@ class MediaPreloadTask: ObservableObject {
     case .serverMessage(let message):
       guard let status = APIService.httpStatusCode(fromServerMessage: message) else { return false }
       return status >= 500 || status == 408 || status == 429
-    case .invalidURL, .decodingError, .authenticationChallenge, .credentialsRejected,
-      .mfaUnsupported, .unauthorized, .backendVersionUnavailable, .unknown:
+    case .invalidURL, .decodingError, .authenticationChallenge, .confirmedForbidden,
+      .credentialsRejected, .mfaUnsupported, .credentialsUnavailable, .unauthorized,
+      .backendVersionUnavailable, .unknown:
       return false
     }
   }
@@ -458,9 +581,10 @@ class MediaPreloadTask: ObservableObject {
     // 避免为已取消（生命周期释放）的任务发起无意义的图片请求
     guard !Task.isCancelled else { return }
     guard let apiService, let imageWarmer else { return }
-    // 与 MediaInfo.ImageURLs.backgroundTarget 保持一致：backdrop 优先，无则 poster
+    // 与 MediaInfo.ImageURLs.backgroundTarget 保持一致：backdrop 优先，无则 poster。
+    // 海报-only 的最终画面是入口海报的 320 占位，不再为它预载 2K/blur 60 背景。
     let target = detail.imageURLs.backgroundTarget
-    guard let url = target.url else { return }
+    guard let url = target.url, !target.isPoster else { return }
 
     let preparedAsCandidate = shouldWarmBackgroundImage()
 
@@ -485,9 +609,10 @@ class MediaPreloadTask: ObservableObject {
     guard !Task.isCancelled else { return }
 
     if let timeout {
+      // 限时预读只查缓存：超时会取消请求，若这里发了下载，详情页随后还要重新下载同一张图。
       await withTaskGroup(of: Void.self) { group in
         group.addTask {
-          await self.retrieveHeroImage(url, fallbackURL: target.fallbackURL)
+          await self.retrieveHeroImage(url, fallbackURL: target.fallbackURL, onlyFromCache: true)
         }
         group.addTask {
           try? await Task.sleep(for: timeout)
@@ -522,16 +647,19 @@ class MediaPreloadTask: ObservableObject {
     }
   }
 
-  private func retrieveHeroImage(_ url: URL, fallbackURL: URL?) async {
+  private func retrieveHeroImage(_ url: URL, fallbackURL: URL?, onlyFromCache: Bool = false) async {
     let isUsingPosterAsBackdrop = (fullDetail ?? partialMedia).imageURLs.backgroundTarget.isPoster
-    let succeeded = await retrieveHeroImage(url, isUsingPosterAsBackdrop: isUsingPosterAsBackdrop)
+    let succeeded = await retrieveHeroImage(
+      url, isUsingPosterAsBackdrop: isUsingPosterAsBackdrop, onlyFromCache: onlyFromCache)
     guard !succeeded, !Task.isCancelled, let fallbackURL, fallbackURL != url else { return }
-    _ = await retrieveHeroImage(fallbackURL, isUsingPosterAsBackdrop: isUsingPosterAsBackdrop)
+    _ = await retrieveHeroImage(
+      fallbackURL, isUsingPosterAsBackdrop: isUsingPosterAsBackdrop, onlyFromCache: onlyFromCache)
   }
 
   private func retrieveHeroImage(
     _ url: URL,
-    isUsingPosterAsBackdrop: Bool
+    isUsingPosterAsBackdrop: Bool,
+    onlyFromCache: Bool
   ) async -> Bool {
     let continuationBox = ImageRetrieveContinuationBox()
     let retrieveGeneration = imageRetrieveState.generation
@@ -545,6 +673,9 @@ class MediaPreloadTask: ObservableObject {
     guard let service = apiService else { return false }
     let source = service.imageSource(for: url)
     options.append(contentsOf: service.imageOptions(for: url))
+    if onlyFromCache {
+      options.append(.onlyFromCache)
+    }
 
     // 使用 withTaskCancellationHandler 确保 Swift Task 取消时能中断 Kingfisher 的 HTTP 下载
     return await withTaskCancellationHandler {
@@ -604,10 +735,14 @@ class MediaPreloadTask: ObservableObject {
     let vm = SubscribeSeasonViewModel(mediaInfo: detail, apiService: apiService)
     self.seasonViewModel = vm
     await vm.loadData(forceRefreshSubscriptions: false)
+    // 页面已离场、任务被取消：不要写"分季已加载"，退场里的「分季订阅」要停在转圈那一帧，
+    // 也不能让分季信息被判定成"查不到"而闪成提示图标。
+    guard !Task.isCancelled else { return }
     self.isSeasonDataLoaded = true
   }
 
-  private func startEpisodePreview(for detail: MediaInfo) {
+  private func startEpisodePreviewIfNeeded(for detail: MediaInfo) {
+    guard !didStartEpisodePreview else { return }
     guard let apiService, let tmdbID = MediaDetailEpisodeSeasons.tmdbID(for: detail) else { return }
     guard !MediaDetailView.shouldShowSeasonSubscriptionSection(
       canSubscribeMedia: apiService.canAccess(.subscribe), detail: detail
@@ -615,9 +750,10 @@ class MediaPreloadTask: ObservableObject {
 
     let seasons = MediaDetailEpisodeSeasons.selectable(detail.season_info ?? []).compactMap(\.season_number)
     guard let season = MediaDetailEpisodeSeasons.current(
-      selected: MediaDetailEpisodeSeasons.navigationSeason(for: detail, routeMedia: partialMedia),
+      selected: MediaDetailEpisodeSeasons.initialSeason(for: detail, routeMedia: partialMedia),
       preferred: detail.season, available: seasons
     ) else { return }
+    didStartEpisodePreview = true
 
     // 只预载首行的单集信息，进入详情后复用同一接口缓存。
     internalTasks.append(Task {
@@ -634,19 +770,34 @@ class MediaPreloadTask: ObservableObject {
 
   // MARK: - ④ 订阅状态
 
+  private func movieSubscriptionMappingOrigin(for media: MediaInfo, apiService: APIService)
+    -> MediaIdentity?
+  {
+    guard media.canDirectlySubscribe, MediaIdentifier.validNumericIdentifier(media.tmdb_id) == nil,
+      let type = media.type, apiService.normalizeMediaType(type) == "movie"
+    else { return nil }
+    return media.identity
+  }
+
   /// 电影订阅补查只接受同一来源条目、后端确认过的同类型目标（共享映射或按需查找）。
   /// 名称识别可能猜中同名同年的另一部，原影片的订阅状态、新建与取消都不能按它走。
   func mappedMovieTarget(for media: MediaInfo) -> MediaInfo? {
-    guard let apiService, media.canDirectlySubscribe,
-      MediaIdentifier.validNumericIdentifier(media.tmdb_id) == nil,
-      let type = media.type, apiService.normalizeMediaType(type) == "movie",
+    guard let apiService,
+      let origin = movieSubscriptionMappingOrigin(for: media, apiService: apiService),
       let resolution = tmdbResolution, !resolution.isNameRecognized,
-      resolution.origin == media.identity, resolution.target.type == "电影"
+      resolution.origin == origin, resolution.target.type == "电影"
     else { return nil }
     return resolution.target
   }
 
+  private func loadInitialDirectSubscription(for detail: MediaInfo) async {
+    _ = await refreshDirectSubscription(for: detail)
+    hasFinishedSharedMappingSubscriptionCheck = true
+  }
+
   func refreshDirectSubscription(for detail: MediaInfo, forceRefresh: Bool = false) async -> Bool {
+    // 页面已离场、任务已冻结：不再发起查询，迟到的结果也不写回。
+    guard !isFrozenForRemoval else { return false }
     guard let apiService else { return false }
     guard apiService.canAccess(.subscribe) else {
       isSubscribed = false
@@ -659,18 +810,23 @@ class MediaPreloadTask: ObservableObject {
       var subscribed = try await apiService.checkSubscription(
         media: detail, forceRefresh: forceRefresh
       )
-      if !subscribed, let target = mappedMovieTarget(for: detail) {
+      if !subscribed, !isFrozenForRemoval, let target = mappedMovieTarget(for: detail) {
         subscribed = try await apiService.checkSubscription(
           media: target, forceRefresh: forceRefresh, requireExactMovieIdentity: true
         )
       }
       try apiService.validateSessionSnapshot(snapshot)
+      // 查询在途时页面可能已经离场：不把结论写到退场画面上。
+      guard !isFrozenForRemoval else { return false }
       isSubscribed = subscribed
+      hasFinishedDirectSubscriptionCheck = true
       return true
     } catch is CancellationError {
+      hasFinishedDirectSubscriptionCheck = true
       return false
     } catch {
       Logger.error("[MediaPreloadTask] 检查订阅状态失败: \(error)")
+      hasFinishedDirectSubscriptionCheck = true
       return false
     }
   }
@@ -693,9 +849,14 @@ class MediaPreloadTask: ObservableObject {
 
   // MARK: - ⑤ TMDB 识别
 
+  private nonisolated static func canPreloadTMDBTarget(for media: MediaInfo) -> Bool {
+    MediaIdentifier.validNumericIdentifier(media.tmdb_id) == nil && media.canJumpToTMDB
+  }
+
   private func preloadTMDBTarget(using media: MediaInfo) async throws {
     guard let apiService else { throw CancellationError() }
-    defer { isTmdbRecognitionFinished = true }
+    // 页面已离场、任务被取消：不要写"识别结束"，退场里的 TMDB 按钮要停在转圈那一帧。
+    defer { if !Task.isCancelled { isTmdbRecognitionFinished = true } }
 
     do {
       if let target = try await MediaActionHandler.sharedTMDBTarget(
@@ -703,19 +864,30 @@ class MediaPreloadTask: ObservableObject {
         apiService: apiService
       ) {
         self.tmdbResolution = target
+        // 默认详情入口启用时，命中共享映射就把焦点候选切到 TMDB 目标，避免同时预载两份完整详情。
+        let candidate = self.partialMedia
+        if TMDBDetailOpenPolicy.decision(
+          for: candidate,
+          isEnabled: SystemViewModel.shouldDefaultOpenTMDBDetail,
+          hasRecognitionReporting: apiService.supportsTMDBRecognitionReporting
+        ) != .openSource,
+          TMDBDetailOpenPolicy.targetKeepsConfirmedSeason(target.target, for: candidate)
+        {
+          apiService.mediaPreloader.prepareTMDBTarget(target.target, for: candidate)
+        }
         return
       }
     } catch is CancellationError {
+      hasFinishedSharedMappingSubscriptionCheck = true
       throw CancellationError()
     } catch {
       Logger.error("[MediaPreloadTask] TMDB 共享映射查询失败: \(error)")
     }
 
     // 能按需查找的条目等打开详情后再查找，没有结果时才按名称识别；焦点预载不占后端的查找名额。
-    if MediaActionHandler.canMatchTMDB(for: media, apiService: apiService) {
-      isOpenedDetailTMDBPending = true
-      return
-    }
+    isOpenedDetailTMDBPending = MediaActionHandler.canMatchTMDB(for: media, apiService: apiService)
+    hasFinishedSharedMappingSubscriptionCheck = true
+    guard !isOpenedDetailTMDBPending else { return }
     // 插件等其他来源不静默识别，用户按下 TMDB 时再识别。
     guard MediaActionHandler.hasBuiltInTMDBConversion(for: media) else { return }
 
@@ -723,10 +895,13 @@ class MediaPreloadTask: ObservableObject {
     // 取消向上传播，避免取消后仍继续启动依赖任务（分季/订阅 fallback 补查）。
     let result: Int?
     do {
-      result = try await apiService.recognizeTmdbId(
+      result = try await apiService.cachedRecognizedTmdbId(
         title: media.title ?? "",
         year: media.year,
-        type: media.type
+        type: media.type,
+        originalTitle: media.original_title,
+        season: media.season,
+        origin: MediaRecognitionOrigin(media: media)
       )
     } catch is CancellationError {
       throw CancellationError()
@@ -741,13 +916,13 @@ class MediaPreloadTask: ObservableObject {
     _ result: Int?, for media: MediaInfo, season: Int?? = nil, apiService: APIService
   ) {
     guard let tmdbId = MediaIdentifier.validNumericIdentifier(result) else {
-      let query = RecognitionQuery(media)
+      let query = RecognitionQuery(media, season: season ?? media.season)
       unrecognizedQuery = query.title.isEmpty ? nil : query
       return
     }
     self.tmdbId = tmdbId
     if let target = MediaActionHandler.recognizedTMDBTarget(
-      for: media, tmdbId: tmdbId, season: season, apiService: apiService)
+      for: media, tmdbId: tmdbId, season: season)
     {
       tmdbResolution = target
     }
@@ -755,7 +930,7 @@ class MediaPreloadTask: ObservableObject {
 
   /// 由已打开的详情页启动，分季和订阅的首次加载不等待这个长请求。
   /// 按需查找没有结果（含失败）时按名称识别，结论与预载识别写法相同。
-  /// 被取消时保留待办，详情页再次显示时重新开始。
+  /// 离开页面被取消时保留待办，详情页再次显示时重新开始；同账号重登打断时按没有结果结束。
   func matchTMDBForOpenedDetail(_ detail: MediaInfo) async {
     guard let apiService, isOpenedDetailTMDBPending else { return }
     guard MediaIdentifier.validNumericIdentifier(detail.tmdb_id) == nil, detail.canJumpToTMDB else {
@@ -765,10 +940,7 @@ class MediaPreloadTask: ObservableObject {
 
     // 完整详情可能只返回整剧。来源与类型一致时保留卡片预读过的明确季号，映射按卡片的季查；
     // 名称识别仍用完整详情的片名和年份，卡片简称可能识别到另一部作品。
-    let keepsCardSeason =
-      detail.season == nil && partialMedia.season != nil
-      && detail.identity == partialMedia.identity && detail.type == partialMedia.type
-    let mappingMedia = keepsCardSeason ? partialMedia : detail
+    let mappingMedia = MediaActionHandler.mappingMedia(for: detail, card: partialMedia)
     let snapshot = apiService.sessionSnapshot()
     do {
       if let target = try await MediaActionHandler.mappedTMDBTarget(
@@ -777,28 +949,69 @@ class MediaPreloadTask: ObservableObject {
         try apiService.validateSessionSnapshot(snapshot)
         tmdbResolution = target
       } else {
-        let result = try await apiService.recognizeTmdbId(
-          title: detail.title ?? "", year: detail.year, type: detail.type)
+        let result = try await apiService.cachedRecognizedTmdbId(
+          title: detail.title ?? "", year: detail.year, type: detail.type,
+          originalTitle: detail.original_title, season: mappingMedia.season,
+          origin: MediaRecognitionOrigin(media: detail))
         try apiService.validateSessionSnapshot(snapshot)
         applyRecognition(
           result, for: detail, season: .some(mappingMedia.season), apiService: apiService)
       }
     } catch {
-      if error is CancellationError || Task.isCancelled { return }
-      // 失败不弹提示，用户按下 TMDB 时再识别一次。
-      Logger.error("[MediaPreloadTask] TMDB 识别失败: \(error)")
+      // 离开页面打断：保留待办，页面再次显示时任务重新开始。
+      if Task.isCancelled { return }
+      // 同账号重登打断的请求没人会重启（页面任务只按媒体 ID 重启），和失败一样按没有结果结束，
+      // 订阅按钮显示来源编号的查询结论；不写入任何结果，用户按下 TMDB 时再识别一次。
+      if !(error is CancellationError) {
+        // 失败不弹提示，用户按下 TMDB 时再识别一次。
+        Logger.error("[MediaPreloadTask] TMDB 识别失败: \(error)")
+      }
     }
+    // 补查标记和清除待办在同一步写入，订阅按钮不会在两者之间闪一下「订阅」。
+    let rechecksSubscription = isSubscribed != true && mappedMovieTarget(for: detail) != nil
+    isRecheckingMappedSubscription = rechecksSubscription
     isOpenedDetailTMDBPending = false
 
-    if isSubscribed != true, mappedMovieTarget(for: detail) != nil {
+    if rechecksSubscription {
       _ = await refreshDirectSubscription(for: detail)
+      isRecheckingMappedSubscription = false
     }
   }
 
   /// 已确认按 `media` 当前的片名、年份和类型识别不到。卡片用简称没识别到时，
   /// 完整详情的正式片名还要再识别一次。
-  func isTMDBUnrecognized(for media: MediaInfo) -> Bool {
-    unrecognizedQuery != nil && unrecognizedQuery == RecognitionQuery(media)
+  /// `season` 要和写下结论时用的季号一致：打开详情后的识别按 `MediaActionHandler.mappingMedia` 的季号记，
+  /// 完整详情自己常常没有季号。缺省用 `media` 自己的季号。
+  func isTMDBUnrecognized(for media: MediaInfo, season: Int?? = nil) -> Bool {
+    unrecognizedQuery != nil && unrecognizedQuery == RecognitionQuery(media, season: season ?? media.season)
+  }
+
+  #if TESTING
+    func setTMDBResolutionForTesting(_ resolution: TMDBTargetResolution?) {
+      tmdbResolution = resolution
+    }
+  #endif
+
+  /// 反向缓存记下这个来源不是某个 TMDB 条目：手里按片名识别出的同一个结果作废，
+  /// 下次按 TMDB 时重新识别（会排除它）。后端确认过的目标不动。
+  func discardRejectedNameRecognition(_ check: NameRecognitionCheck) {
+    guard MediaRecognitionOrigin(media: partialMedia) == check.origin
+      || fullDetail.flatMap(MediaRecognitionOrigin.init(media:)) == check.origin
+    else { return }
+    if let resolution = tmdbResolution {
+      guard resolution.isNameRecognized,
+        MediaIdentifier.validNumericIdentifier(resolution.target.tmdb_id) == check.target.id,
+        MediaTitleMatching.mediaKind(resolution.target.type) == check.target.type
+      else { return }
+    } else {
+      // 条目类型认不出时建不了目标，预载只记下了名称识别的编号（`applyRecognition`）：同样作废。
+      // 条目自己带 TMDB 编号的不是识别来的，不动。
+      guard MediaIdentifier.validNumericIdentifier(partialMedia.tmdb_id) == nil,
+        tmdbId == check.target.id
+      else { return }
+    }
+    tmdbResolution = nil
+    tmdbId = nil
   }
 
   /// 等预载和打开详情后的 TMDB 识别结束；调用方随后读取 `tmdbTarget` / `tmdbId`。
@@ -811,16 +1024,21 @@ class MediaPreloadTask: ObservableObject {
   }
 }
 
-/// 名称识别实际使用的参数，用来判断“没有匹配”的结论是否适用于另一份详情。
+/// 名称识别实际使用的参数（同 `APIService.cachedRecognizedTmdbId` 的输入），
+/// 用来判断“没有匹配”的结论是否适用于另一份详情。
 private struct RecognitionQuery: Equatable {
   let title: String
+  let originalTitle: String?
   let year: String?
   let type: String?
+  let season: Int?
 
-  init(_ media: MediaInfo) {
+  init(_ media: MediaInfo, season: Int?) {
     title = media.title?.trimmingCharacters(in: .whitespaces) ?? ""
+    originalTitle = trimmedNonEmpty([media.original_title])
     year = media.year
     type = media.type
+    self.season = season
   }
 }
 
@@ -934,6 +1152,13 @@ class MediaPreloader: ObservableObject {
   private var suppressedFocusCandidateKeys: [UUID: String] = [:]
   /// 详情页附带预载（如 TMDB 跳转目标），不占用焦点 candidateKey。
   private var auxiliaryPreloads: [UUID: Set<String>] = [:]
+  /// 焦点预载命中共享映射后，当前候选会从原来源切到 TMDB 目标；原来源任务随之释放，
+  /// 这个关系只跟随当前焦点候选，切换候选、入栈接管或释放时清掉。
+  private struct ConfirmedCandidateTarget {
+    let sourceKey: String
+    let target: MediaInfo
+  }
+  private var confirmedCandidateTarget: ConfirmedCandidateTarget?
   private static let legacyNavigationOwner = UUID()
   private var cancellables = Set<AnyCancellable>()
   private var subscriptionRefreshTask: Task<Void, Never>?
@@ -953,6 +1178,16 @@ class MediaPreloader: ObservableObject {
         }
       }
       .store(in: &cancellables)
+    // 名称识别核对出认错：拿着这个结果的预载任务丢掉它，返回来源页再按 TMDB 时重新识别。
+    NotificationCenter.default.publisher(for: .nameRecognitionRejected)
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] notification in
+        guard let self,
+          let check = NameRecognitionCheck(rejectionNotification: notification, from: self.apiService)
+        else { return }
+        for task in self.cache.values { task.discardRejectedNameRecognition(check) }
+      }
+      .store(in: &cancellables)
   }
 
   /// 会话结束时同步拆除：清空缓存并停止接收订阅变更通知。
@@ -964,7 +1199,9 @@ class MediaPreloader: ObservableObject {
   /// 获取已有预加载任务，或创建并启动新任务
   @discardableResult
   func preload(
-    for media: MediaInfo, startImmediately: Bool = true, preparedContent: TopShelfCachedContent? = nil
+    for media: MediaInfo, startImmediately: Bool = true,
+    preparedContent: TopShelfCachedContent? = nil,
+    mode: MediaPreloadStartMode = .full
   ) -> MediaPreloadTask {
     let key = media.id
     if let existing = cache[key] {
@@ -974,7 +1211,7 @@ class MediaPreloader: ObservableObject {
         cache.removeValue(forKey: key)
       } else {
         existing.installPreparedContentIfNeeded(preparedContent)
-        if startImmediately { existing.start() }
+        if startImmediately { existing.start(mode: mode) }
         return existing
       }
     }
@@ -989,7 +1226,7 @@ class MediaPreloader: ObservableObject {
       return task
     }
     cache[key] = task
-    if startImmediately { task.start() }
+    if startImmediately { task.start(mode: mode) }
 
     return task
   }
@@ -1002,7 +1239,9 @@ class MediaPreloader: ObservableObject {
   ) -> MediaPreloadTask? {
     guard media.shouldPreloadDetail else { return nil }
     replaceCandidate(with: media.id, stackID: stackID)
-    return preload(for: media)
+    let task = preload(for: media)
+    task.warmEntryPoster(media.imageURLs)
+    return task
   }
 
   /// 给当前详情页附带预载，不抢走推荐页焦点候选。
@@ -1021,6 +1260,40 @@ class MediaPreloader: ObservableObject {
       )
     }
     return task
+  }
+
+  /// 焦点预载命中共享映射时，把当前候选从原来源切到 TMDB 目标：先释放原来源的详情预载，
+  /// 再预载目标详情，避免同时加载两份完整详情。只有当前焦点候选才切换。
+  func prepareTMDBTarget(_ target: MediaInfo, for source: MediaInfo) {
+    let sourceKey = source.id
+    // 目标已被另一个导航栈持有：不切焦点候选，避免释放原来源预载后记录一条没有候选的关系。
+    guard sourceKey != target.id, candidateKey == sourceKey,
+      navigationOwners[target.id] == nil
+    else { return }
+
+    confirmedCandidateTarget = nil
+    let stackID = candidateStackID ?? Self.legacyNavigationOwner
+    replaceCandidate(with: target.id, stackID: stackID)
+    guard candidateKey == target.id else { return }
+    confirmedCandidateTarget = ConfirmedCandidateTarget(sourceKey: sourceKey, target: target)
+    _ = preload(for: target)
+  }
+
+  /// 点击默认详情入口时读取：优先当前预载任务，其次当前焦点候选的临时确认关系。
+  func confirmedTMDBTarget(for source: MediaInfo) -> MediaInfo? {
+    if let target = cache[source.id]?.backendConfirmedTMDBTarget {
+      return target
+    }
+    return switchedTMDBTarget(for: source)
+  }
+
+  /// 只有焦点预载真的把候选切到了 TMDB 目标时才返回；只查到共享映射不算。
+  /// 快捷订阅等“跟随当前预载目标”的入口用这个判断，避免读了映射却用未预载的目标。
+  func switchedTMDBTarget(for source: MediaInfo) -> MediaInfo? {
+    guard let confirmed = confirmedCandidateTarget, confirmed.sourceKey == source.id else {
+      return nil
+    }
+    return confirmed.target
   }
 
   func isFocusCandidate(_ key: String) -> Bool {
@@ -1052,12 +1325,19 @@ class MediaPreloader: ObservableObject {
     suppressedFocusCandidateKeys[stackID] == key
   }
 
+  /// 返回列表时抑制刚退出页面对应卡片的焦点预载。目标交接后
+  /// `releaseNavigation` 登记的是目标媒体，而列表上的卡片仍是来源媒体；用它补登来源 key。
+  func suppressFocusPreload(for media: MediaInfo, stackID: UUID) {
+    suppressedFocusCandidateKeys[stackID] = media.id
+  }
+
   /// 栈终态销毁后不会再回到原焦点，不保留其 Pop 抑制状态。
   func releaseStack(_ stackID: UUID) {
     suppressedFocusCandidateKeys.removeValue(forKey: stackID)
     if candidateStackID == stackID, let key = candidateKey {
       candidateKey = nil
       candidateStackID = nil
+      confirmedCandidateTarget = nil
       releaseTask(forKey: key, fallbackMedia: cache[key]?.partialMedia, size: UIScreen.main.bounds.size)
     }
   }
@@ -1066,12 +1346,14 @@ class MediaPreloader: ObservableObject {
   @discardableResult
   func acquireNavigation(
     for media: MediaInfo, owner: UUID, startImmediately: Bool = true,
-    preparedContent: TopShelfCachedContent? = nil
+    preparedContent: TopShelfCachedContent? = nil,
+    mode: MediaPreloadStartMode = .full
   ) -> MediaPreloadTask? {
     guard media.shouldPreloadDetail else { return nil }
     replaceCandidate(with: media.id)
     let task = preload(
-      for: media, startImmediately: startImmediately, preparedContent: preparedContent
+      for: media, startImmediately: startImmediately, preparedContent: preparedContent,
+      mode: mode
     )
     pin(key: media.id, owner: owner)
     return task
@@ -1106,6 +1388,7 @@ class MediaPreloader: ObservableObject {
     let previousCandidate = candidateKey
     candidateKey = nil
     candidateStackID = nil
+    confirmedCandidateTarget = nil
     if let previousCandidate, previousCandidate != key {
       releaseTask(
         forKey: previousCandidate,
@@ -1135,6 +1418,31 @@ class MediaPreloader: ObservableObject {
     setHeroPresented(false, for: media, owner: owner, size: size, imageCache: imageCache)
     unpin(key: key, owner: owner)
     suppressedFocusCandidateKeys[stackID] = key
+    if let confirmed = confirmedCandidateTarget,
+      confirmed.target.id == key || confirmed.sourceKey == key
+    {
+      confirmedCandidateTarget = nil
+    }
+    releaseAuxiliaryPreloads(ownedBy: owner, size: size, imageCache: imageCache)
+    releaseTask(forKey: key, fallbackMedia: media, size: size, imageCache: imageCache)
+  }
+
+  /// 默认详情入口在推入后确认到 TMDB 目标：把 owner 从来源任务移到目标。
+  /// 这不是返回列表，所以不登记 Pop 焦点抑制；owner 的 auxiliary 预载一并释放。
+  func releaseReplacedNavigation(
+    for media: MediaInfo,
+    owner: UUID,
+    size: CGSize,
+    imageCache: ImageCache = .default
+  ) {
+    let key = media.id
+    setHeroPresented(false, for: media, owner: owner, size: size, imageCache: imageCache)
+    unpin(key: key, owner: owner)
+    if let confirmed = confirmedCandidateTarget,
+      confirmed.target.id == key || confirmed.sourceKey == key
+    {
+      confirmedCandidateTarget = nil
+    }
     releaseAuxiliaryPreloads(ownedBy: owner, size: size, imageCache: imageCache)
     releaseTask(forKey: key, fallbackMedia: media, size: size, imageCache: imageCache)
   }
@@ -1197,6 +1505,7 @@ class MediaPreloader: ObservableObject {
     presentedHeroKeyByOwner.removeAll()
     presentedHeroDetailByOwner.removeAll()
     auxiliaryPreloads.removeAll()
+    confirmedCandidateTarget = nil
     suppressedFocusCandidateKeys.removeAll()
   }
 
@@ -1239,6 +1548,7 @@ class MediaPreloader: ObservableObject {
     let previousKey = candidateKey
     candidateKey = navigationOwners[key] == nil ? key : nil
     candidateStackID = candidateKey == nil ? nil : stackID
+    confirmedCandidateTarget = nil
     if let previousKey {
       releaseTask(
         forKey: previousKey,
@@ -1247,6 +1557,7 @@ class MediaPreloader: ObservableObject {
       )
     }
   }
+
 
   private func releaseAuxiliaryPreloads(
     ownedBy owner: UUID,
@@ -1322,6 +1633,8 @@ class MediaPreloader: ObservableObject {
   ) {
     guard !isTaskRetained(key) else { return }
     let task = cache.removeValue(forKey: key)
+    // 页面移除后转场里还会渲染：先冻结按钮的等待态，再让取消去落定查询状态。
+    task?.freezeDirectSubscriptionStatusPendingForRemoval()
     let detail = task?.fullDetail ?? fallbackMedia ?? task?.partialMedia
     task?.cancel()
 

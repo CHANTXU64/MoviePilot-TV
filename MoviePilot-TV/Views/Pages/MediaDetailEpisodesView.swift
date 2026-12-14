@@ -22,6 +22,10 @@ struct MediaDetailEpisodesView: View {
   /// 第一页底部只露出卡片：本行是第二页首行时，行头在翻到第二页后才出现，与其他行一致。
   let showsHeader: Bool
   let onExpand: (MediaEpisodeGridRequest) -> Void
+  /// 当前季变化时通知详情页：豆瓣评论和豆瓣推荐要按新季重新解析。
+  var onSeasonChange: ((Int?) -> Void)? = nil
+  /// 本行是否报不出默认顺序的季号（见 `EpisodeBrowser.cannotReportSeason`）：详情页据此决定豆瓣按钮还等不等季号。
+  var onCannotReportSeasonChange: ((Bool) -> Void)? = nil
 
   var body: some View {
     if let subscriptionSeasons {
@@ -50,7 +54,9 @@ struct MediaDetailEpisodesView: View {
       rowHint: rowHint,
       panelRequest: panelRequest,
       defaultSeasons: defaultSeasons,
-      showDefaultSeasons: showDefaultSeasons
+      showDefaultSeasons: showDefaultSeasons,
+      onSeasonChange: onSeasonChange,
+      onCannotReportSeasonChange: onCannotReportSeasonChange
     )
   }
 }
@@ -133,6 +139,54 @@ private enum EpisodeRowFocus: Hashable {
   case episode(MoviePilotEpisode.ID)
 }
 
+/// 行头右侧的控件。
+private enum EpisodeHeaderControl: Hashable {
+  case page, seasonRetry, availabilityRetry, group, expand
+}
+
+/// 集行行头的焦点入口规则。
+enum EpisodeShelfHeader {
+  /// 行头左边画不画选季按钮：没有季号或只有一季时只有文字标题。
+  static func showsSeasonControls(seasonNumber: Int?, seasonCount: Int) -> Bool {
+    seasonNumber != nil && seasonCount > 1
+  }
+
+  /// 移进这一行时要不要跳过行头：左边没有选季控件、右边却确实有可聚焦控件时才跳。
+  /// 行头只有文字标题时本来就直接进卡片，不用跳。
+  static func redirectsFocusDown(seasonNumber: Int?, seasonCount: Int, hasHeaderControls: Bool) -> Bool {
+    hasHeaderControls && !showsSeasonControls(seasonNumber: seasonNumber, seasonCount: seasonCount)
+  }
+
+  /// 观看进度带来的新停靠提示，只在用户还没碰本行时采用：焦点停在卡片、选季或行头按钮上，
+  /// 或用户已经选过季，横排都不跟着移动。
+  static func adoptsRowHint(
+    _ hint: EpisodeRowHint?, applied: EpisodeRowHint?,
+    focusesCard: Bool, focusesSeason: Bool, focusesHeaderControl: Bool, hasSelectedSeason: Bool
+  ) -> Bool {
+    hint != applied && !focusesCard && !focusesSeason && !focusesHeaderControl && !hasSelectedSeason
+  }
+
+  struct RowID: Hashable {
+    let groupID: String?
+    let firstEpisodeID: MoviePilotEpisode.ID?
+  }
+
+  struct Anchor: Equatable {
+    let rowID: RowID
+    let episodeID: MoviePilotEpisode.ID
+  }
+
+  /// 先用当前横排的锚点，再用观看提示。目标不在本页就停在第一集。
+  static func entryTarget(
+    rowID: RowID, anchor: Anchor?, hintedID: MoviePilotEpisode.ID?, page: ArraySlice<MoviePilotEpisode>
+  ) -> MoviePilotEpisode.ID? {
+    let currentAnchor = anchor?.rowID == rowID ? anchor?.episodeID : nil
+    let preferredID = currentAnchor ?? hintedID
+    if let preferredID, page.contains(where: { $0.id == preferredID }) { return preferredID }
+    return page.first?.id
+  }
+}
+
 private struct SeasonOption: Identifiable {
   let id: Int
   let title: String
@@ -175,6 +229,10 @@ private struct EpisodeBrowser: View {
   var defaultSeasons: [TmdbSeason]? = nil
   /// 切回默认分季（不选剧集组）：`panelRequest` 指的是默认顺序里的集，选着剧集组时先切回来。
   var showDefaultSeasons: (() -> Void)? = nil
+  /// 当前季变化时通知外面（详情页用它重新解析豆瓣条目）。
+  var onSeasonChange: ((Int?) -> Void)? = nil
+  /// `cannotReportSeason` 变化时通知外面。
+  var onCannotReportSeasonChange: ((Bool) -> Void)? = nil
 
   @State private var storedGroup = GroupState(id: nil)
   /// 等集列表到了再打开面板的那一集。
@@ -185,6 +243,9 @@ private struct EpisodeBrowser: View {
   @State private var appliedHint: EpisodeRowHint?
   @FocusState private var focus: EpisodeRowFocus?
   @FocusState private var focusedSeason: Int?
+  @FocusState private var focusedHeaderControl: EpisodeHeaderControl?
+  /// 横排上报的浏览位置，绑定到对应的剧集组和页首集。
+  @State private var rowAnchor: EpisodeShelfHeader.Anchor?
   /// 这一行的实例身份。同一部剧的货架行和展开的剧集页是两个实例，焦点只能交回起播的那一个。
   @State private var focusOwnerID = UUID()
   /// 播放结束后等着补写焦点的那一集（见 `playbackFocusReturn`）。
@@ -195,6 +256,8 @@ private struct EpisodeBrowser: View {
   @State private var afterPanelDismiss: (() -> Void)?
   /// 按下「试看」到服务给出结果之间的集（试看键），期间再按不重复发起。
   @State private var startingTrials: Set<String> = []
+  /// 试看时发现自动添加的试看规则组被删了，弹窗说明一次。
+  @State private var showsTrialGroupDeletedAlert = false
   /// 按下「取消试看」到服务给出结果之间的试看订阅。
   @State private var cancellingTrials: Set<Int> = []
 
@@ -276,6 +339,18 @@ private struct EpisodeBrowser: View {
       return MediaDetailEpisodeSeasons.selectable(catalog.seasonsByGroup[groupID] ?? [])
     }
     return defaultSeasons ?? group.loadedSeasons ?? detailSeasons
+  }
+
+  /// 本行报不出默认顺序的季号：选着剧集组，或季目录已有结论（读完或读失败）却没有一季可选。
+  /// 季目录还在读、或会话未就绪还没开始读时不算，之后仍可能报上来。
+  private var cannotReportSeason: Bool {
+    guard groupID == nil else { return true }
+    guard seasonNumber == nil else { return false }
+    guard needsSeasonLookup else { return true }
+    switch group.seasonLoad {
+    case .loaded, .failed: return true
+    case .loading, nil: return false
+    }
   }
 
   private var defaultMenuSeasons: [TmdbSeason]? {
@@ -388,6 +463,40 @@ private struct EpisodeBrowser: View {
     return visibleEpisodes(episodes).first?.id
   }
 
+  /// 行头左边只有文字标题、右边却有按钮时，从上方下移跳过行头，直接落到集卡片。
+  private var skipsHeaderOnFocusDown: Bool {
+    EpisodeShelfHeader.redirectsFocusDown(
+      seasonNumber: seasonNumber, seasonCount: seasonOptions.count,
+      hasHeaderControls: hasFocusableHeaderControls)
+  }
+
+  /// 行头右边是否真有可聚焦控件；条件与行头渲染共用，门禁和画面不会不一致。
+  private var hasFocusableHeaderControls: Bool {
+    showsEpisodePagePicker || showsSupplementalSeasonRetry || showsAvailabilityRetry
+      || groupMenu?.isVisible == true || showsExpandButton
+  }
+
+  private var showsEpisodePagePicker: Bool {
+    guard seasonNumber != nil, case .episodes(let episodes) = rowContent else { return false }
+    return episodes.count > layout.episodePageSize
+  }
+
+  private var showsAvailabilityRetry: Bool {
+    guard let seasonNumber, let state = currentAvailability(season: seasonNumber) else { return false }
+    return state.results?.values.contains(where: { if case .failed = $0 { true } else { false } }) == true
+  }
+
+  private func shelfRowID(for page: ArraySlice<MoviePilotEpisode>) -> EpisodeShelfHeader.RowID {
+    EpisodeShelfHeader.RowID(groupID: groupID, firstEpisodeID: page.first?.id)
+  }
+
+  private var headerEntryEpisodeID: MoviePilotEpisode.ID? {
+    guard case .episodes(let episodes) = rowContent else { return nil }
+    let page = visibleEpisodes(episodes)
+    return EpisodeShelfHeader.entryTarget(
+      rowID: shelfRowID(for: page), anchor: rowAnchor, hintedID: hintedEpisode?.id, page: page)
+  }
+
   private func episodePage(count: Int, season: Int) -> Range<Int> {
     let hintedOffset = hintedEpisode.flatMap { $0.seasonNumber == season ? $0.index : nil }
     let initialOffset = season == initialSeason ? initialEpisodeOffset : hintedOffset
@@ -420,6 +529,9 @@ private struct EpisodeBrowser: View {
   var body: some View {
     let session = apiService.sessionSnapshot()
     let requestedSeason = seasonNumber
+    // 选着自定义剧集组时 seasonNumber 是组内序号，不是豆瓣季号：这时报 nil（详情页会忽略），
+    // 切回默认编排时 nil → 真实季号会再触发一次，即使季号数字没变也不会漏报。
+    let reportedSeason = groupID == nil ? requestedSeason : nil
     let availabilityRequest = allowsRequests ? makeAvailabilityRequest(session: session) : nil
     Group {
       switch layout {
@@ -436,6 +548,14 @@ private struct EpisodeBrowser: View {
             .zIndex(2)
         }
         .focusLiftRow(cardImageSize: EpisodeCardLayout.stillSize)
+        // 行头左边只有文字标题、右边只有按钮时，焦点从别的行移进来直接落到入口那一集，
+        // 不停在右侧按钮上（否则再下移会落到按钮正下方的那一集）。行内移动不受影响，往上照常能到行头按钮。
+        // 行头没显示（第二页首行在第一页底部预露）时没有按钮要躲，照常落到正下方的卡片。
+        // 用系统的默认焦点而不是落地后再用代码转交：代码转交会让系统在页面按行滚动之后再补滚一次，把它盖掉。
+        .defaultFocus(
+          $focus,
+          showsHeader && skipsHeaderOnFocusDown ? headerEntryEpisodeID.map { .episode($0) } : nil,
+          priority: .userInitiated)
       }
     }
     .task(id: allowsRequests && needsSeasonLookup
@@ -455,12 +575,39 @@ private struct EpisodeBrowser: View {
     .task(id: availabilityRequest) {
       await loadAvailability(availabilityRequest)
     }
-    .task(id: allowsRequests ? polledTrialRequest?.key : nil) {
-      guard allowsRequests, let request = polledTrialRequest else { return }
-      await trial.poll(request)
+    // 一集一个刷新任务：一集开始或结束试看时，别的集的刷新不会被取消重来。
+    .background {
+      ForEach(allowsRequests ? polledTrialRequests : [], id: \.key) { request in
+        TrialPollTask(request: request, service: trial)
+      }
+    }
+    // initial: 首帧也要上报：导航季号在季目录里不存在时，剧集行会回退到实际存在的季，
+    // 只在「变化」时上报会让豆瓣解析继续用那个失效的导航季。
+    .onChange(of: reportedSeason, initial: true) { _, newSeason in
+      onSeasonChange?(newSeason)
+    }
+    .onChange(of: cannotReportSeason, initial: true) { _, cannotReport in
+      onCannotReportSeasonChange?(cannotReport)
     }
     .sheet(item: $panelEpisode, onDismiss: runAfterPanelDismiss) { episode in
       panel(for: episode)
+    }
+    .alert(EpisodeTrialFilterProvisioning.Notice.deletedTitle, isPresented: $showsTrialGroupDeletedAlert) {
+      // 用户自己关掉才算提示过（Menu 键走取消按钮）；页面离开、被外部跳转关掉的，下次试看再说明。
+      Button("好", role: .cancel) { trial.markFilterGroupDeletedNoticed() }
+    } message: {
+      Text(
+        EpisodeTrialFilterProvisioning.Notice.deletedAlert(
+          hasOtherGroups: trial.rule.filterGroups?.contains { $0 != EpisodeTrialFilterProvisioning.groupName } == true))
+    }
+    // 试看的集入库时整季重读一次：同一个资源包可能把邻集也一起入了库，服务器上的时长也要补上。
+    // 试看刚确认入库时已经强制重读过集索引，这里读缓存即可；重读后试看的进度交给 `libraryRechecked` 处理。
+    .onChange(of: readyTrials) { old, new in
+      // 换季、换剧集组或集列表刚加载完时，这一季的读取本来就会开始，不另外重读。
+      guard new.season == old.season, new.groupID == old.groupID, let oldKeys = old.keys, let newKeys = new.keys,
+        !newKeys.isSubset(of: oldKeys)
+      else { return }
+      group.availabilityUpdates += 1
     }
     .onReceive(apiService.sessionScope.playbackCoordinator.evidenceUpdates) { updated in
       guard updated == tmdbID else { return }
@@ -475,6 +622,7 @@ private struct EpisodeBrowser: View {
       afterPanelDismiss = nil
       pendingPanel = nil
       panelEpisode = nil
+      showsTrialGroupDeletedAlert = false
     }
     // 焦点停在状态卡上时集列表到了：交给第一集，状态卡被移除时焦点不会跳出本行。
     .onChange(of: firstEpisodeID) { _, firstID in
@@ -491,6 +639,7 @@ private struct EpisodeBrowser: View {
       openPanel(request.hint)
     }
     .onChange(of: groupID) { _, id in
+      if let rowAnchor, rowAnchor.rowID.groupID != id { self.rowAnchor = nil }
       guard id == nil, let hint = panelAfterGroupReset else {
         panelAfterGroupReset = nil
         return
@@ -504,7 +653,11 @@ private struct EpisodeBrowser: View {
       if unreachable { pendingPanel = nil }
     }
     .onChange(of: rowHint, initial: true) { _, hint in
-      guard hint != appliedHint, focus == nil, focusedSeason == nil, group.selectedSeason == nil else { return }
+      guard
+        EpisodeShelfHeader.adoptsRowHint(
+          hint, applied: appliedHint, focusesCard: focus != nil, focusesSeason: focusedSeason != nil,
+          focusesHeaderControl: focusedHeaderControl != nil, hasSelectedSeason: group.selectedSeason != nil)
+      else { return }
       appliedHint = hint
     }
     // 起播的那一集：盖播放器前交回焦点，准备期取消时补写回来。
@@ -523,13 +676,16 @@ private struct EpisodeBrowser: View {
   private var shelfHeader: some View {
     HStack(spacing: 20) {
       shelfSeasonSelector
-        .focusLiftHeaderPart()
       Spacer(minLength: 0)
       HStack(spacing: 20) {
         episodePagePicker
+          .focused($focusedHeaderControl, equals: .page)
         supplementalSeasonRetry
+          .focused($focusedHeaderControl, equals: .seasonRetry)
         availabilityRetry
+          .focused($focusedHeaderControl, equals: .availabilityRetry)
         groupMenu?.control(defaultSeasons: defaultMenuSeasons)
+          .focused($focusedHeaderControl, equals: .group)
         if case .shelf(_, let onExpand) = layout, showsExpandButton {
           Button("展开") {
             onExpand(MediaEpisodeGridRequest(
@@ -539,9 +695,9 @@ private struct EpisodeBrowser: View {
             ))
           }
           .accessibilityLabel("展开剧集")
+          .focused($focusedHeaderControl, equals: .expand)
         }
       }
-      .focusLiftHeaderPart()
     }
     .font(.callout)
     .padding(.horizontal, 81)
@@ -579,9 +735,7 @@ private struct EpisodeBrowser: View {
   /// 具体原因在单集面板里。
   @ViewBuilder
   private var availabilityRetry: some View {
-    if let seasonNumber, let state = currentAvailability(season: seasonNumber),
-      state.results?.values.contains(where: { if case .failed = $0 { true } else { false } }) == true
-    {
+    if showsAvailabilityRetry, let seasonNumber {
       Button("重试播放状态", systemImage: AppSymbol.warning) {
         retryAvailability(season: seasonNumber)
       }
@@ -592,10 +746,14 @@ private struct EpisodeBrowser: View {
   @ViewBuilder
   private var shelfSeasonSelector: some View {
     let options = seasonOptions
-    if let seasonNumber, options.count > 1 {
+    if let seasonNumber,
+      EpisodeShelfHeader.showsSeasonControls(seasonNumber: seasonNumber, seasonCount: options.count)
+    {
       seasonControls(options, selection: seasonNumber, showsMenuTitle: true)
     } else {
+      // 只有独立标题才上移；菜单变体里「剧集」紧贴选季按钮，一起留在原位才不会错位。
       sectionTitle(options.first?.title ?? "剧集")
+        .focusLiftHeaderPart()
     }
   }
 
@@ -645,9 +803,7 @@ private struct EpisodeBrowser: View {
 
   @ViewBuilder
   private var episodePagePicker: some View {
-    if let seasonNumber, case .episodes(let episodes) = rowContent,
-      episodes.count > layout.episodePageSize
-    {
+    if showsEpisodePagePicker, let seasonNumber, case .episodes(let episodes) = rowContent {
       let page = episodePage(count: episodes.count, season: seasonNumber)
       ShelfMenuPicker(
         title: "集数范围",
@@ -695,14 +851,21 @@ private struct EpisodeBrowser: View {
     switch rowContent {
     case .episodes(let episodes):
       let page = visibleEpisodes(episodes)
+      let rowID = shelfRowID(for: page)
       let focusedID: MoviePilotEpisode.ID? = if case .episode(let id) = focus { id } else { nil }
       EpisodeShelfRow(
-        episodes: page, focusedEpisodeID: focusedID, scrollTargetID: hintedEpisode?.id
+        episodes: page, focusedEpisodeID: focusedID, scrollTargetID: hintedEpisode?.id,
+        onAnchorChange: { episodeID in
+          if let episodeID {
+            rowAnchor = EpisodeShelfHeader.Anchor(rowID: rowID, episodeID: episodeID)
+          } else if rowAnchor?.rowID == rowID {
+            rowAnchor = nil
+          }
+        }
       ) { episode, loadsImage in
         episodeCard(episode, stillSize: EpisodeCardLayout.stillSize, loadsImage: loadsImage)
       }
-      .id(page.first?.id)
-      .id(groupID)
+      .id(rowID)
     case .status(let status, let retry):
       statusRow(status, retry: retry, stillSize: EpisodeCardLayout.stillSize)
         .padding(.horizontal, 81)
@@ -783,15 +946,31 @@ private struct EpisodeBrowser: View {
     source.context(media: media, episodeGroup: groupID, seasons: seasons.compactMap(\.season_number))
   }
 
-  /// 这一季里正在试看的那一集。本行显示着时由本行按页面的间隔刷新它的进度（见 `EpisodeTrialService.poll`），
-  /// 卡片正中的进度跟得上；单集面板开着这一集时由面板刷新，不重复请求。
-  private var polledTrialRequest: EpisodeTrialRequest? {
-    guard let seasonNumber, case .loaded(let episodes) = group.episodeStates[seasonNumber],
-      let episode = episodes.first(where: {
-        $0.id != panelEpisode?.id && entry(for: $0)?.trial.isInProgress == true
-      })
-    else { return nil }
-    return trialRequest(for: episode)
+  /// 这一季里正在试看的集：试看订阅下载提交后就删掉了，同一季可以有几集同时在下载、整理。
+  /// 本行显示着时由本行按页面的间隔刷新它们的进度（见 `EpisodeTrialService.poll`），卡片正中的进度跟得上，
+  /// 入库时也不会在用户看着这一季时弹离页提示；单集面板开着的那一集由面板刷新，不重复请求。
+  private var polledTrialRequests: [EpisodeTrialRequest] {
+    guard let seasonNumber, case .loaded(let episodes) = group.episodeStates[seasonNumber] else { return [] }
+    var keys = Set<String>()
+    // TMDB 偶尔重复给同一集：按试看的键去重，ForEach 的标识不能重复。
+    return episodes.filter { $0.id != panelEpisode?.id && entry(for: $0)?.trial.isInProgress == true }
+      .compactMap(trialRequest(for:))
+      .filter { keys.insert($0.key).inserted }
+  }
+
+  /// 当前这一季里试看已经入库的集。集列表还没加载好时 `keys` 为 nil。
+  private var readyTrials: ReadyTrials {
+    guard let seasonNumber, case .loaded(let episodes) = group.episodeStates[seasonNumber] else {
+      return ReadyTrials(season: seasonNumber, groupID: groupID, keys: nil)
+    }
+    return ReadyTrials(
+      season: seasonNumber, groupID: groupID, keys: trial.readyEpisodes(among: episodes.compactMap(trialKey(for:))))
+  }
+
+  private struct ReadyTrials: Equatable {
+    let season: Int?
+    let groupID: String?
+    let keys: Set<String>?
   }
 
   private func trialRequest(for episode: MoviePilotEpisode) -> EpisodeTrialRequest? {
@@ -809,17 +988,17 @@ private struct EpisodeBrowser: View {
     let state = currentAvailability(season: episode.seasonNumber)
     if state?.isOffered == false { return nil }
     var snapshot = EpisodeTrialSnapshot()
-    var block: EpisodeTrialBlock? = .unsupported
+    // 账号和版本的限制先说：换哪一集都一样，用户要知道缺的是什么。
+    let accountReason = EpisodeTrialAvailability.unavailableReason(
+      canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
+      backendVersion: apiService.settings?.BACKEND_VERSION)
+    var block: EpisodeTrialBlock? = .unsupported(accountReason ?? EpisodeTrialAvailability.missingIdentityMessage)
     if let key = trialKey(for: episode) {
       let seasonKey = EpisodeTrialRequest.seasonKey(
         tmdbID: tmdbID, season: episode.seasonNumber, episodeGroup: groupID)
       snapshot = trial.snapshot(key: key, seasonKey: seasonKey)
       snapshot.isStarting = startingTrials.contains(key)
-      if media.identity != nil,
-        EpisodeTrialAvailability.isAvailable(
-          canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-          backendVersion: apiService.settings?.BACKEND_VERSION)
-      {
+      if accountReason == nil, media.identity != nil {
         block = EpisodeEntry.notAiredDate(episode.airDate).map(EpisodeTrialBlock.notAired)
       }
     }
@@ -869,6 +1048,7 @@ private struct EpisodeBrowser: View {
       startTrial(episode)
     case .cancelTrial(let id): cancelTrial(id)
     case .recheck: retryAvailability(season: episode.seasonNumber)
+    case .trialUnavailable: break
     }
   }
 
@@ -902,6 +1082,11 @@ private struct EpisodeBrowser: View {
     Task { @MainActor in
       let result = await service.start(request)
       startingTrials.remove(request.key)
+      if service.needsFilterGroupDeletedNotice(for: request.key), apiService.isSessionUnchanged(from: session),
+        panelEpisode == nil
+      {
+        showsTrialGroupDeletedAlert = true
+      }
       // 创建没确认时卡片上不再显示试看中（服务不跟它），说明可以重新试看。
       let unconfirmed = service.snapshot(key: request.key, seasonKey: request.seasonKey).isSubmissionUnconfirmed
       guard apiService.isSessionUnchanged(from: session), panelEpisode?.id != episode.id,
@@ -1062,11 +1247,23 @@ enum MediaDetailEpisodeSeasons {
     return MediaIdentifier.validNumericIdentifier(media.tmdb_id)
   }
 
+  /// 打开详情时剧集行先选哪一季。所有入口（卡片、Top Shelf 深链、跳转目标）和焦点预载共用这条规则：
+  /// 路由媒体是同一部 TMDB 剧集时，先用映射或识别给出的选季提示；没有提示就用它自带的季号，
+  /// TMDB 主身份的季号本身就是 TMDB 季。完整详情通常不带季号，所以要从路由媒体取。
+  /// 其他主来源的季号是来源季，不能直接当 TMDB 季，只有映射确认后写进提示的才用。
   static func navigationSeason(for detail: MediaInfo, routeMedia: MediaInfo) -> Int? {
-    guard let season = routeMedia.tmdbSeasonHint, season >= 0,
-      let detailID = tmdbID(for: detail), detailID == tmdbID(for: routeMedia)
+    guard let routeID = tmdbID(for: routeMedia), routeID == tmdbID(for: detail),
+      let season = routeMedia.tmdbSeasonHint ?? routeMedia.season, season >= 0
     else { return nil }
     return season
+  }
+
+  /// 打开详情时剧集行先选哪一季。
+  ///
+  /// 只使用映射确认/导航给出的 TMDB 季；没有确认季时不拿来源卡片的季猜 TMDB 季。
+  /// 来源季 ≥ 2 的卡片需要等后端确认（见 `MediaDetailViewModel`）后再按确认季使用。
+  static func initialSeason(for detail: MediaInfo, routeMedia: MediaInfo) -> Int? {
+    navigationSeason(for: detail, routeMedia: routeMedia)
   }
 
   static func needsLookup(_ seasons: [TmdbSeason], media: MediaInfo) -> Bool {
@@ -1181,8 +1378,12 @@ private struct EpisodeShelfRow<Card: View>: View {
   /// 本行没有焦点时要滚到最左边的那一集（看过的剧接着看的那一集）。只滚动，不移动焦点。
   /// 图片按它为中心加载，前面的集先不下载。
   var scrollTargetID: MoviePilotEpisode.ID? = nil
+  /// 本行当前看着的那一集变了：聚焦过的那一集，或焦点离开期间被「接着看」重新滚到的那一集。
+  /// 它就是惰性横排渲染窗口的中心，行容器据此决定跳过行头后停在哪一集，不会写一个没渲染的卡。
+  var onAnchorChange: ((MoviePilotEpisode.ID?) -> Void)? = nil
   @ViewBuilder let card: (MoviePilotEpisode, Bool) -> Card
   private var memoryOptimization = MemoryOptimizationSettings()
+  /// 跟着本横排的身份走：换页、换剧集组时横排重建、滚回开头，锚点随之清空，不沿用上一次浏览的位置。
   @State private var imageAnchorID: MoviePilotEpisode.ID?
 
   var body: some View {
@@ -1208,6 +1409,8 @@ private struct EpisodeShelfRow<Card: View>: View {
     .onChange(of: focusedEpisodeID, initial: true) { _, id in
       if let id { imageAnchorID = id }
     }
+    // 重建时首次上报的是清空后的值，行容器的副本不会留着上一个横排的位置。
+    .onChange(of: imageAnchorID, initial: true) { _, id in onAnchorChange?(id) }
     .onChange(of: scrollTargetID, initial: true) { _, id in
       // 只在要停的那一集变了（观看进度到了、刷新了）时滚一次；用户自己翻过本行、焦点离开后不再拉回去。
       guard let id, focusedEpisodeID == nil else { return }
@@ -1271,6 +1474,19 @@ private struct EpisodeCard: View {
         Button(action.title) { onMenuAction(action) }
       }
     }
+  }
+}
+
+/// 页面显示期间刷新一集的试看进度（见 `EpisodeTrialService.poll`）。不占位置、不能聚焦，只承载任务的生命周期。
+private struct TrialPollTask: View {
+  let request: EpisodeTrialRequest
+  let service: EpisodeTrialService
+
+  var body: some View {
+    Color.clear
+      .frame(width: 0, height: 0)
+      .accessibilityHidden(true)
+      .task { await service.poll(request) }
   }
 }
 

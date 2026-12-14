@@ -196,6 +196,50 @@ final class MediaMetadataTextTests: XCTestCase {
     XCTAssertTrue(MediaMetadataText.secondaryLine(for: bothBlank).isEmpty)
   }
 
+  // MARK: - 来源
+
+  /// 来源排在第二行最前：内置来源用通用叫法，大小写和 `tmdb` 别名都认。
+  func testSecondaryLineLeadsWithBuiltinSourceTitle() throws {
+    let cases: [(String, String)] = [
+      ("themoviedb", "TMDB"), ("TMDB", "TMDB"), (" douban ", "豆瓣"),
+      ("bangumi", "Bangumi"), ("AniList", "AniList"),
+    ]
+    for (source, title) in cases {
+      let detail = try media(#"{"source":"\#(source)","year":"2024"}"#)
+      XCTAssertEqual(MediaMetadataText.secondaryLine(for: detail), [title, "2024"], source)
+    }
+  }
+
+  /// 插件来源没有内置名称，显示后端给的原始标识。
+  func testSecondaryLineShowsPluginSourceIdentifier() throws {
+    let detail = try media(#"{"source":"MyPluginSource","year":"2024"}"#)
+    XCTAssertEqual(MediaMetadataText.secondaryLine(for: detail), ["MyPluginSource", "2024"])
+  }
+
+  /// 完整详情没带来源时用入口条目的来源；两边都没有就不显示，其余内容不受影响。
+  func testSecondaryLineSourceFallsBackToRouteSource() throws {
+    let detail = try media(#"{"source":"  ","year":"2024"}"#)
+    XCTAssertEqual(
+      MediaMetadataText.secondaryLine(for: detail, fallbackSource: "douban"), ["豆瓣", "2024"])
+    XCTAssertEqual(MediaMetadataText.secondaryLine(for: detail, fallbackSource: nil), ["2024"])
+
+    let ownSource = try media(#"{"source":"themoviedb","year":"2024"}"#)
+    XCTAssertEqual(
+      MediaMetadataText.secondaryLine(for: ownSource, fallbackSource: "douban"), ["TMDB", "2024"],
+      "条目自己带了来源就以它为准")
+  }
+
+  /// 入口只有 `mediaid_prefix` 的插件条目：详情按这个来源请求，回包没带 `source` 时仍标出来源。
+  func testDetailRouteSourceUsesResolvedIdentity() throws {
+    let route = MediaInfo(mediaid_prefix: "custom", media_id: "42", title: "插件条目", type: "电影")
+    let detail = try media(#"{"title":"插件条目","year":"2024"}"#)
+    let viewModel = MediaDetailViewModel(
+      detail: detail, routeMedia: route, apiService: APIService.isolatedTestingInstance())
+    XCTAssertEqual(
+      MediaMetadataText.secondaryLine(for: detail, fallbackSource: viewModel.routeSource),
+      ["custom", "2024"])
+  }
+
   // MARK: - 端到端：敌意载荷下两行都不得出现悬空分隔符
 
   func testHostilePayloadProducesNoDanglingSeparator() throws {

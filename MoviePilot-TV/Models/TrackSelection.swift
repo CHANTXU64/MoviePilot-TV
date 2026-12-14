@@ -1,0 +1,155 @@
+import Foundation
+
+nonisolated struct LoadPreferences: Equatable, Sendable {
+  var audioLanguages: [String] = []
+  var subtitleLanguages: [String] = []
+  var audioSourceStreamIndex: Int32?
+}
+
+/// 一个条目一次载入的输入。起播前只用服务器数据，载入后只在引擎实际能选的轨道中决策。
+nonisolated struct TrackSelectionPolicy: Sendable {
+  var source: ServerMediaSource?
+  var settings = TrackSettings()
+  var memory = TrackMemory()
+
+  struct SubtitleDecision: Equatable {
+    let id: Int?
+    let mode: TrackSettings.Mode
+    var filterImages = false
+
+    static let off = SubtitleDecision(id: nil, mode: .off)
+  }
+
+  func loadPreferences() -> LoadPreferences {
+    let languages = [memory.audio?.language, settings.audio.language].compactMap { $0 }
+    var options = LoadPreferences(audioLanguages: languages)
+    guard let source else { return options }
+    let tracks = source.tracks.filter { $0.kind == .audio && !$0.isExternal }
+    let remembered = memory.audio.flatMap { feature -> ServerTrack? in
+      let matches = tracks.filter { TrackFeatures($0).matchesServerTrack(feature) }
+      return matches.count == 1 ? matches.first : nil
+    }
+    let serverLanguages = tracks.map { TrackFeatures($0).language }
+    let canFallBackToServerDefault = languages.isEmpty
+      || (!tracks.isEmpty && serverLanguages.allSatisfy { $0 != nil }
+        && !languages.contains { wanted in
+          serverLanguages.contains { Self.languageMatchRank($0, for: wanted) != nil }
+        })
+    // 显式编号压过语言。只在记忆明确、没有语言要求，或服务器音轨都标了语言且均不命中首选时传给引擎。
+    let index = remembered?.serverStreamIndex ?? (canFallBackToServerDefault ? source.defaultAudioStreamIndex : nil)
+    options.audioSourceStreamIndex = PlaybackTrackIndexMap.candidate(index, in: source, kind: .audio)
+      .flatMap(Int32.init(exactly:))
+    return options
+  }
+
+  func audioDecision(tracks: [PlayerTrack], map: PlaybackTrackIndexMap, selected: Int?) -> Int? {
+    let choices = tracks.map(Choice.init)
+    if let remembered = Self.remembered(memory.audio, in: choices, selected: selected) { return remembered }
+    if let language = settings.audio.language, let id = Self.preferred(language, in: choices, selected: selected) { return id }
+    if let id = map.playerID(source?.defaultAudioStreamIndex, kind: .audio) { return id }
+    if let id = acceptedServerDefaultAudio(in: choices, selected: selected) { return id }
+    if let track = tracks.first(where: \.isDefault) { return track.id }
+    // 错误的显式编号也可能指向有效音轨。未能核实时不能把该候选当成引擎的自主选择。
+    if loadPreferences().audioSourceStreamIndex != nil { return tracks.first?.id }
+    return selected ?? tracks.first?.id
+  }
+
+  /// 多条音轨元数据完全相同而无法建立唯一上报映射时，只要本次起播确实预选了服务器默认轨的候选编号、
+  /// 该轨特征与服务器默认轨兼容且不是误撞到的解说 / 口述影像轨，就保留当前音轨，不撤回文件默认并触发多余重建。
+  private func acceptedServerDefaultAudio(in choices: [Choice], selected: Int?) -> Int? {
+    guard let source, let index = source.defaultAudioStreamIndex, let selected,
+      let candidate = PlaybackTrackIndexMap.candidate(index, in: source, kind: .audio),
+      selected == candidate,
+      loadPreferences().audioSourceStreamIndex == Int32(exactly: selected)
+    else { return nil }
+    let serverTracks = source.tracks.filter { $0.serverStreamIndex == index && $0.kind == .audio && !$0.isExternal }
+    guard serverTracks.count == 1, let serverTrack = serverTracks.first,
+      let selectedChoice = choices.first(where: { $0.track.id == selected }),
+      TrackFeatures(serverTrack).matchesServerTrack(selectedChoice.feature)
+    else { return nil }
+    let isAuxiliary = selectedChoice.feature.commentary || selectedChoice.feature.visualImpaired
+    let hasMainTrack = choices.contains { !$0.feature.commentary && !$0.feature.visualImpaired }
+    guard !isAuxiliary || !hasMainTrack else { return nil }
+    return selected
+  }
+
+  func subtitleDecision(
+    tracks: [PlayerTrack], map: PlaybackTrackIndexMap, excluding: Set<Int> = []
+  ) -> SubtitleDecision {
+    let choices = tracks.filter { !excluding.contains($0.id) }.map(Choice.init)
+    switch memory.subtitle {
+    case .off: return .off
+    case .track(let feature):
+      if let id = Self.remembered(feature, in: choices) { return SubtitleDecision(id: id, mode: .on) }
+    case nil: break
+    }
+
+    let language = settings.subtitle.language
+    switch settings.mode {
+    case .off: return .off
+    case .forcedOnly:
+      let forced = choices.filter { $0.feature.forced }
+      if let id = Self.preferred(language, in: forced) {
+        return SubtitleDecision(id: id, mode: .forcedOnly)
+      }
+      let untaggedForced = forced.filter { $0.feature.language == nil }
+      if untaggedForced.count == 1 {
+        return SubtitleDecision(id: untaggedForced[0].track.id, mode: .forcedOnly)
+      }
+      let pictures = choices.filter { $0.feature.supportsForcedCues }
+      guard let id = Self.preferred(language, in: pictures) else { return .off }
+      return SubtitleDecision(id: id, mode: .forcedOnly, filterImages: true)
+    case .on:
+      if let id = Self.preferred(language, in: choices) { return SubtitleDecision(id: id, mode: .on) }
+      let index = source?.defaultSubtitleStreamIndex
+      if index == -1 { return .off }
+      if let id = map.playerID(index, kind: .subtitle), choices.contains(where: { $0.track.id == id }) {
+        return SubtitleDecision(id: id, mode: .on)
+      }
+      guard let fallback = choices.first(where: { $0.track.isDefault }) else { return .off }
+      return SubtitleDecision(id: fallback.track.id, mode: .on)
+    }
+  }
+
+  private struct Choice {
+    let track: PlayerTrack
+    let feature: TrackFeatures
+
+    init(_ track: PlayerTrack) {
+      self.track = track
+      feature = TrackFeatures(track)
+    }
+  }
+
+  private static func remembered(_ feature: TrackFeatures?, in choices: [Choice], selected: Int? = nil) -> Int? {
+    guard let feature else { return nil }
+    let exact = choices.filter { $0.feature == feature }
+    if exact.count == 1 { return exact[0].track.id }
+    return feature.language.flatMap { preferred($0, in: choices, selected: selected) }
+  }
+
+  private static func languageMatchRank(_ tag: String?, for preferred: String) -> Int? {
+    guard let tag else { return nil }
+    if tag == preferred { return 0 }
+    if tag.hasPrefix("zh"), preferred.hasPrefix("zh") {
+      return tag == "zh" || preferred == "zh" ? 1 : 2
+    }
+    return nil
+  }
+
+  /// 正常轨优先于强制/解说轨；同档位下简繁明确标注优先，其次只标中文，最后才考虑另一种字形。国语和粤语分开。
+  private static func preferred(_ language: String, in choices: [Choice], selected: Int? = nil) -> Int? {
+    var best: (id: Int, rank: (Int, Int, Int, Int, Int))?
+    for choice in choices {
+      let f = choice.feature
+      guard let match = languageMatchRank(f.language, for: language) else { continue }
+      let tier = f.commentary || f.visualImpaired ? 2 : f.forced ? 1 : 0
+      // 同等合适的音轨沿用引擎实际选中的一条，避免只为排序差异重建播放管线。
+      let tie = choice.track.id == selected ? 0 : choice.track.isDefault ? 1 : 2
+      let rank = (tier, match, f.hearingImpaired ? 1 : 0, f.isBitmap ? 1 : 0, tie)
+      if let best, best.rank <= rank { continue }
+      best = (choice.track.id, rank)
+    }
+    return best?.id
+  }
+}

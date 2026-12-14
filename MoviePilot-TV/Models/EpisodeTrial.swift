@@ -23,41 +23,77 @@ nonisolated enum EpisodeTrialAvailability {
   static var requirementMessage: String {
     "试看需要 MoviePilot \(minimumBackendVersion) 或更高版本和管理员账号"
   }
+
+  /// 当前账号、服务器为什么用不了试看，写给用户看；能用时为 nil。
+  static func unavailableReason(canRequestSuperUserEndpoints: Bool, backendVersion: String?) -> String? {
+    switch (canRequestSuperUserEndpoints, supports(backendVersion: backendVersion)) {
+    case (true, true): nil
+    case (false, true): "试看需要管理员账号"
+    case (true, false): "试看需要 MoviePilot \(minimumBackendVersion) 或更高版本"
+    case (false, false): requirementMessage
+    }
+  }
+
+  /// 缺少媒体或单集的 TMDB 编号、集号时，确定不了试看的是哪一集。
+  static let missingIdentityMessage = "缺少这一集的 TMDB 编号，不能试看"
 }
 
 /// 与服务器和账号绑定的试看订阅配置，具体的季集来自每次请求。没指定的项保留 MoviePilot 默认订阅配置的值。
 /// 不含整理类别：试看的这一集按 MoviePilot 自动识别的类别整理，和正式订阅进同一个媒体库。
+/// 质量、分辨率、特效不在这里配置：它们会在规则组之前硬过滤候选，
+/// 和「按做种人数与文件大小挑最快资源」的默认规则冲突。关键词和自定义识别词也不再提供，
+/// 试看直接用媒体标题搜索和识别。
 nonisolated struct EpisodeTrialRule: Codable, Equatable, Sendable {
+  /// 默认引用的过滤规则组，由 `EpisodeTrialFilterProvisioning` 自动创建。
+  static let defaultFilterGroups = [EpisodeTrialFilterProvisioning.groupName]
+  /// 规则结构版本：旧版本保存的规则没有这一项，读取时补上默认过滤组。
+  static let currentDefaultsVersion = 1
+
   var sites: [Int]? = nil
   var searchByIMDb = false
-  var keyword: String? = nil
-  var quality: String? = nil
-  var resolution: String? = nil
-  var effect: String? = nil
   var include: String? = nil
   var exclude: String? = nil
-  var customWords: String? = nil
-  var filterGroups: [String]? = nil
+  var filterGroups: [String]? = defaultFilterGroups
   var downloader: String? = nil
   var savePath: String? = nil
+  private var defaultsVersion: Int? = currentDefaultsVersion
 
   init(
-    sites: [Int]? = nil, searchByIMDb: Bool = false, keyword: String? = nil, quality: String? = nil,
-    resolution: String? = nil, effect: String? = nil, include: String? = nil, exclude: String? = nil,
-    customWords: String? = nil, filterGroups: [String]? = nil, downloader: String? = nil, savePath: String? = nil
+    sites: [Int]? = nil, searchByIMDb: Bool = false, include: String? = nil, exclude: String? = nil,
+    filterGroups: [String]? = defaultFilterGroups, downloader: String? = nil, savePath: String? = nil
   ) {
     self.sites = sites
     self.searchByIMDb = searchByIMDb
-    self.keyword = keyword
-    self.quality = quality
-    self.resolution = resolution
-    self.effect = effect
     self.include = include
     self.exclude = exclude
-    self.customWords = customWords
     self.filterGroups = filterGroups
     self.downloader = downloader
     self.savePath = savePath
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case sites, searchByIMDb, include, exclude, filterGroups, downloader, savePath, defaultsVersion
+  }
+
+  init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    sites = (try? values.decodeIfPresent([Int].self, forKey: .sites)) ?? nil
+    searchByIMDb = (try? values.decodeIfPresent(Bool.self, forKey: .searchByIMDb)) ?? false
+    include = (try? values.decodeIfPresent(String.self, forKey: .include)) ?? nil
+    exclude = (try? values.decodeIfPresent(String.self, forKey: .exclude)) ?? nil
+    downloader = (try? values.decodeIfPresent(String.self, forKey: .downloader)) ?? nil
+    savePath = (try? values.decodeIfPresent(String.self, forKey: .savePath)) ?? nil
+    if let version = (try? values.decodeIfPresent(Int.self, forKey: .defaultsVersion)) ?? nil,
+      version >= Self.currentDefaultsVersion
+    {
+      filterGroups = (try? values.decodeIfPresent([String].self, forKey: .filterGroups)) ?? nil
+      defaultsVersion = version
+    } else {
+      // 旧版本保存的规则：当时没有默认过滤组，没选过的补上当前默认；已经选过的保留，不覆盖用户设置。
+      let storedGroups = (try? values.decodeIfPresent([String].self, forKey: .filterGroups)) ?? nil
+      filterGroups = storedGroups.flatMap { $0.isEmpty ? nil : $0 } ?? Self.defaultFilterGroups
+      defaultsVersion = Self.currentDefaultsVersion
+    }
   }
 
   /// 从规则编辑表单的草稿读回，和 `apply(to:)` 互逆：空文本、空列表都记为未指定。
@@ -65,9 +101,7 @@ nonisolated struct EpisodeTrialRule: Codable, Equatable, Sendable {
     func list<T>(_ value: [T]?) -> [T]? { value?.isEmpty == false ? value : nil }
     self.init(
       sites: list(draft.sites).map { Array(Set($0)).sorted() }, searchByIMDb: draft.search_imdbid == 1,
-      keyword: specified(draft.keyword), quality: specified(draft.quality),
-      resolution: specified(draft.resolution), effect: specified(draft.effect), include: specified(draft.include),
-      exclude: specified(draft.exclude), customWords: specified(draft.custom_words),
+      include: specified(draft.include), exclude: specified(draft.exclude),
       filterGroups: list(draft.filter_groups), downloader: specified(draft.downloader),
       savePath: specified(draft.save_path))
   }
@@ -76,18 +110,21 @@ nonisolated struct EpisodeTrialRule: Codable, Equatable, Sendable {
 
   /// 只写规则里指定了的项，没指定的保留草稿原值：试看订阅上是 MoviePilot 新建时按默认订阅配置填好的值，
   /// 规则编辑表单上是空。包含规则例外：试看订阅创建时写成了拒绝所有资源，没指定就换成 `includeFallback`。
-  /// IMDb 搜索只有开和不指定两种，不指定时沿用原值。
+  /// IMDb 搜索是开关，界面上关着就写关，不沿用默认订阅配置里打开的值。
   func apply(to draft: inout Subscribe, includeFallback: String? = nil) {
     if let sites = sites, !sites.isEmpty { draft.sites = sites }
-    if searchByIMDb { draft.search_imdbid = 1 }
-    if let keyword = specified(keyword) { draft.keyword = keyword }
-    if let quality = specified(quality) { draft.quality = quality }
-    if let resolution = specified(resolution) { draft.resolution = resolution }
-    if let effect = specified(effect) { draft.effect = effect }
+    draft.search_imdbid = searchByIMDb ? 1 : 0
     draft.include = specified(include) ?? includeFallback
     if let exclude = specified(exclude) { draft.exclude = exclude }
-    if let customWords = specified(customWords) { draft.custom_words = customWords }
-    if let filterGroups = filterGroups, !filterGroups.isEmpty { draft.filter_groups = filterGroups }
+    if var groups = filterGroups {
+      // MoviePilot 按数组顺序执行规则组，后一组会覆盖候选优先级；试看组必须最后执行：
+      // 先让用户自己的组筛选候选，再由试看组给剩下的候选排序。
+      if let index = groups.firstIndex(of: EpisodeTrialFilterProvisioning.groupName), index != groups.count - 1 {
+        groups.remove(at: index)
+        groups.append(EpisodeTrialFilterProvisioning.groupName)
+      }
+      draft.filter_groups = groups
+    }
     if let downloader = specified(downloader) { draft.downloader = downloader }
     if let savePath = specified(savePath) { draft.save_path = savePath }
   }
@@ -215,8 +252,11 @@ nonisolated enum EpisodeTrialProgress: Equatable, Sendable {
   case cancelling
   /// 发出的请求没拿到回执，或有一处没查成，状态说不清。
   case submissionUnconfirmed
-  /// `progress` 是下载器报的百分比（0–100），`remainingSeconds` 是 TV 按平均速度估的还要多久（见 `EpisodeTrialDownloadETA`）。
-  case downloading(progress: Double?, remainingSeconds: Int? = nil)
+  /// `progress` 是下载器报的百分比（0–100）。剩余时间对应本次任务里选中的文件。
+  case downloading(progress: Double?, remainingSeconds: Int? = nil, speed: String? = nil)
+  /// 已认出这次试看所在的任务，下载器给的是资源包任务的进度。`progress` 为空表示下载器只能按整个种子算百分比，
+  /// 拿不到这一集在所选范围里的可靠进度（如 rTorrent 的季包只选了一集），只显示下载状态和已知速率。
+  case downloadingResource(progress: Double?, remainingSeconds: Int? = nil, speed: String? = nil)
   /// 有这次的下载记录，但下载列表、整理队列和整理记录里都还没有这一集：通常是已经下完、等 MoviePilot 整理
   /// （v3.2.10 起 MoviePilot 确认下载器选中了这一集才写下载记录）。一直这样时按 `EpisodeTrialService.missingDownloadLimit` 结束。
   case waitingForOrganization
@@ -239,7 +279,7 @@ nonisolated enum EpisodeTrialProgress: Equatable, Sendable {
   var stage: EpisodeTrialStage? {
     switch self {
     case .searching: .search
-    case .downloading: .download
+    case .downloading, .downloadingResource: .download
     case .waitingForOrganization, .organizing: .organize
     case .waitingForLibrary: .library
     default: nil
@@ -249,37 +289,181 @@ nonisolated enum EpisodeTrialProgress: Equatable, Sendable {
   /// 本机的试看还在进行：搜索、下载、整理、入库、取消中，或请求还没确认。
   var isInProgress: Bool {
     switch self {
-    case .searching, .cancelling, .submissionUnconfirmed, .downloading, .waitingForOrganization, .organizing,
-      .waitingForLibrary:
+    case .searching, .cancelling, .submissionUnconfirmed, .downloading, .downloadingResource,
+      .waitingForOrganization, .organizing, .waitingForLibrary:
       true
     default: false
     }
   }
 }
 
-/// 试看的下载还要多久，按 TV 开始看到这个下载以来的平均速度估：已经下了多久 ÷ 这段时间下完的进度 × 还剩的进度。
-/// 不用 MoviePilot 下载器接口的 `left_time`：qBittorrent 那边拿种子全部文件的大小（含整季包里没选的集）减已下载量，
-/// 再除以这一刻的速度，快下完时反而越来越长。起点不用下载记录的时间：那是 MoviePilot 服务器的本地时间，不带时区。
-nonisolated struct EpisodeTrialDownloadETA: Equatable, Sendable {
-  /// 看了这么久才估：刚开始的样本太少，估出来跳得厉害。
-  static let minimumSampleSeconds: TimeInterval = 30
+/// 选中范围稳定时，qBittorrent 按近期进度估算，Transmission 平滑 MoviePilot 根据所选文件计算的剩余时间。
+nonisolated struct EpisodeTrialDownloadETA {
+  enum Source: String {
+    case qbittorrent, transmission
+  }
 
-  /// 开始看的时间和当时的进度（0–100）。
-  let since: Date
-  let startProgress: Double
+  private struct Sample {
+    let time: Date
+    let progress: Double
+    let reportedSeconds: Int?
+  }
 
-  /// 还要多少秒；看得还不够久、这段时间进度没动或已经下完时为 nil，不显示剩余时间。
-  func remainingSeconds(progress: Double, now: Date) -> Int? {
-    let elapsed = now.timeIntervalSince(since)
-    let done = progress - startProgress
-    guard elapsed >= Self.minimumSampleSeconds, done > 0, progress < 100 else { return nil }
-    return Int((elapsed * (100 - progress) / done).rounded(.up))
+  /// 服务观测到的一段停顿（速度为 0、进度没动）。起点取最后一次有效样本的时间：那之后没有新进度，
+  /// 和「进度没推进就是不下载」的假设一致；终点是最后一次看到零速的时间，恢复后的样本不整段算成停顿。
+  private struct Pause {
+    var start: Date
+    var end: Date
+  }
+
+  let source: Source
+  let selectedSize: Double
+  private var samples: [Sample] = []
+  private var pauses: [Pause] = []
+  /// 当前这次停顿还没被恢复采样关掉：暂停期间的零速轮询会一直延长它。
+  private var pauseOpen = false
+  /// qBittorrent 上一次按样本算出的剩余秒数，两次样本之间沿用。
+  private var lastEstimate: Int?
+  /// qBittorrent 两个样本之间至少隔这么久（秒）。
+  static let sampleInterval: TimeInterval = 10
+
+  /// 最近一次看到的进度和时间。样本至少隔 `sampleInterval` 才记一个，界面上的进度可能已经比最后一个样本新。
+  private(set) var lastProgress: Double?
+  private var lastSeenAt: Date?
+
+  /// 是否仍有可用于平滑或估算的样本。
+  var hasSamples: Bool { !samples.isEmpty }
+
+  init(source: Source, selectedSize: Double) {
+    self.source = source
+    self.selectedSize = selectedSize
+  }
+
+  /// 服务看到速度为 0、进度也没动时调用：记下这段停顿，恢复采样时从下载耗时里扣掉。
+  /// 恢复后的进度即使已经前进（不再有同样本可比），也能扣掉暂停期间已经观测到的部分。
+  mutating func notePaused(now: Date) {
+    if pauseOpen, var last = pauses.last {
+      last.end = max(last.end, now)
+      pauses[pauses.count - 1] = last
+      return
+    }
+    // 从最后一次看到进度在动的时候算起：样本隔得稀，最后一个样本之后可能还下了一段。
+    let start = lastSeenAt ?? samples.last?.time ?? now
+    guard now >= start else { return }
+    pauses.append(Pause(start: start, end: now))
+    pauseOpen = true
+  }
+
+  /// Transmission 本轮未报有效剩余时间时核对时间与进度是否连续：
+  /// 时间倒退或进度回退（例如重新校验、切换选中文件）时清空历史样本，避免恢复上报后混入回退前的估算；
+  /// 否则保留未过期样本并记录最新观测进度与时间，防止后续小幅回退漏判。
+  mutating func noteUnavailableReport(progress: Double, now: Date) {
+    let latestTime = lastSeenAt ?? samples.last?.time
+    let latestProgress = max(samples.last?.progress ?? progress, lastProgress ?? progress)
+    if (latestTime.map { now < $0 } == true) || progress < latestProgress {
+      samples.removeAll()
+      pauses.removeAll()
+      lastEstimate = nil
+    }
+    lastProgress = progress
+    lastSeenAt = now
+    pauseOpen = false
+    samples.removeAll { now.timeIntervalSince($0.time) > 90 }
+    if let first = samples.first { pauses.removeAll { $0.end <= first.time } }
+  }
+
+  mutating func record(progress: Double, reportedSeconds: Int? = nil, now: Date) -> Int? {
+    // 进度回退（重新校验、换了选中的文件）：和最近一次看到的进度比，样本隔得稀，界面上的进度可能已经比最后一个样本新。
+    // 同时检查 lastSeenAt，避免在未报剩余时间观测之后时间倒退被漏判。
+    let latestTime = lastSeenAt ?? samples.last?.time
+    if (latestTime.map { now < $0 } == true)
+      || (samples.last.map { progress < max($0.progress, lastProgress ?? $0.progress) } == true)
+    {
+      samples.removeAll()
+      pauses.removeAll()
+      lastEstimate = nil
+    }
+    lastProgress = progress
+    lastSeenAt = now
+    // 恢复采样说明这次停顿已经结束；后续再看到零速会另记一段。
+    pauseOpen = false
+    // 页面上每 3 秒刷新一次，百分比的精度跟不上（大资源包、慢速下载时一个刻度要十几秒）：相邻样本百分比相同
+    // 会被当成停顿扣掉，剩余时间一直估不出来。样本至少隔 `sampleInterval` 才记一个，中间沿用上次的估计。
+    if source == .qbittorrent, let last = samples.last, now >= last.time, progress >= last.progress,
+      now.timeIntervalSince(last.time) < Self.sampleInterval
+    {
+      return progress < 100 ? lastEstimate : nil
+    }
+    // 保留约一分钟的样本，给后台轮询间隔留一点余量。
+    samples.removeAll { now.timeIntervalSince($0.time) > 90 }
+    if samples.last?.time == now { samples.removeLast() }
+    samples.append(Sample(time: now, progress: progress, reportedSeconds: reportedSeconds))
+    // 停顿只在样本窗口内有用：窗口起点已经越过它的，后面不用再扣。
+    if let first = samples.first { pauses.removeAll { $0.end <= first.time } }
+
+    switch source {
+    case .qbittorrent:
+      guard let first = samples.first else { return nil }
+      // 进度没推进的相邻样本之间没有下载：暂停、排队或停滞的时长不能算进下载耗时，否则恢复后
+      // 剩余时间会按暂停时长越估越长。服务观测到的停顿和同样本间隔可能重叠，按并集扣，避免同一段停两次。
+      // 按真实时间淘汰旧样本后一起重算，不会累计到窗口外的停顿。
+      var intervals: [(from: Date, to: Date)] = []
+      for (previous, current) in zip(samples, samples.dropFirst())
+      where current.progress == previous.progress {
+        intervals.append((previous.time, current.time))
+      }
+      for pause in pauses {
+        let from = max(pause.start, first.time)
+        let to = min(pause.end, now)
+        if from < to { intervals.append((from, to)) }
+      }
+      intervals.sort { $0.from < $1.from }
+      var idle: TimeInterval = 0
+      var coveredUntil: Date?
+      for interval in intervals {
+        let from = coveredUntil.map { max($0, interval.from) } ?? interval.from
+        if interval.to > from { idle += interval.to.timeIntervalSince(from) }
+        coveredUntil = max(coveredUntil ?? interval.to, interval.to)
+      }
+      let elapsed = now.timeIntervalSince(first.time) - idle
+      let done = progress - first.progress
+      guard elapsed >= 30, done > 0, progress < 100 else {
+        lastEstimate = nil
+        return nil
+      }
+      lastEstimate = Int(exactly: (elapsed * (100 - progress) / done).rounded(.up))
+      return lastEstimate
+    case .transmission:
+      let values = samples.suffix(3).compactMap(\.reportedSeconds).sorted()
+      return values.isEmpty ? nil : values[values.count / 2]
+    }
+  }
+
+  /// MoviePilot 将下载速率格式化为容量文本，例如 `750.0B`、`1.5M`。
+  static func positiveSpeed(_ text: String?) -> String? {
+    guard let text, let match = text.wholeMatch(of: /([0-9]+(?:\.[0-9]+)?)(?:B|[KMGT])/),
+      let size = Double(match.1), size.isFinite, size > 0
+    else { return nil }
+    return "\(text)/s"
+  }
+
+  /// Transmission 的 `left_time` 是 MoviePilot 的时分秒文本，零秒也可能是后端没有剩余字节数据。
+  static func reportedSeconds(_ text: String?) -> Int? {
+    guard let match = text?.wholeMatch(of: /(?:([0-9]+)时)?(?:([0-9]{1,2})分)?([0-9]{1,2})秒/),
+      let seconds = Double(match.3), seconds < 60
+    else { return nil }
+    let minutes = match.2.flatMap { Double($0) } ?? 0
+    let hours = match.1.flatMap { Double($0) } ?? 0
+    guard minutes < 60, let total = Int(exactly: hours * 3600 + minutes * 60 + seconds), total > 0 else {
+      return nil
+    }
+    return total
   }
 
   /// 按分钟向上取整：「不到 1 分钟」「约 13 分钟」「约 1 小时 5 分钟」。
   static func text(seconds: Int) -> String {
     guard seconds >= 60 else { return "不到 1 分钟" }
-    let minutes = (seconds + 59) / 60
+    let minutes = (seconds - 1) / 60 + 1
     guard minutes >= 60 else { return "约 \(minutes) 分钟" }
     let hours = minutes / 60
     let rest = minutes % 60
@@ -303,7 +487,7 @@ nonisolated enum EpisodeTrialEnding: Codable, Equatable, Sendable {
   /// MoviePilot 跳过或没做完这次搜索，说明写明是哪种。
   case searchIncomplete(String)
   case organizationFailed
-  /// 跟不下去了：找不到下载记录、搜索记录，或下载任务不见了。说明写明是哪种。
+  /// 跟不下去了：找不到下载记录、搜索记录，下载任务不见了，或整理完成后一直没入库。说明写明是哪种。
   case lostTrack(String)
   /// 试看订阅在别处被删掉了。
   case removedElsewhere

@@ -18,10 +18,10 @@ final class SecondRowFocusClipTests: XCTestCase {
         containsTokensInOrder(
           row,
           [
-            ".frame(height: 1)",
+            "FocusRedirector(",
             "ScrollView(.horizontal, showsIndicators: false)",
             ".scrollClipDisabled()",
-            ".frame(height: 1)",
+            "FocusRedirector(",
             ".zIndex(1)",
           ]
         )
@@ -29,7 +29,7 @@ final class SecondRowFocusClipTests: XCTestCase {
       let scrollStart = try XCTUnwrap(row.range(of: "ScrollView(.horizontal, showsIndicators: false)"))
       let clip = try XCTUnwrap(row.range(of: ".scrollClipDisabled()"))
       XCTAssertFalse(row[scrollStart.upperBound..<clip.lowerBound].contains(".padding("))
-      XCTAssertEqual(row.components(separatedBy: ".frame(height: 1)").count - 1, 2)
+      XCTAssertEqual(row.components(separatedBy: "FocusRedirector(").count - 1, 2)
       XCTAssertEqual(row.components(separatedBy: ".zIndex(1)").count - 1, 1)
     }
 

@@ -24,66 +24,67 @@ struct HomeView: View {
           if viewModel.showsLoadingPlaceholder {
             // 整页加载的转圈由 ScrollView 外层的 pageLoadingOverlay 居中显示。
             EmptyView()
-          } else {
-            // 部分数据失败：保留旧快照并提示（成功空不算失败）
+          } else if !showsContinueWatchingRow && !showsLatestMediaRow {
+            // 全页失败或空态不放进行容器：重试成功或轮询拿到第一行时直接挂载行容器，
+            // 不走延迟淡入（避免整屏先闪空、焦点落到透明行），也不让「暂无内容」下移淡出。
             if viewModel.latestLoadFailed || viewModel.continueWatchingLoadFailed {
-              HStack {
-                Text("部分数据加载失败，当前显示的是旧数据")
-                  .font(.body)
-                  .foregroundColor(.secondary)
-                Button("重试") {
-                  Task { await viewModel.refreshData() }
-                }
-              }
-              .padding(.horizontal)
-            }
-
-            // 第1节：继续观看。这一行没有条目时不接标签栏下来的焦点，交给下面的行（条件见各行的 isFirstRow）。
-            if !viewModel.continueWatchingServers.isEmpty {
-              MediaSectionView(
-                content: .continueWatching,
-                title: "继续观看",
-                items: viewModel.continueWatching,
-                servers: viewModel.continueWatchingServers,
-                selectedServer: $viewModel.selectedContinueWatchingServer,
-                isFirstRow: !viewModel.continueWatching.isEmpty,
-                loadsPageImages: true,
-                viewModel: viewModel
-              )
-            }
-
-            // 第2节：最近添加
-            if !viewModel.latestMediaServers.isEmpty {
-              MediaSectionView(
-                content: .latest,
-                title: "最近添加",
-                items: viewModel.latestMedia,
-                servers: viewModel.latestMediaServers,
-                selectedServer: $viewModel.selectedLatestMediaServer,
-                isFirstRow: viewModel.continueWatching.isEmpty,
-                loadsPageImages: true,
-                viewModel: viewModel
-              )
-            }
-
-            if viewModel.continueWatchingServers.isEmpty && viewModel.latestMediaServers.isEmpty {
-              if viewModel.latestLoadFailed || viewModel.continueWatchingLoadFailed {
-                VStack(spacing: 12) {
-                  Text("加载失败，请重试")
-                    .font(.headline)
-                    .foregroundColor(.secondary)
-                  Button("重试") {
-                    Task { await viewModel.refreshData() }
-                  }
-                }
-                .frame(maxWidth: .infinity, minHeight: 200)
-              } else {
-                Text("暂无内容")
+              VStack(spacing: 12) {
+                Text("加载失败，请重试")
                   .font(.headline)
                   .foregroundColor(.secondary)
-                  .frame(maxWidth: .infinity, minHeight: 200)
+                Button("重试", action: retry)
+              }
+              .frame(maxWidth: .infinity, minHeight: 200)
+              // 整块撑满宽度当作焦点区域：上下按时不管从哪一列过来，都能进到唯一的「重试」。
+              .focusSection()
+            } else {
+              Text("暂无内容")
+                .font(.headline)
+                .foregroundColor(.secondary)
+                .frame(maxWidth: .infinity, minHeight: 200)
+            }
+          } else {
+            // 行容器：至少已有一行时才挂载；两行在同一个子树里，后到的行插入和下方让位才会同时走动画。
+            // 加载中、全页失败和空态时不挂载这里，首次出内容和重试成功都不会空等延迟淡入。
+            VStack(alignment: .leading, spacing: 30) {
+              // 读取失败的提示放在出问题的那一行里（见 `MediaSectionView` 的 `failure`），不在页顶汇总。
+              // 第1节：继续观看。这一行没有条目时不把标签栏下来的焦点重定向到卡片，交给下面的行（条件见各行的 isFirstRow）；
+              // 行里有失败提示时，它的「重试」在最上面，往下按会先落到它。
+              if showsContinueWatchingRow {
+                MediaSectionView(
+                  content: .continueWatching,
+                  title: "继续观看",
+                  items: viewModel.continueWatching,
+                  servers: viewModel.continueWatchingServers,
+                  selectedServer: $viewModel.selectedContinueWatchingServer,
+                  failure: viewModel.continueWatchingSelectedFailure,
+                  onRetry: retry,
+                  isFirstRow: !viewModel.continueWatching.isEmpty,
+                  loadsPageImages: true,
+                  viewModel: viewModel
+                )
+                .rowInsertion()
+              }
+
+              // 第2节：最近添加
+              if showsLatestMediaRow {
+                MediaSectionView(
+                  content: .latest,
+                  title: "最近添加",
+                  items: viewModel.latestMedia,
+                  servers: viewModel.latestMediaServers,
+                  selectedServer: $viewModel.selectedLatestMediaServer,
+                  failure: viewModel.latestSelectedFailure,
+                  onRetry: retry,
+                  isFirstRow: viewModel.continueWatching.isEmpty && !viewModel.latestMedia.isEmpty,
+                  loadsPageImages: true,
+                  viewModel: viewModel
+                )
+                .rowInsertion()
               }
             }
+            // 「继续观看」晚到时会插到「最近添加」上面：只按「哪几行在」带动画。
+            .rowInsertionAnimation(rowInsertionKey)
           }
         }
       }
@@ -127,7 +128,26 @@ struct HomeView: View {
     }
   }
 
+  // MARK: - 行的存在性
+
+  /// 两行是否存在。行自己的 `if` 和插入动画的键共用这一份判断。
+  private var showsContinueWatchingRow: Bool { !viewModel.continueWatchingServers.isEmpty }
+  private var showsLatestMediaRow: Bool { !viewModel.latestMediaServers.isEmpty }
+
+  /// 插入动画的键：只收「哪几行在」，行内条目变化、10 秒轮询刷新都不改变它。
+  private var rowInsertionKey: RowInsertionKey {
+    var key = RowInsertionKey()
+    key.insert("continueWatching", if: showsContinueWatchingRow)
+    key.insert("latest", if: showsLatestMediaRow)
+    return key
+  }
+
   // MARK: - 动作
+
+  /// 手动重试：两行一起重读（与进入页面相同）。
+  private func retry() {
+    Task { await viewModel.refreshData() }
+  }
 
   private func updateStackForeground() {
     navigationCoordinator.setStackPresentation(isSelected: isSelected, scenePhase: scenePhase)
@@ -136,6 +156,33 @@ struct HomeView: View {
 
 /// 媒体库页横向行里，聚焦的卡被刷掉时焦点交给谁。
 enum HomeRowFocus {
+  /// `followsEpisodes`（「继续观看」同一台服务器的刷新）时，被刷掉的卡换成了同一部剧的另一集
+  /// （看完一集，换成下一集）就交给新的那集，在用户看来还是同一张卡；整张卡没了时找相邻卡，
+  /// 被下一集接替的旧位置也算还有卡。配对和排序用同一个 `episodeReplacements`，交给的就是占了那个位置的那集。
+  /// 其余情况按 `neighbor(of:from:in:)` 交给相邻卡。
+  static func target(
+    of removed: String?, from old: [MediaServerPlayItem], in new: [MediaServerPlayItem],
+    followsEpisodes: Bool
+  ) -> String? {
+    let oldIDs = old.map(\.id)
+    let newIDs = new.map(\.id)
+    guard followsEpisodes, let removed, !newIDs.contains(removed),
+      let index = oldIDs.firstIndex(of: removed)
+    else {
+      return neighbor(of: removed, from: oldIDs, in: newIDs)
+    }
+    let oldIDSet = Set(oldIDs)
+    let newIDSet = Set(newIDs)
+    // 排序把接替的集放在旧卡原位、其余新条目接在末尾，所以新列表顺序里的配对与排序时一致。
+    let replacements = MediaServerPlayItem.episodeReplacements(
+      gone: old.filter { !newIDSet.contains($0.id) },
+      arrivals: new.filter { !oldIDSet.contains($0.id) })
+    if let replacement = replacements[removed] { return replacement.id }
+    // 旧列表的每个位置现在由谁占着：原卡还在就是原卡，被下一集接替的就是那集。
+    let slots = oldIDs.map { newIDSet.contains($0) ? $0 : replacements[$0]?.id }
+    return nearest(to: index, in: slots)
+  }
+
   /// `removed` 不在新列表里时，按旧列表找它后面第一张还在的卡，后面没有就找前面最近的一张。
   /// `removed` 为 nil 或还在新列表里时返回 nil（不用换）。
   static func neighbor(of removed: String?, from oldIDs: [String], in newIDs: [String]) -> String? {
@@ -143,8 +190,13 @@ enum HomeRowFocus {
       return nil
     }
     let remaining = Set(newIDs)
-    return oldIDs[(index + 1)...].first(where: remaining.contains)
-      ?? oldIDs[..<index].last(where: remaining.contains)
+    return nearest(to: index, in: oldIDs.map { remaining.contains($0) ? $0 : nil })
+  }
+
+  /// 旧列表各位置现在的卡（nil 为空位）：取 `index` 后面第一张，后面没有就取前面最近的一张。
+  private static func nearest(to index: Int, in slots: [String?]) -> String? {
+    slots[(index + 1)...].lazy.compactMap { $0 }.first
+      ?? slots[..<index].reversed().lazy.compactMap { $0 }.first
   }
 }
 
@@ -159,10 +211,16 @@ private struct MediaSectionView: View {
 
   /// 这一行是「最近添加」还是「继续观看」。
   enum Content {
-    /// 海报卡；按下打开详情页，或按设置跳到媒体服务器 App。
+    /// 海报卡；能在应用内播放时按下打开详情页，否则跳到媒体服务器 App。
     case latest
     /// 剧照卡（播放图标、进度、季集）；按下接着看。
     case continueWatching
+  }
+
+  /// 这一行当前显示的是哪台服务器的哪些条目，刷新前后一起比较。
+  private struct RowContents: Equatable {
+    let server: String
+    let items: [MediaServerPlayItem]
   }
 
   private var memoryOptimization = MemoryOptimizationSettings()
@@ -171,6 +229,9 @@ private struct MediaSectionView: View {
   let items: [MediaServerPlayItem]
   let servers: [String]
   @Binding var selectedServer: String
+  /// 选中的服务器这次没读到的原因；nil 为读到了（含成功空）或正在读。
+  let failure: HomeViewModel.RowFailure?
+  let onRetry: () -> Void
   var isFirstRow: Bool = false
   let loadsPageImages: Bool
   @ObservedObject var viewModel: HomeViewModel
@@ -181,7 +242,6 @@ private struct MediaSectionView: View {
   @EnvironmentObject private var notificationManager: NotificationManager
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
   @FocusState private var focusedItemId: String?
-  @FocusState private var isTopRedirectorFocused: Bool
   @State private var hasRedirectedFocus: Bool = false
   @State private var imageAnchorId: String?
   /// 这一行的实例身份，焦点只交回起播的那一个。
@@ -197,18 +257,70 @@ private struct MediaSectionView: View {
     content == .continueWatching ? .episode : .media
   }
 
+  /// 服务器选择器和「重试」不上移，聚焦的卡片长高后靠这段留白隔开；只有文字标题时标题自己上移，不用补。
+  private var headerControlClearance: CGFloat {
+    guard servers.count > 1 || showsHeaderRetry else { return 0 }
+    return PosterCardFocus.extraTopClearance(forImageSize: cardImageSize, existingInset: 25)
+  }
+
   private var emptyText: String {
     content == .continueWatching ? "该服务器暂无继续观看内容" : "该服务器暂无最近内容"
+  }
+
+  /// 有之前读到的卡片但这次没刷新：卡片照常显示，行标题旁说明并给「重试」。
+  private var showsHeaderRetry: Bool { failure != nil && !items.isEmpty }
+
+  private var staleHint: String {
+    failure == .bindingInvalid ? "账号绑定已失效，请到 MoviePilot 网页端重新绑定" : "刷新失败，显示的是之前的内容"
+  }
+
+  /// 没有卡片可显示时的失败说明，占「暂无内容」的位置；字号沿用行内正文，不另设一套层级。
+  @ViewBuilder
+  private func failureState(_ failure: HomeViewModel.RowFailure) -> some View {
+    VStack(spacing: 12) {
+      switch failure {
+      case .bindingInvalid:
+        Text("媒体服务器账号绑定已失效")
+          .font(.body)
+          .foregroundStyle(.secondary)
+        Text("请在 MoviePilot 网页端打开「个人信息」，点「绑定媒体服务器账号」重新绑定 \(selectedServer)，然后重试。")
+          .font(.caption)
+          .foregroundStyle(.tertiary)
+          .multilineTextAlignment(.center)
+      case .other:
+        Text("\(title)加载失败")
+          .font(.body)
+          .foregroundStyle(.secondary)
+      }
+      Button("重试", action: onRetry)
+    }
+    .frame(maxWidth: .infinity, minHeight: 120)
+    .padding(.top, 25)
+    // 整块撑满宽度当作焦点区域：从上下哪一列按过来都能进到「重试」，不必正好在按钮正上方或正下方。
+    .focusSection()
   }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 12) {
-        Text(title)
-          .font(.callout)
-          .bold()
-          .foregroundStyle(.secondary)
-          .focusLiftHeaderPart()
+        HStack(spacing: 16) {
+          Text(title)
+            .font(.callout)
+            .bold()
+          if showsHeaderRetry {
+            Text(staleHint)
+              .font(.caption)
+          }
+        }
+        .foregroundStyle(.secondary)
+        // 有紧邻的「重试」按钮时已由 `headerControlClearance` 补足静态留白；关掉文字上移，避免与按钮垂直错位。
+        .focusLiftHeaderPart(isEnabled: !showsHeaderRetry)
+
+        if showsHeaderRetry {
+          Button("重试", action: onRetry)
+            // 退场必须瞬时：重试成功时焦点还停在「重试」上，跟着动画淡出会把焦点按在正在消失的视图里。
+            .transition(.identity)
+        }
 
         Spacer()
 
@@ -219,31 +331,27 @@ private struct MediaSectionView: View {
             }
           }
           .pickerStyle(.menu)
-          .focusLiftHeaderPart()
         }
       }
       .padding(.horizontal, 8)
       .focusSection()
+      .padding(.bottom, headerControlClearance)
 
       if isFirstRow {
         // 顶部焦点重定向器：确保在首次加载时来自标签栏的焦点进入第一个项目，然后禁用自身。
-        Color.clear
-          .frame(height: 1)
-          .focusable(!hasRedirectedFocus)
-          .focused($isTopRedirectorFocused)
-          .onChange(of: isTopRedirectorFocused) { _, isFocused in
-            if isFocused {
-              focusedItemId = items.first?.id
-              hasRedirectedFocus = true
-              isTopRedirectorFocused = false
-            }
-          }
+        FocusRedirector(isEnabled: !hasRedirectedFocus && !items.isEmpty) {
+          focusedItemId = items.first?.id
+          hasRedirectedFocus = true
+        }
       }
 
-      if items.isEmpty {
+      if items.isEmpty, let failure {
+        failureState(failure)
+          .transition(.identity)
+      } else if items.isEmpty {
         Text(emptyText)
-          .font(.headline)
-          .foregroundColor(.secondary)
+          .font(.body)
+          .foregroundStyle(.secondary)
           .frame(maxWidth: .infinity, minHeight: 120)
           .padding(.top, 25)
       } else {
@@ -282,15 +390,20 @@ private struct MediaSectionView: View {
         return itemID
       }
     )
-    // 聚焦（或正等着还原焦点）的卡被刷掉了，比如刚看完从「继续观看」里消失：交给它原位置的相邻卡，
-    // 不让系统随便挑一个（HIG：聚焦项消失时把焦点移到一步之内的剩余项）。
-    // 两个都要换：播放器收起的转场会吞掉立即写入，等着还原的目标也换成相邻卡，转场后由 `PresentationReadyAction` 补写。
-    .onChange(of: items.map(\.id)) { oldIDs, newIDs in
-      if let pending = focusRestore.pending, !newIDs.contains(pending) {
-        focusRestore.pending = HomeRowFocus.neighbor(of: pending, from: oldIDs, in: newIDs)
+    // 聚焦（或正等着还原焦点）的卡被刷掉了：「继续观看」同一台服务器里看完一集、换成下一集的交给新的那集；
+    // 其余交给它原位置的相邻卡，不让系统随便挑一个（HIG：聚焦项消失时把焦点移到一步之内的剩余项）。
+    // 服务器和条目一起看：换了服务器（选择器或原服务器被停用）时，新服务器上的同名剧不算同一张卡。
+    // 两个都要换：播放器收起的转场会吞掉立即写入，等着还原的目标也换掉，转场后由 `PresentationReadyAction` 补写。
+    .onChange(of: RowContents(server: selectedServer, items: items)) { old, new in
+      let followsEpisodes = content == .continueWatching && old.server == new.server
+      if let pending = focusRestore.pending, !new.items.contains(where: { $0.id == pending }) {
+        focusRestore.pending = HomeRowFocus.target(
+          of: pending, from: old.items, in: new.items, followsEpisodes: followsEpisodes)
       }
-      if let neighbor = HomeRowFocus.neighbor(of: focusedItemId, from: oldIDs, in: newIDs) {
-        focusedItemId = neighbor
+      if let target = HomeRowFocus.target(
+        of: focusedItemId, from: old.items, in: new.items, followsEpisodes: followsEpisodes)
+      {
+        focusedItemId = target
       }
     }
   }
@@ -312,12 +425,14 @@ private struct MediaSectionView: View {
   /// 「最近添加」的海报卡。
   @ViewBuilder
   private func latestCard(_ item: MediaServerPlayItem, at index: Int) -> some View {
-    let opensApp = viewModel.opensMediaServerApp(item, server: selectedServer)
-    let playsDirectly = !opensApp && viewModel.playsDirectly(item, server: selectedServer)
+    let server = selectedServer
+    let opensApp = viewModel.opensMediaServerApp(item, server: server)
+    let playsDirectly = !opensApp && viewModel.playsDirectly(item, server: server)
+    let images = cardImageURLs(for: item, server: server)
     MediaCard(
       title: item.title,
-      posterUrl: item.imageURLs(cardPosterPixelWidth: Self.cardPosterPixelWidth).image,
-      posterFallbackUrl: viewModel.posterFallbackURL(for: item, server: selectedServer),
+      posterUrl: images.primary,
+      posterFallbackUrl: images.fallback,
       typeText: item.type,
       ratingText: nil,
       bottomLeftText: nil,
@@ -327,28 +442,20 @@ private struct MediaSectionView: View {
       // MoviePilot 没有详情页的，按下直接播放，是播放图标（和单集卡片一样）。其余的按下打开详情页。
       bottomLeftIcon: opensApp ? AppSymbol.openInLibrary : playsDirectly ? AppSymbol.play : nil,
       loadsImage: loadsImage(at: index),
-      action: { opensApp ? openMediaItem(item) : openDetail(item, server: selectedServer) },
+      action: { opensApp ? openMediaItem(item) : openDetail(item, server: server) },
       // 媒体服务器上没有封面或读不到时，改用 TMDB 海报。
-      onPosterUnavailable: { [selectedServer] in viewModel.loadPosterFallback(for: item, server: selectedServer) }
+      onPosterUnavailable: { viewModel.loadPosterFallback(for: item, server: server) }
     )
     .accessibilityHint(opensApp ? "在媒体服务器 App 中打开" : playsDirectly ? "播放" : "打开详情")
     .compositingGroup()
     .contextMenu {
       // 按下打开的那一种不再重复列出；有详情页的不在这里直接播放，播放从详情页开始。
+      // 跳转媒体服务器 App 只在不能应用内播放时发生，这时没有「直接播放」可选，只给详情。
       if opensApp {
-        // 没有详情页的条目，在应用内打开就是直接播放。
-        if viewModel.playsDirectly(item, server: selectedServer) {
-          Button {
-            openDetail(item, server: selectedServer)
-          } label: {
-            Label("在应用内播放", systemImage: AppSymbol.play)
-          }
-        } else {
-          Button {
-            openDetail(item, server: selectedServer)
-          } label: {
-            Label("详情", systemImage: AppSymbol.details)
-          }
+        Button {
+          openDetail(item, server: server)
+        } label: {
+          Label("详情", systemImage: AppSymbol.details)
         }
       } else if canOpenMediaLibrary(item) {
         Button {
@@ -368,9 +475,12 @@ private struct MediaSectionView: View {
     // 卡片所在的服务器（建卡片时取，不用动作到达时选中的）：条目 ID 只在它自己的服务器上有意义。
     let server = selectedServer
     let action = viewModel.continueWatchingAction(for: item, server: server)
+    let images = cardImageURLs(for: item, server: server)
     ContinueWatchingCard(
       title: item.title,
-      stillURL: item.imageURLs().image,
+      stillURL: images.primary,
+      // 媒体服务器上没有剧照或读不到时，改用详情页顶部那张 TMDB 背景图。
+      fallbackURL: images.fallback,
       icon: action.badgeIcon,
       episodeText: ContinueWatchingDisplay.episodeText(type: item.type, subtitle: item.subtitle),
       progress: ContinueWatchingDisplay.progress(percent: item.percent),
@@ -384,6 +494,9 @@ private struct MediaSectionView: View {
         case .detail:
           openDetail(item, server: server)
         }
+      },
+      onImageUnavailable: {
+        viewModel.loadContinueWatchingPosterFallback(for: item, server: server)
       }
     )
     .accessibilityHint(action.accessibilityHint)
@@ -404,16 +517,64 @@ private struct MediaSectionView: View {
           Label("跳转媒体库", systemImage: AppSymbol.openInLibrary)
         }
       }
-      // 剧集的副标题是季集和集名，不是年份；按下时再按服务器上的外部编号认出是哪部片。
+      // 剧集的副标题是季集和集名，不是年份；有服务器条目 ID 时按下再按外部编号认出是哪部片。
       MediaServerSearchMenuItems(
         info: ContinueWatchingDisplay.mediaInfo(
           title: item.title, type: item.type, subtitle: item.subtitle),
-        resolveIdentity: { await viewModel.continueWatchingMediaInfo(for: item, server: server) })
+        resolveIdentity: continueWatchingIdentityResolver(for: item, server: server))
     }
+  }
+
+  private func continueWatchingIdentityResolver(
+    for item: MediaServerPlayItem, server: String
+  ) -> (@MainActor () async -> MediaInfo?)? {
+    guard trimmedNonEmpty([item.item_id?.value]) != nil else { return nil }
+    return { await viewModel.continueWatchingMediaInfo(for: item, server: server) }
   }
 
   private func canOpenMediaLibrary(_ item: MediaServerPlayItem) -> Bool {
     HomeViewModel.supportsMediaLibraryDeepLink(serverType: item.server_type)
+  }
+
+  /// 卡片显示和进详情占位共用同一份图片来源定义，避免两处各写一遍后漂移。
+  private func cardImageSources(
+    for item: MediaServerPlayItem, server: String
+  ) -> (primary: MediaDetailEntryPosterSource?, fallback: MediaDetailEntryPosterSource?) {
+    let image = item.image?.isEmpty == false ? item.image : nil
+    let useCookies = item.use_cookies?.value
+    switch content {
+    case .latest:
+      return (
+        image.map {
+          .mediaServer(image: $0, useCookies: useCookies, cardPosterPixelWidth: Self.cardPosterPixelWidth)
+        },
+        viewModel.posterFallbackSource(for: item, server: server)
+      )
+    case .continueWatching:
+      return (
+        image.map { .mediaServer(image: $0, useCookies: useCookies, cardPosterPixelWidth: nil) },
+        viewModel.continueWatchingPosterFallbackSource(for: item, server: server)
+      )
+    }
+  }
+
+  private func cardImageURLs(for item: MediaServerPlayItem, server: String) -> (primary: URL?, fallback: URL?) {
+    let sources = cardImageSources(for: item, server: server)
+    return (
+      sources.primary?.resolveURLs(using: .shared).first,
+      sources.fallback?.resolveURLs(using: .shared).first
+    )
+  }
+
+  private func cardPosterSources(
+    for item: MediaServerPlayItem, server: String
+  ) -> [MediaDetailEntryPosterSource] {
+    let sources = cardImageSources(for: item, server: server)
+    var result = [sources.primary, sources.fallback].compactMap { $0 }
+    if content == .latest, let image = item.image, !image.isEmpty {
+      result.append(.mediaServer(image: image, useCookies: item.use_cookies?.value, cardPosterPixelWidth: nil))
+    }
+    return result
   }
 
   /// 在应用内打开条目（见 `HomeViewModel.cardDestination`）：打开详情页，没有 TMDB 编号的直接播放。
@@ -422,19 +583,25 @@ private struct MediaSectionView: View {
   /// 期间页面变了（已经进了别的页）就不再推入、不再起播。
   private func openDetail(_ item: MediaServerPlayItem, server: String) {
     let navigationSource = navigationCoordinator.sourceToken()
-    // 详情冷加载拿它当全屏背景兜底，不能降成卡片尺寸。
+    let actionSource = MediaActionSource(
+      coordinator: navigationCoordinator, token: navigationSource)
     let loadingPosterURL = item.imageURLs().image
     Task {
       let destination: HomeViewModel.CardDestination?
       if content == .continueWatching {
         destination = await viewModel.continueWatchingDetailTarget(
-          for: item, server: server, using: mediaActionHandler).map { .detail($0) }
+          for: item, server: server, using: mediaActionHandler, source: actionSource
+        ).map { .detail($0) }
       } else {
-        destination = await viewModel.cardDestination(for: item, server: server, using: mediaActionHandler)
+        destination = await viewModel.cardDestination(
+          for: item, server: server, using: mediaActionHandler, source: actionSource)
       }
       switch destination {
       case .detail(let target):
-        navigationCoordinator.push(target, loadingPosterURL: loadingPosterURL, ifCurrent: navigationSource)
+        let sourcePosterSources = cardPosterSources(for: item, server: server)
+        navigationCoordinator.push(
+          target, loadingPosterURL: loadingPosterURL, sourcePosterSources: sourcePosterSources,
+          ifCurrent: navigationSource)
       case .play(let target):
         guard navigationCoordinator.isCurrent(navigationSource) else { return }
         play(target, from: item)
@@ -482,27 +649,32 @@ private struct MediaServerSearchMenuItems: View {
     if canSearchResources {
       Button {
         let navigationSource = navigationCoordinator.sourceToken()
+        let actionSource = MediaActionSource(
+          coordinator: navigationCoordinator, token: navigationSource)
         Task {
-          guard APIService.shared.canAccess(.search) else { return }
+          guard APIService.shared.canAccess(.search), actionSource.isCurrent else { return }
           let sessionSnapshot = APIService.shared.sessionSnapshot()
-          var info = self.info
-          if let resolved = await resolveIdentity?() { info = resolved }
-          // 期间换了账号就终止整个操作：不能拿旧账号的媒体标题向新会话发识别请求。
-          guard APIService.shared.isSessionUnchanged(from: sessionSnapshot) else { return }
+          // 识别进度只在外部身份查询和 TMDB 识别期间显示；拿到目标后立刻结束，不覆盖后续站点接口耗时。
           // 识别不出来会退回按标题搜索，动作照样完成，所以这里不弹「未识别到此媒体的TMDB信息」：
           // 否则弹窗与跳转同时发生。
-          if let target = await mediaActionHandler.getTMDBJumpTarget(
-            for: info, notifyWhenUnrecognized: false, useSharedMapping: false)
-          {
+          let (info, target) = await mediaActionHandler.recognizeMediaServerTarget(
+            for: self.info,
+            resolveIdentity: resolveIdentity,
+            notifyWhenUnrecognized: false, useSharedMapping: false,
+            source: actionSource,
+            sessionSnapshot: sessionSnapshot
+          )
+          // 期间换了账号或离开原页面就终止整个操作：不再继续读取默认搜索站点。
+          guard APIService.shared.isSessionUnchanged(from: sessionSnapshot), actionSource.isCurrent else { return }
+          if let target {
             if let request = await mediaActionHandler.searchResourcesTargetUsingDefaultSites(
-              for: target)
+              for: target, source: actionSource)
             {
               navigationCoordinator.push(request, ifCurrent: navigationSource)
             }
           } else {
-            guard APIService.shared.isSessionUnchanged(from: sessionSnapshot) else { return }
             let sites = await SystemViewModel.normalizedDefaultSearchSitesString()
-            guard APIService.shared.isSessionUnchanged(from: sessionSnapshot) else { return }
+            guard APIService.shared.isSessionUnchanged(from: sessionSnapshot), actionSource.isCurrent else { return }
             let request = ResourceSearchRequest(
               keyword: info.title ?? "", type: info.type, area: nil, title: nil, year: nil,
               season: nil, mediaInfo: nil, sites: sites)
@@ -515,13 +687,13 @@ private struct MediaServerSearchMenuItems: View {
       if SubtitleSearchRequest.supportsSubtitleSearch(type: info.type) {
         Button {
           let navigationSource = navigationCoordinator.sourceToken()
+          let actionSource = MediaActionSource(
+            coordinator: navigationCoordinator, token: navigationSource)
           Task {
-            let sessionSnapshot = APIService.shared.sessionSnapshot()
-            var info = self.info
-            if let resolved = await resolveIdentity?() { info = resolved }
-            guard APIService.shared.isSessionUnchanged(from: sessionSnapshot) else { return }
             if let request = await mediaActionHandler.subtitleSearchRequestUsingDefaultSites(
-              for: info, recognizeIfNeeded: true
+              for: info, recognizeIfNeeded: true,
+              resolveIdentity: resolveIdentity,
+              source: actionSource
             ) {
               navigationCoordinator.push(request, ifCurrent: navigationSource)
             }

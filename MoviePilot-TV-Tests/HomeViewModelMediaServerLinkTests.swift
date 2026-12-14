@@ -5,6 +5,13 @@ import XCTest
 
 @MainActor
 final class HomeViewModelMediaServerLinkTests: XCTestCase {
+  /// HomeViewModel 的 nonisolated deinit 不能再因存储 @MainActor 类属性触发 tvOS 18 的隔离析构崩溃。
+  func testTemporaryHomeViewModelsDeallocate() {
+    for _ in 0..<20 {
+      _ = HomeViewModel(apiService: APIService.shared)
+    }
+  }
+
   func testLatestBatchKeepsItemsWithMissingOrNullTitles() throws {
     let data = Data(
       """
@@ -214,14 +221,50 @@ final class HomeViewModelMediaServerLinkTests: XCTestCase {
   }
 
   func testRecentCardsNeverPlayDirectlyAndOnlyJumpWhenTheServerAppCanOpen() {
-    // 能跳转、没选在应用内打开：跳到媒体服务器 App（卡片带跳转图标）。
-    XCTAssertTrue(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: true, canPlayInApp: true, prefersInApp: false))
-    XCTAssertTrue(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: true, canPlayInApp: false, prefersInApp: true))
-    // 能在应用内播放且选了在应用内打开：打开详情页。
-    XCTAssertFalse(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: true, canPlayInApp: true, prefersInApp: true))
+    // 能跳转、不能在应用内播放（含关掉了「应用内播放」）：跳到媒体服务器 App（卡片带跳转图标）。
+    XCTAssertTrue(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: true, canPlayInApp: false))
+    // 能在应用内播放：打开详情页。
+    XCTAssertFalse(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: true, canPlayInApp: true))
     // 服务器不支持跳转（如 Jellyfin）：一律打开详情页。
-    XCTAssertFalse(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: false, canPlayInApp: false, prefersInApp: false))
-    XCTAssertFalse(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: false, canPlayInApp: true, prefersInApp: false))
+    XCTAssertFalse(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: false, canPlayInApp: false))
+    XCTAssertFalse(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: false, canPlayInApp: true))
+  }
+
+  /// 解析不出条目时 Plex 只能打开 App 首页：结果必须是 appOnly，不能混进条目深链。
+  func testPlexLinkWithoutItemTargetIsAppOnly() {
+    let outcome = MediaLibraryAppLink.resolve(
+      serverType: .plex,
+      link: "http://plex.local/web/index.html",
+      itemID: "raw-1",
+      serverID: "srv",
+      rawID: "raw-1")
+    guard case .appOnly(let url) = outcome else {
+      return XCTFail("应返回 appOnly，实际为 \(outcome)")
+    }
+    XCTAssertEqual(url.absoluteString, "plex://")
+  }
+
+  /// 媒体库页按下卡片直接打开 App：解析不出条目时仍打开 Plex 首页（详情页的跳转按钮才不接受它）。
+  func testOpenMediaItemStillOpensPlexHomeWhenNoItemTarget() throws {
+    let item = try decodePlayItem(
+      #"{"id":"raw-1","title":"Plex Item","link":"http://plex.local/web/index.html","server_type":"plex"}"#)
+    XCTAssertEqual(openMediaItemURL(item)?.absoluteString, "plex://")
+  }
+
+  /// 能解析出条目时仍是条目深链，不能被当成 App 首页。
+  func testPlexPreplayLinkIsItemLink() throws {
+    let outcome = MediaLibraryAppLink.resolve(
+      serverType: .plex,
+      link: "http://plex.local/web/index.html#!/media/srv/com.plexapp.plugins.library",
+      itemID: nil,
+      serverID: nil,
+      rawID: "raw-1")
+    guard case .url(let url) = outcome else {
+      return XCTFail("应返回条目深链，实际为 \(outcome)")
+    }
+    let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+    XCTAssertEqual(components.scheme, "plex")
+    XCTAssertEqual(components.host, "preplay")
   }
 
   func testDetailPlayLinkBuildsAppDeepLinkForSupportedServers() throws {

@@ -1,3 +1,4 @@
+import AetherEngine
 import Combine
 import XCTest
 
@@ -16,7 +17,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: "v3.2.6"))
     XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: "3.2.6"))
     XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: "v3.2.6-1"), "热修复版本照常提供")
-    XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: "v3.3.0"), "未登记的更新版本照常提供")
+    XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: "v9.9.9"), "未登记的更新版本照常提供")
     XCTAssertFalse(InAppPlaybackAvailability.supports(backendVersion: nil), "读不出版本时不提供")
     XCTAssertFalse(InAppPlaybackAvailability.supports(backendVersion: "dev"), "无法解析的版本不提供")
     XCTAssertTrue(
@@ -283,10 +284,168 @@ final class EpisodePlaybackModelTests: XCTestCase {
       SystemViewModel.playbackSettingRows(backendVersion: nil, inAppPlaybackEnabled: true), [.versionRequirement])
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(backendVersion: "v3.2.6", inAppPlaybackEnabled: true),
-      [.inAppPlayback, .homeMediaTap])
+      [.inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio, .audioLanguage, .subtitleLanguage,
+        .subtitleMode, .clearTrackMemory])
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(backendVersion: "v3.2.6", inAppPlaybackEnabled: false), [.inAppPlayback],
-      "关掉后只在应用内播放才有意义的两项不显示")
+      SystemViewModel.playbackSettingRows(backendVersion: "v3.2.6", inAppPlaybackEnabled: false),
+      [.inAppPlayback],
+      "关掉应用内播放后只留应用内播放开关：1080p 上采样和无损环绕声都只作用于应用内播放器")
+  }
+
+  /// 上采样只在设备支持且偏好打开时才传给引擎；设备不支持时存量 true 必须被拦住，
+  /// 否则引擎会判定「要放大」并切到软件解码，画面却不会放大。
+  func testUpscaleOptionIsDroppedWhereTheStageIsMissing() {
+    XCTAssertFalse(
+      UpscaleAvailability.resolved(preference: true, isSupported: false),
+      "不支持的设备上即使偏好是 true 也不能传下去")
+    XCTAssertFalse(UpscaleAvailability.resolved(preference: false, isSupported: false))
+    XCTAssertTrue(UpscaleAvailability.resolved(preference: true, isSupported: true))
+    XCTAssertFalse(UpscaleAvailability.resolved(preference: false, isSupported: true))
+  }
+
+  /// 只验证载入选项时用的空载荷：地址以外都不带。
+  private func emptyLoadPayload() -> PlaybackPayload {
+    PlaybackPayload(media: .url(URL(string: "http://lan.playback-tests.local/Videos/m1/stream.mkv")!))
+  }
+
+  /// 载入选项按真实平台门禁决定是否传上采样，并保留字幕与附件的既有设置。
+  /// 有人把 `load()` 里的门禁去掉、直接读偏好时，模拟器上这条会挂。
+  @MainActor
+  func testLoadOptionsCarryUpscalingOnlyWhereTheStageExists() {
+    let options = AetherPlayer.makeLoadOptions(
+      payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(),
+      matchContentEnabled: false, upscalePreference: true)
+    #if targetEnvironment(simulator)
+    XCTAssertFalse(options.upscalesFullHDVideo, "模拟器上引擎没有放大阶段，不能把偏好传下去")
+    #else
+    if #available(tvOS 26.0, *) {
+      XCTAssertTrue(options.upscalesFullHDVideo)
+    } else {
+      XCTAssertFalse(options.upscalesFullHDVideo, "tvOS 26 以下没有放大阶段，不能把偏好传下去")
+    }
+    #endif
+    // EWA 跟着传下去的超分一起出现：本机支持时设，不支持时两件都不传，不让选项带上没生效的设置。
+    XCTAssertEqual(options.ewaLanczos, UpscaleAvailability.isSupported ? EWALanczosSettings() : nil)
+    XCTAssertTrue(options.skipsContainerAttachments, "附件读取的既有设置不能丢")
+    XCTAssertEqual(options.preferredSubtitleLanguages, TrackSelectionPolicy().loadPreferences().subtitleLanguages)
+    XCTAssertFalse(options.matchContentEnabled)
+
+    let off = AetherPlayer.makeLoadOptions(
+      payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(),
+      matchContentEnabled: true, upscalePreference: false)
+    XCTAssertFalse(off.upscalesFullHDVideo)
+    XCTAssertNil(off.ewaLanczos, "关掉超分时不设 EWA：载入选项只带生效的意图")
+    XCTAssertTrue(off.matchContentEnabled)
+
+    // 设备支持与否由参数注入，模拟器上也能跑到「支持 + 开」这条正向分支。
+    let supported = AetherPlayer.makeLoadOptions(
+      payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(),
+      matchContentEnabled: false, upscalePreference: true, upscaleSupported: true)
+    XCTAssertTrue(supported.upscalesFullHDVideo)
+    XCTAssertEqual(supported.ewaLanczos, EWALanczosSettings(), "超分传下去时按引擎默认档位用 EWA Lanczos")
+
+    let unsupported = AetherPlayer.makeLoadOptions(
+      payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(),
+      matchContentEnabled: false, upscalePreference: true, upscaleSupported: false)
+    XCTAssertFalse(unsupported.upscalesFullHDVideo)
+    XCTAssertNil(unsupported.ewaLanczos, "设备没有放大阶段时不设 EWA")
+  }
+
+  /// 无损环绕声偏好决定引擎转码音轨的输出方式：关时 E-AC-3 5.1（任何音响都有环绕），开时 FLAC 无损 7.1。
+  @MainActor
+  func testLoadOptionsMapLosslessAudioPreferenceToBridgeMode() {
+    XCTAssertEqual(
+      AetherPlayer.makeLoadOptions(
+        payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(),
+        matchContentEnabled: true, losslessAudioPreference: false
+      ).audioBridgeMode,
+      .surroundCompat)
+    XCTAssertEqual(
+      AetherPlayer.makeLoadOptions(
+        payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(),
+        matchContentEnabled: true, losslessAudioPreference: true
+      ).audioBridgeMode,
+      .lossless)
+  }
+
+  /// 无损环绕声默认关（老 ARC 音响开了只剩立体声），写入后读得到；重新进入设置页时视图模型重读。
+  @MainActor
+  func testLosslessSurroundAudioPreferenceDefaultsOffAndReloads() {
+    let key = PlaybackPreferences.losslessSurroundAudioKey
+    let original = UserDefaults.standard.object(forKey: key)
+    defer {
+      if let original {
+        UserDefaults.standard.set(original, forKey: key)
+      } else {
+        UserDefaults.standard.removeObject(forKey: key)
+      }
+    }
+    UserDefaults.standard.removeObject(forKey: key)
+    XCTAssertFalse(PlaybackPreferences.losslessSurroundAudio, "默认关闭，老 ARC 音响开了会只剩立体声")
+    XCTAssertEqual(
+      AetherPlayer.makeLoadOptions(
+        payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(), matchContentEnabled: true
+      ).audioBridgeMode, .surroundCompat)
+
+    let viewModel = SystemViewModel()
+    XCTAssertFalse(viewModel.losslessSurroundAudio)
+    viewModel.losslessSurroundAudio = true
+    XCTAssertTrue(PlaybackPreferences.losslessSurroundAudio, "设置页的开关要写回偏好")
+    XCTAssertEqual(
+      AetherPlayer.makeLoadOptions(
+        payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(), matchContentEnabled: true
+      ).audioBridgeMode, .lossless)
+
+    UserDefaults.standard.set(false, forKey: key)
+    viewModel.reloadPlaybackSettings()
+    XCTAssertFalse(viewModel.losslessSurroundAudio, "重新进入设置页要读到别处改过的值")
+  }
+
+  /// 重新进入「播放设置」时重读上采样偏好，不沿用创建视图模型时读到的旧值。
+  @MainActor
+  func testReloadPlaybackSettingsPicksUpUpscalePreference() {
+    let key = PlaybackPreferences.upscalesFullHDVideoKey
+    let original = UserDefaults.standard.object(forKey: key)
+    defer {
+      if let original {
+        UserDefaults.standard.set(original, forKey: key)
+      } else {
+        UserDefaults.standard.removeObject(forKey: key)
+      }
+    }
+
+    UserDefaults.standard.set(false, forKey: key)
+    let viewModel = SystemViewModel()
+    XCTAssertFalse(viewModel.upscalesFullHDVideo)
+
+    // 偏好被别处改过：重新进入设置页要读到新值，不能展示陈旧状态。
+    UserDefaults.standard.set(true, forKey: key)
+    viewModel.reloadPlaybackSettings()
+    XCTAssertTrue(viewModel.upscalesFullHDVideo)
+
+    UserDefaults.standard.set(false, forKey: key)
+    viewModel.reloadPlaybackSettings()
+    XCTAssertFalse(viewModel.upscalesFullHDVideo)
+  }
+
+  /// 1080p 上采样开关的默认值与往返：默认关，写入后读得到，关回去也读得到。
+  func testUpscalesFullHDVideoPreferenceDefaultsOffAndRoundTrips() {
+    let key = PlaybackPreferences.upscalesFullHDVideoKey
+    let original = UserDefaults.standard.object(forKey: key)
+    defer {
+      if let original {
+        UserDefaults.standard.set(original, forKey: key)
+      } else {
+        UserDefaults.standard.removeObject(forKey: key)
+      }
+    }
+    UserDefaults.standard.removeObject(forKey: key)
+    XCTAssertFalse(
+      PlaybackPreferences.upscalesFullHDVideo, "默认关闭，避免默默把 1080p 片源切到软件解码")
+    PlaybackPreferences.setUpscalesFullHDVideo(true)
+    XCTAssertTrue(PlaybackPreferences.upscalesFullHDVideo)
+    PlaybackPreferences.setUpscalesFullHDVideo(false)
+    XCTAssertFalse(PlaybackPreferences.upscalesFullHDVideo)
   }
 
   func testBackendVersionGatePolarities() {
@@ -409,11 +568,11 @@ final class EpisodePlaybackModelTests: XCTestCase {
 
   @MainActor
   func testLibraryItemIDIsOnlyTriedOnTheServerThatOwnsIt() {
-    XCTAssertEqual(PlaybackCoordinator.idFallbackStrictness(on: "a", owner: "a", strict: true), false, "所属服务器上不要求外部编号")
-    XCTAssertNil(PlaybackCoordinator.idFallbackStrictness(on: "b", owner: "a", strict: true), "别的服务器上同号的是另一部")
-    XCTAssertNil(PlaybackCoordinator.idFallbackStrictness(on: "b", owner: "a", strict: false), "只启用一台也不拿别处的 ID 找")
-    XCTAssertEqual(PlaybackCoordinator.idFallbackStrictness(on: "a", owner: nil, strict: true), true)
-    XCTAssertEqual(PlaybackCoordinator.idFallbackStrictness(on: "a", owner: nil, strict: false), false)
+    XCTAssertEqual(PlaybackServerPool.idFallbackStrictness(on: "a", owner: "a", strict: true), false, "所属服务器上不要求外部编号")
+    XCTAssertNil(PlaybackServerPool.idFallbackStrictness(on: "b", owner: "a", strict: true), "别的服务器上同号的是另一部")
+    XCTAssertNil(PlaybackServerPool.idFallbackStrictness(on: "b", owner: "a", strict: false), "只启用一台也不拿别处的 ID 找")
+    XCTAssertEqual(PlaybackServerPool.idFallbackStrictness(on: "a", owner: nil, strict: true), true)
+    XCTAssertEqual(PlaybackServerPool.idFallbackStrictness(on: "a", owner: nil, strict: false), false)
   }
 
   @MainActor

@@ -27,12 +27,18 @@ protocol VideoPlayerSupplement: Displayable, Identifiable, View {
 
     var presentationStyle: VideoPlayerSupplementPresentationStyle { get }
     var preferredFocusID: String { get }
+    /// 打开这个面板时是否要整体抬高，把有效画面底部的字幕区域让出来（见 `PlayerPanelLayout.subtitleAvoidanceExtraHeight`）。
+    var avoidsBottomSubtitles: Bool { get }
 }
 
 extension VideoPlayerSupplement {
 
     var presentationStyle: VideoPlayerSupplementPresentationStyle {
         .regular
+    }
+
+    var avoidsBottomSubtitles: Bool {
+        false
     }
 
     var preferredFocusID: String {

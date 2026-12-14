@@ -162,6 +162,43 @@ final class HomeViewModelMediaServerSnapshotTests: XCTestCase {
     XCTAssertFalse(viewModel.latestLoadFailed)
   }
 
+  /// 一台服务器失败或恢复、另一台被取消时，`latestLoadFailed` 与 `latestFailures` 始终一致。
+  func testPartialCancellationKeepsLatestLoadFailedAligned() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    await viewModel.refreshData()
+
+    HomeMediaServerSnapshotURLProtocol.stub.setLatestResult(server: "emby", .httpStatus500)
+    HomeMediaServerSnapshotURLProtocol.stub.setLatestResult(server: "plex", .cancelled)
+    await viewModel.refreshData()
+    XCTAssertEqual(viewModel.latestFailures, ["emby": .other])
+    XCTAssertTrue(viewModel.latestLoadFailed)
+
+    HomeMediaServerSnapshotURLProtocol.stub.setLatestResult(server: "emby", .success(["Emby New"]))
+    HomeMediaServerSnapshotURLProtocol.stub.setLatestResult(server: "plex", .cancelled)
+    await viewModel.refreshData()
+    XCTAssertTrue(viewModel.latestFailures.isEmpty)
+    XCTAssertFalse(viewModel.latestLoadFailed)
+  }
+
+  /// 读不到服务器配置时整行都没刷新：已显示的每台服务器都提示刷新失败，卡片保留。
+  func testConfigFailureAfterSuccessMarksEveryShownServer() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    await viewModel.refreshData()
+    XCTAssertNil(viewModel.latestSelectedFailure)
+
+    HomeMediaServerSnapshotURLProtocol.stub.setMediaServersResult(.httpStatus500)
+    await viewModel.refreshData()
+
+    XCTAssertEqual(viewModel.latestMedia.map(\.title), ["Emby Latest"])
+    XCTAssertEqual(viewModel.latestFailures, ["emby": .other, "plex": .other])
+
+    HomeMediaServerSnapshotURLProtocol.stub.setMediaServersResult(.success)
+    await viewModel.refreshData()
+    XCTAssertTrue(viewModel.latestFailures.isEmpty)
+  }
+
   func testMediaServerConfigFailureSetsLoadFailedFlag() async throws {
     HomeMediaServerSnapshotURLProtocol.stub.setMediaServersResult(.httpStatus500)
 

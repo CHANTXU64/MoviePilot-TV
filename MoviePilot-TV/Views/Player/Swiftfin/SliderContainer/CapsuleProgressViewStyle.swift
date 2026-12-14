@@ -8,7 +8,7 @@
 // 本文件改自 Swiftfin：Shared/Extensions/ProgressViewStyle/CapsuleProgressViewStyle.swift
 // Modifications for MoviePilot-TV are also licensed under MPL-2.0.
 //
-// 修改：底槽改用播放界面统一的玻璃（`PlayerGlassBackground`）。
+// 修改：底槽改用播放界面统一的玻璃（`.playerGlass(in:)`），进度填充和中点刻度随玻璃明暗自适应。
 //
 
 import SwiftUI
@@ -53,11 +53,12 @@ struct CapsuleProgressViewStyle: ProgressViewStyle {
     }
 
     func makeBody(configuration: Configuration) -> some View {
-        // 底槽是和按钮同一种玻璃（见 `PlayerGlassBackground`），已播部分是白色。
-        PlayerGlassBackground(shape: Capsule())
+        // 底槽决定尺寸，进度填充与中点刻度放在 overlay 里不反向撑宽（片尾填充宽 `width + height`），
+        // 整条轨道最后套 `.playerGlass(in:)`，让轨道衬底、填充、刻度与描边在亮暗画面下都随玻璃自适应。
+        Capsule()
+            .fill(.primary.opacity(0.14))
             .overlay(alignment: .leading) {
                 ZStack(alignment: .leading) {
-
                     if showsProgress {
                         if let secondaryProgress, secondaryProgress > (configuration.fractionCompleted ?? 0) {
                             buildCapsule(for: secondaryProgress)
@@ -85,7 +86,8 @@ struct CapsuleProgressViewStyle: ProgressViewStyle {
             .trackingSize($contentSize)
             .clipShape(Capsule())
             .overlay {
-                Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.5)
+                Capsule().strokeBorder(.primary.opacity(0.22), lineWidth: 0.5)
             }
+            .playerGlass(in: Capsule())
     }
 }

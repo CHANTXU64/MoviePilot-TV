@@ -57,10 +57,6 @@ extension FormatStyle where Self == PlaybackRateStyle {
     nonisolated static var playbackRate: PlaybackRateStyle {
         PlaybackRateStyle()
     }
-
-    nonisolated static func playbackRate(precision: Int) -> PlaybackRateStyle {
-        PlaybackRateStyle(precision: precision)
-    }
 }
 
 nonisolated struct PlaybackRateStyle: FormatStyle {

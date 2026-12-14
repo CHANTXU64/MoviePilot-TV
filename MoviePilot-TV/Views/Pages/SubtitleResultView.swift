@@ -156,7 +156,7 @@ private struct SubtitleResultCard: View {
     Button(action: onSelect) {
       cardContent
     }
-    .buttonStyle(TextCardButtonStyle())
+    .buttonStyle(TextCardButtonStyle(emphasizesFocus: true))
   }
 
   private var cardContent: some View {

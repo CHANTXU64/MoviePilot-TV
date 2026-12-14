@@ -14,33 +14,6 @@
 
 ## 待评估功能
 
-### 后端连接状态与自动重连
-
-- 来源：MoviePilot Web `v2.14.0 -> v2.14.4` 增加 `system/ping` 服务探测、在线/检查中/离线状态、退避重试和手动重试提示。
-- 当前判断：TV 已有服务器信息、登录凭据刷新和请求失败提示，但没有全局后端连接状态或统一重连入口。
-- 可评估方向：
-  - 是否在现有通知层增加非阻塞连接提示，而不是新增独立离线页面。
-  - 区分设备断网、请求超时、后端不可达和登录失效，避免把鉴权失败当成离线。
-  - 使用有限频率的 `system/ping` 与退避重试，并在应用进入后台或退出登录后停止探测。
-
-### Agent Assistant / Web Agent
-
-- 来源：MoviePilot Web / Backend `v2.13.6 -> v2.13.14` 新增 Agent Assistant、会话历史、附件上传、音频输入输出等能力。
-- 当前判断：偏 Web 交互和后台助手能力，不属于 TV 端兼容必修项。
-- 可评估方向：
-  - 是否存在适合遥控器/语音输入的大屏助手入口。
-  - 是否只提供只读问答，避免在 TV 端执行复杂后台操作。
-  - 是否需要复用后端 `AI_AGENT_ENABLE`、`AI_AGENT_HIDE_ENTRY`、音频能力开关。
-
-### 通知中心与通知历史
-
-- 来源：MoviePilot Web / Backend `v2.13.6 -> v2.13.14` 强化通知中心、通知历史和未读提示。
-- 当前判断：TV 端已有本地错误通知机制，未实现完整通知中心。
-- 可评估方向：
-  - 是否需要一个只读通知列表，展示后台任务、订阅、下载结果。
-  - 是否需要未读角标或系统页入口。
-  - 是否避免把后台管理消息流直接搬到 TV 首屏。
-
 ### 下载任务高级字段与控制
 
 - 来源：Backend `DownloaderTorrent` 新增 `save_path`、`content_path`、`category`、限速、trackers 等字段；Web 增加下载器后缀和更多下载控制。
@@ -52,7 +25,7 @@
 
 ### 媒体卡片状态批量查询
 
-- 来源：MoviePilot Backend `v3.2.1` 新增 `POST /media/status`（单次最多 50 项，按输入顺序返回 `item_id`、`subscribed` 和同来源各季订阅模式）；配套 Web `v3.2.2` 用它把媒体详情页和首页/探索页卡片的入库与订阅状态合并成一次请求，并在 `v3.2.1` 以下回退旧的 `/mediaserver/exists` + `/subscribe/media/{media_id}`。
+- 来源：MoviePilot Backend `v3.2.1` 新增 `POST /media/status`（单次最多 50 项，按输入顺序返回 `item_id`、`subscribed` 和同来源各季订阅模式）；`v3.3.1` 起该端点对非 TMDB 来源会用已有 TMDB 关系回查本地媒体库（`b1bacd883`）。配套 Web `v3.2.2` 用它把媒体详情页和首页/探索页卡片的入库与订阅状态合并成一次请求，并在 `v3.2.1` 以下回退旧的 `/mediaserver/exists` + `/subscribe/media/{media_id}`。
 - 当前判断：不属于兼容必修，暂时不跟进。TV 端目前只在媒体详情页查询状态，且只对电影发 `/mediaserver/exists`；详情页主体 `/media/{id}` 和应用内头像、订阅列表、分季页都走其他请求，改为批量接口最多只是把两个后台并行请求合成一个，每页省一次 DB 往返，用户可见的首屏速度、加载遮罩和按钮文案都没有变化。TV 的媒体卡片、媒体网格和首页目前不展示订阅或入库角标，不存在 Web 那种“每屏几十张卡片各查两次状态”的场景。
 - 可评估方向：
   - 触发条件：TV 端决定在媒体卡片或分季页展示订阅/入库角标，或详情页 `/media/{id}` 不再返回订阅相关字段、迫使客户端拆出状态查询时，再重新评估。
@@ -74,7 +47,7 @@
 
 ### 资源搜索诊断面板
 
-- 来源：MoviePilot Backend `v3.2.4` 的搜索诊断：`app/schemas/search.py` 新增 `SearchDiagnostics` 等模型，SSE `done` 事件携带可选 `diagnostics`（各来源 outcome/`raw_count`、被过滤规则拒绝的原因、规则组是否适用、警告），`/search/last/context` 返回可选 `diagnostics` 并把上次搜索上下文改为按登录用户保存/读取。配套 Web `v3.2.4` 已实现诊断面板：`c1341f5d feat(resource): 显示搜索原因和规则未适用提示`（#901），随后 `4963ab48` 调整了诊断条的视觉权重。`v3.2.6` 的 `bbc779523 fix(filter): migrate legacy rule IDs and diagnose invalid groups` 又给 `SearchDiagnosticWarning` 增加可选 `rule_ids`（规则配置错误涉及的完整 ID，默认空列表、空值不序列化），并把现有解析器无法解析的旧自定义规则 ID 迁移为稳定新 ID。Web `v3.2.7` 的 `390bfd33 fix(search): hide inapplicable rule notices`（#942）进一步隐藏不适用的规则提示；未来 TV 做诊断面板时，不适用的规则组不应显示为可操作规则，也不要渲染规则级跳转。
+- 来源：MoviePilot Backend `v3.2.4` 的搜索诊断：`app/schemas/search.py` 新增 `SearchDiagnostics` 等模型，SSE `done` 事件携带可选 `diagnostics`（各来源 outcome/`raw_count`、被过滤规则拒绝的原因、规则组是否适用、警告），`/search/last/context` 返回可选 `diagnostics` 并把上次搜索上下文改为按登录用户保存/读取。配套 Web `v3.2.4` 已实现诊断面板：`c1341f5d feat(resource): 显示搜索原因和规则未适用提示`（#901），随后 `4963ab48` 调整了诊断条的视觉权重。`v3.2.6` 的 `bbc779523 fix(filter): migrate legacy rule IDs and diagnose invalid groups` 又给 `SearchDiagnosticWarning` 增加可选 `rule_ids`（规则配置错误涉及的完整 ID，默认空列表、空值不序列化），并把现有解析器无法解析的旧自定义规则 ID 迁移为稳定新 ID。Web `v3.2.7` 的 `390bfd33 fix(search): hide inapplicable rule notices`（#942）进一步隐藏不适用的规则提示；未来 TV 做诊断面板时，不适用的规则组不应显示为可操作规则，也不要渲染规则级跳转。`v3.2.16` 的 `SubscriptionBatchStatus` 新增 `rejected_count` 与 `rejection_reasons`（批次内按原因汇总的计数，不是逐条诊断），可以作为「有资源但被规则拒绝」的空状态摘要来源；该能力按 `>= v3.2.16` 门禁。
 - 当前判断：不属于兼容必修。TV 的 `MoviePilot-TV/Models/Models.swift` 中 `SearchStreamEvent` 未声明 `diagnostics`，SSE 解码时安全忽略新增字段，`/search/last/context` 也没有调用。TV 资源搜索的空状态（`PagedResourceResultsView` 的「未找到相关资源」）只能通过 `ResourceSearchSession.emptyDescription` 区分「本次尚未找到资源」「已收到的资源均被 TV 本地过滤规则排除」「没有符合当前筛选条件的资源」三种客户端原因，无法解释站点级别或后端过滤规则级别的「为什么没有」。
 - 可评估方向：
   - 在资源搜索结果页的空状态里展示后端诊断摘要：各来源是否返回、原始条数，被后端过滤规则拒绝的数量与原因分布，未适用的规则组，以及警告；有结果时是否展示按实际高频问题再定，避免占用大屏首屏空间。
@@ -94,20 +67,61 @@
 
 ### 订阅日历与特殊季显示
 
-- 来源：Web 在订阅日历、特殊季标签、订阅进度展示上有持续优化。
-- 当前判断：目前不是 TV 端兼容阻断；订阅核心契约仍由 `docs/subscription-compatibility-checklist.md` 维护。
+- 来源：Web 在订阅日历、特殊季标签、订阅进度展示上有持续优化；`v3.2.12` 给 `CalendarSubscription` 增加可选 `start_episode`，并把 `completed_episode` 的派生计算改为把起始集之前的集数视为无需下载，不再重复计入缺集（同时影响订阅列表和 `/subscribe/calendar` 的响应值）。
+- 当前判断：目前不是 TV 端兼容阻断；订阅核心契约仍由 `docs/subscription-compatibility-checklist.md` 维护。TV 没有日历视图，订阅卡片上的 `completed_episode` 是原值透传，v3.2.12 只是让该值更准确。
 - 可评估方向：
-  - 是否增加 TV 端订阅日历视图。
-  - 是否改进第 0 季、特别篇、特殊季标签显示。
-  - 是否在订阅卡片上展示更细的入库/缺失进度说明。
+  - 是否增加 TV 端订阅日历视图。若跟进，必须用 `start_episode` 过滤起始集之前的日期和集号，并按 `>= v3.2.12` 门禁；低于该版本没有该字段，不能自行从 `total_episode`/`lack_episode` 反推。
+  - 是否改进第 0 季、特别篇、特殊季标签显示。特殊季仍按现有订阅身份和快照展示，不能因 `completed_episode` 的计算变化改写取消、写回或搜索逻辑。
+  - 是否在订阅卡片上展示更细的入库/缺失进度说明；展示前要区分 `total_episode`、`lack_episode` 和 `completed_episode` 的口径，避免把后端派生值反写回订阅。
 
 ### 媒体服务器流式播放与搜索
 
-- 来源：MoviePilot Backend `v3.2.7` 新增 `POST /mediaserver/stream-ticket`、`GET /mediaserver/search`、`GET /mediaserver/stream-info`、`POST /mediaserver/stream-info/music`、`GET /mediaserver/stream`、`/stream-subtitle`、`/stream-lyrics` 与 `/mediaserver/episodes*`；`v3.2.8` 的原生流改为优先代理媒体服务器上游，并新增 `GET /mediaserver/episode-metadata`（Web 媒体库搜索的选集弹层使用）。
-- 当前判断：仍不跟进。TV 播放器直连 Emby/Jellyfin/Plex，不经过后端的原生流代理，`/mediaserver/stream*` 对其没有收益；`episode-metadata` 与 TV 已有的 TMDB 季集、媒体服务器集标识重叠，不构成兼容缺口。TV 现有 `/mediaserver/exists`、`/mediaserver/notexists`、`/mediaserver/latest` 路径没有受影响；在真实后端与上游 Web 的调用方式稳定前，不做大屏入口或播放器改造。
+- 来源：MoviePilot Backend `v3.2.7` 新增 `POST /mediaserver/stream-ticket`、`GET /mediaserver/search`、`GET /mediaserver/stream-info`、`POST /mediaserver/stream-info/music`、`GET /mediaserver/stream`、`/stream-subtitle`、`/stream-lyrics` 与 `/mediaserver/episodes*`；`v3.2.8` 的原生流改为优先代理媒体服务器上游，并新增 `GET /mediaserver/episode-metadata`（Web 媒体库搜索的选集弹层使用）；`v3.2.10` 又新增 `GET /mediaserver/browse`、`/filters`、`/detail`、`/seasons`、`/season-episodes` 和 `POST /mediaserver/progress`，并扩展 `/mediaserver/search` 的媒体类型、服务器和媒体库过滤；`v3.2.13` 给 `stream-info` 增加无凭据 STRM 直链 `strm_url` 和媒体源 `direct_url`；`v3.2.14` 新增 `/mediaserver/account-bindings`，`stream-info` 增加播放路由、播放会话和进度同步字段，`/stream` 接受 HEAD，`/progress` 增加会话事件。
+- 当前判断：仍不跟进。TV 播放器直连 Emby/Jellyfin/Plex，不经过后端的原生流代理，`/mediaserver/stream*` 对其没有收益；`v3.2.14` 的账号绑定和实时会话同步同样服务于 MP 代理播放，TV 没有对应需求。`episode-metadata` 与 TV 已有的 TMDB 季集、媒体服务器集标识重叠，不构成兼容缺口。`v3.2.10` 之后 Web 已有完整的媒体服务器浏览/筛选/详情入口，但 TV 的媒体库以 TMDB/订阅身份和现有「最近添加/继续观看」为主，再接一套媒体服务器导航会与现有内容身份、焦点和播放器路径并行，当前没有必须补的用户场景。TV 现有 `/mediaserver/exists`、`/mediaserver/notexists`、`/mediaserver/latest`、`/mediaserver/playing` 和 `/mediaserver/play` 路径未受影响。
 - 可评估方向：
-  - 等上游接口和 Web 调用稳定后，再评估是否用 `/mediaserver/search` 替代现有媒体库选择、用 `/stream-info`/`/stream` 接入原生播放器，以及 `/mediaserver/episodes*` 是否能替代 TV 当前的季集标识计算。`episode-metadata` 只有在未来出现「媒体库搜索直接选集」的大屏入口时再评估，不单独立项。
-  - `/stream-info`/`/stream` 等原生流端点属于 `v3.2.7` 起的新行为，若未来接入必须按 `>= v3.2.7` 门禁并保留现有路径回退；`/mediaserver/episode-metadata` 属于 `v3.2.8` 起的新行为，若未来接入必须单独按 `>= v3.2.8` 门禁。不要在本轮把它们写成 TV 已支持。
+  - 等上游接口和 Web 调用稳定后，再评估是否用 `/mediaserver/search`/`browse` 替代现有媒体库选择、用 `/stream-info`/`/stream` 接入原生播放器，以及 `/mediaserver/episodes*` 是否能替代 TV 当前的季集标识计算。`episode-metadata` 只有在未来出现「媒体库搜索直接选集」的大屏入口时再评估，不单独立项。
+  - `v3.2.10` 的 `browse`/`filters`/`detail`/`seasons`/`season-episodes`/`progress` 属于该版本起的新行为，若未来接入必须按 `>= v3.2.10` 门禁；`strm_url`/`direct_url` 属于 `v3.2.13` 起的新行为，必须单独按 `>= v3.2.13` 门禁；`playback_routes`/`play_session_id`/`progress_sync_mode` 和 `/mediaserver/account-bindings` 属于 `v3.2.14` 起的新行为，若未来接入必须单独按 `>= v3.2.14` 门禁；现有 `stream*` 仍按 `>= v3.2.7`，`episode-metadata` 仍按 `>= v3.2.8`。低版本、版本读不出或无法解析时保留现有路径，不能把新增字段当必填。
+  - STRM 直链只作为现有播放器起播/直连优化的候选，不改变 TV 直连 Emby/Jellyfin/Plex 的主路径；浏览/详情入口若要跟进，先评估它是否会与订阅媒体库、TMDB 详情页形成重复入口，再决定是否只做只读浏览。
+
+### 弹幕播放
+
+- 来源：MoviePilot Backend `v3.2.14` 新增 `/danmaku/status`、`/danmaku/match`、`/danmaku/search`、`/danmaku/bangumi/{anime_id}`、`/danmaku/comments/{episode_id}`、手动绑定和缓存清理接口；`stream-info` 同时增加 `danmaku_enabled`。这些接口主要面向原生客户端，配套 Web v3.2.14 没有弹幕播放页。
+- 用户可见场景：播放动漫时在画面上叠加弹幕评论，提供开关；匹配失败、未配置弹幕源或后端低于 v3.2.14 时保持普通播放。
+- 当前判断：TV 播放器没有弹幕层，不属于兼容必修；大屏播放动漫时有明确使用场景，列为功能候选。
+- 可评估方向：
+  - 先做只读播放：`/danmaku/match` 按 TMDB/季/集匹配，`/danmaku/comments/{episode_id}` 拉取评论；必须按 `>= v3.2.14` 门禁，低于该版本或版本读不出时不请求，播放器照常工作。
+  - 弹幕渲染要评估 AetherEngine/AVPlayer 叠加层、字幕遮挡、暂停/拖动、大量弹幕性能和遥控器关闭入口。
+  - `/danmaku/config` 管理端、手动绑定纠偏和缓存清理属于 Web/后台配置，不搬进 TV。
+
+### 媒体服务器条目的已播放状态
+
+- 来源：MoviePilot Backend `v3.2.16` 新增 `POST /mediaserver/played`（body 为 `server`/`item_id`/`played`，`extra="forbid"`，`item_id` 只接受字母、数字、下划线和连字符，需要当前用户已绑定有效的媒体服务器账号）；同一版本起 `/mediaserver/latest` 带 `played`、`unplayed_count`、`item_type`（`percent` 字段更早就有，但此前 `latest` 不返回）。v3.3.0 只是让端点内部按绑定账号的 `remote_user_id` 传参，请求字段仍是 `server`/`item_id`/`played`。
+- 当前判断：不属于兼容必修。TV 没有个人媒体服务器账号绑定流程，也未实现「标记已播放」入口；播放器直连 Emby/Jellyfin/Plex 上报进度，不走该接口。
+- 可评估方向：
+  - 只有绑定账号可用时才有意义：未绑定会返回 403，不能把 403 当成「已播放」，也不能因为一次失败就把入口置灰；绑定失效时的提示要与 Web 绑定弹窗口径一致。
+  - 入口放在媒体详情页或播放器退出的操作行，用遥控器长按/菜单触发，不做列表级批量操作，避免误触把整季标记已看。
+  - 按 `>= v3.2.16` 门禁：低于该版本、版本读不出或无法解析时不显示入口，沿用现有播放进度上报。
+  - `played=false` 是合法回执（取消已播放），成功判定看响应 `data` 而不是只看 HTTP 2xx。
+
+### 最近入库与继续观看的未看集数
+
+- 来源：MoviePilot Backend `v3.2.16` 的 `MediaServerPlayItem` 新增 `unplayed_count`、`item_type`、`played`（`04fb6ebc4`）；同一区间的 `fb938711a` 补的是媒体库浏览侧的真实未看集数，不是这个卡片模型，`/mediaserver/latest` 的查询从该版本起附带 `USER_STATE`，因此 `latest` 条目会开始返回播放状态和此前已存在但未下发的 `percent`。
+- 当前判断：不属于兼容必修。TV 的 `MediaServerPlayItem` 未声明这些字段；「最近入库」用 `MediaCard` 渲染，「继续观看」才用 `ContinueWatchingCard` 并显示 `percent`，现有卡片不受影响。
+- 可评估方向：
+  - 在「最近入库」卡片角标上显示未看集数（剧集/季），`None` 或缺失都不显示，不能当成 0 集。
+  - `unplayed_count` 是「已有且未看」的计数，不等于缺集；不要用它推算总集数或订阅缺口，也不要写回订阅。
+  - `latest` 现在会带 `percent`，若要显示进度必须和「继续观看」区分语义：最近入库的进度只做展示，不改变排序和播放入口。
+  - 按 `>= v3.2.16` 门禁；低版本或字段缺失时保持现有卡片。
+
+### 资源搜索总开关（APP_RESOURCE_SEARCH_ENABLE）
+
+- 来源：MoviePilot Backend `v3.3.1`（`93cbb718a`）把 `APP_RESOURCE_SEARCH_ENABLE` 加入 `GET /system/global/user` 的用户全局设置白名单（不是 `/system/global`），默认 `true`；按设置描述，关闭后客户端应隐藏站点、资源搜索、搜索设置与下载入口。后端不做接口拦截。
+- 用户可见场景：管理员把资源搜索关掉后，家里所有客户端都不再出现搜索和站点入口。注意 Web v3.3.1 还没有这个开关的界面，只能通过环境变量或接口写配置。
+- 当前判断：不属于兼容必修。TV 读了 `/system/global` 与 `/system/global/user`，但 `GlobalSettings` 没有这个键，关闭后仍显示搜索与站点入口。
+- 可评估方向：
+  - 按 `>= v3.3.1` 门禁读取；低于该版本、版本读不出或字段缺失时保持现有入口（默认开启），不能因为读不到就隐藏。
+  - 关闭时按后端设置描述隐藏：搜索标签页、设置页里的站点/资源/字幕搜索区块，以及状态页的下载任务区块（TV 没有独立的「更多」页）。只加字段不补 `mergeUserSettings` 会读不到值，实现时两处一起改。
+  - 这是展示层开关，不替代后端授权；不要在 TV 端自行禁用接口或提示「功能不可用」。
 
 ## 暂不作为 TV 功能待办
 

@@ -627,13 +627,20 @@ extension UIPreviewFixtures {
     )
   }
 
+  /// 服务端同步下载字幕到媒体下载目录，成功时返回它写下的文件路径。
   static func detailDownloadSubtitle(
     subtitle: SubtitleInfo,
     mediaSource: String,
     mediaId: String,
     savePath: String?
-  ) async throws {
+  ) async throws -> [String] {
     try await UIPreviewBackend.shared.gate(UIPreviewBehaviorKey.detailDownloadSubtitle)
+    let fileName = subtitle.file_name ?? "边境信号.2025.1080p.zh.ass"
+    // 面板选具体目录时传该目录的 save_path；选“自动”时后端自己决定落盘位置。
+    guard let directory = savePath, !directory.isEmpty else {
+      return ["/media/TV/边境信号/\(fileName)"]
+    }
+    return [directory.hasSuffix("/") ? directory + fileName : directory + "/" + fileName]
   }
 
   // MARK: 合集 / 人物

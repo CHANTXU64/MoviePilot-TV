@@ -23,10 +23,6 @@ struct SearchView: View {
   @FocusState private var focusedField: Field?
   @State private var lastFocusedField: Field?
 
-  // TV 端特有的焦点重定向器：用于在原生搜索栏和自定义内容之间平滑过渡焦点
-  @FocusState private var isTopRedirectorFocused: Bool
-  @FocusState private var isBottomRedirectorFocused: Bool
-
   private var visibleFilterSearchType: SearchType {
     switch focusedField ?? lastFocusedField {
     case .searchType(let type):
@@ -53,21 +49,17 @@ struct SearchView: View {
     viewModel.availableSearchTypes
   }
 
+  /// 从搜索栏或结果列表移进页眉时，停在当前选中的搜索类型上。
+  private func focusSearchType() {
+    focusedField = .searchType(viewModel.searchType)
+  }
+
   /// 搜索页眉：包含搜索类型切换组和站点过滤器
   @ViewBuilder
   private var searchHeader: some View {
     VStack(spacing: 0) {
       // 焦点重定向：捕获从系统原生搜索栏向下的焦点
-      Color.clear
-        .frame(height: 1)
-        .focusable(focusedField == nil)
-        .focused($isTopRedirectorFocused)
-        .onChange(of: isTopRedirectorFocused) { _, isFocused in
-          if isFocused {
-            focusedField = .searchType(viewModel.searchType)
-            isTopRedirectorFocused = false
-          }
-        }
+      FocusRedirector(isEnabled: focusedField == nil, redirect: focusSearchType)
 
       HStack(spacing: 30) {
         ZStack(alignment: .trailing) {
@@ -145,16 +137,7 @@ struct SearchView: View {
       .padding(.vertical, 0)
 
       // 焦点重定向：捕获从下方结果列表向上的焦点
-      Color.clear
-        .frame(height: 1)
-        .focusable(focusedField == nil)
-        .focused($isBottomRedirectorFocused)
-        .onChange(of: isBottomRedirectorFocused) { _, isFocused in
-          if isFocused {
-            focusedField = .searchType(viewModel.searchType)
-            isBottomRedirectorFocused = false
-          }
-        }
+      FocusRedirector(isEnabled: focusedField == nil, redirect: focusSearchType)
     }
   }
 
@@ -310,6 +293,12 @@ struct UnifiedSearchResult<Header: View>: View {
       || !(viewModel.subscriptionSharePaginator?.items.isEmpty ?? true)
   }
 
+  /// 结果行行尾状态：直接读分页器的实时值，搜索页没有出栈转场，不需要冻结。
+  private static func rowTail<Item: Identifiable>(for paginator: Paginator<Item>?) -> DetailShelfTail {
+    guard let paginator else { return .none }
+    return .resolve(isLoadingMore: paginator.isLoadingMore, hasError: paginator.hasError)
+  }
+
   @ViewBuilder
   private func mediaResultRow(
     title: String,
@@ -322,11 +311,12 @@ struct UnifiedSearchResult<Header: View>: View {
         title: title,
         rowId: rowId,
         items: items,
-        isLoadingMore: paginator?.isLoadingMore ?? false,
+        tail: Self.rowTail(for: paginator),
         loadsPageImages: true,
         onLoadMore: { focusedId in
           Task { await paginator?.loadMore(focusedId) }
         },
+        onRetry: { paginator?.startRetryAfterError() },
         scrollPosition: $scrollPosition,
         onShareTapped: onShareTapped
       )
@@ -398,11 +388,12 @@ struct UnifiedSearchResult<Header: View>: View {
             title: "演职人员",
             rowId: "persons",
             items: personResults,
-            isLoadingMore: viewModel.personPaginator?.isLoadingMore ?? false,
+            tail: Self.rowTail(for: viewModel.personPaginator),
             loadsPageImages: true,
             onLoadMore: { focusedId in
               Task { await viewModel.personPaginator?.loadMore(focusedId) }
             },
+            onRetry: { viewModel.personPaginator?.startRetryAfterError() },
             scrollPosition: $scrollPosition
           )
           .id("persons")
@@ -423,13 +414,15 @@ private struct ResultRow: View {
   let title: String
   let rowId: String
   let items: [MediaInfo]
-  let isLoadingMore: Bool
+  let tail: DetailShelfTail
   let loadsPageImages: Bool
   let onLoadMore: (MediaInfo.ID?) -> Void
+  let onRetry: () -> Void
   @Binding var scrollPosition: String?
   let onShareTapped: (SubscribeShare) -> Void
   @EnvironmentObject var subscriptionHandler: SubscriptionHandler
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
+  @EnvironmentObject private var mediaActionHandler: MediaActionHandler
 
   @FocusState private var focusedItemId: MediaInfo.ID?
   @State private var imageAnchorId: MediaInfo.ID?
@@ -474,7 +467,15 @@ private struct ResultRow: View {
                   onShareTapped(share)
                 } else {
                   preloadDebounceTask?.cancel()
-                  navigationCoordinator.push(item)
+                  let sourceToken = navigationCoordinator.sourceToken()
+                  Task { @MainActor in
+                    await mediaActionHandler.openMediaDetail(
+                      item,
+                      in: navigationCoordinator,
+                      sourceToken: sourceToken,
+                      loadingPosterURL: item.imageURLs.poster
+                    )
+                  }
                 }
               }
             )
@@ -484,8 +485,20 @@ private struct ResultRow: View {
             )
           }
 
-          if isLoadingMore {
+          switch tail {
+          case .loading:
             RowLoadingTail(height: 384)
+          case .retry:
+            // 加载更多失败后给手动恢复入口；连续失败到上限、自动加载停止后，它是唯一的恢复入口。
+            ShelfRetryTail(height: 384) {
+              // 先把焦点交给最后一张卡：按下后按钮换成加载指示，焦点不能跟着掉出本区块。
+              if let lastId = items.last?.id {
+                focusedItemId = lastId
+              }
+              onRetry()
+            }
+          case .none:
+            EmptyView()
           }
         }
         .padding(.top, 25)
@@ -527,9 +540,10 @@ private struct PersonResultRow: View {
   let title: String
   let rowId: String
   let items: [Person]
-  let isLoadingMore: Bool
+  let tail: DetailShelfTail
   let loadsPageImages: Bool
   let onLoadMore: (Person.ID?) -> Void
+  let onRetry: () -> Void
   @Binding var scrollPosition: String?
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
 
@@ -576,8 +590,20 @@ private struct PersonResultRow: View {
             }
           }
 
-          if isLoadingMore {
+          switch tail {
+          case .loading:
             RowLoadingTail(height: 315)
+          case .retry:
+            // 加载更多失败后给手动恢复入口；连续失败到上限、自动加载停止后，它是唯一的恢复入口。
+            ShelfRetryTail(height: 315) {
+              // 先把焦点交给最后一张卡：按下后按钮换成加载指示，焦点不能跟着掉出本区块。
+              if let lastId = items.last?.id {
+                focusedItemId = lastId
+              }
+              onRetry()
+            }
+          case .none:
+            EmptyView()
           }
         }
         .padding(.top, 25)
@@ -611,6 +637,7 @@ private struct BestResultRow: View {
   let onShareTapped: (SubscribeShare) -> Void
   @EnvironmentObject var subscriptionHandler: SubscriptionHandler
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
+  @EnvironmentObject private var mediaActionHandler: MediaActionHandler
   @FocusState private var focusedItemId: String?
   @State private var imageAnchorId: String?
   /// 预加载防抖任务：避免快速滚动时触发过多无效请求
@@ -663,7 +690,15 @@ private struct BestResultRow: View {
                     onShareTapped(share)
                   } else {
                     preloadDebounceTask?.cancel()
-                    navigationCoordinator.push(media)
+                    let sourceToken = navigationCoordinator.sourceToken()
+                    Task { @MainActor in
+                      await mediaActionHandler.openMediaDetail(
+                        media,
+                        in: navigationCoordinator,
+                        sourceToken: sourceToken,
+                        loadingPosterURL: media.imageURLs.poster
+                      )
+                    }
                   }
                 }
               )
@@ -672,7 +707,7 @@ private struct BestResultRow: View {
                 item: media
               )
             case .person(let person):
-              let sourceStr = BestResultCard.sourceTitle(for: person.source)
+              let sourceStr = MediaMetadataText.sourceTitle(for: person.source)
               let jobOrChar =
                 (person.job != nil && !person.job!.isEmpty) ? person.job : person.character
               let subtitleParts = ["人物", jobOrChar, sourceStr].compactMap { $0 }.filter {

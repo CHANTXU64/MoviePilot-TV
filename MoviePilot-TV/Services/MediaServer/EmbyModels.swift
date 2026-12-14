@@ -59,6 +59,9 @@ nonisolated struct EmbyItem: Decodable, Sendable {
   let name: String?
   let type: String?
   let runTimeTicks: Int64?
+  /// 条目正好按花絮时长计时且响应带了 `MediaSources`（单条读取或按外部编号找电影）时，用自动选择的正片时长算观看进度。
+  /// 整剧集列表（`/Shows/{id}/Episodes`）不拉 `MediaSources`，这里保持 nil。
+  private let mainRuntimeTicks: Int64?
   /// 原样保留的用户数据（续播位置等）。剧集列表里的 `PlayCount` 恒为 0，写回观看进度以重新读取的单条条目为准
   /// （见 `EmbyServerConnection.saveWatchProgress`）。
   let userData: [String: JSONValue]?
@@ -90,6 +93,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     case name = "Name"
     case type = "Type"
     case runTimeTicks = "RunTimeTicks"
+    case mediaSources = "MediaSources"
     case userData = "UserData"
     case indexNumber = "IndexNumber"
     case indexNumberEnd = "IndexNumberEnd"
@@ -114,6 +118,12 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     name = try? container.decodeIfPresent(String.self, forKey: .name)
     type = try? container.decodeIfPresent(String.self, forKey: .type)
     runTimeTicks = try? container.decodeIfPresent(Int64.self, forKey: .runTimeTicks)
+    if let ticks = runTimeTicks, ticks > 0,
+      let sources = try? LossyDecodable<EmbyMediaSource>.decodeArray(in: container, forKey: .mediaSources) {
+      mainRuntimeTicks = EmbyDirectPlay.mainRuntime(replacing: ticks, in: sources)
+    } else {
+      mainRuntimeTicks = nil
+    }
     userData = try? container.decodeIfPresent([String: JSONValue].self, forKey: .userData)
     indexNumber = try? container.decodeIfPresent(Int.self, forKey: .indexNumber)
     indexNumberEnd = try? container.decodeIfPresent(Int.self, forKey: .indexNumberEnd)
@@ -173,7 +183,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
       seasonNumber: parentIndexNumber,
       episodeNumber: indexNumber,
       episodeNumberEnd: indexNumberEnd,
-      runtimeSeconds: runTimeTicks.map(EmbyTicks.seconds),
+      runtimeSeconds: (mainRuntimeTicks ?? runTimeTicks).map(EmbyTicks.seconds),
       resumePositionSeconds: EmbyTicks.seconds(playbackPositionTicks),
       played: isPlayed,
       lastPlayedAt: lastPlayedAt,
@@ -218,17 +228,72 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
   let type: String?
   let codec: String?
   let isDefault: Bool?
+  /// ffprobe 给的编码档次，如 `High`、`High 10`、`Main 10`、`Rext`。
+  let profile: String?
+  let isInterlaced: Bool?
+  /// 画面宽度，选版本时比较分辨率用。
+  let width: Int?
+  /// HDR 类型：`None`、`Hdr10`、`Hdr10Plus`、`HyperLogGamma`、`DolbyVision`，选版本时不让 HDR 被换掉。
+  let extendedVideoType: String?
+  /// 流在文件里的序号（`Index`），选轨和上报选轨序号用。
+  let index: Int?
+  let language: String?
+  /// 片源写的轨道标题（`Title`）。
+  let title: String?
+  let channels: Int?
+  /// 字幕轨的强制标记（`IsForced`），如「只在外语对白处显示」的轨。
+  let isForced: Bool?
+  /// 听障字幕（`IsHearingImpaired`）。
+  let isHearingImpaired: Bool?
+  /// 外挂字幕文件（`IsExternal`）。内嵌流为 false 或没有这个字段。
+  let isExternal: Bool?
+  /// Emby 对这条字幕的交付方式（`DeliveryMethod`，如 `External`、`Embed`、`Drop`、`Encode`）。
+  let deliveryMethod: String?
+  /// 外挂字幕的交付地址（`DeliveryUrl`），相对路径或绝对地址；内嵌流没有。
+  let deliveryURL: String?
 
-  init(type: String?, codec: String?, isDefault: Bool? = nil) {
+  init(
+    type: String?, codec: String?, isDefault: Bool? = nil, profile: String? = nil, isInterlaced: Bool? = nil,
+    width: Int? = nil, extendedVideoType: String? = nil, index: Int? = nil, language: String? = nil,
+    title: String? = nil, channels: Int? = nil, isForced: Bool? = nil,
+    isHearingImpaired: Bool? = nil, isExternal: Bool? = nil, deliveryMethod: String? = nil,
+    deliveryURL: String? = nil
+  ) {
     self.type = type
     self.codec = codec
     self.isDefault = isDefault
+    self.profile = profile
+    self.isInterlaced = isInterlaced
+    self.width = width
+    self.extendedVideoType = extendedVideoType
+    self.index = index
+    self.language = language
+    self.title = title
+    self.channels = channels
+    self.isForced = isForced
+    self.isHearingImpaired = isHearingImpaired
+    self.isExternal = isExternal
+    self.deliveryMethod = deliveryMethod
+    self.deliveryURL = deliveryURL
   }
 
   private enum CodingKeys: String, CodingKey {
     case type = "Type"
     case codec = "Codec"
     case isDefault = "IsDefault"
+    case profile = "Profile"
+    case isInterlaced = "IsInterlaced"
+    case width = "Width"
+    case extendedVideoType = "ExtendedVideoType"
+    case index = "Index"
+    case language = "Language"
+    case title = "Title"
+    case channels = "Channels"
+    case isForced = "IsForced"
+    case isHearingImpaired = "IsHearingImpaired"
+    case isExternal = "IsExternal"
+    case deliveryMethod = "DeliveryMethod"
+    case deliveryURL = "DeliveryUrl"
   }
 
   init(from decoder: Decoder) throws {
@@ -236,6 +301,19 @@ nonisolated struct EmbyMediaStream: Decodable, Sendable, Equatable {
     type = try? container.decodeIfPresent(String.self, forKey: .type)
     codec = try? container.decodeIfPresent(String.self, forKey: .codec)
     isDefault = try? container.decodeIfPresent(Bool.self, forKey: .isDefault)
+    profile = try? container.decodeIfPresent(String.self, forKey: .profile)
+    isInterlaced = try? container.decodeIfPresent(Bool.self, forKey: .isInterlaced)
+    width = try? container.decodeIfPresent(Int.self, forKey: .width)
+    extendedVideoType = try? container.decodeIfPresent(String.self, forKey: .extendedVideoType)
+    index = normalizedStreamIndex(try? container.decodeIfPresent(Int.self, forKey: .index))
+    language = try? container.decodeIfPresent(String.self, forKey: .language)
+    title = try? container.decodeIfPresent(String.self, forKey: .title)
+    channels = try? container.decodeIfPresent(Int.self, forKey: .channels)
+    isForced = try? container.decodeIfPresent(Bool.self, forKey: .isForced)
+    isHearingImpaired = try? container.decodeIfPresent(Bool.self, forKey: .isHearingImpaired)
+    isExternal = try? container.decodeIfPresent(Bool.self, forKey: .isExternal)
+    deliveryMethod = try? container.decodeIfPresent(String.self, forKey: .deliveryMethod)
+    deliveryURL = try? container.decodeIfPresent(String.self, forKey: .deliveryURL)
   }
 }
 
@@ -246,11 +324,15 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
   let container: String?
   let `protocol`: String?
   let mediaStreams: [EmbyMediaStream]
+  let versionHint: PlaybackVersionPolicy.Hint
   /// 这个版本的片长。条目上的 `RunTimeTicks` 只对应其中一个版本。
   let runTimeTicks: Int64?
   /// 这个版本对应的条目（多版本时各版本是不同条目），章节截图挂在它上面。
   let itemID: String?
   let chapters: [EmbyChapter]
+  /// 服务器按当前用户算出的默认音轨 / 字幕轨序号（`DefaultAudioStreamIndex` / `DefaultSubtitleStreamIndex`）。
+  let defaultAudioStreamIndex: Int?
+  let defaultSubtitleStreamIndex: Int?
 
   init(
     id: String, name: String? = nil, container: String?, protocol: String? = "File", mediaStreams: [EmbyMediaStream],
@@ -261,9 +343,12 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     self.container = container
     self.protocol = `protocol`
     self.mediaStreams = mediaStreams
+    versionHint = .init(name: name, container: container)
     self.runTimeTicks = runTimeTicks
     itemID = nil
     chapters = []
+    defaultAudioStreamIndex = nil
+    defaultSubtitleStreamIndex = nil
   }
 
   private enum CodingKeys: String, CodingKey {
@@ -272,9 +357,12 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     case container = "Container"
     case `protocol` = "Protocol"
     case mediaStreams = "MediaStreams"
+    case path = "Path"
     case runTimeTicks = "RunTimeTicks"
     case itemID = "ItemId"
     case chapters = "Chapters"
+    case defaultAudioStreamIndex = "DefaultAudioStreamIndex"
+    case defaultSubtitleStreamIndex = "DefaultSubtitleStreamIndex"
   }
 
   init(from decoder: Decoder) throws {
@@ -282,11 +370,17 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     id = try container.decode(String.self, forKey: .id)
     name = try? container.decodeIfPresent(String.self, forKey: .name)
     self.container = try? container.decodeIfPresent(String.self, forKey: .container)
+    versionHint = .init(
+      name: name, container: self.container, path: try? container.decodeIfPresent(String.self, forKey: .path))
     self.protocol = try? container.decodeIfPresent(String.self, forKey: .protocol)
     let streams = try? container.decodeIfPresent([LossyDecodable<EmbyMediaStream>].self, forKey: .mediaStreams)
     mediaStreams = streams?.compactMap(\.value) ?? []
     runTimeTicks = try? container.decodeIfPresent(Int64.self, forKey: .runTimeTicks)
     itemID = try? container.decodeIfPresent(String.self, forKey: .itemID)
+    defaultAudioStreamIndex = normalizedStreamIndex(
+      try? container.decodeIfPresent(Int.self, forKey: .defaultAudioStreamIndex))
+    // 字幕默认轨保留原始值：nil = 服务器没给，-1 = 服务器表示关闭字幕，>=0 = 流序号。
+    defaultSubtitleStreamIndex = try? container.decodeIfPresent(Int.self, forKey: .defaultSubtitleStreamIndex)
     // 没有 `ChapterIndex` 时截图序号按服务器列表里的位置，要在丢掉读不出的条目之前记下。
     let chapters = try? container.decodeIfPresent([LossyDecodable<EmbyChapter>].self, forKey: .chapters)
     self.chapters = (chapters ?? []).enumerated().compactMap { offset, entry in
@@ -301,8 +395,11 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
   /// 转成与服务器无关的片源：能否直连在这里按 Emby 的数据算好。
   /// `chapterImage` 按条目 ID、章节序号和版本标签给出章节截图地址；不传时章节不带截图。
   /// 片源没给 `ItemId` 时截图挂在 `fallbackItemID` 上：只有一个版本时它就是正在播的条目。
+  /// 外挂字幕的最终准入由调用方给的 `playableExternalSubtitlePositions` 决定：解析交付地址需要服务器地址和密钥，
+  /// 只有连接层知道。不传时按静态格式判断（测试和预览用）。
   func serverSource(
-    fallbackItemID: String? = nil, chapterImage: ((_ itemID: String, _ index: Int, _ tag: String) -> URL?)? = nil
+    fallbackItemID: String? = nil, chapterImage: ((_ itemID: String, _ index: Int, _ tag: String) -> URL?)? = nil,
+    playableExternalSubtitlePositions: Set<Int>? = nil
   ) -> ServerMediaSource {
     let unsupported: PlaybackUnsupported?
     switch EmbyDirectPlay.evaluate(self) {
@@ -313,12 +410,79 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
       id: id, name: name, container: container, unsupportedReason: unsupported,
       runtimeSeconds: runTimeTicks.map(EmbyTicks.seconds),
       chapters: serverChapters(itemID: trimmedNonEmpty([itemID, fallbackItemID]), image: chapterImage),
-      creditsStartSeconds: creditsStartSeconds)
+      markers: markers,
+      streams: mediaStreams.map {
+        ServerStream(index: $0.index, type: $0.streamType, isExternal: $0.isExternal == true)
+      },
+      tracks: tracks(playableExternalSubtitlePositions: playableExternalSubtitlePositions),
+      defaultAudioStreamIndex: defaultAudioStreamIndex,
+      defaultSubtitleStreamIndex: defaultSubtitleStreamIndex, versionHint: versionHint)
   }
 
-  /// Emby 4.8 起检测出的片尾字幕起点，放在章节列表里的 `CreditsStart` 标记；有多个时取最早的。
-  var creditsStartSeconds: Double? {
-    chapters.filter { $0.markerType == "CreditsStart" }.compactMap(\.startPositionTicks).min().map(EmbyTicks.seconds)
+  /// 片头、片尾标记：`IntroStart` 与它后面最近的 `IntroEnd` 配成片头区间，只有起点时终点为空；
+  /// `CreditsStart` 出片尾标记，终点为空。Emby 把检测结果也放在章节列表里，顺序不保证，先按起点排序。
+  var markers: [PlaybackMarker] {
+    let ordered = chapters.filter { $0.startPositionTicks != nil }
+      .sorted { ($0.startPositionTicks ?? 0) < ($1.startPositionTicks ?? 0) }
+    var result: [PlaybackMarker] = []
+    var introStart: Double?
+    for chapter in ordered {
+      guard let ticks = chapter.startPositionTicks else { continue }
+      let seconds = EmbyTicks.seconds(ticks)
+      switch chapter.markerType {
+      case "IntroStart":
+        // 上一段片头还没等到终点就开始下一段：前一段按没有终点处理。
+        if let start = introStart {
+          result.append(PlaybackMarker(kind: .intro, startSeconds: start, endSeconds: nil))
+        }
+        introStart = seconds
+      case "IntroEnd":
+        if let start = introStart {
+          result.append(
+            PlaybackMarker(kind: .intro, startSeconds: start, endSeconds: seconds > start ? seconds : nil))
+          introStart = nil
+        }
+      case "CreditsStart":
+        result.append(PlaybackMarker(kind: .credits, startSeconds: seconds, endSeconds: nil))
+      default:
+        break
+      }
+    }
+    if let start = introStart {
+      result.append(PlaybackMarker(kind: .intro, startSeconds: start, endSeconds: nil))
+    }
+    // 没等到终点的片头在循环结束后才补上，可能排到片尾后面；按起点排一次，保证顺序稳定。
+    return result.sorted { $0.startSeconds < $1.startSeconds }
+  }
+
+  /// 这个版本的音轨和字幕轨。内嵌字幕轨全部保留：播放器本来就会列出它们，对上服务器默认轨和上报序号也要靠它们；外挂字幕只留引擎能播的。`playableExternalSubtitlePositions` 是连接层
+  /// 已经解析出交付地址的外挂字幕在 `mediaStreams` 里的位置，保证片源轨道和播放载荷用同一份准入结果。
+  func tracks(playableExternalSubtitlePositions: Set<Int>? = nil) -> [ServerTrack] {
+    mediaStreams.enumerated().compactMap { position, stream in
+      let title = trimmedNonEmpty([stream.title])
+      switch stream.streamType {
+      case "audio":
+        guard stream.isExternal != true else { return nil }
+        return ServerTrack(
+          kind: .audio, serverStreamIndex: stream.index, position: position, codec: stream.codec,
+          language: stream.language, title: title, channels: stream.channels,
+          isDefault: stream.isDefault ?? false, isForced: stream.isForced ?? false,
+          isHearingImpaired: stream.isHearingImpaired ?? false, isExternal: false)
+      case "subtitle":
+        if stream.isExternal == true {
+          guard stream.isPlayableExternalSubtitle,
+            playableExternalSubtitlePositions?.contains(position) ?? true
+          else { return nil }
+        }
+        return ServerTrack(
+          kind: .subtitle, serverStreamIndex: stream.index, position: position, codec: stream.codec,
+          language: stream.language, title: title, channels: stream.channels,
+          isDefault: stream.isDefault ?? false, isForced: stream.isForced ?? false,
+          isHearingImpaired: stream.isHearingImpaired ?? false, isExternal: stream.isExternal == true)
+      default:
+        return nil
+      }
+    }
   }
 
   /// 只取普通章节。Emby 把片头、片尾检测的标记（`IntroStart`、`CreditsStart` 等）也放在章节列表里，它们不是章节。
@@ -331,6 +495,63 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
       }
       return ServerChapter(name: chapter.name, startSeconds: EmbyTicks.seconds(ticks), imageURL: imageURL)
     }
+  }
+}
+
+/// 服务器流序号：负值不是有效序号（Emby 用 -1 表示没有默认轨），当作没有，
+/// 免得把 -1 当成一条真实轨道或上报一个不存在的序号。0 是有效序号，保留。
+nonisolated private func normalizedStreamIndex(_ index: Int?) -> Int? {
+  guard let index, index >= 0 else { return nil }
+  return index
+}
+
+/// Emby 的外挂字幕能不能交给应用内播放器：引擎认哪些格式，以及这些格式的 `formatHint` 怎么给。
+nonisolated enum EmbySubtitleFormat {
+  /// 编码名或交付地址的后缀 → 交给引擎的 `formatHint`。引擎不支持的格式返回 nil，这条字幕就不列出来。
+  /// PGS 必须给 `"sup"`：引擎只认 `sup` 这个扩展名，给 `"pgssub"` 会落到 `subrip` 当文字字幕解。
+  static func hint(codec: String?, deliveryURL: String?) -> String? {
+    let codecName = codec?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    switch codecName {
+    case "subrip", "srt": return "srt"
+    case "ass": return "ass"
+    case "ssa": return "ssa"
+    case "webvtt", "vtt": return "vtt"
+    case "pgssub", "pgs", "hdmv_pgs_subtitle": return "sup"
+    case "": break
+    // 编码名认得但不支持（sub / dvdsub / smi 等）：不再拿地址后缀猜，免得把错格式交给引擎。
+    default: return nil
+    }
+    guard let path = deliveryURL?.split(separator: "?", maxSplits: 1).first.map(String.init) else { return nil }
+    let fileExtension = (path as NSString).pathExtension.lowercased()
+    return ["srt", "ass", "ssa", "vtt", "sup"].contains(fileExtension) ? fileExtension : nil
+  }
+}
+
+extension EmbyMediaStream {
+  /// 去掉空白、转小写的流类型（`video` / `audio` / `subtitle`）。
+  nonisolated var streamType: String? {
+    let value = type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    return value.isEmpty ? nil : value
+  }
+
+  /// 标成外挂的字幕流，不管能不能播。
+  nonisolated var isExternalSubtitle: Bool {
+    streamType == "subtitle" && isExternal == true
+  }
+
+  /// 外挂字幕流且引擎能播：有 `IsExternal`，声明了 `DeliveryMethod` 时必须为 `External`，
+  /// 有交付地址且格式在白名单里。
+  /// 不能只看有没有 `DeliveryUrl` 或 `DeliveryMethod == External`：Emby 开「边播边提取内嵌字幕」或未声明内嵌编码时
+  /// 会给内嵌流也发交付地址，那些流播放器自己会列出来，再注册一遍会出现重复的字幕轨。
+  nonisolated var isPlayableExternalSubtitle: Bool {
+    guard isExternalSubtitle else { return false }
+    if let method = trimmedNonEmpty([deliveryMethod]), method.lowercased() != "external" {
+      return false
+    }
+    guard let deliveryURL = trimmedNonEmpty([deliveryURL]),
+      EmbySubtitleFormat.hint(codec: codec, deliveryURL: deliveryURL) != nil
+    else { return false }
+    return true
   }
 }
 
@@ -562,18 +783,111 @@ nonisolated enum EmbyDirectPlay {
 
   typealias Unsupported = PlaybackUnsupported
 
-  /// 取第一个本地文件版本。
+  /// 条目时长必须只能对上可播花絮，且相对于实际选中的版本也确实足够短。
+  static func mainRuntime(replacing ticks: Int64, in sources: [EmbyMediaSource]) -> Int64? {
+    let matching = sources.filter { $0.runTimeTicks == ticks }
+    guard !matching.isEmpty, matching.allSatisfy({ $0.versionHint == .extra }),
+      matching.contains(where: { (try? evaluate($0).get()) != nil }),
+      let main = try? choose(from: sources).get().selection.source, let duration = main.runTimeTicks,
+      PlaybackVersionPolicy.roles([
+        (EmbyTicks.seconds(ticks), .extra), (EmbyTicks.seconds(duration), main.versionHint),
+      ]).first == .extra
+    else { return nil }
+    return duration
+  }
+
+  /// 自动播放跳过已确认的附加内容，再在同一剪辑内优先硬解。手动指定的版本直接走 evaluate。
   static func select(from sources: [EmbyMediaSource]) -> Result<Selection, Unsupported> {
+    choose(from: sources).map { chosen in
+      if chosen.replacedForHardware {
+        Logger.info("[Playback] 默认版本需要软件解码，改播同一剪辑的硬件解码版本 \(chosen.selection.source.id)")
+      }
+      return chosen.selection
+    }
+  }
+
+  /// 纯选版决策（不记日志），供 `select(from:)` 和条目解码时的 `mainRuntime` 共用。
+  private static func choose(
+    from sources: [EmbyMediaSource]
+  ) -> Result<(selection: Selection, replacedForHardware: Bool), Unsupported> {
     var firstReason: Unsupported?
+    var playable: [Selection] = []
     for source in sources {
       switch evaluate(source) {
-      case .success(let selection):
-        return .success(selection)
-      case .failure(let reason):
-        if firstReason == nil { firstReason = reason }
+      case .success(let selection): playable.append(selection)
+      case .failure(let reason): if firstReason == nil { firstReason = reason }
       }
     }
-    return .failure(firstReason ?? .noSource)
+    guard !playable.isEmpty else { return .failure(firstReason ?? .noSource) }
+    let roles = PlaybackVersionPolicy.roles(
+      playable.map { ($0.source.runTimeTicks.map(EmbyTicks.seconds), $0.source.versionHint) })
+    let candidates = zip(playable, roles).compactMap { $1 == .extra ? nil : $0 }
+    guard let first = candidates.first else { return .failure(.noSource) }
+    guard videoDecode(of: first.source) == .software else { return .success((first, false)) }
+    let replacement = candidates.dropFirst().first {
+      videoDecode(of: $0.source) == .hardware && isSameCut($0.source, as: first.source)
+        && !hasLowerResolution($0.source, than: first.source) && keepsHDR($0.source, of: first.source)
+    }
+    guard let replacement else { return .success((first, false)) }
+    return .success((replacement, true))
+  }
+
+  enum VideoDecode: Equatable {
+    case hardware
+    case software
+    /// 读不到画面编码，或说不准（VP9 在软件路径上也可能由硬件解码）：既不被换掉，也不拿来顶替。
+    case unknown
+  }
+
+  /// 这个版本的画面在 Apple TV 上怎么解码（按 AetherEngine 7.82.0 的 docs/formats.md）。
+  /// 只有 H.264 和 HEVC 交给硬件；AV1 在 tvOS 上一律软件解码，VC-1、MPEG-2 等也是。
+  /// H.264 的 High 10 / 4:2:2 / 4:4:4、3D 蓝光 MVC（Stereo High / Multiview High）、隔行 H.264 和 HEVC 的 Rext 同样走软件。
+  /// 只有认得的档次才算硬件：H.264 的 Baseline / Main / High，HEVC 的 Main / Main 10；没有档次或不认得时算读不到。
+  static func videoDecode(of source: EmbyMediaSource) -> VideoDecode {
+    guard let video = videoStream(of: source),
+      let codec = video.codec?.trimmingCharacters(in: .whitespaces).lowercased(), !codec.isEmpty
+    else { return .unknown }
+    let profile = video.profile?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+    switch codec {
+    case "h264", "avc":
+      if video.isInterlaced == true || ["10", "4:2:2", "4:4:4", "stereo", "multiview"].contains(where: profile.contains) {
+        return .software
+      }
+      return ["baseline", "constrained baseline", "main", "high"].contains(profile) ? .hardware : .unknown
+    case "hevc", "h265":
+      if ["rext", "4:2:2", "4:4:4", "12"].contains(where: profile.contains) { return .software }
+      return ["main", "main 10"].contains(profile) ? .hardware : .unknown
+    case "vp9":
+      return .unknown
+    default:
+      return .software
+    }
+  }
+
+  /// 片长相差不到 1 分钟才算同一剪辑；任一版本没有片长时不算（加长版和院线版并存时，换版本会让续播位置对不上）。
+  private static func isSameCut(_ candidate: EmbyMediaSource, as original: EmbyMediaSource) -> Bool {
+    guard let a = candidate.runTimeTicks, let b = original.runTimeTicks, a > 0, b > 0 else { return false }
+    return abs(EmbyTicks.seconds(a) - EmbyTicks.seconds(b)) < 60
+  }
+
+  /// 按画面宽度比：电影压制常裁上下黑边，高度不可比。留 5% 余量，两侧裁掉几个像素的压制（如 1916 宽）不算降低。
+  /// 任一版本读不到宽度时按降低处理，不换。
+  private static func hasLowerResolution(_ candidate: EmbyMediaSource, than original: EmbyMediaSource) -> Bool {
+    guard let a = videoStream(of: candidate)?.width, let b = videoStream(of: original)?.width, a > 0, b > 0
+    else { return true }
+    return Double(a) < Double(b) * 0.95
+  }
+
+  /// 原版本是 SDR 时不限；是 HDR 时候选要同一种 HDR。任一版本读不到 HDR 类型时不换（旧版 Emby 没有这个字段）。
+  private static func keepsHDR(_ candidate: EmbyMediaSource, of original: EmbyMediaSource) -> Bool {
+    guard let a = videoStream(of: candidate)?.extendedVideoType?.lowercased(),
+      let b = videoStream(of: original)?.extendedVideoType?.lowercased()
+    else { return false }
+    return b == "none" || a == b
+  }
+
+  private static func videoStream(of source: EmbyMediaSource) -> EmbyMediaStream? {
+    source.mediaStreams.first { $0.type?.lowercased() == "video" }
   }
 
   static func evaluate(_ source: EmbyMediaSource) -> Result<Selection, Unsupported> {

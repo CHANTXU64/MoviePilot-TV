@@ -692,8 +692,9 @@ final class SubtitleSearchTests: XCTestCase {
     SubtitleSearchURLProtocol.downloadBody = Data(
       #"{"success":true,"message":"","data":{"files":["/media/a.srt","/media/b.srt"]}}"#.utf8
     )
-    try await api.downloadSubtitle(
+    let files = try await api.downloadSubtitle(
       subtitle: info, mediaSource: "themoviedb", mediaId: "550", savePath: nil)
+    XCTAssertEqual(files, ["/media/a.srt", "/media/b.srt"], "成功的响应要带回落盘路径")
     let body = try XCTUnwrap(SubtitleSearchURLProtocol.requests.last?.body)
     let json = try jsonObject(body)
     XCTAssertTrue(json["save_path"] is NSNull)
@@ -707,6 +708,25 @@ final class SubtitleSearchTests: XCTestCase {
       subtitle: info, mediaSource: "themoviedb", mediaId: "550", savePath: "/downloads/movie")
     let savedBody = try jsonObject(try XCTUnwrap(SubtitleSearchURLProtocol.requests.last?.body))
     XCTAssertEqual(savedBody["save_path"] as? String, "/downloads/movie")
+  }
+
+  /// `data.files` 只用于提示，形状不对或旧版没有这个字段时按空数组处理：不能把已经成功的下载判成失败。
+  func testDownloadToleratesMissingOrMalformedFilesInSuccessfulResponse() async throws {
+    let api = service()
+    let info = SubtitleInfo(title: "中字", enclosure: "https://sub.example/a.zip")
+    for body in [
+      #"{"success":true,"message":"","data":null}"#,
+      #"{"success":true,"message":""}"#,
+      #"{"success":true,"data":{"files":null}}"#,
+      #"{"success":true,"data":{"files":"不是数组"}}"#,
+      #"{"success":true,"data":[]}"#,
+    ] {
+      SubtitleSearchURLProtocol.reset()
+      SubtitleSearchURLProtocol.downloadBody = Data(body.utf8)
+      let files = try await api.downloadSubtitle(
+        subtitle: info, mediaSource: "themoviedb", mediaId: "550", savePath: nil)
+      XCTAssertEqual(files, [], "只影响提示里的路径，不影响成功判定：\(body)")
+    }
   }
 
   func testDownloadFailsClosedForRejectedOrEmptyResponses() async throws {
@@ -725,6 +745,39 @@ final class SubtitleSearchTests: XCTestCase {
         XCTFail("没有明确成功的响应不应当成下载成功：\(body)")
       } catch let error as APIError {
         XCTAssertEqual(error.localizedDescription, expected)
+      }
+    }
+  }
+
+  /// 下载成功的提示只有两行：面板固定显示「字幕已下载」，这里只给第二行的说明；关掉面板后不再有。
+  func testDownloadCompletionDetailIsShownOnlyAfterSuccess() async throws {
+    let api = service()
+    SubtitleSearchURLProtocol.downloadBody = Data(
+      #"{"success":true,"message":"","data":{"files":["/media/A/a.srt"]}}"#.utf8)
+    let model = downloadModel(api: api)
+    model.mediaId = "550"
+    XCTAssertNil(model.completionDetail, "还没完成时没有成功说明")
+    await model.submit()?.value
+    XCTAssertEqual(model.state, .completed)
+    XCTAssertEqual(model.completionDetail, "由 MoviePilot 整理后，播放时才能看到。")
+    model.close()
+    XCTAssertEqual(model.state, .completed, "关闭成功面板时保持完成态，避免下滑时闪回下载表单")
+    XCTAssertEqual(model.completionDetail, "由 MoviePilot 整理后，播放时才能看到。")
+  }
+
+  /// 成功标记和 message 类型不对属于畸形响应，必须失败关闭；只有 data 里的落盘路径可以容错。
+  func testDownloadFailsClosedForMalformedEnvelopeFields() async throws {
+    let api = service()
+    let info = SubtitleInfo(title: "中字", enclosure: "https://sub.example/a.zip")
+    for body in [#"{"success":true,"message":123}"#, #"{"success":"yes"}"#] {
+      SubtitleSearchURLProtocol.reset()
+      SubtitleSearchURLProtocol.downloadBody = Data(body.utf8)
+      do {
+        _ = try await api.downloadSubtitle(
+          subtitle: info, mediaSource: "themoviedb", mediaId: "550", savePath: nil)
+        XCTFail("畸形响应不应当成下载成功：\(body)")
+      } catch {
+        // 解码失败或通用失败都算失败关闭。
       }
     }
   }
@@ -1329,7 +1382,7 @@ final class SubtitleSearchTests: XCTestCase {
     XCTAssertEqual(model.state, .completed)
     XCTAssertEqual(downloadedAtCompletion, ["https://sub.example/a#signature"])
     model.close()
-    XCTAssertEqual(model.state, .closed)
+    XCTAssertEqual(model.state, .completed, "关闭成功面板时保持完成态，避免下滑时闪回下载表单")
     XCTAssertEqual(search.downloadedEnclosures, ["https://sub.example/a#signature"])
   }
 
@@ -1585,14 +1638,15 @@ private final class CancelAfterSubtitleDownload: APIService {
     mediaSource: String,
     mediaId: String,
     savePath: String?
-  ) async throws {
-    try await super.downloadSubtitle(
+  ) async throws -> [String] {
+    let files = try await super.downloadSubtitle(
       subtitle: subtitle,
       mediaSource: mediaSource,
       mediaId: mediaId,
       savePath: savePath
     )
     withUnsafeCurrentTask { $0?.cancel() }
+    return files
   }
 }
 
