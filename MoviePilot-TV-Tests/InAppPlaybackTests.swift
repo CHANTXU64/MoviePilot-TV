@@ -5204,6 +5204,38 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(player.settledDiscTitleID, 0)
   }
 
+  /// 换集、换版时同一轮里先交接、再把新条目交给播放器，引擎要到下一轮才开始载入新条目。上一条目若恰好这时播完，
+  /// 引擎报出的播完不能带着新条目的代号发出，否则界面会让新条目退出或去接下一集；引擎接手新载入后的播完照常发出。
+  func testPreviousItemEndedBeforeEngineTakesOverIsNotTaggedAsTheNewItem() async throws {
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals)
+    defer { player.stop() }
+    var endedGenerations: [UInt64] = []
+    let observation = player.observe { event, generation in
+      if event == .statusChanged(.ended) { endedGenerations.append(generation) }
+    }
+    defer { observation.cancel() }
+    let old = try XCTUnwrap(URL(string: "https://lan.playback-tests.local/old.mkv"))
+    let new = try XCTUnwrap(URL(string: "https://lan.playback-tests.local/new.mkv"))
+    player.load(PlaybackPayload(media: .url(old)), startTime: nil, selection: TrackSelectionPolicy())
+    try await waitUntil { player.isHandedToEngineForTesting }
+    signals.finishReading(chapters: [])
+
+    player.handOverForItemReplacement()
+    player.load(PlaybackPayload(media: .url(new)), startTime: nil, selection: TrackSelectionPolicy())
+    XCTAssertFalse(player.isHandedToEngineForTesting, "引擎要到下一轮才开始载入新条目")
+    signals.publishTransport(.ended)
+    XCTAssertNotEqual(player.status, .ended, "上一条目的播完不算新条目的")
+
+    // 状态事件在下一轮主线程发出；等到新载入交给引擎时，上面那次若发了事件早已派发。
+    try await waitUntil { player.isHandedToEngineForTesting }
+    XCTAssertTrue(endedGenerations.isEmpty, "上一条目的播完不能带着新条目的代号发出")
+
+    signals.publishTransport(.ended)
+    XCTAssertEqual(player.status, .ended, "引擎接手后报的播完属于新条目")
+    try await waitUntil { endedGenerations == [player.generation] }
+  }
+
   /// 缓冲状态带进 `PlaybackState`：只有真的在缓冲且有百分比时才带，缓冲结束必须清掉，
   /// 否则控制条会停在最后一格进度上。走的是控制条真实的事件入口，不是直接读常量。
   func testPlaybackStateCarriesRebufferFractionOnlyWhileBuffering() async throws {

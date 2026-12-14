@@ -347,6 +347,8 @@ final class AetherPlayer {
     var startTime: Double?
     var preferences: LoadPreferences?
     var selection = TrackSelectionPolicy()
+    /// 已交给引擎。引擎载入开头会先停掉上一条目；在那之前引擎还停在上一条目上，它报的播完不属于这次载入。
+    var isHandedToEngine = false
     /// 载入已返回。返回前的出错由载入自己报，返回后的由状态变成出错时报。
     var isReturned = false
     var isFailureReported = false
@@ -595,7 +597,7 @@ final class AetherPlayer {
       }
     loadTask = Task { [weak self] in
       do {
-        guard !Task.isCancelled, self?.generation == loadGeneration else { return }
+        guard !Task.isCancelled, self?.handToEngine(loadGeneration) == true else { return }
         switch payload.media {
         case .url(let url):
           try await engine.load(
@@ -637,6 +639,13 @@ final class AetherPlayer {
   }
 
   /// 换下当前载入：在途的载入不再返回发布，等待中的跳转按失败结束，单次载入的状态整份换成 `next`。
+  /// 这次载入即将交给引擎（随后同步调用 `engine.load`）。已被更新的载入或停止取代时返回 false。
+  private func handToEngine(_ loadGeneration: UInt64) -> Bool {
+    guard generation == loadGeneration else { return false }
+    active.isHandedToEngine = true
+    return true
+  }
+
   private func begin(_ next: ActiveLoad, presentation nextPresentation: LoadPresentation) {
     loadTask?.cancel()
     loadTask = nil
@@ -1124,7 +1133,11 @@ final class AetherPlayer {
     case .playing: next = .playing
     case .paused: next = .paused
     case .seeking: next = .seeking
-    case .ended: next = .ended
+    case .ended:
+      // 新条目交给播放器后、交给引擎前，引擎还停在上一条目上：这时的播完属于上一条目，
+      // 带着新代号发出会让新条目退出或去接下一集。引擎载入开头会把状态改成载入中，这里不必记下它。
+      guard active.isHandedToEngine else { return }
+      next = .ended
     case .error(let message):
       next = .failed
       // `errorInfo` 先于 `state` 赋值，这里读到的就是这次失败的。
@@ -1266,6 +1279,9 @@ final class AetherPlayer {
     func reloadAtCurrentPositionForTesting() async throws {
       try await engine?.reloadAtCurrentPosition()
     }
+
+    /// 测试用：这次载入已经交给引擎（引擎已开始停掉上一条目、载入这一条）。
+    var isHandedToEngineForTesting: Bool { active.isHandedToEngine }
 
     /// 测试用：真实引擎在测试地址上载入不会返回，也读不到片长。把当前这次载入记为已返回并报出 `duration`，
     /// 只作用于这一次载入：之后的 `load`、换条目交接和停止都会换掉它。
