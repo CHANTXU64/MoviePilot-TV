@@ -99,34 +99,40 @@ nonisolated enum PlaybackFailureMessage {
     }
   }
 
-  /// 已记住的手动版本在首帧前失败时，是否应遗忘记忆以便下次恢复自动选版。
-  /// 仅在能确定片源本身永久不可播时遗忘；网络波动、鉴权/限流/证书、设备环境、
-  /// 反向代理或转码服务的 5xx、没有状态码都不清掉用户选择。
-  /// 只看失败本身：片源是本地还是远程、什么容器都不影响判定。
-  static func shouldForgetRememberedVersion(for failure: PlaybackFailure) -> Bool {
-    if failure.kind == initializationKind { return false }
-    guard let raw = failure.kind else { return false }
+  /// 已记住的手动版本在首帧前失败时怎么处理这份记忆。
+  enum RememberedVersionAction: Equatable {
+    /// 能确定片源本身永久不可播：遗忘，下次恢复自动选版。
+    case forget
+    /// 这次读不到片源（网络波动、鉴权、限流、证书、反向代理或 Emby 代转的 5xx、没有状态码）：
+    /// 保留用户的选择，提示里补一句换版出口，免得一直读不到的版本卡住这个条目。
+    case keepOfferingSwitch
+    /// 设备环境的问题（播放器没建好、音频会话、存储空间等）：保留选择，换版本也没用，不补提示。
+    case keep
+  }
+
+  /// 只看失败本身：片源是本地还是远程、什么容器都不影响判定。引擎下一个版本新加的类别先按 `keep` 处理。
+  static func rememberedVersionAction(for failure: PlaybackFailure) -> RememberedVersionAction {
+    if failure.kind == initializationKind { return .keep }
+    guard let raw = failure.kind else { return .keep }
     switch PlaybackErrorKind(rawValue: raw) {
-    case .sourceOpenFailed:
-      return !isNetworkFailure(failure)
+    case .sourceOpenFailed, .nativeItemFailed:
+      return isNetworkFailure(failure) ? .keepOfferingSwitch : .forget
     case .sourceRefused:
-      // 404 / 410 明确表示片源不在了。其余状态码都可能只是一次临时故障：鉴权、限流、
-      // 反向代理或 Emby 代转的 5xx、以及读不到状态码的情况，都保留用户手动选过的版本。
+      // 404 / 410 明确表示片源不在了。其余状态码都可能只是一次临时故障。
       let code = failure.underlyingCode
-      return code == 404 || code == 410
-    case .nativeItemFailed:
-      return !isNetworkFailure(failure)
+      return code == 404 || code == 410 ? .forget : .keepOfferingSwitch
     case .sourceFabricatesRanges, .customSourceProbeFailed, .encryptedWithoutKey, .decryptionFailed,
       .dolbyVisionRequiresHardware, .hlsFormatUnsupported, .hlsPlaylistOnRawLivePath,
       .demuxedAudioLiveUnsupported, .noPlayableTrackWithinBudget, .masterPlaylistRejected,
       .softwarePipelineFailed, .audioBridgeProducedNoOutput:
-      return true
+      return .forget
     case .sourceRateLimited, .sourceCertificateRejected, .hlsIngestFailed, .liveSourceUnavailable,
-      .liveReloadNeverReady, .vodSourceFailed, .audioSessionFailed, .audioTrackSwitchFailed,
-      .reloadFailed, .storageExhausted:
-      return false
+      .liveReloadNeverReady, .vodSourceFailed:
+      return .keepOfferingSwitch
+    case .audioSessionFailed, .audioTrackSwitchFailed, .reloadFailed, .storageExhausted:
+      return .keep
     default:
-      return false
+      return .keep
     }
   }
 
@@ -159,9 +165,10 @@ nonisolated enum PlaybackFailureMessage {
   static let playerInitializationFailed = "播放器初始化失败，请稍后重试"
   static let playbackFailedGeneric = "播放器出错，无法播放该影片"
 
-  /// 记住的版本首帧前失败、但这次不清记忆时补一句换版出口：播放器没打开，版本菜单也就用不了。
+  /// 记住的版本首帧前读不到片源（`RememberedVersionAction.keepOfferingSwitch`）时补一句换版出口：
+  /// 播放器没打开，版本菜单也就用不了。
   /// 只写去哪里操作，接在失败原因后面保持一行；清除范围和后果由设置页的确认框说明。
-  static let rememberedVersionHint = "可在「设置 → 播放」清除选版记忆"
+  static let rememberedVersionHint = "可在「设置 → 播放设置」清除选版记忆"
 
   static func withRememberedVersionHint(_ message: String) -> String {
     "\(message)；\(rememberedVersionHint)"

@@ -880,6 +880,8 @@ nonisolated enum EmbyDirectPlay {
   /// 条目时长归不归自动选中的版本，规则见 `PlaybackVersionPolicy.itemRuntimeUse`：
   /// 是花絮的时长时换成选中版本的片长，选中版本没有片长（如未探测的原盘）时保留未知。
   static func mainRuntime(for ticks: Int64, in sources: [EmbyMediaSource]) -> Int64? {
+    // 快路径：条目时长对不上任何标注花絮的版本时规则必然照常用条目时长，不必为每个条目跑一遍选版。
+    guard sources.contains(where: { $0.runTimeTicks == ticks && $0.versionHint == .extra }) else { return ticks }
     let selected = try? choose(from: sources).get().selection.source.runTimeTicks
     let use = PlaybackVersionPolicy.itemRuntimeUse(
       EmbyTicks.seconds(ticks), selected: selected.map(EmbyTicks.seconds),

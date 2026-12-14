@@ -22,9 +22,9 @@ final class PlaybackSession: Identifiable {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  /// 播放中定时上报进度的间隔（秒）。
+  /// 播放中定时上报进度的间隔（秒）。3 秒是用户确认的取值，和下面的跳转观察期一起从 10 秒缩短。
   static let progressInterval: Double = 3
-  /// 跳转后要连续播满多少秒才采用新位置（秒）。
+  /// 跳转后要连续播满多少秒才采用新位置（秒）。3 秒是用户确认的取值：片尾预览 3 秒以上再退出会记为看完。
   private static let minimumPlaybackAfterSeek: Double = 3
 
   private enum ViewingState {
@@ -374,11 +374,14 @@ final class PlaybackSession: Identifiable {
       if isItemLoaded, mainProgress.confirmed == nil, player?.firstFrameAt == nil, !isPlayingExtra,
         case .remembered(let id) = prepared.stream.versionPreference, id == mediaSource.id
       {
-        if PlaybackFailureMessage.shouldForgetRememberedVersion(for: failure) {
+        switch PlaybackFailureMessage.rememberedVersionAction(for: failure) {
+        case .forget:
           versionStore.forget(id, for: currentFile)
-        } else {
-          // 保留记忆时提示换版出口；条目没有别的可播正片版本时，清了记忆也换不了版本，不提示。
+        case .keepOfferingSwitch:
+          // 条目没有别的可播正片版本时，清了记忆也换不了版本，不提示。
           offersVersionHint = PlaybackVersionPolicy.playable(mediaSources).contains { $0.source.id != id && $0.role != .extra }
+        case .keep:
+          break
         }
       }
       Logger.error(
@@ -609,11 +612,10 @@ extension PlaybackSession {
       return Self.restarts(from: start, duration: duration, intent: intent)
     }
 
-    /// 起播点越界后从头重载：重载后采用位置前，仍写回原来的续播点。
+    /// 起播点越界后从头重载。只在采用位置前发生（见 `startOvershoots`），续播点在条目交给播放器时已经保留
+    /// （`holdResumePoint`），重载后采用位置前仍写回它。
     mutating func restartFromBeginning() {
-      holdResumePoint()
       start = 0
-      confirmed = nil
     }
 
     /// 离开光盘正片标题。没有保留进度时改为保留离开时的正片进度（花絮版本不写回，不保留）。

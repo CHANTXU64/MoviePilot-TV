@@ -647,39 +647,40 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(PlaybackFailureMessage.message(for: limited, source: ServerMediaSource(id: "s", container: "strm", isRemote: true)),
       PlaybackFailureMessage.sourceRateLimited)
 
-    XCTAssertFalse(PlaybackFailureMessage.shouldForgetRememberedVersion(
-      for: .init(kind: "sourceOpenFailed", underlyingDomain: NSURLErrorDomain, underlyingCode: NSURLErrorTimedOut, message: "")))
-    XCTAssertFalse(PlaybackFailureMessage.shouldForgetRememberedVersion(
-      for: .init(kind: "nativeItemFailed", underlyingDomain: NSURLErrorDomain, underlyingCode: NSURLErrorNetworkConnectionLost, message: "")))
+    func action(_ failure: PlaybackFailure) -> PlaybackFailureMessage.RememberedVersionAction {
+      PlaybackFailureMessage.rememberedVersionAction(for: failure)
+    }
+    XCTAssertEqual(
+      action(.init(kind: "sourceOpenFailed", underlyingDomain: NSURLErrorDomain, underlyingCode: NSURLErrorTimedOut, message: "")),
+      .keepOfferingSwitch)
+    XCTAssertEqual(
+      action(.init(kind: "nativeItemFailed", underlyingDomain: NSURLErrorDomain, underlyingCode: NSURLErrorNetworkConnectionLost, message: "")),
+      .keepOfferingSwitch)
     // 只有能确定片源永久不在了（404 / 410）才忘掉手动选择；其余状态码都可能只是一次临时故障。
     for code in [401, 403, 500, 502, 503, 504] {
-      XCTAssertFalse(
-        PlaybackFailureMessage.shouldForgetRememberedVersion(
-          for: .init(kind: "sourceRefused", underlyingCode: code, message: "")),
+      XCTAssertEqual(
+        action(.init(kind: "sourceRefused", underlyingCode: code, message: "")), .keepOfferingSwitch,
         "\(code) 不能证明片源不可播，应保留手动选择")
     }
-    // 404 / 410 在这里是规格断言（旧实现也返回 true），回归由上面的 5xx 和无状态码两组承担。
+    // 404 / 410 在这里是规格断言（旧实现也遗忘），回归由上面的 5xx 和无状态码两组承担。
     for code in [404, 410] {
-      XCTAssertTrue(
-        PlaybackFailureMessage.shouldForgetRememberedVersion(
-          for: .init(kind: "sourceRefused", underlyingCode: code, message: "")),
+      XCTAssertEqual(
+        action(.init(kind: "sourceRefused", underlyingCode: code, message: "")), .forget,
         "\(code) 表示片源不在了，下次恢复自动选版")
     }
-    XCTAssertFalse(PlaybackFailureMessage.shouldForgetRememberedVersion(
-      for: .init(kind: "sourceRefused", message: "")), "读不到状态码时保留手动选择")
-    for kind in [
-      "sourceRateLimited", "sourceCertificateRejected", "audioSessionFailed",
-      "storageExhausted", PlaybackFailureMessage.initializationKind,
-    ] {
-      XCTAssertFalse(PlaybackFailureMessage.shouldForgetRememberedVersion(
-        for: .init(kind: kind, message: "")))
+    XCTAssertEqual(action(.init(kind: "sourceRefused", message: "")), .keepOfferingSwitch, "读不到状态码时保留手动选择")
+    for kind in ["sourceRateLimited", "sourceCertificateRejected"] {
+      XCTAssertEqual(action(.init(kind: kind, message: "")), .keepOfferingSwitch, kind)
+    }
+    // 设备环境的问题换版本也没用：保留选择，不提示换版。
+    for kind in ["audioSessionFailed", "storageExhausted", PlaybackFailureMessage.initializationKind] {
+      XCTAssertEqual(action(.init(kind: kind, message: "")), .keep, kind)
     }
     for kind in [
       "sourceOpenFailed", "nativeItemFailed", "dolbyVisionRequiresHardware",
       "encryptedWithoutKey", "noPlayableTrackWithinBudget",
     ] {
-      XCTAssertTrue(PlaybackFailureMessage.shouldForgetRememberedVersion(
-        for: .init(kind: kind, message: "")))
+      XCTAssertEqual(action(.init(kind: kind, message: "")), .forget, kind)
     }
   }
 
@@ -2793,11 +2794,13 @@ final class PlaybackCoordinatorTests: XCTestCase {
   }
 
   /// 换版后引擎还报着旧片长时不能拿它判断：旧片长会把更长版本的续播点错误地归零。
+  /// 从花絮切回没探测片长的正片：沿用的是正片的第 115 分钟，引擎还报着 15 分钟花絮的片长。
   func testSwitchedVersionIgnoresStaleDurationBeforeTheNewLoadReturns() async throws {
     let coordinator = makeCoordinator(makeService())
     let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
       {"MediaSources":[
         {"Id":"main","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"extra","Name":"花絮","Container":"mkv","RunTimeTicks":9000000000},
         {"Id":"long","Container":"mkv"}]}
       """#)
     PlaybackURLProtocol.stub.configure {
@@ -2809,19 +2812,25 @@ final class PlaybackCoordinatorTests: XCTestCase {
     session.handleCurrent(.positionConfirmed(6900, isPlaying: true))
     XCTAssertEqual(session.startSeconds, 0, "起播前没有续播点")
 
-    coordinator.switchItem(to: "e1", mediaSourceID: "long", startPosition: 6900, in: session)
+    coordinator.switchItem(to: "e1", mediaSourceID: "extra", startPosition: 6900, in: session)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertTrue(session.isPlayingExtra)
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(20, isPlaying: true))
+
+    coordinator.switchItem(to: "e1", mediaSourceID: "long", startPosition: 20, in: session)
     await coordinator.switchTaskForTesting?.value
     XCTAssertEqual(session.mediaSource.id, "long")
-    XCTAssertEqual(session.startSeconds, 6900, "换到更长版本后沿用第 115 分钟")
+    XCTAssertEqual(session.startSeconds, 6900, "从花絮切回后沿用正片的第 115 分钟")
     session.itemDidLoadForTesting()
 
-    // 新载入还没返回，引擎还在报旧版本的 120 分钟：不能据此把 115 分钟的续播点归零。
+    // 新载入还没返回，引擎还在报花絮的 15 分钟：按它核对第 115 分钟会越界归零，必须忽略。
     player.loadReturnedForTesting = false
-    player.durationForTesting = 7200
+    player.durationForTesting = 900
     session.handleCurrent(.updated)
     XCTAssertEqual(session.startSeconds, 6900, "旧片长不能用来判断新版本")
 
-    // 新载入返回、报出 150 分钟后再核对：第 115 分钟没过 90%，继续沿用。
+    // 新载入返回、报出 150 分钟后再核对：第 115 分钟没有达到片长，继续沿用（换版按「超过片长」判，不按 90%）。
     player.loadReturnedForTesting = true
     player.durationForTesting = 9000
     session.handleCurrent(.updated)
@@ -4878,7 +4887,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
     await close()
   }
 
-  /// 记住的版本首帧前失败又不清记忆时，提示里要给出换版出口；会遗忘的失败、或条目没有别的可播正片版本时不补这句。
+  /// 记住的版本首帧前读不到片源又不清记忆时，提示里要给出换版出口；会遗忘的失败、设备类失败、
+  /// 或条目没有别的可播正片版本时不补这句。
   func testRememberedVersionFailureExplainsHowToSwitchVersions() async throws {
     let service = makeService()
     let store = PlaybackVersionStore(profile: service.profileKey)
@@ -4898,8 +4908,19 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let serverError = PlaybackFailure(kind: "sourceRefused", underlyingCode: 500, message: "server")
     transient.handleCurrent(.failed(serverError))
     XCTAssertEqual(
-      coordinator.failure?.message, "媒体服务器拒绝提供片源，请检查服务器状态；可在「设置 → 播放」清除选版记忆",
+      coordinator.failure?.message, "媒体服务器拒绝提供片源，请检查服务器状态；可在「设置 → 播放设置」清除选版记忆",
       "5xx 不清记忆，播放器又没打开，提示里要说明怎么换版本")
+    XCTAssertEqual(store.preference(for: file), .remembered("main"))
+
+    // 设备空间不足这类问题换版本也没用：不补这句，记忆照常保留。
+    coordinator.failure = nil
+    let device = try await startEpisodeSession(coordinator, playbackInfo: info)
+    device.itemDidLoadForTesting()
+    let storage = PlaybackFailure(kind: "storageExhausted", message: "disk full")
+    device.handleCurrent(.failed(storage))
+    XCTAssertEqual(
+      coordinator.failure?.message, PlaybackFailureMessage.message(for: storage, source: device.mediaSource),
+      "设备类失败不提示清除选版记忆")
     XCTAssertEqual(store.preference(for: file), .remembered("main"))
 
     // 只剩一个版本：清记忆也换不了版本，不补这句；记忆照常保留。
