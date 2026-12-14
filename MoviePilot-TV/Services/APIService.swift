@@ -3390,6 +3390,7 @@ class APIService: ObservableObject {
   private struct SSETerminalEvent: Error {}
 
   /// 连接统一使用调用开始时的会话租约；消费方式和重连策略由各端点决定。
+  /// 打开失败与普通请求共用同一条认证恢复链路和同一份错误正文解析，不另立一套。
   private func openSSE(endpoint: String, lease: APIServiceSessionLease) async throws -> URLSession.AsyncBytes {
     try Task.checkCancellation()
     try validate(lease)
@@ -3423,16 +3424,76 @@ class APIService: ObservableObject {
       guard let response = response as? HTTPURLResponse else { throw APIError.serverMessage("无效响应") }
       lease.runtime.cookieVault.update(from: response, for: response.url ?? url)
       guard response.statusCode == 200 else {
+        // 已确认 v3 的业务权限 403 在读正文和认证恢复之前就定论：不探测、不重登。
         if response.statusCode == 403, accessPolicy.distinguishesForbidden {
           throw APIError.confirmedForbidden(statusCode: 403, message: "没有权限")
         }
-        if response.statusCode == 401 || response.statusCode == 403 { throw APIError.unauthorized }
-        throw APIError.serverMessage("HTTP Error \(response.statusCode)")
+        // 打开失败时服务端仍会给出原因（422 的校验文案、401 的令牌原因），读不到才退回状态码。
+        let data = await Self.readErrorBody(from: bytes)
+        try Task.checkCancellation()
+        try validate(lease)
+        if response.statusCode == 401 || response.statusCode == 403 {
+          // 切号候选登录期间普通请求静默取消，开流保持同一行为，不把结果记成歧义挑战。
+          if isCandidateLoginActive(for: lease.epoch) { throw CancellationError() }
+          // 401 可能只是资源 Cookie 过期而 Bearer 仍有效，403 可能是业务权限；
+          // 两者都先由 `/user/current` 判定，不能直接当成登录失效。
+          do {
+            try await recoverSessionAfterAuthenticationChallenge(
+              lease,
+              endpoint: endpoint,
+              statusCode: response.statusCode,
+              message: Self.decodeErrorPayload(from: data)?.localizedMessage
+            )
+          } catch APIError.authenticationChallenge(401, _) {
+            // 401 尚未证明会话失效：资源凭据过期与探测无定论都落到这里，沿用既有文案。
+            throw APIError.unauthorized
+          }
+          // 会话已重登或转为重新登录，本次流不再交付事件。
+          throw CancellationError()
+        }
+        throw Self.serverMessageError(statusCode: response.statusCode, data: data)
       }
       return bytes
     } catch {
       bytes.task.cancel()
       throw error
+    }
+  }
+
+  /// 读取打开 SSE 失败时的错误正文。只用于取服务端文案，因此限制字节数并设硬超时：
+  /// 只回状态行不结束正文的响应也必须在超时内结束，不能把开流挂到请求超时。
+  /// 逐字节读取显式离开 MainActor（与事件流同一条规则）。
+  @concurrent
+  private nonisolated static func readErrorBody(
+    from bytes: URLSession.AsyncBytes,
+    maximumBytes: Int = 8 * 1024,
+    timeout: Duration = .seconds(2)
+  ) async -> Data {
+    await withTaskGroup(of: Data?.self) { group in
+      group.addTask {
+        var data = Data()
+        do {
+          for try await byte in bytes {
+            data.append(byte)
+            if data.count >= maximumBytes { break }
+          }
+        } catch {
+          // 正文只是尽力而为：断流或取消时按已读到的字节继续。
+        }
+        return data
+      }
+      group.addTask {
+        try? await Task.sleep(for: timeout)
+        // 超时或被外层取消都要收掉底层请求：读端可能停在尚未到达的字节上。
+        bytes.task.cancel()
+        return nil
+      }
+      var data = Data()
+      while let result = await group.next() {
+        if let result { data = result }
+        group.cancelAll()
+      }
+      return data
     }
   }
 
@@ -3610,7 +3671,8 @@ class APIService: ObservableObject {
     }
   }
 
-  /// 进度监听 (SSE)
+  /// 进度监听 (SSE)。该端点与搜索流一样按资源 Cookie 鉴权；开流失败与搜索流共用同一条
+  /// 认证恢复，允许触发重登——恢复会先用 `/user/current` 确认 Bearer 会话。
   func progressStream(progressKey: String) -> AsyncThrowingStream<SearchStreamEvent, Error> {
     return streamSSE(
       endpoint: "/system/progress/\(progressKey)",
@@ -3696,6 +3758,7 @@ class APIService: ObservableObject {
   }
 
   /// 字幕 SSE 不重连。心跳由收集器忽略；断流回退由会话决定，不在传输层重搜。
+  /// 401/403 与资源搜索流一样先由 `/user/current` 判定，允许触发重登。
   func openSubtitleSearchStream(
     _ request: SubtitleSearchRequest
   ) -> AsyncThrowingStream<SubtitleSearchEvent, Error> {

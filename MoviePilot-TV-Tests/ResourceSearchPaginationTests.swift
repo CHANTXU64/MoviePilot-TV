@@ -943,29 +943,59 @@ final class ResourceSearchPaginationTests: XCTestCase {
       XCTAssertEqual(request.raw.value(forHTTPHeaderField: "Accept"), "text/event-stream")
       XCTAssertEqual(request.raw.value(forHTTPHeaderField: "X-MoviePilot-Locale"), "zh-CN")
       XCTAssertEqual(request.raw.value(forHTTPHeaderField: "Accept-Language"), "zh-CN")
-      for status in [401, 403, 500] {
-        PaginationURLProtocol.enqueue(source: nil, page: 0, body: "", status: status)
+      // 打开失败要带上服务端正文：422 的校验文案经同一份错误解析到达调用方。
+      let failures: [(status: Int, body: String, message: String)] = [
+        (500, "", "500"),
+        (422, #"{"success":false,"message":"关键词过长"}"#, "422: 关键词过长"),
+        (403, #"{"detail":"没有权限"}"#, "没有权限"),
+      ]
+      for failure in failures {
+        PaginationURLProtocol.enqueue(source: nil, page: 0, body: failure.body, status: failure.status)
         do {
           if paged {
             try await api.readResourceSearchPage(query: query, source: nil, page: 0, maximumEventBytes: { 8192 }) { _, _ in XCTFail("错误响应不能交付事件") }
           } else {
             for try await _ in api.searchTitleStream(keyword: query.keyword, sites: nil) { XCTFail("错误响应不能交付事件") }
           }
-          XCTFail("HTTP \(status) 应失败")
+          XCTFail("HTTP \(failure.status) 应失败")
         } catch {
-          if status == 500 {
-            guard case APIError.serverMessage(let message) = error else { XCTFail("\(error)"); continue }
-            XCTAssertEqual(message, "HTTP Error 500")
-          } else if status == 403 {
+          if failure.status == 403 {
+            // v3 的业务权限 403 在读正文之前就定论，不进入认证恢复。
             guard case APIError.confirmedForbidden = error else { XCTFail("\(error)"); continue }
             XCTAssertEqual(error.localizedDescription, "没有权限")
           } else {
-            guard case APIError.unauthorized = error else { XCTFail("\(error)"); continue }
+            guard case APIError.serverMessage(let message) = error else { XCTFail("\(error)"); continue }
+            XCTAssertEqual(message, failure.message)
           }
         }
       }
     }
     XCTAssertEqual(PaginationURLProtocol.requests.count, 8, "资源搜索错误不能自动重连")
+  }
+
+  /// 打开流失败时用户要看到服务端原因，不能只剩状态码。
+  func testPagedSearchShowsServerMessageFromFailedStreamOpen() async throws {
+    let api = try service()
+    PaginationURLProtocol.enqueue(source: nil, page: 0,
+      body: #"{"success":false,"message":"搜索关键词过长，请缩短后重试"}"#, status: 422)
+    let session = ResourceSearchSession(query: .init(keyword: "too-long"), apiService: api)
+    session.start()
+    try await settled(session)
+    XCTAssertEqual(session.errorMessage, "422: 搜索关键词过长，请缩短后重试")
+    XCTAssertEqual(PaginationURLProtocol.requests.count, 1, "打开失败的响应不能重连")
+  }
+
+  /// 只回状态行、响应体不结束的错误响应必须在超时内浮出，不能挂到请求超时。
+  func testFailedStreamOpenEndsEvenWhenErrorBodyNeverFinishes() async throws {
+    let api = try service()
+    PaginationURLProtocol.enqueue(source: nil, page: 0,
+      body: #"{"success":false,"message":"搜索关键词过长，请缩短后重试"}"#, finish: false, status: 422)
+    let session = ResourceSearchSession(query: .init(keyword: "stalled"), apiService: api)
+    let startedAt = ContinuousClock.now
+    session.start()
+    try await settled(session)
+    XCTAssertEqual(session.errorMessage, "422: 搜索关键词过长，请缩短后重试")
+    XCTAssertLessThan(startedAt.duration(to: .now), .seconds(4), "错误正文读取必须有硬超时")
   }
 
   func testPageReaderRechecksByteAndItemLimitsAfterEachEvent() async throws {
