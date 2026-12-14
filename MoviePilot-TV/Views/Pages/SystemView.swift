@@ -241,7 +241,7 @@ struct SystemView: View {
       Text("调整过的顺序会被清除，显示和隐藏的设置不受影响。")
     }
     .alert(
-      Text((clearingMemory?.kind.rawValue ?? "") + "？"),
+      Text(clearingMemory.map { "\($0.kind.rawValue)？" } ?? "清除记忆？"),
       isPresented: Binding(get: { clearingMemory != nil }, set: { if !$0 { clearingMemory = nil } }),
       presenting: clearingMemory
     ) { request in

@@ -133,12 +133,16 @@ nonisolated struct TrackSelectionPolicy: Sendable {
     selected: Int? = nil, excluding: Set<Int> = [], includesCantoneseInChinese: Bool = false
   ) -> Int? {
     guard let feature else { return nil }
-    // 先在完整轨道表核对组内位置。外挂加载失败后先删掉一条会让其余轨道的序号前移。
+    // 先在完整轨道表按内嵌/外挂子组核对位置：外挂加载失败后先删掉一条会让序号前移，
+    // 增删外挂字幕也不应影响内嵌轨的组内顺序记忆。
     let exact = choices.filter { $0.feature == feature }
     if exact.count == 1, !excluding.contains(exact[0].track.id) { return exact[0].track.id }
-    if let ordinal, exact.count == ordinal.count, exact.indices.contains(ordinal.offset) {
-      let track = exact[ordinal.offset].track
-      if track.isExternal == ordinal.isExternal, !excluding.contains(track.id) { return track.id }
+    if let ordinal {
+      let sameOrigin = exact.filter { $0.track.isExternal == ordinal.isExternal }
+      if sameOrigin.count == ordinal.count, sameOrigin.indices.contains(ordinal.offset) {
+        let track = sameOrigin[ordinal.offset].track
+        if !excluding.contains(track.id) { return track.id }
+      }
     }
     let available = choices.filter { !excluding.contains($0.track.id) }
     return feature.language.flatMap {

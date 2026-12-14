@@ -372,7 +372,9 @@ final class PlaybackSession: Identifiable {
     switch event {
     case .failed(let failure):
       if isItemLoaded, confirmedPosition == nil, player?.firstFrameAt == nil, !isPlayingExtra,
-        case .remembered(let id) = prepared.stream.versionPreference, id == mediaSource.id {
+        case .remembered(let id) = prepared.stream.versionPreference, id == mediaSource.id,
+        PlaybackFailureMessage.shouldForgetRememberedVersion(for: failure, source: mediaSource)
+      {
         versionStore.forget(id, for: currentFile)
       }
       Logger.error(

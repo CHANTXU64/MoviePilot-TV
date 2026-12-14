@@ -458,6 +458,32 @@ final class PlaybackTrackSelectionTests: XCTestCase {
       "原先记住的外挂位置不能直接套到内嵌轨")
   }
 
+  func testSidecarChangesDoNotInvalidateEmbeddedOrdinalMemory() throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = TrackMemoryStore(profile: "a", defaults: defaults)
+    let key = TrackMemoryStore.Key.tmdb(TMDBRef(type: "movie", id: 2))
+    let embedded = [1, 2].map { PlayerTrack(id: $0, language: "chi", codec: "pgssub") }
+    let external = [10, 11].map { PlayerTrack(id: $0, language: "chi", codec: "pgssub", isExternal: true) }
+
+    store.remember(.subtitle(embedded[1]), for: key, tracks: embedded + [external[0]])
+    let embeddedPolicy = TrackSelectionPolicy(memory: store.memory(for: key))
+    XCTAssertEqual(embeddedPolicy.subtitleDecision(tracks: embedded, map: .init()).id, 2,
+      "删掉外挂字幕后，内嵌同特征轨的组内位置记忆仍应生效")
+    XCTAssertEqual(embeddedPolicy.subtitleDecision(tracks: embedded + external, map: .init()).id, 2,
+      "新增外挂字幕后，内嵌同特征轨的组内位置记忆仍应生效")
+
+    store.remember(.subtitle(external[0]), for: key, tracks: [embedded[0], external[0]])
+    let externalPolicy = TrackSelectionPolicy(memory: store.memory(for: key))
+    XCTAssertEqual(externalPolicy.subtitleDecision(tracks: [embedded[0], external[0]], map: .init()).id, 10,
+      "内嵌与外挂各一条同特征时仍应恢复所选外挂轨")
+    XCTAssertEqual(externalPolicy.subtitleDecision(tracks: embedded + [external[0]], map: .init()).id, 10,
+      "内嵌轨数量变化不影响唯一同特征外挂轨恢复")
+    XCTAssertEqual(externalPolicy.subtitleDecision(tracks: [embedded[0], external[0]], map: .init(), excluding: [10]).id, 1,
+      "记住的外挂轨加载失败后回退到内嵌同语轨")
+  }
+
   func testServerAliasesMergeExistingChoicesAndDetachWhenWorkChanges() throws {
     let suite = UUID().uuidString
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

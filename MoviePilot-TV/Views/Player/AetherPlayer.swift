@@ -517,6 +517,7 @@ final class AetherPlayer {
     selectedDiscTitleID = nil
     discChapters = []
     hasDroppedAudio = false
+    isSeeking = false
     resolveSeekWaiter(false)
     // 解码方式与内嵌章节同步清掉：换集原位交接保留的是旧画面，不是旧条目的数据。
     // 引擎异步载入完成前 chapters 仍返回旧值，不在这里清就会被 refreshPlaybackState 写回界面缓存，带进新条目。
@@ -571,6 +572,7 @@ final class AetherPlayer {
     generation += 1
     returnedLoadGeneration = nil
     hasDroppedAudio = false
+    isSeeking = false
     latestRebufferProgress = nil
     discTitles = []
     selectedDiscTitleID = nil
@@ -592,6 +594,7 @@ final class AetherPlayer {
     // 与 stop 一致：还在途的旧载入不再返回发布，避免它抢在新条目载入前写回旧状态。
     loadTask?.cancel()
     returnedLoadGeneration = nil
+    isSeeking = false
     discTitles = []
     selectedDiscTitleID = nil
     displayedDiscTitleID = nil
@@ -1002,7 +1005,7 @@ final class AetherPlayer {
       guard let self, let engine else { return }
       self.clockDidChange(
         time, status: self.status, hasFirstFrame: engine.hasFirstFrameReadyForDisplay,
-        isSeeking: engine.isSeeking, isBuffering: engine.isBuffering)
+        isSeeking: self.isSeeking, isBuffering: engine.isBuffering)
     }
     .store(in: &subscriptions)
     engine.clock.$sourceTime.sink { [weak self] in self?.subtitles.update(time: $0) }.store(in: &subscriptions)

@@ -1026,9 +1026,10 @@ nonisolated enum EmbyDirectPlay {
   }
 
   /// 原盘优先对比普通版本时的动态范围判断：普通版是 SDR 时不限；同类型直接通过；
-  /// 双层杜比视界或 HDR10+ 原盘相对普通 HDR10 / HDR 不视为丢 HDR，其余不同类型按降级处理。
+  /// 双层杜比视界或 HDR10+ 原盘相对普通 HDR10 / HDR、以及明确 HDR10 原盘相对泛 HDR 不视为丢 HDR，其余不同类型按降级处理。
   private static func preservesDiscHDR(_ candidateRange: String, over chosenRange: String) -> Bool {
     if chosenRange == "none" || candidateRange == chosenRange { return true }
+    if candidateRange == "hdr10", chosenRange == "hdr" { return true }
     if (candidateRange == "dolbyvision" || candidateRange == "hdr10plus"),
       chosenRange == "hdr10" || chosenRange == "hdr"
     {

@@ -48,7 +48,7 @@ nonisolated struct TrackSettings: Codable, Equatable, Sendable {
 }
 
 nonisolated struct TrackMemory: Codable, Equatable, Sendable {
-  /// 引擎轨道表中，完整特征相同的几条轨道里的相对位置。与文件流编号、服务器上报序号无关。
+  /// 引擎轨道表中，完整特征与来源（内嵌/外挂）相同的轨道里的相对位置。与文件流编号、服务器上报序号无关。
   struct Ordinal: Codable, Equatable, Sendable {
     let offset: Int
     let count: Int
@@ -56,10 +56,12 @@ nonisolated struct TrackMemory: Codable, Equatable, Sendable {
 
     init?(_ selected: PlayerTrack, in tracks: [PlayerTrack]) {
       let feature = TrackFeatures(selected)
-      let group = tracks.filter { TrackFeatures($0) == feature }
-      guard group.count > 1, let index = group.firstIndex(where: { $0.id == selected.id }) else { return nil }
+      let exact = tracks.filter { TrackFeatures($0) == feature }
+      guard exact.count > 1 else { return nil }
+      let sameOrigin = exact.filter { $0.isExternal == selected.isExternal }
+      guard let index = sameOrigin.firstIndex(where: { $0.id == selected.id }) else { return nil }
       offset = index
-      count = group.count
+      count = sameOrigin.count
       isExternal = selected.isExternal
     }
   }

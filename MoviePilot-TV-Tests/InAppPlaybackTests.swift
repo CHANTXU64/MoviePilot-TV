@@ -597,6 +597,9 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(selected(version("iso", 3840, "DolbyVision"), file), "iso")
     XCTAssertEqual(selected(file, version("iso", 3840, "Hdr10Plus")), "iso",
       "HDR10+ 原盘相对 HDR10 普通版本不算丢 HDR，应优先原盘")
+    XCTAssertEqual(selected(version("file-hdr", 3840, "Hdr"), version("iso", 3840, "Hdr10")), "iso",
+      "明确 HDR10 原盘相对泛 HDR 普通版本不算丢 HDR，应优先原盘")
+    XCTAssertEqual(selected(version("iso", 3840, "Hdr10"), version("file-hdr", 3840, "Hdr")), "iso")
     XCTAssertEqual(selected(version("file-dv", 3840, "DolbyVision"), version("iso", 3840, "Hdr10")), "file-dv",
       "普通版本明确为杜比视界时，仅 HDR10 的原盘视为降级而退回普通版本")
     XCTAssertEqual(selected(version("iso", 3840, "Unknown"), version("sdr", 1920, "None")), "iso",
@@ -643,6 +646,38 @@ final class InAppPlaybackModelTests: XCTestCase {
     let limited = PlaybackFailure(kind: "sourceRateLimited", underlyingCode: 503, message: "")
     XCTAssertEqual(PlaybackFailureMessage.message(for: limited, source: ServerMediaSource(id: "s", container: "strm", isRemote: true)),
       PlaybackFailureMessage.sourceRateLimited)
+
+    let localMKV = ServerMediaSource(id: "m", container: "mkv")
+    let unresolvedSTRM = ServerMediaSource(id: "u", container: "strm", isRemote: true)
+    let resolvedSTRM = ServerMediaSource(id: "r", container: "mkv", isRemote: true)
+    XCTAssertFalse(PlaybackFailureMessage.shouldForgetRememberedVersion(
+      for: .init(kind: "sourceOpenFailed", underlyingDomain: NSURLErrorDomain, underlyingCode: NSURLErrorTimedOut, message: ""),
+      source: localMKV))
+    XCTAssertFalse(PlaybackFailureMessage.shouldForgetRememberedVersion(
+      for: .init(kind: "nativeItemFailed", underlyingDomain: NSURLErrorDomain, underlyingCode: NSURLErrorNetworkConnectionLost, message: ""),
+      source: localMKV))
+    for code in [401, 403, 503] {
+      XCTAssertFalse(PlaybackFailureMessage.shouldForgetRememberedVersion(
+        for: .init(kind: "sourceRefused", underlyingCode: code, message: ""), source: localMKV))
+    }
+    XCTAssertFalse(PlaybackFailureMessage.shouldForgetRememberedVersion(
+      for: .init(kind: "sourceRefused", underlyingCode: 500, message: ""), source: resolvedSTRM))
+    XCTAssertTrue(PlaybackFailureMessage.shouldForgetRememberedVersion(
+      for: .init(kind: "sourceRefused", underlyingCode: 500, message: ""), source: unresolvedSTRM))
+    for kind in [
+      "sourceRateLimited", "sourceCertificateRejected", "audioSessionFailed",
+      "storageExhausted", PlaybackFailureMessage.initializationKind,
+    ] {
+      XCTAssertFalse(PlaybackFailureMessage.shouldForgetRememberedVersion(
+        for: .init(kind: kind, message: ""), source: localMKV))
+    }
+    for kind in [
+      "sourceOpenFailed", "nativeItemFailed", "dolbyVisionRequiresHardware",
+      "encryptedWithoutKey", "noPlayableTrackWithinBudget",
+    ] {
+      XCTAssertTrue(PlaybackFailureMessage.shouldForgetRememberedVersion(
+        for: .init(kind: kind, message: ""), source: localMKV))
+    }
   }
 
   func testLocalAndRemoteFilesUseTheMediaContainerExtension() {
@@ -4303,6 +4338,18 @@ final class PlaybackCoordinatorTests: XCTestCase {
     _ = try await open("iso")
     await close()
     configureMovie(playbackInfo: versions)
+    for transient in [
+      PlaybackFailure(kind: "sourceOpenFailed", underlyingDomain: NSURLErrorDomain, underlyingCode: NSURLErrorTimedOut, message: "timeout"),
+      PlaybackFailure(kind: "sourceRefused", underlyingCode: 401, message: "auth"),
+      PlaybackFailure(kind: "sourceRefused", underlyingCode: 503, message: "busy"),
+      PlaybackFailure(kind: "sourceRateLimited", underlyingCode: 429, message: "limit"),
+      PlaybackFailure(kind: "audioSessionFailed", message: "audio"),
+    ] {
+      let retriable = try await open("mkv")
+      retriable.handleCurrent(.failed(transient))
+      await close()
+      XCTAssertEqual(store.preference(for: file), .remembered("mkv"), "临时网络/鉴权/设备错误不应清除手动选版记忆")
+    }
     let failed = try await open("mkv")
     failed.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "test")))
     await close()
@@ -4686,6 +4733,15 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(screen.activity, .seeking)
     signals.isSeeking = false
     try await waitUntil { !viewState.showsSeekingIndicator && screen.activity == nil }
+    let player = try XCTUnwrap(session.player)
+    signals.isSeeking = true
+    XCTAssertTrue(player.isSeeking)
+    player.handOverForItemReplacement()
+    XCTAssertFalse(player.isSeeking, "换条目交接应同步清掉残留的跳转状态")
+    signals.isSeeking = true
+    XCTAssertTrue(player.isSeeking)
+    player.stop()
+    XCTAssertFalse(player.isSeeking, "停止播放应同步清掉残留的跳转状态")
     viewState.disconnect()
     screen.stop()
     coordinator.endCurrentSession()

@@ -99,6 +99,39 @@ nonisolated enum PlaybackFailureMessage {
     }
   }
 
+  /// 已记住的手动版本在首帧前失败时，是否应遗忘记忆以便下次恢复自动选版。
+  /// 仅在片源本身不可播时遗忘；网络波动、鉴权/限流/证书、设备环境或远程 STRM 临时代理 5xx 不清掉用户选择。
+  static func shouldForgetRememberedVersion(for failure: PlaybackFailure, source: ServerMediaSource?) -> Bool {
+    if failure.kind == initializationKind { return false }
+    guard let raw = failure.kind else { return false }
+    switch PlaybackErrorKind(rawValue: raw) {
+    case .sourceOpenFailed:
+      return !isNetworkFailure(failure)
+    case .sourceRefused:
+      let code = failure.underlyingCode
+      if code == 401 || code == 403 || code == 503 { return false }
+      if let source, source.isRemote, let code, (500...599).contains(code),
+        source.container?.lowercased() != "strm"
+      {
+        return false
+      }
+      return true
+    case .nativeItemFailed:
+      return !isNetworkFailure(failure)
+    case .sourceFabricatesRanges, .customSourceProbeFailed, .encryptedWithoutKey, .decryptionFailed,
+      .dolbyVisionRequiresHardware, .hlsFormatUnsupported, .hlsPlaylistOnRawLivePath,
+      .demuxedAudioLiveUnsupported, .noPlayableTrackWithinBudget, .masterPlaylistRejected,
+      .softwarePipelineFailed, .audioBridgeProducedNoOutput:
+      return true
+    case .sourceRateLimited, .sourceCertificateRejected, .hlsIngestFailed, .liveSourceUnavailable,
+      .liveReloadNeverReady, .vodSourceFailed, .audioSessionFailed, .audioTrackSwitchFailed,
+      .reloadFailed, .storageExhausted:
+      return false
+    default:
+      return false
+    }
+  }
+
   // MARK: 文案
 
   static let dolbyVisionUnavailable = "该片源为杜比视界格式，这台设备无法硬件解码"
