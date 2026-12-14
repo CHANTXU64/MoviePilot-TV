@@ -263,6 +263,8 @@ class ResourceResultViewModel: ObservableObject {
             guard canContinue() else { return }
 
             self.results = searchResults
+          } catch is CancellationError {
+            // 降级请求期间候选登录接管：取消不是搜索失败，不写系统文案。
           } catch {
             Logger.error("Search fallback error: \(error)")
             guard canContinue() else { return }

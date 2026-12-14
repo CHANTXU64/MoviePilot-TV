@@ -689,6 +689,8 @@ class SearchViewModel: ObservableObject {
             else { return }
 
             self.resourceResults = fallbackResults
+          } catch is CancellationError {
+            // 降级请求期间候选登录接管：取消不是搜索失败，不写系统文案。
           } catch {
             Logger.error("Fallback Search error: \(error)")
             guard canPublishSearchResult(

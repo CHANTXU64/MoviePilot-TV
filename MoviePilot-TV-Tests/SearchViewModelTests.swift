@@ -2708,6 +2708,30 @@ extension SearchViewModelTests {
     XCTAssertFalse(service.didFallback, "取消后不能降级发起同步搜索")
     XCTAssertTrue(viewModel.resourceResults.isEmpty)
   }
+
+  /// 空流先降级、降级请求又被取消：不能把系统取消文案写成搜索失败。
+  func testCancelledFallbackDoesNotWriteSystemCancellationError() async throws {
+    let service = APIService.isolatedTestingInstance {
+      FallbackCancelledSearchService(sessionConfiguration: $0)
+    } as! FallbackCancelledSearchService
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.searchType = .resource
+    viewModel.query = "fallback-cancelled"
+    await viewModel.autoSearch()
+    let deadline = Date().addingTimeInterval(2)
+    while viewModel.isLoading && Date() < deadline {
+      try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+
+    XCTAssertTrue(service.didFallback, "空流应进入降级分支")
+    XCTAssertFalse(viewModel.isLoading)
+    XCTAssertNil(viewModel.resourceErrorMessage, "降级被取消不能写成搜索失败")
+  }
 }
 
 /// 搜索流在打开时即被取消（候选登录接管），用来固定消费方的收尾行为。
@@ -2720,6 +2744,32 @@ private final class CancelledStreamSearchService: APIService {
     sites: String?
   ) -> AsyncThrowingStream<SearchStreamEvent, Error> {
     AsyncThrowingStream { $0.finish(throwing: CancellationError()) }
+  }
+
+  override func searchResources(
+    keyword: String,
+    type: String?,
+    area: String?,
+    title: String?,
+    year: String?,
+    season: Int?,
+    sites: String?
+  ) async throws -> [Context] {
+    didFallback = true
+    throw CancellationError()
+  }
+}
+
+/// 空流触发降级，但降级请求本身被取消（候选登录接管）。
+@MainActor
+private final class FallbackCancelledSearchService: APIService {
+  private(set) var didFallback = false
+
+  override func searchTitleStream(
+    keyword: String,
+    sites: String?
+  ) -> AsyncThrowingStream<SearchStreamEvent, Error> {
+    AsyncThrowingStream { $0.finish() }
   }
 
   override func searchResources(
