@@ -143,6 +143,14 @@ enum UIPreviewScenesSubtitle {
         behaviors: [UIPreviewBehaviorKey.detailDownloadSubtitle: .hang]
       ),
       downloadScene(
+        id: "subtitle.download.success",
+        title: "字幕下载 · 提交成功",
+        note: "自动提交后下载接口正常返回：面板显示「字幕已下载」与「由 MoviePilot 整理后，播放时才能看到。」，按钮变成「关闭」，焦点落在关闭上。",
+        subtitle: sample,
+        autoSubmit: true,
+        behaviors: [UIPreviewBehaviorKey.detailDownloadSubtitle: .data]
+      ),
+      downloadScene(
         id: "subtitle.download.failure",
         title: "字幕下载 · 提交失败",
         note: "自动提交后下载接口返回业务失败：错误文案显示在按钮上方，设置恢复可编辑，可再次提交。",

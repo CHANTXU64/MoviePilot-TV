@@ -154,10 +154,15 @@ extension UIPreviewFixtures {
     if UIPreviewBackend.shared.isEmpty(for: UIPreviewBehaviorKey.searchFilterRuleGroups) {
       return []
     }
-    return [
+    var groups = [
       FilterRuleGroup(name: "默认规则"),
       FilterRuleGroup(name: "动画规则"),
     ]
+    // 试看规则组已存在：面板只显示说明、不再给「添加试看规则组」。
+    if UIPreviewBackend.shared.context(UIPreviewContextKey.trialFilterGroupPresent) == "1" {
+      groups.append(FilterRuleGroup(name: EpisodeTrialFilterProvisioning.groupName))
+    }
+    return groups
   }
 
   static func searchCustomFilterRules() async throws -> [CustomRule] {
@@ -612,6 +617,8 @@ extension UIPreviewBehaviorKey {
   static let searchDirectories = "search.directories"
   static let searchFilterRuleGroups = "search.filterRuleGroups"
   static let searchCustomFilterRules = "search.customFilterRules"
+  /// `POST /rule/custom`、`POST /rule/groups`：试看规则组的写接口，用来演示“添加中/添加失败”。
+  static let filterRuleWrite = "search.filterRuleWrite"
 
   // 资源搜索结果页（分页 SSE）。
   static let resourcePage = "search.resourcePage"

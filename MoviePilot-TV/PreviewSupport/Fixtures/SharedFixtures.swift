@@ -48,6 +48,8 @@ enum UIPreviewFixtures {
   /// 切换预览场景前后清掉页面级缓存，避免上一个场景的预载数据串到下一个场景。
   static func resetPreviewState() {
     APIService.shared.mediaPreloader.clearAll()
+    // 试看规则组的“见过”标记是持久化的：不清掉会让下一个场景把“组不存在”说成“组被删了”。
+    APIService.shared.sessionScope.episodeTrial.resetFilterGroupSeenForPreview()
   }
 }
 

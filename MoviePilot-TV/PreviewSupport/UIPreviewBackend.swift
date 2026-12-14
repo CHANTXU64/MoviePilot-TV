@@ -112,6 +112,10 @@ final class UIPreviewBackend {
     if method.uppercased() == "GET" {
       throw UIPreviewBackendError.missingStub(endpoint: endpoint)
     }
+    // 试看规则组的写接口：场景可以用行为键让它挂起或失败，其余写请求照常按成功返回。
+    if endpoint.hasPrefix("/rule/") {
+      try await gate(UIPreviewBehaviorKey.filterRuleWrite)
+    }
     return Data(#"{"success":true,"data":null}"#.utf8)
   }
 }
@@ -133,6 +137,8 @@ enum UIPreviewErrorKind: Equatable {
   case gateway(Int)
   /// 其他 HTTP 状态码（403、404、429、500 等）。
   case http(Int)
+  /// 后端确认的 403 并带回原文，例如媒体服务器账号绑定失效。
+  case confirmedForbidden(statusCode: Int, message: String?)
   /// 需要交互的鉴权挑战（401 且返回了提示文案）。
   case authenticationChallenge(statusCode: Int, message: String?)
   case credentialsRejected
@@ -162,6 +168,8 @@ enum UIPreviewErrorKind: Equatable {
       return APIError.gatewayStatus(status, "HTTP \(status)")
     case .http(let status):
       return APIError.authenticationChallenge(statusCode: status, message: nil)
+    case .confirmedForbidden(let statusCode, let message):
+      return APIError.confirmedForbidden(statusCode: statusCode, message: message)
     case .authenticationChallenge(let statusCode, let message):
       return APIError.authenticationChallenge(statusCode: statusCode, message: message)
     case .credentialsRejected:

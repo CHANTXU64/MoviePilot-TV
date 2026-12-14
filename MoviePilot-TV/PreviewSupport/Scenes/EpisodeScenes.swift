@@ -68,10 +68,46 @@ enum UIPreviewScenesEpisode {
           id: "episode.trialRule.sheet",
           title: "试看订阅规则",
           note:
-            "设置页「试看订阅规则」面板：站点、下载器、目录等选项从接口读取；这是系统 Sheet 的内容，预览按整页渲染。",
+            "设置页「试看订阅规则」面板：站点、下载器、目录等选项从接口读取。规则默认引用试看组「TV试看优先」，服务器上还没有这个组，所以面板说明试看按 MoviePilot 默认规则搜索，并给「添加试看规则组」。",
           environment: .playback
         ) {
           UIPreviewEpisodeTrialRuleScene()
+        },
+        .page(
+          id: "episode.trialRule.groupPresent",
+          title: "试看订阅规则 · 规则组已存在",
+          note: "规则组目录里已有「TV试看优先」：面板只说明这个组按做种人数和分辨率优先选快的资源，不再给「添加试看规则组」。",
+          environment: .playback.with(context: [
+            UIPreviewContextKey.trialFilterGroupPresent: "1"
+          ])
+        ) {
+          UIPreviewEpisodeTrialRuleScene()
+        },
+        .page(
+          id: "episode.trialRule.groupDeleted",
+          title: "试看订阅规则 · 规则组被删除",
+          note: "这台设备见过「TV试看优先」，服务器上现在没有它：面板说明组已被删除、不会再自动添加，并给「添加试看规则组」让用户补回来。",
+          environment: .playback
+        ) {
+          UIPreviewEpisodeTrialRuleScene(wasDeleted: true)
+        },
+        .page(
+          id: "episode.trialRule.groupAdding",
+          title: "试看订阅规则 · 正在添加规则组",
+          note: "加载完选项后自动按一次「添加试看规则组」，规则写接口挂起：按钮显示「添加中」，保存等操作暂不可用。",
+          environment: trialGroupEnvironment,
+          behaviors: [UIPreviewBehaviorKey.filterRuleWrite: .hang]
+        ) {
+          UIPreviewEpisodeTrialRuleScene(autoAddTrialGroup: true)
+        },
+        .page(
+          id: "episode.trialRule.groupAddFailure",
+          title: "试看订阅规则 · 添加规则组失败",
+          note: "规则写接口失败：面板用红色说明「没有添加成功」与后端原因，提示处理后重试或到 MoviePilot 网页端添加；添加按钮保留，可再按一次。",
+          environment: trialGroupEnvironment,
+          behaviors: [UIPreviewBehaviorKey.filterRuleWrite: .failure]
+        ) {
+          UIPreviewEpisodeTrialRuleScene(autoAddTrialGroup: true)
         },
         .page(
           id: "episode.trialRule.loading",
@@ -102,6 +138,15 @@ enum UIPreviewScenesEpisode {
           UIPreviewEpisodeTrialNoticeScene()
         },
       ]
+    )
+  }
+
+  /// 试看规则组只在后端 v3.2.10 起可用；用已登记版本 + 独立地址，避免启动版本告警和共用“已确认”记录。
+  private static var trialGroupEnvironment: UIPreviewEnvironment {
+    UIPreviewEnvironment(
+      token: UIPreviewFixtures.userToken(),
+      baseURL: "http://moviepilot-ui-preview.local:3005",
+      backendVersion: "v3.3.0"
     )
   }
 }
@@ -146,10 +191,25 @@ private struct UIPreviewEpisodeActionScene: View {
 @MainActor
 private struct UIPreviewEpisodeTrialRuleScene: View {
   private let api = APIService.shared
+  private let wasDeleted: Bool
+  private let autoAddTrialGroup: Bool
+
+  init(wasDeleted: Bool = false, autoAddTrialGroup: Bool = false) {
+    self.wasDeleted = wasDeleted
+    self.autoAddTrialGroup = autoAddTrialGroup
+    if wasDeleted {
+      // 这台设备见过试看组：服务器上没有它时，面板按“被删除”说明，而不是“还没有”。
+      APIService.shared.sessionScope.episodeTrial.noteFilterGroupPresent()
+    }
+  }
 
   var body: some View {
     UIPreviewSheetHost {
-      EpisodeTrialRuleSheet(service: api.sessionScope.episodeTrial, apiService: api)
+      EpisodeTrialRuleSheet(
+        service: api.sessionScope.episodeTrial,
+        apiService: api,
+        previewAutoAddTrialGroup: autoAddTrialGroup
+      )
     }
   }
 }

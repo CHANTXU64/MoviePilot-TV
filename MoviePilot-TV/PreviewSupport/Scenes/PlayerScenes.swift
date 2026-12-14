@@ -430,8 +430,15 @@ enum UIPreviewScenesPlayer {
       scene(
         id: "player.buffering",
         title: "缓冲中",
-        note: "activity = .buffering 且 playbackState.isBuffering = true：时间旁显示缓冲指示器，控件保持可见（activity 非 nil 时不会自动收起）。",
+        note: "activity = .buffering 且 playbackState.isBuffering = true，引擎没有缓冲进度（rebufferFraction 为 nil）：时间旁画转圈，控件保持可见（activity 非 nil 时不会自动收起）。",
         configuration: .buffering,
+        behaviors: [UIPreviewBehaviorKey.playerPlayback: .data]
+      ),
+      scene(
+        id: "player.bufferingPercent",
+        title: "缓冲中 · 进度圆环",
+        note: "引擎量出缓冲进度 42%：时间旁画进度圆环而不是转圈，读屏读「缓冲中 42%」；控件保持可见。",
+        configuration: .buffering(fraction: 0.42),
         behaviors: [UIPreviewBehaviorKey.playerPlayback: .data]
       ),
       scene(

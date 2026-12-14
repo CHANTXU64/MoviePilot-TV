@@ -738,6 +738,24 @@ enum UIPreviewScenesDetail {
           )
         },
         .page(
+          id: "detail.subtitleDownloadSuccess",
+          title: "字幕面板 · 下载成功",
+          note: "打开后自动提交，下载接口正常返回：面板显示「字幕已下载」和「由 MoviePilot 整理后，播放时才能看到。」，按钮变成「关闭」；不会再说了保存路径，落盘位置只进日志。",
+          behaviors: [UIPreviewBehaviorKey.detailDownloadSubtitle: .data]
+        ) {
+          UIPreviewSubtitleDownloadScene(
+            request: SubtitleSearchRequest(
+              kind: .media(
+                source: "themoviedb", mediaId: "90101", type: "电影", season: nil, episode: nil),
+              sites: nil,
+              displayTitle: "荒原长路",
+              mediaInfo: movie
+            ),
+            subtitle: UIPreviewFixtures.detailSubtitleResult,
+            autoSubmit: true
+          )
+        },
+        .page(
           id: "detail.subtitleDownloadFailure",
           title: "字幕面板 · 下载接口失败",
           note: "打开后自动提交，下载接口返回业务错误：面板显示后端原文并允许修改后重试；不会关闭面板或假装成功。",

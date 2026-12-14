@@ -148,6 +148,7 @@ final class UIPreviewModeTests: XCTestCase {
       .serverMessage("服务器繁忙，请稍后重试"),
       .gateway(503),
       .http(403),
+      .confirmedForbidden(statusCode: 403, message: "媒体服务器账号绑定已失效，请重新绑定"),
       .authenticationChallenge(statusCode: 401, message: "请重新登录"),
       .credentialsRejected,
       .mfaUnsupported,

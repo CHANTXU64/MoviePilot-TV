@@ -357,7 +357,7 @@ enum UIPreviewScenesSettings {
         settingsScene(
           id: "settings.playback",
           title: "设置 · 播放（后端 v3.2.6）",
-          note: "应用内播放从 v3.2.6 起开放：显示应用内播放、主屏点击播放、自动连播开关。该版本尚未登记到兼容表，本场景不经过启动告警。",
+          note: "应用内播放从 v3.2.6 起开放：显示应用内播放、1080P 超分（模拟器恒为「模拟器不支持」，真机 tvOS 26+ 可开）、无损环绕声、首选音频/字幕语言、字幕模式与清除选轨记忆。该版本尚未登记到兼容表，本场景不经过启动告警。",
           initialPage: .playback,
           environment: .playback
         ),
@@ -813,6 +813,10 @@ private struct UIPreviewSettingsPage: View {
       )
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .task {
+      // 设置页要读全局设置（后端版本、目录、权限相关项）；预览直接渲染页面时补一次启动流程里的这一步。
+      _ = try? await APIService.shared.fetchSettings()
+    }
   }
 }
 

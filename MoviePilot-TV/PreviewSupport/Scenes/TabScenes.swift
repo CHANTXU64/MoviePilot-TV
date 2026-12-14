@@ -47,6 +47,19 @@ enum UIPreviewScenesTabs {
           UIPreviewTabRootView(tab: .home)
         },
         .page(
+          id: "home.continueWatchingBindingInvalid",
+          title: "首页 · 账号绑定已失效",
+          note:
+            "后端 v3.3.0 起，个人绑定失效时继续观看接口回 403「媒体服务器账号绑定已失效，请重新绑定」：本行不再只说加载失败，而是提示到 MoviePilot 网页端重新绑定并给「重试」。版本低于 v3.3.0 或读不出版本时只按普通失败提示。",
+          environment: bindingInvalidEnvironment,
+          behaviors: [
+            UIPreviewBehaviorKey.homeMediaServerPlaying: .error(
+              .confirmedForbidden(statusCode: 403, message: "媒体服务器账号绑定已失效，请重新绑定"))
+          ]
+        ) {
+          UIPreviewTabRootView(tab: .home)
+        },
+        .page(
           id: "home.continueWatching.longList",
           title: "首页 · 继续观看长列表",
           note: "继续观看返回 12 条，验证横向长列表滚动、焦点移动与末尾项加载。",
@@ -601,6 +614,15 @@ enum UIPreviewScenesTabs {
   }
 
   /// 24 条整理历史 + 第二页失败的环境。
+  /// 绑定失效提示要后端 v3.3.0 起才出现；用独立地址，避免与其它场景共用“已确认版本”记录。
+  private static var bindingInvalidEnvironment: UIPreviewEnvironment {
+    UIPreviewEnvironment(
+      token: UIPreviewFixtures.userToken(),
+      baseURL: "http://moviepilot-ui-preview.local:3004",
+      backendVersion: "v3.3.0"
+    )
+  }
+
   private static var transferLoadMoreFailureEnvironment: UIPreviewEnvironment {
     var environment = UIPreviewEnvironment.standard
     environment.context[UIPreviewContextKey.transferHistoryLongList] = "1"

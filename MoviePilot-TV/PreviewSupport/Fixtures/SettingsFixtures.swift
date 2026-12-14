@@ -20,6 +20,8 @@ extension UIPreviewBehaviorKey {
 
 /// 场景附加参数键（对应 `UIPreviewEnvironment.context`）。
 enum UIPreviewContextKey {
+  /// 为 "1" 时，规则组目录里已经有试看规则组（`TV试看优先`），用于核对“组已存在”的面板。
+  static let trialFilterGroupPresent = "settings.trialGroupPresent"
   /// 为 "1" 时，登录页进入场景后自动发起一次登录，用于展示提交中 / 失败态。
   static let loginAutoSubmit = "login.autoSubmit"
   /// 为 "1" 时，日志 fixture 返回大量记录，用于验证滚动。

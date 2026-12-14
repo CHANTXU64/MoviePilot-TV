@@ -502,6 +502,7 @@ final class MediaSession {
         isReady: previewSession.isReady,
         isSeekable: previewSession.canSeek,
         isBuffering: previewSession.isBuffering,
+        rebufferFraction: previewSession.isBuffering ? previewSession.rebufferFraction : nil,
         duration: previewSession.duration)
       playbackRequestStatus = previewSession.isPaused ? .paused : .playing
       // 预览没有真实的显示模式切换，直接收起起播遮挡，避免黑屏遮住整个界面。

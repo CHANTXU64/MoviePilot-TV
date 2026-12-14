@@ -54,6 +54,8 @@ struct UIPlayerPreviewSession {
   var canControlPlayback = true
   var canSeek = true
   var isBuffering = false
+  /// 引擎量出的缓冲进度（0…1）；nil 时只画转圈。
+  var rebufferFraction: Double?
   var isPaused = false
   var position: Duration = .seconds(968)
   var duration: Duration? = .seconds(2_732)
@@ -87,6 +89,7 @@ struct UIPlayerPreviewConfiguration {
   var isReady = true
   var isPaused = false
   var isBuffering = false
+  var rebufferFraction: Double?
   var activity: MediaSession.Activity?
   var position: Duration = .seconds(968)
   var duration: Duration? = .seconds(2_732)
@@ -192,6 +195,13 @@ struct UIPlayerPreviewConfiguration {
     var value = Self()
     value.isBuffering = true
     value.activity = .buffering
+    return value
+  }
+
+  /// 引擎能量出缓冲进度：时间旁画进度圆环，而不是转圈。
+  static func buffering(fraction: Double) -> Self {
+    var value = buffering
+    value.rebufferFraction = fraction
     return value
   }
 
@@ -525,6 +535,7 @@ enum UIPlayerPreviewFixtures {
       canControlPlayback: configuration.canControlPlayback,
       canSeek: configuration.canSeek,
       isBuffering: configuration.isBuffering,
+      rebufferFraction: configuration.rebufferFraction,
       isPaused: configuration.isPaused,
       position: configuration.position,
       duration: configuration.duration,
