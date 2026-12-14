@@ -6,7 +6,7 @@ import Foundation
 
 @testable import MoviePilot_TV
 
-/// 播放器跟随的引擎发布值（状态、会话就绪、跳转、解码方式、文件里的章节、缓冲百分比）的替身。
+/// 播放器跟随的引擎发布值（状态、会话就绪、片长、首帧、跳转、解码方式、文件里的章节、缓冲百分比）的替身。
 /// 测试里真实引擎打不开测试地址，读不到文件，也到不了就绪；替身和引擎一样用 `@Published`（赋值前发出新值），
 /// 按引擎的赋值顺序发值，经 `AetherPlayer` 生产代码里的同一套订阅进入播放器，再由播放器的事件交给播放界面。
 /// 需要界面在两步之间处理事件的，测试分步调用并在中间等待。
@@ -17,6 +17,10 @@ final class EngineSignalsStandIn {
 
   @Published private(set) var state: PlaybackState = .idle
   @Published private(set) var isSessionReady = false
+  /// 片长（秒）。引擎每次载入先归零，读到文件后再报。
+  @Published var duration: Double = 0
+  /// 首帧已经可以显示。引擎每次载入与会话就绪一起复位。
+  @Published var hasFirstFrame = false
   @Published var isSeeking = false
   @Published private(set) var videoRoute: VideoRoute = .none
   @Published var activeAudioTrackIndex: Int?
@@ -30,6 +34,7 @@ final class EngineSignalsStandIn {
   var signals: AetherPlayer.EngineSignals {
     AetherPlayer.EngineSignals(
       state: $state.eraseToAnyPublisher(), isSessionReady: $isSessionReady.eraseToAnyPublisher(),
+      duration: $duration.eraseToAnyPublisher(), hasFirstFrame: $hasFirstFrame.eraseToAnyPublisher(),
       isSeeking: $isSeeking.eraseToAnyPublisher(), videoRoute: $videoRoute.eraseToAnyPublisher(),
       activeAudioTrackIndex: $activeAudioTrackIndex.eraseToAnyPublisher(),
       mediaChapters: $mediaChapters.eraseToAnyPublisher(),
@@ -42,6 +47,11 @@ final class EngineSignalsStandIn {
     settleRoute(chapters: chapters)
     isSessionReady = true
     state = .playing
+  }
+
+  /// 只发一次播放状态，不动会话就绪：新载入已交给播放器、引擎还没开始异步载入时，旧会话又报了一次状态。
+  func publishTransport(_ next: PlaybackState) {
+    state = next
   }
 
   /// 定下解码方式：`playbackBackend` 的 didSet 先改 `videoRoute`，再把章节换算到这条时间轴上重新发布。

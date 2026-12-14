@@ -2703,8 +2703,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let player = try XCTUnwrap(session.player)
     XCTAssertEqual(player.loadedStartTime, 6900, "先按继承的续播点载入")
 
-    player.loadReturnedForTesting = true
-    player.durationForTesting = 3600
+    player.settleLoadForTesting(duration: 3600)
     session.handleCurrent(.updated)
     XCTAssertEqual(session.startSeconds, 0, "超过实际片长的起播点按从头播")
     XCTAssertNil(player.loadedStartTime, "重载不带起播点")
@@ -2747,8 +2746,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     session.start()
     let player = try XCTUnwrap(session.player)
     // 引擎已经读到短盘片长，但越界校验的 `.updated` 还没派发到这里。
-    player.loadReturnedForTesting = true
-    player.durationForTesting = 3600
+    player.settleLoadForTesting(duration: 3600)
 
     coordinator.saveProgressForBackground()
     await coordinator.reporterForTesting.waitForQueued()
@@ -2780,8 +2778,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     session.start()
     let player = try XCTUnwrap(session.player)
 
-    player.loadReturnedForTesting = true
-    player.durationForTesting = 3600
+    player.settleLoadForTesting(duration: 3600)
     session.handleCurrent(.updated)
     XCTAssertEqual(session.startSeconds, 0, "58 / 60 已在短盘的 90% 之后，按从头播")
     coordinator.saveProgressForBackground()
@@ -2793,9 +2790,10 @@ final class PlaybackCoordinatorTests: XCTestCase {
     await coordinator.reporterForTesting.waitForQueued()
   }
 
-  /// 换版后引擎还报着旧片长时不能拿它判断：旧片长会把更长版本的续播点错误地归零。
-  /// 从花絮切回没探测片长的正片：沿用的是正片的第 115 分钟，引擎还报着 15 分钟花絮的片长。
-  func testSwitchedVersionIgnoresStaleDurationBeforeTheNewLoadReturns() async throws {
+  /// 换版后上一版本的片长不能拿来判断：它会把更长版本的续播点错误地归零。新版本在载入返回、会话就绪前
+  /// 先报出的片长也不拿来核对，核对在载入返回或就绪之后才做。
+  /// 从花絮切回没探测片长的正片：沿用的是正片的第 115 分钟，刚才的花絮只有 15 分钟。
+  func testSwitchedVersionIgnoresDurationsBeforeTheNewLoadSettles() async throws {
     let coordinator = makeCoordinator(makeService())
     let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
       {"MediaSources":[
@@ -2807,6 +2805,9 @@ final class PlaybackCoordinatorTests: XCTestCase {
       $0.items["lan.playback-tests.local|e1"] =
         #"{"Id":"e1","Type":"Episode","SeriesId":"s1","UserData":{"Played":false,"PlayCount":1}}"#
     }
+    session.onFailure = { _ in }
+    let signals = EngineSignalsStandIn()
+    session.usePlayerForTesting(AetherPlayer(signalsForTesting: signals.signals))
     let player = session.makePlayer()
     session.itemDidLoadForTesting()
     session.handleCurrent(.positionConfirmed(6900, isPlaying: true))
@@ -2815,26 +2816,32 @@ final class PlaybackCoordinatorTests: XCTestCase {
     coordinator.switchItem(to: "e1", mediaSourceID: "extra", startPosition: 6900, in: session)
     await coordinator.switchTaskForTesting?.value
     XCTAssertTrue(session.isPlayingExtra)
-    session.itemDidLoadForTesting()
+    session.start()
+    signals.duration = 900
+    signals.finishReading(chapters: [])
+    XCTAssertEqual(player.settledDuration, 900, "花絮的 15 分钟属于花絮这次载入")
     session.handleCurrent(.positionConfirmed(20, isPlaying: true))
 
     coordinator.switchItem(to: "e1", mediaSourceID: "long", startPosition: 20, in: session)
     await coordinator.switchTaskForTesting?.value
     XCTAssertEqual(session.mediaSource.id, "long")
     XCTAssertEqual(session.startSeconds, 6900, "从花絮切回后沿用正片的第 115 分钟")
-    session.itemDidLoadForTesting()
+    session.start()
+    XCTAssertEqual(player.loadedStartTime, 6900)
+    XCTAssertEqual(player.duration, 0, "上一次载入的片长不带进新载入")
+    XCTAssertFalse(player.isPlaybackReady, "上一次载入的就绪不带进新载入")
 
-    // 新载入还没返回，引擎还在报花絮的 15 分钟：按它核对第 115 分钟会越界归零，必须忽略。
-    player.loadReturnedForTesting = false
-    player.durationForTesting = 900
+    // 新载入还没返回、会话还没就绪时引擎先报出 15 分钟：按它核对第 115 分钟会越界归零，这时还不能核对。
+    signals.duration = 900
     session.handleCurrent(.updated)
-    XCTAssertEqual(session.startSeconds, 6900, "旧片长不能用来判断新版本")
+    XCTAssertEqual(session.startSeconds, 6900, "载入返回或就绪之前的片长不拿来核对")
+    XCTAssertEqual(player.loadedStartTime, 6900, "没有重新载入")
 
     // 新载入返回、报出 150 分钟后再核对：第 115 分钟没有达到片长，继续沿用（换版按「超过片长」判，不按 90%）。
-    player.loadReturnedForTesting = true
-    player.durationForTesting = 9000
+    player.settleLoadForTesting(duration: 9000)
     session.handleCurrent(.updated)
     XCTAssertEqual(session.startSeconds, 6900, "新片长下第 115 分钟没有越界")
+    XCTAssertEqual(player.loadedStartTime, 6900, "没有重新载入")
     coordinator.endCurrentSession()
     await coordinator.reporterForTesting.waitForQueued()
   }
@@ -2864,8 +2871,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(player.loadedStartTime, 5700, "按换版位置起播")
 
     // 引擎报出 100 分钟：已过 90%，但片长已知，越界核对不参与，沿用换版位置。
-    player.loadReturnedForTesting = true
-    player.durationForTesting = 6000
+    player.settleLoadForTesting(duration: 6000)
     session.handleCurrent(.updated)
     XCTAssertEqual(session.startSeconds, 5700, "片长已知时不做越界核对")
     XCTAssertEqual(player.loadedStartTime, 5700, "没有重新载入")
@@ -2899,8 +2905,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
       session.start()
       XCTAssertEqual(player.loadedStartTime, 5700)
 
-      player.loadReturnedForTesting = true
-      player.durationForTesting = duration
+      player.settleLoadForTesting(duration: duration)
       session.handleCurrent(.updated)
       XCTAssertEqual(session.startSeconds, restarts ? 0 : 5700, "片长 \(duration)")
       XCTAssertEqual(player.loadedStartTime, restarts ? nil : 5700, "片长 \(duration)")
@@ -2931,8 +2936,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     session.start()
     let player = try XCTUnwrap(session.player)
 
-    player.loadReturnedForTesting = true
-    player.durationForTesting = 7200
+    player.settleLoadForTesting(duration: 7200)
     session.handleCurrent(.updated)
     XCTAssertEqual(session.startSeconds, 3000, "3000 / 7200 没过 90%")
     session.handleCurrent(.positionConfirmed(3010, isPlaying: true))
@@ -2942,7 +2946,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     session.handleCurrent(.positionConfirmed(612, isPlaying: true))
 
     // 之后引擎报出 3200 秒：按起播核对 3000 秒已过 90%，但已经在正常播放，不能再重载。
-    player.durationForTesting = 3200
+    player.settleLoadForTesting(duration: 3200)
     session.handleCurrent(.updated)
     XCTAssertEqual(session.startSeconds, 3000, "确认后不再核对起播点")
     XCTAssertEqual(player.loadedStartTime, 3000, "没有重新载入")
@@ -2968,8 +2972,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     session.start()
     let player = try XCTUnwrap(session.player)
 
-    player.loadReturnedForTesting = true
-    player.durationForTesting = 7200
+    player.settleLoadForTesting(duration: 7200)
     session.handleCurrent(.updated)
     XCTAssertEqual(session.startSeconds, 5800, "5800 / 7200 没过 90%，片尾标记（5760 秒）不参与越界判断")
     XCTAssertEqual(player.loadedStartTime, 5800, "没有重新载入")
@@ -5154,6 +5157,51 @@ final class PlaybackCoordinatorTests: XCTestCase {
     screen.stop()
     coordinator.endCurrentSession()
     await reporter.waitForQueued()
+  }
+
+  /// 新条目交给播放器后、引擎开始异步载入前，上一条目的就绪、首帧和片长还在引擎里。这时旧会话再报一次状态，
+  /// 播放器也不能当作新条目已就绪或已出画面，也不能把旧片长、旧光盘标题交给起播核对。
+  /// 新载入里引擎先报出的片长和光盘标题，也要等会话就绪（或载入返回）才交给起播核对。
+  func testNewLoadDoesNotInheritPreviousSessionReadings() throws {
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals)
+    defer { player.stop() }
+    let old = try XCTUnwrap(URL(string: "https://lan.playback-tests.local/old.iso"))
+    let new = try XCTUnwrap(URL(string: "https://lan.playback-tests.local/new.iso"))
+    player.load(PlaybackPayload(media: .url(old)), startTime: nil, selection: TrackSelectionPolicy())
+    signals.duration = 900
+    signals.selectedDiscTitleID = 0
+    signals.finishReading(chapters: [])
+    signals.hasFirstFrame = true
+    XCTAssertTrue(player.isPlaybackReady)
+    XCTAssertTrue(player.hasFirstFrame)
+    XCTAssertEqual(player.settledDuration, 900)
+    XCTAssertEqual(player.settledDiscTitleID, 0)
+
+    player.load(PlaybackPayload(media: .url(new)), startTime: 6900, selection: TrackSelectionPolicy())
+    XCTAssertEqual(player.duration, 0, "上一条目的片长不带进新载入")
+    XCTAssertFalse(player.hasFirstFrame, "上一条目的首帧不算新条目的")
+    XCTAssertNil(player.settledDuration)
+    XCTAssertNil(player.settledDiscTitleID)
+    signals.publishTransport(.paused)
+    XCTAssertEqual(player.status, .paused)
+    XCTAssertFalse(player.isPlaybackReady, "旧会话的就绪不算新条目的")
+    XCTAssertFalse(player.hasFirstFrame)
+    XCTAssertNil(player.settledDuration, "新会话就绪前不给片长")
+    XCTAssertNil(player.settledDiscTitleID)
+
+    // 引擎读完文件先报片长和选中的标题，会话还没就绪、载入也没返回：读数照常显示，但不交给起播核对。
+    signals.duration = 9000
+    signals.selectedDiscTitleID = 0
+    XCTAssertEqual(player.duration, 9000)
+    XCTAssertEqual(player.selectedDiscTitleID, 0)
+    XCTAssertNil(player.settledDuration, "就绪或返回之前不交给起播核对")
+    XCTAssertNil(player.settledDiscTitleID)
+
+    signals.becomeReadyPaused()
+    XCTAssertTrue(player.isPlaybackReady)
+    XCTAssertEqual(player.settledDuration, 9000)
+    XCTAssertEqual(player.settledDiscTitleID, 0)
   }
 
   /// 缓冲状态带进 `PlaybackState`：只有真的在缓冲且有百分比时才带，缓冲结束必须清掉，
