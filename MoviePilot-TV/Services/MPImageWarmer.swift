@@ -64,7 +64,8 @@ final class MPImageWarmer {
       url,
       baseURL: apiService.baseURL,
       imageCacheEnabled: apiService.useImageCache,
-      requestModifier: apiService.imageRequestModifier(for: url)
+      requestModifier: apiService.imageRequestModifier(for: url),
+      redirectTracker: apiService.protectedImageRedirectTracker(for: url)
     )
   }
 
@@ -99,7 +100,8 @@ final class MPImageWarmer {
     _ url: URL,
     baseURL: String,
     imageCacheEnabled: Bool,
-    requestModifier: AnyModifier?
+    requestModifier: AnyModifier?,
+    redirectTracker: ProtectedImageRedirectTracker? = nil
   ) async -> Handle? {
     // 会话已拆除：URLSession 已失效，继续建任务会崩溃。
     guard !isTornDown else { return nil }
@@ -141,6 +143,7 @@ final class MPImageWarmer {
 
     let requestID = UUID()
     let task = session.dataTask(with: request)
+    sessionDelegate.register(redirectTracker, for: task)
     activeRequests[urlKey] = ActiveRequest(
       requestID: requestID,
       task: task,
@@ -235,6 +238,9 @@ final class MPImageWarmer {
 
   nonisolated static func makeConfiguration() -> URLSessionConfiguration {
     let configuration = URLSessionConfiguration.ephemeral
+    // 跳转时的 Cookie 由 tracker 按边界决定；系统 Cookie 桶不能绕过它自动补上。
+    configuration.httpShouldSetCookies = false
+    configuration.httpCookieStorage = nil
     configuration.urlCache = nil
     configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
     return configuration
@@ -246,29 +252,22 @@ final class MPImageWarmer {
     imageCacheEnabled: Bool
   ) -> Bool {
     guard imageCacheEnabled,
-      let base = URLComponents(string: baseURL),
-      let target = URLComponents(url: url, resolvingAgainstBaseURL: false),
-      base.scheme?.lowercased() == target.scheme?.lowercased(),
-      base.host?.lowercased() == target.host?.lowercased(),
-      effectivePort(base) == effectivePort(target)
+      isProtectedMoviePilotImageURL(url, baseURL: baseURL),
+      let target = URLComponents(url: url, resolvingAgainstBaseURL: false)
     else {
       return false
     }
 
-    let basePath =
-      base.path == "/" ? "" : base.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-    let pathPrefix = basePath.isEmpty ? "" : "/\(basePath)"
     let queryItems = target.queryItems ?? []
-
-    switch target.path {
-    case "\(pathPrefix)/api/v1/system/cache/image":
+    let endpoint = endpointSegments(of: target)
+    if endpoint == ["api", "v1", "system", "cache", "image"] {
       return queryItems.contains { $0.name == "url" && $0.value?.isEmpty == false }
-    case "\(pathPrefix)/api/v1/system/img/1":
+    }
+    if endpoint == ["api", "v1", "system", "img", "1"] {
       return queryItems.contains { $0.name == "imgurl" && $0.value?.isEmpty == false }
         && queryItems.contains { $0.name == "cache" && $0.value?.lowercased() == "true" }
-    default:
-      return false
     }
+    return false
   }
 
   /// 当前会话的 MP 服务器固定，登出时会清空预热记录，因此只需按原图去重。
@@ -277,23 +276,15 @@ final class MPImageWarmer {
       return url.absoluteString
     }
     let parameterName =
-      target.path.hasSuffix("/api/v1/system/cache/image") ? "url" : "imgurl"
+      endpointSegments(of: target) == ["api", "v1", "system", "cache", "image"]
+      ? "url" : "imgurl"
     return target.queryItems?.first(where: { $0.name == parameterName })?.value
       ?? url.absoluteString
   }
 
-  nonisolated private static func effectivePort(_ components: URLComponents) -> Int? {
-    if let port = components.port {
-      return port
-    }
-    switch components.scheme?.lowercased() {
-    case "http":
-      return 80
-    case "https":
-      return 443
-    default:
-      return nil
-    }
+  /// 预热端点按共享的原始路径段规则识别，并沿用比较时的尾斜杠归一化。
+  private nonisolated static func endpointSegments(of target: URLComponents) -> [String] {
+    Array(moviePilotPathSegments(target.percentEncodedPath).comparisonSegments.suffix(5))
   }
 }
 
@@ -304,6 +295,43 @@ final class MPImageWarmSessionDelegate: NSObject, URLSessionDataDelegate,
   nonisolated deinit {}
 
   weak var owner: MPImageWarmer?
+
+  private let trackerLock = NSLock()
+  private var redirectTrackers: [Int: ProtectedImageRedirectTracker] = [:]
+
+  func register(_ tracker: ProtectedImageRedirectTracker?, for task: URLSessionTask) {
+    guard let tracker else { return }
+    trackerLock.lock()
+    redirectTrackers[task.taskIdentifier] = tracker
+    trackerLock.unlock()
+  }
+
+  private func redirectTracker(for task: URLSessionTask) -> ProtectedImageRedirectTracker? {
+    trackerLock.lock()
+    defer { trackerLock.unlock() }
+    return redirectTrackers[task.taskIdentifier]
+  }
+
+  private func removeTracker(for task: URLSessionTask) {
+    trackerLock.lock()
+    redirectTrackers.removeValue(forKey: task.taskIdentifier)
+    trackerLock.unlock()
+  }
+
+  /// 预热请求也带资源 Cookie：跳转规则和页面图片一致，https 降级拒绝、离开边界后不再回挂 Cookie。
+  func urlSession(
+    _ session: URLSession,
+    task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest,
+    completionHandler: @escaping @Sendable (URLRequest?) -> Void
+  ) {
+    guard let tracker = redirectTracker(for: task) else {
+      completionHandler(request)
+      return
+    }
+    completionHandler(tracker.adjustedRequest(request, response: response))
+  }
 
   func urlSession(
     _ session: URLSession,
@@ -322,6 +350,7 @@ final class MPImageWarmSessionDelegate: NSObject, URLSessionDataDelegate,
     task: URLSessionTask,
     didCompleteWithError error: Error?
   ) {
+    removeTracker(for: task)
     guard (error as? URLError)?.code != .cancelled else { return }
     Task { @MainActor [weak owner] in
       owner?.didComplete(task, error: error)

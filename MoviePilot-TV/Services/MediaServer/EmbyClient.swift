@@ -44,7 +44,7 @@ nonisolated enum EmbyClientError: LocalizedError, Equatable {
     case .http(let status) where (500..<600).contains(status): .serverError(status)
     case .http(let status): .status(status)
     case .invalidResponse: .invalidResponse
-    case .untrustedRedirect: .invalidResponse
+    case .untrustedRedirect: .untrustedRedirect
     case .invalidURL: .invalidURL
     }
   }

@@ -87,6 +87,51 @@ final class TopShelfSharedTests: XCTestCase {
     XCTAssertEqual(TopShelfCredentials.read(probe), "local-signing-probe")
   }
 
+  func testMoviePilotPathBoundariesUseRawPathSegments() throws {
+    let base = "https://mp.example.com/mp"
+    XCTAssertTrue(isMoviePilotAPIPath(try XCTUnwrap(URL(string: "\(base)/api/v1/x")), baseURL: base))
+    XCTAssertTrue(
+      isMoviePilotAPIPath(try XCTUnwrap(URL(string: "\(base)/%61pi/v1/x")), baseURL: base))
+    // `%2F` 是保留字符，不是路径分隔符：不能让编码斜杠把请求算进 /api/v1/。
+    XCTAssertFalse(
+      isMoviePilotAPIPath(try XCTUnwrap(URL(string: "\(base)/api%2Fv1/x")), baseURL: base))
+    // URL.path 会去掉尾斜杠；尾部空段不算 API 内容，/api/v1 和 /api/v1/ 都不能作为边界。
+    XCTAssertFalse(
+      isMoviePilotAPIPath(try XCTUnwrap(URL(string: "\(base)/api/v1")), baseURL: base))
+    XCTAssertFalse(
+      isMoviePilotAPIPath(try XCTUnwrap(URL(string: "\(base)/api/v1/")), baseURL: base))
+    XCTAssertTrue(
+      isMoviePilotAPIPath(try XCTUnwrap(URL(string: "\(base)/api/v1/x/")), baseURL: base))
+    // 原始分段在 /api/v1/ 内，但反代先解码再规范化后会走出父目录：必须拒绝。
+    XCTAssertFalse(
+      isMoviePilotAPIPath(
+        try XCTUnwrap(URL(string: "\(base)/api/v1/foo%2F..%2F..%2Fsecret")), baseURL: base))
+
+    XCTAssertTrue(
+      isProtectedMoviePilotImageURL(
+        try XCTUnwrap(URL(string: "\(base)/api/v1/system/img/0")), baseURL: base))
+    XCTAssertTrue(
+      isProtectedMoviePilotImageURL(
+        try XCTUnwrap(URL(string: "\(base)/api/v1/system/cache/image")), baseURL: base))
+    // URL.path 去掉尾斜杠后仍匹配缓存图片地址；/img/ 没有索引仍不算受保护。
+    XCTAssertTrue(
+      isProtectedMoviePilotImageURL(
+        try XCTUnwrap(URL(string: "\(base)/api/v1/system/cache/image/")), baseURL: base))
+    XCTAssertTrue(
+      isProtectedMoviePilotImageURL(
+        try XCTUnwrap(URL(string: "\(base)/api/v1/system/img/0/")), baseURL: base))
+    XCTAssertFalse(
+      isProtectedMoviePilotImageURL(
+        try XCTUnwrap(URL(string: "\(base)/api/v1/system/img/")), baseURL: base))
+    XCTAssertFalse(
+      isProtectedMoviePilotImageURL(
+        try XCTUnwrap(URL(string: "\(base)/api%2Fv1/system/img/0")), baseURL: base))
+    XCTAssertFalse(
+      isProtectedMoviePilotImageURL(
+        try XCTUnwrap(URL(string: "\(base)/api/v1/system/img%2F..%2Fcache%2Fimage")),
+        baseURL: base))
+  }
+
   func testResignedGroupIsUsedByBothContainerAndKeychainFromExecutableMetadata() throws {
     let configured = "group.com.example.SharedLibrary"
     let renamed = configured + ".A1B2C3D4E5"

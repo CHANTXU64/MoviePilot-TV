@@ -12,7 +12,7 @@ nonisolated enum RedirectRefusal: Sendable, Equatable {
   case insecureDowngrade(origin: String)
   /// 同主机、路径跳出了 API 前缀（缺反向代理前缀、跳到登录页或 SPA）。
   case nonAPIPath(location: String)
-  /// 换主机或换端口：给出目标 origin，改不改由用户判断。
+  /// 换主机或换端口：给出目标地址（含目标路径里的反向代理前缀），改不改由用户判断。
   case differentOrigin(origin: String)
   /// 拿不到目标地址等无法分类的情况。
   case unknown
@@ -20,10 +20,11 @@ nonisolated enum RedirectRefusal: Sendable, Equatable {
 
 /// 一次请求跟随 HTTP 跳转的规则。
 ///
-/// 系统的默认行为不能依赖：301/302/303 会把 POST 改成 GET（登录表单因此变成 GET 拿回一个 HTML 页面，
+/// 系统的默认行为不能依赖：301/302 会把 POST 改成 GET（登录表单因此变成 GET 拿回一个 HTML 页面，
 /// 解码失败只给出一句英文），跨主机的 `Authorization` / `Cookie` 是否重放由 Foundation 自己决定。
 /// 这里把两件事都握在手里：只在同一个已配置边界内跟随，越界的跳转一律不跟随，由调用方按明确的错误失败；
-/// 同边界的跳转沿用原请求的方法、正文和请求头，凭据按跳转目标重算。
+/// 同边界的跳转沿用原请求的方法、正文和请求头，凭据按跳转目标重算。唯一的例外是 303：
+/// 那是有明确语义的「结果在别处，用 GET 取」，重放写请求可能让服务端二次受理。
 ///
 /// 只用于应用自己发起的 API 请求。播放取流由引擎按 `RedirectHeaderPolicy` 自行处理，不经过这里。
 nonisolated struct RequestRedirectPolicy: Sendable {
@@ -63,7 +64,10 @@ nonisolated struct RequestRedirectPolicy: Sendable {
     else { return .unknown }
 
     let sameHost = server.host?.lowercased() == target.host?.lowercased()
-    guard sameHost else { return .differentOrigin(origin: origin) }
+    guard sameHost else {
+      // 换主机时从目标路径里把反向代理前缀带上，否则建议的地址会少一段、照样连不上。
+      return .differentOrigin(origin: origin + Self.reverseProxyPrefix(in: target.percentEncodedPath))
+    }
 
     // 路径先判：它决定用户要不要补反向代理前缀，比换 scheme 更根本。
     guard isMoviePilotAPIPath(destination, baseURL: baseURL) else {
@@ -73,7 +77,9 @@ nonisolated struct RequestRedirectPolicy: Sendable {
     let serverScheme = server.scheme?.lowercased()
     let targetScheme = target.scheme?.lowercased()
     if serverScheme == "http", targetScheme == "https" {
-      let serverPath = server.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+      // 用未解码的路径拼地址：`/mp%3Ftv` 解码后是 `/mp?tv`，拼进地址会变成查询参数。
+      let serverPath = server.percentEncodedPath
+        .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
       let suggestion = serverPath.isEmpty ? origin : "\(origin)/\(serverPath)"
       return .httpsUpgrade(suggestedServerURL: suggestion)
     }
@@ -81,7 +87,7 @@ nonisolated struct RequestRedirectPolicy: Sendable {
       return .insecureDowngrade(origin: origin)
     }
     // 同主机、同 scheme、路径也在边界内，仍然被拒：只剩端口不同。
-    return .differentOrigin(origin: origin)
+    return .differentOrigin(origin: origin + Self.reverseProxyPrefix(in: target.percentEncodedPath))
   }
 
   /// `scheme://host[:port]`：去掉 userinfo、query 和 fragment，IPv6 主机补方括号，默认端口省略。
@@ -97,9 +103,34 @@ nonisolated struct RequestRedirectPolicy: Sendable {
     return "\(scheme)://\(displayHost)\(port)"
   }
 
-  /// 目标路径，只用于说明「跳去了哪」；空路径和只有 `/` 时返回空串。
+  /// 目标路径里最后一个 `/api/v1` 之前的那段反代前缀（`/mp`）；没有就返回空串。
+  /// 反代前缀本身也可能含 `/api/v1/`（例如 `/api/v1/mp`），所以从后往前找。
+  /// 路径段按 `moviePilotPathSegments` 的原始路径规则切分：只有完整的 `api`、`v1` 段对才算标记，
+  /// `/api/v10`、路径参数里编码的 `%2F` 都不算。
+  /// 返回值仍取原始编码片段，避免 `/mp%3Ftv` 变成查询参数。
+  private static func reverseProxyPrefix(in percentEncodedPath: String) -> String {
+    let path = moviePilotPathSegments(percentEncodedPath)
+    guard path.normalized.count >= 2 else { return "" }
+    for index in stride(from: path.normalized.count - 2, through: 0, by: -1) {
+      guard path.normalized[index] == "api", path.normalized[index + 1] == "v1" else { continue }
+      return encodedPrefix(
+        of: path.raw, before: index, hasLeadingSlash: percentEncodedPath.hasPrefix("/"))
+    }
+    return ""
+  }
+
+  /// 拼回标记之前的原始编码前缀。
+  private static func encodedPrefix(
+    of segments: [String], before index: Int, hasLeadingSlash: Bool
+  ) -> String {
+    guard index > 0 else { return "" }
+    let joined = segments[..<index].joined(separator: "/")
+    return hasLeadingSlash ? "/\(joined)" : joined
+  }
+
+  /// 目标路径，只用于说明「跳去了哪」；用未解码的形式，避免 `%3F` 被显示成问号。
   private static func displayPath(of target: URLComponents) -> String {
-    let path = target.path
+    let path = target.percentEncodedPath
     return path == "/" ? "" : path
   }
 }
@@ -111,8 +142,11 @@ nonisolated struct RequestRedirectPolicy: Sendable {
 nonisolated final class RequestRedirectDelegate: NSObject, URLSessionTaskDelegate,
   @unchecked Sendable
 {
-  private let template: URLRequest
+  /// 最近一跳实际发出的请求：多跳时下一跳要沿用它，不能回到最初的模板。
+  private var current: URLRequest
   private let policy: RequestRedirectPolicy
+  /// 中间响应的钩子：主通道用它把 3xx 上的 `Set-Cookie` 先吃进 cookie 库，下一跳才带得上。
+  private let onRedirectResponse: (@Sendable (HTTPURLResponse, URL) -> Void)?
   private let lock = NSLock()
   private var refused = false
   private var refusedRefusal: RedirectRefusal?
@@ -131,9 +165,14 @@ nonisolated final class RequestRedirectDelegate: NSObject, URLSessionTaskDelegat
     return refusedRefusal
   }
 
-  init(template: URLRequest, policy: RequestRedirectPolicy) {
-    self.template = template
+  init(
+    template: URLRequest,
+    policy: RequestRedirectPolicy,
+    onRedirectResponse: (@Sendable (HTTPURLResponse, URL) -> Void)? = nil
+  ) {
+    self.current = template
     self.policy = policy
+    self.onRedirectResponse = onRedirectResponse
   }
 
   func urlSession(
@@ -151,16 +190,36 @@ nonisolated final class RequestRedirectDelegate: NSObject, URLSessionTaskDelegat
       completionHandler(nil)
       return
     }
-    // 用模板重建：301/302/303 上系统已经把方法改成 GET 并丢掉正文，这里改回原方法、原正文和原请求头。
-    // API 请求没有浏览器的“看别处”语义，改方法只会在服务端拿到 405 或一个页面。
-    var redirected = template
+    // 先处理本跳的响应：反代可能在 3xx 上带 Set-Cookie，下一跳的凭据要含它。
+    if let source = response.url, policy.allows(source) {
+      onRedirectResponse?(response, source)
+    }
+    // 从上一跳实际发出的请求接着改（不是最初的模板）：POST → 303（转 GET）→ 307 时，
+    // 第三跳必须沿用已经变成 GET 的请求，不能再把写请求和正文恢复回来。
+    lock.lock()
+    var redirected = current
+    lock.unlock()
     redirected.url = destination
+    // 301/302 上系统已经把方法改成 GET 并丢掉正文，这里改回上一跳的方法、正文和请求头。
+    // API 请求没有浏览器的“看别处”语义，307/308 本来也要求保留方法；301/302 保留方法正是反代
+    // 补前缀或尾斜杠时能正常重发的手段。
+    // 303 是明确语义的「结果在别处，用 GET 取」（RFC 9110 §15.4.4）：重放写请求可能让服务端二次受理。
+    let method = redirected.httpMethod?.uppercased() ?? "GET"
+    if response.statusCode == 303, method != "GET", method != "HEAD" {
+      redirected.httpMethod = "GET"
+      redirected.httpBody = nil
+      redirected.setValue(nil, forHTTPHeaderField: "Content-Type")
+      redirected.setValue(nil, forHTTPHeaderField: "Content-Length")
+    }
     for name in RequestRedirectPolicy.credentialHeaderNames {
       redirected.setValue(nil, forHTTPHeaderField: name)
     }
     for (name, value) in policy.credentials(destination) {
       redirected.setValue(value, forHTTPHeaderField: name)
     }
+    lock.lock()
+    current = redirected
+    lock.unlock()
     completionHandler(redirected)
   }
 }

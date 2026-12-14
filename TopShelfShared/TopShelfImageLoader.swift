@@ -217,24 +217,126 @@ nonisolated func isMoviePilotAPIURL(_ url: URL, baseURL: String) -> Bool {
   return isMoviePilotAPIPath(url, baseURL: baseURL)
 }
 
+/// 按 RFC 3986 的原始路径段拆 MoviePilot 路径：`%2F` 等保留字符留在段内，不当分隔符；
+/// 比较用的段只还原 unreserved 字符的百分号编码（`%61pi` 等同 `api`）。
+nonisolated struct MoviePilotPathSegments {
+  /// 原始编码段，用来拼地址建议里的前缀。
+  let raw: [String]
+  /// 比较用段：除 unreserved 百分号编码还原外，其余百分号编码统一成大写十六进制。
+  let normalized: [String]
+
+  /// 路径边界和端点比较用的段：`URL.path` 会去掉结尾斜杠，比较时也忽略结尾空段。
+  var comparisonSegments: [String] {
+    var result = normalized
+    while result.last == "" {
+      result.removeLast()
+    }
+    return result
+  }
+}
+
+/// 取出路径段；去掉路径开头的一个字面 `/`，保留结尾空段（尾斜杠仍表示后面还有分隔符）。
+nonisolated func moviePilotPathSegments(_ percentEncodedPath: String) -> MoviePilotPathSegments {
+  let body = percentEncodedPath.hasPrefix("/")
+    ? String(percentEncodedPath.dropFirst()) : percentEncodedPath
+  guard !body.isEmpty else { return MoviePilotPathSegments(raw: [], normalized: []) }
+  let raw = body.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+  return MoviePilotPathSegments(raw: raw, normalized: raw.map(normalizedMoviePilotPathSegment))
+}
+
+/// 只还原百分号编码的 unreserved 字符（RFC 3986 §2.2）；`%2F` 等保留字符仍是段内数据。
+nonisolated func normalizedMoviePilotPathSegment(_ segment: String) -> String {
+  var result = String.UnicodeScalarView()
+  let scalars = segment.unicodeScalars
+  var index = scalars.startIndex
+  while index < scalars.endIndex {
+    let scalar = scalars[index]
+    if scalar == "%", let (byte, next) = moviePilotPercentByte(in: scalars, at: index) {
+      if let unreserved = moviePilotUnreservedScalar(byte) {
+        result.append(unreserved)
+      } else {
+        result.append("%")
+        result.append(moviePilotHexScalar(byte >> 4))
+        result.append(moviePilotHexScalar(byte & 0x0F))
+      }
+      index = next
+      continue
+    }
+    result.append(scalar)
+    index = scalars.index(after: index)
+  }
+  return String(result)
+}
+
+nonisolated private func moviePilotPercentByte(
+  in scalars: String.UnicodeScalarView, at percent: String.Index
+) -> (UInt8, String.Index)? {
+  let first = scalars.index(after: percent)
+  guard first < scalars.endIndex else { return nil }
+  let second = scalars.index(after: first)
+  guard second < scalars.endIndex,
+    let high = moviePilotHexValue(scalars[first]), let low = moviePilotHexValue(scalars[second])
+  else { return nil }
+  return (UInt8(high * 16 + low), scalars.index(after: second))
+}
+
+nonisolated private func moviePilotHexValue(_ scalar: UnicodeScalar) -> Int? {
+  switch scalar.value {
+  case 48...57: Int(scalar.value - 48)
+  case 65...70: Int(scalar.value - 55)
+  case 97...102: Int(scalar.value - 87)
+  default: nil
+  }
+}
+
+nonisolated private func moviePilotUnreservedScalar(_ byte: UInt8) -> UnicodeScalar? {
+  switch byte {
+  case 0x41...0x5A, 0x61...0x7A, 0x30...0x39, 0x2D, 0x2E, 0x5F, 0x7E:
+    UnicodeScalar(byte)
+  default:
+    nil
+  }
+}
+
+nonisolated private func moviePilotHexScalar(_ nibble: UInt8) -> UnicodeScalar {
+  UnicodeScalar(nibble < 10 ? 48 + nibble : 55 + nibble)
+}
+
+/// 配置地址（含反代前缀）的比较用路径段；去掉首尾字面 `/`，内部段仍按同一规则规范化。
+nonisolated private func moviePilotBasePathSegments(_ percentEncodedPath: String) -> [String] {
+  let trimmed = percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+  guard !trimmed.isEmpty else { return [] }
+  return trimmed.split(separator: "/", omittingEmptySubsequences: false)
+    .map { normalizedMoviePilotPathSegment(String($0)) }
+}
+
 /// 路径是否在配置地址（含反向代理前缀）的 `/api/v1/` 下。前缀规则只写在这里，
-/// 主 API 通道判断「只是把 http 换成 https」时也复用它。
+/// 主 API 通道判断「只是把 http 换成 https」时也复用它。按原始路径段比较，编码斜杠不当分隔符。
 nonisolated func isMoviePilotAPIPath(_ url: URL, baseURL: String) -> Bool {
-  guard let server = URLComponents(string: baseURL) else { return false }
-  let serverPath = server.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-  let apiPath = serverPath.isEmpty ? "/api/v1/" : "/\(serverPath)/api/v1/"
-  return url.path.hasPrefix(apiPath) && !url.path.split(separator: "/").contains("..")
+  guard let server = URLComponents(string: baseURL),
+    let target = URLComponents(url: url, resolvingAgainstBaseURL: false)
+  else { return false }
+  // 反代也可能先解码再规范化；原始分段通过后，解码出的父目录段仍要拒绝。
+  guard !target.path.split(separator: "/").contains("..") else { return false }
+  let apiPrefix = moviePilotBasePathSegments(server.percentEncodedPath) + ["api", "v1"]
+  let targetSegments = moviePilotPathSegments(target.percentEncodedPath).comparisonSegments
+  return targetSegments.count > apiPrefix.count
+    && targetSegments.starts(with: apiPrefix)
 }
 
 nonisolated func isProtectedMoviePilotImageURL(_ url: URL, baseURL: String) -> Bool {
   guard isMoviePilotAPIURL(url, baseURL: baseURL),
-    let server = URLComponents(string: baseURL)
+    let server = URLComponents(string: baseURL),
+    let target = URLComponents(url: url, resolvingAgainstBaseURL: false)
   else { return false }
 
-  let serverPath = server.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-  let apiPath = serverPath.isEmpty ? "/api/v1" : "/\(serverPath)/api/v1"
-  return url.path.hasPrefix("\(apiPath)/system/img/")
-    || url.path == "\(apiPath)/system/cache/image"
+  let apiPrefix = moviePilotBasePathSegments(server.percentEncodedPath) + ["api", "v1"]
+  let targetSegments = moviePilotPathSegments(target.percentEncodedPath).comparisonSegments
+  let imagePrefix = apiPrefix + ["system", "img"]
+  if targetSegments.count > imagePrefix.count, targetSegments.starts(with: imagePrefix) {
+    return true
+  }
+  return targetSegments == apiPrefix + ["system", "cache", "image"]
 }
 
 nonisolated func encodeURIComponent(_ value: String) -> String? {

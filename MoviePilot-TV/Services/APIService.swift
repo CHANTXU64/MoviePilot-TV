@@ -167,13 +167,21 @@ private final class APIServiceSessionRuntime: @unchecked Sendable {
   nonisolated deinit {}
 
   let transport: URLSession
-  let cookieVault = ResourceCookieVault()
+  let cookieVault: ResourceCookieVault
   let imageDownloader: ImageDownloader
+  let imageRedirectCoordinator: ProtectedImageRedirectCoordinator
 
   init(
     identifier: String = UUID().uuidString,
+    baseURL: String,
     configuration baseConfiguration: URLSessionConfiguration
   ) {
+    let vault = ResourceCookieVault()
+    cookieVault = vault
+    imageRedirectCoordinator = ProtectedImageRedirectCoordinator(
+      baseURL: baseURL,
+      cookieHeader: { vault.cookieHeader(for: $0) }
+    )
     let configuration = baseConfiguration.copy() as! URLSessionConfiguration
     configuration.httpShouldSetCookies = false
     configuration.httpCookieStorage = nil
@@ -750,6 +758,7 @@ class APIService: ObservableObject {
     loginDraft = initial.loginDraft
     runtime = APIServiceSessionRuntime(
       identifier: initial.state.imageNamespace,
+      baseURL: initial.state.baseURL,
       configuration: self.sessionConfiguration
     )
     storedUsername = initial.username
@@ -1189,6 +1198,7 @@ class APIService: ObservableObject {
     let oldRuntime = runtime
     let newRuntime = APIServiceSessionRuntime(
       identifier: nextState.imageNamespace,
+      baseURL: nextState.baseURL,
       configuration: sessionConfiguration
     )
     newRuntime.cookieVault.replace(with: cookies)
@@ -1679,7 +1689,11 @@ class APIService: ObservableObject {
           if let cookie = vault.cookieHeader(for: url) { headers["Cookie"] = cookie }
           return headers
         }
-      )
+      ),
+      // 反代可能在 3xx 上换 Cookie，下一跳要带新的；先吃进库再重算凭据。
+      onRedirectResponse: { [vault = lease.runtime.cookieVault] response, source in
+        vault.update(from: response, for: source)
+      }
     )
   }
 
@@ -1964,7 +1978,8 @@ class APIService: ObservableObject {
     let startingEpoch = session.epoch
     beginCandidateLogin(for: startingEpoch)
     defer { endCandidateLogin(for: startingEpoch) }
-    let candidateRuntime = APIServiceSessionRuntime(configuration: sessionConfiguration)
+    let candidateRuntime = APIServiceSessionRuntime(
+      baseURL: targetBaseURL, configuration: sessionConfiguration)
     defer { candidateRuntime.cancel() }
     guard let encodedUsername = encodeURIComponent(username),
       let encodedPassword = encodeURIComponent(password)
@@ -5052,14 +5067,31 @@ class APIService: ObservableObject {
 
   func imageOptions(for url: URL) -> KingfisherOptionsInfo {
     guard let downloader = imageDownloader(for: url),
-      let modifier = imageRequestModifier(for: url)
+      let modifier = imageRequestModifier(for: url),
+      let redirect = imageRedirectHandler(for: url)
     else {
       return []
     }
     return [
       .downloader(downloader),
       .requestModifier(modifier),
+      // 放开 ATS 之后 https→http 不再被系统挡住，Cookie 也只应留在受保护的图片边界内。
+      .redirectHandler(redirect),
     ]
+  }
+
+  /// 受保护图片的跳转状态（一次下载一份）；公开图片不带凭据，不需要。
+  func protectedImageRedirectTracker(for url: URL) -> ProtectedImageRedirectTracker? {
+    guard isProtectedImageURL(url) else { return nil }
+    return ProtectedImageRedirectTracker(
+      baseURL: baseURL,
+      cookieHeader: { [vault = runtime.cookieVault] target in vault.cookieHeader(for: target) }
+    )
+  }
+
+  func imageRedirectHandler(for url: URL) -> ProtectedImageRedirectHandler? {
+    guard isProtectedImageURL(url) else { return nil }
+    return runtime.imageRedirectCoordinator.handler()
   }
 
   func imageDownloader(for url: URL) -> ImageDownloader? {

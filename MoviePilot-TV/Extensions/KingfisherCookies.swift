@@ -19,6 +19,9 @@ extension KFImage {
     if let modifier = service.imageRequestModifier(for: url) {
       image = image.requestModifier(modifier)
     }
+    if let redirect = service.imageRedirectHandler(for: url) {
+      image = image.redirectHandler(redirect)
+    }
     return image
   }
 
