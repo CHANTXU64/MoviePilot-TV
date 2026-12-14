@@ -7,12 +7,9 @@ extension APIService {
   /// - 对应前端: MoviePilot-Frontend/src/views/setting/AccountSettingSystem.vue, src/views/dashboard/MediaServerLatest.vue 等
   /// - 应用场景: 获取已配置的媒体服务器（Emby/Jellyfin/Plex）列表。该接口是首页仪表盘展示“最新入库”、“正在播放”及“媒体库统计”的基础数据源。
   func fetchMediaServers() async throws -> [MediaServerConf] {
-    // API returns { data: { value: [...] } }
-    struct ConfigValue: Decodable {
-      let value: [MediaServerConf]
-    }
+    // API returns { data: { value: [...] } }；上游把 name/type 声明为可选，列表逐条容错。
     let data = try await bearerRequest(endpoint: "/system/setting/MediaServers")
-    let config = try await decodeOrUnwrap(ConfigValue.self, from: data)
+    let config = try await decodeOrUnwrap(MediaServerConfigList.self, from: data)
     return config.value
   }
 

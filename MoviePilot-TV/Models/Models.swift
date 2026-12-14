@@ -1504,13 +1504,60 @@ nonisolated struct MediaServerConf: Decodable, Equatable, Sendable {
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
-    name = try container.decode(String.self, forKey: .name)
-    type = try container.decode(String.self, forKey: .type)
+    // 上游 schema 把 name/type 声明为可选：缺失、null 或类型不符时这条配置无法寻址，
+    // 按一条坏数据处理，由 `MediaServerConfigList` 逐条丢弃，不影响同批其它服务器。
+    guard let name = Self.requiredString(in: container, forKey: .name),
+      let type = Self.requiredString(in: container, forKey: .type)
+    else {
+      throw DecodingError.dataCorrupted(
+        DecodingError.Context(
+          codingPath: container.codingPath, debugDescription: "媒体服务器配置缺少名称或类型"))
+    }
+    self.name = name
+    self.type = type
     enabled = try container.decodeIfPresent(FlexibleBool.self, forKey: .enabled)
     config = try? container.decodeIfPresent(MediaServerConnectionConfig.self, forKey: .config)
   }
 
+  /// 判空用 trim，返回的仍是原值：名称是 `/mediaserver/*` 的寻址键，不能被改写。
+  /// 后端 `get_configs` 用真值判断，纯空白 name 会被保留；这里对齐 Web（trim 后丢弃），
+  /// 这种配置在 Web 设置页也显示不出来，实际不可寻址。
+  private static func requiredString(
+    in container: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys
+  ) -> String? {
+    let decoded: String?
+    do {
+      decoded = try container.decodeIfPresent(String.self, forKey: key)
+    } catch {
+      return nil
+    }
+    guard let decoded, !decoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      return nil
+    }
+    return decoded
+  }
+
   var isEnabled: Bool { enabled?.value ?? false }
+}
+
+/// `/system/setting/MediaServers` 的响应：`{"value":[...]}`。
+/// 上游把 name/type 声明为可选，单条稀疏配置只丢自己，不能让整张表解不出来。
+nonisolated struct MediaServerConfigList: Decodable, Sendable {
+  let value: [MediaServerConf]
+
+  private enum CodingKeys: String, CodingKey {
+    case value
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    // 与 Web 的 `result.value ?? []` 一致：没有配置过媒体服务器时后端回 `value: null`，缺键同样按空列表。
+    // 只对 null/缺键放行，字符串、对象等真畸形仍由 `decodeIfPresent` 抛错。
+    let entries = try container.decodeIfPresent([LossyDecodable<MediaServerConf>].self, forKey: .value)
+    // 刻意不用 `LossyDecodable.decodeArray`：它的“非空但全部无效即报错”适合条目列表；
+    // 通用设置列表的空态合法，全部无效表示没有可用服务器，不是回包无法识别。
+    value = (entries ?? []).compactMap(\.value)
+  }
 }
 
 /// 媒体服务器类型（采用结构体模拟枚举，以保证向后兼容性）

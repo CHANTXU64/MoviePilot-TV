@@ -464,6 +464,56 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(pool.catalog(in: servers).playable.map(\.name), ["emby"])
   }
 
+  @MainActor
+  func testMediaServerConfigListDropsEntriesWithoutNameOrType() throws {
+    let config = try decode(
+      MediaServerConfigList.self,
+      #"""
+      {"value":[
+        {"name":"emby","type":"emby","enabled":true,"config":{"host":"10.0.0.2:8096","apikey":"k"}},
+        {"type":"emby","enabled":true},
+        {"name":null,"type":"emby","enabled":true},
+        {"name":"jellyfin","type":null,"enabled":true},
+        {"name":"未选类型","enabled":true},
+        {"name":"","type":"emby","enabled":"true"},
+        {"name":"   ","type":"emby","enabled":true},
+        {"name":123,"type":"emby","enabled":true},
+        {"name":"plex","type":"plex","enabled":false}
+      ]}
+      """#)
+    XCTAssertEqual(config.value.map(\.name), ["emby", "plex"])
+    let pool = PlaybackServerPool(apiService: APIService.isolatedTestingInstance())
+    XCTAssertEqual(pool.catalog(in: config.value).playable.map(\.name), ["emby"])
+  }
+
+  func testMediaServerConfigListAllowsAnEntirelyUnusableList() throws {
+    let config = try decode(
+      MediaServerConfigList.self,
+      #"{"value":[{"name":null,"type":"emby"},{"type":"emby"},{"name":"没有类型"},{"name":"","type":"plex"}]}"#)
+    XCTAssertTrue(config.value.isEmpty)
+  }
+
+  func testMediaServerConfigListTreatsNullOrMissingValueAsEmpty() throws {
+    XCTAssertTrue(try decode(MediaServerConfigList.self, #"{"value":null}"#).value.isEmpty)
+    XCTAssertTrue(try decode(MediaServerConfigList.self, #"{}"#).value.isEmpty)
+  }
+
+  func testMediaServerConfigListRejectsNonArrayValue() {
+    XCTAssertThrowsError(try decode(MediaServerConfigList.self, #"{"value":"oops"}"#))
+  }
+
+  func testWrappedMediaServerResponseKeepsValidServersWhenOneEntryIsSparse() throws {
+    let response = try decode(
+      ApiResponse<MediaServerConfigList>.self,
+      #"""
+      {"success":true,"data":{"value":[
+        {"name":"emby","type":"emby","enabled":true,"config":{"host":"10.0.0.2:8096","apikey":"k"}},
+        {"name":null,"type":"emby","enabled":true}
+      ]}}
+      """#)
+    XCTAssertEqual(response.data?.value.map(\.name), ["emby"])
+  }
+
   func testConfigDescriptionNeverContainsAPIKey() throws {
     let server = try decode(
       MediaServerConf.self,
@@ -2194,6 +2244,26 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertNotNil(coordinator.session)
     XCTAssertEqual(mediaServerFetchCount(), 2)
     coordinator.endCurrentSession()
+  }
+
+  func testMediaServerConfigReadDropsSparseEntryInsteadOfFailingTheList() async throws {
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = """
+      [
+        \(Self.embyServer(name: "emby", host: "lan.playback-tests.local")),
+        {"type":"emby","enabled":true},
+        {"name":null,"type":"emby","enabled":true}
+      ]
+      """
+    }
+    let servers = try await makeService().fetchCachedMediaServers(forceRefresh: true)
+    XCTAssertEqual(servers.map(\.name), ["emby"])
+  }
+
+  func testMediaServerConfigReadTreatsNullValueAsEmpty() async throws {
+    PlaybackURLProtocol.stub.configure { $0.mediaServers = "null" }
+    let servers = try await makeService().fetchCachedMediaServers(forceRefresh: true)
+    XCTAssertTrue(servers.isEmpty)
   }
 
   func testUnchangedServerConfigDoesNotRetryFailedPlayback() async throws {
