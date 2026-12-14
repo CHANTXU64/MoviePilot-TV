@@ -482,14 +482,11 @@ nonisolated enum PlaybackTitles {
 /// 不能直连原文件的原因。
 nonisolated enum PlaybackUnsupported: Error, Equatable, Sendable {
   case noSource
-  case remoteSource
 
   var message: String {
     switch self {
     case .noSource:
       return "媒体服务器没有返回可播放的文件"
-    case .remoteSource:
-      return "该影片是远程链接（如 strm），暂不支持应用内播放"
     }
   }
 }
@@ -524,16 +521,17 @@ nonisolated struct ServerTrack: Equatable, Sendable, Identifiable {
   /// 文件里的默认标记（Emby `MediaStream.IsDefault`）。服务器按用户算出的默认轨另存
   /// （`ServerMediaSource.defaultAudioStreamIndex` / `defaultSubtitleStreamIndex`），两者不是一回事。
   let isDefault: Bool
-  let isForced: Bool
-  let isHearingImpaired: Bool
+  /// 未提供标记时保留 nil，核对候选序号时只排斥明确冲突。
+  let isForced: Bool?
+  let isHearingImpaired: Bool?
   /// 外挂字幕文件（Emby `IsExternal` 且有可播放的交付地址）。内嵌轨恒为 false。
   let isExternal: Bool
 
   /// `position` 是这条轨在服务器轨道列表里的位置，只在没有流序号时用来生成稳定标识。
   init(
     kind: Kind, serverStreamIndex: Int?, position: Int, codec: String? = nil, language: String? = nil,
-    title: String? = nil, channels: Int? = nil, isDefault: Bool = false, isForced: Bool = false,
-    isHearingImpaired: Bool = false, isExternal: Bool = false
+    title: String? = nil, channels: Int? = nil, isDefault: Bool = false, isForced: Bool? = nil,
+    isHearingImpaired: Bool? = nil, isExternal: Bool = false
   ) {
     self.id =
       serverStreamIndex.map { "\(kind.identifier):\($0)" } ?? "\(kind.identifier):pos\(position)"
@@ -577,6 +575,9 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   let container: String?
   /// 不能直连原文件的原因；nil 表示可以直连。
   let unsupportedReason: PlaybackUnsupported?
+  /// 服务器是否从远端取源、是否声明可以直放。只用于取流失败时区分提示。
+  let isRemote: Bool
+  let supportsDirectPlay: Bool?
   /// 这个版本的片长（秒）；服务器没给时为 nil。同一条目的各版本可能长短不一（如加长版）。
   let runtimeSeconds: Double?
   /// 用版本名和文件名识别明确标注的附加内容。路径本身不进入播放模型。
@@ -598,6 +599,7 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
 
   init(
     id: String, name: String? = nil, container: String? = nil, unsupportedReason: PlaybackUnsupported? = nil,
+    isRemote: Bool = false, supportsDirectPlay: Bool? = nil,
     runtimeSeconds: Double? = nil, chapters: [ServerChapter] = [], markers: [PlaybackMarker] = [],
     streams: [ServerStream] = [], tracks: [ServerTrack] = [], defaultAudioStreamIndex: Int? = nil,
     defaultSubtitleStreamIndex: Int? = nil, versionHint: PlaybackVersionPolicy.Hint? = nil
@@ -606,6 +608,8 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
     self.name = name
     self.container = container
     self.unsupportedReason = unsupportedReason
+    self.isRemote = isRemote
+    self.supportsDirectPlay = supportsDirectPlay
     self.runtimeSeconds = runtimeSeconds
     self.versionHint = versionHint ?? .init(name: name, container: container)
     self.chapters = chapters
@@ -617,6 +621,15 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   }
 
   var isDirectlyPlayable: Bool { unsupportedReason == nil }
+
+  /// 光盘源：ISO 镜像、蓝光或 DVD 文件夹。Emby 解析时已把识别出的镜像统一成 `iso`，
+  /// 这里比对归一化后的容器。判版本角色和判片长是否探测过都读它，不要再各写一份容器名。
+  var isOpticalDisc: Bool { Self.isOpticalDiscContainer(container) }
+
+  /// 只按容器名判断光盘源；原始文件名的 `.iso` 后缀由 `PlaybackVersionPolicy.Hint` 另行兜底。
+  static func isOpticalDiscContainer(_ container: String?) -> Bool {
+    ["iso", "bluray", "dvd"].contains(container?.lowercased() ?? "")
+  }
 
   /// 服务器检测出的片尾起点（秒），由 `markers` 里的片尾标记派生；多个时取最早的（与检测出多个标记时的旧行为一致）。
   /// 看完判定见 `PlaybackResumePolicy`。
@@ -633,7 +646,11 @@ nonisolated struct ServerChapter: Equatable, Sendable {
   /// 章节截图；服务器没生成时为 nil，播放界面显示占位图标。图片地址不带密钥。
   let imageURL: URL?
 
-  init(name: String?, startSeconds: Double, imageURL: URL? = nil) {
+  /// 引擎按光盘标题内的章节编号校正跳转时间轴，普通文件直接按秒跳转。
+  let discChapterID: Int?
+
+  init(name: String?, startSeconds: Double, imageURL: URL? = nil, discChapterID: Int? = nil) {
+    self.discChapterID = discChapterID
     self.name = trimmedNonEmpty([name])
     self.startSeconds = startSeconds
     self.imageURL = imageURL
@@ -902,7 +919,7 @@ nonisolated enum PlaybackDuration {
 }
 
 /// 播放界面的章节，依次取：
-/// 1. 媒体服务器给所播片源的章节；
+/// 1. 光盘标题使用引擎给的章节。普通文件优先用媒体服务器给所播片源的章节；
 /// 2. 文件里内嵌、播放器读到的章节（服务器还没分析出章节时）。要等播放器读完文件，之前界面先显示「正在读取」；
 /// 3. 都没有时按片长每 10 分钟分一段，名字和 Emby 自动分段的一样（「章节 N」），没有截图。几个小时的片子只靠进度条很难定位。
 /// 片长取 `PlaybackDuration`：起播后以播放器读到的为准，章节随之重算。
@@ -927,6 +944,9 @@ nonisolated enum PlaybackChapters {
     server: [ServerChapter], embedded: [ServerChapter]?, durationSeconds: Double?
   ) -> Resolution {
     let duration = durationSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+    if embedded?.first?.discChapterID != nil, let embedded, let chapters = usable(embedded, duration: duration) {
+      return .chapters(chapters)
+    }
     if let chapters = usable(server, duration: duration) { return .chapters(chapters) }
     guard let embedded else { return .waitingForPlayer }
     if let chapters = usable(embedded, duration: duration) { return .chapters(chapters) }
@@ -948,12 +968,9 @@ nonisolated enum PlaybackChapters {
     return result.enumerated().map { index, chapter in
       // 没有名字或名字全是空白的按位置命名；服务器/文件自带的默认英文名（Chapter 01）本地化；真实章节名保真。
       let localized = chapter.name.map(TranslationHelper.translateChapter(for:)) ?? ""
-      guard let chapterName = chapter.name, !localized.isEmpty else {
-        return ServerChapter(name: name(at: index), startSeconds: chapter.startSeconds, imageURL: chapter.imageURL)
-      }
-      return localized == chapterName
-        ? chapter
-        : ServerChapter(name: localized, startSeconds: chapter.startSeconds, imageURL: chapter.imageURL)
+      return ServerChapter(
+        name: localized.isEmpty ? name(at: index) : localized, startSeconds: chapter.startSeconds,
+        imageURL: chapter.imageURL, discChapterID: chapter.discChapterID)
     }
   }
 

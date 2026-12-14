@@ -59,9 +59,8 @@ nonisolated struct EmbyItem: Decodable, Sendable {
   let name: String?
   let type: String?
   let runTimeTicks: Int64?
-  /// 条目正好按花絮时长计时且响应带了 `MediaSources`（单条读取或按外部编号找电影）时，用自动选择的正片时长算观看进度。
-  /// 整剧集列表（`/Shows/{id}/Episodes`）不拉 `MediaSources`，这里保持 nil。
-  private let mainRuntimeTicks: Int64?
+  /// 正片时长。明确属于花絮的条目时长不能用来计算续播点，即使正片尚未探测。
+  private let playbackRuntimeTicks: Int64?
   /// 原样保留的用户数据（续播位置等）。剧集列表里的 `PlayCount` 恒为 0，写回观看进度以重新读取的单条条目为准
   /// （见 `EmbyServerConnection.saveWatchProgress`）。
   let userData: [String: JSONValue]?
@@ -120,9 +119,9 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     runTimeTicks = try? container.decodeIfPresent(Int64.self, forKey: .runTimeTicks)
     if let ticks = runTimeTicks, ticks > 0,
       let sources = try? LossyDecodable<EmbyMediaSource>.decodeArray(in: container, forKey: .mediaSources) {
-      mainRuntimeTicks = EmbyDirectPlay.mainRuntime(replacing: ticks, in: sources)
+      playbackRuntimeTicks = EmbyDirectPlay.mainRuntime(for: ticks, in: sources)
     } else {
-      mainRuntimeTicks = nil
+      playbackRuntimeTicks = runTimeTicks
     }
     userData = try? container.decodeIfPresent([String: JSONValue].self, forKey: .userData)
     indexNumber = try? container.decodeIfPresent(Int.self, forKey: .indexNumber)
@@ -183,7 +182,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
       seasonNumber: parentIndexNumber,
       episodeNumber: indexNumber,
       episodeNumberEnd: indexNumberEnd,
-      runtimeSeconds: (mainRuntimeTicks ?? runTimeTicks).map(EmbyTicks.seconds),
+      runtimeSeconds: playbackRuntimeTicks.map(EmbyTicks.seconds),
       resumePositionSeconds: EmbyTicks.seconds(playbackPositionTicks),
       played: isPlayed,
       lastPlayedAt: lastPlayedAt,
@@ -323,6 +322,8 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
   let name: String?
   let container: String?
   let `protocol`: String?
+  let isRemoteFlag: Bool?
+  let supportsDirectPlay: Bool?
   let mediaStreams: [EmbyMediaStream]
   let versionHint: PlaybackVersionPolicy.Hint
   /// 这个版本的片长。条目上的 `RunTimeTicks` 只对应其中一个版本。
@@ -342,6 +343,8 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     self.name = name
     self.container = container
     self.protocol = `protocol`
+    isRemoteFlag = nil
+    supportsDirectPlay = nil
     self.mediaStreams = mediaStreams
     versionHint = .init(name: name, container: container)
     self.runTimeTicks = runTimeTicks
@@ -356,8 +359,12 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     case name = "Name"
     case container = "Container"
     case `protocol` = "Protocol"
+    case isRemoteFlag = "IsRemote"
     case mediaStreams = "MediaStreams"
     case path = "Path"
+    case videoType = "VideoType"
+    case isoType = "IsoType"
+    case supportsDirectPlay = "SupportsDirectPlay"
     case runTimeTicks = "RunTimeTicks"
     case itemID = "ItemId"
     case chapters = "Chapters"
@@ -369,10 +376,22 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     id = try container.decode(String.self, forKey: .id)
     name = try? container.decodeIfPresent(String.self, forKey: .name)
-    self.container = try? container.decodeIfPresent(String.self, forKey: .container)
-    versionHint = .init(
-      name: name, container: self.container, path: try? container.decodeIfPresent(String.self, forKey: .path))
+    let path = try? container.decode(String.self, forKey: .path)
+    let format = trimmedNonEmpty([try? container.decode(String.self, forKey: .container)])
+    let videoType = try? container.decode(String.self, forKey: .videoType)
+    let isoType = try? container.decode(String.self, forKey: .isoType)
+    let normalizedFormat = format?.lowercased()
+    let isDiscFolder = normalizedFormat == "bluray" || normalizedFormat == "dvd"
+    // Emby 未分析过的原盘只有容器或路径。部分服务器分析后把容器填成了盘内的 MPEG-TS。
+    let isImage = normalizedFormat == "iso" || videoType?.lowercased() == "iso"
+      || ["bluray", "dvd"].contains(isoType?.lowercased() ?? "")
+      || path?.split(whereSeparator: { $0 == "?" || $0 == "#" }).first?.lowercased().hasSuffix(".iso") == true
+    // 明确标为光盘文件夹或 STRM 时不改写成 ISO：光盘文件夹走文件夹提示，STRM 的 Path 只是链接目标。
+    self.container = isImage && !isDiscFolder && normalizedFormat != "strm" ? "iso" : format
+    versionHint = .init(name: name, container: self.container, path: path)
+    supportsDirectPlay = try? container.decode(Bool.self, forKey: .supportsDirectPlay)
     self.protocol = try? container.decodeIfPresent(String.self, forKey: .protocol)
+    isRemoteFlag = try? container.decodeIfPresent(Bool.self, forKey: .isRemoteFlag)
     let streams = try? container.decodeIfPresent([LossyDecodable<EmbyMediaStream>].self, forKey: .mediaStreams)
     mediaStreams = streams?.compactMap(\.value) ?? []
     runTimeTicks = try? container.decodeIfPresent(Int64.self, forKey: .runTimeTicks)
@@ -392,6 +411,70 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     }
   }
 
+  var isISO: Bool { container?.lowercased() == "iso" }
+  var isUnresolvedSTRM: Bool { container?.lowercased() == "strm" }
+  /// 远端片源：显式声明 `IsRemote: true`，或 `Protocol` 非 `File` 时视为远端。
+  /// 两者均缺失时按本地处理，避免老版本或稀疏回包误触发 STRM 文案与本地降权。
+  var isRemote: Bool {
+    if isRemoteFlag == true { return true }
+    return trimmedNonEmpty([self.protocol]).map { $0.lowercased() != "file" } ?? false
+  }
+
+  /// 版本备注与容器、文件名分开处理。Emby 自动拼出的刮削编号和格式后缀不当作备注。
+  private var versionName: String? {
+    let raw = trimmedNonEmpty([name])
+    let parts = raw?.components(separatedBy: " - ") ?? []
+    let lastPart = trimmedNonEmpty([parts.last])
+    let isBluRayFolder = container?.lowercased() == "bluray"
+    // Emby 会给光盘源末尾拼 `/ISO`、`/Bluray`，先剥离格式标记，再判断剩余部分是否为可读版本名。
+    let stripped: String? = lastPart.flatMap { value in
+      if isISO {
+        let cleaned = value.replacingOccurrences(of: #"(?i)/iso$"#, with: "", options: .regularExpression)
+        let trimmed = trimmedNonEmpty([cleaned])
+        return trimmed?.lowercased() == "iso" ? nil : trimmed
+      }
+      if isBluRayFolder {
+        let cleaned = value.replacingOccurrences(of: #"(?i)/bluray$"#, with: "", options: .regularExpression)
+        let trimmed = trimmedNonEmpty([cleaned])
+        return trimmed?.lowercased() == "bluray" ? nil : trimmed
+      }
+      return value
+    }
+    let isGeneratedID = stripped?.range(
+      of: #"(?i)^(?:(?:tmdb|tvdb)id-\d+|imdbid-(?:tt)?\d+|\d+)$"#, options: .regularExpression) != nil
+    let label = isGeneratedID ? nil : stripped
+    // 单段里带「(年份)」通常是 Emby 未裁掉的完整片名（如「电影 (2025)/ISO」），不当作版本备注。
+    let isFullTitle = parts.count == 1 && label?.range(of: #"\(\d{4}\)$"#, options: .regularExpression) != nil
+    if isISO {
+      if let label, !isFullTitle {
+        return "\(label) · 原盘 ISO"
+      }
+      return "原盘 ISO"
+    }
+    if isBluRayFolder {
+      if let label, !isFullTitle {
+        return "\(label) · 蓝光"
+      }
+    } else if let label {
+      return label
+    }
+
+    let video = mediaStreams.first { $0.streamType == "video" }
+    let resolution: String? = switch video?.width ?? 0 {
+    case 3800...: "4K"
+    case 1900...: "1080p"
+    case 1280...: "720p"
+    default: nil
+    }
+    let hdr: String? = switch video?.knownVideoRange {
+    case "dolbyvision": "杜比视界"
+    case "none", nil: nil
+    default: "HDR"
+    }
+    let format = isBluRayFolder ? "蓝光" : container.map { EmbyDirectPlay.fileExtension(for: $0).uppercased() }
+    return trimmedNonEmpty([[resolution, hdr, format].compactMap { $0 }.joined(separator: " ")])
+  }
+
   /// 转成与服务器无关的片源：能否直连在这里按 Emby 的数据算好。
   /// `chapterImage` 按条目 ID、章节序号和版本标签给出章节截图地址；不传时章节不带截图。
   /// 片源没给 `ItemId` 时截图挂在 `fallbackItemID` 上：只有一个版本时它就是正在播的条目。
@@ -407,7 +490,9 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     case .failure(let reason): unsupported = reason
     }
     return ServerMediaSource(
-      id: id, name: name, container: container, unsupportedReason: unsupported,
+      id: id, name: versionName, container: container, unsupportedReason: unsupported,
+      isRemote: isRemote,
+      supportsDirectPlay: supportsDirectPlay,
       runtimeSeconds: runTimeTicks.map(EmbyTicks.seconds),
       chapters: serverChapters(itemID: trimmedNonEmpty([itemID, fallbackItemID]), image: chapterImage),
       markers: markers,
@@ -466,8 +551,8 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
         return ServerTrack(
           kind: .audio, serverStreamIndex: stream.index, position: position, codec: stream.codec,
           language: stream.language, title: title, channels: stream.channels,
-          isDefault: stream.isDefault ?? false, isForced: stream.isForced ?? false,
-          isHearingImpaired: stream.isHearingImpaired ?? false, isExternal: false)
+          isDefault: stream.isDefault ?? false, isForced: stream.isForced,
+          isHearingImpaired: stream.isHearingImpaired, isExternal: false)
       case "subtitle":
         if stream.isExternal == true {
           guard stream.isPlayableExternalSubtitle,
@@ -477,8 +562,8 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
         return ServerTrack(
           kind: .subtitle, serverStreamIndex: stream.index, position: position, codec: stream.codec,
           language: stream.language, title: title, channels: stream.channels,
-          isDefault: stream.isDefault ?? false, isForced: stream.isForced ?? false,
-          isHearingImpaired: stream.isHearingImpaired ?? false, isExternal: stream.isExternal == true)
+          isDefault: stream.isDefault ?? false, isForced: stream.isForced,
+          isHearingImpaired: stream.isHearingImpaired, isExternal: stream.isExternal == true)
       default:
         return nil
       }
@@ -532,6 +617,15 @@ extension EmbyMediaStream {
   nonisolated var streamType: String? {
     let value = type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
     return value.isEmpty ? nil : value
+  }
+
+  /// 只有识别到的类型才能用来判断原盘是否保留画面动态范围。
+  nonisolated var knownVideoRange: String? {
+    guard let type = extendedVideoType?.lowercased() else { return nil }
+    switch type {
+    case "none", "hdr", "hdr10", "hdr10plus", "hyperloggamma", "dolbyvision": return type
+    default: return nil
+    }
   }
 
   /// 标成外挂的字幕流，不管能不能播。
@@ -778,27 +872,30 @@ nonisolated enum EmbyDirectPlay {
   struct Selection: Equatable, Sendable {
     let source: EmbyMediaSource
     /// 流地址扩展名，帮助播放器识别容器
-    let fileExtension: String
+    let fileExtension: String?
   }
 
   typealias Unsupported = PlaybackUnsupported
 
-  /// 条目时长必须只能对上可播花絮，且相对于实际选中的版本也确实足够短。
-  static func mainRuntime(replacing ticks: Int64, in sources: [EmbyMediaSource]) -> Int64? {
-    let matching = sources.filter { $0.runTimeTicks == ticks }
-    guard !matching.isEmpty, matching.allSatisfy({ $0.versionHint == .extra }),
-      matching.contains(where: { (try? evaluate($0).get()) != nil }),
-      let main = try? choose(from: sources).get().selection.source, let duration = main.runTimeTicks,
-      PlaybackVersionPolicy.roles([
-        (EmbyTicks.seconds(ticks), .extra), (EmbyTicks.seconds(duration), main.versionHint),
-      ]).first == .extra
-    else { return nil }
-    return duration
+  /// 条目时长归不归自动选中的版本，规则见 `PlaybackVersionPolicy.itemRuntimeUse`：
+  /// 是花絮的时长时换成选中版本的片长，选中版本没有片长（如未探测的原盘）时保留未知。
+  static func mainRuntime(for ticks: Int64, in sources: [EmbyMediaSource]) -> Int64? {
+    // 快路径：条目时长对不上任何标注花絮的版本时规则必然照常用条目时长，不必为每个条目跑一遍选版。
+    guard sources.contains(where: { $0.runTimeTicks == ticks && $0.versionHint == .extra }) else { return ticks }
+    let selected = try? choose(from: sources).get().selection.source.runTimeTicks
+    let use = PlaybackVersionPolicy.itemRuntimeUse(
+      EmbyTicks.seconds(ticks), selected: selected.map(EmbyTicks.seconds),
+      in: sources.map { ($0.runTimeTicks.map(EmbyTicks.seconds), $0.versionHint, (try? evaluate($0).get()) != nil) })
+    switch use {
+    case .item: return ticks
+    case .selected: return selected
+    case .unknown: return nil
+    }
   }
 
   /// 自动播放跳过已确认的附加内容，再在同一剪辑内优先硬解。手动指定的版本直接走 evaluate。
-  static func select(from sources: [EmbyMediaSource]) -> Result<Selection, Unsupported> {
-    choose(from: sources).map { chosen in
+  static func select(from sources: [EmbyMediaSource], rememberedSourceID: String? = nil) -> Result<Selection, Unsupported> {
+    choose(from: sources, rememberedSourceID: rememberedSourceID).map { chosen in
       if chosen.replacedForHardware {
         Logger.info("[Playback] 默认版本需要软件解码，改播同一剪辑的硬件解码版本 \(chosen.selection.source.id)")
       }
@@ -808,7 +905,7 @@ nonisolated enum EmbyDirectPlay {
 
   /// 纯选版决策（不记日志），供 `select(from:)` 和条目解码时的 `mainRuntime` 共用。
   private static func choose(
-    from sources: [EmbyMediaSource]
+    from sources: [EmbyMediaSource], rememberedSourceID: String? = nil
   ) -> Result<(selection: Selection, replacedForHardware: Bool), Unsupported> {
     var firstReason: Unsupported?
     var playable: [Selection] = []
@@ -821,15 +918,62 @@ nonisolated enum EmbyDirectPlay {
     guard !playable.isEmpty else { return .failure(firstReason ?? .noSource) }
     let roles = PlaybackVersionPolicy.roles(
       playable.map { ($0.source.runTimeTicks.map(EmbyTicks.seconds), $0.source.versionHint) })
-    let candidates = zip(playable, roles).compactMap { $1 == .extra ? nil : $0 }
-    guard let first = candidates.first else { return .failure(.noSource) }
-    guard videoDecode(of: first.source) == .software else { return .success((first, false)) }
-    let replacement = candidates.dropFirst().first {
-      videoDecode(of: $0.source) == .hardware && isSameCut($0.source, as: first.source)
-        && !hasLowerResolution($0.source, than: first.source) && keepsHDR($0.source, of: first.source)
+    typealias Version = (selection: Selection, role: PlaybackVersionPolicy.Role)
+    let candidates: [Version] = zip(playable, roles).filter { $0.1 != .extra }
+    guard !candidates.isEmpty else { return .failure(.noSource) }
+    // 用户上次确认播出的版本优先于本地、原盘和硬解排序。消失、重号或改成花絮时照常自动选版。
+    if let id = rememberedSourceID, sources.filter({ $0.id == id }).count == 1,
+      let remembered = candidates.first(where: { $0.selection.source.id == id }) {
+      return .success((remembered.selection, false))
     }
-    guard let replacement else { return .success((first, false)) }
-    return .success((replacement, true))
+    // 已解析版本里本地文件优先于远程代转（也不让远程版顶替本地软解）；
+    // 只有未解析 STRM 时才回落到它们（本地优先）。
+    let resolved = candidates.filter { !$0.selection.source.isUnresolvedSTRM }
+    let localResolved = resolved.filter { !$0.selection.source.isRemote }
+    let pool: [Version]
+    if !localResolved.isEmpty {
+      pool = localResolved
+    } else if !resolved.isEmpty {
+      pool = resolved
+    } else {
+      let localFallback = candidates.first { !$0.selection.source.isRemote } ?? candidates[0]
+      return .success((localFallback.selection, false))
+    }
+
+    let ordinary = pool.filter { !$0.selection.source.isISO }
+    let images = pool.filter { $0.selection.source.isISO }
+    guard let first = ordinary.first else {
+      // 全是原盘时也先选非短版本。若本地池只有短盘，仍按服务器顺序保留可播版本。
+      guard let fallback = images.first(where: { $0.role == .regular }) ?? images.first else { return .failure(.noSource) }
+      return .success((fallback.selection, false))
+    }
+    let replacement = videoDecode(of: first.selection.source) == .software ? ordinary.dropFirst().first {
+      videoDecode(of: $0.selection.source) == .hardware && isSameCut($0.selection.source, as: first.selection.source)
+        && !hasLowerResolution($0.selection.source, than: first.selection.source)
+        && keepsHDR($0.selection.source, of: first.selection.source)
+    } : nil
+    let chosen = replacement ?? first
+    // 同池内有非短版本（非副盘/特典）原盘 ISO 时优先原盘；
+    // 仅当双方在分辨率或 HDR 上都明确已知、且原盘确认降画质或丢 HDR 时才退回普通版本。
+    // Emby 默认不对 ISO 探测流信息，缺宽度或 HDR 类型不阻挡优先原盘。
+    if let image = images.first(where: { candidate in
+      guard candidate.role == .regular else { return false }
+      let imageVideo = videoStream(of: candidate.selection.source)
+      let chosenSource = chosen.selection.source
+      let chosenVideo = videoStream(of: chosenSource)
+      let knownLowerResolution = (imageVideo?.width ?? 0) > 0 && (chosenVideo?.width ?? 0) > 0
+        && hasLowerResolution(candidate.selection.source, than: chosenSource)
+      let knownLostHDR: Bool
+      if let imageRange = imageVideo?.knownVideoRange, let chosenRange = chosenVideo?.knownVideoRange {
+        knownLostHDR = !preservesDiscHDR(imageRange, over: chosenRange)
+      } else {
+        knownLostHDR = false
+      }
+      return !knownLowerResolution && !knownLostHDR
+    }) {
+      return .success((image.selection, false))
+    }
+    return .success((chosen.selection, replacement != nil))
   }
 
   enum VideoDecode: Equatable {
@@ -839,7 +983,7 @@ nonisolated enum EmbyDirectPlay {
     case unknown
   }
 
-  /// 这个版本的画面在 Apple TV 上怎么解码（按 AetherEngine 7.82.0 的 docs/formats.md）。
+  /// 这个版本的画面在 Apple TV 上怎么解码。规则来自引擎的格式支持表：
   /// 只有 H.264 和 HEVC 交给硬件；AV1 在 tvOS 上一律软件解码，VC-1、MPEG-2 等也是。
   /// H.264 的 High 10 / 4:2:2 / 4:4:4、3D 蓝光 MVC（Stereo High / Multiview High）、隔行 H.264 和 HEVC 的 Rext 同样走软件。
   /// 只有认得的档次才算硬件：H.264 的 Baseline / Main / High，HEVC 的 Main / Main 10；没有档次或不认得时算读不到。
@@ -886,24 +1030,37 @@ nonisolated enum EmbyDirectPlay {
     return b == "none" || a == b
   }
 
+  /// 原盘优先对比普通版本时的动态范围判断：普通版是 SDR 时不限；同类型直接通过；
+  /// 双层杜比视界或 HDR10+ 原盘相对普通 HDR10 / HDR、以及明确 HDR10 原盘相对泛 HDR 不视为丢 HDR，其余不同类型按降级处理。
+  private static func preservesDiscHDR(_ candidateRange: String, over chosenRange: String) -> Bool {
+    if chosenRange == "none" || candidateRange == chosenRange { return true }
+    if candidateRange == "hdr10", chosenRange == "hdr" { return true }
+    if (candidateRange == "dolbyvision" || candidateRange == "hdr10plus"),
+      chosenRange == "hdr10" || chosenRange == "hdr"
+    {
+      return true
+    }
+    return false
+  }
+
   private static func videoStream(of source: EmbyMediaSource) -> EmbyMediaStream? {
     source.mediaStreams.first { $0.type?.lowercased() == "video" }
   }
 
   static func evaluate(_ source: EmbyMediaSource) -> Result<Selection, Unsupported> {
-    if let sourceProtocol = source.protocol, sourceProtocol.lowercased() != "file" {
-      return .failure(.remoteSource)
-    }
+    // 不向片源 Path 发送请求。远程文件也由 Emby 读取，交付时可能已恢复可用。
+    guard trimmedNonEmpty([source.id]) != nil else { return .failure(.noSource) }
+    let ext = source.isUnresolvedSTRM ? nil : fileExtension(for: source.container ?? "")
+    return .success(Selection(source: source, fileExtension: ext))
+  }
+
+  fileprivate static func fileExtension(for container: String) -> String {
     // Emby 可能返回 ffprobe 的格式名，例如 `mov,mp4,m4a,3gp,3g2,mj2`、`matroska,webm`。
-    let containerNames = (source.container ?? "")
+    let containerNames = container
       .lowercased()
       .split(separator: ",")
       .map { $0.trimmingCharacters(in: .whitespaces) }
       .filter { !$0.isEmpty }
-    return .success(Selection(source: source, fileExtension: fileExtension(containerNames)))
-  }
-
-  private static func fileExtension(_ containerNames: [String]) -> String {
     if containerNames.contains(where: { $0 == "matroska" || $0 == "mkv" }) { return "mkv" }
     if containerNames.contains("mp4") { return "mp4" }
     let candidate = containerNames.first ?? ""

@@ -25,12 +25,11 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
                     L10n.nextChapter,
                     systemImage: VideoPlayerActionButton.nextChapter.systemImage
                 ) {
-                    guard let start = supplement.nextChapterStart(after: mediaSession.seconds) else { return }
+                    guard let chapter = supplement.nextChapter(after: mediaSession.seconds) else { return }
 
-                    mediaSession.seek(to: start)
-                    mediaSession.setPlaybackRequestStatus(status: .playing)
+                    mediaSession.selectChapter(chapter)
                 }
-                .disabled(supplement.nextChapterStart(after: mediaSession.seconds) == nil)
+                .disabled(supplement.nextChapter(after: mediaSession.seconds) == nil)
             }
         }
     }

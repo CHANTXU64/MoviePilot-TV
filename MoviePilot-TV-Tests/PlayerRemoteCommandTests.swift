@@ -52,6 +52,28 @@ final class PlayerRemoteCommandTests: XCTestCase {
     XCTAssertFalse(ViewState.revealsProgressForItemLoading(from: .controls), "控制条已经显示，不收成只有进度条")
   }
 
+  /// 起播遮挡撤下后、控制条隐藏期间：加载立刻露出进度条，缓冲延迟后再露出；已开着面板或控制条时不强行切过去。
+  func testActivityProgressRevealRules() {
+    for activity: MediaSession.Activity? in [.loading, .buffering, .seeking, .switchingDisplay, nil] {
+      XCTAssertEqual(
+        ViewState.progressReveal(for: activity, from: .hidden, isStartupCovered: true), .none,
+        "起播遮挡还在时不提前在底下展开进度条")
+    }
+    XCTAssertEqual(ViewState.progressReveal(for: .loading, from: .hidden, isStartupCovered: false), .immediate)
+    XCTAssertEqual(ViewState.progressReveal(for: .buffering, from: .hidden, isStartupCovered: false), .delayed)
+    XCTAssertEqual(ViewState.progressReveal(for: .seeking, from: .hidden, isStartupCovered: false), .none)
+    XCTAssertEqual(ViewState.progressReveal(for: .switchingDisplay, from: .hidden, isStartupCovered: false), .none)
+    XCTAssertEqual(ViewState.progressReveal(for: nil, from: .hidden, isStartupCovered: false), .none)
+
+    for presentation: ViewState.Presentation in [.progress, .controls, .supplement("Info")] {
+      for activity: MediaSession.Activity? in [.loading, .buffering, .seeking, nil] {
+        XCTAssertEqual(
+          ViewState.progressReveal(for: activity, from: presentation, isStartupCovered: false), .none,
+          "进度条、控制条或补充面板已打开时不强行切换展示形态")
+      }
+    }
+  }
+
   // MARK: 播放/暂停键、触控板中央
 
   func testPlayPauseWhileWatchingPausesAtOnceAndShowsControls() {

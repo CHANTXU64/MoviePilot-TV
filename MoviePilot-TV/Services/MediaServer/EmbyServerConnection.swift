@@ -108,24 +108,31 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   }
 
   /// 声明任何视频都可以直接播放（播放器直连原文件），并关闭重新封装和转码，Emby 不会为此启动转码任务。
-  func prepareStream(for item: ServerMediaItem, preferredSourceID: String?) async throws -> PreparedStream {
+  func prepareStream(for item: ServerMediaItem, version: PlaybackVersionPolicy.Preference) async throws -> PreparedStream {
     let info = try await perform(.readPlaybackInfo) { try await client.playbackInfo(itemID: item.id, userID: userID) }
     if let code = info.errorCode, !code.isEmpty, info.mediaSources.isEmpty {
       throw PlaybackError.server("媒体服务器“\(serverName)”拒绝播放：\(code)")
     }
     let selection: EmbyDirectPlay.Selection
     let result: Result<EmbyDirectPlay.Selection, PlaybackUnsupported>
-    if let preferredSourceID {
-      guard let requested = info.mediaSources.first(where: { $0.id == preferredSourceID }) else {
+    switch version {
+    case .manual(let id):
+      let matches = info.mediaSources.filter { $0.id == id }
+      guard matches.count == 1, let requested = matches.first else {
         throw PlaybackError.server("所选版本已不可用，请重新选择版本")
       }
       result = EmbyDirectPlay.evaluate(requested)
-    } else {
+    case .remembered(let id):
+      result = EmbyDirectPlay.select(from: info.mediaSources, rememberedSourceID: id)
+    case .automatic:
       result = EmbyDirectPlay.select(from: info.mediaSources)
     }
     switch result {
     case .success(let value): selection = value
     case .failure(let reason): throw PlaybackError.unsupported(reason)
+    }
+    if selection.source.isUnresolvedSTRM {
+      Logger.info("[Playback] Emby 尚未读到 STRM 的媒体信息，尝试由服务器取流")
     }
     let streamURL = try await perform(.readPlaybackInfo) {
       try client.directStreamURL(itemID: item.id, selection: selection, playSessionID: info.playSessionID)
@@ -152,7 +159,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
         kind: .embyDirect,
         payload: PlaybackPayload(
           media: .url(streamURL), externalSubtitles: externalSubtitles(selectedSubtitles))),
-      fallbacks: [])
+      fallbacks: [], versionPreference: version)
   }
 
   /// 外挂字幕在服务器流列表里的位置、流本身和已经解析好的交付地址。

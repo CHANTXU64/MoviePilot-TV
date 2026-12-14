@@ -134,6 +134,7 @@ enum PlaybackError: LocalizedError, Equatable {
 struct PreparedPlayback {
   let connection: any MediaServerConnection
   let stream: PreparedStream
+  private let fallbackDuration: Double?
   /// 按集播放时有：上一集、下一集从它往前后找。
   var episode: QueuedEpisode?
   /// 电影或所属剧的 TMDB 编号。直接播放服务器文件时可能没有队列。
@@ -147,6 +148,22 @@ struct PreparedPlayback {
   ) {
     self.connection = connection
     self.stream = stream
+    // Emby 默认不探测光盘源的片长，条目时长只对应同条目里的另一个版本。选了没有片长的光盘源时
+    // 按片长未知处理，不借用别的版本或条目的时长，避免续播点被当成看完。BDMV / DVD 文件夹同样算光盘源。
+    let unprobedDisc = stream.source.isOpticalDisc && (stream.source.runtimeSeconds ?? 0) <= 0
+    // 剧集列表可能不带版本。起播时已有完整的可播版本，按和详情页相同的规则判断条目时长是不是花絮的
+    // （`PlaybackVersionPolicy.itemRuntimeUse`）；所选版本有片长时用不到这个回退值。
+    if unprobedDisc {
+      fallbackDuration = nil
+    } else if let duration = stream.item.runtimeSeconds,
+      PlaybackVersionPolicy.itemRuntimeUse(
+        duration, selected: stream.source.runtimeSeconds,
+        in: stream.sources.map { ($0.runtimeSeconds, $0.versionHint, $0.isDirectlyPlayable) }) != .item
+    {
+      fallbackDuration = nil
+    } else {
+      fallbackDuration = stream.item.runtimeSeconds
+    }
     self.episode = episode
     self.moviePilot = moviePilot
   }
@@ -174,7 +191,7 @@ struct PreparedPlayback {
   /// 所播文件的时长（秒），见 `PlaybackDuration`。`playerSeconds` 是播放器读到的时长，还没读到时传 nil。
   func durationSeconds(playerSeconds: Double?) -> Double? {
     PlaybackDuration.seconds(
-      player: playerSeconds, source: stream.source.runtimeSeconds, item: item.runtimeSeconds)
+      player: playerSeconds, source: stream.source.runtimeSeconds, item: fallbackDuration)
   }
 }
 
@@ -890,7 +907,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   private func start(_ prepared: PreparedPlayback, at position: Double, requested: ContinuousClock.Instant) {
     let session = PlaybackSession(
       prepared: prepared, startPosition: position, reporter: reporter,
-      trackStore: TrackMemoryStore(profile: apiService?.profileKey), startup: PlaybackStartup(requested: requested))
+      trackStore: TrackMemoryStore(profile: apiService?.profileKey), versionStore: scope.versionStore,
+      startup: PlaybackStartup(requested: requested))
     session.episodeQueue = self
     session.onFailure = { [weak self, weak session] message in
       guard let self, let session else { return }
@@ -937,7 +955,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           outcome = .success(
             try await coordinator.scope.run {
               try await PlaybackPreparation.prepare(
-                item, on: connection, preferredSourceID: mediaSourceID, episode: queued)
+                item, on: connection, scope: coordinator.scope, preferredSourceID: mediaSourceID, episode: queued)
             })
         }
       } catch {

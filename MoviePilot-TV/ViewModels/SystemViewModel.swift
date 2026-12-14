@@ -423,9 +423,17 @@ class SystemViewModel: ObservableObject {
     TrackMemoryStore(profile: trackProfile).settings = trackSettings
   }
 
-  func clearTrackMemory(for snapshot: APIServiceSessionSnapshot) {
+  enum PlaybackMemory: String {
+    case tracks = "清除选轨记忆"
+    case versions = "清除选版记忆"
+  }
+
+  func clearPlaybackMemory(_ memory: PlaybackMemory, for snapshot: APIServiceSessionSnapshot) {
     guard apiService.isSessionUnchanged(from: snapshot), let trackProfile, trackProfile == apiService.profileKey else { return }
-    TrackMemoryStore(profile: trackProfile).clear()
+    switch memory {
+    case .tracks: TrackMemoryStore(profile: trackProfile).clear()
+    case .versions: PlaybackVersionStore(profile: trackProfile).clear()
+    }
   }
 
   private func reloadTrackSettings() {
@@ -451,7 +459,7 @@ class SystemViewModel: ObservableObject {
     case upscalesFullHDVideo
     /// 无损环绕声。同样只作用于应用内播放器。
     case losslessSurroundAudio
-    case audioLanguage, subtitleLanguage, subtitleMode, clearTrackMemory
+    case audioLanguage, subtitleLanguage, subtitleMode, clearTrackMemory, clearVersionMemory
   }
 
   var playbackSettingRows: [PlaybackSettingRow] {
@@ -466,7 +474,7 @@ class SystemViewModel: ObservableObject {
     guard inAppPlaybackEnabled else { return [.inAppPlayback] }
     return [
       .inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio,
-      .audioLanguage, .subtitleLanguage, .subtitleMode, .clearTrackMemory,
+      .audioLanguage, .subtitleLanguage, .subtitleMode, .clearTrackMemory, .clearVersionMemory,
     ]
   }
 

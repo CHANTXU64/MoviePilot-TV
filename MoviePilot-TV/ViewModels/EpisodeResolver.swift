@@ -1156,7 +1156,7 @@ final class EpisodeResolver {
           file: fromIndex ? candidate : nil, tmdbEpisodeID: tmdbEpisodeID, basis: confirmedBy[candidate.id],
           airDateReference: rechecksAirDate[candidate.id])
         switch ServerEpisodeIndex.admit(fresh, as: judgement) {
-        case .same: return .prepared(try await PlaybackPreparation.prepare(fresh, on: connection, episode: episode))
+        case .same: return .prepared(try await PlaybackPreparation.prepare(fresh, on: connection, scope: scope, episode: episode))
         case .airDateDiffers: return .airDateDiffers
         case .changed: return .stale
         case .lostEpisodeID: return .missingEpisodeID
@@ -1191,7 +1191,7 @@ final class EpisodeResolver {
     return attempt
   }
 
-  /// 播放中换到另一集：先试要求的条目；它已经不在、对不上、没有编号要按集索引核对、读取失败或不能直连（比如远程链接）时，
+  /// 播放中换到另一集：先试要求的条目；它已经不在、对不上、没有编号要按集索引核对、读取失败或不能直连时，
   /// 才读集索引，试同一集在这台服务器上的其他条目（要求的条目过时了就重读集索引）。
   /// 都没播成时：有读取失败或不能直连就报它；否则按集索引说明（没读全时说是哪一步失败，见 `ServerEpisodeIndex.availability`）。
   func prepareSwitchedEpisode(

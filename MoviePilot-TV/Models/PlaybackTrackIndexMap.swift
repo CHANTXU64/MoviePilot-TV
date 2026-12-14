@@ -25,7 +25,7 @@ nonisolated struct TrackFeatures: Codable, Equatable, Sendable {
   init(_ track: ServerTrack) {
     self.init(PlayerTrack(
       id: 0, title: track.title, language: track.language, codec: track.codec ?? "",
-      isForced: track.isForced, isHearingImpaired: track.isHearingImpaired, channels: track.channels))
+      isForced: track.isForced ?? false, isHearingImpaired: track.isHearingImpaired ?? false, channels: track.channels))
   }
 
   static func language(_ tag: String?, title: String? = nil) -> String? {
@@ -80,7 +80,15 @@ nonisolated struct TrackFeatures: Codable, Equatable, Sendable {
       || (other.language == "zh" && language?.hasPrefix("zh-") == true)
   }
 
-  /// 仅比较服务器轨道与引擎轨道双方都能提供的字段（Emby 不给解说、口述影像标记；任一方缺声道数时不排斥）。
+  /// 编号吻合且语言、编码双向唯一时允许字段缺失，双方都提供的元数据必须一致。
+  func acceptsCandidate(_ actual: Self, declaredBy track: ServerTrack) -> Bool {
+    (channels == nil || actual.channels == nil || channels == actual.channels)
+      && (title == nil || actual.title == nil || title == actual.title)
+      && (track.isForced == nil || forced == actual.forced)
+      && (track.isHearingImpaired == nil || hearingImpaired == actual.hearingImpaired)
+  }
+
+  /// 无法依赖候选编号时，标题和标记也要吻合。Emby 不给解说、口述影像标记。
   func matchesServerTrack(_ other: Self) -> Bool {
     let channelsCompatible = channels == nil || other.channels == nil || channels == other.channels
     return corresponds(to: other) && channelsCompatible && title == other.title
@@ -139,6 +147,7 @@ nonisolated struct PlaybackTrackIndexMap: Equatable, Sendable {
       let matches = player.filter { feature.corresponds(to: $0.1) }
       let candidate = candidate(index, in: source, kind: kind)
       if matches.count == 1, let (target, actual) = matches.first, target.id == candidate,
+        feature.acceptsCandidate(actual, declaredBy: track),
         server.filter({ actual.corresponds(to: $0.1) }).count == 1
       {
         result[index] = target.id

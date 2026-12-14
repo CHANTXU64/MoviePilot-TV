@@ -11,7 +11,7 @@ enum PlaybackPreparation {
   ) async throws -> PreparedPlayback {
     let item = try await scope.run { try await playableItem(requested, on: connection) }
     async let moviePilot = PlaybackMetadataLookup.metadata(for: item, media: media, on: connection, scope: scope)
-    let stream = try await connection.prepareStream(for: item, preferredSourceID: nil)
+    let stream = try await prepareStream(for: item, on: connection, scope: scope)
     let resolved = await moviePilot
     var prepared = PreparedPlayback(connection: connection, stream: stream, moviePilot: resolved?.metadata)
     let type = item.kind == .movie ? "电影" : "电视剧"
@@ -23,14 +23,25 @@ enum PlaybackPreparation {
 
   /// 按集播放（`episode` 不为 nil）时条目信息来自集列表；换版本时由调用方沿用原来的。
   static func prepare(
-    _ requested: ServerMediaItem, on connection: any MediaServerConnection, preferredSourceID: String? = nil,
-    episode: QueuedEpisode? = nil
+    _ requested: ServerMediaItem, on connection: any MediaServerConnection, scope: PlaybackScope,
+    preferredSourceID: String? = nil, episode: QueuedEpisode? = nil
   ) async throws -> PreparedPlayback {
     let item = try await playableItem(requested, on: connection)
-    let stream = try await connection.prepareStream(for: item, preferredSourceID: preferredSourceID)
+    let stream = try await prepareStream(for: item, on: connection, scope: scope, preferredSourceID: preferredSourceID)
     return PreparedPlayback(
       connection: connection, stream: stream, episode: episode,
       moviePilot: episode.map(PlaybackMetadataLookup.metadata(for:)))
+  }
+
+  /// 整剧已解析到实际单集，多个媒体库副本也已选定本次要试的条目。
+  private static func prepareStream(
+    for item: ServerMediaItem, on connection: any MediaServerConnection, scope: PlaybackScope,
+    preferredSourceID: String? = nil
+  ) async throws -> PreparedStream {
+    try scope.check()
+    let file = ServerFileRef(server: connection.serverName, itemID: item.id)
+    let version = preferredSourceID.map(PlaybackVersionPolicy.Preference.manual) ?? scope.versionStore.preference(for: file)
+    return try await connection.prepareStream(for: item, version: version)
   }
 
   /// 电影、单集直接播；整部剧接着看到的那一集播（不带集列表上下文，没有上一集、下一集）。

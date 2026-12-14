@@ -2,6 +2,13 @@ import Foundation
 
 /// 只比较同一条目可播放的版本。片长差异可用于提示，改变播放和观看记录则需要明确标注。
 nonisolated enum PlaybackVersionPolicy {
+  /// 当次指定的版本必须命中，历史选择仅在仍可播放且属于正片时优先。
+  enum Preference: Equatable, Sendable {
+    case automatic
+    case remembered(String)
+    case manual(String)
+  }
+
   enum Hint: Sendable {
     case ordinary, part, extra
 
@@ -10,11 +17,18 @@ nonisolated enum PlaybackVersionPolicy {
       let file = path?.split(whereSeparator: { $0 == "?" || $0 == "#" }).first?
         .split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init)
       let labels = [name, file].compactMap { $0?.lowercased() }
-      if ["iso", "bluray", "dvd"].contains(container?.lowercased() ?? "") || file?.lowercased().hasSuffix(".iso") == true
-        || labels.contains(where: { $0.range(of: Self.partPattern, options: .regularExpression) != nil }) {
+      let hasPartLabel = labels.contains { $0.range(of: Self.partPattern, options: .regularExpression) != nil }
+      let hasExtraLabel = labels.contains { $0.range(of: Self.extraPattern, options: .regularExpression) != nil }
+      let isDiscContainer = ServerMediaSource.isOpticalDiscContainer(container)
+        || file?.lowercased().hasSuffix(".iso") == true
+      // 明确标注的附加内容优先于容器：原盘本身也可能只是一个花絮。分卷标记仍排在它前面，
+      // 保留多碟原盘不按短片长判为花絮的防误判。
+      if hasPartLabel {
         self = .part
-      } else if labels.contains(where: { $0.range(of: Self.extraPattern, options: .regularExpression) != nil }) {
+      } else if hasExtraLabel {
         self = .extra
+      } else if isDiscContainer {
+        self = .part
       } else {
         self = .ordinary
       }
@@ -53,7 +67,89 @@ nonisolated enum PlaybackVersionPolicy {
     return Array(zip(playable, roles))
   }
 
+  /// 即使同片长的普通版本不可播，条目时长也可能来自它。只有可播版本能作为判定花絮的参照。
+  static func isExtraRuntime(_ seconds: Double, in versions: [(seconds: Double?, hint: Hint, playable: Bool)]) -> Bool {
+    guard !versions.contains(where: { $0.seconds == seconds && $0.hint != .extra }) else { return false }
+    let playable = versions.filter(\.playable).map { (seconds: $0.seconds, hint: $0.hint) }
+    return zip(playable, roles(playable)).contains { version, role in version.seconds == seconds && role == .extra }
+  }
+
+  /// 条目时长能不能当作所选版本的片长。
+  enum ItemRuntimeUse: Equatable {
+    /// 照常用条目时长。
+    case item
+    /// 条目时长是花絮的，改用所选版本自己的片长。
+    case selected
+    /// 条目时长是花絮的，所选版本又没有片长：按片长未知处理。
+    case unknown
+  }
+
+  /// 条目时长只对上明确标注的花絮版本时，它不是正片时长：所选版本没有片长时按未知处理，不借用花絮的时长；
+  /// 所选版本有片长、且花絮明确短于正片（见 `isExtraRuntime`）时改用所选版本的片长。条目时长对上普通版本，
+  /// 或哪个版本都对不上（如只有一个没探测片长的 STRM，条目时长来自 TMDB），照常使用。
+  /// 两种情况有意不对称：所选版本没有片长时，条目时长只对上花絮就不用它，花絮可不可播都算——借错会把续播点
+  /// 判成看完、从头播，不借只是少一条进度条；所选版本有片长时才按 `isExtraRuntime` 只拿可播版本作参照。
+  /// 详情页、继续观看（条目解码时）和起播（`PreparedPlayback`）共用这一条。
+  static func itemRuntimeUse(
+    _ seconds: Double, selected: Double?, in versions: [(seconds: Double?, hint: Hint, playable: Bool)]
+  ) -> ItemRuntimeUse {
+    let matching = versions.filter { $0.seconds == seconds }
+    guard !matching.isEmpty, matching.allSatisfy({ $0.hint == .extra }) else { return .item }
+    guard let selected, selected.isFinite, selected > 0 else { return .unknown }
+    return isExtraRuntime(seconds, in: versions) ? .selected : .item
+  }
+
   static func lengthText(seconds: Double) -> String {
     seconds < 60 ? "不到 1 分钟" : "\(Int((seconds / 60).rounded())) 分钟"
+  }
+}
+
+/// 版本编号只在一台服务器上的一个条目内有效。电影、各集和各媒体库副本分别记忆。
+@MainActor
+struct PlaybackVersionStore {
+  private struct Entry: Codable {
+    let file: ServerFileRef
+    let sourceID: String
+  }
+
+  private let defaults: UserDefaults
+  private let key: String?
+  private let limit: Int
+
+  init(profile: String?, defaults: UserDefaults = .standard, limit: Int = 200) {
+    self.defaults = defaults
+    key = profile?.nilIfBlank.map { "playback.versionMemory.\($0)" }
+    self.limit = limit
+  }
+
+  private var entries: [Entry] {
+    guard let key, let data = defaults.data(forKey: key) else { return [] }
+    return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
+  }
+
+  func preference(for file: ServerFileRef) -> PlaybackVersionPolicy.Preference {
+    guard let entry = entries.last(where: { $0.file == file }) else { return .automatic }
+    return .remembered(entry.sourceID)
+  }
+
+  /// 只保留最近手动选过的条目。重播、自动回退都不改变顺序。
+  func remember(_ sourceID: String, for file: ServerFileRef) {
+    guard let key, file.server.nilIfBlank != nil, file.itemID.nilIfBlank != nil, sourceID.nilIfBlank != nil else { return }
+    var list = entries.filter { $0.file != file }
+    list.append(Entry(file: file, sourceID: sourceID))
+    defaults.set(try? JSONEncoder().encode(list.suffix(limit)), forKey: key)
+  }
+
+  /// 已记版本首帧前失败时，避免下次仍被同一坏源挡住。只移除当时命中的记录。
+  func forget(_ sourceID: String, for file: ServerFileRef) {
+    guard let key else { return }
+    var list = entries
+    guard let index = list.firstIndex(where: { $0.file == file && $0.sourceID == sourceID }) else { return }
+    list.remove(at: index)
+    defaults.set(try? JSONEncoder().encode(list), forKey: key)
+  }
+
+  func clear() {
+    if let key { defaults.removeObject(forKey: key) }
   }
 }

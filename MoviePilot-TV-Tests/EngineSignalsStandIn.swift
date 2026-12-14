@@ -6,7 +6,7 @@ import Foundation
 
 @testable import MoviePilot_TV
 
-/// 播放器跟随的引擎发布值（状态、会话就绪、解码方式、文件里的章节、缓冲百分比）的替身。
+/// 播放器跟随的引擎发布值（状态、会话就绪、跳转、解码方式、文件里的章节、缓冲百分比）的替身。
 /// 测试里真实引擎打不开测试地址，读不到文件，也到不了就绪；替身和引擎一样用 `@Published`（赋值前发出新值），
 /// 按引擎的赋值顺序发值，经 `AetherPlayer` 生产代码里的同一套订阅进入播放器，再由播放器的事件交给播放界面。
 /// 需要界面在两步之间处理事件的，测试分步调用并在中间等待。
@@ -17,16 +17,24 @@ final class EngineSignalsStandIn {
 
   @Published private(set) var state: PlaybackState = .idle
   @Published private(set) var isSessionReady = false
+  @Published var isSeeking = false
   @Published private(set) var videoRoute: VideoRoute = .none
+  @Published var activeAudioTrackIndex: Int?
   @Published private(set) var mediaChapters: [ServerChapter] = []
+  @Published var discChapters: [ServerChapter] = []
+  @Published var discTitles: [PlayerDiscTitle] = []
+  @Published var selectedDiscTitleID: Int?
   /// 缓冲百分比。缓冲中 `isBuffering` 和时钟都不变，控制条的圆环只靠这个发布值刷新。
   @Published var rebufferProgress: RebufferProgress?
 
   var signals: AetherPlayer.EngineSignals {
     AetherPlayer.EngineSignals(
       state: $state.eraseToAnyPublisher(), isSessionReady: $isSessionReady.eraseToAnyPublisher(),
-      videoRoute: $videoRoute.eraseToAnyPublisher(), mediaChapters: $mediaChapters.eraseToAnyPublisher(),
-      rebufferProgress: $rebufferProgress.eraseToAnyPublisher())
+      isSeeking: $isSeeking.eraseToAnyPublisher(), videoRoute: $videoRoute.eraseToAnyPublisher(),
+      activeAudioTrackIndex: $activeAudioTrackIndex.eraseToAnyPublisher(),
+      mediaChapters: $mediaChapters.eraseToAnyPublisher(),
+      discChapters: $discChapters.eraseToAnyPublisher(), discTitles: $discTitles.eraseToAnyPublisher(),
+      selectedDiscTitleID: $selectedDiscTitleID.eraseToAnyPublisher(), rebufferProgress: $rebufferProgress.eraseToAnyPublisher())
   }
 
   /// 首次起播（自动播放）：定下解码方式并发布换算好的章节，会话就绪，然后开始播放。
@@ -62,6 +70,14 @@ final class EngineSignalsStandIn {
   func becomeReadyPaused() {
     isSessionReady = true
     state = .paused
+  }
+
+  /// 换音轨等内部重建（`stopInternal` 不清章节）：进入 `.loading`，会话不就绪、解码方式回到 `.none`、激活音轨清空。
+  func beginAudioReload() {
+    state = .loading
+    isSessionReady = false
+    videoRoute = .none
+    activeAudioTrackIndex = nil
   }
 
   /// 换音轨等内部重建（`stopInternal` 不清章节）：会话不就绪、解码方式回到 `.none`，章节留着上次的。

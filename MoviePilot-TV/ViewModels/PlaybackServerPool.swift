@@ -11,6 +11,7 @@ final class PlaybackScope {
 
   nonisolated deinit {}
 
+  var versionStore: PlaybackVersionStore { PlaybackVersionStore(profile: apiService?.profileKey) }
   var isActive: Bool { apiService != nil }
   var canContinue: Bool { isActive && !Task.isCancelled }
 

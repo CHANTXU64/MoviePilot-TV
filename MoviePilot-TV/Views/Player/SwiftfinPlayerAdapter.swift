@@ -59,6 +59,8 @@ enum VideoPlayerDefaults {
   /// 控制条显示多久后自动收起；只显示进度条（跳转、轻触触控板）时更短。
   static let controlsAutoHideInterval: TimeInterval = 5
   static let progressAutoHideInterval: TimeInterval = 2
+  /// 播中缓冲自动露出进度条与慢跳转显示加载转圈前的延迟，避免短暂抖动或本地短跳转闪烁。
+  static let activityIndicatorDelay: Duration = .milliseconds(500)
   static let playbackRates: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
   /// 控制条收起后再按 Menu 是否先确认再退出。
   static let confirmClose = false
@@ -164,6 +166,7 @@ final class MediaSession {
   struct PlaybackState: Equatable {
     var isReady = false
     var isSeekable = false
+    var isSeeking = false
     var isBuffering = false
     /// 缓冲已走到恢复阈值的百分比（0…1）；引擎量不出目标的路径为 nil。
     var rebufferFraction: Double?
@@ -196,7 +199,11 @@ final class MediaSession {
   /// 播放器报告的播放位置，变化满 `positionPublishStep` 才更新（见 `publishPosition`）。只有进度条和时间读它。
   private var observedPosition: Duration = .zero
   /// 界面显示的跳转目标；播放器完成跳转后清空。
-  private var pendingSeek: Duration?
+  private struct SeekTarget: Equatable {
+    let position: Duration
+    let discChapterID: Int?
+  }
+  private var pendingSeek: SeekTarget?
   private(set) var isStopped = false
   /// 播放界面出现后才起播。
   private var hasStarted = false
@@ -206,6 +213,7 @@ final class MediaSession {
   private(set) var startupCover: StartupCover? = .loading
 
   @ObservationIgnored private let playerAdapter: AetherPlayerAdapter
+  @ObservationIgnored private let startupTiming: DisplayModeGate.Timing
   @ObservationIgnored private let onExit: Exit
   @ObservationIgnored private let onSwitchItem: SwitchItem
   @ObservationIgnored private var pendingPlaybackStatus: PlaybackRequestStatus?
@@ -224,10 +232,12 @@ final class MediaSession {
 
   init(
     session: PlaybackSession,
+    startupTiming: DisplayModeGate.Timing = DisplayModeGate.Timing(),
     onExit: @escaping Exit,
     onSwitchItem: @escaping SwitchItem
   ) {
     self.session = session
+    self.startupTiming = startupTiming
     self.onExit = onExit
     self.onSwitchItem = onSwitchItem
     let player = session.makePlayer()
@@ -260,7 +270,8 @@ final class MediaSession {
   var chapters: PlaybackChapterList {
     guard let playbackItem else { return .chapters([]) }
     switch PlaybackChapters.resolve(
-      server: playbackItem.serverChapters, embedded: embeddedChapters, durationSeconds: runtime?.seconds)
+      server: session.isPlayingSecondaryTitle ? [] : playbackItem.serverChapters,
+      embedded: embeddedChapters, durationSeconds: runtime?.seconds)
     {
     case .waitingForPlayer:
       return .loading
@@ -279,7 +290,7 @@ final class MediaSession {
 
   /// 当前显示的播放位置：有未完成的跳转时是跳转目标。
   var seconds: Duration {
-    pendingSeek ?? observedPosition
+    pendingSeek?.position ?? observedPosition
   }
 
   var isSeeking: Bool { pendingSeek != nil }
@@ -299,7 +310,7 @@ final class MediaSession {
     case .error, .stopped: return nil
     case .preparing, .playback: break
     }
-    if pendingSeek != nil || enginePlayer.isSeeking { return .seeking }
+    if pendingSeek != nil || playbackState.isSeeking { return .seeking }
     return playbackState.isBuffering ? .buffering : nil
   }
 
@@ -353,9 +364,11 @@ final class MediaSession {
     guard startupCover != nil else { return }
     startupCover = .loading
     let display = DisplayModeGate.currentDisplay
+    let timing = startupTiming
     displayTask = Task { [weak self] in
       await DisplayModeGate.wait(
         for: display,
+        timing: timing,
         show: { [weak self] cover in self?.startupCover = cover },
         isPlayerSettled: { [weak self] in
           guard let self else { return true }
@@ -518,19 +531,39 @@ final class MediaSession {
     }
   }
 
+  func selectChapter(_ chapter: ChapterInfo.FullInfo) {
+    guard seek(to: chapter.startSeconds, discChapterID: chapter.chapterInfo.discChapterID) else { return }
+    setPlaybackRequestStatus(status: .playing)
+  }
+
+  func selectDiscTitle(_ id: Int) {
+    guard canControlPlayback, !isSeeking, session.selectDiscTitle(id) else { return }
+    playbackItem?.resetSubtitleSelection()
+    embeddedChapters = nil
+    pendingPlaybackStatus = nil
+    playbackRequestStatus = .playing
+    commandError = nil
+    refreshPlaybackState()
+  }
+
   func togglePlayPause() {
     guard canControlPlayback else { return }
     setPlaybackRequestStatus(status: playbackRequestStatus == .playing ? .paused : .playing)
   }
 
   @discardableResult
-  func seek(to position: Duration) -> Bool {
+  func seek(to position: Duration, discChapterID: Int? = nil) -> Bool {
     guard canSeek else { return false }
     let limit = runtime
     let target = max(.zero, limit.map { min(position, $0) } ?? position)
     commandError = nil
-    guard target != seconds else { return true }
-    pendingSeek = target
+    let next = SeekTarget(position: target, discChapterID: discChapterID)
+    if let pendingSeek {
+      guard pendingSeek != next else { return true }
+    } else if discChapterID == nil, target == observedPosition {
+      return true
+    }
+    pendingSeek = next
     if seekTask == nil {
       seekTask = Task { [weak self] in await self?.performPendingSeeks() }
     }
@@ -556,7 +589,7 @@ final class MediaSession {
         resumeAfterSeek(landed: true)
         return
       }
-      let succeeded = await enginePlayer.seek(to: target.seconds)
+      let succeeded = await enginePlayer.seek(to: target.position.seconds, discChapterID: target.discChapterID)
       guard !Task.isCancelled, !isStopped else { return }
       if pendingSeek == target {
         pendingSeek = nil
@@ -675,6 +708,7 @@ final class MediaSession {
     let next = PlaybackState(
       isReady: hasStarted && enginePlayer.isPlaybackReady,
       isSeekable: enginePlayer.isSeekable || enginePlayer.status == .ended,
+      isSeeking: enginePlayer.isSeeking,
       isBuffering: enginePlayer.isBuffering,
       rebufferFraction: enginePlayer.isBuffering ? enginePlayer.rebufferFraction : nil,
       duration: duration.isFinite && duration > 0 ? .milliseconds(Int64(duration * 1000)) : nil)
@@ -767,6 +801,14 @@ final class MediaPlayerItem {
     configuration.startSeconds = .milliseconds(Int64(startSeconds * 1000))
     configuration.selectMediaSource(id: source.id)
     self.configuration = configuration
+  }
+
+  var discTitles: [PlayerDiscTitle] { player.discTitles }
+  var selectedDiscTitleID: Int? { player.displayedDiscTitleID ?? player.selectedDiscTitleID }
+
+  func resetSubtitleSelection() {
+    disabledSubtitleTrackIndex = nil
+    subtitleOffset = .zero
   }
 
   private var canSelectTracks: Bool { player.isPlaybackReady }
