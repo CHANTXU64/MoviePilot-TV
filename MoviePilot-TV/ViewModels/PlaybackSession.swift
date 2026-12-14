@@ -199,8 +199,7 @@ final class PlaybackSession: Identifiable {
   @discardableResult
   private func restoreClampedMainTitleIfNeeded() -> Bool {
     guard isItemLoaded, let disc = mainProgress.disc, !disc.loadedAsMain, let player,
-      player.isLoadReturned || player.isPlaybackReady,
-      player.selectedDiscTitleID == disc.mainID
+      player.settledDiscTitleID == disc.mainID
     else { return false }
     loadDiscTitle(disc.mainID, asMain: true, on: player)
     return true
@@ -215,8 +214,8 @@ final class PlaybackSession: Identifiable {
   private func correctStartOvershootIfNeeded() -> Bool {
     guard !isStopped, isItemLoaded, let player,
       (prepared.stream.source.runtimeSeconds ?? 0) <= 0,
-      player.isLoadReturned || player.isPlaybackReady,
-      mainProgress.startOvershoots(duration: player.duration)
+      let duration = player.settledDuration,
+      mainProgress.startOvershoots(duration: duration)
     else { return false }
     Logger.info("[Playback] 起播位置超出实际片长，从头播放")
     mainProgress.restartFromBeginning()
