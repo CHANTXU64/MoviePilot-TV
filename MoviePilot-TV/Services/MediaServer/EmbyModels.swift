@@ -877,15 +877,18 @@ nonisolated enum EmbyDirectPlay {
 
   typealias Unsupported = PlaybackUnsupported
 
-  /// 是否属于花絮按全部可播版本判断。用自动选中的正片时长替换，未探测的原盘保留未知。
+  /// 条目时长归不归自动选中的版本，规则见 `PlaybackVersionPolicy.itemRuntimeUse`：
+  /// 是花絮的时长时换成选中版本的片长，选中版本没有片长（如未探测的原盘）时保留未知。
   static func mainRuntime(for ticks: Int64, in sources: [EmbyMediaSource]) -> Int64? {
-    guard sources.contains(where: { $0.runTimeTicks == ticks && $0.versionHint == .extra }),
-      PlaybackVersionPolicy.isExtraRuntime(EmbyTicks.seconds(ticks), in: sources.map {
-        ($0.runTimeTicks.map(EmbyTicks.seconds), $0.versionHint, (try? evaluate($0).get()) != nil)
-      })
-    else { return ticks }
-    guard let duration = try? choose(from: sources).get().selection.source.runTimeTicks, duration > 0 else { return nil }
-    return duration
+    let selected = try? choose(from: sources).get().selection.source.runTimeTicks
+    let use = PlaybackVersionPolicy.itemRuntimeUse(
+      EmbyTicks.seconds(ticks), selected: selected.map(EmbyTicks.seconds),
+      in: sources.map { ($0.runTimeTicks.map(EmbyTicks.seconds), $0.versionHint, (try? evaluate($0).get()) != nil) })
+    switch use {
+    case .item: return ticks
+    case .selected: return selected
+    case .unknown: return nil
+    }
   }
 
   /// 自动播放跳过已确认的附加内容，再在同一剪辑内优先硬解。手动指定的版本直接走 evaluate。

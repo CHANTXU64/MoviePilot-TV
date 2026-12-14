@@ -151,13 +151,14 @@ struct PreparedPlayback {
     // Emby 默认不探测光盘源的片长，条目时长只对应同条目里的另一个版本。选了没有片长的光盘源时
     // 按片长未知处理，不借用别的版本或条目的时长，避免续播点被当成看完。BDMV / DVD 文件夹同样算光盘源。
     let unprobedDisc = stream.source.isOpticalDisc && (stream.source.runtimeSeconds ?? 0) <= 0
-    // 剧集列表可能不带版本。起播时已有完整的可播版本，未探测的片源不能沿用花絮时长。
+    // 剧集列表可能不带版本。起播时已有完整的可播版本，按和详情页相同的规则判断条目时长是不是花絮的
+    // （`PlaybackVersionPolicy.itemRuntimeUse`）；所选版本有片长时用不到这个回退值。
     if unprobedDisc {
       fallbackDuration = nil
     } else if let duration = stream.item.runtimeSeconds,
-      PlaybackVersionPolicy.isExtraRuntime(duration, in: stream.sources.map {
-        ($0.runtimeSeconds, $0.versionHint, $0.isDirectlyPlayable)
-      })
+      PlaybackVersionPolicy.itemRuntimeUse(
+        duration, selected: stream.source.runtimeSeconds,
+        in: stream.sources.map { ($0.runtimeSeconds, $0.versionHint, $0.isDirectlyPlayable) }) != .item
     {
       fallbackDuration = nil
     } else {

@@ -160,8 +160,8 @@ nonisolated enum PlaybackFailureMessage {
   static let playbackFailedGeneric = "播放器出错，无法播放该影片"
 
   /// 记住的版本首帧前失败、但这次不清记忆时补一句换版出口：播放器没打开，版本菜单也就用不了。
-  /// 只写是什么、去哪里操作；清除范围和后果由设置页的确认框说明。
-  static let rememberedVersionHint = "已记住的版本无法播放，可在「设置 → 播放」清除选版记忆"
+  /// 只写去哪里操作，接在失败原因后面保持一行；清除范围和后果由设置页的确认框说明。
+  static let rememberedVersionHint = "可在「设置 → 播放」清除选版记忆"
 
   static func withRememberedVersionHint(_ message: String) -> String {
     "\(message)；\(rememberedVersionHint)"
