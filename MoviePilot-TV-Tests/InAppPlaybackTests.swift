@@ -80,6 +80,25 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(versions.map(\.displayTitle), ["4K HDR", "1080p"])
   }
 
+  @MainActor
+  func testPlaybackVersionsPutConfirmedExtrasLastWithLength() {
+    let versions = MediaSession.versions(of: [
+      ServerMediaSource(id: "featurette", name: "1080p 花絮", runtimeSeconds: 12 * 60 + 20),
+      ServerMediaSource(id: "movie", name: "4K HDR", runtimeSeconds: 7200),
+      ServerMediaSource(id: "unknown", name: "720p"),
+      ServerMediaSource(id: "remote", name: "远程", unsupportedReason: .remoteSource, runtimeSeconds: 7200),
+    ])
+    XCTAssertEqual(versions.map(\.id), ["movie", "unknown", "featurette"], "短版本排到最后，读不到片长的不动")
+    XCTAssertEqual(versions.map(\.displayTitle), ["4K HDR", "720p", "1080p 花絮 · 12 分钟"])
+
+    let unnamed = MediaSession.versions(of: [
+      ServerMediaSource(id: "movie", runtimeSeconds: 7200), ServerMediaSource(id: "sample", runtimeSeconds: 20),
+      ServerMediaSource(id: "blank", name: "  ", runtimeSeconds: 740),
+    ])
+    XCTAssertEqual(
+      unnamed.map(\.displayTitle), [String.emptyDash, "不到 1 分钟", "12 分钟"], "没有版本名或版本名是空白时只显示片长")
+  }
+
   func testPrimaryIdentityDecidesWhenTheServerMisidentifiedAnotherSource() throws {
     // Emby 把 TVDB 刮成了别的条目（TMDB、IMDb 都对）：MoviePilot 按 TMDB 判断已入库，这里也按主身份认。
     let media = MediaInfo(
@@ -234,7 +253,7 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, AetherPlayer.subtitleOffsetLimit)
     let nextURL = try XCTUnwrap(URL(string: "http://127.0.0.1:1/next.mkv"))
     player.load(
-      PlaybackPayload(media: .url(nextURL)), startTime: nil, preferences: TrackSelectionPolicy.loadPreferences())
+      PlaybackPayload(media: .url(nextURL)), startTime: nil, selection: TrackSelectionPolicy())
     XCTAssertEqual(player.subtitles.delay, 0, accuracy: 0.0001)
     XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, 0, "载入新条目时关闭前向预读")
   }
@@ -602,6 +621,99 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(
       selected(source("mpeg2", video: "mpeg2video"), source("remote", video: "hevc", protocol: "Http")), "mpeg2",
       "远程链接不能播，不拿来顶替")
+  }
+
+  /// 片长不到正片一半，且版本名明确标注的花絮、预告、样片不自动播；剩下的再按硬件解码规则挑。
+  func testSelectSkipsMarkedExtrasShorterThanHalfTheLongestPlayableFeature() {
+    let minute: Int64 = 60 * 10_000_000
+    func source(
+      _ id: String, minutes: Int64?, video: String = "hevc", protocol sourceProtocol: String = "File"
+    ) -> EmbyMediaSource {
+      let streams = [
+        EmbyMediaStream(type: "Video", codec: video, profile: ["h264": "High", "hevc": "Main"][video], width: 3840, extendedVideoType: "None"),
+        EmbyMediaStream(type: "Audio", codec: "aac"),
+      ]
+      return EmbyMediaSource(
+        id: id, name: id, container: "mkv", protocol: sourceProtocol, mediaStreams: streams,
+        runTimeTicks: minutes.map { $0 * minute })
+    }
+    func selected(_ sources: EmbyMediaSource...) -> String? {
+      try? EmbyDirectPlay.select(from: sources).get().source.id
+    }
+
+    XCTAssertEqual(selected(source("featurette", minutes: 12), source("movie", minutes: 120)), "movie", "花絮排第一时播正片")
+    XCTAssertEqual(
+      selected(source("sample", minutes: 1), source("episode", minutes: 24)), "episode", "剧集的样片同样跳过")
+    XCTAssertEqual(
+      selected(
+        source("featurette", minutes: 12), source("av1", minutes: 120, video: "av1"), source("hevc", minutes: 120)),
+      "hevc", "跳过花絮后，正片要软件解码时照样换同一剪辑的硬件版本")
+    XCTAssertEqual(
+      selected(source("theatrical", minutes: 180), source("extended", minutes: 240)), "theatrical",
+      "加长版和院线版都是正片，不跳过")
+    XCTAssertEqual(
+      selected(source("unknown", minutes: nil), source("movie", minutes: 120)), "unknown", "读不到片长的版本不跳过")
+    XCTAssertEqual(
+      selected(source("featurette", minutes: 12), source("movie", minutes: 120, protocol: "Http")), "featurette",
+      "正片不能直连时只剩花絮，仍然播它")
+  }
+
+  @MainActor
+  func testVersionsRequireBothShortDurationAndExplicitExtraEvidence() throws {
+    let info = try decode(EmbyPlaybackInfo.self, #"""
+      {"MediaSources":[
+        {"Id":"sample","Name":"1080p","Container":"mkv","RunTimeTicks":7200000000},
+        {"Id":"extra","Name":"720p","Container":"mp4","Path":"/media/Film-trailer.mp4","RunTimeTicks":600000000},
+        {"Id":"part","Name":"DISC2/Bluray","Container":"bluray","RunTimeTicks":36246210000},
+        {"Id":"main","Name":"DISC1/Bluray","Container":"bluray","RunTimeTicks":109096763330},
+        {"Id":"unknown","Name":"预告片","Container":"mkv"},
+        {"Id":"iso","Name":"Trailer","Container":"iso","RunTimeTicks":1200000000}
+      ]}
+      """#)
+    let sources = info.mediaSources.map { $0.serverSource() }
+    XCTAssertEqual(try EmbyDirectPlay.select(from: info.mediaSources).get().source.id, "sample",
+      "不能按短片长或内部 ID 猜测身份")
+    XCTAssertEqual(PlaybackVersionPolicy.playable(sources).map(\.role),
+      [.short, .extra, .short, .regular, .regular, .short])
+    let versions = MediaSession.versions(of: sources)
+    XCTAssertEqual(versions.map(\.id), ["sample", "part", "main", "unknown", "iso", "extra"])
+    XCTAssertEqual(versions.first?.displayTitle, "1080p · 12 分钟")
+    XCTAssertEqual(versions.last?.displayTitle, "720p · 1 分钟")
+    XCTAssertEqual(try EmbyDirectPlay.select(from: Array(info.mediaSources[2...3])).get().source.id, "part")
+    XCTAssertEqual(PlaybackVersionPolicy.Hint(name: "PART 2 - Extra", container: "mkv"), .part)
+    XCTAssertEqual(PlaybackVersionPolicy.Hint(name: "正片", container: "mkv", path: "/extras/Film.mkv"), .ordinary)
+    XCTAssertEqual(PlaybackVersionPolicy.Hint(name: "幕后花絮", container: "mkv"), .extra)
+    XCTAssertEqual(PlaybackVersionPolicy.Hint(name: "官方预告", container: "mkv"), .extra)
+    XCTAssertEqual(PlaybackVersionPolicy.Hint(name: "终极预告片", container: "mkv"), .extra)
+    XCTAssertEqual(PlaybackVersionPolicy.Hint(name: "花絮特辑", container: "mkv"), .extra)
+    XCTAssertEqual(
+      PlaybackVersionPolicy.Hint(name: "1080p", container: "mkv", path: "/media/电影名-制作花絮.mkv"), .extra)
+    XCTAssertEqual(
+      PlaybackVersionPolicy.Hint(name: "Extraordinary", container: "mkv", path: "/media/Sampler.mkv"), .ordinary)
+    XCTAssertEqual(PlaybackVersionPolicy.roles([(60, .extra), (120, .ordinary)]), [.regular, .regular])
+    XCTAssertEqual(PlaybackVersionPolicy.roles([(5, .extra), (120, .extra)]), [.regular, .regular])
+    XCTAssertEqual(PlaybackVersionPolicy.roles([(0, .extra), (120, .ordinary)]), [.regular, .regular])
+  }
+
+  func testItemUsingTrailerDurationKeepsMainMovieResumePosition() throws {
+    let raw = #"""
+      {"Id":"m1","Type":"Movie","RunTimeTicks":7200000000,
+        "UserData":{"PlaybackPositionTicks":27000000000},"MediaSources":[
+        {"Id":"short","Name":"幕后花絮","Container":"mkv","RunTimeTicks":7200000000},
+        {"Id":"main","Name":"正片","Container":"mkv","RunTimeTicks":72000000000}]}
+      """#
+    let item = try decode(EmbyItem.self, raw).serverItem()
+    XCTAssertEqual(item.runtimeSeconds, 7200)
+    XCTAssertEqual(PlaybackResumePolicy.progressFraction(
+      positionSeconds: item.resumePositionSeconds, durationSeconds: item.runtimeSeconds), 0.375)
+    let unmarked = try decode(EmbyItem.self, raw.replacingOccurrences(of: "幕后花絮", with: "1080p")).serverItem()
+    XCTAssertEqual(unmarked.runtimeSeconds, 720, "不确定是不是花絮时不能用最长版本替换条目时长")
+    let ambiguous = raw.replacingOccurrences(
+      of: #"{"Id":"main""#,
+      with: #"{"Id":"clip","Name":"剪辑版","Container":"mkv","RunTimeTicks":7200000000},{"Id":"main""#)
+    XCTAssertEqual(try decode(EmbyItem.self, ambiguous).serverItem().runtimeSeconds, 720, "同片长还有普通版本时保持条目时长")
+    let remote = raw.replacingOccurrences(of: #""Name":"幕后花絮""#, with: #""Name":"幕后花絮","Protocol":"Http""#)
+    XCTAssertEqual(try decode(EmbyItem.self, remote).serverItem().runtimeSeconds, 720, "不可播花絮不参与判断")
   }
 
   /// Emby 播放信息里的编码档次、隔行标记、宽度和 HDR 类型要读出来，选版本靠它们判断 High 10、Rext、隔行、分辨率和 HDR。
@@ -1440,6 +1552,13 @@ final class PlaybackEndActionTests: XCTestCase {
       nextItem: hasNext ? PlaybackIntent(item: BaseItemDto(id: "e2")) : nil, canLookUpNext: canLookUpNext)
   }
 
+  func testEndingExtraDoesNotAdvanceAnEpisodeOrStartAnEpisodeLookup() {
+    let action = MediaSession.endAction(
+      isSwitchingItem: false, isSeeking: false, isLiveStream: false,
+      nextItem: PlaybackIntent(item: BaseItemDto(id: "e2")), canLookUpNext: true, isExtra: true)
+    guard case .exit = action else { return XCTFail("花絮结束不能视作本集看完") }
+  }
+
   func testContinuesWithNextEpisode() {
     guard case .playNext(let next) = action() else { return XCTFail("应接着播下一集") }
     XCTAssertEqual(next.item.id, "e2")
@@ -2225,6 +2344,29 @@ final class PlaybackCoordinatorTests: XCTestCase {
     PlaybackURLProtocol.stub.configure { $0.items["lan.playback-tests.local|m1"] = Self.movie(positionSeconds: 0) }
     let unwatched = await coordinator.movieProgress(for: .serverItem(serverName: "emby", itemID: "m1"))
     XCTAssertNil(unwatched, "没看过不画进度条")
+  }
+
+  func testMovieProgressViaProviderSearchRequestsMediaSourcesAndUsesMainRuntime() async throws {
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: "lan.playback-tests.local"))]"
+      $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+      $0.providerSearch = [
+        "lan.playback-tests.local|tmdb.555": #"""
+          {"Id":"m1","Type":"Movie","ProviderIds":{"Tmdb":"555"},"RunTimeTicks":7200000000,
+            "UserData":{"PlaybackPositionTicks":27000000000},"MediaSources":[
+            {"Id":"extra","Name":"幕后花絮","Container":"mkv","RunTimeTicks":7200000000},
+            {"Id":"main","Name":"正片","Container":"mkv","RunTimeTicks":72000000000}]}
+          """#
+      ]
+    }
+    let coordinator = makeCoordinator(makeService())
+    let expected = LibraryItemExpectation(media: MediaInfo(tmdb_id: 555, type: "电影"))
+    let progress = await coordinator.movieProgress(for: .libraryItem(itemID: "m1", expected: expected, owner: "emby"))
+    XCTAssertEqual(progress, 0.375, "按外部编号查找电影也要带 MediaSources，花絮排首位时用正片片长算进度")
+    let search = try XCTUnwrap(PlaybackURLProtocol.stub.requests().first { $0.url.path.hasSuffix("/Items") })
+    let fields = URLComponents(url: search.url, resolvingAgainstBaseURL: false)?
+      .queryItems?.first { $0.name == "Fields" }?.value?.split(separator: ",") ?? []
+    XCTAssertTrue(fields.contains("MediaSources"))
   }
 
   func testSeriesWithoutPlayableEpisodesExplains() async {
@@ -3155,6 +3297,181 @@ final class PlaybackCoordinatorTests: XCTestCase {
       "读不到用户数据时不写回")
   }
 
+  func testManualExtrasKeepMainProgressAndDoNotOverwriteSeriesMemory() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
+      {"MediaSources":[
+        {"Id":"x","Name":"花絮","Container":"mkv","RunTimeTicks":7200000000},
+        {"Id":"main","Name":"正片","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"y","Name":"预告片","Container":"mkv","RunTimeTicks":600000000},
+        {"Id":"cut","Name":"剪辑版","Container":"mkv","RunTimeTicks":9000000000}]}
+      """#)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["lan.playback-tests.local|e1"] =
+        #"{"Id":"e1","Type":"Episode","SeriesId":"s1","UserData":{"Played":false,"PlayCount":1}}"#
+    }
+    let reporter = coordinator.reporterForTesting
+    let before = PlaybackURLProtocol.stub.requests().count
+    func switchTo(_ id: String, at position: Double) async {
+      coordinator.switchItem(to: "e1", mediaSourceID: id, startPosition: position, in: session)
+      await coordinator.switchTaskForTesting?.value
+      XCTAssertEqual(session.mediaSource.id, id)
+      session.itemDidLoadForTesting()
+    }
+
+    XCTAssertEqual(session.mediaSource.id, "main")
+    let key = try XCTUnwrap(session.trackKey)
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(2700, isPlaying: true))
+    await switchTo("x", at: 2700)
+    XCTAssertTrue(session.isPlayingExtra)
+    XCTAssertNil(session.trackKey)
+    XCTAssertEqual(session.startSeconds, 0)
+    session.handleCurrent(.tracksConfirmed(.subtitle(nil)))
+    session.handleCurrent(.positionConfirmed(710, isPlaying: true))
+    session.handleCurrent(.statusChanged(.paused))
+    session.saveProgress()
+    await switchTo("y", at: 710)
+    XCTAssertEqual(session.startSeconds, 0)
+    session.handleCurrent(.positionConfirmed(58, isPlaying: true))
+    await reporter.waitForQueued()
+    let requests = PlaybackURLProtocol.stub.requests().dropFirst(before).filter { $0.method == "POST" }
+    XCTAssertEqual(requests.filter { $0.url.path == "/Items/e1/PlaybackInfo" }.count, 2, "每次换版重新获取播放信息")
+    let posts = requests.filter { $0.url.path != "/Items/e1/PlaybackInfo" }
+    XCTAssertEqual(posts.map(\.url.path), ["/Sessions/Playing", "/Sessions/Playing/Stopped", "/Users/u-admin/Items/e1/UserData"])
+    let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(posts.last).body) as? [String: Any])
+    XCTAssertEqual(body["PlaybackPositionTicks"] as? Int, 27_000_000_000)
+    XCTAssertEqual(body["Played"] as? Bool, false)
+
+    await switchTo("main", at: 58)
+    XCTAssertEqual(session.startSeconds, 2700, "连续切换花絮也要恢复到正片确认的位置")
+    XCTAssertEqual(session.trackKey, key)
+    await switchTo("cut", at: 2700)
+    XCTAssertEqual(session.startSeconds, 0, "不能向 15 分钟剪辑版传入第 45 分钟")
+    XCTAssertFalse(session.isPlayingExtra, "未标注的短版正常记进度")
+    await switchTo("x", at: 50)
+    await reporter.waitForQueued()
+    let beforeExit = PlaybackURLProtocol.stub.requests().count
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+    XCTAssertTrue(requestPaths(after: beforeExit).isEmpty, "退出花絮不再发停止或写回正片")
+
+    // 跨条目切入花絮片源（无同条目正片快照）时，isPlayingExtra 仍以当前片源为准，不记进度也不写选轨记忆。
+    let crossItemSession = try await startEpisodeSession(coordinator, playbackInfo: #"""
+      {"MediaSources":[{"Id":"main","Name":"正片","Container":"mkv","RunTimeTicks":72000000000}]}
+      """#)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["lan.playback-tests.local|e2"] =
+        #"{"Id":"e2","Type":"Episode","SeriesId":"s1","UserData":{"Played":false,"PlayCount":0}}"#
+      $0.playbackInfo = #"""
+        {"MediaSources":[
+          {"Id":"main2","Name":"正片","Container":"mkv","RunTimeTicks":72000000000},
+          {"Id":"x2","Name":"花絮","Container":"mkv","RunTimeTicks":3000000000}]}
+        """#
+    }
+    coordinator.switchItem(to: "e2", mediaSourceID: "x2", startPosition: 45, in: crossItemSession)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(crossItemSession.item.id, "e2")
+    XCTAssertEqual(crossItemSession.mediaSource.id, "x2")
+    XCTAssertTrue(crossItemSession.isPlayingExtra)
+    XCTAssertEqual(crossItemSession.startSeconds, 0)
+    XCTAssertNil(crossItemSession.trackKey)
+    let beforeCrossExtra = PlaybackURLProtocol.stub.requests().count
+    crossItemSession.itemDidLoadForTesting()
+    crossItemSession.saveProgress()
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+    XCTAssertTrue(requestPaths(after: beforeCrossExtra).isEmpty, "跨条目切入花絮同样不得上报开始、停止或写回进度")
+  }
+
+  func testExitingShortCutBeforeFirstFramePreservesMainProgress() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let playbackInfo = #"""
+      {"MediaSources":[
+        {"Id":"main","Name":"正片","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"cut","Name":"剪辑版","Container":"mkv","RunTimeTicks":9000000000}]}
+      """#
+    let session = try await startEpisodeSession(coordinator, playbackInfo: playbackInfo)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["lan.playback-tests.local|e1"] =
+        #"{"Id":"e1","Type":"Episode","SeriesId":"s1","UserData":{"Played":false,"PlayCount":1}}"#
+    }
+    let reporter = coordinator.reporterForTesting
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(2700, isPlaying: true))
+
+    coordinator.switchItem(to: "e1", mediaSourceID: "cut", startPosition: 2700, in: session)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.mediaSource.id, "cut")
+    XCTAssertEqual(session.startSeconds, 0)
+    session.itemDidLoadForTesting()
+    await reporter.waitForQueued()
+
+    let beforeBackground = PlaybackURLProtocol.stub.requests().count
+    session.saveProgress()
+    await reporter.waitForQueued()
+    let bgUserData = PlaybackURLProtocol.stub.requests().dropFirst(beforeBackground)
+      .filter { $0.method == "POST" && $0.url.path == "/Users/u-admin/Items/e1/UserData" }
+    XCTAssertTrue(bgUserData.isEmpty, "短剪辑尚未出帧时退后台不能把 0 写回正片")
+
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+    let userDataPosts = PlaybackURLProtocol.stub.requests()
+      .filter { $0.method == "POST" && $0.url.path == "/Users/u-admin/Items/e1/UserData" }
+      .compactMap { try? JSONSerialization.jsonObject(with: $0.body) as? [String: Any] }
+    XCTAssertFalse(userDataPosts.isEmpty)
+    XCTAssertEqual(userDataPosts.last?["PlaybackPositionTicks"] as? Int, 27_000_000_000, "短剪辑首帧前退出不能把正片续播点清零")
+    XCTAssertEqual(userDataPosts.last?["Played"] as? Bool, false)
+
+    // 短剪辑首帧前直接切回正片时，应恢复正片原来的 2700 秒续播点，不能被短剪辑的 0 盖掉。
+    let returnSession = try await startEpisodeSession(coordinator, playbackInfo: playbackInfo)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["lan.playback-tests.local|e1"] =
+        #"{"Id":"e1","Type":"Episode","SeriesId":"s1","UserData":{"Played":false,"PlayCount":1}}"#
+    }
+    returnSession.itemDidLoadForTesting()
+    returnSession.handleCurrent(.positionConfirmed(2700, isPlaying: true))
+    coordinator.switchItem(to: "e1", mediaSourceID: "cut", startPosition: 2700, in: returnSession)
+    await coordinator.switchTaskForTesting?.value
+    returnSession.itemDidLoadForTesting()
+    coordinator.switchItem(to: "e1", mediaSourceID: "main", startPosition: 0, in: returnSession)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(returnSession.mediaSource.id, "main")
+    XCTAssertEqual(returnSession.startSeconds, 2700)
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+
+    // 反向对照：短剪辑真正确认播出后退出，照常保存短剪辑进度。
+    let confirmedSession = try await startEpisodeSession(coordinator, playbackInfo: playbackInfo)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["lan.playback-tests.local|e1"] =
+        #"{"Id":"e1","Type":"Episode","SeriesId":"s1","UserData":{"Played":false,"PlayCount":1}}"#
+    }
+    confirmedSession.itemDidLoadForTesting()
+    confirmedSession.handleCurrent(.positionConfirmed(2700, isPlaying: true))
+    coordinator.switchItem(to: "e1", mediaSourceID: "cut", startPosition: 2700, in: confirmedSession)
+    await coordinator.switchTaskForTesting?.value
+    confirmedSession.itemDidLoadForTesting()
+    confirmedSession.handleCurrent(.positionConfirmed(120, isPlaying: true))
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
+    let afterConfirmed = PlaybackURLProtocol.stub.requests()
+      .filter { $0.method == "POST" && $0.url.path == "/Users/u-admin/Items/e1/UserData" }
+      .compactMap { try? JSONSerialization.jsonObject(with: $0.body) as? [String: Any] }
+    XCTAssertEqual(afterConfirmed.last?["PlaybackPositionTicks"] as? Int, 1_200_000_000)
+  }
+
+  func testDisappearingManualVersionDoesNotSilentlySelectAnotherFile() async throws {
+    PlaybackURLProtocol.stub.configure { $0.playbackInfo = Self.playbackInfo() }
+    do {
+      _ = try await stubEmbyConnection.prepareStream(
+        for: ServerMediaItem(id: "m1", kind: .movie), preferredSourceID: "gone")
+      XCTFail("不能自动改播另一版本")
+    } catch let error as PlaybackError {
+      guard case .server = error else { return XCTFail("应提示重新选择版本") }
+    }
+  }
+
   func testSwitchingToAnotherVersionPlaysThatSource() async throws {
     PlaybackURLProtocol.stub.configure {
       $0.mediaServers = "[\(Self.embyServer(name: "emby", host: "lan.playback-tests.local"))]"
@@ -3267,7 +3584,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(
       try XCTUnwrap(player.loadedPayload), session.playback.stream.primary.payload, "交给播放器的是新条目的载荷")
     XCTAssertEqual(
-      player.loadedPreferences, TrackSelectionPolicy.loadPreferences(), "起播语言偏好由策略提供，不能在会话层丢失")
+      player.loadedPreferences, TrackSelectionPolicy().loadPreferences(), "起播语言偏好由策略提供，不能在会话层丢失")
     let started = PlaybackURLProtocol.stub.requests().dropFirst(before)
       .filter { "\($0.method) \($0.url.path)" == "POST /Sessions/Playing" }
       .compactMap { (try? JSONSerialization.jsonObject(with: $0.body) as? [String: Any])?["ItemId"] as? String }
@@ -3470,6 +3787,130 @@ final class PlaybackCoordinatorTests: XCTestCase {
       XCTAssertFalse(coordinator.failure?.message.contains("zlib") ?? true, "不能归因到 zlib")
       XCTAssertNil(coordinator.session, "播放失败后结束会话")
     }
+  }
+
+  func testTrackIndicesUseAllExternalStreamsBeforeTheVideo() async throws {
+    PlaybackURLProtocol.stub.configure {
+      $0.playbackInfo = #"""
+        {"MediaSources":[{"Id":"src","Protocol":"File","Container":"mkv","DefaultAudioStreamIndex":3,
+          "MediaStreams":[
+            {"Type":"Subtitle","Index":0,"Codec":"smi","IsExternal":true},
+            {"Type":"Audio","Index":1,"Codec":"aac","IsExternal":true,"Language":"en"},
+            {"Type":"Video","Index":2,"Codec":"h264"},
+            {"Type":"Audio","Index":3,"Codec":"aac","Language":"eng","Title":"main"},
+            {"Type":"Audio","Index":4,"Codec":"aac","Language":"eng","Title":"commentary"},
+            {"Type":"Subtitle","Index":5,"Codec":"srt","Language":"eng"}]}]}
+        """#
+    }
+    let stream = try await stubEmbyConnection.prepareStream(
+      for: ServerMediaItem(id: "e1", kind: .episode), preferredSourceID: nil)
+    XCTAssertEqual(stream.source.streams.count, 6)
+    XCTAssertEqual(stream.source.tracks.map(\.serverStreamIndex), [3, 4, 5])
+    XCTAssertEqual(TrackSelectionPolicy(source: stream.source).loadPreferences().audioSourceStreamIndex, 1)
+    let map = PlaybackTrackIndexMap(
+      source: stream.source, external: stream.primary.payload.externalSubtitles,
+      audio: [
+        PlayerTrack(id: 1, title: "main", language: "en", codec: "aac"),
+        PlayerTrack(id: 2, title: "commentary", language: "en", codec: "aac", isCommentary: true),
+      ], subtitles: [PlayerTrack(id: 3, language: "en", codec: "subrip")])
+    XCTAssertEqual(map.playerID(3, kind: .audio), 1)
+    XCTAssertEqual(map.serverIndex(2, kind: .audio), 4)
+    XCTAssertEqual(map.serverIndex(3, kind: .subtitle), 5)
+  }
+
+  // 沿用 subtitle-selection.mkv 的画面和字幕，另加英语（默认）和日语两条静音 AAC。
+  func testTrackConfirmationMemoryReportingAndReloadThroughPlayer() async throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = TrackMemoryStore(profile: "a", defaults: defaults)
+    store.settings = .init(audio: .french)
+    let video = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "track-selection", withExtension: "mkv"))
+    func playback(_ item: String, _ version: String) -> PreparedPlayback {
+      let source = ServerMediaSource(
+        id: version, container: "mkv", tracks: [
+          ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", language: "eng", isDefault: true),
+          ServerTrack(kind: .audio, serverStreamIndex: 2, position: 2, codec: "aac", language: "jpn"),
+          ServerTrack(kind: .subtitle, serverStreamIndex: 3, position: 3, codec: "srt", language: "eng", isDefault: true),
+        ], defaultAudioStreamIndex: 2, defaultSubtitleStreamIndex: 3)
+      let stream = PreparedStream(
+        item: ServerMediaItem(id: item, kind: .episode, seriesID: "s1"),
+        source: source, sources: [source], playSessionID: version,
+        primary: .init(kind: .embyDirect, payload: PlaybackPayload(media: .url(video))), fallbacks: [])
+      return PreparedPlayback(connection: stubEmbyConnection, stream: stream)
+    }
+    let reporter = PlaybackReporter()
+    let session = PlaybackSession(prepared: playback("e1", "v1"), startPosition: 0, reporter: reporter,
+      trackStore: store, startup: .init(requested: .now))
+    let player = session.makePlayer()
+    defer { session.stop() }
+    func reports(_ suffix: String) -> [[String: Any]] {
+      PlaybackURLProtocol.stub.requests().filter { $0.url.path == "/Sessions/Playing" + suffix }
+        .compactMap { try? JSONSerialization.jsonObject(with: $0.body) as? [String: Any] }
+    }
+    session.start()
+    XCTAssertEqual(player.reportedTracks, .init(), "未决定的字幕不能上报为关闭")
+    XCTAssertEqual(player.loadedPreferences?.audioSourceStreamIndex, 2, "片源音轨全标了语言且无法语时起播前直接用服务器默认轨")
+    try await waitUntil { player.reportedTracks == .init(audio: 2, subtitle: 3) }
+    await reporter.waitForQueued()
+    let start = try XCTUnwrap(reports("").first)
+    XCTAssertNil(start["AudioStreamIndex"])
+    XCTAssertNil(start["SubtitleStreamIndex"])
+    let initial = try XCTUnwrap(reports("/Progress").last)
+    XCTAssertEqual(initial["EventName"] as? String, "TimeUpdate")
+    XCTAssertEqual(initial["AudioStreamIndex"] as? Int, 2)
+    XCTAssertEqual(initial["SubtitleStreamIndex"] as? Int, 3)
+    XCTAssertEqual(store.memory(for: session.trackKey), .init(), "自动纠正不能形成记忆")
+    let item = MediaPlayerItem(
+      baseItem: BaseItemDto(id: "e1"), source: session.mediaSource, player: player, startSeconds: 0)
+    item.setSubtitlesEnabled(false)
+    XCTAssertEqual(store.memory(for: session.trackKey).subtitle, .off)
+    item.selectedAudioStreamIndex = 1
+    XCTAssertNil(player.reportedTracks.audio, "管线切换前不提前上报目标音轨")
+    try await waitUntil { player.reportedTracks == .init(audio: 1, subtitle: -1) }
+    XCTAssertEqual(store.memory(for: session.trackKey).audio?.language, "en")
+    try await player.reloadAtCurrentPositionForTesting()
+    try await waitUntil { player.reportedTracks == .init(audio: 1, subtitle: -1) }
+    await reporter.waitForQueued()
+    XCTAssertEqual(reports("").count, 1)
+    let progress = reports("/Progress")
+    XCTAssertEqual(progress.filter { $0["EventName"] as? String == "TimeUpdate" }.count, 1)
+    let subtitle = try XCTUnwrap(progress.first { $0["EventName"] as? String == "SubtitleTrackChange" })
+    XCTAssertEqual(subtitle["AudioStreamIndex"] as? Int, 2)
+    XCTAssertEqual(subtitle["SubtitleStreamIndex"] as? Int, -1)
+    let audio = try XCTUnwrap(progress.first { $0["EventName"] as? String == "AudioTrackChange" })
+    XCTAssertEqual(audio["AudioStreamIndex"] as? Int, 1)
+    XCTAssertEqual(audio["SubtitleStreamIndex"] as? Int, -1)
+    for (id, version) in [("e2", "v2"), ("e2", "v3")] {
+      session.replaceItem(with: playback(id, version), startPosition: 0, startup: .init(requested: .now))
+      session.start()
+      XCTAssertNil(player.firstFrameAt)
+      XCTAssertEqual(player.reportedTracks, .init())
+      XCTAssertEqual(player.loadedPreferences?.audioSourceStreamIndex, 1)
+      try await waitUntil { player.reportedTracks == .init(audio: 1, subtitle: -1) }
+    }
+    session.stop()
+    await reporter.waitForQueued()
+    XCTAssertEqual(reports("").count, 3)
+    let stops = reports("/Stopped")
+    XCTAssertEqual(stops.compactMap { $0["PlaySessionId"] as? String }, ["v1", "v2", "v3"])
+    XCTAssertEqual(stops.compactMap { $0["AudioStreamIndex"] as? Int }, [1, 1, 1])
+    XCTAssertEqual(stops.compactMap { $0["SubtitleStreamIndex"] as? Int }, [-1, -1, -1])
+  }
+
+  func testQueuedTrackChangesSurviveTimeUpdatesAndStop() async throws {
+    let reporter = PlaybackReporter()
+    let item = PlaybackReporter.Item(server: stubEmbyConnection.reportingServer, userID: "u", itemID: "i")
+    var sent: [String] = []
+    reporter.enqueue(.start, for: item) { sent.append("start") }
+    reporter.enqueue(.tracks, for: item) { sent.append("initial") }
+    reporter.enqueue(.tracks, for: item) { sent.append("audio") }
+    reporter.enqueue(.progress, for: item) { sent.append("time") }
+    reporter.enqueue(.tracks, for: item) { sent.append("subtitle") }
+    reporter.enqueue(.progress, for: item) { sent.append("time") }
+    reporter.enqueue(.finish, for: item) { sent.append("stop") }
+    await reporter.waitForQueued()
+    XCTAssertEqual(sent, ["start", "initial", "audio", "subtitle", "stop"])
   }
 
   func testReportsOfOnePlaybackAreSentInOrderWithEventNames() async throws {
@@ -8013,6 +8454,22 @@ extension PlaybackCoordinatorTests {
     }
   }
 
+  func testSeriesIdentitySurvivesSeasonListTimeoutWithoutAnEpisodeQueue() async throws {
+    configureRecentEpisode(premiere: "2024-01-08T00:00:00.0000000Z")
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    let path = "/api/v1/tmdb/100/1"
+    PlaybackURLProtocol.stub.configure { $0.tmdbEpisodesGates[path] = gate }
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "e1"))
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { $0.url.path == path })
+    XCTAssertNil(session.episode)
+    XCTAssertNil(session.playback.moviePilot)
+    XCTAssertEqual(session.trackKey, .tmdb(TMDBRef(type: "tv", id: 100)))
+    coordinator.endCurrentSession()
+  }
+
   func testRecentlyAddedEpisodeUsesMoviePilotEpisodeList() async throws {
     configureRecentEpisode(premiere: "2024-01-08T00:00:00.0000000Z")
     let coordinator = makeCoordinator(makeService())
@@ -8020,6 +8477,8 @@ extension PlaybackCoordinatorTests {
 
     let session = try XCTUnwrap(coordinator.session)
     let shown = BaseItemDto.playback(session.playback)
+    XCTAssertNil(session.episode)
+    XCTAssertEqual(session.trackKey, .tmdb(TMDBRef(type: "tv", id: 100)))
     XCTAssertEqual(session.titles.primary, "第 1 季 第 2 集 · MP 集名")
     XCTAssertEqual(session.titles.secondary, "MP 剧名")
     XCTAssertEqual(shown.name, "MP 集名")
@@ -8088,6 +8547,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(session.item.id, "e1")
     let queued = try XCTUnwrap(session.episode, "认出这一集就要带队列上下文，否则选集面板是空的")
     XCTAssertEqual(queued.episode.tmdbEpisodeID, 12)
+    XCTAssertEqual(session.trackKey, .tmdb(TMDBRef(type: "tv", id: 100)))
     XCTAssertEqual(queued.preferredFile, ServerFileRef(server: "emby", itemID: "e1"))
     XCTAssertEqual(
       queued.context.seasons, [1, 2, 0],
@@ -8108,6 +8568,7 @@ extension PlaybackCoordinatorTests {
     let session = try XCTUnwrap(coordinator.session)
     XCTAssertEqual(session.item.id, "e1")
     XCTAssertNil(session.episode, "认不出整剧就不带上下文")
+    XCTAssertEqual(session.trackKey, .server(name: "emby", type: "tv", id: "s1"))
     coordinator.endCurrentSession()
   }
 

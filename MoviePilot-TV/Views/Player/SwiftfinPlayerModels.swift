@@ -443,6 +443,8 @@ nonisolated struct PlaybackMediaSourceInfo: Identifiable, Hashable {
   /// 可选的转码码率，MoviePilot-TV 只直连，为空。
   var supportedBitrates: [PlaybackBitrate] { [] }
   var mediaStreams: [MediaStream]?
+  /// 短版本（多半是花絮）标在名字后面的片长，见 `MediaSession.versions(of:)`。
+  var lengthNote: String?
 
   /// 记录片源 ID、版本名和容器；大小、码率和流详情暂不接入。
   init(source: ServerMediaSource) {
@@ -452,7 +454,8 @@ nonisolated struct PlaybackMediaSourceInfo: Identifiable, Hashable {
   }
 
   var displayTitle: String {
-    name ?? .emptyDash
+    let parts = [trimmedNonEmpty([name]), lengthNote].compactMap { $0 }
+    return parts.isEmpty ? .emptyDash : parts.joined(separator: " · ")
   }
 }
 

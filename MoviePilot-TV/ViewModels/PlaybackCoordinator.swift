@@ -136,6 +136,8 @@ struct PreparedPlayback {
   let stream: PreparedStream
   /// 按集播放时有：上一集、下一集从它往前后找。
   var episode: QueuedEpisode?
+  /// 电影或所属剧的 TMDB 编号。直接播放服务器文件时可能没有队列。
+  var workTMDBID: Int?
   /// MoviePilot 的条目信息（见 `PlaybackMetadataLookup`）；MoviePilot 认不出、查询失败或超时为 nil。
   var moviePilot: PlaybackMetadata?
 
@@ -328,6 +330,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     // 起播还要校验本次会话快照，避免令牌更新前的准备结果接管播放器。
     let snapshot = apiService.sessionSnapshot()
     let userName = apiService.currentOrStoredUserName
+    let requested = ContinuousClock.now
     let task = Task { [weak self] in
       let decided: Result<PlaybackTarget?, Error>
       do { decided = .success(try await decide()) } catch { decided = .failure(error) }
@@ -357,7 +360,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       switch outcome {
       case .success(let prepared):
         // 有续播点就直接从那里接着播，不询问（HIG「Playing video」：能续播就自动续播）。
-        self.start(prepared, at: prepared.resumePosition ?? 0)
+        self.start(prepared, at: prepared.resumePosition ?? 0, requested: requested)
       case .failure(let error):
         self.phase = .idle
         if !(error is CancellationError) { self.fail(error) }
@@ -826,6 +829,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           // 「继续观看」补到的整剧详情直接当已知详情用，直播路径不再重跑一遍识别。
           var prepared = try await PlaybackPreparation.prepare(
             item, on: connection, media: media ?? seriesDetail, scope: self.scope)
+          if let judged { prepared.workTMDBID = judged.tmdbID }
           if let episodeContext, item.id == episodeContext.preferredFile?.itemID {
             prepared.episode = episodeContext
           }
@@ -883,8 +887,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
   // MARK: - 播放
 
-  private func start(_ prepared: PreparedPlayback, at position: Double) {
-    let session = PlaybackSession(prepared: prepared, startPosition: position, reporter: reporter)
+  private func start(_ prepared: PreparedPlayback, at position: Double, requested: ContinuousClock.Instant) {
+    let session = PlaybackSession(
+      prepared: prepared, startPosition: position, reporter: reporter,
+      trackStore: TrackMemoryStore(profile: apiService?.profileKey), startup: PlaybackStartup(requested: requested))
     session.episodeQueue = self
     session.onFailure = { [weak self, weak session] message in
       guard let self, let session else { return }
@@ -909,6 +915,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       return
     }
     let snapshot = apiService.sessionSnapshot()
+    let requested = ContinuousClock.now
     let connection = session.connection
     let queued = episode.flatMap { requested in
       session.episode.map {
@@ -948,8 +955,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           // 换版本还是同一个条目，沿用已有的 MoviePilot 信息，不再查一次。
           if prepared.moviePilot == nil, prepared.item.id == session.item.id {
             prepared.moviePilot = session.playback.moviePilot
+            prepared.workTMDBID = session.episode?.context.tmdbID ?? session.playback.workTMDBID
           }
-          session.replaceItem(with: prepared, startPosition: startPosition)
+          session.replaceItem(with: prepared, startPosition: startPosition, startup: PlaybackStartup(requested: requested))
           result = .switched
         case .failure(let error) where error is CancellationError:
           result = .discarded

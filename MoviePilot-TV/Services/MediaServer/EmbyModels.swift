@@ -59,6 +59,9 @@ nonisolated struct EmbyItem: Decodable, Sendable {
   let name: String?
   let type: String?
   let runTimeTicks: Int64?
+  /// 条目正好按花絮时长计时且响应带了 `MediaSources`（单条读取或按外部编号找电影）时，用自动选择的正片时长算观看进度。
+  /// 整剧集列表（`/Shows/{id}/Episodes`）不拉 `MediaSources`，这里保持 nil。
+  private let mainRuntimeTicks: Int64?
   /// 原样保留的用户数据（续播位置等）。剧集列表里的 `PlayCount` 恒为 0，写回观看进度以重新读取的单条条目为准
   /// （见 `EmbyServerConnection.saveWatchProgress`）。
   let userData: [String: JSONValue]?
@@ -90,6 +93,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     case name = "Name"
     case type = "Type"
     case runTimeTicks = "RunTimeTicks"
+    case mediaSources = "MediaSources"
     case userData = "UserData"
     case indexNumber = "IndexNumber"
     case indexNumberEnd = "IndexNumberEnd"
@@ -114,6 +118,12 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     name = try? container.decodeIfPresent(String.self, forKey: .name)
     type = try? container.decodeIfPresent(String.self, forKey: .type)
     runTimeTicks = try? container.decodeIfPresent(Int64.self, forKey: .runTimeTicks)
+    if let ticks = runTimeTicks, ticks > 0,
+      let sources = try? LossyDecodable<EmbyMediaSource>.decodeArray(in: container, forKey: .mediaSources) {
+      mainRuntimeTicks = EmbyDirectPlay.mainRuntime(replacing: ticks, in: sources)
+    } else {
+      mainRuntimeTicks = nil
+    }
     userData = try? container.decodeIfPresent([String: JSONValue].self, forKey: .userData)
     indexNumber = try? container.decodeIfPresent(Int.self, forKey: .indexNumber)
     indexNumberEnd = try? container.decodeIfPresent(Int.self, forKey: .indexNumberEnd)
@@ -173,7 +183,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
       seasonNumber: parentIndexNumber,
       episodeNumber: indexNumber,
       episodeNumberEnd: indexNumberEnd,
-      runtimeSeconds: runTimeTicks.map(EmbyTicks.seconds),
+      runtimeSeconds: (mainRuntimeTicks ?? runTimeTicks).map(EmbyTicks.seconds),
       resumePositionSeconds: EmbyTicks.seconds(playbackPositionTicks),
       played: isPlayed,
       lastPlayedAt: lastPlayedAt,
@@ -314,6 +324,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
   let container: String?
   let `protocol`: String?
   let mediaStreams: [EmbyMediaStream]
+  let versionHint: PlaybackVersionPolicy.Hint
   /// 这个版本的片长。条目上的 `RunTimeTicks` 只对应其中一个版本。
   let runTimeTicks: Int64?
   /// 这个版本对应的条目（多版本时各版本是不同条目），章节截图挂在它上面。
@@ -332,6 +343,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     self.container = container
     self.protocol = `protocol`
     self.mediaStreams = mediaStreams
+    versionHint = .init(name: name, container: container)
     self.runTimeTicks = runTimeTicks
     itemID = nil
     chapters = []
@@ -345,6 +357,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     case container = "Container"
     case `protocol` = "Protocol"
     case mediaStreams = "MediaStreams"
+    case path = "Path"
     case runTimeTicks = "RunTimeTicks"
     case itemID = "ItemId"
     case chapters = "Chapters"
@@ -357,6 +370,8 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     id = try container.decode(String.self, forKey: .id)
     name = try? container.decodeIfPresent(String.self, forKey: .name)
     self.container = try? container.decodeIfPresent(String.self, forKey: .container)
+    versionHint = .init(
+      name: name, container: self.container, path: try? container.decodeIfPresent(String.self, forKey: .path))
     self.protocol = try? container.decodeIfPresent(String.self, forKey: .protocol)
     let streams = try? container.decodeIfPresent([LossyDecodable<EmbyMediaStream>].self, forKey: .mediaStreams)
     mediaStreams = streams?.compactMap(\.value) ?? []
@@ -396,9 +411,12 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
       runtimeSeconds: runTimeTicks.map(EmbyTicks.seconds),
       chapters: serverChapters(itemID: trimmedNonEmpty([itemID, fallbackItemID]), image: chapterImage),
       markers: markers,
+      streams: mediaStreams.map {
+        ServerStream(index: $0.index, type: $0.streamType, isExternal: $0.isExternal == true)
+      },
       tracks: tracks(playableExternalSubtitlePositions: playableExternalSubtitlePositions),
       defaultAudioStreamIndex: defaultAudioStreamIndex,
-      defaultSubtitleStreamIndex: defaultSubtitleStreamIndex)
+      defaultSubtitleStreamIndex: defaultSubtitleStreamIndex, versionHint: versionHint)
   }
 
   /// 片头、片尾标记：`IntroStart` 与它后面最近的 `IntroEnd` 配成片头区间，只有起点时终点为空；
@@ -444,6 +462,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
       let title = trimmedNonEmpty([stream.title])
       switch stream.streamType {
       case "audio":
+        guard stream.isExternal != true else { return nil }
         return ServerTrack(
           kind: .audio, serverStreamIndex: stream.index, position: position, codec: stream.codec,
           language: stream.language, title: title, channels: stream.channels,
@@ -764,10 +783,33 @@ nonisolated enum EmbyDirectPlay {
 
   typealias Unsupported = PlaybackUnsupported
 
-  /// 取第一个本地文件版本。它确定要软件解码时，换成后面同一剪辑、分辨率不低、不丢 HDR、确定能硬件解码的版本；
-  /// 没有这样的版本就仍播第一个。只换同一剪辑，续播位置才对得上；不降分辨率，就不用按机型猜软件解码跟不跟得上。
-  /// 用户在播放界面选过的版本不走这里（见 `prepareStream` 的 `preferredSourceID`）。
+  /// 条目时长必须只能对上可播花絮，且相对于实际选中的版本也确实足够短。
+  static func mainRuntime(replacing ticks: Int64, in sources: [EmbyMediaSource]) -> Int64? {
+    let matching = sources.filter { $0.runTimeTicks == ticks }
+    guard !matching.isEmpty, matching.allSatisfy({ $0.versionHint == .extra }),
+      matching.contains(where: { (try? evaluate($0).get()) != nil }),
+      let main = try? choose(from: sources).get().selection.source, let duration = main.runTimeTicks,
+      PlaybackVersionPolicy.roles([
+        (EmbyTicks.seconds(ticks), .extra), (EmbyTicks.seconds(duration), main.versionHint),
+      ]).first == .extra
+    else { return nil }
+    return duration
+  }
+
+  /// 自动播放跳过已确认的附加内容，再在同一剪辑内优先硬解。手动指定的版本直接走 evaluate。
   static func select(from sources: [EmbyMediaSource]) -> Result<Selection, Unsupported> {
+    choose(from: sources).map { chosen in
+      if chosen.replacedForHardware {
+        Logger.info("[Playback] 默认版本需要软件解码，改播同一剪辑的硬件解码版本 \(chosen.selection.source.id)")
+      }
+      return chosen.selection
+    }
+  }
+
+  /// 纯选版决策（不记日志），供 `select(from:)` 和条目解码时的 `mainRuntime` 共用。
+  private static func choose(
+    from sources: [EmbyMediaSource]
+  ) -> Result<(selection: Selection, replacedForHardware: Bool), Unsupported> {
     var firstReason: Unsupported?
     var playable: [Selection] = []
     for source in sources {
@@ -776,15 +818,18 @@ nonisolated enum EmbyDirectPlay {
       case .failure(let reason): if firstReason == nil { firstReason = reason }
       }
     }
-    guard let first = playable.first else { return .failure(firstReason ?? .noSource) }
-    guard videoDecode(of: first.source) == .software else { return .success(first) }
-    let replacement = playable.dropFirst().first {
+    guard !playable.isEmpty else { return .failure(firstReason ?? .noSource) }
+    let roles = PlaybackVersionPolicy.roles(
+      playable.map { ($0.source.runTimeTicks.map(EmbyTicks.seconds), $0.source.versionHint) })
+    let candidates = zip(playable, roles).compactMap { $1 == .extra ? nil : $0 }
+    guard let first = candidates.first else { return .failure(.noSource) }
+    guard videoDecode(of: first.source) == .software else { return .success((first, false)) }
+    let replacement = candidates.dropFirst().first {
       videoDecode(of: $0.source) == .hardware && isSameCut($0.source, as: first.source)
         && !hasLowerResolution($0.source, than: first.source) && keepsHDR($0.source, of: first.source)
     }
-    guard let replacement else { return .success(first) }
-    Logger.info("[Playback] 默认版本需要软件解码，改播同一剪辑的硬件解码版本 \(replacement.source.id)")
-    return .success(replacement)
+    guard let replacement else { return .success((first, false)) }
+    return .success((replacement, true))
   }
 
   enum VideoDecode: Equatable {

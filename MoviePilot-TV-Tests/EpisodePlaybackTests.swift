@@ -284,7 +284,8 @@ final class EpisodePlaybackModelTests: XCTestCase {
       SystemViewModel.playbackSettingRows(backendVersion: nil, inAppPlaybackEnabled: true), [.versionRequirement])
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(backendVersion: "v3.2.6", inAppPlaybackEnabled: true),
-      [.inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio])
+      [.inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio, .audioLanguage, .subtitleLanguage,
+        .subtitleMode, .clearTrackMemory])
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(backendVersion: "v3.2.6", inAppPlaybackEnabled: false),
       [.inAppPlayback],
@@ -312,7 +313,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
   @MainActor
   func testLoadOptionsCarryUpscalingOnlyWhereTheStageExists() {
     let options = AetherPlayer.makeLoadOptions(
-      payload: emptyLoadPayload(), preferences: TrackSelectionPolicy.loadPreferences(),
+      payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(),
       matchContentEnabled: false, upscalePreference: true)
     #if targetEnvironment(simulator)
     XCTAssertFalse(options.upscalesFullHDVideo, "模拟器上引擎没有放大阶段，不能把偏好传下去")
@@ -326,11 +327,11 @@ final class EpisodePlaybackModelTests: XCTestCase {
     // EWA 跟着传下去的超分一起出现：本机支持时设，不支持时两件都不传，不让选项带上没生效的设置。
     XCTAssertEqual(options.ewaLanczos, UpscaleAvailability.isSupported ? EWALanczosSettings() : nil)
     XCTAssertTrue(options.skipsContainerAttachments, "附件读取的既有设置不能丢")
-    XCTAssertEqual(options.preferredSubtitleLanguages, TrackSelectionPolicy.loadPreferences().subtitleLanguages)
+    XCTAssertEqual(options.preferredSubtitleLanguages, TrackSelectionPolicy().loadPreferences().subtitleLanguages)
     XCTAssertFalse(options.matchContentEnabled)
 
     let off = AetherPlayer.makeLoadOptions(
-      payload: emptyLoadPayload(), preferences: TrackSelectionPolicy.loadPreferences(),
+      payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(),
       matchContentEnabled: true, upscalePreference: false)
     XCTAssertFalse(off.upscalesFullHDVideo)
     XCTAssertNil(off.ewaLanczos, "关掉超分时不设 EWA：载入选项只带生效的意图")
@@ -338,13 +339,13 @@ final class EpisodePlaybackModelTests: XCTestCase {
 
     // 设备支持与否由参数注入，模拟器上也能跑到「支持 + 开」这条正向分支。
     let supported = AetherPlayer.makeLoadOptions(
-      payload: emptyLoadPayload(), preferences: TrackSelectionPolicy.loadPreferences(),
+      payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(),
       matchContentEnabled: false, upscalePreference: true, upscaleSupported: true)
     XCTAssertTrue(supported.upscalesFullHDVideo)
     XCTAssertEqual(supported.ewaLanczos, EWALanczosSettings(), "超分传下去时按引擎默认档位用 EWA Lanczos")
 
     let unsupported = AetherPlayer.makeLoadOptions(
-      payload: emptyLoadPayload(), preferences: TrackSelectionPolicy.loadPreferences(),
+      payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(),
       matchContentEnabled: false, upscalePreference: true, upscaleSupported: false)
     XCTAssertFalse(unsupported.upscalesFullHDVideo)
     XCTAssertNil(unsupported.ewaLanczos, "设备没有放大阶段时不设 EWA")
@@ -355,13 +356,13 @@ final class EpisodePlaybackModelTests: XCTestCase {
   func testLoadOptionsMapLosslessAudioPreferenceToBridgeMode() {
     XCTAssertEqual(
       AetherPlayer.makeLoadOptions(
-        payload: emptyLoadPayload(), preferences: TrackSelectionPolicy.loadPreferences(),
+        payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(),
         matchContentEnabled: true, losslessAudioPreference: false
       ).audioBridgeMode,
       .surroundCompat)
     XCTAssertEqual(
       AetherPlayer.makeLoadOptions(
-        payload: emptyLoadPayload(), preferences: TrackSelectionPolicy.loadPreferences(),
+        payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(),
         matchContentEnabled: true, losslessAudioPreference: true
       ).audioBridgeMode,
       .lossless)
@@ -383,7 +384,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertFalse(PlaybackPreferences.losslessSurroundAudio, "默认关闭，老 ARC 音响开了会只剩立体声")
     XCTAssertEqual(
       AetherPlayer.makeLoadOptions(
-        payload: emptyLoadPayload(), preferences: TrackSelectionPolicy.loadPreferences(), matchContentEnabled: true
+        payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(), matchContentEnabled: true
       ).audioBridgeMode, .surroundCompat)
 
     let viewModel = SystemViewModel()
@@ -392,7 +393,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertTrue(PlaybackPreferences.losslessSurroundAudio, "设置页的开关要写回偏好")
     XCTAssertEqual(
       AetherPlayer.makeLoadOptions(
-        payload: emptyLoadPayload(), preferences: TrackSelectionPolicy.loadPreferences(), matchContentEnabled: true
+        payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(), matchContentEnabled: true
       ).audioBridgeMode, .lossless)
 
     UserDefaults.standard.set(false, forKey: key)

@@ -114,8 +114,16 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       throw PlaybackError.server("媒体服务器“\(serverName)”拒绝播放：\(code)")
     }
     let selection: EmbyDirectPlay.Selection
-    let preferred = preferredSourceID.flatMap { id in info.mediaSources.first { $0.id == id } }
-    switch preferred.map({ EmbyDirectPlay.evaluate($0) }) ?? EmbyDirectPlay.select(from: info.mediaSources) {
+    let result: Result<EmbyDirectPlay.Selection, PlaybackUnsupported>
+    if let preferredSourceID {
+      guard let requested = info.mediaSources.first(where: { $0.id == preferredSourceID }) else {
+        throw PlaybackError.server("所选版本已不可用，请重新选择版本")
+      }
+      result = EmbyDirectPlay.evaluate(requested)
+    } else {
+      result = EmbyDirectPlay.select(from: info.mediaSources)
+    }
+    switch result {
     case .success(let value): selection = value
     case .failure(let reason): throw PlaybackError.unsupported(reason)
     }
@@ -191,7 +199,8 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   }
 
   func report(
-    _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool
+    _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool,
+    tracks: PlaybackTrackIndices
   ) async throws {
     var body: [String: JSONValue] = [
       "ItemId": .string(stream.item.id),
@@ -214,6 +223,10 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       body["EventName"] = .string(Self.eventName(progress))
     case .stopped:
       endpoint = .stopped
+    }
+    if event != .start {
+      if let audio = tracks.audio { body["AudioStreamIndex"] = .int(audio) }
+      if let subtitle = tracks.subtitle { body["SubtitleStreamIndex"] = .int(subtitle) }
     }
     try await perform(.report) { try await client.report(endpoint, body: body) }
   }
@@ -280,6 +293,8 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     case .timeUpdate: "TimeUpdate"
     case .pause: "Pause"
     case .unpause: "Unpause"
+    case .audioTrackChange: "AudioTrackChange"
+    case .subtitleTrackChange: "SubtitleTrackChange"
     }
   }
 }

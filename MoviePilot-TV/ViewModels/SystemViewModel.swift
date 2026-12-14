@@ -414,6 +414,29 @@ class SystemViewModel: ObservableObject {
     didSet { PlaybackPreferences.setLosslessSurroundAudio(losslessSurroundAudio) }
   }
 
+  @Published private(set) var trackSettings = TrackSettings()
+  private var trackProfile: String?
+
+  func setTrackSetting<Value>(_ path: WritableKeyPath<TrackSettings, Value>, to value: Value) {
+    guard let trackProfile, trackProfile == apiService.profileKey else { return }
+    trackSettings[keyPath: path] = value
+    TrackMemoryStore(profile: trackProfile).settings = trackSettings
+  }
+
+  func clearTrackMemory(for snapshot: APIServiceSessionSnapshot) {
+    guard apiService.isSessionUnchanged(from: snapshot), let trackProfile, trackProfile == apiService.profileKey else { return }
+    TrackMemoryStore(profile: trackProfile).clear()
+  }
+
+  private func reloadTrackSettings() {
+    reloadTrackSettings(profile: apiService.profileKey)
+  }
+
+  private func reloadTrackSettings(profile: String?) {
+    trackProfile = profile
+    trackSettings = TrackMemoryStore(profile: profile).settings
+  }
+
   /// 后端版本是否支持应用内播放。
   var backendSupportsInAppPlayback: Bool {
     InAppPlaybackAvailability.supports(backendVersion: apiService.settings?.BACKEND_VERSION)
@@ -428,6 +451,7 @@ class SystemViewModel: ObservableObject {
     case upscalesFullHDVideo
     /// 无损环绕声。同样只作用于应用内播放器。
     case losslessSurroundAudio
+    case audioLanguage, subtitleLanguage, subtitleMode, clearTrackMemory
   }
 
   var playbackSettingRows: [PlaybackSettingRow] {
@@ -439,8 +463,11 @@ class SystemViewModel: ObservableObject {
   /// ——它们都只作用于应用内播放器，功能没启用时摆出来没有意义。
   static func playbackSettingRows(backendVersion: String?, inAppPlaybackEnabled: Bool) -> [PlaybackSettingRow] {
     guard InAppPlaybackAvailability.supports(backendVersion: backendVersion) else { return [.versionRequirement] }
-    return inAppPlaybackEnabled ? [.inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio]
-      : [.inAppPlayback]
+    guard inAppPlaybackEnabled else { return [.inAppPlayback] }
+    return [
+      .inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio,
+      .audioLanguage, .subtitleLanguage, .subtitleMode, .clearTrackMemory,
+    ]
   }
 
   @Published private(set) var isCheckingBackendVersion = false
@@ -468,6 +495,7 @@ class SystemViewModel: ObservableObject {
 
   /// 进入「播放」设置页时重读。
   func reloadPlaybackSettings() {
+    reloadTrackSettings()
     let enabled = PlaybackPreferences.isInAppPlaybackEnabled
     if inAppPlaybackEnabled != enabled { inAppPlaybackEnabled = enabled }
     let upscales = PlaybackPreferences.upscalesFullHDVideo
@@ -618,6 +646,7 @@ class SystemViewModel: ObservableObject {
     inAppPlaybackEnabled = PlaybackPreferences.isInAppPlaybackEnabled
     // 先记下进入设置页时的会话代际，随后 `$session` 的首次回调才不会把“当前会话”误判成变化。
     lastSessionEpoch = apiService.session.epoch
+    reloadTrackSettings()
     checkKeychainStatus()
     apiService.$session
       .sink { [weak self] session in
@@ -629,7 +658,12 @@ class SystemViewModel: ObservableObject {
     // 不清掉的话「已刷新 · 5 分钟前」会挂在别的会话上，看起来像刚验证过。
     apiService.$session
       .sink { [weak self] session in
-        self?.clearRefreshOutcomeIfSessionChanged(session)
+        guard let self else { return }
+        self.clearRefreshOutcomeIfSessionChanged(session)
+        let profile = self.apiService.profileKey(for: session)
+        if self.trackProfile != profile {
+          self.reloadTrackSettings(profile: profile)
+        }
       }
       .store(in: &cancellables)
 

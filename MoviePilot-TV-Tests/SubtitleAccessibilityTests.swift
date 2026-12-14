@@ -21,6 +21,26 @@ final class SubtitleAccessibilityTests: XCTestCase {
       recognizedText: recognizedText, isForced: isForced)
   }
 
+  func testOnlyForcedImagesReachOverlayVoiceOverAndCaptionReporting() {
+    let presentation = SubtitlePresentation()
+    let images = [false, true].enumerated().map { index, forced in
+      TimedSubtitle(start: 0, end: 10, content: .image(
+        id: index, image: Self.onePixel, position: .zero, canvas: .zero,
+        recognizedText: forced ? "翻译" : "对白", isForced: forced))
+    }
+    presentation.update(cues: images)
+    XCTAssertEqual(presentation.snapshot?.images.count, 2)
+    presentation.forcedOnly = true
+    XCTAssertEqual(presentation.snapshot?.images.map(\.id), [1])
+    XCTAssertEqual(presentation.snapshot?.text, "翻译")
+    presentation.forcedOnly = false
+    XCTAssertEqual(presentation.snapshot?.captionTexts, ["对白", "翻译"])
+    presentation.forcedOnly = true
+    presentation.reset()
+    XCTAssertNil(presentation.snapshot)
+    XCTAssertFalse(presentation.forcedOnly)
+  }
+
   func testSnapshotTextIncludesRecognizedImageText() {
     var snapshot = SubtitleSnapshot()
     snapshot.texts = [.init(id: 1, spans: [SubtitleSpan(text: "对白")], alignment: nil, position: nil)]
@@ -117,7 +137,7 @@ final class SubtitleAccessibilityTests: XCTestCase {
 
   func testLoadOptionsEnableBitmapRecognitionOnlyWhenRequested() {
     let payload = emptyLoadPayload()
-    let preferences = TrackSelectionPolicy.loadPreferences()
+    let preferences = TrackSelectionPolicy().loadPreferences()
     XCTAssertFalse(
       AetherPlayer.makeLoadOptions(payload: payload, preferences: preferences, matchContentEnabled: false)
         .recognizesBitmapSubtitleText)
