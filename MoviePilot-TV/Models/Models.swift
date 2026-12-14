@@ -1520,8 +1520,8 @@ nonisolated struct MediaServerConf: Decodable, Equatable, Sendable {
   }
 
   /// 判空用 trim，返回的仍是原值：名称是 `/mediaserver/*` 的寻址键，不能被改写。
-  /// 后端 `get_configs` 用真值判断，纯空白 name 会被保留；这里对齐 Web（trim 后丢弃），
-  /// 这种配置在 Web 设置页也显示不出来，实际不可寻址。
+  /// 后端 `get_configs` 用真值判断，纯空白 name 会被保留；这里对齐 Web 首页的媒体服务器卡片
+  /// （名称、类型 trim 后为空即丢弃），Web 首页同样不会读取这种服务器。
   private static func requiredString(
     in container: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys
   ) -> String? {
@@ -3587,15 +3587,7 @@ nonisolated struct CustomRule: Codable, Identifiable, Hashable {
   }
 }
 
-/// 只容错列表内的单条旧配置，接口失败或缺少列表仍由外层解码报告。
-struct RuleListEntry<Value: Decodable>: Decodable {
-  let value: Value?
-
-  init(from decoder: Decoder) throws {
-    value = try? Value(from: decoder)
-  }
-}
-
+/// 对应 API 的返回格式：{ "data": { "value": [...] } }
 struct CustomFilterRulesResponse: Codable {
   let value: [CustomRule]
 
@@ -3605,11 +3597,11 @@ struct CustomFilterRulesResponse: Codable {
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
-    let entries = try container.decodeIfPresent([RuleListEntry<CustomRule>].self, forKey: .value) ?? []
+    let entries = try container.decodeIfPresent([LossyDecodable<CustomRule>].self, forKey: .value) ?? []
     value = Self.validRules(in: entries)
   }
 
-  static func validRules(in entries: [RuleListEntry<CustomRule>]) -> [CustomRule] {
+  static func validRules(in entries: [LossyDecodable<CustomRule>]) -> [CustomRule] {
     var ids = Set<String>()
     var names = Set<String>()
 

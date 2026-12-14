@@ -514,6 +514,13 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(response.data?.value.map(\.name), ["emby"])
   }
 
+  /// 后端未配置媒体服务器时的真实回包（`get_setting` 返回 `data.value: null`）。
+  func testWrappedMediaServerResponseTreatsNullValueAsEmpty() throws {
+    let response = try decode(
+      ApiResponse<MediaServerConfigList>.self, #"{"success":true,"data":{"value":null}}"#)
+    XCTAssertEqual(response.data?.value.map(\.name), [])
+  }
+
   func testConfigDescriptionNeverContainsAPIKey() throws {
     let server = try decode(
       MediaServerConf.self,

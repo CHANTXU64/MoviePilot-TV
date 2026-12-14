@@ -3404,11 +3404,12 @@ class APIService: ObservableObject {
   /// - 应用场景: 添加下载时选择目标存储目录
   func fetchDirectories() async throws -> [TransferDirectoryConf] {
     struct ConfigValue: Decodable {
-      let value: [TransferDirectoryConf]
+      let value: [TransferDirectoryConf]?
     }
     let data = try await bearerRequest(endpoint: "/system/setting/public/Directories")
     let config = try await decodeOrUnwrap(ConfigValue.self, from: data)
-    return config.value
+    // 从未配置过目录的后端返回 null；不能当成解码失败，否则添加下载、订阅、整理和试看规则都跑不起来。
+    return config.value ?? []
   }
 
   /// 电视剧默认订阅配置里的包含规则。试看订阅创建时包含规则写成拒绝所有资源，写试看规则时没指定包含规则就换回它；
@@ -3444,7 +3445,7 @@ class APIService: ObservableObject {
   /// - 应用场景: 这是一个通用接口，Vue在多个场景中被调用以获取过滤规则组下拉选项：1. **订阅编辑对话框**中的“过滤规则组”。
   func fetchFilterRuleGroups() async throws -> [FilterRuleGroup] {
     if !accessPolicy.isAdministrator {
-      struct Groups: Decodable { let rule_groups: [RuleListEntry<FilterRuleGroup>] }
+      struct Groups: Decodable { let rule_groups: [LossyDecodable<FilterRuleGroup>] }
       let data = try await fetchUserRules("/rule/groups?include_usage=false")
       let groups = try await decodeOrUnwrap(Groups.self, from: data).rule_groups
       guard accessPolicy.canReadRules else { throw CancellationError() }
@@ -3474,7 +3475,7 @@ class APIService: ObservableObject {
   /// - 应用场景: 在设置页面加载可用的自定义规则列表，供用户选择后用于前端资源搜索结果的过滤。
   func fetchCustomFilterRules() async throws -> [CustomRule] {
     if !accessPolicy.isAdministrator {
-      struct Rules: Decodable { let rules: [RuleListEntry<CustomRule>] }
+      struct Rules: Decodable { let rules: [LossyDecodable<CustomRule>] }
       let data = try await fetchUserRules("/rule/custom?include_group_refs=false")
       let entries = try await decodeOrUnwrap(Rules.self, from: data).rules
       guard accessPolicy.canReadRules else { throw CancellationError() }

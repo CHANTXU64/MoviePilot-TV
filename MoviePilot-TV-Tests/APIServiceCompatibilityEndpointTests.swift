@@ -246,6 +246,30 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     )
   }
 
+  func testDirectoriesReaderTreatsNullOrMissingValueAsEmpty() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(CompatibilityEndpointURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+
+    await CompatibilityEndpointURLProtocol.stub.reset()
+    let service = APIService.testingInstance()
+    let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
+    service.tokenForTesting = "token"
+
+    // 从未配置过目录时后端回 value: null。
+    await CompatibilityEndpointURLProtocol.stub.setPublicDirectoriesResponse(
+      #"{"success":true,"data":{"value":null}}"#.data(using: .utf8))
+    let nullValue = try await service.fetchDirectories()
+    XCTAssertTrue(nullValue.isEmpty)
+
+    // 缺 value 键同样按空列表。
+    await CompatibilityEndpointURLProtocol.stub.setPublicDirectoriesResponse(
+      #"{"success":true,"data":{}}"#.data(using: .utf8))
+    let missingValue = try await service.fetchDirectories()
+    XCTAssertTrue(missingValue.isEmpty)
+  }
+
   func testSubscriptionActionsMatchBackendSuccessResponseContract() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(CompatibilityEndpointURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
@@ -2012,6 +2036,7 @@ private actor CompatibilityEndpointURLProtocolStub {
   private var subscriptionLookupResponse: Data?
   private var manualMediaResponses: [String: CompatibilityEndpointStubResponse] = [:]
   private var mediaServerExistsResponse: Data?
+  private var publicDirectoriesResponse: Data?
   private var detailLoadResponses: [String: CompatibilityEndpointStubResponse] = [:]
   private var mediaMappingResponse: Data?
   private var mediaMappingGate: CompatibilityEndpointAsyncGate?
@@ -2032,6 +2057,7 @@ private actor CompatibilityEndpointURLProtocolStub {
     subscriptionLookupResponse = nil
     manualMediaResponses.removeAll()
     mediaServerExistsResponse = nil
+    publicDirectoriesResponse = nil
     detailLoadResponses.removeAll()
     mediaMappingResponse = nil
     mediaMappingGate = nil
@@ -2062,6 +2088,10 @@ private actor CompatibilityEndpointURLProtocolStub {
 
   func setMediaServerExistsResponse(_ response: Data?) {
     mediaServerExistsResponse = response
+  }
+
+  func setPublicDirectoriesResponse(_ response: Data?) {
+    publicDirectoriesResponse = response
   }
 
   func setUserSettingsFailure(statusCode: Int?) {
@@ -2266,6 +2296,11 @@ private actor CompatibilityEndpointURLProtocolStub {
           .data(using: .utf8)!
         : #"{"success":true,"message":null,"message_i18n":null,"data":{}}"#
           .data(using: .utf8)!
+    } else if url.path == "/api/v1/system/setting/public/Directories",
+      let publicDirectoriesResponse
+    {
+      statusCode = 200
+      data = publicDirectoriesResponse
     } else {
       statusCode = 200
       data = #"{"success":true,"data":{"value":[]}}"#.data(using: .utf8)!
