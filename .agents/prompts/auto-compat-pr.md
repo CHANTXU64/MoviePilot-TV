@@ -70,12 +70,13 @@ git -C "$WT" clean -fd
 
    已有 `<tag>` 快照时，`provenance-<tag>.json` 里的 `commit` 等于 `git rev-parse <tag>^{commit}` 才能复用，否则重新生成。确认 `--diff-baseline` 首行打印的基线版本等于 `<prev>`（worktree 刚重置到 `origin/main`，该基线钉死在 `<prev_recorded_commit>`，不受 `<prev>` 标签前移影响）。
 
-3. TV 契约检查，在 worktree 里运行（在修改 `openapi-baseline.json` 之前；不设 `MOVIEPILOT_COMPAT_UPSTREAM_BASELINE` 时默认加载 worktree 里的 `openapi-baseline.json` 作为 `<prev_recorded_commit>` 基线）：
+3. TV 契约检查，在 worktree 里运行（在修改 `openapi-baseline.json` 之前；不设 `MOVIEPILOT_COMPAT_UPSTREAM_BASELINE` 时默认加载 worktree 里的 `openapi-baseline.json` 作为 `<prev_recorded_commit>` 基线），完整原始输出落盘供审查子代理直读：
 
    ```bash
+   CONTRACT_LOG=/tmp/mp-tv-auto-compat-<tag>-contract.log
    MOVIEPILOT_COMPAT_UPSTREAM_SNAPSHOT=<主仓库>/.upstream-contracts/openapi-<tag>.json \
    python3 scripts/test-tvos.py --runtime 27.2 \
-     --only-testing MoviePilot-TV-Tests/UpstreamContractSnapshotTests
+     --only-testing MoviePilot-TV-Tests/UpstreamContractSnapshotTests 2>&1 | tee "$CONTRACT_LOG"
    ```
 
    有 review 或下方可放行的响应未使用字段 failure 时这个用例会断言失败，逐条看报告归类。同一份报告会打印两遍（一次直接输出，一次在断言信息里），不要重复计数。编译失败、快照加载失败、报告不完整，一律按失败停下。
@@ -125,7 +126,7 @@ python3 scripts/test-tvos.py --full --runtime 27.2 --skip-top-shelf 2>&1 | tee "
 commit 之前，启动一个**新的子代理**，要求它读 `.agents/prompts/auto-compat-pr-reviewer.md` 并照做。它必须能读到 worktree 和 `../MoviePilot`、`../MoviePilot-Frontend`。交给它的只是事实：
 
 - worktree 路径、`<prev>` → `<tag>`、前后端实际提交范围（含 `<prev_recorded_commit>`、若 `<prev>` 前移则附 `<prev_remote_commit>`，以及 `<prev_web_base>` → `<target_web>`）；
-- 第 4 步的 `--diff-baseline` 输出和契约检查报告；
+- 第 4 步的 `--diff-baseline` 输出和契约检查原始日志路径 `$CONTRACT_LOG`；
 - 第 6 步的命令和日志路径 `$LOG`；
 - 拟用的 commit message 和 PR 正文。
 
