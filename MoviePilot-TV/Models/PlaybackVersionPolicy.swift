@@ -17,11 +17,18 @@ nonisolated enum PlaybackVersionPolicy {
       let file = path?.split(whereSeparator: { $0 == "?" || $0 == "#" }).first?
         .split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init)
       let labels = [name, file].compactMap { $0?.lowercased() }
-      if ["iso", "bluray", "dvd"].contains(container?.lowercased() ?? "") || file?.lowercased().hasSuffix(".iso") == true
-        || labels.contains(where: { $0.range(of: Self.partPattern, options: .regularExpression) != nil }) {
+      let hasPartLabel = labels.contains { $0.range(of: Self.partPattern, options: .regularExpression) != nil }
+      let hasExtraLabel = labels.contains { $0.range(of: Self.extraPattern, options: .regularExpression) != nil }
+      let isDiscContainer = ServerMediaSource.isOpticalDiscContainer(container)
+        || file?.lowercased().hasSuffix(".iso") == true
+      // 明确标注的附加内容优先于容器：原盘本身也可能只是一个花絮。分卷标记仍排在它前面，
+      // 保留多碟原盘不按短片长判为花絮的防误判。
+      if hasPartLabel {
         self = .part
-      } else if labels.contains(where: { $0.range(of: Self.extraPattern, options: .regularExpression) != nil }) {
+      } else if hasExtraLabel {
         self = .extra
+      } else if isDiscContainer {
+        self = .part
       } else {
         self = .ordinary
       }

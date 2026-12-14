@@ -100,22 +100,20 @@ nonisolated enum PlaybackFailureMessage {
   }
 
   /// 已记住的手动版本在首帧前失败时，是否应遗忘记忆以便下次恢复自动选版。
-  /// 仅在片源本身不可播时遗忘；网络波动、鉴权/限流/证书、设备环境或远程 STRM 临时代理 5xx 不清掉用户选择。
-  static func shouldForgetRememberedVersion(for failure: PlaybackFailure, source: ServerMediaSource?) -> Bool {
+  /// 仅在能确定片源本身永久不可播时遗忘；网络波动、鉴权/限流/证书、设备环境、
+  /// 反向代理或转码服务的 5xx、没有状态码都不清掉用户选择。
+  /// 只看失败本身：片源是本地还是远程、什么容器都不影响判定。
+  static func shouldForgetRememberedVersion(for failure: PlaybackFailure) -> Bool {
     if failure.kind == initializationKind { return false }
     guard let raw = failure.kind else { return false }
     switch PlaybackErrorKind(rawValue: raw) {
     case .sourceOpenFailed:
       return !isNetworkFailure(failure)
     case .sourceRefused:
+      // 404 / 410 明确表示片源不在了。其余状态码都可能只是一次临时故障：鉴权、限流、
+      // 反向代理或 Emby 代转的 5xx、以及读不到状态码的情况，都保留用户手动选过的版本。
       let code = failure.underlyingCode
-      if code == 401 || code == 403 || code == 503 { return false }
-      if let source, source.isRemote, let code, (500...599).contains(code),
-        source.container?.lowercased() != "strm"
-      {
-        return false
-      }
-      return true
+      return code == 404 || code == 410
     case .nativeItemFailed:
       return !isNetworkFailure(failure)
     case .sourceFabricatesRanges, .customSourceProbeFailed, .encryptedWithoutKey, .decryptionFailed,
@@ -160,6 +158,14 @@ nonisolated enum PlaybackFailureMessage {
   static let playbackInterrupted = "播放意外中断，无法继续播放该影片"
   static let playerInitializationFailed = "播放器初始化失败，请稍后重试"
   static let playbackFailedGeneric = "播放器出错，无法播放该影片"
+
+  /// 记住的版本首帧前失败、但这次不清记忆时补一句换版出口：播放器没打开，版本菜单也就用不了。
+  /// 只写是什么、去哪里操作；清除范围和后果由设置页的确认框说明。
+  static let rememberedVersionHint = "已记住的版本无法播放，可在「设置 → 播放」清除选版记忆"
+
+  static func withRememberedVersionHint(_ message: String) -> String {
+    "\(message)；\(rememberedVersionHint)"
+  }
 
   /// FFmpeg 的 `AVERROR_INVALIDDATA`（`FFERRTAG('I','N','D','A')`）：数据不是认得的格式。
   static let invalidDataCode = -1_094_995_529

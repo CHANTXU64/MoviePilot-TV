@@ -67,6 +67,8 @@ final class PlaybackSession: Identifiable {
 
   var isPlayingExtra: Bool { isPlayingSecondaryTitle || prepared.stream.isExtra }
   private var confirmedPosition: Double?
+  /// 上次核对起播点用的片长。片长变了要重新核对：换版时引擎在异步载入开始前仍可能报着旧片长。
+  private var overshootCheckedDuration: Double?
   private var viewingState: ViewingState = .watching
   /// 当前条目已交给播放器；换条目后等播放界面再次调用 `start()`。
   private var isItemLoaded = false
@@ -212,6 +214,8 @@ final class PlaybackSession: Identifiable {
     // Emby 给的外挂、默认流编号和轨道表只对应正片。
     if !asMain { payload.externalSubtitles = [] }
     let resumePosition = frozenMain?.progress.positionSeconds ?? 0
+    // 换了标题就是换了一份片长，起播点核对要按新标题重新做一次。
+    overshootCheckedDuration = nil
     player.load(
       payload, startTime: asMain && resumePosition > 0 ? resumePosition : nil,
       selection: trackSelection(forMainTitle: asMain))
@@ -229,10 +233,48 @@ final class PlaybackSession: Identifiable {
     return true
   }
 
+  /// 引擎报出片长、且这次载入已经返回后，片长未知的片源上若起播点已过 90%，按「达到或超过目标已知片长
+  /// 则从头播」重载一次。否则退后台或退出时，这段没看过的位置会配上短版的时长被判成看完，写回
+  /// `Played = true` 并清掉续播点。
+  /// 只核对片长未知的片源：已知片长时首次起播的续播点已由 `resumePosition` 按 90% 过滤，换版时
+  /// `replaceItem` 的 `exceedsDuration` 已把超出目标片长的位置归零，这里再判一次会把正常换版拉回开头。
+  /// 阈值只用 90%，不带片尾标记：从片尾标记之后续播是既有行为，不能在这里被拉回开头。
+  /// 同一份片长只核对一次；起播时就冻结了续播点，所以核对前后立即退后台都不会写错。
+  @discardableResult
+  private func correctStartOvershootIfNeeded() -> Bool {
+    guard !isStopped, isItemLoaded, let player, player.duration > 0,
+      (prepared.stream.source.runtimeSeconds ?? 0) <= 0,
+      player.isLoadReturned || player.isPlaybackReady,
+      player.duration != overshootCheckedDuration
+    else { return false }
+    overshootCheckedDuration = player.duration
+    guard frozenMain == nil, startPosition > 0,
+      PlaybackResumePolicy.isCompleted(positionSeconds: startPosition, durationSeconds: player.duration)
+    else { return false }
+    Logger.info("[Playback] 起播位置超出实际片长，从头播放")
+    freezeResumePointIfNeeded()
+    startPosition = 0
+    confirmedPosition = nil
+    viewingState = .watching
+    lastReportedPause = false
+    player.load(prepared.stream.primary.payload, startTime: nil, selection: trackSelection(forMainTitle: true))
+    return true
+  }
+
   /// 当前条目已交给播放器：上报开始，之后的暂停、进度和停止也要上报。
   private func itemDidLoad() {
     isItemLoaded = true
+    freezeResumePointIfNeeded()
     report(.start, isPaused: false, position: startPosition)
+  }
+
+  /// 本次载入确认首个位置之前，退出和退后台都写回起播时的续播点：同一版本正常续播和换版到更短的片源，
+  /// 都不能拿当前版本的时长去判「看完」。引擎读到片长、更新回调还在主队列时退后台的窗口也由它兜住。
+  private func freezeResumePointIfNeeded() {
+    guard startPosition > 0, previousVersionProgress == nil else { return }
+    previousVersionProgress = WatchProgress(
+      itemID: prepared.item.id, completed: false, positionSeconds: startPosition, durationSeconds: nil,
+      playedAt: Date())
   }
 
   /// 测试用：不启动播放器，直接进入条目已交给播放器之后的上报流程。
@@ -257,6 +299,8 @@ final class PlaybackSession: Identifiable {
     let exceedsDuration = next.stream.source.runtimeSeconds.map { $0 > 0 && position >= $0 } ?? false
     self.startPosition = isPlayingExtra || exceedsDuration ? 0 : position
     confirmedPosition = nil
+    // 换版后按新版本的片长重新核对一次起播点。
+    overshootCheckedDuration = nil
     viewingState = .watching
     lastReportedPause = false
   }
@@ -371,17 +415,22 @@ final class PlaybackSession: Identifiable {
     guard !isStopped, generation == player?.generation else { return }
     switch event {
     case .failed(let failure):
+      var keepsRememberedVersion = false
       if isItemLoaded, confirmedPosition == nil, player?.firstFrameAt == nil, !isPlayingExtra,
-        case .remembered(let id) = prepared.stream.versionPreference, id == mediaSource.id,
-        PlaybackFailureMessage.shouldForgetRememberedVersion(for: failure, source: mediaSource)
+        case .remembered(let id) = prepared.stream.versionPreference, id == mediaSource.id
       {
-        versionStore.forget(id, for: currentFile)
+        if PlaybackFailureMessage.shouldForgetRememberedVersion(for: failure) {
+          versionStore.forget(id, for: currentFile)
+        } else {
+          keepsRememberedVersion = true
+        }
       }
       Logger.error(
         "[Playback] 播放失败: \(failure.kind ?? "unknown") \(failure.underlyingDomain ?? "") "
           + "\(failure.underlyingCode.map(String.init) ?? "") \(PlaybackLog.redacted(failure.message))")
-      onFailure?(PlaybackFailureMessage.message(
-        for: failure, source: mediaSource, beforeFirstFrame: player?.firstFrameAt == nil))
+      let message = PlaybackFailureMessage.message(
+        for: failure, source: mediaSource, beforeFirstFrame: player?.firstFrameAt == nil)
+      onFailure?(keepsRememberedVersion ? PlaybackFailureMessage.withRememberedVersionHint(message) : message)
     case .statusChanged(.paused):
       handlePauseChange(isPaused: true)
     case .statusChanged(.playing):
@@ -390,6 +439,7 @@ final class PlaybackSession: Identifiable {
       if isItemLoaded, !isPlayingSecondaryTitle { viewingState = .afterSeek(firstPlayingPosition: nil) }
     case .positionConfirmed(let position, let isPlaying):
       guard isItemLoaded else { return }
+      if correctStartOvershootIfNeeded() { return }
       if frozenMain != nil {
         if restoreClampedMainTitleIfNeeded() { return }
         guard !isPlayingSecondaryTitle else { return }
@@ -422,6 +472,7 @@ final class PlaybackSession: Identifiable {
         .progress(progress), isPaused: player?.status == .paused,
         position: frozenMain?.progress.positionSeconds ?? currentSeconds, kind: .tracks)
     case .updated:
+      if correctStartOvershootIfNeeded() { return }
       if restoreClampedMainTitleIfNeeded() { return }
       if isItemLoaded, let startup, let loaded = player?.loadReturnedAt, let frame = player?.firstFrameAt {
         Logger.info(startup.summary(loaded: loaded, firstFrame: frame))

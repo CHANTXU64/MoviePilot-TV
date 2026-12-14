@@ -622,6 +622,15 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
 
   var isDirectlyPlayable: Bool { unsupportedReason == nil }
 
+  /// 光盘源：ISO 镜像、蓝光或 DVD 文件夹。Emby 解析时已把识别出的镜像统一成 `iso`，
+  /// 这里比对归一化后的容器。判版本角色和判片长是否探测过都读它，不要再各写一份容器名。
+  var isOpticalDisc: Bool { Self.isOpticalDiscContainer(container) }
+
+  /// 只按容器名判断光盘源；原始文件名的 `.iso` 后缀由 `PlaybackVersionPolicy.Hint` 另行兜底。
+  static func isOpticalDiscContainer(_ container: String?) -> Bool {
+    ["iso", "bluray", "dvd"].contains(container?.lowercased() ?? "")
+  }
+
   /// 服务器检测出的片尾起点（秒），由 `markers` 里的片尾标记派生；多个时取最早的（与检测出多个标记时的旧行为一致）。
   /// 看完判定见 `PlaybackResumePolicy`。
   var creditsStartSeconds: Double? {

@@ -376,7 +376,9 @@ final class AetherPlayer {
   @ObservationIgnored private var loadTask: Task<Void, Never>?
   /// 已经返回的那次载入；载入返回前的出错由载入自己报。
   @ObservationIgnored private var returnedLoadGeneration: UInt64?
-  var isLoadReturned: Bool { returnedLoadGeneration == generation }
+  /// 测试用：真实引擎在测试地址上载入不会返回，用它代替本次载入已返回。
+  @ObservationIgnored var loadReturnedForTesting = false
+  var isLoadReturned: Bool { loadReturnedForTesting || returnedLoadGeneration == generation }
   @ObservationIgnored private var reportedFailureGeneration: UInt64?
   @ObservationIgnored private var isUpdateScheduled = false
   @ObservationIgnored private var rate: Double = 1
@@ -443,7 +445,10 @@ final class AetherPlayer {
   var rebufferFraction: Double? { latestRebufferProgress?.fraction }
   @ObservationIgnored private(set) var isSeeking = false
   /// 片长（秒）；还没读到时为 0。
-  var duration: Double { engine?.duration ?? 0 }
+  var duration: Double { durationForTesting ?? engine?.duration ?? 0 }
+
+  /// 测试用：真实引擎在测试地址上读不到文件，用它代替引擎报出的片长。
+  @ObservationIgnored var durationForTesting: Double?
   /// 播放位置（秒），与进度条同一轴。
   var position: Double { engine?.clock.currentTime ?? 0 }
   /// 首帧已经可以显示（每次载入重新计）。
