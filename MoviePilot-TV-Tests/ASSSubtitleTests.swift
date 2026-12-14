@@ -1,0 +1,423 @@
+import XCTest
+import AetherEngine
+import CoreText
+
+@testable import MoviePilot_TV
+
+/// 阶段 5：libass 字幕自带样式。覆盖读屏文字提取、载入参数、账号设置兼容和真实渲染。
+final class ASSSubtitleTests: XCTestCase {
+
+  // MARK: - 读屏文字
+
+  func testPlainTextDropsEventFieldsAndOverrideTags() {
+    XCTAssertEqual(
+      ASSSubtitleText.plainText(fromEventLine: "0,0,Default,,0,0,0,,{\\an8\\b1}Hello,\\Nworld"),
+      "Hello,\nworld",
+      "第 9 个字段里的逗号属于字幕文字")
+    XCTAssertEqual(
+      ASSSubtitleText.plainText(fromEventLine: "0,0,Default,,0,0,0,,{\\pos(1,2)}你好{\\i1}世界{\\i0}"),
+      "你好世界")
+    XCTAssertEqual(
+      ASSSubtitleText.plainText(fromEventLine: "0,0,Default,,0,0,0,,第一行\\n第二行\\h空格"),
+      "第一行\n第二行 空格")
+    XCTAssertEqual(
+      ASSSubtitleText.plainText(
+        fromEventLine: "0,0,Default,,0,0,0,,上\n0,0,Default,,0,0,0,,下"),
+      "上\n下",
+      "同一 cue 里拼了多条事件行时逐条取文字，不能把下一行的字段当正文")
+  }
+
+  func testDrawingEventsAreFiltered() {
+    XCTAssertEqual(
+      ASSSubtitleText.plainText(fromEventLine: "0,0,Default,,0,0,0,,{\\p1}m 0 0 l 10 0 10 10{\\p0}文字"),
+      "文字",
+      "绘图结束后的文字仍要保留")
+    XCTAssertNil(
+      ASSSubtitleText.plainText(fromEventLine: "0,0,Default,,0,0,0,,{\\p1}m 0 0 l 10 0 10 10"),
+      "整条绘图行没有可读文字")
+    XCTAssertNil(
+      ASSSubtitleText.plainText(fromEventLine: "0,0,Default,,0,0,0,,{\\p 1}m 0 0{\\r}还在绘图"),
+      "\\r 不结束绘图，与引擎记录的 libass 行为一致")
+    XCTAssertEqual(
+      ASSSubtitleText.plainText(fromEventLine: "0,0,Default,,0,0,0,,{\\p1}m 0 0{\\p}文字"),
+      "文字",
+      "单独的 \\p 结束绘图")
+  }
+
+  func testNonEventLinesAreIgnored() {
+    XCTAssertNil(ASSSubtitleText.plainText(fromEventLine: "plain text"))
+    XCTAssertNil(
+      ASSSubtitleText.plainText(fromEventLine: "a,b,c,d,e,f,g,h,不是事件"),
+      "首字段不是 ReadOrder 的数字时不按 ASS 事件解析")
+    XCTAssertTrue(ASSSubtitleText.isASS(codec: "ASS"))
+    XCTAssertTrue(ASSSubtitleText.isASS(codec: "ssa"))
+    XCTAssertFalse(ASSSubtitleText.isASS(codec: "subrip"))
+  }
+
+  // MARK: - 载入参数
+
+  @MainActor
+  func testLoadOptionsFollowTheSubtitleStyleSetting() {
+    let payload = PlaybackPayload(media: .url(URL(string: "https://example.com/a.mkv")!))
+    let styled = AetherPlayer.makeLoadOptions(
+      payload: payload, preferences: LoadPreferences(), matchContentEnabled: false,
+      usesEmbeddedSubtitleStyle: true)
+    XCTAssertTrue(styled.preserveASSMarkup)
+    XCTAssertFalse(styled.skipsContainerAttachments)
+    XCTAssertTrue(styled.readsContainerAttachmentsAtFirstFrame)
+
+    let system = AetherPlayer.makeLoadOptions(
+      payload: payload, preferences: LoadPreferences(), matchContentEnabled: false,
+      usesEmbeddedSubtitleStyle: false)
+    XCTAssertFalse(system.preserveASSMarkup)
+    XCTAssertTrue(system.skipsContainerAttachments)
+    XCTAssertFalse(system.readsContainerAttachmentsAtFirstFrame)
+  }
+
+  // MARK: - 按账号保存
+
+  func testLegacyTrackSettingsKeepValuesAndDefaultTheNewSwitchOff() throws {
+    let legacy = #"{"audio":"英语","subtitle":"繁体中文","mode":"关"}"#.data(using: .utf8)!
+    let decoded = try JSONDecoder().decode(TrackSettings.self, from: legacy)
+    XCTAssertEqual(decoded.audio, .english)
+    XCTAssertEqual(decoded.subtitle, .traditional)
+    XCTAssertEqual(decoded.mode, .off)
+    XCTAssertFalse(decoded.usesEmbeddedSubtitleStyle)
+
+    var styled = decoded
+    styled.usesEmbeddedSubtitleStyle = true
+    let roundTrip = try JSONDecoder().decode(
+      TrackSettings.self, from: JSONEncoder().encode(styled))
+    XCTAssertEqual(roundTrip, styled)
+  }
+
+  @MainActor
+  func testStyleSettingIsPerAccountAndSurvivesTrackMemoryClear() throws {
+    let suite = "ASSSubtitleTests-\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let first = TrackMemoryStore(profile: "first", defaults: defaults)
+    let second = TrackMemoryStore(profile: "second", defaults: defaults)
+    first.settings = TrackSettings(
+      audio: .english, subtitle: .traditional, mode: .on, usesEmbeddedSubtitleStyle: true)
+    XCTAssertTrue(first.settings.usesEmbeddedSubtitleStyle)
+    XCTAssertFalse(second.settings.usesEmbeddedSubtitleStyle, "另一个账号不继承")
+    first.clear()
+    XCTAssertTrue(first.settings.usesEmbeddedSubtitleStyle, "清除选轨记忆不重置样式开关")
+    XCTAssertEqual(first.settings.audio, .english)
+  }
+
+  func testASSSubtitleDecisionMatrix() {
+    let regular = PlayerTrack(id: 2, codec: "ass", assHeader: "header")
+    let external = PlayerTrack(id: 5, codec: "ass", isExternal: true)
+    let forced = PlayerTrack(id: 3, codec: "ssa", isForced: true, assHeader: "header")
+    XCTAssertEqual(
+      ASSSubtitleSelection.decision(styleEnabled: false, mode: .on, track: regular, sidecarHeader: "h"),
+      .none, "开关关闭")
+    XCTAssertEqual(
+      ASSSubtitleSelection.decision(styleEnabled: true, mode: .off, track: regular, sidecarHeader: "h"),
+      .none, "字幕模式关闭")
+    XCTAssertEqual(
+      ASSSubtitleSelection.decision(styleEnabled: true, mode: .on, track: nil, sidecarHeader: "h"),
+      .none, "没有激活轨")
+    XCTAssertEqual(
+      ASSSubtitleSelection.decision(
+        styleEnabled: true, mode: .on, track: PlayerTrack(id: 4, codec: "subrip", assHeader: "header"),
+        sidecarHeader: "h"),
+      .none, "SRT 不交给 libass")
+    XCTAssertEqual(
+      ASSSubtitleSelection.decision(styleEnabled: true, mode: .on, track: regular, sidecarHeader: nil),
+      .activate(trackID: 2, header: "header"), "内嵌 ASS 用轨道头")
+    XCTAssertEqual(
+      ASSSubtitleSelection.decision(styleEnabled: true, mode: .on, track: external, sidecarHeader: "sidecar"),
+      .activate(trackID: 5, header: "sidecar"), "外挂 ASS 用 sidecar 头")
+    XCTAssertEqual(
+      ASSSubtitleSelection.decision(styleEnabled: true, mode: .on, track: external, sidecarHeader: nil),
+      .none, "外挂头还没到")
+    XCTAssertEqual(
+      ASSSubtitleSelection.decision(
+        styleEnabled: true, mode: .on, track: PlayerTrack(id: 6, codec: "ass", assHeader: " \n "),
+        sidecarHeader: nil),
+      .none, "空白脚本头")
+    XCTAssertEqual(
+      ASSSubtitleSelection.decision(
+        styleEnabled: true, mode: .forcedOnly, track: regular, sidecarHeader: nil),
+      .none, "仅强制不接受完整 ASS 轨")
+    XCTAssertEqual(
+      ASSSubtitleSelection.decision(styleEnabled: true, mode: .forcedOnly, track: forced, sidecarHeader: nil),
+      .activate(trackID: 3, header: "header"), "仅强制接受标了强制的 ASS 轨")
+    XCTAssertEqual(
+      ASSSubtitleSelection.decision(
+        styleEnabled: true, mode: .forcedOnly, track: external, sidecarHeader: "sidecar"),
+      .none, "仅强制下外挂完整 ASS 轨不画")
+  }
+
+  @MainActor
+  func testPlayerExposesPauseForSubtitleRefresh() {
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals)
+    defer { player.stop() }
+    signals.finishReading(chapters: [])
+    XCTAssertTrue(player.isPlaying)
+    signals.pause()
+    XCTAssertFalse(player.isPlaying, "暂停要能驱动播放界面停掉逐帧字幕刷新")
+  }
+
+  @MainActor
+  func testSelectedEmbeddedASSTrackActivatesLibass() async throws {
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals)
+    defer { player.stop() }
+    player.load(
+      PlaybackPayload(media: .url(URL(string: "https://example.invalid/movie.mkv")!)),
+      startTime: nil,
+      selection: TrackSelectionPolicy(
+        settings: TrackSettings(mode: .on, usesEmbeddedSubtitleStyle: true)))
+    try await signals.waitUntilEngineTakesOver(player)
+    signals.subtitleTracks = [
+      TrackInfo(
+        id: 2, name: "简体中文", codec: "ass", language: "zh", isDefault: true,
+        assHeader: Self.assHeader)
+    ]
+    player.selectSubtitleTrack(2)
+    signals.activeSubtitleTrackIndex = 2
+    XCTAssertTrue(player.isRenderingASSSubtitle)
+    XCTAssertNotNil(player.assRenderer)
+    signals.subtitleCues = [
+      SubtitleCue(
+        id: 10, startTime: 0, endTime: 5, body: .text("0,0,Default,,0,0,0,,Hello"))
+    ]
+    XCTAssertEqual(player.subtitles.snapshot?.text, "Hello", "ASS 原始事件行要转成读屏纯文字")
+  }
+
+  // MARK: - libass 渲染
+
+  @MainActor
+  func testRendererDrawsOnlyInsideTheCueRange() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    renderer.setGeometry(
+      frameSize: CGSize(width: 384, height: 216), storageSize: CGSize(width: 384, height: 216),
+      pixelAspect: 1, scale: 1)
+    renderer.activate(
+      header: Self.assHeader,
+      events: [ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,Hello", start: 1, end: 3)])
+
+    guard case .image(let frame) = renderer.render(at: 2, force: true) else {
+      return XCTFail("播放时间内应有一帧字幕")
+    }
+    XCTAssertGreaterThan(frame.image.width, 0)
+    XCTAssertGreaterThan(frame.image.height, 0)
+    XCTAssertGreaterThan(frame.frame.width, 0)
+
+    guard case .unchanged = renderer.render(at: 2) else {
+      return XCTFail("同一时间重画应判定为没有变化")
+    }
+    guard case .cleared = renderer.render(at: 10, force: true) else {
+      return XCTFail("字幕结束后应清空画面")
+    }
+  }
+
+  /// 注入一份真实的系统字体附件后再渲染：验证 `ass_add_font` → 重新 `ass_set_fonts` 的注入路径
+  /// 不影响后续排版。系统字体路径只在模拟器可读，读不到时跳过。
+  @MainActor
+  func testFontInjectionKeepsRendering() throws {
+    let fontData = try Self.systemFontData()
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    renderer.setFonts([ASSSubtitleFont(name: "Injected.ttc", data: fontData)])
+    renderer.setGeometry(
+      frameSize: CGSize(width: 384, height: 216), storageSize: CGSize(width: 384, height: 216),
+      pixelAspect: 1, scale: 1)
+    renderer.activate(
+      header: Self.assHeader,
+      events: [ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,Hello", start: 1, end: 3)])
+    guard case .image = renderer.render(at: 2, force: true) else {
+      return XCTFail("注入字体后仍应渲染出字幕")
+    }
+  }
+
+  /// 字体在首帧之后才到时，已经画出来的那一句要按新字体重排重画，不能停在 fallback 字形。
+  @MainActor
+  func testFontInjectionRepaintsTheCurrentFrame() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    renderer.setGeometry(
+      frameSize: CGSize(width: 384, height: 216), storageSize: CGSize(width: 384, height: 216),
+      pixelAspect: 1, scale: 1)
+    renderer.activate(
+      header: Self.assHeader,
+      events: [ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,Hello", start: 1, end: 3)])
+    guard case .image = renderer.render(at: 2, force: true) else {
+      return XCTFail("播放时间内应有一帧字幕")
+    }
+    guard case .unchanged = renderer.render(at: 2) else {
+      return XCTFail("同一时间重画应判定为没有变化")
+    }
+
+    let generation = renderer.invalidationGeneration
+    renderer.setFonts([ASSSubtitleFont(name: "Injected.ttc", data: try Self.systemFontData())])
+    XCTAssertNotEqual(renderer.invalidationGeneration, generation, "字体注入后要按新字体重排")
+    guard case .image = renderer.render(at: 2) else {
+      return XCTFail("字体到达后同一时间也要重画")
+    }
+  }
+
+  /// 负起始时间要保留原值：截到 0 会把「-1 秒到 1 秒」拖成「0 秒到 2 秒」。
+  @MainActor
+  func testNegativeStartKeepsTheAuthoredEnd() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    let size = CGSize(width: 384, height: 216)
+    renderer.setGeometry(frameSize: size, storageSize: size, pixelAspect: 1, scale: 1)
+    renderer.activate(
+      header: Self.assHeader,
+      events: [ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,Hello", start: -1, end: 1)])
+
+    guard case .image = renderer.render(at: 0.5, force: true) else {
+      return XCTFail("负起始时间的字幕在 0.5 秒应显示")
+    }
+    guard case .cleared = renderer.render(at: 1.5, force: true) else {
+      return XCTFail("原来到 1 秒结束的字幕不能在 1.5 秒还显示")
+    }
+  }
+
+  /// 预读的未来字幕只应让 libass 检查一次，不应重新合成当前这张位图。
+  @MainActor
+  func testPreloadedFutureEventDoesNotRepaint() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    let size = CGSize(width: 384, height: 216)
+    renderer.setGeometry(frameSize: size, storageSize: size, pixelAspect: 1, scale: 1)
+    renderer.activate(
+      header: Self.assHeader,
+      events: [ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,now", start: 0, end: 4)])
+    guard case .image = renderer.render(at: 2, force: true) else {
+      return XCTFail("当前字幕应正常显示")
+    }
+
+    renderer.consume([ASSSubtitleEvent(text: "1,0,Default,,0,0,0,,future", start: 30, end: 31)])
+    guard case .unchanged = renderer.render(at: 2) else {
+      return XCTFail("预读未来字幕不应让当前画面重新合成")
+    }
+  }
+
+  /// 换句恰好和预读同时发生时，libass 报告的换句不能被吞掉，否则屏上会停在上一句。
+  @MainActor
+  func testBoundaryChangeWithPreloadStillRepaints() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    let size = CGSize(width: 384, height: 216)
+    renderer.setGeometry(frameSize: size, storageSize: size, pixelAspect: 1, scale: 1)
+    renderer.activate(
+      header: Self.assHeader,
+      events: [
+        ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,first", start: 0, end: 1),
+        ASSSubtitleEvent(text: "1,0,Default,,0,0,0,,second", start: 1, end: 4),
+      ])
+    guard case .image = renderer.render(at: 0.9, force: true) else {
+      return XCTFail("第一句应正常显示")
+    }
+
+    renderer.consume([ASSSubtitleEvent(text: "2,0,Default,,0,0,0,,future", start: 30, end: 31)])
+    guard case .image = renderer.render(at: 1.0) else {
+      return XCTFail("换句和预读同时发生时仍要重画")
+    }
+  }
+
+  /// 新事件到达后立刻追加，不依赖整份脚本重读：暂停或跳转后迟到的字幕也要能显示。
+  @MainActor
+  func testConsumedEventAppearsWithoutReload() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    let size = CGSize(width: 384, height: 216)
+    renderer.setGeometry(frameSize: size, storageSize: size, pixelAspect: 1, scale: 1)
+    renderer.activate(header: Self.assHeader, events: [])
+    guard case .cleared = renderer.render(at: 2, force: true) else {
+      return XCTFail("还没有事件时应该没有画面")
+    }
+
+    renderer.consume([ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,Hello", start: 1, end: 3)])
+    XCTAssertEqual(renderer.appendedChunkCount, 1)
+    guard case .image = renderer.render(at: 2, force: true) else {
+      return XCTFail("追加的事件要立刻显示出画面")
+    }
+  }
+
+  /// 跳转后引擎会重发同一批事件，按内容去重不能重复追加。
+  @MainActor
+  func testDuplicateEventsAreIgnored() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    let size = CGSize(width: 384, height: 216)
+    renderer.setGeometry(frameSize: size, storageSize: size, pixelAspect: 1, scale: 1)
+    renderer.activate(header: Self.assHeader, events: [])
+    let event = ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,Hello", start: 1, end: 3)
+    renderer.consume([event])
+    renderer.consume([event])
+    XCTAssertEqual(renderer.appendedChunkCount, 1, "同一事件重发不能重复追加")
+  }
+
+  /// 刚追加过事件后马上跳转，落点只有半秒的短字幕也要出现（以前要等 1 秒节流，整句会错过）。
+  @MainActor
+  func testShortCueAfterSeekAppearsImmediately() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    let size = CGSize(width: 384, height: 216)
+    renderer.setGeometry(frameSize: size, storageSize: size, pixelAspect: 1, scale: 1)
+    renderer.activate(
+      header: Self.assHeader,
+      events: [ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,first", start: 0, end: 0.4)])
+    guard case .image = renderer.render(at: 0.2, force: true) else {
+      return XCTFail("第一句应正常显示")
+    }
+
+    renderer.consume([ASSSubtitleEvent(text: "1,0,Default,,0,0,0,,short", start: 120, end: 120.5)])
+    guard case .image = renderer.render(at: 120.1, force: true) else {
+      return XCTFail("跳转后的短字幕要立刻出现")
+    }
+  }
+
+  /// 系统苹方是新格式（HVF），libass 经 FreeType 取字形。读不了这份字体时中/我/文
+  /// 会退化成同一个方框；这里要求三个字画出不同的位图。
+  @MainActor
+  func testSystemChineseFontRendersDistinctGlyphs() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    let size = CGSize(width: 384, height: 216)
+    renderer.setGeometry(frameSize: size, storageSize: size, pixelAspect: 1, scale: 1)
+
+    var bitmaps: [Data] = []
+    for (index, character) in ["中", "我", "文"].enumerated() {
+      renderer.activate(
+        header: Self.assHeader,
+        events: [
+          ASSSubtitleEvent(
+            text: "0,0,Default,,0,0,0,,\(character)",
+            start: Double(index), end: Double(index) + 1)
+        ])
+      guard case .image(let frame) = renderer.render(at: Double(index) + 0.5, force: true),
+        let data = frame.image.dataProvider?.data as Data?
+      else {
+        return XCTFail("中文字幕没有渲染出画面：\(character)")
+      }
+      bitmaps.append(data)
+    }
+
+    XCTAssertEqual(Set(bitmaps).count, bitmaps.count, "中/我/文 应画出不同的字形，而不是同一个方框")
+  }
+
+  /// 系统字体的实际文件地址在模拟器运行时与固定路径不同，通过 CoreText 取。
+  private static func systemFontData() throws -> Data {
+    let descriptor = CTFontDescriptorCreateWithNameAndSize("Helvetica" as CFString, 12)
+    let fontURL = CTFontDescriptorCopyAttribute(descriptor, kCTFontURLAttribute) as? URL
+    guard let fontURL, let fontData = try? Data(contentsOf: fontURL), !fontData.isEmpty else {
+      throw XCTSkip("当前环境读不到系统字体文件")
+    }
+    return fontData
+  }
+
+  private static let assHeader = """
+    [Script Info]
+    ScriptType: v4.00+
+    PlayResX: 384
+    PlayResY: 216
+
+    [V4+ Styles]
+    Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+    Style: Default,PingFang SC,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1
+
+    [Events]
+    Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+    """
+}

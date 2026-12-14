@@ -1,6 +1,4 @@
-import enum AetherEngine.PlaybackState
-import struct AetherEngine.RebufferProgress
-import enum AetherEngine.VideoRoute
+import AetherEngine
 import Combine
 import Foundation
 import XCTest
@@ -33,6 +31,11 @@ final class EngineSignalsStandIn {
   @Published var selectedDiscTitleID: Int?
   /// 缓冲百分比。缓冲中 `isBuffering` 和时钟都不变，控制条的圆环只靠这个发布值刷新。
   @Published var rebufferProgress: RebufferProgress?
+  @Published var subtitleTracks: [TrackInfo] = []
+  @Published var subtitleCues: [SubtitleCue] = []
+  @Published var sidecarASSHeader: String?
+  @Published var fontAttachments: [FontAttachment] = []
+  @Published var activeSubtitleTrackIndex: Int?
 
   var signals: AetherPlayer.EngineSignals {
     AetherPlayer.EngineSignals(
@@ -42,7 +45,10 @@ final class EngineSignalsStandIn {
       activeAudioTrackIndex: $activeAudioTrackIndex.eraseToAnyPublisher(),
       mediaChapters: $mediaChapters.eraseToAnyPublisher(),
       discChapters: $discChapters.eraseToAnyPublisher(), discTitles: $discTitles.eraseToAnyPublisher(),
-      selectedDiscTitleID: $selectedDiscTitleID.eraseToAnyPublisher(), rebufferProgress: $rebufferProgress.eraseToAnyPublisher())
+      selectedDiscTitleID: $selectedDiscTitleID.eraseToAnyPublisher(), rebufferProgress: $rebufferProgress.eraseToAnyPublisher(),
+      subtitleTracks: $subtitleTracks.eraseToAnyPublisher(), subtitleCues: $subtitleCues.eraseToAnyPublisher(),
+      sidecarASSHeader: $sidecarASSHeader.eraseToAnyPublisher(), fontAttachments: $fontAttachments.eraseToAnyPublisher(),
+      activeSubtitleTrackIndex: $activeSubtitleTrackIndex.eraseToAnyPublisher())
   }
 
   /// 首次起播（自动播放）：定下解码方式并发布换算好的章节，会话就绪，然后开始播放。
@@ -91,6 +97,11 @@ final class EngineSignalsStandIn {
   /// 要等载入返回后 `settleRoute` 才重新发布章节。
   func becomeReadyPaused() {
     isSessionReady = true
+    state = .paused
+  }
+
+  /// 播放中暂停：状态落到 `.paused`，用于验证播放器与播放界面的暂停状态同步。
+  func pause() {
     state = .paused
   }
 

@@ -414,17 +414,7 @@ class APIService: ObservableObject {
   @Published private(set) var settings: GlobalSettings? {
     didSet {
       let useCacheSetting = settings?.GLOBAL_IMAGE_CACHE?.value == true
-      if #available(tvOS 18.0, *) {
-        self.useImageCache = useCacheSetting
-      } else {
-        // 对于 tvOS 17.x 及更早版本，禁用图像缓存以避免 WEBP 解码问题。
-        if useCacheSetting {
-          Logger.info(
-            "Detected tvOS version older than 18.0. Disabling image cache as a workaround for WEBP."
-          )
-        }
-        self.useImageCache = false
-      }
+      self.useImageCache = useCacheSetting
     }
   }
   @Published var useImageCache: Bool = false

@@ -35,7 +35,7 @@
 
 ## ⚠️ 兼容性与已知问题
 
-- **tvOS 版本**: 支持 **tvOS 18.0+**。本项目主要在 **tvOS 26.0+** 环境下开发，建议使用最新的 tvOS 系统获得最佳体验。
+- **tvOS 版本**: 支持 **tvOS 18.4+**。本项目主要在 **tvOS 26.0+** 环境下开发，建议使用最新的 tvOS 系统获得最佳体验。
 - **MoviePilot 版本**: 最低兼容 MoviePilot **v2.15.6**，具体见[已验证的兼容版本](docs/backend-version-records.json)。
 - **Emby 应用内播放**需要 MoviePilot **v3.2.6 或更高版本**和 MoviePilot 管理员账号，并在 MoviePilot 中配置 Apple TV 能访问的 Emby 服务器。
 - **兼容原则**: TV 端以 MoviePilot Web 前端和 MoviePilot 后端当前行为为准，通常不会额外兜底修复。

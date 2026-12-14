@@ -27,6 +27,14 @@ nonisolated enum ThirdPartyNotices {
   /// 和 Package.resolved 里锁定的版本一致（有测试核对）：LGPL 要求指向构建时用的那一版源码。
   static let aetherEngineVersion = "7.82.0"
   static let ffmpegBuildVersion = "4.1.1"
+  /// 字幕自带样式用的预编译包和它带进来的库；源码链接必须指向构建时用的那一版。
+  static let swiftLibassVersion = "1.5.3"
+  static let libassVersion = "0.17.3"
+  static let freetypeVersion = "2.15.0"
+  static let harfbuzzVersion = "8.5.0"
+  static let fribidiVersion = "1.0.14"
+  static let fontconfigVersion = "2.15.0"
+  static let libpngVersion = "1.6.43"
 
   private static let ffmpegBuildSource =
     "源码（FFmpegBuild \(ffmpegBuildVersion)）：https://github.com/superuser404notfound/FFmpegBuild/tree/\(ffmpegBuildVersion)"
@@ -106,6 +114,73 @@ nonisolated enum ThirdPartyNotices {
       license: "MIT",
       details: ["按系统的字幕样式设置显示字幕。", "项目主页：https://github.com/LePips/MediaAccessibilityKit"],
       texts: [.init(title: nil, resource: "MediaAccessibilityKit-LICENSE")]),
+    ThirdPartyNotice(
+      name: "swift-libass",
+      license: "MIT",
+      details: [
+        "libass 的 Swift 包和预编译 xcframework。",
+        "Copyright (c) 2024 Mihai Șeremet",
+        "本应用使用其 fork，重建了 FreeType 2.15.0 以支持系统苹方的新字体格式。",
+        "源码（\(swiftLibassVersion)）：https://github.com/CHANTXU64/swift-libass/tree/\(swiftLibassVersion)",
+      ],
+      texts: [.init(title: nil, resource: "swift-libass-MIT")]),
+    ThirdPartyNotice(
+      name: "libass",
+      license: "ISC",
+      details: [
+        "按片源自带的样式绘制 ASS / SSA 字幕。",
+        "Copyright (C) 2006-2016 libass contributors",
+        "源码（libass \(libassVersion)）：https://github.com/libass/libass/tree/\(libassVersion)",
+        "二进制包（swift-libass \(swiftLibassVersion)）：https://github.com/CHANTXU64/swift-libass/tree/\(swiftLibassVersion)",
+      ],
+      texts: [.init(title: nil, resource: "libass-ISC")]),
+    ThirdPartyNotice(
+      name: "FreeType",
+      license: "FTL",
+      details: [
+        "libass 用来渲染字幕字体。",
+        "Copyright 1996-2002, 2006 by David Turner, Robert Wilhelm, and Werner Lemberg",
+        "源码（\(freetypeVersion)）：https://github.com/freetype/freetype/tree/VER-2-15-0",
+        "项目主页：https://www.freetype.org",
+      ],
+      texts: [.init(title: nil, resource: "FreeType-FTL")]),
+    ThirdPartyNotice(
+      name: "HarfBuzz",
+      license: "MIT",
+      details: [
+        "libass 用来排版复杂文字。",
+        "Copyright © 2010-2023 Google, Inc. 及 HarfBuzz 贡献者",
+        "源码（\(harfbuzzVersion)）：https://github.com/harfbuzz/harfbuzz/tree/\(harfbuzzVersion)",
+      ],
+      texts: [.init(title: nil, resource: "HarfBuzz-MIT")]),
+    ThirdPartyNotice(
+      name: "fontconfig",
+      license: "MIT",
+      details: [
+        "libass 依赖的字体配置库；本应用使用系统 CoreText 提供字体。",
+        "Copyright © 2000-2003 Keith Packard 及 fontconfig 贡献者",
+        "源码（\(fontconfigVersion)）：https://github.com/fontconfig/fontconfig/tree/\(fontconfigVersion)",
+      ],
+      texts: [.init(title: nil, resource: "fontconfig-LICENSE")]),
+    ThirdPartyNotice(
+      name: "libpng",
+      license: "libpng",
+      details: [
+        "FreeType 的可选依赖；本应用重建的 FreeType 关闭了 PNG 位图支持（FT_DISABLE_PNG），目前不参与渲染。",
+        "Copyright (c) 1995-2024 The PNG Reference Library Authors",
+        "源码（\(libpngVersion)）：https://github.com/pnggroup/libpng/tree/v\(libpngVersion)",
+      ],
+      texts: [.init(title: nil, resource: "libpng-LICENSE")]),
+    ThirdPartyNotice(
+      name: "FriBidi",
+      license: "LGPL-2.1+",
+      details: [
+        "libass 用来处理从右到左的文字。",
+        "Copyright (C) 2004-2020 Behdad Esfahbod",
+        "源码（\(fribidiVersion)）：https://github.com/fribidi/fribidi/tree/v\(fribidiVersion)",
+        "本项目以静态库链接；应用源码公开（https://github.com/CHANTXU64/MoviePilot-TV），可重新构建并用修改后的 FriBidi 替换该库。",
+      ],
+      texts: [.init(title: nil, resource: "LGPL-2.1")]),
     ThirdPartyNotice(
       name: "SwiftDate",
       license: "MIT",

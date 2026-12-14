@@ -1,0 +1,334 @@
+import CoreGraphics
+import Foundation
+import SwiftLibass
+
+/// 引擎交出的一条 ASS 事件（`preserveASSMarkup` 的原始行），时间是片源时间轴上的秒。
+nonisolated struct ASSSubtitleEvent: Equatable, Sendable {
+  let text: String
+  let start: Double
+  let end: Double
+}
+
+/// Matroska 里给 ASS 字幕用的内嵌字体。名称只是给 libass 看的附件名。
+nonisolated struct ASSSubtitleFont: Equatable, Sendable {
+  let name: String
+  let data: Data
+}
+
+/// 一块已经排版好的字幕画布。`image` 是一整帧（所有特效层合成在一起），`frame` 是它在画面
+/// 像素坐标里的位置；调用方按屏幕缩放换算成点。
+nonisolated struct ASSRenderedFrame {
+  let image: CGImage
+  let frame: CGRect
+}
+
+/// 用 libass 绘制字幕自带样式。一个播放会话一个实例，换轨只重建 track，不重建库和字体。
+///
+/// 事件按 libass 的增量接口喂：`ass_process_codec_private` 载入样式头，新事件用
+/// `ass_process_chunk` 追加，不再拼整份脚本反复解析。这样暂停或跳转后到达的事件也会立刻生效。
+final class ASSPlaybackRenderer {
+  enum FrameUpdate {
+    /// 与上一帧相同，调用方保留现有画面。
+    case unchanged
+    /// 当前没有字幕，调用方清掉画面。
+    case cleared
+    case image(ASSRenderedFrame)
+  }
+
+  // 析构在 MainActor 之外执行，句柄在此时已没有其他引用，允许非隔离读取。
+  nonisolated(unsafe) private let library: OpaquePointer
+  nonisolated(unsafe) private let renderer: OpaquePointer
+  nonisolated(unsafe) private var track: UnsafeMutablePointer<ASS_Track>?
+  /// 当前轨的脚本头。换字体后要按它重建 track。
+  private var header: String?
+  /// 已经喂给 libass 的事件行，字体换掉后要按新字体重排。
+  private var chunks: [(timecode: Int64, duration: Int64, text: String)] = []
+  /// 内容去重。真实文件的 ReadOrder 常写死为 0，不能交给 libass 去重。
+  private var seenChunks: Set<String> = []
+  private var lastFrameHasImage = false
+  /// 已经加进 libass 的字体。引擎重建时会把 `fontAttachments` 清空再重发同一批字体，
+  /// libass 的库不随引擎重建，所以只注入没见过的，避免 10–30MB 的字体重复复制。
+  private var injectedFontSignatures: Set<String> = []
+  // libass 的句柄和 track 都只在主线程使用（播放界面和播放器都是主线程），不跨线程传递。
+
+  /// 每次追加事件加一；播放界面据此让 libass 检查当前帧，暂停时新到的事件也能显示。
+  private(set) var contentGeneration: UInt64 = 0
+  /// 每次换轨或换字体加一；这两件事会改变排版，播放界面要强制重画。
+  private(set) var invalidationGeneration: UInt64 = 0
+  /// 已接收的事件行数，测试用。
+  private(set) var appendedChunkCount = 0
+  /// 最近一次设置的字幕画布尺寸（像素）。
+  private(set) var frameSize = CGSize.zero
+
+  init?() {
+    guard let library = ass_library_init() else {
+      Logger.warning("[Playback] libass 库初始化失败")
+      return nil
+    }
+    ass_set_extract_fonts(library, 1)
+    guard let renderer = ass_renderer_init(library) else {
+      Logger.warning("[Playback] libass 渲染器初始化失败")
+      ass_library_done(library)
+      return nil
+    }
+    self.library = library
+    self.renderer = renderer
+    // 默认字体用有中文字形的 PingFang SC；Helvetica 没有中文字形，缺字体时中文字幕会变方框。
+    "PingFang SC".withCString { family in
+      ass_set_fonts(renderer, nil, family, Int32(ASS_FONTPROVIDER_CORETEXT.rawValue), nil, 1)
+    }
+  }
+
+  deinit {
+    if let track { ass_free_track(track) }
+    ass_renderer_done(renderer)
+    ass_library_done(library)
+  }
+
+  /// 注册内嵌字体；同一组字体再发布一次时不重复注入。
+  ///
+  /// 字体通常在首帧之后才到（`readsContainerAttachmentsAtFirstFrame`），这时已经画出来的那一句
+  /// 还是 fallback 字形。注入后把事件重放一遍会按新字体重排，不依赖 libass 的 `detect_change`
+  /// 是否把外部换字体算成一次变化。
+  func setFonts(_ fonts: [ASSSubtitleFont]) {
+    var added = false
+    for font in fonts {
+      let name = (font.name as NSString).lastPathComponent
+      guard !name.isEmpty, !font.data.isEmpty else { continue }
+      // 附件名 + 字节数足以识别同一次读取；不对整份字体做哈希，30MB 的字体不必在主线程扫一遍。
+      let signature = "\(name)|\(font.data.count)"
+      guard injectedFontSignatures.insert(signature).inserted else { continue }
+      font.data.withUnsafeBytes { bytes in
+        guard let base = bytes.baseAddress else { return }
+        name.withCString { namePointer in
+          ass_add_font(library, namePointer, base.assumingMemoryBound(to: CChar.self), Int32(font.data.count))
+        }
+      }
+      added = true
+    }
+    guard added else { return }
+    // 有新字体加入后要让 libass 重新挑字体。
+    "PingFang SC".withCString { family in
+      ass_set_fonts(renderer, nil, family, Int32(ASS_FONTPROVIDER_CORETEXT.rawValue), nil, 1)
+    }
+    replayChunksAfterFontChange()
+  }
+
+  /// 换到一条 ASS 轨：新建 track（样式头属于这条轨），把已经拿到的事件都补进去。
+  func activate(header: String, events: [ASSSubtitleEvent]) {
+    let normalized = header.replacingOccurrences(of: "\0", with: "")
+    guard !normalized.isEmpty else {
+      deactivate()
+      return
+    }
+    self.header = normalized
+    chunks.removeAll()
+    seenChunks.removeAll()
+    appendedChunkCount = 0
+    recreateTrack()
+    consume(events)
+    invalidationGeneration += 1
+    lastFrameHasImage = false
+  }
+
+  /// 当前轨的新事件。重复事件按内容去重，跳转后的重发不会重复绘制。
+  func consume(_ events: [ASSSubtitleEvent]) {
+    guard track != nil else { return }
+    var added = false
+    for event in events {
+      // libass 接受负的起始时间；截到 0 会让「-1 秒到 1 秒」变成「0 秒到 2 秒」。
+      let timecode = Int64((event.start * 1000).rounded())
+      let duration = Int64(max(0, (event.end - event.start) * 1000).rounded())
+      // 引擎一个 cue 里可能拼了同一时刻的多条事件行（每个报文矩形一条），逐条追加。
+      for line in event.text.split(separator: "\n", omittingEmptySubsequences: true) {
+        let text = String(line)
+        let key = "\(timecode)|\(duration)|\(text)"
+        guard seenChunks.insert(key).inserted else { continue }
+        chunks.append((timecode, duration, text))
+        appendChunk(timecode: timecode, duration: duration, text: text)
+        added = true
+      }
+    }
+    guard added else { return }
+    appendedChunkCount = chunks.count
+    contentGeneration += 1
+  }
+
+  func deactivate() {
+    if let track { ass_free_track(track) }
+    track = nil
+    header = nil
+    chunks.removeAll()
+    seenChunks.removeAll()
+    appendedChunkCount = 0
+    lastFrameHasImage = false
+  }
+
+  /// 画面区域（不含黑边）、视频存储尺寸和变形片的像素宽高比，三项都按 libass 的建议设置。
+  func setGeometry(frameSize: CGSize, storageSize: CGSize, pixelAspect: CGFloat, scale: CGFloat) {
+    let pixels = CGSize(
+      width: (frameSize.width * scale).rounded(), height: (frameSize.height * scale).rounded())
+    guard pixels.width > 0, pixels.height > 0 else { return }
+    let changed = pixels != self.frameSize
+    self.frameSize = pixels
+    if changed {
+      ass_set_frame_size(renderer, Int32(pixels.width), Int32(pixels.height))
+      lastFrameHasImage = false
+    }
+    if storageSize.width > 0, storageSize.height > 0 {
+      ass_set_storage_size(renderer, Int32(storageSize.width.rounded()), Int32(storageSize.height.rounded()))
+    }
+    if pixelAspect.isFinite, pixelAspect > 0 {
+      ass_set_pixel_aspect(renderer, Double(pixelAspect))
+    }
+  }
+
+  /// 按播放时间渲染一帧。`force` 用在换轨或字体变化之后，即使 libass 判定画面没变也重新取一次。
+  func render(at time: Double, force: Bool = false) -> FrameUpdate {
+    guard time.isFinite else { return .unchanged }
+    guard let track else { return .cleared }
+    var changed: Int32 = 0
+    let milliseconds = Int64((time * 1000).rounded())
+    guard let images = ass_render_frame(renderer, track, milliseconds, &changed) else {
+      lastFrameHasImage = false
+      return .cleared
+    }
+    if changed == 0, !force, lastFrameHasImage { return .unchanged }
+    guard let frame = Self.compose(images, limit: frameSize) else {
+      lastFrameHasImage = false
+      return .cleared
+    }
+    lastFrameHasImage = true
+    return .image(frame)
+  }
+
+  /// 清掉 track 重来；换轨和换字体都走这里。
+  private func recreateTrack() {
+    if let track { ass_free_track(track) }
+    track = nil
+    guard let header, let newTrack = ass_new_track(library) else { return }
+    // 真实文件的 ReadOrder 常写死为 0，去重由 `seenChunks` 负责。
+    ass_set_check_readorder(newTrack, 0)
+    feedHeader(header, to: newTrack)
+    track = newTrack
+  }
+
+  /// MKV 的 CodecPrivate 常常在最后一个 Style 之后就结束；补出 `[Events]` 段，
+  /// 否则 `ass_process_chunk` 没有事件格式可用。
+  private func feedHeader(_ header: String, to track: UnsafeMutablePointer<ASS_Track>) {
+    var text = header
+    if !text.contains("[Events]") {
+      text += "\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    }
+    feed(text) { base, size in
+      ass_process_codec_private(track, base, size)
+    }
+  }
+
+  private func appendChunk(timecode: Int64, duration: Int64, text: String) {
+    guard let track else { return }
+    feed(text) { base, size in
+      ass_process_chunk(track, base, size, timecode, duration)
+    }
+  }
+
+  /// 字体换掉后当前这一帧要按新字体重排：清空已排队的事件，再按原顺序喂一遍。
+  private func replayChunksAfterFontChange() {
+    guard let track, !chunks.isEmpty else { return }
+    ass_flush_events(track)
+    for chunk in chunks {
+      appendChunk(timecode: chunk.timecode, duration: chunk.duration, text: chunk.text)
+    }
+    invalidationGeneration += 1
+    lastFrameHasImage = false
+  }
+
+  /// libass 的这几个接口都要 C 字符串；统一在这里转一次。
+  private func feed(_ text: String, _ body: (UnsafeMutablePointer<CChar>, Int32) -> Void) {
+    var bytes = Array(text.utf8CString)
+    bytes.withUnsafeMutableBufferPointer { buffer in
+      guard let base = buffer.baseAddress else { return }
+      body(base, Int32(buffer.count - 1))
+    }
+  }
+
+  /// 把 libass 的图层链表合成一张图。颜色是 `0xRRGGBBAA`，其中 A 是透明度（255 全透明）。
+  private static func compose(_ images: UnsafeMutablePointer<ASS_Image>?, limit: CGSize) -> ASSRenderedFrame? {
+    var minX = Int.max
+    var minY = Int.max
+    var maxX = Int.min
+    var maxY = Int.min
+    var image: UnsafeMutablePointer<ASS_Image>? = images
+    while let current = image {
+      let value = current.pointee
+      if value.w > 0, value.h > 0 {
+        minX = min(minX, Int(value.dst_x))
+        minY = min(minY, Int(value.dst_y))
+        maxX = max(maxX, Int(value.dst_x) + Int(value.w))
+        maxY = max(maxY, Int(value.dst_y) + Int(value.h))
+      }
+      image = value.next
+    }
+    guard minX != .max, minY != .max, maxX > minX, maxY > minY else { return nil }
+
+    if limit.width > 0, limit.height > 0 {
+      minX = max(0, minX)
+      minY = max(0, minY)
+      maxX = min(Int(limit.width), maxX)
+      maxY = min(Int(limit.height), maxY)
+    }
+    let width = maxX - minX
+    let height = maxY - minY
+    guard width > 0, height > 0 else { return nil }
+
+    var pixels = [UInt8](repeating: 0, count: width * height * 4)
+    image = images
+    while let current = image {
+      let value = current.pointee
+      image = value.next
+      guard value.w > 0, value.h > 0, let bitmap = value.bitmap else { continue }
+      let alpha = 255 - Int(value.color & 0xFF)
+      guard alpha > 0 else { continue }
+      let red = Int((value.color >> 24) & 0xFF)
+      let green = Int((value.color >> 16) & 0xFF)
+      let blue = Int((value.color >> 8) & 0xFF)
+      let originX = Int(value.dst_x) - minX
+      let originY = Int(value.dst_y) - minY
+      let stride = max(Int(value.stride), Int(value.w))
+      let columnStart = max(0, -originX)
+      let columnEnd = min(Int(value.w), width - originX)
+      let rowStart = max(0, -originY)
+      let rowEnd = min(Int(value.h), height - originY)
+      guard columnStart < columnEnd, rowStart < rowEnd else { continue }
+
+      for row in rowStart..<rowEnd {
+        let sourceRow = row * stride
+        let destinationRow = (originY + row) * width
+        for column in columnStart..<columnEnd {
+          let sourceAlpha = Int(bitmap[sourceRow + column]) * alpha / 255
+          guard sourceAlpha > 0 else { continue }
+          let index = (destinationRow + originX + column) * 4
+          let inverse = 255 - sourceAlpha
+          let destinationAlpha = Int(pixels[index + 3])
+          // 目标缓冲区是预乘 alpha 的 RGBA。
+          pixels[index] = UInt8(clamping: (red * sourceAlpha + Int(pixels[index]) * inverse) / 255)
+          pixels[index + 1] = UInt8(clamping: (green * sourceAlpha + Int(pixels[index + 1]) * inverse) / 255)
+          pixels[index + 2] = UInt8(clamping: (blue * sourceAlpha + Int(pixels[index + 2]) * inverse) / 255)
+          pixels[index + 3] = UInt8(clamping: sourceAlpha + destinationAlpha * inverse / 255)
+        }
+      }
+    }
+
+    let data = Data(pixels)
+    guard let provider = CGDataProvider(data: data as CFData),
+      let image = CGImage(
+        width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+          .union(.byteOrder32Big),
+        provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    else { return nil }
+
+    return ASSRenderedFrame(image: image, frame: CGRect(x: minX, y: minY, width: width, height: height))
+  }
+}

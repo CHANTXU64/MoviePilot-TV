@@ -309,7 +309,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(backendVersion: BackendVersion("v3.2.6"), inAppPlaybackEnabled: true),
       [.inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio, .audioLanguage, .subtitleLanguage,
-        .subtitleMode, .clearTrackMemory, .clearVersionMemory])
+        .subtitleMode, .embeddedSubtitleStyle, .clearTrackMemory, .clearVersionMemory])
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(backendVersion: BackendVersion("v3.2.6"), inAppPlaybackEnabled: false),
       [.inAppPlayback],

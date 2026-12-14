@@ -45,6 +45,24 @@ nonisolated struct TrackSettings: Codable, Equatable, Sendable {
   var audio: Audio = .automatic
   var subtitle: Subtitle = .simplified
   var mode: Mode = .on
+  /// 使用字幕自带样式（libass 绘制），默认关；改动后下次起播生效。按账号保存在这里。
+  var usesEmbeddedSubtitleStyle: Bool = false
+
+  enum CodingKeys: String, CodingKey {
+    case audio, subtitle, mode, usesEmbeddedSubtitleStyle
+  }
+}
+
+nonisolated extension TrackSettings {
+  /// 旧版本只存了音轨、字幕和模式；新增字段缺失时用默认值，不能把整份设置读成默认。
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    audio = try container.decodeIfPresent(Audio.self, forKey: .audio) ?? .automatic
+    subtitle = try container.decodeIfPresent(Subtitle.self, forKey: .subtitle) ?? .simplified
+    mode = try container.decodeIfPresent(Mode.self, forKey: .mode) ?? .on
+    usesEmbeddedSubtitleStyle =
+      try container.decodeIfPresent(Bool.self, forKey: .usesEmbeddedSubtitleStyle) ?? false
+  }
 }
 
 nonisolated struct TrackMemory: Codable, Equatable, Sendable {

@@ -205,6 +205,12 @@ class SystemViewModel: ObservableObject {
     trackSettings = updated
   }
 
+  /// 使用字幕自带样式。借 `trackSettings` 的按账号存储和发布，改动后下次起播生效。
+  var usesEmbeddedSubtitleStyle: Bool {
+    get { trackSettings.usesEmbeddedSubtitleStyle }
+    set { setTrackSetting(\.usesEmbeddedSubtitleStyle, to: newValue) }
+  }
+
   enum PlaybackMemory: String {
     case tracks = "清除选轨记忆"
     case versions = "清除选版记忆"
@@ -239,7 +245,8 @@ class SystemViewModel: ObservableObject {
     case upscalesFullHDVideo
     /// 无损环绕声。同样只作用于应用内播放器。
     case losslessSurroundAudio
-    case audioLanguage, subtitleLanguage, subtitleMode, clearTrackMemory, clearVersionMemory
+    case audioLanguage, subtitleLanguage, subtitleMode, embeddedSubtitleStyle, clearTrackMemory,
+      clearVersionMemory
   }
 
   var playbackSettingRows: [PlaybackSettingRow] {
@@ -254,7 +261,8 @@ class SystemViewModel: ObservableObject {
     guard inAppPlaybackEnabled else { return [.inAppPlayback] }
     return [
       .inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio,
-      .audioLanguage, .subtitleLanguage, .subtitleMode, .clearTrackMemory, .clearVersionMemory,
+      .audioLanguage, .subtitleLanguage, .subtitleMode, .embeddedSubtitleStyle, .clearTrackMemory,
+      .clearVersionMemory,
     ]
   }
 
