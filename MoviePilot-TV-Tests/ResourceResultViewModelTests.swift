@@ -757,6 +757,14 @@ final class ResourceResultViewModelTests: XCTestCase {
     XCTAssertNil(viewModel.errorMessage, "取消不能写成搜索失败")
     XCTAssertFalse(service.didFallback, "取消后不能降级发起同步搜索")
     XCTAssertTrue(viewModel.results.isEmpty)
+
+    // 取消收尾不能永久锁住「已搜索」：同一入口仍能再次发起。
+    await viewModel.search()
+    let secondDeadline = Date().addingTimeInterval(2)
+    while viewModel.isLoading && Date() < secondDeadline {
+      try await Task.sleep(nanoseconds: 1_000_000)
+    }
+    XCTAssertEqual(service.searchCount, 2, "取消后应能再次发起搜索")
   }
 
   /// 空流先降级、降级请求又被取消：不能把系统取消文案写成搜索失败。
@@ -779,6 +787,13 @@ final class ResourceResultViewModelTests: XCTestCase {
     XCTAssertTrue(service.didFallback, "空流应进入降级分支")
     XCTAssertFalse(viewModel.isLoading)
     XCTAssertNil(viewModel.errorMessage, "降级被取消不能写成搜索失败")
+
+    await viewModel.search()
+    let secondDeadline = Date().addingTimeInterval(2)
+    while viewModel.isLoading && Date() < secondDeadline {
+      try await Task.sleep(nanoseconds: 1_000_000)
+    }
+    XCTAssertEqual(service.searchCount, 2, "降级被取消后应能再次发起搜索")
   }
 }
 
@@ -786,12 +801,14 @@ final class ResourceResultViewModelTests: XCTestCase {
 @MainActor
 private final class CancelledStreamResourceService: APIService {
   private(set) var didFallback = false
+  private(set) var searchCount = 0
 
   override func searchTitleStream(
     keyword: String,
     sites: String?
   ) -> AsyncThrowingStream<SearchStreamEvent, Error> {
-    AsyncThrowingStream { $0.finish(throwing: CancellationError()) }
+    searchCount += 1
+    return AsyncThrowingStream { $0.finish(throwing: CancellationError()) }
   }
 
   override func searchResources(
@@ -812,12 +829,14 @@ private final class CancelledStreamResourceService: APIService {
 @MainActor
 private final class FallbackCancelledResourceService: APIService {
   private(set) var didFallback = false
+  private(set) var searchCount = 0
 
   override func searchTitleStream(
     keyword: String,
     sites: String?
   ) -> AsyncThrowingStream<SearchStreamEvent, Error> {
-    AsyncThrowingStream { $0.finish() }
+    searchCount += 1
+    return AsyncThrowingStream { $0.finish() }
   }
 
   override func searchResources(

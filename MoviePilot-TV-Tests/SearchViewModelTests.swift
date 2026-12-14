@@ -2707,6 +2707,7 @@ extension SearchViewModelTests {
     XCTAssertNil(viewModel.resourceErrorMessage, "取消不能写成搜索失败")
     XCTAssertFalse(service.didFallback, "取消后不能降级发起同步搜索")
     XCTAssertTrue(viewModel.resourceResults.isEmpty)
+    XCTAssertFalse(viewModel.hasSearched, "取消后不能算已完成搜索，界面不应显示未找到结果")
   }
 
   /// 空流先降级、降级请求又被取消：不能把系统取消文案写成搜索失败。
@@ -2731,6 +2732,7 @@ extension SearchViewModelTests {
     XCTAssertTrue(service.didFallback, "空流应进入降级分支")
     XCTAssertFalse(viewModel.isLoading)
     XCTAssertNil(viewModel.resourceErrorMessage, "降级被取消不能写成搜索失败")
+    XCTAssertFalse(viewModel.hasSearched, "降级被取消同样不能算已完成搜索")
   }
 }
 
