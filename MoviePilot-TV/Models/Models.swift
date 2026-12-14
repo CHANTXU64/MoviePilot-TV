@@ -18,6 +18,8 @@ extension Notification.Name {
   static let sessionDidLogout = Notification.Name("sessionDidLogout")
   /// 同一会话反复遇到无法明确归类的认证挑战，提示用户前往设置手动刷新凭据
   static let authenticationNeedsAttention = Notification.Name("authenticationNeedsAttention")
+  /// 自动恢复会话被服务器跳转拦截、已停止重试，提示用户检查服务器地址或反向代理后再刷新凭据
+  static let sessionRecoveryBlocked = Notification.Name("sessionRecoveryBlocked")
   /// 分页连续失败达到上限，交由全局通知提示用户自行重试
   static let paginatorDidReachErrorLimit = Notification.Name("paginatorDidReachErrorLimit")
   /// 当前服务器和用户的默认搜索来源或站点发生变化

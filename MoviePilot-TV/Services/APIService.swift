@@ -63,6 +63,8 @@ extension APIError: LocalizedError {
       return "服务器使用 https，请把服务器地址改成 \(suggestedServerURL) 后重试"
     case .insecureDowngrade(let origin):
       return "服务器要求把连接降级为 http（\(origin)），已拒绝。请检查服务器地址或反向代理配置"
+    case .writeReplayRefused(let location):
+      return "服务器要求重新提交这个写请求（\(location)），为避免重复操作已拒绝。请检查服务器地址或反向代理配置"
     case .nonAPIPath(let location):
       return "服务器把这个请求重定向到了别的路径（\(location)），请检查服务器地址是否缺少反向代理前缀"
     case .differentOrigin(let origin):
@@ -434,6 +436,7 @@ class APIService: ObservableObject {
   private static let loginDraftMarkerKey = "loginDraftMarker.v1"
   private static let defaultBaseURL = "http://192.168.1.1:3000"
   private static let ambiguousAuthenticationChallengeLimit = 3
+  private static let authenticationRetryDelays: [TimeInterval] = [2, 5, 15, 30, 60]
 
   @Published private(set) var session: APIServiceSessionState
   private let sessionConfiguration: URLSessionConfiguration
@@ -448,6 +451,7 @@ class APIService: ObservableObject {
   private var authenticationRetryEpoch: UInt64?
   private var ambiguousAuthenticationChallengeCount = 0
   private var didNotifyAmbiguousAuthenticationChallenge = false
+  private var didNotifySessionRecoveryBlocked = false
 
   #if TESTING
     var storedCredentialsForTesting: (username: String?, password: String?) {
@@ -457,6 +461,7 @@ class APIService: ObservableObject {
     /// 测试用：会话作用域里的播放协调器由测试创建（连媒体服务器、查 TMDB 走测试替身），详情页等经 `sessionScope` 拿到的就是它。
     var makePlaybackCoordinatorForTesting: (@MainActor (APIService) -> PlaybackCoordinator)?
     var episodeTrialDownloadClientsCacheClock: () -> Date = Date.init
+    var authenticationRetryDelaysForTesting: [TimeInterval]?
     /// 测试用：在首次使用前指定确认关系的缓存文件，避免同一用例组共用生产缓存。
     var mediaMappingStoreFileURLForTesting: URL?
     /// 测试用：在首次使用前指定名称识别反向缓存的文件。
@@ -1153,8 +1158,7 @@ class APIService: ObservableObject {
     persist: Bool,
     cookies: [HTTPCookie] = []
   ) {
-    cancelAuthenticationRetry()
-    resetAmbiguousAuthenticationChallenges()
+    resetAuthenticationRecoveryState()
     let normalizedURL = Self.normalizedBaseURL(rawBaseURL) ?? session.baseURL
     let nextEpoch = session.epoch &+ 1
     let provisional = APIServiceSessionState(
@@ -1323,21 +1327,46 @@ class APIService: ObservableObject {
     _ = await recoverCurrentUserFromCurrentUserEndpoint()
   }
 
+  private enum CurrentUserRecoveryOutcome {
+    case recovered
+    case retryableFailure(epoch: UInt64)
+    case configurationFailure(epoch: UInt64)
+    case stopped
+  }
+
   private func recoverCurrentUserFromCurrentUserEndpoint() async -> Bool {
-    guard token?.isEmpty == false else { return false }
+    switch await attemptRecoverCurrentUserFromCurrentUserEndpoint() {
+    case .recovered:
+      return true
+    case .retryableFailure(let epoch):
+      scheduleAuthenticationRetry(forEpoch: epoch)
+      return false
+    case .configurationFailure(let epoch):
+      notifySessionRecoveryBlocked(forEpoch: epoch)
+      return false
+    case .stopped:
+      return false
+    }
+  }
+
+  private func attemptRecoverCurrentUserFromCurrentUserEndpoint() async -> CurrentUserRecoveryOutcome {
+    guard token?.isEmpty == false else { return .stopped }
     let startingEpoch = session.epoch
     do {
       let data = try await makeRequest(endpoint: "/user/current")
       let user = try await decodeOrUnwrap(CurrentUserResponse.self, from: data)
-      guard let accessToken = token, !accessToken.isEmpty else { return false }
+      guard let accessToken = token, !accessToken.isEmpty else { return .stopped }
       let recoveredUser = user.token(accessToken: accessToken)
       applyRecoveredCurrentUser(recoveredUser, accessToken: accessToken)
-      return true
+      return .recovered
     } catch is CancellationError {
       return session.epoch != startingEpoch && token != nil && currentUser != nil
+        ? .recovered : .stopped
     } catch {
-      scheduleAuthenticationRetry(forEpoch: startingEpoch)
-      return false
+      guard Self.isRetryableSessionRecoveryError(error) else {
+        return .configurationFailure(epoch: startingEpoch)
+      }
+      return .retryableFailure(epoch: startingEpoch)
     }
   }
 
@@ -1346,7 +1375,8 @@ class APIService: ObservableObject {
     method: String = "GET",
     body: Data? = nil,
     isForm: Bool = false,
-    timeoutInterval: TimeInterval? = nil
+    timeoutInterval: TimeInterval? = nil,
+    allowsWriteReplayOn301And302: Bool = false
   ) async throws -> Data {
     let lease = currentLease()
     do {
@@ -1356,6 +1386,7 @@ class APIService: ObservableObject {
         body: body,
         isForm: isForm,
         timeoutInterval: timeoutInterval,
+        allowsWriteReplayOn301And302: allowsWriteReplayOn301And302,
         lease: lease,
         requireCurrentLease: true
       )
@@ -1392,8 +1423,7 @@ class APIService: ObservableObject {
     } else {
       switch await probeCurrentUser(using: lease) {
       case .valid(let recoveredUser):
-        cancelAuthenticationRetry()
-        resetAmbiguousAuthenticationChallenges()
+        resetAuthenticationRecoveryState()
         guard let accessToken = lease.token, !accessToken.isEmpty else {
           throw APIError.authenticationChallenge(statusCode: statusCode, message: message)
         }
@@ -1409,9 +1439,9 @@ class APIService: ObservableObject {
       case .rejected:
         break
       case .unavailable(let error):
-        // 无法完成权威校验时保持原会话，等待网络或服务恢复后重试。
-        recordAmbiguousAuthenticationChallenge(forEpoch: lease.epoch)
-        scheduleAuthenticationRetry(forEpoch: lease.epoch)
+        // 无法完成权威校验时保持原会话；网络或服务恢复后可以重试，跳转拒绝则不再自动重试。
+        handleAutomaticSessionRecoveryFailure(
+          error, forEpoch: lease.epoch, countsAsAmbiguousChallenge: true)
         throw error
       }
     }
@@ -1434,8 +1464,8 @@ class APIService: ObservableObject {
       guard session.epoch == lease.epoch else { throw CancellationError() }
       requireReauthentication(reason: .mfaUnsupported)
     } catch {
-      // 断网、超时、服务端错误和未知响应都不是密码认证结论。
-      scheduleAuthenticationRetry(forEpoch: lease.epoch)
+      // 断网、超时、服务端错误和未知响应都不是密码认证结论；跳转拒绝属于配置问题，不自动重试。
+      handleAutomaticSessionRecoveryFailure(error, forEpoch: lease.epoch)
       throw error
     }
   }
@@ -1468,8 +1498,7 @@ class APIService: ObservableObject {
   }
 
   private func applyRecoveredCurrentUser(_ recoveredUser: Token, accessToken: String) {
-    cancelAuthenticationRetry()
-    resetAmbiguousAuthenticationChallenges()
+    resetAuthenticationRecoveryState()
     guard currentUser != recoveredUser else { return }
     let cookies = runtime.cookieVault.snapshot()
     replaceSession(
@@ -1520,26 +1549,72 @@ class APIService: ObservableObject {
     didNotifyAmbiguousAuthenticationChallenge = false
   }
 
+  private func resetAuthenticationRecoveryState() {
+    cancelAuthenticationRetry()
+    resetAmbiguousAuthenticationChallenges()
+    didNotifySessionRecoveryBlocked = false
+  }
+
+  private static func isRetryableSessionRecoveryError(_ error: Error) -> Bool {
+    if let apiError = error as? APIError,
+      case .untrustedRedirect = apiError
+    {
+      return false
+    }
+    return true
+  }
+
+  private func handleAutomaticSessionRecoveryFailure(
+    _ error: Error, forEpoch epoch: UInt64, countsAsAmbiguousChallenge: Bool = false
+  ) {
+    guard Self.isRetryableSessionRecoveryError(error) else {
+      notifySessionRecoveryBlocked(forEpoch: epoch)
+      return
+    }
+    if countsAsAmbiguousChallenge {
+      recordAmbiguousAuthenticationChallenge(forEpoch: epoch)
+    }
+    scheduleAuthenticationRetry(forEpoch: epoch)
+  }
+
+  private func notifySessionRecoveryBlocked(forEpoch epoch: UInt64) {
+    guard session.epoch == epoch, token != nil, !didNotifySessionRecoveryBlocked else { return }
+    didNotifySessionRecoveryBlocked = true
+    Logger.warning("[Auth] 自动恢复会话被跳转拒绝，停止重试")
+    NotificationCenter.default.post(name: .sessionRecoveryBlocked, object: nil)
+  }
+
   private func scheduleAuthenticationRetry(forEpoch epoch: UInt64) {
     guard session.epoch == epoch, token != nil else { return }
     guard authenticationRetryEpoch != epoch || authenticationRetryTask == nil else { return }
 
+    #if TESTING
+      let delays = authenticationRetryDelaysForTesting ?? Self.authenticationRetryDelays
+    #else
+      let delays = Self.authenticationRetryDelays
+    #endif
     authenticationRetryTask?.cancel()
     authenticationRetryEpoch = epoch
     authenticationRetryTask = Task { [weak self] in
-      let delays: [UInt64] = [2, 5, 15, 30, 60]
       var attempt = 0
-      while !Task.isCancelled {
+      retryLoop: while !Task.isCancelled {
         let seconds = delays[min(attempt, delays.count - 1)]
         do {
-          try await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+          try await Task.sleep(for: .seconds(seconds))
         } catch {
           break
         }
         guard let self else { break }
         guard !Task.isCancelled, self.session.epoch == epoch, self.token != nil else { break }
-        if await self.recoverCurrentUserFromCurrentUserEndpoint() { break }
-        attempt += 1
+        switch await self.attemptRecoverCurrentUserFromCurrentUserEndpoint() {
+        case .recovered, .stopped:
+          break retryLoop
+        case .retryableFailure:
+          attempt += 1
+        case .configurationFailure(let failedEpoch):
+          self.notifySessionRecoveryBlocked(forEpoch: failedEpoch)
+          break retryLoop
+        }
       }
       if let self, self.authenticationRetryEpoch == epoch {
         self.authenticationRetryTask = nil
@@ -1560,6 +1635,7 @@ class APIService: ObservableObject {
     body: Data?,
     isForm: Bool,
     timeoutInterval: TimeInterval? = nil,
+    allowsWriteReplayOn301And302: Bool = false,
     lease: APIServiceSessionLease,
     requireCurrentLease: Bool
   ) async throws -> Data {
@@ -1575,7 +1651,8 @@ class APIService: ObservableObject {
     let (data, response) = try await send(
       request,
       lease: lease,
-      requireCurrentLease: requireCurrentLease
+      requireCurrentLease: requireCurrentLease,
+      allowsWriteReplayOn301And302: allowsWriteReplayOn301And302
     )
     if requireCurrentLease { try validate(lease) }
     if let httpResponse = response as? HTTPURLResponse {
@@ -1648,9 +1725,12 @@ class APIService: ObservableObject {
   private func send(
     _ request: URLRequest,
     lease: APIServiceSessionLease,
-    requireCurrentLease: Bool
+    requireCurrentLease: Bool,
+    allowsWriteReplayOn301And302: Bool
   ) async throws -> (Data, URLResponse) {
-    let redirect = redirectDelegate(for: request, lease: lease)
+    let redirect = redirectDelegate(
+      for: request, lease: lease,
+      allowsWriteReplayOn301And302: allowsWriteReplayOn301And302)
     let result: (Data, URLResponse)
     do {
       result = try await lease.runtime.transport.data(for: request, delegate: redirect)
@@ -1677,7 +1757,8 @@ class APIService: ObservableObject {
   /// 越界一律拒绝（见 `RequestRedirectPolicy`），不依赖系统默认的跨主机凭据处理和 301/302/303 改方法。
   private func redirectDelegate(
     for request: URLRequest,
-    lease: APIServiceSessionLease
+    lease: APIServiceSessionLease,
+    allowsWriteReplayOn301And302: Bool
   ) -> RequestRedirectDelegate {
     RequestRedirectDelegate(
       template: request,
@@ -1693,7 +1774,8 @@ class APIService: ObservableObject {
       // 反代可能在 3xx 上换 Cookie，下一跳要带新的；先吃进库再重算凭据。
       onRedirectResponse: { [vault = lease.runtime.cookieVault] response, source in
         vault.update(from: response, for: source)
-      }
+      },
+      allowsWriteReplayOn301And302: allowsWriteReplayOn301And302
     )
   }
 
@@ -2002,6 +2084,7 @@ class APIService: ObservableObject {
       method: "POST",
       body: bodyData,
       isForm: true,
+      allowsWriteReplayOn301And302: true,
       lease: candidateLease,
       requireCurrentLease: false
     )
@@ -2308,7 +2391,8 @@ class APIService: ObservableObject {
         endpoint: "/media/mapping/match",
         method: "POST",
         body: body,
-        timeoutInterval: Self.mediaMappingMatchTimeout
+        timeoutInterval: Self.mediaMappingMatchTimeout,
+        allowsWriteReplayOn301And302: true
       )
       let mapping = try self.decodeOptionalOrUnwrap(MediaMapping.self, from: data)
       if let mapping {
@@ -3295,7 +3379,8 @@ class APIService: ObservableObject {
     let data = try await makeRequest(
       endpoint: endpoint,
       method: "POST",
-      body: body
+      body: body,
+      allowsWriteReplayOn301And302: true
     )
     let response = try JSONDecoder().decode(
       ApiResponse<ManualTransferPreviewData>.self,
@@ -3437,7 +3522,8 @@ class APIService: ObservableObject {
     }
     request.setValue("zh-CN", forHTTPHeaderField: "X-MoviePilot-Locale")
     request.setValue("zh-CN", forHTTPHeaderField: "Accept-Language")
-    let redirect = redirectDelegate(for: request, lease: lease)
+    let redirect = redirectDelegate(
+      for: request, lease: lease, allowsWriteReplayOn301And302: false)
     let bytes: URLSession.AsyncBytes
     let response: URLResponse
     do {
@@ -4372,7 +4458,8 @@ class APIService: ObservableObject {
     let data = try await makeRequest(
       endpoint: "/mediaserver/notexists",
       method: "POST",
-      body: body
+      body: body,
+      allowsWriteReplayOn301And302: true
     )
     return try await decodeOrUnwrap([NotExistMediaInfo].self, from: data)
   }

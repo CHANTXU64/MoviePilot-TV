@@ -1,10 +1,12 @@
+import Foundation
 import Kingfisher
 import XCTest
 
 @testable import MoviePilot_TV
 
 /// 两条 API 通道（MoviePilot 主通道、Emby）只在自己的边界内跟随跳转：
-/// 同边界保留原方法、正文和凭据；越界不跟随，并按拒绝原因给出不同的中文提示。
+/// 读请求和已确认可重放的请求保留原方法/正文/凭据；写请求在 301/302 上不能重放；
+/// 越界不跟随，并按拒绝原因给出不同的中文提示。
 @MainActor
 final class APIRequestRedirectTests: XCTestCase {
   private var persistence: APIServicePersistenceSnapshot?
@@ -321,6 +323,139 @@ final class APIRequestRedirectTests: XCTestCase {
     XCTAssertEqual(
       ipv6.refusal(for: try XCTUnwrap(URL(string: "https://[::1]:3443/api/v1/login"))),
       .httpsUpgrade(suggestedServerURL: "https://[::1]:3443"))
+  }
+
+  /// 301 和 302 走同一套写请求规则；登录是同端点重放的已知例外。
+  func testLoginFollowsPermanentRedirectAndKeepsPostBody() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.login = URL(string: "https://redirect-tests.local/api/v1/login/access-token?hop=2")
+      $0.status = 301
+    }
+    let service = makeService()
+
+    let token = try await service.login(
+      username: "user", password: "pass", serverURL: "https://redirect-tests.local")
+
+    XCTAssertEqual(token.access_token, "token-after-redirect")
+    let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+    XCTAssertEqual(requests.count, 2)
+    let followed = try XCTUnwrap(requests.last)
+    XCTAssertEqual(followed.httpMethod, "POST")
+    XCTAssertEqual(
+      followed.httpBody.flatMap { String(data: $0, encoding: .utf8) },
+      "username=user&password=pass")
+  }
+
+  /// 登录的正文只能回到同一个登录端点；即使目标仍在 API 边界内，也不能换端点重放。
+  func testLoginRedirectToAnotherAPIEndpointIsRefused() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.login = URL(
+        string: "https://redirect-tests.local/api/v1/dashboard/statistic?hop=2")
+    }
+    let service = makeService()
+
+    do {
+      _ = try await service.login(
+        username: "user", password: "pass", serverURL: "https://redirect-tests.local")
+      XCTFail("不能把登录正文重放到另一个端点")
+    } catch let error as APIError {
+      XCTAssertEqual(
+        error.localizedDescription,
+        "服务器要求重新提交这个写请求（https://redirect-tests.local/api/v1/dashboard/statistic），为避免重复操作已拒绝。请检查服务器地址或反向代理配置")
+    }
+    XCTAssertEqual(
+      APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
+  }
+
+  /// 非只读 mutation 收到 301/302 不能自动重放：直接拒绝，不降级成 GET。
+  func testMutationRedirectIsRefusedInsteadOfReplayed() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.manualTransfer = URL(
+        string: "https://redirect-tests.local/api/v1/transfer/manual?hop=2")
+    }
+    let service = makeService()
+    service.replaceSessionForTesting(
+      baseURL: "https://redirect-tests.local",
+      token: "session-token",
+      currentUser: makeToken()
+    )
+    defer {
+      service.replaceSessionForTesting(
+        baseURL: "https://redirect-tests.local", token: nil, currentUser: nil)
+    }
+
+    do {
+      _ = try await service.manualTransfer(form: makeTransferForm(), background: true)
+      XCTFail("mutation 不能重放")
+    } catch let error as APIError {
+      XCTAssertEqual(
+        error.localizedDescription,
+        "服务器要求重新提交这个写请求（https://redirect-tests.local/api/v1/transfer/manual），为避免重复操作已拒绝。请检查服务器地址或反向代理配置")
+    }
+    let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+    XCTAssertEqual(requests.count, 1)
+    XCTAssertEqual(requests.first?.httpMethod, "POST")
+  }
+
+  /// 307/308 由协议要求保留方法与正文；这里的写请求策略只拦截 301/302。
+  func testMutation307KeepsPostMethodAndBody() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.manualTransfer = URL(
+        string: "https://redirect-tests.local/api/v1/transfer/manual?hop=2")
+      $0.status = 307
+    }
+    let service = makeService()
+    service.replaceSessionForTesting(
+      baseURL: "https://redirect-tests.local",
+      token: "session-token",
+      currentUser: makeToken()
+    )
+    defer {
+      service.replaceSessionForTesting(
+        baseURL: "https://redirect-tests.local", token: nil, currentUser: nil)
+    }
+
+    let result = try await service.manualTransfer(form: makeTransferForm(), background: true)
+
+    XCTAssertTrue(result.success)
+    let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+    XCTAssertEqual(requests.count, 2)
+    let followed = try XCTUnwrap(requests.last)
+    XCTAssertEqual(followed.httpMethod, "POST")
+    XCTAssertNotNil(followed.httpBody)
+  }
+
+  /// 媒体服务器配置了反代前缀时，同源跳转也不能离开这个前缀；根路径部署仍只看同源。
+  func testMediaServerBoundaryRequiresConfiguredPathPrefix() throws {
+    let baseURL = try XCTUnwrap(URL(string: "https://emby.example.com/emby"))
+    let policy = RequestRedirectPolicy(
+      boundary: .mediaServer(baseURL: baseURL), credentials: { _ in [:] })
+
+    for allowed in [
+      "https://emby.example.com/emby",
+      "https://emby.example.com/emby/",
+      "https://emby.example.com/emby/Items/1/PlaybackInfo",
+    ] {
+      XCTAssertTrue(policy.allows(try XCTUnwrap(URL(string: allowed))), allowed)
+    }
+    for rejected in [
+      "https://emby.example.com/other",
+      "https://emby.example.com/emby%2FItems/1",
+      "https://emby.example.com/emby/../other",
+      "https://emby.example.com/emby/%2e%2e/other",
+      "https://emby.example.com/embyevil/Items/1",
+      "http://emby.example.com/emby/Items/1",
+      "https://emby.example.com:8443/emby/Items/1",
+      "https://evil.example.com/emby/Items/1",
+    ] {
+      XCTAssertFalse(policy.allows(try XCTUnwrap(URL(string: rejected))), rejected)
+    }
+
+    let root = RequestRedirectPolicy(
+      boundary: .mediaServer(baseURL: try XCTUnwrap(URL(string: "https://emby.example.com"))),
+      credentials: { _ in [:] })
+    XCTAssertTrue(root.allows(try XCTUnwrap(URL(string: "https://emby.example.com/other"))))
+    XCTAssertFalse(root.allows(try XCTUnwrap(URL(string: "http://emby.example.com/other"))))
   }
 
   func testSearchStreamRefusesCrossHostRedirect() async throws {
@@ -711,6 +846,132 @@ final class APIRequestRedirectTests: XCTestCase {
       "越界跳转不能把 Emby 密钥发给别的主机")
   }
 
+  func testEmbyRedirectOutsideConfiguredPrefixIsRefused() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.embyPlaybackInfo["i3"] = URL(
+        string: "https://emby-tests.local/other/Items/i3/PlaybackInfo?hop=2")
+    }
+    let client = makeEmbyClient(
+      baseURL: URL(string: "https://emby-tests.local/emby")!)
+
+    do {
+      _ = try await client.playbackInfo(itemID: "i3", userID: "user-1")
+      XCTFail("同源但离开配置前缀的跳转不应被跟随")
+    } catch let error as EmbyClientError {
+      XCTAssertEqual(error, .untrustedRedirect)
+    }
+    let requests = APIRequestRedirectURLProtocol.requests(host: "emby-tests.local")
+    XCTAssertEqual(requests.count, 1)
+    XCTAssertEqual(requests.first?.url?.path, "/emby/Items/i3/PlaybackInfo")
+  }
+
+  func testEmbyRedirectInsideConfiguredPrefixKeepsPostAndKey() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.embyPlaybackInfo["i4"] = URL(
+        string: "https://emby-tests.local/emby/Items/i4/PlaybackInfo?hop=2")
+    }
+    let client = makeEmbyClient(
+      baseURL: URL(string: "https://emby-tests.local/emby")!)
+
+    let info = try await client.playbackInfo(itemID: "i4", userID: "user-1")
+
+    XCTAssertEqual(info.mediaSources.map(\.id), ["emby-source"])
+    let requests = APIRequestRedirectURLProtocol.requests(host: "emby-tests.local")
+    XCTAssertEqual(requests.count, 2)
+    let followed = try XCTUnwrap(requests.last)
+    XCTAssertEqual(followed.httpMethod, "POST")
+    XCTAssertEqual(followed.value(forHTTPHeaderField: "X-Emby-Token"), "emby-key")
+    XCTAssertEqual(followed.url?.path, "/emby/Items/i4/PlaybackInfo")
+  }
+
+  // MARK: - 自动会话恢复
+
+  func testStartupRecoveryRedirectRefusalStopsRetryAndWarns() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.currentUser = URL(string: "https://redirect-tests.local/login")
+    }
+    let service = makeService()
+    service.authenticationRetryDelaysForTesting = [0.2, 0.2, 0.2, 0.2, 0.2]
+    service.replaceSessionForTesting(
+      baseURL: "https://redirect-tests.local",
+      token: "session-token",
+      currentUser: makeToken()
+    )
+    defer {
+      service.replaceSessionForTesting(
+        baseURL: "https://redirect-tests.local", token: nil, currentUser: nil)
+    }
+
+    let notifications = NotificationCounter()
+    let observer = NotificationCenter.default.addObserver(
+      forName: .sessionRecoveryBlocked,
+      object: nil,
+      queue: nil
+    ) { _ in
+      notifications.increment()
+    }
+    defer { NotificationCenter.default.removeObserver(observer) }
+    let notificationManager = NotificationManager()
+
+    await service.refreshCurrentUserForStartup()
+
+    XCTAssertEqual(service.token, "session-token")
+    XCTAssertEqual(service.currentUser?.user_id, 1)
+    XCTAssertNil(service.loginDraft)
+    try await waitUntil { notifications.count() == 1 }
+    try await waitUntil { notificationManager.isShowing }
+    XCTAssertEqual(
+      notificationManager.message,
+      "会话自动恢复被服务器跳转拦截，请前往设置的连接信息，检查服务器地址或反向代理后再刷新登录凭据。")
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertEqual(userCurrentRequestCount(), 1, "跳转拒绝后不应安排自动重试")
+
+    APIRequestRedirectURLProtocol.setRedirects { $0.currentUser = nil }
+    await service.refreshCurrentUserForStartup()
+    XCTAssertEqual(service.currentUser?.user_name, "recovered-user")
+    XCTAssertNil(service.loginDraft)
+  }
+
+  func testScheduledRecoveryStopsAfterRedirectRefusal() async throws {
+    APIRequestRedirectURLProtocol.setRedirects { $0.currentUserStatus = 500 }
+    let service = makeService()
+    service.authenticationRetryDelaysForTesting = [0.2, 0.2, 0.2, 0.2, 0.2]
+    service.replaceSessionForTesting(
+      baseURL: "https://redirect-tests.local",
+      token: "session-token",
+      currentUser: makeToken()
+    )
+    defer {
+      service.replaceSessionForTesting(
+        baseURL: "https://redirect-tests.local", token: nil, currentUser: nil)
+    }
+
+    let notifications = NotificationCounter()
+    let observer = NotificationCenter.default.addObserver(
+      forName: .sessionRecoveryBlocked,
+      object: nil,
+      queue: nil
+    ) { _ in
+      notifications.increment()
+    }
+    defer { NotificationCenter.default.removeObserver(observer) }
+
+    await service.refreshCurrentUserForStartup()
+    XCTAssertEqual(userCurrentRequestCount(), 1)
+
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.currentUserStatus = nil
+      $0.currentUser = URL(string: "https://redirect-tests.local/login")
+    }
+
+    try await waitUntil(timeout: 4) { notifications.count() == 1 }
+    XCTAssertEqual(userCurrentRequestCount(), 2)
+    try await Task.sleep(for: .milliseconds(600))
+    XCTAssertEqual(userCurrentRequestCount(), 2, "重试循环遇到跳转拒绝后要停止")
+    XCTAssertEqual(service.token, "session-token")
+    XCTAssertEqual(service.currentUser?.user_id, 1)
+  }
+
   // MARK: - 辅助
 
   private func makeService(timeout: TimeInterval = 1) -> APIService {
@@ -733,18 +994,63 @@ final class APIRequestRedirectTests: XCTestCase {
       .first(where: { $0.name == name })?.value
   }
 
-  private func makeEmbyClient() -> EmbyClient {
+  private func userCurrentRequestCount() -> Int {
+    APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+      .filter { $0.url?.path == "/api/v1/user/current" }
+      .count
+  }
+
+  private func makeTransferForm() -> ReorganizeForm {
+    ReorganizeForm(
+      fileitem: nil,
+      logid: 1,
+      target_storage: "local",
+      transfer_type: "copy",
+      target_path: "/library",
+      min_filesize: 0,
+      scrape: false,
+      from_history: true,
+      type_name: "电视剧"
+    )
+  }
+
+  private func makeToken(userName: String = "redirect-user") -> Token {
+    Token(
+      access_token: "session-token",
+      token_type: "bearer",
+      super_user: FlexibleBool(false),
+      permissions: ["discovery": true],
+      user_id: 1,
+      user_name: userName,
+      avatar: nil
+    )
+  }
+
+  private func makeEmbyClient(
+    baseURL: URL = URL(string: "https://emby-tests.local")!
+  ) -> EmbyClient {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [APIRequestRedirectURLProtocol.self]
     // 同上：被拒绝的跳转在替身里要等超时，压到 1 秒。
     configuration.timeoutIntervalForRequest = 1
     configuration.timeoutIntervalForResource = 1
     return EmbyClient(
-      baseURL: URL(string: "https://emby-tests.local")!,
+      baseURL: baseURL,
       apiKey: "emby-key",
       deviceID: "device-1",
       session: URLSession(configuration: configuration)
     )
+  }
+
+  private func waitUntil(
+    timeout: TimeInterval = 3, _ condition: @escaping @MainActor () -> Bool
+  ) async throws {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+      if condition() { return }
+      try await Task.sleep(nanoseconds: 10_000_000)
+    }
+    XCTAssertTrue(condition(), "等待超时")
   }
 }
 
@@ -753,6 +1059,9 @@ private final class APIRequestRedirectURLProtocol: URLProtocol, @unchecked Senda
     var login: URL?
     var statistic: URL?
     var searchStream: URL?
+    var manualTransfer: URL?
+    var currentUser: URL?
+    var currentUserStatus: Int?
     var embyPlaybackInfo: [String: URL] = [:]
     var status = 302
     var setCookie: String?
@@ -770,6 +1079,8 @@ private final class APIRequestRedirectURLProtocol: URLProtocol, @unchecked Senda
     #"{"access_token":"token-after-redirect","token_type":"bearer","super_user":false,"permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true},"user_id":1,"user_name":"redirect-user","avatar":null}"#
   private static let playbackInfoJSON =
     #"{"MediaSources":[{"Id":"emby-source","Protocol":"File","Container":"mkv","SupportsDirectPlay":true}],"PlaySessionId":"play-session"}"#
+  private static let currentUserJSON =
+    #"{"id":1,"name":"recovered-user","is_superuser":false,"avatar":null,"permissions":{"discovery":true}}"#
   private static let imagePNG = Data(
     base64Encoded:
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
@@ -897,6 +1208,28 @@ private final class APIRequestRedirectURLProtocol: URLProtocol, @unchecked Senda
         } else {
           respond(statusCode: 200, contentType: "text/event-stream", data: Data())
         }
+      case "/api/v1/transfer/manual":
+        if query(url, "hop") == "2" {
+          respond(
+            statusCode: 200, contentType: "application/json",
+            data: Data(#"{"success":true}"#.utf8))
+        } else if let target = redirects.manualTransfer {
+          redirect(to: target)
+        } else {
+          respond(
+            statusCode: 200, contentType: "application/json",
+            data: Data(#"{"success":true}"#.utf8))
+        }
+      case "/api/v1/user/current":
+        if let target = redirects.currentUser {
+          redirect(to: target)
+        } else if let status = redirects.currentUserStatus {
+          respond(statusCode: status, contentType: "application/json", data: Data("{}".utf8))
+        } else {
+          respond(
+            statusCode: 200, contentType: "application/json",
+            data: Data(Self.currentUserJSON.utf8))
+        }
       case "/api/v1/system/img/0":
         if query(url, "hop") == "3" {
           respond(statusCode: 200, contentType: "image/png", data: Self.imagePNG)
@@ -911,7 +1244,8 @@ private final class APIRequestRedirectURLProtocol: URLProtocol, @unchecked Senda
       Self.waitForImageCDNResponse()
       redirect(to: URL(string: "https://redirect-tests.local/api/v1/system/img/0?hop=3")!)
     case "emby-tests.local":
-      let parts = url.path.split(separator: "/")
+      let allParts = url.path.split(separator: "/").map(String.init)
+      let parts = allParts.first == "emby" ? Array(allParts.dropFirst()) : allParts
       if parts.count == 3, parts[0] == "Items", parts[2] == "PlaybackInfo" {
         let itemID = String(parts[1])
         if query(url, "hop") == "2" {

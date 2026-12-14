@@ -21,11 +21,7 @@ nonisolated final class ProtectedImageRedirectTracker: @unchecked Sendable {
   /// 算出这一跳的请求；返回 nil 表示不跟随。
   func adjustedRequest(_ newRequest: URLRequest, response: HTTPURLResponse) -> URLRequest? {
     guard let destination = newRequest.url else { return nil }
-    if response.url?.scheme?.lowercased() == "https",
-      destination.scheme?.lowercased() == "http"
-    {
-      return nil
-    }
+    if isHTTPSDowngrade(from: response.url, to: destination) { return nil }
     let staysProtected = isProtectedMoviePilotImageURL(destination, baseURL: baseURL)
     lock.lock()
     if !staysProtected { hasLeftProtectedBoundary = true }

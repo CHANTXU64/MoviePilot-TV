@@ -293,7 +293,8 @@ struct EmbyClient {
         ]),
       ])
     ])
-    let data = try await send(target, method: "POST", body: profile)
+    let data = try await send(
+      target, method: "POST", body: profile, allowsWriteReplayOn301And302: true)
     return try await Self.decode(EmbyPlaybackInfo.self, from: data)
   }
 
@@ -367,7 +368,8 @@ struct EmbyClient {
   }
 
   private func send(
-    _ url: URL, method: String = "GET", body: JSONValue? = nil, timeout: TimeInterval? = nil
+    _ url: URL, method: String = "GET", body: JSONValue? = nil, timeout: TimeInterval? = nil,
+    allowsWriteReplayOn301And302: Bool = false
   ) async throws -> Data {
     var request = URLRequest(url: url)
     request.httpMethod = method
@@ -380,16 +382,17 @@ struct EmbyClient {
       request.httpBody = try Self.encoder.encode(body)
     }
 
-    // 只在同一台服务器（scheme / host / port 相同）内跟随跳转；越界一律不跟随，见 `RequestRedirectPolicy`。
-    // 密钥放在请求头里，系统默认的跨主机重放不该由我们碰运气。
+    // 只在同一台服务器（scheme / host / port 相同、路径仍在配置的反代前缀下）内跟随跳转；
+    // 写请求还会按 `RequestRedirectPolicy` 的方法规则处理。密钥放在请求头里，不靠系统的跳转默认。
     let redirect = RequestRedirectDelegate(
       template: request,
       policy: RequestRedirectPolicy(
-        boundary: .serverOrigin(baseURL: baseURL),
+        boundary: .mediaServer(baseURL: baseURL),
         credentials: { [apiKey = apiKey, authorization = authorizationHeader] _ in
           ["X-Emby-Token": apiKey, "X-Emby-Authorization": authorization]
         }
-      )
+      ),
+      allowsWriteReplayOn301And302: allowsWriteReplayOn301And302
     )
 
     let data: Data

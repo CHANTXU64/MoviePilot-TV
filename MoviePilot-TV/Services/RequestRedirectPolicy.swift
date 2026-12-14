@@ -10,6 +10,8 @@ nonisolated enum RedirectRefusal: Sendable, Equatable {
   case httpsUpgrade(suggestedServerURL: String)
   /// 同主机 https→http：拒绝降级，不给任何可用地址。
   case insecureDowngrade(origin: String)
+  /// 同边界内的写请求收到 301/302：没有明确的安全依据时拒绝重放。
+  case writeReplayRefused(location: String)
   /// 同主机、路径跳出了 API 前缀（缺反向代理前缀、跳到登录页或 SPA）。
   case nonAPIPath(location: String)
   /// 换主机或换端口：给出目标地址（含目标路径里的反向代理前缀），改不改由用户判断。
@@ -20,11 +22,12 @@ nonisolated enum RedirectRefusal: Sendable, Equatable {
 
 /// 一次请求跟随 HTTP 跳转的规则。
 ///
-/// 系统的默认行为不能依赖：301/302 会把 POST 改成 GET（登录表单因此变成 GET 拿回一个 HTML 页面，
-/// 解码失败只给出一句英文），跨主机的 `Authorization` / `Cookie` 是否重放由 Foundation 自己决定。
-/// 这里把两件事都握在手里：只在同一个已配置边界内跟随，越界的跳转一律不跟随，由调用方按明确的错误失败；
-/// 同边界的跳转沿用原请求的方法、正文和请求头，凭据按跳转目标重算。唯一的例外是 303：
-/// 那是有明确语义的「结果在别处，用 GET 取」，重放写请求可能让服务端二次受理。
+/// 系统的默认行为不能依赖：301/302 下 POST 会变成 GET，但 PUT/PATCH/DELETE 仍保留原方法和正文；
+/// 跨主机的 `Authorization` / `Cookie` 是否重放也由 Foundation 自己决定。
+/// 这里把边界、方法和凭据都握在手里：只在同一个已配置边界内跟随，越界的跳转一律拒绝；
+/// 写请求只有在调用者明确证明可以重放、且目标仍是原端点时，才在 301/302 上沿用上一跳的方法和正文，
+/// 其余写请求拒绝跟随，避免服务端二次受理 mutation。303 按协议改用 GET，307/308 按协议保留方法。
+/// 凭据始终按跳转目标重算。
 ///
 /// 只用于应用自己发起的 API 请求。播放取流由引擎按 `RedirectHeaderPolicy` 自行处理，不经过这里。
 nonisolated struct RequestRedirectPolicy: Sendable {
@@ -32,8 +35,9 @@ nonisolated struct RequestRedirectPolicy: Sendable {
     /// MoviePilot：scheme / host / port 相同，且路径仍在配置地址的 `/api/v1/` 下（保留反向代理前缀）。
     /// 和 Top Shelf 那个 API 通道共用 `isMoviePilotAPIURL`，两边对「同一个 API 边界」的判断保持一致。
     case moviePilot(baseURL: String)
-    /// 媒体服务器（Emby）：只要求 scheme / host / port 相同。Emby 的接口路径没有统一的 `/api/v1` 前缀。
-    case serverOrigin(baseURL: URL)
+    /// 媒体服务器（Emby）：scheme / host / port 相同，且路径仍在配置地址的路径前缀下；
+    /// 根路径部署只看同源。Emby 的接口路径没有统一的 `/api/v1` 前缀。
+    case mediaServer(baseURL: URL)
   }
 
   /// 模板请求上的这些头一律先去掉，再按跳转目标重算，避免把凭据带到别的主机。
@@ -49,8 +53,9 @@ nonisolated struct RequestRedirectPolicy: Sendable {
     switch boundary {
     case .moviePilot(let baseURL):
       return isMoviePilotAPIURL(url, baseURL: baseURL)
-    case .serverOrigin(let baseURL):
+    case .mediaServer(let baseURL):
       return MediaServerBaseURL.Origin(url) == MediaServerBaseURL.Origin(baseURL)
+        && isWithinConfiguredBasePath(url, baseURL: baseURL)
     }
   }
 
@@ -88,6 +93,15 @@ nonisolated struct RequestRedirectPolicy: Sendable {
     }
     // 同主机、同 scheme、路径也在边界内，仍然被拒：只剩端口不同。
     return .differentOrigin(origin: origin + Self.reverseProxyPrefix(in: target.percentEncodedPath))
+  }
+
+  /// 301/302 上的写请求不能按原方法和正文重放时，告诉用户目标在哪。
+  /// 只在边界已通过、因方法或端点不能重放而拒绝时调用。
+  func writeReplayRefusal(for destination: URL) -> RedirectRefusal {
+    guard let target = URLComponents(url: destination, resolvingAgainstBaseURL: false),
+      let origin = Self.origin(of: target)
+    else { return .unknown }
+    return .writeReplayRefused(location: origin + Self.displayPath(of: target))
   }
 
   /// `scheme://host[:port]`：去掉 userinfo、query 和 fragment，IPv6 主机补方括号，默认端口省略。
@@ -144,7 +158,11 @@ nonisolated final class RequestRedirectDelegate: NSObject, URLSessionTaskDelegat
 {
   /// 最近一跳实际发出的请求：多跳时下一跳要沿用它，不能回到最初的模板。
   private var current: URLRequest
+  /// 最初请求的端点；写在 301/302 上的放行标记只对这个端点有效。
+  private let originalURL: URL?
   private let policy: RequestRedirectPolicy
+  /// 调用者已确认这个原始请求可以安全重放（登录或明确只读的 POST）。
+  private let allowsWriteReplayOn301And302: Bool
   /// 中间响应的钩子：主通道用它把 3xx 上的 `Set-Cookie` 先吃进 cookie 库，下一跳才带得上。
   private let onRedirectResponse: (@Sendable (HTTPURLResponse, URL) -> Void)?
   private let lock = NSLock()
@@ -168,11 +186,14 @@ nonisolated final class RequestRedirectDelegate: NSObject, URLSessionTaskDelegat
   init(
     template: URLRequest,
     policy: RequestRedirectPolicy,
-    onRedirectResponse: (@Sendable (HTTPURLResponse, URL) -> Void)? = nil
+    onRedirectResponse: (@Sendable (HTTPURLResponse, URL) -> Void)? = nil,
+    allowsWriteReplayOn301And302: Bool = false
   ) {
     self.current = template
+    self.originalURL = template.url
     self.policy = policy
     self.onRedirectResponse = onRedirectResponse
+    self.allowsWriteReplayOn301And302 = allowsWriteReplayOn301And302
   }
 
   func urlSession(
@@ -199,12 +220,20 @@ nonisolated final class RequestRedirectDelegate: NSObject, URLSessionTaskDelegat
     lock.lock()
     var redirected = current
     lock.unlock()
-    redirected.url = destination
-    // 301/302 上系统已经把方法改成 GET 并丢掉正文，这里改回上一跳的方法、正文和请求头。
-    // API 请求没有浏览器的“看别处”语义，307/308 本来也要求保留方法；301/302 保留方法正是反代
-    // 补前缀或尾斜杠时能正常重发的手段。
-    // 303 是明确语义的「结果在别处，用 GET 取」（RFC 9110 §15.4.4）：重放写请求可能让服务端二次受理。
     let method = redirected.httpMethod?.uppercased() ?? "GET"
+    if (response.statusCode == 301 || response.statusCode == 302),
+      !Self.isSafeMethod(method),
+      !canReplayWrite(to: destination)
+    {
+      lock.lock()
+      refused = true
+      refusedRefusal = policy.writeReplayRefusal(for: destination)
+      lock.unlock()
+      completionHandler(nil)
+      return
+    }
+    redirected.url = destination
+    // 303 是明确语义的「结果在别处，用 GET 取」（RFC 9110 §15.4.4）：重放写请求可能让服务端二次受理。
     if response.statusCode == 303, method != "GET", method != "HEAD" {
       redirected.httpMethod = "GET"
       redirected.httpBody = nil
@@ -221,5 +250,17 @@ nonisolated final class RequestRedirectDelegate: NSObject, URLSessionTaskDelegat
     current = redirected
     lock.unlock()
     completionHandler(redirected)
+  }
+
+  private func canReplayWrite(to destination: URL) -> Bool {
+    guard allowsWriteReplayOn301And302, let originalURL else { return false }
+    return isSameURLPath(originalURL, destination)
+  }
+
+  private static func isSafeMethod(_ method: String) -> Bool {
+    switch method {
+    case "GET", "HEAD", "OPTIONS", "TRACE": return true
+    default: return false
+    }
   }
 }

@@ -132,6 +132,8 @@ nonisolated enum TmdbDirectError: Error, Equatable, Sendable {
   case coolingDown
   case status(Int)
   case invalidResponse
+  /// HTTPS 请求被要求降级成 HTTP，直接拒绝。
+  case insecureRedirect
   /// 连不上（超时、代理或域名不通）
   case unreachable
   /// 只读缓存时缓存里没有
@@ -143,6 +145,7 @@ nonisolated enum TmdbDirectError: Error, Equatable, Sendable {
     case .coolingDown: "TMDB 暂时限流或连不上，稍后再查"
     case .status(let code): "TMDB 返回 HTTP \(code)"
     case .invalidResponse: "TMDB 返回的数据认不出"
+    case .insecureRedirect: "TMDB 地址要求降级为 http，已拒绝"
     case .unreachable: "连不上 TMDB"
     case .notCached: "还没查过"
     }
@@ -360,25 +363,42 @@ nonisolated final class URLSessionTmdbTransport: TmdbTransport, @unchecked Senda
   static let requestTimeout: TimeInterval = 6
   /// 一个请求最晚这么久结束（含重定向、读完回包）。
   static let resourceTimeout: TimeInterval = requestTimeout * 2
+  private let baseConfiguration: URLSessionConfiguration
   private let lock = NSLock()
   private var sessions: [TmdbProxy?: URLSession] = [:]
 
+  init(configuration: URLSessionConfiguration? = nil) {
+    let base = (configuration ?? URLSessionConfiguration.ephemeral).copy()
+      as! URLSessionConfiguration
+    if configuration == nil {
+      base.timeoutIntervalForRequest = Self.requestTimeout
+      base.timeoutIntervalForResource = Self.resourceTimeout
+    }
+    base.httpCookieStorage = nil
+    base.urlCache = nil
+    base.requestCachePolicy = .reloadIgnoringLocalCacheData
+    baseConfiguration = base
+  }
+
   func data(for request: URLRequest, proxy: TmdbProxy?) async throws -> (Data, HTTPURLResponse) {
-    let (data, response) = try await session(for: proxy).data(for: request)
-    guard let http = response as? HTTPURLResponse else { throw TmdbDirectError.invalidResponse }
-    return (data, http)
+    let redirect = HTTPSDowngradeRedirectDelegate()
+    do {
+      let (data, response) = try await session(for: proxy).data(
+        for: request, delegate: redirect)
+      if redirect.didBlockInsecureRedirect { throw TmdbDirectError.insecureRedirect }
+      guard let http = response as? HTTPURLResponse else { throw TmdbDirectError.invalidResponse }
+      return (data, http)
+    } catch {
+      if redirect.didBlockInsecureRedirect { throw TmdbDirectError.insecureRedirect }
+      throw error
+    }
   }
 
   private func session(for proxy: TmdbProxy?) -> URLSession {
     lock.lock()
     defer { lock.unlock() }
     if let session = sessions[proxy] { return session }
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.timeoutIntervalForRequest = Self.requestTimeout
-    configuration.timeoutIntervalForResource = Self.resourceTimeout
-    configuration.httpCookieStorage = nil
-    configuration.urlCache = nil
-    configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+    let configuration = baseConfiguration.copy() as! URLSessionConfiguration
     if let proxy, let port = NWEndpoint.Port(rawValue: proxy.port) {
       let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(proxy.host), port: port)
       var proxyConfiguration: ProxyConfiguration

@@ -8,6 +8,8 @@ nonisolated enum DoubanDirectError: Error, Equatable, Sendable {
   case status(Int)
   /// 收到了响应但结构认不出。
   case unreadable
+  /// HTTPS 请求被要求降级成 HTTP，直接拒绝。
+  case insecureRedirect
   /// 连不上（超时、DNS、TLS）。
   case unreachable
 }
@@ -93,17 +95,20 @@ nonisolated final class DoubanDirectLookup: @unchecked Sendable {
     request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
     request.httpBody = Data("apikey=\(apiKey)".utf8)
 
+    let redirect = HTTPSDowngradeRedirectDelegate()
     let data: Data
     let response: URLResponse
     do {
-      (data, response) = try await session.data(for: request)
+      (data, response) = try await session.data(for: request, delegate: redirect)
     } catch is CancellationError {
       throw CancellationError()
     } catch let error as URLError where error.code == .cancelled {
       throw CancellationError()
     } catch {
+      if redirect.didBlockInsecureRedirect { throw DoubanDirectError.insecureRedirect }
       throw DoubanDirectError.unreachable
     }
+    if redirect.didBlockInsecureRedirect { throw DoubanDirectError.insecureRedirect }
     guard let http = response as? HTTPURLResponse else { throw DoubanDirectError.unreadable }
     // 豆瓣拒绝 key 时状态码不一定是 4xx：任何状态码下都先按 invalid_apikey 处理，才能换下一个 key。
     if Self.isInvalidKey(data) { throw DoubanDirectError.invalidKey }

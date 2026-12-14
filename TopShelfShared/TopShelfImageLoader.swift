@@ -14,6 +14,11 @@ nonisolated enum TopShelfImageError: Error, Equatable {
   case invalidImage
 }
 
+/// 请求从 https 被降级成 http：这类跳转不跟随。
+nonisolated func isHTTPSDowngrade(from source: URL?, to destination: URL?) -> Bool {
+  source?.scheme?.lowercased() == "https" && destination?.scheme?.lowercased() == "http"
+}
+
 nonisolated final class TopShelfImageRedirectDelegate: NSObject,
   URLSessionTaskDelegate, @unchecked Sendable
 {
@@ -55,9 +60,7 @@ nonisolated final class TopShelfImageRedirectDelegate: NSObject,
       return
     }
 
-    if response.url?.scheme?.lowercased() == "https",
-      destination.scheme?.lowercased() == "http"
-    {
+    if isHTTPSDowngrade(from: response.url, to: destination) {
       lock.lock()
       blockedInsecureRedirect = true
       lock.unlock()
@@ -322,6 +325,28 @@ nonisolated func isMoviePilotAPIPath(_ url: URL, baseURL: String) -> Bool {
   let targetSegments = moviePilotPathSegments(target.percentEncodedPath).comparisonSegments
   return targetSegments.count > apiPrefix.count
     && targetSegments.starts(with: apiPrefix)
+}
+
+/// 配置地址含反向代理前缀时，目标路径是否仍在该前缀下；根路径部署接受任意路径。
+/// 按原始路径段比较，编码斜杠仍当段内数据；解码后出现的父目录段不能算仍在边界内。
+nonisolated func isWithinConfiguredBasePath(_ url: URL, baseURL: URL) -> Bool {
+  guard let server = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
+    let target = URLComponents(url: url, resolvingAgainstBaseURL: false)
+  else { return false }
+  guard !target.path.split(separator: "/").contains("..") else { return false }
+
+  let baseSegments = moviePilotBasePathSegments(server.percentEncodedPath)
+  guard !baseSegments.isEmpty else { return true }
+  return moviePilotPathSegments(target.percentEncodedPath).comparisonSegments.starts(with: baseSegments)
+}
+
+/// 两个 URL 是否指向同一路径端点：只比较原始路径段，忽略 query 和结尾斜杠。
+nonisolated func isSameURLPath(_ lhs: URL, _ rhs: URL) -> Bool {
+  guard let left = URLComponents(url: lhs, resolvingAgainstBaseURL: false),
+    let right = URLComponents(url: rhs, resolvingAgainstBaseURL: false)
+  else { return false }
+  return moviePilotPathSegments(left.percentEncodedPath).comparisonSegments
+    == moviePilotPathSegments(right.percentEncodedPath).comparisonSegments
 }
 
 nonisolated func isProtectedMoviePilotImageURL(_ url: URL, baseURL: String) -> Bool {
