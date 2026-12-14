@@ -912,7 +912,7 @@ private struct SearchPreviewSiteMenu: View {
       Text("资源搜索 · 站点筛选")
         .font(.largeTitle)
       SearchSiteSelectionMenu(viewModel: siteFilter) {
-        Label(siteFilter.siteButtonLabel, systemImage: "antenna.radiowaves.left.and.right")
+        Label(siteFilter.siteButtonLabel, systemImage: AppSymbol.siteFilter)
           .font(.headline)
           .padding(.horizontal, 28)
           .padding(.vertical, 14)

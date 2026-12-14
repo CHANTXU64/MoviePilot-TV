@@ -132,7 +132,7 @@ private struct PreviewCatalogHomeView: View {
               Label(
                 "\(section.title) · \(section.scenes.count) 个场景",
                 systemImage: expandedSectionIDs.contains(section.id)
-                  ? "chevron.down" : "chevron.right"
+                  ? AppSymbol.sortDescending : AppSymbol.disclosure
               )
               .frame(maxWidth: .infinity, alignment: .leading)
             }
