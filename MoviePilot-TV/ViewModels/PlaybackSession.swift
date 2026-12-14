@@ -53,13 +53,16 @@ final class PlaybackSession: Identifiable {
     let mainID: Int
     let progress: WatchProgress
     var tracks: PlaybackTrackIndices
+    /// 当前这次切标题载入是否按正片上下文打开（含续播点、外挂字幕和服务器轨道映射）。
+    /// 请求副标题时为 false；若引擎将副标题请求夹取回主标题，须按正片上下文重载后再解冻。
+    var loadedAsMain: Bool
   }
   private var frozenMain: DiscSnapshot?
-  /// 引擎尚未确认回到主标题前都视为副标题：章节、选轨记忆、上报和自动连播按此隔离。
+  /// 引擎尚未按正片上下文确认回到主标题前都视为副标题：章节、选轨记忆、上报和自动连播按此隔离。
   /// 回到主标题后，观看记录仍沿用 `frozenMain` 直到正片确认位置，避免写入重载零点。
   var isPlayingSecondaryTitle: Bool {
     guard let frozenMain else { return false }
-    return player?.selectedDiscTitleID != frozenMain.mainID
+    return !frozenMain.loadedAsMain || player?.selectedDiscTitleID != frozenMain.mainID
   }
 
   var isPlayingExtra: Bool { isPlayingSecondaryTitle || prepared.stream.isExtra }
@@ -193,19 +196,36 @@ final class PlaybackSession: Identifiable {
       // 盘内恢复只用本盘的位置，不能把上一版本的进度当作本盘续播点。
       frozenMain = DiscSnapshot(
         mainID: current, progress: watchProgress(at: currentSeconds),
-        tracks: player.reportedTracks)
+        tracks: player.reportedTracks, loadedAsMain: false)
       saveProgress()
     }
     let returning = id == frozenMain?.mainID
-    if returning { viewingState = .watching }
+    loadDiscTitle(id, asMain: returning, on: player)
+    return true
+  }
+
+  private func loadDiscTitle(_ id: Int, asMain: Bool, on player: AetherPlayer) {
+    frozenMain?.loadedAsMain = asMain
+    if asMain { viewingState = .watching }
     var payload = prepared.stream.primary.payload
     payload.discTitle = .id(id)
     // Emby 给的外挂、默认流编号和轨道表只对应正片。
-    if !returning { payload.externalSubtitles = [] }
+    if !asMain { payload.externalSubtitles = [] }
     let resumePosition = frozenMain?.progress.positionSeconds ?? 0
     player.load(
-      payload, startTime: returning && resumePosition > 0 ? resumePosition : nil,
-      selection: trackSelection(forMainTitle: returning))
+      payload, startTime: asMain && resumePosition > 0 ? resumePosition : nil,
+      selection: trackSelection(forMainTitle: asMain))
+  }
+
+  /// 请求副标题时若引擎把越界或无效标题夹取回主标题，本次载入没有带正片续播点、外挂字幕和选轨映射；
+  /// 按正片上下文重载一次后再解冻进度，避免用 0 秒覆盖已冻结的正片进度。
+  @discardableResult
+  private func restoreClampedMainTitleIfNeeded() -> Bool {
+    guard isItemLoaded, let snapshot = frozenMain, !snapshot.loadedAsMain, let player,
+      player.isLoadReturned || player.isPlaybackReady,
+      player.selectedDiscTitleID == snapshot.mainID
+    else { return false }
+    loadDiscTitle(snapshot.mainID, asMain: true, on: player)
     return true
   }
 
@@ -369,6 +389,7 @@ final class PlaybackSession: Identifiable {
     case .positionConfirmed(let position, let isPlaying):
       guard isItemLoaded else { return }
       if frozenMain != nil {
+        if restoreClampedMainTitleIfNeeded() { return }
         guard !isPlayingSecondaryTitle else { return }
         frozenMain = nil
         confirmViewingPosition(position, isPlaying: isPlaying)
@@ -399,6 +420,7 @@ final class PlaybackSession: Identifiable {
         .progress(progress), isPaused: player?.status == .paused,
         position: frozenMain?.progress.positionSeconds ?? currentSeconds, kind: .tracks)
     case .updated:
+      if restoreClampedMainTitleIfNeeded() { return }
       if isItemLoaded, let startup, let loaded = player?.loadReturnedAt, let frame = player?.firstFrameAt {
         Logger.info(startup.summary(loaded: loaded, firstFrame: frame))
         self.startup = nil

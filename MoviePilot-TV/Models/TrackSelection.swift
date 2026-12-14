@@ -80,7 +80,9 @@ nonisolated struct TrackSelectionPolicy: Sendable {
     switch memory.subtitle {
     case .off: return .off
     case .track(let feature):
-      if let id = Self.remembered(feature, ordinal: memory.subtitleOrdinal, in: all, excluding: excluding) {
+      if let id = Self.remembered(
+        feature, ordinal: memory.subtitleOrdinal, in: all, excluding: excluding, includesCantoneseInChinese: true)
+      {
         return SubtitleDecision(id: id, mode: .on)
       }
     case nil: break
@@ -92,7 +94,7 @@ nonisolated struct TrackSelectionPolicy: Sendable {
     case .off: return .off
     case .forcedOnly:
       let forced = choices.filter { $0.feature.forced }
-      if let id = Self.preferred(language, in: forced) {
+      if let id = Self.preferred(language, in: forced, includesCantoneseInChinese: true) {
         return SubtitleDecision(id: id, mode: .forcedOnly)
       }
       let untaggedForced = forced.filter { $0.feature.language == nil }
@@ -100,10 +102,12 @@ nonisolated struct TrackSelectionPolicy: Sendable {
         return SubtitleDecision(id: untaggedForced[0].track.id, mode: .forcedOnly)
       }
       let pictures = choices.filter { $0.feature.supportsForcedCues }
-      guard let id = Self.preferred(language, in: pictures) else { return .off }
+      guard let id = Self.preferred(language, in: pictures, includesCantoneseInChinese: true) else { return .off }
       return SubtitleDecision(id: id, mode: .forcedOnly, filterImages: true)
     case .on:
-      if let id = Self.preferred(language, in: choices) { return SubtitleDecision(id: id, mode: .on) }
+      if let id = Self.preferred(language, in: choices, includesCantoneseInChinese: true) {
+        return SubtitleDecision(id: id, mode: .on)
+      }
       let index = source?.defaultSubtitleStreamIndex
       if index == -1 { return .off }
       if let id = map.playerID(index, kind: .subtitle), choices.contains(where: { $0.track.id == id }) {
@@ -126,7 +130,7 @@ nonisolated struct TrackSelectionPolicy: Sendable {
 
   private static func remembered(
     _ feature: TrackFeatures?, ordinal: TrackMemory.Ordinal?, in choices: [Choice],
-    selected: Int? = nil, excluding: Set<Int> = []
+    selected: Int? = nil, excluding: Set<Int> = [], includesCantoneseInChinese: Bool = false
   ) -> Int? {
     guard let feature else { return nil }
     // 先在完整轨道表核对组内位置。外挂加载失败后先删掉一条会让其余轨道的序号前移。
@@ -137,24 +141,37 @@ nonisolated struct TrackSelectionPolicy: Sendable {
       if track.isExternal == ordinal.isExternal, !excluding.contains(track.id) { return track.id }
     }
     let available = choices.filter { !excluding.contains($0.track.id) }
-    return feature.language.flatMap { preferred($0, in: available, selected: selected) }
+    return feature.language.flatMap {
+      preferred($0, in: available, selected: selected, includesCantoneseInChinese: includesCantoneseInChinese)
+    }
   }
 
-  private static func languageMatchRank(_ tag: String?, for preferred: String) -> Int? {
+  private static func languageMatchRank(
+    _ tag: String?, for preferred: String, includesCantoneseInChinese: Bool = false
+  ) -> Int? {
     guard let tag else { return nil }
     if tag == preferred { return 0 }
     if tag.hasPrefix("zh"), preferred.hasPrefix("zh") {
       return tag == "zh" || preferred == "zh" ? 1 : 2
     }
+    // 字幕设置没有单独的粤语项，只有简/繁中文；粤语字幕作为中文首选的兜底，音轨仍严格区分国粤语。
+    if includesCantoneseInChinese, tag == "yue", preferred.hasPrefix("zh") {
+      return 3
+    }
     return nil
   }
 
-  /// 正常轨优先于强制/解说轨；同档位下简繁明确标注优先，其次只标中文，最后才考虑另一种字形。国语和粤语分开。
-  private static func preferred(_ language: String, in choices: [Choice], selected: Int? = nil) -> Int? {
+  /// 正常轨优先于强制/解说轨；同档位下简繁明确标注优先，其次只标中文，再考虑另一种字形；
+  /// 字幕无其他中文轨时才回落到粤语字幕，音轨继续严格区分国语与粤语。
+  private static func preferred(
+    _ language: String, in choices: [Choice], selected: Int? = nil, includesCantoneseInChinese: Bool = false
+  ) -> Int? {
     var best: (id: Int, rank: (Int, Int, Int, Int, Int))?
     for choice in choices {
       let f = choice.feature
-      guard let match = languageMatchRank(f.language, for: language) else { continue }
+      guard let match = languageMatchRank(
+        f.language, for: language, includesCantoneseInChinese: includesCantoneseInChinese)
+      else { continue }
       let tier = f.commentary || f.visualImpaired ? 2 : f.forced ? 1 : 0
       // 同等合适的音轨沿用引擎实际选中的一条，避免只为排序差异重建播放管线。
       let tie = choice.track.id == selected ? 0 : choice.track.isDefault ? 1 : 2

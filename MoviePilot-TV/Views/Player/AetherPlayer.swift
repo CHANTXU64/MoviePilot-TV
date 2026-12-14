@@ -365,6 +365,8 @@ final class AetherPlayer {
   @ObservationIgnored private(set) var generation: UInt64 = 0
   /// 最近一次交给引擎的内容，可能含密钥，不得写入日志。
   @ObservationIgnored private(set) var loadedPayload: PlaybackPayload?
+  /// 最近一次交给引擎的起播位置（秒）。
+  @ObservationIgnored private(set) var loadedStartTime: Double?
   /// 本次起播实际交给引擎的偏好。
   @ObservationIgnored private(set) var loadedPreferences: LoadPreferences?
   @ObservationIgnored private let engine: AetherEngine?
@@ -374,6 +376,7 @@ final class AetherPlayer {
   @ObservationIgnored private var loadTask: Task<Void, Never>?
   /// 已经返回的那次载入；载入返回前的出错由载入自己报。
   @ObservationIgnored private var returnedLoadGeneration: UInt64?
+  var isLoadReturned: Bool { returnedLoadGeneration == generation }
   @ObservationIgnored private var reportedFailureGeneration: UInt64?
   @ObservationIgnored private var isUpdateScheduled = false
   @ObservationIgnored private var rate: Double = 1
@@ -491,6 +494,7 @@ final class AetherPlayer {
     generation += 1
     let loadGeneration = generation
     loadedPayload = payload
+    loadedStartTime = startTime
     loadedPreferences = preferences
     // URL 光盘的 selectTitle 也是一次 load，但固定从零开始且没有完成回调。
     // 直接给 load 传标题和位置，沿用载入后的选轨、失败处理和取消机制。

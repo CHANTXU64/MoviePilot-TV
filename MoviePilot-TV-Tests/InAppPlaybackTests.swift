@@ -507,8 +507,8 @@ final class InAppPlaybackModelTests: XCTestCase {
         {"Id":"m","Name":"电影 (2025) - 2160p - tmdbid-1419406","Container":"mkv","Protocol":"File",
          "MediaStreams":[{"Type":"Video","Codec":"hevc","Width":3840,"ExtendedVideoType":"Hdr10"}]},
         {"Id":"i","Name":"电影 (2025) - 2160p - tmdbid-1419406/ISO","Container":"iso","Protocol":"File","Size":0},
-        {"Id":"f","Name":"DISC2/Bluray","Container":"bluray","VideoType":"BluRay"},
-        {"Id":"d","Container":"dvd","VideoType":"Dvd"},
+        {"Id":"f","Name":"DISC2/Bluray","Container":"bluray","VideoType":"BluRay","IsoType":"BluRay"},
+        {"Id":"d","Container":"dvd","VideoType":"Dvd","IsoType":"Dvd"},
         {"Id":"p","Container":"mpegts","Path":"https://invalid.example/source.ISO?sign=private"},
         {"Id":"v","Container":"mpegts","VideoType":"Iso"},
         {"Id":"t","IsoType":"BluRay"},
@@ -592,6 +592,13 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(selected(file, version("iso", nil, nil)), "iso", "Emby 未探测流信息的原盘优先于普通版本")
     XCTAssertEqual(selected(file, version("iso", 1920, "Hdr10")), "file", "明确分辨率更低的原盘不顶替高画质普通版本")
     XCTAssertEqual(selected(file, version("iso", 3840, "None")), "file", "明确丢失 HDR 的原盘不顶替 HDR 普通版本")
+    XCTAssertEqual(selected(file, version("iso", 3840, "DolbyVision")), "iso",
+      "杜比视界原盘相对 HDR10 普通版本不算丢 HDR，应优先原盘")
+    XCTAssertEqual(selected(version("iso", 3840, "DolbyVision"), file), "iso")
+    XCTAssertEqual(selected(file, version("iso", 3840, "Hdr10Plus")), "iso",
+      "HDR10+ 原盘相对 HDR10 普通版本不算丢 HDR，应优先原盘")
+    XCTAssertEqual(selected(version("file-dv", 3840, "DolbyVision"), version("iso", 3840, "Hdr10")), "file-dv",
+      "普通版本明确为杜比视界时，仅 HDR10 的原盘视为降级而退回普通版本")
     XCTAssertEqual(selected(version("iso", 3840, "Unknown"), version("sdr", 1920, "None")), "iso",
       "未知动态范围标记不视为丢 HDR，且原盘分辨率不低于普通版本")
     XCTAssertEqual(selected(file, version("iso-short", 3840, "Hdr10", runtime: 9_000_000_000)), "file",
@@ -3676,10 +3683,11 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 1)
 
     signals.discTitles = titles
-    signals.selectedDiscTitleID = 0
+    signals.selectedDiscTitleID = 1
     signals.discChapters = chapters
     signals.finishReading(chapters: [])
     try await waitUntil { screen.canControlPlayback }
+    XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 1)
     XCTAssertEqual(try ShownChapters(screen).panel?.chapters.first?.chapterInfo.discChapterID, 0)
 
     screen.stop()
@@ -3934,18 +3942,84 @@ final class PlaybackCoordinatorTests: XCTestCase {
     screen.selectDiscTitle(1)
     try await waitForDisc { player.selectedDiscTitleID == 1 && player.hasFirstFrame }
 
-    // 请求一个不存在的标题编号 99：引擎夹取回正片 0 后，界面显示与位置确认都应跟随引擎真实标题，解冻正片进度。
+    // 请求一个不存在的标题编号 99：引擎夹取回正片 0 后，不能直接拿 0 秒解冻，应按正片续播点重载并解冻。
     confirmedPositions.removeAll()
     var clampedPayload = stream.primary.payload
     clampedPayload.discTitle = .id(99)
-    player.load(clampedPayload, startTime: 6, selection: TrackSelectionPolicy())
+    player.load(clampedPayload, startTime: nil, selection: TrackSelectionPolicy())
     try await waitForDisc {
-      player.selectedDiscTitleID == 0 && player.displayedDiscTitleID == 0 && !confirmedPositions.isEmpty
+      player.selectedDiscTitleID == 0 && player.displayedDiscTitleID == 0
+        && player.loadedPayload?.discTitle == .id(0) && player.loadedStartTime == 12
+        && !session.isPlayingExtra && !confirmedPositions.isEmpty
     }
     XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 0)
     XCTAssertFalse(session.isPlayingExtra)
+    XCTAssertGreaterThanOrEqual(player.position, 11, "夹取回正片后应从冻结的 12 秒续播，不能退回 0 秒")
     // 解冻后不再卡在冻结时的 12 秒，后续写入采用新确认的正片位置。
     XCTAssertEqual(session.watchProgress(at: 18).positionSeconds, 18)
+    screen.stop()
+    await reporter.waitForQueued()
+  }
+
+  func testDiscClampedToMainViaSelectDiscTitleRestoresMainContextAndProgress() async throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let trackStore = TrackMemoryStore(profile: "a", defaults: defaults)
+    trackStore.settings = TrackSettings(audio: .english, subtitle: .simplified, mode: .on)
+    let subtitleURL = try XCTUnwrap(URL(string: "http://lan.playback-tests.local/Videos/e1/Subtitles/5/Stream.srt?api_key=k"))
+    let external = ExternalSubtitle(url: subtitleURL, language: "zh-Hans", formatHint: "srt", serverStreamIndex: 5)
+    let source = ServerMediaSource(id: "iso", container: "iso", runtimeSeconds: 7200)
+    let item = ServerMediaItem(id: "e1", kind: .movie, name: "片", runtimeSeconds: 7200, externalIDs: ["tmdb": "700"])
+    let stream = PreparedStream(
+      item: item, source: source, sources: [source], playSessionID: "disc-clamp-entry",
+      primary: PlaybackRoute(
+        kind: .embyDirect,
+        payload: PlaybackPayload(
+          media: .url(try XCTUnwrap(URL(string: "http://lan.playback-tests.local/Videos/e1/stream.iso?Static=true"))),
+          externalSubtitles: [external])),
+      fallbacks: [])
+    let reporter = PlaybackReporter()
+    let session = PlaybackSession(
+      prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
+      reporter: reporter, trackStore: trackStore, startup: .init(requested: .now))
+    let (screen, signals) = startScreenWithEngineStandIn(session)
+    let player = screen.enginePlayer
+    defer { screen.stop() }
+    signals.discTitles = [.init(id: 0, durationSeconds: 7200), .init(id: 1, durationSeconds: 300)]
+    signals.selectedDiscTitleID = 0
+    signals.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback }
+
+    let mainKey = try XCTUnwrap(session.trackKey)
+    trackStore.remember(.audio(.init(id: 1, language: "ja", codec: "aac")), for: mainKey)
+    session.handleCurrent(.positionConfirmed(1800, isPlaying: true))
+
+    // 通过生产入口请求副标题 1：首轮载入不带续播点、外挂字幕和正片记忆。
+    screen.selectDiscTitle(1)
+    XCTAssertEqual(player.loadedPayload?.discTitle, .id(1))
+    XCTAssertNil(player.loadedStartTime)
+    XCTAssertTrue(player.loadedPayload?.externalSubtitles.isEmpty == true)
+    XCTAssertEqual(player.loadedPreferences?.audioLanguages, ["en"])
+
+    // 模拟引擎把副标题 1 夹取回主标题 0 并吐出 0 秒确认：不能用 0 秒解冻覆写 1800 秒，应自动按正片上下文重载主标题 0。
+    let clampedGeneration = player.generation
+    signals.selectedDiscTitleID = 0
+    signals.finishReading(chapters: [])
+    session.handleCurrent(.positionConfirmed(0, isPlaying: true))
+    try await waitUntil { player.generation != clampedGeneration && player.loadedPayload?.discTitle == .id(0) }
+    XCTAssertEqual(player.loadedStartTime, 1800, "夹取回主标题后应带冻结的 1800 秒重载正片")
+    XCTAssertEqual(player.loadedPayload?.externalSubtitles, [external], "应恢复正片外挂字幕")
+    XCTAssertEqual(player.loadedPreferences?.audioLanguages, ["ja", "en"], "应恢复正片选轨记忆")
+    XCTAssertTrue(session.isPlayingSecondaryTitle, "正片重载尚未确认回到主标题前继续保持隔离")
+    XCTAssertEqual(session.watchProgress(at: 0).positionSeconds, 1800, "0 秒采样不能覆盖已冻结的正片进度")
+
+    // 重载后的主标题就绪并确认正片位置，才解冻并更新进度。
+    signals.selectedDiscTitleID = 0
+    signals.finishReading(chapters: [])
+    XCTAssertFalse(session.isPlayingSecondaryTitle)
+    session.handleCurrent(.positionConfirmed(1805, isPlaying: true))
+    XCTAssertEqual(session.watchProgress(at: 1805).positionSeconds, 1805)
     screen.stop()
     await reporter.waitForQueued()
   }

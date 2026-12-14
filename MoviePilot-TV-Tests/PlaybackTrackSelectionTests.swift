@@ -248,6 +248,33 @@ final class PlaybackTrackSelectionTests: XCTestCase {
     let cantonese = PlayerTrack(id: 10, title: "粤语", language: "chi", codec: "aac")
     XCTAssertEqual(TrackSelectionPolicy(settings: .init(audio: .cantonese))
       .audioDecision(tracks: [full, cantonese], map: .init(), selected: 4), 10)
+    let englishAudio = PlayerTrack(id: 15, language: "eng", codec: "aac", isDefault: true)
+    XCTAssertEqual(
+      TrackSelectionPolicy(settings: .init(audio: .mandarin))
+        .audioDecision(tracks: [englishAudio, cantonese], map: .init(), selected: 15), 15,
+      "音轨首选国语时仍不能选到粤语轨")
+    // 字幕设置不含单独粤语项：无普通简/繁中文字幕时，标题标为粤语的字幕可作中文首选兜底；有普通中文字幕时优先普通中文。
+    let cantoneseSub = PlayerTrack(id: 16, title: "粤语 繁体", language: "chi", codec: "srt")
+    let englishSub = PlayerTrack(id: 17, language: "eng", codec: "srt", isDefault: true)
+    XCTAssertEqual(
+      TrackSelectionPolicy(settings: .init(subtitle: .traditional, mode: .on))
+        .subtitleDecision(tracks: [englishSub, cantoneseSub], map: .init()).id, 16)
+    XCTAssertEqual(
+      TrackSelectionPolicy(settings: .init(subtitle: .simplified, mode: .on))
+        .subtitleDecision(tracks: [englishSub, cantoneseSub], map: .init()).id, 16)
+    XCTAssertEqual(
+      TrackSelectionPolicy(settings: .init(subtitle: .traditional, mode: .on))
+        .subtitleDecision(tracks: [cantoneseSub, traditional], map: .init()).id, 9,
+      "常规繁体中文字幕应优先于粤语字幕")
+    XCTAssertEqual(
+      TrackSelectionPolicy(settings: .init(subtitle: .simplified, mode: .on))
+        .subtitleDecision(tracks: [cantoneseSub, text], map: .init()).id, 6,
+      "常规简体中文字幕应优先于粤语字幕")
+    let cantoneseForced = PlayerTrack(id: 18, title: "粵語", language: "zh-HK", codec: "srt", isForced: true)
+    XCTAssertEqual(
+      TrackSelectionPolicy(settings: .init(subtitle: .traditional, mode: .forcedOnly))
+        .subtitleDecision(tracks: [englishSub, cantoneseForced], map: .init()),
+      .init(id: 18, mode: .forcedOnly))
     // 「开」模式下，哪怕强制轨字形更精确（zh-Hans），同语族的完整字幕轨（chi / zh-Hant）也优先于强制轨。
     let genericChineseFull = PlayerTrack(id: 11, language: "chi", codec: "srt")
     XCTAssertEqual(

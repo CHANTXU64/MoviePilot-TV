@@ -380,12 +380,14 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     let format = trimmedNonEmpty([try? container.decode(String.self, forKey: .container)])
     let videoType = try? container.decode(String.self, forKey: .videoType)
     let isoType = try? container.decode(String.self, forKey: .isoType)
+    let normalizedFormat = format?.lowercased()
+    let isDiscFolder = normalizedFormat == "bluray" || normalizedFormat == "dvd"
     // Emby 未分析过的原盘只有容器或路径。部分服务器分析后把容器填成了盘内的 MPEG-TS。
-    let isImage = format?.lowercased() == "iso" || videoType?.lowercased() == "iso"
+    let isImage = normalizedFormat == "iso" || videoType?.lowercased() == "iso"
       || ["bluray", "dvd"].contains(isoType?.lowercased() ?? "")
       || path?.split(whereSeparator: { $0 == "?" || $0 == "#" }).first?.lowercased().hasSuffix(".iso") == true
-    // 明确标为 STRM 时 Path 只是链接目标，扩展名不能证明 Emby 已经能读到它。
-    self.container = isImage && format?.lowercased() != "strm" ? "iso" : format
+    // 明确标为光盘文件夹或 STRM 时不改写成 ISO：光盘文件夹走文件夹提示，STRM 的 Path 只是链接目标。
+    self.container = isImage && !isDiscFolder && normalizedFormat != "strm" ? "iso" : format
     versionHint = .init(name: name, container: self.container, path: path)
     supportsDirectPlay = try? container.decode(Bool.self, forKey: .supportsDirectPlay)
     self.protocol = try? container.decodeIfPresent(String.self, forKey: .protocol)
@@ -946,7 +948,7 @@ nonisolated enum EmbyDirectPlay {
         && keepsHDR($0.selection.source, of: first.selection.source)
     } : nil
     let chosen = replacement ?? first
-    // D6：同池内有非短版本（非副盘/特典）原盘 ISO 时优先原盘；
+    // 同池内有非短版本（非副盘/特典）原盘 ISO 时优先原盘；
     // 仅当双方在分辨率或 HDR 上都明确已知、且原盘确认降画质或丢 HDR 时才退回普通版本。
     // Emby 默认不对 ISO 探测流信息，缺宽度或 HDR 类型不阻挡优先原盘。
     if let image = images.first(where: { candidate in
@@ -956,8 +958,12 @@ nonisolated enum EmbyDirectPlay {
       let chosenVideo = videoStream(of: chosenSource)
       let knownLowerResolution = (imageVideo?.width ?? 0) > 0 && (chosenVideo?.width ?? 0) > 0
         && hasLowerResolution(candidate.selection.source, than: chosenSource)
-      let knownLostHDR = imageVideo?.knownVideoRange != nil && chosenVideo?.knownVideoRange != nil
-        && !keepsHDR(candidate.selection.source, of: chosenSource)
+      let knownLostHDR: Bool
+      if let imageRange = imageVideo?.knownVideoRange, let chosenRange = chosenVideo?.knownVideoRange {
+        knownLostHDR = !preservesDiscHDR(imageRange, over: chosenRange)
+      } else {
+        knownLostHDR = false
+      }
       return !knownLowerResolution && !knownLostHDR
     }) {
       return .success((image.selection, false))
@@ -1017,6 +1023,18 @@ nonisolated enum EmbyDirectPlay {
       let b = videoStream(of: original)?.extendedVideoType?.lowercased()
     else { return false }
     return b == "none" || a == b
+  }
+
+  /// 原盘优先对比普通版本时的动态范围判断：普通版是 SDR 时不限；同类型直接通过；
+  /// 双层杜比视界或 HDR10+ 原盘相对普通 HDR10 / HDR 不视为丢 HDR，其余不同类型按降级处理。
+  private static func preservesDiscHDR(_ candidateRange: String, over chosenRange: String) -> Bool {
+    if chosenRange == "none" || candidateRange == chosenRange { return true }
+    if (candidateRange == "dolbyvision" || candidateRange == "hdr10plus"),
+      chosenRange == "hdr10" || chosenRange == "hdr"
+    {
+      return true
+    }
+    return false
   }
 
   private static func videoStream(of source: EmbyMediaSource) -> EmbyMediaStream? {

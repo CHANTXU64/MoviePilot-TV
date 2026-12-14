@@ -240,6 +240,21 @@ struct SystemView: View {
     } message: { _ in
       Text("调整过的顺序会被清除，显示和隐藏的设置不受影响。")
     }
+    .alert(
+      Text((clearingMemory?.kind.rawValue ?? "") + "？"),
+      isPresented: Binding(get: { clearingMemory != nil }, set: { if !$0 { clearingMemory = nil } }),
+      presenting: clearingMemory
+    ) { request in
+      Button("清除", role: .destructive) { viewModel.clearPlaybackMemory(request.kind, for: request.snapshot) }
+      Button("取消", role: .cancel) {}
+    } message: { request in
+      switch request.kind {
+      case .tracks:
+        Text("将清除当前账号在这台 Apple TV 上记住的音轨和字幕选择。选版记忆、首选语言和字幕模式会保留。")
+      case .versions:
+        Text("将清除当前账号在这台 Apple TV 上为电影和单集记住的版本。下次播放时自动选版，音轨和字幕选择会保留。")
+      }
+    }
   }
 
   private func preview(for page: SystemSettingsPage, focusedItem: SystemSettingsFocus?) -> some View {
@@ -1132,6 +1147,7 @@ struct SystemView: View {
     if !route.isEmpty {
       navigationRevision += 1
       movingContentID = nil
+      clearingMemory = nil
       updateRoute([], displayedRoute: [])
       pageOffsetDepth = 0
     }
@@ -1372,21 +1388,6 @@ struct SystemView: View {
         }
       }
     }
-    .alert(
-      Text((clearingMemory?.kind.rawValue ?? "") + "？"),
-      isPresented: Binding(get: { clearingMemory != nil }, set: { if !$0 { clearingMemory = nil } }),
-      presenting: clearingMemory
-    ) { request in
-      Button("清除", role: .destructive) { viewModel.clearPlaybackMemory(request.kind, for: request.snapshot) }
-      Button("取消", role: .cancel) {}
-    } message: { request in
-      switch request.kind {
-      case .tracks:
-        Text("将清除当前账号在这台 Apple TV 上记住的音轨和字幕选择。选版记忆、首选语言和字幕模式会保留。")
-      case .versions:
-        Text("将清除当前账号在这台 Apple TV 上为电影和单集记住的版本。下次播放时自动选版，音轨和字幕选择会保留。")
-      }
-    }
   }
 
   private var memoryOptimizationPage: some View {
@@ -1553,6 +1554,7 @@ struct SystemView: View {
     guard !route.isEmpty else { return }
     isOrderingContent = false
     movingContentID = nil
+    clearingMemory = nil
 
     navigationRevision += 1
     let revision = navigationRevision
