@@ -1058,6 +1058,48 @@ final class ResourceSearchPaginationTests: XCTestCase {
     XCTAssertLessThan(start.duration(to: .now), max(.seconds(1), baselineTime * 20))
     print("Resource page SSE: events=\(received), baseline=\(baselineTime), backpressure=\(start.duration(to: .now))")
   }
+
+  /// 候选登录在途时本页读取被取消：不能写成搜索失败。
+  func testCancelledPageCollectionDoesNotShowFailure() async throws {
+    let api = APIService.isolatedTestingInstance {
+      CancelledPagedSearchService(sessionConfiguration: $0)
+    } as! CancelledPagedSearchService
+    api.replaceSessionForTesting(
+      baseURL: "https://pagination-tests.local",
+      token: "test",
+      currentUser: Token(
+        access_token: "test",
+        token_type: "bearer",
+        super_user: FlexibleBool(false),
+        permissions: ["search": true],
+        user_id: 929,
+        user_name: "pagination-test",
+        avatar: nil
+      )
+    )
+    api.settings = try JSONDecoder().decode(
+      GlobalSettings.self,
+      from: json(["BACKEND_VERSION": "v3.1.2-1"])
+    )
+    let session = ResourceSearchSession(query: .init(keyword: "test"), apiService: api)
+    session.start()
+    try await settled(session)
+    XCTAssertNil(session.errorMessage, "取消不能写成搜索失败")
+  }
+}
+
+/// 本页读取在打开时即被取消（候选登录接管），用来固定收集方不写失败的收尾。
+@MainActor
+private final class CancelledPagedSearchService: APIService {
+  override func readResourceSearchPage(
+    query: ResourceSearchQuery,
+    source: String?,
+    page: Int,
+    maximumEventBytes: @escaping @MainActor @Sendable () throws -> Int,
+    receive: @escaping @MainActor @Sendable (SearchStreamEvent, Int) async throws -> Void
+  ) async throws {
+    throw CancellationError()
+  }
 }
 
 @MainActor

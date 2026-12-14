@@ -2683,4 +2683,55 @@ extension SearchViewModelTests {
     }
     XCTAssertEqual(titles, ["流浪地球", "流浪地球特辑"], "精确标题应回退到纯标题匹配并排在首位")
   }
+
+  /// 候选登录在途时搜索流被取消：不能降级重搜，也不能把系统取消文案写成搜索失败。
+  func testCancelledStreamDoesNotFallBackOrShowSystemCancellationError() async throws {
+    let service = APIService.isolatedTestingInstance {
+      CancelledStreamSearchService(sessionConfiguration: $0)
+    } as! CancelledStreamSearchService
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.searchType = .resource
+    viewModel.query = "cancelled"
+    await viewModel.autoSearch()
+    let deadline = Date().addingTimeInterval(2)
+    while viewModel.isLoading && Date() < deadline {
+      try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+
+    XCTAssertFalse(viewModel.isLoading)
+    XCTAssertNil(viewModel.resourceErrorMessage, "取消不能写成搜索失败")
+    XCTAssertFalse(service.didFallback, "取消后不能降级发起同步搜索")
+    XCTAssertTrue(viewModel.resourceResults.isEmpty)
+  }
+}
+
+/// 搜索流在打开时即被取消（候选登录接管），用来固定消费方的收尾行为。
+@MainActor
+private final class CancelledStreamSearchService: APIService {
+  private(set) var didFallback = false
+
+  override func searchTitleStream(
+    keyword: String,
+    sites: String?
+  ) -> AsyncThrowingStream<SearchStreamEvent, Error> {
+    AsyncThrowingStream { $0.finish(throwing: CancellationError()) }
+  }
+
+  override func searchResources(
+    keyword: String,
+    type: String?,
+    area: String?,
+    title: String?,
+    year: String?,
+    season: Int?,
+    sites: String?
+  ) async throws -> [Context] {
+    didFallback = true
+    throw CancellationError()
+  }
 }

@@ -230,6 +230,8 @@ class ResourceResultViewModel: ObservableObject {
 
           self.results = filteredResults
         }
+      } catch is CancellationError {
+        // 候选登录在途或会话切换引起的取消不是搜索失败：不降级重搜，交给 defer 收尾。
       } catch {
         Logger.error("Search Stream error: \(error)")
         if canContinue() {
