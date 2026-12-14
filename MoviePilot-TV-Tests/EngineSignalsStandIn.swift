@@ -3,6 +3,7 @@ import struct AetherEngine.RebufferProgress
 import enum AetherEngine.VideoRoute
 import Combine
 import Foundation
+import XCTest
 
 @testable import MoviePilot_TV
 
@@ -10,6 +11,8 @@ import Foundation
 /// 测试里真实引擎打不开测试地址，读不到文件，也到不了就绪；替身和引擎一样用 `@Published`（赋值前发出新值），
 /// 按引擎的赋值顺序发值，经 `AetherPlayer` 生产代码里的同一套订阅进入播放器，再由播放器的事件交给播放界面。
 /// 需要界面在两步之间处理事件的，测试分步调用并在中间等待。
+/// 真实引擎在 `load` 之后的下一轮主线程才开始载入新条目，在那之前发的值属于上一条目，播放器不收；
+/// 每次触发载入后先 `waitUntilEngineTakesOver`，再发新条目的读数。
 @MainActor
 final class EngineSignalsStandIn {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
@@ -49,9 +52,18 @@ final class EngineSignalsStandIn {
     state = .playing
   }
 
-  /// 只发一次播放状态，不动会话就绪：新载入已交给播放器、引擎还没开始异步载入时，旧会话又报了一次状态。
+  /// 只发一次播放状态，不动会话就绪：引擎接手前上一条目又报了一次状态，或引擎接手后、就绪前用户按了暂停。
   func publishTransport(_ next: PlaybackState) {
     state = next
+  }
+
+  /// 等 `player` 把这次载入交给引擎（最多 2 秒）。真实引擎在下一轮主线程才开始载入：先停掉上一条目、复位读数，
+  /// 之后发的才属于新条目。替身同步发值，所以每次触发载入后要先等这一步，再发新条目的读数。
+  func waitUntilEngineTakesOver(_ player: AetherPlayer) async throws {
+    for _ in 0..<200 where !player.isHandedToEngineForTesting {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertTrue(player.isHandedToEngineForTesting, "这次载入没有交给引擎")
   }
 
   /// 定下解码方式：`playbackBackend` 的 didSet 先改 `videoRoute`，再把章节换算到这条时间轴上重新发布。

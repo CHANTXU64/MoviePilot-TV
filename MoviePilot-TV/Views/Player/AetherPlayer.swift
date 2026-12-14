@@ -347,7 +347,7 @@ final class AetherPlayer {
     var startTime: Double?
     var preferences: LoadPreferences?
     var selection = TrackSelectionPolicy()
-    /// 已交给引擎。引擎载入开头会先停掉上一条目；在那之前引擎还停在上一条目上，它报的播完不属于这次载入。
+    /// 已交给引擎。引擎载入开头会先停掉上一条目；在那之前引擎还停在上一条目上，它发来的都不属于这次载入（见 `receive`）。
     var isHandedToEngine = false
     /// 载入已返回。返回前的出错由载入自己报，返回后的由状态变成出错时报。
     var isReturned = false
@@ -567,7 +567,8 @@ final class AetherPlayer {
       nextPresentation.displayedDiscTitleID = presentation.displayedDiscTitleID
       if case .id(let id) = payload.discTitle { nextPresentation.displayedDiscTitleID = id }
     }
-    // 引擎在异步载入开头才清掉上一条目的读数；新载入从「还没报」开始，旧条目的就绪、片长、章节不带进来。
+    // 引擎在异步载入开头才清掉上一条目的读数；新载入从「还没报」开始，旧条目的就绪、片长、章节不带进来，
+    // 交给引擎之前引擎发来的也不收（见 `receive`）。
     begin(next, presentation: nextPresentation)
     let loadGeneration = next.generation
     // 上一条目的就绪和播完状态不留给新条目。
@@ -638,14 +639,15 @@ final class AetherPlayer {
     engine?.prepareForItemReplacement()
   }
 
-  /// 换下当前载入：在途的载入不再返回发布，等待中的跳转按失败结束，单次载入的状态整份换成 `next`。
-  /// 这次载入即将交给引擎（随后同步调用 `engine.load`）。已被更新的载入或停止取代时返回 false。
+  /// 这次载入即将交给引擎（随后同步调用 `engine.load`），从这里起收引擎发来的（见 `receive`）。
+  /// 已被更新的载入或停止取代时返回 false。
   private func handToEngine(_ loadGeneration: UInt64) -> Bool {
     guard generation == loadGeneration else { return false }
     active.isHandedToEngine = true
     return true
   }
 
+  /// 换下当前载入：在途的载入不再返回发布，等待中的跳转按失败结束，单次载入的状态整份换成 `next`。
   private func begin(_ next: ActiveLoad, presentation nextPresentation: LoadPresentation) {
     loadTask?.cancel()
     loadTask = nil
@@ -982,44 +984,38 @@ final class AetherPlayer {
 
   private func subscribe(to engine: AetherEngine, signals: EngineSignals) {
     // `@Published` 在赋值前发出新值：这里只用传进来的值，或合并到下一轮主线程再读引擎。
-    signals.state.sink { [weak self] in self?.engineStateWillChange(to: $0) }.store(in: &subscriptions)
-    signals.isSessionReady.sink { [weak self] ready in
-      guard let self else { return }
-      self.active.isSessionReady = ready
-      self.scheduleUpdate()
+    receive(signals.state) { $0.engineStateWillChange(to: $1) }
+    receive(signals.isSessionReady) { player, ready in
+      player.active.isSessionReady = ready
+      player.scheduleUpdate()
     }
-    .store(in: &subscriptions)
-    signals.duration.sink { [weak self] duration in
-      guard let self else { return }
-      self.active.duration = duration
-      self.scheduleUpdate()
+    receive(signals.duration) { player, duration in
+      player.active.duration = duration
+      player.scheduleUpdate()
     }
-    .store(in: &subscriptions)
-    signals.isSeeking.sink { [weak self] seeking in
-      self?.active.isSeeking = seeking
-      self?.scheduleUpdate()
-    }.store(in: &subscriptions)
-    signals.videoRoute.sink { [weak self] in self?.videoRouteDidChange($0) }.store(in: &subscriptions)
-    signals.mediaChapters.sink { [weak self] in self?.mediaChaptersDidChange($0) }.store(in: &subscriptions)
-    signals.discChapters.sink { [weak self] chapters in
-      self?.active.discChapters = chapters
-      self?.scheduleUpdate()
-    }.store(in: &subscriptions)
-    signals.discTitles.sink { [weak self] titles in
-      guard let self else { return }
+    receive(signals.isSeeking) { player, seeking in
+      player.active.isSeeking = seeking
+      player.scheduleUpdate()
+    }
+    receive(signals.videoRoute) { $0.videoRouteDidChange($1) }
+    receive(signals.mediaChapters) { $0.mediaChaptersDidChange($1) }
+    receive(signals.discChapters) { player, chapters in
+      player.active.discChapters = chapters
+      player.scheduleUpdate()
+    }
+    receive(signals.discTitles) { player, titles in
       // 同条目重载（切标题、换音轨、回前台）期间引擎会先清空再回填；保留当前光盘列表避免工具栏按钮闪烁或丢焦点。
       if !titles.isEmpty {
-        self.presentation.discTitles = titles
-      } else if self.status == .idle {
-        self.presentation.discTitles = []
+        player.presentation.discTitles = titles
+      } else if player.status == .idle {
+        player.presentation.discTitles = []
       }
-    }.store(in: &subscriptions)
-    signals.selectedDiscTitleID.sink { [weak self] id in
-      guard let self else { return }
-      self.presentation.selectedDiscTitleID = id
-      if let id { self.presentation.displayedDiscTitleID = id }
-      self.scheduleUpdate()
-    }.store(in: &subscriptions)
+    }
+    receive(signals.selectedDiscTitleID) { player, id in
+      player.presentation.selectedDiscTitleID = id
+      if let id { player.presentation.displayedDiscTitleID = id }
+      player.scheduleUpdate()
+    }
     for publisher in [
       engine.$isBuffering.map { _ in () }.eraseToAnyPublisher(),
       engine.$isSourceSeekable.map { _ in () }.eraseToAnyPublisher(),
@@ -1028,54 +1024,45 @@ final class AetherPlayer {
       engine.$sourceVideoHeight.map { _ in () }.eraseToAnyPublisher(),
       engine.$softwareDisplaySize.map { _ in () }.eraseToAnyPublisher(),
     ] {
-      publisher.sink { [weak self] in self?.scheduleUpdate() }.store(in: &subscriptions)
+      receive(publisher) { player, _ in player.scheduleUpdate() }
     }
     // 缓冲中 `isBuffering` 和时钟都不变，控制条的圆环只靠这个发布值刷新。引擎按缓冲变化的最小步长自己节流，
     // 这里只存下读数（结构体拷贝），刷新仍由 `scheduleUpdate` 合并到下一轮主线程。
-    signals.rebufferProgress.sink { [weak self] progress in
-      guard let self else { return }
-      self.active.rebufferProgress = progress
-      self.scheduleUpdate()
+    receive(signals.rebufferProgress) { player, progress in
+      player.active.rebufferProgress = progress
+      player.scheduleUpdate()
     }
-    .store(in: &subscriptions)
-    engine.seekEvents.sink { [weak self] in self?.seekDidChange($0) }.store(in: &subscriptions)
-    engine.clock.$currentTime.sink { [weak self, weak engine] time in
-      guard let self, let engine else { return }
-      self.clockDidChange(
-        time, status: self.status, hasFirstFrame: self.active.hasFirstFrame,
-        isSeeking: self.active.isSeeking, isBuffering: engine.isBuffering)
-    }
-    .store(in: &subscriptions)
-    engine.clock.$sourceTime.sink { [weak self] in self?.subtitles.update(time: $0) }.store(in: &subscriptions)
-    engine.$subtitleCues.sink { [weak self] in self?.subtitles.update(cues: $0.map(TimedSubtitle.init)) }
-      .store(in: &subscriptions)
-    engine.$audioDelivery.sink { [weak self] in self?.audioDeliveryDidChange($0) }.store(in: &subscriptions)
-    engine.$audioTracks.sink { [weak self] in self?.audioTracks = $0.map(PlayerTrack.init) }
-      .store(in: &subscriptions)
-    engine.$subtitleTracks.sink { [weak self] in self?.subtitleTracks = $0.map(PlayerTrack.init) }
-      .store(in: &subscriptions)
-    signals.hasFirstFrame.dropFirst().sink { [weak self] ready in
-      guard let self else { return }
-      self.active.hasFirstFrame = ready
-      // 新载入在引擎中先复位首帧。交接时旧画面在那之前的信号不属于新条目。
-      if !ready, self.active.returnedAt == nil { self.active.firstFrameAt = nil }
-      if ready, self.active.firstFrameAt == nil { self.active.firstFrameAt = .now }
-      self.scheduleUpdate()
-    }.store(in: &subscriptions)
-    signals.activeAudioTrackIndex.sink { [weak self] id in
-      self?.selectedAudioTrackID = id
-      self?.scheduleUpdate()
-    }.store(in: &subscriptions)
-    engine.$activeSubtitleTrackIndex.sink { [weak self, weak engine] id in
+    receive(engine.seekEvents) { $0.seekDidChange($1) }
+    receive(engine.clock.$currentTime) { [weak engine] player, time in
       guard let engine else { return }
-      self?.subtitleTrackDidChange(id, on: engine)
+      player.clockDidChange(
+        time, status: player.status, hasFirstFrame: player.active.hasFirstFrame,
+        isSeeking: player.active.isSeeking, isBuffering: engine.isBuffering)
     }
-    .store(in: &subscriptions)
-    engine.$isLoadingSubtitles.sink { [weak self, weak engine] isLoading in
+    receive(engine.clock.$sourceTime) { $0.subtitles.update(time: $1) }
+    receive(engine.$subtitleCues) { $0.subtitles.update(cues: $1.map(TimedSubtitle.init)) }
+    receive(engine.$audioDelivery) { $0.audioDeliveryDidChange($1) }
+    receive(engine.$audioTracks) { $0.audioTracks = $1.map(PlayerTrack.init) }
+    receive(engine.$subtitleTracks) { $0.subtitleTracks = $1.map(PlayerTrack.init) }
+    receive(signals.hasFirstFrame.dropFirst()) { player, ready in
+      player.active.hasFirstFrame = ready
+      // 引擎载入开头先复位首帧；换光盘标题沿用这次起播的首帧记录（载入已返回过）。
+      if !ready, player.active.returnedAt == nil { player.active.firstFrameAt = nil }
+      if ready, player.active.firstFrameAt == nil { player.active.firstFrameAt = .now }
+      player.scheduleUpdate()
+    }
+    receive(signals.activeAudioTrackIndex) { player, id in
+      player.selectedAudioTrackID = id
+      player.scheduleUpdate()
+    }
+    receive(engine.$activeSubtitleTrackIndex) { [weak engine] player, id in
       guard let engine else { return }
-      self?.subtitleLoadingDidChange(isLoading, on: engine)
+      player.subtitleTrackDidChange(id, on: engine)
     }
-    .store(in: &subscriptions)
+    receive(engine.$isLoadingSubtitles) { [weak engine] player, isLoading in
+      guard let engine else { return }
+      player.subtitleLoadingDidChange(isLoading, on: engine)
+    }
     NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in
@@ -1084,6 +1071,24 @@ final class AetherPlayer {
       }
       .store(in: &subscriptions)
   }
+
+  /// 引擎发来的状态、读数和事件都从这里收。新载入交给播放器之后、交给引擎之前（`load` 到下一轮主线程），
+  /// 引擎还停在上一条目上，这时发来的都属于上一条目，一律不收：记进新载入或带着新代号发出，
+  /// 新条目会读到旧的片长和就绪，上一条目的暂停、播完也会算到新条目头上。
+  /// 引擎载入开头会同步停掉上一条目、复位这些读数并重新发布，交给引擎之后收到的都属于这次载入。
+  private func receive<P: Publisher>(
+    _ publisher: P, _ handler: @escaping @MainActor (AetherPlayer, P.Output) -> Void
+  ) where P.Failure == Never {
+    publisher.sink { [weak self] value in
+      guard let self, !self.isAwaitingEngine else { return }
+      handler(self, value)
+    }
+    .store(in: &subscriptions)
+  }
+
+  /// 有一次载入在等引擎接手。停止、换条目交接之后和首次载入之前没有载入在等（`payload` 为 nil），照常接收；
+  /// 引擎内部重建（回前台、换音轨）不是新的载入，也照常接收。
+  private var isAwaitingEngine: Bool { active.payload != nil && !active.isHandedToEngine }
 
   /// 引擎在同一次赋值里先改解码方式、再发换算好的章节；合并到下一轮主线程再发事件，界面读到的是两样都更新后的值。
   private func videoRouteDidChange(_ route: VideoRoute) {
@@ -1133,11 +1138,7 @@ final class AetherPlayer {
     case .playing: next = .playing
     case .paused: next = .paused
     case .seeking: next = .seeking
-    case .ended:
-      // 新条目交给播放器后、交给引擎前，引擎还停在上一条目上：这时的播完属于上一条目，
-      // 带着新代号发出会让新条目退出或去接下一集。引擎载入开头会把状态改成载入中，这里不必记下它。
-      guard active.isHandedToEngine else { return }
-      next = .ended
+    case .ended: next = .ended
     case .error(let message):
       next = .failed
       // `errorInfo` 先于 `state` 赋值，这里读到的就是这次失败的。

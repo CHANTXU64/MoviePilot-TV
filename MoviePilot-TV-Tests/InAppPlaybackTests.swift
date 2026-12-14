@@ -1,4 +1,5 @@
 import enum AetherEngine.AudioDelivery
+import enum AetherEngine.PlaybackState
 import struct AetherEngine.RebufferProgress
 import struct AetherEngine.SeekEvent
 import Combine
@@ -2817,6 +2818,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     await coordinator.switchTaskForTesting?.value
     XCTAssertTrue(session.isPlayingExtra)
     session.start()
+    try await signals.waitUntilEngineTakesOver(player)
     signals.duration = 900
     signals.finishReading(chapters: [])
     XCTAssertEqual(player.settledDuration, 900, "花絮的 15 分钟属于花絮这次载入")
@@ -2831,7 +2833,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(player.duration, 0, "上一次载入的片长不带进新载入")
     XCTAssertFalse(player.isPlaybackReady, "上一次载入的就绪不带进新载入")
 
-    // 新载入还没返回、会话还没就绪时引擎先报出 15 分钟：按它核对第 115 分钟会越界归零，这时还不能核对。
+    // 引擎接手新载入后、载入返回和会话就绪之前先报出 15 分钟：按它核对第 115 分钟会越界归零，这时还不能核对。
+    try await signals.waitUntilEngineTakesOver(player)
     signals.duration = 900
     session.handleCurrent(.updated)
     XCTAssertEqual(session.startSeconds, 6900, "载入返回或就绪之前的片长不拿来核对")
@@ -4075,7 +4078,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
           #"{"Id":"e1","Type":"Episode","SeriesId":"s1","UserData":{"Played":false,"PlayCount":1}}"#
       }
       let reporter = coordinator.reporterForTesting
-      let (screen, signals) = startScreenWithEngineStandIn(session)
+      let (screen, signals) = try await startScreenWithEngineStandIn(session)
       let player = screen.enginePlayer
       signals.discTitles = [
         .init(id: 0, durationSeconds: 7200), .init(id: 1, durationSeconds: 300), .init(id: 2, durationSeconds: 100),
@@ -4098,6 +4101,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
         XCTAssertEqual(player.loadedPayload?.discTitle, .id(id))
         XCTAssertEqual(player.loadedPreferences?.audioLanguages, ["en"], "副标题只读账号设置")
         // 同盘重载期间引擎 stopInternal 会临时清空标题与选中编号，界面应保留目标标题且不让按钮消失或变空。
+        try await signals.waitUntilEngineTakesOver(player)
         signals.discTitles = []
         signals.selectedDiscTitleID = nil
         XCTAssertTrue(PlaybackSettingsButton.isAvailable(for: screen.playbackItem))
@@ -4134,6 +4138,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
         XCTAssertTrue(session.selectDiscTitle(0))
         XCTAssertEqual(player.loadedPayload?.discTitle, .id(0))
         XCTAssertEqual(player.loadedPreferences?.audioLanguages, ["ja", "en"], "回正片恢复作品记忆")
+        try await signals.waitUntilEngineTakesOver(player)
         signals.selectedDiscTitleID = 0
         signals.finishReading(chapters: [])
         XCTAssertFalse(session.isPlayingSecondaryTitle, "章节已经属于返回的正片")
@@ -4179,7 +4184,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
       {"MediaSources":[{"Id":"disc","Container":"iso","RunTimeTicks":72000000000}]}
       """#)
-    let (screen, signals) = startScreenWithEngineStandIn(session)
+    let (screen, signals) = try await startScreenWithEngineStandIn(session)
     let titles: [PlayerDiscTitle] = [.init(id: 0, durationSeconds: 7200), .init(id: 1, durationSeconds: 300)]
     let chapters = [
       ServerChapter(name: "章节 1", startSeconds: 0, discChapterID: 0),
@@ -4196,6 +4201,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     screen.selectDiscTitle(1)
     XCTAssertTrue(PlaybackSettingsButton.isAvailable(for: screen.playbackItem))
     XCTAssertEqual(screen.playbackItem?.selectedDiscTitleID, 1)
+    try await signals.waitUntilEngineTakesOver(screen.enginePlayer)
     signals.discTitles = []
     signals.selectedDiscTitleID = nil
     XCTAssertTrue(PlaybackSettingsButton.isAvailable(for: screen.playbackItem))
@@ -4226,7 +4232,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
         #"{"Id":"e1","Type":"Episode","SeriesId":"s1","UserData":{"Played":false,"PlayCount":1}}"#
     }
     let reporter = coordinator.reporterForTesting
-    let (screen, signals) = startScreenWithEngineStandIn(session)
+    let (screen, signals) = try await startScreenWithEngineStandIn(session)
     let player = screen.enginePlayer
     signals.finishReading(chapters: [])
     try await waitUntil { screen.canControlPlayback }
@@ -4236,6 +4242,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     await coordinator.switchTaskForTesting?.value
     XCTAssertEqual(session.startSeconds, 0)
     session.start()
+    try await signals.waitUntilEngineTakesOver(player)
     let titles: [PlayerDiscTitle] = [.init(id: 0, durationSeconds: 3600), .init(id: 1, durationSeconds: 300)]
     signals.discTitles = titles
     signals.selectedDiscTitleID = 0
@@ -4245,6 +4252,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     // 尚未确认短 ISO 首帧就切去副标题，再切回主标题时不能拿上一版本 5400 秒去打开 3600 秒原盘。
     XCTAssertTrue(session.selectDiscTitle(1))
     XCTAssertEqual(session.watchProgress(at: 100).positionSeconds, 5400, "写回仍是切入短原盘前的正片进度")
+    try await signals.waitUntilEngineTakesOver(player)
     signals.selectedDiscTitleID = 1
     signals.finishReading(chapters: [])
     XCTAssertTrue(session.selectDiscTitle(0))
@@ -4503,7 +4511,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let session = PlaybackSession(
       prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
       reporter: reporter, trackStore: trackStore, startup: .init(requested: .now))
-    let (screen, signals) = startScreenWithEngineStandIn(session)
+    let (screen, signals) = try await startScreenWithEngineStandIn(session)
     let player = screen.enginePlayer
     defer { screen.stop() }
     signals.discTitles = [.init(id: 0, durationSeconds: 7200), .init(id: 1, durationSeconds: 300)]
@@ -4524,6 +4532,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
 
     // 模拟引擎把副标题 1 夹取回主标题 0 并吐出 0 秒确认：不能用 0 秒解冻覆写 1800 秒，应自动按正片上下文重载主标题 0。
     let clampedGeneration = player.generation
+    try await signals.waitUntilEngineTakesOver(player)
     signals.selectedDiscTitleID = 0
     signals.finishReading(chapters: [])
     session.handleCurrent(.positionConfirmed(0, isPlaying: true))
@@ -4535,6 +4544,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(session.watchProgress(at: 0).positionSeconds, 1800, "0 秒采样不能覆盖已冻结的正片进度")
 
     // 重载后的主标题就绪并确认正片位置，才解冻并更新进度。
+    try await signals.waitUntilEngineTakesOver(player)
     signals.selectedDiscTitleID = 0
     signals.finishReading(chapters: [])
     XCTAssertFalse(session.isPlayingSecondaryTitle)
@@ -5127,7 +5137,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let session = try await startEpisodeSession(coordinator)
     session.onFailure = { _ in }
     let engine = EngineSignalsStandIn()
-    session.usePlayerForTesting(AetherPlayer(signalsForTesting: engine.signals))
+    let player = AetherPlayer(signalsForTesting: engine.signals)
+    session.usePlayerForTesting(player)
     let screen = MediaSession(
       session: session,
       onExit: { _ in coordinator.endSession(session) },
@@ -5138,6 +5149,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
       })
 
     screen.start()
+    try await engine.waitUntilEngineTakesOver(player)
     engine.finishReading(chapters: [
       ServerChapter(name: "序幕", startSeconds: 0), ServerChapter(name: "正片", startSeconds: 600),
     ])
@@ -5159,38 +5171,53 @@ final class PlaybackCoordinatorTests: XCTestCase {
     await reporter.waitForQueued()
   }
 
-  /// 新条目交给播放器后、引擎开始异步载入前，上一条目的就绪、首帧和片长还在引擎里。这时旧会话再报一次状态，
-  /// 播放器也不能当作新条目已就绪或已出画面，也不能把旧片长、旧光盘标题交给起播核对。
-  /// 新载入里引擎先报出的片长和光盘标题，也要等会话就绪（或载入返回）才交给起播核对。
-  func testNewLoadDoesNotInheritPreviousSessionReadings() throws {
+  /// 新条目交给播放器后、交给引擎前（引擎下一轮主线程才开始载入），引擎还停在上一条目上。这时它再发来的就绪、
+  /// 首帧、片长、光盘标题、章节和跳转都属于上一条目：播放器一律不收，新载入从「还没报」开始。
+  /// 引擎接手后先报出的片长和光盘标题照常显示，但要等会话就绪（或载入返回）才交给起播核对。
+  func testNewLoadIgnoresPreviousItemReadingsUntilEngineTakesOver() async throws {
     let signals = EngineSignalsStandIn()
     let player = AetherPlayer(signalsForTesting: signals.signals)
     defer { player.stop() }
     let old = try XCTUnwrap(URL(string: "https://lan.playback-tests.local/old.iso"))
     let new = try XCTUnwrap(URL(string: "https://lan.playback-tests.local/new.iso"))
+    let chapters = [ServerChapter(name: "序幕", startSeconds: 0), ServerChapter(name: "正片", startSeconds: 600)]
     player.load(PlaybackPayload(media: .url(old)), startTime: nil, selection: TrackSelectionPolicy())
+    try await signals.waitUntilEngineTakesOver(player)
     signals.duration = 900
     signals.selectedDiscTitleID = 0
-    signals.finishReading(chapters: [])
+    signals.finishReading(chapters: chapters)
     signals.hasFirstFrame = true
     XCTAssertTrue(player.isPlaybackReady)
     XCTAssertTrue(player.hasFirstFrame)
     XCTAssertEqual(player.settledDuration, 900)
     XCTAssertEqual(player.settledDiscTitleID, 0)
+    XCTAssertEqual(player.chapters?.count, 2)
 
+    player.handOverForItemReplacement()
     player.load(PlaybackPayload(media: .url(new)), startTime: 6900, selection: TrackSelectionPolicy())
+    XCTAssertFalse(player.isHandedToEngineForTesting, "引擎要到下一轮才开始载入新条目")
     XCTAssertEqual(player.duration, 0, "上一条目的片长不带进新载入")
     XCTAssertFalse(player.hasFirstFrame, "上一条目的首帧不算新条目的")
+    XCTAssertNil(player.chapters, "上一条目的章节不带进新载入")
+
+    // 上一条目在这一轮又报了一遍：片长、首帧、光盘标题、跳转、解码方式和章节、就绪。
+    signals.duration = 1800
+    signals.hasFirstFrame = true
+    signals.selectedDiscTitleID = 3
+    signals.isSeeking = true
+    signals.finishReading(chapters: chapters)
+    XCTAssertEqual(player.status, .loading, "上一条目的状态不算新条目的")
+    XCTAssertFalse(player.isPlaybackReady, "上一条目的就绪不算新条目的")
+    XCTAssertFalse(player.hasFirstFrame, "上一条目的首帧不算新条目的")
+    XCTAssertEqual(player.duration, 0, "上一条目的片长不记进新载入")
+    XCTAssertNil(player.selectedDiscTitleID, "上一条目的光盘标题不记进新载入")
+    XCTAssertFalse(player.isSeeking, "上一条目的跳转不记进新载入")
+    XCTAssertNil(player.chapters, "上一条目的解码方式和章节不记进新载入")
     XCTAssertNil(player.settledDuration)
     XCTAssertNil(player.settledDiscTitleID)
-    signals.publishTransport(.paused)
-    XCTAssertEqual(player.status, .paused)
-    XCTAssertFalse(player.isPlaybackReady, "旧会话的就绪不算新条目的")
-    XCTAssertFalse(player.hasFirstFrame)
-    XCTAssertNil(player.settledDuration, "新会话就绪前不给片长")
-    XCTAssertNil(player.settledDiscTitleID)
 
-    // 引擎读完文件先报片长和选中的标题，会话还没就绪、载入也没返回：读数照常显示，但不交给起播核对。
+    // 引擎接手后读完文件，先报片长和选中的标题，会话还没就绪、载入也没返回：读数照常显示，但不交给起播核对。
+    try await signals.waitUntilEngineTakesOver(player)
     signals.duration = 9000
     signals.selectedDiscTitleID = 0
     XCTAssertEqual(player.duration, 9000)
@@ -5204,36 +5231,86 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(player.settledDiscTitleID, 0)
   }
 
-  /// 换集、换版时同一轮里先交接、再把新条目交给播放器，引擎要到下一轮才开始载入新条目。上一条目若恰好这时播完，
-  /// 引擎报出的播完不能带着新条目的代号发出，否则界面会让新条目退出或去接下一集；引擎接手新载入后的播完照常发出。
-  func testPreviousItemEndedBeforeEngineTakesOverIsNotTaggedAsTheNewItem() async throws {
+  /// 换集、换版时同一轮里先交接、再把新条目交给播放器，引擎要到下一轮才开始载入新条目。上一条目若恰好这时报了暂停、
+  /// 播完或出错，不能带着新条目的代号发出：界面会让新条目退出或去接下一集，会话会给服务器报新条目暂停。
+  /// 引擎接手后报的状态照常发出，包括就绪之前用户按下的暂停。
+  func testPreviousItemStatusBeforeEngineTakesOverIsNotTaggedAsTheNewItem() async throws {
     let signals = EngineSignalsStandIn()
     let player = AetherPlayer(signalsForTesting: signals.signals)
     defer { player.stop() }
-    var endedGenerations: [UInt64] = []
+    var statuses: [(status: AetherPlayer.Status, generation: UInt64)] = []
     let observation = player.observe { event, generation in
-      if event == .statusChanged(.ended) { endedGenerations.append(generation) }
+      if case .statusChanged(let status) = event { statuses.append((status, generation)) }
     }
     defer { observation.cancel() }
     let old = try XCTUnwrap(URL(string: "https://lan.playback-tests.local/old.mkv"))
     let new = try XCTUnwrap(URL(string: "https://lan.playback-tests.local/new.mkv"))
     player.load(PlaybackPayload(media: .url(old)), startTime: nil, selection: TrackSelectionPolicy())
-    try await waitUntil { player.isHandedToEngineForTesting }
+    try await signals.waitUntilEngineTakesOver(player)
     signals.finishReading(chapters: [])
 
     player.handOverForItemReplacement()
     player.load(PlaybackPayload(media: .url(new)), startTime: nil, selection: TrackSelectionPolicy())
-    XCTAssertFalse(player.isHandedToEngineForTesting, "引擎要到下一轮才开始载入新条目")
-    signals.publishTransport(.ended)
-    XCTAssertNotEqual(player.status, .ended, "上一条目的播完不算新条目的")
+    let newGeneration = player.generation
+    func newItemStatuses() -> [AetherPlayer.Status] {
+      statuses.filter { $0.generation == newGeneration }.map(\.status)
+    }
+    for state in [PlaybackState.paused, .ended, .error("上一条目读失败")] {
+      signals.publishTransport(state)
+      XCTAssertEqual(player.status, .loading, "上一条目的 \(state) 不算新条目的")
+    }
 
-    // 状态事件在下一轮主线程发出；等到新载入交给引擎时，上面那次若发了事件早已派发。
-    try await waitUntil { player.isHandedToEngineForTesting }
-    XCTAssertTrue(endedGenerations.isEmpty, "上一条目的播完不能带着新条目的代号发出")
+    // 状态事件在下一轮主线程发出；等到新载入交给引擎时，上面几次若发了事件早已派发。
+    try await signals.waitUntilEngineTakesOver(player)
+    XCTAssertEqual(newItemStatuses(), [.loading], "上一条目的状态不能带着新条目的代号发出")
 
+    // 引擎接手后、就绪之前用户按了暂停（引擎在起播途中就置暂停，就绪后不再重发），之后播完：都照常发出。
+    signals.publishTransport(.paused)
+    XCTAssertEqual(player.status, .paused, "引擎接手后报的暂停属于新条目")
     signals.publishTransport(.ended)
     XCTAssertEqual(player.status, .ended, "引擎接手后报的播完属于新条目")
-    try await waitUntil { endedGenerations == [player.generation] }
+    try await waitUntil { newItemStatuses() == [.loading, .paused, .ended] }
+  }
+
+  /// 换版窗口里上一版本报的暂停（比如跳转刚好落定）不能当成新版本的暂停上报给服务器；
+  /// 引擎接手新版本后、就绪之前用户按下的暂停照常上报。
+  func testPreviousSourcePauseBeforeEngineTakesOverIsNotReportedForTheNewVersion() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let reporter = coordinator.reporterForTesting
+    let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
+      {"MediaSources":[
+        {"Id":"main","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"copy","Container":"mkv","RunTimeTicks":72000000000}]}
+      """#)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["lan.playback-tests.local|e1"] =
+        #"{"Id":"e1","Type":"Episode","SeriesId":"s1","UserData":{"Played":false,"PlayCount":1}}"#
+    }
+    session.onFailure = { _ in }
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals)
+    session.usePlayerForTesting(player)
+    session.start()
+    try await signals.waitUntilEngineTakesOver(player)
+    signals.finishReading(chapters: [])
+    session.handleCurrent(.positionConfirmed(600, isPlaying: true))
+
+    coordinator.switchItem(to: "e1", mediaSourceID: "copy", startPosition: 600, in: session)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.mediaSource.id, "copy")
+    await reporter.waitForQueued()
+    let before = PlaybackURLProtocol.stub.requests().count
+    session.start()
+    // 新版本交给播放器的同一轮，上一版本又报了一次暂停。
+    signals.publishTransport(.paused)
+    try await signals.waitUntilEngineTakesOver(player)
+    await reporter.waitForQueued()
+    XCTAssertEqual(progressEvents(after: before), [], "上一版本的暂停不能当成新版本的上报")
+
+    signals.publishTransport(.paused)
+    try await waitUntil { self.progressEvents(after: before) == ["Pause"] }
+    coordinator.endCurrentSession()
+    await reporter.waitForQueued()
   }
 
   /// 缓冲状态带进 `PlaybackState`：只有真的在缓冲且有百分比时才带，缓冲结束必须清掉，
@@ -5252,6 +5329,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
       onSwitchItem: { _, _, _, _, completion in completion(.discarded) })
 
     screen.start()
+    try await signals.waitUntilEngineTakesOver(player)
     signals.finishReading(chapters: [])
     try await waitUntil { screen.state == .playback }
 
@@ -5292,6 +5370,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
       onSwitchItem: { _, _, _, _, completion in completion(.discarded) })
 
     screen.start()
+    try await signals.waitUntilEngineTakesOver(player)
     signals.finishReading(chapters: [])
     try await waitUntil { screen.state == .playback }
 
@@ -5342,6 +5421,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     try await waitUntil { screen.startupCover == nil && viewState.presentation == .progress }
 
     // 起播就绪并收起控制条。
+    try await signals.waitUntilEngineTakesOver(player)
     signals.finishReading(chapters: [])
     try await waitUntil { screen.state == .playback && screen.activity == nil }
     viewState.hideControls()
@@ -5390,7 +5470,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
   func testEngineSeekWithoutPendingUserSeekUpdatesActivity() async throws {
     let coordinator = makeCoordinator(makeService())
     let session = try await startEpisodeSession(coordinator)
-    let (screen, signals) = startScreenWithEngineStandIn(session, startupTiming: .init(loadingTimeout: .zero))
+    let (screen, signals) = try await startScreenWithEngineStandIn(session, startupTiming: .init(loadingTimeout: .zero))
     let viewState = VideoPlayer.ViewState(activityIndicatorDelay: .zero)
     viewState.connect(mediaSession: screen)
     signals.finishReading(chapters: [])
@@ -10355,7 +10435,7 @@ extension PlaybackCoordinatorTests {
     await coordinator.resolveTaskForTesting?.value
     let second = try XCTUnwrap(coordinator.session)
     XCTAssertEqual(second.trackKey, .tmdb(TMDBRef(type: "tv", id: 100)))
-    let (screen, _) = startScreenWithEngineStandIn(second)
+    let (screen, _) = try await startScreenWithEngineStandIn(second)
     XCTAssertEqual(second.player?.loadedPreferences?.audioLanguages.first, "zh")
     second.handleCurrent(.tracksConfirmed(.audio(.init(id: 2, language: "jpn", codec: "aac"))))
     XCTAssertEqual(store.memory(for: second.trackKey).audio?.language, "ja")
@@ -10368,7 +10448,7 @@ extension PlaybackCoordinatorTests {
     await run(coordinator, target)
     let third = try XCTUnwrap(coordinator.session)
     XCTAssertEqual(third.trackKey, first.trackKey)
-    let (reopened, _) = startScreenWithEngineStandIn(third)
+    let (reopened, _) = try await startScreenWithEngineStandIn(third)
     XCTAssertEqual(third.player?.loadedPreferences?.audioLanguages.first, "ja")
     XCTAssertEqual(store.memory(for: third.trackKey).subtitle, .off)
     reopened.stop()
@@ -10397,7 +10477,7 @@ extension PlaybackCoordinatorTests {
     await run(coordinator, target)
     let second = try XCTUnwrap(coordinator.session)
     XCTAssertEqual(second.trackKey, .server(name: "emby", type: "tv", id: "s1"))
-    let (screen, _) = startScreenWithEngineStandIn(second)
+    let (screen, _) = try await startScreenWithEngineStandIn(second)
     XCTAssertEqual(second.player?.loadedPreferences?.audioLanguages.first, "ja")
     screen.stop()
     coordinator.endCurrentSession()
@@ -10768,7 +10848,7 @@ extension PlaybackCoordinatorTests {
     _ coordinator: PlaybackCoordinator, _ session: PlaybackSession, embedded: [ServerChapter] = []
   ) async throws -> (beforeRead: ShownChapters, afterRead: ShownChapters) {
     let reporter = coordinator.reporterForTesting
-    let (screen, engine) = startScreenWithEngineStandIn(session)
+    let (screen, engine) = try await startScreenWithEngineStandIn(session)
     let before = try ShownChapters(screen)
     engine.finishReading(chapters: embedded)
     try await waitUntil { screen.state == .playback }
@@ -10779,18 +10859,20 @@ extension PlaybackCoordinatorTests {
     return (before, after)
   }
 
-  /// 按播放界面的入口起播，播放器的状态、就绪和章节由返回的引擎替身发出。
+  /// 按播放界面的入口起播，播放器的状态、就绪和章节由返回的引擎替身发出。返回时载入已交给引擎。
   private func startScreenWithEngineStandIn(
     _ session: PlaybackSession, startupTiming: DisplayModeGate.Timing = .init()
-  ) -> (MediaSession, EngineSignalsStandIn) {
+  ) async throws -> (MediaSession, EngineSignalsStandIn) {
     // 真实引擎打不开测试地址会报失败，与章节无关，接住免得结束会话。
     session.onFailure = { _ in }
     let engine = EngineSignalsStandIn()
-    session.usePlayerForTesting(AetherPlayer(signalsForTesting: engine.signals))
+    let player = AetherPlayer(signalsForTesting: engine.signals)
+    session.usePlayerForTesting(player)
     let screen = MediaSession(
       session: session, startupTiming: startupTiming, onExit: { _ in },
       onSwitchItem: { _, _, _, _, completion in completion(.discarded) })
     screen.start()
+    try await engine.waitUntilEngineTakesOver(player)
     return (screen, engine)
   }
 
@@ -10807,7 +10889,7 @@ extension PlaybackCoordinatorTests {
     await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
     let session = try XCTUnwrap(coordinator.session)
     let reporter = coordinator.reporterForTesting
-    let (screen, engine) = startScreenWithEngineStandIn(session)
+    let (screen, engine) = try await startScreenWithEngineStandIn(session)
 
     // 就绪时文件里的章节还没发（为空）：按 2 小时片长每 10 分钟分段。
     engine.finishReading(chapters: [])
