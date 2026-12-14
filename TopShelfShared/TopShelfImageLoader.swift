@@ -214,6 +214,13 @@ nonisolated func isMoviePilotAPIURL(_ url: URL, baseURL: String) -> Bool {
   let targetPort = target.port ?? (target.scheme?.lowercased() == "https" ? 443 : 80)
   guard serverPort == targetPort else { return false }
 
+  return isMoviePilotAPIPath(url, baseURL: baseURL)
+}
+
+/// 路径是否在配置地址（含反向代理前缀）的 `/api/v1/` 下。前缀规则只写在这里，
+/// 主 API 通道判断「只是把 http 换成 https」时也复用它。
+nonisolated func isMoviePilotAPIPath(_ url: URL, baseURL: String) -> Bool {
+  guard let server = URLComponents(string: baseURL) else { return false }
   let serverPath = server.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
   let apiPath = serverPath.isEmpty ? "/api/v1/" : "/\(serverPath)/api/v1/"
   return url.path.hasPrefix(apiPath) && !url.path.split(separator: "/").contains("..")

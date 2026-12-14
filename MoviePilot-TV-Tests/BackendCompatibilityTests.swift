@@ -492,7 +492,7 @@ private extension Error {
       case .unknown, .gatewayStatus:
         return false
       case .invalidURL, .networkError, .decodingError, .backendVersionUnavailable,
-        .credentialsUnavailable:
+        .credentialsUnavailable, .untrustedRedirect:
         return false
       }
     }

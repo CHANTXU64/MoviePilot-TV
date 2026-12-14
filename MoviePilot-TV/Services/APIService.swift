@@ -9,6 +9,9 @@ nonisolated enum APIError: Error {
   case serverMessage(String)
   /// 502/503/504 可由反向代理在源站仍继续处理时返回，不是业务终态。
   case gatewayStatus(Int, String)
+  /// 服务器把请求重定向到了配置地址之外：不跟随，避免把凭据或表单内容发给别的主机。
+  /// 带上拒绝的分类和目标地址，用户提示按它生成（见 `untrustedRedirectText`）。
+  case untrustedRedirect(RedirectRefusal)
   case authenticationChallenge(statusCode: Int, message: String?)
   /// `/user/current` 已确认 token 有效后返回的业务 403；不是会话失效。
   case confirmedForbidden(statusCode: Int, message: String?)
@@ -33,6 +36,8 @@ extension APIError: LocalizedError {
       return "响应解析失败"
     case .serverMessage(let message), .gatewayStatus(_, let message):
       return message
+    case .untrustedRedirect(let refusal):
+      return Self.untrustedRedirectText(refusal)
     case .authenticationChallenge(let statusCode, let message),
       .confirmedForbidden(let statusCode, let message):
       return trimmedNonEmpty([message]) ?? "HTTP \(statusCode)"
@@ -48,6 +53,22 @@ extension APIError: LocalizedError {
       return "正在读取后端版本，请稍后重试"
     case .unknown:
       return "未知错误"
+    }
+  }
+
+  /// 「跳转被拒绝」的用户文案。按拒绝原因分开写：用户要改的东西不一样。
+  nonisolated static func untrustedRedirectText(_ refusal: RedirectRefusal) -> String {
+    switch refusal {
+    case .httpsUpgrade(let suggestedServerURL):
+      return "服务器使用 https，请把服务器地址改成 \(suggestedServerURL) 后重试"
+    case .insecureDowngrade(let origin):
+      return "服务器要求把连接降级为 http（\(origin)），已拒绝。请检查服务器地址或反向代理配置"
+    case .nonAPIPath(let location):
+      return "服务器把这个请求重定向到了别的路径（\(location)），请检查服务器地址是否缺少反向代理前缀"
+    case .differentOrigin(let origin):
+      return "服务器要求跳转到其他地址（\(origin)），已拒绝。如果这就是你的服务器地址，请改成它后重试"
+    case .unknown:
+      return "服务器要求跳转到其他地址，请把服务器地址改成跳转后的地址后重试"
     }
   }
 }
@@ -1619,17 +1640,47 @@ class APIService: ObservableObject {
     lease: APIServiceSessionLease,
     requireCurrentLease: Bool
   ) async throws -> (Data, URLResponse) {
+    let redirect = redirectDelegate(for: request, lease: lease)
+    let result: (Data, URLResponse)
     do {
-      return try await lease.runtime.transport.data(for: request)
+      result = try await lease.runtime.transport.data(for: request, delegate: redirect)
     } catch {
+      // 会话切换和取消优先：换了会话的请求不该被报成「跳转被拒绝」。
       if requireCurrentLease, session.epoch != lease.epoch {
         throw CancellationError()
       }
       if error is CancellationError || (error as? URLError)?.code == .cancelled {
         throw CancellationError()
       }
+      if let refusal = redirect.refusal {
+        throw APIError.untrustedRedirect(refusal)
+      }
       throw APIError.networkError(error)
     }
+    if let refusal = redirect.refusal {
+      throw APIError.untrustedRedirect(refusal)
+    }
+    return result
+  }
+
+  /// 主 API 通道的跳转规则：只在同一个 API 边界内跟随，凭据按跳转目标重算。
+  /// 越界一律拒绝（见 `RequestRedirectPolicy`），不依赖系统默认的跨主机凭据处理和 301/302/303 改方法。
+  private func redirectDelegate(
+    for request: URLRequest,
+    lease: APIServiceSessionLease
+  ) -> RequestRedirectDelegate {
+    RequestRedirectDelegate(
+      template: request,
+      policy: RequestRedirectPolicy(
+        boundary: .moviePilot(baseURL: lease.baseURL),
+        credentials: { [vault = lease.runtime.cookieVault, token = lease.token] url in
+          var headers: [String: String] = [:]
+          if let token { headers["Authorization"] = "Bearer \(token)" }
+          if let cookie = vault.cookieHeader(for: url) { headers["Cookie"] = cookie }
+          return headers
+        }
+      )
+    )
   }
 
   private func handleHTTPResponse(
@@ -1939,7 +1990,13 @@ class APIService: ObservableObject {
       lease: candidateLease,
       requireCurrentLease: false
     )
-    let tokenResponse = try JSONDecoder().decode(Token.self, from: data)
+    let tokenResponse: Token
+    do {
+      tokenResponse = try JSONDecoder().decode(Token.self, from: data)
+    } catch {
+      // 反向代理的登录页、地址不是 MoviePilot 时这里解不出来；原始 DecodingError 的默认描述是英文，不给用户看。
+      throw APIError.decodingError(error)
+    }
     guard session.epoch == startingEpoch else { throw CancellationError() }
 
     replaceSession(
@@ -3365,12 +3422,23 @@ class APIService: ObservableObject {
     }
     request.setValue("zh-CN", forHTTPHeaderField: "X-MoviePilot-Locale")
     request.setValue("zh-CN", forHTTPHeaderField: "Accept-Language")
-    let (bytes, response) = try await lease.runtime.transport.bytes(for: request)
+    let redirect = redirectDelegate(for: request, lease: lease)
+    let bytes: URLSession.AsyncBytes
+    let response: URLResponse
+    do {
+      (bytes, response) = try await lease.runtime.transport.bytes(for: request, delegate: redirect)
+    } catch {
+      // 被拒绝的跳转在系统里也可能以抛错结束；不在这里映射，裸 URLError 会被当成瞬时错误
+      // 重试，重试耗尽后这条流静默结束，用户什么也看不到。
+      if let refusal = redirect.refusal { throw APIError.untrustedRedirect(refusal) }
+      throw error
+    }
     do {
       try Task.checkCancellation()
       try validate(lease)
+      if let refusal = redirect.refusal { throw APIError.untrustedRedirect(refusal) }
       guard let response = response as? HTTPURLResponse else { throw APIError.serverMessage("无效响应") }
-      lease.runtime.cookieVault.update(from: response, for: url)
+      lease.runtime.cookieVault.update(from: response, for: response.url ?? url)
       guard response.statusCode == 200 else {
         if response.statusCode == 401 || response.statusCode == 403 { throw APIError.unauthorized }
         throw APIError.serverMessage("HTTP Error \(response.statusCode)")

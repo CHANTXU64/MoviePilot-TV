@@ -67,8 +67,15 @@ final class TopShelfSharedTests: XCTestCase {
       app.object(forInfoDictionaryKey: "NSAppTransportSecurity") as? NSDictionary ?? [:]
     let extensionPolicy =
       extensionBundle.object(forInfoDictionaryKey: "NSAppTransportSecurity") as? NSDictionary ?? [:]
+    // 服务器地址由用户自填，公网 http 域名也必须能连（2026-12-14 用户确认放开）；
+    // App 与扩展必须一致，否则扩展的后台刷新会在同样的地址上失败。
     XCTAssertEqual(extensionPolicy, appPolicy)
-    XCTAssertNotEqual(extensionPolicy["NSAllowsArbitraryLoads"] as? Bool, true)
+    XCTAssertEqual(appPolicy["NSAllowsArbitraryLoads"] as? Bool, true)
+    // 只允许这一个键：再加 NSAllowsLocalNetworking / …ForMedia / …InWebContent 会让
+    // NSAllowsArbitraryLoads 在新系统上被忽略，公网 http 会重新被挡住，而上面两条仍绿。
+    XCTAssertEqual(
+      Set(appPolicy.allKeys.compactMap { $0 as? String }),
+      Set(["NSAllowsArbitraryLoads"]))
   }
 
   func testBuiltAppCanActuallyAccessTheSharedContainerAndKeychain() throws {

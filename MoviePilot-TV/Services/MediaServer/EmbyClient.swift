@@ -8,6 +8,8 @@ nonisolated enum EmbyClientError: LocalizedError, Equatable {
   case certificate
   case http(Int)
   case invalidResponse
+  /// 服务器把请求跳转到了配置地址之外：不跟随，避免把 Emby 密钥发给别的主机。
+  case untrustedRedirect
   case invalidURL
 
   var errorDescription: String? {
@@ -22,6 +24,8 @@ nonisolated enum EmbyClientError: LocalizedError, Equatable {
       return "Emby 返回错误（HTTP \(status)）"
     case .invalidResponse:
       return "Emby 返回的数据无法识别"
+    case .untrustedRedirect:
+      return "Emby 把请求跳转到了其他地址，请检查 Emby 地址"
     case .invalidURL:
       return "Emby 地址无效"
     }
@@ -40,6 +44,7 @@ nonisolated enum EmbyClientError: LocalizedError, Equatable {
     case .http(let status) where (500..<600).contains(status): .serverError(status)
     case .http(let status): .status(status)
     case .invalidResponse: .invalidResponse
+    case .untrustedRedirect: .invalidResponse
     case .invalidURL: .invalidURL
     }
   }
@@ -375,16 +380,30 @@ struct EmbyClient {
       request.httpBody = try Self.encoder.encode(body)
     }
 
+    // 只在同一台服务器（scheme / host / port 相同）内跟随跳转；越界一律不跟随，见 `RequestRedirectPolicy`。
+    // 密钥放在请求头里，系统默认的跨主机重放不该由我们碰运气。
+    let redirect = RequestRedirectDelegate(
+      template: request,
+      policy: RequestRedirectPolicy(
+        boundary: .serverOrigin(baseURL: baseURL),
+        credentials: { [apiKey = apiKey, authorization = authorizationHeader] _ in
+          ["X-Emby-Token": apiKey, "X-Emby-Authorization": authorization]
+        }
+      )
+    )
+
     let data: Data
     let response: URLResponse
     do {
-      (data, response) = try await session.data(for: request)
+      (data, response) = try await session.data(for: request, delegate: redirect)
     } catch let error as URLError {
       if error.code == .cancelled { throw CancellationError() }
+      if redirect.didRefuseRedirect { throw EmbyClientError.untrustedRedirect }
       if Self.certificateErrors.contains(error.code) { throw EmbyClientError.certificate }
       throw EmbyClientError.unreachable(
         transportSecurity: error.code == .appTransportSecurityRequiresSecureConnection)
     }
+    if redirect.didRefuseRedirect { throw EmbyClientError.untrustedRedirect }
     try Task.checkCancellation()
     guard let http = response as? HTTPURLResponse else { throw EmbyClientError.invalidResponse }
     guard (200..<300).contains(http.statusCode) else { throw EmbyClientError.http(http.statusCode) }

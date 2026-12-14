@@ -641,6 +641,15 @@ final class SystemSessionBehaviorTests: XCTestCase {
     XCTAssertEqual(
       viewModel.refreshOutcomeText(at: Date()), "服务器返回异常 · 检查服务器或代理")
 
+    // 跳转被拒绝：行内只留短句，完整说明（含该填的地址）进左侧预览；同样不可重试。
+    let refused = CredentialRefreshFailure.redirectRefused(
+      "服务器使用 https，请把服务器地址改成 https://mp.example.com 后重试")
+    viewModel.refreshOutcome = .failed(refused)
+    XCTAssertEqual(refused.isRetryable, false)
+    XCTAssertEqual(refused.shortText, "跳转被拒绝")
+    XCTAssertEqual(refused.reasonText, "服务器使用 https，请把服务器地址改成 https://mp.example.com 后重试")
+    XCTAssertEqual(viewModel.refreshOutcomeText(at: Date()), "跳转被拒绝 · 检查服务器或代理")
+
     // 服务端拒绝可能随时间变化（例如限频），仍算可重试。
     for failure in [CredentialRefreshFailure.unreachable, .timedOut, .serverUnavailable,
       .rejected("MoviePilot 版本未知")] {
