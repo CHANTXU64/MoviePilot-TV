@@ -9,7 +9,8 @@ final class PlaybackTrackSelectionTests: XCTestCase {
     try JSONDecoder().decode(EmbyMediaSource.self, from: Data(json.utf8)).serverSource()
   }
 
-  // capture-400105 的流字段和 ffprobe 给出的内嵌序号。省略地址和凭据。
+  // Emby 实测形状：内嵌流 0–4 连续编号，外挂字幕续在最后（流 5）；地址和凭据已省略。
+  // 同一用例末尾的 DVB 字幕用的是合成响应，不依赖样本。
   func testEmbeddedThenSidecarRoundTrip() throws {
     let source = try source(#"""
       {"Id":"v","Container":"mkv","DefaultAudioStreamIndex":1,"DefaultSubtitleStreamIndex":3,"MediaStreams":[
