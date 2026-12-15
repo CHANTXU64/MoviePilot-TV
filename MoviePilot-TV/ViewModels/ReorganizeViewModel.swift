@@ -496,7 +496,7 @@ class ReorganizeViewModel: ObservableObject {
     } catch {
       Logger.error("Failed to load reorganize options: \(error)")
       clearLoadedConfig()
-      loadErrorMessage = "整理设置加载失败，请重试。"
+      loadErrorMessage = APIError.failureText(error, fallback: "整理设置加载失败，请重试。")
     }
   }
 

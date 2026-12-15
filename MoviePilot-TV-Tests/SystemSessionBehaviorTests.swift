@@ -647,6 +647,9 @@ final class SystemSessionBehaviorTests: XCTestCase {
     viewModel.refreshOutcome = .failed(refused)
     XCTAssertEqual(refused.isRetryable, false)
     XCTAssertEqual(refused.shortText, "跳转被拒绝")
+    XCTAssertEqual(refused.reasonSentence, refused.reasonText)
+    XCTAssertTrue(refused.guidance.contains("退出登录"))
+    XCTAssertEqual(CredentialRefreshFailure.unreachable.reasonSentence, "无法连接服务器。")
     XCTAssertEqual(refused.reasonText, "服务器反复跳转，已停止请求。请检查服务器地址或反向代理配置。")
     XCTAssertEqual(viewModel.refreshOutcomeText(at: Date()), "跳转被拒绝 · 检查服务器或代理")
 

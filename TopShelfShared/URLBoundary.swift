@@ -158,27 +158,31 @@ nonisolated func isWithinConfiguredBasePath(_ url: URL, baseURL: URL) -> Bool {
   return moviePilotPathSegments(target.percentEncodedPath).comparisonSegments.starts(with: baseSegments)
 }
 
-/// 只允许原端点切换协议或规范化路径。查询串可能指定账号、下载器或季号，连重复参数和编码也要原样保留。
+/// 同一服务器的原端点可切换协议、规范化主机大小写、默认端口和路径。查询串可能指定账号、下载器或季号，连重复参数和编码也要原样保留。
 nonisolated func isAPIAddressNormalization(from lhs: URL, to rhs: URL) -> Bool {
-  guard let left = URLComponents(url: lhs, resolvingAgainstBaseURL: false),
+  guard isSameAPIServer(rhs, as: lhs),
+    let left = URLComponents(url: lhs, resolvingAgainstBaseURL: false),
     let right = URLComponents(url: rhs, resolvingAgainstBaseURL: false),
     left.percentEncodedQuery == right.percentEncodedQuery,
-    left.scheme?.lowercased() != right.scheme?.lowercased() || left.percentEncodedPath != right.percentEncodedPath
+    left.scheme != right.scheme || left.host != right.host || left.port != right.port
+      || left.percentEncodedPath != right.percentEncodedPath
   else { return false }
   return moviePilotPathSegments(left.percentEncodedPath).comparisonSegments
     == moviePilotPathSegments(right.percentEncodedPath).comparisonSegments
 }
 
 nonisolated func isProtectedMoviePilotImageURL(_ url: URL, baseURL: String) -> Bool {
-  // 插件给出的首个地址必须和配置同源。已认证的图片请求才允许跟随同一服务器的协议切换。
-  url.scheme?.lowercased() == URL(string: baseURL)?.scheme?.lowercased()
-    && isMoviePilotImageEndpoint(url, baseURL: baseURL)
+  moviePilotImageEndpointSegments(url, baseURL: baseURL) != nil
 }
 
-nonisolated func isMoviePilotImageEndpoint(_ url: URL, baseURL: String) -> Bool {
-  guard isMoviePilotAPIURL(url, baseURL: baseURL),
+/// 插件给出的首个地址必须同源。已认证的图片才允许跟随同一服务器的协议切换。
+nonisolated func moviePilotImageEndpointSegments(
+  _ url: URL, baseURL: String, allowSchemeChange: Bool = false
+) -> [String]? {
+  guard let server = URL(string: baseURL), isSameAPIServer(url, as: server),
+    allowSchemeChange || url.scheme?.lowercased() == server.scheme?.lowercased(),
     let endpoint = moviePilotEndpointSegments(url, baseURL: baseURL)
-  else { return false }
-  return (endpoint.count > 2 && endpoint.starts(with: ["system", "img"]))
-    || endpoint == ["system", "cache", "image"]
+  else { return nil }
+  if endpoint.count > 2 && endpoint.starts(with: ["system", "img"]) { return endpoint }
+  return endpoint == ["system", "cache", "image"] ? endpoint : nil
 }

@@ -1,15 +1,6 @@
 import Foundation
 import Kingfisher
 
-/// 公开图片无须保存跳转历史，任何一跳都不附加 MoviePilot 凭据。
-nonisolated struct PublicImageRedirectHandler: ImageDownloadRedirectHandler {
-  func handleHTTPRedirection(
-    for task: SessionDataTask, response: HTTPURLResponse, newRequest: URLRequest
-  ) async -> URLRequest? {
-    ImageRedirectDelegate.publicRequest(newRequest)
-  }
-}
-
 /// 受保护图片跳转状态的协调器。
 ///
 /// Kingfisher 会把同一 URL 的并发加载合并成一个底层下载任务，每次跳转再从某个回调的 options 里取跳转处理。

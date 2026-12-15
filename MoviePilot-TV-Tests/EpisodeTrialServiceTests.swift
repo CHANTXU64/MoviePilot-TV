@@ -878,6 +878,23 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testSearch303WithoutLocationWaitsForLateBatchInsteadOfSubmittingAgain() async throws {
+    backend.omitExecutionStatusOnSearch()
+    backend.returnSearch303WithoutLocation()
+    try await withService { _, service, _, request in
+      let first = await service.start(request)
+      _ = await service.refresh(request)
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 1)
+      XCTAssertEqual(service.credentials.first?.blockedWrite, .search)
+      guard case .unavailable = first else { return XCTFail("补搜被拦截后应提示核对") }
+      backend.edit(81, "execution_status", ["source": "manual", "batch_id": FakeMoviePilot.batchID])
+      let recovered = await service.refresh(request)
+      XCTAssertEqual(recovered, .searching)
+      XCTAssertEqual(service.credentials.first?.batchID, FakeMoviePilot.batchID)
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 1)
+    }
+  }
+
   func testRedirectedCreateShowsConfigurationProblemWithoutAutomaticRetry() async throws {
     backend.redirectWrite("POST subscribe")
     try await withService { _, service, _, request in
@@ -890,6 +907,39 @@ final class EpisodeTrialServiceTests: XCTestCase {
       backend.redirectWrite(nil)
       let retried = await service.start(request)
       XCTAssertEqual(retried, .searching)
+    }
+  }
+
+  func testRedirectedCreateRemainsBlockedAfterInterruptedManualRetry() async throws {
+    backend.redirectWrite("POST subscribe", afterStoring: true)
+    try await withService { api, service, defaults, request in
+      _ = await service.start(request)
+      XCTAssertEqual(service.credentials.first?.blockedWrite, .create)
+      XCTAssertNotNil(backend.subscribe(81))
+      backend.redirectWrite(nil)
+      backend.failNextSubscriptionList()
+      _ = await service.start(request)
+      XCTAssertEqual(service.credentials.first?.blockedWrite, .create)
+      service.tearDown()
+
+      let resumed = EpisodeTrialService(api: api, defaults: defaults, sleep: ScriptedSleeper().sleep) { _, _ in .notOnServer }
+      defer { resumed.tearDown() }
+      _ = await resumed.refresh(request)
+      XCTAssertEqual(resumed.credentials.first?.subscriptionID, 81)
+      XCTAssertEqual(resumed.credentials.first?.blockedWrite, .prepare)
+      XCTAssertEqual(backend.mutations, ["POST subscribe"], "核对结果不能自动写入或开始补搜")
+    }
+  }
+
+  func testManualRetryCanClaimRedirectedCreateAfterSuccessfulRead() async throws {
+    backend.redirectWrite("POST subscribe", afterStoring: true)
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.redirectWrite(nil)
+      let result = await service.start(request)
+      XCTAssertEqual(result, .searching)
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe" }.count, 1)
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 1)
     }
   }
 
@@ -3757,7 +3807,10 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   private var searchLoss: Bool?
   private var searchRedirect: Bool?
   private var redirectsToBatch = false
+  private var search303WithoutLocation = false
   private var redirectedWrite: String?
+  private var redirectAfterStoring = false
+  private var failNextList = false
   private var interruptReconciliation = false
   private var searchRejected = false
   private var normalizesWrites = false
@@ -3861,7 +3914,10 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       searchLoss = nil
       searchRedirect = nil
       redirectsToBatch = false
+      search303WithoutLocation = false
       redirectedWrite = nil
+      redirectAfterStoring = false
+      failNextList = false
       interruptReconciliation = false
       searchRejected = false
       normalizesWrites = false
@@ -3919,7 +3975,13 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   func landCreateLate() { lock.withLock { createLandsLate = true } }
   func loseSearchReceipt(afterQueueing: Bool?) { lock.withLock { searchLoss = afterQueueing } }
   var hasRedirect: Bool { lock.withLock { searchRedirect != nil || redirectedWrite != nil } }
-  func redirectWrite(_ action: String?) { lock.withLock { redirectedWrite = action } }
+  func redirectWrite(_ action: String?, afterStoring: Bool = false) {
+    lock.withLock {
+      redirectedWrite = action
+      redirectAfterStoring = afterStoring
+    }
+  }
+  func failNextSubscriptionList() { lock.withLock { failNextList = true } }
   func redirectSearch(afterQueueing: Bool, interruptReconciliation: Bool = false, toBatch: Bool = false) {
     lock.withLock {
       redirectsToBatch = toBatch
@@ -3927,6 +3989,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       self.interruptReconciliation = interruptReconciliation
     }
   }
+  func returnSearch303WithoutLocation() { lock.withLock { search303WithoutLocation = true } }
   func rejectSearch() { lock.withLock { searchRejected = true } }
   func normalizeWrites() { lock.withLock { normalizesWrites = true } }
   func failReadBackAfterWrite() { lock.withLock { failsReadBackAfterWrite = true } }
@@ -4084,8 +4147,10 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       totalRequests += 1
       allRequests.append("\(method) \(path)")
       if method != "GET" { requests.append("\(method) \(path)") }
-      if redirectedWrite == "\(method) \(path)" { throw FakeWriteRedirect() }
+      let redirects = redirectedWrite == "\(method) \(path)"
+      if redirects && !redirectAfterStoring { throw FakeWriteRedirect() }
       let value = try respond(method: method, path: path, query: query, request: request)
+      if redirects { throw FakeWriteRedirect() }
       return try JSONSerialization.data(withJSONObject: value)
     }
   }
@@ -4098,6 +4163,10 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
     switch (method, path) {
     case ("GET", "subscribe"):
       listReads += 1
+      if failNextList {
+        failNextList = false
+        throw URLError(.networkConnectionLost)
+      }
       if interruptReconciliation, requests.contains("POST subscribe/search/81") {
         interruptReconciliation = false
         throw URLError(.networkConnectionLost)
@@ -4363,6 +4432,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
     if !omitsExecutionStatusOnSearch {
       rows[id]?["execution_status"] = ["source": "manual", "batch_id": Self.batchID]
     }
+    if search303WithoutLocation { throw FakeHTTPStatus(code: 303, detail: "See Other") }
     if searchRedirect == true { throw FakeWriteRedirect(toBatch: redirectsToBatch) }
     if searchLoss == true { throw URLError(.networkConnectionLost) }
     // 和 MoviePilot 的回复一样：`batch_id` 是 `batch_ids` 的第一项。

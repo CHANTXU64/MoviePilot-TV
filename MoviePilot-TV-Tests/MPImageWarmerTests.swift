@@ -62,6 +62,8 @@ final class MPImageWarmerTests: XCTestCase {
 
     let rejectedURLs = [
       "https://image.tmdb.org/poster.jpg",
+      "http://192.168.1.10:3000/mp/api/v1/system/img/0/api/v1/system/cache/image?url=poster.jpg",
+      "http://192.168.1.10:3000/mp/api/v1/system/img/0/api/v1/system/img/1?imgurl=poster.jpg&cache=true",
       "http://192.168.1.10:3001/mp/api/v1/system/cache/image?url=https%3A%2F%2Fimage.tmdb.org%2Fposter.jpg",
       "http://192.168.1.10:3000/mp/api/v1/system/img/1?imgurl=https%3A%2F%2Flain.bgm.tv%2Fpic.jpg",
       "http://192.168.1.10:3000/mp/api/v1/system/img/0?imgurl=https%3A%2F%2Fexample.com%2Fpic.jpg",
@@ -116,10 +118,30 @@ final class MPImageWarmerTests: XCTestCase {
       URL(string: "https://moviepilot.example.com/api/v1/system/cache/image/?url=\(imageURL)")
     )
 
-    XCTAssertEqual(MPImageWarmer.warmKey(for: first), MPImageWarmer.warmKey(for: second))
-    XCTAssertEqual(
-      MPImageWarmer.warmKey(for: trailingSlash), MPImageWarmer.warmKey(for: second),
-      "尾斜杠不能改变缓存图片参数名的识别")
+    let base = "https://moviepilot.example.com"
+    let key = try XCTUnwrap(MPImageWarmer.warmKey(for: second, baseURL: base))
+    XCTAssertEqual(MPImageWarmer.warmKey(for: first, baseURL: "http://192.168.1.10:3000"), key)
+    XCTAssertEqual(MPImageWarmer.warmKey(for: trailingSlash, baseURL: base), key)
+    XCTAssertEqual(key, "https://image.tmdb.org/t/p/w500/poster.jpg")
+  }
+
+  func testInvalidNestedPathDoesNotDisplaceValidImageInBatch() async throws {
+    MPImageWarmURLProtocol.reset(finishesImmediately: true)
+    let configuration = MPImageWarmer.makeConfiguration()
+    configuration.protocolClasses = [MPImageWarmURLProtocol.self]
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "https://warm.local/mp"
+    service.useImageCache = true
+    let warmer = MPImageWarmer(apiService: service, configuration: configuration)
+    defer { warmer.tearDown() }
+    let base = service.baseURL + "/api/v1/"
+    let invalid = try XCTUnwrap(URL(string: base + "system/img/0/api/v1/system/cache/image?url=poster.jpg"))
+    let valid = try XCTUnwrap(URL(string: base + "system/cache/image?url=poster.jpg"))
+    let handles = await warmer.warm([invalid, valid, valid])
+    XCTAssertEqual(handles.count, 1)
+    try await waitUntil("warm completes") { warmer.cachedURLCount == 1 }
+    XCTAssertEqual(MPImageWarmURLProtocol.requestCount(for: invalid), 0)
+    XCTAssertEqual(MPImageWarmURLProtocol.requestCount(for: valid), 1)
   }
 
   func testResponseBodyIsCancelledImmediately() throws {
@@ -174,7 +196,7 @@ final class MPImageWarmerTests: XCTestCase {
     let delegate = MPImageWarmSessionDelegate()
     delegate.register(
       ImageRedirectDelegate(startedProtected: true, baseURL: "https://img.example.com") { _ in "c=1" },
-      for: task)
+      key: "poster.jpg", for: task)
     let response = try XCTUnwrap(
       HTTPURLResponse(url: source, statusCode: 302, httpVersion: nil, headerFields: nil))
 

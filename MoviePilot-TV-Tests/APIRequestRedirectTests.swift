@@ -1,5 +1,6 @@
 import Foundation
 import Kingfisher
+import Network
 import XCTest
 
 @testable import MoviePilot_TV
@@ -223,6 +224,29 @@ final class APIRequestRedirectTests: XCTestCase {
     XCTAssertEqual(APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
   }
 
+  func testLoginDoesNotRecommendUnsupportedOrMisleadingRedirects() async throws {
+    let service = makeService()
+    defer { clearSession(service) }
+    let model = LoginViewModel(apiService: service)
+    model.serverURL = "http://redirect-tests.local"
+    model.username = "user"
+    model.password = "pass"
+    let cases: [(String, RedirectRefusal)] = [
+      ("ftp://redirect-elsewhere.local/api/v1/login/access-token", .unknown),
+      ("https://name:secret@redirect-tests.local/api/v1/login/access-token", .unknown),
+      ("https://redirect-tests.local/api/v1/user/current", .endpointChanged),
+    ]
+    for (location, reason) in cases {
+      APIRequestRedirectURLProtocol.reset()
+      APIRequestRedirectURLProtocol.setRedirects { $0.login = URL(string: location) }
+      let success = await model.login()
+      XCTAssertFalse(success)
+      XCTAssertEqual(model.errorMessage, "登录失败: " + APIError.untrustedRedirectText(reason))
+      XCTAssertEqual(APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
+      XCTAssertNil(service.token)
+    }
+  }
+
   func testHTTPToHTTPSUpgradeOnAnotherHostIsDifferentOrigin() async throws {
     APIRequestRedirectURLProtocol.setRedirects {
       $0.login = URL(string: "https://redirect-elsewhere.local/api/v1/login/access-token?hop=2")
@@ -325,7 +349,7 @@ final class APIRequestRedirectTests: XCTestCase {
     // 建议地址里不能带 userinfo。
     XCTAssertEqual(
       policy.refusal(for: try XCTUnwrap(URL(string: "https://user:pw@evil.example.com:8443/x"))),
-      .differentOrigin(origin: "https://evil.example.com:8443"))
+      .unknown)
 
     XCTAssertEqual(
       policy.refusal(for: try XCTUnwrap(URL(string: "https://mp.example.com/login"))),
@@ -338,7 +362,9 @@ final class APIRequestRedirectTests: XCTestCase {
     let encoded = RequestRedirectPolicy(
       boundary: .moviePilot(baseURL: "http://mp.example.com/mp%3Ftv"))
     XCTAssertEqual(
-      encoded.refusal(for: try XCTUnwrap(URL(string: "https://mp.example.com/mp%3Ftv/api/v1/login")), loginUpgrade: true),
+      encoded.refusal(
+        for: try XCTUnwrap(URL(string: "https://mp.example.com/mp%3Ftv/api/v1/login")),
+        upgradeFrom: try XCTUnwrap(URL(string: "http://mp.example.com/mp%3Ftv/api/v1/login"))),
       .httpsUpgrade(suggestedServerURL: "https://mp.example.com/mp%3Ftv"))
 
     // 换主机时把目标路径里的反代前缀带上，否则建议的地址照样连不上。
@@ -394,7 +420,9 @@ final class APIRequestRedirectTests: XCTestCase {
     let ipv6 = RequestRedirectPolicy(
       boundary: .moviePilot(baseURL: "http://[::1]:3000"))
     XCTAssertEqual(
-      ipv6.refusal(for: try XCTUnwrap(URL(string: "https://[::1]:3443/api/v1/login")), loginUpgrade: true),
+      ipv6.refusal(
+        for: try XCTUnwrap(URL(string: "https://[::1]:3443/api/v1/login")),
+        upgradeFrom: try XCTUnwrap(URL(string: "http://[::1]:3000/api/v1/login"))),
       .httpsUpgrade(suggestedServerURL: "https://[::1]:3443"))
   }
 
@@ -499,6 +527,48 @@ final class APIRequestRedirectTests: XCTestCase {
     let actual = try JSONSerialization.jsonObject(with: XCTUnwrap(followed.httpBody)) as? NSDictionary
     let expected = try JSONSerialization.jsonObject(with: JSONEncoder().encode(makeTransferForm())) as? NSDictionary
     XCTAssertEqual(try XCTUnwrap(actual), try XCTUnwrap(expected))
+  }
+
+  func testWriteUpgrade301And302KeepsUnknownResultAndShowsHTTPSAddress() async throws {
+    let service = makeService()
+    defer { clearSession(service) }
+    service.replaceSessionForTesting(
+      baseURL: "http://redirect-tests.local/mp", token: "session-token", currentUser: makeToken())
+    for status in [301, 302] {
+      APIRequestRedirectURLProtocol.reset()
+      APIRequestRedirectURLProtocol.setRedirects {
+        $0.status = status
+        $0.manualTransfer = URL(string: "https://redirect-tests.local/mp/api/v1/transfer/manual?background=true")
+      }
+      do {
+        _ = try await service.manualTransfer(form: makeTransferForm(), background: true)
+        XCTFail("301/302 不应重放整理请求")
+      } catch let error as APIError {
+        XCTAssertEqual(
+          APIError.failureText(error, fallback: "请重试"),
+          "服务器要求使用 HTTPS，操作可能已生效。请先核对结果，再退出登录，在登录页将服务器地址改为 https://redirect-tests.local/mp。")
+      }
+      XCTAssertEqual(APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").map(\.httpMethod), ["POST"])
+    }
+  }
+
+  func testDefaultPortAndHostCaseAloneCanNormalizeOnce() throws {
+    let original = try XCTUnwrap(URL(string: "https://mp.example.com/api/v1/download/?name=A%2BB"))
+    let policy = RequestRedirectPolicy(boundary: .moviePilot(baseURL: "https://mp.example.com"))
+    for host in ["MP.Example.com", "mp.example.com:443"] {
+      let target = try XCTUnwrap(URL(string: "https://\(host)/api/v1/download/?name=A%2BB"))
+      for (source, destination) in [(original, target), (target, original)] {
+        XCTAssertNil(policy.refusal(
+          from: source, to: destination, semantics: .read, status: 301, isFirstRedirect: true))
+        XCTAssertEqual(policy.refusal(
+          from: source, to: destination, semantics: .read, status: 301, isFirstRedirect: false), .redirectLoop)
+      }
+    }
+    let changed = try XCTUnwrap(URL(string: "https://mp.example.com:443/api/v1/download/?name=other"))
+    XCTAssertEqual(policy.refusal(
+      from: original, to: changed, semantics: .read, status: 301, isFirstRedirect: true), .endpointChanged)
+    XCTAssertEqual(policy.refusal(
+      from: original, to: original, semantics: .read, status: 301, isFirstRedirect: true), .redirectLoop)
   }
 
   func testMutationOnlyNormalizesTheAddressOnce() async throws {
@@ -861,6 +931,56 @@ final class APIRequestRedirectTests: XCTestCase {
     XCTAssertTrue(APIRequestRedirectURLProtocol.requests(host: "redirect-elsewhere.local").isEmpty)
   }
 
+  func testOptionLoadFailuresShowActionableRedirectReason() async throws {
+    let service = makeService()
+    defer { clearSession(service) }
+    service.replaceSessionForTesting(
+      baseURL: "https://redirect-tests.local", token: "session-token",
+      currentUser: makeToken(permissions: ["subscribe": true, "manage": true]))
+    APIRequestRedirectURLProtocol.setRedirects { $0.finalStatus = 302 }
+    let expected = APIError.untrustedRedirectText(.unknown)
+    let sheet = SubscribeSheetViewModel(
+      subscribe: Subscribe(id: 7, name: "已有订阅", type: "电影", tmdbid: 123458), apiService: service)
+    let loaded = await sheet.loadData()
+    XCTAssertFalse(loaded)
+    XCTAssertEqual(sheet.loadErrorMessage, expected)
+    let reorganize = ReorganizeViewModel(logIds: [81], fileItem: nil, apiService: service)
+    await reorganize.loadConfig()
+    XCTAssertEqual(reorganize.loadErrorMessage, expected)
+  }
+
+  func testFinalRedirectResponseWithoutLocationIsNotAnOrdinaryWriteFailure() async throws {
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+    for code in [301, 302, 303, 307, 308, 304] {
+      APIRequestRedirectURLProtocol.setRedirects { $0.finalStatus = code }
+      do {
+        _ = try await service.manualTransfer(form: makeTransferForm(), background: true)
+        XCTFail("不应把 3xx 当作写入回执")
+      } catch let error as APIError {
+        XCTAssertEqual(error.configurationFailure, code == 304 ? nil : .unconfirmedWrite)
+      }
+    }
+  }
+
+  func testSSEClassifiesRedirectWithoutLocation() async throws {
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+    APIRequestRedirectURLProtocol.setRedirects { $0.finalStatus = 302 }
+    try await assertRefused {
+      for try await _ in service.searchTitleStream(keyword: "x", sites: nil) {}
+    }
+  }
+
+  func testEmbyClassifiesRedirectWithoutLocation() async throws {
+    APIRequestRedirectURLProtocol.setRedirects { $0.finalStatus = 302 }
+    do {
+      _ = try await makeEmbyClient().playbackInfo(itemID: "i1", userID: "user-1")
+      XCTFail("无目标的重定向不能打开播放")
+    } catch EmbyClientError.untrustedRedirect {}
+    XCTAssertEqual(APIRequestRedirectURLProtocol.requests(host: "emby-tests.local").count, 1)
+  }
+
   func testLogin303CannotTurnTheFormIntoGET() async throws {
     APIRequestRedirectURLProtocol.setRedirects {
       $0.login = URL(string: "https://redirect-tests.local/api/v1/login/access-token/")
@@ -1062,9 +1182,60 @@ final class APIRequestRedirectTests: XCTestCase {
         if case .redirectHandler = item { return true }
         return false
       })
-    let first = try XCTUnwrap(service.imageRedirectHandler(for: protected) as? ProtectedImageRedirectHandler)
-    let second = try XCTUnwrap(service.imageRedirectHandler(for: protected) as? ProtectedImageRedirectHandler)
+    let first = try XCTUnwrap(service.imageRedirectHandler(for: protected))
+    let second = try XCTUnwrap(service.imageRedirectHandler(for: protected))
     XCTAssertTrue(first.coordinator === second.coordinator)
+  }
+
+  /// URLProtocol 的跳转替身不会经过系统的 Cookie 存储，使用仅监听本机的 HTTP 服务。
+  func testPublicPosterKeepsThirdPartyCookieAcrossSameSiteRedirect() async throws {
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+    let parameters = NWParameters.tcp
+    parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+    let listener = try NWListener(using: parameters)
+    defer { listener.cancel() }
+    let queue = DispatchQueue(label: "APIRequestRedirectTests.poster")
+    let png = APIRequestRedirectURLProtocol.imagePNG
+    listener.newConnectionHandler = { connection in
+      connection.start(queue: queue)
+      Self.servePoster(connection, png: png)
+    }
+    listener.start(queue: queue)
+    try await waitUntil { (listener.port?.rawValue ?? 0) > 0 }
+    let port = try XCTUnwrap(listener.port)
+    let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port.rawValue)/poster"))
+    let downloader = ImageDownloader(name: UUID().uuidString)
+    downloader.downloadTimeout = 5
+    let result = try await downloader.downloadImage(with: url, options: service.imageOptions(for: url))
+    XCTAssertEqual(result.image.size.width, 1)
+  }
+
+  private nonisolated static func servePoster(_ connection: NWConnection, png: Data, pending: Data = Data()) {
+    connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, complete, error in
+      guard let data, error == nil else { connection.cancel(); return }
+      let header = pending + data
+      let request = String(decoding: header, as: UTF8.self).lowercased()
+      guard request.contains("\r\n\r\n") else {
+        if complete || header.count > 8192 { connection.cancel(); return }
+        servePoster(connection, png: png, pending: header)
+        return
+      }
+      let status: String
+      var body = Data()
+      if request.hasPrefix("get /poster ") {
+        status = "302 Found\r\nLocation: /final\r\nSet-Cookie: poster=granted; Path=/"
+      } else if request.hasPrefix("get /final "), request.contains("\r\ncookie: poster=granted\r\n"),
+        !request.contains("\r\nauthorization:")
+      {
+        status = "200 OK\r\nContent-Type: image/png"
+        body = png
+      } else {
+        status = "403 Forbidden"
+      }
+      let response = "HTTP/1.1 \(status)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+      connection.send(content: Data(response.utf8) + body, completion: .contentProcessed { _ in connection.cancel() })
+    }
   }
 
   func testPluginPosterFollowsHTTPRedirectWithAndWithoutMoviePilotImageCache() async throws {
@@ -1224,8 +1395,8 @@ final class APIRequestRedirectTests: XCTestCase {
     let url = try XCTUnwrap(URL(string: "https://redirect-tests.local/api/v1/system/img/0"))
     let downloader = try XCTUnwrap(service.imageDownloader(for: url))
     let recorder = RedirectHandlerCallRecorder()
-    let firstInner = service.imageRedirectHandler(for: url)
-    let secondInner = service.imageRedirectHandler(for: url)
+    let firstInner = try XCTUnwrap(service.imageRedirectHandler(for: url))
+    let secondInner = try XCTUnwrap(service.imageRedirectHandler(for: url))
     let firstOptions = KingfisherParsedOptionsInfo(
       service.imageOptions(for: url) + [
         .redirectHandler(
@@ -1499,6 +1670,26 @@ final class APIRequestRedirectTests: XCTestCase {
 
   // MARK: - 自动会话恢复
 
+  func testStartupRedirectWithoutLocationStopsAutomaticRecovery() async throws {
+    APIRequestRedirectURLProtocol.setRedirects { $0.currentUserStatus = 303 }
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+    service.authenticationRetryDelaysForTesting = [0.05]
+    let notifications = NotificationCounter()
+    let observer = NotificationCenter.default.addObserver(
+      forName: .sessionRecoveryBlocked, object: nil, queue: nil
+    ) { _ in notifications.increment() }
+    defer { NotificationCenter.default.removeObserver(observer) }
+
+    await service.refreshCurrentUserForStartup()
+    service.validateTokenSilently()
+    try await Task.sleep(for: .milliseconds(180))
+
+    XCTAssertEqual(notifications.count(), 1)
+    XCTAssertEqual(userCurrentRequestCount(), 1)
+    XCTAssertEqual(service.token, "session-token")
+  }
+
   func testStartupRecoveryRedirectRefusalStopsRetryAndWarns() async throws {
     APIRequestRedirectURLProtocol.setRedirects {
       $0.currentUser = URL(string: "https://redirect-tests.local/login")
@@ -1535,7 +1726,7 @@ final class APIRequestRedirectTests: XCTestCase {
     try await waitUntil { notificationManager.isShowing }
     XCTAssertEqual(
       notificationManager.message,
-      "会话自动恢复被服务器跳转拦截，请前往设置的连接信息，检查服务器地址或反向代理后再刷新登录凭据。")
+      "服务器要求跳转，已停止自动验证登录状态。请在设置的“连接”中核对服务器地址。如需修改，请退出登录后重新填写。")
     try await Task.sleep(for: .milliseconds(300))
     XCTAssertEqual(userCurrentRequestCount(), 1, "跳转拒绝后不应安排自动重试")
 
@@ -1738,6 +1929,7 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
     var manualTransfer: URL?
     var currentUser: URL?
     var currentUserStatus: Int?
+    var finalStatus: Int?
     var embyPlaybackInfo: [String: URL] = [:]
     /// GET 上带副作用的端点：暂停/继续下载、跑整理服务、v2 的订阅搜索与重置。
     var downloadList: URL?
@@ -1762,7 +1954,7 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
     #"{"MediaSources":[{"Id":"emby-source","Protocol":"File","Container":"mkv","SupportsDirectPlay":true}],"PlaySessionId":"play-session"}"#
   private static let currentUserJSON =
     #"{"id":1,"name":"recovered-user","is_superuser":false,"avatar":null,"permissions":{"discovery":true}}"#
-  private static let imagePNG = Data(
+  fileprivate static let imagePNG = Data(
     base64Encoded:
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
   )!
@@ -1853,6 +2045,10 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
     }
     record(request)
     let redirects = currentRedirects()
+    if let status = redirects.finalStatus {
+      respond(statusCode: status, contentType: "application/json", data: Data())
+      return
+    }
 
     switch url.host {
     case "redirect-tests.local":
@@ -1886,7 +2082,7 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
         } else {
           respond(statusCode: 200, contentType: "text/event-stream", data: Data())
         }
-      case "/api/v1/transfer/manual":
+      case "/api/v1/transfer/manual", "/mp/api/v1/transfer/manual":
         if url.hasDirectoryPath, let status = redirects.secondHopStatus, let target = redirects.secondHopTarget {
           redirect(to: target, status: status)
         } else if url.hasDirectoryPath || query(url, "hop") == "2" {

@@ -19,7 +19,10 @@ extension KFImage {
     if let modifier = service.imageRequestModifier(for: url) {
       image = image.requestModifier(modifier)
     }
-    return image.redirectHandler(service.imageRedirectHandler(for: url))
+    if let handler = service.imageRedirectHandler(for: url) {
+      image = image.redirectHandler(handler)
+    }
+    return image
   }
 
   func skippingMemoryCache() -> Self {

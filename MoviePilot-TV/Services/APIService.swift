@@ -1622,7 +1622,7 @@ class APIService: ObservableObject {
     }
     try Task.checkCancellation()
     if requireCurrentLease { try validate(lease) }
-    if let refusal = redirect.refusal { throw APIError.untrustedRedirect(refusal) }
+    if let refusal = redirect.refusal(for: result.1) { throw APIError.untrustedRedirect(refusal) }
     return result
   }
 
@@ -3410,7 +3410,7 @@ class APIService: ObservableObject {
     do {
       try Task.checkCancellation()
       try validate(lease)
-      if let refusal = redirect.refusal { throw APIError.untrustedRedirect(refusal) }
+      if let refusal = redirect.refusal(for: response) { throw APIError.untrustedRedirect(refusal) }
       guard let response = response as? HTTPURLResponse else { throw APIError.serverMessage("无效响应") }
       lease.runtime.cookieVault.update(from: response, for: response.url ?? url)
       guard response.statusCode == 200 else {
@@ -5024,10 +5024,8 @@ class APIService: ObservableObject {
   }
 
   func imageOptions(for url: URL) -> KingfisherOptionsInfo {
-    var options: KingfisherOptionsInfo = [.redirectHandler(imageRedirectHandler(for: url))]
-    if let downloader = imageDownloader(for: url) { options.append(.downloader(downloader)) }
-    if let modifier = imageRequestModifier(for: url) { options.append(.requestModifier(modifier)) }
-    return options
+    guard let handler = imageRedirectHandler(for: url), let modifier = imageRequestModifier(for: url) else { return [] }
+    return [.downloader(runtime.imageDownloader), .requestModifier(modifier), .redirectHandler(handler)]
   }
 
   /// 受保护图片的跳转状态（一次下载一份）；公开图片不带凭据，不需要。
@@ -5039,8 +5037,9 @@ class APIService: ObservableObject {
     )
   }
 
-  func imageRedirectHandler(for url: URL) -> any ImageDownloadRedirectHandler {
-    guard isProtectedImageURL(url) else { return PublicImageRedirectHandler() }
+  /// 公开图片由 Kingfisher 自己的临时会话处理站点 Cookie，不经过 MoviePilot 的凭据过滤。
+  func imageRedirectHandler(for url: URL) -> ProtectedImageRedirectHandler? {
+    guard isProtectedImageURL(url) else { return nil }
     return runtime.imageRedirectCoordinator.handler()
   }
 

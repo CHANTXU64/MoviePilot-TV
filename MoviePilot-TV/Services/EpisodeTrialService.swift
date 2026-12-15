@@ -793,10 +793,9 @@ final class EpisodeTrialService: ObservableObject {
         credential.target = request.target
         try store(credential)
       }
-      // 创建未确认时用户可以主动重试，沿用标记先核对有没有落库。
+      // 主动重试只放行本次核对。认领到订阅或再次创建时才持久化，读取失败仍保留原拦截状态。
       if mayCreate, credential.blockedWrite == .create {
         credential.blockedWrite = nil
-        try store(credential)
       }
       switch try await drive(credential, operation: operation) {
       case .unconfirmed:

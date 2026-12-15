@@ -99,6 +99,13 @@ enum CredentialRefreshFailure: Equatable {
     }
   }
 
+  /// 用户界面和 VoiceOver 在原因后还要接下一步，服务端文案可能已有句末标点。
+  var reasonSentence: String {
+    let text = reasonText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let last = text.last, !"。！？.!?".contains(last) else { return text }
+    return text + "。"
+  }
+
   /// 原地重试是否有意义。按原因判定，不按文案反推：
   /// 网络抖动、超时、网关错误和服务端此刻的拒绝会自己变化；
   /// 凭据、会话状态和本机就能判定的失败，再按同一个按钮只会得到同一个结果。
@@ -229,7 +236,7 @@ enum CredentialRefreshFailure: Equatable {
     case .sessionExpired:
       return "退出登录后重新登录。"
     case .redirectRefused:
-      return "服务器把请求跳转到了别处，改好服务器地址后再刷新登录凭据。"
+      return "如需修改地址，请退出登录后在登录页修改。修好反向代理后，可在这里刷新登录凭据。"
     case .unretryable:
       return "再按一次不会改变结果，请检查服务器地址或反向代理配置。"
     }

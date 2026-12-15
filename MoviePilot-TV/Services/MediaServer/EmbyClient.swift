@@ -402,8 +402,8 @@ struct EmbyClient {
       throw EmbyClientError.unreachable(
         transportSecurity: error.code == .appTransportSecurityRequiresSecureConnection)
     }
-    if redirect.refusal != nil { throw EmbyClientError.untrustedRedirect }
     try Task.checkCancellation()
+    if redirect.refusal(for: response) != nil { throw EmbyClientError.untrustedRedirect }
     guard let http = response as? HTTPURLResponse else { throw EmbyClientError.invalidResponse }
     guard (200..<300).contains(http.statusCode) else { throw EmbyClientError.http(http.statusCode) }
     return data

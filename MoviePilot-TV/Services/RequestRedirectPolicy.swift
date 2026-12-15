@@ -4,6 +4,8 @@ import Foundation
 nonisolated enum RedirectRefusal: Error, Sendable, Equatable {
   /// 同主机 http→https，路径仍在同一个 API 前缀下：给出该填的服务器地址。
   case httpsUpgrade(suggestedServerURL: String)
+  /// 旧会话的写入遇到强制升级，既不能自动重发，也不能断言写入未生效。
+  case writeRequiresHTTPS(suggestedServerURL: String)
   /// 请求在反代和后端之间来回跳转。
   case redirectLoop
   /// 不能改变请求端点或业务参数。
@@ -31,6 +33,8 @@ nonisolated struct RequestRedirectPolicy: Sendable {
     case mediaServer(baseURL: URL)
   }
 
+  static let redirectStatusCodes: Set<Int> = [301, 302, 303, 307, 308]
+
   let boundary: Boundary
 
   /// 所有 API 最多规范化一次。批次详情等只读接口也不能代替写入回执。
@@ -45,16 +49,20 @@ nonisolated struct RequestRedirectPolicy: Sendable {
       return .proxyPrefix(suggestedServerURL: suggestion)
     }
     // 只有登录页能让用户当场修正地址，后台重登和普通请求可以跟随升级。
-    if case .authentication(fromLoginPage: true) = semantics,
-      source.scheme?.lowercased() == "http", destination.scheme?.lowercased() == "https"
-    {
-      return refusal(for: destination, loginUpgrade: true)
+    let upgradesToHTTPS = source.scheme?.lowercased() == "http" && destination.scheme?.lowercased() == "https"
+    if case .authentication(fromLoginPage: true) = semantics, upgradesToHTTPS {
+      return refusal(for: destination, upgradeFrom: source)
     }
     guard allows(destination) else { return refusal(for: destination) }
-    guard [301, 302, 303, 307, 308].contains(status) else { return .unknown }
+    guard Self.redirectStatusCodes.contains(status) else { return .unknown }
     switch semantics {
     case .mutation:
-      return normalization && (status == 307 || status == 308) ? nil : .unconfirmedWrite
+      guard normalization else { return .unconfirmedWrite }
+      if status == 307 || status == 308 { return nil }
+      if upgradesToHTTPS, case .httpsUpgrade(let address) = refusal(for: destination, upgradeFrom: source) {
+        return .writeRequiresHTTPS(suggestedServerURL: address)
+      }
+      return .unconfirmedWrite
     case .queryPost, .authentication:
       if status == 303 { return .postBodyRequired }
       return normalization ? nil : .endpointChanged
@@ -74,7 +82,7 @@ nonisolated struct RequestRedirectPolicy: Sendable {
   }
 
   /// 登录页升级提示与越界拒绝共用地址提取逻辑。
-  func refusal(for destination: URL, loginUpgrade: Bool = false) -> RedirectRefusal {
+  func refusal(for destination: URL, upgradeFrom source: URL? = nil) -> RedirectRefusal {
     guard case .moviePilot(let baseURL) = boundary,
       let server = URLComponents(string: baseURL),
       let target = URLComponents(url: destination, resolvingAgainstBaseURL: false),
@@ -92,7 +100,10 @@ nonisolated struct RequestRedirectPolicy: Sendable {
       return .nonAPIPath(location: origin + Self.displayPath(of: target))
     }
 
-    if loginUpgrade {
+    if let source {
+      guard let endpoint = moviePilotEndpointSegments(source, baseURL: baseURL),
+        moviePilotEndpointSegments(destination, baseURL: baseURL) == endpoint
+      else { return .endpointChanged }
       // 用未解码的路径拼地址：`/mp%3Ftv` 解码后是 `/mp?tv`，拼进地址会变成查询参数。
       let serverPath = server.percentEncodedPath
         .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -119,9 +130,10 @@ nonisolated struct RequestRedirectPolicy: Sendable {
     return suggestion
   }
 
-  /// `scheme://host[:port]`：去掉 userinfo、query 和 fragment，IPv6 主机补方括号，默认端口省略。
+  /// `scheme://host[:port]`：拒绝带 userinfo 的地址，去掉 query 和 fragment，IPv6 主机补方括号，默认端口省略。
   private static func origin(of target: URLComponents) -> String? {
-    guard let scheme = target.scheme?.lowercased(), !scheme.isEmpty,
+    guard let scheme = target.scheme?.lowercased(), ["http", "https"].contains(scheme),
+      target.user == nil, target.password == nil,
       let host = target.host, !host.isEmpty
     else { return nil }
     let port: String = {

@@ -99,7 +99,7 @@ class NotificationManager: ObservableObject {
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in
         self?.show(
-          message: "会话自动恢复被服务器跳转拦截，请前往设置的连接信息，检查服务器地址或反向代理后再刷新登录凭据。",
+          message: "服务器要求跳转，已停止自动验证登录状态。请在设置的“连接”中核对服务器地址。如需修改，请退出登录后重新填写。",
           type: .warning
         )
       }

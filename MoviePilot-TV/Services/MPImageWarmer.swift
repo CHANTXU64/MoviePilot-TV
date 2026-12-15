@@ -59,27 +59,22 @@ final class MPImageWarmer {
 
   @discardableResult
   func warm(_ url: URL) async -> Handle? {
-    guard let apiService else { return nil }
-    return await warm(
-      url,
-      baseURL: apiService.baseURL,
-      imageCacheEnabled: apiService.useImageCache,
-      requestModifier: apiService.imageRequestModifier(for: url),
-      redirectTracker: apiService.protectedImageRedirectTracker(for: url)
-    )
+    guard let apiService, apiService.useImageCache,
+      let key = Self.warmKey(for: url, baseURL: apiService.baseURL)
+    else { return nil }
+    return warm(url, key: key, apiService: apiService)
   }
 
-  /// 批量预热并去除本批次内的重复 URL；不限制其他图片请求的并发。
+  /// 只对已经确认是缓存端点的请求去重，避免其他路径占用同一张原图的名额。
   func warm(_ urls: [URL]) async -> [Handle] {
-    var handles: [Handle] = []
-    var seenURLs = Set<String>()
-    for url in urls {
-      guard seenURLs.insert(Self.warmKey(for: url)).inserted else { continue }
-      if let handle = await warm(url) {
-        handles.append(handle)
-      }
+    guard let apiService, apiService.useImageCache else { return [] }
+    var seen = Set<String>()
+    return urls.compactMap { url in
+      guard let key = Self.warmKey(for: url, baseURL: apiService.baseURL),
+        seen.insert(key).inserted
+      else { return nil }
+      return warm(url, key: key, apiService: apiService)
     }
-    return handles
   }
 
   @discardableResult
@@ -88,35 +83,12 @@ final class MPImageWarmer {
     baseURL: String,
     imageCacheEnabled: Bool
   ) async -> Handle? {
-    await warm(
-      url,
-      baseURL: baseURL,
-      imageCacheEnabled: imageCacheEnabled,
-      requestModifier: nil
-    )
+    guard imageCacheEnabled, let key = Self.warmKey(for: url, baseURL: baseURL) else { return nil }
+    return warm(url, key: key, apiService: nil)
   }
 
-  private func warm(
-    _ url: URL,
-    baseURL: String,
-    imageCacheEnabled: Bool,
-    requestModifier: AnyModifier?,
-    redirectTracker: ImageRedirectDelegate? = nil
-  ) async -> Handle? {
-    // 会话已拆除：URLSession 已失效，继续建任务会崩溃。
+  private func warm(_ url: URL, key urlKey: String, apiService: APIService?) -> Handle? {
     guard !isTornDown else { return nil }
-    guard
-      Self.isWarmable(
-        url,
-        baseURL: baseURL,
-        imageCacheEnabled: imageCacheEnabled
-      )
-    else {
-      Logger.debug("[MPImageWarmer] 跳过非 MP 缓存图片：\(url.path)")
-      return nil
-    }
-
-    let urlKey = Self.warmKey(for: url)
     if isRecentlyWarmed(urlKey) {
       Logger.debug("[MPImageWarmer] 已缓存，跳过：\(url.path)")
       return nil
@@ -134,7 +106,7 @@ final class MPImageWarmer {
     }
 
     var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-    if let requestModifier {
+    if let requestModifier = apiService?.imageRequestModifier(for: url) {
       guard let modifiedRequest = requestModifier.modified(for: request) else {
         return nil
       }
@@ -143,7 +115,7 @@ final class MPImageWarmer {
 
     let requestID = UUID()
     let task = session.dataTask(with: request)
-    sessionDelegate.register(redirectTracker, for: task)
+    sessionDelegate.register(apiService?.protectedImageRedirectTracker(for: url), key: urlKey, for: task)
     activeRequests[urlKey] = ActiveRequest(
       requestID: requestID,
       task: task,
@@ -190,9 +162,8 @@ final class MPImageWarmer {
     session.invalidateAndCancel()
   }
 
-  fileprivate func didReceive(_ response: URLResponse, for task: URLSessionDataTask) {
+  fileprivate func didReceive(_ response: URLResponse, for task: URLSessionDataTask, key urlKey: String) {
     guard let url = task.originalRequest?.url else { return }
-    let urlKey = Self.warmKey(for: url)
     guard activeRequests[urlKey]?.task.taskIdentifier == task.taskIdentifier else { return }
     activeRequests.removeValue(forKey: urlKey)
 
@@ -208,9 +179,8 @@ final class MPImageWarmer {
     Logger.debug("[MPImageWarmer] 完成：\(url.path)，HTTP \(response.statusCode)")
   }
 
-  fileprivate func didComplete(_ task: URLSessionTask, error: Error?) {
+  fileprivate func didComplete(_ task: URLSessionTask, key urlKey: String, error: Error?) {
     guard let url = task.originalRequest?.url else { return }
-    let urlKey = Self.warmKey(for: url)
     guard activeRequests[urlKey]?.task.taskIdentifier == task.taskIdentifier else { return }
     activeRequests.removeValue(forKey: urlKey)
 
@@ -251,40 +221,25 @@ final class MPImageWarmer {
     baseURL: String,
     imageCacheEnabled: Bool
   ) -> Bool {
-    guard imageCacheEnabled,
-      isProtectedMoviePilotImageURL(url, baseURL: baseURL),
-      let target = URLComponents(url: url, resolvingAgainstBaseURL: false)
-    else {
-      return false
-    }
-
-    let queryItems = target.queryItems ?? []
-    let endpoint = endpointSegments(of: target)
-    if endpoint == ["api", "v1", "system", "cache", "image"] {
-      return queryItems.contains { $0.name == "url" && $0.value?.isEmpty == false }
-    }
-    if endpoint == ["api", "v1", "system", "img", "1"] {
-      return queryItems.contains { $0.name == "imgurl" && $0.value?.isEmpty == false }
-        && queryItems.contains { $0.name == "cache" && $0.value?.lowercased() == "true" }
-    }
-    return false
+    imageCacheEnabled && warmKey(for: url, baseURL: baseURL) != nil
   }
 
-  /// 当前会话的 MP 服务器固定，登出时会清空预热记录，因此只需按原图去重。
-  nonisolated static func warmKey(for url: URL) -> String {
-    guard let target = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-      return url.absoluteString
+  /// 预热资格与去重键使用同一个端点判断。只有 MoviePilot 磁盘缓存路由提供原图键。
+  nonisolated static func warmKey(for url: URL, baseURL: String) -> String? {
+    guard let endpoint = moviePilotImageEndpointSegments(url, baseURL: baseURL),
+      let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+    else { return nil }
+    let parameter: String
+    switch endpoint {
+    case ["system", "cache", "image"]:
+      parameter = "url"
+    case ["system", "img", "1"]:
+      guard items.contains(where: { $0.name == "cache" && $0.value?.lowercased() == "true" }) else { return nil }
+      parameter = "imgurl"
+    default:
+      return nil
     }
-    let parameterName =
-      endpointSegments(of: target) == ["api", "v1", "system", "cache", "image"]
-      ? "url" : "imgurl"
-    return target.queryItems?.first(where: { $0.name == parameterName })?.value
-      ?? url.absoluteString
-  }
-
-  /// 预热端点按共享的原始路径段规则识别，并沿用比较时的尾斜杠归一化。
-  private nonisolated static func endpointSegments(of target: URLComponents) -> [String] {
-    Array(moviePilotPathSegments(target.percentEncodedPath).comparisonSegments.suffix(5))
+    return items.first { $0.name == parameter && $0.value?.isEmpty == false }?.value
   }
 }
 
@@ -296,26 +251,11 @@ final class MPImageWarmSessionDelegate: NSObject, URLSessionDataDelegate,
 
   weak var owner: MPImageWarmer?
 
-  private let trackerLock = NSLock()
-  private var redirectTrackers: [Int: ImageRedirectDelegate] = [:]
+  private let lock = NSLock()
+  private var requests: [Int: (key: String, tracker: ImageRedirectDelegate?)] = [:]
 
-  func register(_ tracker: ImageRedirectDelegate?, for task: URLSessionTask) {
-    guard let tracker else { return }
-    trackerLock.lock()
-    redirectTrackers[task.taskIdentifier] = tracker
-    trackerLock.unlock()
-  }
-
-  private func redirectTracker(for task: URLSessionTask) -> ImageRedirectDelegate? {
-    trackerLock.lock()
-    defer { trackerLock.unlock() }
-    return redirectTrackers[task.taskIdentifier]
-  }
-
-  private func removeTracker(for task: URLSessionTask) {
-    trackerLock.lock()
-    redirectTrackers.removeValue(forKey: task.taskIdentifier)
-    trackerLock.unlock()
+  func register(_ tracker: ImageRedirectDelegate?, key: String, for task: URLSessionTask) {
+    lock.withLock { requests[task.taskIdentifier] = (key, tracker) }
   }
 
   /// 预热和页面图片使用相同的跳转与凭据规则。
@@ -326,7 +266,7 @@ final class MPImageWarmSessionDelegate: NSObject, URLSessionDataDelegate,
     newRequest request: URLRequest,
     completionHandler: @escaping @Sendable (URLRequest?) -> Void
   ) {
-    guard let tracker = redirectTracker(for: task) else {
+    guard let tracker = lock.withLock({ requests[task.taskIdentifier]?.tracker }) else {
       completionHandler(ImageRedirectDelegate.publicRequest(request))
       return
     }
@@ -339,9 +279,11 @@ final class MPImageWarmSessionDelegate: NSObject, URLSessionDataDelegate,
     didReceive response: URLResponse,
     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
   ) {
+    let key = lock.withLock { requests[dataTask.taskIdentifier]?.key }
     completionHandler(.cancel)
+    guard let key else { return }
     Task { @MainActor [weak owner] in
-      owner?.didReceive(response, for: dataTask)
+      owner?.didReceive(response, for: dataTask, key: key)
     }
   }
 
@@ -350,10 +292,10 @@ final class MPImageWarmSessionDelegate: NSObject, URLSessionDataDelegate,
     task: URLSessionTask,
     didCompleteWithError error: Error?
   ) {
-    removeTracker(for: task)
-    guard (error as? URLError)?.code != .cancelled else { return }
+    let request = lock.withLock { requests.removeValue(forKey: task.taskIdentifier) }
+    guard let request, (error as? URLError)?.code != .cancelled else { return }
     Task { @MainActor [weak owner] in
-      owner?.didComplete(task, error: error)
+      owner?.didComplete(task, key: request.key, error: error)
     }
   }
 }

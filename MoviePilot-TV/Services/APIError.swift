@@ -58,6 +58,8 @@ extension APIError: LocalizedError {
     switch refusal {
     case .httpsUpgrade(let suggestedServerURL):
       return "服务器使用 https，请把服务器地址改成 \(suggestedServerURL) 后重试"
+    case .writeRequiresHTTPS(let suggestedServerURL):
+      return "服务器要求使用 HTTPS，操作可能已生效。请先核对结果，再退出登录，在登录页将服务器地址改为 \(suggestedServerURL)。"
     case .redirectLoop:
       return "服务器反复跳转，已停止请求。请检查服务器地址或反向代理配置。"
     case .endpointChanged:

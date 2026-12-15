@@ -44,7 +44,8 @@ nonisolated final class ImageRedirectDelegate: NSObject, URLSessionTaskDelegate,
   func adjustedRequest(_ request: URLRequest) -> URLRequest? {
     guard var redirected = Self.publicRequest(request), let destination = redirected.url else { return nil }
     let shouldAuthenticate = lock.withLock {
-      mayAuthenticate = mayAuthenticate && isMoviePilotImageEndpoint(destination, baseURL: baseURL)
+      mayAuthenticate = mayAuthenticate
+        && moviePilotImageEndpointSegments(destination, baseURL: baseURL, allowSchemeChange: true) != nil
       return mayAuthenticate
     }
     if shouldAuthenticate {
