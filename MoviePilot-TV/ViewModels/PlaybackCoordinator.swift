@@ -886,8 +886,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     var episodeContext: QueuedEpisode?
     var seriesDetail: MediaInfo?
     /// 「继续观看」的预热结果：命中直接用，在途在按下播放后的剩余预算内等同一个加载。
-    /// 在途超时或被打断时先放行起播、不再补一次冷读（这次没有队列上下文或 MoviePilot 显示信息）；
-    /// 预热跑完但没查到可用结果，或者结果与这个入口要的类型不一致时，按冷起播处理、仍按原流程现读。
+    /// 等到的加载没有结果（超时、失败或查不到）时直接放行、不再补一次冷读（这次没有队列上下文或
+    /// MoviePilot 显示信息）；命中结果与这个入口要的类型不一致时，按冷起播处理、仍按原流程现读。
     var prewarmState: PlaybackPrewarmState?
     var metadata = PlaybackPreparation.MetadataSource.lookup
     if let request {
@@ -900,10 +900,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
             seriesDetail = episode.detail
           } else if !value.isEmpty, case .serverItem = target, let movie = value.movie {
             metadata = .prefetched(movie)
-          } else {
-            // 预热跑完但什么都没查到（条目不在、认不出、读不到），或命中的类型与这个入口不一致：
-            // 这次按冷起播处理，下面按原流程现读，耗时日志也不冒充命中/在途。
+          } else if !value.isEmpty {
+            // 预热跑完但结果类型与这个入口不一致：按冷起播处理，下面按原流程现读。
             prewarmState = .cold
+          } else {
+            // 等到的加载跑完但没有结果（条目不在、认不出、读不到或失败）：按超时放行，不再补冷读。
+            metadata = .prefetched(nil)
           }
         } else {
           metadata = .prefetched(nil)

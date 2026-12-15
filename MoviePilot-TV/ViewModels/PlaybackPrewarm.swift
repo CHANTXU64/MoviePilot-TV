@@ -137,8 +137,9 @@ final class PlaybackPrewarmStore {
   }
 
   /// 起播前取预热：命中直接返回；在途就在 `request.deadline` 前等同一个加载；没有预热过返回 `.cold`，
-  /// 调用方按原流程现读。等待超时且加载仍在途时返回 `.inFlight` + nil（放行、不补冷读，也不取消共享加载）；
-  /// 加载已经跑完却没有可用结果（失败、取消或查不到）时返回 `.cold`，让起播再按原流程读一次。
+  /// 调用方按原流程现读。等待结束仍没有结果（超时、失败或查不到）一律按 `.inFlight` 放行，不补冷读：
+  /// 刚结束的就是同一组请求，再读一轮会让起播超出从按下播放算起的预算。只有按下播放时缓存里没有、
+  /// 也没在加载（之前就失败或过期）才返回 `.cold`，让调用方按原流程现读。
   func resolve(_ request: PlaybackPrewarmRequest) async
     -> (state: PlaybackPrewarmState, value: PlaybackPrewarmValue?)
   {
@@ -159,10 +160,10 @@ final class PlaybackPrewarmStore {
       resolvingWaitersForTesting -= 1
     #endif
     if let value { return (.inFlight, value) }
-    // 等到 nil 后加载可能已经跑完：有结果按命中算；失败、取消或跑完没结果按未命中算，让起播按原流程再读；
-    // 仍在途才是真的超时，放行且不补冷读。
+    // 等到 nil 后加载可能已经跑完：有结果按命中算；失败、取消或跑完没结果都按超时处理，直接放行，
+    // 不再补一次冷读。
     if let cached = cache.cachedValue(for: request.key) { return (.hit, cached) }
-    return cache.isLoadingValue(for: request.key) ? (.inFlight, nil) : (.cold, nil)
+    return (.inFlight, nil)
   }
 
   /// 作废全部预热结果：播放写回、集索引刷新、回前台后，续播点和上下文都可能是旧的。
