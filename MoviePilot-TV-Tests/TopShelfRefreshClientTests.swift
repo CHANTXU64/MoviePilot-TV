@@ -499,6 +499,31 @@ final class TopShelfRefreshClientTests: XCTestCase {
     }
   }
 
+  /// 服务器地址是 https 时，同一端点降到 http 也不跟随：令牌不能明文发出。
+  func testAPIDowngradeToHTTPIsRefusedWithoutSendingToken() async throws {
+    let configuration = transport.configuration
+    configuration.timeoutIntervalForResource = 1
+    transport.invalidateAndCancel()
+    transport = URLSession(configuration: configuration)
+    try store.saveState(
+      TopShelfSharedState(
+        schemaVersion: 1, activeSessionID: "owner", selection: selection, snapshot: nil,
+        refreshConfiguration: TopShelfRefreshConfiguration(
+          sessionID: "owner", accountKey: "0011223344556677", baseURL: "https://shelf.local/mp",
+          useImageCache: false, bangumiProxyEnabled: false, bangumiImageDomain: nil)))
+    let destination = try XCTUnwrap(
+      URL(string: "http://shelf.local/mp/api/v1/recommend/custom/?sort=hot&filter=A%2BB&page=1"))
+    TopShelfRefreshURLProtocol.redirectTarget = destination
+    do {
+      try await refresh()
+      XCTFail("不允许降到 http")
+    } catch {}
+    let requests = TopShelfRefreshURLProtocol.requests
+    XCTAssertEqual(requests.first?.url?.scheme, "https")
+    XCTAssertFalse(requests.contains { $0.url?.host == "shelf.local" && $0.url?.scheme == "http" })
+    XCTAssertNil(try store.loadState()?.snapshot)
+  }
+
   func testAppAndExtensionUseSameSystemCardIdentifier() async throws {
     try await refresh()
     let extensionItem = try XCTUnwrap(store.loadState()?.snapshot?.items.first)
@@ -885,9 +910,9 @@ private final class TopShelfRefreshURLProtocol: URLProtocol, @unchecked Sendable
     if URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.path
       == "/mp/api/v1/recommend/custom", let redirectTarget
     {
-      // 模拟 URLSession 在响应地址上补全 HTTP 默认端口。
+      // 模拟 URLSession 在响应地址上补全该协议的默认端口。
       var source = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
-      source.port = 80
+      source.port = source.scheme == "https" ? 443 : 80
       let response = HTTPURLResponse(
         url: source.url!, statusCode: 307, httpVersion: nil,
         headerFields: ["Location": redirectTarget.absoluteString])!

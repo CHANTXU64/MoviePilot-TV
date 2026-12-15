@@ -14,7 +14,7 @@ nonisolated struct APIRedirectLimit: Sendable {
   }
 }
 
-/// API 允许同一服务器切换协议。保留相同端口，也接受两种协议各自的默认端口。
+/// 同一服务器，不分协议。保留相同端口，也接受两种协议各自的默认端口。能否跟随协议变化由 `isAPIAddressNormalization` 决定。
 nonisolated func isSameAPIServer(_ target: URL, as server: URL) -> Bool {
   guard let host = server.host?.lowercased(), !host.isEmpty, target.host?.lowercased() == host,
     target.user == nil, target.password == nil,
@@ -158,8 +158,18 @@ nonisolated func isWithinConfiguredBasePath(_ url: URL, baseURL: URL) -> Bool {
   return moviePilotPathSegments(target.percentEncodedPath).comparisonSegments.starts(with: baseSegments)
 }
 
-/// 同一服务器的原端点可切换协议、规范化主机大小写、默认端口和路径。查询串可能指定账号、下载器或季号，连重复参数和编码也要原样保留。
+/// 从 https 换成 http，后面的请求会明文发出。
+nonisolated func isHTTPSDowngrade(from source: URL, to target: URL) -> Bool {
+  source.scheme?.lowercased() == "https" && target.scheme?.lowercased() == "http"
+}
+
+/// 可以跟随的地址规范化。API 请求都带着密码、令牌或媒体服务器密钥，可以升到 https，不能降到 http。
 nonisolated func isAPIAddressNormalization(from lhs: URL, to rhs: URL) -> Bool {
+  !isHTTPSDowngrade(from: lhs, to: rhs) && isSameAPIEndpointRewrite(from: lhs, to: rhs)
+}
+
+/// 同一服务器的原端点换了写法：协议、主机大小写、默认端口或路径。查询串可能指定账号、下载器或季号，连重复参数和编码也要原样保留。
+nonisolated func isSameAPIEndpointRewrite(from lhs: URL, to rhs: URL) -> Bool {
   guard isSameAPIServer(rhs, as: lhs),
     let left = URLComponents(url: lhs, resolvingAgainstBaseURL: false),
     let right = URLComponents(url: rhs, resolvingAgainstBaseURL: false),
@@ -175,7 +185,7 @@ nonisolated func isProtectedMoviePilotImageURL(_ url: URL, baseURL: String) -> B
   moviePilotImageEndpointSegments(url, baseURL: baseURL) != nil
 }
 
-/// 插件给出的首个地址必须同源。已认证的图片才允许跟随同一服务器的协议切换。
+/// 插件给出的首个地址必须同源。已认证的图片才允许跟随同一服务器的协议切换；从 MoviePilot 服务器降到 http 的跳转由 `ImageRedirectDelegate` 拒绝。
 nonisolated func moviePilotImageEndpointSegments(
   _ url: URL, baseURL: String, allowSchemeChange: Bool = false
 ) -> [String]? {

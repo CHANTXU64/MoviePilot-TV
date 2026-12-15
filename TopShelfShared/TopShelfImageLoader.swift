@@ -14,11 +14,13 @@ nonisolated enum TopShelfImageError: Error, Equatable {
 }
 
 /// 插件和 CDN 可以跨主机、跨协议跳转。只有一直留在 MoviePilot 受保护图片路径内才保留凭据。
+/// 受保护图片从 MoviePilot 服务器发出的跳转不降到 http。
 nonisolated final class ImageRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
   private let baseURL: String
   private let token: String?
   private let cookieHeader: @Sendable (URL) -> String?
   private let lock = NSLock()
+  private let startedProtected: Bool
   private var mayAuthenticate: Bool
   private let serverHost: String?
   // 每个下载任务只在发放 Cookie 的第三方主机内复用，不写入 MoviePilot 会话。
@@ -28,6 +30,7 @@ nonisolated final class ImageRedirectDelegate: NSObject, URLSessionTaskDelegate,
     startedProtected: Bool, baseURL: String, token: String? = nil,
     cookieHeader: @escaping @Sendable (URL) -> String?
   ) {
+    self.startedProtected = startedProtected
     mayAuthenticate = startedProtected
     serverHost = URL(string: baseURL)?.host?.lowercased()
     self.baseURL = baseURL
@@ -47,6 +50,14 @@ nonisolated final class ImageRedirectDelegate: NSObject, URLSessionTaskDelegate,
 
   func adjustedRequest(_ request: URLRequest, response: HTTPURLResponse) -> URLRequest? {
     guard var redirected = Self.publicRequest(request), let destination = redirected.url else { return nil }
+    // 图片代理地址里可能带着 Plex 等媒体服务器的令牌。反代降级时改端口、去前缀或换主机都可能原样带上，
+    // 去掉认证头也会明文发出。MoviePilot 的图片接口自己不发跳转，这类降级只来自反代；
+    // 跳到第三方之后，由第三方发出的降级照常跟随。
+    if startedProtected, let source = response.url, source.host?.lowercased() == serverHost,
+      isHTTPSDowngrade(from: source, to: destination)
+    {
+      return nil
+    }
     lock.lock()
     defer { lock.unlock() }
     if mayAuthenticate,

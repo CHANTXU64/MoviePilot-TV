@@ -111,7 +111,9 @@ final class TopShelfImageRequestTests: XCTestCase {
     XCTAssertNil(final.value(forHTTPHeaderField: "Cookie"))
   }
 
-  func testHTTPSRedirectToHTTPDeliversImageWithoutMoviePilotCredentials() async throws {
+  /// 受保护图片先跳到 https 的第三方，第三方再降到 http：照常交付，不带 MoviePilot 凭据。
+  /// 从 MoviePilot 服务器直接降级的跳转不跟，见 `APIRequestRedirectTests.testProtectedImageNeverDowngradesFromMoviePilotHost`。
+  func testThirdPartyHTTPSRedirectToHTTPDeliversImageWithoutMoviePilotCredentials() async throws {
     let service = makeService()
     _ = try await service.fetchRecommend(path: "seed-cookie")
     let resource = try await service.fetchTopShelfImageResource(
@@ -274,7 +276,7 @@ private final class TopShelfImageURLProtocol: URLProtocol, @unchecked Sendable {
     case "redirect-public-path":
       redirect(to: URL(string: "https://image-test.local/public-final")!)
     case "downgrade":
-      redirect(to: URL(string: "http://third-image.local/downgrade-final")!)
+      redirect(to: URL(string: "https://third-image.local/to-http")!)
     default:
       switch (url.host, url.path) {
       case ("public-image.local", "/public-to-protected"):
@@ -317,6 +319,8 @@ private final class TopShelfImageURLProtocol: URLProtocol, @unchecked Sendable {
       case ("third-image.local", "/third-final"):
         record("third-final")
         imageResponse()
+      case ("third-image.local", "/to-http"):
+        redirect(to: URL(string: "http://third-image.local/downgrade-final")!)
       case ("third-image.local", "/downgrade-final"):
         record("downgrade-final")
         imageResponse()

@@ -4,6 +4,9 @@ import Foundation
 nonisolated enum RedirectRefusal: Error, Sendable, Equatable {
   /// 同主机 http→https，路径仍在同一个 API 前缀下：给出该填的服务器地址。
   case httpsUpgrade(suggestedServerURL: String)
+  /// 同一端点从 https 换成 http。能收到这个跳转说明服务器本身支持 HTTPS，多半是反代没把协议告诉后端，
+  /// 所以不建议改填 http 地址。
+  case httpsDowngrade
   /// 请求在反代和后端之间来回跳转。
   case redirectLoop
   /// 不能改变请求端点或业务参数。
@@ -21,6 +24,7 @@ nonisolated enum RedirectRefusal: Error, Sendable, Equatable {
   /// 媒体服务器的跳转目标可能包含密钥，只保留越界类型。
   case mediaServerChanged
   case mediaServerPrefixChanged
+  case mediaServerDowngrade
   /// 拿不到目标地址等无法分类的情况。
   case unknown
 }
@@ -46,6 +50,11 @@ nonisolated struct RequestRedirectPolicy: Sendable {
     if semantics.isMutation, status == 303 { return .unsafeReplay }
     guard isFirstRedirect, source != destination else { return .redirectLoop }
 
+    // 同一端点只是降到 http：不论语义都拒绝，按协议问题提示，不归到端点或路径变化。
+    if isHTTPSDowngrade(from: source, to: destination), isSameAPIEndpointRewrite(from: source, to: destination) {
+      if case .mediaServer = boundary { return .mediaServerDowngrade }
+      return .httpsDowngrade
+    }
     let normalization = isAPIAddressNormalization(from: source, to: destination)
     if !normalization, let suggestion = proxySuggestion(from: source, to: destination) {
       return .proxyPrefix(suggestedServerURL: suggestion)

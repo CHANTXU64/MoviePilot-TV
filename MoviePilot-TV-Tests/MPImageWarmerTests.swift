@@ -209,7 +209,7 @@ final class MPImageWarmerTests: XCTestCase {
     XCTAssertEqual(followed.request?.value(forHTTPHeaderField: "Cookie"), "c=1")
 
     let external = RedirectRequestBox()
-    let cdn = try XCTUnwrap(URL(string: "http://plugin-cdn.example.com/cover.jpg"))
+    let cdn = try XCTUnwrap(URL(string: "https://plugin-cdn.example.com/cover.jpg"))
     delegate.urlSession(
       session, task: task, willPerformHTTPRedirection: response, newRequest: URLRequest(url: cdn)
     ) { external.request = $0 }
