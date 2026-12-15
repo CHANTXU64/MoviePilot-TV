@@ -1,4 +1,5 @@
 import ImageIO
+import Kingfisher
 import TVServices
 import UIKit
 import XCTest
@@ -32,6 +33,37 @@ final class TopShelfImageRequestTests: XCTestCase {
     XCTAssertEqual(resource.fileExtension, "gif")
     XCTAssertEqual(resource.data, TopShelfTestArtwork.data)
     XCTAssertFalse(resource.data.isEmpty)
+  }
+
+  func testTopShelfAndProtectedPostersUseOnlyCookiesIssuedByCDNForThisDownload() async throws {
+    let service = makeService()
+    _ = try await service.fetchRecommend(path: "seed-cookie")
+    let protected = try XCTUnwrap(URL(string: "https://image-test.local/api/v1/system/cache/image?case=cdn-cookie"))
+    let publicURL = try XCTUnwrap(URL(string: "https://third-image.local/grant"))
+    for source in [publicURL, protected] {
+      TopShelfImageURLProtocol.reset()
+      _ = try await service.fetchTopShelfImageResource(at: source)
+      try assertCDNRequests()
+    }
+    TopShelfImageURLProtocol.reset()
+    let downloader = try XCTUnwrap(service.imageDownloader(for: protected))
+    let result = try await downloader.downloadImage(with: protected, options: service.imageOptions(for: protected))
+    XCTAssertEqual(result.image.size.width, 1)
+    try assertCDNRequests()
+
+    TopShelfImageURLProtocol.reset()
+    _ = try await service.fetchTopShelfImageResource(at: URL(string: "https://third-image.local/private/poster")!)
+    XCTAssertNotNil(TopShelfImageURLProtocol.receivedRequest(named: "cdn-poster"))
+    XCTAssertNil(TopShelfImageURLProtocol.receivedRequest(named: "cdn-poster")?.value(forHTTPHeaderField: "Cookie"))
+  }
+
+  private func assertCDNRequests() throws {
+    let first = try XCTUnwrap(TopShelfImageURLProtocol.receivedRequest(named: "cdn-grant"))
+    let final = try XCTUnwrap(TopShelfImageURLProtocol.receivedRequest(named: "cdn-poster"))
+    XCTAssertNil(first.value(forHTTPHeaderField: "Authorization"))
+    XCTAssertNil(first.value(forHTTPHeaderField: "Cookie"))
+    XCTAssertNil(final.value(forHTTPHeaderField: "Authorization"))
+    XCTAssertEqual(final.value(forHTTPHeaderField: "Cookie"), "poster=granted")
   }
 
   func testProtectedRedirectToThirdPartyStripsCredentialsAtFinalReceiver() async throws {
@@ -79,20 +111,16 @@ final class TopShelfImageRequestTests: XCTestCase {
     XCTAssertNil(final.value(forHTTPHeaderField: "Cookie"))
   }
 
-  func testHTTPSRedirectToHTTPIsRejectedBeforeFinalReceiver() async throws {
+  func testHTTPSRedirectToHTTPDeliversImageWithoutMoviePilotCredentials() async throws {
     let service = makeService()
-
-    do {
-      _ = try await service.fetchTopShelfImageResource(
-        at: URL(
-          string: "https://image-test.local/api/v1/system/cache/image?case=downgrade"
-        )!
-      )
-      XCTFail("HTTPS 降级重定向不应成功")
-    } catch let error as TopShelfImageError {
-      XCTAssertEqual(error, .insecureRedirect)
-    }
-    XCTAssertNil(TopShelfImageURLProtocol.receivedRequest(named: "downgrade-final"))
+    _ = try await service.fetchRecommend(path: "seed-cookie")
+    let resource = try await service.fetchTopShelfImageResource(
+      at: URL(string: "https://image-test.local/api/v1/system/cache/image?case=downgrade")!)
+    XCTAssertEqual(resource.data, TopShelfTestArtwork.data)
+    let final = try XCTUnwrap(TopShelfImageURLProtocol.receivedRequest(named: "downgrade-final"))
+    XCTAssertEqual(final.url?.scheme, "http")
+    XCTAssertNil(final.value(forHTTPHeaderField: "Authorization"))
+    XCTAssertNil(final.value(forHTTPHeaderField: "Cookie"))
   }
 
   func testSuccessfulHTTPWithFakeImagePayloadIsRejected() async throws {
@@ -239,6 +267,8 @@ private final class TopShelfImageURLProtocol: URLProtocol, @unchecked Sendable {
     let item = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
       .first(where: { $0.name == "case" })?.value
     switch item {
+    case "cdn-cookie":
+      redirect(to: URL(string: "https://third-image.local/grant")!, cookie: "mp=private; Path=/")
     case "redirect-third":
       redirect(to: URL(string: "https://third-image.local/third-final")!)
     case "redirect-public-path":
@@ -277,6 +307,13 @@ private final class TopShelfImageURLProtocol: URLProtocol, @unchecked Sendable {
         )
       case ("public-image.local", "/valid-image"):
         imageResponse()
+      case ("third-image.local", "/grant"):
+        record("cdn-grant")
+        redirect(to: URL(string: "https://third-image.local/private/poster")!,
+          cookie: "poster=granted; Path=/private; Secure")
+      case ("third-image.local", "/private/poster"):
+        record("cdn-poster")
+        imageResponse()
       case ("third-image.local", "/third-final"):
         record("third-final")
         imageResponse()
@@ -311,12 +348,14 @@ private final class TopShelfImageURLProtocol: URLProtocol, @unchecked Sendable {
     )
   }
 
-  private func redirect(to url: URL) {
+  private func redirect(to url: URL, cookie: String? = nil) {
+    var headers = ["Location": url.absoluteString]
+    headers["Set-Cookie"] = cookie
     let response = HTTPURLResponse(
       url: request.url!,
       statusCode: 302,
       httpVersion: "HTTP/1.1",
-      headerFields: ["Location": url.absoluteString]
+      headerFields: headers
     )!
     client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: url), redirectResponse: response)
   }

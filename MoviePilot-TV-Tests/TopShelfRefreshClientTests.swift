@@ -238,9 +238,25 @@ final class TopShelfRefreshClientTests: XCTestCase {
       })
   }
 
+  func testExtensionUsesCDNCookieAfterLeavingProtectedImage() async throws {
+    TopShelfRefreshURLProtocol.configure(image: originalImageData)
+    TopShelfRefreshURLProtocol.resourceCookie = "resource_cookie=owner; Path=/"
+    TopShelfRefreshURLProtocol.imageRedirectTarget = URL(string: "http://image.local/grant")
+    try configureImages(cache: true)
+    try await refresh()
+    let grants = TopShelfRefreshURLProtocol.requests.filter { $0.url?.path == "/grant" }
+    let posters = TopShelfRefreshURLProtocol.requests.filter { $0.url?.path == "/private/poster" }
+    XCTAssertFalse(grants.isEmpty)
+    XCTAssertEqual(posters.count, grants.count)
+    XCTAssertTrue(grants.allSatisfy { $0.value(forHTTPHeaderField: "Cookie") == nil })
+    XCTAssertTrue(posters.allSatisfy { $0.value(forHTTPHeaderField: "Cookie") == "poster=granted" })
+    XCTAssertTrue((grants + posters).allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil })
+  }
+
   func testExtensionImageRedirectKeepsCookieOnlyInsideProtectedBoundary() async throws {
     for target in [
       "http://shelf.local/mp/api/v1/system/img/0?redirected=true",
+      "https://shelf.local/mp/api/v1/system/img/0?redirected=true",
       "http://image.local/redirected.jpg",
     ] {
       TopShelfRefreshURLProtocol.configure(image: originalImageData)
@@ -446,8 +462,8 @@ final class TopShelfRefreshClientTests: XCTestCase {
     XCTAssertNil(store.presentation(at: Date()))
   }
 
-  func testSameOriginAPIHierarchyRedirectRetainsAuthorizationAndPublishes() async throws {
-    let destination = URL(string: "http://shelf.local/mp/api/v1/recommend/custom/")!
+  func testAPIUpgradeWithExplicitDefaultResponsePortRetainsAuthorizationAndPublishes() async throws {
+    let destination = URL(string: "https://shelf.local/mp/api/v1/recommend/custom/?sort=hot&filter=A%2BB&page=1")!
     TopShelfRefreshURLProtocol.redirectTarget = destination
     try await refresh()
     let request = try XCTUnwrap(TopShelfRefreshURLProtocol.requests.first { $0.url == destination })
@@ -456,12 +472,20 @@ final class TopShelfRefreshClientTests: XCTestCase {
   }
 
   func testRedirectCannotLeaveOriginOrAPIPathAndKeepsOldContent() async throws {
+    // URLProtocol 在 delegate 拒绝跳转后仍会等待资源超时，缩短这个替身的等待时间。
+    let configuration = transport.configuration
+    configuration.timeoutIntervalForResource = 1
+    transport.invalidateAndCancel()
+    transport = URLSession(configuration: configuration)
     try await refresh()
     let old = try store.loadState()
     for destination in [
+      "http://shelf.local/mp/api/v1/recommend/custom/",
+      "http://shelf.local/mp/api/v1/recommend/custom/?sort=hot&filter=A%2BB&page=2",
       "http://other.local/mp/api/v1/recommend/custom/",
       "http://shelf.local:81/mp/api/v1/recommend/custom/",
       "http://shelf.local/mp/api/v1evil/recommend/custom/",
+      "http://shelf.local/mp/api/v1/subscribe/search",
       "https://shelf.local/mp/api/v1/recommend/custom/",
     ] {
       let url = try XCTUnwrap(URL(string: destination))
@@ -861,11 +885,22 @@ private final class TopShelfRefreshURLProtocol: URLProtocol, @unchecked Sendable
     if URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.path
       == "/mp/api/v1/recommend/custom", let redirectTarget
     {
+      // 模拟 URLSession 在响应地址上补全 HTTP 默认端口。
+      var source = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
+      source.port = 80
       let response = HTTPURLResponse(
-        url: request.url!, statusCode: 307, httpVersion: nil,
+        url: source.url!, statusCode: 307, httpVersion: nil,
         headerFields: ["Location": redirectTarget.absoluteString])!
       client?.urlProtocol(
         self, wasRedirectedTo: URLRequest(url: redirectTarget), redirectResponse: response)
+      return
+    }
+    if request.url?.host == "image.local", path == "/grant" {
+      let target = URL(string: "http://image.local/private/poster")!
+      let response = HTTPURLResponse(
+        url: request.url!, statusCode: 302, httpVersion: nil,
+        headerFields: ["Location": target.absoluteString, "Set-Cookie": "poster=granted; Path=/private"])!
+      client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: response)
       return
     }
     let protectedImage = path.hasPrefix("/mp/api/v1/system/")

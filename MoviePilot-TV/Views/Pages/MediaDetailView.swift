@@ -1221,7 +1221,8 @@ struct MediaDetailView: View {
         Task {
           guard await viewModel.cancelSubscription(confirmation: confirmation) else {
             notificationManager.show(
-              message: SubscriptionCancelConfirmation.failureMessage,
+              message: viewModel.unsubscribeFailureMessage
+                ?? SubscriptionCancelConfirmation.failureMessage,
               type: .error
             )
             return

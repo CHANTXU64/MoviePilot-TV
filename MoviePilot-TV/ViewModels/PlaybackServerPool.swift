@@ -360,18 +360,22 @@ final class PlaybackServerPool {
         guard let current = targets[server.name], server.destination == current.server.destination else {
           throw CatalogChange.superseded
         }
-        return try await execute(on: current) { connection in
-          guard let library = connection as? any MediaLibraryManaging else { return false }
+        let library = try await execute(on: current) { connection -> (any MediaLibraryManaging)? in
+          guard let library = connection as? any MediaLibraryManaging else { return nil }
           if let destination {
             guard destination.url == connection.reportingServer, destination.user == connection.userID else {
               throw CatalogChange.superseded
             }
           }
           destination = (connection.reportingServer, connection.userID)
-          submitted = true
-          try await library.refreshLibrary(request)
-          return true
+          return library
         }
+        guard let library else { return false }
+        // 提交前核对目录。发出后回执属于这次扫描，密钥轮换不能把已受理或结果未确认改成“请重试”。
+        _ = try target(for: current.server)
+        submitted = true
+        try await scope.run { try await library.refreshLibrary(request) }
+        return true
       }
       // 建连期间换密钥时还没有发出请求。交给服务器后，只有明确拒绝认证才允许再发一次。
       let attempted = targets[server.name]?.server

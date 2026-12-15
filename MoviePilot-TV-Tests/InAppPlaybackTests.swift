@@ -8712,6 +8712,48 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(tokens, ["emby-key"])
   }
 
+  private func delayedLibraryRefresh(status: Int, whilePending change: (PlaybackServerPool) -> Void) async throws -> Bool {
+    configureDefaultOrderLibrary()
+    let coordinator = makeCoordinator(makeService())
+    let pool = coordinator.serverPoolForTesting
+    let scan = try pool.libraryRefresh(.all, on: entry(in: pool, key: "old"))
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure {
+      $0.refreshStatus = status
+      $0.refreshGate = gate
+    }
+    let pending = Task { try await scan.perform() }
+    try await waitUntil { !self.refreshRequests().isEmpty }
+    change(pool)
+    gate.signal()
+    defer { XCTAssertEqual(refreshRequests(), ["\(Self.lan)/Library/Refresh"]) }
+    return try await pending.value
+  }
+
+  func testLibraryRefreshKeepsRedirectAfterKeyRotation() async throws {
+    do {
+      _ = try await delayedLibraryRefresh(status: 303) { _ = entry(in: $0, key: "new") }
+      XCTFail("跳转不能当作扫描已受理")
+    } catch let error as MediaServerError {
+      XCTAssertEqual(error.operation, .refreshLibrary)
+      XCTAssertEqual(error.reason, .untrustedRedirect(.init(reason: .unknown, writeUnconfirmed: true)))
+      XCTAssertTrue(PlaybackError.message(for: error).contains("操作可能已经生效"))
+    }
+  }
+
+  func testLibraryRefreshKeepsAcceptanceAfterKeyRotation() async throws {
+    let accepted = try await delayedLibraryRefresh(status: 204) { _ = entry(in: $0, key: "new") }
+    XCTAssertTrue(accepted)
+  }
+
+  func testLibraryRefreshDiscardsResponseAfterSessionTeardown() async throws {
+    do {
+      _ = try await delayedLibraryRefresh(status: 204) { $0.tearDown() }
+      XCTFail("旧会话不能发布扫描结果")
+    } catch is CancellationError {}
+  }
+
   func testAuditTargetedRefreshGets401OnlyOnPost() async throws {
     configureDefaultOrderLibrary()
     let service = makeService()
@@ -13841,6 +13883,7 @@ private final class PlaybackStub: @unchecked Sendable {
     var certificateGate: DispatchSemaphore?
     var itemGate: DispatchSemaphore?
     var refreshGate: DispatchSemaphore?
+    var refreshStatus = 204
     var rejectedKeys: Set<String> = []
     /// 这些主机的 https 证书不受信任
     var certificateErrorHosts: Set<String> = []
@@ -14035,7 +14078,7 @@ private final class PlaybackURLProtocol: URLProtocol {
       Self.pass(scenario.reportStoppedGate)
       respond(204, "")
     } else if path.hasSuffix("/Library/Refresh") {
-      respond(204, "", after: scenario.refreshGate)
+      respond(scenario.refreshStatus, "", after: scenario.refreshGate)
     } else if path.hasSuffix("/Library/SelectableMediaFolders") {
       respond(200, scenario.mediaFolders[host] ?? "[]")
     } else if path.hasSuffix("/Library/VirtualFolders/Query") {

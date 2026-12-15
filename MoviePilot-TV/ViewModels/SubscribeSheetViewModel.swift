@@ -37,8 +37,9 @@ class SubscribeSheetViewModel: ObservableObject {
     let session: APIServiceSessionSnapshot
     /// 发“新增”之前当前账号能看到的订阅。后端按季去重，“新增”拿回的 ID 在这里面就是原本就有的订阅。
     let preexistingIDs: Set<Int>
-    /// 读过这条订阅、确认是本次新建的。认清之前不能暂停或回滚它。
-    var isClaimed = false
+    /// 认领前不能暂停或删除。保存结果待核对时仍持有回执，供用户重试成功后启用，但退出不能自动删除。
+    enum Phase { case unclaimed, claimed, saveUnconfirmed }
+    var phase: Phase = .unclaimed
   }
   // 仅在最后一次查询明确不存在后，绑定本次 POST 返回的 ID、账号与会话。
   private var createdSubscriptionReceipt: CreatedSubscriptionReceipt?
@@ -283,10 +284,7 @@ class SubscribeSheetViewModel: ObservableObject {
             hasPreparedSubscription = true
           } else {
             guard let profileKey = apiService.profileKey,
-              let newId = try await apiService.addSubscription(
-                request: subscribe.addRequest,
-                subscribe: subscribe
-              )
+              let newId = try await apiService.addSubscription(request: subscribe.addRequest, subscribe: subscribe)
             else {
               canRetryLoad = true
               loadErrorMessage = "暂时无法创建订阅，请重试。"
@@ -318,11 +316,11 @@ class SubscribeSheetViewModel: ObservableObject {
         clearLoadedOptions()
         return false
       } catch {
+        guard canPublishLoadResult(from: sessionSnapshot) else { return false }
         Logger.error("Failed to prepare a new subscription: \(error)")
         canRetryLoad = subscribe.id == nil || currentCreatedSubscriptionReceipt() != nil
-        loadErrorMessage = canRetryLoad
-          ? "订阅准备失败，请重试。"
-          : "订阅没有准备完成，请关闭后重新打开。"
+        loadErrorMessage = APIError.failureText(
+          error, fallback: canRetryLoad ? "订阅准备失败，请重试。" : "订阅没有准备完成，请关闭后重新打开。")
         return false
       }
     } else if !isNewSubscription, let state = episodeTrials.trialState(of: subscribe) {
@@ -365,7 +363,7 @@ class SubscribeSheetViewModel: ObservableObject {
       Logger.error("Failed to load subscription options: \(error)")
       clearLoadedOptions()
       canRetryLoad = true
-      loadErrorMessage = "订阅设置没有加载完整，请重试。"
+      loadErrorMessage = APIError.failureText(error, fallback: "订阅设置没有加载完整，请重试。")
       return false
     }
     return true
@@ -414,7 +412,8 @@ class SubscribeSheetViewModel: ObservableObject {
     id: Int,
     from snapshot: APIServiceSessionSnapshot
   ) async throws -> Bool {
-    if createdSubscriptionReceipt?.isClaimed != true {
+    guard let receipt = currentCreatedSubscriptionReceipt(), receipt.id == id else { return false }
+    if receipt.phase == .unclaimed {
       switch try await claimCreatedSubscription(id: id, from: snapshot) {
       case .stop: return false
       case .existing: return true
@@ -519,7 +518,7 @@ class SubscribeSheetViewModel: ObservableObject {
       loadErrorMessage = "这一季已有订阅，但当前账号无法查看或修改它。"
       return .stop
     case .created:
-      createdSubscriptionReceipt?.isClaimed = true
+      createdSubscriptionReceipt?.phase = .claimed
       return .created
     }
   }
@@ -566,9 +565,9 @@ class SubscribeSheetViewModel: ObservableObject {
     case .pending:
       canRetryLoad = true
       loadErrorMessage = EpisodeTrialHoldNotice.cancelPending
-    case .failed:
+    case .blocked, .failed:
       canRetryLoad = true
-      loadErrorMessage = EpisodeTrialHoldNotice.cancelFailure
+      loadErrorMessage = outcome.failureMessage
     }
   }
 
@@ -601,11 +600,11 @@ class SubscribeSheetViewModel: ObservableObject {
     errorMessage = nil
     didWriteInLastSave = false
 
+    let snapshot = apiService.sessionSnapshot()
     do {
-      guard apiService.canAccess(.subscribe), let ownerProfileKey = apiService.profileKey else {
+      guard apiService.canAccess(.subscribe), apiService.profileKey != nil else {
         return false
       }
-      let snapshot = apiService.sessionSnapshot()
       if !isSaved || subscribe != original {
         let savedDraft = subscribe
         let result = try await apiService.saveSubscription(original: original, draft: savedDraft)
@@ -622,9 +621,10 @@ class SubscribeSheetViewModel: ObservableObject {
         didWriteInLastSave = true
         publishDeferredSaveSuccessIfNeeded()
       }
-      // 保存完成后只在同一账号内继续启用、搜索和刷新订阅状态。
+      // 启用或搜索结果未知时，订阅 API 已通知列表核对，不再重复强刷。
+      var needsRefresh = true
       defer {
-        if apiService.profileKey == ownerProfileKey {
+        if needsRefresh, canPublishLoadResult(from: snapshot) {
           NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
         }
       }
@@ -650,8 +650,10 @@ class SubscribeSheetViewModel: ObservableObject {
         } catch is CancellationError {
           return true
         } catch {
+          needsRefresh = (error as? APIError)?.isUnconfirmedWrite != true
           Logger.error("Failed to resume saved subscription \(id): \(error)")
-          errorMessage = "订阅已保存，但暂时未能启用。你可以稍后在订阅页面重试。"
+          errorMessage = APIError.failureText(
+            error, fallback: "订阅已保存，但暂时未能启用。你可以稍后在订阅页面重试。", prefix: "订阅已保存。启用时")
           return true
         }
       }
@@ -670,8 +672,10 @@ class SubscribeSheetViewModel: ObservableObject {
       } catch is CancellationError {
         return true
       } catch {
+        needsRefresh = (error as? APIError)?.isUnconfirmedWrite != true
         Logger.error("Failed to search saved subscription \(id): \(error)")
-        errorMessage = "订阅已保存，但没有开始搜索。你可以稍后手动搜索。"
+        errorMessage = APIError.failureText(
+          error, fallback: "订阅已保存，但没有开始搜索。你可以稍后手动搜索。", prefix: "订阅已保存。搜索时")
       }
       return true
     } catch APIError.backendVersionUnavailable {
@@ -681,7 +685,11 @@ class SubscribeSheetViewModel: ObservableObject {
       return false
     } catch {
       Logger.error("Failed to save subscription: \(error)")
-      errorMessage = "暂时无法保存订阅，请稍后重试。"
+      guard canPublishLoadResult(from: snapshot) else { return false }
+      if (error as? APIError)?.isUnconfirmedWrite == true, !isSaved, currentCreatedSubscriptionReceipt() != nil {
+        createdSubscriptionReceipt?.phase = .saveUnconfirmed
+      }
+      errorMessage = APIError.failureText(error, fallback: "暂时无法保存订阅，请稍后重试。")
       return false
     }
   }
@@ -702,7 +710,7 @@ class SubscribeSheetViewModel: ObservableObject {
   private func rollbackCreatedSubscriptionIfNeeded() async {
     guard !isRollingBackCreatedSubscription,
       !isSaved,
-      let receipt = currentCreatedSubscriptionReceipt(),
+      let receipt = currentCreatedSubscriptionReceipt(), receipt.phase != .saveUnconfirmed,
       apiService.canAccess(.subscribe)
     else {
       return
@@ -712,7 +720,7 @@ class SubscribeSheetViewModel: ObservableObject {
 
     do {
       // 还没认清的回执先读一遍：只删确认是本次新建的那条；原本就有的、试看订阅、读不到的都不删。
-      if !receipt.isClaimed {
+      if receipt.phase == .unclaimed {
         let row = try await apiService.fetchSubscriptionIfPresent(id: receipt.id)
         guard currentCreatedSubscriptionReceipt()?.id == receipt.id else { return }
         guard case .created = classify(row, receipt: receipt) else {

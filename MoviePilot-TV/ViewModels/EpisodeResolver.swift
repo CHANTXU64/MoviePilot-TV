@@ -322,7 +322,7 @@ final class EpisodeResolver {
         Logger.info("[Playback] 已叫“\(scan.serverName)”入库（\(Self.describe(scan.request))）")
       } catch {
         guard !(error is CancellationError), self.scope.canContinue else { return }
-        Logger.warning("[Playback] 叫“\(scan.serverName)”入库失败: \(PlaybackError.message(for: error))")
+        Logger.warning("[Playback] 媒体库扫描（\(scan.serverName)）：\(PlaybackError.message(for: error))")
       }
     }
   }

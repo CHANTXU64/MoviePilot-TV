@@ -480,7 +480,7 @@ final class PlaybackSession: Identifiable {
     do {
       try await connection.report(event, for: stream, positionSeconds: positionSeconds, isPaused: isPaused, tracks: tracks)
     } catch {
-      Logger.warning("[Playback] 播放状态上报失败: \(error.localizedDescription)")
+      Logger.warning("[Playback] 播放状态上报：\(error.localizedDescription)")
     }
   }
 

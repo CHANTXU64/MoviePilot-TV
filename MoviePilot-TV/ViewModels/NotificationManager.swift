@@ -94,6 +94,16 @@ class NotificationManager: ObservableObject {
         )
       }
       .store(in: &cancellables)
+
+    NotificationCenter.default.publisher(for: .sessionRecoveryBlocked)
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] _ in
+        self?.show(
+          message: "服务器要求跳转，已停止自动验证登录状态。请在设置的“连接”中核对服务器地址。如需修改，请退出登录后重新填写。",
+          type: .warning
+        )
+      }
+      .store(in: &cancellables)
   }
 
   func show(message: String, type: NotificationType = .info, duration: TimeInterval = 5) {

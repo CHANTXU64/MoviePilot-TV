@@ -342,7 +342,7 @@ nonisolated struct TopShelfRefreshClient: Sendable {
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue(cookieVault.cookieHeader(for: url), forHTTPHeaderField: "Cookie")
       }
-      let delegate = TopShelfImageRedirectDelegate(
+      let delegate = ImageRedirectDelegate(
         startedProtected: isProtected, baseURL: configuration.baseURL,
         token: token, cookieHeader: { [cookieVault] in cookieVault.cookieHeader(for: $0) })
       return try await TopShelfImageLoader.downloadTopShelfImage(
@@ -379,6 +379,7 @@ nonisolated private final class TopShelfAPIRedirectDelegate: NSObject, URLSessio
   private let baseURL: String
   private let token: String
   private let cookieVault: ResourceCookieVault
+  private let redirectLimit = APIRedirectLimit()
 
   init(baseURL: String, token: String, cookieVault: ResourceCookieVault) {
     self.baseURL = baseURL
@@ -391,7 +392,11 @@ nonisolated private final class TopShelfAPIRedirectDelegate: NSObject, URLSessio
     willPerformHTTPRedirection response: HTTPURLResponse,
     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
   ) {
-    guard let destination = request.url, isMoviePilotAPIURL(destination, baseURL: baseURL) else {
+    // 货架只发起读取，只跟随原端点的地址规范化，不能转到带副作用的 GET。
+    guard redirectLimit.claim(), let original = task.originalRequest?.url, let destination = request.url,
+      isMoviePilotAPIURL(destination, baseURL: baseURL),
+      isAPIAddressNormalization(from: original, to: destination)
+    else {
       completionHandler(nil)
       return
     }

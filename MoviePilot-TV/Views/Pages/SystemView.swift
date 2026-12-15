@@ -749,7 +749,7 @@ struct SystemView: View {
       SheetInfoTag(systemImage: AppSymbol.failure, text: text)
         // 图标读不出来，VoiceOver 要听到「刷新失败」；用完整原因，也不念行内的「·」。
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("刷新失败，\(failure.reasonText)，\(failure.recoveryText)")
+        .accessibilityLabel("刷新失败。\(failure.reasonSentence)\(failure.recoveryText)")
     } else {
       EmptyView()
     }
@@ -760,7 +760,7 @@ struct SystemView: View {
     guard case .failed(let failure) = viewModel.refreshOutcome else {
       return "重新获取登录凭据，解决服务器重启或登录失效；结果会显示在这一行右侧。"
     }
-    return "上次刷新登录凭据失败：\(failure.reasonText)。\(failure.guidance)"
+    return "上次刷新登录凭据失败。\(failure.reasonSentence)\(failure.guidance)"
   }
 
   /// VoiceOver 读不到左侧预览栏，下一步要放进提示里。

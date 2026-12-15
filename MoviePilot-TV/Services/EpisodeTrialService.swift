@@ -412,12 +412,14 @@ final class EpisodeTrialService: ObservableObject {
     }
     guard !isTornDown else { return .failed }
     guard let current = credentials.first(where: { $0.marker == marker }) else { return .done }
+    if current.blockedWrite != nil { return .blocked }
     return current.cancelRequested ? .pending : .failed
   }
 
   private func requestCancel(marker: String) async -> EpisodeTrialProgress {
     guard var credential = credentials.first(where: { $0.marker == marker }) else { return Self.cancelled }
     credential.cancelRequested = true
+    credential.blockedWrite = nil
     do { try store(credential) } catch { return Self.interrupted }
     cancelOrganizeCheck(credential.target.episodeKey)
     progress[credential.target.episodeKey] = .cancelling
@@ -705,19 +707,25 @@ final class EpisodeTrialService: ObservableObject {
       try operation.check()
     } catch {
       guard !(error is CancellationError), (try? operation.check()) != nil else { return Self.interrupted }
-      result = report(error)
+      result = report(error, for: request.key)
     }
     progress[request.key] = result
     return result
   }
 
-  /// 记下失败的具体原因。服务自己判定的失败照原样显示；请求失败等其他原因只记日志，显示「暂时无法确认」，下次接着查。
-  private func report(_ error: Error) -> EpisodeTrialProgress {
+  /// 优先显示业务或跳转拒绝的原因，临时查询失败等下次对账。
+  private func report(_ error: Error, for key: String) -> EpisodeTrialProgress {
     if let failure = error as? Failure {
       Logger.warning("[试看] \(failure.message)")
       return .unavailable(failure.message)
     }
     Logger.error("[试看] 查询或推进试看失败：\(error.localizedDescription)")
+    if let blocked = credentials.first(where: { $0.target.episodeKey == key })?.blockedWrite {
+      return .unavailable(blocked.message)
+    }
+    if let error = error as? APIError, error.configurationFailure != nil {
+      return .unavailable(error.localizedDescription)
+    }
     return Self.unconfirmedQuery
   }
 
@@ -785,6 +793,10 @@ final class EpisodeTrialService: ObservableObject {
         credential.target = request.target
         try store(credential)
       }
+      // 主动重试只放行本次核对。认领到订阅或再次创建时才持久化，读取失败仍保留原拦截状态。
+      if mayCreate, credential.blockedWrite == .create {
+        credential.blockedWrite = nil
+      }
       switch try await drive(credential, operation: operation) {
       case .unconfirmed:
         // 创建没确认：再按「试看」时沿用同一个标记，不论哪次请求落了库，订阅上都是同一个标记。
@@ -792,6 +804,7 @@ final class EpisodeTrialService: ObservableObject {
         if mayCreate {
           reusableMarker = credential.marker
         } else if credential.target.episodeKey == key {
+          if let blocked = credential.blockedWrite { return .unavailable(blocked.message) }
           return .submissionUnconfirmed
         }
       case .inProgress(let current):
@@ -940,6 +953,30 @@ final class EpisodeTrialService: ObservableObject {
     observations[request.key]?.downloadSeen = true
   }
 
+  /// 各阶段只在写请求被拦截时暂停推进。读回失败仍可按服务器现状继续核对。
+  /// 允许丢失回执的操作保留原来的恢复方式，取消和配置错误不走这条路径。
+  private func write<T>(
+    _ step: EpisodeTrialCredential.Write, for credential: EpisodeTrialCredential,
+    operation: Operation, unconfirmed: T? = nil, _ request: () async throws -> T
+  ) async throws -> T {
+    do {
+      return try await request()
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      try operation.check()
+      if (error as? APIError)?.configurationFailure != nil {
+        var blocked = credential
+        blocked.blockedWrite = step
+        try store(blocked)
+        throw error
+      }
+      guard let unconfirmed else { throw error }
+      Logger.warning("[试看] \(step.rawValue) 回执未确认，稍后核对订阅")
+      return unconfirmed
+    }
+  }
+
   private func create(
     _ request: EpisodeTrialRequest, marker: String?, operation: Operation
   ) async throws -> EpisodeTrialProgress {
@@ -949,11 +986,10 @@ final class EpisodeTrialService: ObservableObject {
     var credential = EpisodeTrialCredential(
       marker: marker ?? EpisodeTrialTemporarySubscription.makeMarker(at: now()), target: request.target, owner: owner)
     try store(credential)
-    let receipt =
-      await attempt("创建试看订阅") {
-        try await operation.api.createEpisodeTrialSubscription(
-          EpisodeTrialCreateSubscription(request: request, marker: credential.marker))
-      } ?? .unconfirmed
+    let receipt = try await write(.create, for: credential, operation: operation, unconfirmed: .unconfirmed) {
+      try await operation.api.createEpisodeTrialSubscription(
+        EpisodeTrialCreateSubscription(request: request, marker: credential.marker))
+    }
     try operation.check()
     switch receipt {
     case .rejected:
@@ -996,9 +1032,9 @@ final class EpisodeTrialService: ObservableObject {
       return current
     } catch {
       guard !(error is CancellationError), (try? operation.check()) != nil else { return Self.interrupted }
-      let reported = report(error)
-      // 请求失败时后台接着重试，不把页面上的进度换成「暂时无法确认」；服务自己判定的失败照实显示。
-      if error is Failure { progress[key] = reported }
+      let reported = report(error, for: key)
+      // 临时查询失败保留已有进度，明确的配置或业务问题要让用户看见。
+      if reported != Self.unconfirmedQuery { progress[key] = reported }
       return progress[key] ?? reported
     }
   }
@@ -1024,6 +1060,8 @@ final class EpisodeTrialService: ObservableObject {
             .id, id > 0
         else { return .unconfirmed }
         credential.subscriptionID = id
+        // 创建回执被拦截后认领到订阅，保留手动取消入口，不自动开始写规则。
+        if credential.blockedWrite == .create { credential.blockedWrite = .prepare }
         // 认领后由后台对账接着推进和收尾，不靠页面一直开着。
         try store(credential)
       }
@@ -1059,12 +1097,17 @@ final class EpisodeTrialService: ObservableObject {
       try remove(credential)
       return .ended(conclude(credential.target.episodeKey, Self.released))
     }
-    if credential.cancelRequested || credential.failure != nil {
-      return try await cancel(credential, row: row, operation: operation)
-    }
+    // 列表可能晚于补搜回执更新。未见批次时既不重提，也不删除可能仍在排队的订阅。
     if credential.batchID == nil, let batchID = Self.manualBatch(of: row) {
       credential.batchID = batchID
+      if credential.blockedWrite == .search { credential.blockedWrite = nil }
       try store(credential)
+    }
+    if let blocked = credential.blockedWrite {
+      return .inProgress(.unavailable(blocked.message))
+    }
+    if credential.cancelRequested || credential.failure != nil {
+      return try await cancel(credential, operation: operation)
     }
     if credential.batchID == nil {
       return try await submitSearch(credential, row: row, operation: operation)
@@ -1097,8 +1140,18 @@ final class EpisodeTrialService: ObservableObject {
       return .inProgress(.unavailable(EpisodeTrialAvailability.requirementMessage))
     }
     // 回执丢了时列表上也看不到手动搜索，就再发一次；MoviePilot 对同一条订阅的搜索会排队，不会并行。
-    let receipt =
-      await attempt("试看补搜") { try await operation.api.searchEpisodeTrialSubscription(id: id) } ?? .unconfirmed
+    let receipt: EpisodeTrialSearchReceipt
+    do {
+      receipt = try await write(.search, for: credential, operation: operation, unconfirmed: .unconfirmed) {
+        try await operation.api.searchEpisodeTrialSubscription(id: id)
+      }
+    } catch APIError.untrustedRedirect {
+      // 从已持久化的状态恢复，中途退出或查询失败也不能再次补搜。
+      guard let blocked = self.credential(forSeason: credential.target.seasonKey),
+        blocked.marker == credential.marker, blocked.blockedWrite == .search
+      else { throw CancellationError() }
+      return try await drive(blocked, operation: operation)
+    }
     try operation.check()
     switch receipt {
     case .scheduled(let batchID):
@@ -1148,7 +1201,9 @@ final class EpisodeTrialService: ObservableObject {
     }
     var paused = row
     if row.state != "S" {
-      let result = try await operation.api.updateSubscriptionStatus(id: id, state: "S")
+      let result = try await write(.prepare, for: credential, operation: operation) {
+        try await operation.api.updateSubscriptionStatus(id: id, state: "S")
+      }
       try operation.check()
       guard result.success else {
         throw Failure(
@@ -1209,7 +1264,9 @@ final class EpisodeTrialService: ObservableObject {
     credential.fingerprints = [try EpisodeTrialTemporarySubscription.fingerprint(draft)]
     try store(credential)
 
-    let result = try await operation.api.saveSubscription(original: paused, draft: draft)
+    let result = try await write(.prepare, for: credential, operation: operation) {
+      try await operation.api.saveSubscription(original: paused, draft: draft)
+    }
     try operation.check()
     guard result.success else {
       throw Failure(
@@ -1237,17 +1294,18 @@ final class EpisodeTrialService: ObservableObject {
   /// 用户取消或永久失败后的收尾：请求停止这次搜索，查到批次已结束才删订阅；没结束时保持「取消中」，下次对账接着查。
   /// MoviePilot 已经没有这次搜索的记录时不再等，删掉订阅，按下载记录看有没有提交过下载。
   private func cancel(
-    _ credential: EpisodeTrialCredential, row: Subscribe, operation: Operation
+    _ credential: EpisodeTrialCredential, operation: Operation
   ) async throws -> Driven {
     let outcome = credential.failure.map { EpisodeTrialProgress.concluded(.failed($0)) } ?? Self.cancelled
-    // 回执和订阅行上都没有批次，就是补搜没被受理：MoviePilot 先把搜索任务入库才回执，订阅行显示最近一次任务。
-    // 请求还在服务器上没处理完的话，删掉订阅后那次搜索在提交下载前查不到订阅，会自己放弃。
-    guard let batchID = credential.batchID ?? Self.manualBatch(of: row) else {
+    // 用户明确取消或准备阶段已经失败，且回执和订阅行上都没有可停止的批次。
+    guard let batchID = credential.batchID else {
       return try await finish(credential, batch: nil, outcome: outcome, operation: operation)
     }
     var batch = try await searchBatch(batchID, operation: operation)
     if let current = batch, !current.isFinished {
-      _ = await attempt("停止试看搜索") { try await operation.api.cancelEpisodeTrialBatch(id: batchID) }
+      _ = try await write(.cancel, for: credential, operation: operation, unconfirmed: false) {
+        try await operation.api.cancelEpisodeTrialBatch(id: batchID)
+      }
       try operation.check()
       batch = try await searchBatch(batchID, operation: operation)
     }
@@ -1272,7 +1330,10 @@ final class EpisodeTrialService: ObservableObject {
       try remove(credential)
       return .ended(conclude(key, Self.released))
     }
-    guard try await operation.api.deleteSubscription(id: id) else {
+    let deleted = try await write(.delete, for: credential, operation: operation) {
+      try await operation.api.deleteSubscription(id: id)
+    }
+    guard deleted else {
       throw Failure(message: "试看订阅暂时没删掉，稍后会再试", isPermanent: false)
     }
     try operation.check()

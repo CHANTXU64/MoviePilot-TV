@@ -43,7 +43,8 @@ class LoginViewModel: ObservableObject {
       _ = try await apiService.login(
         username: username,
         password: password,
-        serverURL: serverURL
+        serverURL: serverURL,
+        fromLoginPage: true
       )
       showsMFAUnsupportedNotice = false
       return true

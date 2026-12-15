@@ -2680,6 +2680,9 @@ class MediaDetailViewModel: ObservableObject {
 
   /// 取消订阅状态标记
   @Published var isUnsubscribing = false
+  /// 上一次取消订阅失败的具体原因。跳转被拒绝时要让用户去改服务器地址或反向代理，
+  /// 不能只给一句通用失败提示；其余错误保持通用提示。
+  @Published private(set) var unsubscribeFailureMessage: String?
 
   /// 预加载任务引用（由 View 注入，共享识别结果和订阅状态）
   var preloadTask: MediaPreloadTask?
@@ -2725,6 +2728,7 @@ class MediaDetailViewModel: ObservableObject {
     let snapshot = confirmation?.snapshot ?? apiService.sessionSnapshot()
     guard apiService.canAccess(.subscribe), apiService.isSessionUnchanged(from: snapshot),
       !isUnsubscribing else { return false }
+    unsubscribeFailureMessage = nil
     isUnsubscribing = true
     defer { isUnsubscribing = false }
 
@@ -2737,6 +2741,7 @@ class MediaDetailViewModel: ObservableObject {
         return false
       } catch {
         Logger.error("[MediaDetailViewModel] 取消订阅失败: \(error)")
+        unsubscribeFailureMessage = APIError.failureText(error, fallback: SubscriptionCancelConfirmation.failureMessage)
         return false
       }
     } else {
@@ -2872,6 +2877,7 @@ class MediaDetailViewModel: ObservableObject {
       return false
     } catch {
       Logger.error("[MediaDetailViewModel] 取消订阅失败: \(error)")
+      unsubscribeFailureMessage = APIError.failureText(error, fallback: SubscriptionCancelConfirmation.failureMessage)
       return false
     }
   }

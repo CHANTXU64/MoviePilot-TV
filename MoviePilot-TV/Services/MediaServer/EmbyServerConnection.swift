@@ -247,7 +247,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
         try await report(
           .stopped, for: ending.stream, positionSeconds: ending.positionSeconds, isPaused: true, tracks: ending.tracks)
       } catch {
-        Logger.warning("[Playback] 播放状态上报失败: \(error.localizedDescription)")
+        Logger.warning("[Playback] 播放状态上报：\(error.localizedDescription)")
       }
     }
     await saveProgress(ending.stream, progress: ending.progress)
@@ -258,7 +258,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     do {
       try await writeProgress(progress)
     } catch {
-      Logger.warning("[Playback] 保存观看进度失败: \(error.localizedDescription)")
+      Logger.warning("[Playback] 保存观看进度：\(error.localizedDescription)")
     }
   }
 
