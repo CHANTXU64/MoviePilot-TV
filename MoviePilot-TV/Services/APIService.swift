@@ -1313,13 +1313,19 @@ class APIService: ObservableObject {
         requireCurrentLease: true
       )
     } catch APIError.authenticationChallenge(let statusCode, let message) {
-      try await recoverSessionAfterAuthenticationChallenge(
+      switch try await recoverSessionAfterAuthenticationChallenge(
         lease,
         endpoint: endpoint,
         statusCode: statusCode,
         message: message
-      )
-      throw CancellationError()
+      ) {
+      case .endpointRejected(let statusCode, let message):
+        throw APIError.authenticationChallenge(statusCode: statusCode, message: message)
+      case .unresolved(let error):
+        throw error
+      case .sessionReplaced:
+        throw CancellationError()
+      }
     }
   }
 
@@ -1335,17 +1341,27 @@ class APIService: ObservableObject {
     if case .blocked(let failure) = authenticationRetry { throw APIError.untrustedRedirect(failure) }
   }
 
+  /// 认证恢复的结论。调用方据此决定原请求如何收尾，不用错误类型的形状反推过程。
+  private enum SessionRecoveryOutcome {
+    /// 已重登或已转为重新登录：原请求不再交付结果。
+    case sessionReplaced
+    /// 探测证明会话有效，本端点仍拒绝；403 由 `confirmedForbidden` 单独抛出。
+    case endpointRejected(statusCode: Int, message: String?)
+    /// 探测无法定论：错误原样交回调用方，后台按退避重试。
+    case unresolved(Error)
+  }
+
   private func recoverSessionAfterAuthenticationChallenge(
     _ lease: APIServiceSessionLease,
     endpoint: String,
     statusCode: Int,
     message: String?
-  ) async throws {
+  ) async throws -> SessionRecoveryOutcome {
     try validateAutomaticRecovery(lease)
     if endpoint == "/user/current" {
       guard Self.isDefinitiveCurrentUserRejection(statusCode: statusCode, message: message) else {
         recordAmbiguousAuthenticationChallenge(forEpoch: lease.epoch)
-        throw APIError.authenticationChallenge(statusCode: statusCode, message: message)
+        return .endpointRejected(statusCode: statusCode, message: message)
       }
     } else {
       let probe = await probeCurrentUser(using: lease)
@@ -1354,22 +1370,22 @@ class APIService: ObservableObject {
       case .valid(let recoveredUser):
         resetAuthenticationRecoveryState()
         guard let accessToken = lease.token, !accessToken.isEmpty else {
-          throw APIError.authenticationChallenge(statusCode: statusCode, message: message)
+          return .endpointRejected(statusCode: statusCode, message: message)
         }
         applyRecoveredCurrentUser(recoveredUser, accessToken: accessToken)
         // `/user/current` 成功证明 token 仍有效，403 只能是业务权限拒绝；
-        // 401 仍按认证挑战保留，避免把未知端点行为误判成权限结论。
+        // 401 交回调用方按端点语义收尾，避免把未知端点行为误判成权限结论。
         if statusCode == 403 {
           throw APIError.confirmedForbidden(statusCode: statusCode, message: message)
         }
-        throw APIError.authenticationChallenge(statusCode: statusCode, message: message)
+        return .endpointRejected(statusCode: statusCode, message: message)
       case .rejected:
         break
       case .unavailable(let error):
         // 无法完成权威校验时保持原会话；网络或服务恢复后可以重试，跳转拒绝则不再自动重试。
         handleAutomaticSessionRecoveryFailure(
           error, forEpoch: lease.epoch, countsAsAmbiguousChallenge: true)
-        throw error
+        return .unresolved(error)
       }
     }
 
@@ -1377,23 +1393,26 @@ class APIService: ObservableObject {
       !username.isEmpty, !password.isEmpty
     else {
       requireReauthentication(reason: .missingCredentials)
-      return
+      return .sessionReplaced
     }
 
     do {
       _ = try await login(username: username, password: password, serverURL: lease.baseURL)
+      return .sessionReplaced
     } catch is CancellationError {
       throw CancellationError()
     } catch APIError.credentialsRejected {
       guard session.epoch == lease.epoch else { throw CancellationError() }
       requireReauthentication(reason: .credentialsRejected)
+      return .sessionReplaced
     } catch APIError.mfaUnsupported {
       guard session.epoch == lease.epoch else { throw CancellationError() }
       requireReauthentication(reason: .mfaUnsupported)
+      return .sessionReplaced
     } catch {
       // 断网、超时、服务端错误和未知响应都不是密码认证结论；跳转拒绝属于配置问题，不自动重试。
       handleAutomaticSessionRecoveryFailure(error, forEpoch: lease.epoch)
-      throw error
+      return .unresolved(error)
     }
   }
 
@@ -3437,19 +3456,24 @@ class APIService: ObservableObject {
           if isCandidateLoginActive(for: lease.epoch) { throw CancellationError() }
           // 401 可能只是资源 Cookie 过期而 Bearer 仍有效，403 可能是业务权限；
           // 两者都先由 `/user/current` 判定，不能直接当成登录失效。
-          do {
-            try await recoverSessionAfterAuthenticationChallenge(
-              lease,
-              endpoint: endpoint,
-              statusCode: response.statusCode,
-              message: Self.decodeErrorPayload(from: data)?.localizedMessage
-            )
-          } catch APIError.authenticationChallenge(401, _) {
-            // 401 尚未证明会话失效：资源凭据过期与探测无定论都落到这里，沿用既有文案。
+          switch try await recoverSessionAfterAuthenticationChallenge(
+            lease,
+            endpoint: endpoint,
+            statusCode: response.statusCode,
+            message: Self.decodeErrorPayload(from: data)?.localizedMessage
+          ) {
+          case .endpointRejected(401, _):
+            // 探测证明 Bearer 仍有效，401 只是资源凭据这一路被拒：沿用既有「登录已失效」文案。
+            // 探测无定论的 401 走上面的 .unresolved，不再落进这里。
             throw APIError.unauthorized
+          case .endpointRejected(let statusCode, let message):
+            throw APIError.authenticationChallenge(statusCode: statusCode, message: message)
+          case .unresolved(let error):
+            throw error
+          case .sessionReplaced:
+            // 会话已重登或转为重新登录，本次流不再交付事件。
+            throw CancellationError()
           }
-          // 会话已重登或转为重新登录，本次流不再交付事件。
-          throw CancellationError()
         }
         throw Self.serverMessageError(statusCode: response.statusCode, data: data)
       }

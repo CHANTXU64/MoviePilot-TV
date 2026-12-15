@@ -265,6 +265,47 @@ extension SystemSessionBehaviorTests {
     XCTAssertFalse(paths.contains("/api/v1/login/access-token"))
   }
 
+  /// 探测拿到无法归类的 401 时不能当成登录失效：开流交回原始认证错误，交给后台重试。
+  /// 方案 2.5：探测暂时不可用不把原 401 当登出结论，也不在这条路径上重登。
+  func testSearchStreamUnresolvedProbeKeepsAuthenticationError() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
+
+    await SessionRefreshURLProtocol.stub.reset()
+    await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/search/title")
+    // 文案不在 isDefinitiveCurrentUserRejection 名单里：这次探测只能算无定论。
+    await SessionRefreshURLProtocol.stub.setCurrentUserFailure(
+      statusCode: 401, json: #"{"detail":"boom"}"#)
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    let user = sessionToken(userId: 1, accessToken: "valid-token", userName: "account-a")
+    service.replaceSessionForTesting(
+      baseURL: "https://session-refresh-tests.local",
+      token: user.access_token,
+      currentUser: user
+    )
+    service.setStoredCredentialsForTesting(username: "account-a", password: "password")
+
+    do {
+      for try await _ in service.searchTitleStream(keyword: "a", sites: nil) {
+        XCTFail("认证失败不能交付事件")
+      }
+      XCTFail("Expected the probe's authentication challenge")
+    } catch APIError.authenticationChallenge(let statusCode, let message) {
+      XCTAssertEqual(statusCode, 401)
+      XCTAssertEqual(message, "boom", "无定论的 401 要带回服务端文案，不能退化成状态码")
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    XCTAssertEqual(service.token, "valid-token", "探测无定论不能清掉会话")
+    XCTAssertNil(service.loginDraft)
+    let paths = await SessionRefreshURLProtocol.stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1)
+    XCTAssertFalse(paths.contains("/api/v1/login/access-token"), "无定论不能直接重登")
+  }
+
   /// 搜索流走的是资源 Cookie 鉴权，401 必须和普通请求一样先探测再重登，且不能自己重放搜索。
   func testSearchStreamUnauthorizedRecoversSessionWithoutReplayingTheSearch() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
