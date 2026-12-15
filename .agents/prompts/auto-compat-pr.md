@@ -76,16 +76,16 @@ git -C "$WT" clean -fd
 
 ## 5. 逐项审批
 
-先清掉上一轮留下的 `/tmp/mp-tv-auto-compat-<tag>-item*.md`，再列出待审批项，写进 `/tmp/mp-tv-auto-compat-<tag>-items.md`：
+先清掉上一轮留下的 `/tmp/mp-tv-auto-compat-<tag>-item*.md` 和 `/tmp/mp-tv-auto-compat-<tag>-released.md`，再列出待审批项，写进 `/tmp/mp-tv-auto-compat-<tag>-items.md`：
 
 - 契约日志里的每条 failure 和 review。同一处上游 schema 改动引起的合并成一项，写全涉及的接口和字段路径。
-- `--diff-baseline` 里删掉的每个路径和 schema。删掉的 schema 连同它列出的旧基线引用路径一起抄上。
+- `--diff-baseline` 里删掉的每个路径和 schema。删掉的 schema 连同它列出的旧基线引用路径一起抄上；打印了“旧基线存在未解析 $ref”那行注意时，原样抄进每个删 schema 的项。
 - OpenAPI 顶层 `security` 的变化。
 - 读提交时看到的、可能碰到 TV 已用接口或行为的变化：登录与 401/403、权限、订阅身份与写回、整理与存储、下载、SSE 与分页、媒体服务器、图片代理。拿不准算不算的，也列上。
 
 每项写编号、原始证据（日志原文、diff 片段、上游提交哈希）和涉及的接口。**不写你的判断。** 一项都没有就直接进第 6 步。合并后超过 15 项，说明这是大版本，不逐项审批，写报告交给用户。
 
-每项开一个**新的**子代理，让它读 `.agents/prompts/auto-compat-item-approval.md` 并照做。交给它：worktree 路径、`../MoviePilot` 和 `../MoviePilot-Frontend`、后端与 Web 的核对范围、已发布标签 `v<MARKETING_VERSION>`（读 `Configuration/Base.xcconfig`）、这一项的原文。不要附你的看法。每份输出原样存成 `/tmp/mp-tv-auto-compat-<tag>-item-<编号>.md`。
+每项开一个**新的**子代理，让它读 `.agents/prompts/auto-compat-item-approval.md` 并照做。交给它：worktree 路径、`../MoviePilot` 和 `../MoviePilot-Frontend`、后端与 Web 的核对范围、这一项的原文。不要附你的看法。每份输出原样存成 `/tmp/mp-tv-auto-compat-<tag>-item-<编号>.md`。
 
 - 每项第一行都是 `APPROVAL: PASS`：进入第 6 步。
 - 任何一项是 `BLOCK` 或 `UNSURE`，或者第一行不合法：不登记，写报告结束，附上这些项的审批原文。不要自己反驳审批结论，也不要换子代理重审到通过为止。
@@ -110,7 +110,7 @@ git -C "$WT" clean -fd
 - `MoviePilot-TV-Tests/OpenAPI/OpenAPIContractOfflineTests.swift`：`baseline.version` 断言改为 `<tag>`。
 - `docs/upstream-openapi-manifest.json`：旧条目不动，按 `provenance-<tag>.json` 追加 `<tag>`（tag、commit、appVersion、sha256、pathCount、schemaCount），更新 `generatedAt`。不要用 `--write-manifest` 重建。
 - `docs/upstream-openapi-matrix.md`：矩阵表加 `<tag>` 一行（数字取自 `--diff-baseline`），同步顶部执行日期与版本计数、“路径只增不删”的版本区间（本轮有路径删除时如实改写）、底部基线版本号。`<prev>` 被前移时在顶部补一句：`<tag>` 行统计的是从 `<prev_recorded_commit>` 起的完整增量。
-- `compatibility.json`：这个文件合并后会直接下发给已安装的用户，所以看的是**已发布的那版 App**，不是 `main`。同时满足三条才把 `<tag>` 追加到当前 `MARKETING_VERSION` 对应的段：这一段已经有 `<prev>`；`origin` 上有标签 `v<MARKETING_VERSION>`；每项审批输出里“已发布版本”那一行都是同样不受影响，并且 `git log v<MARKETING_VERSION>..origin/main` 里没有专门为这次上游改动做的 TV 适配（有的话已发布版本还没带上）。判断不了就不改，并在 PR 里写明原因。
+- `compatibility.json`：这个文件合并后会直接下发给已安装的用户，所以看的是**已发布的那版 App**，不是 `main`。第 5 步的审批审的是 `main`，不能直接套用。当前 `MARKETING_VERSION`（读 `Configuration/Base.xcconfig`）对应的段已经有 `<prev>`、`origin` 上有标签 `v<MARKETING_VERSION>` 时，开一个**新的**子代理，按 `auto-compat-item-approval.md` 的「已发布版本审批」一节做，交给它第 5 步的清单和全部审批输出、核对范围、已发布标签，输出存成 `/tmp/mp-tv-auto-compat-<tag>-released.md`。第一行是 `APPROVAL: PASS` 才把 `<tag>` 追加到这一段。不是 `PASS`，或者前两条不满足，就不改这个文件，在 PR 里写明原因，登记照常继续。
 - `docs/frontend-update-todo.md`：只有清点出新的功能候选才写。
 
 ## 7. 验证
@@ -129,7 +129,7 @@ python3 scripts/test-tvos.py --full --runtime 27.2 --skip-top-shelf 2>&1 | tee "
 开一个**新的**子代理，让它读 `.agents/prompts/auto-compat-pr-reviewer.md` 并照做。交给它：
 
 - worktree 路径、`<prev>` → `<tag>`、后端与 Web 的核对范围（含 `<prev_recorded_commit>`，`<prev>` 前移时附 `<prev_remote_commit>`）；
-- `--diff-baseline` 的输出、`$CONTRACT_LOG`、待审批项清单和每项审批输出的路径；
+- `--diff-baseline` 的输出、`$CONTRACT_LOG`、待审批项清单、每项审批输出和已发布版本审批输出（做了的话）的路径；
 - 第 7 步的命令和 `$LOG`；
 - 拟用的 commit message 和 PR 正文。
 

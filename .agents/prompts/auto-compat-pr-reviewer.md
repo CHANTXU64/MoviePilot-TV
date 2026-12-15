@@ -21,9 +21,12 @@
 3. **审批没有漏交**：
    - 亲自读契约日志 `$CONTRACT_LOG`。日志缺失、不完整、目标版本不是 `<tag>`，或者它的修改时间晚于 worktree 里的 `openapi-baseline.json`（说明是刷新基线之后才跑的，什么都查不出来），判 `BLOCK`。
    - `--diff-baseline` 不用主代理给的输出，自己重跑：`git -C "$WT" show origin/main:MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json > /tmp/mp-tv-auto-compat-<tag>-old-baseline.json`（重定向进文件，不要打印），在主仓库运行 `python3 scripts/dump-upstream-openapi.py --diff-baseline <tag> --baseline /tmp/mp-tv-auto-compat-<tag>-old-baseline.json`，用完删掉临时文件。
-   - 日志里每条 failure、review，重跑结果里每个删掉的路径或 schema、顶层 `security` 变化，都要归到某个审批项下，而且那一项的审批输出第一行是 `APPROVAL: PASS`，正文有 TV 文件和行号。漏交的、审批里没有证据的，判 `FIX_BEFORE_PR`，列出要补交的内容。已经 `PASS` 的项不要重审；只有你拿得出具体证据证明某个 `PASS` 错了，才判 `BLOCK`。
+   - 日志里每条 failure、review，重跑结果里每个删掉的路径或 schema（含“未解析 $ref”那行注意）、顶层 `security` 变化，都要归到某个审批项下。漏交的判 `FIX_BEFORE_PR`，列出要补交的内容。
+   - 清单里**每个编号**，不管来自契约日志还是读提交时发现的语义变化，都要有对应的审批输出文件。第一行是 `APPROVAL: PASS`，证据符合审批规程：用到的写了文件、行号和调用链；没用到的写了搜过的目录、关键词、结果和看过的相关模型。没用到的项不要求字段行号。
+   - 有一项的输出第一行不是 `PASS`（主代理违反流程继续往下走了），判 `BLOCK`。缺输出文件，或者 `PASS` 了但证据不够，判 `FIX_BEFORE_PR`，要求补交审批。
+   - 已经 `PASS` 的项不要重审；只有你拿得出具体证据证明某个 `PASS` 错了，才判 `BLOCK`。
 4. **OpenAPI 看不出的语义变化**：亲自看上游 `<prev_recorded_commit>..<tag>` 和 `<prev_web_base>..<target_web>` 的关键 diff，重点看登录与 401/403 文案、权限、订阅身份与写回、整理与存储、下载、SSE 与分页、媒体服务器、图片代理。发现碰到 TV 已用接口、却不在审批清单里的变化，不要自己下结论，判 `FIX_BEFORE_PR` 要求补交审批。有确凿证据表明这次上游改动会让 TV 出错的，判 `BLOCK`。
-5. **`compatibility.json`**：改了的话，核实当前 `MARKETING_VERSION` 的段原本就有 `<prev>`、`origin` 上有标签 `v<MARKETING_VERSION>`，每项审批的“已发布版本”一行都是同样不受影响，并且 `git log v<MARKETING_VERSION>..origin/main` 里没有专门为这次上游改动做的 TV 适配。这个文件合并后会直接下发给已安装的用户，判断站不住就判 `BLOCK`。没改的，看 PR 是否写明了原因。
+5. **`compatibility.json`**：改了的话，核实当前 `MARKETING_VERSION` 的段原本就有 `<prev>`、`origin` 上有标签 `v<MARKETING_VERSION>`，并且有已发布版本审批的输出，第一行是 `APPROVAL: PASS`，做过“找发布以来删掉或改掉的 TV 调用”那一步。这个文件合并后会直接下发给已安装的用户，缺这份审批、不是 `PASS` 却改了，或者审批站不住，判 `BLOCK`。没改的，看 PR 是否写明了原因。
 6. **功能候选清点**：对照上游后端和配套 Web 的提交，大屏用户能看到的新增或变化能力是否都清点了。`docs/frontend-update-todo.md` 只新增了“功能候选”，没有混入“暂不跟进”或“必须修”。合理归为“暂不跟进”的 Web 管理能力不算问题。
 7. **文档与 PR 正文属实**：版本号、提交哈希、提交数、paths/schemas 数字、引用的 TV 文件和行号都是真的；`docs/backend-version-compatibility.md` 和 `docs/upstream-openapi-matrix.md` 两处的基线版本号都同步到了 `<tag>`；每个审批项都写进了文档和 PR，审批备注里的上游问题、权限或可见范围变化写进了 PR 结论的“需要你知道”；没有占位文字，没有把没跑的验证写成通过，描述和实际 diff 不矛盾。
 8. **验证确实跑过**：读 `$LOG`，确认 `test-tvos.py --full --runtime 27.2 --skip-top-shelf` 完整跑完、0 失败、能看到收尾输出；日志的修改时间晚于 worktree 里所有改动文件（返工后必须重跑过）。
