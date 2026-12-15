@@ -849,6 +849,33 @@ final class APIRequestRedirectTests: XCTestCase {
     XCTAssertEqual(requests.map { $0.url?.path }, ["/api/v1/subscribe", "/api/v1/subscribe/search/7"])
   }
 
+  func testConfirmedCancellationDistinguishesUnconfirmedWriteFromOrdinaryFailure() async throws {
+    let service = makeService()
+    defer { clearSession(service) }
+    service.replaceSessionForTesting(
+      baseURL: "https://redirect-tests.local", token: "session-token",
+      currentUser: makeToken(permissions: ["subscribe": true]))
+    let detail = MediaInfo(tmdb_id: 123458, title: "已有订阅", type: "电影")
+    let viewModel = MediaDetailViewModel(detail: detail, apiService: service)
+    let confirmation = MediaDetailViewModel.UnsubscribeConfirmation(
+      message: "是否取消订阅？", subscriptionID: 7, snapshot: service.sessionSnapshot())
+
+    APIRequestRedirectURLProtocol.setRedirects { $0.finalStatus = 303 }
+    let cancelled = await viewModel.cancelSubscription(confirmation: confirmation)
+    XCTAssertFalse(cancelled)
+    let warning = try XCTUnwrap(viewModel.unsubscribeFailureMessage)
+    XCTAssertTrue(warning.contains("操作可能已生效"))
+    XCTAssertFalse(warning.contains("请重试"))
+    let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+    XCTAssertEqual(requests.map(\.httpMethod), ["DELETE"])
+    XCTAssertEqual(requests.first?.url?.path, "/api/v1/subscribe/7")
+
+    APIRequestRedirectURLProtocol.setRedirects { $0.finalStatus = 400 }
+    let cancelledAgain = await viewModel.cancelSubscription(confirmation: confirmation)
+    XCTAssertFalse(cancelledAgain)
+    XCTAssertEqual(viewModel.unsubscribeFailureMessage, "取消订阅失败，请重试")
+  }
+
   /// 跨主机的 302 仍然提示检查服务器地址。
   func testMutationGetCrossHostRedirectKeepsDifferentOriginRefusal() async throws {
     APIRequestRedirectURLProtocol.setRedirects {

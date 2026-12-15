@@ -554,18 +554,22 @@ final class SystemViewDefaultStyleTests: XCTestCase {
   }
 
   @MainActor
-  func testSubscriptionCancellationFailureUsesGlobalNotification() throws {
+  func testSubscriptionCancellationFailureUsesGlobalNotificationInSource() throws {
     let subscriptionsSource = try Self.source(at: "MoviePilot-TV/Views/Pages/SubscriptionsView.swift")
     let detailSource = try Self.source(at: "MoviePilot-TV/Views/Pages/MediaDetailView.swift")
-    let failureMessage = SubscriptionCancelConfirmation.failureMessage
 
-    XCTAssertEqual(failureMessage, "取消订阅失败，请重试")
-    XCTAssertTrue(subscriptionsSource.contains("guard try await viewModel.deleteSubscribe(subscribe: item) else"))
-    XCTAssertTrue(subscriptionsSource.contains("message: SubscriptionCancelConfirmation.failureMessage"))
     XCTAssertTrue(
-      detailSource.contains("guard await viewModel.cancelSubscription(confirmation: confirmation) else")
-    )
-    XCTAssertTrue(detailSource.contains("message: SubscriptionCancelConfirmation.failureMessage"))
+      containsTokensInOrder(subscriptionsSource, [
+        "guard try await viewModel.deleteSubscribe(subscribe: item) else", "showUnsubscribeFailure()",
+        "showUnsubscribeFailure(error)", "private func showUnsubscribeFailure(",
+        "notificationManager.show(", "message: APIError.failureText(error, fallback: SubscriptionCancelConfirmation.failureMessage)",
+        "type: .error",
+      ]))
+    XCTAssertTrue(
+      containsTokensInOrder(detailSource, [
+        "guard await viewModel.cancelSubscription(confirmation: confirmation) else", "notificationManager.show(",
+        "message: viewModel.unsubscribeFailureMessage", "?? SubscriptionCancelConfirmation.failureMessage", "type: .error",
+      ]))
   }
 
   /// 除了 AppSymbol.swift，源码里不直接写 SF Symbols 图标名。只检查源码写法，不代表图标的实际显示。
