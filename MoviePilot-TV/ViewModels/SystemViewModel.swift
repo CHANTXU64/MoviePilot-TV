@@ -54,6 +54,9 @@ enum CredentialRefreshFailure: Equatable {
   /// 配置类失败：地址无效、服务器返回的内容不是登录结果、代理或地址配置挡住了登录请求。
   /// 同一个按钮再按一次不会得到不同结果，不能提示重试。
   case unretryable(String)
+  /// 服务器把请求重定向到了配置地址之外，本地拒绝跟随。行内只写「跳转被拒绝」，
+  /// 完整原因（含该填的地址）放左侧预览栏：那一栏放得下，行内会被中间截断。
+  case redirectRefused(String)
 
   /// 行内的服务端文案最多保留几个字。按钮行宽 780，左边是固定标题，右边还有失败图标和
   /// 「 · 按下重试」，再长就会被中间截断，出现两个省略号。
@@ -65,12 +68,14 @@ enum CredentialRefreshFailure: Equatable {
     case .rejected(let message):
       return message.count <= Self.inlineMessageLimit
         ? message : String(message.prefix(Self.inlineMessageLimit)) + "…"
+    case .redirectRefused:
+      return "跳转被拒绝"
     default:
       return reasonText
     }
   }
 
-  /// 完整原因，给左侧预览栏和 VoiceOver 用；只有服务端文案会比 `shortText` 长。
+  /// 完整原因，给左侧预览栏和 VoiceOver 用；服务端文案和跳转被拒的完整说明会比 `shortText` 长。
   var reasonText: String {
     switch self {
     case .unreachable:
@@ -89,7 +94,7 @@ enum CredentialRefreshFailure: Equatable {
       return "登录已失效"
     case .rateLimited:
       return "请求频繁"
-    case .rejected(let message), .unretryable(let message):
+    case .rejected(let message), .unretryable(let message), .redirectRefused(let message):
       return message
     }
   }
@@ -101,7 +106,8 @@ enum CredentialRefreshFailure: Equatable {
     switch self {
     case .unreachable, .timedOut, .serverUnavailable, .rejected, .rateLimited:
       return true
-    case .credentialsRejected, .mfaRequired, .noStoredCredentials, .sessionExpired, .unretryable:
+    case .credentialsRejected, .mfaRequired, .noStoredCredentials, .sessionExpired, .unretryable,
+      .redirectRefused:
       return false
     }
   }
@@ -116,7 +122,7 @@ enum CredentialRefreshFailure: Equatable {
       return "稍后再试"
     case .credentialsRejected, .mfaRequired, .noStoredCredentials, .sessionExpired:
       return "请重新登录"
-    case .unretryable:
+    case .unretryable, .redirectRefused:
       return "检查服务器或代理"
     case .unreachable, .timedOut, .serverUnavailable, .rejected:
       return "按下重试"
@@ -125,7 +131,7 @@ enum CredentialRefreshFailure: Equatable {
 
   init(error: Error) {
     guard let apiError = error as? APIError else {
-      // 非 APIError 要先认解码失败：`APIService.login` 直接 `JSONDecoder().decode`，
+      // 非 APIError 要先认解码失败：其他接口仍有直接 `JSONDecoder().decode` 的路径，
       // 200 但结构不对时抛的是裸 `DecodingError`，报成「无法连接服务器」会把人引向网络。
       if error is DecodingError {
         self = .unretryable("服务器返回异常")
@@ -187,6 +193,9 @@ enum CredentialRefreshFailure: Equatable {
       self = .unretryable("服务器地址无效")
     case .decodingError:
       self = .unretryable("服务器返回异常")
+    case .untrustedRedirect(let refusal):
+      // 地址被反向代理或子域映射跳到了别处：只能改服务器地址，重试和重新登录都不会变。
+      self = .redirectRefused(APIError.untrustedRedirectText(refusal))
     case .backendVersionUnavailable:
       // 版本读取会随会话恢复重试，保留可重试语义。
       self = .rejected("MoviePilot 版本未知")
@@ -219,6 +228,8 @@ enum CredentialRefreshFailure: Equatable {
       return "本机保存的用户名或密码无法使用，退出登录后重新输入。"
     case .sessionExpired:
       return "退出登录后重新登录。"
+    case .redirectRefused:
+      return "服务器把请求跳转到了别处，改好服务器地址后再刷新登录凭据。"
     case .unretryable:
       return "再按一次不会改变结果，请检查服务器地址或反向代理配置。"
     }
@@ -768,6 +779,8 @@ class SystemViewModel: ObservableObject {
         return "invalidURL"
       case .decodingError:
         return "decodingError"
+      case .untrustedRedirect:
+        return "untrustedRedirect"
       case .credentialsRejected:
         return "credentialsRejected"
       case .mfaUnsupported:

@@ -578,10 +578,9 @@ class ReorganizeViewModel: ObservableObject {
       return false
     } catch {
       Logger.error("Failed to reorganize: \(error)")
-      errorMessage =
-        acceptedCount > 0
-        ? "部分文件已提交整理，其余失败，请重试。"
-        : "整理没有开始，请稍后重试。"
+      errorMessage = APIError.failureText(
+        error, fallback: acceptedCount > 0 ? "部分文件已提交整理，其余失败，请重试。" : "整理没有开始，请稍后重试。",
+        prefix: acceptedCount > 0 ? "部分文件已提交整理。" : "")
       return false
     }
   }

@@ -279,7 +279,7 @@ class DownloadTaskViewModel: ObservableObject {
     } catch is CancellationError {
       return false
     } catch {
-      errorMessage = "暂停下载失败，请稍后重试。"
+      errorMessage = APIError.failureText(error, fallback: "暂停下载失败，请稍后重试。")
       Logger.error("Error stopping download: \(error)")
       return false
     }
@@ -300,7 +300,7 @@ class DownloadTaskViewModel: ObservableObject {
     } catch is CancellationError {
       return false
     } catch {
-      errorMessage = "启动下载失败，请稍后重试。"
+      errorMessage = APIError.failureText(error, fallback: "启动下载失败，请稍后重试。")
       Logger.error("Error starting download: \(error)")
       return false
     }
@@ -329,7 +329,7 @@ class DownloadTaskViewModel: ObservableObject {
     } catch is CancellationError {
       return
     } catch {
-      errorMessage = "删除下载失败，请稍后重试。"
+      errorMessage = APIError.failureText(error, fallback: "删除下载失败，请稍后重试。")
       Logger.error("Error deleting download: \(error)")
     }
   }

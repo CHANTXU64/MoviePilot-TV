@@ -244,7 +244,8 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
       .credentialsRejected, .decodingError, .mfaUnsupported:
       return true
     case .gatewayStatus, .networkError, .invalidURL, .backendVersionUnavailable, .unknown,
-      .credentialsUnavailable, .none:
+      .credentialsUnavailable, .untrustedRedirect, .none:
+      // 请求没拿到服务器结果（含跳转被本地拒绝、地址无效）：不能当成服务器已经处理完。
       return false
     }
   }

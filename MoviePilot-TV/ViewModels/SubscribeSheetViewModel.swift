@@ -320,9 +320,8 @@ class SubscribeSheetViewModel: ObservableObject {
       } catch {
         Logger.error("Failed to prepare a new subscription: \(error)")
         canRetryLoad = subscribe.id == nil || currentCreatedSubscriptionReceipt() != nil
-        loadErrorMessage = canRetryLoad
-          ? "订阅准备失败，请重试。"
-          : "订阅没有准备完成，请关闭后重新打开。"
+        loadErrorMessage = APIError.failureText(
+          error, fallback: canRetryLoad ? "订阅准备失败，请重试。" : "订阅没有准备完成，请关闭后重新打开。")
         return false
       }
     } else if !isNewSubscription, let state = episodeTrials.trialState(of: subscribe) {
@@ -566,9 +565,9 @@ class SubscribeSheetViewModel: ObservableObject {
     case .pending:
       canRetryLoad = true
       loadErrorMessage = EpisodeTrialHoldNotice.cancelPending
-    case .failed:
+    case .blocked, .failed:
       canRetryLoad = true
-      loadErrorMessage = EpisodeTrialHoldNotice.cancelFailure
+      loadErrorMessage = outcome.failureMessage
     }
   }
 
@@ -651,7 +650,8 @@ class SubscribeSheetViewModel: ObservableObject {
           return true
         } catch {
           Logger.error("Failed to resume saved subscription \(id): \(error)")
-          errorMessage = "订阅已保存，但暂时未能启用。你可以稍后在订阅页面重试。"
+          errorMessage = APIError.failureText(
+            error, fallback: "订阅已保存，但暂时未能启用。你可以稍后在订阅页面重试。", prefix: "订阅已保存。启用时")
           return true
         }
       }
@@ -671,7 +671,8 @@ class SubscribeSheetViewModel: ObservableObject {
         return true
       } catch {
         Logger.error("Failed to search saved subscription \(id): \(error)")
-        errorMessage = "订阅已保存，但没有开始搜索。你可以稍后手动搜索。"
+        errorMessage = APIError.failureText(
+          error, fallback: "订阅已保存，但没有开始搜索。你可以稍后手动搜索。", prefix: "订阅已保存。搜索时")
       }
       return true
     } catch APIError.backendVersionUnavailable {
@@ -681,7 +682,7 @@ class SubscribeSheetViewModel: ObservableObject {
       return false
     } catch {
       Logger.error("Failed to save subscription: \(error)")
-      errorMessage = "暂时无法保存订阅，请稍后重试。"
+      errorMessage = APIError.failureText(error, fallback: "暂时无法保存订阅，请稍后重试。")
       return false
     }
   }

@@ -566,7 +566,7 @@ class MediaPreloadTask: ObservableObject {
       return status >= 500 || status == 408 || status == 429
     case .invalidURL, .decodingError, .authenticationChallenge, .confirmedForbidden,
       .credentialsRejected, .mfaUnsupported, .credentialsUnavailable, .unauthorized,
-      .backendVersionUnavailable, .unknown:
+      .backendVersionUnavailable, .untrustedRedirect, .unknown:
       return false
     }
   }

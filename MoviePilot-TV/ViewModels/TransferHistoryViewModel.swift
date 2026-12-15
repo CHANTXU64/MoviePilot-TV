@@ -882,6 +882,8 @@ class TransferHistoryViewModel: ObservableObject {
           switch error {
           case APIError.serverMessage(let message), APIError.gatewayStatus(_, let message):
             self.errorMessage = message
+          case APIError.untrustedRedirect:
+            self.errorMessage = error.localizedDescription
           default:
             self.errorMessage = "AI 整理失败"
           }

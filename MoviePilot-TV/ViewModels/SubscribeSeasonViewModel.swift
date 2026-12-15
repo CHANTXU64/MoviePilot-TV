@@ -805,7 +805,7 @@ class SubscribeSeasonViewModel: ObservableObject {
     let sessionSnapshot = apiService.sessionSnapshot()
     let outcome = await apiService.sessionScope.episodeTrial.cancelTrial(subscriptionID: summary.id)
     guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
-    if outcome == .failed { errorMessage = EpisodeTrialHoldNotice.cancelFailure }
+    if let message = outcome.failureMessage { errorMessage = message }
     _ = try? await refreshSubscriptionSummaries(forceRefresh: true)
   }
 

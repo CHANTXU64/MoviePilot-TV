@@ -355,10 +355,11 @@ private struct SubscribeItemView: View {
 
   private func cancelEpisodeTrial() {
     Task {
-      switch await viewModel.cancelEpisodeTrial(subscribe: item) {
-      case .done: break
-      case .pending: notificationManager.show(message: EpisodeTrialHoldNotice.cancelPending, type: .info)
-      case .failed: notificationManager.show(message: EpisodeTrialHoldNotice.cancelFailure, type: .error)
+      let outcome = await viewModel.cancelEpisodeTrial(subscribe: item)
+      if let message = outcome.failureMessage {
+        notificationManager.show(message: message, type: .error)
+      } else if outcome == .pending {
+        notificationManager.show(message: EpisodeTrialHoldNotice.cancelPending, type: .info)
       }
     }
   }
@@ -430,7 +431,7 @@ private struct SubscribeItemView: View {
           return
         }
       } catch {
-        showRequestFailure()
+        showRequestFailure(error)
       }
     }
   }
@@ -447,7 +448,7 @@ private struct SubscribeItemView: View {
           return
         }
       } catch {
-        showRequestFailure()
+        showRequestFailure(error)
       }
     }
   }
@@ -461,7 +462,7 @@ private struct SubscribeItemView: View {
           return
         }
       } catch {
-        showRequestFailure()
+        showRequestFailure(error)
       }
     }
   }
@@ -476,16 +477,14 @@ private struct SubscribeItemView: View {
       } catch is CancellationError {
         return
       } catch {
-        showUnsubscribeFailure()
+        showUnsubscribeFailure(error)
       }
     }
   }
 
-  private func showUnsubscribeFailure() {
+  private func showUnsubscribeFailure(_ error: Error? = nil) {
     notificationManager.show(
-      message: SubscriptionCancelConfirmation.failureMessage,
-      type: .error
-    )
+      message: APIError.failureText(error, fallback: SubscriptionCancelConfirmation.failureMessage), type: .error)
   }
 
   private func showActionFailure(_ action: String, detail: String?) {
@@ -496,8 +495,8 @@ private struct SubscribeItemView: View {
     )
   }
 
-  private func showRequestFailure() {
-    notificationManager.show(message: "订阅请求失败，请稍后重试。", type: .error)
+  private func showRequestFailure(_ error: Error? = nil) {
+    notificationManager.show(message: APIError.failureText(error, fallback: "订阅请求失败，请稍后重试。"), type: .error)
   }
 
   // 辅助格式化函数

@@ -29,6 +29,15 @@ final class DoubanDirectTests: XCTestCase {
     XCTAssertEqual(DoubanDirectStubURLProtocol.calls.first?.method, "POST")
   }
 
+  func testDirectLookupFollowsHTTPRedirect() async throws {
+    DoubanDirectStubURLProtocol.setRedirect(
+      to: URL(string: "http://api.douban.com/next")!, status: 302)
+    DoubanDirectStubURLProtocol.enqueue(status: 200, body: #"{"id":"1292052"}"#)
+    let id = try await makeLookup(timeout: 1).doubanID(forIMDbID: "tt0111161")
+    XCTAssertEqual(id, "1292052")
+    XCTAssertEqual(DoubanDirectStubURLProtocol.calls.count, 2)
+  }
+
   /// 200 但 `id` 不是可用的豆瓣编号：结构认不出，抛错而不是当成「确认没有」写负缓存。
   func testUnreadableIDThrowsInsteadOfCachingMiss() async throws {
     DoubanDirectStubURLProtocol.enqueue(
@@ -215,9 +224,13 @@ final class DoubanDirectTests: XCTestCase {
 
   // MARK: - 辅助
 
-  private func makeLookup() -> DoubanDirectLookup {
+  private func makeLookup(timeout: TimeInterval? = nil) -> DoubanDirectLookup {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [DoubanDirectStubURLProtocol.self]
+    if let timeout {
+      configuration.timeoutIntervalForRequest = timeout
+      configuration.timeoutIntervalForResource = timeout
+    }
     let session = URLSession(configuration: configuration)
     return DoubanDirectLookup(session: session, apiKeys: ["key-one", "key-two"])
   }
@@ -237,6 +250,7 @@ private final class DoubanDirectStubURLProtocol: URLProtocol {
   nonisolated(unsafe) static var responses: [StubResponse] = []
   nonisolated(unsafe) static var transportError: URLError?
   nonisolated(unsafe) static var calls: [Call] = []
+  nonisolated(unsafe) private static var redirect: (target: URL, status: Int)?
 
   private static let lock = NSLock()
 
@@ -246,6 +260,7 @@ private final class DoubanDirectStubURLProtocol: URLProtocol {
     responses = []
     transportError = nil
     calls = []
+    redirect = nil
   }
 
   static func enqueue(status: Int, body: String) {
@@ -258,6 +273,18 @@ private final class DoubanDirectStubURLProtocol: URLProtocol {
     lock.lock()
     defer { lock.unlock() }
     transportError = error
+  }
+
+  static func setRedirect(to target: URL, status: Int) {
+    lock.lock()
+    defer { lock.unlock() }
+    redirect = (target, status)
+  }
+
+  private static func currentRedirect() -> (target: URL, status: Int)? {
+    lock.lock()
+    defer { lock.unlock() }
+    return redirect
   }
 
   private static func nextResponse() -> StubResponse? {
@@ -287,7 +314,22 @@ private final class DoubanDirectStubURLProtocol: URLProtocol {
       client?.urlProtocol(self, didFailWithError: error)
       return
     }
-    guard let url = request.url, let response = Self.nextResponse() else {
+    guard let url = request.url else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+      return
+    }
+    if let redirect = Self.currentRedirect(), url != redirect.target {
+      let http = HTTPURLResponse(
+        url: url,
+        statusCode: redirect.status,
+        httpVersion: nil,
+        headerFields: ["Location": redirect.target.absoluteString]
+      )!
+      client?.urlProtocol(
+        self, wasRedirectedTo: URLRequest(url: redirect.target), redirectResponse: http)
+      return
+    }
+    guard let response = Self.nextResponse() else {
       client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
       return
     }

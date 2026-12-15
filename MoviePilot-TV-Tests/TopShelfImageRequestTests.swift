@@ -79,20 +79,16 @@ final class TopShelfImageRequestTests: XCTestCase {
     XCTAssertNil(final.value(forHTTPHeaderField: "Cookie"))
   }
 
-  func testHTTPSRedirectToHTTPIsRejectedBeforeFinalReceiver() async throws {
+  func testHTTPSRedirectToHTTPDeliversImageWithoutMoviePilotCredentials() async throws {
     let service = makeService()
-
-    do {
-      _ = try await service.fetchTopShelfImageResource(
-        at: URL(
-          string: "https://image-test.local/api/v1/system/cache/image?case=downgrade"
-        )!
-      )
-      XCTFail("HTTPS 降级重定向不应成功")
-    } catch let error as TopShelfImageError {
-      XCTAssertEqual(error, .insecureRedirect)
-    }
-    XCTAssertNil(TopShelfImageURLProtocol.receivedRequest(named: "downgrade-final"))
+    _ = try await service.fetchRecommend(path: "seed-cookie")
+    let resource = try await service.fetchTopShelfImageResource(
+      at: URL(string: "https://image-test.local/api/v1/system/cache/image?case=downgrade")!)
+    XCTAssertEqual(resource.data, TopShelfTestArtwork.data)
+    let final = try XCTUnwrap(TopShelfImageURLProtocol.receivedRequest(named: "downgrade-final"))
+    XCTAssertEqual(final.url?.scheme, "http")
+    XCTAssertNil(final.value(forHTTPHeaderField: "Authorization"))
+    XCTAssertNil(final.value(forHTTPHeaderField: "Cookie"))
   }
 
   func testSuccessfulHTTPWithFakeImagePayloadIsRejected() async throws {

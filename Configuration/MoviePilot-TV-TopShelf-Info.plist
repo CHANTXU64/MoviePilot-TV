@@ -6,6 +6,13 @@
 	<string>$(APP_URL_SCHEME)</string>
 	<key>TopShelfAppGroupIdentifier</key>
 	<string>$(APP_GROUP_IDENTIFIER)</string>
+	<!-- 服务器地址由用户自填，可能是公网 http 域名：内网 IP 之外的明文地址也要能连。
+	     有意的取舍，代价是 API 凭据走明文时没有系统层保护。App 与 Top Shelf 扩展必须一致。 -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>

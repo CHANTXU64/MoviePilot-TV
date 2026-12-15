@@ -1103,8 +1103,8 @@ private struct EpisodeBrowser: View {
     Task { @MainActor in
       let outcome = await service.cancelTrial(subscriptionID: subscriptionID)
       cancellingTrials.remove(subscriptionID)
-      guard outcome == .failed, apiService.isSessionUnchanged(from: session) else { return }
-      notificationManager.show(message: EpisodeTrialHoldNotice.cancelFailure, type: .error)
+      guard let message = outcome.failureMessage, apiService.isSessionUnchanged(from: session) else { return }
+      notificationManager.show(message: message, type: .error)
     }
   }
 

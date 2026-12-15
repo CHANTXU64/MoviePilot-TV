@@ -858,6 +858,147 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testBatchRedirectWithoutExecutionStatusNeverRepeatsSearch() async throws {
+    backend.redirectSearch(afterQueueing: true, toBatch: true)
+    backend.omitExecutionStatusOnSearch()
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      _ = await service.refresh(request)
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 1)
+      XCTAssertFalse(backend.requestLog.contains("GET subscribe/execution/batches/\(FakeMoviePilot.batchID)"))
+      XCTAssertFalse(backend.mutations.contains("DELETE subscribe/81"))
+      backend.edit(81, "execution_status", ["source": "manual", "batch_id": FakeMoviePilot.batchID])
+      let recovered = await service.refresh(request)
+      XCTAssertEqual(recovered, .searching)
+      XCTAssertEqual(service.credentials.first?.batchID, FakeMoviePilot.batchID)
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 1)
+      backend.settleBatch("completed")
+      _ = await service.refresh(request)
+      XCTAssertEqual(backend.mutations.last, "DELETE subscribe/81", "确认搜索结束后正常收尾")
+    }
+  }
+
+  func testRedirectedCreateShowsConfigurationProblemWithoutAutomaticRetry() async throws {
+    backend.redirectWrite("POST subscribe")
+    try await withService { _, service, _, request in
+      let result = await service.start(request)
+      guard case .unavailable(let reason) = result else { return XCTFail("应说明创建被拦截") }
+      XCTAssertTrue(reason.contains("反向代理"))
+      let refreshed = await service.refresh(request)
+      XCTAssertEqual(refreshed, result)
+      XCTAssertEqual(backend.mutations, ["POST subscribe"])
+      backend.redirectWrite(nil)
+      let retried = await service.start(request)
+      XCTAssertEqual(retried, .searching)
+    }
+  }
+
+  func testRedirectedPreparationDoesNotRepeatOnRefreshOrRestart() async throws {
+    for action in ["PUT subscribe/status/81", "PUT subscribe"] {
+      backend.reset()
+      backend.redirectWrite(action)
+      try await withService { api, service, defaults, request in
+        let first = await service.start(request)
+        guard case .unavailable(let reason) = first else { return XCTFail("应说明暂停或写规则被拦截") }
+        XCTAssertTrue(reason.contains("反向代理"))
+        service.tearDown()
+        let sleeper = ScriptedSleeper(drive: [.proceed])
+        let resumed = EpisodeTrialService(api: api, defaults: defaults, sleep: sleeper.sleep) { _, _ in .notOnServer }
+        defer { resumed.tearDown() }
+        try await waitUntil { sleeper.driveCount >= 2 }
+        let refreshed = await resumed.refresh(request)
+        XCTAssertEqual(refreshed, first)
+        XCTAssertEqual(backend.mutations.filter { $0 == action }.count, 1)
+        XCTAssertFalse(backend.mutations.contains("POST subscribe/search/81"))
+        XCTAssertNotNil(backend.subscribe(81))
+        let cancelled = await resumed.cancelTrial(subscriptionID: 81)
+        XCTAssertEqual(cancelled, .done)
+        XCTAssertNil(backend.subscribe(81))
+      }
+    }
+  }
+
+  func testBlockedCancelAndDeleteRequireExplicitRetry() async throws {
+    for action in ["PUT subscribe/execution/batches/\(FakeMoviePilot.batchID)/cancel", "DELETE subscribe/81"] {
+      backend.reset()
+      backend.redirectWrite(action)
+      try await withService { _, service, _, request in
+        _ = await service.start(request)
+        if action.hasPrefix("DELETE") { backend.settleBatch("completed") }
+        let outcome = await service.cancelTrial(subscriptionID: 81)
+        XCTAssertEqual(outcome, .blocked, "跳转拦截不能显示成正在取消")
+        let refreshed = await service.refresh(request)
+        XCTAssertEqual(backend.mutations.filter { $0 == action }.count, 1)
+        XCTAssertEqual(service.trialState(of: try XCTUnwrap(backend.subscribe(81))), .active)
+        guard case .unavailable(let reason) = refreshed else { return XCTFail("应提示配置错误") }
+        let snapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+        let entry = EpisodeEntry(availability: .notOnServer, trial: snapshot, trialBlock: nil, canCancelTrial: true)
+        XCTAssertEqual(entry.cancellableSubscriptionID, 81)
+        XCTAssertEqual(entry.panel.detail, reason)
+        XCTAssertTrue(reason.contains("反向代理"))
+        backend.redirectWrite(nil)
+        backend.settleBatch("cancelled")
+        let retried = await service.cancelTrial(subscriptionID: 81)
+        XCTAssertEqual(retried, .done)
+        XCTAssertNil(backend.subscribe(81))
+      }
+    }
+  }
+
+  func testRedirectedSearchIsNotSubmittedAgainByBackgroundOrRefresh() async throws {
+    backend.redirectSearch(afterQueueing: false)
+    let sleeper = ScriptedSleeper(drive: [.proceed])
+    try await withService(sleep: sleeper.sleep) { _, service, _, request in
+      let first = await service.start(request)
+      try await waitUntil { sleeper.driveCount >= 2 }
+      _ = await service.refresh(request)
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 1)
+      guard case .unavailable(let reason) = first else { return XCTFail("应显示配置错误，实际为 \(first)") }
+      XCTAssertTrue(reason.contains("反向代理"))
+      XCTAssertFalse(backend.mutations.contains("DELETE subscribe/81"))
+      let cancelled = await service.cancelTrial(subscriptionID: 81)
+      XCTAssertEqual(cancelled, .done)
+      XCTAssertTrue(service.credentials.isEmpty)
+      XCTAssertNil(backend.subscribe(81))
+    }
+  }
+
+  func testRedirectedSearchRecoversAnAlreadyQueuedBatchWithoutResubmitting() async throws {
+    backend.redirectSearch(afterQueueing: true)
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      let progress = await service.refresh(request)
+      XCTAssertEqual(progress, .searching)
+      XCTAssertEqual(service.credentials.first?.batchID, FakeMoviePilot.batchID)
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 1)
+      XCTAssertFalse(backend.mutations.contains("DELETE subscribe/81"))
+    }
+  }
+
+  func testRedirectedSearchSurvivesRestartWhenFirstReconciliationFails() async throws {
+    backend.redirectSearch(afterQueueing: false, interruptReconciliation: true)
+    try await withService { api, service, defaults, request in
+      let interrupted = await service.start(request)
+      guard case .unavailable(let message) = interrupted else { return XCTFail("应保留跳转拒绝原因") }
+      XCTAssertTrue(message.contains("反向代理"))
+      XCTAssertEqual(service.credentials.first?.blockedWrite, .search)
+      XCTAssertNotNil(backend.subscribe(81), "没有核对成功不能删除")
+      service.tearDown()
+
+      let sleeper = ScriptedSleeper(drive: [.proceed])
+      let resumed = EpisodeTrialService(api: api, defaults: defaults, sleep: sleeper.sleep) { _, _ in .notOnServer }
+      defer { resumed.tearDown() }
+      try await waitUntil { resumed.progress[request.key] != nil }
+      guard case .unavailable(let reason) = resumed.progress[request.key] else {
+        return XCTFail("重启后应显示拦截原因")
+      }
+      XCTAssertTrue(reason.contains("反向代理"))
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 1)
+      XCTAssertNotNil(backend.subscribe(81))
+      XCTAssertFalse(backend.mutations.contains("DELETE subscribe/81"))
+    }
+  }
+
   func testUndeliveredSearchIsSentAgain() async throws {
     backend.loseSearchReceipt(afterQueueing: false)
     try await withService { _, service, _, request in
@@ -3350,7 +3491,10 @@ final class EpisodeTrialServiceTests: XCTestCase {
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
 
-    let api = APIService.isolatedTestingInstance()
+    let api = APIService.isolatedTestingInstance { configuration in
+      if FakeMoviePilot.shared.hasRedirect { configuration.timeoutIntervalForResource = 1 }
+      return APIService(sessionConfiguration: configuration)
+    }
     api.episodeTrialDownloadClientsCacheClock = downloadClientsCacheClock
     let token = Token(
       access_token: "trial-fixture", token_type: "bearer", super_user: FlexibleBool(superUser),
@@ -3511,6 +3655,14 @@ private final class EpisodeTrialURLProtocol: URLProtocol {
     let body: Data
     do {
       (status, body) = (200, try FakeMoviePilot.shared.respond(to: request))
+    } catch let redirect as FakeWriteRedirect {
+      let target = redirect.toBatch
+        ? URL(string: "https://episode-trial.local/api/v1/subscribe/execution/batches/\(FakeMoviePilot.batchID)")!
+        : url.appendingPathComponent("result")
+      let response = HTTPURLResponse(
+        url: url, statusCode: redirect.toBatch ? 303 : 302, httpVersion: nil, headerFields: ["Location": target.absoluteString])!
+      client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: response)
+      return
     } catch let error as FakeHTTPStatus {
       (status, body) = (error.code, (try? JSONSerialization.data(withJSONObject: ["detail": error.detail])) ?? Data())
     } catch {
@@ -3525,6 +3677,10 @@ private final class EpisodeTrialURLProtocol: URLProtocol {
   }
 
   override func stopLoading() {}
+}
+
+nonisolated private struct FakeWriteRedirect: Error {
+  var toBatch = false
 }
 
 /// 让替身返回一个 HTTP 错误状态，正文按 FastAPI 的 `detail` 格式。
@@ -3599,6 +3755,10 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   private var lateCreate: [String: Any]?
   /// 补搜回执：nil 正常；true 排上队后回执丢失；false 请求没送到。
   private var searchLoss: Bool?
+  private var searchRedirect: Bool?
+  private var redirectsToBatch = false
+  private var redirectedWrite: String?
+  private var interruptReconciliation = false
   private var searchRejected = false
   private var normalizesWrites = false
   private var failsReadBackAfterWrite = false
@@ -3699,6 +3859,10 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       createLandsLate = false
       lateCreate = nil
       searchLoss = nil
+      searchRedirect = nil
+      redirectsToBatch = false
+      redirectedWrite = nil
+      interruptReconciliation = false
       searchRejected = false
       normalizesWrites = false
       failsReadBackAfterWrite = false
@@ -3754,6 +3918,15 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   func loseCreateReceipt(afterStoring: Bool?) { lock.withLock { createLoss = afterStoring } }
   func landCreateLate() { lock.withLock { createLandsLate = true } }
   func loseSearchReceipt(afterQueueing: Bool?) { lock.withLock { searchLoss = afterQueueing } }
+  var hasRedirect: Bool { lock.withLock { searchRedirect != nil || redirectedWrite != nil } }
+  func redirectWrite(_ action: String?) { lock.withLock { redirectedWrite = action } }
+  func redirectSearch(afterQueueing: Bool, interruptReconciliation: Bool = false, toBatch: Bool = false) {
+    lock.withLock {
+      redirectsToBatch = toBatch
+      searchRedirect = afterQueueing
+      self.interruptReconciliation = interruptReconciliation
+    }
+  }
   func rejectSearch() { lock.withLock { searchRejected = true } }
   func normalizeWrites() { lock.withLock { normalizesWrites = true } }
   func failReadBackAfterWrite() { lock.withLock { failsReadBackAfterWrite = true } }
@@ -3911,6 +4084,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       totalRequests += 1
       allRequests.append("\(method) \(path)")
       if method != "GET" { requests.append("\(method) \(path)") }
+      if redirectedWrite == "\(method) \(path)" { throw FakeWriteRedirect() }
       let value = try respond(method: method, path: path, query: query, request: request)
       return try JSONSerialization.data(withJSONObject: value)
     }
@@ -3924,6 +4098,10 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
     switch (method, path) {
     case ("GET", "subscribe"):
       listReads += 1
+      if interruptReconciliation, requests.contains("POST subscribe/search/81") {
+        interruptReconciliation = false
+        throw URLError(.networkConnectionLost)
+      }
       return rows.keys.sorted().compactMap { rows[$0] }
     case ("POST", "subscribe"):
       return try create(try body(request))
@@ -4177,6 +4355,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   private func search(_ id: Int) throws -> Any {
     guard let row = rows[id] else { return ["success": false] }
     if searchRejected { return ["success": false, "message": "订阅不存在"] }
+    if searchRedirect == false { throw FakeWriteRedirect(toBatch: redirectsToBatch) }
     if searchLoss == false { throw URLError(.timedOut) }
     searchedRows.append(row)
     // 补搜先写进队列再回复：订阅行带上最新一次手动搜索的批次。
@@ -4184,6 +4363,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
     if !omitsExecutionStatusOnSearch {
       rows[id]?["execution_status"] = ["source": "manual", "batch_id": Self.batchID]
     }
+    if searchRedirect == true { throw FakeWriteRedirect(toBatch: redirectsToBatch) }
     if searchLoss == true { throw URLError(.networkConnectionLost) }
     // 和 MoviePilot 的回复一样：`batch_id` 是 `batch_ids` 的第一项。
     let batchID: Any = omitsBatchIDOnSearch ? NSNull() : Self.batchID

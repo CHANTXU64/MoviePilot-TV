@@ -33,6 +33,32 @@ final class MPImageWarmerTests: XCTestCase {
         imageCacheEnabled: true
       )
     )
+    XCTAssertTrue(
+      MPImageWarmer.isWarmable(
+        try XCTUnwrap(
+          URL(
+            string:
+              "http://192.168.1.10:3000/mp/api/v1/system/cache/image/?url=https%3A%2F%2Fimage.tmdb.org%2Fposter.jpg"
+          )
+        ),
+        baseURL: baseURL,
+        imageCacheEnabled: true
+      ),
+      "尾斜杠不能改变缓存图片端点的识别"
+    )
+    XCTAssertFalse(
+      MPImageWarmer.isWarmable(
+        try XCTUnwrap(
+          URL(
+            string:
+              "http://192.168.1.10:3000/mp/api%2Fv1/system/img/1?imgurl=https%3A%2F%2Flain.bgm.tv%2Fpic.jpg&cache=true"
+          )
+        ),
+        baseURL: baseURL,
+        imageCacheEnabled: true
+      ),
+      "编码斜杠不是路径分隔符，不能算作受保护的缓存路由"
+    )
 
     let rejectedURLs = [
       "https://image.tmdb.org/poster.jpg",
@@ -70,6 +96,8 @@ final class MPImageWarmerTests: XCTestCase {
 
     XCTAssertNil(configuration.urlCache)
     XCTAssertEqual(configuration.requestCachePolicy, .reloadIgnoringLocalCacheData)
+    XCTAssertFalse(configuration.httpShouldSetCookies)
+    XCTAssertNil(configuration.httpCookieStorage)
     XCTAssertEqual(
       configuration.httpMaximumConnectionsPerHost,
       defaults.httpMaximumConnectionsPerHost
@@ -84,8 +112,14 @@ final class MPImageWarmerTests: XCTestCase {
     let second = try XCTUnwrap(
       URL(string: "https://moviepilot.example.com/api/v1/system/cache/image?url=\(imageURL)")
     )
+    let trailingSlash = try XCTUnwrap(
+      URL(string: "https://moviepilot.example.com/api/v1/system/cache/image/?url=\(imageURL)")
+    )
 
     XCTAssertEqual(MPImageWarmer.warmKey(for: first), MPImageWarmer.warmKey(for: second))
+    XCTAssertEqual(
+      MPImageWarmer.warmKey(for: trailingSlash), MPImageWarmer.warmKey(for: second),
+      "尾斜杠不能改变缓存图片参数名的识别")
   }
 
   func testResponseBodyIsCancelledImmediately() throws {
@@ -108,6 +142,57 @@ final class MPImageWarmerTests: XCTestCase {
     }
 
     XCTAssertEqual(disposition, .cancel)
+  }
+
+  func testPublicImageRedirectFollowsBothSchemesWithoutCredentials() throws {
+    let session = URLSession(configuration: .ephemeral)
+    defer { session.invalidateAndCancel() }
+    let source = try XCTUnwrap(URL(string: "https://img.example.com/cover.jpg"))
+    let response = try XCTUnwrap(HTTPURLResponse(url: source, statusCode: 302, httpVersion: nil, headerFields: nil))
+    let task = session.dataTask(with: source)
+    let delegate = MPImageWarmSessionDelegate()
+    for scheme in ["https", "http"] {
+      let target = try XCTUnwrap(URL(string: "\(scheme)://cdn.example.com/cover.jpg"))
+      var request = URLRequest(url: target)
+      request.setValue("private=1", forHTTPHeaderField: "Cookie")
+      request.setValue("Bearer fixture", forHTTPHeaderField: "Authorization")
+      let result = RedirectRequestBox()
+      delegate.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: request) {
+        result.request = $0
+      }
+      XCTAssertEqual(result.request?.url, target)
+      XCTAssertNil(result.request?.value(forHTTPHeaderField: "Cookie"))
+      XCTAssertNil(result.request?.value(forHTTPHeaderField: "Authorization"))
+    }
+  }
+
+  func testWarmDelegateAppliesProtectedImageRedirectPolicy() throws {
+    let session = URLSession(configuration: .ephemeral)
+    defer { session.invalidateAndCancel() }
+    let source = try XCTUnwrap(URL(string: "https://img.example.com/api/v1/system/img/0"))
+    let task = session.dataTask(with: source)
+    let delegate = MPImageWarmSessionDelegate()
+    delegate.register(
+      ImageRedirectDelegate(startedProtected: true, baseURL: "https://img.example.com") { _ in "c=1" },
+      for: task)
+    let response = try XCTUnwrap(
+      HTTPURLResponse(url: source, statusCode: 302, httpVersion: nil, headerFields: nil))
+
+    let followed = RedirectRequestBox()
+    delegate.urlSession(
+      session, task: task, willPerformHTTPRedirection: response,
+      newRequest: URLRequest(
+        url: try XCTUnwrap(URL(string: "https://img.example.com/api/v1/system/cache/image")))
+    ) { followed.request = $0 }
+    XCTAssertEqual(followed.request?.value(forHTTPHeaderField: "Cookie"), "c=1")
+
+    let external = RedirectRequestBox()
+    let cdn = try XCTUnwrap(URL(string: "http://plugin-cdn.example.com/cover.jpg"))
+    delegate.urlSession(
+      session, task: task, willPerformHTTPRedirection: response, newRequest: URLRequest(url: cdn)
+    ) { external.request = $0 }
+    XCTAssertEqual(external.request?.url, cdn)
+    XCTAssertNil(external.request?.value(forHTTPHeaderField: "Cookie"))
   }
 
   func testInFlightWarmIsSharedUntilEveryOwnerCancels() async throws {
@@ -1167,4 +1252,9 @@ private final class MPImageWarmTestClock: @unchecked Sendable {
   func advance(by interval: TimeInterval) {
     lock.withLock { value = value.addingTimeInterval(interval) }
   }
+}
+
+/// 测试里接 `@Sendable` 完成回调的结果。
+private final class RedirectRequestBox: @unchecked Sendable {
+  var request: URLRequest?
 }
