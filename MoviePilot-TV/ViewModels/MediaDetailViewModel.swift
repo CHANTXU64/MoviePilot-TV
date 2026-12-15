@@ -2273,12 +2273,11 @@ class MediaDetailViewModel: ObservableObject {
       let catalog = try await coordinator.playbackServerCatalog()
       guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot), catalog.hasPlayableServer
       else { return nil }
-      if detail.type == "电视剧" { episodePlayback = EpisodePlaybackSource(libraryItem: libraryRef) }
+      if detail.type == "电视剧" { episodePlayback = EpisodePlaybackSource(libraryItem: libraryRef?.bound(in: catalog)) }
       guard let libraryRef else { return nil }
       // 入库条目可能属于不能在应用内播放的服务器，ID 也可能和别的服务器撞号：需要时在可播放的服务器上按外部编号找到它。
       let expected = LibraryItemExpectation(media: detail)
-      let target = try await coordinator.locateLibraryItem(
-        libraryRef.itemID, expected: expected, preferredServer: libraryRef.server, catalog: catalog)
+      let target = try await coordinator.locateLibraryItem(libraryRef, expected: expected, catalog: catalog)
       guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return nil }
       return .some(target)
     } catch is CancellationError {
@@ -2508,7 +2507,10 @@ class MediaDetailViewModel: ObservableObject {
       } ?? context
     func queued(_ episode: MoviePilotEpisode, _ season: [MoviePilotEpisode], resumeFile: ServerMediaItem?) -> PlaybackTarget {
       var queued = QueuedEpisode(context: queueContext, episode: episode, seasonEpisodes: season)
-      if let resumeFile { queued.preferredFile = ServerFileRef(server: progress.serverName, itemID: resumeFile.id) }
+      if let resumeFile {
+        queued.preferredFile = ServerFileRef(server: progress.serverName, itemID: resumeFile.id)
+        queued.preferredDestination = progress.destination
+      }
       return .episode(queued, accepting: .consistentNumberMatches)
     }
     switch choice {
@@ -2624,6 +2626,7 @@ class MediaDetailViewModel: ObservableObject {
         return nil
       }
       guard self.seriesProgressDecided else {
+        try self.apiService.sessionScope.playbackCoordinator.checkLibraryTarget(target)
         throw PlaybackError.episodeUnavailable("读不到这部剧在媒体服务器上的观看记录，没法确定接着看哪一集，请稍后再试，或在集列表里选择要播的集")
       }
       guard let action = self.seriesPlayAction else { return target }

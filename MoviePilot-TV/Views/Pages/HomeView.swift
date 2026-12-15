@@ -463,6 +463,7 @@ private struct MediaSectionView: View {
   @ViewBuilder
   private func latestCard(_ item: MediaServerPlayItem, at index: Int) -> some View {
     let server = selectedServer
+    let origin = viewModel.mediaServerDestination(named: server)
     let opensApp = viewModel.opensMediaServerApp(item, server: server)
     let playsDirectly = !opensApp && viewModel.playsDirectly(item, server: server)
     let images = cardImageURLs(for: item, server: server)
@@ -479,7 +480,7 @@ private struct MediaSectionView: View {
       // MoviePilot 没有详情页的，按下直接播放，是播放图标（和单集卡片一样）。其余的按下打开详情页。
       bottomLeftIcon: opensApp ? AppSymbol.openInLibrary : playsDirectly ? AppSymbol.play : nil,
       loadsImage: loadsImage(at: index),
-      action: { opensApp ? openMediaItem(item) : openDetail(item, server: server) },
+      action: { opensApp ? openMediaItem(item) : openDetail(item, server: server, origin: origin) },
       // 媒体服务器上没有封面或读不到时，改用 TMDB 海报。
       onPosterUnavailable: { viewModel.loadPosterFallback(for: item, server: server) }
     )
@@ -490,7 +491,7 @@ private struct MediaSectionView: View {
       // 跳转媒体服务器 App 只在不能应用内播放时发生，这时没有「直接播放」可选，只给详情。
       if opensApp {
         Button {
-          openDetail(item, server: server)
+          openDetail(item, server: server, origin: origin)
         } label: {
           Label("详情", systemImage: AppSymbol.details)
         }
@@ -634,7 +635,7 @@ private struct MediaSectionView: View {
         ).map { .detail($0) }
       } else {
         destination = await viewModel.cardDestination(
-          for: item, server: server, using: mediaActionHandler, source: actionSource)
+          for: item, server: server, origin: origin, using: mediaActionHandler, source: actionSource)
       }
       switch destination {
       case .detail(let target):

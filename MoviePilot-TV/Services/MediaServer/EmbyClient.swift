@@ -191,11 +191,12 @@ struct EmbyClient {
     return try await Self.decode([EmbyUser].self, from: data)
   }
 
-  /// 条目不在这台服务器上（HTTP 404）时返回 nil。400 等其他错误照常抛出，不当作不在。
+  /// 404 或返回了其他条目时，所请求的条目不可用。播放和进度写回都不能借用其他条目的数据。
   func item(id: String, userID: String, timeout: TimeInterval? = nil) async throws -> EmbyItem? {
     do {
       let data = try await send(url(["Users", userID, "Items", id]), timeout: timeout)
-      return try await Self.decode(EmbyItem.self, from: data)
+      let item = try await Self.decode(EmbyItem.self, from: data)
+      return item.id == id ? item : nil
     } catch EmbyClientError.http(404) {
       return nil
     }

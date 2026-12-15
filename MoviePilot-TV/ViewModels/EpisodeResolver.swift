@@ -149,7 +149,8 @@ final class EpisodeResolver {
     for server in catalog.playable(preferring: context.libraryItem?.server) {
       do {
         let read = try await self.serverPool.withConnection(to: server) { connection -> SeriesSnapshot? in
-          let series = try await self.readSeries(context, on: connection, policy: catalog.itemIDPolicy(on: server.name))
+          let series = try await self.readSeries(
+            context, on: connection, policy: catalog.itemIDPolicy(on: server.name, origin: context.origin))
           guard !series.copies.isEmpty else { return nil }
           let progress = Self.seriesProgress(server: server, episodes: series.episodes, connection: connection)
           return SeriesSnapshot(server: server, series: series, progress: progress)
@@ -282,7 +283,7 @@ final class EpisodeResolver {
         let server = targets[position]
         group.addTask {
           let lookup = try await self.episodeLookup(
-            context, on: server, policy: catalog.itemIDPolicy(on: server.name), refresh: round, reads: reads)
+            context, on: server, policy: catalog.itemIDPolicy(on: server.name, origin: context.origin), refresh: round, reads: reads)
           return (position, lookup)
         }
       }
@@ -341,7 +342,8 @@ final class EpisodeResolver {
     for server in targets {
       do {
         series += try await serverPool.withConnection(to: server) { connection in
-          let copies = try await self.seriesCopies(context, on: connection, policy: catalog.itemIDPolicy(on: server.name)).items
+          let copies = try await self.seriesCopies(
+            context, on: connection, policy: catalog.itemIDPolicy(on: server.name, origin: context.origin)).items
           return try copies.map {
             try self.serverPool.libraryRefresh(.series(id: $0.id), on: server, selectedBy: connection)
           }
@@ -835,7 +837,7 @@ final class EpisodeResolver {
     _ context: EpisodePlaybackContext, on connection: any MediaServerConnection, forceRefresh: Bool = false
   ) async throws -> SessionIndex {
     try await serverPool.withCatalog { catalog in
-      let policy = catalog.itemIDPolicy(on: connection.serverName)
+      let policy = catalog.itemIDPolicy(on: connection.serverName, origin: context.origin)
       let index = try await self.episodeIndex(
         context, on: connection, policy: policy, refresh: forceRefresh ? RefreshRound() : nil)
       return SessionIndex(index: index, policy: policy)
@@ -926,6 +928,14 @@ final class EpisodeResolver {
     guard let tmdbEpisodeID = queued.episode.tmdbEpisodeID else {
       throw PlaybackError.episodeUnavailable(EpisodeAvailability.UnidentifiableReason.missingEpisodeID.message)
     }
+    // 按集起播时续播文件只是优先选择。换服后仍可按作品编号找到这一集。
+    var queued = queued
+    if let file = queued.preferredFile, let destination = queued.preferredDestination,
+      catalog.server(named: file.server)?.destination != destination
+    {
+      queued.preferredFile = nil
+      queued.preferredDestination = nil
+    }
     let candidates = catalog.playable(
       preferring: queued.preferredFile?.server ?? queued.context.libraryItem?.server)
     guard !candidates.isEmpty else { throw PlaybackError.noPlayableServer }
@@ -969,7 +979,8 @@ final class EpisodeResolver {
               let refresh = pass == .refreshed || reread
               if refresh { refreshedServers.insert(server.name) }
               let index = try await self.episodeIndex(
-                queued.context, on: connection, policy: catalog.itemIDPolicy(on: server.name), refresh: refresh ? refreshRound : nil)
+                queued.context, on: connection, policy: catalog.itemIDPolicy(on: server.name, origin: queued.context.origin),
+                refresh: refresh ? refreshRound : nil)
               let uncertainFiles = index.uncertainEpisodes(tmdbEpisodeID: tmdbEpisodeID)
               // 重建后的索引里，这份文件可能已按新编号确定，或者换成了另一档：确定的先试，冲突的仍按许可。
               let confirmed = pass == .cached || pass == .refreshed || reread
@@ -1043,6 +1054,9 @@ final class EpisodeResolver {
     if let firstError { throw firstError }
     let availability = EpisodeAvailability.resolve(
       queued.episode, lookups: candidates.compactMap { lookups[$0.name] })
+    if availability == .notOnServer, case .server(let destination) = queued.context.origin {
+      try serverPool.checkDestination(destination)
+    }
     switch availability {
     case .failed(let reason):
       throw PlaybackError.episodeUnavailable(reason)
@@ -1356,7 +1370,7 @@ final class EpisodeResolver {
     try await serverPool.withCatalog { catalog in
       // 播放中的连接始终是当前服务器。重算时只有核对规则不变才能复用播完时的索引。
       let currentLookup: ServerEpisodeLookup
-      let policy = catalog.itemIDPolicy(on: current.serverName)
+      let policy = catalog.itemIDPolicy(on: current.serverName, origin: context.origin)
       if let currentIndex, currentIndex.policy == policy {
         currentLookup = .loaded(currentIndex.index)
       } else {

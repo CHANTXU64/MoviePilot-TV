@@ -167,8 +167,13 @@ enum PlaybackMetadataLookup {
       guard queued.preferredFile == file, let seriesID = trimmedNonEmpty([item.seriesID]),
         queued.context.libraryItem == MediaServerItemRef(itemID: seriesID, server: file.server)
       else { return false }
-      guard let freshID = item.tmdbEpisodeID else { return true }
-      return freshID == queued.episode.tmdbEpisodeID
+      let episode = queued.episode
+      if let freshID = item.tmdbEpisodeID { return freshID == episode.tmdbEpisodeID }
+      // 没有单集编号时，与冷读一样按当前季集和播出日期判断。
+      guard item.seasonNumber == episode.seasonNumber, let number = item.episodeNumber,
+        number == episode.episodeNumber else { return false }
+      if case .differs = AirDateCheck.compare(server: item.premiereDate, moviePilot: episode.airDate) { return false }
+      return true
     }
   }
 

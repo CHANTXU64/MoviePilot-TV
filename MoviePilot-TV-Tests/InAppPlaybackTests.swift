@@ -3617,6 +3617,13 @@ final class PlaybackCoordinatorTests: XCTestCase {
     LibraryItemExpectation(mediaType: mediaType, externalIDs: tmdb.map { ["tmdb": $0] } ?? [:])
   }
 
+  private func located(
+    _ coordinator: PlaybackCoordinator, itemID: String, expected: LibraryItemExpectation, owner: String
+  ) throws -> PlaybackTarget {
+    let destination = try XCTUnwrap(coordinator.serverPoolForTesting.currentServer(named: owner)?.destination)
+    return .libraryItem(itemID: itemID, expected: expected, owner: owner, origin: .server(destination))
+  }
+
   private static func movie(id: String, tmdb: String?) -> String {
     let providerIDs = tmdb.map { #","ProviderIds":{"Tmdb":"\#($0)"}"# } ?? ""
     return #"{"Id":"\#(id)","Name":"测试电影","Type":"Movie","RunTimeTicks":\#(twoHours)\#(providerIDs)}"#
@@ -3638,9 +3645,9 @@ final class PlaybackCoordinatorTests: XCTestCase {
 
     let second = await coordinator.locateLibraryItem("7", expected: expectation(tmdb: "222"))
     XCTAssertEqual(
-      second, .libraryItem(itemID: "7", expected: expectation(tmdb: "222"), owner: "b"), "a 上同号的电影外部编号对不上，不能选它")
+      second, try located(coordinator, itemID: "7", expected: expectation(tmdb: "222"), owner: "b"), "a 上同号的电影外部编号对不上，不能选它")
     let first = await coordinator.locateLibraryItem("7", expected: expectation(tmdb: "111"))
-    XCTAssertEqual(first, .libraryItem(itemID: "7", expected: expectation(tmdb: "111"), owner: "a"))
+    XCTAssertEqual(first, try located(coordinator, itemID: "7", expected: expectation(tmdb: "111"), owner: "a"))
     let neither = await coordinator.locateLibraryItem("7", expected: expectation(tmdb: "333"))
     XCTAssertNil(neither, "两台都对不上就不显示播放")
   }
@@ -3660,7 +3667,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let coordinator = makeCoordinator(makeService())
     let target = await coordinator.locateLibraryItem("7", expected: expectation(tmdb: "222"))
     XCTAssertEqual(
-      target, .libraryItem(itemID: "7", expected: expectation(tmdb: "222"), owner: "b"), "多台服务器时只有类型相符不算找到")
+      target, try located(coordinator, itemID: "7", expected: expectation(tmdb: "222"), owner: "b"), "多台服务器时只有类型相符不算找到")
 
     PlaybackURLProtocol.stub.configure { $0.items = ["lan.playback-tests.local|7": Self.movie(id: "7")] }
     let unconfirmed = await coordinator.locateLibraryItem("7", expected: expectation(tmdb: "222"))
@@ -3677,7 +3684,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let coordinator = makeCoordinator(makeService())
     let target = await coordinator.locateLibraryItem("42", expected: expectation(tmdb: "222"))
     XCTAssertEqual(
-      target, .libraryItem(itemID: "731", expected: expectation(tmdb: "222"), owner: "a"), "用 Emby 自己的条目 ID，带着身份条件")
+      target, try located(coordinator, itemID: "731", expected: expectation(tmdb: "222"), owner: "a"), "用 Emby 自己的条目 ID，带着身份条件")
     let search = try XCTUnwrap(PlaybackURLProtocol.stub.requests().first { $0.url.path.hasSuffix("/Items") })
     let query = URLComponents(url: search.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
     XCTAssertTrue(query.contains(URLQueryItem(name: "AnyProviderIdEquals", value: "tmdb.222")))
@@ -3707,7 +3714,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let coordinator = makeCoordinator(makeService())
     let media = MediaInfo(tmdb_id: 0, imdb_id: "tt123456", type: "电影")
     let target = await coordinator.locateLibraryItem("42", expected: LibraryItemExpectation(media: media))
-    XCTAssertEqual(target, .libraryItem(itemID: "731", expected: LibraryItemExpectation(media: media), owner: "a"))
+    XCTAssertEqual(target, try located(coordinator, itemID: "731", expected: LibraryItemExpectation(media: media), owner: "a"))
     let search = try XCTUnwrap(PlaybackURLProtocol.stub.requests().first { $0.url.path.hasSuffix("/Items") })
     let query = URLComponents(url: search.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
     XCTAssertTrue(query.contains(URLQueryItem(name: "AnyProviderIdEquals", value: "imdb.tt123456")))
@@ -3719,7 +3726,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
       #"{"name":"off","type":"plex","enabled":false}"#)
     let coordinator = makeCoordinator(makeService())
     let target = await coordinator.locateLibraryItem("m1", expected: expectation())
-    XCTAssertEqual(target, .libraryItem(itemID: "m1", expected: expectation()), "起播时仍按类型确认")
+    let destination = try XCTUnwrap(coordinator.serverPoolForTesting.currentServer(named: "a")?.destination)
+    XCTAssertEqual(target, .libraryItem(itemID: "m1", expected: expectation(), origin: .server(destination)), "起播时仍按类型确认")
     XCTAssertFalse(
       PlaybackURLProtocol.stub.requests().contains { $0.url.host == "lan.playback-tests.local" },
       "条目 ID 只可能来自这台 Emby，不必确认")
@@ -3741,9 +3749,9 @@ final class PlaybackCoordinatorTests: XCTestCase {
 
     let movie = await coordinator.locateLibraryItem("7", expected: expectation())
     XCTAssertEqual(
-      movie, .libraryItem(itemID: "7", expected: expectation(), owner: "b"), "全是 Emby 也要逐台核对，不能播 a 上同号的剧集")
+      movie, try located(coordinator, itemID: "7", expected: expectation(), owner: "b"), "全是 Emby 也要逐台核对，不能播 a 上同号的剧集")
     let series = await coordinator.locateLibraryItem("7", expected: expectation("电视剧"))
-    XCTAssertEqual(series, .libraryItem(itemID: "7", expected: expectation("电视剧"), owner: "a"))
+    XCTAssertEqual(series, try located(coordinator, itemID: "7", expected: expectation("电视剧"), owner: "a"))
   }
 
   func testDetailPageLocatesLibraryItemOnEmbyWhenOtherServersAreEnabled() async throws {
@@ -3761,7 +3769,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let coordinator = makeCoordinator(makeService())
 
     let found = await coordinator.locateLibraryItem("m1", expected: expectation())
-    XCTAssertEqual(found, .libraryItem(itemID: "m1", expected: expectation(), owner: "b"))
+    XCTAssertEqual(found, try located(coordinator, itemID: "m1", expected: expectation(), owner: "b"))
     // 只在 Plex 上的条目：所有 Emby 都确认没有，不显示播放。
     let missing = await coordinator.locateLibraryItem("plex-only", expected: expectation())
     XCTAssertNil(missing)
@@ -3771,7 +3779,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     // 连不上时无法确认，仍显示播放，点击后再说明原因。
     PlaybackURLProtocol.stub.configure { $0.unreachableHosts = ["lan.playback-tests.local", "wan.playback-tests.local"] }
     let uncertain = await coordinator.locateLibraryItem("x", expected: expectation())
-    XCTAssertEqual(uncertain, .libraryItem(itemID: "x", expected: expectation()))
+    XCTAssertEqual(uncertain, .libraryItem(itemID: "x", expected: expectation(), origin: .unconfirmed))
   }
 
   func testConnectionExpiresAndReselectsUser() async throws {
@@ -4099,9 +4107,13 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let again = stoppedItem()
     await stubEmbyConnection.finish(again)
 
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|e1"] = #"{"Id":"other","Type":"Episode","UserData":{"IsFavorite":true,"PlayCount":37}}"#
+    }
+    await stubEmbyConnection.finish(stoppedItem())
     XCTAssertFalse(
       PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/UserData") },
-      "读不到用户数据时不写回")
+      "读不到本条目的用户数据时不能写回，尤其不能写入另一条目的收藏和播放次数")
   }
 
   func testDiscExtrasFreezeMainAcrossBackgroundExitEpisodeAndVersionChanges() async throws {
@@ -8097,7 +8109,7 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(makeService())
     let target = await coordinator.locateLibraryItem(
       "7", expected: expectation(tmdb: "222"), preferredServer: "a")
-    XCTAssertEqual(target, .libraryItem(itemID: "7", expected: expectation(tmdb: "222"), owner: "a"))
+    XCTAssertEqual(target, try located(coordinator, itemID: "7", expected: expectation(tmdb: "222"), owner: "a"))
 
     // 点播放时 a 已经能连上：它自己的条目不要求外部编号对上。
     PlaybackURLProtocol.stub.configure { $0.unreachableHosts = [] }
@@ -9248,7 +9260,8 @@ extension PlaybackCoordinatorTests {
     let viewModel = MediaDetailViewModel(detail: detail, apiService: service)
     viewModel.applyFullDetail(detail)
     try await waitUntil { viewModel.inAppPlaybackTarget != nil }
-    XCTAssertEqual(viewModel.episodePlayback, EpisodePlaybackSource(libraryItem: MediaServerItemRef(itemID: "s1", server: "emby")))
+    let origin = try XCTUnwrap(viewModel.inAppPlaybackTarget?.libraryOrigin)
+    XCTAssertEqual(viewModel.episodePlayback?.libraryItem, MediaServerItemRef(itemID: "s1", server: "emby", origin: origin))
 
     PlaybackPreferences.setInAppPlaybackEnabled(false)
     try await waitUntil { viewModel.inAppPlaybackTarget == nil }
@@ -9323,7 +9336,8 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(ownTarget.libraryJumpSnapshot?.isConfirmedByNavigation, true)
     XCTAssertEqual(
       ownTarget.libraryJumpSnapshot?.appLink?.absoluteString, "emby://items?serverId=srv&itemId=731")
-    XCTAssertEqual(ownTarget.libraryItemHint, MediaServerItemRef(itemID: "731", server: "a"))
+    let origin = LibraryItemOrigin.server(try XCTUnwrap(home.mediaServerDestination(named: "a")))
+    XCTAssertEqual(ownTarget.libraryItemHint, MediaServerItemRef(itemID: "731", server: "a", origin: origin))
 
     let guessedTarget = try await detailTarget(
       home.cardDestination(for: guessed, server: "a", using: MediaActionHandler(), source: nil))
@@ -9331,7 +9345,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(
       guessedTarget.libraryJumpSnapshot?.isConfirmedByNavigation, false,
       "按片名识别的作品可能是另一部同名作品，卡片链接要等详情页核对")
-    XCTAssertEqual(guessedTarget.libraryItemHint, MediaServerItemRef(itemID: "800", server: "a"))
+    XCTAssertEqual(guessedTarget.libraryItemHint, MediaServerItemRef(itemID: "800", server: "a", origin: origin))
   }
 
   /// 读列表时一起读好的结果：确认与否和现读一致，按下时不再读条目。
@@ -9790,11 +9804,203 @@ extension PlaybackCoordinatorTests {
     return (model, service.sessionScope.playbackCoordinator)
   }
 
+  /// 剩下的服务器既有同号电影，又有同号整剧，均没有可核对的外部编号。
+  private func replaceLibraryServer(_ coordinator: PlaybackCoordinator, name: String = "emby") async throws {
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: name, host: Self.nas2, key: "new-key"))]"
+      $0.items["\(Self.nas2)|m1"] = Self.movie(id: "m1", tmdb: nil)
+      $0.items["\(Self.nas2)|s1"] = #"{"Id":"s1","Type":"Series","Name":"其他剧"}"#
+      let episode = #"{"Id":"e1","Type":"Episode","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":1,"RunTimeTicks":72000000000,"UserData":{"PlaybackPositionTicks":18000000000}}"#
+      $0.items["\(Self.nas2)|e1"] = episode
+      $0.episodes["\(Self.nas2)|s1"] = Self.embyEpisodes(episode)
+      $0.transferHistory = "[]"
+      $0.playbackInfo = Self.playbackInfo()
+    }
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+  }
+
+  private func assertStalePlaybackStopped(_ coordinator: PlaybackCoordinator) {
+    XCTAssertNil(coordinator.session)
+    XCTAssertEqual(coordinator.failure?.message, "媒体服务器配置已变化，请重新进入页面后播放")
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.host == Self.nas2 && ["/Items/m1", "/Items/s1", "/Items/e1", "/Items/731", "/PlaybackInfo"].contains(where: $0.url.path.hasSuffix)
+    })
+  }
+
+  func testUnconfirmedMovieStillRequiresExternalIDAfterRemovingServer() async throws {
+    configureDefaultOrderLibrary()
+    configurePlaybackServers(Self.embyServer(name: "emby", host: Self.lan), Self.embyServer(name: "nas2", host: Self.nas2))
+    PlaybackURLProtocol.stub.configure { $0.searchStatus = [Self.lan: 500, Self.nas2: 500] }
+    let coordinator = makeCoordinator(makeService())
+    defer { coordinator.endCurrentSession() }
+    let movie = await coordinator.locateLibraryItem("m1", expected: expectation(tmdb: "222"))
+    PlaybackURLProtocol.stub.configure { $0.searchStatus = [:] }
+    try await replaceLibraryServer(coordinator, name: "nas2")
+    await run(coordinator, try XCTUnwrap(movie))
+    XCTAssertNil(coordinator.session)
+    XCTAssertTrue(playbackTokens("/PlaybackInfo").isEmpty)
+  }
+
+  func testUnownedSeriesStillRequiresExternalIDAfterRemovingServer() async throws {
+    let (model, service) = try makeContinueWatchingDetailViewModel(Self.watchedEpisode("e1", episode: 1, tmdb: 11)) {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan)),\(Self.embyServer(name: "nas2", host: Self.nas2))]"
+      $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"s1"}}}"#
+    }
+    let coordinator = service.sessionScope.playbackCoordinator
+    defer {
+      model.cancelForPop()
+      coordinator.endCurrentSession()
+    }
+    try await waitUntil { model.seriesPlayAction != nil }
+    guard case .play(.episode(let queued, _))? = model.seriesPlayAction?.action else { return XCTFail("应已定位单集") }
+    XCTAssertNil(queued.preferredFile)
+    try await replaceLibraryServer(coordinator, name: "nas2")
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    XCTAssertNil(coordinator.session)
+    XCTAssertTrue(playbackTokens("/PlaybackInfo").isEmpty)
+  }
+
+  func testRemovingLibraryOwnerKeepsResumeAndNextOnAnotherServer() async throws {
+    let first = Self.watchedEpisode("e1", episode: 1, tmdb: 11, position: 1800)
+    let second = Self.watchedEpisode("e2", episode: 2, tmdb: 12)
+    let emby = Self.embyServer(name: "emby", host: Self.lan)
+    let (model, service) = try makeContinueWatchingDetailViewModel(first, second) {
+      $0.mediaServers = "[\(Self.embyServer(name: "nas2", host: Self.nas2)),\(emby)]"
+      $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"other","server":"nas2"}}}"#
+      $0.items["\(Self.lan)|e1"] = first
+      $0.items["\(Self.lan)|e2"] = second
+      $0.playbackInfo = Self.playbackInfo()
+    }
+    let coordinator = service.sessionScope.playbackCoordinator
+    defer {
+      model.cancelForPop()
+      coordinator.endCurrentSession()
+    }
+    try await waitUntil { model.seriesPlayAction != nil }
+    guard case .play(.episode(let queued, _))? = model.seriesPlayAction?.action else { return XCTFail("应已定位续播文件") }
+    XCTAssertEqual(queued.preferredFile, ServerFileRef(server: "emby", itemID: "e1"))
+    configurePlaybackServers(emby)
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.item.id, "e1")
+    let next = try await coordinator.adjacentEpisode(.next, from: session.playback, refresh: true)
+    guard case .play(let entry, _) = next else { return XCTFail("应能接下一集") }
+    XCTAssertEqual(entry.item.id, "e2")
+  }
+
+  func testUncertainLookupRetainsOriginalServerDuringRetry() async throws {
+    configureDefaultOrderLibrary()
+    configurePlaybackServers(Self.embyServer(name: "emby", host: Self.lan), Self.plexServer)
+    let coordinator = makeCoordinator(makeService())
+    let gate = DispatchSemaphore(value: 0)
+    defer {
+      gate.signal()
+      coordinator.endCurrentSession()
+    }
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|m1"] = Self.movie(id: "m1", tmdb: "222")
+      $0.itemGate = gate
+    }
+    let lookup = Task { await coordinator.locateLibraryItem("m1", expected: expectation(tmdb: "222"), preferredServer: "emby") }
+    try await waitUntil { !playbackTokens("/Items/m1").isEmpty }
+    PlaybackURLProtocol.stub.configure {
+      $0.searchStatus[Self.nas2] = 500
+      $0.itemGate = nil
+    }
+    try await replaceLibraryServer(coordinator)
+    gate.signal()
+    let target = await lookup.value
+    PlaybackURLProtocol.stub.configure { $0.searchStatus = [:] }
+    await run(coordinator, try XCTUnwrap(target))
+    assertStalePlaybackStopped(coordinator)
+  }
+
+  func testLatestCardHintCannotMoveToReplacementBeforeDetailLoads() async throws {
+    let (home, own, _) = try await makeLatestCardHome(listsLatestItems: false)
+    let service = try XCTUnwrap(services.last)
+    let coordinator = service.sessionScope.playbackCoordinator
+    let target = try await detailTarget(home.cardDestination(for: own, server: "a", using: MediaActionHandler(), source: nil))
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServerExists = #"{"success":true,"data":{"item":{}}}"#
+      $0.items["\(Self.nas2)|731"] = Self.movie(id: "731", tmdb: nil)
+    }
+    try await replaceLibraryServer(coordinator, name: "a")
+    let model = MediaDetailViewModel(detail: target, apiService: service, libraryItemHint: target.libraryItemHint)
+    defer {
+      model.cancelForPop()
+      coordinator.endCurrentSession()
+    }
+    model.applyFullDetail(target)
+    try await waitUntil { !model.showsPlayButtonPlaceholder }
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    assertStalePlaybackStopped(coordinator)
+  }
+
+  func testLocatedMovieRejectsSameNameReplacement() async throws {
+    configureDefaultOrderLibrary()
+    let coordinator = makeCoordinator(makeService())
+    defer { coordinator.endCurrentSession() }
+    let movie = await coordinator.locateLibraryItem("m1", expected: expectation(tmdb: "222"), preferredServer: "emby")
+    try await replaceLibraryServer(coordinator)
+    await run(coordinator, try XCTUnwrap(movie))
+    assertStalePlaybackStopped(coordinator)
+  }
+
+  func testMatchedEpisodeRejectsSameNameReplacement() async throws {
+    let (model, service) = try makeContinueWatchingDetailViewModel(
+      Self.watchedEpisode("e1", episode: 1, tmdb: 11, position: 1800))
+    let coordinator = service.sessionScope.playbackCoordinator
+    defer {
+      model.cancelForPop()
+      coordinator.endCurrentSession()
+    }
+    try await waitUntil { model.seriesPlayAction != nil }
+    guard case .play(.episode)? = model.seriesPlayAction?.action else { return XCTFail("应已匹配到单集") }
+    try await replaceLibraryServer(coordinator)
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    assertStalePlaybackStopped(coordinator)
+  }
+
+  func testForegroundProgressDoesNotRebindOldSeriesToSameNameReplacement() async throws {
+    let (model, coordinator) = try await makeUnlistedResume()
+    defer {
+      model.cancelForPop()
+      coordinator.endCurrentSession()
+    }
+    try await replaceLibraryServer(coordinator)
+    let reads = model.seriesProgressLoadCountForTesting
+    coordinator.noteEnteredBackground()
+    coordinator.refreshWatchStateAfterReturningToForeground()
+    try await waitUntil { model.seriesProgressLoadCountForTesting > reads }
+    XCTAssertNil(coordinator.failure)
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    assertStalePlaybackStopped(coordinator)
+  }
+
   func testJudgedFileRejectsReplacedServerBeforeReadingItem() async throws {
+    try await checkJudgedFileReplacement(name: "emby")
+  }
+
+  func testJudgedFileRelocatesAfterServerRename() async throws {
+    try await checkJudgedFileReplacement(name: "renamed")
+  }
+
+  func testJudgedFileRelocatesAfterServerDisabled() async throws {
+    try await checkJudgedFileReplacement(name: "other", keepDisabled: true)
+  }
+
+  private func checkJudgedFileReplacement(name: String, keepDisabled: Bool = false) async throws {
     let (model, coordinator) = try await makeUnlistedResume()
     defer { model.cancelForPop() }
     PlaybackURLProtocol.stub.configure {
-      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.nas2, key: "new-key"))]"
+      let disabled = keepDisabled ? #"{"name":"emby","type":"emby","enabled":false},"# : ""
+      $0.mediaServers = "[\(disabled)\(Self.embyServer(name: name, host: Self.nas2, key: "new-key"))]"
       $0.items["\(Self.nas2)|e3"] = Self.unlistedHalfWatched
       $0.items["\(Self.nas2)|s1"] = #"{"Id":"s1","Type":"Series","Name":"同号的其他剧"}"#
       let fresh = Self.unlistedHalfWatched.replacingOccurrences(of: #""e3""#, with: #""new-file""#)
@@ -9811,7 +10017,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(playbackTokens("/PlaybackInfo").isEmpty)
     // 重算完成只更新按钮。用户再按一次才播新服的文件。
     coordinator.failure = nil
-    try await waitUntil { Self.judgedServerFileID(model) == "new-file" }
+    try await waitUntil { Self.judgedServerFileID(model, server: name) == "new-file" }
     XCTAssertNil(coordinator.session)
     model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
     await coordinator.resolveTaskForTesting?.value
@@ -9835,6 +10041,22 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(coordinator.session?.item.id, "e3")
     XCTAssertEqual(playbackTokens("/PlaybackInfo"), ["new-key"])
     coordinator.endCurrentSession()
+  }
+
+  func testMissingJudgedFileRecomputesResumeWithoutAutoPlaying() async throws {
+    let (model, coordinator) = try await makeUnlistedResume()
+    defer { model.cancelForPop() }
+    let fresh = Self.unlistedHalfWatched.replacingOccurrences(of: #""e3""#, with: #""new-file""#)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|e3"] = nil
+      $0.items["\(Self.lan)|new-file"] = fresh
+      $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(fresh)
+    }
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    try await waitUntil { Self.judgedServerFileID(model) == "new-file" }
+    XCTAssertNil(coordinator.session)
+    XCTAssertTrue(playbackTokens("/PlaybackInfo").isEmpty)
   }
 
   func testJudgedFileRejectsWrongIDWithSameEpisodeFields() async throws {
@@ -10432,9 +10654,9 @@ extension PlaybackCoordinatorTests {
 
   /// 「继续播放」按服务器上的哪一份播（带着判断时读到的这份，起播时核对编号，见 `PlaybackTarget.seriesFile`）；
   /// 不是按服务器上的一份播时为 nil。
-  private static func judgedServerFileID(_ viewModel: MediaDetailViewModel) -> String? {
+  private static func judgedServerFileID(_ viewModel: MediaDetailViewModel, server expected: String = "emby") -> String? {
     guard case .play(.seriesFile(let server, let judgement, let tmdbID, _, _))? = viewModel.seriesPlayAction?.action,
-      server == "emby", tmdbID == 100
+      server == expected, tmdbID == 100
     else { return nil }
     return judgement.file?.id
   }
@@ -10897,14 +11119,15 @@ extension PlaybackCoordinatorTests {
     try await waitUntil { viewModel.episodePlayback != nil }
     XCTAssertNil(viewModel.inAppPlaybackTarget, "旧核对还没查到播放目标")
     XCTAssertTrue(viewModel.showsPlayButtonPlaceholder, "此时仍在核对，占位保留")
+    let source = try XCTUnwrap(viewModel.episodePlayback?.libraryItem)
+    XCTAssertEqual(source.itemID, "s1")
+    XCTAssertEqual(source.server, "emby")
 
     // 新的 /exists 失败取代旧核对；旧任务还停在读媒体服务器。
     PlaybackURLProtocol.stub.configure { $0.mediaServerExists = "not json" }
     service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.7")
     try await waitUntil { !viewModel.showsPlayButtonPlaceholder }
-    XCTAssertEqual(
-      viewModel.episodePlayback?.libraryItem,
-      MediaServerItemRef(itemID: "s1", server: "emby"), "已有剧集来源照常保留")
+    XCTAssertEqual(viewModel.episodePlayback?.libraryItem, source, "已有剧集来源照常保留")
     viewModel.cancelForPop()
   }
 
@@ -11328,6 +11551,14 @@ extension PlaybackCoordinatorTests {
     let info = try XCTUnwrap(resolved)
     XCTAssertEqual(info.tmdb_id, 100, "12 是单集自己的编号，打开详情页要用整剧的 100")
     XCTAssertEqual(info.type, "电视剧")
+  }
+
+  func testResumeItemIdentityRejectsAnotherItem() async throws {
+    configureResumableEpisode()
+    PlaybackURLProtocol.stub.configure { $0.items["\(Self.lan)|e1"] = Self.movie(id: "wrong", tmdb: "222") }
+    let coordinator = makeCoordinator(makeService())
+    let resolved = await coordinator.resumeItemIdentity(serverName: "emby", itemID: "e1")
+    XCTAssertNil(resolved)
   }
 
   /// 电影用条目自己的外部编号。
@@ -12066,6 +12297,26 @@ extension PlaybackCoordinatorTests {
     try await checkReassignedEpisode(warm: true)
   }
 
+  func testPrewarmRechecksNumbersAndDateWhenEpisodeIDIsMissing() async throws {
+    let cases: [(Int, Int, String, Int?)] = [(1, 1, "2024-01-01", 11), (1, 2, "2024-06-08", nil), (2, 2, "2024-01-08", nil)]
+    for (season, number, date, expected) in cases {
+      configureResumableEpisode()
+      let coordinator = makeCoordinator(makeService(), prewarmTiming: .init(focusDelay: .milliseconds(5)))
+      defer { coordinator.endCurrentSession() }
+      let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
+      coordinator.focusPrewarm(target)
+      try await waitForPrewarm(coordinator, target, .hit)
+      PlaybackURLProtocol.stub.configure {
+        $0.items["\(Self.lan)|e1"] =
+          #"{"Id":"e1","Type":"Episode","SeriesId":"s1","ParentIndexNumber":\#(season),"IndexNumber":\#(number),"PremiereDate":"\#(date)"}"#
+      }
+      await run(coordinator, target, prewarm: true)
+      let session = try XCTUnwrap(coordinator.session)
+      XCTAssertEqual(session.startupPrewarmForTesting, .cold)
+      XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, expected)
+    }
+  }
+
   func testPrewarmRejectsChangedEpisodeIDWithinSameSeries() async throws {
     configureResumableEpisode()
     let coordinator = makeCoordinator(makeService(), prewarmTiming: .init(focusDelay: .milliseconds(5)))
@@ -12468,6 +12719,12 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(coordinator.session)
     XCTAssertNotNil(coordinator.failure)
     XCTAssertTrue(playbackTokens("/PlaybackInfo").isEmpty)
+
+    coordinator.failure = nil
+    try await replaceLibraryServer(coordinator)
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    assertStalePlaybackStopped(coordinator)
     coordinator.endCurrentSession()
   }
 

@@ -106,6 +106,13 @@ final class PlaybackServerPool {
     try? currentCatalog?.serverForDirectItem(named: name, destination: destination)
   }
 
+  /// 页面保留的本地编号只能用于当时的服务器。单纯换密钥时目录会沿用原目标。
+  func checkDestination(_ destination: PlaybackServer.Destination?) throws {
+    if let destination, currentCatalog?.servers.contains(where: { $0.destination == destination }) != true {
+      throw CatalogChange.staleItem
+    }
+  }
+
   /// 读播放用的服务器目录。服务器列表从哪来由这里统一决定（管理员读 MoviePilot 的服务器配置），
   /// 消费方只读返回的摘要，不再自己读 `MediaServerConf`。
   /// `forceRefresh` 时重新读配置。
@@ -166,8 +173,12 @@ final class PlaybackServerPool {
   enum CatalogChange: LocalizedError {
     case superseded
     case reloadedAfterUnauthorized
+    case staleItem
 
-    var errorDescription: String? { "媒体服务器配置已变化，请重试" }
+    var errorDescription: String? {
+      if case .staleItem = self { return "媒体服务器配置已变化，请重新进入页面后播放" }
+      return "媒体服务器配置已变化，请重试"
+    }
   }
 
   enum ReadPolicy {
@@ -204,6 +215,7 @@ final class PlaybackServerPool {
     } catch {
       try scope.check()
       guard !(error is CancellationError) else { throw error }
+      if case CatalogChange.staleItem = error { throw error }
       let fresh: PlaybackServerCatalog?
       let concurrentChange = currentCatalog != first
       if concurrentChange {
@@ -436,7 +448,7 @@ nonisolated struct PlaybackServer: Equatable, Sendable {
   }
 
   /// 仅在本会话内标记条目 ID 的归属。不向页面传递配置、地址或密钥。
-  nonisolated struct Destination: Equatable, Sendable {
+  nonisolated struct Destination: Hashable, Sendable {
     fileprivate let id = UUID()
   }
 
@@ -461,6 +473,13 @@ nonisolated struct PlaybackServer: Equatable, Sendable {
   var isPlayable: Bool { access != nil }
 }
 
+/// 本轮现读的条目沿用目录规则。详情页留存的编号要记住当时能否确认归属。
+nonisolated enum LibraryItemOrigin: Hashable, Sendable {
+  case current
+  case unconfirmed
+  case server(PlaybackServer.Destination)
+}
+
 /// 一次读取的播放服务器目录：哪些服务器能在应用内播放、按什么顺序试、按条目 ID 兜底要不要外部编号对上。
 /// 由 `PlaybackServerPool.catalog(forceRefresh:)` 统一读取并构造（列表从哪来只由连接池决定），
 /// 播放层只读这里的摘要，不自己读 `MediaServerConf`。
@@ -474,21 +493,30 @@ nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
   /// 只在一次读取中途换目录时使用，不写回连接池当前目录。
   fileprivate var newDestinations: Set<String> = []
 
-  /// 同名服务器也可能不是原来的目标。只有原目标能使用不带外部编号的旧条目 ID。
+  /// 只限制按本地编号补查。按作品外部编号搜索始终可用。
   nonisolated enum ItemIDPolicy: String, Sendable {
-    case single, multiple, newDestination
+    case single, multiple, requireMatch, externalOnly
 
     func strictness(on server: String, owner: String?, expected: LibraryItemExpectation) -> Bool? {
+      guard self != .externalOnly else { return nil }
       guard let strict = PlaybackServerPool.idFallbackStrictness(on: server, owner: owner, strict: self == .multiple)
       else { return nil }
-      if self == .newDestination { return expected.externalIDs.isEmpty ? nil : true }
+      if self == .requireMatch { return expected.externalIDs.isEmpty ? nil : true }
       return strict
     }
   }
 
-  func itemIDPolicy(on name: String) -> ItemIDPolicy {
-    if newDestinations.contains(name) { return .newDestination }
+  func itemIDPolicy(on name: String, origin: LibraryItemOrigin = .current) -> ItemIDPolicy {
+    if case .server(let destination) = origin, server(named: name)?.destination != destination { return .externalOnly }
+    if origin == .unconfirmed || newDestinations.contains(name) { return .requireMatch }
     return requiresStrictMatch ? .multiple : .single
+  }
+
+  func origin(forOwner owner: String?) -> LibraryItemOrigin {
+    let source: PlaybackServer?
+    if let owner { source = server(named: owner) }
+    else { source = requiresStrictMatch ? nil : playable.first }
+    return source.map { .server($0.destination) } ?? .unconfirmed
   }
 
   fileprivate init(servers: [PlaybackServer]) {
@@ -511,13 +539,14 @@ nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
   func serverForDirectItem(
     named name: String, destination: PlaybackServer.Destination? = nil
   ) throws -> PlaybackServer {
-    guard let server = server(named: name) else { throw PlaybackError.noPlayableServer }
+    let current = server(named: name)
+    if let destination, current?.destination != destination { throw PlaybackServerPool.CatalogChange.superseded }
+    guard let server = current else { throw PlaybackError.noPlayableServer }
     guard server.isPlayable else {
       throw server.unavailableReason == .unsupportedType
         ? PlaybackError.serverNotSupported(name) : PlaybackError.noPlayableServer
     }
-    guard destination == nil || server.destination == destination, itemIDPolicy(on: name) != .newDestination
-    else { throw PlaybackServerPool.CatalogChange.superseded }
+    guard !newDestinations.contains(name) else { throw PlaybackServerPool.CatalogChange.superseded }
     return server
   }
 
