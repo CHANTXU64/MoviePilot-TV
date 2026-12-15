@@ -2818,7 +2818,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     defer { NotificationCenter.default.removeObserver(observer) }
     let loaded = await model.loadData()
     XCTAssertFalse(loaded)
-    XCTAssertTrue(try XCTUnwrap(model.loadErrorMessage).contains("操作可能已生效"))
+    XCTAssertTrue(try XCTUnwrap(model.loadErrorMessage).contains("操作可能已经生效"))
     XCTAssertEqual(updates.count(), 1)
     await model.cancel()
     let deletes = await stub.requestCount(method: "DELETE")
@@ -2826,6 +2826,114 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     await stub.respond(method: "GET", path: "/api/v1/subscribe", json: #"[{"id":800,"name":"创建待核对"}]"#)
     let list = try await service.fetchSubscriptions()
     XCTAssertEqual(list.first?.id, 800)
+  }
+
+  func testUnconfirmedSubscriptionActionsRefreshListWithoutReplayingWrites() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SubscribeSheetServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+    configureSubscriber(service)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    let model = SubscriptionsViewModel(apiService: service)
+    let stub = SubscribeSheetURLProtocol.stub
+    let path = "/api/v1/subscribe"
+    for (action, method, suffix, initial, expected) in [
+      ("暂停", "PUT", "/status/782", "R", "S"), ("恢复", "PUT", "/status/782", "S", "R"),
+      ("重置", "POST", "/reset/782", "R", "S"), ("搜索", "POST", "/search/782", "S", "R"),
+      ("取消", "DELETE", "/782", "R", ""),
+    ] {
+      await stub.reset()
+      await stub.respond(method: "GET", path: path, json: #"[{"id":782,"type":"电影","state":"\#(initial)"}]"#)
+      await model.loadData()
+      let item = try XCTUnwrap(model.movieSubscriptions.first)
+      XCTAssertEqual(item.state, initial)
+      let updated = expected.isEmpty ? "[]" : #"[{"id":782,"type":"电影","state":"\#(expected)"}]"#
+      await stub.respond(method: "GET", path: path, json: updated)
+      await stub.redirectWrite(method: method, path: path + suffix)
+      let updates = SubscribeSheetNotificationCounter()
+      let observer = NotificationCenter.default.addObserver(forName: .subscriptionDidUpdate, object: nil, queue: nil) {
+        _ in updates.increment()
+      }
+      defer { NotificationCenter.default.removeObserver(observer) }
+
+      do {
+        switch action {
+        case "取消": _ = try await model.deleteSubscribe(subscribe: item)
+        case "搜索": _ = try await model.searchSubscribe(subscribe: item)
+        case "重置": _ = try await model.resetSubscribe(subscribe: item)
+        default: _ = try await model.toggleSubscribeStatus(subscribe: item)
+        }
+        XCTFail("不能把 \(action) 的 303 当作成功")
+      } catch APIError.untrustedRedirect {
+        XCTAssertEqual(updates.count(), 1, action)
+      }
+      try await waitUntil("核对\(action)后的列表") {
+        expected.isEmpty ? model.movieSubscriptions.isEmpty : model.movieSubscriptions.first?.state == expected
+      }
+      let refreshed = try await service.fetchSubscriptions()
+      XCTAssertEqual(refreshed.first?.state, expected.isEmpty ? nil : expected)
+      let writes = await stub.requestCount(method: method, path: path + suffix)
+      let total = await stub.totalRequestCount()
+      XCTAssertEqual(writes, 1, action)
+      XCTAssertEqual(total, 3, "初始列表、一次\(action)和一次只读核对")
+    }
+  }
+
+  func testUnconfirmedDeleteAfterAccountSwitchCannotRefreshNewAccount() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SubscribeSheetServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+    configureSubscriber(service)
+    let stub = SubscribeSheetURLProtocol.stub
+    await stub.reset()
+    let path = "/api/v1/subscribe/782"
+    await stub.redirectWrite(method: "DELETE", path: path)
+    await stub.suspend(path: path)
+    let updates = SubscribeSheetNotificationCounter()
+    let observer = NotificationCenter.default.addObserver(forName: .subscriptionDidUpdate, object: nil, queue: nil) {
+      _ in updates.increment()
+    }
+    defer { NotificationCenter.default.removeObserver(observer) }
+    let oldRequest = Task { try await service.deleteSubscription(id: 782) }
+    try await waitUntil("原账号删除请求发出") {
+      await stub.requestCount(method: "DELETE", path: path) == 1
+    }
+    let next = subscriberToken(userID: 2, accessToken: "account-b")
+    service.replaceSessionForTesting(baseURL: service.baseURL, token: next.access_token, currentUser: next)
+    await stub.release(path: path)
+    do {
+      _ = try await oldRequest.value
+      XCTFail("旧会话结果必须被取消")
+    } catch is CancellationError {}
+    XCTAssertEqual(updates.count(), 0)
+  }
+
+  func testUnconfirmedPostSaveActionsPublishOnlyOneRefresh() async throws {
+    for (method, action) in [("PUT", "status"), ("POST", "search")] {
+      let (model, _, cleanup) = await prepareRetryCase(id: 798, name: "保存后核对", tmdbID: 123478)
+      defer { cleanup() }
+      let stub = SubscribeSheetURLProtocol.stub
+      await stub.reset()
+      let path = "/api/v1/subscribe/\(action)/798"
+      await stub.redirectWrite(method: method, path: path)
+      let updates = SubscribeSheetNotificationCounter()
+      let observer = NotificationCenter.default.addObserver(forName: .subscriptionDidUpdate, object: nil, queue: nil) {
+        _ in updates.increment()
+      }
+      defer { NotificationCenter.default.removeObserver(observer) }
+      let saved = await model.save()
+      XCTAssertTrue(saved)
+      XCTAssertTrue(try XCTUnwrap(model.errorMessage).contains("操作可能已经生效"))
+      XCTAssertEqual(updates.count(), 1, action)
+      let writes = await stub.requestCount(method: method, path: path)
+      XCTAssertEqual(writes, 1, action)
+    }
   }
 
   func testUnconfirmedEditRefreshesExistingSubscriptionWithoutReplayingSave() async throws {
@@ -2866,7 +2974,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
       XCTAssertFalse(saved)
       XCTAssertFalse(model.didWriteInLastSave)
       XCTAssertEqual(model.isSaved, savedBefore)
-      XCTAssertTrue(try XCTUnwrap(model.errorMessage).contains("操作可能已生效"))
+      XCTAssertTrue(try XCTUnwrap(model.errorMessage).contains("操作可能已经生效"))
       XCTAssertEqual(updates.count(), 1)
 
       await stub.respond(method: "GET", path: "/api/v1/subscribe", json: #"[{"id":782,"resolution":"4K"}]"#)
@@ -2893,7 +3001,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     XCTAssertFalse(result)
     XCTAssertFalse(model.isSaved)
     XCTAssertFalse(model.didWriteInLastSave)
-    XCTAssertTrue(try XCTUnwrap(model.errorMessage).contains("操作可能已生效"))
+    XCTAssertTrue(try XCTUnwrap(model.errorMessage).contains("操作可能已经生效"))
     XCTAssertEqual(updates.count(), 1, "订阅列表要重新核对服务器上的记录")
     await model.cancel(wasSavingOnDismiss: model.isSaving)
 
@@ -3369,7 +3477,7 @@ private actor SubscribeSheetURLProtocolStub {
   private var suspendedEndpoints: Set<String> = []
   private var failedPaths: Set<String> = []
   private var redirectsSave = false
-  private var redirectsCreate = false
+  private var redirectedWrite: String?
   private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
   private var editableSubscription: [String: Any]?
 
@@ -3383,7 +3491,7 @@ private actor SubscribeSheetURLProtocolStub {
     suspendedEndpoints.removeAll()
     failedPaths.removeAll()
     redirectsSave = false
-    redirectsCreate = false
+    redirectedWrite = nil
     editableSubscription = nil
     let pendingWaiters = waiters.values.flatMap { $0 }
     waiters.removeAll()
@@ -3406,7 +3514,8 @@ private actor SubscribeSheetURLProtocolStub {
   }
 
   func redirectSave() { redirectsSave = true }
-  func redirectCreate() { redirectsCreate = true }
+  func redirectCreate() { redirectWrite(method: "POST", path: "/api/v1/subscribe") }
+  func redirectWrite(method: String, path: String) { redirectedWrite = "\(method) \(path)" }
 
   func fail(path: String) {
     failedPaths.insert(path)
@@ -3515,7 +3624,7 @@ private actor SubscribeSheetURLProtocolStub {
       }
     }
 
-    if redirectsCreate, endpoint == "POST /api/v1/subscribe" {
+    if endpoint == redirectedWrite {
       return (HTTPURLResponse(url: request.url!, statusCode: 303, httpVersion: nil, headerFields: nil)!, Data())
     }
     if redirectsSave, endpoint == "PUT /api/v1/subscribe" {

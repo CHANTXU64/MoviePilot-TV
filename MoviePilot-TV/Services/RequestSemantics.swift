@@ -5,6 +5,11 @@ nonisolated enum RequestSemantics: Sendable {
   case authentication(fromLoginPage: Bool)
   case mutation(method: String)
 
+  var isMutation: Bool {
+    if case .mutation = self { return true }
+    return false
+  }
+
   var httpMethod: String {
     switch self {
     case .read: "GET"

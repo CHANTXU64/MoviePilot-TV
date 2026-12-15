@@ -8,7 +8,7 @@ nonisolated enum APIError: Error {
   /// 502/503/504 可由反向代理在源站仍继续处理时返回，不是业务终态。
   case gatewayStatus(Int, String)
   /// 跳转越过配置边界，或会改变用户确认的操作。
-  case untrustedRedirect(RedirectRefusal)
+  case untrustedRedirect(RedirectRefusal, writeUnconfirmed: Bool = false)
   case authenticationChallenge(statusCode: Int, message: String?)
   /// `/user/current` 已确认 token 有效后返回的业务 403；不是会话失效。
   case confirmedForbidden(statusCode: Int, message: String?)
@@ -33,8 +33,8 @@ extension APIError: LocalizedError {
       return "响应解析失败"
     case .serverMessage(let message), .gatewayStatus(_, let message):
       return message
-    case .untrustedRedirect(let refusal):
-      return Self.untrustedRedirectText(refusal)
+    case .untrustedRedirect(let refusal, let writeUnconfirmed):
+      return Self.untrustedRedirectText(refusal, writeUnconfirmed: writeUnconfirmed)
     case .authenticationChallenge(let statusCode, let message),
       .confirmedForbidden(let statusCode, let message):
       return trimmedNonEmpty([message]) ?? "HTTP \(statusCode)"
@@ -53,44 +53,57 @@ extension APIError: LocalizedError {
     }
   }
 
-  /// 「跳转被拒绝」的用户文案。按拒绝原因分开写：用户要改的东西不一样。
-  nonisolated static func untrustedRedirectText(_ refusal: RedirectRefusal) -> String {
+  /// 写入能否确认取决于发出请求的语义，配置建议取决于跳转目标。
+  nonisolated static func untrustedRedirectText(
+    _ refusal: RedirectRefusal, writeUnconfirmed: Bool = false
+  ) -> String {
+    let warning = "操作可能已经生效。请先检查操作结果，避免重复提交。"
+    let advice: String
     switch refusal {
-    case .httpsUpgrade(let suggestedServerURL):
-      return "服务器使用 https，请把服务器地址改成 \(suggestedServerURL) 后重试"
-    case .writeRequiresHTTPS(let suggestedServerURL):
-      return "服务器要求使用 HTTPS，操作可能已生效。请先核对结果，再退出登录，在登录页将服务器地址改为 \(suggestedServerURL)。"
+    case .unsafeReplay:
+      return "服务器返回了重定向，" + warning
+    case .httpsUpgrade(let address):
+      advice = writeUnconfirmed
+        ? "服务器要求使用 HTTPS，请退出登录，在登录页将服务器地址改为 \(address)。"
+        : "服务器使用 https，请把服务器地址改成 \(address) 后重试"
     case .redirectLoop:
-      return "服务器反复跳转，已停止请求。请检查服务器地址或反向代理配置。"
+      advice = "服务器反复跳转，已停止请求。请检查服务器地址或反向代理配置。"
     case .endpointChanged:
-      return "服务器要求更改接口或请求参数，已拒绝跳转。请检查服务器地址或反向代理配置。"
-    case .unconfirmedWrite:
-      return "服务器返回了重定向，操作可能已生效。请先核对结果，避免重复提交。"
+      advice = "服务器要求更改接口或请求参数，已拒绝跳转。请检查服务器地址或反向代理配置。"
     case .postBodyRequired:
-      return "服务器要求改用 GET，无法保留请求内容。请检查服务器地址或反向代理配置。"
-    case .proxyPrefix(let suggestedServerURL):
-      return "服务器使用了反向代理前缀，请将服务器地址改为 \(suggestedServerURL) 后重试。"
+      advice = "服务器要求改用 GET，无法保留请求内容。请检查服务器地址或反向代理配置。"
+    case .proxyPrefix(let address):
+      advice = writeUnconfirmed
+        ? "服务器使用了反向代理前缀，请核对服务器地址 \(address)。"
+        : "服务器使用了反向代理前缀，请将服务器地址改为 \(address) 后重试。"
     case .nonAPIPath(let location):
-      return "服务器把这个请求重定向到了别的路径（\(location)），请检查服务器地址是否缺少反向代理前缀"
+      advice = "服务器把这个请求重定向到了别的路径（\(location)），请检查服务器地址是否缺少反向代理前缀"
     case .differentOrigin(let origin) where origin.hasPrefix("http://"):
-      return "服务器要求跳转到其他 HTTP 地址，已拒绝。请核对服务器地址，优先使用 HTTPS。"
+      advice = "服务器要求跳转到其他 HTTP 地址，已拒绝。请核对服务器地址，优先使用 HTTPS。"
     case .differentOrigin(let origin):
-      return "服务器要求跳转到其他地址（\(origin)），已拒绝。如果这就是你的服务器地址，请改成它后重试"
+      let action = writeUnconfirmed ? "请核对服务器地址。" : "如果这就是你的服务器地址，请改成它后重试"
+      advice = "服务器要求跳转到其他地址（\(origin)），已拒绝。" + action
     case .unknown:
-      return "无法确认服务器的跳转地址，已拒绝跳转。请检查服务器地址或反向代理配置。"
+      advice = "无法确认服务器的跳转地址，已拒绝跳转。请检查服务器地址或反向代理配置。"
     }
+    return writeUnconfirmed ? warning + advice : advice
   }
 }
 
 extension APIError {
   /// 配置问题由用户处理，不能按临时网络故障反复重试。其他错误保留各业务原有的恢复策略。
   var configurationFailure: RedirectRefusal? {
-    guard case .untrustedRedirect(let reason) = self else { return nil }
+    guard case .untrustedRedirect(let reason, _) = self else { return nil }
     return reason
   }
 
+  var isUnconfirmedWrite: Bool {
+    if case .untrustedRedirect(_, writeUnconfirmed: true) = self { return true }
+    return false
+  }
+
   static func failureText(_ error: Error?, fallback: String, prefix: String = "") -> String {
-    guard let reason = (error as? APIError)?.configurationFailure else { return fallback }
-    return prefix + untrustedRedirectText(reason)
+    guard let error = error as? APIError, error.configurationFailure != nil else { return fallback }
+    return prefix + error.localizedDescription
   }
 }

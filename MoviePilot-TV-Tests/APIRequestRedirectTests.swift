@@ -11,6 +11,7 @@ import XCTest
 /// 越界不跟随，并按拒绝原因给出不同的中文提示。
 @MainActor
 final class APIRequestRedirectTests: XCTestCase {
+  private let writeWarning = "操作可能已经生效。请先检查操作结果，避免重复提交。"
   private var persistence: APIServicePersistenceSnapshot?
 
   override func setUp() async throws {
@@ -489,9 +490,9 @@ final class APIRequestRedirectTests: XCTestCase {
       _ = try await service.manualTransfer(form: makeTransferForm(), background: true)
       XCTFail("mutation 不能重放")
     } catch let error as APIError {
-      XCTAssertEqual(
-        error.localizedDescription,
-        "服务器返回了重定向，操作可能已生效。请先核对结果，避免重复提交。")
+      XCTAssertEqual(error.configurationFailure, .endpointChanged)
+      XCTAssertTrue(error.localizedDescription.contains(writeWarning))
+      XCTAssertFalse(error.localizedDescription.contains("重试"))
     }
     let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
     XCTAssertEqual(requests.count, 1)
@@ -546,7 +547,7 @@ final class APIRequestRedirectTests: XCTestCase {
       } catch let error as APIError {
         XCTAssertEqual(
           APIError.failureText(error, fallback: "请重试"),
-          "服务器要求使用 HTTPS，操作可能已生效。请先核对结果，再退出登录，在登录页将服务器地址改为 https://redirect-tests.local/mp。")
+          "\(writeWarning)服务器要求使用 HTTPS，请退出登录，在登录页将服务器地址改为 https://redirect-tests.local/mp。")
       }
       XCTAssertEqual(APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").map(\.httpMethod), ["POST"])
     }
@@ -571,6 +572,30 @@ final class APIRequestRedirectTests: XCTestCase {
       from: original, to: original, semantics: .read, status: 301, isFirstRedirect: true), .redirectLoop)
   }
 
+  func testWriteRedirectKeepsConfigurationAdviceWithoutInvitingRetry() async throws {
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+    for (target, advice) in [
+      ("https://redirect-tests.local/mp/api/v1/transfer/manual?background=true", "https://redirect-tests.local/mp"),
+      ("https://redirect-tests.local/api/v1/transfer/manual?background=false", "接口或请求参数"),
+      ("https://redirect-tests.local/login", "反向代理"),
+      ("https://redirect-tests.local/api/v1/transfer/manual?background=true", "反复跳转"),
+    ] {
+      APIRequestRedirectURLProtocol.reset()
+      APIRequestRedirectURLProtocol.setRedirects { $0.manualTransfer = URL(string: target) }
+      do {
+        _ = try await service.manualTransfer(form: makeTransferForm(), background: true)
+        XCTFail("不能重放整理请求")
+      } catch let error as APIError {
+        let message = error.localizedDescription
+        XCTAssertTrue(message.contains(writeWarning), message)
+        XCTAssertTrue(message.contains(advice), message)
+        XCTAssertFalse(message.contains("重试"), message)
+      }
+      XCTAssertEqual(APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
+    }
+  }
+
   func testMutationOnlyNormalizesTheAddressOnce() async throws {
     APIRequestRedirectURLProtocol.setRedirects {
       $0.status = 307
@@ -580,8 +605,13 @@ final class APIRequestRedirectTests: XCTestCase {
     }
     let service = makeAuthorizedService()
     defer { clearSession(service) }
-    try await assertRefused(requestCount: 2) {
+    do {
       _ = try await service.manualTransfer(form: makeTransferForm(), background: true)
+      XCTFail("第二次跳转不能继续发送写请求")
+    } catch let error as APIError {
+      XCTAssertEqual(error.configurationFailure, .redirectLoop)
+      XCTAssertTrue(error.localizedDescription.contains(writeWarning))
+      XCTAssertTrue(error.localizedDescription.contains("反复跳转"))
     }
     let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
     XCTAssertEqual(requests.map(\.httpMethod), ["POST", "POST"])
@@ -624,9 +654,9 @@ final class APIRequestRedirectTests: XCTestCase {
       _ = try await service.stopDownload(clientName: "qb", hash: "abc")
       XCTFail("带副作用的 GET 不能在 301 上重放")
     } catch let error as APIError {
-      XCTAssertEqual(
-        error.localizedDescription,
-        "服务器返回了重定向，操作可能已生效。请先核对结果，避免重复提交。")
+      XCTAssertEqual(error.configurationFailure, .endpointChanged)
+      XCTAssertTrue(error.localizedDescription.contains(writeWarning))
+      XCTAssertFalse(error.localizedDescription.contains("重试"))
     }
     let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
     XCTAssertEqual(requests.count, 1)
@@ -646,9 +676,9 @@ final class APIRequestRedirectTests: XCTestCase {
       _ = try await service.runDownloadTransfer()
       XCTFail("带副作用的 GET 不能在 302 上重放")
     } catch let error as APIError {
-      XCTAssertEqual(
-        error.localizedDescription,
-        "服务器返回了重定向，操作可能已生效。请先核对结果，避免重复提交。")
+      XCTAssertEqual(error.configurationFailure, .endpointChanged)
+      XCTAssertTrue(error.localizedDescription.contains(writeWarning))
+      XCTAssertFalse(error.localizedDescription.contains("重试"))
     }
     XCTAssertEqual(
       APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
@@ -703,9 +733,9 @@ final class APIRequestRedirectTests: XCTestCase {
       _ = try await service.searchSubscription(id: 7)
       XCTFail("v2 的订阅搜索是 GET，不能在 301 上重放")
     } catch let error as APIError {
-      XCTAssertEqual(
-        error.localizedDescription,
-        "服务器返回了重定向，操作可能已生效。请先核对结果，避免重复提交。")
+      XCTAssertEqual(error.configurationFailure, .endpointChanged)
+      XCTAssertTrue(error.localizedDescription.contains(writeWarning))
+      XCTAssertFalse(error.localizedDescription.contains("重试"))
     }
     let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
     XCTAssertEqual(requests.count, 1)
@@ -726,9 +756,9 @@ final class APIRequestRedirectTests: XCTestCase {
       _ = try await service.resetSubscription(id: 7)
       XCTFail("v2 的订阅重置是 GET，不能在 302 上重放")
     } catch let error as APIError {
-      XCTAssertEqual(
-        error.localizedDescription,
-        "服务器返回了重定向，操作可能已生效。请先核对结果，避免重复提交。")
+      XCTAssertEqual(error.configurationFailure, .endpointChanged)
+      XCTAssertTrue(error.localizedDescription.contains(writeWarning))
+      XCTAssertFalse(error.localizedDescription.contains("重试"))
     }
     XCTAssertEqual(
       APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
@@ -778,7 +808,7 @@ final class APIRequestRedirectTests: XCTestCase {
     } catch let error as APIError {
       XCTAssertEqual(
         error.localizedDescription,
-        "服务器返回了重定向，操作可能已生效。请先核对结果，避免重复提交。")
+        "服务器返回了重定向，\(writeWarning)")
     }
     XCTAssertEqual(
       APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
@@ -816,7 +846,7 @@ final class APIRequestRedirectTests: XCTestCase {
     } catch let error as APIError {
       XCTAssertEqual(
         error.localizedDescription,
-        "服务器返回了重定向，操作可能已生效。请先核对结果，避免重复提交。")
+        "服务器返回了重定向，\(writeWarning)")
     }
     let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
     XCTAssertEqual(requests.count, 1)
@@ -843,7 +873,7 @@ final class APIRequestRedirectTests: XCTestCase {
     XCTAssertTrue(viewModel.isSaved)
     XCTAssertEqual(
       viewModel.errorMessage,
-      "订阅已保存。搜索时服务器返回了重定向，操作可能已生效。请先核对结果，避免重复提交。")
+      "订阅已保存。搜索时服务器返回了重定向，\(writeWarning)")
     let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
     XCTAssertEqual(requests.map(\.httpMethod), ["PUT", "POST"])
     XCTAssertEqual(requests.map { $0.url?.path }, ["/api/v1/subscribe", "/api/v1/subscribe/search/7"])
@@ -864,7 +894,7 @@ final class APIRequestRedirectTests: XCTestCase {
     let cancelled = await viewModel.cancelSubscription(confirmation: confirmation)
     XCTAssertFalse(cancelled)
     let warning = try XCTUnwrap(viewModel.unsubscribeFailureMessage)
-    XCTAssertTrue(warning.contains("操作可能已生效"))
+    XCTAssertTrue(warning.contains(writeWarning))
     XCTAssertFalse(warning.contains("请重试"))
     let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
     XCTAssertEqual(requests.map(\.httpMethod), ["DELETE"])
@@ -889,12 +919,14 @@ final class APIRequestRedirectTests: XCTestCase {
       _ = try await service.stopDownload(clientName: "qb", hash: "abc")
       XCTFail("跨主机跳转不能跟随")
     } catch let error as APIError {
-      XCTAssertEqual(
-        error.localizedDescription,
-        "服务器要求跳转到其他地址（https://redirect-elsewhere.local），已拒绝。如果这就是你的服务器地址，请改成它后重试")
+      let message = APIError.failureText(error, fallback: "暂停失败，请重试。")
+      XCTAssertTrue(message.contains("https://redirect-elsewhere.local"))
+      XCTAssertTrue(message.contains(writeWarning))
+      XCTAssertFalse(message.contains("重试"))
+      XCTAssertEqual(message, error.localizedDescription)
     }
-    XCTAssertEqual(
-      APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
+    XCTAssertEqual(APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
+    XCTAssertTrue(APIRequestRedirectURLProtocol.requests(host: "redirect-elsewhere.local").isEmpty)
   }
 
   /// 媒体服务器切换协议时也要保留反代前缀。
@@ -985,7 +1017,8 @@ final class APIRequestRedirectTests: XCTestCase {
         _ = try await service.manualTransfer(form: makeTransferForm(), background: true)
         XCTFail("不应把 3xx 当作写入回执")
       } catch let error as APIError {
-        XCTAssertEqual(error.configurationFailure, code == 304 ? nil : .unconfirmedWrite)
+        XCTAssertEqual(error.configurationFailure, code == 304 ? nil : .unknown)
+        XCTAssertEqual(error.isUnconfirmedWrite, code != 304)
       }
     }
   }
@@ -1104,7 +1137,7 @@ final class APIRequestRedirectTests: XCTestCase {
       } catch let error as APIError {
         XCTAssertEqual(
           APIError.failureText(error, fallback: "整理失败，请重试。"),
-          "服务器返回了重定向，操作可能已生效。请先核对结果，避免重复提交。")
+          "服务器返回了重定向，\(writeWarning)")
       }
       XCTAssertEqual(APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
       XCTAssertTrue(APIRequestRedirectURLProtocol.requests(host: "redirect-elsewhere.local").isEmpty)
@@ -1172,7 +1205,11 @@ final class APIRequestRedirectTests: XCTestCase {
       "3xx 上设置的 Cookie 要出现在下一跳")
   }
 
-  /// 公开图片可以跨协议跳转，Cookie 只留在受保护边界内，离开一次后不再回挂。
+  private func imageRedirect(from source: URLRequest) throws -> HTTPURLResponse {
+    try XCTUnwrap(HTTPURLResponse(url: XCTUnwrap(source.url), statusCode: 302, httpVersion: nil, headerFields: nil))
+  }
+
+  /// MoviePilot Cookie 只留在受保护边界内，离开一次后不再回挂。
   func testProtectedImageRedirectKeepsCookieOnlyUntilLeavingBoundary() throws {
     let tracker = ImageRedirectDelegate(startedProtected: true, baseURL: "https://img.example.com") { _ in
       "c=inside"
@@ -1181,20 +1218,20 @@ final class APIRequestRedirectTests: XCTestCase {
     let inside = URLRequest(
       url: try XCTUnwrap(URL(string: "https://img.example.com/api/v1/system/cache/image")))
     XCTAssertEqual(
-      tracker.adjustedRequest(inside)?.value(forHTTPHeaderField: "Cookie"),
+      try tracker.adjustedRequest(inside, response: imageRedirect(from: inside))?.value(forHTTPHeaderField: "Cookie"),
       "c=inside")
 
     var outside = URLRequest(url: try XCTUnwrap(URL(string: "http://cdn.example.com/a.jpg")))
     outside.setValue("c=inside", forHTTPHeaderField: "Cookie")
     outside.setValue("Bearer private", forHTTPHeaderField: "Authorization")
-    let forwarded = try XCTUnwrap(tracker.adjustedRequest(outside))
+    let forwarded = try XCTUnwrap(tracker.adjustedRequest(outside, response: imageRedirect(from: inside)))
     XCTAssertEqual(forwarded.url, outside.url)
     XCTAssertNil(forwarded.value(forHTTPHeaderField: "Cookie"))
     XCTAssertNil(forwarded.value(forHTTPHeaderField: "Authorization"))
 
     // 离开一次之后再绕回受保护路径，也不再回挂凭据。
     XCTAssertNil(
-      tracker.adjustedRequest(inside)?.value(forHTTPHeaderField: "Cookie"),
+      try tracker.adjustedRequest(inside, response: imageRedirect(from: outside))?.value(forHTTPHeaderField: "Cookie"),
       "链条离开过受保护边界后，后面的跳转不能再带 Cookie")
   }
 
@@ -1321,24 +1358,26 @@ final class APIRequestRedirectTests: XCTestCase {
 
     let toCDN = URLRequest(url: try XCTUnwrap(URL(string: "https://cdn.example.com/a.jpg")))
     let back = URLRequest(url: protected)
+    let origin = try imageRedirect(from: back)
+    let cdn = try imageRedirect(from: toCDN)
     XCTAssertNil(
-      firstHandler.coordinator.adjustedRequest(toCDN, downloadTask: firstTask)?
+      firstHandler.coordinator.adjustedRequest(toCDN, response: origin, downloadTask: firstTask)?
         .value(forHTTPHeaderField: "Cookie"))
 
     XCTAssertNil(
-      firstHandler.coordinator.adjustedRequest(back, downloadTask: firstTask)?
+      firstHandler.coordinator.adjustedRequest(back, response: cdn, downloadTask: firstTask)?
         .value(forHTTPHeaderField: "Cookie"),
       "同一任务离开过受保护边界后，后面的跳转不能再带 Cookie")
 
     XCTAssertEqual(
-      secondHandler.coordinator.adjustedRequest(back, downloadTask: otherTask)?
+      secondHandler.coordinator.adjustedRequest(back, response: origin, downloadTask: otherTask)?
         .value(forHTTPHeaderField: "Cookie"),
       "c=inside",
       "另一个下载任务不继承前一个任务的跳转历史")
 
     let redirected = try XCTUnwrap(secondHandler.coordinator.adjustedRequest(
       URLRequest(url: try XCTUnwrap(URL(string: "http://img.example.com/a.jpg"))),
-      downloadTask: otherTask))
+      response: origin, downloadTask: otherTask))
     XCTAssertEqual(redirected.url?.scheme, "http")
     XCTAssertNil(redirected.value(forHTTPHeaderField: "Cookie"))
   }
@@ -1597,7 +1636,15 @@ final class APIRequestRedirectTests: XCTestCase {
         $0.status = status
         $0.downloadControl = URL(string: "https://redirect-tests.local/api/v1/download/\(path)?name=other&hop=2")
       }
-      try await assertRefused { _ = try await service.stopDownload(clientName: "qb", hash: "abc") }
+      do {
+        _ = try await service.stopDownload(clientName: "qb", hash: "abc")
+        XCTFail("不能重发到其他动作、下载器或任务")
+      } catch let error as APIError {
+        XCTAssertEqual(error.configurationFailure, status == 303 ? .unsafeReplay : .endpointChanged)
+        XCTAssertTrue(error.localizedDescription.contains(writeWarning))
+        XCTAssertFalse(error.localizedDescription.contains("重试"))
+      }
+      XCTAssertEqual(APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
     }
   }
 

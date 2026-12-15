@@ -217,6 +217,44 @@ final class MPImageWarmerTests: XCTestCase {
     XCTAssertNil(external.request?.value(forHTTPHeaderField: "Cookie"))
   }
 
+  func testWarmRedirectCookiesRespectHostPathSecureAndOriginalBoundary() throws {
+    let session = URLSession(configuration: .ephemeral)
+    defer { session.invalidateAndCancel() }
+    let server = "https://mp.example.com"
+    let protected = server + "/api/v1/system/cache/image"
+    let task = session.dataTask(with: try XCTUnwrap(URL(string: protected)))
+    let delegate = MPImageWarmSessionDelegate()
+    let tracker = ImageRedirectDelegate(startedProtected: true, baseURL: server, token: "secret") { _ in "mp=private" }
+    delegate.register(tracker, key: "poster", for: task)
+
+    func hop(_ from: String, _ to: String, cookie: String? = nil) throws -> String? {
+      let response = try XCTUnwrap(HTTPURLResponse(
+        url: XCTUnwrap(URL(string: from)), statusCode: 302, httpVersion: nil,
+        headerFields: cookie.map { ["Set-Cookie": $0] }))
+      var proposed = URLRequest(url: try XCTUnwrap(URL(string: to)))
+      proposed.setValue("mp=private", forHTTPHeaderField: "Cookie")
+      proposed.setValue("Bearer secret", forHTTPHeaderField: "Authorization")
+      let box = RedirectRequestBox()
+      delegate.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: proposed) {
+        box.request = $0
+      }
+      let request = try XCTUnwrap(box.request)
+      XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+      return request.value(forHTTPHeaderField: "Cookie")
+    }
+
+    let grant = "https://cdn.example.com/grant"
+    let poster = "https://cdn.example.com/images/1"
+    let insecure = "http://cdn.example.com/images/2"
+    let other = "https://other.example.com/images/1"
+    XCTAssertNil(try hop(protected, grant, cookie: "mp=private; Domain=example.com; Path=/"))
+    XCTAssertEqual(try hop(grant, poster, cookie: "grant=ok; Secure; Path=/images"), "grant=ok")
+    XCTAssertNil(try hop(poster, insecure))
+    XCTAssertNil(try hop(insecure, grant))
+    XCTAssertNil(try hop(grant, other, cookie: "parent=wide; Domain=example.com; Path=/"))
+    XCTAssertNil(try hop(other, protected, cookie: "fake=mp; Domain=example.com; Path=/"))
+  }
+
   func testInFlightWarmIsSharedUntilEveryOwnerCancels() async throws {
     MPImageWarmURLProtocol.reset(finishesImmediately: false)
     let configuration = MPImageWarmer.makeConfiguration()

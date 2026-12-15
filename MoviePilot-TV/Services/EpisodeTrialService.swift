@@ -723,8 +723,8 @@ final class EpisodeTrialService: ObservableObject {
     if let blocked = credentials.first(where: { $0.target.episodeKey == key })?.blockedWrite {
       return .unavailable(blocked.message)
     }
-    if let reason = (error as? APIError)?.configurationFailure {
-      return .unavailable(APIError.untrustedRedirectText(reason))
+    if let error = error as? APIError, error.configurationFailure != nil {
+      return .unavailable(error.localizedDescription)
     }
     return Self.unconfirmedQuery
   }

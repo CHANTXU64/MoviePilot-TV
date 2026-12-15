@@ -238,6 +238,21 @@ final class TopShelfRefreshClientTests: XCTestCase {
       })
   }
 
+  func testExtensionUsesCDNCookieAfterLeavingProtectedImage() async throws {
+    TopShelfRefreshURLProtocol.configure(image: originalImageData)
+    TopShelfRefreshURLProtocol.resourceCookie = "resource_cookie=owner; Path=/"
+    TopShelfRefreshURLProtocol.imageRedirectTarget = URL(string: "http://image.local/grant")
+    try configureImages(cache: true)
+    try await refresh()
+    let grants = TopShelfRefreshURLProtocol.requests.filter { $0.url?.path == "/grant" }
+    let posters = TopShelfRefreshURLProtocol.requests.filter { $0.url?.path == "/private/poster" }
+    XCTAssertFalse(grants.isEmpty)
+    XCTAssertEqual(posters.count, grants.count)
+    XCTAssertTrue(grants.allSatisfy { $0.value(forHTTPHeaderField: "Cookie") == nil })
+    XCTAssertTrue(posters.allSatisfy { $0.value(forHTTPHeaderField: "Cookie") == "poster=granted" })
+    XCTAssertTrue((grants + posters).allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil })
+  }
+
   func testExtensionImageRedirectKeepsCookieOnlyInsideProtectedBoundary() async throws {
     for target in [
       "http://shelf.local/mp/api/v1/system/img/0?redirected=true",
@@ -878,6 +893,14 @@ private final class TopShelfRefreshURLProtocol: URLProtocol, @unchecked Sendable
         headerFields: ["Location": redirectTarget.absoluteString])!
       client?.urlProtocol(
         self, wasRedirectedTo: URLRequest(url: redirectTarget), redirectResponse: response)
+      return
+    }
+    if request.url?.host == "image.local", path == "/grant" {
+      let target = URL(string: "http://image.local/private/poster")!
+      let response = HTTPURLResponse(
+        url: request.url!, statusCode: 302, httpVersion: nil,
+        headerFields: ["Location": target.absoluteString, "Set-Cookie": "poster=granted; Path=/private"])!
+      client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: response)
       return
     }
     let protectedImage = path.hasPrefix("/mp/api/v1/system/")

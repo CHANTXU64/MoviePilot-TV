@@ -284,7 +284,7 @@ class SubscribeSheetViewModel: ObservableObject {
             hasPreparedSubscription = true
           } else {
             guard let profileKey = apiService.profileKey,
-              let newId = try await createSubscription(from: sessionSnapshot)
+              let newId = try await apiService.addSubscription(request: subscribe.addRequest, subscribe: subscribe)
             else {
               canRetryLoad = true
               loadErrorMessage = "暂时无法创建订阅，请重试。"
@@ -316,6 +316,7 @@ class SubscribeSheetViewModel: ObservableObject {
         clearLoadedOptions()
         return false
       } catch {
+        guard canPublishLoadResult(from: sessionSnapshot) else { return false }
         Logger.error("Failed to prepare a new subscription: \(error)")
         canRetryLoad = subscribe.id == nil || currentCreatedSubscriptionReceipt() != nil
         loadErrorMessage = APIError.failureText(
@@ -405,22 +406,6 @@ class SubscribeSheetViewModel: ObservableObject {
       return nil
     }
     return receipt
-  }
-
-  /// 创建尚未拿到 ID 时也可能已落库。只刷新列表，不认领或删除没有回执的订阅。
-  private func createSubscription(from snapshot: APIServiceSessionSnapshot) async throws -> Int? {
-    do {
-      return try await apiService.addSubscription(request: subscribe.addRequest, subscribe: subscribe)
-    } catch APIError.untrustedRedirect(let reason) {
-      guard canPublishLoadResult(from: snapshot) else { throw CancellationError() }
-      refreshAfterUnconfirmedWrite()
-      throw APIError.untrustedRedirect(reason)
-    }
-  }
-
-  private func refreshAfterUnconfirmedWrite() {
-    apiService.sessionScope.invalidateSubscriptionCaches()
-    NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
   }
 
   private func prepareCreatedSubscription(
@@ -617,7 +602,7 @@ class SubscribeSheetViewModel: ObservableObject {
 
     let snapshot = apiService.sessionSnapshot()
     do {
-      guard apiService.canAccess(.subscribe), let ownerProfileKey = apiService.profileKey else {
+      guard apiService.canAccess(.subscribe), apiService.profileKey != nil else {
         return false
       }
       if !isSaved || subscribe != original {
@@ -636,9 +621,10 @@ class SubscribeSheetViewModel: ObservableObject {
         didWriteInLastSave = true
         publishDeferredSaveSuccessIfNeeded()
       }
-      // 保存完成后只在同一账号内继续启用、搜索和刷新订阅状态。
+      // 启用或搜索结果未知时，订阅 API 已通知列表核对，不再重复强刷。
+      var needsRefresh = true
       defer {
-        if apiService.profileKey == ownerProfileKey {
+        if needsRefresh, canPublishLoadResult(from: snapshot) {
           NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
         }
       }
@@ -664,6 +650,7 @@ class SubscribeSheetViewModel: ObservableObject {
         } catch is CancellationError {
           return true
         } catch {
+          needsRefresh = (error as? APIError)?.isUnconfirmedWrite != true
           Logger.error("Failed to resume saved subscription \(id): \(error)")
           errorMessage = APIError.failureText(
             error, fallback: "订阅已保存，但暂时未能启用。你可以稍后在订阅页面重试。", prefix: "订阅已保存。启用时")
@@ -685,6 +672,7 @@ class SubscribeSheetViewModel: ObservableObject {
       } catch is CancellationError {
         return true
       } catch {
+        needsRefresh = (error as? APIError)?.isUnconfirmedWrite != true
         Logger.error("Failed to search saved subscription \(id): \(error)")
         errorMessage = APIError.failureText(
           error, fallback: "订阅已保存，但没有开始搜索。你可以稍后手动搜索。", prefix: "订阅已保存。搜索时")
@@ -697,12 +685,9 @@ class SubscribeSheetViewModel: ObservableObject {
       return false
     } catch {
       Logger.error("Failed to save subscription: \(error)")
-      if case APIError.untrustedRedirect = error {
-        guard canPublishLoadResult(from: snapshot) else { return false }
-        if !isSaved, currentCreatedSubscriptionReceipt() != nil {
-          createdSubscriptionReceipt?.phase = .saveUnconfirmed
-        }
-        refreshAfterUnconfirmedWrite()
+      guard canPublishLoadResult(from: snapshot) else { return false }
+      if (error as? APIError)?.isUnconfirmedWrite == true, !isSaved, currentCreatedSubscriptionReceipt() != nil {
+        createdSubscriptionReceipt?.phase = .saveUnconfirmed
       }
       errorMessage = APIError.failureText(error, fallback: "暂时无法保存订阅，请稍后重试。")
       return false

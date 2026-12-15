@@ -20,12 +20,16 @@ nonisolated final class ImageRedirectDelegate: NSObject, URLSessionTaskDelegate,
   private let cookieHeader: @Sendable (URL) -> String?
   private let lock = NSLock()
   private var mayAuthenticate: Bool
+  private let serverHost: String?
+  // 每个下载任务只在发放 Cookie 的第三方主机内复用，不写入 MoviePilot 会话。
+  private var siteCookies: [String: ResourceCookieVault] = [:]
 
   init(
     startedProtected: Bool, baseURL: String, token: String? = nil,
     cookieHeader: @escaping @Sendable (URL) -> String?
   ) {
     mayAuthenticate = startedProtected
+    serverHost = URL(string: baseURL)?.host?.lowercased()
     self.baseURL = baseURL
     self.token = token
     self.cookieHeader = cookieHeader
@@ -41,16 +45,29 @@ nonisolated final class ImageRedirectDelegate: NSObject, URLSessionTaskDelegate,
     return redirected
   }
 
-  func adjustedRequest(_ request: URLRequest) -> URLRequest? {
+  func adjustedRequest(_ request: URLRequest, response: HTTPURLResponse) -> URLRequest? {
     guard var redirected = Self.publicRequest(request), let destination = redirected.url else { return nil }
-    let shouldAuthenticate = lock.withLock {
-      mayAuthenticate = mayAuthenticate
-        && moviePilotImageEndpointSegments(destination, baseURL: baseURL, allowSchemeChange: true) != nil
-      return mayAuthenticate
-    }
-    if shouldAuthenticate {
+    lock.lock()
+    defer { lock.unlock() }
+    if mayAuthenticate,
+      moviePilotImageEndpointSegments(destination, baseURL: baseURL, allowSchemeChange: true) != nil
+    {
       if let token { redirected.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
       redirected.setValue(cookieHeader(destination), forHTTPHeaderField: "Cookie")
+      return redirected
+    }
+
+    // 保护范围内的响应不能为站外跳转发放 Cookie，绕回服务器也不恢复认证。
+    if !mayAuthenticate, let source = response.url, let host = source.host?.lowercased(),
+      host != serverHost, response.value(forHTTPHeaderField: "Set-Cookie") != nil
+    {
+      let vault = siteCookies[host] ?? ResourceCookieVault()
+      vault.update(from: response, for: source)
+      siteCookies[host] = vault
+    }
+    mayAuthenticate = false
+    if let host = destination.host?.lowercased(), host != serverHost {
+      redirected.setValue(siteCookies[host]?.cookieHeader(for: destination), forHTTPHeaderField: "Cookie")
     }
     return redirected
   }
@@ -61,7 +78,7 @@ nonisolated final class ImageRedirectDelegate: NSObject, URLSessionTaskDelegate,
     newRequest request: URLRequest,
     completionHandler: @escaping @Sendable (URLRequest?) -> Void
   ) {
-    completionHandler(adjustedRequest(request))
+    completionHandler(adjustedRequest(request, response: response))
   }
 }
 

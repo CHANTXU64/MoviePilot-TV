@@ -270,7 +270,7 @@ final class MPImageWarmSessionDelegate: NSObject, URLSessionDataDelegate,
       completionHandler(ImageRedirectDelegate.publicRequest(request))
       return
     }
-    completionHandler(tracker.adjustedRequest(request))
+    completionHandler(tracker.adjustedRequest(request, response: response))
   }
 
   func urlSession(

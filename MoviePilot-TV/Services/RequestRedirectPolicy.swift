@@ -4,14 +4,12 @@ import Foundation
 nonisolated enum RedirectRefusal: Error, Sendable, Equatable {
   /// 同主机 http→https，路径仍在同一个 API 前缀下：给出该填的服务器地址。
   case httpsUpgrade(suggestedServerURL: String)
-  /// 旧会话的写入遇到强制升级，既不能自动重发，也不能断言写入未生效。
-  case writeRequiresHTTPS(suggestedServerURL: String)
   /// 请求在反代和后端之间来回跳转。
   case redirectLoop
   /// 不能改变请求端点或业务参数。
   case endpointChanged
-  /// 跳转无法证明写入成功或失败，不能自动重发。
-  case unconfirmedWrite
+  /// 跟随会重放操作或把结果页当作写入回执。
+  case unsafeReplay
   /// 303 改用 GET 会丢失登录表单或查询参数。
   case postBodyRequired
   /// 同一服务器的相同端点多了反向代理前缀。
@@ -41,7 +39,8 @@ nonisolated struct RequestRedirectPolicy: Sendable {
   func refusal(
     from source: URL, to destination: URL, semantics: RequestSemantics, status: Int, isFirstRedirect: Bool
   ) -> RedirectRefusal? {
-    if case .mutation = semantics, status == 303 { return .unconfirmedWrite }
+    // 303 的目标可以是正常的结果页，不能用它推断用户应改填的服务器地址。
+    if semantics.isMutation, status == 303 { return .unsafeReplay }
     guard isFirstRedirect, source != destination else { return .redirectLoop }
 
     let normalization = isAPIAddressNormalization(from: source, to: destination)
@@ -57,12 +56,9 @@ nonisolated struct RequestRedirectPolicy: Sendable {
     guard Self.redirectStatusCodes.contains(status) else { return .unknown }
     switch semantics {
     case .mutation:
-      guard normalization else { return .unconfirmedWrite }
+      guard normalization else { return .endpointChanged }
       if status == 307 || status == 308 { return nil }
-      if upgradesToHTTPS, case .httpsUpgrade(let address) = refusal(for: destination, upgradeFrom: source) {
-        return .writeRequiresHTTPS(suggestedServerURL: address)
-      }
-      return .unconfirmedWrite
+      return upgradesToHTTPS ? refusal(for: destination, upgradeFrom: source) : .unsafeReplay
     case .queryPost, .authentication:
       if status == 303 { return .postBodyRequired }
       return normalization ? nil : .endpointChanged

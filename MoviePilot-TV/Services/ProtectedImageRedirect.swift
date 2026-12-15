@@ -33,7 +33,9 @@ nonisolated final class ProtectedImageRedirectCoordinator: @unchecked Sendable {
     return ProtectedImageRedirectHandler(coordinator: self)
   }
 
-  func adjustedRequest(_ newRequest: URLRequest, downloadTask: AnyObject) -> URLRequest? {
+  func adjustedRequest(
+    _ newRequest: URLRequest, response: HTTPURLResponse, downloadTask: AnyObject
+  ) -> URLRequest? {
     let key = ObjectIdentifier(downloadTask)
     lock.lock()
     pruneReleasedTasksLocked()
@@ -45,7 +47,7 @@ nonisolated final class ProtectedImageRedirectCoordinator: @unchecked Sendable {
       entries[key] = Entry(downloadTask: downloadTask, tracker: tracker)
     }
     lock.unlock()
-    return tracker.adjustedRequest(newRequest)
+    return tracker.adjustedRequest(newRequest, response: response)
   }
 
   private func pruneReleasedTasks() {
@@ -68,6 +70,6 @@ nonisolated struct ProtectedImageRedirectHandler: ImageDownloadRedirectHandler {
     response: HTTPURLResponse,
     newRequest: URLRequest
   ) async -> URLRequest? {
-    coordinator.adjustedRequest(newRequest, downloadTask: task)
+    coordinator.adjustedRequest(newRequest, response: response, downloadTask: task)
   }
 }

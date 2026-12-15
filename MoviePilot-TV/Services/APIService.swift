@@ -1616,13 +1616,15 @@ class APIService: ObservableObject {
         throw CancellationError()
       }
       if let refusal = redirect.refusal(on: error) {
-        throw APIError.untrustedRedirect(refusal)
+        throw APIError.untrustedRedirect(refusal, writeUnconfirmed: semantics.isMutation)
       }
       throw APIError.networkError(error)
     }
     try Task.checkCancellation()
     if requireCurrentLease { try validate(lease) }
-    if let refusal = redirect.refusal(for: result.1) { throw APIError.untrustedRedirect(refusal) }
+    if let refusal = redirect.refusal(for: result.1) {
+      throw APIError.untrustedRedirect(refusal, writeUnconfirmed: semantics.isMutation)
+    }
     return result
   }
 
@@ -1913,8 +1915,8 @@ class APIService: ObservableObject {
       do {
         _ = try await makeRequest(endpoint: "/user/current")
         Logger.debug("Token/Session validation successful.")
-      } catch APIError.untrustedRedirect(let reason) {
-        handleAutomaticSessionRecoveryFailure(APIError.untrustedRedirect(reason), forEpoch: epoch)
+      } catch let error as APIError where error.configurationFailure != nil {
+        handleAutomaticSessionRecoveryFailure(error, forEpoch: epoch)
       } catch {
         Logger.debug("Silent token validation background process handled: \(error)")
       }
@@ -4336,6 +4338,21 @@ class APIService: ObservableObject {
     return try await decodeOrUnwrap([NotExistMediaInfo].self, from: data)
   }
 
+  /// 写入可能已生效时只让当前会话的订阅消费者重新读取，调用方仍收到原错误。
+  private func makeSubscriptionMutation(
+    endpoint: String, method: String, body: Data? = nil
+  ) async throws -> Data {
+    let snapshot = sessionSnapshot()
+    do {
+      return try await makeRequest(endpoint: endpoint, semantics: .mutation(method: method), body: body)
+    } catch let error as APIError where error.isUnconfirmedWrite {
+      try validateSessionSnapshot(snapshot)
+      invalidateSubscriptionCaches()
+      NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
+      throw error
+    }
+  }
+
   /// 更新订阅编辑草稿（PUT /subscribe/）；新增订阅使用 addSubscription。
   /// v3 只提交变化字段，v2 必须提交完整快照，差异由 `backendEndpoints.subscriptionUpdateBody` 承担。
   /// 版本未解析时由协议实现拒绝写入，避免猜错形状把旧草稿整条写回或清空 v2 配置。
@@ -4344,11 +4361,7 @@ class APIService: ObservableObject {
   ) {
     let body = try backendEndpoints.subscriptionUpdateBody(original: original, draft: draft)
     let endpoint = "/subscribe/"
-    let data = try await makeRequest(
-      endpoint: endpoint,
-      semantics: .mutation(method: "PUT"),
-      body: body
-    )
+    let data = try await makeSubscriptionMutation(endpoint: endpoint, method: "PUT", body: body)
     let result = try decodeStrictActionResponseSync(from: data)
 
     if result.success {
@@ -4368,11 +4381,7 @@ class APIService: ObservableObject {
     subscribe: Subscribe
   ) async throws -> Int? {
     let body = try JSONEncoder().encode(request)
-    let data = try await makeRequest(
-      endpoint: "/subscribe/",
-      semantics: .mutation(method: "POST"),
-      body: body
-    )
+    let data = try await makeSubscriptionMutation(endpoint: "/subscribe/", method: "POST", body: body)
 
     struct SubscribeAddResp: Decodable {
       let id: Int?
@@ -4393,8 +4402,8 @@ class APIService: ObservableObject {
     _ request: EpisodeTrialCreateSubscription
   ) async throws -> EpisodeTrialCreateReceipt {
     struct Receipt: Decodable { let id: Int? }
-    let data = try await makeRequest(
-      endpoint: "/subscribe/", semantics: .mutation(method: "POST"), body: JSONEncoder().encode(request))
+    let data = try await makeSubscriptionMutation(
+      endpoint: "/subscribe/", method: "POST", body: JSONEncoder().encode(request))
     let response = try JSONDecoder().decode(ApiResponse<Receipt>.self, from: data)
     if response.success == false, (response.data?.id ?? 0) == 0 { return .rejected }
     guard response.success == true, let id = response.data?.id, id > 0 else { return .unconfirmed }
@@ -4405,7 +4414,7 @@ class APIService: ObservableObject {
 
   /// 普通搜索和试看补搜都会提交任务。v2 使用 GET，支持试看的 v3 使用 POST。
   private func submitSubscriptionSearch(id: Int, method: String) async throws -> Data {
-    try await makeRequest(endpoint: "/subscribe/search/\(id)", semantics: .mutation(method: method))
+    try await makeSubscriptionMutation(endpoint: "/subscribe/search/\(id)", method: method)
   }
 
   func searchEpisodeTrialSubscription(id: Int) async throws -> EpisodeTrialSearchReceipt {
@@ -4442,7 +4451,7 @@ class APIService: ObservableObject {
   /// 调用方须再查一次批次确认已结束，才能删除订阅。
   func cancelEpisodeTrialBatch(id: String) async throws -> Bool {
     guard EpisodeTrialBatch.isValidID(id) else { throw APIError.invalidURL }
-    let data = try await makeRequest(endpoint: "/subscribe/execution/batches/\(id)/cancel", semantics: .mutation(method: "PUT"))
+    let data = try await makeSubscriptionMutation(endpoint: "/subscribe/execution/batches/\(id)/cancel", method: "PUT")
     return try decodeStrictActionResponseSync(from: data).success
   }
 
@@ -4455,9 +4464,9 @@ class APIService: ObservableObject {
 
   /// 按订阅 ID 删除，失败时带上 MoviePilot 给的原因。
   func deleteSubscriptionResult(id: Int) async throws -> (success: Bool, message: String?) {
-    let data = try await makeRequest(
+    let data = try await makeSubscriptionMutation(
       endpoint: "/subscribe/\(id)",
-      semantics: .mutation(method: "DELETE")
+      method: "DELETE"
     )
     let result = try decodeStrictActionResponseSync(from: data)
     if result.success {
@@ -4509,9 +4518,9 @@ class APIService: ObservableObject {
     success: Bool, message: String?
   ) {
     let spec = try backendEndpoints.mediaSubscriptionDeleteEndpoint(identity: identity, season: season)
-    let data = try await makeRequest(
+    let data = try await makeSubscriptionMutation(
       endpoint: try buildEndpoint(path: spec.path, params: spec.params),
-      semantics: .mutation(method: "DELETE")
+      method: "DELETE"
     )
     let result = try decodeStrictActionResponseSync(from: data)
     if result.success {
@@ -4525,9 +4534,9 @@ class APIService: ObservableObject {
   /// - 应用场景: 在"订阅分享"中，点击"复用"按钮，基于分享的配置创建一个新的个人订阅。
   func forkSubscription(share: SubscribeShare) async throws -> Int {
     let body = try JSONEncoder().encode(share)
-    let data = try await makeRequest(
+    let data = try await makeSubscriptionMutation(
       endpoint: "/subscribe/fork",
-      semantics: .mutation(method: "POST"),
+      method: "POST",
       body: body
     )
     struct ForkResponse: Decodable {
@@ -4563,7 +4572,7 @@ class APIService: ObservableObject {
     success: Bool, message: String?
   ) {
     let endpoint = try buildEndpoint(path: "/subscribe/status/\(id)", params: ["state": state])
-    let data = try await makeRequest(endpoint: endpoint, semantics: .mutation(method: "PUT"))
+    let data = try await makeSubscriptionMutation(endpoint: endpoint, method: "PUT")
     let result = try decodeStrictActionResponseSync(from: data)
     if result.success {
       invalidateSubscriptionCaches()
@@ -4589,9 +4598,9 @@ class APIService: ObservableObject {
   func resetSubscription(id: Int) async throws -> (
     success: Bool, message: String?
   ) {
-    let data = try await makeRequest(
+    let data = try await makeSubscriptionMutation(
       endpoint: "/subscribe/reset/\(id)",
-      semantics: .mutation(method: backendEndpoints.subscriptionMaintenanceMethod)
+      method: backendEndpoints.subscriptionMaintenanceMethod
     )
     let result = try decodeStrictActionResponseSync(from: data)
     if result.success {

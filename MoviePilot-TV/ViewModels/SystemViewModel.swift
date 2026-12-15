@@ -200,9 +200,9 @@ enum CredentialRefreshFailure: Equatable {
       self = .unretryable("服务器地址无效")
     case .decodingError:
       self = .unretryable("服务器返回异常")
-    case .untrustedRedirect(let refusal):
+    case .untrustedRedirect:
       // 地址被反向代理或子域映射跳到了别处：只能改服务器地址，重试和重新登录都不会变。
-      self = .redirectRefused(APIError.untrustedRedirectText(refusal))
+      self = .redirectRefused(apiError.localizedDescription)
     case .backendVersionUnavailable:
       // 版本读取会随会话恢复重试，保留可重试语义。
       self = .rejected("MoviePilot 版本未知")

@@ -19,7 +19,6 @@ nonisolated final class RequestRedirectDelegate: NSObject, URLSessionTaskDelegat
     guard let http = response as? HTTPURLResponse,
       RequestRedirectPolicy.redirectStatusCodes.contains(http.statusCode)
     else { return nil }
-    if case .mutation = semantics { return .unconfirmedWrite }
     return .unknown
   }
 
