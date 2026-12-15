@@ -1497,6 +1497,22 @@ final class APIRequestRedirectTests: XCTestCase {
     XCTAssertNil(redirected.value(forHTTPHeaderField: "Cookie"))
   }
 
+  /// 经主界面真实的图片下载入口：受保护图片被反代原样降到 http 时，地址里的 Plex 令牌不能明文发出。
+  func testProtectedImageDownloadRefusesDowngradeFromMoviePilotHost() async throws {
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+    let url = try XCTUnwrap(
+      URL(string: "https://redirect-tests.local/api/v1/system/img/0?hop=downgrade&imgurl=http%3A%2F%2Fplex.local%2Fthumb%3FX-Plex-Token%3Dsecret"))
+    XCTAssertTrue(service.isProtectedImageURL(url))
+    let downloader = try XCTUnwrap(service.imageDownloader(for: url))
+    do {
+      _ = try await downloader.downloadImage(with: url, options: service.imageOptions(for: url))
+      XCTFail("降级跳转不能取到图片")
+    } catch {}
+    let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+    XCTAssertEqual(requests.compactMap { $0.url?.scheme }, ["https"], "令牌不能随 http 那一跳明文发出")
+  }
+
   /// 实际下载器合并同一 URL 的并发加载时，跳转状态仍按底层任务保存：
   /// 初始请求带 Cookie，经 CDN 回到受保护地址的那一跳不能重新挂上 Cookie。
   func testProtectedImageDownloaderAppliesRedirectPolicyAcrossMergedLoads() async throws {
@@ -2466,6 +2482,15 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
       case "/api/v1/system/img/0":
         if query(url, "hop") == "3" {
           respond(statusCode: 200, contentType: "image/png", data: Self.imagePNG)
+        } else if query(url, "hop") == "downgrade" {
+          // 反代把图片代理地址原样搬到 http；http 那一跳能取到图，修复前下载会成功。
+          if url.scheme == "https" {
+            var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+            components.scheme = "http"
+            redirect(to: components.url!)
+          } else {
+            respond(statusCode: 200, contentType: "image/png", data: Self.imagePNG)
+          }
         } else {
           Self.waitForImageStart()
           redirect(to: URL(string: "https://cdn-redirect-tests.local/a.jpg")!)

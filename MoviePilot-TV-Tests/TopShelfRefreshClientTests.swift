@@ -910,9 +910,9 @@ private final class TopShelfRefreshURLProtocol: URLProtocol, @unchecked Sendable
     if URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.path
       == "/mp/api/v1/recommend/custom", let redirectTarget
     {
-      // 模拟 URLSession 在响应地址上补全 HTTP 默认端口。
+      // 模拟 URLSession 在响应地址上补全该协议的默认端口。
       var source = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
-      source.port = 80
+      source.port = source.scheme == "https" ? 443 : 80
       let response = HTTPURLResponse(
         url: source.url!, statusCode: 307, httpVersion: nil,
         headerFields: ["Location": redirectTarget.absoluteString])!
