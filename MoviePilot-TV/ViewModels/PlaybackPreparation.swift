@@ -4,39 +4,85 @@ import Foundation
 /// 播放协调器和单集对应都要用，放在这里避免两者互相依赖。
 @MainActor
 enum PlaybackPreparation {
-  /// MoviePilot 条目信息的来源：现查，或者用首页「继续观看」聚焦预热已经拿到的结果。
-  nonisolated enum MetadataSource {
-    /// 现查，最多等 `PlaybackMetadataLookup.timeout`。
-    case lookup
-    /// 预热已经给出结果；nil 表示预热在途超时，起播先放行、不再补查（界面用媒体服务器的信息）。
-    /// 预热跑完但没查到或失败时不会用这个分支，调用方仍传 `.lookup` 按原流程现读。
-    case prefetched(PlaybackMetadataLookup.Resolution?)
+  nonisolated static let serverEpisodeContextTimeout: Duration = .seconds(5)
+
+  /// 显示信息、选轨记忆和选集队列必须属于同一次条目识别。
+  private struct Details: Sendable {
+    var resolution: PlaybackMetadataLookup.Resolution?
+    var episode: QueuedEpisode?
+    var prewarm: PlaybackPrewarmState?
   }
 
-  /// 不是从详情页集列表起播（详情页的「播放」、首页最近入库）：播放信息和 MoviePilot 的条目信息同时取，
-  /// 后者最多等 `PlaybackMetadataLookup.timeout`，取不到就用媒体服务器的。
+  /// 正式取流与显示信息并行。两边都用写回完成后现读的条目，在交给播放器前确定有无队列。
   static func prepare(
     _ requested: ServerMediaItem, on connection: any MediaServerConnection, media: MediaInfo?, scope: PlaybackScope,
-    metadata: MetadataSource = .lookup
-  ) async throws -> PreparedPlayback {
-    let item = try await scope.run { try await playableItem(requested, on: connection) }
-    let stream: PreparedStream
-    let resolved: PlaybackMetadataLookup.Resolution?
-    switch metadata {
-    case .prefetched(let prefetched):
-      stream = try await prepareStream(for: item, on: connection, scope: scope)
-      resolved = prefetched
-    case .lookup:
-      async let moviePilot = PlaybackMetadataLookup.metadata(for: item, media: media, on: connection, scope: scope)
-      stream = try await prepareStream(for: item, on: connection, scope: scope)
-      resolved = await moviePilot
+    target: PlaybackTarget, prewarm: PlaybackPrewarmRequest?
+  ) async throws -> (playback: PreparedPlayback, prewarm: PlaybackPrewarmState?) {
+    // 服务器文件入口没有第二个候选。读回另一个 ID 时不能替用户播放那一份。
+    if let file = target.serverFile, file.server != connection.serverName || file.itemID != requested.id {
+      throw PlaybackError.notFound
     }
-    var prepared = PreparedPlayback(connection: connection, stream: stream, moviePilot: resolved?.metadata)
+    let item = try await scope.run { try await playableItem(requested, on: connection) }
+    async let lookup = details(for: item, on: connection, media: media, scope: scope, target: target, prewarm: prewarm)
+    let stream = try await prepareStream(for: item, on: connection, scope: scope)
+    let details = await lookup
+    try scope.check()
+    var prepared = PreparedPlayback(
+      connection: connection, stream: stream, episode: details.episode, moviePilot: details.resolution?.metadata)
     let type = item.kind == .movie ? "电影" : "电视剧"
     let known = media?.type == type ? MediaIdentifier.validNumericIdentifier(media?.tmdb_id) : nil
     let seriesID = requested.kind == .series ? requested.externalIDs["tmdb"].flatMap(Int.init) : nil
-    prepared.workTMDBID = known ?? MediaIdentifier.validNumericIdentifier(seriesID) ?? resolved?.workTMDBID
-    return prepared
+    prepared.workTMDBID = known ?? MediaIdentifier.validNumericIdentifier(seriesID) ?? details.resolution?.workTMDBID
+    return (prepared, details.prewarm)
+  }
+
+  private static func details(
+    for item: ServerMediaItem, on connection: any MediaServerConnection, media: MediaInfo?, scope: PlaybackScope,
+    target: PlaybackTarget, prewarm: PlaybackPrewarmRequest?
+  ) async -> Details {
+    let server = connection.serverName
+    let file = ServerFileRef(server: server, itemID: item.id)
+    let isEpisodeEntry = item.kind == .episode && target == .serverEpisode(serverName: server, itemID: item.id)
+
+    if let prewarm, prewarm.state != .cold {
+      let value = await prewarm.value()
+      guard scope.canContinue else { return Details() }
+      switch value {
+      case .movie(let identity, let movie)
+        where item.kind == .movie && target == .serverItem(serverName: server, itemID: item.id)
+          && PlaybackMetadataLookup.lookupMedia(externalIDs: item.externalIDs, type: "电影")?.identity == identity:
+        return Details(resolution: movie, prewarm: prewarm.state)
+      case .episode(let context) where isEpisodeEntry && context.matches(item, file: file):
+        return episodeDetails(context, state: prewarm.state, scope: scope)
+      case nil where prewarm.state == .inFlight:
+        // 本次等的加载失败、查不到或超时。立即放行，不再给同一请求一轮新的等待时间。
+        return Details(prewarm: .inFlight)
+      default:
+        // 结果过期或与当前文件冲突，整份退回现查，不沿用其中任何字段。
+        break
+      }
+    }
+
+    let state: PlaybackPrewarmState? = prewarm == nil ? nil : .cold
+    if isEpisodeEntry,
+      let context = await PlaybackMetadataLookup.withinTimeout(serverEpisodeContextTimeout, {
+        await PlaybackPrewarmStore.episodeContext(for: item, on: connection, scope: scope)
+      })
+    {
+      return episodeDetails(context, state: state, scope: scope)
+    }
+    let resolved = await PlaybackMetadataLookup.metadata(for: item, media: media, on: connection, scope: scope)
+    return Details(resolution: resolved, prewarm: state)
+  }
+
+  /// 识别这一集时已读过集列表。直接用同一份数据，避免显示信息与队列来自两次查询。
+  private static func episodeDetails(
+    _ context: PlaybackPrewarmValue.EpisodeContext, state: PlaybackPrewarmState?, scope: PlaybackScope
+  ) -> Details {
+    guard let api = scope.apiService else { return Details() }
+    let resolution = PlaybackMetadataLookup.Resolution(
+      metadata: PlaybackMetadataLookup.metadata(for: context.queued, api: api), workTMDBID: context.detail.tmdb_id)
+    return Details(resolution: resolution, episode: context.queued, prewarm: state)
   }
 
   /// 按集播放（`episode` 不为 nil）时条目信息来自集列表；换版本时由调用方沿用原来的。
@@ -46,9 +92,10 @@ enum PlaybackPreparation {
   ) async throws -> PreparedPlayback {
     let item = try await playableItem(requested, on: connection)
     let stream = try await prepareStream(for: item, on: connection, scope: scope, preferredSourceID: preferredSourceID)
+    guard let api = scope.apiService else { throw CancellationError() }
     return PreparedPlayback(
       connection: connection, stream: stream, episode: episode,
-      moviePilot: episode.map(PlaybackMetadataLookup.metadata(for:)))
+      moviePilot: episode.map { PlaybackMetadataLookup.metadata(for: $0, api: api) })
   }
 
   /// 整剧已解析到实际单集，多个媒体库副本也已选定本次要试的条目。

@@ -185,7 +185,7 @@ nonisolated struct QueuedEpisode: Equatable, Sendable {
 }
 
 /// 某台服务器上的一个文件（条目）。
-nonisolated struct ServerFileRef: Equatable, Codable, Sendable {
+nonisolated struct ServerFileRef: Hashable, Codable, Sendable {
   let server: String
   let itemID: String
 }

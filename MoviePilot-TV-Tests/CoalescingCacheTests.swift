@@ -103,8 +103,8 @@ final class CoalescingCacheTests: XCTestCase {
     XCTAssertEqual(probe.loadCount, 1)
   }
 
-  /// 只读状态：加载在途时为 true，完成（成功或失败）后为 false，不改变缓存本身。
-  func testLoadingValueTracksOnlyUnfinishedLoads() async throws {
+  /// 可以在加载完成后再等已取到的加载，不发起第二次请求。
+  func testPendingLoadCanBeAwaitedAfterCompletion() async throws {
     let cache = CoalescingCache<String, String>(ttl: 60, capacity: 10)
     let gate = LoadGate()
     let probe = LoadProbe()
@@ -116,16 +116,17 @@ final class CoalescingCacheTests: XCTestCase {
       }
     }
     await gate.waitForArrival()
-    XCTAssertTrue(cache.isLoadingValue(for: "key"))
-    XCTAssertFalse(cache.isLoadingValue(for: "other"))
+    let wait = try XCTUnwrap(cache.pendingLoad(for: "key"))
+    XCTAssertNil(cache.pendingLoad(for: "other"))
     gate.open()
     _ = try await read.value
-    XCTAssertFalse(cache.isLoadingValue(for: "key"), "加载完成后不再算在途")
+    try await wait()
+    XCTAssertNil(cache.pendingLoad(for: "key"), "加载完成后不再算在途")
     XCTAssertEqual(cache.cachedValue(for: "key"), "value", "只读查询不影响缓存")
   }
 
   /// 加载失败同样算完成：不再是在途，也没有可读的值。
-  func testLoadingValueIsFalseAfterAFailedLoad() async throws {
+  func testPendingLoadPreservesFailureWithoutRestarting() async throws {
     let cache = CoalescingCache<String, String>(ttl: 60, capacity: 10)
     let gate = LoadGate()
     let read = Task {
@@ -135,14 +136,43 @@ final class CoalescingCacheTests: XCTestCase {
       }
     }
     await gate.waitForArrival()
-    XCTAssertTrue(cache.isLoadingValue(for: "key"))
+    let wait = try XCTUnwrap(cache.pendingLoad(for: "key"))
     gate.open()
     do {
       _ = try await read.value
       XCTFail("加载应该失败")
     } catch {}
-    XCTAssertFalse(cache.isLoadingValue(for: "key"))
+    do {
+      try await wait()
+      XCTFail("稍后再等也应收到这次加载的失败")
+    } catch {
+      XCTAssertEqual(error as? CoalescingCacheTestError, .latest)
+    }
+    XCTAssertNil(cache.pendingLoad(for: "key"))
     XCTAssertNil(cache.cachedValue(for: "key"))
+  }
+
+  func testPendingLoadDoesNotFollowANewGeneration() async throws {
+    let cache = CoalescingCache<String, String>(ttl: 60, capacity: 10)
+    let gate = LoadGate()
+    let first = Task {
+      try await cache.value(for: "key", validate: { try Task.checkCancellation() }) {
+        await gate.wait()
+        return "old"
+      }
+    }
+    await gate.waitForArrival()
+    let wait = try XCTUnwrap(cache.pendingLoad(for: "key"))
+    first.cancel()
+    _ = await first.result
+    cache.invalidateAll()
+    _ = try await cache.value(for: "key", validate: {}) { "new" }
+    gate.open()
+    do {
+      try await wait()
+      XCTFail("旧加载不能把新一轮的结果当作自己的")
+    } catch is CancellationError {}
+    XCTAssertEqual(cache.cachedValue(for: "key"), "new")
   }
 
   /// 一直等到被取消的加载：取消时记下来并抛出取消。

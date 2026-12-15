@@ -182,10 +182,21 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     entries.removeValue(forKey: key)
   }
 
-  /// 这个键还有加载没完成（在途）。只读：不改变缓存、代际和加载状态，用来区分“已有结果”“正在加载”和“没在加载”。
-  func isLoadingValue(for key: Key) -> Bool {
-    guard let flight = latestFlights[key] else { return false }
-    return !flight.isFinished && !flight.isAbandoned
+  /// 取得此刻在途加载的等待入口。稍后开始等时，即使加载已结束或作废，也不会发起新加载。
+  /// 只等待该次加载结束，结果仍须通过 cachedValue 读取，以遵守缓存的有效期与作废规则。
+  func pendingLoad(for key: Key) -> (@MainActor @Sendable () async throws -> Void)? {
+    guard let flight = latestFlights[key], !flight.isFinished, !flight.isAbandoned else { return nil }
+    return { [self] in
+      try Task.checkCancellation()
+      guard flight.generation == generation, !flight.isAbandoned else { throw CancellationError() }
+      activeCallers[key, default: 0] += 1
+      defer { endCall(for: key) }
+      let result = try await awaitResult(of: flight)
+      guard flight.generation == generation, !flight.isAbandoned, flight.successor == nil else {
+        throw CancellationError()
+      }
+      _ = try result.get()
+    }
   }
 
   /// 只取已可用的结果。允许读过期值的缓存仍会按原 TTL 启动加载。

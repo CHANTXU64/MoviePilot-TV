@@ -52,6 +52,16 @@ enum PlaybackTarget: Equatable {
   /// `accepting`：用户在单集面板看过的说明允许试哪些文件，见 `EpisodeMatchAcceptance`。
   case episode(QueuedEpisode, accepting: EpisodeMatchAcceptance)
 
+  /// 直接指定服务器文件的入口。条目 ID 只在这台服务器上有意义。
+  var serverFile: ServerFileRef? {
+    switch self {
+    case .serverEpisode(let server, let id), .serverItem(let server, let id):
+      return ServerFileRef(server: server, itemID: id)
+    case .libraryItem, .seriesFile, .episode:
+      return nil
+    }
+  }
+
   /// 服务器上的条目 ID（`libraryItem` 是入库表里的，`serverItem` 是这台服务器的）；单集为 nil。
   var itemID: String? {
     switch self {
@@ -252,7 +262,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   private let episodeResolver: EpisodeResolver
   /// 首页「继续观看」聚焦预热：会话级缓存和还没到点的计时都在这里。
   private let prewarm: PlaybackPrewarmStore
-  private let prewarmTiming: PlaybackPrewarmTiming
   /// 播放写回、集索引刷新后作废预热；换账号随协调器一起拆除。
   private var prewarmCancellables: [AnyCancellable] = []
 
@@ -299,7 +308,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     let prewarmStore = PlaybackPrewarmStore(
       scope: pool.scope, serverPool: pool, timing: prewarmTiming, now: now)
     prewarm = prewarmStore
-    self.prewarmTiming = prewarmTiming
     prewarmCancellables = [
       watchStateUpdates.sink { [weak prewarmStore] _ in prewarmStore?.invalidate() },
       episodeResolver.episodeIndexRefreshes.sink { [weak prewarmStore] _ in prewarmStore?.invalidate() },
@@ -330,9 +338,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     var serverPoolForTesting: PlaybackServerPool { serverPool }
     /// 这张卡现在的预热状态（只读）：测试用来等预热完成、确认在途或失败后没有缓存。
     func prewarmStateForTesting(_ target: PlaybackTarget) -> PlaybackPrewarmState? {
-      PlaybackPrewarmKey(target: target).map { prewarm.state(for: $0) }
+      prewarm.request(for: target, requested: .now)?.state
     }
-    /// 还有没到点的聚焦预热计时：测试用来确认计时已走完。
+    /// 聚焦任务尚未结束（包括计时和等待加载）。
     var hasPendingPrewarmFocusForTesting: Bool { prewarm.hasPendingFocusForTesting }
     /// 按下播放后是否已经在等预热的共享加载：测试用来确认起播进入了等待，而不是靠固定等待。
     var isWaitingForPrewarmForTesting: Bool { prewarm.resolvingWaitersForTesting > 0 }
@@ -359,7 +367,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   func play(_ target: PlaybackTarget, media: MediaInfo? = nil, prewarm: Bool = false) {
     let requested = ContinuousClock.now
     play(
-      media: media, prewarmRequest: prewarm ? makePrewarmRequest(for: target, requested: requested) : nil,
+      media: media, prewarmRequest: prewarm ? self.prewarm.request(for: target, requested: requested) : nil,
       requested: requested
     ) { target }
   }
@@ -374,7 +382,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     media: MediaInfo?, prewarmRequest: PlaybackPrewarmRequest?, requested: ContinuousClock.Instant,
     deciding decide: @escaping @MainActor () async throws -> PlaybackTarget?
   ) {
-    // 按下播放后不再预热：还没到点的计时直接停掉（已经在途的加载不取消，起播会等它）。
+    // 按下播放后取消聚焦任务。已在途的加载由缓存持有，起播可以独立等待它。
     // 放在可用性检查之前：播放被拒绝时也不该留着一个到点就会发请求的计时。
     prewarm.cancelFocus()
     guard scope.canContinue, !isBusy, let apiService else { return }
@@ -443,10 +451,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     phase = .idle
   }
 
-  /// 首页「继续观看」聚焦停留后预热这一张；传 nil 取消还没到点的计时（焦点移走、页面消失）。
+  /// 首页「继续观看」聚焦停留后预热这一张；传 nil 取消本轮聚焦任务（焦点移走、页面消失）。
   /// 只有动作是 `.play(...)` 的单集、电影卡片会调到这里；`.detail`、`.openInServerApp` 不预热。
   func focusPrewarm(_ target: PlaybackTarget?) {
-    guard scope.canContinue, allowsPlayback, let target, let key = PlaybackPrewarmKey(target: target) else {
+    guard scope.canContinue, allowsPlayback, let target, let key = target.serverFile else {
       prewarm.cancelFocus()
       return
     }
@@ -456,20 +464,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       }
       return true
     }
-  }
-
-  /// 「继续观看」起播要看的预热和等待上限：单集的剧集上下文 5 秒、电影的显示信息 3 秒，都从按下播放算起。
-  private func makePrewarmRequest(
-    for target: PlaybackTarget, requested: ContinuousClock.Instant
-  ) -> PlaybackPrewarmRequest? {
-    guard let key = PlaybackPrewarmKey(target: target) else { return nil }
-    let timeout: Duration
-    if case .serverEpisode = target {
-      timeout = prewarmTiming.contextTimeout
-    } else {
-      timeout = prewarmTiming.metadataTimeout
-    }
-    return PlaybackPrewarmRequest(key: key, deadline: requested.advanced(by: timeout))
   }
 
   /// 播放界面关闭后收尾。只结束给定的会话：界面的关闭回调可能晚于下一次播放开始。
@@ -879,39 +873,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     _ target: PlaybackTarget, catalog: PlaybackServerCatalog, media: MediaInfo?,
     prewarm request: PlaybackPrewarmRequest?, certificateFailures: inout [String: MediaServerError]
   ) async throws -> (playback: PreparedPlayback, prewarm: PlaybackPrewarmState?) {
-    // 「继续观看」的单集：用户点的是这台服务器上的这份文件（续播点就在它上面），起播严格按它播，
-    // 不走按集播放的身份门——那道门是给「用户指定了哪一集、没指定文件」的详情页入口用的，
-    // 在这里会让本来能播的文件因为集索引读不到或认不出而报错。补到的剧集上下文只作为附加信息挂上去，
-    // 选集面板和播完自动下一集照常用它；补不到就没有面板，仍然播这份文件。
-    var episodeContext: QueuedEpisode?
-    var seriesDetail: MediaInfo?
-    /// 「继续观看」的预热结果：命中直接用，在途在按下播放后的剩余预算内等同一个加载。
-    /// 等到的加载没有结果（超时、失败或查不到）时直接放行、不再补一次冷读（这次没有队列上下文或
-    /// MoviePilot 显示信息）；命中结果与这个入口要的类型不一致时，按冷起播处理、仍按原流程现读。
-    var prewarmState: PlaybackPrewarmState?
-    var metadata = PlaybackPreparation.MetadataSource.lookup
-    if let request {
-      let outcome = await prewarm.resolve(request)
-      prewarmState = outcome.state
-      if outcome.state != .cold {
-        if let value = outcome.value {
-          if !value.isEmpty, case .serverEpisode = target, let episode = value.episode {
-            episodeContext = episode.queued
-            seriesDetail = episode.detail
-          } else if !value.isEmpty, case .serverItem = target, let movie = value.movie {
-            metadata = .prefetched(movie)
-          } else if !value.isEmpty {
-            // 预热跑完但结果类型与这个入口不一致：按冷起播处理，下面按原流程现读。
-            prewarmState = .cold
-          } else {
-            // 等到的加载跑完但没有结果（条目不在、认不出、读不到或失败）：按超时放行，不再补冷读。
-            metadata = .prefetched(nil)
-          }
-        } else {
-          metadata = .prefetched(nil)
-        }
-      }
-    }
     let itemID: String
     let expected: LibraryItemExpectation?
     var owner: String?
@@ -930,10 +891,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       if case .seriesFile(let name, let judgement, let tmdbID) = target, let file = judgement.file {
         (serverName, itemID) = (name, file.id)
         judged = (judgement, tmdbID)
-      } else if case .serverItem(let name, let id) = target {
-        (serverName, itemID) = (name, id)
-      } else if case .serverEpisode(let name, let id) = target {
-        (serverName, itemID) = (name, id)
+      } else if let key = target.serverFile {
+        (serverName, itemID) = (key.server, key.itemID)
       } else {
         throw PlaybackError.notFound
       }
@@ -967,25 +926,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
             self.episodeIndexRefreshes.send(judged.tmdbID)
             throw PlaybackError.episodeUnavailable(Self.seriesFileChangedMessage)
           }
-          if case .serverEpisode = target, prewarmState == nil || prewarmState == .cold {
-            let resolved = await self.resolvedServerEpisode(item, on: connection)
-            try self.scope.check()
-            episodeContext = resolved?.queued
-            seriesDetail = resolved?.detail
-          }
-          // 「继续观看」补到的整剧详情直接当已知详情用，直播路径不再重跑一遍识别。
-          var prepared = try await PlaybackPreparation.prepare(
-            item, on: connection, media: media ?? seriesDetail, scope: self.scope, metadata: metadata)
-          if let judged { prepared.workTMDBID = judged.tmdbID }
-          // 预热的上下文按 10 分钟缓存：起播时这份文件必须是单集，且还是预热那一份，才挂队列上下文。
-          var state = prewarmState
-          if let episodeContext, item.kind == .episode, item.id == episodeContext.preferredFile?.itemID {
-            prepared.episode = episodeContext
-          } else if episodeContext != nil {
-            // 预热拿到的上下文挂不上（条目已不是那一集或类型变了）：这次实际没用上，日志不写命中。
-            state = .cold
-          }
-          return (prepared, state)
+          var result = try await PlaybackPreparation.prepare(
+            item, on: connection, media: media, scope: self.scope, target: target, prewarm: request)
+          if let judged { result.playback.workTMDBID = judged.tmdbID }
+          return result
         }
         if let prepared { return prepared }
       } catch {
@@ -994,27 +938,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       }
     }
     throw firstError ?? PlaybackError.notFound
-  }
-
-  /// 「继续观看」补剧集上下文最多等这么久：要读整剧详情和这一季的集列表，比只取显示信息宽一点。
-  /// 超时就退回直接播这份文件（没有选集和连播），不让起播一直等。
-  nonisolated static let serverEpisodeContextTimeout: Duration = .seconds(5)
-
-  /// 「继续观看」的单集：按 `SeriesId` 找到服务器上的整剧，再按整剧的外部编号查 MoviePilot 详情和这一季的集列表，
-  /// 认出这一集就建队列上下文（选集面板、播完自动下一集用），并把整剧详情一起交给调用方当已知详情，
-  /// 直播路径不再重跑一遍识别。复用播放界面信息那条链（`PlaybackMetadataLookup.seriesDetail` / `episodeInSeason`）。
-  /// 这份上下文不决定播哪一份文件：起播严格按用户点的那份播（见 `prepare`）。
-  /// 服务器读不到、不是单集、整剧或这一集认不出、超时都返回 nil，那时没有选集面板，仍然播这份文件。
-  private func resolvedServerEpisode(
-    _ item: ServerMediaItem, on connection: any MediaServerConnection
-  ) async -> (queued: QueuedEpisode, detail: MediaInfo)? {
-    guard item.kind == .episode else { return nil }
-    let serverName = connection.serverName
-    return await PlaybackMetadataLookup.withinTimeout(Self.serverEpisodeContextTimeout) {
-      let context = await PlaybackPrewarmStore.episodeContext(
-        for: item, serverName: serverName, on: connection, scope: self.scope)
-      return context.map { ($0.queued, $0.detail) }
-    }
   }
 
   // MARK: - 播放
