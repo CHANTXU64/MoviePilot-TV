@@ -1024,7 +1024,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
 
   /// 写入结果未知时，不能用“请稍后重试”覆盖核对结果的提示。
   func testRedirectRefusalKeepsActionableFailureMessage() {
-    let refusal = APIError.untrustedRedirect(.unsafeReplay, writeUnconfirmed: true)
+    let refusal = APIError.untrustedRedirect(.init(reason: .unsafeReplay, writeUnconfirmed: true))
 
     XCTAssertEqual(
       APIError.failureText(refusal, fallback: "暂停下载失败，请稍后重试。"),

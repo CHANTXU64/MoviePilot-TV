@@ -242,7 +242,7 @@ final class APIRequestRedirectTests: XCTestCase {
       APIRequestRedirectURLProtocol.setRedirects { $0.login = URL(string: location) }
       let success = await model.login()
       XCTAssertFalse(success)
-      XCTAssertEqual(model.errorMessage, "登录失败: " + APIError.untrustedRedirectText(reason))
+      XCTAssertEqual(model.errorMessage, "登录失败: " + RedirectFailure(reason: reason, writeUnconfirmed: false).message)
       XCTAssertEqual(APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
       XCTAssertNil(service.token)
     }
@@ -997,7 +997,7 @@ final class APIRequestRedirectTests: XCTestCase {
       baseURL: "https://redirect-tests.local", token: "session-token",
       currentUser: makeToken(permissions: ["subscribe": true, "manage": true]))
     APIRequestRedirectURLProtocol.setRedirects { $0.finalStatus = 302 }
-    let expected = APIError.untrustedRedirectText(.unknown)
+    let expected = RedirectFailure(reason: .unknown, writeUnconfirmed: false).message
     let sheet = SubscribeSheetViewModel(
       subscribe: Subscribe(id: 7, name: "已有订阅", type: "电影", tmdbid: 123458), apiService: service)
     let loaded = await sheet.loadData()
@@ -1077,7 +1077,10 @@ final class APIRequestRedirectTests: XCTestCase {
     do {
       _ = try await makeEmbyClient().playbackInfo(itemID: "i1", userID: "user-1")
       XCTFail("不能丢掉播放配置")
-    } catch EmbyClientError.untrustedRedirect {}
+    } catch let error as EmbyClientError {
+      XCTAssertEqual(error, .untrustedRedirect(.init(reason: .postBodyRequired, writeUnconfirmed: false)))
+      XCTAssertFalse(error.localizedDescription.contains(writeWarning))
+    }
     XCTAssertEqual(APIRequestRedirectURLProtocol.requests(host: "emby-tests.local").map(\.httpMethod), ["POST"])
   }
 
@@ -1650,6 +1653,88 @@ final class APIRequestRedirectTests: XCTestCase {
 
   // MARK: - Emby 通道
 
+  func testEmbyProgressRedirectDistinguishesReadingUserDataFromWritingIt() async throws {
+    let client = makeEmbyClient()
+    for write in [false, true] {
+      APIRequestRedirectURLProtocol.reset()
+      APIRequestRedirectURLProtocol.setRedirects { $0.finalStatus = 303 }
+      do {
+        try await EmbyServerConnection.perform(.saveProgress, on: "家里") {
+          if write {
+            try await client.updateUserData(userID: "u1", itemID: "i1", userData: [:])
+          } else {
+            _ = try await client.item(id: "i1", userID: "u1")
+          }
+        }
+        XCTFail("不能把无目标的 303 当成读写成功")
+      } catch let error as MediaServerError {
+        XCTAssertEqual(error.reason, .untrustedRedirect(.init(reason: .unknown, writeUnconfirmed: write)))
+        XCTAssertEqual(error.operation, .saveProgress)
+        XCTAssertFalse(error.reason.isServerWide)
+        XCTAssertEqual(error.localizedDescription.contains(writeWarning), write)
+        XCTAssertEqual(error.localizedDescription.contains("保存观看进度失败"), !write)
+      }
+      let requests = APIRequestRedirectURLProtocol.requests(host: "emby-tests.local")
+      XCTAssertEqual(requests.map(\.httpMethod), [write ? "POST" : "GET"])
+    }
+  }
+
+  func testEmbyScanRedirectPreservesReasonWithoutLeakingTargetOrReplaying() async throws {
+    let client = makeEmbyClient()
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.status = 307
+      $0.embyRedirect = URL(string: "https://emby-elsewhere.local/signed-path?api_key=secret-token")
+    }
+    do {
+      try await EmbyServerConnection.perform(.refreshLibrary, on: "家里") {
+        try await client.refreshAllLibraries()
+      }
+      XCTFail("不能把越界跳转当作扫描已受理")
+    } catch let error as MediaServerError {
+      XCTAssertEqual(error.reason, .untrustedRedirect(.init(reason: .mediaServerChanged, writeUnconfirmed: true)))
+      let message = PlaybackError.message(for: error)
+      XCTAssertTrue(message.contains("刷新媒体库"))
+      XCTAssertTrue(message.contains(writeWarning))
+      XCTAssertFalse(message.contains("刷新媒体库失败"))
+      XCTAssertFalse(message.contains("重试"))
+      XCTAssertFalse(error.reason.isServerWide)
+      for secret in ["emby-key", "emby-elsewhere.local", "emby-tests.local", "signed-path", "secret-token"] {
+        XCTAssertFalse(message.contains(secret))
+        XCTAssertFalse(String(describing: error).contains(secret))
+      }
+    }
+    let requests = APIRequestRedirectURLProtocol.requests(host: "emby-tests.local")
+    XCTAssertEqual(requests.map { $0.url?.path }, ["/Library/Refresh"])
+    XCTAssertTrue(APIRequestRedirectURLProtocol.requests(host: "emby-elsewhere.local").isEmpty)
+  }
+
+  func testEmbyReportRedirectKeepsOriginalReasonAndUnconfirmedWrite() async throws {
+    let client = makeEmbyClient()
+    let cases: [(Int, String, RedirectRefusal)] = [
+      (303, "result", .unsafeReplay), (307, "Sessions/Playing/Progress", .endpointChanged),
+      (308, "Sessions/Playing/Stopped", .redirectLoop),
+    ]
+    for (status, path, reason) in cases {
+      APIRequestRedirectURLProtocol.reset()
+      APIRequestRedirectURLProtocol.setRedirects {
+        $0.status = status
+        $0.embyRedirect = URL(string: "https://emby-tests.local/\(path)")
+      }
+      do {
+        try await client.report(.stopped, body: [:])
+        XCTFail("播放停止上报不能重放")
+      } catch let error as EmbyClientError {
+        let failure = RedirectFailure(reason: reason, writeUnconfirmed: true)
+        XCTAssertEqual(error, .untrustedRedirect(failure))
+        XCTAssertEqual(error.reason, .untrustedRedirect(failure))
+        XCTAssertTrue(error.localizedDescription.contains(writeWarning))
+        XCTAssertTrue(error.reason.text.contains(writeWarning))
+      }
+      let requests = APIRequestRedirectURLProtocol.requests(host: "emby-tests.local")
+      XCTAssertEqual(requests.map { $0.url?.path }, ["/Sessions/Playing/Stopped"])
+    }
+  }
+
   func testEmbyPlaybackInfoFollowsSameOriginRedirectAndKeepsPostAndKey() async throws {
     APIRequestRedirectURLProtocol.setRedirects {
       $0.embyPlaybackInfo["i1"] =
@@ -1694,8 +1779,10 @@ final class APIRequestRedirectTests: XCTestCase {
       _ = try await client.playbackInfo(itemID: "i2", userID: "user-1")
       XCTFail("跨主机跳转不应被跟随")
     } catch let error as EmbyClientError {
-      XCTAssertEqual(error, .untrustedRedirect)
-      XCTAssertEqual(error.reason, .untrustedRedirect)
+      let failure = RedirectFailure(reason: .mediaServerChanged, writeUnconfirmed: false)
+      XCTAssertEqual(error, .untrustedRedirect(failure))
+      XCTAssertEqual(error.reason, .untrustedRedirect(failure))
+      XCTAssertFalse(error.localizedDescription.contains(writeWarning))
     }
     XCTAssertTrue(
       APIRequestRedirectURLProtocol.requests(host: "emby-elsewhere.local").isEmpty,
@@ -1714,7 +1801,8 @@ final class APIRequestRedirectTests: XCTestCase {
       _ = try await client.playbackInfo(itemID: "i3", userID: "user-1")
       XCTFail("同源但离开配置前缀的跳转不应被跟随")
     } catch let error as EmbyClientError {
-      XCTAssertEqual(error, .untrustedRedirect)
+      XCTAssertEqual(error, .untrustedRedirect(.init(reason: .mediaServerPrefixChanged, writeUnconfirmed: false)))
+      XCTAssertTrue(error.localizedDescription.contains("反向代理前缀"))
     }
     let requests = APIRequestRedirectURLProtocol.requests(host: "emby-tests.local")
     XCTAssertEqual(requests.count, 1)
@@ -2004,6 +2092,7 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
     var currentUser: URL?
     var currentUserStatus: Int?
     var finalStatus: Int?
+    var embyRedirect: URL?
     var embyPlaybackInfo: [String: URL] = [:]
     /// GET 上带副作用的端点：暂停/继续下载、跑整理服务、v2 的订阅搜索与重置。
     var downloadList: URL?
@@ -2269,6 +2358,10 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
       Self.waitForImageCDNResponse()
       redirect(to: URL(string: "https://redirect-tests.local/api/v1/system/img/0?hop=3")!)
     case "emby-tests.local":
+      if let target = redirects.embyRedirect {
+        redirect(to: target)
+        return
+      }
       let allParts = url.path.split(separator: "/").map(String.init)
       let parts = allParts.first == "emby" ? Array(allParts.dropFirst()) : allParts
       if parts.count == 3, parts[0] == "Items", parts[2] == "PlaybackInfo" {

@@ -8,8 +8,7 @@ nonisolated enum EmbyClientError: LocalizedError, Equatable {
   case certificate
   case http(Int)
   case invalidResponse
-  /// 服务器把请求跳转到了配置地址之外：不跟随，避免把 Emby 密钥发给别的主机。
-  case untrustedRedirect
+  case untrustedRedirect(RedirectFailure)
   case invalidURL
 
   var errorDescription: String? {
@@ -24,8 +23,8 @@ nonisolated enum EmbyClientError: LocalizedError, Equatable {
       return "Emby 返回错误（HTTP \(status)）"
     case .invalidResponse:
       return "Emby 返回的数据无法识别"
-    case .untrustedRedirect:
-      return "Emby 把请求跳转到了其他地址，请检查 Emby 地址"
+    case .untrustedRedirect(let failure):
+      return failure.message
     case .invalidURL:
       return "Emby 地址无效"
     }
@@ -44,7 +43,7 @@ nonisolated enum EmbyClientError: LocalizedError, Equatable {
     case .http(let status) where (500..<600).contains(status): .serverError(status)
     case .http(let status): .status(status)
     case .invalidResponse: .invalidResponse
-    case .untrustedRedirect: .untrustedRedirect
+    case .untrustedRedirect(let failure): .untrustedRedirect(failure)
     case .invalidURL: .invalidURL
     }
   }
@@ -397,13 +396,13 @@ struct EmbyClient {
       (data, response) = try await session.data(for: request, delegate: redirect)
     } catch let error as URLError {
       if error.code == .cancelled { throw CancellationError() }
-      if redirect.refusal(on: error) != nil { throw EmbyClientError.untrustedRedirect }
+      if let failure = redirect.failure(on: error) { throw EmbyClientError.untrustedRedirect(failure) }
       if Self.certificateErrors.contains(error.code) { throw EmbyClientError.certificate }
       throw EmbyClientError.unreachable(
         transportSecurity: error.code == .appTransportSecurityRequiresSecureConnection)
     }
     try Task.checkCancellation()
-    if redirect.refusal(for: response) != nil { throw EmbyClientError.untrustedRedirect }
+    if let failure = redirect.failure(for: response) { throw EmbyClientError.untrustedRedirect(failure) }
     guard let http = response as? HTTPURLResponse else { throw EmbyClientError.invalidResponse }
     guard (200..<300).contains(http.statusCode) else { throw EmbyClientError.http(http.statusCode) }
     return data

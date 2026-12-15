@@ -13,18 +13,24 @@ nonisolated final class RequestRedirectDelegate: NSObject, URLSessionTaskDelegat
 
   var refusal: RedirectRefusal? { lock.withLock { rejection } }
 
+  /// 同一业务操作可能先读后写，只按当前网络请求判断结果是否待确认。
+  private func failure(_ reason: RedirectRefusal) -> RedirectFailure {
+    RedirectFailure(reason: reason, writeUnconfirmed: semantics.isMutation)
+  }
+
   /// 缺少 Location 时 URLSession 可能直接交付 3xx，跳转回调没有机会记录拒绝原因。
-  func refusal(for response: URLResponse) -> RedirectRefusal? {
-    if let refusal { return refusal }
+  func failure(for response: URLResponse) -> RedirectFailure? {
+    if let refusal { return failure(refusal) }
     guard let http = response as? HTTPURLResponse,
       RequestRedirectPolicy.redirectStatusCodes.contains(http.statusCode)
     else { return nil }
-    return .unknown
+    return failure(.unknown)
   }
 
   /// 系统在交给 delegate 前结束跳转时，也要按配置问题处理。
-  func refusal(on error: Error) -> RedirectRefusal? {
-    refusal ?? ((error as? URLError)?.code == .httpTooManyRedirects ? .redirectLoop : nil)
+  func failure(on error: Error) -> RedirectFailure? {
+    if let refusal { return failure(refusal) }
+    return (error as? URLError)?.code == .httpTooManyRedirects ? failure(.redirectLoop) : nil
   }
 
   init(

@@ -123,8 +123,7 @@ nonisolated struct MediaServerError: LocalizedError, Equatable, Sendable {
     case invalidResponse
     /// 配置的地址拼不成有效的请求地址：停。
     case invalidURL
-    /// 服务器把请求重定向到了配置地址之外，本地拒绝跟随：改地址或反代配置。
-    case untrustedRedirect
+    case untrustedRedirect(RedirectFailure)
 
     /// 影响整台服务器、换一份副本也没用的失败：读一部剧的集时不当作“这一份没读到”接着试别的，直接交给 `withConnection` 处理。
     var isServerWide: Bool {
@@ -149,7 +148,7 @@ nonisolated struct MediaServerError: LocalizedError, Equatable, Sendable {
       case .status(let status): "服务器返回 HTTP \(status)"
       case .invalidResponse: "返回的不是媒体服务器的数据，请检查地址或反向代理设置"
       case .invalidURL: "地址无效，请检查 MoviePilot 中的媒体服务器地址"
-      case .untrustedRedirect: "地址被跳转到了其他地址，请检查 MoviePilot 中的媒体服务器地址或反向代理设置"
+      case .untrustedRedirect(let failure): failure.message
       }
     }
   }
@@ -160,7 +159,13 @@ nonisolated struct MediaServerError: LocalizedError, Equatable, Sendable {
   /// 证书错误时这一轮连接使用的候选地址，仅用于判断新配置能否恢复连接。
   var certificateOrigins: Set<MediaServerBaseURL.Origin> = []
 
-  var errorDescription: String? { "媒体服务器“\(server)”\(operation.text)失败：\(reason.text)" }
+  var errorDescription: String? {
+    let action = "媒体服务器“\(server)”\(operation.text)"
+    if case .untrustedRedirect(let failure) = reason, failure.writeUnconfirmed {
+      return "\(action)结果未确认。\(failure.message)"
+    }
+    return "\(action)失败：\(reason.text)"
+  }
 }
 
 /// 一条可以尝试的播放路由：怎么读、交给播放器的内容。

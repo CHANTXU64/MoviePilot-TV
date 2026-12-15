@@ -113,7 +113,8 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertTrue(MediaServerError.Reason.unauthorized.isServerWide, "密钥无效：换一份副本也没用")
     XCTAssertFalse(MediaServerError.Reason.serverError(500).isServerWide, "服务器出错：先试其他副本")
     XCTAssertFalse(
-      MediaServerError.Reason.untrustedRedirect.isServerWide, "跳转被拒：先试其他副本")
+      MediaServerError.Reason.untrustedRedirect(.init(reason: .endpointChanged, writeUnconfirmed: false)).isServerWide,
+      "跳转被拒：先试其他副本")
     XCTAssertEqual(
       MediaServerError(server: "家里", operation: .readEpisodes, reason: .serverError(500)).errorDescription,
       "媒体服务器“家里”读取剧集列表失败：服务器出错（HTTP 500），请稍后重试")

@@ -1,6 +1,6 @@
 import Foundation
 
-/// 拒绝原因由跳转策略确定，提示由 APIError 生成。
+/// 跳转策略只判断是否允许和拒绝原因。写入是否有待确认由发出请求的语义决定。
 nonisolated enum RedirectRefusal: Error, Sendable, Equatable {
   /// 同主机 http→https，路径仍在同一个 API 前缀下：给出该填的服务器地址。
   case httpsUpgrade(suggestedServerURL: String)
@@ -18,6 +18,9 @@ nonisolated enum RedirectRefusal: Error, Sendable, Equatable {
   case nonAPIPath(location: String)
   /// 换主机或换端口：给出目标地址（含目标路径里的反向代理前缀），改不改由用户判断。
   case differentOrigin(origin: String)
+  /// 媒体服务器的跳转目标可能包含密钥，只保留越界类型。
+  case mediaServerChanged
+  case mediaServerPrefixChanged
   /// 拿不到目标地址等无法分类的情况。
   case unknown
 }
@@ -58,7 +61,8 @@ nonisolated struct RequestRedirectPolicy: Sendable {
     case .mutation:
       guard normalization else { return .endpointChanged }
       if status == 307 || status == 308 { return nil }
-      return upgradesToHTTPS ? refusal(for: destination, upgradeFrom: source) : .unsafeReplay
+      if upgradesToHTTPS, case .moviePilot = boundary { return refusal(for: destination, upgradeFrom: source) }
+      return .unsafeReplay
     case .queryPost, .authentication:
       if status == 303 { return .postBodyRequired }
       return normalization ? nil : .endpointChanged
@@ -79,6 +83,9 @@ nonisolated struct RequestRedirectPolicy: Sendable {
 
   /// 登录页升级提示与越界拒绝共用地址提取逻辑。
   func refusal(for destination: URL, upgradeFrom source: URL? = nil) -> RedirectRefusal {
+    if case .mediaServer(let baseURL) = boundary {
+      return isSameAPIServer(destination, as: baseURL) ? .mediaServerPrefixChanged : .mediaServerChanged
+    }
     guard case .moviePilot(let baseURL) = boundary,
       let server = URLComponents(string: baseURL),
       let target = URLComponents(url: destination, resolvingAgainstBaseURL: false),

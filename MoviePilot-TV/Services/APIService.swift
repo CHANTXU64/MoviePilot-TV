@@ -379,7 +379,7 @@ class APIService: ObservableObject {
   private enum AuthenticationRetry {
     case idle
     case scheduled(Task<Void, Never>)
-    case blocked(RedirectRefusal)
+    case blocked(RedirectFailure)
   }
 
   private var authenticationRetry: AuthenticationRetry = .idle {
@@ -1332,7 +1332,7 @@ class APIService: ObservableObject {
   private func validateAutomaticRecovery(_ lease: APIServiceSessionLease) throws {
     try Task.checkCancellation()
     try validate(lease)
-    if case .blocked(let reason) = authenticationRetry { throw APIError.untrustedRedirect(reason) }
+    if case .blocked(let failure) = authenticationRetry { throw APIError.untrustedRedirect(failure) }
   }
 
   private func recoverSessionAfterAuthenticationChallenge(
@@ -1487,8 +1487,8 @@ class APIService: ObservableObject {
   ) {
     guard session.epoch == epoch, token != nil, !Task.isCancelled, !(error is CancellationError) else { return }
     if case .blocked = authenticationRetry { return }
-    if let reason = (error as? APIError)?.configurationFailure {
-      authenticationRetry = .blocked(reason)
+    if case APIError.untrustedRedirect(let failure) = error {
+      authenticationRetry = .blocked(failure)
       Logger.warning("[Auth] 自动恢复会话被跳转拒绝，停止重试")
       NotificationCenter.default.post(name: .sessionRecoveryBlocked, object: nil)
       return
@@ -1615,15 +1615,15 @@ class APIService: ObservableObject {
       if error is CancellationError || (error as? URLError)?.code == .cancelled {
         throw CancellationError()
       }
-      if let refusal = redirect.refusal(on: error) {
-        throw APIError.untrustedRedirect(refusal, writeUnconfirmed: semantics.isMutation)
+      if let failure = redirect.failure(on: error) {
+        throw APIError.untrustedRedirect(failure)
       }
       throw APIError.networkError(error)
     }
     try Task.checkCancellation()
     if requireCurrentLease { try validate(lease) }
-    if let refusal = redirect.refusal(for: result.1) {
-      throw APIError.untrustedRedirect(refusal, writeUnconfirmed: semantics.isMutation)
+    if let failure = redirect.failure(for: result.1) {
+      throw APIError.untrustedRedirect(failure)
     }
     return result
   }
@@ -3406,13 +3406,13 @@ class APIService: ObservableObject {
       try validate(lease)
       // 被拒绝的跳转在系统里也可能以抛错结束；不在这里映射，裸 URLError 会被当成瞬时错误
       // 重试，重试耗尽后这条流静默结束，用户什么也看不到。
-      if let refusal = redirect.refusal(on: error) { throw APIError.untrustedRedirect(refusal) }
+      if let failure = redirect.failure(on: error) { throw APIError.untrustedRedirect(failure) }
       throw error
     }
     do {
       try Task.checkCancellation()
       try validate(lease)
-      if let refusal = redirect.refusal(for: response) { throw APIError.untrustedRedirect(refusal) }
+      if let failure = redirect.failure(for: response) { throw APIError.untrustedRedirect(failure) }
       guard let response = response as? HTTPURLResponse else { throw APIError.serverMessage("无效响应") }
       lease.runtime.cookieVault.update(from: response, for: response.url ?? url)
       guard response.statusCode == 200 else {
