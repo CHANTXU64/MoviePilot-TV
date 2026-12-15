@@ -14,6 +14,22 @@ class AddDownloadViewModel: ObservableObject {
   @Published var isSubmitting = false
   @Published var loadErrorMessage: String?
   @Published var errorMessage: String?
+  /// 后端要求确认「无法识别媒体信息」时弹出面板内确认弹窗，确认后带 `allow_unrecognized` 重发。
+  @Published var isShowingUnrecognizedConfirmation = false
+  /// 确认弹窗的正文，与 Web 确认弹窗一致。
+  static let unrecognizedConfirmationMessage = "无法识别此资源的媒体信息，是否仍要下载？"
+  /// 官方后端 v3.0.0 起同时提供 `requires_confirmation` 与 `allow_unrecognized`
+  /// （提交 0069d04b1）；v2.15.6 两者都没有。
+  nonisolated static let unrecognizedConfirmationMinimumBackendVersion = "v3.0.0"
+  /// 提交时所属的会话已经不是当前会话（换账号、登出重登、权限变化）时显示。
+  nonisolated static let sessionChangedMessage = "登录状态或权限已变化，请重新添加下载。"
+
+  /// 已解析且不低于 v3.0.0 才弹确认；读不出版本、解析不了或更低版本都按原错误处理，
+  /// 不提示、不重发，旧版本用户看到的仍是改动前的「无法识别媒体信息」。
+  nonisolated static func supportsUnrecognizedConfirmation(backendVersion: String?) -> Bool {
+    BackendVersionGate.isAvailable(
+      since: unrecognizedConfirmationMinimumBackendVersion, backendVersion: backendVersion)
+  }
 
   // 高级选项。媒体类型只决定能否手填 ID，不进入请求；来源与 ID 优先沿用媒体自带的完整身份。
   @Published var mediaType = ""
@@ -24,6 +40,14 @@ class AddDownloadViewModel: ObservableObject {
   let media: MediaInfo?
   var onSuccess: (() -> Void)?
   private let apiService: APIService
+  /// 待确认的那份请求体。确认时必须原样重发，不能重新读界面。
+  private struct PendingConfirmation {
+    /// 被拒的那份请求体，确认时原样重发。
+    let payload: AddDownloadRequest
+    /// 提交时的会话快照，发请求前用它判断这次重发是否还属于同一个会话。
+    let session: APIServiceSessionSnapshot
+  }
+  private var pendingConfirmation: PendingConfirmation?
 
   init(
     torrent: TorrentInfo,
@@ -125,17 +149,98 @@ class AddDownloadViewModel: ObservableObject {
   func addDownload() async {
     guard !isSubmitting else { return }
     errorMessage = nil
+    // 上一次的确认请求已经作废：重新提交一律按当前设置重新走识别。
+    pendingConfirmation = nil
+    isShowingUnrecognizedConfirmation = false
     guard isMediaIdValid else {
       errorMessage = MediaSearchSource.invalidManualIdMessage
       return
     }
     isSubmitting = true
     defer { isSubmitting = false }
+    await performSubmit(
+      makePayload(), allowsConfirmation: true, session: apiService.sessionSnapshot())
+  }
 
-    // 构建请求体
+  /// 用户在确认弹窗里按「继续下载」。这里必须**同步**取走待确认请求再异步提交：
+  /// 弹窗按钮回调如果只排一个异步任务，关闭弹窗触发的 `dismissedUnrecognizedConfirmation()`
+  /// 可能先跑，把还没被消费的请求清掉，用户点了确认却什么都不发生。
+  @discardableResult
+  func confirmUnrecognizedDownload() -> Task<Void, Never>? {
+    guard !isSubmitting, let pending = pendingConfirmation else { return nil }
+    pendingConfirmation = nil
+    isShowingUnrecognizedConfirmation = false
+    // 同步占住提交态，避免弹窗关闭到任务启动之间的空窗被再点一次。
+    isSubmitting = true
+    return Task {
+      defer { isSubmitting = false }
+      await performSubmit(
+        pending.payload.allowingUnrecognizedMedia(),
+        allowsConfirmation: false,
+        session: pending.session)
+    }
+  }
+
+  /// 用户在确认弹窗里按「取消」：什么都不发，面板保持原样。
+  func cancelUnrecognizedDownload() {
+    pendingConfirmation = nil
+    isShowingUnrecognizedConfirmation = false
+  }
+
+  /// 弹窗被系统关掉（例如按 Menu）时丢掉待确认请求，避免它留到下一次提交。
+  func dismissedUnrecognizedConfirmation() {
+    guard !isShowingUnrecognizedConfirmation else { return }
+    pendingConfirmation = nil
+  }
+
+  /// 真正发一次添加下载。`allowsConfirmation` 只给首次提交：用户确认过的重发不再二次弹窗，
+  /// 后端仍然要求确认时按失败处理。提交态由调用方持有。
+  private func performSubmit(
+    _ payload: AddDownloadRequest, allowsConfirmation: Bool, session: APIServiceSessionSnapshot
+  ) async {
+    // 发请求前核对一次会话快照：从确认回调到任务真正执行之间可能换了账号或重新登录。
+    // 请求会带当前会话的凭据，所以这一步必须在真正发出之前。
+    guard apiService.isSessionUnchanged(from: session) else {
+      Logger.warning("Add-download cancelled before request: session changed")
+      errorMessage = Self.sessionChangedMessage
+      return
+    }
+    do {
+      let (success, message, requiresConfirmation) = try await apiService.addDownload(
+        payload: payload)
+      if success {
+        onSuccess?()
+      } else if allowsConfirmation, requiresConfirmation,
+        Self.supportsUnrecognizedConfirmation(backendVersion: apiService.settings?.BACKEND_VERSION)
+      {
+        // 识别失败但后端允许确认后继续：不当成错误显示，交给面板弹确认。
+        Logger.warning("Add-download requires confirmation for unrecognized media")
+        pendingConfirmation = PendingConfirmation(payload: payload, session: session)
+        isShowingUnrecognizedConfirmation = true
+      } else {
+        Logger.error("Add-download request returned false: \(message ?? "no backend message")")
+        errorMessage = Self.failureMessage(message)
+      }
+    } catch is CancellationError {
+      return
+    } catch {
+      Logger.error("Failed to add download: \(error)")
+      errorMessage = APIError.failureText(error, fallback: "暂时无法添加下载，请稍后重试。")
+    }
+  }
+
+  private static func failureMessage(_ message: String?) -> String {
+    guard
+      let message = message?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !message.isEmpty
+    else { return "暂时无法添加下载，请稍后重试。" }
+    return message
+  }
+
+  /// 当前界面状态对应的请求体。媒体类型只控制能否手填 ID，不进请求。
+  private func makePayload() -> AddDownloadRequest {
     let normalizedMediaId = mediaId.trimmingCharacters(in: .whitespacesAndNewlines)
-
-    let payload = AddDownloadRequest(
+    return AddDownloadRequest(
       torrent_in: torrent,
       downloader: selectedDownloader,
       save_path: selectedDirectory,
@@ -147,25 +252,5 @@ class AddDownloadViewModel: ObservableObject {
       media_source: normalizedMediaId.isEmpty ? nil : mediaSource.rawValue,
       media_id: normalizedMediaId.isEmpty ? nil : normalizedMediaId
     )
-    do {
-      let (success, message) = try await apiService.addDownload(payload: payload)
-      if success {
-        onSuccess?()
-      } else {
-        Logger.error("Add-download request returned false: \(message ?? "no backend message")")
-        if let message = message?.trimmingCharacters(in: .whitespacesAndNewlines),
-          !message.isEmpty
-        {
-          errorMessage = message
-        } else {
-          errorMessage = "暂时无法添加下载，请稍后重试。"
-        }
-      }
-    } catch is CancellationError {
-      return
-    } catch {
-      Logger.error("Failed to add download: \(error)")
-      errorMessage = APIError.failureText(error, fallback: "暂时无法添加下载，请稍后重试。")
-    }
   }
 }

@@ -33,6 +33,23 @@ struct AddDownloadSheet: View {
     }
     .task { await sources.load() }
     .cancelOnExternalNavigation()
+    .alert(
+      "无法识别媒体信息", isPresented: $viewModel.isShowingUnrecognizedConfirmation
+    ) {
+      Button("取消", role: .cancel) {
+        viewModel.cancelUnrecognizedDownload()
+      }
+      Button("继续下载") {
+        // 同步取走待确认请求，避免弹窗关闭触发的清理先跑，把这次确认吞掉。
+        viewModel.confirmUnrecognizedDownload()
+      }
+    } message: {
+      Text(AddDownloadViewModel.unrecognizedConfirmationMessage)
+    }
+    .onChange(of: viewModel.isShowingUnrecognizedConfirmation) { _, isShowing in
+      // 系统用 Menu 关掉弹窗时不走按钮回调，这里补一次清理。
+      if !isShowing { viewModel.dismissedUnrecognizedConfirmation() }
+    }
   }
 
   private var panel: some View {
@@ -52,7 +69,7 @@ struct AddDownloadSheet: View {
             + viewModel.downloaders.map {
               PickerOption(title: $0.name, value: $0.name)
             },
-          unavailableMessage: viewModel.isLoading ? "正在加载…" : nil
+          unavailableMessage: settingsUnavailableMessage
         )
 
         SheetPicker(
@@ -65,7 +82,7 @@ struct AddDownloadSheet: View {
             + viewModel.targetDirectories.map {
               PickerOption(title: $0, value: $0)
             },
-          unavailableMessage: viewModel.isLoading ? "正在加载…" : nil
+          unavailableMessage: settingsUnavailableMessage
         )
 
         SheetPicker(
@@ -75,7 +92,8 @@ struct AddDownloadSheet: View {
             PickerOption(title: "自动", value: ""),
             PickerOption(title: "电影", value: "电影"),
             PickerOption(title: "电视剧", value: "电视剧"),
-          ]
+          ],
+          unavailableMessage: viewModel.isSubmitting ? "正在添加…" : nil
         )
 
         // 平时面板保持短：类型为「自动」时不需要来源和 ID。
@@ -86,7 +104,8 @@ struct AddDownloadSheet: View {
             selection: Binding(get: { viewModel.mediaSource }, set: viewModel.selectMediaSource),
             options: sources.options(including: viewModel.mediaSource).map {
               PickerOption(title: $0.title, value: $0.source)
-            }
+            },
+            unavailableMessage: viewModel.isSubmitting ? "正在添加…" : nil
           )
 
           ManualMediaIdField(
@@ -95,7 +114,7 @@ struct AddDownloadSheet: View {
           ) { mediaId, media in
             viewModel.selectManualMedia(media, mediaId: mediaId)
           }
-          .disabled(viewModel.mediaType.isEmpty)
+          .disabled(viewModel.mediaType.isEmpty || viewModel.isSubmitting)
         }
       }
 
@@ -134,6 +153,11 @@ struct AddDownloadSheet: View {
     viewModel.loadErrorMessage
       ?? (viewModel.isMediaIdValid ? nil : MediaSearchSource.invalidManualIdMessage)
       ?? viewModel.errorMessage
+  }
+
+  /// 提交期间封住会影响请求体的设置：待确认的那份请求必须还是用户看到的那一份。
+  private var settingsUnavailableMessage: String? {
+    viewModel.isSubmitting ? "正在添加…" : (viewModel.isLoading ? "正在加载…" : nil)
   }
 
   private var showsManualMediaFields: Bool {

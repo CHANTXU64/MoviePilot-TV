@@ -1078,6 +1078,9 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let withoutMediaBody = try Self.jsonObject(bodies[0])
     let withMediaBody = try Self.jsonObject(bodies[1])
     XCTAssertNil(withoutMediaBody["downloader"])
+    // 未确认未识别资源时请求体不带 allow_unrecognized，旧后端与 v2 收到的形状不变。
+    XCTAssertNil(withoutMediaBody["allow_unrecognized"])
+    XCTAssertNil(withMediaBody["allow_unrecognized"])
     XCTAssertEqual(withMediaBody["downloader"] as? String, "manual-downloader")
     XCTAssertNotEqual(
       withMediaBody["downloader"] as? String,

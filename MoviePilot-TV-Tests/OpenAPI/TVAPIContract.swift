@@ -378,7 +378,7 @@ enum TVAPIContractCatalog {
     items.append(contentsOf: discoverOperations(backendVersion: backendVersion))
     items.append(contentsOf: personOperations)
     items.append(contentsOf: searchOperations(backendVersion: backendVersion))
-    items.append(contentsOf: downloadOperations)
+    items.append(contentsOf: downloadOperations(backendVersion: backendVersion))
     items.append(contentsOf: transferOperations)
     items.append(contentsOf: siteOperations)
     items.append(contentsOf: subscribeOperations)
@@ -950,8 +950,19 @@ enum TVAPIContractCatalog {
     ]
   }
 
-  private static var downloadOperations: [TVAPIOperation] {
-    [
+  private static func downloadOperations(backendVersion: String?) -> [TVAPIOperation] {
+    var addBody: [TVAPIField] = [
+      TVAPIFields.field("torrent_in", .object, required: true),
+      TVAPIFields.field("downloader", .string),
+      TVAPIFields.field("save_path", .string),
+    ]
+    var addDependedResponse: [TVAPIField] = []
+    // 未识别资源确认只在 v3.0.0 起成立；v2.15.6 没有这两个字段，契约不能无条件要求。
+    if BackendVersionGate.isAvailable(since: "v3.0.0", backendVersion: backendVersion) {
+      addBody.append(TVAPIFields.field("allow_unrecognized", .boolean))
+      addDependedResponse.append(TVAPIFields.field("requires_confirmation", .boolean))
+    }
+    return [
       TVAPIOperationBuilder.get("/download/clients", coverage: read),
       TVAPIOperationBuilder.get(
         "/download/",
@@ -980,11 +991,8 @@ enum TVAPIContractCatalog {
       TVAPIOperationBuilder.mutation(
         "POST",
         "/download/add",
-        body: [
-          TVAPIFields.field("torrent_in", .object, required: true),
-          TVAPIFields.field("downloader", .string),
-          TVAPIFields.field("save_path", .string),
-        ],
+        body: addBody,
+        dependedResponse: addDependedResponse,
         coverage: mutationUnit
       ),
       TVAPIOperationBuilder.mutation(
