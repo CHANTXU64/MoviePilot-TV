@@ -511,6 +511,7 @@ private struct MediaSectionView: View {
   private func continueWatchingCard(_ item: MediaServerPlayItem, at index: Int) -> some View {
     // 卡片所在的服务器（建卡片时取，不用动作到达时选中的）：条目 ID 只在它自己的服务器上有意义。
     let server = selectedServer
+    let origin = viewModel.mediaServerDestination(named: server)
     let action = viewModel.continueWatchingAction(for: item, server: server)
     let images = cardImageURLs(for: item, server: server)
     ContinueWatchingCard(
@@ -529,7 +530,7 @@ private struct MediaSectionView: View {
         case .openInServerApp:
           openMediaItem(item)
         case .detail:
-          openDetail(item, server: server)
+          openDetail(item, server: server, origin: origin)
         }
       },
       onImageUnavailable: {
@@ -542,7 +543,7 @@ private struct MediaSectionView: View {
       // 按下做的那一种不再重复列出。
       if action != .detail {
         Button {
-          openDetail(item, server: server)
+          openDetail(item, server: server, origin: origin)
         } label: {
           Label("详情", systemImage: AppSymbol.details)
         }
@@ -558,15 +559,15 @@ private struct MediaSectionView: View {
       MediaServerSearchMenuItems(
         info: ContinueWatchingDisplay.mediaInfo(
           title: item.title, type: item.type, subtitle: item.subtitle),
-        resolveIdentity: continueWatchingIdentityResolver(for: item, server: server))
+        resolveIdentity: continueWatchingIdentityResolver(for: item, server: server, origin: origin))
     }
   }
 
   private func continueWatchingIdentityResolver(
-    for item: MediaServerPlayItem, server: String
+    for item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination?
   ) -> (@MainActor () async -> MediaInfo?)? {
     guard trimmedNonEmpty([item.item_id?.value]) != nil else { return nil }
-    return { await viewModel.continueWatchingMediaInfo(for: item, server: server) }
+    return { await viewModel.continueWatchingMediaInfo(for: item, server: server, origin: origin) }
   }
 
   private func canOpenMediaLibrary(_ item: MediaServerPlayItem) -> Bool {
@@ -618,7 +619,9 @@ private struct MediaSectionView: View {
   /// 「继续观看」只打开详情页——接着播由卡片按下直接做，不经过这里。
   /// `server` 是卡片所在的服务器（建卡片时取）：条目 ID 只在它自己的服务器上有意义。
   /// 期间页面变了（已经进了别的页）就不再推入、不再起播。
-  private func openDetail(_ item: MediaServerPlayItem, server: String) {
+  private func openDetail(
+    _ item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination? = nil
+  ) {
     let navigationSource = navigationCoordinator.sourceToken()
     let actionSource = MediaActionSource(
       coordinator: navigationCoordinator, token: navigationSource)
@@ -627,7 +630,7 @@ private struct MediaSectionView: View {
       let destination: HomeViewModel.CardDestination?
       if content == .continueWatching {
         destination = await viewModel.continueWatchingDetailTarget(
-          for: item, server: server, using: mediaActionHandler, source: actionSource
+          for: item, server: server, origin: origin, using: mediaActionHandler, source: actionSource
         ).map { .detail($0) }
       } else {
         destination = await viewModel.cardDestination(

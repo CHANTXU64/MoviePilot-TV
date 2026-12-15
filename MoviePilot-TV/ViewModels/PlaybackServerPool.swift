@@ -61,12 +61,15 @@ final class PlaybackServerPool {
     let preferredUserName: String?
     let server: PlaybackServer
 
-    /// 密钥可以更新，已确定的条目或库 ID 不能交给换过地址或用户的同名服务器。
-    func hasSameDestination(as other: Target) -> Bool {
-      server.name == other.server.name && server.type == other.server.type && server.access == other.server.access
-        && configuration.config?.candidateBaseURLs == other.configuration.config?.candidateBaseURLs
-        && configuration.config?.username == other.configuration.config?.username
-        && preferredUserName == other.preferredUserName
+    /// 只有地址、访问方式和用户都没变时，目录才沿用旧条目 ID 所属的目标。密钥可单独轮换。
+    func retainedDestination(
+      for next: MediaServerConf, availability: PlaybackServer.Availability, user: String?
+    ) -> PlaybackServer.Destination? {
+      guard server.name == next.name, server.type == next.type, server.availability == availability,
+        configuration.config?.candidateBaseURLs == next.config?.candidateBaseURLs,
+        configuration.config?.username == next.config?.username, preferredUserName == user
+      else { return nil }
+      return server.destination
     }
   }
 
@@ -96,6 +99,11 @@ final class PlaybackServerPool {
     targets.removeAll()
     currentCatalog = nil
     connections.invalidateAll()
+  }
+
+  /// 按下播放时同步定位已有的预热，不发起读取。服务器的正式选择仍由本轮目录决定。
+  func currentServer(named name: String, destination: PlaybackServer.Destination? = nil) -> PlaybackServer? {
+    try? currentCatalog?.serverForDirectItem(named: name, destination: destination)
   }
 
   /// 读播放用的服务器目录。服务器列表从哪来由这里统一决定（管理员读 MoviePilot 的服务器配置），
@@ -129,11 +137,13 @@ final class PlaybackServerPool {
       if let old = targets[name], old.configuration == configuration, old.preferredUserName == user {
         target = old
       } else {
+        let availability = Self.availability(for: configuration)
+        let destination = targets[name]?.retainedDestination(for: configuration, availability: availability, user: user)
         target = Target(
           configuration: configuration, preferredUserName: user,
           server: PlaybackServer(
-            name: name, type: configuration.type, isEnabled: configuration.isEnabled,
-            availability: Self.availability(for: configuration)))
+            destination: destination ?? .init(), name: name, type: configuration.type,
+            isEnabled: configuration.isEnabled, availability: availability))
       }
       next[name] = target
       entries.append(target.server)
@@ -174,7 +184,6 @@ final class PlaybackServerPool {
     let first: PlaybackServerCatalog
     if let initial { first = initial } else { first = try await catalog() }
     let user = scope.apiService?.currentOrStoredUserName
-    let original = targets
     func attempt(_ catalog: PlaybackServerCatalog, recheckIDs: Bool = false) async throws -> T {
       try check(catalog)
       var decision = catalog
@@ -182,10 +191,7 @@ final class PlaybackServerPool {
       decision.requiresStrictMatch = first.requiresStrictMatch || catalog.requiresStrictMatch
       if recheckIDs {
         // 只在本次重算时收紧旧 ID 的使用。密钥轮换保留原目标，换址、换用户或新增服务器必须核对作品。
-        for server in catalog.playable {
-          if let old = original[server.name], old.server == first.server(named: server.name),
-            let new = targets[server.name], old.hasSameDestination(as: new)
-          { continue }
+        for server in catalog.playable where first.server(named: server.name)?.destination != server.destination {
           decision.newDestinations.insert(server.name)
         }
       }
@@ -333,13 +339,13 @@ final class PlaybackServerPool {
   func libraryRefresh(
     _ request: MediaLibraryRefreshScope, on server: PlaybackServer, selectedBy connection: (any MediaServerConnection)? = nil
   ) throws -> LibraryRefresh {
-    let original = try target(for: server)
+    _ = try target(for: server)
     let selected = connection.map { (url: $0.reportingServer, user: $0.userID) }
     return LibraryRefresh(serverName: server.name, request: request) { [self] in
       var destination = selected
       var submitted = false
       @MainActor func send() async throws -> Bool {
-        guard let current = targets[server.name], original.hasSameDestination(as: current) else {
+        guard let current = targets[server.name], server.destination == current.server.destination else {
           throw CatalogChange.superseded
         }
         return try await execute(on: current) { connection in
@@ -429,7 +435,14 @@ nonisolated struct PlaybackServer: Equatable, Sendable {
     case unavailable(UnavailableReason)
   }
 
+  /// 仅在本会话内标记条目 ID 的归属。不向页面传递配置、地址或密钥。
+  nonisolated struct Destination: Equatable, Sendable {
+    fileprivate let id = UUID()
+  }
+
+  /// 连接和预热随配置变化而失效。仅换密钥时，卡片上的条目 ID 仍属于原目标。
   let identity = UUID()
+  let destination: Destination
   let name: String
   let type: String
   let isEnabled: Bool
@@ -495,11 +508,16 @@ nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
   fileprivate(set) var requiresStrictMatch: Bool
 
   /// 直接按文件 ID 读条目或起播时没有作品编号可核对。不要把旧 ID 发到另一台服务器。
-  func serverForDirectItem(named name: String) throws -> PlaybackServer {
+  func serverForDirectItem(
+    named name: String, destination: PlaybackServer.Destination? = nil
+  ) throws -> PlaybackServer {
     guard let server = server(named: name) else { throw PlaybackError.noPlayableServer }
     guard server.isPlayable else {
       throw server.unavailableReason == .unsupportedType
         ? PlaybackError.serverNotSupported(name) : PlaybackError.noPlayableServer
+    }
+    if let destination, server.destination != destination {
+      throw PlaybackError.server("媒体服务器已变更，请刷新列表后重试")
     }
     guard itemIDPolicy(on: name) != .newDestination else { throw PlaybackServerPool.CatalogChange.superseded }
     return server

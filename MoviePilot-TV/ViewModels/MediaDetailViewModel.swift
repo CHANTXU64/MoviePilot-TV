@@ -2434,7 +2434,8 @@ class MediaDetailViewModel: ObservableObject {
       let target: PlaybackTarget =
         judgement.flatMap { judgement in
           tmdbContext.map { .seriesFile(serverName: progress.serverName, judgement: judgement, tmdbID: $0.tmdbID) }
-        } ?? .serverItem(serverName: progress.serverName, itemID: file.id)
+        } ?? .serverItem(
+          serverName: progress.serverName, itemID: file.id, destination: progress.destination, fileOnly: true)
       publish(
         SeriesPlayAction.labeled(.play(target), resumeFile: resumes ? file : nil, season: season, episode: episode),
         hint ?? latestSeason)

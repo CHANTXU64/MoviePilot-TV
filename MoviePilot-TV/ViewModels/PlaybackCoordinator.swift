@@ -39,11 +39,13 @@ enum PlaybackTarget: Equatable {
   /// `owner` 是条目所属的服务器（不知道时为 nil）：先找它，只在它上面按 ID 兜底。
   case libraryItem(itemID: String, expected: LibraryItemExpectation, owner: String? = nil)
   /// 已知服务器名称和这台服务器自己的条目 ID，没有身份条件可核对（首页「最近添加」里没有 TMDB 编号、直接播放的条目）。
-  case serverItem(serverName: String, itemID: String)
+  /// 已指定文件时设 fileOnly，防止同一个 ID 变成整剧后改播另一集。
+  case serverItem(
+    serverName: String, itemID: String, destination: PlaybackServer.Destination? = nil, fileOnly: Bool = false)
   /// 媒体服务器上的一个单集（首页「继续观看」）：严格按用户点的这份文件播，续播点就在它上面。起播前按它所属的整剧
   /// 查 MoviePilot，认出这一集就把队列上下文附加上去（选集、上一集/下一集可用）；认不出或超时就没有上下文，
   /// 仍然播这份文件。不转成按集播放：那道身份门是给「指定了哪一集、没指定文件」的详情页入口用的。
-  case serverEpisode(serverName: String, itemID: String)
+  case serverEpisode(serverName: String, itemID: String, destination: PlaybackServer.Destination? = nil)
   /// 详情页（TMDB 来源）的「继续播放」判断按服务器上的这份播（没有反证）。`judgement` 是判断时读到的这份和当成哪一集：
   /// 起播时现读的条目过不了和按集起播同一处复核（`ServerEpisodeIndex.admit`：编号、季号集号、路径变了，或播出日期
   /// 和那一集对不上），之前的判断不算数，不原样播，通知详情页按新数据重新判断（见 `prepare`）。
@@ -55,17 +57,38 @@ enum PlaybackTarget: Equatable {
   /// 直接指定服务器文件的入口。条目 ID 只在这台服务器上有意义。
   var serverFile: ServerFileRef? {
     switch self {
-    case .serverEpisode(let server, let id), .serverItem(let server, let id):
+    case .serverEpisode(let server, let id, _), .serverItem(let server, let id, _, _):
       return ServerFileRef(server: server, itemID: id)
     case .libraryItem, .seriesFile, .episode:
       return nil
     }
   }
 
+  /// 已定位的条目保留展示时的目标。不能在按下或重新聚焦时用同名新服务器替换。
+  var destination: PlaybackServer.Destination? {
+    switch self {
+    case .serverEpisode(_, _, let destination), .serverItem(_, _, let destination, _): destination
+    case .libraryItem, .seriesFile, .episode: nil
+    }
+  }
+
+  var requiresFile: Bool {
+    switch self {
+    case .serverItem(_, _, _, let fileOnly): fileOnly
+    case .serverEpisode, .seriesFile: true
+    case .libraryItem, .episode: false
+    }
+  }
+
+  var isServerEpisode: Bool {
+    if case .serverEpisode = self { return true }
+    return false
+  }
+
   /// 服务器上的条目 ID（`libraryItem` 是入库表里的，`serverItem` 是这台服务器的）；单集为 nil。
   var itemID: String? {
     switch self {
-    case .libraryItem(let id, _, _), .serverItem(_, let id), .serverEpisode(_, let id): id
+    case .libraryItem(let id, _, _), .serverItem(_, let id, _, _), .serverEpisode(_, let id, _): id
     case .seriesFile(_, let judgement, _): judgement.file?.id
     case .episode: nil
     }
@@ -338,7 +361,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     var serverPoolForTesting: PlaybackServerPool { serverPool }
     /// 这张卡现在的预热状态（只读）：测试用来等预热完成、确认在途或失败后没有缓存。
     func prewarmStateForTesting(_ target: PlaybackTarget) -> PlaybackPrewarmState? {
-      prewarm.request(for: target, requested: .now)?.state
+      prewarm.request(for: target, requested: .now).state
     }
     /// 聚焦任务尚未结束（包括计时和等待加载）。
     var hasPendingPrewarmFocusForTesting: Bool { prewarm.hasPendingFocusForTesting }
@@ -367,7 +390,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   func play(_ target: PlaybackTarget, media: MediaInfo? = nil, prewarm: Bool = false) {
     let requested = ContinuousClock.now
     play(
-      media: media, prewarmRequest: prewarm ? self.prewarm.request(for: target, requested: requested) : nil,
+      media: media, prewarmRequest: self.prewarm.request(for: target, requested: requested, enabled: prewarm),
       requested: requested
     ) { target }
   }
@@ -416,7 +439,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       let outcome: Result<(playback: PreparedPlayback, prewarm: PlaybackPrewarmState?), Error>
       do {
         guard let self else { return }
-        outcome = .success(try await self.prepare(target, media: media, prewarm: prewarmRequest))
+        let request = prewarmRequest ?? self.prewarm.request(for: target, requested: requested, enabled: false)
+        outcome = .success(try await self.prepare(target, media: media, prewarm: request))
       } catch {
         outcome = .failure(error)
       }
@@ -458,7 +482,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       prewarm.cancelFocus()
       return
     }
-    prewarm.focus(key) { [weak self] in
+    prewarm.focus(key, destination: target.destination) { [weak self] in
       guard let self, case .idle = self.phase, self.allowsPlayback, self.scope.canContinue else {
         return false
       }
@@ -608,7 +632,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     return await withLocatedLibraryItem(target) { server, connection, found -> EpisodeResolver.SeriesProgress? in
       guard found.kind == .series else { return nil }
       let episodes = try await connection.episodes(seriesID: found.id)
-      return EpisodeResolver.seriesProgress(server: server.name, episodes: episodes, connection: connection)
+      return EpisodeResolver.seriesProgress(server: server, episodes: episodes, connection: connection)
     }
   }
 
@@ -717,13 +741,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     case .libraryItem(let id, let expectation, let libraryOwner):
       (itemID, expected, owner) = (id, expectation, libraryOwner)
       candidates = catalog.playable(preferring: libraryOwner)
-    case .serverItem(let serverName, let id), .serverEpisode(let serverName, let id):
+    case .serverItem(let serverName, let id, _, _), .serverEpisode(let serverName, let id, _):
       (itemID, expected, owner) = (id, nil, nil)
-      candidates = [try catalog.serverForDirectItem(named: serverName)]
+      candidates = [try catalog.serverForDirectItem(named: serverName, destination: target.destination)]
     case .seriesFile(let serverName, let judgement, _):
       guard let file = judgement.file else { return nil }
       (itemID, expected, owner) = (file.id, nil, nil)
-      candidates = [try catalog.serverForDirectItem(named: serverName)]
+      candidates = [try catalog.serverForDirectItem(named: serverName, destination: target.destination)]
     case .episode:
       return nil
     }
@@ -779,10 +803,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// （单集编号不是剧的编号），复用播放界面信息那条链。
   /// 不要求应用内播放可用——这条路正是应用内播放不可用、服务器又不支持深链时才走的，所以不能用 `libraryItemLinks`。
   /// 读不到、认不出或超时返回 nil，调用方退回按标题识别。
-  func resumeItemIdentity(serverName: String, itemID: String) async -> MediaInfo? {
+  func resumeItemIdentity(
+    serverName: String, itemID: String, destination: PlaybackServer.Destination? = nil
+  ) async -> MediaInfo? {
     guard scope.canContinue, apiService != nil,
       let catalog = try? await serverPool.catalog(),
-      let server = catalog.playableServer(named: serverName)
+      let server = try? catalog.serverForDirectItem(named: serverName, destination: destination)
     else { return nil }
     guard scope.canContinue else { return nil }
     return await PlaybackMetadataLookup.withinTimeout {
@@ -859,7 +885,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 媒体服务器配置很少变化，平时用会话缓存；解析失败时重新读一次，
   /// 配置确实变了才用新配置重试。遇到证书错误的服务器只尝试用户新配置的连接地址。
   private func prepare(
-    _ target: PlaybackTarget, media: MediaInfo?, prewarm: PlaybackPrewarmRequest?
+    _ target: PlaybackTarget, media: MediaInfo?, prewarm: PlaybackPrewarmRequest
   ) async throws -> (playback: PreparedPlayback, prewarm: PlaybackPrewarmState?) {
     await reporter.waitForQueued(atMost: Self.pendingReportWait)
     var certificateFailures: [String: MediaServerError] = [:]
@@ -871,7 +897,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   private func prepare(
     _ target: PlaybackTarget, catalog: PlaybackServerCatalog, media: MediaInfo?,
-    prewarm request: PlaybackPrewarmRequest?, certificateFailures: inout [String: MediaServerError]
+    prewarm request: PlaybackPrewarmRequest, certificateFailures: inout [String: MediaServerError]
   ) async throws -> (playback: PreparedPlayback, prewarm: PlaybackPrewarmState?) {
     let itemID: String
     let expected: LibraryItemExpectation?
@@ -897,7 +923,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         throw PlaybackError.notFound
       }
       expected = nil
-      candidates = [try catalog.serverForDirectItem(named: serverName)]
+      candidates = [try catalog.serverForDirectItem(named: serverName, destination: target.destination)]
     case .episode(let queued, let acceptance):
       return (
         try await episodeResolver.prepareEpisode(
@@ -927,7 +953,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
             throw PlaybackError.episodeUnavailable(Self.seriesFileChangedMessage)
           }
           var result = try await PlaybackPreparation.prepare(
-            item, on: connection, media: media, scope: self.scope, target: target, prewarm: request)
+            item, on: connection, media: media, scope: self.scope, target: target,
+            server: server, prewarm: request)
           if let judged { result.playback.workTMDBID = judged.tmdbID }
           return result
         }

@@ -12069,6 +12069,367 @@ extension PlaybackCoordinatorTests {
     coordinator.endCurrentSession()
   }
 
+  /// 两台同名服务器上的文件、剧和单集 ID 都一样，仅整剧的外部编号不同。
+  private func configureReplacementSeries() {
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|s1"] = Self.series(tmdb: "200")
+      $0.mediaDetails["/api/v1/media/200"] =
+        #"{"tmdb_id":200,"source":"themoviedb","type":"电视剧","title":"新剧","season_info":[{"season_number":1}]}"#
+      $0.tmdbEpisodes["/api/v1/tmdb/200/1"] =
+        #"[{"id":12,"episode_number":2,"name":"新服务器集名","air_date":"2024-01-08"}]"#
+    }
+  }
+
+  private func playbackTokens(_ suffix: String) -> [String] {
+    PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix(suffix) }
+      .compactMap { $0.headers["X-Emby-Token"] }
+  }
+
+  /// 第一轮已经命中，取流才被拒。重读目录后，原缓存不能再给新密钥对应的服务器使用。
+  func testPrewarmHitIsRecheckedWhenPlaybackInfoRotatesKey() async throws {
+    configureResumableEpisode()
+    let service = makeService()
+    let coordinator = makeCoordinator(service, prewarmTiming: .init(focusDelay: .milliseconds(5)))
+    let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
+    coordinator.focusPrewarm(target)
+    try await waitForPrewarm(coordinator, target, .hit)
+    try await rotateCachedServerKey(service)
+    configureReplacementSeries()
+    PlaybackURLProtocol.stub.configure { $0.rejectKeyOnlyOnPathSuffix = "/PlaybackInfo" }
+
+    await run(coordinator, target, prewarm: true)
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(playbackTokens("/PlaybackInfo"), ["emby-key", "new-key"])
+    XCTAssertEqual(playbackTokens("/Items/s1"), ["emby-key", "new-key"])
+    XCTAssertEqual(session.trackKey, .tmdb(TMDBRef(type: "tv", id: 200)))
+    XCTAssertEqual(session.episode?.context.tmdbID, 200)
+    XCTAssertEqual(session.playback.moviePilot?.title, "新服务器集名")
+    XCTAssertEqual(session.startupPrewarmForTesting, .cold)
+    coordinator.endCurrentSession()
+  }
+
+  /// 原轮还在查详情时换密钥，按下时捕获的旧加载不应占用新一轮的等待时间。
+  func testInFlightPrewarmFromOldCatalogDoesNotBlockRetry() async throws {
+    configureResumableEpisode()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.mediaDetailGates["/api/v1/media/100"] = gate }
+    let service = makeService()
+    let coordinator = makeCoordinator(service, prewarmTiming: .init(focusDelay: .milliseconds(5)))
+    let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
+    coordinator.focusPrewarm(target)
+    try await waitUntil { mediaDetailReads() == 1 }
+    try await rotateCachedServerKey(service)
+    configureReplacementSeries()
+    coordinator.play(target, prewarm: true)
+    try await waitUntil { coordinator.session != nil || coordinator.isWaitingForPrewarmForTesting }
+    XCTAssertFalse(coordinator.isWaitingForPrewarmForTesting)
+    gate.signal()
+    await coordinator.resolveTaskForTesting?.value
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.episode?.context.tmdbID, 200)
+    XCTAssertEqual(session.startupPrewarmForTesting, .cold)
+    XCTAssertEqual(playbackTokens("/Items/s1"), ["emby-key", "new-key"])
+    coordinator.endCurrentSession()
+  }
+
+  func testNewFocusDoesNotJoinAnOldServersInFlightLoad() async throws {
+    configureResumableEpisode()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.mediaDetailGates["/api/v1/media/100"] = gate }
+    let service = makeService()
+    let coordinator = makeCoordinator(service, prewarmTiming: .init(focusDelay: .milliseconds(5)))
+    let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
+    coordinator.focusPrewarm(target)
+    try await waitUntil { mediaDetailReads() == 1 }
+    try await rotateCachedServerKey(service)
+    configureReplacementSeries()
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    XCTAssertEqual(coordinator.prewarmStateForTesting(target), .cold)
+    coordinator.focusPrewarm(target)
+    try await waitForPrewarm(coordinator, target, .hit)
+    gate.signal()
+    try await waitUntilStubRequestsSettle()
+    await run(coordinator, target, prewarm: true)
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.episode?.context.tmdbID, 200)
+    XCTAssertEqual(session.startupPrewarmForTesting, .hit)
+    XCTAssertEqual(playbackTokens("/Items/s1"), ["emby-key", "new-key"])
+    coordinator.endCurrentSession()
+  }
+
+  func testMoviePrewarmDoesNotSurviveRemovalAndReadditionOfSameServer() async throws {
+    configurePrewarmMovie()
+    let service = makeService()
+    let coordinator = makeCoordinator(service, prewarmTiming: .init(focusDelay: .milliseconds(5)))
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "e1")
+    coordinator.focusPrewarm(target)
+    try await waitForPrewarm(coordinator, target, .hit)
+    PlaybackURLProtocol.stub.configure { $0.mediaServers = "[]" }
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    configurePrewarmMovie()
+    service.sessionScope.mediaDetailCache.invalidateAll()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/media/777"] = #"{"tmdb_id":777,"source":"themoviedb","type":"电影","title":"重新加入"}"#
+    }
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    await run(coordinator, target, prewarm: true)
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.titles.primary, "重新加入")
+    XCTAssertEqual(session.startupPrewarmForTesting, .cold)
+    coordinator.endCurrentSession()
+  }
+
+  func testColdEpisodeMissingFromSeasonDoesNotReadSeriesTwice() async throws {
+    configureResumableEpisode()
+    PlaybackURLProtocol.stub.configure { $0.tmdbEpisodes["/api/v1/tmdb/100/1"] = "[]" }
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, .serverEpisode(serverName: "emby", itemID: "e1"), prewarm: true)
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertNil(session.episode)
+    XCTAssertEqual(session.playback.moviePilot?.seriesName, "MP 剧名")
+    XCTAssertEqual(session.trackKey, .tmdb(TMDBRef(type: "tv", id: 100)))
+    XCTAssertEqual(seriesItemReads(), 1)
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path == "/api/v1/tmdb/100/1" }.count, 1)
+    coordinator.endCurrentSession()
+  }
+
+  private func checkColdDeadlineDuringCatalogRead(episode: Bool) async throws {
+    if episode { configureResumableEpisode() } else { configurePrewarmMovie() }
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.mediaServersGate = gate }
+    let coordinator = makeCoordinator(
+      makeService(), prewarmTiming: .init(contextTimeout: .milliseconds(100), metadataTimeout: .milliseconds(100)))
+    let target = episode
+      ? PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
+      : .serverItem(serverName: "emby", itemID: "e1")
+    coordinator.play(target, prewarm: true)
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/MediaServers") } }
+    try await Task.sleep(for: .milliseconds(150))
+    gate.signal()
+    await coordinator.resolveTaskForTesting?.value
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.startupPrewarmForTesting, .cold)
+    XCTAssertNil(session.episode)
+    XCTAssertNil(session.playback.moviePilot)
+    XCTAssertEqual(seriesItemReads(), 0)
+    XCTAssertTrue(moviePilotDetailRequests().isEmpty)
+    XCTAssertEqual(playbackTokens("/PlaybackInfo"), ["emby-key"])
+    coordinator.endCurrentSession()
+  }
+
+  func testColdEpisodeBudgetIncludesInitialCatalogRead() async throws {
+    try await checkColdDeadlineDuringCatalogRead(episode: true)
+  }
+
+  func testColdMovieBudgetIncludesInitialCatalogRead() async throws {
+    try await checkColdDeadlineDuringCatalogRead(episode: false)
+  }
+
+  func testColdRetryAfterKeyRotationUsesOriginalDeadline() async throws {
+    configureResumableEpisode()
+    let service = makeService()
+    let coordinator = makeCoordinator(service, prewarmTiming: .init(contextTimeout: .milliseconds(150)))
+    try await rotateCachedServerKey(service)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.mediaServersGate = gate }
+    coordinator.play(.serverEpisode(serverName: "emby", itemID: "e1"), prewarm: true)
+    try await waitUntil { PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/MediaServers") }.count == 2 }
+    try await Task.sleep(for: .milliseconds(200))
+    gate.signal()
+    await coordinator.resolveTaskForTesting?.value
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.startupPrewarmForTesting, .cold)
+    XCTAssertNil(session.episode)
+    XCTAssertEqual(seriesItemReads(), 0, "重算目录不能给新密钥再开一轮等待")
+    XCTAssertEqual(playbackTokens("/PlaybackInfo"), ["new-key"])
+    coordinator.endCurrentSession()
+  }
+
+  /// 已有的详情不需要发请求。服务器目录耗尽辅助查询时间后，仍应按详情页的信息显示。
+  func testExpiredMetadataBudgetKeepsMovieDetailFromPage() async throws {
+    configureRecentMovie(tmdb: "222")
+    let detail = MediaInfo(
+      tmdb_id: 222, source: "themoviedb", title: "详情页片名", type: "电影", overview: "详情页简介", vote_average: 7.7)
+    let coordinator = makeCoordinator(makeService(), prewarmTiming: .init(metadataTimeout: .zero))
+    coordinator.play(.serverItem(serverName: "emby", itemID: "m1"), media: detail)
+    await coordinator.resolveTaskForTesting?.value
+    let shown = BaseItemDto.playback(try XCTUnwrap(coordinator.session).playback)
+    XCTAssertEqual(shown.name, "详情页片名")
+    XCTAssertEqual(shown.overview, "详情页简介")
+    XCTAssertEqual(shown.communityRating, 7.7)
+    XCTAssertTrue(moviePilotDetailRequests().isEmpty)
+    coordinator.endCurrentSession()
+  }
+
+  func testExpiredMetadataBudgetKeepsSeriesDetailWithoutSeasonLookup() async throws {
+    configureResumableEpisode()
+    let detail = MediaInfo(
+      tmdb_id: 100, source: "themoviedb", title: "详情页剧名", type: "电视剧",
+      poster_path: "https://image.tmdb.org/t/p/original/series-from-detail.jpg")
+    let coordinator = makeCoordinator(makeService(), prewarmTiming: .init(metadataTimeout: .zero))
+    coordinator.play(.serverItem(serverName: "emby", itemID: "e1"), media: detail)
+    await coordinator.resolveTaskForTesting?.value
+    let session = try XCTUnwrap(coordinator.session)
+    let shown = BaseItemDto.playback(session.playback)
+    XCTAssertEqual(shown.seriesName, "详情页剧名")
+    XCTAssertEqual(shown.portraitImageURL?.lastPathComponent, "series-from-detail.jpg")
+    XCTAssertEqual(shown.name, "Emby 集名")
+    XCTAssertNil(session.episode)
+    XCTAssertEqual(seriesItemReads(), 0)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/tmdb/100/1" })
+    coordinator.endCurrentSession()
+  }
+
+  private func checkResumeFileReplacedBySeries(warm: Bool, movie: Bool = false) async throws {
+    if movie { configurePrewarmMovie() } else { configureResumableEpisode() }
+    let coordinator = makeCoordinator(makeService(), prewarmTiming: .init(focusDelay: .milliseconds(5)))
+    let target: PlaybackTarget = movie
+      ? .serverItem(serverName: "emby", itemID: "e1", fileOnly: true)
+      : .serverEpisode(serverName: "emby", itemID: "e1")
+    if warm {
+      coordinator.focusPrewarm(target)
+      try await waitForPrewarm(coordinator, target, .hit)
+    }
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|e1"] = Self.series(id: "e1", tmdb: "200")
+      $0.episodes["\(Self.lan)|e1"] = Self.embyEpisodes(Self.embyEpisode("other-file", season: 1, episode: 1, tmdb: 21))
+    }
+    await run(coordinator, target, prewarm: true)
+    XCTAssertNil(coordinator.session)
+    XCTAssertNotNil(coordinator.failure)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.hasSuffix("/Episodes") || $0.url.path.hasSuffix("/PlaybackInfo")
+    }, "续播文件消失后，不能按整剧重选另一份文件")
+    coordinator.endCurrentSession()
+  }
+
+  func testPrewarmedEpisodeReplacedBySeriesDoesNotSelectAnotherFile() async throws {
+    try await checkResumeFileReplacedBySeries(warm: true)
+  }
+
+  func testColdEpisodeReplacedBySeriesDoesNotSelectAnotherFile() async throws {
+    try await checkResumeFileReplacedBySeries(warm: false)
+  }
+
+  func testPrewarmedMovieReplacedBySeriesDoesNotSelectAnotherFile() async throws {
+    try await checkResumeFileReplacedBySeries(warm: true, movie: true)
+  }
+
+  func testDoubanHeaderResumeKeepsTheChosenFileWithoutPrewarming() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    configureResumableEpisode()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"s1","server":"emby"}}}"#
+      $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(Self.watchedEpisode("e1", episode: 2, tmdb: 12, position: 1800))
+    }
+    let service = makeSessionOwnedPlaybackService()
+    let detail = MediaInfo(
+      tmdb_id: 100, douban_id: "3500", source: "douban", media_id: "3500", title: "长风渡", type: "电视剧")
+    let model = MediaDetailViewModel(detail: detail, apiService: service)
+    defer { model.cancelForPop() }
+    model.applyFullDetail(detail)
+    try await waitUntil { model.seriesPlayAction != nil }
+    let coordinator = service.sessionScope.playbackCoordinator
+    let destination = try XCTUnwrap(coordinator.serverPoolForTesting.currentServer(named: "emby")?.destination)
+    guard case .play(let selected)? = model.seriesPlayAction?.action else { return XCTFail("应按观看进度续播") }
+    XCTAssertEqual(selected, .serverItem(serverName: "emby", itemID: "e1", destination: destination, fileOnly: true))
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|e1"] = Self.series(id: "e1", tmdb: "200")
+      $0.episodes["\(Self.lan)|e1"] = Self.embyEpisodes(Self.embyEpisode("other-file", season: 1, episode: 1, tmdb: 21))
+    }
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    try await waitUntil { coordinator.session != nil || coordinator.failure != nil }
+    XCTAssertNil(coordinator.session)
+    XCTAssertNotNil(coordinator.failure)
+    XCTAssertTrue(playbackTokens("/PlaybackInfo").isEmpty)
+    coordinator.endCurrentSession()
+  }
+
+  /// 首页仍然显示旧卡。原地址读文件返回 401，重读配置后可能是原服务器的新密钥，也可能已经是另一台。
+  private func checkHomeResumeAfterKeyRejection(focus: Bool, replaced: Bool) async throws {
+    enableInAppPlaybackPreferenceForTest()
+    configureResumableEpisode()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/playing"] =
+        #"[{"id":"card","item_id":"e1","title":"原剧","type":"电视剧","server_type":"emby","percent":22}]"#
+    }
+    let service = makeSessionOwnedPlaybackService()
+    let coordinator = service.sessionScope.playbackCoordinator
+    let home = HomeViewModel(apiService: service)
+    await home.refreshContinueWatching()
+    let card = try XCTUnwrap(home.continueWatching.first)
+    let origin = try XCTUnwrap(home.mediaServerDestination(named: "emby"))
+    guard case .play(let target) = home.continueWatchingAction(for: card, server: "emby") else {
+      return XCTFail("已显示的原剧单集应能在应用内续播")
+    }
+    try await rotateCachedServerKey(service)
+    PlaybackURLProtocol.stub.configure {
+      $0.rejectKeyOnlyOnPathSuffix = "/Items/e1"
+      if replaced {
+        $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.nas2, key: "new-key"))]"
+        $0.items["\(Self.nas2)|e1"] =
+          #"{"Id":"e1","Type":"Episode","Name":"另一部剧","SeriesId":"another","ParentIndexNumber":4,"IndexNumber":3,"ProviderIds":{"Tmdb":"6789"}}"#
+        $0.items["\(Self.nas2)|another"] = Self.series(id: "another", tmdb: "222")
+        $0.mediaDetails["/api/v1/media/222"] =
+          #"{"tmdb_id":222,"source":"themoviedb","type":"电视剧","title":"另一部剧"}"#
+      }
+    }
+    if focus {
+      home.focusContinueWatchingPrewarm(card, server: "emby")
+      try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
+      XCTAssertEqual(playbackTokens("/Items/e1"), ["emby-key"])
+      XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/MediaServers") }.count, 2)
+      if replaced {
+        home.focusContinueWatchingPrewarm(card, server: "emby")
+        try await waitUntil { !coordinator.hasPendingPrewarmFocusForTesting }
+        XCTAssertEqual(playbackTokens("/Items/e1"), ["emby-key"], "再次聚焦旧卡同样不能向新服发出旧 ID")
+        let info = await home.continueWatchingMediaInfo(for: card, server: "emby")
+        XCTAssertEqual(info?.title, "原剧", "旧卡长按详情或搜索应按原片名识别")
+        XCTAssertNil(info?.tmdb_id)
+        XCTAssertEqual(playbackTokens("/Items/e1"), ["emby-key"])
+      }
+    }
+    await run(coordinator, target, prewarm: true)
+    if replaced {
+      XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.host == Self.nas2 })
+      XCTAssertNil(coordinator.session)
+      XCTAssertNotNil(coordinator.failure)
+      if focus {
+        PlaybackURLProtocol.stub.configure {
+          $0.mediaDetails["/api/v1/mediaserver/playing"] =
+            #"[{"id":"card","item_id":"e1","title":"另一部剧","type":"电视剧","server_type":"emby","percent":22}]"#
+        }
+        await home.refreshContinueWatching()
+        let stale = await home.continueWatchingMediaInfo(for: card, server: "emby", origin: origin)
+        XCTAssertEqual(stale?.title, "原剧", "刷新后旧菜单仍然属于旧卡")
+        XCTAssertEqual(playbackTokens("/Items/e1"), ["emby-key"])
+        let fresh = try XCTUnwrap(home.continueWatching.first)
+        let info = await home.continueWatchingMediaInfo(for: fresh, server: "emby")
+        XCTAssertEqual(info?.tmdb_id, 222, "刷新后的新卡能识别到新服同号条目")
+      }
+    } else {
+      XCTAssertEqual(playbackTokens("/PlaybackInfo"), ["new-key"])
+      XCTAssertEqual(coordinator.session?.episode?.context.tmdbID, 100)
+    }
+    coordinator.endCurrentSession()
+  }
+
+  func testHomePrewarmUnauthorizedCannotTransferOldCardToNewAddress() async throws {
+    try await checkHomeResumeAfterKeyRejection(focus: true, replaced: true)
+  }
+
+  func testHomeColdStartUnauthorizedCannotTransferOldCardToNewAddress() async throws {
+    try await checkHomeResumeAfterKeyRejection(focus: false, replaced: true)
+  }
+
+  func testHomePrewarmUnauthorizedAllowsNewKeyAtSameAddress() async throws {
+    try await checkHomeResumeAfterKeyRejection(focus: true, replaced: false)
+  }
+
   /// 起播按外部编号查找条目不请求版本列表（§7.2 第 5 条）；详情页电影进度仍要，见 `testMovieProgressViaProviderSearch...`。
   func testStartSearchDoesNotRequestMediaSources() async throws {
     PlaybackURLProtocol.stub.configure {
@@ -12556,6 +12917,25 @@ final class PlaybackServerCatalogTests: XCTestCase {
       config: MediaServerConnectionConfig(host: host, playHost: nil, apiKey: apiKey, username: "admin"))
   }
 
+  func testDirectItemFollowsKeyRotationButNotDestinationReplacement() throws {
+    let service = APIService.isolatedTestingInstance()
+    let pool = PlaybackServerPool(apiService: service)
+    let first = try pool.catalog(in: [server()]).serverForDirectItem(named: "emby")
+    let refreshed = try pool.catalog(in: [server(apiKey: "new-key")])
+      .serverForDirectItem(named: "emby", destination: first.destination)
+    XCTAssertNotEqual(first.identity, refreshed.identity, "换密钥必须重建连接和预热")
+    XCTAssertEqual(first.destination, refreshed.destination, "同一服务器原卡片仍可使用")
+
+    let moved = pool.catalog(in: [server(host: "http://new.example")])
+    XCTAssertThrowsError(try moved.serverForDirectItem(named: "emby", destination: first.destination))
+    let back = pool.catalog(in: [server()])
+    XCTAssertThrowsError(try back.serverForDirectItem(named: "emby", destination: first.destination))
+    let current = try back.serverForDirectItem(named: "emby")
+    _ = pool.catalog(in: [])
+    let readded = pool.catalog(in: [server()])
+    XCTAssertThrowsError(try readded.serverForDirectItem(named: "emby", destination: current.destination))
+  }
+
   func testCompleteEmbyConfigurationIsTheOnlyDirectPlayRoute() {
     let entries = catalog([server(), server("jf", type: "jellyfin")]).servers
     XCTAssertEqual(entries.count, 2)
@@ -12869,6 +13249,8 @@ extension PlaybackCoordinatorTests {
       permissions: nil, user_id: 1, user_name: "other", avatar: nil)
     let changed = pool.catalog(in: [server])
     XCTAssertNotEqual(changed, firstCatalog)
+    XCTAssertThrowsError(
+      try changed.serverForDirectItem(named: server.name, destination: firstCatalog.servers[0].destination))
     _ = try await pool.withConnection(to: changed.servers[0]) { $0.userID }
     XCTAssertGreaterThan(userRequests(), afterFirst, "MoviePilot 用户名变了要重新连接、重选用户")
     XCTAssertEqual(first, "u-admin")

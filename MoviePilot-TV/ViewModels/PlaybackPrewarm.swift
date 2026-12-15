@@ -3,21 +3,7 @@ import Foundation
 /// 预热的结果。单集给剧集上下文和整剧的 MoviePilot 详情；电影给 MoviePilot 显示信息与作品 TMDB 编号。
 /// 条目本身（含续播点）、播放信息、播放会话都不预热，起播时照旧现读。
 nonisolated enum PlaybackPrewarmValue: Sendable {
-  /// 单集的剧集上下文：选集面板和播完接下一集用它。
-  struct EpisodeContext: Sendable {
-    let queued: QueuedEpisode
-    let detail: MediaInfo
-
-    func matches(_ item: ServerMediaItem, file: ServerFileRef) -> Bool {
-      guard queued.preferredFile == file, let seriesID = trimmedNonEmpty([item.seriesID]),
-        queued.context.libraryItem == MediaServerItemRef(itemID: seriesID, server: file.server)
-      else { return false }
-      guard let freshID = item.tmdbEpisodeID else { return true }
-      return freshID == queued.episode.tmdbEpisodeID
-    }
-  }
-
-  case episode(EpisodeContext)
+  case episode(PlaybackMetadataLookup.EpisodeContext)
   case movie(MediaIdentity, PlaybackMetadataLookup.Resolution)
   case unavailable
 
@@ -39,8 +25,12 @@ nonisolated enum PlaybackPrewarmState: String, Sendable {
 
 /// 按下播放时就确定等哪一次加载。等写回或配置期间它可能已经结束，不能再按键发起加载。
 nonisolated struct PlaybackPrewarmRequest: Sendable {
-  let state: PlaybackPrewarmState
-  let value: @MainActor @Sendable () async -> PlaybackPrewarmValue?
+  /// 冷读、等待在途以及目录重算共享同一截止时间。
+  let deadline: ContinuousClock.Instant
+  /// 非预热入口不记预热日志，仍使用同一份等待时限。
+  let state: PlaybackPrewarmState?
+  var serverIdentity: UUID?
+  var value: @MainActor @Sendable () async -> PlaybackPrewarmValue? = { nil }
 }
 
 /// 预热的时间参数。默认值即线上行为，测试注入更短的时长。
@@ -63,14 +53,20 @@ final class PlaybackPrewarmStore {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  /// 缓存键是服务器配置名 + 条目 ID；最多约 20 条，10 分钟，读取不续期。
+  /// 同名换配置时目录会分配新身份，旧身份的缓存和在途加载都不能复用。
+  private nonisolated struct Key: Hashable, Sendable {
+    let serverIdentity: UUID
+    let itemID: String
+  }
+
+  /// 最多约 20 条，10 分钟，读取不续期。
   private static let cacheTTL: TimeInterval = 600
   private static let cacheCapacity = 20
 
   private let scope: PlaybackScope
   private let serverPool: PlaybackServerPool
   private let timing: PlaybackPrewarmTiming
-  private let cache: CoalescingCache<ServerFileRef, PlaybackPrewarmValue>
+  private let cache: CoalescingCache<Key, PlaybackPrewarmValue>
   /// 每轮聚焦拥有自己的计时和缓存等待者。共享加载由缓存独立持有。
   private var focusTask: Task<Void, Never>?
 
@@ -87,14 +83,16 @@ final class PlaybackPrewarmStore {
       ttlForValue: { $0.isEmpty ? nil : Self.cacheTTL }, now: now)
   }
 
-  func focus(_ key: ServerFileRef, canStart: @escaping @MainActor () -> Bool) {
+  func focus(
+    _ key: ServerFileRef, destination: PlaybackServer.Destination?, canStart: @escaping @MainActor () -> Bool
+  ) {
     cancelFocus()
     focusTask = Task { [weak self] in
       guard let self else { return }
       // 旧任务取消后不能清掉新焦点刚装上的任务。
       defer { if !Task.isCancelled { self.focusTask = nil } }
       guard (try? await Task.sleep(for: timing.focusDelay)) != nil, !Task.isCancelled, canStart() else { return }
-      _ = try? await cache.value(for: key, validate: scope.check) { try await self.load(key) }
+      try? await load(key, destination: destination)
     }
   }
 
@@ -104,23 +102,31 @@ final class PlaybackPrewarmStore {
     focusTask = nil
   }
 
-  func request(for target: PlaybackTarget, requested: ContinuousClock.Instant) -> PlaybackPrewarmRequest? {
-    guard let key = target.serverFile else { return nil }
-    if cache.cachedValue(for: key) != nil {
-      // 真正使用时再读，期间作废或过期就走冷起播。
-      return PlaybackPrewarmRequest(state: .hit) { [cache] in cache.cachedValue(for: key) }
-    }
-    guard let wait = cache.pendingLoad(for: key) else {
-      return PlaybackPrewarmRequest(state: .cold) { nil }
-    }
+  func request(
+    for target: PlaybackTarget, requested: ContinuousClock.Instant, enabled: Bool = true
+  ) -> PlaybackPrewarmRequest {
     let timeout: Duration
-    if case .serverEpisode = target {
+    if target.isServerEpisode {
       timeout = timing.contextTimeout
     } else {
       timeout = timing.metadataTimeout
     }
     let deadline = requested.advanced(by: timeout)
-    return PlaybackPrewarmRequest(state: .inFlight) { [self] in
+    guard enabled, let file = target.serverFile else {
+      return PlaybackPrewarmRequest(deadline: deadline, state: nil)
+    }
+    let cold = PlaybackPrewarmRequest(deadline: deadline, state: .cold)
+    guard let server = serverPool.currentServer(named: file.server, destination: target.destination) else { return cold }
+    let identity = server.identity
+    let key = Key(serverIdentity: identity, itemID: file.itemID)
+    if cache.cachedValue(for: key) != nil {
+      // 真正使用时再读，期间作废或过期就走冷起播。
+      return PlaybackPrewarmRequest(deadline: deadline, state: .hit, serverIdentity: identity) { [cache] in
+        cache.cachedValue(for: key)
+      }
+    }
+    guard let wait = cache.pendingLoad(for: key) else { return cold }
+    return PlaybackPrewarmRequest(deadline: deadline, state: .inFlight, serverIdentity: identity) { [self] in
       if let value = cache.cachedValue(for: key) { return value }
       let remaining = ContinuousClock.now.duration(to: deadline)
       guard remaining > .zero, scope.canContinue else { return nil }
@@ -154,58 +160,33 @@ final class PlaybackPrewarmStore {
     private(set) var resolvingWaitersForTesting = 0
   #endif
 
-  /// 读条目，按条目自己的类型决定预热什么。失败、条目不在或类型不认识时返回空值，由 `ttlForValue` 决定不缓存。
-  private func load(_ key: ServerFileRef) async throws -> PlaybackPrewarmValue {
-    try scope.check()
+  /// 先从目录取得身份，再合并同一服务器上的同一条目。连接池在加载返回时也会复核身份。
+  private func load(_ file: ServerFileRef, destination: PlaybackServer.Destination?) async throws {
     let catalog = try await serverPool.catalog()
-    guard let server = catalog.playableServer(named: key.server) else { return .unavailable }
-    return try await serverPool.withConnection(to: server) { connection in
-      try self.scope.check()
-      guard let item = try await connection.item(id: key.itemID, timeout: MediaServerHTTP.quickTimeout),
-        item.id == key.itemID
-      else { return .unavailable }
-      try self.scope.check()
-      switch item.kind {
-      case .episode:
-        guard let context = await Self.episodeContext(for: item, on: connection, scope: self.scope)
+    let server = try catalog.serverForDirectItem(named: file.server, destination: destination)
+    let key = Key(serverIdentity: server.identity, itemID: file.itemID)
+    _ = try await cache.value(for: key, validate: scope.check) { [self] in
+      try await serverPool.withConnection(to: server) { connection in
+        guard let item = try await connection.item(id: file.itemID, timeout: MediaServerHTTP.quickTimeout),
+          item.id == file.itemID
         else { return .unavailable }
-        return .episode(context)
-      case .movie:
-        guard let identity = PlaybackMetadataLookup.lookupMedia(externalIDs: item.externalIDs, type: "电影")?.identity,
-          let result = await PlaybackMetadataLookup.movieResolution(for: item, scope: self.scope)
-        else { return .unavailable }
-        return .movie(identity, result)
-      case .series, .other:
-        return .unavailable
+        try self.scope.check()
+        switch item.kind {
+        case .episode:
+          guard let episode = await PlaybackMetadataLookup.episodeLookup(
+            for: item, media: nil, on: connection, scope: self.scope),
+            let context = episode.context(for: item, server: connection.serverName)
+          else { return .unavailable }
+          return .episode(context)
+        case .movie:
+          guard let identity = PlaybackMetadataLookup.lookupMedia(externalIDs: item.externalIDs, type: "电影")?.identity,
+            let result = await PlaybackMetadataLookup.movieResolution(for: item, scope: self.scope)
+          else { return .unavailable }
+          return .movie(identity, result)
+        case .series, .other:
+          return .unavailable
+        }
       }
     }
-  }
-
-  /// 单集条目对应的剧集上下文：整剧详情、这一季的集列表和这一集在列表里的位置。
-  /// 「继续观看」的冷起播和聚焦预热共用，避免两处各写一遍。
-  static func episodeContext(
-    for item: ServerMediaItem, on connection: any MediaServerConnection, scope: PlaybackScope
-  ) async -> PlaybackPrewarmValue.EpisodeContext? {
-    guard item.kind == .episode, let seriesID = trimmedNonEmpty([item.seriesID]) else { return nil }
-    guard
-      let detail = await PlaybackMetadataLookup.seriesDetail(
-        for: item, media: nil, on: connection, scope: scope),
-      let found = await PlaybackMetadataLookup.episodeInSeason(for: item, detail: detail, scope: scope)
-    else { return nil }
-    // 跨季的上一集/下一集按详情页那份季目录走；详情没给当前季时至少带上它。
-    var seasons = MediaDetailEpisodeSeasons.selectable(detail.season_info ?? [])
-      .compactMap(\.season_number)
-    if !seasons.contains(found.season) { seasons.append(found.season) }
-    guard
-      let context = EpisodePlaybackContext(
-        media: detail, episodeGroup: nil, seasons: seasons,
-        libraryItem: MediaServerItemRef(itemID: seriesID, server: connection.serverName))
-    else { return nil }
-    // 按位置取，不按 TMDB 编号再找：几集都没有编号时会取到排在前面的另一集，播完就从那一集往下接。
-    let episodes = MoviePilotEpisode.list(found.list, season: found.season)
-    var queued = QueuedEpisode(context: context, episode: episodes[found.index], seasonEpisodes: episodes)
-    // 起播的就是这份文件（续播点在它上面）；起播时按它核对是不是同一条，再挂上下文。
-    queued.preferredFile = ServerFileRef(server: connection.serverName, itemID: item.id)
-    return PlaybackPrewarmValue.EpisodeContext(queued: queued, detail: detail)
   }
 }

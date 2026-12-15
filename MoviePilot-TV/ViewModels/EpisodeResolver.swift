@@ -118,6 +118,7 @@ final class EpisodeResolver {
   /// 一部剧在媒体服务器上的观看进度：详情页的「继续播放」和集列表默认停的位置用。
   struct SeriesProgress: Equatable, Sendable {
     let serverName: String
+    let destination: PlaybackServer.Destination
     /// 接着看的那一集；没看过或已看完时为 nil。
     let upNext: PlaybackEpisodeProgress.UpNext?
     /// 服务器上有文件的最新正片季。
@@ -150,7 +151,7 @@ final class EpisodeResolver {
         let read = try await self.serverPool.withConnection(to: server) { connection -> SeriesSnapshot? in
           let series = try await self.readSeries(context, on: connection, policy: catalog.itemIDPolicy(on: server.name))
           guard !series.copies.isEmpty else { return nil }
-          let progress = Self.seriesProgress(server: server.name, episodes: series.episodes, connection: connection)
+          let progress = Self.seriesProgress(server: server, episodes: series.episodes, connection: connection)
           return SeriesSnapshot(server: server, series: series, progress: progress)
         }
         if let read { return read }
@@ -165,11 +166,11 @@ final class EpisodeResolver {
   /// 观看进度读到了什么，写进日志便于排查「明明看过却没显示继续播放」：用的是哪台服务器、哪个用户，
   /// 有几集看过、几集有续播点，最后接着看哪一集。
   static func seriesProgress(
-    server: String, episodes: [ServerMediaItem], connection: any MediaServerConnection
+    server: PlaybackServer, episodes: [ServerMediaItem], connection: any MediaServerConnection
   ) -> SeriesProgress {
     let upNext = PlaybackEpisodeProgress.upNext(in: episodes)
     let progress = SeriesProgress(
-      serverName: server, upNext: upNext, latestSeason: PlaybackEpisodeProgress.latestSeason(in: episodes),
+      serverName: server.name, destination: server.destination, upNext: upNext, latestSeason: PlaybackEpisodeProgress.latestSeason(in: episodes),
       lastWatched: upNext?.resumes == true ? nil : PlaybackEpisodeProgress.lastWatched(in: episodes))
     Logger.info(seriesProgressSummary(progress, episodes: episodes, connection: connection))
     return progress

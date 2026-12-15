@@ -701,15 +701,22 @@ class HomeViewModel: ObservableObject {
     }
   }
 
+  /// 首页行发布时的目标。连接池可能已因其他操作换过目录，旧卡不能根据服务器名重新绑定。
+  func mediaServerDestination(named server: String) -> PlaybackServer.Destination? {
+    mediaCatalog?.server(named: server)?.destination
+  }
+
   /// 这一行就是接着看，所以能在应用内播放时直接续播，不经过详情页。不能应用内播放时，支持深链的服务器
   /// 跳到它自己的 App（同 Web），不支持深链的打开 MoviePilot 详情页。
   func continueWatchingAction(for item: MediaServerPlayItem, server: String) -> ContinueWatchingAction {
-    if let itemID = inAppPlaybackItemID(item, server: server) {
+    if let itemID = inAppPlaybackItemID(item, server: server),
+      let destination = mediaServerDestination(named: server)
+    {
       // 电视剧的续播条目是单集：走带剧集上下文的那条，起播前认出这一集就有选集和连播。
       return .play(
         item.type == "电视剧"
-          ? .serverEpisode(serverName: server, itemID: itemID)
-          : .serverItem(serverName: server, itemID: itemID))
+          ? .serverEpisode(serverName: server, itemID: itemID, destination: destination)
+          : .serverItem(serverName: server, itemID: itemID, destination: destination, fileOnly: true))
     }
     return Self.supportsMediaLibraryDeepLink(serverType: item.server_type) ? .openInServerApp : .detail
   }
@@ -734,13 +741,17 @@ class HomeViewModel: ObservableObject {
   /// 退回按标题时，剧集的副标题是季集和集名，不能当年份（见 `ContinueWatchingDisplay.mediaInfo`）。
   /// **期间换了账号返回 nil，调用方必须终止整个操作**：不能拿旧账号的媒体标题向新会话发识别请求。
   /// 身份读不到（服务器没配置、条目不在、认不出）才退回按标题，两者不是一回事。
-  func continueWatchingMediaInfo(for item: MediaServerPlayItem, server: String) async -> MediaInfo? {
+  func continueWatchingMediaInfo(
+    for item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination? = nil
+  ) async -> MediaInfo? {
     let byTitle = ContinueWatchingDisplay.mediaInfo(
       title: item.title, type: item.type, subtitle: item.subtitle)
-    guard let itemID = trimmedNonEmpty([item.item_id?.value]) else { return byTitle }
+    guard let itemID = trimmedNonEmpty([item.item_id?.value]),
+      let destination = origin ?? mediaServerDestination(named: server)
+    else { return byTitle }
     let snapshot = apiService.sessionSnapshot()
     let identified = await apiService.sessionScope.playbackCoordinator.resumeItemIdentity(
-      serverName: server, itemID: itemID)
+      serverName: server, itemID: itemID, destination: destination)
     guard apiService.isSessionUnchanged(from: snapshot) else { return nil }
     return identified ?? byTitle
   }
@@ -748,7 +759,7 @@ class HomeViewModel: ObservableObject {
   /// 「继续观看」条目没有应用内播放、这台服务器也不支持跳转时，打开它的详情页。
   /// 读服务器身份和识别 TMDB 共用一次动作归属，避免旧动作在离开首页后继续提示。
   func continueWatchingDetailTarget(
-    for item: MediaServerPlayItem, server: String, using handler: MediaActionHandler,
+    for item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination?, using handler: MediaActionHandler,
     source: MediaActionSource?
   ) async -> MediaInfo? {
     guard source?.isCurrent ?? true else { return nil }
@@ -760,7 +771,7 @@ class HomeViewModel: ObservableObject {
     let attempt = handler.beginRecognition(source: source)
     defer { handler.endRecognition(attempt) }
     guard attempt.canPublish else { return nil }
-    let info = await continueWatchingMediaInfo(for: item, server: server)
+    let info = await continueWatchingMediaInfo(for: item, server: server, origin: origin)
     guard let info, attempt.canPublish else { return nil }
     return await handler.getTMDBJumpTarget(for: info, source: source, attempt: attempt)
   }
@@ -838,7 +849,9 @@ class HomeViewModel: ObservableObject {
         }
         return .detail(target)
       case .libraryOnly:
-        return .play(.serverItem(serverName: server, itemID: itemID))
+        guard let destination = mediaServerDestination(named: server) else { return nil }
+        return .play(.serverItem(
+          serverName: server, itemID: itemID, destination: destination, fileOnly: item.type == "电影"))
       case nil:
         break
       }
