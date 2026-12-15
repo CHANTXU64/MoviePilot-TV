@@ -21,7 +21,7 @@ enum PlaybackPreparation {
     if let file = target.serverFile, file.server != connection.serverName || file.itemID != requested.id {
       throw PlaybackError.notFound
     }
-    // 续播卡指向具体文件。若条目已变成整剧，不能替它选择另一集。
+    // 首页续播保留原 ID。电影与单集互变时按现读类型冷查，变成整剧会另选文件，必须停止。
     if requested.kind == .series, target.requiresFile {
       throw PlaybackError.notFound
     }
@@ -68,6 +68,12 @@ enum PlaybackPreparation {
       }
     }
 
+    // 这份文件已通过起播复核。使用判断时匹配的单集信息，不另建播放队列。
+    if case .seriesFile(_, _, let tmdbID, _, let episode?) = target, let api = scope.apiService {
+      return Details(resolution: .init(
+        metadata: PlaybackMetadataLookup.metadata(for: episode, seriesName: media?.title, poster: media?.poster_path, api: api),
+        workTMDBID: tmdbID))
+    }
     let resolved = await PlaybackMetadataLookup.metadata(
       for: item, media: media, on: connection, scope: scope,
       deadline: prewarm.deadline, includingQueue: isEpisodeEntry)

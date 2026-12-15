@@ -49,7 +49,9 @@ enum PlaybackTarget: Equatable {
   /// 详情页（TMDB 来源）的「继续播放」判断按服务器上的这份播（没有反证）。`judgement` 是判断时读到的这份和当成哪一集：
   /// 起播时现读的条目过不了和按集起播同一处复核（`ServerEpisodeIndex.admit`：编号、季号集号、路径变了，或播出日期
   /// 和那一集对不上），之前的判断不算数，不原样播，通知详情页按新数据重新判断（见 `prepare`）。
-  case seriesFile(serverName: String, judgement: EpisodeFileJudgement, tmdbID: Int)
+  case seriesFile(
+    serverName: String, judgement: EpisodeFileJudgement, tmdbID: Int,
+    destination: PlaybackServer.Destination, episode: MoviePilotEpisode?)
   /// 详情页集列表里的一集，带着它所在那一季的集列表：在各台可播放的服务器上找这一集的文件，见 `EpisodeMatching.swift`。
   /// `accepting`：用户在单集面板看过的说明允许试哪些文件，见 `EpisodeMatchAcceptance`。
   case episode(QueuedEpisode, accepting: EpisodeMatchAcceptance)
@@ -68,7 +70,8 @@ enum PlaybackTarget: Equatable {
   var destination: PlaybackServer.Destination? {
     switch self {
     case .serverEpisode(_, _, let destination), .serverItem(_, _, let destination, _): destination
-    case .libraryItem, .seriesFile, .episode: nil
+    case .seriesFile(_, _, _, let destination, _): destination
+    case .libraryItem, .episode: nil
     }
   }
 
@@ -89,7 +92,7 @@ enum PlaybackTarget: Equatable {
   var itemID: String? {
     switch self {
     case .libraryItem(let id, _, _), .serverItem(_, let id, _, _), .serverEpisode(_, let id, _): id
-    case .seriesFile(_, let judgement, _): judgement.file?.id
+    case .seriesFile(_, let judgement, _, _, _): judgement.file?.id
     case .episode: nil
     }
   }
@@ -385,6 +388,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     try await serverPool.catalog(forceRefresh: forceRefresh)
   }
 
+  func isCurrentDestination(_ destination: PlaybackServer.Destination, on server: String) -> Bool {
+    serverPool.currentServer(named: server, destination: destination) != nil
+  }
+
   /// `media` 是详情页的 MoviePilot 详情（从详情页起播时）：播放界面的信息直接用它，不再按服务器条目查。
   /// `prewarm`：「继续观看」卡片按下时为 true，起播复用聚焦预热的结果；其他入口不预热，也不等预热。
   func play(_ target: PlaybackTarget, media: MediaInfo? = nil, prewarm: Bool = false) {
@@ -457,6 +464,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           result.playback, at: result.playback.resumePosition ?? 0, requested: requested, prewarm: result.prewarm)
       case .failure(let error):
         self.phase = .idle
+        if case PlaybackServerPool.CatalogChange.superseded = error, case .seriesFile(_, _, let tmdbID, _, _) = target {
+          self.episodeIndexRefreshes.send(tmdbID)
+        }
         if !(error is CancellationError) { self.fail(error) }
       }
     }
@@ -744,7 +754,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     case .serverItem(let serverName, let id, _, _), .serverEpisode(let serverName, let id, _):
       (itemID, expected, owner) = (id, nil, nil)
       candidates = [try catalog.serverForDirectItem(named: serverName, destination: target.destination)]
-    case .seriesFile(let serverName, let judgement, _):
+    case .seriesFile(let serverName, let judgement, _, _, _):
       guard let file = judgement.file else { return nil }
       (itemID, expected, owner) = (file.id, nil, nil)
       candidates = [try catalog.serverForDirectItem(named: serverName, destination: target.destination)]
@@ -914,7 +924,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       guard !candidates.isEmpty else { throw PlaybackError.noPlayableServer }
     case .serverItem, .seriesFile, .serverEpisode:
       let serverName: String
-      if case .seriesFile(let name, let judgement, let tmdbID) = target, let file = judgement.file {
+      if case .seriesFile(let name, let judgement, let tmdbID, _, _) = target, let file = judgement.file {
         (serverName, itemID) = (name, file.id)
         judged = (judgement, tmdbID)
       } else if let key = target.serverFile {
@@ -947,7 +957,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           guard let item = found else { return nil }
           // 「继续播放」判断之后这份文件过不了起播复核（和按集起播同一处）：之前的判断不算数，不原样播，
           // 请详情页按新数据重新判断。
-          if let judged, ServerEpisodeIndex.admit(item, as: judged.judgement) != .same {
+          if let judged,
+            item.id != itemID || item.kind != .episode || ServerEpisodeIndex.admit(item, as: judged.judgement) != .same
+          {
             Logger.info("[Playback] “\(connection.serverName)”上接着看的那份文件起播前复核不过，不按之前的判断起播，重新判断")
             self.episodeIndexRefreshes.send(judged.tmdbID)
             throw PlaybackError.episodeUnavailable(Self.seriesFileChangedMessage)

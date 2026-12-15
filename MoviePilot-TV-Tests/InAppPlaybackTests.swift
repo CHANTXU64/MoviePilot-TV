@@ -9565,6 +9565,7 @@ extension PlaybackCoordinatorTests {
   /// 详情页带季信息，能按集对应。
   private func makeContinueWatchingDetailViewModel(
     _ episodes: String..., withSeason2: Bool = false, season2Readable: Bool = true, seasonInfo custom: String? = nil,
+    prewarmTiming: PlaybackPrewarmTiming = .init(),
     configure: (inout PlaybackStub.Scenario) -> Void = { _ in }
   ) throws
     -> (MediaDetailViewModel, APIService)
@@ -9592,7 +9593,7 @@ extension PlaybackCoordinatorTests {
     service.makePlaybackCoordinatorForTesting = {
       PlaybackCoordinator(
         apiService: $0, mediaServerSession: PlaybackURLProtocol.session, isEnabledInSettings: { true },
-        tmdbDirectory: OfflineTmdbDirectory())
+        tmdbDirectory: OfflineTmdbDirectory(), prewarmTiming: prewarmTiming)
     }
     let seasons = try JSONDecoder().decode([TmdbSeason].self, from: Data(seasonInfo.utf8))
     let detail = MediaInfo(
@@ -9775,19 +9776,116 @@ extension PlaybackCoordinatorTests {
   private static let unlistedHalfWatched =
     #"{"Id":"e3","Type":"Episode","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":3,"RunTimeTicks":72000000000,"UserData":{"Played":false,"PlaybackPositionTicks":18000000000}}"#
 
-  func testServerFileThatCannotBePlacedIsResumedAtLaunch() async throws {
-    // 对不到集列表、没有反证的那份：照现有规则续播它，起播时核对编号没变，照常创建播放会话。
-    let (viewModel, service) = try makeContinueWatchingDetailViewModel(
+  /// 对不到集列表也能续播的文件。两台服务器上的 ID 和季集号完全相同，只有目录能区分归属。
+  private func makeUnlistedResume() async throws -> (MediaDetailViewModel, PlaybackCoordinator) {
+    let (model, service) = try makeContinueWatchingDetailViewModel(
       Self.watchedEpisode("e1", episode: 1, tmdb: 11, played: true), Self.unlistedHalfWatched
     ) {
       $0.items["\(Self.lan)|e3"] = Self.unlistedHalfWatched
       $0.playbackInfo = Self.playbackInfo()
       $0.transferHistory = "[]"
     }
-    defer { viewModel.cancelForPop() }
-    try await waitUntil { viewModel.seriesPlayAction != nil }
-    XCTAssertEqual(Self.judgedServerFileID(viewModel), "e3")
+    try await waitUntil { model.seriesPlayAction != nil }
+    XCTAssertEqual(Self.judgedServerFileID(model), "e3")
+    return (model, service.sessionScope.playbackCoordinator)
+  }
+
+  func testJudgedFileRejectsReplacedServerBeforeReadingItem() async throws {
+    let (model, coordinator) = try await makeUnlistedResume()
+    defer { model.cancelForPop() }
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.nas2, key: "new-key"))]"
+      $0.items["\(Self.nas2)|e3"] = Self.unlistedHalfWatched
+      $0.items["\(Self.nas2)|s1"] = #"{"Id":"s1","Type":"Series","Name":"同号的其他剧"}"#
+      let fresh = Self.unlistedHalfWatched.replacingOccurrences(of: #""e3""#, with: #""new-file""#)
+        .replacingOccurrences(of: #""s1""#, with: #""s2""#)
+      $0.providerSearch["\(Self.nas2)|tmdb.100"] = Self.series(id: "s2")
+      $0.episodes["\(Self.nas2)|s2"] = Self.embyEpisodes(fresh)
+      $0.items["\(Self.nas2)|new-file"] = fresh
+    }
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    XCTAssertNil(coordinator.session)
+    XCTAssertEqual(coordinator.failure?.message, PlaybackServerPool.CatalogChange.superseded.errorDescription)
+    XCTAssertTrue(playbackTokens("/PlaybackInfo").isEmpty)
+    // 重算完成只更新按钮。用户再按一次才播新服的文件。
+    coordinator.failure = nil
+    try await waitUntil { Self.judgedServerFileID(model) == "new-file" }
+    XCTAssertNil(coordinator.session)
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    XCTAssertEqual(coordinator.session?.item.id, "new-file")
+    XCTAssertEqual(playbackTokens("/PlaybackInfo"), ["new-key"])
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.host == Self.nas2 && ($0.url.path.hasSuffix("/Items/e3") || $0.url.path.hasSuffix("/Items/s1"))
+    })
+    coordinator.endCurrentSession()
+  }
+
+  func testJudgedFileAcceptsKeyRotationAtSameDestination() async throws {
+    let (model, coordinator) = try await makeUnlistedResume()
+    defer { model.cancelForPop() }
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan, key: "new-key"))]"
+    }
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    XCTAssertEqual(coordinator.session?.item.id, "e3")
+    XCTAssertEqual(playbackTokens("/PlaybackInfo"), ["new-key"])
+    coordinator.endCurrentSession()
+  }
+
+  func testJudgedFileRejectsWrongIDWithSameEpisodeFields() async throws {
+    let (model, coordinator) = try await makeUnlistedResume()
+    defer { model.cancelForPop() }
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|e3"] = Self.unlistedHalfWatched.replacingOccurrences(of: #""e3""#, with: #""other""#)
+    }
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    XCTAssertNil(coordinator.session)
+    XCTAssertEqual(coordinator.failure?.message, PlaybackCoordinator.seriesFileChangedMessage)
+    XCTAssertTrue(playbackTokens("/PlaybackInfo").isEmpty)
+    coordinator.endCurrentSession()
+  }
+
+  func testJudgedFileUsesDecidedEpisodeWhenBudgetAndCacheAreGone() async throws {
+    // 续播点在 e2a，编号确定的副本是 e2b。按文件续播仍沿用这次判断已匹配的集名，不重选副本或补挂队列。
+    let file = #"{"Id":"e2a","Name":"服务器集名","Type":"Episode","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":2,"PremiereDate":"2025-09-01T00:00:00Z","RunTimeTicks":72000000000,"UserData":{"PlaybackPositionTicks":18000000000}}"#
+    let (model, service) = try makeContinueWatchingDetailViewModel(
+      Self.watchedEpisode("e1", episode: 1, tmdb: 11, played: true), file,
+      Self.watchedEpisode("e2b", episode: 2, tmdb: 12), prewarmTiming: .init(metadataTimeout: .zero)
+    ) {
+      $0.items["\(Self.lan)|e2a"] = file
+      $0.tmdbEpisodes["/api/v1/tmdb/100/1"] =
+        #"[{"id":11,"episode_number":1},{"id":12,"episode_number":2,"name":"已匹配的集名","still_path":"/decided.jpg","air_date":"2025-09-01"}]"#
+      $0.playbackInfo = Self.playbackInfo()
+      $0.transferHistory = "[]"
+    }
+    defer { model.cancelForPop() }
+    try await waitUntil { model.seriesPlayAction != nil }
+    XCTAssertEqual(Self.judgedServerFileID(model), "e2a")
+    service.sessionScope.tmdbEpisodesCache.invalidateAll()
+    let before = Self.seasonListRequests()
     let coordinator = service.sessionScope.playbackCoordinator
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    let session = try XCTUnwrap(coordinator.session)
+    let shown = BaseItemDto.playback(session.playback)
+    XCTAssertEqual(session.item.id, "e2a")
+    XCTAssertNil(session.episode)
+    XCTAssertEqual(shown.name, "已匹配的集名")
+    XCTAssertEqual(shown.landscapeImageURL?.lastPathComponent, "decided.jpg")
+    XCTAssertEqual(Self.seasonListRequests(), before)
+    coordinator.endCurrentSession()
+  }
+
+  func testServerFileThatCannotBePlacedIsResumedAtLaunch() async throws {
+    // 对不到集列表、没有反证的那份：照现有规则续播它，起播时核对编号没变，照常创建播放会话。
+    let (viewModel, coordinator) = try await makeUnlistedResume()
+    defer { viewModel.cancelForPop() }
     viewModel.playFromHeader(try XCTUnwrap(viewModel.inAppPlaybackTarget))
     try await waitUntil { coordinator.session != nil || coordinator.failure != nil }
     XCTAssertEqual(coordinator.session?.item.id, "e3")
@@ -10335,7 +10433,7 @@ extension PlaybackCoordinatorTests {
   /// 「继续播放」按服务器上的哪一份播（带着判断时读到的这份，起播时核对编号，见 `PlaybackTarget.seriesFile`）；
   /// 不是按服务器上的一份播时为 nil。
   private static func judgedServerFileID(_ viewModel: MediaDetailViewModel) -> String? {
-    guard case .play(.seriesFile(let server, let judgement, let tmdbID))? = viewModel.seriesPlayAction?.action,
+    guard case .play(.seriesFile(let server, let judgement, let tmdbID, _, _))? = viewModel.seriesPlayAction?.action,
       server == "emby", tmdbID == 100
     else { return nil }
     return judgement.file?.id
@@ -12265,6 +12363,30 @@ extension PlaybackCoordinatorTests {
     coordinator.endCurrentSession()
   }
 
+  func testExpiredMetadataBudgetUsesOnlyMatchingCachedEpisode() async throws {
+    let service = makeService()
+    configureRecentEpisode(premiere: "2024-01-08T00:00:00.0000000Z")
+    let detail = MediaInfo(tmdb_id: 100, source: "themoviedb", title: "详情页剧名", type: "电视剧")
+    _ = try await service.fetchTmdbEpisodes(tmdbID: 100, season: 1, episodeGroup: nil)
+    let coordinator = makeCoordinator(service, prewarmTiming: .init(metadataTimeout: .zero))
+    for (premiere, name, still) in [
+      ("2024-01-08", "MP 集名", "mp-still.jpg"),
+      ("2019-06-01", "Emby 集名", "Primary"),
+    ] {
+      configureRecentEpisode(premiere: premiere + "T00:00:00.0000000Z")
+      coordinator.play(.serverItem(serverName: "emby", itemID: "e1", fileOnly: true), media: detail)
+      await coordinator.resolveTaskForTesting?.value
+      let session = try XCTUnwrap(coordinator.session)
+      let shown = BaseItemDto.playback(session.playback)
+      XCTAssertEqual(shown.name, name)
+      XCTAssertEqual(shown.landscapeImageURL?.lastPathComponent, still)
+      XCTAssertEqual(shown.seriesName, "详情页剧名")
+      XCTAssertNil(session.episode)
+      coordinator.endCurrentSession()
+    }
+    XCTAssertEqual(Self.seasonListRequests(), ["/api/v1/tmdb/100/1"])
+  }
+
   func testExpiredMetadataBudgetKeepsSeriesDetailWithoutSeasonLookup() async throws {
     configureResumableEpisode()
     let detail = MediaInfo(
@@ -12397,7 +12519,7 @@ extension PlaybackCoordinatorTests {
     if replaced {
       XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.host == Self.nas2 })
       XCTAssertNil(coordinator.session)
-      XCTAssertNotNil(coordinator.failure)
+      XCTAssertEqual(coordinator.failure?.message, PlaybackServerPool.CatalogChange.superseded.errorDescription)
       if focus {
         PlaybackURLProtocol.stub.configure {
           $0.mediaDetails["/api/v1/mediaserver/playing"] =

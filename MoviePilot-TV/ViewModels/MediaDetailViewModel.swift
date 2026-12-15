@@ -2329,7 +2329,14 @@ class MediaDetailViewModel: ObservableObject {
   /// 每次都取消重来的话，通知比一次读取来得勤时「继续播放」一直算不完，头部「播放」也一直等着。
   /// 空闲时马上重算，同样保留刚读完的结论：通知每隔几秒来一次，不能每次都让头部「播放」重新等。
   private func reloadProgressAfterIndexChange(_ target: PlaybackTarget) {
-    if seriesProgressLoadID != nil {
+    if case .play(.seriesFile(let name, _, _, let destination, _))? = seriesPlayAction?.action,
+      !apiService.sessionScope.playbackCoordinator.isCurrentDestination(destination, on: name)
+    {
+      // 换服后旧整剧 ID 也可能撞号。只按作品外部编号重找，重读期间再次按下会等新结论。
+      episodePlayback = EpisodePlaybackSource(libraryItem: nil)
+      seriesPlayAction = nil
+      startWatchProgressLoad(target)
+    } else if seriesProgressLoadID != nil {
       seriesProgressReloadPending = true
     } else {
       startWatchProgressLoad(target, keepsDecision: seriesProgressDecided)
@@ -2429,11 +2436,15 @@ class MediaDetailViewModel: ObservableObject {
     /// TMDB 来源的剧带着判断的依据（`judgement`）：起播时复核不过就不原样播（见 `PlaybackTarget.seriesFile`）。
     func playServerFile(
       _ file: ServerMediaItem, resumes: Bool, season: Int? = nil, episode: Int? = nil, hint: EpisodeRowHint? = nil,
-      judgement: EpisodeFileJudgement? = nil
+      judgement: EpisodeFileJudgement? = nil, matched: MoviePilotEpisode? = nil
     ) {
       let target: PlaybackTarget =
         judgement.flatMap { judgement in
-          tmdbContext.map { .seriesFile(serverName: progress.serverName, judgement: judgement, tmdbID: $0.tmdbID) }
+          tmdbContext.map {
+            .seriesFile(
+              serverName: progress.serverName, judgement: judgement, tmdbID: $0.tmdbID,
+              destination: progress.destination, episode: matched)
+          }
         } ?? .serverItem(
           serverName: progress.serverName, itemID: file.id, destination: progress.destination, fileOnly: true)
       publish(
@@ -2520,7 +2531,7 @@ class MediaDetailViewModel: ObservableObject {
       // 对上了集列表里的这一集，但起播不会试这份（那一集另有确定的文件）：照常播这份，按钮写那一集的集号。
       playServerFile(
         file, resumes: resumes, season: episode.seasonNumber, episode: episode.episodeNumber, hint: hint(episode),
-        judgement: judgement(file, as: episode))
+        judgement: judgement(file, as: episode), matched: episode)
     case .playServerFile(let file, let resumes, nil):
       // 对不到集列表（认不出、集列表还没有、读不到），没有反证：照常播，按钮不写集号，不以集列表里某一集的名义播。
       playServerFile(file, resumes: resumes, judgement: judgement(file, as: nil))

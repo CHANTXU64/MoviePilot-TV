@@ -516,10 +516,8 @@ nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
       throw server.unavailableReason == .unsupportedType
         ? PlaybackError.serverNotSupported(name) : PlaybackError.noPlayableServer
     }
-    if let destination, server.destination != destination {
-      throw PlaybackError.server("媒体服务器已变更，请刷新列表后重试")
-    }
-    guard itemIDPolicy(on: name) != .newDestination else { throw PlaybackServerPool.CatalogChange.superseded }
+    guard destination == nil || server.destination == destination, itemIDPolicy(on: name) != .newDestination
+    else { throw PlaybackServerPool.CatalogChange.superseded }
     return server
   }
 
