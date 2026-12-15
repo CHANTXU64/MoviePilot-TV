@@ -69,6 +69,8 @@ nonisolated struct RedirectFailure: Equatable, Sendable {
       advice = writeUnconfirmed
         ? "服务器要求使用 HTTPS，请退出登录，在登录页将服务器地址改为 \(address)。"
         : "服务器使用 https，请把服务器地址改成 \(address) 后重试"
+    case .httpsDowngrade:
+      advice = "服务器要求改用不加密的 HTTP 连接，已拒绝。请检查反向代理配置。"
     case .redirectLoop:
       advice = "服务器反复跳转，已停止请求。请检查服务器地址或反向代理配置。"
     case .endpointChanged:
@@ -90,6 +92,8 @@ nonisolated struct RedirectFailure: Equatable, Sendable {
       advice = "跳转目标不属于当前媒体服务器，请检查 MoviePilot 中的媒体服务器地址。"
     case .mediaServerPrefixChanged:
       advice = "跳转超出了媒体服务器的反向代理路径，请检查反向代理前缀。"
+    case .mediaServerDowngrade:
+      advice = "媒体服务器要求改用不加密的 HTTP 连接，已拒绝。请检查媒体服务器的反向代理配置。"
     case .unknown:
       advice = "无法确认服务器的跳转地址，已拒绝跳转。请检查服务器地址或反向代理配置。"
     }

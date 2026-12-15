@@ -71,7 +71,8 @@ final class APIRequestRedirectTests: XCTestCase {
       "越界跳转不能把登录表单发给别的主机")
   }
 
-  func testLoginPageFollowsHTTPSRedirectToHTTPOnSameServer() async throws {
+  /// 填的是 https，服务器把同一端点跳到 http：密码不能明文重发，也不建议改填 http 地址。
+  func testLoginPageRefusesHTTPSRedirectToHTTPOnSameServer() async throws {
     let service = makeService()
     defer { clearSession(service) }
     let model = LoginViewModel(apiService: service)
@@ -82,12 +83,30 @@ final class APIRequestRedirectTests: XCTestCase {
       $0.login = URL(string: "http://redirect-tests.local/api/v1/login/access-token")
     }
     let loggedIn = await model.login()
-    XCTAssertTrue(loggedIn)
-    XCTAssertEqual(service.baseURL, model.serverURL)
+    XCTAssertFalse(loggedIn)
+    XCTAssertEqual(model.errorMessage, "登录失败: 服务器要求改用不加密的 HTTP 连接，已拒绝。请检查反向代理配置。")
     let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
-    XCTAssertEqual(requests.map(\.httpMethod), ["POST", "POST"])
-    XCTAssertEqual(requests.last?.url?.scheme, "http")
-    XCTAssertEqual(requests.last?.httpBody, Data("username=user&password=pass".utf8))
+    XCTAssertEqual(requests.compactMap { $0.url?.scheme }, ["https"], "登录表单不能明文发出第二跳")
+  }
+
+  /// 后台重登没有用户在场，也不能把保存的密码明文发出去。
+  func testStoredCredentialsRefuseDowngradeOutsideLoginPage() async throws {
+    let service = makeService()
+    defer { clearSession(service) }
+    let server = "https://redirect-tests.local"
+    _ = try await service.login(username: "user", password: "pass", serverURL: server)
+    APIRequestRedirectURLProtocol.reset()
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.login = URL(string: "http://redirect-tests.local/api/v1/login/access-token")
+    }
+    do {
+      _ = try await service.reloginStoredSession()
+      XCTFail("后台重登不能跟随降级跳转")
+    } catch let error as APIError {
+      XCTAssertEqual(error.configurationFailure, .httpsDowngrade)
+    }
+    let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+    XCTAssertEqual(requests.compactMap { $0.url?.scheme }, ["https"])
   }
 
   func testStoredCredentialsFollowUpgradeOutsideLoginPage() async throws {
@@ -107,29 +126,79 @@ final class APIRequestRedirectTests: XCTestCase {
     XCTAssertEqual(requests.last?.httpMethod, "POST")
   }
 
-  func testMoviePilotReadsFollowBothSchemeChangesWithoutForwardingSecureCookiesToHTTP() async throws {
+  /// 读取可以跟随同一端点升级到 https；降到 http 会明文发送令牌，拒绝。
+  func testMoviePilotReadsFollowHTTPSUpgradeButRefuseDowngrade() async throws {
     let service = makeService()
     defer { clearSession(service) }
-    let cookie = try XCTUnwrap(HTTPCookie(properties: [
-      .domain: "redirect-tests.local", .path: "/", .secure: "TRUE", .name: "resource_token", .value: "private",
-    ]))
-    for (source, target) in [("https", "http"), ("http", "https")] {
-      APIRequestRedirectURLProtocol.reset()
-      service.replaceSessionForTesting(
-        baseURL: "\(source)://redirect-tests.local", token: "session-token", currentUser: makeToken(), cookies: [cookie])
-      APIRequestRedirectURLProtocol.setRedirects {
-        $0.statistic = URL(string: "\(target)://redirect-tests.local/api/v1/dashboard/statistic")
-      }
-      let statistic = try await service.fetchStatistic()
-      XCTAssertEqual(statistic.movie_count, 3)
-      let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
-      XCTAssertEqual(requests.compactMap { $0.url?.scheme }, [source, target])
-      XCTAssertEqual(requests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer session-token")
-      if target == "http" {
-        XCTAssertEqual(requests.first?.value(forHTTPHeaderField: "Cookie"), "resource_token=private")
-        XCTAssertNil(requests.last?.value(forHTTPHeaderField: "Cookie"))
+    service.replaceSessionForTesting(
+      baseURL: "http://redirect-tests.local", token: "session-token", currentUser: makeToken())
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.statistic = URL(string: "https://redirect-tests.local/api/v1/dashboard/statistic")
+    }
+    let statistic = try await service.fetchStatistic()
+    XCTAssertEqual(statistic.movie_count, 3)
+    var requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+    XCTAssertEqual(requests.compactMap { $0.url?.scheme }, ["http", "https"])
+    XCTAssertEqual(requests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer session-token")
+
+    APIRequestRedirectURLProtocol.reset()
+    service.replaceSessionForTesting(
+      baseURL: "https://redirect-tests.local", token: "session-token", currentUser: makeToken())
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.statistic = URL(string: "http://redirect-tests.local/api/v1/dashboard/statistic/")
+    }
+    do {
+      _ = try await service.fetchStatistic()
+      XCTFail("降级跳转不能跟随")
+    } catch let error as APIError {
+      XCTAssertEqual(error.configurationFailure, .httpsDowngrade)
+      XCTAssertEqual(error.localizedDescription, "服务器要求改用不加密的 HTTP 连接，已拒绝。请检查反向代理配置。")
+    }
+    requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+    XCTAssertEqual(requests.compactMap { $0.url?.scheme }, ["https"], "令牌不能明文发出第二跳")
+  }
+
+  /// 降级判断的纯函数矩阵：同一端点换成 http 时，不论语义和跳转码都拒绝；升级和同协议规范化照旧。
+  func testHTTPSDowngradeIsRefusedForEverySemantics() throws {
+    let moviePilot = RequestRedirectPolicy(boundary: .moviePilot(baseURL: "https://mp.example.com/mp"))
+    let source = try XCTUnwrap(URL(string: "https://mp.example.com/mp/api/v1/subscribe/?page=1"))
+    let downgraded = try XCTUnwrap(URL(string: "http://mp.example.com/mp/api/v1/subscribe?page=1"))
+    let mediaServer = RequestRedirectPolicy(
+      boundary: .mediaServer(baseURL: try XCTUnwrap(URL(string: "https://emby.example.com/emby"))))
+    let embySource = try XCTUnwrap(URL(string: "https://emby.example.com/emby/Items/1/PlaybackInfo?UserId=u"))
+    let embyDowngraded = try XCTUnwrap(URL(string: "http://emby.example.com/emby/Items/1/PlaybackInfo/?UserId=u"))
+    let semantics: [RequestSemantics] = [
+      .read, .queryPost, .authentication(fromLoginPage: true), .authentication(fromLoginPage: false),
+      .mutation(method: "POST"), .mutation(method: "GET"),
+    ]
+    for item in semantics {
+      for status in [301, 302, 307, 308] {
+        XCTAssertEqual(
+          moviePilot.refusal(from: source, to: downgraded, semantics: item, status: status, isFirstRedirect: true),
+          .httpsDowngrade, "\(item) \(status)")
+        XCTAssertEqual(
+          mediaServer.refusal(
+            from: embySource, to: embyDowngraded, semantics: item, status: status, isFirstRedirect: true),
+          .mediaServerDowngrade, "\(item) \(status)")
       }
     }
+
+    let upgradeSource = try XCTUnwrap(URL(string: "http://mp.example.com/mp/api/v1/subscribe/?page=1"))
+    let upgraded = try XCTUnwrap(URL(string: "https://mp.example.com/mp/api/v1/subscribe?page=1"))
+    let plain = RequestRedirectPolicy(boundary: .moviePilot(baseURL: "http://mp.example.com/mp"))
+    XCTAssertNil(plain.refusal(from: upgradeSource, to: upgraded, semantics: .read, status: 301, isFirstRedirect: true))
+    XCTAssertNil(
+      moviePilot.refusal(
+        from: source, to: try XCTUnwrap(URL(string: "https://mp.example.com/mp/api/v1/subscribe?page=1")),
+        semantics: .read, status: 301, isFirstRedirect: true))
+
+    // 写入被拦下时结果未确认，先提示核对结果。
+    XCTAssertEqual(
+      RedirectFailure(reason: .httpsDowngrade, writeUnconfirmed: true).message,
+      writeWarning + "服务器要求改用不加密的 HTTP 连接，已拒绝。请检查反向代理配置。")
+    XCTAssertEqual(
+      RedirectFailure(reason: .mediaServerDowngrade, writeUnconfirmed: false).message,
+      "媒体服务器要求改用不加密的 HTTP 连接，已拒绝。请检查媒体服务器的反向代理配置。")
   }
 
   /// 同主机跳转把 `/api/v1/` 的斜杠编码成 `%2F`：按 RFC 3986 它不是一个路径段分隔符，不能带凭据跟随。
@@ -1224,7 +1293,7 @@ final class APIRequestRedirectTests: XCTestCase {
       try tracker.adjustedRequest(inside, response: imageRedirect(from: inside))?.value(forHTTPHeaderField: "Cookie"),
       "c=inside")
 
-    var outside = URLRequest(url: try XCTUnwrap(URL(string: "http://cdn.example.com/a.jpg")))
+    var outside = URLRequest(url: try XCTUnwrap(URL(string: "https://cdn.example.com/a.jpg")))
     outside.setValue("c=inside", forHTTPHeaderField: "Cookie")
     outside.setValue("Bearer private", forHTTPHeaderField: "Authorization")
     let forwarded = try XCTUnwrap(tracker.adjustedRequest(outside, response: imageRedirect(from: inside)))
@@ -1236,6 +1305,49 @@ final class APIRequestRedirectTests: XCTestCase {
     XCTAssertNil(
       try tracker.adjustedRequest(inside, response: imageRedirect(from: outside))?.value(forHTTPHeaderField: "Cookie"),
       "链条离开过受保护边界后，后面的跳转不能再带 Cookie")
+  }
+
+  /// 受保护图片可以在同一服务器上升到 https 并保留凭据。从 MoviePilot 服务器发出的降级一律不跟：
+  /// 图片代理地址里可能带着 Plex 等媒体服务器的令牌，反代改端口、去前缀或换主机都可能原样带上。
+  /// 跳到第三方之后，由第三方发出的降级照常跟随。
+  func testProtectedImageNeverDowngradesFromMoviePilotHost() throws {
+    let query = "imgurl=http%3A%2F%2Fplex.local%2Fthumb%3FX-Plex-Token%3Dsecret"
+    func request(_ string: String) throws -> URLRequest { URLRequest(url: try XCTUnwrap(URL(string: string))) }
+    func delegate(_ baseURL: String) -> ImageRedirectDelegate {
+      ImageRedirectDelegate(startedProtected: true, baseURL: baseURL, token: "private") { _ in "c=inside" }
+    }
+    let secure = try request("https://img.example.com/api/v1/system/img/0?" + query)
+
+    // 服务器配置为 http：同一个下载任务先升到 https，再降回 http。
+    let insecure = try request("http://img.example.com/api/v1/system/img/0?" + query)
+    let chain = delegate("http://img.example.com")
+    let upgraded = try XCTUnwrap(chain.adjustedRequest(secure, response: imageRedirect(from: insecure)))
+    XCTAssertEqual(upgraded.value(forHTTPHeaderField: "Authorization"), "Bearer private")
+    XCTAssertEqual(upgraded.value(forHTTPHeaderField: "Cookie"), "c=inside")
+    XCTAssertNil(try chain.adjustedRequest(insecure, response: imageRedirect(from: secure)))
+
+    // 服务器配置为 https：原样降级、改端口、去掉反代前缀、换到别的主机都不跟。
+    XCTAssertNil(try delegate("https://img.example.com").adjustedRequest(insecure, response: imageRedirect(from: secure)))
+    let ported = try request("https://img.example.com:8443/api/v1/system/img/0?" + query)
+    XCTAssertNil(
+      try delegate("https://img.example.com:8443").adjustedRequest(
+        request("http://img.example.com:8080/api/v1/system/img/0?" + query), response: imageRedirect(from: ported)))
+    let prefixed = try request("https://img.example.com/mp/api/v1/system/img/0?" + query)
+    XCTAssertNil(
+      try delegate("https://img.example.com/mp").adjustedRequest(insecure, response: imageRedirect(from: prefixed)))
+    XCTAssertNil(
+      try delegate("https://img.example.com").adjustedRequest(
+        request("http://cdn.example.com/a.jpg?" + query), response: imageRedirect(from: secure)))
+
+    // 先跳到 https 的第三方，第三方再降级：照常跟随，不带 MoviePilot 凭据。
+    let viaCDN = delegate("https://img.example.com")
+    let cdn = try request("https://cdn.example.com/a.jpg")
+    _ = try XCTUnwrap(viaCDN.adjustedRequest(cdn, response: imageRedirect(from: secure)))
+    let plain = try request("http://cdn.example.com/a.jpg")
+    let forwarded = try XCTUnwrap(viaCDN.adjustedRequest(plain, response: imageRedirect(from: cdn)))
+    XCTAssertEqual(forwarded.url, plain.url)
+    XCTAssertNil(forwarded.value(forHTTPHeaderField: "Authorization"))
+    XCTAssertNil(forwarded.value(forHTTPHeaderField: "Cookie"))
   }
 
   /// 受保护图片的选项要挂统一的跳转处理；多次加载拿到的 handler 共用同一个协调器，状态按底层下载任务区分。
@@ -1378,10 +1490,10 @@ final class APIRequestRedirectTests: XCTestCase {
       "c=inside",
       "另一个下载任务不继承前一个任务的跳转历史")
 
+    let publicPath = try XCTUnwrap(URL(string: "https://img.example.com/a.jpg"))
     let redirected = try XCTUnwrap(secondHandler.coordinator.adjustedRequest(
-      URLRequest(url: try XCTUnwrap(URL(string: "http://img.example.com/a.jpg"))),
-      response: origin, downloadTask: otherTask))
-    XCTAssertEqual(redirected.url?.scheme, "http")
+      URLRequest(url: publicPath), response: origin, downloadTask: otherTask))
+    XCTAssertEqual(redirected.url, publicPath)
     XCTAssertNil(redirected.value(forHTTPHeaderField: "Cookie"))
   }
 
@@ -1828,6 +1940,22 @@ final class APIRequestRedirectTests: XCTestCase {
     XCTAssertEqual(followed.url?.query, requests.first?.url?.query)
     XCTAssertEqual(followed.value(forHTTPHeaderField: "X-Emby-Token"), "emby-key")
     XCTAssertEqual(followed.url?.path, "/emby/Items/i4/PlaybackInfo")
+  }
+
+  /// 同一端点降到 http 会明文发送 Emby 密钥：拒绝，且不在提示里给出目标地址。
+  func testEmbyRefusesHTTPSRedirectToHTTPWithoutSendingKey() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.embyPlaybackInfo["i5"] = URL(string: "http://emby-tests.local/Items/i5/PlaybackInfo/")
+    }
+    do {
+      _ = try await makeEmbyClient().playbackInfo(itemID: "i5", userID: "user-1")
+      XCTFail("降级跳转不能跟随")
+    } catch let error as EmbyClientError {
+      XCTAssertEqual(error, .untrustedRedirect(.init(reason: .mediaServerDowngrade, writeUnconfirmed: false)))
+      XCTAssertFalse(error.localizedDescription.contains("emby-tests.local"))
+    }
+    let requests = APIRequestRedirectURLProtocol.requests(host: "emby-tests.local")
+    XCTAssertEqual(requests.compactMap { $0.url?.scheme }, ["https"], "Emby 密钥不能明文发出第二跳")
   }
 
   // MARK: - 自动会话恢复
