@@ -449,6 +449,10 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertTrue(viewModel.continueWatching.isEmpty)
   }
 
+  private func embyDestination(_ service: APIService) throws -> PlaybackServer.Destination {
+    try XCTUnwrap(service.sessionScope.playbackCoordinator.serverPoolForTesting.currentServer(named: "emby")?.destination)
+  }
+
   func testPressPlaysInAppOnPlayableServer() async throws {
     let service = makeService()
     let viewModel = HomeViewModel(apiService: service)
@@ -457,7 +461,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     let item = try XCTUnwrap(viewModel.continueWatching.first)
     XCTAssertEqual(
       viewModel.continueWatchingAction(for: item, server: "emby"),
-      .play(.serverEpisode(serverName: "emby", itemID: "e1")))
+      .play(.serverEpisode(serverName: "emby", itemID: "e1", destination: try embyDestination(service))))
   }
 
   func testAuditLateConfigurationDoesNotReorderNewerWatchState() async throws {
@@ -544,7 +548,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     await viewModel.refreshContinueWatching()
     let emby = try XCTUnwrap(viewModel.continueWatching.first)
     let action = viewModel.continueWatchingAction(for: emby, server: "emby")
-    XCTAssertEqual(action, .play(.serverItem(serverName: "emby", itemID: "m2")))
+    XCTAssertEqual(action, .play(.serverItem(serverName: "emby", itemID: "m2", destination: try embyDestination(service), fileOnly: true)))
     XCTAssertEqual(Self.configReads(), 3)
     guard case .play(let target) = action else { return }
     let coordinator = service.sessionScope.playbackCoordinator
@@ -668,7 +672,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(item.type, "电影")
     XCTAssertEqual(
       viewModel.continueWatchingAction(for: item, server: "emby"),
-      .play(.serverItem(serverName: "emby", itemID: "m1")))
+      .play(.serverItem(serverName: "emby", itemID: "m1", destination: try embyDestination(service), fileOnly: true)))
   }
 
   /// 角标图标必须标出按下真正会做什么，不能一律画播放图标。
@@ -692,7 +696,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(viewModel.selectedContinueWatchingServer, "emby")
     XCTAssertEqual(
       viewModel.continueWatchingAction(for: item, server: viewModel.selectedContinueWatchingServer),
-      .play(.serverEpisode(serverName: "emby", itemID: "e1")))
+      .play(.serverEpisode(serverName: "emby", itemID: "e1", destination: try embyDestination(service))))
   }
 
   /// 定时轮询不重读「继续观看」：Jellyfin 后端会为每条续播条目向媒体服务器探测一次封面。
@@ -754,7 +758,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     let item = try XCTUnwrap(viewModel.continueWatching.first)
     XCTAssertEqual(
       viewModel.continueWatchingAction(for: item, server: "emby"),
-      .play(.serverEpisode(serverName: "emby", itemID: "e1")))
+      .play(.serverEpisode(serverName: "emby", itemID: "e1", destination: try embyDestination(service))))
     XCTAssertFalse(viewModel.opensMediaServerApp(item, server: "emby"), "能在应用内播放时「最近添加」打开详情页")
 
     PlaybackPreferences.setInAppPlaybackEnabled(false)

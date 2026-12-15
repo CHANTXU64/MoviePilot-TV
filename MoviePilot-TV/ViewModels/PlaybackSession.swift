@@ -5,13 +5,17 @@ import Foundation
 struct PlaybackStartup {
   let requested: ContinuousClock.Instant
   var prepared: ContinuousClock.Instant = .now
+  /// 「继续观看」入口的预热情况；其他入口（详情页、换集）为 nil，日志不加这一段。
+  var prewarm: PlaybackPrewarmState? = nil
 
   func summary(loaded: ContinuousClock.Instant, firstFrame: ContinuousClock.Instant) -> String {
     func milliseconds(_ time: ContinuousClock.Instant) -> Int64 {
       let elapsed = requested.duration(to: time).components
       return elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
     }
+    let prewarmText = prewarm.map { "，\($0.rawValue)" } ?? ""
     return "[Playback] 起播耗时 准备完成 \(milliseconds(prepared)) ms，载入返回 \(milliseconds(loaded)) ms，首帧 \(milliseconds(firstFrame)) ms"
+      + prewarmText
   }
 }
 
@@ -86,10 +90,18 @@ final class PlaybackSession: Identifiable {
     self.trackStore = trackStore
     self.versionStore = versionStore
     self.startup = startup
+    #if TESTING
+      startupPrewarmForTesting = startup.prewarm
+    #endif
     self.prepared = prepared
     mainProgress = .firstLoad(itemID: prepared.item.id, isExtra: prepared.stream.isExtra, resumeAt: startPosition)
     self.reporter = reporter
   }
+
+  #if TESTING
+    /// 本次起播写日志用的预热标记；日志发出后也不清，供测试断言（见 `PlaybackStartup.prewarm`）。
+    private(set) var startupPrewarmForTesting: PlaybackPrewarmState?
+  #endif
 
   /// 首选路由的地址；按非地址方式读取时为 nil。可能含密钥，不得写入日志；播放流程读载荷，测试用它核对起播地址。
   var streamURL: URL? { prepared.streamURL }

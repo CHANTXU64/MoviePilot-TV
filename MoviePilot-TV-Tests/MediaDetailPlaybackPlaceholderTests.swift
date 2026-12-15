@@ -429,7 +429,8 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     viewModel.applyFullDetail(detail)
 
     let playbackChecked = await waitUntil {
-      viewModel.episodePlayback?.libraryItem == MediaServerItemRef(itemID: "tv1", server: "Emby")
+      guard let item = viewModel.episodePlayback?.libraryItem, case .server = item.origin else { return false }
+      return item.itemID == "tv1" && item.server == "Emby"
     }
     XCTAssertTrue(playbackChecked, "合法的首页播放线索应继续走原核对流程")
     XCTAssertEqual(viewModel.libraryJumpState, .unavailable)

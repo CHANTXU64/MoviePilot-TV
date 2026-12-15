@@ -4262,6 +4262,16 @@ class APIService: ObservableObject {
     }
   }
 
+  private func tmdbEpisodesEndpoint(tmdbID: Int, season: Int, episodeGroup: String?) throws -> String {
+    try buildEndpoint(path: "/tmdb/\(tmdbID)/\(season)", params: ["episode_group": trimmedNonEmpty([episodeGroup])])
+  }
+
+  /// 起播等待已到期时只读当前会话的默认顺序，不等待在途请求。
+  func cachedTmdbEpisodes(tmdbID: Int, season: Int) -> [TmdbEpisode]? {
+    guard let key = try? tmdbEpisodesEndpoint(tmdbID: tmdbID, season: season, episodeGroup: nil) else { return nil }
+    return sessionScope.tmdbEpisodesCache.cachedValue(for: key)
+  }
+
   /// 获取某一季的全部集（TMDB），选了剧集组时按剧集组的季。
   /// - 对应前端: MoviePilot-Frontend/src/views/discover/MediaDetailView.vue (loadSeasonEpisodes)
   /// - 应用场景: 详情页集列表；按集播放的上一集、下一集
@@ -4270,8 +4280,7 @@ class APIService: ObservableObject {
   func fetchTmdbEpisodes(
     tmdbID: Int, season: Int, episodeGroup: String?, forceRefresh: Bool = false
   ) async throws -> [TmdbEpisode] {
-    let endpoint = try buildEndpoint(
-      path: "/tmdb/\(tmdbID)/\(season)", params: ["episode_group": trimmedNonEmpty([episodeGroup])])
+    let endpoint = try tmdbEpisodesEndpoint(tmdbID: tmdbID, season: season, episodeGroup: episodeGroup)
     return try await sessionCachedValue(
       sessionScope.tmdbEpisodesCache, key: endpoint, forceRefresh: forceRefresh
     ) { [weak self] in

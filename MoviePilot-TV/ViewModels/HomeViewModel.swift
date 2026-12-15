@@ -701,17 +701,39 @@ class HomeViewModel: ObservableObject {
     }
   }
 
+  /// 首页行发布时的目标。连接池可能已因其他操作换过目录，旧卡不能根据服务器名重新绑定。
+  func mediaServerDestination(named server: String) -> PlaybackServer.Destination? {
+    mediaCatalog?.server(named: server)?.destination
+  }
+
   /// 这一行就是接着看，所以能在应用内播放时直接续播，不经过详情页。不能应用内播放时，支持深链的服务器
   /// 跳到它自己的 App（同 Web），不支持深链的打开 MoviePilot 详情页。
   func continueWatchingAction(for item: MediaServerPlayItem, server: String) -> ContinueWatchingAction {
-    if let itemID = inAppPlaybackItemID(item, server: server) {
+    if let itemID = inAppPlaybackItemID(item, server: server),
+      let destination = mediaServerDestination(named: server)
+    {
       // 电视剧的续播条目是单集：走带剧集上下文的那条，起播前认出这一集就有选集和连播。
       return .play(
         item.type == "电视剧"
-          ? .serverEpisode(serverName: server, itemID: itemID)
-          : .serverItem(serverName: server, itemID: itemID))
+          ? .serverEpisode(serverName: server, itemID: itemID, destination: destination)
+          : .serverItem(serverName: server, itemID: itemID, destination: destination, fileOnly: true))
     }
     return Self.supportsMediaLibraryDeepLink(serverType: item.server_type) ? .openInServerApp : .detail
+  }
+
+  /// 首页「继续观看」聚焦停留后预热这一张：只有按下会走应用内播放的卡片预热，其余停掉计时。
+  func focusContinueWatchingPrewarm(_ item: MediaServerPlayItem, server: String) {
+    let coordinator = apiService.sessionScope.playbackCoordinator
+    guard case .play(let target) = continueWatchingAction(for: item, server: server) else {
+      coordinator.focusPrewarm(nil)
+      return
+    }
+    coordinator.focusPrewarm(target)
+  }
+
+  /// 焦点移走、页面不可见或行消失：停掉还没到点的预热计时。
+  func cancelContinueWatchingPrewarm() {
+    apiService.sessionScope.playbackCoordinator.focusPrewarm(nil)
   }
 
   /// 「继续观看」条目识别用的媒体信息：优先按服务器上的外部编号认出是哪部片（电影用条目自己的，
@@ -719,13 +741,17 @@ class HomeViewModel: ObservableObject {
   /// 退回按标题时，剧集的副标题是季集和集名，不能当年份（见 `ContinueWatchingDisplay.mediaInfo`）。
   /// **期间换了账号返回 nil，调用方必须终止整个操作**：不能拿旧账号的媒体标题向新会话发识别请求。
   /// 身份读不到（服务器没配置、条目不在、认不出）才退回按标题，两者不是一回事。
-  func continueWatchingMediaInfo(for item: MediaServerPlayItem, server: String) async -> MediaInfo? {
+  func continueWatchingMediaInfo(
+    for item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination? = nil
+  ) async -> MediaInfo? {
     let byTitle = ContinueWatchingDisplay.mediaInfo(
       title: item.title, type: item.type, subtitle: item.subtitle)
-    guard let itemID = trimmedNonEmpty([item.item_id?.value]) else { return byTitle }
+    guard let itemID = trimmedNonEmpty([item.item_id?.value]),
+      let destination = origin ?? mediaServerDestination(named: server)
+    else { return byTitle }
     let snapshot = apiService.sessionSnapshot()
     let identified = await apiService.sessionScope.playbackCoordinator.resumeItemIdentity(
-      serverName: server, itemID: itemID)
+      serverName: server, itemID: itemID, destination: destination)
     guard apiService.isSessionUnchanged(from: snapshot) else { return nil }
     return identified ?? byTitle
   }
@@ -733,7 +759,7 @@ class HomeViewModel: ObservableObject {
   /// 「继续观看」条目没有应用内播放、这台服务器也不支持跳转时，打开它的详情页。
   /// 读服务器身份和识别 TMDB 共用一次动作归属，避免旧动作在离开首页后继续提示。
   func continueWatchingDetailTarget(
-    for item: MediaServerPlayItem, server: String, using handler: MediaActionHandler,
+    for item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination?, using handler: MediaActionHandler,
     source: MediaActionSource?
   ) async -> MediaInfo? {
     guard source?.isCurrent ?? true else { return nil }
@@ -745,7 +771,7 @@ class HomeViewModel: ObservableObject {
     let attempt = handler.beginRecognition(source: source)
     defer { handler.endRecognition(attempt) }
     guard attempt.canPublish else { return nil }
-    let info = await continueWatchingMediaInfo(for: item, server: server)
+    let info = await continueWatchingMediaInfo(for: item, server: server, origin: origin)
     guard let info, attempt.canPublish else { return nil }
     return await handler.getTMDBJumpTarget(for: info, source: source, attempt: attempt)
   }
@@ -761,7 +787,7 @@ class HomeViewModel: ObservableObject {
   /// 认不出才直接播放；读列表时没读到的现读一次（期间显示「正在识别」）。服务器读不到时按标题、年份识别（识别不出时
   /// `handler` 会提示）。
   func cardDestination(
-    for item: MediaServerPlayItem, server: String, using handler: MediaActionHandler,
+    for item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination? = nil, using handler: MediaActionHandler,
     source: MediaActionSource?
   ) async -> CardDestination? {
     guard source?.isCurrent ?? true else { return nil }
@@ -770,7 +796,12 @@ class HomeViewModel: ObservableObject {
       if let ownedAttempt { handler.endRecognition(ownedAttempt) }
     }
     let snapshot = apiService.sessionSnapshot()
-    if let itemID = inAppPlaybackItemID(item, server: server) {
+    // 识别期间目录可能换服。播放线索始终属于原卡，Plex 的 raw_id 只用于跳转。
+    let destination = origin ?? mediaServerDestination(named: server)
+    let hint = inAppPlaybackItemID(item, server: server).map {
+      MediaServerItemRef(itemID: $0, server: server, origin: destination.map(LibraryItemOrigin.server) ?? .unconfirmed)
+    }
+    if let itemID = hint?.itemID, destination == mediaServerDestination(named: server) {
       let key = Self.itemKey(server: server, itemID: itemID)
       var resolved = libraryLinks[key]
       if resolved == nil {
@@ -806,10 +837,9 @@ class HomeViewModel: ObservableObject {
         var target = MediaActionHandler.tmdbJumpTarget(for: typed, tmdbId: tmdbID)
         // 只有 TMDB 编号来自条目自己的外部编号时，卡片链接才确认指向当前作品；
         // 按同名识别出来的编号要等详情页核对服务器和条目。
-        let entry = libraryEntrySnapshot(
+        target.libraryItemHint = hint
+        target.libraryJumpSnapshot = Self.libraryJumpSnapshot(
           for: item, server: server, confirmedByNavigation: resolved?.isConfirmedByItem == true)
-        target.libraryItemHint = entry.hint
-        target.libraryJumpSnapshot = entry.jumpSnapshot
         if resolved?.isConfirmedByItem != true {
           // 编号按片名识别出来：详情页按年份核对，明显不是同一部的记进反向缓存。
           // 片名写明了季号（「某剧 第二季」）时按那一季核对，和其他入口一致。
@@ -823,7 +853,9 @@ class HomeViewModel: ObservableObject {
         }
         return .detail(target)
       case .libraryOnly:
-        return .play(.serverItem(serverName: server, itemID: itemID))
+        guard let destination else { return nil }
+        return .play(.serverItem(
+          serverName: server, itemID: itemID, destination: destination, fileOnly: item.type == "电影"))
       case nil:
         break
       }
@@ -836,23 +868,9 @@ class HomeViewModel: ObservableObject {
     }
     // 服务器暂时读不到时也带上这份文件：MoviePilot 还没同步到它、之后服务器恢复时，详情页仍能播放（起播前按编号核对）。
     // 这条目标可能是按同名识别出来的，卡片链接要等详情页核对服务器和条目后才能采用。
-    let entry = libraryEntrySnapshot(for: item, server: server, confirmedByNavigation: false)
-    target.libraryItemHint = entry.hint
-    target.libraryJumpSnapshot = entry.jumpSnapshot
+    target.libraryItemHint = hint
+    target.libraryJumpSnapshot = Self.libraryJumpSnapshot(for: item, server: server, confirmedByNavigation: false)
     return .detail(target)
-  }
-
-  /// 详情页用的入库线索：播放线索只认原流程认可的 `item_id`；跳转快照另外带上卡片编号和链接，
-  /// Plex 的 `raw_id` 只走跳转，不进入播放和按集匹配。
-  private func libraryEntrySnapshot(
-    for item: MediaServerPlayItem, server: String, confirmedByNavigation: Bool
-  ) -> (hint: MediaServerItemRef?, jumpSnapshot: LibraryJumpSnapshot?) {
-    let playbackItemID = inAppPlaybackItemID(item, server: server)
-    return (
-      playbackItemID.map { MediaServerItemRef(itemID: $0, server: server) },
-      Self.libraryJumpSnapshot(
-        for: item, server: server, confirmedByNavigation: confirmedByNavigation)
-    )
   }
 
   /// 卡片跳转快照：编号优先 `item_id`，没有时用 Plex 的 `raw_id`。卡片链接只有能解析成条目深链时才算，

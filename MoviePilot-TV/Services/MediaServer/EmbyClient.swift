@@ -191,11 +191,12 @@ struct EmbyClient {
     return try await Self.decode([EmbyUser].self, from: data)
   }
 
-  /// 条目不在这台服务器上（HTTP 404）时返回 nil。400 等其他错误照常抛出，不当作不在。
+  /// 404 或返回了其他条目时，所请求的条目不可用。播放和进度写回都不能借用其他条目的数据。
   func item(id: String, userID: String, timeout: TimeInterval? = nil) async throws -> EmbyItem? {
     do {
       let data = try await send(url(["Users", userID, "Items", id]), timeout: timeout)
-      return try await Self.decode(EmbyItem.self, from: data)
+      let item = try await Self.decode(EmbyItem.self, from: data)
+      return item.id == id ? item : nil
     } catch EmbyClientError.http(404) {
       return nil
     }
@@ -211,11 +212,15 @@ struct EmbyClient {
 
   /// 按外部编号找条目（`AnyProviderIdEquals`，如 `tmdb.12345`），返回的是这台服务器自己的条目 ID。
   /// 不认识这个参数的服务器会返回不相干的条目，调用方须再核对返回条目的类型和编号。
-  /// 详情页起播和电影进度查询都用它找到服务器条目：带上简介、首播日期和版本列表，
-  /// MoviePilot 缺展示信息时用前两项，花絮排首位时靠版本列表取回正片片长。
+  /// 带上简介和首播日期，MoviePilot 缺展示信息时用。
+  /// `includingMediaSources`：详情页进度分母修正要按版本列表取回正片片长（花絮排首位时）；起播和查找条目
+  /// 只需要编号和展示信息，不带版本列表，减少回包和解析开销。
   func items(
-    withAnyProviderID keys: [String], type: String?, userID: String, timeout: TimeInterval? = nil
+    withAnyProviderID keys: [String], type: String?, userID: String, includingMediaSources: Bool = false,
+    timeout: TimeInterval? = nil
   ) async throws -> [EmbyItem] {
+    let fields =
+      includingMediaSources ? "ProviderIds,Overview,PremiereDate,MediaSources" : "ProviderIds,Overview,PremiereDate"
     let data = try await send(
       url(
         ["Users", userID, "Items"],
@@ -223,7 +228,7 @@ struct EmbyClient {
           "Recursive": "true",
           "AnyProviderIdEquals": keys.joined(separator: ","),
           "IncludeItemTypes": type,
-          "Fields": "ProviderIds,Overview,PremiereDate,MediaSources",
+          "Fields": fields,
           "Limit": "20",
         ]),
       timeout: timeout)

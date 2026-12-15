@@ -60,6 +60,7 @@ struct HomeView: View {
                   failure: viewModel.continueWatchingSelectedFailure,
                   onRetry: retry,
                   isFirstRow: !viewModel.continueWatching.isEmpty,
+                  isPageActive: isPageActive,
                   loadsPageImages: true,
                   viewModel: viewModel
                 )
@@ -77,6 +78,7 @@ struct HomeView: View {
                   failure: viewModel.latestSelectedFailure,
                   onRetry: retry,
                   isFirstRow: viewModel.continueWatching.isEmpty && !viewModel.latestMedia.isEmpty,
+                  isPageActive: isPageActive,
                   loadsPageImages: true,
                   viewModel: viewModel
                 )
@@ -133,6 +135,11 @@ struct HomeView: View {
   /// 两行是否存在。行自己的 `if` 和插入动画的键共用这一份判断。
   private var showsContinueWatchingRow: Bool { !viewModel.continueWatchingServers.isEmpty }
   private var showsLatestMediaRow: Bool { !viewModel.latestMediaServers.isEmpty }
+
+  /// 首页当前可见（选中的标签页、App 在前台、没有推到详情页）：「继续观看」的聚焦预热只在这时启动。
+  private var isPageActive: Bool {
+    isSelected && scenePhase == .active && navigationCoordinator.path.isEmpty
+  }
 
   /// 插入动画的键：只收「哪几行在」，行内条目变化、10 秒轮询刷新都不改变它。
   private var rowInsertionKey: RowInsertionKey {
@@ -233,6 +240,8 @@ private struct MediaSectionView: View {
   let failure: HomeViewModel.RowFailure?
   let onRetry: () -> Void
   var isFirstRow: Bool = false
+  /// 首页可见（选中的标签页、App 在前台）：「继续观看」的聚焦预热只在这时启动。
+  let isPageActive: Bool
   let loadsPageImages: Bool
   @ObservedObject var viewModel: HomeViewModel
 
@@ -405,7 +414,35 @@ private struct MediaSectionView: View {
       {
         focusedItemId = target
       }
+      // 条目或服务器变了以后重新判断当前聚焦卡（统一走这一个入口，不再另挂 `selectedServer` 的取消，
+      // 免得两个 onChange 的执行顺序不确定、刚装上的新计时被随后到的取消清掉）：切服务器时哪怕条目 ID 没变，
+      // 也会按新服务器重新预热；焦点卡不在这一行时这里只负责取消。
+      updatePrewarmFocus(focusedItemId)
     }
+    // 「继续观看」的卡聚焦停留后预热起播要等的数据；其他行不预热。
+    .onChange(of: focusedItemId, initial: true) { _, newId in
+      updatePrewarmFocus(newId)
+    }
+    .onChange(of: isPageActive) { _, active in
+      updatePrewarmFocus(active ? focusedItemId : nil)
+    }
+    .onDisappear {
+      guard content == .continueWatching else { return }
+      viewModel.cancelContinueWatchingPrewarm()
+    }
+  }
+
+  /// 聚焦的卡停下后预热它起播要等的上下文和显示信息；页面不可见、焦点移走或卡不在时停掉计时。
+  /// 只有「继续观看」里按下会走应用内播放的卡交给协调器，其余（`.detail`、`.openInServerApp`）不预热。
+  /// 上下文菜单没有公开的呈现状态：菜单打开时系统通常会清空这张卡的焦点（见上方 `focusedItemId` 的 onChange），
+  /// 计时随之取消；焦点没被清空时计时会照常到点。这是已登记的已知限制，不为此另维护菜单状态。
+  private func updatePrewarmFocus(_ id: String?) {
+    guard content == .continueWatching else { return }
+    guard isPageActive, let id, let item = items.first(where: { $0.id == id }) else {
+      viewModel.cancelContinueWatchingPrewarm()
+      return
+    }
+    viewModel.focusContinueWatchingPrewarm(item, server: selectedServer)
   }
 
   /// 这一行的图片加载窗口：以当前聚焦的卡为中心。剧照卡较宽，一屏只放 4 张。
@@ -426,6 +463,7 @@ private struct MediaSectionView: View {
   @ViewBuilder
   private func latestCard(_ item: MediaServerPlayItem, at index: Int) -> some View {
     let server = selectedServer
+    let origin = viewModel.mediaServerDestination(named: server)
     let opensApp = viewModel.opensMediaServerApp(item, server: server)
     let playsDirectly = !opensApp && viewModel.playsDirectly(item, server: server)
     let images = cardImageURLs(for: item, server: server)
@@ -442,7 +480,7 @@ private struct MediaSectionView: View {
       // MoviePilot 没有详情页的，按下直接播放，是播放图标（和单集卡片一样）。其余的按下打开详情页。
       bottomLeftIcon: opensApp ? AppSymbol.openInLibrary : playsDirectly ? AppSymbol.play : nil,
       loadsImage: loadsImage(at: index),
-      action: { opensApp ? openMediaItem(item) : openDetail(item, server: server) },
+      action: { opensApp ? openMediaItem(item) : openDetail(item, server: server, origin: origin) },
       // 媒体服务器上没有封面或读不到时，改用 TMDB 海报。
       onPosterUnavailable: { viewModel.loadPosterFallback(for: item, server: server) }
     )
@@ -453,7 +491,7 @@ private struct MediaSectionView: View {
       // 跳转媒体服务器 App 只在不能应用内播放时发生，这时没有「直接播放」可选，只给详情。
       if opensApp {
         Button {
-          openDetail(item, server: server)
+          openDetail(item, server: server, origin: origin)
         } label: {
           Label("详情", systemImage: AppSymbol.details)
         }
@@ -474,6 +512,7 @@ private struct MediaSectionView: View {
   private func continueWatchingCard(_ item: MediaServerPlayItem, at index: Int) -> some View {
     // 卡片所在的服务器（建卡片时取，不用动作到达时选中的）：条目 ID 只在它自己的服务器上有意义。
     let server = selectedServer
+    let origin = viewModel.mediaServerDestination(named: server)
     let action = viewModel.continueWatchingAction(for: item, server: server)
     let images = cardImageURLs(for: item, server: server)
     ContinueWatchingCard(
@@ -488,11 +527,11 @@ private struct MediaSectionView: View {
       action: {
         switch action {
         case .play(let target):
-          play(target, from: item)
+          play(target, from: item, prewarm: true)
         case .openInServerApp:
           openMediaItem(item)
         case .detail:
-          openDetail(item, server: server)
+          openDetail(item, server: server, origin: origin)
         }
       },
       onImageUnavailable: {
@@ -505,7 +544,7 @@ private struct MediaSectionView: View {
       // 按下做的那一种不再重复列出。
       if action != .detail {
         Button {
-          openDetail(item, server: server)
+          openDetail(item, server: server, origin: origin)
         } label: {
           Label("详情", systemImage: AppSymbol.details)
         }
@@ -521,15 +560,15 @@ private struct MediaSectionView: View {
       MediaServerSearchMenuItems(
         info: ContinueWatchingDisplay.mediaInfo(
           title: item.title, type: item.type, subtitle: item.subtitle),
-        resolveIdentity: continueWatchingIdentityResolver(for: item, server: server))
+        resolveIdentity: continueWatchingIdentityResolver(for: item, server: server, origin: origin))
     }
   }
 
   private func continueWatchingIdentityResolver(
-    for item: MediaServerPlayItem, server: String
+    for item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination?
   ) -> (@MainActor () async -> MediaInfo?)? {
     guard trimmedNonEmpty([item.item_id?.value]) != nil else { return nil }
-    return { await viewModel.continueWatchingMediaInfo(for: item, server: server) }
+    return { await viewModel.continueWatchingMediaInfo(for: item, server: server, origin: origin) }
   }
 
   private func canOpenMediaLibrary(_ item: MediaServerPlayItem) -> Bool {
@@ -581,7 +620,9 @@ private struct MediaSectionView: View {
   /// 「继续观看」只打开详情页——接着播由卡片按下直接做，不经过这里。
   /// `server` 是卡片所在的服务器（建卡片时取）：条目 ID 只在它自己的服务器上有意义。
   /// 期间页面变了（已经进了别的页）就不再推入、不再起播。
-  private func openDetail(_ item: MediaServerPlayItem, server: String) {
+  private func openDetail(
+    _ item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination? = nil
+  ) {
     let navigationSource = navigationCoordinator.sourceToken()
     let actionSource = MediaActionSource(
       coordinator: navigationCoordinator, token: navigationSource)
@@ -590,11 +631,11 @@ private struct MediaSectionView: View {
       let destination: HomeViewModel.CardDestination?
       if content == .continueWatching {
         destination = await viewModel.continueWatchingDetailTarget(
-          for: item, server: server, using: mediaActionHandler, source: actionSource
+          for: item, server: server, origin: origin, using: mediaActionHandler, source: actionSource
         ).map { .detail($0) }
       } else {
         destination = await viewModel.cardDestination(
-          for: item, server: server, using: mediaActionHandler, source: actionSource)
+          for: item, server: server, origin: origin, using: mediaActionHandler, source: actionSource)
       }
       switch destination {
       case .detail(let target):
@@ -612,12 +653,13 @@ private struct MediaSectionView: View {
   }
 
   /// 不经过详情页直接起播：播放器盖上之后退出时，焦点要回到这张卡。
-  private func play(_ target: PlaybackTarget, from item: MediaServerPlayItem) {
+  /// `prewarm`：「继续观看」卡片按下时为 true，起播复用聚焦预热的结果。
+  private func play(_ target: PlaybackTarget, from item: MediaServerPlayItem, prewarm: Bool = false) {
     let coordinator = APIService.shared.sessionScope.playbackCoordinator
     playbackFocusHandoff.play(
       returningTo: .homeMedia(ownerID: focusOwnerID, itemID: item.id), on: coordinator
     ) {
-      coordinator.play(target)
+      coordinator.play(target, prewarm: prewarm)
     }
   }
 
