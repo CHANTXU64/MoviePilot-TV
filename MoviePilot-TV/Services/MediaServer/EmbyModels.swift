@@ -62,7 +62,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
   /// 正片时长。明确属于花絮的条目时长不能用来计算续播点，即使正片尚未探测。
   private let playbackRuntimeTicks: Int64?
   /// 原样保留的用户数据（续播位置等）。剧集列表里的 `PlayCount` 恒为 0，写回观看进度以重新读取的单条条目为准
-  /// （见 `EmbyServerConnection.saveWatchProgress`）。
+  /// （见 `EmbyServerConnection.writeProgress`）。
   let userData: [String: JSONValue]?
   /// 剧集：集号、季号、剧名。一个文件包含多集时 `IndexNumberEnd` 是最后一集。
   let indexNumber: Int?

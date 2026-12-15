@@ -14,7 +14,6 @@ struct EmbyConnector: MediaServerConnector {
       try await validate()
       _ = try await $0.publicSystemInfo()
     }
-    try validate()
     let client: EmbyClient
     switch probe {
     case .success(let reachable):
@@ -30,6 +29,7 @@ struct EmbyConnector: MediaServerConnector {
       }
       throw PlaybackError.unreachable(server: server.name, transportSecurity: reasons.contains(.transportSecurity))
     }
+    try validate()
     // 候选顺序与 MoviePilot 首页的继续观看、最近添加相同：先当前登录的 MoviePilot 用户名，再服务器配置里的用户名。
     // 播放读写的续播点、已看状态因此和首页显示的是同一个 Emby 用户。
     let users = try await EmbyServerConnection.perform(.listUsers, on: server.name) { try await client.users() }
@@ -37,21 +37,20 @@ struct EmbyConnector: MediaServerConnector {
     guard let user = EmbyUser.select(from: users, preferredNames: [preferredUserName, config.username]) else {
       throw PlaybackError.noServerUser(server: server.name)
     }
-    return EmbyServerConnection(
-      serverName: server.name, config: config, preferredUserName: preferredUserName, client: client,
-      userID: user.id)
+    return EmbyServerConnection(serverName: server.name, client: client, userID: user.id)
   }
 }
 
 /// 一台 Emby 上的连接：把 Emby 接口转换成 `MediaServerConnection`。
 struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
+  let cacheIdentity = UUID()
   let serverName: String
-  let config: MediaServerConnectionConfig
-  let preferredUserName: String?
   let client: EmbyClient
   let userID: String
 
   var reportingServer: URL { client.baseURL }
+  /// Emby 直连的能力全开。
+  var capabilities: ConnectionCapabilities { .all }
 
   /// Emby 的错误转成 `MediaServerError`，带上服务器名和这一步。取消等其他错误照常抛出。
   static func perform<T>(
@@ -80,12 +79,15 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     }.map { $0.serverItem(image: imageURL) }
   }
 
-  func items(matching expected: LibraryItemExpectation) async throws -> [ServerMediaItem] {
+  func items(
+    matching expected: LibraryItemExpectation, includingMediaSources: Bool
+  ) async throws -> [ServerMediaItem] {
     let keys = Self.providerSearchKeys(for: expected)
     guard !keys.isEmpty else { return [] }
     return try await perform(.search) {
       try await client.items(
-        withAnyProviderID: keys, type: Self.itemType(expected.kind), userID: userID, timeout: EmbyClient.quickTimeout)
+        withAnyProviderID: keys, type: Self.itemType(expected.kind), userID: userID,
+        includingMediaSources: includingMediaSources, timeout: EmbyClient.quickTimeout)
     }.map { $0.serverItem(image: imageURL) }
   }
 
@@ -159,7 +161,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
         kind: .embyDirect,
         payload: PlaybackPayload(
           media: .url(streamURL), externalSubtitles: externalSubtitles(selectedSubtitles))),
-      fallbacks: [], versionPreference: version)
+      fallbacks: [], versionPreference: version, capabilities: .all)
   }
 
   /// 外挂字幕在服务器流列表里的位置、流本身和已经解析好的交付地址。
@@ -238,10 +240,32 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     try await perform(.report) { try await client.report(endpoint, body: body) }
   }
 
+  /// 先上报停止，再写回观看进度：写回不会被停止上报刚更新的数据盖掉。
+  func finish(_ ending: PlaybackEnd) async {
+    if ending.stream.capabilities.contains(.reportsSession) {
+      do {
+        try await report(
+          .stopped, for: ending.stream, positionSeconds: ending.positionSeconds, isPaused: true, tracks: ending.tracks)
+      } catch {
+        Logger.warning("[Playback] 播放状态上报：\(error.localizedDescription)")
+      }
+    }
+    await saveProgress(ending.stream, progress: ending.progress)
+  }
+
+  func saveProgress(_ stream: PreparedStream, progress: WatchProgress) async {
+    guard stream.capabilities.contains(.writesProgress) else { return }
+    do {
+      try await writeProgress(progress)
+    } catch {
+      Logger.warning("[Playback] 保存观看进度：\(error.localizedDescription)")
+    }
+  }
+
   /// 写回前重新读取单条条目的用户数据，只改续播位置、已看完和最后播放时间：开播时的条目可能来自剧集列表，
   /// Emby 列表里的 `PlayCount` 恒为 0（最后播放时间也要点名才给），整份写回会把真实播放次数改成 0。
   /// 读不到用户数据就不写，不用残缺对象覆盖收藏等字段。
-  func saveWatchProgress(_ progress: WatchProgress) async throws {
+  private func writeProgress(_ progress: WatchProgress) async throws {
     try await perform(.saveProgress) {
       guard let item = try await client.item(id: progress.itemID, userID: userID),
         var userData = item.userData

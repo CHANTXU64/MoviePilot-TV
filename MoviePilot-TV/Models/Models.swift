@@ -1511,14 +1511,6 @@ nonisolated struct MediaServerConf: Decodable, Equatable, Sendable {
   }
 
   var isEnabled: Bool { enabled?.value ?? false }
-
-  /// 已启用、类型支持应用内播放（见 `MediaServerAdapters`）且有密钥和至少一个地址，才能在应用内播放。
-  var supportsInAppPlayback: Bool {
-    guard isEnabled, MediaServerAdapters.supportsInAppPlayback(type: type), let config, config.apiKey != nil else {
-      return false
-    }
-    return !config.candidateBaseURLs.isEmpty
-  }
 }
 
 /// 媒体服务器类型（采用结构体模拟枚举，以保证向后兼容性）
