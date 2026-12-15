@@ -39,8 +39,15 @@ class CollectionDetailViewModel: ObservableObject {
       preparedFirstPage: preparedItems,
       onReset: { @MainActor in
         seenKeys.removeAll()  // 重置时清空 seenKeys
+      },
+      onPageLoaded: { @MainActor [profileKey = apiService.profileKey] items in
+        SearchSuggestionStore.shared.recordMedia(items, profileKey: profileKey)
       }
     )
+    // 预备好的第一页不经过取页回调，单独交给搜索补全。
+    if let preparedItems {
+      SearchSuggestionStore.shared.recordMedia(preparedItems, profileKey: apiService.profileKey)
+    }
     // 网格在错误终态后由分页器按冷却补一次恢复检查。
     self.paginator.scheduledAutoRetryEnabled = true
     hasLoaded = preparedItems != nil

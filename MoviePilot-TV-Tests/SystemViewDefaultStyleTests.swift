@@ -190,16 +190,31 @@ final class SystemViewDefaultStyleTests: XCTestCase {
         ["if canConfigureRecommendations {", "section(\"聚合搜索\")"]
       )
     )
-    XCTAssertTrue(searchSource.contains("ZStack(alignment: .trailing)"))
-    XCTAssertTrue(searchSource.contains("ZStack(alignment: .leading)"))
-    XCTAssertTrue(searchSource.contains(".frame(width: 300, alignment: .trailing)"))
-    XCTAssertTrue(searchSource.contains(".frame(width: 300, alignment: .leading)"))
-    XCTAssertTrue(searchSource.contains("private var visibleFilterSearchType: SearchType"))
-    XCTAssertTrue(searchSource.contains("visibleFilterSearchType == .resource"))
-    XCTAssertTrue(searchSource.contains("visibleFilterSearchType == .unified"))
+    // 搜索页、资源搜索、字幕搜索三个分区在设置页里的先后顺序。
     XCTAssertTrue(
-      searchSource.contains("Text(\"搜索来源：\\(viewModel.mediaSearchSource.map(mediaSources.title(for:)) ?? \"默认\")\")")
+      containsTokensInOrder(
+        systemSource,
+        ["section(\"聚合搜索\")", "section(\"资源搜索\")", "section(\"字幕搜索\")"]
+      )
     )
+    // 搜索类型放进系统范围栏，提示文字与操作行都跟当前标签走；页面不再提供来源选择。
+    XCTAssertTrue(searchSource.contains(".searchScopes($viewModel.searchType)"))
+    XCTAssertTrue(searchSource.contains("prompt: viewModel.searchType.searchPrompt"))
+    // 站点那一行要放进各结果滚动区的 header：放在滚动区外，键盘收起时它不跟着动，上面会空出一大块。
+    for resultView in ["PagedResourceResultsView(", "TorrentsResultView(", "SubtitleResultsBody("] {
+      XCTAssertTrue(
+        containsTokensInOrder(searchSource, [resultView, "actionRow", "}"]),
+        "\(resultView) 的 header 要带上站点那一行")
+    }
+    XCTAssertTrue(searchSource.contains("private var preSearchContent: some View"))
+    XCTAssertTrue(searchSource.contains(".disabled(!viewModel.canSubmitSearch)"))
+    XCTAssertTrue(searchSource.contains("Text(type.scopeTitle).tag(type)"))
+    // 范围栏的候选必须来自按权限过滤后的列表，不能写死三种。
+    XCTAssertTrue(searchSource.contains("ForEach(availableSearchTypes)"))
+    // 切搜索范围只是把字幕结果视图换下去，搜索本身要继续跑；停搜由页面级生命周期负责。
+    XCTAssertTrue(searchSource.contains("stopsSearchOnDisappear: false"))
+    XCTAssertFalse(searchSource.contains("mediaSources"))
+    XCTAssertFalse(searchSource.contains("visibleFilterSearchType"))
   }
 
   func testSubscriptionCompatibilityChecklistTracksPermissionContractRisk() throws {

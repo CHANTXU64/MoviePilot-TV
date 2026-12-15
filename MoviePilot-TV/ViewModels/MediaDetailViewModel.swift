@@ -328,6 +328,9 @@ class MediaDetailViewModel: ObservableObject {
       },
       onReset: { @MainActor in
         recommendSeenKeys.removeAll()
+      },
+      onPageLoaded: { @MainActor [profileKey = apiService.profileKey] items in
+        SearchSuggestionStore.shared.recordMedia(items, profileKey: profileKey)
       }
     )
 
@@ -352,6 +355,9 @@ class MediaDetailViewModel: ObservableObject {
       },
       onReset: { @MainActor in
         similarSeenKeys.removeAll()
+      },
+      onPageLoaded: { @MainActor [profileKey = apiService.profileKey] items in
+        SearchSuggestionStore.shared.recordMedia(items, profileKey: profileKey)
       }
     )
 
@@ -369,6 +375,9 @@ class MediaDetailViewModel: ObservableObject {
       imageWarmer: apiService.imageWarmer,
       imageWarmURLsProvider: { item in
         [item.imageURLs.profile].compactMap(\.self)
+      },
+      onPageLoaded: { @MainActor [profileKey = apiService.profileKey] items in
+        SearchSuggestionStore.shared.recordPersons(items, profileKey: profileKey)
       }
     )
 
@@ -577,6 +586,9 @@ class MediaDetailViewModel: ObservableObject {
       onReset: { @MainActor in
         seenKeys.removeAll()
         pinnedSourceBox.value = nil
+      },
+      onPageLoaded: { @MainActor [profileKey = apiService.profileKey] items in
+        SearchSuggestionStore.shared.recordMedia(items, profileKey: profileKey)
       }
     )
   }
@@ -608,6 +620,9 @@ class MediaDetailViewModel: ObservableObject {
       },
       onReset: { @MainActor in
         seenKeys.removeAll()
+      },
+      onPageLoaded: { @MainActor [profileKey = apiService.profileKey] items in
+        SearchSuggestionStore.shared.recordMedia(items, profileKey: profileKey)
       }
     )
   }
@@ -1897,6 +1912,11 @@ class MediaDetailViewModel: ObservableObject {
     // 从完整详情中派生演职员数据，作为 API 加载前的快速初始显示
     let directors = fullDetail.resolvedDirectors
     uniqueDirectors = StaffManager.processCrew(persons: directors)
+    // 导演等单独字段不走分页器，单独把名字交给搜索补全；详情本身的片名也收：
+    // 从主屏货架、链接直接打开的详情，片名没在任何列表里出现过。
+    SearchSuggestionStore.shared.recordPersons(
+      uniqueDirectors, profileKey: apiService.profileKey)
+    SearchSuggestionStore.shared.recordMedia([fullDetail], profileKey: apiService.profileKey)
     heroTopStaff = StaffManager.getTopGroupedStaff(from: directors, count: 1)
     // F-050：**先去重、再取前四**，不要反过来。
     //

@@ -107,6 +107,10 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 一个可选的闭包，用于在重置分页器时执行自定义逻辑。
   private var onReset: (() -> Void)?
 
+  /// 一批新内容真正并入列表后回调，参数是本批并入的条目。
+  /// 只在需要收集内容的实例上设置；空批次、重复批次与被取代的加载都不会触发。
+  private let onPageLoaded: (@MainActor ([ItemType]) -> Void)?
+
   /// 从列表末尾开始触发加载更多的项目数。
   private let threshold: Int
 
@@ -135,7 +139,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     imageWarmURLsProvider: (@MainActor (ItemType) -> [URL])? = nil,
     imageWarmThreshold: Int? = nil,
     preparedFirstPage: [ItemType]? = nil,
-    onReset: (() -> Void)? = nil
+    onReset: (() -> Void)? = nil,
+    onPageLoaded: (@MainActor ([ItemType]) -> Void)? = nil
   ) {
     self.init(
       listID: listID,
@@ -146,7 +151,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
       imageWarmURLsProvider: imageWarmURLsProvider,
       imageWarmThreshold: imageWarmThreshold,
       preparedFirstPage: preparedFirstPage,
-      onReset: onReset
+      onReset: onReset,
+      onPageLoaded: onPageLoaded
     )
   }
 
@@ -163,7 +169,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     imageWarmURLsProvider: (@MainActor (ItemType) -> [URL])? = nil,
     imageWarmThreshold: Int? = nil,
     preparedFirstPage: [ItemType]? = nil,
-    onReset: (() -> Void)? = nil
+    onReset: (() -> Void)? = nil,
+    onPageLoaded: (@MainActor ([ItemType]) -> Void)? = nil
   ) {
     self.listIdentity = GridListIdentity.make(id: listID)
     self.threshold = threshold
@@ -173,6 +180,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     self.imageWarmer = imageWarmer
     self.imageWarmThreshold = imageWarmThreshold ?? ((threshold + 1) / 2)
     self.onReset = onReset
+    self.onPageLoaded = onPageLoaded
     if let preparedFirstPage {
       _ = processor(&items, preparedFirstPage)
       page = 2
@@ -186,6 +194,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 将分页器重置到其初始状态并加载第一页内容。
   /// 适用于初始加载或“下拉刷新”操作。
   public func refresh() async {
+    guard !isRetired else { return }
     beginRefresh()
     await runLoadSequence()
   }
@@ -196,6 +205,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 看到既不在加载、也没有结果的状态。任务开始前被 `cancel()` 或再次刷新取代时不再加载。
   @discardableResult
   func startRefresh() -> Task<Void, Never> {
+    guard !isRetired else { return Task {} }
     beginRefresh()
     let startGeneration = generation
     return Task { @MainActor [weak self] in
@@ -209,6 +219,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// - 参数:
   ///   - currentItemId: 当前显示或聚焦的项目的 ID。如果提供，将根据 threshold 判断是否需要加载。
   public func loadMore(_ currentItemId: ItemType.ID? = nil) async {
+    guard !isRetired else { return }
     if let currentItemId = currentItemId {
       guard let itemIndex = items.firstIndex(where: { $0.id == currentItemId }) else { return }
 
@@ -253,6 +264,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 分页器已被替换（换搜索词、换分类）或取消后不再发请求。
   @discardableResult
   public func startRetryAfterError() -> Task<Void, Never> {
+    guard !isRetired else { return Task {} }
     let startGeneration = generation
     return Task { @MainActor [weak self] in
       guard let self, self.generation == startGeneration else { return }
@@ -347,6 +359,35 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     isLoadingMore = false
   }
 
+  /// 被新一轮搜索取代、只作为展示快照留在页面上的分页器。
+  ///
+  /// 卡片还能正常聚焦、进详情，但它不再加载下一页、也不再重试：
+  /// `cancel()` 只停当前请求，之后触底仍会重新发起旧词的请求。
+  public private(set) var isRetired = false
+
+  /// 退役：取消在途请求，并让后续的加载与重试全部失效。
+  public func retire() {
+    isRetired = true
+    cancel()
+  }
+
+  /// 把外部已经拿到的一批内容直接发布，不发起任何请求。
+  ///
+  /// 只用于**忽略页游标**的分页器：取数器自己维护上游页号，这里不推进 `page` / `sourceOffset`，
+  /// 所以调用方必须保证下一次真正加载仍从正确的位置开始。
+  /// 补上内容说明这一行已经恢复，错误态一并清掉，行尾不会同时出现“重试”。
+  func adoptItems(_ newItems: [ItemType], hasMore: Bool) {
+    guard !isRetired, !newItems.isEmpty else { return }
+    consecutiveErrorCount = 0
+    clearErrorState()
+    let countBefore = items.count
+    _ = processor(&items, newItems)
+    self.hasMore = hasMore
+    if items.count > countBefore {
+      onPageLoaded?(Array(items[countBefore...]))
+    }
+  }
+
   /// 将下一次加载的页游标向后推进指定页数。
   /// 适用于外部已通过其它方式消费了最新若干页的场景（如增量轮询）。
   /// 仅调整游标，不触发实际请求。
@@ -397,6 +438,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   }
 
   private func runLoadSequence(autoSettle: Bool = false) async {
+    // 退役的分页器只作展示快照：所有加载入口（含 refresh / loadMore / 各种重试）都收口在这里。
+    guard !isRetired else { return }
     var restartRounds = 0
 
     while hasMore {
@@ -472,11 +515,15 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
           break
         }
 
+        let countBefore = items.count
         if processor(&self.items, newItems) {
           hasNewContent = true
           duplicateBatchesInARow = 0
           // 只有真正拿到新内容才算恢复；只收到重复批次不解冻自动重试的冷却。
           lastAutoRetryAt = nil
+          if items.count > countBefore {
+            onPageLoaded?(Array(items[countBefore...]))
+          }
         } else {
           duplicateBatchesInARow += 1
         }

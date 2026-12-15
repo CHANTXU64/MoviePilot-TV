@@ -1,7 +1,7 @@
 import Foundation
 
 /// 搜索运行的发布门禁。每次运行冻结发起时的会话；被新运行取代、显式结束、
-/// 会话变化、失去搜索权限或所在任务取消后，旧运行不得再发布结果或状态。
+/// 会话变化、失去所需权限或所在任务取消后，旧运行不得再发布结果或状态。
 @MainActor
 final class SearchRunGate {
   final class Run {
@@ -16,10 +16,14 @@ final class SearchRunGate {
   }
 
   private let apiService: APIService
+  private let permission: UserPermissionKey
   private var current: Run?
 
-  init(apiService: APIService) {
+  /// `permission` 是这类搜索成立所需的权限：资源与字幕搜索用 `.search`，
+  /// 聚合搜索用 `.discovery`。
+  init(apiService: APIService, permission: UserPermissionKey = .search) {
     self.apiService = apiService
+    self.permission = permission
   }
 
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
@@ -44,7 +48,7 @@ final class SearchRunGate {
   func isCurrent(_ run: Run) -> Bool {
     current === run
       && apiService.isSessionUnchanged(from: run.session)
-      && apiService.canAccess(.search)
+      && apiService.canAccess(permission)
       && !Task.isCancelled
   }
 }

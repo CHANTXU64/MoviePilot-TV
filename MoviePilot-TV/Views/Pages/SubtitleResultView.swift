@@ -6,17 +6,27 @@ struct SubtitleResultsBody<Header: View>: View {
   let imageLifecycle: PageImageLifecycle
   private let header: Header
   private let onCancel: (() -> Void)?
+  /// 视图被移出时是否停搜。搜索页按范围切换只会移出本视图，搜索本身要继续跑，
+  /// 停搜由页面自己按「离开搜索 Tab / 整个页面离场」触发。
+  private let stopsSearchOnDisappear: Bool
+  /// 加载中、空结果也把标题放进滚动区，和有结果时同一个位置。
+  /// 搜索页用：系统搜索页只推动内容里的滚动区，各状态布局不一样时，切换状态标题会上下跳。
+  private let headerScrollsWithContent: Bool
   @State private var downloadTarget: SubtitleDownloadViewModel?
 
   init(
     search: SubtitleSearchSession,
     imageLifecycle: PageImageLifecycle,
     onCancel: (() -> Void)? = nil,
+    stopsSearchOnDisappear: Bool = true,
+    headerScrollsWithContent: Bool = false,
     @ViewBuilder header: () -> Header
   ) {
     self.search = search
     self.imageLifecycle = imageLifecycle
     self.onCancel = onCancel
+    self.stopsSearchOnDisappear = stopsSearchOnDisappear
+    self.headerScrollsWithContent = headerScrollsWithContent
     self.header = header()
   }
 
@@ -44,62 +54,97 @@ struct SubtitleResultsBody<Header: View>: View {
     .onAppear { imageLifecycle.registerStackObserver(search) }
     .onDisappear {
       imageLifecycle.unregisterStackObserver(search)
-      search.deactivate()
+      if stopsSearchOnDisappear { search.deactivate() }
     }
     .id(ObjectIdentifier(search))
   }
 
+  @ViewBuilder
+  private var emptyStateView: some View {
+    if search.showsEmptyState {
+      EmptyDataView(
+        title: search.emptyStateTitle,
+        systemImage: AppSymbol.searchSubtitles,
+        description: search.errorMessage,
+        actionTitle: search.canRestart ? "重新搜索" : nil,
+        action: { search.restart() }
+      )
+    }
+  }
+
+  @ViewBuilder
   private var emptyContent: some View {
-    VStack(spacing: 24) {
-      header
-      GeometryReader { geometry in
-        ScrollView(.vertical) {
-          Group {
-            if search.showsEmptyState {
-              EmptyDataView(
-                title: search.emptyStateTitle,
-                systemImage: AppSymbol.searchSubtitles,
-                description: search.errorMessage,
-                actionTitle: search.canRestart ? "重新搜索" : nil,
-                action: { search.restart() }
-              )
-            }
+    if headerScrollsWithContent {
+      ScrollView(.vertical) {
+        VStack(spacing: 24) {
+          header
+          emptyStateView
+            .padding(.top, 40)
+            .frame(maxWidth: .infinity)
+            .focusSection()
+        }
+      }
+    } else {
+      VStack(spacing: 24) {
+        header
+        GeometryReader { geometry in
+          ScrollView(.vertical) {
+            Group { emptyStateView }
+              .frame(maxWidth: .infinity, minHeight: geometry.size.height)
+              .focusSection()
           }
-          .frame(maxWidth: .infinity, minHeight: geometry.size.height)
-          .focusSection()
         }
       }
     }
   }
 
-  private var loadingContent: some View {
+  private var loadingDetails: some View {
     VStack(spacing: 20) {
-      header
-      // 焦点区域不含标题，从偏离中线的搜索类型按钮下移也能进入。
-      VStack(spacing: 20) {
-        Spacer()
-        ProgressView {
-          Text(search.progressText)
-            .multilineTextAlignment(.center)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.horizontal, 40)
-        if search.progress > 0 {
-          ProgressView(value: search.progress, total: 100)
-            .progressViewStyle(.linear)
-            .frame(width: 360)
-        }
-        Text(search.receivedSummary)
-          .font(.caption)
-          .foregroundColor(.secondary)
-        if let loadingAction {
-          Button(loadingAction.title, action: loadingAction.perform)
-            .claimsInitialFocus()
-        }
-        Spacer()
+      ProgressView {
+        Text(search.progressText)
+          .multilineTextAlignment(.center)
+          .fixedSize(horizontal: false, vertical: true)
       }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .focusSection()
+      .padding(.horizontal, 40)
+      if search.progress > 0 {
+        ProgressView(value: search.progress, total: 100)
+          .progressViewStyle(.linear)
+          .frame(width: 360)
+      }
+      Text(search.receivedSummary)
+        .font(.caption)
+        .foregroundColor(.secondary)
+      if let loadingAction {
+        Button(loadingAction.title, action: loadingAction.perform)
+          .claimsInitialFocus()
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var loadingContent: some View {
+    if headerScrollsWithContent {
+      ScrollView(.vertical) {
+        VStack(spacing: 20) {
+          header
+          loadingDetails
+            .padding(.top, 40)
+            .frame(maxWidth: .infinity)
+            .focusSection()
+        }
+      }
+    } else {
+      VStack(spacing: 20) {
+        header
+        // 焦点区域不含标题，从偏离中线的搜索类型按钮下移也能进入。
+        VStack(spacing: 20) {
+          Spacer()
+          loadingDetails
+          Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .focusSection()
+      }
     }
   }
 

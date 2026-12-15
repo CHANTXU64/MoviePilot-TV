@@ -10,6 +10,12 @@ struct MoviePilot_TVApp: App {
   init() {
     KingfisherCachePolicy.apply(memoryOptimizationEnabled: true)
     Self.bootstrapLogging()
+    // 宿主单测会替换共享会话状态，不能让它触发真实的记录清理。
+    guard NSClassFromString("XCTestCase") == nil else { return }
+    // 登出后该账号的最近搜索与补全名字要一起删掉，不能留给下一个登录的人。
+    SearchRecordsLogoutObserver.shared.start()
+    // 补全库要在浏览页面之前读盘，否则先收集到的名字只留在内存、重启即丢。
+    Task { await SearchSuggestionStore.shared.prepare() }
   }
 
   private static func bootstrapLogging() {
