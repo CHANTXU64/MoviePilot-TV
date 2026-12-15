@@ -132,13 +132,13 @@ final class EpisodeResolver {
   /// 有 `context`（详情页有 TMDB 编号）时读这台服务器上这部剧的每一份副本（几个媒体库各有一份时，在哪份上看的都算，
   /// 和集列表找的是同一批，见 `readSeries`）。
   func seriesProgress(_ context: EpisodePlaybackContext) async -> SeriesProgress? {
-    guard let apiService else { return nil }
-    guard let servers = try? await scope.mediaServers() else { return nil }
-    let strict = PlaybackServerPool.requiresStrictMatch(servers)
-    let userName = apiService.currentOrStoredUserName
-    for server in PlaybackServerPool.playableServers(in: servers, preferring: context.libraryItem?.server) {
+    guard scope.canContinue, apiService != nil else { return nil }
+    guard let catalog = try? await serverPool.catalog() else { return nil }
+    guard scope.canContinue else { return nil }
+    let strict = catalog.requiresStrictMatch
+    for server in catalog.playable(preferring: context.libraryItem?.server) {
       do {
-        let progress = try await serverPool.withConnection(to: server, preferredUserName: userName) {
+        let progress = try await serverPool.withConnection(to: server) {
           connection -> SeriesProgress? in
           let series = try await self.readSeries(context, on: connection, strict: strict)
           guard !series.copies.isEmpty else { return nil }
@@ -189,7 +189,8 @@ final class EpisodeResolver {
   func episodeAvailability(
     for episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, forceRefresh: Bool = false
   ) async -> [EpisodeAvailability]? {
-    await episodePlaybackLookup(for: episodes, context: context, forceRefresh: forceRefresh)?.availability
+    guard scope.canContinue else { return nil }
+    return await episodePlaybackLookup(for: episodes, context: context, forceRefresh: forceRefresh)?.availability
   }
 
   /// 同 `episodeAvailability`，另外带回能播的集在服务器上的文件时长（读集索引时一起拿到，不多发请求）。
@@ -197,19 +198,19 @@ final class EpisodeResolver {
   func episodePlaybackLookup(
     for episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, forceRefresh: Bool = false
   ) async -> EpisodePlaybackLookup? {
-    guard let apiService else { return nil }
-    let servers: [MediaServerConf]
+    guard scope.canContinue, apiService != nil else { return nil }
+    let catalog: PlaybackServerCatalog
     do {
-      servers = try await scope.mediaServers()
+      catalog = try await serverPool.catalog()
     } catch {
       if error is CancellationError || !scope.canContinue { return nil }
       let failure = EpisodeAvailability.failed("没能从 MoviePilot 读取媒体服务器配置：\(PlaybackError.message(for: error))")
       return EpisodePlaybackLookup(
         availability: episodes.map { _ in failure }, serverRuntimeSeconds: episodes.map { _ in nil })
     }
-    guard servers.contains(where: \.supportsInAppPlayback) else { return nil }
+    guard catalog.hasPlayableServer, scope.canContinue else { return nil }
     guard let lookups = try? await episodeLookups(
-      context, servers: servers, preferredUserName: apiService.currentOrStoredUserName, forceRefresh: forceRefresh),
+      context, catalog: catalog, forceRefresh: forceRefresh),
       scope.canContinue
     else { return nil }
     // 集列表行强制重查（用户按了重试、试看提交前复查）：集索引重建了，通知详情页按新的重算「继续播放」。
@@ -237,30 +238,31 @@ final class EpisodeResolver {
   /// MoviePilot 的集列表、季列表这次判断里每个只读一次（`reads`，成功、空列表、出错都一样），详情页和集索引看到的是同一份；
   /// `forceRefresh`（按「播放」重试）时第一次读跳过缓存，各台集索引也重读。
   func seriesContinuation(_ context: EpisodePlaybackContext, forceRefresh: Bool = false) async -> SeriesContinuationRead? {
-    guard let apiService else { return nil }
-    guard let servers = try? await scope.mediaServers() else { return nil }
-    let strict = PlaybackServerPool.requiresStrictMatch(servers)
-    let userName = apiService.currentOrStoredUserName
+    guard scope.canContinue, apiService != nil else { return nil }
+    guard let catalog = try? await serverPool.catalog() else { return nil }
+    guard scope.canContinue else { return nil }
+    let strict = catalog.requiresStrictMatch
     let reads = MoviePilotReads(scope: scope, context: context, forced: forceRefresh)
     let refresh = forceRefresh ? RefreshRound() : nil
-    let order = PlaybackServerPool.playableServers(in: servers, preferring: context.libraryItem?.server)
+    let order = catalog.playable(preferring: context.libraryItem?.server)
     for server in order {
       do {
-        let read = try await serverPool.withConnection(to: server, preferredUserName: userName) {
-          connection -> (SeriesProgress, SeriesRead)? in
+        let read = try await serverPool.withResolvedConnection(to: server) {
+          resolved, connection -> (PlaybackServer, SeriesProgress, SeriesRead)? in
           let series = try await self.readSeries(context, on: connection, strict: strict)
           guard !series.copies.isEmpty else { return nil }
-          return (Self.seriesProgress(server: server.name, episodes: series.episodes, connection: connection), series)
+          let progress = Self.seriesProgress(server: resolved.name, episodes: series.episodes, connection: connection)
+          return (resolved, progress, series)
         }
-        guard let (progress, series) = read else { continue }
+        guard let (resolved, progress, series) = read else { continue }
         let lookups = Task { [weak self] () -> [ServerEpisodeLookup]? in
           guard let self else { return nil }
           do {
             async let others = self.episodeLookups(
-              context, servers: servers, preferredUserName: userName, excluding: server.name, refresh: refresh,
+              context, catalog: catalog, excluding: server.name, refresh: refresh,
               reads: reads)
             let own = try await self.episodeLookup(
-              context, on: server, from: series, preferredUserName: userName, refresh: refresh, reads: reads)
+              context, on: resolved, from: series, refresh: refresh, reads: reads)
             let rest = try await others
             try self.scope.check()
             // 按服务器顺序排（所属服务器在前，第一台有的为准）。
@@ -285,12 +287,12 @@ final class EpisodeResolver {
   /// `forceRefresh` 时各台都重读，这部剧的整理记录只重读一次，各台共用（见 `RefreshRound`），MoviePilot 的集列表、
   /// 季列表也每个只重读一次（见 `MoviePilotReads`）。给了 `refresh`、`reads` 时用它们（同一次判断里的别处也在用）。
   private func episodeLookups(
-    _ context: EpisodePlaybackContext, servers: [MediaServerConf], preferredUserName: String?,
+    _ context: EpisodePlaybackContext, catalog: PlaybackServerCatalog,
     excluding excluded: String? = nil, forceRefresh: Bool = false, refresh: RefreshRound? = nil,
     reads: MoviePilotReads? = nil
   ) async throws -> [ServerEpisodeLookup] {
-    let strict = PlaybackServerPool.requiresStrictMatch(servers)
-    let targets = PlaybackServerPool.playableServers(in: servers, preferring: context.libraryItem?.server)
+    let strict = catalog.requiresStrictMatch
+    let targets = catalog.playable(preferring: context.libraryItem?.server)
       .filter { $0.name != excluded }
     let round = refresh ?? (forceRefresh ? RefreshRound() : nil)
     let reads = reads ?? (forceRefresh ? MoviePilotReads(scope: scope, context: context, forced: true) : nil)
@@ -300,7 +302,7 @@ final class EpisodeResolver {
         let server = targets[position]
         group.addTask {
           let lookup = try await self.episodeLookup(
-            context, on: server, strict: strict, preferredUserName: preferredUserName, refresh: round, reads: reads)
+            context, on: server, strict: strict, refresh: round, reads: reads)
           return (position, lookup)
         }
       }
@@ -317,21 +319,23 @@ final class EpisodeResolver {
   /// 也对不上（比如 Docker 里两边挂载的路径不同）时，每台都刷新整个库。`.everything` 是试看服务的兜底，直接每台刷新整个库。
   /// 只等服务器受理，不等扫描完成；哪台连不上或报错只记日志，不影响别的服务器。
   func requestLibraryScan(context: EpisodePlaybackContext, scope: LibraryScanRequest) async {
-    guard let apiService else { return }
-    let servers: [MediaServerConf]
+    guard self.scope.canContinue, apiService != nil else { return }
+    let catalog: PlaybackServerCatalog
     do {
-      servers = try await self.scope.mediaServers()
+      catalog = try await serverPool.catalog()
     } catch {
       if !(error is CancellationError) {
         Logger.warning("[Playback] 叫媒体服务器入库前读取服务器配置失败: \(PlaybackError.message(for: error))")
       }
       return
     }
-    let strict = PlaybackServerPool.requiresStrictMatch(servers)
-    let userName = apiService.currentOrStoredUserName
-    func refresh(_ scope: MediaLibraryRefreshScope, on server: MediaServerConf) async {
+    guard self.scope.canContinue else { return }
+    let strict = catalog.requiresStrictMatch
+    func refresh(_ scope: MediaLibraryRefreshScope, on server: PlaybackServer) async {
       do {
-        let refreshed = try await serverPool.withConnection(to: server, preferredUserName: userName) { connection -> Bool in
+        let refreshed = try await serverPool.withResolvedConnection(to: server) { resolved, connection -> Bool in
+          // 剧和媒体库 ID 只属于查到它们的服务器。
+          guard scope == .all || resolved == server else { throw CancellationError() }
           guard let library = Self.libraryManager(connection) else { return false }
           try await library.refreshLibrary(scope)
           return true
@@ -347,7 +351,7 @@ final class EpisodeResolver {
       }
     }
 
-    let targets = PlaybackServerPool.playableServers(in: servers, preferring: context.libraryItem?.server)
+    let targets = catalog.playable(preferring: context.libraryItem?.server)
     guard case .located(let file) = scope else {
       for server in targets {
         guard self.scope.canContinue else { return }
@@ -356,15 +360,16 @@ final class EpisodeResolver {
       return
     }
     // 查得到这部剧在不在的服务器才往下判断；查不成的不刷新。
-    var reached: [MediaServerConf] = []
-    var seriesFound: [(server: MediaServerConf, ids: [String])] = []
+    var reached: [PlaybackServer] = []
+    var seriesFound: [(server: PlaybackServer, ids: [String])] = []
     for server in targets {
       do {
-        let copies = try await serverPool.withConnection(to: server, preferredUserName: userName) {
-          try await self.seriesCopies(context, on: $0, strict: strict).items
+        let (resolved, copies) = try await serverPool.withResolvedConnection(to: server) { resolved, connection in
+          let copies = try await self.seriesCopies(context, on: connection, strict: strict).items
+          return (resolved, copies)
         }
-        reached.append(server)
-        if !copies.isEmpty { seriesFound.append((server, copies.map(\.id))) }
+        reached.append(resolved)
+        if !copies.isEmpty { seriesFound.append((resolved, copies.map(\.id))) }
       } catch {
         guard !(error is CancellationError), self.scope.canContinue else { return }
         Logger.warning("[Playback] 叫“\(server.name)”入库前查找这部剧失败: \(PlaybackError.message(for: error))")
@@ -379,19 +384,19 @@ final class EpisodeResolver {
       }
       return
     }
-    var libraries: [(server: MediaServerConf, id: String)] = []
+    var libraries: [(server: PlaybackServer, id: String)] = []
     for server in reached {
       do {
-        let folders = try await serverPool.withConnection(to: server, preferredUserName: userName) {
-          connection -> [MediaLibraryFolder]? in
+        let result = try await serverPool.withResolvedConnection(to: server) {
+          resolved, connection -> (PlaybackServer, [MediaLibraryFolder])? in
           guard let library = Self.libraryManager(connection) else { return nil }
-          return try await library.libraryFolders()
+          return (resolved, try await library.libraryFolders())
         }
-        guard let folders else {
+        guard let (resolved, folders) = result else {
           Logger.warning("[Playback] “\(server.name)”不支持读取媒体库，跳过按媒体库刷新")
           continue
         }
-        if let id = MediaLibraryScan.library(for: file, in: folders) { libraries.append((server, id)) }
+        if let id = MediaLibraryScan.library(for: file, in: folders) { libraries.append((resolved, id)) }
       } catch {
         guard !(error is CancellationError), self.scope.canContinue else { return }
         Logger.warning("[Playback] 叫“\(server.name)”入库前读取媒体库失败: \(PlaybackError.message(for: error))")
@@ -425,11 +430,11 @@ final class EpisodeResolver {
 
   /// 一台服务器上这部剧的集索引；取消交给调用方终止整份判断。失败的说明已写明服务器和那一步（见 `MediaServerError`）。
   private func episodeLookup(
-    _ context: EpisodePlaybackContext, on server: MediaServerConf, strict: Bool, preferredUserName: String?,
+    _ context: EpisodePlaybackContext, on server: PlaybackServer, strict: Bool,
     refresh: RefreshRound?, reads: MoviePilotReads? = nil
   ) async throws -> ServerEpisodeLookup {
     do {
-      let index = try await serverPool.withConnection(to: server, preferredUserName: preferredUserName) {
+      let index = try await serverPool.withConnection(to: server) {
         try await self.episodeIndex(context, on: $0, strict: strict, refresh: refresh, reads: reads)
       }
       return .loaded(index)
@@ -441,12 +446,13 @@ final class EpisodeResolver {
 
   /// 按已经读到的这批集建一台服务器的集索引（见 `seriesContinuation`）。
   private func episodeLookup(
-    _ context: EpisodePlaybackContext, on server: MediaServerConf, from series: SeriesRead, preferredUserName: String?,
+    _ context: EpisodePlaybackContext, on server: PlaybackServer, from series: SeriesRead,
     refresh: RefreshRound?, reads: MoviePilotReads
   ) async throws -> ServerEpisodeLookup {
     do {
-      let index = try await serverPool.withConnection(to: server, preferredUserName: preferredUserName) { connection in
-        try await Self.loadEpisodeIndex(
+      let index = try await serverPool.withResolvedConnection(to: server) { resolved, connection in
+        guard resolved == server else { throw CancellationError() }
+        return try await Self.loadEpisodeIndex(
           series, on: connection, sources: self.episodeSources(context, on: connection, refresh: refresh, reads: reads))
       }
       return .loaded(index)
@@ -862,9 +868,9 @@ final class EpisodeResolver {
   private func sessionEpisodeIndex(
     _ context: EpisodePlaybackContext, on connection: any MediaServerConnection, forceRefresh: Bool = false
   ) async throws -> ServerEpisodeIndex {
-    let servers = try await scope.mediaServers()
+    let catalog = try await serverPool.catalog()
     return try await episodeIndex(
-      context, on: connection, strict: PlaybackServerPool.requiresStrictMatch(servers),
+      context, on: connection, strict: catalog.requiresStrictMatch,
       refresh: forceRefresh ? RefreshRound() : nil)
   }
 
@@ -876,9 +882,12 @@ final class EpisodeResolver {
   ) async throws -> (items: [ServerMediaItem], failures: [Error]) {
     var failures: [Error] = []
     var series: [ServerMediaItem] = []
-    switch try await serverPool.recovering({ try await connection.items(matching: context.expected) }) {
-    case .success(let items): series = items.filter { context.expected.accepts($0, strict: true) }
-    case .failure(let error): failures.append(error)
+    // 这条连接不支持按外部编号搜索时只按入库记录里的 ID 兜底。
+    if connection.capabilities.contains(.externalIDSearch) {
+      switch try await serverPool.recovering({ try await connection.items(matching: context.expected) }) {
+      case .success(let items): series = items.filter { context.expected.accepts($0, strict: true) }
+      case .failure(let error): failures.append(error)
+      }
     }
     if let ref = context.libraryItem, !series.contains(where: { $0.id == ref.itemID }),
       let strictness = PlaybackServerPool.idFallbackStrictness(on: connection.serverName, owner: ref.server, strict: strict)
@@ -942,22 +951,22 @@ final class EpisodeResolver {
   /// 以编号为准：先只试确定的文件，各台都没有确定能播的，才按服务器顺序试只按季号集号对上的。
   /// 每台服务器的读取和起播都在 `PlaybackServerPool.withConnection` 里，缓存的地址连不上时换地址重试。
   func prepareEpisode(
-    _ queued: QueuedEpisode, accepting acceptance: EpisodeMatchAcceptance, servers: [MediaServerConf],
-    preferredUserName: String?,
+    _ queued: QueuedEpisode, accepting acceptance: EpisodeMatchAcceptance, catalog: PlaybackServerCatalog,
     certificateFailures: inout [String: MediaServerError]
   ) async throws -> PreparedPlayback {
+    try scope.check()
     guard let tmdbEpisodeID = queued.episode.tmdbEpisodeID else {
       throw PlaybackError.episodeUnavailable(EpisodeAvailability.UnidentifiableReason.missingEpisodeID.message)
     }
-    let candidates = PlaybackServerPool.playableServers(
-      in: servers, preferring: queued.preferredFile?.server ?? queued.context.libraryItem?.server)
+    let candidates = catalog.playable(
+      preferring: queued.preferredFile?.server ?? queued.context.libraryItem?.server)
     guard !candidates.isEmpty else { throw PlaybackError.noPlayableServer }
-    let strict = PlaybackServerPool.requiresStrictMatch(servers)
+    let strict = catalog.requiresStrictMatch
     var lookups: [String: ServerEpisodeLookup] = [:]
     var firstError: Error?
     var missingIdentity: PlaybackError?
-    var outdated: [MediaServerConf] = []
-    var uncertain: [MediaServerConf] = []
+    var outdated: [PlaybackServer] = []
+    var uncertain: [PlaybackServer] = []
     /// 重读过时的服务器是一轮：各台都重读，整理记录只重读一次。
     let refreshRound = RefreshRound()
     /// 这一轮已经重建过集索引的服务器。
@@ -974,7 +983,7 @@ final class EpisodeResolver {
         case .uncertain: .numberMatches
         case .conflicting: .identityConflicts
         }
-      let servers: [MediaServerConf] =
+      let servers: [PlaybackServer] =
         switch pass {
         case .cached: candidates
         case .refreshed: outdated
@@ -985,7 +994,7 @@ final class EpisodeResolver {
       for server in servers {
         do {
           let (index, attempt) = try await serverPool.withPreparationConnection(
-            to: server, preferredUserName: preferredUserName, certificateFailures: &certificateFailures
+            to: server, certificateFailures: &certificateFailures
           ) {
             connection in
             var reread = false
@@ -1197,6 +1206,7 @@ final class EpisodeResolver {
   func prepareSwitchedEpisode(
     _ itemID: String, _ queued: QueuedEpisode, on connection: any MediaServerConnection
   ) async throws -> PreparedPlayback {
+    try scope.check()
     guard let tmdbEpisodeID = queued.episode.tmdbEpisodeID else {
       throw PlaybackError.episodeUnavailable(EpisodeAvailability.UnidentifiableReason.missingEpisodeID.message)
     }
@@ -1250,6 +1260,7 @@ final class EpisodeResolver {
   func adjacentEpisode(
     _ direction: EpisodeNavigator.Direction, from playback: PreparedPlayback, refresh: Bool = false
   ) async throws -> EpisodeNavigator.Outcome {
+    try scope.check()
     guard let queued = playback.episode else { return .end }
     var refreshedIndex: ServerEpisodeIndex?
     var refreshedSeason: [MoviePilotEpisode]?
@@ -1318,6 +1329,7 @@ final class EpisodeResolver {
   /// 队列面板只列当前服务器上能播的集，不必连其他服务器；读不到当前服务器的集时报错。
   /// 正在播的那一季读不到、或读到的列表里没有这一集时，用这一集所在的那份（见 `EpisodeNavigator.currentSeasonList`）。
   func playableEpisodes(inSeason season: Int, from playback: PreparedPlayback) async throws -> [EpisodeQueueEntry] {
+    try scope.check()
     guard let queued = playback.episode else { return [] }
     let isCurrentSeason = season == queued.episode.seasonNumber
     let list: [MoviePilotEpisode]
@@ -1375,21 +1387,23 @@ final class EpisodeResolver {
     _ episode: MoviePilotEpisode, context: EpisodePlaybackContext, current: any MediaServerConnection,
     currentIndex: ServerEpisodeIndex? = nil
   ) async throws -> EpisodeQueueStatus {
-    let servers = try await scope.mediaServers()
+    let catalog = try await serverPool.catalog()
     let currentLookup: ServerEpisodeLookup
     if let currentIndex {
       currentLookup = .loaded(currentIndex)
     } else {
       do {
         currentLookup = .loaded(
-          try await episodeIndex(context, on: current, strict: PlaybackServerPool.requiresStrictMatch(servers)))
+          try await episodeIndex(context, on: current, strict: catalog.requiresStrictMatch))
       } catch let error where !(error is CancellationError) {
         currentLookup = .failed(server: current.serverName, message: PlaybackError.message(for: error))
       }
     }
     if let status = EpisodeQueueStatus.onCurrentServer(episode, lookup: currentLookup) { return status }
+    guard scope.canContinue else { throw CancellationError() }
     let others = try await episodeLookups(
-      context, servers: servers, preferredUserName: apiService?.currentOrStoredUserName, excluding: current.serverName)
+      context, catalog: catalog,
+      excluding: current.serverName)
     return EpisodeQueueStatus.resolve(episode, current: currentLookup, others: others)
   }
 }

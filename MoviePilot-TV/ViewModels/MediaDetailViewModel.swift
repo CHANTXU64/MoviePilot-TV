@@ -2270,16 +2270,15 @@ class MediaDetailViewModel: ObservableObject {
   {
     let coordinator = apiService.sessionScope.playbackCoordinator
     do {
-      let servers = try await apiService.fetchCachedMediaServers()
-      guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot),
-        servers.contains(where: \.supportsInAppPlayback)
+      let catalog = try await coordinator.playbackServerCatalog()
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot), catalog.hasPlayableServer
       else { return nil }
       if detail.type == "电视剧" { episodePlayback = EpisodePlaybackSource(libraryItem: libraryRef) }
       guard let libraryRef else { return nil }
       // 入库条目可能属于不能在应用内播放的服务器，ID 也可能和别的服务器撞号：需要时在可播放的服务器上按外部编号找到它。
       let expected = LibraryItemExpectation(media: detail)
       let target = await coordinator.locateLibraryItem(
-        libraryRef.itemID, expected: expected, in: servers, preferredServer: libraryRef.server)
+        libraryRef.itemID, expected: expected, preferredServer: libraryRef.server, catalog: catalog)
       guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return nil }
       return .some(target)
     } catch is CancellationError {

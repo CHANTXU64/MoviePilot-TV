@@ -62,7 +62,7 @@ class HomeViewModel: ObservableObject {
     isLoading && continueWatchingServers.isEmpty && latestMediaServers.isEmpty
   }
   /// 能在应用内播放的媒体服务器名称（已启用、类型支持应用内播放，且配置了地址和密钥）
-  @Published private(set) var inAppPlayableServers: Set<String> = []
+  var inAppPlayableServers: Set<String> { mediaCatalog?.playableNames ?? [] }
   /// 能在应用内播放的服务器上，「最近添加」各条目按下做什么（有没有 TMDB 编号），键见 `itemKey`。每次读列表时一起重读。
   @Published private(set) var libraryLinks: [String: ResolvedLibraryLink] = [:]
   /// 一张卡片按下做什么，连同这个结论的来历。两者来自同一次读取，一起写、一起换，不会一个新一个旧。
@@ -88,16 +88,13 @@ class HomeViewModel: ObservableObject {
   static let continueWatchingCount = 20
   private var latestMediaByServer: [String: [MediaServerPlayItem]] = [:]
   private var continueWatchingByServer: [String: [MediaServerPlayItem]] = [:]
-  /// 「继续观看」已发布过一次读取结果，`continueWatchingServers` 就是那次读到的启用服务器。
-  private var hasReadContinueWatching = false
-  /// 「继续观看」这一行的失败来自读不到服务器配置：本轮没到各服务器核对，条目和失败原因都还是上一轮的。
-  /// 轮询读到配置后要按它补读一次，这一行没有别的重读时机，否则失败态会一直留着。
+  /// 两行共享目录，但分别发布。轮询只在目录有变化或上次读配置失败时补读「继续观看」。
+  @Published private var mediaCatalog: PlaybackServerCatalog?
+  private var continueWatchingCatalog: PlaybackServerCatalog?
   private var continueWatchingConfigFailed = false
-  /// 「继续观看」的整次读取（服务器列表 + 条目）走「最新者胜出」：页面激活、手动重试、进度写回通知三个入口
-  /// 可能同时在读，慢的旧请求不得覆盖快的新请求——这一行不跟轮询，覆盖错了旧进度会一直显示。
-  /// 复用 `CoalescingCache` 的强刷取代链，不手写代际计数器。ttl 0：不留缓存，每次都现读。
-  private let continueWatchingReads = CoalescingCache<String, ContinueWatchingRead>(
-    ttl: 0, capacity: 1, renewsTTLOnAccess: false, cancelsAbandonedLoads: true)
+  /// 页面激活、手动重试和进度写回可能并发。每行只接受最新一次读取，避免旧进度覆盖新进度。
+  private let rowReads = CoalescingCache<MediaServerItemRow, RowRead>(
+    ttl: 0, capacity: 2, renewsTTLOnAccess: false, cancelsAbandonedLoads: true)
   private var cancellables = Set<AnyCancellable>()
 
   init(apiService: APIService? = nil) {
@@ -197,132 +194,154 @@ class HomeViewModel: ObservableObject {
   /// 续播条目向媒体服务器探测一次封面（`_get_resume_image`），持续轮询会把这份开销压到媒体服务器上；
   /// Web 也只在页面激活时读。「继续观看」另由页面激活、手动重试和进度写回完成后触发。
   func refreshData(includeContinueWatching: Bool = true) async {
-    await withTaskGroup(of: Void.self) { group in
-      group.addTask {
-        await self.loadLatestMedia(followsServerChangesInContinueWatching: !includeContinueWatching)
-      }
-      if includeContinueWatching {
-        group.addTask { await self.loadContinueWatching(keepsShownOrder: false) }
-      }
-    }
+    await refreshMedia(includeContinueWatching ? .both : .latest)
   }
 
-  /// 只重读「继续观看」：播放的停止上报和进度写回发完后调用（见 `PlaybackCoordinator.watchStateUpdates`）。
-  /// 不碰「最近添加」，它由轮询负责。这时页面还在显示，条目保持已显示的顺序（见 `keepingShownOrder`）。
+  /// 写回完成后只重读「继续观看」，保持页面已显示的顺序。
   func refreshContinueWatching() async {
-    await loadContinueWatching(keepsShownOrder: true)
+    await refreshMedia(.continueWatching)
   }
 
-  /// 「最近添加」：现拉媒体服务器配置（写回会话缓存，详情页和播放沿用同一份），
-  /// 再按启用服务器读列表。自己发布快照、失败标记和可选服务器，不等另一行。
-  /// `followsServerChangesInContinueWatching`：这一轮不读「继续观看」（轮询）时为 true，启用的服务器变了就让它跟着重读。
-  private func loadLatestMedia(followsServerChangesInContinueWatching: Bool) async {
+  private nonisolated enum MediaRefresh { case both, latest, continueWatching }
+
+  /// 一轮只取一次目录。单独刷新「继续观看」也必须同时更新可播放的服务器。
+  private func refreshMedia(_ refresh: MediaRefresh) async {
     guard apiService.canRequestSuperUserEndpoints else {
+      mediaCatalog = nil
+      libraryLinksTask?.cancel()
+      libraryLinks = [:]
       clearLatestMedia()
-      if !inAppPlayableServers.isEmpty { inAppPlayableServers = [] }
+      clearContinueWatching()
       return
     }
     let session = apiService.sessionSnapshot()
-    let servers: [MediaServerConf]
+    let catalog: PlaybackServerCatalog?
     do {
-      servers = try await apiService.fetchCachedMediaServers(forceRefresh: true)
-    } catch {
-      guard apiService.isSessionUnchanged(from: session) else { return }
-      if error is CancellationError {
-        Logger.debug("加载媒体服务器配置被取消")
-      } else {
-        Logger.error("加载媒体服务器配置失败: \(error)")
-        if !latestLoadFailed { latestLoadFailed = true }
-        let failed = Self.markingAllFailed(latestMediaServers)
-        if latestFailures != failed { latestFailures = failed }
-      }
+      catalog = try await apiService.sessionScope.playbackCoordinator.playbackServerCatalog(forceRefresh: true)
+    } catch is CancellationError {
       return
+    } catch {
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
+      Logger.error("加载媒体服务器配置失败: \(error)")
+      catalog = nil
     }
-    guard apiService.isSessionUnchanged(from: session) else { return }
-    let playableServers = Set(servers.filter(\.supportsInAppPlayback).map(\.name))
-    if inAppPlayableServers != playableServers { inAppPlayableServers = playableServers }
-    // 只保留启用服务器（保持后端返回顺序）
-    let enabledServers = servers.filter { $0.enabled?.value ?? false }
+    guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
+    // 首次读取尚未返回时也要跟上配置变化，否则旧结果作废后这一行会一直空着。
+    let previous = continueWatchingCatalog ?? mediaCatalog
+    let followChange = catalog != nil && (continueWatchingConfigFailed || (previous != nil && previous != catalog))
+    if let catalog { updateCatalog(catalog) }
+    await withTaskGroup(of: Void.self) { group in
+      if refresh != .continueWatching {
+        group.addTask { await self.loadRow(.latest, catalog: catalog, session: session) }
+      }
+      if refresh != .latest || followChange {
+        group.addTask {
+          await self.loadRow(.continueWatching, catalog: catalog, session: session, keepsShownOrder: refresh != .both)
+        }
+      }
+    }
+  }
 
-    let read = await readServerItems(enabledServers, row: .latest)
-    guard apiService.isSessionUnchanged(from: session) else { return }
+  /// 同名服务器换了配置或用户时，不能把旧条目 ID、详情链接或上次的失败原因套到新服务器上。
+  private func updateCatalog(_ catalog: PlaybackServerCatalog) {
+    guard mediaCatalog != catalog else { return }
+    let retired = Set((mediaCatalog?.servers ?? []).compactMap { old in
+      catalog.server(named: old.name) == old ? nil : old.name
+    })
+    mediaCatalog = catalog
+    if !retired.isEmpty {
+      libraryLinksTask?.cancel()
+      libraryLinks = libraryLinks.filter { key, _ in !retired.contains { key.hasPrefix("\($0)|") } }
+      for name in retired {
+        latestMediaByServer[name] = nil
+        continueWatchingByServer[name] = nil
+        latestFailures[name] = nil
+        continueWatchingFailures[name] = nil
+      }
+      applyLatestMediaSelection()
+      applyContinueWatchingSelection()
+    }
+  }
 
+  /// 旧等待者会拿到新一轮的结果，所以排序策略和配置失败也必须跟着结果一起传递。
+  private enum RowRead: Sendable {
+    case configurationFailed
+    case loaded(PlaybackServerCatalog, ServerItemsRead, keepsShownOrder: Bool)
+  }
+
+  private func loadRow(
+    _ row: MediaServerItemRow, catalog: PlaybackServerCatalog?, session: APIServiceSessionSnapshot,
+    keepsShownOrder: Bool = false
+  ) async {
+    func validate() throws {
+      try apiService.validateSessionSnapshot(session)
+      if let catalog, mediaCatalog != catalog { throw CancellationError() }
+    }
+    guard let result = try? await rowReads.value(
+      for: row, forceRefresh: true, validate: validate,
+      load: {
+        try validate()
+        guard let catalog else { return .configurationFailed }
+        let items = await self.readServerItems(catalog.enabledServerNames, row: row, session: session)
+        return .loaded(catalog, items, keepsShownOrder: keepsShownOrder)
+      })
+    else { return }
+    switch result {
+    case .configurationFailed:
+      switch row {
+      case .latest:
+        latestLoadFailed = true
+        latestFailures = Self.markingAllFailed(latestMediaServers)
+      case .continueWatching:
+        continueWatchingConfigFailed = true
+        continueWatchingLoadFailed = true
+        continueWatchingFailures = Self.markingAllFailed(continueWatchingServers)
+      }
+    case .loaded(let current, let read, let keepsOrder):
+      guard current == mediaCatalog else { return }
+      switch row {
+      case .latest:
+        applyLatestMedia(read, catalog: current, session: session)
+      case .continueWatching:
+        applyContinueWatching(read, catalog: current, keepsShownOrder: keepsOrder)
+      }
+    }
+  }
+
+  private func applyLatestMedia(
+    _ read: ServerItemsRead, catalog: PlaybackServerCatalog, session: APIServiceSessionSnapshot
+  ) {
     let merged = Self.mergedRow(
-      read, enabledServers: enabledServers, previous: latestMediaByServer,
+      read, enabledServers: catalog.enabledServerNames, previous: latestMediaByServer,
       previousFailures: latestFailures, selected: selectedLatestMediaServer)
     latestMediaByServer = merged.byServer
     let hasFailure = !merged.failures.isEmpty
     if latestLoadFailed != hasFailure { latestLoadFailed = hasFailure }
     if latestFailures != merged.failures { latestFailures = merged.failures }
-    loadLibraryLinks(read.byServer, playableServers: playableServers, session: session)
+    loadLibraryLinks(read.byServer, catalog: catalog, session: session)
     if latestMediaServers != merged.servers { latestMediaServers = merged.servers }
     selectedLatestMediaServer = merged.selected
     applyLatestMediaSelection()
-
-    // 「继续观看」不跟轮询，但它的服务器列表要跟着配置变：这次读到的启用服务器和它上次读到的不一样
-    // （在 Web 端停用或启用了服务器），就整行重读一次，服务器列表和条目仍出自同一次读取。
-    // 同一轮也在读它时不重复触发。这一行上次是因读不到服务器配置而失败的（首轮或之后任何一次），
-    // 本轮读到了配置就补读一次：那一轮没到各服务器核对，失败原因不作数；列表还是空的时候这一行不显示，
-    // 也没有别处能清掉全页失败态。
-    if followsServerChangesInContinueWatching,
-      continueWatchingConfigFailed
-        || (hasReadContinueWatching && continueWatchingServers != merged.servers)
-    {
-      await loadContinueWatching(keepsShownOrder: true)
-    }
   }
 
-  /// 「继续观看」：自己读配置和条目、自己发布，不等「最近添加」。快照、失败标记和选择规则与它相同（共用 `mergedRow`）。
-  /// 整次读取经 `continueWatchingReads` 的取代链：并发的几个入口都拿最新那次的结果，旧的不会覆盖新的。
-  /// `keepsShownOrder`：页面还在显示时的重读（退出播放、回到前台、服务器配置变了）为 true，按已显示的顺序合并；
-  /// 进入页面和手动重试为 false，按服务器的顺序（最近播放的在前）。
-  private func loadContinueWatching(keepsShownOrder: Bool) async {
-    guard apiService.canRequestSuperUserEndpoints else {
-      clearContinueWatching()
-      return
-    }
-    let session = apiService.sessionSnapshot()
-    let read: ContinueWatchingRead
-    do {
-      read = try await continueWatchingReads.value(
-        for: "continueWatching", forceRefresh: true, validate: { try Task.checkCancellation() }
-      ) {
-        // 配置也现拉：读缓存会拿到上一轮的旧列表，而这一行不跟轮询，两行的可选服务器会一直不一致。
-        // 与「最近添加」并发强刷时，配置缓存的取代链让两边都拿到最新那次的结果，即同一次读取。
-        let servers = try await self.apiService.fetchCachedMediaServers(forceRefresh: true)
-        let enabled = servers.filter { $0.enabled?.value ?? false }
-        return ContinueWatchingRead(
-          enabledServers: enabled, items: await self.readServerItems(enabled, row: .continueWatching))
-      }
-    } catch is CancellationError {
-      // 调用方被取消（切走页面、会话拆除）：不发布任何结果。
-      return
-    } catch {
-      guard apiService.isSessionUnchanged(from: session) else { return }
-      Logger.error("加载媒体服务器配置失败: \(error)")
-      if !continueWatchingConfigFailed { continueWatchingConfigFailed = true }
-      if !continueWatchingLoadFailed { continueWatchingLoadFailed = true }
-      let failed = Self.markingAllFailed(continueWatchingServers)
-      if continueWatchingFailures != failed { continueWatchingFailures = failed }
-      return
-    }
-    guard apiService.isSessionUnchanged(from: session) else { return }
-
-    var items = read.items
+  private func applyContinueWatching(
+    _ read: ServerItemsRead, catalog: PlaybackServerCatalog, keepsShownOrder: Bool
+  ) {
+    var items = read
     if keepsShownOrder {
       for (server, fresh) in items.byServer {
         items.byServer[server] = Self.keepingShownOrder(fresh, shown: continueWatchingByServer[server] ?? [])
       }
     }
     let merged = Self.mergedRow(
-      items, enabledServers: read.enabledServers, previous: continueWatchingByServer,
+      items, enabledServers: catalog.enabledServerNames, previous: continueWatchingByServer,
       previousFailures: continueWatchingFailures, selected: selectedContinueWatchingServer)
     continueWatchingByServer = merged.byServer
     let hasFailure = !merged.failures.isEmpty
     if continueWatchingLoadFailed != hasFailure { continueWatchingLoadFailed = hasFailure }
     if continueWatchingFailures != merged.failures { continueWatchingFailures = merged.failures }
     if continueWatchingServers != merged.servers { continueWatchingServers = merged.servers }
-    hasReadContinueWatching = true
+    continueWatchingCatalog = catalog
     if continueWatchingConfigFailed { continueWatchingConfigFailed = false }
     selectedContinueWatchingServer = merged.selected
     applyContinueWatchingSelection()
@@ -346,23 +365,16 @@ class HomeViewModel: ObservableObject {
     return ordered + arrivals.filter { !replacingIDs.contains($0.id) }
   }
 
-  /// 「继续观看」的一次完整读取：服务器列表和条目属于同一次读取，不能分开管理——
-  /// 否则并发的旧请求会拿最新条目配自己那份旧服务器列表，把已停用的服务器又放回选择器。
-  private struct ContinueWatchingRead {
-    var enabledServers: [MediaServerConf] = []
-    var items = ServerItemsRead()
-  }
-
   /// 两行共用的快照与选择规则：这一轮读成功的服务器覆盖旧快照，失败/取消的保留上一轮，停用的随新列表移除；
   /// 没有可选服务器时选择清空（这一行随之为空），否则保留仍有效的旧选择，无效时选第一个。
   /// 失败原因同理：读成功的去掉，失败的换成这次的原因，取消的保留上一轮，停用的移除。
   private static func mergedRow(
-    _ read: ServerItemsRead, enabledServers: [MediaServerConf],
+    _ read: ServerItemsRead, enabledServers: [String],
     previous: [String: [MediaServerPlayItem]], previousFailures: [String: RowFailure], selected: String
   ) -> (
     byServer: [String: [MediaServerPlayItem]], failures: [String: RowFailure], servers: [String], selected: String
   ) {
-    let enabledServerNames = Set(enabledServers.map(\.name))
+    let enabledServerNames = Set(enabledServers)
     var byServer = previous.filter { enabledServerNames.contains($0.key) }
     var failures = previousFailures.filter { enabledServerNames.contains($0.key) }
     for (serverName, items) in read.byServer {
@@ -370,8 +382,8 @@ class HomeViewModel: ObservableObject {
       failures[serverName] = nil
     }
     failures.merge(read.failures) { _, new in new }
-    let servers = enabledServers.map(\.name)
-    return (byServer, failures, servers, servers.contains(selected) ? selected : (servers.first ?? ""))
+    let selection = enabledServers.contains(selected) ? selected : (enabledServers.first ?? "")
+    return (byServer, failures, enabledServers, selection)
   }
 
   /// 整行没读成（读不到服务器配置）：本轮根本没到各服务器核对，已显示的每台服务器都按本轮普通失败提示，
@@ -400,7 +412,7 @@ class HomeViewModel: ObservableObject {
   }
 
   /// 媒体库页两行读的是同一个形状：按服务器并发读同一个列表。
-  private enum MediaServerItemRow {
+  private nonisolated enum MediaServerItemRow: Hashable, Sendable {
     case latest
     case continueWatching
 
@@ -411,7 +423,10 @@ class HomeViewModel: ObservableObject {
       }
     }
 
-    func read(server: String, api: APIService) async throws -> [MediaServerPlayItem] {
+    @MainActor func read(
+      server: String, api: APIService, session: APIServiceSessionSnapshot
+    ) async throws -> [MediaServerPlayItem] {
+      try api.validateSessionSnapshot(session)
       switch self {
       case .latest:
         return try await api.fetchMediaServerLatest(server: server)
@@ -428,7 +443,9 @@ class HomeViewModel: ObservableObject {
 
   /// 并发读各台已启用服务器的同一个列表。只有成功结果（含成功空）进快照；失败记录原因，
   /// 取消不写入（合并时保留该服务器上一轮快照与失败原因）。
-  private func readServerItems(_ servers: [MediaServerConf], row: MediaServerItemRow) async -> ServerItemsRead {
+  private func readServerItems(
+    _ servers: [String], row: MediaServerItemRow, session: APIServiceSessionSnapshot
+  ) async -> ServerItemsRead {
     // 版本在进任务组前读一次：任务组闭包不在 MainActor 上，读不到 `settings`。
     let backendVersion = apiService.settings?.BACKEND_VERSION
     return await withTaskGroup(of: (String, ServerItemOutcome).self) { group in
@@ -436,13 +453,13 @@ class HomeViewModel: ObservableObject {
         group.addTask {
           let label = row.logName
           do {
-            let items = try await row.read(server: server.name, api: self.apiService)
-            return (server.name, .success(items))
+            let items = try await row.read(server: server, api: self.apiService, session: session)
+            return (server, .success(items))
           } catch is CancellationError {
-            return (server.name, .cancelled)
+            return (server, .cancelled)
           } catch {
-            Logger.error("加载服务器 \(server.name) \(label)失败: \(error)")
-            return (server.name, .failed(Self.rowFailure(for: error, backendVersion: backendVersion)))
+            Logger.error("加载服务器 \(server) \(label)失败: \(error)")
+            return (server, .failed(Self.rowFailure(for: error, backendVersion: backendVersion)))
           }
         }
       }
@@ -485,7 +502,7 @@ class HomeViewModel: ObservableObject {
   private func clearContinueWatching() {
     continueWatchingByServer = [:]
     continueWatchingServers = []
-    hasReadContinueWatching = false
+    continueWatchingCatalog = nil
     continueWatchingConfigFailed = false
     continueWatchingLoadFailed = false
     if !continueWatchingFailures.isEmpty { continueWatchingFailures = [:] }
@@ -563,9 +580,10 @@ class HomeViewModel: ObservableObject {
   /// 没有编号的再按标题、年份识别（见 `resolve`），卡片据此决定按下打开详情页还是直接播放。
   /// 还没读到、识别请求失败的不写，按下时现读；读不到的服务器保留上一次的结果。
   private func loadLibraryLinks(
-    _ latestByServer: [String: [MediaServerPlayItem]], playableServers: Set<String>, session: APIServiceSessionSnapshot
+    _ latestByServer: [String: [MediaServerPlayItem]], catalog: PlaybackServerCatalog, session: APIServiceSessionSnapshot
   ) {
     libraryLinksTask?.cancel()
+    let playableServers = catalog.playableNames
     let requests: [(server: String, items: [String: MediaServerPlayItem])] = latestByServer.compactMap { server, items in
       var byID: [String: MediaServerPlayItem] = [:]
       for item in items {
@@ -583,7 +601,8 @@ class HomeViewModel: ObservableObject {
     let coordinator = apiService.sessionScope.playbackCoordinator
     libraryLinksTask = Task { [weak self] in
       for request in requests {
-        let raw = await coordinator.libraryItemLinks(serverName: request.server, itemIDs: Array(request.items.keys))
+        guard let server = catalog.playableServer(named: request.server) else { continue }
+        let raw = await coordinator.libraryItemLinks(server: server, itemIDs: Array(request.items.keys))
         guard let self, !Task.isCancelled else { return }
         guard let raw else { continue }
         var links: [String: ResolvedLibraryLink] = [:]
@@ -743,13 +762,16 @@ class HomeViewModel: ObservableObject {
         guard ownedAttempt?.canPublish == true else { return nil }
         var hasEntry = false
         var fresh: ResolvedLibraryLink?
+        guard let target = mediaCatalog?.playableServer(named: server) else { return nil }
         if let raw = await apiService.sessionScope.playbackCoordinator.libraryItemLinks(
-          serverName: server, itemIDs: [itemID])?[itemID]
+          server: target, itemIDs: [itemID])?[itemID]
         {
           hasEntry = true
           fresh = await resolveLink(raw, for: item)
         }
-        guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return nil }
+        guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
+          mediaCatalog?.playableServer(named: server) == target
+        else { return nil }
         if let stored = libraryLinks[key] {
           // 等待期间读列表已经写好了这张卡：沿用它，不拿这次的结果覆盖整份列表的结论。
           resolved = stored
