@@ -321,8 +321,8 @@ class SubscribeSheetViewModel: ObservableObject {
         Logger.error("Failed to prepare a new subscription: \(error)")
         canRetryLoad = subscribe.id == nil || currentCreatedSubscriptionReceipt() != nil
         loadErrorMessage = canRetryLoad
-          ? "订阅准备失败，请重试。"
-          : "订阅没有准备完成，请关闭后重新打开。"
+          ? APIError.failureText(error, fallback: "订阅准备失败，请重试。")
+          : APIError.failureText(error, fallback: "订阅没有准备完成，请关闭后重新打开。")
         return false
       }
     } else if !isNewSubscription, let state = episodeTrials.trialState(of: subscribe) {
@@ -651,7 +651,11 @@ class SubscribeSheetViewModel: ObservableObject {
           return true
         } catch {
           Logger.error("Failed to resume saved subscription \(id): \(error)")
-          errorMessage = "订阅已保存，但暂时未能启用。你可以稍后在订阅页面重试。"
+          if let message = (error as? APIError)?.untrustedRedirectMessage {
+            errorMessage = "订阅已保存，但暂时未能启用：\(message)"
+          } else {
+            errorMessage = "订阅已保存，但暂时未能启用。你可以稍后在订阅页面重试。"
+          }
           return true
         }
       }
@@ -671,7 +675,11 @@ class SubscribeSheetViewModel: ObservableObject {
         return true
       } catch {
         Logger.error("Failed to search saved subscription \(id): \(error)")
-        errorMessage = "订阅已保存，但没有开始搜索。你可以稍后手动搜索。"
+        if let message = (error as? APIError)?.untrustedRedirectMessage {
+          errorMessage = "订阅已保存，但没有开始搜索：\(message)"
+        } else {
+          errorMessage = "订阅已保存，但没有开始搜索。你可以稍后手动搜索。"
+        }
       }
       return true
     } catch APIError.backendVersionUnavailable {
@@ -681,7 +689,7 @@ class SubscribeSheetViewModel: ObservableObject {
       return false
     } catch {
       Logger.error("Failed to save subscription: \(error)")
-      errorMessage = "暂时无法保存订阅，请稍后重试。"
+      errorMessage = APIError.failureText(error, fallback: "暂时无法保存订阅，请稍后重试。")
       return false
     }
   }

@@ -430,7 +430,7 @@ private struct SubscribeItemView: View {
           return
         }
       } catch {
-        showRequestFailure()
+        showRequestFailure(error)
       }
     }
   }
@@ -447,7 +447,7 @@ private struct SubscribeItemView: View {
           return
         }
       } catch {
-        showRequestFailure()
+        showRequestFailure(error)
       }
     }
   }
@@ -461,7 +461,7 @@ private struct SubscribeItemView: View {
           return
         }
       } catch {
-        showRequestFailure()
+        showRequestFailure(error)
       }
     }
   }
@@ -476,7 +476,7 @@ private struct SubscribeItemView: View {
       } catch is CancellationError {
         return
       } catch {
-        showUnsubscribeFailure()
+        showUnsubscribeFailure(error)
       }
     }
   }
@@ -486,6 +486,14 @@ private struct SubscribeItemView: View {
       message: SubscriptionCancelConfirmation.failureMessage,
       type: .error
     )
+  }
+
+  private func showUnsubscribeFailure(_ error: Error) {
+    guard let message = (error as? APIError)?.untrustedRedirectMessage else {
+      showUnsubscribeFailure()
+      return
+    }
+    notificationManager.show(message: message, type: .error)
   }
 
   private func showActionFailure(_ action: String, detail: String?) {
@@ -498,6 +506,15 @@ private struct SubscribeItemView: View {
 
   private func showRequestFailure() {
     notificationManager.show(message: "订阅请求失败，请稍后重试。", type: .error)
+  }
+
+  /// 跳转被拒绝时要用户自己改服务器地址或反向代理，不能和普通失败一样压成“请稍后重试”。
+  private func showRequestFailure(_ error: Error) {
+    guard let message = (error as? APIError)?.untrustedRedirectMessage else {
+      showRequestFailure()
+      return
+    }
+    notificationManager.show(message: message, type: .error)
   }
 
   // 辅助格式化函数

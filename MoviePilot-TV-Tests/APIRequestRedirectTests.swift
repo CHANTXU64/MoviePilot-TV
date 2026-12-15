@@ -6,6 +6,7 @@ import XCTest
 
 /// 两条 API 通道（MoviePilot 主通道、Emby）只在自己的边界内跟随跳转：
 /// 读请求和已确认可重放的请求保留原方法/正文/凭据；写请求在 301/302 上不能重放；
+/// 在 GET 上会改变业务状态的端点（下载启停、跑整理服务、v2 订阅搜索/重置）也不能重发；
 /// 越界不跟随，并按拒绝原因给出不同的中文提示。
 @MainActor
 final class APIRequestRedirectTests: XCTestCase {
@@ -361,7 +362,7 @@ final class APIRequestRedirectTests: XCTestCase {
     } catch let error as APIError {
       XCTAssertEqual(
         error.localizedDescription,
-        "服务器要求重新提交这个写请求（https://redirect-tests.local/api/v1/dashboard/statistic），为避免重复操作已拒绝。请检查服务器地址或反向代理配置")
+        "服务器要求重新提交这个会修改数据的请求（https://redirect-tests.local/api/v1/dashboard/statistic），为避免重复操作已拒绝。请检查服务器地址或反向代理配置")
     }
     XCTAssertEqual(
       APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
@@ -390,7 +391,7 @@ final class APIRequestRedirectTests: XCTestCase {
     } catch let error as APIError {
       XCTAssertEqual(
         error.localizedDescription,
-        "服务器要求重新提交这个写请求（https://redirect-tests.local/api/v1/transfer/manual），为避免重复操作已拒绝。请检查服务器地址或反向代理配置")
+        "服务器要求重新提交这个会修改数据的请求（https://redirect-tests.local/api/v1/transfer/manual），为避免重复操作已拒绝。请检查服务器地址或反向代理配置")
     }
     let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
     XCTAssertEqual(requests.count, 1)
@@ -423,6 +424,280 @@ final class APIRequestRedirectTests: XCTestCase {
     let followed = try XCTUnwrap(requests.last)
     XCTAssertEqual(followed.httpMethod, "POST")
     XCTAssertNotNil(followed.httpBody)
+  }
+
+  // MARK: - GET 上带副作用的端点
+
+  /// 方法安全不等于请求无副作用：暂停/继续下载、跑整理服务都是 GET。301/302 会让客户端把
+  /// 可能已经执行过一次的请求换个地址再发，这类端点一律不跟。
+  func testStopDownloadRedirectIsRefusedInsteadOfReplayed() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.downloadControl = URL(
+        string: "https://redirect-tests.local/api/v1/download/stop/abc?hop=2")
+      $0.status = 301
+    }
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+
+    do {
+      _ = try await service.stopDownload(clientName: "qb", hash: "abc")
+      XCTFail("带副作用的 GET 不能在 301 上重放")
+    } catch let error as APIError {
+      XCTAssertEqual(
+        error.localizedDescription,
+        "服务器要求重新提交这个会修改数据的请求（https://redirect-tests.local/api/v1/download/stop/abc），为避免重复操作已拒绝。请检查服务器地址或反向代理配置")
+    }
+    let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+    XCTAssertEqual(requests.count, 1)
+    XCTAssertEqual(requests.first?.httpMethod, "GET")
+  }
+
+  /// 302 同理：`/system/runscheduler` 在服务端会真的跑一次整理服务。
+  func testRunschedulerRedirectIsRefused() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.runscheduler = URL(
+        string: "https://redirect-tests.local/api/v1/system/runscheduler?jobid=transfer&hop=2")
+    }
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+
+    do {
+      _ = try await service.runDownloadTransfer()
+      XCTFail("带副作用的 GET 不能在 302 上重放")
+    } catch let error as APIError {
+      XCTAssertEqual(
+        error.localizedDescription,
+        "服务器要求重新提交这个会修改数据的请求（https://redirect-tests.local/api/v1/system/runscheduler），为避免重复操作已拒绝。请检查服务器地址或反向代理配置")
+    }
+    XCTAssertEqual(
+      APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
+  }
+
+  /// 307/308 是服务器明确要求「到新地址重发」，和写请求一样照跟，方法仍是 GET。
+  func testMutationGet307KeepsGetMethod() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.downloadControl = URL(
+        string: "https://redirect-tests.local/api/v1/download/start/abc?hop=2")
+      $0.status = 307
+    }
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+
+    let result = try await service.startDownload(clientName: "qb", hash: "abc")
+
+    XCTAssertTrue(result.success)
+    let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+    XCTAssertEqual(requests.count, 2)
+    XCTAssertEqual(requests.map(\.httpMethod), ["GET", "GET"])
+  }
+
+  /// 普通读取请求的 301 不受影响，仍然在这个边界内跟随。
+  func testReadGetFollows301Redirect() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.statistic = URL(string: "https://redirect-tests.local/api/v1/dashboard/statistic?hop=2")
+      $0.status = 301
+    }
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+
+    let statistic = try await service.fetchStatistic()
+
+    XCTAssertEqual(statistic.movie_count, 3)
+    let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+    XCTAssertEqual(requests.count, 2)
+    XCTAssertEqual(requests.last?.httpMethod, "GET")
+  }
+
+  /// v2 的订阅搜索与重置是 GET（v3 是 POST，本来就走写请求规则）。
+  func testV2SubscriptionMaintenanceRedirectIsRefused() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.subscriptionMaintenance = URL(
+        string: "https://redirect-tests.local/api/v1/subscribe/search/7?hop=2")
+    }
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+    service.settings = GlobalSettings(BACKEND_VERSION: "v2.13.14")
+
+    do {
+      _ = try await service.searchSubscription(id: 7)
+      XCTFail("v2 的订阅搜索是 GET，不能在 301 上重放")
+    } catch let error as APIError {
+      XCTAssertEqual(
+        error.localizedDescription,
+        "服务器要求重新提交这个会修改数据的请求（https://redirect-tests.local/api/v1/subscribe/search/7），为避免重复操作已拒绝。请检查服务器地址或反向代理配置")
+    }
+    let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+    XCTAssertEqual(requests.count, 1)
+    XCTAssertEqual(requests.first?.httpMethod, "GET", "v2 的订阅维护接口必须是 GET")
+  }
+
+  /// v2 的订阅重置同样不能重放（302）。
+  func testV2SubscriptionResetRedirectIsRefused() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.subscriptionMaintenance = URL(
+        string: "https://redirect-tests.local/api/v1/subscribe/reset/7?hop=2")
+    }
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+    service.settings = GlobalSettings(BACKEND_VERSION: "v2.13.14")
+
+    do {
+      _ = try await service.resetSubscription(id: 7)
+      XCTFail("v2 的订阅重置是 GET，不能在 302 上重放")
+    } catch let error as APIError {
+      XCTAssertEqual(
+        error.localizedDescription,
+        "服务器要求重新提交这个会修改数据的请求（https://redirect-tests.local/api/v1/subscribe/reset/7），为避免重复操作已拒绝。请检查服务器地址或反向代理配置")
+    }
+    XCTAssertEqual(
+      APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
+  }
+
+  /// 308 是服务器明确要求保留方法重发，与写请求一样照跟。
+  func testMutationGet308IsFollowed() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.downloadControl = URL(
+        string: "https://redirect-tests.local/api/v1/download/start/abc?hop=2")
+      $0.status = 308
+    }
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+
+    let result = try await service.startDownload(clientName: "qb", hash: "abc")
+
+    XCTAssertTrue(result.success)
+    let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+    XCTAssertEqual(requests.count, 2)
+    XCTAssertEqual(requests.map(\.httpMethod), ["GET", "GET"])
+  }
+
+  /// 303 是「已经处理过，去别处取结果」：换到别的端点就跟随，只有指回同一路径才算重放。
+  func testMutationGet303ToAnotherEndpointIsFollowed() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.runscheduler = URL(string: "https://redirect-tests.local/api/v1/system/global?hop=2")
+      $0.status = 303
+    }
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+
+    let result = try await service.runDownloadTransfer()
+
+    XCTAssertTrue(result.success)
+    let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+    XCTAssertEqual(requests.count, 2)
+    XCTAssertEqual(requests.map(\.httpMethod), ["GET", "GET"])
+  }
+
+  /// 指回同一路径的 303 等于再执行一次同一个动作，必须拒绝。
+  func testMutationGet303BackToSamePathIsRefused() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.downloadControl = URL(
+        string: "https://redirect-tests.local/api/v1/download/stop/abc?hop=2")
+      $0.status = 303
+    }
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+
+    do {
+      _ = try await service.stopDownload(clientName: "qb", hash: "abc")
+      XCTFail("自指 303 就是重放")
+    } catch let error as APIError {
+      XCTAssertEqual(
+        error.localizedDescription,
+        "服务器要求重新提交这个会修改数据的请求（https://redirect-tests.local/api/v1/download/stop/abc），为避免重复操作已拒绝。请检查服务器地址或反向代理配置")
+    }
+    XCTAssertEqual(
+      APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
+  }
+
+  /// v3 的订阅搜索是 POST：303 转成 GET 后这次写请求已经结束，后续 301/302 只是取结果，不能误拒。
+  func testPostThen303Then301IsFollowed() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.subscriptionMaintenance = URL(
+        string: "https://redirect-tests.local/api/v1/subscribe/result/7?hop=2")
+      $0.status = 303
+      $0.secondHopStatus = 301
+      $0.secondHopTarget = URL(
+        string: "https://redirect-tests.local/api/v1/subscribe/result/7?hop=3")
+    }
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+
+    let accepted = try await service.searchSubscription(id: 7)
+
+    XCTAssertTrue(accepted)
+    let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+    XCTAssertEqual(requests.map(\.httpMethod), ["POST", "GET", "GET"])
+  }
+
+  /// v3 的订阅搜索/重置是 POST，但后端还留着 GET 兼容路由：303 指回同一路径转成 GET 就是再执行一次。
+  func testPost303BackToSamePathIsRefused() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.subscriptionMaintenance = URL(
+        string: "https://redirect-tests.local/api/v1/subscribe/search/7?hop=2")
+      $0.status = 303
+    }
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+
+    do {
+      _ = try await service.searchSubscription(id: 7)
+      XCTFail("303 指回同路径会把 POST 转成 GET 再执行一次")
+    } catch let error as APIError {
+      XCTAssertEqual(
+        error.localizedDescription,
+        "服务器要求重新提交这个会修改数据的请求（https://redirect-tests.local/api/v1/subscribe/search/7），为避免重复操作已拒绝。请检查服务器地址或反向代理配置")
+    }
+    let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+    XCTAssertEqual(requests.count, 1)
+    XCTAssertEqual(requests.first?.httpMethod, "POST")
+  }
+
+  /// 303 去别处之后又被指回最初那个写端点，同样是重放。
+  func testMutationGet303ThenBackToOriginalEndpointIsRefused() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.runscheduler = URL(string: "https://redirect-tests.local/api/v1/system/global?hop=2")
+      $0.status = 303
+      $0.secondHopStatus = 301
+      $0.secondHopTarget = URL(
+        string: "https://redirect-tests.local/api/v1/system/runscheduler?jobid=transfer&hop=3")
+    }
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+
+    do {
+      _ = try await service.runDownloadTransfer()
+      XCTFail("再回到最初写端点等于第二次执行")
+    } catch let error as APIError {
+      XCTAssertEqual(
+        error.localizedDescription,
+        "服务器要求重新提交这个会修改数据的请求（https://redirect-tests.local/api/v1/system/runscheduler），为避免重复操作已拒绝。请检查服务器地址或反向代理配置")
+    }
+    XCTAssertEqual(
+      APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 2)
+  }
+
+  /// 边界判定优先于写语义：跳到别的服务器仍按“改服务器地址”提示，不能说成重复提交。
+  func testMutationGetCrossHostRedirectKeepsDifferentOriginRefusal() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.downloadControl = URL(
+        string: "https://redirect-elsewhere.local/api/v1/download/stop/abc")
+    }
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+
+    do {
+      _ = try await service.stopDownload(clientName: "qb", hash: "abc")
+      XCTFail("跨主机跳转不能跟随")
+    } catch let error as APIError {
+      XCTAssertEqual(
+        error.localizedDescription,
+        "服务器要求跳转到其他地址（https://redirect-elsewhere.local），已拒绝。如果这就是你的服务器地址，请改成它后重试")
+    }
+    XCTAssertEqual(
+      APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
   }
 
   /// 媒体服务器配置了反代前缀时，同源跳转也不能离开这个前缀；根路径部署仍只看同源。
@@ -988,6 +1263,22 @@ final class APIRequestRedirectTests: XCTestCase {
     }
   }
 
+  /// 已登录会话，供需要真实入口的用例使用；用完必须 `clearSession`，避免影响其它用例。
+  private func makeAuthorizedService() -> APIService {
+    let service = makeService()
+    service.replaceSessionForTesting(
+      baseURL: "https://redirect-tests.local",
+      token: "session-token",
+      currentUser: makeToken()
+    )
+    return service
+  }
+
+  private func clearSession(_ service: APIService) {
+    service.replaceSessionForTesting(
+      baseURL: "https://redirect-tests.local", token: nil, currentUser: nil)
+  }
+
   private func query(of request: URLRequest, name: String = "hop") -> String? {
     guard let url = request.url else { return nil }
     return URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
@@ -1063,6 +1354,10 @@ private final class APIRequestRedirectURLProtocol: URLProtocol, @unchecked Senda
     var currentUser: URL?
     var currentUserStatus: Int?
     var embyPlaybackInfo: [String: URL] = [:]
+    /// GET 上带副作用的端点：暂停/继续下载、跑整理服务、v2 的订阅搜索与重置。
+    var downloadControl: URL?
+    var runscheduler: URL?
+    var subscriptionMaintenance: URL?
     var status = 302
     var setCookie: String?
     var secondHopStatus: Int?
@@ -1215,6 +1510,72 @@ private final class APIRequestRedirectURLProtocol: URLProtocol, @unchecked Senda
             data: Data(#"{"success":true}"#.utf8))
         } else if let target = redirects.manualTransfer {
           redirect(to: target)
+        } else {
+          respond(
+            statusCode: 200, contentType: "application/json",
+            data: Data(#"{"success":true}"#.utf8))
+        }
+      case let path where path.hasPrefix("/api/v1/download/start/")
+        || path.hasPrefix("/api/v1/download/stop/"):
+        if query(url, "hop") == "2" {
+          respond(
+            statusCode: 200, contentType: "application/json",
+            data: Data(#"{"success":true}"#.utf8))
+        } else if let target = redirects.downloadControl {
+          redirect(to: target)
+        } else {
+          respond(
+            statusCode: 200, contentType: "application/json",
+            data: Data(#"{"success":true}"#.utf8))
+        }
+      case "/api/v1/system/runscheduler":
+        if query(url, "hop") == "2" {
+          respond(
+            statusCode: 200, contentType: "application/json",
+            data: Data(#"{"success":true}"#.utf8))
+        } else if let target = redirects.runscheduler {
+          redirect(to: target)
+        } else {
+          respond(
+            statusCode: 200, contentType: "application/json",
+            data: Data(#"{"success":true}"#.utf8))
+        }
+      case let path where path.hasPrefix("/api/v1/subscribe/search/")
+        || path.hasPrefix("/api/v1/subscribe/reset/"):
+        if query(url, "hop") == "3" {
+          respond(
+            statusCode: 200, contentType: "application/json",
+            data: Data(#"{"success":true}"#.utf8))
+        } else if query(url, "hop") == "2" {
+          if let status = redirects.secondHopStatus, let target = redirects.secondHopTarget {
+            redirect(to: target, status: status)
+          } else {
+            respond(
+              statusCode: 200, contentType: "application/json",
+              data: Data(#"{"success":true}"#.utf8))
+          }
+        } else if let target = redirects.subscriptionMaintenance {
+          redirect(to: target)
+        } else {
+          respond(
+            statusCode: 200, contentType: "application/json",
+            data: Data(#"{"success":true}"#.utf8))
+        }
+      case "/api/v1/system/global":
+        if query(url, "hop") == "2", let status = redirects.secondHopStatus,
+          let target = redirects.secondHopTarget
+        {
+          redirect(to: target, status: status)
+        } else {
+          respond(
+            statusCode: 200, contentType: "application/json",
+            data: Data(#"{"success":true}"#.utf8))
+        }
+      case let path where path.hasPrefix("/api/v1/subscribe/result/"):
+        if query(url, "hop") == "2", let status = redirects.secondHopStatus,
+          let target = redirects.secondHopTarget
+        {
+          redirect(to: target, status: status)
         } else {
           respond(
             statusCode: 200, contentType: "application/json",

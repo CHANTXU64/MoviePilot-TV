@@ -165,7 +165,7 @@ class AddDownloadViewModel: ObservableObject {
       return
     } catch {
       Logger.error("Failed to add download: \(error)")
-      errorMessage = "暂时无法添加下载，请稍后重试。"
+      errorMessage = APIError.failureText(error, fallback: "暂时无法添加下载，请稍后重试。")
     }
   }
 }

@@ -248,7 +248,11 @@ class SubscriptionHandler: ObservableObject {
       guard activeForkOperation == operationID else { return nil }
       Logger.error("Failed to fork subscription: \(error)")
       let title = share.displayTitle ?? "该订阅"
-      forkErrorMessage = "暂时无法复用订阅《\(title)》，请稍后重试。"
+      if let message = (error as? APIError)?.untrustedRedirectMessage {
+        forkErrorMessage = "暂时无法复用订阅《\(title)》：\(message)"
+      } else {
+        forkErrorMessage = "暂时无法复用订阅《\(title)》，请稍后重试。"
+      }
       return nil
     }
   }

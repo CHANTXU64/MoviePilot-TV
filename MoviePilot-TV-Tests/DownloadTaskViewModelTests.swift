@@ -1022,6 +1022,20 @@ final class DownloadTaskViewModelTests: XCTestCase {
     XCTAssertEqual(service.sessionScope.episodeTrial.deletedDownloadsForTesting, [], "没删成不通知试看")
   }
 
+  /// 跳转被拒绝时要提示服务器地址或反向代理，不能压成“请稍后重试”；其他失败保持原文案。
+  func testRedirectRefusalKeepsActionableFailureMessage() {
+    let refusal = APIError.untrustedRedirect(
+      .writeReplayRefused(location: "https://download-tests.local/api/v1/download/stop/h1"))
+
+    XCTAssertEqual(
+      DownloadTaskViewModel.failureMessage(refusal, fallback: "暂停下载失败，请稍后重试。"),
+      refusal.localizedDescription)
+    XCTAssertEqual(
+      DownloadTaskViewModel.failureMessage(
+        APIError.networkError(URLError(.timedOut)), fallback: "暂停下载失败，请稍后重试。"),
+      "暂停下载失败，请稍后重试。")
+  }
+
   func testEmptyActionResponseRemainsCompatibleSuccess() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(DownloadTaskURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(DownloadTaskURLProtocol.self) }

@@ -279,7 +279,7 @@ class DownloadTaskViewModel: ObservableObject {
     } catch is CancellationError {
       return false
     } catch {
-      errorMessage = "暂停下载失败，请稍后重试。"
+      errorMessage = Self.failureMessage(error, fallback: "暂停下载失败，请稍后重试。")
       Logger.error("Error stopping download: \(error)")
       return false
     }
@@ -300,7 +300,7 @@ class DownloadTaskViewModel: ObservableObject {
     } catch is CancellationError {
       return false
     } catch {
-      errorMessage = "启动下载失败，请稍后重试。"
+      errorMessage = Self.failureMessage(error, fallback: "启动下载失败，请稍后重试。")
       Logger.error("Error starting download: \(error)")
       return false
     }
@@ -329,8 +329,13 @@ class DownloadTaskViewModel: ObservableObject {
     } catch is CancellationError {
       return
     } catch {
-      errorMessage = "删除下载失败，请稍后重试。"
+      errorMessage = Self.failureMessage(error, fallback: "删除下载失败，请稍后重试。")
       Logger.error("Error deleting download: \(error)")
     }
+  }
+
+  /// 跳转被拒绝时要用户自己改服务器地址或反向代理，不能和普通失败一样压成“请稍后重试”。
+  nonisolated static func failureMessage(_ error: Error, fallback: String) -> String {
+    APIError.failureText(error, fallback: fallback)
   }
 }

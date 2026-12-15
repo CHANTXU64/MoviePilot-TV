@@ -578,10 +578,11 @@ class ReorganizeViewModel: ObservableObject {
       return false
     } catch {
       Logger.error("Failed to reorganize: \(error)")
+      let refusal = (error as? APIError)?.untrustedRedirectMessage
       errorMessage =
         acceptedCount > 0
-        ? "部分文件已提交整理，其余失败，请重试。"
-        : "整理没有开始，请稍后重试。"
+        ? "部分文件已提交整理，其余失败，请重试。" + (refusal.map { "失败原因：\($0)" } ?? "")
+        : (refusal ?? "整理没有开始，请稍后重试。")
       return false
     }
   }

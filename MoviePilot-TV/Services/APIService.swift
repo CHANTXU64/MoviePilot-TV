@@ -64,7 +64,7 @@ extension APIError: LocalizedError {
     case .insecureDowngrade(let origin):
       return "服务器要求把连接降级为 http（\(origin)），已拒绝。请检查服务器地址或反向代理配置"
     case .writeReplayRefused(let location):
-      return "服务器要求重新提交这个写请求（\(location)），为避免重复操作已拒绝。请检查服务器地址或反向代理配置"
+      return "服务器要求重新提交这个会修改数据的请求（\(location)），为避免重复操作已拒绝。请检查服务器地址或反向代理配置"
     case .nonAPIPath(let location):
       return "服务器把这个请求重定向到了别的路径（\(location)），请检查服务器地址是否缺少反向代理前缀"
     case .differentOrigin(let origin):
@@ -72,6 +72,21 @@ extension APIError: LocalizedError {
     case .unknown:
       return "服务器要求跳转到其他地址，请把服务器地址改成跳转后的地址后重试"
     }
+  }
+}
+
+extension APIError {
+  /// 跳转被拒绝是需要用户改服务器地址或反向代理的终态，界面不能把它压成“请稍后重试”。
+  /// 只在确实是这个原因时返回文案，其余错误仍由调用方给通用提示。
+  var untrustedRedirectMessage: String? {
+    guard case .untrustedRedirect = self else { return nil }
+    return localizedDescription
+  }
+
+  /// 用户可见的失败文案：跳转被拒绝时给需要改服务器地址或反向代理的原文，
+  /// 其余错误用调用方的兜底提示。
+  static func failureText(_ error: Error, fallback: String) -> String {
+    (error as? APIError)?.untrustedRedirectMessage ?? fallback
   }
 }
 
@@ -1376,7 +1391,8 @@ class APIService: ObservableObject {
     body: Data? = nil,
     isForm: Bool = false,
     timeoutInterval: TimeInterval? = nil,
-    allowsWriteReplayOn301And302: Bool = false
+    allowsWriteReplayOn301And302: Bool = false,
+    mutatesOnGET: Bool = false
   ) async throws -> Data {
     let lease = currentLease()
     do {
@@ -1387,6 +1403,7 @@ class APIService: ObservableObject {
         isForm: isForm,
         timeoutInterval: timeoutInterval,
         allowsWriteReplayOn301And302: allowsWriteReplayOn301And302,
+        mutatesOnGET: mutatesOnGET,
         lease: lease,
         requireCurrentLease: true
       )
@@ -1636,6 +1653,7 @@ class APIService: ObservableObject {
     isForm: Bool,
     timeoutInterval: TimeInterval? = nil,
     allowsWriteReplayOn301And302: Bool = false,
+    mutatesOnGET: Bool = false,
     lease: APIServiceSessionLease,
     requireCurrentLease: Bool
   ) async throws -> Data {
@@ -1652,7 +1670,8 @@ class APIService: ObservableObject {
       request,
       lease: lease,
       requireCurrentLease: requireCurrentLease,
-      allowsWriteReplayOn301And302: allowsWriteReplayOn301And302
+      allowsWriteReplayOn301And302: allowsWriteReplayOn301And302,
+      mutatesOnGET: mutatesOnGET
     )
     if requireCurrentLease { try validate(lease) }
     if let httpResponse = response as? HTTPURLResponse {
@@ -1726,11 +1745,13 @@ class APIService: ObservableObject {
     _ request: URLRequest,
     lease: APIServiceSessionLease,
     requireCurrentLease: Bool,
-    allowsWriteReplayOn301And302: Bool
+    allowsWriteReplayOn301And302: Bool,
+    mutatesOnGET: Bool
   ) async throws -> (Data, URLResponse) {
     let redirect = redirectDelegate(
       for: request, lease: lease,
-      allowsWriteReplayOn301And302: allowsWriteReplayOn301And302)
+      allowsWriteReplayOn301And302: allowsWriteReplayOn301And302,
+      mutatesOnGET: mutatesOnGET)
     let result: (Data, URLResponse)
     do {
       result = try await lease.runtime.transport.data(for: request, delegate: redirect)
@@ -1758,7 +1779,8 @@ class APIService: ObservableObject {
   private func redirectDelegate(
     for request: URLRequest,
     lease: APIServiceSessionLease,
-    allowsWriteReplayOn301And302: Bool
+    allowsWriteReplayOn301And302: Bool,
+    mutatesOnGET: Bool
   ) -> RequestRedirectDelegate {
     RequestRedirectDelegate(
       template: request,
@@ -1775,7 +1797,8 @@ class APIService: ObservableObject {
       onRedirectResponse: { [vault = lease.runtime.cookieVault] response, source in
         vault.update(from: response, for: source)
       },
-      allowsWriteReplayOn301And302: allowsWriteReplayOn301And302
+      allowsWriteReplayOn301And302: allowsWriteReplayOn301And302,
+      mutatesOnGET: mutatesOnGET
     )
   }
 
@@ -3184,7 +3207,8 @@ class APIService: ObservableObject {
   ///   这个服务正在运行时这次跳过，照样回复成功。
   func runDownloadTransfer() async throws -> (success: Bool, message: String?) {
     let endpoint = try buildEndpoint(path: "/system/runscheduler", params: ["jobid": "transfer"])
-    let data = try await makeRequest(endpoint: endpoint)
+    // 后端是 GET，但会真的跑一次服务：301/302/303 不能重发。
+    let data = try await makeRequest(endpoint: endpoint, mutatesOnGET: true)
     return try decodeActionResponseSync(from: data)
   }
 
@@ -3195,7 +3219,7 @@ class APIService: ObservableObject {
     success: Bool, message: String?
   ) {
     let endpoint = try buildEndpoint(path: "/download/stop/\(hash)", params: ["name": clientName])
-    let data = try await makeRequest(endpoint: endpoint, method: "GET")
+    let data = try await makeRequest(endpoint: endpoint, method: "GET", mutatesOnGET: true)
     return try decodeActionResponseSync(from: data)
   }
 
@@ -3206,7 +3230,7 @@ class APIService: ObservableObject {
     success: Bool, message: String?
   ) {
     let endpoint = try buildEndpoint(path: "/download/start/\(hash)", params: ["name": clientName])
-    let data = try await makeRequest(endpoint: endpoint, method: "GET")
+    let data = try await makeRequest(endpoint: endpoint, method: "GET", mutatesOnGET: true)
     return try decodeActionResponseSync(from: data)
   }
 
@@ -3523,7 +3547,7 @@ class APIService: ObservableObject {
     request.setValue("zh-CN", forHTTPHeaderField: "X-MoviePilot-Locale")
     request.setValue("zh-CN", forHTTPHeaderField: "Accept-Language")
     let redirect = redirectDelegate(
-      for: request, lease: lease, allowsWriteReplayOn301And302: false)
+      for: request, lease: lease, allowsWriteReplayOn301And302: false, mutatesOnGET: false)
     let bytes: URLSession.AsyncBytes
     let response: URLResponse
     do {
@@ -4698,9 +4722,11 @@ class APIService: ObservableObject {
   /// - 对应前端: MoviePilot-Frontend/src/components/cards/SubscribeCard.vue (searchSubscribe)
   /// - 应用场景: 用户在订阅列表手动点击“搜索”按钮，强制后端立即针对该条目执行一次资源检索。
   func searchSubscription(id: Int) async throws -> Bool {
+    // v2 这个接口是 GET；v3 是 POST（本来就走写请求规则），标记对两版都成立。
     let data = try await makeRequest(
       endpoint: "/subscribe/search/\(id)",
-      method: backendEndpoints.subscriptionMaintenanceMethod
+      method: backendEndpoints.subscriptionMaintenanceMethod,
+      mutatesOnGET: true
     )
     let success = try decodeStrictActionResponseSync(from: data).success
     if success {
@@ -4717,7 +4743,8 @@ class APIService: ObservableObject {
   ) {
     let data = try await makeRequest(
       endpoint: "/subscribe/reset/\(id)",
-      method: backendEndpoints.subscriptionMaintenanceMethod
+      method: backendEndpoints.subscriptionMaintenanceMethod,
+      mutatesOnGET: true
     )
     let result = try decodeStrictActionResponseSync(from: data)
     if result.success {
