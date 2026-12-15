@@ -2270,16 +2270,15 @@ class MediaDetailViewModel: ObservableObject {
   {
     let coordinator = apiService.sessionScope.playbackCoordinator
     do {
-      let servers = try await apiService.fetchCachedMediaServers()
-      guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot),
-        servers.contains(where: \.supportsInAppPlayback)
+      let catalog = try await coordinator.playbackServerCatalog()
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot), catalog.hasPlayableServer
       else { return nil }
       if detail.type == "电视剧" { episodePlayback = EpisodePlaybackSource(libraryItem: libraryRef) }
       guard let libraryRef else { return nil }
       // 入库条目可能属于不能在应用内播放的服务器，ID 也可能和别的服务器撞号：需要时在可播放的服务器上按外部编号找到它。
       let expected = LibraryItemExpectation(media: detail)
-      let target = await coordinator.locateLibraryItem(
-        libraryRef.itemID, expected: expected, in: servers, preferredServer: libraryRef.server)
+      let target = try await coordinator.locateLibraryItem(
+        libraryRef.itemID, expected: expected, preferredServer: libraryRef.server, catalog: catalog)
       guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return nil }
       return .some(target)
     } catch is CancellationError {
@@ -2395,11 +2394,24 @@ class MediaDetailViewModel: ObservableObject {
     // 这次判断里每个只读一次，和集索引共用（见 `seriesContinuation`）。
     let tmdbContext = MediaDetailEpisodeSeasons.tmdbID(for: detail) != nil ? context : nil
     var continuation: EpisodeResolver.SeriesContinuationRead?
+    var prefetched: (lists: ContinuationSeasons, reads: SeasonListReads)?
+    defer { prefetched?.reads.finish() }
     if let tmdbContext {
-      continuation = await coordinator.seriesContinuation(tmdbContext, forceRefresh: forceRefresh)
+      continuation = await coordinator.seriesContinuation(tmdbContext, forceRefresh: forceRefresh) { progress, moviePilot in
+        prefetched?.reads.finish()
+        let lists = await self.moviePilotSeasonCatalog(tmdbID: tmdbContext.tmdbID, reads: moviePilot)
+        guard isCurrent() else { return }
+        if let catalog = lists.catalog, self.episodeSeasons != catalog { self.episodeSeasons = catalog }
+        let reads = SeasonListReads(budget: Self.continuationSeasonReadLimit) { number in
+          let list = (try? await moviePilot.seasonList(EpisodeListKey(episodeGroup: nil, season: number))) ?? []
+          return list.isEmpty ? nil : SeriesContinuation.Season(number: number, episodes: MoviePilotEpisode.list(list, season: number))
+        }
+        reads.start(
+          SeriesContinuation.seasonsToReadFirst(upNext: progress.upNext, lastWatched: progress.lastWatched, known: lists.known)
+            .filter(lists.known.contains))
+        prefetched = (lists, reads)
+      }
     }
-    let lookupsTask = continuation?.lookups
-    defer { lookupsTask?.cancel() }
     let read = tmdbContext == nil ? await coordinator.seriesProgress(for: target, context: context) : continuation?.progress
     guard let progress = read, isCurrent() else { return }
     let latestSeason = progress.latestSeason.map { EpisodeRowHint(season: $0) }
@@ -2429,7 +2441,7 @@ class MediaDetailViewModel: ObservableObject {
     }
 
     // 详情页不是 TMDB 来源（豆瓣、Bangumi）：没有集列表可对（集列表行也不显示），按服务器的观看记录播，写服务器上的集号。
-    guard let context = tmdbContext, let moviePilot = continuation?.reads else {
+    guard let context = tmdbContext else {
       if let upNext = progress.upNext {
         let file = upNext.episode
         playServerFile(
@@ -2440,29 +2452,10 @@ class MediaDetailViewModel: ObservableObject {
       }
       return
     }
-    let lists = await moviePilotSeasonCatalog(tmdbID: context.tmdbID, reads: moviePilot)
-    guard isCurrent() else { return }
-    if let catalog = lists.catalog, episodeSeasons != catalog { episodeSeasons = catalog }
-    // 集列表按需读：先读眼下用得到的几季（和集索引同时读），每读到一季就判断一次，判断说还要别的季再补读
-    // （见 `SeriesContinuation.decide`），不等不相关的季。一次最多读 `continuationSeasonReadLimit` 季，超过的当成没读到。
-    let reads = SeasonListReads(budget: Self.continuationSeasonReadLimit) { number in
-      let list = (try? await moviePilot.seasonList(EpisodeListKey(episodeGroup: nil, season: number))) ?? []
-      return list.isEmpty ? nil : SeriesContinuation.Season(number: number, episodes: MoviePilotEpisode.list(list, season: number))
-    }
-    defer { reads.finish() }
+    guard let loaded = continuation?.lookups, let (lists, reads) = prefetched else { return }
+    // 先读眼下用得到的几季（和集索引同时读），判断需要更多再补读，不等不相关的季。
     var unread = Set(lists.known)
     let anchor = SeriesContinuation.anchorSeason(upNext: progress.upNext, lastWatched: progress.lastWatched, known: lists.known)
-    reads.start(
-      SeriesContinuation.seasonsToReadFirst(upNext: progress.upNext, lastWatched: progress.lastWatched, known: lists.known)
-        .filter(unread.contains))
-    // 读不到服务器配置时当成集索引读不到（不是服务器上没有这些集）。
-    let lookups = await withTaskCancellationHandler {
-      await lookupsTask?.value
-    } onCancel: {
-      lookupsTask?.cancel()
-    }
-    let loaded = (lookups ?? nil) ?? [.failed(server: progress.serverName, message: "没能读取媒体服务器配置")]
-    guard isCurrent() else { return }
     var choice: SeriesContinuation.Choice?
     deciding: while true {
       unread.subtract(reads.finished)
@@ -2549,10 +2542,12 @@ class MediaDetailViewModel: ObservableObject {
   /// 几百个请求。剧的季数在这以内时，最坏也只是和全部读完一样。
   static let continuationSeasonReadLimit = 20
 
+  private typealias ContinuationSeasons = (known: [Int], catalogComplete: Bool, catalog: [TmdbSeason]?)
+
   /// MoviePilot 集列表（默认顺序）应有的季：季号取 MoviePilot 给的全部季（含新出的季和特别篇，和集索引用的一样），
   /// 并上详情里的季（`known`，不含一集都还没有的季）；季列表本身没读到时 `catalogComplete` 为 false。
   private func moviePilotSeasonCatalog(tmdbID: Int, reads: MoviePilotReads) async
-    -> (known: [Int], catalogComplete: Bool, catalog: [TmdbSeason]?)
+    -> ContinuationSeasons
   {
     let media = MediaInfo(
       tmdb_id: tmdbID, source: "themoviedb", media_id: String(tmdbID), title: detail.title, type: "电视剧",

@@ -4,11 +4,12 @@ import Foundation
 /// 各类服务器（目前是 Emby）各自实现；新增类型时实现这个协议和 `MediaServerConnector`，并在 `MediaServerAdapters` 登记。
 /// 能管理媒体库的连接再实现 `MediaLibraryManaging`（播放本身不需要这个能力）。
 protocol MediaServerConnection: Sendable {
+  /// 连接实例的不透明身份。依赖这条连接读到的集索引不能跨重连共用。
+  var cacheIdentity: UUID { get }
   /// MoviePilot 里这台服务器的配置名称
   var serverName: String { get }
-  /// 建立连接时用的配置和 MoviePilot 用户名；任一项变了就不再沿用这个连接。
-  var config: MediaServerConnectionConfig { get }
-  var preferredUserName: String? { get }
+  /// 建立连接时已知的能力，给协调器、详情页和首页判断这条连接能做什么。
+  var capabilities: ConnectionCapabilities { get }
   /// 服务器地址和服务器上的用户：上报队列用它们区分条目。
   var reportingServer: URL { get }
   var userID: String { get }
@@ -29,10 +30,56 @@ protocol MediaServerConnection: Sendable {
     _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool,
     tracks: PlaybackTrackIndices
   ) async throws
-  /// 写回观看进度（续播点、已看完、最后播放时间）。
-  func saveWatchProgress(_ progress: WatchProgress) async throws
+  /// 结束一次播放的写入：先上报停止，再写回观看进度（续播点、已看完、最后播放时间）。
+  /// 顺序和请求由连接决定，各步失败只记日志，不打断上报队列。
+  /// 经 MoviePilot 的连接借 MoviePilot 登录凭据，可能分多个请求发送：每步请求前须按自己所属的会话校验，
+  /// 换账号后旧会话不能借新账号凭据续发请求。Emby 直连用自己的密钥、不经过 MoviePilot 凭据，不需要逐步校验。
+  func finish(_ ending: PlaybackEnd) async
+  /// 只写回观看进度，不结束播放（App 退到后台）。
+  func saveProgress(_ stream: PreparedStream, progress: WatchProgress) async
   /// 拖动预览图的图集地址（如 Jellyfin trickplay）；服务器没有时为 nil。
   func trickplayTileURL(itemID: String, width: Int, index: Int, mediaSourceID: String) -> URL?
+}
+
+/// 离开条目时一次冻结。停止位置属于当前流，写回进度可能仍保护着另一版本的续播点。
+struct PlaybackEnd: Sendable {
+  let stream: PreparedStream
+  let positionSeconds: Double
+  let progress: WatchProgress
+  let tracks: PlaybackTrackIndices
+}
+
+/// 连接级能力：建立连接时已知，给协调器、详情页和首页用。
+/// 能用“数据为空”表达的（章节、多版本、轨道等）不加能力位，只有影响既有方法语义的开关才用。
+nonisolated struct ConnectionCapabilities: OptionSet, Equatable, Sendable {
+  let rawValue: Int
+
+  init(rawValue: Int) { self.rawValue = rawValue }
+
+  /// 服务器给的集条目带可靠的单集身份（TMDB 单集编号），能据此确认一集对应哪份文件。
+  static let reliableEpisodeIdentity = ConnectionCapabilities(rawValue: 1 << 0)
+  /// 支持按外部编号（TMDB / IMDb / TVDB）搜索条目。
+  static let externalIDSearch = ConnectionCapabilities(rawValue: 1 << 1)
+  /// 支持一次读多个条目。
+  static let batchItemLookup = ConnectionCapabilities(rawValue: 1 << 2)
+
+  /// Emby 直连全开。
+  static let all: ConnectionCapabilities = [.reliableEpisodeIdentity, .externalIDSearch, .batchItemLookup]
+}
+
+/// 流级能力：放在 `PreparedStream` 上，给 `PlaybackSession` 决定这次播放要不要上报、写回。
+nonisolated struct StreamCapabilities: OptionSet, Equatable, Sendable {
+  let rawValue: Int
+
+  init(rawValue: Int) { self.rawValue = rawValue }
+
+  /// 上报播放状态（开始、进度、暂停、停止、切轨）。
+  static let reportsSession = StreamCapabilities(rawValue: 1 << 0)
+  /// 写回观看进度（续播点、已看完）。
+  static let writesProgress = StreamCapabilities(rawValue: 1 << 1)
+
+  /// Emby 直连全开。
+  static let all: StreamCapabilities = [.reportsSession, .writesProgress]
 }
 
 /// 能管理媒体库的服务器连接：列媒体库、读媒体库配置、叫服务器刷新。播放本身不依赖这些能力，
@@ -182,6 +229,8 @@ struct PreparedStream: Sendable {
   /// 首选路由不可用时可以再试的路由；现在恒为空。
   let fallbacks: [PlaybackRoute]
   var versionPreference: PlaybackVersionPolicy.Preference = .automatic
+  /// 这条流的写入能力，见 `StreamCapabilities`。Emby 直连全开。
+  let capabilities: StreamCapabilities
 
   var allRoutes: [PlaybackRoute] { [primary] + fallbacks }
 

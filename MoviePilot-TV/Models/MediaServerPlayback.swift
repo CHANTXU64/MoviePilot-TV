@@ -123,7 +123,7 @@ nonisolated enum PlaybackLog {
   }
 }
 
-/// 应用内播放入口的统一判断，首页和详情页共用；单台服务器能否播放见 `MediaServerConf.supportsInAppPlayback`。
+/// 应用内播放入口的统一判断，首页和详情页共用；单台服务器能否播放只看服务器目录摘要（`PlaybackServerPool.catalog`）。
 nonisolated enum InAppPlaybackAvailability {
   /// 应用内播放从 MoviePilot v3.2.6 起开放：按集播放依赖这个版本起季集列表返回的 TMDB 单集 ID，
   /// 入库查询返回条目所属服务器也从这个版本起才有。

@@ -61,6 +61,8 @@ final class PlaybackSession: Identifiable {
   private var progressTask: Task<Void, Never>?
   /// 开始、进度、停止和观看进度写回都排进协调器的队列，按顺序发送，见 `PlaybackReporter`。
   private let reporter: PlaybackReporter
+  /// 所属播放会话的作用域（随上报队列绑定）：换账号或登出后立刻停止上报、写回和事件处理。
+  private var scope: PlaybackScope { reporter.scope }
   private let trackStore: TrackMemoryStore
   private let versionStore: PlaybackVersionStore
   private var currentFile: ServerFileRef { ServerFileRef(server: connection.serverName, itemID: item.id) }
@@ -142,7 +144,7 @@ final class PlaybackSession: Identifiable {
 
   /// 起播当前条目：播放界面出现时，以及换条目后各调用一次。
   func start() {
-    guard !isStopped, !isItemLoaded else { return }
+    guard !isStopped, !isItemLoaded, scope.canContinue else { return }
     let player = makePlayer()
     if playerObservation == nil { observe(player) }
     PlaybackEngineLog.attach(self)
@@ -275,25 +277,27 @@ final class PlaybackSession: Identifiable {
     guard isItemLoaded else { return nil }
     isItemLoaded = false
     guard !mainProgress.isExtraVersion else { return nil }
-    // 停止上报带当前版本的位置，条目观看记录沿用保留的正片进度。
+    // 同时冻结当前流的位置和要写回的进度，后者可能仍保留上一版本的续播点。
     let position = currentSeconds
     let progress = watchProgress(at: position)
-    let ending = EndedItem(
+    let ending = PlaybackEnd(
       stream: prepared.stream, positionSeconds: position, progress: progress,
       tracks: mainProgress.disc?.tracks ?? player?.reportedTracks ?? .init())
-    let connection = prepared.connection
-    reporter.enqueue(.finish, for: reportedItem) { await Self.finishItem(ending, connection: connection) }
+    enqueueFinish(ending)
     return progress
   }
 
   /// 不结束播放，只写回当前条目的观看进度（App 离开前台时）。
   func saveProgress() {
-    guard !isStopped, isItemLoaded, !mainProgress.isExtraVersion else { return }
+    guard !isStopped, isItemLoaded, !mainProgress.isExtraVersion, scope.canContinue,
+      prepared.stream.capabilities.contains(.writesProgress)
+    else { return }
     // 排在已发起的开始和切轨上报之后。后台可能直接被回收，不能等到 stop 才恢复续播点。
     let progress = watchProgress(at: currentSeconds)
+    let stream = prepared.stream
     let connection = prepared.connection
     reporter.enqueue(.saveProgress, for: reportedItem) {
-      await Self.saveWatchProgress(progress, connection: connection)
+      await connection.saveProgress(stream, progress: progress)
     }
   }
 
@@ -366,7 +370,7 @@ final class PlaybackSession: Identifiable {
   /// 处理播放器事件（测试也直接调用它模拟播放器）。`generation` 是事件所属的那次载入（`AetherPlayer.generation`）：
   /// 换条目后才处理到的上一条目的失败或暂停不能算到新条目头上，直接丢弃。
   func handle(_ event: AetherPlayer.Event, generation: UInt64) {
-    guard !isStopped, generation == player?.generation else { return }
+    guard !isStopped, scope.canContinue, generation == player?.generation else { return }
     switch event {
     case .failed(let failure):
       var offersVersionHint = false
@@ -448,7 +452,7 @@ final class PlaybackSession: Identifiable {
     _ event: PlaybackReportEvent, isPaused: Bool, position: Double, kind: PlaybackReporter.Kind = .progress
   ) {
     // Emby 的观看记录属于条目。花絮连开始、停止也不发，避免服务器自行更新正片进度。
-    guard !isPlayingExtra else { return }
+    guard !isPlayingExtra, prepared.stream.capabilities.contains(.reportsSession) else { return }
     let stream = prepared.stream
     let connection = prepared.connection
     let tracks = event == .start ? PlaybackTrackIndices() : player?.reportedTracks ?? .init()
@@ -468,27 +472,13 @@ final class PlaybackSession: Identifiable {
     }
   }
 
-  /// 停止播放的条目：停止上报用的流和位置，以及要写回的观看进度。
-  struct EndedItem {
-    let stream: PreparedStream
-    let positionSeconds: Double
-    let progress: WatchProgress
-    var tracks = PlaybackTrackIndices()
-  }
-
-  /// 先上报停止，再写回观看进度；按顺序发，写回不会被停止上报刚更新的数据盖掉。
-  static func finishItem(_ ending: EndedItem, connection: any MediaServerConnection) async {
-    await send(
-      .stopped, for: ending.stream, positionSeconds: ending.positionSeconds, isPaused: true,
-      tracks: ending.tracks, connection: connection)
-    await saveWatchProgress(ending.progress, connection: connection)
-  }
-
-  static func saveWatchProgress(_ progress: WatchProgress, connection: any MediaServerConnection) async {
-    do {
-      try await connection.saveWatchProgress(progress)
-    } catch {
-      Logger.warning("[Playback] 保存观看进度失败: \(error.localizedDescription)")
+  /// 停止上报和观看进度写回交给连接，按流级能力位决定这次播放有没有可写的部分。
+  private func enqueueFinish(_ ending: PlaybackEnd) {
+    let caps = ending.stream.capabilities
+    guard caps.contains(.reportsSession) || caps.contains(.writesProgress) else { return }
+    let connection = prepared.connection
+    reporter.enqueue(.finish, for: reportedItem) {
+      await connection.finish(ending)
     }
   }
 }
