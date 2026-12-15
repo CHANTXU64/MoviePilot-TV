@@ -4,15 +4,33 @@ import Foundation
 /// 播放协调器和单集对应都要用，放在这里避免两者互相依赖。
 @MainActor
 enum PlaybackPreparation {
+  /// MoviePilot 条目信息的来源：现查，或者用首页「继续观看」聚焦预热已经拿到的结果。
+  nonisolated enum MetadataSource {
+    /// 现查，最多等 `PlaybackMetadataLookup.timeout`。
+    case lookup
+    /// 预热已经给出结果；nil 表示预热在途超时，起播先放行、不再补查（界面用媒体服务器的信息）。
+    /// 预热跑完但没查到或失败时不会用这个分支，调用方仍传 `.lookup` 按原流程现读。
+    case prefetched(PlaybackMetadataLookup.Resolution?)
+  }
+
   /// 不是从详情页集列表起播（详情页的「播放」、首页最近入库）：播放信息和 MoviePilot 的条目信息同时取，
   /// 后者最多等 `PlaybackMetadataLookup.timeout`，取不到就用媒体服务器的。
   static func prepare(
-    _ requested: ServerMediaItem, on connection: any MediaServerConnection, media: MediaInfo?, scope: PlaybackScope
+    _ requested: ServerMediaItem, on connection: any MediaServerConnection, media: MediaInfo?, scope: PlaybackScope,
+    metadata: MetadataSource = .lookup
   ) async throws -> PreparedPlayback {
     let item = try await scope.run { try await playableItem(requested, on: connection) }
-    async let moviePilot = PlaybackMetadataLookup.metadata(for: item, media: media, on: connection, scope: scope)
-    let stream = try await prepareStream(for: item, on: connection, scope: scope)
-    let resolved = await moviePilot
+    let stream: PreparedStream
+    let resolved: PlaybackMetadataLookup.Resolution?
+    switch metadata {
+    case .prefetched(let prefetched):
+      stream = try await prepareStream(for: item, on: connection, scope: scope)
+      resolved = prefetched
+    case .lookup:
+      async let moviePilot = PlaybackMetadataLookup.metadata(for: item, media: media, on: connection, scope: scope)
+      stream = try await prepareStream(for: item, on: connection, scope: scope)
+      resolved = await moviePilot
+    }
     var prepared = PreparedPlayback(connection: connection, stream: stream, moviePilot: resolved?.metadata)
     let type = item.kind == .movie ? "电影" : "电视剧"
     let known = media?.type == type ? MediaIdentifier.validNumericIdentifier(media?.tmdb_id) : nil

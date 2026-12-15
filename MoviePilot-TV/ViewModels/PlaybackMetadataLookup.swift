@@ -50,6 +50,11 @@ enum PlaybackMetadataLookup {
     return result ?? seriesID.map { Resolution(metadata: nil, workTMDBID: $0) }
   }
 
+  /// 电影条目的显示信息与作品 TMDB 编号；起播预热用，不再套 `timeout`，等多久由起播那侧决定。
+  static func movieResolution(for item: ServerMediaItem, scope: PlaybackScope) async -> Resolution? {
+    await movieMetadata(for: item, media: nil, scope: scope)
+  }
+
   /// 单集对应到 MoviePilot 集列表（TMDB 默认顺序）里的哪一集，身份规则与 `EpisodeMatching` 相同：服务器条目有 TMDB 单集编号时
   /// 只认编号，这一季的列表里没有它（比如服务器按剧集组分季）就不认，不再按集号凑；没有编号时才按集号，
   /// 两边都有播出日期又对不上（服务器按别的顺序编号）时也不认，免得显示别的集的简介。

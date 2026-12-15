@@ -20,7 +20,8 @@ protocol MediaServerConnection: Sendable {
   func items(ids: [String]) async throws -> [ServerMediaItem]
   /// 按外部编号搜索的候选条目，调用方须再用 `LibraryItemExpectation.accepts` 核对。没有能搜的编号时返回空。
   /// 服务器报错、连不上等照常抛出，不能当作搜不到：调用方据此区分“这台上没有”和“无法确认”。
-  func items(matching expected: LibraryItemExpectation) async throws -> [ServerMediaItem]
+  /// `includingMediaSources`：详情页进度分母修正要读每个版本的片长；起播、查找条目只需要编号和展示信息。
+  func items(matching expected: LibraryItemExpectation, includingMediaSources: Bool) async throws -> [ServerMediaItem]
   /// 剧集的全部集（服务器顺序，带外部编号），不含缺失的集。
   func episodes(seriesID: String) async throws -> [ServerMediaItem]
   /// 一次读取最新版本列表，依次考虑本次指定、历史选择和自动选版。
@@ -80,6 +81,13 @@ nonisolated struct StreamCapabilities: OptionSet, Equatable, Sendable {
 
   /// Emby 直连全开。
   static let all: StreamCapabilities = [.reportsSession, .writesProgress]
+}
+
+extension MediaServerConnection {
+  /// 不需要版本列表时的简写：起播、查找条目只读编号和展示信息。
+  func items(matching expected: LibraryItemExpectation) async throws -> [ServerMediaItem] {
+    try await items(matching: expected, includingMediaSources: false)
+  }
 }
 
 /// 能管理媒体库的服务器连接：列媒体库、读媒体库配置、叫服务器刷新。播放本身不依赖这些能力，

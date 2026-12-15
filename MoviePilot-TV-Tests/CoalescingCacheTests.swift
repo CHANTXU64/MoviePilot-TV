@@ -103,6 +103,48 @@ final class CoalescingCacheTests: XCTestCase {
     XCTAssertEqual(probe.loadCount, 1)
   }
 
+  /// 只读状态：加载在途时为 true，完成（成功或失败）后为 false，不改变缓存本身。
+  func testLoadingValueTracksOnlyUnfinishedLoads() async throws {
+    let cache = CoalescingCache<String, String>(ttl: 60, capacity: 10)
+    let gate = LoadGate()
+    let probe = LoadProbe()
+    let read = Task {
+      try await cache.value(for: "key", validate: {}) {
+        probe.loadCount += 1
+        await gate.wait()
+        return "value"
+      }
+    }
+    await gate.waitForArrival()
+    XCTAssertTrue(cache.isLoadingValue(for: "key"))
+    XCTAssertFalse(cache.isLoadingValue(for: "other"))
+    gate.open()
+    _ = try await read.value
+    XCTAssertFalse(cache.isLoadingValue(for: "key"), "加载完成后不再算在途")
+    XCTAssertEqual(cache.cachedValue(for: "key"), "value", "只读查询不影响缓存")
+  }
+
+  /// 加载失败同样算完成：不再是在途，也没有可读的值。
+  func testLoadingValueIsFalseAfterAFailedLoad() async throws {
+    let cache = CoalescingCache<String, String>(ttl: 60, capacity: 10)
+    let gate = LoadGate()
+    let read = Task {
+      try await cache.value(for: "key", validate: {}) {
+        await gate.wait()
+        throw CoalescingCacheTestError.latest
+      }
+    }
+    await gate.waitForArrival()
+    XCTAssertTrue(cache.isLoadingValue(for: "key"))
+    gate.open()
+    do {
+      _ = try await read.value
+      XCTFail("加载应该失败")
+    } catch {}
+    XCTAssertFalse(cache.isLoadingValue(for: "key"))
+    XCTAssertNil(cache.cachedValue(for: "key"))
+  }
+
   /// 一直等到被取消的加载：取消时记下来并抛出取消。
   private func loadUntilCancelled(_ probe: LoadProbe, value: String = "late") -> @MainActor () async throws -> String {
     {

@@ -714,6 +714,21 @@ class HomeViewModel: ObservableObject {
     return Self.supportsMediaLibraryDeepLink(serverType: item.server_type) ? .openInServerApp : .detail
   }
 
+  /// 首页「继续观看」聚焦停留后预热这一张：只有按下会走应用内播放的卡片预热，其余停掉计时。
+  func focusContinueWatchingPrewarm(_ item: MediaServerPlayItem, server: String) {
+    let coordinator = apiService.sessionScope.playbackCoordinator
+    guard case .play(let target) = continueWatchingAction(for: item, server: server) else {
+      coordinator.focusPrewarm(nil)
+      return
+    }
+    coordinator.focusPrewarm(target)
+  }
+
+  /// 焦点移走、页面不可见或行消失：停掉还没到点的预热计时。
+  func cancelContinueWatchingPrewarm() {
+    apiService.sessionScope.playbackCoordinator.focusPrewarm(nil)
+  }
+
   /// 「继续观看」条目识别用的媒体信息：优先按服务器上的外部编号认出是哪部片（电影用条目自己的，
   /// 单集用所属整剧的），读不到再按标题、年份识别——同名不同年的剧不会认错。
   /// 退回按标题时，剧集的副标题是季集和集名，不能当年份（见 `ContinueWatchingDisplay.mediaInfo`）。

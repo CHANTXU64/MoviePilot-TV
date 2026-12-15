@@ -79,12 +79,15 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     }.map { $0.serverItem(image: imageURL) }
   }
 
-  func items(matching expected: LibraryItemExpectation) async throws -> [ServerMediaItem] {
+  func items(
+    matching expected: LibraryItemExpectation, includingMediaSources: Bool
+  ) async throws -> [ServerMediaItem] {
     let keys = Self.providerSearchKeys(for: expected)
     guard !keys.isEmpty else { return [] }
     return try await perform(.search) {
       try await client.items(
-        withAnyProviderID: keys, type: Self.itemType(expected.kind), userID: userID, timeout: EmbyClient.quickTimeout)
+        withAnyProviderID: keys, type: Self.itemType(expected.kind), userID: userID,
+        includingMediaSources: includingMediaSources, timeout: EmbyClient.quickTimeout)
     }.map { $0.serverItem(image: imageURL) }
   }
 

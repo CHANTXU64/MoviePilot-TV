@@ -182,6 +182,12 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     entries.removeValue(forKey: key)
   }
 
+  /// 这个键还有加载没完成（在途）。只读：不改变缓存、代际和加载状态，用来区分“已有结果”“正在加载”和“没在加载”。
+  func isLoadingValue(for key: Key) -> Bool {
+    guard let flight = latestFlights[key] else { return false }
+    return !flight.isFinished && !flight.isAbandoned
+  }
+
   /// 只取已可用的结果。允许读过期值的缓存仍会按原 TTL 启动加载。
   func cachedValue(for key: Key, allowExpired: Bool = false) -> Value? {
     guard var entry = entries[key] else { return nil }
