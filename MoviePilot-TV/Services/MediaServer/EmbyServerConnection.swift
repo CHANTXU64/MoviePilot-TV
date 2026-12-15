@@ -14,7 +14,6 @@ struct EmbyConnector: MediaServerConnector {
       try await validate()
       _ = try await $0.publicSystemInfo()
     }
-    try validate()
     let client: EmbyClient
     switch probe {
     case .success(let reachable):
@@ -30,6 +29,7 @@ struct EmbyConnector: MediaServerConnector {
       }
       throw PlaybackError.unreachable(server: server.name, transportSecurity: reasons.contains(.transportSecurity))
     }
+    try validate()
     // 候选顺序与 MoviePilot 首页的继续观看、最近添加相同：先当前登录的 MoviePilot 用户名，再服务器配置里的用户名。
     // 播放读写的续播点、已看状态因此和首页显示的是同一个 Emby 用户。
     let users = try await EmbyServerConnection.perform(.listUsers, on: server.name) { try await client.users() }
@@ -43,6 +43,7 @@ struct EmbyConnector: MediaServerConnector {
 
 /// 一台 Emby 上的连接：把 Emby 接口转换成 `MediaServerConnection`。
 struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
+  let cacheIdentity = UUID()
   let serverName: String
   let client: EmbyClient
   let userID: String

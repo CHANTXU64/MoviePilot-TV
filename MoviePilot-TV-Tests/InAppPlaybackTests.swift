@@ -8413,6 +8413,483 @@ extension PlaybackCoordinatorTests {
     }
   }
 
+  private func rotatingSecondaryServer() async throws -> PlaybackCoordinator {
+    configureTwoServersWithSeriesOnTheFirst()
+    let service = makeService()
+    let primary = Self.embyServer(name: "emby", host: Self.lan)
+    let secondary = Self.embyServer(name: "nas2", host: Self.nas2, key: "old-b")
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(primary),\(secondary)]"
+      $0.providerSearch["\(Self.nas2)|tmdb.100"] = Self.series(id: "t1")
+      $0.episodes["\(Self.nas2)|t1"] = Self.embyEpisodes(Self.embyEpisode("f2", season: 1, episode: 11, tmdb: 556))
+    }
+    _ = try await service.fetchCachedMediaServers()
+    PlaybackURLProtocol.stub.configure {
+      $0.rejectedKeys = ["old-b"]
+      $0.mediaServers = "[\(primary),\(Self.embyServer(name: "nas2", host: Self.nas2, key: "new-b"))]"
+    }
+    return makeCoordinator(service)
+  }
+
+  func testContinuationRecoversWhenOnlySecondaryServerRotatesItsKey() async throws {
+    let coordinator = try await rotatingSecondaryServer()
+    let continuation = await coordinator.seriesContinuation(context())
+    let lookups = continuation?.lookups
+    XCTAssertEqual(lookups?.map(\.serverName), ["emby", "nas2"])
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.hasSuffix("/Episodes") && $0.headers["X-Emby-Token"] == "new-b"
+    })
+  }
+
+  func testContinuationRecomputesProgressAndIndexesTogetherWhenPrimaryIsRemoved() async throws {
+    configureTwoServersWithSeriesOnTheFirst()
+    PlaybackURLProtocol.stub.configure {
+      $0.providerSearch["\(Self.nas2)|tmdb.100"] = Self.series(id: "t1")
+      $0.episodes["\(Self.nas2)|t1"] = Self.embyEpisodes(Self.embyEpisode("f2", season: 1, episode: 11, tmdb: 556))
+    }
+    let coordinator = makeCoordinator(makeService())
+    var sources: [String] = []
+    let continuation = await coordinator.seriesContinuation(context()) { progress, _ in
+      sources.append(progress.serverName)
+      guard progress.serverName == "emby" else { return }
+      PlaybackURLProtocol.stub.configure {
+        $0.mediaServers = "[\(Self.embyServer(name: "nas2", host: Self.nas2))]"
+      }
+      _ = try? await coordinator.playbackServerCatalog(forceRefresh: true)
+    }
+    XCTAssertEqual(sources, ["emby", "nas2"])
+    XCTAssertEqual(continuation?.progress.serverName, "nas2")
+    XCTAssertEqual(continuation?.progress.latestSeason, 1)
+    XCTAssertEqual(continuation?.lookups.map(\.serverName), ["nas2"])
+  }
+
+  func testQueueFindsNextEpisodeAfterSecondaryServerRotatesItsKey() async throws {
+    let coordinator = try await rotatingSecondaryServer()
+    await run(coordinator, .episode(try queued(0), accepting: .numberMatches))
+    let session = try XCTUnwrap(coordinator.session)
+    defer { coordinator.endCurrentSession() }
+    let next = try await coordinator.adjacentEpisode(.next, from: session.playback)
+    guard case .stop(let reason) = next else { return XCTFail("下一集只在另一台服务器上，实际 \(next)") }
+    XCTAssertTrue(reason.contains("另一台媒体服务器"), reason)
+  }
+
+  func testLocatedScanKeepsUnchangedTargetWhenAnotherServerIsReplaced() async throws {
+    let coordinator = try await rotatingSecondaryServer()
+    let replacement = "new.playback-tests.local"
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan)),\(Self.embyServer(name: "nas2", host: replacement))]"
+    }
+    await coordinator.requestLibraryScan(context: context(), scope: .located(Self.organizedFile))
+    XCTAssertEqual(refreshRequests(), ["\(Self.lan)/Items/s1/Refresh?Recursive=true"])
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.host == replacement })
+  }
+
+  func testIncompleteLocatedScanDoesNotExpandToFullLibraries() async throws {
+    let coordinator = try await rotatingSecondaryServer()
+    let added = "added.playback-tests.local"
+    PlaybackURLProtocol.stub.configure {
+      $0.providerSearch = [:]
+      let primary = Self.embyServer(name: "emby", host: Self.lan)
+      let secondary = Self.embyServer(name: "nas2", host: Self.nas2, key: "new-b")
+      $0.mediaServers = "[\(primary),\(secondary),\(Self.embyServer(name: "added", host: added))]"
+    }
+    await coordinator.requestLibraryScan(context: context(), scope: .located(Self.organizedFile))
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.hasSuffix("/Library/SelectableMediaFolders") && $0.headers["X-Emby-Token"] == "new-b"
+    })
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.host == added })
+    XCTAssertTrue(refreshRequests().isEmpty)
+  }
+
+  func testDelayedRefreshUnauthorizedUsesAlreadyRotatedKey() async throws {
+    configureDefaultOrderLibrary()
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    try await rotateCachedServerKey(service)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure {
+      $0.rejectKeyOnlyOnPathSuffix = "/Refresh"
+      $0.rejectedKeyGate = gate
+    }
+    let task = Task { await coordinator.requestLibraryScan(context: context(), scope: .located(Self.organizedFile)) }
+    try await waitUntil { !self.refreshRequests().isEmpty }
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    gate.signal()
+    await task.value
+    let posts = PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/Refresh") }
+    XCTAssertEqual(posts.compactMap { $0.headers["X-Emby-Token"] }, ["emby-key", "new-key"])
+    XCTAssertEqual(mediaServerFetchCount(), 2)
+  }
+
+  func testDelayedCertificateErrorStillExcludesTheOriginAfterKeyRotation() async throws {
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    let host = "https://\(Self.lan)"
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: host))]"
+      $0.certificateErrorHosts = [Self.lan]
+      $0.certificateGate = gate
+    }
+    let coordinator = makeCoordinator(makeService())
+    coordinator.play(.serverItem(serverName: "emby", itemID: "m1"))
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.host == Self.lan } }
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: host, key: "new-key"))]"
+      $0.certificateGate = nil
+    }
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    gate.signal()
+    await coordinator.resolveTaskForTesting?.value
+    XCTAssertTrue(coordinator.failure?.message.contains("证书") == true)
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.host == Self.lan }.count, 1)
+  }
+
+  func testConcurrentReplacementCannotTakeOverDirectPlaybackByItemID() async throws {
+    configureResumableEpisode()
+    let coordinator = makeCoordinator(makeService())
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.itemGate = gate }
+    coordinator.play(.serverItem(serverName: "emby", itemID: "e1"))
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/Items/e1") } }
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.nas2))]"
+      $0.items["\(Self.nas2)|e1"] = Self.movie(id: "e1", tmdb: "222")
+      $0.itemGate = nil
+    }
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    gate.signal()
+    await coordinator.resolveTaskForTesting?.value
+    XCTAssertNil(coordinator.session)
+    XCTAssertNotNil(coordinator.failure)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.host == Self.nas2 })
+    coordinator.endCurrentSession()
+  }
+
+  private func playAcrossReplacement(owner: String?, replacementTMDB: String?) async throws -> PlaybackCoordinator {
+    configureDefaultOrderLibrary()
+    let coordinator = makeCoordinator(makeService())
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|7"] = Self.movie(id: "7", tmdb: "222")
+      $0.itemGate = gate
+    }
+    coordinator.play(.libraryItem(itemID: "7", expected: expectation(tmdb: "222"), owner: owner))
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/Items/7") } }
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.nas2))]"
+      $0.items["\(Self.nas2)|7"] = Self.movie(id: "7", tmdb: replacementTMDB)
+      $0.itemGate = nil
+    }
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    gate.signal()
+    await coordinator.resolveTaskForTesting?.value
+    return coordinator
+  }
+
+  func testReplacementRequiresExternalIDDespiteKnownOwner() async throws {
+    let coordinator = try await playAcrossReplacement(owner: "emby", replacementTMDB: nil)
+    defer { coordinator.endCurrentSession() }
+    XCTAssertNil(coordinator.session)
+    XCTAssertNotNil(coordinator.failure)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.host == Self.nas2 && $0.url.path.hasSuffix("/PlaybackInfo")
+    })
+  }
+
+  func testReplacementRequiresExternalIDOnSingleServerWithoutOwner() async throws {
+    let coordinator = try await playAcrossReplacement(owner: nil, replacementTMDB: nil)
+    defer { coordinator.endCurrentSession() }
+    XCTAssertNil(coordinator.session)
+    XCTAssertNotNil(coordinator.failure)
+  }
+
+  func testReplacementCanStillProveMovieByExternalID() async throws {
+    let coordinator = try await playAcrossReplacement(owner: "emby", replacementTMDB: "222")
+    defer { coordinator.endCurrentSession() }
+    XCTAssertEqual(streamURL(coordinator)?.host, Self.nas2)
+  }
+
+  func testReplacementCannotReuseAnUnverifiedSeriesID() async throws {
+    configureDefaultOrderLibrary()
+    let coordinator = makeCoordinator(makeService())
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.episodesGates[Self.lan] = gate }
+    let episode = try groupEpisode(0)
+    let read = Task { await coordinator.episodeAvailability(for: [episode], context: context(libraryServer: "emby")) }
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/Episodes") } }
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.nas2))]"
+      $0.items["\(Self.nas2)|s1"] = #"{"Id":"s1","Type":"Series","Name":"其他剧"}"#
+      $0.episodes["\(Self.nas2)|s1"] = Self.embyEpisodes(Self.embyEpisode("wrong", season: 2, episode: 3, tmdb: 555))
+    }
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    gate.signal()
+    let availability = await read.value
+    XCTAssertEqual(availability, [.notOnServer])
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.host == Self.nas2 && $0.url.path.hasSuffix("/Episodes") })
+  }
+
+  private func rotateKeyDuringWholeLibraryRefresh(beforePost: Bool) async throws -> [String] {
+    configureDefaultOrderLibrary()
+    let coordinator = makeCoordinator(makeService())
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure {
+      if beforePost { $0.usersGate = gate } else { $0.refreshGate = gate }
+    }
+    let scan = Task { await coordinator.requestLibraryScan(context: context(), scope: .everything) }
+    try await waitUntil {
+      PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix(beforePost ? "/Users" : "/Library/Refresh") }
+    }
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan, key: "new-key"))]"
+      $0.usersGate = nil
+      $0.refreshGate = nil
+    }
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    gate.signal()
+    await scan.value
+    return PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/Library/Refresh") }
+      .compactMap { $0.headers["X-Emby-Token"] }
+  }
+
+  func testWholeLibraryRefreshFollowsRotationBeforePost() async throws {
+    let tokens = try await rotateKeyDuringWholeLibraryRefresh(beforePost: true)
+    XCTAssertEqual(tokens, ["new-key"])
+  }
+
+  func testWholeLibraryRefreshDoesNotReplayAfterPost() async throws {
+    let tokens = try await rotateKeyDuringWholeLibraryRefresh(beforePost: false)
+    XCTAssertEqual(tokens, ["emby-key"])
+  }
+
+  func testAuditTargetedRefreshGets401OnlyOnPost() async throws {
+    configureDefaultOrderLibrary()
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    try await rotateCachedServerKey(service)
+    PlaybackURLProtocol.stub.configure { $0.rejectKeyOnlyOnPathSuffix = "/Refresh" }
+    await coordinator.requestLibraryScan(context: context(), scope: .located(Self.organizedFile))
+    let refresh = PlaybackURLProtocol.stub.requests().filter { $0.method == "POST" && $0.url.path.hasSuffix("/Refresh") }
+    XCTAssertEqual(refresh.map { $0.headers["X-Emby-Token"] ?? "none" }, ["emby-key", "new-key"])
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.hasSuffix("/Users") && $0.headers["X-Emby-Token"] == "new-key"
+    })
+  }
+
+  func testLibraryScanKeepsPendingTargetsAfterAnotherServerRotatesItsKey() async throws {
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    let hosts = [Self.lan, Self.nas2, "nas3.playback-tests.local"]
+    func servers(_ prefix: String) -> String {
+      let entries = hosts.enumerated().map { index, host in
+        Self.embyServer(name: "server-\(index)", host: host, key: "\(prefix)-\(index)")
+      }
+      return "[\(entries.joined(separator: ","))]"
+    }
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = servers("old")
+      $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+    }
+    _ = try await service.fetchCachedMediaServers()
+    PlaybackURLProtocol.stub.configure {
+      $0.rejectedKeys = ["old-1"]
+      $0.rejectKeyOnlyOnPathSuffix = "/Refresh"
+      $0.mediaServers = servers("new")
+    }
+    await coordinator.requestLibraryScan(context: context(), scope: .everything)
+    let posts = PlaybackURLProtocol.stub.requests().filter { $0.method == "POST" && $0.url.path == "/Library/Refresh" }
+    XCTAssertEqual(posts.compactMap { $0.headers["X-Emby-Token"] }, ["old-0", "old-1", "new-1", "new-2"])
+    XCTAssertEqual(posts.compactMap { $0.url.host }, [hosts[0], hosts[1], hosts[1], hosts[2]])
+  }
+
+  func testLibraryRefreshDoesNotSendAnOldSeriesIDToAReplacementServer() async throws {
+    configureDefaultOrderLibrary()
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    try await rotateCachedServerKey(service)
+    PlaybackURLProtocol.stub.configure {
+      $0.rejectKeyOnlyOnPathSuffix = "/Refresh"
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.nas2, key: "new-key"))]"
+    }
+    await coordinator.requestLibraryScan(context: context(), scope: .located(Self.organizedFile))
+    XCTAssertEqual(refreshRequests(), ["\(Self.lan)/Items/s1/Refresh?Recursive=true"])
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.host == Self.nas2 })
+  }
+
+  private func prepareServersWithRotatedKeys(addingSecond: Bool) async throws -> PlaybackCoordinator {
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    let a = Self.embyServer(name: "a", host: Self.lan)
+    let b = Self.embyServer(name: "b", host: Self.nas2)
+    PlaybackURLProtocol.stub.configure { $0.mediaServers = addingSecond ? "[\(a)]" : "[\(a),\(b)]" }
+    _ = try await service.fetchCachedMediaServers()
+    let nextA = Self.embyServer(name: "a", host: Self.lan, key: "next-a")
+    let nextB = Self.embyServer(name: "b", host: Self.nas2, key: "next-b")
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(nextA),\(nextB)]"
+      $0.rejectedKeys = ["emby-key"]
+      $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+      $0.items = [
+        "\(Self.lan)|7": Self.movie(id: "7", tmdb: nil),
+        "\(Self.nas2)|7": Self.movie(id: "7", tmdb: "222")
+      ]
+      $0.playbackInfo = Self.playbackInfo()
+    }
+    return coordinator
+  }
+
+  func testAuditRotatedKeyAndNewSecondServerMustRecheckStrict() async throws {
+    let coordinator = try await prepareServersWithRotatedKeys(addingSecond: true)
+    let target = PlaybackTarget.libraryItem(itemID: "7", expected: expectation(tmdb: "222"))
+    await run(coordinator, target)
+    XCTAssertEqual(streamURL(coordinator)?.host, Self.nas2, "第一次必须核对外部 ID，不能在 A 播没刮削的同号文件")
+    coordinator.endCurrentSession()
+    await run(coordinator, target)
+    XCTAssertEqual(streamURL(coordinator)?.host, Self.nas2, "第二次")
+    coordinator.endCurrentSession()
+  }
+
+  func testRemovingAServerCannotMakeAnAmbiguousItemIDTrustworthyDuringRetry() async throws {
+    let coordinator = try await rotatingSecondaryServer()
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|7"] = Self.movie(id: "7", tmdb: nil)
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan))]"
+    }
+    await run(coordinator, .libraryItem(itemID: "7", expected: expectation(tmdb: "222")))
+    defer { coordinator.endCurrentSession() }
+    XCTAssertEqual(mediaServerFetchCount(), 2)
+    XCTAssertNil(coordinator.session, "旧 ID 可能来自刚移除的服务器，不能因为只剩一台就接受无编号的同号电影")
+    XCTAssertNotNil(coordinator.failure)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/PlaybackInfo") })
+  }
+
+  func testAuditRotatedKeysBothServersSecondHoldsItem() async throws {
+    let coordinator = try await prepareServersWithRotatedKeys(addingSecond: false)
+    let target = PlaybackTarget.libraryItem(itemID: "7", expected: expectation(tmdb: "222"))
+    await run(coordinator, target)
+    XCTAssertEqual(streamURL(coordinator)?.host, Self.nas2, "第一次，错误 \(String(describing: coordinator.failure?.message))")
+    coordinator.endCurrentSession()
+    await run(coordinator, target)
+    XCTAssertEqual(streamURL(coordinator)?.host, Self.nas2, "第二次")
+    coordinator.endCurrentSession()
+  }
+
+  func testAuditRotatedKeysBothServersDetailLookup() async throws {
+    let coordinator = try await prepareServersWithRotatedKeys(addingSecond: false)
+    let first = await coordinator.locateLibraryItem("7", expected: expectation(tmdb: "222"))
+    let second = await coordinator.locateLibraryItem("7", expected: expectation(tmdb: "222"))
+    XCTAssertNotNil(second)
+    XCTAssertEqual(first, second)
+  }
+
+  func testAuditOldIndexCompletionIsNotVisibleToNewConfiguration() async throws {
+    configureDefaultOrderLibrary()
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.episodesGates[Self.lan] = gate }
+    let ep = try groupEpisode(0)
+    let context = context()
+    let slow = Task { await coordinator.episodeAvailability(for: [ep], context: context) }
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/Episodes") } }
+    PlaybackURLProtocol.stub.configure {
+      $0.episodesGates[Self.lan] = nil
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan, key: "rotated"))]"
+      $0.episodes = [:]
+    }
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    gate.signal()
+    let oldResult = await slow.value
+    XCTAssertEqual(oldResult, [.notOnServer], "活跃的集列表要自己重读新配置，不能隐藏入口或显示旧身份的可播放状态")
+    let fresh = await coordinator.episodeAvailability(for: [ep], context: context)
+    let reads = PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/Episodes") }
+    XCTAssertEqual(reads.count, 2, "新连接必须重建索引")
+    let forced = await coordinator.episodeAvailability(for: [ep], context: context, forceRefresh: true)
+    XCTAssertEqual(fresh, [.notOnServer])
+    XCTAssertEqual(fresh, forced, "新连接不应继承旧索引")
+  }
+
+  func testAuditRotatedKeyAndFallbackToNumberMatch() async throws {
+    configureLibraryWithoutEpisodeIDs(Self.embyEpisode("e-s2e3", season: 2, episode: 3, tmdb: nil))
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    try await rotateCachedServerKey(service)
+    await run(coordinator, .episode(try queued(0), accepting: .numberMatches))
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.hasSuffix("/Episodes") && $0.headers["X-Emby-Token"] == "new-key"
+    })
+    XCTAssertEqual(coordinator.session?.item.id, "e-s2e3", "第一按失败，提示 \(String(describing: coordinator.failure?.message))")
+    coordinator.endCurrentSession()
+    await run(coordinator, .episode(try queued(0), accepting: .numberMatches))
+    XCTAssertEqual(coordinator.session?.item.id, "e-s2e3", "第二按")
+    coordinator.endCurrentSession()
+  }
+
+  func testAuditRotatedKeyAndMissingEpisode() async throws {
+    configureDefaultOrderLibrary()
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    try await rotateCachedServerKey(service)
+    await run(coordinator, .episode(try queued(1), accepting: .numberMatches))
+    XCTAssertNil(coordinator.session)
+    XCTAssertEqual(coordinator.failure?.message, "服务器上没有这一集", "没有这集应有提示")
+    await run(coordinator, .episode(try queued(1), accepting: .numberMatches))
+    XCTAssertNotNil(coordinator.failure, "第二按也应有提示")
+  }
+
+  func testAuditConcurrentCatalogChangeDuringPrepare() async throws {
+    configureResumableEpisode()
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    let gate = QueryGate()
+    defer { gate.continuation?.resume() }
+    coordinator.serverPoolForTesting.connectionOverrideForTesting = { server in
+      if server.config?.apiKey == "emby-key" {
+        await withCheckedContinuation { gate.continuation = $0 }
+        throw MediaServerError(server: server.name, operation: .connect, reason: .unauthorized)
+      }
+      return self.stubEmbyConnection
+    }
+    coordinator.play(.serverItem(serverName: "emby", itemID: "e1"))
+    try await waitUntil { gate.continuation != nil }
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan, key: "new-key"))]"
+    }
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    gate.continuation?.resume()
+    gate.continuation = nil
+    await coordinator.resolveTaskForTesting?.value
+    XCTAssertEqual(coordinator.session?.item.id, "e1", "刷新密钥后本次播放应按新配置完成")
+    coordinator.endCurrentSession()
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "e1"))
+    XCTAssertEqual(coordinator.session?.item.id, "e1")
+    coordinator.endCurrentSession()
+  }
+
+  func testAuditFolderQueryRotatesKeyThenNoFolderMatch() async throws {
+    configureDefaultOrderLibrary()
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    try await rotateCachedServerKey(service)
+    PlaybackURLProtocol.stub.configure {
+      $0.rejectKeyOnlyOnPathSuffix = "/Library/SelectableMediaFolders"
+      $0.providerSearch = [:]
+      $0.mediaFolders = [Self.lan: #"[{"Id":"lib-tv","SubFolders":[{"Path":"/data/tv"}]}]"#]
+    }
+    await coordinator.requestLibraryScan(
+      context: context(), scope: .located(TransferredFileLocation(path: Self.organizedFile.path, category: nil)))
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.hasSuffix("/Library/SelectableMediaFolders") && $0.headers["X-Emby-Token"] == "new-key"
+    })
+    XCTAssertEqual(refreshRequests(), ["\(Self.lan)/Library/Refresh"])
+  }
+
   func testRotatedKeyResumesEpisodeWithItsQueue() async throws {
     configureResumableEpisode()
     let service = makeService()
@@ -8431,7 +8908,7 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(service)
     try await rotateCachedServerKey(service)
     let continuation = await coordinator.seriesContinuation(context())
-    let lookups = await continuation?.lookups.value
+    let lookups = continuation?.lookups
     XCTAssertEqual(lookups?.count, 1)
     XCTAssertEqual(lookups?.first?.serverName, "emby")
   }
@@ -11314,6 +11791,7 @@ final class PlaybackServerCatalogTests: XCTestCase {
 extension PlaybackCoordinatorTests {
   /// 只有指定能力位的连接：验证上层按能力位降级，不发真实服务器请求。
   private final class CapabilityStubConnection: MediaServerConnection {
+    let cacheIdentity = UUID()
     let serverName = "emby"
     let capabilities: ConnectionCapabilities
     let userID = "u-admin"
@@ -11609,7 +12087,7 @@ extension PlaybackCoordinatorTests {
     gate.continuation = nil
     try await fresh.value
     guard case .failure(let error) = await pending.result else { return XCTFail("旧请求应失效") }
-    XCTAssertTrue(error is CancellationError)
+    XCTAssertTrue(error is PlaybackServerPool.CatalogChange)
   }
 
   func testOldUnreachableRequestCannotReplaceNewConnectionInFlight() async throws {
@@ -11644,7 +12122,7 @@ extension PlaybackCoordinatorTests {
     gate.continuation?.resume()
     gate.continuation = nil
     guard case .failure(let error) = await pending.result else { return XCTFail("旧请求应失效") }
-    XCTAssertTrue(error is CancellationError)
+    XCTAssertTrue(error is PlaybackServerPool.CatalogChange)
     newGate.continuation?.resume()
     newGate.continuation = nil
     let capabilities = try await fresh.value
@@ -11775,6 +12253,11 @@ private final class PlaybackStub: @unchecked Sendable {
     /// `host|itemID` → 读单个条目时回的 HTTP 错误码
     var itemStatus: [String: Int] = [:]
     /// 带这些密钥的 Emby 请求回 401（探测地址用的公开接口除外）
+    var rejectKeyOnlyOnPathSuffix: String?
+    var rejectedKeyGate: DispatchSemaphore?
+    var certificateGate: DispatchSemaphore?
+    var itemGate: DispatchSemaphore?
+    var refreshGate: DispatchSemaphore?
     var rejectedKeys: Set<String> = []
     /// 这些主机的 https 证书不受信任
     var certificateErrorHosts: Set<String> = []
@@ -11930,7 +12413,9 @@ private final class PlaybackURLProtocol: URLProtocol {
       return
     }
     if scenario.certificateErrorHosts.contains(host) {
-      client?.urlProtocol(self, didFailWithError: URLError(.serverCertificateUntrusted))
+      after(scenario.certificateGate) { loader in
+        loader.client?.urlProtocol(loader, didFailWithError: URLError(.serverCertificateUntrusted))
+      }
       return
     }
     if scenario.htmlHosts.contains(host) {
@@ -11938,9 +12423,9 @@ private final class PlaybackURLProtocol: URLProtocol {
       return
     }
     if !url.path.hasSuffix("/System/Info/Public"), let key = request.value(forHTTPHeaderField: "X-Emby-Token"),
-      scenario.rejectedKeys.contains(key)
+      scenario.rejectedKeys.contains(key), (scenario.rejectKeyOnlyOnPathSuffix.map { url.path.hasSuffix($0) } ?? true)
     {
-      respond(401, "")
+      respond(401, "", after: scenario.rejectedKeyGate)
       return
     }
 
@@ -11948,8 +12433,7 @@ private final class PlaybackURLProtocol: URLProtocol {
     if path.hasSuffix("/System/Info/Public") {
       respond(200, #"{"Id":"server","Version":"4.8.0.0"}"#)
     } else if path.hasSuffix("/Users") {
-      Self.pass(scenario.usersGate)
-      respond(scenario.usersStatus, scenario.users)
+      respond(scenario.usersStatus, scenario.users, after: scenario.usersGate)
     } else if path.hasSuffix("/Episodes") {
       let seriesID = url.deletingLastPathComponent().lastPathComponent
       if let status = scenario.episodesStatus["\(host)|\(seriesID)"] {
@@ -11967,6 +12451,8 @@ private final class PlaybackURLProtocol: URLProtocol {
     } else if path.hasSuffix("/Sessions/Playing/Stopped") {
       Self.pass(scenario.reportStoppedGate)
       respond(204, "")
+    } else if path.hasSuffix("/Library/Refresh") {
+      respond(204, "", after: scenario.refreshGate)
     } else if path.hasSuffix("/Library/SelectableMediaFolders") {
       respond(200, scenario.mediaFolders[host] ?? "[]")
     } else if path.hasSuffix("/Library/VirtualFolders/Query") {
@@ -12002,7 +12488,7 @@ private final class PlaybackURLProtocol: URLProtocol {
       if let status = scenario.itemStatus["\(host)|\(itemID)"] {
         respond(status, "{}")
       } else if let item = scenario.items["\(host)|\(itemID)"] {
-        respond(200, item)
+        respond(200, item, after: scenario.itemGate)
       } else {
         respond(404, "")
       }
@@ -12020,10 +12506,14 @@ private final class PlaybackURLProtocol: URLProtocol {
 
   /// 等 `gate` 放行再回包。在别的队列上等，不卡住其他请求（`pass` 会卡住加载线程上排在后面的请求）。
   private func respond(_ status: Int, _ body: String, after gate: DispatchSemaphore?) {
-    guard let gate else { return respond(status, body) }
+    after(gate) { $0.respond(status, body) }
+  }
+
+  private func after(_ gate: DispatchSemaphore?, _ deliver: @escaping @Sendable (PlaybackURLProtocol) -> Void) {
+    guard let gate else { return deliver(self) }
     DispatchQueue.global().async {
-      _ = gate.wait(timeout: .now() + 10)
-      self.respond(status, body)
+      Self.pass(gate)
+      deliver(self)
     }
   }
 
@@ -12411,7 +12901,6 @@ extension PlaybackCoordinatorTests {
     XCTAssertNotNil(allowedProgress)
     let allowedContinuation = await allowed.seriesContinuation(context)
     XCTAssertNotNil(allowedContinuation)
-    allowedContinuation?.lookups.cancel()
 
     let requestsBefore = PlaybackURLProtocol.stub.requests().count
     await allowed.requestLibraryScan(context: context, scope: .everything)

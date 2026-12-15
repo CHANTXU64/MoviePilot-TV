@@ -460,6 +460,67 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       .play(.serverEpisode(serverName: "emby", itemID: "e1")))
   }
 
+  func testAuditLateConfigurationDoesNotReorderNewerWatchState() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    let stub = HomeContinueWatchingURLProtocol.stub
+    stub.setPlayingBody(server: "emby", Self.itemsBody([("a", 10), ("b", 20)]))
+    await viewModel.refreshData()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    let before = Self.configReads()
+    stub.gateNextConfigRead(gate)
+    let slow = Task { await viewModel.refreshData() }
+    try await waitUntil { Self.configReads() > before }
+    stub.setPlayingBody(server: "emby", Self.itemsBody([("b", 40), ("a", 10)]))
+    await viewModel.refreshContinueWatching()
+    XCTAssertEqual(viewModel.continueWatching.map(\.item_id?.value), ["a", "b"], "新请求先完成")
+    let count = Self.playingReads(server: "emby")
+    gate.signal()
+    await slow.value
+    XCTAssertEqual(viewModel.continueWatching.map(\.item_id?.value), ["a", "b"], "旧配置回来之后")
+    XCTAssertEqual(Self.playingReads(server: "emby"), count)
+  }
+
+  func testAuditWatchStateRefreshRemovesDisabledLatestSelector() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    let stub = HomeContinueWatchingURLProtocol.stub
+    stub.setLatestResult(server: "emby", .success)
+    stub.setLatestResult(server: "jellyfin", .success)
+    await viewModel.refreshData()
+    viewModel.selectedLatestMediaServer = "jellyfin"
+    XCTAssertFalse(viewModel.latestMedia.isEmpty)
+    stub.setServersBody(HomeContinueWatchingURLProtocol.serversBody(jellyfinEnabled: false))
+    await viewModel.refreshContinueWatching()
+    XCTAssertEqual(viewModel.continueWatchingServers, ["emby"])
+    XCTAssertEqual(viewModel.latestMediaServers, ["emby"])
+    XCTAssertEqual(viewModel.selectedLatestMediaServer, "emby")
+    XCTAssertFalse(viewModel.latestMedia.isEmpty)
+    await viewModel.refreshData(includeContinueWatching: false)
+    XCTAssertEqual(viewModel.latestMediaServers, ["emby"])
+    XCTAssertFalse(viewModel.latestMedia.isEmpty)
+  }
+
+  func testWatchStateRefreshReloadsLatestOnceWhenSameNameServerWasReplaced() async throws {
+    let service = makeService()
+    let viewModel = HomeViewModel(apiService: service)
+    let stub = HomeContinueWatchingURLProtocol.stub
+    stub.setLatestResult(server: "emby", .success)
+    await viewModel.refreshData()
+    viewModel.selectedLatestMediaServer = "emby"
+    XCTAssertFalse(viewModel.latestMedia.isEmpty)
+    let latestReads = requestCount(path: "/api/v1/mediaserver/latest")
+    stub.setServersBody(
+      #"{"value":[{"name":"emby","type":"emby","enabled":true,"config":{"host":"http://new.local","apikey":"new"}}]}"#)
+    await viewModel.refreshContinueWatching()
+    XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/latest"), latestReads + 1)
+    XCTAssertEqual(viewModel.latestMedia.map(\.title), ["Emby Latest"])
+    XCTAssertEqual(viewModel.latestMediaServers, ["emby"])
+    await viewModel.refreshContinueWatching()
+    XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/latest"), latestReads + 1, "目录未变时不重复读另一行")
+  }
+
   func testContinueWatchingOnlyRefreshFollowsAccessChangesUnderTheSameName() async throws {
     let service = makeService()
     let viewModel = HomeViewModel(apiService: service)

@@ -92,9 +92,12 @@ class HomeViewModel: ObservableObject {
   @Published private var mediaCatalog: PlaybackServerCatalog?
   private var continueWatchingCatalog: PlaybackServerCatalog?
   private var continueWatchingConfigFailed = false
-  /// 页面激活、手动重试和进度写回可能并发。每行只接受最新一次读取，避免旧进度覆盖新进度。
-  private let rowReads = CoalescingCache<MediaServerItemRow, RowRead>(
-    ttl: 0, capacity: 2, renewsTTLOnAccess: false, cancelsAbandonedLoads: true)
+  /// 每行在读目录前就认领本轮刷新。两行共享一次目录读取，独立取消、独立发布。
+  private struct RowLoad {
+    let request: UUID
+    var task: Task<Void, Never>?
+  }
+  private var rowLoads: [MediaServerItemRow: RowLoad] = [:]
   private var cancellables = Set<AnyCancellable>()
 
   init(apiService: APIService? = nil) {
@@ -197,16 +200,28 @@ class HomeViewModel: ObservableObject {
     await refreshMedia(includeContinueWatching ? .both : .latest)
   }
 
-  /// 写回完成后只重读「继续观看」，保持页面已显示的顺序。
+  /// 写回完成后刷新「继续观看」，保持已显示的顺序。只有目录变动时才补读「最近添加」。
   func refreshContinueWatching() async {
     await refreshMedia(.continueWatching)
   }
 
-  private nonisolated enum MediaRefresh { case both, latest, continueWatching }
+  private enum MediaRefresh {
+    case both, latest, continueWatching
+
+    var rows: Set<MediaServerItemRow> {
+      switch self {
+      case .both: [.latest, .continueWatching]
+      case .latest: [.latest]
+      case .continueWatching: [.continueWatching]
+      }
+    }
+  }
 
   /// 一轮只取一次目录。单独刷新「继续观看」也必须同时更新可播放的服务器。
   private func refreshMedia(_ refresh: MediaRefresh) async {
     guard apiService.canRequestSuperUserEndpoints else {
+      for load in rowLoads.values { load.task?.cancel() }
+      rowLoads.removeAll()
       mediaCatalog = nil
       libraryLinksTask?.cancel()
       libraryLinks = [:]
@@ -215,6 +230,13 @@ class HomeViewModel: ObservableObject {
       return
     }
     let session = apiService.sessionSnapshot()
+    let request = UUID()
+    let previous = rowLoads.mapValues(\.request)
+    func claim(_ row: MediaServerItemRow) {
+      rowLoads[row]?.task?.cancel()
+      rowLoads[row] = RowLoad(request: request)
+    }
+    for row in refresh.rows { claim(row) }
     let catalog: PlaybackServerCatalog?
     do {
       catalog = try await apiService.sessionScope.playbackCoordinator.playbackServerCatalog(forceRefresh: true)
@@ -226,19 +248,31 @@ class HomeViewModel: ObservableObject {
       catalog = nil
     }
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
-    // 首次读取尚未返回时也要跟上配置变化，否则旧结果作废后这一行会一直空着。
-    let previous = continueWatchingCatalog ?? mediaCatalog
-    let followChange = catalog != nil && (continueWatchingConfigFailed || (previous != nil && previous != catalog))
-    if let catalog { updateCatalog(catalog) }
-    await withTaskGroup(of: Void.self) { group in
-      if refresh != .continueWatching {
-        group.addTask { await self.loadRow(.latest, catalog: catalog, session: session) }
+    guard rowLoads.values.contains(where: { $0.request == request }) else { return }
+    if let catalog {
+      // 原请求没点名的另一行，只有在等待期间没有更新的请求认领它时，才可以随目录变化补读。
+      let changed = mediaCatalog != nil && mediaCatalog != catalog
+      let needsContinue = continueWatchingConfigFailed || (continueWatchingCatalog.map { $0 != catalog } ?? changed)
+      if refresh == .latest, needsContinue, previous[.continueWatching] == rowLoads[.continueWatching]?.request {
+        claim(.continueWatching)
       }
-      if refresh != .latest || followChange {
-        group.addTask {
-          await self.loadRow(.continueWatching, catalog: catalog, session: session, keepsShownOrder: refresh != .both)
-        }
+      if refresh == .continueWatching, changed, previous[.latest] == rowLoads[.latest]?.request {
+        claim(.latest)
       }
+      updateCatalog(catalog)
+    }
+    let rows = rowLoads.compactMap { $0.value.request == request ? $0.key : nil }
+    let tasks = rows.map { row in
+      let task = Task {
+        await self.loadRow(row, catalog: catalog, session: session, keepsShownOrder: refresh != .both)
+      }
+      rowLoads[row]?.task = task
+      return task
+    }
+    await withTaskCancellationHandler {
+      for task in tasks { await task.value }
+    } onCancel: {
+      for task in tasks { task.cancel() }
     }
   }
 
@@ -263,31 +297,12 @@ class HomeViewModel: ObservableObject {
     }
   }
 
-  /// 旧等待者会拿到新一轮的结果，所以排序策略和配置失败也必须跟着结果一起传递。
-  private enum RowRead: Sendable {
-    case configurationFailed
-    case loaded(PlaybackServerCatalog, ServerItemsRead, keepsShownOrder: Bool)
-  }
-
   private func loadRow(
     _ row: MediaServerItemRow, catalog: PlaybackServerCatalog?, session: APIServiceSessionSnapshot,
-    keepsShownOrder: Bool = false
+    keepsShownOrder: Bool
   ) async {
-    func validate() throws {
-      try apiService.validateSessionSnapshot(session)
-      if let catalog, mediaCatalog != catalog { throw CancellationError() }
-    }
-    guard let result = try? await rowReads.value(
-      for: row, forceRefresh: true, validate: validate,
-      load: {
-        try validate()
-        guard let catalog else { return .configurationFailed }
-        let items = await self.readServerItems(catalog.enabledServerNames, row: row, session: session)
-        return .loaded(catalog, items, keepsShownOrder: keepsShownOrder)
-      })
-    else { return }
-    switch result {
-    case .configurationFailed:
+    guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
+    guard let catalog else {
       switch row {
       case .latest:
         latestLoadFailed = true
@@ -297,14 +312,15 @@ class HomeViewModel: ObservableObject {
         continueWatchingLoadFailed = true
         continueWatchingFailures = Self.markingAllFailed(continueWatchingServers)
       }
-    case .loaded(let current, let read, let keepsOrder):
-      guard current == mediaCatalog else { return }
-      switch row {
-      case .latest:
-        applyLatestMedia(read, catalog: current, session: session)
-      case .continueWatching:
-        applyContinueWatching(read, catalog: current, keepsShownOrder: keepsOrder)
-      }
+      return
+    }
+    let read = await readServerItems(catalog.enabledServerNames, row: row, session: session)
+    guard !Task.isCancelled, apiService.isSessionUnchanged(from: session), mediaCatalog == catalog else { return }
+    switch row {
+    case .latest:
+      applyLatestMedia(read, catalog: catalog, session: session)
+    case .continueWatching:
+      applyContinueWatching(read, catalog: catalog, keepsShownOrder: keepsShownOrder)
     }
   }
 

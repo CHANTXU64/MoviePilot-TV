@@ -4,6 +4,8 @@ import Foundation
 /// 各类服务器（目前是 Emby）各自实现；新增类型时实现这个协议和 `MediaServerConnector`，并在 `MediaServerAdapters` 登记。
 /// 能管理媒体库的连接再实现 `MediaLibraryManaging`（播放本身不需要这个能力）。
 protocol MediaServerConnection: Sendable {
+  /// 连接实例的不透明身份。依赖这条连接读到的集索引不能跨重连共用。
+  var cacheIdentity: UUID { get }
   /// MoviePilot 里这台服务器的配置名称
   var serverName: String { get }
   /// 建立连接时已知的能力，给协调器、详情页和首页判断这条连接能做什么。

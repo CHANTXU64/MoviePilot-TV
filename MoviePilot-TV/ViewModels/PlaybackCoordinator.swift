@@ -494,33 +494,40 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   ) async -> PlaybackTarget? {
     guard scope.canContinue, allowsPlayback, apiService != nil else { return nil }
     guard let catalog = try? await serverPool.catalog() else { return nil }
-    return await locateLibraryItem(itemID, expected: expected, preferredServer: preferredServer, catalog: catalog)
+    return try? await locateLibraryItem(itemID, expected: expected, preferredServer: preferredServer, catalog: catalog)
   }
 
   /// 同 `locateLibraryItem(_:expected:preferredServer:)`，目录由调用方传入（同一次判断里已经读过，不重复读配置）。
   func locateLibraryItem(
     _ itemID: String, expected: LibraryItemExpectation, preferredServer: String? = nil,
     catalog: PlaybackServerCatalog
-  ) async -> PlaybackTarget? {
-    guard scope.canContinue, allowsPlayback, apiService != nil else { return nil }
+  ) async throws -> PlaybackTarget? {
+    guard scope.canContinue, allowsPlayback else { throw CancellationError() }
+    return try await serverPool.withCatalog(startingAt: catalog) { current in
+      try await self.locateLibraryItem(itemID, expected: expected, owner: preferredServer, in: current)
+    }
+  }
+
+  private func locateLibraryItem(
+    _ itemID: String, expected: LibraryItemExpectation, owner preferredServer: String?, in catalog: PlaybackServerCatalog
+  ) async throws -> PlaybackTarget? {
     let playable = catalog.playable(preferring: preferredServer)
     guard !playable.isEmpty else { return nil }
     let libraryItem = PlaybackTarget.libraryItem(itemID: itemID, expected: expected, owner: preferredServer)
-    if catalog.enabledServerNames.count == 1,
-      preferredServer == nil || preferredServer == catalog.enabledServerNames[0]
+    if let only = playable.first, catalog.itemIDPolicy(on: only.name) == .single,
+      preferredServer == nil || preferredServer == only.name
     {
       return libraryItem
     }
-    let strict = catalog.requiresStrictMatch
     var isUncertain = false
     for server in playable {
       do {
         let found = try await serverPool.withConnection(to: server) {
-          try await self.findLibraryItem(itemID, expected: expected, owner: preferredServer, strict: strict, on: $0)
+          try await self.findLibraryItem(itemID, expected: expected, owner: preferredServer, catalog: catalog, on: $0)
         }
         if let found { return .libraryItem(itemID: found.id, expected: expected, owner: server.name) }
       } catch {
-        if error is CancellationError || !scope.canContinue { return nil }
+        try PlaybackServerPool.rethrowIfInterrupted(error)
         isUncertain = true
       }
     }
@@ -572,12 +579,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 详情页「继续播放」一次判断：读这部剧的观看记录，观看记录那台的集索引按这一次读到的集建。
   /// 先等上一次播放的进度写回发完（最多 `pendingReportWait`），读到的才是刚看到的位置。
-  func seriesContinuation(_ context: EpisodePlaybackContext, forceRefresh: Bool = false) async
-    -> EpisodeResolver.SeriesContinuationRead?
-  {
+  func seriesContinuation(
+    _ context: EpisodePlaybackContext, forceRefresh: Bool = false,
+    prefetch: (EpisodeResolver.SeriesProgress, MoviePilotReads) async -> Void = { _, _ in }
+  ) async -> EpisodeResolver.SeriesContinuationRead? {
     guard scope.canContinue, allowsPlayback else { return nil }
     await reporter.waitForQueued(atMost: Self.pendingReportWait)
-    return await episodeResolver.seriesContinuation(context, forceRefresh: forceRefresh)
+    return await episodeResolver.seriesContinuation(context, forceRefresh: forceRefresh, prefetch: prefetch)
   }
 
   /// 试看的这一集整理好了：叫媒体服务器马上入库，不等它自己发现新文件（规则见 `EpisodeResolver.requestLibraryScan`）。
@@ -626,7 +634,15 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   ) async -> T? {
     guard scope.canContinue, allowsPlayback, apiService != nil else { return nil }
     await reporter.waitForQueued(atMost: Self.pendingReportWait)
-    guard let catalog = try? await serverPool.catalog() else { return nil }
+    return try? await serverPool.withCatalog { catalog in
+      try await self.withLocatedLibraryItem(target, in: catalog, body)
+    }
+  }
+
+  private func withLocatedLibraryItem<T>(
+    _ target: PlaybackTarget, in catalog: PlaybackServerCatalog,
+    _ body: (PlaybackServer, any MediaServerConnection, ServerMediaItem) async throws -> T?
+  ) async throws -> T? {
     let itemID: String
     let expected: LibraryItemExpectation?
     let owner: String?
@@ -637,32 +653,27 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       candidates = catalog.playable(preferring: libraryOwner)
     case .serverItem(let serverName, let id), .serverEpisode(let serverName, let id):
       (itemID, expected, owner) = (id, nil, nil)
-      candidates = [catalog.playableServer(named: serverName)].compactMap { $0 }
+      candidates = [try catalog.serverForDirectItem(named: serverName)]
     case .seriesFile(let serverName, let judgement, _):
       guard let file = judgement.file else { return nil }
       (itemID, expected, owner) = (file.id, nil, nil)
-      candidates = [catalog.playableServer(named: serverName)].compactMap { $0 }
+      candidates = [try catalog.serverForDirectItem(named: serverName)]
     case .episode:
       return nil
     }
-    let strict = catalog.requiresStrictMatch
     guard scope.canContinue else { return nil }
     for server in candidates {
       do {
-        let result = try await serverPool.withResolvedConnection(to: server) { resolved, connection -> T? in
-          let found: ServerMediaItem?
-          if let expected {
-            found = try await self.findLibraryItem(itemID, expected: expected, owner: owner, strict: strict, on: connection)
-          } else {
-            found = try await connection.item(id: itemID, timeout: MediaServerHTTP.quickTimeout)
-          }
+        let result = try await serverPool.withConnection(to: server) { connection -> T? in
+          let found = try await self.findLibraryItem(
+            itemID, expected: expected, owner: owner, catalog: catalog, on: connection)
           try self.scope.check()
           guard let found else { return nil }
-          return try await body(resolved, connection, found)
+          return try await body(server, connection, found)
         }
         if let result { return result }
       } catch {
-        if error is CancellationError || !scope.canContinue { return nil }
+        try PlaybackServerPool.rethrowIfInterrupted(error)
         Logger.warning("[Playback] 读观看进度失败（\(server.name)）：\(PlaybackError.message(for: error))")
       }
     }
@@ -682,7 +693,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   func libraryItemLinks(server: PlaybackServer, itemIDs: [String]) async -> [String: LibraryItemLink]? {
     guard scope.canContinue, allowsPlayback, !itemIDs.isEmpty else { return nil }
-    let items = try? await serverPool.withConnection(to: server) {
+    let items = try? await serverPool.withNamedConnection(to: server) {
       connection -> [ServerMediaItem]? in
       // 这条连接不支持一次读多个条目时不猜，交给调用方按标题识别。
       guard connection.capabilities.contains(.batchItemLookup) else { return nil }
@@ -708,7 +719,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     else { return nil }
     guard scope.canContinue else { return nil }
     return await PlaybackMetadataLookup.withinTimeout {
-      try? await self.serverPool.withConnection(to: server) {
+      try? await self.serverPool.withNamedConnection(to: server) {
         connection -> MediaInfo? in
         guard let item = try await connection.item(id: itemID, timeout: MediaServerHTTP.quickTimeout)
         else { return nil }
@@ -737,9 +748,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 先按外部编号找（同一部片在各台服务器上 ID 不同也能找到），找到就用；找不到再按 MoviePilot 给的 ID 兜底（见 `PlaybackServerPool.idFallbackStrictness`）。
   /// 都没找到、但其中一步出错时抛出那个错误（先报按外部编号查找的）：无法确认这台上没有。
   private func findLibraryItem(
-    _ itemID: String, expected: LibraryItemExpectation, owner: String?, strict: Bool,
+    _ itemID: String, expected: LibraryItemExpectation?, owner: String?, catalog: PlaybackServerCatalog,
     on connection: any MediaServerConnection
   ) async throws -> ServerMediaItem? {
+    let policy = catalog.itemIDPolicy(on: connection.serverName)
+    guard let expected else {
+      return try await connection.item(id: itemID, timeout: MediaServerHTTP.quickTimeout)
+    }
     var searchFailure: Error?
     // 这条连接不支持按外部编号搜索时只用 MoviePilot 给的 ID 兜底，不猜。
     if connection.capabilities.contains(.externalIDSearch) {
@@ -750,7 +765,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         searchFailure = error
       }
     }
-    guard let strictness = PlaybackServerPool.idFallbackStrictness(on: connection.serverName, owner: owner, strict: strict) else {
+    guard let strictness = policy.strictness(on: connection.serverName, owner: owner, expected: expected) else {
       if let searchFailure { throw searchFailure }
       return nil
     }
@@ -778,17 +793,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     _ target: PlaybackTarget, media: MediaInfo?
   ) async throws -> PreparedPlayback {
     await reporter.waitForQueued(atMost: Self.pendingReportWait)
-    let catalog = try await serverPool.catalog()
     var certificateFailures: [String: MediaServerError] = [:]
-    do {
-      return try await prepare(
-        target, catalog: catalog, media: media,
-        certificateFailures: &certificateFailures)
-    } catch let error where !(error is CancellationError) {
-      guard let fresh = try await serverPool.catalogForRetry(), fresh != catalog else { throw error }
-      return try await prepare(
-        target, catalog: fresh, media: media,
-        certificateFailures: &certificateFailures)
+    return try await serverPool.withCatalog(policy: .preparation) { catalog in
+      try await self.prepare(
+        target, catalog: catalog, media: media, certificateFailures: &certificateFailures)
     }
   }
 
@@ -826,14 +834,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         throw PlaybackError.notFound
       }
       expected = nil
-      guard let server = catalog.server(named: serverName) else {
-        throw PlaybackError.noPlayableServer
-      }
-      guard server.isPlayable else {
-        throw server.unavailableReason == .unsupportedType
-          ? PlaybackError.serverNotSupported(server.name) : PlaybackError.noPlayableServer
-      }
-      candidates = [server]
+      candidates = [try catalog.serverForDirectItem(named: serverName)]
     case .episode(let queued, let acceptance):
       return try await episodeResolver.prepareEpisode(
         queued, accepting: acceptance, catalog: catalog,
@@ -842,7 +843,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
     // 媒体库条目逐台找（所属服务器在前），第一台找到的为准。MoviePilot `/mediaserver/play` 只拿 ID 逐台试、
     // 认第一台有这个 ID 的；这里按外部编号找、只在所属服务器上按 ID 兜底，撞号时不播错片，各台 ID 不同也能找到。
-    let strict = catalog.requiresStrictMatch
     var firstError: Error?
     for server in candidates {
       do {
@@ -850,13 +850,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           to: server, certificateFailures: &certificateFailures
         ) {
           connection -> PreparedPlayback? in
-          let found: ServerMediaItem?
-          if let expected {
-            found = try await self.findLibraryItem(
-              itemID, expected: expected, owner: owner, strict: strict, on: connection)
-          } else {
-            found = try await connection.item(id: itemID, timeout: MediaServerHTTP.quickTimeout)
-          }
+          let found = try await self.findLibraryItem(
+            itemID, expected: expected, owner: owner, catalog: catalog, on: connection)
           try self.scope.check()
           guard let item = found else { return nil }
           // 「继续播放」判断之后这份文件过不了起播复核（和按集起播同一处）：之前的判断不算数，不原样播，
@@ -881,9 +876,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           return prepared
         }
         if let prepared { return prepared }
-      } catch let error where error is CancellationError {
-        throw error
       } catch {
+        try PlaybackServerPool.rethrowIfInterrupted(error)
         if firstError == nil { firstError = error }
       }
     }
