@@ -136,7 +136,7 @@ python3 scripts/test-tvos.py --full --runtime 27.2 --skip-top-shelf 2>&1 | tee "
 按它输出的第一行处理：
 
 - `VERDICT: APPROVE`：进入第 9 步。
-- `VERDICT: FIX_BEFORE_PR`：只按它列的问题改。要求补交审批的项，按第 5 步开新的子代理审批，有一项不是 `PASS` 就停下报告。改完重跑第 7 步，再开一个新的子代理复审。只返工一次，第二次还不是 APPROVE 就当 BLOCK。
+- `VERDICT: FIX_BEFORE_PR`：只按它列的问题改。要求补交审批的项，按第 5 步开新的子代理审批，有一项不是 `PASS` 就停下报告。清单因此变了、而本轮改了 `compatibility.json` 时，按第 6 步重做已发布版本审批（覆盖旧的输出文件）；不是 `PASS` 就把 `compatibility.json` 改回去，在 PR 里写明原因，其余登记继续。改完重跑第 7 步，再开一个新的子代理复审。只返工一次，第二次还不是 APPROVE 就当 BLOCK。
 - `VERDICT: BLOCK`，或者第一行不合法：不提交，把审查意见附在报告里结束。
 
 ## 9. 提交、推送、开 PR
