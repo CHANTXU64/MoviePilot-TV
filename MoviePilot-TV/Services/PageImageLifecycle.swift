@@ -645,9 +645,7 @@ final class ImageNavigationCoordinator: ObservableObject {
     rootLifecycle.objectWillChange
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
-    NotificationCenter.default.publisher(
-      for: .imageNavigationPresentationWillReset, object: apiService
-    )
+    apiService.sessionManager.notifications(.imageNavigationPresentationWillReset)
       .sink { [weak self] _ in self?.navigationRevision &+= 1 }
       .store(in: &cancellables)
     if let initialEntry {
@@ -1180,7 +1178,7 @@ final class ImageNavigationCoordinator: ObservableObject {
     navigationRevision &+= 1
 
     if case .media(let media) = entry.route, media.shouldPreloadDetail {
-      let images = media.imageURLs
+      let images = media.imageURLs(using: apiService)
       let entryPoster = entry.loadingPosterURL ?? images.poster
       var posterSources = sourcePosterSources
       var posterURLs = MediaDetailPlaceholderImage.resolveURLs(

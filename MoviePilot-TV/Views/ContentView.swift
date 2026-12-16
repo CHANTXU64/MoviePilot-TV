@@ -2,7 +2,6 @@ import SwiftUI
 
 struct ContentView: View {
   @StateObject private var viewModel: ContentViewModel
-  private var memoryOptimization = MemoryOptimizationSettings()
   @Environment(\.scenePhase) private var scenePhase
   @EnvironmentObject private var topShelfNavigationRouter: TopShelfNavigationRouter
   @EnvironmentObject private var topShelfManager: TopShelfManager
@@ -16,7 +15,7 @@ struct ContentView: View {
     ZStack {
       if viewModel.canPresentContent {
         MainContentView(viewModel: viewModel)
-          .id(viewModel.sessionUIIdentity)
+          .id(viewModel.sessionInstanceID)
       } else if viewModel.isPreparingStartupSession {
         ProgressView("正在准备会话…")
       } else {
@@ -39,9 +38,9 @@ struct ContentView: View {
       guard scenePhase == .active else { return }
       await KingfisherCachePolicy.runDiskCacheMaintenance()
     }
-    .onChange(of: memoryOptimization.isEnabled, initial: true) { _, enabled in
-      KingfisherCachePolicy.apply(memoryOptimizationEnabled: enabled)
-      DetailBackdropReturnPolicy.waitsForRemovedPageBackdrop = enabled
+    .background {
+      SessionMemoryPolicy(apiService: viewModel.sessionManager.current)
+        .id(viewModel.sessionInstanceID)
     }
     .onOpenURL { url in
       // 深链常在 App 尚未激活时到达；立即交接，让 TabView 首次挂载即停在目标 Tab，避免弹回媒体库。
@@ -186,6 +185,7 @@ struct SessionAlerts: ViewModifier {
 }
 
 struct MainContentView: View {
+  private let apiService = APIService.shared
   @ObservedObject var viewModel: ContentViewModel
   private var initialTopShelfRoute: PendingTopShelfRoute? { viewModel.topShelfRoute }
   @State private var mediaActionHandler = MediaActionHandler()
@@ -257,16 +257,34 @@ struct MainContentView: View {
       checkTask = Task {
         try? await Task.sleep(for: .seconds(5))
         guard !Task.isCancelled, allowsRequests else { return }
-        APIService.shared.validateTokenSilently()
+        apiService.validateTokenSilently()
       }
     }
     .onChange(of: scenePhase) { _, phase in
-      if phase == .active, allowsRequests { APIService.shared.validateTokenSilently() }
+      if phase == .active, allowsRequests { apiService.validateTokenSilently() }
     }
     .onDisappear { checkTask?.cancel() }
     .mediaActionAlerts()
-    .playbackPresentation(APIService.shared.sessionScope.playbackCoordinator)
+    .playbackPresentation(apiService.sessionScope.playbackCoordinator)
     .environmentObject(mediaActionHandler)
   }
 
+}
+
+/// 只重绑依赖当前权限、版本的内存策略，根视图的启动任务不随实例重启。
+private struct SessionMemoryPolicy: View {
+  private var settings: MemoryOptimizationSettings
+
+  init(apiService: APIService) {
+    settings = MemoryOptimizationSettings(apiService: apiService)
+  }
+
+  var body: some View {
+    Color.clear
+      .allowsHitTesting(false)
+      .onChange(of: settings.isEnabled, initial: true) { _, enabled in
+        KingfisherCachePolicy.apply(memoryOptimizationEnabled: enabled)
+        DetailBackdropReturnPolicy.waitsForRemovedPageBackdrop = enabled
+      }
+  }
 }

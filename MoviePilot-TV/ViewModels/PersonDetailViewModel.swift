@@ -41,8 +41,8 @@ class PersonDetailViewModel: ObservableObject {
         return false  // 没有新内容
       },
       imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { item in
-        [item.imageURLs.poster].compactMap(\.self)
+      imageWarmURLsProvider: { [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap(\.self)
       },
       onReset: { @MainActor in
         seenKeys.removeAll()  // 重置时清空 seenKeys

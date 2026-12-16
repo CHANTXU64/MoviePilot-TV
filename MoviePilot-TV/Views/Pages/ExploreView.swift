@@ -49,6 +49,7 @@ struct ExploreView: View {
 }
 
 private struct ExploreRootContent: View {
+  private let apiService = APIService.shared
   let isSelected: Bool
   let onOpenSettings: () -> Void
   @StateObject private var viewModel: ExploreViewModel
@@ -84,7 +85,7 @@ private struct ExploreRootContent: View {
               )
             },
             onShareTapped: { share in
-              guard APIService.shared.accessPolicy.canViewShares else { return }
+              guard apiService.accessPolicy.canViewShares else { return }
               subscriptionHandler.forkSheetRequest = share
             }
           )
@@ -117,7 +118,7 @@ private struct ExploreRootContent: View {
           }
         }
       }
-    .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: APIService.shared)) { _ in
+    .onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in
       subscriptionHandler.cancelPresentation()
       subscriptionHandler = SubscriptionHandler()
     }

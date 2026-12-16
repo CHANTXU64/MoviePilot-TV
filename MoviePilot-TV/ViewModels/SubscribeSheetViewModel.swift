@@ -63,7 +63,7 @@ class SubscribeSheetViewModel: ObservableObject {
   private struct CreatedSubscriptionReceipt {
     let id: Int
     let profileKey: String
-    var session: APIServiceSessionSnapshot
+    var credentialID: UUID
     /// 发“新增”之前当前账号能看到的订阅。后端按季去重，“新增”拿回的 ID 在这里面就是原本就有的订阅。
     let preexistingIDs: Set<Int>
     /// 认领前不能暂停或删除。保存结果待核对时仍持有回执，供用户重试成功后启用，但退出不能自动删除。
@@ -82,7 +82,7 @@ class SubscribeSheetViewModel: ObservableObject {
   private weak var owner: SessionScope?
   private var ownsCurrentSession: Bool {
     guard let owner else { return false }
-    return owner === apiService.sessionScope
+    return apiService.isValid && owner === apiService.sessionScope
   }
 
   let resolutionOptions = SubscribeRuleChoices.resolution
@@ -341,7 +341,7 @@ class SubscribeSheetViewModel: ObservableObject {
             createdSubscriptionReceipt = CreatedSubscriptionReceipt(
               id: newId,
               profileKey: profileKey,
-              session: sessionSnapshot,
+              credentialID: apiService.session.credentialID,
               preexistingIDs: preexistingIDs
             )
             if shouldRollbackCreatedSubscription {
@@ -449,7 +449,7 @@ class SubscribeSheetViewModel: ObservableObject {
           ruleGroupOptions = .idle
           return
         }
-        // 换票会取消旧请求，仍在原面板内时保留独立重试入口。
+        // 换票后丢弃旧凭据的读取结果，原面板保留独立重试入口。
         Logger.warning("订阅面板的优先级规则组加载失败")
         ruleGroupOptions = .failed
       }
@@ -489,7 +489,7 @@ class SubscribeSheetViewModel: ObservableObject {
     guard let receipt = createdSubscriptionReceipt,
       subscribe.id == receipt.id,
       apiService.profileKey == receipt.profileKey,
-      apiService.isSessionUnchanged(from: receipt.session)
+      ownsCurrentSession, receipt.credentialID == apiService.session.credentialID
     else {
       return nil
     }
@@ -541,7 +541,7 @@ class SubscribeSheetViewModel: ObservableObject {
     if hasResumedCreatedSubscription { expected.state = "R" }
     guard !row.hasEpisodeTrialMarker, row.state == (hasResumedCreatedSubscription ? "R" : "S"),
       row == expected else { throw changed }
-    createdSubscriptionReceipt?.session = snapshot
+    createdSubscriptionReceipt?.credentialID = apiService.session.credentialID
   }
 
   private func prepareCreatedSubscription(
@@ -738,12 +738,15 @@ class SubscribeSheetViewModel: ObservableObject {
     didWriteInLastSave = false
 
     let snapshot = apiService.sessionSnapshot()
+    let credential = apiService.session.credentialID
     let needsWrite = !isSaved || savedDraft != original
     let ownsCreatedSubscription = createdSubscriptionReceipt != nil
     var verifiedSavedRecord = false
     // 启用或搜索中可能切号，已受理的保存仍返回成功，只有原会话能接收写入的那份草稿。
     defer {
-      if didWriteInLastSave || verifiedSavedRecord, canPublishLoadResult(from: snapshot) {
+      if (didWriteInLastSave && apiService.session.credentialID == credential) || verifiedSavedRecord,
+        canPublishLoadResult(from: snapshot)
+      {
         onSave?(original)
       }
     }
@@ -762,8 +765,8 @@ class SubscribeSheetViewModel: ObservableObject {
           result = try await apiService.saveSubscription(original: original, draft: savedDraft)
           guard apiService.isSessionUnchanged(from: snapshot) else { throw CancellationError() }
         } catch {
-          // 写入中途换票无法判断保存结果，关闭面板时不能再自动删除。
-          if !isSaved, !apiService.isSessionUnchanged(from: snapshot) || (error as? APIError)?.isUnconfirmedWrite == true {
+          // 换票时未收到明确回执，关闭面板时不能再自动删除。
+          if !isSaved, apiService.session.credentialID != credential || (error as? APIError)?.isUnconfirmedWrite == true {
             createdSubscriptionReceipt?.phase = .saveUnconfirmed
           }
           throw error
@@ -797,7 +800,7 @@ class SubscribeSheetViewModel: ObservableObject {
           }
           hasResumedCreatedSubscription = true
         } catch is CancellationError {
-          if ownsCurrentSession, !apiService.isSessionUnchanged(from: snapshot) {
+          if ownsCurrentSession, apiService.session.credentialID != credential {
             saveIssue = .failure("订阅已保存，登录凭据已刷新，尚未确认是否启用。请重试以核对状态并启用。")
           }
           return true
@@ -817,13 +820,17 @@ class SubscribeSheetViewModel: ObservableObject {
       try apiService.validateSessionSnapshot(snapshot)
       let aliases = owner?.confirmedMenuSubscriptions.compactMap { $0.value == id ? $0.key : nil } ?? []
       do {
-        let submitted = try await apiService.searchSubscription(id: id)
+        let submitted = try await SessionOperation.$isBackground.withValue(
+          ownsCreatedSubscription || SessionOperation.isBackground
+        ) {
+          try await apiService.searchSubscription(id: id)
+        }
         try apiService.validateSessionSnapshot(snapshot)
         if !submitted {
           saveIssue = .failure("订阅已保存，但没有开始搜索。你可以稍后手动搜索。")
         }
       } catch is CancellationError {
-        if ownsCurrentSession, !apiService.isSessionUnchanged(from: snapshot),
+        if ownsCurrentSession, apiService.session.credentialID != credential,
           apiService.profileKey == profileKey, apiService.accessPolicy.canSubscribe {
           saveIssue = .searchUnconfirmed("订阅已保存。登录凭据已刷新，无法确认搜索是否已提交。" + verificationHint)
           await restoreSavedSubscription(id: id, aliases: aliases, onSave: onSave)
@@ -889,7 +896,11 @@ class SubscribeSheetViewModel: ObservableObject {
   }
 
   private func rollbackCreatedSubscriptionIfNeeded() async {
-    guard !isRollingBackCreatedSubscription, !isSaved, ownsCurrentSession,
+    await SessionOperation.$isBackground.withValue(true) { await rollbackIfVerified() }
+  }
+
+  private func rollbackIfVerified() async {
+    guard apiService.session.canMaintainAccount, !isRollingBackCreatedSubscription, !isSaved, ownsCurrentSession,
       let receipt = createdSubscriptionReceipt, receipt.phase != .saveUnconfirmed,
       apiService.accessPolicy.canSubscribe
     else {
@@ -929,6 +940,6 @@ class SubscribeSheetViewModel: ObservableObject {
     guard shouldNotifySaveSuccessAfterDismiss else { return }
     shouldNotifySaveSuccessAfterDismiss = false
     guard ownsCurrentSession, !mustClose else { return }
-    NotificationCenter.default.post(name: .subscriptionSaveDidComplete, object: nil)
+    NotificationCenter.default.post(name: .subscriptionSaveDidComplete, object: apiService)
   }
 }

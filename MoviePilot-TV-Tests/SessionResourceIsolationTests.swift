@@ -17,7 +17,7 @@ extension SystemSessionBehaviorTests {
     )
     let notification = NotificationManager()
     notification.show(message: "保存成功", duration: 0.02)
-    let originalUIIdentity = service.uiIdentity
+    let originalUIIdentity = service.session.instanceID
 
     let refreshed = sessionToken(userId: 1, accessToken: "a-2", userName: "account-a")
     service.replaceSessionForTesting(
@@ -26,7 +26,7 @@ extension SystemSessionBehaviorTests {
       currentUser: refreshed
     )
 
-    XCTAssertEqual(service.uiIdentity, originalUIIdentity)
+    XCTAssertEqual(service.session.instanceID, originalUIIdentity)
     try await waitUntil { !notification.isShowing }
   }
 
@@ -59,11 +59,12 @@ extension SystemSessionBehaviorTests {
 
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setResourceCookie("resource_cookie=account-a")
-    let service = APIService.testingInstance()
+    let sessionRoot = APIService.testingInstance().sessionManager!
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
-    _ = try await service.login(
+    _ = try await service.sessionManager.login(
       username: "account-a",
       password: "password",
       serverURL: "https://session-refresh-tests.local"
@@ -74,7 +75,9 @@ extension SystemSessionBehaviorTests {
       named: "Cookie",
       forPath: "/api/v1/system/global"
     )
-    XCTAssertEqual(cookieHeader, "resource_cookie=account-a")
+    XCTAssertNil(cookieHeader)
+    let userCookie = await SessionRefreshURLProtocol.stub.header(named: "Cookie", forPath: "/api/v1/system/global/user")
+    XCTAssertEqual(userCookie, "resource_cookie=account-a")
     let protectedURL = try XCTUnwrap(
       URL(string: "https://session-refresh-tests.local/api/v1/system/img/poster")
     )
@@ -105,7 +108,8 @@ extension SystemSessionBehaviorTests {
     let sharedService = APIService.shared
     let persistenceSnapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
     defer { persistenceSnapshot.restore(to: sharedService) }
-    let service = APIService.testingInstance()
+    let sessionRoot = APIService.testingInstance().sessionManager!
+    var service: APIService { sessionRoot.current }
     service.replaceSessionForTesting(
       baseURL: "https://account.local/moviepilot",
       token: nil,
@@ -167,7 +171,8 @@ extension SystemSessionBehaviorTests {
     let persistence = APIServicePersistenceSnapshot.capture()
     defer { persistence.restore() }
 
-    let service = APIService.testingInstance()
+    let sessionRoot = APIService.testingInstance().sessionManager!
+    var service: APIService { sessionRoot.current }
     let coordinator = ImageNavigationCoordinator(apiService: service)
 
     let accountA = sessionToken(userId: 11, accessToken: "nav-a", userName: "nav-account-a")

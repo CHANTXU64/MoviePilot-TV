@@ -148,7 +148,7 @@ struct SubscribeSeasonContentView: View {
       guard allowsEpisodeGroupRequests, apiService.isSessionUnchanged(from: session) else { return }
       try? await viewModel.loadEpisodeGroups()
     }
-    .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: APIService.shared)) { _ in
+    .onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in
       afterSeasonSheetDismiss = nil
       selectedSeasonDetail = nil
       viewModel.sheetSubscribe = nil
@@ -415,7 +415,7 @@ struct SubscribeSeasonContentView: View {
     // 卡片只显示状态，不写「订阅」这类操作提示：按下打开季面板，在面板里订阅或取消。
     MediaCard(
       title: title,
-      posterUrl: APIService.shared.getSeasonPosterURL(
+      posterUrl: apiService.getSeasonPosterURL(
         posterPath: season.poster_path,
         mediaPosterPath: viewModel.mediaInfo.poster_path
       ),
@@ -514,7 +514,7 @@ struct SubscribeSeasonContentView: View {
   private func viewAllCard(nextSeason: TmdbSeason) -> some View {
     MoreCard(
       titleText: "查看全部",
-      posterUrl: APIService.shared.getSeasonPosterURL(
+      posterUrl: apiService.getSeasonPosterURL(
         posterPath: nextSeason.poster_path,
         mediaPosterPath: viewModel.mediaInfo.poster_path
       ),

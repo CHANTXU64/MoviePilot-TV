@@ -33,8 +33,8 @@ class CollectionDetailViewModel: ObservableObject {
         return false
       },
       imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { item in
-        [item.imageURLs.poster].compactMap(\.self)
+      imageWarmURLsProvider: { [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap(\.self)
       },
       preparedFirstPage: preparedItems,
       onReset: { @MainActor in

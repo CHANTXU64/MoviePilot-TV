@@ -29,18 +29,17 @@ private enum SessionCacheLifetime {
 
 /// 一次会话（服务器 + 账号 + 权限指纹）内共享的协作对象。
 ///
-/// 由 `APIService` 按 `uiIdentity` 持有：同账号刷新沿用同一个作用域，换账号或登出时整体拆除并重建。
+/// 由所属 APIService 持有：同账号刷新沿用同一个作用域，换账号或登出时整体拆除并重建。
 /// 因此作用域内的对象不需要各自监听会话变化再自清，生命周期本身保证它们不跨会话存活。
 @MainActor
 final class SessionScope {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  let uiIdentity: String
   let mediaPreloader: MediaPreloader
   let imageWarmer: MPImageWarmer
   let playbackCoordinator: PlaybackCoordinator
-  let episodeTrial: EpisodeTrialService
+  private(set) var episodeTrial: EpisodeTrialService
 
   // MARK: - 短暂内存缓存 (提升二级页面和分季组件流畅度)
   /// 剧集组目录：大多数剧本来就没有，空列表也要存，但只存 1 小时。
@@ -145,8 +144,7 @@ final class SessionScope {
     cancelsAbandonedLoads: true,
     ttlForValue: { $0.hasDisplayableDetail ? SessionCacheLifetime.mediaDetail : nil })
 
-  init(apiService: APIService, uiIdentity: String) {
-    self.uiIdentity = uiIdentity
+  init(apiService: APIService) {
     let downloadClientsCacheClock: () -> Date
     #if TESTING
       downloadClientsCacheClock = apiService.episodeTrialDownloadClientsCacheClock
@@ -164,8 +162,18 @@ final class SessionScope {
       let playback = PlaybackCoordinator(apiService: apiService)
     #endif
     playbackCoordinator = playback
-    episodeTrial = EpisodeTrialService(
-      api: apiService,
+    episodeTrial = Self.makeTrial(apiService, playback: playback)
+  }
+
+  func resetTrial(using apiService: APIService) {
+    episodeTrial.tearDown()
+    episodeTrial = Self.makeTrial(apiService, playback: playbackCoordinator)
+    episodeTrial.activate()
+  }
+
+  private static func makeTrial(_ apiService: APIService, playback: PlaybackCoordinator) -> EpisodeTrialService {
+    EpisodeTrialService(
+      api: apiService, defaults: apiService.sessionManager?.store.defaults ?? .standard, activateImmediately: false,
       libraryScan: { [weak playback] context, scope in
         await playback?.requestLibraryScan(context: context, scope: scope)
       }

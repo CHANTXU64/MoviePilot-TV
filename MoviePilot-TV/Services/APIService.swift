@@ -36,13 +36,23 @@ struct APIServiceLoginResult {
   let token: Token
   let baseURL: String
   let cookies: [HTTPCookie]
+  let check: AccountCheck
+}
+
+struct AccountCheck {
+  var owner: OwnerEvidence
+  var settings: GlobalSettings?
+  var publishesSettings = true
+  var authenticated = true
+  var retryAfter: Date?
 }
 
 private struct APIServiceSessionLease {
-  let epoch: UInt64
+  let credentialID: UUID
   let baseURL: String
   let token: String?
   let runtime: APIServiceSessionRuntime
+  var loginAttempt: UUID?
 }
 
 private final class APIServiceSessionRuntime: @unchecked Sendable {
@@ -269,27 +279,27 @@ nonisolated enum MediaServerImageThumbnail {
 
 @MainActor
 class APIService: ObservableObject {
-  /// 全局唯一的会话实例。实例由 `SessionManager` 绑定，`shared` 只是入口别名。
-  static let appInstance = APIService(sessionManager: SessionManager())
   static var shared: APIService { SessionManager.shared.current }
   static let sessionRefreshAppVersionKey = "lastSessionRefreshAppVersion"
   private static let ambiguousAuthenticationChallengeLimit = 3
   private static let authenticationRetryDelays: [TimeInterval] = [2, 5, 15, 30, 60]
 
-  /// 会话状态的唯一持有者是 `SessionManager`；这里只读，避免出现第二份状态。
-  var session: APIServiceSessionState { sessionManager.session }
-  let sessionManager: SessionManager
+  private(set) var session: APIServiceSessionState
+  weak var sessionManager: SessionManager!
   private let sessionConfiguration: URLSessionConfiguration
   private var runtime: APIServiceSessionRuntime
   private var activeSessionScope: SessionScope?
-  private var activeCandidateLoginCounts: [UInt64: Int] = [:]
-  private var sessionObservation: AnyCancellable?
-
-  /// 登录草稿由会话管理器落盘，这里保留同名入口给登录页和测试使用。
-  var loginDraft: LoginDraft? {
-    get { sessionManager.loginDraft }
-    set { sessionManager.loginDraft = newValue }
-  }
+  private var validity = CurrentValueSubject<Bool, Never>(true)
+  var isValid: Bool { validity.value }
+  var sessionCookies: [HTTPCookie] { runtime.cookieVault.snapshot() }
+  private var evidence: AccountCheck?
+  private var verification: Task<Void, Never>?
+  private var verificationRetry: Task<Void, Never>?
+  private var verificationCount = 0
+  private var retryAfter: Date?
+  private var settingsAttempt = UUID()
+  private var startupSettings: GlobalSettings?
+  private var baseRead: Task<GlobalSettings, Error>?
 
   /// 与当前会话同寿命。阻止自动重试时同时收回已排队的任务，成功校验或换会话后重新开放。
   private enum AuthenticationRetry {
@@ -308,6 +318,17 @@ class APIService: ObservableObject {
   private var didNotifyAmbiguousAuthenticationChallenge = false
 
   #if TESTING
+    /// 仅供旧页面 fixture 逐字段布置初始值。真实登录与探测始终由管理器切换实例。
+    func configureFixture(_ next: APIServiceSessionState, cookies: [HTTPCookie]) {
+      if session.instanceID != next.instanceID {
+        invalidate()
+        activeSessionScope = nil
+        validity = CurrentValueSubject(true)
+        settings = nil
+      }
+      install(next, cookies: cookies, check: nil, probe: false)
+    }
+
     var storedCredentialsForTesting: (username: String?, password: String?) {
       (sessionManager.storedUsername, sessionManager.storedPassword)
     }
@@ -316,6 +337,7 @@ class APIService: ObservableObject {
     var makePlaybackCoordinatorForTesting: (@MainActor (APIService) -> PlaybackCoordinator)?
     var episodeTrialDownloadClientsCacheClock: () -> Date = Date.init
     var authenticationRetryDelaysForTesting: [TimeInterval]?
+    var beforeMediaPublicationForTesting: (@MainActor () async throws -> Void)?
     var isAuthenticationRetryScheduledForTesting: Bool {
       if case .scheduled = authenticationRetry { return true }
       return false
@@ -343,29 +365,11 @@ class APIService: ObservableObject {
   var currentUser: Token? { session.currentUser }
 
   var profileKey: String? {
-    profileKey(for: session)
-  }
-
-  /// 按指定会话状态计算账号键；会话发布的 willSet 回调里 `self.session` 还是旧值，须传回调给的新 `session`。
-  func profileKey(for session: APIServiceSessionState) -> String? {
-    if let key = session.profileKey {
-      return key
-    }
-    return persistedProfileKey(baseURL: session.baseURL, token: session.token)
-  }
-  var uiIdentity: String { session.uiIdentity }
-
-  /// 会话身份尚未恢复（token-only 会话在 /user/current 恢复完成前或恢复失败）时，
-  /// 回退到持久化且与当前 token 匹配的已验证快照，避免四类 profile 偏好读写静默失效。
-  private func persistedProfileKey(baseURL: String, token: String?) -> String? {
-    guard let token, !token.isEmpty,
-      let storedUser = sessionManager.store.loadStoredCurrentUser(),
-      let restoredUser = storedUser.withRestoredAccessToken(token),
-      let userId = restoredUser.user_id
-    else {
-      return nil
-    }
-    return "\(baseURL)|user:\(userId)"
+    guard isValid else { return nil }
+    if let key = session.profileKey { return key }
+    guard let token, !token.isEmpty, let stored = sessionManager?.store.loadStoredCurrentUser(),
+      let matching = stored.withRestoredAccessToken(token) else { return nil }
+    return APIServiceSessionState.profile(baseURL: baseURL, user: matching)
   }
 
   @Published var settings: GlobalSettings? {
@@ -456,45 +460,12 @@ class APIService: ObservableObject {
     guard isSessionUnchanged(from: snapshot) else { throw CancellationError() }
   }
 
-  func restoreCurrentUserFromStorage() -> Bool {
-    guard let storedToken = token else { return false }
-    switch sessionManager.store.persistedCurrentUserState(storedToken: storedToken) {
-    case .restored(let restoredUser):
-      let cookies = runtime.cookieVault.snapshot()
-      replaceSession(
-        baseURL: baseURL,
-        token: storedToken,
-        currentUser: restoredUser,
-        username: sessionManager.storedUsername,
-        password: sessionManager.storedPassword,
-        persist: true,
-        cookies: cookies
-      )
-      return true
-    case .missing, .invalidToken:
-      return false
-    }
-  }
-
-  /// 指定的会话管理器创建实例。会话状态在管理器初始化时已从磁盘恢复。
-  init(sessionManager: SessionManager, sessionConfiguration: URLSessionConfiguration = .ephemeral) {
-    self.sessionManager = sessionManager
+  required init(state: APIServiceSessionState, sessionConfiguration: URLSessionConfiguration, cookies: [HTTPCookie]) {
+    session = state
     self.sessionConfiguration = sessionConfiguration.copy() as! URLSessionConfiguration
     runtime = APIServiceSessionRuntime(
-      identifier: sessionManager.session.imageNamespace,
-      baseURL: sessionManager.session.baseURL,
-      configuration: self.sessionConfiguration
-    )
-    // 视图仍按 `@ObservedObject` 观察本实例；会话发布时同步发出 objectWillChange。
-    sessionObservation = sessionManager.$session
-      .dropFirst()
-      .sink { [weak self] _ in self?.objectWillChange.send() }
-    sessionManager.attachService(self)
-  }
-
-  /// 独立实例（测试和诊断用）：自带一份会话管理器和持久化。
-  convenience init(sessionConfiguration: URLSessionConfiguration = .ephemeral) {
-    self.init(sessionManager: SessionManager(), sessionConfiguration: sessionConfiguration)
+      identifier: state.imageNamespace, baseURL: state.baseURL, configuration: self.sessionConfiguration)
+    runtime.cookieVault.replace(with: cookies)
   }
 
   // 显式非隔离析构。tvOS 18 的隔离析构回部署会在 TaskLocal 里释放未分配指针。
@@ -509,122 +480,101 @@ class APIService: ObservableObject {
     return token != nil
   }
 
-  func logout() {
-    sessionManager.logout()
-  }
-
-  func updateLoginDraft(
-    serverURL: String,
-    username: String,
-    password: String,
-    reason: LoginDraftReason? = nil
-  ) {
-    sessionManager.updateLoginDraft(
-      serverURL: serverURL,
-      username: username,
-      password: password,
-      reason: reason
-    )
-  }
-
-  private var currentOrStoredUser: Token? {
-    if let currentUser {
-      return currentUser
-    }
-    guard let token, !token.isEmpty else { return nil }
-    switch sessionManager.store.persistedCurrentUserState(storedToken: token) {
-    case .restored(let storedUser):
-      return storedUser
-    case .invalidToken, .missing:
-      return nil
-    }
-  }
-
   var canRequestSuperUserEndpoints: Bool {
     accessPolicy.isAdministrator
   }
 
   /// 与权限判断同源的用户名：冷启动时 `/user/current` 尚未返回也能读到已保存的账号。
   var currentOrStoredUserName: String? {
-    currentOrStoredUser?.user_name
+    currentUser?.user_name
   }
 
   var accessPolicy: AccessPolicy {
-    AccessPolicy(user: currentOrStoredUser, backendVersion: settings?.BACKEND_VERSION)
+    AccessPolicy(user: currentUser, backendVersion: settings?.BACKEND_VERSION)
   }
 
   func sessionSnapshot() -> APIServiceSessionSnapshot {
-    APIServiceSessionSnapshot(epoch: session.epoch)
+    APIServiceSessionSnapshot(instanceID: session.instanceID)
   }
 
   func isSessionUnchanged(from snapshot: APIServiceSessionSnapshot) -> Bool {
-    session.epoch == snapshot.epoch
+    isValid && session.instanceID == snapshot.instanceID
   }
 
-  /// 冻结会话的操作只消费一次失效通知；已过期的快照在订阅时立即失效。
   func sessionInvalidationPublisher(for snapshot: APIServiceSessionSnapshot) -> AnyPublisher<Void, Never> {
-    sessionManager.$session
-      .first { $0.epoch != snapshot.epoch }
-      .map { _ in () }
-      .eraseToAnyPublisher()
+    validity.first { [weak self] valid in
+      !valid || self?.session.instanceID != snapshot.instanceID
+    }.map { _ in () }.eraseToAnyPublisher()
   }
 
-  /// 会话切换的实例侧：换传输、在原位置发布新状态，再拆除上一份作用域和缓存。
-  ///
-  /// 发布点由 `SessionManager` 给出的 `commit` 决定，必须落在换传输之后、拆旧作用域之前：
-  /// 发布过早会拿到旧传输里的作用域，发布过晚会先看到新缓存命名空间。
-  func installSessionTransition(
-    to nextState: APIServiceSessionState,
-    cookies: [HTTPCookie],
-    commit: () -> Void
+  func invalidate() {
+    guard isValid else { return }
+    validity.send(false)
+    resetAuthenticationRecoveryState()
+    resetVerification()
+    activeSessionScope?.tearDown()
+    runtime.cancel()
+  }
+
+  private func resetVerification() {
+    verificationRetry?.cancel()
+    verificationRetry = nil
+    verification?.cancel()
+    verification = nil
+    verificationCount = 0
+    retryAfter = nil
+    evidence = nil
+    startupSettings = nil
+    baseRead = nil
+    settingsAttempt = UUID()
+  }
+
+  func install(
+    _ state: APIServiceSessionState, cookies: [HTTPCookie], check: AccountCheck?, probe: Bool
   ) {
-    let oldUIIdentity = session.uiIdentity
-    let oldBaseURL = session.baseURL
-    let oldRuntime = runtime
-    let newRuntime = APIServiceSessionRuntime(
-      identifier: nextState.imageNamespace,
-      baseURL: nextState.baseURL,
-      configuration: sessionConfiguration
-    )
-    newRuntime.cookieVault.replace(with: cookies)
-    runtime = newRuntime
-    commit()
-    oldRuntime.cancel()
-    releaseSessionScopeIfNeeded(for: nextState)
-    invalidateAllSessionCaches()
-    if oldUIIdentity != nextState.uiIdentity || oldBaseURL != nextState.baseURL {
-      settings = nil
+    objectWillChange.send()
+    if !probe {
+      resetAuthenticationRecoveryState()
+      resetVerification()
+      let old = runtime
+      runtime = APIServiceSessionRuntime(
+        identifier: state.imageNamespace, baseURL: state.baseURL, configuration: sessionConfiguration)
+      runtime.cookieVault.replace(with: cookies)
+      old.transport.finishTasksAndInvalidate()
+      activeSessionScope?.invalidateAllCaches()
     }
+    session = state
+    applyCheck(check)
   }
 
-  /// 会话状态的唯一写入方在 `SessionManager`；这里只保留同名入口给现有调用方和测试。
-  func replaceSession(
-    baseURL rawBaseURL: String,
-    token: String?,
-    currentUser: Token?,
-    username: String?,
-    password: String?,
-    persist: Bool,
-    verifiedPermissions: Bool = false,
-    cookies: [HTTPCookie] = []
-  ) {
-    sessionManager.replaceSession(
-      baseURL: rawBaseURL,
-      token: token,
-      currentUser: currentUser,
-      username: username,
-      password: password,
-      persist: persist,
-      verifiedPermissions: verifiedPermissions,
-      cookies: cookies
-    )
+  func applyCheck(_ check: AccountCheck?) {
+    guard let check else { return }
+    evidence = check
+    if session.ownership.pending && verificationCount == 0 { verificationCount = 1 }
+    if let basic = check.settings, check.publishesSettings || settings == nil {
+      startupSettings = basic
+      publishSettings(basic)
+    }
+    retryAfter = [retryAfter, check.retryAfter].compactMap { $0 }.max()
   }
 
-  /// 当前会话的共享协作对象。首次使用时创建；拆除只发生在 `replaceSession`。
+  func markCredentialRejected(_ state: APIServiceSessionState) {
+    session = state
+    runtime.cookieVault.replace(with: [])
+    evidence = nil
+    verificationRetry?.cancel()
+    verificationRetry = nil
+  }
+
+  func resetTrial() {
+    activeSessionScope?.resetTrial(using: self)
+  }
+
   var sessionScope: SessionScope {
     if let activeSessionScope { return activeSessionScope }
-    let scope = SessionScope(apiService: self, uiIdentity: session.uiIdentity)
+    let scope = SessionScope(apiService: self)
     activeSessionScope = scope
+    if isValid { scope.episodeTrial.activate() } else { scope.tearDown() }
     return scope
   }
 
@@ -632,29 +582,20 @@ class APIService: ObservableObject {
 
   var imageWarmer: MPImageWarmer { sessionScope.imageWarmer }
 
-  /// 会话身份变化或登出时同步拆除旧作用域，不依赖对象释放时机。
-  private func releaseSessionScopeIfNeeded(for state: APIServiceSessionState) {
-    guard let scope = activeSessionScope else { return }
-    guard scope.uiIdentity != state.uiIdentity || state.token == nil else { return }
-    activeSessionScope = nil
-    scope.tearDown()
-  }
-
-  private func invalidateAllSessionCaches() {
-    activeSessionScope?.invalidateAllCaches()
-  }
-
   private func currentLease() -> APIServiceSessionLease {
     APIServiceSessionLease(
-      epoch: session.epoch,
+      credentialID: session.credentialID,
       baseURL: session.baseURL,
       token: session.token,
       runtime: runtime
     )
   }
 
-  private func validate(_ lease: APIServiceSessionLease) throws {
-    guard session.epoch == lease.epoch else { throw CancellationError() }
+  private func validate(_ lease: APIServiceSessionLease, receiving semantics: RequestSemantics? = nil) throws {
+    guard isValid else { throw CancellationError() }
+    // 换票和凭据拒绝阻止继续发送，已经发出的写入仍按发送时的约定处理回执。
+    if semantics?.isMutation == true { return }
+    guard session.ownership.credentialRejected != true, lease.runtime === runtime else { throw CancellationError() }
   }
 
   func refreshStoredSessionAfterAppUpdateIfNeeded(
@@ -666,35 +607,17 @@ class APIService: ObservableObject {
     }
 
     let defaults = UserDefaults.standard
+    guard isValid, let sessionManager else { return .noStoredSession }
     if defaults.string(forKey: Self.sessionRefreshAppVersionKey) == normalizedAppVersion {
       if token != nil, currentUser == nil {
-        _ = restoreCurrentUserFromStorage()
-        if token == nil {
-          defaults.set(normalizedAppVersion, forKey: Self.sessionRefreshAppVersionKey)
-          return .noStoredSession
-        }
-        if currentUser == nil {
-          _ = await recoverCurrentUserFromCurrentUserEndpoint()
-          if token == nil {
-            defaults.set(normalizedAppVersion, forKey: Self.sessionRefreshAppVersionKey)
-            return .noStoredSession
-          }
-        }
+        _ = await recoverCurrentUserFromCurrentUserEndpoint()
+        if !sessionManager.current.isLoggedIn { return .noStoredSession }
       }
       return .alreadyRefreshed
     }
-
     guard token != nil else {
       defaults.set(normalizedAppVersion, forKey: Self.sessionRefreshAppVersionKey)
       return .noStoredSession
-    }
-
-    if currentUser == nil {
-      _ = restoreCurrentUserFromStorage()
-      if token == nil {
-        defaults.set(normalizedAppVersion, forKey: Self.sessionRefreshAppVersionKey)
-        return .noStoredSession
-      }
     }
 
     let username = sessionManager.storedUsername
@@ -706,7 +629,7 @@ class APIService: ObservableObject {
           defaults.set(normalizedAppVersion, forKey: Self.sessionRefreshAppVersionKey)
           return .refreshed
         }
-        if token == nil {
+        if !sessionManager.current.isLoggedIn {
           defaults.set(normalizedAppVersion, forKey: Self.sessionRefreshAppVersionKey)
           return .noStoredSession
         }
@@ -716,7 +639,7 @@ class APIService: ObservableObject {
     }
 
     do {
-      _ = try await reloginStoredSession()
+      _ = try await sessionManager.reloginStoredSession()
       defaults.set(normalizedAppVersion, forKey: Self.sessionRefreshAppVersionKey)
       return .refreshed
     } catch {
@@ -725,7 +648,7 @@ class APIService: ObservableObject {
   }
 
   func refreshCurrentUserForStartup() async {
-    _ = await recoverCurrentUserFromCurrentUserEndpoint()
+    await verifyAccount(forceUser: true)
   }
 
   private enum CurrentUserRecoveryOutcome {
@@ -741,15 +664,15 @@ class APIService: ObservableObject {
 
   private func attemptRecoverCurrentUserFromCurrentUserEndpoint() async -> CurrentUserRecoveryOutcome {
     guard token?.isEmpty == false else { return .stopped }
-    let startingEpoch = session.epoch
+    let startingEpoch = session.credentialID
     do {
       let data = try await makeRequest(endpoint: "/user/current")
       let user = try await decodeOrUnwrap(CurrentUserResponse.self, from: data)
-      guard let accessToken = token, !accessToken.isEmpty else { return .stopped }
-      try applyRecoveredCurrentUser(user.token(accessToken: accessToken))
+      guard isValid, session.credentialID == startingEpoch, let accessToken = token, !accessToken.isEmpty else { return .stopped }
+      try applyRecoveredCurrentUser(user.token(accessToken: accessToken), credential: startingEpoch)
       return .recovered
     } catch is CancellationError {
-      return session.epoch != startingEpoch && token != nil && currentUser != nil
+      return session.credentialID != startingEpoch && token != nil && currentUser != nil
         ? .recovered : .stopped
     } catch {
       handleAutomaticSessionRecoveryFailure(error, forEpoch: startingEpoch)
@@ -764,6 +687,7 @@ class APIService: ObservableObject {
     body: Data? = nil,
     timeoutInterval: TimeInterval? = nil
   ) async throws -> Data {
+    if semantics.isMutation { try await prepareMutation() }
     let lease = currentLease()
     do {
       return try await performRequest(
@@ -799,7 +723,7 @@ class APIService: ObservableObject {
 
   private func validateAutomaticRecovery(_ lease: APIServiceSessionLease) throws {
     try Task.checkCancellation()
-    try validate(lease)
+    guard isValid, lease.runtime === runtime, sessionManager?.candidate == nil else { throw CancellationError() }
     if case .blocked(let failure) = authenticationRetry { throw APIError.untrustedRedirect(failure) }
   }
 
@@ -822,7 +746,7 @@ class APIService: ObservableObject {
     try validateAutomaticRecovery(lease)
     if endpoint == "/user/current" {
       guard Self.isDefinitiveCurrentUserRejection(statusCode: statusCode, message: message) else {
-        recordAmbiguousAuthenticationChallenge(forEpoch: lease.epoch)
+        recordAmbiguousAuthenticationChallenge(forEpoch: lease.credentialID)
         return .endpointRejected(statusCode: statusCode, message: message)
       }
     } else {
@@ -830,7 +754,8 @@ class APIService: ObservableObject {
       try validateAutomaticRecovery(lease)
       switch probe {
       case .valid(let recoveredUser):
-        try applyRecoveredCurrentUser(recoveredUser)
+        try applyRecoveredCurrentUser(recoveredUser, credential: lease.credentialID)
+        try validate(lease)
         // 普通请求的 403 经 Bearer 校验后按业务拒绝处理。SSE 的 403 已在 openSSE 按版本分流。
         if statusCode == 403 {
           throw APIError.confirmedForbidden(statusCode: statusCode, message: message)
@@ -843,11 +768,18 @@ class APIService: ObservableObject {
         if error is CancellationError { throw CancellationError() }
         // 无法完成权威校验时保持原会话；网络或服务恢复后可以重试，跳转拒绝则不再自动重试。
         handleAutomaticSessionRecoveryFailure(
-          error, forEpoch: lease.epoch, countsAsAmbiguousChallenge: true)
+          error, forEpoch: lease.credentialID, countsAsAmbiguousChallenge: true)
         return .unresolved(error)
       }
     }
 
+    return try await recoverRejectedCredential(using: lease)
+  }
+
+  private func recoverRejectedCredential(using lease: APIServiceSessionLease) async throws -> SessionRecoveryOutcome {
+    try validateAutomaticRecovery(lease)
+    guard let sessionManager else { throw CancellationError() }
+    sessionManager.rejectCredential(from: self)
     guard let username = sessionManager.storedUsername,
       let password = sessionManager.storedPassword,
       !username.isEmpty, !password.isEmpty
@@ -858,21 +790,21 @@ class APIService: ObservableObject {
 
     do {
       _ = try await sessionManager.login(
-        username: username, password: password, serverURL: lease.baseURL)
+        username: username, password: password, serverURL: lease.baseURL, renewing: true)
       return .sessionReplaced
     } catch is CancellationError {
       throw CancellationError()
     } catch APIError.credentialsRejected {
-      guard session.epoch == lease.epoch else { throw CancellationError() }
+      guard isValid, session.credentialID == lease.credentialID else { throw CancellationError() }
       sessionManager.requireReauthentication(reason: .credentialsRejected)
       return .sessionReplaced
     } catch APIError.mfaUnsupported {
-      guard session.epoch == lease.epoch else { throw CancellationError() }
+      guard isValid, session.credentialID == lease.credentialID else { throw CancellationError() }
       sessionManager.requireReauthentication(reason: .mfaUnsupported)
       return .sessionReplaced
     } catch {
       // 断网、超时、服务端错误和未知响应都不是密码认证结论；跳转拒绝属于配置问题，不自动重试。
-      handleAutomaticSessionRecoveryFailure(error, forEpoch: lease.epoch)
+      handleAutomaticSessionRecoveryFailure(error, forEpoch: lease.credentialID)
       return .unresolved(error)
     }
   }
@@ -882,7 +814,7 @@ class APIService: ObservableObject {
       let data = try await performRequest(
         endpoint: "/user/current",
         semantics: .read,
-        body: nil,
+        body: nil, timeoutInterval: 5,
         lease: lease,
         requireCurrentLease: true
       )
@@ -903,26 +835,16 @@ class APIService: ObservableObject {
     }
   }
 
-  private func applyRecoveredCurrentUser(_ recoveredUser: Token) throws {
-    // 探测或后台重试返回时，手动刷新可能已经开始。旧资料不能推进代际使在途登录失效。
-    guard !isCandidateLoginActive(for: session.epoch) else { throw CancellationError() }
-    guard currentUser != recoveredUser else {
-      resetAuthenticationRecoveryState()
-      // 只补齐记录版本时，保留在途请求和当前传输。
-      sessionManager.markFeaturePermissionsVerified()
-      return
+  private func applyRecoveredCurrentUser(_ user: Token, credential: UUID) throws {
+    guard let sessionManager else { throw CancellationError() }
+    try sessionManager.acceptProbe(from: self, credential: credential, user: user)
+    guard isValid else { return }
+    resetAuthenticationRecoveryState()
+    if session.ownership.pending {
+      if evidence == nil { evidence = AccountCheck(owner: .unavailable) }
+      evidence?.authenticated = true
+      scheduleVerification()
     }
-    let cookies = runtime.cookieVault.snapshot()
-    replaceSession(
-      baseURL: baseURL,
-      token: recoveredUser.access_token,
-      currentUser: recoveredUser,
-      username: sessionManager.storedUsername,
-      password: sessionManager.storedPassword,
-      persist: true,
-      verifiedPermissions: true,
-      cookies: cookies
-    )
   }
 
   private static func isDefinitiveCurrentUserRejection(
@@ -945,8 +867,8 @@ class APIService: ObservableObject {
     ].contains { message.contains($0) }
   }
 
-  private func recordAmbiguousAuthenticationChallenge(forEpoch epoch: UInt64) {
-    guard session.epoch == epoch, token != nil else { return }
+  private func recordAmbiguousAuthenticationChallenge(forEpoch epoch: UUID) {
+    guard isValid, session.credentialID == epoch, token != nil else { return }
     ambiguousAuthenticationChallengeCount += 1
     guard ambiguousAuthenticationChallengeCount >= Self.ambiguousAuthenticationChallengeLimit,
       !didNotifyAmbiguousAuthenticationChallenge
@@ -954,7 +876,7 @@ class APIService: ObservableObject {
       return
     }
     didNotifyAmbiguousAuthenticationChallenge = true
-    NotificationCenter.default.post(name: .authenticationNeedsAttention, object: nil)
+    NotificationCenter.default.post(name: .authenticationNeedsAttention, object: self)
   }
 
   private func resetAmbiguousAuthenticationChallenges() {
@@ -968,14 +890,14 @@ class APIService: ObservableObject {
   }
 
   private func handleAutomaticSessionRecoveryFailure(
-    _ error: Error, forEpoch epoch: UInt64, countsAsAmbiguousChallenge: Bool = false
+    _ error: Error, forEpoch epoch: UUID, countsAsAmbiguousChallenge: Bool = false
   ) {
-    guard session.epoch == epoch, token != nil, !Task.isCancelled, !(error is CancellationError) else { return }
+    guard isValid, session.credentialID == epoch, token != nil, !Task.isCancelled, !(error is CancellationError) else { return }
     if case .blocked = authenticationRetry { return }
     if case APIError.untrustedRedirect(let failure) = error {
       authenticationRetry = .blocked(failure)
       Logger.warning("[Auth] 自动恢复会话被跳转拒绝，停止重试")
-      NotificationCenter.default.post(name: .sessionRecoveryBlocked, object: nil)
+      NotificationCenter.default.post(name: .sessionRecoveryBlocked, object: self)
       return
     }
     if countsAsAmbiguousChallenge {
@@ -990,7 +912,7 @@ class APIService: ObservableObject {
     #endif
     authenticationRetry = .scheduled(Task { [weak self] in
       var attempt = 0
-      retryLoop: while !Task.isCancelled {
+      retryLoop: while !Task.isCancelled && attempt < 4 && !delays.isEmpty {
         let seconds = delays[min(attempt, delays.count - 1)]
         do {
           try await Task.sleep(for: .seconds(seconds))
@@ -998,7 +920,13 @@ class APIService: ObservableObject {
           break
         }
         guard let self else { break }
-        guard !Task.isCancelled, self.session.epoch == epoch, self.token != nil else { break }
+        guard !Task.isCancelled, self.session.credentialID == epoch, self.token != nil else { break }
+        if self.session.ownership.credentialRejected == true {
+          _ = try? await self.recoverRejectedCredential(using: self.currentLease())
+          if self.session.ownership.credentialRejected != true { break retryLoop }
+          attempt += 1
+          continue
+        }
         switch await self.attemptRecoverCurrentUserFromCurrentUserEndpoint() {
         case .recovered, .stopped:
           break retryLoop
@@ -1007,7 +935,7 @@ class APIService: ObservableObject {
         }
       }
       // 被替换的任务已经取消，不能清掉接替它的重试或阻止状态。
-      if !Task.isCancelled, let self, self.session.epoch == epoch {
+      if !Task.isCancelled, let self, self.session.credentialID == epoch {
         self.authenticationRetry = .idle
       }
     })
@@ -1021,7 +949,11 @@ class APIService: ObservableObject {
     lease: APIServiceSessionLease,
     requireCurrentLease: Bool
   ) async throws -> Data {
-    if requireCurrentLease { try validate(lease) }
+    try Task.checkCancellation()
+    if requireCurrentLease {
+      try validate(lease)
+      if semantics.isMutation && !session.canMaintainAccount { throw OwnershipUnconfirmed() }
+    }
     let request = try buildRequest(
       endpoint: endpoint,
       semantics: semantics,
@@ -1036,6 +968,10 @@ class APIService: ObservableObject {
       semantics: semantics
     )
     if let httpResponse = response as? HTTPURLResponse {
+      if httpResponse.statusCode == 429, let date = Self.retryDate(httpResponse),
+        endpoint == "/user/current" || endpoint == "/system/global?token=moviepilot" {
+        throw VerificationThrottled(until: date)
+      }
       try handleHTTPResponse(
         httpResponse,
         data: data,
@@ -1044,7 +980,9 @@ class APIService: ObservableObject {
         requireCurrentLease: requireCurrentLease
       )
     }
-    if requireCurrentLease { try validate(lease) }
+    if requireCurrentLease {
+      try validate(lease, receiving: semantics)
+    }
     return data
   }
 
@@ -1094,7 +1032,7 @@ class APIService: ObservableObject {
       result = try await lease.runtime.transport.data(for: request, delegate: redirect)
     } catch {
       // 会话切换和取消优先：换了会话的请求不该被报成「跳转被拒绝」。
-      if requireCurrentLease, session.epoch != lease.epoch {
+      if requireCurrentLease, !isValid || session.credentialID != lease.credentialID {
         throw CancellationError()
       }
       if error is CancellationError || (error as? URLError)?.code == .cancelled {
@@ -1106,7 +1044,7 @@ class APIService: ObservableObject {
       throw APIError.networkError(error)
     }
     try Task.checkCancellation()
-    if requireCurrentLease { try validate(lease) }
+    if requireCurrentLease { try validate(lease, receiving: semantics) }
     if let failure = redirect.failure(for: result.1) {
       throw APIError.untrustedRedirect(failure)
     }
@@ -1144,7 +1082,7 @@ class APIService: ObservableObject {
     lease: APIServiceSessionLease,
     requireCurrentLease: Bool
   ) throws {
-    if let responseURL = response.url {
+    if let responseURL = response.url, !requireCurrentLease || session.ownership.credentialRejected != true {
       lease.runtime.cookieVault.update(from: response, for: responseURL)
     }
     let errorPayload = Self.decodeErrorPayload(from: data)
@@ -1167,11 +1105,12 @@ class APIService: ObservableObject {
           throw APIError.credentialsRejected
         }
       }
-      if endpoint == "/login/access-token" {
-        recordAmbiguousAuthenticationChallenge(forEpoch: lease.epoch)
+      if endpoint == "/login/access-token", lease.loginAttempt == sessionManager?.candidate {
+        recordAmbiguousAuthenticationChallenge(forEpoch: lease.credentialID)
       }
-      if requireCurrentLease, session.epoch == lease.epoch {
-        if isCandidateLoginActive(for: lease.epoch) {
+      if requireCurrentLease {
+        try validate(lease)
+        if sessionManager?.candidate != nil {
           throw CancellationError()
         }
         throw APIError.authenticationChallenge(
@@ -1323,7 +1262,7 @@ class APIService: ObservableObject {
     _ type: T.Type,
     from data: Data
   ) async throws -> T {
-    let decodeEpoch = session.epoch
+    let decodeEpoch = session.credentialID
     let decoded: T
     if type == MediaInfo.self {
       let mappedMedia = try await decodeMediaInfoInBackground(from: data)
@@ -1350,7 +1289,12 @@ class APIService: ObservableObject {
     } else {
       decoded = try decodeOrUnwrapSync(from: data)
     }
-    guard session.epoch == decodeEpoch else { throw CancellationError() }
+    #if TESTING
+      if type == MediaInfo.self || type == [MediaInfo].self {
+        try await beforeMediaPublicationForTesting?()
+      }
+    #endif
+    guard isValid, session.credentialID == decodeEpoch else { throw CancellationError() }
     return decoded
   }
 
@@ -1392,54 +1336,21 @@ class APIService: ObservableObject {
   /// 仅在 App 启动、切回前台或 Tab 切换时调用，频率极低且不阻塞 UI。
   /// Token 失效时优先用保存的凭据自动登录，当前验证随会话切换结束。
   func validateTokenSilently() {
-    guard isLoggedIn, !isCandidateLoginActive(for: session.epoch) else { return }
-    if case .blocked = authenticationRetry { return }
-    let epoch = session.epoch
-    Task {
-      guard session.epoch == epoch, !Task.isCancelled else { return }
-      do {
-        _ = try await makeRequest(endpoint: "/user/current")
-        Logger.debug("Token/Session validation successful.")
-      } catch let error as APIError where error.configurationFailure != nil {
-        handleAutomaticSessionRecoveryFailure(error, forEpoch: epoch)
-      } catch {
-        Logger.debug("Silent token validation background process handled: \(error)")
-      }
-    }
-  }
-
-  /// 登录获取 Token
-  /// - 对应前端: MoviePilot-Frontend/src/pages/login.vue
-  /// - 应用场景: 用户登录验证并获取访问令牌。
-  ///
-  /// 会话提交在 `SessionManager.login`：这里只用空凭据的候选传输完成一次请求，
-  /// 不在本方法内换会话，避免传输和记录分两次提交。
-  func login(
-    username: String,
-    password: String,
-    serverURL: String? = nil,
-    fromLoginPage: Bool = false
-  ) async throws -> Token {
-    try await sessionManager.login(
-      username: username,
-      password: password,
-      serverURL: serverURL,
-      fromLoginPage: fromLoginPage
-    )
+    guard isValid, isLoggedIn, sessionManager?.candidate == nil else { return }
+    Task { [weak self] in await self?.verifyAccount(foreground: true) }
   }
 
   func performLoginRequest(
     username: String,
     password: String,
     serverURL: String? = nil,
-    fromLoginPage: Bool = false
+    fromLoginPage: Bool, attempt: UUID
   ) async throws -> APIServiceLoginResult {
     guard let targetBaseURL = SessionStore.normalizedBaseURL(serverURL ?? baseURL) else {
       throw APIError.invalidURL
     }
-    let startingEpoch = session.epoch
-    beginCandidateLogin(for: startingEpoch)
-    defer { endCandidateLogin(for: startingEpoch) }
+    let startingEpoch = session.credentialID
+    guard isValid else { throw CancellationError() }
     let candidateRuntime = APIServiceSessionRuntime(
       baseURL: targetBaseURL, configuration: sessionConfiguration)
     defer { candidateRuntime.cancel() }
@@ -1454,10 +1365,10 @@ class APIService: ObservableObject {
     }
 
     let candidateLease = APIServiceSessionLease(
-      epoch: startingEpoch,
+      credentialID: startingEpoch,
       baseURL: targetBaseURL,
       token: nil,
-      runtime: candidateRuntime
+      runtime: candidateRuntime, loginAttempt: attempt
     )
     let data = try await performRequest(
       endpoint: "/login/access-token",
@@ -1473,34 +1384,18 @@ class APIService: ObservableObject {
       // 反向代理的登录页、地址不是 MoviePilot 时这里解不出来；原始 DecodingError 的默认描述是英文，不给用户看。
       throw APIError.decodingError(error)
     }
-    guard session.epoch == startingEpoch else { throw CancellationError() }
-
+    guard isValid, session.credentialID == startingEpoch, sessionManager?.candidate == attempt else {
+      throw CancellationError()
+    }
+    guard !tokenResponse.access_token.isEmpty else { throw APIError.unauthorized }
+    let authorized = APIServiceSessionLease(
+      credentialID: startingEpoch, baseURL: targetBaseURL, token: tokenResponse.access_token, runtime: candidateRuntime)
+    let check = await readAccount(using: authorized, previous: nil, candidate: true)
     return APIServiceLoginResult(
       token: tokenResponse,
       baseURL: targetBaseURL,
-      cookies: candidateRuntime.cookieVault.snapshot()
+      cookies: candidateRuntime.cookieVault.snapshot(), check: check
     )
-  }
-
-  func reloginStoredSession() async throws -> Token {
-    try await sessionManager.reloginStoredSession()
-  }
-
-  private func beginCandidateLogin(for epoch: UInt64) {
-    activeCandidateLoginCounts[epoch, default: 0] += 1
-  }
-
-  private func endCandidateLogin(for epoch: UInt64) {
-    guard let count = activeCandidateLoginCounts[epoch] else { return }
-    if count > 1 {
-      activeCandidateLoginCounts[epoch] = count - 1
-    } else {
-      activeCandidateLoginCounts.removeValue(forKey: epoch)
-    }
-  }
-
-  private func isCandidateLoginActive(for epoch: UInt64) -> Bool {
-    activeCandidateLoginCounts[epoch, default: 0] > 0
   }
 
   /// 获取媒体统计数据
@@ -1530,33 +1425,39 @@ class APIService: ObservableObject {
   /// 获取全局设置
   /// - 对应前端: MoviePilot-Frontend/src/utils/globalSetting.ts (fetchGlobalSettings)
   /// - 应用场景: 初始化系统基础配置（如 TMDB 图片域名、是否启用图片缓存等）。
+  private func publishSettings(_ basic: GlobalSettings) {
+    settingsAttempt = UUID()
+    settings = basic
+  }
+
   func fetchSettings() async throws -> GlobalSettings {
-    let snapshot = sessionSnapshot()
+    guard isValid else { throw CancellationError() }
+    let lease = currentLease()
+    let basic: GlobalSettings
+    if let startupSettings {
+      basic = startupSettings
+      self.startupSettings = nil
+    } else {
+      basic = try await loadBaseSettings(using: lease)
+      guard isValid, lease.runtime === runtime else { throw CancellationError() }
+      publishSettings(basic)
+    }
+    let attempt = settingsAttempt
+    guard token != nil else { return basic }
     do {
-      let data = try await makeRequest(endpoint: "/system/global?token=moviepilot")
-      var response = try await decodeOrUnwrap(GlobalSettings.self, from: data)
-      // 版本号只影响协议选择：先按基础设置解析，避免 /system/global/user 较慢时
-      // 保存仍走未知形状、后续搜索又用错 HTTP 方法。用户设置合并后再发布 settings。
-      guard isSessionUnchanged(from: snapshot) else { throw CancellationError() }
-      backendEndpoints = BackendEndpoints.resolve(backendVersion: response.BACKEND_VERSION)
-      if token != nil {
-        do {
-          guard isSessionUnchanged(from: snapshot) else { throw CancellationError() }
-          let userData = try await makeRequest(endpoint: "/system/global/user")
-          let userSettings = try await decodeOrUnwrap(GlobalSettings.self, from: userData)
-          response.mergeUserSettings(userSettings)
-        } catch is CancellationError {
-          throw CancellationError()
-        } catch {
-          Logger.error("[fetchSettings] Failed to fetch user settings: \(error)")
-        }
-      }
-      guard isSessionUnchanged(from: snapshot) else { throw CancellationError() }
-      self.settings = response
-      return response
+      let data = try await makeRequest(endpoint: "/system/global/user")
+      let user = try await decodeOrUnwrap(GlobalSettings.self, from: data)
+      guard isValid, lease.runtime === runtime, attempt == settingsAttempt else { throw CancellationError() }
+      var merged = basic
+      merged.mergeUserSettings(user)
+      settings = merged
+      return merged
+    } catch is CancellationError {
+      throw CancellationError()
     } catch {
-      Logger.error("[fetchSettings] Failed to fetch settings: \(error)")
-      throw error
+      guard isValid, lease.runtime === runtime, attempt == settingsAttempt else { throw CancellationError() }
+      Logger.warning("[Session] 无法读取用户设置")
+      return basic
     }
   }
 
@@ -2907,7 +2808,7 @@ class APIService: ObservableObject {
         try validate(lease)
         if response.statusCode == 401 {
           // 切号候选登录期间普通请求静默取消，开流保持同一行为，不把结果记成歧义挑战。
-          if isCandidateLoginActive(for: lease.epoch) { throw CancellationError() }
+          if sessionManager?.candidate != nil { throw CancellationError() }
           // 401 可能只是资源 Cookie 过期而 Bearer 仍有效：先由 `/user/current` 判定，不能直接当成登录失效。
           switch try await recoverSessionAfterAuthenticationChallenge(
             lease,
@@ -3019,7 +2920,7 @@ class APIService: ObservableObject {
               continuation.finish()
               return
             }
-            if self.session.epoch != lease.epoch || (error as? URLError)?.code == .cancelled {
+            if !self.isValid || self.session.credentialID != lease.credentialID || (error as? URLError)?.code == .cancelled {
               continuation.finish(throwing: CancellationError())
               return
             }
@@ -4645,7 +4546,7 @@ class APIService: ObservableObject {
       try validate(lease)
       return resource
     } catch {
-      if session.epoch != lease.epoch || error is CancellationError
+      if !isValid || session.credentialID != lease.credentialID || error is CancellationError
         || (error as? URLError)?.code == .cancelled
       {
         throw CancellationError()
@@ -4719,4 +4620,224 @@ private struct CustomRuleCreateBody: Encodable {
   let name: String
   let include: String?
   let seeders: String?
+}
+
+private struct WidgetIdentity: Decodable {
+  let owner: String
+}
+
+// MARK: - 归属核对与写入准备
+
+extension APIService {
+  /// 基础配置使用单独的匿名传输，既不带 Bearer，也不接受浏览会话的 Cookie。
+  private func readBaseSettings(baseURL: String) async throws -> GlobalSettings {
+    let anonymous = APIServiceSessionRuntime(baseURL: baseURL, configuration: sessionConfiguration)
+    defer { anonymous.cancel() }
+    let lease = APIServiceSessionLease(
+      credentialID: session.credentialID, baseURL: baseURL, token: nil, runtime: anonymous)
+    let data = try await performRequest(
+      endpoint: "/system/global?token=moviepilot", semantics: .read, body: nil, timeoutInterval: 5,
+      lease: lease, requireCurrentLease: false)
+    return try decodeOrUnwrapSync(from: data)
+  }
+
+  private func loadBaseSettings(using lease: APIServiceSessionLease) async throws -> GlobalSettings {
+    guard isValid, runtime === lease.runtime else { throw CancellationError() }
+    if let baseRead { return try await baseRead.value }
+    let task = Task { try await readBaseSettings(baseURL: lease.baseURL) }
+    baseRead = task
+    defer { if baseRead == task { baseRead = nil } }
+    return try await task.value
+  }
+
+  private struct VerificationThrottled: Error {
+    let until: Date
+  }
+
+  private static func retryDate(_ response: HTTPURLResponse) -> Date? {
+    guard let header = response.value(forHTTPHeaderField: "Retry-After") else { return nil }
+    if let seconds = TimeInterval(header), seconds.isFinite {
+      return Date().addingTimeInterval(max(seconds, 0))
+    }
+    let date = DateFormatter()
+    date.locale = Locale(identifier: "en_US_POSIX")
+    date.timeZone = TimeZone(secondsFromGMT: 0)
+    date.dateFormat = "EEE, dd MMM yyyy HH:mm:ss z"
+    return date.date(from: header)
+  }
+
+  private func readOwner(
+    using lease: APIServiceSessionLease, previous: AccountCheck?, candidate: Bool
+  ) async -> (OwnerEvidence, Date?) {
+    if let previous {
+      switch previous.owner {
+      case .owner, .denied: return (previous.owner, nil)
+      case .malformed, .unavailable: break
+      }
+    }
+    do {
+      let request = try buildRequest(
+        endpoint: "/widget/context", semantics: .read, body: nil, timeoutInterval: 5, lease: lease)
+      if !candidate && (!isValid || runtime !== lease.runtime) { throw CancellationError() }
+      let (data, response) = try await send(
+        request, lease: lease, requireCurrentLease: !candidate, semantics: .read)
+      guard let http = response as? HTTPURLResponse else { return (.unavailable, nil) }
+      if let url = http.url { lease.runtime.cookieVault.update(from: http, for: url) }
+      switch http.statusCode {
+      case 401, 403, 404: return (.denied(http.statusCode), nil)
+      case 429:
+        return (.unavailable, Self.retryDate(http))
+      case 200:
+        guard let context = try? JSONDecoder().decode(ApiResponse<WidgetIdentity>.self, from: data),
+          context.success == true, let owner = context.data?.owner, AccountOwner.isValid(owner)
+        else { return (.malformed, nil) }
+        return (.owner(owner), nil)
+      case 500...599, 408: return (.unavailable, nil)
+      default: return (.malformed, nil)
+      }
+    } catch {
+      return (.unavailable, nil)
+    }
+  }
+
+  private func readAccount(
+    using lease: APIServiceSessionLease, previous: AccountCheck?, candidate: Bool = false
+  ) async -> AccountCheck {
+    async let owner = readOwner(using: lease, previous: previous, candidate: candidate)
+    var basic: GlobalSettings?
+    var throttle: Date?
+    let reuse = MoviePilotVersion(previous?.settings?.BACKEND_VERSION) != nil
+    do {
+      if reuse {
+        basic = previous?.settings
+      } else if candidate {
+        basic = try await readBaseSettings(baseURL: lease.baseURL)
+      } else {
+        basic = try await loadBaseSettings(using: lease)
+      }
+    } catch let limit as VerificationThrottled {
+      throttle = limit.until
+    } catch { /* 留待补查 */ }
+    let result = await owner
+    return AccountCheck(owner: result.0, settings: basic, publishesSettings: !reuse,
+      retryAfter: [throttle, result.1].compactMap { $0 }.max())
+  }
+
+  /// 所有等待者只等本次短核对。取消单个业务任务不会撤掉其他调用者共用的核对。
+  func verifyAccount(forceUser: Bool = false, foreground: Bool = false) async {
+    guard isValid, token != nil, sessionManager?.candidate == nil else { return }
+    if let verification { return await verification.value }
+    if let retryAfter, retryAfter > Date() { return }
+    if case .blocked = authenticationRetry, !forceUser && !foreground { return }
+    verificationRetry?.cancel()
+    verificationRetry = nil
+    if verificationCount >= 5 { verificationCount = 0 }
+    verificationCount += 1
+    let lease = currentLease()
+    let task = Task { [weak self] in
+      guard let self else { return }
+      await self.performVerification(lease, forceUser: forceUser)
+    }
+    verification = task
+    await task.value
+    guard verification == task else { return }
+    verification = nil
+    if session.ownership.pending {
+      if verificationCount >= 5 {
+        retryAfter = max(retryAfter ?? .distantPast, Date().addingTimeInterval(10))
+      } else {
+        scheduleVerification()
+      }
+    } else {
+      verificationCount = 0
+    }
+  }
+
+  private func performVerification(_ lease: APIServiceSessionLease, forceUser: Bool) async {
+    if session.ownership.credentialRejected == true {
+      _ = try? await recoverRejectedCredential(using: lease)
+      return
+    }
+    // 完整启动核对即使原 token 可用也要查归属。回前台、切 Tab 只补仍缺的项。
+    let prior = forceUser ? nil : evidence
+    let settingsID = settingsAttempt
+    async let lookup = readAccount(using: lease, previous: prior)
+    var user: Token?
+    var authenticated = prior?.authenticated == true
+    if forceUser || !session.ownership.pending || !authenticated {
+      let result = await probeCurrentUser(using: lease)
+      guard isValid, lease.runtime === runtime, sessionManager?.candidate == nil else { return }
+      switch result {
+      case .valid(let confirmed):
+        user = confirmed
+        authenticated = true
+        resetAuthenticationRecoveryState()
+      case .rejected:
+        _ = try? await recoverRejectedCredential(using: lease)
+        return
+      case .unavailable(let error):
+        authenticated = false
+        if let throttle = error as? VerificationThrottled { retryAfter = throttle.until }
+        if case APIError.untrustedRedirect = error {
+          handleAutomaticSessionRecoveryFailure(error, forEpoch: lease.credentialID)
+        } else if case APIError.authenticationChallenge = error {
+          recordAmbiguousAuthenticationChallenge(forEpoch: lease.credentialID)
+        }
+      }
+    }
+    var result = await lookup
+    guard isValid, runtime === lease.runtime, !Task.isCancelled else { return }
+    if settingsAttempt != settingsID || !result.publishesSettings {
+      result.settings = settings ?? result.settings
+      result.publishesSettings = false
+    }
+    result.authenticated = authenticated
+    try? sessionManager?.acceptProbe(
+      from: self, credential: lease.credentialID, user: user, check: result)
+  }
+
+  private func scheduleVerification() {
+    guard verification == nil, verificationRetry == nil, verificationCount < 5,
+      isValid, token != nil, session.ownership.pending else { return }
+    guard case .idle = authenticationRetry else { return }
+    #if TESTING
+      let delays = authenticationRetryDelaysForTesting ?? Self.authenticationRetryDelays
+    #else
+      let delays = Self.authenticationRetryDelays
+    #endif
+    guard !delays.isEmpty else { return }
+    let delay = delays[min(max(verificationCount - 1, 0), delays.count - 1)]
+    let seconds = max(delay, retryAfter?.timeIntervalSinceNow ?? 0)
+    verificationRetry = Task { [weak self] in
+      do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+      guard let self, !Task.isCancelled else { return }
+      self.verificationRetry = nil
+      await self.verifyAccount()
+    }
+  }
+
+  func resumeAccountWork() {
+    guard isValid, token != nil else { return }
+    if session.ownership.pending {
+      scheduleVerification()
+    } else {
+      verificationRetry?.cancel()
+      verificationRetry = nil
+      activeSessionScope?.episodeTrial.resumeIfVerified()
+    }
+  }
+
+  func prepareMutation() async throws {
+    try Task.checkCancellation()
+    guard isValid else { throw CancellationError() }
+    if session.canMaintainAccount { return }
+    guard !SessionOperation.isBackground else { throw OwnershipUnconfirmed() }
+    let original = session.account
+    let credential = session.credentialID
+    await verifyAccount()
+    try Task.checkCancellation()
+    guard isValid else { throw CancellationError() }
+    guard original != nil, session.account == original, session.canMaintainAccount,
+      session.credentialID == credential else { throw OwnershipUnconfirmed() }
+  }
 }

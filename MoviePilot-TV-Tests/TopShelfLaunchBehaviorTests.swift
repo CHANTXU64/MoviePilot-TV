@@ -187,7 +187,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       target.path.removeLast()
       XCTAssertEqual(model.selectedTab, route.targetTab, "返回入口所属根页")
     }
-    service.logout()
+    service.sessionManager.logout()
     XCTAssertEqual(model.selectedTab, .home)
   }
 
@@ -820,6 +820,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     service.replaceSessionForTesting(
       baseURL: service.baseURL, token: "renewed", currentUser: service.currentUser
     )
+    TopShelfLaunchURLProtocol.interruptRecognition()
     await fulfillment(of: [recognitionFinished], timeout: 3)
     // 让识别取消返回编排任务；基础详情此时仍处于 1.5 秒重试窗口。
     try await Task.sleep(for: .milliseconds(100))
@@ -882,7 +883,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     viewModel.finishTopShelfOpening(id: second.id)
     XCTAssertFalse(viewModel.isOpeningTopShelf)
 
-    service.logout()
+    service.sessionManager.logout()
     XCTAssertNil(viewModel.topShelfRoute)
     XCTAssertFalse(viewModel.canPresentContent)
     XCTAssertEqual(viewModel.acceptTopShelfRoute(second), .discard)
@@ -897,7 +898,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let model = ContentViewModel(apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await model.prepareStartupIfNeeded()
     let card = try TopShelfDeepLink.url(for: payload(
-      service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey)))
+      service: service, accountKey: service.session.account?.shelfKey))
     service.replaceSessionForTesting(
       baseURL: service.baseURL, token: "launch-token",
       currentUser: Token(
@@ -952,7 +953,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let model = ContentViewModel(apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     model.isPreparingStartupSession = false
     let route = try XCTUnwrap(PendingTopShelfRoute(
-      payload: payload(service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+      payload: payload(service: service, accountKey: service.session.account?.shelfKey)))
     XCTAssertEqual(model.acceptTopShelfRoute(route), .open)
     let retired = model.recommendNavigation
     XCTAssertEqual(retired.topEntryID, route.id)
@@ -976,12 +977,13 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let model = ContentViewModel(apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: service, origin: .explore)))
     XCTAssertEqual(model.acceptTopShelfRoute(route), .preview)
+    model.isPreparingStartupSession = false
     let retired = model.exploreNavigation
     service.replaceSessionForTesting(
       baseURL: service.baseURL, token: "launch-token",
       currentUser: Token(
         access_token: "launch-token", token_type: "bearer", super_user: FlexibleBool(false),
-        permissions: ["discovery": true, "search": true, "subscribe": false, "manage": false],
+        permissions: ["discovery": false, "search": true, "subscribe": false, "manage": false],
         user_id: 901, user_name: "launch-user", avatar: nil))
     XCTAssertFalse(retired === model.exploreNavigation)
     XCTAssertEqual(retired.path.count, 0)
@@ -1229,7 +1231,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertEqual(model.selectedTab, .explore)
     XCTAssertEqual(model.exploreNavigation.path.count, 1)
     XCTAssertFalse(model.isOpeningTopShelf)
-    service.logout()
+    service.sessionManager.logout()
     XCTAssertNil(model.topShelfRoute)
   }
 
@@ -1324,7 +1326,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     try await Task.sleep(for: .milliseconds(300))
     XCTAssertEqual(model.recommendNavigation.path.count, 0, "取消后关面板也不补跳")
     XCTAssertFalse(model.isOpeningTopShelf)
-    service.logout()
+    service.sessionManager.logout()
     XCTAssertNil(model.topShelfRoute)
   }
 
@@ -1361,7 +1363,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertNil(router.pendingRoute, "贵弹窗开着时取消跳转，不留 pending 监听")
     XCTAssertEqual(model.recommendNavigation.path.count, 0)
     XCTAssertFalse(model.isOpeningTopShelf, "取消后不留交接状态")
-    service.logout()
+    service.sessionManager.logout()
   }
 
   func testRealSubscribeSheetCloseReleasesRegistrationAndTopShelfCompletes() async throws {
@@ -1394,7 +1396,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     try await Task.sleep(for: .milliseconds(200))
     XCTAssertNil(router.pendingRoute, "登记释放后 Top Shelf 须正常交接")
     XCTAssertEqual(model.recommendNavigation.path.count, 1)
-    service.logout()
+    service.sessionManager.logout()
   }
 
   func testCostlyRegistrationHealsWhenOwnerDeallocated() {
@@ -1411,7 +1413,9 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let service = makeService()
     let viewModel = ContentViewModel(apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     let other = makeService()
-    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(service: other)))
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload(
+      service: other, accountKey: AccountIdentity(
+        profileKey: try XCTUnwrap(other.session.profileKey), owner: .verified(String(repeating: "b", count: 32))).shelfKey)))
     XCTAssertNotEqual(service.session.imageNamespace, other.session.imageNamespace)
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .discard)
     XCTAssertNil(viewModel.topShelfRoute)
@@ -1429,7 +1433,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
         payload: payload(
           service: service,
           sessionID: "session-written-before-the-refresh",
-          accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+          accountKey: service.session.account?.shelfKey)))
 
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
     XCTAssertEqual(viewModel.topShelfRoute?.id, route.id)
@@ -1446,7 +1450,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
         payload: payload(
-          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+          service: service, accountKey: service.session.account?.shelfKey)))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
     let retired = viewModel.recommendNavigation
     XCTAssertEqual(retired.path.count, 1)
@@ -1480,7 +1484,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
         payload: payload(
-          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+          service: service, accountKey: service.session.account?.shelfKey)))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
 
     service.replaceSessionForTesting(
@@ -1509,7 +1513,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
         payload: payload(
-          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+          service: service, accountKey: service.session.account?.shelfKey)))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
     viewModel.finishTopShelfOpening(id: route.id)
     XCTAssertFalse(viewModel.isOpeningTopShelf)
@@ -1539,7 +1543,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     let router = TopShelfNavigationRouter(store: nil)
     let cardPayload = payload(
-      service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))
+      service: service, accountKey: service.session.account?.shelfKey)
 
     XCTAssertEqual(
       viewModel.handleTopShelfURL(try TopShelfDeepLink.url(for: cardPayload), router: router),
@@ -1569,7 +1573,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
         payload: payload(
-          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+          service: service, accountKey: service.session.account?.shelfKey)))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
 
     let coordinator = viewModel.recommendNavigation
@@ -1595,7 +1599,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
         payload: payload(
-          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+          service: service, accountKey: service.session.account?.shelfKey)))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
 
     service.replaceSessionForTesting(
@@ -1637,7 +1641,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
         payload: payload(
-          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+          service: service, accountKey: service.session.account?.shelfKey)))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
     viewModel.finishTopShelfOpening(id: route.id)
 
@@ -1660,7 +1664,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
         payload: payload(
-          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+          service: service, accountKey: service.session.account?.shelfKey)))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
     XCTAssertTrue(viewModel.isOpeningTopShelf)
 
@@ -1694,7 +1698,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
         payload: payload(
-          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+          service: service, accountKey: service.session.account?.shelfKey)))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
     viewModel.recommendNavigation.push(MediaInfo(tmdb_id: 99, title: "子页面", type: "电影"))
 
@@ -1798,7 +1802,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
         payload: payload(
-          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+          service: service, accountKey: service.session.account?.shelfKey)))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
     XCTAssertEqual(viewModel.selectedTab, .recommend)
 
@@ -1836,7 +1840,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
         payload: payload(
-          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+          service: service, accountKey: service.session.account?.shelfKey)))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
 
     // 换到看不到目标 Tab 的会话：入口挂起等启动校验，而不是继续播放在旧栈里。
@@ -1867,7 +1871,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
         payload: payload(
-          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+          service: service, accountKey: service.session.account?.shelfKey)))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
     XCTAssertEqual(viewModel.recommendNavigation.topEntryID, route.id)
 
@@ -1887,7 +1891,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
         payload: payload(
-          service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+          service: service, accountKey: service.session.account?.shelfKey)))
     XCTAssertEqual(viewModel.acceptTopShelfRoute(route), .preview)
 
     service.replaceSessionForTesting(
@@ -1910,7 +1914,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
       apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     let payload = payload(
       service: service, sessionID: "session-written-before-the-switch",
-      accountKey: TopShelfAccountKey.make(from: service.profileKey))
+      accountKey: service.session.account?.shelfKey)
     let route = try XCTUnwrap(
       PendingTopShelfRoute(
         payload: payload,
@@ -2068,7 +2072,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
   ) -> TopShelfRoutePayload {
     TopShelfRoutePayload(
       sessionID: sessionID ?? service.session.imageNamespace, entryOrigin: origin,
-      accountKey: accountKey, source: doubanID == nil ? "themoviedb" : "douban",
+      accountKey: accountKey ?? (sessionID == nil ? service.session.account?.shelfKey : nil), source: doubanID == nil ? "themoviedb" : "douban",
       mediaID: nil, mediaIDPrefix: nil, tmdbID: tmdbID, doubanID: doubanID, bangumiID: nil,
       anilistID: nil, imdbID: nil, tvdbID: nil, title: "本地标题", type: type,
       year: "2026", season: nil, posterPath: nil, collectionID: nil,
@@ -2160,6 +2164,15 @@ private final class TopShelfLaunchURLProtocol: URLProtocol, @unchecked Sendable 
     onDetailCancelled = callback
   }
 
+  static func interruptRecognition() {
+    lock.lock()
+    let request = pendingRecognition
+    onRecognition = nil
+    pendingRecognition = nil
+    lock.unlock()
+    if let request { request.client?.urlProtocol(request, didFailWithError: URLError(.cancelled)) }
+  }
+
   static func holdRecognitionResponse(_ callback: @escaping @Sendable () -> Void) {
     lock.lock()
     defer { lock.unlock() }
@@ -2205,10 +2218,15 @@ private final class TopShelfLaunchURLProtocol: URLProtocol, @unchecked Sendable 
       callback?()
       return
     }
-    if path == "/api/v1/media/search", let callback = Self.onRecognition {
-      Self.pendingRecognition = self
-      Self.lock.unlock()
-      callback()
+    if path == "/api/v1/media/search" {
+      if let callback = Self.onRecognition {
+        Self.pendingRecognition = self
+        Self.lock.unlock()
+        callback()
+      } else {
+        Self.lock.unlock()
+        respond(#"[{"tmdb_id":42,"title":"本地标题","type":"电影","year":"2026","source":"themoviedb"}]"#)
+      }
       return
     }
     let isDetail = path.hasPrefix("/api/v1/media/")

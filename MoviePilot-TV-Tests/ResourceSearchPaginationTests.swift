@@ -877,22 +877,19 @@ final class ResourceSearchPaginationTests: XCTestCase {
     XCTAssertEqual(PaginationURLProtocol.requests.count, 1)
   }
 
-  func testSameAccountTokenRefreshFinishesCollectionWithoutPublishingPreview() async throws {
+  func testSameAccountTokenRefreshKeepsActiveCollection() async throws {
     let api = try service()
     PaginationURLProtocol.enqueue(source: nil, page: 0, body: frame("append", items: [item("old")]), finish: false)
     let session = ResourceSearchSession(query: .init(keyword: "test"), apiService: api)
     session.start(); try await until { session.retainedCount == 1 }
-    let identity = api.uiIdentity
+    let identity = api.session.instanceID
     api.replaceSessionForTesting(baseURL: api.baseURL, token: "refreshed", currentUser: api.currentUser)
-    XCTAssertEqual(api.uiIdentity, identity, "此路径不会依靠根视图重建收尾")
-    XCTAssertFalse(session.isBusy)
-    XCTAssertFalse(session.rulePending)
-    XCTAssertFalse(session.canContinue)
-    XCTAssertFalse(session.canRestart)
-    XCTAssertNotNil(session.errorMessage)
-    session.continueSearch(); session.restart(); session.updateProjection()
-    await Task.yield()
-    XCTAssertTrue(session.rows.isEmpty)
+    XCTAssertEqual(api.session.instanceID, identity, "此路径不会依靠根视图重建收尾")
+    XCTAssertTrue(session.isBusy)
+    XCTAssertNil(session.errorMessage)
+    session.stop()
+    try await until { !session.isBusy }
+    XCTAssertEqual(session.retainedCount, 1)
     XCTAssertEqual(PaginationURLProtocol.requests.count, 1)
   }
 
@@ -1062,7 +1059,7 @@ final class ResourceSearchPaginationTests: XCTestCase {
   /// 候选登录在途时本页读取被取消：不能写成搜索失败。
   func testCancelledPageCollectionDoesNotShowFailure() async throws {
     let api = APIService.isolatedTestingInstance {
-      CancelledPagedSearchService(sessionConfiguration: $0)
+      APIService.testingManager(configuration: $0, type: CancelledPagedSearchService.self).current
     } as! CancelledPagedSearchService
     api.replaceSessionForTesting(
       baseURL: "https://pagination-tests.local",

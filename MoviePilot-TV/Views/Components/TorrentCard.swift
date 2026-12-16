@@ -219,8 +219,7 @@ struct TorrentCard: View {
         AddDownloadSheet(torrent: torrent, media: media, meta: meta)
       }
       .onReceive(
-        NotificationCenter.default.publisher(
-          for: .imageNavigationPresentationWillReset, object: APIService.shared)
+        SessionManager.shared.notifications(.imageNavigationPresentationWillReset)
       ) { _ in
         showDownload = false
       }

@@ -124,10 +124,10 @@ extension SystemSessionBehaviorTests {
     let restoredService = APIService.testingInstance()
 
     XCTAssertNil(restoredService.token)
-    XCTAssertEqual(restoredService.loginDraft?.serverURL, "")
-    XCTAssertEqual(restoredService.loginDraft?.username, "legacy-user")
-    XCTAssertEqual(restoredService.loginDraft?.password, "legacy-password")
-    XCTAssertEqual(restoredService.loginDraft?.reason, .missingServerURL)
+    XCTAssertEqual(restoredService.sessionManager.loginDraft?.serverURL, "")
+    XCTAssertEqual(restoredService.sessionManager.loginDraft?.username, "legacy-user")
+    XCTAssertEqual(restoredService.sessionManager.loginDraft?.password, "legacy-password")
+    XCTAssertEqual(restoredService.sessionManager.loginDraft?.reason, .missingServerURL)
   }
 
   func testLegacyPlaintextLoginDraftMigratesToKeychain() {
@@ -152,12 +152,12 @@ extension SystemSessionBehaviorTests {
     let restoredService = APIService.testingInstance()
 
     XCTAssertNil(restoredService.token)
-    XCTAssertEqual(restoredService.loginDraft?.serverURL, "https://fallback.local")
-    XCTAssertEqual(restoredService.loginDraft?.username, "fallback-user")
-    XCTAssertEqual(restoredService.loginDraft?.password, "fallback-password")
-    XCTAssertEqual(restoredService.loginDraft?.reason, .credentialsRejected)
+    XCTAssertEqual(restoredService.sessionManager.loginDraft?.serverURL, "https://fallback.local")
+    XCTAssertEqual(restoredService.sessionManager.loginDraft?.username, "fallback-user")
+    XCTAssertEqual(restoredService.sessionManager.loginDraft?.password, "fallback-password")
+    XCTAssertEqual(restoredService.sessionManager.loginDraft?.reason, .credentialsRejected)
     XCTAssertNil(UserDefaults.standard.object(forKey: "loginDraft.v1"))
-    XCTAssertEqual(APIService.testingInstance().loginDraft, restoredService.loginDraft)
+    XCTAssertEqual(APIService.testingInstance().sessionManager.loginDraft, restoredService.sessionManager.loginDraft)
   }
 
   func testLoginDraftTombstoneBlocksStalePasswordCopies() {
@@ -180,7 +180,7 @@ extension SystemSessionBehaviorTests {
 
     let restoredService = APIService.testingInstance()
 
-    XCTAssertNil(restoredService.loginDraft)
+    XCTAssertNil(restoredService.sessionManager.loginDraft)
   }
 
   func testIsolatedTestingInstanceDoesNotLoadLeftoverLoginDraft() {
@@ -201,14 +201,14 @@ extension SystemSessionBehaviorTests {
     UserDefaults.standard.set(leftoverDraft, forKey: "loginDraft.v1")
 
     let isolated = APIService.isolatedTestingInstance()
-    XCTAssertNil(isolated.loginDraft)
+    XCTAssertNil(isolated.sessionManager.loginDraft)
 
     isolated.replaceSessionForTesting(
       baseURL: "https://session-refresh-tests.local",
       token: "token",
       currentUser: sessionToken(userId: 1, accessToken: "token", userName: "test-user")
     )
-    XCTAssertNil(isolated.loginDraft)
+    XCTAssertNil(isolated.sessionManager.loginDraft)
     XCTAssertEqual(UserDefaults.standard.string(forKey: "loginDraft.v1"), leftoverDraft)
   }
 
@@ -256,14 +256,14 @@ extension SystemSessionBehaviorTests {
     )
 
     let service = APIService.testingInstance()
-    XCTAssertEqual(service.loginDraft?.username, "leftover-user")
+    XCTAssertEqual(service.sessionManager.loginDraft?.username, "leftover-user")
 
     service.replaceSessionForTesting(
       baseURL: "https://session-refresh-tests.local",
       token: "token",
       currentUser: sessionToken(userId: 1, accessToken: "token", userName: "test-user")
     )
-    XCTAssertNil(service.loginDraft)
+    XCTAssertNil(service.sessionManager.loginDraft)
   }
 
   func testLegacyCredentialsWithoutTokenAreClearedInsteadOfReloggedIn() {
@@ -299,7 +299,7 @@ extension SystemSessionBehaviorTests {
     defer { snapshot.restore(to: sharedService) }
     let service = APIService.testingInstance()
 
-    _ = try await service.login(
+    _ = try await service.sessionManager.login(
       username: "test-user",
       password: "test-password",
       serverURL: "https://session-refresh-tests.local"

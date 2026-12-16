@@ -142,7 +142,7 @@ struct TransferHistoryView: View {
         viewModel.errorMessage = nil
       }
     }
-    .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: APIService.shared)) { _ in
+    .onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in
       itemForInfoSheet = nil
       viewModel.mutationRetryMessage = nil
       deleteIntent = nil

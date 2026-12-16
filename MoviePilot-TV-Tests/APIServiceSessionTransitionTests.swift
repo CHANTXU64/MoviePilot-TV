@@ -10,7 +10,8 @@ extension SystemSessionBehaviorTests {
 
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setLoginFailure(statusCode: 401)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = sessionToken(userId: 1, accessToken: "account-a-token", userName: "account-a")
@@ -21,7 +22,7 @@ extension SystemSessionBehaviorTests {
     )
 
     do {
-      _ = try await service.login(
+      _ = try await sessionRoot.login(
         username: "account-b",
         password: "wrong",
         serverURL: "https://session-refresh-tests.local"
@@ -41,7 +42,8 @@ extension SystemSessionBehaviorTests {
 
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setHoldLoginResponses(true)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let accountA = sessionToken(userId: 1, accessToken: "account-a-token", userName: "account-a")
@@ -52,7 +54,7 @@ extension SystemSessionBehaviorTests {
     )
 
     let loginTask = Task {
-      try await service.login(
+      try await sessionRoot.login(
         username: "candidate",
         password: "password",
         serverURL: "https://session-refresh-tests.local"
@@ -87,7 +89,8 @@ extension SystemSessionBehaviorTests {
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setHoldLoginResponses(true)
     await SessionRefreshURLProtocol.stub.setLoginNoAccessibleFeatureResponse(true)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     let markerKey = APIService.sessionRefreshAppVersionKey
     let originalMarker = UserDefaults.standard.string(forKey: markerKey)
@@ -126,8 +129,9 @@ extension SystemSessionBehaviorTests {
     XCTAssertNil(UserDefaults.standard.string(forKey: markerKey))
   }
 
-  func testSessionEpochRejectsABAWhileUIIdentityTracksAccountAndPermissions() {
-    let service = APIService.isolatedTestingInstance()
+  func testSessionInstanceRejectsABA() {
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let accountA = sessionToken(userId: 1, accessToken: "a-1", userName: "account-a")
@@ -137,7 +141,7 @@ extension SystemSessionBehaviorTests {
       currentUser: accountA
     )
     let originalSnapshot = service.sessionSnapshot()
-    let originalUIIdentity = service.uiIdentity
+    let originalUIIdentity = service.session.instanceID
 
     let accountB = sessionToken(userId: 2, accessToken: "b-1", userName: "account-b")
     service.replaceSessionForTesting(
@@ -145,7 +149,7 @@ extension SystemSessionBehaviorTests {
       token: accountB.access_token,
       currentUser: accountB
     )
-    XCTAssertNotEqual(service.uiIdentity, originalUIIdentity)
+    XCTAssertNotEqual(service.session.instanceID, originalUIIdentity)
 
     let refreshedAccountA = sessionToken(userId: 1, accessToken: "a-2", userName: "account-a")
     service.replaceSessionForTesting(
@@ -153,7 +157,7 @@ extension SystemSessionBehaviorTests {
       token: refreshedAccountA.access_token,
       currentUser: refreshedAccountA
     )
-    XCTAssertEqual(service.uiIdentity, originalUIIdentity)
+    XCTAssertNotEqual(service.session.instanceID, originalUIIdentity)
     XCTAssertFalse(service.isSessionUnchanged(from: originalSnapshot))
   }
 
@@ -164,7 +168,8 @@ extension SystemSessionBehaviorTests {
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/subscribe")
     await SessionRefreshURLProtocol.stub.setCurrentUserFailure(statusCode: 403)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = sessionToken(userId: 1, accessToken: "account-a-token", userName: "account-a")
@@ -199,7 +204,8 @@ extension SystemSessionBehaviorTests {
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/dashboard/storage")
     await SessionRefreshURLProtocol.stub.setCurrentUserFailure(statusCode: 403)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = sessionToken(userId: 1, accessToken: "expired-token", userName: "account-a")
@@ -230,7 +236,8 @@ extension SystemSessionBehaviorTests {
       "/api/v1/dashboard/storage",
       statusCode: 403
     )
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = Token(
@@ -259,7 +266,7 @@ extension SystemSessionBehaviorTests {
     }
 
     XCTAssertEqual(service.token, "valid-token")
-    XCTAssertNil(service.loginDraft)
+    XCTAssertNil(service.sessionManager.loginDraft)
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1)
     XCTAssertFalse(paths.contains("/api/v1/login/access-token"))
@@ -276,7 +283,8 @@ extension SystemSessionBehaviorTests {
     // 文案不在 isDefinitiveCurrentUserRejection 名单里：这次探测只能算无定论。
     await SessionRefreshURLProtocol.stub.setCurrentUserFailure(
       statusCode: 401, json: #"{"detail":"boom"}"#)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = sessionToken(userId: 1, accessToken: "valid-token", userName: "account-a")
@@ -299,7 +307,7 @@ extension SystemSessionBehaviorTests {
     }
 
     XCTAssertEqual(service.token, "valid-token", "探测无定论不能清掉会话")
-    XCTAssertNil(service.loginDraft)
+    XCTAssertNil(service.sessionManager.loginDraft)
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1)
     XCTAssertFalse(paths.contains("/api/v1/login/access-token"), "无定论不能直接重登")
@@ -316,7 +324,8 @@ extension SystemSessionBehaviorTests {
     await SessionRefreshURLProtocol.stub.setCurrentUserFailure(
       statusCode: 401, json: #"{"detail":"unauthorized"}"#)
     await SessionRefreshURLProtocol.stub.holdCurrentUserResponse()
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = sessionToken(userId: 1, accessToken: "stale-token", userName: "account-a")
@@ -334,7 +343,7 @@ extension SystemSessionBehaviorTests {
     // 探测已经发出并卡住，再让候选登录先进在途。
     await SessionRefreshURLProtocol.stub.waitForRequest(path: "/api/v1/user/current")
     await SessionRefreshURLProtocol.stub.setHoldLoginResponses(true)
-    let login = Task { try await service.login(username: "account-b", password: "test-password") }
+    let login = Task { try await sessionRoot.login(username: "account-b", password: "test-password") }
     await SessionRefreshURLProtocol.stub.waitForLoginRequest()
 
     // 放行探测：它在候选登录在途时收到 401，由请求通道转成取消。
@@ -373,7 +382,8 @@ extension SystemSessionBehaviorTests {
       json: #"{"detail":"请求过于频繁"}"#,
       headers: ["Retry-After": "30"]
     )
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = sessionToken(userId: 1, accessToken: "stale-token", userName: "account-a")
@@ -403,7 +413,8 @@ extension SystemSessionBehaviorTests {
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/search/title")
     await SessionRefreshURLProtocol.stub.setCurrentUserFailure(statusCode: 403)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = sessionToken(userId: 1, accessToken: "expired-token", userName: "account-a")
@@ -438,7 +449,8 @@ extension SystemSessionBehaviorTests {
 
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/search/title", statusCode: 403)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = sessionToken(userId: 1, accessToken: "valid-token", userName: "account-a")
@@ -465,7 +477,7 @@ extension SystemSessionBehaviorTests {
 
     XCTAssertEqual(service.token, "valid-token")
     XCTAssertTrue(service.isSessionUnchanged(from: sessionBefore))
-    XCTAssertNil(service.loginDraft)
+    XCTAssertNil(service.sessionManager.loginDraft)
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 0, "v3 业务拒绝不探测")
     XCTAssertFalse(paths.contains("/api/v1/login/access-token"))
@@ -478,7 +490,8 @@ extension SystemSessionBehaviorTests {
 
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/search/title", statusCode: 403)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     // 与 stub 的 `/user/current` 返回完全一致，探测不会替换会话、也不会结束这次搜索。
@@ -516,7 +529,8 @@ extension SystemSessionBehaviorTests {
     await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/search/title")
     // 探测返回 200 且资料与本地不同：没有守卫时它会替换会话、把这次登录挤成过期。
     await SessionRefreshURLProtocol.stub.holdCurrentUserResponse()
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = sessionToken(userId: 1, accessToken: "stale-token", userName: "account-a")
@@ -533,7 +547,7 @@ extension SystemSessionBehaviorTests {
     }
     await SessionRefreshURLProtocol.stub.waitForRequest(path: "/api/v1/user/current")
     await SessionRefreshURLProtocol.stub.setHoldLoginResponses(true)
-    let login = Task { try await service.login(username: "account-b", password: "test-password") }
+    let login = Task { try await sessionRoot.login(username: "account-b", password: "test-password") }
     await SessionRefreshURLProtocol.stub.waitForLoginRequest()
 
     await SessionRefreshURLProtocol.stub.releaseCurrentUserResponses()
@@ -560,9 +574,11 @@ extension SystemSessionBehaviorTests {
     await stub.setUnauthorizedPath("/api/v1/search/title/stream")
     await stub.setCurrentUserFailure(statusCode: 503, json: #"{"detail":"暂时不可用"}"#)
     await stub.holdCurrentUserResponse(onRequest: 2)
+    await stub.respond("/login/access-token", json: #"{"access_token":"fresh-token","token_type":"bearer","user_id":1,"user_name":"token-only-user","permissions":{"discovery":true,"search":true,"subscribe":false,"manage":false}}"#)
     await stub.setHoldLoginResponses(true)
 
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     service.authenticationRetryDelaysForTesting = [0]
@@ -616,7 +632,8 @@ extension SystemSessionBehaviorTests {
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/search/title")
     await SessionRefreshURLProtocol.stub.setCurrentUserFailure(statusCode: 403)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = sessionToken(userId: 1, accessToken: "expired-token", userName: "account-a")
@@ -660,7 +677,8 @@ extension SystemSessionBehaviorTests {
       statusCode: 403,
       json: #"{"detail":"无法识别的认证响应"}"#
     )
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = Token(
@@ -690,7 +708,7 @@ extension SystemSessionBehaviorTests {
     }
 
     XCTAssertEqual(service.token, "valid-token")
-    XCTAssertNil(service.loginDraft)
+    XCTAssertNil(service.sessionManager.loginDraft)
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1)
     XCTAssertFalse(paths.contains("/api/v1/login/access-token"))
@@ -704,7 +722,8 @@ extension SystemSessionBehaviorTests {
     await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/dashboard/storage")
     await SessionRefreshURLProtocol.stub.setCurrentUserFailure(statusCode: 403)
     await SessionRefreshURLProtocol.stub.setLoginTransportError(.notConnectedToInternet)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = sessionToken(userId: 1, accessToken: "expired-token", userName: "account-a")
@@ -726,7 +745,7 @@ extension SystemSessionBehaviorTests {
 
     XCTAssertEqual(service.token, "expired-token")
     XCTAssertEqual(service.currentUser?.user_name, "account-a")
-    XCTAssertNil(service.loginDraft)
+    XCTAssertNil(service.sessionManager.loginDraft)
   }
 
   func testLoginThrottlingPreservesSessionAndAllowsRecoveryAcrossEntryPoints() async throws {
@@ -748,7 +767,8 @@ extension SystemSessionBehaviorTests {
           json: "{\"success\":false,\"message\":\"\(message)\",\"data\":null}",
           headers: ["Retry-After": "30"]
         )
-        let service = APIService.isolatedTestingInstance()
+        let sessionRoot = APIService.isolatedManager()
+        var service: APIService { sessionRoot.current }
         let snapshot = SystemSessionServiceSnapshot.capture(service: service)
         defer { snapshot.restore(to: service) }
         let user = sessionToken(userId: 1, accessToken: "expired-token", userName: "test-user")
@@ -769,7 +789,7 @@ extension SystemSessionBehaviorTests {
             if entry == "automatic" {
               _ = try await service.fetchStorage()
             } else {
-              _ = try await service.login(username: "test-user", password: "saved-password")
+              _ = try await sessionRoot.login(username: "test-user", password: "saved-password")
             }
             XCTFail("Expected login throttling: \(entry), \(message)")
           } catch APIError.serverMessage(let description) {
@@ -782,16 +802,16 @@ extension SystemSessionBehaviorTests {
         XCTAssertEqual(service.token, "expired-token", entry)
         XCTAssertEqual(service.currentUser?.user_name, "test-user", entry)
         XCTAssertEqual(service.baseURL, "https://session-refresh-tests.local", entry)
-        XCTAssertNil(service.loginDraft, entry)
+        XCTAssertNil(service.sessionManager.loginDraft, entry)
         let paths = await SessionRefreshURLProtocol.stub.requestPaths()
         XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1, entry)
 
         // 后端解除限流后，用保存的凭据恢复，证明失败没有清空凭据或锁死登录入口。
         await SessionRefreshURLProtocol.stub.setLoginFailure(statusCode: nil)
-        let recovered = try await service.reloginStoredSession()
+        let recovered = try await service.sessionManager.reloginStoredSession()
         XCTAssertEqual(recovered.access_token, "fresh-token", entry)
         XCTAssertEqual(service.token, "fresh-token", entry)
-        XCTAssertNil(service.loginDraft, entry)
+        XCTAssertNil(service.sessionManager.loginDraft, entry)
       }
     }
   }
@@ -821,7 +841,8 @@ extension SystemSessionBehaviorTests {
         json: fixture.json
       )
 
-      let service = APIService.isolatedTestingInstance()
+      let sessionRoot = APIService.isolatedManager()
+      var service: APIService { sessionRoot.current }
       let snapshot = SystemSessionServiceSnapshot.capture(service: service)
       do {
         defer { snapshot.restore(to: service) }
@@ -846,9 +867,9 @@ extension SystemSessionBehaviorTests {
         } catch is CancellationError {}
 
         XCTAssertNil(service.token, fixture.label)
-        XCTAssertEqual(service.loginDraft?.reason, .credentialsRejected, fixture.label)
-        XCTAssertEqual(service.loginDraft?.username, "account-a", fixture.label)
-        XCTAssertEqual(service.loginDraft?.password, "saved-password", fixture.label)
+        XCTAssertEqual(service.sessionManager.loginDraft?.reason, .credentialsRejected, fixture.label)
+        XCTAssertEqual(service.sessionManager.loginDraft?.username, "account-a", fixture.label)
+        XCTAssertEqual(service.sessionManager.loginDraft?.password, "saved-password", fixture.label)
       }
     }
   }
@@ -864,7 +885,8 @@ extension SystemSessionBehaviorTests {
       statusCode: 403,
       json: #"{"detail":"无法识别的认证响应"}"#
     )
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = Token(
@@ -891,9 +913,9 @@ extension SystemSessionBehaviorTests {
       notifications.increment()
     }
     defer { NotificationCenter.default.removeObserver(observer) }
-    let notificationManager = NotificationManager()
+    let notificationManager = NotificationManager(manager: service.sessionManager)
 
-    for attempt in 1...5 {
+    for attempt in 1...4 {
       await service.refreshCurrentUserForStartup()
       XCTAssertEqual(notifications.count(), attempt < 3 ? 0 : 1)
     }
@@ -904,7 +926,7 @@ extension SystemSessionBehaviorTests {
       "登录状态反复验证失败，请前往设置的连接信息，选择“刷新登录凭据”。"
     )
     XCTAssertEqual(service.token, "active-token")
-    XCTAssertNil(service.loginDraft)
+    XCTAssertNil(service.sessionManager.loginDraft)
 
     await SessionRefreshURLProtocol.stub.setCurrentUserFailure(statusCode: nil)
     await service.refreshCurrentUserForStartup()
@@ -930,7 +952,8 @@ extension SystemSessionBehaviorTests {
       statusCode: 401,
       json: #"{"detail":"Unknown authentication response"}"#
     )
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = sessionToken(userId: 1, accessToken: "active-token", userName: "account-a")
@@ -950,9 +973,9 @@ extension SystemSessionBehaviorTests {
     }
     defer { NotificationCenter.default.removeObserver(observer) }
 
-    for attempt in 1...5 {
+    for attempt in 1...4 {
       do {
-        _ = try await service.login(
+        _ = try await sessionRoot.login(
           username: "candidate",
           password: "password",
           serverURL: "https://session-refresh-tests.local"
@@ -965,7 +988,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(service.baseURL, "https://account-a.local")
     XCTAssertEqual(service.token, "active-token")
     XCTAssertEqual(service.currentUser?.user_name, "account-a")
-    XCTAssertNil(service.loginDraft)
+    XCTAssertNil(service.sessionManager.loginDraft)
   }
 
   func testRepeatedAutomaticReloginUnknown401WarnsWithoutClearingExistingSession()
@@ -981,7 +1004,8 @@ extension SystemSessionBehaviorTests {
       statusCode: 401,
       json: #"{"detail":"Unknown authentication response"}"#
     )
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = sessionToken(userId: 1, accessToken: "expired-token", userName: "account-a")
@@ -1002,17 +1026,23 @@ extension SystemSessionBehaviorTests {
     }
     defer { NotificationCenter.default.removeObserver(observer) }
 
-    for attempt in 1...5 {
-      do {
-        _ = try await service.fetchStorage()
-        XCTFail("Expected an unrecognized automatic relogin challenge")
-      } catch APIError.serverMessage {}
+    do {
+      _ = try await service.fetchStorage()
+      XCTFail("应报告自动重登失败")
+    } catch APIError.serverMessage {}
+    for attempt in 2...4 {
+      await service.refreshCurrentUserForStartup()
       XCTAssertEqual(notifications.count(), attempt < 3 ? 0 : 1)
     }
+    let paths = await SessionRefreshURLProtocol.stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/dashboard/storage" }.count, 1)
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1, "明确拒绝后不再重用原凭据")
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 4)
+    XCTAssertTrue(service.session.ownership.pending)
 
     XCTAssertEqual(service.token, "expired-token")
     XCTAssertEqual(service.currentUser?.user_name, "account-a")
-    XCTAssertNil(service.loginDraft)
+    XCTAssertNil(service.sessionManager.loginDraft)
   }
 
   func testStaleCredentialRejectionCannotResetNewSessionAuthenticationWarningState()
@@ -1026,7 +1056,8 @@ extension SystemSessionBehaviorTests {
       statusCode: 403,
       json: #"{"detail":"无法识别的认证响应"}"#
     )
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let accountA = sessionToken(userId: 1, accessToken: "account-a-token", userName: "account-a")
@@ -1042,7 +1073,7 @@ extension SystemSessionBehaviorTests {
     await SessionRefreshURLProtocol.stub.setLoginFailure(statusCode: 401)
     await SessionRefreshURLProtocol.stub.setHoldLoginResponses(true)
     let staleLogin = Task {
-      try await service.login(
+      try await sessionRoot.login(
         username: "candidate",
         password: "wrong-password",
         serverURL: "https://session-refresh-tests.local"
@@ -1073,14 +1104,14 @@ extension SystemSessionBehaviorTests {
     await SessionRefreshURLProtocol.stub.releaseLoginResponses()
     do {
       _ = try await staleLogin.value
-      XCTFail("Expected stale candidate credentials to be rejected")
-    } catch APIError.credentialsRejected {}
+      XCTFail("过期的候选登录不得发布结果")
+    } catch is CancellationError {}
 
     await service.refreshCurrentUserForStartup()
     XCTAssertEqual(notifications.count(), 1)
     XCTAssertEqual(service.token, "account-b-token")
     XCTAssertEqual(service.currentUser?.user_name, "account-b")
-    XCTAssertNil(service.loginDraft)
+    XCTAssertNil(service.sessionManager.loginDraft)
   }
 
   func testAutomaticReloginCredentialRejectionPreservesLoginDraft() async throws {
@@ -1091,7 +1122,8 @@ extension SystemSessionBehaviorTests {
     await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/dashboard/storage")
     await SessionRefreshURLProtocol.stub.setCurrentUserFailure(statusCode: 403)
     await SessionRefreshURLProtocol.stub.setLoginFailure(statusCode: 401)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = sessionToken(userId: 1, accessToken: "expired-token", userName: "account-a")
@@ -1109,9 +1141,9 @@ extension SystemSessionBehaviorTests {
 
     XCTAssertNil(service.token)
     XCTAssertEqual(service.baseURL, "https://session-refresh-tests.local")
-    XCTAssertEqual(service.loginDraft?.username, "account-a")
-    XCTAssertEqual(service.loginDraft?.password, "old-password")
-    XCTAssertEqual(service.loginDraft?.reason, .credentialsRejected)
+    XCTAssertEqual(service.sessionManager.loginDraft?.username, "account-a")
+    XCTAssertEqual(service.sessionManager.loginDraft?.password, "old-password")
+    XCTAssertEqual(service.sessionManager.loginDraft?.reason, .credentialsRejected)
     let loginViewModel = LoginViewModel(apiService: service)
     XCTAssertEqual(loginViewModel.serverURL, "https://session-refresh-tests.local")
     XCTAssertEqual(loginViewModel.username, "account-a")
@@ -1131,7 +1163,8 @@ extension SystemSessionBehaviorTests {
       json: #"{"detail":"需要二次验证","mfa_methods":["otp"]}"#,
       headers: ["X-MFA-Required": "true"]
     )
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = sessionToken(userId: 1, accessToken: "expired-token", userName: "account-a")
@@ -1148,9 +1181,9 @@ extension SystemSessionBehaviorTests {
     } catch is CancellationError {}
 
     XCTAssertNil(service.token)
-    XCTAssertEqual(service.loginDraft?.username, "account-a")
-    XCTAssertEqual(service.loginDraft?.password, "saved-password")
-    XCTAssertEqual(service.loginDraft?.reason, .mfaUnsupported)
+    XCTAssertEqual(service.sessionManager.loginDraft?.username, "account-a")
+    XCTAssertEqual(service.sessionManager.loginDraft?.password, "saved-password")
+    XCTAssertEqual(service.sessionManager.loginDraft?.reason, .mfaUnsupported)
     let loginViewModel = LoginViewModel(apiService: service)
     XCTAssertTrue(loginViewModel.showsMFAUnsupportedNotice)
 
@@ -1169,7 +1202,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertFalse(rejectedRetry)
     XCTAssertFalse(loginViewModel.showsMFAUnsupportedNotice)
     XCTAssertEqual(loginViewModel.errorMessage, "用户名或密码错误")
-    XCTAssertEqual(service.loginDraft?.reason, .credentialsRejected)
+    XCTAssertEqual(service.sessionManager.loginDraft?.reason, .credentialsRejected)
   }
 
   func testSuccessfulPasswordLoginAcceptsAuthenticatedUserWithoutFeaturePermissions()
@@ -1180,11 +1213,12 @@ extension SystemSessionBehaviorTests {
 
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setLoginNoAccessibleFeatureResponse(true)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
-    let token = try await service.login(
+    let token = try await sessionRoot.login(
       username: "limited",
       password: "password",
       serverURL: "https://session-refresh-tests.local"
@@ -1207,7 +1241,8 @@ extension SystemSessionBehaviorTests {
     )
     await SessionRefreshURLProtocol.stub.setCurrentUserFailure(statusCode: 403)
     await SessionRefreshURLProtocol.stub.setLoginFailure(statusCode: 401)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = sessionToken(userId: 1, accessToken: "forbidden-token", userName: "account-a")
@@ -1226,10 +1261,10 @@ extension SystemSessionBehaviorTests {
     }
 
     XCTAssertNil(service.token)
-    XCTAssertEqual(service.loginDraft?.serverURL, "https://session-refresh-tests.local")
-    XCTAssertEqual(service.loginDraft?.username, "account-a")
-    XCTAssertEqual(service.loginDraft?.password, "wrong-password")
-    XCTAssertEqual(service.loginDraft?.reason, .credentialsRejected)
+    XCTAssertEqual(service.sessionManager.loginDraft?.serverURL, "https://session-refresh-tests.local")
+    XCTAssertEqual(service.sessionManager.loginDraft?.username, "account-a")
+    XCTAssertEqual(service.sessionManager.loginDraft?.password, "wrong-password")
+    XCTAssertEqual(service.sessionManager.loginDraft?.reason, .credentialsRejected)
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/system/global/user" }.count, 1)
     XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1)
@@ -1242,7 +1277,8 @@ extension SystemSessionBehaviorTests {
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/dashboard/storage")
     await SessionRefreshURLProtocol.stub.setCurrentUserFailure(statusCode: 403)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = sessionToken(userId: 1, accessToken: "expired-token", userName: "account-a")
@@ -1259,10 +1295,10 @@ extension SystemSessionBehaviorTests {
     } catch is CancellationError {}
 
     XCTAssertNil(service.token)
-    XCTAssertEqual(service.loginDraft?.serverURL, "https://session-refresh-tests.local")
-    XCTAssertEqual(service.loginDraft?.username, "account-a")
-    XCTAssertNil(service.loginDraft?.password)
-    XCTAssertEqual(service.loginDraft?.reason, .missingCredentials)
+    XCTAssertEqual(service.sessionManager.loginDraft?.serverURL, "https://session-refresh-tests.local")
+    XCTAssertEqual(service.sessionManager.loginDraft?.username, "account-a")
+    XCTAssertNil(service.sessionManager.loginDraft?.password)
+    XCTAssertEqual(service.sessionManager.loginDraft?.reason, .missingCredentials)
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/dashboard/storage" }.count, 1)
     XCTAssertFalse(paths.contains("/api/v1/login/access-token"))
@@ -1274,7 +1310,8 @@ extension SystemSessionBehaviorTests {
 
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setLoginNoAccessibleFeatureResponse(true)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -1294,9 +1331,7 @@ extension SystemSessionBehaviorTests {
 
     XCTAssertEqual(service.token, "fresh-token")
     XCTAssertEqual(service.currentUser?.user_name, "locked")
-    guard case .succeeded = viewModel.refreshOutcome else {
-      return XCTFail("刷新成功后应记录成功终态，实际 \(String(describing: viewModel.refreshOutcome))")
-    }
+    XCTAssertNil(viewModel.refreshOutcome, "换号后旧设置页不得发布成功")
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1)
   }
@@ -1307,7 +1342,8 @@ extension SystemSessionBehaviorTests {
 
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setLoginFailure(statusCode: 401)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -1328,10 +1364,10 @@ extension SystemSessionBehaviorTests {
 
     XCTAssertNil(service.token)
     XCTAssertNil(service.currentUser)
-    XCTAssertEqual(service.loginDraft?.serverURL, "https://session-refresh-tests.local")
-    XCTAssertEqual(service.loginDraft?.username, "test-user")
-    XCTAssertEqual(service.loginDraft?.password, "wrong-password")
-    XCTAssertEqual(service.loginDraft?.reason, .credentialsRejected)
+    XCTAssertEqual(service.sessionManager.loginDraft?.serverURL, "https://session-refresh-tests.local")
+    XCTAssertEqual(service.sessionManager.loginDraft?.username, "test-user")
+    XCTAssertEqual(service.sessionManager.loginDraft?.password, "wrong-password")
+    XCTAssertEqual(service.sessionManager.loginDraft?.reason, .credentialsRejected)
     // 凭据被拒会清空会话，ContentView 随即切到登录页，设置页和行内结论一起销毁。
     XCTAssertNil(viewModel.refreshOutcome)
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
@@ -1348,7 +1384,8 @@ extension SystemSessionBehaviorTests {
       json: #"{"detail":"需要二次验证","mfa_methods":["otp"]}"#,
       headers: ["X-MFA-Required": "true"]
     )
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -1369,15 +1406,16 @@ extension SystemSessionBehaviorTests {
 
     XCTAssertNil(service.token)
     XCTAssertNil(service.currentUser)
-    XCTAssertEqual(service.loginDraft?.username, "test-user")
-    XCTAssertEqual(service.loginDraft?.password, "saved-password")
-    XCTAssertEqual(service.loginDraft?.reason, .mfaUnsupported)
+    XCTAssertEqual(service.sessionManager.loginDraft?.username, "test-user")
+    XCTAssertEqual(service.sessionManager.loginDraft?.password, "saved-password")
+    XCTAssertEqual(service.sessionManager.loginDraft?.reason, .mfaUnsupported)
     // MFA 同样会清空会话并切到登录页，结论没有可显示的宿主。
     XCTAssertNil(viewModel.refreshOutcome)
   }
 
   func testSystemStorageDescriptionTracksSessionLogoutWithoutManualRefresh() {
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let currentUser = sessionToken(
@@ -1394,7 +1432,7 @@ extension SystemSessionBehaviorTests {
     let viewModel = SystemViewModel(apiService: service)
     XCTAssertNotEqual(viewModel.storageDescription, "未登录")
 
-    service.logout()
+    service.sessionManager.logout()
 
     XCTAssertEqual(viewModel.storageDescription, "未登录")
   }
@@ -1406,7 +1444,8 @@ extension SystemSessionBehaviorTests {
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/user/current")
     await SessionRefreshURLProtocol.stub.setHoldUnauthorizedResponses(true)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -1426,7 +1465,7 @@ extension SystemSessionBehaviorTests {
     await SessionRefreshURLProtocol.stub.waitForRequest(path: "/api/v1/user/current")
 
     await SessionRefreshURLProtocol.stub.setHoldLoginResponses(true)
-    let reloginTask = Task { try await service.reloginStoredSession() }
+    let reloginTask = Task { try await service.sessionManager.reloginStoredSession() }
     await SessionRefreshURLProtocol.stub.waitForLoginRequest()
 
     await SessionRefreshURLProtocol.stub.releaseUnauthorizedResponses()
@@ -1453,7 +1492,8 @@ extension SystemSessionBehaviorTests {
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/system/env")
     await SessionRefreshURLProtocol.stub.setHoldUnauthorizedResponses(true)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 

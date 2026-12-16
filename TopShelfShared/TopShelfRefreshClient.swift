@@ -138,7 +138,8 @@ nonisolated struct TopShelfRefreshClient: Sendable {
 
   @concurrent
   func refresh() async throws {
-    guard let expected = try store.loadState(), let configuration = expected.refreshConfiguration,
+    guard let expected = try store.loadState(), expected.schemaVersion == TopShelfSharedState.currentSchemaVersion,
+      let configuration = expected.refreshConfiguration,
       let selection = expected.selection, expected.activeSessionID == configuration.sessionID,
       let token = readToken(configuration.sessionID)
     else { return }

@@ -81,7 +81,7 @@ struct SubscriptionsView: View {
         }
       }
       // 编辑订阅 Sheet
-      .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: APIService.shared)) { _ in selectedSubscribe = nil }
+      .onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in selectedSubscribe = nil }
       .sheet(item: $selectedSubscribe) { subscribe in
         SubscribeSheet(subscribe: subscribe)
       }
@@ -244,6 +244,7 @@ private struct SubscribeSectionView: View {
 }
 
 private struct SubscribeItemView: View {
+  private let apiService = APIService.shared
   let item: Subscribe
   let loadsImage: Bool
   @ObservedObject var viewModel: SubscriptionsViewModel
@@ -274,7 +275,7 @@ private struct SubscribeItemView: View {
 
   private var sourceDetailTitle: String? {
     guard SystemViewModel.shouldDefaultOpenTMDBDetail,
-      APIService.shared.supportsTMDBRecognitionReporting
+      apiService.supportsTMDBRecognitionReporting
     else { return nil }
     return MediaDetailMenuPolicy.alternateDetailSourceTitle(
       for: item.navigationMediaInfo(), defaultOpenTMDBDetail: true)
@@ -319,7 +320,7 @@ private struct SubscribeItemView: View {
         actionMenu
       }
     }
-    .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: APIService.shared)) { _ in
+    .onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in
       showUnsubscribeConfirm = false
       showsEpisodeTrialNotice = false
     }

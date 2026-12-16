@@ -187,6 +187,7 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
 
   let key: String
 
+  private weak var service: APIService?
   struct SourceIdentity: Equatable {
     let configuration: String
     let cacheKey: String
@@ -237,6 +238,7 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
     apiService: APIService = .shared
   ) {
     self.key = key
+    self.service = apiService
     self.sourceIdentity = SourceIdentity(url: url, apiService: apiService)
     self.url = url
     self.processor = processor
@@ -389,7 +391,7 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
     retrievalStartCount += 1
     // 单元测试只验证 slot 状态机，不应因此发起外部图片请求。
     guard performsImageRetrieval else { return }
-    let service = APIService.shared
+    guard let service, service.isValid else { isRetrieving = false; return }
     var options = service.imageOptions(for: url)
     options.append(.processor(processor))
     if let scaleFactor {
@@ -588,6 +590,7 @@ final class PageManagedImageView: UIImageView {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
+  private let apiService = APIService.shared
   private weak var lifecycle: PageImageLifecycle?
   private var slot: PageImageSlot?
   private weak var demandLease: PageImageDemandLease?
@@ -628,7 +631,7 @@ final class PageManagedImageView: UIImageView {
     let key = Self.slotKey(
       url: url, processor: processor, role: role, gridImageDemandContext: managedGridContext,
       loadsDiskFileSynchronously: loadsDiskFileSynchronously, skipsMemoryCache: skipsMemoryCache,
-      fadeDuration: fadeDuration, scaleFactor: scaleFactor
+      fadeDuration: fadeDuration, scaleFactor: scaleFactor, apiService: apiService
     )
 
     if slot?.key == key, self.lifecycle === managedLifecycle, self.demandLease === demandLease {
@@ -649,7 +652,7 @@ final class PageManagedImageView: UIImageView {
           loadsDiskFileSynchronously: loadsDiskFileSynchronously,
           fadeDuration: fadeDuration,
           scaleFactor: scaleFactor,
-          lifecycle: managedLifecycle
+          lifecycle: managedLifecycle, apiService: apiService
         )
       }
     } else {
@@ -661,7 +664,7 @@ final class PageManagedImageView: UIImageView {
         skipsMemoryCache: skipsMemoryCache,
         loadsDiskFileSynchronously: loadsDiskFileSynchronously,
         fadeDuration: fadeDuration,
-        scaleFactor: scaleFactor
+        scaleFactor: scaleFactor, apiService: apiService
       )
     }
     newSlot.setGridImageDemandContext(managedGridContext)
@@ -683,9 +686,9 @@ final class PageManagedImageView: UIImageView {
     loadsDiskFileSynchronously: Bool = false,
     skipsMemoryCache: Bool,
     fadeDuration: TimeInterval,
-    scaleFactor: CGFloat?
+    scaleFactor: CGFloat?, apiService: APIService = .shared
   ) -> String {
-    let source = PageImageSlot.SourceIdentity(url: url, apiService: .shared)
+    let source = PageImageSlot.SourceIdentity(url: url, apiService: apiService)
     let gridKey = gridImageDemandContext.map {
       "grid:\($0.listIdentity.id.uuidString):\($0.listIdentity.generation):\($0.itemID):\($0.itemIndex)"
     } ?? "grid:none"

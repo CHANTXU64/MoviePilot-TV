@@ -15,11 +15,11 @@ class LoginViewModel: ObservableObject {
   @Published var isLoading = false
   @Published var errorMessage: String?
 
-  private let apiService: APIService
+  private let manager: SessionManager
 
   init(apiService: APIService = .shared) {
-    self.apiService = apiService
-    if let draft = apiService.loginDraft {
+    manager = apiService.sessionManager
+    if let draft = manager.loginDraft {
       serverURL = draft.serverURL
       username = draft.username
       password = draft.password ?? ""
@@ -36,14 +36,14 @@ class LoginViewModel: ObservableObject {
     showsUnsavedSessionNotice = false
     errorMessage = nil
     defer { isLoading = false }
-    apiService.updateLoginDraft(
+    manager.updateLoginDraft(
       serverURL: serverURL,
       username: username,
       password: password
     )
 
     do {
-      _ = try await apiService.login(
+      _ = try await manager.login(
         username: username,
         password: password,
         serverURL: serverURL,
@@ -52,7 +52,7 @@ class LoginViewModel: ObservableObject {
       showsMFAUnsupportedNotice = false
       return true
     } catch APIError.mfaUnsupported {
-      apiService.updateLoginDraft(
+      manager.updateLoginDraft(
         serverURL: serverURL,
         username: username,
         password: password,
@@ -62,7 +62,7 @@ class LoginViewModel: ObservableObject {
       errorMessage = "当前账号已开启 MFA，TV 端暂不支持，请关闭 MFA 后重试"
       return false
     } catch APIError.credentialsRejected {
-      apiService.updateLoginDraft(
+      manager.updateLoginDraft(
         serverURL: serverURL,
         username: username,
         password: password,

@@ -4,6 +4,7 @@ import SwiftUI
 /// 详情页「剧集」行：行头选季（和剧集组），下面是这一季的单集卡片。
 /// 应用内播放可用时，能播的集按下即播，其余的打开单集面板（试看在面板里）；长按有播放、试看、取消试看和详情。
 struct MediaDetailEpisodesView: View {
+  private let apiService = APIService.shared
   let media: MediaInfo
   let tmdbID: Int
   let subscriptionSeasons: SubscribeSeasonViewModel?
@@ -48,7 +49,7 @@ struct MediaDetailEpisodesView: View {
     EpisodeBrowser(
       media: media, tmdbID: tmdbID, groupID: groupID, groupMenu: groupMenu,
       catalog: catalog, allowsRequests: allowsRequests, playback: playback,
-      trial: APIService.shared.sessionScope.episodeTrial,
+      trial: apiService.sessionScope.episodeTrial,
       layout: .shelf(showsHeader: showsHeader, onExpand: onExpand),
       initialSeason: groupID == nil ? initialSeason : nil,
       rowHint: rowHint,
@@ -62,6 +63,7 @@ struct MediaDetailEpisodesView: View {
 }
 
 struct MediaEpisodeGridView: View {
+  private let apiService = APIService.shared
   let request: MediaEpisodeGridRequest
   let imageLifecycle: PageImageLifecycle
   let allowsRequests: Bool
@@ -74,7 +76,7 @@ struct MediaEpisodeGridView: View {
       EpisodeBrowser(
         media: request.mediaInfo, tmdbID: request.tmdbID, groupID: groupID, groupMenu: groupMenu,
         catalog: catalog, allowsRequests: allowsRequests, playback: request.playback,
-        trial: APIService.shared.sessionScope.episodeTrial,
+        trial: apiService.sessionScope.episodeTrial,
         layout: .grid(imageLifecycle),
         initialSeason: groupID == request.initialEpisodeGroup ? request.initialSeason : nil,
         initialEpisodeOffset: groupID == request.initialEpisodeGroup ? request.initialEpisodeOffset : nil,
@@ -618,7 +620,7 @@ private struct EpisodeBrowser: View {
       guard change.concerns(tmdbID: tmdbID, itemID: playback?.libraryItem?.itemID) else { return }
       group.availabilityUpdates += 1
     }
-    .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: APIService.shared)) { _ in
+    .onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in
       afterPanelDismiss = nil
       pendingPanel = nil
       panelEpisode = nil
@@ -1142,7 +1144,7 @@ private struct EpisodeBrowser: View {
   }
 
   private func canPublish(_ session: APIServiceSessionSnapshot) -> Bool {
-    !Task.isCancelled && apiService.uiIdentity == catalog.uiIdentity
+    !Task.isCancelled && apiService.isSessionUnchanged(from: catalog.owner)
       && apiService.isSessionUnchanged(from: session)
   }
 

@@ -1,33 +1,32 @@
 import Combine
 import Foundation
 
-/// 冻结到的会话代际：只用来判断这次发起时的实例是否仍然有效。
-struct APIServiceSessionSnapshot: Equatable {
-  let epoch: UInt64
+struct APIServiceSessionSnapshot: Equatable, Hashable {
+  let instanceID: UUID
 }
 
-/// 一次会话的公开状态：服务器、凭据、用户、代际和图片分区命名。
 struct APIServiceSessionState: Equatable {
   let baseURL: String
   let token: String?
   let currentUser: Token?
-  let epoch: UInt64
   let imageNamespace: String
+  var ownership = AccountOwnership()
+  var instanceID = UUID()
+  var credentialID = UUID()
+  var upgradingShelfFrom: String?
 
-  var profileKey: String? {
-    guard let userId = currentUser?.user_id else { return nil }
-    return "\(baseURL)|user:\(userId)"
+  static func profile(baseURL: String, user: Token?) -> String? {
+    guard let id = user?.user_id, id > 0 else { return nil }
+    return "\(baseURL)|user:\(id)"
   }
 
-  var uiIdentity: String {
-    guard token != nil else { return "logged-out" }
-    guard let profileKey else { return "pending:\(baseURL)" }
-    return "\(profileKey)|\(permissionFingerprint)"
+  var profileKey: String? { Self.profile(baseURL: baseURL, user: currentUser) }
+  var account: AccountIdentity? {
+    guard let profileKey, let owner = ownership.lastConfirmed else { return nil }
+    return AccountIdentity(profileKey: profileKey, owner: owner)
   }
 
-  private var permissionFingerprint: String {
-    currentUser?.userPermissions.fingerprint ?? ""
-  }
+  var canMaintainAccount: Bool { token != nil && account != nil && !ownership.pending }
 }
 
 enum SessionRefreshResult: Equatable {
@@ -64,26 +63,36 @@ enum PlaintextPermission {
   var canRevoke: Bool { self == .account || self == .server }
 }
 
-/// 会话的唯一持有者和写入方。
-///
-/// - 会话记录、标记、登录草稿由 `SessionStore` 落盘，`SessionManager` 决定写什么、什么时候写；
-///   其他对象只把结果交给它，不自己写盘。
-/// - 登录、登出、凭据失效回到登录页和当前会话的发布都在这里完成；`APIService` 只保留同名薄入口。
-/// - 确认关系和识别反向缓存按服务器隔离、跨账号复用，因此也不随单个会话实例拆除。
+/// 会话记录的唯一写入方。更换账号时整体替换客户端，不把新账号交给旧任务。
 @MainActor
 final class SessionManager: ObservableObject {
-  // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  /// 全局唯一的管理器，绑定全局唯一的 `APIService` 实例。
-  static var shared: SessionManager { APIService.appInstance.sessionManager }
-
+  static let shared = SessionManager(shelfStore: TopShelfSharedStore.appGroupStore())
+  private let shelfStore: TopShelfSharedStore?
   let store: SessionStore
-  /// 当前会话实例。实例本身持有本管理器；这里不反向强持有，避免引用环。
-  private weak var service: APIService?
+  private let configuration: URLSessionConfiguration
+  @Published private(set) var current: APIService
+  var session: APIServiceSessionState { current.session }
+  private let changes = PassthroughSubject<APIServiceSessionState, Never>()
+  var sessions: AnyPublisher<APIServiceSessionState, Never> {
+    changes.prepend(session).eraseToAnyPublisher()
+  }
 
-  /// 当前会话状态。订阅者收到新值的那一刻，`session` 本身仍是旧值（与 `@Published` 的 willSet 语义一致）。
-  @Published private(set) var session: APIServiceSessionState
+  private(set) var candidate: UUID?
+
+  /// 先订阅当前实例，再在消费队列核对发送者，过滤已排队的旧通知。
+  func notifications(_ name: Notification.Name, onMainQueue: Bool = false) -> AnyPublisher<Notification, Never> {
+    let events = $current.map { service in
+      NotificationCenter.default.publisher(for: name, object: service)
+    }.switchToLatest().eraseToAnyPublisher()
+    let delivered = onMainQueue ? events.receive(on: DispatchQueue.main).eraseToAnyPublisher() : events
+    return delivered.filter { [weak self] in
+      guard let self else { return false }
+      return ($0.object as? APIService) === self.current && self.current.isValid
+    }.eraseToAnyPublisher()
+  }
+
   /// 凭据被拒、缺少凭据时留给登录页预填的草稿。只在本机有效。
   var loginDraft: LoginDraft?
   private(set) var storedUsername: String?
@@ -96,6 +105,27 @@ final class SessionManager: ObservableObject {
   private var declinedForCurrentLogin = false
 
   #if TESTING
+    func configureFixture(
+      baseURL: String, token: String?, currentUser: Token?, username: String?, password: String?,
+      cookies: [HTTPCookie]
+    ) {
+      var next = APIServiceSessionState(
+        baseURL: SessionStore.normalizedBaseURL(baseURL) ?? session.baseURL,
+        token: token, currentUser: currentUser, imageNamespace: UUID().uuidString,
+        ownership: AccountOwnership(lastConfirmed: .unsupported, pending: false))
+      if next.profileKey != nil && next.profileKey == session.profileKey,
+        next.currentUser?.userPermissions.fingerprint == session.currentUser?.userPermissions.fingerprint {
+        next = APIServiceSessionState(
+          baseURL: next.baseURL, token: token, currentUser: currentUser, imageNamespace: session.imageNamespace,
+          ownership: next.ownership, instanceID: session.instanceID)
+      }
+      candidate = nil
+      storedUsername = username
+      storedPassword = password
+      current.configureFixture(next, cookies: cookies)
+      changes.send(next)
+    }
+
     var mediaMappingStoreFileURLForTesting: URL?
     var recognitionRejectionStoreFileURLForTesting: URL?
   #endif
@@ -125,20 +155,24 @@ final class SessionManager: ObservableObject {
 
   var recognitionRejectionStore: MediaRecognitionRejectionStore { recognitionRejectionStoreStorage }
 
-  init(store: SessionStore = SessionStore()) {
+  init(
+    store: SessionStore = SessionStore(),
+    sessionConfiguration: URLSessionConfiguration = .ephemeral,
+    serviceType: APIService.Type = APIService.self,
+    shelfStore: TopShelfSharedStore? = nil
+  ) {
     self.store = store
+    self.shelfStore = shelfStore
+    configuration = sessionConfiguration.copy() as! URLSessionConfiguration
     let initial = store.loadInitialSession()
-    session = initial.state
+    current = serviceType.init(state: initial.state, sessionConfiguration: configuration, cookies: [])
     loginDraft = initial.loginDraft
     storedUsername = initial.username
     storedPassword = initial.password
     recordFormatVersion = initial.formatVersion
     storageLocation = initial.storage
     plaintextConsents = store.plaintextConsents
-  }
-
-  func attachService(_ service: APIService) {
-    self.service = service
+    current.sessionManager = self
     if session.token != nil {
       if storageLocation == .userDefaults {
         // 旧版独立字段和明文记录都重新尝试钥匙串，并按当前同意范围处理失败。
@@ -151,62 +185,71 @@ final class SessionManager: ObservableObject {
     }
   }
 
-  var current: APIService {
-    guard let service else {
-      preconditionFailure("SessionManager 还没有绑定会话实例")
-    }
-    return service
-  }
-
   // MARK: - 登录与登出
 
   func login(
     username: String,
     password: String,
     serverURL: String? = nil,
-    fromLoginPage: Bool = false
+    fromLoginPage: Bool = false,
+    renewing: Bool = false
   ) async throws -> Token {
-    let result = try await current.performLoginRequest(
-      username: username,
-      password: password,
-      serverURL: serverURL,
-      fromLoginPage: fromLoginPage
-    )
+    let origin = current
+    let credential = origin.session.credentialID
+    let attempt = UUID()
+    candidate = attempt
+    defer {
+      if candidate == attempt {
+        candidate = nil
+        if current === origin && session.ownership.pending { origin.resumeAccountWork() }
+      }
+    }
+    let result: APIServiceLoginResult
+    do {
+      result = try await origin.performLoginRequest(
+        username: username, password: password, serverURL: serverURL, fromLoginPage: fromLoginPage,
+        attempt: attempt)
+    } catch {
+      guard candidate == attempt, current === origin, session.credentialID == credential,
+        !Task.isCancelled else { throw CancellationError() }
+      throw error
+    }
+    try Task.checkCancellation()
+    guard candidate == attempt, current === origin, session.credentialID == credential else {
+      throw CancellationError()
+    }
+    candidate = nil
     replaceSession(
-      baseURL: result.baseURL,
-      token: result.token.access_token,
-      currentUser: result.token,
-      username: username,
-      password: password,
-      persist: true,
-      verifiedPermissions: true,
-      cookies: result.cookies
-    )
+      baseURL: result.baseURL, token: result.token.access_token, currentUser: result.token,
+      username: username, password: password, persist: true, verifiedPermissions: true,
+      cookies: result.cookies, source: renewing ? .renewal : .login, check: result.check)
     return result.token
   }
 
   func reloginStoredSession() async throws -> Token {
     guard let storedUsername, let storedPassword,
-      !storedUsername.isEmpty, !storedPassword.isEmpty
-    else {
-      throw APIError.credentialsUnavailable
-    }
-    let startingEpoch = session.epoch
+      !storedUsername.isEmpty, !storedPassword.isEmpty else { throw APIError.credentialsUnavailable }
     do {
       return try await login(
-        username: storedUsername,
-        password: storedPassword,
-        serverURL: session.baseURL
-      )
+        username: storedUsername, password: storedPassword, serverURL: session.baseURL, renewing: true)
     } catch APIError.credentialsRejected {
-      guard session.epoch == startingEpoch else { throw CancellationError() }
       requireReauthentication(reason: .credentialsRejected)
       throw APIError.credentialsRejected
     } catch APIError.mfaUnsupported {
-      guard session.epoch == startingEpoch else { throw CancellationError() }
       requireReauthentication(reason: .mfaUnsupported)
       throw APIError.mfaUnsupported
     }
+  }
+
+  func rejectCredential(from service: APIService) {
+    guard service === current, session.ownership.credentialRejected != true else { return }
+    var state = session
+    state.ownership.pending = true
+    state.ownership.credentialRejected = true
+    state.ownership.migrationSource = nil
+    current.markCredentialRejected(state)
+    persistSession(state, username: storedUsername, password: storedPassword)
+    changes.send(state)
   }
 
   func logout() {
@@ -262,69 +305,149 @@ final class SessionManager: ObservableObject {
 
   // MARK: - 会话切换
 
-  /// 唯一的会话切换入口：计算新状态、按需落盘、交给实例换 transport，然后在原位置发布新状态。
-  ///
-  /// 发布点必须留在传输切换之后、拆除旧实例和清理缓存之前：界面靠这次发布整棵换栈，
-  /// 发布过早会拿到旧 transport 里的作用域，发布过晚会先看到新缓存命名空间。
-  func replaceSession(
-    baseURL rawBaseURL: String,
-    token: String?,
-    currentUser: Token?,
-    username: String?,
-    password: String?,
-    persist: Bool,
-    verifiedPermissions: Bool = false,
-    cookies: [HTTPCookie] = []
-  ) {
-    let service = current
-    service.resetAuthenticationRecoveryState()
-    let normalizedURL = SessionStore.normalizedBaseURL(rawBaseURL) ?? session.baseURL
-    let nextEpoch = session.epoch &+ 1
-    let provisional = APIServiceSessionState(
-      baseURL: normalizedURL,
-      token: token,
-      currentUser: currentUser,
-      epoch: nextEpoch,
-      imageNamespace: session.imageNamespace
-    )
-    let preserveImageNamespace = provisional.profileKey != nil
-      && provisional.uiIdentity == session.uiIdentity
-    let nextState = APIServiceSessionState(
-      baseURL: normalizedURL,
-      token: token,
-      currentUser: currentUser,
-      epoch: nextEpoch,
-      imageNamespace: preserveImageNamespace ? session.imageNamespace : UUID().uuidString
-    )
+  /// 探测只合并资料与归属。token 和 Cookie 始终来自发起本轮核对的凭据。
+  func acceptProbe(
+    from service: APIService, credential: UUID, user: Token?,
+    check: AccountCheck? = nil
+  ) throws {
+    guard current === service, session.credentialID == credential, candidate == nil,
+      session.ownership.credentialRejected != true else {
+      throw CancellationError()
+    }
+    if let user, user.access_token != session.token { throw CancellationError() }
+    replaceSession(
+      baseURL: session.baseURL, token: session.token, currentUser: user ?? session.currentUser,
+      username: storedUsername, password: storedPassword, persist: true,
+      verifiedPermissions: user != nil, cookies: service.sessionCookies, source: .probe, check: check)
+  }
 
-    // 同账号续期保留“不保存”的选择。退出、回到登录页或切换账号后重新询问。
-    if nextState.profileKey != session.profileKey {
-      declinedForCurrentLogin = false
-    }
-    if verifiedPermissions {
-      recordFormatVersion = StoredSessionRecord.featurePermissionsVersion
-    } else if token == nil || token != session.token || normalizedURL != session.baseURL {
-      recordFormatVersion = nil
-    }
-    if persist, token?.isEmpty == false {
-      persistSession(nextState, username: username, password: password)
-    } else {
-      pendingPlaintextConsent = nil
-    }
+  enum SessionUpdate { case login, renewal, probe }
 
-    service.installSessionTransition(to: nextState, cookies: cookies) {
-      self.session = nextState
-      self.storedUsername = username
-      self.storedPassword = password
-      self.store.saveServerURL(normalizedURL)
+  /// 本次登录的保存选择按服务器和用户编号延续。账号分区还要核实 owner，
+  /// 复用页面和缓存则还要核对有效权限。只有原凭据的首次核实可以原地打开分区。
+  private struct SessionTransition {
+    let ownership: AccountOwnership
+    let continuesLogin: Bool
+    let reusesInstance: Bool
+
+    init(
+      from old: APIServiceSessionState, baseURL: String, user: Token?,
+      source: SessionUpdate, check: AccountCheck?
+    ) {
+      let profile = APIServiceSessionState.profile(baseURL: baseURL, user: user)
+      let sameProfile = profile != nil && profile == old.profileKey
+      let authenticated = check?.authenticated == true
+      let owner = check?.owner.resolve(version: check?.settings?.BACKEND_VERSION, authenticated: authenticated)
+      let malformed = check?.owner == .malformed && owner == nil
+      var next = AccountOwnership()
+      if source == .probe && sameProfile {
+        next = old.ownership
+      } else if source == .renewal && sameProfile && !malformed {
+        // 新凭据只能沿用上次确认的比较基准，不能继承原凭据的迁移资格。
+        next.lastConfirmed = old.ownership.lastConfirmed
+      }
+      if let owner, authenticated {
+        next.lastConfirmed = owner
+        next.pending = false
+      } else if check != nil {
+        next.pending = true
+        if malformed || (owner != nil && owner != next.lastConfirmed) {
+          next.lastConfirmed = nil
+        }
+      }
+      ownership = next
+      let sameAccount = sameProfile && old.account != nil && next.lastConfirmed == old.ownership.lastConfirmed
+      if case .verified(let before) = old.ownership.lastConfirmed, case .verified(let after) = next.lastConfirmed,
+        before != after {
+        continuesLogin = false
+      } else {
+        continuesLogin = source != .login && sameProfile
+      }
+      let unopened = source == .probe && old.account == nil && old.ownership.pending
+      reusesInstance = continuesLogin && (sameAccount || unopened)
+        && user?.userPermissions.fingerprint == old.currentUser?.userPermissions.fingerprint
     }
   }
 
-  /// 探测或启动校验拿到最新用户、但记录还没升到功能权限格式时，只补齐记录版本，不换会话。
-  func markFeaturePermissionsVerified() {
-    guard recordFormatVersion == nil else { return }
-    recordFormatVersion = StoredSessionRecord.featurePermissionsVersion
-    persistSession(session, username: storedUsername, password: storedPassword)
+  func replaceSession(
+    baseURL rawBaseURL: String, token: String?, currentUser: Token?,
+    username: String?, password: String?, persist: Bool,
+    verifiedPermissions: Bool = false, cookies: [HTTPCookie] = [],
+    source: SessionUpdate = .login, check: AccountCheck? = nil
+  ) {
+    let previous = current
+    let normalizedURL = SessionStore.normalizedBaseURL(rawBaseURL) ?? session.baseURL
+    let transition = SessionTransition(
+      from: session, baseURL: normalizedURL, user: currentUser, source: source, check: check)
+    if case .denied(let status) = check?.owner, !transition.ownership.pending,
+      transition.ownership.lastConfirmed == .unsupported {
+      Logger.warning("[Session] 账号归属接口返回 \(status)，按服务器和用户编号区分账号")
+    }
+    let probe = source == .probe
+    if probe, currentUser == session.currentUser, transition.ownership == session.ownership,
+      !verifiedPermissions || recordFormatVersion != nil {
+      previous.applyCheck(check)
+      return
+    }
+    let reuse = transition.reusesInstance
+    var next = APIServiceSessionState(
+      baseURL: normalizedURL, token: token, currentUser: currentUser,
+      imageNamespace: reuse ? session.imageNamespace : UUID().uuidString,
+      ownership: transition.ownership, instanceID: reuse ? session.instanceID : UUID(),
+      credentialID: reuse && probe ? session.credentialID : UUID(),
+      upgradingShelfFrom: reuse ? session.upgradingShelfFrom : nil)
+    if !reuse { candidate = nil }
+    if !transition.continuesLogin {
+      declinedForCurrentLogin = false
+      pendingPlaintextConsent = nil
+    }
+    if verifiedPermissions {
+      recordFormatVersion = StoredSessionRecord.featurePermissionsVersion
+    } else if !probe {
+      recordFormatVersion = nil
+    }
+
+    if next.canMaintainAccount, let account = next.account {
+      let source = next.ownership.migrationSource
+      let freshFallback = account.owner == .unsupported
+        && !EpisodeTrialStorage.hasData(for: account, defaults: store.defaults)
+      if let source, source != account.trialKey {
+        if source.hasPrefix("episodeTrial.v2."), probe { next.upgradingShelfFrom = session.imageNamespace }
+        if EpisodeTrialStorage.migrate(from: source, to: account, defaults: store.defaults) {
+          next.ownership.migrationSource = nil
+        }
+      }
+      // 不把退出或重登前遗留的整个分区转交给后来拿到同一编号的人。
+      if freshFallback, next.ownership.migrationSource == nil {
+        next.ownership.migrationSource = account.trialKey
+      }
+    }
+    if persist, token != nil {
+      persistSession(next, username: username, password: password)
+    }
+    storedUsername = username
+    storedPassword = password
+    store.saveServerURL(normalizedURL)
+    if reuse {
+      previous.install(next, cookies: cookies, check: check, probe: probe)
+    } else {
+      previous.invalidate()
+      let service = APIService(state: next, sessionConfiguration: configuration, cookies: cookies)
+      service.sessionManager = self
+      service.applyCheck(check)
+      current = service
+    }
+    changes.send(session)
+    current.resumeAccountWork()
+  }
+
+  func clearAccountData(_ account: AccountIdentity) {
+    EpisodeTrialStorage.clear(account, defaults: store.defaults)
+    if session.account == account { current.resetTrial() }
+    if let shelf = shelfStore {
+      do { try shelf.clearAccount(account.shelfKey) }
+      catch { Logger.warning("[Session] 无法清除该账号的主屏内容") }
+    }
   }
 
   // MARK: - 本机凭据保存
@@ -395,7 +518,8 @@ final class SessionManager: ObservableObject {
       currentUser: state.currentUser?.withoutPersistedAccessToken(),
       username: username,
       password: password,
-      imageNamespace: state.imageNamespace
+      imageNamespace: state.imageNamespace,
+      ownership: state.ownership
     )
     loginDraft = nil
     if store.saveRecordInKeychain(record) {
@@ -448,6 +572,6 @@ final class SessionManager: ObservableObject {
   }
 
   private func nextStoredRevision() -> UInt64 {
-    max(store.loadMarker()?.revision ?? 0, session.epoch) &+ 1
+    (store.loadMarker()?.revision ?? 0) &+ 1
   }
 }

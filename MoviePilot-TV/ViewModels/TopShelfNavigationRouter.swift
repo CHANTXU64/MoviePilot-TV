@@ -148,9 +148,9 @@ nonisolated enum TopShelfNavigationPolicy {
     ).disposition
   }
 
-  /// 账号边界用稳定 profile key 派生的 `accountKey`，不是每个会话新生成的 `imageNamespace`：
+  /// 账号边界用账号归属键派生的 `accountKey`，不是每个会话新生成的 `imageNamespace`：
   /// 后者一变（改权限、重登、切服）就会让主屏上所有旧卡片都点不动，而卡片通常比会话活得久。
-  /// 旧卡片没有 `accountKey`，仍按会话号判断。
+  /// 旧卡片没有 `accountKey`，无法核实归属时拒绝交接。
   static func decision(
     for route: PendingTopShelfRoute,
     isPreparingStartupSession: Bool,

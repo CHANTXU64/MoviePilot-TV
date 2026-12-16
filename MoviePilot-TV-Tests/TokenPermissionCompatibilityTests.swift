@@ -267,7 +267,8 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(LoginPermissionURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(LoginPermissionURLProtocol.self) }
 
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = LoginPermissionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -276,7 +277,7 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
     service.tokenForTesting = nil
     service.currentUserForTesting = nil
 
-    let token = try await service.login(username: "locked", password: "password")
+    let token = try await service.sessionManager.login(username: "locked", password: "password")
 
     XCTAssertEqual(token.access_token, "limited-token")
     XCTAssertFalse(token.hasLoginAccessibleFeature)
@@ -292,7 +293,8 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(LoginPermissionURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(LoginPermissionURLProtocol.self) }
 
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = LoginPermissionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -302,7 +304,7 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
     service.tokenForTesting = nil
     service.currentUserForTesting = nil
 
-    let token = try await service.login(username: "default-user", password: "password")
+    let token = try await service.sessionManager.login(username: "default-user", password: "password")
 
     XCTAssertEqual(token.permissions, [:])
     XCTAssertFalse(token.hasLoginAccessibleFeature)
@@ -314,7 +316,8 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(LoginPermissionURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(LoginPermissionURLProtocol.self) }
 
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = LoginPermissionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -331,7 +334,7 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
     service.tokenForTesting = nil
     service.currentUserForTesting = nil
 
-    let token = try await service.login(username: "manage-user", password: "password")
+    let token = try await service.sessionManager.login(username: "manage-user", password: "password")
 
     XCTAssertEqual(token.access_token, "limited-token")
     XCTAssertFalse(token.canAccess(.discovery))
@@ -346,7 +349,8 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(LoginPermissionURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(LoginPermissionURLProtocol.self) }
 
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = LoginPermissionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -365,7 +369,7 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
     service.tokenForTesting = nil
     service.currentUserForTesting = nil
 
-    let token = try await service.login(username: "web-user", password: "password")
+    let token = try await service.sessionManager.login(username: "web-user", password: "password")
 
     XCTAssertEqual(token.permissions, ["discovery": true])
     XCTAssertTrue(token.canAccess(.discovery))
@@ -378,7 +382,8 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(LoginPermissionURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(LoginPermissionURLProtocol.self) }
 
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = LoginPermissionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -538,6 +543,8 @@ private final class LoginPermissionURLProtocolStub: @unchecked Sendable {
     }
 
     switch path {
+    case "/api/v1/system/global":
+      return (200, Data(#"{"BACKEND_VERSION":"v3.3.5"}"#.utf8))
     case "/api/v1/login/access-token":
       let body = """
         {
@@ -616,11 +623,13 @@ extension TokenPermissionCompatibilityTests {
       access_token: "old-token", token_type: "bearer", super_user: FlexibleBool(false),
       permissions: ["discovery": true], user_id: 77, user_name: "refreshed-user", avatar: nil)
     let old = APIService.testingInstance()
-    old.replaceSession(
+    old.sessionManager.replaceSession(
       baseURL: base, token: oldUser.access_token, currentUser: oldUser,
-      username: nil, password: nil, persist: true)
-    let previousID = old.session.imageNamespace
-    let api = APIService.testingInstance()
+      username: nil, password: nil, persist: true,
+      check: AccountCheck(owner: .denied(403), settings: GlobalSettings(BACKEND_VERSION: "v3.3.5")))
+    let previousID = old.sessionManager.current.session.imageNamespace
+    let apiRoot = APIService.testingInstance().sessionManager!
+    var api: APIService { apiRoot.current }
     XCTAssertEqual(api.session.imageNamespace, previousID)
     let protected = try XCTUnwrap(URL(string: base + "/api/v1/system/img/poster"))
     let external = try XCTUnwrap(URL(string: "https://image.tmdb.org/t/p/w500/poster.jpg"))
@@ -634,9 +643,10 @@ extension TokenPermissionCompatibilityTests {
       let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(stored.utf8)) as? [String: Any])
       return json["formatVersion"] as? Int
     }
-    api.replaceSession(
+    api.sessionManager.replaceSession(
       baseURL: base, token: api.token, currentUser: api.currentUser,
-      username: nil, password: nil, persist: true)
+      username: nil, password: nil, persist: true,
+      source: .renewal, check: AccountCheck(owner: .denied(403), settings: GlobalSettings(BACKEND_VERSION: "v3.3.5")))
     XCTAssertNil(try formatVersion())
     api.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

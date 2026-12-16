@@ -10,7 +10,8 @@ final class SessionScopeLifetimeTests: XCTestCase {
 
     var references: [SessionResourceReferences] = []
     for _ in 0..<20 {
-      let service = APIService.isolatedTestingInstance()
+      let root = APIService.isolatedManager()
+      let service = root.current
       references.append(SessionResourceReferences(service: service))
     }
 
@@ -24,14 +25,16 @@ final class SessionScopeLifetimeTests: XCTestCase {
     let persistence = APIServicePersistenceSnapshot.capture()
     defer { persistence.restore() }
 
-    var service: APIService? = APIService.detailTestingInstance()
+    var root: SessionManager? = APIService.isolatedManager()
+    var service: APIService? { root?.current }
+    configure(service!)
     let references = SessionResourceReferences(service: service!)
     let media = MediaInfo(title: "缓存生命周期", type: "collection", collection_id: 47)
     weak var task: MediaPreloadTask?
     task = service?.mediaPreloader.preload(for: media)
     XCTAssertNotNil(task)
 
-    service = nil
+    root = nil
 
     XCTAssertNil(references.service)
     XCTAssertNil(references.scope)
@@ -46,7 +49,8 @@ final class SessionScopeLifetimeTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionLifetimeURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SessionLifetimeURLProtocol.self) }
 
-    var service: APIService? = APIService.isolatedTestingInstance()
+    var root: SessionManager? = APIService.isolatedManager()
+    var service: APIService? { root?.current }
     configure(service!)
     let references = SessionResourceReferences(service: service!)
     let media = MediaInfo(tmdb_id: 47, title: "分季生命周期", type: "电视剧")
@@ -59,7 +63,7 @@ final class SessionScopeLifetimeTests: XCTestCase {
     XCTAssertEqual(seasonModel?.seasonSubscriptions[1]?.id, 4701)
     XCTAssertEqual(task?.fullDetail?.title, "分季生命周期")
 
-    service = nil
+    root = nil
 
     try await waitUntil { references.service == nil }
     XCTAssertNil(references.scope)
@@ -75,7 +79,8 @@ final class SessionScopeLifetimeTests: XCTestCase {
   func testRetainedScopeIsTornDownWhenServiceReleases() async throws {
     let persistence = APIServicePersistenceSnapshot.capture()
     defer { persistence.restore() }
-    var service: APIService? = APIService.isolatedTestingInstance()
+    var root: SessionManager? = APIService.isolatedManager()
+    var service: APIService? { root?.current }
     configure(service!)
     weak var releasedService: APIService?
     releasedService = service
@@ -83,7 +88,7 @@ final class SessionScopeLifetimeTests: XCTestCase {
     let media = MediaInfo(title: "外部保留的作用域", type: "collection", collection_id: 48)
     _ = scope.mediaPreloader.preload(for: media)
 
-    service = nil
+    root = nil
 
     XCTAssertNil(releasedService)
     XCTAssertNil(scope.mediaPreloader.peekTask(for: media))
@@ -101,13 +106,14 @@ final class SessionScopeLifetimeTests: XCTestCase {
   func testStandaloneWarmerDoesNotRetainService() async throws {
     let persistence = APIServicePersistenceSnapshot.capture()
     defer { persistence.restore() }
-    var service: APIService? = APIService.isolatedTestingInstance()
+    var root: SessionManager? = APIService.isolatedManager()
+    var service: APIService? { root?.current }
     configure(service!)
     weak var releasedService: APIService?
     releasedService = service
     let warmer = MPImageWarmer(apiService: service!)
 
-    service = nil
+    root = nil
 
     XCTAssertNil(releasedService)
     guard releasedService == nil else { return }

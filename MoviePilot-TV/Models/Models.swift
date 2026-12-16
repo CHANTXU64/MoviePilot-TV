@@ -235,9 +235,11 @@ nonisolated struct TmdbSeason: Codable, Identifiable, Hashable {
   let vote_average: Double?
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
-  @MainActor var imageURLs: ImageURLs {
+  @MainActor var imageURLs: ImageURLs { imageURLs(using: .shared) }
+
+  @MainActor func imageURLs(using apiService: APIService) -> ImageURLs {
     ImageURLs(
-      poster: APIService.shared.getSeasonPosterURL(
+      poster: apiService.getSeasonPosterURL(
         posterPath: poster_path,
         mediaPosterPath: nil
       )
@@ -642,11 +644,13 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   let isCollection: Bool
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
-  @MainActor var imageURLs: ImageURLs {
+  @MainActor var imageURLs: ImageURLs { imageURLs(using: .shared) }
+
+  @MainActor func imageURLs(using apiService: APIService) -> ImageURLs {
     ImageURLs(
-      poster: APIService.shared.getPosterImageUrl(posterPath: poster_path),
-      posterFallback: APIService.shared.getPosterImageUrlOriginal(posterPath: poster_path),
-      backdrop: APIService.shared.getBackdropImageUrl(backdropPath: backdrop_path)
+      poster: apiService.getPosterImageUrl(posterPath: poster_path),
+      posterFallback: apiService.getPosterImageUrlOriginal(posterPath: poster_path),
+      backdrop: apiService.getBackdropImageUrl(backdropPath: backdrop_path)
     )
   }
 
@@ -1121,8 +1125,10 @@ nonisolated struct DownloadingMediaInfo: Codable, Equatable {
   let season: String?
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
-  @MainActor var imageURLs: ImageURLs {
-    ImageURLs(image: APIService.shared.getBackdropImageUrl(backdropPath: image))
+  @MainActor var imageURLs: ImageURLs { imageURLs(using: .shared) }
+
+  @MainActor func imageURLs(using apiService: APIService) -> ImageURLs {
+    ImageURLs(image: apiService.getBackdropImageUrl(backdropPath: image))
   }
 
   enum CodingKeys: String, CodingKey {
@@ -1559,9 +1565,9 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
   /// `cardPosterPixelWidth` 只给卡片用；详情入口拿同一个 URL 当全屏背景兜底，不传，保持原图。
-  @MainActor func imageURLs(cardPosterPixelWidth: Int? = nil) -> ImageURLs {
+  @MainActor func imageURLs(cardPosterPixelWidth: Int? = nil, using apiService: APIService = .shared) -> ImageURLs {
     ImageURLs(
-      image: APIService.shared.getMediaServerPosterImageURL(
+      image: apiService.getMediaServerPosterImageURL(
         image: image, useCookies: use_cookies?.value,
         cardPosterPixelWidth: cardPosterPixelWidth))
   }
@@ -1910,8 +1916,10 @@ nonisolated struct Subscribe: Decodable, Identifiable, Hashable {
   var media_category_id: String?
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
-  @MainActor var imageURLs: ImageURLs {
-    ImageURLs(poster: APIService.shared.getSubscribePosterImageUrl(poster: poster))
+  @MainActor var imageURLs: ImageURLs { imageURLs(using: .shared) }
+
+  @MainActor func imageURLs(using apiService: APIService) -> ImageURLs {
+    ImageURLs(poster: apiService.getSubscribePosterImageUrl(poster: poster))
   }
 
   enum CodingKeys: String, CodingKey {
@@ -2259,9 +2267,11 @@ nonisolated struct Person: Codable, Identifiable, Hashable {
   let id: String
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
-  @MainActor var imageURLs: ImageURLs {
+  @MainActor var imageURLs: ImageURLs { imageURLs(using: .shared) }
+
+  @MainActor func imageURLs(using apiService: APIService) -> ImageURLs {
     ImageURLs(
-      profile: APIService.shared.getPersonImageURL(
+      profile: apiService.getPersonImageURL(
         source: source,
         profilePath: profile_path,
         avatar: avatar,
@@ -2644,7 +2654,7 @@ struct GlobalSettings: Codable {
   var BACKEND_DEV: Bool?
   /// ⚠️ **注意：请勿直接使用此值！**
   /// 由于 tvOS 17.x 及更早版本存在 WEBP 图片解码的兼容性问题，
-  /// 关于图片缓存是否真实启用，应始终通过 `APIService.shared.useImageCache` 获取。
+  /// 图片缓存是否启用以所属客户端的 `useImageCache` 为准。
   /// 该属性已集成了版本判断逻辑，可确保在旧版系统上自动禁用缓存。
   var GLOBAL_IMAGE_CACHE: FlexibleBool?
   var RECOGNIZE_SOURCE: String?
@@ -2948,8 +2958,10 @@ nonisolated struct SubscribeShare: Codable, Identifiable, Hashable {
   let episode_group: String?
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
-  @MainActor var imageURLs: ImageURLs {
-    ImageURLs(poster: APIService.shared.getSubscribePosterImageUrl(poster: poster))
+  @MainActor var imageURLs: ImageURLs { imageURLs(using: .shared) }
+
+  @MainActor func imageURLs(using apiService: APIService) -> ImageURLs {
+    ImageURLs(poster: apiService.getSubscribePosterImageUrl(poster: poster))
   }
 
   enum CodingKeys: String, CodingKey {

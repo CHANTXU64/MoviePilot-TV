@@ -1006,27 +1006,22 @@ final class SubtitleSearchTests: XCTestCase {
     XCTAssertEqual(SubtitleSearchURLProtocol.requests.filter { $0.path.hasSuffix("/download/paths") }.count, 2)
   }
 
-  func testIdleSubtitleDownloadPublishesInvalidationOnSameAccountRefresh() {
+  func testIdleSubtitleDownloadKeepsDraftOnSameAccountRefresh() {
     let api = service()
     let model = downloadModel(api: api)
     model.mediaId = "550"
-    let uiIdentity = api.uiIdentity
+    let uiIdentity = api.session.instanceID
     var states: [SubtitleDownloadViewModel.State] = []
     let observation = model.$state.sink { states.append($0) }
     defer { observation.cancel() }
     XCTAssertFalse(model.mustClose)
 
     api.replaceSessionForTesting(baseURL: api.baseURL, token: "refreshed", currentUser: api.currentUser)
-    XCTAssertEqual(api.uiIdentity, uiIdentity)
-    XCTAssertEqual(states, [.editing, .invalidated])
-    XCTAssertEqual(model.failure, "登录状态已更新，请关闭后重新搜索字幕。")
-    XCTAssertFalse(model.canEdit)
-    // 设置全部不可用时主按钮改成「关闭」，面板里仍有能聚焦的按钮。
-    XCTAssertTrue(model.mustClose)
-    XCTAssertEqual(model.statusMessage, SubtitleDownloadViewModel.invalidatedMessage)
-    XCTAssertNil(model.submit())
-    model.selectSource(.douban)
-    XCTAssertEqual(model.mediaSource, .themoviedb)
+    XCTAssertEqual(api.session.instanceID, uiIdentity)
+    XCTAssertEqual(states, [.editing])
+    XCTAssertNil(model.failure)
+    XCTAssertTrue(model.canEdit)
+    XCTAssertFalse(model.mustClose)
     XCTAssertEqual(model.mediaId, "550")
     XCTAssertTrue(SubtitleSearchURLProtocol.requests.isEmpty)
   }
@@ -1034,7 +1029,7 @@ final class SubtitleSearchTests: XCTestCase {
   func testSubtitleDownloadWithExpiredSnapshotImmediatelyShowsInvalidation() {
     let api = service()
     let search = session(api: api, keyword: "旧字幕")
-    api.replaceSessionForTesting(baseURL: api.baseURL, token: "refreshed", currentUser: api.currentUser)
+    api.sessionManager.logout()
     let model = search.downloadModel(for: SubtitleInfo(title: "旧结果"))
     XCTAssertEqual(model.state, .invalidated)
     XCTAssertNotNil(model.failure)
@@ -1212,7 +1207,7 @@ final class SubtitleSearchTests: XCTestCase {
 
   func testSuccessArrivingAfterCancellationDoesNotPublishDownload() async throws {
     let api = APIService.isolatedTestingInstance { configuration in
-      CancelAfterSubtitleDownload(sessionConfiguration: configuration)
+      APIService.testingManager(configuration: configuration, type: CancelAfterSubtitleDownload.self).current
     }
     api.replaceSessionForTesting(
       baseURL: "https://subtitle-tests.local",

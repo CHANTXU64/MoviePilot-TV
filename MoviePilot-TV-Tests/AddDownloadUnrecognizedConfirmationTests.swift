@@ -419,7 +419,7 @@ final class AddDownloadUnrecognizedConfirmationTests: XCTestCase {
     XCTAssertEqual(viewModel.errorMessage, AddDownloadViewModel.sessionChangedMessage)
   }
 
-  func testTokenRefreshBetweenConfirmAndResendIsNotReplayed() async throws {
+  func testSameInstanceRenewalKeepsDownloadConfirmation() async throws {
     await AddDownloadUnrecognizedStub.shared.reset(responses: [
       Self.requiresConfirmationResponse, Self.successResponse,
     ])
@@ -430,8 +430,6 @@ final class AddDownloadUnrecognizedConfirmationTests: XCTestCase {
     await viewModel.addDownload()
     XCTAssertTrue(viewModel.isShowingUnrecognizedConfirmation)
 
-    // 同账号刷新 token 也会推进会话 epoch：待确认的请求属于上一个会话，不再重发。
-    // 当前快照语义按 epoch 判断，阶段 3a 统一后改成按实例有效性判断。
     service.replaceSessionForTesting(
       baseURL: "http://add-download-unrecognized.local",
       token: "refreshed-token",
@@ -441,9 +439,9 @@ final class AddDownloadUnrecognizedConfirmationTests: XCTestCase {
     await viewModel.confirmUnrecognizedDownload()?.value
 
     let count = await AddDownloadUnrecognizedStub.shared.bodyCount
-    XCTAssertEqual(count, 1)
+    XCTAssertEqual(count, 2)
     XCTAssertFalse(viewModel.isShowingUnrecognizedConfirmation)
-    XCTAssertEqual(viewModel.errorMessage, AddDownloadViewModel.sessionChangedMessage)
+    XCTAssertNil(viewModel.errorMessage)
   }
 
   func testConfirmationIsNotReplayedAfterSwitchingAccountAndBack() async throws {

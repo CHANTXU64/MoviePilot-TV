@@ -17,7 +17,9 @@ final class SessionPlaintextConsentTests: XCTestCase {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [SessionRefreshURLProtocol.self]
     let store = SessionStore(defaults: defaults, keychain: keychain)
-    return APIService(sessionManager: SessionManager(store: store), sessionConfiguration: configuration)
+    let manager = SessionManager(store: store, sessionConfiguration: configuration)
+    addTeardownBlock { @MainActor in _ = manager }
+    return manager.current
   }
 
   private func install(
@@ -29,7 +31,8 @@ final class SessionPlaintextConsentTests: XCTestCase {
       permissions: ["search": true], user_id: id, user_name: "viewer", avatar: nil)
     service.sessionManager.replaceSession(
       baseURL: url ?? server, token: token, currentUser: user, username: "viewer",
-      password: password, persist: true, verifiedPermissions: true)
+      password: password, persist: true, verifiedPermissions: true,
+      source: .renewal, check: AccountCheck(owner: .denied(403), settings: GlobalSettings(BACKEND_VERSION: "v3.3.5")))
   }
 
   private func respond(_ service: APIService, allow: Bool) throws {
@@ -45,7 +48,7 @@ final class SessionPlaintextConsentTests: XCTestCase {
     model.password = "test-password"
     let success = await model.login()
     XCTAssertTrue(success)
-    XCTAssertNil(service.loginDraft)
+    XCTAssertNil(service.sessionManager.loginDraft)
   }
 
   private func assertNoPlaintext(file: StaticString = #filePath, line: UInt = #line) {
@@ -57,7 +60,8 @@ final class SessionPlaintextConsentTests: XCTestCase {
   }
 
   func testPresentedConsentUsesLiveScopeAndQueuesPermissionWarning() async throws {
-    let service = launch()
+    let sessionRoot = launch().sessionManager!
+    var service: APIService { sessionRoot.current }
     let model = ContentViewModel(apiService: service, warningDefaults: defaults)
     let host = UIHostingController(rootView: Color.clear
       .modifier(SessionAlerts(viewModel: model))
@@ -94,7 +98,7 @@ final class SessionPlaintextConsentTests: XCTestCase {
     let prompt = try XCTUnwrap(service.sessionManager.pendingPlaintextConsent)
     let payload = TopShelfRoutePayload(
       sessionID: service.session.imageNamespace, entryOrigin: .recommend,
-      accountKey: nil, source: "themoviedb", mediaID: nil, mediaIDPrefix: nil, tmdbID: 42,
+      accountKey: service.session.account?.shelfKey, source: "themoviedb", mediaID: nil, mediaIDPrefix: nil, tmdbID: 42,
       doubanID: nil, bangumiID: nil, anilistID: nil, imdbID: nil, tvdbID: nil,
       title: "测试影片", type: "电影", year: nil, season: nil, posterPath: nil,
       collectionID: nil, overview: nil, voteAverage: nil)
@@ -125,7 +129,8 @@ final class SessionPlaintextConsentTests: XCTestCase {
 
   func testLoginFailureToSaveDoesNotResurrectUndeletableCredentialsWhenUnanswered() async throws {
     await SessionRefreshURLProtocol.stub.reset()
-    let service = launch()
+    let sessionRoot = launch().sessionManager!
+    var service: APIService { sessionRoot.current }
     keychain.canWrite = true
     install(service, id: 8, token: "old")
     let oldMarker = try XCTUnwrap(service.sessionManager.store.loadMarker())
@@ -153,9 +158,10 @@ final class SessionPlaintextConsentTests: XCTestCase {
 
   func testLoginAllowsSavingLatestCredentialsAndSettingsRevokeWithoutLogout() async throws {
     await SessionRefreshURLProtocol.stub.reset()
-    let service = launch()
-    let settings = SystemViewModel(apiService: service)
+    let sessionRoot = launch().sessionManager!
+    var service: APIService { sessionRoot.current }
     await login(service)
+    let settings = SystemViewModel(apiService: service)
     XCTAssertEqual(settings.storageDescription, "仅本次登录有效")
     let prompt = try XCTUnwrap(service.sessionManager.pendingPlaintextConsent)
     XCTAssertFalse(prompt.isServerWide)
@@ -180,17 +186,18 @@ final class SessionPlaintextConsentTests: XCTestCase {
     assertNoPlaintext()
     let restarted = launch()
     XCTAssertFalse(restarted.isLoggedIn)
-    XCTAssertEqual(restarted.loginDraft?.reason, .sessionNotSaved)
+    XCTAssertEqual(restarted.sessionManager.loginDraft?.reason, .sessionNotSaved)
     await login(restarted)
     XCTAssertNotNil(restarted.sessionManager.pendingPlaintextConsent)
   }
 
   func testDeclineAllowsBackgroundRenewalWithoutPromptUntilNextLogin() async throws {
     await SessionRefreshURLProtocol.stub.reset()
-    let service = launch()
+    let sessionRoot = launch().sessionManager!
+    var service: APIService { sessionRoot.current }
     await login(service)
     try respond(service, allow: false)
-    _ = try await service.reloginStoredSession()
+    _ = try await service.sessionManager.reloginStoredSession()
     XCTAssertNil(service.sessionManager.pendingPlaintextConsent)
     assertNoPlaintext()
     let restarted = launch()
@@ -204,13 +211,14 @@ final class SessionPlaintextConsentTests: XCTestCase {
 
   func testLoginPageAsksAgainAfterLogoutAndReauthenticationInSameProcess() async throws {
     await SessionRefreshURLProtocol.stub.reset()
-    let service = launch()
+    let sessionRoot = launch().sessionManager!
+    var service: APIService { sessionRoot.current }
     await login(service)
     try respond(service, allow: false)
-    _ = try await service.reloginStoredSession()
+    _ = try await service.sessionManager.reloginStoredSession()
     XCTAssertNil(service.sessionManager.pendingPlaintextConsent)
 
-    service.logout()
+    service.sessionManager.logout()
     await login(service)
     assertNoPlaintext()
     try respond(service, allow: true)
@@ -228,13 +236,14 @@ final class SessionPlaintextConsentTests: XCTestCase {
   func testDeclineOrRevokeKeepsCurrentSessionInMemoryIfKeychainRecoversDuringRenewal() async throws {
     await SessionRefreshURLProtocol.stub.reset()
     for revoke in [false, true] {
-      let service = launch()
+      let sessionRoot = launch().sessionManager!
+      var service: APIService { sessionRoot.current }
       keychain.canWrite = false
       await login(service)
       try respond(service, allow: revoke)
       if revoke { service.sessionManager.revokePlaintextConsent(for: service.sessionSnapshot()) }
       keychain.canWrite = true
-      _ = try await service.reloginStoredSession()
+      _ = try await service.sessionManager.reloginStoredSession()
       XCTAssertTrue(service.isLoggedIn)
       XCTAssertNil(service.sessionManager.pendingPlaintextConsent)
       XCTAssertEqual(service.sessionManager.storageLocation, .tombstone)
@@ -245,7 +254,8 @@ final class SessionPlaintextConsentTests: XCTestCase {
   func testPermissionRefreshFailureAsksAndDeclineSurvivesAnotherRelogin() async throws {
     await SessionRefreshURLProtocol.stub.reset()
     keychain.canWrite = true
-    let service = launch()
+    let sessionRoot = launch().sessionManager!
+    var service: APIService { sessionRoot.current }
     await login(service)
     let settings = SystemViewModel(apiService: service)
     XCTAssertEqual(settings.storageDescription, "钥匙串保存")
@@ -254,7 +264,7 @@ final class SessionPlaintextConsentTests: XCTestCase {
     XCTAssertEqual(service.currentUser?.user_name, "token-only-user")
     XCTAssertEqual(settings.storageDescription, "仅本次登录有效")
     try respond(service, allow: false)
-    _ = try await service.reloginStoredSession()
+    _ = try await service.sessionManager.reloginStoredSession()
     XCTAssertEqual(service.currentUser?.user_name, "test-user")
     XCTAssertNil(service.sessionManager.pendingPlaintextConsent)
     assertNoPlaintext()
@@ -264,14 +274,16 @@ final class SessionPlaintextConsentTests: XCTestCase {
   func testPermissionVerificationCanRequestConsentWithoutReplacingTheSession() async throws {
     await SessionRefreshURLProtocol.stub.reset()
     keychain.canWrite = true
-    let service = launch()
+    let sessionRoot = launch().sessionManager!
+    var service: APIService { sessionRoot.current }
     let user = Token(
       access_token: "old-token", token_type: "bearer", super_user: FlexibleBool(false),
       permissions: ["discovery": true, "search": true, "subscribe": false, "manage": false],
       user_id: 1, user_name: "token-only-user", avatar: nil)
     service.sessionManager.replaceSession(
       baseURL: server, token: user.access_token, currentUser: user,
-      username: "viewer", password: "secret", persist: true)
+      username: "viewer", password: "secret", persist: true,
+      check: AccountCheck(owner: .denied(403), settings: GlobalSettings(BACKEND_VERSION: "v3.3.5")))
     let snapshot = service.sessionSnapshot()
     XCTAssertNil(service.sessionManager.recordFormatVersion)
     keychain.canWrite = false
@@ -285,10 +297,11 @@ final class SessionPlaintextConsentTests: XCTestCase {
   }
 
   func testPersonalConsentSurvivesLogoutAndIsScopedToNormalizedServerAndUserID() throws {
-    let service = launch()
+    let sessionRoot = launch().sessionManager!
+    var service: APIService { sessionRoot.current }
     install(service, url: "  \(server)/mp/  ")
     try respond(service, allow: true)
-    service.logout()
+    service.sessionManager.logout()
     let restarted = launch()
     install(restarted, url: server + "/mp")
     XCTAssertNil(restarted.sessionManager.pendingPlaintextConsent)
@@ -305,24 +318,25 @@ final class SessionPlaintextConsentTests: XCTestCase {
   }
 
   func testServerConsentIsInheritedAndOnlyAdministratorCanRevokeIt() throws {
-    let service = launch()
+    let sessionRoot = launch().sessionManager!
+    var service: APIService { sessionRoot.current }
     install(service, admin: true)
     XCTAssertTrue(try XCTUnwrap(service.sessionManager.pendingPlaintextConsent).isServerWide)
     try respond(service, allow: true)
-    service.logout()
+    service.sessionManager.logout()
     let restarted = launch()
     install(restarted, id: 2)
-    let settings = SystemViewModel(apiService: restarted)
+    let settings = SystemViewModel(apiService: restarted.sessionManager.current)
     XCTAssertEqual(settings.plaintextPermission, .inherited)
     XCTAssertNil(restarted.sessionManager.pendingPlaintextConsent)
-    restarted.sessionManager.revokePlaintextConsent(for: restarted.sessionSnapshot())
+    restarted.sessionManager.revokePlaintextConsent(for: restarted.sessionManager.current.sessionSnapshot())
     XCTAssertEqual(settings.plaintextPermission, .inherited)
     XCTAssertNotNil(defaults.object(forKey: "sessionRecord.v2"))
     install(restarted, id: 2, url: "https://other.local")
     XCTAssertNotNil(restarted.sessionManager.pendingPlaintextConsent)
     install(restarted, admin: true)
     XCTAssertEqual(settings.plaintextPermission, .server)
-    restarted.sessionManager.revokePlaintextConsent(for: restarted.sessionSnapshot())
+    restarted.sessionManager.revokePlaintextConsent(for: restarted.sessionManager.current.sessionSnapshot())
     XCTAssertEqual(settings.plaintextPermission, .none)
     assertNoPlaintext()
     let afterRevocation = launch()
@@ -332,7 +346,8 @@ final class SessionPlaintextConsentTests: XCTestCase {
   }
 
   func testStaleConfirmationCannotGrantAnotherSessionOrExpandScope() throws {
-    let service = launch()
+    let sessionRoot = launch().sessionManager!
+    var service: APIService { sessionRoot.current }
     install(service)
     let first = try XCTUnwrap(service.sessionManager.pendingPlaintextConsent)
     install(service, id: 2)
@@ -346,14 +361,15 @@ final class SessionPlaintextConsentTests: XCTestCase {
     XCTAssertTrue(try XCTUnwrap(service.sessionManager.pendingPlaintextConsent).isServerWide)
     try respond(service, allow: true)
     let old = service.sessionSnapshot()
-    service.logout()
+    service.sessionManager.logout()
     install(service, admin: true)
     service.sessionManager.revokePlaintextConsent(for: old)
     XCTAssertEqual(service.sessionManager.plaintextPermission, .server)
   }
 
   func testKeychainRecoveryRemovesPlaintextAndRevokingLeavesSecureRecord() throws {
-    let service = launch()
+    let sessionRoot = launch().sessionManager!
+    var service: APIService { sessionRoot.current }
     install(service)
     try respond(service, allow: true)
     let restored = launch()
@@ -365,7 +381,7 @@ final class SessionPlaintextConsentTests: XCTestCase {
     XCTAssertEqual(restored.sessionManager.storageLocation, .keychain)
     XCTAssertEqual(restored.sessionManager.plaintextPermission, .account)
     assertNoPlaintext()
-    restored.sessionManager.revokePlaintextConsent(for: restored.sessionSnapshot())
+    restored.sessionManager.revokePlaintextConsent(for: restored.sessionManager.current.sessionSnapshot())
     let restarted = launch()
     XCTAssertEqual(restarted.token, "updated")
     XCTAssertEqual(restarted.sessionManager.plaintextPermission, .none)
@@ -373,11 +389,12 @@ final class SessionPlaintextConsentTests: XCTestCase {
 
   func testRevokingWhileInKeychainAllowsSecureStorageAfterTransientFailure() async throws {
     await SessionRefreshURLProtocol.stub.reset()
-    let service = launch()
+    let sessionRoot = launch().sessionManager!
+    var service: APIService { sessionRoot.current }
     await login(service)
     try respond(service, allow: true)
     keychain.canWrite = true
-    _ = try await service.reloginStoredSession()
+    _ = try await service.sessionManager.reloginStoredSession()
     XCTAssertEqual(service.sessionManager.storageLocation, .keychain)
     service.sessionManager.revokePlaintextConsent(for: service.sessionSnapshot())
 
@@ -388,7 +405,7 @@ final class SessionPlaintextConsentTests: XCTestCase {
     assertNoPlaintext()
 
     keychain.canWrite = true
-    _ = try await service.reloginStoredSession()
+    _ = try await service.sessionManager.reloginStoredSession()
     XCTAssertNil(service.sessionManager.pendingPlaintextConsent)
     XCTAssertEqual(service.sessionManager.storageLocation, .keychain)
     assertNoPlaintext()
@@ -398,7 +415,8 @@ final class SessionPlaintextConsentTests: XCTestCase {
   }
 
   func testUnreadableKeychainDoesNotFallBackToStaleCopyEvenWithConsent() throws {
-    let service = launch()
+    let sessionRoot = launch().sessionManager!
+    var service: APIService { sessionRoot.current }
     install(service)
     try respond(service, allow: true)
     keychain.canWrite = true
@@ -427,7 +445,8 @@ final class SessionPlaintextConsentTests: XCTestCase {
   func testUpgradeMigratesOldPlaintextToKeychainWithoutPromptOrPermissionChange() {
     seedPlaintextRecord()
     keychain.canWrite = true
-    let service = launch()
+    let sessionRoot = launch().sessionManager!
+    var service: APIService { sessionRoot.current }
     XCTAssertEqual(service.token, "legacy")
     XCTAssertEqual(service.session.imageNamespace, "images")
     XCTAssertNil(service.sessionManager.pendingPlaintextConsent)
@@ -439,7 +458,8 @@ final class SessionPlaintextConsentTests: XCTestCase {
 
   func testUpgradeWithoutKeychainAsksBeforeKeepingAnyPlaintext() throws {
     seedPlaintextRecord()
-    let service = launch()
+    let sessionRoot = launch().sessionManager!
+    var service: APIService { sessionRoot.current }
     XCTAssertEqual(service.token, "legacy")
     assertNoPlaintext()
     try respond(service, allow: false)
@@ -447,22 +467,23 @@ final class SessionPlaintextConsentTests: XCTestCase {
     assertNoPlaintext()
     let restarted = launch()
     XCTAssertFalse(restarted.isLoggedIn)
-    XCTAssertEqual(restarted.loginDraft?.username, "viewer")
-    XCTAssertNil(restarted.loginDraft?.password)
+    XCTAssertEqual(restarted.sessionManager.loginDraft?.username, "viewer")
+    XCTAssertNil(restarted.sessionManager.loginDraft?.password)
   }
 
   func testUnansweredUpgradeDoesNotRestoreOldPlaintextAfterRestart() {
     seedPlaintextRecord()
-    let service = launch()
+    let sessionRoot = launch().sessionManager!
+    var service: APIService { sessionRoot.current }
     XCTAssertNotNil(service.sessionManager.pendingPlaintextConsent)
     XCTAssertEqual(service.token, "legacy")
     assertNoPlaintext()
 
     let restarted = launch()
     XCTAssertFalse(restarted.isLoggedIn)
-    XCTAssertEqual(restarted.loginDraft?.reason, .sessionNotSaved)
-    XCTAssertEqual(restarted.loginDraft?.username, "viewer")
-    XCTAssertNil(restarted.loginDraft?.password)
+    XCTAssertEqual(restarted.sessionManager.loginDraft?.reason, .sessionNotSaved)
+    XCTAssertEqual(restarted.sessionManager.loginDraft?.username, "viewer")
+    XCTAssertNil(restarted.sessionManager.loginDraft?.password)
   }
 
   func testLegacyTokenWithoutUserWaitsForVerifiedIdentityBeforeAsking() async throws {
@@ -470,7 +491,8 @@ final class SessionPlaintextConsentTests: XCTestCase {
     defaults.set(server, forKey: "serverURL")
     defaults.set("token-only", forKey: "accessToken")
     defaults.set("secret", forKey: "password")
-    let service = launch()
+    let sessionRoot = launch().sessionManager!
+    var service: APIService { sessionRoot.current }
     XCTAssertNil(service.sessionManager.pendingPlaintextConsent)
     assertNoPlaintext()
     await service.refreshCurrentUserForStartup()
@@ -480,21 +502,22 @@ final class SessionPlaintextConsentTests: XCTestCase {
   }
 
   func testLoginDraftNeverStoresPlaintextPasswordEvenWithConsentOrFailedDeletion() throws {
-    let service = launch()
+    let sessionRoot = launch().sessionManager!
+    var service: APIService { sessionRoot.current }
     install(service)
     try respond(service, allow: true)
     keychain.items["loginDraft.v1"] = #"{"serverURL":"old","username":"old","password":"old","reason":"missingCredentials"}"#
     keychain.canDelete = false
     service.sessionManager.requireReauthentication(reason: .credentialsRejected)
     XCTAssertNil(service.storedCredentialsForTesting.password)
-    service.updateLoginDraft(serverURL: server, username: "edited", password: "new-secret")
+    service.sessionManager.updateLoginDraft(serverURL: server, username: "edited", password: "new-secret")
     assertNoPlaintext()
     let restarted = launch()
     XCTAssertNil(restarted.token)
-    XCTAssertEqual(restarted.loginDraft?.username, "edited")
-    XCTAssertEqual(restarted.loginDraft?.serverURL, server)
-    XCTAssertNil(restarted.loginDraft?.password)
-    XCTAssertEqual(restarted.loginDraft?.reason, .credentialsRejected)
+    XCTAssertEqual(restarted.sessionManager.loginDraft?.username, "edited")
+    XCTAssertEqual(restarted.sessionManager.loginDraft?.serverURL, server)
+    XCTAssertNil(restarted.sessionManager.loginDraft?.password)
+    XCTAssertEqual(restarted.sessionManager.loginDraft?.reason, .credentialsRejected)
   }
 
   func testUpgradeScrubsLegacyDraftWhenKeychainWriteFails() {
@@ -502,9 +525,10 @@ final class SessionPlaintextConsentTests: XCTestCase {
     defaults.set(
       #"{"serverURL":"https://example.local","username":"old","password":"secret","reason":"missingCredentials"}"#,
       forKey: "loginDraft.v1")
-    let service = launch()
-    XCTAssertEqual(service.loginDraft?.username, "old")
-    XCTAssertNil(service.loginDraft?.password)
+    let sessionRoot = launch().sessionManager!
+    var service: APIService { sessionRoot.current }
+    XCTAssertEqual(service.sessionManager.loginDraft?.username, "old")
+    XCTAssertNil(service.sessionManager.loginDraft?.password)
     assertNoPlaintext()
   }
 
@@ -512,13 +536,13 @@ final class SessionPlaintextConsentTests: XCTestCase {
     keychain.items["loginDraft.v1"] = #"{"serverURL":"old","username":"old","password":"old","reason":"missingCredentials"}"#
     keychain.canDelete = false
     defaults.set("corrupt", forKey: "loginDraft.v1")
-    XCTAssertNil(launch().loginDraft)
+    XCTAssertNil(launch().sessionManager.loginDraft)
     XCTAssertNil(defaults.object(forKey: "loginDraft.v1"))
-    XCTAssertNil(launch().loginDraft)
+    XCTAssertNil(launch().sessionManager.loginDraft)
   }
 }
 
-private final class TestKeychain: SessionKeychain {
+final class TestKeychain: SessionKeychain {
   nonisolated deinit {}
   var items: [String: String] = [:]
   var canRead = true

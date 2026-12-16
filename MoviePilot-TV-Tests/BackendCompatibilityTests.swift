@@ -531,14 +531,14 @@ final class BackendCompatibilityEnvironmentParsingTests: XCTestCase {
     service.replaceSessionForTesting(baseURL: config.baseURL, token: token.access_token,
       currentUser: token, cookies: [cookie])
     let url = try XCTUnwrap(URL(string: "\(config.baseURL)/api/v1/system/img/0"))
-    let epoch = service.sessionSnapshot().epoch
+    let epoch = service.sessionSnapshot().instanceID
     let observed: String? = await runBackendCompatibilityStep("resource cookie", service: service, config: config) {
-      XCTAssertEqual(service.sessionSnapshot().epoch, epoch)
+      XCTAssertEqual(service.sessionSnapshot().instanceID, epoch)
       return service.imageRequestModifier(for: url)?.modified(for: URLRequest(url: url))?
         .value(forHTTPHeaderField: "Cookie") ?? "missing"
     }
     XCTAssertEqual(observed, "resource_token=account-a-cookie")
-    XCTAssertEqual(service.sessionSnapshot().epoch, epoch)
+    XCTAssertEqual(service.sessionSnapshot().instanceID, epoch)
 
     let other = Token(access_token: "account-b-token", token_type: "bearer",
       super_user: FlexibleBool(true), permissions: nil, user_name: "account-b", avatar: nil)
@@ -685,7 +685,7 @@ final class BackendCompatibilityEnvironmentParsingTests: XCTestCase {
 
   @MainActor
   func testBackendCompatibilityStepSkipsOperationWhenAccountLacksRequiredAccess() async {
-    let service = APIService.shared
+    var service: APIService { SessionManager.shared.current }
     let snapshot = BackendServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -730,7 +730,7 @@ final class BackendCompatibilityEnvironmentParsingTests: XCTestCase {
 
   @MainActor
   func testBackendCompatibilityStepRecordsOnlyExecutedOperation() async {
-    let service = APIService.shared
+    var service: APIService { SessionManager.shared.current }
     let snapshot = BackendServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -779,7 +779,7 @@ final class BackendCompatibilityPermissionBehaviorTests: XCTestCase {
   @MainActor
   func testDedicatedPermissionAccountsExposeOnlySinglePermissionAndTVBehavior() async throws {
     let config = try BackendCompatibilityConfig.loadOrSkip()
-    let service = APIService.shared
+    var service: APIService { SessionManager.shared.current }
     let snapshot = BackendServiceSnapshot.capture(service: service)
     defer {
       snapshot.restore(to: service)
@@ -832,11 +832,7 @@ final class BackendCompatibilityPermissionBehaviorTests: XCTestCase {
       )
 
       clearBackendCompatibilityStoredCredentials()
-      service.baseURLForTesting = config.baseURL
-      service.tokenForTesting = nil
-      service.currentUserForTesting = nil
-
-      let token = try await service.login(username: account.username, password: account.password)
+      let token = try await service.sessionManager.login(username: account.username, password: account.password, serverURL: config.baseURL)
       accounts.append(
         BackendPermissionBehaviorAccount(
           account: account,
@@ -963,9 +959,11 @@ final class BackendCompatibilityPermissionBehaviorTests: XCTestCase {
 @MainActor
 private func runBackendCompatibilityAccounts(
   config: BackendCompatibilityConfig,
-  service: APIService,
+  service original: APIService,
   operation: @MainActor (APIService, BackendCompatibilityConfig) async throws -> Void
 ) async throws {
+  let manager = try XCTUnwrap(original.sessionManager)
+  var service: APIService { manager.current }
   clearBackendCompatibilityStoredCredentials()
 
   var ranAccountCount = 0
@@ -973,13 +971,9 @@ private func runBackendCompatibilityAccounts(
 
   for account in config.accounts {
     clearBackendCompatibilityStoredCredentials()
-    service.baseURLForTesting = config.baseURL
-    service.tokenForTesting = nil
-    service.currentUserForTesting = nil
-
     let token: Token
     do {
-      token = try await service.login(username: account.username, password: account.password)
+      token = try await service.sessionManager.login(username: account.username, password: account.password, serverURL: config.baseURL)
     } catch {
       if error.isBackendCompatibilityNoAccessibleFeatureLoginRejection {
         let diagnostic = "account=\(account.username), label=\(account.label)"
@@ -1101,7 +1095,7 @@ private struct BackendServiceSnapshot {
       baseURL: service.baseURL,
       token: service.token,
       currentUser: service.currentUser,
-      loginDraft: service.loginDraft,
+      loginDraft: service.sessionManager.loginDraft,
       settings: service.settings,
       useImageCache: service.useImageCache,
       serverURLDefaults: UserDefaults.standard.string(forKey: "serverURL"),
@@ -1126,7 +1120,7 @@ private struct BackendServiceSnapshot {
       token: token,
       currentUser: currentUser
     )
-    service.loginDraft = loginDraft
+    service.sessionManager.loginDraft = loginDraft
     service.settings = settings
     service.useImageCache = useImageCache
     service.restorePersistenceSnapshotForTesting(persistence)
@@ -3920,7 +3914,7 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
   ) async throws {
     let coverage = BackendCompatibilityCoverage()
     let config = try BackendCompatibilityConfig.loadOrSkip().tracking(coverage)
-    let service = APIService.shared
+    var service: APIService { SessionManager.shared.current }
     let snapshot = BackendServiceSnapshot.capture(service: service)
 
     defer {
@@ -4834,7 +4828,7 @@ final class BackendCompatibilitySideEffectTests: XCTestCase {
       )
     }
 
-    let service = APIService.shared
+    var service: APIService { SessionManager.shared.current }
     let snapshot = BackendServiceSnapshot.capture(service: service)
 
     defer {

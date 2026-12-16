@@ -249,7 +249,7 @@ class SystemViewModel: ObservableObject {
   nonisolated deinit {}
 
   var storageDescription: String {
-    guard apiService.isLoggedIn else { return "未登录" }
+    guard apiService.sessionManager.current.isLoggedIn else { return "未登录" }
     switch apiService.sessionManager.storageLocation {
     case .keychain: return "钥匙串保存"
     case .userDefaults: return "明文保存"
@@ -277,7 +277,7 @@ class SystemViewModel: ObservableObject {
   /// `now` 由视图传入并随 `TimelineView` 推进，相对时间才不会停在刷新那一刻。
   /// 进行中返回 nil：行内只留转圈和「正在刷新…」，避免旧结果文案互相盖住。
   func refreshOutcomeText(at now: Date) -> String? {
-    guard !isRefreshing else { return nil }
+    guard apiService.isValid, !isRefreshing else { return nil }
     switch refreshOutcome {
     case .succeeded(let finishedAt):
       return "已刷新 · \(Self.refreshRelativeTime(from: finishedAt, to: now))"
@@ -312,8 +312,8 @@ class SystemViewModel: ObservableObject {
   private let manifestService: CompatibilityManifestService
   private var cancellables = Set<AnyCancellable>()
 
-  /// 最近一次已知的会话代际，用来判断 `$session` 变化是否换了一个会话。
-  private var lastSessionEpoch: UInt64?
+  /// 最近一次已知的会话代际，用来判断 `会话` 变化是否换了一个会话。
+  private var lastCredentialID: UUID?
 
   var appVersion: String {
     AppVersionInfo.currentAppVersion()
@@ -628,7 +628,7 @@ class SystemViewModel: ObservableObject {
     guard let profileKey = service.profileKey else { return nil }
     let key = "\(prefix)_\(profileKey)"
     let defaults = UserDefaults.standard
-    if defaults.object(forKey: key) == nil,
+    if service.session.canMaintainAccount, defaults.object(forKey: key) == nil,
       let username = service.currentUser?.user_name,
       !username.isEmpty
     {
@@ -671,8 +671,8 @@ class SystemViewModel: ObservableObject {
     doubanRecommendationsInDetail = Self.shouldShowDoubanRecommendationsInDetail
     autoSearchNewSubscriptions = Self.shouldAutoSearchNewSubscriptions
     inAppPlaybackEnabled = PlaybackPreferences.isInAppPlaybackEnabled
-    // 先记下进入设置页时的会话代际，随后 `$session` 的首次回调才不会把“当前会话”误判成变化。
-    lastSessionEpoch = apiService.session.epoch
+    // 先记下进入设置页时的会话代际，随后 `会话` 的首次回调才不会把“当前会话”误判成变化。
+    lastCredentialID = apiService.session.credentialID
     reloadTrackSettings()
     siteFilter.objectWillChange
       .sink { [weak self] in self?.objectWillChange.send() }
@@ -684,11 +684,11 @@ class SystemViewModel: ObservableObject {
 
     // 会话代际一变（登出、切账号、同账号自动续期），上一次手动刷新的结论就不再描述当前会话。
     // 不清掉的话「已刷新 · 5 分钟前」会挂在别的会话上，看起来像刚验证过。
-    apiService.sessionManager.$session
+    apiService.sessionManager.sessions
       .sink { [weak self] session in
         guard let self else { return }
         self.clearRefreshOutcomeIfSessionChanged(session)
-        let profile = self.apiService.profileKey(for: session)
+        let profile = session.profileKey
         if self.trackProfile != profile {
           self.reloadTrackSettings(profile: profile)
         }
@@ -709,21 +709,22 @@ class SystemViewModel: ObservableObject {
 
   /// 手动刷新登录凭据（解决服务器重启或 Token 失效问题）
   func relogin() async {
-    guard !isRefreshing else { return }
+    guard apiService.isValid, !isRefreshing else { return }
 
     isRefreshing = true
     refreshOutcome = nil
     // 冻结发起时的会话代际：刷新途中被别的登录/续期推进过，这次的结果就不再属于当前会话。
-    let startedSession = apiService.sessionSnapshot()
+    let startedSession = apiService.session.credentialID
     defer {
       isRefreshing = false
     }
 
     do {
-      _ = try await apiService.reloginStoredSession()
-      // 登录本身会换掉会话，成功路径以登录后的代际为准；
-      // 同账号重登不会改变 sessionUIIdentity，SystemView 不会重建。
-      let refreshedSession = apiService.sessionSnapshot()
+      _ = try await apiService.sessionManager.reloginStoredSession()
+      // 成功路径以本次登录提交的凭据为准；
+      // 同账号重登不会改变实例身份，SystemView 不会重建。
+      guard apiService.isValid else { return }
+      let refreshedSession = apiService.session.credentialID
       // 成功后主动刷新连接信息。
       await loadSystemInfo()
       // 等连接信息的这段时间里登出或被再次续期，结论已经过期。
@@ -742,26 +743,19 @@ class SystemViewModel: ObservableObject {
     }
   }
 
-  /// 会话代际一变就丢掉上一次刷新结论。
-  ///
-  /// 用 epoch 而不是 `uiIdentity`/用户名：同一账号重登、权限变化、自动续期都会改变会话，
-  /// 旧的「已刷新」或「刷新失败」不该继续挂在新会话上；而 `uiIdentity` 恰恰会在权限变化时变，
-  /// 用它判断反而会把同一次刷新的结果误丢。
-  ///
-  /// 不动 `isRefreshing`：在途的 `relogin()` 自己会在 defer 里收尾，
-  /// 这里替它清掉会让 `guard !isRefreshing` 放开重入，出现两次并发刷新。
+  /// 只清掉上一份凭据的结论，刷新中的状态由发起任务收尾。
   private func clearRefreshOutcomeIfSessionChanged(_ session: APIServiceSessionState) {
-    guard session.epoch != lastSessionEpoch else { return }
-    lastSessionEpoch = session.epoch
+    guard session.credentialID != lastCredentialID else { return }
+    lastCredentialID = session.credentialID
     refreshOutcome = nil
   }
 
   /// 终态发布前的统一门禁：发起时的会话已经被替换（登出、切账号、自动续期）或任务被取消，
   /// 晚到的结果就不能再写到当前会话上。成功和失败共用同一个判断。
-  private func canPublishRefreshOutcome(startedFrom snapshot: APIServiceSessionSnapshot) -> Bool {
+  private func canPublishRefreshOutcome(startedFrom credentialID: UUID) -> Bool {
     !Task.isCancelled
       && apiService.session.token != nil
-      && apiService.isSessionUnchanged(from: snapshot)
+      && apiService.isValid && apiService.session.credentialID == credentialID
   }
 
   /// 失败日志只留类别、错误码和 HTTP 状态。
@@ -808,7 +802,7 @@ class SystemViewModel: ObservableObject {
   }
 
   func logout() {
-    apiService.logout()
+    if apiService.isValid { apiService.sessionManager.logout() }
   }
 
   // MARK: - 系统信息加载
@@ -860,7 +854,7 @@ class SystemViewModel: ObservableObject {
   func loadSites() async {
     await siteFilter.loadSites { [self] scope in
       // 只用刚刚返回的完整配置清理偏好，刷新失败时保留的列表只供展示和搜索。
-      guard scope.range == .all, apiService.session.profileKey != nil else { return }
+      guard scope.range == .all, apiService.session.canMaintainAccount else { return }
       let resource = scope.normalized(defaultSearchSites)
       let subtitle = scope.normalized(defaultSubtitleSearchSites)
       if resource != defaultSearchSites { defaultSearchSites = resource }

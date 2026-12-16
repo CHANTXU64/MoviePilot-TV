@@ -10,7 +10,8 @@ final class SystemSessionBehaviorTests: XCTestCase {
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
 
     await SessionRefreshURLProtocol.stub.reset()
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     let markerKey = "lastSessionRefreshAppVersion"
     let originalMarker = UserDefaults.standard.string(forKey: markerKey)
@@ -60,7 +61,8 @@ final class SystemSessionBehaviorTests: XCTestCase {
 
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setLoginFailure(statusCode: 401)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     let markerKey = "lastSessionRefreshAppVersion"
     let originalMarker = UserDefaults.standard.string(forKey: markerKey)
@@ -103,10 +105,10 @@ final class SystemSessionBehaviorTests: XCTestCase {
     XCTAssertEqual(result, .refreshFailed)
     XCTAssertNil(service.token)
     XCTAssertNil(service.currentUser)
-    XCTAssertEqual(service.loginDraft?.serverURL, "https://session-refresh-tests.local")
-    XCTAssertEqual(service.loginDraft?.username, "test-user")
-    XCTAssertEqual(service.loginDraft?.password, "test-password")
-    XCTAssertEqual(service.loginDraft?.reason, .credentialsRejected)
+    XCTAssertEqual(service.sessionManager.loginDraft?.serverURL, "https://session-refresh-tests.local")
+    XCTAssertEqual(service.sessionManager.loginDraft?.username, "test-user")
+    XCTAssertEqual(service.sessionManager.loginDraft?.password, "test-password")
+    XCTAssertEqual(service.sessionManager.loginDraft?.reason, .credentialsRejected)
     let logoutNotificationCount = logoutNotifications.count()
     XCTAssertEqual(logoutNotificationCount, 0)
     XCTAssertNil(UserDefaults.standard.string(forKey: markerKey))
@@ -219,7 +221,8 @@ final class SystemSessionBehaviorTests: XCTestCase {
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
 
     await SessionRefreshURLProtocol.stub.reset()
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     let markerKey = "lastSessionRefreshAppVersion"
     let originalMarker = UserDefaults.standard.string(forKey: markerKey)
@@ -258,7 +261,8 @@ final class SystemSessionBehaviorTests: XCTestCase {
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
 
     await SessionRefreshURLProtocol.stub.reset()
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     let markerKey = "lastSessionRefreshAppVersion"
     let originalMarker = UserDefaults.standard.string(forKey: markerKey)
@@ -299,7 +303,8 @@ final class SystemSessionBehaviorTests: XCTestCase {
 
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setLoginNoAccessibleFeatureResponse(true)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     let markerKey = "lastSessionRefreshAppVersion"
     let originalMarker = UserDefaults.standard.string(forKey: markerKey)
@@ -396,7 +401,8 @@ final class SystemSessionBehaviorTests: XCTestCase {
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
 
     await SessionRefreshURLProtocol.stub.reset()
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     let markerKey = "lastSessionRefreshAppVersion"
     let originalMarker = UserDefaults.standard.string(forKey: markerKey)
@@ -536,7 +542,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
 
     XCTAssertNotNil(preloader.peekTask(for: media))
 
-    service.logout()
+    service.sessionManager.logout()
 
     try await waitUntil {
       preloader.peekTask(for: media) == nil
@@ -548,7 +554,8 @@ final class SystemSessionBehaviorTests: XCTestCase {
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
 
     await SessionRefreshURLProtocol.stub.reset()
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -562,7 +569,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
     service.currentUserForTesting = currentUser
     service.setStoredCredentialsForTesting(username: "test-user", password: "test-password")
 
-    let originalUIIdentity = service.uiIdentity
+    let originalUIIdentity = service.session.instanceID
     let viewModel = SystemViewModel(apiService: service)
     viewModel.serverURL = service.baseURL
     viewModel.username = "旧用户"
@@ -578,7 +585,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
     XCTAssertEqual(viewModel.serverURL, "https://session-refresh-tests.local")
     XCTAssertEqual(viewModel.username, "test-user")
     XCTAssertEqual(viewModel.backendVersion, "v2.15.5")
-    XCTAssertEqual(service.uiIdentity, originalUIIdentity)
+    XCTAssertEqual(service.session.instanceID, originalUIIdentity)
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1)
     XCTAssertGreaterThanOrEqual(paths.filter { $0 == "/api/v1/system/global" }.count, 1)
@@ -672,7 +679,8 @@ final class SystemSessionBehaviorTests: XCTestCase {
 
   /// 不可重试的失败必须真的从 `relogin()` 入口走到行内文案，而不只是纯函数成立。
   func testReloginFailureWithoutStoredCredentialsDoesNotOfferRetry() async {
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = sessionToken(userId: 1, accessToken: "stored-token", userName: "test-user")
@@ -846,7 +854,8 @@ final class SystemSessionBehaviorTests: XCTestCase {
       await SessionRefreshURLProtocol.stub.reset()
       await SessionRefreshURLProtocol.stub.setLoginFailure(
         statusCode: testCase.status, json: testCase.body)
-      let service = APIService.isolatedTestingInstance()
+      let sessionRoot = APIService.isolatedManager()
+      var service: APIService { sessionRoot.current }
       let snapshot = SystemSessionServiceSnapshot.capture(service: service)
       defer { snapshot.restore(to: service) }
       let user = sessionToken(userId: 1, accessToken: "stored-token", userName: "test-user")
@@ -869,7 +878,8 @@ final class SystemSessionBehaviorTests: XCTestCase {
 
   /// 同账号自动续期（epoch 推进、账号不变）也要清掉上一次刷新的结论。
   func testSameAccountRenewalClearsPreviousRefreshOutcome() {
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -901,7 +911,8 @@ final class SystemSessionBehaviorTests: XCTestCase {
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setHoldLoginResponses(true)
     await SessionRefreshURLProtocol.stub.setLoginFailure(statusCode: 503)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -933,7 +944,8 @@ final class SystemSessionBehaviorTests: XCTestCase {
 
   /// 登出后上一次刷新的结论必须消失：它描述的是已经结束的会话。
   func testLogoutClearsPreviousRefreshOutcome() {
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let user = sessionToken(userId: 1, accessToken: "stored-token", userName: "test-user")
@@ -946,7 +958,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
     let viewModel = SystemViewModel(apiService: service)
     viewModel.refreshOutcome = .succeeded(finishedAt: Date())
 
-    service.logout()
+    service.sessionManager.logout()
 
     XCTAssertNil(viewModel.refreshOutcome)
     XCTAssertNil(viewModel.refreshOutcomeText(at: Date()))
@@ -960,7 +972,8 @@ final class SystemSessionBehaviorTests: XCTestCase {
 
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setHoldLoginResponses(true)
-    let service = APIService.isolatedTestingInstance()
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -977,7 +990,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
     // 等登录请求真的发出，确认刷新确实在途，再登出制造交错。
     await SessionRefreshURLProtocol.stub.waitForLoginRequest()
 
-    service.logout()
+    service.sessionManager.logout()
     await SessionRefreshURLProtocol.stub.releaseLoginResponses()
     await refreshTask.value
 

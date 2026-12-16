@@ -310,9 +310,9 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     defer { NotificationCenter.default.removeObserver(observer) }
 
     let viewModel = SubscriptionsViewModel(apiService: service)
-    let success = try await viewModel.searchSubscribe(
-      subscribe: Subscribe(id: 901, name: "搜索前订阅", type: "电视剧")
-    )
+    let original = Subscribe(id: 901, name: "搜索前订阅", type: "电视剧")
+    viewModel.tvSubscriptions = [original]
+    let success = try await viewModel.searchSubscribe(subscribe: original)
 
     XCTAssertTrue(success)
     XCTAssertEqual(viewModel.tvSubscriptions.map(\.id), [902])
@@ -352,6 +352,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     defer { NotificationCenter.default.removeObserver(observer) }
 
     let viewModel = SubscriptionsViewModel(apiService: service)
+    viewModel.tvSubscriptions = subscriptions
     let statusResult = try await viewModel.toggleSubscribeStatus(subscribe: subscriptions[0])
     XCTAssertTrue(statusResult.success)
     XCTAssertEqual(notifications.count(), 1)
@@ -965,7 +966,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     await SubscriptionSnapshotURLProtocol.stub.setSeasonAvailabilityGate(gate)
     service.baseURLForTesting = "http://subscription-snapshot-tests.local"
     configureSubscriptionSnapshotAccess(service, userName: "season-account", userId: 1)
-    let originalUIIdentity = service.uiIdentity
+    let originalUIIdentity = service.session.instanceID
 
     let viewModel = SubscribeSeasonViewModel(
       mediaInfo: MediaInfo(tmdb_id: 987_657, title: "分季凭据刷新", type: "电视剧"),
@@ -986,7 +987,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
       token: refreshedUser.access_token,
       currentUser: refreshedUser
     )
-    XCTAssertEqual(service.uiIdentity, originalUIIdentity)
+    XCTAssertEqual(service.session.instanceID, originalUIIdentity)
     await gate.open()
     await loadTask.value
 
@@ -1326,16 +1327,16 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     service.replaceSessionForTesting(
       baseURL: service.baseURL, token: refreshedUser.access_token, currentUser: refreshedUser
     )
-    XCTAssertEqual(service.uiIdentity, catalog.uiIdentity)
-    XCTAssertNotEqual(service.sessionSnapshot(), originalSession)
+    XCTAssertEqual(service.sessionSnapshot(), catalog.owner)
+    XCTAssertEqual(service.sessionSnapshot(), originalSession)
     await stub.setGroupSeasons(groupId: groupID, seasonNumber: 2)
     try await catalog.loadSeasons(groupID: groupID, apiService: service)
     await gate.open()
     do {
       try await interrupted.value
-      XCTFail("旧会话的季表应被取消")
+      XCTAssertEqual(catalog.seasonsByGroup[groupID]?.compactMap(\.season_number), [2])
     } catch is CancellationError {
-      // 旧请求不能覆盖新季表。
+      // 晚到的请求可以被取消，或复用失效后重读的新季表。
     }
     XCTAssertEqual(catalog.seasonsByGroup[groupID]?.compactMap(\.season_number), [2])
   }

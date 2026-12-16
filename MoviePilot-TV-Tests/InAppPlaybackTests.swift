@@ -14268,7 +14268,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(result, "换账号后 /Users 迟到的 500 不应落成不确定结果返回")
   }
 
-  func testSameAccountTokenRefreshDuring401MediaServersRetryCancelsLookup() async throws {
+  func testSameAccountTokenRefreshDuring401RechecksMediaServersWithNewToken() async throws {
     configureDefaultOrderLibrary()
     let service = makeSessionOwnedPlaybackService()
     let coordinator = service.sessionScope.playbackCoordinator
@@ -14298,11 +14298,18 @@ extension PlaybackCoordinatorTests {
     }
     replacePlaybackAccount(on: service, switchingUser: false)
     XCTAssertTrue(coordinator === service.sessionScope.playbackCoordinator)
+    PlaybackURLProtocol.stub.configure { $0.mediaServersGate = nil }
     retryGate.signal()
 
     let result = await lookup.value
-    XCTAssertNil(result, "401 重试期间同账号刷新取消了重读配置，不应误报密钥无效")
-    XCTAssertTrue(refreshes.isEmpty)
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.hasSuffix("/MediaServers") && $0.headers["Authorization"] == "Bearer refreshed-token"
+    })
+    guard case .failed(let message)? = result?.availability.first else {
+      return XCTFail("重读确认同一密钥仍无效，应报告媒体服务器拒绝")
+    }
+    XCTAssertTrue(message.contains("API Key"))
+    XCTAssertEqual(refreshes.count, 1)
   }
 
   func testEpisodeMetadataReturnsNilWhenScopeInvalidatedDuringSeasonRead() async throws {
@@ -14349,9 +14356,8 @@ extension PlaybackCoordinatorTests {
     })
   }
 
-  func testTokenRefreshDuringTmdbAccessReadLeavesLookupRoundIncomplete() async throws {
-    // 补查读 MoviePilot 的 TMDB 配置时同账号刷新令牌：旧请求被取消，这一轮没查成，不能算查全。
-    // 要在重查间隔后通知详情页重读，下一轮用新令牌查到这一集。
+  func testTokenRefreshDuringTmdbAccessReadRestartsConfigurationWithinLookupRound() async throws {
+    // 配置缓存失效后等待者使用新凭据重读，在同一轮完成 TMDB 补查。
     configureLibraryWithoutEpisodeIDs(
       #"{"Id":"e-bg","Type":"Episode","ParentIndexNumber":2,"IndexNumber":3,"Name":"Other","Path":"/emby/长风渡/Season 2/03.mkv","ProviderIds":{"Tvdb":"8001"}}"#)
     configureTvdbOnlyLibraryWithTmdbAccess()
@@ -14361,9 +14367,8 @@ extension PlaybackCoordinatorTests {
     let episode = try groupEpisode(0)
     let tmdbEpisodeID = try XCTUnwrap(episode.tmdbEpisodeID)
     let directory = ScriptedTmdbDirectory(found: ["tvdb 8001": [TmdbFoundEpisode(id: tmdbEpisodeID, showID: 100)]])
-    nonisolated(unsafe) var clock = Date()
     let service = makeService()
-    let coordinator = makeCoordinator(service, tmdb: directory, retryDelay: .milliseconds(300), now: { clock })
+    let coordinator = makeCoordinator(service, tmdb: directory, retryDelay: .milliseconds(300))
     let (first, firstSubscription) = lookupRoundEnd(coordinator)
 
     let checking = await coordinator.episodeAvailability(for: [episode], context: context())
@@ -14376,16 +14381,7 @@ extension PlaybackCoordinatorTests {
     await fulfillment(of: [first], timeout: 5)
     firstSubscription.cancel()
     let firstCalls = await directory.networkCalls
-    XCTAssertEqual(firstCalls, 0, "旧令牌读配置被取消，这一轮没去 TMDB")
-
-    clock += EpisodeResolver.lookupRoundRetryInterval + 1
-    let (retry, retrySubscription) = lookupRoundEnd(coordinator)
-    await fulfillment(of: [retry], timeout: 5)
-    retrySubscription.cancel()
-    let (second, secondSubscription) = lookupRoundEnd(coordinator)
-    defer { secondSubscription.cancel() }
-    _ = await coordinator.episodeAvailability(for: [episode], context: context())
-    await fulfillment(of: [second], timeout: 5)
+    XCTAssertEqual(firstCalls, 1)
     let after = await coordinator.episodeAvailability(for: [episode], context: context())
     XCTAssertEqual(after, [.playable(server: "emby")])
     XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains {

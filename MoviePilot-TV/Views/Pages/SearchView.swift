@@ -205,7 +205,7 @@ struct SearchView: View {
               imageLifecycle: navigationCoordinator.rootLifecycle,
               header: { searchHeader },
               onShareTapped: { share in
-                guard APIService.shared.accessPolicy.canViewShares else { return }
+                guard apiService.accessPolicy.canViewShares else { return }
                 subscriptionHandler.forkSheetRequest = share
               }
             )
@@ -215,7 +215,7 @@ struct SearchView: View {
       .navigationDestination(for: ImageNavigationEntry.self) { entry in
         ImageNavigationDestination(entry: entry)
       }
-      .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: APIService.shared)) { _ in
+      .onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in
         subscriptionHandler.cancelPresentation()
         subscriptionHandler = SubscriptionHandler()
       }
@@ -416,6 +416,7 @@ struct UnifiedSearchResult<Header: View>: View {
 
 // MARK: - 媒体/系列结果行
 private struct ResultRow: View {
+  private let apiService = APIService.shared
   private var memoryOptimization = MemoryOptimizationSettings()
   let title: String
   let rowId: String
@@ -479,7 +480,7 @@ private struct ResultRow: View {
                       item,
                       in: navigationCoordinator,
                       sourceToken: sourceToken,
-                      loadingPosterURL: item.imageURLs.poster
+                      loadingPosterURL: item.imageURLs(using: apiService).poster
                     )
                   }
                 }
@@ -514,14 +515,14 @@ private struct ResultRow: View {
           preloadDebounceTask?.cancel()
           if let newId = newId, let item = items.first(where: { $0.id == newId }) {
             imageAnchorId = newId
-            APIService.shared.mediaPreloader.focusDidMove(to: newId, stackID: navigationCoordinator.id)
+            apiService.mediaPreloader.focusDidMove(to: newId, stackID: navigationCoordinator.id)
             // 只有带 collection_id 的合集走 CollectionDetailView，不预加载普通详情。
             // collection-like type 但缺少 collection_id 时仍按普通媒体处理，和 Web 保持一致。
             if item.shouldPreloadDetail {
               preloadDebounceTask = Task {
                 try? await Task.sleep(for: .milliseconds(300))
                 guard !Task.isCancelled else { return }
-                APIService.shared.mediaPreloader.preloadFocusedCandidateIfNeeded(
+                apiService.mediaPreloader.preloadFocusedCandidateIfNeeded(
                   for: item,
                   stackID: navigationCoordinator.id
                 )
@@ -542,6 +543,7 @@ private struct ResultRow: View {
 
 // MARK: - 人物结果行
 private struct PersonResultRow: View {
+  private let apiService = APIService.shared
   private var memoryOptimization = MemoryOptimizationSettings()
   let title: String
   let rowId: String
@@ -617,7 +619,7 @@ private struct PersonResultRow: View {
         .onChange(of: focusedItemId) { _, newId in
           if let newId = newId {
             imageAnchorId = newId
-            APIService.shared.mediaPreloader.focusDidMove(
+            apiService.mediaPreloader.focusDidMove(
               to: "person:\(newId)",
               stackID: navigationCoordinator.id
             )
@@ -635,6 +637,7 @@ private struct PersonResultRow: View {
 
 // MARK: - 最佳结果行
 private struct BestResultRow: View {
+  private let apiService = APIService.shared
   private var memoryOptimization = MemoryOptimizationSettings()
   let title: String
   let items: [BestResultItem]
@@ -702,7 +705,7 @@ private struct BestResultRow: View {
                         media,
                         in: navigationCoordinator,
                         sourceToken: sourceToken,
-                        loadingPosterURL: media.imageURLs.poster
+                        loadingPosterURL: media.imageURLs(using: apiService).poster
                       )
                     }
                   }
@@ -753,20 +756,20 @@ private struct BestResultRow: View {
           imageAnchorId = newId
           // 仅对媒体类型预加载，人物类型走 PersonDetailView，不需要 MediaPreloader
           if case .media(let media) = item, media.shouldPreloadDetail {
-            APIService.shared.mediaPreloader.focusDidMove(
+            apiService.mediaPreloader.focusDidMove(
               to: media.id,
               stackID: navigationCoordinator.id
             )
             preloadDebounceTask = Task {
               try? await Task.sleep(for: .milliseconds(300))
               guard !Task.isCancelled else { return }
-              APIService.shared.mediaPreloader.preloadFocusedCandidateIfNeeded(
+              apiService.mediaPreloader.preloadFocusedCandidateIfNeeded(
                 for: media,
                 stackID: navigationCoordinator.id
               )
             }
           } else {
-            APIService.shared.mediaPreloader.focusDidMove(
+            apiService.mediaPreloader.focusDidMove(
               to: newId,
               stackID: navigationCoordinator.id
             )

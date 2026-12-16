@@ -72,7 +72,10 @@ final class EpisodeTrialService: ObservableObject {
   @Published private(set) var credentials: [EpisodeTrialCredential] = []
   private weak var api: APIService?
   private let defaults: UserDefaults
-  private let storageKey: String?
+  private var storageKey: String?
+  private var canMaintain: Bool {
+    !isTornDown && storageKey != nil && api?.isValid == true && api?.session.canMaintainAccount == true
+  }
   private let availability: Availability
   private let libraryScan: LibraryScan
   private let now: @MainActor () -> Date
@@ -229,7 +232,7 @@ final class EpisodeTrialService: ObservableObject {
   }
 
   init(
-    api: APIService, defaults: UserDefaults = .standard,
+    api: APIService, defaults: UserDefaults = .standard, activateImmediately: Bool = true,
     now: @escaping @MainActor () -> Date = { Date() },
     sleep: @escaping Sleep = { try await Task.sleep(for: $0) },
     libraryScan: @escaping LibraryScan = { _, _ in },
@@ -241,7 +244,19 @@ final class EpisodeTrialService: ObservableObject {
     self.sleep = sleep
     self.libraryScan = libraryScan
     self.availability = availability
-    storageKey = api.profileKey.map { "episodeTrial.v2.\($0)" }
+    if activateImmediately { activate() }
+  }
+
+  func activate() {
+    guard storageKey == nil, !isTornDown, let api, api.isValid,
+      let key = api.session.account?.trialKey,
+      api.session.ownership.migrationSource.map({ $0 == key }) ?? true,
+      defaults.data(forKey: key + ".outgoing") == nil else { return }
+    storageKey = key
+    loadState()
+  }
+
+  private func loadState() {
     if let storageKey, let data = defaults.data(forKey: storageKey + ".credentials"),
       let saved = try? JSONDecoder().decode([EpisodeTrialCredential].self, from: data)
     {
@@ -273,9 +288,17 @@ final class EpisodeTrialService: ObservableObject {
     scheduleDrive()
   }
 
+  func resumeIfVerified() {
+    activate()
+    guard canMaintain, api?.canRequestSuperUserEndpoints == true else { return }
+    scheduleDrive()
+    setUpFilterRulesIfAvailable()
+    for pages in visiblePages.values { for page in pages.values { page.yield() } }
+  }
+
   /// 规则只影响之后写入的试看订阅；已经写进服务器的不跟着改。
   func saveRule(_ rule: EpisodeTrialRule) throws {
-    guard !isTornDown, let storageKey else { throw CancellationError() }
+    guard canMaintain, let storageKey else { throw CancellationError() }
     defaults.set(try JSONEncoder().encode(rule), forKey: storageKey + ".rule")
     self.rule = rule
     // 选上试看组、而这台设备还没见过这个组时补上规则；见过后被删的不补，没选的话不动服务器。
@@ -286,6 +309,8 @@ final class EpisodeTrialService: ObservableObject {
 
   /// 用户按「试看」：先按服务器现状对账，这一集已经在路上就接着显示，都没有才新建。
   func start(_ request: EpisodeTrialRequest) async -> EpisodeTrialProgress {
+    do { try await api?.prepareMutation() }
+    catch { return .unavailable(error.localizedDescription) }
     let result = await update(request, kind: .start)
     if let pages = visiblePages[request.key] {
       for page in pages.values { page.yield() }
@@ -417,12 +442,17 @@ final class EpisodeTrialService: ObservableObject {
   }
 
   private func requestCancel(marker: String) async -> EpisodeTrialProgress {
-    guard var credential = credentials.first(where: { $0.marker == marker }) else { return Self.cancelled }
-    credential.cancelRequested = true
-    credential.blockedWrite = nil
-    do { try store(credential) } catch { return Self.interrupted }
+    guard let credential = credentials.first(where: { $0.marker == marker }) else { return Self.cancelled }
+    do {
+      _ = try updateExisting(credential) {
+        $0.cancelRequested = true
+        $0.blockedWrite = nil
+      }
+    } catch { return Self.interrupted }
     cancelOrganizeCheck(credential.target.episodeKey)
     progress[credential.target.episodeKey] = .cancelling
+    if !canMaintain { try? await api?.prepareMutation() }
+    guard canMaintain else { return .cancelling }
     return await driveStored(seasonKey: credential.target.seasonKey)
   }
 
@@ -555,7 +585,7 @@ final class EpisodeTrialService: ObservableObject {
 
     func check() throws {
       try Task.checkCancellation()
-      guard api.isSessionUnchanged(from: session) else { throw CancellationError() }
+      guard api.isSessionUnchanged(from: session), api.session.canMaintainAccount else { throw CancellationError() }
     }
   }
 
@@ -572,7 +602,9 @@ final class EpisodeTrialService: ObservableObject {
     let task = Task { [weak self] () -> EpisodeTrialProgress in
       _ = await previous?.value
       guard let self else { return EpisodeTrialService.interrupted }
-      return await work(self)
+      return await SessionOperation.$isBackground.withValue(kind != .start || SessionOperation.isBackground) {
+        await work(self)
+      }
     }
     seasonRuns[seasonKey] = SeasonRun(key: key, kind: kind, task: task)
     let result = await task.value
@@ -584,21 +616,22 @@ final class EpisodeTrialService: ObservableObject {
   /// 这台设备见过试看组（自动添加的，或服务器上原本就有）之后就不再自动添加：之后被删，说明用户不想要，只在设置页手动添加。
   /// 试看本身不等它；没补上时试看不用试看组。写入失败或被打断的话，下次读到设置（回前台、重新登录）再补。
   func setUpFilterRulesIfAvailable() {
-    guard !isTornDown, filterSetupTask == nil, !hasSeenFilterGroup,
+    guard canMaintain, filterSetupTask == nil, !hasSeenFilterGroup,
       rule.filterGroups?.contains(EpisodeTrialFilterProvisioning.groupName) == true, let api,
       EpisodeTrialAvailability.isAvailable(
         canRequestSuperUserEndpoints: api.canRequestSuperUserEndpoints,
         backendVersion: api.settings?.BACKEND_VERSION)
     else { return }
     filterSetupTask = Task { [weak self] in
-      guard let outcome = await self?.addFilterRules(), outcome != .ready else { return }
+      let outcome = await SessionOperation.$isBackground.withValue(true) { await self?.addFilterRules() }
+      guard let outcome, outcome != .ready else { return }
       self?.filterSetupTask = nil
     }
   }
 
   /// 在 MoviePilot 上添加试看默认规则（后台自动添加和设置页「手动添加」共用）。
   func addFilterRules() async -> EpisodeTrialFilterProvisioner.Outcome {
-    guard !isTornDown, let api else { return .skipped }
+    guard canMaintain, let api else { return .skipped }
     let outcome = await EpisodeTrialFilterProvisioner(api: api, session: api.sessionSnapshot()).ensure()
     if outcome == .ready, !isTornDown { noteFilterGroupPresent() }
     return outcome
@@ -606,6 +639,7 @@ final class EpisodeTrialService: ObservableObject {
 
   /// 设置页「添加试看规则组」：后台正在添加时先等它结束，不重复提交同一批规则。
   func addFilterRulesFromSettings() async -> EpisodeTrialFilterProvisioner.Outcome {
+    do { try await api?.prepareMutation() } catch { return .skipped }
     await filterSetupTask?.value
     return await addFilterRules()
   }
@@ -624,14 +658,14 @@ final class EpisodeTrialService: ObservableObject {
   /// 用户看过「试看组已删除」的弹窗：这次删除不再提示。
   func markFilterGroupDeletedNoticed() {
     filterGroupMissingEpisodes.removeAll()
-    guard !isTornDown, let storageKey else { return }
+    guard canMaintain, let storageKey else { return }
     defaults.set(true, forKey: storageKey + Self.filterGroupDeletedNotifiedKey)
   }
 
   /// 在服务器上看到了试看组（试看时读到、设置页读到或刚添加上）：记下见过，重新开始「删除后提示一次」。
   func noteFilterGroupPresent() {
     filterGroupMissingEpisodes.removeAll()
-    guard !isTornDown, let storageKey else { return }
+    guard canMaintain, let storageKey else { return }
     defaults.set(true, forKey: storageKey + Self.filterGroupSeenKey)
     defaults.removeObject(forKey: storageKey + Self.filterGroupDeletedNotifiedKey)
   }
@@ -680,7 +714,7 @@ final class EpisodeTrialService: ObservableObject {
 
   /// 核对、取消和清理已有试看只要求管理员，发出新的补搜另查版本。
   private func managingAPI() -> APIService? {
-    guard !isTornDown, !Task.isCancelled, let api, storageKey != nil, api.canRequestSuperUserEndpoints else {
+    guard canMaintain, !Task.isCancelled, let api, storageKey != nil, api.canRequestSuperUserEndpoints else {
       return nil
     }
     return api
@@ -693,7 +727,7 @@ final class EpisodeTrialService: ObservableObject {
   }
 
   private func run(_ request: EpisodeTrialRequest, kind: RunKind) async -> EpisodeTrialProgress {
-    guard !isTornDown, !Task.isCancelled else { return Self.interrupted }
+    guard canMaintain, !Task.isCancelled else { return Self.interrupted }
     guard let api = managingAPI(),
       EpisodeTrialAvailability.supports(backendVersion: api.settings?.BACKEND_VERSION)
         || (kind != .start && observations[request.key] != nil)
@@ -763,7 +797,7 @@ final class EpisodeTrialService: ObservableObject {
 
   /// 结局只用来显示：存不下只记日志，不打断试看；拆除后不再写，内存里的也不改。
   private func saveEndings(_ updated: [EpisodeTrialStoredEnding]) {
-    guard !isTornDown, let storageKey else { return }
+    guard canMaintain, let storageKey else { return }
     endings = updated
     do {
       defaults.set(try JSONEncoder().encode(updated), forKey: storageKey + ".endings")
@@ -990,6 +1024,10 @@ final class EpisodeTrialService: ObservableObject {
       try await operation.api.createEpisodeTrialSubscription(
         EpisodeTrialCreateSubscription(request: request, marker: credential.marker))
     }
+    if case .accepted(let id) = receipt {
+      // 后端按季去重，ID 可能属于已有订阅。保留回执，核实归属后再按标记认领。
+      credential = try updateExisting(credential) { $0.subscriptionID = id }
+    }
     try operation.check()
     switch receipt {
     case .rejected:
@@ -998,10 +1036,6 @@ final class EpisodeTrialService: ObservableObject {
     case .unconfirmed:
       return .submissionUnconfirmed
     case .accepted(let id):
-      // 后端按季去重，同季已有订阅时返回的是那一条。先记下 ID 交给后台对账：读回失败时也有人接着核对。
-      // 读回来带着这次的标记才是本机建的，不是就放手不碰。
-      credential.subscriptionID = id
-      try store(credential)
       let row = try await operation.api.fetchSubscription(id: id)
       try operation.check()
       guard row.filter == credential.marker else {
@@ -1152,11 +1186,12 @@ final class EpisodeTrialService: ObservableObject {
       else { throw CancellationError() }
       return try await drive(blocked, operation: operation)
     }
+    if case .scheduled(let batchID) = receipt {
+      credential = try updateExisting(credential) { $0.batchID = batchID }
+    }
     try operation.check()
     switch receipt {
-    case .scheduled(let batchID):
-      credential.batchID = batchID
-      try store(credential)
+    case .scheduled:
       return try await checkSearch(credential, operation: operation)
     case .rejected:
       return try await finish(
@@ -1368,6 +1403,22 @@ final class EpisodeTrialService: ObservableObject {
     credentials.first { $0.target.seasonKey == seasonKey }
   }
 
+  /// 用户取消和已发写入的回执即使在待核对期间也要记录。只合并到原分区仍在跟踪的那一条，
+  /// 不能用请求发出时的快照覆盖后来的取消意图，也不能重建已清除的记录。
+  private func updateExisting(
+    _ original: EpisodeTrialCredential, change: (inout EpisodeTrialCredential) -> Void
+  ) throws -> EpisodeTrialCredential {
+    guard !isTornDown, let api, api.isValid, let storageKey, api.session.account?.trialKey == storageKey,
+      let index = credentials.firstIndex(where: { $0.marker == original.marker && $0.target == original.target })
+    else { throw CancellationError() }
+    var updated = credentials
+    change(&updated[index])
+    defaults.set(try JSONEncoder().encode(updated), forKey: storageKey + ".credentials")
+    credentials = updated
+    scheduleDrive()
+    return updated[index]
+  }
+
   /// 一季只留一条凭据。没确认的凭据按条数淘汰最早的。
   private func store(_ credential: EpisodeTrialCredential) throws {
     var updated = credentials.filter {
@@ -1396,7 +1447,7 @@ final class EpisodeTrialService: ObservableObject {
   /// 保存凭据；给了 `next` 时同时保存本机试看的下载回执（删除本机凭据时据此交接下载跟踪）。
   /// 先写下载回执再写凭据：两次写入之间中断时最多两边都在，凭据下次对账会再交接一次，不会丢掉跟踪。
   private func persist(_ updated: [EpisodeTrialCredential], observations next: [String: Observation]? = nil) throws {
-    guard !isTornDown, let storageKey else { throw CancellationError() }
+    guard canMaintain, let storageKey else { throw CancellationError() }
     let encoder = JSONEncoder()
     let downloads = try next.map { try encoder.encode(Array($0.values.filter { $0.subscriptionID != nil })) }
     let saved = try encoder.encode(updated)
@@ -1411,10 +1462,10 @@ final class EpisodeTrialService: ObservableObject {
 
   /// 有已确认的本机试看订阅时按间隔对账，推进或收尾；只剩没确认的凭据时不轮询，等用户再按「试看」。
   private func scheduleDrive() {
-    guard !isTornDown, driveLoop == nil, credentials.contains(where: { $0.subscriptionID != nil }) else { return }
+    guard canMaintain, api?.canRequestSuperUserEndpoints == true, driveLoop == nil, credentials.contains(where: { $0.subscriptionID != nil }) else { return }
     let sleep = self.sleep
     driveLoop = Task { [weak self] in
-      while self?.credentials.contains(where: { $0.subscriptionID != nil }) == true {
+      while self?.canMaintain == true, self?.credentials.contains(where: { $0.subscriptionID != nil }) == true {
         do { try await sleep(Self.driveInterval) } catch { break }
         guard let self, !Task.isCancelled else { break }
         for seasonKey in Set(self.credentials.map(\.target.seasonKey)) {
@@ -1955,7 +2006,8 @@ final class EpisodeTrialService: ObservableObject {
     let id = UUID()
     nudges[id] = Task { [weak self] in
       do {
-        try await work(api)
+        guard self?.canMaintain == true else { throw CancellationError() }
+        try await SessionOperation.$isBackground.withValue(true) { try await work(api) }
       } catch is CancellationError {
       } catch {
         Logger.warning("[试看] \(action)失败：\(error.localizedDescription)")
@@ -2101,5 +2153,43 @@ final class EpisodeTrialService: ObservableObject {
       true
     default: false
     }
+  }
+}
+
+extension EpisodeTrialService {
+  /// 同一凭据从不支持 owner 的分区返回时，新发起的试看取代同集旧结局。升级迁移保留目标进度。
+  static func mergeForMigration(
+    source: [String: Data], target: [String: Data], returningFromUnsupported: Bool
+  ) throws -> [String: Data] {
+    let decoder = JSONDecoder()
+    let encoder = JSONEncoder()
+    func rows<T: Decodable>(_ type: T.Type, _ key: String, _ partition: [String: Data]) throws -> [T] {
+      guard let data = partition[key] else { return [] }
+      return try decoder.decode([T].self, from: data)
+    }
+    let credentials = try rows(EpisodeTrialCredential.self, ".credentials", target)
+    let downloads = try rows(Observation.self, ".downloads", target)
+    let endings = try rows(EpisodeTrialStoredEnding.self, ".endings", target)
+    let active = Set(credentials.map(\.target.episodeKey) + downloads.map(\.target.episodeKey))
+    let existing = returningFromUnsupported ? active : active.union(endings.map(\.key))
+    let seasons = Set(credentials.map(\.target.seasonKey))
+    var result: [String: Data] = [:]
+    let incoming = try rows(EpisodeTrialCredential.self, ".credentials", source).filter {
+      !existing.contains($0.target.episodeKey) && !seasons.contains($0.target.seasonKey)
+    }
+    let following = try rows(Observation.self, ".downloads", source).filter {
+      !existing.contains($0.target.episodeKey)
+    }
+    if !incoming.isEmpty { result[".credentials"] = try encoder.encode(credentials + incoming) }
+    if !following.isEmpty { result[".downloads"] = try encoder.encode(downloads + following) }
+    let resumed = Set(incoming.map(\.target.episodeKey) + following.map(\.target.episodeKey))
+    let kept = endings.filter { !resumed.contains($0.key) }
+    if source[".endings"] != nil || kept.count != endings.count {
+      let occupied = active.union(resumed).union(kept.map(\.key))
+      let old = try rows(EpisodeTrialStoredEnding.self, ".endings", source)
+      result[".endings"] = try encoder.encode(old.filter { !occupied.contains($0.key) } + kept)
+    }
+    if target[".rule"] == nil { result[".rule"] = source[".rule"] }
+    return result
   }
 }

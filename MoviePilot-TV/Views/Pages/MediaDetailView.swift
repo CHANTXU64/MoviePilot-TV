@@ -1235,7 +1235,7 @@ struct MediaDetailView: View {
     } message: { confirmation in
       Text(confirmation.message)
     }
-    .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: APIService.shared)) { _ in
+    .onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in
       subscriptionHandler.cancelPresentation()
       subscriptionHandler = SubscriptionHandler()
       sheetSubscribe = nil
@@ -1299,7 +1299,7 @@ struct MediaDetailView: View {
         media,
         in: navigationCoordinator,
         sourceToken: sourceToken,
-        loadingPosterURL: media.imageURLs.poster
+        loadingPosterURL: media.imageURLs(using: apiService).poster
       )
     }
   }
@@ -2291,7 +2291,7 @@ struct MediaDetailView: View {
             .onChange(of: focusedActorId) { _, newId in
               guard let newId else { return }
               actorImageAnchorId = newId
-              APIService.shared.mediaPreloader.focusDidMove(
+              apiService.mediaPreloader.focusDidMove(
                 to: "person:\(newId)",
                 stackID: navigationCoordinator.id
               )
@@ -2302,7 +2302,7 @@ struct MediaDetailView: View {
             .onChange(of: focusedDirectorId) { _, newId in
               guard let newId else { return }
               directorImageAnchorId = newId
-              APIService.shared.mediaPreloader.focusDidMove(
+              apiService.mediaPreloader.focusDidMove(
                 to: "person:\(newId)",
                 stackID: navigationCoordinator.id
               )

@@ -43,7 +43,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     service.tokenForTesting = nil
 
     do {
-      _ = try await service.login(
+      _ = try await service.sessionManager.login(
         username: "user+plus",
         password: "p%ss&C++ 密"
       )
@@ -202,7 +202,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     XCTAssertEqual(settings.BACKEND_VERSION, "v2.13.14")
     XCTAssertEqual(service.token, "token")
     XCTAssertEqual(service.currentUser?.user_name, "limited-user")
-    XCTAssertNil(service.loginDraft)
+    XCTAssertNil(service.sessionManager.loginDraft)
 
     let paths = await CompatibilityEndpointURLProtocol.stub.requestPaths()
     assertContainsSubsequence(

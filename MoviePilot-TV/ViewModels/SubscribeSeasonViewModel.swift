@@ -143,7 +143,7 @@ struct SeasonSubscriptionSummary: Equatable, Hashable {
 }
 
 private struct SeasonAvailabilityScope: Equatable {
-  let uiIdentity: String
+  let owner: APIServiceSessionSnapshot
   let episodeGroup: String?
 }
 
@@ -219,7 +219,7 @@ class SubscribeSeasonViewModel: ObservableObject {
       : ""
     self.selectedGroupId = selectedGroupId
     self.seasonAvailabilityScope = SeasonAvailabilityScope(
-      uiIdentity: apiService.uiIdentity,
+      owner: apiService.sessionSnapshot(),
       episodeGroup: selectedGroupId.isEmpty ? nil : selectedGroupId
     )
   }
@@ -461,7 +461,7 @@ class SubscribeSeasonViewModel: ObservableObject {
       throw CancellationError()
     }
     let requestedScope = SeasonAvailabilityScope(
-      uiIdentity: apiService.uiIdentity,
+      owner: apiService.sessionSnapshot(),
       episodeGroup: episodeGroup
     )
     let previousScope = seasonAvailabilityScope
@@ -556,7 +556,7 @@ class SubscribeSeasonViewModel: ObservableObject {
     guard requestIsCurrent else { return }
 
     let currentScope = SeasonAvailabilityScope(
-      uiIdentity: apiService.uiIdentity,
+      owner: apiService.sessionSnapshot(),
       episodeGroup: effectiveEpisodeGroup
     )
     guard currentScope == requestedScope, previousScope == requestedScope else {

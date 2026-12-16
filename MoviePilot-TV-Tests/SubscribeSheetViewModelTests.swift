@@ -3255,7 +3255,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     let service = APIService.isolatedTestingInstance { configuration in
       // URLProtocol 拒绝跟随后仍要等到资源超时，仅缩短模拟跳转的用例。
       if expectsRedirect { configuration.timeoutIntervalForResource = 1 }
-      return APIService(sessionConfiguration: configuration)
+      return APIService.testingManager(configuration: configuration).current
     }
     let snapshot = SubscribeSheetServiceSnapshot.capture(service: service)
     let originalValue = UserDefaults.standard.object(forKey: autoSearchKey)
@@ -3423,7 +3423,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
     let service = APIService.isolatedTestingInstance { configuration in
       configuration.timeoutIntervalForResource = 1
-      return APIService(sessionConfiguration: configuration)
+      return APIService.testingManager(configuration: configuration).current
     }
     let snapshot = SubscribeSheetServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
@@ -3479,7 +3479,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     try await waitUntil("保存请求已发送") { await stub.requestCount(method: "PUT", path: path) == 1 }
     let renewed = try XCTUnwrap(service.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("new"))
     service.replaceSessionForTesting(baseURL: service.baseURL, token: "new", currentUser: renewed)
-    await stub.release(path: path)
+    await stub.interrupt(path: path)
     let saved = await save.value
     XCTAssertFalse(saved)
     XCTAssertTrue(service.sessionScope === owner)
@@ -3767,7 +3767,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     }
     XCTAssertTrue(editor.isSaved)
     service.replaceSessionForTesting(baseURL: service.baseURL, token: "renewed", currentUser: renewed)
-    await stub.release(path: search)
+    await stub.interrupt(path: search)
     return save
   }
 
@@ -3834,7 +3834,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     XCTAssertTrue(editor.isSaved)
     let renewed = try XCTUnwrap(service.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("new"))
     service.replaceSessionForTesting(baseURL: service.baseURL, token: "new", currentUser: renewed)
-    await stub.release(path: activate)
+    await stub.interrupt(path: activate)
     let persisted = await save.value
     XCTAssertTrue(persisted)
     XCTAssertTrue(editor.errorMessage?.contains("启用") == true, "启用未确认时面板应留在可重试状态")
@@ -3874,7 +3874,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     try await waitUntil("正在启用") { await stub.requestCount(method: "PUT", path: path) == 1 }
     let renewed = try XCTUnwrap(service.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("new"))
     service.replaceSessionForTesting(baseURL: service.baseURL, token: "new", currentUser: renewed)
-    await stub.release(path: path)
+    await stub.interrupt(path: path)
     _ = await save.value
     XCTAssertNotNil(editor.errorMessage)
     XCTAssertFalse(menu.isSubscribedForMenu(media))
@@ -4440,6 +4440,7 @@ private actor SubscribeSheetURLProtocolStub {
   private var requestBodies: [String: Data] = [:]
   private var responseOverrides: [String: Data] = [:]
   private var queryResponseOverrides: [String: [QueryResponseOverride]] = [:]
+  private var interrupted: Set<String> = []
   private var suspendedPaths: Set<String> = []
   /// 只停住这个方法的请求，例如只停“新增”、不停同一路径的列表读取。
   private var suspendedEndpoints: Set<String> = []
@@ -4460,6 +4461,7 @@ private actor SubscribeSheetURLProtocolStub {
     requestBodies.removeAll()
     responseOverrides.removeAll()
     queryResponseOverrides.removeAll()
+    interrupted.removeAll()
     suspendedPaths.removeAll()
     suspendedEndpoints.removeAll()
     failedPaths.removeAll()
@@ -4478,6 +4480,12 @@ private actor SubscribeSheetURLProtocolStub {
 
   func suspend(method: String, path: String) {
     suspendedEndpoints.insert("\(method) \(path)")
+  }
+
+  /// 换票不再主动取消旧请求。显式模拟传输中断，确保覆盖写入没有回执的分支。
+  func interrupt(path: String) {
+    interrupted.insert(path)
+    release(path: path)
   }
 
   func release(path: String) {
@@ -4596,6 +4604,7 @@ private actor SubscribeSheetURLProtocolStub {
       await withCheckedContinuation { continuation in
         waiters[path, default: []].append(continuation)
       }
+      if interrupted.remove(path) != nil { throw URLError(.cancelled) }
     }
 
     if endpoint == redirectedWrite {

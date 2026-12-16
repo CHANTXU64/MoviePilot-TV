@@ -43,7 +43,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
   func testBackendVersionObserverDefersInitialSessionReplayUntilStartup() throws {
     let source = try Self.source(at: "MoviePilot-TV/ViewModels/ContentViewModel.swift")
-    let sessionPublisher = try XCTUnwrap(source.range(of: "sessionManager.$session"))
+    let sessionPublisher = try XCTUnwrap(source.range(of: "sessionManager.sessions"))
     let store = try XCTUnwrap(
       source.range(
         of: ".store(in: &cancellables)",
@@ -331,7 +331,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     let viewModelSource = try Self.source(at: "MoviePilot-TV/ViewModels/SystemViewModel.swift")
 
     XCTAssertFalse(source.contains(".disabled(viewModel.isRefreshing)"))
-    XCTAssertTrue(viewModelSource.contains("guard !isRefreshing else { return }"))
+    XCTAssertTrue(viewModelSource.contains("guard apiService.isValid, !isRefreshing else { return }"))
   }
 
   /// 刷新凭据的结果必须落在按钮那一行内，不能退回下方另起一行的「最近状态」。

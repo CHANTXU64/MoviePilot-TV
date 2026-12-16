@@ -901,8 +901,8 @@ class SearchViewModel: ObservableObject {
         return true
       },
       imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { item in
-        [item.imageURLs.poster].compactMap(\.self)
+      imageWarmURLsProvider: { [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap(\.self)
       },
       onReset: { @MainActor in movieSeenKeys.removeAll() }
     )
@@ -921,8 +921,8 @@ class SearchViewModel: ObservableObject {
         return true
       },
       imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { @MainActor item in
-        [item.imageURLs.poster].compactMap { $0 }
+      imageWarmURLsProvider: { @MainActor [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap { $0 }
       },
       onReset: { @MainActor in tvSeenKeys.removeAll() }
     )
@@ -950,8 +950,8 @@ class SearchViewModel: ObservableObject {
         return true
       },
       imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { @MainActor item in
-        [item.imageURLs.poster].compactMap { $0 }
+      imageWarmURLsProvider: { @MainActor [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap { $0 }
       },
       onReset: { @MainActor in
         collectionSeenKeys.removeAll()
@@ -985,8 +985,8 @@ class SearchViewModel: ObservableObject {
         return true
       },
       imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { item in
-        [item.imageURLs.profile].compactMap(\.self)
+      imageWarmURLsProvider: { [apiService] item in
+        [item.imageURLs(using: apiService).profile].compactMap(\.self)
       },
       onReset: { @MainActor in personSeenIDs.removeAll() }
     )
@@ -1010,8 +1010,8 @@ class SearchViewModel: ObservableObject {
           return true
         },
         imageWarmer: apiService.imageWarmer,
-        imageWarmURLsProvider: { item in
-          [item.imageURLs.poster].compactMap(\.self)
+        imageWarmURLsProvider: { [apiService] item in
+          [item.imageURLs(using: apiService).poster].compactMap(\.self)
         },
         onReset: { @MainActor in
           shareSeenKeys.removeAll()

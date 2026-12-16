@@ -1774,7 +1774,7 @@ private func configureChangedSearchPermissionSession(_ service: APIService) {
       "manage": false,
       "admin": false,
     ],
-    user_id: 301,
+    user_id: 401,
     user_name: "changed-search-user",
     avatar: nil
   )
@@ -1793,7 +1793,7 @@ private func configureChangedDiscoveryPermissionSession(_ service: APIService) {
       "manage": false,
       "admin": false,
     ],
-    user_id: 302,
+    user_id: 402,
     user_name: "changed-discovery-user",
     avatar: nil
   )
@@ -2687,7 +2687,7 @@ extension SearchViewModelTests {
   /// 候选登录在途时搜索流被取消：不能降级重搜，也不能把系统取消文案写成搜索失败。
   func testCancelledStreamDoesNotFallBackOrShowSystemCancellationError() async throws {
     let service = APIService.isolatedTestingInstance {
-      CancelledStreamSearchService(sessionConfiguration: $0)
+      APIService.testingManager(configuration: $0, type: CancelledStreamSearchService.self).current
     } as! CancelledStreamSearchService
     let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
@@ -2713,7 +2713,7 @@ extension SearchViewModelTests {
   /// 空流先降级、降级请求又被取消：不能把系统取消文案写成搜索失败。
   func testCancelledFallbackDoesNotWriteSystemCancellationError() async throws {
     let service = APIService.isolatedTestingInstance {
-      FallbackCancelledSearchService(sessionConfiguration: $0)
+      APIService.testingManager(configuration: $0, type: FallbackCancelledSearchService.self).current
     } as! FallbackCancelledSearchService
     let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }

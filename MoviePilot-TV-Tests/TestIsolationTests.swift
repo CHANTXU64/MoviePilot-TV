@@ -43,7 +43,8 @@ final class TestIsolationTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
     await SessionRefreshURLProtocol.stub.reset()
-    let service = APIService.isolatedTestingInstance()
+    let manager = APIService.isolatedManager()
+    var service: APIService { manager.current }
     let persistence = service.persistenceSnapshotForTesting()
     let refreshKey = APIService.sessionRefreshAppVersionKey
     let refreshMarker = UserDefaults.standard.object(forKey: refreshKey)

@@ -24,7 +24,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
     transport = URLSession(configuration: config)
     try store.saveState(
       TopShelfSharedState(
-        schemaVersion: 1, activeSessionID: "owner", selection: selection, snapshot: nil,
+        schemaVersion: TopShelfSharedState.currentSchemaVersion, activeSessionID: "owner", selection: selection, snapshot: nil,
         refreshConfiguration: TopShelfRefreshConfiguration(
           sessionID: "owner", accountKey: "0011223344556677", baseURL: "http://shelf.local/mp",
           useImageCache: false, bangumiProxyEnabled: false, bangumiImageDomain: nil)))
@@ -400,7 +400,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
   private func configureImages(cache: Bool, bangumi: Bool = false) throws {
     try store.saveState(
       TopShelfSharedState(
-        schemaVersion: 1, activeSessionID: "owner", selection: selection, snapshot: nil,
+        schemaVersion: TopShelfSharedState.currentSchemaVersion, activeSessionID: "owner", selection: selection, snapshot: nil,
         refreshConfiguration: TopShelfRefreshConfiguration(
           sessionID: "owner", baseURL: "http://shelf.local/mp", useImageCache: cache,
           bangumiProxyEnabled: bangumi, bangumiImageDomain: nil)))
@@ -413,7 +413,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
     exploration.tmdbLanguage = "zh"
     let selection = TopShelfSelection(exploration: exploration)
     try store.saveState(TopShelfSharedState(
-      schemaVersion: 1, activeSessionID: previous.activeSessionID, selection: selection,
+      schemaVersion: TopShelfSharedState.currentSchemaVersion, activeSessionID: previous.activeSessionID, selection: selection,
       snapshot: nil, refreshConfiguration: previous.refreshConfiguration))
     try await refresh()
     let card = try XCTUnwrap(store.loadState()?.snapshot?.items.first)
@@ -507,7 +507,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
     transport = URLSession(configuration: configuration)
     try store.saveState(
       TopShelfSharedState(
-        schemaVersion: 1, activeSessionID: "owner", selection: selection, snapshot: nil,
+        schemaVersion: TopShelfSharedState.currentSchemaVersion, activeSessionID: "owner", selection: selection, snapshot: nil,
         refreshConfiguration: TopShelfRefreshConfiguration(
           sessionID: "owner", accountKey: "0011223344556677", baseURL: "https://shelf.local/mp",
           useImageCache: false, bangumiProxyEnabled: false, bangumiImageDomain: nil)))

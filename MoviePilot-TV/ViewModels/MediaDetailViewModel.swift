@@ -301,7 +301,7 @@ class MediaDetailViewModel: ObservableObject {
 
     // 预加载命中时容器首帧即揭示内容，这里同步安装背景避免首帧灰底；
     // 网络加载路径随后由 applyFullDetail 以动画升级为完整详情背景。
-    let initialBackground = detail.imageURLs.backgroundTarget
+    let initialBackground = detail.imageURLs(using: apiService).backgroundTarget
     self.backgroundUrl = initialBackground.url
     self.isUsingPosterAsBackdrop = initialBackground.isPoster
 
@@ -323,8 +323,8 @@ class MediaDetailViewModel: ObservableObject {
         return false
       },
       imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { item in
-        [item.imageURLs.poster].compactMap(\.self)
+      imageWarmURLsProvider: { [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap(\.self)
       },
       onReset: { @MainActor in
         recommendSeenKeys.removeAll()
@@ -347,8 +347,8 @@ class MediaDetailViewModel: ObservableObject {
         return false
       },
       imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { @MainActor item in
-        [item.imageURLs.poster].compactMap { $0 }
+      imageWarmURLsProvider: { @MainActor [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap { $0 }
       },
       onReset: { @MainActor in
         similarSeenKeys.removeAll()
@@ -367,8 +367,8 @@ class MediaDetailViewModel: ObservableObject {
         return items.count > initialCount
       },
       imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { item in
-        [item.imageURLs.profile].compactMap(\.self)
+      imageWarmURLsProvider: { [apiService] item in
+        [item.imageURLs(using: apiService).profile].compactMap(\.self)
       }
     )
 
@@ -571,8 +571,8 @@ class MediaDetailViewModel: ObservableObject {
         return true
       },
       imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { @MainActor item in
-        [item.imageURLs.poster].compactMap { $0 }
+      imageWarmURLsProvider: { @MainActor [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap { $0 }
       },
       onReset: { @MainActor in
         seenKeys.removeAll()
@@ -603,8 +603,8 @@ class MediaDetailViewModel: ObservableObject {
         return true
       },
       imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { @MainActor item in
-        [item.imageURLs.poster].compactMap { $0 }
+      imageWarmURLsProvider: { @MainActor [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap { $0 }
       },
       onReset: { @MainActor in
         seenKeys.removeAll()
@@ -2651,7 +2651,7 @@ class MediaDetailViewModel: ObservableObject {
 
   /// 根据媒体的海报或背景图更新详情页背景
   private func setBackground() {
-    let target = detail.imageURLs.backgroundTarget
+    let target = detail.imageURLs(using: apiService).backgroundTarget
 
     // 核心保护逻辑：只有当背景 URL 真正改变时才触发 @Published 更新。
     // 这能有效防止因为值相同但对象不同导致的 UI 重新闪烁刷新。

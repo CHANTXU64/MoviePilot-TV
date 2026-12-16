@@ -5,6 +5,7 @@ import SwiftUI
 /// 「推荐」「豆瓣推荐」「类似」三行只有标题和数据源不同，焦点、图片加载窗口和预载防抖都走这一份，
 /// 避免同一套逻辑抄三遍。行标题在第一行让位（`firstVisibleRow`）的规则也在这里统一处理。
 struct DetailMediaShelf: View {
+  private let apiService = APIService.shared
   /// 行标题。
   let title: String
   /// 行标识，与 `MediaDetailView.firstVisibleRow` 比对，决定这一行是否显示自己那行标题。
@@ -93,14 +94,14 @@ struct DetailMediaShelf: View {
             preloadDebounce?.cancel()
             if let newId, let item = paginator.items.first(where: { $0.id == newId }) {
               imageAnchorId = newId
-              APIService.shared.mediaPreloader.focusDidMove(
+              apiService.mediaPreloader.focusDidMove(
                 to: newId,
                 stackID: navigationCoordinator.id
               )
               preloadDebounce = Task {
                 try? await Task.sleep(for: .milliseconds(300))
                 guard !Task.isCancelled else { return }
-                APIService.shared.mediaPreloader.preloadFocusedCandidateIfNeeded(
+                apiService.mediaPreloader.preloadFocusedCandidateIfNeeded(
                   for: item,
                   stackID: navigationCoordinator.id
                 )

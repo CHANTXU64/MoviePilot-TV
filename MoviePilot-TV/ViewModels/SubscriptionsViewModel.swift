@@ -88,12 +88,23 @@ class SubscriptionsViewModel: ObservableObject {
 
   // MARK: - 订阅操作
 
+  /// 补核期间列表可能已刷新，确认框里的编号必须仍指向同一条订阅。
+  private func prepareSubscription(_ subscribe: Subscribe) async throws -> Int? {
+    guard apiService.accessPolicy.canSubscribe, let id = subscribe.id else { return nil }
+    try await apiService.prepareMutation()
+    guard let latest = (movieSubscriptions + tvSubscriptions).first(where: { $0.id == id }),
+      latest.identity == subscribe.identity, latest.type == subscribe.type, latest.season == subscribe.season,
+      latest.episode_group == subscribe.episode_group, latest.username == subscribe.username,
+      latest.date == subscribe.date, latest.identity != nil || latest.name == subscribe.name
+    else { return nil }
+    return id
+  }
+
   /// 切换订阅状态（运行/停止）
   func toggleSubscribeStatus(subscribe: Subscribe) async throws -> (
     success: Bool, message: String?
   ) {
-    guard apiService.accessPolicy.canSubscribe else { return (false, nil) }
-    guard let id = subscribe.id else { return (false, nil) }
+    guard let id = try await prepareSubscription(subscribe) else { return (false, nil) }
     let sessionSnapshot = apiService.sessionSnapshot()
     // 前端逻辑：如果是 'S' (已停止) -> 切换到 'R' (运行)，否则 -> 'S' (停止)
     let newState = subscribe.state == "S" ? "R" : "S"
@@ -110,8 +121,7 @@ class SubscriptionsViewModel: ObservableObject {
   func resetSubscribe(subscribe: Subscribe) async throws -> (
     success: Bool, message: String?
   ) {
-    guard apiService.accessPolicy.canSubscribe else { return (false, nil) }
-    guard let id = subscribe.id else { return (false, nil) }
+    guard let id = try await prepareSubscription(subscribe) else { return (false, nil) }
     let sessionSnapshot = apiService.sessionSnapshot()
     let result = try await apiService.resetSubscription(id: id)
     guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return (false, nil) }
@@ -124,8 +134,7 @@ class SubscriptionsViewModel: ObservableObject {
 
   /// 立即触发订阅搜索
   func searchSubscribe(subscribe: Subscribe) async throws -> Bool {
-    guard apiService.accessPolicy.canSubscribe else { return false }
-    guard let id = subscribe.id else { return false }
+    guard let id = try await prepareSubscription(subscribe) else { return false }
     let sessionSnapshot = apiService.sessionSnapshot()
     let success = try await apiService.searchSubscription(id: id)
     guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return false }
@@ -154,8 +163,7 @@ class SubscriptionsViewModel: ObservableObject {
 
   /// 删除订阅
   func deleteSubscribe(subscribe: Subscribe) async throws -> Bool {
-    guard apiService.accessPolicy.canSubscribe else { return false }
-    guard let id = subscribe.id else { return false }
+    guard let id = try await prepareSubscription(subscribe) else { return false }
     let sessionSnapshot = apiService.sessionSnapshot()
     let success = try await apiService.deleteSubscription(id: id)
     guard apiService.isSessionUnchanged(from: sessionSnapshot) else { throw CancellationError() }

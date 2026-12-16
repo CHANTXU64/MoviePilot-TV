@@ -109,7 +109,7 @@ class HomeViewModel: ObservableObject {
     self.apiService = service
     if let key = latestMediaSelectedServerKey {
       let defaults = UserDefaults.standard
-      if defaults.object(forKey: key) == nil,
+      if service.session.canMaintainAccount, defaults.object(forKey: key) == nil,
         let legacyValue = defaults.string(forKey: "home.latestMedia.selectedServer.v1")
       {
         defaults.set(legacyValue, forKey: key)

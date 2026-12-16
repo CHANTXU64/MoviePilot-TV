@@ -5,9 +5,7 @@ private struct CancelOnExternalNavigation: ViewModifier {
   @Environment(\.dismiss) private var dismiss
 
   func body(content: Content) -> some View {
-    content.onReceive(NotificationCenter.default.publisher(
-      for: .imageNavigationPresentationWillReset, object: APIService.shared
-    )) { _ in
+    content.onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in
       dismiss()
     }
   }

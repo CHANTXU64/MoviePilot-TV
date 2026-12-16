@@ -29,7 +29,7 @@ struct PagedResourceResultsView<Header: View>: View {
       if phase != .active { search.deactivate() }
       else { search.refreshRuleAvailability() }
     }
-    .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: APIService.shared)) { _ in
+    .onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in
       search.deactivate()
     }
   }

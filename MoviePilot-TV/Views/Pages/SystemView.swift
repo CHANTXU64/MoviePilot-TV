@@ -171,7 +171,7 @@ struct SystemView: View {
       consumePendingPage()
       presentUpdateNoticeIfNeeded()
     }
-    .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: apiService)) { _ in
+    .onReceive(apiService.sessionManager.notifications(.imageNavigationPresentationWillReset)) { _ in
       showAppInfo = false
       selectedDetail = nil
       updateNotice = nil
@@ -736,7 +736,7 @@ struct SystemView: View {
       }
       .padding(.leading, 16)
     }
-    .onChange(of: apiService.session.epoch) { _, _ in revokingPlaintext = nil }
+    .onChange(of: apiService.session.credentialID) { _, _ in revokingPlaintext = nil }
     .onChange(of: viewModel.plaintextPermission.canRevoke) { _, canRevoke in
       // 撤回按钮消失后，把焦点交给「刷新登录凭据」，避免落到「退出登录」。
       guard !canRevoke, isSelected, route.last == .connection, apiService.isLoggedIn else { return }

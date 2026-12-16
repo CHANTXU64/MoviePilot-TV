@@ -214,7 +214,7 @@ class MediaActionHandler: ObservableObject {
   ) async -> ImageNavigationEntry? {
     guard !Task.isCancelled, coordinator.isCurrent(sourceToken), apiService.requireDetailAccess() else { return nil }
     let sessionSnapshot = apiService.sessionSnapshot()
-    let images = item.imageURLs
+    let images = item.imageURLs(using: apiService)
     let posterURL = loadingPosterURL ?? images.poster
     // 卡片的主图加载失败时会改显示原图，且 TMDB 目标会清空图片路径；保留可重算的来源输入，
     // 既能复用卡片正在显示的那张，也能在图片配置刷新后按当前配置重算，不丢失有效入口图。

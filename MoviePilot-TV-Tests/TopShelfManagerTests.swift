@@ -29,7 +29,7 @@ final class TopShelfManagerTests: XCTestCase {
     XCTAssertEqual(snapshot.items.count, 6)
     XCTAssertEqual(preparedIDs, Array(1...6))
     // 卡片深链必须带上稳定的账号标识：扩展自己刷新和主 App 写快照用的是同一份派生值。
-    let accountKey = try XCTUnwrap(TopShelfAccountKey.make(from: service.profileKey))
+    let accountKey = try XCTUnwrap(service.session.account?.shelfKey)
     for item in snapshot.items {
       let payload = try XCTUnwrap(TopShelfDeepLink.payload(from: item.displayURL))
       XCTAssertEqual(payload.accountKey, accountKey)
@@ -362,7 +362,7 @@ final class TopShelfManagerTests: XCTestCase {
     )
     let sync = Task { await manager.refreshNow() }
     await gate.waitUntilStarted()
-    service.logout()
+    service.sessionManager.logout()
     await gate.release([])
     await sync.value
     XCTAssertNil(try fixture.store.loadState()?.snapshot)
@@ -378,7 +378,7 @@ final class TopShelfManagerTests: XCTestCase {
 
     let fixture = try ManagerFixture()
     let service = makeService(userID: 822)
-    service.logout()
+    service.sessionManager.logout()
     fixture.cleanup()
 
     XCTAssertEqual(UserDefaults.standard.string(forKey: "serverURL"), savedServerURL)
@@ -594,7 +594,7 @@ final class TopShelfManagerTests: XCTestCase {
           imageRelativePath: "images/existing.jpg",
           displayURL: try TopShelfDeepLink.url(
             for: TopShelfRoutePayload(
-              sessionID: service.session.imageNamespace, entryOrigin: .recommend,
+              sessionID: service.session.imageNamespace, entryOrigin: .recommend, accountKey: service.session.account?.shelfKey,
               source: "themoviedb",
               mediaID: "808",
               mediaIDPrefix: nil,
@@ -613,7 +613,10 @@ final class TopShelfManagerTests: XCTestCase {
             )
           )
         )
-      ]
+      ],
+      refreshConfiguration: TopShelfRefreshConfiguration(
+        sessionID: service.session.imageNamespace, accountKey: service.session.account?.shelfKey,
+        baseURL: service.baseURL, useImageCache: false, bangumiProxyEnabled: false, bangumiImageDomain: nil)
     )
     try fixture.store.saveState(
       TopShelfSharedState(
@@ -914,7 +917,7 @@ final class TopShelfManagerTests: XCTestCase {
     XCTAssertEqual(configuration.sessionID, service.session.imageNamespace)
     XCTAssertTrue(configuration.useImageCache)
     storedTokens.removeAll()
-    service.logout()
+    service.sessionManager.logout()
     XCTAssertTrue(storedTokens.isEmpty, "session 的 willSet 通知不能把旧 token 再保存回来")
     XCTAssertNil(try fixture.store.loadState()?.refreshConfiguration)
   }

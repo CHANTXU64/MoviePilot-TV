@@ -14,8 +14,9 @@ final class GridPreloadDebouncer {
   private let preloadAction: @MainActor (MediaInfo, UUID) -> Void
 
   init(
-    preloadAction: @escaping @MainActor (MediaInfo, UUID) -> Void = { item, stackID in
-      APIService.shared.mediaPreloader.preloadFocusedCandidateIfNeeded(for: item, stackID: stackID)
+    preloadAction: @escaping @MainActor (MediaInfo, UUID) -> Void = { [service = APIService.shared] item, stackID in
+      guard service.isValid else { return }
+      service.mediaPreloader.preloadFocusedCandidateIfNeeded(for: item, stackID: stackID)
     }
   ) {
     self.preloadAction = preloadAction
@@ -499,7 +500,7 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
       return
     }
 
-    APIService.shared.mediaPreloader.focusDidMove(to: item.id, stackID: navigationCoordinator.id)
+    apiService.mediaPreloader.focusDidMove(to: item.id, stackID: navigationCoordinator.id)
     preloadDebouncer.cancel(itemID: item.id, listIdentity: eventIdentity)
     if item.shouldPreloadDetail {
       preloadDebouncer.schedule(

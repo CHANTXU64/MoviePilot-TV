@@ -1614,7 +1614,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
     XCTAssertEqual(historyRequestCounts, [100])
   }
 
-  func testAIRedoClearsPendingStateWhenSameProfileRefreshCancelsStream() async throws {
+  func testAIRedoAppliesFinalProgressAfterSameAccountTokenRefresh() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
 
@@ -1687,10 +1687,16 @@ final class TransferHistoryViewModelTests: XCTestCase {
     XCTAssertFalse(viewModel.isAiRedoing)
     XCTAssertTrue(viewModel.aiRedoingIds.isEmpty)
     XCTAssertNil(viewModel.errorMessage)
+    try await withTransferHistoryTimeout("refresh after final progress") {
+      while await TransferHistoryURLProtocol.stub.recordedHistoryRequestCounts().count < 2 {
+        if Task.isCancelled { return }
+        try? await Task.sleep(for: .milliseconds(10))
+      }
+    }
     let paths = await TransferHistoryURLProtocol.stub.requestPaths()
-    XCTAssertFalse(paths.contains("/api/v1/system/setting/public/Storages"))
+    XCTAssertTrue(paths.contains("/api/v1/system/setting/public/Storages"))
     let historyRequestCounts = await TransferHistoryURLProtocol.stub.recordedHistoryRequestCounts()
-    XCTAssertEqual(historyRequestCounts, [100])
+    XCTAssertEqual(historyRequestCounts, [100, 20])
   }
 
   func testAIRedoDoesNotRefreshWhenSessionChangesAfterFinalProgressEvent() async throws {

@@ -6,7 +6,7 @@ import Foundation
 /// `imageNamespace` 是每个会话新生成的随机 UUID，只能用来分区缓存和刷新凭据。用它判断
 /// "这张卡片还能不能打开"，会让改权限、重登、切服后所有旧卡片一起失效，而主屏上的卡片
 /// 生命周期比会话长得多，用户看到的就是"卡片点不动、App 只打开不跳详情"。
-/// 这里用稳定的 profile key（服务地址 + 用户 ID）派生的短哈希做账号标识：同一账号的旧卡片
+/// 这里用账号归属键派生的短哈希做账号标识：同一账号的旧卡片
 /// 仍然可以打开，换账号才失效。派生值本身不含服务地址和用户 ID。
 nonisolated enum TopShelfAccountKey {
   static func make(from profileKey: String?) -> String? {
@@ -18,12 +18,12 @@ nonisolated enum TopShelfAccountKey {
       .joined()
   }
 
-  /// 卡片和当前会话是否属于同一账号。旧卡片没有账号标识时，退回按会话号判断。
+  /// 卡片和当前会话是否属于同一账号。无账号标识的旧卡片不再允许交接。
   static func matches(card: String?, current: String?, sessionID: String, currentSessionID: String)
     -> Bool
   {
-    if let card, let current { return card == current }
-    return sessionID == currentSessionID
+    guard let card, let current else { return false }
+    return card == current
   }
 }
 
@@ -187,15 +187,16 @@ nonisolated struct TopShelfSnapshot: Codable, Equatable, Sendable {
 }
 
 nonisolated struct TopShelfSharedState: Codable, Equatable, Sendable {
-  static let currentSchemaVersion = 1
+  static let currentSchemaVersion = 2
 
   var schemaVersion: Int
-  let activeSessionID: String?
+  var activeSessionID: String?
   let selection: TopShelfSelection?
   var snapshot: TopShelfSnapshot?
   var refreshConfiguration: TopShelfRefreshConfiguration? = nil
   /// 清理时保留上一批资源，不依赖调用者可能已经过期的快照。
   var previousSnapshot: TopShelfSnapshot? = nil
+  var refreshRevision: UUID? = nil
 
   static func disabled(selection: TopShelfSelection?) -> TopShelfSharedState {
     TopShelfSharedState(
