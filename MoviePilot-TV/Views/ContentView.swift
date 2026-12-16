@@ -15,6 +15,7 @@ struct ContentView: View {
     ZStack {
       if viewModel.canPresentContent {
         MainContentView(viewModel: viewModel)
+          .environmentObject(notificationManager.sender(for: viewModel.sessionManager.current))
           .id(viewModel.sessionInstanceID)
       } else if viewModel.isPreparingStartupSession {
         ProgressView("正在准备会话…")

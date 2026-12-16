@@ -1694,6 +1694,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
       }
     }
     let paths = await TransferHistoryURLProtocol.stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/ai-redo") }.count, 1)
     XCTAssertTrue(paths.contains("/api/v1/system/setting/public/Storages"))
     let historyRequestCounts = await TransferHistoryURLProtocol.stub.recordedHistoryRequestCounts()
     XCTAssertEqual(historyRequestCounts, [100, 20])
@@ -1779,7 +1780,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
   }
 
   private func configureManageUser(_ service: APIService) {
-    service.currentUserForTesting = Token(
+    let user = Token(
       access_token: "transfer-history-manager-tests",
       token_type: "bearer",
       super_user: FlexibleBool(false),
@@ -1789,9 +1790,11 @@ final class TransferHistoryViewModelTests: XCTestCase {
         UserPermissionKey.subscribe.rawValue: false,
         UserPermissionKey.manage.rawValue: true,
       ],
+      user_id: 1,
       user_name: "transfer-manager",
       avatar: nil
     )
+    service.replaceSessionForTesting(baseURL: service.baseURL, token: user.access_token, currentUser: user)
   }
 
   func testStorageNamesResolveInstanceIDsAndLegacyTypeAliases() {

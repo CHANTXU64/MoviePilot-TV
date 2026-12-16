@@ -79,6 +79,17 @@ final class SessionManager: ObservableObject {
     changes.prepend(session).eraseToAnyPublisher()
   }
 
+  /// 发布会话时观察者会同步创建新任务。它们属于新会话，不能继承触发重登的那次写入。
+  private func publishSession(resumeAccountWork: Bool = false, _ install: () -> Void) {
+    SessionOperation.$verifiedMutation.withValue(nil) {
+      SessionOperation.$isBackground.withValue(false) {
+        install()
+        changes.send(session)
+        if resumeAccountWork { current.resumeAccountWork() }
+      }
+    }
+  }
+
   private(set) var candidate: UUID?
 
   /// 先订阅当前实例，再在消费队列核对发送者，过滤已排队的旧通知。
@@ -122,8 +133,7 @@ final class SessionManager: ObservableObject {
       candidate = nil
       storedUsername = username
       storedPassword = password
-      current.configureFixture(next, cookies: cookies)
-      changes.send(next)
+      publishSession { current.configureFixture(next, cookies: cookies) }
     }
 
     var mediaMappingStoreFileURLForTesting: URL?
@@ -247,9 +257,10 @@ final class SessionManager: ObservableObject {
     state.ownership.pending = true
     state.ownership.credentialRejected = true
     state.ownership.migrationSource = nil
-    current.markCredentialRejected(state)
-    persistSession(state, username: storedUsername, password: storedPassword)
-    changes.send(state)
+    publishSession {
+      current.markCredentialRejected(state)
+      persistSession(state, username: storedUsername, password: storedPassword)
+    }
   }
 
   func logout() {
@@ -428,17 +439,17 @@ final class SessionManager: ObservableObject {
     storedUsername = username
     storedPassword = password
     store.saveServerURL(normalizedURL)
-    if reuse {
-      previous.install(next, cookies: cookies, check: check, probe: probe)
-    } else {
-      previous.invalidate()
-      let service = APIService(state: next, sessionConfiguration: configuration, cookies: cookies)
-      service.sessionManager = self
-      service.applyCheck(check)
-      current = service
+    publishSession(resumeAccountWork: true) {
+      if reuse {
+        previous.install(next, cookies: cookies, check: check, probe: probe)
+      } else {
+        previous.invalidate()
+        let service = APIService(state: next, sessionConfiguration: configuration, cookies: cookies)
+        service.sessionManager = self
+        service.applyCheck(check)
+        current = service
+      }
     }
-    changes.send(session)
-    current.resumeAccountWork()
   }
 
   func clearAccountData(_ account: AccountIdentity) {

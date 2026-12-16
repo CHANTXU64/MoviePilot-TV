@@ -1879,10 +1879,8 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
 
   @MainActor
   private func configureDetailHeaderSubscriptionAccess(_ service: APIService) {
-    service.currentUserForTesting = detailHeaderSubscriptionToken(
-      userID: 1,
-      accessToken: "detail-header-subscription-token"
-    )
+    let user = detailHeaderSubscriptionToken(userID: 1, accessToken: "detail-header-subscription-token")
+    service.replaceSessionForTesting(baseURL: service.baseURL, token: user.access_token, currentUser: user)
   }
 
   @MainActor

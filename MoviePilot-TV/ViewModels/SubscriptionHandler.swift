@@ -12,7 +12,10 @@ class SubscriptionHandler: ObservableObject {
   /// 打开另一个分享时清掉上一个分享的复用失败提示，免得新面板一打开就显示别人的错误。
   @Published var forkSheetRequest: SubscribeShare? {
     didSet {
-      if forkSheetRequest?.id != oldValue?.id { forkErrorMessage = nil }
+      if forkSheetRequest?.id != oldValue?.id {
+        forkErrorMessage = nil
+        activeForkOperation?.dismissed = true
+      }
     }
   }
   @Published private(set) var isUnsubscribing = false
@@ -39,8 +42,13 @@ class SubscriptionHandler: ObservableObject {
   private var isCheckingSubscription = false
   /// 最近一次 Fork 的成功收据：POST 已创建订阅、但编辑器（GET）尚未完成。GET 成功后才清除。
   private var pendingForkReceipt: PendingForkReceipt?
-  /// 最近一次 fork(share:) 调用的 operation 代际，用于丢弃旧操作的迟到错误与呈现。
-  private var activeForkOperation: UUID?
+  /// 关闭面板后不再提交或呈现。已经发出的 POST 仍接收回执，重开同一分享只重试编辑器。
+  private struct ForkOperation: Equatable {
+    let id = UUID()
+    let shareID: String
+    var dismissed = false
+  }
+  private var activeForkOperation: ForkOperation?
   private var pendingUnsubscribe: (
     item: MediaInfo, subscriptionID: Int, snapshot: APIServiceSessionSnapshot
   )?
@@ -185,7 +193,7 @@ class SubscriptionHandler: ObservableObject {
     sheetSubscribe = nil
     tvSubscribeRequest = nil
     forkSheetRequest = nil
-    activeForkOperation = nil
+    activeForkOperation?.dismissed = true
     pendingForkReceipt = nil
     forkErrorMessage = nil
   }
@@ -236,34 +244,38 @@ class SubscriptionHandler: ObservableObject {
       return nil
     }
 
-    let operationID = UUID()
-    activeForkOperation = operationID
+    guard activeForkOperation?.shareID != share.id else { return nil }
+    let operation = ForkOperation(shareID: share.id)
+    activeForkOperation = operation
     forkErrorMessage = nil
     let snapshot = apiService.sessionSnapshot()
     defer {
-      if activeForkOperation == operationID {
+      if activeForkOperation?.id == operation.id {
         activeForkOperation = nil
       }
     }
 
     do {
-      let subscriptionId = try await apiService.forkSubscription(share: share)
+      let subscriptionId = try await apiService.withVerifiedMutation {
+        guard activeForkOperation == operation else { throw CancellationError() }
+        return try await apiService.forkSubscription(share: share)
+      }
       guard apiService.isSessionUnchanged(from: snapshot),
         apiService.profileKey == profileKey,
-        activeForkOperation == operationID
+        activeForkOperation?.id == operation.id
       else { return nil }
       pendingForkReceipt = PendingForkReceipt(
-        operationID: operationID,
+        operationID: operation.id,
         subscriptionId: subscriptionId,
         profileKey: profileKey,
         shareID: share.id
       )
       NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
-      return subscriptionId
+      return activeForkOperation == operation ? subscriptionId : nil
     } catch is CancellationError {
       return nil
     } catch {
-      guard activeForkOperation == operationID else { return nil }
+      guard activeForkOperation == operation else { return nil }
       Logger.error("Failed to fork subscription: \(error)")
       let title = share.displayTitle ?? "该订阅"
       forkErrorMessage = APIError.failureText(

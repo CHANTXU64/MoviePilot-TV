@@ -671,56 +671,58 @@ class SubscribeSeasonViewModel: ObservableObject {
     let sessionSnapshot = apiService.sessionSnapshot()
 
     do {
-      try await refreshSubscriptionSummaries(forceRefresh: true)
-      guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
-      guard let summary = seasonSubscriptions[seasonNumber] else {
-        closeConfirmation()
-        return
-      }
-      // 本机的试看订阅要先停搜索再删，交给试看服务；按季删除不会停搜索。
-      guard !summary.isEpisodeTrial else {
-        closeConfirmation()
-        episodeTrialNoticeSeason = seasonNumber
-        return
-      }
-      // 平时和 Web 一样按季删除；同季还有本机试看订阅时只删这条正式订阅，试看留给试看服务收尾。
-      // 打开确认框时只删一条的，确认前试看结束了也只删这一条：刷新只能收窄范围，不能扩大成整季删除。
-      let deletesWholeSeason = confirmed.deletesWholeSeason && summary.deletesWholeSeason
-      // 确认框里说要删哪些就只删哪些，有变化时不动，让用户重新确认。
-      // 只删一条：那条在别处被删了（或删了重建、拿回同一个 ID）、这一季现在显示的是另一条。
-      // 确认的是整季删除：这一季的正式订阅要和确认时一样，别处又建了（或删了）同季的订阅时不能照原样删；
-      // 显示哪一条不影响删除范围，不用比。确认后同季多了本机试看、不能再按季删时，只有这一季只有这一条
-      // 正式订阅才改成删它，否则会留下确认要删的其他订阅。
-      // 强刷之后、MoviePilot 执行删除之前别处新建的同季订阅仍会被一起删掉（按季删除在服务器上重新挑选）。
-      // 这段只有一次请求的时间，还要别人恰好在这一刻给同一季建了另一个剧集组或另一个账号的订阅，
-      // 重新订阅即可恢复；为它改成逐条删除要处理部分删除和权限，按已知情况接受。
-      let unchanged =
-        confirmed.deletesWholeSeason
-        ? summary.seasonMembers == confirmed.seasonMembers
-          && (summary.deletesWholeSeason || summary.isOnlySeasonMember)
-        : summary.isSameSubscription(as: confirmed)
-      guard unchanged else {
-        closeConfirmation()
-        errorMessage = "这一季的订阅刚刚有变化，请确认后重新取消"
-        return
-      }
-      let result: (success: Bool, message: String?)
-      if deletesWholeSeason {
-        result = try await apiService.deleteSubscriptionResult(media: mediaInfo, season: seasonNumber)
-      } else {
-        result = try await apiService.deleteSubscriptionResult(id: summary.id)
-      }
-      guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
-      if result.success {
-        // 删除已经落到远端；后续列表刷新失败也不能吞掉订阅变更通知。
-        NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
+      try await apiService.withVerifiedMutation {
         try await refreshSubscriptionSummaries(forceRefresh: true)
         guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
-        closeConfirmation()
-      } else {
-        errorMessage =
-          MediaIdentifier.normalizedString(result.message)
-          ?? "取消订阅失败"
+        guard let summary = seasonSubscriptions[seasonNumber] else {
+          closeConfirmation()
+          return
+        }
+        // 本机的试看订阅要先停搜索再删，交给试看服务；按季删除不会停搜索。
+        guard !summary.isEpisodeTrial else {
+          closeConfirmation()
+          episodeTrialNoticeSeason = seasonNumber
+          return
+        }
+        // 平时和 Web 一样按季删除；同季还有本机试看订阅时只删这条正式订阅，试看留给试看服务收尾。
+        // 打开确认框时只删一条的，确认前试看结束了也只删这一条：刷新只能收窄范围，不能扩大成整季删除。
+        let deletesWholeSeason = confirmed.deletesWholeSeason && summary.deletesWholeSeason
+        // 确认框里说要删哪些就只删哪些，有变化时不动，让用户重新确认。
+        // 只删一条：那条在别处被删了（或删了重建、拿回同一个 ID）、这一季现在显示的是另一条。
+        // 确认的是整季删除：这一季的正式订阅要和确认时一样，别处又建了（或删了）同季的订阅时不能照原样删；
+        // 显示哪一条不影响删除范围，不用比。确认后同季多了本机试看、不能再按季删时，只有这一季只有这一条
+        // 正式订阅才改成删它，否则会留下确认要删的其他订阅。
+        // 强刷之后、MoviePilot 执行删除之前别处新建的同季订阅仍会被一起删掉（按季删除在服务器上重新挑选）。
+        // 这段只有一次请求的时间，还要别人恰好在这一刻给同一季建了另一个剧集组或另一个账号的订阅，
+        // 重新订阅即可恢复；为它改成逐条删除要处理部分删除和权限，按已知情况接受。
+        let unchanged =
+          confirmed.deletesWholeSeason
+          ? summary.seasonMembers == confirmed.seasonMembers
+            && (summary.deletesWholeSeason || summary.isOnlySeasonMember)
+          : summary.isSameSubscription(as: confirmed)
+        guard unchanged else {
+          closeConfirmation()
+          errorMessage = "这一季的订阅刚刚有变化，请确认后重新取消"
+          return
+        }
+        let result: (success: Bool, message: String?)
+        if deletesWholeSeason {
+          result = try await apiService.deleteSubscriptionResult(media: mediaInfo, season: seasonNumber)
+        } else {
+          result = try await apiService.deleteSubscriptionResult(id: summary.id)
+        }
+        guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
+        if result.success {
+          // 删除已经落到远端；后续列表刷新失败也不能吞掉订阅变更通知。
+          NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
+          try await refreshSubscriptionSummaries(forceRefresh: true)
+          guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
+          closeConfirmation()
+        } else {
+          errorMessage =
+            MediaIdentifier.normalizedString(result.message)
+            ?? "取消订阅失败"
+        }
       }
     } catch is CancellationError {
       return

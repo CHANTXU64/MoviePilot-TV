@@ -194,6 +194,34 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertFalse(manager.session.ownership.pending)
   }
 
+  func testNewAdministratorCanSetUpTrialRulesWhenOldMutationCausesRenewal() async throws {
+    let manager = try await login()
+    let old = manager.current
+    let root = ContentViewModel(apiService: old)
+    await root.prepareStartupIfNeeded()
+    let subscriptions = SubscriptionsViewModel(apiService: old)
+    let row = Subscribe(id: 12, name: "电影", type: "电影", state: "S", tmdbid: 101)
+    subscriptions.movieSubscriptions = [row]
+    await stub.respond("/subscribe/status/12", status: 401)
+    await stub.respond("/user/current", status: 401, json: #"{"detail":"token校验不通过"}"#)
+    await stub.respond("/login/access-token", json: #"{"access_token":"admin","token_type":"bearer","user_id":1,"user_name":"test-user","super_user":true}"#)
+    let group = EpisodeTrialFilterProvisioning.group
+    let existing = String(decoding: try JSONEncoder().encode([group]), as: UTF8.self)
+    await stub.respond("/system/setting/UserFilterRuleGroups", json: #"{"value":\#(existing)}"#)
+    do {
+      _ = try await subscriptions.toggleSubscribeStatus(subscribe: row)
+      XCTFail("权限变化后原写入必须结束")
+    } catch is CancellationError {}
+    XCTAssertFalse(old.isValid)
+    XCTAssertTrue(manager.current.accessPolicy.isAdministrator)
+    XCTAssertTrue(manager.session.canMaintainAccount)
+    XCTAssertEqual(root.sessionInstanceID, manager.session.instanceID)
+    await stub.waitForRequest(path: "/api/v1/system/setting/UserFilterRuleGroups")
+    let calls = await stub.calls(under: "/subscribe/status")
+    XCTAssertEqual(calls, ["PUT /api/v1/subscribe/status/12"])
+    withExtendedLifetime(root) {}
+  }
+
   func testTimeoutThenOwnerConflictNeverForwardsSubscriptionID() async throws {
     let manager = try await pending()
     let service = manager.current
@@ -358,6 +386,253 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertEqual(deletes, 0)
   }
 
+  func testDismissDuringOwnerCheckDoesNotDeleteOtherCreation() async throws {
+    let manager = try await pending()
+    let api = manager.current
+    let sheet = SubscribeSheetViewModel(
+      subscribe: Subscribe(name: "已有订阅", type: "电视剧", season: 1, tmdbid: 123490),
+      isNewSubscription: true, apiService: api)
+    await stub.respond("/subscribe", json: "[]")
+    await stub.respond("/subscribe/media/123490", json: "{}")
+    await owner(a)
+    await stub.holdNext("/widget/context")
+    let open = Task { await sheet.loadData() }
+    await stub.waitForRequest(path: "/api/v1/widget/context", count: 3)
+    let before = await stub.calls(under: "/subscribe")
+    XCTAssertTrue(before.isEmpty, "补核应在查重之前完成")
+    await sheet.cancel()
+    await stub.respond("/subscribe", json: #"{"success":true,"message":"订阅已存在","data":{"id":830}}"#)
+    await stub.respond("/subscribe/830", json: #"{"id":830,"name":"已有订阅","type":"电视剧","tmdbid":123490,"season":1,"state":"R","username":"test-user"}"#)
+    await stub.resumeHeld()
+    _ = await open.value
+    XCTAssertTrue(api === manager.current)
+    XCTAssertTrue(api.session.canMaintainAccount)
+    let all = await stub.calls(under: "/subscribe")
+    XCTAssertEqual(all, before, "面板已关闭，不得创建或回滚另一设备的订阅")
+  }
+
+  func testCreationDuringVerificationOpensExistingSubscriptionWithoutPostingOrRollback() async throws {
+    let manager = try await pending()
+    let sheet = SubscribeSheetViewModel(
+      subscribe: Subscribe(name: "同一部电影", type: "电影", tmdbid: 123490),
+      isNewSubscription: true, apiService: manager.current)
+    await stub.respond("/subscribe", json: "[]")
+    await stub.respond("/subscribe/media/123490", json: "{}")
+    await owner(a)
+    await stub.holdNext("/widget/context")
+    let open = Task { await sheet.loadData() }
+    await stub.waitForRequest(path: "/api/v1/widget/context", count: 3)
+    let existing = #"{"id":830,"name":"同一部电影","type":"电影","tmdbid":123490,"state":"R"}"#
+    await stub.respond("/subscribe", json: "[\(existing)]")
+    await stub.respond("/subscribe/media/123490", json: existing)
+    await stub.respond("/subscribe/830", json: existing)
+    await stub.respond("/site/rss", json: "[]")
+    await stub.respond("/download/clients", json: "[]")
+    await stub.respond("/system/setting/public/Directories", json: #"{"value":[]}"#)
+    await stub.resumeHeld()
+    let ready = await open.value
+    XCTAssertTrue(ready)
+    XCTAssertFalse(sheet.isNewSubscription)
+    XCTAssertEqual(sheet.subscribe.id, 830)
+    await sheet.cancel()
+    let calls = await stub.calls(under: "/subscribe")
+    XCTAssertEqual(calls, ["GET /api/v1/subscribe", "GET /api/v1/subscribe/media/123490", "GET /api/v1/subscribe/830"])
+  }
+
+  func testValidatedOperationDoesNotWaitAgainBetweenTargetCheckAndWrite() async throws {
+    let manager = try await login()
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    await stub.respond("/widget/context", status: -1)
+    do {
+      try await api.withVerifiedMutation {
+        _ = try await manager.reloginStoredSession()
+        XCTAssertTrue(manager.current === api)
+        XCTAssertTrue(api.session.ownership.pending)
+        await owner(a)
+        _ = try await api.deleteSubscription(id: 12)
+      }
+      XCTFail("目标校验后的再次待核对必须结束原操作")
+    } catch is OwnershipUnconfirmed {}
+    let probes = await count("/widget/context")
+    let writes = await count("/subscribe/12")
+    XCTAssertEqual(probes, 2)
+    XCTAssertEqual(writes, 0)
+    let next = try await api.deleteSubscription(id: 12)
+    XCTAssertTrue(next, "下一次用户操作可以重新核对")
+  }
+
+  func testSubscriptionFeedbackFromRetiredClientCannotCoverNewAccount() async throws {
+    let manager = try await pending()
+    let notifications = NotificationManager(manager: manager)
+    let oldSender = notifications.sender(for: manager.current)
+    oldSender.show(message: "旧账号提示")
+    XCTAssertEqual(notifications.message, "旧账号提示")
+    let list = SubscriptionsViewModel(apiService: manager.current)
+    let item = Subscribe(id: 12, name: "原电影", type: "电影", state: "S", tmdbid: 1)
+    list.movieSubscriptions = [item]
+    await owner(b)
+    do {
+      _ = try await list.toggleSubscribeStatus(subscribe: item)
+      XCTFail("换人后旧操作必须取消")
+    } catch is CancellationError {}
+    XCTAssertEqual(manager.session.account?.owner, .verified(b))
+    XCTAssertFalse(notifications.isShowing)
+    notifications.sender(for: manager.current).show(message: "当前账号提示")
+    oldSender.show(message: "旧订阅操作失败", type: .error)
+    XCTAssertEqual(notifications.message, "当前账号提示")
+    let calls = await stub.calls(under: "/subscribe")
+    XCTAssertTrue(calls.allSatisfy { $0 == "GET /api/v1/subscribe" }, "只允许列表刷新，不能发起状态变更：\(calls)")
+  }
+
+  func testSeasonDeletionChecksMembersAfterOwnerVerification() async throws {
+    let manager = try await pending()
+    let api = manager.current
+    let row = Subscribe(id: 12, name: "剧集", type: "电视剧", season: 1, tmdbid: 101)
+    let model = SubscribeSeasonViewModel(mediaInfo: MediaInfo(tmdb_id: 101, title: "剧集", type: "电视剧"), apiService: api)
+    let original = try XCTUnwrap(SeasonSubscriptionSummary(subscribe: row))
+    model.seasonSubscriptions = [1: original]
+    await stub.respond("/subscribe", json: #"[{"id":12,"name":"剧集","type":"电视剧","season":1,"tmdbid":101}]"#)
+    await owner(a)
+    await stub.holdNext("/widget/context")
+    let deletion = Task { await model.unsubscribeSeason(original) }
+    await stub.waitForRequest(path: "/api/v1/widget/context", count: 3)
+    let before = await stub.calls(under: "/subscribe")
+    XCTAssertTrue(before.isEmpty)
+    await stub.respond("/subscribe", json: #"[{"id":13,"name":"剧集","type":"电视剧","season":1,"tmdbid":101}]"#)
+    await stub.resumeHeld()
+    await deletion.value
+    let calls = await stub.calls(under: "/subscribe")
+    XCTAssertEqual(calls, ["GET /api/v1/subscribe"])
+    XCTAssertEqual(model.seasonSubscriptions[1]?.id, 13)
+    XCTAssertNotNil(model.errorMessage)
+  }
+
+  func testDownloadActionDoesNotFollowClientSelectionAcrossVerification() async throws {
+    let manager = try await pending()
+    let downloads = DownloadTaskViewModel(apiService: manager.current)
+    await stub.respond("/download/clients", json: #"[{"name":"A","type":"qbittorrent"},{"name":"B","type":"qbittorrent"}]"#)
+    await stub.respond("/download", json: #"[{"hash":"same","title":"任务","name":"任务","state":"downloading","progress":10}]"#)
+    await downloads.initialLoad()
+    XCTAssertEqual(downloads.loadedClient, "A")
+    XCTAssertEqual(downloads.downloads.first?.hash, "same")
+    await owner(a)
+    await stub.holdNext("/widget/context")
+    let pause = Task { await downloads.stopDownload(clientName: "A", hash: "same") }
+    await stub.waitForRequest(path: "/api/v1/widget/context", count: 3)
+    downloads.selectedClient = "B"
+    await downloads.loadDownloads()
+    await stub.resumeHeld()
+    let stopped = await pause.value
+    XCTAssertFalse(stopped)
+    XCTAssertEqual(downloads.loadedClient, "B")
+    XCTAssertEqual(downloads.downloads.first?.hash, "same")
+    let calls = await stub.calls(under: "/download/stop")
+    XCTAssertTrue(calls.isEmpty, "暂停是有副作用的 GET")
+  }
+
+  func testDismissedForkCannotStartAfterOwnerVerification() async throws {
+    let manager = try await pending()
+    let handler = SubscriptionHandler(apiService: manager.current)
+    let share = try JSONDecoder().decode(SubscribeShare.self, from: Data(
+      #"{"id":88,"subscribe_id":88,"share_title":"分享","share_user":"tester","name":"分享","type":"电影","tmdbid":88}"#.utf8))
+    handler.forkSheetRequest = share
+    XCTAssertNil(handler.forkCapability.unavailableReason)
+    await owner(a)
+    await stub.holdNext("/widget/context")
+    let fork = Task { await handler.fork(share: share) }
+    await stub.waitForRequest(path: "/api/v1/widget/context", count: 3)
+    handler.forkSheetRequest = nil
+    await stub.resumeHeld()
+    let result = await fork.value
+    XCTAssertNil(result)
+    XCTAssertNil(handler.forkErrorMessage)
+    let calls = await stub.calls(under: "/subscribe/fork")
+    XCTAssertTrue(calls.isEmpty)
+  }
+
+  func testHistoryDeletionChecksFingerprintAfterOwnerVerification() async throws {
+    let manager = try await pending()
+    let model = TransferHistoryViewModel(apiService: manager.current)
+    let original = try JSONDecoder().decode(
+      TransferHistory.self, from: Data(#"{"id":10,"title":"原记录","type":"电影","status":true}"#.utf8))
+    model.items = [original]
+    let snapshot = model.captureMutationSession()
+    await owner(a)
+    await stub.respond("/history/transfer", json: #"{"list":[{"id":10,"title":"原记录","type":"电影","status":true}],"total":1}"#)
+    await stub.holdNext("/widget/context")
+    let deletion = Task {
+      await model.deleteHistory(item: original, deleteSource: true, deleteDest: true, sourceSession: snapshot)
+    }
+    await stub.waitForRequest(path: "/api/v1/widget/context", count: 3)
+    let before = await stub.calls(under: "/history/transfer")
+    XCTAssertTrue(before.isEmpty)
+    await stub.respond("/history/transfer", json: #"{"list":[{"id":10,"title":"新记录","type":"电影","status":false}],"total":1}"#)
+    await stub.resumeHeld()
+    await deletion.value
+    let calls = await stub.calls(under: "/history/transfer")
+    XCTAssertFalse(calls.isEmpty)
+    XCTAssertTrue(calls.allSatisfy { $0 == "GET /api/v1/history/transfer" })
+    XCTAssertNotNil(model.mutationRetryMessage)
+  }
+
+  func testFirstVerificationShouldNotDeleteRecognizedTrialAsOrdinary() async throws {
+    await configure()
+    let credential = try seedLegacy()
+    await stub.respond("/widget/context", status: -1)
+    let manager = launch()
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    await api.refreshCurrentUserForStartup()
+    XCTAssertNil(api.session.account)
+    let list = SubscriptionsViewModel(apiService: api)
+    await stub.respond("/subscribe", json: #"[{"id":12,"type":"电视剧","name":"试看的电视剧","season":1,"tmdbid":101,"state":"S","filter":"\#(credential.marker)"}]"#)
+    await list.loadData()
+    let item = try XCTUnwrap(list.tvSubscriptions.first)
+    XCTAssertNil(list.episodeTrials.trialState(of: item))
+    let editor = SubscribeSheetViewModel(subscribe: item, isNewSubscription: false, apiService: api)
+    await owner(a)
+    await api.verifyAccount()
+    XCTAssertTrue(api === manager.current)
+    XCTAssertEqual(api.session.account?.owner, .verified(a))
+    XCTAssertNotNil(list.episodeTrials.trialState(of: item))
+    await stub.respond("/subscribe", json: "[]")
+    let deleted = try await list.deleteSubscribe(subscribe: item)
+    XCTAssertFalse(deleted)
+    let saved = await editor.save()
+    XCTAssertFalse(saved)
+    XCTAssertTrue(editor.isHeldByEpisodeTrial)
+    let reset = try await list.resetSubscribe(subscribe: item)
+    let toggled = try await list.toggleSubscribeStatus(subscribe: item)
+    let searched = try await list.searchSubscribe(subscribe: item)
+    XCTAssertFalse(reset.success || toggled.success || searched)
+    let calls = await stub.calls(under: "/subscribe")
+    XCTAssertEqual(calls, ["GET /api/v1/subscribe"], "普通操作不得绕开本机试看的停批次流程")
+  }
+
+  func testPriorUnconfirmedCreationCannotEraseNewConfirmedTrial() async throws {
+    await configure()
+    let confirmed = try seedLegacy()
+    let manager = launch()
+    await stub.respond("/widget/context", status: 403)
+    await manager.current.refreshCurrentUserForStartup()
+    let fallback = try XCTUnwrap(manager.session.account)
+    XCTAssertEqual(fallback.owner, .unsupported)
+    XCTAssertEqual(manager.session.ownership.migrationSource, fallback.trialKey)
+    XCTAssertEqual(manager.current.sessionScope.episodeTrial.credentials, [confirmed])
+    let account = AccountIdentity(profileKey: fallback.profileKey, owner: .verified(a))
+    let old = EpisodeTrialCredential(marker: "old-unconfirmed", target: confirmed.target, owner: confirmed.owner)
+    defaults.set(try JSONEncoder().encode([old]), forKey: account.trialKey + ".credentials")
+    await owner(a)
+    let restored = launch()
+    await restored.current.refreshCurrentUserForStartup()
+    XCTAssertEqual(restored.session.account, account)
+    XCTAssertNil(defaults.data(forKey: fallback.trialKey + ".credentials"))
+    let loaded = restored.current.sessionScope.episodeTrial.credentials
+    XCTAssertEqual(loaded.first?.subscriptionID, confirmed.subscriptionID)
+    XCTAssertEqual(loaded.first?.batchID, confirmed.batchID)
+  }
+
   func testReturningToOwnerKeepsActiveTrialsOverOldEndings() async throws {
     for downloadOnly in [false, true] {
       await configure()
@@ -368,6 +643,12 @@ final class SessionAccountOwnershipTests: XCTestCase {
       let fallback = try XCTUnwrap(manager.session.account)
       XCTAssertEqual(fallback.owner, .unsupported)
       let account = AccountIdentity(profileKey: fallback.profileKey, owner: .verified(a))
+      // 旧标记可能占用同一集的下载，也可能占住同一季中另一集的订阅。
+      let oldTarget = downloadOnly ? credential.target : EpisodeTrialTarget(
+        identity: MediaIdentity(source: "themoviedb", mediaId: "101"), season: 1, episodeGroup: nil,
+        seasonKey: "101-1", episodeKey: "101-1-4", episodeNumber: 4, title: nil)
+      let marker = EpisodeTrialCredential(marker: "unconfirmed", target: oldTarget, owner: credential.owner)
+      defaults.set(try JSONEncoder().encode([marker]), forKey: account.trialKey + ".credentials")
       let key = account.trialKey + ".endings"
       let old = EpisodeTrialStoredEnding(key: credential.target.episodeKey, ending: .cancelled, endedAt: Date())
       let other = EpisodeTrialStoredEnding(key: "101-1-4", ending: .noEligibleResource, endedAt: Date())

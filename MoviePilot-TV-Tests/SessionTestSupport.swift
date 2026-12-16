@@ -392,6 +392,13 @@ struct SystemSessionServiceSnapshot {
 }
 
 actor SessionRefreshURLProtocolStub {
+  func calls(under prefix: String) -> [String] {
+    requests.compactMap { request in
+      guard let path = request.url?.path, path.hasPrefix("/api/v1" + prefix) else { return nil }
+      return (request.httpMethod ?? "GET") + " " + path
+    }
+  }
+
   private var requests: [URLRequest] = []
   private var responses: [String: (Int, String, [String: String])] = [:]
   private var heldPath: String?

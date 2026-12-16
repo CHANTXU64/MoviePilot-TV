@@ -88,6 +88,7 @@ private final class APIServiceSessionRuntime: @unchecked Sendable {
   }
 
   func cancel() {
+    cookieVault.revoke()
     transport.invalidateAndCancel()
     imageDownloader.cancelAll()
   }
@@ -465,7 +466,11 @@ class APIService: ObservableObject {
     self.sessionConfiguration = sessionConfiguration.copy() as! URLSessionConfiguration
     runtime = APIServiceSessionRuntime(
       identifier: state.imageNamespace, baseURL: state.baseURL, configuration: self.sessionConfiguration)
-    runtime.cookieVault.replace(with: cookies)
+    if state.ownership.credentialRejected == true {
+      runtime.cookieVault.revoke()
+    } else {
+      runtime.cookieVault.replace(with: cookies)
+    }
   }
 
   // 显式非隔离析构。tvOS 18 的隔离析构回部署会在 TaskLocal 里释放未分配指针。
@@ -560,7 +565,7 @@ class APIService: ObservableObject {
 
   func markCredentialRejected(_ state: APIServiceSessionState) {
     session = state
-    runtime.cookieVault.replace(with: [])
+    runtime.cookieVault.revoke()
     evidence = nil
     verificationRetry?.cancel()
     verificationRetry = nil
@@ -1032,14 +1037,15 @@ class APIService: ObservableObject {
       result = try await lease.runtime.transport.data(for: request, delegate: redirect)
     } catch {
       // 会话切换和取消优先：换了会话的请求不该被报成「跳转被拒绝」。
-      if requireCurrentLease, !isValid || session.credentialID != lease.credentialID {
+      if requireCurrentLease, !isValid || (!semantics.isMutation && session.credentialID != lease.credentialID) {
         throw CancellationError()
+      }
+      try Task.checkCancellation()
+      if let failure = redirect.failure(on: error) {
+        throw APIError.untrustedRedirect(failure)
       }
       if error is CancellationError || (error as? URLError)?.code == .cancelled {
         throw CancellationError()
-      }
-      if let failure = redirect.failure(on: error) {
-        throw APIError.untrustedRedirect(failure)
       }
       throw APIError.networkError(error)
     }
@@ -1068,6 +1074,7 @@ class APIService: ObservableObject {
         if let cookie = vault.cookieHeader(for: url) { headers["Cookie"] = cookie }
         return headers
       },
+      mayRedirect: { [vault = lease.runtime.cookieVault] in !vault.isRevoked },
       // 反代可能在 3xx 上换 Cookie，下一跳要带新的；先吃进库再重算凭据。
       onRedirectResponse: { [vault = lease.runtime.cookieVault] response, source in
         vault.update(from: response, for: source)
@@ -1082,7 +1089,7 @@ class APIService: ObservableObject {
     lease: APIServiceSessionLease,
     requireCurrentLease: Bool
   ) throws {
-    if let responseURL = response.url, !requireCurrentLease || session.ownership.credentialRejected != true {
+    if let responseURL = response.url {
       lease.runtime.cookieVault.update(from: response, for: responseURL)
     }
     let errorPayload = Self.decodeErrorPayload(from: data)
@@ -4827,11 +4834,25 @@ extension APIService {
     }
   }
 
+  /// 查重、范围确认和提交共享同一次补核。进入业务检查后，一旦再次待核对就停止，
+  /// 不在最后一次目标检查和实际发送之间插入新一轮等待，也不自动重跑业务闭包。
+  func withVerifiedMutation<Result>(
+    _ operation: @MainActor () async throws -> Result
+  ) async throws -> Result {
+    try await prepareMutation()
+    return try await SessionOperation.$verifiedMutation.withValue(sessionSnapshot(), operation: operation)
+  }
+
   func prepareMutation() async throws {
     try Task.checkCancellation()
     guard isValid else { throw CancellationError() }
+    if let verified = SessionOperation.verifiedMutation {
+      try validateSessionSnapshot(verified)
+    }
     if session.canMaintainAccount { return }
-    guard !SessionOperation.isBackground else { throw OwnershipUnconfirmed() }
+    guard !SessionOperation.isBackground, SessionOperation.verifiedMutation == nil else {
+      throw OwnershipUnconfirmed()
+    }
     let original = session.account
     let credential = session.credentialID
     await verifyAccount()

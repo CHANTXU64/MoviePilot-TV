@@ -267,93 +267,11 @@ class SubscribeSheetViewModel: ObservableObject {
     // 1. 如果是新订阅，最后确认不存在后再执行“创建 -> 暂停 -> 获取”序列
     if isNewSubscription && !hasPreparedSubscription {
       do {
-        if createdSubscriptionReceipt != nil {
-          guard let receipt = currentCreatedSubscriptionReceipt() else {
-            loadErrorMessage = "登录状态已变化，" + verificationHint
-            return false
-          }
-          if shouldRollbackCreatedSubscription {
-            await rollbackCreatedSubscriptionIfNeeded()
-            clearLoadedOptions()
-            return false
-          }
-          guard try await prepareCreatedSubscription(id: receipt.id, from: sessionSnapshot) else {
-            return false
-          }
-        } else {
-          let media = subscribe.navigationMediaInfo()
-          guard media.apiMediaId != nil else {
-            canRetryLoad = true
-            loadErrorMessage = "暂时无法确认订阅状态，请重试。"
-            return false
-          }
-          // 后端按季去重，“新增”可能拿回原本就有的订阅。先记下当前账号能看到的订阅，拿回的 ID 在里面就不是
-          // 本次新建的，不暂停也不回滚。读不到就不新增，按加载失败处理，可以重试。
-          let preexistingIDs = Set(try await apiService.fetchSubscriptions(forceRefresh: true).compactMap(\.id))
-          guard canPublishLoadResult(from: sessionSnapshot), !shouldRollbackCreatedSubscription else {
-            clearLoadedOptions()
-            return false
-          }
-
-          // 该查询不读取状态缓存；查询与 POST 之间不再插入其他异步步骤。
-          let existing = try await apiService.fetchSubscriptionLookup(
-            media: media,
-            season: subscribe.season
-          )
-          guard canPublishLoadResult(from: sessionSnapshot) else {
-            clearLoadedOptions()
-            return false
-          }
-          guard !shouldRollbackCreatedSubscription else {
-            clearLoadedOptions()
-            return false
-          }
-
-          if let existing {
-            let fullSubscribe = try await apiService.fetchSubscription(id: existing.id)
-            guard canPublishLoadResult(from: sessionSnapshot), !shouldRollbackCreatedSubscription
-            else {
-              clearLoadedOptions()
-              return false
-            }
-            if let trialState = episodeTrials.trialState(of: fullSubscribe) {
-              showEpisodeTrialInProgress(id: fullSubscribe.id, state: trialState)
-              return false
-            }
-            self.subscribe = fullSubscribe
-            self.original = fullSubscribe
-            isNewSubscription = false
-            hasPreparedSubscription = true
-          } else {
-            guard let profileKey = apiService.profileKey,
-              let newId = try await apiService.addSubscription(request: subscribe.addRequest, subscribe: subscribe)
-            else {
-              canRetryLoad = true
-              loadErrorMessage = "暂时无法创建订阅，请重试。"
-              return false
-            }
-            guard canPublishLoadResult(from: sessionSnapshot) else {
-              clearLoadedOptions()
-              return false
-            }
-
-            self.subscribe.id = newId
-            createdSubscriptionReceipt = CreatedSubscriptionReceipt(
-              id: newId,
-              profileKey: profileKey,
-              credentialID: apiService.session.credentialID,
-              preexistingIDs: preexistingIDs
-            )
-            if shouldRollbackCreatedSubscription {
-              await rollbackCreatedSubscriptionIfNeeded()
-              clearLoadedOptions()
-              return false
-            }
-            guard try await prepareCreatedSubscription(id: newId, from: sessionSnapshot) else {
-              return false
-            }
-          }
+        let prepared = try await apiService.withVerifiedMutation {
+          guard !shouldRollbackCreatedSubscription else { return false }
+          return try await prepareNewSubscription(from: sessionSnapshot)
         }
+        guard prepared else { return false }
       } catch is CancellationError {
         clearLoadedOptions()
         return false
@@ -365,10 +283,7 @@ class SubscribeSheetViewModel: ObservableObject {
           error, fallback: canRetryLoad ? "订阅准备失败，请重试。" : "订阅没有准备完成，请关闭后重新打开。")
         return false
       }
-    } else if !isNewSubscription, let state = episodeTrials.trialState(of: subscribe) {
-      // 打开的就是本机正在试看的订阅（比如复用分享时 MoviePilot 按季去重拿回了它）：只提示等试看结束，
-      // 不让编辑。保存它会被当成用户改过的订阅放手，原样保存又会在试看结束时被删掉。
-      showEpisodeTrialInProgress(id: subscribe.id, state: state)
+    } else if !isNewSubscription, !canEditSubscription(original) {
       return false
     }
 
@@ -468,6 +383,94 @@ class SubscribeSheetViewModel: ObservableObject {
     let wasNew = isNewSubscription
     guard await loadData() else { return false }
     return isNewSubscription == wasNew
+  }
+
+  private func prepareNewSubscription(from sessionSnapshot: APIServiceSessionSnapshot) async throws -> Bool {
+    if createdSubscriptionReceipt != nil {
+      guard let receipt = currentCreatedSubscriptionReceipt() else {
+        loadErrorMessage = "登录状态已变化，" + verificationHint
+        return false
+      }
+      if shouldRollbackCreatedSubscription {
+        await rollbackCreatedSubscriptionIfNeeded()
+        clearLoadedOptions()
+        return false
+      }
+      guard try await prepareCreatedSubscription(id: receipt.id, from: sessionSnapshot) else {
+        return false
+      }
+    } else {
+      let media = subscribe.navigationMediaInfo()
+      guard media.apiMediaId != nil else {
+        canRetryLoad = true
+        loadErrorMessage = "暂时无法确认订阅状态，请重试。"
+        return false
+      }
+      // 后端按季去重，“新增”可能拿回原本就有的订阅。先记下当前账号能看到的订阅，拿回的 ID 在里面就不是
+      // 本次新建的，不暂停也不回滚。读不到就不新增，按加载失败处理，可以重试。
+      let preexistingIDs = Set(try await apiService.fetchSubscriptions(forceRefresh: true).compactMap(\.id))
+      guard canPublishLoadResult(from: sessionSnapshot), !shouldRollbackCreatedSubscription else {
+        clearLoadedOptions()
+        return false
+      }
+
+      // 该查询不读取状态缓存；查询与 POST 之间不再插入其他异步步骤。
+      let existing = try await apiService.fetchSubscriptionLookup(
+        media: media,
+        season: subscribe.season
+      )
+      guard canPublishLoadResult(from: sessionSnapshot) else {
+        clearLoadedOptions()
+        return false
+      }
+      guard !shouldRollbackCreatedSubscription else {
+        clearLoadedOptions()
+        return false
+      }
+
+      if let existing {
+        let fullSubscribe = try await apiService.fetchSubscription(id: existing.id)
+        guard canPublishLoadResult(from: sessionSnapshot), !shouldRollbackCreatedSubscription
+        else {
+          clearLoadedOptions()
+          return false
+        }
+        guard canEditSubscription(fullSubscribe) else { return false }
+        self.subscribe = fullSubscribe
+        self.original = fullSubscribe
+        isNewSubscription = false
+        hasPreparedSubscription = true
+      } else {
+        guard let profileKey = apiService.profileKey,
+          let newId = try await apiService.addSubscription(request: subscribe.addRequest, subscribe: subscribe)
+        else {
+          canRetryLoad = true
+          loadErrorMessage = "暂时无法创建订阅，请重试。"
+          return false
+        }
+        guard canPublishLoadResult(from: sessionSnapshot) else {
+          clearLoadedOptions()
+          return false
+        }
+
+        self.subscribe.id = newId
+        createdSubscriptionReceipt = CreatedSubscriptionReceipt(
+          id: newId,
+          profileKey: profileKey,
+          credentialID: apiService.session.credentialID,
+          preexistingIDs: preexistingIDs
+        )
+        if shouldRollbackCreatedSubscription {
+          await rollbackCreatedSubscriptionIfNeeded()
+          clearLoadedOptions()
+          return false
+        }
+        guard try await prepareCreatedSubscription(id: newId, from: sessionSnapshot) else {
+          return false
+        }
+      }
+    }
+    return true
   }
 
   private func canPublishLoadResult(from snapshot: APIServiceSessionSnapshot) -> Bool {
@@ -662,6 +665,12 @@ class SubscribeSheetViewModel: ObservableObject {
   private var episodeTrials: EpisodeTrialService { apiService.sessionScope.episodeTrial }
 
   /// 后端按季去重，试看订阅还在时这一季没法另建订阅。
+  private func canEditSubscription(_ row: Subscribe) -> Bool {
+    guard let state = episodeTrials.trialState(of: row) else { return true }
+    showEpisodeTrialInProgress(id: row.id, state: state)
+    return false
+  }
+
   private func showEpisodeTrialInProgress(id: Int?, state: EpisodeTrialState) {
     heldTrialSubscriptionID = id
     isHeldTrialCancelling = state == .cancelling
@@ -737,6 +746,21 @@ class SubscribeSheetViewModel: ObservableObject {
     saveIssue = nil
     didWriteInLastSave = false
 
+    do {
+      return try await apiService.withVerifiedMutation {
+        // 首次原地核实可能刚打开本机试看分区。检查原订阅，不能用编辑后的字段绕过占用。
+        guard canEditSubscription(original) else { return false }
+        return await saveVerified(id: id, draft: savedDraft, onSave: onSave)
+      }
+    } catch is CancellationError {
+      return false
+    } catch {
+      saveIssue = .failure(error.localizedDescription)
+      return false
+    }
+  }
+
+  private func saveVerified(id: Int, draft savedDraft: Subscribe, onSave: ((Subscribe) -> Void)?) async -> Bool {
     let snapshot = apiService.sessionSnapshot()
     let credential = apiService.session.credentialID
     let needsWrite = !isSaved || savedDraft != original

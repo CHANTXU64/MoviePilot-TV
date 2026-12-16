@@ -70,6 +70,7 @@ class NotificationManager: ObservableObject {
         guard let self else { return }
         self.task?.cancel()
         self.isShowing = false
+        self.pageSender = nil
       }
       .store(in: &cancellables)
 
@@ -119,7 +120,28 @@ class NotificationManager: ObservableObject {
       .store(in: &cancellables)
   }
 
+  /// 根节点负责显示，实例内的页面只拿到绑定本实例的发送端。
+  /// 换票沿用同一发送端；页面任务晚于实例结束时，连根节点的计时器也不能碰。
+  private var pageSender: (source: APIServiceSessionSnapshot, sender: NotificationManager)?
+  private var forward: ((String, NotificationType, TimeInterval) -> Void)?
+
+  private init(forward: @escaping (String, NotificationType, TimeInterval) -> Void) {
+    self.forward = forward
+  }
+
+  func sender(for source: APIService) -> NotificationManager {
+    let snapshot = source.sessionSnapshot()
+    if let pageSender, pageSender.source == snapshot { return pageSender.sender }
+    let sender = NotificationManager { [weak self, weak source] message, type, duration in
+      guard source?.isSessionUnchanged(from: snapshot) == true, !Task.isCancelled else { return }
+      self?.show(message: message, type: type, duration: duration)
+    }
+    pageSender = (snapshot, sender)
+    return sender
+  }
+
   func show(message: String, type: NotificationType = .info, duration: TimeInterval = 5) {
+    if let forward { return forward(message, type, duration) }
     task?.cancel()
     self.message = message
     self.type = type

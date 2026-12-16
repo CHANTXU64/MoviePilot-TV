@@ -251,12 +251,25 @@ class DownloadTaskViewModel: ObservableObject {
     errorMessage = message
   }
 
+  private func performDownloadAction(
+    clientName: String, hash: String,
+    _ action: (String, String) async throws -> (success: Bool, message: String?)
+  ) async throws -> (success: Bool, message: String?) {
+    let presentation = presentationGeneration
+    return try await apiService.withVerifiedMutation {
+      guard isPresentationActive, presentation == presentationGeneration,
+        canOperateDownloads, loadedClient == clientName, downloads.contains(where: { $0.hash == hash })
+      else { throw CancellationError() }
+      return try await action(clientName, hash)
+    }
+  }
+
   func stopDownload(clientName: String, hash: String) async -> Bool {
     guard apiService.accessPolicy.canManageDownloads else { return false }
     guard canOperateDownloads, loadedClient == clientName else { return false }
     do {
-      let (success, message) = try await apiService.stopDownload(
-        clientName: clientName, hash: hash)
+      let (success, message) = try await performDownloadAction(
+        clientName: clientName, hash: hash, apiService.stopDownload)
       guard canOperateDownloads, loadedClient == clientName else { return false }
       if !success {
         errorMessage = message ?? "暂停下载失败，请稍后重试。"
@@ -276,8 +289,8 @@ class DownloadTaskViewModel: ObservableObject {
     guard apiService.accessPolicy.canManageDownloads else { return false }
     guard canOperateDownloads, loadedClient == clientName else { return false }
     do {
-      let (success, message) = try await apiService.startDownload(
-        clientName: clientName, hash: hash)
+      let (success, message) = try await performDownloadAction(
+        clientName: clientName, hash: hash, apiService.startDownload)
       guard canOperateDownloads, loadedClient == clientName else { return false }
       if !success {
         errorMessage = message ?? "启动下载失败，请稍后重试。"
@@ -300,8 +313,8 @@ class DownloadTaskViewModel: ObservableObject {
     // 发起删除时的会话的试看服务：换了账号后旧服务已拆除，不会把删除记到新账号上。
     let trials = apiService.sessionScope.episodeTrial
     do {
-      let (success, message) = try await apiService.deleteDownload(
-        clientName: clientName, hash: hash)
+      let (success, message) = try await performDownloadAction(
+        clientName: clientName, hash: hash, apiService.deleteDownload)
       // 正在试看的下载被删了：试看马上结束，不用等它查不到下载的期限。
       // 删除已经生效，等回执期间切到别的下载器也要通知；当前下载器只决定要不要改屏幕上的列表。
       if success { Task { await trials.downloadTaskDeleted(hash: hash, downloader: clientName) } }

@@ -59,6 +59,7 @@ enum OwnerEvidence: Equatable {
 
 enum SessionOperation {
   @TaskLocal static var isBackground = false
+  @TaskLocal static var verifiedMutation: APIServiceSessionSnapshot?
 }
 
 struct OwnershipUnconfirmed: LocalizedError {

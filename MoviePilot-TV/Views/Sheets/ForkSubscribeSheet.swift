@@ -41,7 +41,7 @@ struct ForkSubscribeSheet: View {
         focus: $isConfirmFocused
       ) {
         Task {
-          guard !isForking else { return }
+          guard !isForking, subscriptionHandler.forkSheetRequest?.id == share.id else { return }
           isForking = true
           defer { isForking = false }
           if let newSubId = await subscriptionHandler.fork(share: share) {

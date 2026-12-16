@@ -1264,6 +1264,30 @@ final class APIRequestRedirectTests: XCTestCase {
     XCTAssertEqual(service.token, "session-token")
   }
 
+  func testRedirectCannotRestoreRejectedCredentialCookie() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.statistic = URL(string: "https://redirect-tests.local/api/v1/dashboard/statistic/")
+      $0.status = 307
+      $0.setCookie = "resource_token=rotated; Path=/api/v1; Secure"
+    }
+    let service = makeAuthorizedService()
+    APIRequestRedirectURLProtocol.holdRequestStart()
+    let load = Task { try await service.fetchStatistic() }
+    for _ in 0..<100 {
+      if !APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").isEmpty { break }
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertEqual(APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
+    service.sessionManager.rejectCredential(from: service)
+    XCTAssertTrue(service.sessionCookies.isEmpty)
+    APIRequestRedirectURLProtocol.releaseRequestStart()
+    _ = await load.result
+    XCTAssertTrue(service.session.ownership.credentialRejected == true)
+    XCTAssertTrue(service.sessionCookies.isEmpty, "凭据已拒绝，跳转不能恢复 Cookie")
+    let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+    XCTAssertEqual(requests.count, 1, "拒绝凭据后不再带旧 token 发下一跳")
+  }
+
   /// 反代在 3xx 上换 Cookie 时，下一跳必须带上新的那个。
   func testRedirectResponseSetCookieIsSentOnTheNextHop() async throws {
     APIRequestRedirectURLProtocol.setRedirects {
@@ -1531,7 +1555,7 @@ final class APIRequestRedirectTests: XCTestCase {
   /// 实际下载器合并同一 URL 的并发加载时，跳转状态仍按底层任务保存：
   /// 初始请求带 Cookie，经 CDN 回到受保护地址的那一跳不能重新挂上 Cookie。
   func testProtectedImageDownloaderAppliesRedirectPolicyAcrossMergedLoads() async throws {
-    APIRequestRedirectURLProtocol.holdImageStart()
+    APIRequestRedirectURLProtocol.holdRequestStart()
     APIRequestRedirectURLProtocol.holdImageCDNDelivery()
     let service = makeService(timeout: 5)
     let cookie = try XCTUnwrap(
@@ -1558,7 +1582,7 @@ final class APIRequestRedirectTests: XCTestCase {
     _ = downloader.downloadImage(with: url, options: secondOptions) { _ in
       secondFulfillment.fulfill()
     }
-    APIRequestRedirectURLProtocol.releaseImageStart()
+    APIRequestRedirectURLProtocol.releaseRequestStart()
     for _ in 0..<500 {
       if !APIRequestRedirectURLProtocol.requests(host: "cdn-redirect-tests.local").isEmpty {
         break
@@ -1593,7 +1617,7 @@ final class APIRequestRedirectTests: XCTestCase {
   /// 首跳的 handler 所属回调在链条中途取消后，下一跳换另一个回调的 handler；
   /// 状态按底层任务共享，所以回到受保护地址时仍记得已经离开过边界。
   func testProtectedImageRedirectStateSurvivesCallbackHandoff() async throws {
-    APIRequestRedirectURLProtocol.holdImageStart()
+    APIRequestRedirectURLProtocol.holdRequestStart()
     APIRequestRedirectURLProtocol.holdImageCDNDelivery()
     let service = makeService(timeout: 5)
     let cookie = try XCTUnwrap(
@@ -1630,7 +1654,7 @@ final class APIRequestRedirectTests: XCTestCase {
     let secondTask = downloader.downloadImage(with: url, options: secondOptions) { _ in
       secondFulfillment.fulfill()
     }
-    APIRequestRedirectURLProtocol.releaseImageStart()
+    APIRequestRedirectURLProtocol.releaseRequestStart()
     for _ in 0..<500 {
       if !APIRequestRedirectURLProtocol.requests(host: "cdn-redirect-tests.local").isEmpty {
         break
@@ -2272,7 +2296,7 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
   private static let lock = NSLock()
   nonisolated(unsafe) private static var recorded: [URLRequest] = []
   nonisolated(unsafe) private static var redirects = Redirects()
-  nonisolated(unsafe) private static var imageStartGate: DispatchSemaphore?
+  nonisolated(unsafe) private static var requestStartGate: DispatchSemaphore?
   nonisolated(unsafe) private static var imageCDNResponseGate: DispatchSemaphore?
 
   private static let tokenJSON =
@@ -2290,8 +2314,8 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
     lock.lock()
     recorded = []
     redirects = Redirects()
-    let gate = imageStartGate
-    imageStartGate = nil
+    let gate = requestStartGate
+    requestStartGate = nil
     let cdnGate = imageCDNResponseGate
     imageCDNResponseGate = nil
     lock.unlock()
@@ -2299,24 +2323,24 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
     cdnGate?.signal()
   }
 
-  /// 让受保护图片的首次请求停住，等测试把第二个同 URL 加载挂到同一个下载任务上再放行。
-  static func holdImageStart() {
+  /// 在送回跳转前挂起首个请求，供测试撤销凭据或合并相同 URL 的图片加载。
+  static func holdRequestStart() {
     lock.lock()
-    imageStartGate = DispatchSemaphore(value: 0)
+    requestStartGate = DispatchSemaphore(value: 0)
     lock.unlock()
   }
 
-  static func releaseImageStart() {
+  static func releaseRequestStart() {
     lock.lock()
-    let gate = imageStartGate
-    imageStartGate = nil
+    let gate = requestStartGate
+    requestStartGate = nil
     lock.unlock()
     gate?.signal()
   }
 
-  private static func waitForImageStart() {
+  private static func waitForRequestStart() {
     lock.lock()
-    let gate = imageStartGate
+    let gate = requestStartGate
     lock.unlock()
     _ = gate?.wait(timeout: .now() + 5)
   }
@@ -2399,6 +2423,7 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
         if url.hasDirectoryPath {
           respond(statusCode: 200, contentType: "application/json", data: Data(body.utf8))
         } else if let target = redirects.statistic, target != url {
+          Self.waitForRequestStart()
           redirect(to: target)
         } else {
           respond(statusCode: 200, contentType: "application/json", data: Data(body.utf8))
@@ -2514,7 +2539,7 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
             respond(statusCode: 200, contentType: "image/png", data: Self.imagePNG)
           }
         } else {
-          Self.waitForImageStart()
+          Self.waitForRequestStart()
           redirect(to: URL(string: "https://cdn-redirect-tests.local/a.jpg")!)
         }
       default:

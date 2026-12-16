@@ -244,7 +244,7 @@ private struct SubscribeSectionView: View {
 }
 
 private struct SubscribeItemView: View {
-  private let apiService = APIService.shared
+  private var apiService: APIService { viewModel.apiService }
   let item: Subscribe
   let loadsImage: Bool
   @ObservedObject var viewModel: SubscriptionsViewModel
@@ -254,7 +254,7 @@ private struct SubscribeItemView: View {
   let onViewDetail: () -> Void
   let onViewSourceDetail: () -> Void
   @EnvironmentObject private var notificationManager: NotificationManager
-  @State private var showUnsubscribeConfirm = false
+  @State private var unsubscribeTarget: Subscribe?
   @State private var showsEpisodeTrialNotice = false
   @State private var trialHolds: Set<EpisodeTrialHold>
 
@@ -321,19 +321,27 @@ private struct SubscribeItemView: View {
       }
     }
     .onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in
-      showUnsubscribeConfirm = false
+      unsubscribeTarget = nil
       showsEpisodeTrialNotice = false
     }
     .onReceive(trials.$credentials.map(EpisodeTrialHold.holds(in:)).removeDuplicates()) { holds in
       trialHolds = holds
+      if let target = unsubscribeTarget, EpisodeTrialHold.state(of: target, in: holds) != nil {
+        unsubscribeTarget = nil
+        showsEpisodeTrialNotice = true
+      }
     }
-    .alert(SubscriptionCancelConfirmation.title, isPresented: $showUnsubscribeConfirm) {
+    .alert(
+      SubscriptionCancelConfirmation.title,
+      isPresented: Binding(get: { unsubscribeTarget != nil }, set: { if !$0 { unsubscribeTarget = nil } }),
+      presenting: unsubscribeTarget
+    ) { target in
       Button("取消", role: .cancel) {}
       Button(SubscriptionCancelConfirmation.confirmButtonTitle, role: .destructive) {
-        deleteSubscribe()
+        deleteSubscribe(target)
       }
-    } message: {
-      Text(SubscriptionCancelConfirmation.message(for: item))
+    } message: { target in
+      Text(SubscriptionCancelConfirmation.message(for: target))
     }
     .episodeTrialNotice(
       isPresented: $showsEpisodeTrialNotice, context: .manage, isCancelling: isCancellingTrial,
@@ -413,7 +421,7 @@ private struct SubscribeItemView: View {
 
     // 6. 取消订阅
     Button(role: .destructive) {
-      showUnsubscribeConfirm = true
+      unsubscribeTarget = item
     } label: {
       Label("取消订阅", systemImage: AppSymbol.unsubscribe)
     }
@@ -463,7 +471,7 @@ private struct SubscribeItemView: View {
     }
   }
 
-  private func deleteSubscribe() {
+  private func deleteSubscribe(_ item: Subscribe) {
     Task {
       do {
         guard try await viewModel.deleteSubscribe(subscribe: item) else {
@@ -492,6 +500,7 @@ private struct SubscribeItemView: View {
   }
 
   private func showRequestFailure(_ error: Error? = nil) {
+    guard !(error is CancellationError) else { return }
     notificationManager.show(message: APIError.failureText(error, fallback: "订阅请求失败，请稍后重试。"), type: .error)
   }
 
