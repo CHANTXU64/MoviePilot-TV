@@ -315,7 +315,7 @@ extension SystemSessionBehaviorTests {
     // 探测收到非定论 401；这一次响应先挂住，等候选登录在途再放行。
     await SessionRefreshURLProtocol.stub.setCurrentUserFailure(
       statusCode: 401, json: #"{"detail":"unauthorized"}"#)
-    await SessionRefreshURLProtocol.stub.setHoldCurrentUserResponses(true)
+    await SessionRefreshURLProtocol.stub.holdCurrentUserResponse()
     let service = APIService.isolatedTestingInstance()
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
@@ -515,7 +515,7 @@ extension SystemSessionBehaviorTests {
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/search/title")
     // 探测返回 200 且资料与本地不同：没有守卫时它会替换会话、把这次登录挤成过期。
-    await SessionRefreshURLProtocol.stub.setHoldCurrentUserResponses(true)
+    await SessionRefreshURLProtocol.stub.holdCurrentUserResponse()
     let service = APIService.isolatedTestingInstance()
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
@@ -550,6 +550,62 @@ extension SystemSessionBehaviorTests {
     let token = try await login.value
     XCTAssertEqual(token.access_token, "fresh-token", "旧探测不能把这次登录挤成过期")
     XCTAssertEqual(service.token, "fresh-token")
+  }
+
+  func testSearchAuthenticationRetryCannotSupersedeManualCredentialRefresh() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
+    let stub = SessionRefreshURLProtocol.stub
+    await stub.reset()
+    await stub.setUnauthorizedPath("/api/v1/search/title/stream")
+    await stub.setCurrentUserFailure(statusCode: 503, json: #"{"detail":"暂时不可用"}"#)
+    await stub.holdCurrentUserResponse(onRequest: 2)
+    await stub.setHoldLoginResponses(true)
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.authenticationRetryDelaysForTesting = [0]
+    // 重试会返回同一用户的新资料，允许写回就会推进会话代际。
+    let user = Token(
+      access_token: "valid-token", token_type: "bearer", super_user: FlexibleBool(false),
+      permissions: ["discovery": true, "search": true, "subscribe": false, "manage": false],
+      user_id: 1, user_name: "token-only-user", avatar: "old-avatar"
+    )
+    service.replaceSessionForTesting(
+      baseURL: "https://session-refresh-tests.local", token: user.access_token,
+      currentUser: user, username: user.user_name, password: "saved-password"
+    )
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.0.0")
+    let initial = service.sessionSnapshot()
+    let search = SearchViewModel(apiService: service)
+    search.searchType = .resource
+    search.query = "sample"
+    await search.autoSearch()
+    try await waitUntil { !search.isLoading }
+    XCTAssertEqual(search.resourceErrorMessage, "503: 暂时不可用")
+
+    await stub.waitForRequest(path: "/api/v1/user/current", count: 2)
+    await stub.setCurrentUserFailure(statusCode: nil)
+    let settings = SystemViewModel(apiService: service)
+    let refresh = Task { await settings.relogin() }
+    await stub.waitForLoginRequest()
+    let paths = await stub.requestPaths()
+    XCTAssertEqual(paths, [
+      "/api/v1/search/title/stream", "/api/v1/user/current", "/api/v1/user/current", "/api/v1/login/access-token",
+    ])
+
+    // 登录保持在途，等重试真正收尾后再允许登录提交。
+    XCTAssertTrue(service.isAuthenticationRetryScheduledForTesting)
+    await stub.releaseCurrentUserResponses()
+    try await waitUntil { !service.isAuthenticationRetryScheduledForTesting }
+    XCTAssertTrue(service.isSessionUnchanged(from: initial))
+    await stub.releaseLoginResponses()
+    await refresh.value
+    XCTAssertEqual(service.token, "fresh-token")
+    guard case .succeeded = settings.refreshOutcome else {
+      return XCTFail("设置页应显示刷新成功")
+    }
   }
 
   /// 分页资源搜索直接调用 openSSE；401 同样要恢复会话，且只发一次搜索请求。

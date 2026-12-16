@@ -384,6 +384,10 @@ class APIService: ObservableObject {
     var makePlaybackCoordinatorForTesting: (@MainActor (APIService) -> PlaybackCoordinator)?
     var episodeTrialDownloadClientsCacheClock: () -> Date = Date.init
     var authenticationRetryDelaysForTesting: [TimeInterval]?
+    var isAuthenticationRetryScheduledForTesting: Bool {
+      if case .scheduled = authenticationRetry { return true }
+      return false
+    }
     /// 测试用：在首次使用前指定确认关系的缓存文件，避免同一用例组共用生产缓存。
     var mediaMappingStoreFileURLForTesting: URL?
     /// 测试用：在首次使用前指定名称识别反向缓存的文件。
@@ -1283,8 +1287,7 @@ class APIService: ObservableObject {
       let data = try await makeRequest(endpoint: "/user/current")
       let user = try await decodeOrUnwrap(CurrentUserResponse.self, from: data)
       guard let accessToken = token, !accessToken.isEmpty else { return .stopped }
-      let recoveredUser = user.token(accessToken: accessToken)
-      applyRecoveredCurrentUser(recoveredUser, accessToken: accessToken)
+      try applyRecoveredCurrentUser(user.token(accessToken: accessToken))
       return .recovered
     } catch is CancellationError {
       return session.epoch != startingEpoch && token != nil && currentUser != nil
@@ -1368,17 +1371,8 @@ class APIService: ObservableObject {
       try validateAutomaticRecovery(lease)
       switch probe {
       case .valid(let recoveredUser):
-        // 探测期间用户发起了切号登录（设置页刷新凭据等）：旧探测结果不能替换会话，
-        // 否则这次登录成功返回后会被判成过期。
-        guard !isCandidateLoginActive(for: lease.epoch) else { throw CancellationError() }
-        resetAuthenticationRecoveryState()
-        guard let accessToken = lease.token, !accessToken.isEmpty else {
-          return .endpointRejected(statusCode: statusCode, message: message)
-        }
-        applyRecoveredCurrentUser(recoveredUser, accessToken: accessToken)
-        // `/user/current` 成功证明 token 仍有效：v3 的 403 只能是业务权限拒绝；
-        // v2 与未知版本仍可能是资源凭据失效，由 SSE 开流层保留搜索降级。
-        // 401 交回调用方按端点语义收尾，避免把未知端点行为误判成权限结论。
+        try applyRecoveredCurrentUser(recoveredUser)
+        // 普通请求的 403 经 Bearer 校验后按业务拒绝处理。SSE 的 403 已在 openSSE 按版本分流。
         if statusCode == 403 {
           throw APIError.confirmedForbidden(statusCode: statusCode, message: message)
         }
@@ -1448,9 +1442,11 @@ class APIService: ObservableObject {
     }
   }
 
-  private func applyRecoveredCurrentUser(_ recoveredUser: Token, accessToken: String) {
-    resetAuthenticationRecoveryState()
+  private func applyRecoveredCurrentUser(_ recoveredUser: Token) throws {
+    // 探测或后台重试返回时，手动刷新可能已经开始。旧资料不能推进代际使在途登录失效。
+    guard !isCandidateLoginActive(for: session.epoch) else { throw CancellationError() }
     guard currentUser != recoveredUser else {
+      resetAuthenticationRecoveryState()
       // 只补齐记录版本时，保留在途请求和当前传输。
       if recordFormatVersion == nil {
         recordFormatVersion = StoredSessionRecord.featurePermissionsVersion
@@ -1461,7 +1457,7 @@ class APIService: ObservableObject {
     let cookies = runtime.cookieVault.snapshot()
     replaceSession(
       baseURL: baseURL,
-      token: accessToken,
+      token: recoveredUser.access_token,
       currentUser: recoveredUser,
       username: storedUsername,
       password: storedPassword,
@@ -3792,7 +3788,7 @@ class APIService: ObservableObject {
   }
 
   /// 字幕 SSE 不重连。心跳由收集器忽略；断流回退由会话决定，不在传输层重搜。
-  /// 401/403 与资源搜索流一样先由 `/user/current` 判定，允许触发重登。
+  /// 与资源搜索流共用开流逻辑，401 先探测当前用户，403 按后端版本分流。
   func openSubtitleSearchStream(
     _ request: SubtitleSearchRequest
   ) -> AsyncThrowingStream<SubtitleSearchEvent, Error> {
