@@ -1368,12 +1368,16 @@ class APIService: ObservableObject {
       try validateAutomaticRecovery(lease)
       switch probe {
       case .valid(let recoveredUser):
+        // 探测期间用户发起了切号登录（设置页刷新凭据等）：旧探测结果不能替换会话，
+        // 否则这次登录成功返回后会被判成过期。
+        guard !isCandidateLoginActive(for: lease.epoch) else { throw CancellationError() }
         resetAuthenticationRecoveryState()
         guard let accessToken = lease.token, !accessToken.isEmpty else {
           return .endpointRejected(statusCode: statusCode, message: message)
         }
         applyRecoveredCurrentUser(recoveredUser, accessToken: accessToken)
-        // `/user/current` 成功证明 token 仍有效，403 只能是业务权限拒绝；
+        // `/user/current` 成功证明 token 仍有效：v3 的 403 只能是业务权限拒绝；
+        // v2 与未知版本仍可能是资源凭据失效，由 SSE 开流层保留搜索降级。
         // 401 交回调用方按端点语义收尾，避免把未知端点行为误判成权限结论。
         if statusCode == 403 {
           throw APIError.confirmedForbidden(statusCode: statusCode, message: message)
@@ -3445,19 +3449,22 @@ class APIService: ObservableObject {
       guard let response = response as? HTTPURLResponse else { throw APIError.serverMessage("无效响应") }
       lease.runtime.cookieVault.update(from: response, for: response.url ?? url)
       guard response.statusCode == 200 else {
-        // 已确认 v3 的业务权限 403 在读正文和认证恢复之前就定论：不探测、不重登。
-        if response.statusCode == 403, accessPolicy.distinguishesForbidden {
-          throw APIError.confirmedForbidden(statusCode: 403, message: "没有权限")
+        // 403 分两种：v3 是业务权限拒绝（不探测、不重登、不降级）；
+        // v2 与未知版本可能只是资源凭据失效，沿用「登录已失效」并保留普通搜索降级。
+        if response.statusCode == 403 {
+          if accessPolicy.distinguishesForbidden {
+            throw APIError.confirmedForbidden(statusCode: 403, message: "没有权限")
+          }
+          throw APIError.unauthorized
         }
         // 打开失败时服务端仍会给出原因（422 的校验文案、401 的令牌原因），读不到才退回状态码。
         let data = await Self.readErrorBody(from: bytes)
         try Task.checkCancellation()
         try validate(lease)
-        if response.statusCode == 401 || response.statusCode == 403 {
+        if response.statusCode == 401 {
           // 切号候选登录期间普通请求静默取消，开流保持同一行为，不把结果记成歧义挑战。
           if isCandidateLoginActive(for: lease.epoch) { throw CancellationError() }
-          // 401 可能只是资源 Cookie 过期而 Bearer 仍有效，403 可能是业务权限；
-          // 两者都先由 `/user/current` 判定，不能直接当成登录失效。
+          // 401 可能只是资源 Cookie 过期而 Bearer 仍有效：先由 `/user/current` 判定，不能直接当成登录失效。
           switch try await recoverSessionAfterAuthenticationChallenge(
             lease,
             endpoint: endpoint,

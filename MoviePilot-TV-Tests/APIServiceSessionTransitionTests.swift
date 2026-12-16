@@ -431,9 +431,8 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1)
   }
 
-  /// Bearer 仍有效时的 403 不能报成登录失效，也不能触发重登。
-  /// 搜索流端点在后端只产 401/503，403 实际来自反向代理或 WAF，这里作防御性覆盖。
-  func testSearchStreamForbiddenWithValidTokenStaysBusinessForbidden() async throws {
+  /// 已确认 v3 的业务权限 403 在开流阶段就定论：不探测、不重登、不降级。
+  func testSearchStreamForbiddenOnV3StaysBusinessForbidden() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
 
@@ -442,9 +441,49 @@ extension SystemSessionBehaviorTests {
     let service = APIService.isolatedTestingInstance()
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
-    // 与 stub 的 `/user/current` 返回完全一致，探测不需要替换会话。
+    let user = sessionToken(userId: 1, accessToken: "valid-token", userName: "account-a")
+    service.replaceSessionForTesting(
+      baseURL: "https://session-refresh-tests.local",
+      token: user.access_token,
+      currentUser: user
+    )
+    // 替换会话会清空 settings，版本要在之后设置。
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.1.2-1")
+    let sessionBefore = service.sessionSnapshot()
+
+    do {
+      for try await _ in service.searchTitleStream(keyword: "a", sites: nil) {
+        XCTFail("权限拒绝不能交付事件")
+      }
+      XCTFail("Expected a business forbidden response")
+    } catch APIError.confirmedForbidden(let statusCode, let message) {
+      XCTAssertEqual(statusCode, 403)
+      XCTAssertEqual(message, "没有权限")
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    XCTAssertEqual(service.token, "valid-token")
+    XCTAssertTrue(service.isSessionUnchanged(from: sessionBefore))
+    XCTAssertNil(service.loginDraft)
+    let paths = await SessionRefreshURLProtocol.stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 0, "v3 业务拒绝不探测")
+    XCTAssertFalse(paths.contains("/api/v1/login/access-token"))
+  }
+
+  /// 未知版本或 v2 的资源流 403 可能只是资源 Cookie 失效：不能判成业务拒绝，普通搜索仍要能降级。
+  func testSearchStreamForbiddenOnLegacyBackendKeepsSearchFallback() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
+
+    await SessionRefreshURLProtocol.stub.reset()
+    await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/search/title", statusCode: 403)
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    // 与 stub 的 `/user/current` 返回完全一致，探测不会替换会话、也不会结束这次搜索。
     let user = Token(
-      access_token: "valid-token",
+      access_token: "stale-token",
       token_type: "bearer",
       super_user: FlexibleBool(false),
       permissions: ["discovery": true, "search": true, "subscribe": false, "manage": false],
@@ -457,25 +496,60 @@ extension SystemSessionBehaviorTests {
       token: user.access_token,
       currentUser: user
     )
-    let sessionBefore = service.sessionSnapshot()
+
+    let viewModel = ResourceResultViewModel(keyword: "a", apiService: service)
+    await viewModel.search()
+    try await waitUntil { !viewModel.isLoading }
+
+    let paths = await SessionRefreshURLProtocol.stub.requestPaths()
+    XCTAssertTrue(paths.contains("/api/v1/search/title"), "403 不能挡住普通搜索降级")
+    XCTAssertFalse(paths.contains("/api/v1/login/access-token"), "403 不该直接重登")
+    XCTAssertNotNil(viewModel.errorMessage)
+  }
+
+  /// 探测成功也不能替换刚被用户刷新过的会话：候选登录在途时旧探测结果作废。
+  func testSuccessfulProbeDoesNotSupersedeCandidateLogin() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
+
+    await SessionRefreshURLProtocol.stub.reset()
+    await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/search/title")
+    // 探测返回 200 且资料与本地不同：没有守卫时它会替换会话、把这次登录挤成过期。
+    await SessionRefreshURLProtocol.stub.setHoldCurrentUserResponses(true)
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    let user = sessionToken(userId: 1, accessToken: "stale-token", userName: "account-a")
+    service.replaceSessionForTesting(
+      baseURL: "https://session-refresh-tests.local",
+      token: user.access_token,
+      currentUser: user
+    )
+
+    let search = Task {
+      for try await _ in service.searchTitleStream(keyword: "a", sites: nil) {
+        XCTFail("认证失败不能交付事件")
+      }
+    }
+    await SessionRefreshURLProtocol.stub.waitForRequest(path: "/api/v1/user/current")
+    await SessionRefreshURLProtocol.stub.setHoldLoginResponses(true)
+    let login = Task { try await service.login(username: "account-b", password: "test-password") }
+    await SessionRefreshURLProtocol.stub.waitForLoginRequest()
+
+    await SessionRefreshURLProtocol.stub.releaseCurrentUserResponses()
 
     do {
-      for try await _ in service.searchTitleStream(keyword: "a", sites: nil) {
-        XCTFail("权限拒绝不能交付事件")
-      }
-      XCTFail("Expected a business forbidden response")
-    } catch APIError.confirmedForbidden(let statusCode, _) {
-      XCTAssertEqual(statusCode, 403)
+      try await search.value
+      XCTFail("Expected a cancellation")
+    } catch is CancellationError {
     } catch {
-      XCTFail("Unexpected error: \(error)")
+      XCTFail("候选登录在途时旧探测结果应当作废: \(error)")
     }
 
-    XCTAssertEqual(service.token, "valid-token")
-    XCTAssertTrue(service.isSessionUnchanged(from: sessionBefore), "探测确认有效后不得替换会话")
-    XCTAssertNil(service.loginDraft)
-    let paths = await SessionRefreshURLProtocol.stub.requestPaths()
-    XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1)
-    XCTAssertFalse(paths.contains("/api/v1/login/access-token"))
+    await SessionRefreshURLProtocol.stub.releaseLoginResponses()
+    let token = try await login.value
+    XCTAssertEqual(token.access_token, "fresh-token", "旧探测不能把这次登录挤成过期")
+    XCTAssertEqual(service.token, "fresh-token")
   }
 
   /// 分页资源搜索直接调用 openSSE；401 同样要恢复会话，且只发一次搜索请求。
