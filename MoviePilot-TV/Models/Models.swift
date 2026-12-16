@@ -2201,6 +2201,16 @@ struct AddDownloadRequest: Codable {
   let anilistid: Int?
   let media_source: String?
   let media_id: String?
+  /// 用户已确认「无法识别也继续下载」时为 true。其余情况保持 nil，合成的编码器会整个省略
+  /// 这个键，旧版本后端和 v2 协议收到的请求体与改动前一致。
+  var allow_unrecognized: Bool? = nil
+
+  /// 确认后重发：其余字段原样保留，只补 `allow_unrecognized`。
+  func allowingUnrecognizedMedia() -> AddDownloadRequest {
+    var copy = self
+    copy.allow_unrecognized = true
+    return copy
+  }
 }
 
 /// 演职人员模型

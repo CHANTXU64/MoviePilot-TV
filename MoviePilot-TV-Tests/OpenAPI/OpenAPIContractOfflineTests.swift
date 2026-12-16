@@ -1120,6 +1120,23 @@ final class OpenAPIContractOfflineTests: XCTestCase {
     )
   }
 
+  func testDownloadAddUnrecognizedFieldsOnlyRegisteredFromBackendV3() throws {
+    // v2.15.6 没有 allow_unrecognized / requires_confirmation，契约不能无条件要求，
+    // 否则对 v2 后端做契约检查会误报缺失字段。
+    let legacy = try XCTUnwrap(
+      TVAPIContractCatalog.operations(backendVersion: "v2.15.6")
+        .first { $0.operationID == "POST /download/add" })
+    XCTAssertFalse(legacy.bodyFields.contains { $0.name == "allow_unrecognized" })
+    XCTAssertFalse(legacy.dependedResponseFields.contains { $0.name == "requires_confirmation" })
+
+    // 官方 v3.0.0 起两个字段都存在，从该版本起登记。
+    let modern = try XCTUnwrap(
+      TVAPIContractCatalog.operations(backendVersion: "v3.0.0")
+        .first { $0.operationID == "POST /download/add" })
+    XCTAssertTrue(modern.bodyFields.contains { $0.name == "allow_unrecognized" })
+    XCTAssertTrue(modern.dependedResponseFields.contains { $0.name == "requires_confirmation" })
+  }
+
   func testDownloadAddNestedSameNameFieldDoesNotInheritRootType() throws {
     let catalog = try downloadAddCatalog()
     let nestedDownloader = nullableSchema(type: "integer")
@@ -1657,7 +1674,8 @@ private func simpleGET() -> JSONValue {
 
 private func bodyOperation(
   properties: [String: JSONValue],
-  required: [String] = []
+  required: [String] = [],
+  responseProperties: [String: JSONValue] = [:]
 ) -> JSONValue {
   .object([
     "requestBody": .object([
@@ -1672,7 +1690,12 @@ private func bodyOperation(
         ])
       ]),
     ]),
-    "responses": successResponse(schema: .object(["type": .string("object")])),
+    "responses": successResponse(
+      schema: .object([
+        "type": .string("object"),
+        "properties": .object(responseProperties),
+      ])
+    ),
   ])
 }
 
@@ -1803,11 +1826,16 @@ private func downloadAddOperation(
     ]),
     "downloader": nullableSchema(type: "string"),
     "save_path": nullableSchema(type: "string"),
+    "allow_unrecognized": nullableSchema(type: "boolean"),
   ]
   for (name, schema) in extraRoot {
     properties[name] = schema
   }
-  return bodyOperation(properties: properties, required: rootRequired)
+  return bodyOperation(
+    properties: properties,
+    required: rootRequired,
+    responseProperties: ["requires_confirmation": nullableSchema(type: "boolean")]
+  )
 }
 
 private func unionResultGET(combinator: String, branches: [JSONValue]) -> JSONValue {

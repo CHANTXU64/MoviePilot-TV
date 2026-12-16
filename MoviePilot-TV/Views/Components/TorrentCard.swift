@@ -216,9 +216,7 @@ struct TorrentCard: View {
           }
         }
       ) {
-        AddDownloadSheet(torrent: torrent, media: media, meta: meta) {
-          showDownload = false
-        }
+        AddDownloadSheet(torrent: torrent, media: media, meta: meta)
       }
       .onReceive(
         NotificationCenter.default.publisher(

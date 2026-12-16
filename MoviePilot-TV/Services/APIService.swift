@@ -4849,8 +4849,10 @@ class APIService: ObservableObject {
   /// 添加下载任务
   /// - 对应前端: MoviePilot-Frontend/src/components/dialog/AddDownloadDialog.vue
   /// - 应用场景: 在资源搜索结果中选择特定条目后，将其推送到后端下载器执行下载。
+  /// - 识别失败时后端返回 `success: false` 且 `data.requires_confirmation = true`（v3.0.0 起，
+  ///   v2 没有这个字段），由调用方确认后带 `allow_unrecognized` 重发，与 Web 的确认流程一致。
   func addDownload(payload: AddDownloadRequest) async throws -> (
-    success: Bool, message: String?
+    success: Bool, message: String?, requiresConfirmation: Bool
   ) {
     let encoder = JSONEncoder()
     encoder.outputFormatting = .prettyPrinted
@@ -4859,7 +4861,44 @@ class APIService: ObservableObject {
     let endpoint = payload.media_in == nil ? "/download/add" : "/download/"
     let data = try await makeRequest(endpoint: endpoint, semantics: .mutation(method: "POST"), body: body)
 
-    return try decodeStrictActionResponseSync(from: data)
+    return try decodeAddDownloadResponseSync(from: data)
+  }
+
+  /// `/download/add` 除通用 envelope 外还要读 `data.requires_confirmation`：未识别资源只有
+  /// 用户确认后带 `allow_unrecognized` 重发才会真正受理。`success` / `message` 仍严格解码，
+  /// 畸形响应失败关闭；`data` 只用来判断是否要确认，缺失或形状不对按不需要确认处理。
+  nonisolated private func decodeAddDownloadResponseSync(from data: Data) throws -> (
+    success: Bool, message: String?, requiresConfirmation: Bool
+  ) {
+    struct Payload: Decodable {
+      let requires_confirmation: Bool?
+    }
+    struct Response: Decodable {
+      let success: Bool?
+      let message: String?
+      let message_i18n: String?
+      let data: Payload?
+
+      private enum CodingKeys: String, CodingKey {
+        case success, message, message_i18n, data
+      }
+
+      init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        success = try container.decodeIfPresent(Bool.self, forKey: .success)
+        message = try container.decodeIfPresent(String.self, forKey: .message)
+        message_i18n = try container.decodeIfPresent(String.self, forKey: .message_i18n)
+        data = try? container.decodeIfPresent(Payload.self, forKey: .data)
+      }
+    }
+    let response = try JSONDecoder().decode(Response.self, from: data)
+    let success = response.success ?? false
+    return (
+      success,
+      trimmedNonEmpty([response.message_i18n, response.message]),
+      // 只有明确的 success: false 才允许确认；缺字段或 null 属于畸形响应，按普通失败处理。
+      response.success == false && (response.data?.requires_confirmation ?? false)
+    )
   }
 
   /// 获取订阅的海报图片 URL

@@ -14,6 +14,8 @@
 
 单集试看入口最低要求 v3.2.10。试看依赖 MoviePilot PR 7505（`b8c3465de`）在复用季包时按目标追加选集并记录本次受理。官方在 2026-11-21 将 `v3.2.9` 标签从 `195747fae` 前移至 `b186df432`，早期安装的构建缺少修复，两种构建都报告 `v3.2.9`。按「新行为版本限制」，TV 从可区分的 `v3.2.10` 起显示入口。登记表与 v3.2.6、v3.2.7 核对记录里提到的单集试看 v3.2.6 门禁是原先的开放版本，已由本段取代。
 
+未识别资源「继续下载」自 MoviePilot v3.0.0 起（提交 `0069d04b1`，PR #6356，同时引入请求参数 `allow_unrecognized` 与响应字段 `requires_confirmation`）。TV 用 `BackendVersionGate.isAvailable(since: "v3.0.0")` 限制：可解析且不低于该版本才在添加下载面板弹确认，用户确认后再用 `allow_unrecognized` 重发；`v2.15.6`、更低版本、版本缺失或无法解析时不弹确认，失败仍按原样显示后端的「无法识别媒体信息」。
+
 ## 上游 OpenAPI 快照对比
 
 不用升级服务器、也不用起容器，就能看清上游某一版实际改了哪些接口和字段：`scripts/dump-upstream-openapi.py` 从 `../MoviePilot` 的 tag 里装配 FastAPI 应用（`create_app()` + `init_routers()`）后直接 dump `app.openapi()`。它覆盖 `/api/v1/openapi.json` 的静态路由部分，是服务器文档的**真子集**：运行期安装的插件路由（`/api/v1/plugin/*`）不在其中。因此生成快照不要和从服务器实抓的文档互相做基线，否则插件路由会整批报成移除路径。
