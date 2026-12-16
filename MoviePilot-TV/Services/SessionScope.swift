@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// 缓存里同时表示命中和未命中；不能直接用 `MediaMapping?`，否则未命中会被当成缓存缺失。
@@ -63,6 +64,20 @@ final class SessionScope {
         ? SessionCacheLifetime.settledSeasonEpisodes : SessionCacheLifetime.liveSeasonEpisodes
     })
   let subscriptionStatusCache = CoalescingCache<String, Bool>(ttl: 120, capacity: 100)
+  /// 长按菜单核实过的订阅。只用来显示下一次操作，不能用作删除目标。
+  struct MenuSubscription: Hashable {
+    let identity: MediaIdentity
+    let type: String?
+    let season: Int?
+
+    init?(_ media: MediaInfo) {
+      guard let identity = media.identity, media.canDirectlySubscribe else { return nil }
+      self.identity = identity
+      type = media.type
+      season = media.season
+    }
+  }
+  @Published var confirmedMenuSubscriptions = Set<MenuSubscription>()
   let subscriptionSnapshotCache = CoalescingCache<String, [Subscribe]>(
     ttl: 30,
     capacity: 1,
@@ -136,6 +151,7 @@ final class SessionScope {
 
   /// 订阅相关 mutation 后失效：订阅状态与订阅列表快照。
   func invalidateSubscriptionCaches() {
+    if !confirmedMenuSubscriptions.isEmpty { confirmedMenuSubscriptions.removeAll() }
     subscriptionStatusCache.invalidateAll()
     subscriptionSnapshotCache.invalidateAll()
   }

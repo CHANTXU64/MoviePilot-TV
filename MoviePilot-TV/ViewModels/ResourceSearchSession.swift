@@ -123,7 +123,7 @@ final class ResourceSearchSession: ObservableObject {
     return "没有符合当前筛选条件的资源，可以清除筛选。"
   }
   private var isSessionValid: Bool {
-    apiService.isSessionUnchanged(from: session) && apiService.canAccess(.search)
+    apiService.isSessionUnchanged(from: session) && apiService.accessPolicy.canSearchResources
   }
   private var settings: ResourceProjectionSettings {
     .init(filters: filterForm, sortField: sortField.rawValue, sortType: sortType.rawValue)
@@ -185,7 +185,7 @@ final class ResourceSearchSession: ObservableObject {
     ruleTask?.cancel()
     let hardID = SystemViewModel.currentSelectedHardFilterRuleId(apiService: apiService)
     let softID = SystemViewModel.currentSelectedSoftFilterRuleId(apiService: apiService)
-    let shouldFetch = apiService.canRequestSuperUserEndpoints && (hardID != nil || softID != nil)
+    let shouldFetch = apiService.accessPolicy.canReadRules && (hardID != nil || softID != nil)
     refreshRuleAvailability()
     rulePending = true
     let api = apiService
@@ -228,7 +228,10 @@ final class ResourceSearchSession: ObservableObject {
   }
 
   func refreshRuleAvailability() {
-    guard isSessionValid else { return }
+    guard isSessionValid, apiService.accessPolicy.canReadRules else {
+      canReapplyRules = false
+      return
+    }
     canReapplyRules = canReapplyRules || rulesBypassed
       || SystemViewModel.currentSelectedHardFilterRuleId(apiService: apiService) != nil
       || SystemViewModel.currentSelectedSoftFilterRuleId(apiService: apiService) != nil

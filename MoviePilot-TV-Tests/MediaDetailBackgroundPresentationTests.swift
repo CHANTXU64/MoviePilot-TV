@@ -153,7 +153,7 @@ private struct BackdropAnimationProbe: UIViewRepresentable {
 @MainActor
 final class MediaDetailEntryPlaceholderTests: XCTestCase {
   func testMediaLibraryUsesDecodedThumbnailEvenWhenTheDetailURLDiffers() throws {
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.6")
     let origin = "https://media.example.invalid/\(UUID().uuidString).jpg"
     let width = MediaCard.posterThumbnailMaxWidth(for: MediaCard.defaultPosterSize)
@@ -192,7 +192,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
   }
 
   func testMediaLibraryUsesDisplayedFallbackWhenServerThumbnailIsMissing() throws {
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     let coordinator = ImageNavigationCoordinator(apiService: service)
     coordinator.setStackForeground(true)
     defer { coordinator.retire() }
@@ -226,7 +226,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: settingKey)
       }
     }
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     XCTAssertTrue(service.supportsTMDBRecognitionReporting)
     let item = try JSONDecoder().decode(
@@ -253,7 +253,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
   }
 
   func testDecodedCardReusesItsWarmHeroThumbnail() throws {
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     let coordinator = ImageNavigationCoordinator(apiService: service)
     coordinator.setStackForeground(true)
     defer { coordinator.retire() }
@@ -273,7 +273,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
   }
 
   func testSubscriptionUsesDecodedCardBeforeDetailWithNoPosterPathLoads() async throws {
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     let coordinator = ImageNavigationCoordinator(apiService: service)
     coordinator.setStackForeground(true)
     defer { coordinator.retire() }
@@ -296,7 +296,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
   }
 
   func testDirectTargetUsesWarmEntryPosterBeforeTheFirstFrame() throws {
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     let coordinator = ImageNavigationCoordinator(apiService: service)
     defer { coordinator.retire() }
     let entryURL = temporaryPosterURL()
@@ -318,7 +318,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
   }
 
   func testColdHandoffUsesFinalPosterWithOriginalURLFallback() async throws {
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     let coordinator = ImageNavigationCoordinator(apiService: service)
     coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
     defer { coordinator.retire() }
@@ -366,7 +366,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
   }
 
   private func assertLateRemoteEntryPosterIsUsed(afterRestoringBackdrop: Bool) async throws {
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     let coordinator = ImageNavigationCoordinator(apiService: service)
     defer { coordinator.retire() }
     let entryURL = try XCTUnwrap(URL(string: "https://image.example.invalid/\(UUID().uuidString).jpg"))
@@ -414,7 +414,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
   }
 
   func testRefreshedBackdropCanFallBackAfterPreviousBackdropDisplayed() async throws {
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     let coordinator = ImageNavigationCoordinator(apiService: service)
     defer { coordinator.retire() }
     let media = MediaInfo(tmdb_id: 456, source: "themoviedb", title: "详情", type: "电影")
@@ -442,7 +442,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
   }
 
   func testRefreshedPosterCandidatesReplaceAnEarlierFallbackRequest() async throws {
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     let coordinator = ImageNavigationCoordinator(apiService: service)
     defer { coordinator.retire() }
     let media = MediaInfo(tmdb_id: 456, source: "themoviedb", title: "详情", type: "电影")
@@ -461,7 +461,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
   }
 
   func testTopShelfLocalPosterIsShownFromTheFirstFrame() throws {
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     let coordinator = ImageNavigationCoordinator(apiService: service)
     defer { coordinator.retire() }
     let url = try writePoster()
@@ -484,7 +484,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
   func testTopShelfShowsLocalEntryPosterAfterDetailReturnsNotFound() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(EntryDetailNotFoundURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(EntryDetailNotFoundURLProtocol.self) }
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     service.baseURLForTesting = "https://\(EntryDetailNotFoundURLProtocol.host)"
     service.tokenForTesting = "test-token"
     let coordinator = ImageNavigationCoordinator(apiService: service)
@@ -528,7 +528,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
       ImageDownloader.default.sessionConfiguration = oldConfiguration
     }
 
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     service.baseURLForTesting = "https://mp.example.invalid"
     service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.5")
     let initialConfiguration = service.imageConfigurationIdentity
@@ -581,7 +581,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
   }
 
   func testConfigurationChangeReResolvesEntryPosterForUpdatedImageCache() async throws {
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     service.baseURLForTesting = "https://mp.example.invalid"
     service.useImageCache = false
     let initialConfiguration = service.imageConfigurationIdentity
@@ -634,7 +634,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
   }
 
   func testConfigurationChangeBeforeFirstBackgroundUpdateReResolvesEntryPoster() async throws {
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     service.baseURLForTesting = "https://mp.example.invalid"
     let posterPath = "https://image.tmdb.org/t/p/original/\(UUID().uuidString).jpg"
     let cache = KingfisherManager.shared.cache
@@ -711,7 +711,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
       ImageDownloader.default.sessionConfiguration = oldConfiguration
     }
 
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     service.baseURLForTesting = "https://\(EntryPosterGateURLProtocol.host)"
     service.useImageCache = false
     let posterPath = "https://\(EntryPosterGateURLProtocol.host)/\(UUID().uuidString).png"
@@ -786,7 +786,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
       ImageDownloader.default.sessionConfiguration = oldConfiguration
     }
 
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     service.baseURLForTesting = "https://\(EntryPosterGateURLProtocol.host)"
     service.useImageCache = false
     let posterPath = "https://\(EntryPosterGateURLProtocol.host)/\(UUID().uuidString).png"
@@ -827,7 +827,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
   }
 
   func testMediaServerEntryPosterReResolvesWhenThumbnailSupportChanges() throws {
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     service.baseURLForTesting = "https://mp.example.invalid"
     let source = MediaDetailEntryPosterSource.mediaServer(
       image: "http://emby.local/poster.jpg", useCookies: true, cardPosterPixelWidth: 440)
@@ -842,7 +842,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
   }
 
   func testDeferredEntryPosterUsesMemoryCacheWhenMediaLoadStarts() throws {
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     let coordinator = ImageNavigationCoordinator(apiService: service)
     defer { coordinator.retire() }
     let remoteURL = try XCTUnwrap(URL(string: "https://image.example.invalid/\(UUID().uuidString).jpg"))
@@ -864,7 +864,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
   }
 
   func testPosterSourcesResolveAndDeduplicateEntryCandidates() throws {
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     service.baseURLForTesting = "https://mp.example.invalid"
     service.useImageCache = false
     let tmdbPath = "https://image.tmdb.org/t/p/original/\(UUID().uuidString).jpg"

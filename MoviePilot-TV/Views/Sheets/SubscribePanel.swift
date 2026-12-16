@@ -162,7 +162,7 @@ struct SubscribePanel: View {
 
   /// 出错原因：加载失败优先，其次是订阅时的失败。
   private var statusMessage: String? {
-    viewModel.loadErrorMessage ?? viewModel.errorMessage
+    viewModel.loadErrorMessage ?? viewModel.errorMessage ?? viewModel.filterGroupWarning
   }
 
   private var isBusy: Bool { isSaving || isReloading || viewModel.isLoading || viewModel.isReleasingEpisodeTrial }
@@ -201,10 +201,16 @@ struct SubscribePanel: View {
         }
       }
     }
-    guard viewModel.errorMessage != nil else { return nil }
+    if viewModel.errorMessage != nil {
+      return {
+        guard isContentVisible else { return }
+        onSubscribe()
+      }
+    }
+    guard viewModel.filterGroupWarning != nil else { return nil }
     return {
-      guard isContentVisible else { return }
-      onSubscribe()
+      guard isContentVisible, !isSaving else { return }
+      viewModel.retryFilterGroups()
     }
   }
 
@@ -270,6 +276,7 @@ struct SubscribePanel: View {
     case .quality, .resolution, .effect, .sites, .downloader, .savePath, .searchImdb, .keyword, .include,
       .exclude, .filterGroups, .customWords:
       SubscribeRuleFieldRow(field: field, subscribe: $viewModel.subscribe, options: ruleOptions)
+        .disabled(field == .filterGroups && !viewModel.canEditFilterGroups)
     }
   }
 

@@ -23,8 +23,7 @@ struct MediaSubscriptionModifier: ViewModifier {
           subscribe: subscribe,
           isNewSubscription: handler.sheetIsNewSubscription,
           onSave: { saved in
-            // 先按保存后的统一身份更新缓存；保存通知会继续校准活跃详情。
-            Self.updatePreloadedSubscription(afterSaving: saved)
+            handler.updatePreloadedSubscription(afterSaving: saved, requested: subscribe)
           }
         )
       }
@@ -54,17 +53,6 @@ struct MediaSubscriptionModifier: ViewModifier {
       } message: {
         Text(handler.unsubscribeConfirmationMessage ?? "")
       }
-  }
-
-  @discardableResult
-  static func updatePreloadedSubscription(afterSaving saved: Subscribe) -> Bool {
-    guard let mediaId = saved.apiMediaId,
-      let task = APIService.shared.mediaPreloader.findTask(byMediaId: mediaId)
-    else {
-      return false
-    }
-    task.isSubscribed = true
-    return true
   }
 }
 

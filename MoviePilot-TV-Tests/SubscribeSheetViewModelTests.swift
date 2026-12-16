@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import XCTest
 
@@ -570,6 +571,144 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     XCTAssertEqual(preloadTask.isSubscribed, true)
   }
 
+  func testMovieMenuWithoutDetailPreloadRechecksBeforeConfirmingCancellation() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let stub = SubscribeSheetURLProtocol.stub
+    await stub.reset()
+    let service = APIService.isolatedTestingInstance()
+    service.replaceSessionForTesting(
+      baseURL: "http://subscribe-sheet-tests.local", token: "member",
+      currentUser: Token(
+        access_token: "member", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": true, "subscribe": true],
+        features: ["discovery.explore": false, "subscribe.movie": false],
+        user_id: 34, user_name: "viewer", avatar: nil))
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    let media = MediaInfo(tmdb_id: 456, title: "已订阅的电影", type: "电影")
+    await stub.respond(
+      method: "GET", path: "/api/v1/subscribe/media/456",
+      json: #"{"id":701,"name":"已订阅的电影","type":"电影","tmdbid":456}"#)
+    let handler = SubscriptionHandler(apiService: service)
+    XCTAssertNil(service.mediaPreloader.preloadFocusedCandidateIfNeeded(for: media))
+    XCTAssertFalse(handler.isSubscribedForMenu(media))
+    handler.handleSubscribe(media, expectedSubscribed: handler.isSubscribedForMenu(media))
+    try await waitUntil("菜单提示状态变化") { handler.notificationSerial == 1 }
+    XCTAssertNil(handler.unsubscribeConfirmationMessage)
+    XCTAssertNil(handler.sheetSubscribe)
+    XCTAssertTrue(handler.isSubscribedForMenu(media))
+    XCTAssertFalse(handler.isSubscribedForMenu(MediaInfo(douban_id: "456", type: "电影")))
+    XCTAssertFalse(handler.isSubscribedForMenu(MediaInfo(tmdb_id: 456, type: "电影", season: 2)))
+
+    handler.handleSubscribe(media, expectedSubscribed: handler.isSubscribedForMenu(media))
+    try await waitUntil("复核后进入确认") { handler.unsubscribeConfirmationMessage != nil }
+    let beforeConfirmation = await stub.requestCount(method: "DELETE")
+    XCTAssertEqual(beforeConfirmation, 0)
+    handler.confirmUnsubscribe()
+    try await waitUntil("确认后更新菜单") { !handler.isSubscribedForMenu(media) }
+    let deletes = await stub.requestCount(method: "DELETE", path: "/api/v1/subscribe/701")
+    XCTAssertEqual(deletes, 1)
+    XCTAssertNil(service.mediaPreloader.peekTask(for: media))
+    let details = await stub.requestCount(method: "GET", path: "/api/v1/media/456")
+    XCTAssertEqual(details, 0)
+
+    handler.updatePreloadedSubscription(
+      afterSaving: Subscribe(id: 702, name: "已订阅的电影", type: "电影", tmdbid: 456))
+    XCTAssertTrue(handler.isSubscribedForMenu(media))
+    service.replaceSessionForTesting(
+      baseURL: service.baseURL, token: "other", currentUser: subscriberToken(userID: 35, accessToken: "other"))
+    XCTAssertFalse(handler.isSubscribedForMenu(media))
+  }
+
+  func testMissingMenuTypeCannotDeleteAllSubscriptionsForMediaID() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let stub = SubscribeSheetURLProtocol.stub
+    await stub.reset()
+    let service = APIService.isolatedTestingInstance()
+    service.replaceSessionForTesting(
+      baseURL: "http://subscribe-sheet-tests.local", token: "member",
+      currentUser: subscriberToken(userID: 34, accessToken: "member"))
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    await stub.respond(
+      method: "GET", path: "/api/v1/subscribe/media/456",
+      json: #"{"id":701,"name":"类型缺失","type":"电影","tmdbid":456}"#)
+    for type: String? in [nil, "  "] {
+      let item = MediaInfo(tmdb_id: 456, title: "类型缺失", type: type)
+      let handler = SubscriptionHandler(apiService: service)
+      for attempt in 1...2 {
+        handler.handleSubscribe(item, expectedSubscribed: handler.isSubscribedForMenu(item))
+        try await waitUntil("复查状态后给出反馈") {
+          handler.notificationSerial == attempt || handler.unsubscribeConfirmationMessage != nil
+        }
+        XCTAssertNil(handler.unsubscribeConfirmationMessage)
+        handler.confirmUnsubscribe()
+      }
+      XCTAssertTrue(handler.notificationMessage.contains("联系管理员"))
+    }
+    let deletes = await stub.requestCount(method: "DELETE")
+    XCTAssertEqual(deletes, 0)
+  }
+
+  func testMovieMenuObservesConvertedSubscriptionAndInvalidationAcrossHandlers() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let stub = SubscribeSheetURLProtocol.stub
+    await stub.reset()
+    let service = APIService.isolatedTestingInstance()
+    service.replaceSessionForTesting(
+      baseURL: "http://subscribe-sheet-tests.local", token: "member",
+      currentUser: Token(
+        access_token: "member", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": true, "subscribe": true],
+        features: ["discovery.explore": false, "subscribe.movie": false], user_id: 34,
+        user_name: "viewer", avatar: nil))
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    let movie = MediaInfo(douban_id: "456", title: "跨来源电影", type: "电影")
+    let converted = MediaInfo(tmdb_id: 123, title: "跨来源电影", type: "电影")
+    let handler = SubscriptionHandler(apiService: service)
+    let other = SubscriptionHandler(apiService: service)
+    await stub.respond(method: "GET", path: "/api/v1/subscribe/media/456", json: "{}")
+    handler.handleSubscribe(movie, expectedSubscribed: false)
+    try await waitUntil("原来源打开了订阅面板") { handler.sheetSubscribe != nil }
+    let request = try XCTUnwrap(handler.sheetSubscribe)
+    let serverRow = #"{"id":712,"name":"跨来源电影","type":"电影","tmdbid":123,"media_source":"tmdb","media_id":"123"}"#
+    for path in ["/api/v1/subscribe", "/api/v1/subscribe/"] {
+      await stub.respond(method: "POST", path: path, json: #"{"success":true,"data":{"id":712}}"#)
+    }
+    await stub.respond(method: "GET", path: "/api/v1/subscribe/712", json: serverRow)
+    let editor = SubscribeSheetViewModel(subscribe: request, isNewSubscription: true, apiService: service)
+    let loaded = await editor.loadData()
+    XCTAssertTrue(loaded)
+    await editor.filterGroupTask?.value
+    var updates = 0
+    let observation = other.objectWillChange.sink { updates += 1 }
+    defer { observation.cancel() }
+    let saved = await editor.save { saved in
+      handler.updatePreloadedSubscription(afterSaving: saved, requested: request)
+    }
+    XCTAssertTrue(saved)
+    XCTAssertTrue(other.isSubscribedForMenu(movie))
+    XCTAssertTrue(other.isSubscribedForMenu(converted))
+    XCTAssertFalse(other.isSubscribedForMenu(MediaInfo(tmdb_id: 456, type: "电影")))
+    XCTAssertGreaterThan(updates, 0)
+    XCTAssertNil(service.mediaPreloader.peekTask(for: movie))
+    await stub.respond(method: "GET", path: "/api/v1/subscribe/media/456", json: serverRow)
+    handler.handleSubscribe(movie, expectedSubscribed: handler.isSubscribedForMenu(movie))
+    try await waitUntil("原来源不能凭显示身份删除 TMDB 记录") { handler.notificationSerial > 0 }
+    XCTAssertNil(handler.unsubscribeConfirmationMessage)
+    XCTAssertEqual(handler.notificationType, .error)
+    XCTAssertTrue(handler.notificationMessage.contains("联系管理员"))
+    let prematureDeletes = await stub.requestCount(method: "DELETE")
+    XCTAssertEqual(prematureDeletes, 0)
+    let afterSaving = updates
+    let deleted = try await service.deleteSubscription(id: 712)
+    XCTAssertTrue(deleted)
+    XCTAssertGreaterThan(updates, afterSaving)
+    XCTAssertFalse(other.isSubscribedForMenu(movie))
+    XCTAssertFalse(other.isSubscribedForMenu(converted))
+  }
+
   func testSubscriptionHandlerDoesNotTurnDisplayedSubscribeIntoDelete() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
@@ -864,8 +1003,9 @@ final class SubscribeSheetViewModelTests: XCTestCase {
   }
 
   func testSavedSubscriptionUpdatesMatchingPreloadedTask() {
-    let preloader = APIService.shared.mediaPreloader
-    preloader.clearAll()
+    let service = APIService.detailTestingInstance()
+    let handler = SubscriptionHandler(apiService: service)
+    let preloader = service.mediaPreloader
     defer { preloader.clearAll() }
 
     let media = MediaInfo(
@@ -878,7 +1018,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
 
     XCTAssertNil(task.isSubscribed)
     XCTAssertTrue(
-      MediaSubscriptionModifier.updatePreloadedSubscription(
+      handler.updatePreloadedSubscription(
         afterSaving: Subscribe(
           name: "预加载同步",
           type: "电影",
@@ -1035,6 +1175,38 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     let didSave = await saveTask.value
     XCTAssertTrue(didSave)
     XCTAssertEqual(notifications.count(), 1)
+  }
+
+  func testSaveCallbackOnlyUpdatesMenuInTheSessionThatSaved() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let stub = SubscribeSheetURLProtocol.stub
+    let path = "/api/v1/subscribe/search/780"
+    for switchAccount in [false, true] {
+      let service = APIService.isolatedTestingInstance()
+      service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+      configureSubscriber(service)
+      let handler = SubscriptionHandler(apiService: service)
+      let media = MediaInfo(tmdb_id: 123_459, type: "电影")
+      let editor = SubscribeSheetViewModel(
+        subscribe: Subscribe(id: 780, name: "等待搜索完成", type: "电影", tmdbid: 123_459),
+        apiService: service)
+      await stub.reset()
+      await stub.suspend(path: path)
+      let save = Task {
+        await editor.save { saved in handler.updatePreloadedSubscription(afterSaving: saved) }
+      }
+      try await waitUntil("订阅已保存，正在搜索") { await stub.requestCount(method: "POST", path: path) == 1 }
+      XCTAssertTrue(editor.didWriteInLastSave)
+      if switchAccount {
+        service.replaceSessionForTesting(
+          baseURL: service.baseURL, token: "other", currentUser: subscriberToken(userID: 35, accessToken: "other"))
+      }
+      await stub.release(path: path)
+      let saved = await save.value
+      XCTAssertTrue(saved)
+      XCTAssertEqual(handler.isSubscribedForMenu(media), !switchAccount)
+    }
   }
 
   func testConcurrentSaveCallsSendOnlyOneMutationRequest() async throws {
@@ -1220,6 +1392,267 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     let deleteRequestCount = await SubscribeSheetURLProtocol.stub.requestCount(
       method: "DELETE", path: "/api/v1/subscribe/801")
     XCTAssertEqual(deleteRequestCount, 0)
+  }
+
+  func testMemberRuleGroupFailureKeepsExistingSelectionAndAllowsSavingOtherSettings() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+    configureSubscriber(service)
+    let stub = SubscribeSheetURLProtocol.stub
+    await stub.reset()
+    try await stub.storeEditableSubscription(
+      json: #"{"id":790,"name":"已有订阅","type":"电影","tmdbid":100,"filter_groups":["组二","组一"]}"#)
+    await stub.respond(method: "GET", path: "/api/v1/site/rss",
+      json: #"[{"id":1,"name":"站点一","is_active":true}]"#)
+    await stub.respond(method: "GET", path: "/api/v1/rule/groups", json: #"{"success":false,"message":"暂不可用"}"#)
+    let original = try await service.fetchSubscription(id: 790)
+    let editor = SubscribeSheetViewModel(subscribe: original, apiService: service)
+    let loaded = await editor.loadData()
+    await editor.filterGroupTask?.value
+    XCTAssertTrue(loaded)
+    XCTAssertNil(editor.loadErrorMessage)
+    XCTAssertNotNil(editor.filterGroupWarning)
+    XCTAssertFalse(editor.canEditFilterGroups)
+    XCTAssertEqual(editor.sites.map(\.id), [1])
+    editor.subscribe.include = "2160p"
+    let saved = await editor.save()
+    XCTAssertTrue(saved)
+    let updated = try await service.fetchSubscription(id: 790)
+    XCTAssertEqual(updated.filter_groups, ["组二", "组一"])
+    XCTAssertEqual(updated.include, "2160p")
+  }
+
+  func testRetryMemberRuleGroupsOnlyReloadsGroupsAndDoesNotRecreateSubscription() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+    configureSubscriber(service)
+    let stub = SubscribeSheetURLProtocol.stub
+    await stub.reset()
+    let endpoint = "/api/v1/rule/groups"
+    await stub.setRuleGroupStatus(500)
+    let editor = await prepareNewSubscription(id: 802, name: "新增订阅", tmdbID: 100, apiService: service)
+    XCTAssertNotNil(editor.filterGroupWarning)
+    editor.subscribe.include = "保留草稿"
+    await stub.setRuleGroupStatus(200)
+    editor.retryFilterGroups()
+    await editor.filterGroupTask?.value
+    XCTAssertNil(editor.filterGroupWarning)
+    XCTAssertTrue(editor.canEditFilterGroups)
+    XCTAssertEqual(editor.filterGroups.map(\.name), ["订阅规则"])
+    XCTAssertEqual(editor.subscribe.include, "保留草稿")
+    let posts = await postCount()
+    let groups = await stub.requestCount(method: "GET", path: endpoint)
+    let sites = await stub.requestCount(method: "GET", path: "/api/v1/site/rss")
+    XCTAssertEqual(posts, 1)
+    XCTAssertEqual(groups, 2)
+    XCTAssertEqual(sites, 1)
+    await editor.cancel()
+  }
+
+  func testRuleGroupRetrySurvivesRenewalButCannotCrossAccountRoundTrip() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let stub = SubscribeSheetURLProtocol.stub
+    let endpoint = "/api/v1/rule/groups"
+    for switchAway in [false, true] {
+      await stub.reset()
+      let service = APIService.isolatedTestingInstance()
+      let base = "http://subscribe-sheet-tests.local"
+      service.replaceSessionForTesting(
+        baseURL: base, token: "first", currentUser: subscriberToken(userID: 1, accessToken: "first"))
+      service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+      let editor = SubscribeSheetViewModel(
+        subscribe: Subscribe(id: 781, name: "电影", type: "电影", tmdbid: 100), apiService: service)
+      await stub.setRuleGroupStatus(500)
+      await editor.loadData()
+      await editor.filterGroupTask?.value
+      XCTAssertNotNil(editor.filterGroupWarning)
+      editor.subscribe.include = "保留草稿"
+      if switchAway {
+        service.replaceSessionForTesting(
+          baseURL: base, token: "other", currentUser: subscriberToken(userID: 2, accessToken: "other"))
+      }
+      service.replaceSessionForTesting(
+        baseURL: base, token: "renewed", currentUser: subscriberToken(userID: 1, accessToken: "renewed"))
+      service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+      await stub.setRuleGroupStatus(200)
+      editor.retryFilterGroups()
+      await editor.filterGroupTask?.value
+      let count = await stub.requestCount(method: "GET", path: endpoint)
+      XCTAssertEqual(count, switchAway ? 1 : 2)
+      XCTAssertEqual(editor.canEditFilterGroups, !switchAway)
+      XCTAssertEqual(editor.subscribe.include, "保留草稿")
+    }
+  }
+
+  func testPreparedSubscriptionRevalidatesPausedRowAfterRenewalBeforeResumeOrRollback() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let stub = SubscribeSheetURLProtocol.stub
+    for action in ["save", "cancel", "changed", "switchBack"] {
+      await stub.reset()
+      let service = APIService.isolatedTestingInstance()
+      let base = "http://subscribe-sheet-tests.local"
+      service.replaceSessionForTesting(
+        baseURL: base, token: "first", currentUser: subscriberToken(userID: 1, accessToken: "first"))
+      service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+      await stub.setRuleGroupStatus(500)
+      let editor = await prepareNewSubscription(id: 805, name: "换票", tmdbID: 8051, apiService: service)
+      XCTAssertNotNil(editor.filterGroupWarning)
+      if action == "switchBack" {
+        service.replaceSessionForTesting(
+          baseURL: base, token: "other", currentUser: subscriberToken(userID: 2, accessToken: "other"))
+      }
+      service.replaceSessionForTesting(
+        baseURL: base, token: "renewed", currentUser: subscriberToken(userID: 1, accessToken: "renewed"))
+      service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+      await stub.setRuleGroupStatus(200)
+      editor.retryFilterGroups()
+      await editor.filterGroupTask?.value
+      if action == "changed" {
+        await stub.respond(
+          method: "GET", path: "/api/v1/subscribe/805",
+          json: #"{"id":805,"name":"其他电影","type":"电影","tmdbid":8052,"state":"S"}"#)
+      }
+      if action != "cancel" {
+        let saved = await editor.save()
+        XCTAssertEqual(saved, action == "save", action)
+      }
+      await editor.cancel()
+      let status = await stub.requestQueries(method: "PUT", path: "/api/v1/subscribe/status/805")
+      XCTAssertEqual(status.compactMap { $0["state"] }, action == "save" ? ["S", "R"] : ["S"], action)
+      let deletes = await stub.requestCount(method: "DELETE", path: "/api/v1/subscribe/805")
+      let updates = await stub.requestCount(method: "PUT")
+      let posts = await postCount()
+      XCTAssertEqual(posts, 1)
+      XCTAssertEqual(deletes, action == "cancel" ? 1 : 0, action)
+      XCTAssertEqual(updates, action == "save" ? 3 : 1, action)
+    }
+  }
+
+  func testRuleGroupRenewalWhileLoadingKeepsRetryAvailable() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let base = "http://subscribe-sheet-tests.local"
+    service.replaceSessionForTesting(
+      baseURL: base, token: "first", currentUser: subscriberToken(userID: 1, accessToken: "first"))
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    let stub = SubscribeSheetURLProtocol.stub
+    await stub.reset()
+    let path = "/api/v1/rule/groups"
+    await stub.suspend(path: path)
+    let editor = SubscribeSheetViewModel(
+      subscribe: Subscribe(id: 781, name: "电影", type: "电影", tmdbid: 100), apiService: service)
+    await editor.loadData()
+    try await waitUntil("规则组请求已开始") { await stub.requestCount(method: "GET", path: path) == 1 }
+    let pending = try XCTUnwrap(editor.filterGroupTask)
+    service.replaceSessionForTesting(
+      baseURL: base, token: "renewed", currentUser: subscriberToken(userID: 1, accessToken: "renewed"))
+    await stub.release(path: path)
+    await pending.value
+    XCTAssertNotNil(editor.filterGroupWarning)
+    XCTAssertTrue(editor.filterGroups.isEmpty)
+    editor.retryFilterGroups()
+    await editor.filterGroupTask?.value
+    XCTAssertTrue(editor.canEditFilterGroups)
+    XCTAssertNil(editor.filterGroupWarning)
+    let count = await stub.requestCount(method: "GET", path: path)
+    XCTAssertEqual(count, 2)
+  }
+
+  func testPendingMemberRulesDoNotBlockFormRetryOrPublishAfterAccountSwitch() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+    configureSubscriber(service)
+    let stub = SubscribeSheetURLProtocol.stub
+    await stub.reset()
+    let path = "/api/v1/rule/groups"
+    await stub.suspend(path: path)
+    let editor = SubscribeSheetViewModel(
+      subscribe: Subscribe(id: 781, name: "电影", type: "电影", tmdbid: 100), apiService: service)
+    await stub.respond(method: "GET", path: "/api/v1/site/rss", json: #"{"success":false,"message":"站点暂不可用"}"#)
+    let first = await editor.loadData()
+    XCTAssertFalse(first)
+    XCTAssertTrue(editor.canRetryLoad)
+    await stub.respond(method: "GET", path: "/api/v1/site/rss", json: "[]")
+    var continued = false
+    let retry = Task { continued = await editor.reloadBeforeContinuing() }
+    try await waitUntil("规则组请求已开始") { await stub.requestCount(method: "GET", path: path) == 1 }
+    try await waitUntil("不等规则组就能继续保存") { continued }
+    XCTAssertFalse(editor.isLoading)
+    XCTAssertFalse(editor.canEditFilterGroups)
+    let pending = try XCTUnwrap(editor.filterGroupTask)
+    let saved = await editor.save()
+    XCTAssertTrue(saved)
+    service.replaceSessionForTesting(
+      baseURL: service.baseURL, token: "other", currentUser: subscriberToken(userID: 35, accessToken: "other"))
+    await stub.release(path: path)
+    await pending.value
+    await retry.value
+    XCTAssertNil(editor.filterGroupWarning)
+    XCTAssertTrue(editor.filterGroups.isEmpty)
+    XCTAssertFalse(editor.canEditFilterGroups)
+  }
+
+  func testCancelledRuleGroupLoadDoesNotBecomeRetryableFailure() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+    configureSubscriber(service)
+    let stub = SubscribeSheetURLProtocol.stub
+    await stub.reset()
+    let path = "/api/v1/rule/groups"
+    await stub.suspend(path: path)
+    let editor = SubscribeSheetViewModel(
+      subscribe: Subscribe(id: 781, name: "电影", type: "电影", tmdbid: 100), apiService: service)
+    await editor.loadData()
+    try await waitUntil("规则组请求已开始") { await stub.requestCount(method: "GET", path: path) == 1 }
+    let pending = try XCTUnwrap(editor.filterGroupTask)
+    await editor.cancel()
+    await stub.release(path: path)
+    await pending.value
+    XCTAssertTrue(pending.isCancelled)
+    XCTAssertNil(editor.filterGroupWarning)
+    XCTAssertNil(editor.loadErrorMessage)
+    XCTAssertFalse(editor.canEditFilterGroups)
+  }
+
+  func testLegacyMemberCanClearSavedGroupsWithoutQueryingGroupOptions() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+    configureSubscriber(service)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v2.15.6")
+    let stub = SubscribeSheetURLProtocol.stub
+    await stub.reset()
+    var subscription = Subscribe(id: 781, name: "旧订阅", type: "电影", tmdbid: 100)
+    subscription.filter_groups = ["原有规则"]
+    let editor = SubscribeSheetViewModel(subscribe: subscription, apiService: service)
+    await editor.loadData()
+    XCTAssertTrue(editor.canEditFilterGroups)
+    XCTAssertEqual(editor.subscribe.filter_groups, ["原有规则"])
+    editor.subscribe.filter_groups = SubscribeRuleChoices.filterGroups(
+      current: editor.subscribe.filter_groups, selected: [], optionOrder: editor.filterGroups.map(\.name))
+    XCTAssertEqual(editor.subscribe.filter_groups, [])
+    let saved = await editor.save()
+    XCTAssertTrue(saved)
+    var body = await stub.requestBody(method: "PUT", path: "/api/v1/subscribe")
+    if body == nil {
+      body = await stub.requestBody(method: "PUT", path: "/api/v1/subscribe/")
+    }
+    let update = try JSONSerialization.jsonObject(with: XCTUnwrap(body)) as? [String: Any]
+    XCTAssertEqual(update?["filter_groups"] as? [String], [])
+    let queries = await stub.requestCount(method: "GET", path: "/api/v1/rule/groups")
+    XCTAssertEqual(queries, 0)
   }
 
   func testLoadDataSkipsFilterGroupsForStandardUserWithSubscribePermission() async throws {
@@ -2986,6 +3419,29 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     }
   }
 
+  func testRenewalWhileSaveIsInFlightDoesNotReclaimOrDeleteNewSubscription() async throws {
+    let (editor, service, cleanup) = await prepareRetryCase(id: 806, name: "换票中保存", tmdbID: 8061)
+    defer { cleanup() }
+    let stub = SubscribeSheetURLProtocol.stub
+    let path = "/api/v1/subscribe"
+    let owner = service.sessionScope
+    await stub.suspend(method: "PUT", path: path)
+    let save = Task { await editor.save() }
+    try await waitUntil("保存请求已发送") { await stub.requestCount(method: "PUT", path: path) == 1 }
+    let renewed = try XCTUnwrap(service.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("new"))
+    service.replaceSessionForTesting(baseURL: service.baseURL, token: "new", currentUser: renewed)
+    await stub.release(path: path)
+    let saved = await save.value
+    XCTAssertFalse(saved)
+    XCTAssertTrue(service.sessionScope === owner)
+    let beforeDismiss = await stub.totalRequestCount()
+    await editor.cancel()
+    let afterDismiss = await stub.totalRequestCount()
+    let deletes = await stub.requestCount(method: "DELETE")
+    XCTAssertEqual(afterDismiss, beforeDismiss)
+    XCTAssertEqual(deletes, 0)
+  }
+
   func testUnconfirmedSavePreservesNewSubscriptionOnDismiss() async throws {
     let (model, _, cleanup) = await prepareRetryCase(id: 798, name: "保存待核对", tmdbID: 123478, expectsRedirect: true)
     defer { cleanup() }
@@ -3053,6 +3509,160 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     XCTAssertEqual(saveCount, 0)
     XCTAssertEqual(resumeCount, 0)
     XCTAssertEqual(searchCount, 1)
+  }
+
+  func testRenewalDuringActivationKeepsRetryAndAcceptsServerDerivedFields() async throws {
+    let (editor, service, cleanup) = await prepareRetryCase(id: 807, name: "补启用", tmdbID: 8071)
+    defer { cleanup() }
+    let stub = SubscribeSheetURLProtocol.stub
+    await stub.reset()
+    editor.mediaCategoryText = "电影/动作"
+    let activate = "/api/v1/subscribe/status/807"
+    await stub.suspend(method: "PUT", path: activate)
+    let save = Task { await editor.save() }
+    try await waitUntil("已保存，正在启用") { await stub.requestCount(method: "PUT", path: activate) == 1 }
+    XCTAssertTrue(editor.isSaved)
+    let renewed = try XCTUnwrap(service.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("new"))
+    service.replaceSessionForTesting(baseURL: service.baseURL, token: "new", currentUser: renewed)
+    await stub.release(path: activate)
+    let persisted = await save.value
+    XCTAssertTrue(persisted)
+    XCTAssertTrue(editor.errorMessage?.contains("启用") == true, "启用未确认时面板应留在可重试状态")
+    let beforeRetry = await stub.requestCount(method: "PUT", path: activate)
+    XCTAssertEqual(beforeRetry, 1)
+    let searches = await stub.requestCount(method: "POST")
+    XCTAssertEqual(searches, 0)
+    await stub.respond(method: "GET", path: "/api/v1/subscribe/807", json: #"""
+      {"id":807,"name":"补启用","type":"电影","tmdbid":8071,"state":"S",
+       "media_category":"电影/动作","media_category_id":"action","last_update":"2026-12-16 10:01:00"}
+      """#)
+    let retried = await editor.save()
+    XCTAssertTrue(retried)
+    XCTAssertNil(editor.errorMessage)
+    XCTAssertFalse(editor.didWriteInLastSave)
+    let reads = await stub.requestCount(method: "GET", path: "/api/v1/subscribe/807")
+    let writes = await stub.requestCount(method: "PUT", path: "/api/v1/subscribe")
+    let statuses = await stub.requestQueries(method: "PUT", path: activate)
+    let afterRetry = await stub.requestCount(method: "POST", path: "/api/v1/subscribe/search/807")
+    XCTAssertEqual(reads, 1)
+    XCTAssertEqual(writes, 1)
+    XCTAssertEqual(statuses.compactMap { $0["state"] }, ["R", "R"])
+    XCTAssertEqual(afterRetry, 1)
+  }
+
+  func testResumeAfterRenewalRejectsChangedTargetAndDoesNotRewriteDraft() async throws {
+    let (editor, service, cleanup) = await prepareRetryCase(id: 808, name: "保留暂停", tmdbID: 8081)
+    defer { cleanup() }
+    let stub = SubscribeSheetURLProtocol.stub
+    await stub.reset()
+    await stub.respond(method: "PUT", path: "/api/v1/subscribe/status/808", json: #"{"success":false}"#)
+    _ = await editor.save()
+    XCTAssertTrue(editor.isSaved)
+    XCTAssertNotNil(editor.errorMessage)
+    let renewed = try XCTUnwrap(service.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("new"))
+    service.replaceSessionForTesting(baseURL: service.baseURL, token: "new", currentUser: renewed)
+    await stub.reset()
+    for row in [
+      #"{"id":808,"type":"电影","tmdbid":8081,"media_source":"douban","media_id":"8081","state":"S"}"#,
+      #"{"id":808,"type":"电影","tmdbid":8081,"season":2,"state":"S"}"#,
+      #"{"id":808,"type":"电影","tmdbid":8081,"username":"other","state":"S"}"#,
+      #"{"id":808,"type":"电影","tmdbid":8081,"episode_group":"other","state":"S"}"#,
+      #"{"id":808,"type":"电影","tmdbid":8081,"state":"P"}"#,
+      #"{"id":808,"type":"电视剧","tmdbid":8081,"state":"S"}"#,
+    ] {
+      await stub.respond(method: "GET", path: "/api/v1/subscribe/808", json: row)
+      let result = await editor.save()
+      XCTAssertFalse(result)
+      XCTAssertTrue(editor.errorMessage?.contains("未重新启用") == true)
+    }
+    editor.subscribe.include = "准备继续改写"
+    await stub.respond(method: "GET", path: "/api/v1/subscribe/808",
+      json: #"{"id":808,"name":"保留暂停","type":"电影","tmdbid":8081,"state":"S","include":"他处修改"}"#)
+    let rewritten = await editor.save()
+    XCTAssertFalse(rewritten)
+    await editor.cancel()
+    let writes = await stub.requestCount(method: "PUT")
+    let searches = await stub.requestCount(method: "POST")
+    let deletes = await stub.requestCount(method: "DELETE")
+    XCTAssertEqual(writes + searches + deletes, 0)
+  }
+
+  func testRetryingActivationDoesNotAuthorizeLaterFullWriteOverRemoteChanges() async throws {
+    let (editor, service, cleanup) = await prepareRetryCase(id: 810, name: "跨设备", tmdbID: 8101)
+    defer { cleanup() }
+    let stub = SubscribeSheetURLProtocol.stub
+    await stub.reset()
+    service.settings = GlobalSettings(BACKEND_VERSION: "v2.15.6")
+    let status = "/api/v1/subscribe/status/810"
+    await stub.respond(method: "PUT", path: status, json: #"{"success":false}"#)
+    _ = await editor.save()
+    XCTAssertTrue(editor.isSaved)
+    let renewed = try XCTUnwrap(service.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("new"))
+    service.replaceSessionForTesting(baseURL: service.baseURL, token: "new", currentUser: renewed)
+    let path = "/api/v1/subscribe/810"
+    await stub.respond(method: "GET", path: path,
+      json: #"{"id":810,"name":"跨设备","type":"电影","tmdbid":8101,"state":"S","include":"另一台设备"}"#)
+    let retry = await editor.save()
+    XCTAssertTrue(retry)
+    XCTAssertNotNil(editor.errorMessage)
+    let attempts = await stub.requestCount(method: "PUT", path: status)
+    XCTAssertEqual(attempts, 2)
+    editor.subscribe.exclude = "新草稿"
+    let updated = await editor.save()
+    XCTAssertFalse(updated)
+    let reads = await stub.requestCount(method: "GET", path: path)
+    let writes = await stub.requestCount(method: "PUT", path: "/api/v1/subscribe")
+    XCTAssertEqual(reads, 2, "仅补启用时核对过身份，改写仍须核对完整记录")
+    XCTAssertEqual(writes, 1, "v2 整条写入不能覆盖其他设备的修改")
+  }
+
+  func testEditAfterRenewedActivationAndSearchFailureRecognizesConfirmedRunningState() async throws {
+    let (editor, service, cleanup) = await prepareRetryCase(id: 811, name: "启用后修改", tmdbID: 8111)
+    defer { cleanup() }
+    let stub = SubscribeSheetURLProtocol.stub
+    await stub.reset()
+    let status = "/api/v1/subscribe/status/811"
+    await stub.respond(method: "PUT", path: status, json: #"{"success":false}"#)
+    _ = await editor.save()
+    let renewed = try XCTUnwrap(service.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("new"))
+    service.replaceSessionForTesting(baseURL: service.baseURL, token: "new", currentUser: renewed)
+    let path = "/api/v1/subscribe/811"
+    await stub.respond(method: "GET", path: path,
+      json: #"{"id":811,"name":"启用后修改","type":"电影","tmdbid":8111,"state":"S"}"#)
+    await stub.respond(method: "PUT", path: status, json: #"{"success":true}"#)
+    await stub.fail(path: "/api/v1/subscribe/search/811")
+    _ = await editor.save()
+    XCTAssertTrue(editor.errorMessage?.contains("搜索") == true)
+    await stub.reset()
+    await stub.respond(method: "GET", path: path,
+      json: #"{"id":811,"name":"启用后修改","type":"电影","tmdbid":8111,"state":"R"}"#)
+    editor.subscribe.exclude = "新草稿"
+    let updated = await editor.save()
+    XCTAssertTrue(updated)
+    XCTAssertNil(editor.errorMessage)
+    let reads = await stub.requestCount(method: "GET", path: path)
+    let writes = await stub.requestCount(method: "PUT", path: "/api/v1/subscribe")
+    let activations = await stub.requestCount(method: "PUT", path: status)
+    XCTAssertEqual(reads, 1)
+    XCTAssertEqual(writes, 1)
+    XCTAssertEqual(activations, 0)
+  }
+
+  func testRollbackAfterRenewalStillChecksEntirePausedRow() async throws {
+    let (editor, service, cleanup) = await prepareRetryCase(id: 809, name: "保留他处修改", tmdbID: 8091)
+    defer { cleanup() }
+    let stub = SubscribeSheetURLProtocol.stub
+    await stub.reset()
+    let renewed = try XCTUnwrap(service.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("new"))
+    service.replaceSessionForTesting(baseURL: service.baseURL, token: "new", currentUser: renewed)
+    let path = "/api/v1/subscribe/809"
+    await stub.respond(method: "GET", path: path,
+      json: #"{"id":809,"name":"保留他处修改","type":"电影","tmdbid":8091,"state":"S","include":"其他设备设置"}"#)
+    await editor.cancel()
+    let reads = await stub.requestCount(method: "GET", path: path)
+    let deletes = await stub.requestCount(method: "DELETE")
+    XCTAssertEqual(reads, 1)
+    XCTAssertEqual(deletes, 0)
   }
 
   func testRetryAfterResumeFailureResumesWithoutSavingAgain() async throws {
@@ -3246,6 +3856,8 @@ final class SubscribeSheetViewModelTests: XCTestCase {
       apiService: apiService
     )
     let loaded = await viewModel.loadData()
+    // 调用方会重置请求记录，先等独立加载的规则组选项读取完毕。
+    await viewModel.filterGroupTask?.value
     XCTAssertTrue(loaded)
     XCTAssertEqual(viewModel.subscribe.id, id)
     XCTAssertNil(viewModel.loadErrorMessage)
@@ -3480,6 +4092,11 @@ private actor SubscribeSheetURLProtocolStub {
   private var redirectedWrite: String?
   private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
   private var editableSubscription: [String: Any]?
+  private var ruleGroupStatus = 200
+
+  func setRuleGroupStatus(_ status: Int) {
+    ruleGroupStatus = status
+  }
 
   func reset() {
     requestCounts.removeAll()
@@ -3493,6 +4110,7 @@ private actor SubscribeSheetURLProtocolStub {
     redirectsSave = false
     redirectedWrite = nil
     editableSubscription = nil
+    ruleGroupStatus = 200
     let pendingWaiters = waiters.values.flatMap { $0 }
     waiters.removeAll()
     pendingWaiters.forEach { $0.resume() }
@@ -3650,6 +4268,8 @@ private actor SubscribeSheetURLProtocolStub {
         data = #"[]"#.data(using: .utf8)!
       case ("GET", "/api/v1/system/setting/public/Directories"):
         data = #"{"value":[]}"#.data(using: .utf8)!
+      case ("GET", "/api/v1/rule/groups"):
+        data = Data(#"{"success":true,"data":{"rule_groups":[{"name":"订阅规则"}]}}"#.utf8)
       case ("GET", "/api/v1/system/setting/UserFilterRuleGroups"):
         data = #"{"value":[{"name":"普通规则组"}]}"#.data(using: .utf8)!
       case ("GET", "/api/v1/subscribe/"), ("GET", "/api/v1/subscribe"):
@@ -3669,7 +4289,7 @@ private actor SubscribeSheetURLProtocolStub {
 
     let response = HTTPURLResponse(
       url: request.url!,
-      statusCode: 200,
+      statusCode: path == "/api/v1/rule/groups" ? ruleGroupStatus : 200,
       httpVersion: nil,
       headerFields: ["Content-Type": "application/json"]
     )!

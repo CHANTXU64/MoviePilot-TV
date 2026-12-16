@@ -28,14 +28,19 @@ final class PermissionVisibleEntryTests: XCTestCase {
 
     XCTAssertTrue(
       source.contains(
-        "if canSubscribeMedia, !item.isCollection, item.type != \"音乐\", let share = item.subscribeShare"
+        "if APIService.shared.accessPolicy.canViewShares, !item.isCollection, item.type != \"音乐\", let share = item.subscribeShare"
       ),
-      "长按菜单“复用订阅”必须同时在 subscribe 权限、合集门和音乐门之后。"
+      "长按菜单“复用订阅”只对有订阅分享权限的非合集、非音乐条目显示。"
     )
     XCTAssertTrue(source.contains("if !item.isCollection {"), "合集不应显示订阅或搜索入口。")
+    let gate = try XCTUnwrap(source.range(of: "if canSubscribeMedia, item.type != \"音乐\" {"))
+    let end = try XCTUnwrap(source[gate.upperBound...].range(of: "\n      }"))
     XCTAssertTrue(
-      source.contains("if canSubscribeMedia, item.type != \"音乐\" {\n        Button"),
-      "长按菜单“订阅/分季订阅”必须在 subscribe 权限门之后。"
+      containsTokensInOrder(source[gate.upperBound..<end.lowerBound], [
+        "let subscribed = subscriptionHandler.isSubscribedForMenu(subscribeItem)",
+        "Button {", "subscriptionHandler.handleSubscribe(", "expectedSubscribed: subscribed",
+      ]),
+      "订阅菜单应在权限判断内读取状态，并将显示时的意图交给订阅处理器。"
     )
     XCTAssertTrue(
       source.contains("if canSearchResources {\n        Button"),
@@ -46,10 +51,10 @@ final class PermissionVisibleEntryTests: XCTestCase {
   func testHomeRecentMediaSearchEntryRequiresSearchPermissionInSource() throws {
     let source = try permissionBehaviorSource("MoviePilot-TV/Views/Pages/HomeView.swift")
     // 「最近添加」和「继续观看」共用这个菜单组件。门必须紧贴按钮：只查「按钮之前某处出现过
-    // canAccess(.search)」会被组件自己的计算属性定义满足，删掉门也照样通过。
+    // accessPolicy.canSearchResources」会被组件自己的计算属性定义满足，删掉门也照样通过。
     XCTAssertTrue(
       source.contains(
-        "private var canSearchResources: Bool {\n    APIService.shared.canAccess(.search)\n  }"),
+        "private var canSearchResources: Bool {\n    APIService.shared.accessPolicy.canSearchResources\n  }"),
       "首页媒体卡菜单的搜索门必须来自 search 权限。"
     )
     XCTAssertTrue(
@@ -66,7 +71,7 @@ final class PermissionVisibleEntryTests: XCTestCase {
       "详情页 Header 的订阅/分季订阅按钮必须在 subscribe 权限门之后。"
     )
     XCTAssertTrue(
-      source.contains("apiService.canAccess(.subscribe) && !viewModel.detail.isCollection"),
+      source.contains("apiService.accessPolicy.canSubscribe && !viewModel.detail.isCollection"),
       "合集详情不应显示订阅入口。"
     )
     XCTAssertTrue(
@@ -106,20 +111,20 @@ final class PermissionVisibleEntryTests: XCTestCase {
     )
   }
 
-  func testTorrentDownloadEntryRequiresSearchPermissionInSource() throws {
+  func testTorrentDownloadEntryUsesDownloadPolicyInSource() throws {
     let source = try permissionBehaviorSource("MoviePilot-TV/Views/Components/TorrentCard.swift")
 
     XCTAssertTrue(
-      source.contains("apiService.canAccess(.search)"),
-      "种子下载入口必须基于 search 权限计算可用状态。"
+      source.contains("apiService.accessPolicy.canAddDownload"),
+      "种子下载入口必须基于添加下载权限计算可用状态。"
     )
     XCTAssertTrue(
       source.contains(".contextMenu {\n        if canAddDownload {"),
-      "种子卡片长按菜单“下载”必须在 search 权限门之后。"
+      "种子卡片长按菜单只在有添加下载权限时显示“下载”。"
     )
     XCTAssertTrue(
       source.contains(".onTapGesture {\n        guard canAddDownload else { return }"),
-      "种子卡片点击打开下载弹窗前必须再次检查 search 权限。"
+      "种子卡片点击打开下载弹窗前必须再次检查添加下载权限。"
     )
   }
 }

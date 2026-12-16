@@ -489,13 +489,13 @@ private struct MediaSectionView: View {
     .contextMenu {
       // 按下打开的那一种不再重复列出；有详情页的不在这里直接播放，播放从详情页开始。
       // 跳转媒体服务器 App 只在不能应用内播放时发生，这时没有「直接播放」可选，只给详情。
-      if opensApp {
+      if opensApp && navigationCoordinator.canViewDetails {
         Button {
           openDetail(item, server: server, origin: origin)
         } label: {
           Label("详情", systemImage: AppSymbol.details)
         }
-      } else if canOpenMediaLibrary(item) {
+      } else if !opensApp && canOpenMediaLibrary(item) {
         Button {
           openMediaItem(item)
         } label: {
@@ -542,7 +542,7 @@ private struct MediaSectionView: View {
     .compositingGroup()
     .contextMenu {
       // 按下做的那一种不再重复列出。
-      if action != .detail {
+      if action != .detail && navigationCoordinator.canViewDetails {
         Button {
           openDetail(item, server: server, origin: origin)
         } label: {
@@ -684,7 +684,7 @@ private struct MediaServerSearchMenuItems: View {
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
 
   private var canSearchResources: Bool {
-    APIService.shared.canAccess(.search)
+    APIService.shared.accessPolicy.canSearchResources
   }
 
   var body: some View {
@@ -694,7 +694,7 @@ private struct MediaServerSearchMenuItems: View {
         let actionSource = MediaActionSource(
           coordinator: navigationCoordinator, token: navigationSource)
         Task {
-          guard APIService.shared.canAccess(.search), actionSource.isCurrent else { return }
+          guard APIService.shared.accessPolicy.canSearchResources, actionSource.isCurrent else { return }
           let sessionSnapshot = APIService.shared.sessionSnapshot()
           // 识别进度只在外部身份查询和 TMDB 识别期间显示；拿到目标后立刻结束，不覆盖后续站点接口耗时。
           // 识别不出来会退回按标题搜索，动作照样完成，所以这里不弹「未识别到此媒体的TMDB信息」：

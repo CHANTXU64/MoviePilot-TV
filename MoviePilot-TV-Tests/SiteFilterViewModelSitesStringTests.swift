@@ -5,7 +5,7 @@ import XCTest
 /// F-209：选「全部站点」（空选择）且站点列表权威时显式发送全部启用站点 ID，
 /// 不再发 nil 让后端回退「搜索站点范围」默认子集。
 /// 具体选择保持原样；列表未加载、非权威或启用站点为空时降级为 nil（回退后端默认）。
-/// F-210：availableSites 仅在拿到权威域（/site/）时用于裁剪选择；降级为订阅域（/site/rss）时不做交集，
+/// F-210：只有全量配置可以裁剪选择，搜索选项和 RSS 子集不能做交集，
 /// 避免把用户已保存的合法站点永久删掉。
 @MainActor
 final class SiteFilterViewModelSitesStringTests: XCTestCase {
@@ -22,12 +22,10 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
 
   private func makeViewModel(
     available: [Site],
-    authoritative: Bool = true
+    range: SearchSiteScope.Range = .all
   ) -> SiteFilterViewModel {
     let viewModel = SiteFilterViewModel(apiService: .shared)
-    viewModel.availableSites = available
-    viewModel.hasLoadedSites = true
-    viewModel.loadedSitesAuthoritative = authoritative
+    viewModel.siteScope = SearchSiteScope(sites: available, range: range)
     return viewModel
   }
 
@@ -68,7 +66,7 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
   func testEmptySelectionNonAuthoritativeSubsetReturnsNil() {
     let viewModel = makeViewModel(
       available: [makeSite(id: 1, isActive: true)],
-      authoritative: false
+      range: .subscription
     )
     viewModel.selectedSites = []
 
@@ -77,7 +75,7 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
 
   func testEmptySelectionBeforeSitesLoadReturnsNil() {
     let viewModel = makeViewModel(available: [makeSite(id: 1, isActive: true)])
-    viewModel.hasLoadedSites = false
+    viewModel.siteScope = .unavailable
     viewModel.selectedSites = []
 
     XCTAssertNil(viewModel.sitesString)
@@ -115,8 +113,7 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
       makeSite(id: 1, isActive: true),
       makeSite(id: 2, isActive: true),
     ])
-    viewModel.hasLoadedSites = true
-    viewModel.loadedSitesAuthoritative = true
+    viewModel.siteScope.range = .all
     viewModel.selectedSites = [5, 1]
     viewModel.normalizeSelectedSites()
     XCTAssertEqual(viewModel.selectedSites, [1])
@@ -127,8 +124,7 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
       makeSite(id: 1, isActive: true),
       makeSite(id: 2, isActive: true),
     ])
-    viewModel.hasLoadedSites = true
-    viewModel.loadedSitesAuthoritative = false
+    viewModel.siteScope.range = .subscription
     viewModel.selectedSites = [5]
     viewModel.normalizeSelectedSites()
     XCTAssertEqual(viewModel.selectedSites, [5])
@@ -188,12 +184,12 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
     let (viewModel, settings) = try makeDefaultedViewModel()
     settings.defaultSearchSites = [1, 9]
     settings.defaultSubtitleSearchSites = [2, 9]
-    viewModel.loadedSitesAuthoritative = false
+    viewModel.siteScope.range = .subscription
     viewModel.normalizeSelectedSites()
     XCTAssertEqual(viewModel.sitesString(for: .resource), "1,9")
     XCTAssertEqual(viewModel.sitesString(for: .subtitle), "2,9")
 
-    viewModel.loadedSitesAuthoritative = true
+    viewModel.siteScope.range = .all
     viewModel.normalizeSelectedSites()
     XCTAssertEqual(viewModel.sitesString(for: .resource), "1")
     XCTAssertEqual(viewModel.sitesString(for: .subtitle), "2")
@@ -208,8 +204,7 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
       makeSite(id: 1, isActive: true),
       makeSite(id: 2, isActive: true),
     ])
-    viewModel.hasLoadedSites = false
-    viewModel.loadedSitesAuthoritative = false
+    viewModel.siteScope = .unavailable
     viewModel.selectedSites = [9]
     viewModel.normalizeSelectedSites()
     XCTAssertEqual(viewModel.selectedSites, [9])
@@ -234,9 +229,8 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
       }
     }
     let viewModel = SiteFilterViewModel(apiService: api)
-    viewModel.availableSites = [makeSite(id: 1, isActive: true), makeSite(id: 2, isActive: true)]
-    viewModel.hasLoadedSites = true
-    viewModel.loadedSitesAuthoritative = true
+    viewModel.siteScope.sites = [makeSite(id: 1, isActive: true), makeSite(id: 2, isActive: true)]
+    viewModel.siteScope.range = .all
     return (viewModel, SystemViewModel(apiService: api))
   }
 }

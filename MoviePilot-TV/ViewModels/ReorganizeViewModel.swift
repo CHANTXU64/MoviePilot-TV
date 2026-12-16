@@ -121,6 +121,15 @@ class ReorganizeViewModel: ObservableObject {
     return !logIds.isEmpty
   }
 
+  private var canTransfer: Bool {
+    // 批量提交拆成逐条请求，单条则以实际发送的表单为准。
+    let access = apiService.accessPolicy
+    if logIds.count > 1 {
+      return logIds.allSatisfy { access.canTransfer(fromHistory: $0 != 0) }
+    }
+    return access.canTransfer(fromHistory: form.logid != 0)
+  }
+
   var isMediaIdValid: Bool {
     mediaSource.isValidManualId(mediaId)
   }
@@ -461,7 +470,7 @@ class ReorganizeViewModel: ObservableObject {
   }
 
   func loadConfig() async {
-    guard apiService.canAccess(.manage) else {
+    guard canTransfer else {
       clearLoadedConfig()
       isLoading = false
       return
@@ -475,8 +484,7 @@ class ReorganizeViewModel: ObservableObject {
       async let storagesTask = apiService.fetchStorages()
 
       let (loadedDirectories, loadedStorages) = try await (dirsTask, storagesTask)
-      guard apiService.isSessionUnchanged(from: sessionSnapshot),
-        apiService.canAccess(.manage)
+      guard apiService.isSessionUnchanged(from: sessionSnapshot), canTransfer
       else {
         clearLoadedConfig()
         return
@@ -509,9 +517,8 @@ class ReorganizeViewModel: ObservableObject {
     guard !isSubmitting else { return false }
     // 预览和整理不同时进行：整理成功会关闭面板，迟到的预览结果没有地方显示。
     guard !isPreviewing else { return false }
-    guard sourceSession.map({ apiService.isSessionUnchanged(from: $0) }) ?? true,
-      apiService.canAccess(.manage)
-    else { return false }
+    let snapshot = sourceSession ?? apiService.sessionSnapshot()
+    guard apiService.isSessionUnchanged(from: snapshot), canTransfer else { return false }
     errorMessage = nil
     mutationRetryMessage = nil
     if blockedTransferTypeMessage() != nil {
@@ -531,8 +538,7 @@ class ReorganizeViewModel: ObservableObject {
         return false
       }
 
-      let snapshot = sourceSession ?? apiService.sessionSnapshot()
-      guard apiService.isSessionUnchanged(from: snapshot) else {
+      guard apiService.isSessionUnchanged(from: snapshot), canTransfer else {
         throw CancellationError()
       }
       var failureMessages: [String] = []
@@ -588,7 +594,7 @@ class ReorganizeViewModel: ObservableObject {
   @discardableResult
   func preview() async -> ReorganizePreviewOutcome {
     guard !isPreviewing, !isSubmitting else { return .notGenerated }
-    guard apiService.canAccess(.manage) else { return .notGenerated }
+    guard canTransfer else { return .notGenerated }
     errorMessage = nil
     if blockedTransferTypeMessage() != nil {
       return .notGenerated

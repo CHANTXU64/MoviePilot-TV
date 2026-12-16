@@ -1,6 +1,20 @@
 import SwiftUI
 import Combine
 
+extension Notification.Name {
+  static let detailAccessDenied = Notification.Name("detailAccessDenied")
+}
+
+extension APIService {
+  func requireDetailAccess() -> Bool {
+    guard accessPolicy.canViewDetails else {
+      NotificationCenter.default.post(name: .detailAccessDenied, object: self)
+      return false
+    }
+    return true
+  }
+}
+
 enum NotificationType {
   case info
   case success
@@ -47,6 +61,10 @@ class NotificationManager: ObservableObject {
   private var cancellables = Set<AnyCancellable>()
   private var observedSessionUIIdentity: String
 
+  func showDetailAccessDenied() {
+    show(message: "当前账号没有查看详情的权限", type: .warning)
+  }
+
   init() {
     observedSessionUIIdentity = APIService.shared.uiIdentity
     APIService.shared.$session
@@ -59,6 +77,12 @@ class NotificationManager: ObservableObject {
         guard shouldHide else { return }
         self.task?.cancel()
         self.isShowing = false
+      }
+      .store(in: &cancellables)
+
+    NotificationCenter.default.publisher(for: .detailAccessDenied, object: APIService.shared)
+      .sink { [weak self] _ in
+        self?.showDetailAccessDenied()
       }
       .store(in: &cancellables)
 

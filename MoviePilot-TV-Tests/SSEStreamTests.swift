@@ -54,6 +54,20 @@ final class SSEStreamTests: XCTestCase {
     print("SSE throughput: baseline=\(baselineDuration), production=\(duration), events=\(eventCount)")
   }
 
+  func testForbiddenSearchIsPermissionFailureOnlyOnV3() async throws {
+    for version in [nil, "v2.15.6", "v3.0.0", "v3.3.5"] {
+      let service = makeService()
+      service.settings = version.map { GlobalSettings(BACKEND_VERSION: $0) }
+      do {
+        for try await _ in service.searchTitleStream(keyword: "denied", sites: nil) {}
+        XCTFail("权限被拒时流不能正常结束")
+      } catch {
+        XCTAssertEqual(error.localizedDescription, version?.hasPrefix("v3") == true ? "没有权限" : "登录已失效")
+        XCTAssertEqual(service.token, "sse-test-token")
+      }
+    }
+  }
+
   func testProductionStreamPreservesMultilineBOMAndUnterminatedTail() async throws {
     let service = makeService()
     var texts: [String] = []
@@ -306,7 +320,7 @@ private final class SSEStreamURLProtocol: URLProtocol {
       body = "data: {\"type\":\"append\",\"text\":\"first\"}\n\n"
     }
     let response = HTTPURLResponse(
-      url: request.url!, statusCode: 200, httpVersion: nil,
+      url: request.url!, statusCode: scenario == "denied" ? 403 : 200, httpVersion: nil,
       headerFields: ["Content-Type": "text/event-stream"])!
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
     client?.urlProtocol(self, didLoad: Data(body.utf8))

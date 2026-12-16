@@ -18,6 +18,8 @@ class StatusViewModel: ObservableObject {
     self.apiService = apiService
   }
 
+  var accessPolicy: AccessPolicy { apiService.accessPolicy }
+
   var canRequestSuperUserEndpoints: Bool {
     apiService.canRequestSuperUserEndpoints
   }

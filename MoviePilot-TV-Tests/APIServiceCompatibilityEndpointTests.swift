@@ -2407,7 +2407,9 @@ final class MediaMappingTests: XCTestCase {
     baseURL: String = "https://compatibility-endpoint-tests.local"
   ) throws {
     service.replaceSessionForTesting(
-      baseURL: baseURL, token: "token", currentUser: currentUser)
+      baseURL: baseURL, token: "token", currentUser: currentUser ?? Token(
+        access_token: "token", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": true], user_name: "viewer", avatar: nil))
     service.settings = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data("{\"BACKEND_VERSION\":\"\(backendVersion)\"}".utf8)
@@ -2423,7 +2425,7 @@ final class MediaMappingTests: XCTestCase {
       access_token: "token",
       token_type: "bearer",
       super_user: FlexibleBool(false),
-      permissions: ["subscribe": true],
+      permissions: ["discovery": true, "subscribe": true],
       user_id: 42,
       user_name: "subscriber",
       avatar: nil
@@ -2436,7 +2438,7 @@ final class MediaMappingTests: XCTestCase {
       access_token: "token",
       token_type: "bearer",
       super_user: FlexibleBool(false),
-      permissions: ["search": true],
+      permissions: ["discovery": true, "search": true],
       user_id: 43,
       user_name: "searcher",
       avatar: nil
@@ -5157,7 +5159,7 @@ final class MediaMappingTests: XCTestCase {
     // 同账号刷新凭据：uiIdentity 不变、会话 epoch 变化，导航栈保留。
     let refreshed = Token(
       access_token: "refreshed-token", token_type: "bearer",
-      super_user: FlexibleBool(false), permissions: ["subscribe": true],
+      super_user: FlexibleBool(false), permissions: ["discovery": true, "subscribe": true],
       user_id: 42, user_name: "subscriber", avatar: nil)
     service.replaceSessionForTesting(
       baseURL: "https://compatibility-endpoint-tests.local",

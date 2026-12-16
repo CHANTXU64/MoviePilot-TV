@@ -441,7 +441,7 @@ final class SearchViewModelTests: XCTestCase {
     let viewModel = SearchViewModel(apiService: service)
     viewModel.searchType = .resource
     viewModel.query = "site-filter-forwarding"
-    viewModel.siteFilter.availableSites = [
+    viewModel.siteFilter.siteScope.sites = [
       Site(
         id: 2, name: "Active 2", domain: nil, url: nil, downloader: nil,
         is_active: FlexibleBool(true)),
@@ -452,8 +452,7 @@ final class SearchViewModelTests: XCTestCase {
         id: 3, name: "Inactive", domain: nil, url: nil, downloader: nil,
         is_active: FlexibleBool(false)),
     ]
-    viewModel.siteFilter.hasLoadedSites = true
-    viewModel.siteFilter.loadedSitesAuthoritative = true
+    viewModel.siteFilter.siteScope.range = .all
     viewModel.siteFilter.selectedSites = []
 
     await viewModel.autoSearch()

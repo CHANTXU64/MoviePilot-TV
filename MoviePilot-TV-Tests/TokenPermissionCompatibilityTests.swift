@@ -1,3 +1,4 @@
+import Kingfisher
 import XCTest
 
 @testable import MoviePilot_TV
@@ -202,8 +203,8 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
     service.tokenForTesting = nil
     service.currentUserForTesting = nil
 
-    XCTAssertFalse(service.canAccess(.subscribe))
-    XCTAssertFalse(service.canAccess(.manage))
+    XCTAssertFalse(service.accessPolicy.canSubscribe)
+    XCTAssertFalse(service.accessPolicy.canViewStatus)
   }
 
   func testStoredUserWithoutAccessibleFeatureDoesNotDefaultAllowBeforeSessionRefresh() {
@@ -219,10 +220,10 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
       """
     )
 
-    XCTAssertFalse(service.canAccess(.discovery))
-    XCTAssertFalse(service.canAccess(.search))
-    XCTAssertFalse(service.canAccess(.subscribe))
-    XCTAssertFalse(service.canAccess(.manage))
+    XCTAssertFalse(service.accessPolicy.canExplore)
+    XCTAssertFalse(service.accessPolicy.canSearchResources)
+    XCTAssertFalse(service.accessPolicy.canSubscribe)
+    XCTAssertFalse(service.accessPolicy.canViewStatus)
   }
 
   func testContentTabsFollowGrantedPermissions() {
@@ -341,7 +342,7 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
     XCTAssertNotNil(service.currentUser)
   }
 
-  func testLoginIgnoresNestedAndMalformedPermissionValues() async throws {
+  func testLoginSeparatesFeaturesAndIgnoresMalformedCategories() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(LoginPermissionURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(LoginPermissionURLProtocol.self) }
 
@@ -373,7 +374,7 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
     XCTAssertFalse(token.canAccess(.manage))
   }
 
-  func testCurrentUserRecoveryIgnoresNestedFeaturePermissions() async throws {
+  func testCurrentUserRecoveryKeepsNestedFeaturePermissions() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(LoginPermissionURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(LoginPermissionURLProtocol.self) }
 
@@ -396,6 +397,7 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
     await service.refreshCurrentUserForStartup()
 
     XCTAssertEqual(service.currentUser?.permissions, ["discovery": true, "search": false])
+    XCTAssertEqual(service.currentUser?.userPermissions.flags?.features, ["discovery.recommend": true])
     XCTAssertEqual(service.currentUser?.user_name, "refreshed-user")
   }
 
@@ -596,4 +598,94 @@ private final class LoginPermissionURLProtocol: URLProtocol {
   }
 
   override func stopLoading() {}
+}
+
+extension TokenPermissionCompatibilityTests {
+  func testStartupUpgradesOnlyVerifiedPermissionsAndPreservesApplicableCaches() async throws {
+    let original = APIServicePersistenceSnapshot.capture()
+    APIServicePersistenceSnapshot.clearForTesting()
+    XCTAssertTrue(APIService.installURLProtocolForTesting(LoginPermissionURLProtocol.self))
+    defer {
+      APIService.removeURLProtocolForTesting(LoginPermissionURLProtocol.self)
+      original.restore()
+    }
+    let stub = LoginPermissionURLProtocol.stub
+    stub.reset()
+    let base = "https://login-permission-tests.local"
+    let oldUser = Token(
+      access_token: "old-token", token_type: "bearer", super_user: FlexibleBool(false),
+      permissions: ["discovery": true], user_id: 77, user_name: "refreshed-user", avatar: nil)
+    let old = APIService.testingInstance()
+    old.replaceSession(
+      baseURL: base, token: oldUser.access_token, currentUser: oldUser,
+      username: nil, password: nil, persist: true)
+    let previousID = old.session.imageNamespace
+    let api = APIService.testingInstance()
+    XCTAssertEqual(api.session.imageNamespace, previousID)
+    let protected = try XCTUnwrap(URL(string: base + "/api/v1/system/img/poster"))
+    let external = try XCTUnwrap(URL(string: "https://image.tmdb.org/t/p/w500/poster.jpg"))
+    let protectedKey = api.imageSource(for: protected).cacheKey
+    let externalKey = api.imageSource(for: external).cacheKey
+    let previousScope = api.sessionScope
+
+    func formatVersion() throws -> Int? {
+      let snapshot = APIServicePersistenceSnapshot.capture()
+      let stored = try XCTUnwrap(snapshot.keychainRecord ?? snapshot.defaultsRecord)
+      let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(stored.utf8)) as? [String: Any])
+      return json["formatVersion"] as? Int
+    }
+    api.replaceSession(
+      baseURL: base, token: api.token, currentUser: api.currentUser,
+      username: nil, password: nil, persist: true)
+    XCTAssertNil(try formatVersion())
+    api.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer {
+      try? FileManager.default.removeItem(at: folder)
+      defaults.removePersistentDomain(forName: suite)
+    }
+    let store = TopShelfSharedStore(containerURL: folder)
+    let manager = TopShelfManager(
+      apiService: api, store: store, defaults: defaults, fetchSources: { [] },
+      fetchRecommendations: { _ in
+        [MediaInfo(tmdb_id: 17, title: "电影", type: "电影", poster_path: "https://images.local/17.jpg")]
+      },
+      fetchDetail: { $0 },
+      fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
+      storeToken: { _, _ in true }, notifyChange: {})
+    manager.start(refreshImmediately: false)
+    await manager.refreshNow()
+    let snapshot = try XCTUnwrap(try store.loadState()?.snapshot)
+    manager.setSynchronizationDeferred(true)
+
+    for payload in [
+      #"{"discovery":true}"#,
+      #"{"discovery":true,"features":{"discovery.explore":true,"plugin.demo":false,"future":true}}"#,
+    ] {
+      stub.permissionsPayload = payload
+      await api.refreshCurrentUserForStartup()
+      XCTAssertEqual(try formatVersion(), 1)
+      XCTAssertEqual(api.session.imageNamespace, previousID)
+      XCTAssertTrue(api.sessionScope === previousScope)
+      XCTAssertEqual(api.imageSource(for: protected).cacheKey, protectedKey)
+      XCTAssertEqual(try store.loadState()?.snapshot, snapshot)
+    }
+    let restored = APIService.testingInstance()
+    XCTAssertEqual(restored.currentUser?.userPermissions.flags?.features, [
+      "discovery.explore": true, "plugin.demo": false, "future": true,
+    ])
+    stub.permissionsPayload = #"{"discovery":true,"features":{"discovery.explore":false}}"#
+    await api.refreshCurrentUserForStartup()
+    XCTAssertFalse(api.accessPolicy.canViewDetails)
+    XCTAssertFalse(api.sessionScope === previousScope)
+    XCTAssertNotEqual(api.session.imageNamespace, previousID)
+    XCTAssertNotEqual(api.imageSource(for: protected).cacheKey, protectedKey)
+    XCTAssertEqual(api.imageSource(for: external).cacheKey, externalKey)
+    XCTAssertNil(try store.loadState()?.snapshot)
+    XCTAssertNil(try store.loadState()?.refreshConfiguration)
+    XCTAssertFalse(APIService.testingInstance().accessPolicy.canViewDetails)
+  }
 }

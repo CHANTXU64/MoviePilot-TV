@@ -1072,14 +1072,14 @@ class ExploreViewModel: ObservableObject {
   private func setupPaginator(for path: String) {
     paginator?.cancel()
     paginatorCancellable?.cancel()
-    guard apiService.canAccess(.discovery) else {
+    guard apiService.accessPolicy.canExplore else {
       paginator = nil
       return
     }
 
     var seenKeys = Set<String>()
     let source = selectedSource
-    guard source != .subscriptionShare || apiService.canAccess(.subscribe) else {
+    guard source != .subscriptionShare || apiService.accessPolicy.canViewShares else {
       paginator = nil
       return
     }
@@ -1361,7 +1361,7 @@ class ExploreViewModel: ObservableObject {
     // 先按最新显隐/权限重建可用来源，不沿用上一次 applySources 留下的旧列表。
     applySources()
 
-    guard apiService.canAccess(.discovery) else { return }
+    guard apiService.accessPolicy.canExplore else { return }
     sourceCatalogState = .loading
     do {
       let sources = try await apiService.fetchDiscoverSources()
@@ -1399,13 +1399,13 @@ class ExploreViewModel: ObservableObject {
 
   /// 重建可用来源并解析最新描述。
   private func applySources() {
-    guard apiService.canAccess(.discovery) else {
+    guard apiService.accessPolicy.canExplore else {
       availableSources = []
       if loadsResults { teardownPaginator() }
       return
     }
     var sources = DiscoverSource.allCases.filter {
-      $0 != .subscriptionShare || apiService.canAccess(.subscribe)
+      $0 != .subscriptionShare || apiService.accessPolicy.canViewShares
     }
     sources.append(contentsOf: extraSourceSnapshot.map(DiscoverSource.custom))
 
@@ -1421,6 +1421,8 @@ class ExploreViewModel: ObservableObject {
     if !loadsResults {
       if let latest = sources.first(where: { $0.id == selectedSource.id }) {
         applyDescriptor(of: latest)
+      } else if selectedSource == .subscriptionShare && !apiService.accessPolicy.canViewShares {
+        if let fallback = sources.first { selectSource(fallback) }
       } else {
         // 目录里已经没有这个来源：保留旧描述供 Top Shelf 草稿继续展示和编辑。
         sources.insert(selectedSource, at: 0)

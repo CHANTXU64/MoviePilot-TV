@@ -62,7 +62,7 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
   nonisolated deinit { downloadTask?.cancel() }
 
   private var isSessionValid: Bool {
-    apiService.isSessionUnchanged(from: session) && apiService.canAccess(.search)
+    apiService.isSessionUnchanged(from: session) && apiService.accessPolicy.canSearchResources
   }
   var canEdit: Bool {
     guard isSessionValid else { return false }

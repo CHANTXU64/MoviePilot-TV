@@ -3534,12 +3534,12 @@ nonisolated struct CustomRule: Codable, Identifiable, Hashable {
   }
 }
 
-/// 对应 API 的返回格式：{ "data": { "value": [...] } }
-private struct LossyCustomRule: Decodable {
-  let value: CustomRule?
+/// 只容错列表内的单条旧配置，接口失败或缺少列表仍由外层解码报告。
+struct RuleListEntry<Value: Decodable>: Decodable {
+  let value: Value?
 
   init(from decoder: Decoder) throws {
-    value = try? CustomRule(from: decoder)
+    value = try? Value(from: decoder)
   }
 }
 
@@ -3552,12 +3552,16 @@ struct CustomFilterRulesResponse: Codable {
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
-    let decodedRules = try container.decodeIfPresent([LossyCustomRule].self, forKey: .value) ?? []
+    let entries = try container.decodeIfPresent([RuleListEntry<CustomRule>].self, forKey: .value) ?? []
+    value = Self.validRules(in: entries)
+  }
+
+  static func validRules(in entries: [RuleListEntry<CustomRule>]) -> [CustomRule] {
     var ids = Set<String>()
     var names = Set<String>()
 
     // 官方 Web 保存时拒绝空或重复身份；读取旧配置时静默忽略坏项。
-    value = decodedRules.compactMap(\.value).filter { rule in
+    return entries.compactMap(\.value).filter { rule in
       let id = rule.id.trimmingCharacters(in: .whitespacesAndNewlines)
       let name = rule.name.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !id.isEmpty, !name.isEmpty, !ids.contains(id), !names.contains(name) else {

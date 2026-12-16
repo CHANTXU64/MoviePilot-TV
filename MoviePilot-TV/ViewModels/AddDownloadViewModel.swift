@@ -85,7 +85,7 @@ class AddDownloadViewModel: ObservableObject {
     // 连按「重试」只跑一轮，迟到的失败不会盖掉已经加载好的结果。
     guard !isLoading else { return }
     loadErrorMessage = nil
-    guard apiService.canAccess(.search) else {
+    guard apiService.accessPolicy.canAddDownload else {
       clearLoadedOptions()
       return
     }
@@ -101,7 +101,7 @@ class AddDownloadViewModel: ObservableObject {
         downloadersTask, directoriesTask
       )
       guard apiService.isSessionUnchanged(from: sessionSnapshot),
-        apiService.canAccess(.search)
+        apiService.accessPolicy.canAddDownload
       else {
         clearLoadedOptions()
         return
@@ -124,6 +124,10 @@ class AddDownloadViewModel: ObservableObject {
 
   func addDownload() async {
     guard !isSubmitting else { return }
+    guard apiService.accessPolicy.canAddDownload else {
+      errorMessage = "没有权限"
+      return
+    }
     errorMessage = nil
     guard isMediaIdValid else {
       errorMessage = MediaSearchSource.invalidManualIdMessage

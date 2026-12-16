@@ -651,6 +651,10 @@ class SearchViewModel: ObservableObject {
             searchType: currentSearchType)
           else { return }
 
+          guard SearchRunGate.allowsFallback(after: error) else {
+            self.resourceErrorMessage = error.localizedDescription
+            return
+          }
           do {
             var fallbackResults = try await self.apiService.searchResources(
               keyword: searchQuery,
@@ -820,9 +824,9 @@ class SearchViewModel: ObservableObject {
   private func canAccess(_ searchType: SearchType) -> Bool {
     switch searchType {
     case .unified:
-      apiService.canAccess(.discovery)
+      apiService.accessPolicy.canSearchMedia
     case .resource, .subtitle:
-      apiService.canAccess(.search)
+      apiService.accessPolicy.canSearchResources
     }
   }
 
@@ -968,7 +972,7 @@ class SearchViewModel: ObservableObject {
     )
 
     var newSubscriptionSharePaginator: Paginator<MediaInfo>?
-    if apiService.canAccess(.subscribe) {
+    if apiService.accessPolicy.canViewShares {
       var shareSeenKeys = Set<String>()
       newSubscriptionSharePaginator = Paginator<MediaInfo>(
         threshold: 10,

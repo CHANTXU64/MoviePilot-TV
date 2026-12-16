@@ -205,7 +205,7 @@ struct SearchView: View {
               imageLifecycle: navigationCoordinator.rootLifecycle,
               header: { searchHeader },
               onShareTapped: { share in
-                guard APIService.shared.canAccess(.subscribe) else { return }
+                guard APIService.shared.accessPolicy.canViewShares else { return }
                 subscriptionHandler.forkSheetRequest = share
               }
             )
@@ -223,7 +223,13 @@ struct SearchView: View {
 
       // 使用原生搜索栏
       .searchable(text: $viewModel.query, placement: .automatic, prompt: "电影、节目、演职人员等")
-      .task {
+      .onChange(of: apiService.accessPolicy.searchSiteSource) { _, source in
+        if source != .unavailable, isSelected, scenePhase == .active {
+          Task { await viewModel.siteFilter.loadSites() }
+        }
+      }
+      .task(id: isSelected && scenePhase == .active) {
+        guard isSelected, scenePhase == .active else { return }
         viewModel.normalizeSearchTypeForPermissions()
         if viewModel.availableSearchTypes.contains(.resource)
           || viewModel.availableSearchTypes.contains(.subtitle)

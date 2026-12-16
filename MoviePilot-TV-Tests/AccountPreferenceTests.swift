@@ -116,6 +116,7 @@ extension SystemSessionBehaviorTests {
     viewModel.defaultSearchSites = [1]
     XCTAssertEqual(viewModel.defaultSearchSites, [1])
 
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.4")
     SiteListURLProtocol.sitesJSON = "[]"
     await viewModel.loadSites()
 
@@ -229,6 +230,7 @@ extension SystemSessionBehaviorTests {
 
     let viewModel = SiteFilterViewModel(apiService: service)
     viewModel.selectedSites = [1]
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.4")
     SiteListURLProtocol.sitesJSON = "[]"
     await viewModel.loadSites()
 

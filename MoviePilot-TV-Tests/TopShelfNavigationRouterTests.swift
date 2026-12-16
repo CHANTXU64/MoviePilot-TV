@@ -81,6 +81,18 @@ final class TopShelfNavigationRouterTests: XCTestCase {
     XCTAssertEqual(router.pendingRoute?.id, event?.id)
   }
 
+  func testRecommendationCannotOpenWhenOnlyExploreIsRevoked() throws {
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: routePayload(sessionID: "same")))
+    let decision = TopShelfNavigationPolicy.decision(
+      for: route, isPreparingStartupSession: false, isLoggedIn: true, currentSessionID: "same",
+      currentAccountKey: nil, canViewDetails: false, visibleTabs: [.home, .recommend, .explore, .system])
+    XCTAssertEqual(decision.rejection, .detailAccessDenied)
+    let allowed = TopShelfNavigationPolicy.decision(
+      for: route, isPreparingStartupSession: false, isLoggedIn: true, currentSessionID: "same",
+      currentAccountKey: nil, canViewDetails: true, visibleTabs: [.home, .recommend, .system])
+    XCTAssertEqual(allowed.disposition, .open)
+  }
+
   func testNavigationPolicyPreviewsMatchingSavedSessionWhileStartupIsPending() {
     let route = PendingTopShelfRoute(payload: routePayload(sessionID: "session-a"))!
 
@@ -90,7 +102,8 @@ final class TopShelfNavigationRouterTests: XCTestCase {
         isPreparingStartupSession: true,
         isLoggedIn: true,
         currentSessionID: "session-a",
-        visibleTabs: [.home, .recommend, .system]
+        canViewDetails: true,
+        visibleTabs: [.home, .recommend, .explore, .system]
       ),
       .preview
     )
@@ -100,7 +113,8 @@ final class TopShelfNavigationRouterTests: XCTestCase {
         isPreparingStartupSession: false,
         isLoggedIn: true,
         currentSessionID: "session-a",
-        visibleTabs: [.home, .recommend, .system]
+        canViewDetails: true,
+        visibleTabs: [.home, .recommend, .explore, .system]
       ),
       .open
     )
@@ -110,7 +124,8 @@ final class TopShelfNavigationRouterTests: XCTestCase {
         isPreparingStartupSession: false,
         isLoggedIn: true,
         currentSessionID: "session-b",
-        visibleTabs: [.home, .recommend, .system]
+        canViewDetails: true,
+        visibleTabs: [.home, .recommend, .explore, .system]
       ),
       .discard
     )
@@ -120,6 +135,7 @@ final class TopShelfNavigationRouterTests: XCTestCase {
         isPreparingStartupSession: false,
         isLoggedIn: true,
         currentSessionID: "session-a",
+        canViewDetails: true,
         visibleTabs: [.home, .system]
       ),
       .discard
@@ -130,6 +146,7 @@ final class TopShelfNavigationRouterTests: XCTestCase {
         isPreparingStartupSession: false,
         isLoggedIn: false,
         currentSessionID: "session-a",
+        canViewDetails: true,
         visibleTabs: [.home, .system]
       ),
       .discard
@@ -149,7 +166,8 @@ final class TopShelfNavigationRouterTests: XCTestCase {
       isLoggedIn: true,
       currentSessionID: "session-today",
       currentAccountKey: "0011223344556677",
-      visibleTabs: [.home, .recommend, .system]
+      canViewDetails: true,
+      visibleTabs: [.home, .recommend, .explore, .system]
     )
 
     XCTAssertEqual(decision.disposition, .open)
@@ -167,7 +185,8 @@ final class TopShelfNavigationRouterTests: XCTestCase {
       isLoggedIn: true,
       currentSessionID: "session-a",
       currentAccountKey: "8899001122334455",
-      visibleTabs: [.home, .recommend, .system]
+      canViewDetails: true,
+      visibleTabs: [.home, .recommend, .explore, .system]
     )
 
     XCTAssertEqual(decision.disposition, .discard)
@@ -185,7 +204,8 @@ final class TopShelfNavigationRouterTests: XCTestCase {
       isLoggedIn: true,
       currentSessionID: "session-b",
       currentAccountKey: "0011223344556677",
-      visibleTabs: [.home, .recommend, .system]
+      canViewDetails: true,
+      visibleTabs: [.home, .recommend, .explore, .system]
     )
     XCTAssertEqual(expired.disposition, .discard)
     XCTAssertEqual(expired.rejection, .staleSession)
@@ -196,7 +216,8 @@ final class TopShelfNavigationRouterTests: XCTestCase {
       isLoggedIn: true,
       currentSessionID: "session-a",
       currentAccountKey: "0011223344556677",
-      visibleTabs: [.home, .recommend, .system]
+      canViewDetails: true,
+      visibleTabs: [.home, .recommend, .explore, .system]
     )
     XCTAssertEqual(matching.disposition, .open)
   }
@@ -234,7 +255,8 @@ final class TopShelfNavigationRouterTests: XCTestCase {
       isLoggedIn: true,
       currentSessionID: "session-current",
       currentAccountKey: nil,
-      visibleTabs: [.home, .recommend, .system]
+      canViewDetails: true,
+      visibleTabs: [.home, .recommend, .explore, .system]
     )
     XCTAssertEqual(waiting.disposition, .wait)
     XCTAssertNil(waiting.rejection)
@@ -245,7 +267,8 @@ final class TopShelfNavigationRouterTests: XCTestCase {
       isLoggedIn: true,
       currentSessionID: "session-current",
       currentAccountKey: nil,
-      visibleTabs: [.home, .recommend, .system]
+      canViewDetails: true,
+      visibleTabs: [.home, .recommend, .explore, .system]
     )
     XCTAssertEqual(expired.disposition, .discard)
     XCTAssertEqual(expired.rejection, .staleSession)
@@ -264,6 +287,7 @@ final class TopShelfNavigationRouterTests: XCTestCase {
       isLoggedIn: true,
       currentSessionID: "session-a",
       currentAccountKey: "0011223344556677",
+      canViewDetails: true,
       visibleTabs: [.home, .system]
     )
     XCTAssertEqual(waiting.disposition, .wait)
@@ -276,6 +300,7 @@ final class TopShelfNavigationRouterTests: XCTestCase {
       isLoggedIn: true,
       currentSessionID: "session-a",
       currentAccountKey: "0011223344556677",
+      canViewDetails: true,
       visibleTabs: [.home, .system]
     )
     XCTAssertEqual(rejected.disposition, .discard)

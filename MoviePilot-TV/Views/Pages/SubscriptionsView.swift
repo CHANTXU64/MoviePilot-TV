@@ -307,18 +307,7 @@ private struct SubscribeItemView: View {
     .compositingGroup()
     .contextMenu {
       if isEpisodeTrial {
-        Button {
-          onViewDetail()
-        } label: {
-          Label("详情", systemImage: AppSymbol.details)
-        }
-        if let sourceDetailTitle {
-          Button {
-            onViewSourceDetail()
-          } label: {
-            Label(sourceDetailTitle, systemImage: AppSymbol.details)
-          }
-        }
+        detailActions
         if viewModel.canCancelEpisodeTrial, !isCancellingTrial {
           Button(role: .destructive) {
             showsEpisodeTrialNotice = true
@@ -365,6 +354,25 @@ private struct SubscribeItemView: View {
   }
 
   @ViewBuilder
+  private var detailActions: some View {
+    if viewModel.canViewDetails {
+      Button {
+        onViewDetail()
+      } label: {
+        Label("详情", systemImage: AppSymbol.details)
+      }
+
+      if let sourceDetailTitle {
+        Button {
+          onViewSourceDetail()
+        } label: {
+          Label(sourceDetailTitle, systemImage: AppSymbol.details)
+        }
+      }
+    }
+  }
+
+  @ViewBuilder
   private var actionMenu: some View {
     // 1. 编辑订阅
     Button {
@@ -373,20 +381,7 @@ private struct SubscribeItemView: View {
       Label("编辑订阅", systemImage: AppSymbol.editSubscription)
     }
 
-    // 2. 详情
-    Button {
-      onViewDetail()
-    } label: {
-      Label("详情", systemImage: AppSymbol.details)
-    }
-
-    if let sourceDetailTitle {
-      Button {
-        onViewSourceDetail()
-      } label: {
-        Label(sourceDetailTitle, systemImage: AppSymbol.details)
-      }
-    }
+    detailActions
 
     // 3. 搜索订阅
     Button {

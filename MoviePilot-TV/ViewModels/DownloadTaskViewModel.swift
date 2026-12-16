@@ -32,17 +32,6 @@ class DownloadTaskViewModel: ObservableObject {
 
   private static let pollingFailureNotificationThreshold = 5
 
-  /// 下载管理权限的 403 语义从 v3.2.11 起才成立：此前 `/download/` 只要求全局 manage，
-  /// 读到 403 不能说明 `manage.downloading` 被关闭。
-  nonisolated static let downloadPermissionMinimumBackendVersion = "v3.2.11"
-
-  nonisolated static func supportsDownloadPermissionState(backendVersion: String?) -> Bool {
-    BackendVersionGate.isAvailable(
-      since: downloadPermissionMinimumBackendVersion,
-      backendVersion: backendVersion
-    )
-  }
-
   init(apiService: APIService = .shared) {
     self.apiService = apiService
   }
@@ -57,7 +46,7 @@ class DownloadTaskViewModel: ObservableObject {
   }
 
   var pendingLoadState: PendingLoadState? {
-    guard apiService.canAccess(.manage), !clientsLoadFailed, !downloadsPermissionDenied else {
+    guard apiService.accessPolicy.canManageDownloads, !clientsLoadFailed, !downloadsPermissionDenied else {
       return nil
     }
     if hasLoadedClients && selectedClient.isEmpty { return nil }
@@ -80,7 +69,7 @@ class DownloadTaskViewModel: ObservableObject {
   func initialLoad() async {
     let currentPresentationGeneration = presentationGeneration
     guard isPresentationActive, !Task.isCancelled else { return }
-    guard apiService.canAccess(.manage) else {
+    guard apiService.accessPolicy.canManageDownloads else {
       clearForRestrictedUser()
       return
     }
@@ -134,7 +123,7 @@ class DownloadTaskViewModel: ObservableObject {
   func loadDownloads() async {
     let currentPresentationGeneration = presentationGeneration
     guard isPresentationActive, !Task.isCancelled else { return }
-    guard apiService.canAccess(.manage) else {
+    guard apiService.accessPolicy.canManageDownloads else {
       clearForRestrictedUser()
       return
     }
@@ -159,7 +148,7 @@ class DownloadTaskViewModel: ObservableObject {
         return
       }
 
-      if !apiService.canRequestSuperUserEndpoints {
+      if apiService.accessPolicy.downloads != .all {
         if let userName = apiService.currentUser?.user_name {
           newDownloads = newDownloads.filter {
             $0.userid == userName || $0.username == userName
@@ -195,9 +184,7 @@ class DownloadTaskViewModel: ObservableObject {
     } catch is CancellationError {
       return
     } catch {
-      if Self.supportsDownloadPermissionState(
-        backendVersion: apiService.settings?.BACKEND_VERSION
-      ), Self.isDownloadPermissionDenied(error) {
+      if apiService.accessPolicy.supportsDownloadPermissionState, Self.isDownloadPermissionDenied(error) {
         guard isPresentationActive,
           currentPresentationGeneration == presentationGeneration,
           !Task.isCancelled,
@@ -265,7 +252,7 @@ class DownloadTaskViewModel: ObservableObject {
   }
 
   func stopDownload(clientName: String, hash: String) async -> Bool {
-    guard apiService.canAccess(.manage) else { return false }
+    guard apiService.accessPolicy.canManageDownloads else { return false }
     guard canOperateDownloads, loadedClient == clientName else { return false }
     do {
       let (success, message) = try await apiService.stopDownload(
@@ -286,7 +273,7 @@ class DownloadTaskViewModel: ObservableObject {
   }
 
   func startDownload(clientName: String, hash: String) async -> Bool {
-    guard apiService.canAccess(.manage) else { return false }
+    guard apiService.accessPolicy.canManageDownloads else { return false }
     guard canOperateDownloads, loadedClient == clientName else { return false }
     do {
       let (success, message) = try await apiService.startDownload(
@@ -308,7 +295,7 @@ class DownloadTaskViewModel: ObservableObject {
 
   @MainActor
   func deleteDownload(clientName: String, hash: String) async {
-    guard apiService.canAccess(.manage) else { return }
+    guard apiService.accessPolicy.canManageDownloads else { return }
     guard canOperateDownloads, loadedClient == clientName else { return }
     // 发起删除时的会话的试看服务：换了账号后旧服务已拆除，不会把删除记到新账号上。
     let trials = apiService.sessionScope.episodeTrial

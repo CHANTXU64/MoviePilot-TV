@@ -36,10 +36,10 @@ final class TopShelfExploreTests: XCTestCase {
     try? FileManager.default.removeItem(at: directory)
   }
 
-  private func token(subscribe: Bool = true) -> Token {
+  private func token(subscribe: Bool = true, features: [String: Bool] = [:]) -> Token {
     Token(
       access_token: "test", token_type: "bearer", super_user: FlexibleBool(false),
-      permissions: ["discovery": true, "subscribe": subscribe], user_id: 851,
+      permissions: ["discovery": true, "subscribe": subscribe], features: features, user_id: 851,
       user_name: "explore", avatar: nil)
   }
 
@@ -292,6 +292,20 @@ final class TopShelfExploreTests: XCTestCase {
       .allSatisfy { query($0)["count"] == ["30"] })
   }
 
+  func testRevokedShareDraftResetsFiltersWhenFallingBackToAnotherSource() throws {
+    service.replaceSessionForTesting(
+      baseURL: "http://explore.local/mp", token: "test", currentUser: token(features: ["subscribe.share": false]))
+    let draft = ExploreViewModel(apiService: service, sourcePolicy: .topShelf)
+    var saved = ExploreConfiguration(source: .subscriptionShare)
+    saved.shareGenre = "18"
+    saved.shareMinRating = 7
+    draft.restoreConfiguration(saved)
+    let fallback = try XCTUnwrap(draft.availableSources.first)
+    XCTAssertNotEqual(fallback, .subscriptionShare)
+    XCTAssertEqual(draft.configuration, ExploreConfiguration(source: fallback))
+    XCTAssertNil(draft.paginator)
+  }
+
   func testSharePermissionRevocationWithdrawsExtensionConfigurationAndCards() async throws {
     let manager = manager()
     manager.select(TopShelfSelection(exploration: ExploreConfiguration(source: .subscriptionShare)))
@@ -299,7 +313,7 @@ final class TopShelfExploreTests: XCTestCase {
     await manager.refreshNow()
     XCTAssertNotNil(store.presentation(at: Date()))
     service.replaceSessionForTesting(
-      baseURL: "http://explore.local/mp", token: "test", currentUser: token(subscribe: false))
+      baseURL: "http://explore.local/mp", token: "test", currentUser: token(features: ["subscribe.share": false]))
     XCTAssertNil(store.presentation(at: Date()))
     XCTAssertNil(try store.loadState()?.refreshConfiguration)
     let count = TopShelfExploreURLProtocol.requests.count

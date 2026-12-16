@@ -88,7 +88,7 @@ final class DynamicSourceBehaviorTests: XCTestCase {
 
     XCTAssertTrue(statusSource.contains("DownloadTaskView(isSelected: isSelected)"))
     XCTAssertTrue(statusSource.contains(".task(id: isSelected)"))
-    XCTAssertTrue(statusSource.contains("guard isSelected else { return }"))
+    XCTAssertTrue(statusSource.contains("guard isSelected, viewModel.canRequestSuperUserEndpoints else { return }"))
     XCTAssertTrue(
       statusSource.contains(
         ".environment(\\.pageImageLifecycle, imageLifecycleCoordinator.rootLifecycle)"
@@ -991,11 +991,11 @@ final class DynamicSourceBehaviorTests: XCTestCase {
 
     try assertDiscoveryGuardPrecedesFetch(
       in: source("MoviePilot-TV/ViewModels/ExploreViewModel.swift"),
-      fetchCall: "fetchDiscoverSources()"
+      feature: "canExplore", fetchCall: "fetchDiscoverSources()"
     )
     try assertDiscoveryGuardPrecedesFetch(
       in: source("MoviePilot-TV/ViewModels/RecommendViewModel.swift"),
-      fetchCall: "fetchRecommendSources()"
+      feature: "canRecommend", fetchCall: "fetchRecommendSources()"
     )
   }
 
@@ -1074,7 +1074,7 @@ final class DynamicSourceBehaviorTests: XCTestCase {
 
   private func assertDiscoveryGuardPrecedesFetch(
     in source: String,
-    fetchCall: String
+    feature: String, fetchCall: String
   ) throws {
     let refresh = try XCTUnwrap(source.range(of: "func refreshSources"))
     let fetch = try XCTUnwrap(
@@ -1082,7 +1082,7 @@ final class DynamicSourceBehaviorTests: XCTestCase {
     )
     XCTAssertNotNil(
       source.range(
-        of: "guard apiService.canAccess(.discovery)",
+        of: "guard apiService.accessPolicy.\(feature)",
         range: refresh.upperBound..<fetch.lowerBound
       )
     )

@@ -548,7 +548,8 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
     XCTAssertTrue(source.contains("private func navigateToSourceDetail"))
     XCTAssertTrue(source.contains("onViewSourceDetail: navigateToSourceDetail"))
-    XCTAssertEqual(source.components(separatedBy: "if let sourceDetailTitle").count - 1, 2)
+    XCTAssertTrue(source.contains("if let sourceDetailTitle"))
+    XCTAssertEqual(source.components(separatedBy: "\n").filter { $0.trimmingCharacters(in: .whitespaces) == "detailActions" }.count, 2)
     XCTAssertTrue(source.contains("navigationCoordinator.push("))
     XCTAssertTrue(source.contains("subscribe.navigationMediaInfo()"))
   }
@@ -611,7 +612,6 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     let sheetStyleSource = try Self.source(at: "MoviePilot-TV/Views/Components/SheetStyles.swift")
     let subscribeSheetSource = try Self.source(at: "MoviePilot-TV/Views/Sheets/SubscribeSheet.swift")
     let subscribePanelSource = try Self.source(at: "MoviePilot-TV/Views/Sheets/SubscribePanel.swift")
-    let subscribeViewModelSource = try Self.source(at: "MoviePilot-TV/ViewModels/SubscribeSheetViewModel.swift")
     let reorganizeSheetSource = try Self.source(at: "MoviePilot-TV/Views/Sheets/ReorganizeSheet.swift")
     let reorganizeViewModelSource = try Self.source(at: "MoviePilot-TV/ViewModels/ReorganizeViewModel.swift")
     let addDownloadSheetSource = try Self.source(at: "MoviePilot-TV/Views/Sheets/AddDownloadSheet.swift")
@@ -653,7 +653,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertFalse(reorganizeSheetSource.contains("NotificationManager"))
     XCTAssertFalse(addDownloadSheetSource.contains("NotificationManager"))
     XCTAssertFalse(addDownloadSheetSource.contains(".onChange(of: viewModel.errorMessage"))
-    XCTAssertTrue(subscribeViewModelSource.contains("guard !isSaving else { return false }"))
+    // 订阅保存的并发保护由 SubscribeSheetViewModelTests.testConcurrentSaveCallsSendOnlyOneMutationRequest 验证。
     XCTAssertTrue(reorganizeViewModelSource.contains("guard !isSubmitting else { return false }"))
     XCTAssertTrue(
       reorganizeViewModelSource.contains("guard !isPreviewing, !isSubmitting else { return .notGenerated }")
@@ -1042,7 +1042,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     let source = try Self.source(at: "MoviePilot-TV/ViewModels/SystemViewModel.swift")
 
     XCTAssertTrue(source.contains("let rules = try await apiService.fetchCustomFilterRules()"))
-    XCTAssertTrue(source.contains("guard apiService.canRequestSuperUserEndpoints else {"))
+    XCTAssertTrue(source.contains("guard apiService.accessPolicy.canReadRules else {"))
     XCTAssertTrue(source.contains("customFilterRules = rules"))
   }
 
@@ -1060,8 +1060,8 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(viewSource.contains("if canConfigureSearch {"))
     XCTAssertTrue(viewSource.contains("if canConfigureCustomFilters {"))
     XCTAssertFalse(viewSource.contains("guard canConfigureSearch else { return }"))
-    XCTAssertTrue(viewSource.contains("guard canConfigureCustomFilters else { return }"))
-    XCTAssertTrue(viewModelSource.contains("guard apiService.canAccess(.search) else {"))
+    XCTAssertTrue(viewSource.contains("guard isSelected, canConfigureCustomFilters else { return }"))
+    XCTAssertTrue(viewModelSource.contains("guard apiService.accessPolicy.canSearchResources else {"))
   }
 
   func testRecommendBackendCompatibilityScansShelvesIndependently() throws {

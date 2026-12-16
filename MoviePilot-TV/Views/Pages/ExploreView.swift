@@ -84,7 +84,7 @@ private struct ExploreRootContent: View {
               )
             },
             onShareTapped: { share in
-              guard APIService.shared.canAccess(.subscribe) else { return }
+              guard APIService.shared.accessPolicy.canViewShares else { return }
               subscriptionHandler.forkSheetRequest = share
             }
           )

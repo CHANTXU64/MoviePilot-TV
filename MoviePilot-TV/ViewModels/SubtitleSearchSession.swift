@@ -147,7 +147,7 @@ final class SubtitleSearchSession: ObservableObject, PageImageStackObserver {
   }
 
   private var isSessionValid: Bool {
-    apiService.isSessionUnchanged(from: session) && apiService.canAccess(.search)
+    apiService.isSessionUnchanged(from: session) && apiService.accessPolicy.canSearchResources
   }
 
   private func publish(_ collector: SubtitleSearchCollector) {
@@ -216,6 +216,10 @@ final class SubtitleSearchSession: ObservableObject, PageImageStackObserver {
         self?.finish(collector, failure: failure)
       } catch {
         guard runs.isCurrent(run) else { return }
+        guard SearchRunGate.allowsFallback(after: error) else {
+          self?.finish(collector, failure: error)
+          return
+        }
         Logger.error("字幕搜索流中断，改用普通请求: \(error.localizedDescription)")
         do {
           let items = try await apiService.searchSubtitles(request)

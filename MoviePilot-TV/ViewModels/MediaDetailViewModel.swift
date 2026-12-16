@@ -1941,7 +1941,7 @@ class MediaDetailViewModel: ObservableObject {
     // ── 判断第二页首行类型 ──
     // 电视剧首行固定是 season（由 preloadTask 异步加载，在 View 层通过 onChange 监听）
     let isSeasonFirst =
-      apiService.canAccess(.subscribe) && fullDetail.type == "电视剧"
+      apiService.accessPolicy.canSubscribe && fullDetail.type == "电视剧"
 
     if isSeasonFirst {
       // season 由 preloadTask 管理，检查数据是否已实际加载完毕
@@ -2726,7 +2726,7 @@ class MediaDetailViewModel: ObservableObject {
   @discardableResult
   func cancelSubscription(confirmation: UnsubscribeConfirmation? = nil) async -> Bool {
     let snapshot = confirmation?.snapshot ?? apiService.sessionSnapshot()
-    guard apiService.canAccess(.subscribe), apiService.isSessionUnchanged(from: snapshot),
+    guard apiService.accessPolicy.canSubscribe, apiService.isSessionUnchanged(from: snapshot),
       !isUnsubscribing else { return false }
     unsubscribeFailureMessage = nil
     isUnsubscribing = true
@@ -2766,7 +2766,7 @@ class MediaDetailViewModel: ObservableObject {
   func refreshSubscriptionStatus(forceRefresh: Bool = true) async -> Bool {
     // 页面已离场：不再刷新订阅与分季状态（保留下来的预载引用仍能摸到分季 ViewModel）。
     guard !isPopped else { return false }
-    guard apiService.canAccess(.subscribe) else {
+    guard apiService.accessPolicy.canSubscribe else {
       preloadTask?.isSubscribed = false
       return true
     }
@@ -2848,7 +2848,7 @@ class MediaDetailViewModel: ObservableObject {
   /// 按当前条目自己的身份找到订阅并取消：归属已确认、身份能按媒体删除时按媒体删除（不带季号），
   /// 否则按查到的订阅编号删除。片名识别猜出的 TMDB 编号不用来找或删订阅：可能是同名的另一部。
   private func deleteResolvedSubscription(snapshot: APIServiceSessionSnapshot) async -> Bool {
-    guard apiService.canAccess(.subscribe) else { return false }
+    guard apiService.accessPolicy.canSubscribe else { return false }
     do {
       guard apiService.isSessionUnchanged(from: snapshot) else { return false }
       guard

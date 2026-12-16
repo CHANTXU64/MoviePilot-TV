@@ -115,6 +115,7 @@ nonisolated enum TopShelfNavigationRejection: String, Equatable, Sendable {
   case foreignAccount
   case staleSession
   case tabUnavailable
+  case detailAccessDenied
   /// 账号没变，但会话身份变了（权限指纹），且无法干净续接时的兜底原因。
   case sessionReplaced
   /// 订阅/Fork 这类贵弹窗正在呈现：按深链入口的规则放弃，不打断用户工作，也不提示。
@@ -133,6 +134,7 @@ nonisolated enum TopShelfNavigationPolicy {
     isLoggedIn: Bool,
     currentSessionID: String,
     currentAccountKey: String? = nil,
+    canViewDetails: Bool,
     visibleTabs: [ContentViewModel.Tab]
   ) -> TopShelfNavigationDisposition {
     decision(
@@ -141,6 +143,7 @@ nonisolated enum TopShelfNavigationPolicy {
       isLoggedIn: isLoggedIn,
       currentSessionID: currentSessionID,
       currentAccountKey: currentAccountKey,
+      canViewDetails: canViewDetails,
       visibleTabs: visibleTabs
     ).disposition
   }
@@ -154,6 +157,7 @@ nonisolated enum TopShelfNavigationPolicy {
     isLoggedIn: Bool,
     currentSessionID: String,
     currentAccountKey: String?,
+    canViewDetails: Bool,
     visibleTabs: [ContentViewModel.Tab]
   ) -> TopShelfNavigationDecision {
     guard isLoggedIn else {
@@ -177,12 +181,12 @@ nonisolated enum TopShelfNavigationPolicy {
         ? .staleSession : .foreignAccount
       return TopShelfNavigationDecision(disposition: .discard, rejection: rejection)
     }
-    guard visibleTabs.contains(route.targetTab) else {
+    guard canViewDetails, visibleTabs.contains(route.targetTab) else {
       // `.wait` 不是丢弃：目标 Tab 只是启动校验期间还没出现，等条件成熟会重新判定。
       // 拒绝原因只属于 `.discard`，等待中的入口不带原因。
       return TopShelfNavigationDecision(
         disposition: isPreparingStartupSession ? .wait : .discard,
-        rejection: isPreparingStartupSession ? nil : .tabUnavailable
+        rejection: isPreparingStartupSession ? nil : (canViewDetails ? .tabUnavailable : .detailAccessDenied)
       )
     }
     return TopShelfNavigationDecision(

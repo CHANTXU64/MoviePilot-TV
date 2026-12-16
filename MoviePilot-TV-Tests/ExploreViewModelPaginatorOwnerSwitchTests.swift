@@ -22,7 +22,7 @@ final class ExploreViewModelPaginatorOwnerSwitchTests: XCTestCase {
       user_name: "explore-user",
       avatar: nil
     )
-    XCTAssertTrue(service.canAccess(.discovery))
+    XCTAssertTrue(service.accessPolicy.canExplore)
 
     // 两个自定义源：api_path 完全一致，仅 prefix/name 不同。
     let sharedPath = "plugin/discover/popular"

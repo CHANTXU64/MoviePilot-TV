@@ -609,7 +609,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
 
   func testForkSheetObservesHandlerAndRetiredHandlerCannotPresentAgain() async throws {
     let owner = TopShelfSheetOwner()
-    let coordinator = ImageNavigationCoordinator(apiService: APIService.isolatedTestingInstance())
+    let coordinator = ImageNavigationCoordinator(apiService: APIService.detailTestingInstance())
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
     let window = UIWindow(windowScene: scene)
@@ -659,7 +659,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
       TopShelfMemberImageURLProtocol.onRequest = nil
     }
     let gate = TopShelfCollectionGate()
-    let coordinator = ImageNavigationCoordinator(apiService: APIService.isolatedTestingInstance())
+    let coordinator = ImageNavigationCoordinator(apiService: APIService.detailTestingInstance())
     coordinator.setStackForeground(true)
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)

@@ -10,7 +10,7 @@ nonisolated enum APIError: Error {
   /// 跳转越过配置边界，或会改变用户确认的操作。
   case untrustedRedirect(RedirectFailure)
   case authenticationChallenge(statusCode: Int, message: String?)
-  /// `/user/current` 已确认 token 有效后返回的业务 403；不是会话失效。
+  /// 业务拒绝。由后端版本约定或当前用户探测确认，不能据此判定会话失效。
   case confirmedForbidden(statusCode: Int, message: String?)
   case credentialsRejected
   case mfaUnsupported

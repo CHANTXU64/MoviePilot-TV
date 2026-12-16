@@ -4,14 +4,33 @@ import Foundation
 @MainActor
 class SubscribeSheetViewModel: ObservableObject {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
-  nonisolated deinit {}
+  nonisolated deinit { filterGroupTask?.cancel() }
 
   @Published var subscribe: Subscribe
   private var original: Subscribe
   @Published var sites: [Site] = []
   @Published var downloaders: [DownloaderConf] = []
   @Published var directories: [TransferDirectoryConf] = []
-  @Published var filterGroups: [FilterRuleGroup] = []
+  private enum RuleGroupOptions {
+    case idle, loading, ready([FilterRuleGroup]), failed
+  }
+  @Published private var ruleGroupOptions: RuleGroupOptions = .idle
+  private(set) var filterGroupTask: Task<Void, Never>?
+
+  var filterGroups: [FilterRuleGroup] {
+    guard case .ready(let groups) = ruleGroupOptions else { return [] }
+    return groups
+  }
+
+  var canEditFilterGroups: Bool {
+    if case .ready = ruleGroupOptions { return true }
+    return false
+  }
+
+  var filterGroupWarning: String? {
+    guard case .failed = ruleGroupOptions else { return nil }
+    return "优先级规则组加载失败，已保留原设置。其他设置仍可保存。"
+  }
   @Published var episodeGroups: [EpisodeGroup] = []
   @Published var isLoading = false
   @Published var isSaving = false
@@ -34,7 +53,7 @@ class SubscribeSheetViewModel: ObservableObject {
   private struct CreatedSubscriptionReceipt {
     let id: Int
     let profileKey: String
-    let session: APIServiceSessionSnapshot
+    var session: APIServiceSessionSnapshot
     /// 发“新增”之前当前账号能看到的订阅。后端按季去重，“新增”拿回的 ID 在这里面就是原本就有的订阅。
     let preexistingIDs: Set<Int>
     /// 认领前不能暂停或删除。保存结果待核对时仍持有回执，供用户重试成功后启用，但退出不能自动删除。
@@ -49,6 +68,12 @@ class SubscribeSheetViewModel: ObservableObject {
   private var shouldNotifySaveSuccessAfterDismiss = false
 
   private let apiService: APIService
+  // 同一面板可跨同账号换票。切号再切回会创建新作用域，不能继续操作旧面板。
+  private weak var owner: SessionScope?
+  private var ownsCurrentSession: Bool {
+    guard let owner else { return false }
+    return owner === apiService.sessionScope
+  }
 
   let resolutionOptions = SubscribeRuleChoices.resolution
 
@@ -209,19 +234,22 @@ class SubscribeSheetViewModel: ObservableObject {
     self.original = subscribe
     self.isNewSubscription = isNewSubscription && subscribe.id == nil
     self.apiService = apiService
+    self.owner = apiService.sessionScope
   }
 
   /// 返回这次是否真正加载完成（订阅已就绪、选项已加载）。
   /// 失败、被取消、会话变了、Sheet 已关闭要回滚时都返回 false，调用方不能只看有没有错误信息。
   @discardableResult
   func loadData() async -> Bool {
-    guard !isLoading else { return false }
-    guard apiService.canAccess(.subscribe) else {
+    guard !isLoading, ownsCurrentSession else { return false }
+    if case .loading = ruleGroupOptions { return false }
+    guard apiService.accessPolicy.canSubscribe else {
       clearLoadedOptions()
       return false
     }
     loadErrorMessage = nil
     canRetryLoad = false
+    ruleGroupOptions = .idle
     let sessionSnapshot = apiService.sessionSnapshot()
     isLoading = true
     defer { isLoading = false }
@@ -229,7 +257,11 @@ class SubscribeSheetViewModel: ObservableObject {
     // 1. 如果是新订阅，最后确认不存在后再执行“创建 -> 暂停 -> 获取”序列
     if isNewSubscription && !hasPreparedSubscription {
       do {
-        if let receipt = currentCreatedSubscriptionReceipt() {
+        if createdSubscriptionReceipt != nil {
+          guard let receipt = currentCreatedSubscriptionReceipt() else {
+            loadErrorMessage = "登录状态已变化，请到订阅列表核对新建的订阅。"
+            return false
+          }
           if shouldRollbackCreatedSubscription {
             await rollbackCreatedSubscriptionIfNeeded()
             clearLoadedOptions()
@@ -337,17 +369,15 @@ class SubscribeSheetViewModel: ObservableObject {
       async let directoriesTask = apiService.fetchDirectories()
 
       let (s, d, dir) = try await (sitesTask, downloadersTask, directoriesTask)
-      let f = apiService.canRequestSuperUserEndpoints
-        ? try await apiService.fetchFilterRuleGroups()
-        : []
-      guard canPublishLoadResult(from: sessionSnapshot) else {
-        clearLoadedOptions()
-        return false
+      try apiService.validateSessionSnapshot(sessionSnapshot)
+      if apiService.accessPolicy.isAdministrator {
+        let groups = try await apiService.fetchFilterRuleGroups()
+        try apiService.validateSessionSnapshot(sessionSnapshot)
+        ruleGroupOptions = .ready(groups)
       }
       self.sites = s.filter { $0.is_active?.value == true }
       self.downloaders = d
       self.directories = dir
-      self.filterGroups = f
 
       if subscribe.type == "电视剧",
         let tmdbId = Self.tmdbEpisodeGroupID(from: subscribe)
@@ -360,13 +390,54 @@ class SubscribeSheetViewModel: ObservableObject {
         self.episodeGroups = groups
       }
     } catch {
-      Logger.error("Failed to load subscription options: \(error)")
       clearLoadedOptions()
+      guard canPublishLoadResult(from: sessionSnapshot), !Task.isCancelled, !(error is CancellationError)
+      else { return false }
+      Logger.error("Failed to load subscription options: \(error)")
       canRetryLoad = true
       loadErrorMessage = APIError.failureText(error, fallback: "订阅设置没有加载完整，请重试。")
       return false
     }
+    // 首次加载和主表单重试都只等待必需选项，规则组慢时仍可保存。
+    if !apiService.accessPolicy.isAdministrator {
+      if apiService.accessPolicy.canReadRules {
+        loadMemberFilterGroups(from: sessionSnapshot)
+      } else {
+        // 旧版没有查询入口，仍可手动选「默认规则」清空已有选择。
+        ruleGroupOptions = .ready([])
+      }
+    }
     return true
+  }
+
+  func retryFilterGroups() {
+    guard case .failed = ruleGroupOptions, !isSaving, ownsCurrentSession else { return }
+    loadMemberFilterGroups(from: apiService.sessionSnapshot())
+  }
+
+  private func loadMemberFilterGroups(from snapshot: APIServiceSessionSnapshot) {
+    guard canPublishLoadResult(from: snapshot), apiService.accessPolicy.canReadRules,
+      !Task.isCancelled, !shouldRollbackCreatedSubscription else { return }
+    ruleGroupOptions = .loading
+    filterGroupTask = Task { [weak self, apiService] in
+      defer { self?.filterGroupTask = nil }
+      do {
+        try apiService.validateSessionSnapshot(snapshot)
+        let groups = try await apiService.fetchFilterRuleGroups()
+        try apiService.validateSessionSnapshot(snapshot)
+        self?.ruleGroupOptions = .ready(groups)
+      } catch {
+        guard let self else { return }
+        guard !Task.isCancelled, ownsCurrentSession,
+          apiService.accessPolicy.canSubscribe, apiService.accessPolicy.canReadRules else {
+          ruleGroupOptions = .idle
+          return
+        }
+        // 换票会取消旧请求，仍在原面板内时保留独立重试入口。
+        Logger.warning("订阅面板的优先级规则组加载失败")
+        ruleGroupOptions = .failed
+      }
+    }
   }
 
   /// 加载失败且不能重试（已创建的订阅不再属于当前登录），只能关掉重新打开。
@@ -383,7 +454,7 @@ class SubscribeSheetViewModel: ObservableObject {
   }
 
   private func canPublishLoadResult(from snapshot: APIServiceSessionSnapshot) -> Bool {
-    apiService.isSessionUnchanged(from: snapshot) && apiService.canAccess(.subscribe)
+    apiService.isSessionUnchanged(from: snapshot) && apiService.accessPolicy.canSubscribe
   }
 
   /// v3 订阅主身份是 `media_source` + `media_id`；剧集组接口仍要 TMDB 数字 ID。
@@ -406,6 +477,31 @@ class SubscribeSheetViewModel: ObservableObject {
       return nil
     }
     return receipt
+  }
+
+  /// 仅补启用时，服务端可能已重算缺集数或补齐分类 ID。身份核对只用于这次启用，
+  /// 不能更新整份回执，否则之后改写设置时会跳过完整记录核对。
+  private func revalidatePreparedReceipt(
+    from snapshot: APIServiceSessionSnapshot, activationOnly: Bool = false
+  ) async throws {
+    guard let receipt = createdSubscriptionReceipt, hasPreparedSubscription, receipt.phase != .unclaimed,
+      ownsCurrentSession, apiService.profileKey == receipt.profileKey, subscribe.id == receipt.id
+    else { throw APIError.serverMessage("无法确认新建的订阅，请到订阅列表核对。") }
+    let row = try await apiService.fetchSubscriptionIfPresent(id: receipt.id)
+    try apiService.validateSessionSnapshot(snapshot)
+    let changed = APIError.serverMessage("订阅状态已变化，请到订阅列表核对。")
+    guard let row, !row.hasEpisodeTrialMarker else { throw changed }
+    if activationOnly {
+      guard row.state == "S", let identity = original.identity, row.identity == identity,
+        row.type == original.type, row.username == original.username, row.season == original.season,
+        row.episode_group == original.episode_group, row.music_type == original.music_type
+      else { throw changed }
+      return
+    }
+    var expected = original
+    if hasResumedCreatedSubscription { expected.state = "R" }
+    guard row.state == (hasResumedCreatedSubscription ? "R" : "S"), row == expected else { throw changed }
+    createdSubscriptionReceipt?.session = snapshot
   }
 
   private func prepareCreatedSubscription(
@@ -575,7 +671,7 @@ class SubscribeSheetViewModel: ObservableObject {
     sites = []
     downloaders = []
     directories = []
-    filterGroups = []
+    ruleGroupOptions = .idle
     episodeGroups = []
   }
 
@@ -589,9 +685,10 @@ class SubscribeSheetViewModel: ObservableObject {
   ///
   /// 已经保存成功、只是后面的启用或搜索失败时，再调用不会重新保存：设置没改过就只补做没完成的步骤；
   /// 保存后又改了设置，才只写这次的改动。
-  func save() async -> Bool {
-    guard !isSaving else { return false }
-    guard (subscribe.id ?? 0) > 0 else {
+  func save(onSave: ((Subscribe) -> Void)? = nil) async -> Bool {
+    guard !isSaving, !shouldRollbackCreatedSubscription, ownsCurrentSession else { return false }
+    let savedDraft = subscribe
+    guard let id = savedDraft.id, id > 0 else {
       errorMessage = "订阅信息不完整，无法保存。"
       return false
     }
@@ -601,14 +698,32 @@ class SubscribeSheetViewModel: ObservableObject {
     didWriteInLastSave = false
 
     let snapshot = apiService.sessionSnapshot()
+    let needsWrite = !isSaved || savedDraft != original
+    let ownsCreatedSubscription = createdSubscriptionReceipt != nil
+    let needsActivation = ownsCreatedSubscription && !hasResumedCreatedSubscription
+    // 启用或搜索中可能切号，已受理的保存仍返回成功，只有原会话能接收写入的那份草稿。
+    defer {
+      if didWriteInLastSave, canPublishLoadResult(from: snapshot) { onSave?(original) }
+    }
     do {
-      guard apiService.canAccess(.subscribe), apiService.profileKey != nil else {
+      guard apiService.accessPolicy.canSubscribe, apiService.profileKey != nil else {
         return false
       }
-      if !isSaved || subscribe != original {
-        let savedDraft = subscribe
-        let result = try await apiService.saveSubscription(original: original, draft: savedDraft)
-        guard apiService.isSessionUnchanged(from: snapshot) else { throw CancellationError() }
+      if ownsCreatedSubscription, needsWrite || needsActivation, currentCreatedSubscriptionReceipt() == nil {
+        try await revalidatePreparedReceipt(from: snapshot, activationOnly: !needsWrite)
+      }
+      if needsWrite {
+        let result: (success: Bool, message: String?)
+        do {
+          result = try await apiService.saveSubscription(original: original, draft: savedDraft)
+          guard apiService.isSessionUnchanged(from: snapshot) else { throw CancellationError() }
+        } catch {
+          // 写入中途换票无法判断保存结果，关闭面板时不能再自动删除。
+          if !isSaved, !apiService.isSessionUnchanged(from: snapshot) || (error as? APIError)?.isUnconfirmedWrite == true {
+            createdSubscriptionReceipt?.phase = .saveUnconfirmed
+          }
+          throw error
+        }
         guard result.success else {
           errorMessage =
             MediaIdentifier.normalizedString(result.message)
@@ -629,17 +744,11 @@ class SubscribeSheetViewModel: ObservableObject {
         }
       }
 
-      guard let id = subscribe.id else { return true }
-
-      let ownsCreatedSubscription = currentCreatedSubscriptionReceipt() != nil
-      if ownsCreatedSubscription && !hasResumedCreatedSubscription {
+      if needsActivation {
         do {
-          guard apiService.isSessionUnchanged(from: snapshot) else { return true }
-          let result = try await apiService.updateSubscriptionStatus(
-            id: id,
-            state: "R"
-          )
-          guard apiService.isSessionUnchanged(from: snapshot) else { return true }
+          try apiService.validateSessionSnapshot(snapshot)
+          let result = try await apiService.updateSubscriptionStatus(id: id, state: "R")
+          try apiService.validateSessionSnapshot(snapshot)
           guard result.success else {
             errorMessage =
               MediaIdentifier.normalizedString(result.message)
@@ -648,6 +757,9 @@ class SubscribeSheetViewModel: ObservableObject {
           }
           hasResumedCreatedSubscription = true
         } catch is CancellationError {
+          if ownsCurrentSession, !apiService.isSessionUnchanged(from: snapshot) {
+            errorMessage = "订阅已保存，登录凭据已刷新，尚未确认是否启用。请重试以核对状态并启用。"
+          }
           return true
         } catch {
           needsRefresh = (error as? APIError)?.isUnconfirmedWrite != true
@@ -686,15 +798,16 @@ class SubscribeSheetViewModel: ObservableObject {
     } catch {
       Logger.error("Failed to save subscription: \(error)")
       guard canPublishLoadResult(from: snapshot) else { return false }
-      if (error as? APIError)?.isUnconfirmedWrite == true, !isSaved, currentCreatedSubscriptionReceipt() != nil {
-        createdSubscriptionReceipt?.phase = .saveUnconfirmed
-      }
-      errorMessage = APIError.failureText(error, fallback: "暂时无法保存订阅，请稍后重试。")
+      let fallback = needsActivation && !needsWrite
+        ? "订阅已保存，无法确认原订阅仍处于暂停状态，未重新启用。"
+        : "暂时无法保存订阅，请稍后重试。"
+      errorMessage = APIError.failureText(error, fallback: fallback)
       return false
     }
   }
 
   func cancel(wasSavingOnDismiss: Bool = false) async {
+    filterGroupTask?.cancel()
     if wasSavingOnDismiss || isSaving {
       shouldNotifySaveSuccessAfterDismiss = true
       if isSaved {
@@ -708,10 +821,9 @@ class SubscribeSheetViewModel: ObservableObject {
   }
 
   private func rollbackCreatedSubscriptionIfNeeded() async {
-    guard !isRollingBackCreatedSubscription,
-      !isSaved,
-      let receipt = currentCreatedSubscriptionReceipt(), receipt.phase != .saveUnconfirmed,
-      apiService.canAccess(.subscribe)
+    guard !isRollingBackCreatedSubscription, !isSaved, ownsCurrentSession,
+      let receipt = createdSubscriptionReceipt, receipt.phase != .saveUnconfirmed,
+      apiService.accessPolicy.canSubscribe
     else {
       return
     }
@@ -719,6 +831,9 @@ class SubscribeSheetViewModel: ObservableObject {
     defer { isRollingBackCreatedSubscription = false }
 
     do {
+      if currentCreatedSubscriptionReceipt() == nil {
+        try await revalidatePreparedReceipt(from: apiService.sessionSnapshot())
+      }
       // 还没认清的回执先读一遍：只删确认是本次新建的那条；原本就有的、试看订阅、读不到的都不删。
       if receipt.phase == .unclaimed {
         let row = try await apiService.fetchSubscriptionIfPresent(id: receipt.id)

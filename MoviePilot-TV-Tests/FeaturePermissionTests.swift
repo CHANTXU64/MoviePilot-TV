@@ -1,0 +1,513 @@
+import Foundation
+import SwiftUI
+import XCTest
+
+@testable import MoviePilot_TV
+
+@MainActor
+final class FeaturePermissionTests: XCTestCase {
+  private func user(
+    _ features: [String: Bool] = [:],
+    categories: [String: Bool] = ["discovery": true, "subscribe": true, "manage": true, "search": true],
+    admin: Bool = false
+  ) -> Token {
+    Token(
+      access_token: "test", token_type: "bearer", super_user: FlexibleBool(admin),
+      permissions: categories, features: features, user_id: 17, user_name: "viewer", avatar: nil)
+  }
+
+  private func service(
+    _ token: Token, version: String? = "v3.3.5", mode: String = "options"
+  ) -> APIService {
+    let api = APIService.isolatedTestingInstance()
+    api.replaceSessionForTesting(
+      baseURL: "https://permissions.local/\(mode)", token: token.access_token, currentUser: token)
+    api.settings = version.map { GlobalSettings(BACKEND_VERSION: $0) }
+    return api
+  }
+
+  override func setUp() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(FeaturePermissionProtocol.self))
+    FeaturePermissionProtocol.reset()
+  }
+
+  override func tearDown() async throws {
+    APIService.removeURLProtocolForTesting(FeaturePermissionProtocol.self)
+  }
+
+  func testFeatureValuesAreStrictAndUnknownFlagsRoundTripWithoutGrantingAccess() throws {
+    let raw = #"""
+      {"access_token":"t","token_type":"bearer","super_user":false,"user_name":"viewer",
+       "permissions":{"discovery":true,"search":1,"subscribe":"true","future":true,
+        "features":{"discovery.recommend":false,"discovery.explore":"false","search.resource":true,
+                    "subscribe.share":1,"plugin.demo":true,"future.key":false}}}
+      """#
+    let token = try JSONDecoder().decode(Token.self, from: Data(raw.utf8))
+    let policy = AccessPolicy(user: token)
+    XCTAssertFalse(policy.canRecommend)
+    XCTAssertTrue(policy.canExplore)
+    XCTAssertFalse(policy.canSearchResources)
+    XCTAssertFalse(policy.canSubscribe)
+    XCTAssertEqual(token.userPermissions.flags?.features, [
+      "discovery.recommend": false, "search.resource": true, "plugin.demo": true, "future.key": false,
+    ])
+    let stored = try JSONEncoder().encode(token.withoutPersistedAccessToken())
+    let restored = try JSONDecoder().decode(Token.self, from: stored).withRestoredAccessToken("t")
+    XCTAssertEqual(restored, token)
+    XCTAssertEqual(restored?.permissions?["future"], true)
+  }
+
+  func testFingerprintUsesEveryRegisteredEffectiveFeature() {
+    let baseline = user().userPermissions.fingerprint
+    for key in PermissionFeature.allCases {
+      let enabled = user([key.rawValue: true]).userPermissions
+      let disabled = user([key.rawValue: false]).userPermissions
+      XCTAssertEqual(baseline, enabled.fingerprint, key.rawValue)
+      XCTAssertNotEqual(baseline, disabled.fingerprint, key.rawValue)
+      XCTAssertFalse(disabled.allows(key))
+      XCTAssertTrue(AccessPolicy(user: user([key.rawValue: false], admin: true)).allows(key))
+      XCTAssertFalse(AccessPolicy(user: user([key.rawValue: true], categories: [:])).allows(key))
+    }
+    XCTAssertEqual(baseline, user(["plugin.custom": false, "future": true]).userPermissions.fingerprint)
+    XCTAssertNotEqual(baseline, user(admin: true).userPermissions.fingerprint)
+  }
+
+  func testCombinedPagesAndActionsHaveIndependentRequirements() async throws {
+    let none = user(Dictionary(uniqueKeysWithValues: PermissionFeature.allCases.map { ($0.rawValue, false) }))
+    let api = service(none)
+    XCTAssertEqual(ContentViewModel.visibleTabs(for: none), [.home, .system])
+    XCTAssertTrue(SearchViewModel(apiService: api).availableSearchTypes.isEmpty)
+    let subscriptions = SubscriptionsViewModel(apiService: api)
+    await subscriptions.loadData()
+    await DownloadTaskViewModel(apiService: api).initialLoad()
+    await SiteFilterViewModel(apiService: api).loadSites()
+    XCTAssertTrue(FeaturePermissionProtocol.requests.isEmpty)
+    XCTAssertTrue(api.accessPolicy.canSubscribe)
+    XCTAssertTrue(api.accessPolicy.canAddDownload)
+    let torrent = try JSONDecoder().decode(TorrentInfo.self, from: Data(#"{"title":"资源"}"#.utf8))
+    var added = false
+    let download = AddDownloadViewModel(torrent: torrent, onSuccess: { added = true }, apiService: api)
+    await download.loadData()
+    await download.addDownload()
+    XCTAssertTrue(added)
+    XCTAssertTrue(FeaturePermissionProtocol.requests.contains { $0.path.hasSuffix("/download/add") })
+
+    let limited = user([
+      "discovery.recommend": false, "search.resource": false, "subscribe.movie": false,
+      "subscribe.share": false, "manage.downloading": false, "manage.filemanager": false,
+    ])
+    let partial = service(limited)
+    XCTAssertEqual(ContentViewModel.visibleTabs(for: limited), [.home, .subscriptions, .explore, .search, .status, .system])
+    XCTAssertEqual(SearchViewModel(apiService: partial).availableSearchTypes, [.unified])
+    XCTAssertTrue(partial.accessPolicy.canTransfer(fromHistory: true))
+    XCTAssertFalse(partial.accessPolicy.canTransfer(fromHistory: false))
+    let rows = SubscriptionsViewModel(apiService: partial)
+    await rows.loadData()
+    XCTAssertTrue(rows.movieSubscriptions.isEmpty)
+    XCTAssertEqual(rows.tvSubscriptions.map(\.name), ["剧集"])
+    let explore = ExploreViewModel(apiService: partial, sourcePolicy: .contentSettings)
+    await explore.refreshSources()
+    XCTAssertFalse(explore.availableSources.contains(.subscriptionShare))
+    let reversed = AccessPolicy(user: user(["manage.history": false]))
+    XCTAssertTrue(reversed.canViewStatus)
+    XCTAssertFalse(reversed.canTransfer(fromHistory: true))
+    XCTAssertTrue(reversed.canTransfer(fromHistory: false))
+  }
+
+  func testManualTransferChecksTheHistoryIDOfEachSubmittedForm() async {
+    let api = service(user(["manage.filemanager": false]))
+    var sent: [Int] = []
+    for ids in [[12], [0], [12, 0], [12, 13]] {
+      let model = ReorganizeViewModel(
+        logIds: ids, fileItem: nil,
+        previewRequest: { form in
+          sent.append(form.logid)
+          return .empty
+        }, apiService: api)
+      _ = await model.preview()
+    }
+    XCTAssertEqual(sent, [12, 12, 13])
+  }
+
+  func testDetailDeniedBeforeNavigationAndPreloadButMediaDataRemainsReadable() async throws {
+    let api = service(user(["discovery.explore": false]))
+    XCTAssertTrue(api.accessPolicy.canRecommend)
+    XCTAssertFalse(api.accessPolicy.canViewDetails)
+    XCTAssertFalse(api.accessPolicy.canPublish(TopShelfSelection(shelfID: "recommend/test", title: "推荐")))
+    let stack = ImageNavigationCoordinator(apiService: api)
+    stack.setStackPresentation(isSelected: true, scenePhase: .active)
+    defer { stack.retire() }
+    let media = MediaInfo(tmdb_id: 17, title: "电影", type: "电影")
+    let handler = MediaActionHandler(apiService: api)
+    let notices = NotificationCounter()
+    let observer = NotificationCenter.default.addObserver(
+      forName: .detailAccessDenied, object: api, queue: nil
+    ) { _ in notices.increment() }
+    defer { NotificationCenter.default.removeObserver(observer) }
+    let home = HomeViewModel(apiService: api)
+    let card = try JSONDecoder().decode(
+      MediaServerPlayItem.self, from: Data(#"{"title":"需识别","type":"电影"}"#.utf8))
+    let latest = await home.cardDestination(for: card, server: "emby", using: handler, source: nil)
+    let resume = await home.continueWatchingDetailTarget(
+      for: card, server: "emby", origin: nil, using: handler, source: nil)
+    XCTAssertNil(latest)
+    XCTAssertNil(resume)
+    let opened = await handler.openMediaDetail(media, in: stack, sourceToken: stack.sourceToken())
+    XCTAssertNil(opened)
+    stack.push(media)
+    stack.push(MediaInfo(title: "合集", type: "合集", collection_id: 20))
+    stack.openExternal(ImageNavigationEntry(route: .media(media)), startsMediaLoad: true)
+    XCTAssertTrue(stack.path.isEmpty)
+    XCTAssertEqual(notices.count(), 6)
+    let person = try JSONDecoder().decode(Person.self, from: Data(#"{"id":"2","name":"演员"}"#.utf8))
+    stack.push(person)
+    XCTAssertEqual(stack.path.count, 1)
+    XCTAssertNil(api.mediaPreloader.preloadFocusedCandidateIfNeeded(for: media))
+    XCTAssertNil(api.mediaPreloader.preloadAuxiliary(for: media, owner: UUID()))
+    _ = api.mediaPreloader.preload(for: media)
+    XCTAssertNil(api.mediaPreloader.peekTask(for: media))
+    XCTAssertTrue(FeaturePermissionProtocol.requests.isEmpty)
+    let detail = try await api.fetchMediaDetail(media: media)
+    XCTAssertEqual(detail.title, "订阅资料")
+  }
+
+  func testForbiddenStreamsReachSearchPagesWithoutStartingFallback() async throws {
+    let api = service(user(), version: "v3.0.0", mode: "denied")
+    let search = SearchViewModel(apiService: api)
+    search.searchType = .resource
+    search.query = "电影"
+    await search.autoSearch()
+    let detail = ResourceResultViewModel(keyword: "电影", apiService: api)
+    await detail.search()
+    let subtitle = SubtitleSearchSession(
+      request: SubtitleSearchRequest(
+        kind: .title(keyword: "电影"), sites: nil, displayTitle: nil, mediaInfo: nil),
+      apiService: api)
+    subtitle.start()
+    let deadline = ContinuousClock.now + .seconds(3)
+    while (search.isLoading || detail.isLoading || subtitle.isSearching) && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    XCTAssertEqual(search.resourceErrorMessage, "没有权限")
+    XCTAssertEqual(detail.errorMessage, "没有权限")
+    XCTAssertEqual(subtitle.errorMessage, "没有权限")
+    XCTAssertEqual(FeaturePermissionProtocol.requests.count, 3)
+    XCTAssertTrue(FeaturePermissionProtocol.requests.allSatisfy { $0.path.hasSuffix("/stream") })
+  }
+
+  func testAccountWarningUsesEffectiveDetailAndResourcePermissionsWithoutBlockingLogin() throws {
+    let token = user(["discovery.explore": false, "search.resource": false])
+    let warning = try XCTUnwrap(AccountPermissionWarning.warning(for: token))
+    XCTAssertEqual(warning.missingPermissions, [.discovery, .search])
+    XCTAssertTrue(warning.message.contains("媒体详情"))
+    XCTAssertTrue(warning.message.contains("资源与字幕搜索"))
+    XCTAssertTrue(token.hasLoginAccessibleFeature)
+    XCTAssertTrue(ContentViewModel.visibleTabs(for: token).contains(.recommend))
+    XCTAssertNil(AccountPermissionWarning.warning(for: user(["discovery.recommend": false])))
+  }
+
+  func testVersionBoundaries() {
+    for version in [nil, "dev", "v2.15.6", "v3.0.0", "v3.2.10", "v3.2.11", "v3.3.4", "v3.3.5", "v3.3.5-1"] {
+      let policy = AccessPolicy(user: user(), backendVersion: version)
+      XCTAssertEqual(policy.canReadRules, version?.hasPrefix("v3") == true)
+      XCTAssertEqual(policy.downloads, ["v3.2.11", "v3.3.4", "v3.3.5", "v3.3.5-1"].contains(version) ? .all : .own)
+      let fallback: AccessPolicy.SearchSiteSource = version == nil || version == "dev" ? .unverifiedSite : .legacySite
+      XCTAssertEqual(policy.searchSiteSource, version?.hasPrefix("v3.3.5") == true ? .site : fallback)
+    }
+    XCTAssertEqual(AccessPolicy(user: user(categories: [:])).downloads, .unavailable)
+    let member = user(categories: ["subscribe": true])
+    XCTAssertEqual(AccessPolicy(user: member, backendVersion: "v3.2.10").downloads, .unavailable)
+    let current = AccessPolicy(user: member, backendVersion: "v3.2.11")
+    XCTAssertEqual(current.downloads, .own)
+    XCTAssertFalse(current.canManageDownloads)
+  }
+
+  func testSearchUsesAllEnabledOptionsAndSubscriptionEditorUsesOnlyRSS() async throws {
+    for categories in [
+      ["search": true], ["search": true, "subscribe": true],
+      ["search": true, "manage": true, "subscribe": true],
+    ] {
+      let api = service(user(["manage.site": false], categories: categories))
+      let settings = SystemViewModel(apiService: api)
+      settings.defaultSearchSites = []
+      settings.defaultSubtitleSearchSites = []
+      let filter = SiteFilterViewModel(apiService: api)
+      await filter.loadSites()
+      XCTAssertEqual(filter.siteScope.range, .enabled)
+      XCTAssertEqual(filter.sitesString, "1,2")
+      filter.selectedSites = []
+      XCTAssertEqual(filter.sitesString(for: .subtitle), "1,2")
+      let handler = MediaActionHandler(apiService: api)
+      let media = MediaInfo(tmdb_id: 17, title: "电影", type: "电影")
+      let resource = await handler.searchResourcesTargetUsingDefaultSites(for: media)
+      let subtitle = await handler.subtitleSearchRequestUsingDefaultSites(for: media)
+      XCTAssertEqual(resource?.sites, "1,2")
+      XCTAssertEqual(subtitle?.sites, "1,2")
+      for try await _ in api.searchTitleStream(keyword: "电影", sites: resource?.sites) {}
+      _ = try await api.searchSubtitles(XCTUnwrap(subtitle))
+      for url in FeaturePermissionProtocol.requests.suffix(2) {
+        XCTAssertEqual(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+          .first { $0.name == "sites" }?.value, "1,2")
+      }
+      settings.defaultSearchSites = [1, 3]
+      settings.defaultSubtitleSearchSites = [3]
+      await settings.loadSites()
+      XCTAssertEqual(settings.defaultSearchSites, [1, 3])
+      XCTAssertEqual(settings.defaultSubtitleSearchSites, [3])
+      if categories["subscribe"] == true {
+        let editor = SubscribeSheetViewModel(
+          subscribe: Subscribe(id: 3, name: "订阅", type: "电影", tmdbid: 17),
+          isNewSubscription: false, apiService: api)
+        await editor.loadData()
+        await editor.filterGroupTask?.value
+        XCTAssertEqual(editor.sites.map(\.id), [1])
+        XCTAssertEqual(editor.filterGroups.map(\.name), ["首选"])
+      }
+      settings.defaultSearchSites = []
+      settings.defaultSubtitleSearchSites = []
+    }
+  }
+
+  func testRefreshKeepsAllEnabledSitesOnlyWithinTheSameScopeAndSource() async throws {
+    let api = service(user(), mode: "refresh")
+    let filter = SiteFilterViewModel(apiService: api)
+    filter.selectedSites = []
+    await filter.loadSites()
+    XCTAssertEqual(filter.sitesString, "1,2")
+    let refresh = Task { await filter.loadSites() }
+    defer { refresh.cancel() }
+    let deadline = ContinuousClock.now + .seconds(3)
+    while !FeaturePermissionProtocol.waitingForResponse && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertTrue(filter.isLoadingSites)
+    XCTAssertEqual(filter.sitesString(for: .subtitle), "1,2")
+    try XCTUnwrap(FeaturePermissionProtocol.takePending()).failRefresh()
+    await refresh.value
+    XCTAssertNotNil(filter.siteLoadError)
+    XCTAssertEqual(filter.sitesString, "1,2")
+    api.settings = GlobalSettings(BACKEND_VERSION: "v3.3.4")
+    XCTAssertNil(filter.sitesString)
+    XCTAssertTrue(filter.availableSites.isEmpty)
+    api.replaceSessionForTesting(baseURL: "https://permissions.local/other", token: "other", currentUser: user())
+    api.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    XCTAssertNil(filter.sitesString)
+  }
+
+  func testSettingsReloadAfterCompletedRSSUsesNewSourceWithoutTrimmingPreferences() async {
+    let api = service(user(categories: ["search": true]), version: nil)
+    let model = SystemViewModel(apiService: api)
+    let previous = model.defaultSearchSites
+    defer { model.defaultSearchSites = previous }
+    model.defaultSearchSites = [2, 3]
+    await model.loadSites()
+    XCTAssertEqual(model.availableSites.map(\.id), [1])
+    api.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    await model.loadSites()
+    XCTAssertEqual(model.availableSites.map(\.id), [1, 2])
+    XCTAssertEqual(model.defaultSearchSites, [2, 3])
+    XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["rss", "site"])
+  }
+
+  func testVersionLostDuringSiteRefreshDoesNotPublishOptionsAsFullConfiguration() async throws {
+    let api = service(user(categories: ["search": true]), mode: "refresh")
+    let filter = SiteFilterViewModel(apiService: api)
+    filter.selectedSites = []
+    await filter.loadSites()
+    let refresh = Task { await filter.loadSites() }
+    defer { refresh.cancel() }
+    let deadline = ContinuousClock.now + .seconds(3)
+    while !FeaturePermissionProtocol.waitingForResponse && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    api.settings = nil
+    try XCTUnwrap(FeaturePermissionProtocol.takePending()).finishSiteOptions()
+    await refresh.value
+    XCTAssertEqual(filter.siteScope.range, .subscription)
+    XCTAssertEqual(filter.availableSites.map(\.id), [1])
+    XCTAssertNil(filter.sitesString)
+    XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["site", "site", "rss"])
+  }
+
+  func testVersionConfirmedWhileLoadingRSSUsesEnabledSearchSites() async throws {
+    let api = service(user(categories: ["search": true]), version: nil, mode: "late")
+    let filter = SiteFilterViewModel(apiService: api)
+    filter.selectedSites = []
+    let load = Task { await filter.loadSites() }
+    defer { load.cancel() }
+    let deadline = ContinuousClock.now + .seconds(3)
+    while !FeaturePermissionProtocol.waitingForResponse && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    api.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    try XCTUnwrap(FeaturePermissionProtocol.takePending()).finishRSS()
+    await load.value
+    XCTAssertEqual(filter.siteScope.range, .enabled)
+    XCTAssertEqual(filter.sitesString, "1,2")
+    XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["rss", "site"])
+  }
+
+  func testOnlyConfirmedFullResponseCanRemoveSavedSites() async throws {
+    for (mode, version, expected) in [
+      ("options", "v3.3.5", [1, 3, 9]), ("empty", "v3.3.5", [1, 3, 9]),
+      ("failed", "v3.3.5", [1, 3, 9]), ("full", "v3.3.5", [1, 3]),
+      ("full", "v3.3.4", [1, 3]), ("full", nil, [1, 3, 9]),
+    ] {
+      let api = service(user(), version: version, mode: mode)
+      let settings = SystemViewModel(apiService: api)
+      settings.defaultSearchSites = [1, 3, 9]
+      await settings.loadSites()
+      XCTAssertEqual(settings.defaultSearchSites.sorted(), expected, mode)
+      XCTAssertEqual(settings.siteLoadError != nil, mode == "failed")
+      settings.defaultSearchSites = []
+    }
+    for version in ["v3.3.4", nil] {
+      let api = service(user(categories: ["search": true]), version: version)
+      let scope = try await api.fetchSearchableSites()
+      XCTAssertEqual(scope.range, .subscription)
+      XCTAssertNil(scope.query(for: []))
+      XCTAssertEqual(scope.sites.map(\.id), [1])
+    }
+  }
+
+  func testMemberRuleQueriesKeepValidGroupsAndApplyValidRulesAmongSparseEntries() async throws {
+    let api = service(user(), mode: "sparse")
+    let editor = SubscribeSheetViewModel(
+      subscribe: Subscribe(id: 3, name: "订阅", type: "电影", tmdbid: 17), apiService: api)
+    let loaded = await editor.loadData()
+    await editor.filterGroupTask?.value
+    XCTAssertTrue(loaded)
+    XCTAssertNil(editor.filterGroupWarning)
+    XCTAssertEqual(editor.ruleOptions.filterGroups.map(\.name), ["首选", "备选"])
+    let settings = SystemViewModel(apiService: api)
+    settings.selectedHardFilterRuleId = "keep"
+    defer { settings.selectedHardFilterRuleId = nil }
+    await settings.loadCustomFilterRules()
+    XCTAssertEqual(settings.customFilterRules.map(\.id), ["keep", "another"])
+    XCTAssertEqual(settings.selectedHardFilterRuleId, "keep")
+    let rows = try JSONDecoder().decode([Context].self, from: Data(
+      #"[{"torrent_info":{"title":"电影 2160p"}},{"torrent_info":{"title":"电影 720p"}}]"#.utf8))
+    let filtered = try await CustomFilterService.applyHardAndSoftFilter(to: rows, using: api)
+    XCTAssertEqual(filtered.compactMap { $0.torrent_info?.title }, ["电影 2160p"])
+  }
+
+  func testFailedMemberRuleListDoesNotClearSavedFilter() async {
+    let api = service(user(), mode: "invalid-rule-list")
+    let settings = SystemViewModel(apiService: api)
+    settings.selectedHardFilterRuleId = "keep"
+    defer { settings.selectedHardFilterRuleId = nil }
+    await settings.loadCustomFilterRules()
+    XCTAssertTrue(settings.rulesLoadFailed)
+    XCTAssertEqual(settings.selectedHardFilterRuleId, "keep")
+  }
+
+  func testMemberRuleQueriesAndMissingFilterCleanup() async throws {
+    let api = service(user(), version: "v3.0.0")
+    let settings = SystemViewModel(apiService: api)
+    settings.selectedHardFilterRuleId = "missing"
+    settings.selectedSoftFilterRuleId = "kept"
+    defer {
+      settings.selectedHardFilterRuleId = nil
+      settings.selectedSoftFilterRuleId = nil
+    }
+    await settings.loadCustomFilterRules()
+    XCTAssertNil(settings.selectedHardFilterRuleId)
+    XCTAssertEqual(settings.selectedSoftFilterRuleId, "kept")
+    XCTAssertEqual(settings.customFilterRules.map(\.id), ["kept"])
+    let groups = try await api.fetchFilterRuleGroups()
+    XCTAssertEqual(groups.first?.name, "首选")
+    XCTAssertEqual(FeaturePermissionProtocol.requests.compactMap(\.query), ["include_group_refs=false", "include_usage=false"])
+  }
+}
+
+private final class FeaturePermissionProtocol: URLProtocol {
+  private static let lock = NSLock()
+  nonisolated(unsafe) private static var recorded: [URL] = []
+  nonisolated(unsafe) private static var pending: FeaturePermissionProtocol?
+  static var waitingForResponse: Bool { lock.withLock { pending != nil } }
+  static func takePending() -> FeaturePermissionProtocol? {
+    lock.withLock {
+      defer { pending = nil }
+      return pending
+    }
+  }
+  static var requests: [URL] { lock.withLock { recorded } }
+  static func reset() { lock.withLock { recorded.removeAll() } }
+
+  override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "permissions.local" }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func stopLoading() {
+    Self.lock.withLock { if Self.pending === self { Self.pending = nil } }
+  }
+
+  func finishSiteOptions() {
+    send(body: #"[{"id":2,"name":"二","is_active":true}]"#, status: 200)
+  }
+
+  func failRefresh() {
+    send(body: "{}", status: 500)
+  }
+
+  func finishRSS() {
+    send(body: #"[{"id":1,"name":"一","is_active":true}]"#, status: 200)
+  }
+
+  override func startLoading() {
+    guard let url = request.url else { return }
+    Self.lock.withLock { Self.recorded.append(url) }
+    let path = url.path.split(separator: "/").dropFirst(3).joined(separator: "/")
+    var status = 200
+    let body: String
+    switch path {
+    case _ where url.pathComponents[1] == "denied": status = 403; body = "{}"
+    case "site":
+      if url.pathComponents[1] == "refresh", Self.requests.count > 1 {
+        Self.lock.withLock { Self.pending = self }
+        return
+      }
+      switch url.pathComponents[1] {
+      case "failed": status = 500; body = "{}"
+      case "empty": body = "[]"
+      case "full": body = #"[{"id":1,"name":"一","is_active":true},{"id":2,"name":"二","is_active":true},{"id":3,"name":"三","is_active":false}]"#
+      default: body = #"[{"id":1,"name":"一","is_active":true},{"id":2,"name":"二","is_active":true}]"#
+      }
+    case "site/rss":
+      if url.pathComponents[1] == "late" {
+        Self.lock.withLock { Self.pending = self }
+      } else {
+        finishRSS()
+      }
+      return
+    case "download/clients": body = "[]"
+    case "download/add": body = #"{"success":true}"#
+    case "system/setting/public/Directories": body = #"{"value":[]}"#
+    case "rule/custom" where url.pathComponents[1] == "invalid-rule-list":
+      body = #"{"success":true,"data":{"count":0}}"#
+    case "rule/custom" where url.pathComponents[1] == "sparse":
+      body = #"""
+        {"success":true,"data":{"rules":[
+          {"id":"keep","name":"高清","include":"2160p"},{"id":"no-name"},{"id":"null","name":null},
+          {"id":"blank","name":""},{"name":"无 ID"},{"id":"","name":"空 ID"},{"id":"another","name":"其他"}
+        ]}}
+        """#
+    case "rule/groups" where url.pathComponents[1] == "sparse":
+      body = #"{"success":true,"data":{"rule_groups":[{"name":"首选"},{},{"name":null},{"name":""},{"name":"备选"}]}}"#
+    case "rule/custom": body = #"{"success":true,"data":{"rules":[{"id":"kept","name":"保留"}]}}"#
+    case "rule/groups": body = #"{"success":true,"data":{"rule_groups":[{"name":"首选"}]}}"#
+    case "subscribe": body = #"[{"id":1,"name":"电影","type":"电影"},{"id":2,"name":"剧集","type":"电视剧"}]"#
+    case "search/title/stream": body = "data: {\"type\":\"done\"}\n\n"
+    case "media/17": body = #"{"tmdb_id":17,"title":"订阅资料","type":"电影"}"#
+    case let other where other.hasPrefix("search/subtitle/") || other.hasPrefix("discover/"): body = "[]"
+    default: status = 404; body = "{}"
+    }
+    send(body: body, status: status)
+  }
+
+  private func send(body: String, status: Int) {
+    guard let url = request.url else { return }
+    let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: Data(body.utf8))
+    client?.urlProtocolDidFinishLoading(self)
+  }
+}

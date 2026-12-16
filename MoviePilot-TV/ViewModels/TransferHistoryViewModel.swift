@@ -134,7 +134,7 @@ class TransferHistoryViewModel: ObservableObject {
   func search(with text: String) {
     guard !isMutatingHistory else { return }
     queryGeneration += 1
-    guard apiService.canAccess(.manage) else {
+    guard apiService.accessPolicy.canViewHistory else {
       searchText = text
       clearForRestrictedUser()
       return
@@ -177,7 +177,7 @@ class TransferHistoryViewModel: ObservableObject {
     queryGeneration += 1
     errorMessage = nil
     isLoadingMore = false
-    guard apiService.canAccess(.manage) else {
+    guard apiService.accessPolicy.canViewHistory else {
       clearForRestrictedUser()
       return
     }
@@ -212,7 +212,7 @@ class TransferHistoryViewModel: ObservableObject {
   }
 
   private func loadStorages() async {
-    guard apiService.canAccess(.manage) else {
+    guard apiService.accessPolicy.canViewHistory else {
       storageDict = [:]
       return
     }
@@ -236,7 +236,7 @@ class TransferHistoryViewModel: ObservableObject {
   func loadMore(currentItemId: TransferHistory.ID) async {
     guard !isMutatingHistory else { return }
     errorMessage = nil
-    guard apiService.canAccess(.manage) else { return }
+    guard apiService.accessPolicy.canViewHistory else { return }
     guard !isLoadingMore else { return }
 
     // 以“展示层”位置判断是否触底，避免 focus 落在 prependedItems 时被 Paginator 忽略。
@@ -266,7 +266,7 @@ class TransferHistoryViewModel: ObservableObject {
     errorMessage = nil
     mutationRetryMessage = nil
     guard apiService.isSessionUnchanged(from: sourceSession),
-      apiService.canAccess(.manage), !isMutatingHistory
+      apiService.accessPolicy.canViewHistory, !isMutatingHistory
     else { return }
     isDeleting = true
     defer { isDeleting = false }
@@ -344,7 +344,7 @@ class TransferHistoryViewModel: ObservableObject {
     errorMessage = nil
     mutationRetryMessage = nil
     guard apiService.isSessionUnchanged(from: sourceSession),
-      apiService.canAccess(.manage), !isMutatingHistory,
+      apiService.accessPolicy.canViewHistory, !isMutatingHistory,
       batchDeleteTask == nil, !itemsToDelete.isEmpty
     else { return }
 
@@ -423,7 +423,7 @@ class TransferHistoryViewModel: ObservableObject {
     sourceSession: APIServiceSessionSnapshot
   ) async throws -> String? {
     guard apiService.isSessionUnchanged(from: sourceSession),
-      apiService.canAccess(.manage), !isMutatingHistory, !expectedItems.isEmpty
+      apiService.accessPolicy.canViewHistory, !isMutatingHistory, !expectedItems.isEmpty
     else {
       throw CancellationError()
     }
@@ -548,7 +548,7 @@ class TransferHistoryViewModel: ObservableObject {
   // MARK: - Polling Helpers
 
   func fetchLatest() async {
-    guard apiService.canAccess(.manage), !isMutatingHistory else { return }
+    guard apiService.accessPolicy.canViewHistory, !isMutatingHistory else { return }
     let sessionSnapshot = apiService.sessionSnapshot()
     let pollGeneration = queryGeneration
     let pollFetcher = fetcher
@@ -773,7 +773,7 @@ class TransferHistoryViewModel: ObservableObject {
     errorMessage = nil
     mutationRetryMessage = nil
     guard apiService.isSessionUnchanged(from: sourceSession),
-      apiService.canAccess(.manage)
+      apiService.accessPolicy.canViewHistory
     else { return }
     guard !isMutatingHistory else { return }
     var seenIds = Set<Int>()
@@ -882,7 +882,7 @@ class TransferHistoryViewModel: ObservableObject {
           switch error {
           case APIError.serverMessage(let message), APIError.gatewayStatus(_, let message):
             self.errorMessage = message
-          case APIError.untrustedRedirect:
+          case APIError.untrustedRedirect, APIError.confirmedForbidden:
             self.errorMessage = error.localizedDescription
           default:
             self.errorMessage = "AI 整理失败"

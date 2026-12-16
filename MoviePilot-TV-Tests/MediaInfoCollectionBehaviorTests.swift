@@ -68,7 +68,7 @@ final class MediaInfoCollectionBehaviorTests: XCTestCase {
   }
 
   func testPreloadIfNeededSkipsCollectionsAcrossMediaSources() {
-    let service = APIService.isolatedTestingInstance()
+    let service = APIService.detailTestingInstance()
     let preloader = MediaPreloader(apiService: service)
 
     for source in ["themoviedb", "douban", "bangumi", "anilist", "plugin"] {

@@ -531,12 +531,10 @@ class SystemViewModel: ObservableObject {
   }
 
   // MARK: - 站点设置
-  @Published var availableSites: [Site] = []
-  @Published var isLoadingSites: Bool = false
-  @Published private(set) var hasLoadedSites: Bool = false
-  /// 是否拿到了权威搜索站点域（/site/）。降级为订阅域（/site/rss）时不能用来裁剪默认搜索站点（F-210）。
-  @Published private(set) var loadedSitesAuthoritative: Bool = false
-  @Published private(set) var siteLoadError: String?
+  private let siteFilter: SiteFilterViewModel
+  var availableSites: [Site] { siteFilter.availableSites }
+  var isLoadingSites: Bool { siteFilter.isLoadingSites }
+  var siteLoadError: String? { siteFilter.siteLoadError }
 
   /// 资源搜索默认站点（绑定服务器 + 稳定用户 ID）
   var defaultSearchSites: Set<Int> {
@@ -659,6 +657,7 @@ class SystemViewModel: ObservableObject {
     manifestService: CompatibilityManifestService = .shared
   ) {
     self.apiService = apiService
+    self.siteFilter = SiteFilterViewModel(apiService: apiService)
     self.appUpdateService = appUpdateService
     self.manifestService = manifestService
     latestAppReleaseTag = appUpdateService.cachedLatestTag
@@ -674,6 +673,9 @@ class SystemViewModel: ObservableObject {
     lastSessionEpoch = apiService.session.epoch
     reloadTrackSettings()
     checkKeychainStatus()
+    siteFilter.objectWillChange
+      .sink { [weak self] in self?.objectWillChange.send() }
+      .store(in: &cancellables)
     apiService.$session
       .sink { [weak self] session in
         self?.updateStorageStatus(for: session)
@@ -884,30 +886,13 @@ class SystemViewModel: ObservableObject {
 
   /// 从后端加载站点列表
   func loadSites() async {
-    guard apiService.canAccess(.search) else {
-      availableSites = []
-      siteLoadError = nil
-      return
-    }
-    guard !isLoadingSites else { return }
-    isLoadingSites = true
-    siteLoadError = nil
-    defer {
-      isLoadingSites = false
-    }
-    do {
-      let (sites, authoritative) = try await apiService.fetchSearchableSites()
-      availableSites = sites
-      loadedSitesAuthoritative = authoritative
-      hasLoadedSites = true
-      defaultSearchSites = defaultSearchSites
-      defaultSubtitleSearchSites = defaultSubtitleSearchSites
-      Logger.info("[SystemViewModel] 加载到 \(availableSites.count) 个站点\(authoritative ? "" : "（订阅域）")")
-    } catch is CancellationError {
-      return
-    } catch {
-      siteLoadError = "站点加载失败，请重试"
-      Logger.error("[SystemViewModel] 加载站点失败: \(error)")
+    await siteFilter.loadSites { [self] scope in
+      // 只用刚刚返回的完整配置清理偏好，刷新失败时保留的列表只供展示和搜索。
+      guard scope.range == .all, apiService.session.profileKey != nil else { return }
+      let resource = scope.normalized(defaultSearchSites)
+      let subtitle = scope.normalized(defaultSubtitleSearchSites)
+      if resource != defaultSearchSites { defaultSearchSites = resource }
+      if subtitle != defaultSubtitleSearchSites { defaultSubtitleSearchSites = subtitle }
     }
   }
 
@@ -915,7 +900,7 @@ class SystemViewModel: ObservableObject {
 
   /// 从后端加载自定义过滤规则
   func loadCustomFilterRules() async {
-    guard apiService.canRequestSuperUserEndpoints else {
+    guard apiService.accessPolicy.canReadRules else {
       customFilterRules = []
       rulesLoadFailed = false
       return
@@ -997,20 +982,19 @@ class SystemViewModel: ObservableObject {
   }
 
   private static func resolvedDefaultSearchSitesString(prefix: String, apiService: APIService) async -> String? {
-    guard apiService.canAccess(.search) else { return nil }
+    guard apiService.accessPolicy.canSearchResources else { return nil }
     let snapshot = apiService.sessionSnapshot()
     let selection = storedSiteIDs(prefix: prefix, apiService: apiService)
     do {
-      let (sites, authoritative) = try await apiService.fetchSearchableSites()
+      let scope = try await apiService.fetchSearchableSites()
       guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return nil }
-      let scope = SearchSiteScope(sites: sites, authoritative: authoritative)
       return scope.query(for: scope.normalized(selection))
     } catch is CancellationError {
       return nil
     } catch {
       guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return nil }
       Logger.error("[SystemViewModel] 加载默认搜索站点失败: \(error)")
-      return SearchSiteScope(sites: [], authoritative: false).query(for: selection)
+      return SearchSiteScope.unavailable.query(for: selection)
     }
   }
 
@@ -1058,18 +1042,13 @@ class SystemViewModel: ObservableObject {
 
   private func updateStoredSiteIDs(_ sites: Set<Int>, prefix: String) {
     guard let key = Self.userDefaultsKey(prefix, apiService: apiService) else { return }
-    let array = normalizeDefaultSearchSites(sites).sorted()
+    let array = sites.sorted()
     if array.isEmpty {
       UserDefaults.standard.removeObject(forKey: key)
     } else {
       UserDefaults.standard.set(array, forKey: key)
     }
     objectWillChange.send()
-  }
-
-  private func normalizeDefaultSearchSites(_ sites: Set<Int>) -> Set<Int> {
-    SearchSiteScope(sites: availableSites, authoritative: hasLoadedSites && loadedSitesAuthoritative)
-      .normalized(sites)
   }
 
   private static func storedSiteIDs(prefix: String, apiService: APIService) -> Set<Int> {

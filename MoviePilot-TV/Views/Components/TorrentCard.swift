@@ -37,7 +37,7 @@ struct TorrentCard: View {
   }
 
   private var canAddDownload: Bool {
-    apiService.canAccess(.search)
+    apiService.accessPolicy.canAddDownload
   }
 
   /// 主标题规范链：media.title → meta.name → torrent.title；纯空白视为缺值。

@@ -65,8 +65,8 @@ final class ContentViewModelBehaviorTests: XCTestCase {
 
     XCTAssertEqual(service.currentUser?.user_name, "refreshed-user")
     XCTAssertFalse(viewModel?.isPreparingStartupSession == true)
-    XCTAssertFalse(service.canAccess(.discovery))
-    XCTAssertTrue(service.canAccess(.search))
+    XCTAssertFalse(service.accessPolicy.canExplore)
+    XCTAssertTrue(service.accessPolicy.canSearchResources)
     let paths = await ContentViewModelURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1)
   }

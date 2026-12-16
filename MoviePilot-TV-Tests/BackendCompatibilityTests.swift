@@ -2490,7 +2490,7 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
         let siteFilter = SiteFilterViewModel(apiService: service)
         await siteFilter.loadSites()
         XCTAssertTrue(siteFilter.hasLoadedSites)
-        XCTAssertTrue(siteFilter.loadedSitesAuthoritative)
+        XCTAssertTrue(siteFilter.siteScope.range.includesAllEnabledSites)
         siteFilter.selectedSites = []
 
         let allSites = try await service.fetchAllSites()
