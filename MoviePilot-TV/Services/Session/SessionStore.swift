@@ -179,11 +179,14 @@ final class SessionStore {
         loginDraft: loginDraft
       )
     }
-    var ownership = record.ownership ?? .upgrade(profile: APIServiceSessionState.profile(
-      baseURL: normalizedURL, user: restoredUser))
+    let profile = APIServiceSessionState.profile(baseURL: normalizedURL, user: restoredUser)
+    var ownership = record.ownership ?? .upgrade(profile: profile)
     ownership.pending = true
     if case .verified(let owner) = ownership.lastConfirmed, !AccountOwner.isValid(owner) {
       ownership = AccountOwnership()
+    } else if ownership.migrationSource != nil, let profile, let owner = ownership.lastConfirmed {
+      // 旧记录只保存来源和上次确认的归属。先固定原目标，不能等下一次探测后再推断。
+      ownership.bindTrialMigration(to: AccountIdentity(profileKey: profile, owner: owner))
     }
     return InitialSession(
       state: APIServiceSessionState(

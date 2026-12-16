@@ -31,11 +31,7 @@ struct APIServiceSessionState: Equatable {
 
   var canMaintainAccount: Bool { token != nil && account != nil && !ownership.pending }
 
-  /// 来源等于当前分区时只表示以后可以迁出，并没有需要补做的迁入。
-  var pendingTrialMigration: String? {
-    guard let source = ownership.migrationSource, let account, source != account.trialKey else { return nil }
-    return source
-  }
+  var pendingTrialMigration: String? { ownership.trialMigration?.source }
 }
 
 enum SessionRefreshResult: Equatable {
@@ -263,7 +259,7 @@ final class SessionManager: ObservableObject {
     state.ownership.pending = true
     state.ownership.credentialRejected = true
     // 撤销原凭据的认领资格，已经绑定目标账号的迁入保留到下次核实。
-    state.ownership.migrationSource = session.pendingTrialMigration
+    state.ownership.migrationSource = nil
     publishSession {
       current.markCredentialRejected(state)
       persistSession(state, username: storedUsername, password: storedPassword)
@@ -361,10 +357,10 @@ final class SessionManager: ObservableObject {
       var next = AccountOwnership()
       if source == .probe && sameProfile {
         next = old.ownership
-      } else if source == .renewal && sameProfile && !malformed {
-        // 新凭据不能认领旧记录。已开始的迁入跟随上次确认的账号，核实一致后才能续做。
+      } else if source == .renewal && sameProfile {
+        // 换票只延续已绑定的迁移，不能继承原凭据的认领资格。
         next.lastConfirmed = old.ownership.lastConfirmed
-        next.migrationSource = old.pendingTrialMigration
+        next.trialMigration = old.ownership.trialMigration
       }
       if let owner, authenticated {
         next.lastConfirmed = owner
@@ -372,10 +368,6 @@ final class SessionManager: ObservableObject {
       } else if malformed || (owner != nil && owner != next.lastConfirmed) {
         next.pending = true
         next.lastConfirmed = nil
-      }
-      // 迁入一旦开始就归原账号，即使连迁移日志都没能写入，也不能让新账号续做。
-      if old.pendingTrialMigration != nil, next.lastConfirmed != old.ownership.lastConfirmed {
-        next.migrationSource = nil
       }
       // 无新结论时沿用以上初值。原凭据保留核实状态，新凭据和冷启动仍须核对。
       ownership = next
@@ -436,12 +428,13 @@ final class SessionManager: ObservableObject {
     }
 
     if next.canMaintainAccount, let account = next.account {
+      next.ownership.bindTrialMigration(to: account)
       let freshFallback = account.owner == .unsupported
         && !EpisodeTrialStorage.hasData(for: account, defaults: store.defaults)
       if let source = next.pendingTrialMigration {
         if source.hasPrefix("episodeTrial.v2."), probe { next.upgradingShelfFrom = session.imageNamespace }
         if EpisodeTrialStorage.migrate(from: source, to: account, defaults: store.defaults) {
-          next.ownership.migrationSource = nil
+          next.ownership.trialMigration = nil
         } else if unchangedProbe {
           // 日志仍留给原分区。再次写入失败时无需重复持久化和通知整个会话。
           previous.applyCheck(check)
@@ -449,7 +442,7 @@ final class SessionManager: ObservableObject {
         }
       }
       // 不把退出或重登前遗留的整个分区转交给后来拿到同一编号的人。
-      if freshFallback, next.ownership.migrationSource == nil {
+      if freshFallback, next.pendingTrialMigration == nil {
         next.ownership.migrationSource = account.trialKey
       }
     }

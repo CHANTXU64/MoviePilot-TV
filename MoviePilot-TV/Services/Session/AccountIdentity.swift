@@ -25,14 +25,29 @@ struct AccountIdentity: Equatable {
   var shelfKey: String? { TopShelfAccountKey.make(from: key) }
 }
 
-/// 仅同一份原始凭据可以认领来源中的数据。换票不可从 owner 缺失反推该资格。
 struct AccountOwnership: Codable, Equatable {
   var lastConfirmed: AccountOwner?
   var pending = true
-  /// 尚无目标或来源就是当前分区时，只代表原凭据的迁移资格。
-  /// 已有不同的目标分区时，代表绑定该账号、尚未完成的迁入。
+  /// 只有原凭据可以认领尚未绑定目标的来源。来源是当前分区时，保留将来迁出的资格。
   var migrationSource: String?
+  /// 来源与目标一同持久化。归属异常时可以清空 lastConfirmed，不会丢失已开始的迁移。
+  struct TrialMigration: Codable, Equatable {
+    let source: String
+    let destination: String
+  }
+  var trialMigration: TrialMigration?
   var credentialRejected: Bool?
+
+  mutating func bindTrialMigration(to account: AccountIdentity) {
+    if let trialMigration {
+      // 只允许原目标续迁。确认换人后也不能将来源退回可认领状态。
+      if trialMigration.destination != account.trialKey { self.trialMigration = nil }
+      return
+    }
+    guard let source = migrationSource, source != account.trialKey else { return }
+    trialMigration = TrialMigration(source: source, destination: account.trialKey)
+    migrationSource = nil
+  }
 
   static func upgrade(profile: String?) -> Self {
     Self(migrationSource: profile.map { "episodeTrial.v2.\($0)" })

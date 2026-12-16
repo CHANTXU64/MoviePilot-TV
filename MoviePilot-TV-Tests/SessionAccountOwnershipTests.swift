@@ -432,13 +432,15 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertNil(settingsHeader)
   }
 
-  private func seedLegacy(downloadOnly: Bool = false) throws -> EpisodeTrialCredential {
+  private func seedLegacy(
+    downloadOnly: Bool = false, ownership: AccountOwnership? = nil
+  ) throws -> EpisodeTrialCredential {
     let user = Token(
       access_token: "", token_type: "bearer", super_user: FlexibleBool(false),
       permissions: ["discovery": true, "search": true, "subscribe": true, "manage": true], user_id: 1, user_name: "original", avatar: nil)
     let record = StoredSessionRecord(
       formatVersion: nil, revision: 1, baseURL: server, token: "original", currentUser: user,
-      username: "original", password: "secret", imageNamespace: "legacy-namespace")
+      username: "original", password: "secret", imageNamespace: "legacy-namespace", ownership: ownership)
     XCTAssertTrue(SessionStore(defaults: defaults, keychain: keychain).saveRecordInKeychain(record))
     let target = EpisodeTrialTarget(
       identity: MediaIdentity(source: "themoviedb", mediaId: "101"), season: 1, episodeGroup: nil,
@@ -1368,6 +1370,97 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertNotNil(list.episodeTrials.trialState(of: row))
     let stillBlocked = try await list.deleteSubscribe(subscribe: row)
     XCTAssertFalse(stillBlocked)
+  }
+
+  func testMalformedProbeIsolatesPartialTrialDataUntilOriginalOwnerReturnsAfterRelaunch() async throws {
+    let (manager, credential) = try await interruptMigration()
+    let previous = manager.current
+    let journal = try XCTUnwrap(defaults.data(forKey: legacy + ".outgoing"))
+    defaults.refused = nil
+    await stub.respond("/widget/context", json: "<html>proxy</html>")
+    await previous.refreshCurrentUserForStartup()
+    XCTAssertFalse(previous.isValid)
+    XCTAssertNil(manager.session.account)
+    XCTAssertFalse(manager.session.canMaintainAccount)
+    XCTAssertTrue(manager.current.sessionScope.episodeTrial.credentials.isEmpty)
+    XCTAssertEqual(defaults.data(forKey: legacy + ".outgoing"), journal)
+
+    let cold = launch()
+    let trial = cold.current.sessionScope.episodeTrial
+    await cold.current.refreshCurrentUserForStartup()
+    XCTAssertNil(cold.session.account)
+    XCTAssertTrue(trial.credentials.isEmpty)
+    XCTAssertEqual(defaults.data(forKey: legacy + ".outgoing"), journal)
+
+    await owner(a)
+    await cold.current.verifyAccount()
+    XCTAssertEqual(cold.session.account?.owner, .verified(a))
+    XCTAssertTrue(trial === cold.current.sessionScope.episodeTrial)
+    XCTAssertEqual(trial.credentials, [credential])
+    XCTAssertTrue(trial.hasSeenFilterGroup)
+    XCTAssertNil(cold.session.pendingTrialMigration)
+    XCTAssertNil(defaults.data(forKey: legacy + ".outgoing"))
+    XCTAssertNil(defaults.data(forKey: legacy + ".credentials"))
+  }
+
+  func testMalformedRenewalBeforeJournalResumesOnlyForBoundOwner() async throws {
+    for sameOwner in [false, true] {
+      let (manager, credential) = try await interruptMigration(beforeJournal: true)
+      defaults.refused = nil
+      await stub.respond("/widget/context", json: #"{"success":true,"data":{}}"#)
+      _ = try await manager.reloginStoredSession()
+      XCTAssertNil(manager.session.account)
+      XCTAssertTrue(manager.current.sessionScope.episodeTrial.credentials.isEmpty)
+      XCTAssertNotNil(defaults.data(forKey: legacy + ".credentials"))
+      manager.rejectCredential(from: manager.current)
+
+      let cold = launch()
+      await owner(sameOwner ? a : b)
+      _ = try await cold.reloginStoredSession()
+      XCTAssertEqual(cold.session.account?.owner, .verified(sameOwner ? a : b))
+      XCTAssertEqual(cold.current.sessionScope.episodeTrial.credentials, sameOwner ? [credential] : [])
+      XCTAssertEqual(cold.current.sessionScope.episodeTrial.hasSeenFilterGroup, sameOwner)
+      XCTAssertEqual(defaults.data(forKey: legacy + ".credentials") == nil, sameOwner)
+      XCTAssertNil(cold.session.pendingTrialMigration)
+      if !sameOwner {
+        await owner(a)
+        await cold.current.refreshCurrentUserForStartup()
+        XCTAssertTrue(cold.current.sessionScope.episodeTrial.credentials.isEmpty)
+        XCTAssertNotNil(defaults.data(forKey: legacy + ".credentials"))
+      }
+    }
+  }
+
+  func testStoredMigrationWithoutExplicitDestinationKeepsOriginalOwner() async throws {
+    for sameOwner in [false, true] {
+      await configure()
+      let old = AccountOwnership(lastConfirmed: .verified(a), pending: false, migrationSource: legacy)
+      let credential = try seedLegacy(ownership: old)
+      let manager = launch()
+      XCTAssertEqual(manager.session.pendingTrialMigration, legacy)
+      XCTAssertTrue(manager.current.sessionScope.episodeTrial.credentials.isEmpty)
+      await stub.respond("/widget/context", json: "<html/>")
+      await manager.current.refreshCurrentUserForStartup()
+      XCTAssertNil(manager.session.account)
+      await owner(sameOwner ? a : b)
+      await manager.current.verifyAccount()
+      XCTAssertEqual(manager.current.sessionScope.episodeTrial.credentials, sameOwner ? [credential] : [])
+      XCTAssertEqual(defaults.data(forKey: legacy + ".credentials") == nil, sameOwner)
+    }
+  }
+
+  func testManualLoginCannotResumeIsolatedMigrationEvenForSameOwner() async throws {
+    let (manager, _) = try await interruptMigration(beforeJournal: true)
+    await stub.respond("/widget/context", json: "<html/>")
+    await manager.current.refreshCurrentUserForStartup()
+    XCTAssertNil(manager.session.account)
+    defaults.refused = nil
+    await owner(a)
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    XCTAssertEqual(manager.session.account?.owner, .verified(a))
+    XCTAssertNil(manager.session.pendingTrialMigration)
+    XCTAssertTrue(manager.current.sessionScope.episodeTrial.credentials.isEmpty)
+    XCTAssertNotNil(defaults.data(forKey: legacy + ".credentials"))
   }
 
   func testBoundMigrationSurvivesRejectionPendingRenewalAndRelaunch() async throws {
