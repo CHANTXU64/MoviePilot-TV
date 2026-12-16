@@ -1311,6 +1311,98 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertNotNil(defaults.data(forKey: key + ".downloads"))
   }
 
+  private func interruptMigration(beforeJournal: Bool = false) async throws -> (SessionManager, EpisodeTrialCredential) {
+    await configure()
+    let credential = try seedLegacy()
+    let destination = AccountIdentity(profileKey: server + "|user:1", owner: .verified(a))
+    defaults.refused = beforeJournal ? legacy + ".outgoing" : destination.trialKey + ".filterGroupSeen"
+    let manager = launch()
+    await manager.current.refreshCurrentUserForStartup()
+    XCTAssertTrue(manager.session.canMaintainAccount)
+    XCTAssertEqual(manager.session.pendingTrialMigration, legacy)
+    return (manager, credential)
+  }
+
+  func testIncompleteTrialMigrationProtectsMarkedRecordAndWholeSeasonOnly() async throws {
+    let (manager, credential) = try await interruptMigration()
+    let api = manager.current
+    let list = SubscriptionsViewModel(apiService: api)
+    let marked = #"{"id":12,"name":"试看的剧","type":"电视剧","season":1,"tmdbid":101,"state":"S","filter":"\#(credential.marker)"}"#
+    let formal = #"{"id":13,"name":"正式订阅","type":"电视剧","season":1,"tmdbid":101,"episode_group":"other"}"#
+    let movie = #"{"id":14,"name":"电影","type":"电影","tmdbid":102}"#
+    await stub.respond("/subscribe", json: "[\(marked),\(formal),\(movie)]")
+    await list.loadData()
+    let row = try XCTUnwrap(list.tvSubscriptions.first { $0.id == 12 })
+    XCTAssertTrue(list.episodeTrials.credentials.isEmpty)
+    for action in ["删除", "搜索", "重置", "恢复"] {
+      do {
+        switch action {
+        case "删除": _ = try await list.deleteSubscribe(subscribe: row)
+        case "搜索": _ = try await list.searchSubscribe(subscribe: row)
+        case "重置": _ = try await list.resetSubscribe(subscribe: row)
+        default: _ = try await list.toggleSubscribeStatus(subscribe: row)
+        }
+        XCTFail("记录还没加载时不能执行\(action)")
+      } catch {
+        XCTAssertTrue(APIError.failureText(error, fallback: "请求失败").contains("试看"))
+      }
+    }
+    let editor = SubscribeSheetViewModel(subscribe: row, apiService: api)
+    editor.subscribe.filter = nil
+    let saved = await editor.save()
+    XCTAssertFalse(saved)
+    XCTAssertTrue(editor.errorMessage?.contains("试看") == true)
+    let season = SubscribeSeasonViewModel(mediaInfo: MediaInfo(tmdb_id: 101, type: "电视剧"), apiService: api)
+    await season.checkSubscriptionStatus(forceRefresh: true)
+    let summary = try XCTUnwrap(season.seasonSubscriptions[1])
+    await season.unsubscribeSeason(summary)
+    XCTAssertTrue(season.errorMessage?.contains("试看") == true)
+    let calls = await stub.calls(under: "/subscribe")
+    XCTAssertTrue(calls.allSatisfy { $0 == "GET /api/v1/subscribe" }, "\(calls)")
+    await stub.respond("/subscribe/14", json: #"{"success":true}"#)
+    let unrelated = try XCTUnwrap(list.movieSubscriptions.first)
+    let deleted = try await list.deleteSubscribe(subscribe: unrelated)
+    XCTAssertTrue(deleted)
+    defaults.refused = nil
+    await api.verifyAccount()
+    XCTAssertNotNil(list.episodeTrials.trialState(of: row))
+    let stillBlocked = try await list.deleteSubscribe(subscribe: row)
+    XCTAssertFalse(stillBlocked)
+  }
+
+  func testBoundMigrationSurvivesRejectionPendingRenewalAndRelaunch() async throws {
+    let (manager, credential) = try await interruptMigration()
+    manager.rejectCredential(from: manager.current)
+    XCTAssertEqual(manager.session.pendingTrialMigration, legacy)
+    await stub.respond("/widget/context", status: -1)
+    _ = try await manager.reloginStoredSession()
+    XCTAssertTrue(manager.session.ownership.pending)
+    XCTAssertEqual(manager.session.pendingTrialMigration, legacy)
+    defaults.refused = nil
+    let cold = launch()
+    let service = cold.current.sessionScope.episodeTrial
+    XCTAssertTrue(service.credentials.isEmpty, "待核对时不能读到只写了一部分的目标分区")
+    await owner(a)
+    await cold.current.refreshCurrentUserForStartup()
+    XCTAssertEqual(service.credentials, [credential])
+    XCTAssertTrue(service.hasSeenFilterGroup)
+    XCTAssertNil(cold.session.ownership.migrationSource)
+    XCTAssertNil(defaults.data(forKey: legacy + ".outgoing"))
+    XCTAssertNil(defaults.data(forKey: legacy + ".credentials"))
+  }
+
+  func testBoundMigrationBeforeJournalCanFinishOnlyForSameOwnerOnRenewal() async throws {
+    for sameOwner in [false, true] {
+      let (manager, credential) = try await interruptMigration(beforeJournal: true)
+      defaults.refused = nil
+      await owner(sameOwner ? a : b)
+      _ = try await manager.reloginStoredSession()
+      XCTAssertEqual(manager.current.sessionScope.episodeTrial.credentials, sameOwner ? [credential] : [])
+      XCTAssertNil(manager.session.ownership.migrationSource)
+      XCTAssertEqual(defaults.data(forKey: legacy + ".credentials") == nil, sameOwner)
+    }
+  }
+
   func testUnchangedProbeResumesInterruptedMigrationAndActivatesExistingTrialService() async throws {
     await configure()
     let credential = try seedLegacy()

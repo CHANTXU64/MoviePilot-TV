@@ -3471,6 +3471,129 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     }
   }
 
+  func testLateCreationReceiptRechecksTargetBeforePauseOrRollback() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let stub = SubscribeSheetURLProtocol.stub
+    let path = "/api/v1/subscribe"
+    let pause = path + "/status/833"
+    let record = path + "/833"
+    for stage in ["准备", "关闭", "创建者变化", "暂停中", "未变"] {
+      let service = APIService.isolatedTestingInstance()
+      service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+      configureSubscriber(service)
+      let row = #"{"id":833,"name":"新订阅","type":"电影","tmdbid":8331,"state":"S","date":"first","username":"subscribe-sheet"}"#
+      await stubCreate(tmdbID: 8331, existingList: "[]", returnedID: 833, readBack: row)
+      let held = stage == "暂停中" ? pause : path
+      let method = stage == "暂停中" ? "PUT" : "POST"
+      await stub.suspend(method: method, path: held)
+      let editor = SubscribeSheetViewModel(
+        subscribe: Subscribe(name: "新订阅", type: "电影", tmdbid: 8331),
+        isNewSubscription: true, apiService: service)
+      let loading = Task { await editor.loadData() }
+      try await waitUntil("订阅请求已发出") { await stub.requestCount(method: method, path: held) == 1 }
+      if stage == "关闭" { await editor.cancel() }
+      let renewed = try XCTUnwrap(service.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("new"))
+      service.replaceSessionForTesting(baseURL: service.baseURL, token: "new", currentUser: renewed)
+      service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+      if stage != "未变" {
+        let changed = switch stage {
+        case "暂停中": row.replacingOccurrences(of: "first", with: "second")
+        case "创建者变化": row.replacingOccurrences(of: "subscribe-sheet", with: "another")
+        default: row.replacingOccurrences(of: "8331", with: "8332")
+        }
+        await stub.respond(method: "GET", path: record, json: changed)
+      }
+      await stub.release(path: held)
+      let loaded = await loading.value
+      XCTAssertEqual(loaded, stage == "未变", stage)
+      await editor.filterGroupTask?.value
+      await editor.cancel()
+      let posts = await postCount()
+      let pauses = await stub.requestCount(method: "PUT", path: pause)
+      let deletes = await stub.requestCount(method: "DELETE", path: record)
+      XCTAssertEqual(posts, 1, stage)
+      XCTAssertEqual(pauses, stage == "暂停中" || stage == "未变" ? 1 : 0, stage)
+      XCTAssertEqual(deletes, stage == "未变" ? 1 : 0, stage)
+    }
+  }
+
+  func testLateEditReceiptCannotAuthorizeSearchOrAnotherSaveAgainstReusedID() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+    configureSubscriber(service)
+    let stub = SubscribeSheetURLProtocol.stub
+    await stub.reset()
+    let row = Subscribe(id: 831, name: "原电影", type: "电影", date: "first", tmdbid: 8311)
+    let editor = SubscribeSheetViewModel(subscribe: row, apiService: service)
+    editor.subscribe.include = "2160p"
+    let path = "/api/v1/subscribe"
+    let record = path + "/831"
+    await stub.suspend(method: "PUT", path: path)
+    let save = Task { await editor.save() }
+    try await waitUntil("保存请求已发送") { await stub.requestCount(method: "PUT", path: path) == 1 }
+    let renewed = try XCTUnwrap(service.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("new"))
+    service.replaceSessionForTesting(baseURL: service.baseURL, token: "new", currentUser: renewed)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    await stub.respond(method: "GET", path: record,
+      json: #"{"id":831,"name":"原电影","type":"电影","date":"second","tmdbid":8311}"#)
+    await stub.release(path: path)
+    let saved = await save.value
+    XCTAssertTrue(saved)
+    XCTAssertTrue(editor.isSaved)
+    XCTAssertTrue(editor.errorMessage?.contains("已保存") == true)
+    editor.subscribe.include = "1080p"
+    let changed = await editor.save()
+    XCTAssertFalse(changed)
+    let writes = await stub.requestCount(method: "PUT", path: path)
+    let searches = await stub.requestCount(method: "POST", path: path + "/search/831")
+    let reads = await stub.requestCount(method: "GET", path: record)
+    XCTAssertEqual(writes, 1)
+    XCTAssertEqual(searches, 0)
+    XCTAssertEqual(reads, 2)
+  }
+
+  func testSuccessfulReceiptAcrossRenewalRechecksBeforeActivationAndSearch() async throws {
+    for stage in ["保存后变更", "启用后变更", "保存后未变", "已启用且关闭自动搜索"] {
+      let (editor, service, cleanup) = await prepareRetryCase(id: 832, name: "保存", tmdbID: 8321)
+      defer { cleanup() }
+      let stub = SubscribeSheetURLProtocol.stub
+      await stub.reset()
+      let path = "/api/v1/subscribe"
+      let activation = path + "/status/832"
+      let alreadyActivated = stage == "启用后变更"
+      let skipSearch = stage == "已启用且关闭自动搜索"
+      if skipSearch { UserDefaults.standard.set(false, forKey: autoSearchKey) }
+      let matches = stage == "保存后未变" || skipSearch
+      let held = alreadyActivated ? activation : path
+      await stub.suspend(method: "PUT", path: held)
+      let save = Task { await editor.save() }
+      try await waitUntil("等待写入") { await stub.requestCount(method: "PUT", path: held) == 1 }
+      let renewed = try XCTUnwrap(service.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("new"))
+      service.replaceSessionForTesting(baseURL: service.baseURL, token: "new", currentUser: renewed)
+      service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+      let record = path + "/832"
+      let state = alreadyActivated || skipSearch ? "R" : "S"
+      await stub.respond(method: "GET", path: record,
+        json: #"{"id":832,"type":"电影","tmdbid":\#(matches ? 8321 : 8322),"state":"\#(state)"}"#)
+      await stub.release(path: held)
+      let saved = await save.value
+      XCTAssertTrue(saved, stage)
+      XCTAssertTrue(editor.isSaved, stage)
+      XCTAssertEqual(editor.errorMessage == nil, matches, stage)
+      let writes = await stub.requestCount(method: "PUT", path: path)
+      let reads = await stub.requestCount(method: "GET", path: record)
+      let activations = await stub.requestCount(method: "PUT", path: activation)
+      let searches = await stub.requestCount(method: "POST", path: path + "/search/832")
+      XCTAssertEqual(writes, 1, stage)
+      XCTAssertEqual(reads, 1, stage)
+      XCTAssertEqual(activations, (alreadyActivated || matches) && !skipSearch ? 1 : 0, stage)
+      XCTAssertEqual(searches, matches && !skipSearch ? 1 : 0, stage)
+    }
+  }
+
   func testRenewalWhileSaveIsInFlightDoesNotReclaimOrDeleteNewSubscription() async throws {
     let (editor, service, cleanup) = await prepareRetryCase(id: 806, name: "换票中保存", tmdbID: 8061)
     defer { cleanup() }

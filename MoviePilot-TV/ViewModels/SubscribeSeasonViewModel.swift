@@ -60,15 +60,21 @@ struct SeasonSubscriptionSummary: Equatable, Hashable {
   var deletesWholeSeason: Bool { !sharesSeasonWithTrial }
 
   static func indexBySeason(
-    from subscriptions: [Subscribe], matching media: MediaInfo,
-    trialState: (Subscribe) -> EpisodeTrialState? = { _ in nil }
+    from subscriptions: [Subscribe], matching media: MediaInfo
   ) -> [Int: SeasonSubscriptionSummary] {
+    indexBySeason(from: subscriptions, matching: media) { _ in nil }
+  }
+
+  static func indexBySeason(
+    from subscriptions: [Subscribe], matching media: MediaInfo,
+    trialState: (Subscribe) throws -> EpisodeTrialState?
+  ) rethrows -> [Int: SeasonSubscriptionSummary] {
     var summaries: [Int: SeasonSubscriptionSummary] = [:]
     var trialSeasons: Set<Int> = []
     var members: [Int: Set<Member>] = [:]
 
     for subscription in subscriptions where matches(subscription, media: media) {
-      guard let summary = SeasonSubscriptionSummary(subscribe: subscription, trialState: trialState(subscription))
+      guard let summary = SeasonSubscriptionSummary(subscribe: subscription, trialState: try trialState(subscription))
       else { continue }
       if summary.isEpisodeTrial {
         trialSeasons.insert(summary.season)
@@ -609,20 +615,22 @@ class SubscribeSeasonViewModel: ObservableObject {
     }
   }
 
-  private func refreshSubscriptionSummaries(forceRefresh: Bool) async throws {
+  private func refreshSubscriptionSummaries(forceRefresh: Bool, checkingSeason: Int? = nil) async throws {
     applySubscriptionSummaries(
-      try await loadSubscriptionSummaries(forceRefresh: forceRefresh)
+      try await loadSubscriptionSummaries(forceRefresh: forceRefresh, checkingSeason: checkingSeason)
     )
   }
 
-  private func loadSubscriptionSummaries(forceRefresh: Bool) async throws
+  private func loadSubscriptionSummaries(forceRefresh: Bool, checkingSeason: Int? = nil) async throws
     -> [Int: SeasonSubscriptionSummary]
   {
     guard let apiService else { throw CancellationError() }
     let subscriptions = try await apiService.fetchSubscriptions(forceRefresh: forceRefresh)
     let trials = apiService.sessionScope.episodeTrial
-    return SeasonSubscriptionSummary.indexBySeason(from: subscriptions, matching: mediaInfo) {
-      trials.trialState(of: $0)
+    return try SeasonSubscriptionSummary.indexBySeason(from: subscriptions, matching: mediaInfo) {
+      // 按季删除还会影响同季未显示的其他剧集组。只核对本次要删除的季。
+      if let checkingSeason, $0.season == checkingSeason { return try trials.checkedTrialState(of: $0) }
+      return trials.trialState(of: $0)
     }
   }
 
@@ -672,7 +680,7 @@ class SubscribeSeasonViewModel: ObservableObject {
 
     do {
       try await apiService.withVerifiedMutation {
-        try await refreshSubscriptionSummaries(forceRefresh: true)
+        try await refreshSubscriptionSummaries(forceRefresh: true, checkingSeason: seasonNumber)
         guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
         guard let summary = seasonSubscriptions[seasonNumber] else {
           closeConfirmation()

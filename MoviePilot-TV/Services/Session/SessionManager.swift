@@ -262,7 +262,8 @@ final class SessionManager: ObservableObject {
     var state = session
     state.ownership.pending = true
     state.ownership.credentialRejected = true
-    state.ownership.migrationSource = nil
+    // 撤销原凭据的认领资格，已经绑定目标账号的迁入保留到下次核实。
+    state.ownership.migrationSource = session.pendingTrialMigration
     publishSession {
       current.markCredentialRejected(state)
       persistSession(state, username: storedUsername, password: storedPassword)
@@ -361,8 +362,9 @@ final class SessionManager: ObservableObject {
       if source == .probe && sameProfile {
         next = old.ownership
       } else if source == .renewal && sameProfile && !malformed {
-        // 新凭据只能沿用上次确认的比较基准，不能继承原凭据的迁移资格。
+        // 新凭据不能认领旧记录。已开始的迁入跟随上次确认的账号，核实一致后才能续做。
         next.lastConfirmed = old.ownership.lastConfirmed
+        next.migrationSource = old.pendingTrialMigration
       }
       if let owner, authenticated {
         next.lastConfirmed = owner

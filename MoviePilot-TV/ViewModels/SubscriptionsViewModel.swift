@@ -101,8 +101,8 @@ class SubscriptionsViewModel: ObservableObject {
     return try await apiService.withVerifiedSubscription(target, isCurrent: {
       guard let latest = (movieSubscriptions + tvSubscriptions).first(where: { $0.id == target.id })
       else { return false }
-      return target.matches(latest) && episodeTrials.trialState(of: latest) == nil
-        && episodeTrials.trialState(of: subscribe) == nil
+      return try target.matches(latest) && episodeTrials.checkedTrialState(of: latest) == nil
+        && episodeTrials.checkedTrialState(of: subscribe) == nil
     }, perform: perform)
   }
 

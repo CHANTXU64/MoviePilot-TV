@@ -29,6 +29,8 @@ struct AccountIdentity: Equatable {
 struct AccountOwnership: Codable, Equatable {
   var lastConfirmed: AccountOwner?
   var pending = true
+  /// 尚无目标或来源就是当前分区时，只代表原凭据的迁移资格。
+  /// 已有不同的目标分区时，代表绑定该账号、尚未完成的迁入。
   var migrationSource: String?
   var credentialRejected: Bool?
 

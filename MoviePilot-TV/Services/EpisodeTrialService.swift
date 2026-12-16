@@ -1,6 +1,10 @@
 import Combine
 import Foundation
 
+nonisolated struct EpisodeTrialRecordsUnavailable: LocalizedError {
+  var errorDescription: String? { "本机试看记录尚未就绪，暂时无法操作这条订阅，请稍后重试。" }
+}
+
 /// 单集试看：在 MoviePilot 上建一条只针对这一集的临时订阅，暂停后写入试看规则并补搜，搜索结束就删掉它。
 ///
 /// 服务器上留着的订阅由持久保存的凭据负责收尾，只管本机建的；别的设备留下的带标记订阅按普通订阅处理。
@@ -252,16 +256,24 @@ final class EpisodeTrialService: ObservableObject {
       let key = api.session.account?.trialKey,
       api.session.pendingTrialMigration == nil,
       defaults.data(forKey: key + ".outgoing") == nil else { return }
+    // 凭据读不出来时不能把分区当成空的，否则普通操作可能删掉仍在搜索的试看订阅。
+    let saved: [EpisodeTrialCredential]
+    if let data = defaults.data(forKey: key + ".credentials") {
+      do {
+        saved = try JSONDecoder().decode([EpisodeTrialCredential].self, from: data)
+      } catch {
+        Logger.warning("[试看] 暂时无法读取本机试看记录")
+        return
+      }
+    } else {
+      saved = []
+    }
     storageKey = key
+    credentials = saved
     loadState()
   }
 
   private func loadState() {
-    if let storageKey, let data = defaults.data(forKey: storageKey + ".credentials"),
-      let saved = try? JSONDecoder().decode([EpisodeTrialCredential].self, from: data)
-    {
-      credentials = saved
-    }
     // 下载回执单独存，凭据的格式不变：装回旧版本时凭据照样读得出，进行中的试看订阅还有人收尾。
     if let storageKey, let data = defaults.data(forKey: storageKey + ".downloads") {
       do {
@@ -419,6 +431,14 @@ final class EpisodeTrialService: ObservableObject {
   /// 这条订阅是不是本机正在试看的订阅。别的设备留下的、带标记的订阅不算，按普通订阅处理。
   func trialState(of subscribe: Subscribe) -> EpisodeTrialState? {
     EpisodeTrialHold.state(of: subscribe, in: EpisodeTrialHold.holds(in: credentials))
+  }
+
+  /// 显示可以先用已加载的凭据。写入时，只有读完本机记录才能把带标记的订阅判为其他设备的。
+  func checkedTrialState(of subscribe: Subscribe) throws -> EpisodeTrialState? {
+    if subscribe.hasEpisodeTrialMarker && storageKey == nil {
+      throw EpisodeTrialRecordsUnavailable()
+    }
+    return trialState(of: subscribe)
   }
 
   /// 取消只是停掉搜索、删掉订阅，旧版本后端也能做；试看订阅只有管理员建得出来，也只有管理员能删。
