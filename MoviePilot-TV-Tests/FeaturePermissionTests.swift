@@ -206,6 +206,17 @@ final class FeaturePermissionTests: XCTestCase {
     XCTAssertNil(AccountPermissionWarning.warning(for: user(["discovery.recommend": false])))
   }
 
+  func testUnresolvedCancellationOnlyPointsToAnAccessibleSubscriptionList() {
+    let policy = AccessPolicy(user: user(["subscribe.movie": false]))
+    let movie = MediaInfo(tmdb_id: 123, type: "电影")
+    let unknown = MediaInfo(tmdb_id: 123, type: "未知")
+    XCTAssertTrue(policy.canViewTVSubscriptions)
+    XCTAssertTrue(SubscriptionCancelConfirmation.unresolvedMessage(for: movie, access: policy).contains("联系管理员"))
+    let full = AccessPolicy(user: user())
+    XCTAssertTrue(SubscriptionCancelConfirmation.unresolvedMessage(for: movie, access: full).contains("订阅列表"))
+    XCTAssertTrue(SubscriptionCancelConfirmation.unresolvedMessage(for: unknown, access: full).contains("联系管理员"))
+  }
+
   func testVersionBoundaries() {
     for version in [nil, "dev", "v2.15.6", "v3.0.0", "v3.2.10", "v3.2.11", "v3.3.4", "v3.3.5", "v3.3.5-1"] {
       let policy = AccessPolicy(user: user(), backendVersion: version)
@@ -268,6 +279,41 @@ final class FeaturePermissionTests: XCTestCase {
     }
   }
 
+  func testCancelledSearchTabLoadDoesNotBlockImmediateReentry() async throws {
+    let api = service(user(), mode: "reenter")
+    let filter = SearchViewModel(apiService: api).siteFilter
+    filter.selectedSites = []
+    var firstPublished = false
+    let first = Task { await filter.loadSites { _ in firstPublished = true } }
+    defer { first.cancel() }
+    let deadline = ContinuousClock.now + .seconds(3)
+    while !FeaturePermissionProtocol.waitingForResponse && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertTrue(FeaturePermissionProtocol.waitingForResponse)
+    XCTAssertTrue(filter.isLoadingSites)
+    first.cancel()
+    // 同一主线程轮次立即重入，旧等待者尚未退出。底层请求可继续供新页面使用。
+    let response = Task { @MainActor in
+      await first.value
+      let loading = filter.isLoadingSites
+      FeaturePermissionProtocol.takePending()?.finishSiteOptions()
+      return loading
+    }
+    var published = false
+    await filter.loadSites { _ in published = true }
+    let waitedForResponse = await response.value
+    XCTAssertTrue(waitedForResponse)
+    XCTAssertFalse(firstPublished)
+    XCTAssertTrue(published)
+    XCTAssertFalse(filter.isLoadingSites)
+    XCTAssertNil(filter.siteLoadError)
+    XCTAssertEqual(filter.availableSites.map(\.id), [2])
+    XCTAssertEqual(filter.sitesString(for: .resource), "2")
+    XCTAssertEqual(filter.sitesString(for: .subtitle), "2")
+    XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["site"])
+  }
+
   func testRefreshKeepsAllEnabledSitesOnlyWithinTheSameScopeAndSource() async throws {
     let api = service(user(), mode: "refresh")
     let filter = SiteFilterViewModel(apiService: api)
@@ -327,6 +373,31 @@ final class FeaturePermissionTests: XCTestCase {
     XCTAssertEqual(filter.availableSites.map(\.id), [1])
     XCTAssertNil(filter.sitesString)
     XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["site", "site", "rss"])
+  }
+
+  func testEachSiteWaiterChecksSourceAgainBeforePublishing() async throws {
+    let api = service(user(categories: ["search": true]), version: nil, mode: "late")
+    let first = SiteFilterViewModel(apiService: api)
+    let second = SiteFilterViewModel(apiService: api)
+    var results: [SearchSiteScope.Range] = []
+    // 两个调用方等同一次 RSS 请求。第一个拿到结果后版本补齐，另一个不能给旧响应贴新来源。
+    let publish: (SearchSiteScope) -> Void = { scope in
+      results.append(scope.range)
+      if results.count == 1 { api.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5") }
+    }
+    let initial = Task { await first.loadSites(onSuccess: publish) }
+    defer { initial.cancel() }
+    let deadline = ContinuousClock.now + .seconds(3)
+    while !FeaturePermissionProtocol.waitingForResponse && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    let pending = try XCTUnwrap(FeaturePermissionProtocol.takePending())
+    Task { @MainActor in pending.finishRSS() }
+    await second.loadSites(onSuccess: publish)
+    await initial.value
+    XCTAssertEqual(results, [.subscription, .enabled])
+    XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["rss", "site"])
+    XCTAssertEqual([first, second].compactMap { $0.siteScope.query(for: []) }, ["1,2"])
   }
 
   func testVersionConfirmedWhileLoadingRSSUsesEnabledSearchSites() async throws {
@@ -461,7 +532,7 @@ private final class FeaturePermissionProtocol: URLProtocol {
     switch path {
     case _ where url.pathComponents[1] == "denied": status = 403; body = "{}"
     case "site":
-      if url.pathComponents[1] == "refresh", Self.requests.count > 1 {
+      if url.pathComponents[1] == "reenter" || (url.pathComponents[1] == "refresh" && Self.requests.count > 1) {
         Self.lock.withLock { Self.pending = self }
         return
       }

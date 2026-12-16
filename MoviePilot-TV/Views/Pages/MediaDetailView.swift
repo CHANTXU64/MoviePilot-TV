@@ -1592,7 +1592,8 @@ struct MediaDetailView: View {
                 showUnsubscribeConfirm = true
               } else {
                 notificationManager.show(
-                  message: "无法确认是哪条订阅，请到订阅列表里取消。",
+                  message: SubscriptionCancelConfirmation.unresolvedMessage(
+                    for: viewModel.detail, access: apiService.accessPolicy),
                   type: .error
                 )
               }

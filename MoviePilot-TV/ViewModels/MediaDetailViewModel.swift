@@ -2718,14 +2718,14 @@ class MediaDetailViewModel: ObservableObject {
 
   struct UnsubscribeConfirmation {
     let message: String
-    let subscriptionID: Int?
+    let subscriptionID: Int
     let snapshot: APIServiceSessionSnapshot
   }
 
   /// 取消当前媒体的订阅
   @discardableResult
-  func cancelSubscription(confirmation: UnsubscribeConfirmation? = nil) async -> Bool {
-    let snapshot = confirmation?.snapshot ?? apiService.sessionSnapshot()
+  func cancelSubscription(confirmation: UnsubscribeConfirmation) async -> Bool {
+    let snapshot = confirmation.snapshot
     guard apiService.accessPolicy.canSubscribe, apiService.isSessionUnchanged(from: snapshot),
       !isUnsubscribing else { return false }
     unsubscribeFailureMessage = nil
@@ -2733,19 +2733,15 @@ class MediaDetailViewModel: ObservableObject {
     defer { isUnsubscribing = false }
 
     let didCancel: Bool
-    if let subscriptionID = confirmation?.subscriptionID {
-      do {
-        try apiService.validateSessionSnapshot(snapshot)
-        didCancel = try await apiService.deleteSubscription(id: subscriptionID)
-      } catch is CancellationError {
-        return false
-      } catch {
-        Logger.error("[MediaDetailViewModel] 取消订阅失败: \(error)")
-        unsubscribeFailureMessage = APIError.failureText(error, fallback: SubscriptionCancelConfirmation.failureMessage)
-        return false
-      }
-    } else {
-      didCancel = await deleteResolvedSubscription(snapshot: snapshot)
+    do {
+      try apiService.validateSessionSnapshot(snapshot)
+      didCancel = try await apiService.deleteSubscription(id: confirmation.subscriptionID)
+    } catch is CancellationError {
+      return false
+    } catch {
+      Logger.error("[MediaDetailViewModel] 取消订阅失败: \(error)")
+      unsubscribeFailureMessage = APIError.failureText(error, fallback: SubscriptionCancelConfirmation.failureMessage)
+      return false
     }
     guard apiService.isSessionUnchanged(from: snapshot) else { return false }
 
@@ -2812,78 +2808,17 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   func prepareHeaderUnsubscribeConfirmation() async throws -> UnsubscribeConfirmation? {
+    guard apiService.accessPolicy.canSubscribe else { return nil }
     let snapshot = apiService.sessionSnapshot()
     let detail = self.detail
     let mappedTarget = preloadTask?.mappedMovieTarget(for: detail)
-    if apiService.normalizeMediaType(detail.type ?? "") == "movie" {
-      // 媒体级 DELETE 不区分电影与剧集，确认时冻结实际电影订阅记录；
-      // 来源页有映射时同时查来源与 TMDB 目标，TMDB 详情页至少查目标自身。
-      let id = try await apiService.fetchExactMovieSubscriptionID(
-        for: detail, mappedTo: mappedTarget ?? detail)
-      try apiService.validateSessionSnapshot(snapshot)
-      guard let id else { return nil }
-      return UnsubscribeConfirmation(
-        message: SubscriptionCancelConfirmation.headerMessage(for: detail),
-        subscriptionID: id,
-        snapshot: snapshot
-      )
-    }
-    if let target = mappedTarget {
-      let id = try await apiService.fetchExactMovieSubscriptionID(for: detail, mappedTo: target)
-      try apiService.validateSessionSnapshot(snapshot)
-      guard let id else { return nil }
-      return UnsubscribeConfirmation(
-        message: SubscriptionCancelConfirmation.headerMessage(for: detail),
-        subscriptionID: id,
-        snapshot: snapshot
-      )
-    }
-
+    let id = try await apiService.fetchExactMovieSubscriptionID(
+      for: detail, mappedTo: mappedTarget ?? detail)
     try apiService.validateSessionSnapshot(snapshot)
+    guard let id else { return nil }
     return UnsubscribeConfirmation(
-      message: SubscriptionCancelConfirmation.headerMessage(for: detail), subscriptionID: nil,
-      snapshot: snapshot)
-  }
-
-  /// 按当前条目自己的身份找到订阅并取消：归属已确认、身份能按媒体删除时按媒体删除（不带季号），
-  /// 否则按查到的订阅编号删除。片名识别猜出的 TMDB 编号不用来找或删订阅：可能是同名的另一部。
-  private func deleteResolvedSubscription(snapshot: APIServiceSessionSnapshot) async -> Bool {
-    guard apiService.accessPolicy.canSubscribe else { return false }
-    do {
-      guard apiService.isSessionUnchanged(from: snapshot) else { return false }
-      guard
-        let subscription = try await apiService.fetchSubscriptionLookup(
-          media: detail,
-          includeVideoMetadataFallback: false
-        )
-      else {
-        return false
-      }
-      guard apiService.isSessionUnchanged(from: snapshot) else { return false }
-      if canDeleteByMediaId(subscription.mediaId),
-        subscription.isResolvedMediaId || detail.apiMediaId?.hasPrefix("tmdb:") == true
-      {
-        return try await apiService.deleteSubscriptionResult(
-          mediaId: subscription.mediaId,
-          season: nil
-        ).success
-      }
-      return try await apiService.deleteSubscription(id: subscription.id)
-    } catch is CancellationError {
-      return false
-    } catch APIError.backendVersionUnavailable {
-      // 该删的是媒体级目标，不改用订阅编号删；等版本读到后再取消。
-      Logger.error("[MediaDetailViewModel] 取消订阅失败: 后端版本未知，不按媒体删除")
-      return false
-    } catch {
-      Logger.error("[MediaDetailViewModel] 取消订阅失败: \(error)")
-      unsubscribeFailureMessage = APIError.failureText(error, fallback: SubscriptionCancelConfirmation.failureMessage)
-      return false
-    }
-  }
-
-  private func canDeleteByMediaId(_ mediaId: String) -> Bool {
-    !mediaId.hasPrefix("bangumi:")
+      message: SubscriptionCancelConfirmation.headerMessage(for: detail),
+      subscriptionID: id, snapshot: snapshot)
   }
 }
 

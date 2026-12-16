@@ -25,6 +25,8 @@ class SiteFilterViewModel: ObservableObject {
   }
   var availableSites: [Site] { siteScope.sites }
   var hasLoadedSites: Bool { siteScope.range != .unavailable }
+  // 只统计等待者来显示加载状态，重入者也必须能接收结果。请求的合并与取消由会话缓存处理。
+  private var siteWaiters = 0
   @Published private(set) var isLoadingSites = false
   @Published private(set) var siteLoadError: String?
 
@@ -39,14 +41,19 @@ class SiteFilterViewModel: ObservableObject {
       clearLoadedSites()
       return
     }
-    guard !isLoadingSites else { return }
+    guard !Task.isCancelled else { return }
     let snapshot = apiService.sessionSnapshot()
-    isLoadingSites = true
+    siteWaiters += 1
+    if siteWaiters == 1 { isLoadingSites = true }
     siteLoadError = nil
-    defer { isLoadingSites = false }
+    defer {
+      siteWaiters -= 1
+      if siteWaiters == 0 { isLoadingSites = false }
+    }
     do {
       let scope = try await apiService.fetchSearchableSites()
       try apiService.validateSessionSnapshot(snapshot)
+      siteLoadError = nil
       siteScope = scope
       normalizeSelectedSites()
       onSuccess?(scope)

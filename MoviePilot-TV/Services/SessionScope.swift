@@ -77,7 +77,18 @@ final class SessionScope {
       season = media.season
     }
   }
-  @Published var confirmedMenuSubscriptions = Set<MenuSubscription>()
+  /// 同一条订阅可能同时显示在原来源和 TMDB 卡片上。记录号只用于同步移除这些显示状态。
+  @Published var confirmedMenuSubscriptions: [MenuSubscription: Int] = [:]
+
+  enum RemovedSubscription {
+    case record(Int)
+    case media(MediaIdentity, season: Int?)
+  }
+
+  // 每次进入页面都刷新。只合并在途的站点查询，已加载的列表由页面按来源保留。
+  let searchableSites = CoalescingCache<String, SearchSiteScope>(
+    ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil })
+
   let subscriptionSnapshotCache = CoalescingCache<String, [Subscribe]>(
     ttl: 30,
     capacity: 1,
@@ -149,16 +160,30 @@ final class SessionScope {
     }
   }
 
-  /// 订阅相关 mutation 后失效：订阅状态与订阅列表快照。
-  func invalidateSubscriptionCaches() {
-    if !confirmedMenuSubscriptions.isEmpty { confirmedMenuSubscriptions.removeAll() }
+  /// 开关、搜索和普通配置变更只更新接口快照。删除或改换身份时同步清除对应记录的所有菜单别名。
+  func invalidateSubscriptionCaches(removing target: RemovedSubscription? = nil) {
+    if let target, !confirmedMenuSubscriptions.isEmpty {
+      let ids: Set<Int>
+      switch target {
+      case .record(let id):
+        ids = [id]
+      case .media(let identity, let season):
+        ids = Set(confirmedMenuSubscriptions.compactMap { key, id in
+          key.identity == identity && (season == nil || season == key.season) ? id : nil
+        })
+      }
+      let kept = confirmedMenuSubscriptions.filter { !ids.contains($0.value) }
+      if kept.count != confirmedMenuSubscriptions.count { confirmedMenuSubscriptions = kept }
+    }
     subscriptionStatusCache.invalidateAll()
     subscriptionSnapshotCache.invalidateAll()
   }
 
   /// 会话状态变化后失效作用域内全部接口缓存。
   func invalidateAllCaches() {
+    if !confirmedMenuSubscriptions.isEmpty { confirmedMenuSubscriptions.removeAll() }
     invalidateSubscriptionCaches()
+    searchableSites.invalidateAll()
     episodeGroupsCache.invalidateAll()
     mediaSeasonsCache.invalidateAll()
     groupSeasonsCache.invalidateAll()

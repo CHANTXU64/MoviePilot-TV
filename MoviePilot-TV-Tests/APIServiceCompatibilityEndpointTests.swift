@@ -3769,7 +3769,8 @@ final class MediaMappingTests: XCTestCase {
     let request = viewModel.buildSubscribeRequest()
     XCTAssertNil(request.tmdbid)
     XCTAssertEqual(request.media_source, "douban")
-    _ = await viewModel.cancelSubscription()
+    let confirmation = try await viewModel.prepareHeaderUnsubscribeConfirmation()
+    XCTAssertNil(confirmation)
     let paths = await stub.requestPaths()
     let methods = await stub.requestMethods()
     XCTAssertTrue(paths.contains("/api/v1/subscribe/media/123"))
@@ -5813,8 +5814,9 @@ final class MediaMappingTests: XCTestCase {
 
     let viewModel = MediaDetailViewModel(detail: target, apiService: service)
     let confirmation = try await viewModel.prepareHeaderUnsubscribeConfirmation()
-    XCTAssertEqual(confirmation?.subscriptionID, 701)
-    let didCancel = await viewModel.cancelSubscription(confirmation: confirmation)
+    let verified = try XCTUnwrap(confirmation)
+    XCTAssertEqual(verified.subscriptionID, 701)
+    let didCancel = await viewModel.cancelSubscription(confirmation: verified)
     XCTAssertTrue(didCancel)
 
     let paths = await stub.requestPaths()

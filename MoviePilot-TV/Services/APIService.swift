@@ -508,8 +508,8 @@ class APIService: ObservableObject {
   }
 
   /// 接口缓存随会话作用域存活；尚未创建作用域时没有缓存可失效。
-  private func invalidateSubscriptionCaches() {
-    activeSessionScope?.invalidateSubscriptionCaches()
+  private func invalidateSubscriptionCaches(removing target: SessionScope.RemovedSubscription? = nil) {
+    activeSessionScope?.invalidateSubscriptionCaches(removing: target)
   }
 
   /// 会话快照内读取共享缓存：调用方每次挂起前后都校验任务取消与会话，旧会话的结果不会返回给调用者；
@@ -4163,23 +4163,9 @@ class APIService: ObservableObject {
       let policy = accessPolicy
       let source = policy.searchSiteSource
       do {
-        let scope: SearchSiteScope
-        switch source {
-        case .unavailable:
-          return .unavailable
-        case .rss:
-          scope = SearchSiteScope(sites: try await fetchSites(), range: .subscription)
-        case .site, .legacySite, .unverifiedSite:
-          do {
-            let sites = try await fetchAllSites()
-            scope = SearchSiteScope(sites: sites, range: policy.searchSiteRange(for: sites))
-          } catch {
-            try validateSessionSnapshot(snapshot)
-            guard !(error is CancellationError), source != .site,
-              accessPolicy.searchSiteSource == source else { throw error }
-            Logger.warning("[APIService] 加载站点失败，改用旧版订阅站点")
-            scope = SearchSiteScope(sites: try await fetchSites(), range: .subscription)
-          }
+        // 在等待合并请求后再核对来源，版本更新时不能把已经返回的旧列表交给新来源。
+        let scope = try await sessionCachedValue(sessionScope.searchableSites, key: source.rawValue) {
+          try await self.loadSearchableSites(policy: policy, snapshot: snapshot)
         }
         try validateSessionSnapshot(snapshot)
         if accessPolicy.searchSiteSource == source { return scope }
@@ -4189,6 +4175,30 @@ class APIService: ObservableObject {
       }
     }
     throw APIError.serverMessage("站点范围已变化，请重新加载。")
+  }
+
+  private func loadSearchableSites(
+    policy: AccessPolicy, snapshot: APIServiceSessionSnapshot
+  ) async throws -> SearchSiteScope {
+    let source = policy.searchSiteSource
+    guard source == accessPolicy.searchSiteSource else {
+      throw APIError.serverMessage("站点范围已变化，请重新加载。")
+    }
+    switch source {
+    case .unavailable: return .unavailable
+    case .rss: break
+    case .site, .legacySite, .unverifiedSite:
+      do {
+        let sites = try await fetchAllSites()
+        return SearchSiteScope(sites: sites, range: policy.searchSiteRange(for: sites))
+      } catch {
+        try validateSessionSnapshot(snapshot)
+        guard !(error is CancellationError), source != .site,
+          accessPolicy.searchSiteSource == source else { throw error }
+        Logger.warning("[APIService] 加载站点失败，改用旧版订阅站点")
+      }
+    }
+    return SearchSiteScope(sites: try await fetchSites(), range: .subscription)
   }
 
   /// 获取目录配置
@@ -4391,17 +4401,28 @@ class APIService: ObservableObject {
 
   /// 写入可能已生效时只让当前会话的订阅消费者重新读取，调用方仍收到原错误。
   private func makeSubscriptionMutation(
-    endpoint: String, method: String, body: Data? = nil
+    endpoint: String, method: String, body: Data? = nil,
+    removing target: SessionScope.RemovedSubscription? = nil
   ) async throws -> Data {
     let snapshot = sessionSnapshot()
     do {
       return try await makeRequest(endpoint: endpoint, semantics: .mutation(method: method), body: body)
     } catch let error as APIError where error.isUnconfirmedWrite {
       try validateSessionSnapshot(snapshot)
-      invalidateSubscriptionCaches()
+      invalidateSubscriptionCaches(removing: target)
       NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
       throw error
     }
+  }
+
+  private func performSubscriptionEdit(
+    endpoint: String, method: String, body: Data? = nil,
+    removing target: SessionScope.RemovedSubscription?
+  ) async throws -> (success: Bool, message: String?) {
+    let data = try await makeSubscriptionMutation(endpoint: endpoint, method: method, body: body, removing: target)
+    let result = try decodeStrictActionResponseSync(from: data)
+    if result.success { invalidateSubscriptionCaches(removing: target) }
+    return result
   }
 
   /// 更新订阅编辑草稿（PUT /subscribe/）；新增订阅使用 addSubscription。
@@ -4411,14 +4432,12 @@ class APIService: ObservableObject {
     success: Bool, message: String?
   ) {
     let body = try backendEndpoints.subscriptionUpdateBody(original: original, draft: draft)
-    let endpoint = "/subscribe/"
-    let data = try await makeSubscriptionMutation(endpoint: endpoint, method: "PUT", body: body)
-    let result = try decodeStrictActionResponseSync(from: data)
-
-    if result.success {
-      invalidateSubscriptionCaches()
-    }
-    return result
+    let changed = original.identity != draft.identity || original.type != draft.type
+      || original.season != draft.season || original.episode_group != draft.episode_group
+      || original.music_type != draft.music_type
+    return try await performSubscriptionEdit(
+      endpoint: "/subscribe/", method: "PUT", body: body,
+      removing: changed ? original.id.map(SessionScope.RemovedSubscription.record) : nil)
   }
 
   /// 新增订阅（简单模式）
@@ -4515,15 +4534,8 @@ class APIService: ObservableObject {
 
   /// 按订阅 ID 删除，失败时带上 MoviePilot 给的原因。
   func deleteSubscriptionResult(id: Int) async throws -> (success: Bool, message: String?) {
-    let data = try await makeSubscriptionMutation(
-      endpoint: "/subscribe/\(id)",
-      method: "DELETE"
-    )
-    let result = try decodeStrictActionResponseSync(from: data)
-    if result.success {
-      invalidateSubscriptionCaches()
-    }
-    return result
+    return try await performSubscriptionEdit(
+      endpoint: "/subscribe/\(id)", method: "DELETE", removing: .record(id))
   }
 
   /// 通过媒体 ID 和季数删除订阅
@@ -4569,15 +4581,9 @@ class APIService: ObservableObject {
     success: Bool, message: String?
   ) {
     let spec = try backendEndpoints.mediaSubscriptionDeleteEndpoint(identity: identity, season: season)
-    let data = try await makeSubscriptionMutation(
+    return try await performSubscriptionEdit(
       endpoint: try buildEndpoint(path: spec.path, params: spec.params),
-      method: "DELETE"
-    )
-    let result = try decodeStrictActionResponseSync(from: data)
-    if result.success {
-      invalidateSubscriptionCaches()
-    }
-    return result
+      method: "DELETE", removing: .media(identity, season: season))
   }
 
   /// 复用（Fork）一个订阅分享
@@ -4774,8 +4780,10 @@ class APIService: ObservableObject {
     -> Int?
   {
     let snapshot = sessionSnapshot()
+    // 仅允许明确的电影使用快捷取消。未知类型即使命中同号记录，也无法证明它是用户要删的条目。
+    guard normalizeMediaType(media.type ?? "") == "movie" else { return nil }
     let candidates = target.identity == media.identity ? [media] : [media, target]
-    for candidate in candidates {
+    for candidate in candidates where normalizeMediaType(candidate.type ?? "") == "movie" {
       let result = try await fetchSubscriptionLookup(
         media: candidate, requireExactMovieIdentity: true
       )

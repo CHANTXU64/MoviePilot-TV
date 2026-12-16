@@ -30,6 +30,14 @@ struct AccessPolicy {
   var canViewStatus: Bool { isAdministrator || canManageDownloads || canViewHistory }
   var canAddDownload: Bool { canSearchResources || canSubscribe }
 
+  func canViewSubscriptionList(for type: String?) -> Bool {
+    switch type {
+    case "电影", "movie": canViewMovieSubscriptions
+    case "电视剧", "剧集", "tv": canViewTVSubscriptions
+    default: false
+    }
+  }
+
   func canTransfer(fromHistory: Bool) -> Bool {
     fromHistory ? canViewHistory : allows(.fileManager)
   }
@@ -59,7 +67,7 @@ struct AccessPolicy {
 
   var distinguishesForbidden: Bool { available(since: "v3.0.0") }
 
-  enum SearchSiteSource { case site, legacySite, unverifiedSite, rss, unavailable }
+  enum SearchSiteSource: String { case site, legacySite, unverifiedSite, rss, unavailable }
 
   var searchSiteSource: SearchSiteSource {
     guard canSearchResources else { return .unavailable }
