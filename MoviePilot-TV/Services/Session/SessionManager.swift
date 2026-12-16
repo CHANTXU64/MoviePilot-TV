@@ -2,7 +2,7 @@ import Combine
 import Foundation
 
 /// 页面和业务操作按实例判断归属。同账号换票保留快照，A → B → A 也不能让最早的快照重新有效。
-struct APIServiceSessionSnapshot: Equatable, Hashable {
+nonisolated struct APIServiceSessionSnapshot: Equatable, Hashable {
   let instanceID: UUID
 }
 
@@ -30,6 +30,12 @@ struct APIServiceSessionState: Equatable {
   }
 
   var canMaintainAccount: Bool { token != nil && account != nil && !ownership.pending }
+
+  /// 来源等于当前分区时只表示以后可以迁出，并没有需要补做的迁入。
+  var pendingTrialMigration: String? {
+    guard let source = ownership.migrationSource, let account, source != account.trialKey else { return nil }
+    return source
+  }
 }
 
 enum SessionRefreshResult: Equatable {
@@ -365,6 +371,10 @@ final class SessionManager: ObservableObject {
         next.pending = true
         next.lastConfirmed = nil
       }
+      // 迁入一旦开始就归原账号，即使连迁移日志都没能写入，也不能让新账号续做。
+      if old.pendingTrialMigration != nil, next.lastConfirmed != old.ownership.lastConfirmed {
+        next.migrationSource = nil
+      }
       // 无新结论时沿用以上初值。原凭据保留核实状态，新凭据和冷启动仍须核对。
       ownership = next
       let sameAccount = sameProfile && old.account != nil && next.lastConfirmed == old.ownership.lastConfirmed
@@ -397,10 +407,10 @@ final class SessionManager: ObservableObject {
       Logger.warning("[Session] 账号归属接口返回 \(status)，按服务器和用户编号区分账号")
     }
     let probe = source == .probe
-    // 资料和归属都未变时通常只更新核对结果。若首次核实了功能权限，还要往下走，
-    // 把旧登录记录升级到包含权限的格式，同时沿用原凭据和传输。
-    if probe, currentUser == session.currentUser, transition.ownership == session.ownership,
-      !verifiedPermissions || recordFormatVersion != nil {
+    // 首次核实功能权限时仍要升级旧登录记录。归属已核实也可能有上次未写完的本地迁移。
+    let unchangedProbe = probe && currentUser == session.currentUser && transition.ownership == session.ownership
+      && (!verifiedPermissions || recordFormatVersion != nil)
+    if unchangedProbe && (!session.canMaintainAccount || session.pendingTrialMigration == nil) {
       previous.applyCheck(check)
       return
     }
@@ -424,13 +434,16 @@ final class SessionManager: ObservableObject {
     }
 
     if next.canMaintainAccount, let account = next.account {
-      let source = next.ownership.migrationSource
       let freshFallback = account.owner == .unsupported
         && !EpisodeTrialStorage.hasData(for: account, defaults: store.defaults)
-      if let source, source != account.trialKey {
+      if let source = next.pendingTrialMigration {
         if source.hasPrefix("episodeTrial.v2."), probe { next.upgradingShelfFrom = session.imageNamespace }
         if EpisodeTrialStorage.migrate(from: source, to: account, defaults: store.defaults) {
           next.ownership.migrationSource = nil
+        } else if unchangedProbe {
+          // 日志仍留给原分区。再次写入失败时无需重复持久化和通知整个会话。
+          previous.applyCheck(check)
+          return
         }
       }
       // 不把退出或重登前遗留的整个分区转交给后来拿到同一编号的人。

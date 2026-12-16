@@ -15,12 +15,13 @@ struct SubscribeSheet: View {
     apiService: APIService,
     subscribe: Subscribe,
     isNewSubscription: Bool = false,
+    origin: SubscriptionWriteTarget.Origin? = nil,
     onSave: ((Subscribe) -> Void)? = nil
   ) {
     _viewModel = StateObject(
       wrappedValue: SubscribeSheetViewModel(
         subscribe: subscribe,
-        isNewSubscription: isNewSubscription, apiService: apiService
+        isNewSubscription: isNewSubscription, apiService: apiService, origin: origin
       ))
     self.onSave = onSave
   }

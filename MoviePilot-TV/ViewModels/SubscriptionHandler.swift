@@ -50,9 +50,7 @@ class SubscriptionHandler: ObservableObject {
   }
   /// 同一份分享也可能被关闭后重新打开。用本次操作的 id 区分，旧请求的错误和编辑器不能覆盖新面板。
   private var activeForkOperation: ForkOperation?
-  private var pendingUnsubscribe: (
-    item: MediaInfo, subscriptionID: Int, snapshot: APIServiceSessionSnapshot
-  )?
+  private var pendingUnsubscribe: (item: MediaInfo, target: SubscriptionWriteTarget)?
 
   init(
     apiService: APIService,
@@ -114,7 +112,7 @@ class SubscriptionHandler: ObservableObject {
 
           if latestSubscribed {
             guard
-              let subscriptionID = try await deletionTargetLookup(
+              let target = try await deletionTargetLookup(
                 for: item,
                 movieMappingSource: movieMappingSource,
                 expectedSubscriptionID: status.subscriptionID
@@ -131,7 +129,7 @@ class SubscriptionHandler: ObservableObject {
               return
             }
             guard apiService.isSessionUnchanged(from: snapshot) else { return }
-            pendingUnsubscribe = (item, subscriptionID, snapshot)
+            pendingUnsubscribe = (item, target)
             unsubscribeConfirmationMessage = SubscriptionCancelConfirmation.headerMessage(
               for: item
             )
@@ -176,11 +174,7 @@ class SubscriptionHandler: ObservableObject {
     guard let pendingUnsubscribe else { return }
     dismissUnsubscribeConfirmation()
     Task {
-      await unsubscribe(
-        pendingUnsubscribe.item,
-        subscriptionID: pendingUnsubscribe.subscriptionID,
-        snapshot: pendingUnsubscribe.snapshot
-      )
+      await unsubscribe(pendingUnsubscribe.item, target: pendingUnsubscribe.target)
     }
   }
 
@@ -199,21 +193,16 @@ class SubscriptionHandler: ObservableObject {
     forkErrorMessage = nil
   }
 
-  private func unsubscribe(
-    _ item: MediaInfo,
-    subscriptionID: Int,
-    snapshot: APIServiceSessionSnapshot
-  ) async {
+  private func unsubscribe(_ item: MediaInfo, target: SubscriptionWriteTarget) async {
     guard !isUnsubscribing else { return }
     isUnsubscribing = true
     defer { isUnsubscribing = false }
 
     do {
       guard apiService.accessPolicy.canSubscribe else { return }
-      try apiService.validateSessionSnapshot(snapshot)
-      let success = try await apiService.deleteSubscription(id: subscriptionID)
-      try apiService.validateSessionSnapshot(snapshot)
-      guard success else {
+      let success = try await apiService.withVerifiedSubscription(target, perform: apiService.deleteSubscription)
+      try apiService.validateSessionSnapshot(target.snapshot)
+      guard success == true else {
         showUnsubscribeFailure(for: item, message: nil)
         return
       }
@@ -397,13 +386,13 @@ class SubscriptionHandler: ObservableObject {
     for item: MediaInfo,
     movieMappingSource: MediaInfo?,
     expectedSubscriptionID: Int?
-  ) async throws -> Int? {
+  ) async throws -> SubscriptionWriteTarget? {
     // 菜单切到 TMDB 时先核对显示目标。精确查询的编号必须与状态复查一致。
     let mapped = movieMappingSource ?? mediaPreloader.peekTask(for: item)?
       .mappedMovieTarget(for: subscriptionStatusMedia(for: item))
-    guard let id = try await apiService.fetchExactMovieSubscriptionID(for: item, mappedTo: mapped ?? item),
-      id == expectedSubscriptionID else { return nil }
-    return id
+    guard let target = try await apiService.fetchExactMovieSubscription(for: item, mappedTo: mapped ?? item),
+      target.id == expectedSubscriptionID else { return nil }
+    return target
   }
 
   private func showUnsubscribeFailure(for item: MediaInfo, message: String?) {

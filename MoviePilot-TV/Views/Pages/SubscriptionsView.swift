@@ -9,7 +9,13 @@ struct SubscriptionsView: View {
   @StateObject private var viewModel: SubscriptionsViewModel
   @Environment(\.scenePhase) private var scenePhase
 
-  @State private var selectedSubscribe: Subscribe?
+  private struct EditSelection: Identifiable {
+    let subscribe: Subscribe
+    let origin: SubscriptionWriteTarget.Origin
+    var id: Int? { subscribe.id }
+  }
+
+  @State private var selectedSubscribe: EditSelection?
   @StateObject private var navigationCoordinator: ImageNavigationCoordinator
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
 
@@ -85,8 +91,8 @@ struct SubscriptionsView: View {
       }
       // 编辑订阅 Sheet
       .onReceive(apiService.navigationResets) { _ in selectedSubscribe = nil }
-      .sheet(item: $selectedSubscribe) { subscribe in
-        SubscribeSheet(apiService: apiService, subscribe: subscribe)
+      .sheet(item: $selectedSubscribe) { selection in
+        SubscribeSheet(apiService: apiService, subscribe: selection.subscribe, origin: selection.origin)
       }
       .navigationDestination(for: ImageNavigationEntry.self) { entry in
         ImageNavigationDestination(entry: entry)
@@ -131,7 +137,7 @@ struct SubscriptionsView: View {
   // MARK: - 动作
 
   private func presentEditSheet(for subscribe: Subscribe) {
-    selectedSubscribe = subscribe
+    selectedSubscribe = EditSelection(subscribe: subscribe, origin: viewModel.subscriptionOrigin)
   }
 
   private func navigateToDetail(for subscribe: Subscribe) {

@@ -7,7 +7,10 @@ class SubscribeSheetViewModel: ObservableObject {
   nonisolated deinit { filterGroupTask?.cancel() }
 
   @Published var subscribe: Subscribe
-  private var original: Subscribe
+  private var original: Subscribe {
+    didSet { originalOrigin = apiService.subscriptionOrigin }
+  }
+  private var originalOrigin: SubscriptionWriteTarget.Origin
   @Published var sites: [Site] = []
   @Published var downloaders: [DownloaderConf] = []
   @Published var directories: [TransferDirectoryConf] = []
@@ -238,9 +241,11 @@ class SubscribeSheetViewModel: ObservableObject {
   init(
     subscribe: Subscribe,
     isNewSubscription: Bool = false,
-    apiService: APIService
+    apiService: APIService,
+    origin: SubscriptionWriteTarget.Origin? = nil
   ) {
     self.subscribe = subscribe
+    self.originalOrigin = origin ?? apiService.subscriptionOrigin
     self.original = subscribe
     self.isNewSubscription = isNewSubscription && subscribe.id == nil
     self.apiService = apiService
@@ -739,7 +744,8 @@ class SubscribeSheetViewModel: ObservableObject {
   func save(onSave: ((Subscribe) -> Void)? = nil) async -> Bool {
     guard !isSaving, !mustClose, !shouldRollbackCreatedSubscription, ownsCurrentSession else { return false }
     let savedDraft = subscribe
-    guard let id = savedDraft.id, id > 0 else {
+    guard let target = SubscriptionWriteTarget(original, origin: originalOrigin),
+      savedDraft.id == target.id else {
       saveIssue = .failure("订阅信息不完整，无法保存。")
       return false
     }
@@ -748,12 +754,22 @@ class SubscribeSheetViewModel: ObservableObject {
     saveIssue = nil
     didWriteInLastSave = false
 
+    // 首次原地核实可能刚打开本机试看分区。检查原订阅，不能用编辑后的字段绕过占用。
+    func canSave() -> Bool {
+      ownsCurrentSession && !shouldRollbackCreatedSubscription && target.matches(original)
+        && canEditSubscription(original)
+    }
     do {
-      return try await apiService.withVerifiedMutation {
-        // 首次原地核实可能刚打开本机试看分区。检查原订阅，不能用编辑后的字段绕过占用。
-        guard canEditSubscription(original) else { return false }
-        return await saveVerified(id: id, draft: savedDraft, onSave: onSave)
+      // 本次新建的订阅由 saveVerified 核对完整创建回执，换票后只需读取一次。
+      if createdSubscriptionReceipt != nil {
+        return try await apiService.withVerifiedMutation {
+          guard canSave() else { return false }
+          return await saveVerified(id: target.id, draft: savedDraft, onSave: onSave)
+        }
       }
+      return try await apiService.withVerifiedSubscription(target, isCurrent: canSave) { id in
+        await saveVerified(id: id, draft: savedDraft, onSave: onSave)
+      } ?? false
     } catch is CancellationError {
       return false
     } catch {

@@ -75,7 +75,7 @@ nonisolated struct RequestRedirectPolicy: Sendable {
     case .queryPost, .authentication:
       if status == 303 { return .postBodyRequired }
       return normalization ? nil : .endpointChanged
-    case .read:
+    case .read, .freshRead:
       return normalization ? nil : .endpointChanged
     }
   }

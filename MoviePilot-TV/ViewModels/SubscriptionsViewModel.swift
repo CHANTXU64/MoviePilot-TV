@@ -25,10 +25,12 @@ class SubscriptionsViewModel: ObservableObject {
   var canViewDetails: Bool { apiService.accessPolicy.canViewDetails }
 
   let apiService: APIService
+  private(set) var subscriptionOrigin: SubscriptionWriteTarget.Origin
   private var cancellables = Set<AnyCancellable>()
 
   init(apiService: APIService) {
     self.apiService = apiService
+    subscriptionOrigin = apiService.subscriptionOrigin
 
     // 在其他页面订阅、编辑或取消订阅后立即刷新
     NotificationCenter.default.publisher(for: .subscriptionDidUpdate)
@@ -61,7 +63,9 @@ class SubscriptionsViewModel: ObservableObject {
       return true
     }
     do {
+      let origin = apiService.subscriptionOrigin
       let subs = try await apiService.fetchSubscriptions(forceRefresh: forceRefresh)
+      if forceRefresh { subscriptionOrigin = origin }
       let access = apiService.accessPolicy
       let newMovies = subs.filter { access.canViewMovieSubscriptions && $0.type == "电影" }
         .sorted { ($0.id ?? 0) > ($1.id ?? 0) }
@@ -92,16 +96,14 @@ class SubscriptionsViewModel: ObservableObject {
   private func withSubscription<Result>(
     _ subscribe: Subscribe, perform: (Int) async throws -> Result
   ) async throws -> Result? {
-    guard apiService.accessPolicy.canSubscribe, let id = subscribe.id else { return nil }
-    return try await apiService.withVerifiedMutation {
-      guard let latest = (movieSubscriptions + tvSubscriptions).first(where: { $0.id == id }),
-        episodeTrials.trialState(of: latest) == nil, episodeTrials.trialState(of: subscribe) == nil,
-        latest.identity == subscribe.identity, latest.type == subscribe.type, latest.season == subscribe.season,
-        latest.episode_group == subscribe.episode_group, latest.username == subscribe.username,
-        latest.date == subscribe.date, latest.identity != nil || latest.name == subscribe.name
-      else { return nil }
-      return try await perform(id)
-    }
+    guard apiService.accessPolicy.canSubscribe,
+      let target = SubscriptionWriteTarget(subscribe, origin: subscriptionOrigin) else { return nil }
+    return try await apiService.withVerifiedSubscription(target, isCurrent: {
+      guard let latest = (movieSubscriptions + tvSubscriptions).first(where: { $0.id == target.id })
+      else { return false }
+      return target.matches(latest) && episodeTrials.trialState(of: latest) == nil
+        && episodeTrials.trialState(of: subscribe) == nil
+    }, perform: perform)
   }
 
   private typealias ActionResult = (success: Bool, message: String?)

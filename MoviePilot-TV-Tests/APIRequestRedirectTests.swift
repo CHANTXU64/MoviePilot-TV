@@ -969,8 +969,9 @@ final class APIRequestRedirectTests: XCTestCase {
       currentUser: makeToken(permissions: ["subscribe": true]))
     let detail = MediaInfo(tmdb_id: 123458, title: "已有订阅", type: "电影")
     let viewModel = MediaDetailViewModel(detail: detail, apiService: service)
-    let confirmation = MediaDetailViewModel.UnsubscribeConfirmation(
-      message: "是否取消订阅？", subscriptionID: 7, snapshot: service.sessionSnapshot())
+    let target = try XCTUnwrap(SubscriptionWriteTarget(
+      Subscribe(id: 7, name: "已有订阅", type: "电影", tmdbid: 123458), origin: service.subscriptionOrigin))
+    let confirmation = MediaDetailViewModel.UnsubscribeConfirmation(message: "是否取消订阅？", target: target)
 
     APIRequestRedirectURLProtocol.setRedirects { $0.finalStatus = 303 }
     let cancelled = await viewModel.cancelSubscription(confirmation: confirmation)

@@ -392,6 +392,10 @@ struct SystemSessionServiceSnapshot {
 }
 
 actor SessionRefreshURLProtocolStub {
+  func readCachePolicy(for path: String) -> URLRequest.CachePolicy? {
+    requests.last { $0.httpMethod == "GET" && $0.url?.path == "/api/v1" + path }?.cachePolicy
+  }
+
   func calls(under prefix: String) -> [String] {
     requests.compactMap { request in
       guard let path = request.url?.path, path.hasPrefix("/api/v1" + prefix) else { return nil }
@@ -400,12 +404,16 @@ actor SessionRefreshURLProtocolStub {
   }
 
   private var requests: [URLRequest] = []
-  private var responses: [String: (Int, String, [String: String])] = [:]
+  private var responses: [String: (Int, Data, [String: String])] = [:]
   private var heldPath: String?
   private var release: CheckedContinuation<Void, Never>?
 
   func respond(_ path: String, status: Int = 200, json: String = "{}", headers: [String: String] = [:]) {
-    responses["/api/v1" + path] = (status, json, headers)
+    responses["/api/v1" + path] = (status, Data(json.utf8), headers)
+  }
+
+  func respond(_ path: String, data: Data, headers: [String: String]) {
+    responses["/api/v1" + path] = (200, data, headers)
   }
 
   func holdNext(_ path: String) { heldPath = "/api/v1" + path }
@@ -565,7 +573,7 @@ actor SessionRefreshURLProtocolStub {
       }
       if code < 0 { throw URLError(.timedOut) }
       let http = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: headers)!
-      return (http, Data(body.utf8))
+      return (http, body)
     }
     if !isLogin, unauthorizedPath.map({ url.path.hasPrefix($0) }) == true,
       holdUnauthorizedResponses

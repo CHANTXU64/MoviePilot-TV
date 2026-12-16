@@ -29,6 +29,7 @@ nonisolated struct SubscriptionLookupResult: Equatable, Sendable {
   let id: Int
   let mediaId: String
   let isResolvedMediaId: Bool
+  let exactTarget: SubscriptionWriteTarget?
 }
 
 /// 登录请求成功后需要一次性交给 `SessionManager` 的结果：凭据、地址和候选传输里拿到的 Cookie。
@@ -289,6 +290,10 @@ class APIService: ObservableObject {
   weak var sessionManager: SessionManager!
   private let sessionConfiguration: URLSessionConfiguration
   private var runtime: APIServiceSessionRuntime
+  // 换票后，下载任务和跳转回调可能比旧传输活得更久。弱引用让它们自然释放，
+  // 也让退出或换人时能撤销这个实例仍在使用的全部凭据和图片下载。
+  private let previousCookieVaults = NSHashTable<ResourceCookieVault>.weakObjects()
+  private let previousImageDownloaders = NSHashTable<ImageDownloader>.weakObjects()
   private var activeSessionScope: SessionScope?
   private var validity = CurrentValueSubject<Bool, Never>(true)
   var isValid: Bool { validity.value }
@@ -472,7 +477,7 @@ class APIService: ObservableObject {
   nonisolated deinit {
     MainActor.assumeIsolated {
       activeSessionScope?.tearDown()
-      runtime.cancel()
+      cancelSessionTransports()
     }
   }
 
@@ -515,7 +520,13 @@ class APIService: ObservableObject {
     resetAuthenticationRecoveryState()
     resetVerification()
     activeSessionScope?.tearDown()
+    cancelSessionTransports()
+  }
+
+  private func cancelSessionTransports() {
     runtime.cancel()
+    previousCookieVaults.allObjects.forEach { $0.revoke() }
+    previousImageDownloaders.allObjects.forEach { $0.cancelAll() }
   }
 
   private func resetVerification() {
@@ -544,6 +555,8 @@ class APIService: ObservableObject {
       runtime = APIServiceSessionRuntime(
         identifier: state.imageNamespace, baseURL: state.baseURL, configuration: sessionConfiguration)
       runtime.cookieVault.replace(with: cookies)
+      previousCookieVaults.add(old.cookieVault)
+      previousImageDownloaders.add(old.imageDownloader)
       old.transport.finishTasksAndInvalidate()
       activeSessionScope?.invalidateAllCaches()
     }
@@ -1003,6 +1016,7 @@ class APIService: ObservableObject {
     }
     var request = URLRequest(url: url)
     request.httpMethod = semantics.httpMethod
+    if case .freshRead = semantics { request.cachePolicy = .reloadIgnoringLocalCacheData }
     if let token = lease.token {
       request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     }
@@ -4131,7 +4145,7 @@ class APIService: ObservableObject {
   /// 按 ID 读订阅。MoviePilot 对不存在或当前账号无权查看的订阅返回空对象，这时返回 nil；
   /// 返回了别的 ID 仍按无法确认抛错。
   func fetchSubscriptionIfPresent(id: Int) async throws -> Subscribe? {
-    let data = try await makeRequest(endpoint: "/subscribe/\(id)")
+    let data = try await makeRequest(endpoint: "/subscribe/\(id)", semantics: .freshRead)
     let subscription = try await decodeOrUnwrap(Subscribe.self, from: data)
     if id > 0, subscription.id == nil { return nil }
     guard id > 0, subscription.id == id else {
@@ -4146,8 +4160,8 @@ class APIService: ObservableObject {
   /// - 备注: 状态查询附带标题、年份和类型。v3.0.10-1 起，电影和电视剧（含 TMDB）
   ///   在精确身份未命中时都会回退：有年份时优先精确年份，其次匹配年份为空的订阅；
   ///   没有年份时只匹配年份为空的订阅。解析媒体级删除目标时必须关闭该回退，
-  ///   因为 DELETE 仍只接受精确来源身份。`mediaId` 恒为本次查询使用的媒体身份，
-  ///   响应回显的身份只用来判断“归属是否已被确认”（`isResolvedMediaId`），不再充当删除目标。
+  ///   避免同名记录成为取消目标。`mediaId` 恒为本次查询使用的媒体身份；
+  ///   只有严格匹配后才冻结实际记录，删除时使用订阅编号。
   ///   原始 ID + fallback TMDB 的解析顺序由调用方控制。
   func fetchSubscriptionLookup(
     media: MediaInfo,
@@ -4166,6 +4180,10 @@ class APIService: ObservableObject {
       let media_source: String?
       let media_id: String?
       let mediaid: String?
+      let username: String?
+      let date: String?
+      let episode_group: String?
+      let music_type: String?
 
       /// 响应是否给出了可确认的订阅归属：canonical 成对身份，或任一可用的专用 ID。
       /// 只回答“有没有”，不再把响应身份当作删除目标。
@@ -4202,9 +4220,11 @@ class APIService: ObservableObject {
         "mtype": requireExactMovieIdentity ? "电影" : (usesVideoMetadataFallback ? media.type : nil),
       ]
     )
-    let data = try await makeRequest(endpoint: endpoint)
+    let origin = subscriptionOrigin
+    let data = try await makeRequest(endpoint: endpoint, semantics: requireExactMovieIdentity ? .freshRead : .read)
     let resp = try await decodeOrUnwrap(SubscribeLookupResp.self, from: data)
     guard let id = resp.id else { return nil }
+    var exactTarget: SubscriptionWriteTarget?
     if requireExactMovieIdentity {
       let recordedIdentity = MediaIdentifier.resolve(
         source: resp.media_source, mediaId: resp.media_id, tmdbId: resp.tmdbid,
@@ -4215,21 +4235,24 @@ class APIService: ObservableObject {
       let matchesTMDB = identity.source == "themoviedb"
         && recordedIdentity?.source != "themoviedb"
         && MediaIdentifier.validNumericIdentifier(resp.tmdbid).map(String.init) == identity.mediaId
-      guard id > 0, resp.type == "电影", resp.season == season,
+      guard id > 0, resp.type == "电影", resp.season == season, let recordedIdentity,
         recordedIdentity == identity || matchesTMDB
       else { return nil }
+      // 跨来源命中时，记录自己的来源和本次命中的 TMDB 编号都必须保持一致。
+      exactTarget = SubscriptionWriteTarget(
+        id: id, origin: origin, identity: recordedIdentity, fallbackName: nil,
+        matchedTMDB: matchesTMDB ? resp.tmdbid : nil, type: "电影", season: resp.season,
+        episodeGroup: resp.episode_group, musicType: resp.music_type,
+        username: resp.username, date: resp.date)
     }
     return SubscriptionLookupResult(
-      id: id,
-      mediaId: identity.mediaKey,
-      isResolvedMediaId: resp.hasResolvedIdentity
-    )
+      id: id, mediaId: identity.mediaKey, isResolvedMediaId: resp.hasResolvedIdentity, exactTarget: exactTarget)
   }
 
   /// 为带共享映射的电影冻结精确订阅记录，优先原始来源。
   /// 精确查询只看媒体身份；目标与原始来源是同一身份（没有映射时传自身）就只查一次。
-  func fetchExactMovieSubscriptionID(for media: MediaInfo, mappedTo target: MediaInfo) async throws
-    -> Int?
+  func fetchExactMovieSubscription(for media: MediaInfo, mappedTo target: MediaInfo) async throws
+    -> SubscriptionWriteTarget?
   {
     let snapshot = sessionSnapshot()
     // 仅允许明确的电影使用快捷取消。未知类型即使命中同号记录，也无法证明它是用户要删的条目。
@@ -4240,7 +4263,7 @@ class APIService: ObservableObject {
         media: candidate, requireExactMovieIdentity: true
       )
       try validateSessionSnapshot(snapshot)
-      if let result { return result.id }
+      if let target = result?.exactTarget { return target }
     }
     return nil
   }
@@ -4293,7 +4316,7 @@ class APIService: ObservableObject {
       forceRefresh: forceRefresh
     ) { [weak self] in
       guard let self else { throw CancellationError() }
-      let data = try await self.makeRequest(endpoint: "/subscribe/")
+      let data = try await self.makeRequest(endpoint: "/subscribe/", semantics: forceRefresh ? .freshRead : .read)
       return try await self.decodeOrUnwrap([Subscribe].self, from: data)
     }
   }

@@ -250,7 +250,7 @@ final class EpisodeTrialService: ObservableObject {
   func activate() {
     guard storageKey == nil, !isTornDown, let api, api.isValid,
       let key = api.session.account?.trialKey,
-      api.session.ownership.migrationSource.map({ $0 == key }) ?? true,
+      api.session.pendingTrialMigration == nil,
       defaults.data(forKey: key + ".outgoing") == nil else { return }
     storageKey = key
     loadState()

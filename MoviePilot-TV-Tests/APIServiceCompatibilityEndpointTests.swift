@@ -4755,7 +4755,7 @@ final class MediaMappingTests: XCTestCase {
     await stub.setDetailLoadResponse(Data("{}".utf8), path: lookupPath)
     let movie = MediaInfo(tmdb_id: 456, source: "themoviedb", title: "电影", type: "电影")
 
-    let selfLookup = try await service.fetchExactMovieSubscriptionID(for: movie, mappedTo: movie)
+    let selfLookup = try await service.fetchExactMovieSubscription(for: movie, mappedTo: movie)
     XCTAssertNil(selfLookup)
     var paths = await stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == lookupPath }.count, 1, "同一身份只查一次")
@@ -4764,7 +4764,7 @@ final class MediaMappingTests: XCTestCase {
     await stub.setDetailLoadResponse(Data("{}".utf8), path: lookupPath)
     await stub.setDetailLoadResponse(Data("{}".utf8), path: "/api/v1/subscribe/media/123")
     let source = MediaInfo(douban_id: "123", source: "douban", title: "电影", type: "电影")
-    let mappedLookup = try await service.fetchExactMovieSubscriptionID(for: source, mappedTo: movie)
+    let mappedLookup = try await service.fetchExactMovieSubscription(for: source, mappedTo: movie)
     XCTAssertNil(mappedLookup)
     paths = await stub.requestPaths()
     XCTAssertTrue(paths.contains("/api/v1/subscribe/media/123"), "映射时仍先查原来源")

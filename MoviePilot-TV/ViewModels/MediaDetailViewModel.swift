@@ -2719,15 +2719,15 @@ class MediaDetailViewModel: ObservableObject {
 
   struct UnsubscribeConfirmation {
     let message: String
-    let subscriptionID: Int
-    let snapshot: APIServiceSessionSnapshot
+    let target: SubscriptionWriteTarget
+    var subscriptionID: Int { target.id }
   }
 
   /// 取消当前媒体的订阅
   @discardableResult
   func cancelSubscription(confirmation: UnsubscribeConfirmation) async -> Bool {
-    let snapshot = confirmation.snapshot
-    guard apiService.accessPolicy.canSubscribe, apiService.isSessionUnchanged(from: snapshot),
+    let snapshot = confirmation.target.snapshot
+    guard !isPopped, apiService.accessPolicy.canSubscribe, apiService.isSessionUnchanged(from: snapshot),
       !isUnsubscribing else { return false }
     unsubscribeFailureMessage = nil
     isUnsubscribing = true
@@ -2735,8 +2735,10 @@ class MediaDetailViewModel: ObservableObject {
 
     let didCancel: Bool
     do {
-      try apiService.validateSessionSnapshot(snapshot)
-      didCancel = try await apiService.deleteSubscription(id: confirmation.subscriptionID)
+      guard let success = try await apiService.withVerifiedSubscription(
+        confirmation.target, isCurrent: { !isPopped }, perform: apiService.deleteSubscription
+      ) else { return false }
+      didCancel = success
     } catch is CancellationError {
       return false
     } catch {
@@ -2813,13 +2815,12 @@ class MediaDetailViewModel: ObservableObject {
     let snapshot = apiService.sessionSnapshot()
     let detail = self.detail
     let mappedTarget = preloadTask?.mappedMovieTarget(for: detail)
-    let id = try await apiService.fetchExactMovieSubscriptionID(
+    let target = try await apiService.fetchExactMovieSubscription(
       for: detail, mappedTo: mappedTarget ?? detail)
     try apiService.validateSessionSnapshot(snapshot)
-    guard let id else { return nil }
+    guard !isPopped, let target else { return nil }
     return UnsubscribeConfirmation(
-      message: SubscriptionCancelConfirmation.headerMessage(for: detail),
-      subscriptionID: id, snapshot: snapshot)
+      message: SubscriptionCancelConfirmation.headerMessage(for: detail), target: target)
   }
 }
 
