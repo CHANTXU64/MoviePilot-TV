@@ -383,7 +383,7 @@ class ReorganizeViewModel: ObservableObject {
     validateBeforeSubmit: (() async throws -> String?)? = nil,
     sourceSession: APIServiceSessionSnapshot? = nil,
     previewRequest: ((ReorganizeForm) async throws -> ManualTransferPreviewData)? = nil,
-    apiService: APIService = .shared
+    apiService: APIService
   ) {
     self.apiService = apiService
     self.sourceStorages = sourceStorages
@@ -532,53 +532,56 @@ class ReorganizeViewModel: ObservableObject {
     defer { isSubmitting = false }
     // 记录已受理成功的批次数，用于部分成功时给出准确反馈（与 Web 对齐，不改变重试范围）。
     var acceptedCount = 0
+    let forms = preparedSubmissionForms()
     do {
-      if let message = try await validateBeforeSubmit?() {
-        mutationRetryMessage = message
-        return false
-      }
+      return try await apiService.withVerifiedMutation {
+        if let message = try await validateBeforeSubmit?() {
+          mutationRetryMessage = message
+          return false
+        }
 
-      guard apiService.isSessionUnchanged(from: snapshot), canTransfer else {
-        throw CancellationError()
-      }
-      var failureMessages: [String] = []
-      for submittedForm in preparedSubmissionForms() {
-        guard apiService.isSessionUnchanged(from: snapshot) else {
+        guard apiService.isSessionUnchanged(from: snapshot), canTransfer else {
           throw CancellationError()
         }
-        let result = try await apiService.manualTransfer(
-          form: submittedForm,
-          background: background
-        )
-        guard apiService.isSessionUnchanged(from: snapshot) else {
-          throw CancellationError()
-        }
-        if result.success {
-          acceptedCount += 1
-        } else if let message = result.message?.trimmingCharacters(
-          in: .whitespacesAndNewlines
-        ), !message.isEmpty {
-          failureMessages.append(message)
-        } else if !result.success {
-          failureMessages.append("")
-        }
-      }
-
-      if failureMessages.isEmpty {
-        return true
-      } else {
-        Logger.error("Reorganize request returned false")
-        let backendMessages = failureMessages.filter { !$0.isEmpty }
-        errorMessage =
-          acceptedCount > 0
-          ? "部分文件已提交整理，其余失败，请重试。"
-            + (backendMessages.isEmpty ? "" : "失败原因：" + backendMessages.joined(separator: "；"))
-          : (
-            backendMessages.isEmpty
-              ? "整理没有开始，请检查设置后重试。"
-              : backendMessages.joined(separator: "；")
+        var failureMessages: [String] = []
+        for submittedForm in forms {
+          guard apiService.isSessionUnchanged(from: snapshot) else {
+            throw CancellationError()
+          }
+          let result = try await apiService.manualTransfer(
+            form: submittedForm,
+            background: background
           )
-        return false
+          guard apiService.isSessionUnchanged(from: snapshot) else {
+            throw CancellationError()
+          }
+          if result.success {
+            acceptedCount += 1
+          } else if let message = result.message?.trimmingCharacters(
+            in: .whitespacesAndNewlines
+          ), !message.isEmpty {
+            failureMessages.append(message)
+          } else if !result.success {
+            failureMessages.append("")
+          }
+        }
+
+        if failureMessages.isEmpty {
+          return true
+        } else {
+          Logger.error("Reorganize request returned false")
+          let backendMessages = failureMessages.filter { !$0.isEmpty }
+          errorMessage =
+            acceptedCount > 0
+            ? "部分文件已提交整理，其余失败，请重试。"
+              + (backendMessages.isEmpty ? "" : "失败原因：" + backendMessages.joined(separator: "；"))
+            : (
+              backendMessages.isEmpty
+                ? "整理没有开始，请检查设置后重试。"
+                : backendMessages.joined(separator: "；")
+            )
+          return false
+        }
       }
     } catch is CancellationError {
       return false

@@ -5,6 +5,8 @@ import XCTest
 
 @MainActor
 final class ImageProxyEncodingTests: XCTestCase {
+  @MainActor private lazy var fixtureClient = APIService.isolatedTestingInstance()
+
   func testImageConfigurationIdentityTracksURLInputs() throws {
     let service = APIService.isolatedTestingInstance()
     service.baseURLForTesting = "http://images-a.local"
@@ -36,7 +38,7 @@ final class ImageProxyEncodingTests: XCTestCase {
   }
 
   func testExistingMediaRecomputesPosterAfterImageConfigurationChanges() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = ImageProxyServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     service.baseURLForTesting = "http://moviepilot.local"
@@ -46,16 +48,16 @@ final class ImageProxyEncodingTests: XCTestCase {
       poster_path: "https://image.tmdb.org/t/p/original/poster.jpg"
     )
 
-    let uncached = try XCTUnwrap(media.imageURLs.poster)
+    let uncached = try XCTUnwrap(media.imageURLs(using: service).poster)
     service.useImageCache = true
-    let cached = try XCTUnwrap(media.imageURLs.poster)
+    let cached = try XCTUnwrap(media.imageURLs(using: service).poster)
 
     XCTAssertNotEqual(uncached, cached)
     XCTAssertEqual(cached.path, "/api/v1/system/cache/image")
   }
 
   func testMediaServerPosterProxyPreservesNestedQueryAndFragment() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = ImageProxyServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -79,7 +81,7 @@ final class ImageProxyEncodingTests: XCTestCase {
   }
 
   func testDoubanPosterProxyPreservesNestedQueryAndFragment() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = ImageProxyServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -101,7 +103,7 @@ final class ImageProxyEncodingTests: XCTestCase {
   }
 
   func testDoubanPosterUsesCacheWhenGlobalImageCacheIsEnabled() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = ImageProxyServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -123,7 +125,7 @@ final class ImageProxyEncodingTests: XCTestCase {
   }
 
   func testImageCacheProxyPreservesNestedQueryAndFragment() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = ImageProxyServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -145,7 +147,7 @@ final class ImageProxyEncodingTests: XCTestCase {
   }
 
   func testSubscriptionPosterProxyPreservesNestedQueryAndFragment() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = ImageProxyServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -167,7 +169,7 @@ final class ImageProxyEncodingTests: XCTestCase {
   }
 
   func testPersonImageProxyPreservesNestedQueryAndFragment() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = ImageProxyServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -202,7 +204,7 @@ final class ImageProxyEncodingTests: XCTestCase {
   }
 
   func testBangumiPersonImageUsesBangumiProxyBeforeGlobalCache() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = ImageProxyServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -242,7 +244,7 @@ final class ImageProxyEncodingTests: XCTestCase {
   }
 
   func testBangumiQueryProxyMatchesWebContract() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = ImageProxyServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -266,7 +268,7 @@ final class ImageProxyEncodingTests: XCTestCase {
   }
 
   func testBangumiHostAndPathProxyModesMatchWebContract() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = ImageProxyServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -302,7 +304,7 @@ final class ImageProxyEncodingTests: XCTestCase {
   }
 
   func testDisabledBangumiProxyKeepsExpandedOfficialHostDirect() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = ImageProxyServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -325,7 +327,7 @@ final class ImageProxyEncodingTests: XCTestCase {
   }
 
   func testModelComputedImageURLsPreserveNestedQueryAndFragment() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = ImageProxyServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -337,7 +339,7 @@ final class ImageProxyEncodingTests: XCTestCase {
     let media = MediaInfo(title: "Regression", poster_path: rawPoster, backdrop_path: rawBackdrop)
 
     _ = try assertProxyURL(
-      try XCTUnwrap(media.imageURLs.poster),
+      try XCTUnwrap(media.imageURLs(using: service).poster),
       path: "/api/v1/system/cache/image",
       queryName: "url",
       rawImage: rawPoster.replacingOccurrences(of: "original", with: "w500"),
@@ -346,7 +348,7 @@ final class ImageProxyEncodingTests: XCTestCase {
     )
 
     _ = try assertProxyURL(
-      try XCTUnwrap(media.imageURLs.backdrop),
+      try XCTUnwrap(media.imageURLs(using: service).backdrop),
       path: "/api/v1/system/cache/image",
       queryName: "url",
       rawImage: rawBackdrop,
@@ -356,7 +358,7 @@ final class ImageProxyEncodingTests: XCTestCase {
   }
 
   func testPosterFallbackKeepsOriginalURLWhenDownsizedVersionIsRewritten() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = ImageProxyServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -369,8 +371,8 @@ final class ImageProxyEncodingTests: XCTestCase {
       poster_path: "https://image.tmdb.org/t/p/original/poster.jpg",
       backdrop_path: nil
     )
-    let tmdbPoster = try XCTUnwrap(tmdbMedia.imageURLs.poster)
-    let tmdbFallback = try XCTUnwrap(tmdbMedia.imageURLs.posterFallback)
+    let tmdbPoster = try XCTUnwrap(tmdbMedia.imageURLs(using: service).poster)
+    let tmdbFallback = try XCTUnwrap(tmdbMedia.imageURLs(using: service).posterFallback)
     XCTAssertEqual(
       try queryItemMap(
         from: try XCTUnwrap(
@@ -390,8 +392,8 @@ final class ImageProxyEncodingTests: XCTestCase {
       poster_path: "https://original-media.cdn.com/poster.jpg",
       backdrop_path: nil
     )
-    let thirdPoster = try XCTUnwrap(thirdPartyMedia.imageURLs.poster)
-    let thirdFallback = try XCTUnwrap(thirdPartyMedia.imageURLs.posterFallback)
+    let thirdPoster = try XCTUnwrap(thirdPartyMedia.imageURLs(using: service).poster)
+    let thirdFallback = try XCTUnwrap(thirdPartyMedia.imageURLs(using: service).posterFallback)
     XCTAssertTrue(thirdPoster.absoluteString.contains("w500-media.cdn.com"))
     XCTAssertEqual(
       try queryItemMap(
@@ -406,8 +408,8 @@ final class ImageProxyEncodingTests: XCTestCase {
       poster_path: "https://img9.doubanio.com/view/photo/m/public/movie_default.jpg",
       backdrop_path: nil
     )
-    XCTAssertNil(doubanMedia.imageURLs.poster)
-    XCTAssertNil(doubanMedia.imageURLs.posterFallback)
+    XCTAssertNil(doubanMedia.imageURLs(using: service).poster)
+    XCTAssertNil(doubanMedia.imageURLs(using: service).posterFallback)
 
     // Bangumi 官方无封面占位图：降尺寸与 fallback 都按同一规则拦截。
     let bangumiMedia = MediaInfo(
@@ -415,8 +417,8 @@ final class ImageProxyEncodingTests: XCTestCase {
       poster_path: "https://lain.bgm.tv/img/no_icon_subject.png",
       backdrop_path: nil
     )
-    XCTAssertNil(bangumiMedia.imageURLs.poster)
-    XCTAssertNil(bangumiMedia.imageURLs.posterFallback)
+    XCTAssertNil(bangumiMedia.imageURLs(using: service).poster)
+    XCTAssertNil(bangumiMedia.imageURLs(using: service).posterFallback)
 
     // 订阅和订阅分享复用同一入口，不能让原始占位图重新出现在首页或加载遮罩。
     XCTAssertNil(
@@ -444,7 +446,7 @@ final class ImageProxyEncodingTests: XCTestCase {
   // MARK: - 媒体服务器图片缩略（>= v3.2.6）
 
   func testMediaServerCardPosterThumbnailFollowsBackendVersionGate() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = ImageProxyServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     service.baseURLForTesting = "http://moviepilot.local"
@@ -459,13 +461,13 @@ final class ImageProxyEncodingTests: XCTestCase {
     // 新行为版本限制：低于起始版本、读不出或无法解析时不追加参数，继续取原图。
     for version in [nil, "custom", "v3.2.5", "v3.2.5-1", "v3.0.10"] as [String?] {
       service.settings = GlobalSettings(BACKEND_VERSION: version)
-      let url = try XCTUnwrap(item.imageURLs(cardPosterPixelWidth: cardWidth).image)
+      let url = try XCTUnwrap(item.imageURLs(cardPosterPixelWidth: cardWidth, using: service).image)
       XCTAssertNil(thumbnailQuery(url)["maxWidth"], "\(version ?? "nil") 不该请求缩略图")
     }
 
     for version in ["v3.2.6", "v3.2.6-1", "v3.2.7", "v4.0.0"] {
       service.settings = GlobalSettings(BACKEND_VERSION: version)
-      let url = try XCTUnwrap(item.imageURLs(cardPosterPixelWidth: cardWidth).image)
+      let url = try XCTUnwrap(item.imageURLs(cardPosterPixelWidth: cardWidth, using: service).image)
       let query = thumbnailQuery(url)
       XCTAssertEqual(query["maxWidth"], "384", version)
       XCTAssertEqual(query["imgurl"], item.image, "缩略参数不能改写原始地址")
@@ -473,7 +475,7 @@ final class ImageProxyEncodingTests: XCTestCase {
   }
 
   func testMediaServerCardPosterClampsThumbnailWidthToBackendRange() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = ImageProxyServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     service.baseURLForTesting = "http://moviepilot.local"
@@ -498,7 +500,7 @@ final class ImageProxyEncodingTests: XCTestCase {
   }
 
   func testMediaServerDetailEntryPosterKeepsOriginalAndDistinctCacheKey() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = ImageProxyServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     service.baseURLForTesting = "http://moviepilot.local"
@@ -508,8 +510,8 @@ final class ImageProxyEncodingTests: XCTestCase {
       id: "abc", title: "剧集", image: "http://emby.local/Items/abc/Images/Primary",
       server_type: .emby)
     // 详情入口把同一个 URL 当冷加载全屏背景兜底，默认不传像素宽度就必须是原图。
-    let entry = try XCTUnwrap(item.imageURLs().image)
-    let card = try XCTUnwrap(item.imageURLs(cardPosterPixelWidth: 384).image)
+    let entry = try XCTUnwrap(item.imageURLs(using: service).image)
+    let card = try XCTUnwrap(item.imageURLs(cardPosterPixelWidth: 384, using: service).image)
 
     XCTAssertNil(thumbnailQuery(entry)["maxWidth"])
     XCTAssertEqual(thumbnailQuery(card)["maxWidth"], "384")
@@ -532,7 +534,7 @@ final class ImageProxyEncodingTests: XCTestCase {
   }
 
   func testThumbnailParametersNeverReachNonMediaServerImagePaths() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = ImageProxyServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     service.baseURLForTesting = "http://moviepilot.local"

@@ -53,7 +53,7 @@ class AddDownloadViewModel: ObservableObject {
     torrent: TorrentInfo,
     media: MediaInfo? = nil,
     onSuccess: (() -> Void)? = nil,
-    apiService: APIService = .shared
+    apiService: APIService
   ) {
     self.torrent = torrent
     self.media = media

@@ -9,7 +9,7 @@ enum PlaybackMetadataLookup {
   nonisolated static let timeout: Duration = .seconds(3)
 
   /// 详情页集列表里的一集：集名、简介、播出日期、评分和剧照来自集列表，剧名和海报来自详情页。
-  static func metadata(for queued: QueuedEpisode, api: APIService = .shared) -> PlaybackMetadata {
+  static func metadata(for queued: QueuedEpisode, api: APIService) -> PlaybackMetadata {
     metadata(for: queued.episode, seriesName: queued.context.seriesName, poster: queued.context.seriesPosterPath, api: api)
   }
 

@@ -153,6 +153,16 @@ private var apiServiceProtocolClasses: [AnyClass] = []
 
 @MainActor
 extension APIService {
+  /// 仅用于测试明确持有管理器的客户端。验证释放行为时直接检查 sessionManager。
+  var fixtureManager: SessionManager {
+    guard let sessionManager else { preconditionFailure("测试必须持有客户端所属的会话管理器") }
+    return sessionManager
+  }
+
+  var storedCredentialsForTesting: (username: String?, password: String?) {
+    (fixtureManager.storedUsername, fixtureManager.storedPassword)
+  }
+
   var baseURLForTesting: String {
     get { baseURL }
     set {
@@ -185,14 +195,31 @@ extension APIService {
     return service
   }
 
+  static func testingManager(
+    configuration: URLSessionConfiguration, type: APIService.Type = APIService.self
+  ) -> SessionManager {
+    let manager = SessionManager(sessionConfiguration: configuration, serviceType: type)
+    TestSessionLifetime.shared.hold(manager)
+    return manager
+  }
+
+  static func isolatedManager(mediaStores: ServerMediaStores = ServerMediaStores()) -> SessionManager {
+    let persistence = APIServicePersistenceSnapshot.capture()
+    APIServicePersistenceSnapshot.clearForTesting()
+    defer { persistence.restore() }
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = apiServiceProtocolClasses
+    return SessionManager(sessionConfiguration: configuration, mediaStores: mediaStores)
+  }
+
   static func testingInstance() -> APIService {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = apiServiceProtocolClasses
-    return APIService(sessionConfiguration: configuration)
+    return testingManager(configuration: configuration).current
   }
 
   static func isolatedTestingInstance() -> APIService {
-    isolatedTestingInstance { APIService(sessionConfiguration: $0) }
+    isolatedTestingInstance { testingManager(configuration: $0).current }
   }
 
   static func isolatedTestingInstance(
@@ -229,7 +256,7 @@ extension APIService {
     replaceSessionWithoutPersistingServerURL(
       baseURL: baseURL, token: token, currentUser: currentUser,
       username: username, password: password, cookies: cookies)
-    loginDraft = nil
+    fixtureManager.loginDraft = nil
   }
 
   func setStoredCredentialsForTesting(username: String?, password: String?) {
@@ -246,23 +273,9 @@ extension APIService {
     password: String?,
     cookies: [HTTPCookie]
   ) {
-    let storedServerURL = UserDefaults.standard.string(forKey: "serverURL")
-    defer {
-      if let storedServerURL {
-        UserDefaults.standard.set(storedServerURL, forKey: "serverURL")
-      } else {
-        UserDefaults.standard.removeObject(forKey: "serverURL")
-      }
-    }
-    replaceSession(
-      baseURL: baseURL,
-      token: token,
-      currentUser: currentUser,
-      username: username,
-      password: password,
-      persist: false,
-      cookies: cookies
-    )
+    fixtureManager.configureFixture(
+      baseURL: baseURL, token: token, currentUser: currentUser,
+      username: username, password: password, cookies: cookies)
   }
 
   func persistenceSnapshotForTesting() -> APIServicePersistenceSnapshot {
@@ -316,7 +329,7 @@ struct SystemSessionServiceSnapshot {
       baseURL: service.baseURL,
       token: service.token,
       currentUser: service.currentUser,
-      loginDraft: service.loginDraft,
+      loginDraft: service.fixtureManager.loginDraft,
       storedUsername: service.storedCredentialsForTesting.username,
       storedPassword: service.storedCredentialsForTesting.password,
       tokenKeychain: KeychainHelper.shared.read(service: "MoviePilot-TV", account: "accessToken"),
@@ -338,6 +351,7 @@ struct SystemSessionServiceSnapshot {
 
   @MainActor
   func restore(to service: APIService) {
+    let service = service.fixtureManager.current
     service.replaceSessionForTesting(
       baseURL: baseURL,
       token: token,
@@ -345,7 +359,7 @@ struct SystemSessionServiceSnapshot {
       username: storedUsername,
       password: storedPassword
     )
-    service.loginDraft = loginDraft
+    service.fixtureManager.loginDraft = loginDraft
     service.settings = settings
     service.useImageCache = useImageCache
     service.restorePersistenceSnapshotForTesting(persistence)
@@ -388,7 +402,37 @@ struct SystemSessionServiceSnapshot {
 }
 
 actor SessionRefreshURLProtocolStub {
+  func readCachePolicy(for path: String) -> URLRequest.CachePolicy? {
+    requests.last { $0.httpMethod == "GET" && $0.url?.path == "/api/v1" + path }?.cachePolicy
+  }
+
+  func calls(under prefix: String) -> [String] {
+    requests.compactMap { request in
+      guard let path = request.url?.path, path.hasPrefix("/api/v1" + prefix) else { return nil }
+      return (request.httpMethod ?? "GET") + " " + path
+    }
+  }
+
   private var requests: [URLRequest] = []
+  private var responses: [String: (Int, Data, [String: String])] = [:]
+  private var heldPath: String?
+  private var release: CheckedContinuation<Void, Never>?
+
+  func respond(_ path: String, status: Int = 200, json: String = "{}", headers: [String: String] = [:]) {
+    responses["/api/v1" + path] = (status, Data(json.utf8), headers)
+  }
+
+  func respond(_ path: String, data: Data, headers: [String: String]) {
+    responses["/api/v1" + path] = (200, data, headers)
+  }
+
+  func holdNext(_ path: String) { heldPath = "/api/v1" + path }
+
+  func resumeHeld() {
+    heldPath = nil
+    release?.resume()
+    release = nil
+  }
   private var loginFailureStatusCode: Int?
   private var loginFailureJSON = #"{"detail":"用户名或密码错误"}"#
   private var loginFailureHeaders: [String: String] = [:]
@@ -408,6 +452,8 @@ actor SessionRefreshURLProtocolStub {
 
   func reset() {
     requests.removeAll()
+    responses.removeAll()
+    resumeHeld()
     loginFailureStatusCode = nil
     loginFailureJSON = #"{"detail":"用户名或密码错误"}"#
     loginFailureHeaders = [:]
@@ -529,6 +575,15 @@ actor SessionRefreshURLProtocolStub {
       await withCheckedContinuation { continuation in
         loginWaiters.append(continuation)
       }
+    }
+    if let (code, body, headers) = responses[url.path] {
+      if heldPath == url.path {
+        heldPath = nil
+        await withCheckedContinuation { release = $0 }
+      }
+      if code < 0 { throw URLError(.timedOut) }
+      let http = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: headers)!
+      return (http, body)
     }
     if !isLogin, unauthorizedPath.map({ url.path.hasPrefix($0) }) == true,
       holdUnauthorizedResponses
@@ -669,5 +724,26 @@ private final class SessionRefreshURLProtocolClientBox: @unchecked Sendable {
 
   func fail(_ error: Error) {
     client?.urlProtocol(protocolInstance, didFailWithError: error)
+  }
+}
+
+/// 旧页面用例只接收客户端。由 XCTest 按用例持有其根对象，避免客户端反向强持有管理器。
+private final class TestSessionLifetime: NSObject, XCTestObservation, @unchecked Sendable {
+  static let shared = TestSessionLifetime()
+  private let lock = NSLock()
+  private var managers: [SessionManager] = []
+
+  override init() {
+    super.init()
+    XCTestObservationCenter.shared.addTestObserver(self)
+  }
+
+  func hold(_ manager: SessionManager) {
+    lock.withLock { managers.append(manager) }
+  }
+
+  func testCaseDidFinish(_ testCase: XCTestCase) {
+    let release = { [self] in lock.withLock { managers.removeAll() } }
+    if Thread.isMainThread { release() } else { DispatchQueue.main.sync(execute: release) }
   }
 }

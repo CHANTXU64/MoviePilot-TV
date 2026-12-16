@@ -247,8 +247,8 @@ protocol EpisodeQueueProviding: AnyObject {
   func playableEpisodes(inSeason season: Int, from playback: PreparedPlayback) async throws -> [EpisodeQueueEntry]
 }
 
-/// 应用内播放的唯一 owner。由 `SessionScope` 持有：换账号或登出时随作用域拆除，正在解析的任务取消、播放器停止。
-/// 入口、阶段、换集换版本和详情页读取留在这里；连接和单集对应分别交给 `PlaybackServerPool`、`EpisodeResolver`。
+/// `SessionScope` 统一管理应用内播放。换账号、有效权限变化或登出时，拆除作用域会取消解析并停止播放。
+/// 这里协调起播、切集、切版本和详情页读取。连接和单集匹配分别交给 `PlaybackServerPool`、`EpisodeResolver`。
 @MainActor
 final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
@@ -438,7 +438,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       fail(PlaybackError.disabledInSettings)
       return
     }
-    // 起播还要校验本次会话快照，避免令牌更新前的准备结果接管播放器。
+    // 等待媒体服务器时，同账号换票仍能沿用准备结果。换账号或权限变化后，旧结果不能接管播放器。
     let snapshot = apiService.sessionSnapshot()
     let task = Task { [weak self] in
       let decided: Result<PlaybackTarget?, Error>
@@ -745,7 +745,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 在可播放的服务器上找到详情页的条目（电影或整部剧），交给 `body` 读它的观看记录；第一台 `body` 给出结果的为准。
   /// 找法与起播相同（见 `prepare`）：入库条目按外部编号找、只在所属服务器上按 ID 兜底。
   /// 起播前先等上一次播放的进度写回发完（最多 `pendingReportWait`）。
-  /// `includingMediaSources` 只有详情页进度分母修正要（§7.1），起播和查找条目都不带。
+  /// 仅详情页的电影进度需要 `includingMediaSources`，用正片时长作为分母。
+  /// 起播和定位条目时不用取整份版本列表。
   private func withLocatedLibraryItem<T>(
     _ target: PlaybackTarget, includingMediaSources: Bool = false,
     _ body: @escaping (PlaybackServer, any MediaServerConnection, ServerMediaItem) async throws -> T?

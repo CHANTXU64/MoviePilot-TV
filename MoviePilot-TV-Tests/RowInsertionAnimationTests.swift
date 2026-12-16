@@ -100,6 +100,7 @@ final class RowInsertionAnimationTests: XCTestCase {
   @MainActor
   func testDetailMediaShelfShowsMatchesNonEmptyItems() async {
     let paginator = Paginator<MediaInfo>(
+      apiService: APIService.isolatedTestingInstance(),
       threshold: 10,
       fetcher: { _ in [MediaInfo(title: "测试影片", type: "电影", year: "2026")] },
       processor: { items, newItems in

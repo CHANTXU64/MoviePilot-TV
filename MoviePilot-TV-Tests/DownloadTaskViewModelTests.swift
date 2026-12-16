@@ -1203,18 +1203,19 @@ final class DownloadTaskViewModelTests: XCTestCase {
     await stub.setDownloadsJSON(
       #"{"detail":"用户权限不足"}"#, forClient: "qbittorrent", statusCode: 403)
     await stub.setCurrentUserResponse(
-      json: #"{"id":0,"name":"download-manager","is_superuser":false,"permissions":{"manage":true,"features":{"manage.downloading":false,"manage.history":false}}}"#)
+      json: #"{"id":1,"name":"download-manager","is_superuser":false,"permissions":{"manage":true,"features":{"manage.downloading":false,"manage.history":false}}}"#)
     let service = APIService.isolatedTestingInstance()
     service.baseURLForTesting = "http://download-tests.local"
-    service.tokenForTesting = "download-task-tests"
-    configureManageUser(service, userId: 0)
+    configureManageUser(service)
     service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
-    let content = ContentViewModel(apiService: service)
+    let content = ContentViewModel(manager: service.fixtureManager)
     XCTAssertTrue(content.visibleTabs.contains(.status))
     let viewModel = DownloadTaskViewModel(apiService: service)
     await viewModel.initialLoad()
+    XCTAssertFalse(service.isValid)
+    let current = try XCTUnwrap(service.sessionManager?.current)
     XCTAssertFalse(content.visibleTabs.contains(.status))
-    XCTAssertFalse(service.accessPolicy.canManageDownloads)
+    XCTAssertFalse(current.accessPolicy.canManageDownloads)
     await viewModel.loadDownloads()
     let count = await stub.requestCount(clientName: "qbittorrent")
     XCTAssertEqual(count, 1)
@@ -1239,8 +1240,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
     )
 
     service.baseURLForTesting = "http://download-tests.local"
-    service.tokenForTesting = "download-task-tests"
-    configureManageUser(service, userId: 0)
+    configureManageUser(service)
     service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.11")
 
     let viewModel = DownloadTaskViewModel(apiService: service)
@@ -1294,8 +1294,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
     )
 
     service.baseURLForTesting = "http://download-tests.local"
-    service.tokenForTesting = "download-task-tests"
-    configureManageUser(service, userId: 0)
+    configureManageUser(service)
     service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.11")
 
     let viewModel = DownloadTaskViewModel(apiService: service)
@@ -1342,8 +1341,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
     )
 
     service.baseURLForTesting = "http://download-tests.local"
-    service.tokenForTesting = "download-task-tests"
-    configureManageUser(service, userId: 0)
+    configureManageUser(service)
     service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.11")
 
     let viewModel = DownloadTaskViewModel(apiService: service)
@@ -1406,8 +1404,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
     )
 
     service.baseURLForTesting = "http://download-tests.local"
-    service.tokenForTesting = "download-task-tests"
-    configureManageUser(service, userId: 0)
+    configureManageUser(service)
     service.settings = backendVersion.map { GlobalSettings(BACKEND_VERSION: $0) }
 
     let viewModel = DownloadTaskViewModel(apiService: service)
@@ -1434,10 +1431,9 @@ final class DownloadTaskViewModelTests: XCTestCase {
 
   private func configureManageUser(
     _ service: APIService,
-    superUser: Bool = false,
-    userId: Int? = nil
+    superUser: Bool = false
   ) {
-    service.currentUserForTesting = Token(
+    let user = Token(
       access_token: "download-task-tests",
       token_type: "bearer",
       super_user: FlexibleBool(superUser),
@@ -1447,10 +1443,11 @@ final class DownloadTaskViewModelTests: XCTestCase {
         UserPermissionKey.subscribe.rawValue: false,
         UserPermissionKey.manage.rawValue: true,
       ],
-      user_id: userId,
+      user_id: 1,
       user_name: "download-manager",
       avatar: nil
     )
+    service.replaceSessionForTesting(baseURL: service.baseURL, token: user.access_token, currentUser: user)
   }
 
   private func configureRestrictedUser(_ service: APIService) {
@@ -1555,7 +1552,7 @@ private actor DownloadTaskURLProtocolStub {
   private var currentUserResponse = DownloadTaskHTTPStubResponse(
     statusCode: 200,
     data: Data(
-      #"{"id":0,"name":"download-manager","is_superuser":false,"permissions":{"discovery":false,"search":false,"subscribe":false,"manage":true}}"#
+      #"{"id":1,"name":"download-manager","is_superuser":false,"permissions":{"discovery":false,"search":false,"subscribe":false,"manage":true}}"#
         .utf8
     ),
     gate: nil
@@ -1569,7 +1566,7 @@ private actor DownloadTaskURLProtocolStub {
     currentUserResponse = DownloadTaskHTTPStubResponse(
       statusCode: 200,
       data: Data(
-        #"{"id":0,"name":"download-manager","is_superuser":false,"permissions":{"discovery":false,"search":false,"subscribe":false,"manage":true}}"#
+        #"{"id":1,"name":"download-manager","is_superuser":false,"permissions":{"discovery":false,"search":false,"subscribe":false,"manage":true}}"#
           .utf8
       ),
       gate: nil

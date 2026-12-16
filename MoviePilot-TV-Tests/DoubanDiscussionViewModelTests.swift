@@ -379,7 +379,7 @@ final class DoubanDiscussionViewModelTests: XCTestCase {
     XCTAssertEqual(DoubanDetailStubURLProtocol.calls(matching: "/api/v1/douban/reviews/").count, 1)
   }
 
-  /// 首屏请求被中途取消（会话切换导致 epoch 不符）时显示为失败，重试后能正常加载，不会一直转圈。
+  /// 凭据更新使在途首屏请求失效时，列表应结束加载并允许重试，避免一直转圈。
   func testCancelledFirstPageBecomesRetryableFailure() async throws {
     DoubanDetailStubURLProtocol.interestsDelay = .milliseconds(300)
     DoubanDetailStubURLProtocol.commentBodies = [

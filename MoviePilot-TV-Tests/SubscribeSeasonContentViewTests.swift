@@ -5,6 +5,8 @@ import XCTest
 
 @MainActor
 final class SubscribeSeasonContentViewTests: XCTestCase {
+  @MainActor private lazy var fixtureClient = APIService.isolatedTestingInstance()
+
   func testHomeDeleteReturnsBusinessFailureWhenSubscriptionStillExists() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
@@ -310,9 +312,9 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     defer { NotificationCenter.default.removeObserver(observer) }
 
     let viewModel = SubscriptionsViewModel(apiService: service)
-    let success = try await viewModel.searchSubscribe(
-      subscribe: Subscribe(id: 901, name: "搜索前订阅", type: "电视剧")
-    )
+    let original = Subscribe(id: 901, name: "搜索前订阅", type: "电视剧")
+    viewModel.tvSubscriptions = [original]
+    let success = try await viewModel.searchSubscribe(subscribe: original)
 
     XCTAssertTrue(success)
     XCTAssertEqual(viewModel.tvSubscriptions.map(\.id), [902])
@@ -352,6 +354,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     defer { NotificationCenter.default.removeObserver(observer) }
 
     let viewModel = SubscriptionsViewModel(apiService: service)
+    viewModel.tvSubscriptions = subscriptions
     let statusResult = try await viewModel.toggleSubscribeStatus(subscribe: subscriptions[0])
     XCTAssertTrue(statusResult.success)
     XCTAssertEqual(notifications.count(), 1)
@@ -637,7 +640,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     configureSubscriptionSnapshotAccess(service)
 
     let detail = MediaInfo(tmdb_id: 817_001, title: "分季刷新重试", type: "电视剧")
-    let preloadTask = MediaPreloadTask(partialMedia: detail)
+    let preloadTask = MediaPreloadTask(partialMedia: detail, apiService: service)
     preloadTask.fullDetail = detail
     preloadTask.isDetailReady = true
 
@@ -675,7 +678,8 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
   func testInitialEpisodeGroupSeedsSeasonSelection() {
     let viewModel = SubscribeSeasonViewModel(
       mediaInfo: MediaInfo(tmdb_id: 817_002, title: "剧集组导航", type: "电视剧"),
-      initialEpisodeGroup: "group-a"
+      initialEpisodeGroup: "group-a",
+      apiService: fixtureClient
     )
 
     XCTAssertEqual(viewModel.selectedGroupId, "group-a")
@@ -693,7 +697,8 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     )
     let viewModel = SubscribeSeasonViewModel(
       mediaInfo: media,
-      initialEpisodeGroup: "group-a"
+      initialEpisodeGroup: "group-a",
+      apiService: fixtureClient
     )
 
     XCTAssertEqual(media.identity?.source, "anilist")
@@ -921,9 +926,8 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
 
-    let sharedService = APIService.shared
-    let persistenceSnapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { persistenceSnapshot.restore(to: sharedService) }
+    let persistenceSnapshot = APIServicePersistenceSnapshot.capture()
+    defer { persistenceSnapshot.restore() }
     let service = APIService.testingInstance()
 
     await SubscriptionSnapshotURLProtocol.stub.reset()
@@ -955,9 +959,8 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
 
-    let sharedService = APIService.shared
-    let persistenceSnapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { persistenceSnapshot.restore(to: sharedService) }
+    let persistenceSnapshot = APIServicePersistenceSnapshot.capture()
+    defer { persistenceSnapshot.restore() }
     let service = APIService.testingInstance()
 
     await SubscriptionSnapshotURLProtocol.stub.reset()
@@ -965,7 +968,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     await SubscriptionSnapshotURLProtocol.stub.setSeasonAvailabilityGate(gate)
     service.baseURLForTesting = "http://subscription-snapshot-tests.local"
     configureSubscriptionSnapshotAccess(service, userName: "season-account", userId: 1)
-    let originalUIIdentity = service.uiIdentity
+    let originalUIIdentity = service.session.instanceID
 
     let viewModel = SubscribeSeasonViewModel(
       mediaInfo: MediaInfo(tmdb_id: 987_657, title: "分季凭据刷新", type: "电视剧"),
@@ -986,7 +989,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
       token: refreshedUser.access_token,
       currentUser: refreshedUser
     )
-    XCTAssertEqual(service.uiIdentity, originalUIIdentity)
+    XCTAssertEqual(service.session.instanceID, originalUIIdentity)
     await gate.open()
     await loadTask.value
 
@@ -1326,16 +1329,16 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     service.replaceSessionForTesting(
       baseURL: service.baseURL, token: refreshedUser.access_token, currentUser: refreshedUser
     )
-    XCTAssertEqual(service.uiIdentity, catalog.uiIdentity)
-    XCTAssertNotEqual(service.sessionSnapshot(), originalSession)
+    XCTAssertEqual(service.sessionSnapshot(), catalog.owner)
+    XCTAssertEqual(service.sessionSnapshot(), originalSession)
     await stub.setGroupSeasons(groupId: groupID, seasonNumber: 2)
     try await catalog.loadSeasons(groupID: groupID, apiService: service)
     await gate.open()
     do {
       try await interrupted.value
-      XCTFail("旧会话的季表应被取消")
+      XCTAssertEqual(catalog.seasonsByGroup[groupID]?.compactMap(\.season_number), [2])
     } catch is CancellationError {
-      // 旧请求不能覆盖新季表。
+      // 晚到的请求可以被取消，或复用失效后重读的新季表。
     }
     XCTAssertEqual(catalog.seasonsByGroup[groupID]?.compactMap(\.season_number), [2])
   }
@@ -1460,9 +1463,8 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
 
-    let sharedService = APIService.shared
-    let persistenceSnapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { persistenceSnapshot.restore(to: sharedService) }
+    let persistenceSnapshot = APIServicePersistenceSnapshot.capture()
+    defer { persistenceSnapshot.restore() }
     let service = APIService.testingInstance()
 
     await SubscriptionSnapshotURLProtocol.stub.reset()
@@ -1957,7 +1959,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
 
     let service = APIService.testingInstance()
     let snapshot = SubscriptionSnapshotServiceSnapshot.capture(service: service)
-    let preloader = APIService.shared.mediaPreloader
+    let preloader = fixtureClient.mediaPreloader
     preloader.clearAll()
     defer {
       preloader.clearAll()
@@ -2102,7 +2104,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
 
     let service = APIService.testingInstance()
     let snapshot = SubscriptionSnapshotServiceSnapshot.capture(service: service)
-    let preloader = APIService.shared.mediaPreloader
+    let preloader = fixtureClient.mediaPreloader
     preloader.clearAll()
     defer {
       preloader.clearAll()
@@ -2141,7 +2143,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
 
     let service = APIService.testingInstance()
     let snapshot = SubscriptionSnapshotServiceSnapshot.capture(service: service)
-    let preloader = APIService.shared.mediaPreloader
+    let preloader = fixtureClient.mediaPreloader
     preloader.clearAll()
     defer {
       preloader.clearAll()
@@ -2221,7 +2223,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
 
     let service = APIService.testingInstance()
     let snapshot = SubscriptionSnapshotServiceSnapshot.capture(service: service)
-    let preloader = APIService.shared.mediaPreloader
+    let preloader = fixtureClient.mediaPreloader
     preloader.clearAll()
     defer {
       preloader.clearAll()
@@ -2332,7 +2334,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
 
     let service = APIService.testingInstance()
     let snapshot = SubscriptionSnapshotServiceSnapshot.capture(service: service)
-    let preloader = APIService.shared.mediaPreloader
+    let preloader = fixtureClient.mediaPreloader
     preloader.clearAll()
     defer {
       preloader.clearAll()
@@ -2531,7 +2533,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
 
   func testPrepareSubscriptionUsesSelectedPickerGroupForNewSubscriptionOnly() {
     let media = MediaInfo(tmdb_id: 12345, title: "航海王", type: "电视剧")
-    let viewModel = SubscribeSeasonViewModel(mediaInfo: media)
+    let viewModel = SubscribeSeasonViewModel(mediaInfo: media, apiService: fixtureClient)
     viewModel.selectedGroupId = "group-a"
     viewModel.seasonSubscriptions = [
       1: SeasonSubscriptionSummary(id: 71, season: 1, episodeGroup: "group-b")
@@ -2546,7 +2548,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
 
   func testUnknownSeasonAvailabilityDoesNotDisplayBadgeOrDefaultToBestVersion() {
     let media = MediaInfo(tmdb_id: 12345, title: "航海王", type: "电视剧")
-    let viewModel = SubscribeSeasonViewModel(mediaInfo: media)
+    let viewModel = SubscribeSeasonViewModel(mediaInfo: media, apiService: fixtureClient)
 
     XCTAssertNil(viewModel.getStatusText(season: 2))
     XCTAssertEqual(viewModel.getStatusColor(season: 2), "gray")
@@ -2559,7 +2561,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
 
   func testLoadedEmptySeasonAvailabilityStillDisplaysAsAvailableAndDefaultsToFullBestVersion() {
     let media = MediaInfo(tmdb_id: 12345, title: "航海王", type: "电视剧")
-    let viewModel = SubscribeSeasonViewModel(mediaInfo: media)
+    let viewModel = SubscribeSeasonViewModel(mediaInfo: media, apiService: fixtureClient)
     viewModel.isSeasonAvailabilityLoaded = true
 
     XCTAssertEqual(viewModel.getStatusText(season: 2), "已入库")
@@ -2573,7 +2575,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
 
   func testPartialSeasonAvailabilityUsesBackendDefaultSubscribeMode() {
     let media = MediaInfo(tmdb_id: 12345, title: "航海王", type: "电视剧")
-    let viewModel = SubscribeSeasonViewModel(mediaInfo: media)
+    let viewModel = SubscribeSeasonViewModel(mediaInfo: media, apiService: fixtureClient)
     viewModel.isSeasonAvailabilityLoaded = true
     viewModel.seasonsNotExisted[2] = 1
 
@@ -2791,7 +2793,8 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     )
     let viewModel = SubscribeSeasonViewModel(
       mediaInfo: media,
-      initialEpisodeGroup: "new-group"
+      initialEpisodeGroup: "new-group",
+      apiService: fixtureClient
     )
 
     let payload = try JSONDecoder().decode(
@@ -2810,7 +2813,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
   }
 
   func testSeasonPosterUsesAbsoluteURLAndFallsBackToMainPoster() {
-    let service = APIService.shared
+    let service = fixtureClient
     let previous = service.useImageCache
     service.useImageCache = false
     defer { service.useImageCache = previous }

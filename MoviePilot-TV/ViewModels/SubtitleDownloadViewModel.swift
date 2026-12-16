@@ -30,14 +30,14 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
   @Published private(set) var isLoadingDirectories = false
 
   private let onDownloaded: (String?) -> Void
-  private let apiService: APIService
+  let apiService: APIService
   private let session: APIServiceSessionSnapshot
   private var downloadTask: Task<Void, Never>?
   private var sessionSubscription: AnyCancellable?
 
   init(
     subtitle: SubtitleInfo, request: SubtitleSearchRequest,
-    apiService: APIService = .shared, session: APIServiceSessionSnapshot? = nil,
+    apiService: APIService, session: APIServiceSessionSnapshot? = nil,
     bindsCurrentMedia: Bool = true,
     onDownloaded: @escaping (String?) -> Void = { _ in }
   ) {

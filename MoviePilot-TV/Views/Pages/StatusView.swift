@@ -2,6 +2,7 @@ import SwiftUI
 
 /// 系统状态视图：展示媒体库统计、服务器存储空间以及实时下载器状态
 struct StatusView: View {
+  @ObservedObject private var apiService: APIService
   /// 页面顶部锚点：焦点回到下载区标题行时滚回这里，让随内容滚出屏幕的 Tab 栏重新出现。
   private static let topAnchorID = "StatusPageTopAnchor"
 
@@ -11,13 +12,17 @@ struct StatusView: View {
   }
 
   private let isSelected: Bool
-  @StateObject private var viewModel = StatusViewModel()
-  @StateObject private var transferHistoryViewModel = TransferHistoryViewModel()
-  @StateObject private var imageLifecycleCoordinator = ImageNavigationCoordinator()
+  @StateObject private var viewModel: StatusViewModel
+  @StateObject private var transferHistoryViewModel: TransferHistoryViewModel
+  @StateObject private var imageLifecycleCoordinator: ImageNavigationCoordinator
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-  init(isSelected: Bool = true) {
+  init(apiService: APIService, isSelected: Bool = true) {
+    self.apiService = apiService
+    _viewModel = StateObject(wrappedValue: StatusViewModel(apiService: apiService))
+    _transferHistoryViewModel = StateObject(wrappedValue: TransferHistoryViewModel(apiService: apiService))
+    _imageLifecycleCoordinator = StateObject(wrappedValue: ImageNavigationCoordinator(apiService: apiService))
     self.isSelected = isSelected
   }
 
@@ -56,7 +61,7 @@ struct StatusView: View {
           }
 
           if viewModel.accessPolicy.canManageDownloads {
-            DownloadTaskView(isSelected: isSelected) {
+            DownloadTaskView(apiService: apiService, isSelected: isSelected) {
               // 焦点进入下载区标题行时把页面滚回顶部：
               // Tab 栏随内容一起滚出屏幕，不回到顶部就只能按返回键把它叫回来。
               withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) {

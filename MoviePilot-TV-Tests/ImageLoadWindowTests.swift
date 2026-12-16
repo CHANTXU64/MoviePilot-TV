@@ -7,6 +7,8 @@ import XCTest
 
 @MainActor
 final class ImageLoadWindowTests: XCTestCase {
+  @MainActor private lazy var fixtureClient = APIService.isolatedTestingInstance()
+
   func testEpisodeWindowKeepsFourStillsEachSideUnlessFocusWindowIsOff() {
     func loaded(anchor: Int?, usesFocusWindow: Bool = true) -> Set<Int> {
       Set(
@@ -186,7 +188,7 @@ final class ImageLoadWindowTests: XCTestCase {
   }
 
   func testManagedImageSurfaceClearsUIImageAndLayerWhenPermissionIsRevoked() {
-    let imageView = PageManagedImageView()
+    let imageView = PageManagedImageView(apiService: fixtureClient)
     let demandLease = PageImageDemandLease()
     let slot = PageImageSlot(
       key: "surface-test",
@@ -196,7 +198,8 @@ final class ImageLoadWindowTests: XCTestCase {
       skipsMemoryCache: true,
       loadsDiskFileSynchronously: false,
       fadeDuration: 0,
-      performsImageRetrieval: false
+      performsImageRetrieval: false,
+      apiService: fixtureClient
     )
     demandLease.bind(to: slot, isEnabled: false)
     slot.attach(imageView, demandID: demandLease.id)
@@ -226,11 +229,12 @@ final class ImageLoadWindowTests: XCTestCase {
         loadsDiskFileSynchronously: false,
         fadeDuration: 0,
         performsImageRetrieval: false,
-        lifecycle: lifecycle
+        lifecycle: lifecycle,
+        apiService: fixtureClient
       )
     }
     let demandLease = PageImageDemandLease()
-    let imageView = PageManagedImageView()
+    let imageView = PageManagedImageView(apiService: fixtureClient)
 
     demandLease.bind(to: slot, isEnabled: true)
     slot.attach(imageView, demandID: demandLease.id)
@@ -282,12 +286,13 @@ final class ImageLoadWindowTests: XCTestCase {
       skipsMemoryCache: true,
       loadsDiskFileSynchronously: false,
       fadeDuration: 0,
-      performsImageRetrieval: false
+      performsImageRetrieval: false,
+      apiService: fixtureClient
     )
     let firstLease = PageImageDemandLease()
     let secondLease = PageImageDemandLease()
-    let firstSurface = PageManagedImageView()
-    let secondSurface = PageManagedImageView()
+    let firstSurface = PageManagedImageView(apiService: fixtureClient)
+    let secondSurface = PageManagedImageView(apiService: fixtureClient)
     let placeholder = UIImage(systemName: "film")
 
     firstLease.bind(to: slot, isEnabled: true)
@@ -317,12 +322,13 @@ final class ImageLoadWindowTests: XCTestCase {
       skipsMemoryCache: true,
       loadsDiskFileSynchronously: false,
       fadeDuration: 0.25,
-      performsImageRetrieval: false
+      performsImageRetrieval: false,
+      apiService: fixtureClient
     )
     let firstLease = PageImageDemandLease()
     let secondLease = PageImageDemandLease()
-    let firstSurface = PageManagedImageView()
-    let secondSurface = PageManagedImageView()
+    let firstSurface = PageManagedImageView(apiService: fixtureClient)
+    let secondSurface = PageManagedImageView(apiService: fixtureClient)
     let decodedImage = try XCTUnwrap(UIImage(systemName: "film.fill"))
 
     firstLease.bind(to: slot, isEnabled: true)
@@ -359,7 +365,8 @@ final class ImageLoadWindowTests: XCTestCase {
       skipsMemoryCache: true,
       loadsDiskFileSynchronously: false,
       fadeDuration: 0,
-      performsImageRetrieval: false
+      performsImageRetrieval: false,
+      apiService: fixtureClient
     )
     let demandLease = PageImageDemandLease()
 
@@ -511,7 +518,7 @@ final class ImageLoadWindowTests: XCTestCase {
     )
     coordinator.setStackForeground(true)
     let slot = makeSlot(key: "scene-return", lifecycle: coordinator.rootLifecycle)
-    let surface = PageManagedImageView()
+    let surface = PageManagedImageView(apiService: fixtureClient)
     let demandLease = PageImageDemandLease()
     let decodedImage = UIImage()
     demandLease.bind(to: slot, isEnabled: true)
@@ -601,22 +608,22 @@ final class ImageLoadWindowTests: XCTestCase {
     let media = MediaInfo(tmdb_id: 990_001, title: "同一媒体", type: "电影")
     let stackID = UUID()
     var preloadCount = 0
-    let debouncer = GridPreloadDebouncer { _, _ in
-      preloadCount += 1
-    }
+    let debouncer = GridPreloadDebouncer()
 
     debouncer.schedule(
       for: media,
       listIdentity: oldIdentity,
       stackID: stackID,
+      apiService: fixtureClient,
       delayMs: 60
-    )
+    ) { _, _, _ in preloadCount += 1 }
     debouncer.schedule(
       for: media,
       listIdentity: newIdentity,
       stackID: stackID,
+      apiService: fixtureClient,
       delayMs: 20
-    )
+    ) { _, _, _ in preloadCount += 1 }
 
     debouncer.cancelTasks(olderThan: newIdentity)
     debouncer.cancelTasks(olderThan: oldIdentity)
@@ -634,16 +641,15 @@ final class ImageLoadWindowTests: XCTestCase {
     let newIdentity = oldIdentity.advanced()
     let media = MediaInfo(tmdb_id: 990_002, title: "旧列表媒体", type: "电影")
     var preloadCount = 0
-    let debouncer = GridPreloadDebouncer { _, _ in
-      preloadCount += 1
-    }
+    let debouncer = GridPreloadDebouncer()
 
     debouncer.schedule(
       for: media,
       listIdentity: oldIdentity,
       stackID: UUID(),
+      apiService: fixtureClient,
       delayMs: 20
-    )
+    ) { _, _, _ in preloadCount += 1 }
     debouncer.cancelTasks(olderThan: newIdentity)
     await settleAsyncWindow()
 
@@ -674,7 +680,7 @@ final class ImageLoadWindowTests: XCTestCase {
     coordinator.setStackForeground(true)
     let parent = coordinator.lifecycle(for: coordinator.push(resourceRequest("parent")))
     let parentBackdrop = makeSlot(key: "parent", lifecycle: parent, role: .detailBackdrop)
-    let parentSurface = PageManagedImageView()
+    let parentSurface = PageManagedImageView(apiService: fixtureClient)
     let parentDemand = PageImageDemandLease()
     parentBackdrop.attach(parentSurface, demandID: parentDemand.id)
     parentDemand.bind(to: parentBackdrop, isEnabled: true)
@@ -694,7 +700,7 @@ final class ImageLoadWindowTests: XCTestCase {
     XCTAssertFalse(preview === image)
     XCTAssertFalse(parentBackdrop.hasLoadedPageImage)
     let childBackdrop = makeSlot(key: "child", lifecycle: child, role: .detailBackdrop)
-    let childSurface = PageManagedImageView()
+    let childSurface = PageManagedImageView(apiService: fixtureClient)
     let childDemand = PageImageDemandLease()
     childBackdrop.attach(childSurface, demandID: childDemand.id)
     childDemand.bind(to: childBackdrop, isEnabled: true)
@@ -730,7 +736,7 @@ final class ImageLoadWindowTests: XCTestCase {
     coordinator.setStackForeground(true)
     let parent = coordinator.lifecycle(for: coordinator.push(resourceRequest("parent")))
     let parentBackdrop = makeSlot(key: "parent", lifecycle: parent, role: .detailBackdrop)
-    let parentSurface = PageManagedImageView()
+    let parentSurface = PageManagedImageView(apiService: fixtureClient)
     let parentDemand = PageImageDemandLease()
     parentBackdrop.attach(parentSurface, demandID: parentDemand.id)
     parentDemand.bind(to: parentBackdrop, isEnabled: true)
@@ -744,7 +750,7 @@ final class ImageLoadWindowTests: XCTestCase {
     let child = coordinator.lifecycle(for: coordinator.push(resourceRequest("child")))
     let preview = try XCTUnwrap(parentSurface.image)
     let childBackdrop = makeSlot(key: "child", lifecycle: child, role: .detailBackdrop)
-    let childSurface = PageManagedImageView()
+    let childSurface = PageManagedImageView(apiService: fixtureClient)
     let childDemand = PageImageDemandLease()
     childBackdrop.attach(childSurface, demandID: childDemand.id)
     childDemand.bind(to: childBackdrop, isEnabled: true)
@@ -768,7 +774,7 @@ final class ImageLoadWindowTests: XCTestCase {
     let lifecycle = coordinator.lifecycle(for: coordinator.push(resourceRequest("detail")))
     lifecycle.setDetailBackdropVisible(true)
     let old = makeSlot(key: "old", lifecycle: lifecycle, role: .detailBackdrop)
-    let oldSurface = PageManagedImageView()
+    let oldSurface = PageManagedImageView(apiService: fixtureClient)
     let oldDemand = PageImageDemandLease()
     old.attach(oldSurface, demandID: oldDemand.id)
     oldDemand.bind(to: old, isEnabled: true)
@@ -778,7 +784,7 @@ final class ImageLoadWindowTests: XCTestCase {
     oldDemand.cancel()
     old.detach(oldSurface)
     let new = makeSlot(key: "new", lifecycle: lifecycle, role: .detailBackdrop)
-    let newSurface = PageManagedImageView()
+    let newSurface = PageManagedImageView(apiService: fixtureClient)
     let newDemand = PageImageDemandLease()
     new.attach(newSurface, demandID: newDemand.id)
     newDemand.bind(to: new, isEnabled: true)
@@ -797,7 +803,7 @@ final class ImageLoadWindowTests: XCTestCase {
     let parent = coordinator.lifecycle(for: coordinator.push(resourceRequest("parent")))
     parent.setDetailBackdropVisible(true)
     let backdrop = makeSlot(key: "backdrop", lifecycle: parent, role: .detailBackdrop)
-    let surface = PageManagedImageView()
+    let surface = PageManagedImageView(apiService: fixtureClient)
     let demand = PageImageDemandLease()
     backdrop.attach(surface, demandID: demand.id)
     demand.bind(to: backdrop, isEnabled: true)
@@ -834,7 +840,7 @@ final class ImageLoadWindowTests: XCTestCase {
       allowsRequests: true, hasResolvedDetail: true, detailFailed: false, hasLocalBackground: false)
     lifecycle.updateDetailBackground(request)
     let backdrop = makeSlot(key: "detail", lifecycle: lifecycle, role: .detailBackdrop)
-    let surface = PageManagedImageView()
+    let surface = PageManagedImageView(apiService: fixtureClient)
     let demand = PageImageDemandLease()
     backdrop.attach(surface, demandID: demand.id)
     demand.bind(to: backdrop, isEnabled: true)
@@ -890,7 +896,7 @@ final class ImageLoadWindowTests: XCTestCase {
     let backdrop = makeSlot(
       key: "restore", lifecycle: lifecycle, role: .detailBackdrop,
       fadeDuration: MediaDetailView.heroBackdropFadeDuration)
-    let surface = PageManagedImageView()
+    let surface = PageManagedImageView(apiService: fixtureClient)
     let demand = PageImageDemandLease()
     backdrop.attach(surface, demandID: demand.id)
     demand.bind(to: backdrop, isEnabled: true)
@@ -925,17 +931,19 @@ final class ImageLoadWindowTests: XCTestCase {
 
     let slotKey = PageManagedImageView.slotKey(
       url: url, processor: processor, role: .detailBackdrop,
-      skipsMemoryCache: true, fadeDuration: MediaDetailView.heroBackdropFadeDuration, scaleFactor: nil)
+      skipsMemoryCache: true, fadeDuration: MediaDetailView.heroBackdropFadeDuration, scaleFactor: nil,
+      apiService: fixtureClient)
     let slot = lifecycle.retainedImageResource(for: slotKey) {
       PageImageSlot(
         key: slotKey, url: url, processor: processor, role: .detailBackdrop,
         skipsMemoryCache: true, loadsDiskFileSynchronously: false,
         fadeDuration: MediaDetailView.heroBackdropFadeDuration,
-        performsImageRetrieval: false, lifecycle: lifecycle)
+        performsImageRetrieval: false, lifecycle: lifecycle,
+        apiService: fixtureClient)
     }
 
     let demand = PageImageDemandLease()
-    let initialSurface = PageManagedImageView()
+    let initialSurface = PageManagedImageView(apiService: fixtureClient)
     initialSurface.configure(
       url: url, processor: processor, isEnabled: true, role: .detailBackdrop,
       participatesInPageLifecycle: true, skipsMemoryCache: true, loadsDiskFileSynchronously: false,
@@ -958,7 +966,7 @@ final class ImageLoadWindowTests: XCTestCase {
     XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)
 
     let displayed = expectation(description: "复装已解码图后补发 onSuccess 退出 restoring")
-    let reattachedSurface = PageManagedImageView()
+    let reattachedSurface = PageManagedImageView(apiService: fixtureClient)
     reattachedSurface.configure(
       url: url, processor: processor, isEnabled: true, role: .detailBackdrop,
       participatesInPageLifecycle: true, skipsMemoryCache: true, loadsDiskFileSynchronously: false,
@@ -982,7 +990,7 @@ final class ImageLoadWindowTests: XCTestCase {
     XCTAssertEqual(lifecycle.detailBackdropPresentation, .restoring)
 
     let failed = expectation(description: "复装已失败 slot 后补发 onFailure 退回 initial")
-    let fallbackSurface = PageManagedImageView()
+    let fallbackSurface = PageManagedImageView(apiService: fixtureClient)
     fallbackSurface.configure(
       url: url, processor: processor, isEnabled: true, role: .detailBackdrop,
       participatesInPageLifecycle: true, skipsMemoryCache: true, loadsDiskFileSynchronously: false,
@@ -1002,7 +1010,7 @@ final class ImageLoadWindowTests: XCTestCase {
     fallbackSurface.detach()
     slot.acceptRetrievedImage(image)
     var staleNotified = false
-    let canceledSurface = PageManagedImageView()
+    let canceledSurface = PageManagedImageView(apiService: fixtureClient)
     canceledSurface.configure(
       url: url, processor: processor, isEnabled: true, role: .detailBackdrop,
       participatesInPageLifecycle: true, skipsMemoryCache: true, loadsDiskFileSynchronously: false,
@@ -1130,7 +1138,8 @@ final class ImageLoadWindowTests: XCTestCase {
         loadsDiskFileSynchronously: false,
         fadeDuration: fadeDuration,
         performsImageRetrieval: false,
-        lifecycle: lifecycle
+        lifecycle: lifecycle,
+        apiService: fixtureClient
       )
     }
   }

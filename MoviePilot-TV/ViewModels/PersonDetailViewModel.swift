@@ -11,14 +11,16 @@ class PersonDetailViewModel: ObservableObject {
   @Published var isLoadingDetails = true  // 用于控制个人简介加载状态的新属性
 
   let paginator: Paginator<MediaInfo>
-  private let apiService = APIService.shared
+  private let apiService: APIService
   private var cancellables = Set<AnyCancellable>()
 
-  init(person: Person) {
+  init(person: Person, apiService: APIService) {
+    self.apiService = apiService
     self.person = person
     var seenKeys = Set<String>()  // Paginator 内部管理
 
     self.paginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 12,
       fetcher: { @MainActor [apiService, person] page in
         // 确保 person.raw_id 存在
@@ -40,9 +42,8 @@ class PersonDetailViewModel: ObservableObject {
         }
         return false  // 没有新内容
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { item in
-        [item.imageURLs.poster].compactMap(\.self)
+      imageWarmURLsProvider: { [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap(\.self)
       },
       onReset: { @MainActor in
         seenKeys.removeAll()  // 重置时清空 seenKeys

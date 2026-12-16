@@ -15,6 +15,11 @@ struct StoredSessionRecord: Codable {
   let username: String?
   let password: String?
   let imageNamespace: String
+  var ownership: AccountOwnership?
+
+  enum CodingKeys: String, CodingKey {
+    case formatVersion, revision, baseURL, token, currentUser, username, password, imageNamespace, ownership
+  }
 }
 
 /// 记录在哪、哪个 revision 才算权威。
@@ -98,7 +103,7 @@ final class SessionStore {
   private static let legacyCredentialAccounts = ["accessToken", "currentUser", "username", "password"]
 
   private static let consentKey = "sessionPlaintextConsent.v1"
-  private let defaults: UserDefaults
+  let defaults: UserDefaults
   private let keychain: any SessionKeychain
 
   init(defaults: UserDefaults = .standard, keychain: any SessionKeychain = KeychainHelper.shared) {
@@ -163,7 +168,6 @@ final class SessionStore {
     else {
       return loggedOutInitialSession(
         baseURL: fallbackBaseURL,
-        epoch: marker.revision,
         loginDraft: loginDraft
       )
     }
@@ -172,17 +176,25 @@ final class SessionStore {
     guard record.currentUser == nil || restoredUser != nil else {
       return loggedOutInitialSession(
         baseURL: fallbackBaseURL,
-        epoch: marker.revision,
         loginDraft: loginDraft
       )
+    }
+    let profile = APIServiceSessionState.profile(baseURL: normalizedURL, user: restoredUser)
+    var ownership = record.ownership ?? .upgrade(profile: profile)
+    ownership.pending = true
+    if case .verified(let owner) = ownership.lastConfirmed, !AccountOwner.isValid(owner) {
+      ownership = AccountOwnership()
+    } else if ownership.migrationSource != nil, let profile, let owner = ownership.lastConfirmed {
+      // 旧记录只保存来源和上次确认的归属。先固定原目标，不能等下一次探测后再推断。
+      ownership.bindTrialMigration(to: AccountIdentity(profileKey: profile, owner: owner))
     }
     return InitialSession(
       state: APIServiceSessionState(
         baseURL: normalizedURL,
         token: record.token,
         currentUser: restoredUser,
-        epoch: marker.revision,
-        imageNamespace: record.imageNamespace
+        imageNamespace: record.imageNamespace,
+        ownership: ownership
       ),
       username: record.username,
       password: record.password,
@@ -230,8 +242,8 @@ final class SessionStore {
         baseURL: baseURL,
         token: legacyToken,
         currentUser: legacyUser,
-        epoch: 0,
-        imageNamespace: UUID().uuidString
+        imageNamespace: UUID().uuidString,
+        ownership: .upgrade(profile: APIServiceSessionState.profile(baseURL: baseURL, user: legacyUser))
       ),
       username: legacyUsername,
       password: legacyPassword,
@@ -242,11 +254,10 @@ final class SessionStore {
 
   private func loggedOutInitialSession(
     baseURL: String,
-    epoch: UInt64 = 0,
     loginDraft: LoginDraft? = nil
   ) -> InitialSession {
     InitialSession(
-      state: Self.loggedOutState(baseURL: baseURL, epoch: epoch),
+      state: Self.loggedOutState(baseURL: baseURL),
       username: nil,
       password: nil,
       storage: .tombstone,
@@ -254,12 +265,11 @@ final class SessionStore {
     )
   }
 
-  static func loggedOutState(baseURL: String, epoch: UInt64) -> APIServiceSessionState {
+  static func loggedOutState(baseURL: String) -> APIServiceSessionState {
     APIServiceSessionState(
       baseURL: baseURL,
       token: nil,
       currentUser: nil,
-      epoch: epoch,
       imageNamespace: UUID().uuidString
     )
   }

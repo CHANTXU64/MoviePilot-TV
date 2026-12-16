@@ -16,7 +16,7 @@ final class TMDBJumpAlertPolicyTests: XCTestCase {
   }
 
   func testUnrecognizedMediaNotifiesByDefault() async throws {
-    let handler = MediaActionHandler()
+    let handler = MediaActionHandler(apiService: APIService.isolatedTestingInstance())
     XCTAssertFalse(handler.showTMDBNotFoundAlert)
 
     let target = await handler.getTMDBJumpTarget(for: unrecognizableItem())
@@ -26,7 +26,7 @@ final class TMDBJumpAlertPolicyTests: XCTestCase {
   }
 
   func testUnrecognizedMediaCanSkipNotification() async throws {
-    let handler = MediaActionHandler()
+    let handler = MediaActionHandler(apiService: APIService.isolatedTestingInstance())
     XCTAssertFalse(handler.showTMDBNotFoundAlert)
 
     let target = await handler.getTMDBJumpTarget(
@@ -643,7 +643,7 @@ private final class TMDBRecognitionGatedURLProtocol: URLProtocol {
 @MainActor
 final class MediaActionAttemptTests: XCTestCase {
   func testOverlappingRecognitionKeepsProgressUntilLastFinishes() {
-    let handler = MediaActionHandler()
+    let handler = MediaActionHandler(apiService: APIService.isolatedTestingInstance())
     let first = handler.beginRecognition(source: nil)
     let second = handler.beginRecognition(source: nil)
 

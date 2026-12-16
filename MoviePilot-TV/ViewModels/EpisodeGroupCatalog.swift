@@ -8,7 +8,7 @@ final class EpisodeGroupCatalog {
   // 与分季模型一起释放时，避开 tvOS 18 的隔离析构回部署问题。
   nonisolated deinit {}
 
-  let uiIdentity: String
+  let owner: APIServiceSessionSnapshot
   private var loadedGroups: [EpisodeGroup]?
   var groups: [EpisodeGroup] { loadedGroups ?? [] }
   var hasOnlyDefaultOrder: Bool { loadedGroups?.allSatisfy { $0.episode_count == 0 } == true }
@@ -17,12 +17,12 @@ final class EpisodeGroupCatalog {
   private(set) var loadRequest = 0
   private(set) var seasonsByGroup: [String: [TmdbSeason]] = [:]
 
-  init(apiService: APIService = .shared) {
-    uiIdentity = apiService.uiIdentity
+  init(apiService: APIService) {
+    owner = apiService.sessionSnapshot()
   }
 
   func loadSeasons(groupID: String, apiService: APIService, forceRefresh: Bool = false) async throws {
-    guard apiService.uiIdentity == uiIdentity else { throw CancellationError() }
+    guard apiService.isSessionUnchanged(from: owner) else { throw CancellationError() }
     let snapshot = apiService.sessionSnapshot()
     let seasons = try await apiService.getGroupSeasons(groupId: groupID, forceRefresh: forceRefresh)
     try Task.checkCancellation()
@@ -46,7 +46,7 @@ final class EpisodeGroupCatalog {
   }
 
   func load(tmdbID: Int, apiService: APIService) async throws {
-    guard apiService.uiIdentity == uiIdentity else { throw CancellationError() }
+    guard apiService.isSessionUnchanged(from: owner) else { throw CancellationError() }
     let session = apiService.sessionSnapshot()
 
     func validate() throws {

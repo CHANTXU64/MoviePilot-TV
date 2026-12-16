@@ -19,24 +19,19 @@ enum MemoryOptimizationMode: String, CaseIterable, Identifiable {
 struct MemoryOptimizationSettings: DynamicProperty {
   static let modeKey = "memoryOptimizationMode"
 
-  @ObservedObject private var apiService: APIService
   @AppStorage(MemoryOptimizationSettings.modeKey) var mode: MemoryOptimizationMode = .automatic
   @AppStorage(PlaybackPreferences.inAppPlaybackKey) private var inAppPlaybackEnabled =
     PlaybackPreferences.defaultInAppPlaybackEnabled
 
-  init(apiService: APIService = .shared) {
-    self.apiService = apiService
-  }
-
-  var isEnabled: Bool {
+  func isEnabled(using apiService: APIService) -> Bool {
     switch mode {
-    case .automatic: return automaticIsEnabled
+    case .automatic: return automaticIsEnabled(using: apiService)
     case .enabled: return true
     case .disabled: return false
     }
   }
 
-  var automaticIsEnabled: Bool {
+  func automaticIsEnabled(using apiService: APIService) -> Bool {
     !InAppPlaybackAvailability.isEnabledForSession(
       canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
       backendVersion: apiService.settings?.BACKEND_VERSION,

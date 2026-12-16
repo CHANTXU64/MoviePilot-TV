@@ -43,7 +43,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     service.tokenForTesting = nil
 
     do {
-      _ = try await service.login(
+      _ = try await service.fixtureManager.login(
         username: "user+plus",
         password: "p%ss&C++ 密"
       )
@@ -202,7 +202,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     XCTAssertEqual(settings.BACKEND_VERSION, "v2.13.14")
     XCTAssertEqual(service.token, "token")
     XCTAssertEqual(service.currentUser?.user_name, "limited-user")
-    XCTAssertNil(service.loginDraft)
+    XCTAssertNil(service.fixtureManager.loginDraft)
 
     let paths = await CompatibilityEndpointURLProtocol.stub.requestPaths()
     assertContainsSubsequence(
@@ -255,7 +255,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let service = APIService.testingInstance()
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
-    service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
+    configureWriteUser(service, permission: .subscribe)
 
     let statusResult = try await service.updateSubscriptionStatus(id: 41, state: "S")
     let searchSucceeded = try await service.searchSubscription(id: 41)
@@ -291,7 +291,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let service = APIService.testingInstance()
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
-    service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
+    configureWriteUser(service, permission: .subscribe)
 
     let statusResult = try await service.updateSubscriptionStatus(id: 41, state: "S")
     let searchSucceeded = try await service.searchSubscription(id: 41)
@@ -727,8 +727,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
     await CompatibilityEndpointURLProtocol.stub.reset()
     let service = APIService.isolatedTestingInstance()
-    service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
-    configureForkUser(service)
+    configureWriteUser(service, permission: .subscribe)
     let shares = try await service.fetchSubscriptionShares(path: "/subscribe/shares")
     let share = try XCTUnwrap(shares.first)
     service.settings = GlobalSettings(BACKEND_VERSION: "v3.0.4")
@@ -763,8 +762,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
     await CompatibilityEndpointURLProtocol.stub.reset()
     let service = APIService.isolatedTestingInstance()
-    service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
-    configureForkUser(service)
+    configureWriteUser(service, permission: .subscribe)
     let shares = try await service.fetchSubscriptionShares(path: "/subscribe/shares")
     let share = try XCTUnwrap(shares.first)
     for version in [nil, "v3.0.4-beta"] {
@@ -784,7 +782,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(CompatibilityEndpointURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
     let service = APIService.isolatedTestingInstance()
-    service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
+    configureWriteUser(service, permission: .subscribe)
     await CompatibilityEndpointURLProtocol.stub.reset()
     service.settings = GlobalSettings(BACKEND_VERSION: "v3.1.0")
     var subscribe = try JSONDecoder().decode(
@@ -871,7 +869,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let service = APIService.testingInstance()
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
-    service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
+    configureWriteUser(service, permission: .subscribe)
 
     let shares = try await service.fetchSubscriptionShares(path: "/subscribe/shares")
     let share = try XCTUnwrap(shares.first)
@@ -907,7 +905,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let service = APIService.testingInstance()
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
-    service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
+    configureWriteUser(service, permission: .manage)
 
     let form = ReorganizeForm(
       fileitem: FileItem(
@@ -991,7 +989,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let service = APIService.testingInstance()
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
-    service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
+    configureWriteUser(service, permission: .search)
 
     let context = try JSONDecoder().decode(
       Context.self,
@@ -1115,7 +1113,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let service = APIService.testingInstance()
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
-    configureManageUser(service)
+    configureWriteUser(service, permission: .manage)
     let viewModel = ReorganizeViewModel(
       logIds: [81, 82],
       fileItem: nil,
@@ -1163,7 +1161,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let service = APIService.testingInstance()
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
-    configureManageUser(service)
+    configureWriteUser(service, permission: .manage)
     let viewModel = ReorganizeViewModel(
       logIds: [81, 82],
       fileItem: nil,
@@ -1202,7 +1200,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let service = APIService.testingInstance()
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
-    configureManageUser(service)
+    configureWriteUser(service, permission: .manage)
 
     let historyReuse = ReorganizeForm(
       fileitem: nil,
@@ -1272,7 +1270,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let service = APIService.testingInstance()
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
-    configureManageUser(service)
+    configureWriteUser(service, permission: .manage)
 
     var validationCount = 0
     let viewModel = ReorganizeViewModel(
@@ -1312,7 +1310,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let service = APIService.testingInstance()
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
-    configureManageUser(service)
+    configureWriteUser(service, permission: .manage)
     let viewModel = ReorganizeViewModel(
       logIds: [81, 82],
       fileItem: nil,
@@ -1339,7 +1337,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let service = APIService.testingInstance()
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
-    configureManageUser(service)
+    configureWriteUser(service, permission: .manage)
     let viewModel = ReorganizeViewModel(
       logIds: [81, 82],
       fileItem: nil,
@@ -1369,7 +1367,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let service = APIService.testingInstance()
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
-    configureManageUser(service)
+    configureWriteUser(service, permission: .manage)
     let viewModel = ReorganizeViewModel(
       logIds: [81, 82],
       fileItem: nil,
@@ -1459,7 +1457,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let service = APIService.testingInstance()
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
-    configureManageUser(service)
+    configureWriteUser(service, permission: .manage)
     let viewModel = ReorganizeViewModel(
       logIds: [81, 82],
       fileItem: nil,
@@ -1506,35 +1504,13 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     }
   }
 
-  private func configureForkUser(_ service: APIService) {
-    service.tokenForTesting = "fork-user-token"
-    service.currentUserForTesting = Token(
-      access_token: "fork-user-token",
-      token_type: "bearer",
-      super_user: FlexibleBool(false),
-      permissions: ["subscribe": true],
-      user_id: 42,
-      user_name: "fork-user",
-      avatar: nil
-    )
-  }
-
-  private func configureManageUser(_ service: APIService) {
-    service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
-    service.tokenForTesting = "manage-user"
-    service.currentUserForTesting = Token(
-      access_token: "manage-user",
-      token_type: "Bearer",
-      super_user: FlexibleBool(false),
-      permissions: [
-        UserPermissionKey.discovery.rawValue: false,
-        UserPermissionKey.search.rawValue: false,
-        UserPermissionKey.subscribe.rawValue: false,
-        UserPermissionKey.manage.rawValue: true,
-      ],
-      user_name: "manage-user",
-      avatar: nil
-    )
+  /// 端点用例从已核实的账号发起写入，令牌、用户编号和权限必须属于同一会话。
+  private func configureWriteUser(_ service: APIService, permission: UserPermissionKey) {
+    let user = Token(
+      access_token: "compat-token", token_type: "bearer", super_user: FlexibleBool(false),
+      permissions: [permission.rawValue: true], user_id: 42, user_name: "compat-user", avatar: nil)
+    service.replaceSessionForTesting(
+      baseURL: "https://compatibility-endpoint-tests.local", token: user.access_token, currentUser: user)
   }
 
   private static func jsonObject(_ data: Data?) throws -> [String: Any] {
@@ -1563,8 +1539,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
-    service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
-    service.tokenForTesting = "compat-token"
+    configureWriteUser(service, permission: .subscribe)
     service.settings = GlobalSettings(BACKEND_VERSION: "v2.15.6")
 
     let original = try JSONDecoder().decode(
@@ -1593,8 +1568,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
-    service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
-    service.tokenForTesting = "compat-token"
+    configureWriteUser(service, permission: .subscribe)
     // 版本号损坏时无法确认后端是 v2 还是 v3；全量替换和稀疏变更都可能改坏数据，必须拒绝。
     service.settings = GlobalSettings(BACKEND_VERSION: "未知版本")
 
@@ -1624,8 +1598,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
-    service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
-    service.tokenForTesting = "compat-token"
+    configureWriteUser(service, permission: .subscribe)
     // 模拟 /system/global 失败或超时：版本读不到，不能猜协议写回旧草稿。
     service.settings = nil
 
@@ -1657,8 +1630,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
       let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
       defer { snapshot.restore(to: service) }
 
-      service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
-      service.tokenForTesting = "compat-token"
+      configureWriteUser(service, permission: .subscribe)
       service.settings = backendVersion.map { GlobalSettings(BACKEND_VERSION: $0) }
 
       do {
@@ -1701,8 +1673,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
       let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
       defer { snapshot.restore(to: service) }
 
-      service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
-      service.tokenForTesting = "compat-token"
+      configureWriteUser(service, permission: .subscribe)
       service.settings = GlobalSettings(BACKEND_VERSION: testCase.version)
 
       let result = try await service.deleteSubscriptionResult(
@@ -1737,13 +1708,13 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let service = APIService.isolatedTestingInstance()
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
-    service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
-    service.tokenForTesting = "compat-token"
+    configureWriteUser(service, permission: .subscribe)
 
     let fetch = Task { try await service.fetchSettings() }
     await userGate.waitForWaiter()
-    // /system/global/user 还没返回，settings 尚未发布；但基础响应里的版本已经生效。
-    XCTAssertNil(service.settings)
+    // 用户设置仍在等待，基础版本已经发布，订阅写入应立即使用对应协议。
+    XCTAssertEqual(service.settings?.BACKEND_VERSION, "v2.15.6")
+    XCTAssertNil(service.settings?.USER_UNIQUE_ID)
     let original = try JSONDecoder().decode(
       Subscribe.self,
       from: #"{"id":42,"name":"基础设置","type":"电视剧","sites":[3],"save_path":"/media/base"}"#
@@ -1766,6 +1737,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let settings = try await fetch.value
     XCTAssertEqual(settings.BACKEND_VERSION, "v2.15.6")
     XCTAssertEqual(service.settings?.BACKEND_VERSION, "v2.15.6")
+    XCTAssertEqual(service.settings?.USER_UNIQUE_ID, "compat-user")
   }
 
   func testLegacyDetailRequestAddsTitleAndYearFallback() async throws {
@@ -2112,6 +2084,10 @@ private actor CompatibilityEndpointURLProtocolStub {
     requests.map { $0.url?.path ?? "" }
   }
 
+  func authorizationHeaders(for path: String) -> [String?] {
+    requests.filter { $0.url?.path == path }.map { $0.value(forHTTPHeaderField: "Authorization") }
+  }
+
   func requestMethods() -> [String] {
     requests.map { $0.httpMethod ?? "" }
   }
@@ -2200,9 +2176,10 @@ private actor CompatibilityEndpointURLProtocolStub {
       statusCode = 200
       data = mediaMappingResponse ?? #"{"success":true,"data":null}"#.data(using: .utf8)!
     } else if url.path == "/api/v1/media/mapping/match" {
-      if let mediaMappingMatchGate { await mediaMappingMatchGate.wait() }
+      // 按请求到达时的配置冻结回包。等待期间可以为换票后的下一次查询准备不同的结果。
       statusCode = mediaMappingMatchStatusCode ?? 200
       data = mediaMappingMatchResponse ?? #"{"success":true,"data":null}"#.data(using: .utf8)!
+      if let mediaMappingMatchGate { await mediaMappingMatchGate.wait() }
     } else if let detailResponse = detailLoadResponses[url.path] {
       if let gate = detailResponse.gate { await gate.wait() }
       statusCode = detailResponse.statusCode
@@ -2449,7 +2426,7 @@ final class MediaMappingTests: XCTestCase {
     try configure(service, backendVersion: backendVersion, currentUser: searcher)
   }
 
-  /// 默认入口把点击时的会话快照传进查找；凭据刷新后排队执行的查找不能发出旧动作请求。
+  /// 默认入口把点击时的会话快照传进查找。原实例失效后，排队的查找不能再发出请求。
   func testMappedTargetSkipsRequestWhenClickSessionIsStale() async throws {
     installStub()
     defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
@@ -2719,8 +2696,8 @@ final class MediaMappingTests: XCTestCase {
       #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":2,"tmdb_id":456,"tmdb_type":"tv","tmdb_season":3}}"#
         .utf8)
 
-    let writer = APIService.isolatedTestingInstance()
-    writer.mediaMappingStoreFileURLForTesting = fileURL
+    let writerRoot = APIService.isolatedManager(mediaStores: ServerMediaStores(mappingFileURL: fileURL))
+    let writer = writerRoot.current
     try configure(writer, backendVersion: "v3.2.9")
     await stub.setMediaMappingResponse(mappingJSON)
     _ = try await writer.fetchMediaMapping(identity: identity, type: "电视剧", season: 2)
@@ -2728,8 +2705,8 @@ final class MediaMappingTests: XCTestCase {
 
     await stub.reset()
     await stub.setMediaMappingResponse(Data(#"{"success":true,"data":null}"#.utf8))
-    let reader = APIService.isolatedTestingInstance()
-    reader.mediaMappingStoreFileURLForTesting = fileURL
+    let readerRoot = APIService.isolatedManager(mediaStores: ServerMediaStores(mappingFileURL: fileURL))
+    let reader = readerRoot.current
     try configure(reader, backendVersion: "v3.2.9")
     let restored = try await reader.fetchMediaMapping(
       identity: identity, type: "电视剧", season: 2)
@@ -3962,7 +3939,7 @@ final class MediaMappingTests: XCTestCase {
       MediaDetailView.blocksHeaderSubscribe(detail: detail, isUnsubscribing: false, preloadTask: task))
   }
 
-  func testSameAccountReloginDuringOpenedMatchEndsSubscriptionPending() async throws {
+  func testSameAccountTokenRefreshDuringOpenedMatchUsesNewResultAndEndsSubscriptionPending() async throws {
     installStub()
     defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
     let stub = CompatibilityEndpointURLProtocol.stub
@@ -3989,17 +3966,26 @@ final class MediaMappingTests: XCTestCase {
     await waitUntil(timeout: 3) { await stub.requestPaths().contains("/api/v1/media/mapping/match") }
     XCTAssertTrue(task.isDirectSubscriptionStatusPending)
 
-    // 同账号重登：页面身份不变，页面任务不会按媒体 ID 重启查找。
+    // 同一页面仍在等待查找。旧请求返回 456，新凭据重读返回 789，只有后者能用于订阅补查。
+    XCTAssertEqual(task.isSubscribed, false)
+    await stub.setDetailLoadResponse(
+      Data(#"{"id":902,"type":"电影","tmdbid":789}"#.utf8), path: "/api/v1/subscribe/media/789")
+    await stub.setMediaMappingMatchResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"movie","tmdb_id":789,"tmdb_type":"movie"}}"#
+          .utf8))
     service.replaceSessionForTesting(
       baseURL: "https://compatibility-endpoint-tests.local", token: "token-2", currentUser: account)
     await matchGate.open()
     await match.value
 
-    XCTAssertFalse(task.isDirectSubscriptionStatusPending, "查找被重登打断后按没有结果结束，不再转圈")
+    let headers = await stub.authorizationHeaders(for: "/api/v1/media/mapping/match")
+    XCTAssertEqual(headers, ["Bearer token", "Bearer token-2"])
+    XCTAssertEqual(task.tmdbTarget?.tmdb_id, 789)
+    XCTAssertEqual(task.isSubscribed, true)
+    XCTAssertFalse(task.isDirectSubscriptionStatusPending)
     XCTAssertFalse(
       MediaDetailView.blocksHeaderSubscribe(detail: detail, isUnsubscribing: false, preloadTask: task))
-    XCTAssertEqual(task.isSubscribed, false)
-    XCTAssertNil(task.tmdbTarget, "旧会话的查找结果不写入")
   }
 
   func testOpenedMovieMatchRefreshesSubscriptionAndHeaderKeepsConfirmedRecordID() async throws {
@@ -4741,7 +4727,7 @@ final class MediaMappingTests: XCTestCase {
     await stub.setDetailLoadResponse(Data("{}".utf8), path: lookupPath)
     let movie = MediaInfo(tmdb_id: 456, source: "themoviedb", title: "电影", type: "电影")
 
-    let selfLookup = try await service.fetchExactMovieSubscriptionID(for: movie, mappedTo: movie)
+    let selfLookup = try await service.fetchExactMovieSubscription(for: movie, mappedTo: movie)
     XCTAssertNil(selfLookup)
     var paths = await stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == lookupPath }.count, 1, "同一身份只查一次")
@@ -4750,7 +4736,7 @@ final class MediaMappingTests: XCTestCase {
     await stub.setDetailLoadResponse(Data("{}".utf8), path: lookupPath)
     await stub.setDetailLoadResponse(Data("{}".utf8), path: "/api/v1/subscribe/media/123")
     let source = MediaInfo(douban_id: "123", source: "douban", title: "电影", type: "电影")
-    let mappedLookup = try await service.fetchExactMovieSubscriptionID(for: source, mappedTo: movie)
+    let mappedLookup = try await service.fetchExactMovieSubscription(for: source, mappedTo: movie)
     XCTAssertNil(mappedLookup)
     paths = await stub.requestPaths()
     XCTAssertTrue(paths.contains("/api/v1/subscribe/media/123"), "映射时仍先查原来源")
@@ -5131,8 +5117,17 @@ final class MediaMappingTests: XCTestCase {
     XCTAssertNil(coordinator.detailTarget(forEntryID: entry.id))
   }
 
-  /// 映射确认后、真正换页前如果会话凭据刷新，不能把上一会话确认的目标提交到新会话。
-  func testSessionRefreshDuringHandoffDoesNotCommitTarget() async throws {
+  /// 映射已经确认，剩下的是当前页面的焦点交接。同账号换票不打断这次换页。
+  func testSameAccountTokenRefreshDuringHandoffCommitsConfirmedTarget() async throws {
+    try await checkDetailHandoffDuringAccountUpdate(switchingUser: false)
+  }
+
+  /// 换账号后即使旧页面的焦点回调迟到，也不能再切到原账号确认的目标。
+  func testAccountChangeDuringHandoffDoesNotCommitTarget() async throws {
+    try await checkDetailHandoffDuringAccountUpdate(switchingUser: true)
+  }
+
+  private func checkDetailHandoffDuringAccountUpdate(switchingUser: Bool) async throws {
     installStub()
     defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
     let stub = CompatibilityEndpointURLProtocol.stub
@@ -5148,7 +5143,7 @@ final class MediaMappingTests: XCTestCase {
     defer { restoreSetting() }
     let item = MediaInfo(douban_id: "123", source: "douban", title: "测试电影", type: "电影")
     let coordinator = ImageNavigationCoordinator(
-      apiService: service, detailHandoffHostFocusFallback: .milliseconds(200))
+      apiService: service, detailHandoffHostFocusFallback: .seconds(10))
     coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
     defer { coordinator.retire() }
 
@@ -5159,25 +5154,35 @@ final class MediaMappingTests: XCTestCase {
       coordinator.isHandingOffDetailTarget(entryID: entry.id)
     }
     XCTAssertTrue(coordinator.isHandingOffDetailTarget(entryID: entry.id))
-    // 交接尚未提交：此时仍显示来源，会话刷新必须让这次提交失效。
-    XCTAssertNil(coordinator.detailTarget(forEntryID: entry.id)?.tmdb_id)
+    // 映射已返回，焦点宿主还没获焦，此时仍显示来源页。
+    XCTAssertEqual(coordinator.detailTarget(for: entry)?.id, item.id)
 
-    // 同账号刷新凭据：uiIdentity 不变、会话 epoch 变化，导航栈保留。
+    let previous = service.session
     let refreshed = Token(
       access_token: "refreshed-token", token_type: "bearer",
       super_user: FlexibleBool(false), permissions: ["discovery": true, "subscribe": true],
-      user_id: 42, user_name: "subscriber", avatar: nil)
+      user_id: switchingUser ? 43 : 42, user_name: switchingUser ? "other" : "subscriber", avatar: nil)
     service.replaceSessionForTesting(
       baseURL: "https://compatibility-endpoint-tests.local",
       token: refreshed.access_token,
       currentUser: refreshed)
-    try? await Task.sleep(for: .milliseconds(300))
+    XCTAssertNotEqual(service.session.credentialID, previous.credentialID)
+    XCTAssertEqual(service.session.instanceID == previous.instanceID, !switchingUser)
 
-    XCTAssertFalse(coordinator.isHandingOffDetailTarget(entryID: entry.id))
-    XCTAssertNil(coordinator.detailTarget(forEntryID: entry.id)?.tmdb_id)
-    XCTAssertEqual(
-      coordinator.detailTarget(forEntryID: entry.id)?.apiMediaId, item.apiMediaId)
+    coordinator.detailTargetHandoffHostDidFocus(entryID: entry.id)
+    let target = try XCTUnwrap(coordinator.detailTarget(for: entry))
     XCTAssertFalse(coordinator.isResolvingDetailTarget(entryID: entry.id))
+    if switchingUser {
+      XCTAssertEqual(target.id, item.id)
+      XCTAssertNil(target.tmdb_id)
+    } else {
+      XCTAssertEqual(coordinator.topEntryID, entry.id)
+      XCTAssertEqual(target.source, "tmdb")
+      XCTAssertEqual(target.tmdb_id, 456)
+      XCTAssertTrue(coordinator.isHandingOffDetailTarget(entryID: entry.id))
+      coordinator.detailTargetHandoffDidFocus(entryID: entry.id, pageMediaID: target.id)
+    }
+    XCTAssertFalse(coordinator.isHandingOffDetailTarget(entryID: entry.id))
   }
 
   /// 真实深链入口接管：来源 Tab 的确认还没返回时，ContentViewModel 收到 Top Shelf 深链。
@@ -5204,7 +5209,7 @@ final class MediaMappingTests: XCTestCase {
     defer { restoreSetting() }
     let slowItem = MediaInfo(douban_id: "123", source: "douban", title: "测试剧", type: "电视剧")
     let model = ContentViewModel(
-      apiService: service,
+      manager: service.fixtureManager,
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     model.isPreparingStartupSession = false
     model.selectedTab = .home
@@ -5223,6 +5228,7 @@ final class MediaMappingTests: XCTestCase {
     let payload = TopShelfRoutePayload(
       sessionID: service.session.imageNamespace,
       entryOrigin: .explore,
+      accountKey: try XCTUnwrap(service.session.account?.shelfKey),
       source: "themoviedb",
       mediaID: nil,
       mediaIDPrefix: nil,

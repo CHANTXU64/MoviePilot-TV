@@ -21,6 +21,8 @@ private func restoreDetailSearchDefaultsArray(_ value: [Any]?, forKey key: Strin
 }
 
 final class MediaDetailViewHeaderActionTests: XCTestCase {
+  @MainActor private lazy var fixtureClient = APIService.isolatedTestingInstance()
+
   /// Hero「TMDB」的选择顺序：完整详情有编号用完整详情；否则卡片有编号用卡片；
   /// 两边都没有则仍用完整详情（按完整详情的片名识别）。
   @MainActor
@@ -94,9 +96,9 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
 
   @MainActor
   func testMediaDetailViewModelForwardsSiteFilterChangesToParent() {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let client = fixtureClient
+    let snapshot = SystemSessionServiceSnapshot.capture(service: client)
+    defer { snapshot.restore(to: client) }
 
     let detail = MediaInfo(
       tmdb_id: 209_867,
@@ -105,7 +107,7 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
       title: "葬送的芙莉莲",
       type: "电视剧"
     )
-    let viewModel = MediaDetailViewModel(detail: detail)
+    let viewModel = MediaDetailViewModel(detail: detail, apiService: client)
     let changeReceived = expectation(description: "父 VM 收到 siteFilter 变化")
     let cancellable = viewModel.objectWillChange.sink { _ in
       changeReceived.fulfill()
@@ -181,7 +183,7 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
       backdrop_path: "/backdrop.jpg"
     )
 
-    let viewModel = MediaDetailViewModel(detail: detail)
+    let viewModel = MediaDetailViewModel(detail: detail, apiService: fixtureClient)
 
     XCTAssertEqual(viewModel.backgroundUrl, URL(string: "/backdrop.jpg"))
     XCTAssertFalse(viewModel.isUsingPosterAsBackdrop)
@@ -197,7 +199,7 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
       backdrop_path: nil
     )
 
-    let viewModel = MediaDetailViewModel(detail: detail)
+    let viewModel = MediaDetailViewModel(detail: detail, apiService: fixtureClient)
 
     XCTAssertEqual(viewModel.backgroundUrl, URL(string: "/poster.jpg"))
     XCTAssertTrue(viewModel.isUsingPosterAsBackdrop)
@@ -213,7 +215,7 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
       backdrop_path: nil
     )
 
-    let viewModel = MediaDetailViewModel(detail: detail)
+    let viewModel = MediaDetailViewModel(detail: detail, apiService: fixtureClient)
 
     XCTAssertNil(viewModel.backgroundUrl)
     XCTAssertFalse(viewModel.isUsingPosterAsBackdrop)
@@ -228,7 +230,7 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
       poster_path: "/poster.jpg",
       backdrop_path: "/backdrop.jpg"
     )
-    let viewModel = MediaDetailViewModel(detail: detail)
+    let viewModel = MediaDetailViewModel(detail: detail, apiService: fixtureClient)
 
     viewModel.applyFullDetail(detail)
 
@@ -238,11 +240,11 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
 
   @MainActor
   func testViewModelInitUsesImageCacheProxyForHttpBackdrop() {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
-    sharedService.baseURLForTesting = "http://moviepilot.local"
-    sharedService.useImageCache = true
+    let client = fixtureClient
+    let snapshot = SystemSessionServiceSnapshot.capture(service: client)
+    defer { snapshot.restore(to: client) }
+    client.baseURLForTesting = "http://moviepilot.local"
+    client.useImageCache = true
 
     let detail = MediaInfo(
       tmdb_id: 1,
@@ -252,7 +254,7 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
       backdrop_path: "https://example.com/backdrop.jpg"
     )
 
-    let viewModel = MediaDetailViewModel(detail: detail)
+    let viewModel = MediaDetailViewModel(detail: detail, apiService: client)
 
     XCTAssertEqual(
       viewModel.backgroundUrl,
@@ -263,11 +265,11 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
 
   @MainActor
   func testViewModelInitFallsBackToHttpPosterViaImageCacheProxy() {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
-    sharedService.baseURLForTesting = "http://moviepilot.local"
-    sharedService.useImageCache = true
+    let client = fixtureClient
+    let snapshot = SystemSessionServiceSnapshot.capture(service: client)
+    defer { snapshot.restore(to: client) }
+    client.baseURLForTesting = "http://moviepilot.local"
+    client.useImageCache = true
 
     let detail = MediaInfo(
       tmdb_id: 1,
@@ -277,7 +279,7 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
       backdrop_path: nil
     )
 
-    let viewModel = MediaDetailViewModel(detail: detail)
+    let viewModel = MediaDetailViewModel(detail: detail, apiService: client)
 
     XCTAssertEqual(
       viewModel.backgroundUrl,
@@ -333,10 +335,10 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
       title: "葬送的芙莉莲",
       type: "电视剧"
     )
-    let preloadTask = MediaPreloadTask(partialMedia: detail)
+    let preloadTask = MediaPreloadTask(partialMedia: detail, apiService: fixtureClient)
     preloadTask.tmdbId = 999_999
 
-    let viewModel = MediaDetailViewModel(detail: detail)
+    let viewModel = MediaDetailViewModel(detail: detail, apiService: fixtureClient)
     viewModel.preloadTask = preloadTask
 
     let request = viewModel.buildSubscribeRequest(season: 1).addRequest
@@ -502,9 +504,8 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
 
-    let sharedService = APIService.shared
-    let persistenceSnapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { persistenceSnapshot.restore(to: sharedService) }
+    let persistenceSnapshot = APIServicePersistenceSnapshot.capture()
+    defer { persistenceSnapshot.restore() }
     let service = APIService.isolatedTestingInstance()
 
     await DetailHeaderSubscriptionURLProtocol.stub.reset()
@@ -831,11 +832,12 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
   @MainActor
   func testDetailReadyHandlerWaitsForBackgroundPreparation() async {
     let fullDetail = MediaInfo(tmdb_id: 776_654, title: "尚未准备完成", type: "电影")
-    let preloadTask = MediaPreloadTask(partialMedia: fullDetail)
+    let preloadTask = MediaPreloadTask(partialMedia: fullDetail, apiService: fixtureClient)
     preloadTask.fullDetail = fullDetail
 
     let viewModel = MediaDetailViewModel(
-      detail: MediaInfo(title: "占位详情", type: "电影")
+      detail: MediaInfo(title: "占位详情", type: "电影"),
+      apiService: fixtureClient
     )
     viewModel.preloadTask = preloadTask
 
@@ -1022,10 +1024,10 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
   @MainActor
   func testCancelForPopKeepsSubscribedHeaderDuringExitTransition() {
     let detail = MediaInfo(tmdb_id: 776_661, title: "已订阅电影", type: "电影")
-    let preloadTask = MediaPreloadTask(partialMedia: detail)
+    let preloadTask = MediaPreloadTask(partialMedia: detail, apiService: fixtureClient)
     preloadTask.isSubscribed = true
 
-    let viewModel = MediaDetailViewModel(detail: detail)
+    let viewModel = MediaDetailViewModel(detail: detail, apiService: fixtureClient)
     viewModel.preloadTask = preloadTask
 
     viewModel.cancelForPop()
@@ -1632,7 +1634,7 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
   @MainActor
   func testSeasonSubscribeSectionStaysVisibleAfterLoadErrorBannerIsDismissed() {
     let detail = MediaInfo(title: "分季错误提示关闭剧集", type: "电视剧")
-    let seasonViewModel = SubscribeSeasonViewModel(mediaInfo: detail)
+    let seasonViewModel = SubscribeSeasonViewModel(mediaInfo: detail, apiService: fixtureClient)
     seasonViewModel.hasSeasonLoadError = true
     seasonViewModel.errorMessage = "网络错误"
 
@@ -1808,7 +1810,7 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
   func testPreloadTaskForwardsSeasonViewModelChanges() {
     let detail = MediaInfo(tmdb_id: 100_083, title: "转发观察", type: "电视剧")
     let task = MediaPreloadTask(partialMedia: detail, apiService: nil)
-    let season = SubscribeSeasonViewModel(mediaInfo: detail, apiService: APIService.shared)
+    let season = SubscribeSeasonViewModel(mediaInfo: detail, apiService: fixtureClient)
     task.seasonViewModel = season
 
     let forwarded = expectation(description: "seasonViewModel 变化转发到 preloadTask")
@@ -1879,10 +1881,8 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
 
   @MainActor
   private func configureDetailHeaderSubscriptionAccess(_ service: APIService) {
-    service.currentUserForTesting = detailHeaderSubscriptionToken(
-      userID: 1,
-      accessToken: "detail-header-subscription-token"
-    )
+    let user = detailHeaderSubscriptionToken(userID: 1, accessToken: "detail-header-subscription-token")
+    service.replaceSessionForTesting(baseURL: service.baseURL, token: user.access_token, currentUser: user)
   }
 
   @MainActor

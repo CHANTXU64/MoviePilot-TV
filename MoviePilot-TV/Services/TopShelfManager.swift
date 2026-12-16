@@ -42,16 +42,19 @@ final class TopShelfManager: ObservableObject {
     return try? JSONDecoder().decode(ExploreConfiguration.self, from: data)
   }
 
-  private let apiService: APIService
+  private let manager: SessionManager
+  private var apiService: APIService { manager.current }
+  private var settingsObservation: AnyCancellable?
+  private weak var observedService: APIService?
   private let store: TopShelfSharedStore?
   private let defaults: UserDefaults
-  private let fetchRecommendations: RecommendationFetcher
-  private let fetchSubscriptionShares: RecommendationFetcher
-  private let fetchImage: ImageFetcher
-  private let fetchSources: SourceFetcher
-  private let fetchDetail: DetailFetcher
-  private let fetchCollection: CollectionFetcher
-  private let fetchBackgroundImage: ImageFetcher
+  private let fetchRecommendations: RecommendationFetcher?
+  private let fetchSubscriptionShares: RecommendationFetcher?
+  private let fetchImage: ImageFetcher?
+  private let fetchSources: SourceFetcher?
+  private let fetchDetail: DetailFetcher?
+  private let fetchCollection: CollectionFetcher?
+  private let fetchBackgroundImage: ImageFetcher?
   private let storeToken: @MainActor (String, String) -> Bool
   private let notifyChange: @MainActor () -> Void
   private let now: @MainActor () -> Date
@@ -63,21 +66,12 @@ final class TopShelfManager: ObservableObject {
   private var isSynchronizationDeferred = false
   private var refreshPending = false
   private var sourceSessionID: String?
-  /// 当前 `apiService.settings` 属于哪个账号；切服后旧设置不能拿来判断新账号的后端版本。
-  private var settingsProfileKey: String?
-
-  /// 只返回属于当前会话的设置。切服时 `$session` 先发布、`settings` 随后才清空，
-  /// 这段时间直接读 `apiService.settings` 会拿到旧账号的版本和凭据配置。
-  ///
-  /// 注意：`$settings` 的 sink 在 willSet 阶段执行，`handleSettingsChange` 内不要同步读这个属性，
-  /// 此时 `apiService.settings` 仍是旧值；需要版本时直接用回调参数。
-  private var currentSessionSettings: GlobalSettings? {
-    guard settingsProfileKey == apiService.session.profileKey else { return nil }
-    return apiService.settings
-  }
+  /// 直接调用 `refreshNow()` 时也要读所属客户端的设置。换账号后旧客户端仍可能存活，
+  /// 不能用它的后端版本或图片配置为新账号生成货架。
+  private var currentSessionSettings: GlobalSettings? { apiService.settings }
 
   init(
-    apiService: APIService = .shared,
+    manager: SessionManager,
     store: TopShelfSharedStore? = TopShelfSharedStore.appGroupStore(),
     defaults: UserDefaults = .standard,
     fetchSources: SourceFetcher? = nil,
@@ -95,41 +89,16 @@ final class TopShelfManager: ObservableObject {
     },
     now: @escaping @MainActor () -> Date = Date.init
   ) {
-    self.apiService = apiService
+    self.manager = manager
     self.store = store
     self.defaults = defaults
-    self.fetchSources =
-      fetchSources ?? { [apiService] in
-        try await apiService.fetchRecommendSources()
-      }
-    self.fetchRecommendations =
-      fetchRecommendations ?? { [apiService] path in
-        try await apiService.fetchRecommend(path: path, page: 1)
-      }
-    self.fetchSubscriptionShares = fetchSubscriptionShares ?? { [apiService] path in
-      try await apiService.fetchSubscriptionShares(path: path, page: 1).map { share in
-        share.toMediaInfo(includeShareMetadata: false)
-      }
-    }
-    self.fetchDetail =
-      fetchDetail ?? { [apiService] media in
-        try await apiService.fetchMediaDetail(media: media)
-      }
-    self.fetchCollection =
-      fetchCollection ?? { [apiService] media in
-        guard let id = media.collection_id else { return [] }
-        return try await apiService.fetchCollection(
-          collectionId: id, page: 1, title: media.title ?? ""
-        )
-      }
-    self.fetchImage =
-      fetchImage ?? { [apiService] url in
-        try await apiService.fetchTopShelfImageResource(at: url)
-      }
-    self.fetchBackgroundImage =
-      fetchBackgroundImage ?? { [apiService] url in
-        try await apiService.fetchTopShelfImageResource(at: url)
-      }
+    self.fetchSources = fetchSources
+    self.fetchRecommendations = fetchRecommendations
+    self.fetchSubscriptionShares = fetchSubscriptionShares
+    self.fetchDetail = fetchDetail
+    self.fetchCollection = fetchCollection
+    self.fetchImage = fetchImage
+    self.fetchBackgroundImage = fetchBackgroundImage
     self.storeToken = storeToken
     self.notifyChange = notifyChange
     self.now = now
@@ -144,8 +113,6 @@ final class TopShelfManager: ObservableObject {
         shelves: RecommendViewModel.allShelves
       )
     self.isExplicitlyDisabled = isExplicitlyDisabled
-    // 未调用 `start()` 的调用方也可能直接 `refreshNow()`；实例化时已有的设置就属于当前会话。
-    settingsProfileKey = apiService.settings == nil ? nil : apiService.session.profileKey
     selection = initialSelection
     status =
       store == nil
@@ -159,25 +126,19 @@ final class TopShelfManager: ObservableObject {
   func start(refreshImmediately: Bool = true) {
     guard !started else { return }
     started = true
-    if apiService.settings != nil {
-      settingsProfileKey = apiService.session.profileKey
-    }
-
-    apiService.sessionManager.$session
-      .dropFirst()
-      .sink { [weak self] state in
-        self?.handleSessionChange(state, scheduleRefresh: true)
+    manager.sessions.sink { [weak self] state in
+      guard let self else { return }
+      let initial = self.observedService == nil
+      if self.observedService !== self.apiService {
+        self.observedService = self.apiService
+        // 切换客户端时一并换掉订阅。当前值由下方 `handleSessionChange` 处理。
+        // 后续 `$settings` 在 willSet 里发值，回调必须用参数，直接读属性仍会拿到旧版本。
+        self.settingsObservation = self.apiService.$settings.dropFirst().sink { [weak self] settings in
+          self?.handleSettingsChange(settings)
+        }
       }
-      .store(in: &cancellables)
-
-    // 会话启动/回前台的配置加载由 ContentViewModel 负责。配置成功发布后才同步，
-    // 避免另起一份启动请求，以及用默认图片配置抢跑。
-    apiService.$settings
-      .dropFirst()
-      .sink { [weak self] settings in self?.handleSettingsChange(settings) }
-      .store(in: &cancellables)
-
-    handleSessionChange(apiService.session, scheduleRefresh: refreshImmediately)
+      self.handleSessionChange(state, scheduleRefresh: !initial || refreshImmediately)
+    }.store(in: &cancellables)
   }
 
   func select(_ newSelection: TopShelfSelection?) {
@@ -216,6 +177,7 @@ final class TopShelfManager: ObservableObject {
       refreshTask?.cancel()
       refreshTask = nil
     }
+    if newSelection != nil && !apiService.session.canMaintainAccount { return true }
     if let newSelection, let store, isSelectionPermitted(in: apiService.session),
       (try? store.loadState())?.activeSessionID == apiService.session.imageNamespace
     {
@@ -246,12 +208,41 @@ final class TopShelfManager: ObservableObject {
   }
 
   func refreshNow() async {
-    guard !isSynchronizationDeferred else { return }
+    await SessionOperation.$isBackground.withValue(true) { await refresh(using: apiService) }
+  }
+
+  private func refresh(using apiService: APIService) async {
+    guard !Task.isCancelled, !isSynchronizationDeferred, apiService.session.canMaintainAccount else { return }
+    let fetchRecommendations = self.fetchRecommendations ?? { [apiService] path in
+        try await apiService.fetchRecommend(path: path, page: 1)
+      }
+    let fetchSubscriptionShares = self.fetchSubscriptionShares ?? { [apiService] path in
+      try await apiService.fetchSubscriptionShares(path: path, page: 1).map { share in
+        share.toMediaInfo(includeShareMetadata: false)
+      }
+    }
+    let fetchDetail = self.fetchDetail ?? { [apiService] media in
+        try await apiService.fetchMediaDetail(media: media)
+      }
+    let fetchCollection = self.fetchCollection ?? { [apiService] media in
+        guard let id = media.collection_id else { return [] }
+        return try await apiService.fetchCollection(
+          collectionId: id, page: 1, title: media.title ?? ""
+        )
+      }
+    let fetchImage = self.fetchImage ?? { [apiService] url in
+        try await apiService.fetchTopShelfImageResource(at: url)
+      }
+    let fetchBackgroundImage = self.fetchBackgroundImage ?? { [apiService] url in
+        try await apiService.fetchTopShelfImageResource(at: url)
+      }
     guard apiService.token != nil, isSelectionPermitted(in: apiService.session) else {
       status = selection == nil ? .disabled : .waitingForSession
       if selection != nil { Logger.debug("[TopShelf] 暂不更新：未登录或当前账号无权显示主屏推荐") }
       return
     }
+    // 启动和回前台由 ContentViewModel 加载配置。等它发布后再同步，避免重复请求，
+    // 也避免用默认图片域名和缓存开关生成一批随后就要替换的卡片。
     guard let settings = currentSessionSettings else {
       status = selection == nil ? .disabled : .waitingForConfiguration
       if selection != nil { Logger.debug("[TopShelf] 暂不更新：等服务器设置读到后再更新") }
@@ -267,7 +258,7 @@ final class TopShelfManager: ObservableObject {
     }
     let preparationConfiguration = refreshConfiguration(for: apiService.session, settings: settings)
     updateRefreshConfiguration(for: apiService.session)
-    guard await refreshSources() else { return }
+    guard await refreshSources(using: apiService), apiService.isValid, apiService.session.canMaintainAccount else { return }
     guard let store else {
       status = .unavailable
       return
@@ -322,7 +313,7 @@ final class TopShelfManager: ObservableObject {
         if snapshotItems.count >= Self.maximumItems { break }
         let payload = Self.routePayload(
           for: media, sessionID: sessionID, entryOrigin: selection.entryOrigin,
-          accountKey: TopShelfAccountKey.make(from: apiService.session.profileKey))
+          accountKey: apiService.session.account?.shelfKey)
         guard let identifier = payload.cardIdentifier, seenIdentifiers.insert(identifier).inserted,
           media.identity != nil || media.collection_id != nil,
           let title = media.title?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -422,6 +413,7 @@ final class TopShelfManager: ObservableObject {
       )
       guard let expectedPublication else { throw CancellationError() }
       try resources.publish(snapshot, replacing: expectedPublication)
+      if expectedPublication.schemaVersion == 1 { updateRefreshConfiguration(for: apiService.session) }
       notifyChange()
       status = .ready
       Logger.info(
@@ -472,7 +464,7 @@ final class TopShelfManager: ObservableObject {
   ) throws {
     try Task.checkCancellation()
     guard !isSynchronizationDeferred,
-      apiService.isSessionUnchanged(from: snapshot),
+      apiService.isSessionUnchanged(from: snapshot), apiService.session.canMaintainAccount,
       apiService.session.imageNamespace == sessionID,
       isSelectionPermitted(in: apiService.session), self.selection == selection,
       selectionRevision == revision
@@ -483,21 +475,40 @@ final class TopShelfManager: ObservableObject {
     _ state: APIServiceSessionState,
     scheduleRefresh shouldRefresh: Bool
   ) {
-    // 切服时 session 先发布、settings 随后才置 nil；这里读到的 settings 可能还属于旧账号，
-    // 只有它确实属于当前账号时才用来判断后端版本。权限变化不换 profileKey，仍可复用。
-    let backendVersion =
-      settingsProfileKey == state.profileKey ? apiService.settings?.BACKEND_VERSION : nil
-    updateBackendAvailability(backendVersion: backendVersion)
+    updateBackendAvailability(backendVersion: apiService.settings?.BACKEND_VERSION)
     refreshTask?.cancel()
     refreshTask = nil
     if sourceSessionID != state.imageNamespace {
       shelves = RecommendViewModel.allShelves
       sourceSessionID = state.imageNamespace
     }
+    if state.ownership.pending || state.account == nil {
+      suspendRefresh(for: state)
+      if state.token != nil, isAvailableForCurrentBackend, isSelectionPermitted(in: state),
+        let stored = try? store?.loadState(), stored.activeSessionID == state.imageNamespace,
+        stored.selection == selection, selection != nil,
+        (stored.schemaVersion == 1 || (state.account != nil &&
+          stored.snapshot?.refreshConfiguration?.accountKey == state.account?.shelfKey))
+      {
+        status = .waitingForSession
+        return
+      }
+    }
     if !publishedScopeMatches(state), !stronglyInvalidate(for: state) {
       return
     }
+    guard state.canMaintainAccount else { return }
+    if currentSessionSettings != nil { updateRefreshConfiguration(for: state) }
     if shouldRefresh { scheduleRefresh() }
+  }
+
+  private func suspendRefresh(for state: APIServiceSessionState) {
+    guard let store else { return }
+    if let previous = (try? store.loadState())?.refreshConfiguration {
+      TopShelfCredentials.delete(previous.sessionID)
+    }
+    do { try store.setRefreshConfiguration(nil) }
+    catch { Logger.warning("[TopShelf] 暂停扩展同步失败") }
   }
 
   private func publishedScopeMatches(
@@ -509,8 +520,19 @@ final class TopShelfManager: ObservableObject {
       let published = try? store.loadState()
     else { return false }
     guard !requiresSnapshot || published.snapshot != nil else { return false }
+    guard state.account != nil else { return false }
+    if published.schemaVersion == 1 { return isUpgrading(published, for: state) }
+    if let snapshot = published.snapshot,
+      snapshot.refreshConfiguration?.accountKey != state.account?.shelfKey { return false }
     return published.activeSessionID == state.imageNamespace
       && published.selection == selection
+  }
+
+  /// 只有直接恢复的原会话可以等新批次准备好再替换。旧深链和扩展刷新始终禁用。
+  private func isUpgrading(_ published: TopShelfSharedState?, for state: APIServiceSessionState) -> Bool {
+    guard let published, published.schemaVersion == 1, let original = state.upgradingShelfFrom else { return false }
+    return published.activeSessionID == original && published.selection == selection
+      && state.canMaintainAccount && isSelectionPermitted(in: state) && isAvailableForCurrentBackend
   }
 
   private func isSelectionPermitted(in state: APIServiceSessionState) -> Bool {
@@ -531,7 +553,7 @@ final class TopShelfManager: ObservableObject {
       TopShelfCredentials.delete(previous.sessionID)
     }
     let canDisplay =
-      isAvailableForCurrentBackend
+      state.account != nil && isAvailableForCurrentBackend
       && state.token != nil
       && isSelectionPermitted(in: state)
       && selection != nil
@@ -562,7 +584,7 @@ final class TopShelfManager: ObservableObject {
   }
 
   private func scheduleRefresh() {
-    guard started else { return }
+    guard started, apiService.session.canMaintainAccount else { return }
     guard !isSynchronizationDeferred else {
       // 冷启动时先进入暂停、后 start，`setSynchronizationDeferred` 那时没有任务可记；同一次暂停只记一笔。
       if !refreshPending, selection != nil { Logger.debug("[TopShelf] 更新暂停，条件恢复后继续") }
@@ -579,13 +601,13 @@ final class TopShelfManager: ObservableObject {
 
   private func handleSettingsChange(_ settings: GlobalSettings?) {
     guard let settings else { return }
-    settingsProfileKey = apiService.session.profileKey
     updateBackendAvailability(backendVersion: settings.BACKEND_VERSION)
     guard isAvailableForCurrentBackend else {
       _ = stronglyInvalidate(for: apiService.session)
       status = .unavailable
       return
     }
+    guard apiService.session.canMaintainAccount else { return }
     guard let selection else {
       if case .failed = status { _ = stronglyInvalidate(for: apiService.session) }
       return
@@ -616,21 +638,24 @@ final class TopShelfManager: ObservableObject {
   ) -> TopShelfRefreshConfiguration {
     TopShelfRefreshConfiguration(
       sessionID: state.imageNamespace,
-      accountKey: TopShelfAccountKey.make(from: state.profileKey),
+      accountKey: state.account?.shelfKey,
       baseURL: state.baseURL,
       useImageCache: settings.GLOBAL_IMAGE_CACHE?.value == true,
       bangumiProxyEnabled: settings.BANGUMI_PROXY_ENABLE?.value == true,
       bangumiImageDomain: settings.BANGUMI_IMAGE_DOMAIN)
   }
 
-  private func refreshSources() async -> Bool {
+  private func refreshSources(using apiService: APIService) async -> Bool {
+    let fetchSources = self.fetchSources ?? { [apiService] in
+        try await apiService.fetchRecommendSources()
+      }
     if selection?.exploration != nil { return !Task.isCancelled }
     let snapshot = apiService.sessionSnapshot()
     let revision = selectionRevision
     do {
       let sources = try await fetchSources()
       guard !Task.isCancelled, !isSynchronizationDeferred,
-        apiService.isSessionUnchanged(from: snapshot), revision == selectionRevision
+        apiService.isSessionUnchanged(from: snapshot), apiService.session.canMaintainAccount, revision == selectionRevision
       else { return false }
       shelves = RecommendViewModel.mergedShelves(extras: sources)
       sourceSessionID = apiService.session.imageNamespace
@@ -648,7 +673,7 @@ final class TopShelfManager: ObservableObject {
       return false
     } catch {
       guard !Task.isCancelled, !isSynchronizationDeferred,
-        apiService.isSessionUnchanged(from: snapshot), revision == selectionRevision
+        apiService.isSessionUnchanged(from: snapshot), apiService.session.canMaintainAccount, revision == selectionRevision
       else { return false }
       Logger.warning("[TopShelf] Recommendation sources unavailable: \(error)")
       return true
@@ -661,6 +686,7 @@ final class TopShelfManager: ObservableObject {
     sessionID: String,
     selection: TopShelfSelection
   ) throws {
+    if isUpgrading(previousState, for: apiService.session) { return }
     if previousState?.activeSessionID == sessionID {
       if previousState?.selection != selection {
         try store.setSelection(selection, sessionID: sessionID)
@@ -683,7 +709,12 @@ final class TopShelfManager: ObservableObject {
 
   private func updateRefreshConfiguration(for state: APIServiceSessionState) {
     guard let store else { return }
-    let previous = (try? store.loadState())?.refreshConfiguration
+    let published = try? store.loadState()
+    guard state.canMaintainAccount, !isUpgrading(published, for: state) else {
+      suspendRefresh(for: state)
+      return
+    }
+    let previous = published?.refreshConfiguration
     guard isAvailableForCurrentBackend, let token = state.token,
       isSelectionPermitted(in: state), selection != nil, let settings = currentSessionSettings
     else {

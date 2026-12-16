@@ -5,7 +5,7 @@ import XCTest
 @MainActor
 extension SystemSessionBehaviorTests {
   func testAccountPreferencesUseStableBackendUserIDInsteadOfUsername() {
-    let service = APIService.shared
+    let service = APIService.isolatedTestingInstance()
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let accountA = sessionToken(userId: 41, accessToken: "a-1", userName: "old-name")
@@ -22,7 +22,7 @@ extension SystemSessionBehaviorTests {
       restoreUserDefaultsArray(oldAccountAValue, forKey: accountAKey)
       restoreUserDefaultsArray(oldAccountBValue, forKey: accountBKey)
     }
-    SystemViewModel().defaultSearchSites = [3, 7]
+    SystemViewModel(apiService: service).defaultSearchSites = [3, 7]
 
     let renamedAccountA = sessionToken(userId: 41, accessToken: "a-2", userName: "new-name")
     service.replaceSessionForTesting(
@@ -30,7 +30,7 @@ extension SystemSessionBehaviorTests {
       token: renamedAccountA.access_token,
       currentUser: renamedAccountA
     )
-    XCTAssertEqual(SystemViewModel().defaultSearchSites, [3, 7])
+    XCTAssertEqual(SystemViewModel(apiService: service).defaultSearchSites, [3, 7])
 
     let accountB = sessionToken(userId: 42, accessToken: "b-1", userName: "old-name")
     service.replaceSessionForTesting(
@@ -38,11 +38,11 @@ extension SystemSessionBehaviorTests {
       token: accountB.access_token,
       currentUser: accountB
     )
-    XCTAssertTrue(SystemViewModel().defaultSearchSites.isEmpty)
+    XCTAssertTrue(SystemViewModel(apiService: service).defaultSearchSites.isEmpty)
   }
 
   func testAccountPreferencesMigrateFromLegacyUsernameKey() {
-    let service = APIService.shared
+    let service = APIService.isolatedTestingInstance()
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let account = sessionToken(userId: 41, accessToken: "a-1", userName: "old-name")
@@ -62,13 +62,13 @@ extension SystemSessionBehaviorTests {
     UserDefaults.standard.set([3, 7], forKey: legacyKey)
     UserDefaults.standard.removeObject(forKey: stableKey)
 
-    XCTAssertEqual(SystemViewModel().defaultSearchSites, [3, 7])
+    XCTAssertEqual(SystemViewModel(apiService: service).defaultSearchSites, [3, 7])
     XCTAssertEqual(UserDefaults.standard.array(forKey: stableKey) as? [Int], [3, 7])
     XCTAssertNil(UserDefaults.standard.object(forKey: legacyKey))
   }
 
   func testHomeMediaServerPreferenceMigratesIntoCurrentProfile() {
-    let service = APIService.shared
+    let service = APIService.isolatedTestingInstance()
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let account = sessionToken(userId: 41, accessToken: "a-1", userName: "account-a")
@@ -98,9 +98,8 @@ extension SystemSessionBehaviorTests {
     defer { APIService.removeURLProtocolForTesting(SiteListURLProtocol.self) }
 
     SiteListURLProtocol.reset()
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let snapshot = APIServicePersistenceSnapshot.capture()
+    defer { snapshot.restore() }
     let service = APIService.isolatedTestingInstance()
     let account = sessionToken(userId: 11, accessToken: "site-user", userName: "site-user")
     service.replaceSessionForTesting(
@@ -130,9 +129,8 @@ extension SystemSessionBehaviorTests {
     defer { APIService.removeURLProtocolForTesting(SiteListURLProtocol.self) }
 
     SiteListURLProtocol.reset()
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let snapshot = APIServicePersistenceSnapshot.capture()
+    defer { snapshot.restore() }
     let service = APIService.isolatedTestingInstance()
     let account = sessionToken(userId: 11, accessToken: "site-user", userName: "site-user")
     service.replaceSessionForTesting(
@@ -160,9 +158,8 @@ extension SystemSessionBehaviorTests {
   }
 
   func testSystemViewModelPreferenceWriteBeforeSiteLoadKeepsSelection() {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let snapshot = APIServicePersistenceSnapshot.capture()
+    defer { snapshot.restore() }
     let service = APIService.isolatedTestingInstance()
     let account = sessionToken(userId: 11, accessToken: "site-user", userName: "site-user")
     service.replaceSessionForTesting(
@@ -181,9 +178,8 @@ extension SystemSessionBehaviorTests {
   }
 
   func testSubtitleSearchSitesStaySeparateFromResourceSearchSites() {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let snapshot = APIServicePersistenceSnapshot.capture()
+    defer { snapshot.restore() }
     let service = APIService.isolatedTestingInstance()
     let account = sessionToken(userId: 11, accessToken: "site-user", userName: "site-user")
     service.replaceSessionForTesting(
@@ -217,9 +213,8 @@ extension SystemSessionBehaviorTests {
     defer { APIService.removeURLProtocolForTesting(SiteListURLProtocol.self) }
 
     SiteListURLProtocol.reset()
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let snapshot = APIServicePersistenceSnapshot.capture()
+    defer { snapshot.restore() }
     let service = APIService.isolatedTestingInstance()
     let account = sessionToken(userId: 11, accessToken: "site-user", userName: "site-user")
     service.replaceSessionForTesting(

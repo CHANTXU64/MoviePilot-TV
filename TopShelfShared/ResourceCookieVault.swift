@@ -3,6 +3,17 @@ import Foundation
 nonisolated final class ResourceCookieVault: @unchecked Sendable {
   private let lock = NSLock()
   private var cookies: [HTTPCookie] = []
+  private var revoked = false
+
+  /// 每份凭据独占一个保管库。撤销后，迟到的普通响应、跳转和流响应都不能再填回 Cookie。
+  func revoke() {
+    lock.withLock {
+      revoked = true
+      cookies.removeAll()
+    }
+  }
+
+  var isRevoked: Bool { lock.withLock { revoked } }
 
   func update(from response: HTTPURLResponse, for url: URL) {
     let fields = response.allHeaderFields.reduce(into: [String: String]()) { result, entry in
@@ -14,6 +25,7 @@ nonisolated final class ResourceCookieVault: @unchecked Sendable {
 
     lock.lock()
     defer { lock.unlock() }
+    guard !revoked else { return }
     for cookie in received {
       cookies.removeAll {
         $0.name == cookie.name && $0.domain == cookie.domain && $0.path == cookie.path
@@ -50,7 +62,7 @@ nonisolated final class ResourceCookieVault: @unchecked Sendable {
 
   func replace(with cookies: [HTTPCookie]) {
     lock.lock()
-    self.cookies = cookies
+    if !revoked { self.cookies = cookies }
     lock.unlock()
   }
 }

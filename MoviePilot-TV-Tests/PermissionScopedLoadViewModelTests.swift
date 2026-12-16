@@ -75,9 +75,8 @@ final class PermissionScopedLoadViewModelTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(PermissionScopedLoadURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(PermissionScopedLoadURLProtocol.self) }
 
-    let sharedService = APIService.shared
-    let persistenceSnapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { persistenceSnapshot.restore(to: sharedService) }
+    let persistenceSnapshot = APIServicePersistenceSnapshot.capture()
+    defer { persistenceSnapshot.restore() }
     let service = APIService.isolatedTestingInstance()
 
     await PermissionScopedLoadURLProtocol.stub.reset()

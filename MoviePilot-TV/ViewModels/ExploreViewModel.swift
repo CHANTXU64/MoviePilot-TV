@@ -693,7 +693,7 @@ class ExploreViewModel: ObservableObject {
   private var lastPaginatorReloadKey: String?
 
   init(
-    apiService: APIService = .shared,
+    apiService: APIService,
     configuration: ExploreConfiguration = ExploreConfiguration(),
     sourcePolicy: ExploreSourcePolicy = .browse
   ) {
@@ -1085,6 +1085,7 @@ class ExploreViewModel: ObservableObject {
     }
 
     let newPaginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 24,
       fetcher: { @MainActor [apiService, source, path] page in
         switch source {
@@ -1115,9 +1116,8 @@ class ExploreViewModel: ObservableObject {
         currentItems.append(contentsOf: uniqueNewItems)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { item in
-        [item.imageURLs.poster].compactMap(\.self)
+      imageWarmURLsProvider: { [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap(\.self)
       },
       onReset: { @MainActor in
         seenKeys.removeAll()
@@ -1255,7 +1255,7 @@ class ExploreViewModel: ObservableObject {
   }
 
   /// 探索页 VM：冷启动读取持久化默认。供 StateObject autoclosure 延迟到首次使用才解码。
-  static func makeBrowseViewModel(apiService: APIService = .shared) -> ExploreViewModel {
+  static func makeBrowseViewModel(apiService: APIService) -> ExploreViewModel {
     let saved = storedDefaultConfiguration()
     return ExploreViewModel(
       apiService: apiService,

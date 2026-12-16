@@ -1,7 +1,11 @@
 import SwiftUI
 
 struct LoginView: View {
-  @StateObject private var viewModel = LoginViewModel()
+  @StateObject private var viewModel: LoginViewModel
+
+  init(manager: SessionManager) {
+    _viewModel = StateObject(wrappedValue: LoginViewModel(manager: manager))
+  }
   @EnvironmentObject private var notificationManager: NotificationManager
 
   var body: some View {

@@ -6,15 +6,17 @@ import SwiftUI
 struct HomeView: View {
   private let isSelected: Bool
   @StateObject private var viewModel: HomeViewModel
-  @ObservedObject private var apiService = APIService.shared
+  @ObservedObject private var apiService: APIService
   @Environment(\.scenePhase) private var scenePhase
 
   // 导航状态
-  @StateObject private var navigationCoordinator = ImageNavigationCoordinator()
+  @StateObject private var navigationCoordinator: ImageNavigationCoordinator
 
-  init(isSelected: Bool = true, viewModel: HomeViewModel? = nil) {
+  init(apiService: APIService, isSelected: Bool = true) {
+    self.apiService = apiService
+    _navigationCoordinator = StateObject(wrappedValue: ImageNavigationCoordinator(apiService: apiService))
     self.isSelected = isSelected
-    _viewModel = StateObject(wrappedValue: viewModel ?? HomeViewModel())
+    _viewModel = StateObject(wrappedValue: HomeViewModel(apiService: apiService))
   }
 
   var body: some View {
@@ -212,6 +214,7 @@ enum HomeRowFocus {
 /// 媒体库页的一行媒体服务器条目。两行共用行头、服务器选择器、图片加载窗口和起播焦点交接，
 /// 只有卡片样子和按下去做什么不同。
 private struct MediaSectionView: View {
+  @EnvironmentObject private var apiService: APIService
   /// 卡片海报向服务端请求的缩略宽度，与卡片降采样后实际保留的像素一致。
   private static let cardPosterPixelWidth = MediaCard.posterThumbnailMaxWidth(
     for: MediaCard.defaultPosterSize)
@@ -455,7 +458,7 @@ private struct MediaSectionView: View {
           items.firstIndex(where: { $0.id == id })
         },
         cardKind: cardKind,
-        usesFocusWindow: memoryOptimization.isEnabled
+        usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
       )
   }
 
@@ -600,8 +603,8 @@ private struct MediaSectionView: View {
   private func cardImageURLs(for item: MediaServerPlayItem, server: String) -> (primary: URL?, fallback: URL?) {
     let sources = cardImageSources(for: item, server: server)
     return (
-      sources.primary?.resolveURLs(using: .shared).first,
-      sources.fallback?.resolveURLs(using: .shared).first
+      sources.primary?.resolveURLs(using: apiService).first,
+      sources.fallback?.resolveURLs(using: apiService).first
     )
   }
 
@@ -626,7 +629,7 @@ private struct MediaSectionView: View {
     let navigationSource = navigationCoordinator.sourceToken()
     let actionSource = MediaActionSource(
       coordinator: navigationCoordinator, token: navigationSource)
-    let loadingPosterURL = item.imageURLs().image
+    let loadingPosterURL = item.imageURLs(using: apiService).image
     Task {
       let destination: HomeViewModel.CardDestination?
       if content == .continueWatching {
@@ -655,7 +658,7 @@ private struct MediaSectionView: View {
   /// 不经过详情页直接起播：播放器盖上之后退出时，焦点要回到这张卡。
   /// `prewarm`：「继续观看」卡片按下时为 true，起播复用聚焦预热的结果。
   private func play(_ target: PlaybackTarget, from item: MediaServerPlayItem, prewarm: Bool = false) {
-    let coordinator = APIService.shared.sessionScope.playbackCoordinator
+    let coordinator = apiService.sessionScope.playbackCoordinator
     playbackFocusHandoff.play(
       returningTo: .homeMedia(ownerID: focusOwnerID, itemID: item.id), on: coordinator
     ) {
@@ -674,6 +677,7 @@ private struct MediaSectionView: View {
 /// 与 TMDB 媒体卡的菜单不同：这些条目常常没有 TMDB 编号，识别不出时退回按标题搜索，动作照样完成。
 /// 没有搜索权限时两项都不出现；期间页面变了就不再推入。
 private struct MediaServerSearchMenuItems: View {
+  @EnvironmentObject private var apiService: APIService
   /// 识别和搜索用的媒体信息。年份只在确实是年份时给（剧集副标题是季集和集名，不是年份）。
   let info: MediaInfo
   /// 按下时先按服务器上的外部编号认出是哪部片（「继续观看」用）：同名不同年的剧不会搜错。
@@ -684,7 +688,7 @@ private struct MediaServerSearchMenuItems: View {
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
 
   private var canSearchResources: Bool {
-    APIService.shared.accessPolicy.canSearchResources
+    apiService.accessPolicy.canSearchResources
   }
 
   var body: some View {
@@ -694,8 +698,8 @@ private struct MediaServerSearchMenuItems: View {
         let actionSource = MediaActionSource(
           coordinator: navigationCoordinator, token: navigationSource)
         Task {
-          guard APIService.shared.accessPolicy.canSearchResources, actionSource.isCurrent else { return }
-          let sessionSnapshot = APIService.shared.sessionSnapshot()
+          guard apiService.accessPolicy.canSearchResources, actionSource.isCurrent else { return }
+          let sessionSnapshot = apiService.sessionSnapshot()
           // 识别进度只在外部身份查询和 TMDB 识别期间显示；拿到目标后立刻结束，不覆盖后续站点接口耗时。
           // 识别不出来会退回按标题搜索，动作照样完成，所以这里不弹「未识别到此媒体的TMDB信息」：
           // 否则弹窗与跳转同时发生。
@@ -707,7 +711,7 @@ private struct MediaServerSearchMenuItems: View {
             sessionSnapshot: sessionSnapshot
           )
           // 期间换了账号或离开原页面就终止整个操作：不再继续读取默认搜索站点。
-          guard APIService.shared.isSessionUnchanged(from: sessionSnapshot), actionSource.isCurrent else { return }
+          guard apiService.isSessionUnchanged(from: sessionSnapshot), actionSource.isCurrent else { return }
           if let target {
             if let request = await mediaActionHandler.searchResourcesTargetUsingDefaultSites(
               for: target, source: actionSource)
@@ -715,8 +719,8 @@ private struct MediaServerSearchMenuItems: View {
               navigationCoordinator.push(request, ifCurrent: navigationSource)
             }
           } else {
-            let sites = await SystemViewModel.normalizedDefaultSearchSitesString()
-            guard APIService.shared.isSessionUnchanged(from: sessionSnapshot), actionSource.isCurrent else { return }
+            let sites = await SystemViewModel.normalizedDefaultSearchSitesString(apiService: apiService)
+            guard apiService.isSessionUnchanged(from: sessionSnapshot), actionSource.isCurrent else { return }
             let request = ResourceSearchRequest(
               keyword: info.title ?? "", type: info.type, area: nil, title: nil, year: nil,
               season: nil, mediaInfo: nil, sites: sites)

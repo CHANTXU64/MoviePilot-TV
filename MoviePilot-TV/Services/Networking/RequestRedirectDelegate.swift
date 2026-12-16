@@ -6,6 +6,7 @@ nonisolated final class RequestRedirectDelegate: NSObject, URLSessionTaskDelegat
   private let semantics: RequestSemantics
   private let policy: RequestRedirectPolicy
   private let credentials: @Sendable (URL) -> [String: String]
+  private let mayRedirect: @Sendable () -> Bool
   private let onRedirectResponse: (@Sendable (HTTPURLResponse, URL) -> Void)?
   private let redirectLimit = APIRedirectLimit()
   private let lock = NSLock()
@@ -36,12 +37,14 @@ nonisolated final class RequestRedirectDelegate: NSObject, URLSessionTaskDelegat
   init(
     template: URLRequest, semantics: RequestSemantics, boundary: RequestRedirectPolicy.Boundary,
     credentials: @escaping @Sendable (URL) -> [String: String],
+    mayRedirect: @escaping @Sendable () -> Bool = { true },
     onRedirectResponse: (@Sendable (HTTPURLResponse, URL) -> Void)? = nil
   ) {
     self.template = template
     self.semantics = semantics
     policy = RequestRedirectPolicy(boundary: boundary)
     self.credentials = credentials
+    self.mayRedirect = mayRedirect
     self.onRedirectResponse = onRedirectResponse
   }
 
@@ -67,6 +70,7 @@ nonisolated final class RequestRedirectDelegate: NSObject, URLSessionTaskDelegat
     {
       return .failure(reason)
     }
+    guard mayRedirect() else { return .failure(.unknown) }
     if let source = response.url, policy.allows(source) { onRedirectResponse?(response, source) }
     var request = template
     request.url = destination

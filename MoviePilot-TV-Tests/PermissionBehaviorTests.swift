@@ -28,7 +28,7 @@ final class PermissionVisibleEntryTests: XCTestCase {
 
     XCTAssertTrue(
       source.contains(
-        "if APIService.shared.accessPolicy.canViewShares, !item.isCollection, item.type != \"音乐\", let share = item.subscribeShare"
+        "if apiService.accessPolicy.canViewShares, !item.isCollection, item.type != \"音乐\", let share = item.subscribeShare"
       ),
       "长按菜单“复用订阅”只对有订阅分享权限的非合集、非音乐条目显示。"
     )
@@ -54,7 +54,7 @@ final class PermissionVisibleEntryTests: XCTestCase {
     // accessPolicy.canSearchResources」会被组件自己的计算属性定义满足，删掉门也照样通过。
     XCTAssertTrue(
       source.contains(
-        "private var canSearchResources: Bool {\n    APIService.shared.accessPolicy.canSearchResources\n  }"),
+        "private var canSearchResources: Bool {\n    apiService.accessPolicy.canSearchResources\n  }"),
       "首页媒体卡菜单的搜索门必须来自 search 权限。"
     )
     XCTAssertTrue(
@@ -344,17 +344,23 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
       configurePermissionBehaviorUser(service, granted: [.subscribe])
 
       let viewModel = SubscribeSeasonViewModel(
-        mediaInfo: MediaInfo(tmdb_id: 7003, title: "可分季订阅", type: "电视剧")
+        mediaInfo: MediaInfo(tmdb_id: 7003, title: "可分季订阅", type: "电视剧"),
+        apiService: service
       )
 
       await SubscribeSeasonContentView.performSeasonPrimaryAction(
         season: try permissionBehaviorSeason(number: 1),
         isSubscribed: false,
-        refreshSubscribedState: { _ in false },
+        refreshSubscribedState: { seasonNumber in
+          guard await viewModel.checkSubscriptionStatus(forceRefresh: true) else { return nil }
+          return viewModel.isSeasonSubscribed(seasonNumber)
+        },
         showUnsubscribeConfirm: { _ in XCTFail("Unsubscribed an unsubscribed season") },
         prepareSubscription: { viewModel.prepareSubscription(seasonNumber: $0) }
       )
 
+      let requests = await PermissionBehaviorURLProtocol.stub.requestCount(method: "GET", path: "/api/v1/subscribe/")
+      XCTAssertEqual(requests, 1)
       XCTAssertEqual(viewModel.sheetSubscribe?.name, "可分季订阅")
       XCTAssertEqual(viewModel.sheetSubscribe?.type, "电视剧")
       XCTAssertEqual(viewModel.sheetSubscribe?.season, 1)
@@ -840,7 +846,9 @@ private actor PermissionBehaviorURLProtocolStub {
 
   func response(for request: URLRequest) async throws -> (HTTPURLResponse, Data) {
     let method = request.httpMethod ?? "GET"
-    let path = request.url?.path ?? ""
+    guard let url = request.url, let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.path else {
+      throw URLError(.badURL)
+    }
     requestCounts["\(method) \(path)", default: 0] += 1
 
     let data: Data
@@ -874,7 +882,7 @@ private actor PermissionBehaviorURLProtocolStub {
     }
 
     let response = HTTPURLResponse(
-      url: request.url!,
+      url: url,
       statusCode: 200,
       httpVersion: nil,
       headerFields: ["Content-Type": "application/json"]

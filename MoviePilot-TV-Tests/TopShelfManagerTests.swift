@@ -14,7 +14,7 @@ final class TopShelfManagerTests: XCTestCase {
     }
     var preparedIDs: [Int] = []
     let manager = TopShelfManager(
-      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] }, fetchRecommendations: { _ in mediaItems },
       fetchDetail: { item in
         preparedIDs.append(item.tmdb_id!)
@@ -29,7 +29,7 @@ final class TopShelfManagerTests: XCTestCase {
     XCTAssertEqual(snapshot.items.count, 6)
     XCTAssertEqual(preparedIDs, Array(1...6))
     // 卡片深链必须带上稳定的账号标识：扩展自己刷新和主 App 写快照用的是同一份派生值。
-    let accountKey = try XCTUnwrap(TopShelfAccountKey.make(from: service.profileKey))
+    let accountKey = try XCTUnwrap(service.session.account?.shelfKey)
     for item in snapshot.items {
       let payload = try XCTUnwrap(TopShelfDeepLink.payload(from: item.displayURL))
       XCTAssertEqual(payload.accountKey, accountKey)
@@ -48,7 +48,7 @@ final class TopShelfManagerTests: XCTestCase {
     let service = makeService(userID: 861)
     var notifications = 0
     let manager = TopShelfManager(
-      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] },
       fetchRecommendations: { _ in
         [self.media(id: 1, title: "卡片", poster: "https://images.local/1.jpg")]
@@ -89,7 +89,7 @@ final class TopShelfManagerTests: XCTestCase {
 
     // 先正常发布一版批次，拿到真实的快照和来源。
     let publishing = TopShelfManager(
-      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] },
       fetchRecommendations: { _ in
         [self.media(id: 1, title: "卡片", poster: "https://images.local/1.jpg")]
@@ -117,7 +117,7 @@ final class TopShelfManagerTests: XCTestCase {
     XCTAssertNotNil(try fixture.store.loadState()?.snapshot)
 
     let closedManager = TopShelfManager(
-      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] },
       fetchRecommendations: { _ in [] },
       fetchDetail: { $0 },
@@ -146,7 +146,7 @@ final class TopShelfManagerTests: XCTestCase {
     let service = makeService(userID: 863)
     var notifications = 0
     let manager = TopShelfManager(
-      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] },
       fetchRecommendations: { _ in
         [self.media(id: 1, title: "卡片", poster: "https://images.local/1.jpg")]
@@ -204,7 +204,7 @@ final class TopShelfManagerTests: XCTestCase {
     var failList = false
     var gate = AsyncRecommendationGate()
     let manager = TopShelfManager(
-      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] },
       fetchRecommendations: { _ in
         if failList { throw TestManagerError.imageFailed }
@@ -258,7 +258,7 @@ final class TopShelfManagerTests: XCTestCase {
     let service = makeService(userID: 839)
     let item = media(id: 42, title: "中文电视剧", poster: "https://images.local/42.jpg")
     let manager = TopShelfManager(
-      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] }, fetchRecommendations: { _ in [item] }, fetchDetail: { $0 },
       fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
       notifyChange: {})
@@ -286,7 +286,7 @@ final class TopShelfManagerTests: XCTestCase {
       backdrop_path: "https://images.local/original/backdrop.jpg")
     var requested: [URL] = []
     let manager = TopShelfManager(
-      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] }, fetchRecommendations: { _ in [media] }, fetchDetail: { $0 },
       fetchImage: { _ in
         XCTFail("已有横图不下载竖版海报")
@@ -324,7 +324,7 @@ final class TopShelfManagerTests: XCTestCase {
     defer { fixture.cleanup() }
     let service = makeService(userID: 821)
     let manager = TopShelfManager(
-      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] },
       fetchRecommendations: { _ in
         [self.media(id: 1, title: "未就绪", poster: "https://images.local/a.jpg")]
@@ -350,7 +350,7 @@ final class TopShelfManagerTests: XCTestCase {
       backdrop_path: "https://images.local/b.jpg"
     )
     let manager = TopShelfManager(
-      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] }, fetchRecommendations: { _ in [item] },
       fetchDetail: { $0 },
       fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
@@ -362,7 +362,7 @@ final class TopShelfManagerTests: XCTestCase {
     )
     let sync = Task { await manager.refreshNow() }
     await gate.waitUntilStarted()
-    service.logout()
+    service.fixtureManager.logout()
     await gate.release([])
     await sync.value
     XCTAssertNil(try fixture.store.loadState()?.snapshot)
@@ -378,7 +378,7 @@ final class TopShelfManagerTests: XCTestCase {
 
     let fixture = try ManagerFixture()
     let service = makeService(userID: 822)
-    service.logout()
+    service.fixtureManager.logout()
     fixture.cleanup()
 
     XCTAssertEqual(UserDefaults.standard.string(forKey: "serverURL"), savedServerURL)
@@ -393,7 +393,7 @@ final class TopShelfManagerTests: XCTestCase {
     let second = media(id: 2, title: "第二部", poster: "https://images.local/2.jpg")
     var notifications = 0
     let manager = TopShelfManager(
-      apiService: service,
+      manager: service.fixtureManager,
       store: fixture.store,
       defaults: fixture.defaults,
       fetchSources: { [] },
@@ -421,7 +421,7 @@ final class TopShelfManagerTests: XCTestCase {
     let service = makeService(userID: 802)
     let gate = AsyncRecommendationGate()
     let manager = TopShelfManager(
-      apiService: service,
+      manager: service.fixtureManager,
       store: fixture.store,
       defaults: fixture.defaults,
       fetchSources: { [] },
@@ -493,7 +493,7 @@ final class TopShelfManagerTests: XCTestCase {
       ))
 
     let manager = TopShelfManager(
-      apiService: service,
+      manager: service.fixtureManager,
       store: fixture.store,
       defaults: fixture.defaults,
       fetchSources: { [] },
@@ -525,7 +525,7 @@ final class TopShelfManagerTests: XCTestCase {
     let missingPoster = media(id: 12, title: "没有海报", poster: nil)
     let valid = media(id: 13, title: "可展示", poster: "https://images.local/13.jpg")
     let manager = TopShelfManager(
-      apiService: service,
+      manager: service.fixtureManager,
       store: fixture.store,
       defaults: fixture.defaults,
       fetchSources: { [] },
@@ -594,7 +594,7 @@ final class TopShelfManagerTests: XCTestCase {
           imageRelativePath: "images/existing.jpg",
           displayURL: try TopShelfDeepLink.url(
             for: TopShelfRoutePayload(
-              sessionID: service.session.imageNamespace, entryOrigin: .recommend,
+              sessionID: service.session.imageNamespace, entryOrigin: .recommend, accountKey: service.session.account?.shelfKey,
               source: "themoviedb",
               mediaID: "808",
               mediaIDPrefix: nil,
@@ -613,7 +613,10 @@ final class TopShelfManagerTests: XCTestCase {
             )
           )
         )
-      ]
+      ],
+      refreshConfiguration: TopShelfRefreshConfiguration(
+        sessionID: service.session.imageNamespace, accountKey: service.session.account?.shelfKey,
+        baseURL: service.baseURL, useImageCache: false, bangumiProxyEnabled: false, bangumiImageDomain: nil)
     )
     try fixture.store.saveState(
       TopShelfSharedState(
@@ -636,7 +639,7 @@ final class TopShelfManagerTests: XCTestCase {
     let service = makeService(userID: 809)
     let gate = AsyncRecommendationGate()
     let manager = TopShelfManager(
-      apiService: service,
+      manager: service.fixtureManager,
       store: fixture.store,
       defaults: fixture.defaults,
       fetchSources: { [] },
@@ -700,7 +703,7 @@ final class TopShelfManagerTests: XCTestCase {
     )
     var notifications = 0
     let manager = TopShelfManager(
-      apiService: service,
+      manager: service.fixtureManager,
       store: failingStore,
       defaults: fixture.defaults,
       fetchSources: { [] },
@@ -748,7 +751,7 @@ final class TopShelfManagerTests: XCTestCase {
     var requests = 0
     let published = expectation(description: "配置就绪后发布")
     let manager = TopShelfManager(
-      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] },
       fetchRecommendations: { _ in
         requests += 1
@@ -785,7 +788,7 @@ final class TopShelfManagerTests: XCTestCase {
     let service = makeService(userID: 813)
     var requestedPaths: [String] = []
     let manager = TopShelfManager(
-      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] },
       fetchRecommendations: { path in
         requestedPaths.append(path)
@@ -812,7 +815,7 @@ final class TopShelfManagerTests: XCTestCase {
       try JSONEncoder().encode(selection), forKey: TopShelfManager.selectionDefaultsKey)
     var failsImage = true
     let manager = TopShelfManager(
-      apiService: makeService(userID: 814), store: fixture.store, defaults: fixture.defaults,
+      manager: makeService(userID: 814).fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { throw TestManagerError.imageFailed },
       fetchRecommendations: { path in
         XCTAssertEqual(path, selection.shelfID)
@@ -839,7 +842,7 @@ final class TopShelfManagerTests: XCTestCase {
     var requests = 0
     let published = expectation(description: "直达完成后恢复同步")
     let manager = TopShelfManager(
-      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] },
       fetchRecommendations: { _ in
         requests += 1
@@ -867,7 +870,7 @@ final class TopShelfManagerTests: XCTestCase {
     fixture.defaults.set(true, forKey: TopShelfManager.selectionDisabledDefaultsKey)
     let source = RecommendSourceDescriptor(name: "新来源", api_path: "plugin/new", type: "榜单")
     let manager = TopShelfManager(
-      apiService: makeService(userID: 816), store: fixture.store, defaults: fixture.defaults,
+      manager: makeService(userID: 816).fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [source] },
       fetchRecommendations: { _ in
         XCTFail("关闭时不能请求海报列表")
@@ -893,7 +896,7 @@ final class TopShelfManagerTests: XCTestCase {
     var storedTokens: [String] = []
     let prepared = expectation(description: "首次配置加载后发布")
     let manager = TopShelfManager(
-      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] },
       fetchRecommendations: { _ in
         [self.media(id: 20, title: "已准备", poster: "http://images.local/20.jpg")]
@@ -914,7 +917,7 @@ final class TopShelfManagerTests: XCTestCase {
     XCTAssertEqual(configuration.sessionID, service.session.imageNamespace)
     XCTAssertTrue(configuration.useImageCache)
     storedTokens.removeAll()
-    service.logout()
+    service.fixtureManager.logout()
     XCTAssertTrue(storedTokens.isEmpty, "session 的 willSet 通知不能把旧 token 再保存回来")
     XCTAssertNil(try fixture.store.loadState()?.refreshConfiguration)
   }
@@ -929,7 +932,7 @@ final class TopShelfManagerTests: XCTestCase {
         #"{"GLOBAL_IMAGE_CACHE":true,"BANGUMI_IMAGE_DOMAIN":"https://old-images.local"}"#.utf8))
     var storedTokens: [String] = []
     let manager = TopShelfManager(
-      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] }, fetchRecommendations: { _ in [] },
       storeToken: { token, _ in
         storedTokens.append(token)
@@ -957,7 +960,7 @@ final class TopShelfManagerTests: XCTestCase {
     let next = TopShelfSelection(shelfID: "recommend/custom", title: "新来源")
     var failNext = true
     let manager = TopShelfManager(
-      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] },
       fetchRecommendations: { path in
         if path == next.shelfID && failNext { throw TestManagerError.imageFailed }
@@ -999,7 +1002,7 @@ final class TopShelfManagerTests: XCTestCase {
     let item = media(id: 1, title: "准备完成", poster: "http://image.local/a.jpg")
     let second = media(id: 2, title: "另一张", poster: "http://image.local/b.jpg")
     let manager = TopShelfManager(
-      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] },
       fetchRecommendations: { _ in
         requests += 1
@@ -1053,7 +1056,7 @@ final class TopShelfManagerTests: XCTestCase {
     var restored = false
     func makeManager() -> TopShelfManager {
       TopShelfManager(
-        apiService: service, store: fixture.store, defaults: fixture.defaults,
+        manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
         fetchSources: { [] },
         fetchRecommendations: { _ in
           if fail { throw TestManagerError.imageFailed }
@@ -1096,7 +1099,7 @@ final class TopShelfManagerTests: XCTestCase {
     let service = makeService(userID: 860)
     service.settings = GlobalSettings(BACKEND_VERSION: "v2.15.6")
     let manager = TopShelfManager(
-      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] },
       fetchRecommendations: { _ in
         XCTFail("v2 后端不应请求主屏推荐")
@@ -1122,7 +1125,7 @@ final class TopShelfManagerTests: XCTestCase {
     let service = makeService(userID: 861)
     service.settings = GlobalSettings(BACKEND_VERSION: "v2.15.6")
     let manager = TopShelfManager(
-      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] },
       fetchRecommendations: { _ in
         XCTFail("本次只验证可用性切换，不应请求主屏推荐")
@@ -1154,7 +1157,7 @@ final class TopShelfManagerTests: XCTestCase {
     let service = makeService(userID: 863)
     service.settings = GlobalSettings(BACKEND_VERSION: "v2.15.6")
     let manager = TopShelfManager(
-      apiService: service, store: fixture.store, defaults: fixture.defaults,
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] },
       fetchRecommendations: { _ in [] },
       fetchDetail: { $0 },
@@ -1192,7 +1195,7 @@ final class TopShelfManagerTests: XCTestCase {
     fixture: ManagerFixture
   ) -> TopShelfManager {
     TopShelfManager(
-      apiService: service,
+      manager: service.fixtureManager,
       store: fixture.store,
       defaults: fixture.defaults,
       fetchSources: { [] },

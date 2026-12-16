@@ -97,8 +97,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 提前触发服务端缓存的图片 URL 函数；不会在 Apple TV 下载或解码图片。
   private let imageWarmURLsProvider: (@MainActor (ItemType) -> [URL])?
 
-  /// 所属会话的图片预热器；未注入时不做预热。
-  private let imageWarmer: MPImageWarmer?
+  /// 图片预热与错误通知都属于创建此列表的客户端。
+  private weak var apiService: APIService?
 
   /// 处理新项目并将其合并到现有项目数组的函数。
   /// 如果添加了新的、唯一的内容，它应该返回 `true`。
@@ -127,22 +127,22 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   ///   - onReset: 一个可选的闭包，用于在“重置”期间运行自定义的状态清除逻辑。
   /// 参数含内部类型，本 App 单模块使用，初始化器保持内部访问级别。
   convenience init(
+    apiService: APIService,
     listID: UUID = UUID(),
     threshold: Int,
     fetcher: @escaping @MainActor (Int) async throws -> [ItemType],
     processor: @escaping @MainActor (inout [ItemType], [ItemType]) -> Bool,
-    imageWarmer: MPImageWarmer? = nil,
     imageWarmURLsProvider: (@MainActor (ItemType) -> [URL])? = nil,
     imageWarmThreshold: Int? = nil,
     preparedFirstPage: [ItemType]? = nil,
     onReset: (() -> Void)? = nil
   ) {
     self.init(
+      apiService: apiService,
       listID: listID,
       threshold: threshold,
       cursorFetcher: { cursor in PaginatedBatch(items: try await fetcher(cursor.page)) },
       processor: processor,
-      imageWarmer: imageWarmer,
       imageWarmURLsProvider: imageWarmURLsProvider,
       imageWarmThreshold: imageWarmThreshold,
       preparedFirstPage: preparedFirstPage,
@@ -155,11 +155,11 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// `total` 缺失时仍按空批次判终。
   /// 注意：`advancePageCursor` / `rewindPageCursor` 只调整页码，不调整偏移，偏移分页不要使用。
   init(
+    apiService: APIService,
     listID: UUID = UUID(),
     threshold: Int,
     cursorFetcher: @escaping @MainActor (PageCursor) async throws -> PaginatedBatch<ItemType>,
     processor: @escaping @MainActor (inout [ItemType], [ItemType]) -> Bool,
-    imageWarmer: MPImageWarmer? = nil,
     imageWarmURLsProvider: (@MainActor (ItemType) -> [URL])? = nil,
     imageWarmThreshold: Int? = nil,
     preparedFirstPage: [ItemType]? = nil,
@@ -170,7 +170,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     self.fetcher = cursorFetcher
     self.processor = processor
     self.imageWarmURLsProvider = imageWarmURLsProvider
-    self.imageWarmer = imageWarmer
+    self.apiService = apiService
     self.imageWarmThreshold = imageWarmThreshold ?? ((threshold + 1) / 2)
     self.onReset = onReset
     if let preparedFirstPage {
@@ -221,8 +221,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
 
           if start < end {
             let urlsToWarm = items[start..<end].flatMap { provider($0) }
-            if !urlsToWarm.isEmpty {
-              _ = await imageWarmer?.warm(urlsToWarm)
+            if !urlsToWarm.isEmpty, let apiService, apiService.isValid {
+              _ = await apiService.imageWarmer.warm(urlsToWarm)
             }
             maxWarmedIndex = end - 1
           }
@@ -531,7 +531,9 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
       } else if consecutiveErrorCount >= maxConsecutiveErrors {
         Logger.error("连续发生 \(consecutiveErrorCount) 次错误，停止后续加载")
         hasMore = false
-        NotificationCenter.default.post(name: .paginatorDidReachErrorLimit, object: nil)
+        if let apiService {
+          NotificationCenter.default.post(name: .paginatorDidReachErrorLimit, object: apiService)
+        }
         // 首次进入错误终态就排一次恢复检查：只对显式开启定时重试的网格生效。
         scheduleCooldownWakeUp()
       }

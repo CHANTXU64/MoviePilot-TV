@@ -24,11 +24,13 @@ class SubscriptionsViewModel: ObservableObject {
 
   var canViewDetails: Bool { apiService.accessPolicy.canViewDetails }
 
-  private let apiService: APIService
+  let apiService: APIService
+  private(set) var subscriptionOrigin: SubscriptionWriteTarget.Origin
   private var cancellables = Set<AnyCancellable>()
 
-  init(apiService: APIService? = nil) {
-    self.apiService = apiService ?? APIService.shared
+  init(apiService: APIService) {
+    self.apiService = apiService
+    subscriptionOrigin = apiService.subscriptionOrigin
 
     // 在其他页面订阅、编辑或取消订阅后立即刷新
     NotificationCenter.default.publisher(for: .subscriptionDidUpdate)
@@ -61,7 +63,9 @@ class SubscriptionsViewModel: ObservableObject {
       return true
     }
     do {
+      let origin = apiService.subscriptionOrigin
       let subs = try await apiService.fetchSubscriptions(forceRefresh: forceRefresh)
+      if forceRefresh { subscriptionOrigin = origin }
       let access = apiService.accessPolicy
       let newMovies = subs.filter { access.canViewMovieSubscriptions && $0.type == "电影" }
         .sorted { ($0.id ?? 0) > ($1.id ?? 0) }
@@ -88,52 +92,60 @@ class SubscriptionsViewModel: ObservableObject {
 
   // MARK: - 订阅操作
 
-  /// 切换订阅状态（运行/停止）
-  func toggleSubscribeStatus(subscribe: Subscribe) async throws -> (
-    success: Bool, message: String?
-  ) {
-    guard apiService.accessPolicy.canSubscribe else { return (false, nil) }
-    guard let id = subscribe.id else { return (false, nil) }
-    let sessionSnapshot = apiService.sessionSnapshot()
-    // 前端逻辑：如果是 'S' (已停止) -> 切换到 'R' (运行)，否则 -> 'S' (停止)
-    let newState = subscribe.state == "S" ? "R" : "S"
-    let result = try await apiService.updateSubscriptionStatus(id: id, state: newState)
-    guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return (false, nil) }
+  /// 补核期间列表可能已刷新，确认框里的编号必须仍指向同一条订阅。
+  private func withSubscription<Result>(
+    _ subscribe: Subscribe, perform: (Int) async throws -> Result
+  ) async throws -> Result? {
+    guard apiService.accessPolicy.canSubscribe,
+      let target = SubscriptionWriteTarget(subscribe, origin: subscriptionOrigin) else { return nil }
+    return try await apiService.withVerifiedSubscription(target, isCurrent: {
+      guard let latest = (movieSubscriptions + tvSubscriptions).first(where: { $0.id == target.id })
+      else { return false }
+      return try target.matches(latest) && episodeTrials.checkedTrialState(of: latest) == nil
+        && episodeTrials.checkedTrialState(of: subscribe) == nil
+    }, perform: perform)
+  }
+
+  private typealias ActionResult = (success: Bool, message: String?)
+
+  private func updateSubscription(
+    _ subscribe: Subscribe, perform: (Int) async throws -> ActionResult
+  ) async throws -> ActionResult {
+    let snapshot = apiService.sessionSnapshot()
+    guard let result = try await withSubscription(subscribe, perform: perform) else { return (false, nil) }
+    try apiService.validateSessionSnapshot(snapshot)
     if result.success {
       await refreshSubscriptions(forceRefresh: true)
+      try apiService.validateSessionSnapshot(snapshot)
       NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
     }
     return result
+  }
+
+  /// 与 Web 一致，停止状态 `S` 恢复为 `R`，其他状态都转为 `S`。
+  /// 按用户看到的状态确定动作，补核期间即使列表刷新也不能把“暂停”反转成“恢复”。
+  func toggleSubscribeStatus(subscribe: Subscribe) async throws -> (
+    success: Bool, message: String?
+  ) {
+    let newState = subscribe.state == "S" ? "R" : "S"
+    return try await updateSubscription(subscribe) { id in
+      try await apiService.updateSubscriptionStatus(id: id, state: newState)
+    }
   }
 
   /// 重置订阅历史
   func resetSubscribe(subscribe: Subscribe) async throws -> (
     success: Bool, message: String?
   ) {
-    guard apiService.accessPolicy.canSubscribe else { return (false, nil) }
-    guard let id = subscribe.id else { return (false, nil) }
-    let sessionSnapshot = apiService.sessionSnapshot()
-    let result = try await apiService.resetSubscription(id: id)
-    guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return (false, nil) }
-    if result.success {
-      await refreshSubscriptions(forceRefresh: true)
-      NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
-    }
-    return result
+    try await updateSubscription(subscribe, perform: apiService.resetSubscription)
   }
 
   /// 立即触发订阅搜索
   func searchSubscribe(subscribe: Subscribe) async throws -> Bool {
-    guard apiService.accessPolicy.canSubscribe else { return false }
-    guard let id = subscribe.id else { return false }
-    let sessionSnapshot = apiService.sessionSnapshot()
-    let success = try await apiService.searchSubscription(id: id)
-    guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return false }
-    if success {
-      await refreshSubscriptions(forceRefresh: true)
-      NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
+    let result = try await updateSubscription(subscribe) { id in
+      (try await apiService.searchSubscription(id: id), nil)
     }
-    return success
+    return result.success
   }
 
   /// 本机发起的试看。订阅卡片据此标「试看」；别的设备留下的试看订阅按普通订阅显示。
@@ -154,10 +166,10 @@ class SubscriptionsViewModel: ObservableObject {
 
   /// 删除订阅
   func deleteSubscribe(subscribe: Subscribe) async throws -> Bool {
-    guard apiService.accessPolicy.canSubscribe else { return false }
-    guard let id = subscribe.id else { return false }
     let sessionSnapshot = apiService.sessionSnapshot()
-    let success = try await apiService.deleteSubscription(id: id)
+    guard let id = subscribe.id,
+      let success = try await withSubscription(subscribe, perform: apiService.deleteSubscription)
+    else { return false }
     guard apiService.isSessionUnchanged(from: sessionSnapshot) else { throw CancellationError() }
 
     let didRefresh = await refreshSubscriptions(forceRefresh: true)

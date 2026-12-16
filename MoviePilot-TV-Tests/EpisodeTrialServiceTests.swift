@@ -44,6 +44,104 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  private func interruptTrialWrite(
+    _ step: String,
+    check: (APIService, EpisodeTrialService, UserDefaults, EpisodeTrialRequest) async throws -> Void
+  ) async throws {
+    backend.hold(step)
+    try await withService { api, service, defaults, request in
+      let manager = try XCTUnwrap(api.sessionManager)
+      let user = try XCTUnwrap(api.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("renewed"))
+      api.authenticationRetryDelaysForTesting = []
+      let start = Task { await service.start(request) }
+      try await waitUntil { backend.isHolding }
+      manager.replaceSession(
+        baseURL: api.baseURL, token: user.access_token, currentUser: user, username: "fixture", password: nil,
+        persist: false, source: .renewal, check: AccountCheck(owner: .unavailable, settings: api.settings))
+      backend.releaseHold()
+      _ = await start.value
+      XCTAssertTrue(manager.current === api)
+      XCTAssertTrue(api.session.ownership.pending)
+      XCTAssertEqual(backend.mutations.last, step)
+      try await check(api, service, defaults, request)
+    }
+  }
+
+  func testRejectedCreateDuringPendingRenewalRetiresOnlyTheRejectedMarker() async throws {
+    backend.rejectCreate()
+    try await interruptTrialWrite("POST subscribe") { api, service, defaults, _ in
+      XCTAssertTrue(service.credentials.isEmpty)
+      service.tearDown()
+      let resumed = EpisodeTrialService(api: api, defaults: defaults, sleep: ScriptedSleeper().sleep) { _, _ in .notOnServer }
+      defer { resumed.tearDown() }
+      XCTAssertTrue(resumed.credentials.isEmpty)
+      XCTAssertEqual(backend.mutations, ["POST subscribe"])
+    }
+  }
+
+  func testRejectedAndRedirectedSearchDuringPendingRenewalNeverReplay() async throws {
+    let step = "POST subscribe/search/81"
+    for redirected in [false, true] {
+      backend.reset()
+      if redirected { backend.redirectSearch(afterQueueing: false) } else { backend.rejectSearch() }
+      try await interruptTrialWrite(step) { api, service, defaults, request in
+        XCTAssertEqual(service.credentials.first?.subscriptionID, 81)
+        service.tearDown()
+        let sleeper = ScriptedSleeper(drive: [.proceed])
+        let resumed = EpisodeTrialService(api: api, defaults: defaults, sleep: sleeper.sleep) { _, _ in .notOnServer }
+        defer { resumed.tearDown() }
+        let stored = try XCTUnwrap(resumed.credentials.first)
+        if redirected {
+          XCTAssertEqual(stored.blockedWrite, .search)
+        } else {
+          XCTAssertEqual(stored.searchRejection, "MoviePilot 拒绝试看补搜")
+        }
+        XCTAssertEqual(sleeper.driveCount, 0)
+        try api.fixtureManager.acceptProbe(
+          from: api, credential: api.session.credentialID, user: api.currentUser,
+          check: AccountCheck(owner: .denied(403), settings: api.settings))
+        resumed.resumeIfVerified()
+        try await waitUntil { sleeper.driveCount >= 2 || resumed.credentials.isEmpty }
+        let result = await resumed.refresh(request)
+        XCTAssertEqual(backend.mutations.filter { $0 == step }.count, 1)
+        if redirected {
+          XCTAssertEqual(resumed.credentials.first?.blockedWrite, .search)
+          XCTAssertFalse(backend.mutations.contains("DELETE subscribe/81"))
+        } else {
+          XCTAssertEqual(backend.mutations.last, "DELETE subscribe/81")
+          XCTAssertEqual(result, .concluded(.searchIncomplete("MoviePilot 拒绝试看补搜")))
+        }
+      }
+    }
+  }
+
+  func testAcceptedReceiptsSurvivePendingRenewalAndResumeWithoutAVisiblePage() async throws {
+    for step in ["POST subscribe", "POST subscribe/search/81"] {
+      backend.reset()
+      backend.omitExecutionStatusOnSearch()
+      try await interruptTrialWrite(step) { api, service, defaults, request in
+        XCTAssertEqual(service.credentials.first?.subscriptionID, 81)
+        let expectedBatch = step == "POST subscribe" ? nil : FakeMoviePilot.batchID
+        XCTAssertEqual(service.credentials.first?.batchID, expectedBatch)
+        service.tearDown()
+        let sleeper = ScriptedSleeper(drive: [.proceed])
+        let resumed = EpisodeTrialService(api: api, defaults: defaults, sleep: sleeper.sleep) { _, _ in .notOnServer }
+        defer { resumed.tearDown() }
+        XCTAssertEqual(resumed.credentials.first?.subscriptionID, 81)
+        XCTAssertEqual(resumed.credentials.first?.batchID, expectedBatch)
+        XCTAssertEqual(sleeper.driveCount, 0)
+        try api.fixtureManager.acceptProbe(
+          from: api, credential: api.session.credentialID, user: api.currentUser,
+          check: AccountCheck(owner: .denied(403), settings: api.settings))
+        resumed.resumeIfVerified()
+        try await waitUntil { sleeper.driveCount >= 2 }
+        XCTAssertEqual(resumed.credentials.first?.batchID, FakeMoviePilot.batchID)
+        XCTAssertEqual(backend.created.count, 1)
+        XCTAssertEqual(backend.searched.count, 1)
+      }
+    }
+  }
+
   func testSearchBatchComesFromTheSearchReplyAlone() async throws {
     // 订阅行上还没有执行状态时，按补搜回复认下这次批次，不再补搜第二次。
     backend.omitExecutionStatusOnSearch()
@@ -1410,7 +1508,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
     try await withService { api, service, defaults, request in
       _ = await service.start(request)
       service.tearDown()
-      let key = "episodeTrial.v2.\(try XCTUnwrap(api.profileKey)).endings"
+      let key = "\(try XCTUnwrap(api.session.account?.trialKey)).endings"
       defaults.set(Data("不是结局".utf8), forKey: key)
 
       let restarted = EpisodeTrialService(api: api, defaults: defaults) { _, _ in .notOnServer }
@@ -2206,7 +2304,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
   func testCredentialsKeepTheirStoredFormatSoOlderVersionsCanStillReadThem() async throws {
     // 下载回执单独存：装回旧版本时凭据照样读得出，进行中的试看订阅还有人收尾。
     try await withService { api, service, defaults, request in
-      let prefix = "episodeTrial.v2.\(try XCTUnwrap(api.profileKey))"
+      let prefix = "\(try XCTUnwrap(api.session.account?.trialKey))"
       _ = await service.start(request)
       let stored = try XCTUnwrap(defaults.data(forKey: prefix + ".credentials"))
       XCTAssertEqual(try JSONDecoder().decode([EpisodeTrialCredential].self, from: stored), service.credentials)
@@ -2874,7 +2972,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       try await withService { api, service, defaults, request in
         _ = await service.start(request)
         XCTAssertNil(service.credentials.first?.batchID)
-        let legacyKey = "episodeTrial.v2.\(try XCTUnwrap(api.profileKey)).credentials"
+        let legacyKey = "\(try XCTUnwrap(api.session.account?.trialKey)).credentials"
         defaults.set(try JSONEncoder().encode(service.credentials), forKey: legacyKey)
         service.tearDown()
 
@@ -3543,7 +3641,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
 
     let api = APIService.isolatedTestingInstance { configuration in
       if FakeMoviePilot.shared.hasRedirect { configuration.timeoutIntervalForResource = 1 }
-      return APIService(sessionConfiguration: configuration)
+      return APIService.testingManager(configuration: configuration).current
     }
     api.episodeTrialDownloadClientsCacheClock = downloadClientsCacheClock
     let token = Token(
@@ -3554,7 +3652,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
     let availability = availability ?? { _, _ in library }
     // 规则按「之前已保存」放进存储再建服务，不经过 saveRule，免得保存触发后台补齐规则。
     if let rule, let profileKey = api.profileKey {
-      defaults.set(try JSONEncoder().encode(rule), forKey: "episodeTrial.v2.\(profileKey).rule")
+      defaults.set(try JSONEncoder().encode(rule), forKey: "\(AccountIdentity(profileKey: profileKey, owner: .unsupported).trialKey).rule")
     }
     let service = EpisodeTrialService(
       api: api, defaults: defaults, now: now, sleep: sleep ?? ScriptedSleeper().sleep,
@@ -3812,6 +3910,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   private var redirectAfterStoring = false
   private var failNextList = false
   private var interruptReconciliation = false
+  private var createRejected = false
   private var searchRejected = false
   private var normalizesWrites = false
   private var failsReadBackAfterWrite = false
@@ -3919,6 +4018,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       redirectAfterStoring = false
       failNextList = false
       interruptReconciliation = false
+      createRejected = false
       searchRejected = false
       normalizesWrites = false
       failsReadBackAfterWrite = false
@@ -3990,6 +4090,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
     }
   }
   func returnSearch303WithoutLocation() { lock.withLock { search303WithoutLocation = true } }
+  func rejectCreate() { lock.withLock { createRejected = true } }
   func rejectSearch() { lock.withLock { searchRejected = true } }
   func normalizeWrites() { lock.withLock { normalizesWrites = true } }
   func failReadBackAfterWrite() { lock.withLock { failsReadBackAfterWrite = true } }
@@ -4342,6 +4443,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
 
   private func create(_ body: [String: Any]) throws -> Any {
     createdBodies.append(body)
+    if createRejected { return ["success": false] }
     if let state = existingOnCreate {
       rows[70] = Self.formalRow(state: state, marker: nil, mediaID: "91")
       return ["success": true, "message": "订阅已存在", "data": ["id": 70]] as [String: Any]

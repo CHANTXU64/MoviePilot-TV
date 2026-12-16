@@ -76,7 +76,7 @@ class TransferHistoryViewModel: ObservableObject {
   // 删除累计计数器：每累计满一页，回退一次分页游标。
   private var pendingDeletionShiftCount: Int = 0
 
-  init(apiService: APIService = .shared) {
+  init(apiService: APIService) {
     self.apiService = apiService
     // 使用局部变量 api 避免在初始化 dataManager 时捕获 self
     let pageSize = self.pageSize
@@ -95,6 +95,7 @@ class TransferHistoryViewModel: ObservableObject {
 
     // 初始化 Paginator
     self.paginator = Paginator<TransferHistory>(
+      apiService: apiService,
       threshold: loadMoreThreshold,
       fetcher: { [weak self] page in
         guard let self else { return [] }
@@ -271,34 +272,30 @@ class TransferHistoryViewModel: ObservableObject {
     isDeleting = true
     defer { isDeleting = false }
 
-    let validation = await validateMutationTargets([item], sourceSession: sourceSession)
-    guard validation == .valid else {
-      mutationRetryMessage = await validationFailureMessage(for: validation)
-      return
-    }
+    await withValidatedTargets([item], from: sourceSession) {
+      do {
+        guard apiService.isSessionUnchanged(from: sourceSession) else {
+          throw CancellationError()
+        }
+        let result = try await apiService.deleteTransferHistory(
+          item: item,
+          deleteSource: deleteSource,
+          deleteDest: deleteDest)
+        guard apiService.isSessionUnchanged(from: sourceSession) else {
+          throw CancellationError()
+        }
 
-    do {
-      guard apiService.isSessionUnchanged(from: sourceSession) else {
-        throw CancellationError()
+        if result.success {
+          markDeleted(id: item.id)
+          pendingDeletionShiftCount += 1
+        } else {
+          errorMessage = result.message ?? "删除失败 (id: \(item.id))"
+        }
+      } catch is CancellationError {
+        return
+      } catch {
+        handle(error: error)
       }
-      let result = try await apiService.deleteTransferHistory(
-        item: item,
-        deleteSource: deleteSource,
-        deleteDest: deleteDest)
-      guard apiService.isSessionUnchanged(from: sourceSession) else {
-        throw CancellationError()
-      }
-
-      if result.success {
-        markDeleted(id: item.id)
-        pendingDeletionShiftCount += 1
-      } else {
-        errorMessage = result.message ?? "删除失败 (id: \(item.id))"
-      }
-    } catch is CancellationError {
-      return
-    } catch {
-      handle(error: error)
     }
   }
 
@@ -371,49 +368,44 @@ class TransferHistoryViewModel: ObservableObject {
       batchDeleteTask = nil
     }
     guard apiService.isSessionUnchanged(from: sourceSession) else { return }
-    var deletedCount = 0
-    var failures: [String] = []
+    await withValidatedTargets(itemsToDelete, from: sourceSession) {
+      var deletedCount = 0
+      var failures: [String] = []
+      for item in itemsToDelete {
+        let id = item.id
+        do {
+          guard apiService.isSessionUnchanged(from: sourceSession) else { return }
+          let result = try await apiService.deleteTransferHistory(
+            item: item,
+            deleteSource: deleteSource,
+            deleteDest: deleteDest)
+          guard apiService.isSessionUnchanged(from: sourceSession) else { return }
 
-    let validation = await validateMutationTargets(
-      itemsToDelete,
-      sourceSession: sourceSession
-    )
-    guard validation == .valid else {
-      mutationRetryMessage = await validationFailureMessage(for: validation)
-      return
-    }
-
-    for item in itemsToDelete {
-      let id = item.id
-      do {
-        guard apiService.isSessionUnchanged(from: sourceSession) else { return }
-        let result = try await apiService.deleteTransferHistory(
-          item: item,
-          deleteSource: deleteSource,
-          deleteDest: deleteDest)
-        guard apiService.isSessionUnchanged(from: sourceSession) else { return }
-
-        if result.success {
-          markDeleted(id: id)
-          deletedCount += 1
-        } else {
-          failures.append(result.message ?? "id: \(id)")
+          if result.success {
+            markDeleted(id: id)
+            deletedCount += 1
+          } else {
+            failures.append(result.message ?? "id: \(id)")
+          }
+        } catch is CancellationError {
+          break
+        } catch is OwnershipUnconfirmed {
+          failures.append("账号归属待核对，已停止删除剩余记录")
+          break
+        } catch {
+          failures.append("id: \(id)，\(error.localizedDescription)")
         }
-      } catch is CancellationError {
-        return
-      } catch {
-        failures.append("id: \(id)，\(error.localizedDescription)")
       }
-    }
 
-    if !failures.isEmpty {
-      errorMessage = "部分记录删除失败：\(failures.joined(separator: "；"))"
-    }
+      if !failures.isEmpty {
+        errorMessage = "部分记录删除失败：\(failures.joined(separator: "；"))"
+      }
 
-    pendingDeletionShiftCount += deletedCount
+      pendingDeletionShiftCount += deletedCount
 
-    if selectedIds.isEmpty {
-      isSelectionMode = false
+      if selectedIds.isEmpty {
+        isSelectionMode = false
+      }
     }
   }
 
@@ -438,6 +430,29 @@ class TransferHistoryViewModel: ObservableObject {
       throw CancellationError()
     }
     return await validationFailureMessage(for: validation)
+  }
+
+  /// 在同一次补核之后获取目标指纹。校验完成到整批提交结束之间不再等下一轮补核。
+  @discardableResult
+  private func withValidatedTargets(
+    _ items: [TransferHistory], from session: APIServiceSessionSnapshot, perform: () async -> Void
+  ) async -> Bool {
+    do {
+      return try await apiService.withVerifiedMutation {
+        let validation = await validateMutationTargets(items, sourceSession: session)
+        guard validation == .valid else {
+          mutationRetryMessage = await validationFailureMessage(for: validation)
+          return false
+        }
+        await perform()
+        return true
+      }
+    } catch is CancellationError {
+      return false
+    } catch {
+      mutationRetryMessage = error.localizedDescription
+      return false
+    }
   }
 
   private func validateMutationTargets(
@@ -789,15 +804,13 @@ class TransferHistoryViewModel: ObservableObject {
 
     isAiRedoing = true
     aiRedoProgressText = "正在确认整理记录…"
-    let validation = await validateMutationTargets(
-      pendingItems,
-      sourceSession: sourceSession
-    )
-    guard validation == .valid else {
-      mutationRetryMessage = await validationFailureMessage(for: validation)
-      isAiRedoing = false
-      return
+    let started = await withValidatedTargets(pendingItems, from: sourceSession) {
+      startAiRedo(pendingIds: pendingIds, useBatchEndpoint: useBatchEndpoint, sourceSession: sourceSession)
     }
+    if !started { isAiRedoing = false }
+  }
+
+  private func startAiRedo(pendingIds: [Int], useBatchEndpoint: Bool, sourceSession: APIServiceSessionSnapshot) {
     for id in pendingIds {
       aiRedoingIds.insert(id)
     }
@@ -805,6 +818,7 @@ class TransferHistoryViewModel: ObservableObject {
 
     aiRedoTask?.cancel()
     aiRedoTask = Task { @MainActor in
+      var acceptedIds: [Int] = []
       do {
         guard apiService.isSessionUnchanged(from: sourceSession) else {
           throw CancellationError()
@@ -819,7 +833,7 @@ class TransferHistoryViewModel: ObservableObject {
           throw CancellationError()
         }
 
-        let acceptedIds = result.acceptedIds
+        acceptedIds = result.acceptedIds
         let rejectedIds = Set(pendingIds).subtracting(acceptedIds)
         for id in rejectedIds {
           self.aiRedoingIds.remove(id)
@@ -876,6 +890,10 @@ class TransferHistoryViewModel: ObservableObject {
           self.aiRedoingIds.remove(id)
         }
         self.isAiRedoing = !self.aiRedoingIds.isEmpty
+        // 换票可以结束旧凭据的进度流。服务端已受理时只刷新当前实例的列表，不重提整理。
+        if !acceptedIds.isEmpty, !Task.isCancelled, apiService.isSessionUnchanged(from: sourceSession) {
+          await refresh()
+        }
         return
       } catch {
         if !Task.isCancelled {

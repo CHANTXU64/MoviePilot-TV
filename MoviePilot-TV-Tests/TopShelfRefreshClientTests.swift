@@ -7,6 +7,8 @@ import XCTest
 
 @MainActor
 final class TopShelfRefreshClientTests: XCTestCase {
+  @MainActor private lazy var fixtureClient = APIService.isolatedTestingInstance()
+
   private var directory: URL!
   private var store: TopShelfSharedStore!
   private var transport: URLSession!
@@ -24,7 +26,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
     transport = URLSession(configuration: config)
     try store.saveState(
       TopShelfSharedState(
-        schemaVersion: 1, activeSessionID: "owner", selection: selection, snapshot: nil,
+        schemaVersion: TopShelfSharedState.currentSchemaVersion, activeSessionID: "owner", selection: selection, snapshot: nil,
         refreshConfiguration: TopShelfRefreshConfiguration(
           sessionID: "owner", accountKey: "0011223344556677", baseURL: "http://shelf.local/mp",
           useImageCache: false, bangumiProxyEnabled: false, bangumiImageDomain: nil)))
@@ -400,7 +402,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
   private func configureImages(cache: Bool, bangumi: Bool = false) throws {
     try store.saveState(
       TopShelfSharedState(
-        schemaVersion: 1, activeSessionID: "owner", selection: selection, snapshot: nil,
+        schemaVersion: TopShelfSharedState.currentSchemaVersion, activeSessionID: "owner", selection: selection, snapshot: nil,
         refreshConfiguration: TopShelfRefreshConfiguration(
           sessionID: "owner", baseURL: "http://shelf.local/mp", useImageCache: cache,
           bangumiProxyEnabled: bangumi, bangumiImageDomain: nil)))
@@ -413,7 +415,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
     exploration.tmdbLanguage = "zh"
     let selection = TopShelfSelection(exploration: exploration)
     try store.saveState(TopShelfSharedState(
-      schemaVersion: 1, activeSessionID: previous.activeSessionID, selection: selection,
+      schemaVersion: TopShelfSharedState.currentSchemaVersion, activeSessionID: previous.activeSessionID, selection: selection,
       snapshot: nil, refreshConfiguration: previous.refreshConfiguration))
     try await refresh()
     let card = try XCTUnwrap(store.loadState()?.snapshot?.items.first)
@@ -507,7 +509,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
     transport = URLSession(configuration: configuration)
     try store.saveState(
       TopShelfSharedState(
-        schemaVersion: 1, activeSessionID: "owner", selection: selection, snapshot: nil,
+        schemaVersion: TopShelfSharedState.currentSchemaVersion, activeSessionID: "owner", selection: selection, snapshot: nil,
         refreshConfiguration: TopShelfRefreshConfiguration(
           sessionID: "owner", accountKey: "0011223344556677", baseURL: "https://shelf.local/mp",
           useImageCache: false, bangumiProxyEnabled: false, bangumiImageDomain: nil)))
@@ -541,7 +543,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
       tmdb_id: 1, source: "custom", media_id: "id+0/中文", title: "卡片0",
       type: "电影+原声", poster_path: "http://image.local/0.jpg")
     let manager = TopShelfManager(
-      apiService: service, store: store, defaults: defaults,
+      manager: service.fixtureManager, store: store, defaults: defaults,
       fetchSources: { [] }, fetchRecommendations: { _ in [media] }, fetchDetail: { $0 },
       fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
       },
@@ -615,7 +617,8 @@ final class TopShelfRefreshClientTests: XCTestCase {
     let window = UIWindow(windowScene: scene)
     let host = UIHostingController(
       rootView: TopShelfSheetHost(owner: owner)
-        .environmentObject(coordinator).environmentObject(NotificationManager()))
+        .environmentObject(fixtureClient)
+        .environmentObject(coordinator).environmentObject(NotificationManager(manager: fixtureClient.fixtureManager)))
     window.rootViewController = host
     window.makeKeyAndVisible()
     defer {
@@ -648,18 +651,19 @@ final class TopShelfRefreshClientTests: XCTestCase {
     async throws
   {
     let oldConfiguration = ImageDownloader.default.sessionConfiguration
-    let oldCacheSetting = APIService.shared.useImageCache
+    let apiService = APIService.detailTestingInstance()
+    let oldCacheSetting = apiService.useImageCache
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [TopShelfMemberImageURLProtocol.self]
     ImageDownloader.default.sessionConfiguration = configuration
-    APIService.shared.useImageCache = false
+    apiService.useImageCache = false
     defer {
       ImageDownloader.default.sessionConfiguration = oldConfiguration
-      APIService.shared.useImageCache = oldCacheSetting
+      apiService.useImageCache = oldCacheSetting
       TopShelfMemberImageURLProtocol.onRequest = nil
     }
     let gate = TopShelfCollectionGate()
-    let coordinator = ImageNavigationCoordinator(apiService: APIService.detailTestingInstance())
+    let coordinator = ImageNavigationCoordinator(apiService: apiService)
     coordinator.setStackForeground(true)
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
@@ -670,8 +674,9 @@ final class TopShelfRefreshClientTests: XCTestCase {
     let host = UIHostingController(
       rootView:
         TopShelfCollectionHost(gate: gate, coordinator: coordinator, media: media)
-        .environmentObject(coordinator).environmentObject(NotificationManager())
-        .environmentObject(MediaActionHandler()))
+        .environmentObject(apiService)
+        .environmentObject(coordinator).environmentObject(NotificationManager(manager: apiService.fixtureManager))
+        .environmentObject(MediaActionHandler(apiService: apiService)))
     window.rootViewController = host
     let premature = expectation(description: "认证前不能请求成员海报")
     premature.isInverted = true
@@ -700,7 +705,8 @@ final class TopShelfRefreshClientTests: XCTestCase {
     let window = UIWindow(windowScene: scene)
     let host = UIHostingController(
       rootView: SubscribeSeasonContentView(viewModel: model)
-        .environmentObject(coordinator).environmentObject(NotificationManager()))
+        .environmentObject(service)
+        .environmentObject(coordinator).environmentObject(NotificationManager(manager: service.fixtureManager)))
     window.rootViewController = host
     window.makeKeyAndVisible()
     defer {
@@ -713,7 +719,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
     try await Task.sleep(for: .milliseconds(500))
     XCTAssertNotNil(host.presentedViewController)
     NotificationCenter.default.post(
-      name: .imageNavigationPresentationWillReset, object: APIService.shared)
+      name: .imageNavigationPresentationWillReset, object: service)
     for _ in 0..<60 {
       if host.presentedViewController == nil { break }
       try await Task.sleep(for: .milliseconds(50))
@@ -725,12 +731,12 @@ final class TopShelfRefreshClientTests: XCTestCase {
   }
 
   func testExternalCancellationDismissesMediaSearchSheetNestedAboveDownload() async throws {
-    let snapshot = SystemSessionServiceSnapshot.capture(service: .shared)
-    defer { snapshot.restore(to: .shared) }
-    APIService.shared.replaceSessionForTesting(
+    let snapshot = SystemSessionServiceSnapshot.capture(service: fixtureClient)
+    defer { snapshot.restore(to: fixtureClient) }
+    fixtureClient.replaceSessionForTesting(
       baseURL: "https://nested-sheet.local", token: nil, currentUser: nil)
     let owner = TopShelfNestedSheetOwner()
-    let host = UIHostingController(rootView: TopShelfNestedSheetHost(owner: owner))
+    let host = UIHostingController(rootView: TopShelfNestedSheetHost(owner: owner).environmentObject(fixtureClient))
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
     let window = UIWindow(windowScene: scene)
@@ -748,7 +754,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
     _ = try await waitForPresentedController(on: outer)
     XCTAssertNotNil(host.presentedViewController?.presentedViewController)
     NotificationCenter.default.post(
-      name: .imageNavigationPresentationWillReset, object: APIService.shared)
+      name: .imageNavigationPresentationWillReset, object: fixtureClient)
     for _ in 0..<60 {
       if host.presentedViewController == nil { break }
       try await Task.sleep(for: .milliseconds(25))
@@ -784,7 +790,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
     service.replaceSessionForTesting(
       baseURL: "http://shelf.local/mp", token: "test", currentUser: token)
     let defaults = UserDefaults(suiteName: "top-shelf-ui-\(UUID())")!
-    let manager = TopShelfManager(apiService: service, store: store, defaults: defaults)
+    let manager = TopShelfManager(manager: service.fixtureManager, store: store, defaults: defaults)
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
     for page: SystemSettingsPage in [
@@ -795,6 +801,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
       let host = UIHostingController(
         rootView:
           SystemView(isSelected: false, apiService: service, initialPage: page)
+          .environmentObject(service)
           .environmentObject(manager).background(Color(white: 0.1))
       )
       window.rootViewController = host
@@ -1001,11 +1008,13 @@ private final class TopShelfCollectionGate: ObservableObject {
 }
 
 private struct TopShelfCollectionHost: View {
+  @EnvironmentObject private var apiService: APIService
   @ObservedObject var gate: TopShelfCollectionGate
   let coordinator: ImageNavigationCoordinator
   let media: MediaInfo
   var body: some View {
     CollectionDetailView(
+      apiService: apiService,
       title: "缓存合集", collectionId: 7,
       imageLifecycle: coordinator.rootLifecycle, allowsRequests: gate.allowsRequests,
       preparedItems: [media]
@@ -1046,12 +1055,13 @@ private final class TopShelfNestedSheetOwner: ObservableObject {
 }
 
 private struct TopShelfNestedSheetHost: View {
+  @EnvironmentObject private var apiService: APIService
   @ObservedObject var owner: TopShelfNestedSheetOwner
   var body: some View {
     Text("底层页面")
       .sheet(isPresented: $owner.outer) {
         // 真实的嵌套：添加下载 Sheet 里的「媒体 ID」行会再弹出媒体搜索 Sheet。
-        AddDownloadSheet(torrent: TorrentInfo(
+        AddDownloadSheet(apiService: apiService, torrent: TorrentInfo(
           site: 1, site_name: "嵌套站点", site_order: 1, title: "待取消下载", description: "",
           enclosure: "https://example.test/nested", page_url: "https://example.test/nested",
           size: 1024, seeders: 1, peers: 0, pubdate: "2026-06-16 10:00:00",
@@ -1059,7 +1069,7 @@ private struct TopShelfNestedSheetHost: View {
           volume_factor: "1x"
         ))
           .sheet(isPresented: $owner.inner) {
-            ManualMediaSearchSheet(source: .themoviedb) { _, _ in }
+            ManualMediaSearchSheet(apiService: apiService, source: .themoviedb) { _, _ in }
           }
       }
   }

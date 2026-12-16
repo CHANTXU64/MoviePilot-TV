@@ -358,7 +358,7 @@ class SearchViewModel: ObservableObject {
       // F-055：准入与实际渲染同源。原先读 TMDB 专属 `profile_path`，
       // 会把「有可渲染 avatar 但无 profile_path」的豆瓣等来源人物当成无图低质结果排除，
       // 而同一人仍会出现在下方人物行（卡片用 source-aware 判定能渲染出图）。
-      let hasNoProfileImage = !personItem.hasUsableProfileImage
+      let hasNoProfileImage = !personItem.hasUsableProfileImage(using: apiService)
       let boost = popularityBoost(source: personItem.source, popularity: pop)
 
       if !(hasNoProfileImage && maxS < 50 && pop < 1) {
@@ -473,7 +473,7 @@ class SearchViewModel: ObservableObject {
   @Published var searchProgress: Double = 0.0
   @Published var resourceErrorMessage: String?
 
-  init(apiService: APIService = .shared) {
+  init(apiService: APIService) {
     self.apiService = apiService
     self.siteFilter = SiteFilterViewModel(apiService: apiService)
     let defaultMediaSearchSource = SystemViewModel.currentDefaultMediaSearchSource(
@@ -890,6 +890,7 @@ class SearchViewModel: ObservableObject {
     // --- Movie Paginator ---
     var movieSeenKeys = Set<String>()
     let newMoviePaginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 7,
       fetcher: { @MainActor [fetcher] _ in
         try await fetcher.fetchMovies()
@@ -900,9 +901,8 @@ class SearchViewModel: ObservableObject {
         currentItems.append(contentsOf: uniqueNewItems)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { item in
-        [item.imageURLs.poster].compactMap(\.self)
+      imageWarmURLsProvider: { [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap(\.self)
       },
       onReset: { @MainActor in movieSeenKeys.removeAll() }
     )
@@ -910,6 +910,7 @@ class SearchViewModel: ObservableObject {
     // --- TV Paginator ---
     var tvSeenKeys = Set<String>()
     let newTvPaginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 7,
       fetcher: { @MainActor [fetcher] _ in
         try await fetcher.fetchTVShows()
@@ -920,9 +921,8 @@ class SearchViewModel: ObservableObject {
         currentItems.append(contentsOf: uniqueNewItems)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { @MainActor item in
-        [item.imageURLs.poster].compactMap { $0 }
+      imageWarmURLsProvider: { @MainActor [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap { $0 }
       },
       onReset: { @MainActor in tvSeenKeys.removeAll() }
     )
@@ -930,6 +930,7 @@ class SearchViewModel: ObservableObject {
     // --- Collection Paginator ---
     var collectionSeenKeys = Set<String>()
     let newCollectionPaginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService] page in
         if let selectedSource,
@@ -949,9 +950,8 @@ class SearchViewModel: ObservableObject {
         currentItems.append(contentsOf: uniqueNewItems)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { @MainActor item in
-        [item.imageURLs.poster].compactMap { $0 }
+      imageWarmURLsProvider: { @MainActor [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap { $0 }
       },
       onReset: { @MainActor in
         collectionSeenKeys.removeAll()
@@ -961,6 +961,7 @@ class SearchViewModel: ObservableObject {
     // --- Person Paginator ---
     var personSeenIDs = Set<String>()
     let newPersonPaginator = Paginator<Person>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService] page in
         if let selectedSource,
@@ -984,9 +985,8 @@ class SearchViewModel: ObservableObject {
         currentItems.append(contentsOf: uniqueNewItems)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { item in
-        [item.imageURLs.profile].compactMap(\.self)
+      imageWarmURLsProvider: { [apiService] item in
+        [item.imageURLs(using: apiService).profile].compactMap(\.self)
       },
       onReset: { @MainActor in personSeenIDs.removeAll() }
     )
@@ -995,6 +995,7 @@ class SearchViewModel: ObservableObject {
     if apiService.accessPolicy.canViewShares {
       var shareSeenKeys = Set<String>()
       newSubscriptionSharePaginator = Paginator<MediaInfo>(
+        apiService: apiService,
         threshold: 10,
         fetcher: { @MainActor [apiService] page in
           let shareItems = try await apiService.searchSubscriptionShares(query: query, page: page)
@@ -1009,9 +1010,8 @@ class SearchViewModel: ObservableObject {
           currentItems.append(contentsOf: uniqueNewItems)
           return true
         },
-        imageWarmer: apiService.imageWarmer,
-        imageWarmURLsProvider: { item in
-          [item.imageURLs.poster].compactMap(\.self)
+        imageWarmURLsProvider: { [apiService] item in
+          [item.imageURLs(using: apiService).poster].compactMap(\.self)
         },
         onReset: { @MainActor in
           shareSeenKeys.removeAll()

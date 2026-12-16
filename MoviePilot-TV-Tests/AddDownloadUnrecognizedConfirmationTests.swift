@@ -419,7 +419,7 @@ final class AddDownloadUnrecognizedConfirmationTests: XCTestCase {
     XCTAssertEqual(viewModel.errorMessage, AddDownloadViewModel.sessionChangedMessage)
   }
 
-  func testTokenRefreshBetweenConfirmAndResendIsNotReplayed() async throws {
+  func testSameInstanceRenewalKeepsDownloadConfirmation() async throws {
     await AddDownloadUnrecognizedStub.shared.reset(responses: [
       Self.requiresConfirmationResponse, Self.successResponse,
     ])
@@ -430,8 +430,7 @@ final class AddDownloadUnrecognizedConfirmationTests: XCTestCase {
     await viewModel.addDownload()
     XCTAssertTrue(viewModel.isShowingUnrecognizedConfirmation)
 
-    // 同账号刷新 token 也会推进会话 epoch：待确认的请求属于上一个会话，不再重发。
-    // 当前快照语义按 epoch 判断，阶段 3a 统一后改成按实例有效性判断。
+    // 确认框绑定这次下载的目标和会话实例。同账号换票仍可确认，切到别人再切回来则不能沿用。
     service.replaceSessionForTesting(
       baseURL: "http://add-download-unrecognized.local",
       token: "refreshed-token",
@@ -441,9 +440,9 @@ final class AddDownloadUnrecognizedConfirmationTests: XCTestCase {
     await viewModel.confirmUnrecognizedDownload()?.value
 
     let count = await AddDownloadUnrecognizedStub.shared.bodyCount
-    XCTAssertEqual(count, 1)
+    XCTAssertEqual(count, 2)
     XCTAssertFalse(viewModel.isShowingUnrecognizedConfirmation)
-    XCTAssertEqual(viewModel.errorMessage, AddDownloadViewModel.sessionChangedMessage)
+    XCTAssertNil(viewModel.errorMessage)
   }
 
   func testConfirmationIsNotReplayedAfterSwitchingAccountAndBack() async throws {
@@ -545,8 +544,9 @@ final class AddDownloadUnrecognizedConfirmationTests: XCTestCase {
       ? [Self.requiresConfirmationResponse, Self.successResponse] : [Self.successResponse]
     await stub.reset(responses: responses + responses, holdingRequest: responses.count)
     let presentation = DownloadSheetPresentation()
+    let client = makeService()
     let host = UIHostingController(rootView: DownloadSheetHost(
-      presentation: presentation, apiService: makeService(), torrent: Self.torrentFixture()))
+      presentation: presentation, apiService: client, torrent: Self.torrentFixture()).environmentObject(client))
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
     let window = UIWindow(windowScene: scene)

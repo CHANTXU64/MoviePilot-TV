@@ -15,8 +15,8 @@ struct AddDownloadSheet: View {
   /// 资源识别结果，只用于展示副标题和季集，与资源卡取值一致。
   private let meta: MetaInfo?
 
-  init(torrent: TorrentInfo, media: MediaInfo? = nil, meta: MetaInfo? = nil) {
-    self.init(apiService: .shared, meta: meta) {
+  init(apiService: APIService, torrent: TorrentInfo, media: MediaInfo? = nil, meta: MetaInfo? = nil) {
+    self.init(apiService: apiService, meta: meta) {
       AddDownloadViewModel(torrent: torrent, media: media, apiService: $0)
     }
   }

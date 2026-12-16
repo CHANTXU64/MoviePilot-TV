@@ -36,7 +36,7 @@ final class EpisodeTrialFilterProvisioner {
       return .skipped
     }
     do {
-      return try await provision()
+      return try await api.withVerifiedMutation { try await provision() }
     } catch is CancellationError {
       return .skipped
     } catch {

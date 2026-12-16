@@ -1,6 +1,14 @@
 import Combine
 import SwiftUI
 
+extension APIService {
+  var navigationResets: AnyPublisher<Notification, Never> {
+    NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: self)
+      .filter { [weak self] _ in self?.isValid == true }
+      .eraseToAnyPublisher()
+  }
+}
+
 extension Notification.Name {
   static let imageNavigationPresentationWillReset = Notification.Name(
     "imageNavigationPresentationWillReset"
@@ -627,7 +635,7 @@ final class ImageNavigationCoordinator: ObservableObject {
   private var cancellables = Set<AnyCancellable>()
 
   init(
-    apiService: APIService = .shared,
+    apiService: APIService,
     mediaPreloader: MediaPreloader? = nil,
     removedLifecycleRetention: Duration = PresentationTransitionRetention.duration,
     tabTransitionImageRetention: Duration = PresentationTransitionRetention.duration,
@@ -645,9 +653,7 @@ final class ImageNavigationCoordinator: ObservableObject {
     rootLifecycle.objectWillChange
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
-    NotificationCenter.default.publisher(
-      for: .imageNavigationPresentationWillReset, object: apiService
-    )
+    apiService.navigationResets
       .sink { [weak self] _ in self?.navigationRevision &+= 1 }
       .store(in: &cancellables)
     if let initialEntry {
@@ -1180,7 +1186,7 @@ final class ImageNavigationCoordinator: ObservableObject {
     navigationRevision &+= 1
 
     if case .media(let media) = entry.route, media.shouldPreloadDetail {
-      let images = media.imageURLs
+      let images = media.imageURLs(using: apiService)
       let entryPoster = entry.loadingPosterURL ?? images.poster
       var posterSources = sourcePosterSources
       var posterURLs = MediaDetailPlaceholderImage.resolveURLs(

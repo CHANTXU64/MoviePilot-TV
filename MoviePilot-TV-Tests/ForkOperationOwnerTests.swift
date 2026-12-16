@@ -166,6 +166,31 @@ final class ForkOperationOwnerTests: XCTestCase {
     XCTAssertEqual(ForkSubscribeSheet.fullTextBlocks(for: empty), [])
   }
 
+  func testDismissedForkStillAcceptsSentReceiptWithoutOpeningEditorOrReposting() async throws {
+    try await withForkOperationOwnerBackend { service in
+      configureForkOwnerUser(service)
+      let gate = ForkOperationOwnerAsyncGate()
+      await ForkOperationOwnerURLProtocol.stub.setForkResponses([.success(id: 7001, gate: gate)])
+      let handler = SubscriptionHandler(apiService: service)
+      let share = try ForkOperationOwnerFixtures.share(id: 88)
+      handler.forkSheetRequest = share
+      let fork = Task { await handler.fork(share: share) }
+      try await forkOperationOwnerWaitUntil("Fork 已经提交") {
+        await ForkOperationOwnerURLProtocol.stub.totalForkPostCount() == 1
+      }
+      handler.forkSheetRequest = nil
+      await gate.open()
+      let late = await fork.value
+      XCTAssertNil(late)
+      XCTAssertNil(handler.forkErrorMessage)
+      handler.forkSheetRequest = share
+      let retried = await handler.fork(share: share)
+      XCTAssertEqual(retried, 7001)
+      let posts = await ForkOperationOwnerURLProtocol.stub.totalForkPostCount()
+      XCTAssertEqual(posts, 1)
+    }
+  }
+
   func testForkGetFailureRetriesGetOnlyWithoutDuplicatePost() async throws {
     try await withForkOperationOwnerBackend { service in
       configureForkOwnerUser(service)

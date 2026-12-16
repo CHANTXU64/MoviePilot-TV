@@ -2,25 +2,27 @@ import SwiftUI
 
 struct ContentView: View {
   @StateObject private var viewModel: ContentViewModel
-  private var memoryOptimization = MemoryOptimizationSettings()
   @Environment(\.scenePhase) private var scenePhase
   @EnvironmentObject private var topShelfNavigationRouter: TopShelfNavigationRouter
   @EnvironmentObject private var topShelfManager: TopShelfManager
   @EnvironmentObject private var notificationManager: NotificationManager
 
-  init(viewModel: @autoclosure @escaping () -> ContentViewModel = ContentViewModel()) {
+  init(viewModel: @autoclosure @escaping () -> ContentViewModel) {
     _viewModel = StateObject(wrappedValue: viewModel())
   }
 
   var body: some View {
     ZStack {
       if viewModel.canPresentContent {
-        MainContentView(viewModel: viewModel)
-          .id(viewModel.sessionUIIdentity)
+        let client = viewModel.sessionManager.current
+        MainContentView(viewModel: viewModel, apiService: client)
+          .environmentObject(client)
+          .environmentObject(notificationManager.sender(for: client))
+          .id(viewModel.sessionInstanceID)
       } else if viewModel.isPreparingStartupSession {
         ProgressView("正在准备会话…")
       } else {
-        LoginView()
+        LoginView(manager: viewModel.sessionManager)
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -39,9 +41,9 @@ struct ContentView: View {
       guard scenePhase == .active else { return }
       await KingfisherCachePolicy.runDiskCacheMaintenance()
     }
-    .onChange(of: memoryOptimization.isEnabled, initial: true) { _, enabled in
-      KingfisherCachePolicy.apply(memoryOptimizationEnabled: enabled)
-      DetailBackdropReturnPolicy.waitsForRemovedPageBackdrop = enabled
+    .background {
+      SessionMemoryPolicy(apiService: viewModel.sessionManager.current)
+        .id(viewModel.sessionInstanceID)
     }
     .onOpenURL { url in
       // 深链常在 App 尚未激活时到达；立即交接，让 TabView 首次挂载即停在目标 Tab，避免弹回媒体库。
@@ -186,9 +188,17 @@ struct SessionAlerts: ViewModifier {
 }
 
 struct MainContentView: View {
+  private let apiService: APIService
   @ObservedObject var viewModel: ContentViewModel
   private var initialTopShelfRoute: PendingTopShelfRoute? { viewModel.topShelfRoute }
-  @State private var mediaActionHandler = MediaActionHandler()
+  @State private var mediaActionHandler: MediaActionHandler
+
+  init(viewModel: ContentViewModel, apiService: APIService) {
+    self.viewModel = viewModel
+    self.apiService = apiService
+    _mediaActionHandler = State(initialValue: MediaActionHandler(apiService: apiService))
+  }
+
   @State private var checkTask: Task<Void, Never>?
   @Environment(\.scenePhase) private var scenePhase
 
@@ -198,12 +208,12 @@ struct MainContentView: View {
   var body: some View {
     TabView(selection: $viewModel.selectedTab) {
       Tab("媒体库", systemImage: AppSymbol.tabHome, value: ContentViewModel.Tab.home) {
-        if allowsRequests { HomeView(isSelected: selectedTab == .home) }
+        if allowsRequests { HomeView(apiService: apiService, isSelected: selectedTab == .home) }
       }
 
       if viewModel.visibleTabs.contains(.subscriptions) {
         Tab("订阅", systemImage: AppSymbol.tabSubscriptions, value: ContentViewModel.Tab.subscriptions) {
-          if allowsRequests { SubscriptionsView(isSelected: selectedTab == .subscriptions) }
+          if allowsRequests { SubscriptionsView(apiService: apiService, isSelected: selectedTab == .subscriptions) }
         }
       }
 
@@ -230,17 +240,17 @@ struct MainContentView: View {
       }
       if viewModel.visibleTabs.contains(.search) {
         Tab("搜索", systemImage: AppSymbol.search, value: ContentViewModel.Tab.search) {
-          if allowsRequests { SearchView(isSelected: selectedTab == .search) }
+          if allowsRequests { SearchView(apiService: apiService, isSelected: selectedTab == .search) }
         }
       }
       if viewModel.visibleTabs.contains(.status) {
         Tab("状态", systemImage: AppSymbol.tabStatus, value: ContentViewModel.Tab.status) {
-          if allowsRequests { StatusView(isSelected: selectedTab == .status) }
+          if allowsRequests { StatusView(apiService: apiService, isSelected: selectedTab == .status) }
         }
       }
       Tab("设置", systemImage: AppSymbol.tabSettings, value: ContentViewModel.Tab.system) {
         if allowsRequests {
-          SystemView(isSelected: selectedTab == .system, pendingPage: $viewModel.pendingSettingsPage)
+          SystemView(isSelected: selectedTab == .system, apiService: apiService, pendingPage: $viewModel.pendingSettingsPage)
         }
       }
     }
@@ -248,7 +258,7 @@ struct MainContentView: View {
     .onChange(of: initialTopShelfRoute?.id) { _, id in
       if id != nil {
         mediaActionHandler.cancelPresentation()
-        mediaActionHandler = MediaActionHandler()
+        mediaActionHandler = MediaActionHandler(apiService: apiService)
       }
     }
     .onChange(of: selectedTab) { _, tab in
@@ -257,16 +267,31 @@ struct MainContentView: View {
       checkTask = Task {
         try? await Task.sleep(for: .seconds(5))
         guard !Task.isCancelled, allowsRequests else { return }
-        APIService.shared.validateTokenSilently()
+        apiService.validateTokenSilently()
       }
     }
     .onChange(of: scenePhase) { _, phase in
-      if phase == .active, allowsRequests { APIService.shared.validateTokenSilently() }
+      if phase == .active, allowsRequests { apiService.validateTokenSilently() }
     }
     .onDisappear { checkTask?.cancel() }
     .mediaActionAlerts()
-    .playbackPresentation(APIService.shared.sessionScope.playbackCoordinator)
+    .playbackPresentation(apiService.sessionScope.playbackCoordinator)
     .environmentObject(mediaActionHandler)
   }
 
+}
+
+/// 只重绑依赖当前权限、版本的内存策略，根视图的启动任务不随实例重启。
+private struct SessionMemoryPolicy: View {
+  @ObservedObject var apiService: APIService
+  private var settings = MemoryOptimizationSettings()
+
+  var body: some View {
+    Color.clear
+      .allowsHitTesting(false)
+      .onChange(of: settings.isEnabled(using: apiService), initial: true) { _, enabled in
+        KingfisherCachePolicy.apply(memoryOptimizationEnabled: enabled)
+        DetailBackdropReturnPolicy.waitsForRemovedPageBackdrop = enabled
+      }
+  }
 }

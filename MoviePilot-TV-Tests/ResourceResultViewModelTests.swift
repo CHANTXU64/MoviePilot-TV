@@ -739,7 +739,7 @@ final class ResourceResultViewModelTests: XCTestCase {
   /// 候选登录在途时搜索流被取消：不能降级重搜，也不能把系统取消文案写成搜索失败。
   func testCancelledStreamDoesNotFallBackOrShowSystemCancellationError() async throws {
     let service = APIService.isolatedTestingInstance {
-      CancelledStreamResourceService(sessionConfiguration: $0)
+      APIService.testingManager(configuration: $0, type: CancelledStreamResourceService.self).current
     } as! CancelledStreamResourceService
     let snapshot = ResourceResultViewModelServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
@@ -770,7 +770,7 @@ final class ResourceResultViewModelTests: XCTestCase {
   /// 空流先降级、降级请求又被取消：不能把系统取消文案写成搜索失败。
   func testCancelledFallbackDoesNotWriteSystemCancellationError() async throws {
     let service = APIService.isolatedTestingInstance {
-      FallbackCancelledResourceService(sessionConfiguration: $0)
+      APIService.testingManager(configuration: $0, type: FallbackCancelledResourceService.self).current
     } as! FallbackCancelledResourceService
     let snapshot = ResourceResultViewModelServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }

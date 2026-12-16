@@ -370,7 +370,7 @@ enum TVAPIContractCatalog {
 
   static func operations(backendVersion: String?) -> [TVAPIOperation] {
     var items: [TVAPIOperation] = []
-    items.append(contentsOf: sessionOperations)
+    items.append(contentsOf: sessionOperations(backendVersion: backendVersion))
     items.append(contentsOf: systemOperations)
     items.append(contentsOf: dashboardOperations)
     items.append(contentsOf: mediaOperations)
@@ -424,8 +424,8 @@ enum TVAPIContractCatalog {
   private static let sideEffect = TVAPITestCoverage.liveSideEffect
   private static let mutationUnit: TVAPITestCoverage = [.urlProtocol, .unitDecoding]
 
-  private static var sessionOperations: [TVAPIOperation] {
-    [
+  private static func sessionOperations(backendVersion: String?) -> [TVAPIOperation] {
+    var operations = [
       TVAPIOperationBuilder.mutation(
         "POST",
         "/login/access-token",
@@ -453,6 +453,16 @@ enum TVAPIContractCatalog {
         coverage: [.liveReadOnly, .urlProtocol]
       ),
     ]
+    // 登录时归属和版本并行探测，旧版后端缺少该接口是预期行为。
+    if BackendVersionGate.isAvailable(since: "v3.2.0", backendVersion: backendVersion) {
+      operations.append(
+        TVAPIOperationBuilder.get(
+          "/widget/context",
+          requiredResponse: [TVAPIFields.field("owner", .string, required: true)],
+          coverage: protocolOnly
+        ))
+    }
+    return operations
   }
 
   private static var systemOperations: [TVAPIOperation] {

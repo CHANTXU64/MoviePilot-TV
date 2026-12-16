@@ -21,16 +21,17 @@
 
 | 问题 | 已有机制 |
 | --- | --- |
-| 单个 API 请求的会话归属 | `APIService` 请求 lease：发起时冻结会话，返回前校验 epoch，切会话时旧 runtime 整体取消 |
+| 取得会话客户端 | App 根节点创建 `SessionManager`。跨会话的根对象持有管理器，主界面按 `instanceID` 注入所属 `APIService`。ViewModel、服务和延迟任务显式接收该实例，叶子视图可从环境读取，独立挂载的视图须重新注入。旧任务不得回查当前客户端 |
+| 单个 API 请求的会话归属 | `APIService` 请求 lease 冻结发起实例的凭据和传输。换实例时旧客户端失效，换票时旧传输自然结束，认证挑战、Cookie 和读取结果按发起凭据处理，已发出的写入按原约定接收回执 |
 | 跨多个 `await` 后发布页面状态 | `sessionSnapshot()` / `isSessionUnchanged(from:)`，在发布点校验；冻结会话的失效通知复用 `sessionInvalidationPublisher(for:)`（§1） |
 | 同 key 缓存、在途请求合并、latest-wins | 见 §3 |
 | 分页加载、取消与重启 | `Paginator` |
 | 搜索流的运行代际与发布门禁 | `SearchRunGate`：每次运行冻结会话；被取代、结束、切会话、撤权或任务取消后旧运行不再发布 |
 | 页面图片与导航栈生命周期 | `ImageNavigationCoordinator`、`PageImageLifecycle`、`PageManagedImage` |
 | 详情预载的 owner 计数 | `MediaPreloader.acquireNavigation` / `releaseNavigation` |
-| 会话内共享的协作对象与接口缓存 | `SessionScope`：`APIService` 按 `uiIdentity` 持有，同账号刷新沿用、换账号或登出时同步拆除；作用域内的对象不再各自监听会话变化自清 |
+| 会话内共享的协作对象与接口缓存 | `SessionScope` 随所属 `APIService` 存活，换票保留作用域并清接口缓存，换实例时同步拆除。试看按账号归属分区，待核对时暂停自动推进 |
 | 播放内的跨阶段请求与发布 | 协调器、连接池和单集解析共用 `PlaybackScope`。拆除时立即收回 API 访问，重试、异步读取和结果发布沿用发起作用域 |
-| 会话切换后的界面重建 | `ContentView` 以 `sessionUIIdentity` 作为 TabView 身份 |
+| 会话切换后的界面重建 | `ContentView` 以当前客户端的 `instanceID` 作为主界面身份。同实例换票保持导航，换实例重建 |
 | 用户可见失败与日志 | `NotificationManager`、`Logger`（§8） |
 | 按后端版本开放新行为、提示新副作用 | `BackendVersionGate`：`isAvailable(since:)` 读不出版本时不开放，`mayHaveSideEffect(since:)` 读不出时照常提示；起始版本登记在使用处（§7） |
 | 焦点从相邻行移进来时改落点 | `FocusRedirector`：一直占 1pt、只切换 `isEnabled`；焦点已在目标控件组里时关掉（§6） |
@@ -52,12 +53,12 @@
 ### 规则
 
 - 跨 `await` 的请求必须在启动前冻结会话、请求代际和业务目标，并在每个可见状态发布前复核。
-- session epoch 必须单调。A→B→A 不能只靠 base URL、用户名或权限集合相等来判定“还是原会话”。
+- 会话快照只判断实例有效性。A→B→A 也必须是三个不同实例。凭据版本只用于凭据相关判断，持久化 revision 与实例身份独立。
 - 父 ViewModel 的最终 gate 不能代替子 Paginator、子 ViewModel、error、loading 或缓存写入点的就地 gate。
 - 取消必须传播到后续阶段。宽 `catch` 不得吞掉取消后继续启动下一轮请求或发布 ready。
 - 重登、切换服务器或权限变化后，必须重验权限与当前身份；不得复用旧会话的 settings、profile 或长期页面快照。
 - 会话身份变化会整棵替换导航栈、页面 owner 与缓存命名空间：正在交接的外部入口必须在同一次发布里撤销或按新会话重建。只保留路由会让交接等一个已经不存在的栈，看门狗和后续同步一起卡死。
-- 自动重登、原请求重试和多阶段 mutation 必须沿用发起 owner；不能拿新账号凭据续跑旧动作。辅助徽章/探测请求是否允许触发重登或登出须在调用点明确，不能继承不合适的默认副作用。
+- 自动重登、原请求重试和多阶段 mutation 必须沿用发起实例，延迟闭包不得重新取当前客户端。用户写入前核对原账号归属，待核对时暂停后台写入与主屏发布，首次核实不能认领旧操作。辅助徽章/探测请求是否允许触发重登或登出须在调用点明确，不能继承不合适的默认副作用。
 - 持久化凭据必须属于同一 session revision，明确 Keychain、既有 fallback 与登出标记的读取权威；区分不存在和读取失败，删除失败不得让旧会话在重启后复活。
 - 普通权限按已知键验证合法 Bool；坏项不能拖垮其他合法权限，也不能被宽松转成授权。未知能力不是“已启用”。
 

@@ -45,7 +45,7 @@ final class TopShelfExploreTests: XCTestCase {
 
   private func manager() -> TopShelfManager {
     TopShelfManager(
-      apiService: service, store: store, defaults: defaults,
+      manager: service.fixtureManager, store: store, defaults: defaults,
       storeToken: { _, _ in true }, notifyChange: {})
   }
 

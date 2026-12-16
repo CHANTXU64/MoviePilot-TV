@@ -584,6 +584,13 @@ nonisolated struct EpisodeTrialCredential: Codable, Equatable, Sendable {
   var cancelRequested = false
   /// 重试也不会变的失败的说明。记下后不再推进，只停掉搜索、核对后删掉订阅，结局显示这段说明。
   var failure: String?
+  /// 补搜已明确被拒绝，只剩清理临时订阅。即使重启也不能重新补搜。
+  var searchRejection: String?
+
+  var failureEnding: EpisodeTrialEnding? {
+    if let searchRejection { return .searchIncomplete(searchRejection) }
+    return failure.map(EpisodeTrialEnding.failed)
+  }
 }
 
 nonisolated enum EpisodeTrialTemporarySubscription {

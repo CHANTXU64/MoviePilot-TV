@@ -2,15 +2,20 @@ import SwiftUI
 
 struct SearchView: View {
   private let isSelected: Bool
-  @StateObject private var viewModel = SearchViewModel()
-  @StateObject private var mediaSources = MediaSourceOptionsModel()
-  @ObservedObject private var apiService = APIService.shared
-  @StateObject private var navigationCoordinator = ImageNavigationCoordinator()
-  @State private var subscriptionHandler = SubscriptionHandler()
+  @StateObject private var viewModel: SearchViewModel
+  @StateObject private var mediaSources: MediaSourceOptionsModel
+  @ObservedObject private var apiService: APIService
+  @StateObject private var navigationCoordinator: ImageNavigationCoordinator
+  @State private var subscriptionHandler: SubscriptionHandler
   @Environment(\.scenePhase) private var scenePhase
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
 
-  init(isSelected: Bool = true) {
+  init(apiService: APIService, isSelected: Bool = true) {
+    self.apiService = apiService
+    _viewModel = StateObject(wrappedValue: SearchViewModel(apiService: apiService))
+    _mediaSources = StateObject(wrappedValue: MediaSourceOptionsModel(apiService: apiService))
+    _navigationCoordinator = StateObject(wrappedValue: ImageNavigationCoordinator(apiService: apiService))
+    _subscriptionHandler = State(initialValue: SubscriptionHandler(apiService: apiService))
     self.isSelected = isSelected
   }
 
@@ -205,7 +210,7 @@ struct SearchView: View {
               imageLifecycle: navigationCoordinator.rootLifecycle,
               header: { searchHeader },
               onShareTapped: { share in
-                guard APIService.shared.accessPolicy.canViewShares else { return }
+                guard apiService.accessPolicy.canViewShares else { return }
                 subscriptionHandler.forkSheetRequest = share
               }
             )
@@ -215,9 +220,9 @@ struct SearchView: View {
       .navigationDestination(for: ImageNavigationEntry.self) { entry in
         ImageNavigationDestination(entry: entry)
       }
-      .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: APIService.shared)) { _ in
+      .onReceive(apiService.navigationResets) { _ in
         subscriptionHandler.cancelPresentation()
-        subscriptionHandler = SubscriptionHandler()
+        subscriptionHandler = SubscriptionHandler(apiService: apiService)
       }
       .mediaSubscriptionAlerts(using: subscriptionHandler)
 
@@ -416,6 +421,7 @@ struct UnifiedSearchResult<Header: View>: View {
 
 // MARK: - 媒体/系列结果行
 private struct ResultRow: View {
+  @EnvironmentObject private var apiService: APIService
   private var memoryOptimization = MemoryOptimizationSettings()
   let title: String
   let rowId: String
@@ -451,8 +457,8 @@ private struct ResultRow: View {
             let item = entry.element
             MediaCard(
               title: item.cleanedTitle ?? "",
-              posterUrl: item.imageURLs.poster,
-              posterFallbackUrl: item.imageURLs.posterFallback,
+              posterUrl: item.imageURLs(using: apiService).poster,
+              posterFallbackUrl: item.imageURLs(using: apiService).posterFallback,
               typeText: item.displayTypeText,
               ratingText: item.vote_average.map { String(format: "%.1f", $0) },
               bottomLeftText: nil,
@@ -466,7 +472,7 @@ private struct ResultRow: View {
                     items.firstIndex(where: { $0.id == id })
                   },
                   cardKind: .media,
-                  usesFocusWindow: memoryOptimization.isEnabled
+                  usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
                 ),
               action: {
                 if let share = item.subscribeShare {
@@ -479,7 +485,7 @@ private struct ResultRow: View {
                       item,
                       in: navigationCoordinator,
                       sourceToken: sourceToken,
-                      loadingPosterURL: item.imageURLs.poster
+                      loadingPosterURL: item.imageURLs(using: apiService).poster
                     )
                   }
                 }
@@ -514,14 +520,14 @@ private struct ResultRow: View {
           preloadDebounceTask?.cancel()
           if let newId = newId, let item = items.first(where: { $0.id == newId }) {
             imageAnchorId = newId
-            APIService.shared.mediaPreloader.focusDidMove(to: newId, stackID: navigationCoordinator.id)
+            apiService.mediaPreloader.focusDidMove(to: newId, stackID: navigationCoordinator.id)
             // 只有带 collection_id 的合集走 CollectionDetailView，不预加载普通详情。
             // collection-like type 但缺少 collection_id 时仍按普通媒体处理，和 Web 保持一致。
             if item.shouldPreloadDetail {
               preloadDebounceTask = Task {
                 try? await Task.sleep(for: .milliseconds(300))
                 guard !Task.isCancelled else { return }
-                APIService.shared.mediaPreloader.preloadFocusedCandidateIfNeeded(
+                apiService.mediaPreloader.preloadFocusedCandidateIfNeeded(
                   for: item,
                   stackID: navigationCoordinator.id
                 )
@@ -542,6 +548,7 @@ private struct ResultRow: View {
 
 // MARK: - 人物结果行
 private struct PersonResultRow: View {
+  @EnvironmentObject private var apiService: APIService
   private var memoryOptimization = MemoryOptimizationSettings()
   let title: String
   let rowId: String
@@ -580,7 +587,7 @@ private struct PersonResultRow: View {
                     items.firstIndex(where: { $0.id == id })
                   },
                   cardKind: .person,
-                  usesFocusWindow: memoryOptimization.isEnabled
+                  usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
                 )
             ) {
               navigationCoordinator.push(item)
@@ -617,7 +624,7 @@ private struct PersonResultRow: View {
         .onChange(of: focusedItemId) { _, newId in
           if let newId = newId {
             imageAnchorId = newId
-            APIService.shared.mediaPreloader.focusDidMove(
+            apiService.mediaPreloader.focusDidMove(
               to: "person:\(newId)",
               stackID: navigationCoordinator.id
             )
@@ -635,6 +642,7 @@ private struct PersonResultRow: View {
 
 // MARK: - 最佳结果行
 private struct BestResultRow: View {
+  @EnvironmentObject private var apiService: APIService
   private var memoryOptimization = MemoryOptimizationSettings()
   let title: String
   let items: [BestResultItem]
@@ -678,7 +686,7 @@ private struct BestResultRow: View {
                   items.firstIndex(where: { $0.id == id })
                 },
                 cardKind: .media,
-                usesFocusWindow: memoryOptimization.isEnabled
+                usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
               )
             switch item {
             case .media(let media):
@@ -687,8 +695,8 @@ private struct BestResultRow: View {
               BestResultCard(
                 title: media.cleanedTitle ?? "",
                 type: media.displayTypeText,
-                posterUrl: media.imageURLs.poster,
-                posterFallbackUrl: media.imageURLs.posterFallback,
+                posterUrl: media.imageURLs(using: apiService).poster,
+                posterFallbackUrl: media.imageURLs(using: apiService).posterFallback,
                 subtitle: subtitle,
                 loadsImage: loadsImage,
                 action: {
@@ -702,7 +710,7 @@ private struct BestResultRow: View {
                         media,
                         in: navigationCoordinator,
                         sourceToken: sourceToken,
-                        loadingPosterURL: media.imageURLs.poster
+                        loadingPosterURL: media.imageURLs(using: apiService).poster
                       )
                     }
                   }
@@ -724,7 +732,7 @@ private struct BestResultRow: View {
               BestResultCard(
                 title: person.name ?? "未知",
                 type: "人物",
-                posterUrl: person.imageURLs.profile,
+                posterUrl: person.imageURLs(using: apiService).profile,
                 subtitle: subtitle,
                 loadsImage: loadsImage,
                 action: { navigationCoordinator.push(person) }
@@ -753,20 +761,20 @@ private struct BestResultRow: View {
           imageAnchorId = newId
           // 仅对媒体类型预加载，人物类型走 PersonDetailView，不需要 MediaPreloader
           if case .media(let media) = item, media.shouldPreloadDetail {
-            APIService.shared.mediaPreloader.focusDidMove(
+            apiService.mediaPreloader.focusDidMove(
               to: media.id,
               stackID: navigationCoordinator.id
             )
             preloadDebounceTask = Task {
               try? await Task.sleep(for: .milliseconds(300))
               guard !Task.isCancelled else { return }
-              APIService.shared.mediaPreloader.preloadFocusedCandidateIfNeeded(
+              apiService.mediaPreloader.preloadFocusedCandidateIfNeeded(
                 for: media,
                 stackID: navigationCoordinator.id
               )
             }
           } else {
-            APIService.shared.mediaPreloader.focusDidMove(
+            apiService.mediaPreloader.focusDidMove(
               to: newId,
               stackID: navigationCoordinator.id
             )

@@ -9,7 +9,12 @@ import SwiftUI
 /// 关闭交给 Menu 键或「关闭」按钮，不放「取消」；关闭时由打开它的页面收尾（见 `SubtitleResultView`）。
 struct SubtitleDownloadSheet: View {
   @ObservedObject var viewModel: SubtitleDownloadViewModel
-  @StateObject private var sources = MediaSourceOptionsModel()
+  @StateObject private var sources: MediaSourceOptionsModel
+
+  init(viewModel: SubtitleDownloadViewModel) {
+    self.viewModel = viewModel
+    _sources = StateObject(wrappedValue: MediaSourceOptionsModel(apiService: viewModel.apiService))
+  }
   @FocusState private var isConfirmFocused: Bool
   /// 成功态的「关闭」按钮单独管焦点：原来的「下载」按钮已经不在，复用同一个绑定不一定能把焦点挪过去。
   @FocusState private var isCompletionFocused: Bool

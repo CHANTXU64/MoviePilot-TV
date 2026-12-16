@@ -3,6 +3,8 @@ import XCTest
 @testable import MoviePilot_TV
 
 final class TMDBDetailPreloadTests: XCTestCase {
+  @MainActor private lazy var fixtureClient = APIService.isolatedTestingInstance()
+
   private let settingKey = "preloadTMDBDetails"
 
   @MainActor
@@ -17,7 +19,7 @@ final class TMDBDetailPreloadTests: XCTestCase {
     }
 
     UserDefaults.standard.removeObject(forKey: settingKey)
-    let viewModel = SystemViewModel()
+    let viewModel = SystemViewModel(apiService: fixtureClient)
 
     XCTAssertTrue(viewModel.preloadTMDBDetails)
     XCTAssertTrue(SystemViewModel.shouldPreloadTMDBDetails)
@@ -36,17 +38,17 @@ final class TMDBDetailPreloadTests: XCTestCase {
       backdrop_path: "https://example.com/douban-backdrop.jpg"
     )
 
-    let target = await MediaActionHandler().getTMDBJumpTarget(for: source, targetTmdbId: 101)
+    let target = await MediaActionHandler(apiService: fixtureClient).getTMDBJumpTarget(for: source, targetTmdbId: 101)
     let resolvedTarget = try XCTUnwrap(target)
     let entry = ImageNavigationEntry(
       route: .media(resolvedTarget),
-      loadingPosterURL: source.imageURLs.poster
+      loadingPosterURL: source.imageURLs(using: fixtureClient).poster
     )
 
     XCTAssertEqual(resolvedTarget.tmdb_id, 101)
     XCTAssertNil(resolvedTarget.poster_path)
     XCTAssertNil(resolvedTarget.backdrop_path)
-    XCTAssertEqual(entry.loadingPosterURL, source.imageURLs.poster)
+    XCTAssertEqual(entry.loadingPosterURL, source.imageURLs(using: fixtureClient).poster)
   }
 
   /// 来源季直用规则：确认季优先；整剧关系下，来源明确带季的只用同一季号，避免第二季填第一季。
@@ -135,7 +137,7 @@ final class TMDBDetailPreloadTests: XCTestCase {
     let item = MediaInfo(
       tmdb_id: 456, douban_id: "123", source: "douban", media_id: "123",
       title: "测试电影", type: "电影")
-    let handler = MediaActionHandler()
+    let handler = MediaActionHandler(apiService: fixtureClient)
 
     let direct = await handler.getTMDBJumpTarget(for: item)
     let both = await handler.getTMDBJumpTarget(for: item, targetTmdbId: 789)
@@ -183,7 +185,7 @@ final class TMDBDetailPreloadTests: XCTestCase {
       tmdb_id: 456, douban_id: "123", source: "douban", media_id: "123",
       title: "测试剧", type: "电视剧", season: 2)
 
-    let target = await MediaActionHandler().getTMDBJumpTarget(
+    let target = await MediaActionHandler(apiService: fixtureClient).getTMDBJumpTarget(
       for: detail,
       routeSourceSeason: MediaActionHandler.routeSourceSeason(for: detail, card: card))
 
@@ -200,7 +202,7 @@ final class TMDBDetailPreloadTests: XCTestCase {
       tmdb_id: 456, anilist_id: 8, source: "anilist", media_id: "8",
       title: "测试剧", type: "电视剧", season: 2)
 
-    let target = await MediaActionHandler().getTMDBJumpTarget(for: item)
+    let target = await MediaActionHandler(apiService: fixtureClient).getTMDBJumpTarget(for: item)
 
     XCTAssertEqual(target?.tmdbRouteOrigin?.sourceSeason, 2)
     XCTAssertEqual(target?.tmdbRouteOrigin?.needsSeasonConfirmation, false)
@@ -213,7 +215,7 @@ final class TMDBDetailPreloadTests: XCTestCase {
       tmdb_id: 456, douban_id: "123", source: "douban", media_id: "123",
       title: "测试剧", type: "电视剧", season: 2)
 
-    let target = await MediaActionHandler().getTMDBJumpTarget(for: item)
+    let target = await MediaActionHandler(apiService: fixtureClient).getTMDBJumpTarget(for: item)
 
     let origin = try XCTUnwrap(target?.tmdbRouteOrigin)
     XCTAssertEqual(origin.sourceSeason, 2)
@@ -229,7 +231,7 @@ final class TMDBDetailPreloadTests: XCTestCase {
       tmdb_id: 456, douban_id: "0", source: "douban", media_id: "0",
       title: "测试电影", type: "电影")
 
-    let target = await MediaActionHandler().getTMDBJumpTarget(for: item)
+    let target = await MediaActionHandler(apiService: fixtureClient).getTMDBJumpTarget(for: item)
 
     XCTAssertEqual(target?.tmdb_id, 456)
     XCTAssertNil(target?.tmdbRouteOrigin)
@@ -242,7 +244,7 @@ final class TMDBDetailPreloadTests: XCTestCase {
       tmdb_id: 456, mediaid_prefix: "myplugin", media_id: "x-1",
       title: "插件电影", type: "电影")
 
-    let target = await MediaActionHandler().getTMDBJumpTarget(for: item)
+    let target = await MediaActionHandler(apiService: fixtureClient).getTMDBJumpTarget(for: item)
 
     XCTAssertEqual(target?.tmdb_id, 456)
     XCTAssertNil(target?.tmdbRouteOrigin)
@@ -323,7 +325,7 @@ final class TMDBDetailPreloadTests: XCTestCase {
       recognizedTmdbId: 209_867,
       isEnabled: true
     )
-    let jumpTarget = await MediaActionHandler().getTMDBJumpTarget(
+    let jumpTarget = await MediaActionHandler(apiService: fixtureClient).getTMDBJumpTarget(
       for: anilist,
       targetTmdbId: 209_867
     )

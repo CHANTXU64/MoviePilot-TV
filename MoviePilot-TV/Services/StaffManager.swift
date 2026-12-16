@@ -36,13 +36,13 @@ struct StaffManager {
   }
 
   // 兼容现有的全量处理逻辑（非 Loadmore 场景）
-  static func processCrew(persons: [Person]) -> [Person] {
-    return mergeCrew(existing: [], newBatch: persons)
+  static func processCrew(persons: [Person], apiService: APIService) -> [Person] {
+    return mergeCrew(existing: [], newBatch: persons, apiService: apiService)
   }
 
   // 专供 Loadmore 场景的增量合并 API
   // 保证 `existing` 列表中的人员排序位置绝对不变，仅对 `newBatch` 中的新增人员进行合并与尾部排序拼接
-  static func mergeCrew(existing: [Person], newBatch: [Person]) -> [Person] {
+  static func mergeCrew(existing: [Person], newBatch: [Person], apiService: APIService) -> [Person] {
     var result = existing
     var idToIndex: [String: Int] = [:]
 
@@ -108,8 +108,8 @@ struct StaffManager {
       // 同职位中，没有头像的排后面。
       // F-051：判据与卡片渲染同源（`Person.hasUsableProfileImage`），
       // 不再看「原始字段是否存在」——那会把只有占位图的人判成有头像。
-      let h1 = p1.hasUsableProfileImage
-      let h2 = p2.hasUsableProfileImage
+      let h1 = p1.hasUsableProfileImage(using: apiService)
+      let h2 = p2.hasUsableProfileImage(using: apiService)
       if h1 != h2 {
         return h1 && !h2
       }

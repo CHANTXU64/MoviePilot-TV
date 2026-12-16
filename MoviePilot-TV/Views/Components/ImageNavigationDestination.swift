@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct ImageNavigationDestination: View {
+  @EnvironmentObject private var apiService: APIService
   let entry: ImageNavigationEntry
   var allowsRequests = true
   var onInitialContentReady: () -> Void = {}
@@ -24,6 +25,7 @@ struct ImageNavigationDestination: View {
         let media = navigationCoordinator.detailTarget(for: entry) ?? routeMedia
         if let collectionID = routeMedia.collection_id {
           CollectionDetailView(
+            apiService: apiService,
             title: routeMedia.title ?? "合集详情",
             collectionId: collectionID,
             imageLifecycle: lifecycle,
@@ -59,24 +61,28 @@ struct ImageNavigationDestination: View {
 
       case .person(let person):
         PersonDetailView(
+          apiService: apiService,
           person: person,
           imageLifecycle: lifecycle
         )
 
       case .resourceSearch(let request):
         ResourceResultView(
+          apiService: apiService,
           request: request,
           imageLifecycle: lifecycle
         )
 
       case .subtitleSearch(let request):
         SubtitleResultView(
+          apiService: apiService,
           request: request,
           imageLifecycle: lifecycle
         )
 
       case .subscribeSeason(let request):
         SubscribeSeasonView(
+          apiService: apiService,
           mediaInfo: request.mediaInfo,
           initialSeason: request.initialSeason,
           initialEpisodeGroup: request.initialEpisodeGroup,

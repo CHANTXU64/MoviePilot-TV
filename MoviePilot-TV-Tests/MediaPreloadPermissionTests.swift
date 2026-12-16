@@ -843,6 +843,7 @@ final class MediaPreloadPermissionTests: XCTestCase {
         UserPermissionKey.subscribe.rawValue: true,
         UserPermissionKey.manage.rawValue: false,
       ],
+      user_id: 17,
       user_name: "subscriber",
       avatar: nil
     )

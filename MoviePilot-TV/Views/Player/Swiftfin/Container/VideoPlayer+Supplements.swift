@@ -23,6 +23,7 @@ extension VideoPlayer.UIContainerViewController {
 
         @Environment(ViewState.self)
         private var viewState
+        @EnvironmentObject private var apiService: APIService
         @Environment(MediaSession.self)
         private var mediaSession
 
@@ -56,6 +57,7 @@ extension VideoPlayer.UIContainerViewController {
             .environment(viewState)
             .environmentObject(viewState.focusCoordinator)
             .environment(mediaSession)
+            .environmentObject(apiService)
             // 面板内容由单独的托管控制器显示，不继承外层的深色；玻璃和文字颜色要按深色画。
             .environment(\.colorScheme, .dark)
         }

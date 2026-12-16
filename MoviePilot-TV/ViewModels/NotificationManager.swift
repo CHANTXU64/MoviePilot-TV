@@ -59,58 +59,48 @@ class NotificationManager: ObservableObject {
 
   private var task: Task<Void, Never>?
   private var cancellables = Set<AnyCancellable>()
-  private var observedSessionUIIdentity: String
 
   func showDetailAccessDenied() {
     show(message: "当前账号没有查看详情的权限", type: .warning)
   }
 
-  init() {
-    observedSessionUIIdentity = APIService.shared.uiIdentity
-    APIService.shared.sessionManager.$session
-      .dropFirst()
-      .sink { [weak self] session in
+  init(manager: SessionManager) {
+    manager.sessions.map(\.instanceID).removeDuplicates().dropFirst()
+      .sink { [weak self] _ in
         guard let self else { return }
-        let shouldHide = session.token == nil
-          || session.uiIdentity != self.observedSessionUIIdentity
-        self.observedSessionUIIdentity = session.uiIdentity
-        guard shouldHide else { return }
         self.task?.cancel()
         self.isShowing = false
+        self.pageSender = nil
       }
       .store(in: &cancellables)
 
-    NotificationCenter.default.publisher(for: .detailAccessDenied, object: APIService.shared)
+    manager.notifications(.detailAccessDenied)
       .sink { [weak self] _ in
         self?.showDetailAccessDenied()
       }
       .store(in: &cancellables)
 
-    NotificationCenter.default.publisher(for: .subscriptionSaveDidComplete)
-      .receive(on: DispatchQueue.main)
+    manager.notifications(.subscriptionSaveDidComplete, onMainQueue: true)
       .sink { [weak self] _ in
         self?.show(message: "订阅成功", type: .success)
       }
       .store(in: &cancellables)
 
     // 只接当前登录的试看服务发来的；用户可能在别的页面，停留久一点。
-    NotificationCenter.default.publisher(for: .episodeTrialDidBecomeReady, object: APIService.shared)
-      .receive(on: DispatchQueue.main)
+    manager.notifications(.episodeTrialDidBecomeReady, onMainQueue: true)
       .sink { [weak self] notification in
         guard let message = notification.userInfo?[EpisodeTrialReadyNotice.messageKey] as? String else { return }
         self?.show(message: message, type: .success, duration: 8)
       }
       .store(in: &cancellables)
 
-    NotificationCenter.default.publisher(for: .paginatorDidReachErrorLimit)
-      .receive(on: DispatchQueue.main)
+    manager.notifications(.paginatorDidReachErrorLimit, onMainQueue: true)
       .sink { [weak self] _ in
         self?.show(message: "加载数据失败，请重试。", type: .error)
       }
       .store(in: &cancellables)
 
-    NotificationCenter.default.publisher(for: .authenticationNeedsAttention)
-      .receive(on: DispatchQueue.main)
+    manager.notifications(.authenticationNeedsAttention, onMainQueue: true)
       .sink { [weak self] _ in
         self?.show(
           message: "登录状态反复验证失败，请前往设置的连接信息，选择“刷新登录凭据”。",
@@ -119,8 +109,7 @@ class NotificationManager: ObservableObject {
       }
       .store(in: &cancellables)
 
-    NotificationCenter.default.publisher(for: .sessionRecoveryBlocked)
-      .receive(on: DispatchQueue.main)
+    manager.notifications(.sessionRecoveryBlocked, onMainQueue: true)
       .sink { [weak self] _ in
         self?.show(
           message: "服务器要求跳转，已停止自动验证登录状态。请在设置的“连接”中核对服务器地址。如需修改，请退出登录后重新填写。",
@@ -130,7 +119,28 @@ class NotificationManager: ObservableObject {
       .store(in: &cancellables)
   }
 
+  /// 根节点负责显示，实例内的页面只拿到绑定本实例的发送端。
+  /// 换票沿用同一发送端；页面任务晚于实例结束时，连根节点的计时器也不能碰。
+  private var pageSender: (source: APIServiceSessionSnapshot, sender: NotificationManager)?
+  private var forward: ((String, NotificationType, TimeInterval) -> Void)?
+
+  private init(forward: @escaping (String, NotificationType, TimeInterval) -> Void) {
+    self.forward = forward
+  }
+
+  func sender(for source: APIService) -> NotificationManager {
+    let snapshot = source.sessionSnapshot()
+    if let pageSender, pageSender.source == snapshot { return pageSender.sender }
+    let sender = NotificationManager { [weak self, weak source] message, type, duration in
+      guard source?.isSessionUnchanged(from: snapshot) == true, !Task.isCancelled else { return }
+      self?.show(message: message, type: type, duration: duration)
+    }
+    pageSender = (snapshot, sender)
+    return sender
+  }
+
   func show(message: String, type: NotificationType = .info, duration: TimeInterval = 5) {
+    if let forward { return forward(message, type, duration) }
     task?.cancel()
     self.message = message
     self.type = type

@@ -241,8 +241,8 @@ final class TransferHistoryViewModelTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
 
-    let persistenceSnapshot = SystemSessionServiceSnapshot.capture(service: .shared)
-    defer { persistenceSnapshot.restore(to: .shared) }
+    let persistenceSnapshot = APIServicePersistenceSnapshot.capture()
+    defer { persistenceSnapshot.restore() }
     let service = APIService.testingInstance()
 
     await TransferHistoryURLProtocol.stub.reset()
@@ -1614,13 +1614,12 @@ final class TransferHistoryViewModelTests: XCTestCase {
     XCTAssertEqual(historyRequestCounts, [100])
   }
 
-  func testAIRedoClearsPendingStateWhenSameProfileRefreshCancelsStream() async throws {
+  func testAIRedoAppliesFinalProgressAfterSameAccountTokenRefresh() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
 
-    let sharedService = APIService.shared
-    let persistenceSnapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { persistenceSnapshot.restore(to: sharedService) }
+    let persistenceSnapshot = APIServicePersistenceSnapshot.capture()
+    defer { persistenceSnapshot.restore() }
     let service = APIService.testingInstance()
 
     await TransferHistoryURLProtocol.stub.reset()
@@ -1687,19 +1686,25 @@ final class TransferHistoryViewModelTests: XCTestCase {
     XCTAssertFalse(viewModel.isAiRedoing)
     XCTAssertTrue(viewModel.aiRedoingIds.isEmpty)
     XCTAssertNil(viewModel.errorMessage)
+    try await withTransferHistoryTimeout("refresh after final progress") {
+      while await TransferHistoryURLProtocol.stub.recordedHistoryRequestCounts().count < 2 {
+        if Task.isCancelled { return }
+        try? await Task.sleep(for: .milliseconds(10))
+      }
+    }
     let paths = await TransferHistoryURLProtocol.stub.requestPaths()
-    XCTAssertFalse(paths.contains("/api/v1/system/setting/public/Storages"))
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/ai-redo") }.count, 1)
+    XCTAssertTrue(paths.contains("/api/v1/system/setting/public/Storages"))
     let historyRequestCounts = await TransferHistoryURLProtocol.stub.recordedHistoryRequestCounts()
-    XCTAssertEqual(historyRequestCounts, [100])
+    XCTAssertEqual(historyRequestCounts, [100, 20])
   }
 
   func testAIRedoDoesNotRefreshWhenSessionChangesAfterFinalProgressEvent() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
 
-    let sharedService = APIService.shared
-    let persistenceSnapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { persistenceSnapshot.restore(to: sharedService) }
+    let persistenceSnapshot = APIServicePersistenceSnapshot.capture()
+    defer { persistenceSnapshot.restore() }
     let service = APIService.testingInstance()
 
     await TransferHistoryURLProtocol.stub.reset()
@@ -1773,7 +1778,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
   }
 
   private func configureManageUser(_ service: APIService) {
-    service.currentUserForTesting = Token(
+    let user = Token(
       access_token: "transfer-history-manager-tests",
       token_type: "bearer",
       super_user: FlexibleBool(false),
@@ -1783,9 +1788,11 @@ final class TransferHistoryViewModelTests: XCTestCase {
         UserPermissionKey.subscribe.rawValue: false,
         UserPermissionKey.manage.rawValue: true,
       ],
+      user_id: 1,
       user_name: "transfer-manager",
       avatar: nil
     )
+    service.replaceSessionForTesting(baseURL: service.baseURL, token: user.access_token, currentUser: user)
   }
 
   func testStorageNamesResolveInstanceIDsAndLegacyTypeAliases() {

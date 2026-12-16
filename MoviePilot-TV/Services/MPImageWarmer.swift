@@ -32,7 +32,7 @@ final class MPImageWarmer {
   var cachedURLCount: Int { recentlyWarmedURLs.count }
 
   init(
-    apiService: APIService = .shared,
+    apiService: APIService,
     configuration: URLSessionConfiguration = MPImageWarmer.makeConfiguration(),
     recentWarmTTL: TimeInterval = 60 * 60,
     recentWarmLimit: Int = 512,

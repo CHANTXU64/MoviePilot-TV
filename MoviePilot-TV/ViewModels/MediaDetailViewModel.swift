@@ -276,7 +276,7 @@ class MediaDetailViewModel: ObservableObject {
   init(
     detail: MediaInfo,
     routeMedia: MediaInfo? = nil,
-    apiService: APIService = .shared,
+    apiService: APIService,
     doubanLookups: (any DoubanDiscussionLookups)? = nil,
     libraryItemHint: MediaServerItemRef? = nil,
     libraryJumpSnapshot: LibraryJumpSnapshot? = nil,
@@ -301,7 +301,7 @@ class MediaDetailViewModel: ObservableObject {
 
     // 预加载命中时容器首帧即揭示内容，这里同步安装背景避免首帧灰底；
     // 网络加载路径随后由 applyFullDetail 以动画升级为完整详情背景。
-    let initialBackground = detail.imageURLs.backgroundTarget
+    let initialBackground = detail.imageURLs(using: apiService).backgroundTarget
     self.backgroundUrl = initialBackground.url
     self.isUsingPosterAsBackdrop = initialBackground.isPoster
 
@@ -310,6 +310,7 @@ class MediaDetailViewModel: ObservableObject {
     // applyFullDetail 会更新 box.value，让闭包读取完整数据。
     var recommendSeenKeys = Set<String>()
     self.recommendPaginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService, box] page in
         try await apiService.fetchMediaRecommendations(detail: box.value, page: page)
@@ -322,9 +323,8 @@ class MediaDetailViewModel: ObservableObject {
         }
         return false
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { item in
-        [item.imageURLs.poster].compactMap(\.self)
+      imageWarmURLsProvider: { [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap(\.self)
       },
       onReset: { @MainActor in
         recommendSeenKeys.removeAll()
@@ -334,6 +334,7 @@ class MediaDetailViewModel: ObservableObject {
     // --- Paginator for Similar Media ---
     var similarSeenKeys = Set<String>()
     self.similarPaginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService, box] page in
         try await apiService.fetchMediaSimilar(detail: box.value, page: page)
@@ -346,9 +347,8 @@ class MediaDetailViewModel: ObservableObject {
         }
         return false
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { @MainActor item in
-        [item.imageURLs.poster].compactMap { $0 }
+      imageWarmURLsProvider: { @MainActor [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap { $0 }
       },
       onReset: { @MainActor in
         similarSeenKeys.removeAll()
@@ -357,6 +357,7 @@ class MediaDetailViewModel: ObservableObject {
 
     // --- Paginator for Actors ---
     self.actorsPaginator = Paginator<Person>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService, box] page in
         try await apiService.fetchMediaActors(detail: box.value, page: page)
@@ -366,9 +367,8 @@ class MediaDetailViewModel: ObservableObject {
         items = StaffManager.mergeActors(existing: items, newBatch: newItems)
         return items.count > initialCount
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { item in
-        [item.imageURLs.profile].compactMap(\.self)
+      imageWarmURLsProvider: { [apiService] item in
+        [item.imageURLs(using: apiService).profile].compactMap(\.self)
       }
     )
 
@@ -499,6 +499,7 @@ class MediaDetailViewModel: ObservableObject {
   ) -> Paginator<DoubanDiscussionEntry> {
     var seenKeys = Set<String>()
     return Paginator<DoubanDiscussionEntry>(
+      apiService: apiService,
       threshold: DoubanDiscussionAvailability.loadMoreThreshold,
       // 豆瓣返回 total：分页器据此判到底，不再多发一次空请求；胶囊数量也读它。
       cursorFetcher: { @MainActor [apiService, sourceBox] cursor in
@@ -548,6 +549,7 @@ class MediaDetailViewModel: ObservableObject {
   ) -> Paginator<MediaInfo> {
     var seenKeys = Set<String>()
     return Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService, sourceBox, pinnedSourceBox] page in
         // 入口条件中途失效（后端版本掉回门槛下）时按「取消」处理，和短评/影评分页器一致。
@@ -570,9 +572,8 @@ class MediaDetailViewModel: ObservableObject {
         items.append(contentsOf: unique)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { @MainActor item in
-        [item.imageURLs.poster].compactMap { $0 }
+      imageWarmURLsProvider: { @MainActor [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap { $0 }
       },
       onReset: { @MainActor in
         seenKeys.removeAll()
@@ -588,6 +589,7 @@ class MediaDetailViewModel: ObservableObject {
   ) -> Paginator<MediaInfo> {
     var seenKeys = Set<String>()
     return Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService, routeOriginBox] page in
         guard let origin = routeOriginBox.value,
@@ -602,9 +604,8 @@ class MediaDetailViewModel: ObservableObject {
         items.append(contentsOf: unique)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { @MainActor item in
-        [item.imageURLs.poster].compactMap { $0 }
+      imageWarmURLsProvider: { @MainActor [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap { $0 }
       },
       onReset: { @MainActor in
         seenKeys.removeAll()
@@ -1896,7 +1897,7 @@ class MediaDetailViewModel: ObservableObject {
 
     // 从完整详情中派生演职员数据，作为 API 加载前的快速初始显示
     let directors = fullDetail.resolvedDirectors
-    uniqueDirectors = StaffManager.processCrew(persons: directors)
+    uniqueDirectors = StaffManager.processCrew(persons: directors, apiService: apiService)
     heroTopStaff = StaffManager.getTopGroupedStaff(from: directors, count: 1)
     // F-050：**先去重、再取前四**，不要反过来。
     //
@@ -2651,7 +2652,7 @@ class MediaDetailViewModel: ObservableObject {
 
   /// 根据媒体的海报或背景图更新详情页背景
   private func setBackground() {
-    let target = detail.imageURLs.backgroundTarget
+    let target = detail.imageURLs(using: apiService).backgroundTarget
 
     // 核心保护逻辑：只有当背景 URL 真正改变时才触发 @Published 更新。
     // 这能有效防止因为值相同但对象不同导致的 UI 重新闪烁刷新。
@@ -2718,15 +2719,15 @@ class MediaDetailViewModel: ObservableObject {
 
   struct UnsubscribeConfirmation {
     let message: String
-    let subscriptionID: Int
-    let snapshot: APIServiceSessionSnapshot
+    let target: SubscriptionWriteTarget
+    var subscriptionID: Int { target.id }
   }
 
   /// 取消当前媒体的订阅
   @discardableResult
   func cancelSubscription(confirmation: UnsubscribeConfirmation) async -> Bool {
-    let snapshot = confirmation.snapshot
-    guard apiService.accessPolicy.canSubscribe, apiService.isSessionUnchanged(from: snapshot),
+    let snapshot = confirmation.target.snapshot
+    guard !isPopped, apiService.accessPolicy.canSubscribe, apiService.isSessionUnchanged(from: snapshot),
       !isUnsubscribing else { return false }
     unsubscribeFailureMessage = nil
     isUnsubscribing = true
@@ -2734,8 +2735,10 @@ class MediaDetailViewModel: ObservableObject {
 
     let didCancel: Bool
     do {
-      try apiService.validateSessionSnapshot(snapshot)
-      didCancel = try await apiService.deleteSubscription(id: confirmation.subscriptionID)
+      guard let success = try await apiService.withVerifiedSubscription(
+        confirmation.target, isCurrent: { !isPopped }, perform: apiService.deleteSubscription
+      ) else { return false }
+      didCancel = success
     } catch is CancellationError {
       return false
     } catch {
@@ -2812,13 +2815,12 @@ class MediaDetailViewModel: ObservableObject {
     let snapshot = apiService.sessionSnapshot()
     let detail = self.detail
     let mappedTarget = preloadTask?.mappedMovieTarget(for: detail)
-    let id = try await apiService.fetchExactMovieSubscriptionID(
+    let target = try await apiService.fetchExactMovieSubscription(
       for: detail, mappedTo: mappedTarget ?? detail)
     try apiService.validateSessionSnapshot(snapshot)
-    guard let id else { return nil }
+    guard !isPopped, let target else { return nil }
     return UnsubscribeConfirmation(
-      message: SubscriptionCancelConfirmation.headerMessage(for: detail),
-      subscriptionID: id, snapshot: snapshot)
+      message: SubscriptionCancelConfirmation.headerMessage(for: detail), target: target)
   }
 }
 

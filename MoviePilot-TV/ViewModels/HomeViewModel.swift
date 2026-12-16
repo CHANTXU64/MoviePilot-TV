@@ -104,12 +104,11 @@ class HomeViewModel: ObservableObject {
   private var rowLoads: [MediaServerItemRow: RowLoad] = [:]
   private var cancellables = Set<AnyCancellable>()
 
-  init(apiService: APIService? = nil) {
-    let service = apiService ?? APIService.shared
+  init(apiService service: APIService) {
     self.apiService = service
     if let key = latestMediaSelectedServerKey {
       let defaults = UserDefaults.standard
-      if defaults.object(forKey: key) == nil,
+      if service.session.canMaintainAccount, defaults.object(forKey: key) == nil,
         let legacyValue = defaults.string(forKey: "home.latestMedia.selectedServer.v1")
       {
         defaults.set(legacyValue, forKey: key)

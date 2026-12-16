@@ -26,6 +26,7 @@ nonisolated enum MediaDetailMenuPolicy {
 }
 
 struct MediaContextMenuItems: View {
+  @EnvironmentObject private var apiService: APIService
   let item: MediaInfo
   @ObservedObject var subscriptionHandler: SubscriptionHandler
   @EnvironmentObject var mediaActionHandler: MediaActionHandler
@@ -35,15 +36,15 @@ struct MediaContextMenuItems: View {
   var onSubscribe: ((MediaInfo) -> Void)? = nil
 
   private var canSubscribeMedia: Bool {
-    APIService.shared.accessPolicy.canSubscribe
+    apiService.accessPolicy.canSubscribe
   }
 
   private var canSearchResources: Bool {
-    APIService.shared.accessPolicy.canSearchResources
+    apiService.accessPolicy.canSearchResources
   }
 
   private var usesDefaultTMDBDetail: Bool {
-    SystemViewModel.shouldDefaultOpenTMDBDetail && APIService.shared.supportsTMDBRecognitionReporting
+    SystemViewModel.shouldDefaultOpenTMDBDetail && apiService.supportsTMDBRecognitionReporting
   }
 
   private var alternateDetailSourceTitle: String? {
@@ -52,7 +53,7 @@ struct MediaContextMenuItems: View {
   }
 
   private var switchedTMDBTarget: MediaInfo? {
-    APIService.shared.mediaPreloader.switchedTMDBTarget(for: item)
+    apiService.mediaPreloader.switchedTMDBTarget(for: item)
   }
 
   private var subscribeTarget: MediaInfo {
@@ -61,7 +62,7 @@ struct MediaContextMenuItems: View {
   }
 
   var body: some View {
-    if APIService.shared.accessPolicy.canViewShares, !item.isCollection, item.type != "音乐", let share = item.subscribeShare {
+    if apiService.accessPolicy.canViewShares, !item.isCollection, item.type != "音乐", let share = item.subscribeShare {
       // 订阅分享的专属菜单
       Button {
         subscriptionHandler.forkSheetRequest = share
@@ -82,7 +83,7 @@ struct MediaContextMenuItems: View {
             item,
             in: navigationCoordinator,
             sourceToken: sourceToken,
-            loadingPosterURL: item.imageURLs.poster
+            loadingPosterURL: item.imageURLs(using: apiService).poster
           )
         }
       } label: {
@@ -94,7 +95,7 @@ struct MediaContextMenuItems: View {
       // 默认打开 TMDB 时，长按提供原来源详情页；关闭时仍是 TMDB 详情页。
       if navigationCoordinator.canViewDetails, let alternateDetailSourceTitle {
         Button {
-          navigationCoordinator.push(item, loadingPosterURL: item.imageURLs.poster)
+          navigationCoordinator.push(item, loadingPosterURL: item.imageURLs(using: apiService).poster)
         } label: {
           Label(alternateDetailSourceTitle, systemImage: AppSymbol.details)
         }
@@ -108,7 +109,7 @@ struct MediaContextMenuItems: View {
           Task {
             // 优先传入预加载的映射目标或 tmdbId，避免重复网络请求；真正需要发识别请求时才开启进度。
             // ⚠️ 此处在 Button 操作中（非 body 渲染），可安全使用 getTask
-            let preloadTask = APIService.shared.mediaPreloader.getTask(for: item)
+            let preloadTask = apiService.mediaPreloader.getTask(for: item)
             let preloadedTarget = preloadTask?.tmdbTarget
             let preloadedTmdbId = MediaIdentifier.validNumericIdentifier(preloadTask?.tmdbId)
             let detail = preloadTask?.fullDetail ?? item
@@ -131,12 +132,12 @@ struct MediaContextMenuItems: View {
               )
             }
             if let target {
-              let images = item.imageURLs
+              let images = item.imageURLs(using: apiService)
               navigationCoordinator.push(
                 target,
                 loadingPosterURL: images.poster,
                 sourcePosterSources: MediaDetailPlaceholderImage.posterSources(
-                  for: item, using: APIService.shared),
+                  for: item, using: apiService),
                 ifCurrent: navigationSource
               )
             }

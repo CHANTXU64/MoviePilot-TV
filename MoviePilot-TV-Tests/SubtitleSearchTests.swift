@@ -226,7 +226,7 @@ final class SubtitleSearchTests: XCTestCase {
   }
 
   func testRecognizedMediaKeepsSeasonZeroAndDropsMusic() {
-    let handler = MediaActionHandler()
+    let handler = MediaActionHandler(apiService: APIService.isolatedTestingInstance())
     let movie = MediaInfo(tmdb_id: 550, title: "搏击俱乐部", type: "电影", season: 0)
     let request = handler.subtitleSearchRequest(for: movie, sites: "3")
     XCTAssertEqual(request?.initialMediaIdentity?.source, "themoviedb")
@@ -1006,27 +1006,22 @@ final class SubtitleSearchTests: XCTestCase {
     XCTAssertEqual(SubtitleSearchURLProtocol.requests.filter { $0.path.hasSuffix("/download/paths") }.count, 2)
   }
 
-  func testIdleSubtitleDownloadPublishesInvalidationOnSameAccountRefresh() {
+  func testIdleSubtitleDownloadKeepsDraftOnSameAccountRefresh() {
     let api = service()
     let model = downloadModel(api: api)
     model.mediaId = "550"
-    let uiIdentity = api.uiIdentity
+    let uiIdentity = api.session.instanceID
     var states: [SubtitleDownloadViewModel.State] = []
     let observation = model.$state.sink { states.append($0) }
     defer { observation.cancel() }
     XCTAssertFalse(model.mustClose)
 
     api.replaceSessionForTesting(baseURL: api.baseURL, token: "refreshed", currentUser: api.currentUser)
-    XCTAssertEqual(api.uiIdentity, uiIdentity)
-    XCTAssertEqual(states, [.editing, .invalidated])
-    XCTAssertEqual(model.failure, "登录状态已更新，请关闭后重新搜索字幕。")
-    XCTAssertFalse(model.canEdit)
-    // 设置全部不可用时主按钮改成「关闭」，面板里仍有能聚焦的按钮。
-    XCTAssertTrue(model.mustClose)
-    XCTAssertEqual(model.statusMessage, SubtitleDownloadViewModel.invalidatedMessage)
-    XCTAssertNil(model.submit())
-    model.selectSource(.douban)
-    XCTAssertEqual(model.mediaSource, .themoviedb)
+    XCTAssertEqual(api.session.instanceID, uiIdentity)
+    XCTAssertEqual(states, [.editing])
+    XCTAssertNil(model.failure)
+    XCTAssertTrue(model.canEdit)
+    XCTAssertFalse(model.mustClose)
     XCTAssertEqual(model.mediaId, "550")
     XCTAssertTrue(SubtitleSearchURLProtocol.requests.isEmpty)
   }
@@ -1034,11 +1029,12 @@ final class SubtitleSearchTests: XCTestCase {
   func testSubtitleDownloadWithExpiredSnapshotImmediatelyShowsInvalidation() {
     let api = service()
     let search = session(api: api, keyword: "旧字幕")
-    api.replaceSessionForTesting(baseURL: api.baseURL, token: "refreshed", currentUser: api.currentUser)
+    api.fixtureManager.logout()
     let model = search.downloadModel(for: SubtitleInfo(title: "旧结果"))
     XCTAssertEqual(model.state, .invalidated)
     XCTAssertNotNil(model.failure)
     XCTAssertFalse(model.canSubmit)
+    // 设置项全部禁用后，主按钮改为「关闭」，面板里仍有遥控器能聚焦的操作。
     XCTAssertTrue(model.mustClose)
   }
 
@@ -1068,7 +1064,7 @@ final class SubtitleSearchTests: XCTestCase {
     for lifecycle in [navigation.rootLifecycle, navigation.lifecycle(for: detail)] {
       navigation.setStackPresentation(isSelected: true, scenePhase: .active)
       let first = session(api: api, keyword: "首次")
-      let host = UIHostingController(rootView: SubtitleResultsBody(search: first, imageLifecycle: lifecycle) { EmptyView() })
+      let host = UIHostingController(rootView: SubtitleResultsBody(search: first, imageLifecycle: lifecycle) { EmptyView() }.environmentObject(api))
       window.rootViewController = host
       window.makeKeyAndVisible()
       host.view.layoutIfNeeded()
@@ -1084,7 +1080,7 @@ final class SubtitleSearchTests: XCTestCase {
       XCTAssertEqual(first.state, .interrupted, "返回前台不自动重搜")
 
       let replacement = session(api: api, keyword: "替换搜索")
-      host.rootView = SubtitleResultsBody(search: replacement, imageLifecycle: lifecycle) { EmptyView() }
+      host.rootView = SubtitleResultsBody(search: replacement, imageLifecycle: lifecycle) { EmptyView() }.environmentObject(api)
       host.view.layoutIfNeeded()
       replacement.start()
       try await until { !replacement.rows.isEmpty }
@@ -1212,7 +1208,7 @@ final class SubtitleSearchTests: XCTestCase {
 
   func testSuccessArrivingAfterCancellationDoesNotPublishDownload() async throws {
     let api = APIService.isolatedTestingInstance { configuration in
-      CancelAfterSubtitleDownload(sessionConfiguration: configuration)
+      APIService.testingManager(configuration: configuration, type: CancelAfterSubtitleDownload.self).current
     }
     api.replaceSessionForTesting(
       baseURL: "https://subtitle-tests.local",

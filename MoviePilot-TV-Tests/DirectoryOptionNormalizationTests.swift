@@ -54,7 +54,8 @@ final class DirectoryOptionNormalizationTests: XCTestCase {
         pri_order: nil,
         labels: nil,
         volume_factor: nil
-      )
+      ),
+      apiService: APIService.isolatedTestingInstance()
     )
     viewModel.directories = directories
     return viewModel
@@ -64,7 +65,8 @@ final class DirectoryOptionNormalizationTests: XCTestCase {
     _ directories: [TransferDirectoryConf]
   ) -> SubscribeSheetViewModel {
     let viewModel = SubscribeSheetViewModel(
-      subscribe: Subscribe(id: 1, name: "目录测试", type: "电影"))
+      subscribe: Subscribe(id: 1, name: "目录测试", type: "电影"),
+      apiService: APIService.isolatedTestingInstance())
     viewModel.directories = directories
     return viewModel
   }

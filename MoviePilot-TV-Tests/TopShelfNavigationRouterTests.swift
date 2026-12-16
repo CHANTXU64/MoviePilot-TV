@@ -82,26 +82,30 @@ final class TopShelfNavigationRouterTests: XCTestCase {
   }
 
   func testRecommendationCannotOpenWhenOnlyExploreIsRevoked() throws {
-    let route = try XCTUnwrap(PendingTopShelfRoute(payload: routePayload(sessionID: "same")))
+    var payload = routePayload(sessionID: "same")
+    payload.accountKey = "0011223344556677"
+    let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload))
     let decision = TopShelfNavigationPolicy.decision(
       for: route, isPreparingStartupSession: false, isLoggedIn: true, currentSessionID: "same",
-      currentAccountKey: nil, canViewDetails: false, visibleTabs: [.home, .recommend, .explore, .system])
+      currentAccountKey: "0011223344556677", canViewDetails: false, visibleTabs: [.home, .recommend, .explore, .system])
     XCTAssertEqual(decision.rejection, .detailAccessDenied)
     let allowed = TopShelfNavigationPolicy.decision(
       for: route, isPreparingStartupSession: false, isLoggedIn: true, currentSessionID: "same",
-      currentAccountKey: nil, canViewDetails: true, visibleTabs: [.home, .recommend, .system])
+      currentAccountKey: "0011223344556677", canViewDetails: true, visibleTabs: [.home, .recommend, .system])
     XCTAssertEqual(allowed.disposition, .open)
   }
 
   func testNavigationPolicyPreviewsMatchingSavedSessionWhileStartupIsPending() {
-    let route = PendingTopShelfRoute(payload: routePayload(sessionID: "session-a"))!
+    var payload = routePayload(sessionID: "session-a")
+    payload.accountKey = "0011223344556677"
+    let route = PendingTopShelfRoute(payload: payload)!
 
     XCTAssertEqual(
       TopShelfNavigationPolicy.disposition(
         for: route,
         isPreparingStartupSession: true,
         isLoggedIn: true,
-        currentSessionID: "session-a",
+        currentSessionID: "session-a", currentAccountKey: "0011223344556677",
         canViewDetails: true,
         visibleTabs: [.home, .recommend, .explore, .system]
       ),
@@ -112,7 +116,7 @@ final class TopShelfNavigationRouterTests: XCTestCase {
         for: route,
         isPreparingStartupSession: false,
         isLoggedIn: true,
-        currentSessionID: "session-a",
+        currentSessionID: "session-a", currentAccountKey: "0011223344556677",
         canViewDetails: true,
         visibleTabs: [.home, .recommend, .explore, .system]
       ),
@@ -134,7 +138,7 @@ final class TopShelfNavigationRouterTests: XCTestCase {
         for: route,
         isPreparingStartupSession: false,
         isLoggedIn: true,
-        currentSessionID: "session-a",
+        currentSessionID: "session-a", currentAccountKey: "0011223344556677",
         canViewDetails: true,
         visibleTabs: [.home, .system]
       ),
@@ -145,7 +149,7 @@ final class TopShelfNavigationRouterTests: XCTestCase {
         for: route,
         isPreparingStartupSession: false,
         isLoggedIn: false,
-        currentSessionID: "session-a",
+        currentSessionID: "session-a", currentAccountKey: "0011223344556677",
         canViewDetails: true,
         visibleTabs: [.home, .system]
       ),
@@ -193,9 +197,8 @@ final class TopShelfNavigationRouterTests: XCTestCase {
     XCTAssertEqual(decision.rejection, .foreignAccount)
   }
 
-  /// 旧卡片没有账号标识：只能按会话号判断，过期就丢弃，并把原因标成 staleSession，
-  /// 让调用方去重建货架而不是静默什么都不做。
-  func testLegacyCardWithoutAccountKeyFallsBackToSessionID() throws {
+  /// 旧卡片不含可核对的账号键，会话号相同也不再允许打开。
+  func testLegacyCardWithoutAccountKeyCannotUseSessionID() throws {
     let route = try XCTUnwrap(PendingTopShelfRoute(payload: routePayload(sessionID: "session-a")))
 
     let expired = TopShelfNavigationPolicy.decision(
@@ -219,7 +222,8 @@ final class TopShelfNavigationRouterTests: XCTestCase {
       canViewDetails: true,
       visibleTabs: [.home, .recommend, .explore, .system]
     )
-    XCTAssertEqual(matching.disposition, .open)
+    XCTAssertEqual(matching.disposition, .discard)
+    XCTAssertEqual(matching.rejection, .staleSession)
   }
 
   func testAccountKeyIsStableOpaqueAndAccountScoped() throws {

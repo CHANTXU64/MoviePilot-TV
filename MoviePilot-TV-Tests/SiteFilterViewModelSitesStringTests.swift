@@ -22,7 +22,7 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
     available: [Site],
     range: SearchSiteScope.Range = .all
   ) -> SiteFilterViewModel {
-    let viewModel = SiteFilterViewModel(apiService: .shared)
+    let viewModel = SiteFilterViewModel(apiService: APIService.isolatedTestingInstance())
     viewModel.siteScope = SearchSiteScope(sites: available, range: range)
     return viewModel
   }

@@ -1541,6 +1541,23 @@ private func isTorrentResourceStream(_ operation: TVAPIOperation) -> Bool {
 
 @MainActor
 final class OpenAPIContractCatalogIntegrityTests: XCTestCase {
+  func testWidgetContextRequiresOwnerFromVersion320() {
+    let cases: [(String?, Bool)] = [
+      (nil, false), ("unknown", false), ("v3.1.9", false), ("v3.2.0", true), ("v3.3.5", true),
+    ]
+    for (version, supported) in cases {
+      let context = TVAPIContractCatalog.operations(backendVersion: version).filter {
+        $0.pathTemplate == "/widget/context"
+      }
+      XCTAssertEqual(context.count, supported ? 1 : 0, version ?? "nil")
+      for operation in context {
+        XCTAssertEqual(operation.method, "GET")
+        XCTAssertEqual(operation.responseKind, .moviePilotEnvelope)
+        XCTAssertEqual(operation.requiredResponseFields, [TVAPIFields.field("owner", .string, required: true)])
+      }
+    }
+  }
+
   func testManualPagingCatalogMatchesProductionVersionGate() {
     for version: String? in [nil, "unknown", "v3.0.8", "v3.1.2", "v3.1.2-1", "v3.1.4", "v3.1.5", "v3.1.6", "v3.1.7", "v3.1.8", "v3.1.9"] {
       let search = TVAPIContractCatalog.operations(backendVersion: version)

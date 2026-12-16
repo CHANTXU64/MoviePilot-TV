@@ -30,7 +30,7 @@ class ResourceResultViewModel: ObservableObject {
   init(
     keyword: String, type: String? = nil, area: String? = nil, title: String? = nil,
     year: String? = nil, season: Int? = nil, sites: String? = nil,
-    apiService: APIService = .shared
+    apiService: APIService
   ) {
     self.keyword = keyword
     self.type = type
