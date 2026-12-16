@@ -266,7 +266,7 @@ extension SystemSessionBehaviorTests {
     }
 
     XCTAssertEqual(service.token, "valid-token")
-    XCTAssertNil(service.sessionManager.loginDraft)
+    XCTAssertNil(service.fixtureManager.loginDraft)
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1)
     XCTAssertFalse(paths.contains("/api/v1/login/access-token"))
@@ -307,7 +307,7 @@ extension SystemSessionBehaviorTests {
     }
 
     XCTAssertEqual(service.token, "valid-token", "探测无定论不能清掉会话")
-    XCTAssertNil(service.sessionManager.loginDraft)
+    XCTAssertNil(service.fixtureManager.loginDraft)
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1)
     XCTAssertFalse(paths.contains("/api/v1/login/access-token"), "无定论不能直接重登")
@@ -477,7 +477,7 @@ extension SystemSessionBehaviorTests {
 
     XCTAssertEqual(service.token, "valid-token")
     XCTAssertTrue(service.isSessionUnchanged(from: sessionBefore))
-    XCTAssertNil(service.sessionManager.loginDraft)
+    XCTAssertNil(service.fixtureManager.loginDraft)
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 0, "v3 业务拒绝不探测")
     XCTAssertFalse(paths.contains("/api/v1/login/access-token"))
@@ -708,7 +708,7 @@ extension SystemSessionBehaviorTests {
     }
 
     XCTAssertEqual(service.token, "valid-token")
-    XCTAssertNil(service.sessionManager.loginDraft)
+    XCTAssertNil(service.fixtureManager.loginDraft)
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1)
     XCTAssertFalse(paths.contains("/api/v1/login/access-token"))
@@ -745,7 +745,7 @@ extension SystemSessionBehaviorTests {
 
     XCTAssertEqual(service.token, "expired-token")
     XCTAssertEqual(service.currentUser?.user_name, "account-a")
-    XCTAssertNil(service.sessionManager.loginDraft)
+    XCTAssertNil(service.fixtureManager.loginDraft)
   }
 
   func testLoginThrottlingPreservesSessionAndAllowsRecoveryAcrossEntryPoints() async throws {
@@ -802,16 +802,16 @@ extension SystemSessionBehaviorTests {
         XCTAssertEqual(service.token, "expired-token", entry)
         XCTAssertEqual(service.currentUser?.user_name, "test-user", entry)
         XCTAssertEqual(service.baseURL, "https://session-refresh-tests.local", entry)
-        XCTAssertNil(service.sessionManager.loginDraft, entry)
+        XCTAssertNil(service.fixtureManager.loginDraft, entry)
         let paths = await SessionRefreshURLProtocol.stub.requestPaths()
         XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1, entry)
 
         // 后端解除限流后，用保存的凭据恢复，证明失败没有清空凭据或锁死登录入口。
         await SessionRefreshURLProtocol.stub.setLoginFailure(statusCode: nil)
-        let recovered = try await service.sessionManager.reloginStoredSession()
+        let recovered = try await service.fixtureManager.reloginStoredSession()
         XCTAssertEqual(recovered.access_token, "fresh-token", entry)
         XCTAssertEqual(service.token, "fresh-token", entry)
-        XCTAssertNil(service.sessionManager.loginDraft, entry)
+        XCTAssertNil(service.fixtureManager.loginDraft, entry)
       }
     }
   }
@@ -867,9 +867,9 @@ extension SystemSessionBehaviorTests {
         } catch is CancellationError {}
 
         XCTAssertNil(service.token, fixture.label)
-        XCTAssertEqual(service.sessionManager.loginDraft?.reason, .credentialsRejected, fixture.label)
-        XCTAssertEqual(service.sessionManager.loginDraft?.username, "account-a", fixture.label)
-        XCTAssertEqual(service.sessionManager.loginDraft?.password, "saved-password", fixture.label)
+        XCTAssertEqual(service.fixtureManager.loginDraft?.reason, .credentialsRejected, fixture.label)
+        XCTAssertEqual(service.fixtureManager.loginDraft?.username, "account-a", fixture.label)
+        XCTAssertEqual(service.fixtureManager.loginDraft?.password, "saved-password", fixture.label)
       }
     }
   }
@@ -913,7 +913,7 @@ extension SystemSessionBehaviorTests {
       notifications.increment()
     }
     defer { NotificationCenter.default.removeObserver(observer) }
-    let notificationManager = NotificationManager(manager: service.sessionManager)
+    let notificationManager = NotificationManager(manager: service.fixtureManager)
 
     for attempt in 1...4 {
       await service.refreshCurrentUserForStartup()
@@ -926,7 +926,7 @@ extension SystemSessionBehaviorTests {
       "登录状态反复验证失败，请前往设置的连接信息，选择“刷新登录凭据”。"
     )
     XCTAssertEqual(service.token, "active-token")
-    XCTAssertNil(service.sessionManager.loginDraft)
+    XCTAssertNil(service.fixtureManager.loginDraft)
 
     await SessionRefreshURLProtocol.stub.setCurrentUserFailure(statusCode: nil)
     await service.refreshCurrentUserForStartup()
@@ -988,7 +988,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(service.baseURL, "https://account-a.local")
     XCTAssertEqual(service.token, "active-token")
     XCTAssertEqual(service.currentUser?.user_name, "account-a")
-    XCTAssertNil(service.sessionManager.loginDraft)
+    XCTAssertNil(service.fixtureManager.loginDraft)
   }
 
   func testRepeatedAutomaticReloginUnknown401WarnsWithoutClearingExistingSession()
@@ -1042,7 +1042,7 @@ extension SystemSessionBehaviorTests {
 
     XCTAssertEqual(service.token, "expired-token")
     XCTAssertEqual(service.currentUser?.user_name, "account-a")
-    XCTAssertNil(service.sessionManager.loginDraft)
+    XCTAssertNil(service.fixtureManager.loginDraft)
   }
 
   func testStaleCredentialRejectionCannotResetNewSessionAuthenticationWarningState()
@@ -1111,7 +1111,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(notifications.count(), 1)
     XCTAssertEqual(service.token, "account-b-token")
     XCTAssertEqual(service.currentUser?.user_name, "account-b")
-    XCTAssertNil(service.sessionManager.loginDraft)
+    XCTAssertNil(service.fixtureManager.loginDraft)
   }
 
   func testAutomaticReloginCredentialRejectionPreservesLoginDraft() async throws {
@@ -1141,10 +1141,10 @@ extension SystemSessionBehaviorTests {
 
     XCTAssertNil(service.token)
     XCTAssertEqual(service.baseURL, "https://session-refresh-tests.local")
-    XCTAssertEqual(service.sessionManager.loginDraft?.username, "account-a")
-    XCTAssertEqual(service.sessionManager.loginDraft?.password, "old-password")
-    XCTAssertEqual(service.sessionManager.loginDraft?.reason, .credentialsRejected)
-    let loginViewModel = LoginViewModel(manager: service.sessionManager)
+    XCTAssertEqual(service.fixtureManager.loginDraft?.username, "account-a")
+    XCTAssertEqual(service.fixtureManager.loginDraft?.password, "old-password")
+    XCTAssertEqual(service.fixtureManager.loginDraft?.reason, .credentialsRejected)
+    let loginViewModel = LoginViewModel(manager: service.fixtureManager)
     XCTAssertEqual(loginViewModel.serverURL, "https://session-refresh-tests.local")
     XCTAssertEqual(loginViewModel.username, "account-a")
     XCTAssertEqual(loginViewModel.password, "old-password")
@@ -1181,10 +1181,10 @@ extension SystemSessionBehaviorTests {
     } catch is CancellationError {}
 
     XCTAssertNil(service.token)
-    XCTAssertEqual(service.sessionManager.loginDraft?.username, "account-a")
-    XCTAssertEqual(service.sessionManager.loginDraft?.password, "saved-password")
-    XCTAssertEqual(service.sessionManager.loginDraft?.reason, .mfaUnsupported)
-    let loginViewModel = LoginViewModel(manager: service.sessionManager)
+    XCTAssertEqual(service.fixtureManager.loginDraft?.username, "account-a")
+    XCTAssertEqual(service.fixtureManager.loginDraft?.password, "saved-password")
+    XCTAssertEqual(service.fixtureManager.loginDraft?.reason, .mfaUnsupported)
+    let loginViewModel = LoginViewModel(manager: service.fixtureManager)
     XCTAssertTrue(loginViewModel.showsMFAUnsupportedNotice)
 
     let didLogin = await loginViewModel.login()
@@ -1202,7 +1202,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertFalse(rejectedRetry)
     XCTAssertFalse(loginViewModel.showsMFAUnsupportedNotice)
     XCTAssertEqual(loginViewModel.errorMessage, "用户名或密码错误")
-    XCTAssertEqual(service.sessionManager.loginDraft?.reason, .credentialsRejected)
+    XCTAssertEqual(service.fixtureManager.loginDraft?.reason, .credentialsRejected)
   }
 
   func testSuccessfulPasswordLoginAcceptsAuthenticatedUserWithoutFeaturePermissions()
@@ -1261,10 +1261,10 @@ extension SystemSessionBehaviorTests {
     }
 
     XCTAssertNil(service.token)
-    XCTAssertEqual(service.sessionManager.loginDraft?.serverURL, "https://session-refresh-tests.local")
-    XCTAssertEqual(service.sessionManager.loginDraft?.username, "account-a")
-    XCTAssertEqual(service.sessionManager.loginDraft?.password, "wrong-password")
-    XCTAssertEqual(service.sessionManager.loginDraft?.reason, .credentialsRejected)
+    XCTAssertEqual(service.fixtureManager.loginDraft?.serverURL, "https://session-refresh-tests.local")
+    XCTAssertEqual(service.fixtureManager.loginDraft?.username, "account-a")
+    XCTAssertEqual(service.fixtureManager.loginDraft?.password, "wrong-password")
+    XCTAssertEqual(service.fixtureManager.loginDraft?.reason, .credentialsRejected)
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/system/global/user" }.count, 1)
     XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1)
@@ -1295,10 +1295,10 @@ extension SystemSessionBehaviorTests {
     } catch is CancellationError {}
 
     XCTAssertNil(service.token)
-    XCTAssertEqual(service.sessionManager.loginDraft?.serverURL, "https://session-refresh-tests.local")
-    XCTAssertEqual(service.sessionManager.loginDraft?.username, "account-a")
-    XCTAssertNil(service.sessionManager.loginDraft?.password)
-    XCTAssertEqual(service.sessionManager.loginDraft?.reason, .missingCredentials)
+    XCTAssertEqual(service.fixtureManager.loginDraft?.serverURL, "https://session-refresh-tests.local")
+    XCTAssertEqual(service.fixtureManager.loginDraft?.username, "account-a")
+    XCTAssertNil(service.fixtureManager.loginDraft?.password)
+    XCTAssertEqual(service.fixtureManager.loginDraft?.reason, .missingCredentials)
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/dashboard/storage" }.count, 1)
     XCTAssertFalse(paths.contains("/api/v1/login/access-token"))
@@ -1364,10 +1364,10 @@ extension SystemSessionBehaviorTests {
 
     XCTAssertNil(service.token)
     XCTAssertNil(service.currentUser)
-    XCTAssertEqual(service.sessionManager.loginDraft?.serverURL, "https://session-refresh-tests.local")
-    XCTAssertEqual(service.sessionManager.loginDraft?.username, "test-user")
-    XCTAssertEqual(service.sessionManager.loginDraft?.password, "wrong-password")
-    XCTAssertEqual(service.sessionManager.loginDraft?.reason, .credentialsRejected)
+    XCTAssertEqual(service.fixtureManager.loginDraft?.serverURL, "https://session-refresh-tests.local")
+    XCTAssertEqual(service.fixtureManager.loginDraft?.username, "test-user")
+    XCTAssertEqual(service.fixtureManager.loginDraft?.password, "wrong-password")
+    XCTAssertEqual(service.fixtureManager.loginDraft?.reason, .credentialsRejected)
     // 凭据被拒会清空会话，ContentView 随即切到登录页，设置页和行内结论一起销毁。
     XCTAssertNil(viewModel.refreshOutcome)
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
@@ -1406,9 +1406,9 @@ extension SystemSessionBehaviorTests {
 
     XCTAssertNil(service.token)
     XCTAssertNil(service.currentUser)
-    XCTAssertEqual(service.sessionManager.loginDraft?.username, "test-user")
-    XCTAssertEqual(service.sessionManager.loginDraft?.password, "saved-password")
-    XCTAssertEqual(service.sessionManager.loginDraft?.reason, .mfaUnsupported)
+    XCTAssertEqual(service.fixtureManager.loginDraft?.username, "test-user")
+    XCTAssertEqual(service.fixtureManager.loginDraft?.password, "saved-password")
+    XCTAssertEqual(service.fixtureManager.loginDraft?.reason, .mfaUnsupported)
     // MFA 同样会清空会话并切到登录页，结论没有可显示的宿主。
     XCTAssertNil(viewModel.refreshOutcome)
   }
@@ -1432,7 +1432,7 @@ extension SystemSessionBehaviorTests {
     let viewModel = SystemViewModel(apiService: service)
     XCTAssertNotEqual(viewModel.storageDescription, "未登录")
 
-    service.sessionManager.logout()
+    service.fixtureManager.logout()
 
     XCTAssertEqual(viewModel.storageDescription, "未登录")
   }
@@ -1465,7 +1465,7 @@ extension SystemSessionBehaviorTests {
     await SessionRefreshURLProtocol.stub.waitForRequest(path: "/api/v1/user/current")
 
     await SessionRefreshURLProtocol.stub.setHoldLoginResponses(true)
-    let reloginTask = Task { try await service.sessionManager.reloginStoredSession() }
+    let reloginTask = Task { try await service.fixtureManager.reloginStoredSession() }
     await SessionRefreshURLProtocol.stub.waitForLoginRequest()
 
     await SessionRefreshURLProtocol.stub.releaseUnauthorizedResponses()

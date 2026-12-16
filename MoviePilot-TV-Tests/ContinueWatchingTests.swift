@@ -156,7 +156,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       access_token: "another-token", token_type: "bearer",
       super_user: service.currentUser?.super_user, permissions: service.currentUser?.permissions,
       user_id: 8, user_name: "cw-other", avatar: nil)
-    service.sessionManager.replaceSession(
+    service.fixtureManager.replaceSession(
       baseURL: service.baseURL, token: other.access_token, currentUser: other,
       username: other.user_name, password: nil, persist: false)
     XCTAssertFalse(service.isValid)

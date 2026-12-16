@@ -277,7 +277,7 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
     service.tokenForTesting = nil
     service.currentUserForTesting = nil
 
-    let token = try await service.sessionManager.login(username: "locked", password: "password")
+    let token = try await service.fixtureManager.login(username: "locked", password: "password")
 
     XCTAssertEqual(token.access_token, "limited-token")
     XCTAssertFalse(token.hasLoginAccessibleFeature)
@@ -304,7 +304,7 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
     service.tokenForTesting = nil
     service.currentUserForTesting = nil
 
-    let token = try await service.sessionManager.login(username: "default-user", password: "password")
+    let token = try await service.fixtureManager.login(username: "default-user", password: "password")
 
     XCTAssertEqual(token.permissions, [:])
     XCTAssertFalse(token.hasLoginAccessibleFeature)
@@ -334,7 +334,7 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
     service.tokenForTesting = nil
     service.currentUserForTesting = nil
 
-    let token = try await service.sessionManager.login(username: "manage-user", password: "password")
+    let token = try await service.fixtureManager.login(username: "manage-user", password: "password")
 
     XCTAssertEqual(token.access_token, "limited-token")
     XCTAssertFalse(token.canAccess(.discovery))
@@ -369,7 +369,7 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
     service.tokenForTesting = nil
     service.currentUserForTesting = nil
 
-    let token = try await service.sessionManager.login(username: "web-user", password: "password")
+    let token = try await service.fixtureManager.login(username: "web-user", password: "password")
 
     XCTAssertEqual(token.permissions, ["discovery": true])
     XCTAssertTrue(token.canAccess(.discovery))
@@ -623,12 +623,12 @@ extension TokenPermissionCompatibilityTests {
       access_token: "old-token", token_type: "bearer", super_user: FlexibleBool(false),
       permissions: ["discovery": true], user_id: 77, user_name: "refreshed-user", avatar: nil)
     let old = APIService.testingInstance()
-    old.sessionManager.replaceSession(
+    old.fixtureManager.replaceSession(
       baseURL: base, token: oldUser.access_token, currentUser: oldUser,
       username: nil, password: nil, persist: true,
       check: AccountCheck(owner: .denied(403), settings: GlobalSettings(BACKEND_VERSION: "v3.3.5")))
-    let previousID = old.sessionManager.current.session.imageNamespace
-    let apiRoot = APIService.testingInstance().sessionManager!
+    let previousID = old.fixtureManager.current.session.imageNamespace
+    let apiRoot = APIService.testingInstance().fixtureManager
     var api: APIService { apiRoot.current }
     XCTAssertEqual(api.session.imageNamespace, previousID)
     let protected = try XCTUnwrap(URL(string: base + "/api/v1/system/img/poster"))
@@ -643,7 +643,7 @@ extension TokenPermissionCompatibilityTests {
       let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(stored.utf8)) as? [String: Any])
       return json["formatVersion"] as? Int
     }
-    api.sessionManager.replaceSession(
+    api.fixtureManager.replaceSession(
       baseURL: base, token: api.token, currentUser: api.currentUser,
       username: nil, password: nil, persist: true,
       source: .renewal, check: AccountCheck(owner: .denied(403), settings: GlobalSettings(BACKEND_VERSION: "v3.3.5")))
@@ -659,7 +659,7 @@ extension TokenPermissionCompatibilityTests {
     }
     let store = TopShelfSharedStore(containerURL: folder)
     let manager = TopShelfManager(
-      manager: api.sessionManager, store: store, defaults: defaults, fetchSources: { [] },
+      manager: api.fixtureManager, store: store, defaults: defaults, fetchSources: { [] },
       fetchRecommendations: { _ in
         [MediaInfo(tmdb_id: 17, title: "电影", type: "电影", poster_path: "https://images.local/17.jpg")]
       },

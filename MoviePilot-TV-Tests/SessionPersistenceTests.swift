@@ -119,10 +119,10 @@ extension SystemSessionBehaviorTests {
     let restoredService = APIService.testingInstance()
 
     XCTAssertNil(restoredService.token)
-    XCTAssertEqual(restoredService.sessionManager.loginDraft?.serverURL, "")
-    XCTAssertEqual(restoredService.sessionManager.loginDraft?.username, "legacy-user")
-    XCTAssertEqual(restoredService.sessionManager.loginDraft?.password, "legacy-password")
-    XCTAssertEqual(restoredService.sessionManager.loginDraft?.reason, .missingServerURL)
+    XCTAssertEqual(restoredService.fixtureManager.loginDraft?.serverURL, "")
+    XCTAssertEqual(restoredService.fixtureManager.loginDraft?.username, "legacy-user")
+    XCTAssertEqual(restoredService.fixtureManager.loginDraft?.password, "legacy-password")
+    XCTAssertEqual(restoredService.fixtureManager.loginDraft?.reason, .missingServerURL)
   }
 
   func testLegacyPlaintextLoginDraftMigratesToKeychain() {
@@ -146,12 +146,12 @@ extension SystemSessionBehaviorTests {
     let restoredService = APIService.testingInstance()
 
     XCTAssertNil(restoredService.token)
-    XCTAssertEqual(restoredService.sessionManager.loginDraft?.serverURL, "https://fallback.local")
-    XCTAssertEqual(restoredService.sessionManager.loginDraft?.username, "fallback-user")
-    XCTAssertEqual(restoredService.sessionManager.loginDraft?.password, "fallback-password")
-    XCTAssertEqual(restoredService.sessionManager.loginDraft?.reason, .credentialsRejected)
+    XCTAssertEqual(restoredService.fixtureManager.loginDraft?.serverURL, "https://fallback.local")
+    XCTAssertEqual(restoredService.fixtureManager.loginDraft?.username, "fallback-user")
+    XCTAssertEqual(restoredService.fixtureManager.loginDraft?.password, "fallback-password")
+    XCTAssertEqual(restoredService.fixtureManager.loginDraft?.reason, .credentialsRejected)
     XCTAssertNil(UserDefaults.standard.object(forKey: "loginDraft.v1"))
-    XCTAssertEqual(APIService.testingInstance().sessionManager.loginDraft, restoredService.sessionManager.loginDraft)
+    XCTAssertEqual(APIService.testingInstance().fixtureManager.loginDraft, restoredService.fixtureManager.loginDraft)
   }
 
   func testLoginDraftTombstoneBlocksStalePasswordCopies() {
@@ -173,7 +173,7 @@ extension SystemSessionBehaviorTests {
 
     let restoredService = APIService.testingInstance()
 
-    XCTAssertNil(restoredService.sessionManager.loginDraft)
+    XCTAssertNil(restoredService.fixtureManager.loginDraft)
   }
 
   func testIsolatedTestingInstanceDoesNotLoadLeftoverLoginDraft() {
@@ -193,14 +193,14 @@ extension SystemSessionBehaviorTests {
     UserDefaults.standard.set(leftoverDraft, forKey: "loginDraft.v1")
 
     let isolated = APIService.isolatedTestingInstance()
-    XCTAssertNil(isolated.sessionManager.loginDraft)
+    XCTAssertNil(isolated.fixtureManager.loginDraft)
 
     isolated.replaceSessionForTesting(
       baseURL: "https://session-refresh-tests.local",
       token: "token",
       currentUser: sessionToken(userId: 1, accessToken: "token", userName: "test-user")
     )
-    XCTAssertNil(isolated.sessionManager.loginDraft)
+    XCTAssertNil(isolated.fixtureManager.loginDraft)
     XCTAssertEqual(UserDefaults.standard.string(forKey: "loginDraft.v1"), leftoverDraft)
   }
 
@@ -246,14 +246,14 @@ extension SystemSessionBehaviorTests {
     )
 
     let service = APIService.testingInstance()
-    XCTAssertEqual(service.sessionManager.loginDraft?.username, "leftover-user")
+    XCTAssertEqual(service.fixtureManager.loginDraft?.username, "leftover-user")
 
     service.replaceSessionForTesting(
       baseURL: "https://session-refresh-tests.local",
       token: "token",
       currentUser: sessionToken(userId: 1, accessToken: "token", userName: "test-user")
     )
-    XCTAssertNil(service.sessionManager.loginDraft)
+    XCTAssertNil(service.fixtureManager.loginDraft)
   }
 
   func testLegacyCredentialsWithoutTokenAreClearedInsteadOfReloggedIn() {
@@ -287,7 +287,7 @@ extension SystemSessionBehaviorTests {
     defer { snapshot.restore() }
     let service = APIService.testingInstance()
 
-    _ = try await service.sessionManager.login(
+    _ = try await service.fixtureManager.login(
       username: "test-user",
       password: "test-password",
       serverURL: "https://session-refresh-tests.local"

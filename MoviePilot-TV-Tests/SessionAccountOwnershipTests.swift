@@ -223,7 +223,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
   func testNewAdministratorCanSetUpTrialRulesWhenOldMutationCausesRenewal() async throws {
     let manager = try await login()
     let old = manager.current
-    let root = ContentViewModel(manager: old.sessionManager)
+    let root = ContentViewModel(manager: old.fixtureManager)
     await root.prepareStartupIfNeeded()
     let subscriptions = SubscriptionsViewModel(apiService: old)
     let row = Subscribe(id: 12, name: "电影", type: "电影", state: "S", tmdbid: 101)

@@ -287,7 +287,7 @@ class APIService: ObservableObject {
 
   /// 旧任务可能晚于切换账号才结束。它读到的始终是发起请求的实例状态，不会跟随管理器换人。
   private(set) var session: APIServiceSessionState
-  weak var sessionManager: SessionManager!
+  weak var sessionManager: SessionManager?
   private let sessionConfiguration: URLSessionConfiguration
   private var runtime: APIServiceSessionRuntime
   // 换票后，下载任务和跳转回调可能比旧传输活得更久。弱引用让它们自然释放，
@@ -333,10 +333,6 @@ class APIService: ObservableObject {
         settings = nil
       }
       install(next, cookies: cookies, check: nil, probe: false)
-    }
-
-    var storedCredentialsForTesting: (username: String?, password: String?) {
-      (sessionManager.storedUsername, sessionManager.storedPassword)
     }
 
     /// 测试用：会话作用域里的播放协调器由测试创建（连媒体服务器、查 TMDB 走测试替身），详情页等经 `sessionScope` 拿到的就是它。

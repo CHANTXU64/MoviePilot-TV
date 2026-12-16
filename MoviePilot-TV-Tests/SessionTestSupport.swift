@@ -153,6 +153,16 @@ private var apiServiceProtocolClasses: [AnyClass] = []
 
 @MainActor
 extension APIService {
+  /// 仅用于测试明确持有管理器的客户端。验证释放行为时直接检查 sessionManager。
+  var fixtureManager: SessionManager {
+    guard let sessionManager else { preconditionFailure("测试必须持有客户端所属的会话管理器") }
+    return sessionManager
+  }
+
+  var storedCredentialsForTesting: (username: String?, password: String?) {
+    (fixtureManager.storedUsername, fixtureManager.storedPassword)
+  }
+
   var baseURLForTesting: String {
     get { baseURL }
     set {
@@ -246,7 +256,7 @@ extension APIService {
     replaceSessionWithoutPersistingServerURL(
       baseURL: baseURL, token: token, currentUser: currentUser,
       username: username, password: password, cookies: cookies)
-    sessionManager.loginDraft = nil
+    fixtureManager.loginDraft = nil
   }
 
   func setStoredCredentialsForTesting(username: String?, password: String?) {
@@ -263,7 +273,7 @@ extension APIService {
     password: String?,
     cookies: [HTTPCookie]
   ) {
-    sessionManager.configureFixture(
+    fixtureManager.configureFixture(
       baseURL: baseURL, token: token, currentUser: currentUser,
       username: username, password: password, cookies: cookies)
   }
@@ -319,7 +329,7 @@ struct SystemSessionServiceSnapshot {
       baseURL: service.baseURL,
       token: service.token,
       currentUser: service.currentUser,
-      loginDraft: service.sessionManager.loginDraft,
+      loginDraft: service.fixtureManager.loginDraft,
       storedUsername: service.storedCredentialsForTesting.username,
       storedPassword: service.storedCredentialsForTesting.password,
       tokenKeychain: KeychainHelper.shared.read(service: "MoviePilot-TV", account: "accessToken"),
@@ -341,7 +351,7 @@ struct SystemSessionServiceSnapshot {
 
   @MainActor
   func restore(to service: APIService) {
-    let service = service.sessionManager.current
+    let service = service.fixtureManager.current
     service.replaceSessionForTesting(
       baseURL: baseURL,
       token: token,
@@ -349,7 +359,7 @@ struct SystemSessionServiceSnapshot {
       username: storedUsername,
       password: storedPassword
     )
-    service.sessionManager.loginDraft = loginDraft
+    service.fixtureManager.loginDraft = loginDraft
     service.settings = settings
     service.useImageCache = useImageCache
     service.restorePersistenceSnapshotForTesting(persistence)

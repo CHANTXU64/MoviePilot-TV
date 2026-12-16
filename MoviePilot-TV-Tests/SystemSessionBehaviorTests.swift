@@ -105,10 +105,10 @@ final class SystemSessionBehaviorTests: XCTestCase {
     XCTAssertEqual(result, .refreshFailed)
     XCTAssertNil(service.token)
     XCTAssertNil(service.currentUser)
-    XCTAssertEqual(service.sessionManager.loginDraft?.serverURL, "https://session-refresh-tests.local")
-    XCTAssertEqual(service.sessionManager.loginDraft?.username, "test-user")
-    XCTAssertEqual(service.sessionManager.loginDraft?.password, "test-password")
-    XCTAssertEqual(service.sessionManager.loginDraft?.reason, .credentialsRejected)
+    XCTAssertEqual(service.fixtureManager.loginDraft?.serverURL, "https://session-refresh-tests.local")
+    XCTAssertEqual(service.fixtureManager.loginDraft?.username, "test-user")
+    XCTAssertEqual(service.fixtureManager.loginDraft?.password, "test-password")
+    XCTAssertEqual(service.fixtureManager.loginDraft?.reason, .credentialsRejected)
     let logoutNotificationCount = logoutNotifications.count()
     XCTAssertEqual(logoutNotificationCount, 0)
     XCTAssertNil(UserDefaults.standard.string(forKey: markerKey))
@@ -542,7 +542,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
 
     XCTAssertNotNil(preloader.peekTask(for: media))
 
-    service.sessionManager.logout()
+    service.fixtureManager.logout()
 
     try await waitUntil {
       preloader.peekTask(for: media) == nil
@@ -958,7 +958,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
     let viewModel = SystemViewModel(apiService: service)
     viewModel.refreshOutcome = .succeeded(finishedAt: Date())
 
-    service.sessionManager.logout()
+    service.fixtureManager.logout()
 
     XCTAssertNil(viewModel.refreshOutcome)
     XCTAssertNil(viewModel.refreshOutcomeText(at: Date()))
@@ -990,7 +990,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
     // 等登录请求真的发出，确认刷新确实在途，再登出制造交错。
     await SessionRefreshURLProtocol.stub.waitForLoginRequest()
 
-    service.sessionManager.logout()
+    service.fixtureManager.logout()
     await SessionRefreshURLProtocol.stub.releaseLoginResponses()
     await refreshTask.value
 

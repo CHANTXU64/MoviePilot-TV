@@ -66,7 +66,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     defer { APIService.removeURLProtocolForTesting(ContentViewModelURLProtocol.self) }
 
     await ContentViewModelURLProtocol.stub.reset()
-    let sessionRoot = APIService.testingInstance().sessionManager!
+    let sessionRoot = APIService.testingInstance().fixtureManager
     var service: APIService { sessionRoot.current }
     let snapshot = ContentViewModelServiceSnapshot.capture(service: service)
     var viewModel: ContentViewModel?
@@ -83,7 +83,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
       permissions: ["discovery": false, "search": false, "subscribe": false, "manage": true]
     )
 
-    viewModel = ContentViewModel(manager: service.sessionManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    viewModel = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
 
     XCTAssertNotNil(viewModel?.accountPermissionWarning)
   }
@@ -116,7 +116,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
       permissions: ["discovery": true, "search": false, "subscribe": false, "manage": false]
     )
 
-    viewModel = ContentViewModel(manager: service.sessionManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    viewModel = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     XCTAssertTrue(viewModel?.isLoggedIn == true)
     XCTAssertTrue(viewModel?.isPreparingStartupSession == true)
     await viewModel?.prepareStartupIfNeeded()
@@ -137,7 +137,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     await ContentViewModelURLProtocol.stub.rejectSettingsToken("expired-token")
     await ContentViewModelURLProtocol.stub.setCurrentUserStatusCode(403)
     await ContentViewModelURLProtocol.stub.setHoldLoginResponses(true)
-    let sessionRoot = APIService.testingInstance().sessionManager!
+    let sessionRoot = APIService.testingInstance().fixtureManager
     var service: APIService { sessionRoot.current }
     let snapshot = ContentViewModelServiceSnapshot.capture(service: service)
     let markerKey = APIService.sessionRefreshAppVersionKey
@@ -165,7 +165,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.setStoredCredentialsForTesting(
       username: "startup-user", password: "startup-password")
 
-    viewModel = ContentViewModel(manager: service.sessionManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    viewModel = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
     for _ in 0..<50 { await Task.yield() }
 
@@ -229,14 +229,14 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.tokenForTesting = "expired-token"
     service.currentUserForTesting = nil
 
-    viewModel = ContentViewModel(manager: service.sessionManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    viewModel = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await viewModel?.prepareStartupIfNeeded()
 
     XCTAssertNil(service.token)
     XCTAssertNil(service.currentUser)
     XCTAssertFalse(viewModel?.isLoggedIn == true)
-    XCTAssertEqual(service.sessionManager.loginDraft?.serverURL, "https://startup-token-only.content-view-model-tests.local")
-    XCTAssertEqual(service.sessionManager.loginDraft?.reason, .missingCredentials)
+    XCTAssertEqual(service.fixtureManager.loginDraft?.serverURL, "https://startup-token-only.content-view-model-tests.local")
+    XCTAssertEqual(service.fixtureManager.loginDraft?.reason, .missingCredentials)
   }
 
   func testAccountPermissionWarningClearsWhenCurrentUserRegainsRecommendedPermissions() async throws {
@@ -257,7 +257,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.tokenForTesting = "limited-token"
     service.currentUserForTesting = nil
 
-    viewModel = ContentViewModel(manager: service.sessionManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    viewModel = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     service.currentUserForTesting = token(
       "limited-token",
       userName: "limited-user",
@@ -280,7 +280,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
   }
 
   func testAccountPermissionWarningReappearsForDifferentStableUserID() async throws {
-    let sessionRoot = APIService.testingInstance().sessionManager!
+    let sessionRoot = APIService.testingInstance().fixtureManager
     var service: APIService { sessionRoot.current }
     let snapshot = ContentViewModelServiceSnapshot.capture(service: service)
     var viewModel: ContentViewModel?
@@ -305,7 +305,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
       token: accountA.access_token,
       currentUser: accountA
     )
-    viewModel = ContentViewModel(manager: service.sessionManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    viewModel = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     let accountAWarningID = try XCTUnwrap(viewModel?.accountPermissionWarning?.id)
 
     viewModel?.accountPermissionWarning = nil
@@ -353,7 +353,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.currentUserForTesting = token("token-a", userName: "first-user")
     service.settings = nil
 
-    viewModel = ContentViewModel(manager: service.sessionManager, warningDefaults: warningDefaults,
+    viewModel = ContentViewModel(manager: service.fixtureManager, warningDefaults: warningDefaults,
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
 
     await viewModel?.prepareStartupIfNeeded()
@@ -416,7 +416,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     let key = "acknowledgedBackendVersionWarnings"
     defaults.set([service.baseURL: ["3.0.3|v3.0.10-1", "3.0.3|v3.0.10"]], forKey: key)
     let model = ContentViewModel(
-      manager: service.sessionManager, warningDefaults: defaults,
+      manager: service.fixtureManager, warningDefaults: defaults,
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await model.prepareStartupIfNeeded()
     XCTAssertEqual(service.settings?.BACKEND_VERSION, "v3.0.3")
@@ -453,7 +453,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.currentUserForTesting = token("token-a", userName: "first-user")
     service.settings = nil
 
-    viewModel = ContentViewModel(manager: service.sessionManager, warningDefaults: warningDefaults,
+    viewModel = ContentViewModel(manager: service.fixtureManager, warningDefaults: warningDefaults,
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await viewModel?.prepareStartupIfNeeded()
     XCTAssertEqual(viewModel?.backendVersionWarning?.backendVersion, "v3.0.3")
@@ -462,7 +462,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     viewModel?.acknowledgeBackendVersionWarning(displayedWarning)
     viewModel = nil
     let restoredDefaults = try XCTUnwrap(UserDefaults(suiteName: warningSuite))
-    viewModel = ContentViewModel(manager: service.sessionManager, warningDefaults: restoredDefaults,
+    viewModel = ContentViewModel(manager: service.fixtureManager, warningDefaults: restoredDefaults,
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await viewModel?.prepareStartupIfNeeded()
 
@@ -470,7 +470,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
 
     service.settings = nil
     service.setStoredCredentialsForTesting(username: "startup-user", password: "startup-password")
-    _ = try await service.sessionManager.reloginStoredSession()
+    _ = try await service.fixtureManager.reloginStoredSession()
     try await waitUntil("renewal should finish loading settings with the new token") {
       service.settings?.BACKEND_VERSION == "v3.0.3"
     }
@@ -482,7 +482,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
 
     viewModel = nil
     viewModel = ContentViewModel(
-      manager: service.sessionManager, warningDefaults: restoredDefaults, appVersion: "v0.3.2",
+      manager: service.fixtureManager, warningDefaults: restoredDefaults, appVersion: "v0.3.2",
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await viewModel?.prepareStartupIfNeeded()
     XCTAssertNil(viewModel?.backendVersionWarning, "TV 端更新但兼容门槛不变时不应重弹")
@@ -490,7 +490,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     viewModel = nil
     service.baseURLForTesting = "https://other-ancient.content-view-model-tests.local"
     viewModel = ContentViewModel(
-      manager: service.sessionManager, warningDefaults: restoredDefaults, appVersion: "v0.3.2",
+      manager: service.fixtureManager, warningDefaults: restoredDefaults, appVersion: "v0.3.2",
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await viewModel?.prepareStartupIfNeeded()
     XCTAssertEqual(viewModel?.backendVersionWarning?.backendVersion, "v3.0.3")
@@ -498,7 +498,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     viewModel = nil
     service.baseURLForTesting = "https://ancient.content-view-model-tests.local"
     viewModel = ContentViewModel(
-      manager: service.sessionManager,
+      manager: service.fixtureManager,
       warningDefaults: restoredDefaults,
       appVersion: "v0.3.3",
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry(extraVersions: ["v3.0.7", "v3.1.0"])
@@ -509,7 +509,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     viewModel = nil
     service.baseURLForTesting = "https://other-ancient.content-view-model-tests.local"
     viewModel = ContentViewModel(
-      manager: service.sessionManager, warningDefaults: restoredDefaults, appVersion: "v0.3.3",
+      manager: service.fixtureManager, warningDefaults: restoredDefaults, appVersion: "v0.3.3",
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry(extraVersions: ["v3.0.3"]))
     await viewModel?.prepareStartupIfNeeded()
     XCTAssertEqual(service.settings?.BACKEND_VERSION, "v3.0.3")
@@ -544,7 +544,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.currentUserForTesting = token("token-a", userName: "first-user")
     service.settings = nil
 
-    viewModel = ContentViewModel(manager: service.sessionManager, warningDefaults: warningDefaults,
+    viewModel = ContentViewModel(manager: service.fixtureManager, warningDefaults: warningDefaults,
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await viewModel?.prepareStartupIfNeeded()
     XCTAssertEqual(viewModel?.backendVersionWarning?.backendVersion, "v3.0.3")
@@ -587,7 +587,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.currentUserForTesting = token("token-a", userName: "first-user")
     service.settings = nil
 
-    viewModel = ContentViewModel(manager: service.sessionManager, warningDefaults: warningDefaults,
+    viewModel = ContentViewModel(manager: service.fixtureManager, warningDefaults: warningDefaults,
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await viewModel?.prepareStartupIfNeeded()
     XCTAssertEqual(viewModel?.backendVersionWarning?.backendVersion, "v3.0.3")
@@ -596,7 +596,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     await ContentViewModelURLProtocol.stub.setBackendVersionOverride("v3.0.10-1")
     service.settings = nil
     service.setStoredCredentialsForTesting(username: "startup-user", password: "startup-password")
-    _ = try await service.sessionManager.reloginStoredSession()
+    _ = try await service.fixtureManager.reloginStoredSession()
     for _ in 0..<200 {
       let requests = await ContentViewModelURLProtocol.stub.requestCount(
         path: "/api/v1/system/global/user", authorization: "Bearer fresh-startup-token")
@@ -642,7 +642,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.settings = nil
 
     viewModel = ContentViewModel(
-      manager: service.sessionManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+      manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await viewModel?.prepareStartupIfNeeded()
 
     // 首次 settings 失败：不弹窗，也不把版本检查记成已完成的终态。
@@ -688,7 +688,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.currentUserForTesting = token("token-a", userName: "first-user")
     service.settings = nil
 
-    model = ContentViewModel(manager: service.sessionManager, warningDefaults: warningDefaults,
+    model = ContentViewModel(manager: service.fixtureManager, warningDefaults: warningDefaults,
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await model?.prepareStartupIfNeeded()
     let displayed = try XCTUnwrap(model?.backendVersionWarningPresentation)
@@ -745,7 +745,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.currentUserForTesting = token("token-a", userName: "first-user")
     service.settings = nil
 
-    let model = ContentViewModel(manager: service.sessionManager, warningDefaults: warningDefaults,
+    let model = ContentViewModel(manager: service.fixtureManager, warningDefaults: warningDefaults,
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await model.prepareStartupIfNeeded()
     let unknown = try XCTUnwrap(model.backendVersionWarning)
@@ -755,8 +755,8 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     let host = UIHostingController(rootView: ContentView(viewModel: model)
       .environment(\.scenePhase, .active)
       .environmentObject(TopShelfNavigationRouter(store: nil))
-      .environmentObject(TopShelfManager(manager: service.sessionManager, store: nil))
-      .environmentObject(NotificationManager(manager: service.sessionManager)))
+      .environmentObject(TopShelfManager(manager: service.fixtureManager, store: nil))
+      .environmentObject(NotificationManager(manager: service.fixtureManager)))
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
     let window = UIWindow(windowScene: scene)
@@ -825,7 +825,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.currentUserForTesting = token("token-a", userName: "first-user")
     service.settings = nil
 
-    model = ContentViewModel(manager: service.sessionManager, warningDefaults: warningDefaults)
+    model = ContentViewModel(manager: service.fixtureManager, warningDefaults: warningDefaults)
     await model?.prepareStartupIfNeeded()
     XCTAssertEqual(service.settings?.BACKEND_VERSION, "v3.0.10-1")
     XCTAssertNil(model?.backendVersionWarning, "源码核对后登记的版本不提示")
@@ -908,7 +908,7 @@ private struct ContentViewModelServiceSnapshot {
       baseURL: service.baseURL,
       token: service.token,
       currentUser: service.currentUser,
-      loginDraft: service.sessionManager.loginDraft,
+      loginDraft: service.fixtureManager.loginDraft,
       settings: service.settings,
       serverURLDefaults: UserDefaults.standard.string(forKey: "serverURL"),
       tokenKeychain: KeychainHelper.shared.read(service: "MoviePilot-TV", account: "accessToken"),
@@ -930,7 +930,7 @@ private struct ContentViewModelServiceSnapshot {
       token: token,
       currentUser: currentUser
     )
-    service.sessionManager.loginDraft = loginDraft
+    service.fixtureManager.loginDraft = loginDraft
     service.settings = settings
     service.restorePersistenceSnapshotForTesting(persistence)
     restoreDefaults(value: serverURLDefaults, forKey: "serverURL")

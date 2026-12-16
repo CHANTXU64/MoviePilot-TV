@@ -97,7 +97,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
           XCTAssertEqual(stored.searchRejection, "MoviePilot 拒绝试看补搜")
         }
         XCTAssertEqual(sleeper.driveCount, 0)
-        try api.sessionManager.acceptProbe(
+        try api.fixtureManager.acceptProbe(
           from: api, credential: api.session.credentialID, user: api.currentUser,
           check: AccountCheck(owner: .denied(403), settings: api.settings))
         resumed.resumeIfVerified()
@@ -130,7 +130,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
         XCTAssertEqual(resumed.credentials.first?.subscriptionID, 81)
         XCTAssertEqual(resumed.credentials.first?.batchID, expectedBatch)
         XCTAssertEqual(sleeper.driveCount, 0)
-        try api.sessionManager.acceptProbe(
+        try api.fixtureManager.acceptProbe(
           from: api, credential: api.session.credentialID, user: api.currentUser,
           check: AccountCheck(owner: .denied(403), settings: api.settings))
         resumed.resumeIfVerified()

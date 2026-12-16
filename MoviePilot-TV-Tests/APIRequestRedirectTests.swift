@@ -33,10 +33,10 @@ final class APIRequestRedirectTests: XCTestCase {
     APIRequestRedirectURLProtocol.setRedirects {
       $0.login = URL(string: "https://redirect-tests.local/api/v1/login/access-token/")
     }
-    let sessionRoot = makeService().sessionManager!
+    let sessionRoot = makeService().fixtureManager
     var service: APIService { sessionRoot.current }
 
-    let token = try await service.sessionManager.login(
+    let token = try await service.fixtureManager.login(
       username: "user", password: "pass", serverURL: "https://redirect-tests.local")
 
     XCTAssertEqual(token.access_token, "token-after-redirect")
@@ -57,7 +57,7 @@ final class APIRequestRedirectTests: XCTestCase {
       $0.login = URL(string: "https://redirect-elsewhere.local/api/v1/login/access-token?hop=2")
     }
     let service = makeService()
-    let viewModel = LoginViewModel(manager: service.sessionManager)
+    let viewModel = LoginViewModel(manager: service.fixtureManager)
     viewModel.serverURL = "https://redirect-tests.local"
     viewModel.username = "user"
     viewModel.password = "pass"
@@ -77,7 +77,7 @@ final class APIRequestRedirectTests: XCTestCase {
   func testLoginPageRefusesHTTPSRedirectToHTTPOnSameServer() async throws {
     let service = makeService()
     defer { clearSession(service) }
-    let model = LoginViewModel(manager: service.sessionManager)
+    let model = LoginViewModel(manager: service.fixtureManager)
     model.serverURL = "https://redirect-tests.local"
     model.username = "user"
     model.password = "pass"
@@ -93,17 +93,17 @@ final class APIRequestRedirectTests: XCTestCase {
 
   /// 后台重登没有用户在场，也不能把保存的密码明文发出去。
   func testStoredCredentialsRefuseDowngradeOutsideLoginPage() async throws {
-    let sessionRoot = makeService().sessionManager!
+    let sessionRoot = makeService().fixtureManager
     var service: APIService { sessionRoot.current }
     defer { clearSession(service) }
     let server = "https://redirect-tests.local"
-    _ = try await service.sessionManager.login(username: "user", password: "pass", serverURL: server)
+    _ = try await service.fixtureManager.login(username: "user", password: "pass", serverURL: server)
     APIRequestRedirectURLProtocol.reset()
     APIRequestRedirectURLProtocol.setRedirects {
       $0.login = URL(string: "http://redirect-tests.local/api/v1/login/access-token")
     }
     do {
-      _ = try await service.sessionManager.reloginStoredSession()
+      _ = try await service.fixtureManager.reloginStoredSession()
       XCTFail("后台重登不能跟随降级跳转")
     } catch let error as APIError {
       XCTAssertEqual(error.configurationFailure, .httpsDowngrade)
@@ -113,16 +113,16 @@ final class APIRequestRedirectTests: XCTestCase {
   }
 
   func testStoredCredentialsFollowUpgradeOutsideLoginPage() async throws {
-    let sessionRoot = makeService().sessionManager!
+    let sessionRoot = makeService().fixtureManager
     var service: APIService { sessionRoot.current }
     defer { clearSession(service) }
     let server = "http://redirect-tests.local"
-    _ = try await service.sessionManager.login(username: "user", password: "pass", serverURL: server)
+    _ = try await service.fixtureManager.login(username: "user", password: "pass", serverURL: server)
     APIRequestRedirectURLProtocol.reset()
     APIRequestRedirectURLProtocol.setRedirects {
       $0.login = URL(string: "https://redirect-tests.local/api/v1/login/access-token")
     }
-    let token = try await service.sessionManager.reloginStoredSession()
+    let token = try await service.fixtureManager.reloginStoredSession()
     XCTAssertEqual(token.access_token, "token-after-redirect")
     XCTAssertEqual(service.baseURL, server)
     let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
@@ -211,11 +211,11 @@ final class APIRequestRedirectTests: XCTestCase {
     APIRequestRedirectURLProtocol.setRedirects {
       $0.login = URL(string: "https://redirect-tests.local/api%2Fv1/login/access-token?hop=2")
     }
-    let sessionRoot = makeService().sessionManager!
+    let sessionRoot = makeService().fixtureManager
     var service: APIService { sessionRoot.current }
 
     do {
-      _ = try await service.sessionManager.login(
+      _ = try await service.fixtureManager.login(
         username: "user", password: "pass", serverURL: "https://redirect-tests.local")
       XCTFail("编码斜杠不能当作 /api/v1/ 的分隔符")
     } catch let error as APIError {
@@ -233,11 +233,11 @@ final class APIRequestRedirectTests: XCTestCase {
     APIRequestRedirectURLProtocol.setRedirects {
       $0.login = URL(string: "https://redirect-tests.local/api/v1/foo%2F..%2F..%2Fsecret")
     }
-    let sessionRoot = makeService().sessionManager!
+    let sessionRoot = makeService().fixtureManager
     var service: APIService { sessionRoot.current }
 
     do {
-      _ = try await service.sessionManager.login(
+      _ = try await service.fixtureManager.login(
         username: "user", password: "pass", serverURL: "https://redirect-tests.local")
       XCTFail("解码后的父目录段不能留在 API 边界内")
     } catch let error as APIError {
@@ -255,7 +255,7 @@ final class APIRequestRedirectTests: XCTestCase {
       $0.login = URL(string: "https://redirect-tests.local/mp/api/v1/login/access-token?hop=2")
     }
     let service = makeService()
-    let viewModel = LoginViewModel(manager: service.sessionManager)
+    let viewModel = LoginViewModel(manager: service.fixtureManager)
     viewModel.serverURL = "http://redirect-tests.local/mp"
     viewModel.username = "user"
     viewModel.password = "pass"
@@ -274,7 +274,7 @@ final class APIRequestRedirectTests: XCTestCase {
   func testLoginSuggestsExactProxyAddressOnlyForTheOriginalEndpoint() async throws {
     let service = makeService()
     defer { clearSession(service) }
-    let model = LoginViewModel(manager: service.sessionManager)
+    let model = LoginViewModel(manager: service.fixtureManager)
     model.username = "user"
     model.password = "pass"
     for scheme in ["https", "http"] {
@@ -304,7 +304,7 @@ final class APIRequestRedirectTests: XCTestCase {
   func testLoginDoesNotRecommendUnsupportedOrMisleadingRedirects() async throws {
     let service = makeService()
     defer { clearSession(service) }
-    let model = LoginViewModel(manager: service.sessionManager)
+    let model = LoginViewModel(manager: service.fixtureManager)
     model.serverURL = "http://redirect-tests.local"
     model.username = "user"
     model.password = "pass"
@@ -329,7 +329,7 @@ final class APIRequestRedirectTests: XCTestCase {
       $0.login = URL(string: "https://redirect-elsewhere.local/api/v1/login/access-token?hop=2")
     }
     let service = makeService()
-    let viewModel = LoginViewModel(manager: service.sessionManager)
+    let viewModel = LoginViewModel(manager: service.fixtureManager)
     viewModel.serverURL = "http://redirect-tests.local"
     viewModel.username = "user"
     viewModel.password = "pass"
@@ -347,11 +347,11 @@ final class APIRequestRedirectTests: XCTestCase {
     APIRequestRedirectURLProtocol.setRedirects {
       $0.login = URL(string: "https://redirect-tests.local/login?next=/api/v1/login/access-token")
     }
-    let sessionRoot = makeService().sessionManager!
+    let sessionRoot = makeService().fixtureManager
     var service: APIService { sessionRoot.current }
 
     do {
-      _ = try await service.sessionManager.login(
+      _ = try await service.fixtureManager.login(
         username: "user", password: "pass", serverURL: "https://redirect-tests.local")
       XCTFail("跳到非 API 地址不应被跟随")
     } catch let error as APIError {
@@ -367,11 +367,11 @@ final class APIRequestRedirectTests: XCTestCase {
     APIRequestRedirectURLProtocol.setRedirects {
       $0.login = URL(string: "https://redirect-elsewhere.local:8443/api/v1/login/access-token?hop=2")
     }
-    let sessionRoot = makeService().sessionManager!
+    let sessionRoot = makeService().fixtureManager
     var service: APIService { sessionRoot.current }
 
     do {
-      _ = try await service.sessionManager.login(
+      _ = try await service.fixtureManager.login(
         username: "user", password: "pass", serverURL: "https://redirect-tests.local")
       XCTFail("换端口不应被当作同一个边界")
     } catch let error as APIError {
@@ -511,10 +511,10 @@ final class APIRequestRedirectTests: XCTestCase {
       $0.login = URL(string: "https://redirect-tests.local/api/v1/login/access-token/")
       $0.status = 301
     }
-    let sessionRoot = makeService().sessionManager!
+    let sessionRoot = makeService().fixtureManager
     var service: APIService { sessionRoot.current }
 
-    let token = try await service.sessionManager.login(
+    let token = try await service.fixtureManager.login(
       username: "user", password: "pass", serverURL: "https://redirect-tests.local")
 
     XCTAssertEqual(token.access_token, "token-after-redirect")
@@ -534,11 +534,11 @@ final class APIRequestRedirectTests: XCTestCase {
       $0.login = URL(
         string: "https://redirect-tests.local/api/v1/dashboard/statistic/")
     }
-    let sessionRoot = makeService().sessionManager!
+    let sessionRoot = makeService().fixtureManager
     var service: APIService { sessionRoot.current }
 
     do {
-      _ = try await service.sessionManager.login(
+      _ = try await service.fixtureManager.login(
         username: "user", password: "pass", serverURL: "https://redirect-tests.local")
       XCTFail("不能把登录正文重放到另一个端点")
     } catch let error as APIError {
@@ -700,17 +700,17 @@ final class APIRequestRedirectTests: XCTestCase {
   }
 
   func testExplicitHTTPStillWorksButOtherHTTPHostIsNotRecommended() async throws {
-    let sessionRoot = makeService().sessionManager!
+    let sessionRoot = makeService().fixtureManager
     var service: APIService { sessionRoot.current }
     defer { clearSession(service) }
     let server = "http://redirect-tests.local"
-    let token = try await service.sessionManager.login(username: "user", password: "pass", serverURL: server)
+    let token = try await service.fixtureManager.login(username: "user", password: "pass", serverURL: server)
     XCTAssertEqual(token.access_token, "token-after-redirect")
     APIRequestRedirectURLProtocol.setRedirects {
       $0.login = URL(string: "http://redirect-elsewhere.local/api/v1/login/access-token")
     }
     do {
-      _ = try await service.sessionManager.login(username: "user", password: "pass", serverURL: server)
+      _ = try await service.fixtureManager.login(username: "user", password: "pass", serverURL: server)
       XCTFail("换主机不应重发登录")
     } catch let error as APIError {
       XCTAssertTrue(error.localizedDescription.contains("优先使用 HTTPS"))
@@ -1131,7 +1131,7 @@ final class APIRequestRedirectTests: XCTestCase {
     }
     let service = makeService()
     defer { clearSession(service) }
-    let model = LoginViewModel(manager: service.sessionManager)
+    let model = LoginViewModel(manager: service.fixtureManager)
     model.serverURL = "https://redirect-tests.local"
     model.username = "user"
     model.password = "pass"
@@ -1236,10 +1236,10 @@ final class APIRequestRedirectTests: XCTestCase {
       $0.secondHopStatus = 302
       $0.secondHopTarget = URL(string: "https://redirect-tests.local/api/v1/login/access-token")
     }
-    let sessionRoot = makeService().sessionManager!
+    let sessionRoot = makeService().fixtureManager
     var service: APIService { sessionRoot.current }
     try await assertRefused(requestCount: 2) {
-      _ = try await service.sessionManager.login(username: "user", password: "pass", serverURL: "https://redirect-tests.local")
+      _ = try await service.fixtureManager.login(username: "user", password: "pass", serverURL: "https://redirect-tests.local")
     }
   }
 
@@ -1248,7 +1248,7 @@ final class APIRequestRedirectTests: XCTestCase {
       $0.currentUser = URL(string: "https://redirect-tests.local/api/v1/user/current/")
       $0.secondHopTarget = URL(string: "https://redirect-tests.local/api/v1/user/current")
     }
-    let sessionRoot = makeAuthorizedService().sessionManager!
+    let sessionRoot = makeAuthorizedService().fixtureManager
     var service: APIService { sessionRoot.current }
     defer { clearSession(service) }
     service.authenticationRetryDelaysForTesting = [0.05]
@@ -1279,7 +1279,7 @@ final class APIRequestRedirectTests: XCTestCase {
       try await Task.sleep(for: .milliseconds(5))
     }
     XCTAssertEqual(APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 1)
-    service.sessionManager.rejectCredential(from: service)
+    service.fixtureManager.rejectCredential(from: service)
     XCTAssertTrue(service.sessionCookies.isEmpty)
     APIRequestRedirectURLProtocol.releaseRequestStart()
     _ = await load.result
@@ -1721,7 +1721,7 @@ final class APIRequestRedirectTests: XCTestCase {
       $0.login = URL(string: "http://redirect-elsewhere.local/login?unwanted=value")
     }
     let service = makeService()
-    let model = LoginViewModel(manager: service.sessionManager)
+    let model = LoginViewModel(manager: service.fixtureManager)
     model.serverURL = "https://redirect-tests.local"
     model.username = "user"
     model.password = "pass"
@@ -2018,7 +2018,7 @@ final class APIRequestRedirectTests: XCTestCase {
 
   func testStartupRedirectWithoutLocationStopsAutomaticRecovery() async throws {
     APIRequestRedirectURLProtocol.setRedirects { $0.currentUserStatus = 303 }
-    let sessionRoot = makeAuthorizedService().sessionManager!
+    let sessionRoot = makeAuthorizedService().fixtureManager
     var service: APIService { sessionRoot.current }
     defer { clearSession(service) }
     service.authenticationRetryDelaysForTesting = [0.05]
@@ -2041,7 +2041,7 @@ final class APIRequestRedirectTests: XCTestCase {
     APIRequestRedirectURLProtocol.setRedirects {
       $0.currentUser = URL(string: "https://redirect-tests.local/login")
     }
-    let sessionRoot = makeService().sessionManager!
+    let sessionRoot = makeService().fixtureManager
     var service: APIService { sessionRoot.current }
     service.authenticationRetryDelaysForTesting = [0.2, 0.2, 0.2, 0.2, 0.2]
     service.replaceSessionForTesting(
@@ -2069,7 +2069,7 @@ final class APIRequestRedirectTests: XCTestCase {
 
     XCTAssertEqual(service.token, "session-token")
     XCTAssertEqual(service.currentUser?.user_id, 1)
-    XCTAssertNil(service.sessionManager.loginDraft)
+    XCTAssertNil(service.fixtureManager.loginDraft)
     try await waitUntil { notifications.count() == 1 }
     try await waitUntil { notificationManager.isShowing }
     XCTAssertEqual(
@@ -2081,12 +2081,12 @@ final class APIRequestRedirectTests: XCTestCase {
     APIRequestRedirectURLProtocol.setRedirects { $0.currentUser = nil }
     await service.refreshCurrentUserForStartup()
     XCTAssertEqual(service.currentUser?.user_name, "recovered-user")
-    XCTAssertNil(service.sessionManager.loginDraft)
+    XCTAssertNil(service.fixtureManager.loginDraft)
   }
 
   func testScheduledRecoveryStopsAfterRedirectRefusal() async throws {
     APIRequestRedirectURLProtocol.setRedirects { $0.currentUserStatus = 500 }
-    let sessionRoot = makeService().sessionManager!
+    let sessionRoot = makeService().fixtureManager
     var service: APIService { sessionRoot.current }
     service.authenticationRetryDelaysForTesting = [0.2, 0.2, 0.2, 0.2, 0.2]
     service.replaceSessionForTesting(
@@ -2126,7 +2126,7 @@ final class APIRequestRedirectTests: XCTestCase {
   }
 
   func testForegroundRefusalAllowsNextForegroundProbeWithoutRepeatingWarning() async throws {
-    let sessionRoot = makeAuthorizedService().sessionManager!
+    let sessionRoot = makeAuthorizedService().fixtureManager
     var service: APIService { sessionRoot.current }
     defer { clearSession(service) }
     let notices = NotificationCounter()
@@ -2144,7 +2144,7 @@ final class APIRequestRedirectTests: XCTestCase {
     _ = try await service.fetchStatistic()
     XCTAssertEqual(userCurrentRequestCount(), 2)
     APIRequestRedirectURLProtocol.setRedirects { $0.currentUser = nil }
-    _ = try await service.sessionManager.login(username: "user", password: "pass")
+    _ = try await service.fixtureManager.login(username: "user", password: "pass")
     service.validateTokenSilently()
     try await waitUntil { self.userCurrentRequestCount() >= 3 }
     XCTAssertEqual(userCurrentRequestCount(), 3)
@@ -2152,7 +2152,7 @@ final class APIRequestRedirectTests: XCTestCase {
   }
 
   func testRecoveryRefusalCancelsExistingRetryAndIgnoresLaterTransientFailures() async throws {
-    let sessionRoot = makeAuthorizedService().sessionManager!
+    let sessionRoot = makeAuthorizedService().fixtureManager
     var service: APIService { sessionRoot.current }
     defer { clearSession(service) }
     service.authenticationRetryDelaysForTesting = [1.5]

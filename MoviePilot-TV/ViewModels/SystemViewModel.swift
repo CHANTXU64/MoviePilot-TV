@@ -693,12 +693,12 @@ class SystemViewModel: ObservableObject {
       .sink { [weak self] in self?.objectWillChange.send() }
       .store(in: &cancellables)
     // 同意或撤回只改变本机的保存状态，不会切换会话。
-    apiService.sessionManager.objectWillChange
+    activeManager?.objectWillChange
       .sink { [weak self] in self?.objectWillChange.send() }
       .store(in: &cancellables)
 
     // 同账号换票只清掉之前的刷新结果。页面因换号退场时不能加载新账号的音轨和字幕偏好。
-    apiService.sessionManager.sessions
+    activeManager?.sessions
       .sink { [weak self] session in
         guard let self else { return }
         self.clearRefreshOutcomeIfSessionChanged(session)

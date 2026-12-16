@@ -543,7 +543,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
       tmdb_id: 1, source: "custom", media_id: "id+0/中文", title: "卡片0",
       type: "电影+原声", poster_path: "http://image.local/0.jpg")
     let manager = TopShelfManager(
-      manager: service.sessionManager, store: store, defaults: defaults,
+      manager: service.fixtureManager, store: store, defaults: defaults,
       fetchSources: { [] }, fetchRecommendations: { _ in [media] }, fetchDetail: { $0 },
       fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
       },
@@ -618,7 +618,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
     let host = UIHostingController(
       rootView: TopShelfSheetHost(owner: owner)
         .environmentObject(fixtureClient)
-        .environmentObject(coordinator).environmentObject(NotificationManager(manager: fixtureClient.sessionManager)))
+        .environmentObject(coordinator).environmentObject(NotificationManager(manager: fixtureClient.fixtureManager)))
     window.rootViewController = host
     window.makeKeyAndVisible()
     defer {
@@ -675,7 +675,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
       rootView:
         TopShelfCollectionHost(gate: gate, coordinator: coordinator, media: media)
         .environmentObject(apiService)
-        .environmentObject(coordinator).environmentObject(NotificationManager(manager: apiService.sessionManager))
+        .environmentObject(coordinator).environmentObject(NotificationManager(manager: apiService.fixtureManager))
         .environmentObject(MediaActionHandler(apiService: apiService)))
     window.rootViewController = host
     let premature = expectation(description: "认证前不能请求成员海报")
@@ -706,7 +706,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
     let host = UIHostingController(
       rootView: SubscribeSeasonContentView(viewModel: model)
         .environmentObject(service)
-        .environmentObject(coordinator).environmentObject(NotificationManager(manager: service.sessionManager)))
+        .environmentObject(coordinator).environmentObject(NotificationManager(manager: service.fixtureManager)))
     window.rootViewController = host
     window.makeKeyAndVisible()
     defer {
@@ -790,7 +790,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
     service.replaceSessionForTesting(
       baseURL: "http://shelf.local/mp", token: "test", currentUser: token)
     let defaults = UserDefaults(suiteName: "top-shelf-ui-\(UUID())")!
-    let manager = TopShelfManager(manager: service.sessionManager, store: store, defaults: defaults)
+    let manager = TopShelfManager(manager: service.fixtureManager, store: store, defaults: defaults)
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
     for page: SystemSettingsPage in [

@@ -835,7 +835,7 @@ final class BackendCompatibilityPermissionBehaviorTests: XCTestCase {
       )
 
       clearBackendCompatibilityStoredCredentials()
-      let token = try await service.sessionManager.login(username: account.username, password: account.password, serverURL: config.baseURL)
+      let token = try await service.fixtureManager.login(username: account.username, password: account.password, serverURL: config.baseURL)
       accounts.append(
         BackendPermissionBehaviorAccount(
           account: account,
@@ -976,7 +976,7 @@ private func runBackendCompatibilityAccounts(
     clearBackendCompatibilityStoredCredentials()
     let token: Token
     do {
-      token = try await service.sessionManager.login(username: account.username, password: account.password, serverURL: config.baseURL)
+      token = try await service.fixtureManager.login(username: account.username, password: account.password, serverURL: config.baseURL)
     } catch {
       if error.isBackendCompatibilityNoAccessibleFeatureLoginRejection {
         let diagnostic = "account=\(account.username), label=\(account.label)"
@@ -1098,7 +1098,7 @@ private struct BackendServiceSnapshot {
       baseURL: service.baseURL,
       token: service.token,
       currentUser: service.currentUser,
-      loginDraft: service.sessionManager.loginDraft,
+      loginDraft: service.fixtureManager.loginDraft,
       settings: service.settings,
       useImageCache: service.useImageCache,
       serverURLDefaults: UserDefaults.standard.string(forKey: "serverURL"),
@@ -1123,7 +1123,7 @@ private struct BackendServiceSnapshot {
       token: token,
       currentUser: currentUser
     )
-    service.sessionManager.loginDraft = loginDraft
+    service.fixtureManager.loginDraft = loginDraft
     service.settings = settings
     service.useImageCache = useImageCache
     service.restorePersistenceSnapshotForTesting(persistence)

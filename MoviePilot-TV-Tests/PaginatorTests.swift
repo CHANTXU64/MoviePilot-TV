@@ -425,7 +425,7 @@ final class PaginatorTests: XCTestCase {
   @MainActor
   func testStopsAfterThreeConsecutiveErrors() async {
     var requestCount = 0
-    let notificationManager = NotificationManager(manager: fixtureClient.sessionManager)
+    let notificationManager = NotificationManager(manager: fixtureClient.fixtureManager)
     let otherManager = APIService.isolatedManager()
     let unrelated = NotificationManager(manager: otherManager)
     let paginator = Paginator<TestItem>(

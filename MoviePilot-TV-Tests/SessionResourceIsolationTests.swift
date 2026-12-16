@@ -15,7 +15,7 @@ extension SystemSessionBehaviorTests {
       token: account.access_token,
       currentUser: account
     )
-    let notification = NotificationManager(manager: service.sessionManager)
+    let notification = NotificationManager(manager: service.fixtureManager)
     notification.show(message: "保存成功", duration: 0.02)
     let originalUIIdentity = service.session.instanceID
 
@@ -40,7 +40,7 @@ extension SystemSessionBehaviorTests {
       token: accountA.access_token,
       currentUser: accountA
     )
-    let notification = NotificationManager(manager: service.sessionManager)
+    let notification = NotificationManager(manager: service.fixtureManager)
     notification.show(message: "账号 A 的提示", duration: 60)
 
     let accountB = sessionToken(userId: 2, accessToken: "b-1", userName: "account-b")
@@ -59,12 +59,12 @@ extension SystemSessionBehaviorTests {
 
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setResourceCookie("resource_cookie=account-a")
-    let sessionRoot = APIService.testingInstance().sessionManager!
+    let sessionRoot = APIService.testingInstance().fixtureManager
     var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
-    _ = try await service.sessionManager.login(
+    _ = try await service.fixtureManager.login(
       username: "account-a",
       password: "password",
       serverURL: "https://session-refresh-tests.local"
@@ -107,7 +107,7 @@ extension SystemSessionBehaviorTests {
   func testProtectedImageRecognitionIncludesConfiguredServerPath() throws {
     let persistenceSnapshot = APIServicePersistenceSnapshot.capture()
     defer { persistenceSnapshot.restore() }
-    let sessionRoot = APIService.testingInstance().sessionManager!
+    let sessionRoot = APIService.testingInstance().fixtureManager
     var service: APIService { sessionRoot.current }
     service.replaceSessionForTesting(
       baseURL: "https://account.local/moviepilot",
@@ -170,7 +170,7 @@ extension SystemSessionBehaviorTests {
     let persistence = APIServicePersistenceSnapshot.capture()
     defer { persistence.restore() }
 
-    let sessionRoot = APIService.testingInstance().sessionManager!
+    let sessionRoot = APIService.testingInstance().fixtureManager
     var service: APIService { sessionRoot.current }
     let coordinator = ImageNavigationCoordinator(apiService: service)
 

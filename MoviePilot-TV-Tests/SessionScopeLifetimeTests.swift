@@ -4,6 +4,29 @@ import XCTest
 
 @MainActor
 final class SessionScopeLifetimeTests: XCTestCase {
+  func testSettingsStillObserveClientAfterManagerRelease() async throws {
+    let persistence = APIServicePersistenceSnapshot.capture()
+    defer { persistence.restore() }
+    var root: SessionManager? = APIService.isolatedManager()
+    let service = try XCTUnwrap(root?.current)
+    configure(service)
+    let initial = service.session
+    root = nil
+    XCTAssertNil(service.sessionManager)
+    XCTAssertTrue(service.isLoggedIn)
+
+    let settings = SystemViewModel(apiService: service)
+    XCTAssertNil(settings.storageLocation)
+    XCTAssertEqual(settings.plaintextPermission, .none)
+    await settings.relogin()
+    settings.logout()
+    XCTAssertNil(settings.refreshOutcome)
+    XCTAssertEqual(service.session, initial)
+
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    XCTAssertEqual(settings.backendVersion, "v3.3.5")
+  }
+
   func testLateMappingLookupAfterManagerReleaseKeepsStoresAndCancels() async throws {
     let persistence = APIServicePersistenceSnapshot.capture()
     defer { persistence.restore() }

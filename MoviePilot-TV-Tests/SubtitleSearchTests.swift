@@ -1029,7 +1029,7 @@ final class SubtitleSearchTests: XCTestCase {
   func testSubtitleDownloadWithExpiredSnapshotImmediatelyShowsInvalidation() {
     let api = service()
     let search = session(api: api, keyword: "旧字幕")
-    api.sessionManager.logout()
+    api.fixtureManager.logout()
     let model = search.downloadModel(for: SubtitleInfo(title: "旧结果"))
     XCTAssertEqual(model.state, .invalidated)
     XCTAssertNotNil(model.failure)
