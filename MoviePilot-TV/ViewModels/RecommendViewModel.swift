@@ -187,7 +187,7 @@ class RecommendViewModel: ObservableObject {
   private func setupPaginator(for shelf: RecommendShelf) {
     paginator?.cancel()
     paginatorCancellable?.cancel()
-    guard apiService.canAccess(.discovery) else {
+    guard apiService.accessPolicy.canRecommend else {
       paginator = nil
       return
     }
@@ -270,7 +270,7 @@ class RecommendViewModel: ObservableObject {
 
   func refreshSources(selectShelf: Bool = true) async {
     loadConfig()
-    guard apiService.canAccess(.discovery) else { return }
+    guard apiService.accessPolicy.canRecommend else { return }
     sourceCatalogState = .loading
     var loadedExtraSourcesSuccessfully = false
     do {

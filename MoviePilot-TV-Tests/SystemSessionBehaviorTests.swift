@@ -357,10 +357,10 @@ final class SystemSessionBehaviorTests: XCTestCase {
     XCTAssertEqual(result, .alreadyRefreshed)
     XCTAssertEqual(service.token, "stored-token")
     XCTAssertEqual(service.currentUser?.user_name, "limited")
-    XCTAssertTrue(service.canAccess(.discovery))
-    XCTAssertFalse(service.canAccess(.search))
-    XCTAssertFalse(service.canAccess(.subscribe))
-    XCTAssertFalse(service.canAccess(.manage))
+    XCTAssertTrue(service.accessPolicy.canExplore)
+    XCTAssertFalse(service.accessPolicy.canSearchResources)
+    XCTAssertFalse(service.accessPolicy.canSubscribe)
+    XCTAssertFalse(service.accessPolicy.canViewStatus)
     XCTAssertFalse(service.currentUser?.canRequestSuperUserEndpoints ?? false)
   }
 
@@ -387,8 +387,8 @@ final class SystemSessionBehaviorTests: XCTestCase {
     XCTAssertEqual(result, .alreadyRefreshed)
     XCTAssertEqual(service.currentUser?.access_token, "stored-token")
     XCTAssertEqual(service.currentUser?.user_name, "limited")
-    XCTAssertTrue(service.canAccess(.discovery))
-    XCTAssertFalse(service.canAccess(.subscribe))
+    XCTAssertTrue(service.accessPolicy.canExplore)
+    XCTAssertFalse(service.accessPolicy.canSubscribe)
   }
 
   func testRefreshStoredSessionRecoversTokenOnlySessionFromCurrentUserEndpoint() async throws {
@@ -422,9 +422,9 @@ final class SystemSessionBehaviorTests: XCTestCase {
     XCTAssertEqual(service.token, "token-only")
     XCTAssertEqual(service.currentUser?.access_token, "token-only")
     XCTAssertEqual(service.currentUser?.user_name, "token-only-user")
-    XCTAssertTrue(service.canAccess(.discovery))
-    XCTAssertTrue(service.canAccess(.search))
-    XCTAssertFalse(service.canAccess(.subscribe))
+    XCTAssertTrue(service.accessPolicy.canExplore)
+    XCTAssertTrue(service.accessPolicy.canSearchResources)
+    XCTAssertFalse(service.accessPolicy.canSubscribe)
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }, ["/api/v1/user/current"])
     XCTAssertFalse(paths.contains("/api/v1/login/access-token"))
@@ -524,6 +524,9 @@ final class SystemSessionBehaviorTests: XCTestCase {
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
+    service.replaceSessionForTesting(
+      baseURL: "https://logout.local", token: "cached",
+      currentUser: sessionToken(userId: 1, accessToken: "cached", userName: "viewer"))
     let preloader = service.mediaPreloader
     preloader.clearAll()
     defer { preloader.clearAll() }

@@ -402,7 +402,7 @@ class SubscribeSeasonViewModel: ObservableObject {
     try validateSeasonLoad(load, snapshot: snapshot)
 
     // 同时检查各季当前的订阅状态
-    if apiService.canAccess(.subscribe) {
+    if apiService.accessPolicy.canSubscribe {
       do {
         let summaries = try await loadSubscriptionSummaries(
           forceRefresh: forceRefreshSubscriptions
@@ -481,7 +481,7 @@ class SubscribeSeasonViewModel: ObservableObject {
       }
     }
 
-    guard apiService.canAccess(.subscribe) else {
+    guard apiService.accessPolicy.canSubscribe else {
       seasonsNotExisted = [:]
       isSeasonAvailabilityLoaded = false
       return
@@ -589,7 +589,7 @@ class SubscribeSeasonViewModel: ObservableObject {
   @discardableResult
   func checkSubscriptionStatus(forceRefresh: Bool = false) async -> Bool {
     guard let apiService else { return false }
-    guard apiService.canAccess(.subscribe) else {
+    guard apiService.accessPolicy.canSubscribe else {
       seasonSubscriptions = [:]
       subscribedSeasons = []
       return false

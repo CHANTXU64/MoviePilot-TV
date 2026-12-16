@@ -25,6 +25,12 @@ final class SearchRunGate {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
+  /// 功能被拒时普通搜索也没有权限。只在可恢复的流失败时沿用原有回退路径。
+  static func allowsFallback(after error: Error) -> Bool {
+    if case APIError.confirmedForbidden = error { return false }
+    return true
+  }
+
   func begin() -> Run {
     let run = Run(session: apiService.sessionSnapshot())
     current = run
@@ -44,7 +50,7 @@ final class SearchRunGate {
   func isCurrent(_ run: Run) -> Bool {
     current === run
       && apiService.isSessionUnchanged(from: run.session)
-      && apiService.canAccess(.search)
+      && apiService.accessPolicy.canSearchResources
       && !Task.isCancelled
   }
 }

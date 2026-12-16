@@ -878,7 +878,7 @@ final class MPImageWarmerTests: XCTestCase {
     sharedService.baseURLForTesting = "http://moviepilot.local"
     sharedService.useImageCache = true
 
-    let apiService = APIService.testingInstance()
+    let apiService = APIService.detailTestingInstance()
     apiService.baseURLForTesting = "http://moviepilot.local"
     apiService.useImageCache = true
     let preloader = MediaPreloader(apiService: apiService)
@@ -1003,7 +1003,7 @@ final class MPImageWarmerTests: XCTestCase {
   }
 
   func testNewCandidateImmediatelyReleasesPreviousCandidate() {
-    let preloadService = APIService.testingInstance()
+    let preloadService = APIService.detailTestingInstance()
     defer { withExtendedLifetime(preloadService) {} }
     let preloader = preloadService.mediaPreloader
     defer { preloader.clearAll() }
@@ -1020,7 +1020,7 @@ final class MPImageWarmerTests: XCTestCase {
   }
 
   func testPopReleasesTaskOnlyAfterLastNavigationOwnerLeaves() {
-    let preloadService = APIService.testingInstance()
+    let preloadService = APIService.detailTestingInstance()
     defer { withExtendedLifetime(preloadService) {} }
     let preloader = preloadService.mediaPreloader
     defer { preloader.clearAll() }
@@ -1056,7 +1056,7 @@ final class MPImageWarmerTests: XCTestCase {
   }
 
   func testCandidateReplacementDoesNotReleaseNavigationOwnedTask() {
-    let preloadService = APIService.testingInstance()
+    let preloadService = APIService.detailTestingInstance()
     defer { withExtendedLifetime(preloadService) {} }
     let preloader = preloadService.mediaPreloader
     defer { preloader.clearAll() }
@@ -1073,7 +1073,7 @@ final class MPImageWarmerTests: XCTestCase {
   }
 
   func testAuxiliaryPreloadDoesNotReplaceFocusCandidateAndReleasesOnPop() {
-    let preloadService = APIService.testingInstance()
+    let preloadService = APIService.detailTestingInstance()
     defer { withExtendedLifetime(preloadService) {} }
     let preloader = preloadService.mediaPreloader
     defer { preloader.clearAll() }
@@ -1108,7 +1108,7 @@ final class MPImageWarmerTests: XCTestCase {
   }
 
   func testAuxiliaryPreloadKeepsTaskWhenAnotherPageOwnsIt() {
-    let preloadService = APIService.testingInstance()
+    let preloadService = APIService.detailTestingInstance()
     defer { withExtendedLifetime(preloadService) {} }
     let preloader = preloadService.mediaPreloader
     defer { preloader.clearAll() }
@@ -1143,7 +1143,7 @@ final class MPImageWarmerTests: XCTestCase {
   }
 
   func testAuxiliaryPreloadKeepsSharedTaskUntilAllOwnersAndCandidateRelease() throws {
-    let preloadService = APIService.testingInstance()
+    let preloadService = APIService.detailTestingInstance()
     defer { withExtendedLifetime(preloadService) {} }
     let preloader = preloadService.mediaPreloader
     defer { preloader.clearAll() }
@@ -1194,7 +1194,7 @@ final class MPImageWarmerTests: XCTestCase {
   }
 
   func testPoppedFocusedItemIsSuppressedUntilFocusMoves() {
-    let preloadService = APIService.testingInstance()
+    let preloadService = APIService.detailTestingInstance()
     defer { withExtendedLifetime(preloadService) {} }
     let preloader = preloadService.mediaPreloader
     defer { preloader.clearAll() }

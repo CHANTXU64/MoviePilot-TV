@@ -470,12 +470,12 @@ struct MediaDetailView: View {
 
   /// 音乐走独立订阅链，TV 不提供入口：既不能当电影直接订阅，也不能进分季流程（否则是死按钮）。
   private var canSubscribeMedia: Bool {
-    apiService.canAccess(.subscribe) && !viewModel.detail.isCollection
+    apiService.accessPolicy.canSubscribe && !viewModel.detail.isCollection
       && viewModel.detail.type != "音乐"
   }
 
   private var canSearchResources: Bool {
-    apiService.canAccess(.search)
+    apiService.accessPolicy.canSearchResources
   }
 
   private var canSearchSubtitles: Bool {
@@ -1031,6 +1031,9 @@ struct MediaDetailView: View {
     .onChange(of: apiService.imageConfigurationIdentity) { _, _ in
       guard allowsRequests else { return }
       viewModel.refreshBackgroundForImageConfiguration()
+    }
+    .onChange(of: apiService.accessPolicy.searchSiteSource) { _, source in
+      if pageRequestsAllowed, source != .unavailable { Task { await viewModel.siteFilter.loadSites() } }
     }
     .onChange(of: background, initial: true) { _, request in
       imageLifecycle.updateDetailBackground(request)
@@ -1589,7 +1592,8 @@ struct MediaDetailView: View {
                 showUnsubscribeConfirm = true
               } else {
                 notificationManager.show(
-                  message: "无法确认是哪条订阅，请到订阅列表里取消。",
+                  message: SubscriptionCancelConfirmation.unresolvedMessage(
+                    for: viewModel.detail, access: apiService.accessPolicy),
                   type: .error
                 )
               }

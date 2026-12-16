@@ -30,6 +30,7 @@ struct SystemView: View {
   @ObservedObject private var apiService: APIService
   private var memoryOptimization: MemoryOptimizationSettings
   @EnvironmentObject private var topShelfManager: TopShelfManager
+  @State private var didLoadSystemInfo = false
   @State private var showAppInfo = false
   @State private var selectedDetail: SystemSettingsDetailItem?
   @State private var updateNotice: AppChangelogEntry?
@@ -72,15 +73,17 @@ struct SystemView: View {
   }
 
   private var canConfigureSubscriptions: Bool {
-    apiService.canAccess(.subscribe)
+    apiService.accessPolicy.canSubscribe
   }
 
   private var canConfigureSearch: Bool {
-    apiService.canAccess(.search)
+    apiService.accessPolicy.canSearchResources
   }
 
+  private var canConfigureExplore: Bool { apiService.accessPolicy.canExplore }
+
   private var canConfigureRecommendations: Bool {
-    apiService.canAccess(.discovery)
+    apiService.accessPolicy.canRecommend
   }
 
   /// 应用内播放需要读取媒体服务器配置，只有管理员可用。
@@ -89,7 +92,7 @@ struct SystemView: View {
   }
 
   private var canConfigureCustomFilters: Bool {
-    apiService.canRequestSuperUserEndpoints
+    canConfigureSearch && apiService.accessPolicy.canReadRules
   }
 
   /// 试看订阅规则只在试看可用时显示：管理员，且后端版本支持（见 `EpisodeTrialAvailability`）。
@@ -166,7 +169,6 @@ struct SystemView: View {
       pageOffsetDepth = route.count
       consumePendingPage()
       viewModel.checkKeychainStatus()
-      refreshFilterRulesForEntryIfNeeded()
       presentUpdateNoticeIfNeeded()
     }
     .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: apiService)) { _ in
@@ -182,8 +184,11 @@ struct SystemView: View {
     }
     .onChange(of: isSelected) { _, selected in
       guard selected else { return }
-      refreshFilterRulesForEntryIfNeeded()
       presentUpdateNoticeIfNeeded()
+    }
+    .task(id: isSelected && canConfigureCustomFilters) {
+      guard isSelected, canConfigureCustomFilters else { return }
+      await viewModel.loadCustomFilterRules()
     }
     .task(id: shouldCheckVersions) {
       guard shouldCheckVersions else { return }
@@ -193,7 +198,12 @@ struct SystemView: View {
     }
     .task {
       await viewModel.loadSystemInfo()
+      guard !Task.isCancelled else { return }
+      didLoadSystemInfo = true
       await viewModel.loadSites()
+    }
+    .onChange(of: apiService.accessPolicy.searchSiteSource) { _, source in
+      if didLoadSystemInfo, source != .unavailable { Task { await viewModel.loadSites() } }
     }
     .sheet(isPresented: $showAppInfo) {
       appInfoSheet
@@ -335,7 +345,7 @@ struct SystemView: View {
               case .connection:
                 connectionPage
               case .mediaSourceSelection:
-                if canConfigureRecommendations {
+                if apiService.accessPolicy.canSearchMedia {
                   mediaSourceSelectionPage
                 }
               case .memoryOptimization:
@@ -363,21 +373,21 @@ struct SystemView: View {
                   )
                 }
               case .topShelfSelection:
-                if canConfigureRecommendations { topShelfSelectionPage }
+                if canConfigureExplore { topShelfSelectionPage }
               case .topShelfRecommendations:
-                if canConfigureRecommendations { topShelfRecommendationsPage }
+                if canConfigureExplore && canConfigureRecommendations { topShelfRecommendationsPage }
               case .topShelfExplore:
-                if canConfigureRecommendations { topShelfExplorePage }
+                if canConfigureExplore { topShelfExplorePage }
               case .topShelfExploreSources:
-                if canConfigureRecommendations { topShelfExploreSourcesPage }
+                if canConfigureExplore { topShelfExploreSourcesPage }
               case .topShelfExploreField(let id):
-                if canConfigureRecommendations { topShelfExploreFieldPage(id) }
+                if canConfigureExplore { topShelfExploreFieldPage(id) }
               case .recommendation:
                 if canConfigureRecommendations {
                   recommendationPage
                 }
               case .exploreContent:
-                if canConfigureRecommendations { exploreContentPage }
+                if canConfigureExplore { exploreContentPage }
               case .playback:
                 if canConfigurePlayback {
                   playbackPage
@@ -417,7 +427,7 @@ struct SystemView: View {
 
   private var rootPage: some View {
     VStack(spacing: 38) {
-      if canConfigureRecommendations && topShelfManager.isAvailableForCurrentBackend {
+      if canConfigureExplore && topShelfManager.isAvailableForCurrentBackend {
         topShelfSettings
       }
 
@@ -455,7 +465,9 @@ struct SystemView: View {
           }
           .focused($focusedItem, equals: .recommendation)
         }
+      }
 
+      if canConfigureExplore {
         section("探索页") {
           Button {
             openExploreContentPage()
@@ -466,7 +478,7 @@ struct SystemView: View {
         }
       }
 
-      if canConfigureRecommendations {
+      if apiService.accessPolicy.canSearchMedia {
         section("聚合搜索") {
           Button {
             push(.mediaSourceSelection)
@@ -489,62 +501,64 @@ struct SystemView: View {
         }
       }
 
-      section("详情页") {
-        if apiService.supportsTMDBRecognitionReporting {
+      if apiService.accessPolicy.canViewDetails {
+        section("详情页") {
+          if apiService.supportsTMDBRecognitionReporting {
+            Toggle(
+              "默认打开 TMDB 详情",
+              isOn: Binding(
+                get: { viewModel.defaultOpenTMDBDetail },
+                set: { viewModel.defaultOpenTMDBDetail = $0 }
+              )
+            )
+            .font(.body.bold())
+            .focused($focusedItem, equals: .defaultOpenTMDBDetail)
+          } else {
+            backendVersionGatedRow(
+              "默认打开 TMDB 详情", minimumVersion: APIService.mediaMappingMatchMinimumVersion,
+              focus: .defaultOpenTMDBDetail)
+          }
+
           Toggle(
-            "默认打开 TMDB 详情",
+            "预加载 TMDB 详情",
             isOn: Binding(
-              get: { viewModel.defaultOpenTMDBDetail },
-              set: { viewModel.defaultOpenTMDBDetail = $0 }
+              get: { viewModel.preloadTMDBDetails },
+              set: { viewModel.preloadTMDBDetails = $0 }
             )
           )
           .font(.body.bold())
-          .focused($focusedItem, equals: .defaultOpenTMDBDetail)
-        } else {
-          backendVersionGatedRow(
-            "默认打开 TMDB 详情", minimumVersion: APIService.mediaMappingMatchMinimumVersion,
-            focus: .defaultOpenTMDBDetail)
-        }
+          .focused($focusedItem, equals: .preloadTMDBDetails)
 
-        Toggle(
-          "预加载 TMDB 详情",
-          isOn: Binding(
-            get: { viewModel.preloadTMDBDetails },
-            set: { viewModel.preloadTMDBDetails = $0 }
-          )
-        )
-        .font(.body.bold())
-        .focused($focusedItem, equals: .preloadTMDBDetails)
-
-        if DoubanDiscussionAvailability.supports(
-          backendVersion: apiService.settings?.BACKEND_VERSION)
-        {
-          Toggle(
-            "豆瓣短评与影评",
-            isOn: Binding(
-              get: { viewModel.doubanCommentsInDetail },
-              set: { viewModel.doubanCommentsInDetail = $0 }
+          if DoubanDiscussionAvailability.supports(
+            backendVersion: apiService.settings?.BACKEND_VERSION)
+          {
+            Toggle(
+              "豆瓣短评与影评",
+              isOn: Binding(
+                get: { viewModel.doubanCommentsInDetail },
+                set: { viewModel.doubanCommentsInDetail = $0 }
+              )
             )
-          )
-          .font(.body.bold())
-          .focused($focusedItem, equals: .doubanCommentsInDetail)
+            .font(.body.bold())
+            .focused($focusedItem, equals: .doubanCommentsInDetail)
 
-          Toggle(
-            "豆瓣推荐",
-            isOn: Binding(
-              get: { viewModel.doubanRecommendationsInDetail },
-              set: { viewModel.doubanRecommendationsInDetail = $0 }
+            Toggle(
+              "豆瓣推荐",
+              isOn: Binding(
+                get: { viewModel.doubanRecommendationsInDetail },
+                set: { viewModel.doubanRecommendationsInDetail = $0 }
+              )
             )
-          )
-          .font(.body.bold())
-          .focused($focusedItem, equals: .doubanRecommendationsInDetail)
-        } else {
-          backendVersionGatedRow(
-            "豆瓣短评与影评", minimumVersion: DoubanDiscussionAvailability.minimumBackendVersion,
-            focus: .doubanCommentsInDetail)
-          backendVersionGatedRow(
-            "豆瓣推荐", minimumVersion: DoubanDiscussionAvailability.minimumBackendVersion,
-            focus: .doubanRecommendationsInDetail)
+            .font(.body.bold())
+            .focused($focusedItem, equals: .doubanRecommendationsInDetail)
+          } else {
+            backendVersionGatedRow(
+              "豆瓣短评与影评", minimumVersion: DoubanDiscussionAvailability.minimumBackendVersion,
+              focus: .doubanCommentsInDetail)
+            backendVersionGatedRow(
+              "豆瓣推荐", minimumVersion: DoubanDiscussionAvailability.minimumBackendVersion,
+              focus: .doubanRecommendationsInDetail)
+          }
         }
       }
 
@@ -864,10 +878,17 @@ struct SystemView: View {
     return blocks
   }
 
+  private var visibleTopShelfSelection: TopShelfSelection? {
+    guard let selection = topShelfManager.selection, apiService.accessPolicy.canPublish(selection) else {
+      return nil
+    }
+    return selection
+  }
+
   private var topShelfSettings: some View {
     section("Apple TV 主屏") {
       Button { push(.topShelfSelection) } label: {
-        row("主屏显示内容", value: topShelfManager.selection?.title ?? "不显示", showsDisclosure: true)
+        row("主屏显示内容", value: visibleTopShelfSelection?.title ?? "不显示", showsDisclosure: true)
       }
       .focused($focusedItem, equals: .topShelfRecommendation)
     }
@@ -876,19 +897,21 @@ struct SystemView: View {
   private var topShelfSelectionPage: some View {
     section(nil) {
       Button { topShelfManager.select(nil) } label: {
-        row("不显示", value: topShelfManager.selection == nil ? "已选择" : nil)
+        row("不显示", value: visibleTopShelfSelection == nil ? "已选择" : nil)
       }
       .focused($focusedItem, equals: .topShelfDisabled)
-      Button { push(.topShelfRecommendations) } label: {
-        row("推荐", value: topShelfManager.selection?.exploration == nil ? topShelfManager.selection?.title : nil,
-          showsDisclosure: true)
+      if canConfigureRecommendations {
+        Button { push(.topShelfRecommendations) } label: {
+          row("推荐", value: visibleTopShelfSelection?.exploration == nil ? visibleTopShelfSelection?.title : nil,
+            showsDisclosure: true)
+        }
+        .focused($focusedItem, equals: .topShelfModeRecommendation)
       }
-      .focused($focusedItem, equals: .topShelfModeRecommendation)
       Button {
         topShelfExplore.restoreConfiguration(topShelfManager.savedExploration ?? ExploreConfiguration())
         push(.topShelfExplore)
       } label: {
-        row("探索", value: topShelfManager.selection?.exploration?.selectedSource.title, showsDisclosure: true)
+        row("探索", value: visibleTopShelfSelection?.exploration?.selectedSource.title, showsDisclosure: true)
       }
       .focused($focusedItem, equals: .topShelfModeExplore)
     }
@@ -898,7 +921,7 @@ struct SystemView: View {
     section(nil) {
       ForEach(topShelfSelectionOptions) { selection in
         Button { topShelfManager.select(selection) } label: {
-          row(selection.title, value: topShelfManager.selection == selection ? "已选择" : nil)
+          row(selection.title, value: visibleTopShelfSelection == selection ? "已选择" : nil)
         }
         .focused($focusedItem, equals: .topShelfSource(selection.shelfID))
       }
@@ -940,7 +963,7 @@ struct SystemView: View {
         topShelfManager.select(TopShelfSelection(exploration: topShelfExplore.configuration))
         pop()
       } label: { row("保存") }
-        .disabled(topShelfExplore.selectedSource == .subscriptionShare && !canConfigureSubscriptions)
+        .disabled(topShelfExplore.selectedSource == .subscriptionShare && !apiService.accessPolicy.canViewShares)
         .focused($focusedItem, equals: .topShelfExploreSave)
     }
   }
@@ -956,7 +979,7 @@ struct SystemView: View {
         } label: {
           row(source.title, value: topShelfExplore.selectedSource.id == source.id ? "已选择" : nil)
         }
-        .disabled(source == .subscriptionShare && !canConfigureSubscriptions)
+        .disabled(source == .subscriptionShare && !apiService.accessPolicy.canViewShares)
         .focused($focusedItem, equals: .topShelfExploreSourceOption(source.id))
       }
     }
@@ -1143,7 +1166,8 @@ struct SystemView: View {
   private func consumePendingPage() {
     guard let page = pendingPage else { return }
     pendingPage = nil
-    guard canConfigureRecommendations, page == .recommendation || page == .exploreContent else { return }
+    guard (page == .recommendation && canConfigureRecommendations)
+      || (page == .exploreContent && canConfigureExplore) else { return }
     if !route.isEmpty {
       navigationRevision += 1
       movingContentID = nil
@@ -1160,9 +1184,9 @@ struct SystemView: View {
 
   private var topShelfSelectionOptions: [TopShelfSelection] {
     TopShelfSelectionPolicy.options(
-      saved: topShelfManager.selection,
+      saved: visibleTopShelfSelection,
       shelves: recommendViewModel.shelves
-    )
+    ).filter { apiService.accessPolicy.canPublish($0) }
   }
 
   private var siteSelectionPage: some View {
@@ -1651,10 +1675,10 @@ struct SystemView: View {
     case .softFilter:
       target = .softFilterNone
     case .topShelfSelection:
-      target = topShelfManager.selection == nil ? .topShelfDisabled
-        : (topShelfManager.selection?.exploration == nil ? .topShelfModeRecommendation : .topShelfModeExplore)
+      target = visibleTopShelfSelection == nil ? .topShelfDisabled
+        : (visibleTopShelfSelection?.exploration == nil ? .topShelfModeRecommendation : .topShelfModeExplore)
     case .topShelfRecommendations:
-      target = topShelfManager.selection.flatMap { $0.exploration == nil ? .topShelfSource($0.shelfID) : nil }
+      target = visibleTopShelfSelection.flatMap { $0.exploration == nil ? .topShelfSource($0.shelfID) : nil }
         ?? topShelfSelectionOptions.first.map { .topShelfSource($0.shelfID) } ?? .topShelfModeRecommendation
     case .topShelfExplore:
       target = .topShelfExploreSource
@@ -1714,15 +1738,6 @@ struct SystemView: View {
     withTransaction(transaction) {
       route = nextRoute
       displayedRoute = nextDisplayedRoute
-    }
-  }
-
-  private func refreshFilterRulesForEntryIfNeeded() {
-    guard isSelected else { return }
-    guard canConfigureCustomFilters else { return }
-
-    Task {
-      await viewModel.loadCustomFilterRules()
     }
   }
 

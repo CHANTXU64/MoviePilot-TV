@@ -1132,6 +1132,16 @@ enum TVAPIContractCatalog {
         dependedResponse: [TVAPIFields.field("id", .integer)],
         coverage: mutationUnit
       ),
+      TVAPIOperationBuilder.get(
+        "/rule/custom",
+        query: [TVAPIParam.query("include_group_refs", alwaysSent: true, type: .boolean)],
+        coverage: [.urlProtocol, .unitDecoding]
+      ),
+      TVAPIOperationBuilder.get(
+        "/rule/groups",
+        query: [TVAPIParam.query("include_usage", alwaysSent: true, type: .boolean)],
+        coverage: [.urlProtocol, .unitDecoding]
+      ),
       TVAPIOperationBuilder.mutation(
         "POST",
         "/rule/custom",

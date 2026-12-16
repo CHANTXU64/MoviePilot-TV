@@ -127,6 +127,7 @@ class ContentViewModel: ObservableObject {
             isLoggedIn: session.token != nil,
             currentSessionID: session.imageNamespace,
             currentAccountKey: TopShelfAccountKey.make(from: session.profileKey),
+            canViewDetails: AccessPolicy(user: session.currentUser).canViewDetails,
             visibleTabs: Self.visibleTabs(for: session.currentUser)
           )
           if decision.disposition == .discard {
@@ -254,6 +255,7 @@ class ContentViewModel: ObservableObject {
       isLoggedIn: isLoggedIn,
       currentSessionID: apiService.session.imageNamespace,
       currentAccountKey: TopShelfAccountKey.make(from: apiService.session.profileKey),
+      canViewDetails: AccessPolicy(user: currentUser).canViewDetails,
       visibleTabs: visibleTabs
     )
   }
@@ -551,24 +553,12 @@ class ContentViewModel: ObservableObject {
 
   static func visibleTabs(for token: Token?) -> [Tab] {
     var tabs: [Tab] = [.home]
-    let canAccess: (UserPermissionKey) -> Bool = { permission in
-      token?.canAccess(permission) ?? false
-    }
-
-    if canAccess(.subscribe) {
-      tabs.append(.subscriptions)
-    }
-
-    if canAccess(.discovery) {
-      tabs.append(.recommend)
-      tabs.append(.explore)
-    }
-    if canAccess(.discovery) || canAccess(.search) {
-      tabs.append(.search)
-    }
-    if canAccess(.manage) {
-      tabs.append(.status)
-    }
+    let access = AccessPolicy(user: token)
+    if access.canViewSubscriptions { tabs.append(.subscriptions) }
+    if access.canRecommend { tabs.append(.recommend) }
+    if access.canExplore { tabs.append(.explore) }
+    if access.canSearch { tabs.append(.search) }
+    if access.canViewStatus { tabs.append(.status) }
     tabs.append(.system)
     return tabs
   }
@@ -788,7 +778,7 @@ struct AccountPermissionWarning: Identifiable, Equatable {
       id:
         "account-permission-\(warningIdentity)-\(missingPermissions.map(\.rawValue).joined(separator: "-"))",
       title: "账号权限不足",
-      message: "当前账号缺少\(missingText)权限。MoviePilot-TV 兼容验证至少要求账号具备探索、搜索和订阅权限；继续使用时部分入口会隐藏，页面布局或焦点可能不完整。",
+      message: "当前账号缺少\(missingText)权限。部分入口会隐藏，页面布局或焦点可能不完整。你可以继续使用其他功能。",
       missingPermissions: missingPermissions
     )
   }
@@ -803,9 +793,9 @@ private extension UserPermissionKey {
   var displayName: String {
     switch self {
     case .discovery:
-      return "探索"
+      return "探索与媒体详情"
     case .search:
-      return "搜索"
+      return "资源与字幕搜索"
     case .subscribe:
       return "订阅"
     case .manage:

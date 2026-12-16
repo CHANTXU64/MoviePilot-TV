@@ -16,6 +16,9 @@ struct ImageNavigationDestination: View {
     let isHandingOff = navigationCoordinator.isHandingOffDetailTarget(entryID: entry.id)
     Group {
       switch entry.route {
+      case .media where !navigationCoordinator.canViewDetails,
+        .mediaEpisodes where !navigationCoordinator.canViewDetails:
+        Text("当前账号没有查看详情的权限")
       case .media(let routeMedia):
         // 默认详情入口确认到 TMDB 后，条目 id 和栈位置不变，只切换当前呈现目标。
         let media = navigationCoordinator.detailTarget(for: entry) ?? routeMedia

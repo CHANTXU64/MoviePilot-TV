@@ -157,19 +157,22 @@ final class TopShelfManagerTests: XCTestCase {
       },
       notifyChange: { notifications += 1 }
     )
+    manager.start(refreshImmediately: false)
     await manager.refreshNow()
     let published = try XCTUnwrap(try fixture.store.loadState()?.snapshot)
     let selection = manager.selection
 
-    // 撤掉 discovery 权限：会话身份变化（权限指纹）但不换账号。
+    // 保留推荐，只撤掉详情权限：会话身份变化（权限指纹）但不换账号。
     service.replaceSessionForTesting(
       baseURL: service.baseURL,
       token: service.token,
       currentUser: Token(
         access_token: service.token ?? "", token_type: "bearer",
-        super_user: FlexibleBool(false), permissions: ["discovery": false],
+        super_user: FlexibleBool(false), permissions: ["discovery": true],
+        features: ["discovery.explore": false],
         user_id: 863, user_name: "user-863", avatar: nil))
-    // 旧快照仍在磁盘上：权限变化本身不改写共享状态里已经发布的内容。
+    XCTAssertNil(try fixture.store.loadState()?.snapshot)
+    // 模拟系统仍持有旧快照，点击时也须撤下。
     try fixture.store.saveState(
       TopShelfSharedState(
         schemaVersion: TopShelfSharedState.currentSchemaVersion,

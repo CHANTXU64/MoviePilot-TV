@@ -125,7 +125,7 @@ final class ImageLoadWindowTests: XCTestCase {
 
   func testNavigationLifecycleUsesOneReversibleStateMachine() async throws {
     let coordinator = ImageNavigationCoordinator(
-      apiService: .testingInstance(),
+      apiService: .detailTestingInstance(),
       removedLifecycleRetention: .milliseconds(1)
     )
     coordinator.setStackForeground(true)
@@ -160,7 +160,7 @@ final class ImageLoadWindowTests: XCTestCase {
 
   func testLifecycleSynchronouslyReleasesAndRewarmsRegisteredContentResources() {
     let coordinator = ImageNavigationCoordinator(
-      apiService: .testingInstance()
+      apiService: .detailTestingInstance()
     )
     coordinator.setStackForeground(true)
 
@@ -374,7 +374,7 @@ final class ImageLoadWindowTests: XCTestCase {
 
   func testLifecycleRetainsImageManifestWithoutAUIViewOwner() {
     let coordinator = ImageNavigationCoordinator(
-      apiService: .testingInstance()
+      apiService: .detailTestingInstance()
     )
     coordinator.setStackForeground(true)
     let first = coordinator.push(resourceRequest("A"))
@@ -402,7 +402,7 @@ final class ImageLoadWindowTests: XCTestCase {
 
   func testBackgroundIsActiveOnlyAndTabsGateAllImages() {
     let coordinator = ImageNavigationCoordinator(
-      apiService: .testingInstance()
+      apiService: .detailTestingInstance()
     )
     coordinator.setStackForeground(true)
     let entry = coordinator.push(resourceRequest("detail"))
@@ -421,7 +421,7 @@ final class ImageLoadWindowTests: XCTestCase {
 
   func testTabTransitionRetainsImagesButInvalidatesNavigationImmediately() async throws {
     let coordinator = ImageNavigationCoordinator(
-      apiService: .testingInstance(),
+      apiService: .detailTestingInstance(),
       tabTransitionImageRetention: .milliseconds(20)
     )
     coordinator.setStackForeground(true)
@@ -458,7 +458,7 @@ final class ImageLoadWindowTests: XCTestCase {
 
   func testSelectedStackRetainsImagesAcrossSceneBackgroundWithoutStayingForeground() async throws {
     let coordinator = ImageNavigationCoordinator(
-      apiService: .testingInstance(),
+      apiService: .detailTestingInstance(),
       tabTransitionImageRetention: .milliseconds(20)
     )
     coordinator.setStackForeground(true)
@@ -507,7 +507,7 @@ final class ImageLoadWindowTests: XCTestCase {
 
   func testSelectedSceneBackgroundKeepsDecodedSurfaceForImmediateReturn() {
     let coordinator = ImageNavigationCoordinator(
-      apiService: .testingInstance()
+      apiService: .detailTestingInstance()
     )
     coordinator.setStackForeground(true)
     let slot = makeSlot(key: "scene-return", lifecycle: coordinator.rootLifecycle)
@@ -543,7 +543,7 @@ final class ImageLoadWindowTests: XCTestCase {
 
   func testUnselectedStackStillReleasesImmediatelyWhenSceneLeavesActive() {
     let coordinator = ImageNavigationCoordinator(
-      apiService: .testingInstance()
+      apiService: .detailTestingInstance()
     )
     coordinator.setStackForeground(true)
     let entry = coordinator.push(resourceRequest("detail"))
@@ -561,7 +561,7 @@ final class ImageLoadWindowTests: XCTestCase {
 
   func testInitiallyInactiveSelectedStackDoesNotEnableImageRetention() {
     let coordinator = ImageNavigationCoordinator(
-      apiService: .testingInstance()
+      apiService: .detailTestingInstance()
     )
 
     coordinator.setStackPresentation(isSelected: true, scenePhase: .background)
@@ -652,7 +652,7 @@ final class ImageLoadWindowTests: XCTestCase {
 
   func testBackgroundingStackImmediatelyFinishesRetiringPage() {
     let coordinator = ImageNavigationCoordinator(
-      apiService: .testingInstance(),
+      apiService: .detailTestingInstance(),
       removedLifecycleRetention: .seconds(10)
     )
     coordinator.setStackForeground(true)
@@ -669,7 +669,7 @@ final class ImageLoadWindowTests: XCTestCase {
 
   func testPopShowsParentHeroPreviewBeforeOutgoingDetailBackdropIsReleased() async throws {
     let coordinator = ImageNavigationCoordinator(
-      apiService: .testingInstance(), removedLifecycleRetention: .milliseconds(40)
+      apiService: .detailTestingInstance(), removedLifecycleRetention: .milliseconds(40)
     )
     coordinator.setStackForeground(true)
     let parent = coordinator.lifecycle(for: coordinator.push(resourceRequest("parent")))
@@ -725,7 +725,7 @@ final class ImageLoadWindowTests: XCTestCase {
     DetailBackdropReturnPolicy.waitsForRemovedPageBackdrop = false
     defer { DetailBackdropReturnPolicy.waitsForRemovedPageBackdrop = originalPolicy }
     let coordinator = ImageNavigationCoordinator(
-      apiService: .testingInstance(), removedLifecycleRetention: .seconds(60)
+      apiService: .detailTestingInstance(), removedLifecycleRetention: .seconds(60)
     )
     coordinator.setStackForeground(true)
     let parent = coordinator.lifecycle(for: coordinator.push(resourceRequest("parent")))
@@ -763,7 +763,7 @@ final class ImageLoadWindowTests: XCTestCase {
 
   /// 第二页按 key 取当前背景的缩略图：换了背景（例如图片配置刷新后新 slot）且新图未到时，旧缩略图不能冒充。
   func testCurrentBackdropPreviewCarriesOwningSlotKey() throws {
-    let coordinator = ImageNavigationCoordinator(apiService: .testingInstance())
+    let coordinator = ImageNavigationCoordinator(apiService: .detailTestingInstance())
     coordinator.setStackForeground(true)
     let lifecycle = coordinator.lifecycle(for: coordinator.push(resourceRequest("detail")))
     lifecycle.setDetailBackdropVisible(true)
@@ -792,7 +792,7 @@ final class ImageLoadWindowTests: XCTestCase {
 
   /// 同一张背景（key 不变）重新解码出不同内容时，缩略图跟着换；返回时仍从旧缩略图淡入新原图。
   func testSameSlotRedecodeRefreshesPreviewAfterCrossfadingFromTheOldOne() throws {
-    let coordinator = ImageNavigationCoordinator(apiService: .testingInstance())
+    let coordinator = ImageNavigationCoordinator(apiService: .detailTestingInstance())
     coordinator.setStackForeground(true)
     let parent = coordinator.lifecycle(for: coordinator.push(resourceRequest("parent")))
     parent.setDetailBackdropVisible(true)
@@ -826,7 +826,7 @@ final class ImageLoadWindowTests: XCTestCase {
   }
 
   func testHidingDetailBackdropClearsAttachedSurfaceAndRejectsLateImage() throws {
-    let coordinator = ImageNavigationCoordinator(apiService: .testingInstance())
+    let coordinator = ImageNavigationCoordinator(apiService: .detailTestingInstance())
     coordinator.setStackForeground(true)
     let lifecycle = coordinator.lifecycle(for: coordinator.push(resourceRequest("detail")))
     let request = MediaDetailBackgroundRequest(
@@ -880,7 +880,7 @@ final class ImageLoadWindowTests: XCTestCase {
   }
 
   func testRestoringDetailBackdropInstallsWithoutInnerCrossfade() throws {
-    let coordinator = ImageNavigationCoordinator(apiService: .testingInstance())
+    let coordinator = ImageNavigationCoordinator(apiService: .detailTestingInstance())
     coordinator.setStackForeground(true)
     let lifecycle = coordinator.lifecycle(for: coordinator.push(resourceRequest("detail")))
     let request = MediaDetailBackgroundRequest(
@@ -912,7 +912,7 @@ final class ImageLoadWindowTests: XCTestCase {
   }
 
   func testReattachingSurfaceToLoadedOrFailedBackdropSlotDeliversCallbacks() async throws {
-    let coordinator = ImageNavigationCoordinator(apiService: .testingInstance())
+    let coordinator = ImageNavigationCoordinator(apiService: .detailTestingInstance())
     coordinator.setStackForeground(true)
     let lifecycle = coordinator.lifecycle(for: coordinator.push(resourceRequest("reattach")))
     let url = try XCTUnwrap(URL(string: "https://example.invalid/reattach-backdrop.jpg"))
@@ -1019,12 +1019,12 @@ final class ImageLoadWindowTests: XCTestCase {
   }
 
   func testSameMediaUsesIndependentRouteOwnersAcrossStacks() {
-    let preloadService = APIService.testingInstance()
+    let preloadService = APIService.detailTestingInstance()
     defer { withExtendedLifetime(preloadService) {} }
     let preloader = preloadService.mediaPreloader
     defer { preloader.clearAll() }
-    let firstStack = ImageNavigationCoordinator(mediaPreloader: preloader)
-    let secondStack = ImageNavigationCoordinator(mediaPreloader: preloader)
+    let firstStack = ImageNavigationCoordinator(apiService: preloadService, mediaPreloader: preloader)
+    let secondStack = ImageNavigationCoordinator(apiService: preloadService, mediaPreloader: preloader)
     let media = MediaInfo(tmdb_id: 880_001, title: "跨栈同媒体", type: "电影")
 
     let firstEntry = firstStack.push(media)
@@ -1041,12 +1041,12 @@ final class ImageLoadWindowTests: XCTestCase {
   }
 
   func testDestinationOnlyUsesTaskAcquiredByNavigationEntry() async throws {
-    let preloadService = APIService.testingInstance()
+    let preloadService = APIService.detailTestingInstance()
     defer { withExtendedLifetime(preloadService) {} }
     let preloader = preloadService.mediaPreloader
     defer { preloader.clearAll() }
     let coordinator = ImageNavigationCoordinator(
-      mediaPreloader: preloader,
+      apiService: preloadService, mediaPreloader: preloader,
       removedLifecycleRetention: .milliseconds(1)
     )
     let media = MediaInfo(tmdb_id: 880_002, title: "entry task", type: "电影")
@@ -1067,7 +1067,7 @@ final class ImageLoadWindowTests: XCTestCase {
 
   func testAsyncNavigationRejectsStaleSourceToken() {
     let coordinator = ImageNavigationCoordinator(
-      apiService: .testingInstance()
+      apiService: .detailTestingInstance()
     )
     coordinator.setStackForeground(true)
     let staleSource = coordinator.sourceToken()

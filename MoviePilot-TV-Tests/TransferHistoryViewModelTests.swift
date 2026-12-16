@@ -1467,6 +1467,33 @@ final class TransferHistoryViewModelTests: XCTestCase {
     XCTAssertTrue(paths.contains("/api/v1/history/transfer/10/ai-redo"))
   }
 
+  func testAIRedoForbiddenProgressDoesNotRetryAcceptedAction() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://transfer-history-tests.local"
+    configureManageUser(service)
+    service.settings = try JSONDecoder().decode(
+      GlobalSettings.self, from: Data(#"{"AI_AGENT_ENABLE":true,"BACKEND_VERSION":"v3.3.5"}"#.utf8))
+    let stub = TransferHistoryURLProtocol.stub
+    await stub.reset()
+    let item = #"{"id":10,"title":"History","type":"电影","status":true}"#
+    await stub.setHistoryResponseData(Data(#"{"list":[\#(item)],"total":1}"#.utf8))
+    await stub.setProgressResponseData(Data(), statusCode: 403)
+    let history = try JSONDecoder().decode(TransferHistory.self, from: Data(item.utf8))
+    let model = TransferHistoryViewModel(apiService: service)
+    await model.triggerAiRedo(for: history, sourceSession: model.captureMutationSession())
+    let deadline = ContinuousClock.now + .seconds(3)
+    while model.isAiRedoing && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertEqual(model.errorMessage, "没有权限")
+    XCTAssertTrue(model.aiRedoingIds.isEmpty)
+    let paths = await stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/ai-redo") }.count, 1)
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/single-progress") }.count, 1)
+  }
+
   func testAIRedoCleanEOFWithoutTerminalEventShowsRetryableFailure() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
@@ -1874,6 +1901,7 @@ private actor TransferHistoryURLProtocolStub {
   private var deleteResponseData: Data?
   private var recordedDeleteRequestCount = 0
   private var progressGate: TransferHistoryAsyncGate?
+  private var progressStatusCode = 200
   private var aiRedoStatusCode: Int?
   private var aiRedoTransportFailure = false
   private var progressResponseData = Data(
@@ -1892,6 +1920,7 @@ private actor TransferHistoryURLProtocolStub {
     deleteResponseData = nil
     recordedDeleteRequestCount = 0
     progressGate = nil
+    progressStatusCode = 200
     aiRedoStatusCode = nil
     aiRedoTransportFailure = false
     progressResponseData = Data(
@@ -1925,8 +1954,9 @@ private actor TransferHistoryURLProtocolStub {
     progressGate = gate
   }
 
-  func setProgressResponseData(_ data: Data) {
+  func setProgressResponseData(_ data: Data, statusCode: Int = 200) {
     progressResponseData = data
+    progressStatusCode = statusCode
   }
 
   func setAiRedoStatusCode(_ code: Int?) {
@@ -2029,7 +2059,7 @@ private actor TransferHistoryURLProtocolStub {
       )
     case "/api/v1/system/progress/single-progress":
       let response = TransferHistoryHTTPStubResponse(
-        statusCode: 200,
+        statusCode: progressStatusCode,
         data: progressResponseData,
         gate: progressGate
       )

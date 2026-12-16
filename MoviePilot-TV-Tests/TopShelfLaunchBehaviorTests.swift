@@ -888,6 +888,89 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertEqual(viewModel.acceptTopShelfRoute(second), .discard)
   }
 
+  func testDeniedStaleCardRequestsAnotherWithdrawalAndOnlyShowsPermissionNotice() async throws {
+    let service = makeService()
+    let sharedSession = SystemSessionServiceSnapshot.capture(service: .shared)
+    defer { sharedSession.restore(to: .shared) }
+    APIService.shared.replaceSessionForTesting(baseURL: service.baseURL, token: nil, currentUser: nil)
+    TopShelfLaunchURLProtocol.automaticallyRespondToCurrentUser()
+    let model = ContentViewModel(apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    await model.prepareStartupIfNeeded()
+    let card = try TopShelfDeepLink.url(for: payload(
+      service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey)))
+    service.replaceSessionForTesting(
+      baseURL: service.baseURL, token: "launch-token",
+      currentUser: Token(
+        access_token: "launch-token", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": true, "subscribe": true, "search": true], features: ["discovery.explore": false],
+        user_id: 901, user_name: "launch-user", avatar: nil))
+    model.accountPermissionWarning = nil
+
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let suite = "TopShelfDenied-\(UUID())"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer {
+      try? FileManager.default.removeItem(at: directory)
+      defaults.removePersistentDomain(forName: suite)
+    }
+    let store = TopShelfSharedStore(containerURL: directory)
+    var reloads = 0
+    let manager = TopShelfManager(
+      apiService: service, store: store, defaults: defaults, fetchSources: { [] },
+      fetchRecommendations: { _ in XCTFail("无详情权限时不应重拉卡片"); return [] },
+      storeToken: { _, _ in true }, notifyChange: { reloads += 1 })
+    let notices = NotificationManager()
+    let router = TopShelfNavigationRouter(store: nil)
+    let host = UIHostingController(rootView: ContentView(viewModel: model)
+      .environment(\.scenePhase, .background)
+      .environmentObject(notices)
+      .environmentObject(manager)
+      .environmentObject(router))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previousKeyWindow = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previousKeyWindow?.makeKey()
+    }
+    await waitUntil { reloads > 0 }
+    XCTAssertGreaterThan(reloads, 0)
+    let afterWithdrawal = reloads
+    XCTAssertEqual(model.handleTopShelfURL(card, router: router), .stale(.detailAccessDenied))
+    await waitUntil { notices.isShowing }
+    XCTAssertEqual(notices.message, "当前账号没有查看详情的权限")
+    XCTAssertGreaterThan(reloads, afterWithdrawal)
+    XCTAssertNil(try store.loadState()?.snapshot)
+    XCTAssertNil(model.topShelfRoute)
+  }
+
+  func testDetailRevocationDuringRecommendationHandoffReportsDeniedAndClearsBothStacks() throws {
+    let service = makeService()
+    let model = ContentViewModel(apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    model.isPreparingStartupSession = false
+    let route = try XCTUnwrap(PendingTopShelfRoute(
+      payload: payload(service: service, accountKey: TopShelfAccountKey.make(from: service.profileKey))))
+    XCTAssertEqual(model.acceptTopShelfRoute(route), .open)
+    let retired = model.recommendNavigation
+    XCTAssertEqual(retired.topEntryID, route.id)
+    service.replaceSessionForTesting(
+      baseURL: service.baseURL, token: "launch-token",
+      currentUser: Token(
+        access_token: "launch-token", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": true], features: ["discovery.explore": false],
+        user_id: 901, user_name: "launch-user", avatar: nil))
+    XCTAssertTrue(model.visibleTabs.contains(.recommend))
+    XCTAssertTrue(retired.path.isEmpty)
+    XCTAssertTrue(model.recommendNavigation.path.isEmpty)
+    XCTAssertNil(model.topShelfRoute)
+    XCTAssertFalse(model.isOpeningTopShelf)
+    XCTAssertEqual(model.staleTopShelfSignal?.opening, .stale(.detailAccessDenied))
+    XCTAssertEqual(model.topShelfDecision(for: route).rejection, .detailAccessDenied)
+  }
+
   func testPermissionRefreshRevokesOpeningAndRetiresItsOldStack() throws {
     let service = makeService()
     let model = ContentViewModel(apiService: service, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())

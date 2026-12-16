@@ -70,7 +70,7 @@ class ResourceResultViewModel: ObservableObject {
   }
 
   func search() async {
-    guard apiService.canAccess(.search) else { return }
+    guard apiService.accessPolicy.canSearchResources else { return }
     guard !hasSearched else { return }
     hasSearched = true
     let isMediaSearch = isResourceMediaSearchKeyword(keyword)
@@ -233,6 +233,10 @@ class ResourceResultViewModel: ObservableObject {
       } catch {
         Logger.error("Search Stream error: \(error)")
         if canContinue() {
+          guard SearchRunGate.allowsFallback(after: error) else {
+            self?.errorMessage = error.localizedDescription
+            return
+          }
           do {
             var searchResults = try await apiService.searchResources(
               keyword: keyword,

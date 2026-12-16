@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// 缓存里同时表示命中和未命中；不能直接用 `MediaMapping?`，否则未命中会被当成缓存缺失。
@@ -63,6 +64,46 @@ final class SessionScope {
         ? SessionCacheLifetime.settledSeasonEpisodes : SessionCacheLifetime.liveSeasonEpisodes
     })
   let subscriptionStatusCache = CoalescingCache<String, Bool>(ttl: 120, capacity: 100)
+  /// 长按菜单核实过的订阅。只用来显示下一次操作，不能用作删除目标。
+  struct MenuSubscription: Hashable {
+    let identity: MediaIdentity
+    let type: String?
+    let season: Int?
+
+    init?(_ media: MediaInfo) {
+      guard let identity = media.identity, media.canDirectlySubscribe else { return nil }
+      self.identity = identity
+      type = media.type
+      season = media.season
+    }
+  }
+  /// 记录号关联同一条订阅的原来源和 TMDB 卡片，便于同时恢复或移除显示状态。
+  @Published var confirmedMenuSubscriptions: [MenuSubscription: Int] = [:]
+
+  /// 从订阅列表编辑时没有卡片回调。重新核实记录后，也要恢复换票前已知的原来源卡片。
+  func restoreMenuSubscription(_ row: Subscribe, aliases: [MenuSubscription]) {
+    let media = row.navigationMediaInfo()
+    guard let id = row.id, let key = MenuSubscription(media) else { return }
+    var restored = confirmedMenuSubscriptions
+    var sources = Set<MediaIdentity>()
+    for alias in aliases + [key] where alias.type == key.type && alias.season == key.season {
+      guard restored[alias] == nil || restored[alias] == id else { continue }
+      restored[alias] = id
+      sources.insert(alias.identity)
+    }
+    mediaPreloader.markSubscribed(for: media, aliases: sources)
+    if restored != confirmedMenuSubscriptions { confirmedMenuSubscriptions = restored }
+  }
+
+  enum RemovedSubscription {
+    case record(Int)
+    case media(MediaIdentity, season: Int?)
+  }
+
+  // 每次进入页面都刷新。只合并在途的站点查询，已加载的列表由页面按来源保留。
+  let searchableSites = CoalescingCache<String, SearchSiteScope>(
+    ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil })
+
   let subscriptionSnapshotCache = CoalescingCache<String, [Subscribe]>(
     ttl: 30,
     capacity: 1,
@@ -134,15 +175,30 @@ final class SessionScope {
     }
   }
 
-  /// 订阅相关 mutation 后失效：订阅状态与订阅列表快照。
-  func invalidateSubscriptionCaches() {
+  /// 开关、搜索和普通配置变更只更新接口快照。删除或改换身份时同步清除对应记录的所有菜单别名。
+  func invalidateSubscriptionCaches(removing target: RemovedSubscription? = nil) {
+    if let target, !confirmedMenuSubscriptions.isEmpty {
+      let ids: Set<Int>
+      switch target {
+      case .record(let id):
+        ids = [id]
+      case .media(let identity, let season):
+        ids = Set(confirmedMenuSubscriptions.compactMap { key, id in
+          key.identity == identity && (season == nil || season == key.season) ? id : nil
+        })
+      }
+      let kept = confirmedMenuSubscriptions.filter { !ids.contains($0.value) }
+      if kept.count != confirmedMenuSubscriptions.count { confirmedMenuSubscriptions = kept }
+    }
     subscriptionStatusCache.invalidateAll()
     subscriptionSnapshotCache.invalidateAll()
   }
 
   /// 会话状态变化后失效作用域内全部接口缓存。
   func invalidateAllCaches() {
+    if !confirmedMenuSubscriptions.isEmpty { confirmedMenuSubscriptions.removeAll() }
     invalidateSubscriptionCaches()
+    searchableSites.invalidateAll()
     episodeGroupsCache.invalidateAll()
     mediaSeasonsCache.invalidateAll()
     groupSeasonsCache.invalidateAll()

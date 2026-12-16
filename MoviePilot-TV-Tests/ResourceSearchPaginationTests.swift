@@ -924,6 +924,7 @@ final class ResourceSearchPaginationTests: XCTestCase {
       .domain: "pagination-tests.local", .path: "/mp/api/v1", .name: "resource_token", .value: "first", .secure: "TRUE",
     ]))
     api.replaceSessionForTesting(baseURL: "https://pagination-tests.local/mp", token: "test", currentUser: api.currentUser, cookies: [cookie])
+    api.settings = GlobalSettings(BACKEND_VERSION: "v3.1.2-1")
     let query = ResourceSearchQuery(keyword: "a&b + 中文", sites: "1,2")
     for paged in [false, true] {
       PaginationURLProtocol.enqueue(source: nil, page: 0, body: frame("replace", items: [], sources: []),
@@ -955,6 +956,9 @@ final class ResourceSearchPaginationTests: XCTestCase {
           if status == 500 {
             guard case APIError.serverMessage(let message) = error else { XCTFail("\(error)"); continue }
             XCTAssertEqual(message, "HTTP Error 500")
+          } else if status == 403 {
+            guard case APIError.confirmedForbidden = error else { XCTFail("\(error)"); continue }
+            XCTAssertEqual(error.localizedDescription, "没有权限")
           } else {
             guard case APIError.unauthorized = error else { XCTFail("\(error)"); continue }
           }

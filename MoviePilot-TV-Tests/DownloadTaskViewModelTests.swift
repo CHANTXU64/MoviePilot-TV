@@ -279,7 +279,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
       """
     await DownloadTaskURLProtocol.stub.reset()
     await DownloadTaskURLProtocol.stub.setDownloadsJSONSequence(
-      [(payload, nil), (payload, nil)],
+      Array(repeating: (payload, nil), count: 4),
       forClient: "same"
     )
 
@@ -291,6 +291,16 @@ final class DownloadTaskViewModelTests: XCTestCase {
     await viewModel.loadDownloads()
 
     XCTAssertEqual(viewModel.downloads.compactMap(\.hash), ["userid-match", "username-match"])
+
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.10")
+    await viewModel.loadDownloads()
+    XCTAssertEqual(viewModel.downloads.compactMap(\.hash), ["userid-match", "username-match"])
+
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.11")
+    await viewModel.loadDownloads()
+    XCTAssertEqual(
+      Set(viewModel.downloads.compactMap(\.hash)),
+      Set(["userid-match", "username-match", "foreign", "ownerless"]))
 
     configureManageUser(service, superUser: true)
     await viewModel.loadDownloads()
@@ -1180,6 +1190,36 @@ final class DownloadTaskViewModelTests: XCTestCase {
     """
   }
 
+  func testProbeRevokingDownloadingRemovesStatusAndStopsPolling() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DownloadTaskURLProtocol.self))
+    let persistence = APIServicePersistenceSnapshot.capture()
+    defer {
+      APIService.removeURLProtocolForTesting(DownloadTaskURLProtocol.self)
+      persistence.restore()
+    }
+    let stub = DownloadTaskURLProtocol.stub
+    await stub.reset()
+    await stub.setClientsJSON(clientsPayload(["qbittorrent"]))
+    await stub.setDownloadsJSON(
+      #"{"detail":"用户权限不足"}"#, forClient: "qbittorrent", statusCode: 403)
+    await stub.setCurrentUserResponse(
+      json: #"{"id":0,"name":"download-manager","is_superuser":false,"permissions":{"manage":true,"features":{"manage.downloading":false,"manage.history":false}}}"#)
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://download-tests.local"
+    service.tokenForTesting = "download-task-tests"
+    configureManageUser(service, userId: 0)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    let content = ContentViewModel(apiService: service)
+    XCTAssertTrue(content.visibleTabs.contains(.status))
+    let viewModel = DownloadTaskViewModel(apiService: service)
+    await viewModel.initialLoad()
+    XCTAssertFalse(content.visibleTabs.contains(.status))
+    XCTAssertFalse(service.accessPolicy.canManageDownloads)
+    await viewModel.loadDownloads()
+    let count = await stub.requestCount(clientName: "qbittorrent")
+    XCTAssertEqual(count, 1)
+  }
+
   func testForbiddenDownloadListShowsPermissionStateAndRetriesOnReentry() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(DownloadTaskURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(DownloadTaskURLProtocol.self) }
@@ -1336,13 +1376,13 @@ final class DownloadTaskViewModelTests: XCTestCase {
   }
 
   func testDownloadPermissionStateRequiresBackendVersion() {
-    XCTAssertFalse(DownloadTaskViewModel.supportsDownloadPermissionState(backendVersion: nil))
-    XCTAssertFalse(DownloadTaskViewModel.supportsDownloadPermissionState(backendVersion: "v3.2.10"))
-    XCTAssertFalse(DownloadTaskViewModel.supportsDownloadPermissionState(backendVersion: "v3.2.10-1"))
-    XCTAssertFalse(DownloadTaskViewModel.supportsDownloadPermissionState(backendVersion: "garbage"))
-    XCTAssertTrue(DownloadTaskViewModel.supportsDownloadPermissionState(backendVersion: "v3.2.11"))
-    XCTAssertTrue(DownloadTaskViewModel.supportsDownloadPermissionState(backendVersion: "v3.2.11-1"))
-    XCTAssertTrue(DownloadTaskViewModel.supportsDownloadPermissionState(backendVersion: "v3.3.0"))
+    XCTAssertFalse(AccessPolicy(user: nil, backendVersion: nil).supportsDownloadPermissionState)
+    XCTAssertFalse(AccessPolicy(user: nil, backendVersion: "v3.2.10").supportsDownloadPermissionState)
+    XCTAssertFalse(AccessPolicy(user: nil, backendVersion: "v3.2.10-1").supportsDownloadPermissionState)
+    XCTAssertFalse(AccessPolicy(user: nil, backendVersion: "garbage").supportsDownloadPermissionState)
+    XCTAssertTrue(AccessPolicy(user: nil, backendVersion: "v3.2.11").supportsDownloadPermissionState)
+    XCTAssertTrue(AccessPolicy(user: nil, backendVersion: "v3.2.11-1").supportsDownloadPermissionState)
+    XCTAssertTrue(AccessPolicy(user: nil, backendVersion: "v3.3.0").supportsDownloadPermissionState)
   }
 
   private func assertForbiddenDownloadFallsBackToRetry(backendVersion: String?) async throws {
@@ -1515,7 +1555,7 @@ private actor DownloadTaskURLProtocolStub {
   private var currentUserResponse = DownloadTaskHTTPStubResponse(
     statusCode: 200,
     data: Data(
-      #"{"id":0,"name":"download-manager","is_superuser":false,"permissions":{"discovery":false,"search":false,"subscribe":false,"manage":true,"features":{"manage.downloading":false}}}"#
+      #"{"id":0,"name":"download-manager","is_superuser":false,"permissions":{"discovery":false,"search":false,"subscribe":false,"manage":true}}"#
         .utf8
     ),
     gate: nil
@@ -1529,7 +1569,7 @@ private actor DownloadTaskURLProtocolStub {
     currentUserResponse = DownloadTaskHTTPStubResponse(
       statusCode: 200,
       data: Data(
-        #"{"id":0,"name":"download-manager","is_superuser":false,"permissions":{"discovery":false,"search":false,"subscribe":false,"manage":true,"features":{"manage.downloading":false}}}"#
+        #"{"id":0,"name":"download-manager","is_superuser":false,"permissions":{"discovery":false,"search":false,"subscribe":false,"manage":true}}"#
           .utf8
       ),
       gate: nil
@@ -1602,7 +1642,7 @@ private actor DownloadTaskURLProtocolStub {
     }
 
     // `/download/` 返回 403 时 APIService 会先探测 `/user/current`。默认返回
-    // 一个关闭 manage.downloading 的 manage 用户，让 403 成为已确认的业务拒绝；
+    // 仍有下载权限的原账号，单独验证请求被拒时的反馈；
     // 需要模拟“认证状态无法确认”的用例可覆盖这个响应。
     if components.path == "/api/v1/user/current" {
       return currentUserResponse

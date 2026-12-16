@@ -115,11 +115,11 @@ struct AddDownloadSheet: View {
         systemImage: AppSymbol.download,
         loadingTitle: viewModel.isLoading ? "加载中" : "添加中",
         isLoading: viewModel.isSubmitting || viewModel.isLoading,
-        isDisabled: viewModel.loadErrorMessage != nil || !apiService.canAccess(.search)
+        isDisabled: viewModel.loadErrorMessage != nil || !apiService.accessPolicy.canAddDownload
           || !viewModel.isMediaIdValid,
         focus: $isConfirmFocused
       ) {
-        guard apiService.canAccess(.search) else { return }
+        guard apiService.accessPolicy.canAddDownload else { return }
         Task {
           await viewModel.addDownload()
         }

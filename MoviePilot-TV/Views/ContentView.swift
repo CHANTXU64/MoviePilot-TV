@@ -50,11 +50,14 @@ struct ContentView: View {
       updateTopShelfPriority()
     }
     .onChange(of: viewModel.staleTopShelfSignal) { _, signal in
-      // 只有"卡片过期/跨账号"才重建货架：权限不足（tabUnavailable）重建也没用，
-      // 反复作废一版有效货架反而会让首页卡片空掉。
-      guard let signal, case .stale(let reason) = signal.opening,
-        reason == .staleSession || reason == .foreignAccount
-      else { return }
+      guard let signal, case .stale(let reason) = signal.opening else { return }
+      if reason == .detailAccessDenied {
+        // 系统可能仍展示撤权前的卡片。再次通知它撤下，普通 Tab 不可用时保留有效货架。
+        topShelfManager.reloadShelfAfterStaleLink()
+        notificationManager.showDetailAccessDenied()
+        return
+      }
+      guard reason == .staleSession || reason == .foreignAccount else { return }
       // 主屏设为不显示或当前账号无权显示时只撤下旧卡片，不说"正在更新"。
       if topShelfManager.reloadShelfAfterStaleLink() {
         notificationManager.show(message: "主屏推荐已过期，正在更新", type: .warning)

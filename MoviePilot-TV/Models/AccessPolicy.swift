@@ -1,0 +1,98 @@
+import Foundation
+
+/// 页面跟随 Web 路由。操作和返回数据的范围分别按后端端点判断，不能由页面反推。
+struct AccessPolicy {
+  private let permissions: UserPermissions
+  private let backendVersion: String?
+
+  init(user: Token?, backendVersion: String? = nil) {
+    permissions = user?.userPermissions ?? UserPermissions(isAdministrator: false, flags: nil)
+    self.backendVersion = backendVersion
+  }
+
+  var isAdministrator: Bool { permissions.isAdministrator }
+
+  func allows(_ feature: PermissionFeature) -> Bool { permissions.allows(feature) }
+
+  var canRecommend: Bool { allows(.recommend) }
+  var canExplore: Bool { allows(.explore) }
+  var canViewDetails: Bool { canExplore }
+  var canSearchMedia: Bool { canExplore }
+  var canSearchResources: Bool { allows(.resource) }
+  var canSearch: Bool { canSearchMedia || canSearchResources }
+  var canSubscribe: Bool { permissions.allows(.subscribe) }
+  var canViewShares: Bool { allows(.share) }
+  var canViewMovieSubscriptions: Bool { allows(.movie) }
+  var canViewTVSubscriptions: Bool { allows(.tv) }
+  var canViewSubscriptions: Bool { canViewMovieSubscriptions || canViewTVSubscriptions }
+  var canManageDownloads: Bool { allows(.downloading) }
+  var canViewHistory: Bool { allows(.history) }
+  var canViewStatus: Bool { isAdministrator || canManageDownloads || canViewHistory }
+  var canAddDownload: Bool { canSearchResources || canSubscribe }
+
+  func canViewSubscriptionList(for type: String?) -> Bool {
+    switch type {
+    case "电影", "movie": canViewMovieSubscriptions
+    case "电视剧", "剧集", "tv": canViewTVSubscriptions
+    default: false
+    }
+  }
+
+  func canTransfer(fromHistory: Bool) -> Bool {
+    fromHistory ? canViewHistory : allows(.fileManager)
+  }
+
+  func canPublish(_ selection: TopShelfSelection?) -> Bool {
+    guard canViewDetails else { return false }
+    // 关闭展示时仍可在设置读取推荐目录，不请求卡片。
+    guard let selection else { return canRecommend }
+    if selection.isSubscriptionShare { return canViewShares }
+    return selection.exploration != nil || canRecommend
+  }
+
+  enum DownloadScope { case all, own, unavailable }
+
+  /// 旧版 /download/ 要求管理分类。新版才按下载管理、搜索或订阅权限区分任务范围。
+  var supportsDownloadPermissionState: Bool { available(since: "v3.2.11") }
+
+  var downloads: DownloadScope {
+    if isAdministrator { return .all }
+    if canManageDownloads { return supportsDownloadPermissionState ? .all : .own }
+    return supportsDownloadPermissionState && canAddDownload ? .own : .unavailable
+  }
+
+  var canReadRules: Bool {
+    isAdministrator || ((canSubscribe || canSearchResources) && available(since: "v3.0.0"))
+  }
+
+  var distinguishesForbidden: Bool { available(since: "v3.0.0") }
+
+  enum SearchSiteSource: String { case site, legacySite, unverifiedSite, rss, unavailable }
+
+  var searchSiteSource: SearchSiteSource {
+    guard canSearchResources else { return .unavailable }
+    if available(since: "v3.3.5") { return .site }
+    guard permissions.allows(.manage) else { return .rss }
+    return MoviePilotVersion(backendVersion) == nil ? .unverifiedSite : .legacySite
+  }
+
+  func searchSiteRange(for sites: [Site]) -> SearchSiteScope.Range {
+    switch searchSiteSource {
+    case .site:
+      // SiteOption 仅含 id、name 和 is_active。既要有权限，也要能从本次响应确认
+      // 返回了完整配置。一次空结果无法证明所有站点都已删除。
+      let hasConfiguration = sites.contains {
+        $0.is_active?.value == false || $0.domain != nil || $0.url != nil
+      }
+      return allows(.site) && hasConfiguration ? .all : .enabled
+    case .legacySite: return .all
+    case .unverifiedSite: return .enabled
+    case .rss, .unavailable:
+      return .unavailable
+    }
+  }
+
+  private func available(since minimum: String) -> Bool {
+    BackendVersionGate.isAvailable(since: minimum, backendVersion: backendVersion)
+  }
+}

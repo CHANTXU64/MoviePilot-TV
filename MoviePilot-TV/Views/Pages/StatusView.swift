@@ -55,27 +55,29 @@ struct StatusView: View {
             Divider()
           }
 
-          DownloadTaskView(isSelected: isSelected) {
-            // 焦点进入下载区标题行时把页面滚回顶部：
-            // Tab 栏随内容一起滚出屏幕，不回到顶部就只能按返回键把它叫回来。
-            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) {
-              scrollProxy.scrollTo(Self.topAnchorID, anchor: .top)
+          if viewModel.accessPolicy.canManageDownloads {
+            DownloadTaskView(isSelected: isSelected) {
+              // 焦点进入下载区标题行时把页面滚回顶部：
+              // Tab 栏随内容一起滚出屏幕，不回到顶部就只能按返回键把它叫回来。
+              withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) {
+                scrollProxy.scrollTo(Self.topAnchorID, anchor: .top)
+              }
             }
-          }
-          .padding(.vertical, 20)
-
-          Divider()
-
-          // --- 4. 媒体整理历史 ---
-          TransferHistoryView(
-            viewModel: transferHistoryViewModel,
-            isSelected: isSelected,
-            keepsRowsMounted: TransferHistoryView.shouldMountRows(
-              isSelected: isSelected,
-              isStackForeground: imageLifecycleCoordinator.rootLifecycle.isStackForeground
-            )
-          )
             .padding(.vertical, 20)
+          }
+
+          if viewModel.accessPolicy.canViewHistory {
+            if viewModel.accessPolicy.canManageDownloads { Divider() }
+            TransferHistoryView(
+              viewModel: transferHistoryViewModel,
+              isSelected: isSelected,
+              keepsRowsMounted: TransferHistoryView.shouldMountRows(
+                isSelected: isSelected,
+                isStackForeground: imageLifecycleCoordinator.rootLifecycle.isStackForeground
+              )
+            )
+            .padding(.vertical, 20)
+          }
 
         }
       }
@@ -87,7 +89,7 @@ struct StatusView: View {
       }
     }
     .task(id: isSelected) {
-      guard isSelected else { return }
+      guard isSelected, viewModel.canRequestSuperUserEndpoints else { return }
       /// 核心异步刷新逻辑：
       /// 1. 初始加载全部数据。
       /// 2. 进入 while 循环，每隔 3 秒调用一次后端接口刷新状态。

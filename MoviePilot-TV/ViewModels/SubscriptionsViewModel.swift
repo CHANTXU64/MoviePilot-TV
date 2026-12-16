@@ -22,6 +22,8 @@ class SubscriptionsViewModel: ObservableObject {
     isLoading && movieSubscriptions.isEmpty && tvSubscriptions.isEmpty
   }
 
+  var canViewDetails: Bool { apiService.accessPolicy.canViewDetails }
+
   private let apiService: APIService
   private var cancellables = Set<AnyCancellable>()
 
@@ -52,7 +54,7 @@ class SubscriptionsViewModel: ObservableObject {
   /// 加载所有订阅并按电影/电视剧分类，且按 ID 倒序排列，也就是最新的在最前面
   @discardableResult
   func refreshSubscriptions(forceRefresh: Bool = false) async -> Bool {
-    guard apiService.canAccess(.subscribe) else {
+    guard apiService.accessPolicy.canViewSubscriptions else {
       if !movieSubscriptions.isEmpty { movieSubscriptions = [] }
       if !tvSubscriptions.isEmpty { tvSubscriptions = [] }
       subscriptionsLoadFailed = false
@@ -60,13 +62,14 @@ class SubscriptionsViewModel: ObservableObject {
     }
     do {
       let subs = try await apiService.fetchSubscriptions(forceRefresh: forceRefresh)
-      let newMovies = subs.filter { $0.type == "电影" }
+      let access = apiService.accessPolicy
+      let newMovies = subs.filter { access.canViewMovieSubscriptions && $0.type == "电影" }
         .sorted { ($0.id ?? 0) > ($1.id ?? 0) }
       if self.movieSubscriptions != newMovies {
         self.movieSubscriptions = newMovies
       }
 
-      let newTVs = subs.filter { $0.type == "电视剧" }
+      let newTVs = subs.filter { access.canViewTVSubscriptions && $0.type == "电视剧" }
         .sorted { ($0.id ?? 0) > ($1.id ?? 0) }
       if self.tvSubscriptions != newTVs {
         self.tvSubscriptions = newTVs
@@ -89,7 +92,7 @@ class SubscriptionsViewModel: ObservableObject {
   func toggleSubscribeStatus(subscribe: Subscribe) async throws -> (
     success: Bool, message: String?
   ) {
-    guard apiService.canAccess(.subscribe) else { return (false, nil) }
+    guard apiService.accessPolicy.canSubscribe else { return (false, nil) }
     guard let id = subscribe.id else { return (false, nil) }
     let sessionSnapshot = apiService.sessionSnapshot()
     // 前端逻辑：如果是 'S' (已停止) -> 切换到 'R' (运行)，否则 -> 'S' (停止)
@@ -107,7 +110,7 @@ class SubscriptionsViewModel: ObservableObject {
   func resetSubscribe(subscribe: Subscribe) async throws -> (
     success: Bool, message: String?
   ) {
-    guard apiService.canAccess(.subscribe) else { return (false, nil) }
+    guard apiService.accessPolicy.canSubscribe else { return (false, nil) }
     guard let id = subscribe.id else { return (false, nil) }
     let sessionSnapshot = apiService.sessionSnapshot()
     let result = try await apiService.resetSubscription(id: id)
@@ -121,7 +124,7 @@ class SubscriptionsViewModel: ObservableObject {
 
   /// 立即触发订阅搜索
   func searchSubscribe(subscribe: Subscribe) async throws -> Bool {
-    guard apiService.canAccess(.subscribe) else { return false }
+    guard apiService.accessPolicy.canSubscribe else { return false }
     guard let id = subscribe.id else { return false }
     let sessionSnapshot = apiService.sessionSnapshot()
     let success = try await apiService.searchSubscription(id: id)
@@ -151,7 +154,7 @@ class SubscriptionsViewModel: ObservableObject {
 
   /// 删除订阅
   func deleteSubscribe(subscribe: Subscribe) async throws -> Bool {
-    guard apiService.canAccess(.subscribe) else { return false }
+    guard apiService.accessPolicy.canSubscribe else { return false }
     guard let id = subscribe.id else { return false }
     let sessionSnapshot = apiService.sessionSnapshot()
     let success = try await apiService.deleteSubscription(id: id)

@@ -24,7 +24,7 @@ final class SessionScopeLifetimeTests: XCTestCase {
     let persistence = APIServicePersistenceSnapshot.capture()
     defer { persistence.restore() }
 
-    var service: APIService? = APIService.isolatedTestingInstance()
+    var service: APIService? = APIService.detailTestingInstance()
     let references = SessionResourceReferences(service: service!)
     let media = MediaInfo(title: "缓存生命周期", type: "collection", collection_id: 47)
     weak var task: MediaPreloadTask?

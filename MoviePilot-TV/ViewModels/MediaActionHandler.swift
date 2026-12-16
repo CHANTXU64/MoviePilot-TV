@@ -212,7 +212,7 @@ class MediaActionHandler: ObservableObject {
     loadingPosterURL: URL? = nil,
     sourcePosterSources: [MediaDetailEntryPosterSource] = []
   ) async -> ImageNavigationEntry? {
-    guard !Task.isCancelled, coordinator.isCurrent(sourceToken) else { return nil }
+    guard !Task.isCancelled, coordinator.isCurrent(sourceToken), apiService.requireDetailAccess() else { return nil }
     let sessionSnapshot = apiService.sessionSnapshot()
     let images = item.imageURLs
     let posterURL = loadingPosterURL ?? images.poster
@@ -373,7 +373,7 @@ class MediaActionHandler: ObservableObject {
     for item: MediaInfo,
     source: MediaActionSource? = nil
   ) async -> ResourceSearchRequest? {
-    guard source?.isCurrent ?? true else { return nil }
+    guard source?.isCurrent ?? true, apiService.accessPolicy.canSearchResources else { return nil }
     let snapshot = apiService.sessionSnapshot()
     let sites = await SystemViewModel.normalizedDefaultSearchSitesString(apiService: apiService)
     guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
@@ -410,7 +410,7 @@ class MediaActionHandler: ObservableObject {
     source: MediaActionSource? = nil,
     attempt: MediaActionAttempt? = nil
   ) async -> SubtitleSearchRequest? {
-    guard apiService.canAccess(.search), SubtitleSearchRequest.supportsSubtitleSearch(item),
+    guard apiService.accessPolicy.canSearchResources, SubtitleSearchRequest.supportsSubtitleSearch(item),
       isActionActive(source: source, attempt: attempt)
     else { return nil }
     let snapshot = apiService.sessionSnapshot()

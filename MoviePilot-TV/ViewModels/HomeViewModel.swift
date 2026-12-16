@@ -12,10 +12,12 @@ class HomeViewModel: ObservableObject {
   /// 可选的媒体服务器（用于首页最近添加筛选）
   @Published var latestMediaServers: [String] = []
   /// 当前选中的媒体服务器
-  @Published var selectedLatestMediaServer: String = "" {
-    didSet {
-      guard oldValue != selectedLatestMediaServer else { return }
-      persistSelectedLatestMediaServer()
+  @Published private var displayedLatestMediaServer = ""
+  var selectedLatestMediaServer: String {
+    get { displayedLatestMediaServer }
+    set {
+      displayedLatestMediaServer = newValue
+      if let key = latestMediaSelectedServerKey { UserDefaults.standard.set(newValue, forKey: key) }
       applyLatestMediaSelection()
     }
   }
@@ -24,10 +26,12 @@ class HomeViewModel: ObservableObject {
   /// 「继续观看」可选的媒体服务器
   @Published var continueWatchingServers: [String] = []
   /// 「继续观看」当前选中的媒体服务器，与「最近添加」各自记住
-  @Published var selectedContinueWatchingServer: String = "" {
-    didSet {
-      guard oldValue != selectedContinueWatchingServer else { return }
-      persistSelectedContinueWatchingServer()
+  @Published private var displayedContinueWatchingServer = ""
+  var selectedContinueWatchingServer: String {
+    get { displayedContinueWatchingServer }
+    set {
+      displayedContinueWatchingServer = newValue
+      if let key = continueWatchingSelectedServerKey { UserDefaults.standard.set(newValue, forKey: key) }
       applyContinueWatchingSelection()
     }
   }
@@ -111,10 +115,10 @@ class HomeViewModel: ObservableObject {
         defaults.set(legacyValue, forKey: key)
         defaults.removeObject(forKey: "home.latestMedia.selectedServer.v1")
       }
-      self.selectedLatestMediaServer = defaults.string(forKey: key) ?? ""
+      self.displayedLatestMediaServer = defaults.string(forKey: key) ?? ""
     }
     if let key = continueWatchingSelectedServerKey {
-      self.selectedContinueWatchingServer = UserDefaults.standard.string(forKey: key) ?? ""
+      self.displayedContinueWatchingServer = UserDefaults.standard.string(forKey: key) ?? ""
     }
 
     // 设置里的应用内播放开关变了：重绘卡片的点击方式和长按菜单（是否能在应用内播放每次都现读）。
@@ -329,14 +333,15 @@ class HomeViewModel: ObservableObject {
   ) {
     let merged = Self.mergedRow(
       read, enabledServers: catalog.enabledServerNames, previous: latestMediaByServer,
-      previousFailures: latestFailures, selected: selectedLatestMediaServer)
+      previousFailures: latestFailures,
+      selected: latestMediaSelectedServerKey.flatMap { UserDefaults.standard.string(forKey: $0) } ?? selectedLatestMediaServer)
     latestMediaByServer = merged.byServer
     let hasFailure = !merged.failures.isEmpty
     if latestLoadFailed != hasFailure { latestLoadFailed = hasFailure }
     if latestFailures != merged.failures { latestFailures = merged.failures }
     loadLibraryLinks(read.byServer, catalog: catalog, session: session)
     if latestMediaServers != merged.servers { latestMediaServers = merged.servers }
-    selectedLatestMediaServer = merged.selected
+    displayedLatestMediaServer = merged.selected
     applyLatestMediaSelection()
   }
 
@@ -351,7 +356,8 @@ class HomeViewModel: ObservableObject {
     }
     let merged = Self.mergedRow(
       items, enabledServers: catalog.enabledServerNames, previous: continueWatchingByServer,
-      previousFailures: continueWatchingFailures, selected: selectedContinueWatchingServer)
+      previousFailures: continueWatchingFailures,
+      selected: continueWatchingSelectedServerKey.flatMap { UserDefaults.standard.string(forKey: $0) } ?? selectedContinueWatchingServer)
     continueWatchingByServer = merged.byServer
     let hasFailure = !merged.failures.isEmpty
     if continueWatchingLoadFailed != hasFailure { continueWatchingLoadFailed = hasFailure }
@@ -359,7 +365,7 @@ class HomeViewModel: ObservableObject {
     if continueWatchingServers != merged.servers { continueWatchingServers = merged.servers }
     continueWatchingCatalog = catalog
     if continueWatchingConfigFailed { continueWatchingConfigFailed = false }
-    selectedContinueWatchingServer = merged.selected
+    displayedContinueWatchingServer = merged.selected
     applyContinueWatchingSelection()
   }
 
@@ -507,7 +513,7 @@ class HomeViewModel: ObservableObject {
     latestMediaServers = []
     latestLoadFailed = false
     if !latestFailures.isEmpty { latestFailures = [:] }
-    if selectedLatestMediaServer != "" { selectedLatestMediaServer = "" }
+    if displayedLatestMediaServer != "" { displayedLatestMediaServer = "" }
     if !latestMedia.isEmpty { latestMedia = [] }
     if !posterFallbacks.isEmpty {
       objectWillChange.send()
@@ -522,7 +528,7 @@ class HomeViewModel: ObservableObject {
     continueWatchingConfigFailed = false
     continueWatchingLoadFailed = false
     if !continueWatchingFailures.isEmpty { continueWatchingFailures = [:] }
-    if selectedContinueWatchingServer != "" { selectedContinueWatchingServer = "" }
+    if displayedContinueWatchingServer != "" { displayedContinueWatchingServer = "" }
     if !continueWatching.isEmpty { continueWatching = [] }
     if !continueWatchingPosterFallbacks.isEmpty {
       objectWillChange.send()
@@ -542,20 +548,10 @@ class HomeViewModel: ObservableObject {
     if latestMedia != newMedia { latestMedia = newMedia }
   }
 
-  private func persistSelectedLatestMediaServer() {
-    guard let key = latestMediaSelectedServerKey else { return }
-    UserDefaults.standard.set(selectedLatestMediaServer, forKey: key)
-  }
-
   private func applyContinueWatchingSelection() {
     let newItems = Self.selectedItems(
       selectedContinueWatchingServer, byServer: continueWatchingByServer)
     if continueWatching != newItems { continueWatching = newItems }
-  }
-
-  private func persistSelectedContinueWatchingServer() {
-    guard let key = continueWatchingSelectedServerKey else { return }
-    UserDefaults.standard.set(selectedContinueWatchingServer, forKey: key)
   }
 
   /// 指定服务器上这个条目能在应用内播放时的条目 ID；不能播放时为 nil。
@@ -762,7 +758,7 @@ class HomeViewModel: ObservableObject {
     for item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination?, using handler: MediaActionHandler,
     source: MediaActionSource?
   ) async -> MediaInfo? {
-    guard source?.isCurrent ?? true else { return nil }
+    guard source?.isCurrent ?? true, apiService.requireDetailAccess() else { return nil }
     if trimmedNonEmpty([item.item_id?.value]) == nil {
       let byTitle = ContinueWatchingDisplay.mediaInfo(
         title: item.title, type: item.type, subtitle: item.subtitle)
@@ -790,7 +786,7 @@ class HomeViewModel: ObservableObject {
     for item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination? = nil, using handler: MediaActionHandler,
     source: MediaActionSource?
   ) async -> CardDestination? {
-    guard source?.isCurrent ?? true else { return nil }
+    guard source?.isCurrent ?? true, apiService.requireDetailAccess() else { return nil }
     var ownedAttempt: MediaActionAttempt?
     defer {
       if let ownedAttempt { handler.endRecognition(ownedAttempt) }

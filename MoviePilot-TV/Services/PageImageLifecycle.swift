@@ -722,8 +722,17 @@ final class ImageNavigationCoordinator: ObservableObject {
     detailStates.removeAll()
   }
 
+  var canViewDetails: Bool { apiService.accessPolicy.canViewDetails }
+
+  private func permits(_ entry: ImageNavigationEntry) -> Bool {
+    switch entry.route {
+    case .media, .mediaEpisodes: apiService.requireDetailAccess()
+    case .person, .resourceSearch, .subtitleSearch, .subscribeSeason: true
+    }
+  }
+
   func openExternal(_ entry: ImageNavigationEntry, startsMediaLoad: Bool) {
-    guard !isRetired else { return }
+    guard !isRetired, permits(entry) else { return }
     releaseDetailHistory()
     prepareEntry(entry, startsMediaLoad: startsMediaLoad)
     var replacement = NavigationPath()
@@ -1020,7 +1029,7 @@ final class ImageNavigationCoordinator: ObservableObject {
     ifCurrent source: ImageNavigationSourceToken,
     awaitsTargetResolution: Bool = false
   ) -> ImageNavigationEntry? {
-    guard isCurrent(source) else { return nil }
+    guard isCurrent(source), apiService.requireDetailAccess() else { return nil }
     return push(
       .media(media),
       loadingPosterURL: loadingPosterURL,
@@ -1146,7 +1155,7 @@ final class ImageNavigationCoordinator: ObservableObject {
     sourcePosterSources: [MediaDetailEntryPosterSource] = [],
     awaitsTargetResolution: Bool = false
   ) {
-    guard !isRetired else { return }
+    guard !isRetired, permits(entry) else { return }
     let sourceLifecycle = topEntryID.flatMap { lifecycles[$0] } ?? rootLifecycle
     prepareEntry(
       entry,

@@ -514,8 +514,7 @@ final class TopShelfManager: ObservableObject {
   }
 
   private func isSelectionPermitted(in state: APIServiceSessionState) -> Bool {
-    state.currentUser?.canAccess(.discovery) == true
-      && (selection?.isSubscriptionShare != true || state.currentUser?.canAccess(.subscribe) == true)
+    AccessPolicy(user: state.currentUser).canPublish(selection)
   }
 
   @discardableResult

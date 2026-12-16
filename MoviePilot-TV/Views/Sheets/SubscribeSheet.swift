@@ -109,15 +109,9 @@ struct SubscribeSheet: View {
     guard !isSaveAttemptInFlight else { return }
     isSaveAttemptInFlight = true
     Task {
-      if await viewModel.save() {
-        // 保存后只补做启用、搜索时没有写入，不再回写缓存。
-        if viewModel.didWriteInLastSave {
-          onSave?(viewModel.subscribe)
-        }
-        if viewModel.errorMessage == nil {
-          dismiss()
-          return
-        }
+      if await viewModel.save(onSave: onSave), viewModel.errorMessage == nil {
+        dismiss()
+        return
       }
       isSaveAttemptInFlight = false
     }

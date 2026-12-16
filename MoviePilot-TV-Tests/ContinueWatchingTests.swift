@@ -100,6 +100,7 @@ final class ContinueWatchingDisplayTests: XCTestCase {
 @MainActor
 final class HomeContinueWatchingRowTests: XCTestCase {
   private var persistedSelectionKey: String?
+  private var latestSelectionKey: String?
 
   override func setUp() {
     super.setUp()
@@ -112,6 +113,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     APIService.removeURLProtocolForTesting(HomeContinueWatchingURLProtocol.self)
     HomeContinueWatchingURLProtocol.stub.reset()
     UserDefaults.standard.removeObject(forKey: PlaybackPreferences.inAppPlaybackKey)
+    if let latestSelectionKey { UserDefaults.standard.removeObject(forKey: latestSelectionKey) }
     if let persistedSelectionKey {
       UserDefaults.standard.removeObject(forKey: persistedSelectionKey)
     }
@@ -137,11 +139,34 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       avatar: nil
     )
     service.settings = GlobalSettings(BACKEND_VERSION: backendVersion)
+    latestSelectionKey = service.profileKey.map { "home.latestMedia.selectedServer.v2_\($0)" }
     persistedSelectionKey = service.profileKey.map { "home.continueWatching.selectedServer.v1_\($0)" }
+    if let latestSelectionKey { UserDefaults.standard.removeObject(forKey: latestSelectionKey) }
     if let persistedSelectionKey {
       UserDefaults.standard.removeObject(forKey: persistedSelectionKey)
     }
     return service
+  }
+
+  func testMissingServersOnlyChangeDisplayUntilTheListRecovers() async throws {
+    let service = makeService()
+    let latestKey = try XCTUnwrap(latestSelectionKey)
+    let continueKey = try XCTUnwrap(persistedSelectionKey)
+    let model = HomeViewModel(apiService: service)
+    await model.refreshData()
+    model.selectedLatestMediaServer = "jellyfin"
+    model.selectedContinueWatchingServer = "jellyfin"
+    let stub = HomeContinueWatchingURLProtocol.stub
+    stub.setServersBody(HomeContinueWatchingURLProtocol.serversBody(jellyfinEnabled: false))
+    await model.refreshData()
+    XCTAssertEqual(model.selectedLatestMediaServer, "emby")
+    XCTAssertEqual(model.selectedContinueWatchingServer, "emby")
+    XCTAssertEqual(UserDefaults.standard.string(forKey: latestKey), "jellyfin")
+    XCTAssertEqual(UserDefaults.standard.string(forKey: continueKey), "jellyfin")
+    stub.setServersBody(HomeContinueWatchingURLProtocol.serversBody(jellyfinEnabled: true))
+    await model.refreshData()
+    XCTAssertEqual(model.selectedLatestMediaServer, "jellyfin")
+    XCTAssertEqual(model.selectedContinueWatchingServer, "jellyfin")
   }
 
   func testRowReadsPlayingEndpointPerServerAndSwitchesSelection() async throws {

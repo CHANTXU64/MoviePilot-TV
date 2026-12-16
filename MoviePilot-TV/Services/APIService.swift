@@ -76,11 +76,7 @@ struct APIServiceSessionState: Equatable {
   }
 
   private var permissionFingerprint: String {
-    if currentUser?.super_user?.value == true { return "superuser" }
-    return (currentUser?.permissions ?? [:])
-      .sorted { $0.key < $1.key }
-      .map { "\($0.key)=\($0.value ? 1 : 0)" }
-      .joined(separator: ",")
+    currentUser?.userPermissions.fingerprint ?? ""
   }
 }
 
@@ -130,6 +126,9 @@ private final class APIServiceSessionRuntime: @unchecked Sendable {
 }
 
 private struct StoredSessionRecord: Codable {
+  /// 缺失表示旧客户端只保存了分类。只有登录或 /user/current 成功后才升级。
+  static let featurePermissionsVersion = 1
+  let formatVersion: Int?
   let revision: UInt64
   let baseURL: String
   let token: String
@@ -155,31 +154,15 @@ private struct CurrentUserResponse: Decodable {
   let name: String
   let is_superuser: FlexibleBool?
   let avatar: String?
-  let permissions: [String: Bool]?
-
-  private enum CodingKeys: String, CodingKey {
-    case id
-    case name
-    case is_superuser
-    case avatar
-    case permissions
-  }
-
-  init(from decoder: Decoder) throws {
-    let container = try decoder.container(keyedBy: CodingKeys.self)
-    id = try container.decode(Int.self, forKey: .id)
-    name = try container.decode(String.self, forKey: .name)
-    is_superuser = try container.decodeIfPresent(FlexibleBool.self, forKey: .is_superuser)
-    avatar = try container.decodeIfPresent(String.self, forKey: .avatar)
-    permissions = try decodeUserPermissions(from: container, forKey: .permissions)
-  }
+  let permissions: PermissionFlags?
 
   func token(accessToken: String) -> Token {
     Token(
       access_token: accessToken,
       token_type: "bearer",
       super_user: is_superuser,
-      permissions: permissions ?? [:],
+      permissions: permissions?.categories ?? [:],
+      features: permissions?.features ?? [:],
       user_id: id,
       user_name: name,
       avatar: avatar
@@ -371,6 +354,7 @@ class APIService: ObservableObject {
   private var activeSessionScope: SessionScope?
   private var storedUsername: String?
   private var storedPassword: String?
+  private var recordFormatVersion: Int?
   private var storageLocation: StoredSessionMarker.Storage = .tombstone
   private var activeCandidateLoginCounts: [UInt64: Int] = [:]
   var loginDraft: LoginDraft?
@@ -524,8 +508,8 @@ class APIService: ObservableObject {
   }
 
   /// 接口缓存随会话作用域存活；尚未创建作用域时没有缓存可失效。
-  private func invalidateSubscriptionCaches() {
-    activeSessionScope?.invalidateSubscriptionCaches()
+  private func invalidateSubscriptionCaches(removing target: SessionScope.RemovedSubscription? = nil) {
+    activeSessionScope?.invalidateSubscriptionCaches(removing: target)
   }
 
   /// 会话快照内读取共享缓存：调用方每次挂起前后都校验任务取消与会话，旧会话的结果不会返回给调用者；
@@ -706,11 +690,13 @@ class APIService: ObservableObject {
     )
     storedUsername = initial.username
     storedPassword = initial.password
+    recordFormatVersion = initial.formatVersion
     storageLocation = initial.storage
     if UserDefaults.standard.object(forKey: Self.sessionMarkerKey) == nil {
       if let token = initial.state.token, !token.isEmpty {
         storageLocation = persistRecord(
           StoredSessionRecord(
+            formatVersion: initial.formatVersion,
             revision: 1,
             baseURL: initial.state.baseURL,
             token: token,
@@ -816,7 +802,7 @@ class APIService: ObservableObject {
   }
 
   var canRequestSuperUserEndpoints: Bool {
-    currentOrStoredUser?.canRequestSuperUserEndpoints == true
+    accessPolicy.isAdministrator
   }
 
   /// 与权限判断同源的用户名：冷启动时 `/user/current` 尚未返回也能读到已保存的账号。
@@ -824,8 +810,8 @@ class APIService: ObservableObject {
     currentOrStoredUser?.user_name
   }
 
-  func canAccess(_ permission: UserPermissionKey) -> Bool {
-    currentOrStoredUser?.canAccess(permission) == true
+  var accessPolicy: AccessPolicy {
+    AccessPolicy(user: currentOrStoredUser, backendVersion: settings?.BACKEND_VERSION)
   }
 
   func sessionSnapshot() -> APIServiceSessionSnapshot {
@@ -850,6 +836,7 @@ class APIService: ObservableObject {
     let password: String?
     let storage: StoredSessionMarker.Storage
     let loginDraft: LoginDraft?
+    var formatVersion: Int? = nil
   }
 
   private static func loadInitialSession() -> InitialSession {
@@ -915,7 +902,8 @@ class APIService: ObservableObject {
       username: record.username,
       password: record.password,
       storage: marker.storage,
-      loginDraft: nil
+      loginDraft: nil,
+      formatVersion: record.formatVersion
     )
   }
 
@@ -1087,6 +1075,27 @@ class APIService: ObservableObject {
     Self.clearStoredSessionCredentials()
   }
 
+  private func persistSession(_ state: APIServiceSessionState, username: String?, password: String?) {
+    guard let token = state.token, !token.isEmpty else { return }
+    let revision = nextStoredRevision()
+    // 先让旧记录失效；若随后写入或进程中断，重启时宁可退出，也不能复活旧账号。
+    persistMarker(StoredSessionMarker(revision: revision, storage: .tombstone))
+    storageLocation = .tombstone
+    let record = StoredSessionRecord(
+      formatVersion: recordFormatVersion,
+      revision: revision,
+      baseURL: state.baseURL,
+      token: token,
+      currentUser: state.currentUser?.withoutPersistedAccessToken(),
+      username: username,
+      password: password,
+      imageNamespace: state.imageNamespace
+    )
+    storageLocation = persistRecord(record)
+    loginDraft = nil
+    Self.clearStoredLoginDraft()
+  }
+
   func replaceSession(
     baseURL rawBaseURL: String,
     token: String?,
@@ -1094,6 +1103,7 @@ class APIService: ObservableObject {
     username: String?,
     password: String?,
     persist: Bool,
+    verifiedPermissions: Bool = false,
     cookies: [HTTPCookie] = []
   ) {
     resetAuthenticationRecoveryState()
@@ -1116,23 +1126,13 @@ class APIService: ObservableObject {
       imageNamespace: preserveImageNamespace ? session.imageNamespace : UUID().uuidString
     )
 
-    if persist, let token, !token.isEmpty {
-      let revision = nextStoredRevision()
-      // 先让旧记录失效；若随后写入或进程中断，重启时宁可退出，也不能复活旧账号。
-      persistMarker(StoredSessionMarker(revision: revision, storage: .tombstone))
-      storageLocation = .tombstone
-      let record = StoredSessionRecord(
-        revision: revision,
-        baseURL: normalizedURL,
-        token: token,
-        currentUser: currentUser?.withoutPersistedAccessToken(),
-        username: username,
-        password: password,
-        imageNamespace: nextState.imageNamespace
-      )
-      storageLocation = persistRecord(record)
-      loginDraft = nil
-      Self.clearStoredLoginDraft()
+    if verifiedPermissions {
+      recordFormatVersion = StoredSessionRecord.featurePermissionsVersion
+    } else if token == nil || token != session.token || normalizedURL != session.baseURL {
+      recordFormatVersion = nil
+    }
+    if persist {
+      persistSession(nextState, username: username, password: password)
     }
 
     let oldUIIdentity = session.uiIdentity
@@ -1356,9 +1356,7 @@ class APIService: ObservableObject {
         guard let accessToken = lease.token, !accessToken.isEmpty else {
           throw APIError.authenticationChallenge(statusCode: statusCode, message: message)
         }
-        if recoveredUser != currentUser {
-          applyRecoveredCurrentUser(recoveredUser, accessToken: accessToken)
-        }
+        applyRecoveredCurrentUser(recoveredUser, accessToken: accessToken)
         // `/user/current` 成功证明 token 仍有效，403 只能是业务权限拒绝；
         // 401 仍按认证挑战保留，避免把未知端点行为误判成权限结论。
         if statusCode == 403 {
@@ -1427,7 +1425,14 @@ class APIService: ObservableObject {
 
   private func applyRecoveredCurrentUser(_ recoveredUser: Token, accessToken: String) {
     resetAuthenticationRecoveryState()
-    guard currentUser != recoveredUser else { return }
+    guard currentUser != recoveredUser else {
+      // 只补齐记录版本时，保留在途请求和当前传输。
+      if recordFormatVersion == nil {
+        recordFormatVersion = StoredSessionRecord.featurePermissionsVersion
+        persistSession(session, username: storedUsername, password: storedPassword)
+      }
+      return
+    }
     let cookies = runtime.cookieVault.snapshot()
     replaceSession(
       baseURL: baseURL,
@@ -1436,6 +1441,7 @@ class APIService: ObservableObject {
       username: storedUsername,
       password: storedPassword,
       persist: true,
+      verifiedPermissions: true,
       cookies: cookies
     )
   }
@@ -1980,6 +1986,7 @@ class APIService: ObservableObject {
       username: username,
       password: password,
       persist: true,
+      verifiedPermissions: true,
       cookies: candidateRuntime.cookieVault.snapshot()
     )
 
@@ -3416,6 +3423,9 @@ class APIService: ObservableObject {
       guard let response = response as? HTTPURLResponse else { throw APIError.serverMessage("无效响应") }
       lease.runtime.cookieVault.update(from: response, for: response.url ?? url)
       guard response.statusCode == 200 else {
+        if response.statusCode == 403, accessPolicy.distinguishesForbidden {
+          throw APIError.confirmedForbidden(statusCode: 403, message: "没有权限")
+        }
         if response.statusCode == 401 || response.statusCode == 403 { throw APIError.unauthorized }
         throw APIError.serverMessage("HTTP Error \(response.statusCode)")
       }
@@ -4140,27 +4150,55 @@ class APIService: ObservableObject {
     return try await decodeOrUnwrap([Site].self, from: data)
   }
 
-  /// 获取全部站点（含未启用），权威域。
-  /// - 对应后端: `/site/`（site.py:39-47），需要 **manage** 权限，返回全部站点。
-  /// - 应用场景: 作为资源搜索的权威站点列表（F-209/F-210），调用方按 `is_active` 过滤。
+  /// 不传分页参数。v3.3.5 起 /site/ 也可能只包含供搜索使用的启用站点。
   func fetchAllSites() async throws -> [Site] {
     let data = try await makeRequest(endpoint: "/site/")
     return try await decodeOrUnwrap([Site].self, from: data)
   }
 
-  /// 获取资源搜索可用的站点列表：优先权威域 `/site/`（全部站点，需 manage 权限），
-  /// 权限不足或接口失败时降级为订阅域 `/site/rss`。
-  /// - Returns: 站点列表 + 是否拿到权威域。仅 authoritative 时按 availableSites 做归一化才有意义，
-  ///   降级域（订阅子集）不能用来裁剪已保存的合法站点选择（F-210 破坏性副作用）。
-  func fetchSearchableSites() async throws -> (sites: [Site], authoritative: Bool) {
-    if canAccess(.manage) {
+  func fetchSearchableSites() async throws -> SearchSiteScope {
+    let snapshot = sessionSnapshot()
+    // 请求期间版本可能补齐或改变。旧响应不能按新范围解释，只在来源变化时重新读取一次。
+    for _ in 0..<2 {
+      let policy = accessPolicy
+      let source = policy.searchSiteSource
       do {
-        return (try await fetchAllSites(), authoritative: true)
+        // 在等待合并请求后再核对来源，版本更新时不能把已经返回的旧列表交给新来源。
+        let scope = try await sessionCachedValue(sessionScope.searchableSites, key: source.rawValue) {
+          try await self.loadSearchableSites(policy: policy, snapshot: snapshot)
+        }
+        try validateSessionSnapshot(snapshot)
+        if accessPolicy.searchSiteSource == source { return scope }
       } catch {
-        Logger.warning("[APIService] 加载权威站点 /site/ 失败，降级订阅域 /site/rss: \(error)")
+        try validateSessionSnapshot(snapshot)
+        if error is CancellationError || accessPolicy.searchSiteSource == source { throw error }
       }
     }
-    return (try await fetchSites(), authoritative: false)
+    throw APIError.serverMessage("站点范围已变化，请重新加载。")
+  }
+
+  private func loadSearchableSites(
+    policy: AccessPolicy, snapshot: APIServiceSessionSnapshot
+  ) async throws -> SearchSiteScope {
+    let source = policy.searchSiteSource
+    guard source == accessPolicy.searchSiteSource else {
+      throw APIError.serverMessage("站点范围已变化，请重新加载。")
+    }
+    switch source {
+    case .unavailable: return .unavailable
+    case .rss: break
+    case .site, .legacySite, .unverifiedSite:
+      do {
+        let sites = try await fetchAllSites()
+        return SearchSiteScope(sites: sites, range: policy.searchSiteRange(for: sites))
+      } catch {
+        try validateSessionSnapshot(snapshot)
+        guard !(error is CancellationError), source != .site,
+          accessPolicy.searchSiteSource == source else { throw error }
+        Logger.warning("[APIService] 加载站点失败，改用旧版订阅站点")
+      }
+    }
+    return SearchSiteScope(sites: try await fetchSites(), range: .subscription)
   }
 
   /// 获取目录配置
@@ -4199,6 +4237,13 @@ class APIService: ObservableObject {
   /// - 对应前端: MoviePilot-Frontend/src/components/dialog/SubscribeEditDialog.vue
   /// - 应用场景: 这是一个通用接口，Vue在多个场景中被调用以获取过滤规则组下拉选项：1. **订阅编辑对话框**中的“过滤规则组”。
   func fetchFilterRuleGroups() async throws -> [FilterRuleGroup] {
+    if !accessPolicy.isAdministrator {
+      guard accessPolicy.canReadRules else { throw APIError.serverMessage("没有权限") }
+      struct Groups: Decodable { let rule_groups: [RuleListEntry<FilterRuleGroup>] }
+      let data = try await makeRequest(endpoint: "/rule/groups?include_usage=false")
+      let groups = try await decodeOrUnwrap(Groups.self, from: data).rule_groups
+      return groups.compactMap(\.value).filter { MediaIdentifier.normalizedString($0.name) != nil }
+    }
     struct ConfigValue: Decodable {
       let value: [FilterRuleGroup]?
     }
@@ -4222,6 +4267,13 @@ class APIService: ObservableObject {
   /// - 对应后端: CustomFilterRules 配置项
   /// - 应用场景: 在设置页面加载可用的自定义规则列表，供用户选择后用于前端资源搜索结果的过滤。
   func fetchCustomFilterRules() async throws -> [CustomRule] {
+    if !accessPolicy.isAdministrator {
+      guard accessPolicy.canReadRules else { throw APIError.serverMessage("没有权限") }
+      struct Rules: Decodable { let rules: [RuleListEntry<CustomRule>] }
+      let data = try await makeRequest(endpoint: "/rule/custom?include_group_refs=false")
+      let entries = try await decodeOrUnwrap(Rules.self, from: data).rules
+      return CustomFilterRulesResponse.validRules(in: entries)
+    }
     let data = try await makeRequest(endpoint: "/system/setting/CustomFilterRules")
     let config = try await decodeOrUnwrap(CustomFilterRulesResponse.self, from: data)
     return config.value
@@ -4349,17 +4401,28 @@ class APIService: ObservableObject {
 
   /// 写入可能已生效时只让当前会话的订阅消费者重新读取，调用方仍收到原错误。
   private func makeSubscriptionMutation(
-    endpoint: String, method: String, body: Data? = nil
+    endpoint: String, method: String, body: Data? = nil,
+    removing target: SessionScope.RemovedSubscription? = nil
   ) async throws -> Data {
     let snapshot = sessionSnapshot()
     do {
       return try await makeRequest(endpoint: endpoint, semantics: .mutation(method: method), body: body)
     } catch let error as APIError where error.isUnconfirmedWrite {
       try validateSessionSnapshot(snapshot)
-      invalidateSubscriptionCaches()
+      invalidateSubscriptionCaches(removing: target)
       NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
       throw error
     }
+  }
+
+  private func performSubscriptionEdit(
+    endpoint: String, method: String, body: Data? = nil,
+    removing target: SessionScope.RemovedSubscription?
+  ) async throws -> (success: Bool, message: String?) {
+    let data = try await makeSubscriptionMutation(endpoint: endpoint, method: method, body: body, removing: target)
+    let result = try decodeStrictActionResponseSync(from: data)
+    if result.success { invalidateSubscriptionCaches(removing: target) }
+    return result
   }
 
   /// 更新订阅编辑草稿（PUT /subscribe/）；新增订阅使用 addSubscription。
@@ -4369,14 +4432,12 @@ class APIService: ObservableObject {
     success: Bool, message: String?
   ) {
     let body = try backendEndpoints.subscriptionUpdateBody(original: original, draft: draft)
-    let endpoint = "/subscribe/"
-    let data = try await makeSubscriptionMutation(endpoint: endpoint, method: "PUT", body: body)
-    let result = try decodeStrictActionResponseSync(from: data)
-
-    if result.success {
-      invalidateSubscriptionCaches()
-    }
-    return result
+    let changed = original.identity != draft.identity || original.type != draft.type
+      || original.season != draft.season || original.episode_group != draft.episode_group
+      || original.music_type != draft.music_type
+    return try await performSubscriptionEdit(
+      endpoint: "/subscribe/", method: "PUT", body: body,
+      removing: changed ? original.id.map(SessionScope.RemovedSubscription.record) : nil)
   }
 
   /// 新增订阅（简单模式）
@@ -4473,15 +4534,8 @@ class APIService: ObservableObject {
 
   /// 按订阅 ID 删除，失败时带上 MoviePilot 给的原因。
   func deleteSubscriptionResult(id: Int) async throws -> (success: Bool, message: String?) {
-    let data = try await makeSubscriptionMutation(
-      endpoint: "/subscribe/\(id)",
-      method: "DELETE"
-    )
-    let result = try decodeStrictActionResponseSync(from: data)
-    if result.success {
-      invalidateSubscriptionCaches()
-    }
-    return result
+    return try await performSubscriptionEdit(
+      endpoint: "/subscribe/\(id)", method: "DELETE", removing: .record(id))
   }
 
   /// 通过媒体 ID 和季数删除订阅
@@ -4527,15 +4581,9 @@ class APIService: ObservableObject {
     success: Bool, message: String?
   ) {
     let spec = try backendEndpoints.mediaSubscriptionDeleteEndpoint(identity: identity, season: season)
-    let data = try await makeSubscriptionMutation(
+    return try await performSubscriptionEdit(
       endpoint: try buildEndpoint(path: spec.path, params: spec.params),
-      method: "DELETE"
-    )
-    let result = try decodeStrictActionResponseSync(from: data)
-    if result.success {
-      invalidateSubscriptionCaches()
-    }
-    return result
+      method: "DELETE", removing: .media(identity, season: season))
   }
 
   /// 复用（Fork）一个订阅分享
@@ -4732,8 +4780,10 @@ class APIService: ObservableObject {
     -> Int?
   {
     let snapshot = sessionSnapshot()
+    // 仅允许明确的电影使用快捷取消。未知类型即使命中同号记录，也无法证明它是用户要删的条目。
+    guard normalizeMediaType(media.type ?? "") == "movie" else { return nil }
     let candidates = target.identity == media.identity ? [media] : [media, target]
-    for candidate in candidates {
+    for candidate in candidates where normalizeMediaType(candidate.type ?? "") == "movie" {
       let result = try await fetchSubscriptionLookup(
         media: candidate, requireExactMovieIdentity: true
       )

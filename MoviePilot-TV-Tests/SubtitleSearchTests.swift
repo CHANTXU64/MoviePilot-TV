@@ -675,14 +675,13 @@ final class SubtitleSearchTests: XCTestCase {
   }
 
   private func configureAvailableSites(_ viewModel: SiteFilterViewModel) {
-    viewModel.availableSites = [1, 2].map {
+    viewModel.siteScope.sites = [1, 2].map {
       Site(
         id: $0, name: "站点\($0)", domain: nil, url: nil, downloader: nil,
         is_active: FlexibleBool(true)
       )
     }
-    viewModel.hasLoadedSites = true
-    viewModel.loadedSitesAuthoritative = true
+    viewModel.siteScope.range = .all
   }
 
   func testDownloadSuccessKeepsSignedEnclosureAndSavePath() async throws {
@@ -1298,11 +1297,12 @@ final class SubtitleSearchTests: XCTestCase {
   func testShortcutAndPageResolveSameDefaultSites() async throws {
     let api = service()
     api.currentUserForTesting = Token(access_token: "subtitle-token", token_type: "bearer", super_user: FlexibleBool(true), permissions: nil, user_id: 880, user_name: "admin", avatar: nil)
+    api.settings = GlobalSettings(BACKEND_VERSION: "v3.3.4")
     let settings = try configureSiteDefaults(api: api)
     let filter = SiteFilterViewModel(apiService: api)
     await filter.loadSites()
     XCTAssertEqual(filter.availableSites.map(\.id), [1, 2, 3])
-    XCTAssertTrue(filter.loadedSitesAuthoritative)
+    XCTAssertEqual(filter.siteScope.range, .all)
     let handler = MediaActionHandler(apiService: api)
     let media = MediaInfo(tmdb_id: 550, title: "A", type: "电影", season: 0)
     let selections: [Set<Int>] = [[], [2], [1, 2], [2, 99]]

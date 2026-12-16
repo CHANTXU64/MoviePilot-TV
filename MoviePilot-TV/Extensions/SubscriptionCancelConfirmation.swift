@@ -5,6 +5,12 @@ enum SubscriptionCancelConfirmation {
   static let confirmButtonTitle = "确认取消订阅"
   static let failureMessage = "取消订阅失败，请重试"
 
+  static func unresolvedMessage(for media: MediaInfo, access: AccessPolicy) -> String {
+    access.canViewSubscriptionList(for: media.type)
+      ? "无法确认是哪条订阅，请到订阅列表里取消。"
+      : "无法确认是哪条订阅，请联系管理员核对。"
+  }
+
   static func headerMessage(for media: MediaInfo) -> String {
     message(title: media.cleanedTitle ?? media.title ?? "")
   }
