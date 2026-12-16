@@ -67,7 +67,7 @@ class NotificationManager: ObservableObject {
 
   init() {
     observedSessionUIIdentity = APIService.shared.uiIdentity
-    APIService.shared.$session
+    APIService.shared.sessionManager.$session
       .dropFirst()
       .sink { [weak self] session in
         guard let self else { return }

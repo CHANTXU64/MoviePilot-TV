@@ -163,7 +163,7 @@ final class TopShelfManager: ObservableObject {
       settingsProfileKey = apiService.session.profileKey
     }
 
-    apiService.$session
+    apiService.sessionManager.$session
       .dropFirst()
       .sink { [weak self] state in
         self?.handleSessionChange(state, scheduleRefresh: true)

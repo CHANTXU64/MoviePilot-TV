@@ -56,6 +56,7 @@ class ContentViewModel: ObservableObject {
   @Published var selectedTab: Tab = .home
 
   private let apiService: APIService
+  private let sessionManager: SessionManager
   private let warningDefaults: UserDefaults
   private let appVersion: String
   private let compatibilityRegistry: BackendCompatibilityRegistry
@@ -83,6 +84,7 @@ class ContentViewModel: ObservableObject {
     compatibilityRegistry: BackendCompatibilityRegistry = .current
   ) {
     self.apiService = apiService
+    self.sessionManager = apiService.sessionManager
     self.warningDefaults = warningDefaults
     self.appVersion = appVersion
     self.compatibilityRegistry = compatibilityRegistry
@@ -97,7 +99,7 @@ class ContentViewModel: ObservableObject {
     updateAccountPermissionWarning(for: currentUser)
 
     // 单一会话权威：登录、登出、换账号、切服与权限变化都从同一原子状态发布。
-    apiService.$session
+    sessionManager.$session
       .sink { [weak self] session in
         guard let self else { return }
         let sessionChanged = self.sessionUIIdentity != session.uiIdentity

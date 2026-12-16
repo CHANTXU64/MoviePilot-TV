@@ -43,7 +43,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
   func testBackendVersionObserverDefersInitialSessionReplayUntilStartup() throws {
     let source = try Self.source(at: "MoviePilot-TV/ViewModels/ContentViewModel.swift")
-    let sessionPublisher = try XCTUnwrap(source.range(of: "apiService.$session"))
+    let sessionPublisher = try XCTUnwrap(source.range(of: "sessionManager.$session"))
     let store = try XCTUnwrap(
       source.range(
         of: ".store(in: &cancellables)",
