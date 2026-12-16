@@ -735,6 +735,122 @@ final class ResourceResultViewModelTests: XCTestCase {
     )
     XCTAssertEqual(fallbackRequestCount, 1)
   }
+
+  /// 候选登录在途时搜索流被取消：不能降级重搜，也不能把系统取消文案写成搜索失败。
+  func testCancelledStreamDoesNotFallBackOrShowSystemCancellationError() async throws {
+    let service = APIService.isolatedTestingInstance {
+      CancelledStreamResourceService(sessionConfiguration: $0)
+    } as! CancelledStreamResourceService
+    let snapshot = ResourceResultViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://resource-result-tests.local"
+    configureResourceResultSearchSession(service)
+
+    let viewModel = ResourceResultViewModel(keyword: "cancelled", apiService: service)
+    await viewModel.search()
+    let deadline = Date().addingTimeInterval(2)
+    while viewModel.isLoading && Date() < deadline {
+      try await Task.sleep(nanoseconds: 1_000_000)
+    }
+
+    XCTAssertFalse(viewModel.isLoading)
+    XCTAssertNil(viewModel.errorMessage, "取消不能写成搜索失败")
+    XCTAssertFalse(service.didFallback, "取消后不能降级发起同步搜索")
+    XCTAssertTrue(viewModel.results.isEmpty)
+
+    // 取消收尾不能永久锁住「已搜索」：同一入口仍能再次发起。
+    await viewModel.search()
+    let secondDeadline = Date().addingTimeInterval(2)
+    while viewModel.isLoading && Date() < secondDeadline {
+      try await Task.sleep(nanoseconds: 1_000_000)
+    }
+    XCTAssertEqual(service.searchCount, 2, "取消后应能再次发起搜索")
+  }
+
+  /// 空流先降级、降级请求又被取消：不能把系统取消文案写成搜索失败。
+  func testCancelledFallbackDoesNotWriteSystemCancellationError() async throws {
+    let service = APIService.isolatedTestingInstance {
+      FallbackCancelledResourceService(sessionConfiguration: $0)
+    } as! FallbackCancelledResourceService
+    let snapshot = ResourceResultViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://resource-result-tests.local"
+    configureResourceResultSearchSession(service)
+
+    let viewModel = ResourceResultViewModel(keyword: "fallback-cancelled", apiService: service)
+    await viewModel.search()
+    let deadline = Date().addingTimeInterval(2)
+    while viewModel.isLoading && Date() < deadline {
+      try await Task.sleep(nanoseconds: 1_000_000)
+    }
+
+    XCTAssertTrue(service.didFallback, "空流应进入降级分支")
+    XCTAssertFalse(viewModel.isLoading)
+    XCTAssertNil(viewModel.errorMessage, "降级被取消不能写成搜索失败")
+
+    await viewModel.search()
+    let secondDeadline = Date().addingTimeInterval(2)
+    while viewModel.isLoading && Date() < secondDeadline {
+      try await Task.sleep(nanoseconds: 1_000_000)
+    }
+    XCTAssertEqual(service.searchCount, 2, "降级被取消后应能再次发起搜索")
+  }
+}
+
+/// 搜索流在打开时即被取消（候选登录接管），用来固定消费方的收尾行为。
+@MainActor
+private final class CancelledStreamResourceService: APIService {
+  private(set) var didFallback = false
+  private(set) var searchCount = 0
+
+  override func searchTitleStream(
+    keyword: String,
+    sites: String?
+  ) -> AsyncThrowingStream<SearchStreamEvent, Error> {
+    searchCount += 1
+    return AsyncThrowingStream { $0.finish(throwing: CancellationError()) }
+  }
+
+  override func searchResources(
+    keyword: String,
+    type: String?,
+    area: String?,
+    title: String?,
+    year: String?,
+    season: Int?,
+    sites: String?
+  ) async throws -> [Context] {
+    didFallback = true
+    throw CancellationError()
+  }
+}
+
+/// 空流触发降级，但降级请求本身被取消（候选登录接管）。
+@MainActor
+private final class FallbackCancelledResourceService: APIService {
+  private(set) var didFallback = false
+  private(set) var searchCount = 0
+
+  override func searchTitleStream(
+    keyword: String,
+    sites: String?
+  ) -> AsyncThrowingStream<SearchStreamEvent, Error> {
+    searchCount += 1
+    return AsyncThrowingStream { $0.finish() }
+  }
+
+  override func searchResources(
+    keyword: String,
+    type: String?,
+    area: String?,
+    title: String?,
+    year: String?,
+    season: Int?,
+    sites: String?
+  ) async throws -> [Context] {
+    didFallback = true
+    throw CancellationError()
+  }
 }
 
 @MainActor

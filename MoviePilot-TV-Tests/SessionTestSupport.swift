@@ -3,6 +3,7 @@
 #endif
 
 import Foundation
+import XCTest
 
 @testable import MoviePilot_TV
 
@@ -402,6 +403,8 @@ actor SessionRefreshURLProtocolStub {
   private var unauthorizedStatusCode = 401
   private var currentUserFailureStatusCode: Int?
   private var currentUserFailureJSON = #"{"detail":"token校验不通过"}"#
+  private var heldCurrentUserRequest: Int?
+  private var currentUserWaiters: [CheckedContinuation<Void, Never>] = []
 
   func reset() {
     requests.removeAll()
@@ -421,6 +424,9 @@ actor SessionRefreshURLProtocolStub {
     unauthorizedStatusCode = 401
     currentUserFailureStatusCode = nil
     currentUserFailureJSON = #"{"detail":"token校验不通过"}"#
+    heldCurrentUserRequest = nil
+    currentUserWaiters.forEach { $0.resume() }
+    currentUserWaiters.removeAll()
   }
 
   func setLoginFailure(
@@ -454,9 +460,7 @@ actor SessionRefreshURLProtocolStub {
   }
 
   func waitForLoginRequest() async {
-    while !requests.contains(where: { $0.url?.path == "/api/v1/login/access-token" }) {
-      await Task.yield()
-    }
+    await waitForRequest(path: "/api/v1/login/access-token")
   }
 
   func releaseLoginResponses() {
@@ -475,8 +479,24 @@ actor SessionRefreshURLProtocolStub {
     unauthorizedWaiters.removeAll()
   }
 
-  func waitForRequest(path: String) async {
-    while !requests.contains(where: { $0.url?.path == path }) {
+  /// 指定从 reset 起的第几次请求，避免靠重试延迟区分初次探测与后台重试。
+  func holdCurrentUserResponse(onRequest number: Int = 1) {
+    heldCurrentUserRequest = number
+  }
+
+  func releaseCurrentUserResponses() {
+    heldCurrentUserRequest = nil
+    currentUserWaiters.forEach { $0.resume() }
+    currentUserWaiters.removeAll()
+  }
+
+  func waitForRequest(path: String, count: Int = 1) async {
+    let deadline = ContinuousClock.now + .seconds(3)
+    while requests.filter({ $0.url?.path == path }).count < count {
+      guard ContinuousClock.now < deadline else {
+        XCTFail("未等到第 \(count) 次请求 \(path)")
+        return
+      }
       await Task.yield()
     }
   }
@@ -515,6 +535,14 @@ actor SessionRefreshURLProtocolStub {
     {
       await withCheckedContinuation { continuation in
         unauthorizedWaiters.append(continuation)
+      }
+    }
+    if url.path == "/api/v1/user/current", let heldCurrentUserRequest,
+      requests.filter({ $0.url?.path == url.path }).count == heldCurrentUserRequest
+    {
+      self.heldCurrentUserRequest = nil
+      await withCheckedContinuation { continuation in
+        currentUserWaiters.append(continuation)
       }
     }
     if isLogin, let loginTransportErrorCode {

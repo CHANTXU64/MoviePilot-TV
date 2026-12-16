@@ -110,7 +110,9 @@ class ResourceResultViewModel: ObservableObject {
       var collectedResults = ResourceSearchResultCollector()
       // 只有收到端点认可的 done 才允许 missingSites 补偿与发布；业务 error 与无终止 EOF 均不发布。
       var receivedDone = false
-      defer { self?.finishSearchIfCurrent(run) }
+      // API 主动抛出的取消不是任务取消，但同样没有拿到结果，收尾时不能算「已搜索」。
+      var cancelledByAPI = false
+      defer { self?.finishSearchIfCurrent(run, cancelled: cancelledByAPI) }
 
       let canContinue: @MainActor () -> Bool = { [weak self] in
         self != nil && runs.isCurrent(run)
@@ -230,6 +232,13 @@ class ResourceResultViewModel: ObservableObject {
 
           self.results = filteredResults
         }
+      } catch is CancellationError {
+        // 候选登录在途或会话切换引起的取消不是搜索失败：不降级重搜，交给 defer 收尾。
+        cancelledByAPI = true
+      } catch let failure as AuthenticationRecoveryFailure {
+        // 认证恢复没完成：这一轮搜索到此结束，不再降级重搜，否则会立刻再探测、再登录一次。
+        guard canContinue() else { return }
+        self?.errorMessage = failure.localizedDescription
       } catch {
         Logger.error("Search Stream error: \(error)")
         if canContinue() {
@@ -261,6 +270,9 @@ class ResourceResultViewModel: ObservableObject {
             guard canContinue() else { return }
 
             self.results = searchResults
+          } catch is CancellationError {
+            // 降级请求期间候选登录接管：取消不是搜索失败，不写系统文案。
+            cancelledByAPI = true
           } catch {
             Logger.error("Search fallback error: \(error)")
             guard canContinue() else { return }
@@ -272,11 +284,11 @@ class ResourceResultViewModel: ObservableObject {
     }
   }
 
-  private func finishSearchIfCurrent(_ run: SearchRunGate.Run) {
+  private func finishSearchIfCurrent(_ run: SearchRunGate.Run, cancelled: Bool = false) {
     guard runs.owns(run) else { return }
     isLoading = false
     searchStreamTask = nil
-    if !runs.isCurrent(run) {
+    if cancelled || !runs.isCurrent(run) {
       hasSearched = false
     }
   }

@@ -279,6 +279,8 @@ final class ResourceSearchSession: ObservableObject {
           if !attempt.transaction.isComplete { throw ResourceSearchFailure.incompletePage }
         } catch is PageFinished {
           // 完整结果和页事实已一起提交，可以关闭该连接。
+        } catch is CancellationError {
+          // 候选登录或会话切换打断了这次收集：不是搜索失败，不写错误，按当前运行收尾。
         } catch {
           guard runs.isCurrent(current) else { return }
           self?.fail(error, attempt: attempt)

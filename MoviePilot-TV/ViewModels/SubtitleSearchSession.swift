@@ -181,6 +181,7 @@ final class SubtitleSearchSession: ObservableObject, PageImageStackObserver {
     resultsAreFinal = false
     receivedCount = 0
     // 每次发布才短暂取得 owner，网络等待不能让页面和任务互相持有。
+    // 开流失败允许触发重登（与普通请求同一条恢复）；会话变化后 runs 校验会终止本次收集。
     networkTask = Task { [weak self, apiService, request, runs, doneCloseDelayNanoseconds] in
       guard runs.isCurrent(run) else { return }
       var collector = SubtitleSearchCollector()
@@ -211,6 +212,10 @@ final class SubtitleSearchSession: ObservableObject, PageImageStackObserver {
         self?.state = .completed
       } catch is CancellationError {
         if runs.isCurrent(run) { self?.state = .interrupted }
+      } catch let failure as AuthenticationRecoveryFailure {
+        // 认证恢复没完成：这一轮字幕搜索到此结束，不再降级重搜。
+        guard runs.isCurrent(run) else { return }
+        self?.finish(collector, failure: failure)
       } catch let failure as SubtitleSearchFailure {
         guard runs.isCurrent(run) else { return }
         self?.finish(collector, failure: failure)

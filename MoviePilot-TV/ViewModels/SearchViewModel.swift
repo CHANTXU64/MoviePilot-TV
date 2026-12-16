@@ -556,11 +556,14 @@ class SearchViewModel: ObservableObject {
         var collectedResults = ResourceSearchResultCollector()
         // 只有收到端点认可的 done 才把结果按成功收尾发布；业务 error 与无终止 EOF 均不发布。
         var receivedDone = false
+        // API 主动抛出的取消不是任务取消，但同样没有拿到结果，收尾时不能算「已搜索」。
+        var cancelledByAPI = false
         defer {
           self.finishSearchIfCurrent(
             generation: currentSearchGeneration,
             sessionSnapshot: sessionSnapshot,
-            searchType: currentSearchType
+            searchType: currentSearchType,
+            cancelled: cancelledByAPI
           )
         }
         
@@ -643,6 +646,18 @@ class SearchViewModel: ObservableObject {
           else { return }
 
           self.resourceResults = filteredResults
+        } catch is CancellationError {
+          // 候选登录在途或会话切换引起的取消不是搜索失败：不降级重搜，交给 defer 收尾。
+          cancelledByAPI = true
+          return
+        } catch let failure as AuthenticationRecoveryFailure {
+          // 认证恢复没完成：这一轮搜索到此结束，不再降级重搜，否则会立刻再探测、再登录一次。
+          guard canPublishSearchResult(
+            generation: currentSearchGeneration,
+            sessionSnapshot: sessionSnapshot,
+            searchType: currentSearchType)
+          else { return }
+          self.resourceErrorMessage = failure.localizedDescription
         } catch {
           Logger.error("Stream Search error: \(error)")
           guard canPublishSearchResult(
@@ -686,6 +701,9 @@ class SearchViewModel: ObservableObject {
             else { return }
 
             self.resourceResults = fallbackResults
+          } catch is CancellationError {
+            // 降级请求期间候选登录接管：取消不是搜索失败，不写系统文案。
+            cancelledByAPI = true
           } catch {
             Logger.error("Fallback Search error: \(error)")
             guard canPublishSearchResult(
@@ -793,12 +811,14 @@ class SearchViewModel: ObservableObject {
   private func finishSearchIfCurrent(
     generation: Int,
     sessionSnapshot: APIServiceSessionSnapshot,
-    searchType: SearchType
+    searchType: SearchType,
+    cancelled: Bool = false
   ) {
     guard searchGeneration == generation else { return }
     isLoading = false
     searchStreamTask = nil
-    hasSearched = !Task.isCancelled
+    hasSearched = !cancelled
+      && !Task.isCancelled
       && apiService.isSessionUnchanged(from: sessionSnapshot)
       && self.searchType == searchType
       && canAccess(searchType)

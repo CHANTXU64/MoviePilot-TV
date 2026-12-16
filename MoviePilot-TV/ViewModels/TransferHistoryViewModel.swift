@@ -833,6 +833,7 @@ class TransferHistoryViewModel: ObservableObject {
 
         var terminalError: String?
         var receivedTerminalEvent = false
+        // 进度流开流失败允许触发重登（与普通请求同一条恢复）；重登后本任务按会话快照退出。
         let stream = apiService.progressStream(progressKey: result.progressKey)
         for try await event in stream {
           if Task.isCancelled { break }
