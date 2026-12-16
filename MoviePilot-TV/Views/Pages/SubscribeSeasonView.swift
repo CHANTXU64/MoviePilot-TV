@@ -6,6 +6,7 @@ struct SubscribeSeasonView: View {
   @ObservedObject var imageLifecycle: PageImageLifecycle
 
   init(
+    apiService: APIService,
     mediaInfo: MediaInfo,
     initialSeason: Int? = nil,
     initialEpisodeGroup: String? = nil,
@@ -16,7 +17,8 @@ struct SubscribeSeasonView: View {
       wrappedValue: SubscribeSeasonViewModel(
         mediaInfo: mediaInfo,
         initialSeason: initialSeason,
-        initialEpisodeGroup: initialEpisodeGroup
+        initialEpisodeGroup: initialEpisodeGroup,
+        apiService: apiService
       ))
   }
 
@@ -35,7 +37,7 @@ struct SubscribeSeasonContentView: View {
   private static let seasonPageSize = 100
 
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
-  @ObservedObject private var apiService = APIService.shared
+  @EnvironmentObject private var apiService: APIService
   @ObservedObject var viewModel: SubscribeSeasonViewModel
   var layout: SeasonLayout = .shelf
   var title: String? = nil
@@ -148,7 +150,7 @@ struct SubscribeSeasonContentView: View {
       guard allowsEpisodeGroupRequests, apiService.isSessionUnchanged(from: session) else { return }
       try? await viewModel.loadEpisodeGroups()
     }
-    .onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in
+    .onReceive(apiService.navigationResets) { _ in
       afterSeasonSheetDismiss = nil
       selectedSeasonDetail = nil
       viewModel.sheetSubscribe = nil
@@ -161,7 +163,7 @@ struct SubscribeSeasonContentView: View {
       }
     }
     .sheet(item: $viewModel.sheetSubscribe) { subscribe in
-      SubscribeSheet(subscribe: subscribe, isNewSubscription: true) {
+      SubscribeSheet(apiService: apiService, subscribe: subscribe, isNewSubscription: true) {
         Task {
           await viewModel.checkSeasonsStatus()
           await viewModel.checkSubscriptionStatus(forceRefresh: true)

@@ -21,6 +21,7 @@
 
 | 问题 | 已有机制 |
 | --- | --- |
+| 取得会话客户端 | App 根节点创建 `SessionManager`。跨会话的根对象持有管理器，主界面按 `instanceID` 注入所属 `APIService`。ViewModel、服务和延迟任务显式接收该实例，叶子视图可从环境读取，独立挂载的视图须重新注入。旧任务不得回查当前客户端 |
 | 单个 API 请求的会话归属 | `APIService` 请求 lease 冻结发起实例的凭据和传输。换实例时旧客户端失效，换票时旧传输自然结束，认证挑战、Cookie 和读取结果按发起凭据处理，已发出的写入按原约定接收回执 |
 | 跨多个 `await` 后发布页面状态 | `sessionSnapshot()` / `isSessionUnchanged(from:)`，在发布点校验；冻结会话的失效通知复用 `sessionInvalidationPublisher(for:)`（§1） |
 | 同 key 缓存、在途请求合并、latest-wins | 见 §3 |

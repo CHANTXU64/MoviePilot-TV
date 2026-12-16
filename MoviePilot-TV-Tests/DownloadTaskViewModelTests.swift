@@ -1208,7 +1208,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
     service.baseURLForTesting = "http://download-tests.local"
     configureManageUser(service)
     service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
-    let content = ContentViewModel(apiService: service)
+    let content = ContentViewModel(manager: service.sessionManager)
     XCTAssertTrue(content.visibleTabs.contains(.status))
     let viewModel = DownloadTaskViewModel(apiService: service)
     await viewModel.initialLoad()

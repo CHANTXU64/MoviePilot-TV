@@ -57,7 +57,7 @@ final class APIRequestRedirectTests: XCTestCase {
       $0.login = URL(string: "https://redirect-elsewhere.local/api/v1/login/access-token?hop=2")
     }
     let service = makeService()
-    let viewModel = LoginViewModel(apiService: service)
+    let viewModel = LoginViewModel(manager: service.sessionManager)
     viewModel.serverURL = "https://redirect-tests.local"
     viewModel.username = "user"
     viewModel.password = "pass"
@@ -77,7 +77,7 @@ final class APIRequestRedirectTests: XCTestCase {
   func testLoginPageRefusesHTTPSRedirectToHTTPOnSameServer() async throws {
     let service = makeService()
     defer { clearSession(service) }
-    let model = LoginViewModel(apiService: service)
+    let model = LoginViewModel(manager: service.sessionManager)
     model.serverURL = "https://redirect-tests.local"
     model.username = "user"
     model.password = "pass"
@@ -255,7 +255,7 @@ final class APIRequestRedirectTests: XCTestCase {
       $0.login = URL(string: "https://redirect-tests.local/mp/api/v1/login/access-token?hop=2")
     }
     let service = makeService()
-    let viewModel = LoginViewModel(apiService: service)
+    let viewModel = LoginViewModel(manager: service.sessionManager)
     viewModel.serverURL = "http://redirect-tests.local/mp"
     viewModel.username = "user"
     viewModel.password = "pass"
@@ -274,7 +274,7 @@ final class APIRequestRedirectTests: XCTestCase {
   func testLoginSuggestsExactProxyAddressOnlyForTheOriginalEndpoint() async throws {
     let service = makeService()
     defer { clearSession(service) }
-    let model = LoginViewModel(apiService: service)
+    let model = LoginViewModel(manager: service.sessionManager)
     model.username = "user"
     model.password = "pass"
     for scheme in ["https", "http"] {
@@ -304,7 +304,7 @@ final class APIRequestRedirectTests: XCTestCase {
   func testLoginDoesNotRecommendUnsupportedOrMisleadingRedirects() async throws {
     let service = makeService()
     defer { clearSession(service) }
-    let model = LoginViewModel(apiService: service)
+    let model = LoginViewModel(manager: service.sessionManager)
     model.serverURL = "http://redirect-tests.local"
     model.username = "user"
     model.password = "pass"
@@ -329,7 +329,7 @@ final class APIRequestRedirectTests: XCTestCase {
       $0.login = URL(string: "https://redirect-elsewhere.local/api/v1/login/access-token?hop=2")
     }
     let service = makeService()
-    let viewModel = LoginViewModel(apiService: service)
+    let viewModel = LoginViewModel(manager: service.sessionManager)
     viewModel.serverURL = "http://redirect-tests.local"
     viewModel.username = "user"
     viewModel.password = "pass"
@@ -1130,7 +1130,7 @@ final class APIRequestRedirectTests: XCTestCase {
     }
     let service = makeService()
     defer { clearSession(service) }
-    let model = LoginViewModel(apiService: service)
+    let model = LoginViewModel(manager: service.sessionManager)
     model.serverURL = "https://redirect-tests.local"
     model.username = "user"
     model.password = "pass"
@@ -1720,7 +1720,7 @@ final class APIRequestRedirectTests: XCTestCase {
       $0.login = URL(string: "http://redirect-elsewhere.local/login?unwanted=value")
     }
     let service = makeService()
-    let model = LoginViewModel(apiService: service)
+    let model = LoginViewModel(manager: service.sessionManager)
     model.serverURL = "https://redirect-tests.local"
     model.username = "user"
     model.password = "pass"

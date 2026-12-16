@@ -353,7 +353,7 @@ final class ResourceSearchPaginationTests: XCTestCase {
     let results = PagedResourceResultsView(search: session, onCancel: { model.cancelPagedSearch() }) {
       Text("资源搜索")
     }
-    let host = UIHostingController(rootView: NavigationStack { results }.environment(\.scenePhase, .active))
+    let host = UIHostingController(rootView: NavigationStack { results }.environmentObject(api).environment(\.scenePhase, .active))
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
     let window = UIWindow(windowScene: scene)

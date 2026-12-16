@@ -11,7 +11,7 @@ class CollectionDetailViewModel: ObservableObject {
   private var cancellables = Set<AnyCancellable>()
 
   init(
-    collectionId: Int, title: String, apiService: APIService = .shared,
+    collectionId: Int, title: String, apiService: APIService,
     preparedItems: [MediaInfo]? = nil
   ) {
     self.apiService = apiService

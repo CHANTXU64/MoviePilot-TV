@@ -130,7 +130,7 @@ enum MediaDetailBackgroundImage {
 
   /// 预载可能写入主图和海报原图 fallback 两份处理后的 hero，释放时都要清。
   @MainActor
-  static func backgroundHeroURLs(from detail: MediaInfo, using apiService: APIService = .shared) -> (
+  static func backgroundHeroURLs(from detail: MediaInfo, using apiService: APIService) -> (
     urls: [URL], isPoster: Bool
   ) {
     let target = detail.imageURLs(using: apiService).backgroundTarget
@@ -294,7 +294,7 @@ class MediaPreloadTask: ObservableObject {
   private var allowsImageWarm = true
 
   init(
-    partialMedia: MediaInfo, apiService: APIService? = .shared,
+    partialMedia: MediaInfo, apiService: APIService?,
     preparedContent: TopShelfCachedContent? = nil
   ) {
     self.partialMedia = partialMedia

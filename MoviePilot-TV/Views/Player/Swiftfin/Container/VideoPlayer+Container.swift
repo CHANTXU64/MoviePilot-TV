@@ -36,6 +36,7 @@ extension VideoPlayer {
 
     struct Container<Player: View, PlaybackControls: View>: UIViewControllerRepresentable {
 
+        @EnvironmentObject private var apiService: APIService
         private let viewState: ViewState
         private let mediaSession: MediaSession
         private let videoSize: () -> CGSize
@@ -66,6 +67,7 @@ extension VideoPlayer {
                 .eraseToAnyView()
 
             return UIContainerViewController(
+                apiService: apiService,
                 viewState: viewState,
                 mediaSession: mediaSession,
                 videoSize: videoSize,
@@ -112,6 +114,7 @@ extension VideoPlayer {
         /// 注入播放器环境（原版在托管控制器的根视图上链式注入）。`mediaSession` 为 nil 时与原版一样不注入。
         private struct HostedEnvironment<Content: View>: View {
 
+            let apiService: APIService
             let viewState: ViewState
             let mediaSession: MediaSession?
             let content: Content
@@ -123,6 +126,7 @@ extension VideoPlayer {
                         .modifier(LayoutEnvironment())
                         .environment(viewState)
                         .environmentObject(viewState.focusCoordinator)
+                        .environmentObject(apiService)
                         .environment(mediaSession)
                         .colorScheme(.dark)
                 } else {
@@ -130,6 +134,7 @@ extension VideoPlayer {
                         .modifier(LayoutEnvironment())
                         .environment(viewState)
                         .environmentObject(viewState.focusCoordinator)
+                        .environmentObject(apiService)
                         .colorScheme(.dark)
                 }
             }
@@ -174,7 +179,7 @@ extension VideoPlayer {
 
         private lazy var playerViewController: HostingController<AnyView> = {
             let controller = HostingController(
-                content: HostedEnvironment(viewState: viewState, mediaSession: mediaSession, content: PlayerContainerView(player: player, videoSize: videoSize))
+                content: HostedEnvironment(apiService: apiService, viewState: viewState, mediaSession: mediaSession, content: PlayerContainerView(player: player, videoSize: videoSize))
                     .eraseToAnyView()
             )
 
@@ -187,7 +192,7 @@ extension VideoPlayer {
 
         private lazy var playbackControlsViewController: HostingController<AnyView> = {
             let controller = HostingController(
-                content: HostedEnvironment(viewState: viewState, mediaSession: mediaSession, content: PlaybackControlsContainerView(playbackControls: playbackControls))
+                content: HostedEnvironment(apiService: apiService, viewState: viewState, mediaSession: mediaSession, content: PlaybackControlsContainerView(playbackControls: playbackControls))
                     .eraseToAnyView()
             )
 
@@ -199,7 +204,7 @@ extension VideoPlayer {
         }()
 
         private lazy var supplementContainerViewController: HostingController<AnyView> = {
-            let content = HostedEnvironment(viewState: viewState, mediaSession: mediaSession, content: SupplementContainerView())
+            let content = HostedEnvironment(apiService: apiService, viewState: viewState, mediaSession: mediaSession, content: SupplementContainerView())
                 .eraseToAnyView()
 
             let controller = HostingController(content: content)
@@ -212,7 +217,7 @@ extension VideoPlayer {
 
         private lazy var overlayActionsViewController: HostingController<AnyView> = {
             let controller = HostingController(
-                content: HostedEnvironment(viewState: viewState, mediaSession: nil, content: OverlayActions())
+                content: HostedEnvironment(apiService: apiService, viewState: viewState, mediaSession: nil, content: OverlayActions())
                     .eraseToAnyView()
             )
 
@@ -342,6 +347,7 @@ extension VideoPlayer {
             return (dismissedSupplementContainerOffset + viewLayout.edgePadding) * offsetPercentage
         }
 
+        private let apiService: APIService
         private let mediaSession: MediaSession
         private let videoSize: () -> CGSize
         private let player: (VideoLayout) -> AnyView
@@ -357,12 +363,14 @@ extension VideoPlayer {
         private var pendingPlaybackFocusRequest: UUID?
 
         init(
+            apiService: APIService,
             viewState: ViewState,
             mediaSession: MediaSession,
             videoSize: @escaping () -> CGSize,
             player: @escaping (VideoLayout) -> AnyView,
             playbackControls: AnyView
         ) {
+            self.apiService = apiService
             self.viewState = viewState
             self.mediaSession = mediaSession
             self.videoSize = videoSize

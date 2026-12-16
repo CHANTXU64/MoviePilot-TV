@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct MediaSubscriptionModifier: ViewModifier {
+  @EnvironmentObject private var apiService: APIService
   @Binding var sheetSubscribe: Subscribe?
   @Binding var tvSubscribeRequest: SubscribeSeasonRequest?
   @ObservedObject var handler: SubscriptionHandler
@@ -20,6 +21,7 @@ struct MediaSubscriptionModifier: ViewModifier {
       }
       .sheet(item: $sheetSubscribe) { subscribe in
         SubscribeSheet(
+          apiService: apiService,
           subscribe: subscribe,
           isNewSubscription: handler.sheetIsNewSubscription,
           onSave: { saved in

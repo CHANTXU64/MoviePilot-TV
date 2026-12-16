@@ -69,7 +69,7 @@ final class TopShelfManager: ObservableObject {
   private var currentSessionSettings: GlobalSettings? { apiService.settings }
 
   init(
-    apiService: APIService = .shared,
+    manager: SessionManager,
     store: TopShelfSharedStore? = TopShelfSharedStore.appGroupStore(),
     defaults: UserDefaults = .standard,
     fetchSources: SourceFetcher? = nil,
@@ -87,7 +87,7 @@ final class TopShelfManager: ObservableObject {
     },
     now: @escaping @MainActor () -> Date = Date.init
   ) {
-    manager = apiService.sessionManager
+    self.manager = manager
     self.store = store
     self.defaults = defaults
     self.fetchSources = fetchSources

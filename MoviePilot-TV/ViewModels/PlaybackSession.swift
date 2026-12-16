@@ -66,7 +66,7 @@ final class PlaybackSession: Identifiable {
   /// 开始、进度、停止和观看进度写回都排进协调器的队列，按顺序发送，见 `PlaybackReporter`。
   private let reporter: PlaybackReporter
   /// 所属播放会话的作用域（随上报队列绑定）：换账号或登出后立刻停止上报、写回和事件处理。
-  private var scope: PlaybackScope { reporter.scope }
+  var scope: PlaybackScope { reporter.scope }
   private let trackStore: TrackMemoryStore
   private let versionStore: PlaybackVersionStore
   private var currentFile: ServerFileRef { ServerFileRef(server: connection.serverName, itemID: item.id) }

@@ -10,7 +10,8 @@ final class SubscribeSheetViewModelTests: XCTestCase {
 
   func testTotalEpisodeTextKeepsZeroAndTreatsNegativeAsNil() {
     let viewModel = SubscribeSheetViewModel(
-      subscribe: Subscribe(id: 44, name: "自动集数", type: "电视剧")
+      subscribe: Subscribe(id: 44, name: "自动集数", type: "电视剧"),
+      apiService: APIService.isolatedTestingInstance()
     )
 
     XCTAssertEqual(viewModel.totalEpisodeText, "")
@@ -36,7 +37,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     // 电视剧没开洗版却残留全集标记：显示为普通订阅，但不主动改写。
     tv.best_version = 0
     tv.best_version_full = 1
-    let viewModel = SubscribeSheetViewModel(subscribe: tv)
+    let viewModel = SubscribeSheetViewModel(subscribe: tv, apiService: APIService.isolatedTestingInstance())
 
     XCTAssertEqual(viewModel.subscribeMode, .normal)
     XCTAssertEqual(viewModel.subscribe.best_version_full, 1)
@@ -58,7 +59,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     var movie = Subscribe(id: 46, name: "电影洗版", type: "电影")
     movie.best_version = 1
     movie.best_version_full = 1
-    let movieModel = SubscribeSheetViewModel(subscribe: movie)
+    let movieModel = SubscribeSheetViewModel(subscribe: movie, apiService: APIService.isolatedTestingInstance())
     // 电影没有全集洗版：开着洗版就显示「洗版」。
     XCTAssertEqual(movieModel.subscribeMode, .bestVersion)
     XCTAssertEqual(movieModel.subscribeModeOptions.map(\.title), ["普通订阅", "洗版"])
@@ -68,7 +69,8 @@ final class SubscribeSheetViewModelTests: XCTestCase {
   /// 验证加载失败时，面板只在无法重试时把主按钮换成「关闭」。
   func testNonRetryableLoadFailureRequiresClosing() {
     let viewModel = SubscribeSheetViewModel(
-      subscribe: Subscribe(id: nil, name: "重开", type: "电影"), isNewSubscription: true)
+      subscribe: Subscribe(id: nil, name: "重开", type: "电影"), isNewSubscription: true,
+      apiService: APIService.isolatedTestingInstance())
     XCTAssertFalse(viewModel.mustClose)
 
     viewModel.loadErrorMessage = "订阅准备失败，请重试。"
@@ -88,7 +90,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     tv.total_episode = 6
     tv.lack_episode = 3
     tv.state = "S"
-    let viewModel = SubscribeSheetViewModel(subscribe: tv)
+    let viewModel = SubscribeSheetViewModel(subscribe: tv, apiService: APIService.isolatedTestingInstance())
     XCTAssertEqual(viewModel.progressText, "已有 3 / 6 集")
     XCTAssertEqual(viewModel.savedState, .paused)
 
@@ -100,20 +102,20 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     var odd = tv
     odd.lack_episode = 9
     odd.state = "P"
-    let oddModel = SubscribeSheetViewModel(subscribe: odd)
+    let oddModel = SubscribeSheetViewModel(subscribe: odd, apiService: APIService.isolatedTestingInstance())
     XCTAssertEqual(oddModel.progressText, "已有 0 / 6 集")
     XCTAssertEqual(oddModel.savedState, .pending)
 
     var movie = Subscribe(id: 49, name: "电影", type: "电影")
     movie.state = "R"
-    let movieModel = SubscribeSheetViewModel(subscribe: movie)
+    let movieModel = SubscribeSheetViewModel(subscribe: movie, apiService: APIService.isolatedTestingInstance())
     XCTAssertNil(movieModel.progressText)
     XCTAssertEqual(movieModel.savedState, .active)
   }
 
   func testEpisodeRangeTextShowsFullRange() {
     var tv = Subscribe(id: 47, name: "集数范围", type: "电视剧")
-    let viewModel = SubscribeSheetViewModel(subscribe: tv)
+    let viewModel = SubscribeSheetViewModel(subscribe: tv, apiService: APIService.isolatedTestingInstance())
     XCTAssertNil(viewModel.episodeRangeText)
 
     tv.total_episode = 6
@@ -140,7 +142,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     UserDefaults.standard.removeObject(forKey: autoSearchKey)
     defer { restoreUserDefaultsValue(originalValue, forKey: autoSearchKey) }
 
-    let viewModel = SystemViewModel()
+    let viewModel = SystemViewModel(apiService: APIService.isolatedTestingInstance())
 
     XCTAssertTrue(viewModel.autoSearchNewSubscriptions)
     XCTAssertTrue(SystemViewModel.shouldAutoSearchNewSubscriptions)
@@ -796,7 +798,8 @@ final class SubscribeSheetViewModelTests: XCTestCase {
 
   func testSavePathOptionsRemoveEmptyAndDuplicatePaths() {
     let viewModel = SubscribeSheetViewModel(
-      subscribe: Subscribe(id: 1, name: "目录测试", type: "电影")
+      subscribe: Subscribe(id: 1, name: "目录测试", type: "电影"),
+      apiService: APIService.isolatedTestingInstance()
     )
     viewModel.directories = [
       TransferDirectoryConf(

@@ -4,7 +4,7 @@ import SwiftUI
 /// 详情页「剧集」行：行头选季（和剧集组），下面是这一季的单集卡片。
 /// 应用内播放可用时，能播的集按下即播，其余的打开单集面板（试看在面板里）；长按有播放、试看、取消试看和详情。
 struct MediaDetailEpisodesView: View {
-  private let apiService = APIService.shared
+  @EnvironmentObject private var apiService: APIService
   let media: MediaInfo
   let tmdbID: Int
   let subscriptionSeasons: SubscribeSeasonViewModel?
@@ -36,7 +36,7 @@ struct MediaDetailEpisodesView: View {
         }
       }
     } else {
-      LocalEpisodeGroupView(tmdbID: tmdbID, isActive: allowsRequests && isContentVisible) {
+      LocalEpisodeGroupView(apiService: apiService, tmdbID: tmdbID, isActive: allowsRequests && isContentVisible) {
         groupID, groupMenu, catalog in
         shelf(groupID: groupID, groupMenu: groupMenu, catalog: catalog) { groupMenu.selection.wrappedValue = "" }
       }
@@ -63,13 +63,14 @@ struct MediaDetailEpisodesView: View {
 }
 
 struct MediaEpisodeGridView: View {
-  private let apiService = APIService.shared
+  @EnvironmentObject private var apiService: APIService
   let request: MediaEpisodeGridRequest
   let imageLifecycle: PageImageLifecycle
   let allowsRequests: Bool
 
   var body: some View {
     LocalEpisodeGroupView(
+      apiService: apiService,
       tmdbID: request.tmdbID, isActive: allowsRequests,
       initialGroupID: request.initialEpisodeGroup
     ) { groupID, groupMenu, catalog in
@@ -98,18 +99,20 @@ private struct SharedEpisodeGroupView<Content: View>: View {
 
 /// 没有分季订阅时，剧集组由本行自己查询和选择。
 private struct LocalEpisodeGroupView<Content: View>: View {
-  @ObservedObject private var apiService = APIService.shared
+  @ObservedObject private var apiService: APIService
   let tmdbID: Int
   let isActive: Bool
   let content: (String?, EpisodeGroupMenu, EpisodeGroupCatalog) -> Content
 
-  @State private var catalog = EpisodeGroupCatalog()
+  @State private var catalog: EpisodeGroupCatalog
   @State private var selectedGroupID: String
 
   init(
-    tmdbID: Int, isActive: Bool, initialGroupID: String? = nil,
+    apiService: APIService, tmdbID: Int, isActive: Bool, initialGroupID: String? = nil,
     content: @escaping (String?, EpisodeGroupMenu, EpisodeGroupCatalog) -> Content
   ) {
+    self.apiService = apiService
+    _catalog = State(initialValue: EpisodeGroupCatalog(apiService: apiService))
     self.tmdbID = tmdbID
     self.isActive = isActive
     self.content = content
@@ -207,7 +210,7 @@ private enum EpisodeBrowserLayout {
 }
 
 private struct EpisodeBrowser: View {
-  @ObservedObject private var apiService = APIService.shared
+  @EnvironmentObject private var apiService: APIService
   @EnvironmentObject private var notificationManager: NotificationManager
   @Environment(\.playbackFocusHandoff) private var playbackFocusHandoff
   let media: MediaInfo
@@ -620,7 +623,7 @@ private struct EpisodeBrowser: View {
       guard change.concerns(tmdbID: tmdbID, itemID: playback?.libraryItem?.itemID) else { return }
       group.availabilityUpdates += 1
     }
-    .onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in
+    .onReceive(apiService.navigationResets) { _ in
       afterPanelDismiss = nil
       pendingPanel = nil
       panelEpisode = nil
@@ -1375,6 +1378,7 @@ enum EpisodeCardLayout {
 }
 
 private struct EpisodeShelfRow<Card: View>: View {
+  @EnvironmentObject private var apiService: APIService
   let episodes: ArraySlice<MoviePilotEpisode>
   let focusedEpisodeID: MoviePilotEpisode.ID?
   /// 本行没有焦点时要滚到最左边的那一集（看过的剧接着看的那一集）。只滚动，不移动焦点。
@@ -1398,7 +1402,7 @@ private struct EpisodeShelfRow<Card: View>: View {
         ForEach(Array(episodes.enumerated()), id: \.element.id) { offset, episode in
           card(episode, ImageLoadWindow.containsHorizontalItem(
             at: offset, itemCount: episodes.count, anchorIndex: anchorIndex, cardKind: .episode,
-            usesFocusWindow: memoryOptimization.isEnabled
+            usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
           ))
         }
       }

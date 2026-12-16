@@ -1144,7 +1144,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(service.sessionManager.loginDraft?.username, "account-a")
     XCTAssertEqual(service.sessionManager.loginDraft?.password, "old-password")
     XCTAssertEqual(service.sessionManager.loginDraft?.reason, .credentialsRejected)
-    let loginViewModel = LoginViewModel(apiService: service)
+    let loginViewModel = LoginViewModel(manager: service.sessionManager)
     XCTAssertEqual(loginViewModel.serverURL, "https://session-refresh-tests.local")
     XCTAssertEqual(loginViewModel.username, "account-a")
     XCTAssertEqual(loginViewModel.password, "old-password")
@@ -1184,7 +1184,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(service.sessionManager.loginDraft?.username, "account-a")
     XCTAssertEqual(service.sessionManager.loginDraft?.password, "saved-password")
     XCTAssertEqual(service.sessionManager.loginDraft?.reason, .mfaUnsupported)
-    let loginViewModel = LoginViewModel(apiService: service)
+    let loginViewModel = LoginViewModel(manager: service.sessionManager)
     XCTAssertTrue(loginViewModel.showsMFAUnsupportedNotice)
 
     let didLogin = await loginViewModel.login()

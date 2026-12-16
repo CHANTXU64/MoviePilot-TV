@@ -86,11 +86,11 @@ private func withTimeout<T: Sendable>(
 final class SearchViewModelTests: XCTestCase {
   @MainActor
   func testSearchViewModelForwardsSiteFilterChangesToParent() {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let client = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: client)
+    defer { snapshot.restore(to: client) }
 
-    let viewModel = SearchViewModel()
+    let viewModel = SearchViewModel(apiService: client)
     let changeReceived = expectation(description: "父 VM 收到 siteFilter 变化")
     let cancellable = viewModel.objectWillChange.sink { _ in
       changeReceived.fulfill()
@@ -619,20 +619,20 @@ final class SearchViewModelTests: XCTestCase {
   }
 
   func testTVMediaSourceDefaultsAreLoadedBySearchViewModel() {
-    let service = APIService.shared
+    let service = APIService.isolatedTestingInstance()
     let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     service.baseURLForTesting = "http://search-tests.local"
     configureSearchPermissionSession(service)
-    let settingsViewModel = SystemViewModel()
+    let settingsViewModel = SystemViewModel(apiService: service)
     let originalSource = settingsViewModel.defaultMediaSearchSource
     defer { settingsViewModel.defaultMediaSearchSource = originalSource }
 
     settingsViewModel.defaultMediaSearchSource = .douban
-    XCTAssertEqual(SearchViewModel().mediaSearchSource, .douban)
+    XCTAssertEqual(SearchViewModel(apiService: service).mediaSearchSource, .douban)
 
     settingsViewModel.defaultMediaSearchSource = nil
-    XCTAssertNil(SearchViewModel().mediaSearchSource)
+    XCTAssertNil(SearchViewModel(apiService: service).mediaSearchSource)
   }
 
   func testSettingsHotUpdateSearchDefaultsWithoutOverwritingPageOverrides() async throws {
@@ -1138,7 +1138,7 @@ final class SearchViewModelTests: XCTestCase {
   }
 
   func testMapMediaToSubscribePreservesUnifiedIdentity() {
-    let subscribe = SearchViewModel().mapMediaToSubscribe(
+    let subscribe = SearchViewModel(apiService: APIService.isolatedTestingInstance()).mapMediaToSubscribe(
       MediaInfo(
         tmdb_id: 42,
         anilist_id: 154_587,

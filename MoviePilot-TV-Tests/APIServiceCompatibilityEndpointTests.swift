@@ -5204,7 +5204,7 @@ final class MediaMappingTests: XCTestCase {
     defer { restoreSetting() }
     let slowItem = MediaInfo(douban_id: "123", source: "douban", title: "测试剧", type: "电视剧")
     let model = ContentViewModel(
-      apiService: service,
+      manager: service.sessionManager,
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     model.isPreparingStartupSession = false
     model.selectedTab = .home
@@ -5223,6 +5223,7 @@ final class MediaMappingTests: XCTestCase {
     let payload = TopShelfRoutePayload(
       sessionID: service.session.imageNamespace,
       entryOrigin: .explore,
+      accountKey: try XCTUnwrap(service.session.account?.shelfKey),
       source: "themoviedb",
       mediaID: nil,
       mediaIDPrefix: nil,

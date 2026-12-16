@@ -4,8 +4,8 @@ struct DownloadTaskView: View {
   private let isSelected: Bool
   /// 焦点回到本区标题行时通知外层把页面滚回顶部（顶部锚点在 `StatusView`）。
   private let onRevealTop: () -> Void
-  @StateObject private var viewModel = DownloadTaskViewModel()
-  @ObservedObject private var apiService = APIService.shared
+  @StateObject private var viewModel: DownloadTaskViewModel
+  @ObservedObject private var apiService: APIService
   @EnvironmentObject private var notificationManager: NotificationManager
   @State private var isExpanded = true
   @FocusState private var focusedHeaderControl: HeaderFocus?
@@ -17,7 +17,9 @@ struct DownloadTaskView: View {
     case expandToggle
   }
 
-  init(isSelected: Bool = true, onRevealTop: @escaping () -> Void = {}) {
+  init(apiService: APIService, isSelected: Bool = true, onRevealTop: @escaping () -> Void = {}) {
+    self.apiService = apiService
+    _viewModel = StateObject(wrappedValue: DownloadTaskViewModel(apiService: apiService))
     self.isSelected = isSelected
     self.onRevealTop = onRevealTop
   }
@@ -154,6 +156,7 @@ struct DownloadTaskView: View {
 
 /// 显示一个下载任务（种子）的行视图，包含封面、信息、进度和可交互的操作按钮。
 private struct DownloadTaskRow: View {
+  @EnvironmentObject private var apiService: APIService
   @ObservedObject var item: DownloadingInfo
   let clientName: String
   let viewModel: DownloadTaskViewModel
@@ -266,7 +269,7 @@ private struct DownloadTaskRow: View {
           .padding(.bottom, -7)  // 微调使进度条紧贴底部
       }
     }
-    .onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in showingDeleteConfirm = false }
+    .onReceive(apiService.navigationResets) { _ in showingDeleteConfirm = false }
     .alert("将永久删除任务及已下载文件，确认继续？", isPresented: $showingDeleteConfirm) {
       Button("删除", role: .destructive) {
         if let hash = item.hash {

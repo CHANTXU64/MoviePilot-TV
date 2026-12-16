@@ -280,7 +280,6 @@ nonisolated enum MediaServerImageThumbnail {
 
 @MainActor
 class APIService: ObservableObject {
-  static var shared: APIService { SessionManager.shared.current }
   static let sessionRefreshAppVersionKey = "lastSessionRefreshAppVersion"
   private static let ambiguousAuthenticationChallengeLimit = 3
   private static let authenticationRetryDelays: [TimeInterval] = [2, 5, 15, 30, 60]
@@ -616,7 +615,7 @@ class APIService: ObservableObject {
     if defaults.string(forKey: Self.sessionRefreshAppVersionKey) == normalizedAppVersion {
       if token != nil, currentUser == nil {
         _ = await recoverCurrentUserFromCurrentUserEndpoint()
-        if !sessionManager.current.isLoggedIn { return .noStoredSession }
+        if sessionManager.session.token == nil { return .noStoredSession }
       }
       return .alreadyRefreshed
     }
@@ -634,7 +633,7 @@ class APIService: ObservableObject {
           defaults.set(normalizedAppVersion, forKey: Self.sessionRefreshAppVersionKey)
           return .refreshed
         }
-        if !sessionManager.current.isLoggedIn {
+        if sessionManager.session.token == nil {
           defaults.set(normalizedAppVersion, forKey: Self.sessionRefreshAppVersionKey)
           return .noStoredSession
         }

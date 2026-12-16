@@ -226,7 +226,7 @@ final class SubtitleSearchTests: XCTestCase {
   }
 
   func testRecognizedMediaKeepsSeasonZeroAndDropsMusic() {
-    let handler = MediaActionHandler()
+    let handler = MediaActionHandler(apiService: APIService.isolatedTestingInstance())
     let movie = MediaInfo(tmdb_id: 550, title: "搏击俱乐部", type: "电影", season: 0)
     let request = handler.subtitleSearchRequest(for: movie, sites: "3")
     XCTAssertEqual(request?.initialMediaIdentity?.source, "themoviedb")
@@ -1063,7 +1063,7 @@ final class SubtitleSearchTests: XCTestCase {
     for lifecycle in [navigation.rootLifecycle, navigation.lifecycle(for: detail)] {
       navigation.setStackPresentation(isSelected: true, scenePhase: .active)
       let first = session(api: api, keyword: "首次")
-      let host = UIHostingController(rootView: SubtitleResultsBody(search: first, imageLifecycle: lifecycle) { EmptyView() })
+      let host = UIHostingController(rootView: SubtitleResultsBody(search: first, imageLifecycle: lifecycle) { EmptyView() }.environmentObject(api))
       window.rootViewController = host
       window.makeKeyAndVisible()
       host.view.layoutIfNeeded()
@@ -1079,7 +1079,7 @@ final class SubtitleSearchTests: XCTestCase {
       XCTAssertEqual(first.state, .interrupted, "返回前台不自动重搜")
 
       let replacement = session(api: api, keyword: "替换搜索")
-      host.rootView = SubtitleResultsBody(search: replacement, imageLifecycle: lifecycle) { EmptyView() }
+      host.rootView = SubtitleResultsBody(search: replacement, imageLifecycle: lifecycle) { EmptyView() }.environmentObject(api)
       host.view.layoutIfNeeded()
       replacement.start()
       try await until { !replacement.rows.isEmpty }

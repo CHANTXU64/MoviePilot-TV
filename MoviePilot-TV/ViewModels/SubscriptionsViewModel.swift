@@ -27,8 +27,8 @@ class SubscriptionsViewModel: ObservableObject {
   let apiService: APIService
   private var cancellables = Set<AnyCancellable>()
 
-  init(apiService: APIService? = nil) {
-    self.apiService = apiService ?? APIService.shared
+  init(apiService: APIService) {
+    self.apiService = apiService
 
     // 在其他页面订阅、编辑或取消订阅后立即刷新
     NotificationCenter.default.publisher(for: .subscriptionDidUpdate)

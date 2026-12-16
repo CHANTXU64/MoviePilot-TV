@@ -2,15 +2,20 @@ import SwiftUI
 
 struct SearchView: View {
   private let isSelected: Bool
-  @StateObject private var viewModel = SearchViewModel()
-  @StateObject private var mediaSources = MediaSourceOptionsModel()
-  @ObservedObject private var apiService = APIService.shared
-  @StateObject private var navigationCoordinator = ImageNavigationCoordinator()
-  @State private var subscriptionHandler = SubscriptionHandler()
+  @StateObject private var viewModel: SearchViewModel
+  @StateObject private var mediaSources: MediaSourceOptionsModel
+  @ObservedObject private var apiService: APIService
+  @StateObject private var navigationCoordinator: ImageNavigationCoordinator
+  @State private var subscriptionHandler: SubscriptionHandler
   @Environment(\.scenePhase) private var scenePhase
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
 
-  init(isSelected: Bool = true) {
+  init(apiService: APIService, isSelected: Bool = true) {
+    self.apiService = apiService
+    _viewModel = StateObject(wrappedValue: SearchViewModel(apiService: apiService))
+    _mediaSources = StateObject(wrappedValue: MediaSourceOptionsModel(apiService: apiService))
+    _navigationCoordinator = StateObject(wrappedValue: ImageNavigationCoordinator(apiService: apiService))
+    _subscriptionHandler = State(initialValue: SubscriptionHandler(apiService: apiService))
     self.isSelected = isSelected
   }
 
@@ -215,9 +220,9 @@ struct SearchView: View {
       .navigationDestination(for: ImageNavigationEntry.self) { entry in
         ImageNavigationDestination(entry: entry)
       }
-      .onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in
+      .onReceive(apiService.navigationResets) { _ in
         subscriptionHandler.cancelPresentation()
-        subscriptionHandler = SubscriptionHandler()
+        subscriptionHandler = SubscriptionHandler(apiService: apiService)
       }
       .mediaSubscriptionAlerts(using: subscriptionHandler)
 
@@ -416,7 +421,7 @@ struct UnifiedSearchResult<Header: View>: View {
 
 // MARK: - 媒体/系列结果行
 private struct ResultRow: View {
-  private let apiService = APIService.shared
+  @EnvironmentObject private var apiService: APIService
   private var memoryOptimization = MemoryOptimizationSettings()
   let title: String
   let rowId: String
@@ -452,8 +457,8 @@ private struct ResultRow: View {
             let item = entry.element
             MediaCard(
               title: item.cleanedTitle ?? "",
-              posterUrl: item.imageURLs.poster,
-              posterFallbackUrl: item.imageURLs.posterFallback,
+              posterUrl: item.imageURLs(using: apiService).poster,
+              posterFallbackUrl: item.imageURLs(using: apiService).posterFallback,
               typeText: item.displayTypeText,
               ratingText: item.vote_average.map { String(format: "%.1f", $0) },
               bottomLeftText: nil,
@@ -467,7 +472,7 @@ private struct ResultRow: View {
                     items.firstIndex(where: { $0.id == id })
                   },
                   cardKind: .media,
-                  usesFocusWindow: memoryOptimization.isEnabled
+                  usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
                 ),
               action: {
                 if let share = item.subscribeShare {
@@ -543,7 +548,7 @@ private struct ResultRow: View {
 
 // MARK: - 人物结果行
 private struct PersonResultRow: View {
-  private let apiService = APIService.shared
+  @EnvironmentObject private var apiService: APIService
   private var memoryOptimization = MemoryOptimizationSettings()
   let title: String
   let rowId: String
@@ -582,7 +587,7 @@ private struct PersonResultRow: View {
                     items.firstIndex(where: { $0.id == id })
                   },
                   cardKind: .person,
-                  usesFocusWindow: memoryOptimization.isEnabled
+                  usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
                 )
             ) {
               navigationCoordinator.push(item)
@@ -637,7 +642,7 @@ private struct PersonResultRow: View {
 
 // MARK: - 最佳结果行
 private struct BestResultRow: View {
-  private let apiService = APIService.shared
+  @EnvironmentObject private var apiService: APIService
   private var memoryOptimization = MemoryOptimizationSettings()
   let title: String
   let items: [BestResultItem]
@@ -681,7 +686,7 @@ private struct BestResultRow: View {
                   items.firstIndex(where: { $0.id == id })
                 },
                 cardKind: .media,
-                usesFocusWindow: memoryOptimization.isEnabled
+                usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
               )
             switch item {
             case .media(let media):
@@ -690,8 +695,8 @@ private struct BestResultRow: View {
               BestResultCard(
                 title: media.cleanedTitle ?? "",
                 type: media.displayTypeText,
-                posterUrl: media.imageURLs.poster,
-                posterFallbackUrl: media.imageURLs.posterFallback,
+                posterUrl: media.imageURLs(using: apiService).poster,
+                posterFallbackUrl: media.imageURLs(using: apiService).posterFallback,
                 subtitle: subtitle,
                 loadsImage: loadsImage,
                 action: {
@@ -727,7 +732,7 @@ private struct BestResultRow: View {
               BestResultCard(
                 title: person.name ?? "未知",
                 type: "人物",
-                posterUrl: person.imageURLs.profile,
+                posterUrl: person.imageURLs(using: apiService).profile,
                 subtitle: subtitle,
                 loadsImage: loadsImage,
                 action: { navigationCoordinator.push(person) }

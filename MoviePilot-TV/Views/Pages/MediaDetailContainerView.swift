@@ -112,7 +112,7 @@ struct MediaDetailContainerView: View {
 
 /// 内部辅助视图：通过 @ObservedObject 监听 MediaPreloadTask 的 @Published 属性变化，驱动 UI 刷新
 private struct MediaDetailContainerContent: View {
-  private let apiService = APIService.shared
+  @EnvironmentObject private var apiService: APIService
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
   let media: MediaInfo
   @ObservedObject var preloadTask: MediaPreloadTask
@@ -211,6 +211,7 @@ private struct MediaDetailContainerContent: View {
     let visibleMedia: MediaInfo =
       isAwaitingDetailTarget ? media : (preloadTask.fullDetail ?? media)
     MediaDetailView(
+      apiService: apiService,
       detail: visibleMedia,
       routeMedia: media,
       libraryItemHint: media.libraryItemHint,

@@ -12,6 +12,7 @@ struct SubscribeSheet: View {
   var onSave: ((Subscribe) -> Void)?
 
   init(
+    apiService: APIService,
     subscribe: Subscribe,
     isNewSubscription: Bool = false,
     onSave: ((Subscribe) -> Void)? = nil
@@ -19,12 +20,13 @@ struct SubscribeSheet: View {
     _viewModel = StateObject(
       wrappedValue: SubscribeSheetViewModel(
         subscribe: subscribe,
-        isNewSubscription: isNewSubscription
+        isNewSubscription: isNewSubscription, apiService: apiService
       ))
     self.onSave = onSave
   }
 
   init(
+    apiService: APIService,
     subscribe: Subscribe,
     isNewSubscription: Bool = false,
     onSave: @escaping () -> Void
@@ -32,7 +34,7 @@ struct SubscribeSheet: View {
     _viewModel = StateObject(
       wrappedValue: SubscribeSheetViewModel(
         subscribe: subscribe,
-        isNewSubscription: isNewSubscription
+        isNewSubscription: isNewSubscription, apiService: apiService
       ))
     self.onSave = { _ in onSave() }
   }

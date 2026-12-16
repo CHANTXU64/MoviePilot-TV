@@ -68,7 +68,6 @@ enum PlaintextPermission {
 final class SessionManager: ObservableObject {
   nonisolated deinit {}
 
-  static let shared = SessionManager(shelfStore: TopShelfSharedStore.appGroupStore())
   private let shelfStore: TopShelfSharedStore?
   let store: SessionStore
   private let configuration: URLSessionConfiguration

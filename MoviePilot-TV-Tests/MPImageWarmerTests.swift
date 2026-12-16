@@ -6,6 +6,8 @@ import XCTest
 
 @MainActor
 final class MPImageWarmerTests: XCTestCase {
+  @MainActor private lazy var fixtureClient = APIService.isolatedTestingInstance()
+
   func testOnlyMoviePilotDiskCacheRoutesCanBeWarmed() throws {
     let baseURL = "http://192.168.1.10:3000/mp"
 
@@ -259,7 +261,7 @@ final class MPImageWarmerTests: XCTestCase {
     MPImageWarmURLProtocol.reset(finishesImmediately: false)
     let configuration = MPImageWarmer.makeConfiguration()
     configuration.protocolClasses = [MPImageWarmURLProtocol.self]
-    let warmer = MPImageWarmer(configuration: configuration)
+    let warmer = MPImageWarmer(apiService: fixtureClient, configuration: configuration)
     let url = try XCTUnwrap(
       URL(
         string:
@@ -296,6 +298,7 @@ final class MPImageWarmerTests: XCTestCase {
     configuration.protocolClasses = [MPImageWarmURLProtocol.self]
     let clock = MPImageWarmTestClock()
     let warmer = MPImageWarmer(
+      apiService: fixtureClient,
       configuration: configuration,
       recentWarmTTL: 60,
       now: { clock.now }
@@ -341,7 +344,7 @@ final class MPImageWarmerTests: XCTestCase {
     MPImageWarmURLProtocol.reset(finishesImmediately: true)
     let configuration = MPImageWarmer.makeConfiguration()
     configuration.protocolClasses = [MPImageWarmURLProtocol.self]
-    let warmer = MPImageWarmer(configuration: configuration)
+    let warmer = MPImageWarmer(apiService: fixtureClient, configuration: configuration)
     let baseURL = "http://192.168.1.10:3000"
     func warmURL(_ name: String) throws -> URL {
       try XCTUnwrap(
@@ -872,11 +875,11 @@ final class MPImageWarmerTests: XCTestCase {
   }
 
   func testPopReleasesPosterFallbackHeroFromMemoryAndKeepsDisk() async throws {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
-    sharedService.baseURLForTesting = "http://moviepilot.local"
-    sharedService.useImageCache = true
+    let client = fixtureClient
+    let snapshot = SystemSessionServiceSnapshot.capture(service: client)
+    defer { snapshot.restore(to: client) }
+    client.baseURLForTesting = "http://moviepilot.local"
+    client.useImageCache = true
 
     let apiService = APIService.detailTestingInstance()
     apiService.baseURLForTesting = "http://moviepilot.local"
@@ -895,7 +898,7 @@ final class MPImageWarmerTests: XCTestCase {
       poster_path: "https://image.tmdb.org/t/p/original/poster.jpg",
       backdrop_path: nil
     )
-    let target = media.imageURLs.backgroundTarget
+    let target = media.imageURLs(using: apiService).backgroundTarget
     let primary = try XCTUnwrap(target.url)
     let fallback = try XCTUnwrap(target.fallbackURL)
     XCTAssertNotEqual(primary, fallback)
@@ -952,7 +955,7 @@ final class MPImageWarmerTests: XCTestCase {
   }
 
   func testOpeningDetailDisablesFutureBackgroundWarm() {
-    let task = MediaPreloadTask(partialMedia: MediaInfo(tmdb_id: 1, type: "电影"))
+    let task = MediaPreloadTask(partialMedia: MediaInfo(tmdb_id: 1, type: "电影"), apiService: fixtureClient)
     let preparedAsCandidate = task.shouldWarmBackgroundImage()
 
     XCTAssertTrue(preparedAsCandidate)
@@ -972,7 +975,7 @@ final class MPImageWarmerTests: XCTestCase {
   }
 
   func testCancelledPreloadRemovesLateBackgroundResultAfterCompletion() {
-    let task = MediaPreloadTask(partialMedia: MediaInfo(tmdb_id: 2, type: "电影"))
+    let task = MediaPreloadTask(partialMedia: MediaInfo(tmdb_id: 2, type: "电影"), apiService: fixtureClient)
     let generation = task.imageRetrieveGeneration
 
     XCTAssertFalse(task.shouldDiscardRetrievedBackground(generation: generation))

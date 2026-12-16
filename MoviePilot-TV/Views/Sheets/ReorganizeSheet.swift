@@ -19,12 +19,13 @@ struct ReorganizeSheet: View {
   let onDone: () -> Void
 
   @StateObject private var viewModel: ReorganizeViewModel
-  @StateObject private var sources = MediaSourceOptionsModel()
+  @StateObject private var sources: MediaSourceOptionsModel
   @State private var showPreview = false
   @FocusState private var focusedField: ReorganizeSettingField?
   @FocusState private var isStartFocused: Bool
 
   init(
+    apiService: APIService,
     records: [TransferHistory],
     fileItem: FileItem? = nil,
     targetStorage: String? = nil,
@@ -33,6 +34,7 @@ struct ReorganizeSheet: View {
     onDone: @escaping () -> Void
   ) {
     self.records = records
+    _sources = StateObject(wrappedValue: MediaSourceOptionsModel(apiService: apiService))
     _viewModel = StateObject(
       wrappedValue: ReorganizeViewModel(
         logIds: records.map(\.id),
@@ -40,7 +42,7 @@ struct ReorganizeSheet: View {
         targetStorage: targetStorage,
         sourceStorages: records.map(\.redoSourceStorage),
         validateBeforeSubmit: validateBeforeSubmit,
-        sourceSession: sourceSession
+        sourceSession: sourceSession, apiService: apiService
       )
     )
     self.onDone = onDone

@@ -6,15 +6,17 @@ import SwiftUI
 struct HomeView: View {
   private let isSelected: Bool
   @StateObject private var viewModel: HomeViewModel
-  @ObservedObject private var apiService = APIService.shared
+  @ObservedObject private var apiService: APIService
   @Environment(\.scenePhase) private var scenePhase
 
   // 导航状态
-  @StateObject private var navigationCoordinator = ImageNavigationCoordinator()
+  @StateObject private var navigationCoordinator: ImageNavigationCoordinator
 
-  init(isSelected: Bool = true, viewModel: HomeViewModel? = nil) {
+  init(apiService: APIService, isSelected: Bool = true) {
+    self.apiService = apiService
+    _navigationCoordinator = StateObject(wrappedValue: ImageNavigationCoordinator(apiService: apiService))
     self.isSelected = isSelected
-    _viewModel = StateObject(wrappedValue: viewModel ?? HomeViewModel())
+    _viewModel = StateObject(wrappedValue: HomeViewModel(apiService: apiService))
   }
 
   var body: some View {
@@ -212,7 +214,7 @@ enum HomeRowFocus {
 /// 媒体库页的一行媒体服务器条目。两行共用行头、服务器选择器、图片加载窗口和起播焦点交接，
 /// 只有卡片样子和按下去做什么不同。
 private struct MediaSectionView: View {
-  private let apiService = APIService.shared
+  @EnvironmentObject private var apiService: APIService
   /// 卡片海报向服务端请求的缩略宽度，与卡片降采样后实际保留的像素一致。
   private static let cardPosterPixelWidth = MediaCard.posterThumbnailMaxWidth(
     for: MediaCard.defaultPosterSize)
@@ -456,7 +458,7 @@ private struct MediaSectionView: View {
           items.firstIndex(where: { $0.id == id })
         },
         cardKind: cardKind,
-        usesFocusWindow: memoryOptimization.isEnabled
+        usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
       )
   }
 
@@ -675,7 +677,7 @@ private struct MediaSectionView: View {
 /// 与 TMDB 媒体卡的菜单不同：这些条目常常没有 TMDB 编号，识别不出时退回按标题搜索，动作照样完成。
 /// 没有搜索权限时两项都不出现；期间页面变了就不再推入。
 private struct MediaServerSearchMenuItems: View {
-  private let apiService = APIService.shared
+  @EnvironmentObject private var apiService: APIService
   /// 识别和搜索用的媒体信息。年份只在确实是年份时给（剧集副标题是季集和集名，不是年份）。
   let info: MediaInfo
   /// 按下时先按服务器上的外部编号认出是哪部片（「继续观看」用）：同名不同年的剧不会搜错。

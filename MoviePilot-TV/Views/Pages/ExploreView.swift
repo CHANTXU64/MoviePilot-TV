@@ -8,6 +8,7 @@ private struct ExploreLoadKey: Equatable {
 }
 
 struct ExploreView: View {
+  @EnvironmentObject private var apiService: APIService
   let isSelected: Bool
   @ObservedObject var navigationCoordinator: ImageNavigationCoordinator
   var allowsRequests = true
@@ -20,7 +21,7 @@ struct ExploreView: View {
     NavigationStack(path: $navigationCoordinator.path) {
       Group {
         if allowsRequests {
-          ExploreRootContent(isSelected: isSelected, onOpenSettings: onOpenSettings)
+          ExploreRootContent(apiService: apiService, isSelected: isSelected, onOpenSettings: onOpenSettings)
         } else {
           AppBackground()
         }
@@ -49,17 +50,19 @@ struct ExploreView: View {
 }
 
 private struct ExploreRootContent: View {
-  private let apiService = APIService.shared
+  @ObservedObject private var apiService: APIService
   let isSelected: Bool
   let onOpenSettings: () -> Void
   @StateObject private var viewModel: ExploreViewModel
-  @State private var subscriptionHandler = SubscriptionHandler()
+  @State private var subscriptionHandler: SubscriptionHandler
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
 
-  init(isSelected: Bool, onOpenSettings: @escaping () -> Void) {
+  init(apiService: APIService, isSelected: Bool, onOpenSettings: @escaping () -> Void) {
+    self.apiService = apiService
+    _subscriptionHandler = State(initialValue: SubscriptionHandler(apiService: apiService))
     self.isSelected = isSelected
     self.onOpenSettings = onOpenSettings
-    _viewModel = StateObject(wrappedValue: ExploreViewModel.makeBrowseViewModel())
+    _viewModel = StateObject(wrappedValue: ExploreViewModel.makeBrowseViewModel(apiService: apiService))
   }
 
   var body: some View {
@@ -118,9 +121,9 @@ private struct ExploreRootContent: View {
           }
         }
       }
-    .onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in
+    .onReceive(apiService.navigationResets) { _ in
       subscriptionHandler.cancelPresentation()
-      subscriptionHandler = SubscriptionHandler()
+      subscriptionHandler = SubscriptionHandler(apiService: apiService)
     }
     .mediaSubscriptionAlerts(using: subscriptionHandler)
     .onAppear { viewModel.reloadLocalConfig() }

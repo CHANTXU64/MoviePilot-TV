@@ -2,18 +2,20 @@ import SwiftUI
 
 @main
 struct MoviePilot_TVApp: App {
-  /// 全局通知管理器，负责应用顶层的消息提示弹出
-  @StateObject private var notificationManager = NotificationManager()
-  @StateObject private var topShelfManager = TopShelfManager()
-  @StateObject private var topShelfNavigationRouter = TopShelfNavigationRouter()
+  private let sessions: SessionManager?
 
   init() {
     KingfisherCachePolicy.apply(memoryOptimizationEnabled: true)
+    // 测试宿主不读取或迁移持久化会话，也不启动主屏同步。
+    guard NSClassFromString("XCTestCase") == nil else {
+      sessions = nil
+      return
+    }
     Self.bootstrapLogging()
+    sessions = SessionManager(shelfStore: TopShelfSharedStore.appGroupStore())
   }
 
   private static func bootstrapLogging() {
-    guard NSClassFromString("XCTestCase") == nil else { return }
     Logger.bootstrap(
       handler: MultiplexLogHandler(handlers: [
         PrintLogHandler(),
@@ -25,14 +27,29 @@ struct MoviePilot_TVApp: App {
   /// 应用程序主入口，挂载全局根视图
   var body: some Scene {
     WindowGroup {
-      // Hosted unit tests replace shared session state. Keep their host from
-      // publishing those fixtures to the user's Home Screen or starting requests.
-      if NSClassFromString("XCTestCase") == nil {
-        ContentView()
-          .environmentObject(notificationManager)
-          .environmentObject(topShelfManager)
-          .environmentObject(topShelfNavigationRouter)
+      if let sessions {
+        ApplicationRoot(manager: sessions)
       }
     }
+  }
+}
+
+private struct ApplicationRoot: View {
+  let manager: SessionManager
+  @StateObject private var notifications: NotificationManager
+  @StateObject private var topShelf: TopShelfManager
+  @StateObject private var router = TopShelfNavigationRouter()
+
+  init(manager: SessionManager) {
+    self.manager = manager
+    _notifications = StateObject(wrappedValue: NotificationManager(manager: manager))
+    _topShelf = StateObject(wrappedValue: TopShelfManager(manager: manager))
+  }
+
+  var body: some View {
+    ContentView(viewModel: ContentViewModel(manager: manager))
+      .environmentObject(notifications)
+      .environmentObject(topShelf)
+      .environmentObject(router)
   }
 }

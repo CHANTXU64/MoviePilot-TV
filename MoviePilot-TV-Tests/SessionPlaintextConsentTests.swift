@@ -42,7 +42,7 @@ final class SessionPlaintextConsentTests: XCTestCase {
   }
 
   private func login(_ service: APIService) async {
-    let model = LoginViewModel(apiService: service)
+    let model = LoginViewModel(manager: service.sessionManager)
     model.serverURL = server + "/"
     model.username = "test-user"
     model.password = "test-password"
@@ -62,7 +62,7 @@ final class SessionPlaintextConsentTests: XCTestCase {
   func testPresentedConsentUsesLiveScopeAndQueuesPermissionWarning() async throws {
     let sessionRoot = launch().sessionManager!
     var service: APIService { sessionRoot.current }
-    let model = ContentViewModel(apiService: service, warningDefaults: defaults)
+    let model = ContentViewModel(manager: service.sessionManager, warningDefaults: defaults)
     let host = UIHostingController(rootView: Color.clear
       .modifier(SessionAlerts(viewModel: model))
       .environment(\.scenePhase, .active))
@@ -149,7 +149,7 @@ final class SessionPlaintextConsentTests: XCTestCase {
 
     let restarted = launch()
     XCTAssertFalse(restarted.isLoggedIn)
-    let model = LoginViewModel(apiService: restarted)
+    let model = LoginViewModel(manager: restarted.sessionManager)
     XCTAssertEqual(model.serverURL, server)
     XCTAssertEqual(model.username, "test-user")
     XCTAssertEqual(model.password, "")
@@ -161,14 +161,21 @@ final class SessionPlaintextConsentTests: XCTestCase {
     let sessionRoot = launch().sessionManager!
     var service: APIService { sessionRoot.current }
     await login(service)
-    let settings = SystemViewModel(apiService: service)
-    XCTAssertEqual(settings.storageDescription, "仅本次登录有效")
+    let originalSettings = SystemViewModel(apiService: service)
+    XCTAssertEqual(originalSettings.storageDescription, "仅本次登录有效")
     let prompt = try XCTUnwrap(service.sessionManager.pendingPlaintextConsent)
     XCTAssertFalse(prompt.isServerWide)
     install(service, token: "new", password: "new-secret")
+    // 权限已变，保存提示沿用同一次登录，设置页则随客户端重建。
+    let settings = SystemViewModel(apiService: service)
     XCTAssertEqual(service.sessionManager.pendingPlaintextConsent, prompt)
     let snapshot = service.sessionSnapshot()
     service.sessionManager.respondToPlaintextConsent(prompt, allow: true)
+    XCTAssertEqual(originalSettings.storageDescription, "未登录")
+    XCTAssertEqual(originalSettings.plaintextPermission, .none)
+    XCTAssertNil(originalSettings.storageLocation)
+    originalSettings.revokePlaintextConsent(for: snapshot)
+    XCTAssertEqual(settings.storageLocation, .userDefaults, "旧页面不能撤回当前页面的授权")
     XCTAssertEqual(settings.storageDescription, "明文保存")
     XCTAssertEqual(settings.plaintextPermission, .account)
     XCTAssertNil(defaults.object(forKey: "loginDraft.v1"))
@@ -178,7 +185,7 @@ final class SessionPlaintextConsentTests: XCTestCase {
     XCTAssertEqual(saved.password, "new-secret")
     XCTAssertEqual(saved.currentUser?.access_token, "")
 
-    service.sessionManager.revokePlaintextConsent(for: snapshot)
+    settings.revokePlaintextConsent(for: snapshot)
     XCTAssertTrue(service.isSessionUnchanged(from: snapshot))
     XCTAssertEqual(service.token, "new")
     XCTAssertEqual(settings.plaintextPermission, .none)
@@ -224,7 +231,7 @@ final class SessionPlaintextConsentTests: XCTestCase {
     try respond(service, allow: true)
     service.sessionManager.revokePlaintextConsent(for: service.sessionSnapshot())
     service.sessionManager.requireReauthentication(reason: .mfaUnsupported)
-    let form = LoginViewModel(apiService: service)
+    let form = LoginViewModel(manager: service.sessionManager)
     XCTAssertTrue(form.showsMFAUnsupportedNotice)
     XCTAssertEqual(form.username, "test-user")
     XCTAssertEqual(form.password, "")
@@ -262,7 +269,8 @@ final class SessionPlaintextConsentTests: XCTestCase {
     keychain.canWrite = false
     await service.refreshCurrentUserForStartup()
     XCTAssertEqual(service.currentUser?.user_name, "token-only-user")
-    XCTAssertEqual(settings.storageDescription, "仅本次登录有效")
+    XCTAssertEqual(settings.storageDescription, "未登录", "旧页面不跟随已撤权的新实例")
+    XCTAssertEqual(SystemViewModel(apiService: service).storageDescription, "仅本次登录有效")
     try respond(service, allow: false)
     _ = try await service.sessionManager.reloginStoredSession()
     XCTAssertEqual(service.currentUser?.user_name, "test-user")
@@ -335,9 +343,11 @@ final class SessionPlaintextConsentTests: XCTestCase {
     install(restarted, id: 2, url: "https://other.local")
     XCTAssertNotNil(restarted.sessionManager.pendingPlaintextConsent)
     install(restarted, admin: true)
-    XCTAssertEqual(settings.plaintextPermission, .server)
+    XCTAssertEqual(settings.plaintextPermission, .none, "旧页面不能获得新管理员的撤回权限")
+    let adminSettings = SystemViewModel(apiService: restarted.sessionManager.current)
+    XCTAssertEqual(adminSettings.plaintextPermission, .server)
     restarted.sessionManager.revokePlaintextConsent(for: restarted.sessionManager.current.sessionSnapshot())
-    XCTAssertEqual(settings.plaintextPermission, .none)
+    XCTAssertEqual(adminSettings.plaintextPermission, .none)
     assertNoPlaintext()
     let afterRevocation = launch()
     XCTAssertFalse(afterRevocation.isLoggedIn)

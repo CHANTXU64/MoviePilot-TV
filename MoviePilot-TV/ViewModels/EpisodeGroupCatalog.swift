@@ -17,7 +17,7 @@ final class EpisodeGroupCatalog {
   private(set) var loadRequest = 0
   private(set) var seasonsByGroup: [String: [TmdbSeason]] = [:]
 
-  init(apiService: APIService = .shared) {
+  init(apiService: APIService) {
     owner = apiService.sessionSnapshot()
   }
 

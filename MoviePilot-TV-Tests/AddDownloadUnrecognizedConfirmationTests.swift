@@ -543,8 +543,9 @@ final class AddDownloadUnrecognizedConfirmationTests: XCTestCase {
       ? [Self.requiresConfirmationResponse, Self.successResponse] : [Self.successResponse]
     await stub.reset(responses: responses + responses, holdingRequest: responses.count)
     let presentation = DownloadSheetPresentation()
+    let client = makeService()
     let host = UIHostingController(rootView: DownloadSheetHost(
-      presentation: presentation, apiService: makeService(), torrent: Self.torrentFixture()))
+      presentation: presentation, apiService: client, torrent: Self.torrentFixture()).environmentObject(client))
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
     let window = UIWindow(windowScene: scene)

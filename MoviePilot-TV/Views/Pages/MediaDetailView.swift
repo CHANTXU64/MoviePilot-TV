@@ -89,6 +89,7 @@ private struct MediaDetailBlurredBackdrop: View {
 }
 
 private struct MediaDetailBackgroundLayer: View {
+  @EnvironmentObject private var apiService: APIService
   let url: URL?
   let usingPosterAsBackdrop: Bool
   let showingContentPage: Bool
@@ -138,7 +139,7 @@ private struct MediaDetailBackgroundLayer: View {
     guard let url else { return nil }
     return PageManagedImageView.slotKey(
       url: url, processor: heroProcessor, role: role,
-      skipsMemoryCache: true, fadeDuration: 0, scaleFactor: heroScaleFactor
+      skipsMemoryCache: true, fadeDuration: 0, scaleFactor: heroScaleFactor, apiService: apiService
     )
   }
 
@@ -180,6 +181,7 @@ private struct MediaDetailBackgroundLayer: View {
 /// 只有海报（没有 backdrop）或大图失败时，占位就是最终画面；第二页的 320 模糊图仍走
 /// `PageImageLifecycle` 的预览，不复用这里的占位。
 private struct MediaDetailStableBackgroundLayer: View {
+  @EnvironmentObject private var apiService: APIService
   let placeholderImage: UIImage?
   let backdropURL: URL?
   let showingContentPage: Bool
@@ -212,7 +214,7 @@ private struct MediaDetailStableBackgroundLayer: View {
       role: .detailBackdrop,
       skipsMemoryCache: true,
       fadeDuration: MediaDetailView.heroBackdropFadeDuration,
-      scaleFactor: backdropScaleFactor
+      scaleFactor: backdropScaleFactor, apiService: apiService
     )
   }
 
@@ -329,12 +331,12 @@ private nonisolated struct MediaDetailEntryScrollTarget: ScrollTargetBehavior {
 
 struct MediaDetailView: View {
   @StateObject private var viewModel: MediaDetailViewModel
-  @State private var subscriptionHandler = SubscriptionHandler()
+  @State private var subscriptionHandler: SubscriptionHandler
   @Environment(\.scenePhase) private var scenePhase
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
   @EnvironmentObject private var notificationManager: NotificationManager
-  @ObservedObject private var apiService = APIService.shared
+  @ObservedObject private var apiService: APIService
   private var memoryOptimization = MemoryOptimizationSettings()
   /// 预加载任务：订阅状态、TMDB 识别、分季信息的唯一数据源
   @ObservedObject var preloadTask: MediaPreloadTask
@@ -372,7 +374,7 @@ struct MediaDetailView: View {
   }
 
   private var finalPosterURLs: [URL] {
-    let images = viewModel.detail.imageURLs
+    let images = viewModel.detail.imageURLs(using: apiService)
     return MediaDetailPlaceholderImage.urls(primary: images.poster, fallback: images.posterFallback)
   }
 
@@ -417,7 +419,7 @@ struct MediaDetailView: View {
   // 跟随当前导航条目的身份。返回同一条目时保留当前翻页行为。
   @State private var didReceiveInitialFocus = false
   /// 第二页开着内存优化：淡掉背景并释放大图。
-  private var releasesContentPageBackdrop: Bool { showContentPage && memoryOptimization.isEnabled }
+  private var releasesContentPageBackdrop: Bool { showContentPage && memoryOptimization.isEnabled(using: apiService) }
   /// 从第二页翻回首屏，正在等被释放的大图重新解码。
   private var isRestoringHeroBackdrop: Bool { imageLifecycle.detailBackdropPresentation == .restoring }
   /// 整个背景图层（占位和大图）是否藏起来、只露底色。上面两种情况都藏：
@@ -617,7 +619,7 @@ struct MediaDetailView: View {
       itemCount: items.count,
       anchorIndex: anchorIndex,
       cardKind: cardKind,
-      usesFocusWindow: memoryOptimization.isEnabled
+      usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
     )
   }
 
@@ -756,6 +758,7 @@ struct MediaDetailView: View {
   }
 
   init(
+    apiService: APIService,
     detail: MediaInfo,
     routeMedia: MediaInfo? = nil,
     libraryItemHint: MediaServerItemRef? = nil,
@@ -775,9 +778,12 @@ struct MediaDetailView: View {
     entryStatusMessage: String? = nil,
     onEntryFocusReady: @escaping () -> Void = {}
   ) {
+    self.apiService = apiService
+    _subscriptionHandler = State(initialValue: SubscriptionHandler(apiService: apiService))
     let vm = MediaDetailViewModel(
       detail: detail,
       routeMedia: routeMedia,
+      apiService: apiService,
       libraryItemHint: libraryItemHint,
       libraryJumpSnapshot: libraryJumpSnapshot)
     vm.setTMDBRouteOrigin(tmdbRouteOrigin)
@@ -829,7 +835,7 @@ struct MediaDetailView: View {
           url: localBackground, usingPosterAsBackdrop: cachedContent?.backgroundIsPoster ?? true,
           showingContentPage: showContentPage,
           hidesBackgroundImage: hidesBackgroundImage,
-          providesBlurredContentPage: !memoryOptimization.isEnabled,
+          providesBlurredContentPage: !memoryOptimization.isEnabled(using: apiService),
           backdropPreview: imageLifecycle.currentBackdropPreview,
           role: .detailBackdrop,
           onFailure: { _ in cachedBackgroundFailed = true }
@@ -844,7 +850,7 @@ struct MediaDetailView: View {
           backdropURL: background.backdrop.url,
           showingContentPage: showContentPage,
           hidesBackgroundImage: hidesBackgroundImage,
-          providesBlurredContentPage: !memoryOptimization.isEnabled,
+          providesBlurredContentPage: !memoryOptimization.isEnabled(using: apiService),
           backdropPreview: imageLifecycle.currentBackdropPreview,
           backdropPresentation: imageLifecycle.detailBackdropPresentation,
           onBackdropDisplayed: { imageLifecycle.detailBackdropDidDisplay(for: background.backdrop) },
@@ -1206,7 +1212,7 @@ struct MediaDetailView: View {
       }
     }
     .sheet(item: $sheetSubscribe) { subscribe in
-      SubscribeSheet(subscribe: subscribe, isNewSubscription: true) {
+      SubscribeSheet(apiService: apiService, subscribe: subscribe, isNewSubscription: true) {
         // 订阅完成后刷新订阅状态（通过 ViewModel 代理到 preloadTask）
         Task {
           await viewModel.refreshSubscriptionStatus()
@@ -1235,9 +1241,9 @@ struct MediaDetailView: View {
     } message: { confirmation in
       Text(confirmation.message)
     }
-    .onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in
+    .onReceive(apiService.navigationResets) { _ in
       subscriptionHandler.cancelPresentation()
-      subscriptionHandler = SubscriptionHandler()
+      subscriptionHandler = SubscriptionHandler(apiService: apiService)
       sheetSubscribe = nil
       showUnsubscribeConfirm = false
       unsubscribeConfirmation = nil
@@ -1895,7 +1901,7 @@ struct MediaDetailView: View {
                     )
                   }
                   if let target {
-                    let images = viewModel.detail.imageURLs
+                    let images = viewModel.detail.imageURLs(using: apiService)
                     navigationCoordinator.push(
                       target,
                       loadingPosterURL: images.poster,
@@ -1940,7 +1946,7 @@ struct MediaDetailView: View {
                   let doubanTarget = viewModel.doubanJumpTarget
                 else { return }
                 let navigationSource = navigationCoordinator.sourceToken()
-                let images = viewModel.detail.imageURLs
+                let images = viewModel.detail.imageURLs(using: apiService)
                 navigationCoordinator.push(
                   doubanTarget,
                   loadingPosterURL: images.poster,
@@ -1975,7 +1981,7 @@ struct MediaDetailView: View {
               Button {
                 guard allowsRequests, !isEntryLoading else { return }
                 let navigationSource = navigationCoordinator.sourceToken()
-                let images = viewModel.detail.imageURLs
+                let images = viewModel.detail.imageURLs(using: apiService)
                 navigationCoordinator.push(
                   sourceJumpTarget,
                   loadingPosterURL: images.poster,
@@ -2382,7 +2388,7 @@ struct MediaDetailView: View {
       let director = entry.element
       PersonCard(
         person: director,
-        staffImageUrl: director.imageURLs.profile,
+        staffImageUrl: director.imageURLs(using: apiService).profile,
         loadsImage: loadsHorizontalImage(
           at: index,
           in: directors,

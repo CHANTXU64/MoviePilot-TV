@@ -64,7 +64,7 @@ class NotificationManager: ObservableObject {
     show(message: "当前账号没有查看详情的权限", type: .warning)
   }
 
-  init(manager: SessionManager = .shared) {
+  init(manager: SessionManager) {
     manager.sessions.map(\.instanceID).removeDuplicates().dropFirst()
       .sink { [weak self] _ in
         guard let self else { return }

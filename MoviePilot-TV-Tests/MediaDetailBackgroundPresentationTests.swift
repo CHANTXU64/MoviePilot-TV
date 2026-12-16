@@ -22,7 +22,7 @@ final class MediaDetailBackgroundPresentationTests: XCTestCase {
         animations[layer] = animated
         secondPage.fulfill()
       }
-    ))
+    ).environmentObject(APIService.detailTestingInstance()))
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previousWindow = scene.windows.first(where: \.isKeyWindow)
     let window = UIWindow(windowScene: scene)
@@ -233,8 +233,8 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
       MediaInfo.self, from: Data("""
         {"source":"douban","douban_id":"123","tmdb_id":456,"title":"豆瓣卡片","type":"电影","poster_path":"https://image.tmdb.org/t/p/original/\(UUID().uuidString).jpg"}
         """.utf8))
-    let resized = try XCTUnwrap(item.imageURLs.poster)
-    let original = try XCTUnwrap(item.imageURLs.posterFallback)
+    let resized = try XCTUnwrap(item.imageURLs(using: service).poster)
+    let original = try XCTUnwrap(item.imageURLs(using: service).posterFallback)
     XCTAssertNotEqual(resized, original)
 
     let coordinator = ImageNavigationCoordinator(apiService: service)
@@ -956,7 +956,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
         performsImageRetrieval: false, lifecycle: lifecycle, apiService: service)
     }
     let lease = PageImageDemandLease()
-    let surface = PageManagedImageView()
+    let surface = PageManagedImageView(apiService: service)
     lease.bind(to: slot, isEnabled: true)
     slot.attach(surface, demandID: lease.id)
     let image = makePoster(size: MediaCard.defaultPosterSize)

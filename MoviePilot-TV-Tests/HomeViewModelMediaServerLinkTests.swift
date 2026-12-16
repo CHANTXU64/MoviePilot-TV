@@ -8,7 +8,7 @@ final class HomeViewModelMediaServerLinkTests: XCTestCase {
   /// HomeViewModel 的 nonisolated deinit 不能再因存储 @MainActor 类属性触发 tvOS 18 的隔离析构崩溃。
   func testTemporaryHomeViewModelsDeallocate() {
     for _ in 0..<20 {
-      _ = HomeViewModel(apiService: APIService.shared)
+      _ = HomeViewModel(apiService: APIService.isolatedTestingInstance())
     }
   }
 
@@ -313,7 +313,7 @@ final class HomeViewModelMediaServerLinkTests: XCTestCase {
       openedURL = url
       return .handled
     }
-    HomeViewModel(apiService: APIService.shared).openMediaItem(item, using: action) { _ in }
+    HomeViewModel(apiService: APIService.isolatedTestingInstance()).openMediaItem(item, using: action) { _ in }
     return openedURL
   }
 
@@ -324,7 +324,7 @@ final class HomeViewModelMediaServerLinkTests: XCTestCase {
     var failureMessage: String?
     let completion = expectation(description: "openMediaItem 失败出口")
     let action = OpenURLAction { _ in handlerResult }
-    HomeViewModel(apiService: APIService.shared).openMediaItem(item, using: action) { message in
+    HomeViewModel(apiService: APIService.isolatedTestingInstance()).openMediaItem(item, using: action) { message in
       failureMessage = message
       completion.fulfill()
     }

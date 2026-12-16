@@ -70,7 +70,7 @@ final class RecommendShelfToggleKeyTests: XCTestCase {
     ])
     defer { UserDefaults.standard.removeObject(forKey: Self.configKey) }
 
-    let viewModel = RecommendViewModel(selectShelf: false)
+    let viewModel = RecommendViewModel(selectShelf: false, apiService: APIService.isolatedTestingInstance())
 
     XCTAssertEqual(viewModel.enableConfig["recommend/tmdb_trending"], true)
     XCTAssertEqual(viewModel.enableConfig["recommend/douban_movie_top250"], false)

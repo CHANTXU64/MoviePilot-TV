@@ -238,7 +238,7 @@ class SubscribeSheetViewModel: ObservableObject {
   init(
     subscribe: Subscribe,
     isNewSubscription: Bool = false,
-    apiService: APIService = .shared
+    apiService: APIService
   ) {
     self.subscribe = subscribe
     self.original = subscribe

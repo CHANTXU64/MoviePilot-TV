@@ -241,8 +241,8 @@ final class TransferHistoryViewModelTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
 
-    let persistenceSnapshot = SystemSessionServiceSnapshot.capture(service: .shared)
-    defer { persistenceSnapshot.restore(to: .shared) }
+    let persistenceSnapshot = APIServicePersistenceSnapshot.capture()
+    defer { persistenceSnapshot.restore() }
     let service = APIService.testingInstance()
 
     await TransferHistoryURLProtocol.stub.reset()
@@ -1618,9 +1618,8 @@ final class TransferHistoryViewModelTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
 
-    let sharedService = APIService.shared
-    let persistenceSnapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { persistenceSnapshot.restore(to: sharedService) }
+    let persistenceSnapshot = APIServicePersistenceSnapshot.capture()
+    defer { persistenceSnapshot.restore() }
     let service = APIService.testingInstance()
 
     await TransferHistoryURLProtocol.stub.reset()
@@ -1704,9 +1703,8 @@ final class TransferHistoryViewModelTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
 
-    let sharedService = APIService.shared
-    let persistenceSnapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { persistenceSnapshot.restore(to: sharedService) }
+    let persistenceSnapshot = APIServicePersistenceSnapshot.capture()
+    defer { persistenceSnapshot.restore() }
     let service = APIService.testingInstance()
 
     await TransferHistoryURLProtocol.stub.reset()

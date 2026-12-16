@@ -5,7 +5,7 @@ import XCTest
 @MainActor
 final class ExploreViewModelTypeSwitchTests: XCTestCase {
   private func makeViewModel() -> ExploreViewModel {
-    ExploreViewModel(apiService: APIService.shared)
+    ExploreViewModel(apiService: APIService.isolatedTestingInstance())
   }
 
   func testTmdbExclusiveSortFallsBackAfterTypeSwitch() {

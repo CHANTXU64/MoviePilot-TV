@@ -390,7 +390,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
         payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(), matchContentEnabled: true
       ).audioBridgeMode, .surroundCompat)
 
-    let viewModel = SystemViewModel()
+    let viewModel = SystemViewModel(apiService: APIService.isolatedTestingInstance())
     XCTAssertFalse(viewModel.losslessSurroundAudio)
     viewModel.losslessSurroundAudio = true
     XCTAssertTrue(PlaybackPreferences.losslessSurroundAudio, "设置页的开关要写回偏好")
@@ -418,7 +418,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
     }
 
     UserDefaults.standard.set(false, forKey: key)
-    let viewModel = SystemViewModel()
+    let viewModel = SystemViewModel(apiService: APIService.isolatedTestingInstance())
     XCTAssertFalse(viewModel.upscalesFullHDVideo)
 
     // 偏好被别处改过：重新进入设置页要读到新值，不能展示陈旧状态。

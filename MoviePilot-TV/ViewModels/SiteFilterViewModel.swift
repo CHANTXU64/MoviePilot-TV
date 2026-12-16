@@ -32,7 +32,7 @@ class SiteFilterViewModel: ObservableObject {
 
   private let apiService: APIService
 
-  init(apiService: APIService = .shared) {
+  init(apiService: APIService) {
     self.apiService = apiService
   }
 

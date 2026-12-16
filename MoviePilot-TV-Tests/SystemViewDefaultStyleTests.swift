@@ -66,7 +66,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       at: "MoviePilot-TV/Views/Pages/TransferHistoryView.swift"
     )
 
-    XCTAssertTrue(contentSource.contains("StatusView(isSelected: selectedTab == .status)"))
+    XCTAssertTrue(contentSource.contains("StatusView(apiService: apiService, isSelected: selectedTab == .status)"))
     XCTAssertTrue(statusSource.contains("TransferHistoryView("))
     XCTAssertTrue(statusSource.contains("viewModel: transferHistoryViewModel"))
     XCTAssertTrue(statusSource.contains("keepsRowsMounted: TransferHistoryView.shouldMountRows("))
@@ -331,7 +331,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     let viewModelSource = try Self.source(at: "MoviePilot-TV/ViewModels/SystemViewModel.swift")
 
     XCTAssertFalse(source.contains(".disabled(viewModel.isRefreshing)"))
-    XCTAssertTrue(viewModelSource.contains("guard apiService.isValid, !isRefreshing else { return }"))
+    XCTAssertTrue(viewModelSource.contains("guard let activeManager, !isRefreshing else { return }"))
   }
 
   /// 刷新凭据的结果必须落在按钮那一行内，不能退回下方另起一行的「最近状态」。
@@ -379,7 +379,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(source.contains(".alert(\"退出登录\", isPresented: $showLogoutConfirmation)"))
     XCTAssertTrue(source.contains("Button(\"确认退出登录\", role: .destructive)"))
     XCTAssertTrue(source.contains("viewModel.logout()"))
-    XCTAssertFalse(source.contains("APIService.shared.logout()"))
+    XCTAssertFalse(source.contains("apiService.logout()"))
   }
 
   func testSettingsPreviewUsesGlassLogoAsset() throws {
@@ -415,7 +415,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       at: "MoviePilot-TV/Views/Pages/MediaDetailContainerView.swift"
     )
 
-    XCTAssertTrue(source.contains("@ObservedObject private var apiService = APIService.shared"))
+    XCTAssertTrue(source.contains("@ObservedObject private var apiService: APIService"))
     XCTAssertTrue(source.contains("private var canJumpToTMDB: Bool"))
     XCTAssertTrue(source.contains("private var preferredHeaderFocus: ButtonField?"))
     XCTAssertTrue(source.contains("if presentationStyle == .standard, !hasAppeared {"))
@@ -655,7 +655,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     )
     XCTAssertTrue(reorganizeSheetSource.contains("(await viewModel.preview()).shouldPresent"))
     XCTAssertTrue(addDownloadViewModelSource.contains("guard !isSubmitting else { return }"))
-    XCTAssertTrue(forkSource.contains("guard !isForking else { return }"))
+    XCTAssertTrue(forkSource.contains("guard !isForking, subscriptionHandler.forkSheetRequest?.id == share.id else { return }"))
     XCTAssertTrue(addDownloadViewModelSource.contains("下载设置没有加载完成，请重试。"))
     XCTAssertTrue(addDownloadViewModelSource.contains("暂时无法添加下载，请稍后重试。"))
     XCTAssertFalse(addDownloadViewModelSource.contains("error.localizedDescription"))
@@ -815,7 +815,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
   @MainActor
   func testManualMediaSearchClearsExistingResultsForEmptySubmission() async {
-    let viewModel = ManualMediaSearchViewModel(source: .themoviedb)
+    let viewModel = ManualMediaSearchViewModel(source: .themoviedb, apiService: APIService.isolatedTestingInstance())
     viewModel.items = [MediaInfo(tmdb_id: 42, title: "旧结果")]
     viewModel.keyword = "  "
 
@@ -827,7 +827,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
   @MainActor
   func testManualMediaSearchDismissalKeepsResultsUntilTransitionCompletes() async throws {
-    let viewModel = ManualMediaSearchViewModel(source: .themoviedb)
+    let viewModel = ManualMediaSearchViewModel(source: .themoviedb, apiService: APIService.isolatedTestingInstance())
     viewModel.items = [MediaInfo(tmdb_id: 42, title: "旧结果")]
     viewModel.isLoading = true
 
@@ -846,7 +846,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
   @MainActor
   func testManualMediaSearchRapidReappearanceCancelsPendingCleanup() async throws {
-    let viewModel = ManualMediaSearchViewModel(source: .themoviedb)
+    let viewModel = ManualMediaSearchViewModel(source: .themoviedb, apiService: APIService.isolatedTestingInstance())
     viewModel.items = [MediaInfo(tmdb_id: 42, title: "旧结果")]
     viewModel.isLoading = true
 
@@ -1046,7 +1046,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     let viewModelSource = try Self.source(at: "MoviePilot-TV/ViewModels/SystemViewModel.swift")
 
     XCTAssertTrue(viewSource.contains("@ObservedObject private var apiService: APIService"))
-    XCTAssertTrue(viewSource.contains("apiService: APIService = .shared"))
+    XCTAssertTrue(viewSource.contains("apiService: APIService"))
     XCTAssertTrue(viewSource.contains("private var canConfigureSubscriptions: Bool"))
     XCTAssertTrue(viewSource.contains("private var canConfigureSearch: Bool"))
     XCTAssertTrue(viewSource.contains("private var canConfigureCustomFilters: Bool"))

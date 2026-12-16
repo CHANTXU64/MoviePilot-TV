@@ -196,7 +196,7 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
   }
 
   func testLoggedOutServiceDoesNotDefaultAllowProtectedFeatures() {
-    let service = APIService.shared
+    let service = APIService.isolatedTestingInstance()
     let snapshot = LoginPermissionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -208,7 +208,7 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
   }
 
   func testStoredUserWithoutAccessibleFeatureDoesNotDefaultAllowBeforeSessionRefresh() {
-    let service = APIService.shared
+    let service = APIService.isolatedTestingInstance()
     let snapshot = LoginPermissionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -659,7 +659,7 @@ extension TokenPermissionCompatibilityTests {
     }
     let store = TopShelfSharedStore(containerURL: folder)
     let manager = TopShelfManager(
-      apiService: api, store: store, defaults: defaults, fetchSources: { [] },
+      manager: api.sessionManager, store: store, defaults: defaults, fetchSources: { [] },
       fetchRecommendations: { _ in
         [MediaInfo(tmdb_id: 17, title: "电影", type: "电影", poster_path: "https://images.local/17.jpg")]
       },

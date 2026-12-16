@@ -148,6 +148,20 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     return service
   }
 
+  private func switchAccount(from service: APIService) {
+    let persistence = APIServicePersistenceSnapshot.capture()
+    defer { persistence.restore() }
+    // 同一用户只换 token 会保留页面，切换用户编号才会让旧客户端失效。
+    let other = Token(
+      access_token: "another-token", token_type: "bearer",
+      super_user: service.currentUser?.super_user, permissions: service.currentUser?.permissions,
+      user_id: 8, user_name: "cw-other", avatar: nil)
+    service.sessionManager.replaceSession(
+      baseURL: service.baseURL, token: other.access_token, currentUser: other,
+      username: other.user_name, password: nil, persist: false)
+    XCTAssertFalse(service.isValid)
+  }
+
   func testMissingServersOnlyChangeDisplayUntilTheListRecovers() async throws {
     let service = makeService()
     let latestKey = try XCTUnwrap(latestSelectionKey)
@@ -1089,7 +1103,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     HomeContinueWatchingURLProtocol.stub.gateNextConfigRead(gate)
     let pending = Task { await viewModel.continueWatchingMediaInfo(for: item, server: "jellyfin") }
     try await waitUntil { Self.configReads() > configReadsBefore }
-    service.tokenForTesting = "another-token"
+    switchAccount(from: service)
     gate.signal()
 
     let info = await pending.value
@@ -1148,7 +1162,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
 
     let pending = Task { await viewModel.refreshContinueWatching() }
     try await waitUntil { Self.playingReads(server: "emby") >= 1 }
-    service.tokenForTesting = "another-token"
+    switchAccount(from: service)
     gate.signal()
     await pending.value
 
@@ -1273,7 +1287,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     await viewModel.refreshData()
 
     let item = try XCTUnwrap(viewModel.continueWatching.first)
-    XCTAssertNil(item.imageURLs().image, "这条没有剧照")
+    XCTAssertNil(item.imageURLs(using: service).image, "这条没有剧照")
 
     HomeContinueWatchingURLProtocol.stub.setMediaSearchBody(
       #"[{"tmdb_id":209867,"source":"themoviedb","media_id":"209867","title":"某剧","type":"电视剧","year":"2024"}]"#)
@@ -1313,7 +1327,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     await viewModel.refreshData()
 
     let item = try XCTUnwrap(viewModel.continueWatching.first)
-    XCTAssertNil(item.imageURLs().image)
+    XCTAssertNil(item.imageURLs(using: service).image)
 
     viewModel.loadContinueWatchingPosterFallback(for: item, server: "emby")
     try await waitUntil { requestCount(path: "/api/v1/media/recognize") > 0 }
@@ -1335,7 +1349,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     await viewModel.refreshData()
 
     let item = try XCTUnwrap(viewModel.latestMedia.first)
-    XCTAssertNil(item.imageURLs(cardPosterPixelWidth: 384).image, "这条没有海报")
+    XCTAssertNil(item.imageURLs(cardPosterPixelWidth: 384, using: service).image, "这条没有海报")
 
     HomeContinueWatchingURLProtocol.stub.setMediaSearchBody(
       #"[{"tmdb_id":123,"source":"themoviedb","media_id":"123","title":"Emby Latest","type":"电影"}]"#)

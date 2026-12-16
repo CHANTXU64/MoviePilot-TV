@@ -26,7 +26,7 @@ nonisolated enum MediaDetailMenuPolicy {
 }
 
 struct MediaContextMenuItems: View {
-  private let apiService = APIService.shared
+  @EnvironmentObject private var apiService: APIService
   let item: MediaInfo
   @ObservedObject var subscriptionHandler: SubscriptionHandler
   @EnvironmentObject var mediaActionHandler: MediaActionHandler

@@ -145,7 +145,7 @@ class RecommendViewModel: ObservableObject {
     return RecommendCategory.allCases.filter { $0 == .all || categories.contains($0) }
   }
 
-  init(selectShelf: Bool = true, apiService: APIService = .shared) {
+  init(selectShelf: Bool = true, apiService: APIService) {
     self.apiService = apiService
     shelves = Self.allShelves
     enableConfig = Dictionary(uniqueKeysWithValues: Self.allShelves.map { ($0.id, true) })

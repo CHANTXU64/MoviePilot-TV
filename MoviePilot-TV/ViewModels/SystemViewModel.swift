@@ -248,16 +248,31 @@ class SystemViewModel: ObservableObject {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
+  // 设置页可能仍在退场。只有所属客户端有效时，才允许读写管理器上的登录状态。
+  private var activeManager: SessionManager? {
+    apiService.isValid ? apiService.sessionManager : nil
+  }
+
+  var storageLocation: StoredSessionMarker.Storage? {
+    apiService.isLoggedIn ? activeManager?.storageLocation : nil
+  }
+
   var storageDescription: String {
-    guard apiService.sessionManager.current.isLoggedIn else { return "未登录" }
-    switch apiService.sessionManager.storageLocation {
+    switch storageLocation {
+    case nil: return "未登录"
     case .keychain: return "钥匙串保存"
     case .userDefaults: return "明文保存"
     case .tombstone: return "仅本次登录有效"
     }
   }
 
-  var plaintextPermission: PlaintextPermission { apiService.sessionManager.plaintextPermission }
+  var plaintextPermission: PlaintextPermission {
+    activeManager?.plaintextPermission ?? .none
+  }
+
+  func revokePlaintextConsent(for snapshot: APIServiceSessionSnapshot) {
+    activeManager?.revokePlaintextConsent(for: snapshot)
+  }
 
   @Published var isRefreshing: Bool = false
 
@@ -622,7 +637,7 @@ class SystemViewModel: ObservableObject {
   /// 构建绑定服务器与稳定用户 ID 的 UserDefaults key，并一次性迁移旧的用户名键。
   private static func userDefaultsKey(
     _ prefix: String,
-    apiService: APIService = .shared
+    apiService: APIService
   ) -> String? {
     let service = apiService
     guard let profileKey = service.profileKey else { return nil }
@@ -654,7 +669,7 @@ class SystemViewModel: ObservableObject {
   }
 
   init(
-    apiService: APIService = .shared,
+    apiService: APIService,
     appUpdateService: AppUpdateService = .shared,
     manifestService: CompatibilityManifestService = .shared
   ) {
@@ -688,7 +703,7 @@ class SystemViewModel: ObservableObject {
       .sink { [weak self] session in
         guard let self else { return }
         self.clearRefreshOutcomeIfSessionChanged(session)
-        let profile = session.profileKey
+        let profile = self.apiService.isValid ? self.apiService.profileKey : nil
         if self.trackProfile != profile {
           self.reloadTrackSettings(profile: profile)
         }
@@ -709,7 +724,7 @@ class SystemViewModel: ObservableObject {
 
   /// 手动刷新登录凭据（解决服务器重启或 Token 失效问题）
   func relogin() async {
-    guard apiService.isValid, !isRefreshing else { return }
+    guard let activeManager, !isRefreshing else { return }
 
     isRefreshing = true
     refreshOutcome = nil
@@ -720,7 +735,7 @@ class SystemViewModel: ObservableObject {
     }
 
     do {
-      _ = try await apiService.sessionManager.reloginStoredSession()
+      _ = try await activeManager.reloginStoredSession()
       // 成功路径以本次登录提交的凭据为准；
       // 同账号重登不会改变实例身份，SystemView 不会重建。
       guard apiService.isValid else { return }
@@ -802,7 +817,7 @@ class SystemViewModel: ObservableObject {
   }
 
   func logout() {
-    if apiService.isValid { apiService.sessionManager.logout() }
+    activeManager?.logout()
   }
 
   // MARK: - 系统信息加载
@@ -905,29 +920,29 @@ class SystemViewModel: ObservableObject {
   // MARK: - 静态方法：供 ViewModel 层读取当前选中规则
 
   /// 获取当前用户+服务器绑定的硬过滤规则 ID
-  static func currentSelectedHardFilterRuleId(apiService: APIService = .shared) -> String? {
+  static func currentSelectedHardFilterRuleId(apiService: APIService) -> String? {
     userDefaultsKey("selectedCustomFilterRuleId", apiService: apiService)
       .flatMap { UserDefaults.standard.string(forKey: $0) }
   }
 
   /// 获取当前用户+服务器绑定的软过滤规则 ID
-  static func currentSelectedSoftFilterRuleId(apiService: APIService = .shared) -> String? {
+  static func currentSelectedSoftFilterRuleId(apiService: APIService) -> String? {
     userDefaultsKey("selectedSoftFilterRuleId", apiService: apiService)
       .flatMap { UserDefaults.standard.string(forKey: $0) }
   }
 
   /// 获取当前用户+服务器绑定的资源搜索默认站点
-  static func currentDefaultSearchSites(apiService: APIService = .shared) -> Set<Int> {
+  static func currentDefaultSearchSites(apiService: APIService) -> Set<Int> {
     storedSiteIDs(prefix: "defaultSearchSites", apiService: apiService)
   }
 
   /// 获取当前用户+服务器绑定的字幕搜索默认站点
-  static func currentDefaultSubtitleSearchSites(apiService: APIService = .shared) -> Set<Int> {
+  static func currentDefaultSubtitleSearchSites(apiService: APIService) -> Set<Int> {
     storedSiteIDs(prefix: "defaultSubtitleSearchSites", apiService: apiService)
   }
 
   /// 获取当前用户+服务器绑定的聚合搜索默认来源；nil 表示沿用后端设置。
-  static func currentDefaultMediaSearchSource(apiService: APIService = .shared) -> MediaSearchSource? {
+  static func currentDefaultMediaSearchSource(apiService: APIService) -> MediaSearchSource? {
     userDefaultsKey("defaultMediaSearchSource", apiService: apiService)
       .flatMap { UserDefaults.standard.string(forKey: $0) }
       .flatMap(MediaSearchSource.init(rawValue:))
@@ -935,14 +950,14 @@ class SystemViewModel: ObservableObject {
 
   /// 获取已按当前可用站点清理后的资源搜索默认站点字符串。
   static func normalizedDefaultSearchSitesString(
-    apiService: APIService = .shared
+    apiService: APIService
   ) async -> String? {
     await resolvedDefaultSearchSitesString(prefix: "defaultSearchSites", apiService: apiService)
   }
 
   /// 获取已按当前可用站点清理后的字幕搜索默认站点字符串。
   static func normalizedDefaultSubtitleSearchSitesString(
-    apiService: APIService = .shared
+    apiService: APIService
   ) async -> String? {
     await resolvedDefaultSearchSitesString(prefix: "defaultSubtitleSearchSites", apiService: apiService)
   }

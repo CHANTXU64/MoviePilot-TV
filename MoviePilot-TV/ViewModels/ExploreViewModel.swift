@@ -693,7 +693,7 @@ class ExploreViewModel: ObservableObject {
   private var lastPaginatorReloadKey: String?
 
   init(
-    apiService: APIService = .shared,
+    apiService: APIService,
     configuration: ExploreConfiguration = ExploreConfiguration(),
     sourcePolicy: ExploreSourcePolicy = .browse
   ) {
@@ -1255,7 +1255,7 @@ class ExploreViewModel: ObservableObject {
   }
 
   /// 探索页 VM：冷启动读取持久化默认。供 StateObject autoclosure 延迟到首次使用才解码。
-  static func makeBrowseViewModel(apiService: APIService = .shared) -> ExploreViewModel {
+  static func makeBrowseViewModel(apiService: APIService) -> ExploreViewModel {
     let saved = storedDefaultConfiguration()
     return ExploreViewModel(
       apiService: apiService,

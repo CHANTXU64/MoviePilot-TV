@@ -50,6 +50,7 @@ struct PageManagedImage: View {
 
 private struct PageManagedImageSurface: UIViewRepresentable {
   typealias UIViewType = UIView
+  @EnvironmentObject private var apiService: APIService
 
   let url: URL?
   let processor: any ImageProcessor
@@ -69,7 +70,7 @@ private struct PageManagedImageSurface: UIViewRepresentable {
   let demandLease: PageImageDemandLease
 
   func makeUIView(context _: UIViewRepresentableContext<PageManagedImageSurface>) -> UIView {
-    let imageView = PageManagedImageView()
+    let imageView = PageManagedImageView(apiService: apiService)
     imageView.contentMode = .scaleAspectFill
     imageView.clipsToBounds = true
     if role.isDetailBackdrop {
@@ -235,7 +236,7 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
     scaleFactor: CGFloat? = nil,
     performsImageRetrieval: Bool = true,
     lifecycle: PageImageLifecycle? = nil,
-    apiService: APIService = .shared
+    apiService: APIService
   ) {
     self.key = key
     self.service = apiService
@@ -590,7 +591,16 @@ final class PageManagedImageView: UIImageView {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  private let apiService = APIService.shared
+  private let apiService: APIService
+
+  init(apiService: APIService) {
+    self.apiService = apiService
+    super.init(frame: .zero)
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) { fatalError() }
+
   private weak var lifecycle: PageImageLifecycle?
   private var slot: PageImageSlot?
   private weak var demandLease: PageImageDemandLease?
@@ -686,7 +696,7 @@ final class PageManagedImageView: UIImageView {
     loadsDiskFileSynchronously: Bool = false,
     skipsMemoryCache: Bool,
     fadeDuration: TimeInterval,
-    scaleFactor: CGFloat?, apiService: APIService = .shared
+    scaleFactor: CGFloat?, apiService: APIService
   ) -> String {
     let source = PageImageSlot.SourceIdentity(url: url, apiService: apiService)
     let gridKey = gridImageDemandContext.map {

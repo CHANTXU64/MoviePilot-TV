@@ -215,28 +215,28 @@ extension SystemSessionBehaviorTests {
     service.currentUserForTesting = superUserToken()
     service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.5")
     defaults.removeObject(forKey: playbackKey)
-    let settings = MemoryOptimizationSettings(apiService: service)
+    let settings = MemoryOptimizationSettings()
     settings.mode = .automatic
     XCTAssertTrue(PlaybackPreferences.isInAppPlaybackEnabled)
-    XCTAssertTrue(settings.automaticIsEnabled)
-    XCTAssertTrue(settings.isEnabled)
+    XCTAssertTrue(settings.automaticIsEnabled(using: service))
+    XCTAssertTrue(settings.isEnabled(using: service))
 
     for version in [nil, "custom", "v3.2.6", "v3.2.6-1"] {
       service.settings = GlobalSettings(BACKEND_VERSION: version)
-      XCTAssertEqual(settings.isEnabled, version == nil || version == "custom")
+      XCTAssertEqual(settings.isEnabled(using: service), version == nil || version == "custom")
     }
     PlaybackPreferences.setInAppPlaybackEnabled(false)
-    XCTAssertTrue(settings.isEnabled)
+    XCTAssertTrue(settings.isEnabled(using: service))
     PlaybackPreferences.setInAppPlaybackEnabled(true)
-    XCTAssertFalse(settings.isEnabled)
+    XCTAssertFalse(settings.isEnabled(using: service))
 
     settings.mode = .enabled
-    XCTAssertTrue(settings.isEnabled)
+    XCTAssertTrue(settings.isEnabled(using: service))
     settings.mode = .automatic
     service.currentUserForTesting = nonManageToken()
-    XCTAssertTrue(settings.isEnabled)
+    XCTAssertTrue(settings.isEnabled(using: service))
     settings.mode = .disabled
-    XCTAssertFalse(settings.isEnabled)
+    XCTAssertFalse(settings.isEnabled(using: service))
   }
 
   func testLoadSystemInfoUsesPublicBackendVersionForManageNonSuperuser() async throws {

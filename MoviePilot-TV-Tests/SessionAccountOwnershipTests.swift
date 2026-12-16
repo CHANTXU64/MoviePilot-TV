@@ -137,8 +137,11 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let messages = NotificationManager(manager: manager)
     var resets = 0
     let observation = manager.notifications(.imageNavigationPresentationWillReset).sink { _ in resets += 1 }
-    defer { observation.cancel() }
+    var firstPageResets = 0
+    let firstPage = first.navigationResets.sink { _ in firstPageResets += 1 }
+    defer { observation.cancel(); firstPage.cancel() }
     NotificationCenter.default.post(name: .imageNavigationPresentationWillReset, object: first)
+    XCTAssertEqual(firstPageResets, 1)
     await owner(b)
     await stub.respond("/login/access-token", json: #"{"access_token":"b-token","token_type":"bearer","user_id":1,"user_name":"other","permissions":{"search":true}}"#)
     _ = try await manager.reloginStoredSession()
@@ -153,6 +156,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     NotificationCenter.default.post(name: .imageNavigationPresentationWillReset, object: first)
     NotificationCenter.default.post(name: .imageNavigationPresentationWillReset, object: manager.current)
     XCTAssertEqual(resets, 2)
+    XCTAssertEqual(firstPageResets, 1, "旧页面既不接收失效客户端的迟到通知，也不跟随新账号")
     NotificationCenter.default.post(name: .episodeTrialDidBecomeReady, object: manager.current,
       userInfo: [EpisodeTrialReadyNotice.messageKey: "就绪"])
     try await Task.sleep(for: .milliseconds(30))
@@ -164,6 +168,27 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertFalse(first.isSessionUnchanged(from: original))
     XCTAssertFalse(first === manager.current)
     XCTAssertNotEqual(first.session.imageNamespace, manager.session.imageNamespace)
+  }
+
+  func testQueuedGridPreloadStaysWithItsPageClient() async throws {
+    let manager = try await login()
+    let first = manager.current
+    let grid = GridPreloadDebouncer()
+    let item = MediaInfo(tmdb_id: 123, title: "延迟预载", type: "电影")
+    var clients: [APIService] = []
+    func schedule(_ client: APIService) {
+      grid.schedule(for: item, listIdentity: .make(), stackID: UUID(), apiService: client, delayMs: 0) {
+        api, _, _ in clients.append(api)
+      }
+    }
+
+    schedule(first)
+    manager.logout()
+    XCTAssertFalse(first.isValid)
+    schedule(manager.current)
+    try await Task.sleep(for: .milliseconds(50))
+    XCTAssertEqual(clients.count, 1)
+    XCTAssertTrue(clients.first === manager.current)
   }
 
   func testConcurrentWritesShareOneCheckAndBackgroundGETDoesNotProbe() async throws {
@@ -197,7 +222,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
   func testNewAdministratorCanSetUpTrialRulesWhenOldMutationCausesRenewal() async throws {
     let manager = try await login()
     let old = manager.current
-    let root = ContentViewModel(apiService: old)
+    let root = ContentViewModel(manager: old.sessionManager)
     await root.prepareStartupIfNeeded()
     let subscriptions = SubscriptionsViewModel(apiService: old)
     let row = Subscribe(id: 12, name: "电影", type: "电影", state: "S", tmdbid: 101)
@@ -1041,7 +1066,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     onShare: @escaping @MainActor (String) -> Void = { _ in }
   ) -> TopShelfManager {
     TopShelfManager(
-      apiService: manager.current, store: store, defaults: defaults,
+      manager: manager, store: store, defaults: defaults,
       fetchSources: { [] },
       fetchRecommendations: { _ in
         [MediaInfo(tmdb_id: 10, source: "themoviedb", title: "卡片", type: "电影",
@@ -1076,7 +1101,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let cold = launch()
     let resumed = shelf(cold, store: store) { shared.append($0) }
     resumed.start(refreshImmediately: false)
-    let root = ContentViewModel(apiService: cold.current, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    let root = ContentViewModel(manager: cold, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     let route = try XCTUnwrap(PendingTopShelfRoute(payload: payload))
     XCTAssertEqual(root.acceptTopShelfRoute(route), .preview)
     await root.prepareStartupIfNeeded()

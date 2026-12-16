@@ -11,10 +11,11 @@ class PersonDetailViewModel: ObservableObject {
   @Published var isLoadingDetails = true  // 用于控制个人简介加载状态的新属性
 
   let paginator: Paginator<MediaInfo>
-  private let apiService = APIService.shared
+  private let apiService: APIService
   private var cancellables = Set<AnyCancellable>()
 
-  init(person: Person) {
+  init(person: Person, apiService: APIService) {
+    self.apiService = apiService
     self.person = person
     var seenKeys = Set<String>()  // Paginator 内部管理
 

@@ -3,18 +3,20 @@ import SwiftUI
 
 struct PersonDetailView: View {
   @StateObject private var viewModel: PersonDetailViewModel
-  @ObservedObject private var apiService = APIService.shared
+  @ObservedObject private var apiService: APIService
   @ObservedObject var imageLifecycle: PageImageLifecycle
 
-  init(person: Person, imageLifecycle: PageImageLifecycle) {
+  init(apiService: APIService, person: Person, imageLifecycle: PageImageLifecycle) {
+    self.apiService = apiService
+    _subscriptionHandler = State(initialValue: SubscriptionHandler(apiService: apiService))
     _viewModel = StateObject(
-      wrappedValue: PersonDetailViewModel(person: person))
+      wrappedValue: PersonDetailViewModel(person: person, apiService: apiService))
     self.imageLifecycle = imageLifecycle
   }
 
   @State private var showFullBio = false
   @State private var isImageFailed: Bool = false
-  @State private var subscriptionHandler = SubscriptionHandler()
+  @State private var subscriptionHandler: SubscriptionHandler
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
 
   @FocusState private var focusedElement: FocusField?
@@ -40,7 +42,7 @@ struct PersonDetailView: View {
           // 头部区域
           HStack(alignment: .top, spacing: 40) {
             // 个人照片 - 不可交互，无焦点效果
-            let imageUrl = person.imageURLs.profile
+            let imageUrl = person.imageURLs(using: apiService).profile
             ZStack {
               // 背景 / 占位符
               Rectangle()
@@ -175,9 +177,9 @@ struct PersonDetailView: View {
         )
       }
     }
-    .onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in
+    .onReceive(apiService.navigationResets) { _ in
       subscriptionHandler.cancelPresentation()
-      subscriptionHandler = SubscriptionHandler()
+      subscriptionHandler = SubscriptionHandler(apiService: apiService)
       showFullBio = false
     }
     .mediaSubscriptionAlerts(using: subscriptionHandler)

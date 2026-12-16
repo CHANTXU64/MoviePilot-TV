@@ -6283,11 +6283,12 @@ extension PlaybackCoordinatorTests {
     PlaybackURLProtocol.stub.configure { $0.tmdbEpisodes["/api/v1/tmdb/100/1"] = withStills }
     let season = MoviePilotEpisode.list(
       try JSONDecoder().decode([TmdbEpisode].self, from: Data(withStills.utf8)), season: 1)
-    let coordinator = makeCoordinator(makeService())
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
     await run(coordinator, .episode(QueuedEpisode(context: context(), episode: season[0], seasonEpisodes: season), accepting: .numberMatches))
     let session = try XCTUnwrap(coordinator.session)
     func still(_ path: String) throws -> URL {
-      try XCTUnwrap(APIService.shared.getSeasonPosterURL(posterPath: path, mediaPosterPath: nil))
+      try XCTUnwrap(service.getSeasonPosterURL(posterPath: path, mediaPosterPath: nil))
     }
 
     let user = UserSession(session: session)
@@ -6307,7 +6308,7 @@ extension PlaybackCoordinatorTests {
       try JSONDecoder().decode([TmdbEpisode].self, from: Data(Self.groupSeason1.utf8)), season: 1)
     XCTAssertNil(
       BaseItemDto.playback(
-        session.item, episode: QueuedEpisode(context: context(), episode: noStill[0], seasonEpisodes: noStill)
+        session.item, episode: QueuedEpisode(context: context(), episode: noStill[0], seasonEpisodes: noStill), api: service
       ).landscapeImageURL, "集列表里没有剧照时不带")
     coordinator.endCurrentSession()
   }
@@ -9369,10 +9370,11 @@ extension PlaybackCoordinatorTests {
   /// 两张卡都带上自己的播放线索。
   func testLatestCardConfirmsJumpOnlyByItemOwnTmdbID() async throws {
     let (home, own, guessed) = try await makeLatestCardHome(listsLatestItems: false)
+    let handler = MediaActionHandler(apiService: try XCTUnwrap(services.last))
     let itemReads = embyItemReadCount()
 
     let ownTarget = try await detailTarget(
-      home.cardDestination(for: own, server: "a", using: MediaActionHandler(), source: nil))
+      home.cardDestination(for: own, server: "a", using: handler, source: nil))
     XCTAssertGreaterThan(embyItemReadCount(), itemReads, "列表没读到，按下时现读条目")
     XCTAssertEqual(ownTarget.tmdb_id, 222)
     XCTAssertEqual(ownTarget.libraryJumpSnapshot?.isConfirmedByNavigation, true)
@@ -9382,7 +9384,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(ownTarget.libraryItemHint, MediaServerItemRef(itemID: "731", server: "a", origin: origin))
 
     let guessedTarget = try await detailTarget(
-      home.cardDestination(for: guessed, server: "a", using: MediaActionHandler(), source: nil))
+      home.cardDestination(for: guessed, server: "a", using: handler, source: nil))
     XCTAssertEqual(guessedTarget.tmdb_id, 444, "条目没有编号，按片名识别")
     XCTAssertEqual(
       guessedTarget.libraryJumpSnapshot?.isConfirmedByNavigation, false,
@@ -9393,15 +9395,16 @@ extension PlaybackCoordinatorTests {
   /// 读列表时一起读好的结果：确认与否和现读一致，按下时不再读条目。
   func testPreloadedLatestLinksKeepConfirmation() async throws {
     let (home, own, guessed) = try await makeLatestCardHome(listsLatestItems: true)
+    let handler = MediaActionHandler(apiService: try XCTUnwrap(services.last))
     try await waitUntil {
       home.libraryLink(for: own, server: "a") != nil && home.libraryLink(for: guessed, server: "a") != nil
     }
     let itemReads = embyItemReadCount()
 
     let ownTarget = try await detailTarget(
-      home.cardDestination(for: own, server: "a", using: MediaActionHandler(), source: nil))
+      home.cardDestination(for: own, server: "a", using: handler, source: nil))
     let guessedTarget = try await detailTarget(
-      home.cardDestination(for: guessed, server: "a", using: MediaActionHandler(), source: nil))
+      home.cardDestination(for: guessed, server: "a", using: handler, source: nil))
 
     XCTAssertEqual(embyItemReadCount(), itemReads, "用读列表时的结果，不再读条目")
     XCTAssertEqual(ownTarget.libraryJumpSnapshot?.isConfirmedByNavigation, true)
@@ -9412,12 +9415,13 @@ extension PlaybackCoordinatorTests {
   /// 按下的结果沿用列表的结论，链接和「已确认」来自同一次读取，旧的识别结果不能覆盖进去。
   func testSlowRecognitionDoesNotOverwriteListedConfirmation() async throws {
     let (home, _, guessed) = try await makeLatestCardHome(listsLatestItems: false)
+    let handler = MediaActionHandler(apiService: try XCTUnwrap(services.last))
     let gate = DispatchSemaphore(value: 0)
     PlaybackURLProtocol.stub.configure { $0.mediaDetailGates["/api/v1/media/search"] = gate }
     defer { gate.signal() }
 
     let press = Task {
-      await home.cardDestination(for: guessed, server: "a", using: MediaActionHandler(), source: nil)
+      await home.cardDestination(for: guessed, server: "a", using: handler, source: nil)
     }
     try await waitUntil {
       PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/search" }
@@ -9445,7 +9449,7 @@ extension PlaybackCoordinatorTests {
       "旧的识别结果不能覆盖进缓存")
 
     let again = try await detailTarget(
-      home.cardDestination(for: guessed, server: "a", using: MediaActionHandler(), source: nil))
+      home.cardDestination(for: guessed, server: "a", using: handler, source: nil))
     XCTAssertEqual(again.tmdb_id, 555)
     XCTAssertEqual(again.libraryJumpSnapshot?.isConfirmedByNavigation, true)
   }
@@ -9453,6 +9457,7 @@ extension PlaybackCoordinatorTests {
   /// 读列表那批链接还在识别时，详情页核对出按片名识别的编号认错：这批结果不能再把它写回卡片。
   func testRejectionDuringLinkBatchKeepsRejectedLinkOut() async throws {
     let (home, _, guessed) = try await makeLatestCardHome(listsLatestItems: false)
+    let handler = MediaActionHandler(apiService: try XCTUnwrap(services.last))
     let service = try XCTUnwrap(services.last)
     let gate = DispatchSemaphore(value: 0)
     let host = "lan.playback-tests.local"
@@ -9964,7 +9969,7 @@ extension PlaybackCoordinatorTests {
     let (home, own, _) = try await makeLatestCardHome(listsLatestItems: false)
     let service = try XCTUnwrap(services.last)
     let coordinator = service.sessionScope.playbackCoordinator
-    let target = try await detailTarget(home.cardDestination(for: own, server: "a", using: MediaActionHandler(), source: nil))
+    let target = try await detailTarget(home.cardDestination(for: own, server: "a", using: MediaActionHandler(apiService: service), source: nil))
     PlaybackURLProtocol.stub.configure {
       $0.mediaServerExists = #"{"success":true,"data":{"item":{}}}"#
       $0.items["\(Self.nas2)|731"] = Self.movie(id: "731", tmdb: nil)
@@ -12939,6 +12944,7 @@ extension PlaybackCoordinatorTests {
     let box = VideoSizeBox()
     let viewState = VideoPlayer.ViewState()
     let container = VideoPlayer.UIContainerViewController(
+      apiService: try XCTUnwrap(session.scope.apiService),
       viewState: viewState,
       mediaSession: mediaSession,
       videoSize: { box.size },

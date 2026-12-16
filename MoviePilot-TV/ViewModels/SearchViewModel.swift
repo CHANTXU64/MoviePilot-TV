@@ -358,7 +358,7 @@ class SearchViewModel: ObservableObject {
       // F-055：准入与实际渲染同源。原先读 TMDB 专属 `profile_path`，
       // 会把「有可渲染 avatar 但无 profile_path」的豆瓣等来源人物当成无图低质结果排除，
       // 而同一人仍会出现在下方人物行（卡片用 source-aware 判定能渲染出图）。
-      let hasNoProfileImage = !personItem.hasUsableProfileImage
+      let hasNoProfileImage = !personItem.hasUsableProfileImage(using: apiService)
       let boost = popularityBoost(source: personItem.source, popularity: pop)
 
       if !(hasNoProfileImage && maxS < 50 && pop < 1) {
@@ -473,7 +473,7 @@ class SearchViewModel: ObservableObject {
   @Published var searchProgress: Double = 0.0
   @Published var resourceErrorMessage: String?
 
-  init(apiService: APIService = .shared) {
+  init(apiService: APIService) {
     self.apiService = apiService
     self.siteFilter = SiteFilterViewModel(apiService: apiService)
     let defaultMediaSearchSource = SystemViewModel.currentDefaultMediaSearchSource(

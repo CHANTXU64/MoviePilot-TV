@@ -39,7 +39,7 @@ final class StaffJobNormalizationTests: XCTestCase {
   // MARK: - F-040：不同 key 翻译后同名，须在显示边界去重
 
   func testCinematographyAndCameraCollapseToSingleDisplayName() {
-    let crew = StaffManager.processCrew(persons: [person(id: "1", job: "Cinematography/Camera")])
+    let crew = StaffManager.processCrew(persons: [person(id: "1", job: "Cinematography/Camera")], apiService: APIService.isolatedTestingInstance())
     XCTAssertEqual(crew.first?.job, "摄影")
   }
 
@@ -48,7 +48,7 @@ final class StaffJobNormalizationTests: XCTestCase {
     let crew = StaffManager.processCrew(persons: [
       person(id: "1", job: "Cinematography"),
       person(id: "1", job: "Camera"),
-    ])
+    ], apiService: APIService.isolatedTestingInstance())
     XCTAssertEqual(crew.count, 1)
     XCTAssertEqual(crew.first?.job, "摄影")
   }
@@ -115,14 +115,14 @@ final class StaffJobNormalizationTests: XCTestCase {
   func testRolesOnlyCrewGetsJobProjectionForCardSubtitle() {
     let crew = StaffManager.processCrew(persons: [
       person(id: "1", job: nil, character: nil, roles: ["Director"])
-    ])
+    ], apiService: APIService.isolatedTestingInstance())
     XCTAssertEqual(crew.first?.job, "导演")
   }
 
   func testCharacterSubtitleIsNotOverriddenByRoles() {
     let crew = StaffManager.processCrew(persons: [
       person(id: "1", character: "老王", roles: ["Director"])
-    ])
+    ], apiService: APIService.isolatedTestingInstance())
     XCTAssertNil(crew.first?.job)
     XCTAssertEqual(crew.first?.character, "老王")
   }
@@ -131,11 +131,11 @@ final class StaffJobNormalizationTests: XCTestCase {
 
   func testMergeCrewIsIdempotentOverItsOwnOutput() {
     let source = person(id: "1", job: "Director")
-    let first = StaffManager.processCrew(persons: [source])
+    let first = StaffManager.processCrew(persons: [source], apiService: APIService.isolatedTestingInstance())
     XCTAssertEqual(first.first?.job, "导演")
 
     // 把已翻译的结果当作 existing 再合并同一人的原始 key。
-    let second = StaffManager.mergeCrew(existing: first, newBatch: [source])
+    let second = StaffManager.mergeCrew(existing: first, newBatch: [source], apiService: APIService.isolatedTestingInstance())
     XCTAssertEqual(second.count, 1)
     XCTAssertEqual(second.first?.job, "导演")
   }
@@ -145,9 +145,10 @@ final class StaffJobNormalizationTests: XCTestCase {
     let first = StaffManager.processCrew(persons: [
       person(id: "1", name: "甲", job: "Producer"),
       person(id: "2", name: "乙", job: "Director"),
-    ])
+    ], apiService: APIService.isolatedTestingInstance())
     let second = StaffManager.mergeCrew(
-      existing: first, newBatch: [person(id: "1", name: "甲", job: "Producer")])
+      existing: first, newBatch: [person(id: "1", name: "甲", job: "Producer")],
+      apiService: APIService.isolatedTestingInstance())
     XCTAssertEqual(second.map(\.id), first.map(\.id))
     XCTAssertEqual(second.map(\.job), first.map(\.job))
   }

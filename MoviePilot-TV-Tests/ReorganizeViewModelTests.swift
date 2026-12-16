@@ -8,7 +8,8 @@ final class ReorganizeViewModelTests: XCTestCase {
     let viewModel = ReorganizeViewModel(
       logIds: [42],
       fileItem: nil,
-      targetStorage: "archive"
+      targetStorage: "archive",
+      apiService: APIService.isolatedTestingInstance()
     )
     viewModel.directories = [directory(path: "/media/movie", storage: "local")]
 
@@ -28,7 +29,7 @@ final class ReorganizeViewModelTests: XCTestCase {
   }
 
   func testDirectoryInferredTargetStorageClearsWhenReturningToAutomaticPath() {
-    let viewModel = ReorganizeViewModel(fileItem: nil)
+    let viewModel = ReorganizeViewModel(fileItem: nil, apiService: APIService.isolatedTestingInstance())
     viewModel.directories = [directory(path: "/media/movie", storage: "local")]
 
     viewModel.selectTargetPath("/media/movie")
@@ -41,7 +42,7 @@ final class ReorganizeViewModelTests: XCTestCase {
   }
 
   func testDirectoryInferredTargetStorageClearsWhenSwitchingToManualPath() {
-    let viewModel = ReorganizeViewModel(fileItem: nil)
+    let viewModel = ReorganizeViewModel(fileItem: nil, apiService: APIService.isolatedTestingInstance())
     viewModel.directories = [directory(path: "/media/movie", storage: "local")]
 
     viewModel.selectTargetPath("/media/movie")
@@ -53,7 +54,7 @@ final class ReorganizeViewModelTests: XCTestCase {
   }
 
   func testSelectingCurrentTargetPathKeepsManualOverrides() {
-    let viewModel = ReorganizeViewModel(fileItem: nil)
+    let viewModel = ReorganizeViewModel(fileItem: nil, apiService: APIService.isolatedTestingInstance())
     viewModel.directories = [directory(path: "/media/movie", storage: "local")]
     viewModel.selectTargetPath("/media/movie")
     viewModel.form.target_storage = "archive"
@@ -66,7 +67,7 @@ final class ReorganizeViewModelTests: XCTestCase {
   }
 
   func testHistoryRedoKeepsManualIdentityEmptyUntilSubmission() {
-    let viewModel = ReorganizeViewModel(logIds: [81], fileItem: nil)
+    let viewModel = ReorganizeViewModel(logIds: [81], fileItem: nil, apiService: APIService.isolatedTestingInstance())
 
     XCTAssertEqual(viewModel.form.logid, 81)
     XCTAssertFalse(viewModel.form.from_history)
@@ -86,7 +87,7 @@ final class ReorganizeViewModelTests: XCTestCase {
   }
 
   func testChangingSourceClearsOldIdentityAndEpisodeGroup() {
-    let viewModel = ReorganizeViewModel(fileItem: nil)
+    let viewModel = ReorganizeViewModel(fileItem: nil, apiService: APIService.isolatedTestingInstance())
     viewModel.mediaId = "42"
     viewModel.form.tmdbid = 42
     viewModel.form.media_source = "themoviedb"
@@ -107,7 +108,7 @@ final class ReorganizeViewModelTests: XCTestCase {
   }
 
   func testChangingAwayFromTVClearsEpisodeGroupBeforeSubmission() {
-    let viewModel = ReorganizeViewModel(fileItem: nil)
+    let viewModel = ReorganizeViewModel(fileItem: nil, apiService: APIService.isolatedTestingInstance())
     viewModel.selectMediaSource(.themoviedb)
     viewModel.selectMediaType("电视剧")
     viewModel.mediaId = "42"
@@ -128,7 +129,7 @@ final class ReorganizeViewModelTests: XCTestCase {
       title: "葬送的芙莉莲",
       type: "tv"
     )
-    let viewModel = ReorganizeViewModel(fileItem: nil)
+    let viewModel = ReorganizeViewModel(fileItem: nil, apiService: APIService.isolatedTestingInstance())
     viewModel.selectMediaSource(.anilist)
 
     let selectedID = ManualMediaSelection.mediaId(for: media, source: .anilist)
@@ -151,7 +152,7 @@ final class ReorganizeViewModelTests: XCTestCase {
       title: "测试电影",
       type: "movie"
     )
-    let viewModel = ReorganizeViewModel(fileItem: nil)
+    let viewModel = ReorganizeViewModel(fileItem: nil, apiService: APIService.isolatedTestingInstance())
 
     let selectedID = ManualMediaSelection.mediaId(for: media, source: .themoviedb)
     viewModel.selectManualMedia(media, mediaId: selectedID ?? "")

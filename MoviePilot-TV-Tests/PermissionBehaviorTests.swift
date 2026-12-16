@@ -28,7 +28,7 @@ final class PermissionVisibleEntryTests: XCTestCase {
 
     XCTAssertTrue(
       source.contains(
-        "if APIService.shared.accessPolicy.canViewShares, !item.isCollection, item.type != \"音乐\", let share = item.subscribeShare"
+        "if apiService.accessPolicy.canViewShares, !item.isCollection, item.type != \"音乐\", let share = item.subscribeShare"
       ),
       "长按菜单“复用订阅”只对有订阅分享权限的非合集、非音乐条目显示。"
     )
@@ -54,7 +54,7 @@ final class PermissionVisibleEntryTests: XCTestCase {
     // accessPolicy.canSearchResources」会被组件自己的计算属性定义满足，删掉门也照样通过。
     XCTAssertTrue(
       source.contains(
-        "private var canSearchResources: Bool {\n    APIService.shared.accessPolicy.canSearchResources\n  }"),
+        "private var canSearchResources: Bool {\n    apiService.accessPolicy.canSearchResources\n  }"),
       "首页媒体卡菜单的搜索门必须来自 search 权限。"
     )
     XCTAssertTrue(
@@ -344,7 +344,8 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
       configurePermissionBehaviorUser(service, granted: [.subscribe])
 
       let viewModel = SubscribeSeasonViewModel(
-        mediaInfo: MediaInfo(tmdb_id: 7003, title: "可分季订阅", type: "电视剧")
+        mediaInfo: MediaInfo(tmdb_id: 7003, title: "可分季订阅", type: "电视剧"),
+        apiService: APIService.isolatedTestingInstance()
       )
 
       await SubscribeSeasonContentView.performSeasonPrimaryAction(

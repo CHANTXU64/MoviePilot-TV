@@ -54,7 +54,7 @@ class SubscriptionHandler: ObservableObject {
   )?
 
   init(
-    apiService: APIService = .shared,
+    apiService: APIService,
     mediaPreloader: MediaPreloader? = nil
   ) {
     self.apiService = apiService

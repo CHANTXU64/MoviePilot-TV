@@ -29,7 +29,7 @@ final class SubtitleSearchSession: ObservableObject, PageImageStackObserver {
 
   init(
     request: SubtitleSearchRequest,
-    apiService: APIService = .shared,
+    apiService: APIService,
     doneCloseDelayNanoseconds: UInt64 = 1_500_000_000
   ) {
     self.request = request

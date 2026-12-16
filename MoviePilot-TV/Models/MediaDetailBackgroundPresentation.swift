@@ -99,7 +99,7 @@ nonisolated enum MediaDetailPlaceholderImage {
     if let posterPath = media.poster_path, !posterPath.isEmpty {
       let mediaPoster = apiService.getPosterImageUrl(posterPath: posterPath)
       if explicitPosterURL == nil || explicitPosterURL == mediaPoster
-        || explicitPosterURL == media.imageURLs.poster
+        || explicitPosterURL == media.imageURLs(using: apiService).poster
       {
         return [.mediaPoster(posterPath)]
       }

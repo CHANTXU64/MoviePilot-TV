@@ -7,7 +7,7 @@ struct TorrentCard: View {
   let media: MediaInfo?
   let meta: MetaInfo?
   let torrent: TorrentInfo?
-  private let apiService = APIService.shared
+  @EnvironmentObject private var apiService: APIService
 
   let isCandidate: Bool
   var onDownloadPresentationChange: ((Bool) -> Void)?
@@ -216,10 +216,10 @@ struct TorrentCard: View {
           }
         }
       ) {
-        AddDownloadSheet(torrent: torrent, media: media, meta: meta)
+        AddDownloadSheet(apiService: apiService, torrent: torrent, media: media, meta: meta)
       }
       .onReceive(
-        SessionManager.shared.notifications(.imageNavigationPresentationWillReset)
+        apiService.navigationResets
       ) { _ in
         showDownload = false
       }

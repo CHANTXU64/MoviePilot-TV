@@ -17,8 +17,8 @@ class LoginViewModel: ObservableObject {
 
   private let manager: SessionManager
 
-  init(apiService: APIService = .shared) {
-    manager = apiService.sessionManager
+  init(manager: SessionManager) {
+    self.manager = manager
     if let draft = manager.loginDraft {
       serverURL = draft.serverURL
       username = draft.username
@@ -26,7 +26,7 @@ class LoginViewModel: ObservableObject {
       showsMFAUnsupportedNotice = draft.reason == .mfaUnsupported
       showsUnsavedSessionNotice = draft.reason == .sessionNotSaved
     } else {
-      serverURL = apiService.baseURL
+      serverURL = manager.session.baseURL
     }
   }
 

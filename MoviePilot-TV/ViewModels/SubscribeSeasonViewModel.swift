@@ -205,7 +205,7 @@ class SubscribeSeasonViewModel: ObservableObject {
     mediaInfo: MediaInfo,
     initialSeason: Int? = nil,
     initialEpisodeGroup: String? = nil,
-    apiService: APIService = .shared
+    apiService: APIService
   ) {
     self.mediaInfo = mediaInfo
     self.apiService = apiService

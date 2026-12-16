@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct TransferHistoryView: View {
+  @EnvironmentObject private var apiService: APIService
   static let initialMountedRowCount = 3
 
   @ObservedObject var viewModel: TransferHistoryViewModel
@@ -142,7 +143,7 @@ struct TransferHistoryView: View {
         viewModel.errorMessage = nil
       }
     }
-    .onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in
+    .onReceive(apiService.navigationResets) { _ in
       itemForInfoSheet = nil
       viewModel.mutationRetryMessage = nil
       deleteIntent = nil
@@ -158,6 +159,7 @@ struct TransferHistoryView: View {
       onDismiss: restoreHistoryFocus
     ) { intent in
       ReorganizeSheet(
+        apiService: apiService,
         records: [intent.item],
         fileItem: intent.item.src_fileitem,
         targetStorage: intent.item.dest_storage,
@@ -181,6 +183,7 @@ struct TransferHistoryView: View {
       item: $batchReorganizeIntent
     ) { intent in
       ReorganizeSheet(
+        apiService: apiService,
         records: intent.items,
         fileItem: nil,
         sourceSession: intent.sourceSession,

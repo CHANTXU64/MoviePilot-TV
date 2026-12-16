@@ -104,7 +104,7 @@ class MediaActionHandler: ObservableObject {
   #endif
 
   init(
-    apiService: APIService = .shared,
+    apiService: APIService,
     openRecognitionTimeout: Duration = MediaActionHandler.defaultOpenRecognitionTimeout
   ) {
     self.apiService = apiService

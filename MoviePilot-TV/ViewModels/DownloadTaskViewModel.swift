@@ -32,7 +32,7 @@ class DownloadTaskViewModel: ObservableObject {
 
   private static let pollingFailureNotificationThreshold = 5
 
-  init(apiService: APIService = .shared) {
+  init(apiService: APIService) {
     self.apiService = apiService
   }
 

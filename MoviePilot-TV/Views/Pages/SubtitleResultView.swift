@@ -242,15 +242,17 @@ private struct SubtitleResultCard: View {
 }
 
 struct SubtitleResultView: View {
+  @ObservedObject private var apiService: APIService
   @Environment(\.dismiss) private var dismiss
   @StateObject private var search: SubtitleSearchSession
   @ObservedObject var imageLifecycle: PageImageLifecycle
   private let mediaInfo: MediaInfo?
 
-  init(request: SubtitleSearchRequest, imageLifecycle: PageImageLifecycle) {
+  init(apiService: APIService, request: SubtitleSearchRequest, imageLifecycle: PageImageLifecycle) {
+    self.apiService = apiService
     self.mediaInfo = request.mediaInfo
     self.imageLifecycle = imageLifecycle
-    _search = StateObject(wrappedValue: SubtitleSearchSession(request: request))
+    _search = StateObject(wrappedValue: SubtitleSearchSession(request: request, apiService: apiService))
   }
 
   var body: some View {
@@ -263,7 +265,7 @@ struct SubtitleResultView: View {
         .foregroundColor(.secondary)
     }
     .background {
-      SearchResultBackdrop(url: mediaInfo?.imageURLs.backdrop)
+      SearchResultBackdrop(url: mediaInfo?.imageURLs(using: apiService).backdrop)
     }
     // 详情页搜索菜单直接打开本页时，焦点不能留在 Tab 栏上：由当前显示的「取消」「重新搜索」等认领首个焦点。
     .providesInitialFocusClaim()

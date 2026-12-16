@@ -235,8 +235,6 @@ nonisolated struct TmdbSeason: Codable, Identifiable, Hashable {
   let vote_average: Double?
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
-  @MainActor var imageURLs: ImageURLs { imageURLs(using: .shared) }
-
   @MainActor func imageURLs(using apiService: APIService) -> ImageURLs {
     ImageURLs(
       poster: apiService.getSeasonPosterURL(
@@ -644,8 +642,6 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   let isCollection: Bool
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
-  @MainActor var imageURLs: ImageURLs { imageURLs(using: .shared) }
-
   @MainActor func imageURLs(using apiService: APIService) -> ImageURLs {
     ImageURLs(
       poster: apiService.getPosterImageUrl(posterPath: poster_path),
@@ -1125,8 +1121,6 @@ nonisolated struct DownloadingMediaInfo: Codable, Equatable {
   let season: String?
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
-  @MainActor var imageURLs: ImageURLs { imageURLs(using: .shared) }
-
   @MainActor func imageURLs(using apiService: APIService) -> ImageURLs {
     ImageURLs(image: apiService.getBackdropImageUrl(backdropPath: image))
   }
@@ -1565,7 +1559,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
   /// `cardPosterPixelWidth` 只给卡片用；详情入口拿同一个 URL 当全屏背景兜底，不传，保持原图。
-  @MainActor func imageURLs(cardPosterPixelWidth: Int? = nil, using apiService: APIService = .shared) -> ImageURLs {
+  @MainActor func imageURLs(cardPosterPixelWidth: Int? = nil, using apiService: APIService) -> ImageURLs {
     ImageURLs(
       image: apiService.getMediaServerPosterImageURL(
         image: image, useCookies: use_cookies?.value,
@@ -1916,8 +1910,6 @@ nonisolated struct Subscribe: Decodable, Identifiable, Hashable {
   var media_category_id: String?
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
-  @MainActor var imageURLs: ImageURLs { imageURLs(using: .shared) }
-
   @MainActor func imageURLs(using apiService: APIService) -> ImageURLs {
     ImageURLs(poster: apiService.getSubscribePosterImageUrl(poster: poster))
   }
@@ -2267,8 +2259,6 @@ nonisolated struct Person: Codable, Identifiable, Hashable {
   let id: String
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
-  @MainActor var imageURLs: ImageURLs { imageURLs(using: .shared) }
-
   @MainActor func imageURLs(using apiService: APIService) -> ImageURLs {
     ImageURLs(
       profile: apiService.getPersonImageURL(
@@ -2280,15 +2270,9 @@ nonisolated struct Person: Codable, Identifiable, Hashable {
     )
   }
 
-  /// 最终**可渲染**头像判定，与卡片实际使用的 `imageURLs.profile` 同源。
-  ///
-  /// F-051 / F-055：头像判定此前有两套实现 —— 排序看「任意原始字段存在」
-  /// （`profile_path`/`avatar`/`images` 任一非空），搜索准入看 TMDB 专属 `profile_path`，
-  /// 而卡片渲染只看 `imageURLs.profile`。三者对同一 Person 可能得出不同结论
-  /// （TMDB 空 `images`、豆瓣默认头像、Bangumi 仅 `large`），于是出现「有头像的人排到无头像人后面」
-  /// 与「有头像的人被排除出最佳结果」。这里收敛为单一事实来源。
-  @MainActor var hasUsableProfileImage: Bool {
-    imageURLs.profile != nil
+  /// 人物排序和搜索准入使用与卡片相同的头像解析结果。
+  @MainActor func hasUsableProfileImage(using apiService: APIService) -> Bool {
+    imageURLs(using: apiService).profile != nil
   }
 
   enum CodingKeys: String, CodingKey {
@@ -2958,8 +2942,6 @@ nonisolated struct SubscribeShare: Codable, Identifiable, Hashable {
   let episode_group: String?
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
-  @MainActor var imageURLs: ImageURLs { imageURLs(using: .shared) }
-
   @MainActor func imageURLs(using apiService: APIService) -> ImageURLs {
     ImageURLs(poster: apiService.getSubscribePosterImageUrl(poster: poster))
   }

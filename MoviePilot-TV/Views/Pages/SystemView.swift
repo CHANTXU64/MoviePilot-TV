@@ -26,7 +26,7 @@ struct SystemView: View {
   @StateObject private var topShelfExplore: ExploreViewModel
   @StateObject private var exploreContentSources: ExploreViewModel
   @StateObject private var logViewerViewModel: LogViewerViewModel
-  @StateObject private var mediaSources = MediaSourceOptionsModel()
+  @StateObject private var mediaSources: MediaSourceOptionsModel
   @ObservedObject private var apiService: APIService
   private var memoryOptimization: MemoryOptimizationSettings
   @EnvironmentObject private var topShelfManager: TopShelfManager
@@ -54,16 +54,17 @@ struct SystemView: View {
 
   init(
     isSelected: Bool = true,
-    apiService: APIService = .shared,
+    apiService: APIService,
     initialPage: SystemSettingsPage = .root,
     pendingPage: Binding<SystemSettingsPage?> = .constant(nil)
   ) {
     self.isSelected = isSelected
     _pendingPage = pendingPage
     self.apiService = apiService
-    memoryOptimization = MemoryOptimizationSettings(apiService: apiService)
+    memoryOptimization = MemoryOptimizationSettings()
     _topShelfExplore = StateObject(wrappedValue: ExploreViewModel(apiService: apiService, sourcePolicy: .topShelf))
     _exploreContentSources = StateObject(wrappedValue: ExploreViewModel(apiService: apiService, sourcePolicy: .contentSettings))
+    _mediaSources = StateObject(wrappedValue: MediaSourceOptionsModel(apiService: apiService))
     _viewModel = StateObject(wrappedValue: SystemViewModel(apiService: apiService))
     _recommendViewModel = StateObject(wrappedValue: RecommendViewModel(selectShelf: false, apiService: apiService))
     _logViewerViewModel = StateObject(wrappedValue: LogViewerViewModel())
@@ -171,7 +172,7 @@ struct SystemView: View {
       consumePendingPage()
       presentUpdateNoticeIfNeeded()
     }
-    .onReceive(apiService.sessionManager.notifications(.imageNavigationPresentationWillReset)) { _ in
+    .onReceive(apiService.navigationResets) { _ in
       showAppInfo = false
       selectedDetail = nil
       updateNotice = nil
@@ -749,10 +750,10 @@ struct SystemView: View {
     ) { snapshot in
       Button("取消", role: .cancel) {}
       Button("撤回", role: .destructive) {
-        apiService.sessionManager.revokePlaintextConsent(for: snapshot)
+        viewModel.revokePlaintextConsent(for: snapshot)
       }
     } message: { _ in
-      if apiService.sessionManager.storageLocation == .userDefaults {
+      if viewModel.storageLocation == .userDefaults {
         Text("本机保存的明文密码将被删除，下次需重新登录。")
       } else {
         Text("钥匙串中的登录信息不受影响。")
@@ -1461,7 +1462,7 @@ struct SystemView: View {
 
   private func memoryOptimizationTitle(for mode: MemoryOptimizationMode) -> String {
     guard mode == .automatic else { return mode.title }
-    return "自动（\(memoryOptimization.automaticIsEnabled ? "开启" : "关闭")）"
+    return "自动（\(memoryOptimization.automaticIsEnabled(using: apiService) ? "开启" : "关闭")）"
   }
 
   private var versionRequirementValue: String {

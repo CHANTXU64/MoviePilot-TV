@@ -76,7 +76,7 @@ class TransferHistoryViewModel: ObservableObject {
   // 删除累计计数器：每累计满一页，回退一次分页游标。
   private var pendingDeletionShiftCount: Int = 0
 
-  init(apiService: APIService = .shared) {
+  init(apiService: APIService) {
     self.apiService = apiService
     // 使用局部变量 api 避免在初始化 dataManager 时捕获 self
     let pageSize = self.pageSize

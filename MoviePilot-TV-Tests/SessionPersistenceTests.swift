@@ -5,9 +5,8 @@ import XCTest
 @MainActor
 extension SystemSessionBehaviorTests {
   func testStoredSessionRevisionMismatchFailsClosed() {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let snapshot = APIServicePersistenceSnapshot.capture()
+    defer { snapshot.restore() }
     UserDefaults.standard.set(
       Data(#"{"revision":7,"storage":"userDefaults"}"#.utf8),
       forKey: "sessionMarker.v2"
@@ -25,9 +24,8 @@ extension SystemSessionBehaviorTests {
   }
 
   func testStoredSessionTombstoneBlocksLegacyCredentialResurrection() {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let snapshot = APIServicePersistenceSnapshot.capture()
+    defer { snapshot.restore() }
     UserDefaults.standard.set(
       Data(#"{"revision":9,"storage":"tombstone"}"#.utf8),
       forKey: "sessionMarker.v2"
@@ -45,9 +43,8 @@ extension SystemSessionBehaviorTests {
   }
 
   func testCorruptStoredSessionMarkerBlocksLegacyCredentialResurrection() {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let snapshot = APIServicePersistenceSnapshot.capture()
+    defer { snapshot.restore() }
     UserDefaults.standard.set(Data("not-json".utf8), forKey: "sessionMarker.v2")
     UserDefaults.standard.set("legacy-token", forKey: "accessToken")
     persistStoredCurrentUserJSON(
@@ -62,9 +59,8 @@ extension SystemSessionBehaviorTests {
   }
 
   func testLegacySessionMigrationClearsLegacyCredentialsAndCannotResurrect() {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let snapshot = APIServicePersistenceSnapshot.capture()
+    defer { snapshot.restore() }
 
     UserDefaults.standard.removeObject(forKey: "sessionMarker.v2")
     UserDefaults.standard.removeObject(forKey: "sessionRecord.v2")
@@ -100,9 +96,8 @@ extension SystemSessionBehaviorTests {
   }
 
   func testLegacyTokenWithoutStoredServerURLRequiresPrefilledReauthentication() {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let snapshot = APIServicePersistenceSnapshot.capture()
+    defer { snapshot.restore() }
 
     UserDefaults.standard.removeObject(forKey: "sessionMarker.v2")
     UserDefaults.standard.removeObject(forKey: "sessionRecord.v2")
@@ -131,9 +126,8 @@ extension SystemSessionBehaviorTests {
   }
 
   func testLegacyPlaintextLoginDraftMigratesToKeychain() {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let snapshot = APIServicePersistenceSnapshot.capture()
+    defer { snapshot.restore() }
 
     UserDefaults.standard.set(
       Data(#"{"revision":12,"storage":"tombstone"}"#.utf8),
@@ -161,9 +155,8 @@ extension SystemSessionBehaviorTests {
   }
 
   func testLoginDraftTombstoneBlocksStalePasswordCopies() {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let snapshot = APIServicePersistenceSnapshot.capture()
+    defer { snapshot.restore() }
 
     UserDefaults.standard.set(
       Data(#"{"revision":8,"storage":"tombstone"}"#.utf8),
@@ -184,9 +177,8 @@ extension SystemSessionBehaviorTests {
   }
 
   func testIsolatedTestingInstanceDoesNotLoadLeftoverLoginDraft() {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let snapshot = APIServicePersistenceSnapshot.capture()
+    defer { snapshot.restore() }
 
     UserDefaults.standard.set(
       Data(#"{"revision":12,"storage":"tombstone"}"#.utf8),
@@ -213,9 +205,8 @@ extension SystemSessionBehaviorTests {
   }
 
   func testIsolatedTestingSessionDoesNotPersistFixtureServerURL() {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let snapshot = APIServicePersistenceSnapshot.capture()
+    defer { snapshot.restore() }
 
     UserDefaults.standard.set("https://user-server.local/mp", forKey: "serverURL")
     let isolated = APIService.isolatedTestingInstance()
@@ -238,9 +229,8 @@ extension SystemSessionBehaviorTests {
   }
 
   func testReplaceSessionForTestingClearsInMemoryLoginDraftLoadedFromDefaults() {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let snapshot = APIServicePersistenceSnapshot.capture()
+    defer { snapshot.restore() }
 
     UserDefaults.standard.set(
       Data(#"{"revision":12,"storage":"tombstone"}"#.utf8),
@@ -267,9 +257,8 @@ extension SystemSessionBehaviorTests {
   }
 
   func testLegacyCredentialsWithoutTokenAreClearedInsteadOfReloggedIn() {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let snapshot = APIServicePersistenceSnapshot.capture()
+    defer { snapshot.restore() }
 
     UserDefaults.standard.removeObject(forKey: "sessionMarker.v2")
     UserDefaults.standard.removeObject(forKey: "sessionRecord.v2")
@@ -294,9 +283,8 @@ extension SystemSessionBehaviorTests {
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
 
     await SessionRefreshURLProtocol.stub.reset()
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let snapshot = APIServicePersistenceSnapshot.capture()
+    defer { snapshot.restore() }
     let service = APIService.testingInstance()
 
     _ = try await service.sessionManager.login(
@@ -315,48 +303,48 @@ extension SystemSessionBehaviorTests {
   }
 
   func testTokenOnlySessionFallsBackToPersistedSnapshotForProfilePreferences() {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let client = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: client)
+    defer { snapshot.restore(to: client) }
 
     clearCredential(account: "currentUser")
     persistStoredCurrentUserJSON(
       #"{"access_token":"snapshot-token","token_type":"bearer","super_user":false,"permissions":{"discovery":true},"user_id":99,"user_name":"snapshot-user","avatar":null}"#
     )
-    sharedService.replaceSessionForTesting(
+    client.replaceSessionForTesting(
       baseURL: "https://token-only.local",
       token: "snapshot-token",
       currentUser: nil
     )
 
-    XCTAssertNil(sharedService.currentUser)
-    XCTAssertEqual(sharedService.profileKey, "https://token-only.local|user:99")
+    XCTAssertNil(client.currentUser)
+    XCTAssertEqual(client.profileKey, "https://token-only.local|user:99")
 
     let preferenceKey = "defaultSearchSites_https://token-only.local|user:99"
     let oldValue = UserDefaults.standard.array(forKey: preferenceKey)
     defer { restoreUserDefaultsArray(oldValue, forKey: preferenceKey) }
-    let viewModel = SystemViewModel()
+    let viewModel = SystemViewModel(apiService: client)
     viewModel.defaultSearchSites = [3, 7]
     XCTAssertEqual(UserDefaults.standard.array(forKey: preferenceKey) as? [Int], [3, 7])
-    XCTAssertEqual(SystemViewModel().defaultSearchSites, [3, 7])
+    XCTAssertEqual(SystemViewModel(apiService: client).defaultSearchSites, [3, 7])
   }
 
   func testTokenOnlySessionRejectsSnapshotWithMismatchedToken() {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let client = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: client)
+    defer { snapshot.restore(to: client) }
 
     clearCredential(account: "currentUser")
     persistStoredCurrentUserJSON(
       #"{"access_token":"other-token","token_type":"bearer","super_user":false,"permissions":{"discovery":true},"user_id":98,"user_name":"other-user","avatar":null}"#
     )
-    sharedService.replaceSessionForTesting(
+    client.replaceSessionForTesting(
       baseURL: "https://token-only.local",
       token: "current-token",
       currentUser: nil
     )
 
-    XCTAssertNil(sharedService.currentUser)
-    XCTAssertNil(sharedService.profileKey)
+    XCTAssertNil(client.currentUser)
+    XCTAssertNil(client.profileKey)
   }
 }

@@ -4,17 +4,20 @@ import SwiftUI
 /// 「订阅」Tab：电影订阅、电视剧订阅两行。按下卡片编辑订阅，长按给详情、搜索、暂停/启用、重置和取消。
 @MainActor
 struct SubscriptionsView: View {
+  @ObservedObject private var apiService: APIService
   private let isSelected: Bool
   @StateObject private var viewModel: SubscriptionsViewModel
   @Environment(\.scenePhase) private var scenePhase
 
   @State private var selectedSubscribe: Subscribe?
-  @StateObject private var navigationCoordinator = ImageNavigationCoordinator()
+  @StateObject private var navigationCoordinator: ImageNavigationCoordinator
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
 
-  init(isSelected: Bool = true, viewModel: SubscriptionsViewModel? = nil) {
+  init(apiService: APIService, isSelected: Bool = true) {
+    self.apiService = apiService
+    _navigationCoordinator = StateObject(wrappedValue: ImageNavigationCoordinator(apiService: apiService))
     self.isSelected = isSelected
-    _viewModel = StateObject(wrappedValue: viewModel ?? SubscriptionsViewModel())
+    _viewModel = StateObject(wrappedValue: SubscriptionsViewModel(apiService: apiService))
   }
 
   var body: some View {
@@ -81,9 +84,9 @@ struct SubscriptionsView: View {
         }
       }
       // 编辑订阅 Sheet
-      .onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in selectedSubscribe = nil }
+      .onReceive(apiService.navigationResets) { _ in selectedSubscribe = nil }
       .sheet(item: $selectedSubscribe) { subscribe in
-        SubscribeSheet(subscribe: subscribe)
+        SubscribeSheet(apiService: apiService, subscribe: subscribe)
       }
       .navigationDestination(for: ImageNavigationEntry.self) { entry in
         ImageNavigationDestination(entry: entry)
@@ -141,7 +144,7 @@ struct SubscriptionsView: View {
         subscribe.navigationMediaInfo(),
         in: navigationCoordinator,
         sourceToken: sourceToken,
-        loadingPosterURL: subscribe.imageURLs.poster,
+        loadingPosterURL: subscribe.imageURLs(using: apiService).poster,
         sourcePosterSources: posterSources
       )
     }
@@ -151,7 +154,7 @@ struct SubscriptionsView: View {
   private func navigateToSourceDetail(for subscribe: Subscribe) {
     navigationCoordinator.push(
       subscribe.navigationMediaInfo(),
-      loadingPosterURL: subscribe.imageURLs.poster,
+      loadingPosterURL: subscribe.imageURLs(using: apiService).poster,
       sourcePosterSources: MediaDetailPlaceholderImage.subscribePosterSources(for: subscribe)
     )
   }
@@ -171,6 +174,7 @@ enum SubscribeFocusID {
 // MARK: - 子视图
 
 private struct SubscribeSectionView: View {
+  @EnvironmentObject private var apiService: APIService
   private var memoryOptimization = MemoryOptimizationSettings()
   let title: String
   let items: [Subscribe]
@@ -217,7 +221,7 @@ private struct SubscribeSectionView: View {
                     items.firstIndex(where: { SubscribeFocusID.value(for: $0.id) == id })
                   },
                   cardKind: .media,
-                  usesFocusWindow: memoryOptimization.isEnabled
+                  usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
                 ),
               viewModel: viewModel,
               trials: viewModel.episodeTrials,
@@ -287,7 +291,7 @@ private struct SubscribeItemView: View {
     let isCancellingTrial = trialState == .cancelling
     MediaCard(
       title: item.name,
-      posterUrl: item.imageURLs.poster,
+      posterUrl: item.imageURLs(using: apiService).poster,
       typeText: isEpisodeTrial ? "试看" : formatState(item.state),
       ratingText: nil,
       bottomLeftText: isCancellingTrial
@@ -320,7 +324,7 @@ private struct SubscribeItemView: View {
         actionMenu
       }
     }
-    .onReceive(SessionManager.shared.notifications(.imageNavigationPresentationWillReset)) { _ in
+    .onReceive(apiService.navigationResets) { _ in
       unsubscribeTarget = nil
       showsEpisodeTrialNotice = false
     }

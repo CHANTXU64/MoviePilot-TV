@@ -5,7 +5,7 @@ import SwiftUI
 /// 「推荐」「豆瓣推荐」「类似」三行只有标题和数据源不同，焦点、图片加载窗口和预载防抖都走这一份，
 /// 避免同一套逻辑抄三遍。行标题在第一行让位（`firstVisibleRow`）的规则也在这里统一处理。
 struct DetailMediaShelf: View {
-  private let apiService = APIService.shared
+  @EnvironmentObject private var apiService: APIService
   /// 行标题。
   let title: String
   /// 行标识，与 `MediaDetailView.firstVisibleRow` 比对，决定这一行是否显示自己那行标题。
@@ -133,7 +133,7 @@ struct DetailMediaShelf: View {
       itemCount: items.count,
       anchorIndex: anchorIndex,
       cardKind: .media,
-      usesFocusWindow: memoryOptimization.isEnabled
+      usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
     )
   }
 }

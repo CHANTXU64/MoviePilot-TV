@@ -78,12 +78,13 @@ class ContentViewModel: ObservableObject {
   private var isSceneActive = false
 
   init(
-    apiService: APIService = .shared,
+    manager: SessionManager,
     warningDefaults: UserDefaults = .standard,
     appVersion: String = AppVersionInfo.currentAppVersion(),
     compatibilityRegistry: BackendCompatibilityRegistry = .current
   ) {
-    self.sessionManager = apiService.sessionManager
+    self.sessionManager = manager
+    let apiService = manager.current
     self.warningDefaults = warningDefaults
     self.appVersion = appVersion
     self.compatibilityRegistry = compatibilityRegistry

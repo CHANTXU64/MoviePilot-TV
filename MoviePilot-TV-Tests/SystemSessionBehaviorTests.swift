@@ -117,7 +117,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
   }
 
   func testRefreshStoredSessionKeepsExistingSessionWhenStoredCredentialsAreMissing() async throws {
-    let service = APIService.shared
+    let service = APIService.isolatedTestingInstance()
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     let markerKey = "lastSessionRefreshAppVersion"
     let originalMarker = UserDefaults.standard.string(forKey: markerKey)
@@ -163,7 +163,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
   }
 
   func testRefreshStoredSessionKeepsActiveUserWithoutAccessibleFeature() async throws {
-    let service = APIService.shared
+    let service = APIService.isolatedTestingInstance()
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     let markerKey = "lastSessionRefreshAppVersion"
     let originalMarker = UserDefaults.standard.string(forKey: markerKey)
@@ -192,12 +192,12 @@ final class SystemSessionBehaviorTests: XCTestCase {
   func testRefreshStoredSessionKeepsStoredUserWithoutAccessibleFeatureWhenVersionAlreadyRefreshed()
     async throws
   {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
+    let client = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: client)
     let markerKey = "lastSessionRefreshAppVersion"
     let originalMarker = UserDefaults.standard.string(forKey: markerKey)
     defer {
-      snapshot.restore(to: sharedService)
+      snapshot.restore(to: client)
       restoreUserDefaultsString(originalMarker, forKey: markerKey)
     }
 
@@ -340,12 +340,12 @@ final class SystemSessionBehaviorTests: XCTestCase {
   }
 
   func testRefreshStoredSessionRestoresUserContextWhenVersionAlreadyRefreshed() async throws {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
+    let client = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: client)
     let markerKey = "lastSessionRefreshAppVersion"
     let originalMarker = UserDefaults.standard.string(forKey: markerKey)
     defer {
-      snapshot.restore(to: sharedService)
+      snapshot.restore(to: client)
       restoreUserDefaultsString(originalMarker, forKey: markerKey)
     }
 
@@ -370,12 +370,12 @@ final class SystemSessionBehaviorTests: XCTestCase {
   }
 
   func testRefreshStoredSessionRestoresUserContextFromTokenlessUnifiedRecord() async throws {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
+    let client = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: client)
     let markerKey = "lastSessionRefreshAppVersion"
     let originalMarker = UserDefaults.standard.string(forKey: markerKey)
     defer {
-      snapshot.restore(to: sharedService)
+      snapshot.restore(to: client)
       restoreUserDefaultsString(originalMarker, forKey: markerKey)
     }
 
@@ -438,7 +438,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
   }
 
   func testPersistedCurrentUserDefaultsFallbackDoesNotDuplicateAccessToken() {
-    let service = APIService.shared
+    let service = APIService.isolatedTestingInstance()
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -526,7 +526,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
   }
 
   func testAPIServiceLogoutClearsMediaPreloaderCache() async throws {
-    let service = APIService.shared
+    let service = APIService.isolatedTestingInstance()
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -592,7 +592,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
   }
 
   func testReloginReturnsWithoutMutatingStateWhenRefreshIsAlreadyRunning() async {
-    let viewModel = SystemViewModel()
+    let viewModel = SystemViewModel(apiService: APIService.isolatedTestingInstance())
     viewModel.isRefreshing = true
     let kept = CredentialRefreshOutcome.succeeded(finishedAt: Date(timeIntervalSince1970: 1_000))
     viewModel.refreshOutcome = kept
@@ -606,7 +606,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
   /// 成功态的文案随时间推进：刚刷完是「刚刚」，之后交给相对时间表达。
   /// 用固定时刻传入 `now`，不依赖真实时钟，避免用例随运行速度抖动。
   func testSuccessfulRefreshTextMovesFromJustNowToRelativeTime() {
-    let viewModel = SystemViewModel()
+    let viewModel = SystemViewModel(apiService: APIService.isolatedTestingInstance())
     let finishedAt = Date(timeIntervalSince1970: 1_000_000)
     viewModel.refreshOutcome = .succeeded(finishedAt: finishedAt)
 
@@ -623,7 +623,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
 
   /// 进行中这一行只显示转圈，不叠加上一次的结论文案。
   func testRefreshingHidesPreviousOutcomeText() {
-    let viewModel = SystemViewModel()
+    let viewModel = SystemViewModel(apiService: APIService.isolatedTestingInstance())
     viewModel.refreshOutcome = .failed(.unreachable)
     XCTAssertEqual(viewModel.refreshOutcomeText(at: Date()), "无法连接服务器 · 按下重试")
 
@@ -635,7 +635,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
   /// 行内文案必须按原因分流：不可重试的失败不能挂「按下重试」，
   /// 否则用户会照着提示反复按同一个按钮、永远得到同一个失败。
   func testOutcomeTextNeverOffersRetryForUnrecoverableFailures() {
-    let viewModel = SystemViewModel()
+    let viewModel = SystemViewModel(apiService: APIService.isolatedTestingInstance())
 
     for failure in [CredentialRefreshFailure.credentialsRejected, .mfaRequired, .noStoredCredentials,
       .sessionExpired] {
@@ -815,7 +815,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
     XCTAssertEqual(failure.reasonText, "5 分钟内不允许重复登录")
     XCTAssertEqual(failure.shortText, "5 分钟内不允许…")
 
-    let viewModel = SystemViewModel()
+    let viewModel = SystemViewModel(apiService: APIService.isolatedTestingInstance())
     viewModel.refreshOutcome = .failed(failure)
     XCTAssertEqual(viewModel.refreshOutcomeText(at: Date()), "5 分钟内不允许… · 按下重试")
   }

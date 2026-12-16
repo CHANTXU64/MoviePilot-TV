@@ -276,7 +276,7 @@ class MediaDetailViewModel: ObservableObject {
   init(
     detail: MediaInfo,
     routeMedia: MediaInfo? = nil,
-    apiService: APIService = .shared,
+    apiService: APIService,
     doubanLookups: (any DoubanDiscussionLookups)? = nil,
     libraryItemHint: MediaServerItemRef? = nil,
     libraryJumpSnapshot: LibraryJumpSnapshot? = nil,
@@ -1896,7 +1896,7 @@ class MediaDetailViewModel: ObservableObject {
 
     // 从完整详情中派生演职员数据，作为 API 加载前的快速初始显示
     let directors = fullDetail.resolvedDirectors
-    uniqueDirectors = StaffManager.processCrew(persons: directors)
+    uniqueDirectors = StaffManager.processCrew(persons: directors, apiService: apiService)
     heroTopStaff = StaffManager.getTopGroupedStaff(from: directors, count: 1)
     // F-050：**先去重、再取前四**，不要反过来。
     //

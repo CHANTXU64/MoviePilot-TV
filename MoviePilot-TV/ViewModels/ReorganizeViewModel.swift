@@ -383,7 +383,7 @@ class ReorganizeViewModel: ObservableObject {
     validateBeforeSubmit: (() async throws -> String?)? = nil,
     sourceSession: APIServiceSessionSnapshot? = nil,
     previewRequest: ((ReorganizeForm) async throws -> ManualTransferPreviewData)? = nil,
-    apiService: APIService = .shared
+    apiService: APIService
   ) {
     self.apiService = apiService
     self.sourceStorages = sourceStorages
