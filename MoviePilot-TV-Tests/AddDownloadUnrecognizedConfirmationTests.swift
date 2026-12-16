@@ -1,4 +1,7 @@
+import Combine
 import Foundation
+import SwiftUI
+import UIKit
 import XCTest
 
 @testable import MoviePilot_TV
@@ -10,19 +13,29 @@ private actor AddDownloadUnrecognizedStub {
 
   private var queuedResponses: [String] = []
   private var capturedBodies: [Data] = []
+  private var heldRequest: Int?
+  private var heldResponse: CheckedContinuation<Void, Never>?
 
-  func reset(responses: [String]) {
+  func reset(responses: [String], holdingRequest: Int? = nil) {
+    releaseResponse()
+    heldRequest = holdingRequest
     queuedResponses = responses
     capturedBodies.removeAll()
   }
 
-  func nextResponse() -> String {
-    guard !queuedResponses.isEmpty else { return #"{"success":true}"# }
-    return queuedResponses.removeFirst()
+  func response(for body: Data) async -> String {
+    capturedBodies.append(body)
+    let response = queuedResponses.isEmpty ? #"{"success":true}"# : queuedResponses.removeFirst()
+    if capturedBodies.count == heldRequest {
+      await withCheckedContinuation { heldResponse = $0 }
+    }
+    return response
   }
 
-  func capture(_ body: Data) {
-    capturedBodies.append(body)
+  func releaseResponse() {
+    heldResponse?.resume()
+    heldResponse = nil
+    heldRequest = nil
   }
 
   var bodyCount: Int {
@@ -51,10 +64,15 @@ private final class AddDownloadUnrecognizedURLProtocol: URLProtocol {
 
   override func startLoading() {
     let box = AddDownloadUnrecognizedURLProtocolClientBox(protocolInstance: self, client: client)
+    // 面板显示时还会加载设置，只有添加下载请求参与回放和计数。
+    if box.request.httpMethod == "GET" {
+      let directories = box.request.url?.path.hasSuffix("/Directories") == true
+      box.succeed(with: directories ? #"{"value":[]}"# : "[]")
+      return
+    }
     let body = Self.bodyData(from: box.request)
     loadingTask = Task {
-      await AddDownloadUnrecognizedStub.shared.capture(body)
-      let responseText = await AddDownloadUnrecognizedStub.shared.nextResponse()
+      let responseText = await AddDownloadUnrecognizedStub.shared.response(for: body)
       guard !Task.isCancelled else { return }
       if responseText == Self.networkFailureResponse {
         box.failWithNetworkError()
@@ -116,6 +134,29 @@ private final class AddDownloadUnrecognizedURLProtocolClientBox: @unchecked Send
       protocolInstance,
       didFailWithError: NSError(
         domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet))
+  }
+}
+
+@MainActor
+private final class DownloadSheetPresentation: ObservableObject {
+  @Published var isPresented = false
+  weak var model: AddDownloadViewModel?
+}
+
+private struct DownloadSheetHost: View {
+  @ObservedObject var presentation: DownloadSheetPresentation
+  let apiService: APIService
+  let torrent: TorrentInfo
+
+  var body: some View {
+    Text("资源卡")
+      .sheet(isPresented: $presentation.isPresented) {
+        AddDownloadSheet(apiService: apiService) { service in
+          let model = AddDownloadViewModel(torrent: torrent, apiService: service)
+          presentation.model = model
+          return model
+        }
+      }
   }
 }
 
@@ -488,6 +529,101 @@ final class AddDownloadUnrecognizedConfirmationTests: XCTestCase {
     XCTAssertEqual(count, 2)
     let body = try await Self.topLevelBody(at: 1)
     XCTAssertEqual(body["allow_unrecognized"] as? Bool, true)
+  }
+
+  func testReopenedSheetSurvivesLateDownloadSuccess() async throws {
+    try await checkReopenedSheet(requiresConfirmation: false)
+  }
+
+  func testReopenedSheetSurvivesLateConfirmedDownloadSuccess() async throws {
+    try await checkReopenedSheet(requiresConfirmation: true)
+  }
+
+  private func checkReopenedSheet(requiresConfirmation: Bool) async throws {
+    let stub = AddDownloadUnrecognizedStub.shared
+    let responses = requiresConfirmation
+      ? [Self.requiresConfirmationResponse, Self.successResponse] : [Self.successResponse]
+    await stub.reset(responses: responses + responses, holdingRequest: responses.count)
+    let presentation = DownloadSheetPresentation()
+    let host = UIHostingController(rootView: DownloadSheetHost(
+      presentation: presentation, apiService: makeService(), torrent: Self.torrentFixture()))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+
+    func open() async throws -> AddDownloadViewModel {
+      presentation.isPresented = true
+      try await waitForSheet {
+        guard let sheet = host.presentedViewController, let model = presentation.model else { return false }
+        return sheet.viewIfLoaded?.window != nil && sheet.transitionCoordinator == nil
+          && !sheet.isBeingPresented && !model.isLoading
+      }
+      let model = try XCTUnwrap(presentation.model)
+      XCTAssertNil(model.loadErrorMessage)
+      return model
+    }
+
+    func submit(_ model: AddDownloadViewModel) async throws -> Task<Void, Never> {
+      if !requiresConfirmation { return Task { await model.addDownload() } }
+      await model.addDownload()
+      XCTAssertTrue(model.isShowingUnrecognizedConfirmation)
+      try await waitForSheet {
+        guard let alert = host.presentedViewController?.presentedViewController else { return false }
+        return !alert.isBeingPresented && alert.transitionCoordinator == nil
+      }
+      return try XCTUnwrap(model.confirmUnrecognizedDownload())
+    }
+
+    let original = try await open()
+    let pending = try await submit(original)
+    try await waitForSheet {
+      let count = await stub.bodyCount
+      return count == responses.count && host.presentedViewController?.presentedViewController == nil
+    }
+    presentation.isPresented = false
+    try await waitForSheet { host.presentedViewController == nil }
+    let reopened = try await open()
+    XCTAssertFalse(original === reopened)
+    reopened.selectedDirectory = "/library/new"
+    let controller = try XCTUnwrap(host.presentedViewController)
+
+    // 同一资源的第二次呈现已完成，才让第一次提交成功。
+    await stub.releaseResponse()
+    await pending.value
+    XCTAssertFalse(original.isSubmitting)
+    XCTAssertNil(original.errorMessage)
+    XCTAssertNil(original.onSuccess)
+    XCTAssertTrue(presentation.isPresented)
+    XCTAssertTrue(host.presentedViewController === controller)
+    XCTAssertFalse(controller.isBeingDismissed)
+    XCTAssertEqual(reopened.selectedDirectory, "/library/new")
+
+    // 新面板自身提交成功仍应自动关闭，而且使用新草稿。
+    let current = try await submit(reopened)
+    await current.value
+    try await waitForSheet { !presentation.isPresented && host.presentedViewController == nil }
+    let count = await stub.bodyCount
+    XCTAssertEqual(count, responses.count * 2)
+    let body = try await Self.topLevelBody(at: count - 1)
+    XCTAssertEqual(body["save_path"] as? String, "/library/new")
+    XCTAssertEqual(body["allow_unrecognized"] as? Bool, requiresConfirmation ? true : nil)
+  }
+
+  private func waitForSheet(line: UInt = #line, _ ready: () async -> Bool) async throws {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+    while ContinuousClock.now < deadline {
+      if await ready() { return }
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    XCTFail("等待下载面板状态变化超时", line: line)
+    throw CancellationError()
   }
 
   // MARK: - 夹具

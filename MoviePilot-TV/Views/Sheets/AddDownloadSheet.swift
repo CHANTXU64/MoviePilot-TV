@@ -7,34 +7,53 @@ import SwiftUI
 /// 关闭交给 Menu 键，不放「取消」按钮。
 /// 不放导航栈：tvOS 26 起 sheet 按内容宽高显示；tvOS 18 的 sheet 是全屏，内容居中。
 struct AddDownloadSheet: View {
-  @ObservedObject private var apiService = APIService.shared
+  @Environment(\.dismiss) private var dismiss
+  @ObservedObject private var apiService: APIService
   @StateObject private var viewModel: AddDownloadViewModel
-  @StateObject private var sources = MediaSourceOptionsModel()
+  @StateObject private var sources: MediaSourceOptionsModel
   @FocusState private var isConfirmFocused: Bool
   /// 资源识别结果，只用于展示副标题和季集，与资源卡取值一致。
   private let meta: MetaInfo?
 
+  init(torrent: TorrentInfo, media: MediaInfo? = nil, meta: MetaInfo? = nil) {
+    self.init(apiService: .shared, meta: meta) {
+      AddDownloadViewModel(torrent: torrent, media: media, apiService: $0)
+    }
+  }
+
   init(
-    torrent: TorrentInfo, media: MediaInfo? = nil, meta: MetaInfo? = nil,
-    onSuccess: (() -> Void)? = nil
+    apiService: APIService, meta: MetaInfo? = nil,
+    makeViewModel: @escaping (APIService) -> AddDownloadViewModel
   ) {
     self.meta = meta
-    _viewModel = StateObject(
-      wrappedValue: AddDownloadViewModel(torrent: torrent, media: media, onSuccess: onSuccess)
-    )
+    self.apiService = apiService
+    _viewModel = StateObject(wrappedValue: makeViewModel(apiService))
+    _sources = StateObject(wrappedValue: MediaSourceOptionsModel(apiService: apiService))
   }
 
   var body: some View {
     // 不单独显示加载页：系统 sheet 换尺寸没有动画，加载页和面板来回切会闪。
     // 一打开就是最终尺寸的面板，加载中只让「下载」显示「加载中」。
     panel
+    // 下载可能在面板关闭后才完成。成功回调只在发起下载的面板显示期间有效。
+    .onAppear { viewModel.onSuccess = { [dismiss] in dismiss() } }
+    .onDisappear { viewModel.onSuccess = nil }
     .task {
       await viewModel.loadData()
     }
     .task { await sources.load() }
     .cancelOnExternalNavigation()
     .alert(
-      "无法识别媒体信息", isPresented: $viewModel.isShowingUnrecognizedConfirmation
+      "无法识别媒体信息",
+      isPresented: Binding(
+        get: { viewModel.isShowingUnrecognizedConfirmation },
+        set: { presented in
+          // 按钮已收起弹窗时，系统仍会写回 false，避免在视图更新期间重复发布。
+          if presented != viewModel.isShowingUnrecognizedConfirmation {
+            viewModel.isShowingUnrecognizedConfirmation = presented
+          }
+        }
+      )
     ) {
       Button("取消", role: .cancel) {
         viewModel.cancelUnrecognizedDownload()
