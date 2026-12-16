@@ -212,6 +212,10 @@ final class SubtitleSearchSession: ObservableObject, PageImageStackObserver {
         self?.state = .completed
       } catch is CancellationError {
         if runs.isCurrent(run) { self?.state = .interrupted }
+      } catch let failure as AuthenticationRecoveryFailure {
+        // 认证恢复没完成：这一轮字幕搜索到此结束，不再降级重搜。
+        guard runs.isCurrent(run) else { return }
+        self?.finish(collector, failure: failure)
       } catch let failure as SubtitleSearchFailure {
         guard runs.isCurrent(run) else { return }
         self?.finish(collector, failure: failure)

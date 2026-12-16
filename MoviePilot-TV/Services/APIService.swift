@@ -1382,6 +1382,8 @@ class APIService: ObservableObject {
       case .rejected:
         break
       case .unavailable(let error):
+        // 调用方已取消（离页、切号候选登录接管）：原样抛取消，不能让调用方把取消包装成恢复失败。
+        if error is CancellationError { throw CancellationError() }
         // 无法完成权威校验时保持原会话；网络或服务恢复后可以重试，跳转拒绝则不再自动重试。
         handleAutomaticSessionRecoveryFailure(
           error, forEpoch: lease.epoch, countsAsAmbiguousChallenge: true)
@@ -3469,7 +3471,8 @@ class APIService: ObservableObject {
           case .endpointRejected(let statusCode, let message):
             throw APIError.authenticationChallenge(statusCode: statusCode, message: message)
           case .unresolved(let error):
-            throw error
+            // 恢复没完成：标记出来，搜索层据此结束本轮搜索，不再降级重搜同一个 401。
+            throw AuthenticationRecoveryFailure(message: error.localizedDescription)
           case .sessionReplaced:
             // 会话已重登或转为重新登录，本次流不再交付事件。
             throw CancellationError()

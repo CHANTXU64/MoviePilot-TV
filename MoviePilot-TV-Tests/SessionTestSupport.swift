@@ -402,6 +402,8 @@ actor SessionRefreshURLProtocolStub {
   private var unauthorizedStatusCode = 401
   private var currentUserFailureStatusCode: Int?
   private var currentUserFailureJSON = #"{"detail":"token校验不通过"}"#
+  private var holdCurrentUserResponse = false
+  private var currentUserWaiters: [CheckedContinuation<Void, Never>] = []
 
   func reset() {
     requests.removeAll()
@@ -421,6 +423,9 @@ actor SessionRefreshURLProtocolStub {
     unauthorizedStatusCode = 401
     currentUserFailureStatusCode = nil
     currentUserFailureJSON = #"{"detail":"token校验不通过"}"#
+    holdCurrentUserResponse = false
+    currentUserWaiters.forEach { $0.resume() }
+    currentUserWaiters.removeAll()
   }
 
   func setLoginFailure(
@@ -475,6 +480,17 @@ actor SessionRefreshURLProtocolStub {
     unauthorizedWaiters.removeAll()
   }
 
+  /// 只挂起下一次 `/user/current`：把探测卡在候选登录开始之前。
+  func setHoldCurrentUserResponses(_ enabled: Bool) {
+    holdCurrentUserResponse = enabled
+  }
+
+  func releaseCurrentUserResponses() {
+    holdCurrentUserResponse = false
+    currentUserWaiters.forEach { $0.resume() }
+    currentUserWaiters.removeAll()
+  }
+
   func waitForRequest(path: String) async {
     while !requests.contains(where: { $0.url?.path == path }) {
       await Task.yield()
@@ -515,6 +531,12 @@ actor SessionRefreshURLProtocolStub {
     {
       await withCheckedContinuation { continuation in
         unauthorizedWaiters.append(continuation)
+      }
+    }
+    if url.path == "/api/v1/user/current", holdCurrentUserResponse {
+      holdCurrentUserResponse = false
+      await withCheckedContinuation { continuation in
+        currentUserWaiters.append(continuation)
       }
     }
     if isLogin, let loginTransportErrorCode {

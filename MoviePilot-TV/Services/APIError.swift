@@ -54,6 +54,14 @@ extension APIError: LocalizedError {
   }
 }
 
+/// 开流失败且认证恢复没能收尾。这不是普通断流：搜索层不能靠降级重搜再打一次同一个 401。
+nonisolated struct AuthenticationRecoveryFailure: Error, LocalizedError, Sendable {
+  /// 沿用底层失败原因，用户看到的文字不变。
+  let message: String
+
+  var errorDescription: String? { message }
+}
+
 /// MoviePilot 和媒体服务器的跳转错误都保留原始拒绝原因和写入结果。
 nonisolated struct RedirectFailure: Equatable, Sendable {
   let reason: RedirectRefusal

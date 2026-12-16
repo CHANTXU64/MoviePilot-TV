@@ -291,10 +291,9 @@ extension SystemSessionBehaviorTests {
       for try await _ in service.searchTitleStream(keyword: "a", sites: nil) {
         XCTFail("认证失败不能交付事件")
       }
-      XCTFail("Expected the probe's authentication challenge")
-    } catch APIError.authenticationChallenge(let statusCode, let message) {
-      XCTAssertEqual(statusCode, 401)
-      XCTAssertEqual(message, "boom", "无定论的 401 要带回服务端文案，不能退化成状态码")
+      XCTFail("Expected the recovery failure")
+    } catch let failure as AuthenticationRecoveryFailure {
+      XCTAssertEqual(failure.message, "boom", "无定论的 401 要带回服务端文案，不能退化成状态码")
     } catch {
       XCTFail("Unexpected error: \(error)")
     }
@@ -304,6 +303,96 @@ extension SystemSessionBehaviorTests {
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1)
     XCTAssertFalse(paths.contains("/api/v1/login/access-token"), "无定论不能直接重登")
+  }
+
+  /// 探测被并发候选登录打断时仍是取消：搜索页不能因为恢复失败包装而显示系统取消文案。
+  func testSearchStreamCancellationDuringProbeStaysCancellation() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
+
+    await SessionRefreshURLProtocol.stub.reset()
+    await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/search/title")
+    // 探测收到非定论 401；这一次响应先挂住，等候选登录在途再放行。
+    await SessionRefreshURLProtocol.stub.setCurrentUserFailure(
+      statusCode: 401, json: #"{"detail":"unauthorized"}"#)
+    await SessionRefreshURLProtocol.stub.setHoldCurrentUserResponses(true)
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    let user = sessionToken(userId: 1, accessToken: "stale-token", userName: "account-a")
+    service.replaceSessionForTesting(
+      baseURL: "https://session-refresh-tests.local",
+      token: user.access_token,
+      currentUser: user
+    )
+
+    let search = Task {
+      for try await _ in service.searchTitleStream(keyword: "a", sites: nil) {
+        XCTFail("认证失败不能交付事件")
+      }
+    }
+    // 探测已经发出并卡住，再让候选登录先进在途。
+    await SessionRefreshURLProtocol.stub.waitForRequest(path: "/api/v1/user/current")
+    await SessionRefreshURLProtocol.stub.setHoldLoginResponses(true)
+    let login = Task { try await service.login(username: "account-b", password: "test-password") }
+    await SessionRefreshURLProtocol.stub.waitForLoginRequest()
+
+    // 放行探测：它在候选登录在途时收到 401，由请求通道转成取消。
+    await SessionRefreshURLProtocol.stub.releaseCurrentUserResponses()
+
+    do {
+      try await search.value
+      XCTFail("Expected a cancellation")
+    } catch is CancellationError {
+    } catch {
+      XCTFail("并发候选登录引起的取消不能变成搜索错误: \(error)")
+    }
+
+    let paths = await SessionRefreshURLProtocol.stub.requestPaths()
+    XCTAssertEqual(
+      Array(paths.prefix(3)),
+      ["/api/v1/search/title/stream", "/api/v1/user/current", "/api/v1/login/access-token"],
+      "顺序必须是 开流失败 → 探测 → 候选登录"
+    )
+
+    await SessionRefreshURLProtocol.stub.releaseLoginResponses()
+    _ = try? await login.value
+  }
+
+  /// 登录被限流时，降级重搜不能把同一个 401 再打一遍：只允许一次探测和一次登录。
+  func testLegacyResourceSearchDoesNotFallBackAfterFailedAuthenticationRecovery() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
+
+    await SessionRefreshURLProtocol.stub.reset()
+    await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/search/title")
+    // 探测返回定论文案才会真的去登录；登录再被限流，恢复只能以「没完成」收尾。
+    await SessionRefreshURLProtocol.stub.setCurrentUserFailure(statusCode: 403)
+    await SessionRefreshURLProtocol.stub.setLoginFailure(
+      statusCode: 429,
+      json: #"{"detail":"请求过于频繁"}"#,
+      headers: ["Retry-After": "30"]
+    )
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    let user = sessionToken(userId: 1, accessToken: "stale-token", userName: "account-a")
+    service.replaceSessionForTesting(
+      baseURL: "https://session-refresh-tests.local",
+      token: user.access_token,
+      currentUser: user
+    )
+    service.setStoredCredentialsForTesting(username: "account-a", password: "password")
+
+    let viewModel = ResourceResultViewModel(keyword: "a", apiService: service)
+    await viewModel.search()
+    try await waitUntil { !viewModel.isLoading }
+
+    XCTAssertNotNil(viewModel.errorMessage, "认证恢复没完成要显示原因，不能静默收尾")
+    let paths = await SessionRefreshURLProtocol.stub.requestPaths()
+    XCTAssertEqual(
+      paths.filter { $0 == "/api/v1/login/access-token" }.count, 1, "降级重搜不能触发第二次登录")
+    XCTAssertFalse(paths.contains("/api/v1/search/title"), "恢复没完成时不能降级重搜")
   }
 
   /// 搜索流走的是资源 Cookie 鉴权，401 必须和普通请求一样先探测再重登，且不能自己重放搜索。

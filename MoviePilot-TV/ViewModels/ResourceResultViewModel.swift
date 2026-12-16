@@ -235,6 +235,10 @@ class ResourceResultViewModel: ObservableObject {
       } catch is CancellationError {
         // 候选登录在途或会话切换引起的取消不是搜索失败：不降级重搜，交给 defer 收尾。
         cancelledByAPI = true
+      } catch let failure as AuthenticationRecoveryFailure {
+        // 认证恢复没完成：这一轮搜索到此结束，不再降级重搜，否则会立刻再探测、再登录一次。
+        guard canContinue() else { return }
+        self?.errorMessage = failure.localizedDescription
       } catch {
         Logger.error("Search Stream error: \(error)")
         if canContinue() {
