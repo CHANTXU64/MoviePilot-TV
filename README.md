@@ -40,7 +40,6 @@
 - **Emby 应用内播放**需要 MoviePilot **v3.2.6 或更高版本**和 MoviePilot 管理员账号，并在 MoviePilot 中配置 Apple TV 能访问的 Emby 服务器。
 - **兼容原则**: TV 端以 MoviePilot Web 前端和 MoviePilot 后端当前行为为准，通常不会额外兜底修复。
 - **账号登录**: **不支持**已开启双因素认证 (MFA/2FA) 的账号，请在关闭双因素认证后再登录。
-- **密码安全**: 请勿将 MoviePilot 密码与其他服务的密码设为相同值。Apple 钥匙串不可用时，本 App 会自动降级为**明文持久化密码**；即使 Apple TV 环境相对封闭，仍存在密码泄露风险。
 
 ## 安装指南
 

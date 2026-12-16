@@ -54,6 +54,7 @@ enum LoginDraftReason: String, Codable, Equatable {
   case mfaUnsupported
   case missingCredentials
   case missingServerURL
+  case sessionNotSaved
 }
 
 struct LoginDraft: Codable, Equatable {
@@ -61,15 +62,24 @@ struct LoginDraft: Codable, Equatable {
   let username: String
   let password: String?
   let reason: LoginDraftReason
+
+  var withoutPassword: LoginDraft {
+    LoginDraft(serverURL: serverURL, username: username, password: nil, reason: reason)
+  }
 }
 
 // MARK: - 存取
 
+protocol SessionKeychain {
+  func save(_ value: String, service: String, account: String) -> Bool
+  func read(service: String, account: String) -> String?
+  func delete(service: String, account: String) -> Bool
+}
+
+extension KeychainHelper: SessionKeychain {}
+
 /// 会话记录、标记、登录草稿和旧格式迁移的唯一读写入口。
-///
-/// `SessionManager` 决定写什么、什么时候写；这里只按既有键名和回退顺序落盘：
-/// 钥匙串优先，写不进才写明文，并把实际位置写进标记，读取只认标记指向的那一份。
-/// 键名、记录格式和回退顺序都属于兼容边界，改动会影响升级后的恢复行为。
+/// 读取只认标记指向的那一份。钥匙串写入失败后的保存方式由 SessionManager 决定。
 final class SessionStore {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
@@ -87,7 +97,24 @@ final class SessionStore {
   /// 新格式标记引入前，各类凭据分别写在独立的钥匙串项里。
   private static let legacyCredentialAccounts = ["accessToken", "currentUser", "username", "password"]
 
-  private var defaults: UserDefaults { .standard }
+  private static let consentKey = "sessionPlaintextConsent.v1"
+  private let defaults: UserDefaults
+  private let keychain: any SessionKeychain
+
+  init(defaults: UserDefaults = .standard, keychain: any SessionKeychain = KeychainHelper.shared) {
+    self.defaults = defaults
+    self.keychain = keychain
+  }
+
+  var plaintextConsents: Set<PlaintextConsentScope> {
+    get {
+      guard let data = defaults.data(forKey: Self.consentKey) else { return [] }
+      return (try? JSONDecoder().decode(Set<PlaintextConsentScope>.self, from: data)) ?? []
+    }
+    set {
+      defaults.set(try? JSONEncoder().encode(newValue), forKey: Self.consentKey)
+    }
+  }
 
   // MARK: 启动恢复
 
@@ -95,16 +122,24 @@ final class SessionStore {
     let storedBaseURL = Self.normalizedBaseURL(defaults.string(forKey: Self.serverURLKey))
     let fallbackBaseURL = storedBaseURL ?? Self.defaultBaseURL
     let persistedLoginDraft = loadLoginDraft()
+    if hasMarker {
+      for account in Self.legacyCredentialAccounts { defaults.removeObject(forKey: account) }
+    }
     if let marker = loadMarker() {
-      return restoreInitialSession(
+      let restored = restoreInitialSession(
         from: marker,
         fallbackBaseURL: fallbackBaseURL,
         loginDraft: persistedLoginDraft
       )
+      if restored.storage != .userDefaults {
+        defaults.removeObject(forKey: Self.sessionRecordAccount)
+      }
+      return restored
     }
 
+    defaults.removeObject(forKey: Self.sessionRecordAccount)
     // 新格式标记存在但无法解码时必须失败关闭，不能退回旧字段复活已退出的账号。
-    if defaults.object(forKey: Self.sessionMarkerKey) != nil {
+    if hasMarker {
       return loggedOutInitialSession(baseURL: fallbackBaseURL, loginDraft: persistedLoginDraft)
     }
 
@@ -162,10 +197,10 @@ final class SessionStore {
     fallbackBaseURL: String,
     persistedLoginDraft: LoginDraft?
   ) -> InitialSession {
-    let legacyUsername = KeychainHelper.shared.read(
+    let legacyUsername = keychain.read(
       service: Self.keychainService, account: "username")
       ?? defaults.string(forKey: "username")
-    let legacyPassword = KeychainHelper.shared.read(
+    let legacyPassword = keychain.read(
       service: Self.keychainService, account: "password")
       ?? defaults.string(forKey: "password")
     guard let legacyToken = storedAccessToken, !legacyToken.isEmpty else {
@@ -179,9 +214,9 @@ final class SessionStore {
         password: legacyPassword,
         reason: .missingServerURL
       )
-      _ = saveLoginDraft(draft)
+      let savedDraft = saveLoginDraft(draft)
       clearStoredSessionCredentials()
-      return loggedOutInitialSession(baseURL: fallbackBaseURL, loginDraft: draft)
+      return loggedOutInitialSession(baseURL: fallbackBaseURL, loginDraft: savedDraft)
     }
 
     let legacyUser: Token?
@@ -259,7 +294,7 @@ final class SessionStore {
     return try? JSONDecoder().decode(StoredSessionMarker.self, from: data)
   }
 
-  func saveMarker(_ marker: StoredSessionMarker) {
+  private func saveMarker(_ marker: StoredSessionMarker) {
     guard let data = try? JSONEncoder().encode(marker) else { return }
     defaults.set(data, forKey: Self.sessionMarkerKey)
   }
@@ -268,7 +303,7 @@ final class SessionStore {
     let json: String?
     switch storage {
     case .keychain:
-      json = KeychainHelper.shared.read(
+      json = keychain.read(
         service: Self.keychainService, account: Self.sessionRecordAccount)
     case .userDefaults:
       json = defaults.string(forKey: Self.sessionRecordAccount)
@@ -279,41 +314,38 @@ final class SessionStore {
     return try? JSONDecoder().decode(StoredSessionRecord.self, from: data)
   }
 
-  /// 按钥匙串优先、明文回退的顺序写整条记录，并同步标记。返回实际落点。
-  @discardableResult
-  func saveRecord(_ record: StoredSessionRecord) -> StoredSessionMarker.Storage {
-    guard let data = try? JSONEncoder().encode(record),
-      let json = String(data: data, encoding: .utf8)
-    else {
-      return .tombstone
-    }
-
-    let storage: StoredSessionMarker.Storage
-    if KeychainHelper.shared.save(
-      json,
-      service: Self.keychainService,
-      account: Self.sessionRecordAccount
-    ) {
-      storage = .keychain
-      defaults.removeObject(forKey: Self.sessionRecordAccount)
-    } else {
-      storage = .userDefaults
-      defaults.set(json, forKey: Self.sessionRecordAccount)
-    }
-    saveMarker(StoredSessionMarker(revision: record.revision, storage: storage))
+  /// 无论新记录最终写到哪里，先让旧记录失效，包括删除失败的钥匙串项。
+  func invalidateRecord(revision: UInt64) {
+    saveMarker(StoredSessionMarker(revision: revision, storage: .tombstone))
+    defaults.removeObject(forKey: Self.sessionRecordAccount)
     clearStoredSessionCredentials()
-    return storage
   }
 
-  func clearRecordAndLegacyCredentials() {
-    if !KeychainHelper.shared.delete(
+  func saveRecordInKeychain(_ record: StoredSessionRecord) -> Bool {
+    guard let data = try? JSONEncoder().encode(record),
+      keychain.save(
+        String(decoding: data, as: UTF8.self),
+        service: Self.keychainService,
+        account: Self.sessionRecordAccount)
+    else { return false }
+    saveMarker(StoredSessionMarker(revision: record.revision, storage: .keychain))
+    return true
+  }
+
+  func savePlaintextRecord(_ record: StoredSessionRecord) -> Bool {
+    guard let data = try? JSONEncoder().encode(record) else { return false }
+    defaults.set(String(decoding: data, as: UTF8.self), forKey: Self.sessionRecordAccount)
+    saveMarker(StoredSessionMarker(revision: record.revision, storage: .userDefaults))
+    return true
+  }
+
+  func deleteKeychainRecord() {
+    if !keychain.delete(
       service: Self.keychainService,
       account: Self.sessionRecordAccount
     ) {
       Logger.warning("Failed to delete keychain item for account: \(Self.sessionRecordAccount)")
     }
-    defaults.removeObject(forKey: Self.sessionRecordAccount)
-    clearStoredSessionCredentials()
   }
 
   // MARK: 已保存用户
@@ -347,7 +379,7 @@ final class SessionStore {
 
   func loadStoredCurrentUser() -> Token? {
     guard
-      let json = KeychainHelper.shared.read(
+      let json = keychain.read(
         service: Self.keychainService, account: Self.currentUserAccount)
         ?? defaults.string(forKey: Self.currentUserAccount),
       let data = json.data(using: .utf8)
@@ -358,14 +390,14 @@ final class SessionStore {
   }
 
   var storedAccessToken: String? {
-    KeychainHelper.shared.read(
+    keychain.read(
       service: Self.keychainService, account: Self.accessTokenAccount)
       ?? defaults.string(forKey: Self.accessTokenAccount)
   }
 
   private func clearStoredSessionCredentials() {
     for account in Self.legacyCredentialAccounts {
-      if !KeychainHelper.shared.delete(service: Self.keychainService, account: account) {
+      if !keychain.delete(service: Self.keychainService, account: account) {
         Logger.warning("Failed to delete keychain item for account: \(account)")
       }
       defaults.removeObject(forKey: account)
@@ -374,64 +406,70 @@ final class SessionStore {
 
   // MARK: 登录草稿
 
-  func loadLoginDraft() -> LoginDraft? {
-    if let marker = loadLoginDraftMarker() {
-      let json: String?
+  private func loadLoginDraft() -> LoginDraft? {
+    let json: String?
+    let marker = loadLoginDraftMarker()
+    if let marker {
       switch marker.storage {
       case .keychain:
-        json = KeychainHelper.shared.read(
-          service: Self.keychainService, account: Self.loginDraftAccount)
+        defaults.removeObject(forKey: Self.loginDraftAccount)
+        return decodeLoginDraft(keychain.read(
+          service: Self.keychainService, account: Self.loginDraftAccount))
       case .userDefaults:
         json = defaults.string(forKey: Self.loginDraftAccount)
       case .tombstone:
-        json = nil
+        defaults.removeObject(forKey: Self.loginDraftAccount)
+        return nil
       }
-      return decodeLoginDraft(json)
+    } else {
+      // 只有完全没有标记时，才允许按旧版顺序迁移草稿。
+      guard defaults.object(forKey: Self.loginDraftMarkerKey) == nil else {
+        defaults.removeObject(forKey: Self.loginDraftAccount)
+        return nil
+      }
+      json = defaults.string(forKey: Self.loginDraftAccount)
+        ?? keychain.read(service: Self.keychainService, account: Self.loginDraftAccount)
     }
 
-    // 标记存在但损坏时失败关闭，避免重新加载已失去权威性的旧密码副本。
-    guard defaults.object(forKey: Self.loginDraftMarkerKey) == nil else { return nil }
-
-    // 兼容标记引入前的草稿；旧实现中 UserDefaults 是 Keychain 失败后的新副本。
-    guard let legacyDraft = decodeLoginDraft(
-      defaults.string(forKey: Self.loginDraftAccount)
-        ?? KeychainHelper.shared.read(
-          service: Self.keychainService, account: Self.loginDraftAccount)
-    ) else {
+    guard let draft = decodeLoginDraft(json) else {
+      // 清理损坏的无标记草稿时，防止下次启动重新读出更旧的钥匙串密码。
+      if json != nil { clearLoginDraft() }
       return nil
     }
-    _ = saveLoginDraft(legacyDraft)
-    return legacyDraft
+    // 旧版明文草稿只能迁入钥匙串，迁不进去时只保留预填信息。
+    if draft.password != nil || marker == nil {
+      return saveLoginDraft(draft)
+    }
+    return draft
   }
 
   @discardableResult
-  func saveLoginDraft(_ draft: LoginDraft) -> Bool {
-    guard
-      let data = try? JSONEncoder().encode(draft),
-      let json = String(data: data, encoding: .utf8)
-    else {
-      return false
-    }
+  func saveLoginDraft(_ draft: LoginDraft) -> LoginDraft {
     let revision = nextLoginDraftRevision()
     saveLoginDraftMarker(StoredSessionMarker(revision: revision, storage: .tombstone))
-    if KeychainHelper.shared.save(
-      json,
-      service: Self.keychainService,
-      account: Self.loginDraftAccount
-    ) {
-      defaults.removeObject(forKey: Self.loginDraftAccount)
+    defaults.removeObject(forKey: Self.loginDraftAccount)
+    if draft.password != nil, let data = try? JSONEncoder().encode(draft),
+      keychain.save(
+        String(decoding: data, as: UTF8.self),
+        service: Self.keychainService,
+        account: Self.loginDraftAccount)
+    {
       saveLoginDraftMarker(StoredSessionMarker(revision: revision, storage: .keychain))
-      return true
+      return draft
     }
-    defaults.set(json, forKey: Self.loginDraftAccount)
-    saveLoginDraftMarker(StoredSessionMarker(revision: revision, storage: .userDefaults))
-    return true
+    _ = keychain.delete(service: Self.keychainService, account: Self.loginDraftAccount)
+    let prefill = draft.withoutPassword
+    if let data = try? JSONEncoder().encode(prefill) {
+      defaults.set(String(decoding: data, as: UTF8.self), forKey: Self.loginDraftAccount)
+      saveLoginDraftMarker(StoredSessionMarker(revision: revision, storage: .userDefaults))
+    }
+    return prefill
   }
 
   func clearLoginDraft() {
     let revision = nextLoginDraftRevision()
     saveLoginDraftMarker(StoredSessionMarker(revision: revision, storage: .tombstone))
-    _ = KeychainHelper.shared.delete(
+    _ = keychain.delete(
       service: Self.keychainService, account: Self.loginDraftAccount)
     defaults.removeObject(forKey: Self.loginDraftAccount)
   }

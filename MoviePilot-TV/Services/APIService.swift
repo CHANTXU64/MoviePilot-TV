@@ -368,10 +368,6 @@ class APIService: ObservableObject {
     return "\(baseURL)|user:\(userId)"
   }
 
-  var isSessionStoredInKeychain: Bool? {
-    sessionManager.isSessionStoredInKeychain
-  }
-
   @Published var settings: GlobalSettings? {
     didSet {
       let useCacheSetting = settings?.GLOBAL_IMAGE_CACHE?.value == true

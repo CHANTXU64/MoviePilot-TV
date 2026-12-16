@@ -248,14 +248,16 @@ class SystemViewModel: ObservableObject {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  enum StorageMechanism {
-    case keychain
-    case userDefaults
-    case none
+  var storageDescription: String {
+    guard apiService.isLoggedIn else { return "未登录" }
+    switch apiService.sessionManager.storageLocation {
+    case .keychain: return "钥匙串保存"
+    case .userDefaults: return "明文保存"
+    case .tombstone: return "仅本次登录有效"
+    }
   }
 
-  @Published var storageMechanism: StorageMechanism = .none
-  @Published var storageDescription: String = "正在检查…"
+  var plaintextPermission: PlaintextPermission { apiService.sessionManager.plaintextPermission }
 
   @Published var isRefreshing: Bool = false
 
@@ -672,14 +674,12 @@ class SystemViewModel: ObservableObject {
     // 先记下进入设置页时的会话代际，随后 `$session` 的首次回调才不会把“当前会话”误判成变化。
     lastSessionEpoch = apiService.session.epoch
     reloadTrackSettings()
-    checkKeychainStatus()
     siteFilter.objectWillChange
       .sink { [weak self] in self?.objectWillChange.send() }
       .store(in: &cancellables)
-    apiService.sessionManager.$session
-      .sink { [weak self] session in
-        self?.updateStorageStatus(for: session)
-      }
+    // 同意或撤回只改变本机的保存状态，不会切换会话。
+    apiService.sessionManager.objectWillChange
+      .sink { [weak self] in self?.objectWillChange.send() }
       .store(in: &cancellables)
 
     // 会话代际一变（登出、切账号、同账号自动续期），上一次手动刷新的结论就不再描述当前会话。
@@ -729,7 +729,6 @@ class SystemViewModel: ObservableObject {
       // 等连接信息的这段时间里登出或被再次续期，结论已经过期。
       guard canPublishRefreshOutcome(startedFrom: refreshedSession) else { return }
       refreshOutcome = .succeeded(finishedAt: Date())
-      checkKeychainStatus()
     } catch is CancellationError {
       // 刷新途中登出或被新会话取代：这次结果已经不描述任何会话，不能报成网络失败。
       refreshOutcome = nil
@@ -810,33 +809,6 @@ class SystemViewModel: ObservableObject {
 
   func logout() {
     apiService.logout()
-    checkKeychainStatus()
-  }
-
-  /// 检查凭证的实际存储方式 (Keychain 或降级的 UserDefaults)
-  func checkKeychainStatus() {
-    updateStorageStatus(for: apiService.session)
-  }
-
-  private func updateStorageStatus(for session: APIServiceSessionState) {
-    // 从单一事实来源 APIService 获取当前 App 生效的 token
-    guard let activeToken = session.token, !activeToken.isEmpty else {
-      // 如果没有生效的 token，则当前无任何凭证在使用
-      self.storageMechanism = .none
-      self.storageDescription = "未登录"
-      return
-    }
-
-    // 尝试从 Keychain 中读取 token
-    if apiService.isSessionStoredInKeychain == true {
-      self.storageMechanism = .keychain
-      self.storageDescription = "已登录（Apple 钥匙串安全存储）"
-    } else {
-      // 否则，虽然 App 已登录（有 activeToken），但凭证并非来自 Keychain，
-      // 这说明程序已降级到使用 UserDefaults。
-      self.storageMechanism = .userDefaults
-      self.storageDescription = "已登录（密码明文非安全存储）"
-    }
   }
 
   // MARK: - 系统信息加载

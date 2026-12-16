@@ -13,8 +13,7 @@ struct ContentView: View {
   }
 
   var body: some View {
-    let presentedBackendWarning = viewModel.backendVersionWarningPresentation
-    return ZStack {
+    ZStack {
       if viewModel.canPresentContent {
         MainContentView(viewModel: viewModel)
           .id(viewModel.sessionUIIdentity)
@@ -95,34 +94,7 @@ struct ContentView: View {
         }
       }
     ))
-    .alert(
-      presentedBackendWarning?.warning.title ?? "版本提示",
-      isPresented: Binding(
-        get: { viewModel.backendVersionWarning != nil },
-        set: {
-          if !$0, let presentation = presentedBackendWarning {
-            viewModel.acknowledgeBackendVersionWarning(presentation)
-          }
-        }),
-      presenting: presentedBackendWarning
-    ) { presentation in
-      Button("继续使用", role: .cancel) {
-        viewModel.acknowledgeBackendVersionWarning(presentation)
-      }
-    } message: { presentation in
-      Text(presentation.warning.message)
-    }
-    .alert(
-      viewModel.accountPermissionWarning?.title ?? "权限提示",
-      isPresented: Binding(
-        get: { viewModel.accountPermissionWarning != nil },
-        set: { if !$0, viewModel.accountPermissionWarning != nil { viewModel.accountPermissionWarning = nil } }),
-      presenting: viewModel.accountPermissionWarning
-    ) { _ in
-      Button("继续使用", role: .cancel) { viewModel.accountPermissionWarning = nil }
-    } message: { warning in
-      Text(warning.message)
-    }
+    .modifier(SessionAlerts(viewModel: viewModel))
     .withNotification()
   }
 
@@ -130,6 +102,86 @@ struct ContentView: View {
     topShelfManager.setSynchronizationDeferred(
       scenePhase != .active || viewModel.isPreparingStartupSession || viewModel.isOpeningTopShelf
     )
+  }
+}
+
+/// 登录成功可能同时产生保存、权限和版本提示。根视图一次只交给系统一个弹窗，
+/// 等前一个弹窗或其他页面的模态真正关闭后，再呈现仍属于当前会话的提示。
+struct SessionAlerts: ViewModifier {
+  @ObservedObject private var viewModel: ContentViewModel
+  @ObservedObject private var manager: SessionManager
+  @Environment(\.scenePhase) private var scenePhase
+  @State private var presented: Prompt?
+
+  init(viewModel: ContentViewModel) {
+    self.viewModel = viewModel
+    manager = viewModel.sessionManager
+  }
+
+  private enum Prompt: Equatable {
+    case consent(PlaintextConsentRequest)
+    case permission(AccountPermissionWarning)
+    case version(BackendVersionWarningPresentation)
+
+    var title: String {
+      switch self {
+      case .consent: "允许明文保存登录信息吗？"
+      case .permission(let warning): warning.title
+      case .version(let presentation): presentation.warning.title
+      }
+    }
+
+    var message: String {
+      switch self {
+      case .consent(let request):
+        let scope = request.isServerWide ? "此服务器上所有账号" : "当前账号"
+        return "钥匙串不可用。\(scope)的密码将以明文保存在本机，有泄露风险。若不保存，下次需重新登录。"
+      case .permission(let warning): return warning.message
+      case .version(let presentation): return presentation.warning.message
+      }
+    }
+  }
+
+  private var prompts: [Prompt] {
+    // 主屏入口等待根弹窗关闭才能入栈。只收起弹窗，登录信息的保存决定仍留在管理器中。
+    guard !viewModel.isOpeningTopShelf else { return [] }
+    // 启动校验可能改变账号或管理员身份。只有授权范围需要等这次校验结束。
+    let consent = viewModel.isPreparingStartupSession ? nil : manager.pendingPlaintextConsent
+    return [
+      consent.map(Prompt.consent),
+      viewModel.accountPermissionWarning.map(Prompt.permission),
+      viewModel.backendVersionWarningPresentation.map(Prompt.version),
+    ].compactMap { $0 }
+  }
+
+  func body(content: Content) -> some View {
+    content
+      .background(PresentationReadyAction(
+        isEnabled: scenePhase == .active && presented == nil && !prompts.isEmpty,
+        action: { presented = prompts.first }
+      ))
+      .onChange(of: prompts) { _, current in
+        if let presented, !current.contains(presented) { self.presented = nil }
+      }
+      .alert(
+        presented?.title ?? "",
+        isPresented: Binding(get: { presented != nil }, set: { if !$0 { presented = nil } }),
+        presenting: presented
+      ) { prompt in
+        switch prompt {
+        case .consent(let request):
+          Button("不保存", role: .cancel) { manager.respondToPlaintextConsent(request, allow: false) }
+          Button("明文保存", role: .destructive) { manager.respondToPlaintextConsent(request, allow: true) }
+        case .permission(let warning):
+          Button("继续使用", role: .cancel) {
+            if viewModel.accountPermissionWarning == warning { viewModel.accountPermissionWarning = nil }
+          }
+        case .version(let presentation):
+          Button("继续使用", role: .cancel) { viewModel.acknowledgeBackendVersionWarning(presentation) }
+        }
+      } message: { prompt in
+        Text(prompt.message)
+      }
   }
 }
 
