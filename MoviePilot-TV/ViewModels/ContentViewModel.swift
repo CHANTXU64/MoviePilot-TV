@@ -61,6 +61,7 @@ class ContentViewModel: ObservableObject {
   private let appVersion: String
   private let compatibilityRegistry: BackendCompatibilityRegistry
   private var cancellables = Set<AnyCancellable>()
+  /// 权限变化后仍可打开的主屏入口，等新导航栈就绪再续接。
   private var deferredRehandoffRoute: PendingTopShelfRoute?
   private var observedCredential: UUID?
   private var didPrepareStartup = false
@@ -135,9 +136,8 @@ class ContentViewModel: ObservableObject {
           if decision.disposition == .discard {
             self.dropTopShelfOpening(decision.rejection ?? .staleSession)
           } else if sessionChanged, self.isOpeningTopShelf {
-            // 账号没变、目标 Tab 还在，只是权限指纹变了：栈会整棵换掉。
-            // 换身份必须和换栈在同一次发布里完成——旧栈迟到的呈现/返回回调只认自己的 id，
-            // 这里同步换掉它们就立刻失效；入栈等会话赋值生效后由异步任务执行。
+            // 账号和目标 Tab 仍有效，权限变化却会让整个导航栈重建。
+            // 这里同步换掉入口 id，待新栈就绪再入栈，否则旧页面的回调可能先结束这次交接。
             if let renewed = PendingTopShelfRoute(payload: route.payload) {
               self.topShelfRoute = renewed
               self.deferredRehandoffRoute = renewed
@@ -151,6 +151,8 @@ class ContentViewModel: ObservableObject {
         if sessionChanged {
           self.recommendNavigation.retire()
           self.exploreNavigation.retire()
+          // sessions 在客户端安装完毕后发布。两个新栈必须绑定新作用域的预载器，
+          // 挂在旧作用域上的任务会随旧栈一起取消。
           self.recommendNavigation = ImageNavigationCoordinator(apiService: self.apiService)
           self.exploreNavigation = ImageNavigationCoordinator(apiService: self.apiService)
           if self.deferredRehandoffRoute != nil {
@@ -176,10 +178,7 @@ class ContentViewModel: ObservableObject {
           self.resetBackendVersionCheck()
         }
         if credentialChanged, session.token != nil, self.didPrepareStartup, !self.isRefreshingStartupSession {
-          Task { [weak self] in
-            guard let self, self.apiService.session.credentialID == session.credentialID else { return }
-            await self.loadGlobalSettings(checkBackendVersion: true)
-          }
+          self.scheduleSettingsRefresh(checkBackendVersion: true)
         }
       }
       .store(in: &cancellables)
@@ -190,9 +189,7 @@ class ContentViewModel: ObservableObject {
         guard let self, self.isLoggedIn, self.didPrepareStartup,
           !self.isRefreshingStartupSession
         else { return }
-        Task { [weak self] in
-          await self?.loadGlobalSettings(checkBackendVersion: false)
-        }
+        self.scheduleSettingsRefresh(checkBackendVersion: false)
       }
       .store(in: &cancellables)
   }
@@ -452,14 +449,14 @@ class ContentViewModel: ObservableObject {
     reportStaleTopShelf(rejection)
   }
 
-  /// 换栈后续接还没完成的入口。调用点排在会话赋值之后，此时取到的预载器才属于新作用域。
+  /// 等本次会话通知里的换栈和 Tab 选择都完成，再推进尚未呈现的主屏入口。
   private func performDeferredRehandoff() {
     guard let route = deferredRehandoffRoute else { return }
     deferredRehandoffRoute = nil
     rehandOffTopShelfRoute(route)
   }
 
-  /// 会话赋值之前取预载器会拿到旧作用域，所以入栈必须等到这里。
+  /// 排队期间用户可能已返回，或新的主屏点击已经接管，只能推进原先约定的入口。
   private func rehandOffTopShelfRoute(_ route: PendingTopShelfRoute) {
     guard isOpeningTopShelf, topShelfRoute?.id == route.id else { return }
     Logger.warning("[TopShelf] 会话身份变化，在新栈里重新交接外部入口")
@@ -480,7 +477,8 @@ class ContentViewModel: ObservableObject {
     return disposition(for: route) != .wait
   }
 
-  /// 入口已入栈、但用户已经点进子页面把它盖住：交接在语义上结束了，
+  /// 用户已从主屏目标进入子页时，交接已经完成，即使目标页的 `didPresent` 还没到。
+  /// 看门狗、Tab 回写和换栈都要据此收尾，不能把用户拉回被盖住的页面。
   private func isTopShelfHandoffCoveredByChildPage(_ route: PendingTopShelfRoute) -> Bool {
     let navigation = navigation(for: route.targetTab)
     return navigation.containsEntry(id: route.id) && navigation.topEntryID != route.id
@@ -589,12 +587,22 @@ class ContentViewModel: ObservableObject {
     }
 
     if isLoggedIn {
-      await loadGlobalSettings(checkBackendVersion: true)
+      await loadGlobalSettings(using: apiService, checkBackendVersion: true)
     }
   }
 
-  private func loadGlobalSettings(checkBackendVersion: Bool) async {
-    let checkKey = currentBackendVersionCheckKey()
+  private func scheduleSettingsRefresh(checkBackendVersion: Bool) {
+    let client = apiService
+    let credential = client.session.credentialID
+    Task { [weak self] in
+      guard client.session.credentialID == credential else { return }
+      await self?.loadGlobalSettings(using: client, checkBackendVersion: checkBackendVersion)
+    }
+  }
+
+  private func loadGlobalSettings(using apiService: APIService, checkBackendVersion: Bool) async {
+    guard apiService.isValid, apiService.isLoggedIn else { return }
+    let checkKey = backendVersionCheckKey(for: apiService.session)
     if checkBackendVersion, backendVersionCheckKey != checkKey,
       backendVersionWarningBaseURL != checkKey.baseURL
     {
@@ -602,7 +610,6 @@ class ContentViewModel: ObservableObject {
     }
 
     do {
-      let apiService = self.apiService
       let settings = try await apiService.fetchSettings()
       guard apiService.isValid, currentBackendVersionCheckKey() == checkKey else { return }
       // 试看可用时在后台补齐默认过滤规则，试看本身不等它。

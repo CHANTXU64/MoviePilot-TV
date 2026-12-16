@@ -345,17 +345,22 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
 
       let viewModel = SubscribeSeasonViewModel(
         mediaInfo: MediaInfo(tmdb_id: 7003, title: "可分季订阅", type: "电视剧"),
-        apiService: APIService.isolatedTestingInstance()
+        apiService: service
       )
 
       await SubscribeSeasonContentView.performSeasonPrimaryAction(
         season: try permissionBehaviorSeason(number: 1),
         isSubscribed: false,
-        refreshSubscribedState: { _ in false },
+        refreshSubscribedState: { seasonNumber in
+          guard await viewModel.checkSubscriptionStatus(forceRefresh: true) else { return nil }
+          return viewModel.isSeasonSubscribed(seasonNumber)
+        },
         showUnsubscribeConfirm: { _ in XCTFail("Unsubscribed an unsubscribed season") },
         prepareSubscription: { viewModel.prepareSubscription(seasonNumber: $0) }
       )
 
+      let requests = await PermissionBehaviorURLProtocol.stub.requestCount(method: "GET", path: "/api/v1/subscribe/")
+      XCTAssertEqual(requests, 1)
       XCTAssertEqual(viewModel.sheetSubscribe?.name, "可分季订阅")
       XCTAssertEqual(viewModel.sheetSubscribe?.type, "电视剧")
       XCTAssertEqual(viewModel.sheetSubscribe?.season, 1)
@@ -841,7 +846,9 @@ private actor PermissionBehaviorURLProtocolStub {
 
   func response(for request: URLRequest) async throws -> (HTTPURLResponse, Data) {
     let method = request.httpMethod ?? "GET"
-    let path = request.url?.path ?? ""
+    guard let url = request.url, let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.path else {
+      throw URLError(.badURL)
+    }
     requestCounts["\(method) \(path)", default: 0] += 1
 
     let data: Data
@@ -875,7 +882,7 @@ private actor PermissionBehaviorURLProtocolStub {
     }
 
     let response = HTTPURLResponse(
-      url: request.url!,
+      url: url,
       statusCode: 200,
       httpVersion: nil,
       headerFields: ["Content-Type": "application/json"]

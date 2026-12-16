@@ -18,6 +18,7 @@ class CollectionDetailViewModel: ObservableObject {
     var seenKeys = Set<String>()
 
     self.paginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 12,
       fetcher: { @MainActor [apiService] page in
         return try await apiService.fetchCollection(
@@ -32,7 +33,6 @@ class CollectionDetailViewModel: ObservableObject {
         }
         return false
       },
-      imageWarmer: apiService.imageWarmer,
       imageWarmURLsProvider: { [apiService] item in
         [item.imageURLs(using: apiService).poster].compactMap(\.self)
       },

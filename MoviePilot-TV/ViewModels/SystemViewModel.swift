@@ -327,7 +327,7 @@ class SystemViewModel: ObservableObject {
   private let manifestService: CompatibilityManifestService
   private var cancellables = Set<AnyCancellable>()
 
-  /// 最近一次已知的会话代际，用来判断 `会话` 变化是否换了一个会话。
+  /// 上次观察到的凭据标识。自动续期会保留账号和设置页，但上一次手动刷新的结论已经过期。
   private var lastCredentialID: UUID?
 
   var appVersion: String {
@@ -686,7 +686,7 @@ class SystemViewModel: ObservableObject {
     doubanRecommendationsInDetail = Self.shouldShowDoubanRecommendationsInDetail
     autoSearchNewSubscriptions = Self.shouldAutoSearchNewSubscriptions
     inAppPlaybackEnabled = PlaybackPreferences.isInAppPlaybackEnabled
-    // 先记下进入设置页时的会话代际，随后 `会话` 的首次回调才不会把“当前会话”误判成变化。
+    // sessions 订阅时立即送出当前状态，先记下它，避免把首次回调当成换票。
     lastCredentialID = apiService.session.credentialID
     reloadTrackSettings()
     siteFilter.objectWillChange
@@ -697,8 +697,7 @@ class SystemViewModel: ObservableObject {
       .sink { [weak self] in self?.objectWillChange.send() }
       .store(in: &cancellables)
 
-    // 会话代际一变（登出、切账号、同账号自动续期），上一次手动刷新的结论就不再描述当前会话。
-    // 不清掉的话「已刷新 · 5 分钟前」会挂在别的会话上，看起来像刚验证过。
+    // 同账号换票只清掉之前的刷新结果。页面因换号退场时不能加载新账号的音轨和字幕偏好。
     apiService.sessionManager.sessions
       .sink { [weak self] session in
         guard let self else { return }
@@ -736,8 +735,8 @@ class SystemViewModel: ObservableObject {
 
     do {
       _ = try await activeManager.reloginStoredSession()
-      // 成功路径以本次登录提交的凭据为准；
-      // 同账号重登不会改变实例身份，SystemView 不会重建。
+      // 同账号重登后页面可以沿用，但这次刷新本身已经换票，成功结果要绑定新凭据。
+      // 如果权限改变导致实例被替换，旧页面不能代替新实例加载连接信息。
       guard apiService.isValid else { return }
       let refreshedSession = apiService.session.credentialID
       // 成功后主动刷新连接信息。
@@ -758,7 +757,9 @@ class SystemViewModel: ObservableObject {
     }
   }
 
-  /// 只清掉上一份凭据的结论，刷新中的状态由发起任务收尾。
+  /// 比较凭据标识，才能在用户名和实例都未变的自动续期后清掉“已刷新”的旧提示。
+  /// 这里只清结果。`relogin()` 成功时会先收到会话通知，随后还要加载连接信息。
+  /// 提前复位 `isRefreshing` 会允许第二次刷新并发进入，因此由发起任务的 `defer` 收尾。
   private func clearRefreshOutcomeIfSessionChanged(_ session: APIServiceSessionState) {
     guard session.credentialID != lastCredentialID else { return }
     lastCredentialID = session.credentialID

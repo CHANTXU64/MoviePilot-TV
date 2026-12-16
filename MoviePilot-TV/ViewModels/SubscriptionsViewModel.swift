@@ -120,7 +120,8 @@ class SubscriptionsViewModel: ObservableObject {
     return result
   }
 
-  /// 切换订阅状态（运行/停止），按用户操作时看到的状态确定动作。
+  /// 与 Web 一致，停止状态 `S` 恢复为 `R`，其他状态都转为 `S`。
+  /// 按用户看到的状态确定动作，补核期间即使列表刷新也不能把“暂停”反转成“恢复”。
   func toggleSubscribeStatus(subscribe: Subscribe) async throws -> (
     success: Bool, message: String?
   ) {

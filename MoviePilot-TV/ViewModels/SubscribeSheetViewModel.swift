@@ -364,7 +364,8 @@ class SubscribeSheetViewModel: ObservableObject {
           ruleGroupOptions = .idle
           return
         }
-        // 换票后丢弃旧凭据的读取结果，原面板保留独立重试入口。
+        // 同账号换票会丢弃旧凭据的读取结果，但面板仍在。保留单独的重试入口，
+        // 避免用户为了重新加载而关闭面板，触发新建订阅的回滚。
         Logger.warning("订阅面板的优先级规则组加载失败")
         ruleGroupOptions = .failed
       }
@@ -664,7 +665,8 @@ class SubscribeSheetViewModel: ObservableObject {
 
   private var episodeTrials: EpisodeTrialService { apiService.sessionScope.episodeTrial }
 
-  /// 后端按季去重，试看订阅还在时这一季没法另建订阅。
+  /// 后端按季去重，复用分享也可能拿到本机正在试看的临时订阅。此时只提示，不能进入编辑。
+  /// 改写规则会让试看服务判定用户已接管。原样保存又可能让用户想保留的订阅在试看结束时被清理。
   private func canEditSubscription(_ row: Subscribe) -> Bool {
     guard let state = episodeTrials.trialState(of: row) else { return true }
     showEpisodeTrialInProgress(id: row.id, state: state)
@@ -789,7 +791,8 @@ class SubscribeSheetViewModel: ObservableObject {
           result = try await apiService.saveSubscription(original: original, draft: savedDraft)
           guard apiService.isSessionUnchanged(from: snapshot) else { throw CancellationError() }
         } catch {
-          // 换票时未收到明确回执，关闭面板时不能再自动删除。
+          // 保存请求可能已在服务端生效。换票后没拿到明确回执，或传输结果本身不确定时，
+          // 关闭面板不能按“尚未保存”回滚，否则会删掉已保存的订阅。
           if !isSaved, apiService.session.credentialID != credential || (error as? APIError)?.isUnconfirmedWrite == true {
             createdSubscriptionReceipt?.phase = .saveUnconfirmed
           }

@@ -2112,6 +2112,10 @@ private actor CompatibilityEndpointURLProtocolStub {
     requests.map { $0.url?.path ?? "" }
   }
 
+  func authorizationHeaders(for path: String) -> [String?] {
+    requests.filter { $0.url?.path == path }.map { $0.value(forHTTPHeaderField: "Authorization") }
+  }
+
   func requestMethods() -> [String] {
     requests.map { $0.httpMethod ?? "" }
   }
@@ -2200,9 +2204,10 @@ private actor CompatibilityEndpointURLProtocolStub {
       statusCode = 200
       data = mediaMappingResponse ?? #"{"success":true,"data":null}"#.data(using: .utf8)!
     } else if url.path == "/api/v1/media/mapping/match" {
-      if let mediaMappingMatchGate { await mediaMappingMatchGate.wait() }
+      // 按请求到达时的配置冻结回包。等待期间可以为换票后的下一次查询准备不同的结果。
       statusCode = mediaMappingMatchStatusCode ?? 200
       data = mediaMappingMatchResponse ?? #"{"success":true,"data":null}"#.data(using: .utf8)!
+      if let mediaMappingMatchGate { await mediaMappingMatchGate.wait() }
     } else if let detailResponse = detailLoadResponses[url.path] {
       if let gate = detailResponse.gate { await gate.wait() }
       statusCode = detailResponse.statusCode
@@ -2449,7 +2454,7 @@ final class MediaMappingTests: XCTestCase {
     try configure(service, backendVersion: backendVersion, currentUser: searcher)
   }
 
-  /// 默认入口把点击时的会话快照传进查找；凭据刷新后排队执行的查找不能发出旧动作请求。
+  /// 默认入口把点击时的会话快照传进查找。原实例失效后，排队的查找不能再发出请求。
   func testMappedTargetSkipsRequestWhenClickSessionIsStale() async throws {
     installStub()
     defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
@@ -2719,8 +2724,8 @@ final class MediaMappingTests: XCTestCase {
       #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":2,"tmdb_id":456,"tmdb_type":"tv","tmdb_season":3}}"#
         .utf8)
 
-    let writer = APIService.isolatedTestingInstance()
-    writer.mediaMappingStoreFileURLForTesting = fileURL
+    let writerRoot = APIService.isolatedManager(mediaStores: ServerMediaStores(mappingFileURL: fileURL))
+    let writer = writerRoot.current
     try configure(writer, backendVersion: "v3.2.9")
     await stub.setMediaMappingResponse(mappingJSON)
     _ = try await writer.fetchMediaMapping(identity: identity, type: "电视剧", season: 2)
@@ -2728,8 +2733,8 @@ final class MediaMappingTests: XCTestCase {
 
     await stub.reset()
     await stub.setMediaMappingResponse(Data(#"{"success":true,"data":null}"#.utf8))
-    let reader = APIService.isolatedTestingInstance()
-    reader.mediaMappingStoreFileURLForTesting = fileURL
+    let readerRoot = APIService.isolatedManager(mediaStores: ServerMediaStores(mappingFileURL: fileURL))
+    let reader = readerRoot.current
     try configure(reader, backendVersion: "v3.2.9")
     let restored = try await reader.fetchMediaMapping(
       identity: identity, type: "电视剧", season: 2)
@@ -3962,7 +3967,7 @@ final class MediaMappingTests: XCTestCase {
       MediaDetailView.blocksHeaderSubscribe(detail: detail, isUnsubscribing: false, preloadTask: task))
   }
 
-  func testSameAccountReloginDuringOpenedMatchEndsSubscriptionPending() async throws {
+  func testSameAccountTokenRefreshDuringOpenedMatchUsesNewResultAndEndsSubscriptionPending() async throws {
     installStub()
     defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
     let stub = CompatibilityEndpointURLProtocol.stub
@@ -3989,17 +3994,26 @@ final class MediaMappingTests: XCTestCase {
     await waitUntil(timeout: 3) { await stub.requestPaths().contains("/api/v1/media/mapping/match") }
     XCTAssertTrue(task.isDirectSubscriptionStatusPending)
 
-    // 同账号重登：页面身份不变，页面任务不会按媒体 ID 重启查找。
+    // 同一页面仍在等待查找。旧请求返回 456，新凭据重读返回 789，只有后者能用于订阅补查。
+    XCTAssertEqual(task.isSubscribed, false)
+    await stub.setDetailLoadResponse(
+      Data(#"{"id":902,"type":"电影","tmdbid":789}"#.utf8), path: "/api/v1/subscribe/media/789")
+    await stub.setMediaMappingMatchResponse(
+      Data(
+        #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"movie","tmdb_id":789,"tmdb_type":"movie"}}"#
+          .utf8))
     service.replaceSessionForTesting(
       baseURL: "https://compatibility-endpoint-tests.local", token: "token-2", currentUser: account)
     await matchGate.open()
     await match.value
 
-    XCTAssertFalse(task.isDirectSubscriptionStatusPending, "查找被重登打断后按没有结果结束，不再转圈")
+    let headers = await stub.authorizationHeaders(for: "/api/v1/media/mapping/match")
+    XCTAssertEqual(headers, ["Bearer token", "Bearer token-2"])
+    XCTAssertEqual(task.tmdbTarget?.tmdb_id, 789)
+    XCTAssertEqual(task.isSubscribed, true)
+    XCTAssertFalse(task.isDirectSubscriptionStatusPending)
     XCTAssertFalse(
       MediaDetailView.blocksHeaderSubscribe(detail: detail, isUnsubscribing: false, preloadTask: task))
-    XCTAssertEqual(task.isSubscribed, false)
-    XCTAssertNil(task.tmdbTarget, "旧会话的查找结果不写入")
   }
 
   func testOpenedMovieMatchRefreshesSubscriptionAndHeaderKeepsConfirmedRecordID() async throws {
@@ -5131,8 +5145,17 @@ final class MediaMappingTests: XCTestCase {
     XCTAssertNil(coordinator.detailTarget(forEntryID: entry.id))
   }
 
-  /// 映射确认后、真正换页前如果会话凭据刷新，不能把上一会话确认的目标提交到新会话。
-  func testSessionRefreshDuringHandoffDoesNotCommitTarget() async throws {
+  /// 映射已经确认，剩下的是当前页面的焦点交接。同账号换票不打断这次换页。
+  func testSameAccountTokenRefreshDuringHandoffCommitsConfirmedTarget() async throws {
+    try await checkDetailHandoffDuringAccountUpdate(switchingUser: false)
+  }
+
+  /// 换账号后即使旧页面的焦点回调迟到，也不能再切到原账号确认的目标。
+  func testAccountChangeDuringHandoffDoesNotCommitTarget() async throws {
+    try await checkDetailHandoffDuringAccountUpdate(switchingUser: true)
+  }
+
+  private func checkDetailHandoffDuringAccountUpdate(switchingUser: Bool) async throws {
     installStub()
     defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
     let stub = CompatibilityEndpointURLProtocol.stub
@@ -5148,7 +5171,7 @@ final class MediaMappingTests: XCTestCase {
     defer { restoreSetting() }
     let item = MediaInfo(douban_id: "123", source: "douban", title: "测试电影", type: "电影")
     let coordinator = ImageNavigationCoordinator(
-      apiService: service, detailHandoffHostFocusFallback: .milliseconds(200))
+      apiService: service, detailHandoffHostFocusFallback: .seconds(10))
     coordinator.setStackPresentation(isSelected: true, scenePhase: .active)
     defer { coordinator.retire() }
 
@@ -5159,25 +5182,35 @@ final class MediaMappingTests: XCTestCase {
       coordinator.isHandingOffDetailTarget(entryID: entry.id)
     }
     XCTAssertTrue(coordinator.isHandingOffDetailTarget(entryID: entry.id))
-    // 交接尚未提交：此时仍显示来源，会话刷新必须让这次提交失效。
-    XCTAssertNil(coordinator.detailTarget(forEntryID: entry.id)?.tmdb_id)
+    // 映射已返回，焦点宿主还没获焦，此时仍显示来源页。
+    XCTAssertEqual(coordinator.detailTarget(for: entry)?.id, item.id)
 
-    // 同账号刷新凭据：uiIdentity 不变、会话 epoch 变化，导航栈保留。
+    let previous = service.session
     let refreshed = Token(
       access_token: "refreshed-token", token_type: "bearer",
       super_user: FlexibleBool(false), permissions: ["discovery": true, "subscribe": true],
-      user_id: 42, user_name: "subscriber", avatar: nil)
+      user_id: switchingUser ? 43 : 42, user_name: switchingUser ? "other" : "subscriber", avatar: nil)
     service.replaceSessionForTesting(
       baseURL: "https://compatibility-endpoint-tests.local",
       token: refreshed.access_token,
       currentUser: refreshed)
-    try? await Task.sleep(for: .milliseconds(300))
+    XCTAssertNotEqual(service.session.credentialID, previous.credentialID)
+    XCTAssertEqual(service.session.instanceID == previous.instanceID, !switchingUser)
 
-    XCTAssertFalse(coordinator.isHandingOffDetailTarget(entryID: entry.id))
-    XCTAssertNil(coordinator.detailTarget(forEntryID: entry.id)?.tmdb_id)
-    XCTAssertEqual(
-      coordinator.detailTarget(forEntryID: entry.id)?.apiMediaId, item.apiMediaId)
+    coordinator.detailTargetHandoffHostDidFocus(entryID: entry.id)
+    let target = try XCTUnwrap(coordinator.detailTarget(for: entry))
     XCTAssertFalse(coordinator.isResolvingDetailTarget(entryID: entry.id))
+    if switchingUser {
+      XCTAssertEqual(target.id, item.id)
+      XCTAssertNil(target.tmdb_id)
+    } else {
+      XCTAssertEqual(coordinator.topEntryID, entry.id)
+      XCTAssertEqual(target.source, "tmdb")
+      XCTAssertEqual(target.tmdb_id, 456)
+      XCTAssertTrue(coordinator.isHandingOffDetailTarget(entryID: entry.id))
+      coordinator.detailTargetHandoffDidFocus(entryID: entry.id, pageMediaID: target.id)
+    }
+    XCTAssertFalse(coordinator.isHandingOffDetailTarget(entryID: entry.id))
   }
 
   /// 真实深链入口接管：来源 Tab 的确认还没返回时，ContentViewModel 收到 Top Shelf 深链。

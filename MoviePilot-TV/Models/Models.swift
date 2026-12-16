@@ -2270,7 +2270,9 @@ nonisolated struct Person: Codable, Identifiable, Hashable {
     )
   }
 
-  /// 人物排序和搜索准入使用与卡片相同的头像解析结果。
+  /// 人物排序、搜索准入和卡片渲染共用最终头像 URL。仅检查字段是否存在会误收
+  /// TMDB 的空 `images`、豆瓣默认头像或只有 `large` 的 Bangumi 图片。
+  /// 只认 `profile_path` 又会把其他来源实际能显示头像的人排到后面，甚至从最佳结果中排除。
   @MainActor func hasUsableProfileImage(using apiService: APIService) -> Bool {
     imageURLs(using: apiService).profile != nil
   }

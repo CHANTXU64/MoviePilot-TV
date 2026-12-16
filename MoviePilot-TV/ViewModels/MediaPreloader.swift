@@ -931,7 +931,7 @@ class MediaPreloadTask: ObservableObject {
 
   /// 由已打开的详情页启动，分季和订阅的首次加载不等待这个长请求。
   /// 按需查找没有结果（含失败）时按名称识别，结论与预载识别写法相同。
-  /// 离开页面被取消时保留待办，详情页再次显示时重新开始；同账号重登打断时按没有结果结束。
+  /// 离开页面被取消时保留待办，详情页再次显示时重新开始。同账号换票后仍可采用缓存层重读的结果。
   func matchTMDBForOpenedDetail(_ detail: MediaInfo) async {
     guard let apiService, isOpenedDetailTMDBPending else { return }
     guard MediaIdentifier.validNumericIdentifier(detail.tmdb_id) == nil, detail.canJumpToTMDB else {
@@ -961,8 +961,8 @@ class MediaPreloadTask: ObservableObject {
     } catch {
       // 离开页面打断：保留待办，页面再次显示时任务重新开始。
       if Task.isCancelled { return }
-      // 同账号重登打断的请求没人会重启（页面任务只按媒体 ID 重启），和失败一样按没有结果结束，
-      // 订阅按钮显示来源编号的查询结论；不写入任何结果，用户按下 TMDB 时再识别一次。
+      // 页面任务只按媒体 ID 重启。查找最终没能交付结果时也要收起等待状态，
+      // 让订阅按钮显示来源编号的查询结论，用户按下 TMDB 时可以再识别一次。
       if !(error is CancellationError) {
         // 失败不弹提示，用户按下 TMDB 时再识别一次。
         Logger.error("[MediaPreloadTask] TMDB 识别失败: \(error)")

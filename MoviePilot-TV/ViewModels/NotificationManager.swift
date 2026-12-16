@@ -94,8 +94,7 @@ class NotificationManager: ObservableObject {
       }
       .store(in: &cancellables)
 
-    NotificationCenter.default.publisher(for: .paginatorDidReachErrorLimit)
-      .receive(on: DispatchQueue.main)
+    manager.notifications(.paginatorDidReachErrorLimit, onMainQueue: true)
       .sink { [weak self] _ in
         self?.show(message: "加载数据失败，请重试。", type: .error)
       }

@@ -1018,6 +1018,8 @@ final class EpisodeTrialService: ObservableObject {
       try await operation.api.createEpisodeTrialSubscription(
         EpisodeTrialCreateSubscription(request: request, marker: credential.marker))
     }
+    // 后端按季去重，返回的 ID 可能指向已有订阅。先记下回执再读回，离页或读回失败后还能对账。
+    // 只有订阅行带本次标记才归本机管理，否则只移除本地记录，不能修改或删除用户原有的订阅。
     credential = try record(.creation(receipt), for: credential)
     try operation.check()
     switch receipt {

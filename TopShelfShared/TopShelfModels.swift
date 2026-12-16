@@ -60,7 +60,7 @@ nonisolated struct TopShelfSelection: Codable, Equatable, Hashable, Identifiable
 nonisolated struct TopShelfRoutePayload: Codable, Equatable, Sendable {
   let sessionID: String
   let entryOrigin: TopShelfEntryOrigin
-  /// 卡片所属账号的稳定标识；旧卡片没有这个字段，打开时退回 `sessionID` 判断。
+  /// 卡片所属账号的稳定标识。旧卡片缺少这个字段时无法核实归属，即使 `sessionID` 相同也不可打开。
   var accountKey: String? = nil
   let source: String?
   let mediaID: String?

@@ -284,6 +284,7 @@ class APIService: ObservableObject {
   private static let ambiguousAuthenticationChallengeLimit = 3
   private static let authenticationRetryDelays: [TimeInterval] = [2, 5, 15, 30, 60]
 
+  /// 旧任务可能晚于切换账号才结束。它读到的始终是发起请求的实例状态，不会跟随管理器换人。
   private(set) var session: APIServiceSessionState
   weak var sessionManager: SessionManager!
   private let sessionConfiguration: URLSessionConfiguration
@@ -293,7 +294,7 @@ class APIService: ObservableObject {
   var isValid: Bool { validity.value }
   var sessionCookies: [HTTPCookie] { runtime.cookieVault.snapshot() }
   private var evidence: AccountCheck?
-  private var verification: Task<Void, Never>?
+  private var verification: Task<Bool, Never>?
   private var verificationRetry: Task<Void, Never>?
   private var verificationCount = 0
   private var retryAfter: Date?
@@ -342,28 +343,18 @@ class APIService: ObservableObject {
       if case .scheduled = authenticationRetry { return true }
       return false
     }
-    /// 测试用：在首次使用前指定确认关系的缓存文件，避免同一用例组共用生产缓存。
-    var mediaMappingStoreFileURLForTesting: URL? {
-      get { sessionManager.mediaMappingStoreFileURLForTesting }
-      set { sessionManager.mediaMappingStoreFileURLForTesting = newValue }
-    }
-    /// 测试用：在首次使用前指定名称识别反向缓存的文件。
-    var recognitionRejectionStoreFileURLForTesting: URL? {
-      get { sessionManager.recognitionRejectionStoreFileURLForTesting }
-      set { sessionManager.recognitionRejectionStoreFileURLForTesting = newValue }
-    }
   #endif
 
-  /// 跨账号复用的确认关系和识别反向缓存由会话管理器持有。
-  var mediaMappingStore: MediaMappingStore { sessionManager.mediaMappingStore }
-  var recognitionRejectionStore: MediaRecognitionRejectionStore {
-    sessionManager.recognitionRejectionStore
-  }
+  /// 后端确认的跨来源映射与名称识别的反向缓存按服务器隔离，换账号仍可复用。
+  let mediaMappingStore: MediaMappingStore
+  let recognitionRejectionStore: MediaRecognitionRejectionStore
 
   var baseURL: String { session.baseURL }
   var token: String? { session.token }
   var currentUser: Token? { session.currentUser }
 
+  /// 冷启动只有 token、`/user/current` 尚未恢复资料时，账号偏好仍需稳定的存储键。
+  /// 只接受能与这份 token 一起恢复的本地用户。该回退用于定位偏好，不能据此授予权限。
   var profileKey: String? {
     guard isValid else { return nil }
     if let key = session.profileKey { return key }
@@ -460,7 +451,12 @@ class APIService: ObservableObject {
     guard isSessionUnchanged(from: snapshot) else { throw CancellationError() }
   }
 
-  required init(state: APIServiceSessionState, sessionConfiguration: URLSessionConfiguration, cookies: [HTTPCookie]) {
+  required init(
+    state: APIServiceSessionState, sessionConfiguration: URLSessionConfiguration,
+    cookies: [HTTPCookie], mediaStores: ServerMediaStores
+  ) {
+    mediaMappingStore = mediaStores.mappings
+    recognitionRejectionStore = mediaStores.rejections
     session = state
     self.sessionConfiguration = sessionConfiguration.copy() as! URLSessionConfiguration
     runtime = APIServiceSessionRuntime(
@@ -505,12 +501,14 @@ class APIService: ObservableObject {
     isValid && session.instanceID == snapshot.instanceID
   }
 
+  /// 冻结操作只需收到一次失效通知。订阅前已经过期的快照也要立即结束等待。
   func sessionInvalidationPublisher(for snapshot: APIServiceSessionSnapshot) -> AnyPublisher<Void, Never> {
     validity.first { [weak self] valid in
       !valid || self?.session.instanceID != snapshot.instanceID
     }.map { _ in () }.eraseToAnyPublisher()
   }
 
+  /// 切换账号或退出时同步撤销访问并拆除作用域。页面动画和异步任务仍可能持有客户端，不能等析构。
   func invalidate() {
     guard isValid else { return }
     validity.send(false)
@@ -533,6 +531,8 @@ class APIService: ObservableObject {
     settingsAttempt = UUID()
   }
 
+  /// 同账号换票保留页面和播放作用域，清掉依赖旧凭据的接口缓存。
+  /// 旧传输允许在途请求收尾，已发出的写入仍能接收回执。只补核资料时沿用原传输。
   func install(
     _ state: APIServiceSessionState, cookies: [HTTPCookie], check: AccountCheck?, probe: Bool
   ) {
@@ -574,6 +574,7 @@ class APIService: ObservableObject {
     activeSessionScope?.resetTrial(using: self)
   }
 
+  /// 同一实例按需创建一次。先保存作用域再启动试看，避免启动回调再次访问这里时创建第二份服务。
   var sessionScope: SessionScope {
     if let activeSessionScope { return activeSessionScope }
     let scope = SessionScope(apiService: self)
@@ -1338,14 +1339,16 @@ class APIService: ObservableObject {
     }
   }
 
-  /// 静默验证 Token 有效性。
-  /// 仅在 App 启动、切回前台或 Tab 切换时调用，频率极低且不阻塞 UI。
-  /// Token 失效时优先用保存的凭据自动登录，当前验证随会话切换结束。
+  /// 回前台或切换 Tab 后在后台核对用户和权限。短时失败只安排重试，不能据此撤销已核实的归属。
+  /// 主凭据明确被拒绝时才尝试用保存的凭据恢复登录。
   func validateTokenSilently() {
     guard isValid, isLoggedIn, sessionManager?.candidate == nil else { return }
     Task { [weak self] in await self?.verifyAccount(foreground: true) }
   }
 
+  /// 对应 Web 登录页 `MoviePilot-Frontend/src/pages/login.vue`。
+  /// 登录请求使用独立传输，不携带当前账号的 Bearer 或 Cookie。这里只返回候选结果，
+  /// 由 `SessionManager.login` 复核后一次提交，避免传输已切换而登录记录仍属于原账号。
   func performLoginRequest(
     username: String,
     password: String,
@@ -1428,14 +1431,15 @@ class APIService: ObservableObject {
     return try await decodeOrUnwrap(DownloaderInfo.self, from: data)
   }
 
-  /// 获取全局设置
-  /// - 对应前端: MoviePilot-Frontend/src/utils/globalSetting.ts (fetchGlobalSettings)
-  /// - 应用场景: 初始化系统基础配置（如 TMDB 图片域名、是否启用图片缓存等）。
+  /// 基础设置中的版本决定请求协议。不能等用户设置返回才发布，否则这段时间内的保存请求
+  /// 可能选错正文格式，搜索也可能用错 HTTP 方法。较新的基础设置还会使旧的用户设置合并失效。
   private func publishSettings(_ basic: GlobalSettings) {
     settingsAttempt = UUID()
     settings = basic
   }
 
+  /// 获取全局设置，包括 TMDB 图片域名和图片缓存开关。对应 Web 的 `src/utils/globalSetting.ts`。
+  /// 启动核对已拿到的基础设置可直接复用。用户设置读取失败时仍能使用这份基础配置。
   func fetchSettings() async throws -> GlobalSettings {
     guard isValid else { throw CancellationError() }
     let lease = currentLease()
@@ -4732,7 +4736,10 @@ extension APIService {
   /// 所有等待者只等本次短核对。取消单个业务任务不会撤掉其他调用者共用的核对。
   func verifyAccount(forceUser: Bool = false, foreground: Bool = false) async {
     guard isValid, token != nil, sessionManager?.candidate == nil else { return }
-    if let verification { return await verification.value }
+    if let verification {
+      _ = await verification.value
+      return
+    }
     if let retryAfter, retryAfter > Date() { return }
     if case .blocked = authenticationRetry, !forceUser && !foreground { return }
     verificationRetry?.cancel()
@@ -4741,14 +4748,14 @@ extension APIService {
     verificationCount += 1
     let lease = currentLease()
     let task = Task { [weak self] in
-      guard let self else { return }
-      await self.performVerification(lease, forceUser: forceUser)
+      guard let self else { return false }
+      return await self.performVerification(lease, forceUser: forceUser)
     }
     verification = task
-    await task.value
+    let needsUserRetry = await task.value
     guard verification == task else { return }
     verification = nil
-    if session.ownership.pending {
+    if needsUserRetry || session.ownership.pending {
       if verificationCount >= 5 {
         retryAfter = max(retryAfter ?? .distantPast, Date().addingTimeInterval(10))
       } else {
@@ -4759,28 +4766,34 @@ extension APIService {
     }
   }
 
-  private func performVerification(_ lease: APIServiceSessionLease, forceUser: Bool) async {
+  /// 返回是否需要重试用户探测。暂时读不到最新权限时仍要重试，原凭据已核实的归属继续有效。
+  private func performVerification(_ lease: APIServiceSessionLease, forceUser: Bool) async -> Bool {
     if session.ownership.credentialRejected == true {
       _ = try? await recoverRejectedCredential(using: lease)
-      return
+      return false
     }
-    // 完整启动核对即使原 token 可用也要查归属。回前台、切 Tab 只补仍缺的项。
+    // 冷启动核对全部项目。已核实的原凭据回前台或切 Tab 时只探测用户和权限。
+    let needsOwnership = forceUser || !session.canMaintainAccount
     let prior = forceUser ? nil : evidence
     let settingsID = settingsAttempt
-    async let lookup = readAccount(using: lease, previous: prior)
+    async let lookup: AccountCheck? = needsOwnership ? readAccount(using: lease, previous: prior) : nil
     var user: Token?
     var authenticated = prior?.authenticated == true
     if forceUser || !session.ownership.pending || !authenticated {
       let result = await probeCurrentUser(using: lease)
-      guard isValid, lease.runtime === runtime, sessionManager?.candidate == nil else { return }
+      guard isValid, lease.runtime === runtime, sessionManager?.candidate == nil, !Task.isCancelled else { return false }
       switch result {
       case .valid(let confirmed):
+        if !needsOwnership {
+          try? applyRecoveredCurrentUser(confirmed, credential: lease.credentialID)
+          return false
+        }
         user = confirmed
         authenticated = true
         resetAuthenticationRecoveryState()
       case .rejected:
         _ = try? await recoverRejectedCredential(using: lease)
-        return
+        return false
       case .unavailable(let error):
         authenticated = false
         if let throttle = error as? VerificationThrottled { retryAfter = throttle.until }
@@ -4791,8 +4804,8 @@ extension APIService {
         }
       }
     }
-    var result = await lookup
-    guard isValid, runtime === lease.runtime, !Task.isCancelled else { return }
+    guard var result = await lookup else { return !authenticated }
+    guard isValid, runtime === lease.runtime, !Task.isCancelled else { return false }
     if settingsAttempt != settingsID || !result.publishesSettings {
       result.settings = settings ?? result.settings
       result.publishesSettings = false
@@ -4800,11 +4813,12 @@ extension APIService {
     result.authenticated = authenticated
     try? sessionManager?.acceptProbe(
       from: self, credential: lease.credentialID, user: user, check: result)
+    return !authenticated
   }
 
   private func scheduleVerification() {
     guard verification == nil, verificationRetry == nil, verificationCount < 5,
-      isValid, token != nil, session.ownership.pending else { return }
+      isValid, token != nil else { return }
     guard case .idle = authenticationRetry else { return }
     #if TESTING
       let delays = authenticationRetryDelaysForTesting ?? Self.authenticationRetryDelays

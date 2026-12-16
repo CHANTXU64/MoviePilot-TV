@@ -4,6 +4,31 @@ import XCTest
 
 @MainActor
 final class SessionScopeLifetimeTests: XCTestCase {
+  func testLateMappingLookupAfterManagerReleaseKeepsStoresAndCancels() async throws {
+    let persistence = APIServicePersistenceSnapshot.capture()
+    defer { persistence.restore() }
+    var root: SessionManager? = APIService.isolatedManager()
+    let service = try XCTUnwrap(root?.current)
+    configure(service)
+    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+
+    root?.logout()
+    let replacement = try XCTUnwrap(root?.current)
+    XCTAssertFalse(service === replacement)
+    root = nil
+    XCTAssertNil(service.sessionManager)
+    XCTAssertNil(replacement.sessionManager)
+
+    // 两个客户端都可能被迟到的预载任务持有。它们仍共享服务器缓存，旧实例不能再交付查询结果。
+    XCTAssertTrue(service.mediaMappingStore === replacement.mediaMappingStore)
+    XCTAssertTrue(service.recognitionRejectionStore === replacement.recognitionRejectionStore)
+    do {
+      _ = try await service.fetchMediaMapping(
+        identity: MediaIdentity(source: "douban", mediaId: "123"), type: "电影")
+      XCTFail("失效实例的映射查询应该被取消")
+    } catch is CancellationError {}
+  }
+
   func testUnusedSessionResourcesReleaseWithoutExplicitLogout() {
     let persistence = APIServicePersistenceSnapshot.capture()
     defer { persistence.restore() }

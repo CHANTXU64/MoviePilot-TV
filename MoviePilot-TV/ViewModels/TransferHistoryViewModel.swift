@@ -95,6 +95,7 @@ class TransferHistoryViewModel: ObservableObject {
 
     // 初始化 Paginator
     self.paginator = Paginator<TransferHistory>(
+      apiService: apiService,
       threshold: loadMoreThreshold,
       fetcher: { [weak self] page in
         guard let self else { return [] }

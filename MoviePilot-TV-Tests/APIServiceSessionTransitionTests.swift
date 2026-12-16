@@ -272,8 +272,8 @@ extension SystemSessionBehaviorTests {
     XCTAssertFalse(paths.contains("/api/v1/login/access-token"))
   }
 
-  /// 探测拿到无法归类的 401 时不能当成登录失效：开流交回原始认证错误，交给后台重试。
-  /// 方案 2.5：探测暂时不可用不把原 401 当登出结论，也不在这条路径上重登。
+  /// 开流遇到 401 后，用户探测也返回含义不明的 401。应保留服务端的错误文案，
+  /// 等后台重试核对，不能据此登出或自动重登。
   func testSearchStreamUnresolvedProbeKeepsAuthenticationError() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }

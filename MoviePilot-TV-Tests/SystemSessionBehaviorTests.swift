@@ -876,7 +876,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
     }
   }
 
-  /// 同账号自动续期（epoch 推进、账号不变）也要清掉上一次刷新的结论。
+  /// 同账号自动续期后也要清掉旧凭据下的刷新结果。
   func testSameAccountRenewalClearsPreviousRefreshOutcome() {
     let sessionRoot = APIService.isolatedManager()
     var service: APIService { sessionRoot.current }
@@ -928,7 +928,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
     let refreshTask = Task { await viewModel.relogin() }
     await SessionRefreshURLProtocol.stub.waitForLoginRequest()
 
-    // 同账号续期：账号没变，只是换 token 并推进 epoch。
+    // 同账号续期只更换凭据，页面仍持有原实例。
     let renewed = sessionToken(userId: 1, accessToken: "renewed-token", userName: "test-user")
     service.replaceSessionForTesting(
       baseURL: "https://session-refresh-tests.local",

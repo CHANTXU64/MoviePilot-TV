@@ -48,6 +48,7 @@ class SubscriptionHandler: ObservableObject {
     let shareID: String
     var dismissed = false
   }
+  /// 同一份分享也可能被关闭后重新打开。用本次操作的 id 区分，旧请求的错误和编辑器不能覆盖新面板。
   private var activeForkOperation: ForkOperation?
   private var pendingUnsubscribe: (
     item: MediaInfo, subscriptionID: Int, snapshot: APIServiceSessionSnapshot

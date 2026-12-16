@@ -2134,9 +2134,12 @@ final class APIRequestRedirectTests: XCTestCase {
     ) { _ in notices.increment() }
     defer { NotificationCenter.default.removeObserver(observer) }
     APIRequestRedirectURLProtocol.setRedirects { $0.currentUser = URL(string: "https://redirect-tests.local/login") }
+    XCTAssertTrue(service.session.canMaintainAccount)
     await service.refreshCurrentUserForStartup()
     XCTAssertEqual(notices.count(), 1)
-    await service.refreshCurrentUserForStartup()
+    XCTAssertTrue(service.session.canMaintainAccount, "跳转被拒不能撤销原凭据已核实的归属")
+    await service.verifyAccount(foreground: true)
+    XCTAssertTrue(service.session.canMaintainAccount)
     _ = try await service.fetchStatistic()
     XCTAssertEqual(userCurrentRequestCount(), 2)
     APIRequestRedirectURLProtocol.setRedirects { $0.currentUser = nil }

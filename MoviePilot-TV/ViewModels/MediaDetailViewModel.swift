@@ -310,6 +310,7 @@ class MediaDetailViewModel: ObservableObject {
     // applyFullDetail 会更新 box.value，让闭包读取完整数据。
     var recommendSeenKeys = Set<String>()
     self.recommendPaginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService, box] page in
         try await apiService.fetchMediaRecommendations(detail: box.value, page: page)
@@ -322,7 +323,6 @@ class MediaDetailViewModel: ObservableObject {
         }
         return false
       },
-      imageWarmer: apiService.imageWarmer,
       imageWarmURLsProvider: { [apiService] item in
         [item.imageURLs(using: apiService).poster].compactMap(\.self)
       },
@@ -334,6 +334,7 @@ class MediaDetailViewModel: ObservableObject {
     // --- Paginator for Similar Media ---
     var similarSeenKeys = Set<String>()
     self.similarPaginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService, box] page in
         try await apiService.fetchMediaSimilar(detail: box.value, page: page)
@@ -346,7 +347,6 @@ class MediaDetailViewModel: ObservableObject {
         }
         return false
       },
-      imageWarmer: apiService.imageWarmer,
       imageWarmURLsProvider: { @MainActor [apiService] item in
         [item.imageURLs(using: apiService).poster].compactMap { $0 }
       },
@@ -357,6 +357,7 @@ class MediaDetailViewModel: ObservableObject {
 
     // --- Paginator for Actors ---
     self.actorsPaginator = Paginator<Person>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService, box] page in
         try await apiService.fetchMediaActors(detail: box.value, page: page)
@@ -366,7 +367,6 @@ class MediaDetailViewModel: ObservableObject {
         items = StaffManager.mergeActors(existing: items, newBatch: newItems)
         return items.count > initialCount
       },
-      imageWarmer: apiService.imageWarmer,
       imageWarmURLsProvider: { [apiService] item in
         [item.imageURLs(using: apiService).profile].compactMap(\.self)
       }
@@ -499,6 +499,7 @@ class MediaDetailViewModel: ObservableObject {
   ) -> Paginator<DoubanDiscussionEntry> {
     var seenKeys = Set<String>()
     return Paginator<DoubanDiscussionEntry>(
+      apiService: apiService,
       threshold: DoubanDiscussionAvailability.loadMoreThreshold,
       // 豆瓣返回 total：分页器据此判到底，不再多发一次空请求；胶囊数量也读它。
       cursorFetcher: { @MainActor [apiService, sourceBox] cursor in
@@ -548,6 +549,7 @@ class MediaDetailViewModel: ObservableObject {
   ) -> Paginator<MediaInfo> {
     var seenKeys = Set<String>()
     return Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService, sourceBox, pinnedSourceBox] page in
         // 入口条件中途失效（后端版本掉回门槛下）时按「取消」处理，和短评/影评分页器一致。
@@ -570,7 +572,6 @@ class MediaDetailViewModel: ObservableObject {
         items.append(contentsOf: unique)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
       imageWarmURLsProvider: { @MainActor [apiService] item in
         [item.imageURLs(using: apiService).poster].compactMap { $0 }
       },
@@ -588,6 +589,7 @@ class MediaDetailViewModel: ObservableObject {
   ) -> Paginator<MediaInfo> {
     var seenKeys = Set<String>()
     return Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService, routeOriginBox] page in
         guard let origin = routeOriginBox.value,
@@ -602,7 +604,6 @@ class MediaDetailViewModel: ObservableObject {
         items.append(contentsOf: unique)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
       imageWarmURLsProvider: { @MainActor [apiService] item in
         [item.imageURLs(using: apiService).poster].compactMap { $0 }
       },

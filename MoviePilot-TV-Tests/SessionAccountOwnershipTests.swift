@@ -1,5 +1,6 @@
 import Combine
 import Kingfisher
+import UIKit
 import XCTest
 
 @testable import MoviePilot_TV
@@ -257,6 +258,102 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertFalse(service.isValid)
     let sent = await count("/subscribe/12")
     XCTAssertEqual(sent, 0)
+  }
+
+  func testSilentFailureKeepsVerifiedSessionAndPublishedShelf() async throws {
+    let manager = try await login()
+    let service = manager.current
+    let store = try shelfStore()
+    let publisher = shelf(manager, store: store)
+    publisher.start(refreshImmediately: false)
+    await publisher.refreshNow()
+    let configuration = try XCTUnwrap(try store.loadState()?.refreshConfiguration)
+    let revision = try XCTUnwrap(manager.store.loadMarker()).revision
+    keychain.canWrite = false
+
+    for status in [-1, 503, 401, 429] {
+      await stub.respond("/user/current", status: status, headers: status == 429 ? ["Retry-After": "60"] : [:])
+      await service.verifyAccount(foreground: true)
+      XCTAssertTrue(manager.current === service)
+      XCTAssertTrue(manager.session.canMaintainAccount, "上次已核实，探测失败 \(status) 不改变归属")
+      XCTAssertEqual(manager.session.account?.owner, .verified(a))
+      XCTAssertEqual(manager.store.loadMarker()?.revision, revision)
+      XCTAssertNil(manager.pendingPlaintextConsent)
+      XCTAssertEqual(try store.loadState()?.refreshConfiguration, configuration)
+    }
+
+    await service.verifyAccount(foreground: true)
+    let deleted = try await service.deleteSubscription(id: 12)
+    XCTAssertTrue(deleted)
+    let probes = await count("/user/current")
+    let writes = await count("/subscribe/12")
+    XCTAssertEqual(probes, 4, "遵守 Retry-After，已核实的写入不触发补查")
+    XCTAssertEqual(writes, 1)
+  }
+
+  func testRecheckingSameCredentialPreservesConfirmationOnlyWithoutContraryEvidence() async throws {
+    let manager = try await login()
+    let first = manager.current
+    await stub.respond("/user/current", status: 503)
+    await stub.respond("/widget/context", status: -1)
+    await first.refreshCurrentUserForStartup()
+    XCTAssertTrue(manager.session.canMaintainAccount)
+    XCTAssertEqual(manager.session.account?.owner, .verified(a))
+
+    await owner(b)
+    await first.refreshCurrentUserForStartup()
+    XCTAssertFalse(first.isValid, "主凭据未核实时发现 owner 冲突也须立即隔离")
+    XCTAssertNil(manager.session.account)
+    XCTAssertTrue(manager.session.ownership.pending)
+  }
+
+  func testSilentProbeStillAppliesPermissionRevocationAfterTransientFailure() async throws {
+    let manager = try await login()
+    let first = manager.current
+    XCTAssertTrue(first.accessPolicy.canSubscribe)
+    first.authenticationRetryDelaysForTesting = [0.15]
+    let revoked = expectation(description: "自动重试发现权限撤销")
+    let observation = manager.sessions.filter { $0.instanceID != first.session.instanceID }
+      .first().sink { _ in revoked.fulfill() }
+    defer { observation.cancel() }
+    await stub.respond("/user/current", status: -1)
+    await first.verifyAccount(foreground: true)
+    XCTAssertTrue(manager.session.canMaintainAccount)
+    await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"search":true}}"#)
+    await fulfillment(of: [revoked], timeout: 3)
+    let probes = await count("/user/current")
+    XCTAssertEqual(probes, 2)
+    XCTAssertFalse(first.isValid)
+    XCTAssertFalse(manager.current.accessPolicy.canSubscribe)
+    XCTAssertEqual(manager.session.account?.owner, .verified(a))
+  }
+
+  func testQueuedForegroundRefreshCannotFollowLogout() async throws {
+    let manager = try await login()
+    let model = ContentViewModel(manager: manager, warningDefaults: defaults,
+      compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    await model.prepareStartupIfNeeded()
+    XCTAssertTrue(model.isLoggedIn)
+    await stub.respond("/system/global", json: #"{"success":true,"data":{"BACKEND_VERSION":"v3.0.3"}}"#)
+    let before = await count("/system/global")
+    NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+    manager.logout()
+    try await Task.sleep(for: .milliseconds(100))
+    let after = await count("/system/global")
+    XCTAssertEqual(after, before)
+    XCTAssertNil(manager.current.settings)
+    XCTAssertNil(model.backendVersionWarning)
+  }
+
+  func testQueuedPaginatorNoticeCannotFollowLogout() async throws {
+    let manager = try await login()
+    let notifications = NotificationManager(manager: manager)
+    NotificationCenter.default.post(name: .paginatorDidReachErrorLimit, object: manager.current)
+    manager.logout()
+    await withCheckedContinuation { continuation in
+      DispatchQueue.main.async { continuation.resume() }
+    }
+    XCTAssertFalse(notifications.isShowing)
   }
 
   func testColdPendingRenewalKeepsLastOwnerAndRequiresPrimaryCheck() async throws {

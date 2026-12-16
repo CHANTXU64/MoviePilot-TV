@@ -3535,6 +3535,20 @@ final class PlaybackCoordinatorTests: XCTestCase {
   }
 
   func testSessionChangeDuringResolveDropsResult() async throws {
+    let coordinator = try await resolveDuringAccountUpdate(switchingUser: true)
+    // Emby 请求可以跑完，旧账号的准备结果不能接管播放器。
+    XCTAssertNil(coordinator.session)
+  }
+
+  func testSameAccountTokenRefreshDuringResolveStartsRequestedMovie() async throws {
+    let coordinator = try await resolveDuringAccountUpdate(switchingUser: false)
+    defer { coordinator.endCurrentSession() }
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.item.id, "m1")
+    XCTAssertFalse(session.isStopped)
+  }
+
+  private func resolveDuringAccountUpdate(switchingUser: Bool) async throws -> PlaybackCoordinator {
     let gate = DispatchSemaphore(value: 0)
     PlaybackURLProtocol.stub.configure {
       $0.mediaServers = "[\(Self.embyServer(name: "emby", host: "lan.playback-tests.local"))]"
@@ -3548,17 +3562,19 @@ final class PlaybackCoordinatorTests: XCTestCase {
     coordinator.play(.serverItem(serverName: "emby", itemID: "m1"))
     let task = try XCTUnwrap(coordinator.resolveTaskForTesting)
 
-    for _ in 0..<200 where !PlaybackURLProtocol.stub.requests().contains(where: { $0.url.path.hasSuffix("/Users") }) {
-      try await Task.sleep(for: .milliseconds(10))
-    }
-    service.tokenForTesting = "another-token"
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/Users") } }
+    XCTAssertTrue(coordinator.isResolving)
+    XCTAssertNil(coordinator.session)
+    let original = service.session
+    replacePlaybackAccount(on: service, switchingUser: switchingUser)
+    XCTAssertNotEqual(service.session.credentialID, original.credentialID)
+    XCTAssertEqual(service.session.instanceID == original.instanceID, !switchingUser)
     gate.signal()
     await task.value
 
-    // Emby 请求与 MoviePilot 会话无关，可以跑完；结果在发布前按会话丢弃。
-    XCTAssertNil(coordinator.session)
     XCTAssertNil(coordinator.failure)
     XCTAssertFalse(coordinator.isResolving)
+    return coordinator
   }
 
   func testConnectionIsReusedAcrossPlays() async throws {
@@ -6119,6 +6135,26 @@ final class PlaybackCoordinatorTests: XCTestCase {
   }
 
   func testAccountChangeDuringSwitchPublishesNothing() async throws {
+    let (coordinator, first, result) = try await switchDuringAccountUpdate(switchingUser: true)
+    defer { coordinator.endCurrentSession() }
+    guard case .discarded = result else { return XCTFail("账号切换后不应发布，实际 \(String(describing: result))") }
+    XCTAssertEqual(first.item.id, "e1", "没有换成新条目")
+    XCTAssertFalse(first.isStopped)
+  }
+
+  func testSameAccountTokenRefreshDuringSwitchContinuesInOriginalSession() async throws {
+    let (coordinator, first, result) = try await switchDuringAccountUpdate(switchingUser: false)
+    defer { coordinator.endCurrentSession() }
+    guard case .switched = result else { return XCTFail("同账号换票后应切到下一集，实际 \(String(describing: result))") }
+    XCTAssertTrue(coordinator.session === first)
+    XCTAssertEqual(first.item.id, "e2")
+    XCTAssertFalse(first.isStopped)
+    XCTAssertNil(coordinator.failure)
+  }
+
+  private func switchDuringAccountUpdate(switchingUser: Bool) async throws
+    -> (PlaybackCoordinator, PlaybackSession, PlaybackCoordinator.SwitchResult?)
+  {
     let service = makeService()
     let coordinator = makeCoordinator(service)
     let first = try await startEpisodeSession(coordinator)
@@ -6129,18 +6165,20 @@ final class PlaybackCoordinatorTests: XCTestCase {
 
     coordinator.switchItem(to: "e2", in: first) { result = $0 }
     let task = try XCTUnwrap(coordinator.switchTaskForTesting)
-    for _ in 0..<200
-    where !PlaybackURLProtocol.stub.requests().dropFirst(before).contains(where: { $0.url.path.hasSuffix("/PlaybackInfo") }) {
-      try await Task.sleep(for: .milliseconds(10))
+    try await waitUntil {
+      PlaybackURLProtocol.stub.requests().dropFirst(before).contains { $0.url.path.hasSuffix("/Items/e2/PlaybackInfo") }
     }
-    service.tokenForTesting = "another-token"
+    XCTAssertEqual(first.item.id, "e1")
+    XCTAssertNil(result)
+    let original = service.session
+    replacePlaybackAccount(on: service, switchingUser: switchingUser)
+    XCTAssertNotEqual(service.session.credentialID, original.credentialID)
+    XCTAssertEqual(service.session.instanceID == original.instanceID, !switchingUser)
     gate.signal()
     await task.value
 
-    guard case .discarded = result else { return XCTFail("账号切换后不应发布，实际 \(String(describing: result))") }
-    XCTAssertEqual(first.item.id, "e1", "没有换成新条目")
-    XCTAssertFalse(first.isStopped)
-    coordinator.endCurrentSession()
+    XCTAssertNil(coordinator.switchTaskForTesting)
+    return (coordinator, first, result)
   }
 
   func testCancelDuringResolveKeepsNothing() async throws {
@@ -11677,7 +11715,7 @@ extension PlaybackCoordinatorTests {
     coordinator.endCurrentSession()
   }
 
-  // MARK: - 起播预热（§7.2）
+  // MARK: - 起播预热
 
   /// MoviePilot 详情（`/api/v1/media/100`）被请求了几次：预热命中时起播不该再查。
   private func mediaDetailReads() -> Int {
@@ -12856,7 +12894,8 @@ extension PlaybackCoordinatorTests {
     try await checkHomeResumeAfterKeyRejection(focus: true, replaced: false)
   }
 
-  /// 起播按外部编号查找条目不请求版本列表（§7.2 第 5 条）；详情页电影进度仍要，见 `testMovieProgressViaProviderSearch...`。
+  /// 起播按外部编号查找条目时不请求版本列表。详情页计算电影进度仍需各版本的时长，
+  /// 见 `testMovieProgressViaProviderSearchRequestsMediaSourcesAndUsesMainRuntime`。
   func testStartSearchDoesNotRequestMediaSources() async throws {
     PlaybackURLProtocol.stub.configure {
       $0.mediaServers = "[\(Self.embyServer(name: "emby", host: "lan.playback-tests.local"))]"
@@ -13823,7 +13862,7 @@ extension PlaybackCoordinatorTests {
   }
 
   func testLogoutAndPermissionChangeInvalidatePlaybackScope() async throws {
-    // 登出和权限变化都会换掉界面身份（`uiIdentity`），播放作用域随之拆除，旧队列不再上报。
+    // 登出或权限变化会重建页面并拆除原播放作用域，旧队列不能再上报。
     for change in ["logout", "permission"] {
       let service = makeSessionOwnedPlaybackService()
       let coordinator = service.sessionScope.playbackCoordinator

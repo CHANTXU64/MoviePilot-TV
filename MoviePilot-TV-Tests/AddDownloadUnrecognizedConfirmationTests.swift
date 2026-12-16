@@ -430,6 +430,7 @@ final class AddDownloadUnrecognizedConfirmationTests: XCTestCase {
     await viewModel.addDownload()
     XCTAssertTrue(viewModel.isShowingUnrecognizedConfirmation)
 
+    // 确认框绑定这次下载的目标和会话实例。同账号换票仍可确认，切到别人再切回来则不能沿用。
     service.replaceSessionForTesting(
       baseURL: "http://add-download-unrecognized.local",
       token: "refreshed-token",

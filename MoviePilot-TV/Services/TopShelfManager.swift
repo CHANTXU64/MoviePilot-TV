@@ -66,6 +66,8 @@ final class TopShelfManager: ObservableObject {
   private var isSynchronizationDeferred = false
   private var refreshPending = false
   private var sourceSessionID: String?
+  /// 直接调用 `refreshNow()` 时也要读所属客户端的设置。换账号后旧客户端仍可能存活，
+  /// 不能用它的后端版本或图片配置为新账号生成货架。
   private var currentSessionSettings: GlobalSettings? { apiService.settings }
 
   init(
@@ -129,6 +131,8 @@ final class TopShelfManager: ObservableObject {
       let initial = self.observedService == nil
       if self.observedService !== self.apiService {
         self.observedService = self.apiService
+        // 切换客户端时一并换掉订阅。当前值由下方 `handleSessionChange` 处理。
+        // 后续 `$settings` 在 willSet 里发值，回调必须用参数，直接读属性仍会拿到旧版本。
         self.settingsObservation = self.apiService.$settings.dropFirst().sink { [weak self] settings in
           self?.handleSettingsChange(settings)
         }
@@ -237,6 +241,8 @@ final class TopShelfManager: ObservableObject {
       if selection != nil { Logger.debug("[TopShelf] 暂不更新：未登录或当前账号无权显示主屏推荐") }
       return
     }
+    // 启动和回前台由 ContentViewModel 加载配置。等它发布后再同步，避免重复请求，
+    // 也避免用默认图片域名和缓存开关生成一批随后就要替换的卡片。
     guard let settings = currentSessionSettings else {
       status = selection == nil ? .disabled : .waitingForConfiguration
       if selection != nil { Logger.debug("[TopShelf] 暂不更新：等服务器设置读到后再更新") }

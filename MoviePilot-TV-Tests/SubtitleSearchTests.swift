@@ -1034,6 +1034,7 @@ final class SubtitleSearchTests: XCTestCase {
     XCTAssertEqual(model.state, .invalidated)
     XCTAssertNotNil(model.failure)
     XCTAssertFalse(model.canSubmit)
+    // 设置项全部禁用后，主按钮改为「关闭」，面板里仍有遥控器能聚焦的操作。
     XCTAssertTrue(model.mustClose)
   }
 

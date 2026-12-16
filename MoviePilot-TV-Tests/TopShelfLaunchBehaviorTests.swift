@@ -1430,9 +1430,8 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertEqual(viewModel.recommendNavigation.path.count, 1)
   }
 
-  /// 回归：同一账号只改权限时，`$session` 发布会把导航栈整棵换掉。
-  /// 入口本身仍然有效（账号没变、目标 Tab 还在）：必须在新栈里重新交接，
-  /// 既不能留下"route 还在、栈没了"的卡死，也不能把用户这次点击丢掉。
+  /// 同一账号的有效权限变化会重建导航栈。目标 Tab 仍可访问时要在新栈里续接用户的点击，
+  /// 否则路由还在等待旧页面呈现，用户既看不到目标页，也退不出等待状态。
   func testPermissionRefreshRehandsOffAccountScopedCardIntoNewStack() async throws {
     let service = makeService()
     let viewModel = ContentViewModel(
@@ -1465,8 +1464,8 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     XCTAssertNil(viewModel.staleTopShelfSignal, "账号没变，不应该提示卡片过期")
   }
 
-  /// 换栈续接要等会话赋值生效：在 `$session` 的 willSet 里入栈会拿到旧 `SessionScope`
-  /// 的预载器，任务随旧作用域一起被取消，新栈里没有预载任务。
+  /// 续接主屏入口要用新 `SessionScope` 的预载器。若沿用旧预载器，任务会随旧作用域取消，
+  /// 新导航栈虽然有目标页，却没有可接管的预载任务。
   func testRehandoffRunsAfterSessionScopeIsReplaced() async throws {
     let service = makeService()
     let viewModel = ContentViewModel(

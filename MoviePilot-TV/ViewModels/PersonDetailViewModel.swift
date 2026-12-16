@@ -20,6 +20,7 @@ class PersonDetailViewModel: ObservableObject {
     var seenKeys = Set<String>()  // Paginator 内部管理
 
     self.paginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 12,
       fetcher: { @MainActor [apiService, person] page in
         // 确保 person.raw_id 存在
@@ -41,7 +42,6 @@ class PersonDetailViewModel: ObservableObject {
         }
         return false  // 没有新内容
       },
-      imageWarmer: apiService.imageWarmer,
       imageWarmURLsProvider: { [apiService] item in
         [item.imageURLs(using: apiService).poster].compactMap(\.self)
       },

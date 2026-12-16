@@ -7,22 +7,12 @@ import XCTest
 @MainActor
 final class DoubanDiscussionResolutionTests: XCTestCase {
   private var service: APIService!
-  private var account: Token!
 
-  override func setUp() {
-    super.setUp()
+  override func setUp() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(DoubanResolutionStubURLProtocol.self))
     DoubanResolutionStubURLProtocol.reset()
 
-    account = Token(
-      access_token: "douban-resolution-token",
-      token_type: "bearer",
-      super_user: FlexibleBool(false),
-      permissions: ["discovery": true, "search": true, "subscribe": false, "manage": false],
-      user_id: 901,
-      user_name: "douban-resolution-user",
-      avatar: nil
-    )
+    let account = makeAccount(token: "douban-resolution-token")
     service = APIService.isolatedTestingInstance()
     service.replaceSessionForTesting(
       baseURL: "http://douban-resolution.local",
@@ -33,12 +23,37 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     setDoubanFeatureToggles(comments: true, recommendations: true)
   }
 
-  override func tearDown() {
+  private func makeAccount(token: String) -> Token {
+    Token(
+      access_token: token,
+      token_type: "bearer",
+      super_user: FlexibleBool(false),
+      permissions: ["discovery": true, "search": true, "subscribe": false, "manage": false],
+      user_id: 901,
+      user_name: "douban-resolution-user",
+      avatar: nil
+    )
+  }
+
+  private func refreshSession(switchingServer: Bool) {
+    let previous = service.session
+    let settings = service.settings
+    let account = makeAccount(token: "another-session-token")
+    service.replaceSessionForTesting(
+      baseURL: switchingServer ? "http://other-douban-resolution.local" : service.baseURL,
+      token: account.access_token,
+      currentUser: account
+    )
+    // 两台服务器支持相同的映射接口，避免因后端版本未知而跳过请求。
+    if switchingServer { service.settings = settings }
+    XCTAssertNotEqual(service.session.credentialID, previous.credentialID)
+    XCTAssertEqual(service.session.instanceID == previous.instanceID, !switchingServer)
+  }
+
+  override func tearDown() async throws {
     setDoubanFeatureToggles(comments: true, recommendations: true)
     APIService.removeURLProtocolForTesting(DoubanResolutionStubURLProtocol.self)
     service = nil
-    account = nil
-    super.tearDown()
   }
 
   // MARK: - 解析规则
@@ -1398,16 +1413,19 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
 
   /// IMDb 直查期间会话变了：不能拿新会话接着走后端识别，结果整轮作废。
   func testSessionChangeDuringResolutionDiscardsResult() async throws {
+    try await checkResolutionDuringSessionUpdate(switchingServer: true)
+  }
+
+  func testSameAccountTokenRefreshDuringResolutionContinuesToComments() async throws {
+    try await checkResolutionDuringSessionUpdate(switchingServer: false)
+  }
+
+  private func checkResolutionDuringSessionUpdate(switchingServer: Bool) async throws {
     let lookups = FakeDoubanLookups()
     lookups.imdbResult = .success(nil)
     lookups.recognitionResult = .success("1292052")
     lookups.onIMDbCall = { [weak self] in
-      guard let self else { return }
-      self.service.replaceSessionForTesting(
-        baseURL: "http://douban-resolution.local",
-        token: "another-session-token",
-        currentUser: self.account
-      )
+      self?.refreshSession(switchingServer: switchingServer)
     }
     let movie = MediaInfo(
       tmdb_id: 278,
@@ -1420,9 +1438,18 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     let viewModel = makeViewModel(detail: movie, lookups: lookups)
 
     viewModel.applyFullDetail(movie)
-    try await Task.sleep(for: .milliseconds(200))
+    try await waitUntil("IMDb 查询后解析结束") {
+      !lookups.imdbCalls.isEmpty && !viewModel.isResolvingDoubanSource
+    }
 
     XCTAssertEqual(lookups.imdbCalls, ["tt0111161"])
+    if !switchingServer {
+      try await waitUntil("换票后继续加载短评") { viewModel.doubanCommentsPaginator.items.count == 1 }
+      XCTAssertEqual(lookups.recognitionCalls.count, 1)
+      XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["1292052"])
+      XCTAssertEqual(viewModel.doubanJumpButtonState, .ready)
+      return
+    }
     XCTAssertTrue(lookups.recognitionCalls.isEmpty, "换会话后不能再走后端识别")
     XCTAssertTrue(DoubanResolutionStubURLProtocol.interestCalls.isEmpty)
     XCTAssertFalse(viewModel.hasDoubanComments)
@@ -3367,8 +3394,21 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
 
   /// 后台季确认的任务还没执行就换了服务器：不能拿新会话把旧页面的映射查询发出去。
   func testRouteSeasonConfirmationDoesNotRequestAfterSessionChange() async throws {
+    try await checkQueuedSeasonConfirmation(switchingServer: true)
+  }
+
+  func testQueuedSeasonConfirmationContinuesAfterSameAccountTokenRefresh() async throws {
+    try await checkQueuedSeasonConfirmation(switchingServer: false)
+  }
+
+  private func checkQueuedSeasonConfirmation(switchingServer: Bool) async throws {
     setDoubanFeatureToggles(comments: false, recommendations: false)
     service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    DoubanResolutionStubURLProtocol.mappingBody = Data(
+      """
+      {"success":true,"data":{"media_source":"douban","media_id":"770011","type":"tv",
+       "season":2,"tmdb_id":654321,"tmdb_type":"tv","tmdb_season":3}}
+      """.utf8)
     let lookups = FakeDoubanLookups()
     let detail = MediaInfo(
       tmdb_id: 654321, source: "themoviedb", title: "测试剧", type: "电视剧")
@@ -3379,13 +3419,17 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
 
     viewModel.applyFullDetail(detail)
     XCTAssertTrue(viewModel.hasRequestedRouteSeasonConfirmationForTesting, "确认任务已排队")
-    service.replaceSessionForTesting(
-      baseURL: "http://douban-resolution.local",
-      token: "another-session-token",
-      currentUser: account
-    )
-    try await Task.sleep(for: .milliseconds(200))
+    refreshSession(switchingServer: switchingServer)
 
+    if !switchingServer {
+      try await waitUntil("换票后确认到第 3 季") { viewModel.tmdbRouteOrigin?.tmdbSeason == 3 }
+      XCTAssertEqual(DoubanResolutionStubURLProtocol.mappingCallCount, 1)
+      XCTAssertEqual(viewModel.tmdbRouteOrigin?.needsSeasonConfirmation, false)
+      return
+    }
+    try await waitUntil("换服务器后结束旧确认") {
+      !viewModel.hasRequestedRouteSeasonConfirmationForTesting
+    }
     XCTAssertEqual(DoubanResolutionStubURLProtocol.mappingCallCount, 0)
     XCTAssertNil(viewModel.tmdbRouteOrigin?.tmdbSeason)
   }

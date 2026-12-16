@@ -890,6 +890,7 @@ class SearchViewModel: ObservableObject {
     // --- Movie Paginator ---
     var movieSeenKeys = Set<String>()
     let newMoviePaginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 7,
       fetcher: { @MainActor [fetcher] _ in
         try await fetcher.fetchMovies()
@@ -900,7 +901,6 @@ class SearchViewModel: ObservableObject {
         currentItems.append(contentsOf: uniqueNewItems)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
       imageWarmURLsProvider: { [apiService] item in
         [item.imageURLs(using: apiService).poster].compactMap(\.self)
       },
@@ -910,6 +910,7 @@ class SearchViewModel: ObservableObject {
     // --- TV Paginator ---
     var tvSeenKeys = Set<String>()
     let newTvPaginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 7,
       fetcher: { @MainActor [fetcher] _ in
         try await fetcher.fetchTVShows()
@@ -920,7 +921,6 @@ class SearchViewModel: ObservableObject {
         currentItems.append(contentsOf: uniqueNewItems)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
       imageWarmURLsProvider: { @MainActor [apiService] item in
         [item.imageURLs(using: apiService).poster].compactMap { $0 }
       },
@@ -930,6 +930,7 @@ class SearchViewModel: ObservableObject {
     // --- Collection Paginator ---
     var collectionSeenKeys = Set<String>()
     let newCollectionPaginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService] page in
         if let selectedSource,
@@ -949,7 +950,6 @@ class SearchViewModel: ObservableObject {
         currentItems.append(contentsOf: uniqueNewItems)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
       imageWarmURLsProvider: { @MainActor [apiService] item in
         [item.imageURLs(using: apiService).poster].compactMap { $0 }
       },
@@ -961,6 +961,7 @@ class SearchViewModel: ObservableObject {
     // --- Person Paginator ---
     var personSeenIDs = Set<String>()
     let newPersonPaginator = Paginator<Person>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService] page in
         if let selectedSource,
@@ -984,7 +985,6 @@ class SearchViewModel: ObservableObject {
         currentItems.append(contentsOf: uniqueNewItems)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
       imageWarmURLsProvider: { [apiService] item in
         [item.imageURLs(using: apiService).profile].compactMap(\.self)
       },
@@ -995,6 +995,7 @@ class SearchViewModel: ObservableObject {
     if apiService.accessPolicy.canViewShares {
       var shareSeenKeys = Set<String>()
       newSubscriptionSharePaginator = Paginator<MediaInfo>(
+        apiService: apiService,
         threshold: 10,
         fetcher: { @MainActor [apiService] page in
           let shareItems = try await apiService.searchSubscriptionShares(query: query, page: page)
@@ -1009,7 +1010,6 @@ class SearchViewModel: ObservableObject {
           currentItems.append(contentsOf: uniqueNewItems)
           return true
         },
-        imageWarmer: apiService.imageWarmer,
         imageWarmURLsProvider: { [apiService] item in
           [item.imageURLs(using: apiService).poster].compactMap(\.self)
         },

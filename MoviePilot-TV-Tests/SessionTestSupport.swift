@@ -193,13 +193,13 @@ extension APIService {
     return manager
   }
 
-  static func isolatedManager() -> SessionManager {
+  static func isolatedManager(mediaStores: ServerMediaStores = ServerMediaStores()) -> SessionManager {
     let persistence = APIServicePersistenceSnapshot.capture()
     APIServicePersistenceSnapshot.clearForTesting()
     defer { persistence.restore() }
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = apiServiceProtocolClasses
-    return SessionManager(sessionConfiguration: configuration)
+    return SessionManager(sessionConfiguration: configuration, mediaStores: mediaStores)
   }
 
   static func testingInstance() -> APIService {

@@ -6,7 +6,7 @@ struct MoviePilot_TVApp: App {
 
   init() {
     KingfisherCachePolicy.apply(memoryOptimizationEnabled: true)
-    // 测试宿主不读取或迁移持久化会话，也不启动主屏同步。
+    // 测试会自行布置登录记录。宿主不能抢先读取或迁移这些记录，也不能据此发起后台请求或同步主屏。
     guard NSClassFromString("XCTestCase") == nil else {
       sessions = nil
       return

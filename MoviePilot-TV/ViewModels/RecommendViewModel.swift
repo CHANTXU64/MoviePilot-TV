@@ -195,6 +195,7 @@ class RecommendViewModel: ObservableObject {
     var seenKeys = Set<String>()
 
     let newPaginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 24,
       fetcher: { @MainActor [apiService] page in
         try await apiService.fetchRecommend(path: shelf.id, page: page)
@@ -207,7 +208,6 @@ class RecommendViewModel: ObservableObject {
         currentItems.append(contentsOf: uniqueNewItems)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
       imageWarmURLsProvider: { [apiService] item in
         [item.imageURLs(using: apiService).poster].compactMap(\.self)
       },

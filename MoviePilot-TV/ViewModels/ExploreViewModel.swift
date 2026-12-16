@@ -1085,6 +1085,7 @@ class ExploreViewModel: ObservableObject {
     }
 
     let newPaginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 24,
       fetcher: { @MainActor [apiService, source, path] page in
         switch source {
@@ -1115,7 +1116,6 @@ class ExploreViewModel: ObservableObject {
         currentItems.append(contentsOf: uniqueNewItems)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
       imageWarmURLsProvider: { [apiService] item in
         [item.imageURLs(using: apiService).poster].compactMap(\.self)
       },
