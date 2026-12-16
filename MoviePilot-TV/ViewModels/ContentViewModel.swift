@@ -56,7 +56,7 @@ class ContentViewModel: ObservableObject {
   @Published var selectedTab: Tab = .home
 
   private let apiService: APIService
-  private let sessionManager: SessionManager
+  let sessionManager: SessionManager
   private let warningDefaults: UserDefaults
   private let appVersion: String
   private let compatibilityRegistry: BackendCompatibilityRegistry
@@ -749,7 +749,7 @@ class ContentViewModel: ObservableObject {
   }
 }
 
-struct BackendVersionWarningPresentation {
+struct BackendVersionWarningPresentation: Equatable {
   let warning: BackendVersionWarning
   let baseURL: String?
 }

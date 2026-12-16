@@ -11,6 +11,7 @@ class LoginViewModel: ObservableObject {
   @Published var username: String = ""
   @Published var password: String = ""
   @Published private(set) var showsMFAUnsupportedNotice = false
+  @Published private(set) var showsUnsavedSessionNotice = false
   @Published var isLoading = false
   @Published var errorMessage: String?
 
@@ -23,6 +24,7 @@ class LoginViewModel: ObservableObject {
       username = draft.username
       password = draft.password ?? ""
       showsMFAUnsupportedNotice = draft.reason == .mfaUnsupported
+      showsUnsavedSessionNotice = draft.reason == .sessionNotSaved
     } else {
       serverURL = apiService.baseURL
     }
@@ -31,6 +33,7 @@ class LoginViewModel: ObservableObject {
   func login() async -> Bool {
     guard !isLoading else { return false }
     isLoading = true
+    showsUnsavedSessionNotice = false
     errorMessage = nil
     defer { isLoading = false }
     apiService.updateLoginDraft(

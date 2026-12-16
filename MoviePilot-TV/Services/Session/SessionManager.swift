@@ -38,6 +38,32 @@ enum SessionRefreshResult: Equatable {
   case refreshFailed
 }
 
+/// 复用会话规范化后的服务器地址和账号键。两种范围分开编码，管理员同意不依赖用户名。
+enum PlaintextConsentScope: Codable, Hashable {
+  case account(String)
+  case server(String)
+}
+
+struct PlaintextConsentRequest: Identifiable, Equatable {
+  let id = UUID()
+  let profileKey: String
+  let scope: PlaintextConsentScope
+
+  var isServerWide: Bool {
+    if case .server = scope { return true }
+    return false
+  }
+}
+
+enum PlaintextPermission {
+  case none
+  case account
+  case server
+  case inherited
+
+  var canRevoke: Bool { self == .account || self == .server }
+}
+
 /// 会话的唯一持有者和写入方。
 ///
 /// - 会话记录、标记、登录草稿由 `SessionStore` 落盘，`SessionManager` 决定写什么、什么时候写；
@@ -64,8 +90,10 @@ final class SessionManager: ObservableObject {
   private(set) var storedPassword: String?
   /// 记录里的功能权限格式版本；只有登录或 `/user/current` 成功后才升级。
   private(set) var recordFormatVersion: Int?
-  /// 上一次成功落盘的位置，供设置页显示凭据的实际存储方式。
-  private(set) var storageLocation: StoredSessionMarker.Storage
+  @Published private(set) var storageLocation: StoredSessionMarker.Storage
+  @Published private(set) var pendingPlaintextConsent: PlaintextConsentRequest?
+  @Published private var plaintextConsents: Set<PlaintextConsentScope>
+  private var declinedForCurrentLogin = false
 
   #if TESTING
     var mediaMappingStoreFileURLForTesting: URL?
@@ -106,15 +134,20 @@ final class SessionManager: ObservableObject {
     storedPassword = initial.password
     recordFormatVersion = initial.formatVersion
     storageLocation = initial.storage
+    plaintextConsents = store.plaintextConsents
   }
 
-  /// 会话实例初始化完成后绑定回来。初始化期间的落盘都通过 `SessionStore`，这里补齐启动时的一次性记录。
   func attachService(_ service: APIService) {
     self.service = service
-    bootstrapStoredMarkerIfNeeded()
     if session.token != nil {
-      loginDraft = nil
-      store.clearLoginDraft()
+      if storageLocation == .userDefaults {
+        // 旧版独立字段和明文记录都重新尝试钥匙串，并按当前同意范围处理失败。
+        persistSession(session, username: storedUsername, password: storedPassword)
+      } else {
+        store.clearLoginDraft()
+      }
+    } else if !store.hasMarker {
+      store.invalidateRecord(revision: nextStoredRevision())
     }
   }
 
@@ -123,11 +156,6 @@ final class SessionManager: ObservableObject {
       preconditionFailure("SessionManager 还没有绑定会话实例")
     }
     return service
-  }
-
-  var isSessionStoredInKeychain: Bool? {
-    guard session.token != nil else { return nil }
-    return storageLocation == .keychain
   }
 
   // MARK: - 登录与登出
@@ -182,12 +210,9 @@ final class SessionManager: ObservableObject {
   }
 
   func logout() {
-    let revision = nextStoredRevision()
-    store.saveMarker(StoredSessionMarker(revision: revision, storage: .tombstone))
-    storageLocation = .tombstone
+    clearStoredSession()
     loginDraft = nil
     store.clearLoginDraft()
-    store.clearRecordAndLegacyCredentials()
     replaceSession(
       baseURL: session.baseURL,
       token: nil,
@@ -207,19 +232,14 @@ final class SessionManager: ObservableObject {
       password: storedPassword,
       reason: reason
     )
-    loginDraft = draft
-    _ = store.saveLoginDraft(draft)
-
-    let revision = nextStoredRevision()
-    store.saveMarker(StoredSessionMarker(revision: revision, storage: .tombstone))
-    storageLocation = .tombstone
-    store.clearRecordAndLegacyCredentials()
+    clearStoredSession()
+    loginDraft = store.saveLoginDraft(draft)
     replaceSession(
       baseURL: draft.serverURL,
       token: nil,
       currentUser: nil,
       username: draft.username,
-      password: draft.password,
+      password: loginDraft?.password,
       persist: false
     )
   }
@@ -237,8 +257,7 @@ final class SessionManager: ObservableObject {
       password: password,
       reason: resolvedReason
     )
-    loginDraft = draft
-    _ = store.saveLoginDraft(draft)
+    loginDraft = store.saveLoginDraft(draft)
   }
 
   // MARK: - 会话切换
@@ -278,13 +297,19 @@ final class SessionManager: ObservableObject {
       imageNamespace: preserveImageNamespace ? session.imageNamespace : UUID().uuidString
     )
 
+    // 同账号续期保留“不保存”的选择。退出、回到登录页或切换账号后重新询问。
+    if nextState.profileKey != session.profileKey {
+      declinedForCurrentLogin = false
+    }
     if verifiedPermissions {
       recordFormatVersion = StoredSessionRecord.featurePermissionsVersion
     } else if token == nil || token != session.token || normalizedURL != session.baseURL {
       recordFormatVersion = nil
     }
-    if persist {
+    if persist, token?.isEmpty == false {
       persistSession(nextState, username: username, password: password)
+    } else {
+      pendingPlaintextConsent = nil
     }
 
     service.installSessionTransition(to: nextState, cookies: cookies) {
@@ -302,16 +327,66 @@ final class SessionManager: ObservableObject {
     persistSession(session, username: storedUsername, password: storedPassword)
   }
 
+  // MARK: - 本机凭据保存
+
+  var plaintextPermission: PlaintextPermission {
+    plaintextPermission(for: session)
+  }
+
+  private func plaintextPermission(for state: APIServiceSessionState) -> PlaintextPermission {
+    guard state.token != nil else { return .none }
+    if plaintextConsents.contains(.server(state.baseURL)) {
+      return state.currentUser?.canRequestSuperUserEndpoints == true ? .server : .inherited
+    }
+    if let key = state.profileKey, plaintextConsents.contains(.account(key)) {
+      return .account
+    }
+    return .none
+  }
+
+  func respondToPlaintextConsent(_ request: PlaintextConsentRequest, allow: Bool) {
+    guard request == pendingPlaintextConsent else { return }
+    pendingPlaintextConsent = nil
+    guard allow else {
+      declinedForCurrentLogin = true
+      return
+    }
+    plaintextConsents.insert(request.scope)
+    store.plaintextConsents = plaintextConsents
+    // 弹窗期间同账号可能已换票。只保存此刻的内存记录，不在弹窗里持有密码或令牌。
+    persistSession(session, username: storedUsername, password: storedPassword)
+  }
+
+  func revokePlaintextConsent(for snapshot: APIServiceSessionSnapshot) {
+    guard current.isSessionUnchanged(from: snapshot), plaintextPermission.canRevoke else { return }
+
+    if storageLocation == .userDefaults {
+      declinedForCurrentLogin = true
+      clearStoredSession()
+      saveUnsavedSessionPrefill(session, username: storedUsername)
+    }
+    if let key = session.profileKey {
+      plaintextConsents.remove(.account(key))
+    }
+    if session.currentUser?.canRequestSuperUserEndpoints == true {
+      plaintextConsents.remove(.server(session.baseURL))
+    }
+    store.plaintextConsents = plaintextConsents
+  }
+
   private func persistSession(
     _ state: APIServiceSessionState,
     username: String?,
     password: String?
   ) {
     guard let token = state.token, !token.isEmpty else { return }
+    // 已经选择本次不保存时，后台换票也不能重新开启自动登录。退出后主动登录仍先试钥匙串。
+    if storageLocation == .tombstone, declinedForCurrentLogin {
+      saveUnsavedSessionPrefill(state, username: username)
+      return
+    }
     let revision = nextStoredRevision()
-    // 先让旧记录失效；若随后写入或进程中断，重启时宁可退出，也不能复活旧账号。
-    store.saveMarker(StoredSessionMarker(revision: revision, storage: .tombstone))
-    storageLocation = .tombstone
+    store.invalidateRecord(revision: revision)
     let record = StoredSessionRecord(
       formatVersion: recordFormatVersion,
       revision: revision,
@@ -322,34 +397,57 @@ final class SessionManager: ObservableObject {
       password: password,
       imageNamespace: state.imageNamespace
     )
-    storageLocation = store.saveRecord(record)
     loginDraft = nil
+    if store.saveRecordInKeychain(record) {
+      storageLocation = .keychain
+    } else {
+      store.deleteKeychainRecord()
+      if plaintextPermission(for: state) != .none, store.savePlaintextRecord(record) {
+        storageLocation = .userDefaults
+      } else {
+        storageLocation = .tombstone
+        saveUnsavedSessionPrefill(state, username: username)
+        requestPlaintextConsentIfNeeded(for: state)
+        return
+      }
+    }
+    pendingPlaintextConsent = nil
     store.clearLoginDraft()
+  }
+
+  private func requestPlaintextConsentIfNeeded(for state: APIServiceSessionState) {
+    // 只有 token 的旧记录先留在内存，等 /user/current 补齐身份后再问。
+    guard let key = state.profileKey, let user = state.currentUser,
+      let id = user.user_id, id > 0, !declinedForCurrentLogin,
+      plaintextPermission(for: state) == .none
+    else {
+      pendingPlaintextConsent = nil
+      return
+    }
+    let scope: PlaintextConsentScope = user.canRequestSuperUserEndpoints
+      ? .server(state.baseURL) : .account(key)
+    if pendingPlaintextConsent?.profileKey != key || pendingPlaintextConsent?.scope != scope {
+      pendingPlaintextConsent = PlaintextConsentRequest(profileKey: key, scope: scope)
+    }
+  }
+
+  private func saveUnsavedSessionPrefill(_ state: APIServiceSessionState, username: String?) {
+    store.saveLoginDraft(LoginDraft(
+      serverURL: state.baseURL,
+      username: username ?? state.currentUser?.user_name ?? "",
+      password: nil,
+      reason: .sessionNotSaved
+    ))
+  }
+
+  private func clearStoredSession() {
+    store.invalidateRecord(revision: nextStoredRevision())
+    store.deleteKeychainRecord()
+    storageLocation = .tombstone
+    pendingPlaintextConsent = nil
   }
 
   private func nextStoredRevision() -> UInt64 {
     max(store.loadMarker()?.revision ?? 0, session.epoch) &+ 1
-  }
-
-  /// 首次以新格式落盘时补上标记；已有标记时不碰磁盘。
-  private func bootstrapStoredMarkerIfNeeded() {
-    guard !store.hasMarker else { return }
-    guard let token = session.token, !token.isEmpty else {
-      store.saveMarker(StoredSessionMarker(revision: 1, storage: .tombstone))
-      storageLocation = .tombstone
-      return
-    }
-    storageLocation = store.saveRecord(
-      StoredSessionRecord(
-        formatVersion: recordFormatVersion,
-        revision: 1,
-        baseURL: session.baseURL,
-        token: token,
-        currentUser: session.currentUser?.withoutPersistedAccessToken(),
-        username: storedUsername,
-        password: storedPassword,
-        imageNamespace: session.imageNamespace
-      )
-    )
   }
 }

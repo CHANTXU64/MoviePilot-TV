@@ -35,6 +35,7 @@ struct SystemView: View {
   @State private var selectedDetail: SystemSettingsDetailItem?
   @State private var updateNotice: AppChangelogEntry?
   @State private var showLogoutConfirmation = false
+  @State private var revokingPlaintext: APIServiceSessionSnapshot?
   @State private var clearingMemory: (kind: SystemViewModel.PlaybackMemory, snapshot: APIServiceSessionSnapshot)?
   @State private var showsEpisodeTrialRule = false
   /// 「货架与顺序」「数据源与顺序」是否处于排序模式；同一时间只有一个排序页在前台。
@@ -168,7 +169,6 @@ struct SystemView: View {
       displayedRoute = route
       pageOffsetDepth = route.count
       consumePendingPage()
-      viewModel.checkKeychainStatus()
       presentUpdateNoticeIfNeeded()
     }
     .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: apiService)) { _ in
@@ -176,6 +176,7 @@ struct SystemView: View {
       selectedDetail = nil
       updateNotice = nil
       showLogoutConfirmation = false
+      revokingPlaintext = nil
       clearingMemory = nil
       showsEpisodeTrialRule = false
     }
@@ -312,6 +313,7 @@ struct SystemView: View {
       .systemSettingsExitCommand(
         isEnabled: !topShelfPresentation.blocksInteraction && isSelected && isActive && page != .root && clearingMemory == nil
       ) {
+        guard revokingPlaintext == nil, !PresentationReadyAction.isModalPresenting else { return }
         // 排序时拿起了一行：返回键先放下，留在本页。
         if movingContentID != nil {
           movingContentID = nil
@@ -700,6 +702,15 @@ struct SystemView: View {
         // 防重入由 SystemViewModel.relogin() 内的 guard !isRefreshing 保证。
         .accessibilityHint(refreshAccessibilityHint)
 
+        if viewModel.plaintextPermission.canRevoke {
+          Button {
+            revokingPlaintext = apiService.sessionSnapshot()
+          } label: {
+            row("撤回明文保存授权", value: viewModel.plaintextPermission == .server ? "此服务器" : "当前账号")
+          }
+          .focused($focusedItem, equals: .revokePlaintext)
+        }
+
         Button {
           showLogoutConfirmation = true
         } label: {
@@ -715,20 +726,37 @@ struct SystemView: View {
 
         VStack(spacing: 24) {
           staticRow("登录状态", viewModel.storageDescription)
+          if viewModel.plaintextPermission == .inherited {
+            staticRow("明文保存", "管理员已允许")
+          }
           staticRow("服务器", viewModel.serverURL.isEmpty ? "未连接" : viewModel.serverURL)
           staticRow("登录用户", viewModel.username.isEmpty ? "未知" : viewModel.username)
           staticRow("MoviePilot 版本", viewModel.backendVersion ?? "未知")
         }
-
-        Text(
-          "密码安全提示：请勿将 MoviePilot 密码与其他服务共用。Apple 钥匙串不可用时，本 App 会自动降级为明文持久化密码；即使 Apple TV 环境相对封闭，仍存在密码泄露风险。"
-        )
-        .font(.body.bold())
-        .foregroundStyle(.secondary)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
       }
       .padding(.leading, 16)
+    }
+    .onChange(of: apiService.session.epoch) { _, _ in revokingPlaintext = nil }
+    .onChange(of: viewModel.plaintextPermission.canRevoke) { _, canRevoke in
+      // 撤回按钮消失后，把焦点交给「刷新登录凭据」，避免落到「退出登录」。
+      guard !canRevoke, isSelected, route.last == .connection, apiService.isLoggedIn else { return }
+      focusFirstItem(on: .connection)
+    }
+    .alert(
+      viewModel.plaintextPermission == .server ? "撤回此服务器的明文保存授权？" : "撤回明文保存授权？",
+      isPresented: Binding(get: { revokingPlaintext != nil }, set: { if !$0 { revokingPlaintext = nil } }),
+      presenting: revokingPlaintext
+    ) { snapshot in
+      Button("取消", role: .cancel) {}
+      Button("撤回", role: .destructive) {
+        apiService.sessionManager.revokePlaintextConsent(for: snapshot)
+      }
+    } message: { _ in
+      if apiService.sessionManager.storageLocation == .userDefaults {
+        Text("本机保存的明文密码将被删除，下次需重新登录。")
+      } else {
+        Text("钥匙串中的登录信息不受影响。")
+      }
     }
     .alert("退出登录", isPresented: $showLogoutConfirmation) {
       Button("取消", role: .cancel) {}
@@ -1822,7 +1850,7 @@ struct SystemView: View {
       case .logs:
         return "查看本机保存的应用日志，可按级别和时间筛选，最长保留 7 天。"
       case .allSites, .site, .allSubtitleSites, .subtitleSite, .defaultMediaSource, .mediaSource,
-        .relogin, .logout,
+        .relogin, .revokePlaintext, .logout,
         .hardFilterNone, .softFilterNone, .hardFilterRule, .softFilterRule,
         .recommendationShelf, .recommendationOrdering, .recommendationResetOrder,
         .exploreContentOrdering, .exploreContentResetOrder, .exploreSource,
@@ -2060,6 +2088,7 @@ enum SystemSettingsFocus: Hashable {
   case hardFilter
   case softFilter
   case relogin
+  case revokePlaintext
   case logout
   case hardFilterNone
   case softFilterNone

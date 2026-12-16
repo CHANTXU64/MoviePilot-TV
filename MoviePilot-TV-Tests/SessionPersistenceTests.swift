@@ -130,7 +130,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(restoredService.loginDraft?.reason, .missingServerURL)
   }
 
-  func testLoginDraftLoadsFromUserDefaultsFallback() {
+  func testLegacyPlaintextLoginDraftMigratesToKeychain() {
     let sharedService = APIService.shared
     let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
     defer { snapshot.restore(to: sharedService) }
@@ -156,6 +156,8 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(restoredService.loginDraft?.username, "fallback-user")
     XCTAssertEqual(restoredService.loginDraft?.password, "fallback-password")
     XCTAssertEqual(restoredService.loginDraft?.reason, .credentialsRejected)
+    XCTAssertNil(UserDefaults.standard.object(forKey: "loginDraft.v1"))
+    XCTAssertEqual(APIService.testingInstance().loginDraft, restoredService.loginDraft)
   }
 
   func testLoginDraftTombstoneBlocksStalePasswordCopies() {
