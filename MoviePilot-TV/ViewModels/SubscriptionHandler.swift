@@ -151,17 +151,16 @@ class SubscriptionHandler: ObservableObject {
 
   @discardableResult
   func updatePreloadedSubscription(afterSaving saved: Subscribe, requested: Subscribe? = nil) -> Bool {
-    recordMenuSubscription(saved.id, for: saved.navigationMediaInfo())
+    let media = saved.navigationMediaInfo()
+    recordMenuSubscription(saved.id, for: media)
+    var aliases = Set<MediaIdentity>()
     // 后端可能将本次新增的豆瓣等电影转换为 TMDB。原卡片也要更新，删除仍须重新核对记录。
     if let requested, requested.id == nil, requested.type == "电影", saved.type == requested.type,
-      requested.season == saved.season, requested.identity != saved.identity {
+      requested.season == saved.season, let source = requested.identity, source != saved.identity {
       recordMenuSubscription(saved.id, for: requested.navigationMediaInfo())
+      aliases.insert(source)
     }
-    guard let mediaId = saved.apiMediaId,
-      let task = mediaPreloader.findTask(byMediaId: mediaId)
-    else { return false }
-    task.isSubscribed = true
-    return true
+    return mediaPreloader.markSubscribed(for: media, aliases: aliases)
   }
 
   func confirmUnsubscribe() {

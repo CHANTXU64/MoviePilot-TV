@@ -77,8 +77,23 @@ final class SessionScope {
       season = media.season
     }
   }
-  /// 同一条订阅可能同时显示在原来源和 TMDB 卡片上。记录号只用于同步移除这些显示状态。
+  /// 记录号关联同一条订阅的原来源和 TMDB 卡片，便于同时恢复或移除显示状态。
   @Published var confirmedMenuSubscriptions: [MenuSubscription: Int] = [:]
+
+  /// 从订阅列表编辑时没有卡片回调。重新核实记录后，也要恢复换票前已知的原来源卡片。
+  func restoreMenuSubscription(_ row: Subscribe, aliases: [MenuSubscription]) {
+    let media = row.navigationMediaInfo()
+    guard let id = row.id, let key = MenuSubscription(media) else { return }
+    var restored = confirmedMenuSubscriptions
+    var sources = Set<MediaIdentity>()
+    for alias in aliases + [key] where alias.type == key.type && alias.season == key.season {
+      guard restored[alias] == nil || restored[alias] == id else { continue }
+      restored[alias] = id
+      sources.insert(alias.identity)
+    }
+    mediaPreloader.markSubscribed(for: media, aliases: sources)
+    if restored != confirmedMenuSubscriptions { confirmedMenuSubscriptions = restored }
+  }
 
   enum RemovedSubscription {
     case record(Int)

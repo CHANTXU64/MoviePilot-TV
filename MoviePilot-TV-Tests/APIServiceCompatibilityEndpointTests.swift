@@ -3762,7 +3762,9 @@ final class MediaMappingTests: XCTestCase {
     XCTAssertEqual(task.tmdbTarget?.tmdb_id, 456)
     XCTAssertEqual(task.tmdbTarget?.type, "电视剧")
     XCTAssertEqual(task.isSubscribed, false)
-    XCTAssertNil(preloader.findTask(byMediaId: "tmdb:456"))
+    XCTAssertNil(task.tmdbId)
+    XCTAssertFalse(preloader.markSubscribed(for: MediaInfo(tmdb_id: 456, type: "电影")))
+    XCTAssertEqual(task.isSubscribed, false)
 
     let viewModel = MediaDetailViewModel(detail: try XCTUnwrap(task.fullDetail), apiService: service)
     viewModel.preloadTask = task
