@@ -2,28 +2,6 @@ import Combine
 import Foundation
 import Kingfisher
 
-enum SessionRefreshResult: Equatable {
-  case alreadyRefreshed
-  case noStoredSession
-  case skippedWithoutCredentials
-  case refreshed
-  case refreshFailed
-}
-
-enum LoginDraftReason: String, Codable, Equatable {
-  case credentialsRejected
-  case mfaUnsupported
-  case missingCredentials
-  case missingServerURL
-}
-
-struct LoginDraft: Codable, Equatable {
-  let serverURL: String
-  let username: String
-  let password: String?
-  let reason: LoginDraftReason
-}
-
 /// 统一错误文本选择器：逐项 trim 后按顺序取首个非空文本；全部无效返回 nil。
 nonisolated func trimmedNonEmpty(_ candidates: [String?]) -> String? {
   for candidate in candidates {
@@ -53,31 +31,11 @@ nonisolated struct SubscriptionLookupResult: Equatable, Sendable {
   let isResolvedMediaId: Bool
 }
 
-struct APIServiceSessionSnapshot: Equatable {
-  let epoch: UInt64
-}
-
-struct APIServiceSessionState: Equatable {
+/// 登录请求成功后需要一次性交给 `SessionManager` 的结果：凭据、地址和候选传输里拿到的 Cookie。
+struct APIServiceLoginResult {
+  let token: Token
   let baseURL: String
-  let token: String?
-  let currentUser: Token?
-  let epoch: UInt64
-  let imageNamespace: String
-
-  var profileKey: String? {
-    guard let userId = currentUser?.user_id else { return nil }
-    return "\(baseURL)|user:\(userId)"
-  }
-
-  var uiIdentity: String {
-    guard token != nil else { return "logged-out" }
-    guard let profileKey else { return "pending:\(baseURL)" }
-    return "\(profileKey)|\(permissionFingerprint)"
-  }
-
-  private var permissionFingerprint: String {
-    currentUser?.userPermissions.fingerprint ?? ""
-  }
+  let cookies: [HTTPCookie]
 }
 
 private struct APIServiceSessionLease {
@@ -123,30 +81,6 @@ private final class APIServiceSessionRuntime: @unchecked Sendable {
     transport.invalidateAndCancel()
     imageDownloader.cancelAll()
   }
-}
-
-private struct StoredSessionRecord: Codable {
-  /// 缺失表示旧客户端只保存了分类。只有登录或 /user/current 成功后才升级。
-  static let featurePermissionsVersion = 1
-  let formatVersion: Int?
-  let revision: UInt64
-  let baseURL: String
-  let token: String
-  let currentUser: Token?
-  let username: String?
-  let password: String?
-  let imageNamespace: String
-}
-
-private struct StoredSessionMarker: Codable {
-  enum Storage: String, Codable {
-    case keychain
-    case userDefaults
-    case tombstone
-  }
-
-  let revision: UInt64
-  let storage: Storage
 }
 
 private struct CurrentUserResponse: Decodable {
@@ -335,29 +269,27 @@ nonisolated enum MediaServerImageThumbnail {
 
 @MainActor
 class APIService: ObservableObject {
-  static let shared = APIService()
+  /// 全局唯一的会话实例。实例由 `SessionManager` 绑定，`shared` 只是入口别名。
+  static let appInstance = APIService(sessionManager: SessionManager())
+  static var shared: APIService { SessionManager.shared.current }
   static let sessionRefreshAppVersionKey = "lastSessionRefreshAppVersion"
-  private static let keychainService = "MoviePilot-TV"
-  private static let accessTokenAccount = "accessToken"
-  private static let currentUserAccount = "currentUser"
-  private static let sessionRecordAccount = "sessionRecord.v2"
-  private static let sessionMarkerKey = "sessionMarker.v2"
-  private static let loginDraftAccount = "loginDraft.v1"
-  private static let loginDraftMarkerKey = "loginDraftMarker.v1"
-  private static let defaultBaseURL = "http://192.168.1.1:3000"
   private static let ambiguousAuthenticationChallengeLimit = 3
   private static let authenticationRetryDelays: [TimeInterval] = [2, 5, 15, 30, 60]
 
-  @Published private(set) var session: APIServiceSessionState
+  /// 会话状态的唯一持有者是 `SessionManager`；这里只读，避免出现第二份状态。
+  var session: APIServiceSessionState { sessionManager.session }
+  let sessionManager: SessionManager
   private let sessionConfiguration: URLSessionConfiguration
   private var runtime: APIServiceSessionRuntime
   private var activeSessionScope: SessionScope?
-  private var storedUsername: String?
-  private var storedPassword: String?
-  private var recordFormatVersion: Int?
-  private var storageLocation: StoredSessionMarker.Storage = .tombstone
   private var activeCandidateLoginCounts: [UInt64: Int] = [:]
-  var loginDraft: LoginDraft?
+  private var sessionObservation: AnyCancellable?
+
+  /// 登录草稿由会话管理器落盘，这里保留同名入口给登录页和测试使用。
+  var loginDraft: LoginDraft? {
+    get { sessionManager.loginDraft }
+    set { sessionManager.loginDraft = newValue }
+  }
 
   /// 与当前会话同寿命。阻止自动重试时同时收回已排队的任务，成功校验或换会话后重新开放。
   private enum AuthenticationRetry {
@@ -377,7 +309,7 @@ class APIService: ObservableObject {
 
   #if TESTING
     var storedCredentialsForTesting: (username: String?, password: String?) {
-      (storedUsername, storedPassword)
+      (sessionManager.storedUsername, sessionManager.storedPassword)
     }
 
     /// 测试用：会话作用域里的播放协调器由测试创建（连媒体服务器、查 TMDB 走测试替身），详情页等经 `sessionScope` 拿到的就是它。
@@ -389,35 +321,22 @@ class APIService: ObservableObject {
       return false
     }
     /// 测试用：在首次使用前指定确认关系的缓存文件，避免同一用例组共用生产缓存。
-    var mediaMappingStoreFileURLForTesting: URL?
+    var mediaMappingStoreFileURLForTesting: URL? {
+      get { sessionManager.mediaMappingStoreFileURLForTesting }
+      set { sessionManager.mediaMappingStoreFileURLForTesting = newValue }
+    }
     /// 测试用：在首次使用前指定名称识别反向缓存的文件。
-    var recognitionRejectionStoreFileURLForTesting: URL?
+    var recognitionRejectionStoreFileURLForTesting: URL? {
+      get { sessionManager.recognitionRejectionStoreFileURLForTesting }
+      set { sessionManager.recognitionRejectionStoreFileURLForTesting = newValue }
+    }
   #endif
 
-  /// 后端确认过的跨来源 → TMDB 关系：按服务器隔离、跨账号复用、存 30 天，不随会话作用域拆除。
-  /// 测试实例默认只存内存（不写盘、不留临时文件），同一 baseURL 的用例互不可见；
-  /// 要验证落盘的用例用 `mediaMappingStoreFileURLForTesting` 指定文件。
-  private lazy var mediaMappingStoreStorage: MediaMappingStore = {
-    #if TESTING
-      MediaMappingStore(fileURL: mediaMappingStoreFileURLForTesting)
-    #else
-      return MediaMappingStore()
-    #endif
-  }()
-
-  var mediaMappingStore: MediaMappingStore { mediaMappingStoreStorage }
-
-  /// 名称识别的反向缓存：跳过去后年份明显对不上的 TMDB 条目，这个来源以后不再用。
-  /// 和确认关系一样按服务器隔离、不随会话作用域拆除；测试实例默认只存内存。
-  private lazy var recognitionRejectionStoreStorage: MediaRecognitionRejectionStore = {
-    #if TESTING
-      MediaRecognitionRejectionStore(fileURL: recognitionRejectionStoreFileURLForTesting)
-    #else
-      return MediaRecognitionRejectionStore()
-    #endif
-  }()
-
-  var recognitionRejectionStore: MediaRecognitionRejectionStore { recognitionRejectionStoreStorage }
+  /// 跨账号复用的确认关系和识别反向缓存由会话管理器持有。
+  var mediaMappingStore: MediaMappingStore { sessionManager.mediaMappingStore }
+  var recognitionRejectionStore: MediaRecognitionRejectionStore {
+    sessionManager.recognitionRejectionStore
+  }
 
   var baseURL: String { session.baseURL }
   var token: String? { session.token }
@@ -427,20 +346,20 @@ class APIService: ObservableObject {
     profileKey(for: session)
   }
 
-  /// 按指定会话状态计算账号键；`$session` 的 `willSet` 回调里 `self.session` 还是旧值，须传回调给的新 `session`。
+  /// 按指定会话状态计算账号键；会话发布的 willSet 回调里 `self.session` 还是旧值，须传回调给的新 `session`。
   func profileKey(for session: APIServiceSessionState) -> String? {
     if let key = session.profileKey {
       return key
     }
-    return Self.persistedProfileKey(baseURL: session.baseURL, token: session.token)
+    return persistedProfileKey(baseURL: session.baseURL, token: session.token)
   }
   var uiIdentity: String { session.uiIdentity }
 
   /// 会话身份尚未恢复（token-only 会话在 /user/current 恢复完成前或恢复失败）时，
   /// 回退到持久化且与当前 token 匹配的已验证快照，避免四类 profile 偏好读写静默失效。
-  private static func persistedProfileKey(baseURL: String, token: String?) -> String? {
+  private func persistedProfileKey(baseURL: String, token: String?) -> String? {
     guard let token, !token.isEmpty,
-      let storedUser = loadStoredCurrentUser(),
+      let storedUser = sessionManager.store.loadStoredCurrentUser(),
       let restoredUser = storedUser.withRestoredAccessToken(token),
       let userId = restoredUser.user_id
     else {
@@ -450,8 +369,7 @@ class APIService: ObservableObject {
   }
 
   var isSessionStoredInKeychain: Bool? {
-    guard session.token != nil else { return nil }
-    return storageLocation == .keychain
+    sessionManager.isSessionStoredInKeychain
   }
 
   @Published var settings: GlobalSettings? {
@@ -542,137 +460,17 @@ class APIService: ObservableObject {
     guard isSessionUnchanged(from: snapshot) else { throw CancellationError() }
   }
 
-  private enum StoredCurrentUserState {
-    case missing
-    case invalidToken
-    case restored(Token)
-  }
-
-  private static var storedAccessToken: String? {
-    KeychainHelper.shared.read(service: keychainService, account: accessTokenAccount)
-      ?? UserDefaults.standard.string(forKey: accessTokenAccount)
-  }
-
-  private static func loadStoredCurrentUser() -> Token? {
-    guard
-      let json = KeychainHelper.shared.read(service: keychainService, account: currentUserAccount)
-        ?? UserDefaults.standard.string(forKey: currentUserAccount),
-      let data = json.data(using: .utf8)
-    else {
-      return nil
-    }
-    return try? JSONDecoder().decode(Token.self, from: data)
-  }
-
-  private static func loadStoredLoginDraft() -> LoginDraft? {
-    let defaults = UserDefaults.standard
-    if let marker = loadLoginDraftMarker() {
-      let json: String?
-      switch marker.storage {
-      case .keychain:
-        json = KeychainHelper.shared.read(service: keychainService, account: loginDraftAccount)
-      case .userDefaults:
-        json = defaults.string(forKey: loginDraftAccount)
-      case .tombstone:
-        json = nil
-      }
-      return decodeLoginDraft(json)
-    }
-
-    // Marker 存在但损坏时失败关闭，避免重新加载已失去权威性的旧密码副本。
-    guard defaults.object(forKey: loginDraftMarkerKey) == nil else { return nil }
-
-    // 兼容本次 marker 引入前的草稿；旧实现中 UserDefaults 是 Keychain 失败后的新副本。
-    guard let legacyDraft = decodeLoginDraft(
-      defaults.string(forKey: loginDraftAccount)
-        ?? KeychainHelper.shared.read(service: keychainService, account: loginDraftAccount)
-    ) else {
-      return nil
-    }
-    _ = persistLoginDraft(legacyDraft)
-    return legacyDraft
-  }
-
-  @discardableResult
-  private static func persistLoginDraft(_ draft: LoginDraft) -> Bool {
-    guard
-      let data = try? JSONEncoder().encode(draft),
-      let json = String(data: data, encoding: .utf8)
-    else {
-      return false
-    }
-    let revision = nextLoginDraftRevision()
-    persistLoginDraftMarker(StoredSessionMarker(revision: revision, storage: .tombstone))
-    if KeychainHelper.shared.save(json, service: keychainService, account: loginDraftAccount) {
-      UserDefaults.standard.removeObject(forKey: loginDraftAccount)
-      persistLoginDraftMarker(StoredSessionMarker(revision: revision, storage: .keychain))
-      return true
-    }
-    UserDefaults.standard.set(json, forKey: loginDraftAccount)
-    persistLoginDraftMarker(StoredSessionMarker(revision: revision, storage: .userDefaults))
-    return true
-  }
-
-  private static func clearStoredLoginDraft() {
-    let revision = nextLoginDraftRevision()
-    persistLoginDraftMarker(StoredSessionMarker(revision: revision, storage: .tombstone))
-    _ = KeychainHelper.shared.delete(service: keychainService, account: loginDraftAccount)
-    UserDefaults.standard.removeObject(forKey: loginDraftAccount)
-  }
-
-  private static func decodeLoginDraft(_ json: String?) -> LoginDraft? {
-    guard let json, let data = json.data(using: .utf8) else { return nil }
-    return try? JSONDecoder().decode(LoginDraft.self, from: data)
-  }
-
-  private static func loadLoginDraftMarker() -> StoredSessionMarker? {
-    guard let data = UserDefaults.standard.data(forKey: loginDraftMarkerKey) else { return nil }
-    return try? JSONDecoder().decode(StoredSessionMarker.self, from: data)
-  }
-
-  private static func nextLoginDraftRevision() -> UInt64 {
-    (loadLoginDraftMarker()?.revision ?? 0) &+ 1
-  }
-
-  private static func persistLoginDraftMarker(_ marker: StoredSessionMarker) {
-    guard let data = try? JSONEncoder().encode(marker) else { return }
-    UserDefaults.standard.set(data, forKey: loginDraftMarkerKey)
-  }
-
-  private static func clearStoredSessionCredentials() {
-    [
-      accessTokenAccount,
-      currentUserAccount,
-      "username",
-      "password",
-    ].forEach { account in
-      if !KeychainHelper.shared.delete(service: keychainService, account: account) {
-        Logger.warning("Failed to delete keychain item for account: \(account)")
-      }
-      UserDefaults.standard.removeObject(forKey: account)
-    }
-  }
-
-  private static func storedCurrentUserState(storedToken: String) -> StoredCurrentUserState {
-    guard let storedUser = loadStoredCurrentUser() else { return .missing }
-    guard storedUser.hasKnownFeaturePermissions else { return .missing }
-    guard let restoredUser = storedUser.withRestoredAccessToken(storedToken) else {
-      return .invalidToken
-    }
-    return .restored(restoredUser)
-  }
-
-  private func restoreCurrentUserFromStorage() -> Bool {
+  func restoreCurrentUserFromStorage() -> Bool {
     guard let storedToken = token else { return false }
-    switch Self.persistedCurrentUserState(storedToken: storedToken) {
+    switch sessionManager.store.persistedCurrentUserState(storedToken: storedToken) {
     case .restored(let restoredUser):
       let cookies = runtime.cookieVault.snapshot()
       replaceSession(
         baseURL: baseURL,
         token: storedToken,
         currentUser: restoredUser,
-        username: storedUsername,
-        password: storedPassword,
+        username: sessionManager.storedUsername,
+        password: sessionManager.storedPassword,
         persist: true,
         cookies: cookies
       )
@@ -682,43 +480,25 @@ class APIService: ObservableObject {
     }
   }
 
-  init(sessionConfiguration: URLSessionConfiguration = .ephemeral) {
-    let initial = Self.loadInitialSession()
+  /// 指定的会话管理器创建实例。会话状态在管理器初始化时已从磁盘恢复。
+  init(sessionManager: SessionManager, sessionConfiguration: URLSessionConfiguration = .ephemeral) {
+    self.sessionManager = sessionManager
     self.sessionConfiguration = sessionConfiguration.copy() as! URLSessionConfiguration
-    session = initial.state
-    loginDraft = initial.loginDraft
     runtime = APIServiceSessionRuntime(
-      identifier: initial.state.imageNamespace,
-      baseURL: initial.state.baseURL,
+      identifier: sessionManager.session.imageNamespace,
+      baseURL: sessionManager.session.baseURL,
       configuration: self.sessionConfiguration
     )
-    storedUsername = initial.username
-    storedPassword = initial.password
-    recordFormatVersion = initial.formatVersion
-    storageLocation = initial.storage
-    if UserDefaults.standard.object(forKey: Self.sessionMarkerKey) == nil {
-      if let token = initial.state.token, !token.isEmpty {
-        storageLocation = persistRecord(
-          StoredSessionRecord(
-            formatVersion: initial.formatVersion,
-            revision: 1,
-            baseURL: initial.state.baseURL,
-            token: token,
-            currentUser: initial.state.currentUser?.withoutPersistedAccessToken(),
-            username: initial.username,
-            password: initial.password,
-            imageNamespace: initial.state.imageNamespace
-          )
-        )
-      } else {
-        persistMarker(StoredSessionMarker(revision: 1, storage: .tombstone))
-        storageLocation = .tombstone
-      }
-    }
-    if initial.state.token != nil {
-      loginDraft = nil
-      Self.clearStoredLoginDraft()
-    }
+    // 视图仍按 `@ObservedObject` 观察本实例；会话发布时同步发出 objectWillChange。
+    sessionObservation = sessionManager.$session
+      .dropFirst()
+      .sink { [weak self] _ in self?.objectWillChange.send() }
+    sessionManager.attachService(self)
+  }
+
+  /// 独立实例（测试和诊断用）：自带一份会话管理器和持久化。
+  convenience init(sessionConfiguration: URLSessionConfiguration = .ephemeral) {
+    self.init(sessionManager: SessionManager(), sessionConfiguration: sessionConfiguration)
   }
 
   // 显式非隔离析构。tvOS 18 的隔离析构回部署会在 TaskLocal 里释放未分配指针。
@@ -734,45 +514,7 @@ class APIService: ObservableObject {
   }
 
   func logout() {
-    let revision = nextStoredRevision()
-    persistMarker(StoredSessionMarker(revision: revision, storage: .tombstone))
-    storageLocation = .tombstone
-    loginDraft = nil
-    Self.clearStoredLoginDraft()
-    clearStoredRecordAndLegacyCredentials()
-    replaceSession(
-      baseURL: baseURL,
-      token: nil,
-      currentUser: nil,
-      username: nil,
-      password: nil,
-      persist: false
-    )
-    NotificationCenter.default.post(name: .sessionDidLogout, object: nil)
-  }
-
-  private func requireReauthentication(reason: LoginDraftReason) {
-    let draft = LoginDraft(
-      serverURL: baseURL,
-      username: storedUsername ?? currentUser?.user_name ?? "",
-      password: storedPassword,
-      reason: reason
-    )
-    loginDraft = draft
-    _ = Self.persistLoginDraft(draft)
-
-    let revision = nextStoredRevision()
-    persistMarker(StoredSessionMarker(revision: revision, storage: .tombstone))
-    storageLocation = .tombstone
-    clearStoredRecordAndLegacyCredentials()
-    replaceSession(
-      baseURL: draft.serverURL,
-      token: nil,
-      currentUser: nil,
-      username: draft.username,
-      password: draft.password,
-      persist: false
-    )
+    sessionManager.logout()
   }
 
   func updateLoginDraft(
@@ -781,15 +523,12 @@ class APIService: ObservableObject {
     password: String,
     reason: LoginDraftReason? = nil
   ) {
-    guard let resolvedReason = reason ?? loginDraft?.reason else { return }
-    let draft = LoginDraft(
-      serverURL: serverURL.trimmingCharacters(in: .whitespacesAndNewlines),
+    sessionManager.updateLoginDraft(
+      serverURL: serverURL,
       username: username,
       password: password,
-      reason: resolvedReason
+      reason: reason
     )
-    loginDraft = draft
-    _ = Self.persistLoginDraft(draft)
   }
 
   private var currentOrStoredUser: Token? {
@@ -797,7 +536,7 @@ class APIService: ObservableObject {
       return currentUser
     }
     guard let token, !token.isEmpty else { return nil }
-    switch Self.persistedCurrentUserState(storedToken: token) {
+    switch sessionManager.store.persistedCurrentUserState(storedToken: token) {
     case .restored(let storedUser):
       return storedUser
     case .invalidToken, .missing:
@@ -828,317 +567,21 @@ class APIService: ObservableObject {
 
   /// 冻结会话的操作只消费一次失效通知；已过期的快照在订阅时立即失效。
   func sessionInvalidationPublisher(for snapshot: APIServiceSessionSnapshot) -> AnyPublisher<Void, Never> {
-    $session
+    sessionManager.$session
       .first { $0.epoch != snapshot.epoch }
       .map { _ in () }
       .eraseToAnyPublisher()
   }
 
-  private struct InitialSession {
-    let state: APIServiceSessionState
-    let username: String?
-    let password: String?
-    let storage: StoredSessionMarker.Storage
-    let loginDraft: LoginDraft?
-    var formatVersion: Int? = nil
-  }
-
-  private static func loadInitialSession() -> InitialSession {
-    let defaults = UserDefaults.standard
-    let storedBaseURL = normalizedBaseURL(defaults.string(forKey: "serverURL"))
-    let fallbackBaseURL = storedBaseURL ?? defaultBaseURL
-    let persistedLoginDraft = loadStoredLoginDraft()
-    if let marker = loadMarker() {
-      return restoreInitialSession(
-        from: marker,
-        fallbackBaseURL: fallbackBaseURL,
-        loginDraft: persistedLoginDraft
-      )
-    }
-
-    // 新格式标记存在但无法解码时必须失败关闭，不能退回旧字段复活已退出的账号。
-    if defaults.object(forKey: sessionMarkerKey) != nil {
-      return loggedOutInitialSession(baseURL: fallbackBaseURL, loginDraft: persistedLoginDraft)
-    }
-
-    return migrateLegacyInitialSession(
-      baseURL: storedBaseURL,
-      fallbackBaseURL: fallbackBaseURL,
-      persistedLoginDraft: persistedLoginDraft,
-      defaults: defaults
-    )
-  }
-
-  private static func restoreInitialSession(
-    from marker: StoredSessionMarker,
-    fallbackBaseURL: String,
-    loginDraft: LoginDraft?
-  ) -> InitialSession {
-    guard marker.storage != .tombstone,
-      let record = loadRecord(from: marker.storage),
-      record.revision == marker.revision,
-      let normalizedURL = normalizedBaseURL(record.baseURL),
-      !record.token.isEmpty
-    else {
-      return loggedOutInitialSession(
-        baseURL: fallbackBaseURL,
-        epoch: marker.revision,
-        loginDraft: loginDraft
-      )
-    }
-
-    let restoredUser = record.currentUser?.withRestoredAccessToken(record.token)
-    guard record.currentUser == nil || restoredUser != nil else {
-      return loggedOutInitialSession(
-        baseURL: fallbackBaseURL,
-        epoch: marker.revision,
-        loginDraft: loginDraft
-      )
-    }
-    return InitialSession(
-      state: APIServiceSessionState(
-        baseURL: normalizedURL,
-        token: record.token,
-        currentUser: restoredUser,
-        epoch: marker.revision,
-        imageNamespace: record.imageNamespace
-      ),
-      username: record.username,
-      password: record.password,
-      storage: marker.storage,
-      loginDraft: nil,
-      formatVersion: record.formatVersion
-    )
-  }
-
-  private static func migrateLegacyInitialSession(
-    baseURL: String?,
-    fallbackBaseURL: String,
-    persistedLoginDraft: LoginDraft?,
-    defaults: UserDefaults
-  ) -> InitialSession {
-    let legacyUsername = KeychainHelper.shared.read(service: keychainService, account: "username")
-      ?? defaults.string(forKey: "username")
-    let legacyPassword = KeychainHelper.shared.read(service: keychainService, account: "password")
-      ?? defaults.string(forKey: "password")
-    guard let legacyToken = storedAccessToken, !legacyToken.isEmpty else {
-      clearStoredSessionCredentials()
-      return loggedOutInitialSession(
-        baseURL: fallbackBaseURL,
-        loginDraft: persistedLoginDraft
-      )
-    }
-    guard let baseURL else {
-      let draft = LoginDraft(
-        serverURL: "",
-        username: legacyUsername ?? "",
-        password: legacyPassword,
-        reason: .missingServerURL
-      )
-      _ = persistLoginDraft(draft)
-      clearStoredSessionCredentials()
-      return loggedOutInitialSession(baseURL: fallbackBaseURL, loginDraft: draft)
-    }
-
-    let legacyUserState = storedCurrentUserState(storedToken: legacyToken)
-    let legacyUser: Token?
-    if case .restored(let user) = legacyUserState {
-      legacyUser = user
-    } else {
-      legacyUser = nil
-    }
-    return InitialSession(
-      state: APIServiceSessionState(
-        baseURL: baseURL,
-        token: legacyToken,
-        currentUser: legacyUser,
-        epoch: 0,
-        imageNamespace: UUID().uuidString
-      ),
-      username: legacyUsername,
-      password: legacyPassword,
-      storage: .userDefaults,
-      loginDraft: nil
-    )
-  }
-
-  private static func loggedOutInitialSession(
-    baseURL: String,
-    epoch: UInt64 = 0,
-    loginDraft: LoginDraft? = nil
-  ) -> InitialSession {
-    InitialSession(
-      state: loggedOutState(baseURL: baseURL, epoch: epoch),
-      username: nil,
-      password: nil,
-      storage: .tombstone,
-      loginDraft: loginDraft
-    )
-  }
-
-  private static func loggedOutState(baseURL: String, epoch: UInt64) -> APIServiceSessionState {
-    APIServiceSessionState(
-      baseURL: baseURL,
-      token: nil,
-      currentUser: nil,
-      epoch: epoch,
-      imageNamespace: UUID().uuidString
-    )
-  }
-
-  private static func normalizedBaseURL(_ rawValue: String?) -> String? {
-    guard let rawValue else { return nil }
-    let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-      .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-    guard let components = URLComponents(string: trimmed),
-      ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
-      components.host != nil
-    else {
-      return nil
-    }
-    return trimmed
-  }
-
-  private static func loadMarker() -> StoredSessionMarker? {
-    guard let data = UserDefaults.standard.data(forKey: sessionMarkerKey) else { return nil }
-    return try? JSONDecoder().decode(StoredSessionMarker.self, from: data)
-  }
-
-  private static func loadRecord(from storage: StoredSessionMarker.Storage) -> StoredSessionRecord? {
-    let json: String?
-    switch storage {
-    case .keychain:
-      json = KeychainHelper.shared.read(service: keychainService, account: sessionRecordAccount)
-    case .userDefaults:
-      json = UserDefaults.standard.string(forKey: sessionRecordAccount)
-    case .tombstone:
-      json = nil
-    }
-    guard let json, let data = json.data(using: .utf8) else { return nil }
-    return try? JSONDecoder().decode(StoredSessionRecord.self, from: data)
-  }
-
-  private static func persistedCurrentUserState(storedToken: String) -> StoredCurrentUserState {
-    if let marker = loadMarker(), marker.storage != .tombstone,
-      let record = loadRecord(from: marker.storage),
-      record.revision == marker.revision,
-      record.token == storedToken,
-      let storedUser = record.currentUser
-    {
-      guard storedUser.hasKnownFeaturePermissions else { return .missing }
-      guard let restoredUser = storedUser.withRestoredAccessToken(storedToken) else {
-        return .invalidToken
-      }
-      return .restored(restoredUser)
-    }
-    return .missing
-  }
-
-  private func nextStoredRevision() -> UInt64 {
-    max(Self.loadMarker()?.revision ?? 0, session.epoch) &+ 1
-  }
-
-  private func persistMarker(_ marker: StoredSessionMarker) {
-    guard let data = try? JSONEncoder().encode(marker) else { return }
-    UserDefaults.standard.set(data, forKey: Self.sessionMarkerKey)
-  }
-
-  @discardableResult
-  private func persistRecord(_ record: StoredSessionRecord) -> StoredSessionMarker.Storage {
-    guard let data = try? JSONEncoder().encode(record),
-      let json = String(data: data, encoding: .utf8)
-    else {
-      return .tombstone
-    }
-
-    let storage: StoredSessionMarker.Storage
-    if KeychainHelper.shared.save(
-      json,
-      service: Self.keychainService,
-      account: Self.sessionRecordAccount
-    ) {
-      storage = .keychain
-      UserDefaults.standard.removeObject(forKey: Self.sessionRecordAccount)
-    } else {
-      storage = .userDefaults
-      UserDefaults.standard.set(json, forKey: Self.sessionRecordAccount)
-    }
-    persistMarker(StoredSessionMarker(revision: record.revision, storage: storage))
-    Self.clearStoredSessionCredentials()
-    return storage
-  }
-
-  private func clearStoredRecordAndLegacyCredentials() {
-    if !KeychainHelper.shared.delete(
-      service: Self.keychainService,
-      account: Self.sessionRecordAccount
-    ) {
-      Logger.warning("Failed to delete keychain item for account: \(Self.sessionRecordAccount)")
-    }
-    UserDefaults.standard.removeObject(forKey: Self.sessionRecordAccount)
-    Self.clearStoredSessionCredentials()
-  }
-
-  private func persistSession(_ state: APIServiceSessionState, username: String?, password: String?) {
-    guard let token = state.token, !token.isEmpty else { return }
-    let revision = nextStoredRevision()
-    // 先让旧记录失效；若随后写入或进程中断，重启时宁可退出，也不能复活旧账号。
-    persistMarker(StoredSessionMarker(revision: revision, storage: .tombstone))
-    storageLocation = .tombstone
-    let record = StoredSessionRecord(
-      formatVersion: recordFormatVersion,
-      revision: revision,
-      baseURL: state.baseURL,
-      token: token,
-      currentUser: state.currentUser?.withoutPersistedAccessToken(),
-      username: username,
-      password: password,
-      imageNamespace: state.imageNamespace
-    )
-    storageLocation = persistRecord(record)
-    loginDraft = nil
-    Self.clearStoredLoginDraft()
-  }
-
-  func replaceSession(
-    baseURL rawBaseURL: String,
-    token: String?,
-    currentUser: Token?,
-    username: String?,
-    password: String?,
-    persist: Bool,
-    verifiedPermissions: Bool = false,
-    cookies: [HTTPCookie] = []
+  /// 会话切换的实例侧：换传输、在原位置发布新状态，再拆除上一份作用域和缓存。
+  ///
+  /// 发布点由 `SessionManager` 给出的 `commit` 决定，必须落在换传输之后、拆旧作用域之前：
+  /// 发布过早会拿到旧传输里的作用域，发布过晚会先看到新缓存命名空间。
+  func installSessionTransition(
+    to nextState: APIServiceSessionState,
+    cookies: [HTTPCookie],
+    commit: () -> Void
   ) {
-    resetAuthenticationRecoveryState()
-    let normalizedURL = Self.normalizedBaseURL(rawBaseURL) ?? session.baseURL
-    let nextEpoch = session.epoch &+ 1
-    let provisional = APIServiceSessionState(
-      baseURL: normalizedURL,
-      token: token,
-      currentUser: currentUser,
-      epoch: nextEpoch,
-      imageNamespace: session.imageNamespace
-    )
-    let preserveImageNamespace = provisional.profileKey != nil
-      && provisional.uiIdentity == session.uiIdentity
-    let nextState = APIServiceSessionState(
-      baseURL: normalizedURL,
-      token: token,
-      currentUser: currentUser,
-      epoch: nextEpoch,
-      imageNamespace: preserveImageNamespace ? session.imageNamespace : UUID().uuidString
-    )
-
-    if verifiedPermissions {
-      recordFormatVersion = StoredSessionRecord.featurePermissionsVersion
-    } else if token == nil || token != session.token || normalizedURL != session.baseURL {
-      recordFormatVersion = nil
-    }
-    if persist {
-      persistSession(nextState, username: username, password: password)
-    }
-
     let oldUIIdentity = session.uiIdentity
     let oldBaseURL = session.baseURL
     let oldRuntime = runtime
@@ -1149,16 +592,36 @@ class APIService: ObservableObject {
     )
     newRuntime.cookieVault.replace(with: cookies)
     runtime = newRuntime
-    session = nextState
-    storedUsername = username
-    storedPassword = password
-    UserDefaults.standard.set(normalizedURL, forKey: "serverURL")
+    commit()
     oldRuntime.cancel()
     releaseSessionScopeIfNeeded(for: nextState)
     invalidateAllSessionCaches()
     if oldUIIdentity != nextState.uiIdentity || oldBaseURL != nextState.baseURL {
       settings = nil
     }
+  }
+
+  /// 会话状态的唯一写入方在 `SessionManager`；这里只保留同名入口给现有调用方和测试。
+  func replaceSession(
+    baseURL rawBaseURL: String,
+    token: String?,
+    currentUser: Token?,
+    username: String?,
+    password: String?,
+    persist: Bool,
+    verifiedPermissions: Bool = false,
+    cookies: [HTTPCookie] = []
+  ) {
+    sessionManager.replaceSession(
+      baseURL: rawBaseURL,
+      token: token,
+      currentUser: currentUser,
+      username: username,
+      password: password,
+      persist: persist,
+      verifiedPermissions: verifiedPermissions,
+      cookies: cookies
+    )
   }
 
   /// 当前会话的共享协作对象。首次使用时创建；拆除只发生在 `replaceSession`。
@@ -1238,8 +701,8 @@ class APIService: ObservableObject {
       }
     }
 
-    let username = storedUsername
-    let password = storedPassword
+    let username = sessionManager.storedUsername
+    let password = sessionManager.storedPassword
 
     guard let username, let password, !username.isEmpty, !password.isEmpty else {
       if currentUser == nil {
@@ -1389,25 +852,27 @@ class APIService: ObservableObject {
       }
     }
 
-    guard let username = storedUsername, let password = storedPassword,
+    guard let username = sessionManager.storedUsername,
+      let password = sessionManager.storedPassword,
       !username.isEmpty, !password.isEmpty
     else {
-      requireReauthentication(reason: .missingCredentials)
+      sessionManager.requireReauthentication(reason: .missingCredentials)
       return .sessionReplaced
     }
 
     do {
-      _ = try await login(username: username, password: password, serverURL: lease.baseURL)
+      _ = try await sessionManager.login(
+        username: username, password: password, serverURL: lease.baseURL)
       return .sessionReplaced
     } catch is CancellationError {
       throw CancellationError()
     } catch APIError.credentialsRejected {
       guard session.epoch == lease.epoch else { throw CancellationError() }
-      requireReauthentication(reason: .credentialsRejected)
+      sessionManager.requireReauthentication(reason: .credentialsRejected)
       return .sessionReplaced
     } catch APIError.mfaUnsupported {
       guard session.epoch == lease.epoch else { throw CancellationError() }
-      requireReauthentication(reason: .mfaUnsupported)
+      sessionManager.requireReauthentication(reason: .mfaUnsupported)
       return .sessionReplaced
     } catch {
       // 断网、超时、服务端错误和未知响应都不是密码认证结论；跳转拒绝属于配置问题，不自动重试。
@@ -1448,10 +913,7 @@ class APIService: ObservableObject {
     guard currentUser != recoveredUser else {
       resetAuthenticationRecoveryState()
       // 只补齐记录版本时，保留在途请求和当前传输。
-      if recordFormatVersion == nil {
-        recordFormatVersion = StoredSessionRecord.featurePermissionsVersion
-        persistSession(session, username: storedUsername, password: storedPassword)
-      }
+      sessionManager.markFeaturePermissionsVerified()
       return
     }
     let cookies = runtime.cookieVault.snapshot()
@@ -1459,8 +921,8 @@ class APIService: ObservableObject {
       baseURL: baseURL,
       token: recoveredUser.access_token,
       currentUser: recoveredUser,
-      username: storedUsername,
-      password: storedPassword,
+      username: sessionManager.storedUsername,
+      password: sessionManager.storedPassword,
       persist: true,
       verifiedPermissions: true,
       cookies: cookies
@@ -1504,7 +966,7 @@ class APIService: ObservableObject {
     didNotifyAmbiguousAuthenticationChallenge = false
   }
 
-  private func resetAuthenticationRecoveryState() {
+  func resetAuthenticationRecoveryState() {
     authenticationRetry = .idle
     resetAmbiguousAuthenticationChallenges()
   }
@@ -1953,13 +1415,30 @@ class APIService: ObservableObject {
   /// 登录获取 Token
   /// - 对应前端: MoviePilot-Frontend/src/pages/login.vue
   /// - 应用场景: 用户登录验证并获取访问令牌。
+  ///
+  /// 会话提交在 `SessionManager.login`：这里只用空凭据的候选传输完成一次请求，
+  /// 不在本方法内换会话，避免传输和记录分两次提交。
   func login(
     username: String,
     password: String,
     serverURL: String? = nil,
     fromLoginPage: Bool = false
   ) async throws -> Token {
-    guard let targetBaseURL = Self.normalizedBaseURL(serverURL ?? baseURL) else {
+    try await sessionManager.login(
+      username: username,
+      password: password,
+      serverURL: serverURL,
+      fromLoginPage: fromLoginPage
+    )
+  }
+
+  func performLoginRequest(
+    username: String,
+    password: String,
+    serverURL: String? = nil,
+    fromLoginPage: Bool = false
+  ) async throws -> APIServiceLoginResult {
+    guard let targetBaseURL = SessionStore.normalizedBaseURL(serverURL ?? baseURL) else {
       throw APIError.invalidURL
     }
     let startingEpoch = session.epoch
@@ -2000,42 +1479,15 @@ class APIService: ObservableObject {
     }
     guard session.epoch == startingEpoch else { throw CancellationError() }
 
-    replaceSession(
+    return APIServiceLoginResult(
+      token: tokenResponse,
       baseURL: targetBaseURL,
-      token: tokenResponse.access_token,
-      currentUser: tokenResponse,
-      username: username,
-      password: password,
-      persist: true,
-      verifiedPermissions: true,
       cookies: candidateRuntime.cookieVault.snapshot()
     )
-
-    return tokenResponse
   }
 
   func reloginStoredSession() async throws -> Token {
-    guard let storedUsername, let storedPassword,
-      !storedUsername.isEmpty, !storedPassword.isEmpty
-    else {
-      throw APIError.credentialsUnavailable
-    }
-    let startingEpoch = session.epoch
-    do {
-      return try await login(
-        username: storedUsername,
-        password: storedPassword,
-        serverURL: baseURL
-      )
-    } catch APIError.credentialsRejected {
-      guard session.epoch == startingEpoch else { throw CancellationError() }
-      requireReauthentication(reason: .credentialsRejected)
-      throw APIError.credentialsRejected
-    } catch APIError.mfaUnsupported {
-      guard session.epoch == startingEpoch else { throw CancellationError() }
-      requireReauthentication(reason: .mfaUnsupported)
-      throw APIError.mfaUnsupported
-    }
+    try await sessionManager.reloginStoredSession()
   }
 
   private func beginCandidateLogin(for epoch: UInt64) {

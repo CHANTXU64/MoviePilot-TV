@@ -676,7 +676,7 @@ class SystemViewModel: ObservableObject {
     siteFilter.objectWillChange
       .sink { [weak self] in self?.objectWillChange.send() }
       .store(in: &cancellables)
-    apiService.$session
+    apiService.sessionManager.$session
       .sink { [weak self] session in
         self?.updateStorageStatus(for: session)
       }
@@ -684,7 +684,7 @@ class SystemViewModel: ObservableObject {
 
     // 会话代际一变（登出、切账号、同账号自动续期），上一次手动刷新的结论就不再描述当前会话。
     // 不清掉的话「已刷新 · 5 分钟前」会挂在别的会话上，看起来像刚验证过。
-    apiService.$session
+    apiService.sessionManager.$session
       .sink { [weak self] session in
         guard let self else { return }
         self.clearRefreshOutcomeIfSessionChanged(session)

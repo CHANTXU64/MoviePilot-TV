@@ -1,0 +1,457 @@
+import Foundation
+
+// MARK: - 落盘格式
+
+/// 落盘的会话记录。`formatVersion` 缺失表示旧客户端只保存了分类，不区分“后端未配置功能开关”。
+struct StoredSessionRecord: Codable {
+  /// 功能权限开始随记录保存的格式版本。
+  static let featurePermissionsVersion = 1
+
+  let formatVersion: Int?
+  let revision: UInt64
+  let baseURL: String
+  let token: String
+  let currentUser: Token?
+  let username: String?
+  let password: String?
+  let imageNamespace: String
+}
+
+/// 记录在哪、哪个 revision 才算权威。
+///
+/// 写入顺序固定：先把标记写成 tombstone，再写记录，最后写回真实位置。
+/// 中途退出时重启只会看到 tombstone，宁可回到登录页，也不能复活旧账号。
+struct StoredSessionMarker: Codable {
+  enum Storage: String, Codable {
+    case keychain
+    case userDefaults
+    case tombstone
+  }
+
+  let revision: UInt64
+  let storage: Storage
+}
+
+/// 启动时从磁盘恢复出的会话。`state` 只说明记录本身，不代表 token 已被服务端验证。
+struct InitialSession {
+  let state: APIServiceSessionState
+  let username: String?
+  let password: String?
+  let storage: StoredSessionMarker.Storage
+  let loginDraft: LoginDraft?
+  var formatVersion: Int? = nil
+}
+
+/// 当前 token 对应的已保存用户，按来源区分“没有”和“读不出来”。
+enum StoredCurrentUserState {
+  case missing
+  case invalidToken
+  case restored(Token)
+}
+
+enum LoginDraftReason: String, Codable, Equatable {
+  case credentialsRejected
+  case mfaUnsupported
+  case missingCredentials
+  case missingServerURL
+}
+
+struct LoginDraft: Codable, Equatable {
+  let serverURL: String
+  let username: String
+  let password: String?
+  let reason: LoginDraftReason
+}
+
+// MARK: - 存取
+
+/// 会话记录、标记、登录草稿和旧格式迁移的唯一读写入口。
+///
+/// `SessionManager` 决定写什么、什么时候写；这里只按既有键名和回退顺序落盘：
+/// 钥匙串优先，写不进才写明文，并把实际位置写进标记，读取只认标记指向的那一份。
+/// 键名、记录格式和回退顺序都属于兼容边界，改动会影响升级后的恢复行为。
+final class SessionStore {
+  // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
+  nonisolated deinit {}
+
+  private static let keychainService = "MoviePilot-TV"
+  private static let accessTokenAccount = "accessToken"
+  private static let currentUserAccount = "currentUser"
+  private static let sessionRecordAccount = "sessionRecord.v2"
+  private static let sessionMarkerKey = "sessionMarker.v2"
+  private static let loginDraftAccount = "loginDraft.v1"
+  private static let loginDraftMarkerKey = "loginDraftMarker.v1"
+  private static let serverURLKey = "serverURL"
+  /// 本机还没设置过服务器地址时登录页的默认值。
+  static let defaultBaseURL = "http://192.168.1.1:3000"
+  /// 新格式标记引入前，各类凭据分别写在独立的钥匙串项里。
+  private static let legacyCredentialAccounts = ["accessToken", "currentUser", "username", "password"]
+
+  private var defaults: UserDefaults { .standard }
+
+  // MARK: 启动恢复
+
+  func loadInitialSession() -> InitialSession {
+    let storedBaseURL = Self.normalizedBaseURL(defaults.string(forKey: Self.serverURLKey))
+    let fallbackBaseURL = storedBaseURL ?? Self.defaultBaseURL
+    let persistedLoginDraft = loadLoginDraft()
+    if let marker = loadMarker() {
+      return restoreInitialSession(
+        from: marker,
+        fallbackBaseURL: fallbackBaseURL,
+        loginDraft: persistedLoginDraft
+      )
+    }
+
+    // 新格式标记存在但无法解码时必须失败关闭，不能退回旧字段复活已退出的账号。
+    if defaults.object(forKey: Self.sessionMarkerKey) != nil {
+      return loggedOutInitialSession(baseURL: fallbackBaseURL, loginDraft: persistedLoginDraft)
+    }
+
+    return migrateLegacyInitialSession(
+      baseURL: storedBaseURL,
+      fallbackBaseURL: fallbackBaseURL,
+      persistedLoginDraft: persistedLoginDraft
+    )
+  }
+
+  private func restoreInitialSession(
+    from marker: StoredSessionMarker,
+    fallbackBaseURL: String,
+    loginDraft: LoginDraft?
+  ) -> InitialSession {
+    guard marker.storage != .tombstone,
+      let record = loadRecord(from: marker.storage),
+      record.revision == marker.revision,
+      let normalizedURL = Self.normalizedBaseURL(record.baseURL),
+      !record.token.isEmpty
+    else {
+      return loggedOutInitialSession(
+        baseURL: fallbackBaseURL,
+        epoch: marker.revision,
+        loginDraft: loginDraft
+      )
+    }
+
+    let restoredUser = record.currentUser?.withRestoredAccessToken(record.token)
+    guard record.currentUser == nil || restoredUser != nil else {
+      return loggedOutInitialSession(
+        baseURL: fallbackBaseURL,
+        epoch: marker.revision,
+        loginDraft: loginDraft
+      )
+    }
+    return InitialSession(
+      state: APIServiceSessionState(
+        baseURL: normalizedURL,
+        token: record.token,
+        currentUser: restoredUser,
+        epoch: marker.revision,
+        imageNamespace: record.imageNamespace
+      ),
+      username: record.username,
+      password: record.password,
+      storage: marker.storage,
+      loginDraft: nil,
+      formatVersion: record.formatVersion
+    )
+  }
+
+  private func migrateLegacyInitialSession(
+    baseURL: String?,
+    fallbackBaseURL: String,
+    persistedLoginDraft: LoginDraft?
+  ) -> InitialSession {
+    let legacyUsername = KeychainHelper.shared.read(
+      service: Self.keychainService, account: "username")
+      ?? defaults.string(forKey: "username")
+    let legacyPassword = KeychainHelper.shared.read(
+      service: Self.keychainService, account: "password")
+      ?? defaults.string(forKey: "password")
+    guard let legacyToken = storedAccessToken, !legacyToken.isEmpty else {
+      clearStoredSessionCredentials()
+      return loggedOutInitialSession(baseURL: fallbackBaseURL, loginDraft: persistedLoginDraft)
+    }
+    guard let baseURL else {
+      let draft = LoginDraft(
+        serverURL: "",
+        username: legacyUsername ?? "",
+        password: legacyPassword,
+        reason: .missingServerURL
+      )
+      _ = saveLoginDraft(draft)
+      clearStoredSessionCredentials()
+      return loggedOutInitialSession(baseURL: fallbackBaseURL, loginDraft: draft)
+    }
+
+    let legacyUser: Token?
+    if case .restored(let user) = storedCurrentUserState(storedToken: legacyToken) {
+      legacyUser = user
+    } else {
+      legacyUser = nil
+    }
+    return InitialSession(
+      state: APIServiceSessionState(
+        baseURL: baseURL,
+        token: legacyToken,
+        currentUser: legacyUser,
+        epoch: 0,
+        imageNamespace: UUID().uuidString
+      ),
+      username: legacyUsername,
+      password: legacyPassword,
+      storage: .userDefaults,
+      loginDraft: nil
+    )
+  }
+
+  private func loggedOutInitialSession(
+    baseURL: String,
+    epoch: UInt64 = 0,
+    loginDraft: LoginDraft? = nil
+  ) -> InitialSession {
+    InitialSession(
+      state: Self.loggedOutState(baseURL: baseURL, epoch: epoch),
+      username: nil,
+      password: nil,
+      storage: .tombstone,
+      loginDraft: loginDraft
+    )
+  }
+
+  static func loggedOutState(baseURL: String, epoch: UInt64) -> APIServiceSessionState {
+    APIServiceSessionState(
+      baseURL: baseURL,
+      token: nil,
+      currentUser: nil,
+      epoch: epoch,
+      imageNamespace: UUID().uuidString
+    )
+  }
+
+  // MARK: 服务器地址
+
+  func saveServerURL(_ baseURL: String) {
+    defaults.set(baseURL, forKey: Self.serverURLKey)
+  }
+
+  nonisolated static func normalizedBaseURL(_ rawValue: String?) -> String? {
+    guard let rawValue else { return nil }
+    let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+      .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    guard let components = URLComponents(string: trimmed),
+      ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
+      components.host != nil
+    else {
+      return nil
+    }
+    return trimmed
+  }
+
+  // MARK: 会话标记与记录
+
+  var hasMarker: Bool {
+    defaults.object(forKey: Self.sessionMarkerKey) != nil
+  }
+
+  func loadMarker() -> StoredSessionMarker? {
+    guard let data = defaults.data(forKey: Self.sessionMarkerKey) else { return nil }
+    return try? JSONDecoder().decode(StoredSessionMarker.self, from: data)
+  }
+
+  func saveMarker(_ marker: StoredSessionMarker) {
+    guard let data = try? JSONEncoder().encode(marker) else { return }
+    defaults.set(data, forKey: Self.sessionMarkerKey)
+  }
+
+  private func loadRecord(from storage: StoredSessionMarker.Storage) -> StoredSessionRecord? {
+    let json: String?
+    switch storage {
+    case .keychain:
+      json = KeychainHelper.shared.read(
+        service: Self.keychainService, account: Self.sessionRecordAccount)
+    case .userDefaults:
+      json = defaults.string(forKey: Self.sessionRecordAccount)
+    case .tombstone:
+      json = nil
+    }
+    guard let json, let data = json.data(using: .utf8) else { return nil }
+    return try? JSONDecoder().decode(StoredSessionRecord.self, from: data)
+  }
+
+  /// 按钥匙串优先、明文回退的顺序写整条记录，并同步标记。返回实际落点。
+  @discardableResult
+  func saveRecord(_ record: StoredSessionRecord) -> StoredSessionMarker.Storage {
+    guard let data = try? JSONEncoder().encode(record),
+      let json = String(data: data, encoding: .utf8)
+    else {
+      return .tombstone
+    }
+
+    let storage: StoredSessionMarker.Storage
+    if KeychainHelper.shared.save(
+      json,
+      service: Self.keychainService,
+      account: Self.sessionRecordAccount
+    ) {
+      storage = .keychain
+      defaults.removeObject(forKey: Self.sessionRecordAccount)
+    } else {
+      storage = .userDefaults
+      defaults.set(json, forKey: Self.sessionRecordAccount)
+    }
+    saveMarker(StoredSessionMarker(revision: record.revision, storage: storage))
+    clearStoredSessionCredentials()
+    return storage
+  }
+
+  func clearRecordAndLegacyCredentials() {
+    if !KeychainHelper.shared.delete(
+      service: Self.keychainService,
+      account: Self.sessionRecordAccount
+    ) {
+      Logger.warning("Failed to delete keychain item for account: \(Self.sessionRecordAccount)")
+    }
+    defaults.removeObject(forKey: Self.sessionRecordAccount)
+    clearStoredSessionCredentials()
+  }
+
+  // MARK: 已保存用户
+
+  /// 新格式记录里与当前 token 匹配的用户；记录不可信或没有时返回 `.missing`。
+  func persistedCurrentUserState(storedToken: String) -> StoredCurrentUserState {
+    if let marker = loadMarker(), marker.storage != .tombstone,
+      let record = loadRecord(from: marker.storage),
+      record.revision == marker.revision,
+      record.token == storedToken,
+      let storedUser = record.currentUser
+    {
+      guard storedUser.hasKnownFeaturePermissions else { return .missing }
+      guard let restoredUser = storedUser.withRestoredAccessToken(storedToken) else {
+        return .invalidToken
+      }
+      return .restored(restoredUser)
+    }
+    return .missing
+  }
+
+  /// 旧版独立 `currentUser` 项里的用户，只用于迁移前的兼容读取。
+  func storedCurrentUserState(storedToken: String) -> StoredCurrentUserState {
+    guard let storedUser = loadStoredCurrentUser() else { return .missing }
+    guard storedUser.hasKnownFeaturePermissions else { return .missing }
+    guard let restoredUser = storedUser.withRestoredAccessToken(storedToken) else {
+      return .invalidToken
+    }
+    return .restored(restoredUser)
+  }
+
+  func loadStoredCurrentUser() -> Token? {
+    guard
+      let json = KeychainHelper.shared.read(
+        service: Self.keychainService, account: Self.currentUserAccount)
+        ?? defaults.string(forKey: Self.currentUserAccount),
+      let data = json.data(using: .utf8)
+    else {
+      return nil
+    }
+    return try? JSONDecoder().decode(Token.self, from: data)
+  }
+
+  var storedAccessToken: String? {
+    KeychainHelper.shared.read(
+      service: Self.keychainService, account: Self.accessTokenAccount)
+      ?? defaults.string(forKey: Self.accessTokenAccount)
+  }
+
+  private func clearStoredSessionCredentials() {
+    for account in Self.legacyCredentialAccounts {
+      if !KeychainHelper.shared.delete(service: Self.keychainService, account: account) {
+        Logger.warning("Failed to delete keychain item for account: \(account)")
+      }
+      defaults.removeObject(forKey: account)
+    }
+  }
+
+  // MARK: 登录草稿
+
+  func loadLoginDraft() -> LoginDraft? {
+    if let marker = loadLoginDraftMarker() {
+      let json: String?
+      switch marker.storage {
+      case .keychain:
+        json = KeychainHelper.shared.read(
+          service: Self.keychainService, account: Self.loginDraftAccount)
+      case .userDefaults:
+        json = defaults.string(forKey: Self.loginDraftAccount)
+      case .tombstone:
+        json = nil
+      }
+      return decodeLoginDraft(json)
+    }
+
+    // 标记存在但损坏时失败关闭，避免重新加载已失去权威性的旧密码副本。
+    guard defaults.object(forKey: Self.loginDraftMarkerKey) == nil else { return nil }
+
+    // 兼容标记引入前的草稿；旧实现中 UserDefaults 是 Keychain 失败后的新副本。
+    guard let legacyDraft = decodeLoginDraft(
+      defaults.string(forKey: Self.loginDraftAccount)
+        ?? KeychainHelper.shared.read(
+          service: Self.keychainService, account: Self.loginDraftAccount)
+    ) else {
+      return nil
+    }
+    _ = saveLoginDraft(legacyDraft)
+    return legacyDraft
+  }
+
+  @discardableResult
+  func saveLoginDraft(_ draft: LoginDraft) -> Bool {
+    guard
+      let data = try? JSONEncoder().encode(draft),
+      let json = String(data: data, encoding: .utf8)
+    else {
+      return false
+    }
+    let revision = nextLoginDraftRevision()
+    saveLoginDraftMarker(StoredSessionMarker(revision: revision, storage: .tombstone))
+    if KeychainHelper.shared.save(
+      json,
+      service: Self.keychainService,
+      account: Self.loginDraftAccount
+    ) {
+      defaults.removeObject(forKey: Self.loginDraftAccount)
+      saveLoginDraftMarker(StoredSessionMarker(revision: revision, storage: .keychain))
+      return true
+    }
+    defaults.set(json, forKey: Self.loginDraftAccount)
+    saveLoginDraftMarker(StoredSessionMarker(revision: revision, storage: .userDefaults))
+    return true
+  }
+
+  func clearLoginDraft() {
+    let revision = nextLoginDraftRevision()
+    saveLoginDraftMarker(StoredSessionMarker(revision: revision, storage: .tombstone))
+    _ = KeychainHelper.shared.delete(
+      service: Self.keychainService, account: Self.loginDraftAccount)
+    defaults.removeObject(forKey: Self.loginDraftAccount)
+  }
+
+  private func decodeLoginDraft(_ json: String?) -> LoginDraft? {
+    guard let json, let data = json.data(using: .utf8) else { return nil }
+    return try? JSONDecoder().decode(LoginDraft.self, from: data)
+  }
+
+  private func loadLoginDraftMarker() -> StoredSessionMarker? {
+    guard let data = defaults.data(forKey: Self.loginDraftMarkerKey) else { return nil }
+    return try? JSONDecoder().decode(StoredSessionMarker.self, from: data)
+  }
+
+  private func nextLoginDraftRevision() -> UInt64 {
+    (loadLoginDraftMarker()?.revision ?? 0) &+ 1
+  }
+
+  private func saveLoginDraftMarker(_ marker: StoredSessionMarker) {
+    guard let data = try? JSONEncoder().encode(marker) else { return }
+    defaults.set(data, forKey: Self.loginDraftMarkerKey)
+  }
+}
