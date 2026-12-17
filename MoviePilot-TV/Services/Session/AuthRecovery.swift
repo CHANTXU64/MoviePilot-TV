@@ -9,8 +9,9 @@ final class AuthRecovery {
     case startup, foreground, tabChange, write, challenge, backgroundChallenge, retry, businessSuccess
 
     var checksUser: Bool { self == .foreground || self == .tabChange || self == .startup }
-    var canRestart: Bool { checksUser || self == .write || self == .challenge }
-    var skipsBackoff: Bool { checksUser || self == .write }
+    var requiresAccountCheck: Bool { checksUser || self == .write }
+    var canRestart: Bool { requiresAccountCheck || self == .challenge }
+    var skipsBackoff: Bool { requiresAccountCheck }
   }
 
   enum Probe {
@@ -71,7 +72,7 @@ final class AuthRecovery {
 
   private weak var service: APIService?
   private var authentication: Attempt<Outcome>?
-  private var checking: Attempt<Outcome>?
+  private var checking: (attempt: Attempt<Outcome>, trigger: Trigger)?
   private var login: Attempt<Token>?
   private var scheduled: Task<Void, Never>?
   private var bearer = Budget()
@@ -87,6 +88,7 @@ final class AuthRecovery {
     var nowForTesting: () -> Date = Date.init
     var isRetryScheduled: Bool { scheduled != nil || authentication != nil }
     var waitingCallers: Int { authentication?.completion.waiterCount ?? 0 }
+    var waitingForAccount: Int { checking?.attempt.completion.waiterCount ?? 0 }
     private var now: Date { nowForTesting() }
   #else
     private var now: Date { Date() }
@@ -104,11 +106,21 @@ final class AuthRecovery {
   var hasRecoveryAttempt: Bool { isRecovering || lastFailure != nil }
   var canReadBaseSettings: Bool { supplement.allows(.write, at: now) }
 
+  /// 普通请求保留配置提示和可继续恢复的临时错误。暂停后不能让读取循环用上次错误无限重试，
+  /// 探测的 404 和权限拒绝也不能当作原接口的回执。
+  func requestFailure(_ error: Error) -> Error {
+    guard let failure = error as? APIError else { return error }
+    if failure.isEndpointRejection || (failure.canRetryRead && (bearer.exhausted || !failure.isTemporary)) {
+      return AuthenticationRecoveryFailure(underlying: failure)
+    }
+    return failure
+  }
+
   func reset() {
     scheduled?.cancel()
     scheduled = nil
     authentication?.task.cancel()
-    checking?.task.cancel()
+    checking?.attempt.task.cancel()
     cancelRenewal()
     authentication = nil
     checking = nil
@@ -170,6 +182,8 @@ final class AuthRecovery {
   /// 只有 /user/current 自身无法识别的质询计入无定论。设置页单独尝试换票失败不启动自动登录。
   private func failed(_ error: Error, service: APIService, automatically: Bool = true) {
     guard !(error is CancellationError) else { return }
+    // 缺少保存的密码时没有发起登录，已有的主凭据探测和退避仍然有效。
+    if case APIError.credentialsUnavailable = error { return }
     lastFailure = error
     let failure = error as? APIError
     // 无定论时再做有限核验。TLS、明确业务拒绝等不靠后台反复请求解决。
@@ -240,6 +254,11 @@ final class AuthRecovery {
       do { try await Task.sleep(for: .seconds(delay)) } catch { return }
       guard let self, !Task.isCancelled else { return }
       self.scheduled = nil
+      // 睡眠按经过时间计算，Retry-After 等截止时间按系统时间计算。回拨后继续等剩余时间。
+      guard self.now >= due else {
+        self.schedule()
+        return
+      }
       _ = try? await self.run(.retry)
     }
   }
@@ -249,14 +268,25 @@ final class AuthRecovery {
     try Task.checkCancellation()
     guard let service, service.isValid, service.token?.isEmpty == false,
       let manager = service.sessionManager else { throw CancellationError() }
+    let credential = service.session.credentialID
+    let pendingCheck = checking?.attempt
+    func wait(for attempt: Attempt<Outcome>) async throws -> Outcome {
+      let outcome = try await attempt.value()
+      // 用户探测和已开始的独立补查可以并行，需要账号结论的入口等待两者完成。
+      guard trigger.requiresAccountCheck, let pendingCheck, pendingCheck !== attempt,
+        case .valid = outcome, service.isValid, service.session.credentialID == credential else { return outcome }
+      return try await pendingCheck.value()
+    }
+    func needsLookup() -> Bool {
+      checking == nil && supplement.allows(trigger, at: now) && service.shouldCheckAccount(trigger)
+    }
     if let authentication {
-      let includesLookup = authentication === checking
-      let credential = service.session.credentialID
-      let outcome = try await authentication.value()
-      // 先遇到业务质询时，探测只确认主凭据。写入还需补齐本次未并行核对的项目。
-      guard trigger == .write, case .valid = outcome, service.isValid,
-        !includesLookup, service.needsVerification, service.session.credentialID == credential else { return outcome }
-      if let checking { return try await checking.value() }
+      // 加入业务质询时把缺少的核对交给同一次探测。即使探测失败，仍须据归属冲突隔离旧分区。
+      if trigger.requiresAccountCheck, login == nil, service.session.ownership.credentialRejected != true,
+        needsLookup() {
+        checking = (authentication, trigger)
+      }
+      return try await wait(for: authentication)
     }
     if let login {
       _ = try await login.value()
@@ -269,9 +299,8 @@ final class AuthRecovery {
     let probe = trigger.checksUser || challenged || retryUser || !service.hasVerifiedUser
       || (trigger == .write && !service.needsVerification)
     if probe { try checkBudget(trigger) }
-    if !probe, let checking { return try await checking.value() }
-    let lookup = !challenged && checking == nil && supplement.allows(trigger, at: now)
-      && service.shouldCheckAccount(trigger)
+    if !probe, let pendingCheck { return try await pendingCheck.value() }
+    let lookup = !challenged && needsLookup()
     guard probe || lookup else { return .valid }
 
     scheduled?.cancel()
@@ -279,29 +308,26 @@ final class AuthRecovery {
     // 取走已经到期的定时任务。若传输随后取消，不能按原来的到期时间立即循环。
     if probe, let retry = bearer.retry, retry <= now { bearer.retry = nil }
     if lookup, let retry = supplement.retry, retry <= now { supplement.retry = nil }
-    let credential = service.session.credentialID
     let attempt = Attempt<Outcome> { [self] id in
       defer {
-        if authentication?.id == id || checking?.id == id {
+        if authentication?.id == id || checking?.attempt.id == id {
           if authentication?.id == id { authentication = nil }
-          if checking?.id == id { checking = nil }
+          if checking?.attempt.id == id { checking = nil }
           schedule()
         }
       }
       guard service.isValid, service.session.credentialID == credential, manager.candidate == nil else {
         throw CancellationError()
       }
-      return try await perform(trigger, service: service, manager: manager, credential: credential,
-        probe: probe, lookup: lookup)
+      return try await perform(id, service: service, manager: manager, credential: credential, probe: probe)
     }
     if probe { authentication = attempt }
-    if lookup { checking = attempt }
-    return try await attempt.value()
+    if lookup { checking = (attempt, trigger) }
+    return try await wait(for: attempt)
   }
 
   private func perform(
-    _ trigger: Trigger, service: APIService, manager: SessionManager, credential: UUID,
-    probe: Bool, lookup: Bool
+    _ id: UUID, service: APIService, manager: SessionManager, credential: UUID, probe: Bool
   ) async throws -> Outcome {
     func validate() throws {
       try Task.checkCancellation()
@@ -312,7 +338,12 @@ final class AuthRecovery {
       return try await recoverCredential(service, manager: manager, credential: credential)
     }
 
-    async let account = lookup ? service.checkAccount(trigger, credential: credential) : nil
+    func lookupTrigger() -> Trigger? { checking?.attempt.id == id ? checking?.trigger : nil }
+    let initialLookup = lookupTrigger()
+    async let account: APIService.AccountLookup? = {
+      guard let initialLookup else { return nil }
+      return await service.checkAccount(initialLookup, credential: credential)
+    }()
     var user: Token?
     var failure: Error?
     if probe {
@@ -328,13 +359,17 @@ final class AuthRecovery {
         failure = error
       }
     }
-    let result = await account
+    var result = await account
+    if initialLookup == nil, let joined = lookupTrigger() {
+      try validate()
+      result = await service.checkAccount(joined, credential: credential)
+    }
     try validate()
     try service.publishVerification(result, user: user, authenticationFailure: failure, credential: credential)
     // 用户资料或归属变化已在提交点换人。旧实例不再安排后台任务。
     if !service.isValid { return .sessionChanged }
     try validate()
-    if lookup && service.needsVerification {
+    if result != nil && service.needsVerification {
       supplement.failed(at: now, delays: delays, retryAfter: result?.check.retryAfter)
     }
     if let failure {

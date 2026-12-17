@@ -619,6 +619,47 @@ final class SessionAccountOwnershipTests: XCTestCase {
     }
   }
 
+  func testForegroundJoiningChallengeRechecksDeniedOwnerWithoutAnotherProbe() async throws {
+    try await foregroundJoiningChallenge(probeFails: false)
+  }
+
+  func testForegroundJoiningFailedChallengeIsolatesConflictingOwner() async throws {
+    try await foregroundJoiningChallenge(probeFails: true)
+  }
+
+  private func foregroundJoiningChallenge(probeFails: Bool) async throws {
+    await configure()
+    await stub.respond("/widget/context", status: 404)
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let api = manager.current
+    XCTAssertEqual(api.session.account?.owner, .unsupported)
+    XCTAssertFalse(api.needsVerification)
+    await owner(b)
+    await stub.respond("/dashboard/storage", status: 401)
+    if probeFails { await stub.respond("/user/current", status: 503) }
+    await stub.holdNext("/user/current")
+    let read = Task { try? await api.fetchStorage() }
+    await stub.waitForRequest(path: "/api/v1/user/current")
+    let foreground = Task { await api.verifyAccount(.foreground) }
+    await waitForRecoveryCallers(2, on: api)
+    await stub.resumeHeld()
+    await foreground.value
+    _ = await read.value
+    let probes = await count("/user/current")
+    let owners = await count("/widget/context")
+    XCTAssertEqual(probes, 1)
+    XCTAssertEqual(owners, 2, "登录一次，回前台补查一次")
+    if probeFails {
+      XCTAssertNil(manager.session.account)
+      XCTAssertTrue(manager.session.ownership.pending)
+      XCTAssertTrue(manager.current.isAuthenticationRetryScheduledForTesting)
+    } else {
+      XCTAssertEqual(manager.session.account?.owner, .verified(b))
+    }
+    XCTAssertFalse(api.isValid)
+  }
+
   func testForegroundOwnerRecheckHonorsRetryAfterWithoutSuspendingFallback() async throws {
     await configure()
     await stub.respond("/widget/context", status: 404)
@@ -1233,6 +1274,31 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertTrue(clients.first === manager.current)
   }
 
+  func testForegroundWaitsForIndependentOwnerLookupAfterUserProbe() async throws {
+    let manager = try await pending()
+    let api = manager.current
+    await owner(a)
+    await stub.holdNext("/widget/context")
+    let check = Task { await api.verifyAccount(.write) }
+    await stub.waitForRequest(path: "/api/v1/widget/context", count: 3)
+    let foreground = Task {
+      await api.verifyAccount(.foreground)
+      return api.session.canMaintainAccount
+    }
+    let deadline = ContinuousClock.now + .seconds(3)
+    while api.authRecovery.waitingForAccount < 2, ContinuousClock.now < deadline { await Task.yield() }
+    XCTAssertEqual(api.authRecovery.waitingForAccount, 2)
+    XCTAssertTrue(manager.session.ownership.pending)
+    await stub.resumeHeld()
+    await check.value
+    let verified = await foreground.value
+    let probes = await count("/user/current")
+    let owners = await count("/widget/context")
+    XCTAssertTrue(verified)
+    XCTAssertEqual(probes, 1)
+    XCTAssertEqual(owners, 3, "前台核验应等待在途归属查询，不另查一次")
+  }
+
   func testConcurrentWritesShareOneCheckAndBackgroundGETDoesNotProbe() async throws {
     let manager = try await pending()
     let service = manager.current
@@ -1313,13 +1379,19 @@ final class SessionAccountOwnershipTests: XCTestCase {
       defer { observer.cancel() }
       await stub.respond("/dashboard/storage", status: 401)
       await stub.respond("/user/current", status: status)
-      for _ in 0..<6 {
+      for attempt in 1...6 {
         do {
           _ = try await api.fetchStorage()
           XCTFail("认证未恢复")
         } catch let failure as AuthenticationRecoveryFailure {
-          XCTAssertTrue((failure.underlying as? APIError)?.isNotFound == true)
+          let cause = try XCTUnwrap(failure.underlying as? APIError)
+          if status == 404 { XCTAssertTrue(cause.isNotFound) }
+          else {
+            XCTAssertGreaterThanOrEqual(attempt, 5)
+            XCTAssertTrue(cause.isTemporary)
+          }
         } catch let error as APIError {
+          XCTAssertLessThan(attempt, 5)
           XCTAssertTrue(error.isTemporary, "\(error)")
         }
       }
@@ -1382,6 +1454,182 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertEqual(probes, 1)
     XCTAssertTrue(manager.session.canMaintainAccount)
     XCTAssertNil(manager.loginDraft)
+  }
+
+  func testDetailSurvivesLoginBackoffOnTheSameNavigationEntry() async throws {
+    let manager = try await login()
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = [2]
+    await stub.respond("/media/456", status: 401)
+    await stub.respond("/user/current", status: 401, headers: ["WWW-Authenticate": "Bearer"])
+    await stub.setLoginFailure(statusCode: 503)
+    let media = MediaInfo(tmdb_id: 456, title: "电影", type: "电影")
+    let preloader = api.mediaPreloader
+    defer { preloader.tearDown() }
+    let entry = try XCTUnwrap(preloader.acquireNavigation(for: media, owner: UUID(), mode: .baseDetailOnly))
+    try await waitForDetail { entry.detailRetryNumber == 1 || entry.isDetailFailed }
+    XCTAssertFalse(entry.isDetailFailed)
+    await stub.setLoginFailure(statusCode: nil)
+    await stub.respond("/media/456", json: #"{"tmdb_id":456,"title":"恢复后的详情","type":"电影"}"#)
+    try await waitForDetail { entry.isDetailReady || entry.isDetailFailed }
+    XCTAssertTrue(entry.isDetailReady)
+    XCTAssertEqual(entry.fullDetail?.title, "恢复后的详情")
+    XCTAssertTrue(manager.current === api)
+    let reads = await count("/media/456")
+    let logins = await count("/login/access-token")
+    XCTAssertEqual(reads, 2, "退避中不能带已拒凭据再读")
+    XCTAssertEqual(logins, 3, "初始登录、首次失败和一次定时恢复")
+  }
+
+  func testOpeningInFlightPreloadCanRestartPausedAuthenticationOnce() async throws {
+    try await openDetailWithPausedAuthentication(sharedRead: false)
+  }
+
+  func testOpeningDetailCanResumePausedAuthenticationWhenBackgroundReadStartedFirst() async throws {
+    try await openDetailWithPausedAuthentication(sharedRead: true)
+  }
+
+  private func openDetailWithPausedAuthentication(sharedRead: Bool) async throws {
+    let manager = try await login()
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    var now = Date()
+    api.authRecovery.nowForTesting = { now }
+    await stub.respond("/dashboard/storage", status: 401)
+    await stub.respond("/user/current", status: 503)
+    for _ in 0..<5 { _ = try? await api.fetchStorage() }
+    now.addTimeInterval(11)
+    let preloader = api.mediaPreloader
+    defer { preloader.tearDown() }
+    await stub.respond("/media/123", status: 401)
+    let candidate = try XCTUnwrap(preloader.preloadIfNeeded(
+      for: MediaInfo(tmdb_id: 123, title: "候选", type: "电影")))
+    try await waitForDetail { candidate.isDetailFailed || candidate.detailRetryNumber != nil }
+    XCTAssertTrue(candidate.isDetailFailed, "后台不能根据保存的 503 继续空转")
+    let paused = await count("/user/current")
+    XCTAssertEqual(paused, 5)
+
+    let media = MediaInfo(tmdb_id: 456, title: "电影", type: "电影")
+    let entry: MediaPreloadTask
+    let background: Task<MediaInfo?, Never>?
+    if sharedRead {
+      await stub.respond("/media/456", status: 401)
+      await stub.holdNext("/media/456")
+      background = Task {
+        await SessionOperation.$isBackground.withValue(true) { try? await api.fetchMediaDetail(media: media) }
+      }
+      await stub.waitForRequest(path: "/api/v1/media/456")
+      entry = try XCTUnwrap(preloader.acquireNavigation(for: media, owner: UUID(), mode: .baseDetailOnly))
+      let query = SessionScope.DetailQuery(identity: try XCTUnwrap(media.identity), type: media.type)
+      try await waitForDetail { preloader.hasForegroundRead(for: query) }
+    } else {
+      background = nil
+      await stub.respond("/media/456", status: 503)
+      entry = try XCTUnwrap(preloader.preloadIfNeeded(for: media))
+      try await waitForDetail { entry.detailRetryNumber == 1 }
+      await stub.respond("/media/456", status: 401)
+      await stub.holdNext("/media/456")
+      await stub.waitForRequest(path: "/api/v1/media/456", count: 2)
+      XCTAssertTrue(preloader.acquireNavigation(for: media, owner: UUID()) === entry)
+    }
+    await stub.respond("/user/current", status: 401, headers: ["WWW-Authenticate": "Bearer"])
+    await stub.respond("/media/456", json: #"{"tmdb_id":456,"title":"新详情","type":"电影"}"#)
+    await stub.resumeHeld()
+    _ = await background?.value
+    try await waitForDetail { entry.isDetailReady || entry.isDetailFailed }
+    XCTAssertTrue(entry.isDetailReady)
+    let probes = await count("/user/current")
+    let logins = await count("/login/access-token")
+    XCTAssertEqual(probes, 6)
+    XCTAssertEqual(logins, 2)
+    let reads = await count("/media/456")
+    XCTAssertEqual(reads, sharedRead ? 2 : 3)
+  }
+
+  private func waitForDetail(_ ready: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(7)
+    while !ready(), ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    XCTAssertTrue(ready(), "等待详情状态变化超时")
+  }
+
+  func testLateSSEForbiddenDuringRenewalCancelsInsteadOfFallingBack() async throws {
+    let manager = try await login()
+    let api = manager.current
+    await stub.respond("/search/title/stream", status: 403, headers: ["Set-Cookie": "old=1; Path=/"])
+    await stub.holdNext("/search/title/stream")
+    let stream = api.searchTitleStream(keyword: "电影", sites: nil)
+    await stub.waitForRequest(path: "/api/v1/search/title/stream")
+    await stub.respond("/user/current", status: 401, headers: ["WWW-Authenticate": "Bearer"])
+    await stub.setHoldLoginResponses(true)
+    let recovery = Task { await api.verifyAccount(.foreground) }
+    await stub.waitForRequest(path: "/api/v1/login/access-token", count: 2)
+    XCTAssertTrue(api.session.ownership.credentialRejected == true)
+    await stub.resumeHeld()
+    do {
+      for try await _ in stream { XCTFail("旧流不能交付事件") }
+      XCTFail("旧流应被取消")
+    } catch is CancellationError {} catch { XCTFail("不应触发降级搜索：\(error)") }
+    XCTAssertTrue(api.sessionCookies.isEmpty)
+    await stub.releaseLoginResponses()
+    await recovery.value
+    let probes = await count("/user/current")
+    XCTAssertEqual(probes, 1)
+  }
+
+  func testMissingStoredPasswordPreservesScheduledUserProbe() async throws {
+    let manager = try await login()
+    let api = manager.current
+    api.setStoredCredentialsForTesting(username: "test-user", password: nil)
+    var now = Date()
+    api.authRecovery.nowForTesting = { now }
+    api.authenticationRetryDelaysForTesting = [0.3]
+    await stub.respond("/user/current", status: 503)
+    await api.verifyAccount(.foreground)
+    XCTAssertTrue(api.isAuthenticationRetryScheduledForTesting)
+    let completed = expectation(description: "缺少密码不影响已安排的主凭据探测")
+    let observer = manager.sessions.filter { $0.currentUser?.user_name == "recovered" }.first()
+      .sink { _ in completed.fulfill() }
+    defer { observer.cancel() }
+    for _ in 0..<5 {
+      do { _ = try await manager.reloginStoredSession(); XCTFail() }
+      catch APIError.credentialsUnavailable {}
+      XCTAssertTrue(api.isAuthenticationRetryScheduledForTesting)
+    }
+    await stub.respond("/user/current", json:
+      #"{"id":1,"name":"recovered","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#)
+    now.addTimeInterval(1)
+    await fulfillment(of: [completed], timeout: 3)
+    let probes = await count("/user/current")
+    XCTAssertEqual(probes, 2)
+    let logins = await count("/login/access-token")
+    XCTAssertEqual(logins, 1)
+  }
+
+  func testRetryWakingBeforeDeadlineIsRescheduled() async throws {
+    let manager = try await login()
+    let api = manager.current
+    let start = Date()
+    var now = start
+    api.authRecovery.nowForTesting = { now }
+    api.authenticationRetryDelaysForTesting = [0.06]
+    await stub.respond("/user/current", status: 503)
+    await api.verifyAccount(.foreground)
+    await stub.respond("/user/current", json:
+      #"{"id":1,"name":"recovered","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#)
+    let completed = expectation(description: "到期后自动继续探测")
+    let observer = manager.sessions.filter { $0.currentUser?.user_name == "recovered" }.first()
+      .sink { _ in completed.fulfill() }
+    defer { observer.cancel() }
+    try await Task.sleep(for: .milliseconds(160))
+    let early = await count("/user/current")
+    XCTAssertEqual(early, 1)
+    XCTAssertTrue(api.isAuthenticationRetryScheduledForTesting)
+    now = start.addingTimeInterval(1)
+    await fulfillment(of: [completed], timeout: 3)
+    let probes = await count("/user/current")
+    XCTAssertEqual(probes, 2)
   }
 
   func testPausedAuthenticationRequiresUserAfterCooldownAndIgnoresSettingsSuccess() async throws {

@@ -200,6 +200,7 @@ class MediaPreloadTask: ObservableObject {
   @Published private(set) var detailFailureReason: String?
   /// 由预加载器提供：当前是否有导航页面持有本任务。只在预加载器的 owner 表里记录一份。
   fileprivate var isNavigationOwned: @MainActor () -> Bool = { false }
+  fileprivate var awaitingNavigationRead = false
 
   // 可选预加载数据（持久存在，加载完直接显示）
   /// 名称识别得到的 ID，用于 TMDB 跳转。只凭片名猜出，电影等直接订阅的条目不按它补查订阅状态。
@@ -484,6 +485,8 @@ class MediaPreloadTask: ObservableObject {
 
     var delay: Duration = .milliseconds(1500)
     var attempt = 0
+    awaitingNavigationRead = true
+    defer { awaitingNavigationRead = false }
     while true {
       guard !Task.isCancelled, let apiService, apiService.isSessionUnchanged(from: owner) else { return }
       attempt += 1
@@ -535,7 +538,10 @@ class MediaPreloadTask: ObservableObject {
         }
       }
       // 焦点候选只短暂预载。实际打开的详情在导航 owner 存活期间继续等待。
-      if attempt >= 3, !isNavigationOwned() {
+      if isNavigationOwned() {
+        // 用户可能在候选重试期间才打开详情。接手过一次后，定时重试仍按后台处理。
+        awaitingNavigationRead = false
+      } else if attempt >= 3 {
         markDetailFailed(reason: nil)
         return
       }
@@ -1363,6 +1369,14 @@ class MediaPreloader: ObservableObject {
   /// 可安全在 SwiftUI body / contextMenu @ViewBuilder 中使用。
   func peekTask(for media: MediaInfo) -> MediaPreloadTask? {
     return cache[media.id]
+  }
+
+  /// 同一详情可能由 Top Shelf 或焦点候选先发起。按共享读取的键判断有无刚打开的详情页。
+  func hasForegroundRead(for query: SessionScope.DetailQuery) -> Bool {
+    navigationOwners.keys.contains { key in
+      guard let task = cache[key], task.awaitingNavigationRead else { return false }
+      return task.partialMedia.identity == query.identity && task.partialMedia.type == query.type
+    }
   }
 
   // MARK: - 导航生命周期

@@ -110,9 +110,11 @@ final class SessionManager: ObservableObject {
   private func publishSession(resumeAccountWork: Bool = false, _ install: () -> Void) {
     SessionOperation.$verifiedMutation.withValue(nil) {
       SessionOperation.$isBackground.withValue(false) {
-        install()
-        changes.send(session)
-        if resumeAccountWork { current.resumeAccountWork() }
+        SessionOperation.$hasForegroundOwner.withValue(nil) {
+          install()
+          changes.send(session)
+          if resumeAccountWork { current.resumeAccountWork() }
+        }
       }
     }
   }

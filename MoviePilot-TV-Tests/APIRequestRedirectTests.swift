@@ -1265,6 +1265,27 @@ final class APIRequestRedirectTests: XCTestCase {
     XCTAssertEqual(service.token, "session-token")
   }
 
+  func testReadAfterRejectedCredentialPreservesLoginRedirectGuidance() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.login = URL(string: "https://redirect-elsewhere.local/login")
+    }
+    let api = makeAuthorizedService()
+    defer { clearSession(api) }
+    api.setStoredCredentialsForTesting(username: "redirect-user", password: "password")
+    api.fixtureManager.rejectCredential(from: api)
+    await api.verifyAccount(.foreground)
+    do {
+      _ = try await api.fetchStatistic()
+      XCTFail("换票被反代拒绝后不能发出读取")
+    } catch {
+      XCTAssertNotNil((error as? APIError)?.configurationFailure)
+      XCTAssertEqual(APIError.failureText(error, fallback: "读取失败", prefix: "查询失败，"),
+        "查询失败，" + error.localizedDescription)
+    }
+    let paths = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").map { $0.url?.path }
+    XCTAssertEqual(paths, ["/api/v1/login/access-token"])
+  }
+
   func testRedirectCannotRestoreRejectedCredentialCookie() async throws {
     APIRequestRedirectURLProtocol.setRedirects {
       $0.statistic = URL(string: "https://redirect-tests.local/api/v1/dashboard/statistic/")

@@ -747,7 +747,7 @@ extension SystemSessionBehaviorTests {
   }
 
   /// v3 改了管理员标记后 `/user/current` 返回带 Bearer 头的 401「令牌身份或权限上下文不匹配」。
-  /// 这句话不在旧文案名单里，但 401 不看版本，仍要重新登录（方案 2.5，1.5）。
+  /// 这句话不在旧文案名单里，带 Bearer 质询的 401 仍要重新登录。
   func testCurrentUserBearerChallengeReloginsWithoutConfirmedVersion() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
@@ -786,13 +786,13 @@ extension SystemSessionBehaviorTests {
   }
 
   /// 没有 Bearer 质询头的 401 可能是反代的 Basic 认证或 HTML 错误页：不重登、不清会话，
-  /// 也不能把保存的密码发出去。正文即使还在旧文案名单里也不作数（方案 2.5）。
+  /// 也不能把保存的密码发出去。正文即使还在旧文案名单里也不作数。
   func testCurrentUserUnauthorizedWithoutBearerChallengeNeverSendsPassword() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
 
     // 反代的 Basic 认证、正文不是 JSON 的 HTML 错误页，以及版本已确认的同一个 401：
-    // 401 只看 Bearer 质询头，不看版本（方案 2.5）。
+    // 401 只看 Bearer 质询头，不看版本。
     let unauthorizedPage =
       "<html><head><title>401 Authorization Required</title></head><body>proxy</body></html>"
     let proxyFixtures: [(headers: [String: String], body: String, backendVersion: String?)] = [

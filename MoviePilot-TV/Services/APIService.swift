@@ -730,7 +730,7 @@ class APIService: ObservableObject {
     if semantics.isMutation { try await prepareMutation(requiring: requirement) }
     let lease = currentLease()
     if !semantics.isMutation, session.ownership.credentialRejected == true {
-      try await resumeRejectedCredential(lease)
+      try await resumeRejectedCredential(lease, streaming: false)
     }
     let outcome = try await performRequest(
       endpoint: endpoint,
@@ -756,11 +756,7 @@ class APIService: ObservableObject {
     case .endpointRejected(let statusCode, let message):
       throw APIError.authenticationChallenge(statusCode: statusCode, message: message)
     case .unresolved(let error):
-      // 只有原接口才能确认资源不存在或业务权限被拒，认证恢复的回执不能替它下结论。
-      if let failure = error as? APIError, failure.isEndpointRejection {
-        throw AuthenticationRecoveryFailure(underlying: failure)
-      }
-      throw error
+      throw authRecovery.requestFailure(error)
     case .sessionReplaced:
       throw CancellationError()
     }
@@ -773,13 +769,14 @@ class APIService: ObservableObject {
   }
 
   /// 主凭据已被拒时不能再发出旧请求。冷启动由启动核验接手，其余读取可以加入或重启本轮恢复。
-  private func resumeRejectedCredential(_ lease: APIServiceSessionLease) async throws -> Never {
+  private func resumeRejectedCredential(_ lease: APIServiceSessionLease, streaming: Bool) async throws -> Never {
     guard isValid, lease.runtime === runtime, authRecovery.hasRecoveryAttempt else { throw CancellationError() }
     do {
-      try await authRecovery.run(SessionOperation.isBackground ? .backgroundChallenge : .challenge)
+      try await authRecovery.run(SessionOperation.challengeTrigger)
     } catch {
       guard isValid, lease.runtime === runtime, !(error is CancellationError) else { throw CancellationError() }
-      throw AuthenticationRecoveryFailure(underlying: error)
+      if streaming { throw AuthenticationRecoveryFailure(underlying: error) }
+      throw authRecovery.requestFailure(error)
     }
     throw CancellationError()
   }
@@ -800,7 +797,7 @@ class APIService: ObservableObject {
     try Task.checkCancellation()
     guard isValid, lease.runtime === runtime, lease.token != nil else { throw CancellationError() }
     do {
-      let outcome = try await authRecovery.run(SessionOperation.isBackground ? .backgroundChallenge : .challenge)
+      let outcome = try await authRecovery.run(SessionOperation.challengeTrigger)
       guard case .valid = outcome else { return .sessionReplaced }
     } catch {
       try Task.checkCancellation()
@@ -2679,7 +2676,7 @@ class APIService: ObservableObject {
   /// 打开失败与普通请求共用同一条认证恢复链路和同一份错误正文解析，不另立一套。
   private func openSSE(endpoint: String, lease: APIServiceSessionLease) async throws -> URLSession.AsyncBytes {
     try Task.checkCancellation()
-    if session.ownership.credentialRejected == true { try await resumeRejectedCredential(lease) }
+    if session.ownership.credentialRejected == true { try await resumeRejectedCredential(lease, streaming: true) }
     try validate(lease)
     guard let url = URL(string: "\(lease.baseURL)/api/v1\(endpoint)") else { throw APIError.invalidURL }
     var request = URLRequest(url: url)
@@ -2703,12 +2700,14 @@ class APIService: ObservableObject {
     }
     do {
       try Task.checkCancellation()
-      try validate(lease, receiving: .read, response: response)
+      // 只有开流 401 会加入恢复。旧凭据的 403 不能交给搜索层判断权限或降级。
+      let challengeResponse = (response as? HTTPURLResponse)?.statusCode == 401 ? response : nil
+      try validate(lease, receiving: .read, response: challengeResponse)
       if let failure = redirect.failure(for: response) { throw APIError.untrustedRedirect(failure) }
       guard let response = response as? HTTPURLResponse else { throw APIError.invalidResponse("无效响应") }
       lease.runtime.cookieVault.update(from: response, for: response.url ?? url)
       guard response.statusCode == 200 else {
-        try validate(lease, response: response)
+        try validate(lease, response: challengeResponse)
         // 403 分两种：v3 是业务权限拒绝（不探测、不重登、不降级）；
         // v2 与未知版本可能只是资源凭据失效，沿用「登录已失效」并保留普通搜索降级。
         if response.statusCode == 403 {
@@ -2720,7 +2719,7 @@ class APIService: ObservableObject {
         // 打开失败时服务端仍会给出原因（422 的校验文案、401 的令牌原因），读不到才退回状态码。
         let data = await Self.readErrorBody(from: bytes)
         try Task.checkCancellation()
-        try validate(lease, response: response)
+        try validate(lease, response: challengeResponse)
         let payload = Self.decodeErrorPayload(from: data)
         if response.statusCode == 401 {
           // 切号候选登录期间普通请求静默取消，开流保持同一行为，不把结果记成歧义挑战。
@@ -2878,8 +2877,8 @@ class APIService: ObservableObject {
 
   private nonisolated static func isTransientSSEError(_ error: Error) -> Bool {
     // 只重连传输中断。开流收到明确的 HTTP 错误时，交给调用方决定如何处理。
-    if case APIError.networkError(let cause) = error { return cause is URLError }
-    guard let urlError = error as? URLError else { return false }
+    let cause = if case APIError.networkError(let wrapped) = error { wrapped } else { error }
+    guard let urlError = cause as? URLError else { return false }
     return urlError.code != .cancelled
   }
 
@@ -3350,7 +3349,12 @@ class APIService: ObservableObject {
     }
     return try await sessionCachedValue(cache, key: key, forceRefresh: forceRefresh) { [weak self] in
       guard let self else { throw CancellationError() }
-      return try await self.loadDetail(key, title: media.title, year: media.year)
+      let foregroundOwner: @MainActor @Sendable () -> Bool = { [weak self] in
+        self?.activeSessionScope?.mediaPreloader.hasForegroundRead(for: key) == true
+      }
+      return try await SessionOperation.$hasForegroundOwner.withValue(foregroundOwner) {
+        try await self.loadDetail(key, title: media.title, year: media.year)
+      }
     }
   }
 
