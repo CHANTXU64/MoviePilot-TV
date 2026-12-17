@@ -610,8 +610,7 @@ class ContentViewModel: ObservableObject {
     }
 
     do {
-      let settings = try await checkBackendVersion
-        ? apiService.fetchSettings() : apiService.refreshSettingsOnForeground()
+      let settings = try await apiService.fetchSettings(reusingStartup: checkBackendVersion)
       guard apiService.isValid, currentBackendVersionCheckKey() == checkKey else { return }
       // 试看可用时在后台补齐默认过滤规则，试看本身不等它。
       apiService.sessionScope.episodeTrial.setUpFilterRulesIfAvailable()

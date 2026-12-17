@@ -19,7 +19,7 @@ class SiteFilterViewModel: ObservableObject {
     get {
       guard let loaded, loaded.namespace == apiService.session.imageNamespace,
         loaded.source == apiService.accessPolicy.searchSiteSource else { return .unavailable }
-      return loaded.scope
+      return loaded.scope.limited(to: apiService.session)
     }
     set { loaded = (newValue, apiService.accessPolicy.searchSiteSource, apiService.session.imageNamespace) }
   }
@@ -62,7 +62,7 @@ class SiteFilterViewModel: ObservableObject {
       siteLoadError = nil
       siteScope = scope
       normalizeSelectedSites()
-      onSuccess?(scope)
+      onSuccess?(siteScope)
     } catch is CancellationError {
       if !apiService.accessPolicy.canSearchResources {
         clearLoadedSites()

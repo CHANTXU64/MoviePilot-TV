@@ -2965,6 +2965,23 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testTemporaryVersionFailureKeepsTrialProgressWithoutSubmittingAgain() async throws {
+    try await withService { api, service, _, request in
+      let initial = await service.start(request)
+      XCTAssertEqual(initial, .searching)
+      let before = backend.mutations
+      api.authenticationRetryDelaysForTesting = []
+      try api.fixtureManager.acceptBaseSettings(
+        nil, from: api, credential: api.session.credentialID,
+        failure: VerificationFailure(reason: .offline, underlying: URLError(.notConnectedToInternet)))
+      XCTAssertNil(api.backendVersion.confirmed)
+      let refreshed = await service.refresh(request)
+      XCTAssertEqual(refreshed, initial)
+      XCTAssertEqual(service.progress[request.key], initial)
+      XCTAssertEqual(backend.mutations, before)
+    }
+  }
+
   func testBackgroundDoesNotSubmitPendingSearchOnUnsupportedBackend() async throws {
     for version in ["v3.2.9", nil] as [String?] {
       backend.reset()

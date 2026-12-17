@@ -781,7 +781,10 @@ class SubscribeSheetViewModel: ObservableObject {
     guard !isSaving, !mustClose, !shouldRollbackCreatedSubscription, ownsCurrentSession,
       createdSubscriptionReceipt == nil || hasPreparedSubscription else { return false }
     let savedDraft = subscribe
-    let requirement = SubscribeIdentityResetConfirmation.requirement(original: original, draft: savedDraft)
+    // 本次新建且尚未保存的暂停记录没有历史进度，首次保存只需核对写入协议。
+    let isFreshDraft = isNewSubscription && !isSaved && createdSubscriptionReceipt?.phase == .claimed
+    let requirement = isFreshDraft ? MutationRequirement.subscription
+      : SubscribeIdentityResetConfirmation.requirement(original: original, draft: savedDraft)
     guard let target = SubscriptionWriteTarget(original, origin: baseline.origin),
       savedDraft.id == target.id else {
       saveIssue = .failure("订阅信息不完整，无法保存。")

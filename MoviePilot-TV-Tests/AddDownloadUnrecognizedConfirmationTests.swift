@@ -444,7 +444,7 @@ final class AddDownloadUnrecognizedConfirmationTests: XCTestCase {
       await model.addDownload()
       XCTAssertTrue(model.isShowingUnrecognizedConfirmation)
       await AddDownloadUnrecognizedStub.shared.setSettings(version: next)
-      _ = try await api.refreshSettingsOnForeground()
+      _ = try await api.fetchSettings()
       await model.confirmUnrecognizedDownload()?.value
       let calls = await AddDownloadUnrecognizedStub.shared.bodyCount
       if next == "v3.3.5" {
@@ -477,8 +477,8 @@ final class AddDownloadUnrecognizedConfirmationTests: XCTestCase {
       await model.addDownload()
       XCTAssertTrue(model.isShowingUnrecognizedConfirmation)
       await stub.setSettings(status: status)
-      _ = try? await api.refreshSettingsOnForeground()
-      XCTAssertEqual(api.backendVersion, BackendVersion("v3.2.12").pending)
+      _ = try? await api.fetchSettings()
+      XCTAssertEqual(api.backendVersion, BackendVersion("v3.2.12").afterRefreshFailure)
       await model.confirmUnrecognizedDownload()?.value
       XCTAssertTrue(model.errorMessage?.contains(reason + "，这次操作没有执行") == true, "\(model.errorMessage ?? "")")
       await stub.setSettings(version: "v3.3.5")

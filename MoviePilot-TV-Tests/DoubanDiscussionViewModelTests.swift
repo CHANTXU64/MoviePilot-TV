@@ -379,9 +379,8 @@ final class DoubanDiscussionViewModelTests: XCTestCase {
     XCTAssertEqual(DoubanDetailStubURLProtocol.calls(matching: "/api/v1/douban/reviews/").count, 1)
   }
 
-  /// 凭据更新使在途首屏请求失效时，列表应结束加载并允许重试，避免一直转圈。
-  func testCancelledFirstPageBecomesRetryableFailure() async throws {
-    DoubanDetailStubURLProtocol.interestsDelay = .milliseconds(300)
+  private func startHeldFirstPage() async throws -> MediaDetailViewModel {
+    DoubanDetailStubURLProtocol.holdNextInterests()
     DoubanDetailStubURLProtocol.commentBodies = [
       0: commentPageJSON(start: 0, count: 2, total: 2, ids: ["c1", "c2"])
     ]
@@ -389,26 +388,40 @@ final class DoubanDiscussionViewModelTests: XCTestCase {
     let detail = eligibleMovieDetail()
     let viewModel = makeViewModel(detail: detail, backendVersion: "v3.2.1")
     viewModel.applyFullDetail(detail)
-    try await waitUntil("首屏请求已发出") {
-      !DoubanDetailStubURLProtocol.calls(matching: "/api/v1/douban/interests/").isEmpty
-    }
+    try await waitUntil("首屏请求已发出") { DoubanDetailStubURLProtocol.hasHeldInterests }
     XCTAssertEqual(viewModel.doubanRowState(for: .comment), .loading)
+    return viewModel
+  }
 
+  func testSameAccountRenewalKeepsInFlightFirstPage() async throws {
+    let viewModel = try await startHeldFirstPage()
+    let instance = service.session.instanceID
+    let credential = service.session.credentialID
     service.replaceSessionForTesting(
       baseURL: "http://douban-detail.local",
-      token: account.access_token,
+      token: "renewed-token",
       currentUser: account
     )
-    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.1")
+    XCTAssertEqual(service.session.instanceID, instance)
+    XCTAssertNotEqual(service.session.credentialID, credential)
+    try XCTUnwrap(DoubanDetailStubURLProtocol.takeHeldInterests())(nil)
+    try await waitUntil("换票后显示首屏") { viewModel.doubanRowState(for: .comment) == .ready }
+    XCTAssertEqual(viewModel.doubanCommentsPaginator.items.count, 2)
+    XCTAssertEqual(DoubanDetailStubURLProtocol.calls(matching: "/api/v1/douban/interests/").count, 1)
+  }
 
+  func testCancelledFirstPageBecomesRetryableFailure() async throws {
+    let viewModel = try await startHeldFirstPage()
+    try XCTUnwrap(DoubanDetailStubURLProtocol.takeHeldInterests())(URLError(.cancelled))
     try await waitUntil("取消后变成失败") { viewModel.doubanRowState(for: .comment) == .failed }
+    XCTAssertFalse(viewModel.doubanCommentsPaginator.hasError)
     XCTAssertTrue(viewModel.isDoubanDiscussionSectionVisible)
     XCTAssertEqual(viewModel.doubanDiscussionKind, .comment, "取消不是空结果，不得自动切到影评")
 
-    DoubanDetailStubURLProtocol.interestsDelay = nil
     viewModel.retryDoubanDiscussion()
     try await waitUntil("重试成功") { viewModel.doubanCommentsPaginator.items.count == 2 }
     XCTAssertEqual(viewModel.doubanRowState(for: .comment), .ready)
+    XCTAssertEqual(DoubanDetailStubURLProtocol.calls(matching: "/api/v1/douban/interests/").map(\.start), [0, 0])
   }
 
   /// 入口条件中途失效时，加载更多不发请求，也不把列表当成已到终页。
@@ -529,6 +542,17 @@ private final class DoubanDetailStubURLProtocol: URLProtocol {
   nonisolated(unsafe) static var recordedCalls: [RecordedCall] = []
 
   private static let lock = NSLock()
+  nonisolated(unsafe) private static var shouldHoldInterests = false
+  nonisolated(unsafe) private static var heldInterests: ((URLError?) -> Void)?
+
+  static func holdNextInterests() { lock.withLock { shouldHoldInterests = true } }
+  static var hasHeldInterests: Bool { lock.withLock { heldInterests != nil } }
+  static func takeHeldInterests() -> ((URLError?) -> Void)? {
+    lock.withLock {
+      defer { heldInterests = nil }
+      return heldInterests
+    }
+  }
 
   static func reset() {
     lock.lock()
@@ -537,6 +561,8 @@ private final class DoubanDetailStubURLProtocol: URLProtocol {
     reviewBodies = [:]
     failInterests = false
     interestsDelay = nil
+    shouldHoldInterests = false
+    heldInterests = nil
     recordedCalls = []
   }
 
@@ -608,6 +634,18 @@ private final class DoubanDetailStubURLProtocol: URLProtocol {
       client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
       client?.urlProtocol(self, didLoad: payload)
       client?.urlProtocolDidFinishLoading(self)
+    }
+    if isInterests {
+      let held = Self.lock.withLock {
+        guard Self.shouldHoldInterests else { return false }
+        Self.shouldHoldInterests = false
+        Self.heldInterests = { [self] error in
+          if let error { client?.urlProtocol(self, didFailWithError: error) }
+          else { deliver() }
+        }
+        return true
+      }
+      if held { return }
     }
     if isInterests, let delay = Self.interestsDelay {
       let milliseconds = Int(delay.components.seconds * 1000)

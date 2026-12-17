@@ -57,10 +57,10 @@ nonisolated struct MoviePilotVersion: Hashable, Comparable, Sendable, CustomStri
   }
 }
 
-/// 上次确认的版本可维持入口、普通读取和已知缺陷拦截。授权、操作范围和受版本影响的写入需要本轮确认。
+/// 普通读取可沿用历史版本。只有原凭据下的临时失败可以保留原读取范围，写入始终按本轮结果复核。
 nonisolated enum BackendVersion: Equatable, Sendable {
   case confirmed(MoviePilotVersion)
-  case provisional(MoviePilotVersion)
+  case provisional(MoviePilotVersion, sameCredential: Bool = false)
   case unknown
 
   init(_ raw: String?) {
@@ -69,7 +69,7 @@ nonisolated enum BackendVersion: Equatable, Sendable {
 
   var readable: MoviePilotVersion? {
     switch self {
-    case .confirmed(let version), .provisional(let version): version
+    case .confirmed(let version), .provisional(let version, _): version
     case .unknown: nil
     }
   }
@@ -79,8 +79,24 @@ nonisolated enum BackendVersion: Equatable, Sendable {
     return nil
   }
 
-  /// 冷启动或本轮读取暂时失败时只保留上次的版本号，不能沿用确认状态。
-  var pending: Self { readable.map(Self.provisional) ?? .unknown }
+  /// 冷启动、换票时不继承上一份凭据的读取范围。
+  var pending: Self { readable.map { .provisional($0) } ?? .unknown }
+
+  /// 连续刷新失败不能把冷启动的历史版本提升为当前凭据核实过的版本。
+  var afterRefreshFailure: Self {
+    guard let confirmed else { return self }
+    return .provisional(confirmed, sameCredential: true)
+  }
+
+  var lastConfirmedForCredential: MoviePilotVersion? {
+    if case .provisional(let version, sameCredential: true) = self { return version }
+    return confirmed
+  }
+
+  /// 同一凭据刷新失败时保留原读取范围，写入仍使用 confirmedSupports 复核。
+  func supportsReadScope(since minimum: String) -> Bool {
+    lastConfirmedForCredential?.isAtLeast(minimum) == true
+  }
 
   var endpoints: any BackendEndpointBuilding {
     BackendEndpoints.resolve(version: readable)

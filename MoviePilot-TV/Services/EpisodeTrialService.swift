@@ -749,13 +749,21 @@ final class EpisodeTrialService: ObservableObject {
     }
   }
 
+  /// 原凭据下的临时版本读取失败只暂停推进，保留已经显示的进度。
+  private func unavailableProgress(for key: String, api: APIService) -> EpisodeTrialProgress {
+    if api.backendVersion.supportsReadScope(since: EpisodeTrialAvailability.minimumBackendVersion) {
+      return progress[key] ?? .unavailable("暂时无法确认 MoviePilot 版本，核实后将继续试看。")
+    }
+    return .unavailable(EpisodeTrialAvailability.requirementMessage)
+  }
+
   private func run(_ request: EpisodeTrialRequest, kind: RunKind) async -> EpisodeTrialProgress {
     guard canMaintain, !Task.isCancelled else { return Self.interrupted }
-    guard let api = managingAPI(),
-      api.backendVersion.confirmedSupports(EpisodeTrialAvailability.minimumBackendVersion)
+    guard let api = managingAPI() else { return .unavailable(EpisodeTrialAvailability.requirementMessage) }
+    guard api.backendVersion.confirmedSupports(EpisodeTrialAvailability.minimumBackendVersion)
         || (kind != .start && observations[request.key] != nil)
     else {
-      return .unavailable(EpisodeTrialAvailability.requirementMessage)
+      return unavailableProgress(for: request.key, api: api)
     }
     let operation = Operation(api: api, session: api.sessionSnapshot())
     var result: EpisodeTrialProgress
@@ -1187,7 +1195,7 @@ final class EpisodeTrialService: ObservableObject {
   ) async throws -> Driven {
     guard let id = start.subscriptionID else { return .unconfirmed }
     guard operation.api.backendVersion.confirmedSupports(EpisodeTrialAvailability.minimumBackendVersion) else {
-      return .inProgress(.unavailable(EpisodeTrialAvailability.requirementMessage))
+      return .inProgress(unavailableProgress(for: start.target.episodeKey, api: operation.api))
     }
     var credential = start
     if row.include == EpisodeTrialTemporarySubscription.blockedInclude {
@@ -1204,7 +1212,7 @@ final class EpisodeTrialService: ObservableObject {
     }
 
     guard operation.api.backendVersion.confirmedSupports(EpisodeTrialAvailability.minimumBackendVersion) else {
-      return .inProgress(.unavailable(EpisodeTrialAvailability.requirementMessage))
+      return .inProgress(unavailableProgress(for: credential.target.episodeKey, api: operation.api))
     }
     // 回执丢了时列表上也看不到手动搜索，就再发一次；MoviePilot 对同一条订阅的搜索会排队，不会并行。
     let receipt: EpisodeTrialSearchReceipt

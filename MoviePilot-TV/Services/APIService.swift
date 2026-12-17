@@ -499,7 +499,7 @@ class APIService: ObservableObject {
     self.sessionConfiguration = sessionConfiguration.copy() as! URLSessionConfiguration
     runtime = APIServiceSessionRuntime(
       identifier: state.imageNamespace, baseURL: state.baseURL, configuration: self.sessionConfiguration)
-    if case .provisional(let version) = state.backendVersion {
+    if case .provisional(let version, _) = state.backendVersion {
       settings = GlobalSettings(BACKEND_VERSION: version.description)
       mediaServerThumbnailSupported = MediaServerImageThumbnail.supports(backendVersion: version.description)
     }
@@ -1520,21 +1520,16 @@ class APIService: ObservableObject {
     settings = merged
   }
 
-  /// 前台刷新必须重新查询基础版本，不能消费上次登录时留给启动流程的设置。
-  func refreshSettingsOnForeground() async throws -> GlobalSettings {
-    startupSettings = nil
-    return try await fetchSettings()
-  }
-
   /// 获取全局设置，包括 TMDB 图片域名和图片缓存开关。对应 Web 的 `src/utils/globalSetting.ts`。
-  /// 启动核对已拿到的基础设置可直接复用。用户设置读取失败时仍能使用这份基础配置。
-  func fetchSettings() async throws -> GlobalSettings {
+  /// 只有启动或登录后的首次加载复用核对结果。回前台和设置页刷新不消费后台探测留下的结果。
+  func fetchSettings(reusingStartup: Bool = false) async throws -> GlobalSettings {
     guard isValid else { throw CancellationError() }
     let lease = currentLease()
     let basic: GlobalSettings
-    if let startupSettings {
-      self.startupSettings = nil
-      basic = try startupSettings.get()
+    let prepared = startupSettings
+    startupSettings = nil
+    if reusingStartup, let prepared {
+      basic = try prepared.get()
     } else {
       let started = settingsAttempt
       do {
@@ -3718,10 +3713,14 @@ class APIService: ObservableObject {
   func fetchSearchableSites() async throws -> SearchSiteScope {
     let snapshot = sessionSnapshot()
     // 来源变化时 SessionScope 会使缓存失效，合并请求重读时在闭包内取最新策略。
-    return try await sessionCachedValue(sessionScope.searchableSites, key: "search") { [weak self] in
+    let scope = try await sessionCachedValue(sessionScope.searchableSites, key: "search") { [weak self] in
       guard let self else { throw CancellationError() }
-      return try await self.loadSearchableSites(policy: self.accessPolicy, snapshot: snapshot)
+      // 请求发出和结果交付时都已核实，才能用这份列表裁剪选择。
+      let requestSession = self.session
+      let result = try await self.loadSearchableSites(policy: self.accessPolicy, snapshot: snapshot)
+      return result.limited(to: requestSession)
     }
+    return scope.limited(to: session)
   }
 
   private func loadSearchableSites(
@@ -4667,9 +4666,14 @@ class APIService: ObservableObject {
       try validate(lease, receiving: .read)
       return resource
     } catch {
-      if !isValid || session.credentialID != lease.credentialID || error is CancellationError
-        || (error as? URLError)?.code == .cancelled
-      {
+      try Task.checkCancellation()
+      try validate(lease, receiving: .read)
+      if error is CancellationError || (error as? URLError)?.code == .cancelled {
+        throw CancellationError()
+      }
+      // 只有受保护图片的旧凭据遭拒才需要重新同步。普通图片失败仍由货架尝试备用海报。
+      if startedProtected, session.credentialID != lease.credentialID,
+        case TopShelfImageError.httpStatus(let code) = error, code == 401 || code == 403 {
         throw CancellationError()
       }
       if let imageError = error as? TopShelfImageError { throw imageError }

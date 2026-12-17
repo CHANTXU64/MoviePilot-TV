@@ -109,6 +109,230 @@ final class SessionAccountOwnershipTests: XCTestCase {
     }
   }
 
+  func testRefreshFailurePreservesVisibleScopeButStillRequiresVerificationBeforeWriting() async throws {
+    let manager = try await login()
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    await stub.respond("/download/clients", json: #"[{"name":"A","type":"qbittorrent"}]"#)
+    await stub.respond("/download", json: #"[{"hash":"other","username":"someone","title":"任务","name":"任务","state":"downloading","progress":10}]"#)
+    await stub.respond("/rule/custom", json: #"{"rules":[{"id":"keep","name":"高清"}]}"#)
+    let downloads = DownloadTaskViewModel(apiService: api)
+    await downloads.initialLoad()
+    let settings = SystemViewModel(apiService: api)
+    await settings.loadCustomFilterRules()
+    XCTAssertEqual(settings.customFilterRules.map(\.id), ["keep"])
+    XCTAssertEqual(downloads.downloads.first?.hash, "other")
+    for status in [-1, 503] {
+      await stub.respond("/system/global", status: status)
+      _ = try? await api.fetchSettings()
+      XCTAssertNil(api.backendVersion.confirmed)
+      XCTAssertEqual(api.accessPolicy.downloads, .all)
+      XCTAssertNil(downloads.downloadScopeNotice)
+      XCTAssertEqual(downloads.downloads.first?.hash, "other")
+      XCTAssertEqual(settings.customFilterRules.map(\.id), ["keep"])
+      XCTAssertEqual(api.accessPolicy.searchSiteSource, .site)
+      XCTAssertFalse(api.accessPolicy.distinguishesForbidden)
+    }
+    let previousSites = settings.defaultSearchSites
+    defer { settings.defaultSearchSites = previousSites }
+    settings.defaultSearchSites = [1, 9]
+    await stub.respond("/site", json: #"[{"id":1,"name":"站点","is_active":true,"domain":"site.local"}]"#)
+    await settings.loadSites()
+    XCTAssertEqual(settings.availableSites.map(\.id), [1])
+    XCTAssertEqual(settings.defaultSearchSites, [1, 9])
+    let stopped = await downloads.stopDownload(clientName: "A", hash: "other")
+    XCTAssertFalse(stopped)
+    let requests = await stub.calls(under: "/download/stop")
+    XCTAssertTrue(requests.isEmpty)
+    let restored = launch()
+    XCTAssertEqual(restored.current.accessPolicy.downloads, .own)
+    XCTAssertEqual(restored.current.accessPolicy.ruleAccess, .pendingVersion)
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.3.5"}"#)
+    await api.verifyAccount()
+    XCTAssertNotNil(api.backendVersion.confirmed)
+    XCTAssertEqual(downloads.downloads.first?.hash, "other")
+    let reads = await count("/download")
+    XCTAssertEqual(reads, 1)
+    await stub.respond("/system/global", status: 503)
+    _ = try await manager.reloginStoredSession()
+    XCTAssertEqual(api.accessPolicy.downloads, .own)
+    XCTAssertEqual(api.accessPolicy.ruleAccess, .pendingVersion)
+    XCTAssertTrue(settings.customFilterRules.isEmpty)
+  }
+
+  func testUnconfirmedSiteListPreservesExplicitAndDefaultSearchTargets() async throws {
+    for version in ["v3.3.4", "v3.3.5"] {
+      await configure()
+      let basic = #"{"BACKEND_VERSION":"\#(version)"}"#
+      await stub.respond("/system/global", json: basic)
+      let manager = launch()
+      _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+      let api = manager.current
+      api.authenticationRetryDelaysForTesting = []
+      let settings = SystemViewModel(apiService: api)
+      let previous = (settings.defaultSearchSites, settings.defaultSubtitleSearchSites)
+      defer { (settings.defaultSearchSites, settings.defaultSubtitleSearchSites) = previous }
+      settings.defaultSearchSites = [9]
+      settings.defaultSubtitleSearchSites = [8]
+      let filter = SiteFilterViewModel(apiService: api)
+      await stub.respond("/site", json: #"[{"id":1,"name":"站点","domain":"site.local","is_active":true}]"#)
+      await filter.loadSites()
+      XCTAssertEqual(filter.siteScope.range, .all)
+
+      await stub.respond("/system/global", status: 503)
+      _ = try? await api.fetchSettings()
+      XCTAssertNil(api.backendVersion.confirmed)
+      XCTAssertEqual(filter.sitesString, "9")
+      filter.selectedSites = [9]
+      await filter.loadSites()
+      XCTAssertEqual(filter.availableSites.map(\.id), [1])
+      XCTAssertEqual(filter.selectedSites, [9])
+      XCTAssertEqual(filter.sitesString(for: .subtitle), "9")
+      filter.selectedSites = []
+      XCTAssertEqual(filter.sitesString, "1")
+      filter.selectedSites = nil
+      XCTAssertEqual(filter.sitesString(for: .resource), "9")
+      XCTAssertEqual(filter.sitesString(for: .subtitle), "8")
+
+      let handler = MediaActionHandler(apiService: api)
+      let media = MediaInfo(tmdb_id: 550, title: "A", type: "电影")
+      let resource = await handler.searchResourcesTargetUsingDefaultSites(for: media)
+      let subtitle = await handler.subtitleSearchRequestUsingDefaultSites(for: media)
+      XCTAssertEqual(resource?.sites, "9")
+      XCTAssertEqual(subtitle?.sites, "8")
+      await settings.loadSites()
+      XCTAssertEqual(settings.defaultSearchSites, [9])
+      XCTAssertEqual(settings.defaultSubtitleSearchSites, [8])
+
+      await stub.respond("/system/global", json: basic)
+      await api.verifyAccount()
+      XCTAssertNotNil(api.backendVersion.confirmed)
+      XCTAssertEqual(filter.sitesString, "9", "补核成功不能让之前的列表变成完整配置")
+      filter.selectedSites = [1, 9]
+      await filter.loadSites()
+      XCTAssertEqual(filter.selectedSites, [1])
+      await settings.loadSites()
+      XCTAssertEqual(settings.defaultSearchSites, [])
+      XCTAssertEqual(settings.defaultSubtitleSearchSites, [])
+    }
+  }
+
+  func testPendingOwnerKeepsSelectedSitesEvenWithConfirmedVersion() async throws {
+    let manager = try await pending()
+    let api = manager.current
+    XCTAssertNotNil(api.backendVersion.confirmed)
+    let filter = SiteFilterViewModel(apiService: api)
+    filter.selectedSites = [9]
+    await stub.respond("/site", json: #"[{"id":1,"name":"站点","domain":"site.local","is_active":true}]"#)
+    await filter.loadSites()
+    XCTAssertEqual(filter.siteScope.range, .enabled)
+    XCTAssertEqual(filter.selectedSites, [9])
+    XCTAssertEqual(filter.sitesString, "9")
+  }
+
+  func testSiteResponseCannotClipSelectionAcrossVersionVerification() async throws {
+    let manager = try await login()
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    let filter = SiteFilterViewModel(apiService: api)
+    filter.selectedSites = [9]
+    await stub.respond("/site", json: #"[{"id":1,"name":"站点","domain":"site.local","is_active":true}]"#)
+    for attempt in 1...2 {
+      await stub.holdNext("/site")
+      let load = Task { await filter.loadSites() }
+      await stub.waitForRequest(path: "/api/v1/site", count: attempt)
+      if attempt == 1 {
+        await stub.respond("/system/global", status: 503)
+        _ = try? await api.fetchSettings()
+        XCTAssertNil(api.backendVersion.confirmed)
+      } else {
+        await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.3.5"}"#)
+        await api.verifyAccount()
+        XCTAssertNotNil(api.backendVersion.confirmed)
+      }
+      await stub.resumeHeld()
+      await load.value
+      XCTAssertEqual(filter.siteScope.range, .enabled)
+      XCTAssertEqual(filter.selectedSites, [9])
+    }
+  }
+
+  func testSearchOnlyForegroundFailureRetainsSiteEndpointUntilConfirmedChange() async throws {
+    await configure()
+    await stub.respond("/login/access-token", json: #"{"access_token":"member","token_type":"bearer","user_id":1,"user_name":"test-user","super_user":false,"permissions":{"search":true}}"#)
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    await stub.respond("/site", json: #"[{"id":1,"name":"站点","is_active":true}]"#)
+    await stub.respond("/system/global", status: 503)
+    _ = try? await api.fetchSettings()
+    let sites = try await api.fetchSearchableSites()
+    XCTAssertEqual(sites.sites.map(\.id), [1])
+    let oldEndpoint = await count("/site/rss")
+    XCTAssertEqual(oldEndpoint, 0)
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.3.4"}"#)
+    await api.verifyAccount()
+    XCTAssertEqual(api.accessPolicy.searchSiteSource, .rss)
+  }
+
+  func testDownloadNoticePublishesWhenOnlyConfirmationChanges() async throws {
+    await configure()
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.2.10"}"#)
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    let downloads = DownloadTaskViewModel(apiService: api)
+    var notices: [String?] = []
+    let subscription = downloads.$downloadScopeNotice.dropFirst().sink { notices.append($0) }
+    defer { subscription.cancel() }
+    await stub.respond("/system/global", status: 503)
+    _ = try await manager.reloginStoredSession()
+    XCTAssertEqual(api.accessPolicy.downloads, .own)
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.2.10"}"#)
+    await api.verifyAccount()
+    XCTAssertEqual(api.accessPolicy.downloads, .own)
+    XCTAssertEqual(notices, ["服务器版本待核实，暂时仅显示当前账号的下载任务。", nil])
+  }
+
+  func testSystemInfoAndManualRecheckNeverConsumeAnOldProbeResult() async throws {
+    let manager = try await login()
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    let settings = SystemViewModel(apiService: api)
+    await stub.respond("/system/global", status: 503)
+    await api.refreshCurrentUserForStartup()
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.3.6"}"#)
+    await settings.recheckBackendVersion()
+    XCTAssertFalse(settings.backendVersionCheckFailed)
+    XCTAssertEqual(settings.backendVersion, "v3.3.6")
+    await api.refreshCurrentUserForStartup()
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.3.7"}"#)
+    await settings.loadSystemInfo()
+    XCTAssertEqual(settings.backendVersionText, "v3.3.7")
+    let reads = await count("/system/global")
+    XCTAssertEqual(reads, 5)
+  }
+
+  func testAdminEnvironmentVersionOverridesHistoricalLabelWithoutGrantingWriteAccess() async throws {
+    await configure()
+    await stub.respond("/login/access-token", json: #"{"access_token":"admin","token_type":"bearer","user_id":1,"user_name":"admin","super_user":true}"#)
+    let manager = launch()
+    _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    let settings = SystemViewModel(apiService: api)
+    await stub.respond("/system/global", status: 503)
+    _ = try? await api.fetchSettings()
+    XCTAssertEqual(settings.backendVersionText, "v3.3.5（上次确认）")
+    await stub.respond("/system/env", json: #"{"VERSION":"v3.3.6"}"#)
+    await settings.loadSystemInfo()
+    XCTAssertEqual(settings.backendVersion, "v3.3.6")
+    XCTAssertEqual(settings.backendVersionText, "v3.3.6")
+    XCTAssertNil(api.backendVersion.confirmed)
+  }
+
   func testVersionRecheckCannotExpandDownloadActionScope() async throws {
     try await checkDownloadScopeExpansion(previous: "v3.2.10")
     try await checkDownloadScopeExpansion(previous: "dev")
@@ -156,6 +380,43 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertEqual(model.errorMessage, "目标存储规则已变化，请重新确认整理目录")
     let calls = await stub.calls(under: "/transfer/manual")
     XCTAssertTrue(calls.isEmpty)
+  }
+
+  func testShelfRefreshRetriesOldTokenRejectionButFallsBackForMissingArtwork() async throws {
+    for missingArtwork in [false, true] {
+      let manager = try await login()
+      let api = manager.current
+      let store = try shelfStore()
+      let path = missingArtwork ? "/art" : "/recommend/movie"
+      let success = #"[{"tmdb_id":10,"type":"电影","title":"卡片","poster_path":"https://images.local/1.jpg","backdrop_path":"https://session-refresh-tests.local/api/v1/art"}]"#
+      await stub.respond("/recommend/movie", json: success)
+      await stub.respond(path, status: missingArtwork ? 404 : 401)
+      await stub.holdNext(path)
+      let publisher = TopShelfManager(
+        manager: manager, store: store, defaults: defaults, fetchSources: { [] },
+        fetchRecommendations: { _ in try await api.fetchRecommend(path: "/recommend/movie") },
+        fetchDetail: { $0 },
+        fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
+        fetchBackgroundImage: { _ in
+          try await api.fetchTopShelfImageResource(at: URL(string: "https://session-refresh-tests.local/api/v1/art")!)
+        },
+        storeToken: { _, _ in true }, notifyChange: {})
+      publisher.start()
+      await stub.waitForRequest(path: "/api/v1" + path)
+      await stub.respond("/login/access-token", json: #"{"access_token":"renewed","token_type":"bearer","user_id":1,"user_name":"test-user","super_user":false,"permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#)
+      _ = try await manager.reloginStoredSession()
+      await stub.respond("/recommend/movie", json: success)
+      await stub.respond("/art", status: 404)
+      await stub.resumeHeld()
+      let deadline = ContinuousClock.now + .seconds(3)
+      while publisher.status == .syncing && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+      XCTAssertEqual(publisher.status, .ready)
+      XCTAssertEqual(try store.loadState()?.snapshot?.items.first?.backgroundIsPoster, true)
+      let loads = await count("/recommend/movie")
+      XCTAssertEqual(loads, missingArtwork ? 1 : 2)
+      let imageLoads = await count("/art")
+      XCTAssertEqual(imageLoads, 1)
+    }
   }
 
   func testApplicableShelfSyncContinuesAcrossRenewal() async throws {
@@ -233,7 +494,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
 
     // 真正读到的图片设置不依赖版本号能否解析。
     await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"dev","GLOBAL_IMAGE_CACHE":true}"#)
-    _ = try await api.refreshSettingsOnForeground()
+    _ = try await api.fetchSettings()
     XCTAssertNil(api.backendVersion.confirmed)
     let deadline = ContinuousClock.now + .seconds(3)
     while publisher.status != .ready && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
@@ -470,14 +731,14 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let api = manager.current
     api.authenticationRetryDelaysForTesting = []
     await stub.respond("/system/global", json: "{}")
-    _ = try await api.refreshSettingsOnForeground()
+    _ = try await api.fetchSettings()
     XCTAssertEqual(api.backendVersion, .unknown)
     await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.0.0"}"#)
     do {
       _ = try await api.withVerifiedMutation(requiring: .subscription) {
         XCTAssertTrue(api.backendVersion.confirmedSupports("v3.0.0"))
         await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v2.15.6"}"#)
-        _ = try await api.refreshSettingsOnForeground()
+        _ = try await api.fetchSettings()
         return try await api.resetSubscription(id: 12)
       }
       XCTFail("目标复核期间协议变了，不能发送")
@@ -561,12 +822,12 @@ final class SessionAccountOwnershipTests: XCTestCase {
       api.authenticationRetryDelaysForTesting = []
       XCTAssertEqual(api.session.account?.owner, .unsupported)
       await stub.respond("/system/global", json: invalid)
-      _ = try await api.refreshSettingsOnForeground()
+      _ = try await api.fetchSettings()
       XCTAssertEqual(api.backendVersion, .unknown)
       await owner(b)
       await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.2.0"}"#)
       if invalid == "{}" {
-        _ = try await api.refreshSettingsOnForeground()
+        _ = try await api.fetchSettings()
         XCTAssertTrue(api.session.ownership.pending)
       } else {
         await api.verifyAccount()
@@ -586,14 +847,14 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let manager = try await login()
     let initial = manager.current
     await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.1.9"}"#)
-    do { _ = try await initial.refreshSettingsOnForeground(); XCTFail() } catch is CancellationError {}
+    do { _ = try await initial.fetchSettings(); XCTFail() } catch is CancellationError {}
     XCTAssertFalse(initial.isValid)
     XCTAssertEqual(manager.session.account?.owner, .unsupported)
     let legacy = manager.current
     legacy.authenticationRetryDelaysForTesting = []
     await owner(b)
     await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.2.0"}"#)
-    _ = try await legacy.refreshSettingsOnForeground()
+    _ = try await legacy.fetchSettings()
     XCTAssertTrue(manager.session.ownership.pending)
     do { _ = try await legacy.deleteSubscription(id: 12); XCTFail() } catch is CancellationError {}
     XCTAssertFalse(legacy.isValid)
@@ -617,7 +878,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let request = Task { try await api.getMediaSeasons(media: media) }
     await stub.waitForRequest(path: "/api/v1/media/seasons")
     await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.0.0"}"#)
-    _ = try await api.refreshSettingsOnForeground()
+    _ = try await api.fetchSettings()
     await stub.respond("/media/seasons", json: #"[{"season_number":2}]"#)
     await stub.resumeHeld()
     let seasons = try await request.value
@@ -1403,9 +1664,9 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertTrue(api.accessPolicy.canViewShares)
     XCTAssertFalse(handler.forkCapability.isAvailable)
     await stub.respond("/system/global", status: 503)
-    _ = try? await api.refreshSettingsOnForeground()
+    _ = try? await api.fetchSettings()
     XCTAssertTrue(api.session.canMaintainAccount)
-    XCTAssertEqual(api.backendVersion, BackendVersion("v3.0.0").pending)
+    XCTAssertEqual(api.backendVersion, BackendVersion("v3.0.0").afterRefreshFailure)
     XCTAssertFalse(handler.forkCapability.isAvailable)
     let blocked = await handler.fork(share: share)
     XCTAssertNil(blocked)
@@ -1418,7 +1679,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertTrue(blockedWrites.isEmpty)
 
     await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.0.5"}"#)
-    _ = try await api.refreshSettingsOnForeground()
+    _ = try await api.fetchSettings()
     XCTAssertTrue(handler.forkCapability.isAvailable)
     XCTAssertNil(handler.forkErrorMessage)
     let automaticWrites = await stub.calls(under: "/subscribe/fork")
@@ -1764,6 +2025,39 @@ final class SessionAccountOwnershipTests: XCTestCase {
     do { _ = try await restored.current.fetchStorage(); XCTFail() } catch is CancellationError {}
     let reads = await count("/dashboard/storage")
     XCTAssertEqual(reads, 1)
+  }
+
+  func testForcedSubscriptionCheckCannotFallBackToCachedSeasonAfterRenewal() async throws {
+    for status in [200, 401] {
+      let manager = try await login()
+      let api = manager.current
+      await stub.respond("/subscribe", json: #"[{"id":12,"name":"剧集","type":"电视剧","season":1,"tmdbid":10}]"#)
+      let seasons = SubscribeSeasonViewModel(
+        mediaInfo: MediaInfo(tmdb_id: 10, title: "剧集", type: "电视剧"), apiService: api)
+      let loaded = await seasons.checkSubscriptionStatus()
+      XCTAssertTrue(loaded)
+      seasons.requestUnsubscribe(season: 1)
+      let confirmed = try XCTUnwrap(seasons.showUnsubscribeConfirm)
+      XCTAssertEqual(confirmed.id, 12)
+      await stub.respond("/subscribe", status: status, json: "[]")
+      await stub.holdNext("/subscribe")
+      let refresh = Task { await seasons.unsubscribeSeason(confirmed) }
+      await stub.waitForRequest(path: "/api/v1/subscribe", count: 2)
+      await stub.respond("/login/access-token", json: #"{"access_token":"renewed","token_type":"bearer","user_id":1,"user_name":"test-user","super_user":false,"permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#)
+      _ = try await manager.reloginStoredSession()
+      await stub.respond("/subscribe", json: #"[{"id":12,"name":"剧集","type":"电视剧","season":1,"tmdbid":10},{"id":13,"name":"同季新增","type":"电视剧","season":1,"tmdbid":10}]"#)
+      await stub.resumeHeld()
+      await refresh.value
+      XCTAssertEqual(seasons.errorMessage, "这一季的订阅刚刚有变化，请确认后重新取消")
+      let operations = await stub.calls(under: "/subscribe")
+      XCTAssertFalse(operations.contains { $0.hasPrefix("DELETE ") })
+      let rows = try await api.fetchSubscriptions()
+      XCTAssertEqual(rows.compactMap(\.id), [12, 13])
+      let header = await stub.header(named: "Authorization", forPath: "/api/v1/subscribe")
+      XCTAssertEqual(header, "Bearer renewed")
+      let calls = await count("/subscribe")
+      XCTAssertEqual(calls, 3)
+    }
   }
 
   func testDelayedSubscriptionResponsesCannotRefillCacheOrReplaceCookiesOnRenewal() async throws {

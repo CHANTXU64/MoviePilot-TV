@@ -53,7 +53,7 @@ struct AccessPolicy {
   enum DownloadScope { case all, own, unavailable }
 
   /// 旧版 /download/ 要求管理分类。新版才按下载管理、搜索或订阅权限区分任务范围。
-  var supportsDownloadPermissionState: Bool { available(since: "v3.2.11") }
+  var supportsDownloadPermissionState: Bool { version.supportsReadScope(since: "v3.2.11") }
 
   var downloads: DownloadScope {
     if isAdministrator { return .all }
@@ -66,21 +66,21 @@ struct AccessPolicy {
   var ruleAccess: RuleAccess {
     if isAdministrator { return .available }
     guard canSubscribe || canSearchResources else { return .unavailable }
-    guard version.confirmed != nil else { return .pendingVersion }
-    return available(since: "v3.0.0") ? .available : .unavailable
+    guard version.lastConfirmedForCredential != nil else { return .pendingVersion }
+    return version.supportsReadScope(since: "v3.0.0") ? .available : .unavailable
   }
 
   var canReadRules: Bool { ruleAccess == .available }
 
-  var distinguishesForbidden: Bool { available(since: "v3.0.0") }
+  var distinguishesForbidden: Bool { version.confirmedSupports("v3.0.0") }
 
   enum SearchSiteSource: String { case site, legacySite, unverifiedSite, rss, unavailable }
 
   var searchSiteSource: SearchSiteSource {
     guard canSearchResources else { return .unavailable }
-    if available(since: "v3.3.5") { return .site }
+    if version.supportsReadScope(since: "v3.3.5") { return .site }
     guard permissions.allows(.manage) else { return .rss }
-    return version.confirmed == nil ? .unverifiedSite : .legacySite
+    return version.lastConfirmedForCredential == nil ? .unverifiedSite : .legacySite
   }
 
   func searchSiteRange(for sites: [Site]) -> SearchSiteScope.Range {
@@ -97,9 +97,5 @@ struct AccessPolicy {
     case .rss, .unavailable:
       return .unavailable
     }
-  }
-
-  private func available(since minimum: String) -> Bool {
-    version.confirmedSupports(minimum)
   }
 }

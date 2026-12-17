@@ -376,7 +376,8 @@ final class SessionManager: ObservableObject {
       session.ownership.credentialRejected != true else { throw CancellationError() }
     let previous = session.backendVersion
     var state = session
-    state.backendVersion = basic.map { BackendVersion($0.BACKEND_VERSION) } ?? previous.pending
+    state.backendVersion = basic.map { BackendVersion($0.BACKEND_VERSION) }
+      ?? (failure == nil ? previous.pending : previous.afterRefreshFailure)
     let minimum = OwnerEvidence.minimumBackendVersion
     if state.canMaintainAccount, state.backendVersion.confirmed != nil {
       if case .verified = state.ownership.lastConfirmed, !state.backendVersion.confirmedSupports(minimum) {
@@ -473,7 +474,13 @@ final class SessionManager: ObservableObject {
     if let basic = check?.settings {
       version = BackendVersion(basic.BACKEND_VERSION)
     } else if transition.reusesInstance {
-      version = (probe && check?.publishesSettings != true) ? session.backendVersion : session.backendVersion.pending
+      if probe && check?.publishesSettings != true {
+        version = session.backendVersion
+      } else if probe && check?.versionFailure != nil {
+        version = session.backendVersion.afterRefreshFailure
+      } else {
+        version = session.backendVersion.pending
+      }
     } else {
       version = .unknown
     }

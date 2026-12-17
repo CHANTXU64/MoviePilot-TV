@@ -18,8 +18,10 @@ class DownloadTaskViewModel: ObservableObject {
   @Published private(set) var downloadsPermissionDenied = false
   @Published var errorMessage: String?
 
-  var downloadScopeNotice: String? {
-    guard apiService.backendVersion.confirmed == nil, apiService.accessPolicy.downloads == .own else { return nil }
+  @Published private(set) var downloadScopeNotice: String?
+
+  private static func scopeNotice(for apiService: APIService) -> String? {
+    guard apiService.backendVersion.lastConfirmedForCredential == nil, apiService.accessPolicy.downloads == .own else { return nil }
     return "服务器版本待核实，暂时仅显示当前账号的下载任务。"
   }
 
@@ -40,10 +42,13 @@ class DownloadTaskViewModel: ObservableObject {
 
   init(apiService: APIService) {
     self.apiService = apiService
+    downloadScopeNotice = Self.scopeNotice(for: apiService)
     var previous = apiService.accessPolicy
     versionObservation = apiService.backendVersionChanges.sink { [weak self] _ in
       guard let self else { return }
       let policy = self.apiService.accessPolicy
+      let notice = Self.scopeNotice(for: self.apiService)
+      if downloadScopeNotice != notice { downloadScopeNotice = notice }
       defer { previous = policy }
       guard previous.downloads != policy.downloads
         || previous.supportsDownloadPermissionState != policy.supportsDownloadPermissionState else { return }

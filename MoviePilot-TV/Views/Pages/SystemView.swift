@@ -735,11 +735,7 @@ struct SystemView: View {
           }
           staticRow("服务器", viewModel.serverURL.isEmpty ? "未连接" : viewModel.serverURL)
           staticRow("登录用户", viewModel.username.isEmpty ? "未知" : viewModel.username)
-          if case .provisional(let version) = apiService.backendVersion {
-            staticRow("MoviePilot 版本", "\(version)（上次确认）")
-          } else {
-            staticRow("MoviePilot 版本", viewModel.backendVersion ?? "未知")
-          }
+          staticRow("MoviePilot 版本", viewModel.backendVersionText)
         }
       }
       .padding(.leading, 16)

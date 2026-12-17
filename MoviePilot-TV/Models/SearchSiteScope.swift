@@ -13,6 +13,14 @@ struct SearchSiteScope {
   var sites: [Site]
   var range: Range
 
+  /// 账号或版本待核实时仍可搜索启用站点，但列表缺项不能证明该站点已删除。
+  func limited(to session: APIServiceSessionState) -> Self {
+    guard range == .all, !session.canMaintainAccount || session.backendVersion.confirmed == nil else {
+      return self
+    }
+    return Self(sites: sites, range: .enabled)
+  }
+
   func normalized(_ selection: Set<Int>) -> Set<Int> {
     range == .all ? selection.intersection(Set(sites.map(\.id))) : selection
   }

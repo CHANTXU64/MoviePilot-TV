@@ -1074,6 +1074,28 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     XCTAssertEqual(task.isSubscribed, true)
   }
 
+  func testFirstSaveOfNewDraftCrossingResetBoundaryStillChecksWriteProtocol() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    await SubscribeSheetURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+    configureSubscriber(service)
+    let editor = await prepareNewSubscription(id: 777, name: "首次保存", tmdbID: 123456, apiService: service)
+    editor.subscribe.media_source = "tmdb"
+    editor.subscribe.media_id = "123456"
+    XCTAssertFalse(editor.willResetSubscriptionProgressOnSave)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.0")
+    let changedProtocol = await editor.save(from: BackendVersion("v2.15.6").pending)
+    XCTAssertFalse(changedProtocol)
+    XCTAssertEqual(editor.errorMessage, "服务器已更新，请重新操作")
+    let sameProtocol = await editor.save(from: BackendVersion("v3.1.9").pending)
+    XCTAssertTrue(sameProtocol)
+    XCTAssertTrue(editor.didWriteInLastSave)
+    let puts = await SubscribeSheetURLProtocol.stub.requestCount(method: "PUT", path: "/api/v1/subscribe")
+    XCTAssertEqual(puts, 1)
+  }
+
   func testSaveNewSubscriptionSkipsSearchWhenAutoSearchSettingIsDisabled() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }

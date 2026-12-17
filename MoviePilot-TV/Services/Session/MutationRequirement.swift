@@ -42,6 +42,7 @@ extension VerificationFailure {
       switch (cause as? URLError)?.code {
       case .timedOut: reason = .timeout
       case .notConnectedToInternet, .networkConnectionLost: reason = .offline
+      case .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed: reason = .server
       default: return nil
       }
     case APIError.gatewayStatus: reason = .server
