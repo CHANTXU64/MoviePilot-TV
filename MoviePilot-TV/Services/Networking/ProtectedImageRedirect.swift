@@ -115,6 +115,7 @@ private nonisolated final class BoundImageRequest: ImageDownloadRequestModifier,
   }
 
   func modified(for request: URLRequest) -> URLRequest? {
+    assert(Thread.isMainThread, "受保护图片必须在主线程启动下载并绑定凭据")
     guard !vault.isRevoked else { return nil }
     var request = request
     request.setValue(resource.header, forHTTPHeaderField: "Cookie")
@@ -145,7 +146,7 @@ nonisolated final class ProtectedImageDownloader: ImageDownloader, @unchecked Se
     with url: URL, options: KingfisherParsedOptionsInfo,
     completionHandler: (@Sendable (Result<ImageLoadingResult, KingfisherError>) -> Void)? = nil
   ) -> DownloadTask {
-    // 内层 async downloadImage 也经过这个入口，已绑定单次请求的 modifier 直接交给 Kingfisher。
+    // 内层单次下载也经过这个入口，已绑定单次请求的 modifier 直接交给 Kingfisher。
     if options.requestModifier is BoundImageRequest {
       return super.downloadImage(with: url, options: options, completionHandler: completionHandler)
     }
@@ -161,8 +162,10 @@ nonisolated final class ProtectedImageDownloader: ImageDownloader, @unchecked Se
               url: url, vault: service.requestCookieVault, coordinator: service.imageRedirectCoordinator)
             var attempt = options
             attempt.requestModifier = bound
+            // 外层按调用方的队列回调。内层固定回主线程，结果总在绑定凭据之后处理。
+            attempt.callbackQueue = .mainAsync
             do {
-              return try await self.downloadImage(with: url, options: attempt)
+              return try await self.download(url, options: attempt)
             } catch {
               if let rejection = bound.rejection(error) { throw rejection }
               throw error
@@ -184,6 +187,43 @@ nonisolated final class ProtectedImageDownloader: ImageDownloader, @unchecked Se
     // 页面通过返回的句柄取消整个任务。Kingfisher 的 cancelAll() 只取消底层下载，
     // 会话拆除时 APIService.invalidate() 还会终止认证等待并阻止旧实例重发。
     return DownloadTask(cancelling: work)
+  }
+
+  /// Kingfisher 按 Swift 5 编译，它的 async downloadImage 会离开主线程。这里在主线程同步启动：
+  /// 取 Cookie、开始或加入底层下载、绑定凭据都在收到响应前完成，凭据也不会在切换线程的间隙被撤销。
+  @MainActor
+  private func download(_ url: URL, options: KingfisherParsedOptionsInfo) async throws -> ImageLoadingResult {
+    let cancellation = PendingDownloadCancellation()
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        cancellation.set(downloadImage(with: url, options: options) { continuation.resume(with: $0) })
+      }
+    } onCancel: {
+      cancellation.cancel()
+    }
+  }
+}
+
+/// 取消可能早于下载句柄返回，先记下，拿到句柄时立即取消。
+private nonisolated final class PendingDownloadCancellation: @unchecked Sendable {
+  private let lock = NSLock()
+  private var task: DownloadTask?
+  private var cancelled = false
+
+  func set(_ task: DownloadTask) {
+    let cancelNow = lock.withLock {
+      self.task = task
+      return cancelled
+    }
+    if cancelNow { task.cancel() }
+  }
+
+  func cancel() {
+    let task = lock.withLock {
+      cancelled = true
+      return self.task
+    }
+    task?.cancel()
   }
 }
 
