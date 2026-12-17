@@ -606,7 +606,7 @@ actor SessionRefreshURLProtocolStub {
         heldPath = nil
         await withCheckedContinuation { release = $0 }
       }
-      if code < 0 { throw URLError(.timedOut) }
+      if code < 0 { throw URLError(code == -1 ? .timedOut : URLError.Code(rawValue: code)) }
       let http = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: headers)!
       return (http, body)
     }

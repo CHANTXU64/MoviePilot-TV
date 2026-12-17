@@ -489,7 +489,9 @@ class MediaPreloadTask: ObservableObject {
       attempt += 1
       let snapshot = apiService.sessionSnapshot()
       do {
-        let fetched = try await apiService.fetchMediaDetail(media: partialMedia)
+        let fetched = try await SessionOperation.$isBackground.withValue(attempt > 1 || SessionOperation.isBackground) {
+          try await apiService.fetchMediaDetail(media: partialMedia)
+        }
         try Task.checkCancellation()
         guard apiService.isSessionUnchanged(from: snapshot) else { throw CancellationError() }
         // 校验返回数据有效性：API 可能返回 200 但 body 是空/残缺 JSON
@@ -1162,7 +1164,9 @@ class MediaPreloader: ObservableObject {
         guard let self else { return }
         self.subscriptionRefreshTask?.cancel()
         self.subscriptionRefreshTask = Task { [weak self] in
-          await self?.refreshAllSubscriptionStatus()
+          await SessionOperation.$isBackground.withValue(true) {
+            await self?.refreshAllSubscriptionStatus()
+          }
         }
       }
       .store(in: &cancellables)
@@ -1230,7 +1234,7 @@ class MediaPreloader: ObservableObject {
   ) -> MediaPreloadTask? {
     guard canPreload(media) else { return nil }
     replaceCandidate(with: media.id, stackID: stackID)
-    let task = preload(for: media)
+    let task = SessionOperation.$isBackground.withValue(true) { preload(for: media) }
     if let apiService { task.warmEntryPoster(media.imageURLs(using: apiService)) }
     return task
   }
@@ -1242,7 +1246,7 @@ class MediaPreloader: ObservableObject {
     let key = media.id
     let previous = auxiliaryPreloads[owner] ?? []
     auxiliaryPreloads[owner] = [key]
-    let task = preload(for: media)
+    let task = SessionOperation.$isBackground.withValue(true) { preload(for: media) }
     for staleKey in previous where staleKey != key {
       releaseTask(
         forKey: staleKey,
@@ -1267,7 +1271,7 @@ class MediaPreloader: ObservableObject {
     replaceCandidate(with: target.id, stackID: stackID)
     guard candidateKey == target.id else { return }
     confirmedCandidateTarget = ConfirmedCandidateTarget(sourceKey: sourceKey, target: target)
-    _ = preload(for: target)
+    _ = SessionOperation.$isBackground.withValue(true) { preload(for: target) }
   }
 
   /// 点击默认详情入口时读取：优先当前预载任务，其次当前焦点候选的临时确认关系。

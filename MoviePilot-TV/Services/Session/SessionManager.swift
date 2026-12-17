@@ -118,8 +118,6 @@ final class SessionManager: ObservableObject {
   }
 
   private(set) var candidate: UUID?
-  /// 并发续期和等待换票的写入共享同一任务。手动登录会取消它，旧操作不能跟随新登录。
-  private(set) var renewal: Task<Token, Error>?
 
   /// 先订阅当前实例，再在消费队列核对发送者，过滤已排队的旧通知。
   func notifications(_ name: Notification.Name, onMainQueue: Bool = false) -> AnyPublisher<Notification, Never> {
@@ -206,39 +204,36 @@ final class SessionManager: ObservableObject {
     username: String,
     password: String,
     serverURL: String? = nil,
-    fromLoginPage: Bool = false,
-    renewing: Bool = false
+    fromLoginPage: Bool = false
   ) async throws -> Token {
-    if renewing {
-      if let renewal { return try await renewal.value }
-      let credential = session.credentialID
-      let task = Task {
-        guard session.credentialID == credential else { throw CancellationError() }
-        return try await performLogin(username: username, password: password, serverURL: serverURL,
-          fromLoginPage: fromLoginPage, renewing: true)
-      }
-      renewal = task
-      defer { if renewal == task { renewal = nil } }
-      return try await task.value
-    }
-    renewal?.cancel()
-    renewal = nil
+    current.authRecovery.cancelRenewal()
     return try await performLogin(username: username, password: password, serverURL: serverURL,
-      fromLoginPage: fromLoginPage, renewing: false)
+      fromLoginPage: fromLoginPage, renewing: false, attempt: UUID())
+  }
+
+  func reloginStoredSession() async throws -> Token {
+    try await current.authRecovery.renew()
+  }
+
+  func renew(from service: APIService, attempt: UUID) async throws -> Token {
+    guard current === service, candidate == nil else { throw CancellationError() }
+    guard let storedUsername, let storedPassword,
+      !storedUsername.isEmpty, !storedPassword.isEmpty else { throw APIError.credentialsUnavailable }
+    return try await performLogin(username: storedUsername, password: storedPassword, serverURL: session.baseURL,
+      fromLoginPage: false, renewing: true, attempt: attempt)
   }
 
   private func performLogin(
-    username: String, password: String, serverURL: String?, fromLoginPage: Bool, renewing: Bool
+    username: String, password: String, serverURL: String?, fromLoginPage: Bool, renewing: Bool, attempt: UUID
   ) async throws -> Token {
     try Task.checkCancellation()
     let origin = current
     let credential = origin.session.credentialID
-    let attempt = UUID()
     candidate = attempt
     defer {
       if candidate == attempt {
         candidate = nil
-        if current === origin && origin.needsVerification { origin.resumeAccountWork() }
+        if current === origin { origin.authRecovery.schedule() }
       }
     }
     let result: APIServiceLoginResult
@@ -249,6 +244,14 @@ final class SessionManager: ObservableObject {
     } catch {
       guard candidate == attempt, current === origin, session.credentialID == credential,
         !Task.isCancelled else { throw CancellationError() }
+      // 拒绝也只在候选仍有效的提交点生效，等待者不能用迟到的失败清除另一次登录。
+      if renewing {
+        switch error {
+        case APIError.credentialsRejected: requireReauthentication(reason: .credentialsRejected)
+        case APIError.mfaUnsupported: requireReauthentication(reason: .mfaUnsupported)
+        default: break
+        }
+      }
       throw error
     }
     try Task.checkCancellation()
@@ -261,24 +264,6 @@ final class SessionManager: ObservableObject {
       username: username, password: password, persist: true, verifiedPermissions: true,
       cookies: result.cookies, source: renewing ? .renewal : .login, check: result.check)
     return result.token
-  }
-
-  func reloginStoredSession() async throws -> Token {
-    guard let storedUsername, let storedPassword,
-      !storedUsername.isEmpty, !storedPassword.isEmpty else { throw APIError.credentialsUnavailable }
-    let credential = session.credentialID
-    do {
-      return try await login(
-        username: storedUsername, password: storedPassword, serverURL: session.baseURL, renewing: true)
-    } catch APIError.credentialsRejected {
-      guard session.credentialID == credential else { throw CancellationError() }
-      requireReauthentication(reason: .credentialsRejected)
-      throw APIError.credentialsRejected
-    } catch APIError.mfaUnsupported {
-      guard session.credentialID == credential else { throw CancellationError() }
-      requireReauthentication(reason: .mfaUnsupported)
-      throw APIError.mfaUnsupported
-    }
   }
 
   func rejectCredential(from service: APIService) {
@@ -296,8 +281,6 @@ final class SessionManager: ObservableObject {
   }
 
   func logout() {
-    renewal?.cancel()
-    renewal = nil
     clearStoredSession()
     loginDraft = nil
     store.clearLoginDraft()
@@ -314,8 +297,6 @@ final class SessionManager: ObservableObject {
 
   /// 凭据被拒或缺少凭据：清掉记录、把可预填的信息留给登录页，当前会话切到未登录。
   func requireReauthentication(reason: LoginDraftReason) {
-    renewal?.cancel()
-    renewal = nil
     let draft = LoginDraft(
       serverURL: session.baseURL,
       username: storedUsername ?? session.currentUser?.user_name ?? "",
@@ -547,6 +528,9 @@ final class SessionManager: ObservableObject {
         service.sessionManager = self
         service.applyCheck(check)
         current = service
+        if probe, let failure = check?.authenticationFailure {
+          service.authRecovery.resumeAfterIsolation(failure)
+        }
       }
     }
   }

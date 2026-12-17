@@ -27,13 +27,12 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     let generation: UInt64
     /// 同 key 在本次之后发起的下一个加载。
     var successor: Flight?
-    private(set) var result: Result<Value, Error>?
-    private var waiters: [UUID: CheckedContinuation<Result<Value, Error>, Never>] = [:]
+    let completion = SharedResult<Value>()
 
     // 仅需 ARC 释放；显式非隔离析构避开旧版 Swift 的泛型析构优化缺陷。
     nonisolated deinit {}
 
-    var isFinished: Bool { result != nil }
+    var isFinished: Bool { completion.result != nil }
 
     /// 执行加载的任务（`cancelsAbandonedLoads` 时用来取消）。
     var task: Task<Void, Never>?
@@ -47,31 +46,6 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     func abandon() {
       isAbandoned = true
       task?.cancel()
-    }
-
-    func addWaiter(
-      _ id: UUID,
-      _ continuation: CheckedContinuation<Result<Value, Error>, Never>
-    ) {
-      if let result {
-        continuation.resume(returning: result)
-      } else {
-        waiters[id] = continuation
-      }
-    }
-
-    /// 完成与取消都在 MainActor 上从 `waiters` 取走续体后再恢复，保证每个等待者只恢复一次。
-    func cancelWaiter(_ id: UUID) {
-      waiters.removeValue(forKey: id)?.resume(returning: .failure(CancellationError()))
-    }
-
-    func complete(with result: Result<Value, Error>) {
-      self.result = result
-      let pendingWaiters = waiters.values
-      waiters.removeAll()
-      for waiter in pendingWaiters {
-        waiter.resume(returning: result)
-      }
     }
   }
 
@@ -146,10 +120,10 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       }
       firstLookup = false
 
-      var result = try await awaitResult(of: flight)
+      var result = try await flight.completion.wait()
       while let successor = flight.successor {
         flight = successor
-        result = try await awaitResult(of: flight)
+        result = try await flight.completion.wait()
       }
 
       switch result {
@@ -200,7 +174,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       guard flight.generation == generation, !flight.isAbandoned else { throw CancellationError() }
       activeCallers[key, default: 0] += 1
       defer { endCall(for: key) }
-      let result = try await awaitResult(of: flight)
+      let result = try await flight.completion.wait()
       guard flight.generation == generation, !flight.isAbandoned, flight.successor == nil else {
         throw CancellationError()
       }
@@ -236,7 +210,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       } catch {
         result = .failure(error)
       }
-      flight.complete(with: result)
+      flight.completion.complete(with: result)
       self?.finish(key: key, flight: flight, result: result)
     }
     // 普通读取只在链尾已完成时才会新发加载，因此无论是否强刷，都接在链尾之后。
@@ -245,24 +219,6 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     latestFlights[key]?.successor = flight
     latestFlights[key] = flight
     return flight
-  }
-
-  /// 等待加载结果；调用方被取消时立即以 `CancellationError` 退出，不取消共享加载。
-  private func awaitResult(of flight: Flight) async throws -> Result<Value, Error> {
-    if let result = flight.result { return result }
-    try Task.checkCancellation()
-    let waiterID = UUID()
-    let result = await withTaskCancellationHandler {
-      await withCheckedContinuation { continuation in
-        flight.addWaiter(waiterID, continuation)
-      }
-    } onCancel: {
-      Task { @MainActor in
-        flight.cancelWaiter(waiterID)
-      }
-    }
-    try Task.checkCancellation()
-    return result
   }
 
   private func finish(key: Key, flight: Flight, result: Result<Value, Error>) {

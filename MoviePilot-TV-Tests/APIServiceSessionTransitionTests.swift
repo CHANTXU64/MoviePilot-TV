@@ -982,8 +982,18 @@ extension SystemSessionBehaviorTests {
         let paths = await SessionRefreshURLProtocol.stub.requestPaths()
         XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1, entry)
 
-        // 后端解除限流后，用保存的凭据恢复，证明失败没有清空凭据或锁死登录入口。
+        // 本实例的自动换票和设置页共享 Retry-After。独立候选登录不改变原会话的预算。
         await SessionRefreshURLProtocol.stub.setLoginFailure(statusCode: nil)
+        if entry != "login" {
+          let settings = SystemViewModel(apiService: service)
+          await settings.relogin()
+          XCTAssertEqual(settings.refreshOutcome, .failed(.rateLimited))
+          await service.verifyAccount(.foreground)
+          let throttled = await SessionRefreshURLProtocol.stub.requestPaths()
+          XCTAssertEqual(throttled.filter { $0 == "/api/v1/login/access-token" }.count, 1)
+          XCTAssertEqual(throttled.filter { $0 == "/api/v1/user/current" }.count, entry == "settings" ? 0 : 1)
+          service.authRecovery.nowForTesting = { Date().addingTimeInterval(31) }
+        }
         let recovered = try await service.fixtureManager.reloginStoredSession()
         XCTAssertEqual(recovered.access_token, "fresh-token", entry)
         XCTAssertEqual(service.token, "fresh-token", entry)
@@ -1119,7 +1129,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(notifications.count(), 2)
   }
 
-  func testRepeatedUnrecognizedLogin401WarnsWithoutClearingExistingSession() async throws {
+  func testRepeatedUnrecognizedLogin401DoesNotCountAsCurrentUserChallenge() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
 
@@ -1149,7 +1159,7 @@ extension SystemSessionBehaviorTests {
     }
     defer { NotificationCenter.default.removeObserver(observer) }
 
-    for attempt in 1...4 {
+    for _ in 1...4 {
       do {
         _ = try await sessionRoot.login(
           username: "candidate",
@@ -1158,7 +1168,7 @@ extension SystemSessionBehaviorTests {
         )
         XCTFail("Expected an unrecognized login challenge")
       } catch APIError.httpStatus(401, _, _) {}
-      XCTAssertEqual(notifications.count(), attempt < 3 ? 0 : 1)
+      XCTAssertEqual(notifications.count(), 0, "登录接口的 401 不能算作 /user/current 无定论")
     }
 
     XCTAssertEqual(service.baseURL, "https://account-a.local")
@@ -1167,7 +1177,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertNil(service.fixtureManager.loginDraft)
   }
 
-  func testRepeatedAutomaticReloginUnknown401WarnsWithoutClearingExistingSession()
+  func testRepeatedAutomaticLogin401DoesNotCountAsCurrentUserChallenge()
     async throws
   {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
@@ -1206,9 +1216,9 @@ extension SystemSessionBehaviorTests {
       _ = try await service.fetchStorage()
       XCTFail("应报告自动重登失败")
     } catch APIError.httpStatus(401, _, _) {}
-    for attempt in 2...4 {
+    for _ in 2...4 {
       await service.refreshCurrentUserForStartup()
-      XCTAssertEqual(notifications.count(), attempt < 3 ? 0 : 1)
+      XCTAssertEqual(notifications.count(), 0, "登录接口的 401 不能算作 /user/current 无定论")
     }
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/dashboard/storage" }.count, 1)

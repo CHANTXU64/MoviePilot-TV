@@ -80,7 +80,9 @@ struct SubscriptionsView: View {
         while !Task.isCancelled {
           try? await Task.sleep(nanoseconds: 10 * 1_000_000_000)
           guard !Task.isCancelled else { break }
-          await viewModel.refreshSubscriptions(forceRefresh: true)
+          await SessionOperation.$isBackground.withValue(true) {
+            await viewModel.refreshSubscriptions(forceRefresh: true)
+          }
         }
       }
       // 编辑订阅 Sheet

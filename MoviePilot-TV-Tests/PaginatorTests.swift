@@ -1311,6 +1311,7 @@ final class PaginatorTests: XCTestCase {
       threshold: 1,
       cursorFetcher: { cursor in
         probe.cursors.append(cursor)
+        probe.backgroundRequests.append(SessionOperation.isBackground)
         if cursor.page == 1 {
           return PaginatedBatch(items: (1...3).map { TestItem(id: $0) }, total: 10)
         }
@@ -1331,10 +1332,12 @@ final class PaginatorTests: XCTestCase {
     paginator.autoRetryCooldown = 0.05
     await paginator.loadMoreOrRetryAfterError()
     XCTAssertFalse(paginator.hasMore)
+    XCTAssertEqual(probe.backgroundRequests.last, false, "主动触底可以重启恢复")
     let afterAutoRetry = probe.cursors.count
 
     try await Task.sleep(nanoseconds: 300_000_000)
     XCTAssertEqual(probe.cursors.count, afterAutoRetry + 1, "冷却到期自动再试一次")
+    XCTAssertEqual(probe.backgroundRequests.last, true, "定时重试不能重启已暂停的认证恢复")
     try await Task.sleep(nanoseconds: 300_000_000)
     XCTAssertEqual(probe.cursors.count, afterAutoRetry + 1, "只试一次，不会变成后台轮询")
   }
@@ -1671,5 +1674,6 @@ final class PaginatorTests: XCTestCase {
 
 @MainActor
 private final class CursorProbe {
+  var backgroundRequests: [Bool] = []
   var cursors: [PageCursor] = []
 }

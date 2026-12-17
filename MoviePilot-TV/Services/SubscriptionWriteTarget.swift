@@ -66,7 +66,7 @@ extension APIService {
     perform: (Int) async throws -> Result
   ) async throws -> Result? {
     try validateSessionSnapshot(target.snapshot)
-    let wasPending = !session.canMaintainAccount || sessionManager?.renewal != nil
+    let wasPending = !session.canMaintainAccount || authRecovery.isRenewing
       || (requirement.requiresVersion(for: currentUser) && backendVersion.confirmed == nil)
     return try await withVerifiedMutation(requiring: requirement, from: version) {
       guard accessPolicy.canSubscribe, try isCurrent() else { return nil }

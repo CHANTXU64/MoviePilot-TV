@@ -58,7 +58,9 @@ final class EpisodeGroupCatalog {
       try validate()
       guard loadedGroups == nil else { return }
       do {
-        let groups = try await apiService.fetchEpisodeGroups(tmdbId: tmdbID)
+        let groups = try await SessionOperation.$isBackground.withValue(attempt > 0 || SessionOperation.isBackground) {
+          try await apiService.fetchEpisodeGroups(tmdbId: tmdbID)
+        }
         try validate()
         loadedGroups = groups
         hasLoadFailed = false
