@@ -22,7 +22,7 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
     available: [Site],
     range: SearchSiteScope.Range = .all
   ) -> SiteFilterViewModel {
-    let viewModel = SiteFilterViewModel(apiService: APIService.isolatedTestingInstance())
+    let viewModel = SiteFilterViewModel(apiService: makeService())
     viewModel.siteScope = SearchSiteScope(sites: available, range: range)
     return viewModel
   }
@@ -208,7 +208,7 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
     XCTAssertEqual(viewModel.selectedSites, [9])
   }
 
-  private func makeDefaultedViewModel() throws -> (SiteFilterViewModel, SystemViewModel) {
+  private func makeService() -> APIService {
     let api = APIService.isolatedTestingInstance()
     let user = Token(
       access_token: "site-defaults", token_type: "bearer", super_user: FlexibleBool(true),
@@ -217,6 +217,12 @@ final class SiteFilterViewModelSitesStringTests: XCTestCase {
     api.replaceSessionForTesting(
       baseURL: "http://site-filter-defaults.local", token: user.access_token, currentUser: user
     )
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    return api
+  }
+
+  private func makeDefaultedViewModel() throws -> (SiteFilterViewModel, SystemViewModel) {
+    let api = makeService()
     let profile = try XCTUnwrap(api.profileKey)
     for prefix in ["defaultSearchSites", "defaultSubtitleSearchSites"] {
       let key = "\(prefix)_\(profile)"

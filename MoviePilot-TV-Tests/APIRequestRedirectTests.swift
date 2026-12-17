@@ -809,7 +809,7 @@ final class APIRequestRedirectTests: XCTestCase {
     }
     let service = makeAuthorizedService()
     defer { clearSession(service) }
-    service.settings = GlobalSettings(BACKEND_VERSION: "v2.13.14")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.13.14")
 
     do {
       _ = try await service.searchSubscription(id: 7)
@@ -832,7 +832,7 @@ final class APIRequestRedirectTests: XCTestCase {
     }
     let service = makeAuthorizedService()
     defer { clearSession(service) }
-    service.settings = GlobalSettings(BACKEND_VERSION: "v2.13.14")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.13.14")
 
     do {
       _ = try await service.resetSubscription(id: 7)
@@ -900,7 +900,7 @@ final class APIRequestRedirectTests: XCTestCase {
     let service = makeAuthorizedService()
     defer { clearSession(service) }
     for version in ["v2.13.14", "v3.3.3"] {
-      service.settings = GlobalSettings(BACKEND_VERSION: version)
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: version)
       APIRequestRedirectURLProtocol.reset()
       APIRequestRedirectURLProtocol.setRedirects {
         $0.status = 303
@@ -920,7 +920,7 @@ final class APIRequestRedirectTests: XCTestCase {
     }
     let service = makeAuthorizedService()
     defer { clearSession(service) }
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
 
     do {
       _ = try await service.searchSubscription(id: 7)
@@ -945,7 +945,7 @@ final class APIRequestRedirectTests: XCTestCase {
     service.replaceSessionForTesting(
       baseURL: "https://redirect-tests.local", token: "session-token",
       currentUser: makeToken(permissions: ["subscribe": true]))
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     let viewModel = SubscribeSheetViewModel(
       subscribe: Subscribe(id: 7, name: "已有订阅", type: "电影", tmdbid: 123458), apiService: service)
 
@@ -1553,6 +1553,46 @@ final class APIRequestRedirectTests: XCTestCase {
     XCTAssertEqual(requests.compactMap { $0.url?.scheme }, ["https"], "令牌不能随 http 那一跳明文发出")
   }
 
+  func testMergedProtectedImageRedirectUsesTheStartingCookieAfterRenewal() async throws {
+    let service = makeService(timeout: 5)
+    defer { clearSession(service) }
+    let base = "https://redirect-tests.local"
+    let url = try XCTUnwrap(URL(string: base + "/api/v1/system/img/0?hop=renew"))
+    func install(_ value: String) throws {
+      let cookie = try XCTUnwrap(HTTPCookie(properties: [
+        .domain: "redirect-tests.local", .path: "/api/v1", .name: "resource_token",
+        .value: value, .secure: "TRUE",
+      ]))
+      let user = Token(access_token: value, token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["discovery": true], user_id: 1, user_name: "redirect-user", avatar: nil)
+      service.replaceSessionForTesting(baseURL: base, token: value, currentUser: user, cookies: [cookie])
+    }
+    try install("original")
+    let downloader = try XCTUnwrap(service.imageDownloader(for: url))
+    APIRequestRedirectURLProtocol.holdRequestStart()
+    defer { APIRequestRedirectURLProtocol.releaseRequestStart() }
+    let done = expectation(description: "两次加载共用换票前开始的图片下载")
+    done.expectedFulfillmentCount = 2
+    let completion = SendableExpectation(done)
+    func download() {
+      let options = KingfisherParsedOptionsInfo(service.imageOptions(for: url))
+      _ = downloader.downloadImage(with: url, options: options) { _ in completion.fulfill() }
+    }
+    download()
+    try await waitUntil { !APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").isEmpty }
+    try install("renewed")
+    XCTAssertTrue(service.imageDownloader(for: url) === downloader)
+    download()
+    APIRequestRedirectURLProtocol.releaseRequestStart()
+    await fulfillment(of: [done], timeout: 5)
+    let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+    XCTAssertEqual(requests.map { query(of: $0) }, ["renew", "3"])
+    XCTAssertEqual(requests.map { $0.value(forHTTPHeaderField: "Cookie") },
+      ["resource_token=original", "resource_token=original"])
+    let next = service.imageRequestModifier(for: url)?.modified(for: URLRequest(url: url))
+    XCTAssertEqual(next?.value(forHTTPHeaderField: "Cookie"), "resource_token=renewed")
+  }
+
   /// 实际下载器合并同一 URL 的并发加载时，跳转状态仍按底层任务保存：
   /// 初始请求带 Cookie，经 CDN 回到受保护地址的那一跳不能重新挂上 Cookie。
   func testProtectedImageDownloaderAppliesRedirectPolicyAcrossMergedLoads() async throws {
@@ -1759,7 +1799,7 @@ final class APIRequestRedirectTests: XCTestCase {
     }
     let service = makeAuthorizedService()
     defer { clearSession(service) }
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.3")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.3")
     try await assertRefused { _ = try await service.searchSubscription(id: 7) }
   }
 
@@ -2139,7 +2179,7 @@ final class APIRequestRedirectTests: XCTestCase {
     await service.refreshCurrentUserForStartup()
     XCTAssertEqual(notices.count(), 1)
     XCTAssertTrue(service.session.canMaintainAccount, "跳转被拒不能撤销原凭据已核实的归属")
-    await service.verifyAccount(foreground: true)
+    await service.verifyAccount(.foreground)
     XCTAssertTrue(service.session.canMaintainAccount)
     _ = try await service.fetchStatistic()
     XCTAssertEqual(userCurrentRequestCount(), 2)
@@ -2533,6 +2573,9 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
       case "/api/v1/system/img/0":
         if query(url, "hop") == "3" {
           respond(statusCode: 200, contentType: "image/png", data: Self.imagePNG)
+        } else if query(url, "hop") == "renew" {
+          Self.waitForRequestStart()
+          redirect(to: URL(string: "https://redirect-tests.local/api/v1/system/img/0?hop=3")!)
         } else if query(url, "hop") == "downgrade" {
           // 反代把图片代理地址原样搬到 http；http 那一跳能取到图，修复前下载会成功。
           if url.scheme == "https" {

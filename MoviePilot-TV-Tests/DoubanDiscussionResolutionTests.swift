@@ -19,7 +19,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
       token: account.access_token,
       currentUser: account
     )
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.1")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.1")
     setDoubanFeatureToggles(comments: true, recommendations: true)
   }
 
@@ -45,7 +45,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
       currentUser: account
     )
     // 两台服务器支持相同的映射接口，避免因后端版本未知而跳过请求。
-    if switchingServer { service.settings = settings }
+    if switchingServer { service.settingsForTesting = settings }
     XCTAssertNotEqual(service.session.credentialID, previous.credentialID)
     XCTAssertEqual(service.session.instanceID == previous.instanceID, !switchingServer)
   }
@@ -455,7 +455,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
 
   /// 别的入口确认了 TMDB → 豆瓣映射后，带着旧「查空」结论的详情页重入要能加载短评。
   func testNotFoundMarkPicksUpConfirmedMappingOnReentry() async throws {
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     let lookups = FakeDoubanLookups()
     let movie = MediaInfo(
       tmdb_id: 278,
@@ -488,7 +488,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
 
   /// 切回查空的季会沿用另一季短评：页面重入仍要按当前选中季复查映射，不能被兜底内容挡住。
   func testFallbackContentStillRechecksMappingForSelectedSeason() async throws {
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     let lookups = FakeDoubanLookups()
     let detail = MediaInfo(
       tmdb_id: 66732,
@@ -533,7 +533,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
 
   /// 连续切换两个查空的季：前一季在途的复查不能吞掉后一季的复查。
   func testRecheckTargetFollowsSelectedSeason() async throws {
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     let lookups = FakeDoubanLookups()
     let detail = MediaInfo(
       tmdb_id: 66732,
@@ -574,7 +574,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
 
   /// 第 1 季有短评、第 2 季首次查空后保留第 1 季内容：确认第 2 季映射后重入要按第 2 季加载。
   func testFallbackAfterFirstMissRechecksMappingForSelectedSeason() async throws {
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     let lookups = FakeDoubanLookups()
     lookups.imdbResult = .success("11111111")
     let detail = MediaInfo(
@@ -732,7 +732,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
 
   /// 后端版本不满足时连解析都不做：不发 IMDb 请求，也不发识别请求。
   func testVersionGateSkipsResolutionEntirely() async throws {
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.0")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.0")
     let lookups = FakeDoubanLookups()
     lookups.imdbResult = .success("1292052")
     let detail = MediaInfo(
@@ -1563,11 +1563,11 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
       year: "1994"
     )
 
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.0")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.0")
     let oldVersion = makeViewModel(detail: movie, lookups: FakeDoubanLookups())
     XCTAssertEqual(oldVersion.doubanJumpButtonState, .hidden)
 
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.1")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.1")
     setDoubanFeatureToggles(comments: false, recommendations: false)
     let togglesOff = makeViewModel(detail: movie, lookups: FakeDoubanLookups())
     XCTAssertEqual(togglesOff.doubanJumpButtonState, .hidden)
@@ -1982,7 +1982,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
 
   /// 后端版本号还没到时先记下剧集行报的季，版本一到就按这一季解析。
   func testSeasonReportedBeforeVersionArrivesResolvesAfterVersionLoads() async throws {
-    service.settings = GlobalSettings(BACKEND_VERSION: nil)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: nil)
     let lookups = FakeDoubanLookups()
     lookups.imdbResult = .success("26359270")
     let detail = MediaInfo(
@@ -2000,7 +2000,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     try await Task.sleep(for: .milliseconds(150))
     XCTAssertTrue(lookups.imdbCalls.isEmpty, "版本没到时不能发请求")
 
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.1")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.1")
     viewModel.loadDoubanDiscussionIfNeeded()
     try await waitUntil("版本到后按第 1 季解析") {
       viewModel.doubanCommentsPaginator.items.count == 1
@@ -3277,7 +3277,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 卡片自带 tmdb_id 的第二季：完整详情应用后后台确认到第 3 季，切到第 3 季直接使用来源。
   func testCardTMDBIDConfirmsSeasonInBackground() async throws {
     setDoubanFeatureToggles(comments: false, recommendations: false)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     DoubanResolutionStubURLProtocol.mappingBody = Data(
       """
       {"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv",
@@ -3313,7 +3313,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 确认结果到达时当前季正好是确认季：直接换成来源条目，不改选季。
   func testCardTMDBIDConfirmationAppliesWhenCurrentSeasonMatches() async throws {
     setDoubanFeatureToggles(comments: false, recommendations: false)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     DoubanResolutionStubURLProtocol.mappingBody = Data(
       """
       {"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv",
@@ -3340,7 +3340,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 后台确认结果编号或类型对不上时不算确认。
   func testCardTMDBIDSeasonConfirmationMismatchKeepsUnconfirmed() async throws {
     setDoubanFeatureToggles(comments: false, recommendations: false)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     DoubanResolutionStubURLProtocol.mappingBody = Data(
       """
       {"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv",
@@ -3364,7 +3364,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 后台确认遇到临时失败时放开标记，页面重新激活可以再确认一次。
   func testRouteSeasonConfirmationRetriesAfterTransientFailure() async throws {
     setDoubanFeatureToggles(comments: false, recommendations: false)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     DoubanResolutionStubURLProtocol.mappingBody = Data("not-json".utf8)
     let lookups = FakeDoubanLookups()
     let detail = MediaInfo(
@@ -3403,7 +3403,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
 
   private func checkQueuedSeasonConfirmation(switchingServer: Bool) async throws {
     setDoubanFeatureToggles(comments: false, recommendations: false)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     DoubanResolutionStubURLProtocol.mappingBody = Data(
       """
       {"success":true,"data":{"media_source":"douban","media_id":"770011","type":"tv",
@@ -3437,7 +3437,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 来源作废后晚到的后台确认结果被丢弃。
   func testCardTMDBIDSeasonConfirmationDroppedAfterInvalidation() async throws {
     setDoubanFeatureToggles(comments: false, recommendations: false)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     DoubanResolutionStubURLProtocol.mappingBody = Data(
       """
       {"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv",
@@ -3540,7 +3540,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 后台确认晚到时不改剧集行已经选好的季，也不把来源内容塞进当前季。
   func testLateSeasonConfirmationDoesNotChangeSelectedSeason() async throws {
     setDoubanFeatureToggles(comments: false, recommendations: false)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     DoubanResolutionStubURLProtocol.mappingBody = Data(
       """
       {"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv",
@@ -3599,7 +3599,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 确认结果晚到时清掉这一季的旧结论：用户切回这一季仍然能用来源条目。
   func testLateSeasonConfirmationClearsOldSeasonConclusion() async throws {
     setDoubanFeatureToggles(comments: true, recommendations: false)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     DoubanResolutionStubURLProtocol.mappingBody = Data(
       """
       {"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv",
@@ -3657,7 +3657,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 同一季后端确认晚到：推荐从反查条目换成卡片条目，关掉推荐开关仍显示。
   func testLateSeasonConfirmationReplacesRecommendationSource() async throws {
     setDoubanFeatureToggles(comments: true, recommendations: true)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     DoubanResolutionStubURLProtocol.mappingBody = Data(
       """
       {"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv",
@@ -3797,7 +3797,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 后端版本晚到时不能耗掉唯一一次季确认：能力就绪后再补查一次。
   func testSeasonConfirmationWaitsForBackendVersion() async throws {
     setDoubanFeatureToggles(comments: false, recommendations: false)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.0")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.0")
     DoubanResolutionStubURLProtocol.mappingBody = Data(
       """
       {"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv",
@@ -3816,7 +3816,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertNil(viewModel.tmdbRouteOrigin?.tmdbSeason, "版本未知时确认不能算已请求")
 
     // 版本变化本身不能让页面发请求：补查只走视图在 allowsRequests 下调用的加载入口。
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     try await Task.sleep(for: .milliseconds(150))
     XCTAssertNil(viewModel.tmdbRouteOrigin?.tmdbSeason, "设置变化不能绕过页面门禁直接发起确认")
 
@@ -3888,7 +3888,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 已确认「豆瓣 S2 → TMDB S3」：普通 TMDB 页打开第 3 季直接用这个豆瓣编号，不再走 IMDb 和片名识别。
   func testConfirmedSeasonMappingResolvesDoubanWithoutOtherLookups() async throws {
     setDoubanFeatureToggles(comments: true, recommendations: false)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     try await seedConfirmedMapping()
     let lookups = FakeDoubanLookups()
     let detail = MediaInfo(
@@ -3910,7 +3910,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 跨类型确认关系（豆瓣剧集 → TMDB 电影）：反查后按豆瓣条目自己的类型请求短评，不套用 TMDB 页的“电影”。
   func testCrossTypeMappingUsesTheDoubanSourceType() async throws {
     setDoubanFeatureToggles(comments: true, recommendations: false)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     DoubanResolutionStubURLProtocol.mappingBody = Data(
       #"{"success":true,"data":{"media_source":"douban","media_id":"123","type":"tv","season":null,"tmdb_id":456,"tmdb_type":"movie","tmdb_season":null}}"#
         .utf8)
@@ -3932,7 +3932,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 请求明确 S2、回包却是整剧（season: null）：`tmdb_season` 只是提示，不能当 S3 的分季确认。
   func testWholeShowEchoDoesNotResolveAReverseSeason() async throws {
     setDoubanFeatureToggles(comments: true, recommendations: false)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     try await seedConfirmedMapping(echoSeason: nil)
     let lookups = FakeDoubanLookups()
     let detail = MediaInfo(
@@ -3949,7 +3949,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 请求和回包都没有来源季时，`tmdb_season` 只是提示，不能反查选定某一季的豆瓣条目。
   func testWholeShowRequestWithNoSeasonEvidenceDoesNotResolveAReverseSeason() async throws {
     setDoubanFeatureToggles(comments: true, recommendations: false)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     try await seedConfirmedMapping(requestSeason: nil, echoSeason: nil)
     let lookups = FakeDoubanLookups()
     let detail = MediaInfo(
@@ -3966,7 +3966,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 确认关系只对应它确认的那一季：第 2 季不命中，仍按名称识别。
   func testConfirmedMappingDoesNotResolveAnotherSeason() async throws {
     setDoubanFeatureToggles(comments: true, recommendations: false)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     try await seedConfirmedMapping()
     let lookups = FakeDoubanLookups()
     let detail = MediaInfo(
@@ -3983,7 +3983,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 整剧关系（`tmdb_season == nil`）不进反向索引，不能被某一季当成对应关系。
   func testConfirmedWholeShowMappingDoesNotResolveSeason() async throws {
     setDoubanFeatureToggles(comments: true, recommendations: false)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     try await seedConfirmedMapping(tmdbSeason: nil)
     let lookups = FakeDoubanLookups()
     let detail = MediaInfo(
@@ -3999,7 +3999,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 同一季有两个不同豆瓣编号时不猜，仍按名称识别。
   func testConflictingConfirmedMappingsAreNotUsed() async throws {
     setDoubanFeatureToggles(comments: true, recommendations: false)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     try await seedConfirmedMapping()
     try await seedConfirmedMapping(
       mediaID: "456", requestSeason: 3, echoSeason: 3, tmdbID: 456, tmdbSeason: 3)
@@ -4017,9 +4017,9 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 共享识别门禁关掉（低于 v3.2.7）后，即使本机已有确认关系也不反查。
   func testConfirmedMappingLookupRequiresSharedMappingVersion() async throws {
     setDoubanFeatureToggles(comments: true, recommendations: false)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     try await seedConfirmedMapping()
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.6")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.6")
     let lookups = FakeDoubanLookups()
     let detail = MediaInfo(
       tmdb_id: 456, source: "themoviedb", title: "测试剧", type: "电视剧", season: 3)
@@ -4034,7 +4034,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 特别篇：后端明确确认过 TMDB 第 0 季时才用反查；确认关系本身就是证据。
   func testConfirmedSpecialsMappingResolvesSpecialSeason() async throws {
     setDoubanFeatureToggles(comments: true, recommendations: false)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     try await seedConfirmedMapping(requestSeason: 0, echoSeason: 0, tmdbSeason: 0)
     let lookups = FakeDoubanLookups()
     let detail = MediaInfo(
@@ -4052,7 +4052,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
   /// 豆瓣开关都关时不反查，也不发任何识别请求。
   func testNoConfirmedMappingLookupWhenBothDoubanTogglesAreOff() async throws {
     setDoubanFeatureToggles(comments: false, recommendations: false)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     try await seedConfirmedMapping()
     let lookups = FakeDoubanLookups()
     let detail = MediaInfo(

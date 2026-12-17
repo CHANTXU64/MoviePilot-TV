@@ -292,19 +292,22 @@ final class DownloadTaskViewModelTests: XCTestCase {
 
     XCTAssertEqual(viewModel.downloads.compactMap(\.hash), ["userid-match", "username-match"])
 
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.10")
+    XCTAssertNotNil(viewModel.downloadScopeNotice)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.10")
     await viewModel.loadDownloads()
+    XCTAssertNil(viewModel.downloadScopeNotice)
     XCTAssertEqual(viewModel.downloads.compactMap(\.hash), ["userid-match", "username-match"])
 
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.11")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.11")
     await viewModel.loadDownloads()
     XCTAssertEqual(
       Set(viewModel.downloads.compactMap(\.hash)),
       Set(["userid-match", "username-match", "foreign", "ownerless"]))
 
     configureManageUser(service, superUser: true)
+    service.settingsForTesting = nil
     await viewModel.loadDownloads()
-
+    XCTAssertNil(viewModel.downloadScopeNotice)
     XCTAssertEqual(
       Set(viewModel.downloads.compactMap(\.hash)),
       Set(["userid-match", "username-match", "foreign", "ownerless"])
@@ -825,6 +828,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
 
     service.baseURLForTesting = "http://download-tests.local"
     configureManageUser(service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.10")
 
     let viewModel = DownloadTaskViewModel(apiService: service)
     await viewModel.initialLoad()
@@ -1010,6 +1014,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
 
     service.baseURLForTesting = "http://download-tests.local"
     configureManageUser(service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.10")
 
     let viewModel = DownloadTaskViewModel(apiService: service)
     viewModel.selectedClient = "client"
@@ -1069,6 +1074,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
 
     service.baseURLForTesting = "http://download-tests.local"
     configureManageUser(service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.10")
 
     let viewModel = DownloadTaskViewModel(apiService: service)
     viewModel.selectedClient = "client"
@@ -1112,6 +1118,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
 
     service.baseURLForTesting = "http://download-tests.local"
     configureManageUser(service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.10")
 
     let viewModel = DownloadTaskViewModel(apiService: service)
     viewModel.selectedClient = "old"
@@ -1207,7 +1214,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
     let service = APIService.isolatedTestingInstance()
     service.baseURLForTesting = "http://download-tests.local"
     configureManageUser(service)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
     let content = ContentViewModel(manager: service.fixtureManager)
     XCTAssertTrue(content.visibleTabs.contains(.status))
     let viewModel = DownloadTaskViewModel(apiService: service)
@@ -1229,7 +1236,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
     let snapshot = DownloadTaskServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let previousSettings = service.settings
-    defer { service.settings = previousSettings }
+    defer { service.settingsForTesting = previousSettings }
 
     await DownloadTaskURLProtocol.stub.reset()
     await DownloadTaskURLProtocol.stub.setClientsJSON(clientsPayload(["qbittorrent"]))
@@ -1241,7 +1248,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
 
     service.baseURLForTesting = "http://download-tests.local"
     configureManageUser(service)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.11")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.11")
 
     let viewModel = DownloadTaskViewModel(apiService: service)
     await viewModel.initialLoad()
@@ -1283,7 +1290,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
     let snapshot = DownloadTaskServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let previousSettings = service.settings
-    defer { service.settings = previousSettings }
+    defer { service.settingsForTesting = previousSettings }
 
     await DownloadTaskURLProtocol.stub.reset()
     await DownloadTaskURLProtocol.stub.setClientsJSON(clientsPayload(["qbittorrent"]))
@@ -1295,7 +1302,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
 
     service.baseURLForTesting = "http://download-tests.local"
     configureManageUser(service)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.11")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.11")
 
     let viewModel = DownloadTaskViewModel(apiService: service)
     await viewModel.initialLoad()
@@ -1326,7 +1333,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
     let snapshot = DownloadTaskServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     let previousSettings = service.settings
-    defer { service.settings = previousSettings }
+    defer { service.settingsForTesting = previousSettings }
 
     await DownloadTaskURLProtocol.stub.reset()
     await DownloadTaskURLProtocol.stub.setClientsJSON(clientsPayload(["qbittorrent"]))
@@ -1342,7 +1349,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
 
     service.baseURLForTesting = "http://download-tests.local"
     configureManageUser(service)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.11")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.11")
 
     let viewModel = DownloadTaskViewModel(apiService: service)
     await viewModel.initialLoad()
@@ -1374,13 +1381,13 @@ final class DownloadTaskViewModelTests: XCTestCase {
   }
 
   func testDownloadPermissionStateRequiresBackendVersion() {
-    XCTAssertFalse(AccessPolicy(user: nil, backendVersion: nil).supportsDownloadPermissionState)
-    XCTAssertFalse(AccessPolicy(user: nil, backendVersion: "v3.2.10").supportsDownloadPermissionState)
-    XCTAssertFalse(AccessPolicy(user: nil, backendVersion: "v3.2.10-1").supportsDownloadPermissionState)
-    XCTAssertFalse(AccessPolicy(user: nil, backendVersion: "garbage").supportsDownloadPermissionState)
-    XCTAssertTrue(AccessPolicy(user: nil, backendVersion: "v3.2.11").supportsDownloadPermissionState)
-    XCTAssertTrue(AccessPolicy(user: nil, backendVersion: "v3.2.11-1").supportsDownloadPermissionState)
-    XCTAssertTrue(AccessPolicy(user: nil, backendVersion: "v3.3.0").supportsDownloadPermissionState)
+    XCTAssertFalse(AccessPolicy(user: nil, version: BackendVersion(nil)).supportsDownloadPermissionState)
+    XCTAssertFalse(AccessPolicy(user: nil, version: BackendVersion("v3.2.10")).supportsDownloadPermissionState)
+    XCTAssertFalse(AccessPolicy(user: nil, version: BackendVersion("v3.2.10-1")).supportsDownloadPermissionState)
+    XCTAssertFalse(AccessPolicy(user: nil, version: BackendVersion("garbage")).supportsDownloadPermissionState)
+    XCTAssertTrue(AccessPolicy(user: nil, version: BackendVersion("v3.2.11")).supportsDownloadPermissionState)
+    XCTAssertTrue(AccessPolicy(user: nil, version: BackendVersion("v3.2.11-1")).supportsDownloadPermissionState)
+    XCTAssertTrue(AccessPolicy(user: nil, version: BackendVersion("v3.3.0")).supportsDownloadPermissionState)
   }
 
   private func assertForbiddenDownloadFallsBackToRetry(backendVersion: String?) async throws {
@@ -1392,7 +1399,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
     let previousSettings = service.settings
     defer {
       snapshot.restore(to: service)
-      service.settings = previousSettings
+      service.settingsForTesting = previousSettings
     }
 
     await DownloadTaskURLProtocol.stub.reset()
@@ -1405,7 +1412,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
 
     service.baseURLForTesting = "http://download-tests.local"
     configureManageUser(service)
-    service.settings = backendVersion.map { GlobalSettings(BACKEND_VERSION: $0) }
+    service.settingsForTesting = backendVersion.map { GlobalSettings(BACKEND_VERSION: $0) }
 
     let viewModel = DownloadTaskViewModel(apiService: service)
     await viewModel.initialLoad()

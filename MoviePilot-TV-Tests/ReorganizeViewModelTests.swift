@@ -355,11 +355,11 @@ final class ReorganizeViewModelTests: XCTestCase {
 
   func testTransferTypesFollowBackendVersion() {
     let service = APIService.isolatedTestingInstance()
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.1.8")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.1.8")
     let viewModel = ReorganizeViewModel(fileItem: nil, apiService: service)
     XCTAssertEqual(viewModel.transferTypes, ["", "copy", "move", "link", "softlink"])
 
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.1.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.1.9")
     XCTAssertEqual(viewModel.transferTypes, ["", "copy", "move", "link", "softlink", "reflink"])
   }
 
@@ -400,7 +400,7 @@ final class ReorganizeViewModelTests: XCTestCase {
 
   func testLegacyStorageWithoutIDFallsBackToTypeAlias() {
     let service = APIService.isolatedTestingInstance()
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.14")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.14")
     let viewModel = ReorganizeViewModel(fileItem: nil, apiService: service)
     viewModel.storages = [StorageConf(name: "阿里云盘", type: "alipan")]
 
@@ -610,7 +610,7 @@ final class ReorganizeViewModelTests: XCTestCase {
       (Optional<String>.none, false), ("unknown", false), ("v3.2.18", false),
       ("v3.3.0", true), ("v9.9.9", true),
     ] {
-      service.settings = GlobalSettings(BACKEND_VERSION: version)
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: version)
       viewModel.selectTargetPath("")
       viewModel.selectTargetPath("/media/movie")
       XCTAssertEqual(
@@ -655,6 +655,37 @@ final class ReorganizeViewModelTests: XCTestCase {
     XCTAssertEqual(failedMove.redoSourceStorage, "storage-a")
   }
 
+  func testVersionChangeRebuildsOnlyInferredStorageAndPreservesManualOptions() async throws {
+    let service = manageService(version: "v3.3.0")
+    let capture = PreviewTransferCapture()
+    let model = reorganizeViewModel(service: service, capture: capture)
+    model.storages = [StorageConf(id: "archive", name: "归档", type: "rclone")]
+    model.directories = [
+      TransferDirectoryConf(name: "电影", storage: "local", download_path: "/downloads",
+        library_path: "/media/movie", library_storage: nil, transfer_type: "move",
+        scraping: FlexibleBool(false), library_category_folder: FlexibleBool(false),
+        library_type_folder: FlexibleBool(false))
+    ]
+    model.selectTargetPath("/media/movie")
+    model.selectTransferType("copy")
+    model.form.scrape = true
+    model.form.library_type_folder = true
+    for (version, expected) in [("v3.3.0", "local" as String?), ("v3.2.18", nil), ("v3.3.0", "local")] {
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: version)
+      XCTAssertEqual(model.form.target_storage, expected)
+      XCTAssertEqual(model.form.transfer_type, "copy")
+      XCTAssertEqual(model.form.scrape, true)
+      XCTAssertEqual(model.form.library_type_folder, true)
+      let submission = try XCTUnwrap(model.preparedSubmissionForms().first)
+      XCTAssertEqual(submission.target_storage, expected)
+      _ = await model.preview()
+    }
+    XCTAssertEqual(capture.targetStorages, ["local", nil, "local"])
+    model.selectTargetStorage("archive")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.18")
+    XCTAssertEqual(model.preparedSingleSubmissionForm().target_storage, "archive")
+  }
+
   func testDirectoryWithoutLibraryStorageSubmitsLocalReference() {
     let service = manageService(version: "v3.3.0")
     let viewModel = reorganizeViewModel(service: service)
@@ -677,6 +708,50 @@ final class ReorganizeViewModelTests: XCTestCase {
 
     // 省略 library_storage 的旧配置要落成本地实例引用，不能留空让后端按路径重新匹配。
     XCTAssertEqual(viewModel.form.target_storage, "local")
+  }
+
+  func testVersionChangeDuringPreviewDiscardsResultForPreviousStorage() async {
+    let api = manageService(version: "v3.3.0")
+    let gate = ReorganizePreviewRequestGate()
+    let model = ReorganizeViewModel(
+      logIds: [42], fileItem: nil,
+      previewRequest: { _ in
+        await gate.run()
+        return .empty
+      },
+      apiService: api
+    )
+    model.storages = [StorageConf(id: "storage-a", name: "主号", type: "alipan")]
+    model.directories = [directory(path: "/media/movie", storage: "alipan")]
+    model.selectTargetPath("/media/movie")
+    XCTAssertEqual(model.form.target_storage, "storage-a")
+
+    let preview = Task { await model.preview() }
+    await gate.waitUntilStarted()
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.18")
+    await gate.open()
+    let outcome = await preview.value
+    XCTAssertEqual(model.form.target_storage, "alipan")
+    XCTAssertEqual(outcome, .notGenerated)
+    XCTAssertNil(model.previewData)
+  }
+
+  func testVersionChangeRestoresDirectoryAliasWithoutRewritingManualStorage() {
+    let api = manageService(version: "v3.2.18")
+    let model = reorganizeViewModel(service: api)
+    model.storages = [StorageConf(id: "storage-a", name: "主号", type: "alipan")]
+    model.directories = [directory(path: "/media/movie", storage: "alipan")]
+    model.selectTargetPath("/media/movie")
+    XCTAssertEqual(model.form.target_storage, "alipan")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.0")
+    XCTAssertEqual(model.form.target_storage, "storage-a")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.18")
+    XCTAssertEqual(model.form.target_storage, "alipan")
+    model.selectTargetPath("")
+    model.selectTargetStorage("storage-a")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.0")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.18")
+    XCTAssertEqual(model.form.target_storage, "storage-a")
   }
 
   func testLegacyAliasDirectorySubmitsResolvedInstanceReference() {
@@ -830,7 +905,7 @@ final class ReorganizeViewModelTests: XCTestCase {
     viewModel.selectTargetPath("/media/movie")
     XCTAssertNil(viewModel.form.transfer_type, "低版本不写 reflink")
 
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.1.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.1.9")
     XCTAssertEqual(viewModel.form.transfer_type, "reflink", "版本刷新会补入目录方式")
 
     viewModel.selectTargetStorage("storage-b")
@@ -1057,7 +1132,7 @@ final class ReorganizeViewModelTests: XCTestCase {
     XCTAssertNil(viewModel.form.transfer_type, "v3.0.4 不支持 reflink")
 
     // 升到 v3.3.0 后成了跨存储，reflink 仍不可用，不能被「版本刷新补入」填回来。
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.0")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.0")
     XCTAssertNil(viewModel.form.transfer_type)
   }
 
@@ -1285,7 +1360,7 @@ final class ReorganizeViewModelTests: XCTestCase {
     viewModel.form.scrape = true
     viewModel.form.library_type_folder = true
 
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.1.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.1.9")
 
     XCTAssertEqual(viewModel.form.transfer_type, "reflink")
     XCTAssertEqual(viewModel.form.scrape, true)
@@ -1301,7 +1376,7 @@ final class ReorganizeViewModelTests: XCTestCase {
     explicit.selectTargetPath("/media/movie")
     explicit.form.transfer_type = "copy"
     explicit.form.scrape = true
-    explicitService.settings = GlobalSettings(BACKEND_VERSION: "v3.1.9")
+    explicitService.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.1.9")
 
     XCTAssertEqual(explicit.form.transfer_type, "copy")
     XCTAssertEqual(explicit.form.scrape, true)
@@ -1317,7 +1392,7 @@ final class ReorganizeViewModelTests: XCTestCase {
     viewModel.selectTargetPath("/media/movie")
     XCTAssertEqual(viewModel.form.transfer_type, "reflink")
 
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.1.8")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.1.8")
 
     XCTAssertEqual(viewModel.form.transfer_type, "reflink")
     XCTAssertEqual(
@@ -1347,7 +1422,7 @@ final class ReorganizeViewModelTests: XCTestCase {
     viewModel.selectTargetPath("/media/movie")
     viewModel.form.transfer_type = nil
 
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.1.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.1.9")
 
     XCTAssertNil(viewModel.form.transfer_type)
     XCTAssertNil(viewModel.transferTypeGateMessage)
@@ -1366,7 +1441,7 @@ final class ReorganizeViewModelTests: XCTestCase {
     viewModel.form.scrape = true
     viewModel.form.transfer_type = nil
 
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.1.8")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.1.8")
 
     XCTAssertNil(viewModel.form.transfer_type)
     XCTAssertEqual(viewModel.form.scrape, true)
@@ -1394,7 +1469,7 @@ final class ReorganizeViewModelTests: XCTestCase {
       avatar: nil
     )
     if let version {
-      service.settings = GlobalSettings(BACKEND_VERSION: version)
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: version)
     }
     return service
   }

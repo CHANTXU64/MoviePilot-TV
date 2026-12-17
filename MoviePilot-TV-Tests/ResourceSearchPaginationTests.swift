@@ -20,7 +20,7 @@ final class ResourceSearchPaginationTests: XCTestCase {
     api.replaceSessionForTesting(baseURL: "https://pagination-tests.local", token: "test",
       currentUser: Token(access_token: "test", token_type: "bearer", super_user: FlexibleBool(admin),
         permissions: ["search": true], user_id: 929, user_name: "pagination-test", avatar: nil))
-    api.settings = try JSONDecoder().decode(GlobalSettings.self, from: json(["BACKEND_VERSION": version]))
+    api.settingsForTesting = try JSONDecoder().decode(GlobalSettings.self, from: json(["BACKEND_VERSION": version]))
     return api
   }
 
@@ -639,6 +639,27 @@ final class ResourceSearchPaginationTests: XCTestCase {
     XCTAssertTrue(session.rows.allSatisfy { $0.context.isFilteredOut })
   }
 
+  func testVersionLossExplainsInactiveRulesAndReappliesThemWithoutRestartingSearch() async throws {
+    let api = try service()
+    let key = "selectedCustomFilterRuleId_\(try XCTUnwrap(api.profileKey))"
+    UserDefaults.standard.set("hard", forKey: key)
+    defer { UserDefaults.standard.removeObject(forKey: key) }
+    PaginationURLProtocol.rulesBody = #"{"rules":[{"id":"hard","name":"h","include":"keep"}]}"#
+    PaginationURLProtocol.enqueue(source: nil, page: 0, body: frame("replace", items: [item("keep"), item("other")], sources: []))
+    let session = ResourceSearchSession(query: .init(keyword: "test"), apiService: api)
+    session.start()
+    try await settled(session)
+    XCTAssertEqual(session.rows.count, 1)
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: nil)
+    try await until { session.rows.count == 2 && !session.isBusy }
+    XCTAssertTrue(session.ruleNotice?.contains("未应用") == true)
+    XCTAssertEqual(UserDefaults.standard.string(forKey: key), "hard")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    try await until { session.rows.count == 1 && !session.isBusy }
+    XCTAssertNil(session.ruleNotice)
+    XCTAssertEqual(PaginationURLProtocol.requests.count, 1)
+  }
+
   func testClearingOrFailingRulesExplicitlyRestoresRawResults() async throws {
     let api = try service(admin: true)
     let key = "selectedCustomFilterRuleId_\(try XCTUnwrap(api.profileKey))"
@@ -887,9 +908,11 @@ final class ResourceSearchPaginationTests: XCTestCase {
     XCTAssertEqual(api.session.instanceID, identity, "此路径不会依靠根视图重建收尾")
     XCTAssertTrue(session.isBusy)
     XCTAssertNil(session.errorMessage)
+    XCTAssertTrue(PaginationURLProtocol.sendHeldSearch(frame("append", items: [item("later")])))
+    try await until { session.retainedCount == 2 || !session.isBusy }
     session.stop()
     try await until { !session.isBusy }
-    XCTAssertEqual(session.retainedCount, 1)
+    XCTAssertEqual(session.retainedCount, 2)
     XCTAssertEqual(PaginationURLProtocol.requests.count, 1)
   }
 
@@ -921,7 +944,7 @@ final class ResourceSearchPaginationTests: XCTestCase {
       .domain: "pagination-tests.local", .path: "/mp/api/v1", .name: "resource_token", .value: "first", .secure: "TRUE",
     ]))
     api.replaceSessionForTesting(baseURL: "https://pagination-tests.local/mp", token: "test", currentUser: api.currentUser, cookies: [cookie])
-    api.settings = GlobalSettings(BACKEND_VERSION: "v3.1.2-1")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.1.2-1")
     let query = ResourceSearchQuery(keyword: "a&b + 中文", sites: "1,2")
     for paged in [false, true] {
       PaginationURLProtocol.enqueue(source: nil, page: 0, body: frame("replace", items: [], sources: []),
@@ -1074,7 +1097,7 @@ final class ResourceSearchPaginationTests: XCTestCase {
         avatar: nil
       )
     )
-    api.settings = try JSONDecoder().decode(
+    api.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: json(["BACKEND_VERSION": "v3.1.2-1"])
     )

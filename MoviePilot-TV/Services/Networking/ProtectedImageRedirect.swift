@@ -33,6 +33,17 @@ nonisolated final class ProtectedImageRedirectCoordinator: @unchecked Sendable {
     return ProtectedImageRedirectHandler(coordinator: self)
   }
 
+  /// 同一 URL 的后来者可能替换跳转回调。第一次启动时就把凭据绑定到底层任务。
+  func bind(_ task: AnyObject, vault: ResourceCookieVault) {
+    lock.withLock {
+      let key = ObjectIdentifier(task)
+      guard entries[key]?.downloadTask !== task else { return }
+      let tracker = ImageRedirectDelegate(
+        startedProtected: true, baseURL: baseURL, cookieHeader: { vault.cookieHeader(for: $0) })
+      entries[key] = Entry(downloadTask: task, tracker: tracker)
+    }
+  }
+
   func adjustedRequest(
     _ newRequest: URLRequest, response: HTTPURLResponse, downloadTask: AnyObject
   ) -> URLRequest? {
@@ -58,6 +69,25 @@ nonisolated final class ProtectedImageRedirectCoordinator: @unchecked Sendable {
 
   private func pruneReleasedTasksLocked() {
     entries = entries.filter { $0.value.downloadTask != nil }
+  }
+}
+
+nonisolated struct ProtectedImageRequestModifier: ImageDownloadRequestModifier {
+  let vault: ResourceCookieVault
+  let coordinator: ProtectedImageRedirectCoordinator
+
+  func modified(for request: URLRequest) -> URLRequest? {
+    var request = request
+    if let url = request.url {
+      request.setValue(vault.cookieHeader(for: url), forHTTPHeaderField: "Cookie")
+    }
+    return request
+  }
+
+  var onDownloadTaskStarted: (@Sendable (DownloadTask?) -> Void)? {
+    { download in
+      if let task = download?.sessionTask { coordinator.bind(task, vault: vault) }
+    }
   }
 }
 

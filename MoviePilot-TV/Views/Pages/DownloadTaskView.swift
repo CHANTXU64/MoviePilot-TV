@@ -59,6 +59,12 @@ struct DownloadTaskView: View {
       .focusSection()
 
       if isExpanded {
+        if viewModel.canOperateDownloads, let notice = viewModel.downloadScopeNotice {
+          Text(notice)
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .padding(.leading, 8)
+        }
         if viewModel.downloadsPermissionDenied {
           Text("当前账号无下载管理权限\n请联系管理员在 MoviePilot 后台开启")
             .foregroundColor(.secondary)
@@ -80,7 +86,7 @@ struct DownloadTaskView: View {
             .padding()
             .frame(maxWidth: .infinity, alignment: .center)
         } else if viewModel.downloads.isEmpty {
-          Text("暂无下载任务")
+          Text(viewModel.downloadScopeNotice == nil ? "暂无下载任务" : "当前账号暂无下载任务")
             .foregroundColor(.secondary)
             .padding()
             .frame(maxWidth: .infinity, alignment: .center)

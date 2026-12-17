@@ -648,7 +648,7 @@ extension TokenPermissionCompatibilityTests {
       username: nil, password: nil, persist: true,
       source: .renewal, check: AccountCheck(owner: .denied(403), settings: GlobalSettings(BACKEND_VERSION: "v3.3.5")))
     XCTAssertNil(try formatVersion())
-    api.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     let suite = UUID().uuidString

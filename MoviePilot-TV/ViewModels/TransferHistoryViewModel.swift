@@ -389,8 +389,12 @@ class TransferHistoryViewModel: ObservableObject {
           }
         } catch is CancellationError {
           break
-        } catch is OwnershipUnconfirmed {
-          failures.append("账号归属待核对，已停止删除剩余记录")
+        } catch let error as OwnershipUnconfirmed {
+          switch error {
+          case .pending: failures.append("账号归属待核对，已停止删除剩余记录")
+          case .credentialChanged: failures.append("登录凭据已刷新，已停止删除剩余记录")
+          case .firstVerified: failures.append("账号已核实，已停止删除剩余记录，请重新操作")
+          }
           break
         } catch {
           failures.append("id: \(id)，\(error.localizedDescription)")
@@ -901,7 +905,7 @@ class TransferHistoryViewModel: ObservableObject {
           switch error {
           case APIError.serverMessage(let message), APIError.gatewayStatus(_, let message):
             self.errorMessage = message
-          case APIError.untrustedRedirect, APIError.confirmedForbidden:
+          case APIError.untrustedRedirect, APIError.confirmedForbidden, is OwnershipUnconfirmed:
             self.errorMessage = error.localizedDescription
           default:
             self.errorMessage = "AI 整理失败"

@@ -3,11 +3,11 @@ import Foundation
 /// 页面跟随 Web 路由。操作和返回数据的范围分别按后端端点判断，不能由页面反推。
 struct AccessPolicy {
   private let permissions: UserPermissions
-  private let backendVersion: String?
+  private let version: BackendVersion
 
-  init(user: Token?, backendVersion: String? = nil) {
+  init(user: Token?, version: BackendVersion) {
     permissions = user?.userPermissions ?? UserPermissions(isAdministrator: false, flags: nil)
-    self.backendVersion = backendVersion
+    self.version = version
   }
 
   var isAdministrator: Bool { permissions.isAdministrator }
@@ -53,7 +53,7 @@ struct AccessPolicy {
   enum DownloadScope { case all, own, unavailable }
 
   /// 旧版 /download/ 要求管理分类。新版才按下载管理、搜索或订阅权限区分任务范围。
-  var supportsDownloadPermissionState: Bool { available(since: "v3.2.11") }
+  var supportsDownloadPermissionState: Bool { version.supportsReadScope(since: "v3.2.11") }
 
   var downloads: DownloadScope {
     if isAdministrator { return .all }
@@ -61,19 +61,26 @@ struct AccessPolicy {
     return supportsDownloadPermissionState && canAddDownload ? .own : .unavailable
   }
 
-  var canReadRules: Bool {
-    isAdministrator || ((canSubscribe || canSearchResources) && available(since: "v3.0.0"))
+  enum RuleAccess { case available, pendingVersion, unavailable }
+
+  var ruleAccess: RuleAccess {
+    if isAdministrator { return .available }
+    guard canSubscribe || canSearchResources else { return .unavailable }
+    guard version.lastConfirmedForCredential != nil else { return .pendingVersion }
+    return version.supportsReadScope(since: "v3.0.0") ? .available : .unavailable
   }
 
-  var distinguishesForbidden: Bool { available(since: "v3.0.0") }
+  var canReadRules: Bool { ruleAccess == .available }
+
+  var distinguishesForbidden: Bool { version.confirmedSupports("v3.0.0") }
 
   enum SearchSiteSource: String { case site, legacySite, unverifiedSite, rss, unavailable }
 
   var searchSiteSource: SearchSiteSource {
     guard canSearchResources else { return .unavailable }
-    if available(since: "v3.3.5") { return .site }
+    if version.supportsReadScope(since: "v3.3.5") { return .site }
     guard permissions.allows(.manage) else { return .rss }
-    return MoviePilotVersion(backendVersion) == nil ? .unverifiedSite : .legacySite
+    return version.lastConfirmedForCredential == nil ? .unverifiedSite : .legacySite
   }
 
   func searchSiteRange(for sites: [Site]) -> SearchSiteScope.Range {
@@ -90,9 +97,5 @@ struct AccessPolicy {
     case .rss, .unavailable:
       return .unavailable
     }
-  }
-
-  private func available(since minimum: String) -> Bool {
-    BackendVersionGate.isAvailable(since: minimum, backendVersion: backendVersion)
   }
 }

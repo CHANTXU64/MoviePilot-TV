@@ -11,7 +11,7 @@ final class ImageProxyEncodingTests: XCTestCase {
     let service = APIService.isolatedTestingInstance()
     service.baseURLForTesting = "http://images-a.local"
     service.useImageCache = false
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"TMDB_IMAGE_DOMAIN":"images-a.example"}"#.utf8)
     )
@@ -19,12 +19,12 @@ final class ImageProxyEncodingTests: XCTestCase {
 
     service.useImageCache = true
     let cacheEnabled = service.imageConfigurationIdentity
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"TMDB_IMAGE_DOMAIN":"images-b.example","GLOBAL_IMAGE_CACHE":true}"#.utf8)
     )
     let domainChanged = service.imageConfigurationIdentity
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(
         #"{"TMDB_IMAGE_DOMAIN":"images-b.example","GLOBAL_IMAGE_CACHE":true,"BANGUMI_PROXY_ENABLE":true,"BANGUMI_IMAGE_DOMAIN":"https://bangumi-proxy.example/?url="}"#.utf8
@@ -209,7 +209,7 @@ final class ImageProxyEncodingTests: XCTestCase {
     defer { snapshot.restore(to: service) }
 
     service.baseURLForTesting = "http://moviepilot.local"
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"BANGUMI_PROXY_ENABLE":true,"BANGUMI_IMAGE_DOMAIN":""}"#.utf8)
     )
@@ -250,7 +250,7 @@ final class ImageProxyEncodingTests: XCTestCase {
 
     service.baseURLForTesting = "http://moviepilot.local"
     service.useImageCache = false
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(
         #"{"BANGUMI_PROXY_ENABLE":true,"BANGUMI_IMAGE_DOMAIN":"https://image-proxy.example/?url="}"#.utf8
@@ -276,7 +276,7 @@ final class ImageProxyEncodingTests: XCTestCase {
     service.useImageCache = false
     let rawImage = "https://img.bangumi.tv/pic/cover.jpg?size=large"
 
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(
         #"{"BANGUMI_PROXY_ENABLE":true,"BANGUMI_IMAGE_DOMAIN":"https://image-proxy.example/"}"#.utf8
@@ -289,7 +289,7 @@ final class ImageProxyEncodingTests: XCTestCase {
       "https://image-proxy.example/pic/cover.jpg?size=large"
     )
 
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(
         #"{"BANGUMI_PROXY_ENABLE":true,"BANGUMI_IMAGE_DOMAIN":"https://image-proxy.example/passthrough"}"#.utf8
@@ -310,7 +310,7 @@ final class ImageProxyEncodingTests: XCTestCase {
 
     service.baseURLForTesting = "http://moviepilot.local"
     service.useImageCache = false
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(
         #"{"BANGUMI_PROXY_ENABLE":false,"BANGUMI_IMAGE_DOMAIN":"https://image-proxy.example/"}"#.utf8
@@ -460,13 +460,13 @@ final class ImageProxyEncodingTests: XCTestCase {
 
     // 新行为版本限制：低于起始版本、读不出或无法解析时不追加参数，继续取原图。
     for version in [nil, "custom", "v3.2.5", "v3.2.5-1", "v3.0.10"] as [String?] {
-      service.settings = GlobalSettings(BACKEND_VERSION: version)
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: version)
       let url = try XCTUnwrap(item.imageURLs(cardPosterPixelWidth: cardWidth, using: service).image)
       XCTAssertNil(thumbnailQuery(url)["maxWidth"], "\(version ?? "nil") 不该请求缩略图")
     }
 
     for version in ["v3.2.6", "v3.2.6-1", "v3.2.7", "v4.0.0"] {
-      service.settings = GlobalSettings(BACKEND_VERSION: version)
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: version)
       let url = try XCTUnwrap(item.imageURLs(cardPosterPixelWidth: cardWidth, using: service).image)
       let query = thumbnailQuery(url)
       XCTAssertEqual(query["maxWidth"], "384", version)
@@ -479,7 +479,7 @@ final class ImageProxyEncodingTests: XCTestCase {
     let snapshot = ImageProxyServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     service.baseURLForTesting = "http://moviepilot.local"
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.6")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.6")
     let rawImage = "http://emby.local/Items/abc/Images/Primary"
 
     for (pixelWidth, expected) in [(5000, "2048"), (2048, "2048"), (1, "1")] {
@@ -504,7 +504,7 @@ final class ImageProxyEncodingTests: XCTestCase {
     let snapshot = ImageProxyServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     service.baseURLForTesting = "http://moviepilot.local"
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.6")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.6")
 
     let item = MediaServerPlayItem(
       id: "abc", title: "剧集", image: "http://emby.local/Items/abc/Images/Primary",
@@ -521,12 +521,12 @@ final class ImageProxyEncodingTests: XCTestCase {
   func testImageConfigurationIdentityTracksThumbnailGate() throws {
     let service = APIService.isolatedTestingInstance()
     service.baseURLForTesting = "http://images.local"
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.5")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.5")
     let unsupported = service.imageConfigurationIdentity
 
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.6")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.6")
     let supported = service.imageConfigurationIdentity
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.7")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.7")
     let newer = service.imageConfigurationIdentity
 
     XCTAssertNotEqual(unsupported, supported, "跨过缩略门禁要让已建卡片重算图片 URL")
@@ -539,7 +539,7 @@ final class ImageProxyEncodingTests: XCTestCase {
     defer { snapshot.restore(to: service) }
     service.baseURLForTesting = "http://moviepilot.local"
     service.useImageCache = false
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.6")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.6")
 
     // 缩略参数只作用于经代理的 Emby/Jellyfin 图片；豆瓣、TMDB 外链不该被追加。
     let douban = try XCTUnwrap(
@@ -600,7 +600,7 @@ private struct ImageProxyServiceSnapshot {
 
   func restore(to service: APIService) {
     service.baseURLForTesting = baseURL
-    service.settings = settings
+    service.settingsForTesting = settings
     service.useImageCache = useImageCache
   }
 }

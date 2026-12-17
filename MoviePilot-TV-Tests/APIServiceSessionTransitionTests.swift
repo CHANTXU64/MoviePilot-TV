@@ -180,7 +180,7 @@ extension SystemSessionBehaviorTests {
     )
     service.setStoredCredentialsForTesting(username: "account-a", password: "password")
     // 正常已加载设置的会话；未解析版本的保存路径由兼容测试单独覆盖。
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
 
     do {
       _ = try await service.saveSubscription(
@@ -460,7 +460,7 @@ extension SystemSessionBehaviorTests {
       currentUser: user
     )
     // 替换会话会清空 settings，版本要在之后设置。
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.1.2-1")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.1.2-1")
     let sessionBefore = service.sessionSnapshot()
 
     do {
@@ -592,7 +592,7 @@ extension SystemSessionBehaviorTests {
       baseURL: "https://session-refresh-tests.local", token: user.access_token,
       currentUser: user, username: user.user_name, password: "saved-password"
     )
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.0.0")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.0.0")
     let initial = service.sessionSnapshot()
     let search = SearchViewModel(apiService: service)
     search.searchType = .resource

@@ -176,14 +176,14 @@ final class SubscribeSheetViewModelTests: XCTestCase {
       expectedSubscribed: false
     )
     try await waitUntil("new subscription editor opens") {
-      handler.sheetSubscribe != nil
+      handler.editorRequest != nil
     }
-    XCTAssertTrue(handler.sheetIsNewSubscription)
-    XCTAssertEqual(handler.sheetSubscribe?.apiMediaId, "tmdb:998901")
+    XCTAssertEqual(handler.editorRequest?.isNewSubscription, true)
+    XCTAssertEqual(handler.editorRequest?.subscribe.apiMediaId, "tmdb:998901")
 
     await handler.fetchSubscriptionAndShowEditor(subId: 998_902)
-    XCTAssertFalse(handler.sheetIsNewSubscription)
-    XCTAssertEqual(handler.sheetSubscribe?.id, 998_902)
+    XCTAssertEqual(handler.editorRequest?.isNewSubscription, false)
+    XCTAssertEqual(handler.editorRequest?.subscribe.id, 998_902)
   }
 
   /// 名称识别出的编号可能是同名的另一部：不据此显示已订阅，也不按它做媒体级删除。
@@ -230,9 +230,9 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     let handler = SubscriptionHandler(apiService: service, mediaPreloader: preloader)
     handler.handleSubscribe(media, expectedSubscribed: false)
     try await waitUntil("subscribe editor appears") {
-      handler.sheetSubscribe != nil
+      handler.editorRequest != nil
     }
-    XCTAssertNil(handler.sheetSubscribe?.tmdbid)
+    XCTAssertNil(handler.editorRequest?.subscribe.tmdbid)
     XCTAssertNil(handler.unsubscribeConfirmationMessage)
 
     let tmdbLookupCount = await SubscribeSheetURLProtocol.stub.requestCount(
@@ -572,7 +572,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
         permissions: ["discovery": true, "subscribe": true],
         features: ["discovery.explore": false, "subscribe.movie": false],
         user_id: 34, user_name: "viewer", avatar: nil))
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
     let media = MediaInfo(tmdb_id: 456, title: "已订阅的电影", type: "电影")
     await stub.respond(
       method: "GET", path: "/api/v1/subscribe/media/456",
@@ -583,7 +583,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     handler.handleSubscribe(media, expectedSubscribed: handler.isSubscribedForMenu(media))
     try await waitUntil("菜单提示状态变化") { handler.notificationSerial == 1 }
     XCTAssertNil(handler.unsubscribeConfirmationMessage)
-    XCTAssertNil(handler.sheetSubscribe)
+    XCTAssertNil(handler.editorRequest)
     XCTAssertTrue(handler.isSubscribedForMenu(media))
     XCTAssertFalse(handler.isSubscribedForMenu(MediaInfo(douban_id: "456", type: "电影")))
     XCTAssertFalse(handler.isSubscribedForMenu(MediaInfo(tmdb_id: 456, type: "电影", season: 2)))
@@ -617,7 +617,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     service.replaceSessionForTesting(
       baseURL: "http://subscribe-sheet-tests.local", token: "member",
       currentUser: subscriberToken(userID: 34, accessToken: "member"))
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
     await stub.respond(
       method: "GET", path: "/api/v1/subscribe/media/456",
       json: #"{"id":701,"name":"类型缺失","type":"电影","tmdbid":456}"#)
@@ -651,21 +651,21 @@ final class SubscribeSheetViewModelTests: XCTestCase {
         permissions: ["discovery": true, "subscribe": true],
         features: ["discovery.explore": false, "subscribe.movie": false], user_id: 34,
         user_name: "viewer", avatar: nil))
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
     let movie = MediaInfo(douban_id: "456", title: "跨来源电影", type: "电影")
     let converted = MediaInfo(tmdb_id: 123, title: "跨来源电影", type: "电影")
     let handler = SubscriptionHandler(apiService: service)
     let other = SubscriptionHandler(apiService: service)
     await stub.respond(method: "GET", path: "/api/v1/subscribe/media/456", json: "{}")
     handler.handleSubscribe(movie, expectedSubscribed: false)
-    try await waitUntil("原来源打开了订阅面板") { handler.sheetSubscribe != nil }
-    let request = try XCTUnwrap(handler.sheetSubscribe)
+    try await waitUntil("原来源打开了订阅面板") { handler.editorRequest != nil }
+    let request = try XCTUnwrap(handler.editorRequest)
     let serverRow = #"{"id":712,"name":"跨来源电影","type":"电影","tmdbid":123,"media_source":"tmdb","media_id":"123"}"#
     for path in ["/api/v1/subscribe", "/api/v1/subscribe/"] {
       await stub.respond(method: "POST", path: path, json: #"{"success":true,"data":{"id":712}}"#)
     }
     await stub.respond(method: "GET", path: "/api/v1/subscribe/712", json: serverRow)
-    let editor = SubscribeSheetViewModel(subscribe: request, isNewSubscription: true, apiService: service)
+    let editor = SubscribeSheetViewModel(request: request, apiService: service)
     let loaded = await editor.loadData()
     XCTAssertTrue(loaded)
     await editor.filterGroupTask?.value
@@ -673,7 +673,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     let observation = other.objectWillChange.sink { updates += 1 }
     defer { observation.cancel() }
     let saved = await editor.save { saved in
-      handler.updatePreloadedSubscription(afterSaving: saved, requested: request)
+      handler.updatePreloadedSubscription(afterSaving: saved, requested: request.subscribe)
     }
     XCTAssertTrue(saved)
     XCTAssertTrue(other.isSubscribedForMenu(movie))
@@ -746,7 +746,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     }
 
     XCTAssertEqual(preloadTask.isSubscribed, true)
-    XCTAssertNil(handler.sheetSubscribe)
+    XCTAssertNil(handler.editorRequest)
     XCTAssertNil(handler.unsubscribeConfirmationMessage)
     let deleteRequestCount = await SubscribeSheetURLProtocol.stub.requestCount(
       method: "DELETE",
@@ -787,7 +787,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     }
 
     XCTAssertEqual(preloadTask.isSubscribed, false)
-    XCTAssertNil(handler.sheetSubscribe)
+    XCTAssertNil(handler.editorRequest)
     XCTAssertNil(handler.unsubscribeConfirmationMessage)
     let deleteRequestCount = await SubscribeSheetURLProtocol.stub.requestCount(
       method: "DELETE",
@@ -943,25 +943,25 @@ final class SubscribeSheetViewModelTests: XCTestCase {
   func testIdentityResetConfirmationFollowsBackendVersion() {
     for version in ["v3.2.0", "v3.2.0-1", "v3.2.1", " V3.2.0 \n"] {
       XCTAssertTrue(
-        SubscribeIdentityResetConfirmation.backendResetsProgress(backendVersion: version),
+        SubscribeIdentityResetConfirmation.backendResetsProgress(version: BackendVersion(version)),
         version
       )
     }
     for version in ["v3.1.9", "v3.1.9-1", "v3.0.4"] {
       XCTAssertFalse(
-        SubscribeIdentityResetConfirmation.backendResetsProgress(backendVersion: version),
+        SubscribeIdentityResetConfirmation.backendResetsProgress(version: BackendVersion(version)),
         version
       )
     }
     for version in [nil, "", "unknown", "v3.2.0-beta"] {
       XCTAssertTrue(
-        SubscribeIdentityResetConfirmation.backendResetsProgress(backendVersion: version),
+        SubscribeIdentityResetConfirmation.backendResetsProgress(version: BackendVersion(version)),
         version ?? "nil"
       )
     }
 
     let service = APIService.testingInstance()
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.1.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.1.9")
     let viewModel = SubscribeSheetViewModel(
       subscribe: Subscribe(id: 70, name: "版本门禁", type: "电视剧", season: 1),
       apiService: service
@@ -969,17 +969,55 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     viewModel.subscribe.season = 2
     XCTAssertFalse(viewModel.willResetSubscriptionProgressOnSave)
 
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.0")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.0")
     XCTAssertTrue(viewModel.willResetSubscriptionProgressOnSave)
 
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.0-1")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.0-1")
     XCTAssertTrue(viewModel.willResetSubscriptionProgressOnSave)
 
-    service.settings = GlobalSettings(BACKEND_VERSION: "not-a-version")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "not-a-version")
     XCTAssertTrue(viewModel.willResetSubscriptionProgressOnSave)
 
-    service.settings = nil
+    service.settingsForTesting = nil
     XCTAssertTrue(viewModel.willResetSubscriptionProgressOnSave)
+  }
+
+  func testIdentityResetWarningDistinguishesUnconfirmedAndConfirmedVersions() {
+    for version in [BackendVersion("v3.1.9").pending, BackendVersion("v3.2.0").pending, .unknown, BackendVersion("dev")] {
+      XCTAssertTrue(SubscribeIdentityResetConfirmation.backendResetsProgress(version: version))
+      let warning = SubscribeIdentityResetConfirmation.text(for: version)
+      XCTAssertEqual(warning.title, "修改季或剧集组可能会重置进度")
+      XCTAssertTrue(warning.message.contains("MoviePilot 可能会清空该订阅已有的下载进度"))
+    }
+    let confirmed = SubscribeIdentityResetConfirmation.text(for: BackendVersion("v3.2.0"))
+    XCTAssertEqual(confirmed.title, "修改季或剧集组会重置进度")
+    XCTAssertTrue(confirmed.message.contains("MoviePilot 会清空该订阅已有的下载进度"))
+  }
+
+  func testFillingLegacyMediaFieldsWarnsButOnlyChangingTargetDropsMenuAlias() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    await SubscribeSheetURLProtocol.stub.reset()
+    let api = APIService.isolatedTestingInstance()
+    api.baseURLForTesting = "http://subscribe-sheet-tests.local"
+    configureSubscriber(api)
+    let original = Subscribe(id: 781, name: "旧订阅", type: "电影", tmdbid: 123_460)
+    let key = try XCTUnwrap(SessionScope.MenuSubscription(original.navigationMediaInfo()))
+    api.sessionScope.confirmedMenuSubscriptions[key] = 781
+    let editor = SubscribeSheetViewModel(subscribe: original, apiService: api)
+    editor.subscribe.media_source = "tmdb"
+    editor.subscribe.media_id = "123460"
+    XCTAssertTrue(editor.willResetSubscriptionProgressOnSave)
+    let filled = editor.subscribe
+    XCTAssertEqual(filled.identity, original.identity)
+    let first = try await api.saveSubscription(original: original, draft: filled)
+    XCTAssertTrue(first.success)
+    XCTAssertEqual(api.sessionScope.confirmedMenuSubscriptions[key], 781)
+
+    editor.subscribe.media_id = "654321"
+    let second = try await api.saveSubscription(original: filled, draft: editor.subscribe)
+    XCTAssertTrue(second.success)
+    XCTAssertNil(api.sessionScope.confirmedMenuSubscriptions[key])
   }
 
   func testSuccessfulSaveMovesIdentityBaselineForward() async throws {
@@ -992,7 +1030,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
 
     await SubscribeSheetURLProtocol.stub.reset()
     service.baseURLForTesting = "http://subscribe-sheet-tests.local"
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.0")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.0")
     configureSubscriber(service)
 
     let viewModel = SubscribeSheetViewModel(
@@ -1034,6 +1072,28 @@ final class SubscribeSheetViewModelTests: XCTestCase {
       )
     )
     XCTAssertEqual(task.isSubscribed, true)
+  }
+
+  func testFirstSaveOfNewDraftCrossingResetBoundaryStillChecksWriteProtocol() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    await SubscribeSheetURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+    configureSubscriber(service)
+    let editor = await prepareNewSubscription(id: 777, name: "首次保存", tmdbID: 123456, apiService: service)
+    editor.subscribe.media_source = "tmdb"
+    editor.subscribe.media_id = "123456"
+    XCTAssertFalse(editor.willResetSubscriptionProgressOnSave)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.0")
+    let changedProtocol = await editor.save(from: BackendVersion("v2.15.6").pending)
+    XCTAssertFalse(changedProtocol)
+    XCTAssertEqual(editor.errorMessage, "服务器已更新，请重新操作")
+    let sameProtocol = await editor.save(from: BackendVersion("v3.1.9").pending)
+    XCTAssertTrue(sameProtocol)
+    XCTAssertTrue(editor.didWriteInLastSave)
+    let puts = await SubscribeSheetURLProtocol.stub.requestCount(method: "PUT", path: "/api/v1/subscribe")
+    XCTAssertEqual(puts, 1)
   }
 
   func testSaveNewSubscriptionSkipsSearchWhenAutoSearchSettingIsDisabled() async throws {
@@ -1473,7 +1533,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
       let base = "http://subscribe-sheet-tests.local"
       service.replaceSessionForTesting(
         baseURL: base, token: "first", currentUser: subscriberToken(userID: 1, accessToken: "first"))
-      service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
       let editor = SubscribeSheetViewModel(
         subscribe: Subscribe(id: 781, name: "电影", type: "电影", tmdbid: 100), apiService: service)
       await stub.setRuleGroupStatus(500)
@@ -1487,7 +1547,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
       }
       service.replaceSessionForTesting(
         baseURL: base, token: "renewed", currentUser: subscriberToken(userID: 1, accessToken: "renewed"))
-      service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
       await stub.setRuleGroupStatus(200)
       editor.retryFilterGroups()
       await editor.filterGroupTask?.value
@@ -1508,7 +1568,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
       let base = "http://subscribe-sheet-tests.local"
       service.replaceSessionForTesting(
         baseURL: base, token: "first", currentUser: subscriberToken(userID: 1, accessToken: "first"))
-      service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
       await stub.setRuleGroupStatus(500)
       let editor = await prepareNewSubscription(id: 805, name: "换票", tmdbID: 8051, apiService: service)
       XCTAssertNotNil(editor.filterGroupWarning)
@@ -1518,7 +1578,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
       }
       service.replaceSessionForTesting(
         baseURL: base, token: "renewed", currentUser: subscriberToken(userID: 1, accessToken: "renewed"))
-      service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
       await stub.setRuleGroupStatus(200)
       editor.retryFilterGroups()
       await editor.filterGroupTask?.value
@@ -1543,14 +1603,14 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     }
   }
 
-  func testRuleGroupRenewalWhileLoadingKeepsRetryAvailable() async throws {
+  func testRuleGroupRenewalWhileLoadingKeepsApplicableResult() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
     let service = APIService.isolatedTestingInstance()
     let base = "http://subscribe-sheet-tests.local"
     service.replaceSessionForTesting(
       baseURL: base, token: "first", currentUser: subscriberToken(userID: 1, accessToken: "first"))
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
     let stub = SubscribeSheetURLProtocol.stub
     await stub.reset()
     let path = "/api/v1/rule/groups"
@@ -1564,14 +1624,11 @@ final class SubscribeSheetViewModelTests: XCTestCase {
       baseURL: base, token: "renewed", currentUser: subscriberToken(userID: 1, accessToken: "renewed"))
     await stub.release(path: path)
     await pending.value
-    XCTAssertNotNil(editor.filterGroupWarning)
-    XCTAssertTrue(editor.filterGroups.isEmpty)
-    editor.retryFilterGroups()
-    await editor.filterGroupTask?.value
+    XCTAssertFalse(editor.filterGroups.isEmpty)
     XCTAssertTrue(editor.canEditFilterGroups)
     XCTAssertNil(editor.filterGroupWarning)
     let count = await stub.requestCount(method: "GET", path: path)
-    XCTAssertEqual(count, 2)
+    XCTAssertEqual(count, 1)
   }
 
   func testPendingMemberRulesDoNotBlockFormRetryOrPublishAfterAccountSwitch() async throws {
@@ -1634,13 +1691,50 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     XCTAssertFalse(editor.canEditFilterGroups)
   }
 
+  func testMemberRuleGroupsWaitForVersionAndPreserveSelectionAcrossRecovery() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+    configureSubscriber(service)
+    let stub = SubscribeSheetURLProtocol.stub
+    await stub.reset()
+    var subscription = Subscribe(id: 781, name: "订阅", type: "电影", tmdbid: 100)
+    subscription.filter_groups = ["原有规则"]
+    let editor = SubscribeSheetViewModel(subscribe: subscription, apiService: service)
+    await editor.loadData()
+    await editor.filterGroupTask?.value
+    XCTAssertTrue(editor.canEditFilterGroups)
+    XCTAssertFalse(editor.filterGroups.isEmpty)
+
+    service.settingsForTesting = nil
+    XCTAssertTrue(editor.filterGroups.isEmpty)
+    XCTAssertFalse(editor.canEditFilterGroups)
+    XCTAssertFalse(editor.canRetryFilterGroups)
+    XCTAssertTrue(editor.filterGroupWarning?.contains("版本待核实") == true)
+    XCTAssertEqual(editor.subscribe.filter_groups, ["原有规则"])
+
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
+    XCTAssertTrue(editor.canEditFilterGroups)
+    XCTAssertTrue(editor.filterGroups.isEmpty)
+    XCTAssertNil(editor.filterGroupWarning)
+
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    await editor.filterGroupTask?.value
+    XCTAssertTrue(editor.canEditFilterGroups)
+    XCTAssertFalse(editor.filterGroups.isEmpty)
+    XCTAssertEqual(editor.subscribe.filter_groups, ["原有规则"])
+    let queries = await stub.requestCount(method: "GET", path: "/api/v1/rule/groups")
+    XCTAssertEqual(queries, 2)
+  }
+
   func testLegacyMemberCanClearSavedGroupsWithoutQueryingGroupOptions() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
     let service = APIService.isolatedTestingInstance()
     service.baseURLForTesting = "http://subscribe-sheet-tests.local"
     configureSubscriber(service)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v2.15.6")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
     let stub = SubscribeSheetURLProtocol.stub
     await stub.reset()
     var subscription = Subscribe(id: 781, name: "旧订阅", type: "电影", tmdbid: 100)
@@ -1710,7 +1804,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     let service = APIService.isolatedTestingInstance()
     service.baseURLForTesting = "http://subscribe-sheet-tests.local"
     configureSuperSubscriber(service)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
     let stub = SubscribeSheetURLProtocol.stub
     await stub.reset()
     let path = "/api/v1/system/setting/UserFilterRuleGroups"
@@ -3079,7 +3173,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     service.baseURLForTesting = "http://subscribe-sheet-tests.local"
     configureSubscriber(service)
     // 设置请求失败/超时：版本未解析时不能猜 v2 全量替换或 v3 稀疏变更。
-    service.settings = nil
+    service.settingsForTesting = nil
 
     let viewModel = SubscribeSheetViewModel(
       subscribe: Subscribe(id: 785, name: "版本未知", type: "电影", tmdbid: 123464),
@@ -3091,7 +3185,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
 
     XCTAssertFalse(didSave)
     XCTAssertFalse(viewModel.isSaved)
-    XCTAssertEqual(viewModel.errorMessage, "正在读取后端版本，请稍后重试。")
+    XCTAssertEqual(viewModel.errorMessage, "无法确认 MoviePilot 版本，这次操作没有执行。请检查服务器版本和网络连接。")
     let putCount = await SubscribeSheetURLProtocol.stub.requestCount(
       method: "PUT", path: "/api/v1/subscribe")
     XCTAssertEqual(putCount, 0)
@@ -3316,7 +3410,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     defer { snapshot.restore(to: service) }
     service.baseURLForTesting = "http://subscribe-sheet-tests.local"
     configureSubscriber(service)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     let model = SubscriptionsViewModel(apiService: service)
     let stub = SubscribeSheetURLProtocol.stub
     let path = "/api/v1/subscribe"
@@ -3495,7 +3589,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
       if stage == "关闭" { await editor.cancel() }
       let renewed = try XCTUnwrap(service.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("new"))
       service.replaceSessionForTesting(baseURL: service.baseURL, token: "new", currentUser: renewed)
-      service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
       if stage != "未变" {
         let changed = switch stage {
         case "暂停中": row.replacingOccurrences(of: "first", with: "second")
@@ -3536,7 +3630,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     try await waitUntil("保存请求已发送") { await stub.requestCount(method: "PUT", path: path) == 1 }
     let renewed = try XCTUnwrap(service.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("new"))
     service.replaceSessionForTesting(baseURL: service.baseURL, token: "new", currentUser: renewed)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     await stub.respond(method: "GET", path: record,
       json: #"{"id":831,"name":"原电影","type":"电影","date":"second","tmdbid":8311}"#)
     await stub.release(path: path)
@@ -3573,7 +3667,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
       try await waitUntil("等待写入") { await stub.requestCount(method: "PUT", path: held) == 1 }
       let renewed = try XCTUnwrap(service.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("new"))
       service.replaceSessionForTesting(baseURL: service.baseURL, token: "new", currentUser: renewed)
-      service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
       let record = path + "/832"
       let state = alreadyActivated || skipSearch ? "R" : "S"
       await stub.respond(method: "GET", path: record,
@@ -3912,7 +4006,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     XCTAssertEqual(deletes, 0)
   }
 
-  func testSearchOnlyRetryAfterRenewalVerifiesRunningRecordAndRestoresBothMenuAliases() async throws {
+  func testSearchOnlyRetryAfterRenewalVerifiesRunningRecordAndKeepsBothMenuAliases() async throws {
     let (editor, service, cleanup) = await prepareRetryCase(id: 813, name: "换票后搜索", tmdbID: 8131)
     defer { cleanup() }
     let stub = SubscribeSheetURLProtocol.stub
@@ -3929,7 +4023,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     XCTAssertTrue(menu.isSubscribedForMenu(source.navigationMediaInfo()))
     let renewed = try XCTUnwrap(service.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("new"))
     service.replaceSessionForTesting(baseURL: service.baseURL, token: "new", currentUser: renewed)
-    XCTAssertFalse(menu.isSubscribedForMenu(movie))
+    XCTAssertTrue(menu.isSubscribedForMenu(movie))
     let record = "/api/v1/subscribe/813"
     await stub.reset()
     for state in ["S", "R"] {
@@ -3938,8 +4032,9 @@ final class SubscribeSheetViewModelTests: XCTestCase {
       let result = await editor.save(onSave: onSave)
       let running = state == "R"
       XCTAssertEqual(result, running)
-      XCTAssertEqual(menu.isSubscribedForMenu(movie), running)
-      XCTAssertEqual(menu.isSubscribedForMenu(source.navigationMediaInfo()), running)
+      // 暂停的订阅也仍然存在，菜单状态继续显示，只有运行中的记录允许补搜。
+      XCTAssertTrue(menu.isSubscribedForMenu(movie))
+      XCTAssertTrue(menu.isSubscribedForMenu(source.navigationMediaInfo()))
       let searches = await stub.requestCount(method: "POST", path: search)
       XCTAssertEqual(searches, running ? 1 : 0)
     }
@@ -4067,7 +4162,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     defer { cleanup() }
     let stub = SubscribeSheetURLProtocol.stub
     await stub.reset()
-    service.settings = GlobalSettings(BACKEND_VERSION: "v2.15.6")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
     let status = "/api/v1/subscribe/status/810"
     await stub.respond(method: "PUT", path: status, json: #"{"success":false}"#)
     _ = await editor.save()
@@ -4365,7 +4460,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
   ) -> SubscribeSheetViewModel {
     let service = APIService.testingInstance()
     if let backendVersion {
-      service.settings = GlobalSettings(BACKEND_VERSION: backendVersion)
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: backendVersion)
     }
     return SubscribeSheetViewModel(
       subscribe: subscribe,
@@ -4392,7 +4487,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
       avatar: nil
     )
     // 正常加载完设置的会话；未解析版本的用例会在需要时显式清空。
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
   }
 
   /// 能发起试看的管理员：有用户 ID，试看服务才有本机存储。
@@ -4523,7 +4618,7 @@ private struct SubscribeSheetServiceSnapshot {
     service.baseURLForTesting = baseURL
     service.tokenForTesting = token
     service.currentUserForTesting = currentUser
-    service.settings = settings
+    service.settingsForTesting = settings
     service.useImageCache = useImageCache
 
     restoreDefaults(value: serverURLDefaults, forKey: "serverURL")

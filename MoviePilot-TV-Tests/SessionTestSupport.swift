@@ -7,6 +7,14 @@ import XCTest
 
 @testable import MoviePilot_TV
 
+extension SubscribeSheetViewModel {
+  /// 直接布置当前账号的记录。跨换票的用例从实际入口取得编辑请求。
+  convenience init(subscribe: Subscribe, isNewSubscription: Bool = false, apiService: APIService) {
+    self.init(request: SubscriptionEditorRequest(subscribe: subscribe, origin: apiService.subscriptionOrigin,
+      isNewSubscription: isNewSubscription), apiService: apiService)
+  }
+}
+
 struct APIServicePersistenceSnapshot {
   private static let keychainService = "MoviePilot-TV"
   private static let legacyAccounts = ["accessToken", "currentUser", "username", "password"]
@@ -360,7 +368,7 @@ struct SystemSessionServiceSnapshot {
       password: storedPassword
     )
     service.fixtureManager.loginDraft = loginDraft
-    service.settings = settings
+    service.settingsForTesting = settings
     service.useImageCache = useImageCache
     service.restorePersistenceSnapshotForTesting(persistence)
     restoreCredential(
@@ -406,6 +414,14 @@ actor SessionRefreshURLProtocolStub {
     requests.last { $0.httpMethod == "GET" && $0.url?.path == "/api/v1" + path }?.cachePolicy
   }
 
+  func queries(_ path: String) -> [[String: String]] {
+    requests.compactMap { request in
+      guard let url = request.url, url.path == "/api/v1" + path else { return nil }
+      let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+      return items.reduce(into: [:]) { $0[$1.name] = $1.value }
+    }
+  }
+
   func calls(under prefix: String) -> [String] {
     requests.compactMap { request in
       guard let path = request.url?.path, path.hasPrefix("/api/v1" + prefix) else { return nil }
@@ -416,6 +432,7 @@ actor SessionRefreshURLProtocolStub {
   private var requests: [URLRequest] = []
   private var responses: [String: (Int, Data, [String: String])] = [:]
   private var heldPath: String?
+  private var heldMethod: String?
   private var release: CheckedContinuation<Void, Never>?
 
   func respond(_ path: String, status: Int = 200, json: String = "{}", headers: [String: String] = [:]) {
@@ -426,10 +443,14 @@ actor SessionRefreshURLProtocolStub {
     responses["/api/v1" + path] = (200, data, headers)
   }
 
-  func holdNext(_ path: String) { heldPath = "/api/v1" + path }
+  func holdNext(_ path: String, method: String? = nil) {
+    heldPath = "/api/v1" + path
+    heldMethod = method
+  }
 
   func resumeHeld() {
     heldPath = nil
+    heldMethod = nil
     release?.resume()
     release = nil
   }
@@ -577,7 +598,7 @@ actor SessionRefreshURLProtocolStub {
       }
     }
     if let (code, body, headers) = responses[url.path] {
-      if heldPath == url.path {
+      if heldPath == url.path, heldMethod == nil || heldMethod == request.httpMethod {
         heldPath = nil
         await withCheckedContinuation { release = $0 }
       }

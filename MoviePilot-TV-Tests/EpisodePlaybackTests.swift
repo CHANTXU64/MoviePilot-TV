@@ -452,13 +452,13 @@ final class EpisodePlaybackModelTests: XCTestCase {
   }
 
   func testBackendVersionGatePolarities() {
-    XCTAssertTrue(BackendVersionGate.isAvailable(since: "v3.2.6", backendVersion: "v3.2.6-1"))
-    XCTAssertFalse(BackendVersionGate.isAvailable(since: "v3.2.6", backendVersion: "v3.2.5"))
-    XCTAssertFalse(BackendVersionGate.isAvailable(since: "v3.2.6", backendVersion: nil), "新行为：读不出版本时不开放")
-    XCTAssertTrue(BackendVersionGate.mayHaveSideEffect(since: "v3.2.0", backendVersion: nil), "副作用：读不出版本时照常提示")
-    XCTAssertTrue(BackendVersionGate.mayHaveSideEffect(since: "v3.2.0", backendVersion: "garbage"))
-    XCTAssertFalse(BackendVersionGate.mayHaveSideEffect(since: "v3.2.0", backendVersion: "v3.1.9"))
-    XCTAssertTrue(BackendVersionGate.mayHaveSideEffect(since: "v3.2.0", backendVersion: "v3.2.0"))
+    XCTAssertTrue(BackendVersionGate.isAvailableForReading(since: "v3.2.6", backendVersion: "v3.2.6-1"))
+    XCTAssertFalse(BackendVersionGate.isAvailableForReading(since: "v3.2.6", backendVersion: "v3.2.5"))
+    XCTAssertFalse(BackendVersionGate.isAvailableForReading(since: "v3.2.6", backendVersion: nil), "新行为：读不出版本时不开放")
+    XCTAssertTrue(BackendVersionGate.mayHaveSideEffect(since: "v3.2.0", version: BackendVersion(nil)), "副作用：读不出版本时照常提示")
+    XCTAssertTrue(BackendVersionGate.mayHaveSideEffect(since: "v3.2.0", version: BackendVersion("garbage")))
+    XCTAssertFalse(BackendVersionGate.mayHaveSideEffect(since: "v3.2.0", version: BackendVersion("v3.1.9")))
+    XCTAssertTrue(BackendVersionGate.mayHaveSideEffect(since: "v3.2.0", version: BackendVersion("v3.2.0")))
   }
 
   func testServerEpisodeWithoutTMDBIDIsMatchedByNumbersAsUncertain() {

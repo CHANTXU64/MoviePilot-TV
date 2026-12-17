@@ -12,9 +12,10 @@ struct APIServiceSessionState: Equatable {
   let currentUser: Token?
   let imageNamespace: String
   var ownership = AccountOwnership()
+  var backendVersion: BackendVersion = .unknown
   /// 页面、导航栈和共享作用域的身份。
   var instanceID = UUID()
-  /// 换票时即使页面不变，也要丢弃旧凭据的认证结论、Cookie 和读取结果。
+  /// 同一实例换票后，旧凭据的认证结论和 Cookie 只属于原请求。
   var credentialID = UUID()
   var upgradingShelfFrom: String?
 
@@ -117,6 +118,8 @@ final class SessionManager: ObservableObject {
   }
 
   private(set) var candidate: UUID?
+  /// 并发续期和等待换票的写入共享同一任务。手动登录会取消它，旧操作不能跟随新登录。
+  private(set) var renewal: Task<Token, Error>?
 
   /// 先订阅当前实例，再在消费队列核对发送者，过滤已排队的旧通知。
   func notifications(_ name: Notification.Name, onMainQueue: Bool = false) -> AnyPublisher<Notification, Never> {
@@ -154,7 +157,7 @@ final class SessionManager: ObservableObject {
         next.currentUser?.userPermissions.fingerprint == session.currentUser?.userPermissions.fingerprint {
         next = APIServiceSessionState(
           baseURL: next.baseURL, token: token, currentUser: currentUser, imageNamespace: session.imageNamespace,
-          ownership: next.ownership, instanceID: session.instanceID)
+          ownership: next.ownership, backendVersion: session.backendVersion, instanceID: session.instanceID)
       }
       candidate = nil
       storedUsername = username
@@ -206,6 +209,28 @@ final class SessionManager: ObservableObject {
     fromLoginPage: Bool = false,
     renewing: Bool = false
   ) async throws -> Token {
+    if renewing {
+      if let renewal { return try await renewal.value }
+      let credential = session.credentialID
+      let task = Task {
+        guard session.credentialID == credential else { throw CancellationError() }
+        return try await performLogin(username: username, password: password, serverURL: serverURL,
+          fromLoginPage: fromLoginPage, renewing: true)
+      }
+      renewal = task
+      defer { if renewal == task { renewal = nil } }
+      return try await task.value
+    }
+    renewal?.cancel()
+    renewal = nil
+    return try await performLogin(username: username, password: password, serverURL: serverURL,
+      fromLoginPage: fromLoginPage, renewing: false)
+  }
+
+  private func performLogin(
+    username: String, password: String, serverURL: String?, fromLoginPage: Bool, renewing: Bool
+  ) async throws -> Token {
+    try Task.checkCancellation()
     let origin = current
     let credential = origin.session.credentialID
     let attempt = UUID()
@@ -213,7 +238,7 @@ final class SessionManager: ObservableObject {
     defer {
       if candidate == attempt {
         candidate = nil
-        if current === origin && session.ownership.pending { origin.resumeAccountWork() }
+        if current === origin && origin.needsVerification { origin.resumeAccountWork() }
       }
     }
     let result: APIServiceLoginResult
@@ -241,13 +266,16 @@ final class SessionManager: ObservableObject {
   func reloginStoredSession() async throws -> Token {
     guard let storedUsername, let storedPassword,
       !storedUsername.isEmpty, !storedPassword.isEmpty else { throw APIError.credentialsUnavailable }
+    let credential = session.credentialID
     do {
       return try await login(
         username: storedUsername, password: storedPassword, serverURL: session.baseURL, renewing: true)
     } catch APIError.credentialsRejected {
+      guard session.credentialID == credential else { throw CancellationError() }
       requireReauthentication(reason: .credentialsRejected)
       throw APIError.credentialsRejected
     } catch APIError.mfaUnsupported {
+      guard session.credentialID == credential else { throw CancellationError() }
       requireReauthentication(reason: .mfaUnsupported)
       throw APIError.mfaUnsupported
     }
@@ -258,6 +286,7 @@ final class SessionManager: ObservableObject {
     var state = session
     state.ownership.pending = true
     state.ownership.credentialRejected = true
+    state.backendVersion = state.backendVersion.pending
     // 撤销原凭据的认领资格，已经绑定目标账号的迁入保留到下次核实。
     state.ownership.migrationSource = nil
     publishSession {
@@ -267,6 +296,8 @@ final class SessionManager: ObservableObject {
   }
 
   func logout() {
+    renewal?.cancel()
+    renewal = nil
     clearStoredSession()
     loginDraft = nil
     store.clearLoginDraft()
@@ -283,6 +314,8 @@ final class SessionManager: ObservableObject {
 
   /// 凭据被拒或缺少凭据：清掉记录、把可预填的信息留给登录页，当前会话切到未登录。
   func requireReauthentication(reason: LoginDraftReason) {
+    renewal?.cancel()
+    renewal = nil
     let draft = LoginDraft(
       serverURL: session.baseURL,
       username: storedUsername ?? session.currentUser?.user_name ?? "",
@@ -336,6 +369,41 @@ final class SessionManager: ObservableObject {
       verifiedPermissions: user != nil, cookies: service.sessionCookies, source: .probe, check: check)
   }
 
+  /// 独立的基础设置刷新不证明用户或归属有效。只把核实过的版本写回同一份登录记录。
+  func acceptBaseSettings(
+    _ basic: GlobalSettings?, from service: APIService, credential: UUID, failure: VerificationFailure? = nil
+  ) throws {
+    guard current === service, session.credentialID == credential, candidate == nil,
+      session.ownership.credentialRejected != true else { throw CancellationError() }
+    let previous = session.backendVersion
+    var state = session
+    state.backendVersion = basic.map { BackendVersion($0.BACKEND_VERSION) }
+      ?? (failure == nil ? previous.pending : previous.afterRefreshFailure)
+    let minimum = OwnerEvidence.minimumBackendVersion
+    if state.canMaintainAccount, state.backendVersion.confirmed != nil {
+      if case .verified = state.ownership.lastConfirmed, !state.backendVersion.confirmedSupports(minimum) {
+        // 低版本已足以确认不支持归属，按正常核对流程关闭原分区。
+        try acceptProbe(from: service, credential: credential, user: nil,
+          check: AccountCheck(owner: .unavailable, settings: basic))
+        return
+      }
+      if state.ownership.lastConfirmed == .unsupported,
+        !previous.supportsReading(minimum), state.backendVersion.confirmedSupports(minimum) {
+        // 从旧版或未知版本恢复时，旧的“不支持”无法证明当前接口仍不可用。
+        state.ownership.pending = true
+      }
+    }
+    let recheckingOwner = state.ownership != session.ownership
+    if state.token != nil, recheckingOwner || state.backendVersion.readable != previous.readable {
+      persistSession(state, username: storedUsername, password: storedPassword)
+    }
+    if recheckingOwner {
+      publishSession { service.installBaseSettings(basic, state: state, failure: failure) }
+    } else {
+      service.installBaseSettings(basic, state: state, failure: failure)
+    }
+  }
+
   enum SessionUpdate { case login, renewal, probe }
 
   /// 本次登录的保存选择按服务器和用户编号延续。账号分区还要核实 owner，
@@ -385,7 +453,7 @@ final class SessionManager: ObservableObject {
   }
 
   /// 所有会话变化在这里提交。先确定实例和账号分区，再保存新状态，最后统一通知观察者。
-  /// 同实例换票时，观察者拿到新凭据就可能立即发请求，因此通知前必须先换好传输。
+  /// 同实例换票时，观察者拿到新凭据就可能立即发请求，因此通知前必须先装好凭据和对应协议。
   func replaceSession(
     baseURL rawBaseURL: String, token: String?, currentUser: Token?,
     username: String?, password: String?, persist: Bool,
@@ -401,8 +469,25 @@ final class SessionManager: ObservableObject {
       Logger.warning("[Session] 账号归属接口返回 \(status)，按服务器和用户编号区分账号")
     }
     let probe = source == .probe
+    // 有基础设置就以本轮结果为准。同一实例只探测用户时保留版本，换票或读取失败时改为待核实。
+    // 新实例没有本轮设置时不能继承旧实例的版本。
+    let version: BackendVersion
+    if let basic = check?.settings {
+      version = BackendVersion(basic.BACKEND_VERSION)
+    } else if transition.reusesInstance {
+      if probe && check?.publishesSettings != true {
+        version = session.backendVersion
+      } else if probe && check?.versionFailure != nil {
+        version = session.backendVersion.afterRefreshFailure
+      } else {
+        version = session.backendVersion.pending
+      }
+    } else {
+      version = .unknown
+    }
     // 首次核实功能权限时仍要升级旧登录记录。归属已核实也可能有上次未写完的本地迁移。
-    let unchangedProbe = probe && currentUser == session.currentUser && transition.ownership == session.ownership
+    let unchangedProbe = probe && session.backendVersion == version
+      && currentUser == session.currentUser && transition.ownership == session.ownership
       && (!verifiedPermissions || recordFormatVersion != nil)
     if unchangedProbe && (!session.canMaintainAccount || session.pendingTrialMigration == nil) {
       previous.applyCheck(check)
@@ -412,7 +497,7 @@ final class SessionManager: ObservableObject {
     var next = APIServiceSessionState(
       baseURL: normalizedURL, token: token, currentUser: currentUser,
       imageNamespace: reuse ? session.imageNamespace : UUID().uuidString,
-      ownership: transition.ownership, instanceID: reuse ? session.instanceID : UUID(),
+      ownership: transition.ownership, backendVersion: version, instanceID: reuse ? session.instanceID : UUID(),
       credentialID: reuse && probe ? session.credentialID : UUID(),
       upgradingShelfFrom: reuse ? session.upgradingShelfFrom : nil)
     if !reuse { candidate = nil }
@@ -466,13 +551,21 @@ final class SessionManager: ObservableObject {
     }
   }
 
-  func clearAccountData(_ account: AccountIdentity) {
-    EpisodeTrialStorage.clear(account, defaults: store.defaults)
-    if session.account == account { current.resetTrial() }
-    if let shelf = shelfStore {
-      do { try shelf.clearAccount(account.shelfKey) }
-      catch { Logger.warning("[Session] 无法清除该账号的主屏内容") }
+  /// 供移除账号时按归属清理本机数据。试看回滚失败时不撤销绑定，下一次核对可继续恢复。
+  func clearAccountData(_ account: AccountIdentity) throws {
+    var state = session
+    let affected = try EpisodeTrialStorage.clear(account, ownership: &state.ownership, defaults: store.defaults)
+    let reloadTrial = state.account.map { affected.contains($0.trialKey) } == true
+    if state.ownership != session.ownership {
+      persistSession(state, username: storedUsername, password: storedPassword)
+      publishSession {
+        current.install(state, cookies: current.sessionCookies, check: nil, probe: true)
+        if reloadTrial { current.resetTrial() }
+      }
+    } else if reloadTrial {
+      current.resetTrial()
     }
+    try shelfStore?.clearAccount(account.shelfKey)
   }
 
   // MARK: - 本机凭据保存
@@ -544,7 +637,8 @@ final class SessionManager: ObservableObject {
       username: username,
       password: password,
       imageNamespace: state.imageNamespace,
-      ownership: state.ownership
+      ownership: state.ownership,
+      lastConfirmedBackendVersion: state.backendVersion.readable?.description
     )
     loginDraft = nil
     if store.saveRecordInKeychain(record) {

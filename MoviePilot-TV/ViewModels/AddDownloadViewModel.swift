@@ -24,13 +24,6 @@ class AddDownloadViewModel: ObservableObject {
   /// 提交时所属的会话已经不是当前会话（换账号、登出重登、权限变化）时显示。
   nonisolated static let sessionChangedMessage = "登录状态或权限已变化，请重新添加下载。"
 
-  /// 已解析且不低于 v3.0.0 才弹确认；读不出版本、解析不了或更低版本都按原错误处理，
-  /// 不提示、不重发，旧版本用户看到的仍是改动前的「无法识别媒体信息」。
-  nonisolated static func supportsUnrecognizedConfirmation(backendVersion: String?) -> Bool {
-    BackendVersionGate.isAvailable(
-      since: unrecognizedConfirmationMinimumBackendVersion, backendVersion: backendVersion)
-  }
-
   // 高级选项。媒体类型只决定能否手填 ID，不进入请求；来源与 ID 优先沿用媒体自带的完整身份。
   @Published var mediaType = ""
   @Published private(set) var mediaSource: MediaSearchSource
@@ -215,7 +208,7 @@ class AddDownloadViewModel: ObservableObject {
       if success {
         onSuccess?()
       } else if allowsConfirmation, requiresConfirmation,
-        Self.supportsUnrecognizedConfirmation(backendVersion: apiService.settings?.BACKEND_VERSION)
+        apiService.backendVersion.supportsReading(Self.unrecognizedConfirmationMinimumBackendVersion)
       {
         // 识别失败但后端允许确认后继续：不当成错误显示，交给面板弹确认。
         Logger.warning("Add-download requires confirmation for unrecognized media")

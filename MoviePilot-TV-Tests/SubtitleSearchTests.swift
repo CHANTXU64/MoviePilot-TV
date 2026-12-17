@@ -1293,7 +1293,7 @@ final class SubtitleSearchTests: XCTestCase {
   func testShortcutAndPageResolveSameDefaultSites() async throws {
     let api = service()
     api.currentUserForTesting = Token(access_token: "subtitle-token", token_type: "bearer", super_user: FlexibleBool(true), permissions: nil, user_id: 880, user_name: "admin", avatar: nil)
-    api.settings = GlobalSettings(BACKEND_VERSION: "v3.3.4")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.4")
     let settings = try configureSiteDefaults(api: api)
     let filter = SiteFilterViewModel(apiService: api)
     await filter.loadSites()

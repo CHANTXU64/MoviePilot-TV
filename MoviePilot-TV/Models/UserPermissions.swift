@@ -164,7 +164,7 @@ struct Token: Codable, Equatable {
   }
 
   var missingRecommendedContentPermissions: [UserPermissionKey] {
-    let access = AccessPolicy(user: self)
+    let access = AccessPolicy(user: self, version: .unknown)
     var missing: [UserPermissionKey] = []
     if !access.canExplore { missing.append(.discovery) }
     if !access.canSearchResources { missing.append(.search) }

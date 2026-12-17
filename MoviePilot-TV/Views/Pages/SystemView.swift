@@ -627,6 +627,9 @@ struct SystemView: View {
               row("规则状态", value: "暂无自定义过滤规则")
                 .foregroundStyle(.secondary)
             }
+          } else if apiService.accessPolicy.ruleAccess == .pendingVersion {
+            row("规则状态", value: "服务器版本待核实，过滤规则暂不可用")
+              .foregroundStyle(.secondary)
           }
         }
       }
@@ -732,7 +735,7 @@ struct SystemView: View {
           }
           staticRow("服务器", viewModel.serverURL.isEmpty ? "未连接" : viewModel.serverURL)
           staticRow("登录用户", viewModel.username.isEmpty ? "未知" : viewModel.username)
-          staticRow("MoviePilot 版本", viewModel.backendVersion ?? "未知")
+          staticRow("MoviePilot 版本", viewModel.backendVersionText)
         }
       }
       .padding(.leading, 16)

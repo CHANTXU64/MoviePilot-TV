@@ -64,25 +64,25 @@ final class TransferHistoryViewModelTests: XCTestCase {
 
     XCTAssertFalse(viewModel.isAiRedoEnabled)
 
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{}"#.utf8)
     )
     XCTAssertFalse(viewModel.isAiRedoEnabled)
 
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":null}"#.utf8)
     )
     XCTAssertFalse(viewModel.isAiRedoEnabled)
 
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":false}"#.utf8)
     )
     XCTAssertFalse(viewModel.isAiRedoEnabled)
 
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1084,7 +1084,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
       token: accountA.access_token,
       currentUser: accountA
     )
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1315,7 +1315,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
     await TransferHistoryURLProtocol.stub.reset()
     service.baseURLForTesting = "http://transfer-history-tests.local"
     configureManageUser(service)
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1413,7 +1413,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
 
     service.baseURLForTesting = "http://transfer-history-tests.local"
     configureManageUser(service)
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1473,7 +1473,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
     let service = APIService.isolatedTestingInstance()
     service.baseURLForTesting = "http://transfer-history-tests.local"
     configureManageUser(service)
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self, from: Data(#"{"AI_AGENT_ENABLE":true,"BACKEND_VERSION":"v3.3.5"}"#.utf8))
     let stub = TransferHistoryURLProtocol.stub
     await stub.reset()
@@ -1505,7 +1505,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
     await TransferHistoryURLProtocol.stub.reset()
     service.baseURLForTesting = "http://transfer-history-tests.local"
     configureManageUser(service)
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1562,7 +1562,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
       token: accountA.access_token,
       currentUser: accountA
     )
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1639,7 +1639,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
       token: accountA.access_token,
       currentUser: accountA
     )
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1677,23 +1677,19 @@ final class TransferHistoryViewModelTests: XCTestCase {
       token: refreshedAccountA.access_token,
       currentUser: refreshedAccountA
     )
+    // 同账号续期保留已受理任务的终态。页面先结束整理动画，刷新列表后才发布业务错误。
+    let terminal = expectation(description: "换票后收到 AI 整理的最终结果")
+    let observation = viewModel.$errorMessage.compactMap { $0 }.first().sink { _ in terminal.fulfill() }
+    defer { observation.cancel() }
     await progressGate.open()
 
-    let deadline = Date().addingTimeInterval(2)
-    while viewModel.isAiRedoing, Date() < deadline {
-      try await Task.sleep(nanoseconds: 1_000_000)
-    }
+    await fulfillment(of: [terminal], timeout: 2)
+    XCTAssertEqual(viewModel.errorMessage, "AI 整理业务失败")
     XCTAssertFalse(viewModel.isAiRedoing)
     XCTAssertTrue(viewModel.aiRedoingIds.isEmpty)
-    XCTAssertNil(viewModel.errorMessage)
-    try await withTransferHistoryTimeout("refresh after final progress") {
-      while await TransferHistoryURLProtocol.stub.recordedHistoryRequestCounts().count < 2 {
-        if Task.isCancelled { return }
-        try? await Task.sleep(for: .milliseconds(10))
-      }
-    }
     let paths = await TransferHistoryURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0.hasSuffix("/ai-redo") }.count, 1)
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/single-progress") }.count, 1)
     XCTAssertTrue(paths.contains("/api/v1/system/setting/public/Storages"))
     let historyRequestCounts = await TransferHistoryURLProtocol.stub.recordedHistoryRequestCounts()
     XCTAssertEqual(historyRequestCounts, [100, 20])
@@ -1725,7 +1721,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
       token: accountA.access_token,
       currentUser: accountA
     )
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1865,7 +1861,7 @@ private struct TransferHistoryServiceSnapshot {
       token: token,
       currentUser: currentUser
     )
-    service.settings = settings
+    service.settingsForTesting = settings
 
     if let serverURLDefaults {
       UserDefaults.standard.set(serverURLDefaults, forKey: "serverURL")

@@ -18,11 +18,19 @@ class DownloadTaskViewModel: ObservableObject {
   @Published private(set) var downloadsPermissionDenied = false
   @Published var errorMessage: String?
 
+  @Published private(set) var downloadScopeNotice: String?
+
+  private static func scopeNotice(for apiService: APIService) -> String? {
+    guard apiService.backendVersion.lastConfirmedForCredential == nil, apiService.accessPolicy.downloads == .own else { return nil }
+    return "服务器版本待核实，暂时仅显示当前账号的下载任务。"
+  }
+
   var canOperateDownloads: Bool {
     !loadedClient.isEmpty && loadedClient == selectedClient
   }
 
   private let apiService: APIService
+  private var versionObservation: AnyCancellable?
   private var downloadLoadGeneration = 0
   private var presentationGeneration = 0
   private var isPresentationActive = true
@@ -34,6 +42,25 @@ class DownloadTaskViewModel: ObservableObject {
 
   init(apiService: APIService) {
     self.apiService = apiService
+    downloadScopeNotice = Self.scopeNotice(for: apiService)
+    var previous = apiService.accessPolicy
+    versionObservation = apiService.backendVersionChanges.sink { [weak self] _ in
+      guard let self else { return }
+      let policy = self.apiService.accessPolicy
+      let notice = Self.scopeNotice(for: self.apiService)
+      if downloadScopeNotice != notice { downloadScopeNotice = notice }
+      defer { previous = policy }
+      guard previous.downloads != policy.downloads
+        || previous.supportsDownloadPermissionState != policy.supportsDownloadPermissionState else { return }
+      downloadLoadGeneration += 1
+      downloads = []
+      loadedClient = ""
+      downloadsPermissionDenied = false
+      downloadsLoadFailedClient = nil
+      if isPresentationActive && hasLoadedClients && self.apiService.session.ownership.credentialRejected != true {
+        Task { [weak self] in await self?.loadDownloads() }
+      }
+    }
   }
 
   /// 当前选中的下载器还没拿到任务列表时（首次进入或刚切换下载器），列表区域显示什么。
@@ -256,7 +283,7 @@ class DownloadTaskViewModel: ObservableObject {
     _ action: (String, String) async throws -> (success: Bool, message: String?)
   ) async throws -> (success: Bool, message: String?) {
     let presentation = presentationGeneration
-    return try await apiService.withVerifiedMutation {
+    return try await apiService.withVerifiedMutation(requiring: .downloadScope) {
       guard isPresentationActive, presentation == presentationGeneration,
         canOperateDownloads, loadedClient == clientName, downloads.contains(where: { $0.hash == hash })
       else { throw CancellationError() }

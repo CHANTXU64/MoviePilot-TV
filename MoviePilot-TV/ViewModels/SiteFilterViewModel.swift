@@ -19,7 +19,7 @@ class SiteFilterViewModel: ObservableObject {
     get {
       guard let loaded, loaded.namespace == apiService.session.imageNamespace,
         loaded.source == apiService.accessPolicy.searchSiteSource else { return .unavailable }
-      return loaded.scope
+      return loaded.scope.limited(to: apiService.session)
     }
     set { loaded = (newValue, apiService.accessPolicy.searchSiteSource, apiService.session.imageNamespace) }
   }
@@ -31,9 +31,15 @@ class SiteFilterViewModel: ObservableObject {
   @Published private(set) var siteLoadError: String?
 
   private let apiService: APIService
+  private var versionObservation: AnyCancellable?
 
   init(apiService: APIService) {
     self.apiService = apiService
+    versionObservation = apiService.backendVersionChanges.sink { [weak self] _ in
+      guard let self, let loaded, loaded.source != self.apiService.accessPolicy.searchSiteSource else { return }
+      // 由可见页面观察来源变化并发起刷新，后台页面只撤下旧范围。
+      self.loaded = nil
+    }
   }
 
   func loadSites(onSuccess: ((SearchSiteScope) -> Void)? = nil) async {
@@ -56,7 +62,7 @@ class SiteFilterViewModel: ObservableObject {
       siteLoadError = nil
       siteScope = scope
       normalizeSelectedSites()
-      onSuccess?(scope)
+      onSuccess?(siteScope)
     } catch is CancellationError {
       if !apiService.accessPolicy.canSearchResources {
         clearLoadedSites()

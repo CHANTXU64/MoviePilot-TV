@@ -61,12 +61,14 @@ extension APIService {
   /// 还要再看本地列表或编辑器是否已变化。已核实的同一份凭据不增加请求。
   func withVerifiedSubscription<Result>(
     _ target: SubscriptionWriteTarget,
+    requiring requirement: MutationRequirement = .fixed, from version: BackendVersion? = nil,
     isCurrent: () throws -> Bool = { true },
     perform: (Int) async throws -> Result
   ) async throws -> Result? {
     try validateSessionSnapshot(target.snapshot)
-    let wasPending = !session.canMaintainAccount
-    return try await withVerifiedMutation {
+    let wasPending = !session.canMaintainAccount || sessionManager?.renewal != nil
+      || (requirement.requiresVersion(for: currentUser) && backendVersion.confirmed == nil)
+    return try await withVerifiedMutation(requiring: requirement, from: version) {
       guard accessPolicy.canSubscribe, try isCurrent() else { return nil }
       if wasPending || target.origin.verifiedCredential != session.credentialID {
         _ = try await recheckSubscription(target)
@@ -80,15 +82,28 @@ extension APIService {
     .serverMessage("订阅已变化或无法确认，请刷新后重新操作。")
   }
 
+  /// 仅对已按原记录或创建回执核实的这一步更新凭据。保留发起实例和版本要求，下一步仍须自行核对。
+  func withCheckedSubscriptionStep<Result>(
+    credential: UUID, _ action: @MainActor () async throws -> Result
+  ) async throws -> Result {
+    guard session.credentialID == credential else { throw OwnershipUnconfirmed.credentialChanged }
+    guard let original = SessionOperation.verifiedMutation, original.credentialID != credential else {
+      return try await action()
+    }
+    let step = VerifiedMutation(snapshot: original.snapshot, credentialID: credential,
+      version: original.version, requirement: original.requirement)
+    return try await SessionOperation.$verifiedMutation.withValue(step, operation: action)
+  }
+
   /// 分步写入之间也可能换票。读取只能确认本次核对使用的凭据，不能跨过又一次换票。
   func recheckSubscription(_ target: SubscriptionWriteTarget) async throws -> Subscribe {
     try validateSessionSnapshot(target.snapshot)
-    guard session.canMaintainAccount else { throw OwnershipUnconfirmed() }
+    guard session.canMaintainAccount else { throw OwnershipUnconfirmed.pending }
     guard accessPolicy.canSubscribe else { throw Self.subscriptionChanged }
     let credential = session.credentialID
     let row = try await fetchSubscriptionIfPresent(id: target.id)
     try validateSessionSnapshot(target.snapshot)
-    guard session.credentialID == credential, session.canMaintainAccount else { throw OwnershipUnconfirmed() }
+    guard session.credentialID == credential, session.canMaintainAccount else { throw OwnershipUnconfirmed.pending }
     guard let row, row.identity != nil, target.matches(row), accessPolicy.canSubscribe,
       try sessionScope.episodeTrial.checkedTrialState(of: row) == nil
     else { throw Self.subscriptionChanged }

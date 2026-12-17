@@ -25,8 +25,7 @@ struct ForkSubscribeSheet: View {
       header
 
       SheetRetryingMessage(
-        message: subscriptionHandler.forkErrorMessage
-          ?? subscriptionHandler.forkCapability.unavailableReason,
+        message: subscriptionHandler.forkErrorMessage,
         isBusy: isForking,
         retry: nil,
         spacingEdges: .top, spacing: 24

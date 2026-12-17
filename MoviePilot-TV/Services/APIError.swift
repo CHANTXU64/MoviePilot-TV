@@ -17,7 +17,7 @@ nonisolated enum APIError: Error {
   /// 本机没有保存可登录的用户名或密码，请求还没发出就失败。
   case credentialsUnavailable
   case unauthorized
-  /// 后端版本还没读到或解析不了，无法安全选择订阅写回或按媒体删除的请求形状。
+  /// 本轮尚未确认后端版本，只有历史版本也无法确定本次写入的协议、范围或副作用。
   case backendVersionUnavailable
   case unknown
 }
@@ -47,7 +47,7 @@ extension APIError: LocalizedError {
     case .unauthorized:
       return "登录已失效"
     case .backendVersionUnavailable:
-      return "正在读取后端版本，请稍后重试"
+      return "无法确认 MoviePilot 版本，这次操作没有执行。请检查服务器版本和网络连接。"
     case .unknown:
       return "未知错误"
     }
@@ -122,9 +122,12 @@ extension APIError {
   }
 
   static func failureText(_ error: Error?, fallback: String, prefix: String = "") -> String {
+    if let failure = error as? VerificationFailure { return prefix + failure.localizedDescription }
+    if let changed = error as? BackendChanged { return prefix + changed.localizedDescription }
     if let pending = error as? OwnershipUnconfirmed { return prefix + pending.localizedDescription }
     if let pending = error as? EpisodeTrialRecordsUnavailable { return prefix + pending.localizedDescription }
-    guard let error = error as? APIError, error.configurationFailure != nil else { return fallback }
-    return prefix + error.localizedDescription
+    guard let error = error as? APIError else { return fallback }
+    if case .backendVersionUnavailable = error { return prefix + error.localizedDescription }
+    return error.configurationFailure == nil ? fallback : prefix + error.localizedDescription
   }
 }

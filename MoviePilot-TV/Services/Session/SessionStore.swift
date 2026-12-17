@@ -16,9 +16,11 @@ struct StoredSessionRecord: Codable {
   let password: String?
   let imageNamespace: String
   var ownership: AccountOwnership?
+  /// 待核实时仍保存上次确认的版本号。恢复原账号时只作待核实值，无法确定账号时按未知处理。
+  var lastConfirmedBackendVersion: String?
 
   enum CodingKeys: String, CodingKey {
-    case formatVersion, revision, baseURL, token, currentUser, username, password, imageNamespace, ownership
+    case formatVersion, revision, baseURL, token, currentUser, username, password, imageNamespace, ownership, lastConfirmedBackendVersion
   }
 }
 
@@ -194,7 +196,8 @@ final class SessionStore {
         token: record.token,
         currentUser: restoredUser,
         imageNamespace: record.imageNamespace,
-        ownership: ownership
+        ownership: ownership,
+        backendVersion: profile == nil ? .unknown : BackendVersion(record.lastConfirmedBackendVersion).pending
       ),
       username: record.username,
       password: record.password,

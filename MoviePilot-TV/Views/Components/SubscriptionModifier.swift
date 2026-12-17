@@ -2,7 +2,6 @@ import SwiftUI
 
 struct MediaSubscriptionModifier: ViewModifier {
   @EnvironmentObject private var apiService: APIService
-  @Binding var sheetSubscribe: Subscribe?
   @Binding var tvSubscribeRequest: SubscribeSeasonRequest?
   @ObservedObject var handler: SubscriptionHandler
   @EnvironmentObject private var notificationManager: NotificationManager
@@ -19,13 +18,12 @@ struct MediaSubscriptionModifier: ViewModifier {
           subscriptionHandler: handler
         )
       }
-      .sheet(item: $sheetSubscribe) { subscribe in
+      .sheet(item: $handler.editorRequest) { request in
         SubscribeSheet(
           apiService: apiService,
-          subscribe: subscribe,
-          isNewSubscription: handler.sheetIsNewSubscription,
+          request: request,
           onSave: { saved in
-            handler.updatePreloadedSubscription(afterSaving: saved, requested: subscribe)
+            handler.updatePreloadedSubscription(afterSaving: saved, requested: request.subscribe)
           }
         )
       }
@@ -63,10 +61,6 @@ extension View {
   func mediaSubscriptionAlerts(using handler: SubscriptionHandler) -> some View {
     modifier(
       MediaSubscriptionModifier(
-        sheetSubscribe: Binding(
-          get: { handler.sheetSubscribe },
-          set: { handler.sheetSubscribe = $0 }
-        ),
         tvSubscribeRequest: Binding(
           get: { handler.tvSubscribeRequest },
           set: { handler.tvSubscribeRequest = $0 }

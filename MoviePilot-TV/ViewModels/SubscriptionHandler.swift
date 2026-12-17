@@ -6,14 +6,13 @@ class SubscriptionHandler: ObservableObject {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  @Published var sheetSubscribe: Subscribe?
-  @Published var sheetIsNewSubscription = false
+  @Published var editorRequest: SubscriptionEditorRequest?
   @Published var tvSubscribeRequest: SubscribeSeasonRequest?
   /// 打开另一个分享时清掉上一个分享的复用失败提示，免得新面板一打开就显示别人的错误。
   @Published var forkSheetRequest: SubscribeShare? {
     didSet {
       if forkSheetRequest?.id != oldValue?.id {
-        forkErrorMessage = nil
+        forkOperationError = nil
         activeForkOperation?.dismissed = true
       }
     }
@@ -23,16 +22,15 @@ class SubscriptionHandler: ObservableObject {
   @Published var notificationMessage = ""
   @Published var notificationType: NotificationType = .info
   @Published var notificationSerial = 0
-  @Published private(set) var forkErrorMessage: String?
+  @Published private var forkOperationError: String?
+  var forkErrorMessage: String? { forkCapability.unavailableReason ?? forkOperationError }
   @Published private(set) var unsubscribeConfirmationMessage: String?
 
   private let apiService: APIService
   private var cancellables = Set<AnyCancellable>()
 
   var forkCapability: BackendCapability {
-    BackendCapabilities.capability(
-      for: .forkSubscription,
-      backendVersion: apiService.settings?.BACKEND_VERSION)
+    BackendCapabilities.capability(for: .forkSubscription, version: apiService.backendVersion)
   }
   private let injectedMediaPreloader: MediaPreloader?
   /// 调用时解析当前会话的预载器，避免持有已拆除作用域里的旧实例。
@@ -62,7 +60,7 @@ class SubscriptionHandler: ObservableObject {
       .dropFirst()
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
-    apiService.$settings.sink { [weak self] _ in
+    apiService.backendVersionChanges.sink { [weak self] _ in
       self?.objectWillChange.send()
     }.store(in: &cancellables)
   }
@@ -135,9 +133,8 @@ class SubscriptionHandler: ObservableObject {
             )
           } else {
             guard apiService.isSessionUnchanged(from: snapshot) else { return }
-            // For directly subscribable non-TV media, show edit sheet
-            self.sheetIsNewSubscription = true
-            self.sheetSubscribe = mediaInfoToSubscribeRequest(item)
+            editorRequest = SubscriptionEditorRequest(
+              subscribe: mediaInfoToSubscribeRequest(item), origin: apiService.subscriptionOrigin, isNewSubscription: true)
           }
         } catch is CancellationError {
           return
@@ -185,12 +182,12 @@ class SubscriptionHandler: ObservableObject {
 
   func cancelPresentation() {
     dismissUnsubscribeConfirmation()
-    sheetSubscribe = nil
+    editorRequest = nil
     tvSubscribeRequest = nil
     forkSheetRequest = nil
     activeForkOperation?.dismissed = true
     pendingForkReceipt = nil
-    forkErrorMessage = nil
+    forkOperationError = nil
   }
 
   private func unsubscribe(_ item: MediaInfo, target: SubscriptionWriteTarget) async {
@@ -229,15 +226,12 @@ class SubscriptionHandler: ObservableObject {
       return receipt.subscriptionId
     }
 
-    if let reason = forkCapability.unavailableReason {
-      forkErrorMessage = reason
-      return nil
-    }
+    guard forkCapability.isAvailable else { return nil }
 
     guard activeForkOperation?.shareID != share.id else { return nil }
     let operation = ForkOperation(shareID: share.id)
     activeForkOperation = operation
-    forkErrorMessage = nil
+    forkOperationError = nil
     let snapshot = apiService.sessionSnapshot()
     defer {
       if activeForkOperation?.id == operation.id {
@@ -268,7 +262,7 @@ class SubscriptionHandler: ObservableObject {
       guard activeForkOperation == operation else { return nil }
       Logger.error("Failed to fork subscription: \(error)")
       let title = share.displayTitle ?? "该订阅"
-      forkErrorMessage = APIError.failureText(
+      forkOperationError = APIError.failureText(
         error, fallback: "暂时无法复用订阅《\(title)》，请稍后重试。", prefix: "复用订阅《\(title)》时")
       return nil
     }
@@ -289,7 +283,9 @@ class SubscriptionHandler: ObservableObject {
           throw CancellationError()
         }
       }
+      let origin = apiService.subscriptionOrigin
       let subscription = try await apiService.fetchSubscription(id: subId)
+      try apiService.validateSessionSnapshot(origin.snapshot)
       // GET 完成后，有收据的请求必须是仍未退休的当前操作，否则视为迟到的旧请求丢弃结果。
       if let receiptForThisRequest {
         guard let currentReceipt = pendingForkReceipt,
@@ -302,8 +298,7 @@ class SubscriptionHandler: ObservableObject {
         // 编辑器成功打开后操作完成；再次点击同一分享是新的合法 Fork。
         pendingForkReceipt = nil
       }
-      sheetIsNewSubscription = false
-      self.sheetSubscribe = subscription
+      editorRequest = SubscriptionEditorRequest(subscribe: subscription, origin: origin)
     } catch is CancellationError {
       // 迟到、退休或取消的请求直接终止，不影响当前收据。
       return

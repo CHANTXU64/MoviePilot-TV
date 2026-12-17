@@ -68,7 +68,7 @@ final class TopShelfManager: ObservableObject {
   private var sourceSessionID: String?
   /// 直接调用 `refreshNow()` 时也要读所属客户端的设置。换账号后旧客户端仍可能存活，
   /// 不能用它的后端版本或图片配置为新账号生成货架。
-  private var currentSessionSettings: GlobalSettings? { apiService.settings }
+  private var currentSessionSettings: GlobalSettings? { apiService.loadedSettings }
 
   init(
     manager: SessionManager,
@@ -136,6 +136,15 @@ final class TopShelfManager: ObservableObject {
         self.settingsObservation = self.apiService.$settings.dropFirst().sink { [weak self] settings in
           self?.handleSettingsChange(settings)
         }
+      }
+      if !initial, state.canMaintainAccount, self.isAvailableForCurrentBackend,
+        let settings = self.currentSessionSettings, let published = try? self.store?.loadState(),
+        published.selection == self.selection, self.isSelectionPermitted(in: state),
+        published.refreshConfiguration == self.refreshConfiguration(for: state, settings: settings)
+      {
+        // 只更新扩展下次请求用的凭据。配置、账号和选择没变，保留本次同步及其发布资格。
+        self.updateRefreshConfiguration(for: state)
+        return
       }
       self.handleSessionChange(state, scheduleRefresh: !initial || refreshImmediately)
     }.store(in: &cancellables)
@@ -211,7 +220,7 @@ final class TopShelfManager: ObservableObject {
     await SessionOperation.$isBackground.withValue(true) { await refresh(using: apiService) }
   }
 
-  private func refresh(using apiService: APIService) async {
+  private func refresh(using apiService: APIService, retryAfterRenewal: Bool = true) async {
     guard !Task.isCancelled, !isSynchronizationDeferred, apiService.session.canMaintainAccount else { return }
     let fetchRecommendations = self.fetchRecommendations ?? { [apiService] path in
         try await apiService.fetchRecommend(path: path, page: 1)
@@ -293,6 +302,7 @@ final class TopShelfManager: ObservableObject {
     }
 
     let expectedPublication = try? store.loadState()
+    let credential = apiService.session.credentialID
     status = .syncing
     do {
       let resources = try store.beginResourcePreparation()
@@ -419,8 +429,6 @@ final class TopShelfManager: ObservableObject {
       Logger.info(
         "[TopShelf] 主屏推荐已更新：来源「\(selection.title)」"
           + "（\(redactedEndpointForLogging(selection.shelfID))），\(snapshotItems.count) 张")
-    } catch is CancellationError {
-      return
     } catch {
       // 解码等下游步骤可能在会话或设置已变化后才以普通 Error 返回；失败回退同样
       // 必须受冻结作用域约束，不能把捕获的旧快照重新发布到已撤销的 canonical state。
@@ -429,6 +437,11 @@ final class TopShelfManager: ObservableObject {
           sessionSnapshot, sessionID: sessionID, selection: selection, revision: revision
         )) != nil
       else { return }
+      // 同账号续期不接管在途刷新。旧请求因换票中止时用新凭据重读一次，真正被取消的任务已由上方排除。
+      if error is CancellationError, retryAfterRenewal, credential != apiService.session.credentialID {
+        await refresh(using: apiService, retryAfterRenewal: false)
+        return
+      }
       status = .failed("顶层推荐更新失败")
       Logger.error("[TopShelf] Sync failed: \(error)")
     }
@@ -536,7 +549,7 @@ final class TopShelfManager: ObservableObject {
   }
 
   private func isSelectionPermitted(in state: APIServiceSessionState) -> Bool {
-    AccessPolicy(user: state.currentUser).canPublish(selection)
+    AccessPolicy(user: state.currentUser, version: state.backendVersion).canPublish(selection)
   }
 
   @discardableResult
@@ -651,6 +664,7 @@ final class TopShelfManager: ObservableObject {
       }
     if selection?.exploration != nil { return !Task.isCancelled }
     let snapshot = apiService.sessionSnapshot()
+    let credential = apiService.session.credentialID
     let revision = selectionRevision
     do {
       let sources = try await fetchSources()
@@ -669,10 +683,10 @@ final class TopShelfManager: ObservableObject {
         }
       }
       return true
-    } catch is CancellationError {
-      return false
     } catch {
-      guard !Task.isCancelled, !isSynchronizationDeferred,
+      // 换票使目录读取中止时仍可使用当前选择，后续卡片请求会取得新凭据。
+      guard !(error is CancellationError) || credential != apiService.session.credentialID,
+        !Task.isCancelled, !isSynchronizationDeferred,
         apiService.isSessionUnchanged(from: snapshot), apiService.session.canMaintainAccount, revision == selectionRevision
       else { return false }
       Logger.warning("[TopShelf] Recommendation sources unavailable: \(error)")

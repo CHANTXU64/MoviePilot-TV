@@ -8,47 +8,42 @@ struct SubscribeSheet: View {
   @State private var costlyToken = CostlyModalToken()
   @State private var isSaveAttemptInFlight = false
   @State private var showingIdentityResetConfirmation = false
+  @State private var saveVersion: BackendVersion = .unknown
 
   var onSave: ((Subscribe) -> Void)?
 
   init(
     apiService: APIService,
-    subscribe: Subscribe,
-    isNewSubscription: Bool = false,
-    origin: SubscriptionWriteTarget.Origin? = nil,
+    request: SubscriptionEditorRequest,
     onSave: ((Subscribe) -> Void)? = nil
   ) {
-    _viewModel = StateObject(
-      wrappedValue: SubscribeSheetViewModel(
-        subscribe: subscribe,
-        isNewSubscription: isNewSubscription, apiService: apiService, origin: origin
-      ))
+    _viewModel = StateObject(wrappedValue: SubscribeSheetViewModel(request: request, apiService: apiService))
     self.onSave = onSave
   }
 
   init(
     apiService: APIService,
     subscribe: Subscribe,
-    isNewSubscription: Bool = false,
-    onSave: @escaping () -> Void
+    isNewSubscription: Bool,
+    onSave: (() -> Void)? = nil
   ) {
-    _viewModel = StateObject(
-      wrappedValue: SubscribeSheetViewModel(
-        subscribe: subscribe,
-        isNewSubscription: isNewSubscription, apiService: apiService
-      ))
-    self.onSave = { _ in onSave() }
+    // 详情或分季页传入的是本地草稿，没有已核实的远端记录。
+    let request = SubscriptionEditorRequest(subscribe: subscribe,
+      origin: .init(snapshot: apiService.sessionSnapshot(), verifiedCredential: nil),
+      isNewSubscription: isNewSubscription)
+    self.init(apiService: apiService, request: request) { _ in onSave?() }
   }
 
   /// 新增和编辑都用 `SubscribePanel`：新增先是快速面板，编辑直接是大面板。
   var body: some View {
+    let confirmation = SubscribeIdentityResetConfirmation.text(for: saveVersion)
     SubscribePanel(
       viewModel: viewModel,
       isSaving: isSaveAttemptInFlight,
       onSubscribe: attemptSave
     )
     .alert(
-      SubscribeIdentityResetConfirmation.title,
+      confirmation.title,
       isPresented: $showingIdentityResetConfirmation
     ) {
       Button(SubscribeIdentityResetConfirmation.cancelButtonTitle, role: .cancel) {
@@ -59,7 +54,7 @@ struct SubscribeSheet: View {
         performSave()
       }
     } message: {
-      Text(SubscribeIdentityResetConfirmation.message)
+      Text(confirmation.message)
     }
     .episodeTrialNotice(
       isPresented: Binding(
@@ -101,6 +96,8 @@ struct SubscribeSheet: View {
 
   private func attemptSave() {
     guard !isSaveAttemptInFlight else { return }
+    // 弹窗文案和提交前复核共用点击时的版本，等待确认期间后台可能读到新版本。
+    saveVersion = viewModel.saveVersion
     if viewModel.willResetSubscriptionProgressOnSave {
       showingIdentityResetConfirmation = true
       return
@@ -112,7 +109,7 @@ struct SubscribeSheet: View {
     guard !isSaveAttemptInFlight else { return }
     isSaveAttemptInFlight = true
     Task {
-      if await viewModel.save(onSave: onSave), viewModel.errorMessage == nil {
+      if await viewModel.save(from: saveVersion, onSave: onSave), viewModel.errorMessage == nil {
         dismiss()
         return
       }

@@ -22,7 +22,7 @@ final class FeaturePermissionTests: XCTestCase {
     let api = APIService.isolatedTestingInstance()
     api.replaceSessionForTesting(
       baseURL: "https://permissions.local/\(mode)", token: token.access_token, currentUser: token)
-    api.settings = version.map { GlobalSettings(BACKEND_VERSION: $0) }
+    api.settingsForTesting = version.map { GlobalSettings(BACKEND_VERSION: $0) }
     return api
   }
 
@@ -43,7 +43,7 @@ final class FeaturePermissionTests: XCTestCase {
                     "subscribe.share":1,"plugin.demo":true,"future.key":false}}}
       """#
     let token = try JSONDecoder().decode(Token.self, from: Data(raw.utf8))
-    let policy = AccessPolicy(user: token)
+    let policy = AccessPolicy(user: token, version: .unknown)
     XCTAssertFalse(policy.canRecommend)
     XCTAssertTrue(policy.canExplore)
     XCTAssertFalse(policy.canSearchResources)
@@ -65,8 +65,8 @@ final class FeaturePermissionTests: XCTestCase {
       XCTAssertEqual(baseline, enabled.fingerprint, key.rawValue)
       XCTAssertNotEqual(baseline, disabled.fingerprint, key.rawValue)
       XCTAssertFalse(disabled.allows(key))
-      XCTAssertTrue(AccessPolicy(user: user([key.rawValue: false], admin: true)).allows(key))
-      XCTAssertFalse(AccessPolicy(user: user([key.rawValue: true], categories: [:])).allows(key))
+      XCTAssertTrue(AccessPolicy(user: user([key.rawValue: false], admin: true), version: .unknown).allows(key))
+      XCTAssertFalse(AccessPolicy(user: user([key.rawValue: true], categories: [:]), version: .unknown).allows(key))
     }
     XCTAssertEqual(baseline, user(["plugin.custom": false, "future": true]).userPermissions.fingerprint)
     XCTAssertNotEqual(baseline, user(admin: true).userPermissions.fingerprint)
@@ -108,7 +108,7 @@ final class FeaturePermissionTests: XCTestCase {
     let explore = ExploreViewModel(apiService: partial, sourcePolicy: .contentSettings)
     await explore.refreshSources()
     XCTAssertFalse(explore.availableSources.contains(.subscriptionShare))
-    let reversed = AccessPolicy(user: user(["manage.history": false]))
+    let reversed = AccessPolicy(user: user(["manage.history": false]), version: .unknown)
     XCTAssertTrue(reversed.canViewStatus)
     XCTAssertFalse(reversed.canTransfer(fromHistory: true))
     XCTAssertTrue(reversed.canTransfer(fromHistory: false))
@@ -207,28 +207,28 @@ final class FeaturePermissionTests: XCTestCase {
   }
 
   func testUnresolvedCancellationOnlyPointsToAnAccessibleSubscriptionList() {
-    let policy = AccessPolicy(user: user(["subscribe.movie": false]))
+    let policy = AccessPolicy(user: user(["subscribe.movie": false]), version: .unknown)
     let movie = MediaInfo(tmdb_id: 123, type: "电影")
     let unknown = MediaInfo(tmdb_id: 123, type: "未知")
     XCTAssertTrue(policy.canViewTVSubscriptions)
     XCTAssertTrue(SubscriptionCancelConfirmation.unresolvedMessage(for: movie, access: policy).contains("联系管理员"))
-    let full = AccessPolicy(user: user())
+    let full = AccessPolicy(user: user(), version: .unknown)
     XCTAssertTrue(SubscriptionCancelConfirmation.unresolvedMessage(for: movie, access: full).contains("订阅列表"))
     XCTAssertTrue(SubscriptionCancelConfirmation.unresolvedMessage(for: unknown, access: full).contains("联系管理员"))
   }
 
   func testVersionBoundaries() {
     for version in [nil, "dev", "v2.15.6", "v3.0.0", "v3.2.10", "v3.2.11", "v3.3.4", "v3.3.5", "v3.3.5-1"] {
-      let policy = AccessPolicy(user: user(), backendVersion: version)
+      let policy = AccessPolicy(user: user(), version: BackendVersion(version))
       XCTAssertEqual(policy.canReadRules, version?.hasPrefix("v3") == true)
       XCTAssertEqual(policy.downloads, ["v3.2.11", "v3.3.4", "v3.3.5", "v3.3.5-1"].contains(version) ? .all : .own)
       let fallback: AccessPolicy.SearchSiteSource = version == nil || version == "dev" ? .unverifiedSite : .legacySite
       XCTAssertEqual(policy.searchSiteSource, version?.hasPrefix("v3.3.5") == true ? .site : fallback)
     }
-    XCTAssertEqual(AccessPolicy(user: user(categories: [:])).downloads, .unavailable)
+    XCTAssertEqual(AccessPolicy(user: user(categories: [:]), version: .unknown).downloads, .unavailable)
     let member = user(categories: ["subscribe": true])
-    XCTAssertEqual(AccessPolicy(user: member, backendVersion: "v3.2.10").downloads, .unavailable)
-    let current = AccessPolicy(user: member, backendVersion: "v3.2.11")
+    XCTAssertEqual(AccessPolicy(user: member, version: BackendVersion("v3.2.10")).downloads, .unavailable)
+    let current = AccessPolicy(user: member, version: BackendVersion("v3.2.11"))
     XCTAssertEqual(current.downloads, .own)
     XCTAssertFalse(current.canManageDownloads)
   }
@@ -332,11 +332,11 @@ final class FeaturePermissionTests: XCTestCase {
     await refresh.value
     XCTAssertNotNil(filter.siteLoadError)
     XCTAssertEqual(filter.sitesString, "1,2")
-    api.settings = GlobalSettings(BACKEND_VERSION: "v3.3.4")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.4")
     XCTAssertNil(filter.sitesString)
     XCTAssertTrue(filter.availableSites.isEmpty)
     api.replaceSessionForTesting(baseURL: "https://permissions.local/other", token: "other", currentUser: user())
-    api.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
     XCTAssertNil(filter.sitesString)
   }
 
@@ -348,7 +348,7 @@ final class FeaturePermissionTests: XCTestCase {
     model.defaultSearchSites = [2, 3]
     await model.loadSites()
     XCTAssertEqual(model.availableSites.map(\.id), [1])
-    api.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
     await model.loadSites()
     XCTAssertEqual(model.availableSites.map(\.id), [1, 2])
     XCTAssertEqual(model.defaultSearchSites, [2, 3])
@@ -366,7 +366,7 @@ final class FeaturePermissionTests: XCTestCase {
     while !FeaturePermissionProtocol.waitingForResponse && ContinuousClock.now < deadline {
       try await Task.sleep(for: .milliseconds(10))
     }
-    api.settings = nil
+    api.settingsForTesting = nil
     try XCTUnwrap(FeaturePermissionProtocol.takePending()).finishSiteOptions()
     await refresh.value
     XCTAssertEqual(filter.siteScope.range, .subscription)
@@ -383,7 +383,7 @@ final class FeaturePermissionTests: XCTestCase {
     // 两个调用方等同一次 RSS 请求。第一个拿到结果后版本补齐，另一个不能给旧响应贴新来源。
     let publish: (SearchSiteScope) -> Void = { scope in
       results.append(scope.range)
-      if results.count == 1 { api.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5") }
+      if results.count == 1 { api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5") }
     }
     let initial = Task { await first.loadSites(onSuccess: publish) }
     defer { initial.cancel() }
@@ -410,7 +410,7 @@ final class FeaturePermissionTests: XCTestCase {
     while !FeaturePermissionProtocol.waitingForResponse && ContinuousClock.now < deadline {
       try await Task.sleep(for: .milliseconds(10))
     }
-    api.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
     try XCTUnwrap(FeaturePermissionProtocol.takePending()).finishRSS()
     await load.value
     XCTAssertEqual(filter.siteScope.range, .enabled)

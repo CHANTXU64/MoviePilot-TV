@@ -94,11 +94,11 @@ class SubscriptionsViewModel: ObservableObject {
 
   /// 补核期间列表可能已刷新，确认框里的编号必须仍指向同一条订阅。
   private func withSubscription<Result>(
-    _ subscribe: Subscribe, perform: (Int) async throws -> Result
+    _ subscribe: Subscribe, requiring requirement: MutationRequirement = .fixed, perform: (Int) async throws -> Result
   ) async throws -> Result? {
     guard apiService.accessPolicy.canSubscribe,
       let target = SubscriptionWriteTarget(subscribe, origin: subscriptionOrigin) else { return nil }
-    return try await apiService.withVerifiedSubscription(target, isCurrent: {
+    return try await apiService.withVerifiedSubscription(target, requiring: requirement, isCurrent: {
       guard let latest = (movieSubscriptions + tvSubscriptions).first(where: { $0.id == target.id })
       else { return false }
       return try target.matches(latest) && episodeTrials.checkedTrialState(of: latest) == nil
@@ -109,10 +109,10 @@ class SubscriptionsViewModel: ObservableObject {
   private typealias ActionResult = (success: Bool, message: String?)
 
   private func updateSubscription(
-    _ subscribe: Subscribe, perform: (Int) async throws -> ActionResult
+    _ subscribe: Subscribe, requiring requirement: MutationRequirement = .fixed, perform: (Int) async throws -> ActionResult
   ) async throws -> ActionResult {
     let snapshot = apiService.sessionSnapshot()
-    guard let result = try await withSubscription(subscribe, perform: perform) else { return (false, nil) }
+    guard let result = try await withSubscription(subscribe, requiring: requirement, perform: perform) else { return (false, nil) }
     try apiService.validateSessionSnapshot(snapshot)
     if result.success {
       await refreshSubscriptions(forceRefresh: true)
@@ -137,12 +137,12 @@ class SubscriptionsViewModel: ObservableObject {
   func resetSubscribe(subscribe: Subscribe) async throws -> (
     success: Bool, message: String?
   ) {
-    try await updateSubscription(subscribe, perform: apiService.resetSubscription)
+    try await updateSubscription(subscribe, requiring: .subscription, perform: apiService.resetSubscription)
   }
 
   /// 立即触发订阅搜索
   func searchSubscribe(subscribe: Subscribe) async throws -> Bool {
-    let result = try await updateSubscription(subscribe) { id in
+    let result = try await updateSubscription(subscribe, requiring: .subscription) { id in
       (try await apiService.searchSubscription(id: id), nil)
     }
     return result.success

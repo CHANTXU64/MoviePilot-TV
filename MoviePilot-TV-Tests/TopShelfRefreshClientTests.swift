@@ -535,7 +535,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
       permissions: ["discovery": true], user_id: 802, user_name: "test", avatar: nil)
     service.replaceSessionForTesting(
       baseURL: "http://shelf.local/mp", token: "test", currentUser: user)
-    service.settings = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
+    service.settingsForTesting = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
     let suiteName = "top-shelf-identity-\(UUID())"
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
     defer { defaults.removePersistentDomain(forName: suiteName) }

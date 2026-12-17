@@ -135,7 +135,7 @@ final class PlaybackServerPool {
 
   /// 同一份配置反复读取时保留身份。停用、删除后重新加入的同名服务器也不能接管旧请求。
   func catalog(in servers: [MediaServerConf]) -> PlaybackServerCatalog {
-    let user = scope.apiService?.currentOrStoredUserName
+    let user = scope.apiService?.currentUserName
     var next: [String: Target] = [:]
     var entries: [PlaybackServer] = []
     for configuration in servers {
@@ -194,7 +194,7 @@ final class PlaybackServerPool {
   ) async throws -> T {
     let first: PlaybackServerCatalog
     if let initial { first = initial } else { first = try await catalog() }
-    let user = scope.apiService?.currentOrStoredUserName
+    let user = scope.apiService?.currentUserName
     func attempt(_ catalog: PlaybackServerCatalog, recheckIDs: Bool = false) async throws -> T {
       try check(catalog)
       var decision = catalog
@@ -226,7 +226,7 @@ final class PlaybackServerPool {
         throw error
       }
       guard let fresh, fresh != first else { throw error }
-      guard user == scope.apiService?.currentOrStoredUserName else { throw CancellationError() }
+      guard user == scope.apiService?.currentUserName else { throw CancellationError() }
       // 原地址实际连接失败后主动重读配置仍允许换址恢复。并发改配和 401 换配置时要重新核对 ID。
       return try await attempt(fresh, recheckIDs: concurrentChange)
     }
@@ -248,7 +248,7 @@ final class PlaybackServerPool {
     guard let target = targets[server.name], target.server.identity == server.identity else {
       throw CatalogChange.superseded
     }
-    guard target.preferredUserName == scope.apiService?.currentOrStoredUserName else { throw CancellationError() }
+    guard target.preferredUserName == scope.apiService?.currentUserName else { throw CancellationError() }
     return target
   }
 

@@ -679,7 +679,8 @@ class SubscribeSeasonViewModel: ObservableObject {
     let sessionSnapshot = apiService.sessionSnapshot()
 
     do {
-      try await apiService.withVerifiedMutation {
+      // 按确认时的最大范围核对删除协议。刷新后可以收窄为按 ID 删除，不能扩大为整季删除。
+      try await apiService.withVerifiedMutation(requiring: confirmed.deletesWholeSeason ? .subscription : .fixed) {
         try await refreshSubscriptionSummaries(forceRefresh: true, checkingSeason: seasonNumber)
         guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
         guard let summary = seasonSubscriptions[seasonNumber] else {

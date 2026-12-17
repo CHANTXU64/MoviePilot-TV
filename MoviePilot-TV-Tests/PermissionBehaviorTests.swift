@@ -144,11 +144,11 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
         expectedSubscribed: false
       )
       try await permissionBehaviorWaitUntil("movie subscribe sheet opens") {
-        handler.sheetSubscribe != nil
+        handler.editorRequest != nil
       }
 
-      XCTAssertEqual(handler.sheetSubscribe?.name, "可订阅电影")
-      XCTAssertEqual(handler.sheetSubscribe?.type, "电影")
+      XCTAssertEqual(handler.editorRequest?.subscribe.name, "可订阅电影")
+      XCTAssertEqual(handler.editorRequest?.subscribe.type, "电影")
       let subscriptionLookupCount = await PermissionBehaviorURLProtocol.stub.requestCount(
         method: "GET",
         path: "/api/v1/subscribe/media/901"
@@ -174,10 +174,10 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
         expectedSubscribed: false
       )
       try await permissionBehaviorWaitUntil("unknown subscribe sheet opens") {
-        unknownHandler.sheetSubscribe != nil
+        unknownHandler.editorRequest != nil
       }
 
-      XCTAssertEqual(unknownHandler.sheetSubscribe?.type, "未知")
+      XCTAssertEqual(unknownHandler.editorRequest?.subscribe.type, "未知")
       XCTAssertNil(unknownHandler.tvSubscribeRequest)
       let unknownLookupCount = await PermissionBehaviorURLProtocol.stub.requestCount(
         method: "GET",
@@ -197,7 +197,7 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
       )
       try await Task.sleep(nanoseconds: 100_000_000)
 
-      XCTAssertNil(collectionHandler.sheetSubscribe)
+      XCTAssertNil(collectionHandler.editorRequest)
       XCTAssertNil(collectionHandler.tvSubscribeRequest)
       let collectionLookupCount = await PermissionBehaviorURLProtocol.stub.requestCount(
         method: "GET",
@@ -232,8 +232,8 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
       XCTAssertEqual(forkedId, 7001)
       XCTAssertNil(handler.forkErrorMessage)
       XCTAssertEqual(handler.notificationSerial, 0)
-      XCTAssertEqual(handler.sheetSubscribe?.id, 7001)
-      XCTAssertEqual(handler.sheetSubscribe?.name, "订阅")
+      XCTAssertEqual(handler.editorRequest?.subscribe.id, 7001)
+      XCTAssertEqual(handler.editorRequest?.subscribe.name, "订阅")
       let forkRequestCount = await PermissionBehaviorURLProtocol.stub.requestCount(
         method: "POST",
         path: "/api/v1/subscribe/fork"
@@ -264,7 +264,7 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
         token: accountA.access_token,
         currentUser: accountA
       )
-      service.settings = GlobalSettings(BACKEND_VERSION: "v3.0.10-1")
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.0.10-1")
       let handler = SubscriptionHandler(apiService: service)
       let forkResult = await handler.fork(share: try PermissionBehaviorFixtures.subscribeShare())
       let forkedId = try XCTUnwrap(forkResult)
@@ -285,7 +285,7 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
       )
       await handler.fetchSubscriptionAndShowEditor(subId: forkedId)
 
-      XCTAssertNil(handler.sheetSubscribe)
+      XCTAssertNil(handler.editorRequest)
       let fetchRequestCount = await PermissionBehaviorURLProtocol.stub.requestCount(
         method: "GET",
         path: "/api/v1/subscribe/7001"
@@ -468,7 +468,7 @@ final class PermissionDirectGuardTests: XCTestCase {
       )
       try await Task.sleep(nanoseconds: 100_000_000)
 
-      XCTAssertNil(handler.sheetSubscribe)
+      XCTAssertNil(handler.editorRequest)
       XCTAssertNil(handler.tvSubscribeRequest)
       let subscriptionLookupCount = await PermissionBehaviorURLProtocol.stub.requestCount(
         method: "GET",
@@ -487,7 +487,7 @@ final class PermissionDirectGuardTests: XCTestCase {
       await handler.fetchSubscriptionAndShowEditor(subId: 7001)
 
       XCTAssertNil(forkedId)
-      XCTAssertNil(handler.sheetSubscribe)
+      XCTAssertNil(handler.editorRequest)
       let forkRequestCount = await PermissionBehaviorURLProtocol.stub.requestCount(
         method: "POST",
         path: "/api/v1/subscribe/fork"
@@ -663,7 +663,7 @@ private func configurePermissionBehaviorUser(
     user_name: "permission-behavior",
     avatar: nil
   )
-  service.settings = GlobalSettings(BACKEND_VERSION: "v3.0.10-1")
+  service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.0.10-1")
 }
 
 @MainActor

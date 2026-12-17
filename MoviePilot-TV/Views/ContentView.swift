@@ -267,7 +267,7 @@ struct MainContentView: View {
       checkTask = Task {
         try? await Task.sleep(for: .seconds(5))
         guard !Task.isCancelled, allowsRequests else { return }
-        apiService.validateTokenSilently()
+        apiService.validateTokenSilently(.tabChange)
       }
     }
     .onChange(of: scenePhase) { _, phase in

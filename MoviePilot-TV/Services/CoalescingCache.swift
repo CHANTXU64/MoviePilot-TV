@@ -77,6 +77,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
 
   private struct Entry {
     let value: Value
+    let generation: UInt64
     var expiresAt: Date
     /// 这个值自己的有效期。有 `ttlForValue` 时可能和缓存的默认 `ttl` 不同，续期必须按它算。
     let lifetime: TimeInterval
@@ -127,10 +128,13 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   ) async throws -> Value {
     activeCallers[key, default: 0] += 1
     defer { endCall(for: key) }
-    var startsNewLoad = forceRefresh
+    var firstLookup = true
     while true {
       try validate()
-      if !startsNewLoad, let cached = cachedValue(for: key), acceptsCachedValue(cached) {
+      // 换票后普通读取仍可命中旧缓存。被失效的在途请求只能接收新代的值或加入新代加载。
+      let startsNewLoad = firstLookup && forceRefresh
+      if !startsNewLoad, firstLookup || entries[key]?.generation == generation,
+        let cached = cachedValue(for: key), acceptsCachedValue(cached) {
         return cached
       }
 
@@ -140,7 +144,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       } else {
         flight = startFlight(for: key, load: load)
       }
-      startsNewLoad = false
+      firstLookup = false
 
       var result = try await awaitResult(of: flight)
       while let successor = flight.successor {
@@ -170,8 +174,13 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
 
   /// 推进代际并清空缓存。用于会话切换或会改变结果的 mutation 之后。
   func invalidateAll() {
-    generation &+= 1
     entries.removeAll()
+    invalidateInFlight()
+  }
+
+  /// 保留已完成的值，只让仍在等待旧结果的调用者重新加载。
+  func invalidateInFlight() {
+    generation &+= 1
     latestFlights.removeAll()
   }
 
@@ -298,6 +307,6 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       entries.removeValue(forKey: evictedKey)
     }
     entries[key] = Entry(
-      value: value, expiresAt: now().addingTimeInterval(lifetime), lifetime: lifetime)
+      value: value, generation: generation, expiresAt: now().addingTimeInterval(lifetime), lifetime: lifetime)
   }
 }

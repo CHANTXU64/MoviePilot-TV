@@ -31,12 +31,12 @@ final class EpisodeTrialFilterProvisioner {
   /// 补齐试看默认规则。失败时不抛错：部分写入会在下次调用时按幂等补齐。
   func ensure() async -> Outcome {
     guard api.canRequestSuperUserEndpoints,
-      EpisodeTrialAvailability.supports(backendVersion: api.settings?.BACKEND_VERSION)
+      api.backendVersion.confirmedSupports(EpisodeTrialAvailability.minimumBackendVersion)
     else {
       return .skipped
     }
     do {
-      return try await api.withVerifiedMutation { try await provision() }
+      return try await api.withVerifiedMutation(requiring: .episodeTrial) { try await provision() }
     } catch is CancellationError {
       return .skipped
     } catch {

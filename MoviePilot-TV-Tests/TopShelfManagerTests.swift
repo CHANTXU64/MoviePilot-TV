@@ -722,7 +722,7 @@ final class TopShelfManagerTests: XCTestCase {
     XCTAssertEqual(notifications, 1)
     XCTAssertEqual(manager.status, .failed("无法清除旧的顶层推荐"))
 
-    service.settings = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
+    service.settingsForTesting = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
     await Task.yield()
     await Task.yield()
 
@@ -747,7 +747,7 @@ final class TopShelfManagerTests: XCTestCase {
     let fixture = try ManagerFixture()
     defer { fixture.cleanup() }
     let service = makeService(userID: 812)
-    service.settings = nil
+    service.settingsForTesting = nil
     var requests = 0
     let published = expectation(description: "配置就绪后发布")
     let manager = TopShelfManager(
@@ -771,7 +771,7 @@ final class TopShelfManagerTests: XCTestCase {
     await manager.refreshNow()
     XCTAssertEqual(requests, 0)
     XCTAssertEqual(manager.status, .waitingForConfiguration)
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self, from: Data("{\"GLOBAL_IMAGE_CACHE\":true}".utf8)
     )
     await fulfillment(of: [published], timeout: 3)
@@ -892,7 +892,7 @@ final class TopShelfManagerTests: XCTestCase {
     let fixture = try ManagerFixture()
     defer { fixture.cleanup() }
     let service = makeService(userID: 820)
-    service.settings = nil
+    service.settingsForTesting = nil
     var storedTokens: [String] = []
     let prepared = expectation(description: "首次配置加载后发布")
     let manager = TopShelfManager(
@@ -910,7 +910,7 @@ final class TopShelfManagerTests: XCTestCase {
       },
       notifyChange: { if (try? fixture.store.loadState()?.snapshot) != nil { prepared.fulfill() } })
     manager.start(refreshImmediately: false)
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self, from: Data(#"{"GLOBAL_IMAGE_CACHE":true}"#.utf8))
     await fulfillment(of: [prepared], timeout: 2)
     let configuration = try XCTUnwrap(fixture.store.loadState()?.refreshConfiguration)
@@ -926,7 +926,7 @@ final class TopShelfManagerTests: XCTestCase {
     let fixture = try ManagerFixture()
     defer { fixture.cleanup() }
     let service = makeService(userID: 821)
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(
         #"{"GLOBAL_IMAGE_CACHE":true,"BANGUMI_IMAGE_DOMAIN":"https://old-images.local"}"#.utf8))
@@ -1018,11 +1018,11 @@ final class TopShelfManagerTests: XCTestCase {
       })
     manager.start()
     await gate.waitUntilStarted()
-    service.settings = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
+    service.settingsForTesting = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
     await gate.release([item, second])
     await fulfillment(of: [ready], timeout: 3)
     let previous = try fixture.store.loadState()
-    service.settings = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
+    service.settingsForTesting = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
     manager.setSynchronizationDeferred(true)
     manager.setSynchronizationDeferred(false)
     await fulfillment(of: [duplicate], timeout: 0.15)
@@ -1038,7 +1038,7 @@ final class TopShelfManagerTests: XCTestCase {
       let file = fixture.store.stateFileURL.deletingLastPathComponent().appendingPathComponent(path)
       try FileManager.default.removeItem(at: file)
       XCTAssertNotNil(fixture.store.presentation(at: Date()), "仍有可展示卡片也必须修复缺失资源")
-      service.settings = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
+      service.settingsForTesting = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
       await fulfillment(of: [try XCTUnwrap(repaired)], timeout: 3)
       let snapshot = try XCTUnwrap(fixture.store.loadState()?.snapshot)
       XCTAssertTrue(fixture.store.hasPreparedResources(for: snapshot))
@@ -1077,7 +1077,7 @@ final class TopShelfManagerTests: XCTestCase {
     fail = true
     let settings = try JSONDecoder().decode(
       GlobalSettings.self, from: Data(#"{"GLOBAL_IMAGE_CACHE":true}"#.utf8))
-    service.settings = settings
+    service.settingsForTesting = settings
     await manager?.refreshNow()
     XCTAssertEqual(try fixture.store.loadState()?.refreshConfiguration?.useImageCache, true)
     XCTAssertEqual(
@@ -1087,7 +1087,7 @@ final class TopShelfManagerTests: XCTestCase {
     restored = true
     manager = makeManager()
     manager?.start(refreshImmediately: false)
-    service.settings = settings
+    service.settingsForTesting = settings
     await fulfillment(of: [ready], timeout: 3)
     XCTAssertEqual(
       try fixture.store.loadState()?.snapshot?.refreshConfiguration?.useImageCache, true)
@@ -1097,7 +1097,7 @@ final class TopShelfManagerTests: XCTestCase {
     let fixture = try ManagerFixture()
     defer { fixture.cleanup() }
     let service = makeService(userID: 860)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v2.15.6")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
     let manager = TopShelfManager(
       manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] },
@@ -1123,7 +1123,7 @@ final class TopShelfManagerTests: XCTestCase {
     let fixture = try ManagerFixture()
     defer { fixture.cleanup() }
     let service = makeService(userID: 861)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v2.15.6")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
     let manager = TopShelfManager(
       manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] },
@@ -1142,11 +1142,11 @@ final class TopShelfManagerTests: XCTestCase {
 
     // @Published 在 willSet 阶段发值，回调里 apiService.settings 还是旧值；
     // 必须直接用新设置判断，否则 v2→v3 会提前返回，货架入口一直隐藏。
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     XCTAssertTrue(manager.isAvailableForCurrentBackend)
 
     // 反向切换同样要立即生效，并清掉旧货架的可用状态。
-    service.settings = GlobalSettings(BACKEND_VERSION: "v2.15.6")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
     XCTAssertFalse(manager.isAvailableForCurrentBackend)
     XCTAssertEqual(manager.status, .unavailable)
   }
@@ -1155,7 +1155,7 @@ final class TopShelfManagerTests: XCTestCase {
     let fixture = try ManagerFixture()
     defer { fixture.cleanup() }
     let service = makeService(userID: 863)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v2.15.6")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
     let manager = TopShelfManager(
       manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
       fetchSources: { [] },
@@ -1186,7 +1186,7 @@ final class TopShelfManagerTests: XCTestCase {
       token: user.access_token,
       currentUser: user
     )
-    service.settings = try! JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
+    service.settingsForTesting = try! JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
     return service
   }
 

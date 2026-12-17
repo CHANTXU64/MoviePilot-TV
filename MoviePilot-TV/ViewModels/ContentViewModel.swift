@@ -130,7 +130,7 @@ class ContentViewModel: ObservableObject {
             isLoggedIn: session.token != nil,
             currentSessionID: session.imageNamespace,
             currentAccountKey: session.account?.shelfKey,
-            canViewDetails: AccessPolicy(user: session.currentUser).canViewDetails,
+            canViewDetails: AccessPolicy(user: session.currentUser, version: session.backendVersion).canViewDetails,
             visibleTabs: Self.visibleTabs(for: session.currentUser)
           )
           if decision.disposition == .discard {
@@ -251,7 +251,7 @@ class ContentViewModel: ObservableObject {
       isLoggedIn: isLoggedIn,
       currentSessionID: apiService.session.imageNamespace,
       currentAccountKey: apiService.session.account?.shelfKey,
-      canViewDetails: AccessPolicy(user: currentUser).canViewDetails,
+      canViewDetails: AccessPolicy(user: currentUser, version: apiService.backendVersion).canViewDetails,
       visibleTabs: visibleTabs
     )
   }
@@ -548,7 +548,7 @@ class ContentViewModel: ObservableObject {
 
   static func visibleTabs(for token: Token?) -> [Tab] {
     var tabs: [Tab] = [.home]
-    let access = AccessPolicy(user: token)
+    let access = AccessPolicy(user: token, version: .unknown)
     if access.canViewSubscriptions { tabs.append(.subscriptions) }
     if access.canRecommend { tabs.append(.recommend) }
     if access.canExplore { tabs.append(.explore) }
@@ -610,7 +610,7 @@ class ContentViewModel: ObservableObject {
     }
 
     do {
-      let settings = try await apiService.fetchSettings()
+      let settings = try await apiService.fetchSettings(reusingStartup: checkBackendVersion)
       guard apiService.isValid, currentBackendVersionCheckKey() == checkKey else { return }
       // 试看可用时在后台补齐默认过滤规则，试看本身不等它。
       apiService.sessionScope.episodeTrial.setUpFilterRulesIfAvailable()

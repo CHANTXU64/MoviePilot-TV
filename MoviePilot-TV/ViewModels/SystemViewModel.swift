@@ -321,7 +321,21 @@ class SystemViewModel: ObservableObject {
   // MARK: - 系统信息
   @Published var serverURL: String = ""
   @Published var username: String = ""
-  @Published var backendVersion: String? = nil
+  @Published private var versionInfo: (value: String?, environmentCredential: UUID?) = (nil, nil)
+  /// 管理员读取的环境版本只用于展示，不代替基础设置对写入协议的确认。
+  var backendVersion: String? {
+    get { versionInfo.value }
+    set { versionInfo = (newValue, nil) }
+  }
+
+  var backendVersionText: String {
+    guard let backendVersion else { return "未知" }
+    if case .provisional = apiService.backendVersion,
+      versionInfo.environmentCredential != apiService.session.credentialID {
+      return backendVersion + "（上次确认）"
+    }
+    return backendVersion
+  }
   private let apiService: APIService
   private let appUpdateService: AppUpdateService
   private let manifestService: CompatibilityManifestService
@@ -711,11 +725,15 @@ class SystemViewModel: ObservableObject {
 
     // 留在设置页时切后台升级 MoviePilot 再回来，全局设置会被刷新；状态行跟着它走，不能停在旧版本。
     // 成功读到设置但版本字段为空时也要清空：这与“没有版本号时不显示”一致；读取失败沿用旧值，不下发空设置。
+    apiService.ruleAccessChanges.filter { $0 != .available }.sink { [weak self] _ in
+      self?.customFilterRules = []
+      self?.rulesLoadFailed = false
+    }.store(in: &cancellables)
     apiService.$settings
       .sink { [weak self] settings in
         guard let self else { return }
         let version = normalizedBackendVersion(settings?.BACKEND_VERSION)
-        guard backendVersion != version else { return }
+        guard backendVersion != version || versionInfo.environmentCredential != nil else { return }
         backendVersion = version
       }
       .store(in: &cancellables)
@@ -826,6 +844,7 @@ class SystemViewModel: ObservableObject {
   /// 从后端加载系统环境和用户信息
   func loadSystemInfo() async {
     let sessionSnapshot = apiService.sessionSnapshot()
+    let credential = apiService.session.credentialID
     self.serverURL = apiService.baseURL
     self.username = apiService.currentUser?.user_name ?? "未知"
     let cachedBackendVersion = normalizedBackendVersion(apiService.settings?.BACKEND_VERSION)
@@ -834,9 +853,10 @@ class SystemViewModel: ObservableObject {
     if apiService.isLoggedIn && apiService.canRequestSuperUserEndpoints {
       do {
         let env = try await apiService.fetchSystemEnv()
-        guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
+        guard apiService.isSessionUnchanged(from: sessionSnapshot),
+          apiService.session.credentialID == credential else { return }
         if let envVersion = normalizedBackendVersion(env.VERSION) {
-          self.backendVersion = envVersion
+          versionInfo = (envVersion, credential)
           return
         }
       } catch {
@@ -844,7 +864,8 @@ class SystemViewModel: ObservableObject {
       }
     }
 
-    guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
+    guard apiService.isSessionUnchanged(from: sessionSnapshot),
+      apiService.session.credentialID == credential else { return }
     do {
       let settings = try await apiService.fetchSettings()
       guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
@@ -870,7 +891,7 @@ class SystemViewModel: ObservableObject {
   func loadSites() async {
     await siteFilter.loadSites { [self] scope in
       // 只用刚刚返回的完整配置清理偏好，刷新失败时保留的列表只供展示和搜索。
-      guard scope.range == .all, apiService.session.canMaintainAccount else { return }
+      guard scope.range == .all else { return }
       let resource = scope.normalized(defaultSearchSites)
       let subtitle = scope.normalized(defaultSubtitleSearchSites)
       if resource != defaultSearchSites { defaultSearchSites = resource }
@@ -894,6 +915,7 @@ class SystemViewModel: ObservableObject {
     }
     do {
       let rules = try await apiService.fetchCustomFilterRules()
+      guard apiService.isValid, apiService.accessPolicy.canReadRules, !Task.isCancelled else { return }
       customFilterRules = rules
       rulesLoadFailed = false
       Logger.info("[SystemViewModel] 加载到 \(customFilterRules.count) 个自定义过滤规则")

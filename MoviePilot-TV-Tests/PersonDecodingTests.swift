@@ -326,7 +326,7 @@ final class PersonDecodingTests: XCTestCase {
     defer { snapshot.restore(to: service) }
 
     service.baseURLForTesting = "http://moviepilot.local"
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"TMDB_IMAGE_DOMAIN":"tmdb-images.local"}"#.utf8)
     )
@@ -469,7 +469,7 @@ final class PersonDecodingTests: XCTestCase {
     let snapshot = PersonDecodingServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"TMDB_IMAGE_DOMAIN":"tmdb-images.local"}"#.utf8)
     )
@@ -608,7 +608,7 @@ private struct PersonDecodingServiceSnapshot {
 
   func restore(to service: APIService) {
     service.baseURLForTesting = baseURL
-    service.settings = settings
+    service.settingsForTesting = settings
     service.useImageCache = useImageCache
   }
 }
