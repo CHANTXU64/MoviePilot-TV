@@ -563,7 +563,8 @@ class MediaPreloadTask: ObservableObject {
 
   /// 同账号换票可能打断旧详情读取。父任务取消和实例失效由加载循环提前拦截。
   nonisolated static func canRetryDetail(after error: Error) -> Bool {
-    error is CancellationError || (error as? APIError)?.canRetryRead == true
+    if let failure = error as? AuthenticationRecoveryFailure { return failure.canRetryRead }
+    return error is CancellationError || (error as? APIError)?.canRetryRead == true
   }
 
   nonisolated static func detailFailureReason(for error: Error) -> String? {

@@ -409,6 +409,26 @@ struct SystemSessionServiceSnapshot {
   }
 }
 
+extension URLRequest {
+  /// URLSession 可能把正文转换为一次性流。替身收到请求时立即读取，避免等到断言时流已关闭。
+  nonisolated func readBodyForTesting() -> Data? {
+    if let body = httpBody {
+      return body
+    }
+    guard let stream = httpBodyStream else { return nil }
+    stream.open()
+    defer { stream.close() }
+    var data = Data()
+    var buffer = [UInt8](repeating: 0, count: 4096)
+    while true {
+      let count = stream.read(&buffer, maxLength: buffer.count)
+      if count <= 0 { break }
+      data.append(buffer, count: count)
+    }
+    return data.isEmpty ? nil : data
+  }
+}
+
 actor SessionRefreshURLProtocolStub {
   func readCachePolicy(for path: String) -> URLRequest.CachePolicy? {
     requests.last { $0.httpMethod == "GET" && $0.url?.path == "/api/v1" + path }?.cachePolicy
@@ -430,6 +450,7 @@ actor SessionRefreshURLProtocolStub {
   }
 
   private var requests: [URLRequest] = []
+  private(set) var missingSeasonQueryBodies: [Data] = []
   private var responses: [String: (Int, Data, [String: String])] = [:]
   private var heldPath: String?
   private var heldMethod: String?
@@ -448,8 +469,8 @@ actor SessionRefreshURLProtocolStub {
     heldMethod = method
   }
 
-  func resumeHeld() {
-    heldPath = nil
+  func resumeHeld(holdingNext path: String? = nil) {
+    heldPath = path.map { "/api/v1" + $0 }
     heldMethod = nil
     release?.resume()
     release = nil
@@ -474,6 +495,7 @@ actor SessionRefreshURLProtocolStub {
 
   func reset() {
     requests.removeAll()
+    missingSeasonQueryBodies.removeAll()
     responses.removeAll()
     resumeHeld()
     loginFailureStatusCode = nil
@@ -595,6 +617,9 @@ actor SessionRefreshURLProtocolStub {
       throw URLError(.badURL)
     }
 
+    if url.path == "/api/v1/mediaserver/notexists", let body = request.readBodyForTesting() {
+      missingSeasonQueryBodies.append(body)
+    }
     let isLogin = url.path == "/api/v1/login/access-token"
     if isLogin, holdLoginResponses {
       await withCheckedContinuation { continuation in
@@ -665,6 +690,8 @@ actor SessionRefreshURLProtocolStub {
       data =
         #"{"id":1,"name":"token-only-user","email":null,"is_active":true,"is_superuser":false,"avatar":null,"is_otp":false,"permissions":{"discovery":true,"search":true,"subscribe":false,"manage":false},"settings":{}}"#
         .data(using: .utf8)!
+    } else if url.path == "/api/v1/search/title/stream", statusCode == 200 {
+      data = Data("data: {\"type\":\"done\",\"text\":\"恢复后的搜索\"}\n\n".utf8)
     } else if url.path == "/api/v1/dashboard/storage" {
       data = #"{"total_storage":100,"used_storage":40}"#.data(using: .utf8)!
     } else if url.path == "/api/v1/system/global" {

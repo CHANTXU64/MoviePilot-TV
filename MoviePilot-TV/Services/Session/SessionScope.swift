@@ -212,8 +212,9 @@ final class SessionScope {
     subscriptionSnapshotCache.invalidateAll()
   }
 
-  /// 未完成的订阅和映射查询还会决定后续操作目标，换票后重新取得结果，已核实的值继续复用。
+  /// 订阅和映射决定操作目标，站点范围取决于当前凭据。换票后只重建未完成的读取。
   func credentialChanged() {
+    searchableSites.invalidateInFlight()
     subscriptionSnapshotCache.invalidateInFlight()
     subscriptionStatusCache.invalidateInFlight()
     mediaMappingCache.invalidateInFlight()

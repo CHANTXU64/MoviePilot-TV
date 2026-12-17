@@ -77,18 +77,22 @@ final class MPImageWarmer {
     }
   }
 
-  @discardableResult
-  func warm(
-    _ url: URL,
-    baseURL: String,
-    imageCacheEnabled: Bool
-  ) async -> Handle? {
-    guard imageCacheEnabled, let key = Self.warmKey(for: url, baseURL: baseURL) else { return nil }
-    return warm(url, key: key, apiService: nil)
-  }
+  #if TESTING
+    @discardableResult
+    func warm(
+      _ url: URL,
+      baseURL: String,
+      imageCacheEnabled: Bool
+    ) async -> Handle? {
+      guard imageCacheEnabled, let key = Self.warmKey(for: url, baseURL: baseURL) else { return nil }
+      return warm(url, key: key, apiService: nil)
+    }
+  #endif
 
   private func warm(_ url: URL, key urlKey: String, apiService: APIService?) -> Handle? {
-    guard !isTornDown else { return nil }
+    guard !isTornDown, !Task.isCancelled else { return nil }
+    // 预热不等待也不启动登录恢复。下一次页面下载仍由所属实例按需取凭据。
+    if let apiService, !apiService.isValid || apiService.session.ownership.credentialRejected == true { return nil }
     if isRecentlyWarmed(urlKey) {
       Logger.debug("[MPImageWarmer] 已缓存，跳过：\(url.path)")
       return nil

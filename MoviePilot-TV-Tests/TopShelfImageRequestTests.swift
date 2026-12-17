@@ -66,6 +66,26 @@ final class TopShelfImageRequestTests: XCTestCase {
     XCTAssertEqual(final.value(forHTTPHeaderField: "Cookie"), "poster=granted")
   }
 
+  func testDeniedImageAfterLeavingMPAndReturningNeverStartsRecovery() async throws {
+    let service = makeService()
+    let url = try XCTUnwrap(URL(string: "https://image-test.local/api/v1/system/cache/image?case=leave-and-return"))
+    do {
+      _ = try await service.fetchTopShelfImageResource(at: url)
+      XCTFail()
+    } catch TopShelfImageError.httpStatus(401) {}
+    do {
+      _ = try await KingfisherManager.shared.retrieveImage(
+        with: service.imageSource(for: url), options: service.imageOptions(for: url))
+      XCTFail()
+    } catch KingfisherError.responseError(.invalidHTTPStatusCode(let response)) {
+      XCTAssertEqual(response.statusCode, 401)
+    }
+    let final = try XCTUnwrap(TopShelfImageURLProtocol.receivedRequest(named: "returned"))
+    XCTAssertNil(final.value(forHTTPHeaderField: "Authorization"))
+    XCTAssertNil(final.value(forHTTPHeaderField: "Cookie"))
+    XCTAssertNil(TopShelfImageURLProtocol.receivedRequest(named: "probe"))
+  }
+
   func testProtectedRedirectToThirdPartyStripsCredentialsAtFinalReceiver() async throws {
     let service = makeService()
     _ = try await service.fetchRecommend(path: "seed-cookie")
@@ -269,6 +289,11 @@ private final class TopShelfImageURLProtocol: URLProtocol, @unchecked Sendable {
     let item = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
       .first(where: { $0.name == "case" })?.value
     switch item {
+    case "leave-and-return":
+      redirect(to: URL(string: "https://third-image.local/return")!)
+    case "returned":
+      record("returned")
+      respond(statusCode: 401, headers: [:], data: Data())
     case "cdn-cookie":
       redirect(to: URL(string: "https://third-image.local/grant")!, cookie: "mp=private; Path=/")
     case "redirect-third":
@@ -309,6 +334,11 @@ private final class TopShelfImageURLProtocol: URLProtocol, @unchecked Sendable {
         )
       case ("public-image.local", "/valid-image"):
         imageResponse()
+      case ("image-test.local", "/api/v1/user/current"):
+        record("probe")
+        respond(statusCode: 503, headers: [:], data: Data())
+      case ("third-image.local", "/return"):
+        redirect(to: URL(string: "https://image-test.local/api/v1/system/cache/image?case=returned")!)
       case ("third-image.local", "/grant"):
         record("cdn-grant")
         redirect(to: URL(string: "https://third-image.local/private/poster")!,

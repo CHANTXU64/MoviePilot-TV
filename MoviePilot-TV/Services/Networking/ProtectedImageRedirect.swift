@@ -7,13 +7,17 @@ import Kingfisher
 /// 如果每个调用各建一个 tracker，离开受保护边界的历史会随被选中的回调丢失。这里把 tracker 按底层下载任务保存，
 /// 同一任务的所有回调共用一份历史；任务释放后由下一次查找或取 handler 时清掉。
 nonisolated final class ProtectedImageRedirectCoordinator: @unchecked Sendable {
-  private final class Entry {
+  final class Entry {
     weak var downloadTask: AnyObject?
     let tracker: ImageRedirectDelegate
 
-    init(downloadTask: AnyObject, tracker: ImageRedirectDelegate) {
+    let credential: (ResourceCookieVault, ResourceCookieVault.Request)?
+
+    init(downloadTask: AnyObject, tracker: ImageRedirectDelegate,
+      credential: (ResourceCookieVault, ResourceCookieVault.Request)? = nil) {
       self.downloadTask = downloadTask
       self.tracker = tracker
+      self.credential = credential
     }
   }
 
@@ -22,25 +26,37 @@ nonisolated final class ProtectedImageRedirectCoordinator: @unchecked Sendable {
   private let lock = NSLock()
   private var entries: [ObjectIdentifier: Entry] = [:]
 
+  #if TESTING
+    private var bindings = 0
+    var bindingsForTesting: Int { lock.withLock { bindings } }
+  #endif
+
   init(baseURL: String, cookieHeader: @escaping @Sendable (URL) -> String?) {
     self.baseURL = baseURL
     self.cookieHeader = cookieHeader
   }
 
   /// 每次加载取一个 handler；所有 handler 共用按底层下载任务区分的历史。
-  func handler() -> ProtectedImageRedirectHandler {
+  func handler(background: Bool = false) -> ProtectedImageRedirectHandler {
     pruneReleasedTasks()
-    return ProtectedImageRedirectHandler(coordinator: self)
+    return ProtectedImageRedirectHandler(coordinator: self, background: background)
   }
 
   /// 同一 URL 的后来者可能替换跳转回调。第一次启动时就把凭据绑定到底层任务。
-  func bind(_ task: AnyObject, vault: ResourceCookieVault) {
+  func bind(
+    _ task: AnyObject, vault: ResourceCookieVault, resource: ResourceCookieVault.Request
+  ) -> Entry {
     lock.withLock {
+      #if TESTING
+        bindings += 1
+      #endif
       let key = ObjectIdentifier(task)
-      guard entries[key]?.downloadTask !== task else { return }
+      if let entry = entries[key], entry.downloadTask === task { return entry }
       let tracker = ImageRedirectDelegate(
         startedProtected: true, baseURL: baseURL, cookieHeader: { vault.cookieHeader(for: $0) })
-      entries[key] = Entry(downloadTask: task, tracker: tracker)
+      let entry = Entry(downloadTask: task, tracker: tracker, credential: (vault, resource))
+      entries[key] = entry
+      return entry
     }
   }
 
@@ -74,7 +90,6 @@ nonisolated final class ProtectedImageRedirectCoordinator: @unchecked Sendable {
 
 nonisolated struct ProtectedImageRequestModifier: ImageDownloadRequestModifier {
   let vault: ResourceCookieVault
-  let coordinator: ProtectedImageRedirectCoordinator
 
   func modified(for request: URLRequest) -> URLRequest? {
     var request = request
@@ -83,17 +98,99 @@ nonisolated struct ProtectedImageRequestModifier: ImageDownloadRequestModifier {
     }
     return request
   }
+}
+
+/// 每个订阅者绑定到底层任务实际使用的凭据和跳转链，即使它加入时已经换票。
+private nonisolated final class BoundImageRequest: ImageDownloadRequestModifier, @unchecked Sendable {
+  let vault: ResourceCookieVault
+  let resource: ResourceCookieVault.Request
+  let coordinator: ProtectedImageRedirectCoordinator
+  private let lock = NSLock()
+  private var entry: ProtectedImageRedirectCoordinator.Entry?
+
+  init(url: URL, vault: ResourceCookieVault, coordinator: ProtectedImageRedirectCoordinator) {
+    self.vault = vault
+    self.resource = vault.request(for: url)
+    self.coordinator = coordinator
+  }
+
+  func modified(for request: URLRequest) -> URLRequest? {
+    guard !vault.isRevoked else { return nil }
+    var request = request
+    request.setValue(resource.header, forHTTPHeaderField: "Cookie")
+    return request
+  }
 
   var onDownloadTaskStarted: (@Sendable (DownloadTask?) -> Void)? {
-    { download in
-      if let task = download?.sessionTask { coordinator.bind(task, vault: vault) }
+    { [self] download in
+      guard let task = download?.sessionTask else { return }
+      let bound = coordinator.bind(task, vault: vault, resource: resource)
+      lock.withLock { entry = bound }
     }
+  }
+
+  func rejection(_ error: Error) -> MPRequestRejection? {
+    guard case KingfisherError.responseError(.invalidHTTPStatusCode(let response)) = error,
+      [401, 403].contains(response.statusCode), let bound = lock.withLock({ entry }),
+      bound.tracker.isProtectedResponse(response), let (vault, resource) = bound.credential else { return nil }
+    return MPRequestRejection(status: response.statusCode, failure: error, vault: vault, resource: resource)
+  }
+}
+
+/// 把下载、等待恢复和重发绑在同一份可取消的 DownloadTask 上。Kingfisher 仍负责合并、解码和缓存。
+nonisolated final class ProtectedImageDownloader: ImageDownloader, @unchecked Sendable {
+  @MainActor weak var service: APIService?
+
+  override func downloadImage(
+    with url: URL, options: KingfisherParsedOptionsInfo,
+    completionHandler: (@Sendable (Result<ImageLoadingResult, KingfisherError>) -> Void)? = nil
+  ) -> DownloadTask {
+    // 内层 async downloadImage 也经过这个入口，已绑定单次请求的 modifier 直接交给 Kingfisher。
+    if options.requestModifier is BoundImageRequest {
+      return super.downloadImage(with: url, options: options, completionHandler: completionHandler)
+    }
+    let work = Task { @MainActor in
+      let result: Result<ImageLoadingResult, KingfisherError>
+      do {
+        guard let service = self.service, service.isProtectedImageURL(url) else { throw CancellationError() }
+        let background = (options.redirectHandler as? ProtectedImageRedirectHandler)?.background
+          ?? SessionOperation.isBackground
+        let loaded = try await SessionOperation.$isBackground.withValue(background) {
+          try await service.performMPRequest(authentication: .resourceCookie) {
+            let bound = BoundImageRequest(
+              url: url, vault: service.requestCookieVault, coordinator: service.imageRedirectCoordinator)
+            var attempt = options
+            attempt.requestModifier = bound
+            do {
+              return try await self.downloadImage(with: url, options: attempt)
+            } catch {
+              if let rejection = bound.rejection(error) { throw rejection }
+              throw error
+            }
+          }
+        }
+        try Task.checkCancellation()
+        guard service.isValid else { throw CancellationError() }
+        result = .success(loaded)
+      } catch let error as KingfisherError {
+        result = .failure(error)
+      } catch is CancellationError {
+        result = .failure(.requestError(reason: .asyncTaskContextCancelled))
+      } catch {
+        result = .failure(.responseError(reason: .URLSessionError(error: error)))
+      }
+      options.callbackQueue.execute { completionHandler?(result) }
+    }
+    // 页面通过返回的句柄取消整个任务。Kingfisher 的 cancelAll() 只取消底层下载，
+    // 会话拆除时 APIService.invalidate() 还会终止认证等待并阻止旧实例重发。
+    return DownloadTask(cancelling: work)
   }
 }
 
 /// 挂给 Kingfisher 的受保护图片跳转处理：状态按底层下载任务共享。
 nonisolated struct ProtectedImageRedirectHandler: ImageDownloadRedirectHandler {
   let coordinator: ProtectedImageRedirectCoordinator
+  let background: Bool
 
   func handleHTTPRedirection(
     for task: SessionDataTask,

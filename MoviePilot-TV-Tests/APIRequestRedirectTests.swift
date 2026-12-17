@@ -1282,6 +1282,15 @@ final class APIRequestRedirectTests: XCTestCase {
       XCTAssertEqual(APIError.failureText(error, fallback: "读取失败", prefix: "查询失败，"),
         "查询失败，" + error.localizedDescription)
     }
+    do {
+      _ = try await api.fetchCollection(collectionId: 7, page: 1, title: "合集")
+      XCTFail("换票失败时不能继续读取合集")
+    } catch let failure as AuthenticationRecoveryFailure {
+      XCTAssertNotNil((failure.underlying as? APIError)?.configurationFailure)
+      XCTAssertFalse(failure.canRetryRead)
+      XCTAssertEqual(APIError.failureText(failure, fallback: "读取失败", prefix: "查询失败，"),
+        "查询失败，" + failure.localizedDescription)
+    }
     let paths = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").map { $0.url?.path }
     XCTAssertEqual(paths, ["/api/v1/login/access-token"])
   }

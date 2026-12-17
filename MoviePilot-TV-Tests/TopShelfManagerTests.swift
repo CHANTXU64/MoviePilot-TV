@@ -385,6 +385,30 @@ final class TopShelfManagerTests: XCTestCase {
     XCTAssertEqual(UserDefaults.standard.data(forKey: "sessionMarker.v2"), savedMarker)
   }
 
+  func testResourceRejectionAfterOnePreparedCardKeepsExistingBatch() async throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let service = makeService(userID: 801)
+    let first = media(id: 1, title: "第一部", poster: "https://images.local/1.jpg")
+    let second = media(id: 2, title: "第二部", poster: "https://images.local/2.jpg")
+    var downloads = 0
+    let manager = TopShelfManager(
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
+      fetchSources: { [] }, fetchRecommendations: { _ in [first, second] }, fetchDetail: { $0 },
+      fetchImage: { _ in
+        downloads += 1
+        if downloads == 4 { throw TopShelfImageError.authenticationRejected(401) }
+        return TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif")
+      }, notifyChange: {})
+    await manager.refreshNow()
+    let published = try XCTUnwrap(fixture.store.loadState()?.snapshot)
+    XCTAssertEqual(published.items.count, 2)
+    await manager.refreshNow()
+    XCTAssertEqual(downloads, 4)
+    XCTAssertEqual(manager.status, .failed("顶层推荐更新失败"))
+    XCTAssertEqual(try fixture.store.loadState()?.snapshot, published)
+  }
+
   func testPartialImageFailurePublishesOnlyDisplayableItems() async throws {
     let fixture = try ManagerFixture()
     defer { fixture.cleanup() }

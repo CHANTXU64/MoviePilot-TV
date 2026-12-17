@@ -14432,16 +14432,24 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path == "/api/v1/system/env" }.count, 1)
   }
 
+  func testRejectedTransferLookupUsesRecordFromOneReplayAfterTokenRefresh() async throws {
+    try await checkTransferLookupDuringRenewal(.recovered)
+  }
+
   func testRejectedChildLookupDoesNotReportEpisodeMissingAfterTokenRefresh() async throws {
-    try await checkInterruptedTransferLookup(cancelLookup: false)
+    try await checkTransferLookupDuringRenewal(.rejectedAgain)
   }
 
   func testCancelledLookupDoesNotReportEpisodeMissingAfterTokenRefresh() async throws {
-    try await checkInterruptedTransferLookup(cancelLookup: true)
+    try await checkTransferLookupDuringRenewal(.cancelled)
   }
 
-  private func checkInterruptedTransferLookup(cancelLookup: Bool) async throws {
-    configureLibraryWithoutEpisodeIDs(Self.embyEpisode("unnumbered", season: 2, episode: 3, tmdb: nil))
+  private enum TransferLookupOutcome { case recovered, rejectedAgain, cancelled }
+
+  private func checkTransferLookupDuringRenewal(_ outcome: TransferLookupOutcome) async throws {
+    // 成功时只能靠重发拿到的整理记录匹配。再次被拒时还有服务器上的季集号可供判断。
+    configureLibraryWithoutEpisodeIDs(outcome == .recovered
+      ? Self.unnumberedFile : Self.embyEpisode("unnumbered", season: 2, episode: 3, tmdb: nil))
     let service = makeSessionOwnedPlaybackService()
     let coordinator = service.sessionScope.playbackCoordinator
     let episode = try groupEpisode(0)
@@ -14450,7 +14458,7 @@ extension PlaybackCoordinatorTests {
     PlaybackURLProtocol.stub.configure {
       $0.transferHistoryPages["长风渡*|1"] = #"{"list":[],"total":0}"#
       $0.transferHistoryGate = gate
-      $0.transferHistoryStatus = cancelLookup ? 200 : 401
+      $0.transferHistoryStatus = outcome == .cancelled ? 200 : 401
     }
     var refreshes = [Int]()
     let subscription = coordinator.episodeIndexRefreshes.sink { refreshes.append($0) }
@@ -14461,13 +14469,36 @@ extension PlaybackCoordinatorTests {
     try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/history/transfer" } }
     replacePlaybackAccount(on: service, switchingUser: false)
     XCTAssertTrue(coordinator === service.sessionScope.playbackCoordinator)
-    if cancelLookup { lookup.cancel() }
+    if outcome == .cancelled { lookup.cancel() }
+    PlaybackURLProtocol.stub.configure {
+      $0.transferHistoryGate = nil
+      if outcome == .recovered {
+        $0.transferHistoryStatus = 200
+        $0.transferHistoryPages["长风渡*|1"] = Self.transferPage([Self.transferRecord(mediaID: "100")], total: 1)
+      }
+    }
     gate.signal()
 
     let result = await lookup.value
-    XCTAssertNil(result, "旧凭据的子查询被拒或用户取消均不能解释为媒体服务器上没有这一集")
-    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/login/access-token" })
-    XCTAssertTrue(refreshes.isEmpty)
+    let requests = PlaybackURLProtocol.stub.requests()
+    XCTAssertFalse(requests.contains { ["/api/v1/login/access-token", "/api/v1/user/current"].contains($0.url.path) })
+    if outcome == .cancelled {
+      XCTAssertNil(result, "用户取消不能解释为媒体服务器上没有这一集")
+      XCTAssertTrue(refreshes.isEmpty)
+      return
+    }
+    let history = requests.filter { $0.url.path == "/api/v1/history/transfer" }
+    XCTAssertEqual(history.map { $0.headers["Authorization"] }, ["Bearer mp-token", "Bearer refreshed-token"])
+    XCTAssertEqual(transferHistoryQueries(), ["长风渡*|1", "长风渡*|1"])
+    XCTAssertEqual(refreshes, [context.tmdbID])
+    if outcome == .recovered {
+      XCTAssertEqual(result?.availability, [.playable(server: "emby")])
+    } else {
+      guard case .uncertain(let server, _)? = result?.availability.first else {
+        return XCTFail("整理记录再次被拒时应保留季集号匹配，不能误报缺集或确认可播")
+      }
+      XCTAssertEqual(server, "emby")
+    }
   }
 
   private func makeSessionOwnedPlaybackService() -> APIService {

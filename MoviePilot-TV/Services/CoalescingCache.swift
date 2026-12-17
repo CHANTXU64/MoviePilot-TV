@@ -98,6 +98,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     forceRefresh: Bool = false,
     acceptsCachedValue: (Value) -> Bool = { _ in true },
     validate: () throws -> Void,
+    onInvalidatedFailure: (Error) -> Void = { _ in },
     load: @escaping @MainActor () async throws -> Value
   ) async throws -> Value {
     activeCallers[key, default: 0] += 1
@@ -139,7 +140,11 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
           // 加载期间缓存已失效：调用方仍有效（例如只是 mutation 失效）时按新代际重读；
           // 调用方已失效（例如会话在加载内部被刷新）时，原业务错误照常交给它。
           let callerIsStillValid = (try? validate()) != nil
-          if callerIsStillValid { continue }
+          if callerIsStillValid {
+            // 每个等待者都接收共享加载的失败原因，任一等待者都可能先发起下一代加载。
+            onInvalidatedFailure(error)
+            continue
+          }
         }
         throw error
       }

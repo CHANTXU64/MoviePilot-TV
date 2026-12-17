@@ -81,6 +81,9 @@ final class SSEStreamTests: XCTestCase {
   func testForbiddenSearchIsPermissionFailureOnlyOnV3() async throws {
     for version in [nil, "v2.15.6", "v3.0.0", "v3.3.5"] {
       let service = makeService()
+      let user = Token(access_token: "sse-test-token", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: ["search": true], user_id: 1, user_name: "viewer", avatar: nil)
+      service.replaceSessionForTesting(baseURL: service.baseURL, token: user.access_token, currentUser: user)
       service.settingsForTesting = version.map { GlobalSettings(BACKEND_VERSION: $0) }
       do {
         for try await _ in service.searchTitleStream(keyword: "denied", sites: nil) {}
@@ -318,6 +321,8 @@ private final class SSEStreamURLProtocol: URLProtocol {
       cookieHeader: request.value(forHTTPHeaderField: "Cookie")
     )
     switch scenario {
+    case "current":
+      body = #"{"id":1,"name":"viewer","is_superuser":false,"permissions":{"search":true}}"#
     case "open-timeout", "storage":
       client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
       return

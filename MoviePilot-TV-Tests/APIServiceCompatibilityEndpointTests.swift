@@ -2149,26 +2149,9 @@ private actor CompatibilityEndpointURLProtocolStub {
     requests.last(where: { $0.url?.path.hasSuffix(suffix) == true })?.url?.query
   }
 
-  private func bodyData(from request: URLRequest) -> Data? {
-    if let body = request.httpBody {
-      return body
-    }
-    guard let stream = request.httpBodyStream else { return nil }
-    stream.open()
-    defer { stream.close() }
-    var data = Data()
-    var buffer = [UInt8](repeating: 0, count: 4096)
-    while true {
-      let count = stream.read(&buffer, maxLength: buffer.count)
-      if count <= 0 { break }
-      data.append(buffer, count: count)
-    }
-    return data.isEmpty ? nil : data
-  }
-
   func response(for request: URLRequest) async throws -> (HTTPURLResponse, Data) {
     requests.append(request)
-    requestBodies.append(bodyData(from: request))
+    requestBodies.append(request.readBodyForTesting())
     guard let url = request.url else {
       throw URLError(.badURL)
     }
