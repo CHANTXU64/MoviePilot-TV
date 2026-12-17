@@ -1101,7 +1101,7 @@ final class APIRequestRedirectTests: XCTestCase {
         XCTFail("不应把 3xx 当作写入回执")
       } catch let error as APIError {
         XCTAssertEqual(error.configurationFailure, code == 304 ? nil : .unknown)
-        XCTAssertEqual(error.isUnconfirmedWrite, code != 304)
+        XCTAssertEqual(error.isUnconfirmedWriteRedirect, code != 304)
       }
     }
   }

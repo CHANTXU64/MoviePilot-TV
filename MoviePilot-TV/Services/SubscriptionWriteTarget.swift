@@ -79,7 +79,7 @@ extension APIService {
   }
 
   private static var subscriptionChanged: APIError {
-    .serverMessage("订阅已变化或无法确认，请刷新后重新操作。")
+    .requestRejected("订阅已变化或无法确认，请刷新后重新操作。")
   }
 
   /// 仅对已按原记录或创建回执核实的这一步更新凭据。保留发起实例和版本要求，下一步仍须自行核对。

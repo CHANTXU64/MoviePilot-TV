@@ -702,6 +702,16 @@ final class SystemSessionBehaviorTests: XCTestCase {
   }
 
   /// 失败原因要短到能放进一行，且区分「值得重试」和「该去登录」两类。
+  func testWriteFailureSeparatesLocalChecksFromMissingReceipts() {
+    for error: APIError in [.requestRejected("订阅已变化"), .invalidURL, .credentialsUnavailable, .backendVersionUnavailable] {
+      XCTAssertEqual(APIError.WriteFailure(error), .notSent)
+    }
+    for error: APIError in [.networkError(URLError(.timedOut)), .invalidResponse("缺少回执"), .unknown] {
+      XCTAssertEqual(APIError.WriteFailure(error), .unknown)
+    }
+    XCTAssertEqual(APIError.WriteFailure(APIError.serverMessage("500: 保存失败")), .businessFailure)
+  }
+
   func testRefreshFailureClassifiesErrorsIntoActionableShortReasons() {
     let network = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotConnectToHost)
     XCTAssertEqual(CredentialRefreshFailure(error: APIError.networkError(network)), .unreachable)
@@ -710,7 +720,7 @@ final class SystemSessionBehaviorTests: XCTestCase {
 
     let timedOut = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
     XCTAssertEqual(CredentialRefreshFailure(error: APIError.networkError(timedOut)), .timedOut)
-    XCTAssertEqual(CredentialRefreshFailure(error: APIError.gatewayStatus(502, "502")), .serverUnavailable)
+    XCTAssertEqual(CredentialRefreshFailure(error: APIError.httpStatus(statusCode: 502, message: nil)), .serverUnavailable)
 
     // 凭据被拒重试同样的密码没有意义，不能只给一个「按下重试」。
     XCTAssertEqual(CredentialRefreshFailure(error: APIError.credentialsRejected), .credentialsRejected)
@@ -721,31 +731,15 @@ final class SystemSessionBehaviorTests: XCTestCase {
     XCTAssertEqual(
       CredentialRefreshFailure(error: APIError.credentialsUnavailable), .noStoredCredentials)
 
-    // 限流单独成一类：重试有意义，但提示要等。
-    XCTAssertEqual(
-      CredentialRefreshFailure(error: APIError.serverMessage("429: 请求过于频繁，请稍后再试")),
-      .rateLimited)
-    XCTAssertEqual(CredentialRefreshFailure(error: APIError.serverMessage("429: 稍后再试")), .rateLimited)
-
-    // 登录接口上其余带状态码的 4xx 来自代理或地址配置，再按一次不会变：引导去查服务器或代理。
-    for message in ["401: Unauthorized", "403: 无权访问该接口", "404", "405: Method Not Allowed"] {
-      let failure = CredentialRefreshFailure(error: APIError.serverMessage(message))
-      XCTAssertEqual(failure, .unretryable("服务器拒绝登录"), message)
-      XCTAssertEqual(failure.recoveryText, "检查服务器或代理", message)
+    for status in [401, 403, 404, 405, 409, 422] {
+      let failure = CredentialRefreshFailure(error: APIError.httpStatus(statusCode: status, message: "429: 稍后重试"))
+      XCTAssertEqual(failure, .unretryable("服务器拒绝登录"))
+      XCTAssertEqual(failure.recoveryText, "检查服务器或代理")
     }
-    // 408 是代理等不到上游，按超时处理，可以重试。
-    XCTAssertEqual(CredentialRefreshFailure(error: APIError.serverMessage("408")), .timedOut)
-    // 前导空白不能把 5xx 挤成业务拒绝。
-    XCTAssertEqual(
-      CredentialRefreshFailure(error: APIError.serverMessage(" 500: 内部错误")), .serverUnavailable)
-
-    // 5xx 靠状态码判定，不看首字符。
-    XCTAssertEqual(
-      CredentialRefreshFailure(error: APIError.serverMessage("500: 内部错误")), .serverUnavailable)
-    // 后端业务文案以 5 开头时不能被误判成 5xx。
-    XCTAssertEqual(
-      CredentialRefreshFailure(error: APIError.serverMessage("5 分钟内不允许重复登录")),
-      .rejected("5 分钟内不允许重复登录"))
+    for message in ["5 分钟内不允许重复登录", "429: 稍后再试", "408", " 500: 内部错误"] {
+      XCTAssertEqual(CredentialRefreshFailure(error: APIError.serverMessage(message)),
+        .rejected(message.trimmingCharacters(in: .whitespacesAndNewlines)))
+    }
 
     // 裸 DecodingError 不是网络问题，也不是重按一次就能好的失败。
     let decoding = DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "bad"))
@@ -783,8 +777,9 @@ final class SystemSessionBehaviorTests: XCTestCase {
     XCTAssertEqual(networkText, "networkError(NSURLErrorDomain -1004)")
 
     let serverText = SystemViewModel.logDescription(
-      of: APIError.serverMessage("500: 内部错误 alice"))
-    XCTAssertEqual(serverText, "serverMessage(500)")
+      of: APIError.httpStatus(statusCode: 500, message: "内部错误 alice"))
+    XCTAssertEqual(serverText, "httpStatus(500)")
+    XCTAssertEqual(SystemViewModel.logDescription(of: APIError.serverMessage("500: 内部错误 alice")), "serverMessage")
     XCTAssertFalse(serverText.contains("alice"))
 
     XCTAssertEqual(
@@ -849,6 +844,10 @@ final class SystemSessionBehaviorTests: XCTestCase {
         "服务器拒绝登录 · 检查服务器或代理"),
       // 代理等不到上游。
       (408, "", .timedOut, "连接超时 · 按下重试"),
+      (429, #"{"message":"500: 限流"}"#, .rateLimited, "请求频繁 · 稍后再试"),
+      (500, #"{"message":"429: 出错"}"#, .serverUnavailable, "服务器暂不可用 · 按下重试"),
+      (502, "", .serverUnavailable, "服务器暂不可用 · 按下重试"),
+      (200, #"{"success":false,"message":"429: 维护"}"#, .rejected("429: 维护"), "429: 维护 · 按下重试"),
     ]
     for testCase in cases {
       await SessionRefreshURLProtocol.stub.reset()

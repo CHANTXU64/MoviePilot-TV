@@ -191,7 +191,7 @@ nonisolated private func decodeOrUnwrapSync<T: Decodable>(from data: Data) throw
         return wrappedData
       }
       if let message = response.localizedMessage, !message.isEmpty {
-        throw APIError.serverMessage(message)
+        throw APIError.invalidResponse(message)
       }
     } catch let error as APIError {
       throw error
@@ -222,25 +222,30 @@ nonisolated private func decodeActionResponseSync(from data: Data) throws -> (
   return try decodeStrictActionResponseSync(from: data)
 }
 
+nonisolated private struct ActionResponse: Decodable {
+  let success: Bool?
+  let message: String?
+  let message_i18n: String?
+
+  var localizedMessage: String? { trimmedNonEmpty([message_i18n, message]) }
+}
+
+nonisolated private func requireSuccess(_ success: Bool?, message: String) throws {
+  guard let success else { throw APIError.invalidResponse(message) }
+  guard success else { throw APIError.serverMessage(message) }
+}
+
 nonisolated private func decodeStrictActionResponseSync(from data: Data) throws -> (
   success: Bool, message: String?
 ) {
-  struct ActionResponse: Decodable {
-    let success: Bool?
-    let message: String?
-    let message_i18n: String?
-  }
   let response = try JSONDecoder().decode(ActionResponse.self, from: data)
-  return (
-    response.success ?? false,
-    trimmedNonEmpty([response.message_i18n, response.message])
-  )
+  return (response.success ?? false, response.localizedMessage)
 }
 
 /// `/download/subtitle` 的成功标记和落盘路径。`data.files` 只写日志、不参与成功判定：
 /// 形状不对或旧版没有这个字段时按空数组处理，不能把已经成功的下载判成失败。
 nonisolated private func decodeSubtitleDownloadResponse(from data: Data) throws -> (
-  success: Bool, message: String?, files: [String]
+  success: Bool?, message: String?, files: [String]
 ) {
   struct Payload: Decodable {
     let files: [String]?
@@ -267,7 +272,7 @@ nonisolated private func decodeSubtitleDownloadResponse(from data: Data) throws 
   }
   let response = try JSONDecoder().decode(Response.self, from: data)
   return (
-    response.success ?? false,
+    response.success,
     trimmedNonEmpty([response.message_i18n, response.message]),
     response.data?.files ?? []
   )
@@ -1061,19 +1066,14 @@ class APIService: ObservableObject {
       requireCurrentLease: requireCurrentLease,
       semantics: semantics
     )
-    if let httpResponse = response as? HTTPURLResponse {
-      if httpResponse.statusCode == 429, let date = Self.retryDate(httpResponse),
-        endpoint == "/user/current" || endpoint == "/system/global?token=moviepilot" {
-        throw VerificationThrottled(until: date)
-      }
-      try handleHTTPResponse(
-        httpResponse,
-        data: data,
-        endpoint: endpoint,
-        lease: lease,
-        requireCurrentLease: requireCurrentLease
-      )
-    }
+    guard let httpResponse = response as? HTTPURLResponse else { throw APIError.invalidResponse("无效响应") }
+    try handleHTTPResponse(
+      httpResponse,
+      data: data,
+      endpoint: endpoint,
+      lease: lease,
+      requireCurrentLease: requireCurrentLease
+    )
     if requireCurrentLease {
       try validate(lease, receiving: semantics)
     }
@@ -1131,13 +1131,7 @@ class APIService: ObservableObject {
         throw CancellationError()
       }
       try Task.checkCancellation()
-      if let failure = redirect.failure(on: error) {
-        throw APIError.untrustedRedirect(failure)
-      }
-      if error is CancellationError || (error as? URLError)?.code == .cancelled {
-        throw CancellationError()
-      }
-      throw APIError.networkError(error)
+      throw Self.transportFailure(error, redirect: redirect)
     }
     try Task.checkCancellation()
     if requireCurrentLease { try validate(lease, receiving: semantics) }
@@ -1145,6 +1139,12 @@ class APIService: ObservableObject {
       throw APIError.untrustedRedirect(failure)
     }
     return result
+  }
+
+  private static func transportFailure(_ error: Error, redirect: RequestRedirectDelegate) -> Error {
+    if let failure = redirect.failure(on: error) { return APIError.untrustedRedirect(failure) }
+    if error is CancellationError || (error as? URLError)?.code == .cancelled { return CancellationError() }
+    return APIError.networkError(error)
   }
 
   /// 主 API 通道的跳转规则：只在同一个 API 边界内跟随，凭据按跳转目标重算。
@@ -1179,15 +1179,18 @@ class APIService: ObservableObject {
     lease: APIServiceSessionLease,
     requireCurrentLease: Bool
   ) throws {
+    let success = (200...299).contains(response.statusCode)
+    let errorPayload = success ? nil : Self.decodeErrorPayload(from: data)
+    let failure = success ? nil : Self.httpError(response, payload: errorPayload)
+    // 核对被限流时只记录冷却时间，不让该响应替换当前的资源 Cookie。
+    if let failure, failure.retryAfter != nil,
+      endpoint == "/user/current" || endpoint == "/system/global?token=moviepilot" {
+      throw failure
+    }
     if let responseURL = response.url {
       lease.runtime.cookieVault.update(from: response, for: responseURL)
     }
-    let errorPayload = Self.decodeErrorPayload(from: data)
-    let message = if endpoint == "/user/current" {
-      Self.definitiveCurrentUserRejectionMessage(errorPayload) ?? errorPayload?.localizedMessage
-    } else {
-      errorPayload?.localizedMessage
-    }
+    guard let failure else { return }
     if response.statusCode == 401 || response.statusCode == 403 {
       if endpoint == "/login/access-token", response.statusCode == 401 {
         if response.value(forHTTPHeaderField: "X-MFA-Required")?.lowercased() == "true"
@@ -1210,36 +1213,26 @@ class APIService: ObservableObject {
         if sessionManager?.candidate != nil {
           throw CancellationError()
         }
+        let message = if endpoint == "/user/current" {
+          Self.definitiveCurrentUserRejectionMessage(errorPayload) ?? errorPayload?.localizedMessage
+        } else {
+          errorPayload?.localizedMessage
+        }
         throw APIError.authenticationChallenge(
           statusCode: response.statusCode,
           message: message
         )
       }
-      throw Self.serverMessageError(statusCode: response.statusCode, data: data)
-    }
-    guard (200...299).contains(response.statusCode) else {
+    } else {
       Logger.error("HTTP \(response.statusCode): \(redactedEndpointForLogging(endpoint))")
-      throw Self.serverMessageError(statusCode: response.statusCode, data: data)
     }
+    throw failure
   }
 
-  static func serverMessageError(statusCode: Int, data: Data) -> APIError {
-    let message = decodeErrorPayload(from: data)?.localizedMessage
-    let description = [String(statusCode), message]
-      .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-      .filter { !$0.isEmpty }
-      .joined(separator: ": ")
-    if statusCode == 502 || statusCode == 503 || statusCode == 504 {
-      return .gatewayStatus(statusCode, description)
-    }
-    return APIError.serverMessage(description)
-  }
-
-  /// 读回 `serverMessageError` 写入的 HTTP 状态码；业务失败等其他来源的消息返回 nil。
-  nonisolated static func httpStatusCode(fromServerMessage message: String) -> Int? {
-    let prefix = message.prefix { $0 != ":" }
-    guard prefix.count == 3, let status = Int(prefix), (100...599).contains(status) else { return nil }
-    return status
+  private static func httpError(_ response: HTTPURLResponse, payload: ErrorPayload?) -> APIError {
+    .httpStatus(
+      statusCode: response.statusCode, message: payload?.localizedMessage,
+      retryAfter: response.statusCode == 429 ? retryDate(response) : nil)
   }
 
   private struct ErrorPayload: Decodable {
@@ -1482,6 +1475,10 @@ class APIService: ObservableObject {
     do {
       tokenResponse = try JSONDecoder().decode(Token.self, from: data)
     } catch {
+      if let failure = try? JSONDecoder().decode(ActionResponse.self, from: data),
+        failure.success == false {
+        throw APIError.serverMessage(failure.localizedMessage ?? "服务器拒绝登录")
+      }
       // 反向代理的登录页、地址不是 MoviePilot 时这里解不出来；原始 DecodingError 的默认描述是英文，不给用户看。
       throw APIError.decodingError(error)
     }
@@ -1549,7 +1546,7 @@ class APIService: ObservableObject {
         basic = try await loadBaseSettings(using: lease)
       } catch {
         guard isValid, lease.runtime === runtime, settingsAttempt == started else { throw CancellationError() }
-        if let limit = error as? VerificationThrottled { retryAfter = limit.until }
+        if let until = (error as? APIError)?.retryAfter { retryAfter = until }
         try sessionManager?.acceptBaseSettings(nil, from: self, credential: lease.credentialID,
           failure: Self.verificationFailure(error))
         throw error
@@ -1916,7 +1913,7 @@ class APIService: ObservableObject {
     // 后端明确成功且 data 为空就是“没有关系”；不要把成功响应里的提示文案误判为失败。
     if response.success == true { return nil }
     if let message = response.localizedMessage, !message.isEmpty {
-      throw APIError.serverMessage(message)
+      throw APIError.invalidResponse(message)
     }
     return nil
   }
@@ -2716,11 +2713,9 @@ class APIService: ObservableObject {
     }
     let res = try JSONDecoder().decode(AiRedoResponse.self, from: data)
     let message = trimmedNonEmpty([res.message_i18n, res.message])
-    guard res.success == true else {
-      throw APIError.serverMessage(message ?? "未知错误")
-    }
+    try requireSuccess(res.success, message: message ?? "未知错误")
     guard let key = res.data?.progress_key, !key.isEmpty else {
-      throw APIError.serverMessage(message ?? "AI 整理失败")
+      throw APIError.invalidResponse(message ?? "AI 整理失败")
     }
     return (progressKey: key, acceptedIds: res.data?.history_ids ?? fallbackIds)
   }
@@ -2765,11 +2760,9 @@ class APIService: ObservableObject {
       ApiResponse<ManualTransferPreviewData>.self,
       from: data
     )
-    guard response.success == true else {
-      throw APIError.serverMessage(response.localizedMessage ?? "整理预览失败")
-    }
+    try requireSuccess(response.success, message: response.localizedMessage ?? "整理预览失败")
     guard var preview = response.data else {
-      throw APIError.serverMessage("整理预览响应缺少数据")
+      throw APIError.invalidResponse("整理预览响应缺少数据")
     }
     preview.message = response.localizedMessage ?? preview.message
     return preview
@@ -2912,16 +2905,13 @@ class APIService: ObservableObject {
     } catch {
       try Task.checkCancellation()
       try validate(lease)
-      // 被拒绝的跳转在系统里也可能以抛错结束；不在这里映射，裸 URLError 会被当成瞬时错误
-      // 重试，重试耗尽后这条流静默结束，用户什么也看不到。
-      if let failure = redirect.failure(on: error) { throw APIError.untrustedRedirect(failure) }
-      throw error
+      throw Self.transportFailure(error, redirect: redirect)
     }
     do {
       try Task.checkCancellation()
       try validate(lease, receiving: .read)
       if let failure = redirect.failure(for: response) { throw APIError.untrustedRedirect(failure) }
-      guard let response = response as? HTTPURLResponse else { throw APIError.serverMessage("无效响应") }
+      guard let response = response as? HTTPURLResponse else { throw APIError.invalidResponse("无效响应") }
       lease.runtime.cookieVault.update(from: response, for: response.url ?? url)
       guard response.statusCode == 200 else {
         try validate(lease)
@@ -2937,6 +2927,7 @@ class APIService: ObservableObject {
         let data = await Self.readErrorBody(from: bytes)
         try Task.checkCancellation()
         try validate(lease)
+        let payload = Self.decodeErrorPayload(from: data)
         if response.statusCode == 401 {
           // 切号候选登录期间普通请求静默取消，开流保持同一行为，不把结果记成歧义挑战。
           if sessionManager?.candidate != nil { throw CancellationError() }
@@ -2945,7 +2936,7 @@ class APIService: ObservableObject {
             lease,
             endpoint: endpoint,
             statusCode: response.statusCode,
-            message: Self.decodeErrorPayload(from: data)?.localizedMessage
+            message: payload?.localizedMessage
           ) {
           case .endpointRejected(401, _):
             // 探测证明 Bearer 仍有效，401 只是资源凭据这一路被拒：沿用既有「登录已失效」文案。
@@ -2961,7 +2952,7 @@ class APIService: ObservableObject {
             throw CancellationError()
           }
         }
-        throw Self.serverMessageError(statusCode: response.statusCode, data: data)
+        throw Self.httpError(response, payload: payload)
       }
       return bytes
     } catch {
@@ -3090,6 +3081,8 @@ class APIService: ObservableObject {
   }
 
   private nonisolated static func isTransientSSEError(_ error: Error) -> Bool {
+    // 只重连传输中断。开流收到明确的 HTTP 错误时，交给调用方决定如何处理。
+    if case APIError.networkError(let cause) = error { return cause is URLError }
     guard let urlError = error as? URLError else { return false }
     return urlError.code != .cancelled
   }
@@ -3309,11 +3302,9 @@ class APIService: ObservableObject {
       savePath: savePath
     ))
     let data = try await makeRequest(endpoint: "/download/subtitle", semantics: .mutation(method: "POST"), body: body)
-    guard !data.isEmpty else { throw APIError.serverMessage("字幕下载失败") }
+    guard !data.isEmpty else { throw APIError.invalidResponse("字幕下载失败") }
     let response = try decodeSubtitleDownloadResponse(from: data)
-    guard response.success else {
-      throw APIError.serverMessage(response.message ?? "字幕下载失败")
-    }
+    try requireSuccess(response.success, message: response.message ?? "字幕下载失败")
     return response.files
   }
 
@@ -3741,7 +3732,7 @@ class APIService: ObservableObject {
   ) async throws -> SearchSiteScope {
     let source = policy.searchSiteSource
     guard source == accessPolicy.searchSiteSource else {
-      throw APIError.serverMessage("站点范围已变化，请重新加载。")
+      throw APIError.requestRejected("站点范围已变化，请重新加载。")
     }
     switch source {
     case .unavailable: return .unavailable
@@ -3797,7 +3788,7 @@ class APIService: ObservableObject {
   /// - 应用场景: 这是一个通用接口，Vue在多个场景中被调用以获取过滤规则组下拉选项：1. **订阅编辑对话框**中的“过滤规则组”。
   func fetchFilterRuleGroups() async throws -> [FilterRuleGroup] {
     if !accessPolicy.isAdministrator {
-      guard accessPolicy.canReadRules else { throw APIError.serverMessage("没有权限") }
+      guard accessPolicy.canReadRules else { throw APIError.requestRejected("没有权限") }
       struct Groups: Decodable { let rule_groups: [RuleListEntry<FilterRuleGroup>] }
       let data = try await makeRequest(endpoint: "/rule/groups?include_usage=false")
       let groups = try await decodeOrUnwrap(Groups.self, from: data).rule_groups
@@ -3828,7 +3819,7 @@ class APIService: ObservableObject {
   /// - 应用场景: 在设置页面加载可用的自定义规则列表，供用户选择后用于前端资源搜索结果的过滤。
   func fetchCustomFilterRules() async throws -> [CustomRule] {
     if !accessPolicy.isAdministrator {
-      guard accessPolicy.canReadRules else { throw APIError.serverMessage("没有权限") }
+      guard accessPolicy.canReadRules else { throw APIError.requestRejected("没有权限") }
       struct Rules: Decodable { let rules: [RuleListEntry<CustomRule>] }
       let data = try await makeRequest(endpoint: "/rule/custom?include_group_refs=false")
       let entries = try await decodeOrUnwrap(Rules.self, from: data).rules
@@ -3859,8 +3850,8 @@ class APIService: ObservableObject {
 
   /// 规则写接口统一返回 `{success, message}`；失败时不抛网络错误，而是 success=false。
   private func validateRuleMutation(_ data: Data, fallback: String) throws {
-    let result = try decodeStrictActionResponseSync(from: data)
-    guard result.success else { throw APIError.serverMessage(result.message ?? fallback) }
+    let result = try JSONDecoder().decode(ActionResponse.self, from: data)
+    try requireSuccess(result.success, message: result.localizedMessage ?? fallback)
   }
 
   /// 获取剧集分组信息（针对部分长篇动漫）
@@ -3967,7 +3958,7 @@ class APIService: ObservableObject {
     do {
       return try await makeRequest(
         endpoint: endpoint, semantics: .mutation(method: method), body: body, requiring: requirement)
-    } catch let error as APIError where error.isUnconfirmedWrite {
+    } catch let error as APIError where error.isUnconfirmedWriteRedirect {
       try validateSessionSnapshot(snapshot)
       invalidateSubscriptionCaches(removing: target)
       NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
@@ -4019,9 +4010,7 @@ class APIService: ObservableObject {
     }
 
     let response = try JSONDecoder().decode(ApiResponse<SubscribeAddResp>.self, from: data)
-    guard response.success == true else {
-      throw APIError.serverMessage(response.localizedMessage ?? "新增订阅失败")
-    }
+    try requireSuccess(response.success, message: response.localizedMessage ?? "新增订阅失败")
     if let id = response.data?.id {
       invalidateSubscriptionCaches()
       return id
@@ -4073,7 +4062,7 @@ class APIService: ObservableObject {
     let data = try await makeRequest(endpoint: "/subscribe/execution/batches/\(id)")
     let batch = try await decodeOrUnwrap(EpisodeTrialBatch.self, from: data)
     guard batch.batch_id == id, batch.total_count > 0 else {
-      throw APIError.serverMessage("试看搜索批次无法确认")
+      throw APIError.invalidResponse("试看搜索批次无法确认")
     }
     return batch
   }
@@ -4169,11 +4158,9 @@ class APIService: ObservableObject {
     // 及 Web 端 ForkSubscribeDialog（`if (result.success)`）保持一致：成功必须是显式
     // `success == true` 且携带正 ID。缺/空 success 一律失败关闭，避免把含糊的 2xx
     // 当成已创建的订阅继续走 GET→编辑器链。
-    guard response.success == true else {
-      throw APIError.serverMessage(response.localizedMessage ?? "复用订阅失败")
-    }
+    try requireSuccess(response.success, message: response.localizedMessage ?? "复用订阅失败")
     guard let id = response.data?.id, id > 0 else {
-      throw APIError.serverMessage("复用订阅响应缺少 ID")
+      throw APIError.invalidResponse("复用订阅响应缺少 ID")
     }
     invalidateSubscriptionCaches()
     return id
@@ -4235,7 +4222,7 @@ class APIService: ObservableObject {
   /// - 应用场景: 编辑订阅前获取完整订阅配置
   func fetchSubscription(id: Int) async throws -> Subscribe {
     guard let subscription = try await fetchSubscriptionIfPresent(id: id) else {
-      throw APIError.serverMessage("订阅详情缺少匹配的有效 ID，请刷新后重试")
+      throw APIError.invalidResponse("订阅详情缺少匹配的有效 ID，请刷新后重试")
     }
     return subscription
   }
@@ -4247,7 +4234,7 @@ class APIService: ObservableObject {
     let subscription = try await decodeOrUnwrap(Subscribe.self, from: data)
     if id > 0, subscription.id == nil { return nil }
     guard id > 0, subscription.id == id else {
-      throw APIError.serverMessage("订阅详情缺少匹配的有效 ID，请刷新后重试")
+      throw APIError.invalidResponse("订阅详情缺少匹配的有效 ID，请刷新后重试")
     }
     return subscription
   }
@@ -4776,7 +4763,7 @@ extension APIService {
     guard isValid, runtime === lease.runtime else { throw CancellationError() }
     if let baseRead { return try await baseRead.value }
     if backendVersion.confirmed == nil, let retryAfter, retryAfter > Date() {
-      throw VerificationThrottled(until: retryAfter)
+      throw VerificationThrottled()
     }
     let task = Task { try await readBaseSettings(baseURL: lease.baseURL) }
     baseRead = task
@@ -4784,9 +4771,8 @@ extension APIService {
     return try await task.value
   }
 
-  private struct VerificationThrottled: Error {
-    let until: Date
-  }
+  /// 本地仍在冷却，没有发出新的 HTTP 请求。
+  private struct VerificationThrottled: Error {}
 
   private static func verificationFailure(_ error: Error) -> VerificationFailure? {
     if error is VerificationThrottled { return .init(reason: .throttled, underlying: error) }
@@ -4825,15 +4811,14 @@ extension APIService {
       if let url = http.url { lease.runtime.cookieVault.update(from: http, for: url) }
       switch http.statusCode {
       case 401, 403, 404: return (.denied(http.statusCode), nil)
-      case 429:
-        return (.unavailable, Self.retryDate(http))
       case 200:
         guard let context = try? JSONDecoder().decode(ApiResponse<WidgetIdentity>.self, from: data),
           context.success == true, let owner = context.data?.owner, AccountOwner.isValid(owner)
         else { return (.malformed, nil) }
         return (.owner(owner), nil)
-      case 500...599, 408: return (.unavailable, nil)
-      default: return (.malformed, nil)
+      default:
+        let failure = Self.httpError(http, payload: nil)
+        return failure.isTemporary ? (.unavailable, failure.retryAfter) : (.malformed, nil)
       }
     } catch {
       return (.unavailable, nil)
@@ -4859,7 +4844,7 @@ extension APIService {
         basic = try await loadBaseSettings(using: lease)
       }
     } catch {
-      throttle = (error as? VerificationThrottled)?.until
+      throttle = (error as? APIError)?.retryAfter
       failure = Self.verificationFailure(error)
     }
     let result = await owner
@@ -4939,7 +4924,7 @@ extension APIService {
         return false
       case .unavailable(let error):
         authenticated = false
-        if let throttle = error as? VerificationThrottled { retryAfter = throttle.until }
+        if let until = (error as? APIError)?.retryAfter { retryAfter = until }
         if case APIError.untrustedRedirect = error {
           handleAutomaticSessionRecoveryFailure(error, forEpoch: lease.credentialID)
         } else if case APIError.authenticationChallenge = error {

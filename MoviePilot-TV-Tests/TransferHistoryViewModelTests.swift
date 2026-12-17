@@ -1403,7 +1403,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
     )
   }
 
-  func testAIRedoGatewayStatusShowsProxyTextAndTransportFailureStaysGeneric() async throws {
+  func testAIRedoShowsHTTPReasonAndTransportFailureStaysGeneric() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
 
@@ -1425,7 +1425,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
       #"{"list":[{"id":10,"title":"History","type":"电影","status":true}],"total":1}"#.utf8
     )
 
-    for status in [502, 503, 504] {
+    for status in [404, 429, 500, 502, 503, 504] {
       await TransferHistoryURLProtocol.stub.reset()
       await TransferHistoryURLProtocol.stub.setHistoryResponseData(historyList)
       await TransferHistoryURLProtocol.stub.setAiRedoStatusCode(status)
@@ -1435,7 +1435,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
         for: history,
         sourceSession: viewModel.captureMutationSession()
       )
-      let expected = "\(status): Gateway Timeout"
+      let expected = "整理服务拒绝请求"
       let deadline = Date().addingTimeInterval(2)
       while viewModel.errorMessage != expected, Date() < deadline {
         try? await Task.sleep(nanoseconds: 1_000_000)
@@ -2033,7 +2033,7 @@ private actor TransferHistoryURLProtocolStub {
       if let aiRedoStatusCode {
         return TransferHistoryHTTPStubResponse(
           statusCode: aiRedoStatusCode,
-          data: Data(#"{"detail":"Gateway Timeout"}"#.utf8),
+          data: Data(#"{"detail":"整理服务拒绝请求"}"#.utf8),
           gate: nil
         )
       }

@@ -2926,6 +2926,26 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testOnlyHTTPNotFoundCanRetireTheTrialBatch() async throws {
+    try await withService { _, service, _, request in
+      let started = await service.start(request)
+      XCTAssertEqual(started, .searching)
+      let writes = backend.mutations
+      for status in [429, 500, 502, 200] {
+        backend.rejectBatchQuery(status: status)
+        let result = await service.refresh(request)
+        XCTAssertEqual(result, EpisodeTrialService.unconfirmedQuery, "HTTP \(status)")
+        XCTAssertEqual(service.credentials.count, 1)
+        XCTAssertEqual(backend.mutations, writes, "无法核实批次时不能删除或重新补搜")
+      }
+      backend.loseBatch()
+      let ended = await service.refresh(request)
+      XCTAssertEqual(ended, EpisodeTrialService.batchLost)
+      XCTAssertEqual(backend.mutations, writes + ["DELETE subscribe/81"])
+      XCTAssertTrue(service.credentials.isEmpty)
+    }
+  }
+
   func testWaitingForTheSearchReadsOnlyTheTrialSubscription() async throws {
     try await withService { _, service, _, request in
       _ = await service.start(request)
@@ -3940,6 +3960,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   /// MoviePilot 已经没有这次搜索的记录（查批次返回 404）。
   private var batchMissing = false
   private var batchQueryFails = false
+  private var batchQueryStatus: Int?
   private var pendingEdit: (id: Int, key: String, value: Any)?
   /// 收到这个请求时先停住，等测试放行（模拟推进中途在等服务器）。
   private var heldRequest: String?
@@ -4046,6 +4067,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       droppedOnWrite = nil
       batchMissing = false
       batchQueryFails = false
+      batchQueryStatus = nil
       pendingEdit = nil
       heldRequest = nil
       holding = false
@@ -4119,6 +4141,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   func dropOnWrite(_ key: String) { lock.withLock { droppedOnWrite = key } }
   func loseBatch() { lock.withLock { batchMissing = true } }
   func failBatchQuery() { lock.withLock { batchQueryFails = true } }
+  func rejectBatchQuery(status: Int) { lock.withLock { batchQueryStatus = status } }
   func hold(_ request: String) { lock.withLock { heldRequest = request } }
   var isHolding: Bool { lock.withLock { holding } }
   func releaseHold() { holdRelease.signal() }
@@ -4312,6 +4335,11 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
     case ("GET", batchPath):
       if batchMissing { throw FakeHTTPStatus(code: 404, detail: "没有找到这次搜索，请刷新后重试") }
       if batchQueryFails { throw URLError(.networkConnectionLost) }
+      if let status = batchQueryStatus {
+        let message = "404: 批次状态暂时无法查询"
+        if status == 200 { return ["success": false, "message": message] }
+        throw FakeHTTPStatus(code: status, detail: message)
+      }
       if let edit = pendingEdit {
         pendingEdit = nil
         rows[edit.id]?[edit.key] = edit.value

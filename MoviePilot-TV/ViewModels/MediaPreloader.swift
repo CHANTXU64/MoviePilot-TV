@@ -553,22 +553,9 @@ class MediaPreloadTask: ObservableObject {
     detailFailureReason = reason
   }
 
-  /// 连接故障、网关错误、5xx、空详情和同账号重登打断的请求会继续重试；
-  /// 权限拒绝、4xx、业务失败和无法解析的响应重试也不会变化，直接停下并说明原因。
+  /// 同账号换票可能打断旧详情读取。父任务取消和实例失效由加载循环提前拦截。
   nonisolated static func canRetryDetail(after error: Error) -> Bool {
-    if error is CancellationError { return true }
-    guard let error = error as? APIError else { return false }
-    switch error {
-    case .networkError, .gatewayStatus:
-      return true
-    case .serverMessage(let message):
-      guard let status = APIService.httpStatusCode(fromServerMessage: message) else { return false }
-      return status >= 500 || status == 408 || status == 429
-    case .invalidURL, .decodingError, .authenticationChallenge, .confirmedForbidden,
-      .credentialsRejected, .mfaUnsupported, .credentialsUnavailable, .unauthorized,
-      .backendVersionUnavailable, .untrustedRedirect, .unknown:
-      return false
-    }
+    error is CancellationError || (error as? APIError)?.canRetryRead == true
   }
 
   nonisolated static func detailFailureReason(for error: Error) -> String? {

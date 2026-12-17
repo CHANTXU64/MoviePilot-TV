@@ -965,8 +965,8 @@ final class ResourceSearchPaginationTests: XCTestCase {
       XCTAssertEqual(request.raw.value(forHTTPHeaderField: "Accept-Language"), "zh-CN")
       // 打开失败要带上服务端正文：422 的校验文案经同一份错误解析到达调用方。
       let failures: [(status: Int, body: String, message: String)] = [
-        (500, "", "500"),
-        (422, #"{"success":false,"message":"关键词过长"}"#, "422: 关键词过长"),
+        (500, "", "HTTP 500"),
+        (422, #"{"success":false,"message":"关键词过长"}"#, "关键词过长"),
         (403, #"{"detail":"没有权限"}"#, "没有权限"),
       ]
       for failure in failures {
@@ -984,8 +984,9 @@ final class ResourceSearchPaginationTests: XCTestCase {
             guard case APIError.confirmedForbidden = error else { XCTFail("\(error)"); continue }
             XCTAssertEqual(error.localizedDescription, "没有权限")
           } else {
-            guard case APIError.serverMessage(let message) = error else { XCTFail("\(error)"); continue }
-            XCTAssertEqual(message, failure.message)
+            guard case APIError.httpStatus(let status, _, _) = error else { XCTFail("\(error)"); continue }
+            XCTAssertEqual(status, failure.status)
+            XCTAssertEqual(error.localizedDescription, failure.message)
           }
         }
       }
@@ -1001,7 +1002,7 @@ final class ResourceSearchPaginationTests: XCTestCase {
     let session = ResourceSearchSession(query: .init(keyword: "too-long"), apiService: api)
     session.start()
     try await settled(session)
-    XCTAssertEqual(session.errorMessage, "422: 搜索关键词过长，请缩短后重试")
+    XCTAssertEqual(session.errorMessage, "搜索关键词过长，请缩短后重试")
     XCTAssertEqual(PaginationURLProtocol.requests.count, 1, "打开失败的响应不能重连")
   }
 
@@ -1014,7 +1015,7 @@ final class ResourceSearchPaginationTests: XCTestCase {
     let startedAt = ContinuousClock.now
     session.start()
     try await settled(session)
-    XCTAssertEqual(session.errorMessage, "422: 搜索关键词过长，请缩短后重试")
+    XCTAssertEqual(session.errorMessage, "搜索关键词过长，请缩短后重试")
     XCTAssertLessThan(startedAt.duration(to: .now), .seconds(4), "错误正文读取必须有硬超时")
   }
 

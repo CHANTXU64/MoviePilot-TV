@@ -599,7 +599,7 @@ extension SystemSessionBehaviorTests {
     search.query = "sample"
     await search.autoSearch()
     try await waitUntil { !search.isLoading }
-    XCTAssertEqual(search.resourceErrorMessage, "503: 暂时不可用")
+    XCTAssertEqual(search.resourceErrorMessage, "暂时不可用")
 
     await stub.waitForRequest(path: "/api/v1/user/current", count: 2)
     await stub.setCurrentUserFailure(statusCode: nil)
@@ -792,8 +792,9 @@ extension SystemSessionBehaviorTests {
               _ = try await sessionRoot.login(username: "test-user", password: "saved-password")
             }
             XCTFail("Expected login throttling: \(entry), \(message)")
-          } catch APIError.serverMessage(let description) {
-            XCTAssertEqual(description, "429: \(message)")
+          } catch APIError.httpStatus(429, let reason, let retryAfter) {
+            XCTAssertEqual(reason, message)
+            XCTAssertNotNil(retryAfter)
           } catch {
             XCTFail("Unexpected error: \(error)")
           }
@@ -981,7 +982,7 @@ extension SystemSessionBehaviorTests {
           serverURL: "https://session-refresh-tests.local"
         )
         XCTFail("Expected an unrecognized login challenge")
-      } catch APIError.serverMessage {}
+      } catch APIError.httpStatus(401, _, _) {}
       XCTAssertEqual(notifications.count(), attempt < 3 ? 0 : 1)
     }
 
@@ -1029,7 +1030,7 @@ extension SystemSessionBehaviorTests {
     do {
       _ = try await service.fetchStorage()
       XCTFail("应报告自动重登失败")
-    } catch APIError.serverMessage {}
+    } catch APIError.httpStatus(401, _, _) {}
     for attempt in 2...4 {
       await service.refreshCurrentUserForStartup()
       XCTAssertEqual(notifications.count(), attempt < 3 ? 0 : 1)

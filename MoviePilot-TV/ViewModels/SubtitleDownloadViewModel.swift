@@ -12,11 +12,11 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
     case editing, submitting(Target), completed, failed(String), invalidated, closed
   }
 
-  /// 只有字幕下载接口返回业务结果才算服务端处理结束。代理 502/503/504、取消、超时和断线都还可能继续落盘。
+  /// 压缩包逐个保存字幕。即使收到业务失败回执，也可能已有文件落盘。
   enum RemoteExchange: Equatable {
     case pending
-    case serverFinished
-    case interrupted
+    case succeeded
+    case failed(APIError.WriteFailure)
   }
 
   let subtitle: SubtitleInfo
@@ -187,7 +187,7 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
         )
         // 正常返回说明同步下载接口已经结束。先记下这个事实，再决定能否把成功显示出来。
         guard let self else { return }
-        self.remoteExchange = .serverFinished
+        self.remoteExchange = .succeeded
         guard apiService.isSessionUnchanged(from: session),
           self.state == .submitting(target) else { return }
         // 超时会直接取消任务。响应已经回来也不能把已取消的下载显示成成功。
@@ -203,11 +203,7 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
         self.state = .completed
       } catch {
         guard let self else { return }
-        if Self.serverFinished(error) {
-          self.remoteExchange = .serverFinished
-        } else if self.remoteExchange == .pending {
-          self.remoteExchange = .interrupted
-        }
+        self.remoteExchange = .failed(.init(error))
         guard self.state == .submitting(target) else { return }
         if error is CancellationError || Task.isCancelled {
           self.state = .failed(Self.interruptedDownloadMessage)
@@ -229,7 +225,7 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
       return
     }
     if remoteExchange == .pending {
-      remoteExchange = .interrupted
+      remoteExchange = .failed(.unknown)
     }
     state = .closed
     downloadTask?.cancel()
@@ -237,16 +233,4 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
   }
 
   private static let interruptedDownloadMessage = "下载请求已中断，请检查保存结果后再重试。"
-
-  private static func serverFinished(_ error: Error) -> Bool {
-    switch error as? APIError {
-    case .serverMessage, .authenticationChallenge, .confirmedForbidden, .unauthorized,
-      .credentialsRejected, .decodingError, .mfaUnsupported:
-      return true
-    case .gatewayStatus, .networkError, .invalidURL, .backendVersionUnavailable, .unknown,
-      .credentialsUnavailable, .untrustedRedirect, .none:
-      // 请求没拿到服务器结果（含跳转被本地拒绝、地址无效）：不能当成服务器已经处理完。
-      return false
-    }
-  }
 }

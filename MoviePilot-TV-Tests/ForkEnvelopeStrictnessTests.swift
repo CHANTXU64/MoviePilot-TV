@@ -46,60 +46,60 @@ final class ForkEnvelopeStrictnessTests: XCTestCase {
       service, share: share,
       envelope: #"{"data":{"id":7001}}"#
     )
-    assertServerMessage(missingSuccess.error, equals: "复用订阅失败", for: "success 缺失")
+    assertFailure(missingSuccess.error, equals: "复用订阅失败", for: "success 缺失")
 
     // 3) success == null → 抛"复用订阅失败"。
     let nullSuccess = await tryFork(
       service, share: share,
       envelope: #"{"success":null,"data":{"id":7001}}"#
     )
-    assertServerMessage(nullSuccess.error, equals: "复用订阅失败", for: "success 为 null")
+    assertFailure(nullSuccess.error, equals: "复用订阅失败", for: "success 为 null")
 
     // 4) success == false → 透传服务端文案。
     let falseSuccess = await tryFork(
       service, share: share,
       envelope: #"{"success":false,"message":"数据库约束失败"}"#
     )
-    assertServerMessage(falseSuccess.error, equals: "数据库约束失败", for: "success 为 false")
+    assertFailure(falseSuccess.error, rejected: true, equals: "数据库约束失败", for: "success 为 false")
 
     // 5) success == false 但 data.id 却是正的（自相矛盾）→ 以 success 为准，失败。
     let contradictory = await tryFork(
       service, share: share,
       envelope: #"{"success":false,"data":{"id":7001}}"#
     )
-    assertServerMessage(contradictory.error, equals: "复用订阅失败", for: "success=false 却带正 ID")
+    assertFailure(contradictory.error, rejected: true, equals: "复用订阅失败", for: "success=false 却带正 ID")
 
     // 6) success == true 但 data 缺 id → 抛"缺少 ID"。
     let noId = await tryFork(
       service, share: share,
       envelope: #"{"success":true,"data":{}}"#
     )
-    assertServerMessage(noId.error, equals: "复用订阅响应缺少 ID", for: "缺 id")
+    assertFailure(noId.error, equals: "复用订阅响应缺少 ID", for: "缺 id")
 
     // 7) success == true 但 data 为 null → 抛"缺少 ID"。
     let nullData = await tryFork(
       service, share: share,
       envelope: #"{"success":true,"data":null}"#
     )
-    assertServerMessage(nullData.error, equals: "复用订阅响应缺少 ID", for: "data 为 null")
+    assertFailure(nullData.error, equals: "复用订阅响应缺少 ID", for: "data 为 null")
 
     // 8) success == true 但 id == 0（后端从未落库成功）→ 抛"缺少 ID"。
     let zeroId = await tryFork(
       service, share: share,
       envelope: #"{"success":true,"data":{"id":0}}"#
     )
-    assertServerMessage(zeroId.error, equals: "复用订阅响应缺少 ID", for: "id 为 0")
+    assertFailure(zeroId.error, equals: "复用订阅响应缺少 ID", for: "id 为 0")
 
     // 9) success == true 但 id < 0 → 抛"缺少 ID"。
     let negativeId = await tryFork(
       service, share: share,
       envelope: #"{"success":true,"data":{"id":-3}}"#
     )
-    assertServerMessage(negativeId.error, equals: "复用订阅响应缺少 ID", for: "id 为负数")
+    assertFailure(negativeId.error, equals: "复用订阅响应缺少 ID", for: "id 为负数")
 
     // 10) 空对象：success 与 data 全缺 → 抛"复用订阅失败"。
     let empty = await tryFork(service, share: share, envelope: #"{}"#)
-    assertServerMessage(empty.error, equals: "复用订阅失败", for: "空响应")
+    assertFailure(empty.error, equals: "复用订阅失败", for: "空响应")
 
     // 只有成功路径返回；全部失败路径都应已把响应当作失败，无一次返回。
     XCTAssertEqual(success.id, 7001)
@@ -122,8 +122,9 @@ final class ForkEnvelopeStrictnessTests: XCTestCase {
     }
   }
 
-  private func assertServerMessage(
+  private func assertFailure(
     _ error: Error?,
+    rejected: Bool = false,
     equals expected: String,
     for label: String,
     file: StaticString = #filePath,
@@ -137,11 +138,11 @@ final class ForkEnvelopeStrictnessTests: XCTestCase {
       XCTFail("\(label)：应抛 APIError，实际 \(error)", file: file, line: line)
       return
     }
-    guard case .serverMessage(let message) = apiError else {
-      XCTFail("\(label)：应抛 serverMessage，实际 \(apiError)", file: file, line: line)
-      return
+    switch apiError {
+    case .serverMessage where rejected, .invalidResponse where !rejected: break
+    default: XCTFail("\(label)：拒绝或回执缺失分类错误 \(apiError)", file: file, line: line)
     }
-    XCTAssertEqual(message, expected, "\(label)：服务端文案透传不符", file: file, line: line)
+    XCTAssertEqual(apiError.localizedDescription, expected, "\(label)：服务端文案透传不符", file: file, line: line)
   }
 }
 

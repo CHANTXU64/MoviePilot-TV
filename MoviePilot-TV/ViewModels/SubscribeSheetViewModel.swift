@@ -546,7 +546,7 @@ class SubscribeSheetViewModel: ObservableObject {
 
   private func recheckOriginal(id: Int) async throws -> Subscribe {
     guard let target = SubscriptionWriteTarget(original, origin: baseline.origin), target.id == id else {
-      throw APIError.serverMessage("无法确认订阅，" + verificationHint)
+      throw APIError.requestRejected("无法确认订阅，" + verificationHint)
     }
     return try await apiService.recheckSubscription(target)
   }
@@ -558,10 +558,10 @@ class SubscribeSheetViewModel: ObservableObject {
   ) async throws {
     guard let receipt = createdSubscriptionReceipt, hasPreparedSubscription, receipt.phase != .unclaimed,
       ownsCurrentSession, apiService.profileKey == receipt.profileKey, subscribe.id == receipt.id
-    else { throw APIError.serverMessage("无法确认新建的订阅，" + verificationHint) }
+    else { throw APIError.requestRejected("无法确认新建的订阅，" + verificationHint) }
     let row = try await recheckOriginal(id: receipt.id)
     try apiService.validateSessionSnapshot(snapshot)
-    let changed = APIError.serverMessage("订阅状态已变化，" + verificationHint)
+    let changed = APIError.requestRejected("订阅状态已变化，" + verificationHint)
     guard !row.hasEpisodeTrialMarker else { throw changed }
     if followUpOnly {
       // 换票时启用可能已在后端生效。只认领已达成的运行状态，不把这次核对当作改写授权。
@@ -623,7 +623,7 @@ class SubscribeSheetViewModel: ObservableObject {
       // 暂停回执跨过了换票。用暂停前读到的记录复查，不能拿另一条记录当作本次创建的草稿。
       fullSubscribe = try await recheckOriginal(id: id)
       guard !fullSubscribe.hasEpisodeTrialMarker, fullSubscribe.state == "S" else {
-        throw APIError.serverMessage("无法确认新建的订阅，" + verificationHint)
+        throw APIError.requestRejected("无法确认新建的订阅，" + verificationHint)
       }
     } else {
       fullSubscribe = try await apiService.fetchSubscription(id: id)
@@ -678,7 +678,7 @@ class SubscribeSheetViewModel: ObservableObject {
     if receipt.credentialID != credential {
       guard let target = SubscriptionWriteTarget(original, origin: baseline.origin),
         target.matchesCreation(row, administrator: apiService.accessPolicy.isAdministrator)
-      else { throw APIError.serverMessage("无法确认新建的订阅，" + verificationHint) }
+      else { throw APIError.requestRejected("无法确认新建的订阅，" + verificationHint) }
       createdSubscriptionReceipt?.credentialID = credential
     }
     return .created(row)
@@ -863,7 +863,7 @@ class SubscribeSheetViewModel: ObservableObject {
         } catch {
           // 保存请求可能已在服务端生效。换票后没拿到明确回执，或传输结果本身不确定时，
           // 关闭面板不能按“尚未保存”回滚，否则会删掉已保存的订阅。
-          if !isSaved, apiService.session.credentialID != credential || (error as? APIError)?.isUnconfirmedWrite == true {
+          if !isSaved, apiService.session.credentialID != credential || (error as? APIError)?.isUnconfirmedWriteRedirect == true {
             createdSubscriptionReceipt?.phase = .saveUnconfirmed
           }
           throw error
@@ -926,7 +926,7 @@ class SubscribeSheetViewModel: ObservableObject {
           }
           return true
         } catch {
-          needsRefresh = (error as? APIError)?.isUnconfirmedWrite != true
+          needsRefresh = (error as? APIError)?.isUnconfirmedWriteRedirect != true
           Logger.error("Failed to resume saved subscription \(id): \(error)")
           saveIssue = .failure(APIError.failureText(
             error, fallback: activationFailureMessage, prefix: "订阅已保存。启用时"))
@@ -956,7 +956,7 @@ class SubscribeSheetViewModel: ObservableObject {
           await restoreSavedSubscription(id: id, aliases: aliases, onSave: onSave)
         }
       } catch {
-        let unconfirmed = (error as? APIError)?.isUnconfirmedWrite == true
+        let unconfirmed = (error as? APIError)?.isUnconfirmedWriteRedirect == true
         needsRefresh = !unconfirmed
         Logger.error("Failed to search saved subscription \(id): \(error)")
         let message = APIError.failureText(

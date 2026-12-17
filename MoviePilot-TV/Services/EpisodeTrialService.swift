@@ -1257,7 +1257,7 @@ final class EpisodeTrialService: ObservableObject {
       let batch = try await operation.api.fetchEpisodeTrialBatch(id: id)
       try operation.check()
       return batch
-    } catch APIError.serverMessage(let message) where APIService.httpStatusCode(fromServerMessage: message) == 404 {
+    } catch let error as APIError where error.isNotFound {
       try operation.check()
       Logger.warning("[试看] MoviePilot 找不到试看搜索批次 \(id)")
       return nil

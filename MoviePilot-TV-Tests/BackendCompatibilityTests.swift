@@ -471,12 +471,11 @@ private final class BackendCompatibilityCoverage {
 
 private extension Error {
   var isBackendCompatibilityNoAccessibleFeatureLoginRejection: Bool {
-    guard let apiError = self as? APIError,
-      case APIError.serverMessage(let message) = apiError
-    else {
-      return false
+    switch self as? APIError {
+    case .serverMessage(let message), .httpStatus(_, let message?, _):
+      return message.contains("没有可访问的功能权限")
+    default: return false
     }
-    return message.contains("没有可访问的功能权限")
   }
 
   var isBackendCompatibilityPermissionDenied: Bool {
@@ -485,11 +484,13 @@ private extension Error {
       case .unauthorized, .authenticationChallenge, .confirmedForbidden, .credentialsRejected,
         .mfaUnsupported:
         return true
-      case .serverMessage(let message):
+      case .httpStatus(502...504, _, _):
+        return false
+      case .serverMessage(let message), .httpStatus(_, let message?, _):
         return message.contains("权限") || message.localizedCaseInsensitiveContains("permission")
           || message.localizedCaseInsensitiveContains("forbidden")
           || message.localizedCaseInsensitiveContains("unauthorized")
-      case .unknown, .gatewayStatus:
+      case .unknown, .httpStatus, .invalidResponse, .requestRejected:
         return false
       case .invalidURL, .networkError, .decodingError, .backendVersionUnavailable,
         .credentialsUnavailable, .untrustedRedirect:
@@ -677,7 +678,7 @@ final class BackendCompatibilityEnvironmentParsingTests: XCTestCase {
 
     XCTAssertTrue(
       config.isExpectedPermissionDiagnostic(
-        APIError.serverMessage("403: Forbidden"),
+        APIError.httpStatus(statusCode: 403, message: "Forbidden"),
         requirement: .permission(.manage)
       )
     )
@@ -1807,7 +1808,13 @@ private func downloadFirstSubtitle(
   }
   let finished = await waitForVoidTask(task, seconds: 180)
   // 等下载任务自己结束后再读 remoteExchange。超时取消和响应同时到达时，以接口是否已经返回为准。
-  if model.remoteExchange != .serverFinished {
+  switch model.remoteExchange {
+  case .failed(.notSent):
+    return .interrupted("Subtitle download stopped before submission.", requestSent: false)
+  case .succeeded, .failed(.rejected), .failed(.businessFailure):
+    // 同步接口已经返回，仍须清理可能部分写入的字幕。
+    break
+  case .pending, .failed(.unknown):
     model.close()
     let reason = Task.isCancelled
       ? "cancelled before the server response"

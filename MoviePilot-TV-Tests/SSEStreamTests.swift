@@ -54,6 +54,30 @@ final class SSEStreamTests: XCTestCase {
     print("SSE throughput: baseline=\(baselineDuration), production=\(duration), events=\(eventCount)")
   }
 
+  func testOpeningStreamClassifiesTransportFailureAndOnlyProgressReconnects() async throws {
+    let service = makeService()
+    for stream in [false, true] {
+      do {
+        if stream {
+          for try await _ in service.searchTitleStream(keyword: "open-timeout", sites: nil) { XCTFail() }
+        } else {
+          _ = try await service.fetchStorage()
+        }
+        XCTFail("请求超时应抛错")
+      } catch let failure as APIError {
+        XCTAssertEqual(failure.temporaryFailure, .timeout)
+        XCTAssertEqual(APIError.WriteFailure(failure), .unknown)
+      }
+    }
+    XCTAssertEqual(SSEStreamURLProtocol.requestCount(for: "open-timeout"), 1)
+    var events: [String] = []
+    for try await event in service.progressStream(progressKey: "open-retry") {
+      if let text = event.text { events.append(text) }
+    }
+    XCTAssertEqual(events, ["finished"])
+    XCTAssertEqual(SSEStreamURLProtocol.requestCount(for: "open-retry"), 2)
+  }
+
   func testForbiddenSearchIsPermissionFailureOnlyOnV3() async throws {
     for version in [nil, "v2.15.6", "v3.0.0", "v3.3.5"] {
       let service = makeService()
@@ -294,6 +318,15 @@ private final class SSEStreamURLProtocol: URLProtocol {
       cookieHeader: request.value(forHTTPHeaderField: "Cookie")
     )
     switch scenario {
+    case "open-timeout", "storage":
+      client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+      return
+    case "open-retry":
+      if attempt == 1 {
+        client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+        return
+      }
+      body = "data: {\"type\":\"done\",\"enable\":false,\"text\":\"finished\"}\n\n"
     case "buffered":
       let line = "data: {\"type\":\"append\",\"text\":\"" + String(repeating: "x", count: 1024) + "\"}\n\n"
       body = String(repeating: line, count: 512)

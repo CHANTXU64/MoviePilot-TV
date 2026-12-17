@@ -895,6 +895,50 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertEqual(launch().session.backendVersion, api.backendVersion.pending)
   }
 
+  func testSubtitleDownloadBlockedDuringVerificationIsNotSent() async throws {
+    let manager = try await pending()
+    let model = SubtitleDownloadViewModel(
+      subtitle: SubtitleInfo(title: "字幕", enclosure: "https://sub.example/a.zip"),
+      request: SubtitleSearchRequest(kind: .title(keyword: "搜索"), sites: nil, displayTitle: "搜索", mediaInfo: nil),
+      apiService: manager.current)
+    model.mediaId = "550"
+    let submission = try XCTUnwrap(model.submit())
+    await submission.value
+    XCTAssertEqual(model.remoteExchange, .failed(.notSent))
+    XCTAssertEqual(model.statusMessage, OwnershipUnconfirmed.pending.localizedDescription)
+    let writes = await count("/download/subtitle")
+    XCTAssertEqual(writes, 0)
+  }
+
+  func testVersionCheckClassifiesHTTPFailuresBeforeSendingMutation() async throws {
+    typealias Reason = APIError.TemporaryFailure
+    let cases: [(Int, Reason?)] = [
+      (404, nil), (408, .timeout), (429, .throttled), (500, .server), (502, .server), (200, nil),
+    ]
+    for (status, expected) in cases {
+      let manager = try await login()
+      let api = manager.current
+      api.authenticationRetryDelaysForTesting = []
+      await stub.respond("/system/global", status: status, json: #"{"success":false,"message":"429: 版本未知"}"#)
+      _ = try await manager.reloginStoredSession()
+      do {
+        _ = try await api.resetSubscription(id: 12)
+        XCTFail("必须先核实版本")
+      } catch let failure as VerificationFailure {
+        XCTAssertEqual(APIError.WriteFailure(failure), .notSent)
+        XCTAssertEqual(failure.reason, expected, "HTTP \(status)")
+        guard case APIError.httpStatus(let code, _, _) = failure.underlying else {
+          return XCTFail("补核失败丢失原始 HTTP 错误")
+        }
+        XCTAssertEqual(code, status)
+      } catch APIError.backendVersionUnavailable {
+        XCTAssertNil(expected, "HTTP \(status)")
+      }
+      let writes = await count("/subscribe/reset/12")
+      XCTAssertEqual(writes, 0)
+    }
+  }
+
   func testPendingVersionAndOwnerShareChecksAndDoNotRepeatUnsentWrite() async throws {
     let manager = try await login()
     let api = manager.current
@@ -1255,6 +1299,25 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertFalse(service.isValid)
     let sent = await count("/subscribe/12")
     XCTAssertEqual(sent, 0)
+  }
+
+  func testThrottledCurrentUserProbeCannotReplaceResourceCookie() async throws {
+    await configure()
+    await stub.setResourceCookie("resource_cookie=original")
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let api = manager.current
+    XCTAssertEqual(api.sessionCookies.map(\.value), ["original"])
+    await stub.respond("/user/current", status: 429, headers: [
+      "Retry-After": "60", "Set-Cookie": "resource_cookie=blocked; Path=/api/v1; HttpOnly",
+    ])
+    await api.verifyAccount(.foreground)
+    await api.verifyAccount(.foreground)
+    let probes = await count("/user/current")
+    XCTAssertEqual(probes, 1)
+    _ = try await api.fetchStorage()
+    let cookie = await stub.header(named: "Cookie", forPath: "/api/v1/dashboard/storage")
+    XCTAssertEqual(cookie, "resource_cookie=original")
   }
 
   func testSilentFailureKeepsVerifiedSessionAndPublishedShelf() async throws {
@@ -2177,7 +2240,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     do {
       _ = try await client.fetchStorage()
       XCTFail("恢复期间的网关失败应交给原请求")
-    } catch APIError.gatewayStatus(503, _) {}
+    } catch APIError.httpStatus(503, _, _) {}
     await stub.resumeHeld()
     await verifying.value
     XCTAssertTrue(manager.session.ownership.pending)
@@ -2390,7 +2453,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
         default: _ = try await list.deleteSubscribe(subscribe: row)
         }
         XCTFail("远端目标变化后不能继续\(action)")
-      } catch APIError.serverMessage(let message) {
+      } catch APIError.requestRejected(let message) {
         XCTAssertTrue(message.contains("订阅已变化"))
       }
       let calls = await stub.calls(under: "/subscribe")
@@ -2434,7 +2497,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       do {
         _ = try await list.deleteSubscribe(subscribe: row)
         XCTFail("旧列表重试也必须复查")
-      } catch APIError.serverMessage(let message) {
+      } catch APIError.requestRejected(let message) {
         XCTAssertTrue(message.contains("订阅已变化"))
       }
     }
@@ -2462,7 +2525,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     do {
       _ = try await deletion.value
       XCTFail("复查期间原记录已从列表消失")
-    } catch APIError.serverMessage(let message) {
+    } catch APIError.requestRejected(let message) {
       XCTAssertTrue(message.contains("订阅已变化"))
     }
     let calls = await stub.calls(under: "/subscribe")
