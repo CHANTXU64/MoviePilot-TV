@@ -138,7 +138,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       user_name: "cw-admin",
       avatar: nil
     )
-    service.settings = GlobalSettings(BACKEND_VERSION: backendVersion)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: backendVersion)
     latestSelectionKey = service.profileKey.map { "home.latestMedia.selectedServer.v2_\($0)" }
     persistedSelectionKey = service.profileKey.map { "home.continueWatching.selectedServer.v1_\($0)" }
     if let latestSelectionKey { UserDefaults.standard.removeObject(forKey: latestSelectionKey) }
@@ -266,9 +266,10 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       (nil, .other),
       ("custom-build", .other),
     ]
+    XCTAssertEqual(HomeViewModel.rowFailure(for: forbidden, version: BackendVersion("v3.3.0").pending), .other)
     for entry in cases {
       XCTAssertEqual(
-        HomeViewModel.rowFailure(for: forbidden, backendVersion: entry.version), entry.expected,
+        HomeViewModel.rowFailure(for: forbidden, version: BackendVersion(entry.version)), entry.expected,
         "版本 \(entry.version ?? "未知")")
     }
   }

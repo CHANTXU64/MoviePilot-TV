@@ -122,6 +122,9 @@ extension APIError {
   }
 
   static func failureText(_ error: Error?, fallback: String, prefix: String = "") -> String {
+    if let failure = error as? VerificationFailure { return prefix + failure.localizedDescription }
+    if let changed = error as? BackendChanged { return prefix + changed.localizedDescription }
+    if case .backendVersionUnavailable = error as? APIError { return prefix + "暂时无法核实服务器版本，这次操作没有执行，请稍后再试。" }
     if let pending = error as? OwnershipUnconfirmed { return prefix + pending.localizedDescription }
     if let pending = error as? EpisodeTrialRecordsUnavailable { return prefix + pending.localizedDescription }
     guard let error = error as? APIError, error.configurationFailure != nil else { return fallback }

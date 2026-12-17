@@ -389,8 +389,8 @@ class TransferHistoryViewModel: ObservableObject {
           }
         } catch is CancellationError {
           break
-        } catch is OwnershipUnconfirmed {
-          failures.append("账号归属待核对，已停止删除剩余记录")
+        } catch let error as OwnershipUnconfirmed {
+          failures.append(error.credentialChanged ? "登录凭据已刷新，已停止删除剩余记录" : "账号归属待核对，已停止删除剩余记录")
           break
         } catch {
           failures.append("id: \(id)，\(error.localizedDescription)")

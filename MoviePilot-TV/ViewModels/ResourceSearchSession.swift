@@ -50,6 +50,7 @@ final class ResourceSearchSession: ObservableObject {
   private var networkTask: Task<Void, Never>?
   private var projectionTask: Task<Void, Never>?
   private var sessionSubscription: AnyCancellable?
+  private var ruleAccessObservation: AnyCancellable?
   private var started = false
   private var collectionStartCount = 0
   private var publishedPages: [String: Int] = [:]
@@ -90,11 +91,14 @@ final class ResourceSearchSession: ObservableObject {
     self.runs = SearchRunGate(apiService: apiService)
     // 以字节预算限制整次收集，另留系统和 UI 余量；不按某个资源条数假定对象大小。
     self.capacityBytes = capacityBytes ?? min(64 * 1024 * 1024, Int(ProcessInfo.processInfo.physicalMemory / 32))
+    ruleAccessObservation = apiService.ruleAccessChanges.sink { [weak self] _ in
+      guard let self, started, isSessionValid, !rulesBypassed else { return }
+      prepareRules()
+    }
     // 所属实例失效才收尾搜索。同账号换票保留已收到的结果。
     sessionSubscription = apiService.sessionInvalidationPublisher(for: session).sink { [weak self] in
       guard let self else { return }
       self.cancel()
-      self.rulePending = false
       self.canReapplyRules = false
       self.errorMessage = "登录状态已更新，请返回后重新搜索。"
     }
@@ -175,6 +179,8 @@ final class ResourceSearchSession: ObservableObject {
   }
 
   func cancel() {
+    ruleAccessObservation?.cancel()
+    rulePending = false
     runs.end()
     networkTask?.cancel(); ruleTask?.cancel(); projectionTask?.cancel()
     networkTask = nil; ruleTask = nil; projectionTask = nil
@@ -185,7 +191,8 @@ final class ResourceSearchSession: ObservableObject {
     ruleTask?.cancel()
     let hardID = SystemViewModel.currentSelectedHardFilterRuleId(apiService: apiService)
     let softID = SystemViewModel.currentSelectedSoftFilterRuleId(apiService: apiService)
-    let shouldFetch = apiService.accessPolicy.canReadRules && (hardID != nil || softID != nil)
+    let hasSelection = hardID != nil || softID != nil
+    let shouldFetch = hasSelection && apiService.accessPolicy.canReadRules
     refreshRuleAvailability()
     rulePending = true
     let api = apiService
@@ -199,7 +206,8 @@ final class ResourceSearchSession: ObservableObject {
         await self.processor.configure(selection)
         guard !Task.isCancelled, self.isSessionValid, self.rulePending else { return }
         self.rulePending = false
-        self.ruleNotice = nil
+        self.ruleNotice = hasSelection && !shouldFetch
+          ? "暂时无法读取已选的 TV 过滤规则，当前结果未应用这些规则。" : nil
         if !self.isCollecting { self.publishSnapshot(refreshTime: true) }
       } catch {
         guard let self, !Task.isCancelled, self.isSessionValid, self.rulePending,

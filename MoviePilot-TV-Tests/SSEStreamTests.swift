@@ -57,7 +57,7 @@ final class SSEStreamTests: XCTestCase {
   func testForbiddenSearchIsPermissionFailureOnlyOnV3() async throws {
     for version in [nil, "v2.15.6", "v3.0.0", "v3.3.5"] {
       let service = makeService()
-      service.settings = version.map { GlobalSettings(BACKEND_VERSION: $0) }
+      service.settingsForTesting = version.map { GlobalSettings(BACKEND_VERSION: $0) }
       do {
         for try await _ in service.searchTitleStream(keyword: "denied", sites: nil) {}
         XCTFail("权限被拒时流不能正常结束")

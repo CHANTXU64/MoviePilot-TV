@@ -263,19 +263,19 @@ final class AppUpdateTests: XCTestCase {
     XCTAssertTrue(model.versionStatusLines.isEmpty)
 
     // 留在设置页时切后台升级 MoviePilot，回来时全局设置刷新，状态行必须跟着变。
-    service.settings = GlobalSettings(BACKEND_VERSION: newer)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: newer)
     XCTAssertEqual(model.backendVersion, newer)
     XCTAssertEqual(
       model.versionStatusLines, ["当前连接的是较新的 MoviePilot \(newer)，可能有兼容性问题"])
 
     // 成功读到设置但版本字段缺失：清空状态，不能继续显示旧的“较新版本”。
-    service.settings = GlobalSettings(BACKEND_VERSION: nil)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: nil)
     XCTAssertNil(model.backendVersion)
     XCTAssertTrue(model.versionStatusLines.isEmpty)
 
-    service.settings = GlobalSettings(BACKEND_VERSION: newer)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: newer)
     XCTAssertNotNil(model.backendVersionStatusLine)
-    service.settings = nil
+    service.settingsForTesting = nil
     XCTAssertNil(model.backendVersion)
     XCTAssertTrue(model.versionStatusLines.isEmpty)
   }

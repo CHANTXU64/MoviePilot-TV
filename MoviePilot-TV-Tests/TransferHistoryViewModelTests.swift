@@ -64,25 +64,25 @@ final class TransferHistoryViewModelTests: XCTestCase {
 
     XCTAssertFalse(viewModel.isAiRedoEnabled)
 
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{}"#.utf8)
     )
     XCTAssertFalse(viewModel.isAiRedoEnabled)
 
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":null}"#.utf8)
     )
     XCTAssertFalse(viewModel.isAiRedoEnabled)
 
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":false}"#.utf8)
     )
     XCTAssertFalse(viewModel.isAiRedoEnabled)
 
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1084,7 +1084,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
       token: accountA.access_token,
       currentUser: accountA
     )
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1315,7 +1315,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
     await TransferHistoryURLProtocol.stub.reset()
     service.baseURLForTesting = "http://transfer-history-tests.local"
     configureManageUser(service)
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1413,7 +1413,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
 
     service.baseURLForTesting = "http://transfer-history-tests.local"
     configureManageUser(service)
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1473,7 +1473,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
     let service = APIService.isolatedTestingInstance()
     service.baseURLForTesting = "http://transfer-history-tests.local"
     configureManageUser(service)
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self, from: Data(#"{"AI_AGENT_ENABLE":true,"BACKEND_VERSION":"v3.3.5"}"#.utf8))
     let stub = TransferHistoryURLProtocol.stub
     await stub.reset()
@@ -1505,7 +1505,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
     await TransferHistoryURLProtocol.stub.reset()
     service.baseURLForTesting = "http://transfer-history-tests.local"
     configureManageUser(service)
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1562,7 +1562,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
       token: accountA.access_token,
       currentUser: accountA
     )
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1639,7 +1639,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
       token: accountA.access_token,
       currentUser: accountA
     )
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1725,7 +1725,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
       token: accountA.access_token,
       currentUser: accountA
     )
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1865,7 +1865,7 @@ private struct TransferHistoryServiceSnapshot {
       token: token,
       currentUser: currentUser
     )
-    service.settings = settings
+    service.settingsForTesting = settings
 
     if let serverURLDefaults {
       UserDefaults.standard.set(serverURLDefaults, forKey: "serverURL")

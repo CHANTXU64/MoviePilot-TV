@@ -2957,7 +2957,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
     for version in ["v3.2.9", nil] as [String?] {
       backend.reset()
       try await withService { api, service, _, request in
-        api.settings?.BACKEND_VERSION = version
+        api.settingsForTesting?.BACKEND_VERSION = version
         let result = await service.start(request)
         XCTAssertEqual(result, .unavailable(EpisodeTrialAvailability.requirementMessage))
         XCTAssertEqual(backend.requestCount, 0)
@@ -2977,7 +2977,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
         service.tearDown()
 
         backend.loseSearchReceipt(afterQueueing: nil)
-        api.settings?.BACKEND_VERSION = version
+        api.settingsForTesting?.BACKEND_VERSION = version
         let sleeper = ScriptedSleeper(drive: [.proceed])
         let resumed = EpisodeTrialService(api: api, defaults: defaults, sleep: sleeper.sleep) { _, _ in .notOnServer }
         defer { resumed.tearDown() }
@@ -2999,7 +2999,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       XCTAssertNil(service.credentials.first?.batchID)
       service.tearDown()
 
-      api.settings?.BACKEND_VERSION = "v3.2.9"
+      api.settingsForTesting?.BACKEND_VERSION = "v3.2.9"
       backend.finishSearch(submitted: false)
       let sleeper = ScriptedSleeper(drive: [.proceed])
       let resumed = EpisodeTrialService(api: api, defaults: defaults, sleep: sleeper.sleep) { _, _ in .notOnServer }
@@ -3648,7 +3648,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       access_token: "trial-fixture", token_type: "bearer", super_user: FlexibleBool(superUser),
       permissions: nil, user_id: 81, user_name: "fixture", avatar: nil)
     api.replaceSessionForTesting(baseURL: "https://episode-trial.local", token: token.access_token, currentUser: token)
-    api.settings = GlobalSettings(BACKEND_VERSION: "v3.2.10")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.10")
     let availability = availability ?? { _, _ in library }
     // 规则按「之前已保存」放进存储再建服务，不经过 saveRule，免得保存触发后台补齐规则。
     if let rule, let profileKey = api.profileKey {

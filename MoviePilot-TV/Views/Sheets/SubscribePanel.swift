@@ -209,7 +209,7 @@ struct SubscribePanel: View {
         onSubscribe()
       }
     }
-    guard viewModel.filterGroupWarning != nil else { return nil }
+    guard viewModel.canRetryFilterGroups else { return nil }
     return {
       guard isContentVisible, !isSaving else { return }
       viewModel.retryFilterGroups()

@@ -61,12 +61,14 @@ extension APIService {
   /// 还要再看本地列表或编辑器是否已变化。已核实的同一份凭据不增加请求。
   func withVerifiedSubscription<Result>(
     _ target: SubscriptionWriteTarget,
+    requiring requirement: MutationRequirement = .fixed, from version: BackendVersion? = nil,
     isCurrent: () throws -> Bool = { true },
     perform: (Int) async throws -> Result
   ) async throws -> Result? {
     try validateSessionSnapshot(target.snapshot)
-    let wasPending = !session.canMaintainAccount
-    return try await withVerifiedMutation {
+    let wasPending = !session.canMaintainAccount || sessionManager?.renewal != nil
+      || (requirement.requiresVersion(for: currentUser) && backendVersion.confirmed == nil)
+    return try await withVerifiedMutation(requiring: requirement, from: version) {
       guard accessPolicy.canSubscribe, try isCurrent() else { return nil }
       if wasPending || target.origin.verifiedCredential != session.credentialID {
         _ = try await recheckSubscription(target)

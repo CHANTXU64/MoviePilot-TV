@@ -13,7 +13,7 @@ class SubscriptionHandler: ObservableObject {
   @Published var forkSheetRequest: SubscribeShare? {
     didSet {
       if forkSheetRequest?.id != oldValue?.id {
-        forkErrorMessage = nil
+        forkOperationError = nil
         activeForkOperation?.dismissed = true
       }
     }
@@ -23,16 +23,15 @@ class SubscriptionHandler: ObservableObject {
   @Published var notificationMessage = ""
   @Published var notificationType: NotificationType = .info
   @Published var notificationSerial = 0
-  @Published private(set) var forkErrorMessage: String?
+  @Published private var forkOperationError: String?
+  var forkErrorMessage: String? { forkCapability.unavailableReason ?? forkOperationError }
   @Published private(set) var unsubscribeConfirmationMessage: String?
 
   private let apiService: APIService
   private var cancellables = Set<AnyCancellable>()
 
   var forkCapability: BackendCapability {
-    BackendCapabilities.capability(
-      for: .forkSubscription,
-      backendVersion: apiService.settings?.BACKEND_VERSION)
+    BackendCapabilities.capability(for: .forkSubscription, version: apiService.backendVersion)
   }
   private let injectedMediaPreloader: MediaPreloader?
   /// 调用时解析当前会话的预载器，避免持有已拆除作用域里的旧实例。
@@ -62,7 +61,7 @@ class SubscriptionHandler: ObservableObject {
       .dropFirst()
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
-    apiService.$settings.sink { [weak self] _ in
+    apiService.backendVersionChanges.sink { [weak self] _ in
       self?.objectWillChange.send()
     }.store(in: &cancellables)
   }
@@ -190,7 +189,7 @@ class SubscriptionHandler: ObservableObject {
     forkSheetRequest = nil
     activeForkOperation?.dismissed = true
     pendingForkReceipt = nil
-    forkErrorMessage = nil
+    forkOperationError = nil
   }
 
   private func unsubscribe(_ item: MediaInfo, target: SubscriptionWriteTarget) async {
@@ -229,15 +228,12 @@ class SubscriptionHandler: ObservableObject {
       return receipt.subscriptionId
     }
 
-    if let reason = forkCapability.unavailableReason {
-      forkErrorMessage = reason
-      return nil
-    }
+    guard forkCapability.isAvailable else { return nil }
 
     guard activeForkOperation?.shareID != share.id else { return nil }
     let operation = ForkOperation(shareID: share.id)
     activeForkOperation = operation
-    forkErrorMessage = nil
+    forkOperationError = nil
     let snapshot = apiService.sessionSnapshot()
     defer {
       if activeForkOperation?.id == operation.id {
@@ -268,7 +264,7 @@ class SubscriptionHandler: ObservableObject {
       guard activeForkOperation == operation else { return nil }
       Logger.error("Failed to fork subscription: \(error)")
       let title = share.displayTitle ?? "该订阅"
-      forkErrorMessage = APIError.failureText(
+      forkOperationError = APIError.failureText(
         error, fallback: "暂时无法复用订阅《\(title)》，请稍后重试。", prefix: "复用订阅《\(title)》时")
       return nil
     }

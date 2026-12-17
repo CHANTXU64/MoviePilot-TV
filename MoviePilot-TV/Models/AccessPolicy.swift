@@ -3,11 +3,11 @@ import Foundation
 /// 页面跟随 Web 路由。操作和返回数据的范围分别按后端端点判断，不能由页面反推。
 struct AccessPolicy {
   private let permissions: UserPermissions
-  private let backendVersion: String?
+  private let version: BackendVersion
 
-  init(user: Token?, backendVersion: String? = nil) {
+  init(user: Token?, version: BackendVersion) {
     permissions = user?.userPermissions ?? UserPermissions(isAdministrator: false, flags: nil)
-    self.backendVersion = backendVersion
+    self.version = version
   }
 
   var isAdministrator: Bool { permissions.isAdministrator }
@@ -61,9 +61,16 @@ struct AccessPolicy {
     return supportsDownloadPermissionState && canAddDownload ? .own : .unavailable
   }
 
-  var canReadRules: Bool {
-    isAdministrator || ((canSubscribe || canSearchResources) && available(since: "v3.0.0"))
+  enum RuleAccess { case available, pendingVersion, unavailable }
+
+  var ruleAccess: RuleAccess {
+    if isAdministrator { return .available }
+    guard canSubscribe || canSearchResources else { return .unavailable }
+    guard version.confirmed != nil else { return .pendingVersion }
+    return available(since: "v3.0.0") ? .available : .unavailable
   }
+
+  var canReadRules: Bool { ruleAccess == .available }
 
   var distinguishesForbidden: Bool { available(since: "v3.0.0") }
 
@@ -73,7 +80,7 @@ struct AccessPolicy {
     guard canSearchResources else { return .unavailable }
     if available(since: "v3.3.5") { return .site }
     guard permissions.allows(.manage) else { return .rss }
-    return MoviePilotVersion(backendVersion) == nil ? .unverifiedSite : .legacySite
+    return version.confirmed == nil ? .unverifiedSite : .legacySite
   }
 
   func searchSiteRange(for sites: [Site]) -> SearchSiteScope.Range {
@@ -93,6 +100,6 @@ struct AccessPolicy {
   }
 
   private func available(since minimum: String) -> Bool {
-    BackendVersionGate.isAvailable(since: minimum, backendVersion: backendVersion)
+    version.confirmedSupports(minimum)
   }
 }

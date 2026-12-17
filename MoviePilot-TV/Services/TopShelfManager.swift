@@ -137,6 +137,15 @@ final class TopShelfManager: ObservableObject {
           self?.handleSettingsChange(settings)
         }
       }
+      if !initial, state.canMaintainAccount, self.isAvailableForCurrentBackend,
+        let settings = self.currentSessionSettings, let published = try? self.store?.loadState(),
+        published.selection == self.selection, self.isSelectionPermitted(in: state),
+        published.refreshConfiguration == self.refreshConfiguration(for: state, settings: settings)
+      {
+        // 只更新扩展下次请求用的凭据。配置、账号和选择没变，保留本次同步及其发布资格。
+        self.updateRefreshConfiguration(for: state)
+        return
+      }
       self.handleSessionChange(state, scheduleRefresh: !initial || refreshImmediately)
     }.store(in: &cancellables)
   }
@@ -536,7 +545,7 @@ final class TopShelfManager: ObservableObject {
   }
 
   private func isSelectionPermitted(in state: APIServiceSessionState) -> Bool {
-    AccessPolicy(user: state.currentUser).canPublish(selection)
+    AccessPolicy(user: state.currentUser, version: state.backendVersion).canPublish(selection)
   }
 
   @discardableResult

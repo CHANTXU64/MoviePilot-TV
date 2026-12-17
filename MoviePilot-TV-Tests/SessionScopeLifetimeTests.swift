@@ -23,7 +23,7 @@ final class SessionScopeLifetimeTests: XCTestCase {
     XCTAssertNil(settings.refreshOutcome)
     XCTAssertEqual(service.session, initial)
 
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
     XCTAssertEqual(settings.backendVersion, "v3.3.5")
   }
 
@@ -33,7 +33,7 @@ final class SessionScopeLifetimeTests: XCTestCase {
     var root: SessionManager? = APIService.isolatedManager()
     let service = try XCTUnwrap(root?.current)
     configure(service)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
 
     root?.logout()
     let replacement = try XCTUnwrap(root?.current)

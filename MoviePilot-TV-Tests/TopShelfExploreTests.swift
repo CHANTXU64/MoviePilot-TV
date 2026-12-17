@@ -23,7 +23,7 @@ final class TopShelfExploreTests: XCTestCase {
     service = APIService.isolatedTestingInstance()
     service.replaceSessionForTesting(
       baseURL: "http://explore.local/mp", token: "test", currentUser: token())
-    service.settings = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
+    service.settingsForTesting = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [TopShelfExploreURLProtocol.self]
     transport = URLSession(configuration: config)

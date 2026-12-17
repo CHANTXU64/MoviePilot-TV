@@ -12,7 +12,7 @@ nonisolated enum EpisodeTrialAvailability {
   static let minimumBackendVersion = "v3.2.10"
 
   static func supports(backendVersion: String?) -> Bool {
-    BackendVersionGate.isAvailable(since: minimumBackendVersion, backendVersion: backendVersion)
+    BackendVersionGate.isAvailableForReading(since: minimumBackendVersion, backendVersion: backendVersion)
   }
 
   /// 试看要读写所有人的订阅、下载器和整理记录，只对管理员开放。

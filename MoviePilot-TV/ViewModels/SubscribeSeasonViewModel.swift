@@ -679,7 +679,7 @@ class SubscribeSeasonViewModel: ObservableObject {
     let sessionSnapshot = apiService.sessionSnapshot()
 
     do {
-      try await apiService.withVerifiedMutation {
+      try await apiService.withVerifiedMutation(requiring: confirmed.deletesWholeSeason ? .subscription : .fixed) {
         try await refreshSubscriptionSummaries(forceRefresh: true, checkingSeason: seasonNumber)
         guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
         guard let summary = seasonSubscriptions[seasonNumber] else {

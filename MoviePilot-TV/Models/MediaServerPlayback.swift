@@ -132,7 +132,7 @@ nonisolated enum InAppPlaybackAvailability {
   static let minimumBackendVersion = "v3.2.6"
 
   static func supports(backendVersion: String?) -> Bool {
-    BackendVersionGate.isAvailable(since: minimumBackendVersion, backendVersion: backendVersion)
+    BackendVersionGate.isAvailableForReading(since: minimumBackendVersion, backendVersion: backendVersion)
   }
 
   /// 后端支持且用户没在设置里关掉。

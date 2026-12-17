@@ -44,6 +44,11 @@ nonisolated struct MoviePilotVersion: Hashable, Comparable, Sendable, CustomStri
     "v\(major).\(minor).\(patch)" + (hotfix.map { "-\($0)" } ?? "")
   }
 
+  fileprivate func isAtLeast(_ minimum: String) -> Bool {
+    guard let threshold = MoviePilotVersion(minimum) else { return false }
+    return self >= threshold
+  }
+
   static func < (lhs: Self, rhs: Self) -> Bool {
     if lhs.major != rhs.major { return lhs.major < rhs.major }
     if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
@@ -52,23 +57,59 @@ nonisolated struct MoviePilotVersion: Hashable, Comparable, Sendable, CustomStri
   }
 }
 
+/// 上次确认的版本只供展示和普通读取。权限、范围和写入使用本轮确认值。
+nonisolated enum BackendVersion: Equatable, Sendable {
+  case confirmed(MoviePilotVersion)
+  case provisional(MoviePilotVersion)
+  case unknown
+
+  init(_ raw: String?) {
+    self = MoviePilotVersion(raw).map(Self.confirmed) ?? .unknown
+  }
+
+  var readable: MoviePilotVersion? {
+    switch self {
+    case .confirmed(let version), .provisional(let version): version
+    case .unknown: nil
+    }
+  }
+
+  var confirmed: MoviePilotVersion? {
+    if case .confirmed(let version) = self { return version }
+    return nil
+  }
+
+  var pending: Self { readable.map(Self.provisional) ?? .unknown }
+
+  var endpoints: any BackendEndpointBuilding {
+    BackendEndpoints.resolve(version: readable)
+  }
+
+  func supportsReading(_ minimum: String) -> Bool {
+    readable?.isAtLeast(minimum) == true
+  }
+
+  func confirmedSupports(_ minimum: String) -> Bool {
+    BackendVersionGate.isAvailable(since: minimum, version: self)
+  }
+}
+
 /// 按后端版本开放新行为、或提示从某版本起才有的副作用。两种极性相反，不能混用（`.agents/engineering-invariants.md` §7）；
 /// 起始版本登记在各自的使用处。已知缺陷版本门禁按缺陷区间判断，不走这里（见 `BackendCapability`）。
 nonisolated enum BackendVersionGate {
   /// 新行为、新取值从 `minimum` 起才成立：可解析且不低于它（含热修复和尚未登记的更新版本）才开放；读不出或无法解析时不开放。
-  static func isAvailable(since minimum: String, backendVersion: String?) -> Bool {
-    guard let version = MoviePilotVersion(backendVersion), let minimum = MoviePilotVersion(minimum) else {
-      return false
-    }
-    return version >= minimum
+  static func isAvailableForReading(since minimum: String, backendVersion: String?) -> Bool {
+    MoviePilotVersion(backendVersion)?.isAtLeast(minimum) == true
+  }
+
+  static func isAvailable(since minimum: String, version: BackendVersion) -> Bool {
+    version.confirmed?.isAtLeast(minimum) == true
   }
 
   /// 破坏性副作用从 `minimum` 起才发生：只有已解析且低于它时才确定不会发生；读不出或无法解析时按会发生处理，照常提示。
-  static func mayHaveSideEffect(since minimum: String, backendVersion: String?) -> Bool {
-    guard let version = MoviePilotVersion(backendVersion), let minimum = MoviePilotVersion(minimum) else {
-      return true
-    }
-    return version >= minimum
+  static func mayHaveSideEffect(since minimum: String, version: BackendVersion) -> Bool {
+    guard let actual = version.confirmed, let minimum = MoviePilotVersion(minimum) else { return true }
+    return actual >= minimum
   }
 }
 
@@ -154,7 +195,7 @@ nonisolated enum BackendCapabilities {
   private static let knownDefects = [
     KnownDefect(
       feature: .forkSubscription,
-      firstAffected: MoviePilotVersion("v3.0.1")!,
+      firstAffected: MoviePilotVersion("v3.0.0")!,
       firstFixed: MoviePilotVersion("v3.0.5")!,
       reason: { version in
         "当前 MoviePilot \(version) 的复用订阅接口存在已知问题，可能创建成功却返回失败。为避免重复创建，此版本暂不可复用；升级到 v3.0.5 或更高版本后即可使用。普通订阅与编辑仍可使用。"
@@ -163,13 +204,18 @@ nonisolated enum BackendCapabilities {
     )
   ]
 
-  static func capability(for feature: BackendFeature, backendVersion: String?) -> BackendCapability
-  {
-    guard let version = MoviePilotVersion(backendVersion),
+  static func capability(for feature: BackendFeature, version: BackendVersion) -> BackendCapability {
+    // 上次已确认命中缺陷时，版本暂时读不到不能解除拦截。没有可用版本时仍按未知放行。
+    guard let readable = version.readable,
       let defect = knownDefects.first(where: {
-        $0.feature == feature && version >= $0.firstAffected && version < $0.firstFixed
+        $0.feature == feature && readable >= $0.firstAffected && readable < $0.firstFixed
       })
     else { return BackendCapability(unavailableReason: nil, unavailableHint: nil) }
-    return BackendCapability(unavailableReason: defect.reason(version), unavailableHint: defect.hint)
+    if case .provisional = version {
+      return BackendCapability(
+        unavailableReason: "上次确认的 MoviePilot \(readable) 存在复用订阅后误报失败的问题。请等服务器版本核实后再操作。",
+        unavailableHint: "复用订阅（版本待核实）")
+    }
+    return BackendCapability(unavailableReason: defect.reason(readable), unavailableHint: defect.hint)
   }
 }

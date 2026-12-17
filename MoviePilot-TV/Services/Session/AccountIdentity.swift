@@ -55,20 +55,21 @@ struct AccountOwnership: Codable, Equatable {
 }
 
 enum OwnerEvidence: Equatable {
+  static let minimumBackendVersion = "v3.2.0"
+
   case owner(String)
   case denied(Int)
   case unavailable
   case malformed
 
   func resolve(version: String?, authenticated: Bool) -> AccountOwner? {
-    if MoviePilotVersion(version) != nil,
-      !BackendVersionGate.isAvailable(since: "v3.2.0", backendVersion: version)
-    {
+    let backend = BackendVersion(version)
+    if backend.confirmed != nil, !backend.confirmedSupports(Self.minimumBackendVersion) {
       return .unsupported
     }
     switch self {
     case .owner(let id): return .verified(id)
-    case .denied where authenticated && MoviePilotVersion(version) != nil: return .unsupported
+    case .denied where authenticated && backend.confirmed != nil: return .unsupported
     default: return nil
     }
   }
@@ -76,9 +77,15 @@ enum OwnerEvidence: Equatable {
 
 enum SessionOperation {
   @TaskLocal static var isBackground = false
-  @TaskLocal static var verifiedMutation: APIServiceSessionSnapshot?
+  @TaskLocal static var verifiedMutation: VerifiedMutation?
 }
 
 struct OwnershipUnconfirmed: LocalizedError {
-  var errorDescription: String? { "暂时无法核实当前账号，这次操作没有执行，请稍后再试" }
+  var credentialChanged = false
+
+  var errorDescription: String? {
+    credentialChanged
+      ? "登录凭据已刷新，这次操作没有执行，请重新操作"
+      : "暂时无法核实当前账号，这次操作没有执行，请稍后再试"
+  }
 }

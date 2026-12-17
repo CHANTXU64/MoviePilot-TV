@@ -10,12 +10,12 @@ import XCTest
 final class ForkOperationOwnerTests: XCTestCase {
   func testCapabilityChangesPublishToSubscribedViews() {
     let service = APIService.isolatedTestingInstance()
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.0.4")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.0.4")
     let handler = SubscriptionHandler(apiService: service)
     XCTAssertFalse(handler.forkCapability.isAvailable)
     var published = false
     let observation = handler.objectWillChange.sink { published = true }
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.0.5")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.0.5")
     XCTAssertTrue(published)
     XCTAssertTrue(handler.forkCapability.isAvailable)
     withExtendedLifetime(observation) {}
@@ -286,7 +286,7 @@ private func configureForkOwnerUser(_ service: APIService) {
     user_name: "fork-owner",
     avatar: nil
   )
-  service.settings = GlobalSettings(BACKEND_VERSION: "v3.0.10-1")
+  service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.0.10-1")
 }
 
 @MainActor

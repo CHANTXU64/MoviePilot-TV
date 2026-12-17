@@ -399,7 +399,7 @@ final class DoubanDiscussionViewModelTests: XCTestCase {
       token: account.access_token,
       currentUser: account
     )
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.1")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.1")
 
     try await waitUntil("取消后变成失败") { viewModel.doubanRowState(for: .comment) == .failed }
     XCTAssertTrue(viewModel.isDoubanDiscussionSectionVisible)
@@ -421,7 +421,7 @@ final class DoubanDiscussionViewModelTests: XCTestCase {
     viewModel.applyFullDetail(detail)
     try await waitUntil("短评第一页") { viewModel.doubanCommentsPaginator.items.count == 10 }
 
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.0")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.0")
     let lastID = try XCTUnwrap(viewModel.doubanCommentsPaginator.items.last?.id)
     await viewModel.doubanCommentsPaginator.loadMore(lastID)
     try await Task.sleep(for: .milliseconds(150))
@@ -438,7 +438,7 @@ final class DoubanDiscussionViewModelTests: XCTestCase {
     detail: MediaInfo,
     backendVersion: String?
   ) -> MediaDetailViewModel {
-    service.settings = GlobalSettings(BACKEND_VERSION: backendVersion)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: backendVersion)
     return MediaDetailViewModel(detail: detail, apiService: service)
   }
 

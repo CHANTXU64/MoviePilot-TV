@@ -16,9 +16,10 @@ struct StoredSessionRecord: Codable {
   let password: String?
   let imageNamespace: String
   var ownership: AccountOwnership?
+  var lastConfirmedBackendVersion: String?
 
   enum CodingKeys: String, CodingKey {
-    case formatVersion, revision, baseURL, token, currentUser, username, password, imageNamespace, ownership
+    case formatVersion, revision, baseURL, token, currentUser, username, password, imageNamespace, ownership, lastConfirmedBackendVersion
   }
 }
 
@@ -194,7 +195,8 @@ final class SessionStore {
         token: record.token,
         currentUser: restoredUser,
         imageNamespace: record.imageNamespace,
-        ownership: ownership
+        ownership: ownership,
+        backendVersion: profile == nil ? .unknown : BackendVersion(record.lastConfirmedBackendVersion).pending
       ),
       username: record.username,
       password: record.password,

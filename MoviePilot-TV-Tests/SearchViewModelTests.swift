@@ -359,7 +359,7 @@ final class SearchViewModelTests: XCTestCase {
     service.baseURLForTesting = "http://search-tests.local"
     configureSearchPermissionSession(service)
     // 低于分页起始版本，走流式 searchStreamTask 而非 pagedSearch。
-    service.settings = GlobalSettings(BACKEND_VERSION: "v2.13.14")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.13.14")
 
     let viewModel = SearchViewModel(apiService: service)
     viewModel.searchType = .resource
@@ -400,7 +400,7 @@ final class SearchViewModelTests: XCTestCase {
     await SearchViewModelURLProtocol.stub.setGate(fallbackGate, forPath: "/api/v1/search/title")
     service.baseURLForTesting = "http://search-tests.local"
     configureSearchPermissionSession(service)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v2.13.14")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.13.14")
 
     let viewModel = SearchViewModel(apiService: service)
     viewModel.searchType = .resource

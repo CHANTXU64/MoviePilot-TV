@@ -195,7 +195,7 @@ private struct PersonImageServiceSnapshot {
 
   func restore(to service: APIService) {
     service.baseURLForTesting = baseURL
-    service.settings = settings
+    service.settingsForTesting = settings
     service.useImageCache = useImageCache
   }
 }

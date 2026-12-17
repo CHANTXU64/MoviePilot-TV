@@ -307,7 +307,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     TopShelfLaunchURLProtocol.automaticallyRespondToCurrentUser()
     let model = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await model.prepareStartupIfNeeded()
-    service.settings = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
+    service.settingsForTesting = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let suite = "TopShelfBackground-\(UUID())"
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -564,7 +564,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
 
   func testPublishedCardRestoresDetailAndBackdropFromDiskWithoutDownloadingOnOpen() async throws {
     let service = makeService()
-    service.settings = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
+    service.settingsForTesting = try JSONDecoder().decode(GlobalSettings.self, from: Data("{}".utf8))
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let suite = "TopShelfPrepared-\(UUID())"
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

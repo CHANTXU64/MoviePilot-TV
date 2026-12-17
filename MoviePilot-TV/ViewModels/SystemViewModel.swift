@@ -711,6 +711,10 @@ class SystemViewModel: ObservableObject {
 
     // 留在设置页时切后台升级 MoviePilot 再回来，全局设置会被刷新；状态行跟着它走，不能停在旧版本。
     // 成功读到设置但版本字段为空时也要清空：这与“没有版本号时不显示”一致；读取失败沿用旧值，不下发空设置。
+    apiService.ruleAccessChanges.filter { $0 != .available }.sink { [weak self] _ in
+      self?.customFilterRules = []
+      self?.rulesLoadFailed = false
+    }.store(in: &cancellables)
     apiService.$settings
       .sink { [weak self] settings in
         guard let self else { return }
@@ -894,6 +898,7 @@ class SystemViewModel: ObservableObject {
     }
     do {
       let rules = try await apiService.fetchCustomFilterRules()
+      guard apiService.isValid, apiService.accessPolicy.canReadRules, !Task.isCancelled else { return }
       customFilterRules = rules
       rulesLoadFailed = false
       Logger.info("[SystemViewModel] 加载到 \(customFilterRules.count) 个自定义过滤规则")

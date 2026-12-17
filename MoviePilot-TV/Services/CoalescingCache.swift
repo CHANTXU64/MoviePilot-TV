@@ -170,8 +170,13 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
 
   /// 推进代际并清空缓存。用于会话切换或会改变结果的 mutation 之后。
   func invalidateAll() {
-    generation &+= 1
     entries.removeAll()
+    invalidateInFlight()
+  }
+
+  /// 保留已完成的值，只让仍在等待旧结果的调用者重新加载。
+  func invalidateInFlight() {
+    generation &+= 1
     latestFlights.removeAll()
   }
 

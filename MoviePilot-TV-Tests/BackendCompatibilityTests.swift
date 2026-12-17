@@ -1124,7 +1124,7 @@ private struct BackendServiceSnapshot {
       currentUser: currentUser
     )
     service.fixtureManager.loginDraft = loginDraft
-    service.settings = settings
+    service.settingsForTesting = settings
     service.useImageCache = useImageCache
     service.restorePersistenceSnapshotForTesting(persistence)
     if let serverURLDefaults {

@@ -143,7 +143,7 @@ struct ResourceSearchQuery {
   var isMediaSearch = false
 
   static func supportsPaging(backendVersion: String?) -> Bool {
-    BackendVersionGate.isAvailable(since: "v3.1.2-1", backendVersion: backendVersion)
+    BackendVersionGate.isAvailableForReading(since: "v3.1.2-1", backendVersion: backendVersion)
   }
 }
 

@@ -140,7 +140,11 @@ nonisolated enum BackendEndpoints {
   /// `UnresolvedBackendEndpoints`，拒绝订阅写回和按媒体删除订阅，避免猜错协议改错数据。
   /// 删除 `Services/BackendProtocol/MoviePilotV2` 后，把函数体固定为 `V3BackendEndpoints()`。
   static func resolve(backendVersion: String?) -> any BackendEndpointBuilding {
-    guard let version = MoviePilotVersion(backendVersion) else {
+    resolve(version: MoviePilotVersion(backendVersion))
+  }
+
+  static func resolve(version: MoviePilotVersion?) -> any BackendEndpointBuilding {
+    guard let version else {
       return UnresolvedBackendEndpoints()
     }
     return version < MoviePilotV2Support.pairedIdentityMinimumVersion

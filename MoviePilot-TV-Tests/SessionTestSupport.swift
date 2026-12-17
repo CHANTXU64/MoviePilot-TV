@@ -360,7 +360,7 @@ struct SystemSessionServiceSnapshot {
       password: storedPassword
     )
     service.fixtureManager.loginDraft = loginDraft
-    service.settings = settings
+    service.settingsForTesting = settings
     service.useImageCache = useImageCache
     service.restorePersistenceSnapshotForTesting(persistence)
     restoreCredential(
@@ -404,6 +404,14 @@ struct SystemSessionServiceSnapshot {
 actor SessionRefreshURLProtocolStub {
   func readCachePolicy(for path: String) -> URLRequest.CachePolicy? {
     requests.last { $0.httpMethod == "GET" && $0.url?.path == "/api/v1" + path }?.cachePolicy
+  }
+
+  func queries(_ path: String) -> [[String: String]] {
+    requests.compactMap { request in
+      guard let url = request.url, url.path == "/api/v1" + path else { return nil }
+      let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+      return items.reduce(into: [:]) { $0[$1.name] = $1.value }
+    }
   }
 
   func calls(under prefix: String) -> [String] {

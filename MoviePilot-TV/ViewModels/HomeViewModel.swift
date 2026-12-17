@@ -422,10 +422,9 @@ class HomeViewModel: ObservableObject {
   private nonisolated static let bindingInvalidMessage = "媒体服务器账号绑定已失效，请重新绑定"
 
   /// 版本读不出时按普通失败提示：宁可少一条重绑引导，也不叫错人重绑。
-  nonisolated static func rowFailure(for error: Error, backendVersion: String?) -> RowFailure {
+  nonisolated static func rowFailure(for error: Error, version: BackendVersion) -> RowFailure {
     guard
-      BackendVersionGate.isAvailable(
-        since: bindingInvalidMinimumBackendVersion, backendVersion: backendVersion),
+      version.confirmedSupports(bindingInvalidMinimumBackendVersion),
       case .confirmedForbidden(statusCode: 403, let message)? = error as? APIError,
       message?.trimmingCharacters(in: .whitespacesAndNewlines) == bindingInvalidMessage
     else { return .other }
@@ -467,9 +466,7 @@ class HomeViewModel: ObservableObject {
   private func readServerItems(
     _ servers: [String], row: MediaServerItemRow, session: APIServiceSessionSnapshot
   ) async -> ServerItemsRead {
-    // 版本在进任务组前读一次：任务组闭包不在 MainActor 上，读不到 `settings`。
-    let backendVersion = apiService.settings?.BACKEND_VERSION
-    return await withTaskGroup(of: (String, ServerItemOutcome).self) { group in
+    await withTaskGroup(of: (String, ServerItemOutcome).self) { group in
       for server in servers {
         group.addTask {
           let label = row.logName
@@ -480,7 +477,7 @@ class HomeViewModel: ObservableObject {
             return (server, .cancelled)
           } catch {
             Logger.error("加载服务器 \(server) \(label)失败: \(error)")
-            return (server, .failed(Self.rowFailure(for: error, backendVersion: backendVersion)))
+            return (server, .failed(error))
           }
         }
       }
@@ -490,8 +487,8 @@ class HomeViewModel: ObservableObject {
         switch outcome {
         case .success(let items):
           read.byServer[serverName] = items
-        case .failed(let failure):
-          read.failures[serverName] = failure
+        case .failed(let error):
+          read.failures[serverName] = Self.rowFailure(for: error, version: apiService.backendVersion)
         case .cancelled:
           break
         }
@@ -502,7 +499,7 @@ class HomeViewModel: ObservableObject {
 
   private enum ServerItemOutcome {
     case success([MediaServerPlayItem])
-    case failed(RowFailure)
+    case failed(Error)
     case cancelled
   }
 

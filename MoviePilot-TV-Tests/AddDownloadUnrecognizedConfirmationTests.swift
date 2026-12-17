@@ -12,12 +12,18 @@ private actor AddDownloadUnrecognizedStub {
   static let shared = AddDownloadUnrecognizedStub()
 
   private var queuedResponses: [String] = []
+  private(set) var settingsResponse = (200, "{}")
+
+  func setSettings(status: Int = 200, version: String? = nil) {
+    settingsResponse = (status, version.map { #"{"BACKEND_VERSION":"\#($0)"}"# } ?? "{}")
+  }
   private var capturedBodies: [Data] = []
   private var heldRequest: Int?
   private var heldResponse: CheckedContinuation<Void, Never>?
 
   func reset(responses: [String], holdingRequest: Int? = nil) {
     releaseResponse()
+    setSettings()
     heldRequest = holdingRequest
     queuedResponses = responses
     capturedBodies.removeAll()
@@ -66,6 +72,14 @@ private final class AddDownloadUnrecognizedURLProtocol: URLProtocol {
     let box = AddDownloadUnrecognizedURLProtocolClientBox(protocolInstance: self, client: client)
     // 面板显示时还会加载设置，只有添加下载请求参与回放和计数。
     if box.request.httpMethod == "GET" {
+      if box.request.url?.path.hasSuffix("/system/global") == true {
+        loadingTask = Task {
+          let (status, json) = await AddDownloadUnrecognizedStub.shared.settingsResponse
+          if status < 0 { box.failWithNetworkError(code: status) }
+          else { box.succeed(with: json, status: status) }
+        }
+        return
+      }
       let directories = box.request.url?.path.hasSuffix("/Directories") == true
       box.succeed(with: directories ? #"{"value":[]}"# : "[]")
       return
@@ -116,11 +130,11 @@ private final class AddDownloadUnrecognizedURLProtocolClientBox: @unchecked Send
     self.request = protocolInstance.request
   }
 
-  func succeed(with responseText: String) {
+  func succeed(with responseText: String, status: Int = 200) {
     guard let url = request.url else { return }
     let httpResponse = HTTPURLResponse(
       url: url,
-      statusCode: 200,
+      statusCode: status,
       httpVersion: "HTTP/1.1",
       headerFields: ["Content-Type": "application/json"]
     )!
@@ -129,11 +143,11 @@ private final class AddDownloadUnrecognizedURLProtocolClientBox: @unchecked Send
     client?.urlProtocolDidFinishLoading(protocolInstance)
   }
 
-  func failWithNetworkError() {
+  func failWithNetworkError(code: Int = NSURLErrorNotConnectedToInternet) {
     client?.urlProtocol(
       protocolInstance,
       didFailWithError: NSError(
-        domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet))
+        domain: NSURLErrorDomain, code: code))
   }
 }
 
@@ -419,6 +433,62 @@ final class AddDownloadUnrecognizedConfirmationTests: XCTestCase {
     XCTAssertEqual(viewModel.errorMessage, AddDownloadViewModel.sessionChangedMessage)
   }
 
+  func testConfirmationRechecksSupportAfterTheServerVersionChanges() async throws {
+    for next in ["v2.15.6", nil, "bad", "v3.3.5"] as [String?] {
+      await AddDownloadUnrecognizedStub.shared.reset(responses: [
+        Self.requiresConfirmationResponse, Self.successResponse,
+      ])
+      let api = makeService()
+      api.authenticationRetryDelaysForTesting = []
+      let model = AddDownloadViewModel(torrent: Self.torrentFixture(), apiService: api)
+      await model.addDownload()
+      XCTAssertTrue(model.isShowingUnrecognizedConfirmation)
+      await AddDownloadUnrecognizedStub.shared.setSettings(version: next)
+      _ = try await api.refreshSettingsOnForeground()
+      await model.confirmUnrecognizedDownload()?.value
+      let calls = await AddDownloadUnrecognizedStub.shared.bodyCount
+      if next == "v3.3.5" {
+        XCTAssertEqual(calls, 2)
+        XCTAssertNil(model.errorMessage)
+        let body = try await Self.topLevelBody(at: 1)
+        XCTAssertEqual(body["allow_unrecognized"] as? Bool, true)
+      } else {
+        XCTAssertEqual(calls, 1)
+        XCTAssertTrue(model.errorMessage?.contains(next == "v2.15.6" ? "服务器已更新" : "没有执行") == true)
+        await AddDownloadUnrecognizedStub.shared.setSettings(version: "v3.3.5")
+        await api.verifyAccount()
+        XCTAssertNil(model.confirmUnrecognizedDownload())
+        let finalCalls = await AddDownloadUnrecognizedStub.shared.bodyCount
+        XCTAssertEqual(finalCalls, 1)
+      }
+    }
+  }
+
+  func testConfirmationDoesNotSendOrReplayWhenVersionCheckFails() async throws {
+    let stub = AddDownloadUnrecognizedStub.shared
+    for (status, reason) in [
+      (NSURLErrorNotConnectedToInternet, "网络连接不可用"), (NSURLErrorTimedOut, "服务器暂时没有响应"),
+      (503, "服务器暂时不可用"), (429, "请求过于频繁"),
+    ] {
+      await stub.reset(responses: [Self.requiresConfirmationResponse, Self.successResponse])
+      let api = makeService()
+      api.authenticationRetryDelaysForTesting = []
+      let model = AddDownloadViewModel(torrent: Self.torrentFixture(), apiService: api)
+      await model.addDownload()
+      XCTAssertTrue(model.isShowingUnrecognizedConfirmation)
+      await stub.setSettings(status: status)
+      _ = try? await api.refreshSettingsOnForeground()
+      XCTAssertEqual(api.backendVersion, BackendVersion("v3.2.12").pending)
+      await model.confirmUnrecognizedDownload()?.value
+      XCTAssertTrue(model.errorMessage?.contains(reason + "，这次操作没有执行") == true, "\(model.errorMessage ?? "")")
+      await stub.setSettings(version: "v3.3.5")
+      await api.verifyAccount()
+      XCTAssertNil(model.confirmUnrecognizedDownload())
+      let calls = await stub.bodyCount
+      XCTAssertEqual(calls, 1)
+    }
+  }
+
   func testSameInstanceRenewalKeepsDownloadConfirmation() async throws {
     await AddDownloadUnrecognizedStub.shared.reset(responses: [
       Self.requiresConfirmationResponse, Self.successResponse,
@@ -642,7 +712,7 @@ final class AddDownloadUnrecognizedConfirmationTests: XCTestCase {
       avatar: nil
     )
     if let backendVersion {
-      service.settings = GlobalSettings(BACKEND_VERSION: backendVersion)
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: backendVersion)
     }
     return service
   }

@@ -235,7 +235,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     let cachedSubscriptions = try await service.fetchSubscriptions(forceRefresh: true)
     XCTAssertEqual(cachedSubscriptions.map(\.id), [601])
 
-    configureSubscriptionSnapshotAccess(service, userName: "second-user")
+    configureSubscriptionSnapshotAccess(service, userName: "second-user", userId: 2)
     let refreshedSubscriptions = try await service.fetchSubscriptions()
 
     XCTAssertEqual(refreshedSubscriptions.map(\.id), [602])
@@ -260,6 +260,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     ])
     service.baseURLForTesting = "http://subscription-snapshot-tests.local"
     configureSubscriptionSnapshotAccess(service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.10")
 
     let notifications = SubscribeSeasonNotificationCounter()
     let observer = NotificationCenter.default.addObserver(
@@ -300,6 +301,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     try await SubscriptionSnapshotURLProtocol.stub.setDefaultSubscriptions(refreshedSubscriptions)
     service.baseURLForTesting = "http://subscription-snapshot-tests.local"
     configureSubscriptionSnapshotAccess(service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.10")
 
     let notifications = SubscribeSeasonNotificationCounter()
     let observer = NotificationCenter.default.addObserver(
@@ -342,6 +344,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     try await SubscriptionSnapshotURLProtocol.stub.setDefaultSubscriptions(subscriptions)
     service.baseURLForTesting = "http://subscription-snapshot-tests.local"
     configureSubscriptionSnapshotAccess(service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.10")
 
     let notifications = SubscribeSeasonNotificationCounter()
     let observer = NotificationCenter.default.addObserver(
@@ -573,6 +576,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     ])
     service.baseURLForTesting = "http://subscription-snapshot-tests.local"
     configureSubscriptionSnapshotAccess(service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.10")
 
     let staleRefresh = Task {
       try await service.fetchSubscriptions(forceRefresh: true)
@@ -953,7 +957,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertEqual(requests, 1)
   }
 
-  func testSeasonAvailabilityKeepsLoadedStateWhenSameAccountTokenRefreshCancelsRequest()
+  func testSeasonAvailabilityUsesSuccessfulResponseAcrossSameAccountRenewal()
     async throws
   {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
@@ -994,7 +998,9 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     await loadTask.value
 
     XCTAssertTrue(viewModel.isSeasonAvailabilityLoaded)
-    XCTAssertEqual(viewModel.seasonsNotExisted[1], 0)
+    XCTAssertTrue(viewModel.seasonsNotExisted.isEmpty, "服务端已返回空的缺集列表，应替换原徽标")
+    let calls = await SubscriptionSnapshotURLProtocol.stub.requestCount(path: "/api/v1/mediaserver/notexists")
+    XCTAssertEqual(calls, 1)
   }
 
   func testSeasonAvailabilityRefreshKeepsExistingBadgeUntilReplacementSucceeds()
@@ -1096,7 +1102,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertTrue(viewModel.isSeasonAvailabilityLoaded)
   }
 
-  func testSeasonLoadKeepsLoadedAvailabilityWhenSameAccountTokenRefreshCancelsRequest()
+  func testSeasonLoadKeepsSuccessfulAvailabilityAcrossSameAccountRenewal()
     async throws
   {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
@@ -1142,7 +1148,9 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     await loadTask.value
 
     XCTAssertTrue(viewModel.isSeasonAvailabilityLoaded)
-    XCTAssertEqual(viewModel.seasonsNotExisted[1], 0)
+    XCTAssertTrue(viewModel.seasonsNotExisted.isEmpty, "服务端已返回空的缺集列表，应替换原徽标")
+    let calls = await SubscriptionSnapshotURLProtocol.stub.requestCount(path: "/api/v1/mediaserver/notexists")
+    XCTAssertEqual(calls, 1)
     XCTAssertFalse(viewModel.isLoading)
   }
 
@@ -1304,7 +1312,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertEqual(requests, 2)
   }
 
-  func testSharedEpisodeSeasonsRecoverAfterSameAccountTokenRefresh() async throws {
+  func testSharedEpisodeSeasonsKeepSingleRequestAcrossSameAccountRenewal() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
     let service = APIService.isolatedTestingInstance()
@@ -1332,15 +1340,13 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertEqual(service.sessionSnapshot(), catalog.owner)
     XCTAssertEqual(service.sessionSnapshot(), originalSession)
     await stub.setGroupSeasons(groupId: groupID, seasonNumber: 2)
-    try await catalog.loadSeasons(groupID: groupID, apiService: service)
+    let second = Task { try await catalog.loadSeasons(groupID: groupID, apiService: service) }
     await gate.open()
-    do {
-      try await interrupted.value
-      XCTAssertEqual(catalog.seasonsByGroup[groupID]?.compactMap(\.season_number), [2])
-    } catch is CancellationError {
-      // 晚到的请求可以被取消，或复用失效后重读的新季表。
-    }
-    XCTAssertEqual(catalog.seasonsByGroup[groupID]?.compactMap(\.season_number), [2])
+    try await interrupted.value
+    try await second.value
+    XCTAssertEqual(catalog.seasonsByGroup[groupID]?.compactMap(\.season_number), [1])
+    let calls = await stub.requestCount(path: "/api/v1/media/group/seasons/\(groupID)")
+    XCTAssertEqual(calls, 1)
   }
 
   func testChangingEpisodeGroupPreventsOlderSeasonLoadFromOverwritingNewSelection()
@@ -1843,7 +1849,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     service.baseURLForTesting = "http://subscription-snapshot-tests.local"
     configureSubscriptionSnapshotAccess(service)
     // 按媒体删除订阅要求已读到后端版本；版本未知时会被拒绝。
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
 
     let viewModel = SubscribeSeasonViewModel(
       mediaInfo: MediaInfo(tmdb_id: 12_345, title: "航海王", type: "电视剧"),
@@ -1880,7 +1886,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     ])
     service.baseURLForTesting = "http://subscription-snapshot-tests.local"
     configureSubscriptionSnapshotAccess(service)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
 
     let viewModel = SubscribeSeasonViewModel(
       mediaInfo: MediaInfo(tmdb_id: 12_345, title: "航海王", type: "电视剧"),
@@ -1920,7 +1926,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     await SubscriptionSnapshotURLProtocol.stub.setMediaDeleteResponse(#"{"success":true}"#)
     service.baseURLForTesting = "http://subscription-snapshot-tests.local"
     configureSubscriptionSnapshotAccess(service)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
 
     let viewModel = SubscribeSeasonViewModel(mediaInfo: media, apiService: service)
     viewModel.seasonSubscriptions = SeasonSubscriptionSummary.indexBySeason(from: [groupA, groupB], matching: media)
@@ -1974,6 +1980,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     await SubscriptionSnapshotURLProtocol.stub.setMediaDeleteResponse(#"{"success":true}"#)
     service.baseURLForTesting = "http://subscription-snapshot-tests.local"
     configureSubscriptionSnapshotAccess(service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.10")
     // 本机发起的试看才算试看中。
     var credential = EpisodeTrialCredential(
       marker: marker,
@@ -2032,7 +2039,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
       await SubscriptionSnapshotURLProtocol.stub.setMediaDeleteResponse(#"{"success":true}"#)
       service.baseURLForTesting = "http://subscription-snapshot-tests.local"
       configureSubscriptionSnapshotAccess(service)
-      service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.10")
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.10")
       var credential = EpisodeTrialCredential(
         marker: marker,
         target: EpisodeTrialTarget(
@@ -2120,7 +2127,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     await SubscriptionSnapshotURLProtocol.stub.setMediaDeleteResponse(#"{"success":true}"#)
     service.baseURLForTesting = "http://subscription-snapshot-tests.local"
     configureSubscriptionSnapshotAccess(service)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.10")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.10")
 
     let viewModel = SubscribeSeasonViewModel(
       mediaInfo: MediaInfo(tmdb_id: 12_345, title: "航海王", type: "电视剧"),
@@ -2161,7 +2168,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     await SubscriptionSnapshotURLProtocol.stub.setMediaDeleteResponse(#"{"success":true}"#)
     service.baseURLForTesting = "http://subscription-snapshot-tests.local"
     configureSubscriptionSnapshotAccess(service)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.10")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.10")
     var credential = EpisodeTrialCredential(
       marker: marker,
       target: EpisodeTrialTarget(
@@ -2352,7 +2359,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     service.baseURLForTesting = "http://subscription-snapshot-tests.local"
     configureSubscriptionSnapshotAccess(service)
     // 按媒体删除订阅要求已读到后端版本；版本未知时会被拒绝。
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
 
     let notifications = SubscribeSeasonNotificationCounter()
     let observer = NotificationCenter.default.addObserver(

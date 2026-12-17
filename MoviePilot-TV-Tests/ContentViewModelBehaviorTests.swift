@@ -351,7 +351,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.baseURLForTesting = "https://compatible.content-view-model-tests.local"
     service.tokenForTesting = "token-a"
     service.currentUserForTesting = token("token-a", userName: "first-user")
-    service.settings = nil
+    service.settingsForTesting = nil
 
     viewModel = ContentViewModel(manager: service.fixtureManager, warningDefaults: warningDefaults,
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
@@ -376,7 +376,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     // 用户已确认继续使用后，同一后端版本的前台刷新不得重新弹出。
     let displayed = try XCTUnwrap(viewModel?.backendVersionWarningPresentation)
     viewModel?.acknowledgeBackendVersionWarning(displayed)
-    service.settings = nil
+    service.settingsForTesting = nil
     NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
     try await waitUntil("expected dismissed backend warning to stay dismissed") {
       service.settings?.BACKEND_VERSION == "v3.0.3"
@@ -451,7 +451,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.baseURLForTesting = "https://ancient.content-view-model-tests.local"
     service.tokenForTesting = "token-a"
     service.currentUserForTesting = token("token-a", userName: "first-user")
-    service.settings = nil
+    service.settingsForTesting = nil
 
     viewModel = ContentViewModel(manager: service.fixtureManager, warningDefaults: warningDefaults,
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
@@ -468,7 +468,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
 
     XCTAssertNil(viewModel?.backendVersionWarning)
 
-    service.settings = nil
+    service.settingsForTesting = nil
     service.setStoredCredentialsForTesting(username: "startup-user", password: "startup-password")
     _ = try await service.fixtureManager.reloginStoredSession()
     try await waitUntil("renewal should finish loading settings with the new token") {
@@ -542,7 +542,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.baseURLForTesting = "https://ancient.content-view-model-tests.local"
     service.tokenForTesting = "token-a"
     service.currentUserForTesting = token("token-a", userName: "first-user")
-    service.settings = nil
+    service.settingsForTesting = nil
 
     viewModel = ContentViewModel(manager: service.fixtureManager, warningDefaults: warningDefaults,
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
@@ -585,7 +585,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.baseURLForTesting = "https://ancient.content-view-model-tests.local"
     service.tokenForTesting = "token-a"
     service.currentUserForTesting = token("token-a", userName: "first-user")
-    service.settings = nil
+    service.settingsForTesting = nil
 
     viewModel = ContentViewModel(manager: service.fixtureManager, warningDefaults: warningDefaults,
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
@@ -594,7 +594,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
 
     await ContentViewModelURLProtocol.stub.setHoldSettingsResponses(true)
     await ContentViewModelURLProtocol.stub.setBackendVersionOverride("v3.0.10-1")
-    service.settings = nil
+    service.settingsForTesting = nil
     service.setStoredCredentialsForTesting(username: "startup-user", password: "startup-password")
     _ = try await service.fixtureManager.reloginStoredSession()
     for _ in 0..<200 {
@@ -639,12 +639,14 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.baseURLForTesting = "https://compatible.content-view-model-tests.local"
     service.tokenForTesting = "token-a"
     service.currentUserForTesting = token("token-a", userName: "first-user")
-    service.settings = nil
+    service.settingsForTesting = nil
 
     viewModel = ContentViewModel(
       manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
     await viewModel?.prepareStartupIfNeeded()
 
+    let requests = await ContentViewModelURLProtocol.stub.requestPaths()
+    XCTAssertEqual(requests.filter { $0 == "/api/v1/system/global" }.count, 1)
     // 首次 settings 失败：不弹窗，也不把版本检查记成已完成的终态。
     XCTAssertNil(viewModel?.backendVersionWarning)
     XCTAssertNil(viewModel?.pendingBackendVersionWarning)
@@ -686,7 +688,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.baseURLForTesting = "https://pending-warning.content-view-model-tests.local"
     service.tokenForTesting = "token-a"
     service.currentUserForTesting = token("token-a", userName: "first-user")
-    service.settings = nil
+    service.settingsForTesting = nil
 
     model = ContentViewModel(manager: service.fixtureManager, warningDefaults: warningDefaults,
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
@@ -743,7 +745,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.baseURLForTesting = baseURL
     service.tokenForTesting = "token-a"
     service.currentUserForTesting = token("token-a", userName: "first-user")
-    service.settings = nil
+    service.settingsForTesting = nil
 
     let model = ContentViewModel(manager: service.fixtureManager, warningDefaults: warningDefaults,
       compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
@@ -823,7 +825,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     service.baseURLForTesting = "https://registered.content-view-model-tests.local"
     service.tokenForTesting = "token-a"
     service.currentUserForTesting = token("token-a", userName: "first-user")
-    service.settings = nil
+    service.settingsForTesting = nil
 
     model = ContentViewModel(manager: service.fixtureManager, warningDefaults: warningDefaults)
     await model?.prepareStartupIfNeeded()
@@ -931,7 +933,7 @@ private struct ContentViewModelServiceSnapshot {
       currentUser: currentUser
     )
     service.fixtureManager.loginDraft = loginDraft
-    service.settings = settings
+    service.settingsForTesting = settings
     service.restorePersistenceSnapshotForTesting(persistence)
     restoreDefaults(value: serverURLDefaults, forKey: "serverURL")
     restoreCredential(account: "accessToken", keychainValue: tokenKeychain, defaultsValue: tokenDefaults)

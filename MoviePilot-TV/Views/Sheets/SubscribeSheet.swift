@@ -8,6 +8,7 @@ struct SubscribeSheet: View {
   @State private var costlyToken = CostlyModalToken()
   @State private var isSaveAttemptInFlight = false
   @State private var showingIdentityResetConfirmation = false
+  @State private var saveVersion: BackendVersion = .unknown
 
   var onSave: ((Subscribe) -> Void)?
 
@@ -101,6 +102,7 @@ struct SubscribeSheet: View {
 
   private func attemptSave() {
     guard !isSaveAttemptInFlight else { return }
+    saveVersion = viewModel.saveVersion
     if viewModel.willResetSubscriptionProgressOnSave {
       showingIdentityResetConfirmation = true
       return
@@ -112,7 +114,7 @@ struct SubscribeSheet: View {
     guard !isSaveAttemptInFlight else { return }
     isSaveAttemptInFlight = true
     Task {
-      if await viewModel.save(onSave: onSave), viewModel.errorMessage == nil {
+      if await viewModel.save(from: saveVersion, onSave: onSave), viewModel.errorMessage == nil {
         dismiss()
         return
       }

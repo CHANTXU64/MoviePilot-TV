@@ -321,7 +321,10 @@ final class EpisodeTrialService: ObservableObject {
 
   /// 用户按「试看」：先按服务器现状对账，这一集已经在路上就接着显示，都没有才新建。
   func start(_ request: EpisodeTrialRequest) async -> EpisodeTrialProgress {
-    do { try await api?.prepareMutation() }
+    guard api?.backendVersion.supportsReading(EpisodeTrialAvailability.minimumBackendVersion) == true else {
+      return .unavailable(EpisodeTrialAvailability.requirementMessage)
+    }
+    do { try await api?.prepareMutation(requiring: .episodeTrial) }
     catch { return .unavailable(error.localizedDescription) }
     let result = await update(request, kind: .start)
     if let pages = visiblePages[request.key] {
@@ -633,9 +636,8 @@ final class EpisodeTrialService: ObservableObject {
   func setUpFilterRulesIfAvailable() {
     guard canMaintain, filterSetupTask == nil, !hasSeenFilterGroup,
       rule.filterGroups?.contains(EpisodeTrialFilterProvisioning.groupName) == true, let api,
-      EpisodeTrialAvailability.isAvailable(
-        canRequestSuperUserEndpoints: api.canRequestSuperUserEndpoints,
-        backendVersion: api.settings?.BACKEND_VERSION)
+      api.canRequestSuperUserEndpoints,
+      api.backendVersion.confirmedSupports(EpisodeTrialAvailability.minimumBackendVersion)
     else { return }
     filterSetupTask = Task { [weak self] in
       let outcome = await SessionOperation.$isBackground.withValue(true) { await self?.addFilterRules() }
@@ -654,7 +656,13 @@ final class EpisodeTrialService: ObservableObject {
 
   /// 设置页「添加试看规则组」：后台正在添加时先等它结束，不重复提交同一批规则。
   func addFilterRulesFromSettings() async -> EpisodeTrialFilterProvisioner.Outcome {
-    do { try await api?.prepareMutation() } catch { return .skipped }
+    do {
+      try await api?.prepareMutation(requiring: .episodeTrial)
+    } catch is CancellationError {
+      return .skipped
+    } catch {
+      return .failed(error.localizedDescription)
+    }
     await filterSetupTask?.value
     return await addFilterRules()
   }
@@ -744,7 +752,7 @@ final class EpisodeTrialService: ObservableObject {
   private func run(_ request: EpisodeTrialRequest, kind: RunKind) async -> EpisodeTrialProgress {
     guard canMaintain, !Task.isCancelled else { return Self.interrupted }
     guard let api = managingAPI(),
-      EpisodeTrialAvailability.supports(backendVersion: api.settings?.BACKEND_VERSION)
+      api.backendVersion.confirmedSupports(EpisodeTrialAvailability.minimumBackendVersion)
         || (kind != .start && observations[request.key] != nil)
     else {
       return .unavailable(EpisodeTrialAvailability.requirementMessage)
@@ -764,6 +772,8 @@ final class EpisodeTrialService: ObservableObject {
 
   /// 优先显示业务或跳转拒绝的原因，临时查询失败等下次对账。
   private func report(_ error: Error, for key: String) -> EpisodeTrialProgress {
+    if error is BackendChanged || error is OwnershipUnconfirmed || error is VerificationFailure { return .unavailable(error.localizedDescription) }
+    if case APIError.backendVersionUnavailable = error { return .unavailable(error.localizedDescription) }
     if let failure = error as? Failure {
       Logger.warning("[试看] \(failure.message)")
       return .unavailable(failure.message)
@@ -1006,13 +1016,20 @@ final class EpisodeTrialService: ObservableObject {
   /// 允许丢失回执的操作保留原来的恢复方式，取消和配置错误不走这条路径。
   private func write<T>(
     _ step: EpisodeTrialCredential.Write, for credential: EpisodeTrialCredential,
-    operation: Operation, unconfirmed: T? = nil, _ request: () async throws -> T
+    operation: Operation, unconfirmed: T? = nil, _ request: @MainActor () async throws -> T
   ) async throws -> T {
     do {
-      return try await request()
+      switch step {
+      case .create, .prepare, .search:
+        return try await operation.api.withVerifiedMutation(requiring: .episodeTrial, request)
+      case .cancel, .delete:
+        return try await request()
+      }
     } catch is CancellationError {
       throw CancellationError()
     } catch {
+      if error is BackendChanged || error is OwnershipUnconfirmed || error is VerificationFailure { throw error }
+      if case APIError.backendVersionUnavailable = error { throw error }
       if (error as? APIError)?.configurationFailure != nil {
         _ = try record(.blocked(step), for: credential)
         try operation.check()
@@ -1169,7 +1186,7 @@ final class EpisodeTrialService: ObservableObject {
     _ start: EpisodeTrialCredential, row: Subscribe, operation: Operation
   ) async throws -> Driven {
     guard let id = start.subscriptionID else { return .unconfirmed }
-    guard EpisodeTrialAvailability.supports(backendVersion: operation.api.settings?.BACKEND_VERSION) else {
+    guard operation.api.backendVersion.confirmedSupports(EpisodeTrialAvailability.minimumBackendVersion) else {
       return .inProgress(.unavailable(EpisodeTrialAvailability.requirementMessage))
     }
     var credential = start
@@ -1186,7 +1203,7 @@ final class EpisodeTrialService: ObservableObject {
       }
     }
 
-    guard EpisodeTrialAvailability.supports(backendVersion: operation.api.settings?.BACKEND_VERSION) else {
+    guard operation.api.backendVersion.confirmedSupports(EpisodeTrialAvailability.minimumBackendVersion) else {
       return .inProgress(.unavailable(EpisodeTrialAvailability.requirementMessage))
     }
     // 回执丢了时列表上也看不到手动搜索，就再发一次；MoviePilot 对同一条订阅的搜索会排队，不会并行。

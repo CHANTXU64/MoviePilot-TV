@@ -154,7 +154,7 @@ private struct BackdropAnimationProbe: UIViewRepresentable {
 final class MediaDetailEntryPlaceholderTests: XCTestCase {
   func testMediaLibraryUsesDecodedThumbnailEvenWhenTheDetailURLDiffers() throws {
     let service = APIService.detailTestingInstance()
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.6")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.6")
     let origin = "https://media.example.invalid/\(UUID().uuidString).jpg"
     let width = MediaCard.posterThumbnailMaxWidth(for: MediaCard.defaultPosterSize)
     let original = try XCTUnwrap(service.getMediaServerPosterImageURL(image: origin, useCookies: true))
@@ -227,7 +227,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
       }
     }
     let service = APIService.detailTestingInstance()
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     XCTAssertTrue(service.supportsTMDBRecognitionReporting)
     let item = try JSONDecoder().decode(
       MediaInfo.self, from: Data("""
@@ -530,7 +530,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
 
     let service = APIService.detailTestingInstance()
     service.baseURLForTesting = "https://mp.example.invalid"
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.5")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.5")
     let initialConfiguration = service.imageConfigurationIdentity
 
     let posterPath = "https://\(EntryPosterGateURLProtocol.host)/\(UUID().uuidString).png"
@@ -558,7 +558,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
     await fulfillment(of: [firstRequest], timeout: 5)
 
     // 仅媒体服务器缩略图能力变化（后端版本从 v3.2.5 更新为 v3.2.9），AniList 入口海报地址未变。
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     let updatedConfiguration = service.imageConfigurationIdentity
     XCTAssertNotEqual(updatedConfiguration, initialConfiguration)
     lifecycle.updateDetailBackground(MediaDetailBackgroundRequest(
@@ -832,11 +832,11 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
     let source = MediaDetailEntryPosterSource.mediaServer(
       image: "http://emby.local/poster.jpg", useCookies: true, cardPosterPixelWidth: 440)
 
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.6")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.6")
     let withThumb = try XCTUnwrap(source.resolveURLs(using: service).first)
     XCTAssertTrue(withThumb.absoluteString.contains("maxWidth=440"))
 
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.5")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.5")
     let withoutThumb = try XCTUnwrap(source.resolveURLs(using: service).first)
     XCTAssertFalse(withoutThumb.absoluteString.contains("maxWidth="))
   }
