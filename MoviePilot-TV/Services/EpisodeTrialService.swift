@@ -1045,7 +1045,7 @@ final class EpisodeTrialService: ObservableObject {
   private func create(
     _ request: EpisodeTrialRequest, marker: String?, operation: Operation
   ) async throws -> EpisodeTrialProgress {
-    guard let owner = operation.api.currentOrStoredUserName, !owner.isEmpty else {
+    guard let owner = operation.api.currentUserName, !owner.isEmpty else {
       return .unavailable("无法确认试看订阅的归属")
     }
     var credential = EpisodeTrialCredential(

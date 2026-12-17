@@ -2179,7 +2179,7 @@ final class APIRequestRedirectTests: XCTestCase {
     await service.refreshCurrentUserForStartup()
     XCTAssertEqual(notices.count(), 1)
     XCTAssertTrue(service.session.canMaintainAccount, "跳转被拒不能撤销原凭据已核实的归属")
-    await service.verifyAccount(foreground: true)
+    await service.verifyAccount(.foreground)
     XCTAssertTrue(service.session.canMaintainAccount)
     _ = try await service.fetchStatistic()
     XCTAssertEqual(userCurrentRequestCount(), 2)

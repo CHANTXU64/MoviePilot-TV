@@ -941,7 +941,8 @@ class ReorganizeViewModel: ObservableObject {
   }
 
   private func applyDirectoryStorage(_ directory: TransferDirectoryConf, path: String) {
-    // v3.3.0 起按实例匹配，缺省目录要明确指向本地。旧版按配置原值匹配，缺省必须留空。
+    // v3.3.0 起按实例匹配，缺省存储要明确指向本地。旧版按配置原值匹配，
+    // 给未配置 library_storage 的目录写入 local 反而会把该目录过滤掉，必须留空。
     let reference = apiService.backendVersion.supportsReading(ReorganizeTransferCapability.crossStorageMinimumBackendVersion)
       ? directoryStorageIdentity(directory.library_storage) : directory.library_storage?.nonEmpty
     inferredStorage = (path, reference)

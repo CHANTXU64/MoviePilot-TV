@@ -68,7 +68,7 @@ final class TopShelfManager: ObservableObject {
   private var sourceSessionID: String?
   /// 直接调用 `refreshNow()` 时也要读所属客户端的设置。换账号后旧客户端仍可能存活，
   /// 不能用它的后端版本或图片配置为新账号生成货架。
-  private var currentSessionSettings: GlobalSettings? { apiService.settings }
+  private var currentSessionSettings: GlobalSettings? { apiService.loadedSettings }
 
   init(
     manager: SessionManager,

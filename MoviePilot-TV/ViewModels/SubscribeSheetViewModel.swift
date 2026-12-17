@@ -228,7 +228,7 @@ class SubscribeSheetViewModel: ObservableObject {
   }
 
   /// 身份字段与 `SubscriptionWriteDTO` 的差量写入一致。新建订阅不确认。
-  /// 已解析且低于 v3.2.0 的后端不会清空进度，直接保存。
+  /// 编辑身份时，只有本轮已确认低于 v3.2.0 才跳过进度重置提示。保存前仍要核对写入条件。
   var willResetSubscriptionProgressOnSave: Bool {
     guard !isNewSubscription, (subscribe.id ?? 0) > 0 else { return false }
     return SubscribeIdentityResetConfirmation.requirement(original: original, draft: subscribe) == .subscriptionIdentity
@@ -462,7 +462,7 @@ class SubscribeSheetViewModel: ObservableObject {
       } else {
         let origin = apiService.subscriptionOrigin
         var requested = subscribe
-        let creator = apiService.currentOrStoredUserName
+        let creator = apiService.currentUserName
         guard let credential = origin.verifiedCredential, let profileKey = apiService.profileKey,
           let newId = try await apiService.addSubscription(request: requested.addRequest, subscribe: requested)
         else {
@@ -587,7 +587,7 @@ class SubscribeSheetViewModel: ObservableObject {
         return false
       }
     }
-    guard currentCreatedSubscriptionReceipt()?.id == id else { throw OwnershipUnconfirmed() }
+    guard currentCreatedSubscriptionReceipt()?.id == id else { throw OwnershipUnconfirmed.pending }
     let pauseResult = try await apiService.updateSubscriptionStatus(id: id, state: "S")
     guard pauseResult.success else {
       canRetryLoad = true
@@ -655,12 +655,12 @@ class SubscribeSheetViewModel: ObservableObject {
   /// 创建只返回编号。暂停和回滚都要先读到这条记录，换票时还要核对最初请求的媒体和季。
   private func readCreatedRow(_ receipt: CreatedSubscriptionReceipt) async throws -> CreatedRow {
     let origin = apiService.subscriptionOrigin
-    guard let credential = origin.verifiedCredential else { throw OwnershipUnconfirmed() }
+    guard let credential = origin.verifiedCredential else { throw OwnershipUnconfirmed.pending }
     let result = try await apiService.fetchSubscriptionIfPresent(id: receipt.id)
     try apiService.validateSessionSnapshot(origin.snapshot)
     guard apiService.subscriptionOrigin == origin, ownsCurrentSession, apiService.accessPolicy.canSubscribe,
       createdSubscriptionReceipt?.id == receipt.id, subscribe.id == receipt.id,
-      apiService.profileKey == receipt.profileKey else { throw OwnershipUnconfirmed() }
+      apiService.profileKey == receipt.profileKey else { throw OwnershipUnconfirmed.pending }
     guard let row = result else { return .inaccessible }
     if let state = try episodeTrials.checkedTrialState(of: row) { return .localTrial(state) }
     if row.hasEpisodeTrialMarker || receipt.preexistingIDs.contains(receipt.id) { return .existing(row) }
@@ -809,9 +809,6 @@ class SubscribeSheetViewModel: ObservableObject {
         target, requiring: requirement, from: version, isCurrent: canSave) { id in
         await saveVerified(id: id, draft: savedDraft, onSave: onSave)
       } ?? false
-    } catch APIError.backendVersionUnavailable {
-      saveIssue = .failure("正在读取后端版本，请稍后重试。")
-      return false
     } catch is CancellationError {
       return false
     } catch {
@@ -949,9 +946,6 @@ class SubscribeSheetViewModel: ObservableObject {
         saveIssue = unconfirmed ? .searchUnconfirmed(message) : .failure(message)
       }
       return true
-    } catch APIError.backendVersionUnavailable {
-      saveIssue = .failure("正在读取后端版本，请稍后重试。")
-      return false
     } catch is CancellationError {
       return false
     } catch {

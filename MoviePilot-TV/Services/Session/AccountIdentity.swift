@@ -69,7 +69,9 @@ enum OwnerEvidence: Equatable {
     }
     switch self {
     case .owner(let id): return .verified(id)
-    case .denied where authenticated && backend.confirmed != nil: return .unsupported
+    // 主凭据已经核实，归属接口明确拒绝时按服务器和用户编号区分账号。
+    // 写入所需的协议版本仍由 MutationRequirement 单独核实。
+    case .denied where authenticated: return .unsupported
     default: return nil
     }
   }
@@ -80,12 +82,17 @@ enum SessionOperation {
   @TaskLocal static var verifiedMutation: VerifiedMutation?
 }
 
-struct OwnershipUnconfirmed: LocalizedError {
-  var credentialChanged = false
+/// 本次写入未能沿用发起时的账号归属。
+enum OwnershipUnconfirmed: LocalizedError {
+  case pending
+  case credentialChanged
+  case firstVerified
 
   var errorDescription: String? {
-    credentialChanged
-      ? "登录凭据已刷新，这次操作没有执行，请重新操作"
-      : "暂时无法核实当前账号，这次操作没有执行，请稍后再试"
+    switch self {
+    case .pending: "暂时无法核实当前账号，这次操作没有执行，请稍后再试"
+    case .credentialChanged: "登录凭据已刷新，这次操作没有执行，请重新操作"
+    case .firstVerified: "账号已核实，这次操作没有执行，请重新操作"
+    }
   }
 }

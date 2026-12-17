@@ -110,8 +110,13 @@ final class SessionAccountOwnershipTests: XCTestCase {
   }
 
   func testVersionRecheckCannotExpandDownloadActionScope() async throws {
+    try await checkDownloadScopeExpansion(previous: "v3.2.10")
+    try await checkDownloadScopeExpansion(previous: "dev")
+  }
+
+  private func checkDownloadScopeExpansion(previous: String) async throws {
     await configure()
-    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.2.10"}"#)
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"\#(previous)"}"#)
     let manager = launch()
     _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
     let api = manager.current
@@ -128,10 +133,28 @@ final class SessionAccountOwnershipTests: XCTestCase {
     await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.2.11"}"#)
     let sent = await model.stopDownload(clientName: "A", hash: "same")
     XCTAssertFalse(sent)
-    XCTAssertEqual(model.errorMessage, "服务器已更新，请重新操作")
+    XCTAssertEqual(model.errorMessage, "下载任务范围已变化，请重新选择任务并操作")
     XCTAssertEqual(api.accessPolicy.downloads, .all)
     XCTAssertNil(model.downloadScopeNotice)
     let calls = await stub.calls(under: "/download/stop")
+    XCTAssertTrue(calls.isEmpty)
+  }
+
+  func testFirstVersionCheckCannotChangeStorageOfPreparedTransfer() async throws {
+    await configure()
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"dev"}"#)
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    XCTAssertEqual(api.backendVersion, .unknown)
+    let model = ReorganizeViewModel(logIds: [42], fileItem: nil, targetStorage: "archive", apiService: api)
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.3.0"}"#)
+    let submitted = await model.submit(background: false)
+    XCTAssertFalse(submitted)
+    XCTAssertEqual(api.backendVersion, BackendVersion("v3.3.0"))
+    XCTAssertEqual(model.errorMessage, "目标存储规则已变化，请重新确认整理目录")
+    let calls = await stub.calls(under: "/transfer/manual")
     XCTAssertTrue(calls.isEmpty)
   }
 
@@ -185,6 +208,42 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertEqual(launch().session.backendVersion, .unknown)
   }
 
+  func testRestoredVersionAloneCannotConfigureOrRefreshShelf() async throws {
+    let manager = try await login()
+    let store = try shelfStore()
+    let first = shelf(manager, store: store)
+    first.start(refreshImmediately: false)
+    await first.refreshNow()
+    let preview = try XCTUnwrap(try store.loadState()?.snapshot)
+    let cold = launch()
+    let api = cold.current
+    api.authenticationRetryDelaysForTesting = []
+    var shared: [String] = []
+    let publisher = shelf(cold, store: store) { shared.append($0) }
+    publisher.start(refreshImmediately: false)
+    await stub.respond("/system/global", status: 503)
+    await api.refreshCurrentUserForStartup()
+    XCTAssertTrue(api.session.canMaintainAccount)
+    XCTAssertEqual(api.settings?.BACKEND_VERSION, "v3.3.5")
+    await publisher.refreshNow()
+    XCTAssertEqual(publisher.status, .waitingForConfiguration)
+    XCTAssertTrue(shared.isEmpty)
+    XCTAssertNil(try store.loadState()?.refreshConfiguration)
+    XCTAssertEqual(try store.loadState()?.snapshot, preview)
+
+    // 真正读到的图片设置不依赖版本号能否解析。
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"dev","GLOBAL_IMAGE_CACHE":true}"#)
+    _ = try await api.refreshSettingsOnForeground()
+    XCTAssertNil(api.backendVersion.confirmed)
+    let deadline = ContinuousClock.now + .seconds(3)
+    while publisher.status != .ready && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(publisher.status, .ready)
+    XCTAssertFalse(shared.isEmpty)
+    let published = try XCTUnwrap(try store.loadState())
+    XCTAssertEqual(published.refreshConfiguration?.useImageCache, true)
+    XCTAssertEqual(published.snapshot?.refreshConfiguration?.useImageCache, true)
+  }
+
   func testMissingVersionFieldDoesNotInvalidateLegacySession() async throws {
     await configure()
     _ = try seedLegacy()
@@ -196,55 +255,192 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertEqual(launch().session.backendVersion, manager.session.backendVersion.pending)
   }
 
+  func testAuthenticatedOwnerDenialAllowsOnlyVersionIndependentWritesOnCustomBuilds() async throws {
+    for version in ["dev", "v3.1.9-custom"] {
+      for code in [401, 403, 404] {
+        await configure()
+        await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"\#(version)"}"#)
+        await stub.respond("/widget/context", status: code)
+        let manager = launch()
+        _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+        let api = manager.current
+        api.authenticationRetryDelaysForTesting = []
+        XCTAssertEqual(api.backendVersion, .unknown)
+        XCTAssertEqual(api.session.account?.owner, .unsupported)
+        XCTAssertTrue(api.session.canMaintainAccount)
+        let deleted = try await api.deleteSubscription(id: 12)
+        XCTAssertTrue(deleted)
+        let versionReads = await count("/system/global")
+        XCTAssertEqual(versionReads, 1, "固定协议的操作不需要等待版本补读")
+        do {
+          _ = try await api.resetSubscription(id: 12)
+          XCTFail("版本未知时不能猜测重置订阅的请求方法")
+        } catch let error as APIError {
+          guard case .backendVersionUnavailable = error else { throw error }
+          XCTAssertEqual(error.localizedDescription, "无法确认 MoviePilot 版本，这次操作没有执行。请检查服务器版本和网络连接。")
+          XCTAssertEqual(APIError.failureText(error, fallback: "失败"), error.localizedDescription)
+        }
+        let writes = await stub.calls(under: "/subscribe")
+        XCTAssertEqual(writes, ["DELETE /api/v1/subscribe/12"])
+        let logins = await count("/login/access-token")
+        XCTAssertEqual(logins, 1)
+      }
+    }
+  }
+
   func testDeniedOwnerIsRetriedEvenWhenOnlyTheOwnerEndpointRecovers() async throws {
     for status in [503, 200] {
       let manager = try await login()
-      let api = manager.current
-      api.authenticationRetryDelaysForTesting = []
+      let old = manager.current
       await stub.respond("/system/global", status: status, json: #"{"BACKEND_VERSION":"broken"}"#)
       await stub.respond("/widget/context", status: 403)
       _ = try await manager.reloginStoredSession()
-      XCTAssertTrue(manager.session.ownership.pending)
-      XCTAssertNil(api.backendVersion.confirmed)
-      do { _ = try await api.deleteSubscription(id: 12); XCTFail() } catch is OwnershipUnconfirmed {}
-      await owner(a)
-      await api.verifyAccount(foreground: true)
+      let fallback = manager.current
+      fallback.authenticationRetryDelaysForTesting = []
+      XCTAssertFalse(old.isValid)
+      XCTAssertEqual(fallback.session.account?.owner, .unsupported)
+      XCTAssertTrue(fallback.session.canMaintainAccount)
+      XCTAssertNil(fallback.backendVersion.confirmed)
+      do { _ = try await old.deleteSubscription(id: 12); XCTFail() } catch is CancellationError {}
+
+      await owner(status == 503 ? a : b)
+      await fallback.verifyAccount(.foreground)
+      XCTAssertFalse(fallback.isValid)
+      XCTAssertEqual(manager.session.account?.owner, .verified(status == 503 ? a : b))
       XCTAssertTrue(manager.session.canMaintainAccount)
-      XCTAssertNil(api.backendVersion.confirmed)
+      XCTAssertNil(manager.session.backendVersion.confirmed)
+      do { _ = try await fallback.deleteSubscription(id: 12); XCTFail() } catch is CancellationError {}
       let sent = await count("/subscribe/12")
       XCTAssertEqual(sent, 0)
-      let deleted = try await api.deleteSubscription(id: 12)
+      let deleted = try await manager.current.deleteSubscription(id: 12)
       XCTAssertTrue(deleted)
-      await stub.respond("/widget/context", status: 404)
-      _ = try await manager.reloginStoredSession()
-      await owner(b)
-      await api.verifyAccount()
-      XCTAssertFalse(api.isValid)
-      XCTAssertEqual(manager.session.account?.owner, .verified(b))
-      XCTAssertEqual(manager.session.backendVersion, .unknown)
     }
+  }
+
+  func testOnlyForegroundRetriesDeniedOwnerOnSupportedConfirmedVersion() async throws {
+    for version in ["v3.1.9", "v3.2.0"] {
+      await configure()
+      await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"\#(version)"}"#)
+      await stub.respond("/widget/context", status: 403)
+      let manager = launch()
+      _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+      let client = manager.current
+      XCTAssertEqual(client.session.account?.owner, .unsupported)
+      XCTAssertEqual(client.backendVersion, BackendVersion(version))
+      await owner(b)
+      await client.verifyAccount(.tabChange)
+      let afterTab = await count("/widget/context")
+      XCTAssertEqual(afterTab, 1)
+      XCTAssertTrue(client.isValid)
+
+      await stub.respond("/widget/context", status: 503)
+      await client.verifyAccount(.foreground)
+      XCTAssertTrue(client.session.canMaintainAccount)
+      XCTAssertEqual(client.session.account?.owner, .unsupported)
+      await owner(b)
+      await client.verifyAccount(.foreground)
+      await manager.current.verifyAccount(.foreground)
+      let probes = await count("/widget/context")
+      let versions = await count("/system/global")
+      XCTAssertEqual(versions, 1)
+      if version == "v3.1.9" {
+        XCTAssertEqual(probes, 1)
+        XCTAssertTrue(client.isValid)
+        XCTAssertEqual(manager.session.account?.owner, .unsupported)
+      } else {
+        XCTAssertEqual(probes, 3)
+        XCTAssertFalse(client.isValid)
+        XCTAssertEqual(manager.session.account?.owner, .verified(b))
+        do { _ = try await client.deleteSubscription(id: 12); XCTFail() } catch is CancellationError {}
+        let writes = await count("/subscribe/12")
+        XCTAssertEqual(writes, 0)
+      }
+    }
+  }
+
+  func testForegroundOwnerRecheckHonorsRetryAfterWithoutSuspendingFallback() async throws {
+    await configure()
+    await stub.respond("/widget/context", status: 404)
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let api = manager.current
+    await stub.respond("/widget/context", status: 429, headers: ["Retry-After": "60"])
+    await api.verifyAccount(.foreground)
+    await owner(a)
+    await api.verifyAccount(.foreground)
+    let deleted = try await api.deleteSubscription(id: 12)
+    XCTAssertTrue(deleted)
+    XCTAssertEqual(manager.session.account?.owner, .unsupported)
+    let probes = await count("/widget/context")
+    XCTAssertEqual(probes, 2)
   }
 
   func testUnresolvedVersionAndDeniedOwnerShareRetryBudget() async throws {
     for throttled in [true, false] {
       let manager = try await login()
-      let api = manager.current
-      api.authenticationRetryDelaysForTesting = []
       await stub.respond("/system/global", status: throttled ? 429 : 503,
         headers: throttled ? ["Retry-After": "60"] : [:])
       await stub.respond("/widget/context", status: 401)
       _ = try await manager.reloginStoredSession()
+      let api = manager.current
+      api.authenticationRetryDelaysForTesting = []
       for _ in 0..<6 {
-        do { _ = try await api.resetSubscription(id: 12); XCTFail() } catch is OwnershipUnconfirmed {}
+        do { _ = try await api.resetSubscription(id: 12); XCTFail() } catch let error as VerificationFailure {
+          XCTAssertEqual(error.reason, throttled ? .throttled : .server)
+        }
       }
       let owners = await count("/widget/context")
       let versions = await count("/system/global")
       XCTAssertEqual(owners, throttled ? 2 : 6, "首次登录后，换票和补核合计最多五次")
       XCTAssertEqual(versions, owners)
-      XCTAssertTrue(api.session.ownership.pending)
+      XCTAssertTrue(api.session.canMaintainAccount)
       let writes = await count("/subscribe/reset/12")
       XCTAssertEqual(writes, 0)
     }
+  }
+
+  func testTemporaryOwnerFailureOnRenewalCannotReusePriorDenial() async throws {
+    await configure()
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"dev"}"#)
+    await stub.respond("/widget/context", status: 404)
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    XCTAssertEqual(api.session.account?.owner, .unsupported)
+    XCTAssertTrue(api.session.canMaintainAccount)
+
+    await stub.respond("/widget/context", status: 503)
+    _ = try await manager.reloginStoredSession()
+    XCTAssertTrue(manager.current === api)
+    XCTAssertTrue(api.session.ownership.pending)
+    let before = await count("/user/current")
+    do { _ = try await api.deleteSubscription(id: 12); XCTFail() } catch is OwnershipUnconfirmed {}
+    let after = await count("/user/current")
+    XCTAssertEqual(after, before, "换票已核实主凭据，只补查缺失的归属和版本")
+    let writes = await count("/subscribe/12")
+    XCTAssertEqual(writes, 0)
+  }
+
+  func testOwnerDenialCannotVerifyRestoredCredentialsWhenPrimaryProbeFails() async throws {
+    let original = try await login()
+    let manager = launch()
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    await stub.respond("/system/global", status: 503)
+    await stub.respond("/widget/context", status: 404)
+    await stub.respond("/user/current", status: 503)
+    await api.refreshCurrentUserForStartup()
+    XCTAssertEqual(api.session.account, original.session.account)
+    XCTAssertTrue(api.session.ownership.pending)
+    do { _ = try await api.deleteSubscription(id: 12); XCTFail() } catch is OwnershipUnconfirmed {}
+    let writes = await count("/subscribe/12")
+    XCTAssertEqual(writes, 0)
+    await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","is_superuser":false,"permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#)
+    await api.verifyAccount()
+    XCTAssertFalse(api.isValid)
+    XCTAssertEqual(manager.session.account?.owner, .unsupported)
+    XCTAssertTrue(manager.session.canMaintainAccount)
   }
 
   func testFirstConfirmedVersionDeterminesUnsentSubscriptionMethod() async throws {
@@ -371,10 +567,11 @@ final class SessionAccountOwnershipTests: XCTestCase {
       await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.2.0"}"#)
       if invalid == "{}" {
         _ = try await api.refreshSettingsOnForeground()
+        XCTAssertTrue(api.session.ownership.pending)
       } else {
         await api.verifyAccount()
+        XCTAssertFalse(api.isValid, "并行核对已取得新 owner，应立即隔离旧实例")
       }
-      XCTAssertFalse(api.session.canMaintainAccount)
       do { _ = try await api.deleteSubscription(id: 12); XCTFail() } catch is CancellationError {}
       XCTAssertFalse(api.isValid)
       XCTAssertEqual(manager.session.account?.owner, .verified(b))
@@ -572,6 +769,11 @@ final class SessionAccountOwnershipTests: XCTestCase {
   }
 
   func testProvisionalVersionCannotWaiveSubscriptionResetAndRecheckNeverClearsProgress() async throws {
+    try await checkSubscriptionResetWarning(refreshWhileConfirming: false)
+    try await checkSubscriptionResetWarning(refreshWhileConfirming: true)
+  }
+
+  private func checkSubscriptionResetWarning(refreshWhileConfirming: Bool) async throws {
     await configure()
     await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.1.9"}"#)
     let manager = launch()
@@ -585,8 +787,15 @@ final class SessionAccountOwnershipTests: XCTestCase {
     await stub.respond("/system/global", status: 503)
     _ = try await manager.reloginStoredSession()
     XCTAssertTrue(model.willResetSubscriptionProgressOnSave)
+    let saveVersion = model.saveVersion
+    XCTAssertEqual(saveVersion, BackendVersion("v3.1.9").pending)
     await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.2.0"}"#)
-    let saved = await model.save()
+    if refreshWhileConfirming {
+      await api.verifyAccount()
+      XCTAssertEqual(model.saveVersion, BackendVersion("v3.2.0"))
+      XCTAssertEqual(SubscribeIdentityResetConfirmation.text(for: saveVersion).title, "修改季或剧集组可能会重置进度")
+    }
+    let saved = await model.save(from: saveVersion)
     XCTAssertFalse(saved)
     XCTAssertEqual(model.errorMessage, "服务器已更新，请重新操作")
     let writes = await stub.calls(under: "/subscribe")
@@ -610,7 +819,9 @@ final class SessionAccountOwnershipTests: XCTestCase {
     do {
       _ = try await service.deleteSubscription(id: 12)
       XCTFail("首次取得归属不能代替确认旧操作")
-    } catch is OwnershipUnconfirmed {}
+    } catch let error as OwnershipUnconfirmed {
+      XCTAssertEqual(APIError.failureText(error, fallback: ""), "账号已核实，这次操作没有执行，请重新操作")
+    }
     XCTAssertTrue(service === manager.current)
     XCTAssertEqual(original.instanceID, manager.session.instanceID)
     XCTAssertEqual(original.credentialID, manager.session.credentialID)
@@ -798,7 +1009,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
 
     for status in [-1, 503, 401, 429] {
       await stub.respond("/user/current", status: status, headers: status == 429 ? ["Retry-After": "60"] : [:])
-      await service.verifyAccount(foreground: true)
+      await service.verifyAccount(.foreground)
       XCTAssertTrue(manager.current === service)
       XCTAssertTrue(manager.session.canMaintainAccount, "上次已核实，探测失败 \(status) 不改变归属")
       XCTAssertEqual(manager.session.account?.owner, .verified(a))
@@ -807,7 +1018,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       XCTAssertEqual(try store.loadState()?.refreshConfiguration, configuration)
     }
 
-    await service.verifyAccount(foreground: true)
+    await service.verifyAccount(.foreground)
     let deleted = try await service.deleteSubscription(id: 12)
     XCTAssertTrue(deleted)
     let probes = await count("/user/current")
@@ -842,7 +1053,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       .first().sink { _ in revoked.fulfill() }
     defer { observation.cancel() }
     await stub.respond("/user/current", status: -1)
-    await first.verifyAccount(foreground: true)
+    await first.verifyAccount(.foreground)
     XCTAssertTrue(manager.session.canMaintainAccount)
     await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"search":true}}"#)
     await fulfillment(of: [revoked], timeout: 3)
@@ -901,17 +1112,13 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertTrue(service.session.ownership.pending)
   }
 
-  func testDeniedOwnerRequiresLiveVersionAndMalformedSuccessIsIsolated() async throws {
+  func testConfirmedVersionAndDeniedOwnerStillIsolateMalformedSuccess() async throws {
     for code in [401, 403, 404] {
       let manager = try await login()
       await stub.respond("/widget/context", status: code)
-      await stub.respond("/system/global", status: 503)
+      await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.2.0"}"#)
       let service = manager.current
       _ = try await manager.reloginStoredSession()
-      XCTAssertTrue(manager.current === service)
-      XCTAssertTrue(manager.session.ownership.pending)
-      await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.2.0"}"#)
-      await service.verifyAccount()
       XCTAssertEqual(manager.session.account?.owner, .unsupported)
       XCTAssertFalse(manager.session.ownership.pending)
       XCTAssertFalse(service.isValid)
@@ -1353,7 +1560,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
       let endings = try JSONDecoder().decode([EpisodeTrialStoredEnding].self, from: XCTUnwrap(defaults.data(forKey: key)))
       XCTAssertEqual(endings, [other])
       XCTAssertFalse(EpisodeTrialStorage.hasData(for: fallback, defaults: defaults))
-      manager.clearAccountData(account)
+      try manager.clearAccountData(account)
     }
   }
 
@@ -1399,7 +1606,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let manager = launch()
     await manager.current.refreshCurrentUserForStartup()
     XCTAssertEqual(manager.current.sessionScope.episodeTrial.credentials, [newer])
-    manager.clearAccountData(target)
+    try manager.clearAccountData(target)
     XCTAssertNil(defaults.data(forKey: target.trialKey + ".credentials"))
     XCTAssertTrue(defaults.bool(forKey: other.trialKey + ".filterGroupSeen"))
   }
@@ -1897,6 +2104,143 @@ final class SessionAccountOwnershipTests: XCTestCase {
     return (manager, credential)
   }
 
+  func testClearingBoundMigrationCannotRestoreTrialOnNextLaunch() async throws {
+    for beforeJournal in [true, false] {
+      let (manager, _) = try await interruptMigration(beforeJournal: beforeJournal)
+      let target = try XCTUnwrap(manager.session.account)
+      let other = AccountIdentity(profileKey: target.profileKey, owner: .verified(b))
+      defaults.set(true, forKey: other.trialKey + ".filterGroupSeen")
+      let client = manager.current
+      let old = client.sessionScope.episodeTrial
+      defaults.refused = nil
+      try manager.clearAccountData(target)
+
+      XCTAssertTrue(client === manager.current)
+      XCTAssertFalse(client.sessionScope.episodeTrial === old)
+      XCTAssertNil(manager.session.pendingTrialMigration)
+      XCTAssertNil(manager.session.ownership.migrationSource)
+      XCTAssertFalse(EpisodeTrialStorage.hasData(for: target, defaults: defaults))
+      XCTAssertNil(defaults.object(forKey: legacy + ".outgoing"))
+      XCTAssertNil(defaults.object(forKey: legacy + ".credentials"))
+      XCTAssertNil(defaults.object(forKey: legacy + ".filterGroupSeen"))
+      let cold = launch()
+      XCTAssertNil(cold.session.pendingTrialMigration)
+      await cold.current.refreshCurrentUserForStartup()
+      XCTAssertEqual(cold.session.account, target)
+      XCTAssertTrue(cold.current.sessionScope.episodeTrial.credentials.isEmpty)
+      XCTAssertFalse(cold.current.sessionScope.episodeTrial.hasSeenFilterGroup)
+      XCTAssertTrue(defaults.bool(forKey: other.trialKey + ".filterGroupSeen"))
+    }
+  }
+
+  func testClearingAnotherOwnerPreservesBoundMigrationForOriginalOwner() async throws {
+    let (manager, credential) = try await interruptMigration()
+    let target = try XCTUnwrap(manager.session.account)
+    let other = AccountIdentity(profileKey: target.profileKey, owner: .verified(b))
+    let journal = try XCTUnwrap(defaults.data(forKey: legacy + ".outgoing"))
+    let trial = manager.current.sessionScope.episodeTrial
+    defaults.set(true, forKey: other.trialKey + ".filterGroupSeen")
+    try manager.clearAccountData(other)
+    XCTAssertFalse(EpisodeTrialStorage.hasData(for: other, defaults: defaults))
+    XCTAssertTrue(manager.current.sessionScope.episodeTrial === trial)
+    XCTAssertEqual(manager.session.pendingTrialMigration, legacy)
+    XCTAssertEqual(defaults.data(forKey: legacy + ".outgoing"), journal)
+    defaults.refused = nil
+    let cold = launch()
+    await cold.current.refreshCurrentUserForStartup()
+    XCTAssertEqual(cold.current.sessionScope.episodeTrial.credentials, [credential])
+  }
+
+  func testClearingUnsupportedAccountRevokesItsUnboundMigrationSource() async throws {
+    await configure()
+    _ = try seedLegacy()
+    await stub.respond("/widget/context", status: 403)
+    let manager = launch()
+    await manager.current.refreshCurrentUserForStartup()
+    let fallback = try XCTUnwrap(manager.session.account)
+    XCTAssertEqual(manager.session.ownership.migrationSource, fallback.trialKey)
+    XCTAssertNil(defaults.object(forKey: legacy + ".credentials"), "迁移成功后原记录已删除")
+    // 同一编号下后来出现的旧版数据没有迁移绑定，不能认作这个分区的记录。
+    defaults.set(true, forKey: legacy + ".filterGroupSeen")
+    try manager.clearAccountData(fallback)
+    XCTAssertTrue(defaults.bool(forKey: legacy + ".filterGroupSeen"))
+    XCTAssertNil(manager.session.ownership.migrationSource)
+    XCTAssertFalse(EpisodeTrialStorage.hasData(for: fallback, defaults: defaults))
+    let cold = launch()
+    XCTAssertNil(cold.session.ownership.migrationSource)
+    await owner(a)
+    await cold.current.refreshCurrentUserForStartup()
+    XCTAssertTrue(cold.current.sessionScope.episodeTrial.credentials.isEmpty)
+  }
+
+  func testClearingOutgoingSourceDoesNotActivatePartiallyCopiedTrials() async throws {
+    try await checkInterruptedOutgoingCopy(hasOriginal: false)
+    try await checkInterruptedOutgoingCopy(hasOriginal: true)
+  }
+
+  func testFailedRollbackKeepsJournalAndCannotResumeForwardMigration() async throws {
+    try await checkInterruptedOutgoingCopy(hasOriginal: false, interrupt: .restoreTarget)
+    try await checkInterruptedOutgoingCopy(hasOriginal: true, interrupt: .restoreTarget)
+    try await checkInterruptedOutgoingCopy(hasOriginal: true, interrupt: .removeSource)
+  }
+
+  private enum RollbackStep { case restoreTarget, removeSource }
+
+  private func checkInterruptedOutgoingCopy(hasOriginal: Bool, interrupt: RollbackStep? = nil) async throws {
+    await configure()
+    let credential = try seedLegacy()
+    await stub.respond("/widget/context", status: 403)
+    let first = launch()
+    await first.current.refreshCurrentUserForStartup()
+    let fallback = try XCTUnwrap(first.session.account)
+    let target = AccountIdentity(profileKey: fallback.profileKey, owner: .verified(a))
+    let original = EpisodeTrialCredential(marker: "original", target: credential.target, owner: credential.owner)
+    let credentialsKey = target.trialKey + ".credentials"
+    if hasOriginal { defaults.set(try JSONEncoder().encode([original]), forKey: credentialsKey) }
+    let endingKey = target.trialKey + ".endings"
+    let old = EpisodeTrialStoredEnding(key: credential.target.episodeKey, ending: .cancelled, endedAt: Date())
+    defaults.set(try JSONEncoder().encode([old]), forKey: endingKey)
+    defaults.refused = target.trialKey + ".filterGroupSeen"
+    await owner(a)
+    let manager = launch()
+    await manager.current.refreshCurrentUserForStartup()
+    XCTAssertEqual(manager.session.pendingTrialMigration, fallback.trialKey)
+    XCTAssertNotNil(defaults.data(forKey: fallback.trialKey + ".outgoing"))
+    let copy = try XCTUnwrap(defaults.data(forKey: credentialsKey))
+    XCTAssertEqual(try JSONDecoder().decode([EpisodeTrialCredential].self, from: copy), [credential])
+    let newer = EpisodeTrialStoredEnding(key: "101-1-4", ending: .noEligibleResource, endedAt: Date())
+    let updated = try JSONEncoder().encode([newer])
+    defaults.set(updated, forKey: endingKey)
+    if let interrupt {
+      defaults.refused = interrupt == .restoreTarget ? credentialsKey : fallback.trialKey + ".credentials"
+      XCTAssertThrowsError(try manager.clearAccountData(fallback))
+      XCTAssertEqual(manager.session.pendingTrialMigration, fallback.trialKey)
+      XCTAssertNotNil(defaults.data(forKey: fallback.trialKey + ".outgoing"))
+      if interrupt == .restoreTarget { XCTAssertEqual(defaults.data(forKey: credentialsKey), copy) }
+      XCTAssertTrue(manager.current.sessionScope.episodeTrial.credentials.isEmpty)
+      defaults.refused = nil
+      let resumed = launch()
+      await resumed.current.refreshCurrentUserForStartup()
+      XCTAssertNil(resumed.session.pendingTrialMigration)
+      XCTAssertFalse(EpisodeTrialStorage.hasData(for: fallback, defaults: defaults))
+      XCTAssertEqual(defaults.data(forKey: endingKey), updated)
+      XCTAssertEqual(resumed.current.sessionScope.episodeTrial.credentials, hasOriginal ? [original] : [])
+      return
+    }
+    defaults.refused = nil
+    try manager.clearAccountData(fallback)
+
+    XCTAssertFalse(EpisodeTrialStorage.hasData(for: fallback, defaults: defaults))
+    XCTAssertNil(manager.session.pendingTrialMigration)
+    XCTAssertEqual(manager.session.account, target)
+    XCTAssertEqual(defaults.data(forKey: endingKey), updated)
+    XCTAssertEqual(manager.current.sessionScope.episodeTrial.credentials, hasOriginal ? [original] : [])
+    let cold = launch()
+    XCTAssertNil(cold.session.pendingTrialMigration)
+    await cold.current.refreshCurrentUserForStartup()
+    XCTAssertEqual(cold.current.sessionScope.episodeTrial.credentials, hasOriginal ? [original] : [])
+  }
+
   func testIncompleteTrialMigrationProtectsMarkedRecordAndWholeSeasonOnly() async throws {
     let (manager, credential) = try await interruptMigration()
     let api = manager.current
@@ -2083,11 +2427,11 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertTrue(trial.credentials.isEmpty)
     let verified = client.session
 
-    await client.verifyAccount(foreground: true)
+    await client.verifyAccount(.foreground)
     XCTAssertEqual(client.session, verified)
     XCTAssertTrue(trial.credentials.isEmpty)
     defaults.refused = nil
-    await client.verifyAccount(foreground: true)
+    await client.verifyAccount(.foreground)
     XCTAssertTrue(manager.current === client)
     XCTAssertTrue(client.sessionScope.episodeTrial === trial)
     XCTAssertEqual(client.session.credentialID, verified.credentialID)
@@ -2347,6 +2691,9 @@ final class SessionAccountOwnershipTests: XCTestCase {
 
 private final class InterruptedDefaults: UserDefaults {
   var refused: String?
+  override func removeObject(forKey defaultName: String) {
+    if defaultName != refused { super.removeObject(forKey: defaultName) }
+  }
   override func set(_ value: Any?, forKey defaultName: String) {
     if defaultName != refused { super.set(value, forKey: defaultName) }
   }

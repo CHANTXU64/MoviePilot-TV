@@ -16,6 +16,7 @@ struct StoredSessionRecord: Codable {
   let password: String?
   let imageNamespace: String
   var ownership: AccountOwnership?
+  /// 待核实时仍保存上次确认的版本号。恢复原账号时只作待核实值，无法确定账号时按未知处理。
   var lastConfirmedBackendVersion: String?
 
   enum CodingKeys: String, CodingKey {

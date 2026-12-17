@@ -295,6 +295,7 @@ class APIService: ObservableObject {
   private(set) var session: APIServiceSessionState {
     didSet {
       guard oldValue.backendVersion != backendVersion else { return }
+      // 先让受影响的缓存失效，再通知页面重读。版本号相同但确认状态变化也可能改变权限范围。
       let old = AccessPolicy(user: oldValue.currentUser, version: oldValue.backendVersion)
       activeSessionScope?.backendChanged(from: oldValue.backendVersion, to: backendVersion,
         siteSourceChanged: old.searchSiteSource != accessPolicy.searchSiteSource)
@@ -403,6 +404,9 @@ class APIService: ObservableObject {
       let matching = stored.withRestoredAccessToken(token) else { return nil }
     return APIServiceSessionState.profile(baseURL: baseURL, user: matching)
   }
+
+  /// 冷启动时 settings 可只有上次的版本号。需要真实配置的消费者等基础设置发布后再用合并值。
+  var loadedSettings: GlobalSettings? { baseSettings == nil ? nil : settings }
 
   @Published private(set) var settings: GlobalSettings? {
     didSet {
@@ -522,10 +526,8 @@ class APIService: ObservableObject {
     accessPolicy.isAdministrator
   }
 
-  /// 与权限判断同源的用户名：冷启动时 `/user/current` 尚未返回也能读到已保存的账号。
-  var currentOrStoredUserName: String? {
-    currentUser?.user_name
-  }
+  /// 只读当前会话的用户资料。冷启动由 SessionStore 恢复，只有令牌时等待用户探测。
+  var currentUserName: String? { currentUser?.user_name }
 
   var accessPolicy: AccessPolicy {
     AccessPolicy(user: currentUser, version: backendVersion)
@@ -596,6 +598,7 @@ class APIService: ObservableObject {
     applyCheck(check)
   }
 
+  /// 归属和版本各自补核。仍有缺项时按退避规则重试，具体写入是否需要版本由操作决定。
   var needsVerification: Bool { session.ownership.pending || backendVersion.confirmed == nil }
 
   func applyCheck(_ check: AccountCheck?) {
@@ -614,6 +617,7 @@ class APIService: ObservableObject {
     retryAfter = [retryAfter, check.retryAfter].compactMap { $0 }.max()
   }
 
+  /// 单独刷新基础设置可能跨过归属接口的支持边界。先更新核对状态，再决定补查还是恢复后台工作。
   func installBaseSettings(_ basic: GlobalSettings?, state: APIServiceSessionState, failure: VerificationFailure?) {
     versionFailure = failure
     startupSettings = nil
@@ -724,7 +728,7 @@ class APIService: ObservableObject {
   }
 
   func refreshCurrentUserForStartup() async {
-    await verifyAccount(forceUser: true)
+    await verifyAccount(.startup)
   }
 
   private enum CurrentUserRecoveryOutcome {
@@ -1029,7 +1033,7 @@ class APIService: ObservableObject {
     try Task.checkCancellation()
     if requireCurrentLease {
       try validate(lease)
-      if semantics.isMutation && !session.canMaintainAccount { throw OwnershipUnconfirmed() }
+      if semantics.isMutation && !session.canMaintainAccount { throw OwnershipUnconfirmed.pending }
     }
     let request = try buildRequest(
       endpoint: endpoint,
@@ -1416,9 +1420,9 @@ class APIService: ObservableObject {
 
   /// 回前台或切换 Tab 后在后台核对用户和权限。短时失败只安排重试，不能据此撤销已核实的归属。
   /// 主凭据明确被拒绝时才尝试用保存的凭据恢复登录。
-  func validateTokenSilently() {
+  func validateTokenSilently(_ trigger: VerificationTrigger = .foreground) {
     guard isValid, isLoggedIn, sessionManager?.candidate == nil else { return }
-    Task { [weak self] in await self?.verifyAccount(foreground: true) }
+    Task { [weak self] in await self?.verifyAccount(trigger) }
   }
 
   /// 对应 Web 登录页 `MoviePilot-Frontend/src/pages/login.vue`。
@@ -3713,6 +3717,7 @@ class APIService: ObservableObject {
 
   func fetchSearchableSites() async throws -> SearchSiteScope {
     let snapshot = sessionSnapshot()
+    // 来源变化时 SessionScope 会使缓存失效，合并请求重读时在闭包内取最新策略。
     return try await sessionCachedValue(sessionScope.searchableSites, key: "search") { [weak self] in
       guard let self else { throw CancellationError() }
       return try await self.loadSearchableSites(policy: self.accessPolicy, snapshot: snapshot)
@@ -3970,7 +3975,7 @@ class APIService: ObservableObject {
 
   /// 更新订阅编辑草稿（PUT /subscribe/）；新增订阅使用 addSubscription。
   /// v3 只提交变化字段，v2 必须提交完整快照，差异由 `backendEndpoints.subscriptionUpdateBody` 承担。
-  /// 版本未解析时由协议实现拒绝写入，避免猜错形状把旧草稿整条写回或清空 v2 配置。
+  /// 先补核版本再构造正文。仍未确认时停止，避免误用全量写回或清空 v2 配置。
   func saveSubscription(original: Subscribe, draft: Subscribe) async throws -> (
     success: Bool, message: String?
   ) {
@@ -4787,7 +4792,7 @@ extension APIService {
     using lease: APIServiceSessionLease, previous: AccountCheck?, candidate: Bool
   ) async -> (OwnerEvidence, Date?) {
     if let previous {
-      // 拒绝只说明当时接口不可用。版本仍未知时，下一次核对必须允许反代恢复。
+      // 只复用有效的 owner。曾被拒绝的接口在版本补读或回前台时可能已经恢复。
       switch previous.owner {
       case .owner: return (previous.owner, nil)
       case .denied, .malformed, .unavailable: break
@@ -4845,15 +4850,17 @@ extension APIService {
       retryAfter: [throttle, result.1].compactMap { $0 }.max())
   }
 
+  enum VerificationTrigger { case automatic, startup, foreground, tabChange }
+
   /// 所有等待者只等本次短核对。取消单个业务任务不会撤掉其他调用者共用的核对。
-  func verifyAccount(forceUser: Bool = false, foreground: Bool = false) async {
+  func verifyAccount(_ trigger: VerificationTrigger = .automatic) async {
     guard isValid, token != nil, sessionManager?.candidate == nil else { return }
     if let verification {
       _ = await verification.value
       return
     }
     if let retryAfter, retryAfter > Date() { return }
-    if case .blocked = authenticationRetry, !forceUser && !foreground { return }
+    if case .blocked = authenticationRetry, trigger == .automatic { return }
     verificationRetry?.cancel()
     verificationRetry = nil
     if verificationCount >= 5 { verificationCount = 0 }
@@ -4861,7 +4868,7 @@ extension APIService {
     let lease = currentLease()
     let task = Task { [weak self] in
       guard let self else { return false }
-      return await self.performVerification(lease, forceUser: forceUser, foreground: foreground)
+      return await self.performVerification(lease, trigger: trigger)
     }
     verification = task
     let needsUserRetry = await task.value
@@ -4879,21 +4886,26 @@ extension APIService {
   }
 
   /// 返回是否需要重试用户探测。暂时读不到最新权限时仍要重试，原凭据已核实的归属继续有效。
-  private func performVerification(_ lease: APIServiceSessionLease, forceUser: Bool, foreground: Bool) async -> Bool {
+  private func performVerification(_ lease: APIServiceSessionLease, trigger: VerificationTrigger) async -> Bool {
     if session.ownership.credentialRejected == true {
       _ = try? await recoverRejectedCredential(using: lease)
       return false
     }
-    // 冷启动核对全部项目。已核实的原凭据回前台或切 Tab 时只探测用户和权限。
+    let forceUser = trigger == .startup
     let needsOwnership = forceUser || !session.canMaintainAccount
-    let needsLookup = needsOwnership || backendVersion.confirmed == nil
     let prior = forceUser ? nil : evidence
+    let needsVersion = backendVersion.confirmed == nil
+    // 明确被拒的接口随版本补读重查。已知支持时只在回前台补查，切换 Tab 不反复探测。
+    let retryDeniedOwner = if case .denied = prior?.owner {
+      needsVersion || (trigger == .foreground && backendVersion.confirmedSupports(OwnerEvidence.minimumBackendVersion))
+    } else { false }
+    let needsLookup = needsOwnership || needsVersion || retryDeniedOwner
     let settingsID = settingsAttempt
     async let lookup: AccountCheck? = needsLookup
-      ? readAccount(using: lease, previous: prior, needsOwner: needsOwnership) : nil
+      ? readAccount(using: lease, previous: prior, needsOwner: needsOwnership || retryDeniedOwner) : nil
     var user: Token?
     var authenticated = session.canMaintainAccount || prior?.authenticated == true
-    if forceUser || !authenticated || (!needsOwnership && (foreground || !needsLookup)) {
+    if forceUser || !authenticated || (!needsOwnership && (trigger != .automatic || !needsLookup)) {
       let result = await probeCurrentUser(using: lease)
       guard isValid, lease.runtime === runtime, sessionManager?.candidate == nil, !Task.isCancelled else { return false }
       switch result {
@@ -4926,7 +4938,8 @@ extension APIService {
       result.versionFailure = versionFailure
     }
     result.authenticated = authenticated
-    if !needsOwnership {
+    // 只拿到版本时仍走独立设置刷新，跨过支持 owner 的版本边界必须先重新核对。
+    if !needsOwnership && result.owner == .unavailable {
       if let until = result.retryAfter { retryAfter = max(retryAfter ?? .distantPast, until) }
       if let user { try? applyRecoveredCurrentUser(user, credential: lease.credentialID) }
       if result.publishesSettings {
@@ -5012,14 +5025,14 @@ extension APIService {
         let credential = session.credentialID
         await verifyAccount()
         guard isValid else { throw CancellationError() }
-        guard credential == session.credentialID else { throw OwnershipUnconfirmed(credentialChanged: true) }
+        guard credential == session.credentialID else { throw OwnershipUnconfirmed.credentialChanged }
       }
       try Task.checkCancellation()
       guard isValid else { throw CancellationError() }
     }
-    guard original != nil, session.account == original, session.canMaintainAccount else {
-      throw OwnershipUnconfirmed()
-    }
+    guard session.canMaintainAccount else { throw OwnershipUnconfirmed.pending }
+    guard let original else { throw OwnershipUnconfirmed.firstVerified }
+    guard session.account == original else { throw OwnershipUnconfirmed.pending }
     if requirement.requiresVersion(for: currentUser), backendVersion.confirmed == nil, let versionFailure {
       throw versionFailure
     }

@@ -982,6 +982,18 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     XCTAssertTrue(viewModel.willResetSubscriptionProgressOnSave)
   }
 
+  func testIdentityResetWarningDistinguishesUnconfirmedAndConfirmedVersions() {
+    for version in [BackendVersion("v3.1.9").pending, BackendVersion("v3.2.0").pending, .unknown, BackendVersion("dev")] {
+      XCTAssertTrue(SubscribeIdentityResetConfirmation.backendResetsProgress(version: version))
+      let warning = SubscribeIdentityResetConfirmation.text(for: version)
+      XCTAssertEqual(warning.title, "修改季或剧集组可能会重置进度")
+      XCTAssertTrue(warning.message.contains("MoviePilot 可能会清空该订阅已有的下载进度"))
+    }
+    let confirmed = SubscribeIdentityResetConfirmation.text(for: BackendVersion("v3.2.0"))
+    XCTAssertEqual(confirmed.title, "修改季或剧集组会重置进度")
+    XCTAssertTrue(confirmed.message.contains("MoviePilot 会清空该订阅已有的下载进度"))
+  }
+
   func testFillingLegacyMediaFieldsWarnsButOnlyChangingTargetDropsMenuAlias() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
@@ -3151,7 +3163,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
 
     XCTAssertFalse(didSave)
     XCTAssertFalse(viewModel.isSaved)
-    XCTAssertEqual(viewModel.errorMessage, "正在读取后端版本，请稍后重试。")
+    XCTAssertEqual(viewModel.errorMessage, "无法确认 MoviePilot 版本，这次操作没有执行。请检查服务器版本和网络连接。")
     let putCount = await SubscribeSheetURLProtocol.stub.requestCount(
       method: "PUT", path: "/api/v1/subscribe")
     XCTAssertEqual(putCount, 0)

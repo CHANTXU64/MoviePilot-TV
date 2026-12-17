@@ -85,12 +85,12 @@ extension APIService {
   /// 分步写入之间也可能换票。读取只能确认本次核对使用的凭据，不能跨过又一次换票。
   func recheckSubscription(_ target: SubscriptionWriteTarget) async throws -> Subscribe {
     try validateSessionSnapshot(target.snapshot)
-    guard session.canMaintainAccount else { throw OwnershipUnconfirmed() }
+    guard session.canMaintainAccount else { throw OwnershipUnconfirmed.pending }
     guard accessPolicy.canSubscribe else { throw Self.subscriptionChanged }
     let credential = session.credentialID
     let row = try await fetchSubscriptionIfPresent(id: target.id)
     try validateSessionSnapshot(target.snapshot)
-    guard session.credentialID == credential, session.canMaintainAccount else { throw OwnershipUnconfirmed() }
+    guard session.credentialID == credential, session.canMaintainAccount else { throw OwnershipUnconfirmed.pending }
     guard let row, row.identity != nil, target.matches(row), accessPolicy.canSubscribe,
       try sessionScope.episodeTrial.checkedTrialState(of: row) == nil
     else { throw Self.subscriptionChanged }

@@ -57,7 +57,7 @@ nonisolated struct MoviePilotVersion: Hashable, Comparable, Sendable, CustomStri
   }
 }
 
-/// 上次确认的版本只供展示和普通读取。权限、范围和写入使用本轮确认值。
+/// 上次确认的版本可维持入口、普通读取和已知缺陷拦截。授权、操作范围和受版本影响的写入需要本轮确认。
 nonisolated enum BackendVersion: Equatable, Sendable {
   case confirmed(MoviePilotVersion)
   case provisional(MoviePilotVersion)
@@ -79,16 +79,19 @@ nonisolated enum BackendVersion: Equatable, Sendable {
     return nil
   }
 
+  /// 冷启动或本轮读取暂时失败时只保留上次的版本号，不能沿用确认状态。
   var pending: Self { readable.map(Self.provisional) ?? .unknown }
 
   var endpoints: any BackendEndpointBuilding {
     BackendEndpoints.resolve(version: readable)
   }
 
+  /// 展示入口和选择读取协议时允许沿用上次确认的版本。
   func supportsReading(_ minimum: String) -> Bool {
     readable?.isAtLeast(minimum) == true
   }
 
+  /// 判断本轮权限、范围和写入能力时，待核实的版本不能证明支持。
   func confirmedSupports(_ minimum: String) -> Bool {
     BackendVersionGate.isAvailable(since: minimum, version: self)
   }
@@ -97,16 +100,17 @@ nonisolated enum BackendVersion: Equatable, Sendable {
 /// 按后端版本开放新行为、或提示从某版本起才有的副作用。两种极性相反，不能混用（`.agents/engineering-invariants.md` §7）；
 /// 起始版本登记在各自的使用处。已知缺陷版本门禁按缺陷区间判断，不走这里（见 `BackendCapability`）。
 nonisolated enum BackendVersionGate {
-  /// 新行为、新取值从 `minimum` 起才成立：可解析且不低于它（含热修复和尚未登记的更新版本）才开放；读不出或无法解析时不开放。
+  /// 入口和普通读取只比较可用的版本号，包含待核实的历史值。缺失或无法解析时不开放。
   static func isAvailableForReading(since minimum: String, backendVersion: String?) -> Bool {
     MoviePilotVersion(backendVersion)?.isAtLeast(minimum) == true
   }
 
+  /// 需要本轮确认的能力不能用历史值开放，即使它能解析且达到最低版本。
   static func isAvailable(since minimum: String, version: BackendVersion) -> Bool {
     version.confirmed?.isAtLeast(minimum) == true
   }
 
-  /// 破坏性副作用从 `minimum` 起才发生：只有已解析且低于它时才确定不会发生；读不出或无法解析时按会发生处理，照常提示。
+  /// 只有本轮已确认低于 `minimum` 才能排除破坏性副作用。待核实、缺失或无法解析时仍提示风险。
   static func mayHaveSideEffect(since minimum: String, version: BackendVersion) -> Bool {
     guard let actual = version.confirmed, let minimum = MoviePilotVersion(minimum) else { return true }
     return actual >= minimum

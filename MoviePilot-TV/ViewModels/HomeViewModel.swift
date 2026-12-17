@@ -414,14 +414,14 @@ class HomeViewModel: ObservableObject {
   }
 
   /// 个人绑定严格生效、`/mediaserver/playing` 在绑定失效时回 403 的起始版本。这句文案从 v3.2.16 才有，
-  /// 但 v3.3.0 之前只给 `/browse` 等端点用，这个端点不会这样回；已解析的更低版本仍按普通失败提示。
+  /// 但 v3.3.0 之前只给 `/browse` 等端点用，这个端点不会这样回。本轮已确认的更低版本仍按普通失败提示。
   nonisolated static let bindingInvalidMinimumBackendVersion = "v3.3.0"
 
   /// MoviePilot `_browse_user_options` 在绑定失效时返回的原文。只认这一句：反代、WAF 也可能回 403，
   /// 不能都叫用户去重新绑定。
   private nonisolated static let bindingInvalidMessage = "媒体服务器账号绑定已失效，请重新绑定"
 
-  /// 版本读不出时按普通失败提示：宁可少一条重绑引导，也不叫错人重绑。
+  /// 本轮版本未确认时按普通失败提示，避免仅凭上次版本就要求用户重新绑定。
   nonisolated static func rowFailure(for error: Error, version: BackendVersion) -> RowFailure {
     guard
       version.confirmedSupports(bindingInvalidMinimumBackendVersion),

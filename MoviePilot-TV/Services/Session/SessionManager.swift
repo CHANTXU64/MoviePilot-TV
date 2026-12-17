@@ -118,6 +118,7 @@ final class SessionManager: ObservableObject {
   }
 
   private(set) var candidate: UUID?
+  /// 并发续期和等待换票的写入共享同一任务。手动登录会取消它，旧操作不能跟随新登录。
   private(set) var renewal: Task<Token, Error>?
 
   /// 先订阅当前实例，再在消费队列核对发送者，过滤已排队的旧通知。
@@ -466,7 +467,8 @@ final class SessionManager: ObservableObject {
       Logger.warning("[Session] 账号归属接口返回 \(status)，按服务器和用户编号区分账号")
     }
     let probe = source == .probe
-    // 首次核实功能权限时仍要升级旧登录记录。归属已核实也可能有上次未写完的本地迁移。
+    // 有基础设置就以本轮结果为准。同一实例只探测用户时保留版本，换票或读取失败时改为待核实。
+    // 新实例没有本轮设置时不能继承旧实例的版本。
     let version: BackendVersion
     if let basic = check?.settings {
       version = BackendVersion(basic.BACKEND_VERSION)
@@ -475,6 +477,7 @@ final class SessionManager: ObservableObject {
     } else {
       version = .unknown
     }
+    // 首次核实功能权限时仍要升级旧登录记录。归属已核实也可能有上次未写完的本地迁移。
     let unchangedProbe = probe && session.backendVersion == version
       && currentUser == session.currentUser && transition.ownership == session.ownership
       && (!verifiedPermissions || recordFormatVersion != nil)
@@ -540,13 +543,21 @@ final class SessionManager: ObservableObject {
     }
   }
 
-  func clearAccountData(_ account: AccountIdentity) {
-    EpisodeTrialStorage.clear(account, defaults: store.defaults)
-    if session.account == account { current.resetTrial() }
-    if let shelf = shelfStore {
-      do { try shelf.clearAccount(account.shelfKey) }
-      catch { Logger.warning("[Session] 无法清除该账号的主屏内容") }
+  /// 供移除账号时按归属清理本机数据。试看回滚失败时不撤销绑定，下一次核对可继续恢复。
+  func clearAccountData(_ account: AccountIdentity) throws {
+    var state = session
+    let affected = try EpisodeTrialStorage.clear(account, ownership: &state.ownership, defaults: store.defaults)
+    let reloadTrial = state.account.map { affected.contains($0.trialKey) } == true
+    if state.ownership != session.ownership {
+      persistSession(state, username: storedUsername, password: storedPassword)
+      publishSession {
+        current.install(state, cookies: current.sessionCookies, check: nil, probe: true)
+        if reloadTrial { current.resetTrial() }
+      }
+    } else if reloadTrial {
+      current.resetTrial()
     }
+    try shelfStore?.clearAccount(account.shelfKey)
   }
 
   // MARK: - 本机凭据保存

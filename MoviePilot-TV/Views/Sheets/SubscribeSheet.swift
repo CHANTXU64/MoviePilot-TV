@@ -43,13 +43,14 @@ struct SubscribeSheet: View {
 
   /// 新增和编辑都用 `SubscribePanel`：新增先是快速面板，编辑直接是大面板。
   var body: some View {
+    let confirmation = SubscribeIdentityResetConfirmation.text(for: saveVersion)
     SubscribePanel(
       viewModel: viewModel,
       isSaving: isSaveAttemptInFlight,
       onSubscribe: attemptSave
     )
     .alert(
-      SubscribeIdentityResetConfirmation.title,
+      confirmation.title,
       isPresented: $showingIdentityResetConfirmation
     ) {
       Button(SubscribeIdentityResetConfirmation.cancelButtonTitle, role: .cancel) {
@@ -60,7 +61,7 @@ struct SubscribeSheet: View {
         performSave()
       }
     } message: {
-      Text(SubscribeIdentityResetConfirmation.message)
+      Text(confirmation.message)
     }
     .episodeTrialNotice(
       isPresented: Binding(
@@ -102,6 +103,7 @@ struct SubscribeSheet: View {
 
   private func attemptSave() {
     guard !isSaveAttemptInFlight else { return }
+    // 弹窗文案和提交前复核共用点击时的版本，等待确认期间后台可能读到新版本。
     saveVersion = viewModel.saveVersion
     if viewModel.willResetSubscriptionProgressOnSave {
       showingIdentityResetConfirmation = true

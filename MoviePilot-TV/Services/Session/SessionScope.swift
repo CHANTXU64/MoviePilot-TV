@@ -219,6 +219,7 @@ final class SessionScope {
     mediaMappingCache.invalidateInFlight()
   }
 
+  /// 站点来源、协议形状和各项能力分别决定缓存范围。只清受影响的结果，保留仍可复用的读取。
   func backendChanged(from old: BackendVersion, to new: BackendVersion, siteSourceChanged: Bool) {
     if siteSourceChanged { searchableSites.invalidateAll() }
     if type(of: old.endpoints) != type(of: new.endpoints) {
