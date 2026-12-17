@@ -58,7 +58,9 @@ final class EpisodeGroupCatalog {
       try validate()
       guard loadedGroups == nil else { return }
       do {
-        let groups = try await apiService.fetchEpisodeGroups(tmdbId: tmdbID)
+        let groups = try await SessionOperation.$isBackground.withValue(attempt > 0 || SessionOperation.isBackground) {
+          try await apiService.fetchEpisodeGroups(tmdbId: tmdbID)
+        }
         try validate()
         loadedGroups = groups
         hasLoadFailed = false
@@ -68,21 +70,13 @@ final class EpisodeGroupCatalog {
       } catch {
         try validate()
         guard loadedGroups == nil else { return }
-        guard attempt == 0, Self.canRetry(error) else {
+        guard attempt == 0, (error as? APIError)?.canRetryRead == true else {
           Logger.error("加载剧集组失败: \(type(of: error))")
           hasLoadFailed = true
           return
         }
         try await Task.sleep(for: .milliseconds(500))
       }
-    }
-  }
-
-  private static func canRetry(_ error: Error) -> Bool {
-    guard let error = error as? APIError else { return false }
-    switch error {
-    case .networkError, .gatewayStatus, .serverMessage: return true
-    default: return false
     }
   }
 }

@@ -155,7 +155,9 @@ struct DownloadTaskView: View {
     while !isCancelled() {
       await sleep(autoRefreshIntervalNanoseconds)
       guard !isCancelled() else { break }
-      await loadDownloads()
+      await SessionOperation.$isBackground.withValue(true) {
+        await loadDownloads()
+      }
     }
   }
 }

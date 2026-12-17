@@ -200,6 +200,7 @@ class MediaPreloadTask: ObservableObject {
   @Published private(set) var detailFailureReason: String?
   /// 由预加载器提供：当前是否有导航页面持有本任务。只在预加载器的 owner 表里记录一份。
   fileprivate var isNavigationOwned: @MainActor () -> Bool = { false }
+  fileprivate var awaitingNavigationRead = false
 
   // 可选预加载数据（持久存在，加载完直接显示）
   /// 名称识别得到的 ID，用于 TMDB 跳转。只凭片名猜出，电影等直接订阅的条目不按它补查订阅状态。
@@ -484,12 +485,16 @@ class MediaPreloadTask: ObservableObject {
 
     var delay: Duration = .milliseconds(1500)
     var attempt = 0
+    awaitingNavigationRead = true
+    defer { awaitingNavigationRead = false }
     while true {
       guard !Task.isCancelled, let apiService, apiService.isSessionUnchanged(from: owner) else { return }
       attempt += 1
       let snapshot = apiService.sessionSnapshot()
       do {
-        let fetched = try await apiService.fetchMediaDetail(media: partialMedia)
+        let fetched = try await SessionOperation.$isBackground.withValue(attempt > 1 || SessionOperation.isBackground) {
+          try await apiService.fetchMediaDetail(media: partialMedia)
+        }
         try Task.checkCancellation()
         guard apiService.isSessionUnchanged(from: snapshot) else { throw CancellationError() }
         // 校验返回数据有效性：API 可能返回 200 但 body 是空/残缺 JSON
@@ -533,7 +538,10 @@ class MediaPreloadTask: ObservableObject {
         }
       }
       // 焦点候选只短暂预载。实际打开的详情在导航 owner 存活期间继续等待。
-      if attempt >= 3, !isNavigationOwned() {
+      if isNavigationOwned() {
+        // 用户可能在候选重试期间才打开详情。接手过一次后，定时重试仍按后台处理。
+        awaitingNavigationRead = false
+      } else if attempt >= 3 {
         markDetailFailed(reason: nil)
         return
       }
@@ -553,22 +561,9 @@ class MediaPreloadTask: ObservableObject {
     detailFailureReason = reason
   }
 
-  /// 连接故障、网关错误、5xx、空详情和同账号重登打断的请求会继续重试；
-  /// 权限拒绝、4xx、业务失败和无法解析的响应重试也不会变化，直接停下并说明原因。
+  /// 同账号换票可能打断旧详情读取。父任务取消和实例失效由加载循环提前拦截。
   nonisolated static func canRetryDetail(after error: Error) -> Bool {
-    if error is CancellationError { return true }
-    guard let error = error as? APIError else { return false }
-    switch error {
-    case .networkError, .gatewayStatus:
-      return true
-    case .serverMessage(let message):
-      guard let status = APIService.httpStatusCode(fromServerMessage: message) else { return false }
-      return status >= 500 || status == 408 || status == 429
-    case .invalidURL, .decodingError, .authenticationChallenge, .confirmedForbidden,
-      .credentialsRejected, .mfaUnsupported, .credentialsUnavailable, .unauthorized,
-      .backendVersionUnavailable, .untrustedRedirect, .unknown:
-      return false
-    }
+    error is CancellationError || (error as? APIError)?.canRetryRead == true
   }
 
   nonisolated static func detailFailureReason(for error: Error) -> String? {
@@ -1175,7 +1170,9 @@ class MediaPreloader: ObservableObject {
         guard let self else { return }
         self.subscriptionRefreshTask?.cancel()
         self.subscriptionRefreshTask = Task { [weak self] in
-          await self?.refreshAllSubscriptionStatus()
+          await SessionOperation.$isBackground.withValue(true) {
+            await self?.refreshAllSubscriptionStatus()
+          }
         }
       }
       .store(in: &cancellables)
@@ -1243,7 +1240,7 @@ class MediaPreloader: ObservableObject {
   ) -> MediaPreloadTask? {
     guard canPreload(media) else { return nil }
     replaceCandidate(with: media.id, stackID: stackID)
-    let task = preload(for: media)
+    let task = SessionOperation.$isBackground.withValue(true) { preload(for: media) }
     if let apiService { task.warmEntryPoster(media.imageURLs(using: apiService)) }
     return task
   }
@@ -1255,7 +1252,7 @@ class MediaPreloader: ObservableObject {
     let key = media.id
     let previous = auxiliaryPreloads[owner] ?? []
     auxiliaryPreloads[owner] = [key]
-    let task = preload(for: media)
+    let task = SessionOperation.$isBackground.withValue(true) { preload(for: media) }
     for staleKey in previous where staleKey != key {
       releaseTask(
         forKey: staleKey,
@@ -1280,7 +1277,7 @@ class MediaPreloader: ObservableObject {
     replaceCandidate(with: target.id, stackID: stackID)
     guard candidateKey == target.id else { return }
     confirmedCandidateTarget = ConfirmedCandidateTarget(sourceKey: sourceKey, target: target)
-    _ = preload(for: target)
+    _ = SessionOperation.$isBackground.withValue(true) { preload(for: target) }
   }
 
   /// 点击默认详情入口时读取：优先当前预载任务，其次当前焦点候选的临时确认关系。
@@ -1372,6 +1369,14 @@ class MediaPreloader: ObservableObject {
   /// 可安全在 SwiftUI body / contextMenu @ViewBuilder 中使用。
   func peekTask(for media: MediaInfo) -> MediaPreloadTask? {
     return cache[media.id]
+  }
+
+  /// 同一详情可能由 Top Shelf 或焦点候选先发起。按共享读取的键判断有无刚打开的详情页。
+  func hasForegroundRead(for query: SessionScope.DetailQuery) -> Bool {
+    navigationOwners.keys.contains { key in
+      guard let task = cache[key], task.awaitingNavigationRead else { return false }
+      return task.partialMedia.identity == query.identity && task.partialMedia.type == query.type
+    }
   }
 
   // MARK: - 导航生命周期

@@ -95,13 +95,13 @@ struct StatusView: View {
     }
     .task(id: isSelected) {
       guard isSelected, viewModel.canRequestSuperUserEndpoints else { return }
-      /// 核心异步刷新逻辑：
-      /// 1. 初始加载全部数据。
-      /// 2. 进入 while 循环，每隔 3 秒调用一次后端接口刷新状态。
-      /// 3. 特点：Task 会在视图销毁（onDisappear）时自动取消，无需手动维护定时器。
+      await viewModel.refreshAllData()
       while !Task.isCancelled {
-        await viewModel.refreshAllData()
-        try? await Task.sleep(nanoseconds: 3 * 1_000_000_000)  // 3秒刷新周期
+        try? await Task.sleep(for: .seconds(3))
+        guard !Task.isCancelled else { break }
+        await SessionOperation.$isBackground.withValue(true) {
+          await viewModel.refreshAllData()
+        }
       }
     }
     .environment(\.pageImageLifecycle, imageLifecycleCoordinator.rootLifecycle)

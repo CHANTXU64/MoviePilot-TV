@@ -104,7 +104,9 @@ struct HomeView: View {
         while !Task.isCancelled {
           try? await Task.sleep(nanoseconds: 10 * 1_000_000_000)
           guard !Task.isCancelled else { break }
-          await viewModel.refreshData(includeContinueWatching: false)
+          await SessionOperation.$isBackground.withValue(true) {
+            await viewModel.refreshData(includeContinueWatching: false)
+          }
         }
       }
       // 停止上报和进度写回发完后才重读「继续观看」：播放器刚关时进度还没写回媒体服务器，

@@ -135,7 +135,7 @@ final class ContentViewModelBehaviorTests: XCTestCase {
 
     await ContentViewModelURLProtocol.stub.reset()
     await ContentViewModelURLProtocol.stub.rejectSettingsToken("expired-token")
-    await ContentViewModelURLProtocol.stub.setCurrentUserStatusCode(403)
+    await ContentViewModelURLProtocol.stub.setCurrentUserStatusCode(401)
     await ContentViewModelURLProtocol.stub.setHoldLoginResponses(true)
     let sessionRoot = APIService.testingInstance().fixtureManager
     var service: APIService { sessionRoot.current }
@@ -1122,11 +1122,16 @@ private actor ContentViewModelURLProtocolStub {
       data = #"{"success":true,"data":{"value":[]}}"#.data(using: .utf8)!
     }
 
+    var headers = ["Content-Type": "application/json"]
+    if url.path == "/api/v1/user/current", statusCode == 401 {
+      // 这个替身模拟 v3.0.10 之后的后端：令牌被拒是 401 + `WWW-Authenticate: Bearer`。
+      headers["WWW-Authenticate"] = "Bearer"
+    }
     let response = HTTPURLResponse(
       url: url,
       statusCode: statusCode,
       httpVersion: nil,
-      headerFields: ["Content-Type": "application/json"]
+      headerFields: headers
     )!
     return (response, data)
   }

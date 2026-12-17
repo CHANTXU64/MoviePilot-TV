@@ -1415,39 +1415,55 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     XCTAssertNil(blankOnly.localizedMessage)
   }
 
-  func testServerMessageErrorIgnoresBlankPreferredField() {
-    let error = APIService.serverMessageError(
-      statusCode: 422,
-      data: Data(#"{"message_i18n":"   ","detail":"目标目录不可用"}"#.utf8)
-    )
-    guard case APIError.serverMessage(let message) = error else {
-      return XCTFail("Expected serverMessage, got \(error)")
-    }
-    XCTAssertEqual(message, "422: 目标目录不可用")
-  }
-
-  func testGatewayStatusesStayDistinctFromFinishedServerMessages() {
-    for status in [400, 422, 500] {
-      let error = APIService.serverMessageError(
-        statusCode: status,
-        data: Data(#"{"detail":"业务拒绝"}"#.utf8)
-      )
-      guard case APIError.serverMessage(let message) = error else {
-        return XCTFail("HTTP \(status) 仍是源站给出的结果，得到 \(error)")
+  func testMPHTTPStatusAndLocalizedReasonMatchForRequestsAndStreamOpens() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
+    let stub = SessionRefreshURLProtocol.stub
+    await stub.reset()
+    let api = APIService.isolatedTestingInstance()
+    api.baseURLForTesting = "https://session-refresh-tests.local"
+    typealias Reason = APIError.TemporaryFailure
+    let cases: [(Int, Reason?, APIError.WriteFailure)] = [
+      (400, nil, .rejected), (404, nil, .rejected), (408, .timeout, .unknown), (409, nil, .rejected),
+      (422, nil, .rejected), (429, .throttled, .rejected), (500, .server, .unknown), (502, .server, .unknown),
+      (503, .server, .unknown), (504, .server, .unknown), (599, .server, .unknown),
+    ]
+    for (status, reason, writeFailure) in cases {
+      let body = #"{"success":false,"message_i18n":"   ","detail":"404: 目标目录不可用"}"#
+      for stream in [false, true] {
+        let path = stream ? "/search/title/stream" : "/dashboard/storage"
+        await stub.respond(path, status: status, json: body, headers: ["Retry-After": "30"])
+        do {
+          if stream {
+            for try await _ in api.searchTitleStream(keyword: "测试", sites: nil) { XCTFail("不应交付事件") }
+          } else {
+            _ = try await api.fetchStorage()
+          }
+          XCTFail("应报告 HTTP \(status)")
+        } catch let failure as APIError {
+          guard case .httpStatus(let code, let message, _) = failure else {
+            return XCTFail("错误分类不符 \(failure)")
+          }
+          XCTAssertEqual(code, status)
+          XCTAssertEqual(message, "404: 目标目录不可用")
+          XCTAssertEqual(failure.localizedDescription, message)
+          XCTAssertEqual(failure.temporaryFailure, reason)
+          XCTAssertEqual(failure.isTemporary, reason != nil)
+          XCTAssertEqual(APIError.WriteFailure(failure), writeFailure)
+          XCTAssertEqual(failure.isNotFound, status == 404)
+          XCTAssertEqual(failure.retryAfter != nil, status == 429)
+        }
       }
-      XCTAssertEqual(message, "\(status): 业务拒绝")
     }
-    for status in [502, 503, 504] {
-      let error = APIService.serverMessageError(
-        statusCode: status,
-        data: Data(#"{"detail":"Gateway Timeout"}"#.utf8)
-      )
-      guard case APIError.gatewayStatus(let code, let message) = error else {
-        return XCTFail("HTTP \(status) 不是业务终态，得到 \(error)")
-      }
-      XCTAssertEqual(code, status)
-      XCTAssertEqual(message, "\(status): Gateway Timeout")
-      XCTAssertEqual(error.localizedDescription, "\(status): Gateway Timeout")
+    await stub.respond("/dashboard/storage", json: #"{"success":false,"message":"404: 目标目录不可用"}"#)
+    do {
+      _ = try await api.fetchStorage()
+      XCTFail("业务拒绝应抛错")
+    } catch let failure as APIError {
+      guard case .serverMessage("404: 目标目录不可用") = failure else { return XCTFail("\(failure)") }
+      XCTAssertFalse(failure.isTemporary)
+      XCTAssertFalse(failure.isNotFound)
+      XCTAssertEqual(APIError.WriteFailure(failure), .businessFailure)
     }
   }
 

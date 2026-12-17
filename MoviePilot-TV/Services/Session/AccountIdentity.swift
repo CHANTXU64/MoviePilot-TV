@@ -80,6 +80,13 @@ enum OwnerEvidence: Equatable {
 enum SessionOperation {
   @TaskLocal static var isBackground = false
   @TaskLocal static var verifiedMutation: VerifiedMutation?
+
+  /// 焦点预载可能在请求发出后才被用户打开。收到质询时再看是否已有前台使用者。
+  @TaskLocal static var hasForegroundOwner: (@MainActor @Sendable () -> Bool)?
+
+  @MainActor static var challengeTrigger: AuthRecovery.Trigger {
+    isBackground && hasForegroundOwner?() != true ? .backgroundChallenge : .challenge
+  }
 }
 
 /// 本次写入未能沿用发起时的账号归属。

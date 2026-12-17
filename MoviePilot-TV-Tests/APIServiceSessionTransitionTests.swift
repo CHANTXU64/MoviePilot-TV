@@ -167,7 +167,13 @@ extension SystemSessionBehaviorTests {
 
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/subscribe")
-    await SessionRefreshURLProtocol.stub.setCurrentUserFailure(statusCode: 403)
+    // 这份替身按 v3.2.9 加载设置；v3.0.0 起 MP 的令牌拒绝都是 401 + `WWW-Authenticate: Bearer`，
+    // 文案不用旧版的「token校验不通过」。
+    await SessionRefreshURLProtocol.stub.setCurrentUserFailure(
+      statusCode: 401,
+      json: #"{"detail":"令牌身份或权限上下文不匹配"}"#,
+      headers: ["WWW-Authenticate": "Bearer"]
+    )
     let sessionRoot = APIService.isolatedManager()
     var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
@@ -280,9 +286,9 @@ extension SystemSessionBehaviorTests {
 
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/search/title")
-    // 文案不在 isDefinitiveCurrentUserRejection 名单里：这次探测只能算无定论。
+    // 原文命中旧版名单，仍应保留本地化文案，且不能据此发送密码。
     await SessionRefreshURLProtocol.stub.setCurrentUserFailure(
-      statusCode: 401, json: #"{"detail":"boom"}"#)
+      statusCode: 401, json: #"{"detail_i18n":"无法验证当前账号","detail":"token校验不通过"}"#)
     let sessionRoot = APIService.isolatedManager()
     var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
@@ -301,7 +307,7 @@ extension SystemSessionBehaviorTests {
       }
       XCTFail("Expected the recovery failure")
     } catch let failure as AuthenticationRecoveryFailure {
-      XCTAssertEqual(failure.message, "boom", "无定论的 401 要带回服务端文案，不能退化成状态码")
+      XCTAssertEqual(failure.message, "无法验证当前账号")
     } catch {
       XCTFail("Unexpected error: \(error)")
     }
@@ -599,7 +605,7 @@ extension SystemSessionBehaviorTests {
     search.query = "sample"
     await search.autoSearch()
     try await waitUntil { !search.isLoading }
-    XCTAssertEqual(search.resourceErrorMessage, "503: 暂时不可用")
+    XCTAssertEqual(search.resourceErrorMessage, "暂时不可用")
 
     await stub.waitForRequest(path: "/api/v1/user/current", count: 2)
     await stub.setCurrentUserFailure(statusCode: nil)
@@ -714,6 +720,175 @@ extension SystemSessionBehaviorTests {
     XCTAssertFalse(paths.contains("/api/v1/login/access-token"))
   }
 
+  func testCurrentUserChallengeDistinguishesSchemesAndConfirmedVersions() throws {
+    let url = try XCTUnwrap(URL(string: "https://session-refresh-tests.local/api/v1/user/current"))
+    func challenge(_ code: Int, _ header: String, _ messages: [String] = []) throws -> MPAuthenticationChallenge {
+      let response = try XCTUnwrap(HTTPURLResponse(
+        url: url, statusCode: code, httpVersion: nil, headerFields: ["WWW-Authenticate": header]))
+      return MPAuthenticationChallenge(response: response, messages: messages)
+    }
+    let bearer = try challenge(401, #"Basic realm="a, \"b\"", bEaReR realm="mp", error="invalid_token""#)
+    let basic = try challenge(401, #"Basic realm="proxy, Bearer access required""#, ["Not authenticated"])
+    let legacy = try challenge(403, "Bearer", ["无法读取用户资料", "Token校验不通过"])
+    let denied = try challenge(403, "Bearer", ["用户权限不足"])
+    let v3 = BackendVersion("v3.0.0")
+    for version in [BackendVersion("v2.15.6"), .unknown, v3.pending, v3.afterRefreshFailure] {
+      let policy = AccessPolicy(user: nil, version: version)
+      XCTAssertEqual(CredentialRejection(currentUser: bearer, policy: policy), .credentialRejected)
+      XCTAssertEqual(CredentialRejection(currentUser: basic, policy: policy), .noConclusion)
+      XCTAssertEqual(CredentialRejection(currentUser: legacy, policy: policy), .credentialRejected)
+      XCTAssertEqual(CredentialRejection(currentUser: denied, policy: policy), .noConclusion)
+    }
+    let policy = AccessPolicy(user: nil, version: v3)
+    XCTAssertEqual(CredentialRejection(currentUser: bearer, policy: policy), .credentialRejected)
+    XCTAssertEqual(CredentialRejection(currentUser: basic, policy: policy), .noConclusion)
+    XCTAssertEqual(CredentialRejection(currentUser: legacy, policy: policy), .businessRejected)
+    XCTAssertEqual(CredentialRejection(currentUser: denied, policy: policy), .businessRejected)
+  }
+
+  /// v3 改了管理员标记后 `/user/current` 返回带 Bearer 头的 401「令牌身份或权限上下文不匹配」。
+  /// 这句话不在旧文案名单里，带 Bearer 质询的 401 仍要重新登录。
+  func testCurrentUserBearerChallengeReloginsWithoutConfirmedVersion() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
+
+    await SessionRefreshURLProtocol.stub.reset()
+    await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/dashboard/storage")
+    await SessionRefreshURLProtocol.stub.setCurrentUserFailure(
+      statusCode: 401,
+      json: #"{"detail":"令牌身份或权限上下文不匹配"}"#,
+      headers: ["WWW-Authenticate": "Bearer"]
+    )
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
+    let snapshot = SystemSessionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    let user = sessionToken(userId: 1, accessToken: "stale-token", userName: "account-a")
+    service.replaceSessionForTesting(
+      baseURL: "https://session-refresh-tests.local",
+      token: user.access_token,
+      currentUser: user
+    )
+    service.setStoredCredentialsForTesting(username: "account-a", password: "saved-password")
+    service.authenticationRetryDelaysForTesting = []
+    // 用例名里的「未确认版本」是判定 401 的前提，失败时要先看到这一条。
+    XCTAssertNil(service.backendVersion.confirmed)
+
+    do {
+      _ = try await service.fetchStorage()
+      XCTFail("Expected the old read to end after the session is renewed")
+    } catch is CancellationError {}
+
+    XCTAssertEqual(service.token, "fresh-token")
+    let paths = await SessionRefreshURLProtocol.stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1)
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1)
+  }
+
+  /// 没有 Bearer 质询头的 401 可能是反代的 Basic 认证或 HTML 错误页：不重登、不清会话，
+  /// 也不能把保存的密码发出去。正文即使还在旧文案名单里也不作数。
+  func testCurrentUserUnauthorizedWithoutBearerChallengeNeverSendsPassword() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
+
+    // 反代的 Basic 认证、正文不是 JSON 的 HTML 错误页，以及版本已确认的同一个 401：
+    // 401 只看 Bearer 质询头，不看版本。
+    let unauthorizedPage =
+      "<html><head><title>401 Authorization Required</title></head><body>proxy</body></html>"
+    let proxyFixtures: [(headers: [String: String], body: String, backendVersion: String?)] = [
+      ([:], #"{"detail":"token校验不通过"}"#, nil),
+      (["WWW-Authenticate": #"Basic realm="proxy""#], #"{"detail":"token校验不通过"}"#, nil),
+      (["WWW-Authenticate": #"Basic realm="proxy, Bearer access required""#], "{}", "v3.3.5"),
+      (["WWW-Authenticate": #"Basic realm="a \", Bearer, proxy""#], "{}", nil),
+      (["WWW-Authenticate": #"Digest realm="proxy", bearer = "value""#], "{}", nil),
+      (["Content-Type": "text/html"], unauthorizedPage, nil),
+      ([:], #"{"detail":"token校验不通过"}"#, "v3.3.5"),
+    ]
+    for fixture in proxyFixtures {
+      let label = "\(fixture.headers) \(fixture.backendVersion ?? "版本未知")"
+      await SessionRefreshURLProtocol.stub.reset()
+      await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/dashboard/storage")
+      await SessionRefreshURLProtocol.stub.setCurrentUserFailure(
+        statusCode: 401,
+        json: fixture.body,
+        headers: fixture.headers
+      )
+      let sessionRoot = APIService.isolatedManager()
+      var service: APIService { sessionRoot.current }
+      let snapshot = SystemSessionServiceSnapshot.capture(service: service)
+      defer { snapshot.restore(to: service) }
+      let user = sessionToken(userId: 1, accessToken: "stale-token", userName: "account-a")
+      service.replaceSessionForTesting(
+        baseURL: "https://session-refresh-tests.local",
+        token: user.access_token,
+        currentUser: user
+      )
+      service.setStoredCredentialsForTesting(username: "account-a", password: "saved-password")
+      if let version = fixture.backendVersion {
+        service.settingsForTesting = GlobalSettings(BACKEND_VERSION: version)
+      }
+      service.authenticationRetryDelaysForTesting = []
+
+      do {
+        _ = try await service.fetchStorage()
+        XCTFail("Expected an unresolved authentication challenge: \(label)")
+      } catch APIError.authenticationChallenge(let statusCode, _) {
+        XCTAssertEqual(statusCode, 401, label)
+      } catch {
+        XCTFail("Unexpected error: \(error)")
+      }
+
+      XCTAssertEqual(service.token, "stale-token", label)
+      XCTAssertNil(service.fixtureManager.loginDraft)
+      let paths = await SessionRefreshURLProtocol.stub.requestPaths()
+      XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1, label)
+      XCTAssertFalse(
+        paths.contains("/api/v1/login/access-token"), "无定论的 401 不能把密码发给反代：\(label)")
+    }
+  }
+
+  func testCurrentUserForbiddenOnConfirmedV3IsNotTheOriginalEndpointRejection() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
+
+    await SessionRefreshURLProtocol.stub.reset()
+    await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/dashboard/storage")
+    await SessionRefreshURLProtocol.stub.setCurrentUserFailure(
+      statusCode: 403, json: #"{"detail_i18n":"无法读取用户资料","detail":"token校验不通过"}"#)
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
+    let snapshot = SystemSessionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    let user = sessionToken(userId: 1, accessToken: "stale-token", userName: "account-a")
+    service.replaceSessionForTesting(
+      baseURL: "https://session-refresh-tests.local",
+      token: user.access_token,
+      currentUser: user
+    )
+    service.setStoredCredentialsForTesting(username: "account-a", password: "saved-password")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    service.authenticationRetryDelaysForTesting = []
+    XCTAssertNotNil(service.backendVersion.confirmed)
+
+    do {
+      _ = try await service.fetchStorage()
+      XCTFail("探测失败不能返回存储信息")
+    } catch let failure as AuthenticationRecoveryFailure {
+      XCTAssertEqual(failure.message, "无法读取用户资料")
+      guard case APIError.confirmedForbidden(403, _) = failure.underlying else {
+        return XCTFail("应保留探测接口的业务拒绝结论")
+      }
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    XCTAssertEqual(service.token, "stale-token")
+    XCTAssertNil(service.fixtureManager.loginDraft)
+    let paths = await SessionRefreshURLProtocol.stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1)
+    XCTAssertFalse(paths.contains("/api/v1/login/access-token"), "已确认 v3 的 403 不能触发重登")
+  }
+
   func testAutomaticReloginNetworkFailureKeepsSessionAndCredentials() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
@@ -792,8 +967,9 @@ extension SystemSessionBehaviorTests {
               _ = try await sessionRoot.login(username: "test-user", password: "saved-password")
             }
             XCTFail("Expected login throttling: \(entry), \(message)")
-          } catch APIError.serverMessage(let description) {
-            XCTAssertEqual(description, "429: \(message)")
+          } catch APIError.httpStatus(429, let reason, let retryAfter) {
+            XCTAssertEqual(reason, message)
+            XCTAssertNotNil(retryAfter)
           } catch {
             XCTFail("Unexpected error: \(error)")
           }
@@ -806,8 +982,18 @@ extension SystemSessionBehaviorTests {
         let paths = await SessionRefreshURLProtocol.stub.requestPaths()
         XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1, entry)
 
-        // 后端解除限流后，用保存的凭据恢复，证明失败没有清空凭据或锁死登录入口。
+        // 本实例的自动换票和设置页共享 Retry-After。独立候选登录不改变原会话的预算。
         await SessionRefreshURLProtocol.stub.setLoginFailure(statusCode: nil)
+        if entry != "login" {
+          let settings = SystemViewModel(apiService: service)
+          await settings.relogin()
+          XCTAssertEqual(settings.refreshOutcome, .failed(.rateLimited))
+          await service.verifyAccount(.foreground)
+          let throttled = await SessionRefreshURLProtocol.stub.requestPaths()
+          XCTAssertEqual(throttled.filter { $0 == "/api/v1/login/access-token" }.count, 1)
+          XCTAssertEqual(throttled.filter { $0 == "/api/v1/user/current" }.count, entry == "settings" ? 0 : 1)
+          service.authRecovery.nowForTesting = { Date().addingTimeInterval(31) }
+        }
         let recovered = try await service.fixtureManager.reloginStoredSession()
         XCTAssertEqual(recovered.access_token, "fresh-token", entry)
         XCTAssertEqual(service.token, "fresh-token", entry)
@@ -943,7 +1129,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(notifications.count(), 2)
   }
 
-  func testRepeatedUnrecognizedLogin401WarnsWithoutClearingExistingSession() async throws {
+  func testRepeatedUnrecognizedLogin401DoesNotCountAsCurrentUserChallenge() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
 
@@ -973,7 +1159,7 @@ extension SystemSessionBehaviorTests {
     }
     defer { NotificationCenter.default.removeObserver(observer) }
 
-    for attempt in 1...4 {
+    for _ in 1...4 {
       do {
         _ = try await sessionRoot.login(
           username: "candidate",
@@ -981,8 +1167,8 @@ extension SystemSessionBehaviorTests {
           serverURL: "https://session-refresh-tests.local"
         )
         XCTFail("Expected an unrecognized login challenge")
-      } catch APIError.serverMessage {}
-      XCTAssertEqual(notifications.count(), attempt < 3 ? 0 : 1)
+      } catch APIError.httpStatus(401, _, _) {}
+      XCTAssertEqual(notifications.count(), 0, "登录接口的 401 不能算作 /user/current 无定论")
     }
 
     XCTAssertEqual(service.baseURL, "https://account-a.local")
@@ -991,7 +1177,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertNil(service.fixtureManager.loginDraft)
   }
 
-  func testRepeatedAutomaticReloginUnknown401WarnsWithoutClearingExistingSession()
+  func testRepeatedAutomaticLogin401DoesNotCountAsCurrentUserChallenge()
     async throws
   {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
@@ -1029,10 +1215,10 @@ extension SystemSessionBehaviorTests {
     do {
       _ = try await service.fetchStorage()
       XCTFail("应报告自动重登失败")
-    } catch APIError.serverMessage {}
-    for attempt in 2...4 {
+    } catch APIError.httpStatus(401, _, _) {}
+    for _ in 2...4 {
       await service.refreshCurrentUserForStartup()
-      XCTAssertEqual(notifications.count(), attempt < 3 ? 0 : 1)
+      XCTAssertEqual(notifications.count(), 0, "登录接口的 401 不能算作 /user/current 无定论")
     }
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/dashboard/storage" }.count, 1)

@@ -4,9 +4,12 @@ nonisolated enum APIError: Error {
   case invalidURL
   case networkError(Error)
   case decodingError(Error)
+  case invalidResponse(String)
+  /// 发送前的本地检查未通过。
+  case requestRejected(String)
+  /// MoviePilot 返回的业务失败，文案中的数字不代表 HTTP 状态。
   case serverMessage(String)
-  /// 502/503/504 可由反向代理在源站仍继续处理时返回，不是业务终态。
-  case gatewayStatus(Int, String)
+  case httpStatus(statusCode: Int, message: String?, retryAfter: Date? = nil)
   /// 跳转越过配置边界，或会改变用户确认的操作。
   case untrustedRedirect(RedirectFailure)
   case authenticationChallenge(statusCode: Int, message: String?)
@@ -31,8 +34,10 @@ extension APIError: LocalizedError {
       return error.localizedDescription
     case .decodingError:
       return "响应解析失败"
-    case .serverMessage(let message), .gatewayStatus(_, let message):
+    case .invalidResponse(let message), .requestRejected(let message), .serverMessage(let message):
       return message
+    case .httpStatus(let code, let message, _):
+      return trimmedNonEmpty([message]) ?? "HTTP \(code)"
     case .untrustedRedirect(let failure):
       return failure.message
     case .authenticationChallenge(let statusCode, let message),
@@ -54,11 +59,89 @@ extension APIError: LocalizedError {
   }
 }
 
-/// 开流失败且认证恢复没能收尾。这不是普通断流：搜索层不能靠降级重搜再打一次同一个 401。
-nonisolated struct AuthenticationRecoveryFailure: Error, LocalizedError, Sendable {
-  /// 沿用底层失败原因，用户看到的文字不变。
-  let message: String
+extension APIError {
+  enum TemporaryFailure {
+    case timeout, offline, server, throttled
+  }
 
+  var temporaryFailure: TemporaryFailure? {
+    switch self {
+    case .httpStatus(408, _, _): return .timeout
+    case .httpStatus(429, _, _): return .throttled
+    case .httpStatus(500...599, _, _): return .server
+    case .networkError(let cause):
+      let error = cause as NSError
+      guard error.domain == NSURLErrorDomain else { return nil }
+      switch URLError.Code(rawValue: error.code) {
+      case .timedOut: return .timeout
+      case .notConnectedToInternet, .networkConnectionLost: return .offline
+      case .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed: return .server
+      default: return nil
+      }
+    default: return nil
+    }
+  }
+
+  var isTemporary: Bool { temporaryFailure != nil }
+
+  /// 详情和剧集组沿用更宽的读取重试范围。认证恢复和写入补核只按临时失败分类判断。
+  var canRetryRead: Bool {
+    if case .networkError(let cause) = self {
+      return !(cause is CancellationError) && (cause as? URLError)?.code != .cancelled
+    }
+    return isTemporary
+  }
+
+  var isNotFound: Bool {
+    if case .httpStatus(404, _, _) = self { return true }
+    return false
+  }
+
+  /// 业务层会据此停止轮询、清空列表或清理资源，结论只对返回它的端点成立。
+  var isEndpointRejection: Bool {
+    if case .confirmedForbidden = self { return true }
+    return isNotFound
+  }
+
+  var retryAfter: Date? {
+    guard case .httpStatus(429, _, let date) = self else { return nil }
+    return date
+  }
+
+  /// 只描述失败的这一步。读取、补核或认证恢复的失败不能代替原写入的回执。
+  enum WriteFailure: Equatable, Sendable {
+    case notSent
+    case rejected
+    /// 收到业务失败回执。后端可能已经完成部分操作。
+    case businessFailure
+    case unknown
+
+    init(_ error: Error) {
+      switch error {
+      case is VerificationFailure, is OwnershipUnconfirmed, is BackendChanged, is EncodingError,
+        APIError.requestRejected, APIError.invalidURL, APIError.credentialsUnavailable,
+        APIError.backendVersionUnavailable:
+        self = .notSent
+      case APIError.httpStatus(let status, _, _):
+        // 408 和 5xx 可能出现在提交之后。429 是限流拒绝，不能自动重发写入。
+        self = (400...499).contains(status) && status != 408 ? .rejected : .unknown
+      case APIError.authenticationChallenge, APIError.confirmedForbidden, APIError.unauthorized,
+        APIError.credentialsRejected, APIError.mfaUnsupported:
+        self = .rejected
+      case APIError.serverMessage:
+        self = .businessFailure
+      default:
+        self = .unknown
+      }
+    }
+  }
+}
+
+/// 将认证恢复的失败与原接口的回执分开。开流时搜索层也据此停止降级重搜。
+nonisolated struct AuthenticationRecoveryFailure: Error, LocalizedError, Sendable {
+  let underlying: Error
+
+  var message: String { underlying.localizedDescription }
   var errorDescription: String? { message }
 }
 
@@ -116,7 +199,8 @@ extension APIError {
     return failure.reason
   }
 
-  var isUnconfirmedWrite: Bool {
+  /// 跳转拒绝自带原请求的读写语义。多步操作不能凭错误码推断是哪一步发出了写入。
+  var isUnconfirmedWriteRedirect: Bool {
     guard case .untrustedRedirect(let failure) = self else { return false }
     return failure.writeUnconfirmed
   }

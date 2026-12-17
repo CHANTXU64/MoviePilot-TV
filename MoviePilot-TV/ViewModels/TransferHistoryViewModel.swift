@@ -901,11 +901,10 @@ class TransferHistoryViewModel: ObservableObject {
         return
       } catch {
         if !Task.isCancelled {
-          // 代理 502/503/504 仍带状态原文；断线和未知错误不展示传输层描述。
+          // 保留服务端的拒绝原因，断线和未知错误不展示传输层描述。
           switch error {
-          case APIError.serverMessage(let message), APIError.gatewayStatus(_, let message):
-            self.errorMessage = message
-          case APIError.untrustedRedirect, APIError.confirmedForbidden, is OwnershipUnconfirmed:
+          case APIError.serverMessage, APIError.httpStatus, APIError.invalidResponse,
+            APIError.untrustedRedirect, APIError.confirmedForbidden, is OwnershipUnconfirmed:
             self.errorMessage = error.localizedDescription
           default:
             self.errorMessage = "AI 整理失败"

@@ -92,7 +92,9 @@ final class PlaybackPrewarmStore {
       // 旧任务取消后不能清掉新焦点刚装上的任务。
       defer { if !Task.isCancelled { self.focusTask = nil } }
       guard (try? await Task.sleep(for: timing.focusDelay)) != nil, !Task.isCancelled, canStart() else { return }
-      try? await load(key, destination: destination)
+      await SessionOperation.$isBackground.withValue(true) {
+        try? await load(key, destination: destination)
+      }
     }
   }
 

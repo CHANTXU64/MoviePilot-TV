@@ -150,41 +150,22 @@ enum CredentialRefreshFailure: Equatable {
       return
     }
     switch apiError {
-    case .networkError(let underlying):
-      let nsError = underlying as NSError
-      let isTimedOut =
-        nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorTimedOut
-      self = isTimedOut ? .timedOut : .unreachable
-    case .gatewayStatus:
-      self = .serverUnavailable
+    case .networkError:
+      self = apiError.temporaryFailure == .timeout ? .timedOut : .unreachable
+    case .httpStatus:
+      switch apiError.temporaryFailure {
+      case .throttled: self = .rateLimited
+      case .timeout: self = .timedOut
+      case .server: self = .serverUnavailable
+      case .offline: self = .unreachable
+      case nil: self = .unretryable("服务器拒绝登录")
+      }
     case .credentialsRejected:
       self = .credentialsRejected
     case .mfaUnsupported:
       self = .mfaRequired
-    case .serverMessage(let message):
-      // `serverMessage` 有多个来源：`serverMessageError` 写的是 "429: …"，也有的只有后端文案。
-      // 先 trim 再解析状态码；判断类型靠状态码，不能靠首字符——后端业务文案可能以 5 开头（如「5 分钟内…」）。
-      //
-      // MoviePilot 登录接口自己只回 429（限流）和 401（密码错误 / 需要二次验证，已在 APIService 分类）。
-      // 其余带状态码的 4xx（认不出文案的 401/403、404、405 等）来自反向代理、代理认证或地址配置，
-      // 再按一次结果不变，引导去查服务器或代理；408 是代理等不到上游，按超时处理。
-      // 状态码进日志，不在界面上显示。
-      let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
-      if let status = APIService.httpStatusCode(fromServerMessage: trimmed) {
-        switch status {
-        case 429:
-          self = .rateLimited
-        case 408:
-          self = .timedOut
-        case 500...599:
-          self = .serverUnavailable
-        default:
-          self = .unretryable("服务器拒绝登录")
-        }
-      } else {
-        // 没有状态码的业务文案（登录接口不会产生，保留给其他来源）。
-        self = .rejected(trimmed.isEmpty ? "服务器拒绝登录" : trimmed)
-      }
+    case .serverMessage(let message), .requestRejected(let message):
+      self = .rejected(trimmedNonEmpty([message]) ?? "服务器拒绝登录")
     case .credentialsUnavailable:
       self = .noStoredCredentials
     case .authenticationChallenge:
@@ -198,7 +179,7 @@ enum CredentialRefreshFailure: Equatable {
       self = .sessionExpired
     case .invalidURL:
       self = .unretryable("服务器地址无效")
-    case .decodingError:
+    case .decodingError, .invalidResponse:
       self = .unretryable("服务器返回异常")
     case .untrustedRedirect:
       // 地址被反向代理或子域映射跳到了别处：只能改服务器地址，重试和重新登录都不会变。
@@ -802,11 +783,14 @@ class SystemViewModel: ObservableObject {
       case .networkError(let underlying):
         let nsError = underlying as NSError
         return "networkError(\(nsError.domain) \(nsError.code))"
-      case .gatewayStatus(let statusCode, _):
-        return "gatewayStatus(\(statusCode))"
-      case .serverMessage(let message):
-        let status = APIService.httpStatusCode(fromServerMessage: message)
-        return "serverMessage(\(status.map { "\($0)" } ?? "no-status"))"
+      case .httpStatus(let statusCode, _, _):
+        return "httpStatus(\(statusCode))"
+      case .serverMessage:
+        return "serverMessage"
+      case .invalidResponse:
+        return "invalidResponse"
+      case .requestRejected:
+        return "requestRejected"
       case .authenticationChallenge(let statusCode, _):
         return "authenticationChallenge(\(statusCode))"
       case .confirmedForbidden(let statusCode, _):

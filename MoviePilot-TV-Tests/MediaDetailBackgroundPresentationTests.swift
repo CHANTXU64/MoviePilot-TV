@@ -501,7 +501,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
     let failureObserver = task.$isDetailFailed.filter { $0 }.first().sink { _ in detailFailed.fulfill() }
     await fulfillment(of: [detailFailed], timeout: 5)
     withExtendedLifetime(failureObserver) {}
-    XCTAssertEqual(task.detailFailureReason, "404: Not Found")
+    XCTAssertEqual(task.detailFailureReason, "Not Found")
     XCTAssertNil(task.fullDetail)
     let poster = try XCTUnwrap(lifecycle.detailPlaceholder, "本地入口海报首帧就在")
 

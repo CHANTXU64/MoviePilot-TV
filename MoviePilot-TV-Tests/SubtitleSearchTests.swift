@@ -1098,7 +1098,7 @@ final class SubtitleSearchTests: XCTestCase {
     SubtitleSearchURLProtocol.downloadBody = Data(#"{"success":false,"message":"保存失败"}"#.utf8)
     await model.submit()?.value
     XCTAssertEqual(model.failure, "保存失败")
-    XCTAssertEqual(model.remoteExchange, .serverFinished)
+    XCTAssertEqual(model.remoteExchange, .failed(.businessFailure))
     XCTAssertTrue(model.canEdit)
     model.selectSource(.douban)
     XCTAssertFalse(model.canSubmit)
@@ -1119,7 +1119,7 @@ final class SubtitleSearchTests: XCTestCase {
     SubtitleSearchURLProtocol.downloadBody = Data(#"{"success":false,"message":"保存失败"}"#.utf8)
     await model.submit()?.value
     XCTAssertEqual(model.failure, "保存失败")
-    XCTAssertEqual(model.remoteExchange, .serverFinished)
+    XCTAssertEqual(model.remoteExchange, .failed(.businessFailure))
     XCTAssertTrue(model.canSubmit)
 
     let sent = SubtitleSearchURLProtocol.requests.count
@@ -1133,7 +1133,7 @@ final class SubtitleSearchTests: XCTestCase {
     SubtitleSearchURLProtocol.releaseHeldDownloads()
     await task.value
     XCTAssertEqual(model.state, .closed)
-    XCTAssertEqual(model.remoteExchange, .interrupted)
+    XCTAssertEqual(model.remoteExchange, .failed(.unknown))
     XCTAssertNotEqual(model.state, .completed)
   }
 
@@ -1145,7 +1145,7 @@ final class SubtitleSearchTests: XCTestCase {
     try await until { SubtitleSearchURLProtocol.requests.contains { $0.path.hasSuffix("/download/subtitle") } }
     SubtitleSearchURLProtocol.failHeldDownloads()
     await task.value
-    XCTAssertEqual(model.remoteExchange, .interrupted)
+    XCTAssertEqual(model.remoteExchange, .failed(.unknown))
     XCTAssertNotEqual(model.state, .completed)
   }
 
@@ -1173,7 +1173,7 @@ final class SubtitleSearchTests: XCTestCase {
     SubtitleSearchURLProtocol.downloadStatus = 500
     SubtitleSearchURLProtocol.downloadBody = Data(#"{"detail":"内部错误"}"#.utf8)
     await model.submit()?.value
-    XCTAssertEqual(model.statusMessage, "500: 内部错误")
+    XCTAssertEqual(model.statusMessage, "内部错误")
     XCTAssertFalse(model.canRetryDirectories)
   }
 
@@ -1186,24 +1186,37 @@ final class SubtitleSearchTests: XCTestCase {
       let model = downloadModel(api: service(), onDownloaded: probe.record)
       model.mediaId = "550"
       await model.submit()?.value
-      XCTAssertEqual(model.remoteExchange, .interrupted, "HTTP \(status)")
-      XCTAssertEqual(model.failure, "\(status): Gateway Timeout", "HTTP \(status)")
+      XCTAssertEqual(model.remoteExchange, .failed(.unknown), "HTTP \(status)")
+      XCTAssertEqual(model.failure, "Gateway Timeout", "HTTP \(status)")
       XCTAssertNotEqual(model.state, .completed, "HTTP \(status)")
       XCTAssertTrue(probe.enclosures.isEmpty, "HTTP \(status)")
     }
   }
 
-  func testOriginServerErrorStillFinishesTheDownloadExchange() async throws {
-    let probe = SubtitleDownloadCallbackProbe()
-    SubtitleSearchURLProtocol.downloadStatus = 500
-    SubtitleSearchURLProtocol.downloadBody = Data(#"{"detail":"内部错误"}"#.utf8)
-    let model = downloadModel(api: service(), onDownloaded: probe.record)
-    model.mediaId = "550"
-    await model.submit()?.value
-    XCTAssertEqual(model.remoteExchange, .serverFinished)
-    XCTAssertEqual(model.failure, "500: 内部错误")
-    XCTAssertNotEqual(model.state, .completed)
-    XCTAssertTrue(probe.enclosures.isEmpty)
+  func testDownloadDistinguishesRejectionFromMissingReceipt() async throws {
+    let refusal = #"{"success":false,"message":"500: 保存失败"}"#
+    typealias Exchange = SubtitleDownloadViewModel.RemoteExchange
+    let cases: [(Int, String, Exchange)] = [
+      (200, refusal, .failed(.businessFailure)),
+      (404, refusal, .failed(.rejected)), (409, refusal, .failed(.rejected)),
+      (422, refusal, .failed(.rejected)), (429, refusal, .failed(.rejected)),
+      (408, refusal, .failed(.unknown)), (500, refusal, .failed(.unknown)), (502, refusal, .failed(.unknown)),
+      (200, "", .failed(.unknown)), (200, "{}", .failed(.unknown)), (200, "not json", .failed(.unknown)),
+    ]
+    for (status, body, expected) in cases {
+      let probe = SubtitleDownloadCallbackProbe()
+      SubtitleSearchURLProtocol.reset()
+      SubtitleSearchURLProtocol.downloadStatus = status
+      SubtitleSearchURLProtocol.downloadBody = Data(body.utf8)
+      let model = downloadModel(api: service(), onDownloaded: probe.record)
+      model.mediaId = "550"
+      await model.submit()?.value
+      XCTAssertEqual(model.remoteExchange, expected, "HTTP \(status) \(body)")
+      XCTAssertNotNil(model.failure)
+      if status == 200, body == refusal { XCTAssertEqual(model.failure, "500: 保存失败") }
+      XCTAssertTrue(probe.enclosures.isEmpty)
+      XCTAssertEqual(SubtitleSearchURLProtocol.requests.filter { $0.path.hasSuffix("/download/subtitle") }.count, 1)
+    }
   }
 
   func testSuccessArrivingAfterCancellationDoesNotPublishDownload() async throws {
@@ -1219,7 +1232,7 @@ final class SubtitleSearchTests: XCTestCase {
     let model = downloadModel(api: api, onDownloaded: probe.record)
     model.mediaId = "550"
     await model.submit()?.value
-    XCTAssertEqual(model.remoteExchange, .serverFinished)
+    XCTAssertEqual(model.remoteExchange, .succeeded)
     XCTAssertEqual(model.state, .failed("下载请求已中断，请检查保存结果后再重试。"))
     XCTAssertTrue(probe.enclosures.isEmpty)
   }
@@ -1234,7 +1247,7 @@ final class SubtitleSearchTests: XCTestCase {
     SubtitleSearchURLProtocol.releaseHeldDownloads()
     await task.value
     XCTAssertEqual(model.state, .closed)
-    XCTAssertEqual(model.remoteExchange, .interrupted)
+    XCTAssertEqual(model.remoteExchange, .failed(.unknown))
     XCTAssertNotEqual(model.state, .completed)
     XCTAssertNil(model.submit())
   }
@@ -1469,7 +1482,7 @@ final class SubtitleSearchTests: XCTestCase {
     XCTAssertEqual(payload["media_source"] as? String, "imdb")
     XCTAssertEqual(payload["media_id"] as? String, "tt0133093")
     XCTAssertEqual(model.state, .completed)
-    XCTAssertEqual(model.remoteExchange, .serverFinished)
+    XCTAssertEqual(model.remoteExchange, .succeeded)
 
     let invalidSource = SubtitleDownloadViewModel(
       subtitle: SubtitleInfo(title: "字幕"),

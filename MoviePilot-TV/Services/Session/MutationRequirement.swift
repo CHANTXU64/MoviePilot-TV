@@ -21,8 +21,7 @@ enum BackendChanged: LocalizedError {
 
 /// 只在准备写入时使用。请求已经发出后不能再据此断言操作没有执行。
 struct VerificationFailure: LocalizedError {
-  enum Reason { case timeout, offline, server, throttled }
-  let reason: Reason
+  let reason: APIError.TemporaryFailure
   let underlying: Error
 
   var errorDescription: String? {
@@ -37,26 +36,8 @@ struct VerificationFailure: LocalizedError {
 
 extension VerificationFailure {
   init?(_ error: Error) {
-    underlying = error
-    switch error {
-    case APIError.networkError(let cause):
-      switch (cause as? URLError)?.code {
-      case .timedOut: reason = .timeout
-      case .notConnectedToInternet, .networkConnectionLost: reason = .offline
-      case .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed: reason = .server
-      default: return nil
-      }
-    case APIError.gatewayStatus: reason = .server
-    case APIError.serverMessage(let message):
-      guard let code = APIService.httpStatusCode(fromServerMessage: message) else { return nil }
-      switch code {
-      case 408: reason = .timeout
-      case 429: reason = .throttled
-      case 500...599: reason = .server
-      default: return nil
-      }
-    default: return nil
-    }
+    guard let reason = (error as? APIError)?.temporaryFailure else { return nil }
+    self.init(reason: reason, underlying: error)
   }
 }
 

@@ -337,7 +337,9 @@ struct TransferHistoryView: View {
     while !isCancelled() {
       await sleep(autoRefreshIntervalNanoseconds)
       guard !isCancelled() else { break }
-      await fetchLatest()
+      await SessionOperation.$isBackground.withValue(true) {
+        await fetchLatest()
+      }
     }
   }
 

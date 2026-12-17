@@ -316,7 +316,9 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
       guard self.scheduledAutoRetryEnabled, self.isAutoRetryWakeUpAllowed,
         self.hasError, !self.hasMore, !self.isLoading else { return }
       self.lastAutoRetryAt = Date()
-      await self.retryAfterError(autoSettle: true)
+      await SessionOperation.$isBackground.withValue(true) {
+        await self.retryAfterError(autoSettle: true)
+      }
     }
   }
 

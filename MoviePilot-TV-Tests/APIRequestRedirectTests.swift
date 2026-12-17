@@ -1101,7 +1101,7 @@ final class APIRequestRedirectTests: XCTestCase {
         XCTFail("不应把 3xx 当作写入回执")
       } catch let error as APIError {
         XCTAssertEqual(error.configurationFailure, code == 304 ? nil : .unknown)
-        XCTAssertEqual(error.isUnconfirmedWrite, code != 304)
+        XCTAssertEqual(error.isUnconfirmedWriteRedirect, code != 304)
       }
     }
   }
@@ -1263,6 +1263,27 @@ final class APIRequestRedirectTests: XCTestCase {
     XCTAssertEqual(userCurrentRequestCount(), 4)
     XCTAssertEqual(notifications.count(), 1)
     XCTAssertEqual(service.token, "session-token")
+  }
+
+  func testReadAfterRejectedCredentialPreservesLoginRedirectGuidance() async throws {
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.login = URL(string: "https://redirect-elsewhere.local/login")
+    }
+    let api = makeAuthorizedService()
+    defer { clearSession(api) }
+    api.setStoredCredentialsForTesting(username: "redirect-user", password: "password")
+    api.fixtureManager.rejectCredential(from: api)
+    await api.verifyAccount(.foreground)
+    do {
+      _ = try await api.fetchStatistic()
+      XCTFail("换票被反代拒绝后不能发出读取")
+    } catch {
+      XCTAssertNotNil((error as? APIError)?.configurationFailure)
+      XCTAssertEqual(APIError.failureText(error, fallback: "读取失败", prefix: "查询失败，"),
+        "查询失败，" + error.localizedDescription)
+    }
+    let paths = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").map { $0.url?.path }
+    XCTAssertEqual(paths, ["/api/v1/login/access-token"])
   }
 
   func testRedirectCannotRestoreRejectedCredentialCookie() async throws {

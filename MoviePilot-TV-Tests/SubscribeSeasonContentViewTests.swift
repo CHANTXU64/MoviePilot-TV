@@ -844,6 +844,27 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertTrue(withEmptyGroup.hasOnlyDefaultOrder)
   }
 
+  func testEpisodeGroupCatalogRetriesOnlyTemporaryFailures() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let stub = SubscriptionSnapshotURLProtocol.stub
+    service.baseURLForTesting = "http://subscription-snapshot-tests.local"
+    configureSubscriptionSnapshotAccess(service, userName: "episode-group-retry")
+    for status in [404, 409, 422, 200, 408, 429, 500, 502] {
+      await stub.reset()
+      await stub.failEpisodeGroupRequests(1, status: status)
+      await stub.setEpisodeGroupsResponse(#"[{"id":"story","name":"Story","group_count":2,"episode_count":10}]"#)
+      let catalog = EpisodeGroupCatalog(apiService: service)
+      try await catalog.load(tmdbID: status, apiService: service)
+      let retries = [408, 429, 500, 502].contains(status)
+      XCTAssertEqual(catalog.hasLoadFailed, !retries, "HTTP \(status)")
+      XCTAssertEqual(catalog.groups.map(\.id), retries ? ["story"] : [])
+      let calls = await stub.requestCount(path: "/api/v1/media/groups/\(status)")
+      XCTAssertEqual(calls, retries ? 2 : 1)
+    }
+  }
+
   func testEpisodeGroupCatalogStopsAfterOneAutomaticRetry() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
@@ -3119,7 +3140,10 @@ private actor SubscriptionSnapshotURLProtocolStub {
     subscriptionDeleteResponseData = Data(json.utf8)
   }
 
-  func failEpisodeGroupRequests(_ count: Int) {
+  private var episodeGroupFailureStatus = 503
+
+  func failEpisodeGroupRequests(_ count: Int, status: Int = 503) {
+    episodeGroupFailureStatus = status
     episodeGroupFailuresRemaining = count
   }
 
@@ -3249,7 +3273,8 @@ private actor SubscriptionSnapshotURLProtocolStub {
       }
       if episodeGroupFailuresRemaining > 0 {
         episodeGroupFailuresRemaining -= 1
-        return SubscriptionSnapshotStubResponse(statusCode: 503, data: Data("[]".utf8))
+        return SubscriptionSnapshotStubResponse(
+          statusCode: episodeGroupFailureStatus, data: Data(#"{"success":false,"message":"500: 分组不可用"}"#.utf8))
       }
       return SubscriptionSnapshotStubResponse(
         statusCode: 200,

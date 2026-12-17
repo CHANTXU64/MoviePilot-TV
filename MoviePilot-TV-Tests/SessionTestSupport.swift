@@ -468,6 +468,7 @@ actor SessionRefreshURLProtocolStub {
   private var unauthorizedStatusCode = 401
   private var currentUserFailureStatusCode: Int?
   private var currentUserFailureJSON = #"{"detail":"token校验不通过"}"#
+  private var currentUserFailureHeaders: [String: String] = [:]
   private var heldCurrentUserRequest: Int?
   private var currentUserWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -491,6 +492,7 @@ actor SessionRefreshURLProtocolStub {
     unauthorizedStatusCode = 401
     currentUserFailureStatusCode = nil
     currentUserFailureJSON = #"{"detail":"token校验不通过"}"#
+    currentUserFailureHeaders = [:]
     heldCurrentUserRequest = nil
     currentUserWaiters.forEach { $0.resume() }
     currentUserWaiters.removeAll()
@@ -512,10 +514,12 @@ actor SessionRefreshURLProtocolStub {
 
   func setCurrentUserFailure(
     statusCode: Int?,
-    json: String = #"{"detail":"token校验不通过"}"#
+    json: String = #"{"detail":"token校验不通过"}"#,
+    headers: [String: String] = [:]
   ) {
     currentUserFailureStatusCode = statusCode
     currentUserFailureJSON = json
+    currentUserFailureHeaders = headers
   }
 
   func setLoginNoAccessibleFeatureResponse(_ enabled: Bool) {
@@ -602,7 +606,7 @@ actor SessionRefreshURLProtocolStub {
         heldPath = nil
         await withCheckedContinuation { release = $0 }
       }
-      if code < 0 { throw URLError(.timedOut) }
+      if code < 0 { throw URLError(code == -1 ? .timedOut : URLError.Code(rawValue: code)) }
       let http = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: headers)!
       return (http, body)
     }
@@ -639,6 +643,9 @@ actor SessionRefreshURLProtocolStub {
     var headers = ["Content-Type": "application/json"]
     if isLogin, statusCode != 200 {
       headers.merge(loginFailureHeaders) { _, new in new }
+    }
+    if url.path == "/api/v1/user/current", statusCode != 200 {
+      headers.merge(currentUserFailureHeaders) { _, new in new }
     }
     if isLogin, statusCode == 200, let resourceCookie {
       headers["Set-Cookie"] = "\(resourceCookie); Path=/api/v1; HttpOnly"

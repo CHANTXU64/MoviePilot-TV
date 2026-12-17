@@ -1382,7 +1382,9 @@ struct MediaDetailView: View {
     while !isCancelled() {
       await sleep(activeSubscriptionRefreshIntervalNanoseconds)
       guard !isCancelled() else { break }
-      await refreshIfNeeded()
+      await SessionOperation.$isBackground.withValue(true) {
+        await refreshIfNeeded()
+      }
     }
   }
 
