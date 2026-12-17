@@ -1325,6 +1325,43 @@ final class DownloadTaskViewModelTests: XCTestCase {
     XCTAssertFalse(viewModel.downloadsPermissionDenied)
   }
 
+  func testCurrentUserForbiddenCannotClearDownloadsOrStopPolling() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DownloadTaskURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DownloadTaskURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DownloadTaskServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://download-tests.local"
+    configureManageUser(service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    service.authenticationRetryDelaysForTesting = []
+
+    let stub = DownloadTaskURLProtocol.stub
+    await stub.reset()
+    let client = "qbittorrent"
+    await stub.setClientsJSON(clientsPayload([client]))
+    await stub.setDownloadsJSON(
+      downloadPayload(hash: "keep", title: "现有任务", username: "download-manager", progress: 50),
+      forClient: client)
+    let model = DownloadTaskViewModel(apiService: service)
+    await model.initialLoad()
+    XCTAssertEqual(model.downloads.map(\.hash), ["keep"])
+
+    await stub.setDownloadsJSON("{}", forClient: client, statusCode: 401)
+    await stub.setCurrentUserResponse(statusCode: 403, json: #"{"detail":"用户权限不足"}"#)
+    await model.loadDownloads()
+    XCTAssertFalse(model.downloadsPermissionDenied)
+    XCTAssertEqual(model.downloads.map(\.hash), ["keep"])
+    XCTAssertEqual(model.downloadsLoadFailedClient, client)
+
+    await stub.setDownloadsJSON("[]", forClient: client)
+    await model.loadDownloads()
+    let count = await stub.requestCount(clientName: client)
+    XCTAssertEqual(count, 3)
+    XCTAssertNil(model.downloadsLoadFailedClient)
+    XCTAssertTrue(model.downloads.isEmpty)
+  }
+
   func testAmbiguousAuthenticationProbeForbiddenKeepsRetryBehavior() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(DownloadTaskURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(DownloadTaskURLProtocol.self) }

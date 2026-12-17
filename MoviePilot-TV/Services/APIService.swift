@@ -779,29 +779,34 @@ class APIService: ObservableObject {
   ) async throws -> Data {
     if semantics.isMutation { try await prepareMutation(requiring: requirement) }
     let lease = currentLease()
-    do {
-      return try await performRequest(
-        endpoint: endpoint,
-        semantics: semantics,
-        body: body,
-        timeoutInterval: timeoutInterval,
-        lease: lease,
-        requireCurrentLease: true
-      )
-    } catch APIError.authenticationChallenge(let statusCode, let message) {
-      switch try await recoverSessionAfterAuthenticationChallenge(
-        lease,
-        endpoint: endpoint,
-        statusCode: statusCode,
-        message: message
-      ) {
-      case .endpointRejected(let statusCode, let message):
-        throw APIError.authenticationChallenge(statusCode: statusCode, message: message)
-      case .unresolved(let error):
-        throw error
-      case .sessionReplaced:
-        throw CancellationError()
+    let outcome = try await performRequest(
+      endpoint: endpoint,
+      semantics: semantics,
+      body: body,
+      timeoutInterval: timeoutInterval,
+      lease: lease,
+      requireCurrentLease: true
+    )
+    let challenge: MPAuthenticationChallenge
+    switch outcome {
+    case .body(let data): return data
+    case .challenge(let response): challenge = response
+    }
+    switch try await recoverSessionAfterAuthenticationChallenge(
+      lease,
+      endpoint: endpoint,
+      challenge: challenge
+    ) {
+    case .endpointRejected(let statusCode, let message):
+      throw APIError.authenticationChallenge(statusCode: statusCode, message: message)
+    case .unresolved(let error):
+      // 只有原接口才能确认资源不存在或业务权限被拒，认证恢复的回执不能替它下结论。
+      if let failure = error as? APIError, failure.isEndpointRejection {
+        throw AuthenticationRecoveryFailure(underlying: failure)
       }
+      throw error
+    case .sessionReplaced:
+      throw CancellationError()
     }
   }
 
@@ -823,21 +828,26 @@ class APIService: ObservableObject {
     case sessionReplaced
     /// 探测证明会话有效，本端点仍拒绝；403 由 `confirmedForbidden` 单独抛出。
     case endpointRejected(statusCode: Int, message: String?)
-    /// 探测无法定论：错误原样交回调用方，后台按退避重试。
+    /// 探测或重登失败，保留实际失败原因。
     case unresolved(Error)
   }
 
   private func recoverSessionAfterAuthenticationChallenge(
     _ lease: APIServiceSessionLease,
     endpoint: String,
-    statusCode: Int,
-    message: String?
+    challenge: MPAuthenticationChallenge
   ) async throws -> SessionRecoveryOutcome {
     try validateAutomaticRecovery(lease)
     if endpoint == "/user/current" {
-      guard Self.isDefinitiveCurrentUserRejection(statusCode: statusCode, message: message) else {
+      switch CredentialRejection(currentUser: challenge, policy: accessPolicy) {
+      case .credentialRejected:
+        break
+      case .businessRejected:
+        throw APIError.confirmedForbidden(
+          statusCode: challenge.statusCode, message: challenge.message)
+      case .noConclusion:
         recordAmbiguousAuthenticationChallenge(forEpoch: lease.credentialID)
-        return .endpointRejected(statusCode: statusCode, message: message)
+        return .endpointRejected(statusCode: challenge.statusCode, message: challenge.message)
       }
     } else {
       let probe = await probeCurrentUser(using: lease)
@@ -847,15 +857,21 @@ class APIService: ObservableObject {
         try applyRecoveredCurrentUser(recoveredUser, credential: lease.credentialID)
         try validate(lease)
         // 普通请求的 403 经 Bearer 校验后按业务拒绝处理。SSE 的 403 已在 openSSE 按版本分流。
-        if statusCode == 403 {
-          throw APIError.confirmedForbidden(statusCode: statusCode, message: message)
+        if challenge.statusCode == 403 {
+          throw APIError.confirmedForbidden(
+            statusCode: challenge.statusCode, message: challenge.message)
         }
-        return .endpointRejected(statusCode: statusCode, message: message)
+        return .endpointRejected(statusCode: challenge.statusCode, message: challenge.message)
       case .rejected:
         break
       case .unavailable(let error):
         // 调用方已取消（离页、切号候选登录接管）：原样抛取消，不能让调用方把取消包装成恢复失败。
         if error is CancellationError { throw CancellationError() }
+        if case APIError.confirmedForbidden = error {
+          // 探测收到已确认 v3 的业务 403 是明确结论，不能记成歧义挑战。
+          handleAutomaticSessionRecoveryFailure(error, forEpoch: lease.credentialID)
+          return .unresolved(error)
+        }
         // 无法完成权威校验时保持原会话；网络或服务恢复后可以重试，跳转拒绝则不再自动重试。
         handleAutomaticSessionRecoveryFailure(
           error, forEpoch: lease.credentialID, countsAsAmbiguousChallenge: true)
@@ -910,25 +926,29 @@ class APIService: ObservableObject {
 
   private func probeCurrentUser(using lease: APIServiceSessionLease) async -> CurrentUserProbeResult {
     do {
-      let data = try await performRequest(
+      let outcome = try await performRequest(
         endpoint: "/user/current",
         semantics: .read,
         body: nil, timeoutInterval: 5,
         lease: lease,
         requireCurrentLease: true
       )
-      let response = try await decodeOrUnwrap(CurrentUserResponse.self, from: data)
-      guard let accessToken = lease.token, !accessToken.isEmpty else {
-        return .rejected
+      switch outcome {
+      case .body(let data):
+        let response = try await decodeOrUnwrap(CurrentUserResponse.self, from: data)
+        guard let accessToken = lease.token, !accessToken.isEmpty else { return .rejected }
+        return .valid(response.token(accessToken: accessToken))
+      case .challenge(let challenge):
+        switch CredentialRejection(currentUser: challenge, policy: accessPolicy) {
+        case .credentialRejected:
+          return .rejected
+        case .businessRejected:
+          return .unavailable(APIError.confirmedForbidden(
+            statusCode: challenge.statusCode, message: challenge.message))
+        case .noConclusion:
+          return .unavailable(challenge.apiError)
+        }
       }
-      return .valid(response.token(accessToken: accessToken))
-    } catch APIError.authenticationChallenge(let statusCode, let message) {
-      if Self.isDefinitiveCurrentUserRejection(statusCode: statusCode, message: message) {
-        return .rejected
-      }
-      return .unavailable(
-        APIError.authenticationChallenge(statusCode: statusCode, message: message)
-      )
     } catch {
       return .unavailable(error)
     }
@@ -944,26 +964,6 @@ class APIService: ObservableObject {
       evidence?.authenticated = true
       scheduleVerification()
     }
-  }
-
-  private static func isDefinitiveCurrentUserRejection(
-    statusCode: Int,
-    message: String?
-  ) -> Bool {
-    guard statusCode == 401 || statusCode == 403,
-      let message = trimmedNonEmpty([message])?.lowercased()
-    else {
-      return false
-    }
-    return [
-      "not authenticated",
-      "token校验不通过",
-      "authentication token not found",
-      "用户不存在",
-      "user does not exist",
-      "使用者不存在",
-      "用户未激活",
-    ].contains { message.contains($0) }
   }
 
   private func recordAmbiguousAuthenticationChallenge(forEpoch epoch: UUID) {
@@ -1040,6 +1040,18 @@ class APIService: ObservableObject {
     })
   }
 
+  private enum RequestOutcome {
+    case body(Data)
+    case challenge(MPAuthenticationChallenge)
+
+    func bodyWithoutRecovery() throws -> Data {
+      switch self {
+      case .body(let data): return data
+      case .challenge(let challenge): throw challenge.apiError
+      }
+    }
+  }
+
   private func performRequest(
     endpoint: String,
     semantics: RequestSemantics,
@@ -1047,7 +1059,7 @@ class APIService: ObservableObject {
     timeoutInterval: TimeInterval? = nil,
     lease: APIServiceSessionLease,
     requireCurrentLease: Bool
-  ) async throws -> Data {
+  ) async throws -> RequestOutcome {
     try Task.checkCancellation()
     if requireCurrentLease {
       try validate(lease)
@@ -1067,17 +1079,17 @@ class APIService: ObservableObject {
       semantics: semantics
     )
     guard let httpResponse = response as? HTTPURLResponse else { throw APIError.invalidResponse("无效响应") }
-    try handleHTTPResponse(
+    if let challenge = try handleHTTPResponse(
       httpResponse,
       data: data,
       endpoint: endpoint,
       lease: lease,
       requireCurrentLease: requireCurrentLease
-    )
-    if requireCurrentLease {
-      try validate(lease, receiving: semantics)
+    ) {
+      return .challenge(challenge)
     }
-    return data
+    if requireCurrentLease { try validate(lease, receiving: semantics) }
+    return .body(data)
   }
 
   private func buildRequest(
@@ -1178,7 +1190,7 @@ class APIService: ObservableObject {
     endpoint: String,
     lease: APIServiceSessionLease,
     requireCurrentLease: Bool
-  ) throws {
+  ) throws -> MPAuthenticationChallenge? {
     let success = (200...299).contains(response.statusCode)
     let errorPayload = success ? nil : Self.decodeErrorPayload(from: data)
     let failure = success ? nil : Self.httpError(response, payload: errorPayload)
@@ -1190,7 +1202,7 @@ class APIService: ObservableObject {
     if let responseURL = response.url {
       lease.runtime.cookieVault.update(from: response, for: responseURL)
     }
-    guard let failure else { return }
+    guard let failure else { return nil }
     if response.statusCode == 401 || response.statusCode == 403 {
       if endpoint == "/login/access-token", response.statusCode == 401 {
         if response.value(forHTTPHeaderField: "X-MFA-Required")?.lowercased() == "true"
@@ -1213,15 +1225,7 @@ class APIService: ObservableObject {
         if sessionManager?.candidate != nil {
           throw CancellationError()
         }
-        let message = if endpoint == "/user/current" {
-          Self.definitiveCurrentUserRejectionMessage(errorPayload) ?? errorPayload?.localizedMessage
-        } else {
-          errorPayload?.localizedMessage
-        }
-        throw APIError.authenticationChallenge(
-          statusCode: response.statusCode,
-          message: message
-        )
+        return MPAuthenticationChallenge(response: response, messages: errorPayload?.allMessages ?? [])
       }
     } else {
       Logger.error("HTTP \(response.statusCode): \(redactedEndpointForLogging(endpoint))")
@@ -1267,37 +1271,13 @@ class APIService: ObservableObject {
     )
   }
 
-  private static func definitiveCurrentUserRejectionMessage(
-    _ payload: ErrorPayload?
-  ) -> String? {
-    matchingAuthenticationMessage(
-      payload,
-      candidates: [
-        "not authenticated",
-        "token校验不通过",
-        "authentication token not found",
-        "用户不存在",
-        "user does not exist",
-        "使用者不存在",
-        "用户未激活",
-      ]
-    )
-  }
-
   private static func containsAuthenticationMessage(
     _ payload: ErrorPayload?,
     candidates: [String]
   ) -> Bool {
-    matchingAuthenticationMessage(payload, candidates: candidates) != nil
-  }
-
-  private static func matchingAuthenticationMessage(
-    _ payload: ErrorPayload?,
-    candidates: [String]
-  ) -> String? {
-    guard let payload else { return nil }
+    guard let payload else { return false }
     let normalizedCandidates = candidates.map { $0.lowercased() }
-    return payload.allMessages.first { message in
+    return payload.allMessages.contains { message in
       let normalizedMessage = message.lowercased()
       return normalizedCandidates.contains { normalizedMessage.contains($0) }
     }
@@ -1470,7 +1450,7 @@ class APIService: ObservableObject {
       body: bodyData,
       lease: candidateLease,
       requireCurrentLease: false
-    )
+    ).bodyWithoutRecovery()
     let tokenResponse: Token
     do {
       tokenResponse = try JSONDecoder().decode(Token.self, from: data)
@@ -2516,7 +2496,7 @@ class APIService: ObservableObject {
       // 后台补类型只影响 ETA，认证挑战交给正常的试看请求处理。
       let data = try await self.performRequest(
         endpoint: "/download/clients", semantics: .read, body: nil, timeoutInterval: 5,
-        lease: self.currentLease(), requireCurrentLease: true)
+        lease: self.currentLease(), requireCurrentLease: true).bodyWithoutRecovery()
       return try await self.decodeOrUnwrap([DownloaderConf].self, from: data)
     }
   }
@@ -2932,11 +2912,11 @@ class APIService: ObservableObject {
           // 切号候选登录期间普通请求静默取消，开流保持同一行为，不把结果记成歧义挑战。
           if sessionManager?.candidate != nil { throw CancellationError() }
           // 401 可能只是资源 Cookie 过期而 Bearer 仍有效：先由 `/user/current` 判定，不能直接当成登录失效。
+          let challenge = MPAuthenticationChallenge(response: response, messages: payload?.allMessages ?? [])
           switch try await recoverSessionAfterAuthenticationChallenge(
             lease,
             endpoint: endpoint,
-            statusCode: response.statusCode,
-            message: payload?.localizedMessage
+            challenge: challenge
           ) {
           case .endpointRejected(401, _):
             // 探测证明 Bearer 仍有效，401 只是资源凭据这一路被拒：沿用既有「登录已失效」文案。
@@ -2946,7 +2926,7 @@ class APIService: ObservableObject {
             throw APIError.authenticationChallenge(statusCode: statusCode, message: message)
           case .unresolved(let error):
             // 恢复没完成：标记出来，搜索层据此结束本轮搜索，不再降级重搜同一个 401。
-            throw AuthenticationRecoveryFailure(message: error.localizedDescription)
+            throw AuthenticationRecoveryFailure(underlying: error)
           case .sessionReplaced:
             // 会话已重登或转为重新登录，本次流不再交付事件。
             throw CancellationError()
@@ -4755,7 +4735,7 @@ extension APIService {
       credentialID: session.credentialID, baseURL: baseURL, token: nil, runtime: anonymous)
     let data = try await performRequest(
       endpoint: "/system/global?token=moviepilot", semantics: .read, body: nil, timeoutInterval: 5,
-      lease: lease, requireCurrentLease: false)
+      lease: lease, requireCurrentLease: false).bodyWithoutRecovery()
     return try decodeOrUnwrapSync(from: data)
   }
 

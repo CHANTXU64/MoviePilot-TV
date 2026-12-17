@@ -97,6 +97,12 @@ extension APIError {
     return false
   }
 
+  /// 业务层会据此停止轮询、清空列表或清理资源，结论只对返回它的端点成立。
+  var isEndpointRejection: Bool {
+    if case .confirmedForbidden = self { return true }
+    return isNotFound
+  }
+
   var retryAfter: Date? {
     guard case .httpStatus(429, _, let date) = self else { return nil }
     return date
@@ -131,11 +137,11 @@ extension APIError {
   }
 }
 
-/// 开流失败且认证恢复没能收尾。这不是普通断流：搜索层不能靠降级重搜再打一次同一个 401。
+/// 将认证恢复的失败与原接口的回执分开。开流时搜索层也据此停止降级重搜。
 nonisolated struct AuthenticationRecoveryFailure: Error, LocalizedError, Sendable {
-  /// 沿用底层失败原因，用户看到的文字不变。
-  let message: String
+  let underlying: Error
 
+  var message: String { underlying.localizedDescription }
   var errorDescription: String? { message }
 }
 

@@ -2946,6 +2946,43 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testCurrentUserNotFoundKeepsSearchingTrial() async throws {
+    try await checkTrialAfterMissingProbe(cancelling: false)
+  }
+
+  func testCurrentUserNotFoundKeepsCancellingTrial() async throws {
+    try await checkTrialAfterMissingProbe(cancelling: true)
+  }
+
+  private func checkTrialAfterMissingProbe(cancelling: Bool) async throws {
+    try await withService { api, service, _, request in
+      api.authenticationRetryDelaysForTesting = []
+      let started = await service.start(request)
+      XCTAssertEqual(started, .searching)
+      let writes = backend.mutations
+      // 已确认 v3 的业务 403 可以直接结束请求。用 401 触发当前用户探测。
+      let previousRequests = backend.requestLog.count
+      backend.rejectBatchQuery(status: 401)
+      if cancelling {
+        let outcome = await service.cancelTrial(subscriptionID: 81)
+        XCTAssertEqual(outcome, .pending)
+      } else {
+        let result = await service.refresh(request)
+        XCTAssertEqual(result, EpisodeTrialService.unconfirmedQuery)
+      }
+      XCTAssertTrue(backend.requestLog.dropFirst(previousRequests).contains("GET user/current"))
+      XCTAssertTrue(api.isValid)
+      XCTAssertEqual(service.credentials.first?.batchID, FakeMoviePilot.batchID)
+      XCTAssertEqual(backend.mutations, writes)
+
+      backend.rejectBatchQuery(status: nil)
+      let recovered = await service.refresh(request)
+      XCTAssertEqual(recovered, cancelling ? .cancelling : .searching)
+      let cancel = "PUT subscribe/execution/batches/\(FakeMoviePilot.batchID)/cancel"
+      XCTAssertEqual(backend.mutations, cancelling ? writes + [cancel] : writes)
+    }
+  }
+
   func testWaitingForTheSearchReadsOnlyTheTrialSubscription() async throws {
     try await withService { _, service, _, request in
       _ = await service.start(request)
@@ -4141,7 +4178,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   func dropOnWrite(_ key: String) { lock.withLock { droppedOnWrite = key } }
   func loseBatch() { lock.withLock { batchMissing = true } }
   func failBatchQuery() { lock.withLock { batchQueryFails = true } }
-  func rejectBatchQuery(status: Int) { lock.withLock { batchQueryStatus = status } }
+  func rejectBatchQuery(status: Int?) { lock.withLock { batchQueryStatus = status } }
   func hold(_ request: String) { lock.withLock { heldRequest = request } }
   var isHolding: Bool { lock.withLock { holding } }
   func releaseHold() { holdRelease.signal() }
@@ -4302,6 +4339,8 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
     let trailingID = parts.last.flatMap { Int($0) }
     let batchPath = "subscribe/execution/batches/\(Self.batchID)"
     switch (method, path) {
+    case ("GET", "user/current") where batchQueryStatus == 401:
+      throw FakeHTTPStatus(code: 404, detail: "探测接口不存在")
     case ("GET", "subscribe"):
       listReads += 1
       if failNextList {

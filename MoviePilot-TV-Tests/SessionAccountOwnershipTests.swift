@@ -1270,7 +1270,9 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let row = Subscribe(id: 12, name: "电影", type: "电影", state: "S", tmdbid: 101)
     subscriptions.movieSubscriptions = [row]
     await stub.respond("/subscribe/status/12", status: 401)
-    await stub.respond("/user/current", status: 401, json: #"{"detail":"token校验不通过"}"#)
+    await stub.respond(
+      "/user/current", status: 401, json: #"{"detail":"token校验不通过"}"#,
+      headers: ["WWW-Authenticate": "Bearer"])
     await stub.respond("/login/access-token", json: #"{"access_token":"admin","token_type":"bearer","user_id":1,"user_name":"test-user","super_user":true}"#)
     let group = EpisodeTrialFilterProvisioning.group
     let existing = String(decoding: try JSONEncoder().encode([group]), as: UTF8.self)
@@ -2152,7 +2154,9 @@ final class SessionAccountOwnershipTests: XCTestCase {
       XCTAssertEqual(downloads.downloads.first?.hash, "other")
       XCTAssertEqual(settings.customFilterRules.map(\.id), ["keep"])
       await stub.respond("/dashboard/storage", status: 401)
-      await stub.respond("/user/current", status: 401, json: #"{"detail":"token校验不通过"}"#)
+      await stub.respond(
+        "/user/current", status: 401, json: #"{"detail":"token校验不通过"}"#,
+        headers: ["WWW-Authenticate": "Bearer"])
       if fail { await stub.respond("/login/access-token", status: 503) }
       await stub.setHoldLoginResponses(true)
       let action = Task { try await api.fetchStorage() }
@@ -2191,7 +2195,9 @@ final class SessionAccountOwnershipTests: XCTestCase {
     await stub.holdNext("/subscribe/12")
     let action = Task { try await client.deleteSubscription(id: 12) }
     await stub.waitForRequest(path: "/api/v1/subscribe/12")
-    await stub.respond("/user/current", status: 401, json: #"{"detail":"token校验不通过"}"#)
+    await stub.respond(
+      "/user/current", status: 401, json: #"{"detail":"token校验不通过"}"#,
+      headers: ["WWW-Authenticate": "Bearer"])
     await stub.respond("/dashboard/storage", status: 401)
     await stub.setHoldLoginResponses(true)
     let recovery = Task { try await client.fetchStorage() }
@@ -2234,7 +2240,9 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let verifying = Task { await client.refreshCurrentUserForStartup() }
     await stub.waitForRequest(path: "/api/v1/widget/context", count: 2)
     await stub.waitForRequest(path: "/api/v1/user/current")
-    await stub.respond("/user/current", status: 401, json: #"{"detail":"token校验不通过"}"#)
+    await stub.respond(
+      "/user/current", status: 401, json: #"{"detail":"token校验不通过"}"#,
+      headers: ["WWW-Authenticate": "Bearer"])
     await stub.respond("/dashboard/storage", status: 401)
     await stub.respond("/login/access-token", status: 503)
     do {
