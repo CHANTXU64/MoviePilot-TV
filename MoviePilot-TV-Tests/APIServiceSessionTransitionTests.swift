@@ -192,10 +192,8 @@ extension SystemSessionBehaviorTests {
       _ = try await service.saveSubscription(
         original: Subscribe(id: 42, name: "测试", type: "电影"),
         draft: Subscribe(id: 42, name: "测试", type: "电影"))
-      XCTFail("Expected an unauthorized response")
-    } catch is CancellationError {
-      // Expected: the old request ends after the session is replaced.
-    }
+      XCTFail("换票后应停止原写入")
+    } catch is CancellationError {}
 
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0.hasPrefix("/api/v1/subscribe") }.count, 1)
@@ -203,7 +201,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(service.token, "fresh-token")
   }
 
-  func testUnauthorizedReadReloginsWithoutReplaying() async throws {
+  func testUnauthorizedReadReloginsAndReplaysOnce() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
 
@@ -222,14 +220,12 @@ extension SystemSessionBehaviorTests {
     )
     service.setStoredCredentialsForTesting(username: "account-a", password: "password")
 
-    do {
-      _ = try await service.fetchStorage()
-      XCTFail("Expected the old request to end after restoring the session")
-    } catch is CancellationError {}
+    let storage = try await service.fetchStorage()
+    XCTAssertEqual(storage.used_storage, 40)
 
     XCTAssertEqual(service.token, "fresh-token")
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
-    XCTAssertEqual(paths.filter { $0 == "/api/v1/dashboard/storage" }.count, 1)
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/dashboard/storage" }.count, 2)
     XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1)
   }
 
@@ -411,14 +407,14 @@ extension SystemSessionBehaviorTests {
     XCTAssertFalse(paths.contains("/api/v1/search/title"), "恢复没完成时不能降级重搜")
   }
 
-  /// 搜索流走的是资源 Cookie 鉴权，401 必须和普通请求一样先探测再重登，且不能自己重放搜索。
-  func testSearchStreamUnauthorizedRecoversSessionWithoutReplayingTheSearch() async throws {
+  func testSearchStreamUnauthorizedReopensOnceAfterLogin() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
 
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/search/title")
     await SessionRefreshURLProtocol.stub.setCurrentUserFailure(statusCode: 403)
+    await SessionRefreshURLProtocol.stub.setResourceCookie("MoviePilot=h.eyJwdXJwb3NlIjoicmVzb3VyY2UifQ.new")
     let sessionRoot = APIService.isolatedManager()
     var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
@@ -431,19 +427,15 @@ extension SystemSessionBehaviorTests {
     )
     service.setStoredCredentialsForTesting(username: "account-a", password: "password")
 
-    do {
-      for try await _ in service.searchTitleStream(keyword: "a", sites: nil) {
-        XCTFail("认证失败不能交付事件")
-      }
-      XCTFail("Expected the stream to end after the session is replaced")
-    } catch is CancellationError {
-    } catch {
-      XCTFail("Unexpected error: \(error)")
+    var events: [String] = []
+    for try await event in service.searchTitleStream(keyword: "a", sites: nil) {
+      if let text = event.text { events.append(text) }
     }
+    XCTAssertEqual(events, ["恢复后的搜索"])
 
     XCTAssertEqual(service.token, "fresh-token")
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
-    XCTAssertEqual(paths.filter { $0 == "/api/v1/search/title/stream" }.count, 1, "搜索流不能自己重放")
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/search/title/stream" }.count, 2)
     XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1)
     XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1)
   }
@@ -630,14 +622,14 @@ extension SystemSessionBehaviorTests {
     }
   }
 
-  /// 分页资源搜索直接调用 openSSE；401 同样要恢复会话，且只发一次搜索请求。
-  func testPagedSearchReaderUnauthorizedRecoversSessionWithoutReplaying() async throws {
+  func testPagedSearchReaderUnauthorizedReopensOnceAfterLogin() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
 
     await SessionRefreshURLProtocol.stub.reset()
     await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/search/title")
     await SessionRefreshURLProtocol.stub.setCurrentUserFailure(statusCode: 403)
+    await SessionRefreshURLProtocol.stub.setResourceCookie("MoviePilot=h.eyJwdXJwb3NlIjoicmVzb3VyY2UifQ.new")
     let sessionRoot = APIService.isolatedManager()
     var service: APIService { sessionRoot.current }
     let snapshot = SystemSessionServiceSnapshot.capture(service: service)
@@ -650,22 +642,17 @@ extension SystemSessionBehaviorTests {
     )
     service.setStoredCredentialsForTesting(username: "account-a", password: "password")
 
-    do {
-      try await service.readResourceSearchPage(
-        query: ResourceSearchQuery(keyword: "a"), source: nil, page: 0,
-        maximumEventBytes: { 8192 }
-      ) { _, _ in
-        XCTFail("认证失败不能交付事件")
-      }
-      XCTFail("Expected the reader to end after the session is replaced")
-    } catch is CancellationError {
-    } catch {
-      XCTFail("Unexpected error: \(error)")
+    var events: [String] = []
+    try await service.readResourceSearchPage(
+      query: ResourceSearchQuery(keyword: "a"), source: nil, page: 0, maximumEventBytes: { 8192 }
+    ) { event, _ in
+      if let text = event.text { events.append(text) }
     }
+    XCTAssertEqual(events, ["恢复后的搜索"])
 
     XCTAssertEqual(service.token, "fresh-token")
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
-    XCTAssertEqual(paths.filter { $0 == "/api/v1/search/title/stream" }.count, 1, "分页 reader 不能自己重放")
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/search/title/stream" }.count, 2)
     XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1)
     XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1)
   }
@@ -774,10 +761,8 @@ extension SystemSessionBehaviorTests {
     // 用例名里的「未确认版本」是判定 401 的前提，失败时要先看到这一条。
     XCTAssertNil(service.backendVersion.confirmed)
 
-    do {
-      _ = try await service.fetchStorage()
-      XCTFail("Expected the old read to end after the session is renewed")
-    } catch is CancellationError {}
+    let storage = try await service.fetchStorage()
+    XCTAssertEqual(storage.total_storage, 100)
 
     XCTAssertEqual(service.token, "fresh-token")
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()

@@ -220,7 +220,7 @@ final class TopShelfManager: ObservableObject {
     await SessionOperation.$isBackground.withValue(true) { await refresh(using: apiService) }
   }
 
-  private func refresh(using apiService: APIService, retryAfterRenewal: Bool = true) async {
+  private func refresh(using apiService: APIService) async {
     guard !Task.isCancelled, !isSynchronizationDeferred, apiService.session.canMaintainAccount else { return }
     let fetchRecommendations = self.fetchRecommendations ?? { [apiService] path in
         try await apiService.fetchRecommend(path: path, page: 1)
@@ -302,7 +302,6 @@ final class TopShelfManager: ObservableObject {
     }
 
     let expectedPublication = try? store.loadState()
-    let credential = apiService.session.credentialID
     status = .syncing
     do {
       let resources = try store.beginResourcePreparation()
@@ -359,6 +358,7 @@ final class TopShelfManager: ObservableObject {
               backgroundURL = backdropURL
               backgroundIsPoster = false
             } catch is CancellationError { throw CancellationError() } catch {
+              if Self.authenticationFailed(error) { throw error }
               guard let posterURL else { throw error }
               let original = try await fetchImage(posterURL)
               images = try await TopShelfImageLoader.prepareImages(from: original.data)
@@ -400,6 +400,7 @@ final class TopShelfManager: ObservableObject {
         } catch is CancellationError {
           throw CancellationError()
         } catch {
+          if Self.authenticationFailed(error) { throw error }
           Logger.warning("[TopShelf] Skipped unprepared item \(media.id): \(error)")
         }
       }
@@ -437,11 +438,6 @@ final class TopShelfManager: ObservableObject {
           sessionSnapshot, sessionID: sessionID, selection: selection, revision: revision
         )) != nil
       else { return }
-      // 同账号续期不接管在途刷新。旧请求因换票中止时用新凭据重读一次，真正被取消的任务已由上方排除。
-      if error is CancellationError, retryAfterRenewal, credential != apiService.session.credentialID {
-        await refresh(using: apiService, retryAfterRenewal: false)
-        return
-      }
       status = .failed("顶层推荐更新失败")
       Logger.error("[TopShelf] Sync failed: \(error)")
     }
@@ -469,6 +465,15 @@ final class TopShelfManager: ObservableObject {
     guard stronglyInvalidate(for: state) else { return false }
     scheduleRefresh()
     return willResync
+  }
+
+  /// 凭据不可用时保留上次发布的整批内容。普通图片损坏或缺失才尝试备用封面、跳过单张。
+  private static func authenticationFailed(_ error: Error) -> Bool {
+    switch error {
+    case TopShelfImageError.authenticationRejected, is AuthenticationRecoveryFailure, APIError.authenticationChallenge:
+      return true
+    default: return false
+    }
   }
 
   private func validateRefresh(

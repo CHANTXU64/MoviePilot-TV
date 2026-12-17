@@ -106,6 +106,7 @@ nonisolated private struct TopShelfMediaRecord: Decodable {
 }
 
 nonisolated enum TopShelfRefreshError: Error {
+  case authenticationRejected
   case invalidResponse
   case invalidURL
 }
@@ -239,6 +240,9 @@ nonisolated struct TopShelfRefreshClient: Sendable {
             backgroundIsPoster: chosen.isPoster))
       } catch is CancellationError { throw CancellationError() } catch {
         try Task.checkCancellation()
+        // 扩展只持有这批共享凭据，任一受保护请求被拒都保留上一批快照。
+        if case TopShelfImageError.authenticationRejected = error { return }
+        if case TopShelfRefreshError.authenticationRejected = error { return }
         continue
       }
     }
@@ -320,8 +324,9 @@ nonisolated struct TopShelfRefreshClient: Sendable {
         for: request,
         delegate: TopShelfAPIRedirectDelegate(
           baseURL: configuration.baseURL, token: token, cookieVault: cookieVault))
-      guard let response = response as? HTTPURLResponse, (200...299).contains(response.statusCode)
-      else { throw TopShelfRefreshError.invalidResponse }
+      guard let response = response as? HTTPURLResponse else { throw TopShelfRefreshError.invalidResponse }
+      if [401, 403].contains(response.statusCode) { throw TopShelfRefreshError.authenticationRejected }
+      guard (200...299).contains(response.statusCode) else { throw TopShelfRefreshError.invalidResponse }
       if let responseURL = response.url,
         isMoviePilotAPIURL(responseURL, baseURL: configuration.baseURL)
       {
@@ -365,6 +370,7 @@ nonisolated struct TopShelfRefreshClient: Sendable {
           return (try await image(candidate.url), candidate)
         } catch is CancellationError { throw CancellationError() } catch {
           try Task.checkCancellation()
+          if case TopShelfImageError.authenticationRejected = error { throw error }
           lastError = error
         }
       }

@@ -140,6 +140,12 @@ extension APIError {
 /// 将认证恢复的失败与原接口的回执分开。开流时搜索层也据此停止降级重搜。
 nonisolated struct AuthenticationRecoveryFailure: Error, LocalizedError, Sendable {
   let underlying: Error
+  let canRetryRead: Bool
+
+  init(underlying: Error, canRetryRead: Bool = false) {
+    self.underlying = underlying
+    self.canRetryRead = canRetryRead
+  }
 
   var message: String { underlying.localizedDescription }
   var errorDescription: String? { message }
@@ -210,7 +216,8 @@ extension APIError {
     if let changed = error as? BackendChanged { return prefix + changed.localizedDescription }
     if let pending = error as? OwnershipUnconfirmed { return prefix + pending.localizedDescription }
     if let pending = error as? EpisodeTrialRecordsUnavailable { return prefix + pending.localizedDescription }
-    guard let error = error as? APIError else { return fallback }
+    let cause = (error as? AuthenticationRecoveryFailure)?.underlying ?? error
+    guard let error = cause as? APIError else { return fallback }
     if case .backendVersionUnavailable = error { return prefix + error.localizedDescription }
     return error.configurationFailure == nil ? fallback : prefix + error.localizedDescription
   }

@@ -240,6 +240,23 @@ final class TopShelfRefreshClientTests: XCTestCase {
       })
   }
 
+  func testPartialExtensionRefreshKeepsPreviousBatchWhenResourceCookieIsRejected() async throws {
+    try configureImages(cache: true)
+    TopShelfRefreshURLProtocol.resourceCookie = "resource_cookie=owner; Path=/"
+    try await refresh()
+    let published = try XCTUnwrap(store.loadState()?.snapshot)
+    XCTAssertEqual(published.items.count, 6)
+
+    TopShelfRefreshURLProtocol.configure(image: originalImageData)
+    TopShelfRefreshURLProtocol.resourceCookie = "resource_cookie=owner; Path=/"
+    TopShelfRefreshURLProtocol.rejectSecondImage = true
+    try await refresh()
+    let requests = TopShelfRefreshURLProtocol.requests
+    XCTAssertEqual(requests.filter { $0.url?.path.hasSuffix("/system/cache/image") == true }.count, 2)
+    XCTAssertFalse(requests.contains { $0.url?.path.hasSuffix("/user/current") == true })
+    XCTAssertEqual(try store.loadState()?.snapshot, published)
+  }
+
   func testExtensionUsesCDNCookieAfterLeavingProtectedImage() async throws {
     TopShelfRefreshURLProtocol.configure(image: originalImageData)
     TopShelfRefreshURLProtocol.resourceCookie = "resource_cookie=owner; Path=/"
@@ -846,6 +863,7 @@ private final class TopShelfRefreshURLProtocol: URLProtocol, @unchecked Sendable
   nonisolated(unsafe) static var resourceCookie: String?
   nonisolated(unsafe) static var imageRedirectTarget: URL?
   nonisolated(unsafe) static var offset = 0
+  nonisolated(unsafe) static var rejectSecondImage = false
   nonisolated(unsafe) static var onRecommendation: (@Sendable () -> Void)?
   /// 按图片地址返回不同字节；返回 nil 时使用默认图片。
   nonisolated(unsafe) static var imageOverride: (@Sendable (URL) -> Data?)?
@@ -866,6 +884,7 @@ private final class TopShelfRefreshURLProtocol: URLProtocol, @unchecked Sendable
       resourceCookie = nil
       imageRedirectTarget = nil
       offset = 0
+      rejectSecondImage = false
       redirectTarget = nil
       onRecommendation = nil
       imageOverride = nil
@@ -936,7 +955,10 @@ private final class TopShelfRefreshURLProtocol: URLProtocol, @unchecked Sendable
       return
     }
     let protectedImage = path.hasPrefix("/mp/api/v1/system/")
-    let authenticatedImage = request.value(forHTTPHeaderField: "Cookie") == "resource_cookie=owner"
+    let denied = Self.lock.withLock {
+      Self.rejectSecondImage && Self.recorded.filter { $0.url?.path == path }.count == 2
+    }
+    let authenticatedImage = !denied && request.value(forHTTPHeaderField: "Cookie") == "resource_cookie=owner"
     if protectedImage, authenticatedImage, let imageRedirect, request.url != imageRedirect {
       let response = HTTPURLResponse(
         url: request.url!, statusCode: 302, httpVersion: nil,

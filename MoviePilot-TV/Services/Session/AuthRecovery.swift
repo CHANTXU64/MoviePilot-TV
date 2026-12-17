@@ -107,13 +107,14 @@ final class AuthRecovery {
   var canReadBaseSettings: Bool { supplement.allows(.write, at: now) }
 
   /// 普通请求保留配置提示和可继续恢复的临时错误。暂停后不能让读取循环用上次错误无限重试，
-  /// 探测的 404 和权限拒绝也不能当作原接口的回执。
-  func requestFailure(_ error: Error) -> Error {
-    guard let failure = error as? APIError else { return error }
-    if failure.isEndpointRejection || (failure.canRetryRead && (bearer.exhausted || !failure.isTemporary)) {
-      return AuthenticationRecoveryFailure(underlying: failure)
+  /// 探测的 404 和权限拒绝也不能当作原接口的回执。资源、详情和合集还要区分单项失败与整批认证失败。
+  func requestFailure(_ error: Error, preserveOrigin: Bool) -> Error {
+    let failure = error as? APIError
+    let retryable = failure?.isTemporary == true && !bearer.exhausted
+    if preserveOrigin || failure?.isEndpointRejection == true || (failure?.canRetryRead == true && !retryable) {
+      return AuthenticationRecoveryFailure(underlying: error, canRetryRead: retryable)
     }
-    return failure
+    return error
   }
 
   func reset() {

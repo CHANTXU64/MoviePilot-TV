@@ -15,9 +15,6 @@ extension KFImage {
     if let downloader = service.imageDownloader(for: url) {
       image = image.downloader(downloader)
     }
-    if let modifier = service.imageRequestModifier(for: url) {
-      image = image.requestModifier(modifier)
-    }
     if let handler = service.imageRedirectHandler(for: url) {
       image = image.redirectHandler(handler)
     }

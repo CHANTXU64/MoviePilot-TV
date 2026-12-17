@@ -1467,11 +1467,11 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let preloader = api.mediaPreloader
     defer { preloader.tearDown() }
     let entry = try XCTUnwrap(preloader.acquireNavigation(for: media, owner: UUID(), mode: .baseDetailOnly))
-    try await waitForDetail { entry.detailRetryNumber == 1 || entry.isDetailFailed }
+    try await waitForState { entry.detailRetryNumber == 1 || entry.isDetailFailed }
     XCTAssertFalse(entry.isDetailFailed)
     await stub.setLoginFailure(statusCode: nil)
     await stub.respond("/media/456", json: #"{"tmdb_id":456,"title":"恢复后的详情","type":"电影"}"#)
-    try await waitForDetail { entry.isDetailReady || entry.isDetailFailed }
+    try await waitForState { entry.isDetailReady || entry.isDetailFailed }
     XCTAssertTrue(entry.isDetailReady)
     XCTAssertEqual(entry.fullDetail?.title, "恢复后的详情")
     XCTAssertTrue(manager.current === api)
@@ -1504,7 +1504,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     await stub.respond("/media/123", status: 401)
     let candidate = try XCTUnwrap(preloader.preloadIfNeeded(
       for: MediaInfo(tmdb_id: 123, title: "候选", type: "电影")))
-    try await waitForDetail { candidate.isDetailFailed || candidate.detailRetryNumber != nil }
+    try await waitForState { candidate.isDetailFailed || candidate.detailRetryNumber != nil }
     XCTAssertTrue(candidate.isDetailFailed, "后台不能根据保存的 503 继续空转")
     let paused = await count("/user/current")
     XCTAssertEqual(paused, 5)
@@ -1521,12 +1521,12 @@ final class SessionAccountOwnershipTests: XCTestCase {
       await stub.waitForRequest(path: "/api/v1/media/456")
       entry = try XCTUnwrap(preloader.acquireNavigation(for: media, owner: UUID(), mode: .baseDetailOnly))
       let query = SessionScope.DetailQuery(identity: try XCTUnwrap(media.identity), type: media.type)
-      try await waitForDetail { preloader.hasForegroundRead(for: query) }
+      try await waitForState { preloader.hasForegroundRead(for: query) }
     } else {
       background = nil
       await stub.respond("/media/456", status: 503)
       entry = try XCTUnwrap(preloader.preloadIfNeeded(for: media))
-      try await waitForDetail { entry.detailRetryNumber == 1 }
+      try await waitForState { entry.detailRetryNumber == 1 }
       await stub.respond("/media/456", status: 401)
       await stub.holdNext("/media/456")
       await stub.waitForRequest(path: "/api/v1/media/456", count: 2)
@@ -1536,7 +1536,7 @@ final class SessionAccountOwnershipTests: XCTestCase {
     await stub.respond("/media/456", json: #"{"tmdb_id":456,"title":"新详情","type":"电影"}"#)
     await stub.resumeHeld()
     _ = await background?.value
-    try await waitForDetail { entry.isDetailReady || entry.isDetailFailed }
+    try await waitForState { entry.isDetailReady || entry.isDetailFailed }
     XCTAssertTrue(entry.isDetailReady)
     let probes = await count("/user/current")
     let logins = await count("/login/access-token")
@@ -1546,12 +1546,12 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertEqual(reads, sharedRead ? 2 : 3)
   }
 
-  private func waitForDetail(_ ready: () -> Bool) async throws {
+  private func waitForState(_ ready: () -> Bool) async throws {
     let deadline = ContinuousClock.now + .seconds(7)
     while !ready(), ContinuousClock.now < deadline {
       try await Task.sleep(for: .milliseconds(20))
     }
-    XCTAssertTrue(ready(), "等待详情状态变化超时")
+    XCTAssertTrue(ready(), "等待状态变化超时")
   }
 
   func testLateSSEForbiddenDuringRenewalCancelsInsteadOfFallingBack() async throws {
@@ -1696,9 +1696,19 @@ final class SessionAccountOwnershipTests: XCTestCase {
     await stub.waitForRequest(path: "/api/v1/system/global", count: 2)
     XCTAssertEqual(api.session.credentialID, original)
     XCTAssertTrue(api.session.ownership.pending)
+    await stub.respond("/dashboard/storage", json: #"{"total_storage":100,"used_storage":41}"#)
+    let incoming = Task { try await api.fetchStorage() }
+    await waitForRecoveryCallers(3, on: api)
+    let prior = await count("/dashboard/storage")
+    XCTAssertEqual(prior, 2)
     await stub.resumeHeld()
     await tab.value
-    do { _ = try await background.value; XCTFail() } catch is CancellationError {}
+    for request in [background, incoming] {
+      let storage = try await request.value
+      XCTAssertEqual(storage.used_storage, 41)
+    }
+    let reads = await count("/dashboard/storage")
+    XCTAssertEqual(reads, 4)
     await first.value
     let probes = await count("/user/current")
     let versions = await count("/system/global")
@@ -1819,10 +1829,12 @@ final class SessionAccountOwnershipTests: XCTestCase {
     _ = try? await SessionOperation.$isBackground.withValue(true) { try await api.fetchStorage() }
     XCTAssertEqual(api.session.credentialID, credential)
     XCTAssertTrue(api.session.ownership.credentialRejected == true)
-    _ = try? await api.fetchStorage()
+    await stub.respond("/dashboard/storage", json: #"{"total_storage":100,"used_storage":42}"#)
+    let storage = try await api.fetchStorage()
+    XCTAssertEqual(storage.used_storage, 42)
     let reads = await count("/dashboard/storage")
     let probes = await count("/user/current")
-    XCTAssertEqual(reads, 1)
+    XCTAssertEqual(reads, 2)
     XCTAssertEqual(probes, 1)
     XCTAssertTrue(manager.current === api)
     XCTAssertEqual(api.token, "rotated")
@@ -3818,5 +3830,705 @@ private final class InterruptedDefaults: UserDefaults {
   }
   override func set(_ value: Bool, forKey defaultName: String) {
     if defaultName != refused { super.set(value, forKey: defaultName) }
+  }
+}
+
+extension SessionAccountOwnershipTests {
+  private func expireBearer() async {
+    await stub.respond("/user/current", status: 401, headers: ["WWW-Authenticate": "Bearer"])
+    await stub.respond("/login/access-token", json:
+      #"{"access_token":"rotated","token_type":"bearer","user_id":1,"user_name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#)
+  }
+
+  func testQueryPostResumesAfterRenewalWithPendingOwnerButSchedulerGETNeverReplays() async throws {
+    let manager = try await login()
+    let api = manager.current
+    await expireBearer()
+    await stub.respond("/widget/context", status: -1)
+    await stub.respond("/mediaserver/notexists", status: 401)
+    await stub.holdNext("/user/current")
+    let query = Task { try await api.checkSeasonsNotExists(mediaInfo: MediaInfo(tmdb_id: 7, title: "电影")) }
+    await stub.waitForRequest(path: "/api/v1/user/current")
+    await stub.respond("/system/runscheduler", status: 401)
+    let write = Task { try await api.runDownloadTransfer() }
+    await waitForRecoveryCallers(2, on: api)
+    await stub.respond("/mediaserver/notexists", json: #"[{"season":3,"episodes":[2],"total_episode":2,"start_episode":1}]"#)
+    await stub.resumeHeld()
+    do {
+      _ = try await write.value
+      XCTFail("写入已被拒绝")
+    } catch is CancellationError {}
+    let result = try await query.value
+    XCTAssertEqual(result.first?.episodes, [2])
+    XCTAssertTrue(api.session.ownership.pending)
+    let calls = await stub.calls(under: "/mediaserver/notexists")
+    XCTAssertEqual(calls, Array(repeating: "POST /api/v1/mediaserver/notexists", count: 2))
+    let bodies = await stub.missingSeasonQueryBodies
+    let original = try XCTUnwrap(bodies.first)
+    XCTAssertEqual(bodies, [original, original], "换票后重发必须保留首次查询的完整正文")
+    let media = try JSONDecoder().decode(MediaInfo.self, from: original)
+    XCTAssertEqual(media.tmdb_id, 7)
+    XCTAssertEqual(media.title, "电影")
+    let token = await stub.header(named: "Authorization", forPath: "/api/v1/mediaserver/notexists")
+    XCTAssertEqual(token, "Bearer rotated")
+    let writes = await stub.calls(under: "/system/runscheduler")
+    XCTAssertEqual(writes, ["GET /api/v1/system/runscheduler"])
+    let probes = await count("/user/current")
+    XCTAssertEqual(probes, 1)
+  }
+
+  func testReplayedReadCannotStartAnotherProbe() async throws {
+    let manager = try await login()
+    await expireBearer()
+    await stub.respond("/dashboard/storage", status: 401, json: #"{"detail":"再次拒绝"}"#)
+    do {
+      _ = try await manager.current.fetchStorage()
+      XCTFail()
+    } catch APIError.authenticationChallenge(let code, let message) {
+      XCTAssertEqual(code, 401)
+      XCTAssertEqual(message, "再次拒绝")
+    }
+    let reads = await count("/dashboard/storage")
+    let probes = await count("/user/current")
+    let logins = await count("/login/access-token")
+    XCTAssertEqual(reads, 2)
+    XCTAssertEqual(probes, 1)
+    XCTAssertEqual(logins, 2)
+  }
+
+  func testLegacyForbiddenMutationStopsAfterLoginWithoutReportingPermissionLoss() async throws {
+    await configure()
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v2.15.6"}"#)
+    await stub.respond("/widget/context", status: 404)
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let api = manager.current
+    let credential = api.session.credentialID
+    for path in ["/system/runscheduler", "/user/current"] {
+      await stub.respond(path, status: 403, json: #"{"detail":"token校验不通过"}"#)
+    }
+    do {
+      _ = try await api.runDownloadTransfer()
+      XCTFail("换票不能继续原写入")
+    } catch is CancellationError {}
+    XCTAssertTrue(api === manager.current)
+    XCTAssertNotEqual(credential, api.session.credentialID)
+    let writes = await count("/system/runscheduler")
+    let probes = await count("/user/current")
+    XCTAssertEqual(writes, 1)
+    XCTAssertEqual(probes, 1)
+  }
+
+  func testBatchDeleteStopsAtRejectedFirstRowWithoutReportingTwoFailures() async throws {
+    let manager = try await login()
+    let api = manager.current
+    await expireBearer()
+    let path = "/history/transfer"
+    let rows = #"[{"id":10,"type":"电影","title":"A","status":true},{"id":11,"type":"电影","title":"B","status":true}]"#
+    let model = TransferHistoryViewModel(apiService: api)
+    model.items = try JSONDecoder().decode([TransferHistory].self, from: Data(rows.utf8))
+    await stub.respond(path, json: #"{"list":\#(rows),"total":2}"#)
+    await stub.holdNext(path, method: "GET")
+    model.deleteSelected(items: model.items, deleteSource: true, deleteDest: true,
+      sourceSession: model.captureMutationSession())
+    await stub.waitForRequest(path: "/api/v1" + path)
+    await stub.respond(path, status: 401)
+    await stub.resumeHeld()
+    try await waitForState { !model.isDeleting }
+    let calls = await stub.calls(under: path)
+    XCTAssertEqual(calls, ["GET /api/v1/history/transfer", "DELETE /api/v1/history/transfer"])
+    XCTAssertEqual(api.token, "rotated")
+    XCTAssertEqual(model.items.map(\.id), [10, 11])
+    XCTAssertNil(model.errorMessage)
+    XCTAssertNil(model.mutationRetryMessage)
+  }
+
+  func testLateChallengeDuringLoginBackoffReturnsFailureWithoutNewAttempt() async throws {
+    for streaming in [false, true] {
+      let manager = try await login()
+      let api = manager.current
+      api.authenticationRetryDelaysForTesting = [60]
+      let path = streaming ? "/search/title/stream" : "/dashboard/storage"
+      await stub.respond(path, status: 401)
+      await stub.holdNext(path)
+      let late = Task {
+        if streaming {
+          for try await _ in api.searchTitleStream(keyword: "电影", sites: nil) { XCTFail() }
+        } else {
+          _ = try await api.fetchStorage()
+        }
+      }
+      await stub.waitForRequest(path: "/api/v1" + path)
+      await stub.respond("/user/current", status: 401, headers: ["WWW-Authenticate": "Bearer"])
+      await stub.respond("/login/access-token", status: 503)
+      await api.verifyAccount(.foreground)
+      XCTAssertTrue(api.session.ownership.credentialRejected == true)
+      XCTAssertFalse(api.authRecovery.isRecovering)
+      await stub.resumeHeld()
+      do {
+        try await late.value
+        XCTFail("不能吞掉换票失败")
+      } catch {
+        let recovery = error as? AuthenticationRecoveryFailure
+        XCTAssertEqual(recovery != nil, streaming)
+        guard case APIError.httpStatus(503, _, _) = recovery?.underlying ?? error else {
+          XCTFail("应保留换票错误，实际收到 \(error)")
+          continue
+        }
+      }
+      let probes = await count("/user/current")
+      let logins = await count("/login/access-token")
+      XCTAssertEqual(probes, 1)
+      XCTAssertEqual(logins, 2)
+    }
+  }
+
+  func testCredentialChangeBeforeFirstSubscriptionSendDoesNotSpendReplay() async throws {
+    let manager = try await login()
+    let api = manager.current
+    await expireBearer()
+    await stub.setHoldLoginResponses(true)
+    let renewal = Task { await api.verifyAccount(.foreground) }
+    await stub.waitForRequest(path: "/api/v1/login/access-token", count: 2)
+    await stub.respond("/subscribe", status: 401)
+    await stub.holdNext("/subscribe")
+    let read = Task { try await api.fetchSubscriptions() }
+    await waitForRecoveryCallers(2, on: api)
+    let before = await count("/subscribe")
+    XCTAssertEqual(before, 0)
+    await stub.releaseLoginResponses()
+    await renewal.value
+    await stub.waitForRequest(path: "/api/v1/subscribe")
+    await stub.respond("/subscribe", json: #"[{"id":12,"name":"恢复后","type":"电影"}]"#)
+    await stub.resumeHeld()
+    let subscriptions = try await read.value
+    XCTAssertEqual(subscriptions.first?.id, 12)
+    let reads = await count("/subscribe")
+    let probes = await count("/user/current")
+    XCTAssertEqual(reads, 2)
+    XCTAssertEqual(probes, 2)
+  }
+
+  func testRuleReadsStopBeforeReplayWhenNewCredentialHasNoVerifiedVersion() async throws {
+    for path in ["/rule/groups", "/rule/custom"] {
+      let manager = try await login()
+      let api = manager.current
+      XCTAssertTrue(api.accessPolicy.canReadRules && !api.accessPolicy.isAdministrator)
+      await expireBearer()
+      await stub.respond(path, status: 401)
+      await stub.respond("/system/global", status: 503)
+      do {
+        if path == "/rule/groups" { _ = try await api.fetchFilterRuleGroups() }
+        else { _ = try await api.fetchCustomFilterRules() }
+        XCTFail("不能沿用换票前的规则读取范围")
+      } catch is CancellationError {}
+      XCTAssertTrue(manager.current === api)
+      XCTAssertFalse(api.accessPolicy.canReadRules)
+      let reads = await count(path)
+      XCTAssertEqual(reads, 1)
+    }
+  }
+
+  func testUnchangedSiteSourceSendsInitialRequestAndOneReplayAfterRenewal() async throws {
+    let manager = try await login()
+    let api = manager.current
+    await expireBearer()
+    await stub.respond("/site", status: 401)
+    await stub.holdNext("/user/current")
+    let search = Task { try await api.fetchSearchableSites() }
+    await stub.waitForRequest(path: "/api/v1/user/current")
+    await stub.respond("/site", json: #"[{"id":23,"name":"站点","is_active":true}]"#)
+    await stub.resumeHeld()
+    let scope = try await search.value
+    XCTAssertEqual(scope.sites.map(\.id), [23])
+    XCTAssertEqual(scope.range, .enabled)
+    let calls = await stub.calls(under: "/site")
+    XCTAssertEqual(calls, ["GET /api/v1/site", "GET /api/v1/site"])
+  }
+
+  func testSearchSiteChallengeRebuildsAfterVersionCommitWithoutReplayingRSS() async throws {
+    await configure()
+    await stub.respond("/login/access-token", json: #"{"access_token":"viewer","token_type":"bearer","user_id":1,"user_name":"viewer","permissions":{"search":true}}"#)
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.3.4"}"#)
+    let manager = launch()
+    _ = try await manager.login(username: "viewer", password: "secret", serverURL: server)
+    let api = manager.current
+    await stub.respond("/site/rss", status: 401)
+    await stub.respond("/site", json: #"[{"id":2,"name":"新站","is_active":true}]"#)
+    await stub.respond("/user/current", status: 401, headers: ["WWW-Authenticate": "Bearer"])
+    await stub.respond("/login/access-token", json: #"{"access_token":"new","token_type":"bearer","user_id":1,"user_name":"viewer","permissions":{"search":true}}"#)
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.3.5"}"#)
+    await stub.holdNext("/system/global")
+    let search = Task { try await api.fetchSearchableSites() }
+    await stub.waitForRequest(path: "/api/v1/system/global", count: 2)
+    let concurrent = Task { try await api.fetchSearchableSites() }
+    XCTAssertEqual(api.token, "viewer")
+    await stub.resumeHeld()
+    for load in [search, concurrent] {
+      let scope = try await load.value
+      XCTAssertEqual(scope.sites.map(\.id), [2])
+      XCTAssertEqual(scope.range, .enabled)
+    }
+    let calls = await stub.calls(under: "/site")
+    XCTAssertEqual(calls, ["GET /api/v1/site/rss", "GET /api/v1/site"])
+    let versions = await count("/system/global")
+    XCTAssertEqual(versions, 2)
+  }
+
+  private func resourceCookie(_ suffix: String) -> String {
+    // JWT 的载荷仅含 purpose=resource，服务器的项目名称可配置。
+    "MyMP=header.eyJwdXJwb3NlIjoicmVzb3VyY2UifQ.\(suffix)"
+  }
+
+  func testStreamAndProtectedImagesShareOneCookielessProbe() async throws {
+    await configure()
+    await stub.setResourceCookie(resourceCookie("old"))
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let api = manager.current
+    let path = "/system/img/0"
+    let url = try XCTUnwrap(URL(string: server + "/api/v1" + path + "?imgurl=" + UUID().uuidString))
+    let source = api.imageSource(for: url)
+    defer { ImageCache.default.removeImage(forKey: source.cacheKey) }
+    await stub.respond(path, status: 401)
+    await stub.respond("/search/title/stream", status: 401)
+    await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
+      headers: ["Set-Cookie": resourceCookie("new") + "; Path=/api/v1; HttpOnly"])
+    await stub.holdNext("/user/current")
+    let stream = api.searchTitleStream(keyword: "电影", sites: nil)
+    await stub.waitForRequest(path: "/api/v1/user/current")
+    let page = Task { try await KingfisherManager.shared.retrieveImage(with: source, options: api.imageOptions(for: url)) }
+    let shelf = Task { try await api.fetchTopShelfImageResource(at: url) }
+    await stub.waitForRequest(path: "/api/v1" + path, count: 2)
+    await waitForRecoveryCallers(3, on: api)
+    await stub.respond(path, data: TopShelfTestArtwork.data, headers: ["Content-Type": "image/gif"])
+    await stub.respond("/search/title/stream", json: "data: {\"type\":\"done\",\"text\":\"恢复\"}\n\n",
+      headers: ["Content-Type": "text/event-stream"])
+    await stub.resumeHeld()
+    let sent = await stub.header(named: "Cookie", forPath: "/api/v1/user/current")
+    XCTAssertNil(sent)
+    let authorization = await stub.header(named: "Authorization", forPath: "/api/v1/user/current")
+    XCTAssertEqual(authorization, "Bearer " + (api.token ?? ""))
+    var events: [String] = []
+    for try await event in stream { if let text = event.text { events.append(text) } }
+    XCTAssertEqual(events, ["恢复"])
+    let poster = try await page.value
+    XCTAssertGreaterThan(poster.image.size.width, 0)
+    let artwork = try await shelf.value
+    XCTAssertFalse(artwork.data.isEmpty)
+    for endpoint in [path, "/search/title/stream"] {
+      let cookie = await stub.header(named: "Cookie", forPath: "/api/v1" + endpoint)
+      XCTAssertEqual(cookie, resourceCookie("new"))
+    }
+    let probes = await count("/user/current")
+    let logins = await count("/login/access-token")
+    let images = await count(path)
+    XCTAssertEqual(probes, 1)
+    XCTAssertEqual(logins, 1)
+    XCTAssertEqual(images, 4)
+  }
+
+  func testLegacyStreamForbiddenRefreshesCookieAndRebuildsMediaEndpointAfterUpgrade() async throws {
+    await configure()
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v2.15.6"}"#)
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let api = manager.current
+    await stub.respond("/search/media/tmdb:7/stream", status: 403)
+    await stub.respond("/user/current", status: 403, json: #"{"detail":"token校验不通过"}"#)
+    await stub.setResourceCookie(resourceCookie("new"))
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.0.0"}"#)
+    await stub.respond("/search/media/7/stream", json: "data: {\"type\":\"done\",\"text\":\"结果\"}\n\n",
+      headers: ["Content-Type": "text/event-stream"])
+    let stream = api.searchMediaStream(
+      keyword: "tmdb:7", type: "电影", area: nil, title: "A+B & C", year: nil, season: nil, sites: "1,2")
+    var events: [String] = []
+    for try await event in stream { if let text = event.text { events.append(text) } }
+    XCTAssertEqual(events, ["结果"])
+    let queries = await stub.queries("/search/media/7/stream")
+    XCTAssertEqual(queries.first?["media_source"], "themoviedb")
+    XCTAssertEqual(queries.first?["title"], "A+B & C")
+    XCTAssertEqual(queries.first?["sites"], "1,2")
+    let cookie = await stub.header(named: "Cookie", forPath: "/api/v1/search/media/7/stream")
+    XCTAssertEqual(cookie, resourceCookie("new"))
+    let calls = await stub.calls(under: "/search")
+    XCTAssertEqual(calls, ["GET /api/v1/search/media/tmdb:7/stream", "GET /api/v1/search/media/7/stream"])
+  }
+
+  func testSecondStreamRejectionDoesNotFallBackToAnotherSearch() async throws {
+    // 旧版搜索允许开流失败后降级到普通请求，分页搜索不走这条路径。
+    await configure()
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.1.1"}"#)
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let api = manager.current
+    await stub.respond("/search/title/stream", status: 401)
+    await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
+      headers: ["Set-Cookie": resourceCookie("new") + "; Path=/"])
+    let model = ResourceResultViewModel(keyword: "电影", apiService: api)
+    await model.search()
+    XCTAssertNil(model.pagedSearch)
+    await stub.waitForRequest(path: "/api/v1/search/title/stream")
+    try await waitForState { !model.isLoading }
+    XCTAssertNotNil(model.errorMessage)
+    let searches = await stub.calls(under: "/search")
+    XCTAssertEqual(searches, Array(repeating: "GET /api/v1/search/title/stream", count: 2))
+    let probes = await count("/user/current")
+    XCTAssertEqual(probes, 1)
+  }
+
+  func testLegacyStreamStillForbiddenAfterCookieRenewalCanUseBearerSearch() async throws {
+    await configure()
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v2.15.6"}"#)
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    await stub.respond("/search/title/stream", status: 403)
+    await stub.respond("/search/title", json: "[]")
+    await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
+      headers: ["Set-Cookie": resourceCookie("new") + "; Path=/"])
+    let model = ResourceResultViewModel(keyword: "电影", apiService: manager.current)
+    await model.search()
+    await stub.waitForRequest(path: "/api/v1/search/title/stream")
+    try await waitForState { !model.isLoading }
+    let calls = await stub.calls(under: "/search")
+    XCTAssertEqual(calls, ["GET /api/v1/search/title/stream", "GET /api/v1/search/title/stream", "GET /api/v1/search/title"])
+    let probes = await count("/user/current")
+    XCTAssertEqual(probes, 1)
+    XCTAssertNil(model.errorMessage)
+  }
+
+  func testStreamForbiddenUsesVersionConfirmedWhileOpening() async throws {
+    let manager = try await login()
+    let api = manager.current
+    let credential = api.session.credentialID
+    try manager.acceptBaseSettings(nil, from: api, credential: credential)
+    XCTAssertFalse(api.accessPolicy.distinguishesForbidden)
+    await stub.respond("/search/title/stream", status: 403)
+    await stub.holdNext("/search/title/stream")
+    let stream = api.searchTitleStream(keyword: "电影", sites: nil)
+    await stub.waitForRequest(path: "/api/v1/search/title/stream")
+    try manager.acceptBaseSettings(GlobalSettings(BACKEND_VERSION: "v3.3.5"), from: api, credential: credential)
+    await stub.resumeHeld()
+    do {
+      for try await _ in stream { XCTFail() }
+      XCTFail()
+    } catch APIError.confirmedForbidden(403, let message) {
+      XCTAssertEqual(message, "没有权限")
+    }
+    let probes = await count("/user/current")
+    XCTAssertEqual(probes, 0)
+  }
+
+  func testShelfDetailRecoveryFailurePreservesBatchButOrdinaryDetailFailureSkipsOneCard() async throws {
+    let manager = try await login()
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = [60]
+    let store = try shelfStore()
+    let cards = [10, 20].map { (id: Int) in
+      MediaInfo(tmdb_id: id, source: "themoviedb", title: "卡片\(id)", type: "电影",
+        poster_path: "https://images.local/\(id).jpg")
+    }
+    for id in [10, 20] {
+      await stub.respond("/media/\(id)", json: #"{"tmdb_id":\#(id),"type":"电影","title":"卡片"}"#)
+    }
+    let publisher = TopShelfManager(
+      manager: manager, store: store, defaults: defaults, fetchSources: { [] },
+      fetchRecommendations: { _ in cards },
+      fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
+      storeToken: { _, _ in true }, notifyChange: {})
+    await publisher.refreshNow()
+    let published = try XCTUnwrap(store.loadState()?.snapshot)
+    XCTAssertEqual(published.items.count, 2)
+    api.sessionScope.mediaDetailCache.invalidateAll()
+    await stub.respond("/media/20", status: 401)
+    await stub.respond("/user/current", status: 503)
+    await publisher.refreshNow()
+    XCTAssertEqual(publisher.status, .failed("顶层推荐更新失败"))
+    XCTAssertEqual(try store.loadState()?.snapshot, published)
+    let probes = await count("/user/current")
+    XCTAssertEqual(probes, 1)
+    await stub.respond("/media/20", status: 503)
+    await publisher.refreshNow()
+    XCTAssertEqual(publisher.status, .ready)
+    XCTAssertEqual(try store.loadState()?.snapshot?.items.count, 1)
+  }
+
+  func testStreamCannotReplayForUnchangedOrUnrelatedCookie() async throws {
+    for header in [nil, "proxy=other; Path=/", resourceCookie("old") + "; Path=/api/v1",
+      resourceCookie("new") + "; Path=/different"] {
+      await configure()
+      await stub.setResourceCookie(resourceCookie("old"))
+      let manager = launch()
+      _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+      await stub.respond("/search/title/stream", status: 401)
+      await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
+        headers: header.map { ["Set-Cookie": $0] } ?? [:])
+      do {
+        for try await _ in manager.current.searchTitleStream(keyword: "电影", sites: nil) { XCTFail() }
+        XCTFail("未取得可用的新资源令牌")
+      } catch APIError.unauthorized {}
+      let searches = await count("/search/title/stream")
+      let probes = await count("/user/current")
+      XCTAssertEqual(searches, 1)
+      XCTAssertEqual(probes, 1)
+      XCTAssertTrue(manager.current.isLoggedIn)
+    }
+  }
+
+  func testPageImageSubscribersJoiningAcrossRenewalShareBothDownloads() async throws {
+    await configure()
+    await stub.setResourceCookie(resourceCookie("old"))
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let api = manager.current
+    let path = "/system/img/0"
+    let url = try XCTUnwrap(URL(string: server + "/api/v1" + path + "?imgurl=" + UUID().uuidString))
+    let source = api.imageSource(for: url)
+    let options = api.imageOptions(for: url)
+    defer { ImageCache.default.removeImage(forKey: source.cacheKey) }
+    await stub.respond(path, status: 401)
+    await stub.holdNext(path)
+    let request = Task { try await KingfisherManager.shared.retrieveImage(with: source, options: options) }
+    await stub.waitForRequest(path: "/api/v1" + path)
+    let original = await stub.header(named: "Cookie", forPath: "/api/v1" + path)
+    XCTAssertEqual(original, resourceCookie("old"))
+    await stub.setResourceCookie(resourceCookie("new"))
+    _ = try await manager.reloginStoredSession()
+    // 第二个订阅者拿到新选项，但加入的是使用旧 Cookie 的底层任务。
+    let joined = Task {
+      try await KingfisherManager.shared.retrieveImage(with: source, options: api.imageOptions(for: url))
+    }
+    try await waitForState { api.imageRedirectCoordinator.bindingsForTesting == 2 }
+    await stub.respond(path, data: TopShelfTestArtwork.data, headers: ["Content-Type": "image/gif"])
+    await stub.resumeHeld(holdingNext: path)
+    try await waitForState { api.imageRedirectCoordinator.bindingsForTesting == 4 }
+    await stub.resumeHeld()
+    for read in [request, joined] {
+      let result = try await read.value
+      XCTAssertGreaterThan(result.image.size.width, 0)
+    }
+    let updated = await stub.header(named: "Cookie", forPath: "/api/v1" + path)
+    XCTAssertEqual(updated, resourceCookie("new"))
+    let probes = await count("/user/current")
+    let downloads = await count(path)
+    XCTAssertEqual(probes, 0)
+    XCTAssertEqual(downloads, 2)
+  }
+
+  func testPublicImageOnMoviePilotHostReturns401WithoutCredentialsOrRecovery() async throws {
+    await configure()
+    await stub.setResourceCookie(resourceCookie("old"))
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let api = manager.current
+    let path = "/public/poster.jpg"
+    let url = try XCTUnwrap(URL(string: server + "/api/v1" + path))
+    XCTAssertNotNil(api.requestCookieVault.cookieHeader(for: url))
+    XCTAssertNil(api.imageDownloader(for: url))
+    await stub.respond(path, status: 401)
+    do {
+      _ = try await api.fetchTopShelfImageResource(at: url)
+      XCTFail("公开图片被拒时应返回原始状态码")
+    } catch TopShelfImageError.httpStatus(401) {}
+    let authorization = await stub.header(named: "Authorization", forPath: url.path)
+    let cookie = await stub.header(named: "Cookie", forPath: url.path)
+    XCTAssertNil(authorization)
+    XCTAssertNil(cookie)
+    let downloads = await count(path)
+    let probes = await count("/user/current")
+    let logins = await count("/login/access-token")
+    XCTAssertEqual(downloads, 1)
+    XCTAssertEqual(probes, 0)
+    XCTAssertEqual(logins, 1, "只允许初始登录")
+  }
+
+  func testPageImageForbiddenAndRepeatedUnauthorizedStopAtTheirOwnLimits() async throws {
+    for status in [403, 401] {
+      let manager = try await login()
+      let api = manager.current
+      let path = "/system/img/0"
+      let url = try XCTUnwrap(URL(string: server + "/api/v1" + path + "?imgurl=" + UUID().uuidString))
+      await stub.respond(path, status: status)
+      await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
+        headers: ["Set-Cookie": resourceCookie("new") + "; Path=/"])
+      do {
+        _ = try await KingfisherManager.shared.retrieveImage(
+          with: api.imageSource(for: url), options: api.imageOptions(for: url))
+        XCTFail("仍被拒绝的图片不能加载成功")
+      } catch KingfisherError.responseError(.invalidHTTPStatusCode(let response)) {
+        XCTAssertEqual(response.statusCode, status)
+      }
+      let probes = await count("/user/current")
+      let downloads = await count(path)
+      XCTAssertEqual(probes, status == 403 ? 0 : 1)
+      XCTAssertEqual(downloads, status == 403 ? 1 : 2)
+    }
+  }
+
+  func testImageCancelledDuringRenewalNeverStartsSecondDownload() async throws {
+    let manager = try await login()
+    let api = manager.current
+    let path = "/system/img/1"
+    let url = try XCTUnwrap(URL(string: server + "/api/v1" + path + "?imgurl=" + UUID().uuidString))
+    await stub.respond(path, status: 401)
+    await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
+      headers: ["Set-Cookie": resourceCookie("new") + "; Path=/"])
+    await stub.holdNext("/user/current")
+    let image = Task {
+      try await KingfisherManager.shared.retrieveImage(with: api.imageSource(for: url), options: api.imageOptions(for: url))
+    }
+    await stub.waitForRequest(path: "/api/v1/user/current")
+    let joined = Task { await api.verifyAccount(.tabChange) }
+    await waitForRecoveryCallers(2, on: api)
+    image.cancel()
+    await stub.resumeHeld()
+    _ = await image.result
+    await joined.value
+    let images = await count(path)
+    XCTAssertEqual(images, 1)
+    XCTAssertTrue(api.sessionCookies.contains { $0.value.hasSuffix(".new") })
+  }
+
+  func testImageWarmRejectionDoesNotTriggerRecoveryOrSuppressPageDownload() async throws {
+    await configure()
+    await stub.setResourceCookie(resourceCookie("old"))
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let api = manager.current
+    api.useImageCache = true
+    let configuration = MPImageWarmer.makeConfiguration()
+    configuration.protocolClasses = [SessionRefreshURLProtocol.self]
+    let warmer = MPImageWarmer(apiService: api, configuration: configuration)
+    defer { warmer.tearDown() }
+    let path = "/system/cache/image"
+    let url = try XCTUnwrap(URL(string: server + "/api/v1" + path + "?url=" + UUID().uuidString))
+    await stub.respond(path, status: 401)
+    let handle = await warmer.warm(url)
+    XCTAssertNotNil(handle)
+    await stub.waitForRequest(path: "/api/v1" + path)
+    try await waitForState { warmer.activeRequestCount == 0 }
+    XCTAssertEqual(warmer.cachedURLCount, 0)
+    let cookie = await stub.header(named: "Cookie", forPath: "/api/v1" + path)
+    XCTAssertEqual(cookie, resourceCookie("old"))
+    let probes = await count("/user/current")
+    XCTAssertEqual(probes, 0)
+    await stub.respond(path, data: TopShelfTestArtwork.data, headers: ["Content-Type": "image/gif"])
+    let source = api.imageSource(for: url)
+    defer { ImageCache.default.removeImage(forKey: source.cacheKey) }
+    let result = try await KingfisherManager.shared.retrieveImage(with: source, options: api.imageOptions(for: url))
+    XCTAssertGreaterThan(result.image.size.width, 0)
+    let images = await count(path)
+    XCTAssertEqual(images, 2)
+  }
+
+  func testReplayedUserSettingsMergeOntoRenewedBaseWithoutRestartingFetch() async throws {
+    let manager = try await login()
+    let api = manager.current
+    await expireBearer()
+    await stub.respond("/system/global/user", status: 401)
+    await stub.holdNext("/user/current")
+    let settings = Task { try await api.fetchSettings(reusingStartup: true) }
+    await stub.waitForRequest(path: "/api/v1/user/current")
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.3.6"}"#)
+    await stub.respond("/system/global/user", json: #"{"USER_UNIQUE_ID":"current","BACKEND_VERSION":"v2.0.0"}"#)
+    await stub.resumeHeld()
+    let merged = try await settings.value
+    XCTAssertEqual(merged.BACKEND_VERSION, "v3.3.6")
+    XCTAssertEqual(merged.USER_UNIQUE_ID, "current")
+    XCTAssertEqual(api.settings?.USER_UNIQUE_ID, "current")
+    let basic = await count("/system/global")
+    let profiles = await count("/system/global/user")
+    XCTAssertEqual(basic, 2)
+    XCTAssertEqual(profiles, 2)
+  }
+
+  func testLogoutBeforeSupersededSubscriptionReadResumesHidesRebuildSignal() async throws {
+    let manager = try await login()
+    let api = manager.current
+    await stub.respond("/subscribe", json: "[]")
+    await stub.holdNext("/subscribe")
+    let original = Task { try await api.fetchSubscriptions() }
+    await stub.waitForRequest(path: "/api/v1/subscribe")
+
+    // 强刷取代仍在等待响应的读取。强刷完成换票和重建后，原等待者才沿取代链接收结果。
+    await expireBearer()
+    await stub.respond("/subscribe", status: 401)
+    await stub.setHoldLoginResponses(true)
+    let refresh = Task { try await api.fetchSubscriptions(forceRefresh: true) }
+    await stub.waitForRequest(path: "/api/v1/login/access-token", count: 2)
+    await stub.respond("/subscribe", json: #"[{"id":12,"name":"新订阅","type":"电影"}]"#)
+    await stub.releaseLoginResponses()
+    let result = await refresh.result
+    manager.logout()
+    await stub.resumeHeld()
+
+    XCTAssertEqual(try result.get().first?.id, 12)
+    do {
+      _ = try await original.value
+      XCTFail("登出后不能交付旧订阅")
+    } catch is CancellationError {}
+    let reads = await count("/subscribe")
+    XCTAssertEqual(reads, 3)
+  }
+
+  func testCoalescedSubscriptionRebuildDoesNotReenterRecoveryOnSecondChallenge() async throws {
+    let manager = try await login()
+    let api = manager.current
+    await expireBearer()
+    await stub.respond("/subscribe", status: 401, json: #"{"detail":"订阅请求被拒"}"#)
+    await stub.holdNext("/user/current")
+    let first = Task { try await api.fetchSubscriptions() }
+    await stub.waitForRequest(path: "/api/v1/user/current")
+    let second = Task { try await api.fetchSubscriptions() }
+    await stub.resumeHeld()
+    for read in [first, second] {
+      do {
+        _ = try await read.value
+        XCTFail()
+      } catch APIError.authenticationChallenge(401, let message) {
+        XCTAssertEqual(message, "订阅请求被拒")
+      }
+    }
+    let calls = await stub.calls(under: "/subscribe")
+    let probes = await count("/user/current")
+    let token = await stub.header(named: "Authorization", forPath: "/api/v1/subscribe")
+    XCTAssertEqual(calls, ["GET /api/v1/subscribe", "GET /api/v1/subscribe"])
+    XCTAssertEqual(probes, 1)
+    XCTAssertEqual(token, "Bearer rotated")
+  }
+
+  func testLateReadAndMutationChallengesUseAlreadyCommittedCredentialWithoutNewProbe() async throws {
+    for write in [false, true] {
+      let manager = try await login()
+      let api = manager.current
+      let path = write ? "/system/runscheduler" : "/dashboard/storage"
+      await stub.respond(path, status: 401)
+      await stub.holdNext(path)
+      let request = Task {
+        if write {
+          _ = try await api.runDownloadTransfer()
+          XCTFail("不能将已被拒绝的写入当作成功")
+        } else {
+          let value = try await api.fetchStorage()
+          XCTAssertEqual(value.used_storage, 51)
+        }
+      }
+      await stub.waitForRequest(path: "/api/v1" + path)
+      await expireBearer()
+      _ = try await manager.reloginStoredSession()
+      await stub.respond(path, json: #"{"success":true,"total_storage":100,"used_storage":51}"#)
+      await stub.resumeHeld()
+      do {
+        try await request.value
+        XCTAssertFalse(write)
+      } catch is CancellationError {
+        XCTAssertTrue(write)
+      }
+      let calls = await count(path)
+      let probes = await count("/user/current")
+      XCTAssertEqual(calls, write ? 1 : 2)
+      XCTAssertEqual(probes, 0)
+      XCTAssertTrue(manager.current === api)
+    }
   }
 }

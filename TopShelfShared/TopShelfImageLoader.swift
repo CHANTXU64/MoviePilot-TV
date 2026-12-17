@@ -9,6 +9,7 @@ import UniformTypeIdentifiers
 nonisolated enum TopShelfImageError: Error, Equatable {
   case invalidResponse
   case httpStatus(Int)
+  case authenticationRejected(Int)
   case tooLarge
   case invalidImage
 }
@@ -36,6 +37,12 @@ nonisolated final class ImageRedirectDelegate: NSObject, URLSessionTaskDelegate,
     self.baseURL = baseURL
     self.token = token
     self.cookieHeader = cookieHeader
+  }
+
+  func isProtectedResponse(_ response: HTTPURLResponse) -> Bool {
+    guard let url = response.url,
+      moviePilotImageEndpointSegments(url, baseURL: baseURL, allowSchemeChange: true) != nil else { return false }
+    return lock.withLock { mayAuthenticate }
   }
 
   static func publicRequest(_ request: URLRequest) -> URLRequest? {
@@ -229,6 +236,9 @@ nonisolated enum TopShelfImageLoader {
       throw TopShelfImageError.invalidResponse
     }
     guard (200...299).contains(httpResponse.statusCode) else {
+      if [401, 403].contains(httpResponse.statusCode), redirectDelegate.isProtectedResponse(httpResponse) {
+        throw TopShelfImageError.authenticationRejected(httpResponse.statusCode)
+      }
       throw TopShelfImageError.httpStatus(httpResponse.statusCode)
     }
     if httpResponse.expectedContentLength > Int64(maximumBytes) {
