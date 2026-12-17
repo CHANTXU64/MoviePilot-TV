@@ -409,9 +409,9 @@ final class MediaPreloadPermissionTests: XCTestCase {
     )
 
     try await waitUntil("subscription handler finishes lookup") {
-      handler.sheetSubscribe != nil || handler.notificationSerial > 0
+      handler.editorRequest != nil || handler.notificationSerial > 0
     }
-    XCTAssertNil(handler.sheetSubscribe)
+    XCTAssertNil(handler.editorRequest)
     XCTAssertEqual(handler.notificationMessage, "暂时无法确认订阅状态，请稍后重试。")
   }
 

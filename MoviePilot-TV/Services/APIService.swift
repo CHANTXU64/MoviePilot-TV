@@ -294,12 +294,16 @@ class APIService: ObservableObject {
   /// 旧任务可能晚于切换账号才结束。它读到的始终是发起请求的实例状态，不会跟随管理器换人。
   private(set) var session: APIServiceSessionState {
     didSet {
-      guard oldValue.backendVersion != backendVersion else { return }
+      let changed = oldValue.backendVersion != backendVersion
+      guard changed || oldValue.ownership.credentialRejected == true else { return }
       // 先让受影响的缓存失效，再通知页面重读。版本号相同但确认状态变化也可能改变权限范围。
-      let old = AccessPolicy(user: oldValue.currentUser, version: oldValue.backendVersion)
-      activeSessionScope?.backendChanged(from: oldValue.backendVersion, to: backendVersion,
-        siteSourceChanged: old.searchSiteSource != accessPolicy.searchSiteSource)
-      versionChanges.send(backendVersion)
+      if changed {
+        let old = AccessPolicy(user: oldValue.currentUser, version: oldValue.backendVersion)
+        activeSessionScope?.backendChanged(from: oldValue.backendVersion, to: backendVersion,
+          siteSourceChanged: old.searchSiteSource != accessPolicy.searchSiteSource)
+      }
+      // 拒绝时立即收回读取范围。页面等本次重登结束后统一更新，避免成功续期时先清空再重载。
+      if session.ownership.credentialRejected != true { versionChanges.send(backendVersion) }
     }
   }
   var backendVersion: BackendVersion { session.backendVersion }
@@ -860,7 +864,16 @@ class APIService: ObservableObject {
   private func recoverRejectedCredential(using lease: APIServiceSessionLease) async throws -> SessionRecoveryOutcome {
     try validateAutomaticRecovery(lease)
     guard let sessionManager else { throw CancellationError() }
+    let previous = backendVersion
     sessionManager.rejectCredential(from: self)
+    defer {
+      // 换票成功由新会话发布。失败时只发布原凭据首次被拒带来的变化，不跟随后台重试重复刷新。
+      if isValid, session.credentialID == lease.credentialID, session.ownership.credentialRejected == true,
+        previous != backendVersion {
+        objectWillChange.send()
+        versionChanges.send(backendVersion)
+      }
+    }
     guard let username = sessionManager.storedUsername,
       let password = sessionManager.storedPassword,
       !username.isEmpty, !password.isEmpty
@@ -4997,8 +5010,9 @@ extension APIService {
   ) async throws -> Result {
     let original = version ?? SessionOperation.verifiedMutation?.version ?? backendVersion
     try await prepareMutation(requiring: requirement, from: original)
-    // 进入目标检查后，首次补读取得的协议也必须保持一致，直到实际发送。
-    let verified = VerifiedMutation(snapshot: sessionSnapshot(), version: backendVersion, requirement: requirement)
+    // 在补核结束后绑定凭据。后续核对读到的目标只对这份凭据有效。
+    let verified = VerifiedMutation(
+      snapshot: sessionSnapshot(), credentialID: session.credentialID, version: backendVersion, requirement: requirement)
     return try await SessionOperation.$verifiedMutation.withValue(verified, operation: operation)
   }
 
@@ -5012,6 +5026,7 @@ extension APIService {
     let original = session.account
     if let verified {
       try validateSessionSnapshot(verified.snapshot)
+      guard verified.credentialID == session.credentialID else { throw OwnershipUnconfirmed.credentialChanged }
       try verified.requirement.validate(from: verified.version, to: backendVersion, user: currentUser)
     } else if !SessionOperation.isBackground {
       // 只等已经开始的换票。失败时本次操作到此结束，不继续等待后台重试。

@@ -14,31 +14,24 @@ struct SubscribeSheet: View {
 
   init(
     apiService: APIService,
-    subscribe: Subscribe,
-    isNewSubscription: Bool = false,
-    origin: SubscriptionWriteTarget.Origin? = nil,
+    request: SubscriptionEditorRequest,
     onSave: ((Subscribe) -> Void)? = nil
   ) {
-    _viewModel = StateObject(
-      wrappedValue: SubscribeSheetViewModel(
-        subscribe: subscribe,
-        isNewSubscription: isNewSubscription, apiService: apiService, origin: origin
-      ))
+    _viewModel = StateObject(wrappedValue: SubscribeSheetViewModel(request: request, apiService: apiService))
     self.onSave = onSave
   }
 
   init(
     apiService: APIService,
     subscribe: Subscribe,
-    isNewSubscription: Bool = false,
-    onSave: @escaping () -> Void
+    isNewSubscription: Bool,
+    onSave: (() -> Void)? = nil
   ) {
-    _viewModel = StateObject(
-      wrappedValue: SubscribeSheetViewModel(
-        subscribe: subscribe,
-        isNewSubscription: isNewSubscription, apiService: apiService
-      ))
-    self.onSave = { _ in onSave() }
+    // 详情或分季页传入的是本地草稿，没有已核实的远端记录。
+    let request = SubscriptionEditorRequest(subscribe: subscribe,
+      origin: .init(snapshot: apiService.sessionSnapshot(), verifiedCredential: nil),
+      isNewSubscription: isNewSubscription)
+    self.init(apiService: apiService, request: request) { _ in onSave?() }
   }
 
   /// 新增和编辑都用 `SubscribePanel`：新增先是快速面板，编辑直接是大面板。

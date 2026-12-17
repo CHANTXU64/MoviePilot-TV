@@ -176,14 +176,14 @@ final class SubscribeSheetViewModelTests: XCTestCase {
       expectedSubscribed: false
     )
     try await waitUntil("new subscription editor opens") {
-      handler.sheetSubscribe != nil
+      handler.editorRequest != nil
     }
-    XCTAssertTrue(handler.sheetIsNewSubscription)
-    XCTAssertEqual(handler.sheetSubscribe?.apiMediaId, "tmdb:998901")
+    XCTAssertEqual(handler.editorRequest?.isNewSubscription, true)
+    XCTAssertEqual(handler.editorRequest?.subscribe.apiMediaId, "tmdb:998901")
 
     await handler.fetchSubscriptionAndShowEditor(subId: 998_902)
-    XCTAssertFalse(handler.sheetIsNewSubscription)
-    XCTAssertEqual(handler.sheetSubscribe?.id, 998_902)
+    XCTAssertEqual(handler.editorRequest?.isNewSubscription, false)
+    XCTAssertEqual(handler.editorRequest?.subscribe.id, 998_902)
   }
 
   /// 名称识别出的编号可能是同名的另一部：不据此显示已订阅，也不按它做媒体级删除。
@@ -230,9 +230,9 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     let handler = SubscriptionHandler(apiService: service, mediaPreloader: preloader)
     handler.handleSubscribe(media, expectedSubscribed: false)
     try await waitUntil("subscribe editor appears") {
-      handler.sheetSubscribe != nil
+      handler.editorRequest != nil
     }
-    XCTAssertNil(handler.sheetSubscribe?.tmdbid)
+    XCTAssertNil(handler.editorRequest?.subscribe.tmdbid)
     XCTAssertNil(handler.unsubscribeConfirmationMessage)
 
     let tmdbLookupCount = await SubscribeSheetURLProtocol.stub.requestCount(
@@ -583,7 +583,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     handler.handleSubscribe(media, expectedSubscribed: handler.isSubscribedForMenu(media))
     try await waitUntil("菜单提示状态变化") { handler.notificationSerial == 1 }
     XCTAssertNil(handler.unsubscribeConfirmationMessage)
-    XCTAssertNil(handler.sheetSubscribe)
+    XCTAssertNil(handler.editorRequest)
     XCTAssertTrue(handler.isSubscribedForMenu(media))
     XCTAssertFalse(handler.isSubscribedForMenu(MediaInfo(douban_id: "456", type: "电影")))
     XCTAssertFalse(handler.isSubscribedForMenu(MediaInfo(tmdb_id: 456, type: "电影", season: 2)))
@@ -658,14 +658,14 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     let other = SubscriptionHandler(apiService: service)
     await stub.respond(method: "GET", path: "/api/v1/subscribe/media/456", json: "{}")
     handler.handleSubscribe(movie, expectedSubscribed: false)
-    try await waitUntil("原来源打开了订阅面板") { handler.sheetSubscribe != nil }
-    let request = try XCTUnwrap(handler.sheetSubscribe)
+    try await waitUntil("原来源打开了订阅面板") { handler.editorRequest != nil }
+    let request = try XCTUnwrap(handler.editorRequest)
     let serverRow = #"{"id":712,"name":"跨来源电影","type":"电影","tmdbid":123,"media_source":"tmdb","media_id":"123"}"#
     for path in ["/api/v1/subscribe", "/api/v1/subscribe/"] {
       await stub.respond(method: "POST", path: path, json: #"{"success":true,"data":{"id":712}}"#)
     }
     await stub.respond(method: "GET", path: "/api/v1/subscribe/712", json: serverRow)
-    let editor = SubscribeSheetViewModel(subscribe: request, isNewSubscription: true, apiService: service)
+    let editor = SubscribeSheetViewModel(request: request, apiService: service)
     let loaded = await editor.loadData()
     XCTAssertTrue(loaded)
     await editor.filterGroupTask?.value
@@ -673,7 +673,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     let observation = other.objectWillChange.sink { updates += 1 }
     defer { observation.cancel() }
     let saved = await editor.save { saved in
-      handler.updatePreloadedSubscription(afterSaving: saved, requested: request)
+      handler.updatePreloadedSubscription(afterSaving: saved, requested: request.subscribe)
     }
     XCTAssertTrue(saved)
     XCTAssertTrue(other.isSubscribedForMenu(movie))
@@ -746,7 +746,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     }
 
     XCTAssertEqual(preloadTask.isSubscribed, true)
-    XCTAssertNil(handler.sheetSubscribe)
+    XCTAssertNil(handler.editorRequest)
     XCTAssertNil(handler.unsubscribeConfirmationMessage)
     let deleteRequestCount = await SubscribeSheetURLProtocol.stub.requestCount(
       method: "DELETE",
@@ -787,7 +787,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     }
 
     XCTAssertEqual(preloadTask.isSubscribed, false)
-    XCTAssertNil(handler.sheetSubscribe)
+    XCTAssertNil(handler.editorRequest)
     XCTAssertNil(handler.unsubscribeConfirmationMessage)
     let deleteRequestCount = await SubscribeSheetURLProtocol.stub.requestCount(
       method: "DELETE",

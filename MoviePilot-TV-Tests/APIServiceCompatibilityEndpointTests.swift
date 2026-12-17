@@ -4525,10 +4525,10 @@ final class MediaMappingTests: XCTestCase {
 
     let menu = SubscriptionHandler(apiService: service)
     menu.handleSubscribe(item, expectedSubscribed: false)
-    await waitUntil(timeout: 3) { menu.sheetSubscribe != nil || !menu.notificationMessage.isEmpty }
+    await waitUntil(timeout: 3) { menu.editorRequest != nil || !menu.notificationMessage.isEmpty }
     XCTAssertEqual(menu.notificationMessage, "")
-    XCTAssertNil(menu.sheetSubscribe?.tmdbid)
-    XCTAssertEqual(menu.sheetSubscribe?.doubanid, "27601044")
+    XCTAssertNil(menu.editorRequest?.subscribe.tmdbid)
+    XCTAssertEqual(menu.editorRequest?.subscribe.doubanid, "27601044")
     XCTAssertEqual(task.isSubscribed, false)
 
     let paths = await stub.requestPaths()
@@ -5797,7 +5797,7 @@ final class MediaMappingTests: XCTestCase {
     await waitUntil(timeout: 3) {
       handler.unsubscribeConfirmationMessage != nil || !handler.notificationMessage.isEmpty
     }
-    XCTAssertNil(handler.sheetSubscribe)
+    XCTAssertNil(handler.editorRequest)
     XCTAssertNotNil(handler.unsubscribeConfirmationMessage)
   }
 

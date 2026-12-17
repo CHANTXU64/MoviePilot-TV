@@ -7,6 +7,14 @@ import XCTest
 
 @testable import MoviePilot_TV
 
+extension SubscribeSheetViewModel {
+  /// 直接布置当前账号的记录。跨换票的用例从实际入口取得编辑请求。
+  convenience init(subscribe: Subscribe, isNewSubscription: Bool = false, apiService: APIService) {
+    self.init(request: SubscriptionEditorRequest(subscribe: subscribe, origin: apiService.subscriptionOrigin,
+      isNewSubscription: isNewSubscription), apiService: apiService)
+  }
+}
+
 struct APIServicePersistenceSnapshot {
   private static let keychainService = "MoviePilot-TV"
   private static let legacyAccounts = ["accessToken", "currentUser", "username", "password"]
@@ -424,6 +432,7 @@ actor SessionRefreshURLProtocolStub {
   private var requests: [URLRequest] = []
   private var responses: [String: (Int, Data, [String: String])] = [:]
   private var heldPath: String?
+  private var heldMethod: String?
   private var release: CheckedContinuation<Void, Never>?
 
   func respond(_ path: String, status: Int = 200, json: String = "{}", headers: [String: String] = [:]) {
@@ -434,10 +443,14 @@ actor SessionRefreshURLProtocolStub {
     responses["/api/v1" + path] = (200, data, headers)
   }
 
-  func holdNext(_ path: String) { heldPath = "/api/v1" + path }
+  func holdNext(_ path: String, method: String? = nil) {
+    heldPath = "/api/v1" + path
+    heldMethod = method
+  }
 
   func resumeHeld() {
     heldPath = nil
+    heldMethod = nil
     release?.resume()
     release = nil
   }
@@ -585,7 +598,7 @@ actor SessionRefreshURLProtocolStub {
       }
     }
     if let (code, body, headers) = responses[url.path] {
-      if heldPath == url.path {
+      if heldPath == url.path, heldMethod == nil || heldMethod == request.httpMethod {
         heldPath = nil
         await withCheckedContinuation { release = $0 }
       }

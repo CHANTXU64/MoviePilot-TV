@@ -286,6 +286,7 @@ final class SessionManager: ObservableObject {
     var state = session
     state.ownership.pending = true
     state.ownership.credentialRejected = true
+    state.backendVersion = state.backendVersion.pending
     // 撤销原凭据的认领资格，已经绑定目标账号的迁入保留到下次核实。
     state.ownership.migrationSource = nil
     publishSession {

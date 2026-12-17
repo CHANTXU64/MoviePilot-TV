@@ -1,6 +1,20 @@
 import Combine
 import Foundation
 
+/// 弹窗可能晚于详情请求完成才创建。记录和读取时的凭据必须一起传递。
+struct SubscriptionEditorRequest: Identifiable {
+  let subscribe: Subscribe
+  let origin: SubscriptionWriteTarget.Origin
+  let isNewSubscription: Bool
+  var id: Int? { subscribe.id }
+
+  init(subscribe: Subscribe, origin: SubscriptionWriteTarget.Origin, isNewSubscription: Bool = false) {
+    self.subscribe = subscribe
+    self.origin = origin
+    self.isNewSubscription = isNewSubscription && subscribe.id == nil
+  }
+}
+
 @MainActor
 class SubscribeSheetViewModel: ObservableObject {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
@@ -241,15 +255,10 @@ class SubscribeSheetViewModel: ObservableObject {
     SubscribeRuleChoices.savePaths(from: directories)
   }
 
-  init(
-    subscribe: Subscribe,
-    isNewSubscription: Bool = false,
-    apiService: APIService,
-    origin: SubscriptionWriteTarget.Origin? = nil
-  ) {
-    self.subscribe = subscribe
-    self.baseline = (subscribe, origin ?? apiService.subscriptionOrigin)
-    self.isNewSubscription = isNewSubscription && subscribe.id == nil
+  init(request: SubscriptionEditorRequest, apiService: APIService) {
+    self.subscribe = request.subscribe
+    self.baseline = (request.subscribe, request.origin)
+    self.isNewSubscription = request.isNewSubscription
     self.apiService = apiService
     self.owner = apiService.sessionScope
     ruleAccessObservation = apiService.ruleAccessChanges.sink { [weak self] _ in
@@ -587,8 +596,10 @@ class SubscribeSheetViewModel: ObservableObject {
         return false
       }
     }
-    guard currentCreatedSubscriptionReceipt()?.id == id else { throw OwnershipUnconfirmed.pending }
-    let pauseResult = try await apiService.updateSubscriptionStatus(id: id, state: "S")
+    guard let claimed = currentCreatedSubscriptionReceipt(), claimed.id == id else { throw OwnershipUnconfirmed.pending }
+    let pauseResult = try await apiService.withCheckedSubscriptionStep(credential: claimed.credentialID) {
+      try await apiService.updateSubscriptionStatus(id: id, state: "S")
+    }
     guard pauseResult.success else {
       canRetryLoad = true
       loadErrorMessage =
@@ -900,7 +911,9 @@ class SubscribeSheetViewModel: ObservableObject {
       // 核对时服务器可能已经返回运行状态，不能再发一次启用。
       if ownsCreatedSubscription, !hasResumedCreatedSubscription {
         do {
-          let result = try await apiService.updateSubscriptionStatus(id: id, state: "R")
+          let result = try await apiService.withCheckedSubscriptionStep(credential: credential) {
+            try await apiService.updateSubscriptionStatus(id: id, state: "R")
+          }
           try apiService.validateSessionSnapshot(snapshot)
           guard result.success else {
             saveIssue = .failure(MediaIdentifier.normalizedString(result.message) ?? activationFailureMessage)
@@ -928,7 +941,9 @@ class SubscribeSheetViewModel: ObservableObject {
         let submitted = try await SessionOperation.$isBackground.withValue(
           ownsCreatedSubscription || SessionOperation.isBackground
         ) {
-          try await apiService.searchSubscription(id: id)
+          try await apiService.withCheckedSubscriptionStep(credential: credential) {
+            try await apiService.searchSubscription(id: id)
+          }
         }
         try apiService.validateSessionSnapshot(snapshot)
         if !submitted {
@@ -1020,11 +1035,11 @@ class SubscribeSheetViewModel: ObservableObject {
       } else if currentCreatedSubscriptionReceipt() == nil {
         try await revalidatePreparedReceipt(from: apiService.sessionSnapshot())
       }
-      guard try await apiService.deleteSubscription(id: receipt.id),
-        currentCreatedSubscriptionReceipt()?.id == receipt.id
-      else {
-        return
+      guard let checked = currentCreatedSubscriptionReceipt(), checked.id == receipt.id else { return }
+      let deleted = try await apiService.withCheckedSubscriptionStep(credential: checked.credentialID) {
+        try await apiService.deleteSubscription(id: checked.id)
       }
+      guard deleted, currentCreatedSubscriptionReceipt()?.id == receipt.id else { return }
       createdSubscriptionReceipt = nil
       NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
     } catch is CancellationError {

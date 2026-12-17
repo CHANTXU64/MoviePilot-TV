@@ -6,8 +6,7 @@ class SubscriptionHandler: ObservableObject {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  @Published var sheetSubscribe: Subscribe?
-  @Published var sheetIsNewSubscription = false
+  @Published var editorRequest: SubscriptionEditorRequest?
   @Published var tvSubscribeRequest: SubscribeSeasonRequest?
   /// 打开另一个分享时清掉上一个分享的复用失败提示，免得新面板一打开就显示别人的错误。
   @Published var forkSheetRequest: SubscribeShare? {
@@ -134,9 +133,8 @@ class SubscriptionHandler: ObservableObject {
             )
           } else {
             guard apiService.isSessionUnchanged(from: snapshot) else { return }
-            // For directly subscribable non-TV media, show edit sheet
-            self.sheetIsNewSubscription = true
-            self.sheetSubscribe = mediaInfoToSubscribeRequest(item)
+            editorRequest = SubscriptionEditorRequest(
+              subscribe: mediaInfoToSubscribeRequest(item), origin: apiService.subscriptionOrigin, isNewSubscription: true)
           }
         } catch is CancellationError {
           return
@@ -184,7 +182,7 @@ class SubscriptionHandler: ObservableObject {
 
   func cancelPresentation() {
     dismissUnsubscribeConfirmation()
-    sheetSubscribe = nil
+    editorRequest = nil
     tvSubscribeRequest = nil
     forkSheetRequest = nil
     activeForkOperation?.dismissed = true
@@ -285,7 +283,9 @@ class SubscriptionHandler: ObservableObject {
           throw CancellationError()
         }
       }
+      let origin = apiService.subscriptionOrigin
       let subscription = try await apiService.fetchSubscription(id: subId)
+      try apiService.validateSessionSnapshot(origin.snapshot)
       // GET 完成后，有收据的请求必须是仍未退休的当前操作，否则视为迟到的旧请求丢弃结果。
       if let receiptForThisRequest {
         guard let currentReceipt = pendingForkReceipt,
@@ -298,8 +298,7 @@ class SubscriptionHandler: ObservableObject {
         // 编辑器成功打开后操作完成；再次点击同一分享是新的合法 Fork。
         pendingForkReceipt = nil
       }
-      sheetIsNewSubscription = false
-      self.sheetSubscribe = subscription
+      editorRequest = SubscriptionEditorRequest(subscribe: subscription, origin: origin)
     } catch is CancellationError {
       // 迟到、退休或取消的请求直接终止，不影响当前收据。
       return

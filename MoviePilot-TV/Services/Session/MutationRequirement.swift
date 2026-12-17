@@ -2,6 +2,7 @@ import Foundation
 
 nonisolated struct VerifiedMutation: Sendable {
   let snapshot: APIServiceSessionSnapshot
+  let credentialID: UUID
   let version: BackendVersion
   let requirement: MutationRequirement
 }

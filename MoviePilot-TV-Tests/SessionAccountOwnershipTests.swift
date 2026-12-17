@@ -1710,6 +1710,121 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertTrue(calls.isEmpty)
   }
 
+  func testHistoryFingerprintFromBeforeRenewalCannotAuthorizeDeleteOrReorganize() async throws {
+    enum Action { case delete, aiRedo, manual }
+    for operation in [Action.delete, .aiRedo, .manual] {
+      let manager = try await login()
+      let api = manager.current
+      let credential = api.session.credentialID
+      await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.3.5","AI_AGENT_ENABLE":true}"#)
+      _ = try await api.fetchSettings()
+      let model = TransferHistoryViewModel(apiService: api)
+      let snapshot = model.captureMutationSession()
+      let row = #"{"id":10,"title":"原记录","type":"电影","status":true}"#
+      let item = try JSONDecoder().decode(TransferHistory.self, from: Data(row.utf8))
+      model.items = [item]
+      let manual = ReorganizeViewModel(logIds: [item.id], fileItem: nil, validateBeforeSubmit: {
+        try await model.validateBeforeReorganize(items: [item], sourceSession: snapshot)
+      }, sourceSession: snapshot, apiService: api)
+      await stub.respond("/history/transfer", json: #"{"list":[\#(row)],"total":1}"#)
+      await stub.holdNext("/history/transfer")
+      let action = Task {
+        switch operation {
+        case .aiRedo:
+          await model.triggerAiRedo(for: item, sourceSession: snapshot)
+        case .delete:
+          await model.deleteHistory(item: item, deleteSource: true, deleteDest: true, sourceSession: snapshot)
+        case .manual:
+          let submitted = await manual.submit(background: false)
+          XCTAssertFalse(submitted)
+        }
+      }
+      await stub.waitForRequest(path: "/api/v1/history/transfer")
+      _ = try await manager.reloginStoredSession()
+      XCTAssertTrue(manager.current === api && api.session.canMaintainAccount)
+      XCTAssertNotEqual(api.session.credentialID, credential)
+      await stub.respond("/history/transfer", json: #"{"list":[],"total":0}"#)
+      await stub.resumeHeld()
+      await action.value
+      let deadline = ContinuousClock.now + .seconds(3)
+      while model.isMutatingHistory && ContinuousClock.now < deadline { await Task.yield() }
+      XCTAssertFalse(model.isMutatingHistory)
+      let calls = await stub.calls(under: "/history/transfer")
+      XCTAssertEqual(calls, ["GET /api/v1/history/transfer"])
+      let transfers = await stub.calls(under: "/transfer/manual")
+      XCTAssertTrue(transfers.isEmpty)
+      XCTAssertTrue((model.mutationRetryMessage ?? model.errorMessage ?? manual.errorMessage ?? "").contains("凭据"))
+    }
+  }
+
+  func testBatchDeleteKeepsSentReceiptAndStopsRemainingItemsAfterVerifiedRenewal() async throws {
+    let manager = try await login()
+    let model = TransferHistoryViewModel(apiService: manager.current)
+    let rows = #"[{"id":10,"title":"A","type":"电影","status":true},{"id":11,"title":"B","type":"电影","status":true}]"#
+    await stub.respond("/system/setting/public/Storages", json: #"{"value":[]}"#)
+    await stub.respond("/history/transfer", json: #"{"list":\#(rows),"total":2}"#)
+    await model.refresh()
+    model.selectAll()
+    XCTAssertEqual(model.selectedIds, [10, 11])
+    await stub.respond("/history/transfer", json: #"{"success":true,"list":\#(rows),"total":2}"#)
+    await stub.holdNext("/history/transfer", method: "DELETE")
+    model.deleteSelected(items: model.selectedItemsSnapshot(), deleteSource: true, deleteDest: true,
+      sourceSession: model.captureMutationSession())
+    await stub.waitForRequest(path: "/api/v1/history/transfer", count: 3)
+    _ = try await manager.reloginStoredSession()
+    XCTAssertTrue(manager.session.canMaintainAccount)
+    await stub.resumeHeld()
+    let deadline = ContinuousClock.now + .seconds(3)
+    while model.isDeleting && ContinuousClock.now < deadline { await Task.yield() }
+    XCTAssertFalse(model.isDeleting)
+    let calls = await stub.calls(under: "/history/transfer")
+    XCTAssertEqual(calls, ["GET /api/v1/history/transfer", "GET /api/v1/history/transfer", "DELETE /api/v1/history/transfer"])
+    XCTAssertEqual(model.items.map(\.id), [11])
+    XCTAssertEqual(model.selectedIds, [11])
+    XCTAssertTrue(model.errorMessage?.contains("已停止删除剩余记录") == true)
+  }
+
+  func testForkEditorRechecksDetailsLoadedBeforeRenewal() async throws {
+    try await checkForkEditor(replaced: true)
+    try await checkForkEditor(replaced: false)
+  }
+
+  private func checkForkEditor(replaced: Bool) async throws {
+    let manager = try await login()
+    let api = manager.current
+    let handler = SubscriptionHandler(apiService: api)
+    let share = try JSONDecoder().decode(SubscribeShare.self, from: Data(
+      #"{"id":88,"subscribe_id":88,"share_title":"分享","share_user":"tester","name":"分享","type":"电影","tmdbid":88}"#.utf8))
+    await stub.respond("/subscribe/fork", json: #"{"success":true,"data":{"id":901}}"#)
+    let created = await handler.fork(share: share)
+    let id = try XCTUnwrap(created)
+    await stub.respond("/subscribe/901", json: #"{"id":901,"name":"原记录","type":"电影","tmdbid":88}"#)
+    await stub.holdNext("/subscribe/901")
+    let open = Task { await handler.fetchSubscriptionAndShowEditor(subId: id) }
+    await stub.waitForRequest(path: "/api/v1/subscribe/901")
+    _ = try await manager.reloginStoredSession()
+    if replaced {
+      await stub.respond("/subscribe/901", json: #"{"id":901,"name":"新记录","type":"电影","tmdbid":99}"#)
+    }
+    await stub.respond("/subscribe", json: #"{"success":true}"#)
+    await stub.respond("/subscribe/search/901", json: #"{"success":true}"#)
+    await stub.resumeHeld()
+    await open.value
+    let request = try XCTUnwrap(handler.editorRequest)
+    let editor = SubscribeSheetViewModel(request: request, apiService: api)
+    XCTAssertEqual(editor.subscribe.tmdbid, 88)
+    let saved = await editor.save()
+    XCTAssertEqual(saved, !replaced)
+    if replaced {
+      XCTAssertTrue(editor.errorMessage?.contains("订阅已变化") == true)
+    } else {
+      XCTAssertNil(editor.errorMessage)
+    }
+    let calls = await stub.calls(under: "/subscribe")
+    let opening = ["POST /api/v1/subscribe/fork", "GET /api/v1/subscribe/901", "GET /api/v1/subscribe/901"]
+    XCTAssertEqual(calls, replaced ? opening : opening + ["PUT /api/v1/subscribe", "POST /api/v1/subscribe/search/901"])
+  }
+
   func testHistoryDeletionChecksFingerprintAfterOwnerVerification() async throws {
     let manager = try await pending()
     let model = TransferHistoryViewModel(apiService: manager.current)
@@ -1957,6 +2072,53 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertTrue(restored.session.ownership.pending)
     let sent = await count("/subscribe/12")
     XCTAssertEqual(sent, 0)
+  }
+
+  func testRejectedCredentialLosesReadScopeWithoutFlashingListsOnSuccessfulRecovery() async throws {
+    for fail in [false, true] {
+      let manager = try await login()
+      let api = manager.current
+      api.authenticationRetryDelaysForTesting = []
+      await stub.respond("/download/clients", json: #"[{"name":"A","type":"qbittorrent"}]"#)
+      await stub.respond("/download", json: #"[{"hash":"other","username":"another","name":"任务","state":"downloading","progress":10}]"#)
+      await stub.respond("/rule/custom", json: #"{"rules":[{"id":"keep","name":"高清"}]}"#)
+      let downloads = DownloadTaskViewModel(apiService: api)
+      await downloads.initialLoad()
+      let settings = SystemViewModel(apiService: api)
+      await settings.loadCustomFilterRules()
+      XCTAssertEqual(downloads.downloads.first?.hash, "other")
+      XCTAssertEqual(settings.customFilterRules.map(\.id), ["keep"])
+      await stub.respond("/dashboard/storage", status: 401)
+      await stub.respond("/user/current", status: 401, json: #"{"detail":"token校验不通过"}"#)
+      if fail { await stub.respond("/login/access-token", status: 503) }
+      await stub.setHoldLoginResponses(true)
+      let action = Task { try await api.fetchStorage() }
+      await stub.waitForRequest(path: "/api/v1/login/access-token", count: 2)
+      XCTAssertEqual(api.session.ownership.credentialRejected, true)
+      XCTAssertNil(api.backendVersion.confirmed)
+      XCTAssertNil(api.backendVersion.lastConfirmedForCredential)
+      XCTAssertEqual(api.accessPolicy.downloads, .own)
+      XCTAssertEqual(api.accessPolicy.ruleAccess, .pendingVersion)
+      XCTAssertEqual(api.accessPolicy.searchSiteSource, .unverifiedSite)
+      XCTAssertEqual(downloads.downloads.first?.hash, "other")
+      XCTAssertEqual(settings.customFilterRules.map(\.id), ["keep"])
+      await stub.releaseLoginResponses()
+      _ = await action.result
+      XCTAssertTrue(manager.current === api)
+      if fail {
+        XCTAssertEqual(api.backendVersion, BackendVersion("v3.3.5").pending)
+        XCTAssertFalse(api.session.canMaintainAccount)
+        XCTAssertTrue(downloads.downloads.isEmpty)
+        XCTAssertTrue(settings.customFilterRules.isEmpty)
+      } else {
+        XCTAssertEqual(api.backendVersion, BackendVersion("v3.3.5"))
+        XCTAssertTrue(api.session.canMaintainAccount)
+        XCTAssertEqual(downloads.downloads.first?.hash, "other")
+        XCTAssertEqual(settings.customFilterRules.map(\.id), ["keep"])
+      }
+      let reads = await count("/download")
+      XCTAssertEqual(reads, 1)
+    }
   }
 
   func testSentMutationDeliversItsReceiptDuringCredentialRejectionWithoutRestoringCookies() async throws {
@@ -2276,7 +2438,8 @@ final class SessionAccountOwnershipTests: XCTestCase {
         XCTAssertTrue(message.contains("订阅已变化"))
       }
     }
-    let editor = SubscribeSheetViewModel(subscribe: row, apiService: manager.current, origin: list.subscriptionOrigin)
+    let editor = SubscribeSheetViewModel(
+      request: SubscriptionEditorRequest(subscribe: row, origin: list.subscriptionOrigin), apiService: manager.current)
     editor.subscribe.include = "2160p"
     let saved = await editor.save()
     XCTAssertFalse(saved)

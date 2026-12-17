@@ -44,13 +44,13 @@ final class ForkOperationOwnerTests: XCTestCase {
       let secondId = await handler.fork(share: try ForkOperationOwnerFixtures.share(id: 99))
       XCTAssertEqual(secondId, 7002)
       await handler.fetchSubscriptionAndShowEditor(subId: 7002)
-      XCTAssertEqual(handler.sheetSubscribe?.id, 7002)
+      XCTAssertEqual(handler.editorRequest?.subscribe.id, 7002)
 
       await gateA.open()
       try await forkOperationOwnerWaitUntil("慢的 A Fork 返回") { lateFork.isSettled }
 
       XCTAssertNil(lateFork.value, "晚到的 A 成功结果不得发布")
-      XCTAssertEqual(handler.sheetSubscribe?.id, 7002, "A 晚到不得覆盖已呈现的 B 编辑器")
+      XCTAssertEqual(handler.editorRequest?.subscribe.id, 7002, "A 晚到不得覆盖已呈现的 B 编辑器")
       let fetch7001 = await ForkOperationOwnerURLProtocol.stub.requestCount(
         method: "GET", path: "/api/v1/subscribe/7001")
       let fetch7002 = await ForkOperationOwnerURLProtocol.stub.requestCount(
@@ -207,7 +207,7 @@ final class ForkOperationOwnerTests: XCTestCase {
       // 编辑器 GET 失败：收据保留，通知一次。
       await ForkOperationOwnerURLProtocol.stub.setSubscribeFailure(id: 7001)
       await handler.fetchSubscriptionAndShowEditor(subId: 7001)
-      XCTAssertNil(handler.sheetSubscribe)
+      XCTAssertNil(handler.editorRequest)
       XCTAssertEqual(handler.notificationSerial, 1)
 
       // 同一分享再次点击：不再 POST，直接重试 GET。
@@ -218,7 +218,7 @@ final class ForkOperationOwnerTests: XCTestCase {
 
       await ForkOperationOwnerURLProtocol.stub.clearSubscribeFailure()
       await handler.fetchSubscriptionAndShowEditor(subId: 7001)
-      XCTAssertEqual(handler.sheetSubscribe?.id, 7001)
+      XCTAssertEqual(handler.editorRequest?.subscribe.id, 7001)
 
       // 编辑器成功打开后收据清除，再次点击同一分享是新的合法 Fork。
       let secondId = await handler.fork(share: share)
@@ -241,13 +241,13 @@ final class ForkOperationOwnerTests: XCTestCase {
       XCTAssertEqual(firstId, 7001)
       await ForkOperationOwnerURLProtocol.stub.setSubscribeFailure(id: 7001)
       await handler.fetchSubscriptionAndShowEditor(subId: 7001)
-      XCTAssertNil(handler.sheetSubscribe)
+      XCTAssertNil(handler.editorRequest)
 
       // 不同分享开始新操作：替换旧收据并重新 POST。
       let secondId = await handler.fork(share: try ForkOperationOwnerFixtures.share(id: 99))
       XCTAssertEqual(secondId, 7002)
       await handler.fetchSubscriptionAndShowEditor(subId: 7002)
-      XCTAssertEqual(handler.sheetSubscribe?.id, 7002)
+      XCTAssertEqual(handler.editorRequest?.subscribe.id, 7002)
 
       let get7001 = await ForkOperationOwnerURLProtocol.stub.requestCount(
         method: "GET", path: "/api/v1/subscribe/7001")

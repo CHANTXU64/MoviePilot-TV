@@ -57,7 +57,7 @@ class DownloadTaskViewModel: ObservableObject {
       loadedClient = ""
       downloadsPermissionDenied = false
       downloadsLoadFailedClient = nil
-      if isPresentationActive && hasLoadedClients {
+      if isPresentationActive && hasLoadedClients && self.apiService.session.ownership.credentialRejected != true {
         Task { [weak self] in await self?.loadDownloads() }
       }
     }
