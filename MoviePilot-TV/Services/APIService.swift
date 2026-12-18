@@ -286,8 +286,8 @@ nonisolated enum MediaServerImageThumbnail {
   /// 后端 `maxWidth` 的校验区间上限。
   static let maximumWidth = 2048
 
-  static func supports(backendVersion: String?) -> Bool {
-    BackendVersionGate.isAvailableForReading(since: minimumBackendVersion, backendVersion: backendVersion)
+  static func supports(backendVersion: BackendVersion) -> Bool {
+    BackendVersionGate.isAvailableForReading(since: minimumBackendVersion, version: backendVersion)
   }
 }
 
@@ -303,6 +303,7 @@ class APIService: ObservableObject {
       guard changed || oldValue.ownership.credentialRejected == true else { return }
       // 先让受影响的缓存失效，再通知页面重读。版本号相同但确认状态变化也可能改变权限范围。
       if changed {
+        mediaServerThumbnailSupported = MediaServerImageThumbnail.supports(backendVersion: backendVersion)
         let old = AccessPolicy(user: oldValue.currentUser, version: oldValue.backendVersion)
         activeSessionScope?.backendChanged(from: oldValue.backendVersion, to: backendVersion,
           siteSourceChanged: old.searchSiteSource != accessPolicy.searchSiteSource)
@@ -417,8 +418,7 @@ class APIService: ObservableObject {
         }
         self.useImageCache = false
       }
-      mediaServerThumbnailSupported = MediaServerImageThumbnail.supports(
-        backendVersion: settings?.BACKEND_VERSION)
+      mediaServerThumbnailSupported = MediaServerImageThumbnail.supports(backendVersion: backendVersion)
     }
   }
   @Published var useImageCache: Bool = false
@@ -514,9 +514,9 @@ class APIService: ObservableObject {
     runtime = APIServiceSessionRuntime(
       identifier: state.imageNamespace, baseURL: state.baseURL, configuration: self.sessionConfiguration)
     runtime.imageDownloader.service = self
+    mediaServerThumbnailSupported = MediaServerImageThumbnail.supports(backendVersion: state.backendVersion)
     if case .provisional(let version, _) = state.backendVersion {
       settings = GlobalSettings(BACKEND_VERSION: version.description)
-      mediaServerThumbnailSupported = MediaServerImageThumbnail.supports(backendVersion: version.description)
     }
     if state.ownership.credentialRejected == true {
       runtime.cookieVault.revoke()

@@ -2316,7 +2316,7 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
       }
       let keywords = uniqueStrings(mediaSearch ? config.resourceMediaIDs : config.resourceQueries)
       let settings = try await service.fetchSettings()
-      guard ResourceSearchQuery.supportsPaging(backendVersion: settings.BACKEND_VERSION) else {
+      guard ResourceSearchQuery.supportsPaging(backendVersion: BackendVersion(settings.BACKEND_VERSION)) else {
         throw XCTSkip("TV uses legacy search on backend \(settings.BACKEND_VERSION ?? "unknown").")
       }
       print("Manual paging backend=\(settings.BACKEND_VERSION ?? "unknown"), entry=\(label)")

@@ -94,12 +94,12 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
 
   /// 区块入口只看后端版本和媒体类型；有没有豆瓣条目由解析决定。
   func testCanLoadRequiresVersionAndSupportedMediaType() {
-    XCTAssertTrue(DoubanDiscussionAvailability.canLoad(mediaType: "电影", backendVersion: "v3.2.1"))
-    XCTAssertTrue(DoubanDiscussionAvailability.canLoad(mediaType: "电视剧", backendVersion: "v3.3.0"))
-    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: "电影", backendVersion: "v3.2.0"))
-    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: "电影", backendVersion: nil))
-    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: "音乐", backendVersion: "v3.2.1"))
-    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: nil, backendVersion: "v3.2.1"))
+    XCTAssertTrue(DoubanDiscussionAvailability.canLoad(mediaType: "电影", backendVersion: BackendVersion("v3.2.1")))
+    XCTAssertTrue(DoubanDiscussionAvailability.canLoad(mediaType: "电视剧", backendVersion: BackendVersion("v3.3.0")))
+    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: "电影", backendVersion: BackendVersion("v3.2.0")))
+    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: "电影", backendVersion: BackendVersion(nil)))
+    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: "音乐", backendVersion: BackendVersion("v3.2.1")))
+    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: nil, backendVersion: BackendVersion("v3.2.1")))
   }
 
   // MARK: - 解析顺序

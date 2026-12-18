@@ -102,7 +102,7 @@ struct SystemView: View {
     canConfigureSubscriptions
       && EpisodeTrialAvailability.isAvailable(
         canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-        backendVersion: apiService.settings?.BACKEND_VERSION)
+        backendVersion: apiService.backendVersion)
   }
 
   private var selectedLogRecordBinding: Binding<LogRecord?> {
@@ -533,7 +533,7 @@ struct SystemView: View {
           .focused($focusedItem, equals: .preloadTMDBDetails)
 
           if DoubanDiscussionAvailability.supports(
-            backendVersion: apiService.settings?.BACKEND_VERSION)
+            backendVersion: apiService.backendVersion)
           {
             Toggle(
               "豆瓣短评与影评",
@@ -1417,7 +1417,7 @@ struct SystemView: View {
 
   private var playbackSummary: String {
     guard viewModel.backendSupportsInAppPlayback else {
-      return apiService.settings?.BACKEND_VERSION == nil
+      return apiService.backendVersion.readable == nil
         ? "未读取到后端版本" : "需要 \(InAppPlaybackAvailability.minimumBackendVersion)"
     }
     return viewModel.inAppPlaybackEnabled ? "已开启" : "已关闭"

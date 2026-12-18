@@ -85,8 +85,8 @@ struct AccessPolicy {
   }
 
   func searchSiteRange(for sites: [Site]) -> SearchSiteScope.Range {
-    // SiteOption 仅含 id、name 和 is_active。既要有权限，也要能从本次响应确认
-    // 返回了完整配置。一次空结果无法证明所有站点都已删除。
+    // SiteOption 仅含 id、name 和 is_active。v3.3.5 起的精简列表无法确认完整配置，
+    // 因此一次空结果无法证明所有站点都已删除。更早的 /site/ 要求管理权限并返回完整配置，空列表表示没有站点。
     let hasConfiguration = sites.contains {
       $0.is_active?.value == false || $0.domain != nil || $0.url != nil
     }

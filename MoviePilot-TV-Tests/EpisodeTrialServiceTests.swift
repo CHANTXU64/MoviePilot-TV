@@ -3081,13 +3081,13 @@ final class EpisodeTrialServiceTests: XCTestCase {
   // MARK: - 版本门槛
 
   func testVersionGateFollowsNewBehaviorPolarity() {
-    XCTAssertFalse(EpisodeTrialAvailability.supports(backendVersion: nil))
-    XCTAssertFalse(EpisodeTrialAvailability.supports(backendVersion: "v3.2.9"))
-    XCTAssertFalse(EpisodeTrialAvailability.supports(backendVersion: "unknown"))
-    XCTAssertTrue(EpisodeTrialAvailability.supports(backendVersion: "v3.2.10"))
-    XCTAssertTrue(EpisodeTrialAvailability.supports(backendVersion: "v3.2.10-1"))
-    XCTAssertTrue(EpisodeTrialAvailability.supports(backendVersion: "v3.3.0"))
-    XCTAssertFalse(EpisodeTrialAvailability.isAvailable(canRequestSuperUserEndpoints: false, backendVersion: "v3.3.0"))
+    XCTAssertFalse(EpisodeTrialAvailability.supports(backendVersion: BackendVersion(nil)))
+    XCTAssertFalse(EpisodeTrialAvailability.supports(backendVersion: BackendVersion("v3.2.9")))
+    XCTAssertFalse(EpisodeTrialAvailability.supports(backendVersion: BackendVersion("unknown")))
+    XCTAssertTrue(EpisodeTrialAvailability.supports(backendVersion: BackendVersion("v3.2.10")))
+    XCTAssertTrue(EpisodeTrialAvailability.supports(backendVersion: BackendVersion("v3.2.10-1")))
+    XCTAssertTrue(EpisodeTrialAvailability.supports(backendVersion: BackendVersion("v3.3.0")))
+    XCTAssertFalse(EpisodeTrialAvailability.isAvailable(canRequestSuperUserEndpoints: false, backendVersion: BackendVersion("v3.3.0")))
   }
 
   func testUnsupportedBackendNeverTouchesServer() async throws {

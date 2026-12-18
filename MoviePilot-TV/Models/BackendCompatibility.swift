@@ -117,8 +117,8 @@ nonisolated enum BackendVersion: Equatable, Sendable {
 /// 起始版本登记在各自的使用处。已知缺陷版本门禁按缺陷区间判断，不走这里（见 `BackendCapability`）。
 nonisolated enum BackendVersionGate {
   /// 入口和普通读取只比较可用的版本号，包含待核实的历史值。缺失或无法解析时不开放。
-  static func isAvailableForReading(since minimum: String, backendVersion: String?) -> Bool {
-    MoviePilotVersion(backendVersion)?.isAtLeast(minimum) == true
+  static func isAvailableForReading(since minimum: String, version: BackendVersion) -> Bool {
+    version.supportsReading(minimum)
   }
 
   /// 需要本轮确认的能力不能用历史值开放，即使它能解析且达到最低版本。

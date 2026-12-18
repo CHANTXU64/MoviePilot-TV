@@ -562,12 +562,12 @@ class HomeViewModel: ObservableObject {
     Self.inAppPlaybackItemID(
       item, server: server, playableServers: inAppPlayableServers,
       canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-      backendVersion: apiService.settings?.BACKEND_VERSION)
+      backendVersion: apiService.backendVersion)
   }
 
   static func inAppPlaybackItemID(
     _ item: MediaServerPlayItem, server: String, playableServers: Set<String>,
-    canRequestSuperUserEndpoints: Bool, backendVersion: String?
+    canRequestSuperUserEndpoints: Bool, backendVersion: BackendVersion
   ) -> String? {
     guard playableServers.contains(server),
       InAppPlaybackAvailability.offers(
@@ -605,7 +605,7 @@ class HomeViewModel: ObservableObject {
           let id = Self.inAppPlaybackItemID(
             item, server: server, playableServers: playableServers,
             canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-            backendVersion: apiService.settings?.BACKEND_VERSION)
+            backendVersion: apiService.backendVersion)
         else { continue }
         byID[id] = item
       }
@@ -955,7 +955,7 @@ class HomeViewModel: ObservableObject {
     Self.inAppPlaybackItemID(
       item, server: server, playableServers: inAppPlayableServers,
       canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-      backendVersion: apiService.settings?.BACKEND_VERSION
+      backendVersion: apiService.backendVersion
     ).flatMap { libraryLinks[Self.itemKey(server: server, itemID: $0)]?.link }
   }
 

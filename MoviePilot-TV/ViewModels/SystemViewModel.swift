@@ -227,7 +227,7 @@ class SystemViewModel: ObservableObject {
 
   /// 后端版本是否支持应用内播放。
   var backendSupportsInAppPlayback: Bool {
-    InAppPlaybackAvailability.supports(backendVersion: apiService.settings?.BACKEND_VERSION)
+    InAppPlaybackAvailability.supports(backendVersion: apiService.backendVersion)
   }
 
   /// 「播放」设置页的行。
@@ -244,12 +244,12 @@ class SystemViewModel: ObservableObject {
 
   var playbackSettingRows: [PlaybackSettingRow] {
     Self.playbackSettingRows(
-      backendVersion: apiService.settings?.BACKEND_VERSION, inAppPlaybackEnabled: inAppPlaybackEnabled)
+      backendVersion: apiService.backendVersion, inAppPlaybackEnabled: inAppPlaybackEnabled)
   }
 
   /// 后端低于 v3.2.6 时只有版本说明，开关打不开；开关关着时，「1080p 上采样」「无损环绕声」都不显示
   /// ——它们都只作用于应用内播放器，功能没启用时摆出来没有意义。
-  static func playbackSettingRows(backendVersion: String?, inAppPlaybackEnabled: Bool) -> [PlaybackSettingRow] {
+  static func playbackSettingRows(backendVersion: BackendVersion, inAppPlaybackEnabled: Bool) -> [PlaybackSettingRow] {
     guard InAppPlaybackAvailability.supports(backendVersion: backendVersion) else { return [.versionRequirement] }
     guard inAppPlaybackEnabled else { return [.inAppPlayback] }
     return [

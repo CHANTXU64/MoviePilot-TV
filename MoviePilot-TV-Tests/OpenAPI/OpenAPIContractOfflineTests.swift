@@ -1564,7 +1564,7 @@ final class OpenAPIContractCatalogIntegrityTests: XCTestCase {
         .filter(isTorrentResourceStream)
       for operation in search {
         XCTAssertEqual(operation.parameters.contains { $0.name == "manual_paging" },
-          ResourceSearchQuery.supportsPaging(backendVersion: version))
+          ResourceSearchQuery.supportsPaging(backendVersion: BackendVersion(version)))
       }
     }
   }

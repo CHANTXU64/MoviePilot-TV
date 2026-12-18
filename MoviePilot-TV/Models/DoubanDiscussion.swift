@@ -275,8 +275,8 @@ nonisolated enum DoubanDiscussionAvailability {
   /// 焦点落到已加载列表的最后几张卡之内时加载下一页；一屏约显示 3 张卡。
   static let loadMoreThreshold = 4
 
-  static func supports(backendVersion: String?) -> Bool {
-    BackendVersionGate.isAvailableForReading(since: minimumBackendVersion, backendVersion: backendVersion)
+  static func supports(backendVersion: BackendVersion) -> Bool {
+    BackendVersionGate.isAvailableForReading(since: minimumBackendVersion, version: backendVersion)
   }
 
   /// 与媒体身份的来源 ID 判据一致：空白与 `"0"` 都按缺失处理，不发请求。
@@ -293,7 +293,7 @@ nonisolated enum DoubanDiscussionAvailability {
 
   /// 新区块入口：后端版本支持评论接口、媒体类型能解析。是否真的显示还要看能不能解析出豆瓣条目
   /// （详情自带 → IMDb 直查 → 名称识别），解析不到就整块不显示。
-  static func canLoad(mediaType: String?, backendVersion: String?) -> Bool {
+  static func canLoad(mediaType: String?, backendVersion: BackendVersion) -> Bool {
     supports(backendVersion: backendVersion) && normalizedMediaType(mediaType) != nil
   }
 

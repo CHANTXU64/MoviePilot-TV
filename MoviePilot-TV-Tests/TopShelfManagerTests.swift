@@ -1191,8 +1191,7 @@ final class TopShelfManagerTests: XCTestCase {
     manager.start(refreshImmediately: false)
     XCTAssertFalse(manager.isAvailableForCurrentBackend)
 
-    // @Published 在 willSet 阶段发值，回调里 apiService.settings 还是旧值；
-    // 必须直接用新设置判断，否则 v2→v3 会提前返回，货架入口一直隐藏。
+    // APIService 的版本变化流必须先更新入口状态，不能等其他设置变更后才重算。
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     XCTAssertTrue(manager.isAvailableForCurrentBackend)
 

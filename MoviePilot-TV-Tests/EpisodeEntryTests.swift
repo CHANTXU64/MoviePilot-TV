@@ -133,11 +133,11 @@ final class EpisodeEntryTests: XCTestCase {
 
   func testUnsupportedReasonTellsTheUserWhatIsMissing() {
     let reason = EpisodeTrialAvailability.unavailableReason
-    XCTAssertNil(reason(true, "v3.2.10"))
-    XCTAssertEqual(reason(false, "v3.2.10"), "试看需要管理员账号")
-    XCTAssertEqual(reason(true, "v3.2.9"), "试看需要 MoviePilot v3.2.10 或更高版本")
-    XCTAssertEqual(reason(true, nil), "试看需要 MoviePilot v3.2.10 或更高版本", "读不出版本按不支持")
-    XCTAssertEqual(reason(false, nil), EpisodeTrialAvailability.requirementMessage)
+    XCTAssertNil(reason(true, BackendVersion("v3.2.10")))
+    XCTAssertEqual(reason(false, BackendVersion("v3.2.10")), "试看需要管理员账号")
+    XCTAssertEqual(reason(true, BackendVersion("v3.2.9")), "试看需要 MoviePilot v3.2.10 或更高版本")
+    XCTAssertEqual(reason(true, BackendVersion(nil)), "试看需要 MoviePilot v3.2.10 或更高版本", "读不出版本按不支持")
+    XCTAssertEqual(reason(false, BackendVersion(nil)), EpisodeTrialAvailability.requirementMessage)
   }
 
   func testEndedTrialThatCannotBeRetriedKeepsADisabledRetryButton() {

@@ -16,9 +16,9 @@ extension Notification.Name {
   static let episodeTrialDidBecomeReady = Notification.Name("episodeTrialDidBecomeReady")
   /// 会话登出通知（主动登出或自动重连失败后发送，用于清理会话相关缓存）
   static let sessionDidLogout = Notification.Name("sessionDidLogout")
-  /// 同一会话反复遇到无法明确归类的认证挑战，提示用户前往设置手动刷新凭据
+  /// 同一会话反复遇到无法明确归类的认证挑战，提示用户下次操作时会自动重试
   static let authenticationNeedsAttention = Notification.Name("authenticationNeedsAttention")
-  /// 自动恢复会话被服务器跳转拦截、已停止重试，提示用户检查服务器地址或反向代理后再刷新凭据
+  /// 自动恢复会话被服务器跳转拦截、已停止重试，提示用户检查服务器地址或反向代理，修好后下次操作会自动重试
   static let sessionRecoveryBlocked = Notification.Name("sessionRecoveryBlocked")
   /// 分页连续失败达到上限，交由全局通知提示用户自行重试
   static let paginatorDidReachErrorLimit = Notification.Name("paginatorDidReachErrorLimit")

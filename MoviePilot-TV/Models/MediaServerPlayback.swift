@@ -131,24 +131,24 @@ nonisolated enum InAppPlaybackAvailability {
   /// 默认提供，用户可以在设置里关掉（`PlaybackPreferences.isInAppPlaybackEnabled`）。
   static let minimumBackendVersion = "v3.2.6"
 
-  static func supports(backendVersion: String?) -> Bool {
-    BackendVersionGate.isAvailableForReading(since: minimumBackendVersion, backendVersion: backendVersion)
+  static func supports(backendVersion: BackendVersion) -> Bool {
+    BackendVersionGate.isAvailableForReading(since: minimumBackendVersion, version: backendVersion)
   }
 
   /// 后端支持且用户没在设置里关掉。
-  static func isEnabled(backendVersion: String?, userEnabled: Bool) -> Bool {
+  static func isEnabled(backendVersion: BackendVersion, userEnabled: Bool) -> Bool {
     userEnabled && supports(backendVersion: backendVersion)
   }
 
   static func isEnabledForSession(
-    canRequestSuperUserEndpoints: Bool, backendVersion: String?, userEnabled: Bool
+    canRequestSuperUserEndpoints: Bool, backendVersion: BackendVersion, userEnabled: Bool
   ) -> Bool {
     canRequestSuperUserEndpoints && isEnabled(backendVersion: backendVersion, userEnabled: userEnabled)
   }
 
   /// 只有管理员能读取媒体服务器地址和密钥；支持电影和剧集。
   static func offers(
-    mediaType: String?, canRequestSuperUserEndpoints: Bool, backendVersion: String?,
+    mediaType: String?, canRequestSuperUserEndpoints: Bool, backendVersion: BackendVersion,
     userEnabled: Bool = PlaybackPreferences.isInAppPlaybackEnabled
   ) -> Bool {
     isEnabledForSession(
