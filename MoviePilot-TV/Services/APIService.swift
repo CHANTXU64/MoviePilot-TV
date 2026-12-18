@@ -1163,12 +1163,14 @@ class APIService: ObservableObject {
     }
   }
 
+  private static let permissionDenials: Set<String> = ["用户权限不足", "Insufficient user permissions", "使用者權限不足"]
+
   /// 用户操作收到功能权限 403 时，按切换 Tab 的方式在后台刷新一次权限。原请求照常返回拒绝。
   /// 权限指纹变了由提交点换人；刷新失败不清空现有权限。后台请求不触发，同一实例 30 秒内只刷新一次。
   func refreshPermissionsAfterDenial(messages: [String]) {
     // MP app/api/dependencies/auth.py 和 app/locales 的功能权限拒绝。所有权等其他 403 不刷新。
-    let denials: Set<String> = ["用户权限不足", "Insufficient user permissions", "使用者權限不足"]
-    guard SessionOperation.challengeTrigger == .challenge, messages.contains(where: denials.contains) else { return }
+    guard SessionOperation.challengeTrigger == .challenge,
+      messages.contains(where: Self.permissionDenials.contains) else { return }
     let now = Date()
     if let last = permissionRefreshAfterDenial, now.timeIntervalSince(last) < 30 { return }
     permissionRefreshAfterDenial = now
@@ -3359,7 +3361,8 @@ class APIService: ObservableObject {
   ) async throws -> SearchSiteScope {
     let source = policy.searchSiteSource
     func load(_ endpoint: String) async throws -> [Site] {
-      let data = try await bearerRequest(cachedRead: cachedRead) {
+      // 核验凭据时的拒绝不能当成站点接口的权限回复。
+      let data = try await bearerRequest(cachedRead: cachedRead, preserveRecoveryFailure: true) {
         // 来源改变时交回已失效的站点缓存，由新一代加载按当前范围重选端点。
         guard source == accessPolicy.searchSiteSource else { throw CancellationError() }
         return endpoint
@@ -3373,11 +3376,17 @@ class APIService: ObservableObject {
       do {
         let sites = try await load("/site/")
         return SearchSiteScope(sites: sites, range: policy.searchSiteRange(for: sites))
-      } catch {
+      } catch let error as APIError where source != .site {
         try validateSessionSnapshot(snapshot)
-        guard !(error is CancellationError), !(error is RebuildAfterAuthentication), source != .site,
-          accessPolicy.searchSiteSource == source else { throw error }
-        Logger.warning("[APIService] 加载站点失败，改用旧版订阅站点")
+        guard accessPolicy.searchSiteSource == source else { throw error }
+        switch error {
+        case .confirmedForbidden(403, _): break
+        // v2.15.6 的管理权限拒绝返回 400，其他 400 仍按原错误处理。
+        case .httpStatus(400, let message?, _)
+          where !policy.distinguishesForbidden && Self.permissionDenials.contains(message): break
+        default: throw error
+        }
+        Logger.warning("[APIService] 无权读取站点配置，改用旧版订阅站点")
       }
     }
     return SearchSiteScope(sites: try await load("/site/rss"), range: .subscription)
