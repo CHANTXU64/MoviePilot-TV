@@ -8,7 +8,7 @@ enum TransientDecodedImage {
 
 @MainActor
 extension KFImage {
-  /// 公共图片继续共享 Kingfisher 默认缓存；后端受保护图片绑定当前会话的 downloader、Cookie 与 cache key。
+  /// 已下载图片按完整地址共享 Kingfisher 默认缓存；后端受保护图片的 downloader、Cookie 与跳转仍绑定当前会话。
   static func sessionImage(_ url: URL?, using service: APIService) -> KFImage {
     guard let url else { return KFImage(source: nil) }
     var image = KFImage(source: service.imageSource(for: url))

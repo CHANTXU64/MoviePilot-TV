@@ -2705,11 +2705,13 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertTrue(defaults.bool(forKey: other.trialKey + ".filterGroupSeen"))
   }
 
-  func testRenewalAtMediaDecodeBoundaryDropsResultAndKeepsProtectedImagePartition() async throws {
+  func testRenewalAtMediaDecodeBoundaryDropsResultAndKeepsSessionDownloaderUntilAccountSwitch() async throws {
     let manager = try await login()
     let client = manager.current
     let poster = try XCTUnwrap(URL(string: server + "/api/v1/system/img/poster"))
     let key = client.imageSource(for: poster).cacheKey
+    let namespace = client.session.imageNamespace
+    let downloader = try XCTUnwrap(client.imageDownloader(for: poster))
     await stub.respond("/recommend/movie", json: #"[{"tmdb_id":10,"type":"电影","title":"旧结果"}]"#)
     await stub.respond("/widget/context", status: -1)
     client.beforeMediaPublicationForTesting = { [weak client] in
@@ -2721,13 +2723,19 @@ final class SessionAccountOwnershipTests: XCTestCase {
       XCTFail("不应交付换票前的解码结果")
     } catch is CancellationError {}
     XCTAssertTrue(client.session.ownership.pending)
+    XCTAssertEqual(client.session.imageNamespace, namespace)
+    XCTAssertTrue(client.imageDownloader(for: poster) === downloader)
     XCTAssertEqual(client.imageSource(for: poster).cacheKey, key)
     await owner(a)
     await client.verifyAccount()
+    XCTAssertEqual(client.session.imageNamespace, namespace)
+    XCTAssertTrue(client.imageDownloader(for: poster) === downloader)
     XCTAssertEqual(client.imageSource(for: poster).cacheKey, key)
     await owner(b)
     await client.refreshCurrentUserForStartup()
-    XCTAssertNotEqual(manager.current.imageSource(for: poster).cacheKey, key)
+    XCTAssertNotEqual(manager.current.session.imageNamespace, namespace)
+    XCTAssertTrue(manager.current.imageDownloader(for: poster) !== downloader)
+    XCTAssertEqual(manager.current.imageSource(for: poster).cacheKey, key)
   }
 
   func testPendingListsCannotTrimStoredSitesOrReplaceEitherHomeServer() async throws {
@@ -4994,5 +5002,181 @@ extension SessionAccountOwnershipTests {
       let writes = await count("/download/subtitle")
       XCTAssertEqual(writes, 0)
     }
+  }
+
+  /// 换账号后同一完整图片地址直接命中共享内存与磁盘缓存，不再下载；接口缓存与下载器、Cookie 仍按会话隔离。
+  func testProtectedImageCacheIsSharedAcrossAccountsWhileAPICacheStaysIsolated() async throws {
+    await configure()
+    await stub.setResourceCookie(resourceCookie("account-a"))
+    let manager = launch()
+    _ = try await manager.login(username: "account-a", password: "secret", serverURL: server)
+    let apiA = manager.current
+    let path = "/system/img/0"
+    let url = try XCTUnwrap(
+      URL(string: server + "/api/v1" + path + "?imgurl=https://img.local/shared.jpg&nonce=" + UUID().uuidString)
+    )
+    let sourceA = apiA.imageSource(for: url)
+    defer { ImageCache.default.removeImage(forKey: sourceA.cacheKey) }
+
+    await stub.respond("/subscribe", json: #"[{"id":12,"name":"账号A订阅","type":"电影","tmdbid":10}]"#)
+    await stub.respond(path, data: TopShelfTestArtwork.data, headers: ["Content-Type": "image/gif"])
+    let subsA = try await apiA.fetchSubscriptions()
+    XCTAssertEqual(subsA.map(\.id), [12])
+    let loadedA = try await KingfisherManager.shared.retrieveImage(
+      with: sourceA, options: apiA.imageOptions(for: url) + [.waitForCache]
+    )
+    XCTAssertEqual(loadedA.cacheType, .none)
+    var downloads = await count(path)
+    var subscribeRequests = await count("/subscribe")
+    XCTAssertEqual(downloads, 1)
+    XCTAssertEqual(subscribeRequests, 1)
+
+    await owner(b)
+    await stub.respond(
+      "/login/access-token",
+      json: #"{"access_token":"token-b","token_type":"bearer","user_id":2,"user_name":"account-b","super_user":false,"permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
+      headers: ["Set-Cookie": resourceCookie("account-b") + "; Path=/api/v1; HttpOnly"]
+    )
+    await stub.respond(
+      "/user/current",
+      json: #"{"id":2,"name":"account-b","is_superuser":false,"permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#
+    )
+    await stub.respond("/subscribe", json: #"[{"id":99,"name":"账号B订阅","type":"电影","tmdbid":20}]"#)
+    _ = try await manager.login(username: "account-b", password: "secret", serverURL: server)
+    let apiB = manager.current
+    XCTAssertFalse(apiB === apiA)
+    XCTAssertNotEqual(apiB.session.imageNamespace, apiA.session.imageNamespace)
+    XCTAssertTrue(apiB.imageDownloader(for: url) !== apiA.imageDownloader(for: url))
+    XCTAssertEqual(apiB.imageSource(for: url).cacheKey, url.absoluteString)
+    XCTAssertNil(
+      apiA.imageRequestModifier(for: url)?.modified(for: URLRequest(url: url))?.value(forHTTPHeaderField: "Cookie")
+    )
+    XCTAssertEqual(
+      apiB.imageRequestModifier(for: url)?.modified(for: URLRequest(url: url))?.value(forHTTPHeaderField: "Cookie"),
+      resourceCookie("account-b")
+    )
+
+    let memoryHit = try await KingfisherManager.shared.retrieveImage(
+      with: apiB.imageSource(for: url), options: apiB.imageOptions(for: url)
+    )
+    XCTAssertEqual(memoryHit.cacheType, .memory)
+    try await ImageCache.default.removeImage(forKey: sourceA.cacheKey, fromDisk: false)
+    let diskHit = try await KingfisherManager.shared.retrieveImage(
+      with: apiB.imageSource(for: url), options: apiB.imageOptions(for: url)
+    )
+    XCTAssertEqual(diskHit.cacheType, .disk)
+    downloads = await count(path)
+    XCTAssertEqual(downloads, 1, "跨账号同一图片地址不得重新下载")
+
+    let subsB = try await apiB.fetchSubscriptions()
+    XCTAssertEqual(subsB.map(\.id), [99], "接口缓存不能跨账号复用")
+    subscribeRequests = await count("/subscribe")
+    XCTAssertEqual(subscribeRequests, 2)
+  }
+
+  /// 查询参数或嵌入令牌不同的受保护图片地址分别缓存，不得误命中。
+  func testProtectedImageCacheDistinguishesQueryParametersAndEmbeddedTokens() async throws {
+    let manager = try await login()
+    let api = manager.current
+    let path = "/system/img/0"
+    let nonce = UUID().uuidString
+    let urlTokenA = try XCTUnwrap(
+      api.getMediaServerPosterImageURL(
+        image: "https://plex.local/library/metadata/1/thumb?X-Plex-Token=token-a&nonce=\(nonce)",
+        useCookies: false
+      )
+    )
+    let urlTokenB = try XCTUnwrap(
+      api.getMediaServerPosterImageURL(
+        image: "https://plex.local/library/metadata/1/thumb?X-Plex-Token=token-b&nonce=\(nonce)",
+        useCookies: false
+      )
+    )
+    let urlExtraParam = try XCTUnwrap(
+      api.getMediaServerPosterImageURL(
+        image: "https://plex.local/library/metadata/1/thumb?X-Plex-Token=token-a&nonce=\(nonce)",
+        useCookies: true
+      )
+    )
+    XCTAssertTrue(api.isProtectedImageURL(urlTokenA))
+    XCTAssertTrue(urlTokenA.absoluteString.contains("X-Plex-Token%3Dtoken-a"))
+    XCTAssertTrue(urlTokenB.absoluteString.contains("X-Plex-Token%3Dtoken-b"))
+    XCTAssertTrue(urlExtraParam.absoluteString.contains("use_cookies=true"))
+    let sourceA = api.imageSource(for: urlTokenA)
+    let sourceB = api.imageSource(for: urlTokenB)
+    let sourceExtra = api.imageSource(for: urlExtraParam)
+    defer {
+      ImageCache.default.removeImage(forKey: sourceA.cacheKey)
+      ImageCache.default.removeImage(forKey: sourceB.cacheKey)
+      ImageCache.default.removeImage(forKey: sourceExtra.cacheKey)
+    }
+
+    XCTAssertEqual(sourceA.cacheKey, urlTokenA.absoluteString)
+    XCTAssertEqual(sourceB.cacheKey, urlTokenB.absoluteString)
+    XCTAssertEqual(sourceExtra.cacheKey, urlExtraParam.absoluteString)
+    XCTAssertEqual(Set([sourceA.cacheKey, sourceB.cacheKey, sourceExtra.cacheKey]).count, 3)
+
+    await stub.respond(path, data: TopShelfTestArtwork.data, headers: ["Content-Type": "image/gif"])
+    _ = try await KingfisherManager.shared.retrieveImage(
+      with: sourceA, options: api.imageOptions(for: urlTokenA) + [.waitForCache]
+    )
+    var downloads = await count(path)
+    XCTAssertEqual(downloads, 1)
+
+    for (otherURL, otherSource) in [(urlTokenB, sourceB), (urlExtraParam, sourceExtra)] {
+      do {
+        _ = try await KingfisherManager.shared.retrieveImage(
+          with: otherSource, options: api.imageOptions(for: otherURL) + [.onlyFromCache]
+        )
+        XCTFail("查询参数或令牌不同的图片不应命中旧缓存：\(otherURL.absoluteString)")
+      } catch {}
+    }
+
+    let loadedB = try await KingfisherManager.shared.retrieveImage(
+      with: sourceB, options: api.imageOptions(for: urlTokenB) + [.waitForCache]
+    )
+    XCTAssertEqual(loadedB.cacheType, .none)
+    downloads = await count(path)
+    XCTAssertEqual(downloads, 2)
+  }
+
+  /// 权限指纹变化重建会话实例后，已下载的受保护图片继续命中缓存，不再重新下载。
+  func testPermissionFingerprintChangeReusesDownloadedProtectedImageWithoutRedownloading() async throws {
+    let manager = try await login()
+    let apiBefore = manager.current
+    let path = "/system/img/0"
+    let url = try XCTUnwrap(
+      URL(string: server + "/api/v1" + path + "?imgurl=https://img.local/perm.jpg&nonce=" + UUID().uuidString)
+    )
+    let sourceBefore = apiBefore.imageSource(for: url)
+    let downloaderBefore = try XCTUnwrap(apiBefore.imageDownloader(for: url))
+    defer { ImageCache.default.removeImage(forKey: sourceBefore.cacheKey) }
+
+    await stub.respond(path, data: TopShelfTestArtwork.data, headers: ["Content-Type": "image/gif"])
+    let first = try await KingfisherManager.shared.retrieveImage(
+      with: sourceBefore, options: apiBefore.imageOptions(for: url) + [.waitForCache]
+    )
+    XCTAssertEqual(first.cacheType, .none)
+    var downloads = await count(path)
+    XCTAssertEqual(downloads, 1)
+
+    await stub.respond(
+      "/user/current",
+      json: #"{"id":1,"name":"test-user","is_superuser":false,"permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true,"features":{"discovery.explore":false}}}"#
+    )
+    await apiBefore.refreshCurrentUserForStartup()
+    let apiAfter = manager.current
+    XCTAssertFalse(apiAfter === apiBefore)
+    XCTAssertNotEqual(apiAfter.session.imageNamespace, apiBefore.session.imageNamespace)
+    XCTAssertTrue(apiAfter.imageDownloader(for: url) !== downloaderBefore)
+    XCTAssertFalse(apiAfter.accessPolicy.canViewDetails)
+
+    try await ImageCache.default.removeImage(forKey: sourceBefore.cacheKey, fromDisk: false)
+    let cached = try await KingfisherManager.shared.retrieveImage(
+      with: apiAfter.imageSource(for: url), options: apiAfter.imageOptions(for: url)
+    )
+    XCTAssertEqual(cached.cacheType, .disk)
+    downloads = await count(path)
+    XCTAssertEqual(downloads, 1, "权限指纹变化后已下载图片不应重新下载")
   }
 }

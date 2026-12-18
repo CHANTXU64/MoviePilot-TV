@@ -635,6 +635,7 @@ extension TokenPermissionCompatibilityTests {
     let external = try XCTUnwrap(URL(string: "https://image.tmdb.org/t/p/w500/poster.jpg"))
     let protectedKey = api.imageSource(for: protected).cacheKey
     let externalKey = api.imageSource(for: external).cacheKey
+    let previousDownloader = try XCTUnwrap(api.imageDownloader(for: protected))
     let previousScope = api.sessionScope
 
     func formatVersion() throws -> Int? {
@@ -692,7 +693,8 @@ extension TokenPermissionCompatibilityTests {
     XCTAssertFalse(api.accessPolicy.canViewDetails)
     XCTAssertFalse(api.sessionScope === previousScope)
     XCTAssertNotEqual(api.session.imageNamespace, previousID)
-    XCTAssertNotEqual(api.imageSource(for: protected).cacheKey, protectedKey)
+    XCTAssertTrue(api.imageDownloader(for: protected) !== previousDownloader)
+    XCTAssertEqual(api.imageSource(for: protected).cacheKey, protectedKey)
     XCTAssertEqual(api.imageSource(for: external).cacheKey, externalKey)
     XCTAssertNil(try store.loadState()?.snapshot)
     XCTAssertNil(try store.loadState()?.refreshConfiguration)
