@@ -40,13 +40,35 @@ enum OpenAPIContractSupport {
 }
 
 enum TVAPIContractSourceScanner {
+  /// 扫描的 APIService 源码：按领域拆成的扩展文件（含子目录）都要纳入，搬走接口不会让契约覆盖静默失效。
+  static func repositoryAPIServiceFiles(from filePath: String = #filePath) -> [URL] {
+    guard let root = OpenAPIContractSupport.repositoryRoot(from: filePath) else { return [] }
+    let servicesDirectory = root.appendingPathComponent("MoviePilot-TV/Services")
+    guard let relativePaths = try? FileManager.default.subpathsOfDirectory(atPath: servicesDirectory.path)
+    else { return [] }
+    return relativePaths
+      .map { (path: $0, name: ($0 as NSString).lastPathComponent) }
+      .filter { $0.name.hasPrefix("APIService") && $0.name.hasSuffix(".swift") }
+      .sorted { $0.path < $1.path }
+      .map { servicesDirectory.appendingPathComponent($0.path) }
+  }
+
   static func coverageGaps(from filePath: String = #filePath) -> [OpenAPICoverageGap] {
     guard let root = OpenAPIContractSupport.repositoryRoot(from: filePath) else { return [] }
-    let files = [
-      root.appendingPathComponent("MoviePilot-TV/Services/APIService.swift"),
-      root.appendingPathComponent("MoviePilot-TV/ViewModels/ExploreViewModel.swift"),
-      root.appendingPathComponent("MoviePilot-TV/ViewModels/RecommendViewModel.swift"),
-    ]
+    let serviceFiles = repositoryAPIServiceFiles(from: filePath)
+    // 文件列表读不出来时不能静默当成“没有生产入口”，否则搬走接口后契约覆盖会无声丢失。
+    guard !serviceFiles.isEmpty else {
+      return [
+        OpenAPICoverageGap(
+          kind: .sourceUnregistered, operationID: "MoviePilot-TV/Services/APIService*.swift",
+          message: "无法读取 APIService 源码文件，生产入口扫描没有执行")
+      ]
+    }
+    let files =
+      serviceFiles + [
+        root.appendingPathComponent("MoviePilot-TV/ViewModels/ExploreViewModel.swift"),
+        root.appendingPathComponent("MoviePilot-TV/ViewModels/RecommendViewModel.swift"),
+      ]
     var literals: Set<String> = []
     for file in files {
       guard let source = try? String(contentsOf: file, encoding: .utf8) else { continue }

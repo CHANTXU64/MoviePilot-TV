@@ -200,7 +200,6 @@ final class EpisodeResolver {
   func episodeAvailability(
     for episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, forceRefresh: Bool = false
   ) async -> [EpisodeAvailability]? {
-    guard scope.canContinue else { return nil }
     return await episodePlaybackLookup(for: episodes, context: context, forceRefresh: forceRefresh)?.availability
   }
 
@@ -209,7 +208,7 @@ final class EpisodeResolver {
   func episodePlaybackLookup(
     for episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, forceRefresh: Bool = false
   ) async -> EpisodePlaybackLookup? {
-    guard scope.canContinue, apiService != nil else { return nil }
+    guard scope.canContinue else { return nil }
     let lookups: [ServerEpisodeLookup]
     do {
       lookups = try await serverPool.withCatalog { catalog in
@@ -924,7 +923,6 @@ final class EpisodeResolver {
     _ queued: QueuedEpisode, accepting acceptance: EpisodeMatchAcceptance, catalog: PlaybackServerCatalog,
     certificateFailures: inout [String: MediaServerError]
   ) async throws -> PreparedPlayback {
-    try scope.check()
     guard let tmdbEpisodeID = queued.episode.tmdbEpisodeID else {
       throw PlaybackError.episodeUnavailable(EpisodeAvailability.UnidentifiableReason.missingEpisodeID.message)
     }

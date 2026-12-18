@@ -1,0 +1,96 @@
+import Foundation
+
+/// 媒体服务器相关的 MoviePilot 接口：服务器配置、最新入库、继续观看、入库查询和跳转播放地址。
+/// 接口方法只描述业务操作和认证方式；凭据选择、跳转、重登和重发由请求通道统一处理。
+extension APIService {
+  /// 获取媒体服务器配置
+  /// - 对应前端: MoviePilot-Frontend/src/views/setting/AccountSettingSystem.vue, src/views/dashboard/MediaServerLatest.vue 等
+  /// - 应用场景: 获取已配置的媒体服务器（Emby/Jellyfin/Plex）列表。该接口是首页仪表盘展示“最新入库”、“正在播放”及“媒体库统计”的基础数据源。
+  func fetchMediaServers() async throws -> [MediaServerConf] {
+    // API returns { data: { value: [...] } }
+    struct ConfigValue: Decodable {
+      let value: [MediaServerConf]
+    }
+    let data = try await bearerRequest(endpoint: "/system/setting/MediaServers")
+    let config = try await decodeOrUnwrap(ConfigValue.self, from: data)
+    return config.value
+  }
+
+  /// 会话内缓存的媒体服务器配置，供首页、详情页判断能否应用内播放，以及播放时连接 Emby。
+  /// 配置里有密钥，只保存在内存。`forceRefresh` 重新读取并写回缓存（首页加载、播放失败后核对配置）。
+  func fetchCachedMediaServers(forceRefresh: Bool = false) async throws -> [MediaServerConf] {
+    try await sessionCachedValue(
+      sessionScope.mediaServerConfigCache, key: "MediaServers", forceRefresh: forceRefresh
+    ) { [weak self] in
+      guard let self else { throw CancellationError() }
+      return try await self.fetchMediaServers()
+    }
+  }
+
+  /// 获取媒体服务器最新入库
+  /// - 对应前端: MoviePilot-Frontend/src/views/dashboard/MediaServerLatest.vue
+  /// - 应用场景: 首页仪表盘展示最近添加的影片
+  func fetchMediaServerLatest(server: String) async throws -> [MediaServerPlayItem] {
+    let endpoint = try buildEndpoint(path: "/mediaserver/latest", params: ["server": server])
+    let data = try await bearerRequest(endpoint: endpoint)
+    return try await decodeOrUnwrap([MediaServerPlayItem].self, from: data)
+  }
+
+  /// 获取媒体服务器「继续观看」（后端叫正在播放）条目
+  /// - 对应前端: MoviePilot-Frontend/src/views/dashboard/MediaServerPlaying.vue（`mediaserver/playing`）
+  /// - 应用场景: 媒体库页「继续观看」行。条目是电影或单集，带 `percent` 已播放百分比；
+  ///   剧集的 `title` 是剧名、`subtitle` 是「S2:5 - 集名」（Plex 为「S2:E5 - 集名」），不是年份。
+  /// - 备注: 接口与字段自 v3.0.4 起未变，各台已启用服务器分别读取，由调用方按行选择服务器。
+  func fetchMediaServerPlaying(server: String, count: Int) async throws -> [MediaServerPlayItem] {
+    let endpoint = try buildEndpoint(
+      path: "/mediaserver/playing", params: ["server": server, "count": String(count)])
+    let data = try await bearerRequest(endpoint: endpoint)
+    return try await decodeOrUnwrap([MediaServerPlayItem].self, from: data)
+  }
+
+  /// 查询媒体是否已入库，返回媒体服务器中的条目（MoviePilot 媒体库同步表），未入库为 nil。
+  /// - 对应前端: MoviePilot-Frontend/src/components/cards/MediaCard.vue (handleCheckExists)、
+  ///   MoviePilot-Frontend/src/views/discover/MediaDetailView.vue（`existsItemId`，用于“播放”按钮）
+  /// - 应用场景: 电影详情页订阅按钮展示入库状态；管理员的应用内播放入口
+  /// - 备注: v3.0.1 起该接口的 `success` 恒为 `true`，命中与否只体现在 `data.item`
+  ///   （Web 读 `result.item?.id`）；v2 才把命中结果放在 `success` 上。两者都以 `data.item.id` 为准。
+  ///   v3.2.6 起 `data.item.server` 是条目所属服务器的配置名称，与 ID 取自同一条记录；更早的版本或旧缓存没有这个键，
+  ///   这时配置多台服务器需要调用方逐台确认归属。服务器名称只是候选，不代替逐台查找。
+  func fetchMediaServerItemRef(media: MediaInfo) async throws -> MediaServerItemRef? {
+    struct MediaServerExistsData: Decodable {
+      let item: [String: String]?
+    }
+    let identity = media.identity
+    var endpoints = backendEndpoints
+    let data = try await bearerRequest {
+      endpoints = backendEndpoints
+      let spec = endpoints.mediaServerExistsEndpoint(identity: identity, media: media)
+      return try buildEndpoint(path: spec.path, params: spec.params)
+    }
+    let result: MediaServerExistsData
+    guard type(of: endpoints) == type(of: backendEndpoints) else { throw CancellationError() }
+    if endpoints.mediaServerExistsHitIsSuccessFlag {
+      // v2 用 success 表示是否入库，未入库不是错误；v3 的 success 恒为 true，走原解包。
+      let response = try JSONDecoder().decode(ApiResponse<MediaServerExistsData>.self, from: data)
+      if response.success == false {
+        Logger.debug("[MediaServerExists] success=false，按未入库处理（v2 语义）")
+        return nil
+      }
+      guard let unwrapped = response.data else { return nil }
+      result = unwrapped
+    } else {
+      result = try await decodeOrUnwrap(MediaServerExistsData.self, from: data)
+    }
+    guard let itemID = trimmedNonEmpty([result.item?["id"]]) else { return nil }
+    return MediaServerItemRef(itemID: itemID, server: trimmedNonEmpty([result.item?["server"]]))
+  }
+
+  /// 媒体服务器上这个条目的播放页面地址和服务器类型，详情页生成「跳转媒体库」深链用。
+  /// - 对应前端: MoviePilot-Frontend/src/views/discover/MediaDetailView.vue（`playMediaServerItem`，`mediaserver/play/{itemid}`）
+  /// - 备注: 后端只按条目 ID 逐台试，第一台找到的为准（与 Web 一致）；找不到时 `success: false`。
+  func fetchMediaServerPlayLink(itemID: String) async throws -> MediaServerPlayLink {
+    guard let encoded = encodeMediaIDPathSegment(itemID), !encoded.isEmpty else { throw APIError.invalidURL }
+    let data = try await bearerRequest(endpoint: "/mediaserver/play/\(encoded)")
+    return try await decodeOrUnwrap(MediaServerPlayLink.self, from: data)
+  }
+}

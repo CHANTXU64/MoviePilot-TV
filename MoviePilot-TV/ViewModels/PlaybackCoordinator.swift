@@ -600,7 +600,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   func locateLibraryItem(
     _ itemID: String, expected: LibraryItemExpectation, preferredServer: String? = nil
   ) async -> PlaybackTarget? {
-    guard scope.canContinue, allowsPlayback, apiService != nil else { return nil }
+    guard scope.canContinue, allowsPlayback else { return nil }
     guard let catalog = try? await serverPool.catalog() else { return nil }
     return try? await locateLibraryItem(
       MediaServerItemRef(itemID: itemID, server: preferredServer), expected: expected, catalog: catalog)
@@ -751,7 +751,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     _ target: PlaybackTarget, includingMediaSources: Bool = false,
     _ body: @escaping (PlaybackServer, any MediaServerConnection, ServerMediaItem) async throws -> T?
   ) async -> T? {
-    guard scope.canContinue, allowsPlayback, apiService != nil else { return nil }
+    guard scope.canContinue, allowsPlayback else { return nil }
     await reporter.waitForQueued(atMost: Self.pendingReportWait)
     return try? await serverPool.withCatalog { catalog in
       try await self.withLocatedLibraryItem(target, in: catalog, includingMediaSources: includingMediaSources, body)
@@ -804,7 +804,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 条目上的编号就是 MoviePilot 同步媒体库时读的那个，按它打开的详情页与这份文件一一对应。
   /// 返回读到的条目（不在服务器上、不是电影或剧的不在里面）；应用内播放不可用、服务器读不到时为 nil，调用方改按标题识别。
   func libraryItemLinks(serverName: String, itemIDs: [String]) async -> [String: LibraryItemLink]? {
-    guard scope.canContinue, allowsPlayback, apiService != nil, !itemIDs.isEmpty else { return nil }
+    guard scope.canContinue, allowsPlayback, !itemIDs.isEmpty else { return nil }
     guard let catalog = try? await serverPool.catalog(),
       let server = catalog.playableServer(named: serverName)
     else { return nil }
@@ -835,7 +835,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   func resumeItemIdentity(
     serverName: String, itemID: String, destination: PlaybackServer.Destination? = nil
   ) async -> MediaInfo? {
-    guard scope.canContinue, apiService != nil,
+    guard scope.canContinue,
       let catalog = try? await serverPool.catalog(),
       let server = try? catalog.serverForDirectItem(named: serverName, destination: destination)
     else { return nil }
@@ -1047,6 +1047,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       let outcome: Result<PreparedPlayback, Error>
       do {
         guard let coordinator = self else { throw CancellationError() }
+        // 先确认所属实例仍有效：后面的媒体服务器条目读取不在 scope.run 内，不能等发布门禁兜。
         try coordinator.scope.check()
         if let queued, mediaSourceID == nil {
           outcome = .success(try await coordinator.episodeResolver.prepareSwitchedEpisode(itemID, queued, on: connection))

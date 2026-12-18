@@ -137,9 +137,9 @@
 - Web 前端新增功能是否适合在 TV 端展示？不适合的（例如复杂后台管理操作）要明确建议忽略，但仍需在候选清点中列出并说明理由。
 - 后端返回或行为变化是否会导致 TV 端现有实现运行异常？即使 Web 前端没变，也要独立判断。
 - 对应变更需要修改 TV 端的哪些模块？
-  - API/Types 变动 -> `Models/Models.swift`, `Services/APIService.swift`
+  - API/Types 变动 -> `Models/Models.swift`, `Services/APIService*.swift`（含按领域拆分的扩展文件）
   - 业务逻辑/UI 变动 -> `ViewModels/`, `Views/Pages/`, `Views/Components/`
-  - 图片 URL / Cookie / 代理变动 -> `Services/APIService.swift`, Kingfisher request modifier 相关扩展
+  - 图片 URL / Cookie / 代理变动 -> `Services/APIService*.swift`, Kingfisher request modifier 相关扩展
 
 ### 7. 输出格式：上游兼容影响与行动报告
 
@@ -169,7 +169,7 @@
 为需要修改的 TV 端文件提供具体 Todo 列表：
 
 - [ ] `Models/Models.swift`: 具体说明需要修改什么。
-- [ ] `Services/APIService.swift`: 具体说明需要修改什么。
+- [ ] `Services/APIService*.swift`: 具体说明需要修改哪个领域文件、改什么。
 - [ ] `ViewModels/xxxViewModel.swift`: 具体说明需要修改什么。
 - [ ] `Views/...`: 具体说明需要修改什么。
 

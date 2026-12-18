@@ -1640,6 +1640,23 @@ final class OpenAPIContractCatalogIntegrityTests: XCTestCase {
     )
   }
 
+  func testContractSourceScannerCoversSplitAPIServiceFiles() {
+    // 正向对照：扫描范围必须包含按领域拆出的扩展文件，且内容真的会被读到。只有“无 gap”断言时，路径写错或读取失败会静默空转。
+    let files = TVAPIContractSourceScanner.repositoryAPIServiceFiles()
+    let names = files.map(\.lastPathComponent)
+    XCTAssertTrue(names.contains("APIService.swift"), "\(names)")
+    XCTAssertTrue(names.contains("APIService+MediaServers.swift"), "\(names)")
+    var literals: Set<String> = []
+    for file in files {
+      guard let data = try? Data(contentsOf: file), let source = String(data: data, encoding: .utf8) else {
+        XCTFail("扫描文件读不出来：\(file.path)")
+        continue
+      }
+      literals.formUnion(TVAPIContractSourceScanner.extractPathLiterals(from: source))
+    }
+    XCTAssertTrue(literals.contains("/mediaserver/playing"), "搬出的媒体服务器接口字面量没有被扫描到")
+  }
+
   @MainActor
   func testManualTransferCatalogIncludesEncodedTransferType() throws {
     let form = ReorganizeForm(
