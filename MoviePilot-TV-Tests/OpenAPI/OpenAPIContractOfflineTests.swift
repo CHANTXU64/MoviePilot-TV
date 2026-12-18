@@ -1640,21 +1640,30 @@ final class OpenAPIContractCatalogIntegrityTests: XCTestCase {
     )
   }
 
-  func testContractSourceScannerCoversSplitAPIServiceFiles() {
-    // 正向对照：扫描范围必须包含按领域拆出的扩展文件，且内容真的会被读到。只有“无 gap”断言时，路径写错或读取失败会静默空转。
-    let files = TVAPIContractSourceScanner.repositoryAPIServiceFiles()
-    let names = files.map(\.lastPathComponent)
-    XCTAssertTrue(names.contains("APIService.swift"), "\(names)")
-    XCTAssertTrue(names.contains("APIService+MediaServers.swift"), "\(names)")
-    var literals: Set<String> = []
-    for file in files {
-      guard let data = try? Data(contentsOf: file), let source = String(data: data, encoding: .utf8) else {
-        XCTFail("扫描文件读不出来：\(file.path)")
-        continue
-      }
-      literals.formUnion(TVAPIContractSourceScanner.extractPathLiterals(from: source))
+  func testContractSourceScannerReportsSplitFilesAndUnreadableSources() throws {
+    // 正向对照，走真正的扫描入口：只有“无 gap”断言时，扫描漏掉拆出的文件或读不到源码都会静默通过。
+    // 临时仓库里，子目录中的扩展文件带一条未登记路径，固定扫描列表里的 RecommendViewModel 故意缺失。
+    let fileManager = FileManager.default
+    let root = fileManager.temporaryDirectory.appendingPathComponent("contract-scan-\(UUID().uuidString)")
+    defer { try? fileManager.removeItem(at: root) }
+    let services = root.appendingPathComponent("MoviePilot-TV/Services")
+    let viewModels = root.appendingPathComponent("MoviePilot-TV/ViewModels")
+    for directory in [
+      root.appendingPathComponent("MoviePilot-TV.xcodeproj"), services.appendingPathComponent("Probe"), viewModels,
+    ] {
+      try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
     }
-    XCTAssertTrue(literals.contains("/mediaserver/playing"), "搬出的媒体服务器接口字面量没有被扫描到")
+    try Data().write(to: services.appendingPathComponent("APIService.swift"))
+    try Data(#"let path = "/contract-scan-probe/split-file/unregistered""#.utf8)
+      .write(to: services.appendingPathComponent("Probe/APIService+Probe.swift"))
+    try Data().write(to: viewModels.appendingPathComponent("ExploreViewModel.swift"))
+
+    let gaps = TVAPIContractSourceScanner.coverageGaps(
+      from: root.appendingPathComponent("MoviePilot-TV-Tests/OpenAPI/Probe.swift").path)
+    let ids = gaps.filter { $0.kind == .sourceUnregistered }.map(\.operationID)
+    XCTAssertTrue(ids.contains("/contract-scan-probe/split-file/unregistered"), "拆出的扩展文件没有被扫描：\(ids)")
+    XCTAssertTrue(ids.contains { $0.hasSuffix("MoviePilot-TV/ViewModels/RecommendViewModel.swift") }, "读不到的源码要报缺口：\(ids)")
+    XCTAssertFalse(ids.contains { $0.hasSuffix("ExploreViewModel.swift") }, "读得到的文件不该报缺口：\(ids)")
   }
 
   @MainActor

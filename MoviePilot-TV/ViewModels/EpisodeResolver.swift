@@ -27,7 +27,6 @@ final class EpisodeResolver {
     "“\(server)”上这部剧的核对结果正在更新，稍后再试"
   }
   private var scope: PlaybackScope { serverPool.scope }
-  private var apiService: APIService? { scope.apiService }
   private let serverPool: PlaybackServerPool
   private let episodeIndexes: CoalescingCache<String, ServerEpisodeIndex>
   /// 这部剧在 MoviePilot 的整理记录，各台服务器的集索引共用。键是“TMDB 编号|剧名”。
