@@ -27,7 +27,6 @@ final class EpisodeResolver {
     "“\(server)”上这部剧的核对结果正在更新，稍后再试"
   }
   private var scope: PlaybackScope { serverPool.scope }
-  private var apiService: APIService? { scope.apiService }
   private let serverPool: PlaybackServerPool
   private let episodeIndexes: CoalescingCache<String, ServerEpisodeIndex>
   /// 这部剧在 MoviePilot 的整理记录，各台服务器的集索引共用。键是“TMDB 编号|剧名”。
@@ -200,7 +199,6 @@ final class EpisodeResolver {
   func episodeAvailability(
     for episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, forceRefresh: Bool = false
   ) async -> [EpisodeAvailability]? {
-    guard scope.canContinue else { return nil }
     return await episodePlaybackLookup(for: episodes, context: context, forceRefresh: forceRefresh)?.availability
   }
 
@@ -209,7 +207,7 @@ final class EpisodeResolver {
   func episodePlaybackLookup(
     for episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, forceRefresh: Bool = false
   ) async -> EpisodePlaybackLookup? {
-    guard scope.canContinue, apiService != nil else { return nil }
+    guard scope.canContinue else { return nil }
     let lookups: [ServerEpisodeLookup]
     do {
       lookups = try await serverPool.withCatalog { catalog in
@@ -924,7 +922,6 @@ final class EpisodeResolver {
     _ queued: QueuedEpisode, accepting acceptance: EpisodeMatchAcceptance, catalog: PlaybackServerCatalog,
     certificateFailures: inout [String: MediaServerError]
   ) async throws -> PreparedPlayback {
-    try scope.check()
     guard let tmdbEpisodeID = queued.episode.tmdbEpisodeID else {
       throw PlaybackError.episodeUnavailable(EpisodeAvailability.UnidentifiableReason.missingEpisodeID.message)
     }

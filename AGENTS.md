@@ -120,7 +120,7 @@ python3 scripts/test-tvos.py
 python3 scripts/test-tvos.py --full --runtime 27.2
 ```
 
-分支第一次 Push 用上面这条全套。同一分支后续 Push，只要没改 Top Shelf 相关代码（`TopShelfShared/`、`MoviePilot-TV-TopShelf/`、`TopShelf*`），可以直接加 `--skip-top-shelf` 跳过 8 个 Top Shelf 套件（197 个用例，实测 127 秒）；只登记兼容版本的分支（没改业务代码和 Top Shelf）第一次 Push 也可以用，Top Shelf 由 PR CI 跑：
+分支第一次 Push 用上面这条全套。同一分支后续 Push，只要没改 Top Shelf 相关代码（`TopShelfShared/`、`MoviePilot-TV-TopShelf/`、`TopShelf*`），可以直接加 `--skip-top-shelf` 跳过 9 个 Top Shelf 套件（216 个用例）；只登记兼容版本的分支（没改业务代码和 Top Shelf）第一次 Push 也可以用，Top Shelf 由 PR CI 跑：
 
 ```bash
 python3 scripts/test-tvos.py --full --runtime 27.2 --skip-top-shelf

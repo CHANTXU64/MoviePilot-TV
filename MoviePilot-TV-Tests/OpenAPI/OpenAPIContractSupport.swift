@@ -40,20 +40,46 @@ enum OpenAPIContractSupport {
 }
 
 enum TVAPIContractSourceScanner {
-  static func coverageGaps(from filePath: String = #filePath) -> [OpenAPICoverageGap] {
+  /// 扫描的 APIService 源码：按领域拆成的扩展文件（含子目录）都要纳入，搬走接口不会让契约覆盖静默失效。
+  static func repositoryAPIServiceFiles(from filePath: String = #filePath) -> [URL] {
     guard let root = OpenAPIContractSupport.repositoryRoot(from: filePath) else { return [] }
-    let files = [
-      root.appendingPathComponent("MoviePilot-TV/Services/APIService.swift"),
-      root.appendingPathComponent("MoviePilot-TV/ViewModels/ExploreViewModel.swift"),
-      root.appendingPathComponent("MoviePilot-TV/ViewModels/RecommendViewModel.swift"),
-    ]
+    let servicesDirectory = root.appendingPathComponent("MoviePilot-TV/Services")
+    guard let relativePaths = try? FileManager.default.subpathsOfDirectory(atPath: servicesDirectory.path)
+    else { return [] }
+    return relativePaths
+      .map { (path: $0, name: ($0 as NSString).lastPathComponent) }
+      .filter { $0.name.hasPrefix("APIService") && $0.name.hasSuffix(".swift") }
+      .sorted { $0.path < $1.path }
+      .map { servicesDirectory.appendingPathComponent($0.path) }
+  }
+
+  static func coverageGaps(from filePath: String = #filePath) -> [OpenAPICoverageGap] {
+    // 源码读不到时不能静默当成“没有生产入口”，否则搬走或改名后契约覆盖会无声丢失。
+    func unscanned(_ path: String, _ message: String) -> OpenAPICoverageGap {
+      OpenAPICoverageGap(kind: .sourceUnregistered, operationID: path, message: message)
+    }
+    guard let root = OpenAPIContractSupport.repositoryRoot(from: filePath) else {
+      return [unscanned(filePath, "无法定位仓库根目录，生产入口扫描没有执行")]
+    }
+    let serviceFiles = repositoryAPIServiceFiles(from: filePath)
+    guard !serviceFiles.isEmpty else {
+      return [unscanned("MoviePilot-TV/Services/APIService*.swift", "无法读取 APIService 源码文件，生产入口扫描没有执行")]
+    }
+    let files =
+      serviceFiles + [
+        root.appendingPathComponent("MoviePilot-TV/ViewModels/ExploreViewModel.swift"),
+        root.appendingPathComponent("MoviePilot-TV/ViewModels/RecommendViewModel.swift"),
+      ]
+    var gaps: [OpenAPICoverageGap] = []
     var literals: Set<String> = []
     for file in files {
-      guard let source = try? String(contentsOf: file, encoding: .utf8) else { continue }
+      guard let source = try? String(contentsOf: file, encoding: .utf8) else {
+        gaps.append(unscanned(file.path, "源码文件读不出来，这个文件没有扫描"))
+        continue
+      }
       literals.formUnion(extractPathLiterals(from: source))
     }
 
-    var gaps: [OpenAPICoverageGap] = []
     for literal in literals.sorted() {
       if shouldIgnore(literal) { continue }
       if isCatalogued(literal) { continue }

@@ -1,21 +1,29 @@
 import Foundation
 
-/// 播放协调器、连接池和单集解析共用的会话权限。换账号时同步失效，同账号刷新继续沿用。
+/// 播放协调器、连接池和单集解析共用的会话权限。
+/// 只认创建时的所属 `APIService`：实例失效（换人、登出或有效权限变化）后作用域随之作废，同账号换票继续沿用。
 @MainActor
 final class PlaybackScope {
-  private(set) weak var apiService: APIService?
+  private weak var owningService: APIService?
+  /// 创建时所属实例的快照。同一个客户端对象后来被装成新实例时，旧作用域也不能复活。
+  private let snapshot: APIServiceSessionSnapshot
 
   init(apiService: APIService) {
-    self.apiService = apiService
+    owningService = apiService
+    snapshot = apiService.sessionSnapshot()
   }
 
   nonisolated deinit {}
 
+  /// 所属实例仍有效时才有可用的 API 访问；失效后按会话已结束处理。
+  var apiService: APIService? {
+    guard let owningService, owningService.isSessionUnchanged(from: snapshot) else { return nil }
+    return owningService
+  }
+
   var versionStore: PlaybackVersionStore { PlaybackVersionStore(profile: apiService?.profileKey) }
   var isActive: Bool { apiService != nil }
   var canContinue: Bool { isActive && !Task.isCancelled }
-
-  func invalidate() { apiService = nil }
 
   func check() throws {
     guard canContinue else { throw CancellationError() }
@@ -94,8 +102,9 @@ final class PlaybackServerPool {
       ttl: Self.connectionTTL, capacity: 8, renewsTTLOnAccess: false, now: now)
   }
 
+  /// 只清目标和连接缓存。作用域是否仍可用由所属 `APIService` 的实例有效性决定：
+  /// 会话拆除时先 `APIService.invalidate()` 再调这里，单独调用本方法不会作废作用域。
   func tearDown() {
-    scope.invalidate()
     targets.removeAll()
     currentCatalog = nil
     connections.invalidateAll()
@@ -196,7 +205,7 @@ final class PlaybackServerPool {
     if let initial { first = initial } else { first = try await catalog() }
     let user = scope.apiService?.currentUserName
     func attempt(_ catalog: PlaybackServerCatalog, recheckIDs: Bool = false) async throws -> T {
-      try check(catalog)
+      try checkCatalogUnchanged(catalog)
       var decision = catalog
       // 无归属的旧 ID 可能来自刚移除的服务器。同一次读取里，目录缩小不能消除已经存在的歧义。
       decision.requiresStrictMatch = first.requiresStrictMatch || catalog.requiresStrictMatch
@@ -207,7 +216,7 @@ final class PlaybackServerPool {
         }
       }
       let result = try await scope.run { try await read(decision) }
-      try check(catalog)
+      try checkCatalogUnchanged(catalog)
       return result
     }
     do {
@@ -232,8 +241,8 @@ final class PlaybackServerPool {
     }
   }
 
-  private func check(_ catalog: PlaybackServerCatalog) throws {
-    try scope.check()
+  /// 读取前后都核对目录。实例失效由 `scope.run` 自己兜住，这里只负责目录是否已被替换。
+  private func checkCatalogUnchanged(_ catalog: PlaybackServerCatalog) throws {
     guard currentCatalog == catalog else { throw CatalogChange.superseded }
   }
 

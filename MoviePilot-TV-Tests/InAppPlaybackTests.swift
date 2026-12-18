@@ -2080,13 +2080,6 @@ final class PlaybackCoordinatorTests: XCTestCase {
       tmdbDirectory: OfflineTmdbDirectory(), prewarmTiming: prewarmTiming, now: now)
   }
 
-  /// 把当前会话降成非管理员：播放可用性按最新的用户信息判断。
-  private func revokeSuperUser(_ service: APIService) {
-    service.currentUserForTesting = Token(
-      access_token: "mp-token", token_type: "bearer", super_user: FlexibleBool(false),
-      permissions: nil, user_id: 1, user_name: "admin", avatar: nil)
-  }
-
   /// 测试不直接请求 TMDB。
   private struct OfflineTmdbDirectory: TmdbEpisodeDirectory {
     func findEpisodes(source: String, value: String, access: TmdbAccess?, deadline: ContinuousClock.Instant?)
@@ -8751,9 +8744,12 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(tokens, ["emby-key"])
   }
 
-  private func delayedLibraryRefresh(status: Int, whilePending change: (PlaybackServerPool) -> Void) async throws -> Bool {
+  private func delayedLibraryRefresh(
+    status: Int, whilePending change: (PlaybackServerPool, APIService) -> Void
+  ) async throws -> Bool {
     configureDefaultOrderLibrary()
-    let coordinator = makeCoordinator(makeService())
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
     let pool = coordinator.serverPoolForTesting
     let scan = try pool.libraryRefresh(.all, on: entry(in: pool, key: "old"))
     let gate = DispatchSemaphore(value: 0)
@@ -8764,7 +8760,7 @@ extension PlaybackCoordinatorTests {
     }
     let pending = Task { try await scan.perform() }
     try await waitUntil { !self.refreshRequests().isEmpty }
-    change(pool)
+    change(pool, service)
     gate.signal()
     defer { XCTAssertEqual(refreshRequests(), ["\(Self.lan)/Library/Refresh"]) }
     return try await pending.value
@@ -8772,7 +8768,7 @@ extension PlaybackCoordinatorTests {
 
   func testLibraryRefreshKeepsRedirectAfterKeyRotation() async throws {
     do {
-      _ = try await delayedLibraryRefresh(status: 303) { _ = entry(in: $0, key: "new") }
+      _ = try await delayedLibraryRefresh(status: 303) { pool, _ in _ = entry(in: pool, key: "new") }
       XCTFail("跳转不能当作扫描已受理")
     } catch let error as MediaServerError {
       XCTAssertEqual(error.operation, .refreshLibrary)
@@ -8782,13 +8778,16 @@ extension PlaybackCoordinatorTests {
   }
 
   func testLibraryRefreshKeepsAcceptanceAfterKeyRotation() async throws {
-    let accepted = try await delayedLibraryRefresh(status: 204) { _ = entry(in: $0, key: "new") }
+    let accepted = try await delayedLibraryRefresh(status: 204) { pool, _ in _ = entry(in: pool, key: "new") }
     XCTAssertTrue(accepted)
   }
 
   func testLibraryRefreshDiscardsResponseAfterSessionTeardown() async throws {
     do {
-      _ = try await delayedLibraryRefresh(status: 204) { $0.tearDown() }
+      _ = try await delayedLibraryRefresh(status: 204) { pool, service in
+        service.invalidate()
+        pool.tearDown()
+      }
       XCTFail("旧会话不能发布扫描结果")
     } catch is CancellationError {}
   }
@@ -12020,12 +12019,14 @@ extension PlaybackCoordinatorTests {
     let gate = DispatchSemaphore(value: 0)
     PlaybackURLProtocol.stub.configure { $0.mediaDetailGate = gate }
     defer { gate.signal() }
+    let service = makeService()
     let coordinator = makeCoordinator(
-      makeService(), prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(20)))
+      service, prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(20)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
     coordinator.focusPrewarm(target)
     try await waitUntil { mediaDetailReads() == 1 }
     let sent = PlaybackURLProtocol.stub.requests().count
+    service.invalidate()
     coordinator.tearDown()
     gate.signal()
     try await Task.sleep(for: .milliseconds(300))
@@ -12043,25 +12044,29 @@ extension PlaybackCoordinatorTests {
     coordinator.focusPrewarm(target)
     XCTAssertTrue(coordinator.hasPendingPrewarmFocusForTesting)
 
-    revokeSuperUser(service)
+    // 同一会话里确认的版本低于应用内播放要求：可用性拒绝也要先停掉预热计时。
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.5")
     coordinator.play(target, prewarm: true)
-    XCTAssertEqual(coordinator.failure?.message, PlaybackError.notAllowed.errorDescription)
+    XCTAssertEqual(coordinator.failure?.message, PlaybackError.backendTooOld.errorDescription)
     XCTAssertFalse(coordinator.hasPendingPrewarmFocusForTesting, "被拒绝的播放也要停掉预热计时")
   }
 
-  /// 聚焦后、计时到点前失去应用内播放权限：到点也不该再预热。
-  func testPrewarmStopsWhenPlaybackPermissionIsLostBeforeTheTimer() async throws {
+  /// 聚焦后、计时到点前应用内播放变为不可用（同一会话确认的版本过低）：到点也不该再预热。
+  func testPrewarmStopsWhenInAppPlaybackBecomesUnavailableBeforeTheTimer() async throws {
     configureResumableEpisode()
     let service = makeService()
     let coordinator = makeCoordinator(
       service, prewarmTiming: PlaybackPrewarmTiming(focusDelay: .milliseconds(20)))
     let target = PlaybackTarget.serverEpisode(serverName: "emby", itemID: "e1")
     coordinator.focusPrewarm(target)
-    revokeSuperUser(service)
+    XCTAssertTrue(coordinator.hasPendingPrewarmFocusForTesting, "预热计时已经排上")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.5")
+    XCTAssertTrue(coordinator.reporterForTesting.scope.canContinue, "同一会话改设置不该作废作用域")
 
     try await Task.sleep(for: .milliseconds(300))
     XCTAssertTrue(
-      PlaybackURLProtocol.stub.requests().isEmpty, "播放权限没了，到点也不该再预热：\(PlaybackURLProtocol.stub.requests())")
+      PlaybackURLProtocol.stub.requests().isEmpty,
+      "应用内播放不可用了，到点也不该再预热：\(PlaybackURLProtocol.stub.requests())")
   }
 
   /// 电影预热在途超时：放行起播，显示信息回退到媒体服务器，作品编号缺失。
@@ -13654,7 +13659,7 @@ extension PlaybackCoordinatorTests {
     try await waitUntil { gate.continuation != nil }
     reporter.enqueue(.progress, for: item) { ran.append("queued") }
 
-    scope.invalidate()
+    service.invalidate()
     gate.continuation?.resume()
     gate.continuation = nil
     await reporter.waitForQueued()
@@ -13676,7 +13681,7 @@ extension PlaybackCoordinatorTests {
     let subscription = coordinator.evidenceUpdates.sink { updates.append($0) }
     defer { subscription.cancel() }
 
-    coordinator.tearDown()
+    service.invalidate()
     let requestsBefore = PlaybackURLProtocol.stub.requests().count
     let availability = await resolver.episodeAvailability(for: [episode], context: context)
     let lookup = await resolver.episodePlaybackLookup(for: [episode], context: context, forceRefresh: true)
@@ -14381,7 +14386,7 @@ extension PlaybackCoordinatorTests {
       await PlaybackMetadataLookup.metadata(for: item, media: media, on: connection, scope: scope)
     }
     try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path == seasonPath } }
-    scope.invalidate()
+    service.invalidate()
     gate.signal()
     let result = await lookup.value
     XCTAssertNil(result, "作用域在查季集列表期间失效时，不应返回半成品剧名元数据")
@@ -14528,7 +14533,8 @@ extension PlaybackCoordinatorTests {
     configureTvdbOnlyLibraryWithTmdbAccess()
     let episode = try groupEpisode(0)
     let directory = ScriptedTmdbDirectory(released: false)
-    let coordinator = makeCoordinator(makeService(), tmdb: directory)
+    let service = makeService()
+    let coordinator = makeCoordinator(service, tmdb: directory)
 
     let noRoundEnd = expectation(description: "拆除后不再通知补查结束")
     noRoundEnd.isInverted = true
@@ -14545,6 +14551,7 @@ extension PlaybackCoordinatorTests {
     let lookupsStarted = await directory.networkCalls
     XCTAssertGreaterThanOrEqual(lookupsStarted, 1, "补查已经发出请求")
 
+    service.invalidate()
     coordinator.tearDown()
     await directory.release()
     await fulfillment(of: [noRoundEnd], timeout: 1)
@@ -14572,6 +14579,7 @@ extension PlaybackCoordinatorTests {
     let connected = try await pool.withConnection(to: server) { _ in 1 }
     XCTAssertEqual(connected, 1, "拆除前可以正常建连")
 
+    service.invalidate()
     pool.tearDown()
     let requestsBefore = PlaybackURLProtocol.stub.requests().count
     do {
