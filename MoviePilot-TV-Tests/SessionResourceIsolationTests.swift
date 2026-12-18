@@ -53,7 +53,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertFalse(notification.isShowing)
   }
 
-  func testProtectedImageCacheAndCookieAreSessionScopedWhilePublicImagesStayShared() async throws {
+  func testProtectedImageDownloaderAndCookieAreSessionScopedWhileCacheKeyIsShared() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
 
@@ -84,6 +84,9 @@ extension SystemSessionBehaviorTests {
     let publicURL = try XCTUnwrap(URL(string: "https://image.tmdb.org/t/p/w500/poster.jpg"))
     let protectedKeyA = service.imageSource(for: protectedURL).cacheKey
     let publicKeyA = service.imageSource(for: publicURL).cacheKey
+    let downloaderA = try XCTUnwrap(service.imageDownloader(for: protectedURL))
+    XCTAssertEqual(protectedKeyA, protectedURL.absoluteString)
+    XCTAssertEqual(publicKeyA, publicURL.absoluteString)
     let modifiedRequest = service.imageRequestModifier(for: protectedURL)?.modified(
       for: URLRequest(url: protectedURL)
     )
@@ -95,8 +98,9 @@ extension SystemSessionBehaviorTests {
       token: accountB.access_token,
       currentUser: accountB
     )
-    XCTAssertNotEqual(service.imageSource(for: protectedURL).cacheKey, protectedKeyA)
+    XCTAssertEqual(service.imageSource(for: protectedURL).cacheKey, protectedKeyA)
     XCTAssertEqual(service.imageSource(for: publicURL).cacheKey, publicKeyA)
+    XCTAssertTrue(service.imageDownloader(for: protectedURL) !== downloaderA)
     XCTAssertNil(
       service.imageRequestModifier(for: protectedURL)?.modified(
         for: URLRequest(url: protectedURL)
@@ -124,8 +128,13 @@ extension SystemSessionBehaviorTests {
 
     XCTAssertTrue(service.isProtectedImageURL(protectedURL))
     XCTAssertNotNil(service.imageDownloader(for: protectedURL))
-    XCTAssertTrue(service.imageSource(for: protectedURL).cacheKey.hasPrefix("moviepilot-protected:"))
+    XCTAssertNotNil(service.imageRedirectHandler(for: protectedURL))
+    XCTAssertNotNil(service.imageRequestModifier(for: protectedURL))
+    XCTAssertEqual(service.imageSource(for: protectedURL).cacheKey, protectedURL.absoluteString)
     XCTAssertFalse(service.isProtectedImageURL(wrongRootURL))
+    XCTAssertNil(service.imageDownloader(for: wrongRootURL))
+    XCTAssertNil(service.imageRedirectHandler(for: wrongRootURL))
+    XCTAssertNil(service.imageRequestModifier(for: wrongRootURL))
   }
 
   func testMediaPreloaderPreservesSameAccountRefreshAndClearsAccountSwitchSynchronously() {

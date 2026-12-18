@@ -4285,20 +4285,14 @@ class APIService: ObservableObject {
     }
   }
 
+  /// 已下载图片按完整地址共享内存和磁盘缓存；受保护图片的凭据、下载器和跳转仍归当前会话实例。
+  /// 前提：MoviePilot 图片接口（`/system/img`、`/system/cache/image`）不按用户区分同一地址的返回内容，
+  /// 若后端改为按用户校验图片权限或返回不同内容，须重新评估缓存分区。
   func imageSource(for url: URL) -> Source {
     if url.isFileURL {
       return .provider(LocalFileImageDataProvider(fileURL: url))
     }
-    let resource: KF.ImageResource
-    if isProtectedImageURL(url) {
-      resource = KF.ImageResource(
-        downloadURL: url,
-        cacheKey: "moviepilot-protected:\(session.imageNamespace):\(url.absoluteString)"
-      )
-    } else {
-      resource = KF.ImageResource(downloadURL: url)
-    }
-    return .network(resource)
+    return .network(KF.ImageResource(downloadURL: url))
   }
 
   func imageOptions(for url: URL) -> KingfisherOptionsInfo {
