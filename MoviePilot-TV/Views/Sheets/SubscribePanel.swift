@@ -13,7 +13,7 @@ import SwiftUI
 /// 出错统一处理：加载失败、订阅（保存）失败、之后启用或搜索失败，都在按钮上方显示一行原因，
 /// 能重试时下面再放一个「重试」；「订阅」「订阅设置」不藏，默认焦点仍在「订阅」。
 /// 加载失败时直接按「订阅」或「订阅设置」也会先重新加载，成功后接着做。
-/// 加载失败又不能重试（需要关掉重开）时，「订阅设置」不可用，主按钮变成「关闭」。
+/// 不能重试时禁用设置，主按钮变成「关闭」。
 struct SubscribePanel: View {
   @ObservedObject var viewModel: SubscribeSheetViewModel
   let isSaving: Bool
@@ -98,6 +98,7 @@ struct SubscribePanel: View {
       subscribeButton(focus: $isConfirmFocused)
     } row: { field in
       row(field, ruleOptions: ruleOptions)
+        .disabled(viewModel.mustClose)
     }
   }
 
@@ -162,7 +163,7 @@ struct SubscribePanel: View {
 
   /// 出错原因：加载失败优先，其次是订阅时的失败。
   private var statusMessage: String? {
-    viewModel.loadErrorMessage ?? viewModel.errorMessage
+    viewModel.loadErrorMessage ?? viewModel.errorMessage ?? viewModel.filterGroupWarning
   }
 
   private var isBusy: Bool { isSaving || isReloading || viewModel.isLoading || viewModel.isReleasingEpisodeTrial }
@@ -188,8 +189,9 @@ struct SubscribePanel: View {
   }
 
   /// 「重试」做什么：加载失败且能重试时重新加载；订阅（保存）失败或之后启用、搜索失败时再提交一次。
-  /// 加载失败但不能重试（需要关掉重开）时没有「重试」。
+  /// 搜索结果未确认时不能用「重试」重复提交任务。
   private var retryAction: (() -> Void)? {
+    guard !viewModel.mustClose else { return nil }
     if viewModel.loadErrorMessage != nil {
       guard viewModel.canRetryLoad else { return nil }
       return {
@@ -201,10 +203,16 @@ struct SubscribePanel: View {
         }
       }
     }
-    guard viewModel.errorMessage != nil else { return nil }
+    if viewModel.errorMessage != nil {
+      return {
+        guard isContentVisible else { return }
+        onSubscribe()
+      }
+    }
+    guard viewModel.canRetryFilterGroups else { return nil }
     return {
-      guard isContentVisible else { return }
-      onSubscribe()
+      guard isContentVisible, !isSaving else { return }
+      viewModel.retryFilterGroups()
     }
   }
 
@@ -270,6 +278,7 @@ struct SubscribePanel: View {
     case .quality, .resolution, .effect, .sites, .downloader, .savePath, .searchImdb, .keyword, .include,
       .exclude, .filterGroups, .customWords:
       SubscribeRuleFieldRow(field: field, subscribe: $viewModel.subscribe, options: ruleOptions)
+        .disabled(field == .filterGroups && !viewModel.canEditFilterGroups)
     }
   }
 

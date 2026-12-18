@@ -50,6 +50,7 @@ final class ResourceSearchSession: ObservableObject {
   private var networkTask: Task<Void, Never>?
   private var projectionTask: Task<Void, Never>?
   private var sessionSubscription: AnyCancellable?
+  private var ruleAccessObservation: AnyCancellable?
   private var started = false
   private var collectionStartCount = 0
   private var publishedPages: [String: Int] = [:]
@@ -90,11 +91,14 @@ final class ResourceSearchSession: ObservableObject {
     self.runs = SearchRunGate(apiService: apiService)
     // 以字节预算限制整次收集，另留系统和 UI 余量；不按某个资源条数假定对象大小。
     self.capacityBytes = capacityBytes ?? min(64 * 1024 * 1024, Int(ProcessInfo.processInfo.physicalMemory / 32))
-    // UI 作用域按账号和权限复用；同账号刷新令牌也会更换请求 epoch，需收尾旧搜索。
+    ruleAccessObservation = apiService.ruleAccessChanges.sink { [weak self] _ in
+      guard let self, started, isSessionValid, !rulesBypassed else { return }
+      prepareRules()
+    }
+    // 所属实例失效才收尾搜索。同账号换票保留已收到的结果。
     sessionSubscription = apiService.sessionInvalidationPublisher(for: session).sink { [weak self] in
       guard let self else { return }
       self.cancel()
-      self.rulePending = false
       self.canReapplyRules = false
       self.errorMessage = "登录状态已更新，请返回后重新搜索。"
     }
@@ -123,7 +127,7 @@ final class ResourceSearchSession: ObservableObject {
     return "没有符合当前筛选条件的资源，可以清除筛选。"
   }
   private var isSessionValid: Bool {
-    apiService.isSessionUnchanged(from: session) && apiService.canAccess(.search)
+    apiService.isSessionUnchanged(from: session) && apiService.accessPolicy.canSearchResources
   }
   private var settings: ResourceProjectionSettings {
     .init(filters: filterForm, sortField: sortField.rawValue, sortType: sortType.rawValue)
@@ -175,6 +179,8 @@ final class ResourceSearchSession: ObservableObject {
   }
 
   func cancel() {
+    ruleAccessObservation?.cancel()
+    rulePending = false
     runs.end()
     networkTask?.cancel(); ruleTask?.cancel(); projectionTask?.cancel()
     networkTask = nil; ruleTask = nil; projectionTask = nil
@@ -185,7 +191,8 @@ final class ResourceSearchSession: ObservableObject {
     ruleTask?.cancel()
     let hardID = SystemViewModel.currentSelectedHardFilterRuleId(apiService: apiService)
     let softID = SystemViewModel.currentSelectedSoftFilterRuleId(apiService: apiService)
-    let shouldFetch = apiService.canRequestSuperUserEndpoints && (hardID != nil || softID != nil)
+    let hasSelection = hardID != nil || softID != nil
+    let shouldFetch = hasSelection && apiService.accessPolicy.canReadRules
     refreshRuleAvailability()
     rulePending = true
     let api = apiService
@@ -199,7 +206,8 @@ final class ResourceSearchSession: ObservableObject {
         await self.processor.configure(selection)
         guard !Task.isCancelled, self.isSessionValid, self.rulePending else { return }
         self.rulePending = false
-        self.ruleNotice = nil
+        self.ruleNotice = hasSelection && !shouldFetch
+          ? "暂时无法读取已选的 TV 过滤规则，当前结果未应用这些规则。" : nil
         if !self.isCollecting { self.publishSnapshot(refreshTime: true) }
       } catch {
         guard let self, !Task.isCancelled, self.isSessionValid, self.rulePending,
@@ -208,7 +216,8 @@ final class ResourceSearchSession: ObservableObject {
         guard !Task.isCancelled, self.isSessionValid, self.rulePending else { return }
         self.rulePending = false
         self.rulesBypassed = true
-        self.ruleNotice = "TV 过滤规则加载失败，本次搜索不应用 TV 过滤。"
+        self.ruleNotice = APIError.readFailureText(
+          error, fallback: "TV 过滤规则加载失败，本次搜索不应用 TV 过滤。", prefix: "本次搜索不应用 TV 过滤。")
         if !self.isCollecting { self.publishSnapshot(refreshTime: true) }
       }
     }
@@ -228,7 +237,10 @@ final class ResourceSearchSession: ObservableObject {
   }
 
   func refreshRuleAvailability() {
-    guard isSessionValid else { return }
+    guard isSessionValid, apiService.accessPolicy.canReadRules else {
+      canReapplyRules = false
+      return
+    }
     canReapplyRules = canReapplyRules || rulesBypassed
       || SystemViewModel.currentSelectedHardFilterRuleId(apiService: apiService) != nil
       || SystemViewModel.currentSelectedSoftFilterRuleId(apiService: apiService) != nil
@@ -276,6 +288,8 @@ final class ResourceSearchSession: ObservableObject {
           if !attempt.transaction.isComplete { throw ResourceSearchFailure.incompletePage }
         } catch is PageFinished {
           // 完整结果和页事实已一起提交，可以关闭该连接。
+        } catch is CancellationError {
+          // 候选登录或会话切换打断了这次收集：不是搜索失败，不写错误，按当前运行收尾。
         } catch {
           guard runs.isCurrent(current) else { return }
           self?.fail(error, attempt: attempt)
@@ -383,7 +397,7 @@ final class ResourceSearchSession: ObservableObject {
     if case ResourceSearchFailure.capacity = error {
       reachedCapacity = true
     } else {
-      errorMessage = error.localizedDescription
+      errorMessage = APIError.readFailureText(error)
     }
     if let source = attempt.transaction.source {
       cursors[source]?.failed = true

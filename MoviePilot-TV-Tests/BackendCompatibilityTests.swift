@@ -471,12 +471,11 @@ private final class BackendCompatibilityCoverage {
 
 private extension Error {
   var isBackendCompatibilityNoAccessibleFeatureLoginRejection: Bool {
-    guard let apiError = self as? APIError,
-      case APIError.serverMessage(let message) = apiError
-    else {
-      return false
+    switch self as? APIError {
+    case .serverMessage(let message), .httpStatus(_, let message?, _):
+      return message.contains("没有可访问的功能权限")
+    default: return false
     }
-    return message.contains("没有可访问的功能权限")
   }
 
   var isBackendCompatibilityPermissionDenied: Bool {
@@ -485,14 +484,16 @@ private extension Error {
       case .unauthorized, .authenticationChallenge, .confirmedForbidden, .credentialsRejected,
         .mfaUnsupported:
         return true
-      case .serverMessage(let message):
+      case .httpStatus(502...504, _, _):
+        return false
+      case .serverMessage(let message), .httpStatus(_, let message?, _):
         return message.contains("权限") || message.localizedCaseInsensitiveContains("permission")
           || message.localizedCaseInsensitiveContains("forbidden")
           || message.localizedCaseInsensitiveContains("unauthorized")
-      case .unknown, .gatewayStatus:
+      case .unknown, .httpStatus, .invalidResponse, .requestRejected:
         return false
       case .invalidURL, .networkError, .decodingError, .backendVersionUnavailable,
-        .credentialsUnavailable:
+        .credentialsUnavailable, .untrustedRedirect, .writeNotSent:
         return false
       }
     }
@@ -531,14 +532,14 @@ final class BackendCompatibilityEnvironmentParsingTests: XCTestCase {
     service.replaceSessionForTesting(baseURL: config.baseURL, token: token.access_token,
       currentUser: token, cookies: [cookie])
     let url = try XCTUnwrap(URL(string: "\(config.baseURL)/api/v1/system/img/0"))
-    let epoch = service.sessionSnapshot().epoch
+    let epoch = service.sessionSnapshot().instanceID
     let observed: String? = await runBackendCompatibilityStep("resource cookie", service: service, config: config) {
-      XCTAssertEqual(service.sessionSnapshot().epoch, epoch)
+      XCTAssertEqual(service.sessionSnapshot().instanceID, epoch)
       return service.imageRequestModifier(for: url)?.modified(for: URLRequest(url: url))?
         .value(forHTTPHeaderField: "Cookie") ?? "missing"
     }
     XCTAssertEqual(observed, "resource_token=account-a-cookie")
-    XCTAssertEqual(service.sessionSnapshot().epoch, epoch)
+    XCTAssertEqual(service.sessionSnapshot().instanceID, epoch)
 
     let other = Token(access_token: "account-b-token", token_type: "bearer",
       super_user: FlexibleBool(true), permissions: nil, user_name: "account-b", avatar: nil)
@@ -677,7 +678,7 @@ final class BackendCompatibilityEnvironmentParsingTests: XCTestCase {
 
     XCTAssertTrue(
       config.isExpectedPermissionDiagnostic(
-        APIError.serverMessage("403: Forbidden"),
+        APIError.httpStatus(statusCode: 403, message: "Forbidden"),
         requirement: .permission(.manage)
       )
     )
@@ -685,7 +686,8 @@ final class BackendCompatibilityEnvironmentParsingTests: XCTestCase {
 
   @MainActor
   func testBackendCompatibilityStepSkipsOperationWhenAccountLacksRequiredAccess() async {
-    let service = APIService.shared
+    let manager = APIService.isolatedManager()
+    var service: APIService { manager.current }
     let snapshot = BackendServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -730,7 +732,8 @@ final class BackendCompatibilityEnvironmentParsingTests: XCTestCase {
 
   @MainActor
   func testBackendCompatibilityStepRecordsOnlyExecutedOperation() async {
-    let service = APIService.shared
+    let manager = APIService.isolatedManager()
+    var service: APIService { manager.current }
     let snapshot = BackendServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -779,7 +782,8 @@ final class BackendCompatibilityPermissionBehaviorTests: XCTestCase {
   @MainActor
   func testDedicatedPermissionAccountsExposeOnlySinglePermissionAndTVBehavior() async throws {
     let config = try BackendCompatibilityConfig.loadOrSkip()
-    let service = APIService.shared
+    let manager = APIService.isolatedManager()
+    var service: APIService { manager.current }
     let snapshot = BackendServiceSnapshot.capture(service: service)
     defer {
       snapshot.restore(to: service)
@@ -832,11 +836,7 @@ final class BackendCompatibilityPermissionBehaviorTests: XCTestCase {
       )
 
       clearBackendCompatibilityStoredCredentials()
-      service.baseURLForTesting = config.baseURL
-      service.tokenForTesting = nil
-      service.currentUserForTesting = nil
-
-      let token = try await service.login(username: account.username, password: account.password)
+      let token = try await service.fixtureManager.login(username: account.username, password: account.password, serverURL: config.baseURL)
       accounts.append(
         BackendPermissionBehaviorAccount(
           account: account,
@@ -963,9 +963,11 @@ final class BackendCompatibilityPermissionBehaviorTests: XCTestCase {
 @MainActor
 private func runBackendCompatibilityAccounts(
   config: BackendCompatibilityConfig,
-  service: APIService,
+  service original: APIService,
   operation: @MainActor (APIService, BackendCompatibilityConfig) async throws -> Void
 ) async throws {
+  let manager = try XCTUnwrap(original.sessionManager)
+  var service: APIService { manager.current }
   clearBackendCompatibilityStoredCredentials()
 
   var ranAccountCount = 0
@@ -973,13 +975,9 @@ private func runBackendCompatibilityAccounts(
 
   for account in config.accounts {
     clearBackendCompatibilityStoredCredentials()
-    service.baseURLForTesting = config.baseURL
-    service.tokenForTesting = nil
-    service.currentUserForTesting = nil
-
     let token: Token
     do {
-      token = try await service.login(username: account.username, password: account.password)
+      token = try await service.fixtureManager.login(username: account.username, password: account.password, serverURL: config.baseURL)
     } catch {
       if error.isBackendCompatibilityNoAccessibleFeatureLoginRejection {
         let diagnostic = "account=\(account.username), label=\(account.label)"
@@ -1101,7 +1099,7 @@ private struct BackendServiceSnapshot {
       baseURL: service.baseURL,
       token: service.token,
       currentUser: service.currentUser,
-      loginDraft: service.loginDraft,
+      loginDraft: service.fixtureManager.loginDraft,
       settings: service.settings,
       useImageCache: service.useImageCache,
       serverURLDefaults: UserDefaults.standard.string(forKey: "serverURL"),
@@ -1126,8 +1124,8 @@ private struct BackendServiceSnapshot {
       token: token,
       currentUser: currentUser
     )
-    service.loginDraft = loginDraft
-    service.settings = settings
+    service.fixtureManager.loginDraft = loginDraft
+    service.settingsForTesting = settings
     service.useImageCache = useImageCache
     service.restorePersistenceSnapshotForTesting(persistence)
     if let serverURLDefaults {
@@ -1252,6 +1250,7 @@ private enum BackendCompatibilityProbeError: Error, CustomStringConvertible {
 
 @MainActor
 private struct BackendCompatibilityCollector {
+  let service: APIService
   private(set) var mediaByID: [String: MediaInfo] = [:]
   private(set) var peopleByID: [String: Person] = [:]
   private(set) var imageCandidates: [BackendImageCandidate] = []
@@ -1266,14 +1265,14 @@ private struct BackendCompatibilityCollector {
     mediaByID[media.id] = media
     let record = media.compatibilityTitle
     addImage(
-      url: media.imageURLs.poster,
+      url: media.imageURLs(using: service).poster,
       rawURLString: media.poster_path?.replacingOccurrences(of: "original", with: "w500"),
       surface: surface,
       record: record,
       field: "poster"
     )
     addImage(
-      url: media.imageURLs.backdrop,
+      url: media.imageURLs(using: service).backdrop,
       rawURLString: media.backdrop_path,
       surface: surface,
       record: record,
@@ -1292,8 +1291,8 @@ private struct BackendCompatibilityCollector {
   mutating func addPerson(_ person: Person, surface: String) {
     peopleByID[person.id] = person
     addImage(
-      url: person.imageURLs.profile,
-      rawURLString: person.compatibilityRawImageURL,
+      url: person.imageURLs(using: service).profile,
+      rawURLString: person.compatibilityRawImageURL(using: service),
       surface: surface,
       record: person.compatibilityName,
       field: "profile"
@@ -1303,7 +1302,7 @@ private struct BackendCompatibilityCollector {
   mutating func addSubscriptions(_ subscriptions: [Subscribe], surface: String) {
     for subscription in subscriptions {
       addImage(
-        url: subscription.imageURLs.poster,
+        url: subscription.imageURLs(using: service).poster,
         rawURLString: subscription.poster,
         surface: surface,
         record: subscription.name,
@@ -1316,7 +1315,7 @@ private struct BackendCompatibilityCollector {
     for share in shares {
       let record = share.share_title ?? share.name ?? share.id
       addImage(
-        url: share.imageURLs.poster,
+        url: share.imageURLs(using: service).poster,
         rawURLString: share.poster,
         surface: surface,
         record: record,
@@ -1329,7 +1328,7 @@ private struct BackendCompatibilityCollector {
   mutating func addLatestMedia(_ items: [MediaServerPlayItem], surface: String) {
     for item in items {
       addImage(
-        url: item.imageURLs().image,
+        url: item.imageURLs(using: service).image,
         rawURLString: item.image,
         surface: surface,
         record: item.title,
@@ -1341,7 +1340,7 @@ private struct BackendCompatibilityCollector {
   mutating func addDownloading(_ items: [DownloadingInfo], surface: String) {
     for item in items {
       addImage(
-        url: item.media?.imageURLs.image,
+        url: item.media?.imageURLs(using: service).image,
         rawURLString: item.media?.image,
         surface: surface,
         record: item.name ?? item.title ?? item.id,
@@ -1353,8 +1352,8 @@ private struct BackendCompatibilityCollector {
   mutating func addSeasons(_ seasons: [TmdbSeason], surface: String) {
     for season in seasons {
       addImage(
-        url: season.imageURLs.poster,
-        rawURLString: season.compatibilityRawPosterURL,
+        url: season.imageURLs(using: service).poster,
+        rawURLString: season.compatibilityRawPosterURL(using: service),
         surface: surface,
         record: season.name ?? "season \(season.season_number ?? 0)",
         field: "poster"
@@ -1508,13 +1507,14 @@ private func localSubtitleDownloadStorage(_ storage: String?) throws -> String {
 /// 标题和媒体样本都走详情、首页使用的生产请求构造，不另写一套参数。
 @MainActor
 private func backendSubtitleSearchSamples(
+  service: APIService,
   titleQueries: [String],
   mediaIDs: [String],
   mediaType: String?,
   season: Int?,
   sites: String?
 ) -> (samples: [BackendSubtitleSearchSample], rejectedMediaIDs: [String]) {
-  let handler = MediaActionHandler(apiService: .shared)
+  let handler = MediaActionHandler(apiService: service)
   var samples: [BackendSubtitleSearchSample] = []
   for query in titleQueries {
     guard let request = MediaActionHandler.titleSubtitleSearchRequest(keyword: query, sites: sites) else {
@@ -1808,7 +1808,13 @@ private func downloadFirstSubtitle(
   }
   let finished = await waitForVoidTask(task, seconds: 180)
   // 等下载任务自己结束后再读 remoteExchange。超时取消和响应同时到达时，以接口是否已经返回为准。
-  if model.remoteExchange != .serverFinished {
+  switch model.remoteExchange {
+  case .failed(.notSent):
+    return .interrupted("Subtitle download stopped before submission.", requestSent: false)
+  case .succeeded, .failed(.rejected), .failed(.businessFailure):
+    // 同步接口已经返回，仍须清理可能部分写入的字幕。
+    break
+  case .pending, .failed(.unknown):
     model.close()
     let reason = Task.isCancelled
       ? "cancelled before the server response"
@@ -1975,6 +1981,7 @@ private func executeStorageRequest(_ request: URLRequest) async -> BackendStorag
 final class BackendSubtitleSearchSampleTests: XCTestCase {
   func testTitleAndMediaSamplesUseProductionSubtitleRequests() {
     let built = backendSubtitleSearchSamples(
+      service: APIService.isolatedTestingInstance(),
       titleQueries: ["流浪地球", "  "],
       mediaIDs: ["tmdb:603", "not-an-id"],
       mediaType: "电影",
@@ -2008,6 +2015,7 @@ final class BackendSubtitleSearchSampleTests: XCTestCase {
 
   func testCollectionMediaIsNotASubtitleSample() {
     let built = backendSubtitleSearchSamples(
+      service: APIService.isolatedTestingInstance(),
       titleQueries: [],
       mediaIDs: ["douban:123"],
       mediaType: "合集",
@@ -2127,7 +2135,7 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
         service: service,
         config: config
       ) {
-        let viewModel = SystemViewModel()
+        let viewModel = SystemViewModel(apiService: service)
         await viewModel.loadSystemInfo()
         XCTAssertNotNil(
           viewModel.backendVersion?.nilIfBlank,
@@ -2308,7 +2316,7 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
       }
       let keywords = uniqueStrings(mediaSearch ? config.resourceMediaIDs : config.resourceQueries)
       let settings = try await service.fetchSettings()
-      guard ResourceSearchQuery.supportsPaging(backendVersion: settings.BACKEND_VERSION) else {
+      guard ResourceSearchQuery.supportsPaging(backendVersion: BackendVersion(settings.BACKEND_VERSION)) else {
         throw XCTSkip("TV uses legacy search on backend \(settings.BACKEND_VERSION ?? "unknown").")
       }
       print("Manual paging backend=\(settings.BACKEND_VERSION ?? "unknown"), entry=\(label)")
@@ -2436,6 +2444,7 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
           }
         }
         let built = backendSubtitleSearchSamples(
+          service: service,
           titleQueries: titleQueries,
           mediaIDs: mediaIDs,
           mediaType: config.subtitleMediaType,
@@ -2490,7 +2499,7 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
         let siteFilter = SiteFilterViewModel(apiService: service)
         await siteFilter.loadSites()
         XCTAssertTrue(siteFilter.hasLoadedSites)
-        XCTAssertTrue(siteFilter.loadedSitesAuthoritative)
+        XCTAssertTrue(siteFilter.siteScope.range.includesAllEnabledSites)
         siteFilter.selectedSites = []
 
         let allSites = try await service.fetchAllSites()
@@ -2601,7 +2610,7 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
     ) { service, config in
       _ = try await service.fetchSettings()
 
-      var collector = BackendCompatibilityCollector()
+      var collector = BackendCompatibilityCollector(service: service)
 
       await scanMediaServerLatest(service: service, config: config, collector: &collector)
       await scanSubscriptions(service: service, config: config, collector: &collector)
@@ -3294,7 +3303,7 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
     )
 
     for person in supportedPeople {
-      let rawURL = person.compatibilityRawImageURL
+      let rawURL = person.compatibilityRawImageURL(using: service)
       // 数据源官方默认空白图（豆瓣 personage-default/celebrity-default、
       // AniList anilistcdn/.../default.jpg、Bangumi no_icon_*）在 TV 端统一
       // 拦截为占位符，不参与 Web 对齐。
@@ -3322,7 +3331,7 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
 
       if isFilteredPlaceholder {
         XCTAssertNil(
-          person.imageURLs.profile,
+          person.imageURLs(using: service).profile,
           "Official placeholder must use the local fallback for \(person.compatibilityName) [\(person.source ?? "unknown")]",
           file: file,
           line: line
@@ -3334,7 +3343,7 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
       guard let expected = expectedURL?.absoluteString else { continue }
 
       XCTAssertEqual(
-        person.imageURLs.profile?.absoluteString,
+        person.imageURLs(using: service).profile?.absoluteString,
         expected,
         "Person image selection differs from MP Web for \(person.compatibilityName) [\(person.source ?? "unknown")]",
         file: file,
@@ -3920,7 +3929,8 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
   ) async throws {
     let coverage = BackendCompatibilityCoverage()
     let config = try BackendCompatibilityConfig.loadOrSkip().tracking(coverage)
-    let service = APIService.shared
+    let manager = APIService.isolatedManager()
+    var service: APIService { manager.current }
     let snapshot = BackendServiceSnapshot.capture(service: service)
 
     defer {
@@ -4758,6 +4768,7 @@ final class BackendCompatibilitySideEffectTests: XCTestCase {
           return
         }
         let built = backendSubtitleSearchSamples(
+          service: service,
           titleQueries: [],
           mediaIDs: [mediaID],
           mediaType: config.subtitleMediaType,
@@ -4834,7 +4845,8 @@ final class BackendCompatibilitySideEffectTests: XCTestCase {
       )
     }
 
-    let service = APIService.shared
+    let manager = APIService.isolatedManager()
+    var service: APIService { manager.current }
     let snapshot = BackendServiceSnapshot.capture(service: service)
 
     defer {
@@ -4977,10 +4989,10 @@ private extension Person {
   }
 
   @MainActor
-  var compatibilityRawImageURL: String? {
+  func compatibilityRawImageURL(using service: APIService) -> String? {
     if source == "themoviedb" {
       guard let profilePath = profile_path else { return nil }
-      let domain = APIService.shared.settings?.TMDB_IMAGE_DOMAIN ?? "image.tmdb.org"
+      let domain = service.settings?.TMDB_IMAGE_DOMAIN ?? "image.tmdb.org"
       return "https://\(domain)/t/p/w600_and_h900_bestv2\(profilePath)"
     }
 
@@ -5002,12 +5014,12 @@ private extension Person {
 
 private extension TmdbSeason {
   @MainActor
-  var compatibilityRawPosterURL: String? {
+  func compatibilityRawPosterURL(using service: APIService) -> String? {
     guard let posterPath = poster_path?.nilIfBlank else { return nil }
     if posterPath.hasPrefix("http") {
       return posterPath
     }
-    let domain = APIService.shared.settings?.TMDB_IMAGE_DOMAIN ?? "image.tmdb.org"
+    let domain = service.settings?.TMDB_IMAGE_DOMAIN ?? "image.tmdb.org"
     return "https://\(domain)/t/p/w500\(posterPath)"
   }
 }

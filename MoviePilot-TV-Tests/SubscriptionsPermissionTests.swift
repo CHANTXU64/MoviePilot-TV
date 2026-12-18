@@ -145,7 +145,7 @@ private struct SubscriptionPermissionServiceSnapshot {
     service.baseURLForTesting = baseURL
     service.tokenForTesting = token
     service.currentUserForTesting = currentUser
-    service.settings = settings
+    service.settingsForTesting = settings
     service.useImageCache = useImageCache
     restoreDefaults(value: serverURLDefaults, forKey: "serverURL")
     restoreCredential(account: "accessToken", keychainValue: tokenKeychain, defaultsValue: tokenDefaults)

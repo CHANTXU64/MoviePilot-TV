@@ -6,6 +6,8 @@ import XCTest
 
 @MainActor
 final class GridImageLifecycleControllerTests: XCTestCase {
+  @MainActor private lazy var fixtureClient = APIService.isolatedTestingInstance()
+
   private let columnCount = 6
 
   func testVisibleGridStartsWithTopRowsAndFirstValidFocusOpensCurrentWindow() {
@@ -41,7 +43,7 @@ final class GridImageLifecycleControllerTests: XCTestCase {
     }
     try imageData.write(to: url)
     let processor = DownsamplingImageProcessor(size: CGSize(width: 32, height: 48))
-    let cacheKey = APIService.shared.imageSource(for: url).cacheKey
+    let cacheKey = fixtureClient.imageSource(for: url).cacheKey
     defer {
       try? FileManager.default.removeItem(at: url)
       ImageCache.default.removeImage(forKey: cacheKey, processorIdentifier: processor.identifier)
@@ -53,14 +55,15 @@ final class GridImageLifecycleControllerTests: XCTestCase {
     controller.setUsesFocusWindow(false)
     let slot = PageImageSlot(
       key: cacheKey, url: url, processor: processor, role: .content,
-      skipsMemoryCache: true, loadsDiskFileSynchronously: false, fadeDuration: 0
+      skipsMemoryCache: true, loadsDiskFileSynchronously: false, fadeDuration: 0,
+      apiService: fixtureClient
     )
     slot.setGridImageDemandContext(
       GridImageDemandContext(controller: controller, listIdentity: listIdentity, itemID: "item-18", itemIndex: 18)
     )
     let demandID = UUID()
     slot.setDemand(id: demandID, isEnabled: true)
-    let originalSurface = PageManagedImageView()
+    let originalSurface = PageManagedImageView(apiService: fixtureClient)
     slot.attach(originalSurface, demandID: demandID)
     for _ in 0..<200 where originalSurface.image == nil {
       try await Task.sleep(for: .milliseconds(10))
@@ -78,7 +81,7 @@ final class GridImageLifecycleControllerTests: XCTestCase {
     XCTAssertEqual(
       ImageCache.default.imageCachedType(forKey: cacheKey, processorIdentifier: processor.identifier), .memory
     )
-    let restoredSurface = PageManagedImageView()
+    let restoredSurface = PageManagedImageView(apiService: fixtureClient)
     slot.attach(restoredSurface, demandID: demandID)
     for _ in 0..<200 where restoredSurface.image == nil {
       try await Task.sleep(for: .milliseconds(10))
@@ -241,7 +244,7 @@ final class GridImageLifecycleControllerTests: XCTestCase {
 
   func testNavigationDepthDoesNotDisarmButActualStackReleaseDoes() {
     let coordinator = ImageNavigationCoordinator(
-      apiService: .testingInstance()
+      apiService: .detailTestingInstance()
     )
     coordinator.setStackForeground(true)
     let listIdentity = GridListIdentity.make()
@@ -279,7 +282,7 @@ final class GridImageLifecycleControllerTests: XCTestCase {
 
   func testRapidTabRoundTripWithoutActualReleaseKeepsArmedWindow() async throws {
     let coordinator = ImageNavigationCoordinator(
-      apiService: .testingInstance(),
+      apiService: .detailTestingInstance(),
       tabTransitionImageRetention: .milliseconds(20)
     )
     coordinator.setStackForeground(true)
@@ -306,7 +309,7 @@ final class GridImageLifecycleControllerTests: XCTestCase {
 
   func testSelectedSceneBackgroundKeepsArmedWindowWithoutAcceptingFocus() {
     let coordinator = ImageNavigationCoordinator(
-      apiService: .testingInstance()
+      apiService: .detailTestingInstance()
     )
     coordinator.setStackForeground(true)
     let listIdentity = GridListIdentity.make()
@@ -344,7 +347,7 @@ final class GridImageLifecycleControllerTests: XCTestCase {
 
   func testTabInteractionGateUpdatesSynchronouslyWithoutViewOnChange() {
     let coordinator = ImageNavigationCoordinator(
-      apiService: .testingInstance()
+      apiService: .detailTestingInstance()
     )
     coordinator.setStackForeground(true)
     let listIdentity = GridListIdentity.make()
@@ -385,7 +388,7 @@ final class GridImageLifecycleControllerTests: XCTestCase {
 
   func testLateFocusCannotRearmReleasedGrid() {
     let coordinator = ImageNavigationCoordinator(
-      apiService: .testingInstance()
+      apiService: .detailTestingInstance()
     )
     coordinator.setStackForeground(true)
     let listIdentity = GridListIdentity.make()
@@ -419,7 +422,7 @@ final class GridImageLifecycleControllerTests: XCTestCase {
 
   func testReleasedStackReturnRestoresOnlyTopRowsBeforeCardFocus() {
     let coordinator = ImageNavigationCoordinator(
-      apiService: .testingInstance()
+      apiService: .detailTestingInstance()
     )
     coordinator.setStackForeground(true)
     let listIdentity = GridListIdentity.make()
@@ -480,7 +483,7 @@ final class GridImageLifecycleControllerTests: XCTestCase {
 
   func testSlotGateStartsTopRowsButNeverOldDeepWindowBeforeNewFocus() {
     let coordinator = ImageNavigationCoordinator(
-      apiService: .testingInstance()
+      apiService: .detailTestingInstance()
     )
     coordinator.setStackForeground(true)
     let listIdentity = GridListIdentity.make()
@@ -559,7 +562,8 @@ final class GridImageLifecycleControllerTests: XCTestCase {
       loadsDiskFileSynchronously: false,
       fadeDuration: 0,
       performsImageRetrieval: false,
-      lifecycle: lifecycle
+      lifecycle: lifecycle,
+      apiService: fixtureClient
     )
   }
 

@@ -10,7 +10,7 @@ final class MediaSourceOptionsModel: ObservableObject {
   @Published private(set) var options = MediaSourceOption.builtinMedia
   private let apiService: APIService
 
-  init(apiService: APIService = .shared) {
+  init(apiService: APIService) {
     self.apiService = apiService
   }
 

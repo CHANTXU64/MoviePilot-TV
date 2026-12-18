@@ -12,11 +12,11 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
     case editing, submitting(Target), completed, failed(String), invalidated, closed
   }
 
-  /// 只有字幕下载接口返回业务结果才算服务端处理结束。代理 502/503/504、取消、超时和断线都还可能继续落盘。
+  /// 压缩包逐个保存字幕。即使收到业务失败回执，也可能已有文件落盘。
   enum RemoteExchange: Equatable {
     case pending
-    case serverFinished
-    case interrupted
+    case succeeded
+    case failed(APIError.WriteFailure)
   }
 
   let subtitle: SubtitleInfo
@@ -30,14 +30,14 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
   @Published private(set) var isLoadingDirectories = false
 
   private let onDownloaded: (String?) -> Void
-  private let apiService: APIService
+  let apiService: APIService
   private let session: APIServiceSessionSnapshot
   private var downloadTask: Task<Void, Never>?
   private var sessionSubscription: AnyCancellable?
 
   init(
     subtitle: SubtitleInfo, request: SubtitleSearchRequest,
-    apiService: APIService = .shared, session: APIServiceSessionSnapshot? = nil,
+    apiService: APIService, session: APIServiceSessionSnapshot? = nil,
     bindsCurrentMedia: Bool = true,
     onDownloaded: @escaping (String?) -> Void = { _ in }
   ) {
@@ -62,7 +62,7 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
   nonisolated deinit { downloadTask?.cancel() }
 
   private var isSessionValid: Bool {
-    apiService.isSessionUnchanged(from: session) && apiService.canAccess(.search)
+    apiService.isSessionUnchanged(from: session) && apiService.accessPolicy.canSearchResources
   }
   var canEdit: Bool {
     guard isSessionValid else { return false }
@@ -164,7 +164,7 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
       return
     } catch {
       guard state != .closed, isSessionValid, !Task.isCancelled else { return }
-      directoryError = error.localizedDescription
+      directoryError = APIError.readFailureText(error)
     }
   }
 
@@ -187,7 +187,7 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
         )
         // 正常返回说明同步下载接口已经结束。先记下这个事实，再决定能否把成功显示出来。
         guard let self else { return }
-        self.remoteExchange = .serverFinished
+        self.remoteExchange = .succeeded
         guard apiService.isSessionUnchanged(from: session),
           self.state == .submitting(target) else { return }
         // 超时会直接取消任务。响应已经回来也不能把已取消的下载显示成成功。
@@ -203,16 +203,12 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
         self.state = .completed
       } catch {
         guard let self else { return }
-        if Self.serverFinished(error) {
-          self.remoteExchange = .serverFinished
-        } else if self.remoteExchange == .pending {
-          self.remoteExchange = .interrupted
-        }
+        self.remoteExchange = .failed(.init(error))
         guard self.state == .submitting(target) else { return }
         if error is CancellationError || Task.isCancelled {
           self.state = .failed(Self.interruptedDownloadMessage)
         } else {
-          self.state = .failed(error.localizedDescription)
+          self.state = .failed(Self.failureMessage(error))
         }
       }
     }
@@ -229,7 +225,7 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
       return
     }
     if remoteExchange == .pending {
-      remoteExchange = .interrupted
+      remoteExchange = .failed(.unknown)
     }
     state = .closed
     downloadTask?.cancel()
@@ -238,14 +234,16 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
 
   private static let interruptedDownloadMessage = "下载请求已中断，请检查保存结果后再重试。"
 
-  private static func serverFinished(_ error: Error) -> Bool {
-    switch error as? APIError {
-    case .serverMessage, .authenticationChallenge, .confirmedForbidden, .unauthorized,
-      .credentialsRejected, .decodingError, .mfaUnsupported:
-      return true
-    case .gatewayStatus, .networkError, .invalidURL, .backendVersionUnavailable, .unknown,
-      .credentialsUnavailable, .none:
-      return false
+  /// 压缩包逐个保存字幕。业务失败或结果不明时可能已有文件落盘，要让用户先检查再重试。
+  static func failureMessage(_ error: Error) -> String {
+    if case APIError.untrustedRedirect = error { return error.localizedDescription }
+    switch APIError.WriteFailure(error) {
+    case .unknown:
+      return APIError.serverReasonPrefix(error) + "字幕下载结果暂时无法确认，请检查保存结果后再重试。"
+    case .businessFailure:
+      return APIError.serverReasonPrefix(error) + "可能已保存部分字幕，请检查保存结果后再重试。"
+    case .notSent, .rejected:
+      return APIError.failureText(error, fallback: error.localizedDescription)
     }
   }
 }

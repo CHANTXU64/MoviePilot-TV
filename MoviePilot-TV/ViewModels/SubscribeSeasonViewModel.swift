@@ -60,15 +60,21 @@ struct SeasonSubscriptionSummary: Equatable, Hashable {
   var deletesWholeSeason: Bool { !sharesSeasonWithTrial }
 
   static func indexBySeason(
-    from subscriptions: [Subscribe], matching media: MediaInfo,
-    trialState: (Subscribe) -> EpisodeTrialState? = { _ in nil }
+    from subscriptions: [Subscribe], matching media: MediaInfo
   ) -> [Int: SeasonSubscriptionSummary] {
+    indexBySeason(from: subscriptions, matching: media) { _ in nil }
+  }
+
+  static func indexBySeason(
+    from subscriptions: [Subscribe], matching media: MediaInfo,
+    trialState: (Subscribe) throws -> EpisodeTrialState?
+  ) rethrows -> [Int: SeasonSubscriptionSummary] {
     var summaries: [Int: SeasonSubscriptionSummary] = [:]
     var trialSeasons: Set<Int> = []
     var members: [Int: Set<Member>] = [:]
 
     for subscription in subscriptions where matches(subscription, media: media) {
-      guard let summary = SeasonSubscriptionSummary(subscribe: subscription, trialState: trialState(subscription))
+      guard let summary = SeasonSubscriptionSummary(subscribe: subscription, trialState: try trialState(subscription))
       else { continue }
       if summary.isEpisodeTrial {
         trialSeasons.insert(summary.season)
@@ -143,7 +149,7 @@ struct SeasonSubscriptionSummary: Equatable, Hashable {
 }
 
 private struct SeasonAvailabilityScope: Equatable {
-  let uiIdentity: String
+  let owner: APIServiceSessionSnapshot
   let episodeGroup: String?
 }
 
@@ -174,7 +180,8 @@ class SubscribeSeasonViewModel: ObservableObject {
   @Published var isSeasonAvailabilityLoaded: Bool = false
   @Published var isLoading: Bool = false
   @Published var errorMessage: String?
-  @Published var hasSeasonLoadError = false
+  @Published var seasonLoadError: String?
+  var hasSeasonLoadError: Bool { seasonLoadError != nil }
 
   /// 加载态：加载中，或首次加载还没开始且没有预带的季信息。
   /// 独立季订阅页第一帧时加载任务还没跑，不能先显示「未查询到季集信息」。
@@ -205,7 +212,7 @@ class SubscribeSeasonViewModel: ObservableObject {
     mediaInfo: MediaInfo,
     initialSeason: Int? = nil,
     initialEpisodeGroup: String? = nil,
-    apiService: APIService = .shared
+    apiService: APIService
   ) {
     self.mediaInfo = mediaInfo
     self.apiService = apiService
@@ -219,7 +226,7 @@ class SubscribeSeasonViewModel: ObservableObject {
       : ""
     self.selectedGroupId = selectedGroupId
     self.seasonAvailabilityScope = SeasonAvailabilityScope(
-      uiIdentity: apiService.uiIdentity,
+      owner: apiService.sessionSnapshot(),
       episodeGroup: selectedGroupId.isEmpty ? nil : selectedGroupId
     )
   }
@@ -292,7 +299,7 @@ class SubscribeSeasonViewModel: ObservableObject {
     let load = beginSeasonLoad()
     hasLoaded = true
     isLoading = true
-    hasSeasonLoadError = false
+    seasonLoadError = nil
     defer {
       if seasonLoadRevision == load.revision {
         isLoading = false
@@ -313,8 +320,7 @@ class SubscribeSeasonViewModel: ObservableObject {
       return
     } catch {
       guard isSeasonLoadCurrent(load, snapshot: snapshot) else { return }
-      hasSeasonLoadError = true
-      errorMessage = error.localizedDescription
+      seasonLoadError = APIError.readFailureText(error)
     }
   }
 
@@ -337,7 +343,7 @@ class SubscribeSeasonViewModel: ObservableObject {
     let snapshot = apiService.sessionSnapshot()
     let load = beginSeasonLoad()
     isLoading = true
-    hasSeasonLoadError = false
+    seasonLoadError = nil
     defer {
       if seasonLoadRevision == load.revision {
         isLoading = false
@@ -350,8 +356,7 @@ class SubscribeSeasonViewModel: ObservableObject {
       return
     } catch {
       guard isSeasonLoadCurrent(load, snapshot: snapshot) else { return }
-      hasSeasonLoadError = true
-      errorMessage = error.localizedDescription
+      seasonLoadError = APIError.readFailureText(error)
     }
   }
 
@@ -402,7 +407,7 @@ class SubscribeSeasonViewModel: ObservableObject {
     try validateSeasonLoad(load, snapshot: snapshot)
 
     // 同时检查各季当前的订阅状态
-    if apiService.canAccess(.subscribe) {
+    if apiService.accessPolicy.canSubscribe {
       do {
         let summaries = try await loadSubscriptionSummaries(
           forceRefresh: forceRefreshSubscriptions
@@ -414,7 +419,7 @@ class SubscribeSeasonViewModel: ObservableObject {
       } catch {
         try validateSeasonLoad(load, snapshot: snapshot)
         Logger.error("检查季订阅状态失败: \(error)")
-        errorMessage = error.localizedDescription
+        errorMessage = APIError.readFailureText(error)
       }
     } else {
       try validateSeasonLoad(load, snapshot: snapshot)
@@ -461,7 +466,7 @@ class SubscribeSeasonViewModel: ObservableObject {
       throw CancellationError()
     }
     let requestedScope = SeasonAvailabilityScope(
-      uiIdentity: apiService.uiIdentity,
+      owner: apiService.sessionSnapshot(),
       episodeGroup: episodeGroup
     )
     let previousScope = seasonAvailabilityScope
@@ -481,7 +486,7 @@ class SubscribeSeasonViewModel: ObservableObject {
       }
     }
 
-    guard apiService.canAccess(.subscribe) else {
+    guard apiService.accessPolicy.canSubscribe else {
       seasonsNotExisted = [:]
       isSeasonAvailabilityLoaded = false
       return
@@ -556,7 +561,7 @@ class SubscribeSeasonViewModel: ObservableObject {
     guard requestIsCurrent else { return }
 
     let currentScope = SeasonAvailabilityScope(
-      uiIdentity: apiService.uiIdentity,
+      owner: apiService.sessionSnapshot(),
       episodeGroup: effectiveEpisodeGroup
     )
     guard currentScope == requestedScope, previousScope == requestedScope else {
@@ -589,7 +594,7 @@ class SubscribeSeasonViewModel: ObservableObject {
   @discardableResult
   func checkSubscriptionStatus(forceRefresh: Bool = false) async -> Bool {
     guard let apiService else { return false }
-    guard apiService.canAccess(.subscribe) else {
+    guard apiService.accessPolicy.canSubscribe else {
       seasonSubscriptions = [:]
       subscribedSeasons = []
       return false
@@ -604,25 +609,27 @@ class SubscribeSeasonViewModel: ObservableObject {
         return false
       }
       Logger.error("检查季订阅状态失败: \(error)")
-      errorMessage = error.localizedDescription
+      errorMessage = APIError.readFailureText(error)
       return false
     }
   }
 
-  private func refreshSubscriptionSummaries(forceRefresh: Bool) async throws {
+  private func refreshSubscriptionSummaries(forceRefresh: Bool, checkingSeason: Int? = nil) async throws {
     applySubscriptionSummaries(
-      try await loadSubscriptionSummaries(forceRefresh: forceRefresh)
+      try await loadSubscriptionSummaries(forceRefresh: forceRefresh, checkingSeason: checkingSeason)
     )
   }
 
-  private func loadSubscriptionSummaries(forceRefresh: Bool) async throws
+  private func loadSubscriptionSummaries(forceRefresh: Bool, checkingSeason: Int? = nil) async throws
     -> [Int: SeasonSubscriptionSummary]
   {
     guard let apiService else { throw CancellationError() }
     let subscriptions = try await apiService.fetchSubscriptions(forceRefresh: forceRefresh)
     let trials = apiService.sessionScope.episodeTrial
-    return SeasonSubscriptionSummary.indexBySeason(from: subscriptions, matching: mediaInfo) {
-      trials.trialState(of: $0)
+    return try SeasonSubscriptionSummary.indexBySeason(from: subscriptions, matching: mediaInfo) {
+      // 按季删除还会影响同季未显示的其他剧集组。只核对本次要删除的季。
+      if let checkingSeason, $0.season == checkingSeason { return try trials.checkedTrialState(of: $0) }
+      return trials.trialState(of: $0)
     }
   }
 
@@ -670,63 +677,79 @@ class SubscribeSeasonViewModel: ObservableObject {
     }
     let sessionSnapshot = apiService.sessionSnapshot()
 
+    func refresh(beforeDeletion: Bool) async throws -> Bool {
+      do {
+        try await refreshSubscriptionSummaries(
+          forceRefresh: true, checkingSeason: beforeDeletion ? seasonNumber : nil)
+        return apiService.isSessionUnchanged(from: sessionSnapshot)
+      } catch is CancellationError {
+        throw CancellationError()
+      } catch {
+        guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return false }
+        let prefix = beforeDeletion ? "无法核对订阅，" : "订阅已取消，但列表刷新失败，"
+        errorMessage = prefix + APIError.readFailureText(error)
+        return false
+      }
+    }
+
     do {
-      try await refreshSubscriptionSummaries(forceRefresh: true)
-      guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
-      guard let summary = seasonSubscriptions[seasonNumber] else {
-        closeConfirmation()
-        return
-      }
-      // 本机的试看订阅要先停搜索再删，交给试看服务；按季删除不会停搜索。
-      guard !summary.isEpisodeTrial else {
-        closeConfirmation()
-        episodeTrialNoticeSeason = seasonNumber
-        return
-      }
-      // 平时和 Web 一样按季删除；同季还有本机试看订阅时只删这条正式订阅，试看留给试看服务收尾。
-      // 打开确认框时只删一条的，确认前试看结束了也只删这一条：刷新只能收窄范围，不能扩大成整季删除。
-      let deletesWholeSeason = confirmed.deletesWholeSeason && summary.deletesWholeSeason
-      // 确认框里说要删哪些就只删哪些，有变化时不动，让用户重新确认。
-      // 只删一条：那条在别处被删了（或删了重建、拿回同一个 ID）、这一季现在显示的是另一条。
-      // 确认的是整季删除：这一季的正式订阅要和确认时一样，别处又建了（或删了）同季的订阅时不能照原样删；
-      // 显示哪一条不影响删除范围，不用比。确认后同季多了本机试看、不能再按季删时，只有这一季只有这一条
-      // 正式订阅才改成删它，否则会留下确认要删的其他订阅。
-      // 强刷之后、MoviePilot 执行删除之前别处新建的同季订阅仍会被一起删掉（按季删除在服务器上重新挑选）。
-      // 这段只有一次请求的时间，还要别人恰好在这一刻给同一季建了另一个剧集组或另一个账号的订阅，
-      // 重新订阅即可恢复；为它改成逐条删除要处理部分删除和权限，按已知情况接受。
-      let unchanged =
-        confirmed.deletesWholeSeason
-        ? summary.seasonMembers == confirmed.seasonMembers
-          && (summary.deletesWholeSeason || summary.isOnlySeasonMember)
-        : summary.isSameSubscription(as: confirmed)
-      guard unchanged else {
-        closeConfirmation()
-        errorMessage = "这一季的订阅刚刚有变化，请确认后重新取消"
-        return
-      }
-      let result: (success: Bool, message: String?)
-      if deletesWholeSeason {
-        result = try await apiService.deleteSubscriptionResult(media: mediaInfo, season: seasonNumber)
-      } else {
-        result = try await apiService.deleteSubscriptionResult(id: summary.id)
-      }
-      guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
-      if result.success {
-        // 删除已经落到远端；后续列表刷新失败也不能吞掉订阅变更通知。
-        NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
-        try await refreshSubscriptionSummaries(forceRefresh: true)
+      // 按确认时的最大范围核对删除协议。刷新后可以收窄为按 ID 删除，不能扩大为整季删除。
+      try await apiService.withVerifiedMutation(requiring: confirmed.deletesWholeSeason ? .subscription : .fixed) {
+        guard try await refresh(beforeDeletion: true) else { return }
+        guard let summary = seasonSubscriptions[seasonNumber] else {
+          closeConfirmation()
+          return
+        }
+        // 本机的试看订阅要先停搜索再删，交给试看服务；按季删除不会停搜索。
+        guard !summary.isEpisodeTrial else {
+          closeConfirmation()
+          episodeTrialNoticeSeason = seasonNumber
+          return
+        }
+        // 平时和 Web 一样按季删除；同季还有本机试看订阅时只删这条正式订阅，试看留给试看服务收尾。
+        // 打开确认框时只删一条的，确认前试看结束了也只删这一条：刷新只能收窄范围，不能扩大成整季删除。
+        let deletesWholeSeason = confirmed.deletesWholeSeason && summary.deletesWholeSeason
+        // 确认框里说要删哪些就只删哪些，有变化时不动，让用户重新确认。
+        // 只删一条：那条在别处被删了（或删了重建、拿回同一个 ID）、这一季现在显示的是另一条。
+        // 确认的是整季删除：这一季的正式订阅要和确认时一样，别处又建了（或删了）同季的订阅时不能照原样删；
+        // 显示哪一条不影响删除范围，不用比。确认后同季多了本机试看、不能再按季删时，只有这一季只有这一条
+        // 正式订阅才改成删它，否则会留下确认要删的其他订阅。
+        // 强刷之后、MoviePilot 执行删除之前别处新建的同季订阅仍会被一起删掉（按季删除在服务器上重新挑选）。
+        // 这段只有一次请求的时间，还要别人恰好在这一刻给同一季建了另一个剧集组或另一个账号的订阅，
+        // 重新订阅即可恢复；为它改成逐条删除要处理部分删除和权限，按已知情况接受。
+        let unchanged =
+          confirmed.deletesWholeSeason
+          ? summary.seasonMembers == confirmed.seasonMembers
+            && (summary.deletesWholeSeason || summary.isOnlySeasonMember)
+          : summary.isSameSubscription(as: confirmed)
+        guard unchanged else {
+          closeConfirmation()
+          errorMessage = "这一季的订阅刚刚有变化，请确认后重新取消"
+          return
+        }
+        let result: (success: Bool, message: String?)
+        if deletesWholeSeason {
+          result = try await apiService.deleteSubscriptionResult(media: mediaInfo, season: seasonNumber)
+        } else {
+          result = try await apiService.deleteSubscriptionResult(id: summary.id)
+        }
         guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
-        closeConfirmation()
-      } else {
-        errorMessage =
-          MediaIdentifier.normalizedString(result.message)
-          ?? "取消订阅失败"
+        if result.success {
+          // 删除已经落到远端；后续列表刷新失败也不能吞掉订阅变更通知。
+          closeConfirmation()
+          NotificationCenter.default.post(name: .subscriptionDidUpdate, object: self)
+          _ = try await refresh(beforeDeletion: false)
+        } else {
+          errorMessage =
+            MediaIdentifier.normalizedString(result.message)
+            ?? "取消订阅失败"
+        }
       }
     } catch is CancellationError {
       return
     } catch {
       guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
-      errorMessage = error.localizedDescription
+      errorMessage = APIError.failureText(error, fallback: error.localizedDescription)
     }
   }
 
@@ -805,7 +828,7 @@ class SubscribeSeasonViewModel: ObservableObject {
     let sessionSnapshot = apiService.sessionSnapshot()
     let outcome = await apiService.sessionScope.episodeTrial.cancelTrial(subscriptionID: summary.id)
     guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
-    if outcome == .failed { errorMessage = EpisodeTrialHoldNotice.cancelFailure }
+    if let message = outcome.failureMessage { errorMessage = message }
     _ = try? await refreshSubscriptionSummaries(forceRefresh: true)
   }
 

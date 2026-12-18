@@ -226,7 +226,7 @@ final class SubtitleSearchTests: XCTestCase {
   }
 
   func testRecognizedMediaKeepsSeasonZeroAndDropsMusic() {
-    let handler = MediaActionHandler()
+    let handler = MediaActionHandler(apiService: APIService.isolatedTestingInstance())
     let movie = MediaInfo(tmdb_id: 550, title: "搏击俱乐部", type: "电影", season: 0)
     let request = handler.subtitleSearchRequest(for: movie, sites: "3")
     XCTAssertEqual(request?.initialMediaIdentity?.source, "themoviedb")
@@ -675,14 +675,13 @@ final class SubtitleSearchTests: XCTestCase {
   }
 
   private func configureAvailableSites(_ viewModel: SiteFilterViewModel) {
-    viewModel.availableSites = [1, 2].map {
+    viewModel.siteScope.sites = [1, 2].map {
       Site(
         id: $0, name: "站点\($0)", domain: nil, url: nil, downloader: nil,
         is_active: FlexibleBool(true)
       )
     }
-    viewModel.hasLoadedSites = true
-    viewModel.loadedSitesAuthoritative = true
+    viewModel.siteScope.range = .all
   }
 
   func testDownloadSuccessKeepsSignedEnclosureAndSavePath() async throws {
@@ -1007,27 +1006,22 @@ final class SubtitleSearchTests: XCTestCase {
     XCTAssertEqual(SubtitleSearchURLProtocol.requests.filter { $0.path.hasSuffix("/download/paths") }.count, 2)
   }
 
-  func testIdleSubtitleDownloadPublishesInvalidationOnSameAccountRefresh() {
+  func testIdleSubtitleDownloadKeepsDraftOnSameAccountRefresh() {
     let api = service()
     let model = downloadModel(api: api)
     model.mediaId = "550"
-    let uiIdentity = api.uiIdentity
+    let uiIdentity = api.session.instanceID
     var states: [SubtitleDownloadViewModel.State] = []
     let observation = model.$state.sink { states.append($0) }
     defer { observation.cancel() }
     XCTAssertFalse(model.mustClose)
 
     api.replaceSessionForTesting(baseURL: api.baseURL, token: "refreshed", currentUser: api.currentUser)
-    XCTAssertEqual(api.uiIdentity, uiIdentity)
-    XCTAssertEqual(states, [.editing, .invalidated])
-    XCTAssertEqual(model.failure, "登录状态已更新，请关闭后重新搜索字幕。")
-    XCTAssertFalse(model.canEdit)
-    // 设置全部不可用时主按钮改成「关闭」，面板里仍有能聚焦的按钮。
-    XCTAssertTrue(model.mustClose)
-    XCTAssertEqual(model.statusMessage, SubtitleDownloadViewModel.invalidatedMessage)
-    XCTAssertNil(model.submit())
-    model.selectSource(.douban)
-    XCTAssertEqual(model.mediaSource, .themoviedb)
+    XCTAssertEqual(api.session.instanceID, uiIdentity)
+    XCTAssertEqual(states, [.editing])
+    XCTAssertNil(model.failure)
+    XCTAssertTrue(model.canEdit)
+    XCTAssertFalse(model.mustClose)
     XCTAssertEqual(model.mediaId, "550")
     XCTAssertTrue(SubtitleSearchURLProtocol.requests.isEmpty)
   }
@@ -1035,11 +1029,12 @@ final class SubtitleSearchTests: XCTestCase {
   func testSubtitleDownloadWithExpiredSnapshotImmediatelyShowsInvalidation() {
     let api = service()
     let search = session(api: api, keyword: "旧字幕")
-    api.replaceSessionForTesting(baseURL: api.baseURL, token: "refreshed", currentUser: api.currentUser)
+    api.fixtureManager.logout()
     let model = search.downloadModel(for: SubtitleInfo(title: "旧结果"))
     XCTAssertEqual(model.state, .invalidated)
     XCTAssertNotNil(model.failure)
     XCTAssertFalse(model.canSubmit)
+    // 设置项全部禁用后，主按钮改为「关闭」，面板里仍有遥控器能聚焦的操作。
     XCTAssertTrue(model.mustClose)
   }
 
@@ -1069,7 +1064,7 @@ final class SubtitleSearchTests: XCTestCase {
     for lifecycle in [navigation.rootLifecycle, navigation.lifecycle(for: detail)] {
       navigation.setStackPresentation(isSelected: true, scenePhase: .active)
       let first = session(api: api, keyword: "首次")
-      let host = UIHostingController(rootView: SubtitleResultsBody(search: first, imageLifecycle: lifecycle) { EmptyView() })
+      let host = UIHostingController(rootView: SubtitleResultsBody(search: first, imageLifecycle: lifecycle) { EmptyView() }.environmentObject(api))
       window.rootViewController = host
       window.makeKeyAndVisible()
       host.view.layoutIfNeeded()
@@ -1085,7 +1080,7 @@ final class SubtitleSearchTests: XCTestCase {
       XCTAssertEqual(first.state, .interrupted, "返回前台不自动重搜")
 
       let replacement = session(api: api, keyword: "替换搜索")
-      host.rootView = SubtitleResultsBody(search: replacement, imageLifecycle: lifecycle) { EmptyView() }
+      host.rootView = SubtitleResultsBody(search: replacement, imageLifecycle: lifecycle) { EmptyView() }.environmentObject(api)
       host.view.layoutIfNeeded()
       replacement.start()
       try await until { !replacement.rows.isEmpty }
@@ -1102,8 +1097,8 @@ final class SubtitleSearchTests: XCTestCase {
     model.mediaId = "550"
     SubtitleSearchURLProtocol.downloadBody = Data(#"{"success":false,"message":"保存失败"}"#.utf8)
     await model.submit()?.value
-    XCTAssertEqual(model.failure, "保存失败")
-    XCTAssertEqual(model.remoteExchange, .serverFinished)
+    XCTAssertEqual(model.failure, "保存失败。可能已保存部分字幕，请检查保存结果后再重试。")
+    XCTAssertEqual(model.remoteExchange, .failed(.businessFailure))
     XCTAssertTrue(model.canEdit)
     model.selectSource(.douban)
     XCTAssertFalse(model.canSubmit)
@@ -1123,8 +1118,8 @@ final class SubtitleSearchTests: XCTestCase {
     model.mediaId = "550"
     SubtitleSearchURLProtocol.downloadBody = Data(#"{"success":false,"message":"保存失败"}"#.utf8)
     await model.submit()?.value
-    XCTAssertEqual(model.failure, "保存失败")
-    XCTAssertEqual(model.remoteExchange, .serverFinished)
+    XCTAssertEqual(model.failure, "保存失败。可能已保存部分字幕，请检查保存结果后再重试。")
+    XCTAssertEqual(model.remoteExchange, .failed(.businessFailure))
     XCTAssertTrue(model.canSubmit)
 
     let sent = SubtitleSearchURLProtocol.requests.count
@@ -1138,7 +1133,7 @@ final class SubtitleSearchTests: XCTestCase {
     SubtitleSearchURLProtocol.releaseHeldDownloads()
     await task.value
     XCTAssertEqual(model.state, .closed)
-    XCTAssertEqual(model.remoteExchange, .interrupted)
+    XCTAssertEqual(model.remoteExchange, .failed(.unknown))
     XCTAssertNotEqual(model.state, .completed)
   }
 
@@ -1150,7 +1145,7 @@ final class SubtitleSearchTests: XCTestCase {
     try await until { SubtitleSearchURLProtocol.requests.contains { $0.path.hasSuffix("/download/subtitle") } }
     SubtitleSearchURLProtocol.failHeldDownloads()
     await task.value
-    XCTAssertEqual(model.remoteExchange, .interrupted)
+    XCTAssertEqual(model.remoteExchange, .failed(.unknown))
     XCTAssertNotEqual(model.state, .completed)
   }
 
@@ -1178,8 +1173,19 @@ final class SubtitleSearchTests: XCTestCase {
     SubtitleSearchURLProtocol.downloadStatus = 500
     SubtitleSearchURLProtocol.downloadBody = Data(#"{"detail":"内部错误"}"#.utf8)
     await model.submit()?.value
-    XCTAssertEqual(model.statusMessage, "500: 内部错误")
+    XCTAssertEqual(model.statusMessage, "内部错误。字幕下载结果暂时无法确认，请检查保存结果后再重试。")
     XCTAssertFalse(model.canRetryDirectories)
+  }
+
+  func testDownloadRedirectPreservesConfigurationGuidance() async throws {
+    let model = downloadModel(api: service())
+    model.mediaId = "550"
+    SubtitleSearchURLProtocol.downloadStatus = 303
+    await model.submit()?.value
+    XCTAssertEqual(model.remoteExchange, .failed(.unknown))
+    let message = try XCTUnwrap(model.failure)
+    XCTAssertTrue(message.contains("跳转"))
+    XCTAssertTrue(message.contains("操作可能已经生效"))
   }
 
   func testGatewayDownloadStatusDoesNotFinishOnTheServer() async throws {
@@ -1191,29 +1197,42 @@ final class SubtitleSearchTests: XCTestCase {
       let model = downloadModel(api: service(), onDownloaded: probe.record)
       model.mediaId = "550"
       await model.submit()?.value
-      XCTAssertEqual(model.remoteExchange, .interrupted, "HTTP \(status)")
-      XCTAssertEqual(model.failure, "\(status): Gateway Timeout", "HTTP \(status)")
+      XCTAssertEqual(model.remoteExchange, .failed(.unknown), "HTTP \(status)")
+      XCTAssertEqual(model.failure, "Gateway Timeout。字幕下载结果暂时无法确认，请检查保存结果后再重试。", "HTTP \(status)")
       XCTAssertNotEqual(model.state, .completed, "HTTP \(status)")
       XCTAssertTrue(probe.enclosures.isEmpty, "HTTP \(status)")
     }
   }
 
-  func testOriginServerErrorStillFinishesTheDownloadExchange() async throws {
-    let probe = SubtitleDownloadCallbackProbe()
-    SubtitleSearchURLProtocol.downloadStatus = 500
-    SubtitleSearchURLProtocol.downloadBody = Data(#"{"detail":"内部错误"}"#.utf8)
-    let model = downloadModel(api: service(), onDownloaded: probe.record)
-    model.mediaId = "550"
-    await model.submit()?.value
-    XCTAssertEqual(model.remoteExchange, .serverFinished)
-    XCTAssertEqual(model.failure, "500: 内部错误")
-    XCTAssertNotEqual(model.state, .completed)
-    XCTAssertTrue(probe.enclosures.isEmpty)
+  func testDownloadDistinguishesRejectionFromMissingReceipt() async throws {
+    let refusal = #"{"success":false,"message":"500: 保存失败"}"#
+    typealias Exchange = SubtitleDownloadViewModel.RemoteExchange
+    let cases: [(Int, String, Exchange)] = [
+      (200, refusal, .failed(.businessFailure)),
+      (404, refusal, .failed(.rejected)), (409, refusal, .failed(.rejected)),
+      (422, refusal, .failed(.rejected)), (429, refusal, .failed(.rejected)),
+      (408, refusal, .failed(.unknown)), (500, refusal, .failed(.unknown)), (502, refusal, .failed(.unknown)),
+      (200, "", .failed(.unknown)), (200, "{}", .failed(.unknown)), (200, "not json", .failed(.unknown)),
+    ]
+    for (status, body, expected) in cases {
+      let probe = SubtitleDownloadCallbackProbe()
+      SubtitleSearchURLProtocol.reset()
+      SubtitleSearchURLProtocol.downloadStatus = status
+      SubtitleSearchURLProtocol.downloadBody = Data(body.utf8)
+      let model = downloadModel(api: service(), onDownloaded: probe.record)
+      model.mediaId = "550"
+      await model.submit()?.value
+      XCTAssertEqual(model.remoteExchange, expected, "HTTP \(status) \(body)")
+      XCTAssertNotNil(model.failure)
+      if status == 200, body == refusal { XCTAssertEqual(model.failure, "500: 保存失败。可能已保存部分字幕，请检查保存结果后再重试。") }
+      XCTAssertTrue(probe.enclosures.isEmpty)
+      XCTAssertEqual(SubtitleSearchURLProtocol.requests.filter { $0.path.hasSuffix("/download/subtitle") }.count, 1)
+    }
   }
 
   func testSuccessArrivingAfterCancellationDoesNotPublishDownload() async throws {
     let api = APIService.isolatedTestingInstance { configuration in
-      CancelAfterSubtitleDownload(sessionConfiguration: configuration)
+      APIService.testingManager(configuration: configuration, type: CancelAfterSubtitleDownload.self).current
     }
     api.replaceSessionForTesting(
       baseURL: "https://subtitle-tests.local",
@@ -1224,7 +1243,7 @@ final class SubtitleSearchTests: XCTestCase {
     let model = downloadModel(api: api, onDownloaded: probe.record)
     model.mediaId = "550"
     await model.submit()?.value
-    XCTAssertEqual(model.remoteExchange, .serverFinished)
+    XCTAssertEqual(model.remoteExchange, .succeeded)
     XCTAssertEqual(model.state, .failed("下载请求已中断，请检查保存结果后再重试。"))
     XCTAssertTrue(probe.enclosures.isEmpty)
   }
@@ -1239,7 +1258,7 @@ final class SubtitleSearchTests: XCTestCase {
     SubtitleSearchURLProtocol.releaseHeldDownloads()
     await task.value
     XCTAssertEqual(model.state, .closed)
-    XCTAssertEqual(model.remoteExchange, .interrupted)
+    XCTAssertEqual(model.remoteExchange, .failed(.unknown))
     XCTAssertNotEqual(model.state, .completed)
     XCTAssertNil(model.submit())
   }
@@ -1298,11 +1317,12 @@ final class SubtitleSearchTests: XCTestCase {
   func testShortcutAndPageResolveSameDefaultSites() async throws {
     let api = service()
     api.currentUserForTesting = Token(access_token: "subtitle-token", token_type: "bearer", super_user: FlexibleBool(true), permissions: nil, user_id: 880, user_name: "admin", avatar: nil)
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.4")
     let settings = try configureSiteDefaults(api: api)
     let filter = SiteFilterViewModel(apiService: api)
     await filter.loadSites()
     XCTAssertEqual(filter.availableSites.map(\.id), [1, 2, 3])
-    XCTAssertTrue(filter.loadedSitesAuthoritative)
+    XCTAssertEqual(filter.siteScope.range, .all)
     let handler = MediaActionHandler(apiService: api)
     let media = MediaInfo(tmdb_id: 550, title: "A", type: "电影", season: 0)
     let selections: [Set<Int>] = [[], [2], [1, 2], [2, 99]]
@@ -1473,7 +1493,7 @@ final class SubtitleSearchTests: XCTestCase {
     XCTAssertEqual(payload["media_source"] as? String, "imdb")
     XCTAssertEqual(payload["media_id"] as? String, "tt0133093")
     XCTAssertEqual(model.state, .completed)
-    XCTAssertEqual(model.remoteExchange, .serverFinished)
+    XCTAssertEqual(model.remoteExchange, .succeeded)
 
     let invalidSource = SubtitleDownloadViewModel(
       subtitle: SubtitleInfo(title: "字幕"),

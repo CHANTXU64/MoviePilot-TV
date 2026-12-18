@@ -465,6 +465,7 @@ struct MediaCard: View {
 /// 将 MediaCard 包装在 Equatable 视图中，用于详情页的推荐/类似区域。
 /// 配合 `.equatable()` 修饰符，仅当 item.id、showBadges、图片窗口或图片配置变化时才重新求值 body。
 struct DetailCardView: View, Equatable {
+  @EnvironmentObject private var apiService: APIService
   let item: MediaInfo
   let showBadges: Bool
   let loadsImage: Bool
@@ -480,8 +481,8 @@ struct DetailCardView: View, Equatable {
   var body: some View {
     MediaCard(
       title: item.cleanedTitle ?? "",
-      posterUrl: item.imageURLs.poster,
-      posterFallbackUrl: item.imageURLs.posterFallback,
+      posterUrl: item.imageURLs(using: apiService).poster,
+      posterFallbackUrl: item.imageURLs(using: apiService).posterFallback,
       typeText: item.displayTypeText,
       ratingText: item.vote_average.map { String(format: "%.1f", $0) },
       bottomLeftText: nil,

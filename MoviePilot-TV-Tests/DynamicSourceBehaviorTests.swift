@@ -10,7 +10,7 @@ final class DynamicSourceBehaviorTests: XCTestCase {
 
     XCTAssertTrue(appSource.contains("KingfisherCachePolicy.apply(memoryOptimizationEnabled: true)"))
     XCTAssertTrue(containsTrimmedLineSequence(contentSource, [
-      ".onChange(of: memoryOptimization.isEnabled, initial: true) { _, enabled in",
+      ".onChange(of: settings.isEnabled(using: apiService), initial: true) { _, enabled in",
       "KingfisherCachePolicy.apply(memoryOptimizationEnabled: enabled)",
     ]))
   }
@@ -86,9 +86,9 @@ final class DynamicSourceBehaviorTests: XCTestCase {
     )
     let detailSource = try source("MoviePilot-TV/Views/Pages/MediaDetailContainerView.swift")
 
-    XCTAssertTrue(statusSource.contains("DownloadTaskView(isSelected: isSelected)"))
+    XCTAssertTrue(statusSource.contains("DownloadTaskView(apiService: apiService, isSelected: isSelected)"))
     XCTAssertTrue(statusSource.contains(".task(id: isSelected)"))
-    XCTAssertTrue(statusSource.contains("guard isSelected else { return }"))
+    XCTAssertTrue(statusSource.contains("guard isSelected, viewModel.canRequestSuperUserEndpoints else { return }"))
     XCTAssertTrue(
       statusSource.contains(
         ".environment(\\.pageImageLifecycle, imageLifecycleCoordinator.rootLifecycle)"
@@ -173,7 +173,7 @@ final class DynamicSourceBehaviorTests: XCTestCase {
         homeSource,
         [
           "let navigationSource = navigationCoordinator.sourceToken()",
-          "let loadingPosterURL = item.imageURLs().image",
+          "let loadingPosterURL = item.imageURLs(using: apiService).image",
           "Task {",
           "case .detail(let target):",
           "navigationCoordinator.push(",
@@ -213,7 +213,7 @@ final class DynamicSourceBehaviorTests: XCTestCase {
           "private func navigateToDetail(for subscribe: Subscribe)",
           "mediaActionHandler.openMediaDetail(",
           "subscribe.navigationMediaInfo()",
-          "loadingPosterURL: subscribe.imageURLs.poster",
+          "loadingPosterURL: subscribe.imageURLs(using: apiService).poster",
         ]
       )
     )
@@ -991,11 +991,11 @@ final class DynamicSourceBehaviorTests: XCTestCase {
 
     try assertDiscoveryGuardPrecedesFetch(
       in: source("MoviePilot-TV/ViewModels/ExploreViewModel.swift"),
-      fetchCall: "fetchDiscoverSources()"
+      feature: "canExplore", fetchCall: "fetchDiscoverSources()"
     )
     try assertDiscoveryGuardPrecedesFetch(
       in: source("MoviePilot-TV/ViewModels/RecommendViewModel.swift"),
-      fetchCall: "fetchRecommendSources()"
+      feature: "canRecommend", fetchCall: "fetchRecommendSources()"
     )
   }
 
@@ -1074,7 +1074,7 @@ final class DynamicSourceBehaviorTests: XCTestCase {
 
   private func assertDiscoveryGuardPrecedesFetch(
     in source: String,
-    fetchCall: String
+    feature: String, fetchCall: String
   ) throws {
     let refresh = try XCTUnwrap(source.range(of: "func refreshSources"))
     let fetch = try XCTUnwrap(
@@ -1082,7 +1082,7 @@ final class DynamicSourceBehaviorTests: XCTestCase {
     )
     XCTAssertNotNil(
       source.range(
-        of: "guard apiService.canAccess(.discovery)",
+        of: "guard apiService.accessPolicy.\(feature)",
         range: refresh.upperBound..<fetch.lowerBound
       )
     )

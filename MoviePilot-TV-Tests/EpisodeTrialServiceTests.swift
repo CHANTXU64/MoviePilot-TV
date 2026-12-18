@@ -44,6 +44,104 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  private func interruptTrialWrite(
+    _ step: String,
+    check: (APIService, EpisodeTrialService, UserDefaults, EpisodeTrialRequest) async throws -> Void
+  ) async throws {
+    backend.hold(step)
+    try await withService { api, service, defaults, request in
+      let manager = try XCTUnwrap(api.sessionManager)
+      let user = try XCTUnwrap(api.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("renewed"))
+      api.authenticationRetryDelaysForTesting = []
+      let start = Task { await service.start(request) }
+      try await waitUntil { backend.isHolding }
+      manager.replaceSession(
+        baseURL: api.baseURL, token: user.access_token, currentUser: user, username: "fixture", password: nil,
+        persist: false, source: .renewal, check: AccountCheck(owner: .unavailable, settings: api.settings))
+      backend.releaseHold()
+      _ = await start.value
+      XCTAssertTrue(manager.current === api)
+      XCTAssertTrue(api.session.ownership.pending)
+      XCTAssertEqual(backend.mutations.last, step)
+      try await check(api, service, defaults, request)
+    }
+  }
+
+  func testRejectedCreateDuringPendingRenewalRetiresOnlyTheRejectedMarker() async throws {
+    backend.rejectCreate()
+    try await interruptTrialWrite("POST subscribe") { api, service, defaults, _ in
+      XCTAssertTrue(service.credentials.isEmpty)
+      service.tearDown()
+      let resumed = EpisodeTrialService(api: api, defaults: defaults, sleep: ScriptedSleeper().sleep) { _, _ in .notOnServer }
+      defer { resumed.tearDown() }
+      XCTAssertTrue(resumed.credentials.isEmpty)
+      XCTAssertEqual(backend.mutations, ["POST subscribe"])
+    }
+  }
+
+  func testRejectedAndRedirectedSearchDuringPendingRenewalNeverReplay() async throws {
+    let step = "POST subscribe/search/81"
+    for redirected in [false, true] {
+      backend.reset()
+      if redirected { backend.redirectSearch(afterQueueing: false) } else { backend.rejectSearch() }
+      try await interruptTrialWrite(step) { api, service, defaults, request in
+        XCTAssertEqual(service.credentials.first?.subscriptionID, 81)
+        service.tearDown()
+        let sleeper = ScriptedSleeper(drive: [.proceed])
+        let resumed = EpisodeTrialService(api: api, defaults: defaults, sleep: sleeper.sleep) { _, _ in .notOnServer }
+        defer { resumed.tearDown() }
+        let stored = try XCTUnwrap(resumed.credentials.first)
+        if redirected {
+          XCTAssertEqual(stored.blockedWrite, .search)
+        } else {
+          XCTAssertEqual(stored.searchRejection, "MoviePilot 拒绝试看补搜")
+        }
+        XCTAssertEqual(sleeper.driveCount, 0)
+        try api.fixtureManager.acceptProbe(
+          from: api, credential: api.session.credentialID, user: api.currentUser,
+          check: AccountCheck(owner: .denied(403), settings: api.settings))
+        resumed.resumeIfVerified()
+        try await waitUntil { sleeper.driveCount >= 2 || resumed.credentials.isEmpty }
+        let result = await resumed.refresh(request)
+        XCTAssertEqual(backend.mutations.filter { $0 == step }.count, 1)
+        if redirected {
+          XCTAssertEqual(resumed.credentials.first?.blockedWrite, .search)
+          XCTAssertFalse(backend.mutations.contains("DELETE subscribe/81"))
+        } else {
+          XCTAssertEqual(backend.mutations.last, "DELETE subscribe/81")
+          XCTAssertEqual(result, .concluded(.searchIncomplete("MoviePilot 拒绝试看补搜")))
+        }
+      }
+    }
+  }
+
+  func testAcceptedReceiptsSurvivePendingRenewalAndResumeWithoutAVisiblePage() async throws {
+    for step in ["POST subscribe", "POST subscribe/search/81"] {
+      backend.reset()
+      backend.omitExecutionStatusOnSearch()
+      try await interruptTrialWrite(step) { api, service, defaults, request in
+        XCTAssertEqual(service.credentials.first?.subscriptionID, 81)
+        let expectedBatch = step == "POST subscribe" ? nil : FakeMoviePilot.batchID
+        XCTAssertEqual(service.credentials.first?.batchID, expectedBatch)
+        service.tearDown()
+        let sleeper = ScriptedSleeper(drive: [.proceed])
+        let resumed = EpisodeTrialService(api: api, defaults: defaults, sleep: sleeper.sleep) { _, _ in .notOnServer }
+        defer { resumed.tearDown() }
+        XCTAssertEqual(resumed.credentials.first?.subscriptionID, 81)
+        XCTAssertEqual(resumed.credentials.first?.batchID, expectedBatch)
+        XCTAssertEqual(sleeper.driveCount, 0)
+        try api.fixtureManager.acceptProbe(
+          from: api, credential: api.session.credentialID, user: api.currentUser,
+          check: AccountCheck(owner: .denied(403), settings: api.settings))
+        resumed.resumeIfVerified()
+        try await waitUntil { sleeper.driveCount >= 2 }
+        XCTAssertEqual(resumed.credentials.first?.batchID, FakeMoviePilot.batchID)
+        XCTAssertEqual(backend.created.count, 1)
+        XCTAssertEqual(backend.searched.count, 1)
+      }
+    }
+  }
+
   func testSearchBatchComesFromTheSearchReplyAlone() async throws {
     // 订阅行上还没有执行状态时，按补搜回复认下这次批次，不再补搜第二次。
     backend.omitExecutionStatusOnSearch()
@@ -709,6 +807,45 @@ final class EpisodeTrialServiceTests: XCTestCase {
 
   // MARK: - 回执丢失与恢复
 
+  func testUnsentCreateRetiresOnlyFreshMarker() async throws {
+    for reuse in [false, true] {
+      backend.reset()
+      try await withService { api, service, defaults, request in
+        api.authenticationRetryDelaysForTesting = []
+        var previousMarker: String?
+        if reuse {
+          backend.loseCreateReceipt(afterStoring: false)
+          let lost = await service.start(request)
+          XCTAssertEqual(lost, .submissionUnconfirmed)
+          previousMarker = try XCTUnwrap(service.credentials.first?.marker)
+          backend.loseCreateReceipt(afterStoring: nil)
+        }
+        backend.failCreate(status: 401)
+        let result = await service.start(request)
+        XCTAssertEqual(result, .unavailable("未能创建试看订阅，这次操作没有执行。"))
+        XCTAssertTrue(backend.requestLog.contains("GET user/current"))
+        XCTAssertEqual(backend.mutations, Array(repeating: "POST subscribe", count: reuse ? 2 : 1))
+        XCTAssertEqual(service.credentials.map(\.marker), [previousMarker].compactMap { $0 })
+        let later = await service.refresh(request)
+        XCTAssertEqual(later, reuse ? .submissionUnconfirmed : .notStarted)
+        service.tearDown()
+        let resumed = EpisodeTrialService(api: api, defaults: defaults, sleep: ScriptedSleeper().sleep) { _, _ in .notOnServer }
+        defer { resumed.tearDown() }
+        XCTAssertEqual(resumed.credentials.map(\.marker), [previousMarker].compactMap { $0 })
+      }
+    }
+  }
+
+  func testRateLimitedCreateDoesNotLeaveTrialPending() async throws {
+    backend.failCreate(status: 429)
+    try await withService { _, service, _, request in
+      let result = await service.start(request)
+      XCTAssertEqual(result, .unavailable("请求过于频繁，这次操作没有执行，请稍后再试"))
+      XCTAssertTrue(service.credentials.isEmpty)
+      XCTAssertEqual(backend.mutations, ["POST subscribe"])
+    }
+  }
+
   func testLostCreateReceiptIsRecognizedByMarker() async throws {
     backend.loseCreateReceipt(afterStoring: true)
     try await withService { _, service, _, request in
@@ -855,6 +992,238 @@ final class EpisodeTrialServiceTests: XCTestCase {
       _ = await service.refresh(request)
       XCTAssertEqual(service.credentials.first?.batchID, FakeMoviePilot.batchID)
       XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 1, "不重复补搜")
+    }
+  }
+
+  func testBatchRedirectWithoutExecutionStatusNeverRepeatsSearch() async throws {
+    backend.redirectSearch(afterQueueing: true, toBatch: true)
+    backend.omitExecutionStatusOnSearch()
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      _ = await service.refresh(request)
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 1)
+      XCTAssertFalse(backend.requestLog.contains("GET subscribe/execution/batches/\(FakeMoviePilot.batchID)"))
+      XCTAssertFalse(backend.mutations.contains("DELETE subscribe/81"))
+      backend.edit(81, "execution_status", ["source": "manual", "batch_id": FakeMoviePilot.batchID])
+      let recovered = await service.refresh(request)
+      XCTAssertEqual(recovered, .searching)
+      XCTAssertEqual(service.credentials.first?.batchID, FakeMoviePilot.batchID)
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 1)
+      backend.settleBatch("completed")
+      _ = await service.refresh(request)
+      XCTAssertEqual(backend.mutations.last, "DELETE subscribe/81", "确认搜索结束后正常收尾")
+    }
+  }
+
+  func testSearch303WithoutLocationWaitsForLateBatchInsteadOfSubmittingAgain() async throws {
+    backend.omitExecutionStatusOnSearch()
+    backend.returnSearch303WithoutLocation()
+    try await withService { _, service, _, request in
+      let first = await service.start(request)
+      _ = await service.refresh(request)
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 1)
+      XCTAssertEqual(service.credentials.first?.blockedWrite, .search)
+      guard case .unavailable = first else { return XCTFail("补搜被拦截后应提示核对") }
+      backend.edit(81, "execution_status", ["source": "manual", "batch_id": FakeMoviePilot.batchID])
+      let recovered = await service.refresh(request)
+      XCTAssertEqual(recovered, .searching)
+      XCTAssertEqual(service.credentials.first?.batchID, FakeMoviePilot.batchID)
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 1)
+    }
+  }
+
+  func testRedirectedCreateShowsConfigurationProblemWithoutAutomaticRetry() async throws {
+    backend.redirectWrite("POST subscribe")
+    try await withService { _, service, _, request in
+      let result = await service.start(request)
+      guard case .unavailable(let reason) = result else { return XCTFail("应说明创建被拦截") }
+      XCTAssertTrue(reason.contains("反向代理"))
+      let refreshed = await service.refresh(request)
+      XCTAssertEqual(refreshed, result)
+      XCTAssertEqual(backend.mutations, ["POST subscribe"])
+      backend.redirectWrite(nil)
+      let retried = await service.start(request)
+      XCTAssertEqual(retried, .searching)
+    }
+  }
+
+  func testRedirectedCreateRemainsBlockedAfterInterruptedManualRetry() async throws {
+    backend.redirectWrite("POST subscribe", afterStoring: true)
+    try await withService { api, service, defaults, request in
+      _ = await service.start(request)
+      XCTAssertEqual(service.credentials.first?.blockedWrite, .create)
+      XCTAssertNotNil(backend.subscribe(81))
+      backend.redirectWrite(nil)
+      backend.failNextSubscriptionList()
+      _ = await service.start(request)
+      XCTAssertEqual(service.credentials.first?.blockedWrite, .create)
+      service.tearDown()
+
+      let resumed = EpisodeTrialService(api: api, defaults: defaults, sleep: ScriptedSleeper().sleep) { _, _ in .notOnServer }
+      defer { resumed.tearDown() }
+      _ = await resumed.refresh(request)
+      XCTAssertEqual(resumed.credentials.first?.subscriptionID, 81)
+      XCTAssertEqual(resumed.credentials.first?.blockedWrite, .prepare)
+      XCTAssertEqual(backend.mutations, ["POST subscribe"], "核对结果不能自动写入或开始补搜")
+    }
+  }
+
+  func testManualRetryCanClaimRedirectedCreateAfterSuccessfulRead() async throws {
+    backend.redirectWrite("POST subscribe", afterStoring: true)
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.redirectWrite(nil)
+      let result = await service.start(request)
+      XCTAssertEqual(result, .searching)
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe" }.count, 1)
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 1)
+    }
+  }
+
+  func testRedirectedPreparationDoesNotRepeatOnRefreshOrRestart() async throws {
+    for action in ["PUT subscribe/status/81", "PUT subscribe"] {
+      backend.reset()
+      backend.redirectWrite(action)
+      try await withService { api, service, defaults, request in
+        let first = await service.start(request)
+        guard case .unavailable(let reason) = first else { return XCTFail("应说明暂停或写规则被拦截") }
+        XCTAssertTrue(reason.contains("反向代理"))
+        service.tearDown()
+        let sleeper = ScriptedSleeper(drive: [.proceed])
+        let resumed = EpisodeTrialService(api: api, defaults: defaults, sleep: sleeper.sleep) { _, _ in .notOnServer }
+        defer { resumed.tearDown() }
+        try await waitUntil { sleeper.driveCount >= 2 }
+        let refreshed = await resumed.refresh(request)
+        XCTAssertEqual(refreshed, first)
+        XCTAssertEqual(backend.mutations.filter { $0 == action }.count, 1)
+        XCTAssertFalse(backend.mutations.contains("POST subscribe/search/81"))
+        XCTAssertNotNil(backend.subscribe(81))
+        let cancelled = await resumed.cancelTrial(subscriptionID: 81)
+        XCTAssertEqual(cancelled, .done)
+        XCTAssertNil(backend.subscribe(81))
+      }
+    }
+  }
+
+  func testBlockedCancelAndDeleteRequireExplicitRetry() async throws {
+    for action in ["PUT subscribe/execution/batches/\(FakeMoviePilot.batchID)/cancel", "DELETE subscribe/81"] {
+      backend.reset()
+      backend.redirectWrite(action)
+      try await withService { _, service, _, request in
+        _ = await service.start(request)
+        if action.hasPrefix("DELETE") { backend.settleBatch("completed") }
+        let outcome = await service.cancelTrial(subscriptionID: 81)
+        XCTAssertEqual(outcome, .blocked, "跳转拦截不能显示成正在取消")
+        let refreshed = await service.refresh(request)
+        XCTAssertEqual(backend.mutations.filter { $0 == action }.count, 1)
+        XCTAssertEqual(service.trialState(of: try XCTUnwrap(backend.subscribe(81))), .active)
+        guard case .unavailable(let reason) = refreshed else { return XCTFail("应提示配置错误") }
+        let snapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+        let entry = EpisodeEntry(availability: .notOnServer, trial: snapshot, trialBlock: nil, canCancelTrial: true)
+        XCTAssertEqual(entry.cancellableSubscriptionID, 81)
+        XCTAssertEqual(entry.panel.detail, reason)
+        XCTAssertTrue(reason.contains("反向代理"))
+        backend.redirectWrite(nil)
+        backend.settleBatch("cancelled")
+        let retried = await service.cancelTrial(subscriptionID: 81)
+        XCTAssertEqual(retried, .done)
+        XCTAssertNil(backend.subscribe(81))
+      }
+    }
+  }
+
+  func testRedirectedSearchIsNotSubmittedAgainByBackgroundOrRefresh() async throws {
+    backend.redirectSearch(afterQueueing: false)
+    let sleeper = ScriptedSleeper(drive: [.proceed])
+    try await withService(sleep: sleeper.sleep) { _, service, _, request in
+      let first = await service.start(request)
+      try await waitUntil { sleeper.driveCount >= 2 }
+      _ = await service.refresh(request)
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 1)
+      guard case .unavailable(let reason) = first else { return XCTFail("应显示配置错误，实际为 \(first)") }
+      XCTAssertTrue(reason.contains("反向代理"))
+      XCTAssertFalse(backend.mutations.contains("DELETE subscribe/81"))
+      let cancelled = await service.cancelTrial(subscriptionID: 81)
+      XCTAssertEqual(cancelled, .done)
+      XCTAssertTrue(service.credentials.isEmpty)
+      XCTAssertNil(backend.subscribe(81))
+    }
+  }
+
+  func testRedirectedSearchRecoversAnAlreadyQueuedBatchWithoutResubmitting() async throws {
+    backend.redirectSearch(afterQueueing: true)
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      let progress = await service.refresh(request)
+      XCTAssertEqual(progress, .searching)
+      XCTAssertEqual(service.credentials.first?.batchID, FakeMoviePilot.batchID)
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 1)
+      XCTAssertFalse(backend.mutations.contains("DELETE subscribe/81"))
+    }
+  }
+
+  func testRedirectedSearchSurvivesRestartWhenFirstReconciliationFails() async throws {
+    backend.redirectSearch(afterQueueing: false, interruptReconciliation: true)
+    try await withService { api, service, defaults, request in
+      let interrupted = await service.start(request)
+      guard case .unavailable(let message) = interrupted else { return XCTFail("应保留跳转拒绝原因") }
+      XCTAssertTrue(message.contains("反向代理"))
+      XCTAssertEqual(service.credentials.first?.blockedWrite, .search)
+      XCTAssertNotNil(backend.subscribe(81), "没有核对成功不能删除")
+      service.tearDown()
+
+      let sleeper = ScriptedSleeper(drive: [.proceed])
+      let resumed = EpisodeTrialService(api: api, defaults: defaults, sleep: sleeper.sleep) { _, _ in .notOnServer }
+      defer { resumed.tearDown() }
+      try await waitUntil { resumed.progress[request.key] != nil }
+      guard case .unavailable(let reason) = resumed.progress[request.key] else {
+        return XCTFail("重启后应显示拦截原因")
+      }
+      XCTAssertTrue(reason.contains("反向代理"))
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 1)
+      XCTAssertNotNil(backend.subscribe(81))
+      XCTAssertFalse(backend.mutations.contains("DELETE subscribe/81"))
+    }
+  }
+
+  func testBackgroundTrialKeepsProgressWhenSearchAuthenticationIsUnavailable() async throws {
+    backend.loseSearchReceipt(afterQueueing: false)
+    try await withService { api, service, defaults, request in
+      api.authenticationRetryDelaysForTesting = []
+      let initial = await service.start(request)
+      XCTAssertEqual(initial, .searching)
+      backend.loseSearchReceipt(afterQueueing: nil)
+      backend.rejectSearchAuthentication(probeStatus: 503)
+      let refreshed = await service.refresh(request)
+      XCTAssertEqual(refreshed, .searching)
+      XCTAssertEqual(service.progress[request.key], .searching)
+      XCTAssertNil(service.credentials.first?.batchID)
+      XCTAssertTrue(backend.requestLog.contains("GET user/current"))
+      service.tearDown()
+
+      let sleeper = ScriptedSleeper(drive: [.proceed])
+      let resumed = EpisodeTrialService(api: api, defaults: defaults, sleep: sleeper.sleep) { _, _ in .notOnServer }
+      defer { resumed.tearDown() }
+      try await waitUntil { sleeper.driveCount >= 2 }
+      XCTAssertNil(resumed.progress[request.key], "重启后没有旧进度，也不能发布让用户重新操作的通知")
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 3)
+      backend.rejectSearchAuthentication(probeStatus: nil)
+      let recovered = await resumed.refresh(request)
+      XCTAssertEqual(recovered, .searching)
+      XCTAssertEqual(resumed.credentials.first?.batchID, FakeMoviePilot.batchID)
+    }
+  }
+
+  func testTrialSearchShowsWrappedAuthenticationRedirectWithoutBlockingTheWrite() async throws {
+    backend.rejectSearchAuthentication(probeStatus: 303)
+    try await withService { api, service, _, request in
+      api.authenticationRetryDelaysForTesting = []
+      let result = await service.start(request)
+      guard case .unavailable(let reason) = result else { return XCTFail("应显示认证跳转被拒的原因") }
+      XCTAssertTrue(reason.contains("跳转"))
+      XCTAssertFalse(reason.contains("可能已经生效"))
+      XCTAssertNil(service.credentials.first?.blockedWrite)
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 1)
     }
   }
 
@@ -1219,7 +1588,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
     try await withService { api, service, defaults, request in
       _ = await service.start(request)
       service.tearDown()
-      let key = "episodeTrial.v2.\(try XCTUnwrap(api.profileKey)).endings"
+      let key = "\(try XCTUnwrap(api.session.account?.trialKey)).endings"
       defaults.set(Data("不是结局".utf8), forKey: key)
 
       let restarted = EpisodeTrialService(api: api, defaults: defaults) { _, _ in .notOnServer }
@@ -2015,7 +2384,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
   func testCredentialsKeepTheirStoredFormatSoOlderVersionsCanStillReadThem() async throws {
     // 下载回执单独存：装回旧版本时凭据照样读得出，进行中的试看订阅还有人收尾。
     try await withService { api, service, defaults, request in
-      let prefix = "episodeTrial.v2.\(try XCTUnwrap(api.profileKey))"
+      let prefix = "\(try XCTUnwrap(api.session.account?.trialKey))"
       _ = await service.start(request)
       let stored = try XCTUnwrap(defaults.data(forKey: prefix + ".credentials"))
       XCTAssertEqual(try JSONDecoder().decode([EpisodeTrialCredential].self, from: stored), service.credentials)
@@ -2637,6 +3006,63 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testOnlyHTTPNotFoundCanRetireTheTrialBatch() async throws {
+    try await withService { _, service, _, request in
+      let started = await service.start(request)
+      XCTAssertEqual(started, .searching)
+      let writes = backend.mutations
+      for status in [429, 500, 502, 200] {
+        backend.rejectBatchQuery(status: status)
+        let result = await service.refresh(request)
+        XCTAssertEqual(result, EpisodeTrialService.unconfirmedQuery, "HTTP \(status)")
+        XCTAssertEqual(service.credentials.count, 1)
+        XCTAssertEqual(backend.mutations, writes, "无法核实批次时不能删除或重新补搜")
+      }
+      backend.loseBatch()
+      let ended = await service.refresh(request)
+      XCTAssertEqual(ended, EpisodeTrialService.batchLost)
+      XCTAssertEqual(backend.mutations, writes + ["DELETE subscribe/81"])
+      XCTAssertTrue(service.credentials.isEmpty)
+    }
+  }
+
+  func testCurrentUserNotFoundKeepsSearchingTrial() async throws {
+    try await checkTrialAfterMissingProbe(cancelling: false)
+  }
+
+  func testCurrentUserNotFoundKeepsCancellingTrial() async throws {
+    try await checkTrialAfterMissingProbe(cancelling: true)
+  }
+
+  private func checkTrialAfterMissingProbe(cancelling: Bool) async throws {
+    try await withService { api, service, _, request in
+      api.authenticationRetryDelaysForTesting = []
+      let started = await service.start(request)
+      XCTAssertEqual(started, .searching)
+      let writes = backend.mutations
+      // 已确认 v3 的业务 403 可以直接结束请求。用 401 触发当前用户探测。
+      let previousRequests = backend.requestLog.count
+      backend.rejectBatchQuery(status: 401)
+      if cancelling {
+        let outcome = await service.cancelTrial(subscriptionID: 81)
+        XCTAssertEqual(outcome, .pending)
+      } else {
+        let result = await service.refresh(request)
+        XCTAssertEqual(result, EpisodeTrialService.unconfirmedQuery)
+      }
+      XCTAssertTrue(backend.requestLog.dropFirst(previousRequests).contains("GET user/current"))
+      XCTAssertTrue(api.isValid)
+      XCTAssertEqual(service.credentials.first?.batchID, FakeMoviePilot.batchID)
+      XCTAssertEqual(backend.mutations, writes)
+
+      backend.rejectBatchQuery(status: nil)
+      let recovered = await service.refresh(request)
+      XCTAssertEqual(recovered, cancelling ? .cancelling : .searching)
+      let cancel = "PUT subscribe/execution/batches/\(FakeMoviePilot.batchID)/cancel"
+      XCTAssertEqual(backend.mutations, cancelling ? writes + [cancel] : writes)
+    }
+  }
+
   func testWaitingForTheSearchReadsOnlyTheTrialSubscription() async throws {
     try await withService { _, service, _, request in
       _ = await service.start(request)
@@ -2655,24 +3081,41 @@ final class EpisodeTrialServiceTests: XCTestCase {
   // MARK: - 版本门槛
 
   func testVersionGateFollowsNewBehaviorPolarity() {
-    XCTAssertFalse(EpisodeTrialAvailability.supports(backendVersion: nil))
-    XCTAssertFalse(EpisodeTrialAvailability.supports(backendVersion: "v3.2.9"))
-    XCTAssertFalse(EpisodeTrialAvailability.supports(backendVersion: "unknown"))
-    XCTAssertTrue(EpisodeTrialAvailability.supports(backendVersion: "v3.2.10"))
-    XCTAssertTrue(EpisodeTrialAvailability.supports(backendVersion: "v3.2.10-1"))
-    XCTAssertTrue(EpisodeTrialAvailability.supports(backendVersion: "v3.3.0"))
-    XCTAssertFalse(EpisodeTrialAvailability.isAvailable(canRequestSuperUserEndpoints: false, backendVersion: "v3.3.0"))
+    XCTAssertFalse(EpisodeTrialAvailability.supports(backendVersion: BackendVersion(nil)))
+    XCTAssertFalse(EpisodeTrialAvailability.supports(backendVersion: BackendVersion("v3.2.9")))
+    XCTAssertFalse(EpisodeTrialAvailability.supports(backendVersion: BackendVersion("unknown")))
+    XCTAssertTrue(EpisodeTrialAvailability.supports(backendVersion: BackendVersion("v3.2.10")))
+    XCTAssertTrue(EpisodeTrialAvailability.supports(backendVersion: BackendVersion("v3.2.10-1")))
+    XCTAssertTrue(EpisodeTrialAvailability.supports(backendVersion: BackendVersion("v3.3.0")))
+    XCTAssertFalse(EpisodeTrialAvailability.isAvailable(canRequestSuperUserEndpoints: false, backendVersion: BackendVersion("v3.3.0")))
   }
 
   func testUnsupportedBackendNeverTouchesServer() async throws {
     for version in ["v3.2.9", nil] as [String?] {
       backend.reset()
       try await withService { api, service, _, request in
-        api.settings?.BACKEND_VERSION = version
+        api.settingsForTesting?.BACKEND_VERSION = version
         let result = await service.start(request)
         XCTAssertEqual(result, .unavailable(EpisodeTrialAvailability.requirementMessage))
         XCTAssertEqual(backend.requestCount, 0)
       }
+    }
+  }
+
+  func testTemporaryVersionFailureKeepsTrialProgressWithoutSubmittingAgain() async throws {
+    try await withService { api, service, _, request in
+      let initial = await service.start(request)
+      XCTAssertEqual(initial, .searching)
+      let before = backend.mutations
+      api.authenticationRetryDelaysForTesting = []
+      try api.fixtureManager.acceptBaseSettings(
+        nil, from: api, credential: api.session.credentialID,
+        failure: VerificationFailure(reason: .offline, underlying: URLError(.notConnectedToInternet)))
+      XCTAssertNil(api.backendVersion.confirmed)
+      let refreshed = await service.refresh(request)
+      XCTAssertEqual(refreshed, initial)
+      XCTAssertEqual(service.progress[request.key], initial)
+      XCTAssertEqual(backend.mutations, before)
     }
   }
 
@@ -2683,12 +3126,12 @@ final class EpisodeTrialServiceTests: XCTestCase {
       try await withService { api, service, defaults, request in
         _ = await service.start(request)
         XCTAssertNil(service.credentials.first?.batchID)
-        let legacyKey = "episodeTrial.v2.\(try XCTUnwrap(api.profileKey)).credentials"
+        let legacyKey = "\(try XCTUnwrap(api.session.account?.trialKey)).credentials"
         defaults.set(try JSONEncoder().encode(service.credentials), forKey: legacyKey)
         service.tearDown()
 
         backend.loseSearchReceipt(afterQueueing: nil)
-        api.settings?.BACKEND_VERSION = version
+        api.settingsForTesting?.BACKEND_VERSION = version
         let sleeper = ScriptedSleeper(drive: [.proceed])
         let resumed = EpisodeTrialService(api: api, defaults: defaults, sleep: sleeper.sleep) { _, _ in .notOnServer }
         defer { resumed.tearDown() }
@@ -2710,7 +3153,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       XCTAssertNil(service.credentials.first?.batchID)
       service.tearDown()
 
-      api.settings?.BACKEND_VERSION = "v3.2.9"
+      api.settingsForTesting?.BACKEND_VERSION = "v3.2.9"
       backend.finishSearch(submitted: false)
       let sleeper = ScriptedSleeper(drive: [.proceed])
       let resumed = EpisodeTrialService(api: api, defaults: defaults, sleep: sleeper.sleep) { _, _ in .notOnServer }
@@ -3350,17 +3793,20 @@ final class EpisodeTrialServiceTests: XCTestCase {
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
 
-    let api = APIService.isolatedTestingInstance()
+    let api = APIService.isolatedTestingInstance { configuration in
+      if FakeMoviePilot.shared.hasRedirect { configuration.timeoutIntervalForResource = 1 }
+      return APIService.testingManager(configuration: configuration).current
+    }
     api.episodeTrialDownloadClientsCacheClock = downloadClientsCacheClock
     let token = Token(
       access_token: "trial-fixture", token_type: "bearer", super_user: FlexibleBool(superUser),
       permissions: nil, user_id: 81, user_name: "fixture", avatar: nil)
     api.replaceSessionForTesting(baseURL: "https://episode-trial.local", token: token.access_token, currentUser: token)
-    api.settings = GlobalSettings(BACKEND_VERSION: "v3.2.10")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.10")
     let availability = availability ?? { _, _ in library }
     // 规则按「之前已保存」放进存储再建服务，不经过 saveRule，免得保存触发后台补齐规则。
     if let rule, let profileKey = api.profileKey {
-      defaults.set(try JSONEncoder().encode(rule), forKey: "episodeTrial.v2.\(profileKey).rule")
+      defaults.set(try JSONEncoder().encode(rule), forKey: "\(AccountIdentity(profileKey: profileKey, owner: .unsupported).trialKey).rule")
     }
     let service = EpisodeTrialService(
       api: api, defaults: defaults, now: now, sleep: sleep ?? ScriptedSleeper().sleep,
@@ -3511,6 +3957,14 @@ private final class EpisodeTrialURLProtocol: URLProtocol {
     let body: Data
     do {
       (status, body) = (200, try FakeMoviePilot.shared.respond(to: request))
+    } catch let redirect as FakeWriteRedirect {
+      let target = redirect.toBatch
+        ? URL(string: "https://episode-trial.local/api/v1/subscribe/execution/batches/\(FakeMoviePilot.batchID)")!
+        : url.appendingPathComponent("result")
+      let response = HTTPURLResponse(
+        url: url, statusCode: redirect.toBatch ? 303 : 302, httpVersion: nil, headerFields: ["Location": target.absoluteString])!
+      client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: response)
+      return
     } catch let error as FakeHTTPStatus {
       (status, body) = (error.code, (try? JSONSerialization.data(withJSONObject: ["detail": error.detail])) ?? Data())
     } catch {
@@ -3525,6 +3979,10 @@ private final class EpisodeTrialURLProtocol: URLProtocol {
   }
 
   override func stopLoading() {}
+}
+
+nonisolated private struct FakeWriteRedirect: Error {
+  var toBatch = false
 }
 
 /// 让替身返回一个 HTTP 错误状态，正文按 FastAPI 的 `detail` 格式。
@@ -3599,6 +4057,16 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   private var lateCreate: [String: Any]?
   /// 补搜回执：nil 正常；true 排上队后回执丢失；false 请求没送到。
   private var searchLoss: Bool?
+  private var searchRedirect: Bool?
+  private var redirectsToBatch = false
+  private var search303WithoutLocation = false
+  private var redirectedWrite: String?
+  private var redirectAfterStoring = false
+  private var failNextList = false
+  private var interruptReconciliation = false
+  private var createRejected = false
+  private var createStatus: Int?
+  private var searchProbeStatus: Int?
   private var searchRejected = false
   private var normalizesWrites = false
   private var failsReadBackAfterWrite = false
@@ -3611,6 +4079,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   /// MoviePilot 已经没有这次搜索的记录（查批次返回 404）。
   private var batchMissing = false
   private var batchQueryFails = false
+  private var batchQueryStatus: Int?
   private var pendingEdit: (id: Int, key: String, value: Any)?
   /// 收到这个请求时先停住，等测试放行（模拟推进中途在等服务器）。
   private var heldRequest: String?
@@ -3699,6 +4168,16 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       createLandsLate = false
       lateCreate = nil
       searchLoss = nil
+      searchRedirect = nil
+      redirectsToBatch = false
+      search303WithoutLocation = false
+      redirectedWrite = nil
+      redirectAfterStoring = false
+      failNextList = false
+      interruptReconciliation = false
+      createRejected = false
+      createStatus = nil
+      searchProbeStatus = nil
       searchRejected = false
       normalizesWrites = false
       failsReadBackAfterWrite = false
@@ -3709,6 +4188,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       droppedOnWrite = nil
       batchMissing = false
       batchQueryFails = false
+      batchQueryStatus = nil
       pendingEdit = nil
       heldRequest = nil
       holding = false
@@ -3754,6 +4234,25 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   func loseCreateReceipt(afterStoring: Bool?) { lock.withLock { createLoss = afterStoring } }
   func landCreateLate() { lock.withLock { createLandsLate = true } }
   func loseSearchReceipt(afterQueueing: Bool?) { lock.withLock { searchLoss = afterQueueing } }
+  var hasRedirect: Bool { lock.withLock { searchRedirect != nil || redirectedWrite != nil } }
+  func redirectWrite(_ action: String?, afterStoring: Bool = false) {
+    lock.withLock {
+      redirectedWrite = action
+      redirectAfterStoring = afterStoring
+    }
+  }
+  func failNextSubscriptionList() { lock.withLock { failNextList = true } }
+  func redirectSearch(afterQueueing: Bool, interruptReconciliation: Bool = false, toBatch: Bool = false) {
+    lock.withLock {
+      redirectsToBatch = toBatch
+      searchRedirect = afterQueueing
+      self.interruptReconciliation = interruptReconciliation
+    }
+  }
+  func returnSearch303WithoutLocation() { lock.withLock { search303WithoutLocation = true } }
+  func rejectCreate() { lock.withLock { createRejected = true } }
+  func failCreate(status: Int) { lock.withLock { createStatus = status } }
+  func rejectSearchAuthentication(probeStatus: Int?) { lock.withLock { searchProbeStatus = probeStatus } }
   func rejectSearch() { lock.withLock { searchRejected = true } }
   func normalizeWrites() { lock.withLock { normalizesWrites = true } }
   func failReadBackAfterWrite() { lock.withLock { failsReadBackAfterWrite = true } }
@@ -3765,6 +4264,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   func dropOnWrite(_ key: String) { lock.withLock { droppedOnWrite = key } }
   func loseBatch() { lock.withLock { batchMissing = true } }
   func failBatchQuery() { lock.withLock { batchQueryFails = true } }
+  func rejectBatchQuery(status: Int?) { lock.withLock { batchQueryStatus = status } }
   func hold(_ request: String) { lock.withLock { heldRequest = request } }
   var isHolding: Bool { lock.withLock { holding } }
   func releaseHold() { holdRelease.signal() }
@@ -3911,7 +4411,10 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       totalRequests += 1
       allRequests.append("\(method) \(path)")
       if method != "GET" { requests.append("\(method) \(path)") }
+      let redirects = redirectedWrite == "\(method) \(path)"
+      if redirects && !redirectAfterStoring { throw FakeWriteRedirect() }
       let value = try respond(method: method, path: path, query: query, request: request)
+      if redirects { throw FakeWriteRedirect() }
       return try JSONSerialization.data(withJSONObject: value)
     }
   }
@@ -3922,10 +4425,23 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
     let trailingID = parts.last.flatMap { Int($0) }
     let batchPath = "subscribe/execution/batches/\(Self.batchID)"
     switch (method, path) {
+    case ("GET", "user/current") where searchProbeStatus != nil:
+      throw FakeHTTPStatus(code: searchProbeStatus!, detail: "登录验证失败")
+    case ("GET", "user/current") where batchQueryStatus == 401 || createStatus == 401:
+      throw FakeHTTPStatus(code: 404, detail: "探测接口不存在")
     case ("GET", "subscribe"):
       listReads += 1
+      if failNextList {
+        failNextList = false
+        throw URLError(.networkConnectionLost)
+      }
+      if interruptReconciliation, requests.contains("POST subscribe/search/81") {
+        interruptReconciliation = false
+        throw URLError(.networkConnectionLost)
+      }
       return rows.keys.sorted().compactMap { rows[$0] }
     case ("POST", "subscribe"):
+      if let createStatus { throw FakeHTTPStatus(code: createStatus, detail: "创建被拒绝") }
       return try create(try body(request))
     case ("PUT", "subscribe"):
       return try save(try body(request))
@@ -3943,10 +4459,16 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       rows[trailingID!]?["state"] = query["state"]
       return accepted
     case ("POST", _) where path.hasPrefix("subscribe/search/") && trailingID != nil:
+      if searchProbeStatus != nil { throw FakeHTTPStatus(code: 401, detail: "登录已失效") }
       return try search(trailingID!)
     case ("GET", batchPath):
       if batchMissing { throw FakeHTTPStatus(code: 404, detail: "没有找到这次搜索，请刷新后重试") }
       if batchQueryFails { throw URLError(.networkConnectionLost) }
+      if let status = batchQueryStatus {
+        let message = "404: 批次状态暂时无法查询"
+        if status == 200 { return ["success": false, "message": message] }
+        throw FakeHTTPStatus(code: status, detail: message)
+      }
       if let edit = pendingEdit {
         pendingEdit = nil
         rows[edit.id]?[edit.key] = edit.value
@@ -4095,6 +4617,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
 
   private func create(_ body: [String: Any]) throws -> Any {
     createdBodies.append(body)
+    if createRejected { return ["success": false] }
     if let state = existingOnCreate {
       rows[70] = Self.formalRow(state: state, marker: nil, mediaID: "91")
       return ["success": true, "message": "订阅已存在", "data": ["id": 70]] as [String: Any]
@@ -4177,6 +4700,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   private func search(_ id: Int) throws -> Any {
     guard let row = rows[id] else { return ["success": false] }
     if searchRejected { return ["success": false, "message": "订阅不存在"] }
+    if searchRedirect == false { throw FakeWriteRedirect(toBatch: redirectsToBatch) }
     if searchLoss == false { throw URLError(.timedOut) }
     searchedRows.append(row)
     // 补搜先写进队列再回复：订阅行带上最新一次手动搜索的批次。
@@ -4184,6 +4708,8 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
     if !omitsExecutionStatusOnSearch {
       rows[id]?["execution_status"] = ["source": "manual", "batch_id": Self.batchID]
     }
+    if search303WithoutLocation { throw FakeHTTPStatus(code: 303, detail: "See Other") }
+    if searchRedirect == true { throw FakeWriteRedirect(toBatch: redirectsToBatch) }
     if searchLoss == true { throw URLError(.networkConnectionLost) }
     // 和 MoviePilot 的回复一样：`batch_id` 是 `batch_ids` 的第一项。
     let batchID: Any = omitsBatchIDOnSearch ? NSNull() : Self.batchID

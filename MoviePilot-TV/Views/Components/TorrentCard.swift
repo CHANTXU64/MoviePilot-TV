@@ -7,7 +7,7 @@ struct TorrentCard: View {
   let media: MediaInfo?
   let meta: MetaInfo?
   let torrent: TorrentInfo?
-  private let apiService = APIService.shared
+  @EnvironmentObject private var apiService: APIService
 
   let isCandidate: Bool
   var onDownloadPresentationChange: ((Bool) -> Void)?
@@ -37,7 +37,7 @@ struct TorrentCard: View {
   }
 
   private var canAddDownload: Bool {
-    apiService.canAccess(.search)
+    apiService.accessPolicy.canAddDownload
   }
 
   /// 主标题规范链：media.title → meta.name → torrent.title；纯空白视为缺值。
@@ -216,13 +216,10 @@ struct TorrentCard: View {
           }
         }
       ) {
-        AddDownloadSheet(torrent: torrent, media: media, meta: meta) {
-          showDownload = false
-        }
+        AddDownloadSheet(apiService: apiService, torrent: torrent, media: media, meta: meta)
       }
       .onReceive(
-        NotificationCenter.default.publisher(
-          for: .imageNavigationPresentationWillReset, object: APIService.shared)
+        apiService.navigationResets
       ) { _ in
         showDownload = false
       }

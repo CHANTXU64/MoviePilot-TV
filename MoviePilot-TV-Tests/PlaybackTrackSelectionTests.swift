@@ -9,7 +9,8 @@ final class PlaybackTrackSelectionTests: XCTestCase {
     try JSONDecoder().decode(EmbyMediaSource.self, from: Data(json.utf8)).serverSource()
   }
 
-  // capture-400105 的流字段和 ffprobe 给出的内嵌序号。省略地址和凭据。
+  // Emby 实测形状：内嵌流 0–4 连续编号，外挂字幕续在最后（流 5）；地址和凭据已省略。
+  // 同一用例末尾的 DVB 字幕用的是合成响应，不依赖样本。
   func testEmbeddedThenSidecarRoundTrip() throws {
     let source = try source(#"""
       {"Id":"v","Container":"mkv","DefaultAudioStreamIndex":1,"DefaultSubtitleStreamIndex":3,"MediaStreams":[
@@ -46,6 +47,37 @@ final class PlaybackTrackSelectionTests: XCTestCase {
       subtitles: [PlayerTrack(id: 2, language: "zho", codec: "dvb_subtitle")])
     XCTAssertEqual(dvbMap.playerID(2, kind: .subtitle), 2)
     XCTAssertEqual(dvbMap.serverIndex(2, kind: .subtitle), 2)
+  }
+
+  func testUniqueCandidateRequiresCompatibleMetadataButAllowsMissingFields() throws {
+    let source = try source(#"""
+      {"Id":"v","Container":"mkv","DefaultSubtitleStreamIndex":3,"MediaStreams":[
+        {"Type":"Audio","Index":1,"Codec":"aac","Language":"eng","Channels":6},
+        {"Type":"Subtitle","Index":3,"Codec":"subrip","Language":"eng","Title":"Full",
+         "IsForced":false,"IsHearingImpaired":false}]}
+      """#)
+    let stereo = PlayerTrack(id: 1, language: "en", codec: "aac", channels: 2)
+    for subtitle in [
+      PlayerTrack(id: 3, title: "Foreign", language: "en", codec: "srt"),
+      PlayerTrack(id: 3, title: "Full", language: "en", codec: "srt", isForced: true),
+      PlayerTrack(id: 3, title: "Full", language: "en", codec: "srt", isHearingImpaired: true),
+    ] {
+      let map = PlaybackTrackIndexMap(source: source, external: [], audio: [stereo], subtitles: [subtitle])
+      XCTAssertNil(map.playerID(1, kind: .audio))
+      XCTAssertNil(map.serverIndex(1, kind: .audio))
+      XCTAssertNil(map.playerID(3, kind: .subtitle))
+      XCTAssertNil(map.serverIndex(3, kind: .subtitle))
+      XCTAssertNil(TrackSelectionPolicy(source: source).subtitleDecision(tracks: [subtitle], map: map).id)
+    }
+    let sparse = try self.source(#"""
+      {"Id":"s","Container":"mkv","MediaStreams":[
+        {"Type":"Audio","Index":1,"Codec":"aac","Language":"eng"},
+        {"Type":"Subtitle","Index":3,"Codec":"srt","Language":"eng"}]}
+      """#)
+    let actual = PlayerTrack(id: 3, title: "Foreign", language: "en", codec: "srt", isForced: true, isHearingImpaired: true)
+    let map = PlaybackTrackIndexMap(source: sparse, external: [], audio: [stereo], subtitles: [actual])
+    XCTAssertEqual(map.serverIndex(1, kind: .audio), 1)
+    XCTAssertEqual(map.serverIndex(3, kind: .subtitle), 3)
   }
 
   func testMismatchedAndAmbiguousIndicesAreNotGuessed() throws {
@@ -217,6 +249,33 @@ final class PlaybackTrackSelectionTests: XCTestCase {
     let cantonese = PlayerTrack(id: 10, title: "粤语", language: "chi", codec: "aac")
     XCTAssertEqual(TrackSelectionPolicy(settings: .init(audio: .cantonese))
       .audioDecision(tracks: [full, cantonese], map: .init(), selected: 4), 10)
+    let englishAudio = PlayerTrack(id: 15, language: "eng", codec: "aac", isDefault: true)
+    XCTAssertEqual(
+      TrackSelectionPolicy(settings: .init(audio: .mandarin))
+        .audioDecision(tracks: [englishAudio, cantonese], map: .init(), selected: 15), 15,
+      "音轨首选国语时仍不能选到粤语轨")
+    // 字幕设置不含单独粤语项：无普通简/繁中文字幕时，标题标为粤语的字幕可作中文首选兜底；有普通中文字幕时优先普通中文。
+    let cantoneseSub = PlayerTrack(id: 16, title: "粤语 繁体", language: "chi", codec: "srt")
+    let englishSub = PlayerTrack(id: 17, language: "eng", codec: "srt", isDefault: true)
+    XCTAssertEqual(
+      TrackSelectionPolicy(settings: .init(subtitle: .traditional, mode: .on))
+        .subtitleDecision(tracks: [englishSub, cantoneseSub], map: .init()).id, 16)
+    XCTAssertEqual(
+      TrackSelectionPolicy(settings: .init(subtitle: .simplified, mode: .on))
+        .subtitleDecision(tracks: [englishSub, cantoneseSub], map: .init()).id, 16)
+    XCTAssertEqual(
+      TrackSelectionPolicy(settings: .init(subtitle: .traditional, mode: .on))
+        .subtitleDecision(tracks: [cantoneseSub, traditional], map: .init()).id, 9,
+      "常规繁体中文字幕应优先于粤语字幕")
+    XCTAssertEqual(
+      TrackSelectionPolicy(settings: .init(subtitle: .simplified, mode: .on))
+        .subtitleDecision(tracks: [cantoneseSub, text], map: .init()).id, 6,
+      "常规简体中文字幕应优先于粤语字幕")
+    let cantoneseForced = PlayerTrack(id: 18, title: "粵語", language: "zh-HK", codec: "srt", isForced: true)
+    XCTAssertEqual(
+      TrackSelectionPolicy(settings: .init(subtitle: .traditional, mode: .forcedOnly))
+        .subtitleDecision(tracks: [englishSub, cantoneseForced], map: .init()),
+      .init(id: 18, mode: .forcedOnly))
     // 「开」模式下，哪怕强制轨字形更精确（zh-Hans），同语族的完整字幕轨（chi / zh-Hant）也优先于强制轨。
     let genericChineseFull = PlayerTrack(id: 11, language: "chi", codec: "srt")
     XCTAssertEqual(
@@ -349,6 +408,115 @@ final class PlaybackTrackSelectionTests: XCTestCase {
       "未向引擎预选服务器默认候选时，不能绕过映射直接接受 selected")
   }
 
+  func testDuplicateTracksRestoreOnlyWithinAnUnchangedFeatureGroup() throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = TrackMemoryStore(profile: "a", defaults: defaults)
+    let native = TrackMemoryStore.Key.server(name: "emby", type: "tv", id: "s")
+    let work = TrackMemoryStore.Key.tmdb(TMDBRef(type: "tv", id: 100))
+    let pg = [3, 7].map { PlayerTrack(id: $0, language: "chi", codec: "pgssub") }
+    let dts = [1, 2].map { PlayerTrack(id: $0, language: "chi", codec: "dca", channels: 6) }
+    store.remember(.subtitle(pg[1]), for: native, tracks: pg)
+    store.remember(.audio(dts[1]), for: native, tracks: dts)
+    let memory = TrackMemoryStore(profile: "a", defaults: defaults).memory(for: work, serverKey: native)
+    let policy = TrackSelectionPolicy(memory: memory)
+    let other = PlayerTrack(id: 3, language: "en", codec: "pgs")
+    let subtitles = [8, 10, 13].map { PlayerTrack(id: $0, language: "zh", codec: "hdmv_pgs_subtitle") }
+    let audio = [4, 6, 8].map { PlayerTrack(id: $0, language: "zho", codec: "dts", channels: 6) }
+    XCTAssertEqual(policy.subtitleDecision(tracks: [subtitles[0], other, subtitles[1]], map: .init()).id, 10)
+    XCTAssertEqual(policy.audioDecision(tracks: [audio[0], audio[1]], map: .init(), selected: 4), 6)
+    XCTAssertNil(policy.loadPreferences().audioSourceStreamIndex, "不能把组内序号当成文件流编号")
+    XCTAssertEqual(policy.subtitleDecision(tracks: subtitles, map: .init()).id, 8, "同特征数量变了，回退语言")
+    XCTAssertEqual(policy.audioDecision(tracks: audio, map: .init(), selected: 4), 4)
+    XCTAssertEqual(policy.subtitleDecision(tracks: [subtitles[2]], map: .init()).id, 13, "唯一命中仍有效")
+    XCTAssertEqual(policy.subtitleDecision(tracks: pg, map: .init(), excluding: [7]).id, 3)
+    let legacy = TrackMemory(audio: memory.audio, subtitle: memory.subtitle)
+    let old = try JSONDecoder().decode(TrackMemory.self, from: JSONEncoder().encode(legacy))
+    XCTAssertEqual(TrackSelectionPolicy(memory: old).subtitleDecision(tracks: pg, map: .init()).id, 3)
+
+    store.remember(.subtitle(nil), for: work)
+    XCTAssertNil(store.memory(for: native).subtitleOrdinal)
+    XCTAssertEqual(store.memory(for: work).subtitle, .off)
+    XCTAssertEqual(store.memory(for: work).audioOrdinal, memory.audioOrdinal)
+    store.remember(.audio(audio[0]), for: native, tracks: [audio[0]])
+    XCTAssertNil(store.memory(for: work).audioOrdinal)
+  }
+
+  func testFailedSidecarDoesNotShiftRememberedOrdinal() throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = TrackMemoryStore(profile: "a", defaults: defaults)
+    let key = TrackMemoryStore.Key.tmdb(TMDBRef(type: "movie", id: 1))
+    let tracks = [10, 11, 12].map { PlayerTrack(id: $0, language: "chi", codec: "srt", isExternal: true) }
+    store.remember(.subtitle(tracks[1]), for: key, tracks: Array(tracks.prefix(2)))
+    let policy = TrackSelectionPolicy(memory: store.memory(for: key))
+    XCTAssertEqual(policy.subtitleDecision(tracks: tracks, map: .init(), excluding: [10]).id, 11,
+      "完整列表是三条，排除失败项后不能当成原来两条的第二条")
+    let embedded = PlayerTrack(id: 9, language: "zh", codec: "subrip")
+    XCTAssertEqual(policy.subtitleDecision(tracks: [tracks[0], embedded], map: .init()).id, 10,
+      "原先记住的外挂位置不能直接套到内嵌轨")
+  }
+
+  func testSidecarChangesDoNotInvalidateEmbeddedOrdinalMemory() throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = TrackMemoryStore(profile: "a", defaults: defaults)
+    let key = TrackMemoryStore.Key.tmdb(TMDBRef(type: "movie", id: 2))
+    let embedded = [1, 2].map { PlayerTrack(id: $0, language: "chi", codec: "pgssub") }
+    let external = [10, 11].map { PlayerTrack(id: $0, language: "chi", codec: "pgssub", isExternal: true) }
+
+    store.remember(.subtitle(embedded[1]), for: key, tracks: embedded + [external[0]])
+    let embeddedPolicy = TrackSelectionPolicy(memory: store.memory(for: key))
+    XCTAssertEqual(embeddedPolicy.subtitleDecision(tracks: embedded, map: .init()).id, 2,
+      "删掉外挂字幕后，内嵌同特征轨的组内位置记忆仍应生效")
+    XCTAssertEqual(embeddedPolicy.subtitleDecision(tracks: embedded + external, map: .init()).id, 2,
+      "新增外挂字幕后，内嵌同特征轨的组内位置记忆仍应生效")
+
+    store.remember(.subtitle(external[0]), for: key, tracks: [embedded[0], external[0]])
+    let externalPolicy = TrackSelectionPolicy(memory: store.memory(for: key))
+    XCTAssertEqual(externalPolicy.subtitleDecision(tracks: [embedded[0], external[0]], map: .init()).id, 10,
+      "内嵌与外挂各一条同特征时仍应恢复所选外挂轨")
+    XCTAssertEqual(externalPolicy.subtitleDecision(tracks: embedded + [external[0]], map: .init()).id, 10,
+      "内嵌轨数量变化不影响唯一同特征外挂轨恢复")
+    XCTAssertEqual(externalPolicy.subtitleDecision(tracks: [embedded[0], external[0]], map: .init(), excluding: [10]).id, 1,
+      "记住的外挂轨加载失败后回退到内嵌同语轨")
+  }
+
+  func testServerAliasesMergeExistingChoicesAndDetachWhenWorkChanges() throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = TrackMemoryStore(profile: "a", defaults: defaults, limit: 2)
+    let native = TrackMemoryStore.Key.server(name: "one", type: "movie", id: "7")
+    let another = TrackMemoryStore.Key.server(name: "two", type: "movie", id: "7")
+    let movie = TrackMemoryStore.Key.tmdb(TMDBRef(type: "movie", id: 1))
+    let corrected = TrackMemoryStore.Key.tmdb(TMDBRef(type: "movie", id: 2))
+    let audio = PlayerTrack(id: 1, language: "ja", codec: "aac")
+    store.remember(.audio(audio), for: native)
+    store.remember(.subtitle(nil), for: movie)
+    let expected = TrackMemory(audio: TrackFeatures(audio), subtitle: .off)
+    XCTAssertEqual(store.memory(for: movie, serverKey: native), expected)
+    XCTAssertEqual(store.memory(for: another), .init())
+    XCTAssertEqual(store.memory(for: movie, serverKey: another), expected)
+    XCTAssertEqual(TrackMemoryStore(profile: "b", defaults: defaults).memory(for: native), .init())
+
+    let reopened = TrackMemoryStore(profile: "a", defaults: defaults, limit: 2)
+    XCTAssertEqual(reopened.memory(for: native), expected)
+    XCTAssertEqual(reopened.memory(for: corrected, serverKey: native), .init())
+    XCTAssertEqual(reopened.memory(for: native), .init(), "重新刮削不能串用原作品的选轨")
+    XCTAssertEqual(reopened.memory(for: another), expected)
+    reopened.remember(.subtitle(nil), for: corrected, serverKey: native)
+    reopened.remember(.audio(audio), for: native)
+    XCTAssertEqual(reopened.memory(for: corrected), expected)
+    reopened.remember(.subtitle(nil), for: .tmdb(TMDBRef(type: "movie", id: 3)))
+    XCTAssertEqual(reopened.memory(for: another), .init(), "淘汰作品时同时清掉别名")
+    reopened.clear()
+    XCTAssertEqual(reopened.memory(for: native), .init())
+  }
+
   func testAccountAndWorkIsolationPersistenceAndLRU() throws {
     let suite = UUID().uuidString
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -356,15 +524,15 @@ final class PlaybackTrackSelectionTests: XCTestCase {
     let a = TrackMemoryStore(profile: "a", defaults: defaults, limit: 2)
     let b = TrackMemoryStore(profile: "b", defaults: defaults)
     let none = TrackMemoryStore(profile: nil, defaults: defaults)
-    let tv = TrackMemoryStore.Key(item: .init(id: "ep", kind: .episode, externalIDs: ["tmdb": "8"],
-      seriesID: "series"), server: "a", workTMDBID: 1)
-    let movie = TrackMemoryStore.Key(item: .init(id: "movie", kind: .movie, externalIDs: ["tmdb": "1"]),
-      server: "b", workTMDBID: nil)
-    let local = TrackMemoryStore.Key(item: .init(id: "movie", kind: .movie), server: "a", workTMDBID: nil)
+    let tv = TrackMemoryStore.Identity(item: .init(id: "ep", kind: .episode, externalIDs: ["tmdb": "8"],
+      seriesID: "series"), server: "a", workTMDBID: 1)?.key
+    let movie = TrackMemoryStore.Identity(item: .init(id: "movie", kind: .movie, externalIDs: ["tmdb": "1"]),
+      server: "b", workTMDBID: nil)?.key
+    let local = TrackMemoryStore.Identity(item: .init(id: "movie", kind: .movie), server: "a", workTMDBID: nil)?.key
     XCTAssertEqual(tv, .tmdb(TMDBRef(type: "tv", id: 1)))
     XCTAssertEqual(movie, .tmdb(TMDBRef(type: "movie", id: 1)))
     XCTAssertEqual(local, .server(name: "a", type: "movie", id: "movie"))
-    XCTAssertNil(TrackMemoryStore.Key(item: .init(id: "ep", kind: .episode, externalIDs: ["tmdb":"8"]),
+    XCTAssertNil(TrackMemoryStore.Identity(item: .init(id: "ep", kind: .episode, externalIDs: ["tmdb":"8"]),
       server: "a", workTMDBID: nil))
     let audio = PlayerTrack(id: 2, title: "口述", language: "eng", codec: "aac", isVisualImpaired: true)
     a.settings = TrackSettings(audio: .english, subtitle: .japanese, mode: .off)

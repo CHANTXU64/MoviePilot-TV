@@ -130,6 +130,7 @@ struct DoubanRatingStars: View {
 
 /// 评论作者头像；加载失败或没有头像时回退为作者名首字。
 struct DoubanDiscussionAvatar: View {
+  @EnvironmentObject private var apiService: APIService
   /// 已经过图片代理包装的头像地址。
   let url: URL?
   let initial: String
@@ -143,7 +144,7 @@ struct DoubanDiscussionAvatar: View {
         .fill(Color.white.opacity(0.14))
 
       if let url, failedURL != url {
-        KFImage.sessionImage(url)
+        KFImage.sessionImage(url, using: apiService)
           .placeholder { initialText }
           .onFailure { _ in failedURL = url }
           .resizable()

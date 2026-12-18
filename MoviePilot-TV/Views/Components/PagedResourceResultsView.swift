@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct PagedResourceResultsView<Header: View>: View {
+  @EnvironmentObject private var apiService: APIService
   @Environment(\.scenePhase) private var scenePhase
   @ObservedObject var search: ResourceSearchSession
   var overrideMediaInfo: MediaInfo? = nil
@@ -29,7 +30,7 @@ struct PagedResourceResultsView<Header: View>: View {
       if phase != .active { search.deactivate() }
       else { search.refreshRuleAvailability() }
     }
-    .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: APIService.shared)) { _ in
+    .onReceive(apiService.navigationResets) { _ in
       search.deactivate()
     }
   }

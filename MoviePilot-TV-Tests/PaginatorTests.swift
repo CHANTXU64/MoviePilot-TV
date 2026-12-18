@@ -117,12 +117,14 @@ private final class ErrorLimitNoticeProbe: @unchecked Sendable {
 }
 
 final class PaginatorTests: XCTestCase {
+  @MainActor private lazy var fixtureClient = APIService.isolatedTestingInstance()
 
   @MainActor
   func testPreparedFirstPageIsImmediateAndContinuesAtSecondPageUntilRefresh() async {
     var requestedPages: [Int] = []
     var seen = Set<Int>()
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in
         requestedPages.append(page)
@@ -149,11 +151,13 @@ final class PaginatorTests: XCTestCase {
   @MainActor
   func testListIDStaysStableButContentGenerationAdvancesAcrossRefresh() async {
     let first = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { _ in [] },
       processor: { _, _ in false }
     )
     let second = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { _ in [] },
       processor: { _, _ in false }
@@ -173,6 +177,7 @@ final class PaginatorTests: XCTestCase {
   func testFocusOnlyOffersForwardBatchToServerWarmer() async throws {
     var offeredItemIDs: [Int] = []
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in
         page == 1 ? (1...5).map(TestItem.init(id:)) : []
@@ -206,6 +211,7 @@ final class PaginatorTests: XCTestCase {
     let probe = PageProbe()
     let gate = AsyncGate()
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in
         await probe.record(page)
@@ -246,6 +252,7 @@ final class PaginatorTests: XCTestCase {
   func testAdvancePageCursorRestartsCancelledInFlightLoadWithShiftedPage() async throws {
     let probe = PageProbe()
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in
         await probe.record(page)
@@ -296,6 +303,7 @@ final class PaginatorTests: XCTestCase {
     var seenIds = Set<Int>()
 
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in
         await probe.record(page)
@@ -350,6 +358,7 @@ final class PaginatorTests: XCTestCase {
   func testErrorStateClearsAfterSuccessfulRetry() async {
     var shouldFail = true
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in
         if shouldFail {
@@ -383,11 +392,12 @@ final class PaginatorTests: XCTestCase {
   func testTimeoutErrorIsRecordedAndClearsAfterSuccessfulRetry() async {
     var shouldTimeout = true
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in
         if shouldTimeout {
           shouldTimeout = false
-          throw TestFailure.requestTimedOut
+          throw APIError.networkError(URLError(.timedOut))
         }
         return [TestItem(id: page)]
       },
@@ -401,6 +411,7 @@ final class PaginatorTests: XCTestCase {
 
     XCTAssertTrue(paginator.hasError)
     XCTAssertNotNil(paginator.lastError)
+    XCTAssertEqual(paginator.loadFailureReason, "服务器暂时没有响应，请稍后再试")
     XCTAssertTrue(paginator.hasMore)
     XCTAssertEqual(paginator.items, [])
 
@@ -408,19 +419,31 @@ final class PaginatorTests: XCTestCase {
 
     XCTAssertFalse(paginator.hasError)
     XCTAssertNil(paginator.lastError)
+    XCTAssertNil(paginator.loadFailureReason)
     XCTAssertEqual(paginator.items, [TestItem(id: 1)])
   }
 
   /// 验证在发生3次连续错误后，分页器会自动停止并锁定 `hasMore = false`。
   @MainActor
   func testStopsAfterThreeConsecutiveErrors() async {
+    await checkErrorLimit(TestFailure.expected, expectedMessage: "加载数据失败，请重试。")
+    await checkErrorLimit(
+      AuthenticationRecoveryFailure(underlying: APIError.httpStatus(statusCode: 429, message: nil)),
+      expectedMessage: "请求过于频繁，请稍后再试")
+  }
+
+  @MainActor
+  private func checkErrorLimit(_ failure: Error, expectedMessage: String) async {
     var requestCount = 0
-    let notificationManager = NotificationManager()
+    let notificationManager = NotificationManager(manager: fixtureClient.fixtureManager)
+    let otherManager = APIService.isolatedManager()
+    let unrelated = NotificationManager(manager: otherManager)
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { _ in
         requestCount += 1
-        throw TestFailure.expected
+        throw failure
       },
       processor: { items, newItems in
         items.append(contentsOf: newItems)
@@ -439,8 +462,12 @@ final class PaginatorTests: XCTestCase {
     XCTAssertNotNil(paginator.lastError)
     XCTAssertFalse(paginator.hasMore)
     XCTAssertEqual(paginator.items, [])
+    await withCheckedContinuation { continuation in
+      DispatchQueue.main.async { continuation.resume() }
+    }
+    XCTAssertFalse(unrelated.isShowing, "只有所属会话接收分页失败")
     XCTAssertTrue(notificationManager.isShowing)
-    XCTAssertEqual(notificationManager.message, "加载数据失败，请重试。")
+    XCTAssertEqual(notificationManager.message, expectedMessage)
   }
 
   // MARK: - 数据去重与并发隔离测试
@@ -451,6 +478,7 @@ final class PaginatorTests: XCTestCase {
     let probe = PageProbe()
     var seenIds = Set<Int>()
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in
         await probe.record(page)
@@ -483,6 +511,7 @@ final class PaginatorTests: XCTestCase {
     var fetchCount = 0
 
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in
         await probe.record(page)
@@ -533,6 +562,7 @@ final class PaginatorTests: XCTestCase {
     let probe = PageProbe()
     let gate = AsyncGate()
     var paginator: Paginator<TestItem>? = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in
         await probe.record(page)
@@ -570,6 +600,7 @@ final class PaginatorTests: XCTestCase {
   @MainActor
   func testRapidCancelRefreshCycleDoesNotCrash() async {
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in
         try await Task.sleep(nanoseconds: 10_000_000)
@@ -595,6 +626,7 @@ final class PaginatorTests: XCTestCase {
   @MainActor
   func testCancelWhenIdleIsNoOp() async {
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in [TestItem(id: page)] },
       processor: { items, newItems in
@@ -618,6 +650,7 @@ final class PaginatorTests: XCTestCase {
   @MainActor
   func testCancelPreservesExistingItems() async {
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in [TestItem(id: page)] },
       processor: { items, newItems in
@@ -640,6 +673,7 @@ final class PaginatorTests: XCTestCase {
   func testRefreshDeduplicatesItems() async {
     var seenIds = Set<Int>()
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { _ in
         // 总是返回相同内容
@@ -665,6 +699,7 @@ final class PaginatorTests: XCTestCase {
   @MainActor
   func testNetworkTimeoutErrorRecorded() async {
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { _ in
         throw TestFailure.requestTimedOut
@@ -691,6 +726,7 @@ final class PaginatorTests: XCTestCase {
   func testRefreshClearsPreviousErrorState() async {
     var failCount = 0
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in
         if failCount < 3 {
@@ -725,6 +761,7 @@ final class PaginatorTests: XCTestCase {
   @MainActor
   func testEmptyResponseStopsLoading() async {
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { _ in [] },
       processor: { items, newItems in
@@ -746,6 +783,7 @@ final class PaginatorTests: XCTestCase {
   func testPageNumbersIncrementSequentially() async {
     let probe = PageProbe()
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in
         await probe.record(page)
@@ -771,6 +809,7 @@ final class PaginatorTests: XCTestCase {
   func testConsecutiveErrorCountResetsAfterSuccess() async {
     var failCount = 0
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in
         if failCount > 0 && failCount < 3 {
@@ -812,6 +851,7 @@ final class PaginatorTests: XCTestCase {
   func testAdvancePageCursorWhenIdleOnlyShiftsCursor() async {
     let probe = PageProbe()
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in
         await probe.record(page)
@@ -845,6 +885,7 @@ final class PaginatorTests: XCTestCase {
   func testRewindPageCursorWhenIdleOnlyShiftsCursor() async {
     var page = 0
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { _ in
         page += 1
@@ -873,6 +914,7 @@ final class PaginatorTests: XCTestCase {
   func testOnResetCallbackInvokedOnRefresh() async {
     var resetCount = 0
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in [TestItem(id: page)] },
       processor: { items, newItems in
@@ -894,6 +936,7 @@ final class PaginatorTests: XCTestCase {
   func testLoadMoreSkipsWhenItemBelowThreshold() async {
     let probe = PageProbe()
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 5,
       fetcher: { page in
         await probe.record(page)
@@ -921,6 +964,7 @@ final class PaginatorTests: XCTestCase {
   @MainActor
   func testAdvancePageCursorWithZeroOrNegativeIsNoOp() async {
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in [TestItem(id: page)] },
       processor: { items, newItems in
@@ -943,6 +987,7 @@ final class PaginatorTests: XCTestCase {
   @MainActor
   func testRewindPageCursorWithZeroOrNegativeIsNoOp() async {
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in [TestItem(id: page)] },
       processor: { items, newItems in
@@ -967,6 +1012,7 @@ final class PaginatorTests: XCTestCase {
     response: @escaping @MainActor (PageCursor) -> PaginatedBatch<TestItem>
   ) -> Paginator<TestItem> {
     Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       cursorFetcher: { cursor in
         probe.cursors.append(cursor)
@@ -1051,6 +1097,7 @@ final class PaginatorTests: XCTestCase {
     let probe = CursorProbe()
     var failsAfterFirstPage = true
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       cursorFetcher: { cursor in
         probe.cursors.append(cursor)
@@ -1085,6 +1132,7 @@ final class PaginatorTests: XCTestCase {
     let probe = CursorProbe()
     var failsAfterFirstPage = true
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       cursorFetcher: { cursor in
         probe.cursors.append(cursor)
@@ -1118,6 +1166,7 @@ final class PaginatorTests: XCTestCase {
   func testLoadMoreOrRetryAfterErrorHonorsThreshold() async throws {
     let probe = CursorProbe()
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 2,
       cursorFetcher: { cursor in
         probe.cursors.append(cursor)
@@ -1155,6 +1204,7 @@ final class PaginatorTests: XCTestCase {
     let probe = CursorProbe()
     var fails = true
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       cursorFetcher: { cursor in
         probe.cursors.append(cursor)
@@ -1199,6 +1249,7 @@ final class PaginatorTests: XCTestCase {
     let probe = CursorProbe()
     var holds = false
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       cursorFetcher: { cursor in
         probe.cursors.append(cursor)
@@ -1242,6 +1293,7 @@ final class PaginatorTests: XCTestCase {
   func testQueuedAutoRetryDoesNotStartAfterReset() async throws {
     let probe = CursorProbe()
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       cursorFetcher: { cursor in
         probe.cursors.append(cursor)
@@ -1265,9 +1317,11 @@ final class PaginatorTests: XCTestCase {
   func testCooldownWakeUpRetriesOnceWithoutNewFocus() async throws {
     let probe = CursorProbe()
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       cursorFetcher: { cursor in
         probe.cursors.append(cursor)
+        probe.backgroundRequests.append(SessionOperation.isBackground)
         if cursor.page == 1 {
           return PaginatedBatch(items: (1...3).map { TestItem(id: $0) }, total: 10)
         }
@@ -1288,10 +1342,12 @@ final class PaginatorTests: XCTestCase {
     paginator.autoRetryCooldown = 0.05
     await paginator.loadMoreOrRetryAfterError()
     XCTAssertFalse(paginator.hasMore)
+    XCTAssertEqual(probe.backgroundRequests.last, false, "主动触底可以重启恢复")
     let afterAutoRetry = probe.cursors.count
 
     try await Task.sleep(nanoseconds: 300_000_000)
     XCTAssertEqual(probe.cursors.count, afterAutoRetry + 1, "冷却到期自动再试一次")
+    XCTAssertEqual(probe.backgroundRequests.last, true, "定时重试不能重启已暂停的认证恢复")
     try await Task.sleep(nanoseconds: 300_000_000)
     XCTAssertEqual(probe.cursors.count, afterAutoRetry + 1, "只试一次，不会变成后台轮询")
   }
@@ -1301,6 +1357,7 @@ final class PaginatorTests: XCTestCase {
   func testCooldownWakeUpAfterFirstErrorTerminalWithoutFocus() async throws {
     let probe = CursorProbe()
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       cursorFetcher: { cursor in
         probe.cursors.append(cursor)
@@ -1333,6 +1390,7 @@ final class PaginatorTests: XCTestCase {
   func testCooldownWakeUpRespectsPageActivity() async throws {
     let probe = CursorProbe()
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       cursorFetcher: { cursor in
         probe.cursors.append(cursor)
@@ -1363,6 +1421,7 @@ final class PaginatorTests: XCTestCase {
   func testScheduledAutoRetryIsOffByDefault() async throws {
     let probe = CursorProbe()
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       cursorFetcher: { cursor in
         probe.cursors.append(cursor)
@@ -1392,6 +1451,7 @@ final class PaginatorTests: XCTestCase {
   func testWakeUpDroppedWhileInactiveRetriesOnReactivate() async throws {
     let probe = CursorProbe()
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       cursorFetcher: { cursor in
         probe.cursors.append(cursor)
@@ -1429,6 +1489,7 @@ final class PaginatorTests: XCTestCase {
   func testManualAutoRetryCancelsScheduledWakeUp() async throws {
     let probe = CursorProbe()
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       cursorFetcher: { cursor in
         probe.cursors.append(cursor)
@@ -1623,5 +1684,6 @@ final class PaginatorTests: XCTestCase {
 
 @MainActor
 private final class CursorProbe {
+  var backgroundRequests: [Bool] = []
   var cursors: [PageCursor] = []
 }

@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct RecommendView: View {
+  @EnvironmentObject private var apiService: APIService
   let isSelected: Bool
   @ObservedObject var navigationCoordinator: ImageNavigationCoordinator
   var allowsRequests = true
@@ -13,7 +14,7 @@ struct RecommendView: View {
     NavigationStack(path: $navigationCoordinator.path) {
       Group {
         if allowsRequests {
-          RecommendRootContent(isSelected: isSelected, onOpenSettings: onOpenSettings)
+          RecommendRootContent(apiService: apiService, isSelected: isSelected, onOpenSettings: onOpenSettings)
         } else {
           AppBackground()
         }
@@ -43,10 +44,19 @@ struct RecommendView: View {
 
 /// 推荐根页独立于详情历史，外部打开也保留列表和滚动状态。
 private struct RecommendRootContent: View {
+  @ObservedObject private var apiService: APIService
   let isSelected: Bool
   let onOpenSettings: () -> Void
-  @StateObject private var viewModel = RecommendViewModel()
-  @State private var subscriptionHandler = SubscriptionHandler()
+  @StateObject private var viewModel: RecommendViewModel
+  @State private var subscriptionHandler: SubscriptionHandler
+
+  init(apiService: APIService, isSelected: Bool, onOpenSettings: @escaping () -> Void) {
+    self.apiService = apiService
+    self.isSelected = isSelected
+    self.onOpenSettings = onOpenSettings
+    _viewModel = StateObject(wrappedValue: RecommendViewModel(apiService: apiService))
+    _subscriptionHandler = State(initialValue: SubscriptionHandler(apiService: apiService))
+  }
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
 
   var body: some View {
@@ -60,6 +70,7 @@ private struct RecommendRootContent: View {
           isLoading: paginator.isFirstLoading,
           isLoadingMore: paginator.isLoadingMore,
           hasError: paginator.hasError,
+          failureReason: paginator.loadFailureReason,
           onRetry: { paginator.startRefresh() },
           onLoadMore: { newId in
             paginator.startLoadMoreOrRetryAfterError(newId)
@@ -115,9 +126,9 @@ private struct RecommendRootContent: View {
         FirstLoadIndicator(minHeight: nil, maxHeight: .infinity)
       }
     }
-    .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: APIService.shared)) { _ in
+    .onReceive(apiService.navigationResets) { _ in
       subscriptionHandler.cancelPresentation()
-      subscriptionHandler = SubscriptionHandler()
+      subscriptionHandler = SubscriptionHandler(apiService: apiService)
     }
     .mediaSubscriptionAlerts(using: subscriptionHandler)
     .onAppear { viewModel.reloadLocalConfig() }

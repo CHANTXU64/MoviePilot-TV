@@ -8,6 +8,7 @@ private struct ExploreLoadKey: Equatable {
 }
 
 struct ExploreView: View {
+  @EnvironmentObject private var apiService: APIService
   let isSelected: Bool
   @ObservedObject var navigationCoordinator: ImageNavigationCoordinator
   var allowsRequests = true
@@ -20,7 +21,7 @@ struct ExploreView: View {
     NavigationStack(path: $navigationCoordinator.path) {
       Group {
         if allowsRequests {
-          ExploreRootContent(isSelected: isSelected, onOpenSettings: onOpenSettings)
+          ExploreRootContent(apiService: apiService, isSelected: isSelected, onOpenSettings: onOpenSettings)
         } else {
           AppBackground()
         }
@@ -49,16 +50,19 @@ struct ExploreView: View {
 }
 
 private struct ExploreRootContent: View {
+  @ObservedObject private var apiService: APIService
   let isSelected: Bool
   let onOpenSettings: () -> Void
   @StateObject private var viewModel: ExploreViewModel
-  @State private var subscriptionHandler = SubscriptionHandler()
+  @State private var subscriptionHandler: SubscriptionHandler
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
 
-  init(isSelected: Bool, onOpenSettings: @escaping () -> Void) {
+  init(apiService: APIService, isSelected: Bool, onOpenSettings: @escaping () -> Void) {
+    self.apiService = apiService
+    _subscriptionHandler = State(initialValue: SubscriptionHandler(apiService: apiService))
     self.isSelected = isSelected
     self.onOpenSettings = onOpenSettings
-    _viewModel = StateObject(wrappedValue: ExploreViewModel.makeBrowseViewModel())
+    _viewModel = StateObject(wrappedValue: ExploreViewModel.makeBrowseViewModel(apiService: apiService))
   }
 
   var body: some View {
@@ -72,6 +76,7 @@ private struct ExploreRootContent: View {
             isLoading: paginator.isFirstLoading,
             isLoadingMore: paginator.isLoadingMore,
             hasError: paginator.hasError,
+            failureReason: paginator.loadFailureReason,
             onRetry: { paginator.startRefresh() },
             onLoadMore: { itemId in
               paginator.startLoadMoreOrRetryAfterError(itemId)
@@ -84,7 +89,7 @@ private struct ExploreRootContent: View {
               )
             },
             onShareTapped: { share in
-              guard APIService.shared.canAccess(.subscribe) else { return }
+              guard apiService.accessPolicy.canViewShares else { return }
               subscriptionHandler.forkSheetRequest = share
             }
           )
@@ -102,7 +107,7 @@ private struct ExploreRootContent: View {
               actionTitle: "打开设置",
               action: onOpenSettings)
           }
-        } else if viewModel.sourceCatalogState == .failed {
+        } else if viewModel.sourceCatalogState.failureMessage != nil {
           // 目录失败、当前插件无法确认：不能一直转圈，也要保留选择器，内置来源仍可直接切回。
           VStack(alignment: .leading, spacing: 20) {
             sourcePicker
@@ -117,9 +122,9 @@ private struct ExploreRootContent: View {
           }
         }
       }
-    .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: APIService.shared)) { _ in
+    .onReceive(apiService.navigationResets) { _ in
       subscriptionHandler.cancelPresentation()
-      subscriptionHandler = SubscriptionHandler()
+      subscriptionHandler = SubscriptionHandler(apiService: apiService)
     }
     .mediaSubscriptionAlerts(using: subscriptionHandler)
     .onAppear { viewModel.reloadLocalConfig() }
@@ -136,7 +141,7 @@ private struct ExploreRootContent: View {
     EmptyDataView(
       title: "来源列表加载失败",
       systemImage: AppSymbol.tabExplore,
-      description: "检查网络或 MoviePilot 服务后重试",
+      description: viewModel.sourceCatalogState.failureMessage,
       actionTitle: "重试",
       action: { viewModel.restartEditingSession() })
   }
@@ -163,9 +168,9 @@ private struct ExploreRootContent: View {
         }
 
       // 目录失败但结果还保留时，给一个原地重试入口：说明写在旁边，按钮只写动作。
-      if viewModel.sourceCatalogState == .failed {
+      if let reason = viewModel.sourceCatalogState.failureMessage {
         HStack(spacing: 24) {
-          Text("来源列表没有加载出来")
+          Text("来源列表加载失败。" + reason)
             .foregroundStyle(.secondary)
           Button {
             viewModel.restartEditingSession()

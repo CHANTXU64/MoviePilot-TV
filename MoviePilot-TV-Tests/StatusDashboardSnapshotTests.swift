@@ -65,6 +65,7 @@ final class StatusDashboardSnapshotTests: XCTestCase {
       for: "/api/v1/dashboard/storage", 500)
     await viewModel.refreshAllData()
 
+    XCTAssertEqual(viewModel.refreshFailureReason, "服务器暂时不可用，正在自动重试")
     // 任一失败整组不发布：三个值都保留上一完整快照，不形成混合快照
     XCTAssertEqual(viewModel.statistic?.movie_count, 2)
     XCTAssertEqual(viewModel.storage?.total_storage, 100)
@@ -83,12 +84,14 @@ final class StatusDashboardSnapshotTests: XCTestCase {
     await viewModel.refreshAllData()
 
     XCTAssertEqual(viewModel.unavailableValueText, "未获取")
+    XCTAssertEqual(viewModel.refreshFailureReason, "服务器暂时不可用，正在自动重试")
     XCTAssertNil(viewModel.statistic)
     XCTAssertNil(viewModel.storage)
     XCTAssertNil(viewModel.downloader)
 
     StatusDashboardURLProtocol.stub.setStatusCode(for: "/api/v1/dashboard/storage", 200)
     await viewModel.refreshAllData()
+    XCTAssertNil(viewModel.refreshFailureReason)
 
     XCTAssertEqual(viewModel.statistic?.movie_count, 2)
     XCTAssertEqual(viewModel.storage?.total_storage, 100)

@@ -28,14 +28,19 @@ final class PermissionVisibleEntryTests: XCTestCase {
 
     XCTAssertTrue(
       source.contains(
-        "if canSubscribeMedia, !item.isCollection, item.type != \"音乐\", let share = item.subscribeShare"
+        "if apiService.accessPolicy.canViewShares, !item.isCollection, item.type != \"音乐\", let share = item.subscribeShare"
       ),
-      "长按菜单“复用订阅”必须同时在 subscribe 权限、合集门和音乐门之后。"
+      "长按菜单“复用订阅”只对有订阅分享权限的非合集、非音乐条目显示。"
     )
     XCTAssertTrue(source.contains("if !item.isCollection {"), "合集不应显示订阅或搜索入口。")
+    let gate = try XCTUnwrap(source.range(of: "if canSubscribeMedia, item.type != \"音乐\" {"))
+    let end = try XCTUnwrap(source[gate.upperBound...].range(of: "\n      }"))
     XCTAssertTrue(
-      source.contains("if canSubscribeMedia, item.type != \"音乐\" {\n        Button"),
-      "长按菜单“订阅/分季订阅”必须在 subscribe 权限门之后。"
+      containsTokensInOrder(source[gate.upperBound..<end.lowerBound], [
+        "let subscribed = subscriptionHandler.isSubscribedForMenu(subscribeItem)",
+        "Button {", "subscriptionHandler.handleSubscribe(", "expectedSubscribed: subscribed",
+      ]),
+      "订阅菜单应在权限判断内读取状态，并将显示时的意图交给订阅处理器。"
     )
     XCTAssertTrue(
       source.contains("if canSearchResources {\n        Button"),
@@ -46,10 +51,10 @@ final class PermissionVisibleEntryTests: XCTestCase {
   func testHomeRecentMediaSearchEntryRequiresSearchPermissionInSource() throws {
     let source = try permissionBehaviorSource("MoviePilot-TV/Views/Pages/HomeView.swift")
     // 「最近添加」和「继续观看」共用这个菜单组件。门必须紧贴按钮：只查「按钮之前某处出现过
-    // canAccess(.search)」会被组件自己的计算属性定义满足，删掉门也照样通过。
+    // accessPolicy.canSearchResources」会被组件自己的计算属性定义满足，删掉门也照样通过。
     XCTAssertTrue(
       source.contains(
-        "private var canSearchResources: Bool {\n    APIService.shared.canAccess(.search)\n  }"),
+        "private var canSearchResources: Bool {\n    apiService.accessPolicy.canSearchResources\n  }"),
       "首页媒体卡菜单的搜索门必须来自 search 权限。"
     )
     XCTAssertTrue(
@@ -66,7 +71,7 @@ final class PermissionVisibleEntryTests: XCTestCase {
       "详情页 Header 的订阅/分季订阅按钮必须在 subscribe 权限门之后。"
     )
     XCTAssertTrue(
-      source.contains("apiService.canAccess(.subscribe) && !viewModel.detail.isCollection"),
+      source.contains("apiService.accessPolicy.canSubscribe && !viewModel.detail.isCollection"),
       "合集详情不应显示订阅入口。"
     )
     XCTAssertTrue(
@@ -106,20 +111,20 @@ final class PermissionVisibleEntryTests: XCTestCase {
     )
   }
 
-  func testTorrentDownloadEntryRequiresSearchPermissionInSource() throws {
+  func testTorrentDownloadEntryUsesDownloadPolicyInSource() throws {
     let source = try permissionBehaviorSource("MoviePilot-TV/Views/Components/TorrentCard.swift")
 
     XCTAssertTrue(
-      source.contains("apiService.canAccess(.search)"),
-      "种子下载入口必须基于 search 权限计算可用状态。"
+      source.contains("apiService.accessPolicy.canAddDownload"),
+      "种子下载入口必须基于添加下载权限计算可用状态。"
     )
     XCTAssertTrue(
       source.contains(".contextMenu {\n        if canAddDownload {"),
-      "种子卡片长按菜单“下载”必须在 search 权限门之后。"
+      "种子卡片长按菜单只在有添加下载权限时显示“下载”。"
     )
     XCTAssertTrue(
       source.contains(".onTapGesture {\n        guard canAddDownload else { return }"),
-      "种子卡片点击打开下载弹窗前必须再次检查 search 权限。"
+      "种子卡片点击打开下载弹窗前必须再次检查添加下载权限。"
     )
   }
 }
@@ -139,11 +144,11 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
         expectedSubscribed: false
       )
       try await permissionBehaviorWaitUntil("movie subscribe sheet opens") {
-        handler.sheetSubscribe != nil
+        handler.editorRequest != nil
       }
 
-      XCTAssertEqual(handler.sheetSubscribe?.name, "可订阅电影")
-      XCTAssertEqual(handler.sheetSubscribe?.type, "电影")
+      XCTAssertEqual(handler.editorRequest?.subscribe.name, "可订阅电影")
+      XCTAssertEqual(handler.editorRequest?.subscribe.type, "电影")
       let subscriptionLookupCount = await PermissionBehaviorURLProtocol.stub.requestCount(
         method: "GET",
         path: "/api/v1/subscribe/media/901"
@@ -169,10 +174,10 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
         expectedSubscribed: false
       )
       try await permissionBehaviorWaitUntil("unknown subscribe sheet opens") {
-        unknownHandler.sheetSubscribe != nil
+        unknownHandler.editorRequest != nil
       }
 
-      XCTAssertEqual(unknownHandler.sheetSubscribe?.type, "未知")
+      XCTAssertEqual(unknownHandler.editorRequest?.subscribe.type, "未知")
       XCTAssertNil(unknownHandler.tvSubscribeRequest)
       let unknownLookupCount = await PermissionBehaviorURLProtocol.stub.requestCount(
         method: "GET",
@@ -192,7 +197,7 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
       )
       try await Task.sleep(nanoseconds: 100_000_000)
 
-      XCTAssertNil(collectionHandler.sheetSubscribe)
+      XCTAssertNil(collectionHandler.editorRequest)
       XCTAssertNil(collectionHandler.tvSubscribeRequest)
       let collectionLookupCount = await PermissionBehaviorURLProtocol.stub.requestCount(
         method: "GET",
@@ -227,8 +232,8 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
       XCTAssertEqual(forkedId, 7001)
       XCTAssertNil(handler.forkErrorMessage)
       XCTAssertEqual(handler.notificationSerial, 0)
-      XCTAssertEqual(handler.sheetSubscribe?.id, 7001)
-      XCTAssertEqual(handler.sheetSubscribe?.name, "订阅")
+      XCTAssertEqual(handler.editorRequest?.subscribe.id, 7001)
+      XCTAssertEqual(handler.editorRequest?.subscribe.name, "订阅")
       let forkRequestCount = await PermissionBehaviorURLProtocol.stub.requestCount(
         method: "POST",
         path: "/api/v1/subscribe/fork"
@@ -259,7 +264,7 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
         token: accountA.access_token,
         currentUser: accountA
       )
-      service.settings = GlobalSettings(BACKEND_VERSION: "v3.0.10-1")
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.0.10-1")
       let handler = SubscriptionHandler(apiService: service)
       let forkResult = await handler.fork(share: try PermissionBehaviorFixtures.subscribeShare())
       let forkedId = try XCTUnwrap(forkResult)
@@ -280,7 +285,7 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
       )
       await handler.fetchSubscriptionAndShowEditor(subId: forkedId)
 
-      XCTAssertNil(handler.sheetSubscribe)
+      XCTAssertNil(handler.editorRequest)
       let fetchRequestCount = await PermissionBehaviorURLProtocol.stub.requestCount(
         method: "GET",
         path: "/api/v1/subscribe/7001"
@@ -316,7 +321,7 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
     }
   }
 
-  func testSubscriptionHandlerShowsSimpleFeedbackWhenForkResponseHasNoId() async throws {
+  func testSubscriptionHandlerReportsUnconfirmedForkWhenResponseHasNoId() async throws {
     try await withPermissionBehaviorBackend { service in
       configurePermissionBehaviorUser(service, granted: [.subscribe])
       await PermissionBehaviorURLProtocol.stub.setForkResponse(
@@ -327,7 +332,7 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
       let forkedId = await handler.fork(share: try PermissionBehaviorFixtures.subscribeShare())
 
       XCTAssertNil(forkedId)
-      XCTAssertEqual(handler.forkErrorMessage, "暂时无法复用订阅《复用分享》，请稍后重试。")
+      XCTAssertEqual(handler.forkErrorMessage, "复用订阅《复用分享》时" + APIError.unconfirmedWriteText)
       XCTAssertEqual(handler.notificationSerial, 0)
     }
   }
@@ -339,17 +344,23 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
       configurePermissionBehaviorUser(service, granted: [.subscribe])
 
       let viewModel = SubscribeSeasonViewModel(
-        mediaInfo: MediaInfo(tmdb_id: 7003, title: "可分季订阅", type: "电视剧")
+        mediaInfo: MediaInfo(tmdb_id: 7003, title: "可分季订阅", type: "电视剧"),
+        apiService: service
       )
 
       await SubscribeSeasonContentView.performSeasonPrimaryAction(
         season: try permissionBehaviorSeason(number: 1),
         isSubscribed: false,
-        refreshSubscribedState: { _ in false },
+        refreshSubscribedState: { seasonNumber in
+          guard await viewModel.checkSubscriptionStatus(forceRefresh: true) else { return nil }
+          return viewModel.isSeasonSubscribed(seasonNumber)
+        },
         showUnsubscribeConfirm: { _ in XCTFail("Unsubscribed an unsubscribed season") },
         prepareSubscription: { viewModel.prepareSubscription(seasonNumber: $0) }
       )
 
+      let requests = await PermissionBehaviorURLProtocol.stub.requestCount(method: "GET", path: "/api/v1/subscribe/")
+      XCTAssertEqual(requests, 1)
       XCTAssertEqual(viewModel.sheetSubscribe?.name, "可分季订阅")
       XCTAssertEqual(viewModel.sheetSubscribe?.type, "电视剧")
       XCTAssertEqual(viewModel.sheetSubscribe?.season, 1)
@@ -457,7 +468,7 @@ final class PermissionDirectGuardTests: XCTestCase {
       )
       try await Task.sleep(nanoseconds: 100_000_000)
 
-      XCTAssertNil(handler.sheetSubscribe)
+      XCTAssertNil(handler.editorRequest)
       XCTAssertNil(handler.tvSubscribeRequest)
       let subscriptionLookupCount = await PermissionBehaviorURLProtocol.stub.requestCount(
         method: "GET",
@@ -476,7 +487,7 @@ final class PermissionDirectGuardTests: XCTestCase {
       await handler.fetchSubscriptionAndShowEditor(subId: 7001)
 
       XCTAssertNil(forkedId)
-      XCTAssertNil(handler.sheetSubscribe)
+      XCTAssertNil(handler.editorRequest)
       let forkRequestCount = await PermissionBehaviorURLProtocol.stub.requestCount(
         method: "POST",
         path: "/api/v1/subscribe/fork"
@@ -652,7 +663,7 @@ private func configurePermissionBehaviorUser(
     user_name: "permission-behavior",
     avatar: nil
   )
-  service.settings = GlobalSettings(BACKEND_VERSION: "v3.0.10-1")
+  service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.0.10-1")
 }
 
 @MainActor
@@ -835,7 +846,9 @@ private actor PermissionBehaviorURLProtocolStub {
 
   func response(for request: URLRequest) async throws -> (HTTPURLResponse, Data) {
     let method = request.httpMethod ?? "GET"
-    let path = request.url?.path ?? ""
+    guard let url = request.url, let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.path else {
+      throw URLError(.badURL)
+    }
     requestCounts["\(method) \(path)", default: 0] += 1
 
     let data: Data
@@ -869,7 +882,7 @@ private actor PermissionBehaviorURLProtocolStub {
     }
 
     let response = HTTPURLResponse(
-      url: request.url!,
+      url: url,
       statusCode: 200,
       httpVersion: nil,
       headerFields: ["Content-Type": "application/json"]

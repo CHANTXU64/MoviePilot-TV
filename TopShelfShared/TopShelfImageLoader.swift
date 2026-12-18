@@ -9,83 +9,94 @@ import UniformTypeIdentifiers
 nonisolated enum TopShelfImageError: Error, Equatable {
   case invalidResponse
   case httpStatus(Int)
-  case insecureRedirect
+  case authenticationRejected(Int)
   case tooLarge
   case invalidImage
 }
 
-nonisolated final class TopShelfImageRedirectDelegate: NSObject,
-  URLSessionTaskDelegate, @unchecked Sendable
-{
-  private let startedProtected: Bool
+/// 插件和 CDN 可以跨主机、跨协议跳转。只有一直留在 MoviePilot 受保护图片路径内才保留凭据。
+/// 受保护图片从 MoviePilot 服务器发出的跳转不降到 http。
+nonisolated final class ImageRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
   private let baseURL: String
   private let token: String?
   private let cookieHeader: @Sendable (URL) -> String?
   private let lock = NSLock()
-  private var hasLeftProtectedBoundary = false
-  private var blockedInsecureRedirect = false
+  private let startedProtected: Bool
+  private var mayAuthenticate: Bool
+  private let serverHost: String?
+  // 每个下载任务只在发放 Cookie 的第三方主机内复用，不写入 MoviePilot 会话。
+  private var siteCookies: [String: ResourceCookieVault] = [:]
 
   init(
-    startedProtected: Bool,
-    baseURL: String,
-    token: String?,
+    startedProtected: Bool, baseURL: String, token: String? = nil,
     cookieHeader: @escaping @Sendable (URL) -> String?
   ) {
     self.startedProtected = startedProtected
+    mayAuthenticate = startedProtected
+    serverHost = URL(string: baseURL)?.host?.lowercased()
     self.baseURL = baseURL
     self.token = token
     self.cookieHeader = cookieHeader
   }
 
-  var didBlockInsecureRedirect: Bool {
+  func isProtectedResponse(_ response: HTTPURLResponse) -> Bool {
+    guard let url = response.url,
+      moviePilotImageEndpointSegments(url, baseURL: baseURL, allowSchemeChange: true) != nil else { return false }
+    return lock.withLock { mayAuthenticate }
+  }
+
+  static func publicRequest(_ request: URLRequest) -> URLRequest? {
+    guard let url = request.url, let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme)
+    else { return nil }
+    var redirected = request
+    redirected.httpShouldHandleCookies = false
+    redirected.setValue(nil, forHTTPHeaderField: "Authorization")
+    redirected.setValue(nil, forHTTPHeaderField: "Cookie")
+    return redirected
+  }
+
+  func adjustedRequest(_ request: URLRequest, response: HTTPURLResponse) -> URLRequest? {
+    guard var redirected = Self.publicRequest(request), let destination = redirected.url else { return nil }
+    // 图片代理地址里可能带着 Plex 等媒体服务器的令牌。反代降级时改端口、去前缀或换主机都可能原样带上，
+    // 去掉认证头也会明文发出。MoviePilot 的图片接口自己不发跳转，这类降级只来自反代；
+    // 跳到第三方之后，由第三方发出的降级照常跟随。
+    if startedProtected, let source = response.url, source.host?.lowercased() == serverHost,
+      isHTTPSDowngrade(from: source, to: destination)
+    {
+      return nil
+    }
     lock.lock()
     defer { lock.unlock() }
-    return blockedInsecureRedirect
+    if mayAuthenticate,
+      moviePilotImageEndpointSegments(destination, baseURL: baseURL, allowSchemeChange: true) != nil
+    {
+      if let token { redirected.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+      redirected.setValue(cookieHeader(destination), forHTTPHeaderField: "Cookie")
+      return redirected
+    }
+
+    // 保护范围内的响应不能为站外跳转发放 Cookie，绕回服务器也不恢复认证。
+    if !mayAuthenticate, let source = response.url, let host = source.host?.lowercased(),
+      host != serverHost, response.value(forHTTPHeaderField: "Set-Cookie") != nil
+    {
+      let vault = siteCookies[host] ?? ResourceCookieVault()
+      vault.update(from: response, for: source)
+      siteCookies[host] = vault
+    }
+    mayAuthenticate = false
+    if let host = destination.host?.lowercased(), host != serverHost {
+      redirected.setValue(siteCookies[host]?.cookieHeader(for: destination), forHTTPHeaderField: "Cookie")
+    }
+    return redirected
   }
 
   func urlSession(
-    _ session: URLSession,
-    task: URLSessionTask,
+    _ session: URLSession, task: URLSessionTask,
     willPerformHTTPRedirection response: HTTPURLResponse,
     newRequest request: URLRequest,
     completionHandler: @escaping @Sendable (URLRequest?) -> Void
   ) {
-    guard let destination = request.url else {
-      completionHandler(nil)
-      return
-    }
-
-    if response.url?.scheme?.lowercased() == "https",
-      destination.scheme?.lowercased() == "http"
-    {
-      lock.lock()
-      blockedInsecureRedirect = true
-      lock.unlock()
-      completionHandler(nil)
-      return
-    }
-
-    lock.lock()
-    let mayRetainProtection = startedProtected && !hasLeftProtectedBoundary
-    let destinationIsProtected = isProtectedMoviePilotImageURL(destination, baseURL: baseURL)
-    if mayRetainProtection, !destinationIsProtected {
-      hasLeftProtectedBoundary = true
-    }
-    let shouldAuthenticate = mayRetainProtection && destinationIsProtected
-    lock.unlock()
-
-    var redirected = request
-    redirected.setValue(nil, forHTTPHeaderField: "Authorization")
-    redirected.setValue(nil, forHTTPHeaderField: "Cookie")
-    if shouldAuthenticate {
-      if let token {
-        redirected.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-      }
-      if let cookie = cookieHeader(destination) {
-        redirected.setValue(cookie, forHTTPHeaderField: "Cookie")
-      }
-    }
-    completionHandler(redirected)
+    completionHandler(adjustedRequest(request, response: response))
   }
 }
 
@@ -203,33 +214,6 @@ nonisolated func displayImageURL(
   return URL(string: value)
 }
 
-nonisolated func isMoviePilotAPIURL(_ url: URL, baseURL: String) -> Bool {
-  guard let server = URLComponents(string: baseURL),
-    let target = URLComponents(url: url, resolvingAgainstBaseURL: false),
-    server.scheme?.lowercased() == target.scheme?.lowercased(),
-    server.host?.lowercased() == target.host?.lowercased()
-  else { return false }
-
-  let serverPort = server.port ?? (server.scheme?.lowercased() == "https" ? 443 : 80)
-  let targetPort = target.port ?? (target.scheme?.lowercased() == "https" ? 443 : 80)
-  guard serverPort == targetPort else { return false }
-
-  let serverPath = server.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-  let apiPath = serverPath.isEmpty ? "/api/v1/" : "/\(serverPath)/api/v1/"
-  return url.path.hasPrefix(apiPath) && !url.path.split(separator: "/").contains("..")
-}
-
-nonisolated func isProtectedMoviePilotImageURL(_ url: URL, baseURL: String) -> Bool {
-  guard isMoviePilotAPIURL(url, baseURL: baseURL),
-    let server = URLComponents(string: baseURL)
-  else { return false }
-
-  let serverPath = server.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-  let apiPath = serverPath.isEmpty ? "/api/v1" : "/\(serverPath)/api/v1"
-  return url.path.hasPrefix("\(apiPath)/system/img/")
-    || url.path == "\(apiPath)/system/cache/image"
-}
-
 nonisolated func encodeURIComponent(_ value: String) -> String? {
   let allowed = CharacterSet(
     charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()")
@@ -242,19 +226,19 @@ nonisolated enum TopShelfImageLoader {
   static func downloadTopShelfImage(
     request: URLRequest,
     transport: URLSession,
-    redirectDelegate: TopShelfImageRedirectDelegate,
+    redirectDelegate: ImageRedirectDelegate,
     maximumBytes: Int,
     maximumPixels: Int
   ) async throws -> TopShelfImageResource {
     let (bytes, response) = try await transport.bytes(for: request, delegate: redirectDelegate)
     defer { bytes.task.cancel() }
-    if redirectDelegate.didBlockInsecureRedirect {
-      throw TopShelfImageError.insecureRedirect
-    }
     guard let httpResponse = response as? HTTPURLResponse else {
       throw TopShelfImageError.invalidResponse
     }
     guard (200...299).contains(httpResponse.statusCode) else {
+      if [401, 403].contains(httpResponse.statusCode), redirectDelegate.isProtectedResponse(httpResponse) {
+        throw TopShelfImageError.authenticationRejected(httpResponse.statusCode)
+      }
       throw TopShelfImageError.httpStatus(httpResponse.statusCode)
     }
     if httpResponse.expectedContentLength > Int64(maximumBytes) {

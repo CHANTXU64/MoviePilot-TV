@@ -44,7 +44,7 @@ class ContentViewModel: ObservableObject {
   @Published private(set) var pendingBackendVersionWarning: BackendVersionWarningPresentation?
   @Published var accountPermissionWarning: AccountPermissionWarning?
   @Published private(set) var currentUser: Token?
-  @Published private(set) var sessionUIIdentity: String
+  @Published private(set) var sessionInstanceID: UUID
   @Published private(set) var topShelfRoute: PendingTopShelfRoute?
   @Published private(set) var isOpeningTopShelf = false
   /// 其他页面请求打开的设置子页（如空页面的「打开设置」）；设置页取走后清空。
@@ -55,13 +55,15 @@ class ContentViewModel: ObservableObject {
   @Published private(set) var exploreNavigation: ImageNavigationCoordinator
   @Published var selectedTab: Tab = .home
 
-  private let apiService: APIService
+  private var apiService: APIService { sessionManager.current }
+  let sessionManager: SessionManager
   private let warningDefaults: UserDefaults
   private let appVersion: String
   private let compatibilityRegistry: BackendCompatibilityRegistry
   private var cancellables = Set<AnyCancellable>()
-  /// 换栈时要续接的入口；等 `$session` 赋值生效后再入栈（willSet 里取的预载器属于旧作用域）。
+  /// 权限变化后仍可打开的主屏入口，等新导航栈就绪再续接。
   private var deferredRehandoffRoute: PendingTopShelfRoute?
+  private var observedCredential: UUID?
   private var didPrepareStartup = false
   private var isRefreshingStartupSession = false
   private var backendVersionCheckKey: BackendVersionCheckKey?
@@ -75,14 +77,17 @@ class ContentViewModel: ObservableObject {
   static let topShelfOpeningTimeout: Duration = .milliseconds(2500)
   /// 场景是否激活，由 `ContentView` 同步。未激活时目标页呈现不了、也拿不到焦点，硬超时不能计时。
   private var isSceneActive = false
+  /// 交接推进口的日志去重：轮询每帧都会走到这里，同一入口的同一状态只记一次。
+  private var lastTopShelfHandoffLog: (routeID: UUID, message: String)?
 
   init(
-    apiService: APIService = .shared,
+    manager: SessionManager,
     warningDefaults: UserDefaults = .standard,
     appVersion: String = AppVersionInfo.currentAppVersion(),
     compatibilityRegistry: BackendCompatibilityRegistry = .current
   ) {
-    self.apiService = apiService
+    self.sessionManager = manager
+    let apiService = manager.current
     self.warningDefaults = warningDefaults
     self.appVersion = appVersion
     self.compatibilityRegistry = compatibilityRegistry
@@ -93,17 +98,19 @@ class ContentViewModel: ObservableObject {
     // 已有持久化会话时，首帧先挡住主界面，等待权威用户信息恢复完成。
     isPreparingStartupSession = apiService.isLoggedIn
     currentUser = apiService.currentUser
-    sessionUIIdentity = apiService.uiIdentity
+    sessionInstanceID = apiService.session.instanceID
     updateAccountPermissionWarning(for: currentUser)
 
     // 单一会话权威：登录、登出、换账号、切服与权限变化都从同一原子状态发布。
-    apiService.$session
+    sessionManager.sessions
       .sink { [weak self] session in
         guard let self else { return }
-        let sessionChanged = self.sessionUIIdentity != session.uiIdentity
+        let sessionChanged = self.sessionInstanceID != session.instanceID
+        let credentialChanged = self.observedCredential != session.credentialID
+        self.observedCredential = session.credentialID
         self.isLoggedIn = session.token != nil
         self.currentUser = session.currentUser
-        self.sessionUIIdentity = session.uiIdentity
+        self.sessionInstanceID = session.instanceID
         // 已完成的交接随旧导航栈一起结束：先清理再判有效性，
         // 否则换账号会为一个早已结束的入口报过期、触发货架重建和提示。
         if sessionChanged {
@@ -119,22 +126,20 @@ class ContentViewModel: ObservableObject {
           }
         }
         if let route = self.topShelfRoute {
-          // 一律用本次发布的 `session` 判定：`$session` 的 sink 在 willSet 阶段执行，
-          // 这里读 `apiService.session` 拿到的还是上一个账号。
           let decision = TopShelfNavigationPolicy.decision(
             for: route,
             isPreparingStartupSession: self.isPreparingStartupSession,
             isLoggedIn: session.token != nil,
             currentSessionID: session.imageNamespace,
-            currentAccountKey: TopShelfAccountKey.make(from: session.profileKey),
+            currentAccountKey: session.account?.shelfKey,
+            canViewDetails: AccessPolicy(user: session.currentUser, version: session.backendVersion).canViewDetails,
             visibleTabs: Self.visibleTabs(for: session.currentUser)
           )
           if decision.disposition == .discard {
             self.dropTopShelfOpening(decision.rejection ?? .staleSession)
           } else if sessionChanged, self.isOpeningTopShelf {
-            // 账号没变、目标 Tab 还在，只是权限指纹变了：栈会整棵换掉。
-            // 换身份必须和换栈在同一次发布里完成——旧栈迟到的呈现/返回回调只认自己的 id，
-            // 这里同步换掉它们就立刻失效；入栈等会话赋值生效后由异步任务执行。
+            // 账号和目标 Tab 仍有效，权限变化却会让整个导航栈重建。
+            // 这里同步换掉入口 id，待新栈就绪再入栈，否则旧页面的回调可能先结束这次交接。
             if let renewed = PendingTopShelfRoute(payload: route.payload) {
               self.topShelfRoute = renewed
               self.deferredRehandoffRoute = renewed
@@ -148,12 +153,11 @@ class ContentViewModel: ObservableObject {
         if sessionChanged {
           self.recommendNavigation.retire()
           self.exploreNavigation.retire()
+          // sessions 在客户端安装完毕后发布。两个新栈必须绑定新作用域的预载器，
+          // 挂在旧作用域上的任务会随旧栈一起取消。
           self.recommendNavigation = ImageNavigationCoordinator(apiService: self.apiService)
           self.exploreNavigation = ImageNavigationCoordinator(apiService: self.apiService)
           if self.deferredRehandoffRoute != nil {
-            // 这里还在 `$session` 的 willSet 里，`apiService.session` 尚未生效：
-            // 此刻取预载器会拿到旧 `SessionScope`，任务随旧作用域一起被取消。
-            // 等会话赋值完成后（下一个主线程任务）再入栈。
             Task { @MainActor [weak self] in self?.performDeferredRehandoff() }
           }
         }
@@ -175,11 +179,8 @@ class ContentViewModel: ObservableObject {
         if session.token == nil {
           self.resetBackendVersionCheck()
         }
-        if session.token != nil, self.didPrepareStartup, !self.isRefreshingStartupSession {
-          Task { [weak self] in
-            guard let self else { return }
-            await self.loadGlobalSettings(checkBackendVersion: true)
-          }
+        if credentialChanged, session.token != nil, self.didPrepareStartup, !self.isRefreshingStartupSession {
+          self.scheduleSettingsRefresh(checkBackendVersion: true)
         }
       }
       .store(in: &cancellables)
@@ -190,15 +191,13 @@ class ContentViewModel: ObservableObject {
         guard let self, self.isLoggedIn, self.didPrepareStartup,
           !self.isRefreshingStartupSession
         else { return }
-        Task { [weak self] in
-          await self?.loadGlobalSettings(checkBackendVersion: false)
-        }
+        self.scheduleSettingsRefresh(checkBackendVersion: false)
       }
       .store(in: &cancellables)
   }
 
   func logout() {
-    apiService.logout()
+    sessionManager.logout()
   }
 
   var backendVersionWarningPresentation: BackendVersionWarningPresentation? {
@@ -253,7 +252,8 @@ class ContentViewModel: ObservableObject {
       isPreparingStartupSession: isPreparingStartupSession,
       isLoggedIn: isLoggedIn,
       currentSessionID: apiService.session.imageNamespace,
-      currentAccountKey: TopShelfAccountKey.make(from: apiService.session.profileKey),
+      currentAccountKey: apiService.session.account?.shelfKey,
+      canViewDetails: AccessPolicy(user: currentUser, version: apiService.backendVersion).canViewDetails,
       visibleTabs: visibleTabs
     )
   }
@@ -262,6 +262,9 @@ class ContentViewModel: ObservableObject {
   /// （见 `handleTopShelfURL`），走不到这里。
   func prepareTopShelfRoute(_ route: PendingTopShelfRoute) {
     guard disposition(for: route) != .discard, topShelfRoute?.id != route.id else { return }
+    Logger.debug(
+      "[TopShelf] 接收外部入口：目标 Tab \(route.targetTab)，来源 \(route.payload.entryOrigin.rawValue)，"
+        + "启动准备中 \(isPreparingStartupSession)")
     topShelfRoute = route
     isOpeningTopShelf = true
     startTopShelfOpeningWatchdog()
@@ -330,7 +333,7 @@ class ContentViewModel: ObservableObject {
         "[TopShelf] 丢弃外部入口：\(rejection.rawValue)，卡片会话 \(route.payload.sessionID)，"
           + "当前会话 \(apiService.session.imageNamespace)，"
           + "卡片账号 \(route.payload.accountKey ?? "legacy")，"
-          + "当前账号 \(TopShelfAccountKey.make(from: apiService.session.profileKey) ?? "unknown")")
+          + "当前账号 \(apiService.session.account?.shelfKey ?? "unknown")")
       reportStaleTopShelf(rejection)
       return .stale(rejection)
     }
@@ -358,7 +361,7 @@ class ContentViewModel: ObservableObject {
         "[TopShelf] 丢弃外部入口：\(decision.rejection?.rawValue ?? "unknown")，"
           + "卡片会话 \(route.payload.sessionID)，当前会话 \(apiService.session.imageNamespace)，"
           + "卡片账号 \(route.payload.accountKey ?? "legacy")，"
-          + "当前账号 \(TopShelfAccountKey.make(from: apiService.session.profileKey) ?? "unknown")")
+          + "当前账号 \(apiService.session.account?.shelfKey ?? "unknown")")
       if topShelfRoute?.id == route.id { cancelTopShelfOpening() }
       reportStaleTopShelf(decision.rejection ?? .staleSession)
     }
@@ -397,6 +400,7 @@ class ContentViewModel: ObservableObject {
     topShelfOpeningWatchdog = nil
     deferredRehandoffRoute = nil
     isOpeningTopShelf = false
+    lastTopShelfHandoffLog = nil
     // 超时兜底结束时 Tab 可能还被回写着（见 `topShelfTabSelectionDidChange`），再校正一次；
     // 入口被子页面覆盖时用户已经自己往下走了，不能再把 Tab 拉回来。
     if navigation(for: route.targetTab).topEntryID == route.id {
@@ -448,18 +452,18 @@ class ContentViewModel: ObservableObject {
     topShelfOpeningWatchdog?.cancel()
     topShelfOpeningWatchdog = nil
     deferredRehandoffRoute = nil
+    lastTopShelfHandoffLog = nil
     reportStaleTopShelf(rejection)
   }
 
-  /// 换栈后续接还没完成的入口。调用点排在会话赋值之后，此时取到的预载器才属于新作用域。
+  /// 等本次会话通知里的换栈和 Tab 选择都完成，再推进尚未呈现的主屏入口。
   private func performDeferredRehandoff() {
     guard let route = deferredRehandoffRoute else { return }
     deferredRehandoffRoute = nil
     rehandOffTopShelfRoute(route)
   }
 
-  /// 换栈后续接：入口身份已经在 `$session` 发布时同步换好，这里只确认它还在、再推进入栈。
-  /// 会话赋值之前取预载器会拿到旧作用域，所以入栈必须等到这里。
+  /// 排队期间用户可能已返回，或新的主屏点击已经接管，只能推进原先约定的入口。
   private func rehandOffTopShelfRoute(_ route: PendingTopShelfRoute) {
     guard isOpeningTopShelf, topShelfRoute?.id == route.id else { return }
     Logger.warning("[TopShelf] 会话身份变化，在新栈里重新交接外部入口")
@@ -480,8 +484,8 @@ class ContentViewModel: ObservableObject {
     return disposition(for: route) != .wait
   }
 
-  /// 入口已入栈、但用户已经点进子页面把它盖住：交接在语义上结束了，
-  /// 只剩 `didPresent` 或看门狗还没到。看门狗、Tab 回写和 `$session` 换栈都按这一条判断。
+  /// 用户已从主屏目标进入子页时，交接已经完成，即使目标页的 `didPresent` 还没到。
+  /// 看门狗、Tab 回写和换栈都要据此收尾，不能把用户拉回被盖住的页面。
   private func isTopShelfHandoffCoveredByChildPage(_ route: PendingTopShelfRoute) -> Bool {
     let navigation = navigation(for: route.targetTab)
     return navigation.containsEntry(id: route.id) && navigation.topEntryID != route.id
@@ -493,8 +497,12 @@ class ContentViewModel: ObservableObject {
     guard isOpeningTopShelf, let route = topShelfRoute else { return }
     let navigation = navigation(for: route.targetTab)
     guard !navigation.containsEntry(id: route.id) else {
+      let coveredByChildPage = isTopShelfHandoffCoveredByChildPage(route)
+      logTopShelfHandoff(
+        route.id,
+        coveredByChildPage ? "入口被子页面覆盖，交接完成" : "入口已在栈顶，等待目标页呈现")
       // 入口还在栈里但已经被子页面覆盖：交接已经完成，不能一直等 `didPresent`。
-      if isTopShelfHandoffCoveredByChildPage(route) { finishTopShelfOpening(id: route.id) }
+      if coveredByChildPage { finishTopShelfOpening(id: route.id) }
       return
     }
     // 订阅/Fork 这类贵弹窗：和深链入口同一条规则，直接放弃，不打断用户正在做的工作。
@@ -503,8 +511,20 @@ class ContentViewModel: ObservableObject {
       return
     }
     // 安全弹窗或转场中：挂起，等呈现就绪回调再推进，不能往转场里塞详情。
-    if PresentationReadyAction.isModalPresenting { return }
+    if let modal = PresentationReadyAction.firstPresentedModal() {
+      logTopShelfHandoff(route.id, "等待弹窗关闭后再入栈：\(PresentationReadyAction.describing(modal))")
+      return
+    }
+    // 阻塞已经解除：同一入口下次再被挡住时要重新记录，不能被上一次的去重吞掉。
+    lastTopShelfHandoffLog = nil
     _ = acceptTopShelfRoute(route)
+  }
+
+  /// 交接推进每帧都会执行，重复的同一状态不重复记日志。
+  private func logTopShelfHandoff(_ routeID: UUID, _ message: String) {
+    if let last = lastTopShelfHandoffLog, last.routeID == routeID, last.message == message { return }
+    lastTopShelfHandoffLog = (routeID, message)
+    Logger.debug("[TopShelf] 交接：\(message)")
   }
 
   /// 贵弹窗正在呈现、且还有挂起未入栈的入口：这种交接必须放弃，
@@ -543,6 +563,7 @@ class ContentViewModel: ObservableObject {
     deferredRehandoffRoute = nil
     topShelfRoute = nil
     isOpeningTopShelf = false
+    lastTopShelfHandoffLog = nil
   }
 
   var visibleTabs: [Tab] {
@@ -551,24 +572,12 @@ class ContentViewModel: ObservableObject {
 
   static func visibleTabs(for token: Token?) -> [Tab] {
     var tabs: [Tab] = [.home]
-    let canAccess: (UserPermissionKey) -> Bool = { permission in
-      token?.canAccess(permission) ?? false
-    }
-
-    if canAccess(.subscribe) {
-      tabs.append(.subscriptions)
-    }
-
-    if canAccess(.discovery) {
-      tabs.append(.recommend)
-      tabs.append(.explore)
-    }
-    if canAccess(.discovery) || canAccess(.search) {
-      tabs.append(.search)
-    }
-    if canAccess(.manage) {
-      tabs.append(.status)
-    }
+    let access = AccessPolicy(user: token, version: .unknown)
+    if access.canViewSubscriptions { tabs.append(.subscriptions) }
+    if access.canRecommend { tabs.append(.recommend) }
+    if access.canExplore { tabs.append(.explore) }
+    if access.canSearch { tabs.append(.search) }
+    if access.canViewStatus { tabs.append(.status) }
     tabs.append(.system)
     return tabs
   }
@@ -602,12 +611,22 @@ class ContentViewModel: ObservableObject {
     }
 
     if isLoggedIn {
-      await loadGlobalSettings(checkBackendVersion: true)
+      await loadGlobalSettings(using: apiService, checkBackendVersion: true)
     }
   }
 
-  private func loadGlobalSettings(checkBackendVersion: Bool) async {
-    let checkKey = currentBackendVersionCheckKey()
+  private func scheduleSettingsRefresh(checkBackendVersion: Bool) {
+    let client = apiService
+    let credential = client.session.credentialID
+    Task { [weak self] in
+      guard client.session.credentialID == credential else { return }
+      await self?.loadGlobalSettings(using: client, checkBackendVersion: checkBackendVersion)
+    }
+  }
+
+  private func loadGlobalSettings(using apiService: APIService, checkBackendVersion: Bool) async {
+    guard apiService.isValid, apiService.isLoggedIn else { return }
+    let checkKey = backendVersionCheckKey(for: apiService.session)
     if checkBackendVersion, backendVersionCheckKey != checkKey,
       backendVersionWarningBaseURL != checkKey.baseURL
     {
@@ -615,8 +634,8 @@ class ContentViewModel: ObservableObject {
     }
 
     do {
-      let settings = try await apiService.fetchSettings()
-      guard currentBackendVersionCheckKey() == checkKey else { return }
+      let settings = try await apiService.fetchSettings(reusingStartup: checkBackendVersion)
+      guard apiService.isValid, currentBackendVersionCheckKey() == checkKey else { return }
       // 试看可用时在后台补齐默认过滤规则，试看本身不等它。
       apiService.sessionScope.episodeTrial.setUpFilterRulesIfAvailable()
       // 每次刷新重新评估精确版本；同一服务器、同一后端版本的已确认提示由持久化记录去重。
@@ -757,7 +776,7 @@ class ContentViewModel: ObservableObject {
   }
 }
 
-struct BackendVersionWarningPresentation {
+struct BackendVersionWarningPresentation: Equatable {
   let warning: BackendVersionWarning
   let baseURL: String?
 }
@@ -788,7 +807,7 @@ struct AccountPermissionWarning: Identifiable, Equatable {
       id:
         "account-permission-\(warningIdentity)-\(missingPermissions.map(\.rawValue).joined(separator: "-"))",
       title: "账号权限不足",
-      message: "当前账号缺少\(missingText)权限。MoviePilot-TV 兼容验证至少要求账号具备探索、搜索和订阅权限；继续使用时部分入口会隐藏，页面布局或焦点可能不完整。",
+      message: "当前账号缺少\(missingText)权限。部分入口会隐藏，页面布局或焦点可能不完整。你可以继续使用其他功能。",
       missingPermissions: missingPermissions
     )
   }
@@ -803,9 +822,9 @@ private extension UserPermissionKey {
   var displayName: String {
     switch self {
     case .discovery:
-      return "探索"
+      return "探索与媒体详情"
     case .search:
-      return "搜索"
+      return "资源与字幕搜索"
     case .subscribe:
       return "订阅"
     case .manage:

@@ -2,7 +2,7 @@
 
 定时检查上游 MoviePilot 有没有新的稳定版本。对照源码确认 TV 不受影响后，自动登记这个版本并开 PR。用户只会扫一眼就合并。
 
-**分工**：你负责查资料、列清单、改登记文件、跑测试。**你没有放行权。** 可能影响 TV 的上游变化，要一项一项交给新的子代理审批（第 5 步），你觉得明显没事的也要交。提交前再交一个子代理做总审（第 8 步）。不要把“这条有没有影响”这种技术判断推给用户。只有审批没通过时才写报告交给用户。
+你负责固定版本、收集原始证据、清点功能候选、改登记文件和跑测试。**你没有放行权。** 第 5 步交给一个独立子代理审行为变化，OpenAPI 有待审项时另用一个子代理一次审完。第 6 步按需单独审已发布版本，第 8 步由新子代理总审。
 
 每一轮都按新会话处理：从读本文件开始，不依赖上一轮的记忆。做到哪一步以 GitHub 上的 PR 和分支为准。
 
@@ -52,7 +52,7 @@ git -C "$WT" clean -fd
 
 ## 4. 查资料
 
-1. 按 `.agents/prompts/frontend-update.md` 第 3–5 节读全部提交：后端 `<prev_recorded_commit>..<tag>`，Web `<prev_web_base>..<target_web>`。不要只看 OpenAPI 差异。功能候选清点照做。
+1. 按 `.agents/prompts/frontend-update.md` 第 3–5 节读全部提交：后端 `<prev_recorded_commit>..<tag>`，Web `<prev_web_base>..<target_web>`。主代理清点用户可见能力，保留可能影响 TV 的原始线索（拿不准也记）。第 5 步统一派审，不要在读到每个提交时单独派审。第 6 步才写 TODO。
 2. OpenAPI 快照与差异，在主仓库运行，快照写进主仓库的 `.upstream-contracts/`（只生成 `<tag>`，不要覆盖旧快照）：
 
    ```bash
@@ -74,23 +74,38 @@ git -C "$WT" clean -fd
 
    有 failure 或 review 时这个用例会失败，这是正常的：检查器很保守，查不清的也算 failure。这些条目是要送审的线索，不是结论。只有编译失败、快照加载失败、报告不完整才算检查没跑成，停下报告。同一份报告会打印两遍，不要重复计数。
 
-## 5. 逐项审批
+## 5. 分开审查行为和 OpenAPI
 
-先清掉上一轮留下的 `/tmp/mp-tv-auto-compat-<tag>-item*.md` 和 `/tmp/mp-tv-auto-compat-<tag>-released.md`，再列出待审批项，写进 `/tmp/mp-tv-auto-compat-<tag>-items.md`：
+主代理把 `<tag>` 换成实际标签，运行 `mktemp -d "/tmp/mp-tv-auto-compat-<tag>.XXXXXX"`。记下命令打印的绝对路径，后文 `$REVIEW_DIR` 均替换成该路径。跨命令和派给子代理时也用实际路径，不依赖上一条命令设置的变量。
 
-- 契约日志里的每条 failure 和 review。同一处上游 schema 改动引起的合并成一项，写全涉及的接口和字段路径。
-- `--diff-baseline` 里删掉的每个路径和 schema。删掉的 schema 连同它列出的旧基线引用路径一起抄上；打印了“旧基线存在未解析 $ref”那行注意时，原样抄进每个删 schema 的项。
-- OpenAPI 顶层 `security` 的变化。
-- 读提交时看到的、可能碰到 TV 已用接口或行为的变化：登录与 401/403、权限、订阅身份与写回、整理与存储、下载、SSE 与分页、媒体服务器、图片代理。拿不准算不算的，也列上。
+本轮清单和审批原文保存在该目录。给每个子代理 TV worktree 和两个上游仓库的绝对路径、两组起止提交哈希，不附你的判断。
 
-每项写编号、原始证据（日志原文、diff 片段、上游提交哈希）和涉及的接口。**不写你的判断。** 一项都没有就直接进第 6 步。合并后超过 15 项，说明这是大版本，不逐项审批，写报告交给用户。
+### 5.1 列 OpenAPI 清单
 
-每项开一个**新的**子代理，让它读 `.agents/prompts/auto-compat-item-approval.md` 并照做。交给它：worktree 路径、`../MoviePilot` 和 `../MoviePilot-Frontend`、后端与 Web 的核对范围、这一项的原文。不要附你的看法。每份输出原样存成 `/tmp/mp-tv-auto-compat-<tag>-item-<编号>.md`。
+写入 `items.md`，从 A01 编号。保留接口、字段路径、原始日志或 diff。相同上游改动引起的重复报错可以合为一项，保留所有受影响路径。
 
-- 每项第一行都是 `APPROVAL: PASS`：进入第 6 步。
-- 任何一项是 `BLOCK` 或 `UNSURE`，或者第一行不合法：不登记，写报告结束，附上这些项的审批原文。不要自己反驳审批结论，也不要换子代理重审到通过为止。
+- 契约日志中的每条 failure 和 review。
+- `--diff-baseline` 中移除的路径、操作和 schema。删 schema 要抄全旧基线引用路径和“未解析 $ref”警告。
+- 顶层 `security` 与其它组件（含 `securitySchemes`）变化，以及其余可能影响 TV 的结构变化。无法排除影响的也列上。
 
-停下写报告时，格式沿用 `frontend-update.md`，开头写为什么停。如果 `<prev>` 被前移且问题出在前移区间，开头提醒用户评估是否从 `compatibility.json` 撤销 `<prev>`。停下时不写 `docs/frontend-update-todo.md`，功能候选只列在报告里。
+### 5.2 按职责分派
+
+| 任务 | 何时派 | 提示词及额外输入 | 原始输出 |
+| --- | --- | --- | --- |
+| 行为变化 | 每轮一次，A 项为零也要派 | `compat-behavior-review.md`，附第 4 步原始线索。要求独立查完整提交区间，自行列 B01 起的行为项 | `behavior.md` |
+| OpenAPI | 有 A 项才派。按编号顺序每批最多 15 项，每批一个新子代理 | `auto-compat-item-approval.md` 的 OpenAPI 审批，附 `items.md` 的 A 项、`$CONTRACT_LOG`、`--diff-baseline` 完整输出 | `openapi.md`；分批时为 `openapi-1.md`、`openapi-2.md`… |
+
+把行为审查的 B 项及依据追加到 `items.md`；OpenAPI 审批如顺延补列了漏项，也一并补入 `items.md`。A、B 可涉及同一接口，分别保留结论。核对第 4 步线索的去向。即使 B 项为零，也要将原有风险及 Web 同样遇到的上游问题/权限变化写入备注，功能候选按 `frontend-update.md` 第 5 节清点。
+
+### 5.3 判断能否继续
+
+项数多少不是停下的理由，项多就按 5.2 分批审完。原有风险和功能候选另列，不编号。
+
+- 有明确的 BLOCK、UNSURE 时，停下报告，只列这些项及审批原文。不能换人重审求通过。
+- **没通过本节之前，不得改第 6 步的任何文件。**
+- 进入第 6 步前，确认所需报告首行均为 `APPROVAL: PASS`，每个编号各有一条 PASS 和依据。零 A 项记录跳过理由，零 B 项仍要有行为审查及排除依据。
+- 仅限正文结论已明确通过、只缺首行/编号行/依据或格式不全时，可让原审查人一次补齐该类完整报告（不支持续聊则停下），补齐前将旧报告另存为 `*.previous.md`。主代理原样保存完整回复，不拼接、不代判，不得借补齐覆盖已有 BLOCK/UNSURE 结论。未取得完整通过结论就停下报告。
+- 停下时不登记、不写 TODO，按 `frontend-update.md` 写明原因、候选及已有审批原文。若问题落在 `<prev>` 前移区间，提醒用户评估是否从 `compatibility.json` 撤销 `<prev>`。
 
 ## 6. 登记要改的文件
 
@@ -110,8 +125,8 @@ git -C "$WT" clean -fd
 - `MoviePilot-TV-Tests/OpenAPI/OpenAPIContractOfflineTests.swift`：`baseline.version` 断言改为 `<tag>`。
 - `docs/upstream-openapi-manifest.json`：旧条目不动，按 `provenance-<tag>.json` 追加 `<tag>`（tag、commit、appVersion、sha256、pathCount、schemaCount），更新 `generatedAt`。不要用 `--write-manifest` 重建。
 - `docs/upstream-openapi-matrix.md`：矩阵表加 `<tag>` 一行（数字取自 `--diff-baseline`），同步顶部执行日期与版本计数、“路径只增不删”的版本区间（本轮有路径删除时如实改写）、底部基线版本号。`<prev>` 被前移时在顶部补一句：`<tag>` 行统计的是从 `<prev_recorded_commit>` 起的完整增量。
-- `compatibility.json`：这个文件合并后会直接下发给已安装的用户，所以看的是**已发布的那版 App**，不是 `main`。第 5 步的审批审的是 `main`，不能直接套用。当前 `MARKETING_VERSION`（读 `Configuration/Base.xcconfig`）对应的段已经有 `<prev>`、`origin` 上有标签 `v<MARKETING_VERSION>` 时，开一个**新的**子代理，按 `auto-compat-item-approval.md` 的「已发布版本审批」一节做，交给它第 5 步的清单和全部审批输出、核对范围、已发布标签，输出存成 `/tmp/mp-tv-auto-compat-<tag>-released.md`。第一行是 `APPROVAL: PASS` 才把 `<tag>` 追加到这一段。不是 `PASS`，或者前两条不满足，就不改这个文件，在 PR 里写明原因，登记照常继续。
-- `docs/frontend-update-todo.md`：只有清点出新的功能候选才写。
+- `compatibility.json` 直接下发给已安装用户。仅当当前 `MARKETING_VERSION`（读 `Configuration/Base.xcconfig`）对应段已有 `<prev>`、`origin` 存在标签 `v<MARKETING_VERSION>` 时，另派一个新子代理按 `auto-compat-item-approval.md` 的“已发布版本审批”执行。交付最终 A、B 清单、两类审查原文（无 A 项时注明）、核对范围和发布标签。原样保存到 `$REVIEW_DIR/released.md`。只有首行 `APPROVAL: PASS`、全部编号逐项通过且已反查发布以来删改的 TV 调用时，才追加 `<tag>`。即使零项也要反查。其余情况不改该文件，在 PR 说明原因，登记照常继续。
+- `docs/frontend-update-todo.md` 按第 5 步清点结果新增或更新功能候选。原有风险只记在兼容文档与报告备注，不写入 TODO，避免把后端内部修复写成 TV 新增接口。
 
 ## 7. 验证
 
@@ -129,14 +144,18 @@ python3 scripts/test-tvos.py --full --runtime 27.2 --skip-top-shelf 2>&1 | tee "
 开一个**新的**子代理，让它读 `.agents/prompts/auto-compat-pr-reviewer.md` 并照做。交给它：
 
 - worktree 路径、`<prev>` → `<tag>`、后端与 Web 的核对范围（含 `<prev_recorded_commit>`，`<prev>` 前移时附 `<prev_remote_commit>`）；
-- `--diff-baseline` 的输出、`$CONTRACT_LOG`、待审批项清单、每项审批输出和已发布版本审批输出（做了的话）的路径；
+- `--diff-baseline` 的输出、`$CONTRACT_LOG`、第 4 步原始线索、`$REVIEW_DIR` 中的最终清单和各份原始输出（注明跳过的审批及原因）；
 - 第 7 步的命令和 `$LOG`；
 - 拟用的 commit message 和 PR 正文。
 
 按它输出的第一行处理：
 
 - `VERDICT: APPROVE`：进入第 9 步。
-- `VERDICT: FIX_BEFORE_PR`：只按它列的问题改。要求补交审批的项，按第 5 步开新的子代理审批，有一项不是 `PASS` 就停下报告。清单因此变了、而本轮改了 `compatibility.json` 时，按第 6 步重做已发布版本审批（覆盖旧的输出文件）；不是 `PASS` 就把 `compatibility.json` 改回去，在 PR 里写明原因，其余登记继续。改完重跑第 7 步，再开一个新的子代理复审。只返工一次，第二次还不是 APPROVE 就当 BLOCK。
+- `VERDICT: FIX_BEFORE_PR` 只返工一次，按总审指出的问题修正。
+
+  1. 需要补查时，只重派涉及的类别。提供完整范围、原编号和待补线索，要求返回该类（分批时为该批）**全部编号的完整新报告**。原编号保留，新增项顺延。把旧报告另存为 `*.previous.md`，新回复原样写入原路径。不得由主代理拼接或改写裁决。
+  2. 更新最终清单，按第 5.3 节核对最新完整报告。若补交了审批且本轮改了 `compatibility.json`，重做第 6 步的发布版审批（旧 `released.md` 另存为 `released.previous.md`，新回复原样写入 `released.md`）。未通过就撤回该文件本轮改动并在 PR 说明。
+  3. 同步文档和 PR，重跑第 7 步，另派新子代理总审。第二次仍未通过就停止。
 - `VERDICT: BLOCK`，或者第一行不合法：不提交，把审查意见附在报告里结束。
 
 ## 9. 提交、推送、开 PR
@@ -155,7 +174,8 @@ PR 正文开头放一屏摘要：
 ## 结论
 - `<prev>` → `<tag>`：后端 N 个提交（起点 `<prev_recorded_commit 短哈希>`），Web `<prev_web>` → `<target_web>` M 个提交；未改 TV 业务代码。
 - （仅当 `<prev>` 被前移时）**注意：`<prev>` 曾被上游前移**（`短哈希` → `短哈希`，多 K 个提交，配套 Web 是否变化），本轮已从登记时的提交开始核对；前移区间内的新能力日后加版本门禁须从 `<tag>` 起算。
-- 逐项审批：<无 / N 项全部 PASS，每项一句话>
+- 行为审查 <B 项数及结论>，OpenAPI 审批 <A 项数及结论或跳过理由>
+- 权限结论：<后端权限与拒绝、配套 Web 入口、数据范围和 TV 调用链的结论>
 - （仅当审批备注里有上游自身问题、权限或可见范围变化时）**需要你知道**：<是什么，Web 是否一样>
 - `compatibility.json`：<已追加到 X.Y.Z 段 / 未改，原因>
 - 功能候选：<无 / 条目>

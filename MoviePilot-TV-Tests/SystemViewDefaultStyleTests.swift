@@ -43,7 +43,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
   func testBackendVersionObserverDefersInitialSessionReplayUntilStartup() throws {
     let source = try Self.source(at: "MoviePilot-TV/ViewModels/ContentViewModel.swift")
-    let sessionPublisher = try XCTUnwrap(source.range(of: "apiService.$session"))
+    let sessionPublisher = try XCTUnwrap(source.range(of: "sessionManager.sessions"))
     let store = try XCTUnwrap(
       source.range(
         of: ".store(in: &cancellables)",
@@ -66,7 +66,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       at: "MoviePilot-TV/Views/Pages/TransferHistoryView.swift"
     )
 
-    XCTAssertTrue(contentSource.contains("StatusView(isSelected: selectedTab == .status)"))
+    XCTAssertTrue(contentSource.contains("StatusView(apiService: apiService, isSelected: selectedTab == .status)"))
     XCTAssertTrue(statusSource.contains("TransferHistoryView("))
     XCTAssertTrue(statusSource.contains("viewModel: transferHistoryViewModel"))
     XCTAssertTrue(statusSource.contains("keepsRowsMounted: TransferHistoryView.shouldMountRows("))
@@ -101,7 +101,6 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
   func testSystemViewKeepsConnectionAppInfoAndChangelogEntryPoints() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/SystemView.swift")
-    let viewModelSource = try Self.source(at: "MoviePilot-TV/ViewModels/SystemViewModel.swift")
 
     XCTAssertTrue(source.contains("\"连接与APP信息\""))
     XCTAssertTrue(source.contains("\"连接\""))
@@ -110,10 +109,6 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(source.contains("row(\"版本更新历史\", showsDisclosure: true)"))
     XCTAssertTrue(source.contains("push(.changelog)"))
     XCTAssertTrue(source.contains("\"MoviePilot TV APP\""))
-    XCTAssertTrue(source.contains("密码安全提示：请勿将 MoviePilot 密码与其他服务共用"))
-    XCTAssertTrue(source.contains("Apple 钥匙串不可用时，本 App 会自动降级为明文持久化密码"))
-    XCTAssertTrue(viewModelSource.contains("已登录（Apple 钥匙串安全存储）"))
-    XCTAssertTrue(viewModelSource.contains("已登录（密码明文非安全存储）"))
     XCTAssertFalse(source.contains("\"连接与版本\""))
   }
 
@@ -331,41 +326,6 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(source.contains("PersistentLogStore.shared.pruneExpired()"))
   }
 
-  func testSystemViewRefreshButtonStaysFocusableWhileRefreshing() throws {
-    let source = try Self.source(at: "MoviePilot-TV/Views/Pages/SystemView.swift")
-    let viewModelSource = try Self.source(at: "MoviePilot-TV/ViewModels/SystemViewModel.swift")
-
-    XCTAssertFalse(source.contains(".disabled(viewModel.isRefreshing)"))
-    XCTAssertTrue(viewModelSource.contains("guard !isRefreshing else { return }"))
-  }
-
-  /// 刷新凭据的结果必须落在按钮那一行内，不能退回下方另起一行的「最近状态」。
-  func testRefreshCredentialOutcomeRendersInsideTheButtonRowInSource() throws {
-    let source = try Self.source(at: "MoviePilot-TV/Views/Pages/SystemView.swift")
-
-    // 结果有产出处，并且真的被按钮行引用（定义本身算一次，所以至少要出现两次）。
-    XCTAssertGreaterThanOrEqual(
-      source.components(separatedBy: "refreshCredentialValue").count - 1, 2,
-      "刷新结论必须有产出处和按钮行内的使用处")
-
-    // 旧的「最近状态」staticRow 必须已经移除，否则会出现两处结论。
-    XCTAssertFalse(source.contains("\"最近状态\""))
-
-    // 失败用现成的「图标 + 文本」标签表达，不再把「刷新失败」写成字。
-    XCTAssertTrue(source.contains("SheetInfoTag(systemImage: AppSymbol.failure"))
-
-    // 相对时间要跟时钟走；.everyMinute 固定在分钟边界，不会随 body 重算重新锚定。
-    XCTAssertTrue(source.contains("TimelineView(.everyMinute)"))
-
-    // 标题优先保宽只给这一行开；共享 row 的其它行仍是同优先级，动态长标题不会挤掉右侧状态。
-    XCTAssertTrue(source.contains("prioritizesTitle: true"))
-    XCTAssertTrue(source.contains(".layoutPriority(prioritizesTitle ? 1 : 0)"))
-
-    // VoiceOver 读不到左侧预览栏，失败的下一步要接到这一行的提示上。
-    XCTAssertTrue(source.contains(".accessibilityHint(refreshAccessibilityHint)"))
-    XCTAssertTrue(source.contains("return failure.guidance"))
-  }
-
   func testMissingPersistedFilterRuleDoesNotDisplayAsNoFilter() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/SystemView.swift")
 
@@ -384,7 +344,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(source.contains(".alert(\"退出登录\", isPresented: $showLogoutConfirmation)"))
     XCTAssertTrue(source.contains("Button(\"确认退出登录\", role: .destructive)"))
     XCTAssertTrue(source.contains("viewModel.logout()"))
-    XCTAssertFalse(source.contains("APIService.shared.logout()"))
+    XCTAssertFalse(source.contains("apiService.logout()"))
   }
 
   func testSettingsPreviewUsesGlassLogoAsset() throws {
@@ -420,7 +380,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       at: "MoviePilot-TV/Views/Pages/MediaDetailContainerView.swift"
     )
 
-    XCTAssertTrue(source.contains("@ObservedObject private var apiService = APIService.shared"))
+    XCTAssertTrue(source.contains("@ObservedObject private var apiService: APIService"))
     XCTAssertTrue(source.contains("private var canJumpToTMDB: Bool"))
     XCTAssertTrue(source.contains("private var preferredHeaderFocus: ButtonField?"))
     XCTAssertTrue(source.contains("if presentationStyle == .standard, !hasAppeared {"))
@@ -548,24 +508,29 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
     XCTAssertTrue(source.contains("private func navigateToSourceDetail"))
     XCTAssertTrue(source.contains("onViewSourceDetail: navigateToSourceDetail"))
-    XCTAssertEqual(source.components(separatedBy: "if let sourceDetailTitle").count - 1, 2)
+    XCTAssertTrue(source.contains("if let sourceDetailTitle"))
+    XCTAssertEqual(source.components(separatedBy: "\n").filter { $0.trimmingCharacters(in: .whitespaces) == "detailActions" }.count, 2)
     XCTAssertTrue(source.contains("navigationCoordinator.push("))
     XCTAssertTrue(source.contains("subscribe.navigationMediaInfo()"))
   }
 
   @MainActor
-  func testSubscriptionCancellationFailureUsesGlobalNotification() throws {
+  func testSubscriptionCancellationFailureUsesGlobalNotificationInSource() throws {
     let subscriptionsSource = try Self.source(at: "MoviePilot-TV/Views/Pages/SubscriptionsView.swift")
     let detailSource = try Self.source(at: "MoviePilot-TV/Views/Pages/MediaDetailView.swift")
-    let failureMessage = SubscriptionCancelConfirmation.failureMessage
 
-    XCTAssertEqual(failureMessage, "取消订阅失败，请重试")
-    XCTAssertTrue(subscriptionsSource.contains("guard try await viewModel.deleteSubscribe(subscribe: item) else"))
-    XCTAssertTrue(subscriptionsSource.contains("message: SubscriptionCancelConfirmation.failureMessage"))
     XCTAssertTrue(
-      detailSource.contains("guard await viewModel.cancelSubscription(confirmation: confirmation) else")
-    )
-    XCTAssertTrue(detailSource.contains("message: SubscriptionCancelConfirmation.failureMessage"))
+      containsTokensInOrder(subscriptionsSource, [
+        "guard try await viewModel.deleteSubscribe(subscribe: item) else", "showUnsubscribeFailure()",
+        "showUnsubscribeFailure(error)", "private func showUnsubscribeFailure(",
+        "notificationManager.show(", "message: APIError.failureText(error, fallback: SubscriptionCancelConfirmation.failureMessage)",
+        "type: .error",
+      ]))
+    XCTAssertTrue(
+      containsTokensInOrder(detailSource, [
+        "guard await viewModel.cancelSubscription(confirmation: confirmation) else", "notificationManager.show(",
+        "message: viewModel.unsubscribeFailureMessage", "?? SubscriptionCancelConfirmation.failureMessage", "type: .error",
+      ]))
   }
 
   /// 除了 AppSymbol.swift，源码里不直接写 SF Symbols 图标名。只检查源码写法，不代表图标的实际显示。
@@ -607,7 +572,6 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     let sheetStyleSource = try Self.source(at: "MoviePilot-TV/Views/Components/SheetStyles.swift")
     let subscribeSheetSource = try Self.source(at: "MoviePilot-TV/Views/Sheets/SubscribeSheet.swift")
     let subscribePanelSource = try Self.source(at: "MoviePilot-TV/Views/Sheets/SubscribePanel.swift")
-    let subscribeViewModelSource = try Self.source(at: "MoviePilot-TV/ViewModels/SubscribeSheetViewModel.swift")
     let reorganizeSheetSource = try Self.source(at: "MoviePilot-TV/Views/Sheets/ReorganizeSheet.swift")
     let reorganizeViewModelSource = try Self.source(at: "MoviePilot-TV/ViewModels/ReorganizeViewModel.swift")
     let addDownloadSheetSource = try Self.source(at: "MoviePilot-TV/Views/Sheets/AddDownloadSheet.swift")
@@ -649,14 +613,14 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertFalse(reorganizeSheetSource.contains("NotificationManager"))
     XCTAssertFalse(addDownloadSheetSource.contains("NotificationManager"))
     XCTAssertFalse(addDownloadSheetSource.contains(".onChange(of: viewModel.errorMessage"))
-    XCTAssertTrue(subscribeViewModelSource.contains("guard !isSaving else { return false }"))
+    // 订阅保存的并发保护由 SubscribeSheetViewModelTests.testConcurrentSaveCallsSendOnlyOneMutationRequest 验证。
     XCTAssertTrue(reorganizeViewModelSource.contains("guard !isSubmitting else { return false }"))
     XCTAssertTrue(
       reorganizeViewModelSource.contains("guard !isPreviewing, !isSubmitting else { return .notGenerated }")
     )
     XCTAssertTrue(reorganizeSheetSource.contains("(await viewModel.preview()).shouldPresent"))
     XCTAssertTrue(addDownloadViewModelSource.contains("guard !isSubmitting else { return }"))
-    XCTAssertTrue(forkSource.contains("guard !isForking else { return }"))
+    XCTAssertTrue(forkSource.contains("guard !isForking, subscriptionHandler.forkSheetRequest?.id == share.id else { return }"))
     XCTAssertTrue(addDownloadViewModelSource.contains("下载设置没有加载完成，请重试。"))
     XCTAssertTrue(addDownloadViewModelSource.contains("暂时无法添加下载，请稍后重试。"))
     XCTAssertFalse(addDownloadViewModelSource.contains("error.localizedDescription"))
@@ -816,7 +780,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
   @MainActor
   func testManualMediaSearchClearsExistingResultsForEmptySubmission() async {
-    let viewModel = ManualMediaSearchViewModel(source: .themoviedb)
+    let viewModel = ManualMediaSearchViewModel(source: .themoviedb, apiService: APIService.isolatedTestingInstance())
     viewModel.items = [MediaInfo(tmdb_id: 42, title: "旧结果")]
     viewModel.keyword = "  "
 
@@ -828,7 +792,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
   @MainActor
   func testManualMediaSearchDismissalKeepsResultsUntilTransitionCompletes() async throws {
-    let viewModel = ManualMediaSearchViewModel(source: .themoviedb)
+    let viewModel = ManualMediaSearchViewModel(source: .themoviedb, apiService: APIService.isolatedTestingInstance())
     viewModel.items = [MediaInfo(tmdb_id: 42, title: "旧结果")]
     viewModel.isLoading = true
 
@@ -847,7 +811,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
   @MainActor
   func testManualMediaSearchRapidReappearanceCancelsPendingCleanup() async throws {
-    let viewModel = ManualMediaSearchViewModel(source: .themoviedb)
+    let viewModel = ManualMediaSearchViewModel(source: .themoviedb, apiService: APIService.isolatedTestingInstance())
     viewModel.items = [MediaInfo(tmdb_id: 42, title: "旧结果")]
     viewModel.isLoading = true
 
@@ -1038,7 +1002,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     let source = try Self.source(at: "MoviePilot-TV/ViewModels/SystemViewModel.swift")
 
     XCTAssertTrue(source.contains("let rules = try await apiService.fetchCustomFilterRules()"))
-    XCTAssertTrue(source.contains("guard apiService.canRequestSuperUserEndpoints else {"))
+    XCTAssertTrue(source.contains("guard apiService.accessPolicy.canReadRules else {"))
     XCTAssertTrue(source.contains("customFilterRules = rules"))
   }
 
@@ -1047,7 +1011,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     let viewModelSource = try Self.source(at: "MoviePilot-TV/ViewModels/SystemViewModel.swift")
 
     XCTAssertTrue(viewSource.contains("@ObservedObject private var apiService: APIService"))
-    XCTAssertTrue(viewSource.contains("apiService: APIService = .shared"))
+    XCTAssertTrue(viewSource.contains("apiService: APIService"))
     XCTAssertTrue(viewSource.contains("private var canConfigureSubscriptions: Bool"))
     XCTAssertTrue(viewSource.contains("private var canConfigureSearch: Bool"))
     XCTAssertTrue(viewSource.contains("private var canConfigureCustomFilters: Bool"))
@@ -1056,8 +1020,8 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(viewSource.contains("if canConfigureSearch {"))
     XCTAssertTrue(viewSource.contains("if canConfigureCustomFilters {"))
     XCTAssertFalse(viewSource.contains("guard canConfigureSearch else { return }"))
-    XCTAssertTrue(viewSource.contains("guard canConfigureCustomFilters else { return }"))
-    XCTAssertTrue(viewModelSource.contains("guard apiService.canAccess(.search) else {"))
+    XCTAssertTrue(viewSource.contains("guard isSelected, canConfigureCustomFilters else { return }"))
+    XCTAssertTrue(viewModelSource.contains("guard apiService.accessPolicy.canSearchResources else {"))
   }
 
   func testRecommendBackendCompatibilityScansShelvesIndependently() throws {

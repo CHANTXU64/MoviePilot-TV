@@ -11,44 +11,48 @@ class LoginViewModel: ObservableObject {
   @Published var username: String = ""
   @Published var password: String = ""
   @Published private(set) var showsMFAUnsupportedNotice = false
+  @Published private(set) var showsUnsavedSessionNotice = false
   @Published var isLoading = false
   @Published var errorMessage: String?
 
-  private let apiService: APIService
+  private let manager: SessionManager
 
-  init(apiService: APIService = .shared) {
-    self.apiService = apiService
-    if let draft = apiService.loginDraft {
+  init(manager: SessionManager) {
+    self.manager = manager
+    if let draft = manager.loginDraft {
       serverURL = draft.serverURL
       username = draft.username
       password = draft.password ?? ""
       showsMFAUnsupportedNotice = draft.reason == .mfaUnsupported
+      showsUnsavedSessionNotice = draft.reason == .sessionNotSaved
     } else {
-      serverURL = apiService.baseURL
+      serverURL = manager.session.baseURL
     }
   }
 
   func login() async -> Bool {
     guard !isLoading else { return false }
     isLoading = true
+    showsUnsavedSessionNotice = false
     errorMessage = nil
     defer { isLoading = false }
-    apiService.updateLoginDraft(
+    manager.updateLoginDraft(
       serverURL: serverURL,
       username: username,
       password: password
     )
 
     do {
-      _ = try await apiService.login(
+      _ = try await manager.login(
         username: username,
         password: password,
-        serverURL: serverURL
+        serverURL: serverURL,
+        fromLoginPage: true
       )
       showsMFAUnsupportedNotice = false
       return true
     } catch APIError.mfaUnsupported {
-      apiService.updateLoginDraft(
+      manager.updateLoginDraft(
         serverURL: serverURL,
         username: username,
         password: password,
@@ -58,7 +62,7 @@ class LoginViewModel: ObservableObject {
       errorMessage = "当前账号已开启 MFA，TV 端暂不支持，请关闭 MFA 后重试"
       return false
     } catch APIError.credentialsRejected {
-      apiService.updateLoginDraft(
+      manager.updateLoginDraft(
         serverURL: serverURL,
         username: username,
         password: password,

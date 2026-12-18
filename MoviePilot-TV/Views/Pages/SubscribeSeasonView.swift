@@ -6,6 +6,7 @@ struct SubscribeSeasonView: View {
   @ObservedObject var imageLifecycle: PageImageLifecycle
 
   init(
+    apiService: APIService,
     mediaInfo: MediaInfo,
     initialSeason: Int? = nil,
     initialEpisodeGroup: String? = nil,
@@ -16,7 +17,8 @@ struct SubscribeSeasonView: View {
       wrappedValue: SubscribeSeasonViewModel(
         mediaInfo: mediaInfo,
         initialSeason: initialSeason,
-        initialEpisodeGroup: initialEpisodeGroup
+        initialEpisodeGroup: initialEpisodeGroup,
+        apiService: apiService
       ))
   }
 
@@ -35,7 +37,7 @@ struct SubscribeSeasonContentView: View {
   private static let seasonPageSize = 100
 
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
-  @ObservedObject private var apiService = APIService.shared
+  @EnvironmentObject private var apiService: APIService
   @ObservedObject var viewModel: SubscribeSeasonViewModel
   var layout: SeasonLayout = .shelf
   var title: String? = nil
@@ -148,7 +150,7 @@ struct SubscribeSeasonContentView: View {
       guard allowsEpisodeGroupRequests, apiService.isSessionUnchanged(from: session) else { return }
       try? await viewModel.loadEpisodeGroups()
     }
-    .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: APIService.shared)) { _ in
+    .onReceive(apiService.navigationResets) { _ in
       afterSeasonSheetDismiss = nil
       selectedSeasonDetail = nil
       viewModel.sheetSubscribe = nil
@@ -161,7 +163,7 @@ struct SubscribeSeasonContentView: View {
       }
     }
     .sheet(item: $viewModel.sheetSubscribe) { subscribe in
-      SubscribeSheet(subscribe: subscribe, isNewSubscription: true) {
+      SubscribeSheet(apiService: apiService, subscribe: subscribe, isNewSubscription: true) {
         Task {
           await viewModel.checkSeasonsStatus()
           await viewModel.checkSubscriptionStatus(forceRefresh: true)
@@ -203,7 +205,8 @@ struct SubscribeSeasonContentView: View {
         await viewModel.checkSubscriptionStatus(forceRefresh: true)
       }
     }
-    .onReceive(NotificationCenter.default.publisher(for: .subscriptionDidUpdate)) { _ in
+    .onReceive(NotificationCenter.default.publisher(for: .subscriptionDidUpdate)) { update in
+      guard update.object as? SubscribeSeasonViewModel !== viewModel else { return }
       Task {
         await viewModel.checkSubscriptionStatus(forceRefresh: true)
       }
@@ -341,12 +344,12 @@ struct SubscribeSeasonContentView: View {
   private var status: some View {
     if viewModel.showsLoadingState {
       FirstLoadIndicator()
-    } else if viewModel.hasSeasonLoadError {
+    } else if let message = viewModel.seasonLoadError {
       VStack(spacing: 16) {
         Image(systemName: AppSymbol.warning)
           .font(.system(size: 48))
           .foregroundColor(.secondary)
-        Text("分季信息加载失败")
+        Text(message)
           .foregroundColor(.secondary)
         Button {
           Task { await viewModel.retryLoadData() }
@@ -415,7 +418,7 @@ struct SubscribeSeasonContentView: View {
     // 卡片只显示状态，不写「订阅」这类操作提示：按下打开季面板，在面板里订阅或取消。
     MediaCard(
       title: title,
-      posterUrl: APIService.shared.getSeasonPosterURL(
+      posterUrl: apiService.getSeasonPosterURL(
         posterPath: season.poster_path,
         mediaPosterPath: viewModel.mediaInfo.poster_path
       ),
@@ -514,7 +517,7 @@ struct SubscribeSeasonContentView: View {
   private func viewAllCard(nextSeason: TmdbSeason) -> some View {
     MoreCard(
       titleText: "查看全部",
-      posterUrl: APIService.shared.getSeasonPosterURL(
+      posterUrl: apiService.getSeasonPosterURL(
         posterPath: nextSeason.poster_path,
         mediaPosterPath: viewModel.mediaInfo.poster_path
       ),

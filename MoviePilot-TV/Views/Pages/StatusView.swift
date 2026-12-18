@@ -2,6 +2,7 @@ import SwiftUI
 
 /// 系统状态视图：展示媒体库统计、服务器存储空间以及实时下载器状态
 struct StatusView: View {
+  @ObservedObject private var apiService: APIService
   /// 页面顶部锚点：焦点回到下载区标题行时滚回这里，让随内容滚出屏幕的 Tab 栏重新出现。
   private static let topAnchorID = "StatusPageTopAnchor"
 
@@ -11,13 +12,17 @@ struct StatusView: View {
   }
 
   private let isSelected: Bool
-  @StateObject private var viewModel = StatusViewModel()
-  @StateObject private var transferHistoryViewModel = TransferHistoryViewModel()
-  @StateObject private var imageLifecycleCoordinator = ImageNavigationCoordinator()
+  @StateObject private var viewModel: StatusViewModel
+  @StateObject private var transferHistoryViewModel: TransferHistoryViewModel
+  @StateObject private var imageLifecycleCoordinator: ImageNavigationCoordinator
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-  init(isSelected: Bool = true) {
+  init(apiService: APIService, isSelected: Bool = true) {
+    self.apiService = apiService
+    _viewModel = StateObject(wrappedValue: StatusViewModel(apiService: apiService))
+    _transferHistoryViewModel = StateObject(wrappedValue: TransferHistoryViewModel(apiService: apiService))
+    _imageLifecycleCoordinator = StateObject(wrappedValue: ImageNavigationCoordinator(apiService: apiService))
     self.isSelected = isSelected
   }
 
@@ -52,30 +57,38 @@ struct StatusView: View {
             }
             .padding(.bottom, 20)
 
+            if let reason = viewModel.refreshFailureReason {
+              Text(viewModel.statistic == nil ? reason : "概览显示的是之前的数据。" + reason)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .padding(.bottom, 12)
+            }
             Divider()
           }
 
-          DownloadTaskView(isSelected: isSelected) {
-            // 焦点进入下载区标题行时把页面滚回顶部：
-            // Tab 栏随内容一起滚出屏幕，不回到顶部就只能按返回键把它叫回来。
-            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) {
-              scrollProxy.scrollTo(Self.topAnchorID, anchor: .top)
+          if viewModel.accessPolicy.canManageDownloads {
+            DownloadTaskView(apiService: apiService, isSelected: isSelected) {
+              // 焦点进入下载区标题行时把页面滚回顶部：
+              // Tab 栏随内容一起滚出屏幕，不回到顶部就只能按返回键把它叫回来。
+              withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) {
+                scrollProxy.scrollTo(Self.topAnchorID, anchor: .top)
+              }
             }
-          }
-          .padding(.vertical, 20)
-
-          Divider()
-
-          // --- 4. 媒体整理历史 ---
-          TransferHistoryView(
-            viewModel: transferHistoryViewModel,
-            isSelected: isSelected,
-            keepsRowsMounted: TransferHistoryView.shouldMountRows(
-              isSelected: isSelected,
-              isStackForeground: imageLifecycleCoordinator.rootLifecycle.isStackForeground
-            )
-          )
             .padding(.vertical, 20)
+          }
+
+          if viewModel.accessPolicy.canViewHistory {
+            if viewModel.accessPolicy.canManageDownloads { Divider() }
+            TransferHistoryView(
+              viewModel: transferHistoryViewModel,
+              isSelected: isSelected,
+              keepsRowsMounted: TransferHistoryView.shouldMountRows(
+                isSelected: isSelected,
+                isStackForeground: imageLifecycleCoordinator.rootLifecycle.isStackForeground
+              )
+            )
+            .padding(.vertical, 20)
+          }
 
         }
       }
@@ -87,14 +100,14 @@ struct StatusView: View {
       }
     }
     .task(id: isSelected) {
-      guard isSelected else { return }
-      /// 核心异步刷新逻辑：
-      /// 1. 初始加载全部数据。
-      /// 2. 进入 while 循环，每隔 3 秒调用一次后端接口刷新状态。
-      /// 3. 特点：Task 会在视图销毁（onDisappear）时自动取消，无需手动维护定时器。
+      guard isSelected, viewModel.canRequestSuperUserEndpoints else { return }
+      await viewModel.refreshAllData()
       while !Task.isCancelled {
-        await viewModel.refreshAllData()
-        try? await Task.sleep(nanoseconds: 3 * 1_000_000_000)  // 3秒刷新周期
+        try? await Task.sleep(for: .seconds(3))
+        guard !Task.isCancelled else { break }
+        await SessionOperation.$isBackground.withValue(true) {
+          await viewModel.refreshAllData()
+        }
       }
     }
     .environment(\.pageImageLifecycle, imageLifecycleCoordinator.rootLifecycle)

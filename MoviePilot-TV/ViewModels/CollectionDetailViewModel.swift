@@ -11,13 +11,14 @@ class CollectionDetailViewModel: ObservableObject {
   private var cancellables = Set<AnyCancellable>()
 
   init(
-    collectionId: Int, title: String, apiService: APIService = .shared,
+    collectionId: Int, title: String, apiService: APIService,
     preparedItems: [MediaInfo]? = nil
   ) {
     self.apiService = apiService
     var seenKeys = Set<String>()
 
     self.paginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 12,
       fetcher: { @MainActor [apiService] page in
         return try await apiService.fetchCollection(
@@ -32,9 +33,8 @@ class CollectionDetailViewModel: ObservableObject {
         }
         return false
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { item in
-        [item.imageURLs.poster].compactMap(\.self)
+      imageWarmURLsProvider: { [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap(\.self)
       },
       preparedFirstPage: preparedItems,
       onReset: { @MainActor in

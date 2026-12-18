@@ -25,8 +25,7 @@ struct ForkSubscribeSheet: View {
       header
 
       SheetRetryingMessage(
-        message: subscriptionHandler.forkErrorMessage
-          ?? subscriptionHandler.forkCapability.unavailableReason,
+        message: subscriptionHandler.forkErrorMessage,
         isBusy: isForking,
         retry: nil,
         spacingEdges: .top, spacing: 24
@@ -41,7 +40,7 @@ struct ForkSubscribeSheet: View {
         focus: $isConfirmFocused
       ) {
         Task {
-          guard !isForking else { return }
+          guard !isForking, subscriptionHandler.forkSheetRequest?.id == share.id else { return }
           isForking = true
           defer { isForking = false }
           if let newSubId = await subscriptionHandler.fork(share: share) {

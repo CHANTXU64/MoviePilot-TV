@@ -44,6 +44,7 @@ TOP_SHELF_SUITES = (
     "TopShelfSharedTests",
     "TopShelfNavigationRouterTests",
     "TopShelfSelectionPolicyTests",
+    "TopShelfHandoffDiagnosticsTests",
 )
 
 
@@ -350,7 +351,7 @@ def main(argv=None):
     parser.add_argument("--skip-build", action="store_true",
                         help="仅用于 --full：跳过依赖解析与 Debug 构建；测试宿主仍会构建")
     parser.add_argument("--skip-top-shelf", action="store_true",
-                        help="仅用于 --full --runtime <单个版本>：Push 验收跳过 8 个 Top Shelf 套件；三版本矩阵不接受")
+                        help="仅用于 --full --runtime <单个版本>：Push 验收跳过 9 个 Top Shelf 套件；三版本矩阵不接受")
     parser.add_argument("--parallel", action="store_true",
                         help="离线三版本矩阵改为最多两个同时运行（更快，但渲染/调度类用例可能因资源争用抖动）")
     parser.add_argument("--serial", action="store_true",

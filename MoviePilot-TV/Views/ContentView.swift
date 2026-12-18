@@ -2,26 +2,27 @@ import SwiftUI
 
 struct ContentView: View {
   @StateObject private var viewModel: ContentViewModel
-  private var memoryOptimization = MemoryOptimizationSettings()
   @Environment(\.scenePhase) private var scenePhase
   @EnvironmentObject private var topShelfNavigationRouter: TopShelfNavigationRouter
   @EnvironmentObject private var topShelfManager: TopShelfManager
   @EnvironmentObject private var notificationManager: NotificationManager
 
-  init(viewModel: @autoclosure @escaping () -> ContentViewModel = ContentViewModel()) {
+  init(viewModel: @autoclosure @escaping () -> ContentViewModel) {
     _viewModel = StateObject(wrappedValue: viewModel())
   }
 
   var body: some View {
-    let presentedBackendWarning = viewModel.backendVersionWarningPresentation
-    return ZStack {
+    ZStack {
       if viewModel.canPresentContent {
-        MainContentView(viewModel: viewModel)
-          .id(viewModel.sessionUIIdentity)
+        let client = viewModel.sessionManager.current
+        MainContentView(viewModel: viewModel, apiService: client)
+          .environmentObject(client)
+          .environmentObject(notificationManager.sender(for: client))
+          .id(viewModel.sessionInstanceID)
       } else if viewModel.isPreparingStartupSession {
         ProgressView("正在准备会话…")
       } else {
-        LoginView()
+        LoginView(manager: viewModel.sessionManager)
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -40,9 +41,9 @@ struct ContentView: View {
       guard scenePhase == .active else { return }
       await KingfisherCachePolicy.runDiskCacheMaintenance()
     }
-    .onChange(of: memoryOptimization.isEnabled, initial: true) { _, enabled in
-      KingfisherCachePolicy.apply(memoryOptimizationEnabled: enabled)
-      DetailBackdropReturnPolicy.waitsForRemovedPageBackdrop = enabled
+    .background {
+      SessionMemoryPolicy(apiService: viewModel.sessionManager.current)
+        .id(viewModel.sessionInstanceID)
     }
     .onOpenURL { url in
       // 深链常在 App 尚未激活时到达；立即交接，让 TabView 首次挂载即停在目标 Tab，避免弹回媒体库。
@@ -50,11 +51,14 @@ struct ContentView: View {
       updateTopShelfPriority()
     }
     .onChange(of: viewModel.staleTopShelfSignal) { _, signal in
-      // 只有"卡片过期/跨账号"才重建货架：权限不足（tabUnavailable）重建也没用，
-      // 反复作废一版有效货架反而会让首页卡片空掉。
-      guard let signal, case .stale(let reason) = signal.opening,
-        reason == .staleSession || reason == .foreignAccount
-      else { return }
+      guard let signal, case .stale(let reason) = signal.opening else { return }
+      if reason == .detailAccessDenied {
+        // 系统可能仍展示撤权前的卡片。再次通知它撤下，普通 Tab 不可用时保留有效货架。
+        topShelfManager.reloadShelfAfterStaleLink()
+        notificationManager.showDetailAccessDenied()
+        return
+      }
+      guard reason == .staleSession || reason == .foreignAccount else { return }
       // 主屏设为不显示或当前账号无权显示时只撤下旧卡片，不说"正在更新"。
       if topShelfManager.reloadShelfAfterStaleLink() {
         notificationManager.show(message: "主屏推荐已过期，正在更新", type: .warning)
@@ -92,34 +96,7 @@ struct ContentView: View {
         }
       }
     ))
-    .alert(
-      presentedBackendWarning?.warning.title ?? "版本提示",
-      isPresented: Binding(
-        get: { viewModel.backendVersionWarning != nil },
-        set: {
-          if !$0, let presentation = presentedBackendWarning {
-            viewModel.acknowledgeBackendVersionWarning(presentation)
-          }
-        }),
-      presenting: presentedBackendWarning
-    ) { presentation in
-      Button("继续使用", role: .cancel) {
-        viewModel.acknowledgeBackendVersionWarning(presentation)
-      }
-    } message: { presentation in
-      Text(presentation.warning.message)
-    }
-    .alert(
-      viewModel.accountPermissionWarning?.title ?? "权限提示",
-      isPresented: Binding(
-        get: { viewModel.accountPermissionWarning != nil },
-        set: { if !$0, viewModel.accountPermissionWarning != nil { viewModel.accountPermissionWarning = nil } }),
-      presenting: viewModel.accountPermissionWarning
-    ) { _ in
-      Button("继续使用", role: .cancel) { viewModel.accountPermissionWarning = nil }
-    } message: { warning in
-      Text(warning.message)
-    }
+    .modifier(SessionAlerts(viewModel: viewModel))
     .withNotification()
   }
 
@@ -130,10 +107,98 @@ struct ContentView: View {
   }
 }
 
+/// 登录成功可能同时产生保存、权限和版本提示。根视图一次只交给系统一个弹窗，
+/// 等前一个弹窗或其他页面的模态真正关闭后，再呈现仍属于当前会话的提示。
+struct SessionAlerts: ViewModifier {
+  @ObservedObject private var viewModel: ContentViewModel
+  @ObservedObject private var manager: SessionManager
+  @Environment(\.scenePhase) private var scenePhase
+  @State private var presented: Prompt?
+
+  init(viewModel: ContentViewModel) {
+    self.viewModel = viewModel
+    manager = viewModel.sessionManager
+  }
+
+  private enum Prompt: Equatable {
+    case consent(PlaintextConsentRequest)
+    case permission(AccountPermissionWarning)
+    case version(BackendVersionWarningPresentation)
+
+    var title: String {
+      switch self {
+      case .consent: "允许明文保存登录信息吗？"
+      case .permission(let warning): warning.title
+      case .version(let presentation): presentation.warning.title
+      }
+    }
+
+    var message: String {
+      switch self {
+      case .consent(let request):
+        let scope = request.isServerWide ? "此服务器上所有账号" : "当前账号"
+        return "钥匙串不可用。\(scope)的密码将以明文保存在本机，有泄露风险。若不保存，下次需重新登录。"
+      case .permission(let warning): return warning.message
+      case .version(let presentation): return presentation.warning.message
+      }
+    }
+  }
+
+  private var prompts: [Prompt] {
+    // 主屏入口等待根弹窗关闭才能入栈。只收起弹窗，登录信息的保存决定仍留在管理器中。
+    guard !viewModel.isOpeningTopShelf else { return [] }
+    // 启动校验可能改变账号或管理员身份。只有授权范围需要等这次校验结束。
+    let consent = viewModel.isPreparingStartupSession ? nil : manager.pendingPlaintextConsent
+    return [
+      consent.map(Prompt.consent),
+      viewModel.accountPermissionWarning.map(Prompt.permission),
+      viewModel.backendVersionWarningPresentation.map(Prompt.version),
+    ].compactMap { $0 }
+  }
+
+  func body(content: Content) -> some View {
+    content
+      .background(PresentationReadyAction(
+        isEnabled: scenePhase == .active && presented == nil && !prompts.isEmpty,
+        action: { presented = prompts.first }
+      ))
+      .onChange(of: prompts) { _, current in
+        if let presented, !current.contains(presented) { self.presented = nil }
+      }
+      .alert(
+        presented?.title ?? "",
+        isPresented: Binding(get: { presented != nil }, set: { if !$0 { presented = nil } }),
+        presenting: presented
+      ) { prompt in
+        switch prompt {
+        case .consent(let request):
+          Button("不保存", role: .cancel) { manager.respondToPlaintextConsent(request, allow: false) }
+          Button("明文保存", role: .destructive) { manager.respondToPlaintextConsent(request, allow: true) }
+        case .permission(let warning):
+          Button("继续使用", role: .cancel) {
+            if viewModel.accountPermissionWarning == warning { viewModel.accountPermissionWarning = nil }
+          }
+        case .version(let presentation):
+          Button("继续使用", role: .cancel) { viewModel.acknowledgeBackendVersionWarning(presentation) }
+        }
+      } message: { prompt in
+        Text(prompt.message)
+      }
+  }
+}
+
 struct MainContentView: View {
+  private let apiService: APIService
   @ObservedObject var viewModel: ContentViewModel
   private var initialTopShelfRoute: PendingTopShelfRoute? { viewModel.topShelfRoute }
-  @State private var mediaActionHandler = MediaActionHandler()
+  @State private var mediaActionHandler: MediaActionHandler
+
+  init(viewModel: ContentViewModel, apiService: APIService) {
+    self.viewModel = viewModel
+    self.apiService = apiService
+    _mediaActionHandler = State(initialValue: MediaActionHandler(apiService: apiService))
+  }
+
   @State private var checkTask: Task<Void, Never>?
   @Environment(\.scenePhase) private var scenePhase
 
@@ -143,12 +208,12 @@ struct MainContentView: View {
   var body: some View {
     TabView(selection: $viewModel.selectedTab) {
       Tab("媒体库", systemImage: AppSymbol.tabHome, value: ContentViewModel.Tab.home) {
-        if allowsRequests { HomeView(isSelected: selectedTab == .home) }
+        if allowsRequests { HomeView(apiService: apiService, isSelected: selectedTab == .home) }
       }
 
       if viewModel.visibleTabs.contains(.subscriptions) {
         Tab("订阅", systemImage: AppSymbol.tabSubscriptions, value: ContentViewModel.Tab.subscriptions) {
-          if allowsRequests { SubscriptionsView(isSelected: selectedTab == .subscriptions) }
+          if allowsRequests { SubscriptionsView(apiService: apiService, isSelected: selectedTab == .subscriptions) }
         }
       }
 
@@ -175,17 +240,17 @@ struct MainContentView: View {
       }
       if viewModel.visibleTabs.contains(.search) {
         Tab("搜索", systemImage: AppSymbol.search, value: ContentViewModel.Tab.search) {
-          if allowsRequests { SearchView(isSelected: selectedTab == .search) }
+          if allowsRequests { SearchView(apiService: apiService, isSelected: selectedTab == .search) }
         }
       }
       if viewModel.visibleTabs.contains(.status) {
         Tab("状态", systemImage: AppSymbol.tabStatus, value: ContentViewModel.Tab.status) {
-          if allowsRequests { StatusView(isSelected: selectedTab == .status) }
+          if allowsRequests { StatusView(apiService: apiService, isSelected: selectedTab == .status) }
         }
       }
       Tab("设置", systemImage: AppSymbol.tabSettings, value: ContentViewModel.Tab.system) {
         if allowsRequests {
-          SystemView(isSelected: selectedTab == .system, pendingPage: $viewModel.pendingSettingsPage)
+          SystemView(isSelected: selectedTab == .system, apiService: apiService, pendingPage: $viewModel.pendingSettingsPage)
         }
       }
     }
@@ -193,7 +258,7 @@ struct MainContentView: View {
     .onChange(of: initialTopShelfRoute?.id) { _, id in
       if id != nil {
         mediaActionHandler.cancelPresentation()
-        mediaActionHandler = MediaActionHandler()
+        mediaActionHandler = MediaActionHandler(apiService: apiService)
       }
     }
     .onChange(of: selectedTab) { _, tab in
@@ -202,16 +267,31 @@ struct MainContentView: View {
       checkTask = Task {
         try? await Task.sleep(for: .seconds(5))
         guard !Task.isCancelled, allowsRequests else { return }
-        APIService.shared.validateTokenSilently()
+        apiService.validateTokenSilently(.tabChange)
       }
     }
     .onChange(of: scenePhase) { _, phase in
-      if phase == .active, allowsRequests { APIService.shared.validateTokenSilently() }
+      if phase == .active, allowsRequests { apiService.validateTokenSilently() }
     }
     .onDisappear { checkTask?.cancel() }
     .mediaActionAlerts()
-    .playbackPresentation(APIService.shared.sessionScope.playbackCoordinator)
+    .playbackPresentation(apiService.sessionScope.playbackCoordinator)
     .environmentObject(mediaActionHandler)
   }
 
+}
+
+/// 只重绑依赖当前权限、版本的内存策略，根视图的启动任务不随实例重启。
+private struct SessionMemoryPolicy: View {
+  @ObservedObject var apiService: APIService
+  private var settings = MemoryOptimizationSettings()
+
+  var body: some View {
+    Color.clear
+      .allowsHitTesting(false)
+      .onChange(of: settings.isEnabled(using: apiService), initial: true) { _, enabled in
+        KingfisherCachePolicy.apply(memoryOptimizationEnabled: enabled)
+        DetailBackdropReturnPolicy.waitsForRemovedPageBackdrop = enabled
+      }
+  }
 }

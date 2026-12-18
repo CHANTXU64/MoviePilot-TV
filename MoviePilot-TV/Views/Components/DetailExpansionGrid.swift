@@ -56,6 +56,7 @@ struct DetailExpansionHeader<Controls: View>: View {
 
 /// 展开页共用滚动、网格间距、首尾焦点和图片窗口。
 struct DetailExpansionGrid<Focus: Hashable, Header: View, Status: View, Card: View>: View {
+  @EnvironmentObject private var apiService: APIService
   let columns: [GridItem]
   let itemIDs: [MediaInfo.ID]
   let cardFocus: FocusState<Focus?>.Binding
@@ -136,7 +137,7 @@ struct DetailExpansionGrid<Focus: Hashable, Header: View, Status: View, Card: Vi
         }
       }
     }
-    .onChange(of: memoryOptimization.isEnabled, initial: true) { _, enabled in
+    .onChange(of: memoryOptimization.isEnabled(using: apiService), initial: true) { _, enabled in
       images.setUsesFocusWindow(enabled)
     }
     .focusSection()

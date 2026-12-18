@@ -2,13 +2,14 @@ import SwiftUI
 
 struct ResourceResultView: View {
   @Environment(\.dismiss) private var dismiss
-  @ObservedObject private var apiService = APIService.shared
+  @ObservedObject private var apiService: APIService
   @StateObject private var viewModel: ResourceResultViewModel
   @ObservedObject var imageLifecycle: PageImageLifecycle
   let title: String
   let mediaInfo: MediaInfo?
 
-  init(request: ResourceSearchRequest, imageLifecycle: PageImageLifecycle) {
+  init(apiService: APIService, request: ResourceSearchRequest, imageLifecycle: PageImageLifecycle) {
+    self.apiService = apiService
     self.title = request.title ?? "资源搜索"
     self.mediaInfo = request.mediaInfo
     self.imageLifecycle = imageLifecycle
@@ -20,7 +21,8 @@ struct ResourceResultView: View {
         title: request.title,
         year: request.year,
         season: request.season,
-        sites: request.sites
+        sites: request.sites,
+        apiService: apiService
       )
     )
   }
@@ -65,7 +67,7 @@ struct ResourceResultView: View {
       }
     }
     .background {
-      SearchResultBackdrop(url: mediaInfo?.imageURLs.backdrop)
+      SearchResultBackdrop(url: mediaInfo?.imageURLs(using: apiService).backdrop)
     }
     // 详情页搜索菜单直接打开本页时，焦点不能留在 Tab 栏上：由当前显示的「取消」「重新搜索」等认领首个焦点。
     .providesInitialFocusClaim()

@@ -67,8 +67,15 @@ final class TopShelfSharedTests: XCTestCase {
       app.object(forInfoDictionaryKey: "NSAppTransportSecurity") as? NSDictionary ?? [:]
     let extensionPolicy =
       extensionBundle.object(forInfoDictionaryKey: "NSAppTransportSecurity") as? NSDictionary ?? [:]
+    // 服务器地址由用户自填，公网 http 域名也必须能连（2026-12-14 用户确认放开）；
+    // App 与扩展必须一致，否则扩展的后台刷新会在同样的地址上失败。
     XCTAssertEqual(extensionPolicy, appPolicy)
-    XCTAssertNotEqual(extensionPolicy["NSAllowsArbitraryLoads"] as? Bool, true)
+    XCTAssertEqual(appPolicy["NSAllowsArbitraryLoads"] as? Bool, true)
+    // 只允许这一个键：再加 NSAllowsLocalNetworking / …ForMedia / …InWebContent 会让
+    // NSAllowsArbitraryLoads 在新系统上被忽略，公网 http 会重新被挡住，而上面两条仍绿。
+    XCTAssertEqual(
+      Set(appPolicy.allKeys.compactMap { $0 as? String }),
+      Set(["NSAllowsArbitraryLoads"]))
   }
 
   func testBuiltAppCanActuallyAccessTheSharedContainerAndKeychain() throws {
@@ -78,6 +85,51 @@ final class TopShelfSharedTests: XCTestCase {
     defer { TopShelfCredentials.delete(probe) }
     XCTAssertTrue(TopShelfCredentials.save("local-signing-probe", sessionID: probe))
     XCTAssertEqual(TopShelfCredentials.read(probe), "local-signing-probe")
+  }
+
+  func testMoviePilotPathBoundariesUseRawPathSegments() throws {
+    let base = "https://mp.example.com/mp"
+    XCTAssertTrue(isMoviePilotAPIPath(try XCTUnwrap(URL(string: "\(base)/api/v1/x")), baseURL: base))
+    XCTAssertTrue(
+      isMoviePilotAPIPath(try XCTUnwrap(URL(string: "\(base)/%61pi/v1/x")), baseURL: base))
+    // `%2F` 是保留字符，不是路径分隔符：不能让编码斜杠把请求算进 /api/v1/。
+    XCTAssertFalse(
+      isMoviePilotAPIPath(try XCTUnwrap(URL(string: "\(base)/api%2Fv1/x")), baseURL: base))
+    // URL.path 会去掉尾斜杠；尾部空段不算 API 内容，/api/v1 和 /api/v1/ 都不能作为边界。
+    XCTAssertFalse(
+      isMoviePilotAPIPath(try XCTUnwrap(URL(string: "\(base)/api/v1")), baseURL: base))
+    XCTAssertFalse(
+      isMoviePilotAPIPath(try XCTUnwrap(URL(string: "\(base)/api/v1/")), baseURL: base))
+    XCTAssertTrue(
+      isMoviePilotAPIPath(try XCTUnwrap(URL(string: "\(base)/api/v1/x/")), baseURL: base))
+    // 原始分段在 /api/v1/ 内，但反代先解码再规范化后会走出父目录：必须拒绝。
+    XCTAssertFalse(
+      isMoviePilotAPIPath(
+        try XCTUnwrap(URL(string: "\(base)/api/v1/foo%2F..%2F..%2Fsecret")), baseURL: base))
+
+    XCTAssertTrue(
+      isProtectedMoviePilotImageURL(
+        try XCTUnwrap(URL(string: "\(base)/api/v1/system/img/0")), baseURL: base))
+    XCTAssertTrue(
+      isProtectedMoviePilotImageURL(
+        try XCTUnwrap(URL(string: "\(base)/api/v1/system/cache/image")), baseURL: base))
+    // URL.path 去掉尾斜杠后仍匹配缓存图片地址；/img/ 没有索引仍不算受保护。
+    XCTAssertTrue(
+      isProtectedMoviePilotImageURL(
+        try XCTUnwrap(URL(string: "\(base)/api/v1/system/cache/image/")), baseURL: base))
+    XCTAssertTrue(
+      isProtectedMoviePilotImageURL(
+        try XCTUnwrap(URL(string: "\(base)/api/v1/system/img/0/")), baseURL: base))
+    XCTAssertFalse(
+      isProtectedMoviePilotImageURL(
+        try XCTUnwrap(URL(string: "\(base)/api/v1/system/img/")), baseURL: base))
+    XCTAssertFalse(
+      isProtectedMoviePilotImageURL(
+        try XCTUnwrap(URL(string: "\(base)/api%2Fv1/system/img/0")), baseURL: base))
+    XCTAssertFalse(
+      isProtectedMoviePilotImageURL(
+        try XCTUnwrap(URL(string: "\(base)/api/v1/system/img%2F..%2Fcache%2Fimage")),
+        baseURL: base))
   }
 
   func testResignedGroupIsUsedByBothContainerAndKeychainFromExecutableMetadata() throws {

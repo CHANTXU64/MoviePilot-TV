@@ -11,12 +11,15 @@ class StatusViewModel: ObservableObject {
   @Published var storage: Storage?
   @Published var downloader: DownloaderInfo?
   @Published private(set) var hasCompletedInitialLoad = false
+  @Published private(set) var refreshFailureReason: String?
 
   private let apiService: APIService
 
-  init(apiService: APIService = .shared) {
+  init(apiService: APIService) {
     self.apiService = apiService
   }
+
+  var accessPolicy: AccessPolicy { apiService.accessPolicy }
 
   var canRequestSuperUserEndpoints: Bool {
     apiService.canRequestSuperUserEndpoints
@@ -31,6 +34,7 @@ class StatusViewModel: ObservableObject {
       statistic = nil
       storage = nil
       downloader = nil
+      refreshFailureReason = nil
       hasCompletedInitialLoad = true
       return
     }
@@ -50,6 +54,7 @@ class StatusViewModel: ObservableObject {
       statistic = values.0
       storage = values.1
       downloader = values.2
+      refreshFailureReason = nil
       hasCompletedInitialLoad = true
     } catch is CancellationError {
       return
@@ -59,6 +64,7 @@ class StatusViewModel: ObservableObject {
         apiService.canRequestSuperUserEndpoints
       else { return }
       hasCompletedInitialLoad = true
+      refreshFailureReason = APIError.readFailureReason(error, retry: "正在自动重试")
       Logger.error("Error fetching dashboard data: \(error)")
     }
   }

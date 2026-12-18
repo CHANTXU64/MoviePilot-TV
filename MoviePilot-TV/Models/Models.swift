@@ -16,8 +16,10 @@ extension Notification.Name {
   static let episodeTrialDidBecomeReady = Notification.Name("episodeTrialDidBecomeReady")
   /// 会话登出通知（主动登出或自动重连失败后发送，用于清理会话相关缓存）
   static let sessionDidLogout = Notification.Name("sessionDidLogout")
-  /// 同一会话反复遇到无法明确归类的认证挑战，提示用户前往设置手动刷新凭据
+  /// 同一会话反复遇到无法明确归类的认证挑战，提示用户下次操作时会自动重试
   static let authenticationNeedsAttention = Notification.Name("authenticationNeedsAttention")
+  /// 自动恢复会话被服务器跳转拦截、已停止重试，提示用户检查服务器地址或反向代理，修好后下次操作会自动重试
+  static let sessionRecoveryBlocked = Notification.Name("sessionRecoveryBlocked")
   /// 分页连续失败达到上限，交由全局通知提示用户自行重试
   static let paginatorDidReachErrorLimit = Notification.Name("paginatorDidReachErrorLimit")
   /// 当前服务器和用户的默认搜索来源或站点发生变化
@@ -233,9 +235,9 @@ nonisolated struct TmdbSeason: Codable, Identifiable, Hashable {
   let vote_average: Double?
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
-  @MainActor var imageURLs: ImageURLs {
+  @MainActor func imageURLs(using apiService: APIService) -> ImageURLs {
     ImageURLs(
-      poster: APIService.shared.getSeasonPosterURL(
+      poster: apiService.getSeasonPosterURL(
         posterPath: poster_path,
         mediaPosterPath: nil
       )
@@ -640,11 +642,11 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   let isCollection: Bool
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
-  @MainActor var imageURLs: ImageURLs {
+  @MainActor func imageURLs(using apiService: APIService) -> ImageURLs {
     ImageURLs(
-      poster: APIService.shared.getPosterImageUrl(posterPath: poster_path),
-      posterFallback: APIService.shared.getPosterImageUrlOriginal(posterPath: poster_path),
-      backdrop: APIService.shared.getBackdropImageUrl(backdropPath: backdrop_path)
+      poster: apiService.getPosterImageUrl(posterPath: poster_path),
+      posterFallback: apiService.getPosterImageUrlOriginal(posterPath: poster_path),
+      backdrop: apiService.getBackdropImageUrl(backdropPath: backdrop_path)
     )
   }
 
@@ -1119,8 +1121,8 @@ nonisolated struct DownloadingMediaInfo: Codable, Equatable {
   let season: String?
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
-  @MainActor var imageURLs: ImageURLs {
-    ImageURLs(image: APIService.shared.getBackdropImageUrl(backdropPath: image))
+  @MainActor func imageURLs(using apiService: APIService) -> ImageURLs {
+    ImageURLs(image: apiService.getBackdropImageUrl(backdropPath: image))
   }
 
   enum CodingKeys: String, CodingKey {
@@ -1509,14 +1511,6 @@ nonisolated struct MediaServerConf: Decodable, Equatable, Sendable {
   }
 
   var isEnabled: Bool { enabled?.value ?? false }
-
-  /// 已启用、类型支持应用内播放（见 `MediaServerAdapters`）且有密钥和至少一个地址，才能在应用内播放。
-  var supportsInAppPlayback: Bool {
-    guard isEnabled, MediaServerAdapters.supportsInAppPlayback(type: type), let config, config.apiKey != nil else {
-      return false
-    }
-    return !config.candidateBaseURLs.isEmpty
-  }
 }
 
 /// 媒体服务器类型（采用结构体模拟枚举，以保证向后兼容性）
@@ -1565,9 +1559,9 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
   /// `cardPosterPixelWidth` 只给卡片用；详情入口拿同一个 URL 当全屏背景兜底，不传，保持原图。
-  @MainActor func imageURLs(cardPosterPixelWidth: Int? = nil) -> ImageURLs {
+  @MainActor func imageURLs(cardPosterPixelWidth: Int? = nil, using apiService: APIService) -> ImageURLs {
     ImageURLs(
-      image: APIService.shared.getMediaServerPosterImageURL(
+      image: apiService.getMediaServerPosterImageURL(
         image: image, useCookies: use_cookies?.value,
         cardPosterPixelWidth: cardPosterPixelWidth))
   }
@@ -1916,8 +1910,8 @@ nonisolated struct Subscribe: Decodable, Identifiable, Hashable {
   var media_category_id: String?
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
-  @MainActor var imageURLs: ImageURLs {
-    ImageURLs(poster: APIService.shared.getSubscribePosterImageUrl(poster: poster))
+  @MainActor func imageURLs(using apiService: APIService) -> ImageURLs {
+    ImageURLs(poster: apiService.getSubscribePosterImageUrl(poster: poster))
   }
 
   enum CodingKeys: String, CodingKey {
@@ -2207,6 +2201,16 @@ struct AddDownloadRequest: Codable {
   let anilistid: Int?
   let media_source: String?
   let media_id: String?
+  /// 用户已确认「无法识别也继续下载」时为 true。其余情况保持 nil，合成的编码器会整个省略
+  /// 这个键，旧版本后端和 v2 协议收到的请求体与改动前一致。
+  var allow_unrecognized: Bool? = nil
+
+  /// 确认后重发：其余字段原样保留，只补 `allow_unrecognized`。
+  func allowingUnrecognizedMedia() -> AddDownloadRequest {
+    var copy = self
+    copy.allow_unrecognized = true
+    return copy
+  }
 }
 
 /// 演职人员模型
@@ -2255,9 +2259,9 @@ nonisolated struct Person: Codable, Identifiable, Hashable {
   let id: String
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
-  @MainActor var imageURLs: ImageURLs {
+  @MainActor func imageURLs(using apiService: APIService) -> ImageURLs {
     ImageURLs(
-      profile: APIService.shared.getPersonImageURL(
+      profile: apiService.getPersonImageURL(
         source: source,
         profilePath: profile_path,
         avatar: avatar,
@@ -2266,15 +2270,11 @@ nonisolated struct Person: Codable, Identifiable, Hashable {
     )
   }
 
-  /// 最终**可渲染**头像判定，与卡片实际使用的 `imageURLs.profile` 同源。
-  ///
-  /// F-051 / F-055：头像判定此前有两套实现 —— 排序看「任意原始字段存在」
-  /// （`profile_path`/`avatar`/`images` 任一非空），搜索准入看 TMDB 专属 `profile_path`，
-  /// 而卡片渲染只看 `imageURLs.profile`。三者对同一 Person 可能得出不同结论
-  /// （TMDB 空 `images`、豆瓣默认头像、Bangumi 仅 `large`），于是出现「有头像的人排到无头像人后面」
-  /// 与「有头像的人被排除出最佳结果」。这里收敛为单一事实来源。
-  @MainActor var hasUsableProfileImage: Bool {
-    imageURLs.profile != nil
+  /// 人物排序、搜索准入和卡片渲染共用最终头像 URL。仅检查字段是否存在会误收
+  /// TMDB 的空 `images`、豆瓣默认头像或只有 `large` 的 Bangumi 图片。
+  /// 只认 `profile_path` 又会把其他来源实际能显示头像的人排到后面，甚至从最佳结果中排除。
+  @MainActor func hasUsableProfileImage(using apiService: APIService) -> Bool {
+    imageURLs(using: apiService).profile != nil
   }
 
   enum CodingKeys: String, CodingKey {
@@ -2640,7 +2640,7 @@ struct GlobalSettings: Codable {
   var BACKEND_DEV: Bool?
   /// ⚠️ **注意：请勿直接使用此值！**
   /// 由于 tvOS 17.x 及更早版本存在 WEBP 图片解码的兼容性问题，
-  /// 关于图片缓存是否真实启用，应始终通过 `APIService.shared.useImageCache` 获取。
+  /// 图片缓存是否启用以所属客户端的 `useImageCache` 为准。
   /// 该属性已集成了版本判断逻辑，可确保在旧版系统上自动禁用缓存。
   var GLOBAL_IMAGE_CACHE: FlexibleBool?
   var RECOGNIZE_SOURCE: String?
@@ -2944,8 +2944,8 @@ nonisolated struct SubscribeShare: Codable, Identifiable, Hashable {
   let episode_group: String?
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
-  @MainActor var imageURLs: ImageURLs {
-    ImageURLs(poster: APIService.shared.getSubscribePosterImageUrl(poster: poster))
+  @MainActor func imageURLs(using apiService: APIService) -> ImageURLs {
+    ImageURLs(poster: apiService.getSubscribePosterImageUrl(poster: poster))
   }
 
   enum CodingKeys: String, CodingKey {
@@ -3540,12 +3540,12 @@ nonisolated struct CustomRule: Codable, Identifiable, Hashable {
   }
 }
 
-/// 对应 API 的返回格式：{ "data": { "value": [...] } }
-private struct LossyCustomRule: Decodable {
-  let value: CustomRule?
+/// 只容错列表内的单条旧配置，接口失败或缺少列表仍由外层解码报告。
+struct RuleListEntry<Value: Decodable>: Decodable {
+  let value: Value?
 
   init(from decoder: Decoder) throws {
-    value = try? CustomRule(from: decoder)
+    value = try? Value(from: decoder)
   }
 }
 
@@ -3558,12 +3558,16 @@ struct CustomFilterRulesResponse: Codable {
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
-    let decodedRules = try container.decodeIfPresent([LossyCustomRule].self, forKey: .value) ?? []
+    let entries = try container.decodeIfPresent([RuleListEntry<CustomRule>].self, forKey: .value) ?? []
+    value = Self.validRules(in: entries)
+  }
+
+  static func validRules(in entries: [RuleListEntry<CustomRule>]) -> [CustomRule] {
     var ids = Set<String>()
     var names = Set<String>()
 
     // 官方 Web 保存时拒绝空或重复身份；读取旧配置时静默忽略坏项。
-    value = decodedRules.compactMap(\.value).filter { rule in
+    return entries.compactMap(\.value).filter { rule in
       let id = rule.id.trimmingCharacters(in: .whitespacesAndNewlines)
       let name = rule.name.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !id.isEmpty, !name.isEmpty, !ids.contains(id), !names.contains(name) else {

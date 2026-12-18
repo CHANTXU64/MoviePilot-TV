@@ -49,13 +49,14 @@ final class ManualMediaSearchViewModel: ObservableObject {
   @Published var items: [MediaInfo] = []
   @Published var isLoading = false
   @Published private(set) var outcome: Outcome = .idle
+  private(set) var failureMessage = ""
 
   let source: MediaSearchSource
   private let apiService: APIService
   private var searchRevision = 0
   private let dismissalReleaseScheduler = PresentationReleaseScheduler()
 
-  init(source: MediaSearchSource, apiService: APIService = .shared) {
+  init(source: MediaSearchSource, apiService: APIService) {
     self.source = source
     self.apiService = apiService
   }
@@ -89,6 +90,7 @@ final class ManualMediaSearchViewModel: ObservableObject {
       guard searchRevision == revision else { return }
       Logger.error("Failed to search manual media ID: \(error)")
       // 失败不能看起来像「没有结果」，面板会显示原因和「重试」。
+      failureMessage = APIError.readFailureText(error, fallback: "搜索失败，请稍后重试。")
       outcome = .failed
     }
   }
@@ -116,7 +118,7 @@ final class ManualMediaSearchViewModel: ObservableObject {
 }
 
 struct ManualMediaSearchSheet: View {
-  @ObservedObject private var apiService = APIService.shared
+  @ObservedObject private var apiService: APIService
   @StateObject private var viewModel: ManualMediaSearchViewModel
   @State private var searchTask: Task<Void, Never>?
   /// 上一次搜索失败、正在重试：继续显示失败提示（「重试中」），不切到「正在搜索…」。
@@ -126,10 +128,12 @@ struct ManualMediaSearchSheet: View {
   let onSelect: (String, MediaInfo) -> Void
 
   init(
+    apiService: APIService,
     source: MediaSearchSource,
     onSelect: @escaping (String, MediaInfo) -> Void
   ) {
-    _viewModel = StateObject(wrappedValue: ManualMediaSearchViewModel(source: source))
+    self.apiService = apiService
+    _viewModel = StateObject(wrappedValue: ManualMediaSearchViewModel(source: source, apiService: apiService))
     self.onSelect = onSelect
   }
 
@@ -173,8 +177,8 @@ struct ManualMediaSearchSheet: View {
                   BestResultCard(
                     title: item.title ?? "",
                     type: item.displayTypeText,
-                    posterUrl: item.imageURLs.poster,
-                    posterFallbackUrl: item.imageURLs.posterFallback,
+                    posterUrl: item.imageURLs(using: apiService).poster,
+                    posterFallbackUrl: item.imageURLs(using: apiService).posterFallback,
                     subtitle: BestResultCard.mediaSubtitle(for: item)
                   ) {
                     onSelect(mediaId, item)
@@ -214,7 +218,7 @@ struct ManualMediaSearchSheet: View {
     VStack(spacing: 0) {
       // 重试期间保留提示和「重试」（显示「重试中」）；成功后焦点回到「搜索」。
       SheetRetryingMessage(
-        message: viewModel.outcome == .failed ? "搜索失败，请稍后重试。" : nil,
+        message: viewModel.outcome == .failed ? viewModel.failureMessage : nil,
         isBusy: viewModel.isLoading,
         retry: startSearch,
         spacingEdges: [], spacing: 0
@@ -247,6 +251,7 @@ struct ManualMediaSearchSheet: View {
 
 /// 手动填写所选来源的媒体 ID；放大镜按标题查询后回填。整理、添加下载与字幕下载共用。
 struct ManualMediaIdField: View {
+  @EnvironmentObject private var apiService: APIService
   let source: MediaSearchSource
   var sourceTitle: String? = nil
   /// 放在设置面板里时用整行输入框，项名在框内；格式错误由面板统一提示。
@@ -285,7 +290,7 @@ struct ManualMediaIdField: View {
       }
     }
     .sheet(isPresented: $showMediaSearch) {
-      ManualMediaSearchSheet(source: source) { mediaId, media in
+      ManualMediaSearchSheet(apiService: apiService, source: source) { mediaId, media in
         showMediaSearch = false
         onSelect(mediaId, media)
       }

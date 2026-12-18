@@ -35,6 +35,8 @@ final class EpisodeTrialRuleViewModel: ObservableObject {
 
   private let service: EpisodeTrialService
   private let apiService: APIService
+  /// 打开草稿时试看分区是否已就绪；未打开前生成的默认草稿不得在后续原地核实后覆盖原规则。
+  private let loadedFromOpenPartition: Bool
 
   init(service: EpisodeTrialService, apiService: APIService) {
     var draft = Subscribe(id: nil, name: "试看规则", type: "电视剧")
@@ -42,6 +44,7 @@ final class EpisodeTrialRuleViewModel: ObservableObject {
     self.draft = draft
     self.service = service
     self.apiService = apiService
+    self.loadedFromOpenPartition = service.isPartitionOpen
   }
 
   /// 读取站点、下载器、目录和规则组作为可选值。失败时已保存的值照样保留，可以重试。打开设置页本身不写服务器。
@@ -73,7 +76,7 @@ final class EpisodeTrialRuleViewModel: ObservableObject {
     } catch {
       guard apiService.isSessionUnchanged(from: session) else { return }
       Logger.error("加载试看规则选项失败: \(error)")
-      loadErrorMessage = "试看订阅规则的选项没有加载完整，请重试。"
+      loadErrorMessage = APIError.readFailureText(error, fallback: "试看订阅规则的选项没有加载完整，请重试。")
     }
   }
 
@@ -105,9 +108,13 @@ final class EpisodeTrialRuleViewModel: ObservableObject {
     draft.filter_groups?.contains { $0 != EpisodeTrialFilterProvisioning.groupName } == true
   }
 
-  /// 返回是否已保存。服务随账号拆除后不会写入，避免存到另一个账号下。
+  /// 返回是否已保存。未加载原规则或服务随账号拆除后不会写入，避免默认草稿覆盖原规则或存到另一个账号下。
   func save() -> Bool {
     saveErrorMessage = nil
+    guard loadedFromOpenPartition else {
+      saveErrorMessage = "试看订阅规则没有保存，请关闭后重新打开。"
+      return false
+    }
     do {
       try service.saveRule(EpisodeTrialRule(settingsOf: draft))
       return true

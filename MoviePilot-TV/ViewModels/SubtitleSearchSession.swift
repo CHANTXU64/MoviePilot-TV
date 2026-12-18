@@ -29,7 +29,7 @@ final class SubtitleSearchSession: ObservableObject, PageImageStackObserver {
 
   init(
     request: SubtitleSearchRequest,
-    apiService: APIService = .shared,
+    apiService: APIService,
     doneCloseDelayNanoseconds: UInt64 = 1_500_000_000
   ) {
     self.request = request
@@ -147,7 +147,7 @@ final class SubtitleSearchSession: ObservableObject, PageImageStackObserver {
   }
 
   private var isSessionValid: Bool {
-    apiService.isSessionUnchanged(from: session) && apiService.canAccess(.search)
+    apiService.isSessionUnchanged(from: session) && apiService.accessPolicy.canSearchResources
   }
 
   private func publish(_ collector: SubtitleSearchCollector) {
@@ -164,7 +164,7 @@ final class SubtitleSearchSession: ObservableObject, PageImageStackObserver {
   /// 服务端已交付非空最终列表时，后续错误不撤销它；空的最终列表仍按失败处理，允许重试。
   private func finish(_ collector: SubtitleSearchCollector, failure: Error) {
     guard collector.finalApplied, !collector.publishedItems.isEmpty else {
-      state = .failed(failure.localizedDescription)
+      state = .failed(APIError.readFailureText(failure))
       return
     }
     Logger.error("字幕搜索在最终列表后失败: \(failure.localizedDescription)")
@@ -181,6 +181,7 @@ final class SubtitleSearchSession: ObservableObject, PageImageStackObserver {
     resultsAreFinal = false
     receivedCount = 0
     // 每次发布才短暂取得 owner，网络等待不能让页面和任务互相持有。
+    // 开流失败允许触发重登（与普通请求同一条恢复）；会话变化后 runs 校验会终止本次收集。
     networkTask = Task { [weak self, apiService, request, runs, doneCloseDelayNanoseconds] in
       guard runs.isCurrent(run) else { return }
       var collector = SubtitleSearchCollector()
@@ -211,11 +212,19 @@ final class SubtitleSearchSession: ObservableObject, PageImageStackObserver {
         self?.state = .completed
       } catch is CancellationError {
         if runs.isCurrent(run) { self?.state = .interrupted }
+      } catch let failure as AuthenticationRecoveryFailure {
+        // 认证恢复没完成：这一轮字幕搜索到此结束，不再降级重搜。
+        guard runs.isCurrent(run) else { return }
+        self?.finish(collector, failure: failure)
       } catch let failure as SubtitleSearchFailure {
         guard runs.isCurrent(run) else { return }
         self?.finish(collector, failure: failure)
       } catch {
         guard runs.isCurrent(run) else { return }
+        guard SearchRunGate.allowsFallback(after: error) else {
+          self?.finish(collector, failure: error)
+          return
+        }
         Logger.error("字幕搜索流中断，改用普通请求: \(error.localizedDescription)")
         do {
           let items = try await apiService.searchSubtitles(request)

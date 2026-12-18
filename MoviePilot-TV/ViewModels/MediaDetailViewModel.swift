@@ -276,7 +276,7 @@ class MediaDetailViewModel: ObservableObject {
   init(
     detail: MediaInfo,
     routeMedia: MediaInfo? = nil,
-    apiService: APIService = .shared,
+    apiService: APIService,
     doubanLookups: (any DoubanDiscussionLookups)? = nil,
     libraryItemHint: MediaServerItemRef? = nil,
     libraryJumpSnapshot: LibraryJumpSnapshot? = nil,
@@ -301,7 +301,7 @@ class MediaDetailViewModel: ObservableObject {
 
     // 预加载命中时容器首帧即揭示内容，这里同步安装背景避免首帧灰底；
     // 网络加载路径随后由 applyFullDetail 以动画升级为完整详情背景。
-    let initialBackground = detail.imageURLs.backgroundTarget
+    let initialBackground = detail.imageURLs(using: apiService).backgroundTarget
     self.backgroundUrl = initialBackground.url
     self.isUsingPosterAsBackdrop = initialBackground.isPoster
 
@@ -310,6 +310,7 @@ class MediaDetailViewModel: ObservableObject {
     // applyFullDetail 会更新 box.value，让闭包读取完整数据。
     var recommendSeenKeys = Set<String>()
     self.recommendPaginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService, box] page in
         try await apiService.fetchMediaRecommendations(detail: box.value, page: page)
@@ -322,9 +323,8 @@ class MediaDetailViewModel: ObservableObject {
         }
         return false
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { item in
-        [item.imageURLs.poster].compactMap(\.self)
+      imageWarmURLsProvider: { [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap(\.self)
       },
       onReset: { @MainActor in
         recommendSeenKeys.removeAll()
@@ -334,6 +334,7 @@ class MediaDetailViewModel: ObservableObject {
     // --- Paginator for Similar Media ---
     var similarSeenKeys = Set<String>()
     self.similarPaginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService, box] page in
         try await apiService.fetchMediaSimilar(detail: box.value, page: page)
@@ -346,9 +347,8 @@ class MediaDetailViewModel: ObservableObject {
         }
         return false
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { @MainActor item in
-        [item.imageURLs.poster].compactMap { $0 }
+      imageWarmURLsProvider: { @MainActor [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap { $0 }
       },
       onReset: { @MainActor in
         similarSeenKeys.removeAll()
@@ -357,6 +357,7 @@ class MediaDetailViewModel: ObservableObject {
 
     // --- Paginator for Actors ---
     self.actorsPaginator = Paginator<Person>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService, box] page in
         try await apiService.fetchMediaActors(detail: box.value, page: page)
@@ -366,9 +367,8 @@ class MediaDetailViewModel: ObservableObject {
         items = StaffManager.mergeActors(existing: items, newBatch: newItems)
         return items.count > initialCount
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { item in
-        [item.imageURLs.profile].compactMap(\.self)
+      imageWarmURLsProvider: { [apiService] item in
+        [item.imageURLs(using: apiService).profile].compactMap(\.self)
       }
     )
 
@@ -428,7 +428,12 @@ class MediaDetailViewModel: ObservableObject {
     // 设置里的开关或后端版本变了都要重新判断播放入口。
     playbackAvailabilityObservation = Publishers.Merge(
       NotificationCenter.default.publisher(for: PlaybackPreferences.inAppPlaybackDidChangeNotification).map { _ in () },
-      apiService.$settings.map { $0?.BACKEND_VERSION }.removeDuplicates().dropFirst().map { _ in () }
+      apiService.backendVersionChanges
+        .prepend(apiService.backendVersion)
+        .map(\.readable)
+        .removeDuplicates()
+        .dropFirst()
+        .map { _ in () }
     )
     .receive(on: DispatchQueue.main)
     .sink { [weak self] in self?.inAppPlaybackAvailabilityDidChange() }
@@ -457,7 +462,7 @@ class MediaDetailViewModel: ObservableObject {
   /// 可以提供时补回入口。正在进行的上一次查询被取代。
   private func inAppPlaybackAvailabilityDidChange() {
     let isEnabled = InAppPlaybackAvailability.isEnabled(
-      backendVersion: apiService.settings?.BACKEND_VERSION, userEnabled: PlaybackPreferences.isInAppPlaybackEnabled)
+      backendVersion: apiService.backendVersion, userEnabled: PlaybackPreferences.isInAppPlaybackEnabled)
     if !isEnabled {
       episodePlayback = nil
       inAppPlaybackTarget = nil
@@ -499,6 +504,7 @@ class MediaDetailViewModel: ObservableObject {
   ) -> Paginator<DoubanDiscussionEntry> {
     var seenKeys = Set<String>()
     return Paginator<DoubanDiscussionEntry>(
+      apiService: apiService,
       threshold: DoubanDiscussionAvailability.loadMoreThreshold,
       // 豆瓣返回 total：分页器据此判到底，不再多发一次空请求；胶囊数量也读它。
       cursorFetcher: { @MainActor [apiService, sourceBox] cursor in
@@ -507,7 +513,7 @@ class MediaDetailViewModel: ObservableObject {
         // 结果来自来源条目时不受短评开关影响；只有反向识别（IMDb / 名称识别）才看开关。
         guard
           DoubanDiscussionAvailability.supports(
-            backendVersion: apiService.settings?.BACKEND_VERSION),
+            backendVersion: apiService.backendVersion),
           let source = sourceBox.value,
           source.origin == .route || SystemViewModel.shouldShowDoubanCommentsInDetail
         else { throw CancellationError() }
@@ -548,12 +554,13 @@ class MediaDetailViewModel: ObservableObject {
   ) -> Paginator<MediaInfo> {
     var seenKeys = Set<String>()
     return Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService, sourceBox, pinnedSourceBox] page in
         // 入口条件中途失效（后端版本掉回门槛下）时按「取消」处理，和短评/影评分页器一致。
         guard
           DoubanDiscussionAvailability.supports(
-            backendVersion: apiService.settings?.BACKEND_VERSION)
+            backendVersion: apiService.backendVersion)
         else { throw CancellationError() }
         // 设置关掉按「取消」处理：返回空数组会被分页器当成成功到达终页。
         // 固定条目来自来源时不看开关；来自反向识别时才看推荐开关。
@@ -570,9 +577,8 @@ class MediaDetailViewModel: ObservableObject {
         items.append(contentsOf: unique)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { @MainActor item in
-        [item.imageURLs.poster].compactMap { $0 }
+      imageWarmURLsProvider: { @MainActor [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap { $0 }
       },
       onReset: { @MainActor in
         seenKeys.removeAll()
@@ -588,6 +594,7 @@ class MediaDetailViewModel: ObservableObject {
   ) -> Paginator<MediaInfo> {
     var seenKeys = Set<String>()
     return Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService, routeOriginBox] page in
         guard let origin = routeOriginBox.value,
@@ -602,9 +609,8 @@ class MediaDetailViewModel: ObservableObject {
         items.append(contentsOf: unique)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { @MainActor item in
-        [item.imageURLs.poster].compactMap { $0 }
+      imageWarmURLsProvider: { @MainActor [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap { $0 }
       },
       onReset: { @MainActor in
         seenKeys.removeAll()
@@ -951,7 +957,7 @@ class MediaDetailViewModel: ObservableObject {
       return .ready
     }
     guard DoubanDiscussionAvailability.canLoad(
-        mediaType: detail.type, backendVersion: apiService.settings?.BACKEND_VERSION),
+        mediaType: detail.type, backendVersion: apiService.backendVersion),
       SystemViewModel.shouldShowDoubanCommentsInDetail
         || SystemViewModel.shouldShowDoubanRecommendationsInDetail
     else { return .hidden }
@@ -1033,7 +1039,7 @@ class MediaDetailViewModel: ObservableObject {
   var canLoadDoubanDiscussion: Bool {
     DoubanDiscussionAvailability.canLoad(
       mediaType: detail.type,
-      backendVersion: apiService.settings?.BACKEND_VERSION
+      backendVersion: apiService.backendVersion
     )
   }
 
@@ -1887,7 +1893,7 @@ class MediaDetailViewModel: ObservableObject {
       || !InAppPlaybackAvailability.offers(
         mediaType: fullDetail.type,
         canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-        backendVersion: apiService.settings?.BACKEND_VERSION)
+        backendVersion: apiService.backendVersion)
     {
       endPlayButtonPlaceholder()
     }
@@ -1896,7 +1902,7 @@ class MediaDetailViewModel: ObservableObject {
 
     // 从完整详情中派生演职员数据，作为 API 加载前的快速初始显示
     let directors = fullDetail.resolvedDirectors
-    uniqueDirectors = StaffManager.processCrew(persons: directors)
+    uniqueDirectors = StaffManager.processCrew(persons: directors, apiService: apiService)
     heroTopStaff = StaffManager.getTopGroupedStaff(from: directors, count: 1)
     // F-050：**先去重、再取前四**，不要反过来。
     //
@@ -1941,7 +1947,7 @@ class MediaDetailViewModel: ObservableObject {
     // ── 判断第二页首行类型 ──
     // 电视剧首行固定是 season（由 preloadTask 异步加载，在 View 层通过 onChange 监听）
     let isSeasonFirst =
-      apiService.canAccess(.subscribe) && fullDetail.type == "电视剧"
+      apiService.accessPolicy.canSubscribe && fullDetail.type == "电视剧"
 
     if isSeasonFirst {
       // season 由 preloadTask 管理，检查数据是否已实际加载完毕
@@ -2100,7 +2106,7 @@ class MediaDetailViewModel: ObservableObject {
     }
     let offersPlayback = InAppPlaybackAvailability.offers(
       mediaType: detail.type, canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-      backendVersion: apiService.settings?.BACKEND_VERSION)
+      backendVersion: apiService.backendVersion)
     let snapshot = apiService.sessionSnapshot()
     let itemRef: MediaServerItemRef?
     do {
@@ -2270,16 +2276,14 @@ class MediaDetailViewModel: ObservableObject {
   {
     let coordinator = apiService.sessionScope.playbackCoordinator
     do {
-      let servers = try await apiService.fetchCachedMediaServers()
-      guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot),
-        servers.contains(where: \.supportsInAppPlayback)
+      let catalog = try await coordinator.playbackServerCatalog()
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot), catalog.hasPlayableServer
       else { return nil }
-      if detail.type == "电视剧" { episodePlayback = EpisodePlaybackSource(libraryItem: libraryRef) }
+      if detail.type == "电视剧" { episodePlayback = EpisodePlaybackSource(libraryItem: libraryRef?.bound(in: catalog)) }
       guard let libraryRef else { return nil }
       // 入库条目可能属于不能在应用内播放的服务器，ID 也可能和别的服务器撞号：需要时在可播放的服务器上按外部编号找到它。
       let expected = LibraryItemExpectation(media: detail)
-      let target = await coordinator.locateLibraryItem(
-        libraryRef.itemID, expected: expected, in: servers, preferredServer: libraryRef.server)
+      let target = try await coordinator.locateLibraryItem(libraryRef, expected: expected, catalog: catalog)
       guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return nil }
       return .some(target)
     } catch is CancellationError {
@@ -2330,7 +2334,14 @@ class MediaDetailViewModel: ObservableObject {
   /// 每次都取消重来的话，通知比一次读取来得勤时「继续播放」一直算不完，头部「播放」也一直等着。
   /// 空闲时马上重算，同样保留刚读完的结论：通知每隔几秒来一次，不能每次都让头部「播放」重新等。
   private func reloadProgressAfterIndexChange(_ target: PlaybackTarget) {
-    if seriesProgressLoadID != nil {
+    if case .play(.seriesFile(let name, _, _, let destination, _))? = seriesPlayAction?.action,
+      !apiService.sessionScope.playbackCoordinator.isCurrentDestination(destination, on: name)
+    {
+      // 换服后旧整剧 ID 也可能撞号。只按作品外部编号重找，重读期间再次按下会等新结论。
+      episodePlayback = EpisodePlaybackSource(libraryItem: nil)
+      seriesPlayAction = nil
+      startWatchProgressLoad(target)
+    } else if seriesProgressLoadID != nil {
       seriesProgressReloadPending = true
     } else {
       startWatchProgressLoad(target, keepsDecision: seriesProgressDecided)
@@ -2395,11 +2406,24 @@ class MediaDetailViewModel: ObservableObject {
     // 这次判断里每个只读一次，和集索引共用（见 `seriesContinuation`）。
     let tmdbContext = MediaDetailEpisodeSeasons.tmdbID(for: detail) != nil ? context : nil
     var continuation: EpisodeResolver.SeriesContinuationRead?
+    var prefetched: (lists: ContinuationSeasons, reads: SeasonListReads)?
+    defer { prefetched?.reads.finish() }
     if let tmdbContext {
-      continuation = await coordinator.seriesContinuation(tmdbContext, forceRefresh: forceRefresh)
+      continuation = await coordinator.seriesContinuation(tmdbContext, forceRefresh: forceRefresh) { progress, moviePilot in
+        prefetched?.reads.finish()
+        let lists = await self.moviePilotSeasonCatalog(tmdbID: tmdbContext.tmdbID, reads: moviePilot)
+        guard isCurrent() else { return }
+        if let catalog = lists.catalog, self.episodeSeasons != catalog { self.episodeSeasons = catalog }
+        let reads = SeasonListReads(budget: Self.continuationSeasonReadLimit) { number in
+          let list = (try? await moviePilot.seasonList(EpisodeListKey(episodeGroup: nil, season: number))) ?? []
+          return list.isEmpty ? nil : SeriesContinuation.Season(number: number, episodes: MoviePilotEpisode.list(list, season: number))
+        }
+        reads.start(
+          SeriesContinuation.seasonsToReadFirst(upNext: progress.upNext, lastWatched: progress.lastWatched, known: lists.known)
+            .filter(lists.known.contains))
+        prefetched = (lists, reads)
+      }
     }
-    let lookupsTask = continuation?.lookups
-    defer { lookupsTask?.cancel() }
     let read = tmdbContext == nil ? await coordinator.seriesProgress(for: target, context: context) : continuation?.progress
     guard let progress = read, isCurrent() else { return }
     let latestSeason = progress.latestSeason.map { EpisodeRowHint(season: $0) }
@@ -2417,19 +2441,24 @@ class MediaDetailViewModel: ObservableObject {
     /// TMDB 来源的剧带着判断的依据（`judgement`）：起播时复核不过就不原样播（见 `PlaybackTarget.seriesFile`）。
     func playServerFile(
       _ file: ServerMediaItem, resumes: Bool, season: Int? = nil, episode: Int? = nil, hint: EpisodeRowHint? = nil,
-      judgement: EpisodeFileJudgement? = nil
+      judgement: EpisodeFileJudgement? = nil, matched: MoviePilotEpisode? = nil
     ) {
       let target: PlaybackTarget =
         judgement.flatMap { judgement in
-          tmdbContext.map { .seriesFile(serverName: progress.serverName, judgement: judgement, tmdbID: $0.tmdbID) }
-        } ?? .serverItem(serverName: progress.serverName, itemID: file.id)
+          tmdbContext.map {
+            .seriesFile(
+              serverName: progress.serverName, judgement: judgement, tmdbID: $0.tmdbID,
+              destination: progress.destination, episode: matched)
+          }
+        } ?? .serverItem(
+          serverName: progress.serverName, itemID: file.id, destination: progress.destination, fileOnly: true)
       publish(
         SeriesPlayAction.labeled(.play(target), resumeFile: resumes ? file : nil, season: season, episode: episode),
         hint ?? latestSeason)
     }
 
     // 详情页不是 TMDB 来源（豆瓣、Bangumi）：没有集列表可对（集列表行也不显示），按服务器的观看记录播，写服务器上的集号。
-    guard let context = tmdbContext, let moviePilot = continuation?.reads else {
+    guard let context = tmdbContext else {
       if let upNext = progress.upNext {
         let file = upNext.episode
         playServerFile(
@@ -2440,29 +2469,10 @@ class MediaDetailViewModel: ObservableObject {
       }
       return
     }
-    let lists = await moviePilotSeasonCatalog(tmdbID: context.tmdbID, reads: moviePilot)
-    guard isCurrent() else { return }
-    if let catalog = lists.catalog, episodeSeasons != catalog { episodeSeasons = catalog }
-    // 集列表按需读：先读眼下用得到的几季（和集索引同时读），每读到一季就判断一次，判断说还要别的季再补读
-    // （见 `SeriesContinuation.decide`），不等不相关的季。一次最多读 `continuationSeasonReadLimit` 季，超过的当成没读到。
-    let reads = SeasonListReads(budget: Self.continuationSeasonReadLimit) { number in
-      let list = (try? await moviePilot.seasonList(EpisodeListKey(episodeGroup: nil, season: number))) ?? []
-      return list.isEmpty ? nil : SeriesContinuation.Season(number: number, episodes: MoviePilotEpisode.list(list, season: number))
-    }
-    defer { reads.finish() }
+    guard let loaded = continuation?.lookups, let (lists, reads) = prefetched else { return }
+    // 先读眼下用得到的几季（和集索引同时读），判断需要更多再补读，不等不相关的季。
     var unread = Set(lists.known)
     let anchor = SeriesContinuation.anchorSeason(upNext: progress.upNext, lastWatched: progress.lastWatched, known: lists.known)
-    reads.start(
-      SeriesContinuation.seasonsToReadFirst(upNext: progress.upNext, lastWatched: progress.lastWatched, known: lists.known)
-        .filter(unread.contains))
-    // 读不到服务器配置时当成集索引读不到（不是服务器上没有这些集）。
-    let lookups = await withTaskCancellationHandler {
-      await lookupsTask?.value
-    } onCancel: {
-      lookupsTask?.cancel()
-    }
-    let loaded = (lookups ?? nil) ?? [.failed(server: progress.serverName, message: "没能读取媒体服务器配置")]
-    guard isCurrent() else { return }
     var choice: SeriesContinuation.Choice?
     deciding: while true {
       unread.subtract(reads.finished)
@@ -2503,7 +2513,10 @@ class MediaDetailViewModel: ObservableObject {
       } ?? context
     func queued(_ episode: MoviePilotEpisode, _ season: [MoviePilotEpisode], resumeFile: ServerMediaItem?) -> PlaybackTarget {
       var queued = QueuedEpisode(context: queueContext, episode: episode, seasonEpisodes: season)
-      if let resumeFile { queued.preferredFile = ServerFileRef(server: progress.serverName, itemID: resumeFile.id) }
+      if let resumeFile {
+        queued.preferredFile = ServerFileRef(server: progress.serverName, itemID: resumeFile.id)
+        queued.preferredDestination = progress.destination
+      }
       return .episode(queued, accepting: .consistentNumberMatches)
     }
     switch choice {
@@ -2526,7 +2539,7 @@ class MediaDetailViewModel: ObservableObject {
       // 对上了集列表里的这一集，但起播不会试这份（那一集另有确定的文件）：照常播这份，按钮写那一集的集号。
       playServerFile(
         file, resumes: resumes, season: episode.seasonNumber, episode: episode.episodeNumber, hint: hint(episode),
-        judgement: judgement(file, as: episode))
+        judgement: judgement(file, as: episode), matched: episode)
     case .playServerFile(let file, let resumes, nil):
       // 对不到集列表（认不出、集列表还没有、读不到），没有反证：照常播，按钮不写集号，不以集列表里某一集的名义播。
       playServerFile(file, resumes: resumes, judgement: judgement(file, as: nil))
@@ -2549,10 +2562,12 @@ class MediaDetailViewModel: ObservableObject {
   /// 几百个请求。剧的季数在这以内时，最坏也只是和全部读完一样。
   static let continuationSeasonReadLimit = 20
 
+  private typealias ContinuationSeasons = (known: [Int], catalogComplete: Bool, catalog: [TmdbSeason]?)
+
   /// MoviePilot 集列表（默认顺序）应有的季：季号取 MoviePilot 给的全部季（含新出的季和特别篇，和集索引用的一样），
   /// 并上详情里的季（`known`，不含一集都还没有的季）；季列表本身没读到时 `catalogComplete` 为 false。
   private func moviePilotSeasonCatalog(tmdbID: Int, reads: MoviePilotReads) async
-    -> (known: [Int], catalogComplete: Bool, catalog: [TmdbSeason]?)
+    -> ContinuationSeasons
   {
     let media = MediaInfo(
       tmdb_id: tmdbID, source: "themoviedb", media_id: String(tmdbID), title: detail.title, type: "电视剧",
@@ -2617,6 +2632,7 @@ class MediaDetailViewModel: ObservableObject {
         return nil
       }
       guard self.seriesProgressDecided else {
+        try self.apiService.sessionScope.playbackCoordinator.checkLibraryTarget(target)
         throw PlaybackError.episodeUnavailable("读不到这部剧在媒体服务器上的观看记录，没法确定接着看哪一集，请稍后再试，或在集列表里选择要播的集")
       }
       guard let action = self.seriesPlayAction else { return target }
@@ -2641,7 +2657,7 @@ class MediaDetailViewModel: ObservableObject {
 
   /// 根据媒体的海报或背景图更新详情页背景
   private func setBackground() {
-    let target = detail.imageURLs.backgroundTarget
+    let target = detail.imageURLs(using: apiService).backgroundTarget
 
     // 核心保护逻辑：只有当背景 URL 真正改变时才触发 @Published 更新。
     // 这能有效防止因为值相同但对象不同导致的 UI 重新闪烁刷新。
@@ -2670,6 +2686,9 @@ class MediaDetailViewModel: ObservableObject {
 
   /// 取消订阅状态标记
   @Published var isUnsubscribing = false
+  /// 上一次取消订阅失败的具体原因。跳转被拒绝时要让用户去改服务器地址或反向代理，
+  /// 不能只给一句通用失败提示；其余错误保持通用提示。
+  @Published private(set) var unsubscribeFailureMessage: String?
 
   /// 预加载任务引用（由 View 注入，共享识别结果和订阅状态）
   var preloadTask: MediaPreloadTask?
@@ -2705,32 +2724,32 @@ class MediaDetailViewModel: ObservableObject {
 
   struct UnsubscribeConfirmation {
     let message: String
-    let subscriptionID: Int?
-    let snapshot: APIServiceSessionSnapshot
+    let target: SubscriptionWriteTarget
+    var subscriptionID: Int { target.id }
   }
 
   /// 取消当前媒体的订阅
   @discardableResult
-  func cancelSubscription(confirmation: UnsubscribeConfirmation? = nil) async -> Bool {
-    let snapshot = confirmation?.snapshot ?? apiService.sessionSnapshot()
-    guard apiService.canAccess(.subscribe), apiService.isSessionUnchanged(from: snapshot),
+  func cancelSubscription(confirmation: UnsubscribeConfirmation) async -> Bool {
+    let snapshot = confirmation.target.snapshot
+    guard !isPopped, apiService.accessPolicy.canSubscribe, apiService.isSessionUnchanged(from: snapshot),
       !isUnsubscribing else { return false }
+    unsubscribeFailureMessage = nil
     isUnsubscribing = true
     defer { isUnsubscribing = false }
 
     let didCancel: Bool
-    if let subscriptionID = confirmation?.subscriptionID {
-      do {
-        try apiService.validateSessionSnapshot(snapshot)
-        didCancel = try await apiService.deleteSubscription(id: subscriptionID)
-      } catch is CancellationError {
-        return false
-      } catch {
-        Logger.error("[MediaDetailViewModel] 取消订阅失败: \(error)")
-        return false
-      }
-    } else {
-      didCancel = await deleteResolvedSubscription(snapshot: snapshot)
+    do {
+      guard let success = try await apiService.withVerifiedSubscription(
+        confirmation.target, isCurrent: { !isPopped }, perform: apiService.deleteSubscription
+      ) else { return false }
+      didCancel = success
+    } catch is CancellationError {
+      return false
+    } catch {
+      Logger.error("[MediaDetailViewModel] 取消订阅失败: \(error)")
+      unsubscribeFailureMessage = APIError.failureText(error, fallback: SubscriptionCancelConfirmation.failureMessage)
+      return false
     }
     guard apiService.isSessionUnchanged(from: snapshot) else { return false }
 
@@ -2751,7 +2770,7 @@ class MediaDetailViewModel: ObservableObject {
   func refreshSubscriptionStatus(forceRefresh: Bool = true) async -> Bool {
     // 页面已离场：不再刷新订阅与分季状态（保留下来的预载引用仍能摸到分季 ViewModel）。
     guard !isPopped else { return false }
-    guard apiService.canAccess(.subscribe) else {
+    guard apiService.accessPolicy.canSubscribe else {
       preloadTask?.isSubscribed = false
       return true
     }
@@ -2797,77 +2816,16 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   func prepareHeaderUnsubscribeConfirmation() async throws -> UnsubscribeConfirmation? {
+    guard apiService.accessPolicy.canSubscribe else { return nil }
     let snapshot = apiService.sessionSnapshot()
     let detail = self.detail
     let mappedTarget = preloadTask?.mappedMovieTarget(for: detail)
-    if apiService.normalizeMediaType(detail.type ?? "") == "movie" {
-      // 媒体级 DELETE 不区分电影与剧集，确认时冻结实际电影订阅记录；
-      // 来源页有映射时同时查来源与 TMDB 目标，TMDB 详情页至少查目标自身。
-      let id = try await apiService.fetchExactMovieSubscriptionID(
-        for: detail, mappedTo: mappedTarget ?? detail)
-      try apiService.validateSessionSnapshot(snapshot)
-      guard let id else { return nil }
-      return UnsubscribeConfirmation(
-        message: SubscriptionCancelConfirmation.headerMessage(for: detail),
-        subscriptionID: id,
-        snapshot: snapshot
-      )
-    }
-    if let target = mappedTarget {
-      let id = try await apiService.fetchExactMovieSubscriptionID(for: detail, mappedTo: target)
-      try apiService.validateSessionSnapshot(snapshot)
-      guard let id else { return nil }
-      return UnsubscribeConfirmation(
-        message: SubscriptionCancelConfirmation.headerMessage(for: detail),
-        subscriptionID: id,
-        snapshot: snapshot
-      )
-    }
-
+    let target = try await apiService.fetchExactMovieSubscription(
+      for: detail, mappedTo: mappedTarget ?? detail)
     try apiService.validateSessionSnapshot(snapshot)
+    guard !isPopped, let target else { return nil }
     return UnsubscribeConfirmation(
-      message: SubscriptionCancelConfirmation.headerMessage(for: detail), subscriptionID: nil,
-      snapshot: snapshot)
-  }
-
-  /// 按当前条目自己的身份找到订阅并取消：归属已确认、身份能按媒体删除时按媒体删除（不带季号），
-  /// 否则按查到的订阅编号删除。片名识别猜出的 TMDB 编号不用来找或删订阅：可能是同名的另一部。
-  private func deleteResolvedSubscription(snapshot: APIServiceSessionSnapshot) async -> Bool {
-    guard apiService.canAccess(.subscribe) else { return false }
-    do {
-      guard apiService.isSessionUnchanged(from: snapshot) else { return false }
-      guard
-        let subscription = try await apiService.fetchSubscriptionLookup(
-          media: detail,
-          includeVideoMetadataFallback: false
-        )
-      else {
-        return false
-      }
-      guard apiService.isSessionUnchanged(from: snapshot) else { return false }
-      if canDeleteByMediaId(subscription.mediaId),
-        subscription.isResolvedMediaId || detail.apiMediaId?.hasPrefix("tmdb:") == true
-      {
-        return try await apiService.deleteSubscriptionResult(
-          mediaId: subscription.mediaId,
-          season: nil
-        ).success
-      }
-      return try await apiService.deleteSubscription(id: subscription.id)
-    } catch is CancellationError {
-      return false
-    } catch APIError.backendVersionUnavailable {
-      // 该删的是媒体级目标，不改用订阅编号删；等版本读到后再取消。
-      Logger.error("[MediaDetailViewModel] 取消订阅失败: 后端版本未知，不按媒体删除")
-      return false
-    } catch {
-      Logger.error("[MediaDetailViewModel] 取消订阅失败: \(error)")
-      return false
-    }
-  }
-
-  private func canDeleteByMediaId(_ mediaId: String) -> Bool {
-    !mediaId.hasPrefix("bangumi:")
+      message: SubscriptionCancelConfirmation.headerMessage(for: detail), target: target)
   }
 }
 

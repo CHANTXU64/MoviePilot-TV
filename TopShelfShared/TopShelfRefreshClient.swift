@@ -106,6 +106,7 @@ nonisolated private struct TopShelfMediaRecord: Decodable {
 }
 
 nonisolated enum TopShelfRefreshError: Error {
+  case authenticationRejected
   case invalidResponse
   case invalidURL
 }
@@ -138,7 +139,8 @@ nonisolated struct TopShelfRefreshClient: Sendable {
 
   @concurrent
   func refresh() async throws {
-    guard let expected = try store.loadState(), let configuration = expected.refreshConfiguration,
+    guard let expected = try store.loadState(), expected.schemaVersion == TopShelfSharedState.currentSchemaVersion,
+      let configuration = expected.refreshConfiguration,
       let selection = expected.selection, expected.activeSessionID == configuration.sessionID,
       let token = readToken(configuration.sessionID)
     else { return }
@@ -238,6 +240,9 @@ nonisolated struct TopShelfRefreshClient: Sendable {
             backgroundIsPoster: chosen.isPoster))
       } catch is CancellationError { throw CancellationError() } catch {
         try Task.checkCancellation()
+        // 扩展只持有这批共享凭据，任一受保护请求被拒都保留上一批快照。
+        if case TopShelfImageError.authenticationRejected = error { return }
+        if case TopShelfRefreshError.authenticationRejected = error { return }
         continue
       }
     }
@@ -319,8 +324,9 @@ nonisolated struct TopShelfRefreshClient: Sendable {
         for: request,
         delegate: TopShelfAPIRedirectDelegate(
           baseURL: configuration.baseURL, token: token, cookieVault: cookieVault))
-      guard let response = response as? HTTPURLResponse, (200...299).contains(response.statusCode)
-      else { throw TopShelfRefreshError.invalidResponse }
+      guard let response = response as? HTTPURLResponse else { throw TopShelfRefreshError.invalidResponse }
+      if [401, 403].contains(response.statusCode) { throw TopShelfRefreshError.authenticationRejected }
+      guard (200...299).contains(response.statusCode) else { throw TopShelfRefreshError.invalidResponse }
       if let responseURL = response.url,
         isMoviePilotAPIURL(responseURL, baseURL: configuration.baseURL)
       {
@@ -342,7 +348,7 @@ nonisolated struct TopShelfRefreshClient: Sendable {
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue(cookieVault.cookieHeader(for: url), forHTTPHeaderField: "Cookie")
       }
-      let delegate = TopShelfImageRedirectDelegate(
+      let delegate = ImageRedirectDelegate(
         startedProtected: isProtected, baseURL: configuration.baseURL,
         token: token, cookieHeader: { [cookieVault] in cookieVault.cookieHeader(for: $0) })
       return try await TopShelfImageLoader.downloadTopShelfImage(
@@ -364,6 +370,7 @@ nonisolated struct TopShelfRefreshClient: Sendable {
           return (try await image(candidate.url), candidate)
         } catch is CancellationError { throw CancellationError() } catch {
           try Task.checkCancellation()
+          if case TopShelfImageError.authenticationRejected = error { throw error }
           lastError = error
         }
       }
@@ -379,6 +386,7 @@ nonisolated private final class TopShelfAPIRedirectDelegate: NSObject, URLSessio
   private let baseURL: String
   private let token: String
   private let cookieVault: ResourceCookieVault
+  private let redirectLimit = APIRedirectLimit()
 
   init(baseURL: String, token: String, cookieVault: ResourceCookieVault) {
     self.baseURL = baseURL
@@ -391,7 +399,11 @@ nonisolated private final class TopShelfAPIRedirectDelegate: NSObject, URLSessio
     willPerformHTTPRedirection response: HTTPURLResponse,
     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
   ) {
-    guard let destination = request.url, isMoviePilotAPIURL(destination, baseURL: baseURL) else {
+    // 货架只发起读取，只跟随原端点的地址规范化，不能转到带副作用的 GET。
+    guard redirectLimit.claim(), let original = task.originalRequest?.url, let destination = request.url,
+      isMoviePilotAPIURL(destination, baseURL: baseURL),
+      isAPIAddressNormalization(from: original, to: destination)
+    else {
       completionHandler(nil)
       return
     }

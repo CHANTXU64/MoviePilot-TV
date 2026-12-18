@@ -141,9 +141,9 @@ nonisolated struct BaseItemDto: Identifiable {
   /// 选集列表、上一集和下一集里的一集：信息来自集列表，缺的项用服务器条目的。剧照地址按当前的图片设置生成
   /// （开了图片缓存时走 MoviePilot 的图片代理，要带会话加载，见 `PosterImage`）。
   @MainActor
-  static func playback(_ item: ServerMediaItem, episode: QueuedEpisode) -> BaseItemDto {
+  static func playback(_ item: ServerMediaItem, episode: QueuedEpisode, api: APIService) -> BaseItemDto {
     BaseItemDto(
-      item: item, metadata: PlaybackMetadataLookup.metadata(for: episode).filling(item.metadata), episode: episode)
+      item: item, metadata: PlaybackMetadataLookup.metadata(for: episode, api: api).filling(item.metadata), episode: episode)
   }
 
   /// `yyyy-MM-dd` 开头的日期（服务器的带时间，只取日期部分），按本地日历的那一天。
@@ -350,6 +350,8 @@ nonisolated struct ChapterInfo: Hashable {
   var startPositionTicks: Int?
   var imageURL: URL?
 
+  var discChapterID: Int?
+
   init(name: String?, startPositionTicks: Int?, imageURL: URL? = nil) {
     self.name = name
     self.startPositionTicks = startPositionTicks
@@ -360,6 +362,7 @@ nonisolated struct ChapterInfo: Hashable {
     self.init(
       name: chapter.name, startPositionTicks: BaseItemDto.ticks(seconds: chapter.startSeconds),
       imageURL: chapter.imageURL)
+    discChapterID = chapter.discChapterID
   }
 
   /// 与 Swiftfin `fullChapterInfo(using:)` 相同：按起点排序，附上章节图。没有截图的章节卡片显示 `placeholderSymbol`。
@@ -598,9 +601,11 @@ final class UserSession {
     guard let session, let queue = session.episodeQueue, let context = session.episode?.context,
       let season = Self.season(fromQueueSeasonID: seasonID)
     else { return [] }
-    return try await queue.playableEpisodes(inSeason: season, from: session.playback).map {
-      BaseItemDto.playback(
-        $0.item, episode: QueuedEpisode(context: context, episode: $0.episode, seasonEpisodes: $0.seasonEpisodes))
+    return try await session.scope.withAPI { api in
+      try await queue.playableEpisodes(inSeason: season, from: session.playback).map {
+        let episode = QueuedEpisode(context: context, episode: $0.episode, seasonEpisodes: $0.seasonEpisodes)
+        return BaseItemDto.playback($0.item, episode: episode, api: api)
+      }
     }
   }
 
@@ -614,11 +619,10 @@ final class UserSession {
     else { return .none }
     switch try await queue.adjacentEpisode(direction, from: session.playback, refresh: refresh) {
     case .play(let entry, let skippedMissing):
-      return .episode(
-        BaseItemDto.playback(
-          entry.item,
-          episode: QueuedEpisode(context: context, episode: entry.episode, seasonEpisodes: entry.seasonEpisodes)),
-        skippedMissing: skippedMissing)
+      return try await session.scope.withAPI { api in
+        let episode = QueuedEpisode(context: context, episode: entry.episode, seasonEpisodes: entry.seasonEpisodes)
+        return .episode(BaseItemDto.playback(entry.item, episode: episode, api: api), skippedMissing: skippedMissing)
+      }
     case .stop(let reason):
       return .unavailable(reason)
     case .missing:

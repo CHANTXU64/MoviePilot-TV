@@ -13,40 +13,63 @@ class SiteFilterViewModel: ObservableObject {
 
   /// nil 跟随各自的默认设置；空集合显式选择全部站点；非空集合由两种搜索共用。
   @Published var selectedSites: Set<Int>? = nil
-  @Published var availableSites: [Site] = []
+  // 同一作用域内刷新时继续使用上次的列表。换账号、撤权或版本改变来源后不再沿用。
+  @Published private var loaded: (scope: SearchSiteScope, source: AccessPolicy.SearchSiteSource, namespace: String)?
+  var siteScope: SearchSiteScope {
+    get {
+      guard let loaded, loaded.namespace == apiService.session.imageNamespace,
+        loaded.source == apiService.accessPolicy.searchSiteSource else { return .unavailable }
+      return loaded.scope.limited(to: apiService.session)
+    }
+    set { loaded = (newValue, apiService.accessPolicy.searchSiteSource, apiService.session.imageNamespace) }
+  }
+  var availableSites: [Site] { siteScope.sites }
+  var hasLoadedSites: Bool { siteScope.range != .unavailable }
+  // 只统计等待者来显示加载状态，重入者也必须能接收结果。请求的合并与取消由会话缓存处理。
+  private var siteWaiters = 0
   @Published private(set) var isLoadingSites = false
   @Published private(set) var siteLoadError: String?
-  var hasLoadedSites = false
-  /// 降级为订阅域（/site/rss）时不能用它裁剪搜索站点选择。
-  var loadedSitesAuthoritative = false
 
   private let apiService: APIService
+  private var versionObservation: AnyCancellable?
 
-  init(apiService: APIService = .shared) {
+  init(apiService: APIService) {
     self.apiService = apiService
+    versionObservation = apiService.backendVersionChanges.sink { [weak self] _ in
+      guard let self, let loaded, loaded.source != self.apiService.accessPolicy.searchSiteSource else { return }
+      // 由可见页面观察来源变化并发起刷新，后台页面只撤下旧范围。
+      self.loaded = nil
+    }
   }
 
-  func loadSites() async {
-    guard apiService.canAccess(.search) else {
+  func loadSites(onSuccess: ((SearchSiteScope) -> Void)? = nil) async {
+    guard apiService.accessPolicy.canSearchResources else {
       clearLoadedSites()
       return
     }
-    guard !isLoadingSites else { return }
-    isLoadingSites = true
+    guard !Task.isCancelled else { return }
+    let snapshot = apiService.sessionSnapshot()
+    siteWaiters += 1
+    if siteWaiters == 1 { isLoadingSites = true }
     siteLoadError = nil
-    defer { isLoadingSites = false }
+    defer {
+      siteWaiters -= 1
+      if siteWaiters == 0 { isLoadingSites = false }
+    }
     do {
-      let (sites, authoritative) = try await apiService.fetchSearchableSites()
-      availableSites = sites
-      loadedSitesAuthoritative = authoritative
-      hasLoadedSites = true
+      let scope = try await apiService.fetchSearchableSites()
+      try apiService.validateSessionSnapshot(snapshot)
+      siteLoadError = nil
+      siteScope = scope
       normalizeSelectedSites()
+      onSuccess?(siteScope)
     } catch is CancellationError {
-      if !apiService.canAccess(.search) {
+      if !apiService.accessPolicy.canSearchResources {
         clearLoadedSites()
       }
     } catch {
-      siteLoadError = "站点加载失败，请重试。"
+      guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return }
+      siteLoadError = APIError.readFailureText(error, fallback: "站点加载失败，请重试。")
       Logger.error("Failed to load sites: \(error)")
     }
   }
@@ -74,50 +97,22 @@ class SiteFilterViewModel: ObservableObject {
       case .resource: SystemViewModel.currentDefaultSearchSites(apiService: apiService)
       case .subtitle: SystemViewModel.currentDefaultSubtitleSearchSites(apiService: apiService)
       }
-      sites = clipped(defaults)
+      sites = siteScope.normalized(defaults)
     }
     return siteScope.query(for: sites)
   }
 
-  private var siteScope: SearchSiteScope {
-    SearchSiteScope(sites: availableSites, authoritative: hasLoadedSites && loadedSitesAuthoritative)
-  }
-
   func normalizeSelectedSites() {
     guard let selectedSites else { return }
-    let normalized = clipped(selectedSites)
+    let normalized = siteScope.normalized(selectedSites)
     if normalized != selectedSites {
       self.selectedSites = normalized
     }
   }
 
-  private func clipped(_ sites: Set<Int>) -> Set<Int> {
-    siteScope.normalized(sites)
-  }
-
   private func clearLoadedSites() {
-    availableSites = []
+    loaded = nil
     selectedSites = nil
-    hasLoadedSites = false
-    loadedSitesAuthoritative = false
     siteLoadError = nil
-  }
-}
-
-
-/// 页面选择与无筛选控件的快捷入口使用同一站点域规则。
-struct SearchSiteScope {
-  let sites: [Site]
-  let authoritative: Bool
-
-  func normalized(_ selection: Set<Int>) -> Set<Int> {
-    authoritative ? selection.intersection(Set(sites.map(\.id))) : selection
-  }
-
-  func query(for selection: Set<Int>) -> String? {
-    if !selection.isEmpty { return selection.sorted().map(String.init).joined(separator: ",") }
-    guard authoritative else { return nil }
-    let activeIDs = sites.filter { $0.is_active?.value == true }.map(\.id).sorted()
-    return activeIDs.isEmpty ? nil : activeIDs.map(String.init).joined(separator: ",")
   }
 }

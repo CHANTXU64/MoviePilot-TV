@@ -8,7 +8,7 @@ final class EpisodeGroupCatalog {
   // 与分季模型一起释放时，避开 tvOS 18 的隔离析构回部署问题。
   nonisolated deinit {}
 
-  let uiIdentity: String
+  let owner: APIServiceSessionSnapshot
   private var loadedGroups: [EpisodeGroup]?
   var groups: [EpisodeGroup] { loadedGroups ?? [] }
   var hasOnlyDefaultOrder: Bool { loadedGroups?.allSatisfy { $0.episode_count == 0 } == true }
@@ -17,12 +17,12 @@ final class EpisodeGroupCatalog {
   private(set) var loadRequest = 0
   private(set) var seasonsByGroup: [String: [TmdbSeason]] = [:]
 
-  init(apiService: APIService = .shared) {
-    uiIdentity = apiService.uiIdentity
+  init(apiService: APIService) {
+    owner = apiService.sessionSnapshot()
   }
 
   func loadSeasons(groupID: String, apiService: APIService, forceRefresh: Bool = false) async throws {
-    guard apiService.uiIdentity == uiIdentity else { throw CancellationError() }
+    guard apiService.isSessionUnchanged(from: owner) else { throw CancellationError() }
     let snapshot = apiService.sessionSnapshot()
     let seasons = try await apiService.getGroupSeasons(groupId: groupID, forceRefresh: forceRefresh)
     try Task.checkCancellation()
@@ -46,7 +46,7 @@ final class EpisodeGroupCatalog {
   }
 
   func load(tmdbID: Int, apiService: APIService) async throws {
-    guard apiService.uiIdentity == uiIdentity else { throw CancellationError() }
+    guard apiService.isSessionUnchanged(from: owner) else { throw CancellationError() }
     let session = apiService.sessionSnapshot()
 
     func validate() throws {
@@ -58,7 +58,9 @@ final class EpisodeGroupCatalog {
       try validate()
       guard loadedGroups == nil else { return }
       do {
-        let groups = try await apiService.fetchEpisodeGroups(tmdbId: tmdbID)
+        let groups = try await SessionOperation.$isBackground.withValue(attempt > 0 || SessionOperation.isBackground) {
+          try await apiService.fetchEpisodeGroups(tmdbId: tmdbID)
+        }
         try validate()
         loadedGroups = groups
         hasLoadFailed = false
@@ -68,21 +70,13 @@ final class EpisodeGroupCatalog {
       } catch {
         try validate()
         guard loadedGroups == nil else { return }
-        guard attempt == 0, Self.canRetry(error) else {
+        guard attempt == 0, (error as? APIError)?.canRetryRead == true else {
           Logger.error("加载剧集组失败: \(type(of: error))")
           hasLoadFailed = true
           return
         }
         try await Task.sleep(for: .milliseconds(500))
       }
-    }
-  }
-
-  private static func canRetry(_ error: Error) -> Bool {
-    guard let error = error as? APIError else { return false }
-    switch error {
-    case .networkError, .gatewayStatus, .serverMessage: return true
-    default: return false
     }
   }
 }

@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// 缓存里同时表示命中和未命中；不能直接用 `MediaMapping?`，否则未命中会被当成缓存缺失。
@@ -28,18 +29,17 @@ private enum SessionCacheLifetime {
 
 /// 一次会话（服务器 + 账号 + 权限指纹）内共享的协作对象。
 ///
-/// 由 `APIService` 按 `uiIdentity` 持有：同账号刷新沿用同一个作用域，换账号或登出时整体拆除并重建。
+/// 由所属 `APIService` 持有。同账号换票沿用原作用域，换账号、有效权限变化或登出时整体拆除。
 /// 因此作用域内的对象不需要各自监听会话变化再自清，生命周期本身保证它们不跨会话存活。
 @MainActor
 final class SessionScope {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  let uiIdentity: String
   let mediaPreloader: MediaPreloader
   let imageWarmer: MPImageWarmer
   let playbackCoordinator: PlaybackCoordinator
-  let episodeTrial: EpisodeTrialService
+  private(set) var episodeTrial: EpisodeTrialService
 
   // MARK: - 短暂内存缓存 (提升二级页面和分季组件流畅度)
   /// 剧集组目录：大多数剧本来就没有，空列表也要存，但只存 1 小时。
@@ -47,7 +47,13 @@ final class SessionScope {
     ttl: SessionCacheLifetime.seasonCatalog, capacity: 20, renewsTTLOnAccess: false,
     ttlForValue: { $0.isEmpty ? SessionCacheLifetime.emptyEpisodeGroups : SessionCacheLifetime.seasonCatalog })
   /// 标准分季目录：12 小时，读取不续期。空列表可能是后端查询失败，不存、也不覆盖已有的非空值。
-  let mediaSeasonsCache = CoalescingCache<String, [TmdbSeason]>(
+  nonisolated struct SeasonQuery: Hashable, Sendable {
+    let identity: MediaIdentity
+    let title: String?
+    let year: String?
+    let season: Int?
+  }
+  let mediaSeasonsCache = CoalescingCache<SeasonQuery, [TmdbSeason]>(
     ttl: SessionCacheLifetime.seasonCatalog, capacity: 20, renewsTTLOnAccess: false,
     ttlForValue: { $0.isEmpty ? nil : SessionCacheLifetime.seasonCatalog })
   let groupSeasonsCache = CoalescingCache<String, [TmdbSeason]>(
@@ -63,6 +69,48 @@ final class SessionScope {
         ? SessionCacheLifetime.settledSeasonEpisodes : SessionCacheLifetime.liveSeasonEpisodes
     })
   let subscriptionStatusCache = CoalescingCache<String, Bool>(ttl: 120, capacity: 100)
+  /// 长按菜单核实过的订阅。只用来显示下一次操作，不能用作删除目标。
+  struct MenuSubscription: Hashable {
+    let identity: MediaIdentity
+    let type: String?
+    let season: Int?
+
+    init?(_ media: MediaInfo) {
+      guard let identity = media.identity, media.canDirectlySubscribe else { return nil }
+      self.identity = identity
+      type = media.type
+      season = media.season
+    }
+  }
+  /// 记录号关联同一条订阅的原来源和 TMDB 卡片，便于同时恢复或移除显示状态。
+  @Published var confirmedMenuSubscriptions: [MenuSubscription: Int] = [:]
+  /// 按原编号重读后还没核对通过的订阅。页面上的旧记录再次写入前仍要重读，直到核对通过。
+  var subscriptionsNeedingRecheck: Set<Int> = []
+
+  /// 从订阅列表编辑时没有卡片回调。重新核实记录后，也要恢复换票前已知的原来源卡片。
+  func restoreMenuSubscription(_ row: Subscribe, aliases: [MenuSubscription]) {
+    let media = row.navigationMediaInfo()
+    guard let id = row.id, let key = MenuSubscription(media) else { return }
+    var restored = confirmedMenuSubscriptions
+    var sources = Set<MediaIdentity>()
+    for alias in aliases + [key] where alias.type == key.type && alias.season == key.season {
+      guard restored[alias] == nil || restored[alias] == id else { continue }
+      restored[alias] = id
+      sources.insert(alias.identity)
+    }
+    mediaPreloader.markSubscribed(for: media, aliases: sources)
+    if restored != confirmedMenuSubscriptions { confirmedMenuSubscriptions = restored }
+  }
+
+  enum RemovedSubscription {
+    case record(Int)
+    case media(MediaIdentity, season: Int?)
+  }
+
+  // 每次进入页面都刷新。只合并在途的站点查询，已加载的列表由页面按来源保留。
+  let searchableSites = CoalescingCache<String, SearchSiteScope>(
+    ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil })
+
   let subscriptionSnapshotCache = CoalescingCache<String, [Subscribe]>(
     ttl: 30,
     capacity: 1,
@@ -99,13 +147,16 @@ final class SessionScope {
   /// 完整媒体详情：12 小时，读取不续期。详情请求需要登录态，只在会话内存里，换账号随作用域拆除。
   /// 每条带整份原始回包（剧集详情可达几百 KB），容量只留 32 条：够重新进入最近看过的详情，不让内存跟着浏览量涨。
   /// 最后一个等待者离开时取消在途请求：预载被 Top Shelf 的本地完整详情接管后，不再为空请求占着连接。
-  let mediaDetailCache = CoalescingCache<String, MediaInfo>(
+  nonisolated struct DetailQuery: Hashable, Sendable {
+    let identity: MediaIdentity
+    let type: String?
+  }
+  let mediaDetailCache = CoalescingCache<DetailQuery, MediaInfo>(
     ttl: SessionCacheLifetime.mediaDetail, capacity: 32, renewsTTLOnAccess: false,
     cancelsAbandonedLoads: true,
     ttlForValue: { $0.hasDisplayableDetail ? SessionCacheLifetime.mediaDetail : nil })
 
-  init(apiService: APIService, uiIdentity: String) {
-    self.uiIdentity = uiIdentity
+  init(apiService: APIService) {
     let downloadClientsCacheClock: () -> Date
     #if TESTING
       downloadClientsCacheClock = apiService.episodeTrialDownloadClientsCacheClock
@@ -123,8 +174,18 @@ final class SessionScope {
       let playback = PlaybackCoordinator(apiService: apiService)
     #endif
     playbackCoordinator = playback
-    episodeTrial = EpisodeTrialService(
-      api: apiService,
+    episodeTrial = Self.makeTrial(apiService, playback: playback)
+  }
+
+  func resetTrial(using apiService: APIService) {
+    episodeTrial.tearDown()
+    episodeTrial = Self.makeTrial(apiService, playback: playbackCoordinator)
+    episodeTrial.activate()
+  }
+
+  private static func makeTrial(_ apiService: APIService, playback: PlaybackCoordinator) -> EpisodeTrialService {
+    EpisodeTrialService(
+      api: apiService, activateImmediately: false,
       libraryScan: { [weak playback] context, scope in
         await playback?.requestLibraryScan(context: context, scope: scope)
       }
@@ -134,15 +195,62 @@ final class SessionScope {
     }
   }
 
-  /// 订阅相关 mutation 后失效：订阅状态与订阅列表快照。
-  func invalidateSubscriptionCaches() {
+  /// 开关、搜索和普通配置变更只更新接口快照。删除或改换身份时同步清除对应记录的所有菜单别名。
+  func invalidateSubscriptionCaches(removing target: RemovedSubscription? = nil) {
+    if let target, !confirmedMenuSubscriptions.isEmpty {
+      let ids: Set<Int>
+      switch target {
+      case .record(let id):
+        ids = [id]
+      case .media(let identity, let season):
+        ids = Set(confirmedMenuSubscriptions.compactMap { key, id in
+          key.identity == identity && (season == nil || season == key.season) ? id : nil
+        })
+      }
+      let kept = confirmedMenuSubscriptions.filter { !ids.contains($0.value) }
+      if kept.count != confirmedMenuSubscriptions.count { confirmedMenuSubscriptions = kept }
+    }
     subscriptionStatusCache.invalidateAll()
     subscriptionSnapshotCache.invalidateAll()
   }
 
-  /// 会话状态变化后失效作用域内全部接口缓存。
+  /// 订阅和映射决定操作目标，站点范围取决于当前凭据。换票后只重建未完成的读取。
+  func credentialChanged() {
+    searchableSites.invalidateInFlight()
+    subscriptionSnapshotCache.invalidateInFlight()
+    subscriptionStatusCache.invalidateInFlight()
+    mediaMappingCache.invalidateInFlight()
+  }
+
+  /// 站点来源、协议形状和各项能力分别决定缓存范围。只清受影响的结果，保留仍可复用的读取。
+  func backendChanged(from old: BackendVersion, to new: BackendVersion, siteSourceChanged: Bool) {
+    if siteSourceChanged { searchableSites.invalidateAll() }
+    if type(of: old.endpoints) != type(of: new.endpoints) {
+      mediaDetailCache.invalidateAll()
+      mediaSeasonsCache.invalidateAll()
+      mediaSourceCatalogCache.invalidateAll()
+      subscriptionStatusCache.invalidateAll()
+      libraryRecognitionCache.invalidateAll()
+      doubanRecognitionCache.invalidateAll()
+      tmdbArtworkCache.invalidateAll()
+    }
+    // 季集列表从支持应用内播放的版本起才返回单集 ID。
+    let episodeIDs = InAppPlaybackAvailability.minimumBackendVersion
+    if old.supportsReading(episodeIDs) != new.supportsReading(episodeIDs) {
+      tmdbEpisodesCache.invalidateAll()
+    }
+    if [APIService.sharedMediaMappingMinimumVersion, APIService.mediaMappingMatchMinimumVersion].contains(where: {
+      old.supportsReading($0) != new.supportsReading($0)
+    }) {
+      mediaMappingCache.invalidateAll()
+    }
+  }
+
+  /// 仅在会话拆除时清空全部接口缓存。
   func invalidateAllCaches() {
+    if !confirmedMenuSubscriptions.isEmpty { confirmedMenuSubscriptions.removeAll() }
     invalidateSubscriptionCaches()
+    searchableSites.invalidateAll()
     episodeGroupsCache.invalidateAll()
     mediaSeasonsCache.invalidateAll()
     groupSeasonsCache.invalidateAll()

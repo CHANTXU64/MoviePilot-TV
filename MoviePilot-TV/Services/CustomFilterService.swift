@@ -53,7 +53,7 @@ enum CustomFilterService {
       return contexts
     }
 
-    guard apiService.canRequestSuperUserEndpoints else {
+    guard apiService.accessPolicy.canReadRules else {
       return contexts
     }
 

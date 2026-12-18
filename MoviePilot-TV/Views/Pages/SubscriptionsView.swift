@@ -4,17 +4,20 @@ import SwiftUI
 /// 「订阅」Tab：电影订阅、电视剧订阅两行。按下卡片编辑订阅，长按给详情、搜索、暂停/启用、重置和取消。
 @MainActor
 struct SubscriptionsView: View {
+  @ObservedObject private var apiService: APIService
   private let isSelected: Bool
   @StateObject private var viewModel: SubscriptionsViewModel
   @Environment(\.scenePhase) private var scenePhase
 
-  @State private var selectedSubscribe: Subscribe?
-  @StateObject private var navigationCoordinator = ImageNavigationCoordinator()
+  @State private var selectedSubscribe: SubscriptionEditorRequest?
+  @StateObject private var navigationCoordinator: ImageNavigationCoordinator
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
 
-  init(isSelected: Bool = true, viewModel: SubscriptionsViewModel? = nil) {
+  init(apiService: APIService, isSelected: Bool = true) {
+    self.apiService = apiService
+    _navigationCoordinator = StateObject(wrappedValue: ImageNavigationCoordinator(apiService: apiService))
     self.isSelected = isSelected
-    _viewModel = StateObject(wrappedValue: viewModel ?? SubscriptionsViewModel())
+    _viewModel = StateObject(wrappedValue: SubscriptionsViewModel(apiService: apiService))
   }
 
   var body: some View {
@@ -28,9 +31,9 @@ struct SubscriptionsView: View {
             emptyState
           } else {
             // 刷新失败：保留旧列表并提示（成功空不算失败）
-            if viewModel.subscriptionsLoadFailed {
+            if let error = viewModel.subscriptionsLoadError {
               HStack {
-                Text("订阅加载失败，当前显示的是旧数据")
+                Text("当前显示的是旧数据。\(error)")
                   .font(.body)
                   .foregroundColor(.secondary)
                 Button("重试") {
@@ -77,13 +80,15 @@ struct SubscriptionsView: View {
         while !Task.isCancelled {
           try? await Task.sleep(nanoseconds: 10 * 1_000_000_000)
           guard !Task.isCancelled else { break }
-          await viewModel.refreshSubscriptions(forceRefresh: true)
+          await SessionOperation.$isBackground.withValue(true) {
+            await viewModel.refreshSubscriptions(forceRefresh: true)
+          }
         }
       }
       // 编辑订阅 Sheet
-      .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: APIService.shared)) { _ in selectedSubscribe = nil }
-      .sheet(item: $selectedSubscribe) { subscribe in
-        SubscribeSheet(subscribe: subscribe)
+      .onReceive(apiService.navigationResets) { _ in selectedSubscribe = nil }
+      .sheet(item: $selectedSubscribe) { selection in
+        SubscribeSheet(apiService: apiService, request: selection)
       }
       .navigationDestination(for: ImageNavigationEntry.self) { entry in
         ImageNavigationDestination(entry: entry)
@@ -106,8 +111,8 @@ struct SubscriptionsView: View {
   @ViewBuilder
   private var emptyState: some View {
     VStack(spacing: 12) {
-      if viewModel.subscriptionsLoadFailed {
-        Text("订阅加载失败，请重试")
+      if let error = viewModel.subscriptionsLoadError {
+        Text(error)
           .font(.headline)
           .foregroundColor(.secondary)
         Button("重试") {
@@ -128,7 +133,7 @@ struct SubscriptionsView: View {
   // MARK: - 动作
 
   private func presentEditSheet(for subscribe: Subscribe) {
-    selectedSubscribe = subscribe
+    selectedSubscribe = SubscriptionEditorRequest(subscribe: subscribe, origin: viewModel.subscriptionOrigin)
   }
 
   private func navigateToDetail(for subscribe: Subscribe) {
@@ -141,7 +146,7 @@ struct SubscriptionsView: View {
         subscribe.navigationMediaInfo(),
         in: navigationCoordinator,
         sourceToken: sourceToken,
-        loadingPosterURL: subscribe.imageURLs.poster,
+        loadingPosterURL: subscribe.imageURLs(using: apiService).poster,
         sourcePosterSources: posterSources
       )
     }
@@ -151,7 +156,7 @@ struct SubscriptionsView: View {
   private func navigateToSourceDetail(for subscribe: Subscribe) {
     navigationCoordinator.push(
       subscribe.navigationMediaInfo(),
-      loadingPosterURL: subscribe.imageURLs.poster,
+      loadingPosterURL: subscribe.imageURLs(using: apiService).poster,
       sourcePosterSources: MediaDetailPlaceholderImage.subscribePosterSources(for: subscribe)
     )
   }
@@ -171,6 +176,7 @@ enum SubscribeFocusID {
 // MARK: - 子视图
 
 private struct SubscribeSectionView: View {
+  @EnvironmentObject private var apiService: APIService
   private var memoryOptimization = MemoryOptimizationSettings()
   let title: String
   let items: [Subscribe]
@@ -217,7 +223,7 @@ private struct SubscribeSectionView: View {
                     items.firstIndex(where: { SubscribeFocusID.value(for: $0.id) == id })
                   },
                   cardKind: .media,
-                  usesFocusWindow: memoryOptimization.isEnabled
+                  usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
                 ),
               viewModel: viewModel,
               trials: viewModel.episodeTrials,
@@ -244,6 +250,7 @@ private struct SubscribeSectionView: View {
 }
 
 private struct SubscribeItemView: View {
+  private var apiService: APIService { viewModel.apiService }
   let item: Subscribe
   let loadsImage: Bool
   @ObservedObject var viewModel: SubscriptionsViewModel
@@ -253,7 +260,7 @@ private struct SubscribeItemView: View {
   let onViewDetail: () -> Void
   let onViewSourceDetail: () -> Void
   @EnvironmentObject private var notificationManager: NotificationManager
-  @State private var showUnsubscribeConfirm = false
+  @State private var unsubscribeTarget: Subscribe?
   @State private var showsEpisodeTrialNotice = false
   @State private var trialHolds: Set<EpisodeTrialHold>
 
@@ -274,7 +281,7 @@ private struct SubscribeItemView: View {
 
   private var sourceDetailTitle: String? {
     guard SystemViewModel.shouldDefaultOpenTMDBDetail,
-      APIService.shared.supportsTMDBRecognitionReporting
+      apiService.supportsTMDBRecognitionReporting
     else { return nil }
     return MediaDetailMenuPolicy.alternateDetailSourceTitle(
       for: item.navigationMediaInfo(), defaultOpenTMDBDetail: true)
@@ -286,7 +293,7 @@ private struct SubscribeItemView: View {
     let isCancellingTrial = trialState == .cancelling
     MediaCard(
       title: item.name,
-      posterUrl: item.imageURLs.poster,
+      posterUrl: item.imageURLs(using: apiService).poster,
       typeText: isEpisodeTrial ? "试看" : formatState(item.state),
       ratingText: nil,
       bottomLeftText: isCancellingTrial
@@ -307,18 +314,7 @@ private struct SubscribeItemView: View {
     .compositingGroup()
     .contextMenu {
       if isEpisodeTrial {
-        Button {
-          onViewDetail()
-        } label: {
-          Label("详情", systemImage: AppSymbol.details)
-        }
-        if let sourceDetailTitle {
-          Button {
-            onViewSourceDetail()
-          } label: {
-            Label(sourceDetailTitle, systemImage: AppSymbol.details)
-          }
-        }
+        detailActions
         if viewModel.canCancelEpisodeTrial, !isCancellingTrial {
           Button(role: .destructive) {
             showsEpisodeTrialNotice = true
@@ -330,20 +326,28 @@ private struct SubscribeItemView: View {
         actionMenu
       }
     }
-    .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: APIService.shared)) { _ in
-      showUnsubscribeConfirm = false
+    .onReceive(apiService.navigationResets) { _ in
+      unsubscribeTarget = nil
       showsEpisodeTrialNotice = false
     }
     .onReceive(trials.$credentials.map(EpisodeTrialHold.holds(in:)).removeDuplicates()) { holds in
       trialHolds = holds
+      if let target = unsubscribeTarget, EpisodeTrialHold.state(of: target, in: holds) != nil {
+        unsubscribeTarget = nil
+        showsEpisodeTrialNotice = true
+      }
     }
-    .alert(SubscriptionCancelConfirmation.title, isPresented: $showUnsubscribeConfirm) {
+    .alert(
+      SubscriptionCancelConfirmation.title,
+      isPresented: Binding(get: { unsubscribeTarget != nil }, set: { if !$0 { unsubscribeTarget = nil } }),
+      presenting: unsubscribeTarget
+    ) { target in
       Button("取消", role: .cancel) {}
       Button(SubscriptionCancelConfirmation.confirmButtonTitle, role: .destructive) {
-        deleteSubscribe()
+        deleteSubscribe(target)
       }
-    } message: {
-      Text(SubscriptionCancelConfirmation.message(for: item))
+    } message: { target in
+      Text(SubscriptionCancelConfirmation.message(for: target))
     }
     .episodeTrialNotice(
       isPresented: $showsEpisodeTrialNotice, context: .manage, isCancelling: isCancellingTrial,
@@ -355,10 +359,30 @@ private struct SubscribeItemView: View {
 
   private func cancelEpisodeTrial() {
     Task {
-      switch await viewModel.cancelEpisodeTrial(subscribe: item) {
-      case .done: break
-      case .pending: notificationManager.show(message: EpisodeTrialHoldNotice.cancelPending, type: .info)
-      case .failed: notificationManager.show(message: EpisodeTrialHoldNotice.cancelFailure, type: .error)
+      let outcome = await viewModel.cancelEpisodeTrial(subscribe: item)
+      if let message = outcome.failureMessage {
+        notificationManager.show(message: message, type: .error)
+      } else if outcome == .pending {
+        notificationManager.show(message: EpisodeTrialHoldNotice.cancelPending, type: .info)
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var detailActions: some View {
+    if viewModel.canViewDetails {
+      Button {
+        onViewDetail()
+      } label: {
+        Label("详情", systemImage: AppSymbol.details)
+      }
+
+      if let sourceDetailTitle {
+        Button {
+          onViewSourceDetail()
+        } label: {
+          Label(sourceDetailTitle, systemImage: AppSymbol.details)
+        }
       }
     }
   }
@@ -372,20 +396,7 @@ private struct SubscribeItemView: View {
       Label("编辑订阅", systemImage: AppSymbol.editSubscription)
     }
 
-    // 2. 详情
-    Button {
-      onViewDetail()
-    } label: {
-      Label("详情", systemImage: AppSymbol.details)
-    }
-
-    if let sourceDetailTitle {
-      Button {
-        onViewSourceDetail()
-      } label: {
-        Label(sourceDetailTitle, systemImage: AppSymbol.details)
-      }
-    }
+    detailActions
 
     // 3. 搜索订阅
     Button {
@@ -416,7 +427,7 @@ private struct SubscribeItemView: View {
 
     // 6. 取消订阅
     Button(role: .destructive) {
-      showUnsubscribeConfirm = true
+      unsubscribeTarget = item
     } label: {
       Label("取消订阅", systemImage: AppSymbol.unsubscribe)
     }
@@ -430,7 +441,7 @@ private struct SubscribeItemView: View {
           return
         }
       } catch {
-        showRequestFailure()
+        showRequestFailure(error)
       }
     }
   }
@@ -447,7 +458,7 @@ private struct SubscribeItemView: View {
           return
         }
       } catch {
-        showRequestFailure()
+        showRequestFailure(error)
       }
     }
   }
@@ -461,12 +472,12 @@ private struct SubscribeItemView: View {
           return
         }
       } catch {
-        showRequestFailure()
+        showRequestFailure(error)
       }
     }
   }
 
-  private func deleteSubscribe() {
+  private func deleteSubscribe(_ item: Subscribe) {
     Task {
       do {
         guard try await viewModel.deleteSubscribe(subscribe: item) else {
@@ -476,16 +487,14 @@ private struct SubscribeItemView: View {
       } catch is CancellationError {
         return
       } catch {
-        showUnsubscribeFailure()
+        showUnsubscribeFailure(error)
       }
     }
   }
 
-  private func showUnsubscribeFailure() {
+  private func showUnsubscribeFailure(_ error: Error? = nil) {
     notificationManager.show(
-      message: SubscriptionCancelConfirmation.failureMessage,
-      type: .error
-    )
+      message: APIError.failureText(error, fallback: SubscriptionCancelConfirmation.failureMessage), type: .error)
   }
 
   private func showActionFailure(_ action: String, detail: String?) {
@@ -496,8 +505,9 @@ private struct SubscribeItemView: View {
     )
   }
 
-  private func showRequestFailure() {
-    notificationManager.show(message: "订阅请求失败，请稍后重试。", type: .error)
+  private func showRequestFailure(_ error: Error? = nil) {
+    guard !(error is CancellationError) else { return }
+    notificationManager.show(message: APIError.failureText(error, fallback: "订阅请求失败，请稍后重试。"), type: .error)
   }
 
   // 辅助格式化函数

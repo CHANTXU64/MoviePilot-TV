@@ -215,6 +215,31 @@ class SearchViewModel: ObservableObject {
 
   // MARK: - Paginator 实例
 
+  enum UnifiedEmptyState: Equatable {
+    case noResults
+    case failed(String)
+  }
+
+  /// 分享可以补充结果，但它的失败不改变核心搜索的结论。只统计本次来源支持的分类。
+  var unifiedEmptyState: UnifiedEmptyState? {
+    guard searchType == .unified, hasSearched, !isLoading,
+      let moviePaginator, let tvPaginator,
+      moviePaginator.items.isEmpty, tvPaginator.items.isEmpty,
+      collectionPaginator?.items.isEmpty != false, personPaginator?.items.isEmpty != false,
+      subscriptionSharePaginator?.items.isEmpty != false else { return nil }
+
+    var outcomes = [moviePaginator.lastError, tvPaginator.lastError]
+    if let collectionPaginator { outcomes.append(collectionPaginator.lastError) }
+    if let personPaginator { outcomes.append(personPaginator.lastError) }
+    let errors = outcomes.compactMap { $0 }
+    guard !errors.isEmpty else { return .noResults }
+    let reason = errors.lazy.compactMap { APIError.listFailureReason($0, content: "搜索结果") }.first
+    if errors.count < outcomes.count {
+      return .failed("部分分类搜索失败。" + (reason ?? "请稍后重试。"))
+    }
+    return .failed(reason ?? "搜索失败，请稍后重试。")
+  }
+
   /// 电影搜索分页器（由 SharedMediaFetcher 代理）
   @Published private(set) var moviePaginator: Paginator<MediaInfo>?
   /// 电视剧搜索分页器（由 SharedMediaFetcher 代理）
@@ -358,7 +383,7 @@ class SearchViewModel: ObservableObject {
       // F-055：准入与实际渲染同源。原先读 TMDB 专属 `profile_path`，
       // 会把「有可渲染 avatar 但无 profile_path」的豆瓣等来源人物当成无图低质结果排除，
       // 而同一人仍会出现在下方人物行（卡片用 source-aware 判定能渲染出图）。
-      let hasNoProfileImage = !personItem.hasUsableProfileImage
+      let hasNoProfileImage = !personItem.hasUsableProfileImage(using: apiService)
       let boost = popularityBoost(source: personItem.source, popularity: pop)
 
       if !(hasNoProfileImage && maxS < 50 && pop < 1) {
@@ -473,7 +498,7 @@ class SearchViewModel: ObservableObject {
   @Published var searchProgress: Double = 0.0
   @Published var resourceErrorMessage: String?
 
-  init(apiService: APIService = .shared) {
+  init(apiService: APIService) {
     self.apiService = apiService
     self.siteFilter = SiteFilterViewModel(apiService: apiService)
     let defaultMediaSearchSource = SystemViewModel.currentDefaultMediaSearchSource(
@@ -537,7 +562,7 @@ class SearchViewModel: ObservableObject {
     case .resource:
       // 资源搜索：查询站点种子信息
       let sitesStr = siteFilter.sitesString(for: .resource)
-      if ResourceSearchQuery.supportsPaging(backendVersion: apiService.settings?.BACKEND_VERSION) {
+      if ResourceSearchQuery.supportsPaging(backendVersion: apiService.backendVersion) {
         let search = ResourceSearchSession(
           query: ResourceSearchQuery(keyword: searchQuery, sites: sitesStr), apiService: apiService)
         pagedSearch = search
@@ -556,11 +581,14 @@ class SearchViewModel: ObservableObject {
         var collectedResults = ResourceSearchResultCollector()
         // 只有收到端点认可的 done 才把结果按成功收尾发布；业务 error 与无终止 EOF 均不发布。
         var receivedDone = false
+        // API 主动抛出的取消不是任务取消，但同样没有拿到结果，收尾时不能算「已搜索」。
+        var cancelledByAPI = false
         defer {
           self.finishSearchIfCurrent(
             generation: currentSearchGeneration,
             sessionSnapshot: sessionSnapshot,
-            searchType: currentSearchType
+            searchType: currentSearchType,
+            cancelled: cancelledByAPI
           )
         }
         
@@ -643,6 +671,18 @@ class SearchViewModel: ObservableObject {
           else { return }
 
           self.resourceResults = filteredResults
+        } catch is CancellationError {
+          // 候选登录在途或会话切换引起的取消不是搜索失败：不降级重搜，交给 defer 收尾。
+          cancelledByAPI = true
+          return
+        } catch let failure as AuthenticationRecoveryFailure {
+          // 认证恢复没完成：这一轮搜索到此结束，不再降级重搜，否则会立刻再探测、再登录一次。
+          guard canPublishSearchResult(
+            generation: currentSearchGeneration,
+            sessionSnapshot: sessionSnapshot,
+            searchType: currentSearchType)
+          else { return }
+          self.resourceErrorMessage = APIError.readFailureText(failure)
         } catch {
           Logger.error("Stream Search error: \(error)")
           guard canPublishSearchResult(
@@ -651,6 +691,10 @@ class SearchViewModel: ObservableObject {
             searchType: currentSearchType)
           else { return }
 
+          guard SearchRunGate.allowsFallback(after: error) else {
+            self.resourceErrorMessage = APIError.readFailureText(error)
+            return
+          }
           do {
             var fallbackResults = try await self.apiService.searchResources(
               keyword: searchQuery,
@@ -682,6 +726,9 @@ class SearchViewModel: ObservableObject {
             else { return }
 
             self.resourceResults = fallbackResults
+          } catch is CancellationError {
+            // 降级请求期间候选登录接管：取消不是搜索失败，不写系统文案。
+            cancelledByAPI = true
           } catch {
             Logger.error("Fallback Search error: \(error)")
             guard canPublishSearchResult(
@@ -689,7 +736,7 @@ class SearchViewModel: ObservableObject {
               sessionSnapshot: sessionSnapshot,
               searchType: currentSearchType)
             else { return }
-            self.resourceErrorMessage = error.localizedDescription
+            self.resourceErrorMessage = APIError.readFailureText(error)
           }
           guard canPublishSearchResult(
             generation: currentSearchGeneration,
@@ -701,56 +748,9 @@ class SearchViewModel: ObservableObject {
       return
 
     case .unified:
-      defer {
-        finishSearchIfCurrent(
-          generation: currentSearchGeneration,
-          sessionSnapshot: sessionSnapshot,
-          searchType: currentSearchType
-        )
-      }
-      // 聚合搜索：新搜索开始即清空旧最佳结果，避免请求在途或失败时旧结果冒充新结果（与资源搜索分支对齐）。
-      self.bestResults = []
-      // 创建代理 Fetcher 和 Paginators
+      bestResults = []
       setupPaginators(query: submittedQuery)
-
-      guard let moviePag = moviePaginator,
-        let tvPag = tvPaginator,
-        let collectionPag = collectionPaginator,
-        let personPag = personPaginator
-      else { break }
-      let sharePag = subscriptionSharePaginator
-
-      // 并发刷新所有分页器
-      let movieTask = Task { @MainActor in await moviePag.refresh() }
-      let tvTask = Task { @MainActor in await tvPag.refresh() }
-      let collectionTask = Task { @MainActor in await collectionPag.refresh() }
-      let personTask = Task { @MainActor in await personPag.refresh() }
-      // “订阅分享”是可选锦上添花：与核心分类并发刷新，晚到结果只填充“订阅分享”行。
-      if let sharePag {
-        Task { @MainActor in await sharePag.refresh() }
-      }
-      _ = await (
-        movieTask.value, tvTask.value, collectionTask.value, personTask.value
-      )
-      // 核心四类完成后最多再等“订阅分享”超时窗口即先行收口；不取消分享请求。
-      await waitForOptionalShareIfPresent(
-        sharePag,
-        timeoutNanoseconds: subscriptionShareTimeoutNanoseconds
-      )
-      guard canPublishSearchResult(
-        generation: currentSearchGeneration,
-        sessionSnapshot: sessionSnapshot,
-        searchType: currentSearchType)
-      else { return }
-
-      // 基于第一页的结果计算"最佳结果"
-      // 由于 media 是电影+电视剧的混合，我们需要把它们组合起来传递
-      self.bestResults = calculateBestResults(
-        media: moviePag.items + tvPag.items,
-        collections: collectionPag.items,
-        persons: personPag.items,
-        shares: sharePag?.items ?? []
-      )
+      await loadUnifiedResults(retrying: false)
 
     case .subtitle:
       let search = SubtitleSearchSession(
@@ -768,6 +768,42 @@ class SearchViewModel: ObservableObject {
       search.start()
       return
     }
+  }
+
+  /// 沿用上次提交的关键词、来源和分页位置，搜索框里尚未提交的修改只影响下一次搜索。
+  func retryUnifiedSearch() async {
+    guard case .failed = unifiedEmptyState, apiService.isValid, canAccess(.unified) else { return }
+    isLoading = true
+    hasSearched = false
+    await loadUnifiedResults(retrying: true)
+  }
+
+  private func loadUnifiedResults(retrying: Bool) async {
+    let generation = searchGeneration
+    let snapshot = apiService.sessionSnapshot()
+    defer { finishSearchIfCurrent(generation: generation, sessionSnapshot: snapshot, searchType: .unified) }
+
+    func start<Item>(_ paginator: Paginator<Item>?) -> Task<Void, Never>? {
+      guard let paginator else { return nil }
+      if retrying { return paginator.hasError ? paginator.startRetryAfterError() : nil }
+      return paginator.startRefresh()
+    }
+
+    let core = [start(moviePaginator), start(tvPaginator), start(collectionPaginator), start(personPaginator)]
+    let shares = subscriptionSharePaginator
+    if !retrying { shares?.startRefresh() }
+    for task in core { await task?.value }
+    if !retrying {
+      await waitForOptionalShareIfPresent(shares, timeoutNanoseconds: subscriptionShareTimeoutNanoseconds)
+    }
+    guard canPublishSearchResult(generation: generation, sessionSnapshot: snapshot, searchType: .unified)
+    else { return }
+    bestResults = calculateBestResults(
+      media: (moviePaginator?.items ?? []) + (tvPaginator?.items ?? []),
+      collections: collectionPaginator?.items ?? [],
+      persons: personPaginator?.items ?? [],
+      shares: shares?.items ?? []
+    )
   }
 
   /// 等待可选的“订阅分享”首屏完成，最多等 timeoutNanoseconds。分页器 isLoading 期间
@@ -789,12 +825,14 @@ class SearchViewModel: ObservableObject {
   private func finishSearchIfCurrent(
     generation: Int,
     sessionSnapshot: APIServiceSessionSnapshot,
-    searchType: SearchType
+    searchType: SearchType,
+    cancelled: Bool = false
   ) {
     guard searchGeneration == generation else { return }
     isLoading = false
     searchStreamTask = nil
-    hasSearched = !Task.isCancelled
+    hasSearched = !cancelled
+      && !Task.isCancelled
       && apiService.isSessionUnchanged(from: sessionSnapshot)
       && self.searchType == searchType
       && canAccess(searchType)
@@ -820,9 +858,9 @@ class SearchViewModel: ObservableObject {
   private func canAccess(_ searchType: SearchType) -> Bool {
     switch searchType {
     case .unified:
-      apiService.canAccess(.discovery)
+      apiService.accessPolicy.canSearchMedia
     case .resource, .subtitle:
-      apiService.canAccess(.search)
+      apiService.accessPolicy.canSearchResources
     }
   }
 
@@ -856,6 +894,9 @@ class SearchViewModel: ObservableObject {
     resetPaginators()
 
     let selectedSource = mediaSearchSource
+    func supports(_ kind: MetadataSearchKind) -> Bool {
+      selectedSource.map { MediaSearchSource.allowed(for: kind).contains($0) } ?? true
+    }
     let fetcher = SharedMediaFetcher(
       query: query,
       source: selectedSource,
@@ -866,6 +907,7 @@ class SearchViewModel: ObservableObject {
     // --- Movie Paginator ---
     var movieSeenKeys = Set<String>()
     let newMoviePaginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 7,
       fetcher: { @MainActor [fetcher] _ in
         try await fetcher.fetchMovies()
@@ -876,9 +918,8 @@ class SearchViewModel: ObservableObject {
         currentItems.append(contentsOf: uniqueNewItems)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { item in
-        [item.imageURLs.poster].compactMap(\.self)
+      imageWarmURLsProvider: { [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap(\.self)
       },
       onReset: { @MainActor in movieSeenKeys.removeAll() }
     )
@@ -886,6 +927,7 @@ class SearchViewModel: ObservableObject {
     // --- TV Paginator ---
     var tvSeenKeys = Set<String>()
     let newTvPaginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 7,
       fetcher: { @MainActor [fetcher] _ in
         try await fetcher.fetchTVShows()
@@ -896,23 +938,18 @@ class SearchViewModel: ObservableObject {
         currentItems.append(contentsOf: uniqueNewItems)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { @MainActor item in
-        [item.imageURLs.poster].compactMap { $0 }
+      imageWarmURLsProvider: { @MainActor [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap { $0 }
       },
       onReset: { @MainActor in tvSeenKeys.removeAll() }
     )
 
     // --- Collection Paginator ---
     var collectionSeenKeys = Set<String>()
-    let newCollectionPaginator = Paginator<MediaInfo>(
+    let newCollectionPaginator = supports(.collection) ? Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService] page in
-        if let selectedSource,
-          !MediaSearchSource.allowed(for: .collection).contains(selectedSource)
-        {
-          return []
-        }
         return try await apiService.searchCollection(
           query: query,
           page: page,
@@ -925,25 +962,20 @@ class SearchViewModel: ObservableObject {
         currentItems.append(contentsOf: uniqueNewItems)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { @MainActor item in
-        [item.imageURLs.poster].compactMap { $0 }
+      imageWarmURLsProvider: { @MainActor [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap { $0 }
       },
       onReset: { @MainActor in
         collectionSeenKeys.removeAll()
       }
-    )
+    ) : nil
 
     // --- Person Paginator ---
     var personSeenIDs = Set<String>()
-    let newPersonPaginator = Paginator<Person>(
+    let newPersonPaginator = supports(.person) ? Paginator<Person>(
+      apiService: apiService,
       threshold: 10,
       fetcher: { @MainActor [apiService] page in
-        if let selectedSource,
-          !MediaSearchSource.allowed(for: .person).contains(selectedSource)
-        {
-          return []
-        }
         return try await apiService.searchPerson(
           query: query,
           page: page,
@@ -960,17 +992,17 @@ class SearchViewModel: ObservableObject {
         currentItems.append(contentsOf: uniqueNewItems)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { item in
-        [item.imageURLs.profile].compactMap(\.self)
+      imageWarmURLsProvider: { [apiService] item in
+        [item.imageURLs(using: apiService).profile].compactMap(\.self)
       },
       onReset: { @MainActor in personSeenIDs.removeAll() }
-    )
+    ) : nil
 
     var newSubscriptionSharePaginator: Paginator<MediaInfo>?
-    if apiService.canAccess(.subscribe) {
+    if apiService.accessPolicy.canViewShares {
       var shareSeenKeys = Set<String>()
       newSubscriptionSharePaginator = Paginator<MediaInfo>(
+        apiService: apiService,
         threshold: 10,
         fetcher: { @MainActor [apiService] page in
           let shareItems = try await apiService.searchSubscriptionShares(query: query, page: page)
@@ -985,9 +1017,8 @@ class SearchViewModel: ObservableObject {
           currentItems.append(contentsOf: uniqueNewItems)
           return true
         },
-        imageWarmer: apiService.imageWarmer,
-        imageWarmURLsProvider: { item in
-          [item.imageURLs.poster].compactMap(\.self)
+        imageWarmURLsProvider: { [apiService] item in
+          [item.imageURLs(using: apiService).poster].compactMap(\.self)
         },
         onReset: { @MainActor in
           shareSeenKeys.removeAll()
@@ -1007,9 +1038,9 @@ class SearchViewModel: ObservableObject {
       .sink { [weak self] _ in self?.objectWillChange.send() }
     tvPaginatorCancellable = newTvPaginator.objectWillChange
       .sink { [weak self] _ in self?.objectWillChange.send() }
-    collectionPaginatorCancellable = newCollectionPaginator.objectWillChange
+    collectionPaginatorCancellable = newCollectionPaginator?.objectWillChange
       .sink { [weak self] _ in self?.objectWillChange.send() }
-    personPaginatorCancellable = newPersonPaginator.objectWillChange
+    personPaginatorCancellable = newPersonPaginator?.objectWillChange
       .sink { [weak self] _ in self?.objectWillChange.send() }
     subscriptionSharePaginatorCancellable = newSubscriptionSharePaginator?.objectWillChange
       .sink { [weak self] _ in self?.objectWillChange.send() }

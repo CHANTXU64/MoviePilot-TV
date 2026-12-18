@@ -4,33 +4,104 @@ import Foundation
 /// 播放协调器和单集对应都要用，放在这里避免两者互相依赖。
 @MainActor
 enum PlaybackPreparation {
-  /// 不是从详情页集列表起播（详情页的「播放」、首页最近入库）：播放信息和 MoviePilot 的条目信息同时取，
-  /// 后者最多等 `PlaybackMetadataLookup.timeout`，取不到就用媒体服务器的。
+  nonisolated static let serverEpisodeContextTimeout: Duration = .seconds(5)
+
+  /// 显示信息、选轨记忆和选集队列必须属于同一次条目识别。
+  private struct Details: Sendable {
+    var resolution: PlaybackMetadataLookup.Resolution?
+    var prewarm: PlaybackPrewarmState?
+  }
+
+  /// 正式取流与显示信息并行。两边都用写回完成后现读的条目，在交给播放器前确定有无队列。
   static func prepare(
-    _ requested: ServerMediaItem, on connection: any MediaServerConnection, media: MediaInfo?, scope: PlaybackScope
-  ) async throws -> PreparedPlayback {
+    _ requested: ServerMediaItem, on connection: any MediaServerConnection, media: MediaInfo?, scope: PlaybackScope,
+    target: PlaybackTarget, server: PlaybackServer, prewarm: PlaybackPrewarmRequest
+  ) async throws -> (playback: PreparedPlayback, prewarm: PlaybackPrewarmState?) {
+    // 服务器文件入口没有第二个候选。读回另一个 ID 时不能替用户播放那一份。
+    if let file = target.serverFile, file.server != connection.serverName || file.itemID != requested.id {
+      throw PlaybackError.notFound
+    }
+    // 首页续播保留原 ID。电影与单集互变时按现读类型冷查，变成整剧会另选文件，必须停止。
+    if requested.kind == .series, target.requiresFile {
+      throw PlaybackError.notFound
+    }
     let item = try await scope.run { try await playableItem(requested, on: connection) }
-    async let moviePilot = PlaybackMetadataLookup.metadata(for: item, media: media, on: connection, scope: scope)
-    let stream = try await connection.prepareStream(for: item, preferredSourceID: nil)
-    let resolved = await moviePilot
-    var prepared = PreparedPlayback(connection: connection, stream: stream, moviePilot: resolved?.metadata)
+    async let lookup = details(
+      for: item, on: connection, media: media, scope: scope, target: target, server: server, prewarm: prewarm)
+    let stream = try await prepareStream(for: item, on: connection, scope: scope)
+    let details = await lookup
+    try scope.check()
+    var prepared = PreparedPlayback(
+      connection: connection, stream: stream, episode: details.resolution?.episode, moviePilot: details.resolution?.metadata)
     let type = item.kind == .movie ? "电影" : "电视剧"
     let known = media?.type == type ? MediaIdentifier.validNumericIdentifier(media?.tmdb_id) : nil
     let seriesID = requested.kind == .series ? requested.externalIDs["tmdb"].flatMap(Int.init) : nil
-    prepared.workTMDBID = known ?? MediaIdentifier.validNumericIdentifier(seriesID) ?? resolved?.workTMDBID
-    return prepared
+    prepared.workTMDBID = known ?? MediaIdentifier.validNumericIdentifier(seriesID) ?? details.resolution?.workTMDBID
+    return (prepared, details.prewarm)
+  }
+
+  private static func details(
+    for item: ServerMediaItem, on connection: any MediaServerConnection, media: MediaInfo?, scope: PlaybackScope,
+    target: PlaybackTarget, server: PlaybackServer, prewarm: PlaybackPrewarmRequest
+  ) async -> Details {
+    let file = ServerFileRef(server: connection.serverName, itemID: item.id)
+    let isEpisodeEntry = item.kind == .episode && target.isServerEpisode && target.serverFile == file
+
+    // 每轮目录和连接重试都重新核对。换身份后不再等旧请求，用剩余时间查新条目。
+    if prewarm.serverIdentity == server.identity {
+      let value = await prewarm.value()
+      guard scope.canContinue else { return Details() }
+      switch value {
+      case .movie(let identity, let movie)
+        where item.kind == .movie && !target.isServerEpisode && target.serverFile == file
+          && PlaybackMetadataLookup.lookupMedia(externalIDs: item.externalIDs, type: "电影")?.identity == identity:
+        return Details(resolution: movie, prewarm: prewarm.state)
+      case .episode(let context) where isEpisodeEntry && context.matches(item, file: file):
+        guard let api = scope.apiService else { return Details() }
+        return Details(resolution: context.resolution(api: api), prewarm: prewarm.state)
+      case nil where prewarm.state == .inFlight:
+        // 本次等的加载失败、查不到或超时。立即放行，不再给同一请求一轮新的等待时间。
+        return Details(prewarm: .inFlight)
+      default:
+        // 结果过期或与当前文件冲突，整份退回现查，不沿用其中任何字段。
+        break
+      }
+    }
+
+    // 这份文件已通过起播复核。使用判断时匹配的单集信息，不另建播放队列。
+    if case .seriesFile(_, _, let tmdbID, _, let episode?) = target, let api = scope.apiService {
+      return Details(resolution: .init(
+        metadata: PlaybackMetadataLookup.metadata(for: episode, seriesName: media?.title, poster: media?.poster_path, api: api),
+        workTMDBID: tmdbID))
+    }
+    let resolved = await PlaybackMetadataLookup.metadata(
+      for: item, media: media, on: connection, scope: scope,
+      deadline: prewarm.deadline, includingQueue: isEpisodeEntry)
+    return Details(resolution: resolved, prewarm: prewarm.state == nil ? nil : .cold)
   }
 
   /// 按集播放（`episode` 不为 nil）时条目信息来自集列表；换版本时由调用方沿用原来的。
   static func prepare(
-    _ requested: ServerMediaItem, on connection: any MediaServerConnection, preferredSourceID: String? = nil,
-    episode: QueuedEpisode? = nil
+    _ requested: ServerMediaItem, on connection: any MediaServerConnection, scope: PlaybackScope,
+    preferredSourceID: String? = nil, episode: QueuedEpisode? = nil
   ) async throws -> PreparedPlayback {
     let item = try await playableItem(requested, on: connection)
-    let stream = try await connection.prepareStream(for: item, preferredSourceID: preferredSourceID)
+    let stream = try await prepareStream(for: item, on: connection, scope: scope, preferredSourceID: preferredSourceID)
+    guard let api = scope.apiService else { throw CancellationError() }
     return PreparedPlayback(
       connection: connection, stream: stream, episode: episode,
-      moviePilot: episode.map(PlaybackMetadataLookup.metadata(for:)))
+      moviePilot: episode.map { PlaybackMetadataLookup.metadata(for: $0, api: api) })
+  }
+
+  /// 整剧已解析到实际单集，多个媒体库副本也已选定本次要试的条目。
+  private static func prepareStream(
+    for item: ServerMediaItem, on connection: any MediaServerConnection, scope: PlaybackScope,
+    preferredSourceID: String? = nil
+  ) async throws -> PreparedStream {
+    try scope.check()
+    let file = ServerFileRef(server: connection.serverName, itemID: item.id)
+    let version = preferredSourceID.map(PlaybackVersionPolicy.Preference.manual) ?? scope.versionStore.preference(for: file)
+    return try await connection.prepareStream(for: item, version: version)
   }
 
   /// 电影、单集直接播；整部剧接着看到的那一集播（不带集列表上下文，没有上一集、下一集）。

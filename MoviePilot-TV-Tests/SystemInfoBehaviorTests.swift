@@ -19,7 +19,7 @@ extension SystemSessionBehaviorTests {
     service.baseURLForTesting = "https://system-info-tests.local"
     service.tokenForTesting = "limited-token"
     service.currentUserForTesting = nonManageToken()
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from:
         #"{"BACKEND_VERSION":"v2.13.13","FRONTEND_VERSION":"v2.13.15","TMDB_IMAGE_DOMAIN":"image.tmdb.org"}"#
@@ -68,7 +68,7 @@ extension SystemSessionBehaviorTests {
     service.baseURLForTesting = "https://system-info-tests.local"
     service.tokenForTesting = "limited-token"
     service.currentUserForTesting = nonManageToken()
-    service.settings = nil
+    service.settingsForTesting = nil
     clearCredential(account: "username")
     clearCredential(account: "password")
 
@@ -97,7 +97,7 @@ extension SystemSessionBehaviorTests {
     service.baseURLForTesting = "https://system-info-tests.local"
     service.tokenForTesting = "limited-token"
     service.currentUserForTesting = nonManageToken()
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.5")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.5")
 
     let viewModel = SystemViewModel(apiService: service)
     viewModel.backendVersion = "v3.2.5"
@@ -123,7 +123,7 @@ extension SystemSessionBehaviorTests {
     service.baseURLForTesting = "https://system-info-tests.local"
     service.tokenForTesting = "limited-token"
     service.currentUserForTesting = nonManageToken()
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.5")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.5")
     let viewModel = SystemViewModel(apiService: service)
 
     await viewModel.recheckBackendVersion()
@@ -159,6 +159,10 @@ extension SystemSessionBehaviorTests {
     viewModel.setTrackSetting(\.subtitle, to: .traditional)
     viewModel.setTrackSetting(\.mode, to: .forcedOnly)
     a.remember(.subtitle(nil), for: key)
+    let file = ServerFileRef(server: "emby", itemID: "e1")
+    let versionsA = PlaybackVersionStore(profile: service.profileKey)
+    defer { versionsA.clear() }
+    versionsA.remember("iso", for: file)
     let pendingClear = service.sessionSnapshot()
 
     login(2)
@@ -171,14 +175,27 @@ extension SystemSessionBehaviorTests {
     }
     XCTAssertEqual(b.settings.audio, .japanese)
     b.remember(.subtitle(nil), for: key)
-    viewModel.clearTrackMemory(for: pendingClear)
+    let versionsB = PlaybackVersionStore(profile: service.profileKey)
+    defer { versionsB.clear() }
+    XCTAssertEqual(versionsB.preference(for: file), .automatic)
+    versionsB.remember("mkv", for: file)
+    viewModel.clearPlaybackMemory(.versions, for: pendingClear)
+    XCTAssertEqual(versionsB.preference(for: file), .remembered("mkv"))
+    viewModel.clearPlaybackMemory(.tracks, for: pendingClear)
     XCTAssertEqual(b.memory(for: key).subtitle, .off)
     login(1)
     XCTAssertEqual(viewModel.trackSettings, TrackSettings(audio: .cantonese, subtitle: .traditional, mode: .forcedOnly))
-    viewModel.clearTrackMemory(for: pendingClear)
+    viewModel.clearPlaybackMemory(.tracks, for: pendingClear)
     XCTAssertEqual(a.memory(for: key).subtitle, .off, "A → B → A 后旧确认已失效")
-    viewModel.clearTrackMemory(for: service.sessionSnapshot())
+    viewModel.clearPlaybackMemory(.tracks, for: service.sessionSnapshot())
     XCTAssertEqual(a.memory(for: key), TrackMemory())
+    viewModel.clearPlaybackMemory(.versions, for: pendingClear)
+    XCTAssertEqual(versionsA.preference(for: file), .remembered("iso"))
+    a.remember(.subtitle(nil), for: key)
+    viewModel.clearPlaybackMemory(.versions, for: service.sessionSnapshot())
+    XCTAssertEqual(versionsA.preference(for: file), .automatic)
+    XCTAssertEqual(versionsB.preference(for: file), .remembered("mkv"))
+    XCTAssertEqual(a.memory(for: key).subtitle, .off)
     XCTAssertEqual(b.memory(for: key).subtitle, .off)
     XCTAssertEqual(a.settings.mode, .forcedOnly)
   }
@@ -196,30 +213,30 @@ extension SystemSessionBehaviorTests {
 
     let service = APIService.isolatedTestingInstance()
     service.currentUserForTesting = superUserToken()
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.5")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.5")
     defaults.removeObject(forKey: playbackKey)
-    let settings = MemoryOptimizationSettings(apiService: service)
+    let settings = MemoryOptimizationSettings()
     settings.mode = .automatic
     XCTAssertTrue(PlaybackPreferences.isInAppPlaybackEnabled)
-    XCTAssertTrue(settings.automaticIsEnabled)
-    XCTAssertTrue(settings.isEnabled)
+    XCTAssertTrue(settings.automaticIsEnabled(using: service))
+    XCTAssertTrue(settings.isEnabled(using: service))
 
     for version in [nil, "custom", "v3.2.6", "v3.2.6-1"] {
-      service.settings = GlobalSettings(BACKEND_VERSION: version)
-      XCTAssertEqual(settings.isEnabled, version == nil || version == "custom")
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: version)
+      XCTAssertEqual(settings.isEnabled(using: service), version == nil || version == "custom")
     }
     PlaybackPreferences.setInAppPlaybackEnabled(false)
-    XCTAssertTrue(settings.isEnabled)
+    XCTAssertTrue(settings.isEnabled(using: service))
     PlaybackPreferences.setInAppPlaybackEnabled(true)
-    XCTAssertFalse(settings.isEnabled)
+    XCTAssertFalse(settings.isEnabled(using: service))
 
     settings.mode = .enabled
-    XCTAssertTrue(settings.isEnabled)
+    XCTAssertTrue(settings.isEnabled(using: service))
     settings.mode = .automatic
     service.currentUserForTesting = nonManageToken()
-    XCTAssertTrue(settings.isEnabled)
+    XCTAssertTrue(settings.isEnabled(using: service))
     settings.mode = .disabled
-    XCTAssertFalse(settings.isEnabled)
+    XCTAssertFalse(settings.isEnabled(using: service))
   }
 
   func testLoadSystemInfoUsesPublicBackendVersionForManageNonSuperuser() async throws {
@@ -233,7 +250,7 @@ extension SystemSessionBehaviorTests {
     service.baseURLForTesting = "https://system-info-tests.local"
     service.tokenForTesting = "manage-token"
     service.currentUserForTesting = manageToken()
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from:
         #"{"BACKEND_VERSION":"v2.13.13","FRONTEND_VERSION":"v2.13.15","TMDB_IMAGE_DOMAIN":"image.tmdb.org"}"#
@@ -264,7 +281,7 @@ extension SystemSessionBehaviorTests {
     service.baseURLForTesting = "https://system-info-tests.local"
     service.tokenForTesting = "super-token"
     service.currentUserForTesting = superUserToken()
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from:
         #"{"BACKEND_VERSION":"v2.13.13","FRONTEND_VERSION":"v2.13.15","TMDB_IMAGE_DOMAIN":"image.tmdb.org"}"#

@@ -27,13 +27,12 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     let generation: UInt64
     /// 同 key 在本次之后发起的下一个加载。
     var successor: Flight?
-    private(set) var result: Result<Value, Error>?
-    private var waiters: [UUID: CheckedContinuation<Result<Value, Error>, Never>] = [:]
+    let completion = SharedResult<Value>()
 
     // 仅需 ARC 释放；显式非隔离析构避开旧版 Swift 的泛型析构优化缺陷。
     nonisolated deinit {}
 
-    var isFinished: Bool { result != nil }
+    var isFinished: Bool { completion.result != nil }
 
     /// 执行加载的任务（`cancelsAbandonedLoads` 时用来取消）。
     var task: Task<Void, Never>?
@@ -48,35 +47,11 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       isAbandoned = true
       task?.cancel()
     }
-
-    func addWaiter(
-      _ id: UUID,
-      _ continuation: CheckedContinuation<Result<Value, Error>, Never>
-    ) {
-      if let result {
-        continuation.resume(returning: result)
-      } else {
-        waiters[id] = continuation
-      }
-    }
-
-    /// 完成与取消都在 MainActor 上从 `waiters` 取走续体后再恢复，保证每个等待者只恢复一次。
-    func cancelWaiter(_ id: UUID) {
-      waiters.removeValue(forKey: id)?.resume(returning: .failure(CancellationError()))
-    }
-
-    func complete(with result: Result<Value, Error>) {
-      self.result = result
-      let pendingWaiters = waiters.values
-      waiters.removeAll()
-      for waiter in pendingWaiters {
-        waiter.resume(returning: result)
-      }
-    }
   }
 
   private struct Entry {
     let value: Value
+    let generation: UInt64
     var expiresAt: Date
     /// 这个值自己的有效期。有 `ttlForValue` 时可能和缓存的默认 `ttl` 不同，续期必须按它算。
     let lifetime: TimeInterval
@@ -123,14 +98,18 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     forceRefresh: Bool = false,
     acceptsCachedValue: (Value) -> Bool = { _ in true },
     validate: () throws -> Void,
+    onInvalidatedFailure: (Error) -> Void = { _ in },
     load: @escaping @MainActor () async throws -> Value
   ) async throws -> Value {
     activeCallers[key, default: 0] += 1
     defer { endCall(for: key) }
-    var startsNewLoad = forceRefresh
+    var firstLookup = true
     while true {
       try validate()
-      if !startsNewLoad, let cached = cachedValue(for: key), acceptsCachedValue(cached) {
+      // 换票后普通读取仍可命中旧缓存。被失效的在途请求只能接收新代的值或加入新代加载。
+      let startsNewLoad = firstLookup && forceRefresh
+      if !startsNewLoad, firstLookup || entries[key]?.generation == generation,
+        let cached = cachedValue(for: key), acceptsCachedValue(cached) {
         return cached
       }
 
@@ -140,12 +119,12 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       } else {
         flight = startFlight(for: key, load: load)
       }
-      startsNewLoad = false
+      firstLookup = false
 
-      var result = try await awaitResult(of: flight)
+      var result = try await flight.completion.wait()
       while let successor = flight.successor {
         flight = successor
-        result = try await awaitResult(of: flight)
+        result = try await flight.completion.wait()
       }
 
       switch result {
@@ -161,7 +140,11 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
           // 加载期间缓存已失效：调用方仍有效（例如只是 mutation 失效）时按新代际重读；
           // 调用方已失效（例如会话在加载内部被刷新）时，原业务错误照常交给它。
           let callerIsStillValid = (try? validate()) != nil
-          if callerIsStillValid { continue }
+          if callerIsStillValid {
+            // 每个等待者都接收共享加载的失败原因，任一等待者都可能先发起下一代加载。
+            onInvalidatedFailure(error)
+            continue
+          }
         }
         throw error
       }
@@ -170,8 +153,13 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
 
   /// 推进代际并清空缓存。用于会话切换或会改变结果的 mutation 之后。
   func invalidateAll() {
-    generation &+= 1
     entries.removeAll()
+    invalidateInFlight()
+  }
+
+  /// 保留已完成的值，只让仍在等待旧结果的调用者重新加载。
+  func invalidateInFlight() {
+    generation &+= 1
     latestFlights.removeAll()
   }
 
@@ -180,6 +168,23 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   /// 只适合“有别的权威来源会先被读到”的场景（例如映射的未命中缓存，读取时先查确认关系）。
   func removeCachedValue(forKey key: Key) {
     entries.removeValue(forKey: key)
+  }
+
+  /// 取得此刻在途加载的等待入口。稍后开始等时，即使加载已结束或作废，也不会发起新加载。
+  /// 只等待该次加载结束，结果仍须通过 cachedValue 读取，以遵守缓存的有效期与作废规则。
+  func pendingLoad(for key: Key) -> (@MainActor @Sendable () async throws -> Void)? {
+    guard let flight = latestFlights[key], !flight.isFinished, !flight.isAbandoned else { return nil }
+    return { [self] in
+      try Task.checkCancellation()
+      guard flight.generation == generation, !flight.isAbandoned else { throw CancellationError() }
+      activeCallers[key, default: 0] += 1
+      defer { endCall(for: key) }
+      let result = try await flight.completion.wait()
+      guard flight.generation == generation, !flight.isAbandoned, flight.successor == nil else {
+        throw CancellationError()
+      }
+      _ = try result.get()
+    }
   }
 
   /// 只取已可用的结果。允许读过期值的缓存仍会按原 TTL 启动加载。
@@ -210,7 +215,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       } catch {
         result = .failure(error)
       }
-      flight.complete(with: result)
+      flight.completion.complete(with: result)
       self?.finish(key: key, flight: flight, result: result)
     }
     // 普通读取只在链尾已完成时才会新发加载，因此无论是否强刷，都接在链尾之后。
@@ -219,24 +224,6 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     latestFlights[key]?.successor = flight
     latestFlights[key] = flight
     return flight
-  }
-
-  /// 等待加载结果；调用方被取消时立即以 `CancellationError` 退出，不取消共享加载。
-  private func awaitResult(of flight: Flight) async throws -> Result<Value, Error> {
-    if let result = flight.result { return result }
-    try Task.checkCancellation()
-    let waiterID = UUID()
-    let result = await withTaskCancellationHandler {
-      await withCheckedContinuation { continuation in
-        flight.addWaiter(waiterID, continuation)
-      }
-    } onCancel: {
-      Task { @MainActor in
-        flight.cancelWaiter(waiterID)
-      }
-    }
-    try Task.checkCancellation()
-    return result
   }
 
   private func finish(key: Key, flight: Flight, result: Result<Value, Error>) {
@@ -281,6 +268,6 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       entries.removeValue(forKey: evictedKey)
     }
     entries[key] = Entry(
-      value: value, expiresAt: now().addingTimeInterval(lifetime), lifetime: lifetime)
+      value: value, generation: generation, expiresAt: now().addingTimeInterval(lifetime), lifetime: lifetime)
   }
 }

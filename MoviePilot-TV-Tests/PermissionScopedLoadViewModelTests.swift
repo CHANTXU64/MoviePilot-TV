@@ -49,7 +49,7 @@ final class PermissionScopedLoadViewModelTests: XCTestCase {
     defer { snapshot.restore(to: service) }
 
     await PermissionScopedLoadURLProtocol.stub.reset()
-    await PermissionScopedLoadURLProtocol.stub.suspend(path: "/api/v1/site/rss")
+    await PermissionScopedLoadURLProtocol.stub.suspend(path: "/api/v1/site")
     service.baseURLForTesting = "http://permission-scoped-load.local"
     configureSearchUser(service)
 
@@ -58,11 +58,11 @@ final class PermissionScopedLoadViewModelTests: XCTestCase {
     let loadTask = Task { await viewModel.loadSites() }
     try await waitUntil("sites request started") {
       await PermissionScopedLoadURLProtocol.stub.requestCount(
-        method: "GET", path: "/api/v1/site/rss") == 1
+        method: "GET", path: "/api/v1/site") == 1
     }
 
     configureNoSearchUser(service)
-    await PermissionScopedLoadURLProtocol.stub.release(path: "/api/v1/site/rss")
+    await PermissionScopedLoadURLProtocol.stub.release(path: "/api/v1/site")
     await loadTask.value
 
     XCTAssertTrue(viewModel.availableSites.isEmpty)
@@ -75,13 +75,12 @@ final class PermissionScopedLoadViewModelTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(PermissionScopedLoadURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(PermissionScopedLoadURLProtocol.self) }
 
-    let sharedService = APIService.shared
-    let persistenceSnapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { persistenceSnapshot.restore(to: sharedService) }
+    let persistenceSnapshot = APIServicePersistenceSnapshot.capture()
+    defer { persistenceSnapshot.restore() }
     let service = APIService.isolatedTestingInstance()
 
     await PermissionScopedLoadURLProtocol.stub.reset()
-    await PermissionScopedLoadURLProtocol.stub.suspend(path: "/api/v1/site/rss")
+    await PermissionScopedLoadURLProtocol.stub.suspend(path: "/api/v1/site")
     service.baseURLForTesting = "http://permission-scoped-load.local"
     configureSearchUser(service)
 
@@ -90,11 +89,11 @@ final class PermissionScopedLoadViewModelTests: XCTestCase {
     let loadTask = Task { await viewModel.loadSites() }
     try await waitUntil("sites request started") {
       await PermissionScopedLoadURLProtocol.stub.requestCount(
-        method: "GET", path: "/api/v1/site/rss") == 1
+        method: "GET", path: "/api/v1/site") == 1
     }
 
     service.tokenForTesting = "search-user-refreshed"
-    await PermissionScopedLoadURLProtocol.stub.release(path: "/api/v1/site/rss")
+    await PermissionScopedLoadURLProtocol.stub.release(path: "/api/v1/site")
     await loadTask.value
 
     XCTAssertEqual(viewModel.selectedSites, [1])
@@ -316,7 +315,7 @@ private actor PermissionScopedLoadURLProtocolStub {
 
     let data: Data
     switch (method, path) {
-    case ("GET", "/api/v1/site/rss"):
+    case ("GET", "/api/v1/site"):
       data = #"[{"id":1,"name":"站点A","domain":null,"url":null,"downloader":null,"is_active":true}]"#
         .data(using: .utf8)!
     case ("GET", "/api/v1/download/clients"):

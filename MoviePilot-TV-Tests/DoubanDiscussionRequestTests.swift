@@ -7,8 +7,8 @@ final class DoubanDiscussionRequestTests: XCTestCase {
   private var service: APIService!
   private var account: Token!
 
-  override func setUp() {
-    super.setUp()
+  override func setUp() async throws {
+    try await super.setUp()
     XCTAssertTrue(APIService.installURLProtocolForTesting(DoubanDiscussionStubURLProtocol.self))
     DoubanDiscussionStubURLProtocol.reset()
 
@@ -27,14 +27,14 @@ final class DoubanDiscussionRequestTests: XCTestCase {
       token: account.access_token,
       currentUser: account
     )
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.1")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.1")
   }
 
-  override func tearDown() {
+  override func tearDown() async throws {
     APIService.removeURLProtocolForTesting(DoubanDiscussionStubURLProtocol.self)
     service = nil
     account = nil
-    super.tearDown()
+    try await super.tearDown()
   }
 
   // MARK: - 请求契约

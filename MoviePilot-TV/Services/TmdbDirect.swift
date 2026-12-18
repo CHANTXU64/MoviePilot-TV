@@ -360,8 +360,22 @@ nonisolated final class URLSessionTmdbTransport: TmdbTransport, @unchecked Senda
   static let requestTimeout: TimeInterval = 6
   /// 一个请求最晚这么久结束（含重定向、读完回包）。
   static let resourceTimeout: TimeInterval = requestTimeout * 2
+  private let baseConfiguration: URLSessionConfiguration
   private let lock = NSLock()
   private var sessions: [TmdbProxy?: URLSession] = [:]
+
+  init(configuration: URLSessionConfiguration? = nil) {
+    let base = (configuration ?? URLSessionConfiguration.ephemeral).copy()
+      as! URLSessionConfiguration
+    if configuration == nil {
+      base.timeoutIntervalForRequest = Self.requestTimeout
+      base.timeoutIntervalForResource = Self.resourceTimeout
+    }
+    base.httpCookieStorage = nil
+    base.urlCache = nil
+    base.requestCachePolicy = .reloadIgnoringLocalCacheData
+    baseConfiguration = base
+  }
 
   func data(for request: URLRequest, proxy: TmdbProxy?) async throws -> (Data, HTTPURLResponse) {
     let (data, response) = try await session(for: proxy).data(for: request)
@@ -373,12 +387,7 @@ nonisolated final class URLSessionTmdbTransport: TmdbTransport, @unchecked Senda
     lock.lock()
     defer { lock.unlock() }
     if let session = sessions[proxy] { return session }
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.timeoutIntervalForRequest = Self.requestTimeout
-    configuration.timeoutIntervalForResource = Self.resourceTimeout
-    configuration.httpCookieStorage = nil
-    configuration.urlCache = nil
-    configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+    let configuration = baseConfiguration.copy() as! URLSessionConfiguration
     if let proxy, let port = NWEndpoint.Port(rawValue: proxy.port) {
       let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(proxy.host), port: port)
       var proxyConfiguration: ProxyConfiguration

@@ -70,7 +70,7 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
       data = saved
     }
     let state = try JSONDecoder().decode(TopShelfSharedState.self, from: data)
-    guard state.schemaVersion == TopShelfSharedState.currentSchemaVersion else {
+    guard state.schemaVersion == 1 || state.schemaVersion == TopShelfSharedState.currentSchemaVersion else {
       throw TopShelfSharedStoreError.unsupportedSchema
     }
     return state
@@ -132,7 +132,14 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
     try Task.checkCancellation()
     guard var current = try loadState(), current == expected else { throw CancellationError() }
     let previouslyProtected = protectedResourcePaths(in: current)
-    current.previousSnapshot = current.snapshot
+    if current.schemaVersion == 1 {
+      current.activeSessionID = snapshot.sessionID
+      current.refreshConfiguration = nil
+      current.previousSnapshot = nil
+    } else {
+      current.previousSnapshot = current.snapshot
+    }
+    current.schemaVersion = TopShelfSharedState.currentSchemaVersion
     current.snapshot = snapshot
     let retired = previouslyProtected.subtracting(protectedResourcePaths(in: current))
     let now = Date()
@@ -155,6 +162,7 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
       }
       guard state.refreshConfiguration != configuration else { return }
       state.refreshConfiguration = configuration
+      state.refreshRevision = UUID()
       try writeState(state)
     }
   }
@@ -169,13 +177,23 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
         TopShelfSharedState(
           schemaVersion: state.schemaVersion, activeSessionID: sessionID,
           selection: selection, snapshot: state.snapshot,
-          refreshConfiguration: state.refreshConfiguration, previousSnapshot: state.previousSnapshot
+          refreshConfiguration: state.refreshConfiguration, previousSnapshot: state.previousSnapshot, refreshRevision: state.refreshRevision
         ))
     }
   }
 
   /// 会话切换、登出、撤权或关闭展示时先把旧状态移出发布路径。
   /// 即使随后 disabled state 写失败，扩展也无法再读取旧快照。
+  func clearAccount(_ key: String?) throws {
+    try withPublicationLock {
+      guard let key, let state = try loadState(),
+        (state.snapshot?.refreshConfiguration?.accountKey ?? state.refreshConfiguration?.accountKey) == key
+      else { return }
+      if let id = state.activeSessionID { TopShelfCredentials.delete(id) }
+      try invalidateState(.disabled(selection: state.selection))
+    }
+  }
+
   func invalidatePublishedState(_ disabledState: TopShelfSharedState) throws {
     try withPublicationLock { try invalidateState(disabledState) }
   }
@@ -236,7 +254,7 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
   }
 
   func presentation(at date: Date) -> TopShelfPresentation? {
-    guard let state = try? loadState(),
+    guard let state = try? loadState(), state.schemaVersion == TopShelfSharedState.currentSchemaVersion,
       let activeSessionID = state.activeSessionID,
       state.selection != nil,
       let snapshot = state.snapshot,
@@ -254,7 +272,8 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
         let imageURL = imageURL(relativePath: item.imageRelativePath),
         fileManager.fileExists(atPath: imageURL.path),
         let payload = TopShelfDeepLink.payload(from: item.displayURL),
-        payload.sessionID == activeSessionID
+        payload.sessionID == activeSessionID,
+        snapshot.refreshConfiguration?.accountKey.map({ $0 == payload.accountKey }) ?? true
       else { continue }
       items.append(
         TopShelfPresentationItem(
@@ -278,7 +297,9 @@ nonisolated struct TopShelfSharedStore: @unchecked Sendable {
   }
 
   func cachedItem(for payload: TopShelfRoutePayload, at date: Date) -> TopShelfSnapshotItem? {
-    guard let state = try? loadState(), state.activeSessionID == payload.sessionID,
+    guard let state = try? loadState(), state.schemaVersion == TopShelfSharedState.currentSchemaVersion,
+      state.activeSessionID == payload.sessionID,
+      state.snapshot?.refreshConfiguration?.accountKey.map({ $0 == payload.accountKey }) ?? true,
       state.selection != nil
     else { return nil }
     if let item = state.snapshot?.items.first(where: {

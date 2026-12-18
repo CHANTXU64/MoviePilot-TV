@@ -7,8 +7,8 @@ import XCTest
 final class MediaCacheTests: XCTestCase {
   private var service: APIService!
 
-  override func setUp() {
-    super.setUp()
+  override func setUp() async throws {
+    try await super.setUp()
     XCTAssertTrue(APIService.installURLProtocolForTesting(MediaCacheURLProtocol.self))
     MediaCacheURLProtocol.stub = MediaCacheURLProtocolStub()
     service = APIService.isolatedTestingInstance()
@@ -18,13 +18,13 @@ final class MediaCacheTests: XCTestCase {
       user_name: "cache-user", avatar: nil)
     service.replaceSessionForTesting(
       baseURL: "http://media-cache-tests.local", token: user.access_token, currentUser: user)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
   }
 
-  override func tearDown() {
+  override func tearDown() async throws {
     service = nil
     APIService.removeURLProtocolForTesting(MediaCacheURLProtocol.self)
-    super.tearDown()
+    try await super.tearDown()
   }
 
   private var stub: MediaCacheURLProtocolStub { MediaCacheURLProtocol.stub }
@@ -154,7 +154,7 @@ final class MediaCacheTests: XCTestCase {
       user_name: "other-user", avatar: nil)
     service.replaceSessionForTesting(
       baseURL: "http://media-cache-tests.local", token: other.access_token, currentUser: other)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     _ = try await service.fetchMediaDetail(media: media)
     XCTAssertEqual(stub.requestCount("/api/v1/media/212"), 2, "换账号后不复用旧会话的详情")
   }

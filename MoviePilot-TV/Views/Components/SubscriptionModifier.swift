@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct MediaSubscriptionModifier: ViewModifier {
-  @Binding var sheetSubscribe: Subscribe?
+  @EnvironmentObject private var apiService: APIService
   @Binding var tvSubscribeRequest: SubscribeSeasonRequest?
   @ObservedObject var handler: SubscriptionHandler
   @EnvironmentObject private var notificationManager: NotificationManager
@@ -18,13 +18,12 @@ struct MediaSubscriptionModifier: ViewModifier {
           subscriptionHandler: handler
         )
       }
-      .sheet(item: $sheetSubscribe) { subscribe in
+      .sheet(item: $handler.editorRequest) { request in
         SubscribeSheet(
-          subscribe: subscribe,
-          isNewSubscription: handler.sheetIsNewSubscription,
+          apiService: apiService,
+          request: request,
           onSave: { saved in
-            // 先按保存后的统一身份更新缓存；保存通知会继续校准活跃详情。
-            Self.updatePreloadedSubscription(afterSaving: saved)
+            handler.updatePreloadedSubscription(afterSaving: saved, requested: request.subscribe)
           }
         )
       }
@@ -55,17 +54,6 @@ struct MediaSubscriptionModifier: ViewModifier {
         Text(handler.unsubscribeConfirmationMessage ?? "")
       }
   }
-
-  @discardableResult
-  static func updatePreloadedSubscription(afterSaving saved: Subscribe) -> Bool {
-    guard let mediaId = saved.apiMediaId,
-      let task = APIService.shared.mediaPreloader.findTask(byMediaId: mediaId)
-    else {
-      return false
-    }
-    task.isSubscribed = true
-    return true
-  }
 }
 
 extension View {
@@ -73,10 +61,6 @@ extension View {
   func mediaSubscriptionAlerts(using handler: SubscriptionHandler) -> some View {
     modifier(
       MediaSubscriptionModifier(
-        sheetSubscribe: Binding(
-          get: { handler.sheetSubscribe },
-          set: { handler.sheetSubscribe = $0 }
-        ),
         tvSubscribeRequest: Binding(
           get: { handler.tvSubscribeRequest },
           set: { handler.tvSubscribeRequest = $0 }

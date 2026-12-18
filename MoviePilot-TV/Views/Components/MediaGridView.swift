@@ -11,21 +11,16 @@ final class GridPreloadDebouncer {
   }
 
   private var tasks: [TaskKey: Task<Void, Never>] = [:]
-  private let preloadAction: @MainActor (MediaInfo, UUID) -> Void
-
-  init(
-    preloadAction: @escaping @MainActor (MediaInfo, UUID) -> Void = { item, stackID in
-      APIService.shared.mediaPreloader.preloadFocusedCandidateIfNeeded(for: item, stackID: stackID)
-    }
-  ) {
-    self.preloadAction = preloadAction
-  }
 
   func schedule(
     for item: MediaInfo,
     listIdentity: GridListIdentity,
     stackID: UUID,
-    delayMs: Int = 300
+    apiService: APIService,
+    delayMs: Int = 300,
+    preloadAction: @escaping @MainActor (APIService, MediaInfo, UUID) -> Void = { api, item, stackID in
+      api.mediaPreloader.preloadFocusedCandidateIfNeeded(for: item, stackID: stackID)
+    }
   ) {
     let key = TaskKey(listIdentity: listIdentity, itemID: item.id)
     tasks[key]?.cancel()
@@ -34,8 +29,9 @@ final class GridPreloadDebouncer {
       try? await Task.sleep(for: .milliseconds(delayMs))
       guard !Task.isCancelled, let self else { return }
 
-      preloadAction(item, stackID)
       tasks.removeValue(forKey: key)
+      guard apiService.isValid else { return }
+      preloadAction(apiService, item, stackID)
     }
   }
 
@@ -68,6 +64,7 @@ final class GridPreloadDebouncer {
 // 焦点处理保留在 per-card 的 onFocus 回调中（由 MediaCard 内部的 @FocusState 驱动）。
 
 private struct GridCardView: View, Equatable {
+  @EnvironmentObject private var apiService: APIService
   let listIdentity: GridListIdentity
   let item: MediaInfo
   let itemIndex: Int
@@ -89,8 +86,8 @@ private struct GridCardView: View, Equatable {
   var body: some View {
     MediaCard(
       title: item.title ?? "",
-      posterUrl: item.imageURLs.poster,
-      posterFallbackUrl: item.imageURLs.posterFallback,
+      posterUrl: item.imageURLs(using: apiService).poster,
+      posterFallbackUrl: item.imageURLs(using: apiService).posterFallback,
       typeText: item.displayTypeText,
       ratingText: item.vote_average.map { String(format: "%.1f", $0) },
       bottomLeftText: nil,
@@ -104,6 +101,7 @@ private struct GridCardView: View, Equatable {
 }
 
 private struct GridCardViewWithMenu<MenuContent: View>: View, Equatable {
+  @EnvironmentObject private var apiService: APIService
   let listIdentity: GridListIdentity
   let item: MediaInfo
   let itemIndex: Int
@@ -126,8 +124,8 @@ private struct GridCardViewWithMenu<MenuContent: View>: View, Equatable {
   var body: some View {
     MediaCard(
       title: item.title ?? "",
-      posterUrl: item.imageURLs.poster,
-      posterFallbackUrl: item.imageURLs.posterFallback,
+      posterUrl: item.imageURLs(using: apiService).poster,
+      posterFallbackUrl: item.imageURLs(using: apiService).posterFallback,
       typeText: item.displayTypeText,
       ratingText: item.vote_average.map { String(format: "%.1f", $0) },
       bottomLeftText: nil,
@@ -148,7 +146,7 @@ private struct GridCardViewWithMenu<MenuContent: View>: View, Equatable {
 /// 通用媒体网格视图组件
 /// 用于展示媒体海报卡片的网格布局，支持分页加载
 struct MediaGridView<Header: View, ContextMenu: View>: View {
-  @ObservedObject private var apiService = APIService.shared
+  @EnvironmentObject private var apiService: APIService
   @ObservedObject var imageLifecycle: PageImageLifecycle
   private var memoryOptimization = MemoryOptimizationSettings()
   let listIdentity: GridListIdentity
@@ -157,6 +155,7 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
   let isLoadingMore: Bool
   /// 首屏加载失败：空网格没有卡片可触底，只能给一个可聚焦的恢复入口。
   let hasError: Bool
+  let failureReason: String?
   let onRetry: () -> Void
   let onLoadMore: (MediaInfo.ID?) -> Void
   let header: Header
@@ -179,6 +178,7 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
     isLoading: Bool,
     isLoadingMore: Bool,
     hasError: Bool = false,
+    failureReason: String? = nil,
     onRetry: @escaping () -> Void = {},
     onLoadMore: @escaping (MediaInfo.ID?) -> Void,
     loadMoreThreshold: Int = 24,
@@ -193,6 +193,7 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
     self.isLoading = isLoading
     self.isLoadingMore = isLoadingMore
     self.hasError = hasError
+    self.failureReason = failureReason
     self.onRetry = onRetry
     self.onLoadMore = onLoadMore
     self.loadMoreThreshold = loadMoreThreshold
@@ -225,6 +226,7 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
     isLoading: Bool,
     isLoadingMore: Bool,
     hasError: Bool = false,
+    failureReason: String? = nil,
     onRetry: @escaping () -> Void = {},
     onLoadMore: @escaping (MediaInfo.ID?) -> Void,
     loadMoreThreshold: Int = 24,
@@ -238,6 +240,7 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
     self.isLoading = isLoading
     self.isLoadingMore = isLoadingMore
     self.hasError = hasError
+    self.failureReason = failureReason
     self.onRetry = onRetry
     self.onLoadMore = onLoadMore
     self.loadMoreThreshold = loadMoreThreshold
@@ -285,7 +288,7 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
           if hasError {
             // 首屏加载失败没有卡片可触底，「加载更多」那条自动重试路径到不了这里。
             VStack(spacing: 12) {
-              Text("加载失败")
+              Text(failureReason ?? "加载失败")
                 .font(.body)
                 .foregroundStyle(.secondary)
               Button("重试", action: onRetry)
@@ -404,7 +407,7 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
     .onScrollPhaseChange { _, newPhase in
       domRetention.scrollPhaseChanged(newPhase)
     }
-    .onChange(of: memoryOptimization.isEnabled, initial: true) { _, enabled in
+    .onChange(of: memoryOptimization.isEnabled(using: apiService), initial: true) { _, enabled in
       imageRetention.setUsesFocusWindow(enabled)
     }
     .onAppear {
@@ -444,7 +447,7 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
           item,
           in: navigationCoordinator,
           sourceToken: sourceToken,
-          loadingPosterURL: item.imageURLs.poster
+          loadingPosterURL: item.imageURLs(using: apiService).poster
         )
       }
     }
@@ -499,13 +502,14 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
       return
     }
 
-    APIService.shared.mediaPreloader.focusDidMove(to: item.id, stackID: navigationCoordinator.id)
+    apiService.mediaPreloader.focusDidMove(to: item.id, stackID: navigationCoordinator.id)
     preloadDebouncer.cancel(itemID: item.id, listIdentity: eventIdentity)
     if item.shouldPreloadDetail {
       preloadDebouncer.schedule(
         for: item,
         listIdentity: eventIdentity,
-        stackID: navigationCoordinator.id
+        stackID: navigationCoordinator.id,
+        apiService: apiService
       )
     }
 
@@ -523,6 +527,7 @@ extension MediaGridView where Header == EmptyView {
     isLoading: Bool,
     isLoadingMore: Bool,
     hasError: Bool = false,
+    failureReason: String? = nil,
     onRetry: @escaping () -> Void = {},
     onLoadMore: @escaping (MediaInfo.ID?) -> Void,
     loadMoreThreshold: Int = 24,
@@ -537,6 +542,7 @@ extension MediaGridView where Header == EmptyView {
       isLoading: isLoading,
       isLoadingMore: isLoadingMore,
       hasError: hasError,
+      failureReason: failureReason,
       onRetry: onRetry,
       onLoadMore: onLoadMore,
       loadMoreThreshold: loadMoreThreshold,
@@ -556,6 +562,7 @@ extension MediaGridView where Header == EmptyView, ContextMenu == EmptyView {
     isLoading: Bool,
     isLoadingMore: Bool,
     hasError: Bool = false,
+    failureReason: String? = nil,
     onRetry: @escaping () -> Void = {},
     onLoadMore: @escaping (MediaInfo.ID?) -> Void,
     loadMoreThreshold: Int = 24,
@@ -569,6 +576,7 @@ extension MediaGridView where Header == EmptyView, ContextMenu == EmptyView {
       isLoading: isLoading,
       isLoadingMore: isLoadingMore,
       hasError: hasError,
+      failureReason: failureReason,
       onRetry: onRetry,
       onLoadMore: onLoadMore,
       loadMoreThreshold: loadMoreThreshold,

@@ -492,7 +492,7 @@ final class OpenAPIContractOfflineTests: XCTestCase {
     // 基线刷新是有意为之的摩擦：换基线时必须同时改这一处期望值，避免快照被悄悄替换。
     let baseline = try OpenAPIContractSupport.loadDocument("openapi-baseline.json")
     XCTAssertEqual(baseline.title, "MoviePilot")
-    XCTAssertEqual(baseline.version, "v3.3.4")
+    XCTAssertEqual(baseline.version, "v3.3.7")
     XCTAssertFalse(baseline.paths.isEmpty)
 
     let fork = try XCTUnwrap(
@@ -1120,6 +1120,23 @@ final class OpenAPIContractOfflineTests: XCTestCase {
     )
   }
 
+  func testDownloadAddUnrecognizedFieldsOnlyRegisteredFromBackendV3() throws {
+    // v2.15.6 没有 allow_unrecognized / requires_confirmation，契约不能无条件要求，
+    // 否则对 v2 后端做契约检查会误报缺失字段。
+    let legacy = try XCTUnwrap(
+      TVAPIContractCatalog.operations(backendVersion: "v2.15.6")
+        .first { $0.operationID == "POST /download/add" })
+    XCTAssertFalse(legacy.bodyFields.contains { $0.name == "allow_unrecognized" })
+    XCTAssertFalse(legacy.dependedResponseFields.contains { $0.name == "requires_confirmation" })
+
+    // 官方 v3.0.0 起两个字段都存在，从该版本起登记。
+    let modern = try XCTUnwrap(
+      TVAPIContractCatalog.operations(backendVersion: "v3.0.0")
+        .first { $0.operationID == "POST /download/add" })
+    XCTAssertTrue(modern.bodyFields.contains { $0.name == "allow_unrecognized" })
+    XCTAssertTrue(modern.dependedResponseFields.contains { $0.name == "requires_confirmation" })
+  }
+
   func testDownloadAddNestedSameNameFieldDoesNotInheritRootType() throws {
     let catalog = try downloadAddCatalog()
     let nestedDownloader = nullableSchema(type: "integer")
@@ -1524,13 +1541,30 @@ private func isTorrentResourceStream(_ operation: TVAPIOperation) -> Bool {
 
 @MainActor
 final class OpenAPIContractCatalogIntegrityTests: XCTestCase {
+  func testWidgetContextRequiresOwnerFromVersion320() {
+    let cases: [(String?, Bool)] = [
+      (nil, false), ("unknown", false), ("v3.1.9", false), ("v3.2.0", true), ("v3.3.5", true),
+    ]
+    for (version, supported) in cases {
+      let context = TVAPIContractCatalog.operations(backendVersion: version).filter {
+        $0.pathTemplate == "/widget/context"
+      }
+      XCTAssertEqual(context.count, supported ? 1 : 0, version ?? "nil")
+      for operation in context {
+        XCTAssertEqual(operation.method, "GET")
+        XCTAssertEqual(operation.responseKind, .moviePilotEnvelope)
+        XCTAssertEqual(operation.requiredResponseFields, [TVAPIFields.field("owner", .string, required: true)])
+      }
+    }
+  }
+
   func testManualPagingCatalogMatchesProductionVersionGate() {
     for version: String? in [nil, "unknown", "v3.0.8", "v3.1.2", "v3.1.2-1", "v3.1.4", "v3.1.5", "v3.1.6", "v3.1.7", "v3.1.8", "v3.1.9"] {
       let search = TVAPIContractCatalog.operations(backendVersion: version)
         .filter(isTorrentResourceStream)
       for operation in search {
         XCTAssertEqual(operation.parameters.contains { $0.name == "manual_paging" },
-          ResourceSearchQuery.supportsPaging(backendVersion: version))
+          ResourceSearchQuery.supportsPaging(backendVersion: BackendVersion(version)))
       }
     }
   }
@@ -1606,6 +1640,32 @@ final class OpenAPIContractCatalogIntegrityTests: XCTestCase {
     )
   }
 
+  func testContractSourceScannerReportsSplitFilesAndUnreadableSources() throws {
+    // 正向对照，走真正的扫描入口：只有“无 gap”断言时，扫描漏掉拆出的文件或读不到源码都会静默通过。
+    // 临时仓库里，子目录中的扩展文件带一条未登记路径，固定扫描列表里的 RecommendViewModel 故意缺失。
+    let fileManager = FileManager.default
+    let root = fileManager.temporaryDirectory.appendingPathComponent("contract-scan-\(UUID().uuidString)")
+    defer { try? fileManager.removeItem(at: root) }
+    let services = root.appendingPathComponent("MoviePilot-TV/Services")
+    let viewModels = root.appendingPathComponent("MoviePilot-TV/ViewModels")
+    for directory in [
+      root.appendingPathComponent("MoviePilot-TV.xcodeproj"), services.appendingPathComponent("Probe"), viewModels,
+    ] {
+      try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+    try Data().write(to: services.appendingPathComponent("APIService.swift"))
+    try Data(#"let path = "/contract-scan-probe/split-file/unregistered""#.utf8)
+      .write(to: services.appendingPathComponent("Probe/APIService+Probe.swift"))
+    try Data().write(to: viewModels.appendingPathComponent("ExploreViewModel.swift"))
+
+    let gaps = TVAPIContractSourceScanner.coverageGaps(
+      from: root.appendingPathComponent("MoviePilot-TV-Tests/OpenAPI/Probe.swift").path)
+    let ids = gaps.filter { $0.kind == .sourceUnregistered }.map(\.operationID)
+    XCTAssertTrue(ids.contains("/contract-scan-probe/split-file/unregistered"), "拆出的扩展文件没有被扫描：\(ids)")
+    XCTAssertTrue(ids.contains { $0.hasSuffix("MoviePilot-TV/ViewModels/RecommendViewModel.swift") }, "读不到的源码要报缺口：\(ids)")
+    XCTAssertFalse(ids.contains { $0.hasSuffix("ExploreViewModel.swift") }, "读得到的文件不该报缺口：\(ids)")
+  }
+
   @MainActor
   func testManualTransferCatalogIncludesEncodedTransferType() throws {
     let form = ReorganizeForm(
@@ -1657,7 +1717,8 @@ private func simpleGET() -> JSONValue {
 
 private func bodyOperation(
   properties: [String: JSONValue],
-  required: [String] = []
+  required: [String] = [],
+  responseProperties: [String: JSONValue] = [:]
 ) -> JSONValue {
   .object([
     "requestBody": .object([
@@ -1672,7 +1733,12 @@ private func bodyOperation(
         ])
       ]),
     ]),
-    "responses": successResponse(schema: .object(["type": .string("object")])),
+    "responses": successResponse(
+      schema: .object([
+        "type": .string("object"),
+        "properties": .object(responseProperties),
+      ])
+    ),
   ])
 }
 
@@ -1803,11 +1869,16 @@ private func downloadAddOperation(
     ]),
     "downloader": nullableSchema(type: "string"),
     "save_path": nullableSchema(type: "string"),
+    "allow_unrecognized": nullableSchema(type: "boolean"),
   ]
   for (name, schema) in extraRoot {
     properties[name] = schema
   }
-  return bodyOperation(properties: properties, required: rootRequired)
+  return bodyOperation(
+    properties: properties,
+    required: rootRequired,
+    responseProperties: ["requires_confirmation": nullableSchema(type: "boolean")]
+  )
 }
 
 private func unionResultGET(combinator: String, branches: [JSONValue]) -> JSONValue {

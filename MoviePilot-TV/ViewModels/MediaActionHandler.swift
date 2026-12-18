@@ -104,7 +104,7 @@ class MediaActionHandler: ObservableObject {
   #endif
 
   init(
-    apiService: APIService = .shared,
+    apiService: APIService,
     openRecognitionTimeout: Duration = MediaActionHandler.defaultOpenRecognitionTimeout
   ) {
     self.apiService = apiService
@@ -212,9 +212,9 @@ class MediaActionHandler: ObservableObject {
     loadingPosterURL: URL? = nil,
     sourcePosterSources: [MediaDetailEntryPosterSource] = []
   ) async -> ImageNavigationEntry? {
-    guard !Task.isCancelled, coordinator.isCurrent(sourceToken) else { return nil }
+    guard !Task.isCancelled, coordinator.isCurrent(sourceToken), apiService.requireDetailAccess() else { return nil }
     let sessionSnapshot = apiService.sessionSnapshot()
-    let images = item.imageURLs
+    let images = item.imageURLs(using: apiService)
     let posterURL = loadingPosterURL ?? images.poster
     // 卡片的主图加载失败时会改显示原图，且 TMDB 目标会清空图片路径；保留可重算的来源输入，
     // 既能复用卡片正在显示的那张，也能在图片配置刷新后按当前配置重算，不丢失有效入口图。
@@ -373,7 +373,7 @@ class MediaActionHandler: ObservableObject {
     for item: MediaInfo,
     source: MediaActionSource? = nil
   ) async -> ResourceSearchRequest? {
-    guard source?.isCurrent ?? true else { return nil }
+    guard source?.isCurrent ?? true, apiService.accessPolicy.canSearchResources else { return nil }
     let snapshot = apiService.sessionSnapshot()
     let sites = await SystemViewModel.normalizedDefaultSearchSitesString(apiService: apiService)
     guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled,
@@ -410,7 +410,7 @@ class MediaActionHandler: ObservableObject {
     source: MediaActionSource? = nil,
     attempt: MediaActionAttempt? = nil
   ) async -> SubtitleSearchRequest? {
-    guard apiService.canAccess(.search), SubtitleSearchRequest.supportsSubtitleSearch(item),
+    guard apiService.accessPolicy.canSearchResources, SubtitleSearchRequest.supportsSubtitleSearch(item),
       isActionActive(source: source, attempt: attempt)
     else { return nil }
     let snapshot = apiService.sessionSnapshot()

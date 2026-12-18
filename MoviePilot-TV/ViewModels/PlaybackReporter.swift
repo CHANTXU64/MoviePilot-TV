@@ -6,6 +6,7 @@ import UIKit
 /// 上一次播放的写回也不会晚于下一次播放的写回，把较新的续播点盖回旧值。
 /// 每个请求最多等 15 秒（`MediaServerHTTP.sharedSession`），所以不能让积压无限增长：还没发出的进度只留同一条目最新的一条，
 /// 排进停止或保存进度时，同一条目还没发出的进度（和更早的保存进度）直接丢弃，停止上报不必排在一串过期进度后面。
+/// 队列属于建立它的会话（`PlaybackScope`）：会话拆除后不再发送，已排队和之后排入的都不发。
 @MainActor
 final class PlaybackReporter {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
@@ -47,8 +48,15 @@ final class PlaybackReporter {
   private var nextSequence = 0
   private var drainTask: Task<Void, Never>?
   private var waiters: [Waiter] = []
+  /// 所属播放会话的作用域：拆除后队列整体作废，不再借任何凭据发请求。
+  let scope: PlaybackScope
+
+  init(scope: PlaybackScope) {
+    self.scope = scope
+  }
 
   func enqueue(_ kind: Kind, for item: Item, _ work: @escaping @MainActor () async -> Void) {
+    guard scope.canContinue else { return }
     let superseded: Set<Kind>
     switch kind {
     case .start, .tracks: superseded = []
@@ -85,6 +93,11 @@ final class PlaybackReporter {
 
   private func drain() async {
     while !pending.isEmpty {
+      guard scope.canContinue else {
+        pending.removeAll()
+        resumeFinishedWaiters()
+        break
+      }
       let job = pending.removeFirst()
       runningSequence = job.sequence
       await job.work()
@@ -92,6 +105,15 @@ final class PlaybackReporter {
       resumeFinishedWaiters()
     }
     drainTask = nil
+  }
+
+  /// 会话拆除：丢弃还没发出去的上报，等待者立即结束。已经发出的请求由各自的会话校验负责。
+  func tearDown() {
+    pending.removeAll()
+    drainTask?.cancel()
+    drainTask = nil
+    runningSequence = nil
+    resumeFinishedWaiters()
   }
 
   /// 队列先进先出：序号不大于 `sequence` 的都已发完或被丢弃，等价于正在发送的和排在最前的都比它新。

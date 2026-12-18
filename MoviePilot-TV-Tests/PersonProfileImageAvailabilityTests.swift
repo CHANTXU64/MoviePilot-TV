@@ -16,11 +16,13 @@ import XCTest
 /// 把人员从「有头像」移到「无头像」，不会凭空造出头像。
 @MainActor
 final class PersonProfileImageAvailabilityTests: XCTestCase {
+  @MainActor private lazy var fixtureClient = APIService.isolatedTestingInstance()
+
   private var snapshot: PersonImageServiceSnapshot!
 
   override func setUp() {
     super.setUp()
-    let service = APIService.shared
+    let service = fixtureClient
     snapshot = PersonImageServiceSnapshot.capture(service: service)
     service.baseURLForTesting = "http://person-image-tests.local"
     // 关闭图片缓存，让解析结果只由 source 判定决定，便于断言绝对 URL。
@@ -28,7 +30,7 @@ final class PersonProfileImageAvailabilityTests: XCTestCase {
   }
 
   override func tearDown() {
-    snapshot.restore(to: APIService.shared)
+    snapshot.restore(to: fixtureClient)
     super.tearDown()
   }
 
@@ -50,8 +52,8 @@ final class PersonProfileImageAvailabilityTests: XCTestCase {
       }
       """)
 
-    XCTAssertNil(subject.imageURLs.profile, "只有 large 时不应解析出可渲染头像")
-    XCTAssertFalse(subject.hasUsableProfileImage)
+    XCTAssertNil(subject.imageURLs(using: fixtureClient).profile, "只有 large 时不应解析出可渲染头像")
+    XCTAssertFalse(subject.hasUsableProfileImage(using: fixtureClient))
   }
 
   func testDoubanDefaultAvatarIsNotUsableEvenWithProfilePath() throws {
@@ -65,8 +67,8 @@ final class PersonProfileImageAvailabilityTests: XCTestCase {
       }
       """)
 
-    XCTAssertNil(subject.imageURLs.profile)
-    XCTAssertFalse(subject.hasUsableProfileImage)
+    XCTAssertNil(subject.imageURLs(using: fixtureClient).profile)
+    XCTAssertFalse(subject.hasUsableProfileImage(using: fixtureClient))
   }
 
   func testTMDBEmptyImagesIsNotUsable() throws {
@@ -80,8 +82,8 @@ final class PersonProfileImageAvailabilityTests: XCTestCase {
       }
       """)
 
-    XCTAssertNil(subject.imageURLs.profile)
-    XCTAssertFalse(subject.hasUsableProfileImage)
+    XCTAssertNil(subject.imageURLs(using: fixtureClient).profile)
+    XCTAssertFalse(subject.hasUsableProfileImage(using: fixtureClient))
   }
 
   func testUnsupportedSourceIsNotUsableEvenWithAllRawFields() throws {
@@ -94,7 +96,7 @@ final class PersonProfileImageAvailabilityTests: XCTestCase {
           "avatar": "https://img1.doubanio.com/view/personage/s/public/x.jpg"
         }
         """)
-      XCTAssertFalse(subject.hasUsableProfileImage, "未支持来源不应解析出头像：\(source)")
+      XCTAssertFalse(subject.hasUsableProfileImage(using: fixtureClient), "未支持来源不应解析出头像：\(source)")
     }
   }
 
@@ -109,8 +111,8 @@ final class PersonProfileImageAvailabilityTests: XCTestCase {
       }
       """)
 
-    XCTAssertNotNil(subject.imageURLs.profile)
-    XCTAssertTrue(subject.hasUsableProfileImage)
+    XCTAssertNotNil(subject.imageURLs(using: fixtureClient).profile)
+    XCTAssertTrue(subject.hasUsableProfileImage(using: fixtureClient))
   }
 
   func testAnilistAvatarOnlyIsUsable() throws {
@@ -123,7 +125,7 @@ final class PersonProfileImageAvailabilityTests: XCTestCase {
       }
       """)
 
-    XCTAssertTrue(subject.hasUsableProfileImage)
+    XCTAssertTrue(subject.hasUsableProfileImage(using: fixtureClient))
   }
 
   // MARK: - F-051 出口：职员排序
@@ -148,7 +150,7 @@ final class PersonProfileImageAvailabilityTests: XCTestCase {
       """)
 
     // 占位图的人先进入批次，旧实现会因「原始字段存在」把他判为有头像并保留在前。
-    let crew = StaffManager.processCrew(persons: [placeholderOnly, renderable])
+    let crew = StaffManager.processCrew(persons: [placeholderOnly, renderable], apiService: fixtureClient)
 
     XCTAssertEqual(crew.map(\.name), ["有头像导演", "占位图导演"])
   }
@@ -170,13 +172,13 @@ final class PersonProfileImageAvailabilityTests: XCTestCase {
       }
       """)
 
-    let crew = StaffManager.processCrew(persons: [lowerPriorityWithAvatar, higherPriorityPlaceholder])
+    let crew = StaffManager.processCrew(persons: [lowerPriorityWithAvatar, higherPriorityPlaceholder], apiService: fixtureClient)
 
     XCTAssertEqual(crew.map(\.name), ["占位图导演", "有头像的次要职位"])
   }
 }
 
-/// 保存/恢复 `APIService.shared` 的图片相关配置，避免测试间互相污染。
+/// 保存/恢复 `fixtureClient` 的图片相关配置，避免测试间互相污染。
 @MainActor
 private struct PersonImageServiceSnapshot {
   let baseURL: String
@@ -193,7 +195,7 @@ private struct PersonImageServiceSnapshot {
 
   func restore(to service: APIService) {
     service.baseURLForTesting = baseURL
-    service.settings = settings
+    service.settingsForTesting = settings
     service.useImageCache = useImageCache
   }
 }

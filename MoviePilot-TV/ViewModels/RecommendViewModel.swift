@@ -145,7 +145,7 @@ class RecommendViewModel: ObservableObject {
     return RecommendCategory.allCases.filter { $0 == .all || categories.contains($0) }
   }
 
-  init(selectShelf: Bool = true, apiService: APIService = .shared) {
+  init(selectShelf: Bool = true, apiService: APIService) {
     self.apiService = apiService
     shelves = Self.allShelves
     enableConfig = Dictionary(uniqueKeysWithValues: Self.allShelves.map { ($0.id, true) })
@@ -187,7 +187,7 @@ class RecommendViewModel: ObservableObject {
   private func setupPaginator(for shelf: RecommendShelf) {
     paginator?.cancel()
     paginatorCancellable?.cancel()
-    guard apiService.canAccess(.discovery) else {
+    guard apiService.accessPolicy.canRecommend else {
       paginator = nil
       return
     }
@@ -195,6 +195,7 @@ class RecommendViewModel: ObservableObject {
     var seenKeys = Set<String>()
 
     let newPaginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 24,
       fetcher: { @MainActor [apiService] page in
         try await apiService.fetchRecommend(path: shelf.id, page: page)
@@ -207,9 +208,8 @@ class RecommendViewModel: ObservableObject {
         currentItems.append(contentsOf: uniqueNewItems)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { item in
-        [item.imageURLs.poster].compactMap(\.self)
+      imageWarmURLsProvider: { [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap(\.self)
       },
       onReset: { @MainActor in
         seenKeys.removeAll()
@@ -270,7 +270,7 @@ class RecommendViewModel: ObservableObject {
 
   func refreshSources(selectShelf: Bool = true) async {
     loadConfig()
-    guard apiService.canAccess(.discovery) else { return }
+    guard apiService.accessPolicy.canRecommend else { return }
     sourceCatalogState = .loading
     var loadedExtraSourcesSuccessfully = false
     do {
@@ -284,7 +284,7 @@ class RecommendViewModel: ObservableObject {
       guard !Task.isCancelled else { return }
       // 保留最近成功快照，设置页据此提示失败并提供原地重试。
       Logger.error("动态推荐来源加载失败: \(error)")
-      sourceCatalogState = .failed
+      sourceCatalogState = .failed(APIError.readFailureText(error, fallback: "请检查网络或 MoviePilot 服务。"))
     }
     shelves = Self.mergedShelves(extras: extraSourceSnapshot)
     loadConfig()

@@ -64,29 +64,66 @@ final class TransferHistoryViewModelTests: XCTestCase {
 
     XCTAssertFalse(viewModel.isAiRedoEnabled)
 
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{}"#.utf8)
     )
     XCTAssertFalse(viewModel.isAiRedoEnabled)
 
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":null}"#.utf8)
     )
     XCTAssertFalse(viewModel.isAiRedoEnabled)
 
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":false}"#.utf8)
     )
     XCTAssertFalse(viewModel.isAiRedoEnabled)
 
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
     XCTAssertTrue(viewModel.isAiRedoEnabled)
+  }
+
+  func testHistoryReadFailureIsDistinctFromAnEmptyListAndClearsAfterRetry() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
+    let service = APIService.testingInstance()
+    let snapshot = TransferHistoryServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://transfer-history-tests.local"
+    configureManageUser(service)
+    let stub = TransferHistoryURLProtocol.stub
+    await stub.reset()
+    let model = TransferHistoryViewModel(apiService: service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    for (status, body, reason) in [
+      (403, #"{"detail":"管理员限制了整理历史的访问"}"#, "管理员限制了整理历史的访问"),
+      (200, "{", "无法解析服务器返回的整理历史。"),
+    ] {
+      await stub.setHistoryResponseData(Data(body.utf8), status: status)
+      await model.refresh()
+      XCTAssertEqual(model.listLoadError, reason)
+    }
+    await stub.setHistoryResponseData(Data("{}".utf8), status: 503)
+    await model.refresh()
+    XCTAssertTrue(model.items.isEmpty)
+    XCTAssertEqual(model.listLoadError, "服务器暂时不可用，请稍后再试")
+    await stub.setHistoryResponseData(Data(#"{"list":[],"total":0}"#.utf8))
+    await model.fetchLatest()
+    XCTAssertTrue(model.items.isEmpty)
+    XCTAssertNil(model.listLoadError)
+    await stub.setHistoryResponseData(Data("{}".utf8), status: 429)
+    await model.refresh()
+    XCTAssertEqual(model.listLoadError, "请求过于频繁，请稍后再试")
+    await stub.setHistoryResponseData(Data(#"{"list":[],"total":0}"#.utf8))
+    await model.refresh()
+    XCTAssertTrue(model.items.isEmpty)
+    XCTAssertNil(model.listLoadError)
   }
 
   func testSearchFetcherDoesNotRetainViewModelAfterSearchCompletes() async throws {
@@ -241,8 +278,8 @@ final class TransferHistoryViewModelTests: XCTestCase {
     XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
 
-    let persistenceSnapshot = SystemSessionServiceSnapshot.capture(service: .shared)
-    defer { persistenceSnapshot.restore(to: .shared) }
+    let persistenceSnapshot = APIServicePersistenceSnapshot.capture()
+    defer { persistenceSnapshot.restore() }
     let service = APIService.testingInstance()
 
     await TransferHistoryURLProtocol.stub.reset()
@@ -1084,7 +1121,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
       token: accountA.access_token,
       currentUser: accountA
     )
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1315,7 +1352,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
     await TransferHistoryURLProtocol.stub.reset()
     service.baseURLForTesting = "http://transfer-history-tests.local"
     configureManageUser(service)
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1403,7 +1440,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
     )
   }
 
-  func testAIRedoGatewayStatusShowsProxyTextAndTransportFailureStaysGeneric() async throws {
+  func testAIRedoDistinguishesRejectedAndUnconfirmedSubmissions() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
 
@@ -1413,7 +1450,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
 
     service.baseURLForTesting = "http://transfer-history-tests.local"
     configureManageUser(service)
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1425,49 +1462,65 @@ final class TransferHistoryViewModelTests: XCTestCase {
       #"{"list":[{"id":10,"title":"History","type":"电影","status":true}],"total":1}"#.utf8
     )
 
-    for status in [502, 503, 504] {
-      await TransferHistoryURLProtocol.stub.reset()
-      await TransferHistoryURLProtocol.stub.setHistoryResponseData(historyList)
-      await TransferHistoryURLProtocol.stub.setAiRedoStatusCode(status)
+    let stub = TransferHistoryURLProtocol.stub
+    func submit(status: Int? = nil, transport: URLError.Code? = nil, expected: String) async throws {
+      await stub.reset()
+      await stub.setHistoryResponseData(historyList)
+      await stub.setAiRedoStatusCode(status)
+      await stub.setAiRedoTransportFailure(transport)
       let viewModel = TransferHistoryViewModel(apiService: service)
       viewModel.errorMessage = "旧提示"
-      await viewModel.triggerAiRedo(
-        for: history,
-        sourceSession: viewModel.captureMutationSession()
-      )
-      let expected = "\(status): Gateway Timeout"
-      let deadline = Date().addingTimeInterval(2)
-      while viewModel.errorMessage != expected, Date() < deadline {
-        try? await Task.sleep(nanoseconds: 1_000_000)
+      await viewModel.triggerAiRedo(for: history, sourceSession: viewModel.captureMutationSession())
+      let deadline = ContinuousClock.now + .seconds(2)
+      while viewModel.isAiRedoing && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(5))
       }
       XCTAssertEqual(viewModel.errorMessage, expected)
       XCTAssertFalse(viewModel.isAiRedoing)
       XCTAssertTrue(viewModel.aiRedoingIds.isEmpty)
-      let paths = await TransferHistoryURLProtocol.stub.requestPaths()
-      XCTAssertTrue(paths.contains("/api/v1/history/transfer/10/ai-redo"))
+      let paths = await stub.requestPaths()
+      XCTAssertEqual(paths.filter { $0.hasSuffix("/ai-redo") }.count, 1)
+      XCTAssertFalse(paths.contains { $0.hasSuffix("/single-progress") })
     }
 
-    await TransferHistoryURLProtocol.stub.reset()
-    await TransferHistoryURLProtocol.stub.setHistoryResponseData(historyList)
-    await TransferHistoryURLProtocol.stub.setAiRedoTransportFailure(true)
-    let viewModel = TransferHistoryViewModel(apiService: service)
-    viewModel.errorMessage = "旧提示"
-    await viewModel.triggerAiRedo(
-      for: history,
-      sourceSession: viewModel.captureMutationSession()
-    )
-    let deadline = Date().addingTimeInterval(2)
-    while viewModel.errorMessage != "AI 整理失败", Date() < deadline {
-      try? await Task.sleep(nanoseconds: 1_000_000)
+    try await submit(status: 404, expected: "整理服务拒绝请求")
+    try await submit(status: 429, expected: "整理服务拒绝请求。请求过于频繁，这次操作没有执行，请稍后再试")
+    for status in [408, 500, 502, 503, 504] {
+      try await submit(status: status, expected: "整理服务拒绝请求。" + APIError.unconfirmedWriteText)
     }
-    XCTAssertEqual(viewModel.errorMessage, "AI 整理失败")
-    XCTAssertFalse(viewModel.isAiRedoing)
-    XCTAssertTrue(viewModel.aiRedoingIds.isEmpty)
-    let paths = await TransferHistoryURLProtocol.stub.requestPaths()
-    XCTAssertTrue(paths.contains("/api/v1/history/transfer/10/ai-redo"))
+    try await submit(transport: .cannotConnectToHost, expected: "服务器暂时不可用，这次操作没有执行，请稍后再试")
+    try await submit(transport: .timedOut, expected: APIError.unconfirmedWriteText)
+    try await submit(transport: .networkConnectionLost, expected: APIError.unconfirmedWriteText)
   }
 
-  func testAIRedoCleanEOFWithoutTerminalEventShowsRetryableFailure() async throws {
+  func testAIRedoForbiddenProgressDoesNotRetryAcceptedAction() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://transfer-history-tests.local"
+    configureManageUser(service)
+    service.settingsForTesting = try JSONDecoder().decode(
+      GlobalSettings.self, from: Data(#"{"AI_AGENT_ENABLE":true,"BACKEND_VERSION":"v3.3.5"}"#.utf8))
+    let stub = TransferHistoryURLProtocol.stub
+    await stub.reset()
+    let item = #"{"id":10,"title":"History","type":"电影","status":true}"#
+    await stub.setHistoryResponseData(Data(#"{"list":[\#(item)],"total":1}"#.utf8))
+    await stub.setProgressResponseData(Data(), statusCode: 403)
+    let history = try JSONDecoder().decode(TransferHistory.self, from: Data(item.utf8))
+    let model = TransferHistoryViewModel(apiService: service)
+    await model.triggerAiRedo(for: history, sourceSession: model.captureMutationSession())
+    let deadline = ContinuousClock.now + .seconds(3)
+    while model.errorMessage == nil && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertEqual(model.errorMessage, "AI 整理已提交，无法读取进度（没有权限），请刷新整理历史查看结果。")
+    XCTAssertTrue(model.aiRedoingIds.isEmpty)
+    let paths = await stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/ai-redo") }.count, 1)
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/single-progress") }.count, 1)
+  }
+
+  func testAIRedoCleanEOFWithoutTerminalEventPreservesAcceptance() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
 
@@ -1478,7 +1531,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
     await TransferHistoryURLProtocol.stub.reset()
     service.baseURLForTesting = "http://transfer-history-tests.local"
     configureManageUser(service)
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1504,12 +1557,15 @@ final class TransferHistoryViewModelTests: XCTestCase {
 
     // 进度流对齐 Web：无终态 EOF 会先完成 5 次有限重连，再交付中断结果。
     let deadline = Date().addingTimeInterval(8)
-    while viewModel.errorMessage != "AI 整理连接中断，请重试。", Date() < deadline {
+    while viewModel.errorMessage == nil, Date() < deadline {
       try await Task.sleep(nanoseconds: 1_000_000)
     }
 
     XCTAssertFalse(viewModel.isAiRedoing)
-    XCTAssertEqual(viewModel.errorMessage, "AI 整理连接中断，请重试。")
+    XCTAssertEqual(viewModel.errorMessage, "AI 整理已提交，进度连接中断，请刷新整理历史查看结果。")
+    let paths = await TransferHistoryURLProtocol.stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/ai-redo") }.count, 1)
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/single-progress") }.count, 6)
   }
 
   func testAIRedoDoesNotPostWhenSessionChangesAfterValidation() async throws {
@@ -1535,7 +1591,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
       token: accountA.access_token,
       currentUser: accountA
     )
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1587,13 +1643,12 @@ final class TransferHistoryViewModelTests: XCTestCase {
     XCTAssertEqual(historyRequestCounts, [100])
   }
 
-  func testAIRedoClearsPendingStateWhenSameProfileRefreshCancelsStream() async throws {
+  func testAIRedoAppliesFinalProgressAfterSameAccountTokenRefresh() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
 
-    let sharedService = APIService.shared
-    let persistenceSnapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { persistenceSnapshot.restore(to: sharedService) }
+    let persistenceSnapshot = APIServicePersistenceSnapshot.capture()
+    defer { persistenceSnapshot.restore() }
     let service = APIService.testingInstance()
 
     await TransferHistoryURLProtocol.stub.reset()
@@ -1613,7 +1668,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
       token: accountA.access_token,
       currentUser: accountA
     )
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1651,28 +1706,30 @@ final class TransferHistoryViewModelTests: XCTestCase {
       token: refreshedAccountA.access_token,
       currentUser: refreshedAccountA
     )
+    // 同账号续期保留已受理任务的终态。页面先结束整理动画，刷新列表后才发布业务错误。
+    let terminal = expectation(description: "换票后收到 AI 整理的最终结果")
+    let observation = viewModel.$errorMessage.compactMap { $0 }.first().sink { _ in terminal.fulfill() }
+    defer { observation.cancel() }
     await progressGate.open()
 
-    let deadline = Date().addingTimeInterval(2)
-    while viewModel.isAiRedoing, Date() < deadline {
-      try await Task.sleep(nanoseconds: 1_000_000)
-    }
+    await fulfillment(of: [terminal], timeout: 2)
+    XCTAssertEqual(viewModel.errorMessage, "AI 整理业务失败")
     XCTAssertFalse(viewModel.isAiRedoing)
     XCTAssertTrue(viewModel.aiRedoingIds.isEmpty)
-    XCTAssertNil(viewModel.errorMessage)
     let paths = await TransferHistoryURLProtocol.stub.requestPaths()
-    XCTAssertFalse(paths.contains("/api/v1/system/setting/public/Storages"))
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/ai-redo") }.count, 1)
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/single-progress") }.count, 1)
+    XCTAssertTrue(paths.contains("/api/v1/system/setting/public/Storages"))
     let historyRequestCounts = await TransferHistoryURLProtocol.stub.recordedHistoryRequestCounts()
-    XCTAssertEqual(historyRequestCounts, [100])
+    XCTAssertEqual(historyRequestCounts, [100, 20])
   }
 
   func testAIRedoDoesNotRefreshWhenSessionChangesAfterFinalProgressEvent() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
 
-    let sharedService = APIService.shared
-    let persistenceSnapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { persistenceSnapshot.restore(to: sharedService) }
+    let persistenceSnapshot = APIServicePersistenceSnapshot.capture()
+    defer { persistenceSnapshot.restore() }
     let service = APIService.testingInstance()
 
     await TransferHistoryURLProtocol.stub.reset()
@@ -1693,7 +1750,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
       token: accountA.access_token,
       currentUser: accountA
     )
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"AI_AGENT_ENABLE":true}"#.utf8)
     )
@@ -1746,7 +1803,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
   }
 
   private func configureManageUser(_ service: APIService) {
-    service.currentUserForTesting = Token(
+    let user = Token(
       access_token: "transfer-history-manager-tests",
       token_type: "bearer",
       super_user: FlexibleBool(false),
@@ -1756,9 +1813,11 @@ final class TransferHistoryViewModelTests: XCTestCase {
         UserPermissionKey.subscribe.rawValue: false,
         UserPermissionKey.manage.rawValue: true,
       ],
+      user_id: 1,
       user_name: "transfer-manager",
       avatar: nil
     )
+    service.replaceSessionForTesting(baseURL: service.baseURL, token: user.access_token, currentUser: user)
   }
 
   func testStorageNamesResolveInstanceIDsAndLegacyTypeAliases() {
@@ -1831,7 +1890,7 @@ private struct TransferHistoryServiceSnapshot {
       token: token,
       currentUser: currentUser
     )
-    service.settings = settings
+    service.settingsForTesting = settings
 
     if let serverURLDefaults {
       UserDefaults.standard.set(serverURLDefaults, forKey: "serverURL")
@@ -1869,13 +1928,15 @@ private actor TransferHistoryURLProtocolStub {
   private var storageGate: TransferHistoryAsyncGate?
   private var historyGate: TransferHistoryAsyncGate?
   private var historyResponseData: Data?
+  private var historyStatus = 200
   private var historyResponseDataByPage: [Int: Data] = [:]
   private var deleteGate: TransferHistoryAsyncGate?
   private var deleteResponseData: Data?
   private var recordedDeleteRequestCount = 0
   private var progressGate: TransferHistoryAsyncGate?
+  private var progressStatusCode = 200
   private var aiRedoStatusCode: Int?
-  private var aiRedoTransportFailure = false
+  private var aiRedoTransportFailure: URLError.Code?
   private var progressResponseData = Data(
     #"data: {"enable":false,"data":{"success":false,"error_i18n":"AI 整理业务失败"}}"#
       .appending("\n\n").utf8
@@ -1887,13 +1948,15 @@ private actor TransferHistoryURLProtocolStub {
     storageGate = nil
     historyGate = nil
     historyResponseData = nil
+    historyStatus = 200
     historyResponseDataByPage.removeAll()
     deleteGate = nil
     deleteResponseData = nil
     recordedDeleteRequestCount = 0
     progressGate = nil
+    progressStatusCode = 200
     aiRedoStatusCode = nil
-    aiRedoTransportFailure = false
+    aiRedoTransportFailure = nil
     progressResponseData = Data(
       #"data: {"enable":false,"data":{"success":false,"error_i18n":"AI 整理业务失败"}}"#
         .appending("\n\n").utf8
@@ -1908,7 +1971,8 @@ private actor TransferHistoryURLProtocolStub {
     storageGate = gate
   }
 
-  func setHistoryResponseData(_ data: Data?) {
+  func setHistoryResponseData(_ data: Data?, status: Int = 200) {
+    historyStatus = status
     historyResponseData = data
   }
 
@@ -1925,16 +1989,17 @@ private actor TransferHistoryURLProtocolStub {
     progressGate = gate
   }
 
-  func setProgressResponseData(_ data: Data) {
+  func setProgressResponseData(_ data: Data, statusCode: Int = 200) {
     progressResponseData = data
+    progressStatusCode = statusCode
   }
 
   func setAiRedoStatusCode(_ code: Int?) {
     aiRedoStatusCode = code
   }
 
-  func setAiRedoTransportFailure(_ failed: Bool) {
-    aiRedoTransportFailure = failed
+  func setAiRedoTransportFailure(_ code: URLError.Code?) {
+    aiRedoTransportFailure = code
   }
 
   func response(for request: URLRequest) async throws -> TransferHistoryHTTPStubResponse {
@@ -1978,7 +2043,7 @@ private actor TransferHistoryURLProtocolStub {
       }
       let page = queryItems?.first(where: { $0.name == "page" })?.value.flatMap(Int.init)
       let response = TransferHistoryHTTPStubResponse(
-        statusCode: 200,
+        statusCode: historyStatus,
         data: page.flatMap({ historyResponseDataByPage[$0] })
           ?? historyResponseData
           ?? Data(
@@ -1994,13 +2059,13 @@ private actor TransferHistoryURLProtocolStub {
       }
       return response
     case "/api/v1/history/transfer/10/ai-redo":
-      if aiRedoTransportFailure {
-        throw URLError(.cannotConnectToHost)
+      if let aiRedoTransportFailure {
+        throw URLError(aiRedoTransportFailure)
       }
       if let aiRedoStatusCode {
         return TransferHistoryHTTPStubResponse(
           statusCode: aiRedoStatusCode,
-          data: Data(#"{"detail":"Gateway Timeout"}"#.utf8),
+          data: Data((aiRedoStatusCode == 429 ? #"{"detail":"整理服务拒绝请求。"}"# : #"{"detail":"整理服务拒绝请求"}"#).utf8),
           gate: nil
         )
       }
@@ -2029,7 +2094,7 @@ private actor TransferHistoryURLProtocolStub {
       )
     case "/api/v1/system/progress/single-progress":
       let response = TransferHistoryHTTPStubResponse(
-        statusCode: 200,
+        statusCode: progressStatusCode,
         data: progressResponseData,
         gate: progressGate
       )

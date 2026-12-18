@@ -519,11 +519,16 @@ nonisolated enum ExploreSourcePolicy: Sendable {
 }
 
 /// 插件目录在本次进入编辑页后的状态。
-nonisolated enum SourceCatalogState: Sendable {
+nonisolated enum SourceCatalogState: Equatable, Sendable {
   case idle
   case loading
   case loaded
-  case failed
+  case failed(String)
+
+  var failureMessage: String? {
+    guard case .failed(let message) = self else { return nil }
+    return message
+  }
 }
 
 // MARK: - ViewModel
@@ -693,7 +698,7 @@ class ExploreViewModel: ObservableObject {
   private var lastPaginatorReloadKey: String?
 
   init(
-    apiService: APIService = .shared,
+    apiService: APIService,
     configuration: ExploreConfiguration = ExploreConfiguration(),
     sourcePolicy: ExploreSourcePolicy = .browse
   ) {
@@ -1072,19 +1077,20 @@ class ExploreViewModel: ObservableObject {
   private func setupPaginator(for path: String) {
     paginator?.cancel()
     paginatorCancellable?.cancel()
-    guard apiService.canAccess(.discovery) else {
+    guard apiService.accessPolicy.canExplore else {
       paginator = nil
       return
     }
 
     var seenKeys = Set<String>()
     let source = selectedSource
-    guard source != .subscriptionShare || apiService.canAccess(.subscribe) else {
+    guard source != .subscriptionShare || apiService.accessPolicy.canViewShares else {
       paginator = nil
       return
     }
 
     let newPaginator = Paginator<MediaInfo>(
+      apiService: apiService,
       threshold: 24,
       fetcher: { @MainActor [apiService, source, path] page in
         switch source {
@@ -1115,9 +1121,8 @@ class ExploreViewModel: ObservableObject {
         currentItems.append(contentsOf: uniqueNewItems)
         return true
       },
-      imageWarmer: apiService.imageWarmer,
-      imageWarmURLsProvider: { item in
-        [item.imageURLs.poster].compactMap(\.self)
+      imageWarmURLsProvider: { [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap(\.self)
       },
       onReset: { @MainActor in
         seenKeys.removeAll()
@@ -1255,7 +1260,7 @@ class ExploreViewModel: ObservableObject {
   }
 
   /// 探索页 VM：冷启动读取持久化默认。供 StateObject autoclosure 延迟到首次使用才解码。
-  static func makeBrowseViewModel(apiService: APIService = .shared) -> ExploreViewModel {
+  static func makeBrowseViewModel(apiService: APIService) -> ExploreViewModel {
     let saved = storedDefaultConfiguration()
     return ExploreViewModel(
       apiService: apiService,
@@ -1361,7 +1366,7 @@ class ExploreViewModel: ObservableObject {
     // 先按最新显隐/权限重建可用来源，不沿用上一次 applySources 留下的旧列表。
     applySources()
 
-    guard apiService.canAccess(.discovery) else { return }
+    guard apiService.accessPolicy.canExplore else { return }
     sourceCatalogState = .loading
     do {
       let sources = try await apiService.fetchDiscoverSources()
@@ -1382,7 +1387,7 @@ class ExploreViewModel: ObservableObject {
         response: nil
       )
       applySources()
-      sourceCatalogState = .failed
+      sourceCatalogState = .failed(APIError.readFailureText(error, fallback: "请检查网络或 MoviePilot 服务。"))
     }
   }
 
@@ -1399,13 +1404,13 @@ class ExploreViewModel: ObservableObject {
 
   /// 重建可用来源并解析最新描述。
   private func applySources() {
-    guard apiService.canAccess(.discovery) else {
+    guard apiService.accessPolicy.canExplore else {
       availableSources = []
       if loadsResults { teardownPaginator() }
       return
     }
     var sources = DiscoverSource.allCases.filter {
-      $0 != .subscriptionShare || apiService.canAccess(.subscribe)
+      $0 != .subscriptionShare || apiService.accessPolicy.canViewShares
     }
     sources.append(contentsOf: extraSourceSnapshot.map(DiscoverSource.custom))
 
@@ -1421,6 +1426,8 @@ class ExploreViewModel: ObservableObject {
     if !loadsResults {
       if let latest = sources.first(where: { $0.id == selectedSource.id }) {
         applyDescriptor(of: latest)
+      } else if selectedSource == .subscriptionShare && !apiService.accessPolicy.canViewShares {
+        if let fallback = sources.first { selectSource(fallback) }
       } else {
         // 目录里已经没有这个来源：保留旧描述供 Top Shelf 草稿继续展示和编辑。
         sources.insert(selectedSource, at: 0)

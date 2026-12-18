@@ -5,6 +5,8 @@ import XCTest
 
 @MainActor
 final class PersonDecodingTests: XCTestCase {
+  @MainActor private lazy var fixtureClient = APIService.isolatedTestingInstance()
+
   func testPersonDedupUsesSourceScopedIdentityAndFiltersCurrentBatchDuplicates() throws {
     let people = try JSONDecoder().decode(
       [Person].self,
@@ -28,7 +30,7 @@ final class PersonDecodingTests: XCTestCase {
   }
 
   func testDecodesDoubanPersonSearchImagesWithObjectEntries() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = PersonDecodingServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -89,7 +91,7 @@ final class PersonDecodingTests: XCTestCase {
       "https://img1.doubanio.com/view/personage/l/public/711926d2a5ec146221bea858987bab19.jpg"
     )
 
-    let imageURL = try XCTUnwrap(doubanPerson.imageURLs.profile)
+    let imageURL = try XCTUnwrap(doubanPerson.imageURLs(using: service).profile)
     let components = try XCTUnwrap(URLComponents(url: imageURL, resolvingAgainstBaseURL: false))
     let queryItems = Dictionary(
       uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") }
@@ -104,7 +106,7 @@ final class PersonDecodingTests: XCTestCase {
   }
 
   func testDecodesAniListPersonDetailsAndUsesLargeImage() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = PersonDecodingServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -132,7 +134,7 @@ final class PersonDecodingTests: XCTestCase {
 
     XCTAssertEqual(person.raw_id, "95012")
     XCTAssertEqual(
-      person.imageURLs.profile?.absoluteString,
+      person.imageURLs(using: service).profile?.absoluteString,
       "https://s4.anilist.co/file/anilistcdn/staff/large/95012.jpg"
     )
     let renderedBiography = String(
@@ -144,7 +146,7 @@ final class PersonDecodingTests: XCTestCase {
   }
 
   func testDecodesAniListMediaCreditImageObjects() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = PersonDecodingServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -173,7 +175,7 @@ final class PersonDecodingTests: XCTestCase {
     )
 
     XCTAssertEqual(
-      person.imageURLs.profile?.absoluteString,
+      person.imageURLs(using: service).profile?.absoluteString,
       "https://s4.anilist.co/file/anilistcdn/staff/large/95012.jpg"
     )
     XCTAssertEqual(
@@ -319,12 +321,12 @@ final class PersonDecodingTests: XCTestCase {
   }
 
   func testPersonImageSelectionMatchesWebForEverySourceAndFallback() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = PersonDecodingServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
     service.baseURLForTesting = "http://moviepilot.local"
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"TMDB_IMAGE_DOMAIN":"tmdb-images.local"}"#.utf8)
     )
@@ -448,7 +450,7 @@ final class PersonDecodingTests: XCTestCase {
   }
 
   func testPersonCreditsRejectsMissingOrUnsupportedSource() async {
-    let service = APIService.shared
+    let service = fixtureClient
     let invalidSources: [String?] = [nil, "tvdb"]
 
     for source in invalidSources {
@@ -463,11 +465,11 @@ final class PersonDecodingTests: XCTestCase {
   }
 
   func testEmbeddedDirectorInheritsDeclaredMediaSourceForImageAndRoute() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = PersonDecodingServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
-    service.settings = try JSONDecoder().decode(
+    service.settingsForTesting = try JSONDecoder().decode(
       GlobalSettings.self,
       from: Data(#"{"TMDB_IMAGE_DOMAIN":"tmdb-images.local"}"#.utf8)
     )
@@ -495,13 +497,13 @@ final class PersonDecodingTests: XCTestCase {
 
     let embeddedDirector = try XCTUnwrap(media.directors?.first)
     XCTAssertNil(embeddedDirector.source)
-    XCTAssertNil(embeddedDirector.imageURLs.profile)
+    XCTAssertNil(embeddedDirector.imageURLs(using: service).profile)
 
     let resolvedDirector = try XCTUnwrap(media.resolvedDirectors.first)
     XCTAssertEqual(resolvedDirector.source, "themoviedb")
     XCTAssertEqual(resolvedDirector.id, "themoviedb-123")
     XCTAssertEqual(
-      resolvedDirector.imageURLs.profile?.absoluteString,
+      resolvedDirector.imageURLs(using: service).profile?.absoluteString,
       "https://tmdb-images.local/t/p/w600_and_h900_bestv2/director.jpg"
     )
   }
@@ -515,7 +517,7 @@ final class PersonDecodingTests: XCTestCase {
     for fallback in [nil, "tvdb"] as [String?] {
       let resolvedDirector = director.resolvingRouteSource(fallback: fallback)
       XCTAssertNil(resolvedDirector.source)
-      XCTAssertNil(resolvedDirector.imageURLs.profile)
+      XCTAssertNil(resolvedDirector.imageURLs(using: fixtureClient).profile)
     }
   }
 
@@ -552,7 +554,7 @@ final class PersonDecodingTests: XCTestCase {
   }
 
   func testAniListEmbeddedDirectorSupportsNestedAvatarAfterSourceResolution() throws {
-    let service = APIService.shared
+    let service = fixtureClient
     let snapshot = PersonDecodingServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
@@ -583,7 +585,7 @@ final class PersonDecodingTests: XCTestCase {
     XCTAssertEqual(director.source, "anilist")
     XCTAssertEqual(director.name, "Atsumi Tanezaki")
     XCTAssertEqual(
-      director.imageURLs.profile?.absoluteString,
+      director.imageURLs(using: service).profile?.absoluteString,
       "https://anilist.local/staff/large.jpg"
     )
   }
@@ -606,7 +608,7 @@ private struct PersonDecodingServiceSnapshot {
 
   func restore(to service: APIService) {
     service.baseURLForTesting = baseURL
-    service.settings = settings
+    service.settingsForTesting = settings
     service.useImageCache = useImageCache
   }
 }

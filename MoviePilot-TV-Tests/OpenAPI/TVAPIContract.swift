@@ -370,7 +370,7 @@ enum TVAPIContractCatalog {
 
   static func operations(backendVersion: String?) -> [TVAPIOperation] {
     var items: [TVAPIOperation] = []
-    items.append(contentsOf: sessionOperations)
+    items.append(contentsOf: sessionOperations(backendVersion: backendVersion))
     items.append(contentsOf: systemOperations)
     items.append(contentsOf: dashboardOperations)
     items.append(contentsOf: mediaOperations)
@@ -378,7 +378,7 @@ enum TVAPIContractCatalog {
     items.append(contentsOf: discoverOperations(backendVersion: backendVersion))
     items.append(contentsOf: personOperations)
     items.append(contentsOf: searchOperations(backendVersion: backendVersion))
-    items.append(contentsOf: downloadOperations)
+    items.append(contentsOf: downloadOperations(backendVersion: backendVersion))
     items.append(contentsOf: transferOperations)
     items.append(contentsOf: siteOperations)
     items.append(contentsOf: subscribeOperations)
@@ -424,8 +424,8 @@ enum TVAPIContractCatalog {
   private static let sideEffect = TVAPITestCoverage.liveSideEffect
   private static let mutationUnit: TVAPITestCoverage = [.urlProtocol, .unitDecoding]
 
-  private static var sessionOperations: [TVAPIOperation] {
-    [
+  private static func sessionOperations(backendVersion: String?) -> [TVAPIOperation] {
+    var operations = [
       TVAPIOperationBuilder.mutation(
         "POST",
         "/login/access-token",
@@ -453,6 +453,16 @@ enum TVAPIContractCatalog {
         coverage: [.liveReadOnly, .urlProtocol]
       ),
     ]
+    // 登录时归属和版本并行探测，旧版后端缺少该接口是预期行为。
+    if BackendVersionGate.isAvailableForReading(since: "v3.2.0", version: BackendVersion(backendVersion)) {
+      operations.append(
+        TVAPIOperationBuilder.get(
+          "/widget/context",
+          requiredResponse: [TVAPIFields.field("owner", .string, required: true)],
+          coverage: protocolOnly
+        ))
+    }
+    return operations
   }
 
   private static var systemOperations: [TVAPIOperation] {
@@ -626,7 +636,7 @@ enum TVAPIContractCatalog {
   }
 
   private static func mediaMappingOperations(backendVersion: String?) -> [TVAPIOperation] {
-    guard BackendVersionGate.isAvailable(since: "v3.2.7", backendVersion: backendVersion) else {
+    guard BackendVersionGate.isAvailableForReading(since: "v3.2.7", version: BackendVersion(backendVersion)) else {
       return []
     }
     let mappingResponse = [
@@ -651,7 +661,7 @@ enum TVAPIContractCatalog {
         notes: ">= v3.2.7；非 TMDB 来源到 TMDB 的共享映射，未命中返回 data: null"
       )
     ]
-    if BackendVersionGate.isAvailable(since: "v3.2.9", backendVersion: backendVersion) {
+    if BackendVersionGate.isAvailableForReading(since: "v3.2.9", version: BackendVersion(backendVersion)) {
       operations.append(
         TVAPIOperationBuilder.mutation(
           "POST",
@@ -672,7 +682,7 @@ enum TVAPIContractCatalog {
   }
 
   private static func discoverOperations(backendVersion: String?) -> [TVAPIOperation] {
-    let supportsDoubanDiscussion = DoubanDiscussionAvailability.supports(backendVersion: backendVersion)
+    let supportsDoubanDiscussion = DoubanDiscussionAvailability.supports(backendVersion: BackendVersion(backendVersion))
     let page = [TVAPIParam.query("page", type: .integer)]
     let discoverPaths = [
       "/discover/tmdb_movies",
@@ -950,8 +960,19 @@ enum TVAPIContractCatalog {
     ]
   }
 
-  private static var downloadOperations: [TVAPIOperation] {
-    [
+  private static func downloadOperations(backendVersion: String?) -> [TVAPIOperation] {
+    var addBody: [TVAPIField] = [
+      TVAPIFields.field("torrent_in", .object, required: true),
+      TVAPIFields.field("downloader", .string),
+      TVAPIFields.field("save_path", .string),
+    ]
+    var addDependedResponse: [TVAPIField] = []
+    // 未识别资源确认只在 v3.0.0 起成立；v2.15.6 没有这两个字段，契约不能无条件要求。
+    if BackendVersionGate.isAvailableForReading(since: "v3.0.0", version: BackendVersion(backendVersion)) {
+      addBody.append(TVAPIFields.field("allow_unrecognized", .boolean))
+      addDependedResponse.append(TVAPIFields.field("requires_confirmation", .boolean))
+    }
+    return [
       TVAPIOperationBuilder.get("/download/clients", coverage: read),
       TVAPIOperationBuilder.get(
         "/download/",
@@ -980,11 +1001,8 @@ enum TVAPIContractCatalog {
       TVAPIOperationBuilder.mutation(
         "POST",
         "/download/add",
-        body: [
-          TVAPIFields.field("torrent_in", .object, required: true),
-          TVAPIFields.field("downloader", .string),
-          TVAPIFields.field("save_path", .string),
-        ],
+        body: addBody,
+        dependedResponse: addDependedResponse,
         coverage: mutationUnit
       ),
       TVAPIOperationBuilder.mutation(
@@ -1131,6 +1149,16 @@ enum TVAPIContractCatalog {
         body: TVAPIFields.subscribeCreate,
         dependedResponse: [TVAPIFields.field("id", .integer)],
         coverage: mutationUnit
+      ),
+      TVAPIOperationBuilder.get(
+        "/rule/custom",
+        query: [TVAPIParam.query("include_group_refs", alwaysSent: true, type: .boolean)],
+        coverage: [.urlProtocol, .unitDecoding]
+      ),
+      TVAPIOperationBuilder.get(
+        "/rule/groups",
+        query: [TVAPIParam.query("include_usage", alwaysSent: true, type: .boolean)],
+        coverage: [.urlProtocol, .unitDecoding]
       ),
       TVAPIOperationBuilder.mutation(
         "POST",

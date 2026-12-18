@@ -8,6 +8,7 @@ nonisolated enum EmbyClientError: LocalizedError, Equatable {
   case certificate
   case http(Int)
   case invalidResponse
+  case untrustedRedirect(RedirectFailure)
   case invalidURL
 
   var errorDescription: String? {
@@ -22,6 +23,8 @@ nonisolated enum EmbyClientError: LocalizedError, Equatable {
       return "Emby 返回错误（HTTP \(status)）"
     case .invalidResponse:
       return "Emby 返回的数据无法识别"
+    case .untrustedRedirect(let failure):
+      return failure.message
     case .invalidURL:
       return "Emby 地址无效"
     }
@@ -40,6 +43,7 @@ nonisolated enum EmbyClientError: LocalizedError, Equatable {
     case .http(let status) where (500..<600).contains(status): .serverError(status)
     case .http(let status): .status(status)
     case .invalidResponse: .invalidResponse
+    case .untrustedRedirect(let failure): .untrustedRedirect(failure)
     case .invalidURL: .invalidURL
     }
   }
@@ -111,7 +115,7 @@ struct EmbyClient {
     itemID: String, selection: EmbyDirectPlay.Selection, playSessionID: String?
   ) throws -> URL {
     try url(
-      ["Videos", itemID, "stream.\(selection.fileExtension)"],
+      ["Videos", itemID, selection.fileExtension.map { "stream.\($0)" } ?? "stream"],
       query: [
         "Static": "true",
         "MediaSourceId": selection.source.id,
@@ -191,11 +195,12 @@ struct EmbyClient {
     return try await Self.decode([EmbyUser].self, from: data)
   }
 
-  /// 条目不在这台服务器上（HTTP 404）时返回 nil。400 等其他错误照常抛出，不当作不在。
+  /// 404 或返回了其他条目时，所请求的条目不可用。播放和进度写回都不能借用其他条目的数据。
   func item(id: String, userID: String, timeout: TimeInterval? = nil) async throws -> EmbyItem? {
     do {
       let data = try await send(url(["Users", userID, "Items", id]), timeout: timeout)
-      return try await Self.decode(EmbyItem.self, from: data)
+      let item = try await Self.decode(EmbyItem.self, from: data)
+      return item.id == id ? item : nil
     } catch EmbyClientError.http(404) {
       return nil
     }
@@ -211,11 +216,15 @@ struct EmbyClient {
 
   /// 按外部编号找条目（`AnyProviderIdEquals`，如 `tmdb.12345`），返回的是这台服务器自己的条目 ID。
   /// 不认识这个参数的服务器会返回不相干的条目，调用方须再核对返回条目的类型和编号。
-  /// 详情页起播和电影进度查询都用它找到服务器条目：带上简介、首播日期和版本列表，
-  /// MoviePilot 缺展示信息时用前两项，花絮排首位时靠版本列表取回正片片长。
+  /// 带上简介和首播日期，MoviePilot 缺展示信息时用。
+  /// `includingMediaSources`：详情页进度分母修正要按版本列表取回正片片长（花絮排首位时）；起播和查找条目
+  /// 只需要编号和展示信息，不带版本列表，减少回包和解析开销。
   func items(
-    withAnyProviderID keys: [String], type: String?, userID: String, timeout: TimeInterval? = nil
+    withAnyProviderID keys: [String], type: String?, userID: String, includingMediaSources: Bool = false,
+    timeout: TimeInterval? = nil
   ) async throws -> [EmbyItem] {
+    let fields =
+      includingMediaSources ? "ProviderIds,Overview,PremiereDate,MediaSources" : "ProviderIds,Overview,PremiereDate"
     let data = try await send(
       url(
         ["Users", userID, "Items"],
@@ -223,7 +232,7 @@ struct EmbyClient {
           "Recursive": "true",
           "AnyProviderIdEquals": keys.joined(separator: ","),
           "IncludeItemTypes": type,
-          "Fields": "ProviderIds,Overview,PremiereDate,MediaSources",
+          "Fields": fields,
           "Limit": "20",
         ]),
       timeout: timeout)
@@ -288,7 +297,7 @@ struct EmbyClient {
         ]),
       ])
     ])
-    let data = try await send(target, method: "POST", body: profile)
+    let data = try await send(target, semantics: .queryPost, body: profile)
     return try await Self.decode(EmbyPlaybackInfo.self, from: data)
   }
 
@@ -306,13 +315,13 @@ struct EmbyClient {
 
   /// 播放状态上报，让 Emby 后台显示“正在播放”。
   func report(_ event: PlaybackEvent, body: [String: JSONValue]) async throws {
-    _ = try await send(url(event.pathSegments), method: "POST", body: .object(body))
+    _ = try await send(url(event.pathSegments), semantics: .mutation(method: "POST"), body: .object(body))
   }
 
   /// 直接写入用户观看数据（续播点、已看完）。系统密钥上报的播放状态可能不归属任何用户，续播点以此为准。
   func updateUserData(userID: String, itemID: String, userData: [String: JSONValue]) async throws {
     _ = try await send(
-      url(["Users", userID, "Items", itemID, "UserData"]), method: "POST", body: .object(userData))
+      url(["Users", userID, "Items", itemID, "UserData"]), semantics: .mutation(method: "POST"), body: .object(userData))
   }
 
   /// 可选的媒体库和各自的文件夹（MoviePilot 叫 Emby 刷新时也按它找媒体库）。
@@ -335,12 +344,12 @@ struct EmbyClient {
 
   /// 重新扫描一个条目（一部剧或一个媒体库）下面的文件，参数同 MoviePilot。Emby 受理后在后台扫描。
   func refreshItem(id: String) async throws {
-    _ = try await send(url(["Items", id, "Refresh"], query: ["Recursive": "true"]), method: "POST")
+    _ = try await send(url(["Items", id, "Refresh"], query: ["Recursive": "true"]), semantics: .mutation(method: "POST"))
   }
 
   /// 扫描整个库（所有媒体库）。
   func refreshAllLibraries() async throws {
-    _ = try await send(url(["Library", "Refresh"]), method: "POST")
+    _ = try await send(url(["Library", "Refresh"]), semantics: .mutation(method: "POST"))
   }
 
   // MARK: - 传输
@@ -362,10 +371,10 @@ struct EmbyClient {
   }
 
   private func send(
-    _ url: URL, method: String = "GET", body: JSONValue? = nil, timeout: TimeInterval? = nil
+    _ url: URL, semantics: RequestSemantics = .read, body: JSONValue? = nil, timeout: TimeInterval? = nil
   ) async throws -> Data {
     var request = URLRequest(url: url)
-    request.httpMethod = method
+    request.httpMethod = semantics.httpMethod
     request.setValue("application/json", forHTTPHeaderField: "Accept")
     request.setValue(apiKey, forHTTPHeaderField: "X-Emby-Token")
     request.setValue(authorizationHeader, forHTTPHeaderField: "X-Emby-Authorization")
@@ -375,17 +384,30 @@ struct EmbyClient {
       request.httpBody = try Self.encoder.encode(body)
     }
 
+    // 只在同一台服务器、配置的反代前缀内跟随跳转。
+    // 写请求还会按 `RequestRedirectPolicy` 的方法规则处理。密钥放在请求头里，不靠系统的跳转默认。
+    let redirect = RequestRedirectDelegate(
+      template: request,
+      semantics: semantics,
+      boundary: .mediaServer(baseURL: baseURL),
+      credentials: { [apiKey = apiKey, authorization = authorizationHeader] _ in
+        ["X-Emby-Token": apiKey, "X-Emby-Authorization": authorization]
+      }
+    )
+
     let data: Data
     let response: URLResponse
     do {
-      (data, response) = try await session.data(for: request)
+      (data, response) = try await session.data(for: request, delegate: redirect)
     } catch let error as URLError {
       if error.code == .cancelled { throw CancellationError() }
+      if let failure = redirect.failure(on: error) { throw EmbyClientError.untrustedRedirect(failure) }
       if Self.certificateErrors.contains(error.code) { throw EmbyClientError.certificate }
       throw EmbyClientError.unreachable(
         transportSecurity: error.code == .appTransportSecurityRequiresSecureConnection)
     }
     try Task.checkCancellation()
+    if let failure = redirect.failure(for: response) { throw EmbyClientError.untrustedRedirect(failure) }
     guard let http = response as? HTTPURLResponse else { throw EmbyClientError.invalidResponse }
     guard (200..<300).contains(http.statusCode) else { throw EmbyClientError.http(http.statusCode) }
     return data

@@ -6,13 +6,15 @@ class SubscriptionHandler: ObservableObject {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  @Published var sheetSubscribe: Subscribe?
-  @Published var sheetIsNewSubscription = false
+  @Published var editorRequest: SubscriptionEditorRequest?
   @Published var tvSubscribeRequest: SubscribeSeasonRequest?
   /// 打开另一个分享时清掉上一个分享的复用失败提示，免得新面板一打开就显示别人的错误。
   @Published var forkSheetRequest: SubscribeShare? {
     didSet {
-      if forkSheetRequest?.id != oldValue?.id { forkErrorMessage = nil }
+      if forkSheetRequest?.id != oldValue?.id {
+        forkOperationError = nil
+        activeForkOperation?.dismissed = true
+      }
     }
   }
   @Published private(set) var isUnsubscribing = false
@@ -20,16 +22,15 @@ class SubscriptionHandler: ObservableObject {
   @Published var notificationMessage = ""
   @Published var notificationType: NotificationType = .info
   @Published var notificationSerial = 0
-  @Published private(set) var forkErrorMessage: String?
+  @Published private var forkOperationError: String?
+  var forkErrorMessage: String? { forkCapability.unavailableReason ?? forkOperationError }
   @Published private(set) var unsubscribeConfirmationMessage: String?
 
   private let apiService: APIService
   private var cancellables = Set<AnyCancellable>()
 
   var forkCapability: BackendCapability {
-    BackendCapabilities.capability(
-      for: .forkSubscription,
-      backendVersion: apiService.settings?.BACKEND_VERSION)
+    BackendCapabilities.capability(for: .forkSubscription, version: apiService.backendVersion)
   }
   private let injectedMediaPreloader: MediaPreloader?
   /// 调用时解析当前会话的预载器，避免持有已拆除作用域里的旧实例。
@@ -39,26 +40,42 @@ class SubscriptionHandler: ObservableObject {
   private var isCheckingSubscription = false
   /// 最近一次 Fork 的成功收据：POST 已创建订阅、但编辑器（GET）尚未完成。GET 成功后才清除。
   private var pendingForkReceipt: PendingForkReceipt?
-  /// 最近一次 fork(share:) 调用的 operation 代际，用于丢弃旧操作的迟到错误与呈现。
-  private var activeForkOperation: UUID?
-  private enum UnsubscribeTarget {
-    case media(String)
-    case subscription(Int)
+  /// 关闭面板后不再提交或呈现。已经发出的 POST 仍接收回执，重开同一分享只重试编辑器。
+  private struct ForkOperation: Equatable {
+    let id = UUID()
+    let shareID: String
+    var dismissed = false
   }
-
-  private var pendingUnsubscribe: (
-    item: MediaInfo, target: UnsubscribeTarget, snapshot: APIServiceSessionSnapshot
-  )?
+  /// 同一份分享也可能被关闭后重新打开。用本次操作的 id 区分，旧请求的错误和编辑器不能覆盖新面板。
+  private var activeForkOperation: ForkOperation?
+  private var pendingUnsubscribe: (item: MediaInfo, target: SubscriptionWriteTarget)?
 
   init(
-    apiService: APIService = .shared,
+    apiService: APIService,
     mediaPreloader: MediaPreloader? = nil
   ) {
     self.apiService = apiService
     self.injectedMediaPreloader = mediaPreloader
-    apiService.$settings.sink { [weak self] _ in
+    apiService.sessionScope.$confirmedMenuSubscriptions
+      .dropFirst()
+      .sink { [weak self] _ in self?.objectWillChange.send() }
+      .store(in: &cancellables)
+    apiService.backendVersionChanges.sink { [weak self] _ in
       self?.objectWillChange.send()
     }.store(in: &cancellables)
+  }
+
+  func isSubscribedForMenu(_ item: MediaInfo) -> Bool {
+    if let status = mediaPreloader.peekTask(for: item)?.isSubscribed { return status }
+    guard let key = SessionScope.MenuSubscription(item) else { return false }
+    return apiService.sessionScope.confirmedMenuSubscriptions[key] != nil
+  }
+
+  private func recordMenuSubscription(_ id: Int?, for item: MediaInfo) {
+    guard let key = SessionScope.MenuSubscription(item) else { return }
+    let scope = apiService.sessionScope
+    guard scope.confirmedMenuSubscriptions[key] != id else { return }
+    scope.confirmedMenuSubscriptions[key] = id
   }
 
   /// `movieMappingSource` 仅在快捷菜单把豆瓣/Bangumi/AniList 电影映射到 TMDB 目标时传入：
@@ -68,19 +85,21 @@ class SubscriptionHandler: ObservableObject {
     expectedSubscribed: Bool,
     movieMappingSource: MediaInfo? = nil
   ) {
-    guard apiService.canAccess(.subscribe) else { return }
+    guard apiService.accessPolicy.canSubscribe else { return }
     guard !item.isCollection, item.type != "音乐" else { return }
 
     if item.canDirectlySubscribe {
       guard !isCheckingSubscription, !isUnsubscribing else { return }
       isCheckingSubscription = true
+      let snapshot = apiService.sessionSnapshot()
       Task {
         defer { isCheckingSubscription = false }
         do {
-          let snapshot = apiService.sessionSnapshot()
+          try apiService.validateSessionSnapshot(snapshot)
           let status = try await subscriptionRecord(for: item, snapshot: snapshot)
           let latestSubscribed = status.exists
           guard apiService.isSessionUnchanged(from: snapshot) else { return }
+          recordMenuSubscription(status.subscriptionID, for: item)
 
           // 菜单显示意图与最新状态不一致时只刷新，不把“订阅”反转成取消操作。
           guard latestSubscribed == expectedSubscribed else {
@@ -103,26 +122,27 @@ class SubscriptionHandler: ObservableObject {
               mediaPreloader.peekTask(for: item)?.isSubscribed = true
               showUnsubscribeFailure(
                 for: item,
-                message: "无法确认是哪条订阅，请到订阅列表里取消。"
+                message: SubscriptionCancelConfirmation.unresolvedMessage(for: item, access: apiService.accessPolicy)
               )
               return
             }
             guard apiService.isSessionUnchanged(from: snapshot) else { return }
-            pendingUnsubscribe = (item, target, snapshot)
+            pendingUnsubscribe = (item, target)
             unsubscribeConfirmationMessage = SubscriptionCancelConfirmation.headerMessage(
               for: item
             )
           } else {
             guard apiService.isSessionUnchanged(from: snapshot) else { return }
-            // For directly subscribable non-TV media, show edit sheet
-            self.sheetIsNewSubscription = true
-            self.sheetSubscribe = mediaInfoToSubscribeRequest(item)
+            editorRequest = SubscriptionEditorRequest(
+              subscribe: mediaInfoToSubscribeRequest(item), origin: apiService.subscriptionOrigin, isNewSubscription: true)
           }
         } catch is CancellationError {
           return
         } catch {
           Logger.error("Failed to check subscription before opening editor: \(error)")
-          self.showNotification(message: "暂时无法确认订阅状态，请稍后重试。", type: .error)
+          guard apiService.isSessionUnchanged(from: snapshot) else { return }
+          showNotification(
+            message: APIError.readFailureText(error, fallback: "暂时无法确认订阅状态，请稍后重试。"), type: .error)
         }
       }
     } else {
@@ -135,15 +155,25 @@ class SubscriptionHandler: ObservableObject {
     }
   }
 
+  @discardableResult
+  func updatePreloadedSubscription(afterSaving saved: Subscribe, requested: Subscribe? = nil) -> Bool {
+    let media = saved.navigationMediaInfo()
+    recordMenuSubscription(saved.id, for: media)
+    var aliases = Set<MediaIdentity>()
+    // 后端可能将本次新增的豆瓣等电影转换为 TMDB。原卡片也要更新，删除仍须重新核对记录。
+    if let requested, requested.id == nil, requested.type == "电影", saved.type == requested.type,
+      requested.season == saved.season, let source = requested.identity, source != saved.identity {
+      recordMenuSubscription(saved.id, for: requested.navigationMediaInfo())
+      aliases.insert(source)
+    }
+    return mediaPreloader.markSubscribed(for: media, aliases: aliases)
+  }
+
   func confirmUnsubscribe() {
     guard let pendingUnsubscribe else { return }
     dismissUnsubscribeConfirmation()
     Task {
-      await unsubscribe(
-        pendingUnsubscribe.item,
-        target: pendingUnsubscribe.target,
-        snapshot: pendingUnsubscribe.snapshot
-      )
+      await unsubscribe(pendingUnsubscribe.item, target: pendingUnsubscribe.target)
     }
   }
 
@@ -154,54 +184,39 @@ class SubscriptionHandler: ObservableObject {
 
   func cancelPresentation() {
     dismissUnsubscribeConfirmation()
-    sheetSubscribe = nil
+    editorRequest = nil
     tvSubscribeRequest = nil
     forkSheetRequest = nil
-    activeForkOperation = nil
+    activeForkOperation?.dismissed = true
     pendingForkReceipt = nil
-    forkErrorMessage = nil
+    forkOperationError = nil
   }
 
-  private func unsubscribe(
-    _ item: MediaInfo,
-    target: UnsubscribeTarget,
-    snapshot: APIServiceSessionSnapshot
-  ) async {
+  private func unsubscribe(_ item: MediaInfo, target: SubscriptionWriteTarget) async {
     guard !isUnsubscribing else { return }
     isUnsubscribing = true
     defer { isUnsubscribing = false }
 
     do {
-      guard apiService.canAccess(.subscribe) else { return }
-      try apiService.validateSessionSnapshot(snapshot)
-      let result: (success: Bool, message: String?)
-      let mediaId: String?
-      switch target {
-      case .media(let id):
-        result = try await apiService.deleteSubscriptionResult(mediaId: id, season: item.season)
-        mediaId = id
-      case .subscription(let id):
-        result = (try await apiService.deleteSubscription(id: id), nil)
-        mediaId = nil
-      }
-      try apiService.validateSessionSnapshot(snapshot)
-      guard result.success else {
-        showUnsubscribeFailure(for: item, message: result.message)
+      guard apiService.accessPolicy.canSubscribe else { return }
+      let success = try await apiService.withVerifiedSubscription(target, perform: apiService.deleteSubscription)
+      try apiService.validateSessionSnapshot(target.snapshot)
+      guard success == true else {
+        showUnsubscribeFailure(for: item, message: nil)
         return
       }
-      (mediaPreloader.peekTask(for: item) ?? mediaId.flatMap(mediaPreloader.findTask(byMediaId:)))?
-        .isSubscribed = false
+      mediaPreloader.peekTask(for: item)?.isSubscribed = false
       NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
     } catch is CancellationError {
       return
     } catch {
       Logger.error("Failed to remove subscription: \(error)")
-      showUnsubscribeFailure(for: item, message: error.localizedDescription)
+      showUnsubscribeFailure(for: item, message: APIError.failureText(error, fallback: error.localizedDescription))
     }
   }
 
   func fork(share: SubscribeShare) async -> Int? {
-    guard apiService.canAccess(.subscribe) else { return nil }
+    guard apiService.accessPolicy.canViewShares else { return nil }
     guard let profileKey = apiService.profileKey else { return nil }
 
     // POST 已成功但编辑器尚未完成（GET 失败或未执行）时，同一分享再次点击只重试 GET，
@@ -213,48 +228,50 @@ class SubscriptionHandler: ObservableObject {
       return receipt.subscriptionId
     }
 
-    if let reason = forkCapability.unavailableReason {
-      forkErrorMessage = reason
-      return nil
-    }
+    guard forkCapability.isAvailable else { return nil }
 
-    let operationID = UUID()
-    activeForkOperation = operationID
-    forkErrorMessage = nil
+    guard activeForkOperation?.shareID != share.id else { return nil }
+    let operation = ForkOperation(shareID: share.id)
+    activeForkOperation = operation
+    forkOperationError = nil
     let snapshot = apiService.sessionSnapshot()
     defer {
-      if activeForkOperation == operationID {
+      if activeForkOperation?.id == operation.id {
         activeForkOperation = nil
       }
     }
 
     do {
-      let subscriptionId = try await apiService.forkSubscription(share: share)
+      let subscriptionId = try await apiService.withVerifiedMutation {
+        guard activeForkOperation == operation else { throw CancellationError() }
+        return try await apiService.forkSubscription(share: share)
+      }
       guard apiService.isSessionUnchanged(from: snapshot),
         apiService.profileKey == profileKey,
-        activeForkOperation == operationID
+        activeForkOperation?.id == operation.id
       else { return nil }
       pendingForkReceipt = PendingForkReceipt(
-        operationID: operationID,
+        operationID: operation.id,
         subscriptionId: subscriptionId,
         profileKey: profileKey,
         shareID: share.id
       )
       NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
-      return subscriptionId
+      return activeForkOperation == operation ? subscriptionId : nil
     } catch is CancellationError {
       return nil
     } catch {
-      guard activeForkOperation == operationID else { return nil }
+      guard activeForkOperation == operation else { return nil }
       Logger.error("Failed to fork subscription: \(error)")
       let title = share.displayTitle ?? "该订阅"
-      forkErrorMessage = "暂时无法复用订阅《\(title)》，请稍后重试。"
+      forkOperationError = APIError.failureText(
+        error, fallback: "暂时无法复用订阅《\(title)》，请稍后重试。", prefix: "复用订阅《\(title)》时")
       return nil
     }
   }
 
   func fetchSubscriptionAndShowEditor(subId: Int) async {
-    guard apiService.canAccess(.subscribe) else { return }
+    guard apiService.accessPolicy.canSubscribe else { return }
 
     do {
       // 本请求是否属于一次已产生收据的 Fork 操作；无收据的调用保持既有直接打开语义。
@@ -268,7 +285,9 @@ class SubscriptionHandler: ObservableObject {
           throw CancellationError()
         }
       }
+      let origin = apiService.subscriptionOrigin
       let subscription = try await apiService.fetchSubscription(id: subId)
+      try apiService.validateSessionSnapshot(origin.snapshot)
       // GET 完成后，有收据的请求必须是仍未退休的当前操作，否则视为迟到的旧请求丢弃结果。
       if let receiptForThisRequest {
         guard let currentReceipt = pendingForkReceipt,
@@ -281,14 +300,13 @@ class SubscriptionHandler: ObservableObject {
         // 编辑器成功打开后操作完成；再次点击同一分享是新的合法 Fork。
         pendingForkReceipt = nil
       }
-      sheetIsNewSubscription = false
-      self.sheetSubscribe = subscription
+      editorRequest = SubscriptionEditorRequest(subscribe: subscription, origin: origin)
     } catch is CancellationError {
       // 迟到、退休或取消的请求直接终止，不影响当前收据。
       return
     } catch {
       // GET 失败保留收据：同一分享再次点击时只重试 GET，不重复 POST。
-      showNotification(message: "加载订阅失败: \(error.localizedDescription)", type: .error)
+      showNotification(message: "加载订阅失败，\(APIError.readFailureText(error))", type: .error)
     }
   }
 
@@ -365,31 +383,13 @@ class SubscriptionHandler: ObservableObject {
     for item: MediaInfo,
     movieMappingSource: MediaInfo?,
     expectedSubscriptionID: Int?
-  ) async throws -> UnsubscribeTarget? {
-    if apiService.normalizeMediaType(item.type ?? "") == "movie" {
-      // 电影与剧集共用数字 ID，媒体级 DELETE 会连带删除同号剧集。
-      // 映射目标必须用（来源, 目标）冻结精确电影记录；冻结不到就不删。
-      let exactID: Int?
-      if let movieMappingSource {
-        // 菜单按 TMDB 目标显示状态；确认时必须先冻结同一目标的记录，
-        // 避免原来源与目标各有一条订阅时删到原来源那条。
-        exactID = try await apiService.fetchExactMovieSubscriptionID(
-          for: item, mappedTo: movieMappingSource)
-      } else {
-        let mapped = mediaPreloader.peekTask(for: item)?
-          .mappedMovieTarget(for: subscriptionStatusMedia(for: item))
-        exactID = try await apiService.fetchExactMovieSubscriptionID(
-          for: item, mappedTo: mapped ?? item)
-      }
-      // 状态复查命中 701 后，严格定位若只能找到 702，不能把删除目标换掉。
-      guard let exactID, exactID == expectedSubscriptionID else { return nil }
-      return .subscription(exactID)
-    }
-    return try await apiService.fetchSubscriptionLookup(
-      media: item,
-      season: item.season,
-      includeVideoMetadataFallback: false
-    ).map { .media($0.mediaId) }
+  ) async throws -> SubscriptionWriteTarget? {
+    // 菜单切到 TMDB 时先核对显示目标。精确查询的编号必须与状态复查一致。
+    let mapped = movieMappingSource ?? mediaPreloader.peekTask(for: item)?
+      .mappedMovieTarget(for: subscriptionStatusMedia(for: item))
+    guard let target = try await apiService.fetchExactMovieSubscription(for: item, mappedTo: mapped ?? item),
+      target.id == expectedSubscriptionID else { return nil }
+    return target
   }
 
   private func showUnsubscribeFailure(for item: MediaInfo, message: String?) {

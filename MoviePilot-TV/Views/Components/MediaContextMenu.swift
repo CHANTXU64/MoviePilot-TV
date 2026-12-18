@@ -26,6 +26,7 @@ nonisolated enum MediaDetailMenuPolicy {
 }
 
 struct MediaContextMenuItems: View {
+  @EnvironmentObject private var apiService: APIService
   let item: MediaInfo
   @ObservedObject var subscriptionHandler: SubscriptionHandler
   @EnvironmentObject var mediaActionHandler: MediaActionHandler
@@ -35,15 +36,15 @@ struct MediaContextMenuItems: View {
   var onSubscribe: ((MediaInfo) -> Void)? = nil
 
   private var canSubscribeMedia: Bool {
-    APIService.shared.canAccess(.subscribe)
+    apiService.accessPolicy.canSubscribe
   }
 
   private var canSearchResources: Bool {
-    APIService.shared.canAccess(.search)
+    apiService.accessPolicy.canSearchResources
   }
 
   private var usesDefaultTMDBDetail: Bool {
-    SystemViewModel.shouldDefaultOpenTMDBDetail && APIService.shared.supportsTMDBRecognitionReporting
+    SystemViewModel.shouldDefaultOpenTMDBDetail && apiService.supportsTMDBRecognitionReporting
   }
 
   private var alternateDetailSourceTitle: String? {
@@ -52,7 +53,7 @@ struct MediaContextMenuItems: View {
   }
 
   private var switchedTMDBTarget: MediaInfo? {
-    APIService.shared.mediaPreloader.switchedTMDBTarget(for: item)
+    apiService.mediaPreloader.switchedTMDBTarget(for: item)
   }
 
   private var subscribeTarget: MediaInfo {
@@ -61,7 +62,7 @@ struct MediaContextMenuItems: View {
   }
 
   var body: some View {
-    if canSubscribeMedia, !item.isCollection, item.type != "音乐", let share = item.subscribeShare {
+    if apiService.accessPolicy.canViewShares, !item.isCollection, item.type != "音乐", let share = item.subscribeShare {
       // 订阅分享的专属菜单
       Button {
         subscriptionHandler.forkSheetRequest = share
@@ -73,30 +74,32 @@ struct MediaContextMenuItems: View {
       .disabled(!subscriptionHandler.forkCapability.isAvailable)
     }
 
-    Button {
-      // 按默认详情来源打开：豆瓣、Bangumi、AniList 条目先识别 TMDB，识别不到再打开原来源页。
-      let sourceToken = navigationCoordinator.sourceToken()
-      Task { @MainActor in
-        await mediaActionHandler.openMediaDetail(
-          item,
-          in: navigationCoordinator,
-          sourceToken: sourceToken,
-          loadingPosterURL: item.imageURLs.poster
-        )
+    if navigationCoordinator.canViewDetails {
+      Button {
+        // 按默认详情来源打开：豆瓣、Bangumi、AniList 条目先识别 TMDB，识别不到再打开原来源页。
+        let sourceToken = navigationCoordinator.sourceToken()
+        Task { @MainActor in
+          await mediaActionHandler.openMediaDetail(
+            item,
+            in: navigationCoordinator,
+            sourceToken: sourceToken,
+            loadingPosterURL: item.imageURLs(using: apiService).poster
+          )
+        }
+      } label: {
+        Label("详情", systemImage: AppSymbol.details)
       }
-    } label: {
-      Label("详情", systemImage: AppSymbol.details)
     }
 
     if !item.isCollection {
       // 默认打开 TMDB 时，长按提供原来源详情页；关闭时仍是 TMDB 详情页。
-      if let alternateDetailSourceTitle {
+      if navigationCoordinator.canViewDetails, let alternateDetailSourceTitle {
         Button {
-          navigationCoordinator.push(item, loadingPosterURL: item.imageURLs.poster)
+          navigationCoordinator.push(item, loadingPosterURL: item.imageURLs(using: apiService).poster)
         } label: {
           Label(alternateDetailSourceTitle, systemImage: AppSymbol.details)
         }
-      } else if item.canJumpToTMDB {
+      } else if navigationCoordinator.canViewDetails, item.canJumpToTMDB {
         // TMDB 详情页：复用 MediaActionHandler 逻辑，点击时实时获取/识别 TMDB ID
         // 不依赖预加载状态，按钮永远可点，避免菜单状态不刷新的问题
         Button {
@@ -106,7 +109,7 @@ struct MediaContextMenuItems: View {
           Task {
             // 优先传入预加载的映射目标或 tmdbId，避免重复网络请求；真正需要发识别请求时才开启进度。
             // ⚠️ 此处在 Button 操作中（非 body 渲染），可安全使用 getTask
-            let preloadTask = APIService.shared.mediaPreloader.getTask(for: item)
+            let preloadTask = apiService.mediaPreloader.getTask(for: item)
             let preloadedTarget = preloadTask?.tmdbTarget
             let preloadedTmdbId = MediaIdentifier.validNumericIdentifier(preloadTask?.tmdbId)
             let detail = preloadTask?.fullDetail ?? item
@@ -129,12 +132,12 @@ struct MediaContextMenuItems: View {
               )
             }
             if let target {
-              let images = item.imageURLs
+              let images = item.imageURLs(using: apiService)
               navigationCoordinator.push(
                 target,
                 loadingPosterURL: images.poster,
                 sourcePosterSources: MediaDetailPlaceholderImage.posterSources(
-                  for: item, using: APIService.shared),
+                  for: item, using: apiService),
                 ifCurrent: navigationSource
               )
             }
@@ -144,27 +147,23 @@ struct MediaContextMenuItems: View {
         }
       }
 
-      // 订阅按钮：预加载状态只控制显示；点击后由 Handler 向后端复查
-      // ⚠️ 使用 peekTask（纯读取），避免在 body 渲染期间修改预载任务生命周期状态。
-      // 映射已切到 TMDB 目标时，订阅状态和操作目标都必须跟随目标，不能读已释放的原来源任务。
-      let subscribeItem = subscribeTarget
-      let mappingSource = switchedTMDBTarget != nil ? item : nil
-      let preloadedSubscribed = APIService.shared.mediaPreloader
-        .peekTask(for: subscribeItem)?.isSubscribed
-
       if canSubscribeMedia, item.type != "音乐" {
+        // 显示和点击使用同一份目标与意图，后端复核不依赖详情是否预载。
+        let subscribeItem = subscribeTarget
+        let mappingSource = switchedTMDBTarget != nil ? item : nil
+        let subscribed = subscriptionHandler.isSubscribedForMenu(subscribeItem)
         Button {
           if let onSubscribe = onSubscribe {
             onSubscribe(subscribeItem)
           } else {
             subscriptionHandler.handleSubscribe(
               subscribeItem,
-              expectedSubscribed: preloadedSubscribed == true,
+              expectedSubscribed: subscribed,
               movieMappingSource: mappingSource
             )
           }
         } label: {
-          if subscribeItem.canDirectlySubscribe, let subscribed = preloadedSubscribed, subscribed {
+          if subscribeItem.canDirectlySubscribe, subscribed {
             Label("已订阅", systemImage: AppSymbol.subscribed)
           } else {
             Label(

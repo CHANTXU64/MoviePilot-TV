@@ -11,12 +11,12 @@ nonisolated enum EpisodeTrialAvailability {
   /// 版本号无法区分这两种构建，入口仅向可解析的 v3.2.10 及以上版本开放。
   static let minimumBackendVersion = "v3.2.10"
 
-  static func supports(backendVersion: String?) -> Bool {
-    BackendVersionGate.isAvailable(since: minimumBackendVersion, backendVersion: backendVersion)
+  static func supports(backendVersion: BackendVersion) -> Bool {
+    BackendVersionGate.isAvailableForReading(since: minimumBackendVersion, version: backendVersion)
   }
 
   /// 试看要读写所有人的订阅、下载器和整理记录，只对管理员开放。
-  static func isAvailable(canRequestSuperUserEndpoints: Bool, backendVersion: String?) -> Bool {
+  static func isAvailable(canRequestSuperUserEndpoints: Bool, backendVersion: BackendVersion) -> Bool {
     canRequestSuperUserEndpoints && supports(backendVersion: backendVersion)
   }
 
@@ -25,7 +25,7 @@ nonisolated enum EpisodeTrialAvailability {
   }
 
   /// 当前账号、服务器为什么用不了试看，写给用户看；能用时为 nil。
-  static func unavailableReason(canRequestSuperUserEndpoints: Bool, backendVersion: String?) -> String? {
+  static func unavailableReason(canRequestSuperUserEndpoints: Bool, backendVersion: BackendVersion) -> String? {
     switch (canRequestSuperUserEndpoints, supports(backendVersion: backendVersion)) {
     case (true, true): nil
     case (false, true): "试看需要管理员账号"
@@ -560,6 +560,23 @@ nonisolated struct EpisodeTrialCredential: Codable, Equatable, Sendable {
   var fingerprints: Set<String> = []
   /// 补搜回执给的批次；回执丢了从订阅行的手动搜索状态补。
   var batchID: String?
+  /// 只持久化被拒绝的写入阶段，避免保存地址或请求内容。旧凭据没有这个字段。
+  enum Write: String, Codable, Sendable {
+    case create, prepare, search, cancel, delete
+
+    var message: String {
+      switch self {
+      case .create: "创建试看订阅被服务器跳转拦截，请检查服务器地址或反向代理配置后重试。"
+      case .prepare: "服务器跳转被拦截，已暂停配置试看订阅。请检查服务器地址或反向代理配置后取消试看。"
+      case .search: "试看补搜被服务器跳转拦截，正在核对搜索是否已提交。请检查服务器地址或反向代理配置，也可以取消试看。"
+      case .cancel, .delete: "清理试看订阅被服务器跳转拦截，请检查服务器地址或反向代理配置后再次取消试看。"
+      }
+    }
+  }
+  var blockedWrite: Write?
+  /// 取消被拦截时保留用户意图，界面重新允许手动取消。
+  var isCancelling: Bool { cancelRequested && blockedWrite == nil }
+
   /// 订阅的添加时间（MoviePilot 建订阅时按自己的时钟写入），第一次读到带着本机标记的订阅时记下。
   /// 订阅 ID 删掉后会被复用，交接下载跟踪时据此排除更早的下载记录。旧版本解码时忽略这个字段。
   var subscribedAt: String?
@@ -567,6 +584,13 @@ nonisolated struct EpisodeTrialCredential: Codable, Equatable, Sendable {
   var cancelRequested = false
   /// 重试也不会变的失败的说明。记下后不再推进，只停掉搜索、核对后删掉订阅，结局显示这段说明。
   var failure: String?
+  /// 补搜已明确被拒绝，只剩清理临时订阅。即使重启也不能重新补搜。
+  var searchRejection: String?
+
+  var failureEnding: EpisodeTrialEnding? {
+    if let searchRejection { return .searchIncomplete(searchRejection) }
+    return failure.map(EpisodeTrialEnding.failed)
+  }
 }
 
 nonisolated enum EpisodeTrialTemporarySubscription {
@@ -871,7 +895,7 @@ nonisolated struct EpisodeTrialHold: Hashable, Sendable {
     Set(credentials.compactMap { credential in
       credential.subscriptionID.map {
         EpisodeTrialHold(
-          subscriptionID: $0, marker: credential.marker, state: credential.cancelRequested ? .cancelling : .active)
+          subscriptionID: $0, marker: credential.marker, state: credential.isCancelling ? .cancelling : .active)
       }
     })
   }
@@ -887,7 +911,16 @@ nonisolated struct EpisodeTrialHold: Hashable, Sendable {
 nonisolated enum EpisodeTrialCancelOutcome: Equatable, Sendable {
   case done
   case pending
+  case blocked
   case failed
+
+  var failureMessage: String? {
+    switch self {
+    case .blocked: EpisodeTrialCredential.Write.cancel.message
+    case .failed: EpisodeTrialHoldNotice.cancelFailure
+    case .done, .pending: nil
+    }
+  }
 }
 
 /// 碰到试看订阅时的系统提示框文字，订阅面板、首页订阅卡和季订阅页共用。

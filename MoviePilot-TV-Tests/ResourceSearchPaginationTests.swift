@@ -20,7 +20,7 @@ final class ResourceSearchPaginationTests: XCTestCase {
     api.replaceSessionForTesting(baseURL: "https://pagination-tests.local", token: "test",
       currentUser: Token(access_token: "test", token_type: "bearer", super_user: FlexibleBool(admin),
         permissions: ["search": true], user_id: 929, user_name: "pagination-test", avatar: nil))
-    api.settings = try JSONDecoder().decode(GlobalSettings.self, from: json(["BACKEND_VERSION": version]))
+    api.settingsForTesting = try JSONDecoder().decode(GlobalSettings.self, from: json(["BACKEND_VERSION": version]))
     return api
   }
 
@@ -35,10 +35,10 @@ final class ResourceSearchPaginationTests: XCTestCase {
 
   func testVersionGateIncludesHotfixBoundaryAndFutureStableVersions() {
     for version in ["v3.1.2-1", "v3.1.2-2", "v3.1.3", "v4.0.0"] {
-      XCTAssertTrue(ResourceSearchQuery.supportsPaging(backendVersion: version))
+      XCTAssertTrue(ResourceSearchQuery.supportsPaging(backendVersion: BackendVersion(version)))
     }
     for version: String? in [nil, "unknown", "v3.1.2", "v3.1.1", "v3.1.2-beta"] {
-      XCTAssertFalse(ResourceSearchQuery.supportsPaging(backendVersion: version))
+      XCTAssertFalse(ResourceSearchQuery.supportsPaging(backendVersion: BackendVersion(version)))
     }
   }
 
@@ -150,7 +150,7 @@ final class ResourceSearchPaginationTests: XCTestCase {
         }
         let failed = try await legacySearch(first + done, version: version, media: media, fallbackSucceeds: false)
         XCTAssertTrue(failed.items.isEmpty)
-        XCTAssertNotNil(failed.error)
+        XCTAssertEqual(failed.error, "服务器暂时不可用，请稍后再试")
       }
     }
   }
@@ -353,7 +353,7 @@ final class ResourceSearchPaginationTests: XCTestCase {
     let results = PagedResourceResultsView(search: session, onCancel: { model.cancelPagedSearch() }) {
       Text("资源搜索")
     }
-    let host = UIHostingController(rootView: NavigationStack { results }.environment(\.scenePhase, .active))
+    let host = UIHostingController(rootView: NavigationStack { results }.environmentObject(api).environment(\.scenePhase, .active))
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
     let window = UIWindow(windowScene: scene)
@@ -639,6 +639,27 @@ final class ResourceSearchPaginationTests: XCTestCase {
     XCTAssertTrue(session.rows.allSatisfy { $0.context.isFilteredOut })
   }
 
+  func testVersionLossExplainsInactiveRulesAndReappliesThemWithoutRestartingSearch() async throws {
+    let api = try service()
+    let key = "selectedCustomFilterRuleId_\(try XCTUnwrap(api.profileKey))"
+    UserDefaults.standard.set("hard", forKey: key)
+    defer { UserDefaults.standard.removeObject(forKey: key) }
+    PaginationURLProtocol.rulesBody = #"{"rules":[{"id":"hard","name":"h","include":"keep"}]}"#
+    PaginationURLProtocol.enqueue(source: nil, page: 0, body: frame("replace", items: [item("keep"), item("other")], sources: []))
+    let session = ResourceSearchSession(query: .init(keyword: "test"), apiService: api)
+    session.start()
+    try await settled(session)
+    XCTAssertEqual(session.rows.count, 1)
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: nil)
+    try await until { session.rows.count == 2 && !session.isBusy }
+    XCTAssertTrue(session.ruleNotice?.contains("未应用") == true)
+    XCTAssertEqual(UserDefaults.standard.string(forKey: key), "hard")
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    try await until { session.rows.count == 1 && !session.isBusy }
+    XCTAssertNil(session.ruleNotice)
+    XCTAssertEqual(PaginationURLProtocol.requests.count, 1)
+  }
+
   func testClearingOrFailingRulesExplicitlyRestoresRawResults() async throws {
     let api = try service(admin: true)
     let key = "selectedCustomFilterRuleId_\(try XCTUnwrap(api.profileKey))"
@@ -877,22 +898,21 @@ final class ResourceSearchPaginationTests: XCTestCase {
     XCTAssertEqual(PaginationURLProtocol.requests.count, 1)
   }
 
-  func testSameAccountTokenRefreshFinishesCollectionWithoutPublishingPreview() async throws {
+  func testSameAccountTokenRefreshKeepsActiveCollection() async throws {
     let api = try service()
     PaginationURLProtocol.enqueue(source: nil, page: 0, body: frame("append", items: [item("old")]), finish: false)
     let session = ResourceSearchSession(query: .init(keyword: "test"), apiService: api)
     session.start(); try await until { session.retainedCount == 1 }
-    let identity = api.uiIdentity
+    let identity = api.session.instanceID
     api.replaceSessionForTesting(baseURL: api.baseURL, token: "refreshed", currentUser: api.currentUser)
-    XCTAssertEqual(api.uiIdentity, identity, "此路径不会依靠根视图重建收尾")
-    XCTAssertFalse(session.isBusy)
-    XCTAssertFalse(session.rulePending)
-    XCTAssertFalse(session.canContinue)
-    XCTAssertFalse(session.canRestart)
-    XCTAssertNotNil(session.errorMessage)
-    session.continueSearch(); session.restart(); session.updateProjection()
-    await Task.yield()
-    XCTAssertTrue(session.rows.isEmpty)
+    XCTAssertEqual(api.session.instanceID, identity, "此路径不会依靠根视图重建收尾")
+    XCTAssertTrue(session.isBusy)
+    XCTAssertNil(session.errorMessage)
+    XCTAssertTrue(PaginationURLProtocol.sendHeldSearch(frame("append", items: [item("later")])))
+    try await until { session.retainedCount == 2 || !session.isBusy }
+    session.stop()
+    try await until { !session.isBusy }
+    XCTAssertEqual(session.retainedCount, 2)
     XCTAssertEqual(PaginationURLProtocol.requests.count, 1)
   }
 
@@ -924,6 +944,7 @@ final class ResourceSearchPaginationTests: XCTestCase {
       .domain: "pagination-tests.local", .path: "/mp/api/v1", .name: "resource_token", .value: "first", .secure: "TRUE",
     ]))
     api.replaceSessionForTesting(baseURL: "https://pagination-tests.local/mp", token: "test", currentUser: api.currentUser, cookies: [cookie])
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.1.2-1")
     let query = ResourceSearchQuery(keyword: "a&b + 中文", sites: "1,2")
     for paged in [false, true] {
       PaginationURLProtocol.enqueue(source: nil, page: 0, body: frame("replace", items: [], sources: []),
@@ -942,26 +963,74 @@ final class ResourceSearchPaginationTests: XCTestCase {
       XCTAssertEqual(request.raw.value(forHTTPHeaderField: "Accept"), "text/event-stream")
       XCTAssertEqual(request.raw.value(forHTTPHeaderField: "X-MoviePilot-Locale"), "zh-CN")
       XCTAssertEqual(request.raw.value(forHTTPHeaderField: "Accept-Language"), "zh-CN")
-      for status in [401, 403, 500] {
-        PaginationURLProtocol.enqueue(source: nil, page: 0, body: "", status: status)
+      // 打开失败要带上服务端正文：422 的校验文案经同一份错误解析到达调用方。
+      let failures: [(status: Int, body: String, message: String)] = [
+        (500, "", "HTTP 500"),
+        (422, #"{"success":false,"message":"关键词过长"}"#, "关键词过长"),
+        (403, #"{"detail":"没有权限"}"#, "没有权限"),
+      ]
+      for failure in failures {
+        PaginationURLProtocol.enqueue(source: nil, page: 0, body: failure.body, status: failure.status)
         do {
           if paged {
             try await api.readResourceSearchPage(query: query, source: nil, page: 0, maximumEventBytes: { 8192 }) { _, _ in XCTFail("错误响应不能交付事件") }
           } else {
             for try await _ in api.searchTitleStream(keyword: query.keyword, sites: nil) { XCTFail("错误响应不能交付事件") }
           }
-          XCTFail("HTTP \(status) 应失败")
+          XCTFail("HTTP \(failure.status) 应失败")
         } catch {
-          if status == 500 {
-            guard case APIError.serverMessage(let message) = error else { XCTFail("\(error)"); continue }
-            XCTAssertEqual(message, "HTTP Error 500")
+          if failure.status == 403 {
+            // v3 的业务权限 403 在读正文之前就定论，不进入认证恢复。
+            guard case APIError.confirmedForbidden = error else { XCTFail("\(error)"); continue }
+            XCTAssertEqual(error.localizedDescription, "没有权限")
           } else {
-            guard case APIError.unauthorized = error else { XCTFail("\(error)"); continue }
+            guard case APIError.httpStatus(let status, _, _) = error else { XCTFail("\(error)"); continue }
+            XCTAssertEqual(status, failure.status)
+            XCTAssertEqual(error.localizedDescription, failure.message)
           }
         }
       }
     }
     XCTAssertEqual(PaginationURLProtocol.requests.count, 8, "资源搜索错误不能自动重连")
+  }
+
+  func testPagedSearchUsesReadFeedbackForFailedStreamOpen() async throws {
+    for (code, message) in [(408, "服务器暂时没有响应，请稍后再试"), (429, "请求过于频繁，请稍后再试"),
+      (503, "服务器暂时不可用，请稍后再试")] {
+      PaginationURLProtocol.reset()
+      let api = try service()
+      PaginationURLProtocol.enqueue(source: nil, page: 0, body: "{}", status: code)
+      let session = ResourceSearchSession(query: .init(keyword: "test"), apiService: api)
+      session.start()
+      try await settled(session)
+      XCTAssertEqual(session.errorMessage, message)
+      XCTAssertEqual(PaginationURLProtocol.requests.count, 1)
+    }
+  }
+
+  /// 打开流失败时用户要看到服务端原因，不能只剩状态码。
+  func testPagedSearchShowsServerMessageFromFailedStreamOpen() async throws {
+    let api = try service()
+    PaginationURLProtocol.enqueue(source: nil, page: 0,
+      body: #"{"success":false,"message":"搜索关键词过长，请缩短后重试"}"#, status: 422)
+    let session = ResourceSearchSession(query: .init(keyword: "too-long"), apiService: api)
+    session.start()
+    try await settled(session)
+    XCTAssertEqual(session.errorMessage, "搜索关键词过长，请缩短后重试")
+    XCTAssertEqual(PaginationURLProtocol.requests.count, 1, "打开失败的响应不能重连")
+  }
+
+  /// 只回状态行、响应体不结束的错误响应必须在超时内浮出，不能挂到请求超时。
+  func testFailedStreamOpenEndsEvenWhenErrorBodyNeverFinishes() async throws {
+    let api = try service()
+    PaginationURLProtocol.enqueue(source: nil, page: 0,
+      body: #"{"success":false,"message":"搜索关键词过长，请缩短后重试"}"#, finish: false, status: 422)
+    let session = ResourceSearchSession(query: .init(keyword: "stalled"), apiService: api)
+    let startedAt = ContinuousClock.now
+    session.start()
+    try await settled(session)
+    XCTAssertEqual(session.errorMessage, "搜索关键词过长，请缩短后重试")
+    XCTAssertLessThan(startedAt.duration(to: .now), .seconds(4), "错误正文读取必须有硬超时")
   }
 
   func testPageReaderRechecksByteAndItemLimitsAfterEachEvent() async throws {
@@ -1023,6 +1092,48 @@ final class ResourceSearchPaginationTests: XCTestCase {
     XCTAssertEqual(baselineCount, received)
     XCTAssertLessThan(start.duration(to: .now), max(.seconds(1), baselineTime * 20))
     print("Resource page SSE: events=\(received), baseline=\(baselineTime), backpressure=\(start.duration(to: .now))")
+  }
+
+  /// 候选登录在途时本页读取被取消：不能写成搜索失败。
+  func testCancelledPageCollectionDoesNotShowFailure() async throws {
+    let api = APIService.isolatedTestingInstance {
+      APIService.testingManager(configuration: $0, type: CancelledPagedSearchService.self).current
+    } as! CancelledPagedSearchService
+    api.replaceSessionForTesting(
+      baseURL: "https://pagination-tests.local",
+      token: "test",
+      currentUser: Token(
+        access_token: "test",
+        token_type: "bearer",
+        super_user: FlexibleBool(false),
+        permissions: ["search": true],
+        user_id: 929,
+        user_name: "pagination-test",
+        avatar: nil
+      )
+    )
+    api.settingsForTesting = try JSONDecoder().decode(
+      GlobalSettings.self,
+      from: json(["BACKEND_VERSION": "v3.1.2-1"])
+    )
+    let session = ResourceSearchSession(query: .init(keyword: "test"), apiService: api)
+    session.start()
+    try await settled(session)
+    XCTAssertNil(session.errorMessage, "取消不能写成搜索失败")
+  }
+}
+
+/// 本页读取在打开时即被取消（候选登录接管），用来固定收集方不写失败的收尾。
+@MainActor
+private final class CancelledPagedSearchService: APIService {
+  override func readResourceSearchPage(
+    query: ResourceSearchQuery,
+    source: String?,
+    page: Int,
+    maximumEventBytes: @escaping @MainActor @Sendable () throws -> Int,
+    receive: @escaping @MainActor @Sendable (SearchStreamEvent, Int) async throws -> Void
+  ) async throws {
+    throw CancellationError()
   }
 }
 

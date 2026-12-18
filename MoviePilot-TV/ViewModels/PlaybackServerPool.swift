@@ -1,20 +1,31 @@
 import Foundation
 
-/// 播放协调器、连接池和单集解析共用的会话权限。换账号时同步失效，同账号刷新继续沿用。
+/// 播放协调器、连接池和单集解析共用的会话权限。
+/// 只认创建时的所属 `APIService`：实例失效（换人、登出或有效权限变化）后作用域随之作废，同账号换票继续沿用。
 @MainActor
 final class PlaybackScope {
-  private(set) weak var apiService: APIService?
+  private weak var owningService: APIService?
+  /// 创建时所属实例的快照。同一个客户端对象后来被装成新实例时，旧作用域也不能复活。
+  private let snapshot: APIServiceSessionSnapshot
 
   init(apiService: APIService) {
-    self.apiService = apiService
+    owningService = apiService
+    snapshot = apiService.sessionSnapshot()
   }
 
   nonisolated deinit {}
 
+  /// 所属实例仍有效时才有可用的 API 访问；失效后按会话已结束处理。
+  var apiService: APIService? {
+    guard let owningService, owningService.isSessionUnchanged(from: snapshot) else { return nil }
+    return owningService
+  }
+
+  var versionStore: PlaybackVersionStore {
+    apiService.map { PlaybackVersionStore(accountData: $0.accountData) } ?? .disabled
+  }
   var isActive: Bool { apiService != nil }
   var canContinue: Bool { isActive && !Task.isCancelled }
-
-  func invalidate() { apiService = nil }
 
   func check() throws {
     guard canContinue else { throw CancellationError() }
@@ -37,22 +48,6 @@ final class PlaybackScope {
     try check()
     return result
   }
-
-  func mediaServers(forceRefresh: Bool = false) async throws -> [MediaServerConf] {
-    try await withAPI { try await $0.fetchCachedMediaServers(forceRefresh: forceRefresh) }
-  }
-
-  /// 失败重试前强制重读媒体服务器配置：取消（含同账号令牌刷新）照常抛出，普通读取失败返回 nil 让调用方报原错。
-  func mediaServersForRetry() async throws -> [MediaServerConf]? {
-    do {
-      return try await mediaServers(forceRefresh: true)
-    } catch is CancellationError {
-      throw CancellationError()
-    } catch {
-      try check()
-      return nil
-    }
-  }
 }
 
 /// 播放用到的媒体服务器目录与连接缓存：哪些服务器能在应用内播放、按什么顺序试，以及同一服务器的连接复用和过期重连。
@@ -66,15 +61,38 @@ final class PlaybackServerPool {
   static let connectionTTL: TimeInterval = 600
 
   private nonisolated struct ConnectionKey: Hashable, Sendable {
-    let type: String
-    let name: String
+    let identity: UUID
     let restrictedAddresses: [URL]?
+  }
+
+  /// 凭据和选用户所需的信息只留在池内。配置或用户改变时换一份身份，缓存和在途建连一起隔离。
+  private struct Target {
+    let configuration: MediaServerConf
+    let preferredUserName: String?
+    let server: PlaybackServer
+
+    /// 只有地址、访问方式和用户都没变时，目录才沿用旧条目 ID 所属的目标。密钥可单独轮换。
+    func retainedDestination(
+      for next: MediaServerConf, availability: PlaybackServer.Availability, user: String?
+    ) -> PlaybackServer.Destination? {
+      guard server.name == next.name, server.type == next.type, server.availability == availability,
+        configuration.config?.candidateBaseURLs == next.config?.candidateBaseURLs,
+        configuration.config?.username == next.config?.username, preferredUserName == user
+      else { return nil }
+      return server.destination
+    }
   }
 
   let scope: PlaybackScope
   private let mediaServerSession: URLSession
-  /// 同一服务器的连接可复用。限制地址的恢复请求只与同样限制的请求共用连接。
+  private var targets: [String: Target] = [:]
+  private var currentCatalog: PlaybackServerCatalog?
   private let connections: CoalescingCache<ConnectionKey, any MediaServerConnection>
+
+  #if TESTING
+    /// 测试用：换掉真正的媒体服务器连接，验证只有连接层才知道的能力和写入语义。
+    var connectionOverrideForTesting: (@MainActor (MediaServerConf) async throws -> any MediaServerConnection)?
+  #endif
 
   init(
     apiService: APIService, mediaServerSession: URLSession = MediaServerHTTP.sharedSession,
@@ -86,24 +104,163 @@ final class PlaybackServerPool {
       ttl: Self.connectionTTL, capacity: 8, renewsTTLOnAccess: false, now: now)
   }
 
+  /// 只清目标和连接缓存。作用域是否仍可用由所属 `APIService` 的实例有效性决定：
+  /// 会话拆除时先 `APIService.invalidate()` 再调这里，单独调用本方法不会作废作用域。
   func tearDown() {
-    scope.invalidate()
+    targets.removeAll()
+    currentCatalog = nil
     connections.invalidateAll()
   }
 
-  /// 可在应用内播放的服务器，`preferring` 指定的排在最前，其余保持 MoviePilot 配置顺序。
-  nonisolated static func playableServers(in servers: [MediaServerConf], preferring name: String?) -> [MediaServerConf] {
-    let playable = servers.filter(\.supportsInAppPlayback)
-    guard let name, let index = playable.firstIndex(where: { $0.name == name }) else { return playable }
-    var ordered = playable
-    ordered.insert(ordered.remove(at: index), at: 0)
-    return ordered
+  /// 按下播放时同步定位已有的预热，不发起读取。服务器的正式选择仍由本轮目录决定。
+  func currentServer(named name: String, destination: PlaybackServer.Destination? = nil) -> PlaybackServer? {
+    try? currentCatalog?.serverForDirectItem(named: name, destination: destination)
   }
 
-  /// 启用了多台服务器时，不知道属于哪台的条目 ID 可能来自任何一台、还会撞号，按 ID 找到的条目要外部编号对得上才算
-  /// （见 `idFallbackStrictness`）。也是集索引缓存键的一部分，各处必须用同一个判断。
-  nonisolated static func requiresStrictMatch(_ servers: [MediaServerConf]) -> Bool {
-    servers.filter(\.isEnabled).count > 1
+  /// 页面保留的本地编号只能用于当时的服务器。单纯换密钥时目录会沿用原目标。
+  func checkDestination(_ destination: PlaybackServer.Destination?) throws {
+    if let destination, currentCatalog?.servers.contains(where: { $0.destination == destination }) != true {
+      throw CatalogChange.staleItem
+    }
+  }
+
+  /// 读播放用的服务器目录。服务器列表从哪来由这里统一决定（管理员读 MoviePilot 的服务器配置），
+  /// 消费方只读返回的摘要，不再自己读 `MediaServerConf`。
+  /// `forceRefresh` 时重新读配置。
+  func catalog(forceRefresh: Bool = false) async throws -> PlaybackServerCatalog {
+    let servers = try await scope.withAPI { try await $0.fetchCachedMediaServers(forceRefresh: forceRefresh) }
+    return catalog(in: servers)
+  }
+
+  /// 失败重试前强制重读服务器目录：取消照常抛出，普通读取失败返回 nil 让调用方报原来的错。
+  private func catalogForRetry() async throws -> PlaybackServerCatalog? {
+    do {
+      return try await catalog(forceRefresh: true)
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      try scope.check()
+      return nil
+    }
+  }
+
+  /// 同一份配置反复读取时保留身份。停用、删除后重新加入的同名服务器也不能接管旧请求。
+  func catalog(in servers: [MediaServerConf]) -> PlaybackServerCatalog {
+    let user = scope.apiService?.currentUserName
+    var next: [String: Target] = [:]
+    var entries: [PlaybackServer] = []
+    for configuration in servers {
+      let name = configuration.name
+      let target: Target
+      if let old = targets[name], old.configuration == configuration, old.preferredUserName == user {
+        target = old
+      } else {
+        let availability = Self.availability(for: configuration)
+        let destination = targets[name]?.retainedDestination(for: configuration, availability: availability, user: user)
+        target = Target(
+          configuration: configuration, preferredUserName: user,
+          server: PlaybackServer(
+            destination: destination ?? .init(), name: name, type: configuration.type,
+            isEnabled: configuration.isEnabled, availability: availability))
+      }
+      next[name] = target
+      entries.append(target.server)
+    }
+    targets = next
+    let catalog = PlaybackServerCatalog(servers: entries)
+    currentCatalog = catalog
+    return catalog
+  }
+
+  private static func availability(for server: MediaServerConf) -> PlaybackServer.Availability {
+    guard server.isEnabled else { return .unavailable(.disabled) }
+    guard MediaServerAdapters.supportsInAppPlayback(type: server.type) else { return .unavailable(.unsupportedType) }
+    guard let config = server.config, config.apiKey != nil, !config.candidateBaseURLs.isEmpty else {
+      return .unavailable(.incompleteConfiguration)
+    }
+    return .available(.embyDirect)
+  }
+
+  enum CatalogChange: LocalizedError {
+    case superseded
+    case reloadedAfterUnauthorized
+    case staleItem
+
+    var errorDescription: String? {
+      if case .staleItem = self { return "媒体服务器配置已变化，请重新进入页面后播放" }
+      return "媒体服务器配置已变化，请重试"
+    }
+  }
+
+  enum ReadPolicy {
+    case lookup
+    case preparation
+  }
+
+  /// 目录决定候选顺序、ID 核对规则和每台服务器的连接。它变了就丢弃整轮读取，最多用新目录再算一次。
+  /// 此处只接受读取和准备工作，媒体库刷新等写操作不给整轮重放。
+  func withCatalog<T>(
+    startingAt initial: PlaybackServerCatalog? = nil, policy: ReadPolicy = .lookup,
+    _ read: (PlaybackServerCatalog) async throws -> T
+  ) async throws -> T {
+    let first: PlaybackServerCatalog
+    if let initial { first = initial } else { first = try await catalog() }
+    let user = scope.apiService?.currentUserName
+    func attempt(_ catalog: PlaybackServerCatalog, recheckIDs: Bool = false) async throws -> T {
+      try checkCatalogUnchanged(catalog)
+      var decision = catalog
+      // 无归属的旧 ID 可能来自刚移除的服务器。同一次读取里，目录缩小不能消除已经存在的歧义。
+      decision.requiresStrictMatch = first.requiresStrictMatch || catalog.requiresStrictMatch
+      if recheckIDs {
+        // 只在本次重算时收紧旧 ID 的使用。密钥轮换保留原目标，换址、换用户或新增服务器必须核对作品。
+        for server in catalog.playable where first.server(named: server.name)?.destination != server.destination {
+          decision.newDestinations.insert(server.name)
+        }
+      }
+      let result = try await scope.run { try await read(decision) }
+      try checkCatalogUnchanged(catalog)
+      return result
+    }
+    do {
+      return try await attempt(first)
+    } catch {
+      try scope.check()
+      guard !(error is CancellationError) else { throw error }
+      if case CatalogChange.staleItem = error { throw error }
+      let fresh: PlaybackServerCatalog?
+      let concurrentChange = currentCatalog != first
+      if concurrentChange {
+        fresh = currentCatalog
+      } else if case .preparation = policy, (error as? MediaServerError)?.reason != .unauthorized {
+        fresh = try await catalogForRetry()
+      } else {
+        throw error
+      }
+      guard let fresh, fresh != first else { throw error }
+      guard user == scope.apiService?.currentUserName else { throw CancellationError() }
+      // 原地址实际连接失败后主动重读配置仍允许换址恢复。并发改配和 401 换配置时要重新核对 ID。
+      return try await attempt(fresh, recheckIDs: concurrentChange)
+    }
+  }
+
+  /// 读取前后都核对目录。实例失效由 `scope.run` 自己兜住，这里只负责目录是否已被替换。
+  private func checkCatalogUnchanged(_ catalog: PlaybackServerCatalog) throws {
+    guard currentCatalog == catalog else { throw CatalogChange.superseded }
+  }
+
+  /// 候选级容错不能吞掉整轮读取的失效或取消。
+  static func rethrowIfInterrupted(_ error: Error) throws {
+    if error is CancellationError || error is CatalogChange { throw error }
+  }
+
+  private func target(for server: PlaybackServer) throws -> Target {
+    try scope.check()
+    guard server.isPlayable else { throw PlaybackError.noPlayableServer }
+    guard let target = targets[server.name], target.server.identity == server.identity else {
+      throw CatalogChange.superseded
+    }
+    guard target.preferredUserName == scope.apiService?.currentUserName else { throw CancellationError() }
+    return target
   }
 
   /// 按 MoviePilot 给的条目 ID 在一台服务器上兜底时，找到的条目要不要外部编号对上；nil 表示不在这台上按 ID 找。
@@ -131,83 +288,300 @@ final class PlaybackServerPool {
 
   /// 证书失败后只尝试不在原候选地址中的新地址，即使原地址仍保留在配置中。
   func withPreparationConnection<T>(
-    to server: MediaServerConf, preferredUserName: String?, certificateFailures: inout [String: MediaServerError],
+    to server: PlaybackServer, certificateFailures: inout [String: MediaServerError],
     _ body: (any MediaServerConnection) async throws -> T
   ) async throws -> T {
     if let failure = certificateFailures[server.name] {
-      let newAddresses = (server.config?.candidateBaseURLs ?? []).filter { address in
+      let target = try target(for: server)
+      let newAddresses = (target.configuration.config?.candidateBaseURLs ?? []).filter { address in
         !failure.certificateOrigins.contains(MediaServerBaseURL.Origin(address))
       }
       guard !newAddresses.isEmpty else { throw failure }
-      let connection = try await connection(
-        to: server, preferredUserName: preferredUserName, restrictedAddresses: newAddresses)
-      return try await scope.run { try await body(connection) }
+      return try await execute(on: target, restrictedAddresses: newAddresses, body)
     }
     do {
-      return try await withConnection(to: server, preferredUserName: preferredUserName, body)
+      return try await withConnection(to: server, body)
     } catch let failure as MediaServerError where failure.reason == .certificate {
       certificateFailures[server.name] = failure
       throw failure
     }
   }
 
-  /// 用缓存的连接执行，按失败原因（见 `MediaServerError.Reason`）各重试一次：
-  /// - 连不上（如离开了内网）：重新探测地址再执行。
-  /// - 密钥无效（HTTP 401）：密钥可能刚在 MoviePilot 里改过，重读一次服务器配置，变了就用新配置再执行，没变就照常报错。
-  /// 其他失败（证书、权限、服务器报错等）不重试。
+  /// 单台服务器只在原身份内重探地址。401 发现目录已变时，由目录读取者重建整个决策。
   func withConnection<T>(
-    to server: MediaServerConf, preferredUserName: String?,
-    _ body: (any MediaServerConnection) async throws -> T
+    to server: PlaybackServer, _ body: (any MediaServerConnection) async throws -> T
   ) async throws -> T {
-    func attempt(_ target: MediaServerConf, forceRefresh: Bool = false) async throws -> T {
-      do {
-        let connection = try await connection(
-          to: target, preferredUserName: preferredUserName, forceRefresh: forceRefresh)
-        return try await scope.run { try await body(connection) }
-      } catch var failure as MediaServerError where failure.reason == .certificate {
-        let addresses = (server.config?.candidateBaseURLs ?? []) + (target.config?.candidateBaseURLs ?? [])
-        failure.certificateOrigins.formUnion(addresses.map(MediaServerBaseURL.Origin.init))
-        throw failure
-      }
-    }
+    let original = try target(for: server)
+    let snapshot = currentCatalog
     do {
-      return try await attempt(server)
-    } catch let error as MediaServerError where error.reason == .unreachable {
-      try scope.check()
-      return try await attempt(server, forceRefresh: true)
+      do {
+        return try await execute(on: original, body)
+      } catch let error as MediaServerError where error.reason == .unreachable {
+        return try await execute(on: original, forceRefresh: true, body)
+      }
+    } catch var failure as MediaServerError where failure.reason == .certificate {
+      let addresses = original.configuration.config?.candidateBaseURLs ?? []
+      failure.certificateOrigins.formUnion(addresses.map(MediaServerBaseURL.Origin.init))
+      throw failure
     } catch let error as MediaServerError where error.reason == .unauthorized {
-      guard let fresh = try await scope.mediaServersForRetry(),
-        let updated = fresh.first(where: { $0.name == server.name }), updated.config != server.config
-      else { throw error }
-      return try await attempt(updated)
+      guard currentCatalog == snapshot else { throw CatalogChange.superseded }
+      guard let fresh = try await catalogForRetry(), fresh != snapshot else { throw error }
+      throw CatalogChange.reloadedAfterUnauthorized
     }
   }
 
-  /// 取缓存的连接；缓存是按旧配置或旧 MoviePilot 用户名建立的，就重新连接。
-  /// 按服务器类型和名称缓存：同名服务器改了类型（比如 Emby 换成 Jellyfin）时换用新类型的适配器。
-  private func connection(
-    to server: MediaServerConf, preferredUserName: String?, forceRefresh: Bool = false, restrictedAddresses: [URL]? = nil
-  ) async throws -> any MediaServerConnection {
-    try await scope.run {
-      guard let config = server.config, config.apiKey != nil,
-        let connector = MediaServerAdapters.connector(for: server.type)
-      else { throw PlaybackError.noPlayableServer }
-      let session = mediaServerSession
-      let scope = scope
-      let load: @MainActor () async throws -> any MediaServerConnection = {
-        try await scope.run {
-          try await connector.connect(
-            server: server, config: config, candidateBaseURLs: restrictedAddresses ?? config.candidateBaseURLs,
-            preferredUserName: preferredUserName, session: session, validate: scope.check)
-        }
-      }
-      let key = ConnectionKey(type: server.type.lowercased(), name: server.name, restrictedAddresses: restrictedAddresses)
-      let cached = try await connections.value(
-        for: key, forceRefresh: forceRefresh, validate: scope.check, load: load)
-      guard !forceRefresh, cached.config != config || cached.preferredUserName != preferredUserName else {
-        return cached
-      }
-      return try await connections.value(for: key, forceRefresh: true, validate: scope.check, load: load)
+  /// 已点中的服务器条目只在原服务器上有意义。单台按 ID 读取可以跟随密钥更新，不能跟随换服。
+  func withNamedConnection<T>(
+    to server: PlaybackServer, _ body: (any MediaServerConnection) async throws -> T
+  ) async throws -> T {
+    _ = try target(for: server)
+    return try await withCatalog(startingAt: currentCatalog) { catalog in
+      try await self.withConnection(to: catalog.serverForDirectItem(named: server.name), body)
     }
+  }
+
+  /// 入库定位只允许在开始时已有的目标上重算。严格匹配取完整目录，不能因过滤了换址的目标而降级。
+  func withLibraryTargets<T>(
+    preferring name: String?, _ plan: ([PlaybackServer], PlaybackServerCatalog, _ complete: Bool) async throws -> T
+  ) async throws -> T {
+    let initial = try await catalog()
+    return try await withCatalog(startingAt: initial) { catalog in
+      let eligible = catalog.playable(preferring: name).filter { !catalog.newDestinations.contains($0.name) }
+      let complete = eligible.count == initial.playable.count && eligible.count == catalog.playable.count
+      return try await plan(eligible, catalog, complete)
+    }
+  }
+
+  /// 定位时冻结目标。前一项重连可能同时更新多台密钥，后续各项仍须核对各自的地址和用户。
+  struct LibraryRefresh {
+    let serverName: String
+    let request: MediaLibraryRefreshScope
+    let perform: @MainActor () async throws -> Bool
+  }
+
+  func libraryRefresh(
+    _ request: MediaLibraryRefreshScope, on server: PlaybackServer, selectedBy connection: (any MediaServerConnection)? = nil
+  ) throws -> LibraryRefresh {
+    _ = try target(for: server)
+    let selected = connection.map { (url: $0.reportingServer, user: $0.userID) }
+    return LibraryRefresh(serverName: server.name, request: request) { [self] in
+      var destination = selected
+      var submitted = false
+      @MainActor func send() async throws -> Bool {
+        guard let current = targets[server.name], server.destination == current.server.destination else {
+          throw CatalogChange.superseded
+        }
+        let library = try await execute(on: current) { connection -> (any MediaLibraryManaging)? in
+          guard let library = connection as? any MediaLibraryManaging else { return nil }
+          if let destination {
+            guard destination.url == connection.reportingServer, destination.user == connection.userID else {
+              throw CatalogChange.superseded
+            }
+          }
+          destination = (connection.reportingServer, connection.userID)
+          return library
+        }
+        guard let library else { return false }
+        // 提交前核对目录。发出后回执属于这次扫描，密钥轮换不能把已受理或结果未确认改成“请重试”。
+        _ = try target(for: current.server)
+        submitted = true
+        try await scope.run { try await library.refreshLibrary(request) }
+        return true
+      }
+      // 建连期间换密钥时还没有发出请求。交给服务器后，只有明确拒绝认证才允许再发一次。
+      let attempted = targets[server.name]?.server
+      do {
+        return try await send()
+      } catch {
+        try scope.check()
+        if (error as? MediaServerError)?.reason == .unauthorized {
+          if targets[server.name]?.server == attempted { _ = try await catalogForRetry() }
+        } else if submitted || !(error is CatalogChange) {
+          throw error
+        }
+        guard let updated = targets[server.name]?.server, updated != attempted else { throw error }
+        return try await send()
+      }
+    }
+  }
+
+  private func execute<T>(
+    on target: Target, forceRefresh: Bool = false, restrictedAddresses: [URL]? = nil,
+    _ body: (any MediaServerConnection) async throws -> T
+  ) async throws -> T {
+    let server = target.server
+    let validate: @MainActor @Sendable () throws -> Void = { [weak self] in
+      guard let self else { throw CancellationError() }
+      _ = try self.target(for: server)
+    }
+    let key = ConnectionKey(identity: server.identity, restrictedAddresses: restrictedAddresses)
+    do {
+      let connection = try await connections.value(
+        for: key, forceRefresh: forceRefresh, validate: validate
+      ) { [self] in
+        try validate()
+        #if TESTING
+          if let override = connectionOverrideForTesting { return try await override(target.configuration) }
+        #endif
+        guard let config = target.configuration.config,
+          let connector = MediaServerAdapters.connector(for: server.type)
+        else { throw PlaybackError.noPlayableServer }
+        return try await connector.connect(
+          server: target.configuration, config: config,
+          candidateBaseURLs: restrictedAddresses ?? config.candidateBaseURLs,
+          preferredUserName: target.preferredUserName, session: mediaServerSession, validate: validate)
+      }
+      try validate()
+      let result = try await body(connection)
+      try validate()
+      return result
+    } catch {
+      try scope.check()
+      // 已经发出的请求有明确结果时，保留认证拒绝和证书失败。后续仍由各操作按目标校验重试范围。
+      if let failure = error as? MediaServerError, failure.reason == .unauthorized || failure.reason == .certificate {
+        throw failure
+      }
+      try validate()
+      throw error
+    }
+  }
+}
+
+/// 目录只暴露访问决策和不透明身份，不携带地址、用户或密钥。
+nonisolated struct PlaybackServer: Equatable, Sendable {
+  nonisolated enum Access: Equatable, Sendable {
+    case embyDirect
+  }
+
+  nonisolated enum UnavailableReason: Equatable, Sendable {
+    case disabled, unsupportedType, incompleteConfiguration
+  }
+
+  fileprivate nonisolated enum Availability: Equatable, Sendable {
+    case available(Access)
+    case unavailable(UnavailableReason)
+  }
+
+  /// 仅在本会话内标记条目 ID 的归属。不向页面传递配置、地址或密钥。
+  nonisolated struct Destination: Hashable, Sendable {
+    fileprivate let id = UUID()
+  }
+
+  /// 连接和预热随配置变化而失效。仅换密钥时，卡片上的条目 ID 仍属于原目标。
+  let identity = UUID()
+  let destination: Destination
+  let name: String
+  let type: String
+  let isEnabled: Bool
+  fileprivate let availability: Availability
+
+  var access: Access? {
+    if case .available(let access) = availability { return access }
+    return nil
+  }
+
+  var unavailableReason: UnavailableReason? {
+    if case .unavailable(let reason) = availability { return reason }
+    return nil
+  }
+
+  var isPlayable: Bool { access != nil }
+}
+
+/// 本轮现读的条目沿用目录规则。详情页留存的编号要记住当时能否确认归属。
+nonisolated enum LibraryItemOrigin: Hashable, Sendable {
+  case current
+  case unconfirmed
+  case server(PlaybackServer.Destination)
+}
+
+/// 一次读取的播放服务器目录：哪些服务器能在应用内播放、按什么顺序试、按条目 ID 兜底要不要外部编号对上。
+/// 由 `PlaybackServerPool.catalog(forceRefresh:)` 统一读取并构造（列表从哪来只由连接池决定），
+/// 播放层只读这里的摘要，不自己读 `MediaServerConf`。
+nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
+  /// 全部服务器（含停用和不能播的），保持 MoviePilot 配置顺序。
+  let servers: [PlaybackServer]
+  /// 启用的服务器名称，保持配置顺序。
+  let enabledServerNames: [String]
+  let playableNames: Set<String>
+
+  /// 只在一次读取中途换目录时使用，不写回连接池当前目录。
+  fileprivate var newDestinations: Set<String> = []
+
+  /// 只限制按本地编号补查。按作品外部编号搜索始终可用。
+  nonisolated enum ItemIDPolicy: String, Sendable {
+    case single, multiple, requireMatch, externalOnly
+
+    func strictness(on server: String, owner: String?, expected: LibraryItemExpectation) -> Bool? {
+      guard self != .externalOnly else { return nil }
+      guard let strict = PlaybackServerPool.idFallbackStrictness(on: server, owner: owner, strict: self == .multiple)
+      else { return nil }
+      if self == .requireMatch { return expected.externalIDs.isEmpty ? nil : true }
+      return strict
+    }
+  }
+
+  func itemIDPolicy(on name: String, origin: LibraryItemOrigin = .current) -> ItemIDPolicy {
+    if case .server(let destination) = origin, server(named: name)?.destination != destination { return .externalOnly }
+    if origin == .unconfirmed || newDestinations.contains(name) { return .requireMatch }
+    return requiresStrictMatch ? .multiple : .single
+  }
+
+  func origin(forOwner owner: String?) -> LibraryItemOrigin {
+    let source: PlaybackServer?
+    if let owner { source = server(named: owner) }
+    else { source = requiresStrictMatch ? nil : playable.first }
+    return source.map { .server($0.destination) } ?? .unconfirmed
+  }
+
+  fileprivate init(servers: [PlaybackServer]) {
+    self.servers = servers
+    enabledServerNames = servers.filter(\.isEnabled).map(\.name)
+    requiresStrictMatch = enabledServerNames.count > 1
+    playableNames = Set(servers.filter(\.isPlayable).map(\.name))
+  }
+
+  /// 可播放的服务器，保持 MoviePilot 配置顺序。
+  nonisolated var playable: [PlaybackServer] { servers.filter(\.isPlayable) }
+
+  nonisolated var hasPlayableServer: Bool { !playableNames.isEmpty }
+
+  /// 本轮用过的目录中只要有一份启用了多台服务器，无归属的条目 ID 就可能撞号。
+  /// 由此得出的每台服务器的核对规则也是集索引缓存键的一部分。
+  fileprivate(set) var requiresStrictMatch: Bool
+
+  /// 直接按文件 ID 读条目或起播时没有作品编号可核对。不要把旧 ID 发到另一台服务器。
+  func serverForDirectItem(
+    named name: String, destination: PlaybackServer.Destination? = nil
+  ) throws -> PlaybackServer {
+    let current = server(named: name)
+    if let destination, current?.destination != destination { throw PlaybackServerPool.CatalogChange.superseded }
+    guard let server = current else { throw PlaybackError.noPlayableServer }
+    guard server.isPlayable else {
+      throw server.unavailableReason == .unsupportedType
+        ? PlaybackError.serverNotSupported(name) : PlaybackError.noPlayableServer
+    }
+    guard !newDestinations.contains(name) else { throw PlaybackServerPool.CatalogChange.superseded }
+    return server
+  }
+
+  /// 目录里的一台（含不能播的，用来区分不能播的原因）；没有这台时为 nil。
+  nonisolated func server(named name: String) -> PlaybackServer? {
+    servers.first { $0.name == name }
+  }
+
+  /// 目录里能播的某一台；不存在或不能播时为 nil。
+  nonisolated func playableServer(named name: String) -> PlaybackServer? {
+    guard let server = server(named: name), server.isPlayable else { return nil }
+    return server
+  }
+
+  /// 可播放的服务器，`preferring` 指定的排在最前，其余保持 MoviePilot 配置顺序。
+  nonisolated func playable(preferring name: String?) -> [PlaybackServer] {
+    let playable = self.playable
+    guard let name, let index = playable.firstIndex(where: { $0.name == name }) else { return playable }
+    var ordered = playable
+    ordered.insert(ordered.remove(at: index), at: 0)
+    return ordered
   }
 }

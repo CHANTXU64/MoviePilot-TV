@@ -45,7 +45,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       libraryItemHint: MediaServerItemRef(itemID: "m1", server: "Emby"))
     XCTAssertTrue(viewModel.showsPlayButtonPlaceholder)
 
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.7")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.7")
     await settle()
 
     XCTAssertTrue(
@@ -167,7 +167,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     let existsReads = DetailPlaceholderURLProtocol.stub.requests().filter {
       $0.path == "/api/v1/mediaserver/exists"
     }.count
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.7")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.7")
     let reread = await waitUntil {
       DetailPlaceholderURLProtocol.stub.requests().filter {
         $0.path == "/api/v1/mediaserver/exists"
@@ -199,7 +199,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     let existsReads = DetailPlaceholderURLProtocol.stub.requests().filter {
       $0.path == "/api/v1/mediaserver/exists"
     }.count
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.7")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.7")
     _ = await waitUntil {
       DetailPlaceholderURLProtocol.stub.requests().filter {
         $0.path == "/api/v1/mediaserver/exists"
@@ -229,7 +229,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
 
     DetailPlaceholderURLProtocol.stub.configure { $0.playLinkStatus = 500 }
     let playReads = playLinkRequestCount()
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.7")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.7")
     let reread = await waitUntil { self.playLinkRequestCount() > playReads }
     XCTAssertTrue(reread, "要确实重新取了一次播放地址")
     await settle()
@@ -259,7 +259,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       $0.playLinks["tv1"] = #"{"success":false,"message":"未找到播放地址","data":null}"#
     }
     let playReads = playLinkRequestCount()
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.7")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.7")
     let reread = await waitUntil { self.playLinkRequestCount() > playReads }
     XCTAssertTrue(reread, "要确实重新取了一次播放地址")
     await settle()
@@ -290,7 +290,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       $0.playLinkStatus = 500
     }
     let playReads = playLinkRequestCount()
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.7")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.7")
     let reread = await waitUntil { self.playLinkRequestCount() > playReads }
     XCTAssertTrue(reread, "要确实为新条目取了一次播放地址")
     await settle()
@@ -316,7 +316,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       $0.playLinks["raw-123"] = Self.plexHomeOnlyPlayJSON(itemID: "raw-123")
     }
     let playReads = playLinkRequestCount()
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.7")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.7")
     let reread = await waitUntil { self.playLinkRequestCount() > playReads }
     XCTAssertTrue(reread)
     await settle()
@@ -347,7 +347,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertNil(
       HomeViewModel.inAppPlaybackItemID(
         item, server: "Plex", playableServers: ["Plex"],
-        canRequestSuperUserEndpoints: true, backendVersion: "v3.2.6"),
+        canRequestSuperUserEndpoints: true, backendVersion: BackendVersion("v3.2.6")),
       "Plex 的 raw_id 不能进入播放线索")
 
     let snapshot = try XCTUnwrap(
@@ -367,7 +367,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertEqual(
       HomeViewModel.inAppPlaybackItemID(
         item, server: "Emby", playableServers: ["Emby"],
-        canRequestSuperUserEndpoints: true, backendVersion: "v3.2.6"),
+        canRequestSuperUserEndpoints: true, backendVersion: BackendVersion("v3.2.6")),
       "e1")
   }
 
@@ -429,7 +429,8 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     viewModel.applyFullDetail(detail)
 
     let playbackChecked = await waitUntil {
-      viewModel.episodePlayback?.libraryItem == MediaServerItemRef(itemID: "tv1", server: "Emby")
+      guard let item = viewModel.episodePlayback?.libraryItem, case .server = item.origin else { return false }
+      return item.itemID == "tv1" && item.server == "Emby"
     }
     XCTAssertTrue(playbackChecked, "合法的首页播放线索应继续走原核对流程")
     XCTAssertEqual(viewModel.libraryJumpState, .unavailable)
@@ -670,7 +671,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     service.currentUserForTesting = Token(
       access_token: "mp-token", token_type: "bearer", super_user: FlexibleBool(true),
       permissions: nil, user_id: 1, user_name: "admin", avatar: nil)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v3.2.6")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.6")
     // 媒体服务器请求走本地替身（一律连不上），不向本机端口发起真实连接；也不直连 TMDB。
     service.makePlaybackCoordinatorForTesting = {
       PlaybackCoordinator(

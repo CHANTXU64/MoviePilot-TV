@@ -61,24 +61,92 @@ final class MediaPreloadPermissionTests: XCTestCase {
 
     try await waitUntil("4xx 直接终止") { task.isDetailFailed }
     XCTAssertNil(task.detailRetryNumber)
-    XCTAssertEqual(task.detailFailureReason, "404: Not Found")
+    XCTAssertEqual(task.detailFailureReason, "Not Found")
     try await Task.sleep(for: .milliseconds(1700))
     XCTAssertEqual(stub.requestPaths().filter { $0 == "/api/v1/media/126" }.count, 1)
     XCTAssertTrue(preloader.preload(for: media) === task, "仍被导航持有的终态任务不重建")
+  }
+
+  func testDetailUsesHTTPStatusInsteadOfBusinessMessageForRetries() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(MediaPreloadPermissionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(MediaPreloadPermissionURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    configureStandardSubscriber(service)
+    let stub = MediaPreloadPermissionURLProtocol.stub
+    stub.reset()
+    let preloader = service.mediaPreloader
+    defer { preloader.tearDown() }
+
+    for status in [200, 404, 408, 429, 500, 502] {
+      let id = 1000 + status
+      let media = MediaInfo(tmdb_id: id, title: "测试影片", type: "电影")
+      let task = try XCTUnwrap(preloader.acquireNavigation(for: media, owner: UUID()))
+      try await waitUntil("详情重试或结束", timeoutNanoseconds: 4_000_000_000) {
+        task.isDetailFailed || task.isDetailReady
+      }
+      let retries = [408, 429, 500, 502].contains(status)
+      XCTAssertEqual(task.isDetailFailed, !retries)
+      XCTAssertEqual(task.fullDetail?.title, retries ? "恢复后的详情" : nil)
+      if status == 200 { XCTAssertEqual(task.detailFailureReason, "500: 无法识别影片") }
+      XCTAssertEqual(stub.requestPaths().filter { $0 == "/api/v1/media/\(id)" }.count, retries ? 2 : 1)
+    }
+  }
+
+  func testReadRetryDoesNotClassifyEveryTransportErrorAsTemporary() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(MediaPreloadPermissionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(MediaPreloadPermissionURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    configureStandardSubscriber(service)
+    let stub = MediaPreloadPermissionURLProtocol.stub
+    stub.reset()
+
+    for code: URLError.Code in [.serverCertificateUntrusted, .secureConnectionFailed, .badServerResponse] {
+      stub.failNext("/api/v1/dashboard/storage", with: code)
+      do {
+        _ = try await service.fetchStorage()
+        XCTFail("传输失败不应返回存储数据")
+      } catch let error as APIError {
+        guard case .networkError(let cause) = error else { return XCTFail("\(error)") }
+        XCTAssertEqual((cause as? URLError)?.code, code)
+        XCTAssertFalse(error.isTemporary, "\(code)")
+        XCTAssertNil(error.temporaryFailure)
+        XCTAssertNil(VerificationFailure(error))
+      }
+    }
+
+    stub.failNext("/api/v1/media/456", with: .serverCertificateUntrusted)
+    let preloader = service.mediaPreloader
+    defer { preloader.tearDown() }
+    let media = MediaInfo(tmdb_id: 456, title: "卡片", type: "电影")
+    let task = try XCTUnwrap(preloader.acquireNavigation(for: media, owner: UUID()))
+    try await waitUntil("详情重试结束", timeoutNanoseconds: 4_000_000_000) {
+      task.isDetailReady || task.isDetailFailed
+    }
+    XCTAssertEqual(task.fullDetail?.title, "Limited Movie")
+    XCTAssertEqual(stub.requestPaths().filter { $0 == "/api/v1/media/456" }.count, 2)
+
+    stub.failNext("/api/v1/media/groups/123", with: .badServerResponse)
+    let catalog = EpisodeGroupCatalog(apiService: service)
+    try await catalog.load(tmdbID: 123, apiService: service)
+    XCTAssertTrue(catalog.hasOnlyDefaultOrder)
+    XCTAssertFalse(catalog.hasLoadFailed)
+    XCTAssertEqual(stub.requestPaths().filter { $0 == "/api/v1/media/groups/123" }.count, 2)
   }
 
   func testDetailRetryPolicySeparatesTransientAndPermanentErrors() {
     let retryable: [Error] = [
       CancellationError(),
       APIError.networkError(URLError(.timedOut)),
-      APIError.gatewayStatus(502, "502"),
-      APIService.serverMessageError(statusCode: 500, data: Data("{}".utf8)),
-      APIService.serverMessageError(statusCode: 429, data: Data()),
+      APIError.httpStatus(statusCode: 502, message: nil),
+      APIError.httpStatus(statusCode: 500, message: nil),
+      APIError.httpStatus(statusCode: 429, message: nil),
     ]
     for error in retryable {
       XCTAssertTrue(MediaPreloadTask.canRetryDetail(after: error), "\(error)")
     }
     let permanent: [Error] = [
+      APIError.networkError(URLError(.cancelled)),
+      APIError.networkError(CancellationError()),
       APIError.invalidURL,
       APIError.decodingError(URLError(.cannotDecodeContentData)),
       APIError.authenticationChallenge(statusCode: 403, message: "无权访问"),
@@ -86,8 +154,8 @@ final class MediaPreloadPermissionTests: XCTestCase {
       APIError.mfaUnsupported,
       APIError.unauthorized,
       APIError.unknown,
-      APIService.serverMessageError(statusCode: 404, data: Data(#"{"detail":"Not Found"}"#.utf8)),
-      APIService.serverMessageError(statusCode: 422, data: Data()),
+      APIError.httpStatus(statusCode: 404, message: nil),
+      APIError.httpStatus(statusCode: 422, message: nil),
       APIError.serverMessage("500 部影片未识别"),
       APIError.serverMessage("Request failed"),
     ]
@@ -409,10 +477,10 @@ final class MediaPreloadPermissionTests: XCTestCase {
     )
 
     try await waitUntil("subscription handler finishes lookup") {
-      handler.sheetSubscribe != nil || handler.notificationSerial > 0
+      handler.editorRequest != nil || handler.notificationSerial > 0
     }
-    XCTAssertNil(handler.sheetSubscribe)
-    XCTAssertEqual(handler.notificationMessage, "暂时无法确认订阅状态，请稍后重试。")
+    XCTAssertNil(handler.editorRequest)
+    XCTAssertEqual(handler.notificationMessage, "服务器暂时不可用，请稍后再试")
   }
 
   func testMoviePreloadKeepsKnownSubscriptionStateWhenLookupFails() async throws {
@@ -843,6 +911,7 @@ final class MediaPreloadPermissionTests: XCTestCase {
         UserPermissionKey.subscribe.rawValue: true,
         UserPermissionKey.manage.rawValue: false,
       ],
+      user_id: 17,
       user_name: "subscriber",
       avatar: nil
     )
@@ -1012,6 +1081,7 @@ private struct MediaPreloadPermissionServiceSnapshot {
 private final class MediaPreloadPermissionURLProtocolStub: @unchecked Sendable {
   private let lock = NSLock()
   private var paths: [String] = []
+  private var failures: [String: URLError.Code] = [:]
   private var seasonAvailabilityStatusCode = 200
   private var subscriptionLookupStatusCode = 200
 
@@ -1019,6 +1089,7 @@ private final class MediaPreloadPermissionURLProtocolStub: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     paths = []
+    failures.removeAll()
     seasonAvailabilityStatusCode = 200
     subscriptionLookupStatusCode = 200
   }
@@ -1041,11 +1112,17 @@ private final class MediaPreloadPermissionURLProtocolStub: @unchecked Sendable {
     return paths
   }
 
-  func response(for request: URLRequest) -> (Int, Data) {
+  func failNext(_ path: String, with code: URLError.Code) {
+    lock.withLock { failures[path] = code }
+  }
+
+  func response(for request: URLRequest) throws -> (Int, Data) {
     let path = request.url?.path ?? ""
-    lock.lock()
-    paths.append(path)
-    lock.unlock()
+    let failure = lock.withLock {
+      paths.append(path)
+      return failures.removeValue(forKey: path)
+    }
+    if let failure { throw URLError(failure) }
 
     switch path {
     case "/api/v1/media/123":
@@ -1070,6 +1147,13 @@ private final class MediaPreloadPermissionURLProtocolStub: @unchecked Sendable {
       }
     case "/api/v1/media/126":
       return (404, jsonData(#"{"detail":"Not Found"}"#))
+    case "/api/v1/media/1200", "/api/v1/media/1404", "/api/v1/media/1408",
+      "/api/v1/media/1429", "/api/v1/media/1500", "/api/v1/media/1502":
+      let id = Int(path.suffix(4))!
+      if requestPaths().filter({ $0 == path }).count == 1 {
+        return (id - 1000, jsonData(#"{"success":false,"message":"500: 无法识别影片"}"#))
+      }
+      return (200, jsonData(#"{"tmdb_id":\#(id),"title":"恢复后的详情","type":"电影"}"#))
     case "/api/v1/media/456":
       return (200, jsonData(#"{"tmdb_id":456,"title":"Limited Movie","type":"电影"}"#))
     case "/api/v1/media/987":
@@ -1179,7 +1263,13 @@ private final class MediaPreloadPermissionURLProtocol: URLProtocol {
   }
 
   override func startLoading() {
-    let (status, data) = Self.stub.response(for: request)
+    let (status, data): (Int, Data)
+    do {
+      (status, data) = try Self.stub.response(for: request)
+    } catch {
+      client?.urlProtocol(self, didFailWithError: error)
+      return
+    }
     guard let url = request.url,
       let response = HTTPURLResponse(
         url: url,

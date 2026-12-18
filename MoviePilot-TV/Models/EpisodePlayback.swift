@@ -123,6 +123,20 @@ nonisolated struct MoviePilotEpisode: Equatable, Sendable, Identifiable {
 nonisolated struct MediaServerItemRef: Hashable, Codable, Sendable {
   let itemID: String
   let server: String?
+  // 归属和编号一起传递。服务器目标只在当前会话内有效。
+  var origin: LibraryItemOrigin = .unconfirmed
+  private enum CodingKeys: String, CodingKey { case itemID, server }
+
+  init(itemID: String, server: String?, origin: LibraryItemOrigin = .current) {
+    self.itemID = itemID
+    self.server = server
+    self.origin = origin
+  }
+
+  func bound(in catalog: PlaybackServerCatalog) -> Self {
+    guard origin == .current else { return self }
+    return Self(itemID: itemID, server: server, origin: catalog.origin(forOwner: server))
+  }
 }
 
 /// 详情页集列表的按集播放和试看：电视剧在应用内播放可用（管理员、后端版本支持、设置里没关、有能播放的服务器）时才有。
@@ -147,6 +161,7 @@ nonisolated struct EpisodePlaybackContext: Equatable, Sendable {
   let expected: LibraryItemExpectation
   /// MoviePilot 入库查询给的整剧条目；按外部编号搜不到时，在它所属的服务器上按这个 ID 再找。
   let libraryItem: MediaServerItemRef?
+  var origin: LibraryItemOrigin { libraryItem?.origin ?? .unconfirmed }
   let seriesName: String?
   /// MoviePilot 详情里剧的海报（原样的路径或地址），播放界面的信息面板用。
   let seriesPosterPath: String?
@@ -182,10 +197,11 @@ nonisolated struct QueuedEpisode: Equatable, Sendable {
   /// 先试的文件：「继续播放」接着看到一半的那一份（同一集在几个媒体库各有一份时，续播点只在那一份上）。
   /// 它不在这一集确定的文件里时照常按顺序试别的。
   var preferredFile: ServerFileRef? = nil
+  var preferredDestination: PlaybackServer.Destination? = nil
 }
 
 /// 某台服务器上的一个文件（条目）。
-nonisolated struct ServerFileRef: Equatable, Sendable {
+nonisolated struct ServerFileRef: Hashable, Codable, Sendable {
   let server: String
   let itemID: String
 }

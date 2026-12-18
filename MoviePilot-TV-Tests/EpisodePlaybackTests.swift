@@ -12,26 +12,47 @@ final class EpisodePlaybackModelTests: XCTestCase {
   }
 
   func testInAppPlaybackStartsFromBackend326() {
-    XCTAssertFalse(InAppPlaybackAvailability.supports(backendVersion: "v3.2.5"))
-    XCTAssertFalse(InAppPlaybackAvailability.supports(backendVersion: "v3.1.9"))
-    XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: "v3.2.6"))
-    XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: "3.2.6"))
-    XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: "v3.2.6-1"), "热修复版本照常提供")
-    XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: "v9.9.9"), "未登记的更新版本照常提供")
-    XCTAssertFalse(InAppPlaybackAvailability.supports(backendVersion: nil), "读不出版本时不提供")
-    XCTAssertFalse(InAppPlaybackAvailability.supports(backendVersion: "dev"), "无法解析的版本不提供")
+    XCTAssertFalse(InAppPlaybackAvailability.supports(backendVersion: BackendVersion("v3.2.5")))
+    XCTAssertFalse(InAppPlaybackAvailability.supports(backendVersion: BackendVersion("v3.1.9")))
+    XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: BackendVersion("v3.2.6")))
+    XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: BackendVersion("3.2.6")))
+    XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: BackendVersion("v3.2.6-1")), "热修复版本照常提供")
+    XCTAssertTrue(InAppPlaybackAvailability.supports(backendVersion: BackendVersion("v9.9.9")), "未登记的更新版本照常提供")
+    XCTAssertFalse(InAppPlaybackAvailability.supports(backendVersion: BackendVersion(nil)), "读不出版本时不提供")
+    XCTAssertFalse(InAppPlaybackAvailability.supports(backendVersion: BackendVersion("dev")), "无法解析的版本不提供")
     XCTAssertTrue(
-      InAppPlaybackAvailability.offers(mediaType: "电视剧", canRequestSuperUserEndpoints: true, backendVersion: "v3.2.6"))
+      InAppPlaybackAvailability.offers(mediaType: "电视剧", canRequestSuperUserEndpoints: true, backendVersion: BackendVersion("v3.2.6")))
     XCTAssertFalse(
-      InAppPlaybackAvailability.offers(mediaType: "电视剧", canRequestSuperUserEndpoints: true, backendVersion: "v3.2.5"))
+      InAppPlaybackAvailability.offers(mediaType: "电视剧", canRequestSuperUserEndpoints: true, backendVersion: BackendVersion("v3.2.5")))
     XCTAssertFalse(
-      InAppPlaybackAvailability.offers(mediaType: "电影", canRequestSuperUserEndpoints: false, backendVersion: "v3.2.6"))
+      InAppPlaybackAvailability.offers(mediaType: "电影", canRequestSuperUserEndpoints: false, backendVersion: BackendVersion("v3.2.6")))
     XCTAssertFalse(
       InAppPlaybackAvailability.offers(
-        mediaType: "电影", canRequestSuperUserEndpoints: true, backendVersion: "v3.2.6", userEnabled: false),
+        mediaType: "电影", canRequestSuperUserEndpoints: true, backendVersion: BackendVersion("v3.2.6"), userEnabled: false),
       "设置里关掉后不提供")
     XCTAssertFalse(
-      InAppPlaybackAvailability.isEnabled(backendVersion: "v3.2.5", userEnabled: true), "旧后端设置里打开也不提供")
+      InAppPlaybackAvailability.isEnabled(backendVersion: BackendVersion("v3.2.5"), userEnabled: true), "旧后端设置里打开也不提供")
+  }
+
+  func testPlaybackVersionRequirementDistinguishesOldUnrecognizedAndMissingVersions() {
+    let old = BackendVersion("v3.2.5")
+    let confirmed = InAppPlaybackAvailability.versionRequirementText(backendVersion: old, rawVersion: nil)
+    XCTAssertEqual(confirmed.summary, "需要 v3.2.6")
+    XCTAssertTrue(confirmed.detail.contains("当前版本为 v3.2.5"))
+    let pending = InAppPlaybackAvailability.versionRequirementText(backendVersion: old.pending, rawVersion: "v3.3.5")
+    XCTAssertTrue(pending.detail.contains("上次确认的版本为 v3.2.5"))
+    XCTAssertFalse(pending.detail.contains("v3.3.5"))
+
+    let custom = InAppPlaybackAvailability.versionRequirementText(backendVersion: .unknown, rawVersion: " dev ")
+    XCTAssertEqual(custom.summary, "无法识别后端版本")
+    XCTAssertTrue(custom.detail.contains("“dev”"))
+    XCTAssertTrue(custom.detail.contains("v3.2.6"))
+    for raw in [nil, "  ", "v3.3.5"] as [String?] {
+      let missing = InAppPlaybackAvailability.versionRequirementText(backendVersion: .unknown, rawVersion: raw)
+      XCTAssertEqual(missing.summary, "未读取到后端版本")
+      XCTAssertTrue(missing.detail.contains("未读取到 MoviePilot 版本"))
+      XCTAssertFalse(missing.detail.contains("v3.3.5"))
+    }
   }
 
   func testGroupEpisodeKeepsDetailNumberingAndTMDBEpisodeID() throws {
@@ -112,6 +133,9 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertEqual(EmbyClientError.invalidResponse.reason, .invalidResponse)
     XCTAssertTrue(MediaServerError.Reason.unauthorized.isServerWide, "密钥无效：换一份副本也没用")
     XCTAssertFalse(MediaServerError.Reason.serverError(500).isServerWide, "服务器出错：先试其他副本")
+    XCTAssertFalse(
+      MediaServerError.Reason.untrustedRedirect(.init(reason: .endpointChanged, writeUnconfirmed: false)).isServerWide,
+      "跳转被拒：先试其他副本")
     XCTAssertEqual(
       MediaServerError(server: "家里", operation: .readEpisodes, reason: .serverError(500)).errorDescription,
       "媒体服务器“家里”读取剧集列表失败：服务器出错（HTTP 500），请稍后重试")
@@ -278,16 +302,16 @@ final class EpisodePlaybackModelTests: XCTestCase {
   @MainActor
   func testPlaybackSettingRowsFollowBackendVersionAndToggle() {
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(backendVersion: "v3.2.5", inAppPlaybackEnabled: true), [.versionRequirement],
+      SystemViewModel.playbackSettingRows(backendVersion: BackendVersion("v3.2.5"), inAppPlaybackEnabled: true), [.versionRequirement],
       "旧后端只有版本说明，开关打不开")
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(backendVersion: nil, inAppPlaybackEnabled: true), [.versionRequirement])
+      SystemViewModel.playbackSettingRows(backendVersion: BackendVersion(nil), inAppPlaybackEnabled: true), [.versionRequirement])
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(backendVersion: "v3.2.6", inAppPlaybackEnabled: true),
+      SystemViewModel.playbackSettingRows(backendVersion: BackendVersion("v3.2.6"), inAppPlaybackEnabled: true),
       [.inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio, .audioLanguage, .subtitleLanguage,
-        .subtitleMode, .clearTrackMemory])
+        .subtitleMode, .clearTrackMemory, .clearVersionMemory])
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(backendVersion: "v3.2.6", inAppPlaybackEnabled: false),
+      SystemViewModel.playbackSettingRows(backendVersion: BackendVersion("v3.2.6"), inAppPlaybackEnabled: false),
       [.inAppPlayback],
       "关掉应用内播放后只留应用内播放开关：1080p 上采样和无损环绕声都只作用于应用内播放器")
   }
@@ -387,7 +411,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
         payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(), matchContentEnabled: true
       ).audioBridgeMode, .surroundCompat)
 
-    let viewModel = SystemViewModel()
+    let viewModel = SystemViewModel(apiService: APIService.isolatedTestingInstance())
     XCTAssertFalse(viewModel.losslessSurroundAudio)
     viewModel.losslessSurroundAudio = true
     XCTAssertTrue(PlaybackPreferences.losslessSurroundAudio, "设置页的开关要写回偏好")
@@ -415,7 +439,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
     }
 
     UserDefaults.standard.set(false, forKey: key)
-    let viewModel = SystemViewModel()
+    let viewModel = SystemViewModel(apiService: APIService.isolatedTestingInstance())
     XCTAssertFalse(viewModel.upscalesFullHDVideo)
 
     // 偏好被别处改过：重新进入设置页要读到新值，不能展示陈旧状态。
@@ -449,13 +473,16 @@ final class EpisodePlaybackModelTests: XCTestCase {
   }
 
   func testBackendVersionGatePolarities() {
-    XCTAssertTrue(BackendVersionGate.isAvailable(since: "v3.2.6", backendVersion: "v3.2.6-1"))
-    XCTAssertFalse(BackendVersionGate.isAvailable(since: "v3.2.6", backendVersion: "v3.2.5"))
-    XCTAssertFalse(BackendVersionGate.isAvailable(since: "v3.2.6", backendVersion: nil), "新行为：读不出版本时不开放")
-    XCTAssertTrue(BackendVersionGate.mayHaveSideEffect(since: "v3.2.0", backendVersion: nil), "副作用：读不出版本时照常提示")
-    XCTAssertTrue(BackendVersionGate.mayHaveSideEffect(since: "v3.2.0", backendVersion: "garbage"))
-    XCTAssertFalse(BackendVersionGate.mayHaveSideEffect(since: "v3.2.0", backendVersion: "v3.1.9"))
-    XCTAssertTrue(BackendVersionGate.mayHaveSideEffect(since: "v3.2.0", backendVersion: "v3.2.0"))
+    XCTAssertTrue(BackendVersionGate.isAvailableForReading(since: "v3.2.6", version: BackendVersion("v3.2.6-1")))
+    XCTAssertFalse(BackendVersionGate.isAvailableForReading(since: "v3.2.6", version: BackendVersion("v3.2.5")))
+    XCTAssertFalse(BackendVersionGate.isAvailableForReading(since: "v3.2.6", version: BackendVersion(nil)), "新行为：读不出版本时不开放")
+    XCTAssertTrue(
+      BackendVersionGate.isAvailableForReading(since: "v3.2.6", version: BackendVersion("v3.2.6").pending),
+      "入口与普通读取可以沿用待核实的上次版本")
+    XCTAssertTrue(BackendVersionGate.mayHaveSideEffect(since: "v3.2.0", version: BackendVersion(nil)), "副作用：读不出版本时照常提示")
+    XCTAssertTrue(BackendVersionGate.mayHaveSideEffect(since: "v3.2.0", version: BackendVersion("garbage")))
+    XCTAssertFalse(BackendVersionGate.mayHaveSideEffect(since: "v3.2.0", version: BackendVersion("v3.1.9")))
+    XCTAssertTrue(BackendVersionGate.mayHaveSideEffect(since: "v3.2.0", version: BackendVersion("v3.2.0")))
   }
 
   func testServerEpisodeWithoutTMDBIDIsMatchedByNumbersAsUncertain() {

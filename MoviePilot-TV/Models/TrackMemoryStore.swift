@@ -48,6 +48,24 @@ nonisolated struct TrackSettings: Codable, Equatable, Sendable {
 }
 
 nonisolated struct TrackMemory: Codable, Equatable, Sendable {
+  /// 引擎轨道表中，完整特征与来源（内嵌/外挂）相同的轨道里的相对位置。与文件流编号、服务器上报序号无关。
+  struct Ordinal: Codable, Equatable, Sendable {
+    let offset: Int
+    let count: Int
+    let isExternal: Bool
+
+    init?(_ selected: PlayerTrack, in tracks: [PlayerTrack]) {
+      let feature = TrackFeatures(selected)
+      let exact = tracks.filter { TrackFeatures($0) == feature }
+      guard exact.count > 1 else { return nil }
+      let sameOrigin = exact.filter { $0.isExternal == selected.isExternal }
+      guard let index = sameOrigin.firstIndex(where: { $0.id == selected.id }) else { return nil }
+      offset = index
+      count = sameOrigin.count
+      isExternal = selected.isExternal
+    }
+  }
+
   enum Subtitle: Codable, Equatable, Sendable {
     case off
     case track(TrackFeatures)
@@ -55,6 +73,8 @@ nonisolated struct TrackMemory: Codable, Equatable, Sendable {
 
   var audio: TrackFeatures?
   var subtitle: Subtitle?
+  var audioOrdinal: Ordinal?
+  var subtitleOrdinal: Ordinal?
 }
 
 /// 账号随播放会话冻结。每次写入只更新手动选择的那一项，不把另一项的自动决策一起记下。
@@ -63,6 +83,12 @@ struct TrackMemoryStore {
   nonisolated enum Key: Hashable, Codable, Sendable {
     case tmdb(TMDBRef)
     case server(name: String, type: String, id: String)
+  }
+
+  /// 一次起播可以同时认出两种身份。服务器编号只在当前账号和该服务器内有效。
+  nonisolated struct Identity {
+    let key: Key
+    let serverKey: Key?
 
     init?(item: ServerMediaItem, server: String, workTMDBID: Int?) {
       let type: String
@@ -81,81 +107,192 @@ struct TrackMemoryStore {
         tmdb = MediaIdentifier.validNumericIdentifier(workTMDBID)
       case .series, .other: return nil
       }
+      let local = server.nilIfBlank.flatMap { name in
+        id?.nilIfBlank.map { Key.server(name: name, type: type, id: $0) }
+      }
       if let tmdb {
-        self = .tmdb(TMDBRef(type: type, id: tmdb))
-      } else if let name = server.nilIfBlank, let id = id?.nilIfBlank {
-        self = .server(name: name, type: type, id: id)
+        key = .tmdb(TMDBRef(type: type, id: tmdb))
+        serverKey = local
+      } else if let local {
+        key = local
+        serverKey = nil
       } else {
         return nil
       }
     }
   }
 
-  private struct Entry: Codable {
+  private struct Entry: Codable, Equatable {
     let key: Key
     var memory: TrackMemory
+    // 随作品一起淘汰或清除。旧记录没有这个字段，下次同时认出两种身份时补上。
+    var serverKeys: Set<Key>?
+
+    func matches(_ key: Key) -> Bool {
+      self.key == key || serverKeys?.contains(key) == true
+    }
   }
 
-  private let defaults: UserDefaults
-  private let profile: String?
-  private let limit: Int
-  private var settingsKey: String? { profile.map { "playback.trackSettings.\($0)" } }
-  private var memoryKey: String? { profile.map { "playback.trackMemory.\($0)" } }
+  private enum Storage {
+    case account(AccountDataScope)
+    case disabled
+    #if TESTING
+      case standalone(profile: String?, defaults: UserDefaults)
+    #endif
+  }
 
-  init(profile: String?, defaults: UserDefaults = .standard, limit: Int = 200) {
-    self.profile = profile?.nilIfBlank
-    self.defaults = defaults
+  private let storage: Storage
+  private let limit: Int
+
+  static var disabled: Self { Self(storage: .disabled, limit: 200) }
+
+  private init(storage: Storage, limit: Int) {
+    self.storage = storage
     self.limit = limit
+  }
+
+  init(accountData: AccountDataScope, limit: Int = 200) {
+    storage = .account(accountData)
+    self.limit = limit
+  }
+
+  #if TESTING
+    init(profile: String?, defaults: UserDefaults = .standard, limit: Int = 200) {
+      storage = .standalone(profile: profile?.nilIfBlank, defaults: defaults)
+      self.limit = limit
+    }
+  #endif
+
+  private var hasStorage: Bool {
+    switch storage {
+    case .account(let scope): scope.hasPreferenceAccount
+    case .disabled: false
+    #if TESTING
+      case .standalone(let profile, _): profile != nil
+    #endif
+    }
+  }
+
+  private func readData(_ id: AccountPreferenceID) -> Data? {
+    switch storage {
+    case .account(let scope):
+      return scope.data(for: id)
+    case .disabled:
+      return nil
+    #if TESTING
+      case .standalone(let profile, let defaults):
+        guard let profile else { return nil }
+        return defaults.data(forKey: id.storageKey(profileKey: profile))
+    #endif
+    }
+  }
+
+  @discardableResult
+  private func writeData(_ data: Data?, for id: AccountPreferenceID, policy: AccountPreferenceWritePolicy) -> Bool {
+    switch storage {
+    case .account(let scope):
+      return scope.setData(data, for: id, policy: policy)
+    case .disabled:
+      return false
+    #if TESTING
+      case .standalone(let profile, let defaults):
+        guard let profile else { return false }
+        let key = id.storageKey(profileKey: profile)
+        if let data {
+          defaults.set(data, forKey: key)
+        } else {
+          defaults.removeObject(forKey: key)
+        }
+        return true
+    #endif
+    }
   }
 
   var settings: TrackSettings {
     get {
-      guard let settingsKey, let data = defaults.data(forKey: settingsKey),
+      guard let data = readData(.trackSettings),
         let settings = try? JSONDecoder().decode(TrackSettings.self, from: data) else { return .init() }
       return settings
     }
     nonmutating set {
-      guard let settingsKey else { return }
-      defaults.set(try? JSONEncoder().encode(newValue), forKey: settingsKey)
+      _ = saveSettings(newValue)
     }
+  }
+
+  @discardableResult
+  func saveSettings(_ newValue: TrackSettings) -> Bool {
+    guard hasStorage, let encoded = try? JSONEncoder().encode(newValue) else { return false }
+    return writeData(encoded, for: .trackSettings, policy: .userIntent)
   }
 
   private var entries: [Entry] {
-    get {
-      guard let memoryKey, let data = defaults.data(forKey: memoryKey) else { return [] }
-      return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
-    }
-    nonmutating set {
-      guard let memoryKey else { return }
-      defaults.set(try? JSONEncoder().encode(newValue.suffix(limit)), forKey: memoryKey)
-    }
+    guard let data = readData(.trackMemory) else { return [] }
+    return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
   }
 
-  func memory(for key: Key?) -> TrackMemory {
-    guard let key, profile != nil else { return .init() }
-    var list = entries
-    guard let index = list.firstIndex(where: { $0.key == key }) else { return .init() }
-    let entry = list.remove(at: index)
-    if index < list.count { entries = list + [entry] }
+  private func writeEntries(_ newValue: [Entry], policy: AccountPreferenceWritePolicy) {
+    guard let encoded = try? JSONEncoder().encode(Array(newValue.suffix(limit))) else { return }
+    writeData(encoded, for: .trackMemory, policy: policy)
+  }
+
+  func memory(for key: Key?, serverKey: Key? = nil) -> TrackMemory {
+    access(key, serverKey: serverKey, change: nil)
+  }
+
+  func remember(_ change: ManualTrackChoice, for key: Key?, serverKey: Key? = nil, tracks: [PlayerTrack] = []) {
+    _ = access(key, serverKey: serverKey, change: change, tracks: tracks)
+  }
+
+  /// 读写共用身份解析。只认出服务器编号时沿用已有关联，补齐 TMDB 编号时合并旧记录；
+  /// 读取触发的自动合并写回按维护写入处理，待核对期间仍返回合并结果但不改写磁盘。
+  private func access(
+    _ key: Key?, serverKey: Key?, change: ManualTrackChoice?, tracks: [PlayerTrack] = []
+  ) -> TrackMemory {
+    guard let key, hasStorage else { return .init() }
+    let original = entries
+    var list = original
+    var entry = Entry(key: key, memory: .init())
+    if let index = list.firstIndex(where: { $0.matches(key) }) {
+      entry = list.remove(at: index)
+    }
+    if case .tmdb = key, let serverKey, case .server = serverKey {
+      if let index = list.firstIndex(where: { $0.matches(serverKey) }) {
+        if list[index].key == serverKey {
+          // 旧版可能分开存过两条。保留作品已有的手动选择，逐项补全缺失的音轨或字幕。
+          let local = list.remove(at: index).memory
+          if entry.memory.audio == nil {
+            entry.memory.audio = local.audio
+            entry.memory.audioOrdinal = local.audioOrdinal
+          }
+          if entry.memory.subtitle == nil {
+            entry.memory.subtitle = local.subtitle
+            entry.memory.subtitleOrdinal = local.subtitleOrdinal
+          }
+        } else {
+          // 服务器条目重新刮削到了另一部作品，只解除旧关联，不把旧作品的选择带过来。
+          list[index].serverKeys?.remove(serverKey)
+        }
+      }
+      entry.serverKeys = (entry.serverKeys ?? []).union([serverKey])
+    }
+    switch change {
+    case .audio(let track):
+      entry.memory.audio = TrackFeatures(track)
+      entry.memory.audioOrdinal = TrackMemory.Ordinal(track, in: tracks)
+    case .subtitle(let track):
+      entry.memory.subtitle = track.map { .track(TrackFeatures($0)) } ?? .off
+      entry.memory.subtitleOrdinal = track.flatMap { TrackMemory.Ordinal($0, in: tracks) }
+    case nil: break
+    }
+    if entry.memory != TrackMemory() { list.append(entry) }
+    if list != original {
+      writeEntries(list, policy: change == nil ? .maintenance : .userIntent)
+    }
     return entry.memory
   }
 
-  func remember(_ change: ManualTrackChoice, for key: Key?) {
-    guard let key, profile != nil else { return }
-    var list = entries
-    var memory = TrackMemory()
-    if let index = list.firstIndex(where: { $0.key == key }) {
-      memory = list.remove(at: index).memory
-    }
-    switch change {
-    case .audio(let track): memory.audio = TrackFeatures(track)
-    case .subtitle(let track): memory.subtitle = track.map { .track(TrackFeatures($0)) } ?? .off
-    }
-    entries = list + [Entry(key: key, memory: memory)]
-  }
-
   func clear() {
-    if let memoryKey { defaults.removeObject(forKey: memoryKey) }
+    writeData(nil, for: .trackMemory, policy: .userIntent)
   }
 }
 

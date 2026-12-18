@@ -189,23 +189,62 @@ extension PresentationReadyAction {
     return canCancelEditing?() ?? true
   }
 
-  /// 同步查询可见窗口是否有模态正在呈现（含关闭转场中）。递归扫描控制器树，嵌套弹窗也能命中。
-  /// 用可见窗口（!isHidden）而非 key window：后台窗口非 key 但仍可见，安全弹窗也能命中；
-  /// 隐藏的测试窗口被排除，避免误延迟冷启动交接。贵弹窗另由 CostlyModalPresentation 标记兜底。
-  @MainActor static var isModalPresenting: Bool {
-    for scene in UIApplication.shared.connectedScenes {
-      guard let windowScene = scene as? UIWindowScene else { continue }
-      for window in windowScene.windows where !window.isHidden {
-        if hasPresentedModal(window.rootViewController) { return true }
-      }
-    }
-    return false
+  /// 已呈现模态的定位结果：在哪个窗口、哪个控制器被 present。
+  struct PresentedModal {
+    let windowIndex: Int
+    let controller: UIViewController
   }
 
-  @MainActor private static func hasPresentedModal(_ controller: UIViewController?) -> Bool {
-    guard let controller else { return false }
-    if controller.presentedViewController != nil { return true }
-    return controller.children.contains { hasPresentedModal($0) }
+  /// 同步查询可见窗口是否有模态正在呈现（含关闭转场中）。
+  /// 用可见窗口（!isHidden）而非 key window：后台窗口非 key 但仍可见，安全弹窗也能命中；
+  /// 隐藏的测试窗口被排除，避免误延迟冷启动交接。贵弹窗另由 CostlyModalPresentation 标记兜底。
+  @MainActor static var isModalPresenting: Bool { firstPresentedModal() != nil }
+
+  /// 唯一的模态查找口径：只看未隐藏窗口，深度不设上限。
+  /// 交接判定与日志共用这一份结果，避免两套口径给出相反结论。
+  @MainActor static func firstPresentedModal() -> PresentedModal? {
+    for scene in UIApplication.shared.connectedScenes {
+      guard let windowScene = scene as? UIWindowScene else { continue }
+      for (index, window) in windowScene.windows.enumerated() where !window.isHidden {
+        guard let controller = firstPresentedController(in: window.rootViewController) else {
+          continue
+        }
+        return PresentedModal(windowIndex: index, controller: controller)
+      }
+    }
+    return nil
+  }
+
+  /// 控制器树里第一个被 present 的控制器。用访问集合防重复、不按深度截断：
+  /// 截断会让「判定说有模态」和「日志写无模态」同时成立。
+  @MainActor static func firstPresentedController(in root: UIViewController?) -> UIViewController? {
+    var visited: Set<ObjectIdentifier> = []
+    var stack: [UIViewController] = root.map { [$0] } ?? []
+    while let controller = stack.popLast() {
+      guard visited.insert(ObjectIdentifier(controller)).inserted else { continue }
+      if let presented = controller.presentedViewController { return presented }
+      stack.append(contentsOf: controller.children)
+    }
+    return nil
+  }
+
+  /// 交接日志用的一句话描述，与判定共用同一份查找结果。
+  /// 未加载的视图和非法尺寸（含 NaN、无穷大或超出 Int 范围）都不能直接转 `Int`，否则会触发运行时陷阱。
+  @MainActor static func describing(_ modal: PresentedModal?) -> String {
+    guard let modal else { return "无" }
+    let size: String
+    if let view = modal.controller.viewIfLoaded {
+      if let width = Int(exactly: view.bounds.width.rounded(.towardZero)),
+        let height = Int(exactly: view.bounds.height.rounded(.towardZero))
+      {
+        size = "\(width)x\(height)"
+      } else {
+        size = "无效尺寸"
+      }
+    } else {
+      size = "未加载"
+    }
+    return "窗口[\(modal.windowIndex)] \(type(of: modal.controller)) \(size)"
   }
 }
 

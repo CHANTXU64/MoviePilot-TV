@@ -24,7 +24,8 @@ class TransferHistoryViewModel: ObservableObject {
   @Published var isLoadingMore: Bool = false
   @Published private(set) var isDeleting = false
   @Published private(set) var isValidatingMutation = false
-  @Published var errorMessage: String?  // TODO
+  @Published var errorMessage: String?
+  @Published private(set) var listLoadError: String?
   @Published var mutationRetryMessage: String?
   @Published var isSelectionMode: Bool = false
   @Published var selectedIds: Set<Int> = []
@@ -76,7 +77,7 @@ class TransferHistoryViewModel: ObservableObject {
   // 删除累计计数器：每累计满一页，回退一次分页游标。
   private var pendingDeletionShiftCount: Int = 0
 
-  init(apiService: APIService = .shared) {
+  init(apiService: APIService) {
     self.apiService = apiService
     // 使用局部变量 api 避免在初始化 dataManager 时捕获 self
     let pageSize = self.pageSize
@@ -95,6 +96,7 @@ class TransferHistoryViewModel: ObservableObject {
 
     // 初始化 Paginator
     self.paginator = Paginator<TransferHistory>(
+      apiService: apiService,
       threshold: loadMoreThreshold,
       fetcher: { [weak self] page in
         guard let self else { return [] }
@@ -122,6 +124,12 @@ class TransferHistoryViewModel: ObservableObject {
   private func syncWithPaginator() {
     cancellables.forEach { $0.cancel() }
     cancellables.removeAll()
+    paginator.$lastError
+      .map { failure in
+        failure.map { APIError.listFailureReason($0, content: "整理历史") ?? "整理历史暂时不可用，请稍后重试。" }
+      }
+      .sink { [weak self] in self?.listLoadError = $0 }
+      .store(in: &cancellables)
     paginator.$items
       .sink { [weak self] newItems in
         guard let self else { return }
@@ -134,7 +142,7 @@ class TransferHistoryViewModel: ObservableObject {
   func search(with text: String) {
     guard !isMutatingHistory else { return }
     queryGeneration += 1
-    guard apiService.canAccess(.manage) else {
+    guard apiService.accessPolicy.canViewHistory else {
       searchText = text
       clearForRestrictedUser()
       return
@@ -160,7 +168,7 @@ class TransferHistoryViewModel: ObservableObject {
   }
 
   private func handle(error: Error) {
-    let errorDescription = "操作失败: \(error.localizedDescription)"
+    let errorDescription = "操作失败: " + APIError.failureText(error, fallback: error.localizedDescription)
     Logger.error(errorDescription)
     errorMessage = errorDescription
   }
@@ -177,7 +185,7 @@ class TransferHistoryViewModel: ObservableObject {
     queryGeneration += 1
     errorMessage = nil
     isLoadingMore = false
-    guard apiService.canAccess(.manage) else {
+    guard apiService.accessPolicy.canViewHistory else {
       clearForRestrictedUser()
       return
     }
@@ -212,7 +220,7 @@ class TransferHistoryViewModel: ObservableObject {
   }
 
   private func loadStorages() async {
-    guard apiService.canAccess(.manage) else {
+    guard apiService.accessPolicy.canViewHistory else {
       storageDict = [:]
       return
     }
@@ -228,6 +236,7 @@ class TransferHistoryViewModel: ObservableObject {
 
   private func clearForRestrictedUser() {
     paginator.cancel()
+    listLoadError = nil
     storageDict = [:]
     paginatorItems = []
     resetDynamicState(clearDeletedIds: true)
@@ -236,7 +245,7 @@ class TransferHistoryViewModel: ObservableObject {
   func loadMore(currentItemId: TransferHistory.ID) async {
     guard !isMutatingHistory else { return }
     errorMessage = nil
-    guard apiService.canAccess(.manage) else { return }
+    guard apiService.accessPolicy.canViewHistory else { return }
     guard !isLoadingMore else { return }
 
     // 以“展示层”位置判断是否触底，避免 focus 落在 prependedItems 时被 Paginator 忽略。
@@ -266,39 +275,35 @@ class TransferHistoryViewModel: ObservableObject {
     errorMessage = nil
     mutationRetryMessage = nil
     guard apiService.isSessionUnchanged(from: sourceSession),
-      apiService.canAccess(.manage), !isMutatingHistory
+      apiService.accessPolicy.canViewHistory, !isMutatingHistory
     else { return }
     isDeleting = true
     defer { isDeleting = false }
 
-    let validation = await validateMutationTargets([item], sourceSession: sourceSession)
-    guard validation == .valid else {
-      mutationRetryMessage = await validationFailureMessage(for: validation)
-      return
-    }
+    await withValidatedTargets([item], from: sourceSession) {
+      do {
+        guard apiService.isSessionUnchanged(from: sourceSession) else {
+          throw CancellationError()
+        }
+        let result = try await apiService.deleteTransferHistory(
+          item: item,
+          deleteSource: deleteSource,
+          deleteDest: deleteDest)
+        guard apiService.isSessionUnchanged(from: sourceSession) else {
+          throw CancellationError()
+        }
 
-    do {
-      guard apiService.isSessionUnchanged(from: sourceSession) else {
-        throw CancellationError()
+        if result.success {
+          markDeleted(id: item.id)
+          pendingDeletionShiftCount += 1
+        } else {
+          errorMessage = result.message ?? "删除失败 (id: \(item.id))"
+        }
+      } catch is CancellationError {
+        return
+      } catch {
+        handle(error: error)
       }
-      let result = try await apiService.deleteTransferHistory(
-        item: item,
-        deleteSource: deleteSource,
-        deleteDest: deleteDest)
-      guard apiService.isSessionUnchanged(from: sourceSession) else {
-        throw CancellationError()
-      }
-
-      if result.success {
-        markDeleted(id: item.id)
-        pendingDeletionShiftCount += 1
-      } else {
-        errorMessage = result.message ?? "删除失败 (id: \(item.id))"
-      }
-    } catch is CancellationError {
-      return
-    } catch {
-      handle(error: error)
     }
   }
 
@@ -344,7 +349,7 @@ class TransferHistoryViewModel: ObservableObject {
     errorMessage = nil
     mutationRetryMessage = nil
     guard apiService.isSessionUnchanged(from: sourceSession),
-      apiService.canAccess(.manage), !isMutatingHistory,
+      apiService.accessPolicy.canViewHistory, !isMutatingHistory,
       batchDeleteTask == nil, !itemsToDelete.isEmpty
     else { return }
 
@@ -371,49 +376,52 @@ class TransferHistoryViewModel: ObservableObject {
       batchDeleteTask = nil
     }
     guard apiService.isSessionUnchanged(from: sourceSession) else { return }
-    var deletedCount = 0
-    var failures: [String] = []
+    await withValidatedTargets(itemsToDelete, from: sourceSession) {
+      var deletedCount = 0
+      var failures: [String] = []
+      for item in itemsToDelete {
+        let id = item.id
+        do {
+          guard apiService.isSessionUnchanged(from: sourceSession) else { return }
+          let result = try await apiService.deleteTransferHistory(
+            item: item,
+            deleteSource: deleteSource,
+            deleteDest: deleteDest)
+          guard apiService.isSessionUnchanged(from: sourceSession) else { return }
 
-    let validation = await validateMutationTargets(
-      itemsToDelete,
-      sourceSession: sourceSession
-    )
-    guard validation == .valid else {
-      mutationRetryMessage = await validationFailureMessage(for: validation)
-      return
-    }
-
-    for item in itemsToDelete {
-      let id = item.id
-      do {
-        guard apiService.isSessionUnchanged(from: sourceSession) else { return }
-        let result = try await apiService.deleteTransferHistory(
-          item: item,
-          deleteSource: deleteSource,
-          deleteDest: deleteDest)
-        guard apiService.isSessionUnchanged(from: sourceSession) else { return }
-
-        if result.success {
-          markDeleted(id: id)
-          deletedCount += 1
-        } else {
-          failures.append(result.message ?? "id: \(id)")
+          if result.success {
+            markDeleted(id: id)
+            deletedCount += 1
+          } else {
+            failures.append(result.message ?? "id: \(id)")
+          }
+        } catch is CancellationError {
+          break
+        } catch let error as OwnershipUnconfirmed {
+          switch error {
+          case .pending: failures.append("账号归属待核对，已停止删除剩余记录")
+          case .credentialChanged: failures.append("登录凭据已刷新，已停止删除剩余记录")
+          case .firstVerified: failures.append("账号已核实，已停止删除剩余记录，请重新操作")
+          }
+          break
+        } catch APIError.writeNotSent {
+          // 这一条没有执行。凭据已换，剩余记录按原核对结果继续删会越过新凭据的核对。
+          failures.append("登录已自动恢复，id: \(id) 及剩余记录没有删除，请再操作一次")
+          break
+        } catch {
+          failures.append("id: \(id)，" + APIError.failureText(error, fallback: error.localizedDescription))
         }
-      } catch is CancellationError {
-        return
-      } catch {
-        failures.append("id: \(id)，\(error.localizedDescription)")
       }
-    }
 
-    if !failures.isEmpty {
-      errorMessage = "部分记录删除失败：\(failures.joined(separator: "；"))"
-    }
+      if !failures.isEmpty {
+        errorMessage = "部分记录删除失败：\(failures.joined(separator: "；"))"
+      }
 
-    pendingDeletionShiftCount += deletedCount
+      pendingDeletionShiftCount += deletedCount
 
-    if selectedIds.isEmpty {
-      isSelectionMode = false
+      if selectedIds.isEmpty {
+        isSelectionMode = false
+      }
     }
   }
 
@@ -423,7 +431,7 @@ class TransferHistoryViewModel: ObservableObject {
     sourceSession: APIServiceSessionSnapshot
   ) async throws -> String? {
     guard apiService.isSessionUnchanged(from: sourceSession),
-      apiService.canAccess(.manage), !isMutatingHistory, !expectedItems.isEmpty
+      apiService.accessPolicy.canViewHistory, !isMutatingHistory, !expectedItems.isEmpty
     else {
       throw CancellationError()
     }
@@ -438,6 +446,29 @@ class TransferHistoryViewModel: ObservableObject {
       throw CancellationError()
     }
     return await validationFailureMessage(for: validation)
+  }
+
+  /// 在同一次补核之后获取目标指纹。校验完成到整批提交结束之间不再等下一轮补核。
+  @discardableResult
+  private func withValidatedTargets(
+    _ items: [TransferHistory], from session: APIServiceSessionSnapshot, perform: () async -> Void
+  ) async -> Bool {
+    do {
+      return try await apiService.withVerifiedMutation {
+        let validation = await validateMutationTargets(items, sourceSession: session)
+        guard validation == .valid else {
+          mutationRetryMessage = await validationFailureMessage(for: validation)
+          return false
+        }
+        await perform()
+        return true
+      }
+    } catch is CancellationError {
+      return false
+    } catch {
+      mutationRetryMessage = APIError.failureText(error, fallback: error.localizedDescription)
+      return false
+    }
   }
 
   private func validateMutationTargets(
@@ -548,7 +579,7 @@ class TransferHistoryViewModel: ObservableObject {
   // MARK: - Polling Helpers
 
   func fetchLatest() async {
-    guard apiService.canAccess(.manage), !isMutatingHistory else { return }
+    guard apiService.accessPolicy.canViewHistory, !isMutatingHistory else { return }
     let sessionSnapshot = apiService.sessionSnapshot()
     let pollGeneration = queryGeneration
     let pollFetcher = fetcher
@@ -609,6 +640,9 @@ class TransferHistoryViewModel: ObservableObject {
         return
       }
 
+      // 首屏失败后，轮询也能确认列表确实为空。
+      guard !Task.isCancelled else { return }
+      if items.isEmpty, listLoadError != nil { listLoadError = nil }
       if !allNewItems.isEmpty {
         guard pollGeneration == queryGeneration,
           apiService.isSessionUnchanged(from: sessionSnapshot)
@@ -773,7 +807,7 @@ class TransferHistoryViewModel: ObservableObject {
     errorMessage = nil
     mutationRetryMessage = nil
     guard apiService.isSessionUnchanged(from: sourceSession),
-      apiService.canAccess(.manage)
+      apiService.accessPolicy.canViewHistory
     else { return }
     guard !isMutatingHistory else { return }
     var seenIds = Set<Int>()
@@ -789,15 +823,13 @@ class TransferHistoryViewModel: ObservableObject {
 
     isAiRedoing = true
     aiRedoProgressText = "正在确认整理记录…"
-    let validation = await validateMutationTargets(
-      pendingItems,
-      sourceSession: sourceSession
-    )
-    guard validation == .valid else {
-      mutationRetryMessage = await validationFailureMessage(for: validation)
-      isAiRedoing = false
-      return
+    let started = await withValidatedTargets(pendingItems, from: sourceSession) {
+      startAiRedo(pendingIds: pendingIds, useBatchEndpoint: useBatchEndpoint, sourceSession: sourceSession)
     }
+    if !started { isAiRedoing = false }
+  }
+
+  private func startAiRedo(pendingIds: [Int], useBatchEndpoint: Bool, sourceSession: APIServiceSessionSnapshot) {
     for id in pendingIds {
       aiRedoingIds.insert(id)
     }
@@ -805,92 +837,82 @@ class TransferHistoryViewModel: ObservableObject {
 
     aiRedoTask?.cancel()
     aiRedoTask = Task { @MainActor in
+      let result: (progressKey: String, acceptedIds: [Int])
       do {
-        guard apiService.isSessionUnchanged(from: sourceSession) else {
-          throw CancellationError()
-        }
-        let result: (progressKey: String, acceptedIds: [Int])
+        try apiService.validateSessionSnapshot(sourceSession)
         if useBatchEndpoint {
           result = try await apiService.aiRedoTransferHistories(ids: pendingIds)
         } else {
           result = try await apiService.aiRedoTransferHistory(id: pendingIds[0])
         }
-        guard apiService.isSessionUnchanged(from: sourceSession) else {
-          throw CancellationError()
-        }
-
-        let acceptedIds = result.acceptedIds
-        let rejectedIds = Set(pendingIds).subtracting(acceptedIds)
-        for id in rejectedIds {
-          self.aiRedoingIds.remove(id)
-        }
-        if useBatchEndpoint {
-          self.selectedIds.subtract(acceptedIds)
-          if self.selectedIds.isEmpty {
-            self.isSelectionMode = false
-          }
-        }
-
-        var terminalError: String?
-        var receivedTerminalEvent = false
-        let stream = apiService.progressStream(progressKey: result.progressKey)
-        for try await event in stream {
-          if Task.isCancelled { break }
-          if let text = event.text_i18n ?? event.text {
-            self.aiRedoProgressText = text
-          }
-          if event.enable == false {
-            receivedTerminalEvent = true
-            if event.data?.success == false {
-              terminalError =
-                event.data?.localizedError ?? "AI 整理失败"
-            }
-            break
-          }
-          if event.type == "error" {
-            receivedTerminalEvent = true
-            terminalError = event.localizedMessage ?? "AI 整理失败"
-            break
-          }
-          if event.type == "done" {
-            receivedTerminalEvent = true
-            break
-          }
-        }
-        guard apiService.isSessionUnchanged(from: sourceSession) else {
-          throw CancellationError()
-        }
-
-        if !Task.isCancelled {
-          for id in acceptedIds {
-            self.aiRedoingIds.remove(id)
-          }
-          self.isAiRedoing = false
-          await self.refresh()
-          self.errorMessage = terminalError
-            ?? (receivedTerminalEvent ? nil : "AI 整理连接中断，请重试。")
-        }
-      } catch is CancellationError {
-        for id in pendingIds {
-          self.aiRedoingIds.remove(id)
-        }
-        self.isAiRedoing = !self.aiRedoingIds.isEmpty
-        return
+        try apiService.validateSessionSnapshot(sourceSession)
       } catch {
-        if !Task.isCancelled {
-          // 代理 502/503/504 仍带状态原文；断线和未知错误不展示传输层描述。
-          switch error {
-          case APIError.serverMessage(let message), APIError.gatewayStatus(_, let message):
-            self.errorMessage = message
-          default:
-            self.errorMessage = "AI 整理失败"
-          }
-          for id in pendingIds {
-            self.aiRedoingIds.remove(id)
-          }
-          self.isAiRedoing = false
+        aiRedoingIds.subtract(pendingIds)
+        isAiRedoing = !aiRedoingIds.isEmpty
+        guard !(error is CancellationError), !Task.isCancelled,
+          apiService.isSessionUnchanged(from: sourceSession) else { return }
+        errorMessage = Self.aiRedoSubmissionFailure(error)
+        return
+      }
+
+      aiRedoingIds.subtract(Set(pendingIds).subtracting(result.acceptedIds))
+      if useBatchEndpoint {
+        selectedIds.subtract(result.acceptedIds)
+        if selectedIds.isEmpty { isSelectionMode = false }
+      }
+
+      // 取得受理回执后，只跟踪进度和刷新列表。进度连接中断不能推断提交失败。
+      let message = await followAiRedo(progressKey: result.progressKey, sourceSession: sourceSession)
+      aiRedoingIds.subtract(result.acceptedIds)
+      isAiRedoing = !aiRedoingIds.isEmpty
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: sourceSession) else { return }
+      await refresh()
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: sourceSession) else { return }
+      errorMessage = message
+    }
+  }
+
+  private static func aiRedoSubmissionFailure(_ error: Error) -> String {
+    let fallback: String
+    switch error {
+    case APIError.serverMessage, APIError.httpStatus, APIError.confirmedForbidden, APIError.authenticationChallenge:
+      fallback = error.localizedDescription
+    case is AuthenticationRecoveryFailure:
+      fallback = "登录验证失败，这次操作没有执行。"
+    default:
+      fallback = "AI 整理失败"
+    }
+    let feedback = APIError.failureText(error, fallback: fallback)
+    if case APIError.httpStatus = error, feedback != fallback {
+      return APIError.serverReasonPrefix(error) + feedback
+    }
+    return feedback
+  }
+
+  private func followAiRedo(progressKey: String, sourceSession: APIServiceSessionSnapshot) async -> String? {
+    let interrupted = "AI 整理已提交，进度连接中断，请刷新整理历史查看结果。"
+    do {
+      for try await event in apiService.progressStream(progressKey: progressKey) {
+        try Task.checkCancellation()
+        try apiService.validateSessionSnapshot(sourceSession)
+        if let text = event.text_i18n ?? event.text { aiRedoProgressText = text }
+        if event.enable == false {
+          return event.data?.success == false ? (event.data?.localizedError ?? "AI 整理失败") : nil
         }
+        if event.type == "error" { return event.localizedMessage ?? "AI 整理失败" }
+        if event.type == "done" { return nil }
+      }
+    } catch is CancellationError {
+      return nil
+    } catch {
+      let cause = (error as? AuthenticationRecoveryFailure)?.underlying ?? error
+      if case APIError.confirmedForbidden = cause {
+        return "AI 整理已提交，无法读取进度（\(cause.localizedDescription)），请刷新整理历史查看结果。"
+      }
+      if let apiError = cause as? APIError, apiError.configurationFailure != nil {
+        return "AI 整理已提交，无法读取进度。" + apiError.localizedDescription
       }
     }
+    return interrupted
   }
 }

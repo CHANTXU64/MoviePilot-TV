@@ -86,11 +86,11 @@ private func withTimeout<T: Sendable>(
 final class SearchViewModelTests: XCTestCase {
   @MainActor
   func testSearchViewModelForwardsSiteFilterChangesToParent() {
-    let sharedService = APIService.shared
-    let snapshot = SystemSessionServiceSnapshot.capture(service: sharedService)
-    defer { snapshot.restore(to: sharedService) }
+    let client = APIService.isolatedTestingInstance()
+    let snapshot = SystemSessionServiceSnapshot.capture(service: client)
+    defer { snapshot.restore(to: client) }
 
-    let viewModel = SearchViewModel()
+    let viewModel = SearchViewModel(apiService: client)
     let changeReceived = expectation(description: "父 VM 收到 siteFilter 变化")
     let cancellable = viewModel.objectWillChange.sink { _ in
       changeReceived.fulfill()
@@ -359,7 +359,7 @@ final class SearchViewModelTests: XCTestCase {
     service.baseURLForTesting = "http://search-tests.local"
     configureSearchPermissionSession(service)
     // 低于分页起始版本，走流式 searchStreamTask 而非 pagedSearch。
-    service.settings = GlobalSettings(BACKEND_VERSION: "v2.13.14")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.13.14")
 
     let viewModel = SearchViewModel(apiService: service)
     viewModel.searchType = .resource
@@ -400,7 +400,7 @@ final class SearchViewModelTests: XCTestCase {
     await SearchViewModelURLProtocol.stub.setGate(fallbackGate, forPath: "/api/v1/search/title")
     service.baseURLForTesting = "http://search-tests.local"
     configureSearchPermissionSession(service)
-    service.settings = GlobalSettings(BACKEND_VERSION: "v2.13.14")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.13.14")
 
     let viewModel = SearchViewModel(apiService: service)
     viewModel.searchType = .resource
@@ -441,7 +441,7 @@ final class SearchViewModelTests: XCTestCase {
     let viewModel = SearchViewModel(apiService: service)
     viewModel.searchType = .resource
     viewModel.query = "site-filter-forwarding"
-    viewModel.siteFilter.availableSites = [
+    viewModel.siteFilter.siteScope.sites = [
       Site(
         id: 2, name: "Active 2", domain: nil, url: nil, downloader: nil,
         is_active: FlexibleBool(true)),
@@ -452,8 +452,7 @@ final class SearchViewModelTests: XCTestCase {
         id: 3, name: "Inactive", domain: nil, url: nil, downloader: nil,
         is_active: FlexibleBool(false)),
     ]
-    viewModel.siteFilter.hasLoadedSites = true
-    viewModel.siteFilter.loadedSitesAuthoritative = true
+    viewModel.siteFilter.siteScope.range = .all
     viewModel.siteFilter.selectedSites = []
 
     await viewModel.autoSearch()
@@ -524,6 +523,105 @@ final class SearchViewModelTests: XCTestCase {
       "只有 subscribe 权限时不应暴露搜索模式或启动媒体搜索。"
     )
     XCTAssertEqual(resourceRequestCount, 0)
+  }
+
+  func testUnifiedSearchSeparatesNoMatchesFromOptionalShareFailureAndKeepsResults() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://search-tests.local"
+    configureDiscoveryAndSubscribePermissionSession(service)
+    let stub = SearchViewModelURLProtocol.stub
+    await stub.reset()
+    await stub.setMediaResults("[]", forQuery: "empty")
+    let model = SearchViewModel(apiService: service)
+    model.mediaSearchSource = nil
+    model.query = "empty"
+    await model.autoSearch()
+    XCTAssertEqual(model.unifiedEmptyState, .noResults)
+    await stub.setSearchFailures(["shares": 503])
+    await model.autoSearch()
+    XCTAssertTrue(model.subscriptionSharePaginator?.hasError == true)
+    XCTAssertEqual(model.unifiedEmptyState, .noResults)
+    await stub.setMediaResults("{", forQuery: "broken")
+    model.query = "broken"
+    await model.autoSearch()
+    XCTAssertEqual(model.unifiedEmptyState, .failed("部分分类搜索失败。无法解析服务器返回的搜索结果。"))
+    await stub.setSearchFailures(["collection": 429])
+    model.query = "new"
+    await model.autoSearch()
+    XCTAssertTrue(model.collectionPaginator?.hasError == true)
+    XCTAssertEqual(model.moviePaginator?.items.first?.title, "New Result")
+    XCTAssertNil(model.unifiedEmptyState)
+  }
+
+  func testUnifiedSearchRetryUsesSubmittedSourceAndOnlyFailedCategories() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://search-tests.local"
+    configureDiscoveryAndSubscribePermissionSession(service)
+    let stub = SearchViewModelURLProtocol.stub
+    await stub.reset()
+    await stub.setMediaResults("[]", forQuery: "submitted")
+    await stub.setSearchFailures(["person": 429, "shares": 503])
+    let model = SearchViewModel(apiService: service)
+    model.query = "submitted"
+    model.mediaSearchSource = .douban
+    await model.autoSearch()
+    XCTAssertEqual(model.unifiedEmptyState, .failed("部分分类搜索失败。请求过于频繁，请稍后再试"))
+    model.query = "尚未提交"
+    model.mediaSearchSource = .bangumi
+    await stub.setSearchFailures([:])
+    await stub.setPersonResults(#"[{"id":7,"name":"演员","source":"douban"}]"#, forQuery: "submitted")
+    await model.retryUnifiedSearch()
+    XCTAssertNil(model.unifiedEmptyState)
+    XCTAssertEqual(model.personPaginator?.items.first?.name, "演员")
+    XCTAssertEqual(model.query, "尚未提交")
+    let people = await stub.sourceValues(path: "/api/v1/media/search", type: "person")
+    let media = await stub.requestCount(path: "/api/v1/media/search", type: "media")
+    let shares = await stub.requestCount(path: "/api/v1/subscribe/shares")
+    XCTAssertEqual(people, ["douban", "douban"])
+    XCTAssertEqual(media, 2, "仅首次搜索预取的两页")
+    XCTAssertEqual(shares, 1)
+  }
+
+  func testUnifiedSearchFailureExcludesUnsupportedCategoriesAndRetryCannotReplaceNewSearch() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://search-tests.local"
+    configureDiscoveryPermissionSession(service)
+    let stub = SearchViewModelURLProtocol.stub
+    await stub.reset()
+    await stub.setSearchFailures(["media": 503])
+    let model = SearchViewModel(apiService: service)
+    model.query = "old"
+    model.mediaSearchSource = .bangumi
+    await model.autoSearch()
+    XCTAssertEqual(model.unifiedEmptyState, .failed("服务器暂时不可用，请稍后再试"))
+    await stub.reset()
+    let gate = SearchAsyncGate()
+    await stub.setGate(gate, forQuery: "old")
+    let retry = Task { await model.retryUnifiedSearch() }
+    try await withTimeout("等待重试请求实际发出") {
+      await stub.waitForRequest(query: "old")
+    }
+    XCTAssertTrue(model.isLoading)
+    model.query = "new"
+    await model.autoSearch()
+    await gate.open()
+    await retry.value
+    XCTAssertEqual(model.submittedQuery, "new")
+    XCTAssertEqual(model.moviePaginator?.items.first?.title, "New Result")
+    XCTAssertNil(model.unifiedEmptyState)
+    XCTAssertFalse(model.isLoading)
   }
 
   func testMediaSourceSelectionOnlyAffectsNextUnifiedSearch() async throws {
@@ -620,20 +718,20 @@ final class SearchViewModelTests: XCTestCase {
   }
 
   func testTVMediaSourceDefaultsAreLoadedBySearchViewModel() {
-    let service = APIService.shared
+    let service = APIService.isolatedTestingInstance()
     let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     service.baseURLForTesting = "http://search-tests.local"
     configureSearchPermissionSession(service)
-    let settingsViewModel = SystemViewModel()
+    let settingsViewModel = SystemViewModel(apiService: service)
     let originalSource = settingsViewModel.defaultMediaSearchSource
     defer { settingsViewModel.defaultMediaSearchSource = originalSource }
 
     settingsViewModel.defaultMediaSearchSource = .douban
-    XCTAssertEqual(SearchViewModel().mediaSearchSource, .douban)
+    XCTAssertEqual(SearchViewModel(apiService: service).mediaSearchSource, .douban)
 
     settingsViewModel.defaultMediaSearchSource = nil
-    XCTAssertNil(SearchViewModel().mediaSearchSource)
+    XCTAssertNil(SearchViewModel(apiService: service).mediaSearchSource)
   }
 
   func testSettingsHotUpdateSearchDefaultsWithoutOverwritingPageOverrides() async throws {
@@ -1139,7 +1237,7 @@ final class SearchViewModelTests: XCTestCase {
   }
 
   func testMapMediaToSubscribePreservesUnifiedIdentity() {
-    let subscribe = SearchViewModel().mapMediaToSubscribe(
+    let subscribe = SearchViewModel(apiService: APIService.isolatedTestingInstance()).mapMediaToSubscribe(
       MediaInfo(
         tmdb_id: 42,
         anilist_id: 154_587,
@@ -1385,6 +1483,7 @@ private actor SearchViewModelURLProtocolStub {
   private var customFilterGate: SearchAsyncGate?
   private var customFilterRulesJSON: String?
   private var customFilterRulesFailure = false
+  private var searchFailures: [String: Int] = [:]
   private var mediaResultsByQuery: [String: String] = [:]
   private var gatesByPath: [String: SearchAsyncGate] = [:]
   private var shareResultsByQuery: [String: String] = [:]
@@ -1398,6 +1497,7 @@ private actor SearchViewModelURLProtocolStub {
     customFilterGate = nil
     customFilterRulesJSON = nil
     customFilterRulesFailure = false
+    searchFailures.removeAll()
     mediaResultsByQuery.removeAll()
     gatesByPath.removeAll()
     shareResultsByQuery.removeAll()
@@ -1428,6 +1528,10 @@ private actor SearchViewModelURLProtocolStub {
   /// 让 CustomFilterRules 拉取以网络错误失败。
   func setCustomFilterRulesFailure() {
     customFilterRulesFailure = true
+  }
+
+  func setSearchFailures(_ statuses: [String: Int]) {
+    searchFailures = statuses
   }
 
   /// 覆盖 /media/search 返回的媒体 JSON 数组（按 title 参数匹配）。
@@ -1488,6 +1592,11 @@ private actor SearchViewModelURLProtocolStub {
       throw URLError(.notConnectedToInternet)
     }
 
+    let category = components.path == "/api/v1/subscribe/shares"
+      ? "shares" : queryItems.first(where: { $0.name == "type" })?.value
+    if let category, let status = searchFailures[category] {
+      return SearchViewModelHTTPStubResponse(statusCode: status, data: Data("{}".utf8))
+    }
     return SearchViewModelHTTPStubResponse(
       statusCode: 200,
       data: responseData(path: components.path, queryItems: queryItems, query: query)
@@ -1775,7 +1884,7 @@ private func configureChangedSearchPermissionSession(_ service: APIService) {
       "manage": false,
       "admin": false,
     ],
-    user_id: 301,
+    user_id: 401,
     user_name: "changed-search-user",
     avatar: nil
   )
@@ -1794,7 +1903,7 @@ private func configureChangedDiscoveryPermissionSession(_ service: APIService) {
       "manage": false,
       "admin": false,
     ],
-    user_id: 302,
+    user_id: 402,
     user_name: "changed-discovery-user",
     avatar: nil
   )
@@ -2683,5 +2792,108 @@ extension SearchViewModelTests {
       return nil
     }
     XCTAssertEqual(titles, ["流浪地球", "流浪地球特辑"], "精确标题应回退到纯标题匹配并排在首位")
+  }
+
+  /// 候选登录在途时搜索流被取消：不能降级重搜，也不能把系统取消文案写成搜索失败。
+  func testCancelledStreamDoesNotFallBackOrShowSystemCancellationError() async throws {
+    let service = APIService.isolatedTestingInstance {
+      APIService.testingManager(configuration: $0, type: CancelledStreamSearchService.self).current
+    } as! CancelledStreamSearchService
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.searchType = .resource
+    viewModel.query = "cancelled"
+    await viewModel.autoSearch()
+    let deadline = Date().addingTimeInterval(2)
+    while viewModel.isLoading && Date() < deadline {
+      try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+
+    XCTAssertFalse(viewModel.isLoading)
+    XCTAssertNil(viewModel.resourceErrorMessage, "取消不能写成搜索失败")
+    XCTAssertFalse(service.didFallback, "取消后不能降级发起同步搜索")
+    XCTAssertTrue(viewModel.resourceResults.isEmpty)
+    XCTAssertFalse(viewModel.hasSearched, "取消后不能算已完成搜索，界面不应显示未找到结果")
+  }
+
+  /// 空流先降级、降级请求又被取消：不能把系统取消文案写成搜索失败。
+  func testCancelledFallbackDoesNotWriteSystemCancellationError() async throws {
+    let service = APIService.isolatedTestingInstance {
+      APIService.testingManager(configuration: $0, type: FallbackCancelledSearchService.self).current
+    } as! FallbackCancelledSearchService
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.searchType = .resource
+    viewModel.query = "fallback-cancelled"
+    await viewModel.autoSearch()
+    let deadline = Date().addingTimeInterval(2)
+    while viewModel.isLoading && Date() < deadline {
+      try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+
+    XCTAssertTrue(service.didFallback, "空流应进入降级分支")
+    XCTAssertFalse(viewModel.isLoading)
+    XCTAssertNil(viewModel.resourceErrorMessage, "降级被取消不能写成搜索失败")
+    XCTAssertFalse(viewModel.hasSearched, "降级被取消同样不能算已完成搜索")
+  }
+}
+
+/// 搜索流在打开时即被取消（候选登录接管），用来固定消费方的收尾行为。
+@MainActor
+private final class CancelledStreamSearchService: APIService {
+  private(set) var didFallback = false
+
+  override func searchTitleStream(
+    keyword: String,
+    sites: String?
+  ) -> AsyncThrowingStream<SearchStreamEvent, Error> {
+    AsyncThrowingStream { $0.finish(throwing: CancellationError()) }
+  }
+
+  override func searchResources(
+    keyword: String,
+    type: String?,
+    area: String?,
+    title: String?,
+    year: String?,
+    season: Int?,
+    sites: String?
+  ) async throws -> [Context] {
+    didFallback = true
+    throw CancellationError()
+  }
+}
+
+/// 空流触发降级，但降级请求本身被取消（候选登录接管）。
+@MainActor
+private final class FallbackCancelledSearchService: APIService {
+  private(set) var didFallback = false
+
+  override func searchTitleStream(
+    keyword: String,
+    sites: String?
+  ) -> AsyncThrowingStream<SearchStreamEvent, Error> {
+    AsyncThrowingStream { $0.finish() }
+  }
+
+  override func searchResources(
+    keyword: String,
+    type: String?,
+    area: String?,
+    title: String?,
+    year: String?,
+    season: Int?,
+    sites: String?
+  ) async throws -> [Context] {
+    didFallback = true
+    throw CancellationError()
   }
 }
