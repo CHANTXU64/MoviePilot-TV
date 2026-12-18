@@ -30,6 +30,7 @@
 | 页面图片与导航栈生命周期 | `ImageNavigationCoordinator`、`PageImageLifecycle`、`PageManagedImage` |
 | 详情预载的 owner 计数 | `MediaPreloader.acquireNavigation` / `releaseNavigation` |
 | 会话内共享的协作对象与接口缓存 | `SessionScope` 随所属 `APIService` 存活，换票保留作用域和适用缓存，协议或可见范围改变时定向失效，换实例时同步拆除。试看按账号归属分区，待核对时暂停自动推进 |
+| 账号本地数据分区、读写资格与清除 | `SessionManager` 持有 `AccountDataStore`，每个 `APIService` 通过 `accountData`（`AccountDataScope`）按实例读写试看分区与账号偏好。按写入性质分流：待核对和首次未核实时不做自动迁移、裁剪和状态维护写入，仍允许读取已有分区与记录用户意图/已发回执（以及缺失过滤规则清理这一显式例外）；试看分区须归属确定且无待迁入/迁出日志才能打开；实例失效后一律拒绝读写。按账号清除统一经 `AccountDataStore.clearAccount` 执行 |
 | 播放内的跨阶段请求与发布 | 协调器、连接池和单集解析共用 `PlaybackScope`。它只认创建时的所属实例：实例失效（换人、登出、有效权限变化）后同步收回 API 访问，重试、异步读取和结果发布沿用发起作用域 |
 | 会话切换后的界面重建 | `ContentView` 以当前客户端的 `instanceID` 作为主界面身份。同实例换票保持导航，换实例重建 |
 | MoviePilot 请求失败 | 普通请求和 SSE 开流共用 `APIError` 的 HTTP 状态和临时失败分类，不从文案反推状态码。只在确认请求已发出后判断这一步的回执，临时失败不代表可以重发写入 |

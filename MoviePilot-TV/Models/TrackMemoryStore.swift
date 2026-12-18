@@ -133,39 +133,106 @@ struct TrackMemoryStore {
     }
   }
 
-  private let defaults: UserDefaults
-  private let profile: String?
-  private let limit: Int
-  private var settingsKey: String? { profile.map { "playback.trackSettings.\($0)" } }
-  private var memoryKey: String? { profile.map { "playback.trackMemory.\($0)" } }
+  private enum Storage {
+    case account(AccountDataScope)
+    case disabled
+    #if TESTING
+      case standalone(profile: String?, defaults: UserDefaults)
+    #endif
+  }
 
-  init(profile: String?, defaults: UserDefaults = .standard, limit: Int = 200) {
-    self.profile = profile?.nilIfBlank
-    self.defaults = defaults
+  private let storage: Storage
+  private let limit: Int
+
+  static var disabled: Self { Self(storage: .disabled, limit: 200) }
+
+  private init(storage: Storage, limit: Int) {
+    self.storage = storage
     self.limit = limit
+  }
+
+  init(accountData: AccountDataScope, limit: Int = 200) {
+    storage = .account(accountData)
+    self.limit = limit
+  }
+
+  #if TESTING
+    init(profile: String?, defaults: UserDefaults = .standard, limit: Int = 200) {
+      storage = .standalone(profile: profile?.nilIfBlank, defaults: defaults)
+      self.limit = limit
+    }
+  #endif
+
+  private var hasStorage: Bool {
+    switch storage {
+    case .account(let scope): scope.hasPreferenceAccount
+    case .disabled: false
+    #if TESTING
+      case .standalone(let profile, _): profile != nil
+    #endif
+    }
+  }
+
+  private func readData(_ id: AccountPreferenceID) -> Data? {
+    switch storage {
+    case .account(let scope):
+      return scope.data(for: id)
+    case .disabled:
+      return nil
+    #if TESTING
+      case .standalone(let profile, let defaults):
+        guard let profile else { return nil }
+        return defaults.data(forKey: id.storageKey(profileKey: profile))
+    #endif
+    }
+  }
+
+  @discardableResult
+  private func writeData(_ data: Data?, for id: AccountPreferenceID, policy: AccountPreferenceWritePolicy) -> Bool {
+    switch storage {
+    case .account(let scope):
+      return scope.setData(data, for: id, policy: policy)
+    case .disabled:
+      return false
+    #if TESTING
+      case .standalone(let profile, let defaults):
+        guard let profile else { return false }
+        let key = id.storageKey(profileKey: profile)
+        if let data {
+          defaults.set(data, forKey: key)
+        } else {
+          defaults.removeObject(forKey: key)
+        }
+        return true
+    #endif
+    }
   }
 
   var settings: TrackSettings {
     get {
-      guard let settingsKey, let data = defaults.data(forKey: settingsKey),
+      guard let data = readData(.trackSettings),
         let settings = try? JSONDecoder().decode(TrackSettings.self, from: data) else { return .init() }
       return settings
     }
     nonmutating set {
-      guard let settingsKey else { return }
-      defaults.set(try? JSONEncoder().encode(newValue), forKey: settingsKey)
+      _ = saveSettings(newValue)
     }
   }
 
+  @discardableResult
+  func saveSettings(_ newValue: TrackSettings) -> Bool {
+    guard hasStorage, let encoded = try? JSONEncoder().encode(newValue) else { return false }
+    return writeData(encoded, for: .trackSettings, policy: .userIntent)
+  }
+
   private var entries: [Entry] {
-    get {
-      guard let memoryKey, let data = defaults.data(forKey: memoryKey) else { return [] }
-      return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
-    }
-    nonmutating set {
-      guard let memoryKey else { return }
-      defaults.set(try? JSONEncoder().encode(newValue.suffix(limit)), forKey: memoryKey)
-    }
+    guard let data = readData(.trackMemory) else { return [] }
+    return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
+  }
+
+  private func writeEntries(_ newValue: [Entry], policy: AccountPreferenceWritePolicy) {
+    guard let encoded = try? JSONEncoder().encode(Array(newValue.suffix(limit))) else { return }
+    writeData(encoded, for: .trackMemory, policy: policy)
   }
 
   func memory(for key: Key?, serverKey: Key? = nil) -> TrackMemory {
@@ -176,11 +243,12 @@ struct TrackMemoryStore {
     _ = access(key, serverKey: serverKey, change: change, tracks: tracks)
   }
 
-  /// 读写共用身份解析。只认出服务器编号时沿用已有关联，补齐 TMDB 编号时合并旧记录。
+  /// 读写共用身份解析。只认出服务器编号时沿用已有关联，补齐 TMDB 编号时合并旧记录；
+  /// 读取触发的自动合并写回按维护写入处理，待核对期间仍返回合并结果但不改写磁盘。
   private func access(
     _ key: Key?, serverKey: Key?, change: ManualTrackChoice?, tracks: [PlayerTrack] = []
   ) -> TrackMemory {
-    guard let key, profile != nil else { return .init() }
+    guard let key, hasStorage else { return .init() }
     let original = entries
     var list = original
     var entry = Entry(key: key, memory: .init())
@@ -217,12 +285,14 @@ struct TrackMemoryStore {
     case nil: break
     }
     if entry.memory != TrackMemory() { list.append(entry) }
-    if list != original { entries = list }
+    if list != original {
+      writeEntries(list, policy: change == nil ? .maintenance : .userIntent)
+    }
     return entry.memory
   }
 
   func clear() {
-    if let memoryKey { defaults.removeObject(forKey: memoryKey) }
+    writeData(nil, for: .trackMemory, policy: .userIntent)
   }
 }
 

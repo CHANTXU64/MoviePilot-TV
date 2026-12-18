@@ -112,44 +112,129 @@ struct PlaybackVersionStore {
     let sourceID: String
   }
 
-  private let defaults: UserDefaults
-  private let key: String?
+  private enum Storage {
+    case account(AccountDataScope)
+    case disabled
+    #if TESTING
+      case standalone(profile: String?, defaults: UserDefaults)
+    #endif
+  }
+
+  private let storage: Storage
   private let limit: Int
 
-  init(profile: String?, defaults: UserDefaults = .standard, limit: Int = 200) {
-    self.defaults = defaults
-    key = profile?.nilIfBlank.map { "playback.versionMemory.\($0)" }
+  static var disabled: Self { Self(storage: .disabled, limit: 200) }
+
+  private init(storage: Storage, limit: Int) {
+    self.storage = storage
     self.limit = limit
   }
 
+  init(accountData: AccountDataScope, limit: Int = 200) {
+    storage = .account(accountData)
+    self.limit = limit
+  }
+
+  #if TESTING
+    init(profile: String?, defaults: UserDefaults = .standard, limit: Int = 200) {
+      storage = .standalone(profile: profile?.nilIfBlank, defaults: defaults)
+      self.limit = limit
+    }
+  #endif
+
+  private var hasStorage: Bool {
+    switch storage {
+    case .account(let scope): scope.hasPreferenceAccount
+    case .disabled: false
+    #if TESTING
+      case .standalone(let profile, _): profile != nil
+    #endif
+    }
+  }
+
+  private func readData() -> Data? {
+    switch storage {
+    case .account(let scope):
+      return scope.data(for: .playbackVersionMemory)
+    case .disabled:
+      return nil
+    #if TESTING
+      case .standalone(let profile, let defaults):
+        guard let profile else { return nil }
+        return defaults.data(forKey: AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: profile))
+    #endif
+    }
+  }
+
+  @discardableResult
+  private func writeData(_ data: Data?, policy: AccountPreferenceWritePolicy) -> Bool {
+    switch storage {
+    case .account(let scope):
+      return scope.setData(data, for: .playbackVersionMemory, policy: policy)
+    case .disabled:
+      return false
+    #if TESTING
+      case .standalone(let profile, let defaults):
+        guard let profile else { return false }
+        let key = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: profile)
+        if let data {
+          defaults.set(data, forKey: key)
+        } else {
+          defaults.removeObject(forKey: key)
+        }
+        return true
+    #endif
+    }
+  }
+
   private var entries: [Entry] {
-    guard let key, let data = defaults.data(forKey: key) else { return [] }
+    guard let data = readData() else { return [] }
     return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
   }
 
   func preference(for file: ServerFileRef) -> PlaybackVersionPolicy.Preference {
     guard let entry = entries.last(where: { $0.file == file }) else { return .automatic }
+    if case .account(let scope) = storage, scope.isPlaybackVersionSkipped(entry.sourceID, for: file) {
+      return .automatic
+    }
     return .remembered(entry.sourceID)
   }
 
   /// 只保留最近手动选过的条目。重播、自动回退都不改变顺序。
   func remember(_ sourceID: String, for file: ServerFileRef) {
-    guard let key, file.server.nilIfBlank != nil, file.itemID.nilIfBlank != nil, sourceID.nilIfBlank != nil else { return }
+    guard hasStorage, file.server.nilIfBlank != nil, file.itemID.nilIfBlank != nil, sourceID.nilIfBlank != nil else { return }
     var list = entries.filter { $0.file != file }
     list.append(Entry(file: file, sourceID: sourceID))
-    defaults.set(try? JSONEncoder().encode(list.suffix(limit)), forKey: key)
+    guard let encoded = try? JSONEncoder().encode(Array(list.suffix(limit))) else { return }
+    if writeData(encoded, policy: .userIntent), case .account(let scope) = storage {
+      scope.clearSkippedPlaybackVersions(for: file)
+    }
   }
 
-  /// 已记版本首帧前失败时，避免下次仍被同一坏源挡住。只移除当时命中的记录。
-  func forget(_ sourceID: String, for file: ServerFileRef) {
-    guard let key else { return }
+  /// 已记版本首帧前失败时，避免下次仍被同一坏源挡住。只移除当时命中的记录；
+  /// 待核对期间不改写磁盘，仅在当前实例内存里跳过该坏源，返回是否已生效（已落盘或本实例已跳过）。
+  @discardableResult
+  func forget(_ sourceID: String, for file: ServerFileRef) -> Bool {
+    guard hasStorage else { return false }
     var list = entries
-    guard let index = list.firstIndex(where: { $0.file == file && $0.sourceID == sourceID }) else { return }
+    guard let index = list.firstIndex(where: { $0.file == file && $0.sourceID == sourceID }) else { return true }
     list.remove(at: index)
-    defaults.set(try? JSONEncoder().encode(list), forKey: key)
+    guard let encoded = try? JSONEncoder().encode(list) else { return false }
+    if writeData(encoded, policy: .maintenance) {
+      if case .account(let scope) = storage {
+        scope.clearSkippedPlaybackVersions(for: file)
+      }
+      return true
+    }
+    if case .account(let scope) = storage {
+      return scope.skipPlaybackVersion(sourceID, for: file)
+    }
+    return false
   }
 
   func clear() {
-    if let key { defaults.removeObject(forKey: key) }
+    if writeData(nil, policy: .userIntent), case .account(let scope) = storage {
+      scope.clearSkippedPlaybackVersions()
+    }
   }
 }

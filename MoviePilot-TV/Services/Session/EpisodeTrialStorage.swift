@@ -3,9 +3,41 @@ import Foundation
 /// 迁移只复制本机状态。日志固定目标和待写入的差异，写完每项并读回后才移除源数据。
 @MainActor
 enum EpisodeTrialStorage {
-  static let suffixes = [
-    ".credentials", ".downloads", ".rule", ".endings", ".filterGroupSeen", ".filterGroupDeletedNotified"
-  ]
+  enum Slot: String, CaseIterable {
+    case credentials = ".credentials"
+    case downloads = ".downloads"
+    case rule = ".rule"
+    case endings = ".endings"
+    case filterGroupSeen = ".filterGroupSeen"
+    case filterGroupDeletedNotified = ".filterGroupDeletedNotified"
+  }
+
+  static let suffixes = Slot.allCases.map(\.rawValue)
+  static let legacyPrefix = "episodeTrial.v2."
+
+  static func key(for account: AccountIdentity, slot: Slot) -> String {
+    account.trialKey + slot.rawValue
+  }
+
+  static func hasOutgoingJournal(for account: AccountIdentity, defaults: UserDefaults) -> Bool {
+    defaults.object(forKey: account.trialKey + ".outgoing") != nil
+  }
+
+  /// 返回所有明确固定指向目标分区的未完成迁入日志来源，按先旧版、后不支持分区的顺序排列。
+  static func incomingJournalSources(for account: AccountIdentity, defaults: UserDefaults) -> [String] {
+    let target = account.trialKey
+    return sources(for: account).filter { source in
+      guard let data = defaults.data(forKey: source + ".outgoing"),
+        let journal = try? JSONDecoder().decode(Journal.self, from: data)
+      else { return false }
+      return journal.destination == target
+    }
+  }
+
+  /// 检查是否存在明确固定指向目标分区的未完成迁入日志，避免在迁移中断后打开半迁移分区。
+  static func incomingJournalSource(for account: AccountIdentity, defaults: UserDefaults) -> String? {
+    incomingJournalSources(for: account, defaults: defaults).first
+  }
 
   private struct Journal: Codable {
     let destination: String

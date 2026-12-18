@@ -85,7 +85,7 @@ final class PlaybackSession: Identifiable {
 
   init(
     prepared: PreparedPlayback, startPosition: Double, reporter: PlaybackReporter,
-    trackStore: TrackMemoryStore, versionStore: PlaybackVersionStore = .init(profile: nil), startup: PlaybackStartup
+    trackStore: TrackMemoryStore, versionStore: PlaybackVersionStore = .disabled, startup: PlaybackStartup
   ) {
     self.trackStore = trackStore
     self.versionStore = versionStore
@@ -391,7 +391,9 @@ final class PlaybackSession: Identifiable {
       {
         switch PlaybackFailureMessage.rememberedVersionAction(for: failure) {
         case .forget:
-          versionStore.forget(id, for: currentFile)
+          if !versionStore.forget(id, for: currentFile) {
+            offersVersionHint = PlaybackVersionPolicy.playable(mediaSources).contains { $0.source.id != id && $0.role != .extra }
+          }
         case .keepOfferingSwitch:
           // 条目没有别的可播正片版本时，清了记忆也换不了版本，不提示。
           offersVersionHint = PlaybackVersionPolicy.playable(mediaSources).contains { $0.source.id != id && $0.role != .extra }

@@ -1,0 +1,487 @@
+import Combine
+import Foundation
+
+/// 账号偏好的写入性质。由仓库统一控制已核实、待核对、首次未核实与实例失效四种状态下的资格。
+enum AccountPreferenceWritePolicy {
+  /// 用户主动修改的偏好、手动选轨/选版以及手动清除记忆。实例有效即可保存。
+  case userIntent
+  /// 自动迁移旧键、完整站点域裁剪、读选轨记忆时的身份合并回写、坏选版自动淘汰。仅在归属已核实后执行。
+  case maintenance
+  /// 显式例外：设置页读到服务器过滤规则列表后，立即清除已不存在的硬/软过滤规则 ID。
+  /// 搜索会直接使用保存的规则 ID（缺失硬规则会排除全部结果），不能只在设置页回退显示，
+  /// 因此待核对与首次未核实期间仍允许清除，实例失效时拒绝。
+  case reconcileActiveFilter
+}
+
+/// 试看分区的写入性质。
+/// `.userIntent` 与 `.sentReceipt` 当前共享相同的写入资格（分区已打开且实例有效即可落盘），拆成两档只为显式区分写入来源。
+enum AccountTrialWritePolicy {
+  /// 用户主动取消试看意图与保存试看规则。分区已打开且实例有效时允许。
+  case userIntent
+  /// 已发出的创建/补搜写入收到的明确回执、阻塞步骤与失败原因。分区已打开且实例有效时允许。
+  case sentReceipt
+  /// 试看对账推进产生的本地状态维护（新建/删除凭据、下载跟踪、结局与过滤组标记）。仅在归属已核实后执行。
+  case maintenance
+}
+
+/// 账号偏好项标识，集中维护磁盘键名与旧版迁移规则。
+/// 当前 10 项保持既有按 `profileKey` 分区的磁盘键名，阶段 6 迁入 `AccountIdentity` 分区时只改此处。
+enum AccountPreferenceID: Hashable, CaseIterable {
+  case homeLatestMediaServer
+  case homeContinueWatchingServer
+  case defaultSearchSites
+  case defaultSubtitleSearchSites
+  case defaultMediaSearchSource
+  case hardFilterRuleID
+  case softFilterRuleID
+  case trackSettings
+  case trackMemory
+  case playbackVersionMemory
+
+  func storageKey(profileKey: String) -> String {
+    switch self {
+    case .homeLatestMediaServer: "home.latestMedia.selectedServer.v2_\(profileKey)"
+    case .homeContinueWatchingServer: "home.continueWatching.selectedServer.v1_\(profileKey)"
+    case .defaultSearchSites: "defaultSearchSites_\(profileKey)"
+    case .defaultSubtitleSearchSites: "defaultSubtitleSearchSites_\(profileKey)"
+    case .defaultMediaSearchSource: "defaultMediaSearchSource_\(profileKey)"
+    case .hardFilterRuleID: "selectedCustomFilterRuleId_\(profileKey)"
+    case .softFilterRuleID: "selectedSoftFilterRuleId_\(profileKey)"
+    case .trackSettings: "playback.trackSettings.\(profileKey)"
+    case .trackMemory: "playback.trackMemory.\(profileKey)"
+    case .playbackVersionMemory: "playback.versionMemory.\(profileKey)"
+    }
+  }
+
+  fileprivate func legacyMigrationKey(baseURL: String, username: String?) -> String? {
+    switch self {
+    case .homeLatestMediaServer:
+      return "home.latestMedia.selectedServer.v1"
+    case .defaultSearchSites, .defaultSubtitleSearchSites, .defaultMediaSearchSource,
+      .hardFilterRuleID, .softFilterRuleID:
+      guard let username, !username.isEmpty else { return nil }
+      let prefix: String
+      switch self {
+      case .defaultSearchSites: prefix = "defaultSearchSites"
+      case .defaultSubtitleSearchSites: prefix = "defaultSubtitleSearchSites"
+      case .defaultMediaSearchSource: prefix = "defaultMediaSearchSource"
+      case .hardFilterRuleID: prefix = "selectedCustomFilterRuleId"
+      case .softFilterRuleID: prefix = "selectedSoftFilterRuleId"
+      default: return nil
+      }
+      return "\(prefix)_\(baseURL)_\(username)"
+    case .homeContinueWatchingServer, .trackSettings, .trackMemory, .playbackVersionMemory:
+      return nil
+    }
+  }
+}
+
+/// 跨会话的账号本地数据仓库，由 `SessionManager` 持有。
+/// 统一负责账号偏好存储底层、试看分区迁移调度与按 `AccountIdentity` 清理本机数据。
+@MainActor
+final class AccountDataStore {
+  // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
+  nonisolated deinit {}
+
+  struct TrialPartitionPreparation {
+    let upgradedFromLegacy: Bool
+    let migrationCompleted: Bool
+  }
+
+  let defaults: UserDefaults
+  private let shelfStore: TopShelfSharedStore?
+
+  init(defaults: UserDefaults = .standard, shelfStore: TopShelfSharedStore? = nil) {
+    self.defaults = defaults
+    self.shelfStore = shelfStore
+  }
+
+  /// 目标分区自身正在迁出，或存在明确指向它的未完成迁入日志时，分区均不可打开或写入。
+  func hasPendingTrialJournal(for account: AccountIdentity) -> Bool {
+    EpisodeTrialStorage.hasOutgoingJournal(for: account, defaults: defaults)
+      || EpisodeTrialStorage.incomingJournalSource(for: account, defaults: defaults) != nil
+  }
+
+  /// 当前会话是否存在可由 `prepareTrialPartition` 续跑的试看迁移（含已绑定迁移或指向已核实账号的未完成迁入日志）。
+  func hasResumableTrialMigration(for state: APIServiceSessionState) -> Bool {
+    guard state.canMaintainAccount else { return false }
+    if state.pendingTrialMigration != nil { return true }
+    guard let account = state.account, case .verified = account.owner else { return false }
+    return EpisodeTrialStorage.incomingJournalSource(for: account, defaults: defaults) != nil
+  }
+
+  func hasTrialData(for account: AccountIdentity) -> Bool {
+    EpisodeTrialStorage.hasData(for: account, defaults: defaults)
+  }
+
+  func prepareTrialPartition(
+    for account: AccountIdentity, ownership: inout AccountOwnership
+  ) -> TrialPartitionPreparation {
+    // 1. 核实目标归属后立即绑定尚未定目标的 migrationSource，避免第一份迁入日志重试失败时
+    //    把第二来源留在未绑定的 migrationSource 里（否则换账号可能误认领，同账号续期则会丢失）。
+    ownership.bindTrialMigration(to: account)
+    let freshFallback = account.owner == .unsupported
+      && !EpisodeTrialStorage.hasData(for: account, defaults: defaults)
+    var upgradedFromLegacy = false
+    if case .verified = account.owner {
+      // 2. 先完成磁盘上已经固定指向当前已核实目标的未完成迁入日志，再执行已绑定的新迁移（如 .unsupported 反向迁回），
+      //    防止新来源先改写目标分区导致旧日志按原值校验跳过凭据并删除来源。
+      //    `.unsupported` 分区只按 server+user_id 标识，登出重登无法证明仍是同一账号，不跨登出自动续迁。
+      for incoming in EpisodeTrialStorage.incomingJournalSources(for: account, defaults: defaults) {
+        if incoming.hasPrefix(EpisodeTrialStorage.legacyPrefix) {
+          upgradedFromLegacy = true
+        }
+        if EpisodeTrialStorage.migrate(from: incoming, to: account, defaults: defaults) {
+          if ownership.trialMigration?.source == incoming {
+            ownership.trialMigration = nil
+          }
+        } else {
+          if ownership.trialMigration == nil {
+            ownership.trialMigration = AccountOwnership.TrialMigration(source: incoming, destination: account.trialKey)
+          }
+          return TrialPartitionPreparation(upgradedFromLegacy: upgradedFromLegacy, migrationCompleted: false)
+        }
+      }
+    }
+    if let source = ownership.trialMigration?.source {
+      if source.hasPrefix(EpisodeTrialStorage.legacyPrefix) {
+        upgradedFromLegacy = true
+      }
+      if EpisodeTrialStorage.migrate(from: source, to: account, defaults: defaults) {
+        ownership.trialMigration = nil
+      } else {
+        return TrialPartitionPreparation(upgradedFromLegacy: upgradedFromLegacy, migrationCompleted: false)
+      }
+    }
+    // 不把退出或重登前遗留的整个分区转交给后来拿到同一编号的人；存在未完成迁入/迁出日志时也不绑定来源。
+    if freshFallback, ownership.trialMigration == nil, !hasPendingTrialJournal(for: account) {
+      ownership.migrationSource = account.trialKey
+    }
+    return TrialPartitionPreparation(upgradedFromLegacy: upgradedFromLegacy, migrationCompleted: true)
+  }
+
+  /// 按账号归属清理本机数据（试看分区、已绑定迁移来源、未完成迁出回滚与主屏账号数据）。
+  /// `afterTrialCleared` 在试看清理成功后、主屏清理前同步会话状态与重载试看，避免后续主屏清理抛错时留下过期的内存试看状态。
+  /// 仍按 `profileKey` 分区的偏好不在此清除，避免误删同编号的其他 owner，留到阶段 6 迁入归属分区后补齐。
+  func clearAccount(
+    _ account: AccountIdentity,
+    ownership: AccountOwnership,
+    afterTrialCleared: (AccountOwnership, _ affectsAccount: (AccountIdentity?) -> Bool) -> Void
+  ) throws {
+    var updatedOwnership = ownership
+    let affected = try EpisodeTrialStorage.clear(account, ownership: &updatedOwnership, defaults: defaults)
+    afterTrialCleared(updatedOwnership) { current in
+      guard let current else { return false }
+      return affected.contains(current.trialKey)
+    }
+    try shelfStore?.clearAccount(account.shelfKey)
+  }
+}
+
+/// 绑定到单个 `APIService` 实例的账号数据访问入口。
+/// 实例失效后一律拒绝读写；待核对与首次未核实时按写入性质分流，本地存储不再手拼键名或重复判断 `canMaintainAccount`。
+@MainActor
+final class AccountDataScope {
+  // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
+  nonisolated deinit {}
+
+  struct OpenedTrialPartition {
+    let account: AccountIdentity
+    let credentials: [EpisodeTrialCredential]
+  }
+
+  private struct SkippedPlaybackVersion: Hashable {
+    let file: ServerFileRef
+    let sourceID: String
+  }
+
+  private enum SkippedVersionFlushTarget {
+    /// 首次未核实态无原归属可比对，仅在当前实例内存生效，避免首次核实为其他 owner 后误删共享偏好。
+    case memoryOnly
+    /// 待核对态记录上次确认的归属，核实为同一账号后自动补写磁盘。
+    case verifiedAccount(AccountIdentity)
+  }
+
+  private weak var apiService: APIService?
+  let store: AccountDataStore
+  private let preferenceChangeSubject = PassthroughSubject<AccountPreferenceID, Never>()
+  /// 待核对或首次未核实期间不改写磁盘上的选版记忆，仅在本实例内存里跳过首帧前确认不可播的坏版本。
+  private var skippedPlaybackVersions: [SkippedPlaybackVersion: SkippedVersionFlushTarget] = [:]
+
+  /// 按偏好键发布的变更流。供消费方按需订阅，避免无关偏好触发整屏刷新。
+  var preferenceChanges: AnyPublisher<AccountPreferenceID, Never> {
+    preferenceChangeSubject.eraseToAnyPublisher()
+  }
+
+  func changes(for ids: Set<AccountPreferenceID>) -> AnyPublisher<AccountPreferenceID, Never> {
+    preferenceChangeSubject.filter { ids.contains($0) }.eraseToAnyPublisher()
+  }
+
+  init(apiService: APIService, store: AccountDataStore) {
+    self.apiService = apiService
+    self.store = store
+  }
+
+  private var validService: APIService? {
+    guard let apiService, apiService.isValid else { return nil }
+    return apiService
+  }
+
+  /// 当前实例是否存在可用的偏好分区；实例失效或未登录时为 nil。
+  var preferencePartitionID: String? {
+    validService?.profileKey
+  }
+
+  var hasPreferenceAccount: Bool {
+    preferencePartitionID != nil
+  }
+
+  // MARK: - 账号偏好（当前按 profileKey 分区）
+
+  private func allowsPreferenceWrite(_ policy: AccountPreferenceWritePolicy, service: APIService) -> Bool {
+    switch policy {
+    case .userIntent, .reconcileActiveFilter:
+      return true
+    case .maintenance:
+      return service.session.canMaintainAccount
+    }
+  }
+
+  private func resolvedPreferenceKey(for id: AccountPreferenceID) -> (service: APIService, key: String)? {
+    guard let service = validService, let profileKey = service.profileKey else { return nil }
+    let key = id.storageKey(profileKey: profileKey)
+    migrateLegacyPreferenceIfAllowed(id, targetKey: key, service: service)
+    return (service, key)
+  }
+
+  private func migrateLegacyPreferenceIfAllowed(
+    _ id: AccountPreferenceID, targetKey: String, service: APIService
+  ) {
+    guard service.session.canMaintainAccount,
+      store.defaults.object(forKey: targetKey) == nil,
+      let legacyKey = id.legacyMigrationKey(
+        baseURL: service.baseURL, username: service.currentUser?.user_name)
+    else { return }
+    let legacyValue: Any?
+    if id == .homeLatestMediaServer {
+      legacyValue = store.defaults.string(forKey: legacyKey)
+    } else {
+      legacyValue = store.defaults.object(forKey: legacyKey)
+    }
+    guard let legacyValue else { return }
+    store.defaults.set(legacyValue, forKey: targetKey)
+    store.defaults.removeObject(forKey: legacyKey)
+  }
+
+  func string(for id: AccountPreferenceID) -> String? {
+    guard let (_, key) = resolvedPreferenceKey(for: id) else { return nil }
+    return store.defaults.string(forKey: key)
+  }
+
+  @discardableResult
+  func setString(
+    _ value: String?, for id: AccountPreferenceID, policy: AccountPreferenceWritePolicy = .userIntent
+  ) -> Bool {
+    guard let (service, key) = resolvedPreferenceKey(for: id),
+      allowsPreferenceWrite(policy, service: service)
+    else { return false }
+    if let value {
+      store.defaults.set(value, forKey: key)
+    } else {
+      store.defaults.removeObject(forKey: key)
+    }
+    preferenceChangeSubject.send(id)
+    return true
+  }
+
+  func intSet(for id: AccountPreferenceID) -> Set<Int> {
+    guard let (_, key) = resolvedPreferenceKey(for: id) else { return [] }
+    let array = store.defaults.array(forKey: key) as? [Int] ?? []
+    return Set(array)
+  }
+
+  @discardableResult
+  func setIntSet(
+    _ values: Set<Int>, for id: AccountPreferenceID, policy: AccountPreferenceWritePolicy = .userIntent
+  ) -> Bool {
+    guard let (service, key) = resolvedPreferenceKey(for: id),
+      allowsPreferenceWrite(policy, service: service)
+    else { return false }
+    let sorted = values.sorted()
+    if sorted.isEmpty {
+      store.defaults.removeObject(forKey: key)
+    } else {
+      store.defaults.set(sorted, forKey: key)
+    }
+    preferenceChangeSubject.send(id)
+    return true
+  }
+
+  func data(for id: AccountPreferenceID) -> Data? {
+    guard let (_, key) = resolvedPreferenceKey(for: id) else { return nil }
+    return store.defaults.data(forKey: key)
+  }
+
+  @discardableResult
+  func setData(
+    _ data: Data?, for id: AccountPreferenceID, policy: AccountPreferenceWritePolicy = .userIntent
+  ) -> Bool {
+    guard let (service, key) = resolvedPreferenceKey(for: id),
+      allowsPreferenceWrite(policy, service: service)
+    else { return false }
+    if let data {
+      store.defaults.set(data, forKey: key)
+    } else {
+      store.defaults.removeObject(forKey: key)
+    }
+    preferenceChangeSubject.send(id)
+    return true
+  }
+
+  func isPlaybackVersionSkipped(_ sourceID: String, for file: ServerFileRef) -> Bool {
+    guard validService != nil else { return false }
+    return skippedPlaybackVersions[SkippedPlaybackVersion(file: file, sourceID: sourceID)] != nil
+  }
+
+  @discardableResult
+  func skipPlaybackVersion(_ sourceID: String, for file: ServerFileRef) -> Bool {
+    guard let service = validService, service.profileKey != nil else { return false }
+    let key = SkippedPlaybackVersion(file: file, sourceID: sourceID)
+    if skippedPlaybackVersions[key] == nil {
+      skippedPlaybackVersions[key] =
+        service.session.account.map(SkippedVersionFlushTarget.verifiedAccount) ?? .memoryOnly
+    }
+    return true
+  }
+
+  func clearSkippedPlaybackVersions(for file: ServerFileRef? = nil) {
+    if let file {
+      skippedPlaybackVersions = skippedPlaybackVersions.filter { $0.key.file != file }
+    } else {
+      skippedPlaybackVersions.removeAll()
+    }
+  }
+
+  /// 归属核实后把待核对期间仅在内存跳过的坏选版同步落盘，避免冷重启后再试一次同一坏源；
+  /// 首次未核实期间记下的跳过项没有可比对的原归属，仅保留在内存而不自动改写磁盘。
+  func flushSkippedPlaybackVersionsIfAllowed() {
+    guard !skippedPlaybackVersions.isEmpty else { return }
+    let versionStore = PlaybackVersionStore(accountData: self)
+    for (skipped, target) in Array(skippedPlaybackVersions) {
+      guard let service = validService, service.session.canMaintainAccount else { return }
+      guard case .verifiedAccount(let expectedAccount) = target,
+        service.session.account == expectedAccount
+      else { continue }
+      guard skippedPlaybackVersions[skipped] != nil else { continue }
+      if versionStore.forget(skipped.sourceID, for: skipped.file) {
+        skippedPlaybackVersions.removeValue(forKey: skipped)
+      }
+    }
+  }
+
+  // MARK: - 试看分区（按 AccountIdentity 归属分区）
+
+  /// 归属已确定且不存在未完成迁入/迁出日志时打开分区并解码凭据。
+  /// 凭据损坏时返回 nil，避免业务把分区当成空的而误删仍在进行的试看订阅。
+  func openTrialPartition() -> OpenedTrialPartition? {
+    guard let service = validService,
+      let account = service.session.account,
+      service.session.pendingTrialMigration == nil,
+      !store.hasPendingTrialJournal(for: account)
+    else { return nil }
+    let credentialsKey = EpisodeTrialStorage.key(for: account, slot: .credentials)
+    let saved: [EpisodeTrialCredential]
+    if let data = store.defaults.data(forKey: credentialsKey) {
+      do {
+        saved = try JSONDecoder().decode([EpisodeTrialCredential].self, from: data)
+      } catch {
+        Logger.warning("[试看] 暂时无法读取本机试看记录")
+        return nil
+      }
+    } else {
+      saved = []
+    }
+    return OpenedTrialPartition(account: account, credentials: saved)
+  }
+
+  func canRecordTrialIntent(for account: AccountIdentity) -> Bool {
+    guard let service = validService,
+      service.session.account == account,
+      service.session.pendingTrialMigration == nil,
+      !store.hasPendingTrialJournal(for: account)
+    else { return false }
+    return true
+  }
+
+  func canMaintainTrial(for account: AccountIdentity) -> Bool {
+    guard let service = validService,
+      service.session.canMaintainAccount,
+      service.session.account == account,
+      service.session.pendingTrialMigration == nil,
+      !store.hasPendingTrialJournal(for: account)
+    else { return false }
+    return true
+  }
+
+  func readTrialData(_ slot: EpisodeTrialStorage.Slot, for account: AccountIdentity) -> Data? {
+    guard let service = validService, service.session.account == account else { return nil }
+    return store.defaults.data(forKey: EpisodeTrialStorage.key(for: account, slot: slot))
+  }
+
+  func readTrialFlag(_ slot: EpisodeTrialStorage.Slot, for account: AccountIdentity) -> Bool {
+    guard let service = validService, service.session.account == account else { return false }
+    return store.defaults.bool(forKey: EpisodeTrialStorage.key(for: account, slot: slot))
+  }
+
+  func writeTrialData(
+    _ data: Data, to slot: EpisodeTrialStorage.Slot, for account: AccountIdentity,
+    policy: AccountTrialWritePolicy
+  ) throws {
+    guard allowsTrialWrite(policy, for: account) else { throw CancellationError() }
+    store.defaults.set(data, forKey: EpisodeTrialStorage.key(for: account, slot: slot))
+  }
+
+  /// 同时保存凭据和下载跟踪：先写下载回执再写凭据，两次写入之间中断时不会丢掉跟踪。
+  func writeTrialState(
+    credentials: Data, downloads: Data?, for account: AccountIdentity,
+    policy: AccountTrialWritePolicy = .maintenance
+  ) throws {
+    guard allowsTrialWrite(policy, for: account) else { throw CancellationError() }
+    if let downloads {
+      store.defaults.set(downloads, forKey: EpisodeTrialStorage.key(for: account, slot: .downloads))
+    }
+    store.defaults.set(credentials, forKey: EpisodeTrialStorage.key(for: account, slot: .credentials))
+  }
+
+  @discardableResult
+  func setTrialFlag(
+    _ value: Bool?, for slot: EpisodeTrialStorage.Slot, account: AccountIdentity,
+    policy: AccountTrialWritePolicy = .maintenance
+  ) -> Bool {
+    guard allowsTrialWrite(policy, for: account) else { return false }
+    let key = EpisodeTrialStorage.key(for: account, slot: slot)
+    if let value {
+      store.defaults.set(value, forKey: key)
+    } else {
+      store.defaults.removeObject(forKey: key)
+    }
+    return true
+  }
+
+  private func allowsTrialWrite(_ policy: AccountTrialWritePolicy, for account: AccountIdentity) -> Bool {
+    switch policy {
+    case .userIntent, .sentReceipt:
+      return canRecordTrialIntent(for: account)
+    case .maintenance:
+      return canMaintainTrial(for: account)
+    }
+  }
+
+  #if TESTING
+    func clearTrialDataForTesting(for account: AccountIdentity) {
+      for slot in EpisodeTrialStorage.Slot.allCases {
+        store.defaults.removeObject(forKey: EpisodeTrialStorage.key(for: account, slot: slot))
+      }
+    }
+  #endif
+}

@@ -75,10 +75,12 @@ final class EpisodeTrialService: ObservableObject {
   /// 本机建的、服务器上可能还留着的试看订阅。
   @Published private(set) var credentials: [EpisodeTrialCredential] = []
   private weak var api: APIService?
-  private let defaults: UserDefaults
-  private var storageKey: String?
+  private let accountData: AccountDataScope
+  private var openedAccount: AccountIdentity?
+  /// 当前账号的试看分区是否已打开并加载完原规则。编辑器在未打开前生成的默认草稿不得覆盖后续加载的规则。
+  var isPartitionOpen: Bool { !isTornDown && openedAccount != nil }
   private var canMaintain: Bool {
-    !isTornDown && storageKey != nil && api?.isValid == true && api?.session.canMaintainAccount == true
+    !isTornDown && openedAccount.map { accountData.canMaintainTrial(for: $0) } == true
   }
   private let availability: Availability
   private let libraryScan: LibraryScan
@@ -240,15 +242,27 @@ final class EpisodeTrialService: ObservableObject {
     }
   }
 
-  init(
-    api: APIService, defaults: UserDefaults = .standard, activateImmediately: Bool = true,
+  convenience init(
+    api: APIService, activateImmediately: Bool = true,
     now: @escaping @MainActor () -> Date = { Date() },
     sleep: @escaping Sleep = { try await Task.sleep(for: $0) },
     libraryScan: @escaping LibraryScan = { _, _ in },
     availability: @escaping Availability
   ) {
+    self.init(
+      api: api, accountData: api.accountData, activateImmediately: activateImmediately,
+      now: now, sleep: sleep, libraryScan: libraryScan, availability: availability)
+  }
+
+  private init(
+    api: APIService, accountData: AccountDataScope, activateImmediately: Bool,
+    now: @escaping @MainActor () -> Date,
+    sleep: @escaping Sleep,
+    libraryScan: @escaping LibraryScan,
+    availability: @escaping Availability
+  ) {
     self.api = api
-    self.defaults = defaults
+    self.accountData = accountData
     self.now = now
     self.sleep = sleep
     self.libraryScan = libraryScan
@@ -256,31 +270,31 @@ final class EpisodeTrialService: ObservableObject {
     if activateImmediately { activate() }
   }
 
-  func activate() {
-    guard storageKey == nil, !isTornDown, let api, api.isValid,
-      let key = api.session.account?.trialKey,
-      api.session.pendingTrialMigration == nil,
-      defaults.data(forKey: key + ".outgoing") == nil else { return }
-    // 凭据读不出来时不能把分区当成空的，否则普通操作可能删掉仍在搜索的试看订阅。
-    let saved: [EpisodeTrialCredential]
-    if let data = defaults.data(forKey: key + ".credentials") {
-      do {
-        saved = try JSONDecoder().decode([EpisodeTrialCredential].self, from: data)
-      } catch {
-        Logger.warning("[试看] 暂时无法读取本机试看记录")
-        return
-      }
-    } else {
-      saved = []
+  #if TESTING
+    convenience init(
+      api: APIService, defaults: UserDefaults, activateImmediately: Bool = true,
+      now: @escaping @MainActor () -> Date = { Date() },
+      sleep: @escaping Sleep = { try await Task.sleep(for: $0) },
+      libraryScan: @escaping LibraryScan = { _, _ in },
+      availability: @escaping Availability
+    ) {
+      let scope = AccountDataScope(apiService: api, store: AccountDataStore(defaults: defaults))
+      self.init(
+        api: api, accountData: scope, activateImmediately: activateImmediately,
+        now: now, sleep: sleep, libraryScan: libraryScan, availability: availability)
     }
-    storageKey = key
-    credentials = saved
-    loadState()
+  #endif
+
+  func activate() {
+    guard openedAccount == nil, !isTornDown, let opened = accountData.openTrialPartition() else { return }
+    openedAccount = opened.account
+    credentials = opened.credentials
+    loadState(for: opened.account)
   }
 
-  private func loadState() {
+  private func loadState(for account: AccountIdentity) {
     // 下载回执单独存，凭据的格式不变：装回旧版本时凭据照样读得出，进行中的试看订阅还有人收尾。
-    if let storageKey, let data = defaults.data(forKey: storageKey + ".downloads") {
+    if let data = accountData.readTrialData(.downloads, for: account) {
       do {
         let saved = try JSONDecoder().decode([Observation].self, from: data)
         observations = Dictionary(saved.map { ($0.target.episodeKey, $0) }, uniquingKeysWith: { _, last in last })
@@ -289,13 +303,13 @@ final class EpisodeTrialService: ObservableObject {
         Logger.warning("[试看] 保存的下载跟踪读不出来，打开这一集时按服务器现状重新推导：\(error.localizedDescription)")
       }
     }
-    if let storageKey, let data = defaults.data(forKey: storageKey + ".rule"),
+    if let data = accountData.readTrialData(.rule, for: account),
       let saved = try? JSONDecoder().decode(EpisodeTrialRule.self, from: data)
     {
       rule = saved
     }
     // 读不出（旧格式或损坏）按没有结局处理，不影响凭据和规则。
-    if let storageKey, let data = defaults.data(forKey: storageKey + ".endings") {
+    if let data = accountData.readTrialData(.endings, for: account) {
       do {
         endings = try JSONDecoder().decode([EpisodeTrialStoredEnding].self, from: data)
       } catch {
@@ -314,9 +328,11 @@ final class EpisodeTrialService: ObservableObject {
   }
 
   /// 规则只影响之后写入的试看订阅；已经写进服务器的不跟着改。
+  /// 属于用户主动修改的本地偏好，试看分区已打开时待核对期间也允许保存；补齐服务器过滤规则仍等核实后执行。
   func saveRule(_ rule: EpisodeTrialRule) throws {
-    guard canMaintain, let storageKey else { throw CancellationError() }
-    defaults.set(try JSONEncoder().encode(rule), forKey: storageKey + ".rule")
+    guard !isTornDown, let openedAccount else { throw CancellationError() }
+    try accountData.writeTrialData(
+      try JSONEncoder().encode(rule), to: .rule, for: openedAccount, policy: .userIntent)
     self.rule = rule
     // 选上试看组、而这台设备还没见过这个组时补上规则；见过后被删的不补，没选的话不动服务器。
     setUpFilterRulesIfAvailable()
@@ -394,8 +410,7 @@ final class EpisodeTrialService: ObservableObject {
           return service.progress[key] ?? .notStarted
         }
         service.observations[key]?.deletedInTV = true
-        guard let api = service.managingAPI() else { return service.progress[key] ?? .notStarted }
-        let operation = Operation(api: api, session: api.sessionSnapshot())
+        guard let (_, operation) = service.managingOperation() else { return service.progress[key] ?? .notStarted }
         do {
           let result = try await service.observe(key, request: nil, operation: operation)
           try operation.check()
@@ -443,14 +458,17 @@ final class EpisodeTrialService: ObservableObject {
 
   /// 显示可以先用已加载的凭据。写入时，只有读完本机记录才能把带标记的订阅判为其他设备的。
   func checkedTrialState(of subscribe: Subscribe) throws -> EpisodeTrialState? {
-    if subscribe.hasEpisodeTrialMarker && storageKey == nil {
+    if subscribe.hasEpisodeTrialMarker && openedAccount == nil {
       throw EpisodeTrialRecordsUnavailable()
     }
     return trialState(of: subscribe)
   }
 
   /// 取消只是停掉搜索、删掉订阅，旧版本后端也能做；试看订阅只有管理员建得出来，也只有管理员能删。
-  var canCancelTrial: Bool { !isTornDown && api?.canRequestSuperUserEndpoints == true && storageKey != nil }
+  var canCancelTrial: Bool {
+    !isTornDown && api?.canRequestSuperUserEndpoints == true
+      && openedAccount.map { accountData.canRecordTrialIntent(for: $0) } == true
+  }
 
   /// 用户取消试看：先记下取消意图，再请求停止搜索；搜索结束后核对并删掉订阅。搜索还没停下来时返回 `pending`，
   /// 服务在后台接着收尾，App 重启后也会继续。已经提交给下载器的任务不动。
@@ -499,13 +517,8 @@ final class EpisodeTrialService: ObservableObject {
 
     /// 测试用：清掉这个账号保存的凭据和规则，测试结束时不在偏好里留下记录。
     func clearStoredStateForTesting() {
-      guard let storageKey else { return }
-      defaults.removeObject(forKey: storageKey + ".credentials")
-      defaults.removeObject(forKey: storageKey + ".downloads")
-      defaults.removeObject(forKey: storageKey + ".rule")
-      defaults.removeObject(forKey: storageKey + ".endings")
-      defaults.removeObject(forKey: storageKey + Self.filterGroupSeenKey)
-      defaults.removeObject(forKey: storageKey + Self.filterGroupDeletedNotifiedKey)
+      guard let openedAccount else { return }
+      accountData.clearTrialDataForTesting(for: openedAccount)
     }
   #endif
 
@@ -605,10 +618,14 @@ final class EpisodeTrialService: ObservableObject {
   private struct Operation {
     let api: APIService
     let session: APIServiceSessionSnapshot
+    let accountData: AccountDataScope
+    let account: AccountIdentity
 
     func check() throws {
       try Task.checkCancellation()
-      guard api.isSessionUnchanged(from: session), api.session.canMaintainAccount else { throw CancellationError() }
+      guard api.isSessionUnchanged(from: session), accountData.canMaintainTrial(for: account) else {
+        throw CancellationError()
+      }
     }
   }
 
@@ -674,7 +691,7 @@ final class EpisodeTrialService: ObservableObject {
 
   /// 这台设备在这个账号下见过试看规则组。之后服务器上没有这个组，就是被删了。
   var hasSeenFilterGroup: Bool {
-    storageKey.map { defaults.bool(forKey: $0 + Self.filterGroupSeenKey) } ?? false
+    openedAccount.map { accountData.readTrialFlag(.filterGroupSeen, for: $0) } ?? false
   }
 
   /// 发起试看的页面在试看返回后查一次：这一集准备订阅时发现试看组被删了，要弹窗说明。
@@ -686,25 +703,22 @@ final class EpisodeTrialService: ObservableObject {
   /// 用户看过「试看组已删除」的弹窗：这次删除不再提示。
   func markFilterGroupDeletedNoticed() {
     filterGroupMissingEpisodes.removeAll()
-    guard canMaintain, let storageKey else { return }
-    defaults.set(true, forKey: storageKey + Self.filterGroupDeletedNotifiedKey)
+    guard !isTornDown, let openedAccount else { return }
+    accountData.setTrialFlag(true, for: .filterGroupDeletedNotified, account: openedAccount, policy: .maintenance)
   }
 
   /// 在服务器上看到了试看组（试看时读到、设置页读到或刚添加上）：记下见过，重新开始「删除后提示一次」。
   func noteFilterGroupPresent() {
     filterGroupMissingEpisodes.removeAll()
-    guard canMaintain, let storageKey else { return }
-    defaults.set(true, forKey: storageKey + Self.filterGroupSeenKey)
-    defaults.removeObject(forKey: storageKey + Self.filterGroupDeletedNotifiedKey)
+    guard !isTornDown, let openedAccount else { return }
+    accountData.setTrialFlag(true, for: .filterGroupSeen, account: openedAccount, policy: .maintenance)
+    accountData.setTrialFlag(nil, for: .filterGroupDeletedNotified, account: openedAccount, policy: .maintenance)
   }
-
-  nonisolated private static let filterGroupSeenKey = ".filterGroupSeen"
-  nonisolated private static let filterGroupDeletedNotifiedKey = ".filterGroupDeletedNotified"
 
   /// 准备试看订阅时没找到试看组：见过的话就是被删了，这次删除还没提示过就等页面弹窗。
   private func noteFilterGroupMissing(episodeKey: String) {
-    guard hasSeenFilterGroup, let storageKey,
-      !defaults.bool(forKey: storageKey + Self.filterGroupDeletedNotifiedKey)
+    guard hasSeenFilterGroup, let openedAccount,
+      !accountData.readTrialFlag(.filterGroupDeletedNotified, for: openedAccount)
     else { return }
     filterGroupMissingEpisodes.insert(episodeKey)
   }
@@ -741,11 +755,14 @@ final class EpisodeTrialService: ObservableObject {
   }
 
   /// 核对、取消和清理已有试看只要求管理员，发出新的补搜另查版本。
-  private func managingAPI() -> APIService? {
-    guard canMaintain, !Task.isCancelled, let api, storageKey != nil, api.canRequestSuperUserEndpoints else {
+  private func managingOperation() -> (api: APIService, operation: Operation)? {
+    guard canMaintain, !Task.isCancelled, let api, let openedAccount, api.canRequestSuperUserEndpoints else {
       return nil
     }
-    return api
+    return (
+      api,
+      Operation(api: api, session: api.sessionSnapshot(), accountData: accountData, account: openedAccount)
+    )
   }
 
   private func update(_ request: EpisodeTrialRequest, kind: RunKind) async -> EpisodeTrialProgress {
@@ -764,13 +781,14 @@ final class EpisodeTrialService: ObservableObject {
 
   private func run(_ request: EpisodeTrialRequest, kind: RunKind) async -> EpisodeTrialProgress {
     guard canMaintain, !Task.isCancelled else { return Self.interrupted }
-    guard let api = managingAPI() else { return .unavailable(EpisodeTrialAvailability.requirementMessage) }
+    guard let (api, operation) = managingOperation() else {
+      return .unavailable(EpisodeTrialAvailability.requirementMessage)
+    }
     guard api.backendVersion.confirmedSupports(EpisodeTrialAvailability.minimumBackendVersion)
         || (kind != .start && observations[request.key] != nil)
     else {
       return unavailableProgress(for: request.key, api: api)
     }
-    let operation = Operation(api: api, session: api.sessionSnapshot())
     var result: EpisodeTrialProgress
     do {
       result = try await advance(request, kind: kind, operation: operation)
@@ -847,10 +865,11 @@ final class EpisodeTrialService: ObservableObject {
 
   /// 结局只用来显示：存不下只记日志，不打断试看；拆除后不再写，内存里的也不改。
   private func saveEndings(_ updated: [EpisodeTrialStoredEnding]) {
-    guard canMaintain, let storageKey else { return }
+    guard canMaintain, let openedAccount else { return }
     endings = updated
     do {
-      defaults.set(try JSONEncoder().encode(updated), forKey: storageKey + ".endings")
+      try accountData.writeTrialData(
+        try JSONEncoder().encode(updated), to: .endings, for: openedAccount, policy: .maintenance)
     } catch {
       Logger.warning("[试看] 试看结局没有保存：\(error.localizedDescription)")
     }
@@ -1113,10 +1132,9 @@ final class EpisodeTrialService: ObservableObject {
 
   /// 后台对账一季的凭据，结果写到那一集的进度上，页面打开时直接能看到。
   private func driveStored(seasonKey: String) async -> EpisodeTrialProgress {
-    guard let api = managingAPI(), let credential = credential(forSeason: seasonKey) else {
+    guard let (_, operation) = managingOperation(), let credential = credential(forSeason: seasonKey) else {
       return Self.interrupted
     }
-    let operation = Operation(api: api, session: api.sessionSnapshot())
     let key = credential.target.episodeKey
     do {
       let result = try await drive(credential, operation: operation)
@@ -1479,7 +1497,7 @@ final class EpisodeTrialService: ObservableObject {
 
   /// 已发请求的回执和用户取消只合并到原分区仍匹配的那一条。记录回执不授予继续写服务器的资格。
   private func record(_ event: TrialEvent, for original: EpisodeTrialCredential) throws -> EpisodeTrialCredential {
-    guard !isTornDown, let api, api.isValid, let storageKey, api.session.account?.trialKey == storageKey,
+    guard !isTornDown, let openedAccount, accountData.canRecordTrialIntent(for: openedAccount),
       let index = credentials.firstIndex(where: { $0.marker == original.marker && $0.target == original.target })
     else { throw CancellationError() }
     var updated = credentials
@@ -1503,7 +1521,14 @@ final class EpisodeTrialService: ObservableObject {
     case .creation(.unconfirmed), .search(.unconfirmed):
       return updated[index]
     }
-    defaults.set(try JSONEncoder().encode(updated), forKey: storageKey + ".credentials")
+    let policy: AccountTrialWritePolicy
+    if case .cancel = event {
+      policy = .userIntent
+    } else {
+      policy = .sentReceipt
+    }
+    try accountData.writeTrialData(
+      try JSONEncoder().encode(updated), to: .credentials, for: openedAccount, policy: policy)
     credentials = updated
     scheduleDrive()
     if case .creation(.rejected) = event { return original }
@@ -1538,15 +1563,13 @@ final class EpisodeTrialService: ObservableObject {
   /// 保存凭据；给了 `next` 时同时保存本机试看的下载回执（删除本机凭据时据此交接下载跟踪）。
   /// 先写下载回执再写凭据：两次写入之间中断时最多两边都在，凭据下次对账会再交接一次，不会丢掉跟踪。
   private func persist(_ updated: [EpisodeTrialCredential], observations next: [String: Observation]? = nil) throws {
-    guard canMaintain, let storageKey else { throw CancellationError() }
+    guard !isTornDown, let openedAccount else { throw CancellationError() }
     let encoder = JSONEncoder()
     let downloads = try next.map { try encoder.encode(Array($0.values.filter { $0.subscriptionID != nil })) }
     let saved = try encoder.encode(updated)
-    if let next, let downloads {
-      defaults.set(downloads, forKey: storageKey + ".downloads")
-      observations = next
-    }
-    defaults.set(saved, forKey: storageKey + ".credentials")
+    try accountData.writeTrialState(
+      credentials: saved, downloads: downloads, for: openedAccount, policy: .maintenance)
+    if let next { observations = next }
     if credentials != updated { credentials = updated }
     scheduleDrive()
   }
@@ -2093,7 +2116,7 @@ final class EpisodeTrialService: ObservableObject {
 
   /// 只是催一下、不影响试看进度的请求：不排进这一季的推进队列，不等它返回；失败只记日志。拆除时一起取消。
   private func nudge(_ action: String, _ work: @escaping @MainActor (APIService) async throws -> Void) {
-    guard let api = managingAPI() else { return }
+    guard let (api, _) = managingOperation() else { return }
     let id = UUID()
     nudges[id] = Task { [weak self] in
       do {

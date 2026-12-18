@@ -85,8 +85,8 @@ final class SessionManager: ObservableObject {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  private let shelfStore: TopShelfSharedStore?
   let store: SessionStore
+  let accountData: AccountDataStore
   private let configuration: URLSessionConfiguration
   private let mediaStores: ServerMediaStores
   @Published private(set) var current: APIService
@@ -167,11 +167,12 @@ final class SessionManager: ObservableObject {
   ) {
     self.mediaStores = mediaStores
     self.store = store
-    self.shelfStore = shelfStore
+    self.accountData = AccountDataStore(defaults: store.defaults, shelfStore: shelfStore)
     configuration = sessionConfiguration.copy() as! URLSessionConfiguration
     let initial = store.loadInitialSession()
     current = serviceType.init(
-      state: initial.state, sessionConfiguration: configuration, cookies: [], mediaStores: mediaStores)
+      state: initial.state, sessionConfiguration: configuration, cookies: [], mediaStores: mediaStores,
+      accountData: accountData)
     loginDraft = initial.loginDraft
     storedUsername = initial.username
     storedPassword = initial.password
@@ -466,7 +467,7 @@ final class SessionManager: ObservableObject {
     let unchangedProbe = probe && session.backendVersion == version
       && currentUser == session.currentUser && transition.ownership == session.ownership
       && (!verifiedPermissions || recordFormatVersion != nil)
-    if unchangedProbe && (!session.canMaintainAccount || session.pendingTrialMigration == nil) {
+    if unchangedProbe && !accountData.hasResumableTrialMigration(for: session) {
       previous.applyCheck(check)
       return
     }
@@ -490,22 +491,14 @@ final class SessionManager: ObservableObject {
     }
 
     if next.canMaintainAccount, let account = next.account {
-      next.ownership.bindTrialMigration(to: account)
-      let freshFallback = account.owner == .unsupported
-        && !EpisodeTrialStorage.hasData(for: account, defaults: store.defaults)
-      if let source = next.pendingTrialMigration {
-        if source.hasPrefix("episodeTrial.v2."), probe { next.upgradingShelfFrom = session.imageNamespace }
-        if EpisodeTrialStorage.migrate(from: source, to: account, defaults: store.defaults) {
-          next.ownership.trialMigration = nil
-        } else if unchangedProbe {
-          // 日志仍留给原分区。再次写入失败时无需重复持久化和通知整个会话。
-          previous.applyCheck(check)
-          return
-        }
+      let preparation = accountData.prepareTrialPartition(for: account, ownership: &next.ownership)
+      if preparation.upgradedFromLegacy, probe {
+        next.upgradingShelfFrom = session.imageNamespace
       }
-      // 不把退出或重登前遗留的整个分区转交给后来拿到同一编号的人。
-      if freshFallback, next.pendingTrialMigration == nil {
-        next.ownership.migrationSource = account.trialKey
+      if !preparation.migrationCompleted, unchangedProbe {
+        // 日志仍留给原分区。再次写入失败时无需重复持久化和通知整个会话。
+        previous.applyCheck(check)
+        return
       }
     }
     if persist, token != nil {
@@ -520,7 +513,8 @@ final class SessionManager: ObservableObject {
       } else {
         previous.invalidate()
         let service = APIService(
-          state: next, sessionConfiguration: configuration, cookies: cookies, mediaStores: mediaStores)
+          state: next, sessionConfiguration: configuration, cookies: cookies, mediaStores: mediaStores,
+          accountData: accountData)
         service.sessionManager = self
         service.applyCheck(check)
         current = service
@@ -534,18 +528,19 @@ final class SessionManager: ObservableObject {
   /// 供移除账号时按归属清理本机数据。试看回滚失败时不撤销绑定，下一次核对可继续恢复。
   func clearAccountData(_ account: AccountIdentity) throws {
     var state = session
-    let affected = try EpisodeTrialStorage.clear(account, ownership: &state.ownership, defaults: store.defaults)
-    let reloadTrial = state.account.map { affected.contains($0.trialKey) } == true
-    if state.ownership != session.ownership {
-      persistSession(state, username: storedUsername, password: storedPassword)
-      publishSession {
-        current.install(state, cookies: current.sessionCookies, check: nil, probe: true)
-        if reloadTrial { current.resetTrial() }
+    try accountData.clearAccount(account, ownership: state.ownership) { ownership, affectsAccount in
+      state.ownership = ownership
+      let reloadTrial = affectsAccount(state.account)
+      if state.ownership != session.ownership {
+        persistSession(state, username: storedUsername, password: storedPassword)
+        publishSession {
+          current.install(state, cookies: current.sessionCookies, check: nil, probe: true)
+          if reloadTrial { current.resetTrial() }
+        }
+      } else if reloadTrial {
+        current.resetTrial()
       }
-    } else if reloadTrial {
-      current.resetTrial()
     }
-    try shelfStore?.clearAccount(account.shelfKey)
   }
 
   // MARK: - 本机凭据保存

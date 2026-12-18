@@ -5038,6 +5038,58 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(store.preference(for: file), .automatic)
   }
 
+  /// 待核对期间记住的版本首帧前返回 404：保留磁盘选版记忆不改写，在当前实例内存里跳过该坏源，
+  /// 下次重试直接切到其余可播正片版本，不反复卡死。
+  func testPendingBadVersion404SkipsInCurrentInstanceWithoutMutatingDiskAndSwitchesOnRetry() async throws {
+    let service = makeService()
+    let profile = try XCTUnwrap(service.profileKey)
+    let versionKey = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: profile)
+    let store = PlaybackVersionStore(accountData: service.accountData)
+    store.clear()
+    defer { store.clear() }
+    let file = ServerFileRef(server: "emby", itemID: "e1")
+    let info = #"""
+      {"MediaSources":[{"Id":"main","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"alt","Container":"mp4","RunTimeTicks":72000000000}]}
+      """#
+    store.remember("alt", for: file)
+    let persistedBeforePending = try XCTUnwrap(UserDefaults.standard.data(forKey: versionKey))
+
+    // 同账号续期且归属接口暂不可用：保留同一实例并进入待核对。
+    let renewed = Token(
+      access_token: "mp-token-2", token_type: "bearer", super_user: FlexibleBool(true),
+      permissions: nil, user_id: 1, user_name: "admin", avatar: nil)
+    service.fixtureManager.replaceSession(
+      baseURL: Self.mpBase, token: renewed.access_token, currentUser: renewed,
+      username: "admin", password: nil, persist: false, source: .renewal, check: nil)
+    XCTAssertTrue(service.isValid)
+    XCTAssertTrue(service.session.ownership.pending)
+
+    let coordinator = makeCoordinator(service)
+    let first = try await startEpisodeSession(coordinator, playbackInfo: info)
+    XCTAssertEqual(first.mediaSource.id, "alt", "待核对期间仍按磁盘记忆选中原版本")
+    first.itemDidLoadForTesting()
+    let notFound = PlaybackFailure(kind: "sourceRefused", underlyingCode: 404, message: "gone")
+    first.handleCurrent(.failed(notFound))
+
+    XCTAssertEqual(
+      UserDefaults.standard.data(forKey: versionKey), persistedBeforePending,
+      "待核对期间坏版本 404 不得改写磁盘上的选版记忆")
+    XCTAssertEqual(
+      coordinator.failure?.message, PlaybackFailureMessage.message(for: notFound, source: first.mediaSource),
+      "本实例已跳过坏源，不误弹清除记忆提示")
+
+    coordinator.failure = nil
+    let retried = try await startEpisodeSession(coordinator, playbackInfo: info)
+    XCTAssertEqual(retried.mediaSource.id, "main", "重试应跳过刚才 404 的坏版本并切到另一可播版本")
+    XCTAssertEqual(
+      UserDefaults.standard.data(forKey: versionKey), persistedBeforePending,
+      "切换播放期间磁盘记忆保持原样")
+    XCTAssertEqual(
+      PlaybackVersionStore(profile: profile).preference(for: file), .remembered("alt"),
+      "磁盘中仍保留原账号的选版记忆")
+  }
+
   func testRememberedVersionCannotOverrideExplicitSelectionOrRestoreAnExtra() async throws {
     PlaybackURLProtocol.stub.configure {
       $0.playbackInfo = #"""
