@@ -135,26 +135,41 @@ struct TrackMemoryStore {
 
   private enum Storage {
     case account(AccountDataScope)
-    case standalone(profile: String?, defaults: UserDefaults)
+    case disabled
+    #if TESTING
+      case standalone(profile: String?, defaults: UserDefaults)
+    #endif
   }
 
   private let storage: Storage
   private let limit: Int
+
+  static var disabled: Self { Self(storage: .disabled, limit: 200) }
+
+  private init(storage: Storage, limit: Int) {
+    self.storage = storage
+    self.limit = limit
+  }
 
   init(accountData: AccountDataScope, limit: Int = 200) {
     storage = .account(accountData)
     self.limit = limit
   }
 
-  init(profile: String?, defaults: UserDefaults = .standard, limit: Int = 200) {
-    storage = .standalone(profile: profile?.nilIfBlank, defaults: defaults)
-    self.limit = limit
-  }
+  #if TESTING
+    init(profile: String?, defaults: UserDefaults = .standard, limit: Int = 200) {
+      storage = .standalone(profile: profile?.nilIfBlank, defaults: defaults)
+      self.limit = limit
+    }
+  #endif
 
   private var hasStorage: Bool {
     switch storage {
     case .account(let scope): scope.hasPreferenceAccount
-    case .standalone(let profile, _): profile != nil
+    case .disabled: false
+    #if TESTING
+      case .standalone(let profile, _): profile != nil
+    #endif
     }
   }
 
@@ -162,26 +177,34 @@ struct TrackMemoryStore {
     switch storage {
     case .account(let scope):
       return scope.data(for: id)
-    case .standalone(let profile, let defaults):
-      guard let profile else { return nil }
-      return defaults.data(forKey: id.storageKey(profileKey: profile))
+    case .disabled:
+      return nil
+    #if TESTING
+      case .standalone(let profile, let defaults):
+        guard let profile else { return nil }
+        return defaults.data(forKey: id.storageKey(profileKey: profile))
+    #endif
     }
   }
 
   @discardableResult
-  private func writeData(_ data: Data?, for id: AccountPreferenceID, policy: AccountDataWritePolicy) -> Bool {
+  private func writeData(_ data: Data?, for id: AccountPreferenceID, policy: AccountPreferenceWritePolicy) -> Bool {
     switch storage {
     case .account(let scope):
       return scope.setData(data, for: id, policy: policy)
-    case .standalone(let profile, let defaults):
-      guard let profile else { return false }
-      let key = id.storageKey(profileKey: profile)
-      if let data {
-        defaults.set(data, forKey: key)
-      } else {
-        defaults.removeObject(forKey: key)
-      }
-      return true
+    case .disabled:
+      return false
+    #if TESTING
+      case .standalone(let profile, let defaults):
+        guard let profile else { return false }
+        let key = id.storageKey(profileKey: profile)
+        if let data {
+          defaults.set(data, forKey: key)
+        } else {
+          defaults.removeObject(forKey: key)
+        }
+        return true
+    #endif
     }
   }
 
@@ -207,7 +230,7 @@ struct TrackMemoryStore {
     return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
   }
 
-  private func writeEntries(_ newValue: [Entry], policy: AccountDataWritePolicy) {
+  private func writeEntries(_ newValue: [Entry], policy: AccountPreferenceWritePolicy) {
     guard let encoded = try? JSONEncoder().encode(Array(newValue.suffix(limit))) else { return }
     writeData(encoded, for: .trackMemory, policy: policy)
   }

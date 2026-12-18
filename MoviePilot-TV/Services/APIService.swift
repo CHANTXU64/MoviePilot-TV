@@ -4551,6 +4551,7 @@ extension APIService {
 
   func resumeAccountWork() {
     guard isValid, token != nil else { return }
+    accountData.flushSkippedPlaybackVersionsIfAllowed()
     authRecovery.schedule()
     if !needsVerification { activeSessionScope?.episodeTrial.resumeIfVerified() }
   }

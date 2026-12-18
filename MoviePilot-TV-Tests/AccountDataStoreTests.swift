@@ -4,6 +4,20 @@ import XCTest
 
 @testable import MoviePilot_TV
 
+private final class RefusingAccountDefaults: UserDefaults {
+  var refusedKey: String?
+
+  override func set(_ value: Any?, forKey defaultName: String) {
+    if defaultName == refusedKey { return }
+    super.set(value, forKey: defaultName)
+  }
+
+  override func set(_ value: Bool, forKey defaultName: String) {
+    if defaultName == refusedKey { return }
+    super.set(value, forKey: defaultName)
+  }
+}
+
 @MainActor
 final class AccountDataStoreTests: XCTestCase {
   private let stub = SessionRefreshURLProtocol.stub
@@ -11,18 +25,19 @@ final class AccountDataStoreTests: XCTestCase {
   private let server = "https://session-refresh-tests.local"
   private let ownerA = String(repeating: "a", count: 32)
   private let ownerB = String(repeating: "b", count: 32)
-  private lazy var defaults: UserDefaults = {
+  private lazy var defaults: RefusingAccountDefaults = {
     let suite = "AccountDataStoreTests.\(UUID().uuidString)"
     addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
-    return UserDefaults(suiteName: suite)!
+    return RefusingAccountDefaults(suiteName: suite)!
   }()
 
-  private func launch() -> SessionManager {
+  private func launch(shelfStore: TopShelfSharedStore? = nil) -> SessionManager {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [SessionRefreshURLProtocol.self]
     return SessionManager(
       store: SessionStore(defaults: defaults, keychain: keychain),
-      sessionConfiguration: configuration
+      sessionConfiguration: configuration,
+      shelfStore: shelfStore
     )
   }
 
@@ -75,6 +90,17 @@ final class AccountDataStoreTests: XCTestCase {
     return manager
   }
 
+  private func sampleCredential(subscriptionID: Int? = 55) -> EpisodeTrialCredential {
+    let target = EpisodeTrialTarget(
+      identity: MediaIdentity(source: "themoviedb", mediaId: "101"),
+      season: 1, episodeGroup: nil, seasonKey: "101-1", episodeKey: "101-1-2",
+      episodeNumber: 2, title: "剧集"
+    )
+    var credential = EpisodeTrialCredential(marker: "trial-marker-1", target: target, owner: "admin")
+    credential.subscriptionID = subscriptionID
+    return credential
+  }
+
   // MARK: - 待核对期间（已打开上次归属分区）
 
   func testPendingAccountProtectsSiteTrimmingAndTrackMergeAndVersionForgetWhileSavingUserRuleAndCleaningMissingRules()
@@ -93,7 +119,6 @@ final class AccountDataStoreTests: XCTestCase {
     await system.loadSites()
     XCTAssertEqual(system.defaultSearchSites, [1, 9], "待核对期间完整站点返回也不能裁剪默认站点")
     XCTAssertEqual(defaults.array(forKey: sitesKey) as? [Int], [1, 9])
-    // 即使绕开 SearchSiteScope.limited 直接走维护写入，仓库也必须拒绝。
     XCTAssertFalse(api.accountData.setIntSet([1], for: .defaultSearchSites, policy: .maintenance))
     XCTAssertEqual(defaults.array(forKey: sitesKey) as? [Int], [1, 9])
     system.defaultSearchSites = [1, 5]
@@ -112,13 +137,21 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertEqual(mergedWhilePending.audio, TrackFeatures(audio), "待核对期间读选轨记忆应照常返回合并结果")
     XCTAssertEqual(defaults.data(forKey: trackMemoryKey), rawBeforeMergeRead, "待核对期间读时合并不得写回磁盘")
 
-    // 3. 选版记忆：待核对期间手动记住允许写入，自动 forget 不删除磁盘记录。
+    // 3. 选版记忆：待核对期间自动 forget 不改写磁盘，但在当前实例内存里跳过该坏源；手动重选会解除跳过。
     let versionStore = PlaybackVersionStore(accountData: api.accountData)
+    let versionKey = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: profile)
     let file = ServerFileRef(server: "emby", itemID: "item-1")
     versionStore.remember("source-a", for: file)
+    let versionDataBeforeForget = try XCTUnwrap(defaults.data(forKey: versionKey))
     XCTAssertEqual(versionStore.preference(for: file), .remembered("source-a"))
-    versionStore.forget("source-a", for: file)
-    XCTAssertEqual(versionStore.preference(for: file), .remembered("source-a"), "待核对期间自动 forget 不得删除已记版本")
+    XCTAssertTrue(versionStore.forget("source-a", for: file), "待核对期间应在本实例内临时跳过坏源")
+    XCTAssertEqual(defaults.data(forKey: versionKey), versionDataBeforeForget, "待核对期间 forget 不得改写磁盘")
+    XCTAssertEqual(versionStore.preference(for: file), .automatic, "当前实例应跳过该坏源以允许换版重试")
+    XCTAssertEqual(
+      PlaybackVersionStore(profile: profile, defaults: defaults).preference(for: file), .remembered("source-a"),
+      "磁盘中仍保留原账号的选版记忆")
+    versionStore.remember("source-a", for: file)
+    XCTAssertEqual(versionStore.preference(for: file), .remembered("source-a"), "手动重选后解除临时跳过")
 
     // 4. 缺失过滤规则按显式例外（reconcileActiveFilter）照常清理，仍存在的规则保留。
     system.selectedHardFilterRuleId = "deleted-hard"
@@ -144,7 +177,6 @@ final class AccountDataStoreTests: XCTestCase {
     let savedRuleData = try XCTUnwrap(defaults.data(forKey: EpisodeTrialStorage.key(for: account, slot: .rule)))
     let decodedRule = try JSONDecoder().decode(EpisodeTrialRule.self, from: savedRuleData)
     XCTAssertEqual(decodedRule.include, "2160p")
-    // 待核对期间试看维护写入（例如过滤组见过标记）不会写盘。
     trial.noteFilterGroupPresent()
     XCTAssertFalse(defaults.bool(forKey: EpisodeTrialStorage.key(for: account, slot: .filterGroupSeen)))
     let ruleRequests = await stub.requestPaths().filter { $0.contains("UserFilterRuleGroups") }
@@ -157,8 +189,106 @@ final class AccountDataStoreTests: XCTestCase {
 
     _ = trackStore.memory(for: workKey, serverKey: nativeKey)
     XCTAssertNotEqual(defaults.data(forKey: trackMemoryKey), rawBeforeMergeRead, "核实后读时合并应写回磁盘")
-    versionStore.forget("source-a", for: file)
-    XCTAssertEqual(versionStore.preference(for: file), .automatic, "核实后自动 forget 应生效")
+    XCTAssertTrue(versionStore.forget("source-a", for: file))
+    XCTAssertEqual(versionStore.preference(for: file), .automatic)
+    XCTAssertEqual(
+      PlaybackVersionStore(profile: profile, defaults: defaults).preference(for: file), .automatic,
+      "核实后 forget 应真正写入磁盘")
+  }
+
+  func testPendingSkippedPlaybackVersionFlushesToDiskOnSameOwnerVerificationAndDoesNotTouchDiskOnOwnerSwitch()
+    async throws
+  {
+    let manager = try await makePendingVerifiedSession()
+    let api = manager.current
+    let profile = try XCTUnwrap(api.profileKey)
+    let versionStore = PlaybackVersionStore(accountData: api.accountData)
+    let fileA = ServerFileRef(server: "emby", itemID: "item-flush-a")
+    versionStore.remember("source-a", for: fileA)
+
+    XCTAssertTrue(versionStore.forget("source-a", for: fileA))
+    XCTAssertEqual(versionStore.preference(for: fileA), .automatic)
+    XCTAssertTrue(api.accountData.isPlaybackVersionSkipped("source-a", for: fileA))
+    XCTAssertEqual(
+      PlaybackVersionStore(profile: profile, defaults: defaults).preference(for: fileA), .remembered("source-a"),
+      "待核对期间不得改写磁盘上的选版记忆")
+
+    // 同一账号归属核实后，无需再次触发 forget，待核对期间跳过的坏版本应自动补写落盘。
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await api.verifyAccount()
+    XCTAssertTrue(api.isValid)
+    XCTAssertTrue(api.session.canMaintainAccount)
+    XCTAssertFalse(api.accountData.isPlaybackVersionSkipped("source-a", for: fileA))
+    XCTAssertEqual(
+      PlaybackVersionStore(profile: profile, defaults: defaults).preference(for: fileA), .automatic,
+      "同账号核实后应自动把待核对期间跳过的坏版本从磁盘清除")
+
+    // 再次进入待核对并跳过另一坏版本，但核实结果变为不同 owner：旧实例失效，不得改动原账号磁盘记忆。
+    let fileB = ServerFileRef(server: "emby", itemID: "item-flush-b")
+    versionStore.remember("source-b", for: fileB)
+    await stub.respond("/widget/context", status: -1)
+    await stub.respond(
+      "/login/access-token",
+      json: #"{"access_token":"renewed-token-2","token_type":"bearer","user_id":1,"user_name":"admin","super_user":true}"#
+    )
+    _ = try await manager.reloginStoredSession()
+    XCTAssertTrue(api.isValid)
+    XCTAssertTrue(api.session.ownership.pending)
+    XCTAssertTrue(versionStore.forget("source-b", for: fileB))
+    XCTAssertEqual(
+      PlaybackVersionStore(profile: profile, defaults: defaults).preference(for: fileB), .remembered("source-b"))
+
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerB)"}}"#)
+    await api.verifyAccount()
+    XCTAssertFalse(api.isValid)
+    XCTAssertEqual(manager.session.account?.owner, .verified(ownerB))
+    XCTAssertEqual(
+      PlaybackVersionStore(profile: profile, defaults: defaults).preference(for: fileB), .remembered("source-b"),
+      "核实结果切换为另一 owner 时，旧实例不得把待核对跳过项落盘覆盖原记录")
+  }
+
+  func testPendingTrialCancelIntentAndSentReceiptPersistThroughRepositoryAndRejectAfterInvalidation() async throws {
+    let manager = try await makePendingVerifiedSession()
+    let api = manager.current
+    let account = try XCTUnwrap(api.session.account)
+    let credential = sampleCredential(subscriptionID: 55)
+    let credentialsKey = EpisodeTrialStorage.key(for: account, slot: .credentials)
+    defaults.set(try JSONEncoder().encode([credential]), forKey: credentialsKey)
+
+    let trial = api.sessionScope.episodeTrial
+    XCTAssertEqual(trial.credentials, [credential])
+    XCTAssertTrue(trial.canCancelTrial)
+
+    // 待核对期间用户取消试看：取消意图经仓库 .userIntent 落盘，随后因归属未核实返回 pending。
+    let outcome = await trial.cancelTrial(subscriptionID: 55)
+    XCTAssertEqual(outcome, .pending)
+    let persistedAfterCancel = try JSONDecoder().decode(
+      [EpisodeTrialCredential].self,
+      from: XCTUnwrap(defaults.data(forKey: credentialsKey))
+    )
+    XCTAssertEqual(persistedAfterCancel.first?.cancelRequested, true, "待核对期间取消意图应通过仓库落盘")
+
+    // 已发写入的回执经仓库 .sentReceipt 在待核对期间也允许落盘。
+    var withBatch = persistedAfterCancel
+    withBatch[0].batchID = "batch-42"
+    try api.accountData.writeTrialData(
+      try JSONEncoder().encode(withBatch), to: .credentials, for: account, policy: .sentReceipt)
+    let persistedAfterReceipt = try JSONDecoder().decode(
+      [EpisodeTrialCredential].self,
+      from: XCTUnwrap(defaults.data(forKey: credentialsKey))
+    )
+    XCTAssertEqual(persistedAfterReceipt.first?.batchID, "batch-42")
+
+    // 实例失效后，取消意图与回执写入均必须被仓库拒绝。
+    manager.logout()
+    XCTAssertThrowsError(
+      try api.accountData.writeTrialData(
+        try JSONEncoder().encode([credential]), to: .credentials, for: account, policy: .sentReceipt)
+    )
+    XCTAssertThrowsError(
+      try api.accountData.writeTrialData(
+        try JSONEncoder().encode([credential]), to: .credentials, for: account, policy: .userIntent)
+    )
   }
 
   // MARK: - 首次未核实（isValid && account == nil）
@@ -175,7 +305,6 @@ final class AccountDataStoreTests: XCTestCase {
     let newHomeKey = AccountPreferenceID.homeLatestMediaServer.storageKey(profileKey: profile)
     let newSitesKey = AccountPreferenceID.defaultSearchSites.storageKey(profileKey: profile)
 
-    // 首次未核实：不迁移旧键，偏好经 profileKey 可读可写。
     let home = HomeViewModel(apiService: api)
     let system = SystemViewModel(apiService: api)
     XCTAssertEqual(home.selectedLatestMediaServer, "")
@@ -188,7 +317,6 @@ final class AccountDataStoreTests: XCTestCase {
     system.defaultSubtitleSearchSites = [3]
     XCTAssertEqual(system.defaultSubtitleSearchSites, [3], "首次未核实时用户主动修改偏好应生效")
 
-    // 首次未核实：试看分区未打开，保存试看规则必须拒绝。
     let ruleVM = EpisodeTrialRuleViewModel(service: api.sessionScope.episodeTrial, apiService: api)
     ruleVM.draft.include = "HDR"
     XCTAssertFalse(ruleVM.save(), "首次未核实时试看分区未打开，不能保存试看规则")
@@ -208,11 +336,184 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertEqual(defaults.array(forKey: newSitesKey) as? [Int], [7, 8])
     XCTAssertNil(defaults.object(forKey: legacySitesKey), "迁移完成后应移除旧版用户名键")
 
-    // 再次写入旧键也不会覆盖已迁移的新值（只迁移一次）。
     defaults.set("更早的旧值", forKey: legacyHomeKey)
     defaults.set([99], forKey: legacySitesKey)
     XCTAssertEqual(HomeViewModel(apiService: api).selectedLatestMediaServer, "旧首页服务器")
     XCTAssertEqual(system.defaultSearchSites, [7, 8])
+  }
+
+  func testTrialRuleDraftOpenedBeforeFirstVerificationCannotOverwriteSavedRuleAfterVerification() async throws {
+    let profile = "\(server)|user:1"
+    let account = AccountIdentity(profileKey: profile, owner: .verified(ownerA))
+    let originalRule = EpisodeTrialRule(
+      sites: [3], include: "旧包含", filterGroups: ["自定义组"], downloader: "qb"
+    )
+    let ruleKey = EpisodeTrialStorage.key(for: account, slot: .rule)
+    defaults.set(try JSONEncoder().encode(originalRule), forKey: ruleKey)
+
+    let manager = try await makeFirstUnverifiedSession()
+    let api = manager.current
+    let trial = api.sessionScope.episodeTrial
+    XCTAssertFalse(trial.isPartitionOpen)
+
+    // 首次核实前打开编辑器，草稿基于默认规则初始化。
+    let staleEditor = EpisodeTrialRuleViewModel(service: trial, apiService: api)
+    XCTAssertNil(staleEditor.draft.downloader)
+
+    // 随后原地核实成功，试看服务打开分区并加载原有规则。
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await api.verifyAccount()
+    XCTAssertTrue(trial.isPartitionOpen)
+    XCTAssertEqual(trial.rule, originalRule)
+
+    // 旧草稿只改关键词再点保存：必须拒绝，不能把原下载器、站点和规则组覆盖掉。
+    staleEditor.draft.include = "仅改关键词"
+    XCTAssertFalse(staleEditor.save(), "分区打开前创建的默认草稿不得在原地核实后覆盖原规则")
+    XCTAssertNotNil(staleEditor.saveErrorMessage)
+    XCTAssertEqual(trial.rule, originalRule)
+    let persisted = try JSONDecoder().decode(EpisodeTrialRule.self, from: XCTUnwrap(defaults.data(forKey: ruleKey)))
+    XCTAssertEqual(persisted, originalRule)
+
+    // 关闭后重新打开编辑器，草稿带有原规则，再保存才能成功。
+    let freshEditor = EpisodeTrialRuleViewModel(service: trial, apiService: api)
+    XCTAssertEqual(freshEditor.draft.downloader, "qb")
+    freshEditor.draft.include = "新包含"
+    XCTAssertTrue(freshEditor.save())
+    XCTAssertEqual(trial.rule.downloader, "qb")
+    XCTAssertEqual(trial.rule.sites, [3])
+    XCTAssertEqual(trial.rule.filterGroups, ["自定义组"])
+    XCTAssertEqual(trial.rule.include, "新包含")
+  }
+
+  // MARK: - 迁入/迁出日志保护与重登续迁
+
+  func testInterruptedMigrationIncomingJournalBlocksHalfMigratedOpenOnReloginAndResumesWhenDiskRecovers()
+    async throws
+  {
+    let profile = "\(server)|user:1"
+    let legacy = EpisodeTrialStorage.legacyPrefix + profile
+    let targetA = AccountIdentity(profileKey: profile, owner: .verified(ownerA))
+    let credential = sampleCredential(subscriptionID: 77)
+
+    // 预置旧版试看记录与待升级的会话记录，在写入 filterGroupSeen 时中断迁移，留下指向 targetA 的 .outgoing 日志。
+    await configureAdmin(owner: ownerA)
+    defaults.set(try JSONEncoder().encode([credential]), forKey: legacy + ".credentials")
+    defaults.set(true, forKey: legacy + ".filterGroupSeen")
+    let legacyRecord = StoredSessionRecord(
+      formatVersion: StoredSessionRecord.featurePermissionsVersion,
+      revision: 1,
+      baseURL: server,
+      token: "old-token",
+      currentUser: Token(
+        access_token: "", token_type: "bearer", super_user: FlexibleBool(true),
+        permissions: ["discovery": true, "search": true, "subscribe": true, "manage": true],
+        user_id: 1, user_name: "admin", avatar: nil),
+      username: "admin",
+      password: "secret",
+      imageNamespace: UUID().uuidString,
+      ownership: nil,
+      lastConfirmedBackendVersion: "v3.3.5"
+    )
+    XCTAssertTrue(SessionStore(defaults: defaults, keychain: keychain).saveRecordInKeychain(legacyRecord))
+
+    defaults.refusedKey = EpisodeTrialStorage.key(for: targetA, slot: .filterGroupSeen)
+    let first = launch()
+    await first.current.refreshCurrentUserForStartup()
+    XCTAssertEqual(first.session.pendingTrialMigration, legacy)
+    XCTAssertNotNil(defaults.data(forKey: legacy + ".outgoing"))
+    XCTAssertNotNil(defaults.data(forKey: EpisodeTrialStorage.key(for: targetA, slot: .credentials)))
+
+    // 退出登录清掉会话里的 trialMigration 绑定，再手动重新登录同一账号；磁盘仍拒绝写入时不得打开半迁移分区。
+    first.logout()
+    _ = try await first.login(username: "admin", password: "secret", serverURL: server)
+    XCTAssertEqual(first.session.account, targetA)
+    XCTAssertTrue(first.current.sessionScope.episodeTrial.credentials.isEmpty, "存在未完成迁入日志时不得打开半迁移分区")
+    XCTAssertFalse(first.current.sessionScope.episodeTrial.isPartitionOpen)
+    XCTAssertNil(first.current.accountData.openTrialPartition())
+    let blockedRuleVM = EpisodeTrialRuleViewModel(
+      service: first.current.sessionScope.episodeTrial, apiService: first.current)
+    blockedRuleVM.draft.include = "半迁移写入"
+    XCTAssertFalse(blockedRuleVM.save(), "半迁移分区不得写入新规则")
+
+    // 另一账号 ownerB 登录不受 targetA 的迁入日志影响，也不能认领它。
+    await configureAdmin(owner: ownerB)
+    _ = try await first.login(username: "admin", password: "secret", serverURL: server)
+    XCTAssertEqual(first.session.account?.owner, .verified(ownerB))
+    XCTAssertTrue(first.current.sessionScope.episodeTrial.isPartitionOpen)
+    XCTAssertTrue(first.current.sessionScope.episodeTrial.credentials.isEmpty)
+    XCTAssertNotNil(defaults.data(forKey: legacy + ".outgoing"))
+
+    // 磁盘恢复后重新登录同一目标账号 targetA：自动续迁完成并正常打开完整分区，不会永久锁死。
+    defaults.refusedKey = nil
+    await configureAdmin(owner: ownerA)
+    _ = try await first.login(username: "admin", password: "secret", serverURL: server)
+    XCTAssertEqual(first.session.account, targetA)
+    XCTAssertNil(first.session.pendingTrialMigration)
+    XCTAssertNil(defaults.data(forKey: legacy + ".outgoing"))
+    XCTAssertNil(defaults.data(forKey: legacy + ".credentials"))
+    XCTAssertTrue(first.current.sessionScope.episodeTrial.isPartitionOpen)
+    XCTAssertEqual(first.current.sessionScope.episodeTrial.credentials, [credential])
+    XCTAssertTrue(first.current.sessionScope.episodeTrial.hasSeenFilterGroup)
+  }
+
+  func testUnsupportedInterruptedMigrationDoesNotAutoResumeAcrossLogoutAndKeepsPartitionBlocked() async throws {
+    let profile = "\(server)|user:1"
+    let legacy = EpisodeTrialStorage.legacyPrefix + profile
+    let unsupportedTarget = AccountIdentity(profileKey: profile, owner: .unsupported)
+    let credential = sampleCredential(subscriptionID: 78)
+
+    await configureAdmin(owner: nil)
+    await stub.respond("/widget/context", status: 403, json: #"{"detail":"forbidden"}"#)
+    defaults.set(try JSONEncoder().encode([credential]), forKey: legacy + ".credentials")
+    defaults.set(true, forKey: legacy + ".filterGroupSeen")
+    let legacyRecord = StoredSessionRecord(
+      formatVersion: StoredSessionRecord.featurePermissionsVersion,
+      revision: 1,
+      baseURL: server,
+      token: "old-token",
+      currentUser: Token(
+        access_token: "", token_type: "bearer", super_user: FlexibleBool(true),
+        permissions: ["discovery": true, "search": true, "subscribe": true, "manage": true],
+        user_id: 1, user_name: "admin", avatar: nil),
+      username: "admin",
+      password: "secret",
+      imageNamespace: UUID().uuidString,
+      ownership: nil,
+      lastConfirmedBackendVersion: "v3.3.5"
+    )
+    XCTAssertTrue(SessionStore(defaults: defaults, keychain: keychain).saveRecordInKeychain(legacyRecord))
+
+    defaults.refusedKey = EpisodeTrialStorage.key(for: unsupportedTarget, slot: .filterGroupSeen)
+    let first = launch()
+    await first.current.refreshCurrentUserForStartup()
+    XCTAssertEqual(first.session.account, unsupportedTarget)
+    XCTAssertEqual(first.session.pendingTrialMigration, legacy)
+    XCTAssertNotNil(defaults.data(forKey: legacy + ".outgoing"))
+
+    // 登出后磁盘恢复并重新以 .unsupported 登录：不能跨登出自动续迁，也不能打开半迁移分区或绑定反向迁移来源。
+    first.logout()
+    defaults.refusedKey = nil
+    _ = try await first.login(username: "admin", password: "secret", serverURL: server)
+    XCTAssertEqual(first.session.account, unsupportedTarget)
+    XCTAssertNil(first.session.pendingTrialMigration, ".unsupported 无法跨登出证明同一账号，不得自动续迁")
+    XCTAssertNil(first.session.ownership.migrationSource)
+    XCTAssertNotNil(defaults.data(forKey: legacy + ".outgoing"))
+    XCTAssertNil(first.current.accountData.openTrialPartition(), "存在未完成迁入日志时不得打开半迁移分区")
+    XCTAssertFalse(first.current.sessionScope.episodeTrial.isPartitionOpen)
+    XCTAssertTrue(first.current.sessionScope.episodeTrial.credentials.isEmpty)
+  }
+
+  func testOutgoingTrialJournalBlocksOpeningTrialPartition() async throws {
+    await configureAdmin(owner: ownerA)
+    let manager = launch()
+    _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
+    let api = manager.current
+    let account = try XCTUnwrap(api.session.account)
+
+    defaults.set(Data("{}".utf8), forKey: account.trialKey + ".outgoing")
+    XCTAssertNil(api.accountData.openTrialPartition(), "存在 .outgoing 迁移日志时不得打开试看分区")
+    XCTAssertFalse(api.accountData.canRecordTrialIntent(for: account))
+    XCTAssertFalse(api.accountData.canMaintainTrial(for: account))
   }
 
   // MARK: - 未登录合法实例（isValid && token == nil）
@@ -245,7 +546,6 @@ final class AccountDataStoreTests: XCTestCase {
     let oldTrial = oldAPI.sessionScope.episodeTrial
     let oldRuleVM = EpisodeTrialRuleViewModel(service: oldTrial, apiService: oldAPI)
 
-    // 先写入一组合法基线。
     oldHome.selectedLatestMediaServer = "emby-a"
     oldSystem.defaultSearchSites = [2]
     oldSystem.selectedHardFilterRuleId = "rule-a"
@@ -271,7 +571,6 @@ final class AccountDataStoreTests: XCTestCase {
     let savedVersionMemory = defaults.data(forKey: versionKey)
     let savedTrialRule = defaults.data(forKey: trialRuleKey)
 
-    // 退出登录使旧实例失效。
     var changeCountAfterInvalidation = 0
     let sub = oldAPI.accountData.preferenceChanges.sink { _ in changeCountAfterInvalidation += 1 }
     defer { sub.cancel() }
@@ -279,7 +578,6 @@ final class AccountDataStoreTests: XCTestCase {
     manager.logout()
     XCTAssertFalse(oldAPI.isValid)
 
-    // 实例失效后：读取一律返回空/默认。
     XCTAssertFalse(oldAPI.accountData.hasPreferenceAccount)
     XCTAssertEqual(oldSystem.defaultSearchSites, [])
     XCTAssertNil(oldSystem.selectedHardFilterRuleId)
@@ -288,7 +586,6 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertEqual(oldVersionStore.preference(for: file), .automatic)
     XCTAssertNil(oldAPI.accountData.openTrialPartition())
 
-    // 实例失效后：所有写入（含用户意图、维护写入、缺失过滤规则例外与试看规则）一律拒绝，磁盘原值保持不变。
     oldHome.selectedLatestMediaServer = "emby-b"
     oldSystem.defaultSearchSites = [99]
     oldSystem.selectedHardFilterRuleId = "rule-b"
@@ -296,12 +593,16 @@ final class AccountDataStoreTests: XCTestCase {
     oldTrackStore.remember(.audio(PlayerTrack(id: 2, language: "eng", codec: "aac", channels: 2)), for: workKey)
     oldTrackStore.clear()
     oldVersionStore.remember("ver-b", for: file)
+    XCTAssertFalse(oldVersionStore.forget("ver-a", for: file))
     oldVersionStore.clear()
     XCTAssertFalse(oldAPI.accountData.setString(nil, for: .hardFilterRuleID, policy: .reconcileActiveFilter))
     oldRuleVM.draft.include = "rule-b"
     XCTAssertFalse(oldRuleVM.save())
     XCTAssertThrowsError(
       try oldAPI.accountData.writeTrialData(Data("x".utf8), to: .rule, for: oldAccount, policy: .userIntent)
+    )
+    XCTAssertThrowsError(
+      try oldAPI.accountData.writeTrialData(Data("x".utf8), to: .credentials, for: oldAccount, policy: .sentReceipt)
     )
 
     XCTAssertEqual(changeCountAfterInvalidation, 0, "失效实例不得再发布偏好变更")
@@ -314,7 +615,57 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertEqual(defaults.data(forKey: trialRuleKey), savedTrialRule)
   }
 
-  // MARK: - 按偏好键发布变更 & 迁移日志保护
+  // MARK: - 按账号清除（试看 + 主屏）与变更流
+
+  func testClearAccountDataClearsTrialAndTopShelfAccountWhileLeavingOtherOwnerIntact() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "AccountDataStoreShelf-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+    let shelfStore = TopShelfSharedStore(containerURL: dir)
+
+    await configureAdmin(owner: ownerA)
+    let manager = launch(shelfStore: shelfStore)
+    _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
+    let targetA = try XCTUnwrap(manager.session.account)
+    let targetB = AccountIdentity(profileKey: targetA.profileKey, owner: .verified(ownerB))
+
+    let credential = sampleCredential(subscriptionID: 88)
+    defaults.set(try JSONEncoder().encode([credential]), forKey: EpisodeTrialStorage.key(for: targetA, slot: .credentials))
+    defaults.set(true, forKey: EpisodeTrialStorage.key(for: targetB, slot: .filterGroupSeen))
+    let selection = TopShelfSelection(shelfID: "tmdb_trending", title: "流行趋势")
+    let refreshConfig = TopShelfRefreshConfiguration(
+      sessionID: manager.session.imageNamespace,
+      accountKey: targetA.shelfKey,
+      baseURL: server,
+      useImageCache: false,
+      bangumiProxyEnabled: false,
+      bangumiImageDomain: nil
+    )
+    let snapshotA = TopShelfSnapshot(
+      sessionID: manager.session.imageNamespace,
+      selection: selection,
+      generatedAt: Date(),
+      items: [],
+      refreshConfiguration: refreshConfig
+    )
+    try shelfStore.saveState(
+      TopShelfSharedState(
+        schemaVersion: TopShelfSharedState.currentSchemaVersion,
+        activeSessionID: manager.session.imageNamespace,
+        selection: selection,
+        snapshot: snapshotA,
+        refreshConfiguration: refreshConfig
+      ))
+    XCTAssertNotNil(try shelfStore.loadState()?.snapshot)
+
+    try manager.clearAccountData(targetA)
+
+    XCTAssertFalse(manager.accountData.hasTrialData(for: targetA))
+    XCTAssertTrue(manager.accountData.hasTrialData(for: targetB), "清理账号 A 不得影响同编号账号 B 的试看数据")
+    XCTAssertTrue(manager.current.sessionScope.episodeTrial.credentials.isEmpty)
+    XCTAssertNil(try shelfStore.loadState()?.snapshot, "清理账号 A 应同步清除其主屏货架快照")
+  }
 
   func testPreferenceChangesPublishOnlyMatchingKeysAndTriggerSystemViewModelRefresh() async throws {
     await configureAdmin(owner: ownerA)
@@ -337,18 +688,5 @@ final class AccountDataStoreTests: XCTestCase {
     system.defaultSearchSites = [1, 2]
     XCTAssertEqual(siteEvents, [.defaultSearchSites])
     XCTAssertEqual(systemChanges, 1)
-  }
-
-  func testOutgoingTrialJournalBlocksOpeningTrialPartition() async throws {
-    await configureAdmin(owner: ownerA)
-    let manager = launch()
-    _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
-    let api = manager.current
-    let account = try XCTUnwrap(api.session.account)
-
-    defaults.set(Data("{}".utf8), forKey: account.trialKey + ".outgoing")
-    XCTAssertNil(api.accountData.openTrialPartition(), "存在 .outgoing 迁移日志时不得打开试看分区")
-    XCTAssertFalse(api.accountData.canRecordTrialIntent(for: account))
-    XCTAssertFalse(api.accountData.canMaintainTrial(for: account))
   }
 }

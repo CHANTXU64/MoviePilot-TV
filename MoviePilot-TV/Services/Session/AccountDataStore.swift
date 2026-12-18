@@ -1,17 +1,27 @@
 import Combine
 import Foundation
 
-/// 账号本地数据的写入性质。由仓库统一控制已核实、待核对、首次未核实与实例失效四种状态下的资格。
-enum AccountDataWritePolicy {
-  /// 用户主动修改的偏好、手动清除记忆、试看取消意图、试看规则保存，以及已发写入的明确回执。
+/// 账号偏好的写入性质。由仓库统一控制已核实、待核对、首次未核实与实例失效四种状态下的资格。
+enum AccountPreferenceWritePolicy {
+  /// 用户主动修改的偏好、手动选轨/选版以及手动清除记忆。实例有效即可保存。
   case userIntent
-  /// 自动迁移旧键、完整站点域裁剪、读选轨记忆时的身份合并回写、坏选版自动淘汰，
-  /// 以及试看对账推进产生的本地状态维护。仅在归属已核实且无待迁移任务时允许。
+  /// 自动迁移旧键、完整站点域裁剪、读选轨记忆时的身份合并回写、坏选版自动淘汰。仅在归属已核实后执行。
   case maintenance
   /// 显式例外：设置页读到服务器过滤规则列表后，立即清除已不存在的硬/软过滤规则 ID。
   /// 搜索会直接使用保存的规则 ID（缺失硬规则会排除全部结果），不能只在设置页回退显示，
   /// 因此待核对与首次未核实期间仍允许清除，实例失效时拒绝。
   case reconcileActiveFilter
+}
+
+/// 试看分区的写入性质。
+/// `.userIntent` 与 `.sentReceipt` 当前共享相同的写入资格（分区已打开且实例有效即可落盘），拆成两档只为显式区分写入来源。
+enum AccountTrialWritePolicy {
+  /// 用户主动取消试看意图与保存试看规则。分区已打开且实例有效时允许。
+  case userIntent
+  /// 已发出的创建/补搜写入收到的明确回执、阻塞步骤与失败原因。分区已打开且实例有效时允许。
+  case sentReceipt
+  /// 试看对账推进产生的本地状态维护（新建/删除凭据、下载跟踪、结局与过滤组标记）。仅在归属已核实后执行。
+  case maintenance
 }
 
 /// 账号偏好项标识，集中维护磁盘键名与旧版迁移规则。
@@ -86,8 +96,10 @@ final class AccountDataStore {
     self.shelfStore = shelfStore
   }
 
-  func hasOutgoingTrialJournal(for account: AccountIdentity) -> Bool {
+  /// 目标分区自身正在迁出，或存在明确指向它的未完成迁入日志时，分区均不可打开或写入。
+  func hasPendingTrialJournal(for account: AccountIdentity) -> Bool {
     EpisodeTrialStorage.hasOutgoingJournal(for: account, defaults: defaults)
+      || EpisodeTrialStorage.incomingJournalSource(for: account, defaults: defaults) != nil
   }
 
   func hasTrialData(for account: AccountIdentity) -> Bool {
@@ -98,6 +110,15 @@ final class AccountDataStore {
     for account: AccountIdentity, ownership: inout AccountOwnership
   ) -> TrialPartitionPreparation {
     ownership.bindTrialMigration(to: account)
+    if case .verified = account.owner,
+      ownership.trialMigration == nil,
+      let source = EpisodeTrialStorage.incomingJournalSource(for: account, defaults: defaults)
+    {
+      // 迁入日志已由原会话固定目标为当前已核实 owner：登出后重新登录同一账号时续跑迁移或回滚，
+      // 既阻止打开半迁移分区，也避免因会话记录已清而永久锁死该账号的试看分区。
+      // `.unsupported` 分区只按 server+user_id 标识，登出重登无法证明仍是同一账号，不跨登出自动续迁。
+      ownership.trialMigration = AccountOwnership.TrialMigration(source: source, destination: account.trialKey)
+    }
     let freshFallback = account.owner == .unsupported
       && !EpisodeTrialStorage.hasData(for: account, defaults: defaults)
     var upgradedFromLegacy = false
@@ -109,14 +130,15 @@ final class AccountDataStore {
         return TrialPartitionPreparation(upgradedFromLegacy: upgradedFromLegacy, migrationCompleted: false)
       }
     }
-    // 不把退出或重登前遗留的整个分区转交给后来拿到同一编号的人。
-    if freshFallback, ownership.trialMigration == nil {
+    // 不把退出或重登前遗留的整个分区转交给后来拿到同一编号的人；存在未完成迁入/迁出日志时也不绑定来源。
+    if freshFallback, ownership.trialMigration == nil, !hasPendingTrialJournal(for: account) {
       ownership.migrationSource = account.trialKey
     }
     return TrialPartitionPreparation(upgradedFromLegacy: upgradedFromLegacy, migrationCompleted: true)
   }
 
   /// 按账号归属清理本机数据（试看分区、已绑定迁移来源、未完成迁出回滚与主屏账号数据）。
+  /// `afterTrialCleared` 在试看清理成功后、主屏清理前同步会话状态与重载试看，避免后续主屏清理抛错时留下过期的内存试看状态。
   /// 仍按 `profileKey` 分区的偏好不在此清除，避免误删同编号的其他 owner，留到阶段 6 迁入归属分区后补齐。
   func clearAccount(
     _ account: AccountIdentity,
@@ -134,7 +156,7 @@ final class AccountDataStore {
 }
 
 /// 绑定到单个 `APIService` 实例的账号数据访问入口。
-/// 实例失效后一律拒绝读写；待核对与首次未核实时按写入性质分流，业务不再手拼存储键或直接判断 `canMaintainAccount`。
+/// 实例失效后一律拒绝读写；待核对与首次未核实时按写入性质分流，本地存储不再手拼键名或重复判断 `canMaintainAccount`。
 @MainActor
 final class AccountDataScope {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
@@ -145,9 +167,16 @@ final class AccountDataScope {
     let credentials: [EpisodeTrialCredential]
   }
 
+  private struct SkippedPlaybackVersion: Hashable {
+    let file: ServerFileRef
+    let sourceID: String
+  }
+
   private weak var apiService: APIService?
   let store: AccountDataStore
   private let preferenceChangeSubject = PassthroughSubject<AccountPreferenceID, Never>()
+  /// 待核对期间不改写磁盘上的选版记忆，仅在本实例内存里跳过首帧前确认不可播的坏版本。
+  private var skippedPlaybackVersions: Set<SkippedPlaybackVersion> = []
 
   /// 按偏好键发布的变更流。供消费方按需订阅，避免无关偏好触发整屏刷新。
   var preferenceChanges: AnyPublisher<AccountPreferenceID, Never> {
@@ -179,7 +208,7 @@ final class AccountDataScope {
 
   // MARK: - 账号偏好（当前按 profileKey 分区）
 
-  private func allowsPreferenceWrite(_ policy: AccountDataWritePolicy, service: APIService) -> Bool {
+  private func allowsPreferenceWrite(_ policy: AccountPreferenceWritePolicy, service: APIService) -> Bool {
     switch policy {
     case .userIntent, .reconcileActiveFilter:
       return true
@@ -221,7 +250,7 @@ final class AccountDataScope {
 
   @discardableResult
   func setString(
-    _ value: String?, for id: AccountPreferenceID, policy: AccountDataWritePolicy = .userIntent
+    _ value: String?, for id: AccountPreferenceID, policy: AccountPreferenceWritePolicy = .userIntent
   ) -> Bool {
     guard let (service, key) = resolvedPreferenceKey(for: id),
       allowsPreferenceWrite(policy, service: service)
@@ -243,7 +272,7 @@ final class AccountDataScope {
 
   @discardableResult
   func setIntSet(
-    _ values: Set<Int>, for id: AccountPreferenceID, policy: AccountDataWritePolicy = .userIntent
+    _ values: Set<Int>, for id: AccountPreferenceID, policy: AccountPreferenceWritePolicy = .userIntent
   ) -> Bool {
     guard let (service, key) = resolvedPreferenceKey(for: id),
       allowsPreferenceWrite(policy, service: service)
@@ -265,7 +294,7 @@ final class AccountDataScope {
 
   @discardableResult
   func setData(
-    _ data: Data?, for id: AccountPreferenceID, policy: AccountDataWritePolicy = .userIntent
+    _ data: Data?, for id: AccountPreferenceID, policy: AccountPreferenceWritePolicy = .userIntent
   ) -> Bool {
     guard let (service, key) = resolvedPreferenceKey(for: id),
       allowsPreferenceWrite(policy, service: service)
@@ -279,6 +308,39 @@ final class AccountDataScope {
     return true
   }
 
+  func isPlaybackVersionSkipped(_ sourceID: String, for file: ServerFileRef) -> Bool {
+    guard validService != nil else { return false }
+    return skippedPlaybackVersions.contains(SkippedPlaybackVersion(file: file, sourceID: sourceID))
+  }
+
+  @discardableResult
+  func skipPlaybackVersion(_ sourceID: String, for file: ServerFileRef) -> Bool {
+    guard hasPreferenceAccount else { return false }
+    skippedPlaybackVersions.insert(SkippedPlaybackVersion(file: file, sourceID: sourceID))
+    return true
+  }
+
+  func clearSkippedPlaybackVersions(for file: ServerFileRef? = nil) {
+    if let file {
+      skippedPlaybackVersions = skippedPlaybackVersions.filter { $0.file != file }
+    } else {
+      skippedPlaybackVersions.removeAll()
+    }
+  }
+
+  /// 归属核实后把待核对期间仅在内存跳过的坏选版同步落盘，避免冷重启后再试一次同一坏源。
+  func flushSkippedPlaybackVersionsIfAllowed() {
+    guard !skippedPlaybackVersions.isEmpty else { return }
+    let versionStore = PlaybackVersionStore(accountData: self)
+    for skipped in Array(skippedPlaybackVersions) {
+      guard let service = validService, service.session.canMaintainAccount else { return }
+      guard skippedPlaybackVersions.contains(skipped) else { continue }
+      if versionStore.forget(skipped.sourceID, for: skipped.file) {
+        skippedPlaybackVersions.remove(skipped)
+      }
+    }
+  }
+
   // MARK: - 试看分区（按 AccountIdentity 归属分区）
 
   /// 归属已确定且不存在未完成迁入/迁出日志时打开分区并解码凭据。
@@ -287,7 +349,7 @@ final class AccountDataScope {
     guard let service = validService,
       let account = service.session.account,
       service.session.pendingTrialMigration == nil,
-      !store.hasOutgoingTrialJournal(for: account)
+      !store.hasPendingTrialJournal(for: account)
     else { return nil }
     let credentialsKey = EpisodeTrialStorage.key(for: account, slot: .credentials)
     let saved: [EpisodeTrialCredential]
@@ -308,7 +370,7 @@ final class AccountDataScope {
     guard let service = validService,
       service.session.account == account,
       service.session.pendingTrialMigration == nil,
-      !store.hasOutgoingTrialJournal(for: account)
+      !store.hasPendingTrialJournal(for: account)
     else { return false }
     return true
   }
@@ -318,7 +380,7 @@ final class AccountDataScope {
       service.session.canMaintainAccount,
       service.session.account == account,
       service.session.pendingTrialMigration == nil,
-      !store.hasOutgoingTrialJournal(for: account)
+      !store.hasPendingTrialJournal(for: account)
     else { return false }
     return true
   }
@@ -335,7 +397,7 @@ final class AccountDataScope {
 
   func writeTrialData(
     _ data: Data, to slot: EpisodeTrialStorage.Slot, for account: AccountIdentity,
-    policy: AccountDataWritePolicy
+    policy: AccountTrialWritePolicy
   ) throws {
     guard allowsTrialWrite(policy, for: account) else { throw CancellationError() }
     store.defaults.set(data, forKey: EpisodeTrialStorage.key(for: account, slot: slot))
@@ -344,7 +406,7 @@ final class AccountDataScope {
   /// 同时保存凭据和下载跟踪：先写下载回执再写凭据，两次写入之间中断时不会丢掉跟踪。
   func writeTrialState(
     credentials: Data, downloads: Data?, for account: AccountIdentity,
-    policy: AccountDataWritePolicy = .maintenance
+    policy: AccountTrialWritePolicy = .maintenance
   ) throws {
     guard allowsTrialWrite(policy, for: account) else { throw CancellationError() }
     if let downloads {
@@ -356,7 +418,7 @@ final class AccountDataScope {
   @discardableResult
   func setTrialFlag(
     _ value: Bool?, for slot: EpisodeTrialStorage.Slot, account: AccountIdentity,
-    policy: AccountDataWritePolicy = .maintenance
+    policy: AccountTrialWritePolicy = .maintenance
   ) -> Bool {
     guard allowsTrialWrite(policy, for: account) else { return false }
     let key = EpisodeTrialStorage.key(for: account, slot: slot)
@@ -368,14 +430,12 @@ final class AccountDataScope {
     return true
   }
 
-  private func allowsTrialWrite(_ policy: AccountDataWritePolicy, for account: AccountIdentity) -> Bool {
+  private func allowsTrialWrite(_ policy: AccountTrialWritePolicy, for account: AccountIdentity) -> Bool {
     switch policy {
-    case .userIntent:
+    case .userIntent, .sentReceipt:
       return canRecordTrialIntent(for: account)
     case .maintenance:
       return canMaintainTrial(for: account)
-    case .reconcileActiveFilter:
-      return false
     }
   }
 

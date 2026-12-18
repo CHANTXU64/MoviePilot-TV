@@ -1008,7 +1008,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   ) {
     let session = PlaybackSession(
       prepared: prepared, startPosition: position, reporter: reporter,
-      trackStore: apiService.map { TrackMemoryStore(accountData: $0.accountData) } ?? TrackMemoryStore(profile: nil),
+      trackStore: apiService.map { TrackMemoryStore(accountData: $0.accountData) } ?? .disabled,
       versionStore: scope.versionStore,
       startup: PlaybackStartup(requested: requested, prewarm: prewarm))
     session.episodeQueue = self

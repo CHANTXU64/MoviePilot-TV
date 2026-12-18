@@ -22,7 +22,7 @@ final class PlaybackScope {
   }
 
   var versionStore: PlaybackVersionStore {
-    apiService.map { PlaybackVersionStore(accountData: $0.accountData) } ?? PlaybackVersionStore(profile: nil)
+    apiService.map { PlaybackVersionStore(accountData: $0.accountData) } ?? .disabled
   }
   var isActive: Bool { apiService != nil }
   var canContinue: Bool { isActive && !Task.isCancelled }

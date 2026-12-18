@@ -77,6 +77,8 @@ final class EpisodeTrialService: ObservableObject {
   private weak var api: APIService?
   private let accountData: AccountDataScope
   private var openedAccount: AccountIdentity?
+  /// 当前账号的试看分区是否已打开并加载完原规则。编辑器在未打开前生成的默认草稿不得覆盖后续加载的规则。
+  var isPartitionOpen: Bool { !isTornDown && openedAccount != nil }
   private var canMaintain: Bool {
     !isTornDown && openedAccount.map { accountData.canMaintainTrial(for: $0) } == true
   }
@@ -240,15 +242,27 @@ final class EpisodeTrialService: ObservableObject {
     }
   }
 
-  init(
-    api: APIService, accountData: AccountDataScope? = nil, activateImmediately: Bool = true,
+  convenience init(
+    api: APIService, activateImmediately: Bool = true,
     now: @escaping @MainActor () -> Date = { Date() },
     sleep: @escaping Sleep = { try await Task.sleep(for: $0) },
     libraryScan: @escaping LibraryScan = { _, _ in },
     availability: @escaping Availability
   ) {
+    self.init(
+      api: api, accountData: api.accountData, activateImmediately: activateImmediately,
+      now: now, sleep: sleep, libraryScan: libraryScan, availability: availability)
+  }
+
+  private init(
+    api: APIService, accountData: AccountDataScope, activateImmediately: Bool,
+    now: @escaping @MainActor () -> Date,
+    sleep: @escaping Sleep,
+    libraryScan: @escaping LibraryScan,
+    availability: @escaping Availability
+  ) {
     self.api = api
-    self.accountData = accountData ?? api.accountData
+    self.accountData = accountData
     self.now = now
     self.sleep = sleep
     self.libraryScan = libraryScan
@@ -1507,8 +1521,14 @@ final class EpisodeTrialService: ObservableObject {
     case .creation(.unconfirmed), .search(.unconfirmed):
       return updated[index]
     }
+    let policy: AccountTrialWritePolicy
+    if case .cancel = event {
+      policy = .userIntent
+    } else {
+      policy = .sentReceipt
+    }
     try accountData.writeTrialData(
-      try JSONEncoder().encode(updated), to: .credentials, for: openedAccount, policy: .userIntent)
+      try JSONEncoder().encode(updated), to: .credentials, for: openedAccount, policy: policy)
     credentials = updated
     scheduleDrive()
     if case .creation(.rejected) = event { return original }

@@ -23,6 +23,19 @@ enum EpisodeTrialStorage {
     defaults.object(forKey: account.trialKey + ".outgoing") != nil
   }
 
+  /// 检查是否存在明确固定指向目标分区的未完成迁入日志，避免在迁移中断后打开半迁移分区。
+  static func incomingJournalSource(for account: AccountIdentity, defaults: UserDefaults) -> String? {
+    let target = account.trialKey
+    for source in sources(for: account) {
+      guard let data = defaults.data(forKey: source + ".outgoing"),
+        let journal = try? JSONDecoder().decode(Journal.self, from: data),
+        journal.destination == target
+      else { continue }
+      return source
+    }
+    return nil
+  }
+
   private struct Journal: Codable {
     let destination: String
     let original: [String: Data]
