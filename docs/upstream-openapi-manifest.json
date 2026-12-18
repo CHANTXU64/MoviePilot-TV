@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-18T03:03:18+00:00",
+  "generatedAt": "2026-12-18T10:32:22+00:00",
   "versions": [
     {
       "tag": "v3.0.4",
@@ -312,6 +312,14 @@
       "sha256": "db4817d1e5b3d40cc55657746c9004c0acee9a3cc1fd6fabdd2024ff4cce213e",
       "pathCount": 474,
       "schemaCount": 817
+    },
+    {
+      "tag": "v3.3.6",
+      "commit": "359f112a7741a30a927db1d2075f01ed7aa6e663",
+      "appVersion": "v3.3.6",
+      "sha256": "fa6a52119859b72845d6725be82c903105873103e7418fe2d52cd1b4e5654bfd",
+      "pathCount": 478,
+      "schemaCount": 827
     }
   ]
 }

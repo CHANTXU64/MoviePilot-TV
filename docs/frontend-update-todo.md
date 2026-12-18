@@ -74,20 +74,22 @@
 
 ### 订阅日历与特殊季显示
 
-- 来源：Web 在订阅日历、特殊季标签、订阅进度展示上有持续优化；`v3.2.12` 给 `CalendarSubscription` 增加可选 `start_episode`，并把 `completed_episode` 的派生计算改为把起始集之前的集数视为无需下载，不再重复计入缺集（同时影响订阅列表和 `/subscribe/calendar` 的响应值）。
+- 来源：Web 在订阅日历、特殊季标签、订阅进度展示上有持续优化；`v3.2.12` 给 `CalendarSubscription` 增加可选 `start_episode`，并把 `completed_episode` 的派生计算改为把起始集之前的集数视为无需下载，不再重复计入缺集（同时影响订阅列表和 `/subscribe/calendar` 的响应值）。`v3.3.6`（`a3b643811`）把 `/subscribe/calendar` 的电影日期改为优先取 TMDB `release_dates` 中 `type=4` 的数字发行日、缺失才回退 `release_date`，响应字段和类型不变。
 - 当前判断：目前不是 TV 端兼容阻断；订阅核心契约仍由 `docs/subscription-compatibility-checklist.md` 维护。TV 没有日历视图，订阅卡片上的 `completed_episode` 是原值透传，v3.2.12 只是让该值更准确。
 - 可评估方向：
   - 是否增加 TV 端订阅日历视图。若跟进，必须用 `start_episode` 过滤起始集之前的日期和集号，并按 `>= v3.2.12` 门禁；低于该版本没有该字段，不能自行从 `total_episode`/`lack_episode` 反推。
+  - 未来接入日历要接受电影日期的两种口径：`v3.3.6` 起是数字发行日，更低版本是院线首映日；字段本身无需版本门禁，展示时不要自行推算或改写后端给的日期。
   - 是否改进第 0 季、特别篇、特殊季标签显示。特殊季仍按现有订阅身份和快照展示，不能因 `completed_episode` 的计算变化改写取消、写回或搜索逻辑。
   - 是否在订阅卡片上展示更细的入库/缺失进度说明；展示前要区分 `total_episode`、`lack_episode` 和 `completed_episode` 的口径，避免把后端派生值反写回订阅。
 
 ### 媒体服务器流式播放与搜索
 
-- 来源：MoviePilot Backend `v3.2.7` 新增 `POST /mediaserver/stream-ticket`、`GET /mediaserver/search`、`GET /mediaserver/stream-info`、`POST /mediaserver/stream-info/music`、`GET /mediaserver/stream`、`/stream-subtitle`、`/stream-lyrics` 与 `/mediaserver/episodes*`；`v3.2.8` 的原生流改为优先代理媒体服务器上游，并新增 `GET /mediaserver/episode-metadata`（Web 媒体库搜索的选集弹层使用）；`v3.2.10` 又新增 `GET /mediaserver/browse`、`/filters`、`/detail`、`/seasons`、`/season-episodes` 和 `POST /mediaserver/progress`，并扩展 `/mediaserver/search` 的媒体类型、服务器和媒体库过滤；`v3.2.13` 给 `stream-info` 增加无凭据 STRM 直链 `strm_url` 和媒体源 `direct_url`；`v3.2.14` 新增 `/mediaserver/account-bindings`，`stream-info` 增加播放路由、播放会话和进度同步字段，`/stream` 接受 HEAD，`/progress` 增加会话事件。
+- 来源：MoviePilot Backend `v3.2.7` 新增 `POST /mediaserver/stream-ticket`、`GET /mediaserver/search`、`GET /mediaserver/stream-info`、`POST /mediaserver/stream-info/music`、`GET /mediaserver/stream`、`/stream-subtitle`、`/stream-lyrics` 与 `/mediaserver/episodes*`；`v3.2.8` 的原生流改为优先代理媒体服务器上游，并新增 `GET /mediaserver/episode-metadata`（Web 媒体库搜索的选集弹层使用）；`v3.2.10` 又新增 `GET /mediaserver/browse`、`/filters`、`/detail`、`/seasons`、`/season-episodes` 和 `POST /mediaserver/progress`，并扩展 `/mediaserver/search` 的媒体类型、服务器和媒体库过滤；`v3.2.13` 给 `stream-info` 增加无凭据 STRM 直链 `strm_url` 和媒体源 `direct_url`；`v3.2.14` 新增 `/mediaserver/account-bindings`，`stream-info` 增加播放路由、播放会话和进度同步字段，`/stream` 接受 HEAD，`/progress` 增加会话事件；`v3.3.6`（`89749914e`）新增 `GET /mediaserver/browse/index` 全库名称首字母索引，并给 `MediaServerBrowsePage` 增加可选 `next_start_index`。
 - 当前判断：仍不跟进。TV 播放器直连 Emby/Jellyfin/Plex，不经过后端的原生流代理，`/mediaserver/stream*` 对其没有收益；`v3.2.14` 的账号绑定和实时会话同步同样服务于 MP 代理播放，TV 没有对应需求。`episode-metadata` 与 TV 已有的 TMDB 季集、媒体服务器集标识重叠，不构成兼容缺口。`v3.2.10` 之后 Web 已有完整的媒体服务器浏览/筛选/详情入口，但 TV 的媒体库以 TMDB/订阅身份和现有「最近添加/继续观看」为主，再接一套媒体服务器导航会与现有内容身份、焦点和播放器路径并行，当前没有必须补的用户场景。TV 现有 `/mediaserver/exists`、`/mediaserver/notexists`、`/mediaserver/latest`、`/mediaserver/playing` 和 `/mediaserver/play` 路径未受影响。
 - 可评估方向：
   - 等上游接口和 Web 调用稳定后，再评估是否用 `/mediaserver/search`/`browse` 替代现有媒体库选择、用 `/stream-info`/`/stream` 接入原生播放器，以及 `/mediaserver/episodes*` 是否能替代 TV 当前的季集标识计算。`episode-metadata` 只有在未来出现「媒体库搜索直接选集」的大屏入口时再评估，不单独立项。
   - `v3.2.10` 的 `browse`/`filters`/`detail`/`seasons`/`season-episodes`/`progress` 属于该版本起的新行为，若未来接入必须按 `>= v3.2.10` 门禁；`strm_url`/`direct_url` 属于 `v3.2.13` 起的新行为，必须单独按 `>= v3.2.13` 门禁；`playback_routes`/`play_session_id`/`progress_sync_mode` 和 `/mediaserver/account-bindings` 属于 `v3.2.14` 起的新行为，若未来接入必须单独按 `>= v3.2.14` 门禁；现有 `stream*` 仍按 `>= v3.2.7`，`episode-metadata` 仍按 `>= v3.2.8`。低版本、版本读不出或无法解析时保留现有路径，不能把新增字段当必填。
+  - `v3.3.6` 的 `/mediaserver/browse/index` 是字母跳转入口，旧后端没有该路径（404），若未来接入必须按 `>= v3.3.6` 门禁；索引按登录账号隔离（响应 `Cache-Control: private, no-store`），TV 端要复用会话账号维度的缓存，不能跨账号共享。
   - STRM 直链只作为现有播放器起播/直连优化的候选，不改变 TV 直连 Emby/Jellyfin/Plex 的主路径；浏览/详情入口若要跟进，先评估它是否会与订阅媒体库、TMDB 详情页形成重复入口，再决定是否只做只读浏览。
 
 ### 弹幕播放
