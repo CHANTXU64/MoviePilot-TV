@@ -11,9 +11,14 @@ class DownloadTaskViewModel: ObservableObject {
   @Published var selectedClient: String = ""
   @Published var downloads: [DownloadingInfo] = []
   @Published private(set) var loadedClient: String = ""
-  @Published private(set) var clientsLoadFailed = false
+  @Published private(set) var clientsLoadError: String?
+  var clientsLoadFailed: Bool { clientsLoadError != nil }
   /// 第一次结果之前任务列表请求失败的下载器。绑定下载器：切到别的下载器后不沿用失败文字。
-  @Published private(set) var downloadsLoadFailedClient: String?
+  @Published private var downloadsLoadFailure: (client: String, message: String)?
+  var downloadsLoadFailedClient: String? { downloadsLoadFailure?.client }
+  var downloadsLoadError: String? {
+    downloadsLoadFailedClient == selectedClient ? downloadsLoadFailure?.message : nil
+  }
   /// `/download/` 返回 403：当前账号没有下载管理权限。保留区块，只显示权限提示并停止重试。
   @Published private(set) var downloadsPermissionDenied = false
   @Published var errorMessage: String?
@@ -56,7 +61,7 @@ class DownloadTaskViewModel: ObservableObject {
       downloads = []
       loadedClient = ""
       downloadsPermissionDenied = false
-      downloadsLoadFailedClient = nil
+      downloadsLoadFailure = nil
       if isPresentationActive && hasLoadedClients && self.apiService.session.ownership.credentialRejected != true {
         Task { [weak self] in await self?.loadDownloads() }
       }
@@ -122,7 +127,7 @@ class DownloadTaskViewModel: ObservableObject {
         apiService.isSessionUnchanged(from: sessionSnapshot)
       else { return }
       hasLoadedClients = true
-      clientsLoadFailed = false
+      clientsLoadError = nil
       consecutiveClientsFailures = 0
       clients = loadedClients
       if let first = loadedClients.first(where: { $0.enabled?.value ?? false })
@@ -137,11 +142,12 @@ class DownloadTaskViewModel: ObservableObject {
         currentPresentationGeneration == presentationGeneration,
         !Task.isCancelled
       else { return }
-      clientsLoadFailed = true
+      let message = APIError.readFailureReason(error, retry: "正在自动重试") ?? "下载器列表加载失败，正在自动重试。"
+      clientsLoadError = message
       consecutiveClientsFailures += 1
       reportPollingFailureIfNeeded(
         &consecutiveClientsFailures,
-        message: "下载器列表加载失败，正在自动重试。"
+        message: message
       )
       Logger.error("Error fetching clients: \(error)")
     }
@@ -206,7 +212,7 @@ class DownloadTaskViewModel: ObservableObject {
       if loadedClient != clientName {
         loadedClient = clientName
       }
-      downloadsLoadFailedClient = nil
+      downloadsLoadFailure = nil
       consecutiveDownloadsFailures = 0
     } catch is CancellationError {
       return
@@ -220,7 +226,7 @@ class DownloadTaskViewModel: ObservableObject {
         else { return }
         downloadsPermissionDenied = true
         downloadLoadGeneration += 1
-        downloadsLoadFailedClient = nil
+        downloadsLoadFailure = nil
         consecutiveDownloadsFailures = 0
         downloads = []
         loadedClient = ""
@@ -234,11 +240,12 @@ class DownloadTaskViewModel: ObservableObject {
         selectedClient == clientName,
         currentGeneration == downloadLoadGeneration
       else { return }
-      downloadsLoadFailedClient = clientName
+      let message = APIError.readFailureReason(error, retry: "正在自动重试") ?? "下载任务刷新失败，正在自动重试。"
+      downloadsLoadFailure = (clientName, message)
       consecutiveDownloadsFailures += 1
       reportPollingFailureIfNeeded(
         &consecutiveDownloadsFailures,
-        message: "下载任务刷新失败，正在自动重试。"
+        message: message
       )
       Logger.error("Error loading downloads: \(error)")
     }
@@ -247,9 +254,9 @@ class DownloadTaskViewModel: ObservableObject {
   private func clearForRestrictedUser() {
     downloadLoadGeneration += 1
     hasLoadedClients = false
-    clientsLoadFailed = false
+    clientsLoadError = nil
     downloadsPermissionDenied = false
-    downloadsLoadFailedClient = nil
+    downloadsLoadFailure = nil
     clients = []
     selectedClient = ""
     downloads = []

@@ -76,6 +76,7 @@ private struct ExploreRootContent: View {
             isLoading: paginator.isFirstLoading,
             isLoadingMore: paginator.isLoadingMore,
             hasError: paginator.hasError,
+            failureReason: paginator.loadFailureReason,
             onRetry: { paginator.startRefresh() },
             onLoadMore: { itemId in
               paginator.startLoadMoreOrRetryAfterError(itemId)
@@ -140,7 +141,7 @@ private struct ExploreRootContent: View {
     EmptyDataView(
       title: "来源列表加载失败",
       systemImage: AppSymbol.tabExplore,
-      description: "检查网络或 MoviePilot 服务后重试",
+      description: viewModel.sourceCatalogError ?? "检查网络或 MoviePilot 服务后重试",
       actionTitle: "重试",
       action: { viewModel.restartEditingSession() })
   }
@@ -169,7 +170,7 @@ private struct ExploreRootContent: View {
       // 目录失败但结果还保留时，给一个原地重试入口：说明写在旁边，按钮只写动作。
       if viewModel.sourceCatalogState == .failed {
         HStack(spacing: 24) {
-          Text("来源列表没有加载出来")
+          Text(viewModel.sourceCatalogError ?? "来源列表没有加载出来")
             .foregroundStyle(.secondary)
           Button {
             viewModel.restartEditingSession()

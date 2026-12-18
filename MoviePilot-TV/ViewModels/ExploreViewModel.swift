@@ -548,6 +548,7 @@ class ExploreViewModel: ObservableObject {
   @Published private(set) var sourceOrder: [String] = []
   /// 来源目录最近一次刷新状态：探索页据此显示加载中或可重试的失败页。
   @Published private(set) var sourceCatalogState: SourceCatalogState = .idle
+  private(set) var sourceCatalogError: String?
   /// 来源编辑会话编号：数据源与顺序页、探索页重试换编号后由 `.task(id:)` 重新请求目录。
   @Published private(set) var editingSessionID = 0
   /// 磁盘上保存的默认（没保存过时为初始默认），探索页据此显示「已是默认」。
@@ -1382,6 +1383,7 @@ class ExploreViewModel: ObservableObject {
         response: nil
       )
       applySources()
+      sourceCatalogError = APIError.readFailureReason(error)
       sourceCatalogState = .failed
     }
   }

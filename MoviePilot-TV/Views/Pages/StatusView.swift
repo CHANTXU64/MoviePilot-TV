@@ -57,6 +57,12 @@ struct StatusView: View {
             }
             .padding(.bottom, 20)
 
+            if let reason = viewModel.refreshFailureReason {
+              Text(viewModel.statistic == nil ? reason : "概览显示的是之前的数据。" + reason)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .padding(.bottom, 12)
+            }
             Divider()
           }
 

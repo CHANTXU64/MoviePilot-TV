@@ -767,7 +767,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
     }
     XCTAssertNil(viewModel.errorMessage, "First five consecutive failures must stay silent.")
     await viewModel.loadDownloads()
-    XCTAssertEqual(viewModel.errorMessage, "下载任务刷新失败，正在自动重试。")
+    XCTAssertEqual(viewModel.errorMessage, "服务器暂时不可用，正在自动重试")
 
     viewModel.errorMessage = nil
     await DownloadTaskURLProtocol.stub.setDownloadsJSONSequence(
@@ -783,7 +783,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
     }
     XCTAssertNil(viewModel.errorMessage)
     await viewModel.loadDownloads()
-    XCTAssertEqual(viewModel.errorMessage, "下载任务刷新失败，正在自动重试。")
+    XCTAssertEqual(viewModel.errorMessage, "服务器暂时不可用，正在自动重试")
 
     viewModel.errorMessage = nil
     await DownloadTaskURLProtocol.stub.setDownloadsJSON(

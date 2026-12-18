@@ -342,7 +342,7 @@ struct UnifiedSearchResult<Header: View>: View {
           .id("header")
 
         if !hasAnyResults && viewModel.hasSearched {
-          Text("未找到相关结果")
+          Text(viewModel.emptySearchMessage)
             .font(.callout)
             .foregroundColor(.secondary)
             .padding(.top, 50)

@@ -333,7 +333,8 @@ class SystemViewModel: ObservableObject {
   @Published var customFilterRules: [CustomRule] = []
   @Published var isLoadingRules: Bool = false
   /// 规则加载失败标记（成功空视为有效结果；失败保留旧数组并置位）
-  @Published var rulesLoadFailed = false
+  @Published private(set) var rulesLoadError: String?
+  var rulesLoadFailed: Bool { rulesLoadError != nil }
 
   /// 当前选中的硬过滤规则 ID（绑定服务器 + 稳定用户 ID）
   var selectedHardFilterRuleId: String? {
@@ -455,7 +456,7 @@ class SystemViewModel: ObservableObject {
     // 成功读到设置但版本字段为空时也要清空：这与“没有版本号时不显示”一致；读取失败沿用旧值，不下发空设置。
     apiService.ruleAccessChanges.filter { $0 != .available }.sink { [weak self] _ in
       self?.customFilterRules = []
-      self?.rulesLoadFailed = false
+      self?.rulesLoadError = nil
     }.store(in: &cancellables)
     apiService.$settings
       .sink { [weak self] settings in
@@ -537,7 +538,7 @@ class SystemViewModel: ObservableObject {
   func loadCustomFilterRules() async {
     guard apiService.accessPolicy.canReadRules else {
       customFilterRules = []
-      rulesLoadFailed = false
+      rulesLoadError = nil
       return
     }
     guard !isLoadingRules else { return }
@@ -549,7 +550,7 @@ class SystemViewModel: ObservableObject {
       let rules = try await apiService.fetchCustomFilterRules()
       guard apiService.isValid, apiService.accessPolicy.canReadRules, !Task.isCancelled else { return }
       customFilterRules = rules
-      rulesLoadFailed = false
+      rulesLoadError = nil
       Logger.info("[SystemViewModel] 加载到 \(customFilterRules.count) 个自定义过滤规则")
       // 如果选中的规则 ID 不在列表中，清除选择
       if let selectedHardId = selectedHardFilterRuleId,
@@ -567,7 +568,8 @@ class SystemViewModel: ObservableObject {
     } catch is CancellationError {
       return
     } catch {
-      rulesLoadFailed = true
+      guard apiService.isValid, apiService.accessPolicy.canReadRules, !Task.isCancelled else { return }
+      rulesLoadError = APIError.readFailureText(error, fallback: "加载失败，点击重试")
       Logger.error("[SystemViewModel] 加载自定义过滤规则失败: \(error)")
     }
   }

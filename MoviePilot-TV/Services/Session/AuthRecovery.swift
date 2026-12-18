@@ -49,31 +49,10 @@ final class AuthRecovery {
     }
   }
 
-  private final class Attempt<Value: Sendable> {
-    nonisolated deinit {}
-    let id = UUID()
-    let completion = SharedResult<Value>()
-    let task: Task<Void, Never>
-
-    init(_ perform: @escaping @MainActor (UUID) async throws -> Value) {
-      task = Task { [completion, id] in
-        do {
-          try Task.checkCancellation()
-          let value = try await perform(id)
-          completion.complete(with: .success(value))
-        } catch {
-          completion.complete(with: .failure(error))
-        }
-      }
-    }
-
-    func value() async throws -> Value { try await completion.wait().get() }
-  }
-
   private weak var service: APIService?
-  private var authentication: Attempt<Outcome>?
-  private var checking: (attempt: Attempt<Outcome>, trigger: Trigger)?
-  private var login: Attempt<Token>?
+  private var authentication: SharedAttempt<Outcome>?
+  private var checking: (attempt: SharedAttempt<Outcome>, trigger: Trigger)?
+  private var login: SharedAttempt<Token>?
   private var scheduled: Task<Void, Never>?
   private var bearer = Budget()
   private var supplement = Budget()
@@ -160,7 +139,7 @@ final class AuthRecovery {
     guard let service, service.isValid, let manager = service.sessionManager,
       manager.candidate == nil else { throw CancellationError() }
     let credential = service.session.credentialID
-    let attempt = Attempt<Token> { [self] id in
+    let attempt = SharedAttempt<Token> { [self] id in
       defer {
         if login?.id == id {
           login = nil
@@ -284,7 +263,7 @@ final class AuthRecovery {
       let manager = service.sessionManager else { throw CancellationError() }
     let credential = service.session.credentialID
     let pendingCheck = checking?.attempt
-    func wait(for attempt: Attempt<Outcome>) async throws -> Outcome {
+    func wait(for attempt: SharedAttempt<Outcome>) async throws -> Outcome {
       let outcome = try await attempt.value()
       // 用户探测和已开始的独立补查可以并行，需要账号结论的入口等待两者完成。
       guard trigger.requiresAccountCheck, let pendingCheck, pendingCheck !== attempt,
@@ -322,7 +301,7 @@ final class AuthRecovery {
     // 取走已经到期的定时任务。若传输随后取消，不能按原来的到期时间立即循环。
     if probe, let retry = bearer.retry, retry <= now { bearer.retry = nil }
     if lookup, let retry = supplement.retry, retry <= now { supplement.retry = nil }
-    let attempt = Attempt<Outcome> { [self] id in
+    let attempt = SharedAttempt<Outcome> { [self] id in
       defer {
         if authentication?.id == id || checking?.attempt.id == id {
           if authentication?.id == id { authentication = nil }

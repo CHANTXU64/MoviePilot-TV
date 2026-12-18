@@ -24,7 +24,8 @@ class TransferHistoryViewModel: ObservableObject {
   @Published var isLoadingMore: Bool = false
   @Published private(set) var isDeleting = false
   @Published private(set) var isValidatingMutation = false
-  @Published var errorMessage: String?  // TODO
+  @Published var errorMessage: String?
+  @Published private(set) var listLoadError: String?
   @Published var mutationRetryMessage: String?
   @Published var isSelectionMode: Bool = false
   @Published var selectedIds: Set<Int> = []
@@ -123,6 +124,10 @@ class TransferHistoryViewModel: ObservableObject {
   private func syncWithPaginator() {
     cancellables.forEach { $0.cancel() }
     cancellables.removeAll()
+    paginator.$lastError
+      .map { error in error.map { APIError.readFailureText($0, fallback: "请稍后重试") } }
+      .sink { [weak self] in self?.listLoadError = $0 }
+      .store(in: &cancellables)
     paginator.$items
       .sink { [weak self] newItems in
         guard let self else { return }
@@ -229,6 +234,7 @@ class TransferHistoryViewModel: ObservableObject {
 
   private func clearForRestrictedUser() {
     paginator.cancel()
+    listLoadError = nil
     storageDict = [:]
     paginatorItems = []
     resetDynamicState(clearDeletedIds: true)
@@ -632,6 +638,9 @@ class TransferHistoryViewModel: ObservableObject {
         return
       }
 
+      // 首屏失败后，轮询也能确认列表确实为空。
+      guard !Task.isCancelled else { return }
+      if items.isEmpty, listLoadError != nil { listLoadError = nil }
       if !allNewItems.isEmpty {
         guard pollGeneration == queryGeneration,
           apiService.isSessionUnchanged(from: sessionSnapshot)
@@ -872,8 +881,8 @@ class TransferHistoryViewModel: ObservableObject {
       fallback = "AI 整理失败"
     }
     let feedback = APIError.failureText(error, fallback: fallback)
-    if case APIError.httpStatus(_, let reason?, _) = error, feedback != fallback {
-      return reason + "。" + feedback
+    if case APIError.httpStatus = error, feedback != fallback {
+      return APIError.serverReasonPrefix(error) + feedback
     }
     return feedback
   }

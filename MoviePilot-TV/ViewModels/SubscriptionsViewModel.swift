@@ -12,7 +12,8 @@ class SubscriptionsViewModel: ObservableObject {
   /// 电视剧订阅列表
   @Published var tvSubscriptions: [Subscribe] = []
   /// 订阅加载失败标记（成功空视为有效结果；失败保留旧数组并置位）
-  @Published var subscriptionsLoadFailed = false
+  @Published private(set) var subscriptionsLoadError: String?
+  var subscriptionsLoadFailed: Bool { subscriptionsLoadError != nil }
   /// 这个页面的首轮加载还没跑完。只在页面第一次加载时为 true：再次进入页面时在后台刷新，
   /// 保留已显示的内容（包括空态和失败提示），不再整页转圈。
   @Published private(set) var isLoading = true
@@ -59,7 +60,7 @@ class SubscriptionsViewModel: ObservableObject {
     guard apiService.accessPolicy.canViewSubscriptions else {
       if !movieSubscriptions.isEmpty { movieSubscriptions = [] }
       if !tvSubscriptions.isEmpty { tvSubscriptions = [] }
-      subscriptionsLoadFailed = false
+      subscriptionsLoadError = nil
       return true
     }
     do {
@@ -78,14 +79,14 @@ class SubscriptionsViewModel: ObservableObject {
       if self.tvSubscriptions != newTVs {
         self.tvSubscriptions = newTVs
       }
-      subscriptionsLoadFailed = false
+      subscriptionsLoadError = nil
       return true
     } catch is CancellationError {
       Logger.debug("加载订阅被取消")
       return false
     } catch {
       Logger.error("加载订阅失败: \(error)")
-      subscriptionsLoadFailed = true
+      subscriptionsLoadError = APIError.readFailureText(error, fallback: "订阅加载失败，请重试")
       return false
     }
   }

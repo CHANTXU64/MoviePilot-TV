@@ -344,12 +344,12 @@ struct SubscribeSeasonContentView: View {
   private var status: some View {
     if viewModel.showsLoadingState {
       FirstLoadIndicator()
-    } else if viewModel.hasSeasonLoadError {
+    } else if let message = viewModel.seasonLoadError {
       VStack(spacing: 16) {
         Image(systemName: AppSymbol.warning)
           .font(.system(size: 48))
           .foregroundColor(.secondary)
-        Text("分季信息加载失败")
+        Text(message)
           .foregroundColor(.secondary)
         Button {
           Task { await viewModel.retryLoadData() }

@@ -149,12 +149,12 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(viewModel.availableSites.map(\.id), [1])
     viewModel.defaultSearchSites = [1]
 
-    SiteListURLProtocol.loadError = URLError(.badServerResponse)
+    SiteListURLProtocol.loadError = URLError(.notConnectedToInternet)
     await viewModel.loadSites()
 
     XCTAssertEqual(viewModel.availableSites.map(\.id), [1])
     XCTAssertEqual(viewModel.defaultSearchSites, [1])
-    XCTAssertNotNil(viewModel.siteLoadError)
+    XCTAssertEqual(viewModel.siteLoadError, "网络连接不可用，请检查网络")
   }
 
   func testSystemViewModelPreferenceWriteBeforeSiteLoadKeepsSelection() {

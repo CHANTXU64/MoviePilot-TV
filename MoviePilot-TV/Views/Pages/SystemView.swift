@@ -616,11 +616,11 @@ struct SystemView: View {
             if viewModel.isLoadingRules {
               row("规则状态", value: "正在加载…")
                 .foregroundStyle(.secondary)
-            } else if viewModel.rulesLoadFailed {
+            } else if let reason = viewModel.rulesLoadError {
               Button {
                 Task { await viewModel.loadCustomFilterRules() }
               } label: {
-                row("规则状态", value: "加载失败，点击重试")
+                row("规则状态", value: reason)
                   .foregroundStyle(.secondary)
               }
             } else if viewModel.customFilterRules.isEmpty {
@@ -989,7 +989,7 @@ struct SystemView: View {
 
   private var recommendationPage: some View {
     section(nil) {
-      catalogStatusRow("货架列表", state: recommendViewModel.sourceCatalogState) {
+      catalogStatusRow("货架列表", state: recommendViewModel.sourceCatalogState, reason: recommendViewModel.sourceCatalogError) {
         recommendViewModel.restartEditingSession()
       }
       orderingToggle(focus: .recommendationOrdering)
@@ -1020,7 +1020,7 @@ struct SystemView: View {
 
   private var exploreContentPage: some View {
     section(nil) {
-      catalogStatusRow("来源列表", state: exploreContentSources.sourceCatalogState) {
+      catalogStatusRow("来源列表", state: exploreContentSources.sourceCatalogState, reason: exploreContentSources.sourceCatalogError) {
         exploreContentSources.restartEditingSession()
       }
       orderingToggle(focus: .exploreContentOrdering)
@@ -1055,7 +1055,7 @@ struct SystemView: View {
   /// 目录加载中/失败的状态行；失败时可按，换会话编号交给页面任务重新请求。
   @ViewBuilder
   private func catalogStatusRow(
-    _ title: String, state: SourceCatalogState, retry: @escaping () -> Void
+    _ title: String, state: SourceCatalogState, reason: String?, retry: @escaping () -> Void
   ) -> some View {
     switch state {
     case .loading:
@@ -1063,7 +1063,7 @@ struct SystemView: View {
         .foregroundStyle(.secondary)
     case .failed:
       Button(action: retry) {
-        row(title, value: "加载失败，点击重试")
+        row(title, value: reason ?? "加载失败，点击重试")
           .foregroundStyle(.secondary)
       }
       .disabled(movingContentID != nil)

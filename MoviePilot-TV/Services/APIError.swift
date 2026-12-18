@@ -240,15 +240,39 @@ extension APIError {
 
   /// 读取或核对失败的提示。临时失败按原因说明，其余用调用方的说法。
   static func readFailureText(_ error: Error?, fallback: String, prefix: String = "") -> String {
-    if let text = sharedFailureText(error) { return prefix + text }
+    guard let text = readFailureReason(error) else { return fallback }
+    return prefix + text
+  }
+
+  static func readFailureText(_ error: Error) -> String {
+    readFailureReason(error) ?? error.localizedDescription
+  }
+
+  /// 列表和多步加载可以在原因之外保留「仍显示旧数据」等页面说明。
+  static func readFailureReason(_ error: Error?, retry: String = "请稍后再试") -> String? {
+    // 核对失败若已明确阻止本次写入，仍须保留 VerificationFailure 的未执行提示。
+    if let text = sharedFailureText(error) { return text }
     let cause = (error as? AuthenticationRecoveryFailure)?.underlying ?? error
-    switch (cause as? APIError)?.temporaryFailure {
-    case .timeout: return prefix + "服务器暂时没有响应，请稍后再试"
-    case .offline: return prefix + "网络连接不可用，请检查网络"
-    case .server: return prefix + "服务器暂时不可用，请稍后再试"
-    case .throttled: return prefix + "请求过于频繁，请稍后再试"
-    case nil: return fallback
+    let reason = (cause as? APIError)?.temporaryFailure
+      ?? (cause as? URLError).flatMap { APIError.networkError($0).temporaryFailure }
+    switch reason {
+    case .timeout: return "服务器暂时没有响应，" + retry
+    case .offline: return "网络连接不可用，请检查网络"
+    case .server: return "服务器暂时不可用，" + retry
+    case .throttled: return "请求过于频繁，" + retry
+    case nil: return nil
     }
+  }
+
+  /// 在后续操作指引之前保留服务端给出的原因，不拼接传输层的技术描述。
+  static func serverReasonPrefix(_ error: Error) -> String {
+    let message: String? = switch error {
+    case APIError.serverMessage(let message), APIError.httpStatus(_, let message?, _): message
+    default: nil
+    }
+    guard var reason = trimmedNonEmpty([message]) else { return "" }
+    if let last = reason.last, !"。！？.!?".contains(last) { reason += "。" }
+    return reason
   }
 
   static let unconfirmedWriteText = "操作结果暂时无法确认，请刷新后检查"

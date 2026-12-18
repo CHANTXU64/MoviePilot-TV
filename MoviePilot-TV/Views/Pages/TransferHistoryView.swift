@@ -70,6 +70,10 @@ struct TransferHistoryView: View {
         EmptyView()
       } else if viewModel.isFirstLoading {
         FirstLoadIndicator(minHeight: nil).padding()
+      } else if viewModel.items.isEmpty, let reason = viewModel.listLoadError {
+        EmptyDataView(
+          title: "未能加载整理历史", description: reason,
+          actionTitle: "重试", action: { Task { await viewModel.refresh() } })
       } else if viewModel.items.isEmpty {
         EmptyDataView(title: "没有数据")
       } else {

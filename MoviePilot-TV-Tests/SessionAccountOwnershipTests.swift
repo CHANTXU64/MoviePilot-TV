@@ -1665,6 +1665,57 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertTrue(manager.current === api)
   }
 
+  func testStartupDoesNotWaitForOldBaseSettingsWhenRenewalFails() async throws {
+    let manager = try await login()
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    await stub.respond("/user/current", status: 401, headers: ["WWW-Authenticate": "Bearer"])
+    await stub.setLoginFailure(statusCode: 503)
+    await stub.setHoldLoginResponses(true)
+    await stub.holdNext("/system/global")
+    let finished = expectation(description: "换票失败后不再等旧凭据的基础设置")
+    let startup = Task {
+      await api.refreshCurrentUserForStartup()
+      finished.fulfill()
+    }
+    await stub.waitForRequest(path: "/api/v1/system/global", count: 2)
+    await stub.waitForRequest(path: "/api/v1/login/access-token", count: 2)
+    await stub.releaseLoginResponses()
+    await fulfillment(of: [finished], timeout: 1)
+    await stub.resumeHeld()
+    await startup.value
+    XCTAssertTrue(api.session.ownership.credentialRejected == true)
+    XCTAssertNil(api.backendVersion.confirmed)
+  }
+
+  func testCancellingSettingsCallerPreservesSharedReadAndVerifiedVersion() async throws {
+    let manager = try await login()
+    let api = manager.current
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.3.6"}"#)
+    await stub.respond("/system/global/user", json: "{}")
+    await stub.holdNext("/system/global")
+    let cancelled = expectation(description: "离开的调用方立即停止等待")
+    let first = Task {
+      do { _ = try await api.fetchSettings(); XCTFail() }
+      catch is CancellationError { cancelled.fulfill() }
+      catch { XCTFail("\(error)") }
+    }
+    await stub.waitForRequest(path: "/api/v1/system/global", count: 2)
+    first.cancel()
+    await fulfillment(of: [cancelled], timeout: 1)
+    XCTAssertEqual(api.backendVersion, BackendVersion("v3.3.5"))
+    let second = Task { try await api.fetchSettings() }
+    let deadline = ContinuousClock.now + .seconds(2)
+    while api.baseSettingsWaiters == 0, ContinuousClock.now < deadline { await Task.yield() }
+    XCTAssertEqual(api.baseSettingsWaiters, 1)
+    await stub.resumeHeld()
+    await first.value
+    let settings = try await second.value
+    XCTAssertEqual(settings.BACKEND_VERSION, "v3.3.6")
+    let requests = await count("/system/global")
+    XCTAssertEqual(requests, 2, "初次登录以外只读一次")
+  }
+
   func testConcurrentUserAndBackground401ShareLoginThroughVersionCommitAndCallerCanLeave() async throws {
     let manager = try await login()
     let api = manager.current
@@ -4746,6 +4797,45 @@ extension SessionAccountOwnershipTests {
     XCTAssertEqual(probes, after + 1)
     XCTAssertEqual(finalLookups, lookups + 1)
     XCTAssertEqual(searches, 0)
+  }
+
+  func testIdleProbeRedirectStopsWriteUntilConfigurationRecovers() async throws {
+    let manager = try await login()
+    let api = manager.current
+    api.authRecovery.nowForTesting = { Date().addingTimeInterval(601) }
+    await stub.respond("/user/current", status: 303)
+    do {
+      _ = try await api.deleteSubscription(id: 12)
+      XCTFail("配置异常时不应发出删除")
+    } catch {
+      XCTAssertEqual(APIError.WriteFailure(error), .notSent)
+      XCTAssertTrue(APIError.failureText(error, fallback: "").contains("跳转"))
+    }
+    let blocked = await count("/subscribe/12")
+    XCTAssertEqual(blocked, 0)
+    XCTAssertTrue(api.session.canMaintainAccount)
+    await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","is_superuser":false,"permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#)
+    _ = try await api.deleteSubscription(id: 12)
+    let sent = await count("/subscribe/12")
+    XCTAssertEqual(sent, 1)
+  }
+
+  func testCompatibleEmptyDownloadReceiptCountsAsActivityOnlyForThoseActions() async throws {
+    let manager = try await login()
+    let api = manager.current
+    var now = Date()
+    api.authRecovery.nowForTesting = { now }
+    api.authRecovery.noteAuthenticated()
+    now += 590
+    await stub.respond("/download/stop/123", json: "")
+    let action = try await api.stopDownload(clientName: "A", hash: "123")
+    XCTAssertTrue(action.success)
+    now += 11
+    XCTAssertFalse(api.authRecovery.isIdle)
+    now += 590
+    await stub.respond("/dashboard/storage", json: "")
+    _ = try? await api.fetchStorage()
+    XCTAssertTrue(api.authRecovery.isIdle)
   }
 
   func testUserChallengeResumesBlockedProbeWithoutReplayingWrite() async throws {

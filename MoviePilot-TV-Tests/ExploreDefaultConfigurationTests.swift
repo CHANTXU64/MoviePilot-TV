@@ -352,6 +352,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     XCTAssertTrue(browse.availableSources.contains { $0.id == "custom:plug" })
     XCTAssertNil(browse.paginator)
     XCTAssertEqual(browse.sourceCatalogState, .failed, "页面据此显示失败与重试，而不是一直转圈")
+    XCTAssertEqual(browse.sourceCatalogError, "服务器暂时不可用，请稍后再试")
   }
 
   private func pluginMediaRequests() -> [URLRequest] {

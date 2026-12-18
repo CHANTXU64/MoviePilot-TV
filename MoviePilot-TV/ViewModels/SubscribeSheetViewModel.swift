@@ -28,7 +28,7 @@ class SubscribeSheetViewModel: ObservableObject {
   @Published var downloaders: [DownloaderConf] = []
   @Published var directories: [TransferDirectoryConf] = []
   private enum RuleGroupOptions {
-    case idle, pendingVersion, loading, ready([FilterRuleGroup]), failed
+    case idle, pendingVersion, loading, ready([FilterRuleGroup]), failed(String?)
   }
   @Published private var ruleGroupOptions: RuleGroupOptions = .idle
   private(set) var filterGroupTask: Task<Void, Never>?
@@ -53,8 +53,8 @@ class SubscribeSheetViewModel: ObservableObject {
     if case .pendingVersion = ruleGroupOptions {
       return "服务器版本待核实，暂时无法选择优先级规则组，已保留原设置。"
     }
-    guard canRetryFilterGroups else { return nil }
-    return "优先级规则组加载失败，已保留原设置。其他设置仍可保存。"
+    guard case .failed(let reason) = ruleGroupOptions else { return nil }
+    return "优先级规则组加载失败，已保留原设置。其他设置仍可保存。" + (reason ?? "")
   }
   @Published var episodeGroups: [EpisodeGroup] = []
   @Published var isLoading = false
@@ -304,6 +304,9 @@ class SubscribeSheetViewModel: ObservableObject {
         canRetryLoad = subscribe.id == nil || currentCreatedSubscriptionReceipt() != nil
         let fallback = canRetryLoad ? "订阅准备失败，请重试。" : "订阅没有准备完成，请关闭后重新打开。"
         if let write = error as? PreparationWriteFailure {
+          if createdSubscriptionReceipt == nil, APIError.WriteFailure(write.cause) == .unknown {
+            canRetryLoad = false
+          }
           loadErrorMessage = APIError.failureText(write.cause, fallback: fallback)
         } else {
           loadErrorMessage = APIError.readFailureText(error, fallback: fallback)
@@ -397,7 +400,7 @@ class SubscribeSheetViewModel: ObservableObject {
         }
         // 允许单独重试，避免用户为了重新加载而关闭面板，触发新建订阅的回滚。
         Logger.warning("订阅面板的优先级规则组加载失败")
-        ruleGroupOptions = .failed
+        ruleGroupOptions = .failed(APIError.readFailureReason(error))
       }
     }
   }
@@ -489,14 +492,13 @@ class SubscribeSheetViewModel: ObservableObject {
         let origin = apiService.subscriptionOrigin
         var requested = subscribe
         let creator = apiService.currentUserName
-        guard let credential = origin.verifiedCredential, let profileKey = apiService.profileKey,
-          let newId = try await preparationWrite({
-            try await apiService.addSubscription(request: requested.addRequest, subscribe: requested)
-          })
-        else {
+        guard let credential = origin.verifiedCredential, let profileKey = apiService.profileKey else {
           canRetryLoad = true
           loadErrorMessage = "暂时无法创建订阅，请重试。"
           return false
+        }
+        let newId = try await preparationWrite {
+          try await apiService.addSubscription(request: requested.addRequest)
         }
         guard canPublishLoadResult(from: sessionSnapshot) else {
           clearLoadedOptions()

@@ -164,7 +164,7 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
       return
     } catch {
       guard state != .closed, isSessionValid, !Task.isCancelled else { return }
-      directoryError = error.localizedDescription
+      directoryError = APIError.readFailureText(error)
     }
   }
 
@@ -239,22 +239,11 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
     if case APIError.untrustedRedirect = error { return error.localizedDescription }
     switch APIError.WriteFailure(error) {
     case .unknown:
-      return serverReason(error) + "字幕下载结果暂时无法确认，请检查保存结果后再重试。"
+      return APIError.serverReasonPrefix(error) + "字幕下载结果暂时无法确认，请检查保存结果后再重试。"
     case .businessFailure:
-      return serverReason(error) + "可能已保存部分字幕，请检查保存结果后再重试。"
+      return APIError.serverReasonPrefix(error) + "可能已保存部分字幕，请检查保存结果后再重试。"
     case .notSent, .rejected:
       return APIError.failureText(error, fallback: error.localizedDescription)
     }
-  }
-
-  /// 只保留服务器给的原因。传输层描述对用户没有帮助。
-  private static func serverReason(_ error: Error) -> String {
-    let message: String? = switch error {
-    case APIError.serverMessage(let message), APIError.httpStatus(_, let message?, _): message
-    default: nil
-    }
-    guard var reason = trimmedNonEmpty([message]) else { return "" }
-    if let last = reason.last, !"。！？.!?".contains(last) { reason += "。" }
-    return reason
   }
 }

@@ -54,6 +54,7 @@ class RecommendViewModel: ObservableObject {
   @Published private(set) var shelfOrder: [String] = []
   /// 推荐货架目录的加载状态；设置页据此提示失败并原地重试。
   @Published private(set) var sourceCatalogState: SourceCatalogState = .idle
+  private(set) var sourceCatalogError: String?
   /// 设置页每次进入换一个会话编号，驱动 `.task(id:)` 重新拉目录。
   @Published private(set) var editingSessionID = 0
 
@@ -284,6 +285,7 @@ class RecommendViewModel: ObservableObject {
       guard !Task.isCancelled else { return }
       // 保留最近成功快照，设置页据此提示失败并提供原地重试。
       Logger.error("动态推荐来源加载失败: \(error)")
+      sourceCatalogError = APIError.readFailureReason(error)
       sourceCatalogState = .failed
     }
     shelves = Self.mergedShelves(extras: extraSourceSnapshot)

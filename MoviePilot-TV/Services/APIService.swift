@@ -336,7 +336,10 @@ class APIService: ObservableObject {
   private var startupSettings: Result<GlobalSettings, Error>?
   private var baseSettings: GlobalSettings?
   private var userSettings: GlobalSettings?
-  private var baseRead: Task<GlobalSettings, Error>?
+  private var baseRead: SharedAttempt<GlobalSettings>?
+  #if TESTING
+    var baseSettingsWaiters: Int { baseRead?.completion.waiterCount ?? 0 }
+  #endif
   private var versionFailure: VerificationFailure?
 
   #if TESTING
@@ -576,7 +579,7 @@ class APIService: ObservableObject {
 
   private func resetVerification() {
     authRecovery.reset()
-    baseRead?.cancel()
+    baseRead?.task.cancel()
     evidence = nil
     startupSettings = nil
     baseRead = nil
@@ -713,6 +716,7 @@ class APIService: ObservableObject {
     requiring requirement: MutationRequirement = .fixed,
     cachedRead: MPCachedRead? = nil,
     preserveRecoveryFailure: Bool = false,
+    acceptsEmptyAction: Bool = false,
     endpoint: () throws -> String
   ) async throws -> Data {
     try await performMPRequest(
@@ -725,7 +729,7 @@ class APIService: ObservableObject {
         lease: lease, requireCurrentLease: true)
       switch outcome {
       case .body(let data):
-        if lease.token != nil, await Self.acceptedBusinessResponse(data) {
+        if lease.token != nil, await Self.acceptedBusinessResponse(data, acceptsEmptyAction: acceptsEmptyAction) {
           authRecovery.businessSucceeded(credential: lease.credentialID)
         }
         try validate(lease, receiving: semantics)
@@ -740,7 +744,8 @@ class APIService: ObservableObject {
 
   /// 只核对 JSON 结构和业务成功标记。列表不构造元素，避免在主线程解析大响应。
   @concurrent
-  private nonisolated static func acceptedBusinessResponse(_ data: Data) async -> Bool {
+  private nonisolated static func acceptedBusinessResponse(_ data: Data, acceptsEmptyAction: Bool) async -> Bool {
+    if data.isEmpty { return acceptsEmptyAction }
     struct Receipt: Decodable {
       let accepted: Bool
 
@@ -1294,6 +1299,8 @@ class APIService: ObservableObject {
       let started = settingsAttempt
       do {
         basic = try await loadBaseSettings(using: lease)
+      } catch is CancellationError {
+        throw CancellationError()
       } catch {
         guard isValid, lease.runtime === runtime, settingsAttempt == started else { throw CancellationError() }
         try sessionManager?.acceptBaseSettings(nil, from: self, credential: lease.credentialID,
@@ -2294,14 +2301,19 @@ class APIService: ObservableObject {
     return try await decodeOrUnwrap([EpisodeTrialTransferJob].self, from: data)
   }
 
+  /// 仅这组沿用空响应成功约定的下载操作，允许零字节回执更新认证时间。
+  private func downloadAction(endpoint: String, method: String) async throws -> (success: Bool, message: String?) {
+    let data = try await bearerRequest(semantics: .mutation(method: method), acceptsEmptyAction: true) { endpoint }
+    return try decodeActionResponseSync(from: data)
+  }
+
   /// 马上运行 MoviePilot 的「下载文件整理」服务（平时每 5 分钟一次），仅管理员。
   /// - 对应前端: MoviePilot-Frontend/src/views/system/ServiceView.vue（服务列表里的执行按钮）
   /// - MoviePilot 扫一遍下载器、把下完还没整理的任务放进整理队列才回复，整理在后台进行；
   ///   这个服务正在运行时这次跳过，照样回复成功。
   func runDownloadTransfer() async throws -> (success: Bool, message: String?) {
     let endpoint = try buildEndpoint(path: "/system/runscheduler", params: ["jobid": "transfer"])
-    let data = try await bearerRequest(endpoint: endpoint, semantics: .mutation(method: "GET"))
-    return try decodeActionResponseSync(from: data)
+    return try await downloadAction(endpoint: endpoint, method: "GET")
   }
 
   /// 暂停下载任务
@@ -2311,8 +2323,7 @@ class APIService: ObservableObject {
     success: Bool, message: String?
   ) {
     let endpoint = try buildEndpoint(path: "/download/stop/\(hash)", params: ["name": clientName])
-    let data = try await bearerRequest(endpoint: endpoint, semantics: .mutation(method: "GET"))
-    return try decodeActionResponseSync(from: data)
+    return try await downloadAction(endpoint: endpoint, method: "GET")
   }
 
   /// 继续下载任务
@@ -2322,8 +2333,7 @@ class APIService: ObservableObject {
     success: Bool, message: String?
   ) {
     let endpoint = try buildEndpoint(path: "/download/start/\(hash)", params: ["name": clientName])
-    let data = try await bearerRequest(endpoint: endpoint, semantics: .mutation(method: "GET"))
-    return try decodeActionResponseSync(from: data)
+    return try await downloadAction(endpoint: endpoint, method: "GET")
   }
 
   /// 删除下载任务
@@ -2336,8 +2346,7 @@ class APIService: ObservableObject {
       path: "/download/\(hash)",
       params: ["name": clientName]
     )
-    let data = try await bearerRequest(endpoint: endpoint, semantics: .mutation(method: "DELETE"))
-    return try decodeActionResponseSync(from: data)
+    return try await downloadAction(endpoint: endpoint, method: "DELETE")
   }
 
   // MARK: - Transfer History
@@ -3728,25 +3737,31 @@ class APIService: ObservableObject {
   /// - 应用场景: 在媒体卡片或详情页点击“订阅”图标进行快速订阅。
   ///   - **订阅电影时**: 直接调用此 API，请求中的 `season` 参数为 null。
   ///   - **订阅电视剧分季时**: 会先弹出 `SubscribeSeasonDialog.vue` 分季选择框。用户确认后，前端遍历所选的每一季，并为每一季都单独调用一次此 API，每次传入对应的 `season` 编号。
-  /// - 备注：Subscribe 参数用于更新订阅状态缓存
-  func addSubscription(
-    request: SubscribeRequest,
-    subscribe: Subscribe
-  ) async throws -> Int? {
-    let body = try JSONEncoder().encode(request)
-    let data = try await makeSubscriptionMutation(endpoint: "/subscribe/", method: "POST", body: body)
+  func addSubscription(request: SubscribeRequest) async throws -> Int {
+    try await createSubscription(
+      endpoint: "/subscribe/", body: JSONEncoder().encode(request), requiring: .fixed, action: "新增订阅")
+  }
 
-    struct SubscribeAddResp: Decodable {
-      let id: Int?
-    }
-
-    let response = try JSONDecoder().decode(ApiResponse<SubscribeAddResp>.self, from: data)
-    try requireSuccess(response.success, message: response.localizedMessage ?? "新增订阅失败")
-    if let id = response.data?.id {
-      invalidateSubscriptionCaches()
+  /// 创建和复用都要拿到明确的正 ID 才能继续读回、暂停或编辑。回执不完整时由写入入口通知列表核对。
+  private func createSubscription(
+    endpoint: String, body: Data, requiring requirement: MutationRequirement, action: String
+  ) async throws -> Int {
+    struct Receipt: Decodable { let id: Int? }
+    let id = try await makeSubscriptionMutation(
+      endpoint: endpoint, method: "POST", body: body, requiring: requirement
+    ) { data in
+      let response: ApiResponse<Receipt>
+      do {
+        response = try JSONDecoder().decode(ApiResponse<Receipt>.self, from: data)
+      } catch {
+        throw APIError.decodingError(error)
+      }
+      try requireSuccess(response.success, message: response.localizedMessage ?? action + "失败")
+      guard let id = response.data?.id, id > 0 else { throw APIError.invalidResponse(action + "响应缺少 ID") }
       return id
     }
-    return nil
+    invalidateSubscriptionCaches()
+    return id
   }
 
   func createEpisodeTrialSubscription(
@@ -3868,27 +3883,8 @@ class APIService: ObservableObject {
   /// - 对应前端: MoviePilot-Frontend/src/components/dialog/ForkSubscribeDialog.vue (doFork)
   /// - 应用场景: 在"订阅分享"中，点击"复用"按钮，基于分享的配置创建一个新的个人订阅。
   func forkSubscription(share: SubscribeShare) async throws -> Int {
-    let body = try JSONEncoder().encode(share)
-    let data = try await makeSubscriptionMutation(
-      endpoint: "/subscribe/fork", method: "POST", body: body, requiring: .fork)
-    struct ForkResponse: Decodable {
-      let id: Int?
-    }
-    let response: ApiResponse<ForkResponse>
-    do {
-      response = try JSONDecoder().decode(ApiResponse<ForkResponse>.self, from: data)
-    } catch {
-      throw APIError.decodingError(error)
-    }
-    // 与 Web 端 ForkSubscribeDialog（`if (result.success)`）保持一致：成功必须是显式
-    // `success == true` 且携带正 ID。缺/空 success 一律失败关闭，避免把含糊的 2xx
-    // 当成已创建的订阅继续走 GET→编辑器链。
-    try requireSuccess(response.success, message: response.localizedMessage ?? "复用订阅失败")
-    guard let id = response.data?.id, id > 0 else {
-      throw APIError.invalidResponse("复用订阅响应缺少 ID")
-    }
-    invalidateSubscriptionCaches()
-    return id
+    try await createSubscription(
+      endpoint: "/subscribe/fork", body: JSONEncoder().encode(share), requiring: .fork, action: "复用订阅")
   }
 
   /// 暂停或恢复订阅状态
@@ -4463,14 +4459,17 @@ extension APIService {
 
   private func loadBaseSettings(using lease: APIServiceSessionLease) async throws -> GlobalSettings {
     guard isValid, runtime === lease.runtime else { throw CancellationError() }
-    if let baseRead { return try await baseRead.value }
+    try Task.checkCancellation()
+    if let baseRead { return try await baseRead.value() }
     if backendVersion.confirmed == nil, !authRecovery.canReadBaseSettings {
       throw VerificationThrottled()
     }
-    let task = Task { try await readBaseSettings(baseURL: lease.baseURL) }
-    baseRead = task
-    defer { if baseRead == task { baseRead = nil } }
-    return try await task.value
+    let attempt = SharedAttempt<GlobalSettings> { [self] id in
+      defer { if baseRead?.id == id { baseRead = nil } }
+      return try await readBaseSettings(baseURL: lease.baseURL)
+    }
+    baseRead = attempt
+    return try await attempt.value()
   }
 
   /// 本地仍在冷却，没有发出新的 HTTP 请求。
@@ -4680,8 +4679,9 @@ extension APIService {
           do {
             try await authRecovery.run(.write)
           } catch {
-            // 探测临时失败不拦写入。只有换票没成功时才停下。
-            if session.ownership.credentialRejected == true || error is CancellationError || !isValid {
+            // 临时探测失败不拦写入。明确的跳转配置错误应在发送前报告。
+            if session.ownership.credentialRejected == true || error is CancellationError || !isValid
+              || (error as? APIError)?.configurationFailure != nil {
               throw try renewalFailureBeforeSending(error)
             }
           }

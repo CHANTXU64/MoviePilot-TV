@@ -548,7 +548,7 @@ extension SystemSessionBehaviorTests {
     search.query = "sample"
     await search.autoSearch()
     try await waitUntil { !search.isLoading }
-    XCTAssertEqual(search.resourceErrorMessage, "暂时不可用")
+    XCTAssertEqual(search.resourceErrorMessage, "服务器暂时不可用，请稍后再试")
 
     await stub.waitForRequest(path: "/api/v1/user/current", count: 2)
     await stub.setCurrentUserFailure(statusCode: nil)

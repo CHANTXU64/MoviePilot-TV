@@ -215,6 +215,13 @@ class SearchViewModel: ObservableObject {
 
   // MARK: - Paginator 实例
 
+  var emptySearchMessage: String {
+    let errors = [moviePaginator?.lastError, tvPaginator?.lastError, collectionPaginator?.lastError,
+      personPaginator?.lastError, subscriptionSharePaginator?.lastError].compactMap { $0 }
+    if errors.isEmpty { return "未找到相关结果" }
+    return errors.compactMap { APIError.readFailureReason($0) }.first ?? "搜索失败，请稍后重试。"
+  }
+
   /// 电影搜索分页器（由 SharedMediaFetcher 代理）
   @Published private(set) var moviePaginator: Paginator<MediaInfo>?
   /// 电视剧搜索分页器（由 SharedMediaFetcher 代理）
@@ -657,7 +664,7 @@ class SearchViewModel: ObservableObject {
             sessionSnapshot: sessionSnapshot,
             searchType: currentSearchType)
           else { return }
-          self.resourceErrorMessage = failure.localizedDescription
+          self.resourceErrorMessage = APIError.readFailureText(failure)
         } catch {
           Logger.error("Stream Search error: \(error)")
           guard canPublishSearchResult(
@@ -667,7 +674,7 @@ class SearchViewModel: ObservableObject {
           else { return }
 
           guard SearchRunGate.allowsFallback(after: error) else {
-            self.resourceErrorMessage = error.localizedDescription
+            self.resourceErrorMessage = APIError.readFailureText(error)
             return
           }
           do {
@@ -711,7 +718,7 @@ class SearchViewModel: ObservableObject {
               sessionSnapshot: sessionSnapshot,
               searchType: currentSearchType)
             else { return }
-            self.resourceErrorMessage = error.localizedDescription
+            self.resourceErrorMessage = APIError.readFailureText(error)
           }
           guard canPublishSearchResult(
             generation: currentSearchGeneration,

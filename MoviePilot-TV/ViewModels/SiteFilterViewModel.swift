@@ -69,7 +69,7 @@ class SiteFilterViewModel: ObservableObject {
       }
     } catch {
       guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return }
-      siteLoadError = "站点加载失败，请重试。"
+      siteLoadError = APIError.readFailureText(error, fallback: "站点加载失败，请重试。")
       Logger.error("Failed to load sites: \(error)")
     }
   }

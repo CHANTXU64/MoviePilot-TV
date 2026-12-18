@@ -171,7 +171,7 @@ final class HomeViewModelMediaServerSnapshotTests: XCTestCase {
     HomeMediaServerSnapshotURLProtocol.stub.setLatestResult(server: "emby", .httpStatus500)
     HomeMediaServerSnapshotURLProtocol.stub.setLatestResult(server: "plex", .cancelled)
     await viewModel.refreshData()
-    XCTAssertEqual(viewModel.latestFailures, ["emby": .other])
+    XCTAssertEqual(viewModel.latestFailures, ["emby": .read("服务器暂时不可用，请稍后再试")])
     XCTAssertTrue(viewModel.latestLoadFailed)
 
     HomeMediaServerSnapshotURLProtocol.stub.setLatestResult(server: "emby", .success(["Emby New"]))
@@ -192,7 +192,8 @@ final class HomeViewModelMediaServerSnapshotTests: XCTestCase {
     await viewModel.refreshData()
 
     XCTAssertEqual(viewModel.latestMedia.map(\.title), ["Emby Latest"])
-    XCTAssertEqual(viewModel.latestFailures, ["emby": .other, "plex": .other])
+    let reason = HomeViewModel.RowFailure.read("服务器暂时不可用，请稍后再试")
+    XCTAssertEqual(viewModel.latestFailures, ["emby": reason, "plex": reason])
 
     HomeMediaServerSnapshotURLProtocol.stub.setMediaServersResult(.success)
     await viewModel.refreshData()
@@ -220,6 +221,7 @@ final class HomeViewModelMediaServerSnapshotTests: XCTestCase {
     HomeMediaServerSnapshotURLProtocol.stub.setSubscribeResult(.httpStatus500)
     await viewModel.refreshSubscriptions(forceRefresh: true)
     XCTAssertTrue(viewModel.subscriptionsLoadFailed)
+    XCTAssertEqual(viewModel.subscriptionsLoadError, "服务器暂时不可用，请稍后再试")
 
     HomeMediaServerSnapshotURLProtocol.stub.setSubscribeResult(.success)
     await viewModel.refreshSubscriptions(forceRefresh: true)

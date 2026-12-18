@@ -73,7 +73,7 @@ final class EpisodeTrialRuleViewModel: ObservableObject {
     } catch {
       guard apiService.isSessionUnchanged(from: session) else { return }
       Logger.error("加载试看规则选项失败: \(error)")
-      loadErrorMessage = "试看订阅规则的选项没有加载完整，请重试。"
+      loadErrorMessage = APIError.readFailureText(error, fallback: "试看订阅规则的选项没有加载完整，请重试。")
     }
   }
 

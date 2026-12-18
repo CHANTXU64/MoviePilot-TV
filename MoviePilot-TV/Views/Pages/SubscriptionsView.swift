@@ -31,9 +31,9 @@ struct SubscriptionsView: View {
             emptyState
           } else {
             // 刷新失败：保留旧列表并提示（成功空不算失败）
-            if viewModel.subscriptionsLoadFailed {
+            if let error = viewModel.subscriptionsLoadError {
               HStack {
-                Text("订阅加载失败，当前显示的是旧数据")
+                Text("当前显示的是旧数据。\(error)")
                   .font(.body)
                   .foregroundColor(.secondary)
                 Button("重试") {
@@ -111,8 +111,8 @@ struct SubscriptionsView: View {
   @ViewBuilder
   private var emptyState: some View {
     VStack(spacing: 12) {
-      if viewModel.subscriptionsLoadFailed {
-        Text("订阅加载失败，请重试")
+      if let error = viewModel.subscriptionsLoadError {
+        Text(error)
           .font(.headline)
           .foregroundColor(.secondary)
         Button("重试") {

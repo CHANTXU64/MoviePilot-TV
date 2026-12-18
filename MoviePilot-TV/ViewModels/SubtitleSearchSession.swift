@@ -164,7 +164,7 @@ final class SubtitleSearchSession: ObservableObject, PageImageStackObserver {
   /// 服务端已交付非空最终列表时，后续错误不撤销它；空的最终列表仍按失败处理，允许重试。
   private func finish(_ collector: SubtitleSearchCollector, failure: Error) {
     guard collector.finalApplied, !collector.publishedItems.isEmpty else {
-      state = .failed(failure.localizedDescription)
+      state = .failed(APIError.readFailureText(failure))
       return
     }
     Logger.error("字幕搜索在最终列表后失败: \(failure.localizedDescription)")

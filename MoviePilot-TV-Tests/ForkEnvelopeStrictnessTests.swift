@@ -113,11 +113,18 @@ final class ForkEnvelopeStrictnessTests: XCTestCase {
     share: SubscribeShare,
     envelope: String
   ) async -> (id: Int?, error: Error?) {
+    let updates = NotificationCounter()
+    let observer = NotificationCenter.default.addObserver(
+      forName: .subscriptionDidUpdate, object: nil, queue: nil
+    ) { _ in updates.increment() }
+    defer { NotificationCenter.default.removeObserver(observer) }
     await ForkEnvelopeURLProtocol.stub.setBody(envelope)
     do {
       let id = try await service.forkSubscription(share: share)
+      XCTAssertEqual(updates.count(), 0)
       return (id, nil)
     } catch {
+      XCTAssertEqual(updates.count(), APIError.WriteFailure(error) == .unknown ? 1 : 0, envelope)
       return (nil, error)
     }
   }

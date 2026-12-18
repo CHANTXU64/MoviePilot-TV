@@ -3370,6 +3370,47 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     return (viewModel, service, cleanup)
   }
 
+  func testInvalidCreationReceiptRequiresCheckingListWithoutPausingDeletingOrResending() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SubscribeSheetServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+    configureSubscriber(service)
+    let stub = SubscribeSheetURLProtocol.stub
+    for body in [#"{"success":true}"#, #"{"success":true,"data":{"id":0}}"#,
+      #"{"success":true,"data":{"id":-1}}"#, #"{"data":{"id":800}}"#, "{"] {
+      await stub.reset()
+      await stub.respond(method: "GET", path: "/api/v1/subscribe", json: "[]")
+      await stub.respond(method: "GET", path: "/api/v1/subscribe/media/123480", json: "{}")
+      for path in ["/api/v1/subscribe", "/api/v1/subscribe/"] {
+        await stub.respond(method: "POST", path: path, json: body)
+      }
+      let model = SubscribeSheetViewModel(
+        subscribe: Subscribe(name: "创建待核对", type: "电影", tmdbid: 123480),
+        isNewSubscription: true, apiService: service)
+      let updates = NotificationCounter()
+      let observer = NotificationCenter.default.addObserver(
+        forName: .subscriptionDidUpdate, object: nil, queue: nil
+      ) { _ in updates.increment() }
+      defer { NotificationCenter.default.removeObserver(observer) }
+      let loaded = await model.loadData()
+      XCTAssertFalse(loaded, body)
+      XCTAssertEqual(model.loadErrorMessage, APIError.unconfirmedWriteText, body)
+      XCTAssertTrue(model.mustClose)
+      await model.cancel()
+      XCTAssertEqual(updates.count(), 1)
+      for method in ["POST", "PUT", "DELETE"] {
+        let count = await stub.requestCount(method: method)
+        XCTAssertEqual(count, method == "POST" ? 1 : 0, method)
+      }
+      await stub.respond(method: "GET", path: "/api/v1/subscribe", json: #"[{"id":800,"name":"创建待核对"}]"#)
+      let list = try await service.fetchSubscriptions()
+      XCTAssertEqual(list.first?.id, 800)
+    }
+  }
+
   func testUnconfirmedCreationInvalidatesSubscriptionCacheAndNotifiesWithoutDeleting() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }

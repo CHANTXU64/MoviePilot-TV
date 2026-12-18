@@ -150,7 +150,7 @@ final class ResourceSearchPaginationTests: XCTestCase {
         }
         let failed = try await legacySearch(first + done, version: version, media: media, fallbackSucceeds: false)
         XCTAssertTrue(failed.items.isEmpty)
-        XCTAssertNotNil(failed.error)
+        XCTAssertEqual(failed.error, "服务器暂时不可用，请稍后再试")
       }
     }
   }
@@ -992,6 +992,20 @@ final class ResourceSearchPaginationTests: XCTestCase {
       }
     }
     XCTAssertEqual(PaginationURLProtocol.requests.count, 8, "资源搜索错误不能自动重连")
+  }
+
+  func testPagedSearchUsesReadFeedbackForFailedStreamOpen() async throws {
+    for (code, message) in [(408, "服务器暂时没有响应，请稍后再试"), (429, "请求过于频繁，请稍后再试"),
+      (503, "服务器暂时不可用，请稍后再试")] {
+      PaginationURLProtocol.reset()
+      let api = try service()
+      PaginationURLProtocol.enqueue(source: nil, page: 0, body: "{}", status: code)
+      let session = ResourceSearchSession(query: .init(keyword: "test"), apiService: api)
+      session.start()
+      try await settled(session)
+      XCTAssertEqual(session.errorMessage, message)
+      XCTAssertEqual(PaginationURLProtocol.requests.count, 1)
+    }
   }
 
   /// 打开流失败时用户要看到服务端原因，不能只剩状态码。

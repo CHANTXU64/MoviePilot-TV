@@ -127,8 +127,10 @@ class AddDownloadViewModel: ObservableObject {
       downloaders = fetchedDownloaders
       directories = fetchedDirectories
     } catch {
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: sessionSnapshot),
+        apiService.accessPolicy.canAddDownload else { return }
       Logger.error("Failed to load add-download options: \(error)")
-      loadErrorMessage = "下载设置没有加载完成，请重试。"
+      loadErrorMessage = APIError.readFailureText(error, fallback: "下载设置没有加载完成，请重试。")
     }
   }
 

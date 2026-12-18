@@ -89,6 +89,34 @@ final class TransferHistoryViewModelTests: XCTestCase {
     XCTAssertTrue(viewModel.isAiRedoEnabled)
   }
 
+  func testHistoryReadFailureIsDistinctFromAnEmptyListAndClearsAfterRetry() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
+    let service = APIService.testingInstance()
+    let snapshot = TransferHistoryServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://transfer-history-tests.local"
+    configureManageUser(service)
+    let stub = TransferHistoryURLProtocol.stub
+    await stub.reset()
+    await stub.setHistoryResponseData(Data("{}".utf8), status: 503)
+    let model = TransferHistoryViewModel(apiService: service)
+    await model.refresh()
+    XCTAssertTrue(model.items.isEmpty)
+    XCTAssertEqual(model.listLoadError, "服务器暂时不可用，请稍后再试")
+    await stub.setHistoryResponseData(Data(#"{"list":[],"total":0}"#.utf8))
+    await model.fetchLatest()
+    XCTAssertTrue(model.items.isEmpty)
+    XCTAssertNil(model.listLoadError)
+    await stub.setHistoryResponseData(Data("{}".utf8), status: 429)
+    await model.refresh()
+    XCTAssertEqual(model.listLoadError, "请求过于频繁，请稍后再试")
+    await stub.setHistoryResponseData(Data(#"{"list":[],"total":0}"#.utf8))
+    await model.refresh()
+    XCTAssertTrue(model.items.isEmpty)
+    XCTAssertNil(model.listLoadError)
+  }
+
   func testSearchFetcherDoesNotRetainViewModelAfterSearchCompletes() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
@@ -1891,6 +1919,7 @@ private actor TransferHistoryURLProtocolStub {
   private var storageGate: TransferHistoryAsyncGate?
   private var historyGate: TransferHistoryAsyncGate?
   private var historyResponseData: Data?
+  private var historyStatus = 200
   private var historyResponseDataByPage: [Int: Data] = [:]
   private var deleteGate: TransferHistoryAsyncGate?
   private var deleteResponseData: Data?
@@ -1910,6 +1939,7 @@ private actor TransferHistoryURLProtocolStub {
     storageGate = nil
     historyGate = nil
     historyResponseData = nil
+    historyStatus = 200
     historyResponseDataByPage.removeAll()
     deleteGate = nil
     deleteResponseData = nil
@@ -1932,7 +1962,8 @@ private actor TransferHistoryURLProtocolStub {
     storageGate = gate
   }
 
-  func setHistoryResponseData(_ data: Data?) {
+  func setHistoryResponseData(_ data: Data?, status: Int = 200) {
+    historyStatus = status
     historyResponseData = data
   }
 
@@ -2003,7 +2034,7 @@ private actor TransferHistoryURLProtocolStub {
       }
       let page = queryItems?.first(where: { $0.name == "page" })?.value.flatMap(Int.init)
       let response = TransferHistoryHTTPStubResponse(
-        statusCode: 200,
+        statusCode: historyStatus,
         data: page.flatMap({ historyResponseDataByPage[$0] })
           ?? historyResponseData
           ?? Data(
@@ -2025,7 +2056,7 @@ private actor TransferHistoryURLProtocolStub {
       if let aiRedoStatusCode {
         return TransferHistoryHTTPStubResponse(
           statusCode: aiRedoStatusCode,
-          data: Data(#"{"detail":"整理服务拒绝请求"}"#.utf8),
+          data: Data((aiRedoStatusCode == 429 ? #"{"detail":"整理服务拒绝请求。"}"# : #"{"detail":"整理服务拒绝请求"}"#).utf8),
           gate: nil
         )
       }
