@@ -35,14 +35,6 @@ struct APIServiceSessionState: Equatable {
   var pendingTrialMigration: String? { ownership.trialMigration?.source }
 }
 
-enum SessionRefreshResult: Equatable {
-  case alreadyRefreshed
-  case noStoredSession
-  case skippedWithoutCredentials
-  case refreshed
-  case refreshFailed
-}
-
 /// 复用会话规范化后的服务器地址和账号键。两种范围分开编码，管理员同意不依赖用户名。
 enum PlaintextConsentScope: Codable, Hashable {
   case account(String)
@@ -213,9 +205,11 @@ final class SessionManager: ObservableObject {
       fromLoginPage: fromLoginPage, renewing: false, attempt: UUID())
   }
 
-  func reloginStoredSession() async throws -> Token {
-    try await current.authRecovery.renew()
-  }
+  #if TESTING
+    func reloginStoredSession() async throws -> Token {
+      try await current.authRecovery.renew()
+    }
+  #endif
 
   func renew(from service: APIService, attempt: UUID) async throws -> Token {
     guard current === service, candidate == nil else { throw CancellationError() }

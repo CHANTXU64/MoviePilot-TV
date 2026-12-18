@@ -208,7 +208,7 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
         if error is CancellationError || Task.isCancelled {
           self.state = .failed(Self.interruptedDownloadMessage)
         } else {
-          self.state = .failed(error.localizedDescription)
+          self.state = .failed(Self.failureMessage(error))
         }
       }
     }
@@ -233,4 +233,28 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
   }
 
   private static let interruptedDownloadMessage = "下载请求已中断，请检查保存结果后再重试。"
+
+  /// 压缩包逐个保存字幕。业务失败或结果不明时可能已有文件落盘，要让用户先检查再重试。
+  static func failureMessage(_ error: Error) -> String {
+    if case APIError.untrustedRedirect = error { return error.localizedDescription }
+    switch APIError.WriteFailure(error) {
+    case .unknown:
+      return serverReason(error) + "字幕下载结果暂时无法确认，请检查保存结果后再重试。"
+    case .businessFailure:
+      return serverReason(error) + "可能已保存部分字幕，请检查保存结果后再重试。"
+    case .notSent, .rejected:
+      return APIError.failureText(error, fallback: error.localizedDescription)
+    }
+  }
+
+  /// 只保留服务器给的原因。传输层描述对用户没有帮助。
+  private static func serverReason(_ error: Error) -> String {
+    let message: String? = switch error {
+    case APIError.serverMessage(let message), APIError.httpStatus(_, let message?, _): message
+    default: nil
+    }
+    guard var reason = trimmedNonEmpty([message]) else { return "" }
+    if let last = reason.last, !"。！？.!?".contains(last) { reason += "。" }
+    return reason
+  }
 }

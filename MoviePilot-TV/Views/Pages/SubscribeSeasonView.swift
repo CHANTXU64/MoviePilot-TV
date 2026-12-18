@@ -205,7 +205,8 @@ struct SubscribeSeasonContentView: View {
         await viewModel.checkSubscriptionStatus(forceRefresh: true)
       }
     }
-    .onReceive(NotificationCenter.default.publisher(for: .subscriptionDidUpdate)) { _ in
+    .onReceive(NotificationCenter.default.publisher(for: .subscriptionDidUpdate)) { update in
+      guard update.object as? SubscribeSeasonViewModel !== viewModel else { return }
       Task {
         await viewModel.checkSubscriptionStatus(forceRefresh: true)
       }

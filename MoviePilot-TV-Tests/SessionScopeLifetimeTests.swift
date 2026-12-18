@@ -18,9 +18,7 @@ final class SessionScopeLifetimeTests: XCTestCase {
     let settings = SystemViewModel(apiService: service)
     XCTAssertNil(settings.storageLocation)
     XCTAssertEqual(settings.plaintextPermission, .none)
-    await settings.relogin()
     settings.logout()
-    XCTAssertNil(settings.refreshOutcome)
     XCTAssertEqual(service.session, initial)
 
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")

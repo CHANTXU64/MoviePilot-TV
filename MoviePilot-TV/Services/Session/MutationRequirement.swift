@@ -19,7 +19,7 @@ enum BackendChanged: LocalizedError {
   }
 }
 
-/// 只在准备写入时使用。请求已经发出后不能再据此断言操作没有执行。
+/// 写入准备失败，或原写入被认证拒绝后恢复失败时使用。写入已进入业务处理时不能据此断言没有执行。
 struct VerificationFailure: LocalizedError {
   let reason: APIError.TemporaryFailure
   let underlying: Error

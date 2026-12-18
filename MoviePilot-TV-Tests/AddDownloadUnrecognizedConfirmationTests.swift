@@ -335,9 +335,6 @@ final class AddDownloadUnrecognizedConfirmationTests: XCTestCase {
       #"{"success":false,"message":"无法识别媒体信息","data":{"requires_confirmation":"true"}}"#,
       #"{"success":false,"message":"无法识别媒体信息","data":"oops"}"#,
       #"{"success":false,"message":"无法识别媒体信息","data":[]}"#,
-      // 没有显式 success: false 的畸形响应不能触发确认。
-      #"{"message":"无法识别媒体信息","data":{"requires_confirmation":true}}"#,
-      #"{"success":null,"message":"无法识别媒体信息","data":{"requires_confirmation":true}}"#,
     ] {
       await AddDownloadUnrecognizedStub.shared.reset(responses: [response])
       let viewModel = AddDownloadViewModel(
@@ -347,6 +344,22 @@ final class AddDownloadUnrecognizedConfirmationTests: XCTestCase {
 
       XCTAssertFalse(viewModel.isShowingUnrecognizedConfirmation, response)
       XCTAssertEqual(viewModel.errorMessage, "无法识别媒体信息", response)
+    }
+  }
+
+  func testInvalidDownloadReceiptDoesNotOfferConfirmationOrRetry() async throws {
+    for response in [
+      "{", "{}",
+      #"{"message":"无法识别媒体信息","data":{"requires_confirmation":true}}"#,
+      #"{"success":null,"message":"无法识别媒体信息","data":{"requires_confirmation":true}}"#,
+    ] {
+      await AddDownloadUnrecognizedStub.shared.reset(responses: [response])
+      let viewModel = AddDownloadViewModel(torrent: Self.torrentFixture(), apiService: makeService())
+      await viewModel.addDownload()
+      XCTAssertFalse(viewModel.isShowingUnrecognizedConfirmation, response)
+      XCTAssertEqual(viewModel.errorMessage, APIError.unconfirmedWriteText, response)
+      let count = await AddDownloadUnrecognizedStub.shared.bodyCount
+      XCTAssertEqual(count, 1)
     }
   }
 
@@ -378,7 +391,9 @@ final class AddDownloadUnrecognizedConfirmationTests: XCTestCase {
 
     // 网络错误不能静默：弹窗已按用户确认关闭，错误要写在面板提示行里。
     XCTAssertFalse(viewModel.isShowingUnrecognizedConfirmation)
-    XCTAssertEqual(viewModel.errorMessage, "暂时无法添加下载，请稍后重试。")
+    XCTAssertEqual(viewModel.errorMessage, "网络连接不可用，这次操作没有执行，请检查网络")
+    let count = await AddDownloadUnrecognizedStub.shared.bodyCount
+    XCTAssertEqual(count, 2)
   }
 
   func testConfirmationIsNotReplayedAfterAccountChange() async throws {

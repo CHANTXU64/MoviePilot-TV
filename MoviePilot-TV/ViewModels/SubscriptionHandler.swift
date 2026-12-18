@@ -209,7 +209,7 @@ class SubscriptionHandler: ObservableObject {
       return
     } catch {
       Logger.error("Failed to remove subscription: \(error)")
-      showUnsubscribeFailure(for: item, message: error.localizedDescription)
+      showUnsubscribeFailure(for: item, message: APIError.failureText(error, fallback: error.localizedDescription))
     }
   }
 

@@ -1403,7 +1403,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
     )
   }
 
-  func testAIRedoShowsHTTPReasonAndTransportFailureStaysGeneric() async throws {
+  func testAIRedoDistinguishesRejectedAndUnconfirmedSubmissions() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
 
@@ -1425,46 +1425,35 @@ final class TransferHistoryViewModelTests: XCTestCase {
       #"{"list":[{"id":10,"title":"History","type":"电影","status":true}],"total":1}"#.utf8
     )
 
-    for status in [404, 429, 500, 502, 503, 504] {
-      await TransferHistoryURLProtocol.stub.reset()
-      await TransferHistoryURLProtocol.stub.setHistoryResponseData(historyList)
-      await TransferHistoryURLProtocol.stub.setAiRedoStatusCode(status)
+    let stub = TransferHistoryURLProtocol.stub
+    func submit(status: Int? = nil, transport: URLError.Code? = nil, expected: String) async throws {
+      await stub.reset()
+      await stub.setHistoryResponseData(historyList)
+      await stub.setAiRedoStatusCode(status)
+      await stub.setAiRedoTransportFailure(transport)
       let viewModel = TransferHistoryViewModel(apiService: service)
       viewModel.errorMessage = "旧提示"
-      await viewModel.triggerAiRedo(
-        for: history,
-        sourceSession: viewModel.captureMutationSession()
-      )
-      let expected = "整理服务拒绝请求"
-      let deadline = Date().addingTimeInterval(2)
-      while viewModel.errorMessage != expected, Date() < deadline {
-        try? await Task.sleep(nanoseconds: 1_000_000)
+      await viewModel.triggerAiRedo(for: history, sourceSession: viewModel.captureMutationSession())
+      let deadline = ContinuousClock.now + .seconds(2)
+      while viewModel.isAiRedoing && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(5))
       }
       XCTAssertEqual(viewModel.errorMessage, expected)
       XCTAssertFalse(viewModel.isAiRedoing)
       XCTAssertTrue(viewModel.aiRedoingIds.isEmpty)
-      let paths = await TransferHistoryURLProtocol.stub.requestPaths()
-      XCTAssertTrue(paths.contains("/api/v1/history/transfer/10/ai-redo"))
+      let paths = await stub.requestPaths()
+      XCTAssertEqual(paths.filter { $0.hasSuffix("/ai-redo") }.count, 1)
+      XCTAssertFalse(paths.contains { $0.hasSuffix("/single-progress") })
     }
 
-    await TransferHistoryURLProtocol.stub.reset()
-    await TransferHistoryURLProtocol.stub.setHistoryResponseData(historyList)
-    await TransferHistoryURLProtocol.stub.setAiRedoTransportFailure(true)
-    let viewModel = TransferHistoryViewModel(apiService: service)
-    viewModel.errorMessage = "旧提示"
-    await viewModel.triggerAiRedo(
-      for: history,
-      sourceSession: viewModel.captureMutationSession()
-    )
-    let deadline = Date().addingTimeInterval(2)
-    while viewModel.errorMessage != "AI 整理失败", Date() < deadline {
-      try? await Task.sleep(nanoseconds: 1_000_000)
+    try await submit(status: 404, expected: "整理服务拒绝请求")
+    try await submit(status: 429, expected: "整理服务拒绝请求。请求过于频繁，这次操作没有执行，请稍后再试")
+    for status in [408, 500, 502, 503, 504] {
+      try await submit(status: status, expected: "整理服务拒绝请求。" + APIError.unconfirmedWriteText)
     }
-    XCTAssertEqual(viewModel.errorMessage, "AI 整理失败")
-    XCTAssertFalse(viewModel.isAiRedoing)
-    XCTAssertTrue(viewModel.aiRedoingIds.isEmpty)
-    let paths = await TransferHistoryURLProtocol.stub.requestPaths()
-    XCTAssertTrue(paths.contains("/api/v1/history/transfer/10/ai-redo"))
+    try await submit(transport: .cannotConnectToHost, expected: "服务器暂时不可用，这次操作没有执行，请稍后再试")
+    try await submit(transport: .timedOut, expected: APIError.unconfirmedWriteText)
+    try await submit(transport: .networkConnectionLost, expected: APIError.unconfirmedWriteText)
   }
 
   func testAIRedoForbiddenProgressDoesNotRetryAcceptedAction() async throws {
@@ -1484,17 +1473,17 @@ final class TransferHistoryViewModelTests: XCTestCase {
     let model = TransferHistoryViewModel(apiService: service)
     await model.triggerAiRedo(for: history, sourceSession: model.captureMutationSession())
     let deadline = ContinuousClock.now + .seconds(3)
-    while model.isAiRedoing && ContinuousClock.now < deadline {
+    while model.errorMessage == nil && ContinuousClock.now < deadline {
       try await Task.sleep(for: .milliseconds(10))
     }
-    XCTAssertEqual(model.errorMessage, "没有权限")
+    XCTAssertEqual(model.errorMessage, "AI 整理已提交，无法读取进度（没有权限），请刷新整理历史查看结果。")
     XCTAssertTrue(model.aiRedoingIds.isEmpty)
     let paths = await stub.requestPaths()
     XCTAssertEqual(paths.filter { $0.hasSuffix("/ai-redo") }.count, 1)
     XCTAssertEqual(paths.filter { $0.hasSuffix("/single-progress") }.count, 1)
   }
 
-  func testAIRedoCleanEOFWithoutTerminalEventShowsRetryableFailure() async throws {
+  func testAIRedoCleanEOFWithoutTerminalEventPreservesAcceptance() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
 
@@ -1531,12 +1520,15 @@ final class TransferHistoryViewModelTests: XCTestCase {
 
     // 进度流对齐 Web：无终态 EOF 会先完成 5 次有限重连，再交付中断结果。
     let deadline = Date().addingTimeInterval(8)
-    while viewModel.errorMessage != "AI 整理连接中断，请重试。", Date() < deadline {
+    while viewModel.errorMessage == nil, Date() < deadline {
       try await Task.sleep(nanoseconds: 1_000_000)
     }
 
     XCTAssertFalse(viewModel.isAiRedoing)
-    XCTAssertEqual(viewModel.errorMessage, "AI 整理连接中断，请重试。")
+    XCTAssertEqual(viewModel.errorMessage, "AI 整理已提交，进度连接中断，请刷新整理历史查看结果。")
+    let paths = await TransferHistoryURLProtocol.stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/ai-redo") }.count, 1)
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/single-progress") }.count, 6)
   }
 
   func testAIRedoDoesNotPostWhenSessionChangesAfterValidation() async throws {
@@ -1906,7 +1898,7 @@ private actor TransferHistoryURLProtocolStub {
   private var progressGate: TransferHistoryAsyncGate?
   private var progressStatusCode = 200
   private var aiRedoStatusCode: Int?
-  private var aiRedoTransportFailure = false
+  private var aiRedoTransportFailure: URLError.Code?
   private var progressResponseData = Data(
     #"data: {"enable":false,"data":{"success":false,"error_i18n":"AI 整理业务失败"}}"#
       .appending("\n\n").utf8
@@ -1925,7 +1917,7 @@ private actor TransferHistoryURLProtocolStub {
     progressGate = nil
     progressStatusCode = 200
     aiRedoStatusCode = nil
-    aiRedoTransportFailure = false
+    aiRedoTransportFailure = nil
     progressResponseData = Data(
       #"data: {"enable":false,"data":{"success":false,"error_i18n":"AI 整理业务失败"}}"#
         .appending("\n\n").utf8
@@ -1966,8 +1958,8 @@ private actor TransferHistoryURLProtocolStub {
     aiRedoStatusCode = code
   }
 
-  func setAiRedoTransportFailure(_ failed: Bool) {
-    aiRedoTransportFailure = failed
+  func setAiRedoTransportFailure(_ code: URLError.Code?) {
+    aiRedoTransportFailure = code
   }
 
   func response(for request: URLRequest) async throws -> TransferHistoryHTTPStubResponse {
@@ -2027,8 +2019,8 @@ private actor TransferHistoryURLProtocolStub {
       }
       return response
     case "/api/v1/history/transfer/10/ai-redo":
-      if aiRedoTransportFailure {
-        throw URLError(.cannotConnectToHost)
+      if let aiRedoTransportFailure {
+        throw URLError(aiRedoTransportFailure)
       }
       if let aiRedoStatusCode {
         return TransferHistoryHTTPStubResponse(

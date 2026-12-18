@@ -2373,7 +2373,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     try await SubscriptionSnapshotURLProtocol.stub.enqueueSubscriptions([
       Subscribe(id: 62, name: "航海王", type: "电视剧", season: 3, tmdbid: 12_345)
     ])
-    try await SubscriptionSnapshotURLProtocol.stub.enqueueServerError()
+    try await SubscriptionSnapshotURLProtocol.stub.enqueueServerError(statusCode: 429)
     await SubscriptionSnapshotURLProtocol.stub.setMediaDeleteResponse(
       #"{"success":true}"#
     )
@@ -2405,7 +2405,8 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     await viewModel.unsubscribeSeason(try XCTUnwrap(viewModel.showUnsubscribeConfirm))
 
     XCTAssertEqual(notifications.count(), 1)
-    XCTAssertNotNil(viewModel.errorMessage)
+    XCTAssertNil(viewModel.showUnsubscribeConfirm)
+    XCTAssertEqual(viewModel.errorMessage, "订阅已取消，但列表刷新失败，请求过于频繁，请稍后再试")
     let subscribeRequestCount = await SubscriptionSnapshotURLProtocol.stub.subscribeRequestCount()
     XCTAssertEqual(subscribeRequestCount, 2)
   }
@@ -3120,12 +3121,13 @@ private actor SubscriptionSnapshotURLProtocolStub {
   }
 
   func enqueueServerError(
+    statusCode: Int = 500,
     waitFor gate: SubscriptionSnapshotAsyncGate? = nil
   ) throws {
     guard let data = #"{"detail":"stale subscription snapshot"}"#.data(using: .utf8) else {
       throw URLError(.badServerResponse)
     }
-    queuedResponses.append(SubscriptionSnapshotStubResponse(statusCode: 500, data: data, gate: gate))
+    queuedResponses.append(SubscriptionSnapshotStubResponse(statusCode: statusCode, data: data, gate: gate))
   }
 
   func setDefaultSubscriptions(_ subscriptions: [Subscribe]) throws {

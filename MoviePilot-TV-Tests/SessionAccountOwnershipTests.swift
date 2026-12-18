@@ -3073,6 +3073,19 @@ final class SessionAccountOwnershipTests: XCTestCase {
     }
   }
 
+  func testSubscriptionCheckFailureDoesNotImplyAnUnconfirmedSave() async throws {
+    let manager = try await pending()
+    let movie = Subscribe(id: 12, name: "原电影", type: "电影", tmdbid: 1)
+    let editor = SubscribeSheetViewModel(subscribe: movie, apiService: manager.current)
+    await owner(a)
+    await stub.respond("/subscribe/12", status: 504)
+    let saved = await editor.save()
+    XCTAssertFalse(saved)
+    XCTAssertEqual(editor.errorMessage, "服务器暂时不可用，这次操作没有执行，请稍后再试")
+    let calls = await stub.calls(under: "/subscribe")
+    XCTAssertEqual(calls, ["GET /api/v1/subscribe/12"])
+  }
+
   func testPendingEditChecksOriginalInsteadOfChangedDraftBeforeSaving() async throws {
     let manager = try await pending()
     let movie = Subscribe(id: 12, name: "原电影", type: "电影", tmdbid: 1)
@@ -3857,7 +3870,7 @@ extension SessionAccountOwnershipTests {
     do {
       _ = try await write.value
       XCTFail("写入已被拒绝")
-    } catch is CancellationError {}
+    } catch APIError.writeNotSent {}
     let result = try await query.value
     XCTAssertEqual(result.first?.episodes, [2])
     XCTAssertTrue(api.session.ownership.pending)
@@ -3910,7 +3923,7 @@ extension SessionAccountOwnershipTests {
     do {
       _ = try await api.runDownloadTransfer()
       XCTFail("换票不能继续原写入")
-    } catch is CancellationError {}
+    } catch APIError.writeNotSent {}
     XCTAssertTrue(api === manager.current)
     XCTAssertNotEqual(credential, api.session.credentialID)
     let writes = await count("/system/runscheduler")
@@ -3939,7 +3952,7 @@ extension SessionAccountOwnershipTests {
     XCTAssertEqual(calls, ["GET /api/v1/history/transfer", "DELETE /api/v1/history/transfer"])
     XCTAssertEqual(api.token, "rotated")
     XCTAssertEqual(model.items.map(\.id), [10, 11])
-    XCTAssertNil(model.errorMessage)
+    XCTAssertEqual(model.errorMessage, "部分记录删除失败：登录已自动恢复，id: 10 及剩余记录没有删除，请再操作一次")
     XCTAssertNil(model.mutationRetryMessage)
   }
 
@@ -4521,7 +4534,7 @@ extension SessionAccountOwnershipTests {
       do {
         try await request.value
         XCTAssertFalse(write)
-      } catch is CancellationError {
+      } catch APIError.writeNotSent {
         XCTAssertTrue(write)
       }
       let calls = await count(path)
@@ -4529,6 +4542,324 @@ extension SessionAccountOwnershipTests {
       XCTAssertEqual(calls, write ? 1 : 2)
       XCTAssertEqual(probes, 0)
       XCTAssertTrue(manager.current === api)
+    }
+  }
+
+
+  // MARK: - 写入反馈、业务 403 与闲置探测
+
+  /// 写入收到认证拒绝时业务没有处理它。换票成功后不重发，告诉用户再操作一次。
+  func testAuthenticationRejectedWriteReportsNotSentAfterRenewal() async throws {
+    let manager = try await login()
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    await stub.respond("/subscribe/13", status: 401)
+    await stub.respond(
+      "/user/current", status: 401, json: #"{"detail":"token校验不通过"}"#, headers: ["WWW-Authenticate": "Bearer"])
+    do {
+      _ = try await api.deleteSubscription(id: 13)
+      XCTFail("认证被拒的写入不能当成成功")
+    } catch APIError.writeNotSent {
+      XCTAssertEqual(APIError.WriteFailure(APIError.writeNotSent), .notSent)
+      XCTAssertEqual(
+        APIError.failureText(APIError.writeNotSent, fallback: "失败"), "登录已自动恢复，这次操作没有执行，请再操作一次")
+    }
+    XCTAssertTrue(api.isValid)
+    XCTAssertEqual(api.token, "fresh-token")
+    let logins = await count("/login/access-token")
+    XCTAssertEqual(logins, 2)
+    let writes = await stub.calls(under: "/subscribe/13")
+    XCTAssertEqual(writes, ["DELETE /api/v1/subscribe/13"])
+  }
+
+  /// 认证被拒后探测暂时失败，同样能确定写入没有执行，提示按失败原因区分。
+  func testAuthenticationRejectedWriteWithUnavailableProbeIsNotExecuted() async throws {
+    for (status, expected) in [(503, "服务器暂时不可用，这次操作没有执行，请稍后再试"), (-1, "服务器暂时没有响应，这次操作没有执行，请稍后再试")] {
+      let manager = try await login()
+      let api = manager.current
+      api.authenticationRetryDelaysForTesting = []
+      await stub.respond("/subscribe/13", status: 401)
+      await stub.respond("/user/current", status: status)
+      do {
+        _ = try await api.deleteSubscription(id: 13)
+        XCTFail("探测失败时写入不能当成成功")
+      } catch {
+        XCTAssertEqual(APIError.WriteFailure(error), .notSent)
+        XCTAssertEqual(APIError.failureText(error, fallback: "失败"), expected)
+      }
+      let logins = await count("/login/access-token")
+      XCTAssertEqual(logins, 1)
+      let writes = await stub.calls(under: "/subscribe/13")
+      XCTAssertEqual(writes, ["DELETE /api/v1/subscribe/13"])
+    }
+  }
+
+  /// v3 的 403 直接返回原因，不探测、不重登。只有用户请求的功能权限拒绝才在后台刷新一次权限。
+  func testV3ForbiddenSkipsProbeAndOnlyUserFeatureDenialRefreshesPermissions() async throws {
+    let manager = try await login()
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    let initialProbes = await count("/user/current")
+
+    await stub.respond("/subscribe/13", status: 403, json: #"{"detail":"无权删除该订阅"}"#)
+    do {
+      _ = try await api.deleteSubscription(id: 13)
+      XCTFail("业务拒绝应返回错误")
+    } catch APIError.confirmedForbidden(403, let message) {
+      XCTAssertEqual(message, "无权删除该订阅")
+    }
+    await stub.respond("/subscribe/13", status: 403, json: #"{"detail":"用户权限不足"}"#)
+    do {
+      _ = try await SessionOperation.$isBackground.withValue(true) { try await api.deleteSubscription(id: 13) }
+      XCTFail("后台请求同样返回拒绝")
+    } catch APIError.confirmedForbidden(403, let message) {
+      XCTAssertEqual(message, "用户权限不足")
+    }
+    for _ in 0..<5 { await Task.yield() }
+    var probes = await count("/user/current")
+    XCTAssertEqual(probes, initialProbes, "普通业务拒绝和后台请求都不探测、不刷新权限")
+
+    // 刷新后权限不变：只提示没有权限，30 秒内再遇拒绝不重复刷新。
+    for _ in 0..<2 {
+      do {
+        _ = try await api.deleteSubscription(id: 13)
+        XCTFail("功能权限拒绝应返回错误")
+      } catch APIError.confirmedForbidden(403, let message) {
+        XCTAssertEqual(message, "用户权限不足")
+      }
+    }
+    await stub.waitForRequest(path: "/api/v1/user/current", count: initialProbes + 1)
+    for _ in 0..<5 { await Task.yield() }
+    probes = await count("/user/current")
+    XCTAssertEqual(probes, initialProbes + 1)
+    XCTAssertTrue(api.isValid)
+    let logins = await count("/login/access-token")
+    XCTAssertEqual(logins, 1)
+
+    // 撤掉订阅权限后，刷新后按权限变化换人，入口随新实例消失。
+    let revoked = manager.current
+    await stub.respond("/user/current", json: #"{"id":1,"name":"test-user","is_superuser":false,"permissions":{"discovery":true,"search":true,"subscribe":false,"manage":true}}"#)
+    revoked.resetPermissionRefreshThrottleForTesting()
+    do {
+      _ = try await revoked.deleteSubscription(id: 13)
+      XCTFail("功能权限拒绝应返回错误")
+    } catch is APIError {}
+    try await waitForState { !revoked.isValid }
+    XCTAssertFalse(manager.current.accessPolicy.canSubscribe)
+  }
+
+  func testFeatureDenialUsesAllMessagesForBothBearerAndStream() async throws {
+    for stream in [false, true] {
+      let manager = try await login()
+      let api = manager.current
+      api.authenticationRetryDelaysForTesting = []
+      let path = stream ? "/search/title/stream" : "/dashboard/storage"
+      func read() async throws {
+        do {
+          if stream {
+            for try await _ in api.searchTitleStream(keyword: "电影", sites: nil) { XCTFail() }
+          } else {
+            _ = try await api.fetchStorage()
+          }
+          XCTFail("功能权限拒绝必须返回给原请求")
+        } catch APIError.confirmedForbidden(403, let reason) {
+          XCTAssertEqual(reason, stream ? "没有权限" : "拒绝访问")
+        }
+      }
+
+      let initial = await count("/user/current")
+      await stub.respond(path, status: 403, json: #"{"message_i18n":"拒绝访问","detail":"无权访问该记录"}"#)
+      try await read()
+      let denial = #"{"message_i18n":"拒绝访问","detail":"Insufficient user permissions"}"#
+      await stub.respond(path, status: 403, json: denial)
+      try await SessionOperation.$isBackground.withValue(true) { try await read() }
+      await Task.yield()
+      let background = await count("/user/current")
+      XCTAssertEqual(background, initial)
+
+      try await read()
+      await stub.waitForRequest(path: "/api/v1/user/current", count: initial + 1)
+      try await waitForState { !api.authRecovery.isRecovering }
+      try await read()
+      let refreshed = await count("/user/current")
+      let attempts = await count(path)
+      let logins = await count("/login/access-token")
+      XCTAssertEqual(refreshed, initial + 1)
+      XCTAssertEqual(attempts, 4)
+      XCTAssertEqual(logins, 1)
+    }
+  }
+
+  func testOnlySuccessfulBusinessResponsesResetIdleTime() async throws {
+    let manager = try await login()
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    var now = Date()
+    api.authRecovery.nowForTesting = { now }
+    api.authRecovery.noteAuthenticated()
+    let initial = await count("/user/current")
+    for body in [#"{"success":false,"message":"操作失败"}"#, "<html>", "[{"] {
+      now += 601
+      await stub.respond("/dashboard/storage", json: body)
+      _ = try? await api.fetchStorage()
+      XCTAssertTrue(api.authRecovery.isIdle, body)
+      _ = try await api.deleteSubscription(id: 12)
+    }
+    let probes = await count("/user/current")
+    XCTAssertEqual(probes, initial + 3)
+
+    now += 601
+    await stub.respond("/dashboard/storage", json: #"{"total_storage":100,"used_storage":20}"#)
+    _ = try await SessionOperation.$isBackground.withValue(true) { try await api.fetchStorage() }
+    _ = try await api.deleteSubscription(id: 12)
+    let after = await count("/user/current")
+    XCTAssertEqual(after, probes, "成功的后台认证请求同样证明最近登录有效")
+  }
+
+  func testIdleWriteProbesUserEvenWithUnconfirmedVersion() async throws {
+    await configure()
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"dev"}"#)
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    XCTAssertTrue(api.session.canMaintainAccount)
+    XCTAssertNil(api.backendVersion.confirmed)
+    api.authRecovery.nowForTesting = { Date().addingTimeInterval(601) }
+    let before = await count("/user/current")
+    _ = try await api.deleteSubscription(id: 12)
+    let after = await count("/user/current")
+    let writes = await count("/subscribe/12")
+    XCTAssertEqual(after, before + 1)
+    XCTAssertEqual(writes, 1)
+
+    // 依赖版本的操作也只补查一次，仍不明确就不发出搜索。
+    api.authRecovery.nowForTesting = { Date().addingTimeInterval(1202) }
+    let lookups = await count("/system/global")
+    do {
+      _ = try await api.searchSubscription(id: 12)
+      XCTFail("版本未确认时不能提交搜索")
+    } catch APIError.backendVersionUnavailable {}
+    let probes = await count("/user/current")
+    let finalLookups = await count("/system/global")
+    let searches = await count("/subscribe/search/12")
+    XCTAssertEqual(probes, after + 1)
+    XCTAssertEqual(finalLookups, lookups + 1)
+    XCTAssertEqual(searches, 0)
+  }
+
+  func testUserChallengeResumesBlockedProbeWithoutReplayingWrite() async throws {
+    let manager = try await login()
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    await stub.respond("/user/current", status: 303)
+    await api.verifyAccount(.foreground)
+    let before = await count("/user/current")
+    await stub.respond("/user/current", status: 401, headers: ["WWW-Authenticate": "Bearer"])
+    await stub.respond("/dashboard/storage", status: 401)
+    _ = try? await SessionOperation.$isBackground.withValue(true) { try await api.fetchStorage() }
+    let background = await count("/user/current")
+    XCTAssertEqual(background, before)
+
+    await stub.respond("/subscribe/12", status: 401)
+    do {
+      _ = try await api.deleteSubscription(id: 12)
+      XCTFail("已被拒绝的写入不能自动重发")
+    } catch APIError.writeNotSent {}
+    let after = await count("/user/current")
+    let writes = await count("/subscribe/12")
+    XCTAssertEqual(after, before + 1)
+    XCTAssertEqual(writes, 1)
+  }
+
+  /// 闲置超过 10 分钟的第一次用户写入先确认登录。自动写入和临时失败不拦。
+  func testIdleUserWriteConfirmsLoginBeforeSending() async throws {
+    let manager = try await login()
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    var now = Date()
+    api.authRecovery.nowForTesting = { now }
+    api.authRecovery.noteAuthenticated()
+    func probes() async -> Int { await count("/user/current") }
+    func writes() async -> Int { await count("/subscribe/12") }
+
+    now += 599
+    var before = await probes()
+    _ = try await api.deleteSubscription(id: 12)
+    var after = await probes()
+    XCTAssertEqual(after, before, "闲置不到 10 分钟不探测")
+
+    // 令牌已在闲置期间失效：先探测，再重新登录，然后只发送一次。
+    now += 601
+    await stub.respond(
+      "/user/current", status: 401, json: #"{"detail":"token校验不通过"}"#, headers: ["WWW-Authenticate": "Bearer"])
+    _ = try await api.deleteSubscription(id: 12)
+    let paths = await stub.requestPaths()
+    let login = try XCTUnwrap(paths.lastIndex(of: "/api/v1/login/access-token"))
+    let probe = try XCTUnwrap(paths.lastIndex(of: "/api/v1/user/current"))
+    let write = try XCTUnwrap(paths.lastIndex(of: "/api/v1/subscribe/12"))
+    XCTAssertLessThan(probe, login)
+    XCTAssertLessThan(login, write)
+    var sent = await writes()
+    XCTAssertEqual(sent, 2)
+    XCTAssertTrue(api.isValid)
+    XCTAssertEqual(api.token, "fresh-token")
+
+    // 探测超时照常发送。
+    now += 601
+    await stub.respond("/user/current", status: -1)
+    before = await probes()
+    _ = try await api.deleteSubscription(id: 12)
+    after = await probes()
+    XCTAssertEqual(after, before + 1)
+    sent = await writes()
+    XCTAssertEqual(sent, 3)
+
+    // 自动写入不探测。
+    now += 601
+    before = await probes()
+    _ = try await SessionOperation.$isBackground.withValue(true) { try await api.deleteSubscription(id: 12) }
+    after = await probes()
+    XCTAssertEqual(after, before)
+    sent = await writes()
+    XCTAssertEqual(sent, 4)
+    let logins = await count("/login/access-token")
+    XCTAssertEqual(logins, 2)
+  }
+
+  /// 等待的换票失败来自登录接口，字幕下载还没发出，回执必须记成未发送并保留原说明。
+  func testSubtitleDownloadWaitingForFailedRenewalIsNotSent() async throws {
+    let failures: [(Int, String, String)] = [
+      (404, #"{"detail":"登录接口不存在"}"#, "登录接口不存在"),
+      (200, #"{"success":false,"message":"登录服务维护中"}"#, ""),
+      (200, #"{"unexpected":true}"#, ""),
+    ]
+    for (status, json, message) in failures {
+      let manager = try await login()
+      let api = manager.current
+      api.authenticationRetryDelaysForTesting = []
+      await stub.setHoldLoginResponses(true)
+      if status == 200 {
+        await stub.respond("/login/access-token", json: json)
+      } else {
+        await stub.setLoginFailure(statusCode: status, json: json)
+      }
+      let renewal = Task { try await manager.reloginStoredSession() }
+      await stub.waitForRequest(path: "/api/v1/login/access-token", count: 2)
+      let model = SubtitleDownloadViewModel(
+        subtitle: SubtitleInfo(title: "字幕", enclosure: "https://sub.example/a.zip"),
+        request: SubtitleSearchRequest(kind: .title(keyword: "搜索"), sites: nil, displayTitle: "搜索", mediaInfo: nil),
+        apiService: api)
+      model.mediaId = "550"
+      let submission = try XCTUnwrap(model.submit())
+      for _ in 0..<5 { await Task.yield() }
+      await stub.releaseLoginResponses()
+      _ = await renewal.result
+      await submission.value
+      XCTAssertEqual(model.remoteExchange, .failed(.notSent), "登录 HTTP \(status)")
+      if !message.isEmpty { XCTAssertEqual(model.statusMessage, message) }
+      let writes = await count("/download/subtitle")
+      XCTAssertEqual(writes, 0)
     }
   }
 }

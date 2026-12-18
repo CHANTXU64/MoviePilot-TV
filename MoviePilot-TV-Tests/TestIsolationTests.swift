@@ -46,16 +46,7 @@ final class TestIsolationTests: XCTestCase {
     let manager = APIService.isolatedManager()
     var service: APIService { manager.current }
     let persistence = service.persistenceSnapshotForTesting()
-    let refreshKey = APIService.sessionRefreshAppVersionKey
-    let refreshMarker = UserDefaults.standard.object(forKey: refreshKey)
-    defer {
-      service.restorePersistenceSnapshotForTesting(persistence)
-      if let refreshMarker {
-        UserDefaults.standard.set(refreshMarker, forKey: refreshKey)
-      } else {
-        UserDefaults.standard.removeObject(forKey: refreshKey)
-      }
-    }
+    defer { service.restorePersistenceSnapshotForTesting(persistence) }
     service.replaceSessionForTesting(
       baseURL: "https://session-refresh-tests.local", token: "old-token", currentUser: nil)
     // Deliberately do not persist these credentials: restoration must capture memory too.
@@ -64,10 +55,9 @@ final class TestIsolationTests: XCTestCase {
     service.replaceSessionForTesting(baseURL: "https://other.local", token: nil, currentUser: nil)
 
     original.restore(to: service)
-    let result = await service.refreshStoredSessionAfterAppUpdateIfNeeded(
-      appVersion: "isolation-\(UUID().uuidString)")
+    let renewed = try await manager.reloginStoredSession()
 
-    XCTAssertEqual(result, .refreshed)
+    XCTAssertEqual(renewed.access_token, "fresh-token")
     XCTAssertEqual(service.token, "fresh-token")
     let stored = service.persistenceSnapshotForTesting()
     XCTAssertEqual(stored.username, "test-user")

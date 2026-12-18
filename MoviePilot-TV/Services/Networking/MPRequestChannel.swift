@@ -17,12 +17,15 @@ nonisolated struct MPRequestRejection: Error {
   let failure: Error
   let vault: ResourceCookieVault
   let resource: ResourceCookieVault.Request?
+  let messages: [String]
 
-  init(status: Int, failure: Error, vault: ResourceCookieVault, resource: ResourceCookieVault.Request? = nil) {
+  init(status: Int, failure: Error, vault: ResourceCookieVault, resource: ResourceCookieVault.Request? = nil,
+    messages: [String] = []) {
     self.status = status
     self.failure = failure
     self.vault = vault
     self.resource = resource
+    self.messages = messages
   }
 
   func hasNewCredential(in current: ResourceCookieVault) -> Bool {
@@ -69,20 +72,27 @@ extension APIService {
       if cachedRead == .replay { throw finalRejection(rejection) }
       guard authentication != .anonymous, token != nil,
         sessionManager?.candidate == nil || authRecovery.isRenewing else { throw CancellationError() }
-      let businessForbidden = rejection.status == 403 && accessPolicy.distinguishesForbidden
-      if businessForbidden, authentication == .resourceCookie { throw rejection.forbidden }
+      // v3 起 403 是业务拒绝，保留原因，不探测、不重登、不重发。
+      if rejection.status == 403 && accessPolicy.distinguishesForbidden {
+        if rejection.vault === requestCookieVault { refreshPermissionsAfterDenial(messages: rejection.messages) }
+        throw rejection.forbidden
+      }
       if rejection.vault === requestCookieVault, !rejection.hasNewCredential(in: requestCookieVault) {
-        try await recoverAuthentication(preserveOrigin: preserveOrigin)
+        do {
+          try await recoverAuthentication(preserveOrigin: preserveOrigin)
+        } catch let error where semantics.isMutation && !(error is CancellationError) {
+          // 认证拒绝发生在业务处理之前。恢复失败时这次写入同样没有执行。
+          let cause = (error as? AuthenticationRecoveryFailure)?.underlying ?? error
+          throw VerificationFailure(cause) ?? AuthenticationRecoveryFailure(underlying: cause)
+        }
       }
       try validateSessionSnapshot(snapshot)
-      // 原凭据已换下，多步写入必须停在当前步骤，不能把旧质询当作业务回执。
-      if semantics.isMutation, rejection.vault !== requestCookieVault { throw CancellationError() }
-      if businessForbidden { throw rejection.forbidden }
+      // 原凭据已换下。写入没有进入业务处理，也不重发，由用户再操作一次。
+      if semantics.isMutation, rejection.vault !== requestCookieVault { throw APIError.writeNotSent }
       guard !semantics.isMutation, session.ownership.credentialRejected != true,
         rejection.hasNewCredential(in: requestCookieVault) else {
-        if rejection.status == 403, authentication == .bearer || accessPolicy.distinguishesForbidden {
-          throw rejection.forbidden
-        }
+        // 旧版资源 Cookie 的 403 可能只是令牌失效，只有 Bearer 探测有效时才算业务拒绝。
+        if rejection.status == 403, authentication == .bearer { throw rejection.forbidden }
         throw rejection.failure
       }
       // 换票已使这次加载失效，由现有等待者共用新凭据重新加载。

@@ -101,7 +101,17 @@ extension APIService {
     guard session.canMaintainAccount else { throw OwnershipUnconfirmed.pending }
     guard accessPolicy.canSubscribe else { throw Self.subscriptionChanged }
     let credential = session.credentialID
-    let row = try await fetchSubscriptionIfPresent(id: target.id)
+    let row: Subscribe?
+    do {
+      row = try await fetchSubscriptionIfPresent(id: target.id)
+    } catch where !(error is CancellationError) {
+      // 核对失败时还没有提交这一步，不能把读取超时或畸形数据说成写入回执丢失。
+      if let failure = VerificationFailure(error) { throw failure }
+      if APIError.WriteFailure(error) == .unknown, (error as? APIError)?.configurationFailure == nil {
+        throw Self.subscriptionChanged
+      }
+      throw error
+    }
     try validateSessionSnapshot(target.snapshot)
     guard session.credentialID == credential, session.canMaintainAccount else { throw OwnershipUnconfirmed.pending }
     guard let row, row.identity != nil, target.matches(row), accessPolicy.canSubscribe,

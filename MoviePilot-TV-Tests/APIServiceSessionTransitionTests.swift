@@ -80,55 +80,6 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(service.currentUser?.user_id, 2)
   }
 
-  func testDelayedStartupRefreshCannotLogoutNewerSessionWhenCandidateHasNoFeatures()
-    async throws
-  {
-    XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
-    defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
-
-    await SessionRefreshURLProtocol.stub.reset()
-    await SessionRefreshURLProtocol.stub.setHoldLoginResponses(true)
-    await SessionRefreshURLProtocol.stub.setLoginNoAccessibleFeatureResponse(true)
-    let sessionRoot = APIService.isolatedManager()
-    var service: APIService { sessionRoot.current }
-    let snapshot = SystemSessionServiceSnapshot.capture(service: service)
-    let markerKey = APIService.sessionRefreshAppVersionKey
-    let originalMarker = UserDefaults.standard.string(forKey: markerKey)
-    defer {
-      snapshot.restore(to: service)
-      restoreUserDefaultsString(originalMarker, forKey: markerKey)
-    }
-
-    let accountA = sessionToken(userId: 1, accessToken: "account-a-token", userName: "account-a")
-    service.replaceSessionForTesting(
-      baseURL: "https://session-refresh-tests.local",
-      token: accountA.access_token,
-      currentUser: accountA
-    )
-    service.setStoredCredentialsForTesting(username: "account-a", password: "password")
-    UserDefaults.standard.removeObject(forKey: markerKey)
-
-    let refreshTask = Task {
-      await service.refreshStoredSessionAfterAppUpdateIfNeeded(appVersion: "v-switch-test")
-    }
-    await SessionRefreshURLProtocol.stub.waitForLoginRequest()
-
-    let accountB = sessionToken(userId: 2, accessToken: "account-b-token", userName: "account-b")
-    service.replaceSessionForTesting(
-      baseURL: "https://account-b.local",
-      token: accountB.access_token,
-      currentUser: accountB
-    )
-    await SessionRefreshURLProtocol.stub.releaseLoginResponses()
-
-    let refreshResult = await refreshTask.value
-    XCTAssertEqual(refreshResult, .refreshFailed)
-    XCTAssertEqual(service.baseURL, "https://account-b.local")
-    XCTAssertEqual(service.token, "account-b-token")
-    XCTAssertEqual(service.currentUser?.user_id, 2)
-    XCTAssertNil(UserDefaults.standard.string(forKey: markerKey))
-  }
-
   func testSessionInstanceRejectsABA() {
     let sessionRoot = APIService.isolatedManager()
     var service: APIService { sessionRoot.current }
@@ -193,7 +144,7 @@ extension SystemSessionBehaviorTests {
         original: Subscribe(id: 42, name: "测试", type: "电影"),
         draft: Subscribe(id: 42, name: "测试", type: "电影"))
       XCTFail("换票后应停止原写入")
-    } catch is CancellationError {}
+    } catch APIError.writeNotSent {}
 
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0.hasPrefix("/api/v1/subscribe") }.count, 1)
@@ -564,7 +515,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(service.token, "fresh-token")
   }
 
-  func testSearchAuthenticationRetryCannotSupersedeManualCredentialRefresh() async throws {
+  func testSearchAuthenticationRetryCannotSupersedeCredentialRenewal() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
     let stub = SessionRefreshURLProtocol.stub
@@ -601,8 +552,7 @@ extension SystemSessionBehaviorTests {
 
     await stub.waitForRequest(path: "/api/v1/user/current", count: 2)
     await stub.setCurrentUserFailure(statusCode: nil)
-    let settings = SystemViewModel(apiService: service)
-    let refresh = Task { await settings.relogin() }
+    let refresh = Task { try await service.fixtureManager.reloginStoredSession() }
     await stub.waitForLoginRequest()
     let paths = await stub.requestPaths()
     XCTAssertEqual(paths, [
@@ -615,11 +565,8 @@ extension SystemSessionBehaviorTests {
     try await waitUntil { !service.isAuthenticationRetryScheduledForTesting }
     XCTAssertTrue(service.isSessionUnchanged(from: initial))
     await stub.releaseLoginResponses()
-    await refresh.value
+    _ = try await refresh.value
     XCTAssertEqual(service.token, "fresh-token")
-    guard case .succeeded = settings.refreshOutcome else {
-      return XCTFail("设置页应显示刷新成功")
-    }
   }
 
   func testPagedSearchReaderUnauthorizedReopensOnceAfterLogin() async throws {
@@ -918,7 +865,7 @@ extension SystemSessionBehaviorTests {
       "登入嘗試過於頻繁，請稍後重試",
     ]
     for message in messages {
-      for entry in ["login", "automatic", "settings"] {
+      for entry in ["login", "automatic"] {
         await SessionRefreshURLProtocol.stub.reset()
         await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/dashboard/storage")
         await SessionRefreshURLProtocol.stub.setCurrentUserFailure(statusCode: 403)
@@ -939,25 +886,18 @@ extension SystemSessionBehaviorTests {
         )
         service.setStoredCredentialsForTesting(username: "test-user", password: "saved-password")
 
-        if entry == "settings" {
-          let viewModel = SystemViewModel(apiService: service)
-          await viewModel.relogin()
-          // 限流单独成一类：行内只提示稍后再试；日志只记状态码，不记服务端正文。
-          XCTAssertEqual(viewModel.refreshOutcome, .failed(.rateLimited))
-        } else {
-          do {
-            if entry == "automatic" {
-              _ = try await service.fetchStorage()
-            } else {
-              _ = try await sessionRoot.login(username: "test-user", password: "saved-password")
-            }
-            XCTFail("Expected login throttling: \(entry), \(message)")
-          } catch APIError.httpStatus(429, let reason, let retryAfter) {
-            XCTAssertEqual(reason, message)
-            XCTAssertNotNil(retryAfter)
-          } catch {
-            XCTFail("Unexpected error: \(error)")
+        do {
+          if entry == "automatic" {
+            _ = try await service.fetchStorage()
+          } else {
+            _ = try await sessionRoot.login(username: "test-user", password: "saved-password")
           }
+          XCTFail("Expected login throttling: \(entry), \(message)")
+        } catch APIError.httpStatus(429, let reason, let retryAfter) {
+          XCTAssertEqual(reason, message)
+          XCTAssertNotNil(retryAfter)
+        } catch {
+          XCTFail("Unexpected error: \(error)")
         }
 
         XCTAssertEqual(service.token, "expired-token", entry)
@@ -967,16 +907,17 @@ extension SystemSessionBehaviorTests {
         let paths = await SessionRefreshURLProtocol.stub.requestPaths()
         XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1, entry)
 
-        // 本实例的自动换票和设置页共享 Retry-After。独立候选登录不改变原会话的预算。
+        // 本实例的自动换票共享 Retry-After。独立候选登录不改变原会话的预算。
         await SessionRefreshURLProtocol.stub.setLoginFailure(statusCode: nil)
         if entry != "login" {
-          let settings = SystemViewModel(apiService: service)
-          await settings.relogin()
-          XCTAssertEqual(settings.refreshOutcome, .failed(.rateLimited))
+          do {
+            _ = try await service.fixtureManager.reloginStoredSession()
+            XCTFail("限流期间不应重新登录")
+          } catch APIError.httpStatus(429, _, _) {}
           await service.verifyAccount(.foreground)
           let throttled = await SessionRefreshURLProtocol.stub.requestPaths()
           XCTAssertEqual(throttled.filter { $0 == "/api/v1/login/access-token" }.count, 1)
-          XCTAssertEqual(throttled.filter { $0 == "/api/v1/user/current" }.count, entry == "settings" ? 0 : 1)
+          XCTAssertEqual(throttled.filter { $0 == "/api/v1/user/current" }.count, 1)
           service.authRecovery.nowForTesting = { Date().addingTimeInterval(31) }
         }
         let recovered = try await service.fixtureManager.reloginStoredSession()
@@ -1094,7 +1035,7 @@ extension SystemSessionBehaviorTests {
     try await waitUntil { notificationManager.isShowing }
     XCTAssertEqual(
       notificationManager.message,
-      "登录状态反复验证失败，请前往设置的连接信息，选择“刷新登录凭据”。"
+      "登录状态多次验证失败，下次操作时会自动重试。若仍失败，请检查服务器连接或退出后重新登录。"
     )
     XCTAssertEqual(service.token, "active-token")
     XCTAssertNil(service.fixtureManager.loginDraft)
@@ -1475,7 +1416,7 @@ extension SystemSessionBehaviorTests {
     XCTAssertFalse(paths.contains("/api/v1/login/access-token"))
   }
 
-  func testManualReloginKeepsAuthenticatedAccountWithoutAccessibleFeature() async throws {
+  func testStoredReloginKeepsAuthenticatedAccountWithoutAccessibleFeature() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
 
@@ -1497,17 +1438,15 @@ extension SystemSessionBehaviorTests {
     )
     service.setStoredCredentialsForTesting(username: "test-user", password: "test-password")
 
-    let viewModel = SystemViewModel(apiService: service)
-    await viewModel.relogin()
+    _ = try? await service.fixtureManager.reloginStoredSession()
 
     XCTAssertEqual(service.token, "fresh-token")
     XCTAssertEqual(service.currentUser?.user_name, "locked")
-    XCTAssertNil(viewModel.refreshOutcome, "换号后旧设置页不得发布成功")
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1)
   }
 
-  func testManualReloginRequiresReauthenticationWhenCredentialsAreRejected() async throws {
+  func testStoredReloginRequiresReauthenticationWhenCredentialsAreRejected() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
 
@@ -1530,8 +1469,7 @@ extension SystemSessionBehaviorTests {
     )
     service.setStoredCredentialsForTesting(username: "test-user", password: "wrong-password")
 
-    let viewModel = SystemViewModel(apiService: service)
-    await viewModel.relogin()
+    _ = try? await service.fixtureManager.reloginStoredSession()
 
     XCTAssertNil(service.token)
     XCTAssertNil(service.currentUser)
@@ -1539,13 +1477,11 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(service.fixtureManager.loginDraft?.username, "test-user")
     XCTAssertEqual(service.fixtureManager.loginDraft?.password, "wrong-password")
     XCTAssertEqual(service.fixtureManager.loginDraft?.reason, .credentialsRejected)
-    // 凭据被拒会清空会话，ContentView 随即切到登录页，设置页和行内结论一起销毁。
-    XCTAssertNil(viewModel.refreshOutcome)
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1)
   }
 
-  func testManualReloginRequiresReauthenticationWhenMFAIsRequired() async throws {
+  func testStoredReloginRequiresReauthenticationWhenMFAIsRequired() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
 
@@ -1572,16 +1508,13 @@ extension SystemSessionBehaviorTests {
     )
     service.setStoredCredentialsForTesting(username: "test-user", password: "saved-password")
 
-    let viewModel = SystemViewModel(apiService: service)
-    await viewModel.relogin()
+    _ = try? await service.fixtureManager.reloginStoredSession()
 
     XCTAssertNil(service.token)
     XCTAssertNil(service.currentUser)
     XCTAssertEqual(service.fixtureManager.loginDraft?.username, "test-user")
     XCTAssertEqual(service.fixtureManager.loginDraft?.password, "saved-password")
     XCTAssertEqual(service.fixtureManager.loginDraft?.reason, .mfaUnsupported)
-    // MFA 同样会清空会话并切到登录页，结论没有可显示的宿主。
-    XCTAssertNil(viewModel.refreshOutcome)
   }
 
   func testSystemStorageDescriptionTracksSessionLogoutWithoutManualRefresh() {

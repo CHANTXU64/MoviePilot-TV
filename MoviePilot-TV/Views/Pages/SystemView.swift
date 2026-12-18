@@ -687,25 +687,6 @@ struct SystemView: View {
   private var connectionPage: some View {
     VStack(spacing: 38) {
       section("登录凭据") {
-        Button {
-          Task {
-            await viewModel.relogin()
-          }
-        } label: {
-          // 结果就地回到这一行右侧：转圈和结论在同一个位置，用户不用把视线挪到下面的「登录信息」区。
-          row(
-            "刷新登录凭据",
-            showsProgress: viewModel.isRefreshing,
-            prioritizesTitle: true
-          ) {
-            refreshCredentialValue
-          }
-        }
-        .focused($focusedItem, equals: .relogin)
-        // 刷新中保持可聚焦：tvOS 上聚焦元素变 disabled 会导致焦点跳走并触发滚动；
-        // 防重入由 SystemViewModel.relogin() 内的 guard !isRefreshing 保证。
-        .accessibilityHint(refreshAccessibilityHint)
-
         if viewModel.plaintextPermission.canRevoke {
           Button {
             revokingPlaintext = apiService.sessionSnapshot()
@@ -742,7 +723,7 @@ struct SystemView: View {
     }
     .onChange(of: apiService.session.credentialID) { _, _ in revokingPlaintext = nil }
     .onChange(of: viewModel.plaintextPermission.canRevoke) { _, canRevoke in
-      // 撤回按钮消失后，把焦点交给「刷新登录凭据」，避免落到「退出登录」。
+      // 撤回按钮消失后，焦点明确交给「退出登录」，不让系统落到侧边栏。
       guard !canRevoke, isSelected, route.last == .connection, apiService.isLoggedIn else { return }
       focusFirstItem(on: .connection)
     }
@@ -770,51 +751,6 @@ struct SystemView: View {
     } message: {
       Text("确定要退出当前账号吗？")
     }
-  }
-
-  /// 「刷新登录凭据」这一行右侧的状态。
-  ///
-  /// 失败用 `AppSymbol.failure` 图标代替「刷新失败」四个字，文案只剩「原因 · 下一步」，
-  /// 图标和文本都走 `SheetInfoTag`（不单独设字号，随行内 body 字号，不会撑大行）；
-  /// 只有成功态跟时钟，`TimelineView` 只包住文本本身，避免每分钟重建焦点所在的控件。
-  /// 用 `.everyMinute` 而不是 `.periodic(from: .now)`：后者在 body 每次重算时都重新锚定，
-  /// 焦点移动会不断重置下一跳，「刚刚」可能永远不前进。
-  @ViewBuilder
-  private var refreshCredentialValue: some View {
-    if viewModel.isRefreshing {
-      Text("正在刷新…")
-    } else if case .succeeded = viewModel.refreshOutcome {
-      TimelineView(.everyMinute) { timeline in
-        if let text = viewModel.refreshOutcomeText(at: timeline.date) {
-          Text(text)
-        }
-      }
-    } else if let text = viewModel.refreshFailureText,
-      case .failed(let failure) = viewModel.refreshOutcome
-    {
-      SheetInfoTag(systemImage: AppSymbol.failure, text: text)
-        // 图标读不出来，VoiceOver 要听到「刷新失败」；用完整原因，也不念行内的「·」。
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("刷新失败。\(failure.reasonSentence)\(failure.recoveryText)")
-    } else {
-      EmptyView()
-    }
-  }
-
-  /// 聚焦「刷新登录凭据」时左侧预览栏的说明：长原因和下一步放这里，行内只留几个字。
-  private var refreshPreviewDescription: String {
-    guard case .failed(let failure) = viewModel.refreshOutcome else {
-      return "重新获取登录凭据，解决服务器重启或登录失效；结果会显示在这一行右侧。"
-    }
-    return "上次刷新登录凭据失败。\(failure.reasonSentence)\(failure.guidance)"
-  }
-
-  /// VoiceOver 读不到左侧预览栏，下一步要放进提示里。
-  /// 刷新中不给提示：行内的「正在刷新…」已经是状态，提示再说一遍就重复了。
-  private var refreshAccessibilityHint: String {
-    if viewModel.isRefreshing { return "" }
-    if case .failed(let failure) = viewModel.refreshOutcome { return failure.guidance }
-    return "解决服务器重启或登录失效"
   }
 
   private var appInfoSheet: some View {
@@ -1532,35 +1468,25 @@ struct SystemView: View {
     _ title: String,
     value: String? = nil,
     showsProgress: Bool = false,
-    showsDisclosure: Bool = false,
-    prioritizesTitle: Bool = false
+    showsDisclosure: Bool = false
   ) -> some View {
-    row(
-      title, showsProgress: showsProgress, showsDisclosure: showsDisclosure,
-      prioritizesTitle: prioritizesTitle
-    ) {
+    row(title, showsProgress: showsProgress, showsDisclosure: showsDisclosure) {
       if let value { Text(value) }
     }
   }
 
-  /// 右侧内容由调用方给视图：需要它跟随时钟（相对时间）时用这个重载，
-  /// 避免为了刷新一格文案而重建整行（含转圈控件和焦点所在的 label）。
-  ///
-  /// `prioritizesTitle` 默认关闭：站点名、规则名这类动态长标题和右侧「已选择」同优先级时，
-  /// SwiftUI 会先给短状态分宽、只截断标题；反过来先保标题会把右侧状态挤没。
-  /// 只有固定短标题、右侧状态可能很长的行（如「刷新登录凭据」）才打开。
+  /// 右侧内容由调用方给视图。站点名、规则名这类动态长标题和右侧「已选择」同优先级，
+  /// SwiftUI 先给短状态分宽、只截断标题。
   private func row<Value: View>(
     _ title: String,
     showsProgress: Bool = false,
     showsDisclosure: Bool = false,
-    prioritizesTitle: Bool = false,
     @ViewBuilder value: () -> Value
   ) -> some View {
     HStack {
       Text(title)
         .font(.body.bold())
         .lineLimit(1)
-        .layoutPriority(prioritizesTitle ? 1 : 0)
 
       Spacer()
 
@@ -1689,7 +1615,7 @@ struct SystemView: View {
     case .root:
       target = .preloadTMDBDetails
     case .connection:
-      target = .relogin
+      target = viewModel.plaintextPermission.canRevoke ? .revokePlaintext : .logout
     case .changelog:
       target = AppChangelog.latest.map { .changelogVersion($0.version) } ?? .changelog
     case .licenses:
@@ -1854,7 +1780,7 @@ struct SystemView: View {
       case .logs:
         return "查看本机保存的应用日志，可按级别和时间筛选，最长保留 7 天。"
       case .allSites, .site, .allSubtitleSites, .subtitleSite, .defaultMediaSource, .mediaSource,
-        .relogin, .revokePlaintext, .logout,
+        .revokePlaintext, .logout,
         .hardFilterNone, .softFilterNone, .hardFilterRule, .softFilterRule,
         .recommendationShelf, .recommendationOrdering, .recommendationResetOrder,
         .exploreContentOrdering, .exploreContentResetOrder, .exploreSource,
@@ -1908,8 +1834,6 @@ struct SystemView: View {
       return "蓝光原盘的 TrueHD、DTS-HD 等音轨按无损多声道播放，需要接功放或支持 eARC 的回音壁。音响只支持 ARC 时，打开后会失去环绕声，只剩左右两个声道；不确定请保持关闭。"
     case (.memoryOptimization, .memoryOptimizationMode(let mode)):
       return memoryOptimizationModeDescription(for: mode)
-    case (.connection, .relogin):
-      return refreshPreviewDescription
     default:
       break
     }
@@ -2091,7 +2015,6 @@ enum SystemSettingsFocus: Hashable {
   case doubanRecommendationsInDetail
   case hardFilter
   case softFilter
-  case relogin
   case revokePlaintext
   case logout
   case hardFilterNone

@@ -2709,7 +2709,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     defer { snapshot.restore(to: service) }
 
     await stubCreate(tmdbID: 123492, existingList: "[]", returnedID: 832, readBack: "{}")
-    await SubscribeSheetURLProtocol.stub.fail(path: "/api/v1/subscribe")
+    await SubscribeSheetURLProtocol.stub.fail(method: "GET", path: "/api/v1/subscribe", status: 504)
     service.baseURLForTesting = "http://subscribe-sheet-tests.local"
     configureSubscriber(service)
 
@@ -2724,7 +2724,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     XCTAssertFalse(loaded)
     XCTAssertEqual(posts, 0, "读不到已有订阅就不新增")
     XCTAssertTrue(viewModel.canRetryLoad)
-    XCTAssertNotNil(viewModel.loadErrorMessage)
+    XCTAssertEqual(viewModel.loadErrorMessage, "服务器暂时不可用，请稍后再试")
     XCTAssertNil(viewModel.subscribe.id)
   }
 
@@ -3736,6 +3736,73 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     XCTAssertEqual(count, 1, "只提交保存，不自动启用、搜索或删除")
   }
 
+  func testRejectedSaveStillRollsBackNewSubscriptionOnDismiss() async throws {
+    let (model, _, cleanup) = await prepareRetryCase(id: 798, name: "保存被拒绝", tmdbID: 123478)
+    defer { cleanup() }
+    let stub = SubscribeSheetURLProtocol.stub
+    await stub.reset()
+    await stub.fail(method: "PUT", path: "/api/v1/subscribe", status: 429)
+    let saved = await model.save()
+    XCTAssertFalse(saved)
+    XCTAssertEqual(model.errorMessage, "请求过于频繁，这次操作没有执行，请稍后再试")
+    await model.cancel()
+    let deletes = await stub.requestCount(method: "DELETE", path: "/api/v1/subscribe/798")
+    XCTAssertEqual(deletes, 1)
+  }
+
+  func testMissingSaveReceiptDoesNotRollBackNewSubscription() async throws {
+    for status in [-1, 504, 200] {
+      let (model, _, cleanup) = await prepareRetryCase(id: 798, name: "保存待核对", tmdbID: 123478)
+      defer { cleanup() }
+      let stub = SubscribeSheetURLProtocol.stub
+      await stub.reset()
+      await stub.fail(method: "PUT", path: "/api/v1/subscribe", status: status)
+      let updates = SubscribeSheetNotificationCounter()
+      let observer = NotificationCenter.default.addObserver(forName: .subscriptionDidUpdate, object: nil, queue: nil) {
+        _ in updates.increment()
+      }
+      defer { NotificationCenter.default.removeObserver(observer) }
+
+      let saved = await model.save()
+      XCTAssertFalse(saved)
+      XCTAssertFalse(model.isSaved)
+      XCTAssertEqual(model.errorMessage, APIError.unconfirmedWriteText)
+      await model.cancel()
+      let saves = await stub.requestCount(method: "PUT", path: "/api/v1/subscribe")
+      let total = await stub.totalRequestCount()
+      XCTAssertEqual(saves, 1)
+      XCTAssertEqual(total, 1, "不能启用、搜索或回滚")
+      XCTAssertEqual(updates.count(), 1)
+    }
+  }
+
+  func testMissingSearchReceiptPreventsSecondSubmission() async throws {
+    for status in [504, 200] {
+      let (model, _, cleanup) = await prepareRetryCase(id: 791, name: "搜索待核对", tmdbID: 123470)
+      defer { cleanup() }
+      let stub = SubscribeSheetURLProtocol.stub
+      await stub.reset()
+      let path = "/api/v1/subscribe/search/791"
+      await stub.fail(method: "POST", path: path, status: status)
+      let updates = SubscribeSheetNotificationCounter()
+      let observer = NotificationCenter.default.addObserver(forName: .subscriptionDidUpdate, object: nil, queue: nil) {
+        _ in updates.increment()
+      }
+      defer { NotificationCenter.default.removeObserver(observer) }
+
+      let saved = await model.save()
+      XCTAssertTrue(saved)
+      XCTAssertTrue(model.isSaved)
+      XCTAssertTrue(model.mustClose)
+      XCTAssertEqual(model.errorMessage, "订阅已保存。搜索时" + APIError.unconfirmedWriteText)
+      let retried = await model.save()
+      XCTAssertFalse(retried)
+      let submissions = await stub.requestCount(method: "POST", path: path)
+      XCTAssertEqual(submissions, 1)
+      XCTAssertEqual(updates.count(), 1)
+    }
+  }
+
   func testConfirmedRetryAfterRedirectResumesNewSubscription() async throws {
     let (model, _, cleanup) = await prepareRetryCase(id: 799, name: "再次保存", tmdbID: 123479, expectsRedirect: true)
     defer { cleanup() }
@@ -4666,6 +4733,7 @@ private actor SubscribeSheetURLProtocolStub {
   /// 只停住这个方法的请求，例如只停“新增”、不停同一路径的列表读取。
   private var suspendedEndpoints: Set<String> = []
   private var failedPaths: Set<String> = []
+  private var endpointFailures: [String: Int] = [:]
   private var redirectsSave = false
   private var redirectedWrite: String?
   private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
@@ -4686,6 +4754,7 @@ private actor SubscribeSheetURLProtocolStub {
     suspendedPaths.removeAll()
     suspendedEndpoints.removeAll()
     failedPaths.removeAll()
+    endpointFailures.removeAll()
     redirectsSave = false
     redirectedWrite = nil
     editableSubscription = nil
@@ -4722,6 +4791,10 @@ private actor SubscribeSheetURLProtocolStub {
 
   func fail(path: String) {
     failedPaths.insert(path)
+  }
+
+  func fail(method: String, path: String, status: Int) {
+    endpointFailures["\(method) \(path)"] = status
   }
 
   func respond(method: String, path: String, json: String) {
@@ -4818,8 +4891,14 @@ private actor SubscribeSheetURLProtocolStub {
     if let body = requestBodyData(from: request) {
       requestBodies["\(method) \(path)"] = body
     }
+    if let status = endpointFailures[endpoint] {
+      if status == -1 { throw URLError(.timedOut) }
+      return (HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+    }
     if failedPaths.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
-      throw APIError.serverMessage("请求失败")
+      // 明确拒绝的请求允许用户重试，不能用 URLProtocol 的传输失败模拟。
+      return (HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!,
+        Data(#"{"detail":"请求失败"}"#.utf8))
     }
     if suspendedPaths.contains(path) || suspendedEndpoints.contains(endpoint) {
       await withCheckedContinuation { continuation in

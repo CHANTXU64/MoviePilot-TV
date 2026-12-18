@@ -1047,7 +1047,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
     XCTAssertEqual(
       APIError.failureText(
         APIError.networkError(URLError(.timedOut)), fallback: "暂停下载失败，请稍后重试。"),
-      "暂停下载失败，请稍后重试。")
+      "操作结果暂时无法确认，请刷新后检查")
   }
 
   func testEmptyActionResponseRemainsCompatibleSuccess() async throws {
@@ -1197,7 +1197,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
     """
   }
 
-  func testProbeRevokingDownloadingRemovesStatusAndStopsPolling() async throws {
+  func testFeatureForbiddenRefreshRevokingDownloadingRemovesStatusAndStopsPolling() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(DownloadTaskURLProtocol.self))
     let persistence = APIServicePersistenceSnapshot.capture()
     defer {
@@ -1218,7 +1218,10 @@ final class DownloadTaskViewModelTests: XCTestCase {
     let content = ContentViewModel(manager: service.fixtureManager)
     XCTAssertTrue(content.visibleTabs.contains(.status))
     let viewModel = DownloadTaskViewModel(apiService: service)
+    // 业务 403 直接结束原请求，权限在后台刷新，撤权后按新权限换人。
     await viewModel.initialLoad()
+    let deadline = ContinuousClock.now + .seconds(5)
+    while service.isValid, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
     XCTAssertFalse(service.isValid)
     let current = try XCTUnwrap(service.sessionManager?.current)
     XCTAssertFalse(content.visibleTabs.contains(.status))

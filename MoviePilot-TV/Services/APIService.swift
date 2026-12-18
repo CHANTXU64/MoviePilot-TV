@@ -293,8 +293,8 @@ nonisolated enum MediaServerImageThumbnail {
 
 @MainActor
 class APIService: ObservableObject {
-  static let sessionRefreshAppVersionKey = "lastSessionRefreshAppVersion"
   private(set) lazy var authRecovery = AuthRecovery(service: self)
+  private var permissionRefreshAfterDenial: Date?
 
   /// 旧任务可能晚于切换账号才结束。它读到的始终是发起请求的实例状态，不会跟随管理器换人。
   private(set) var session: APIServiceSessionState {
@@ -376,6 +376,7 @@ class APIService: ObservableObject {
     }
     var beforeMediaPublicationForTesting: (@MainActor () async throws -> Void)?
     var isAuthenticationRetryScheduledForTesting: Bool { authRecovery.isRetryScheduled }
+    func resetPermissionRefreshThrottleForTesting() { permissionRefreshAfterDenial = nil }
   #endif
 
   /// 后端确认的跨来源映射与名称识别的反向缓存按服务器隔离，换账号仍可复用。
@@ -688,61 +689,8 @@ class APIService: ObservableObject {
       semantics != nil || lease.runtime === runtime else { throw CancellationError() }
   }
 
-  func refreshStoredSessionAfterAppUpdateIfNeeded(
-    appVersion: String = AppVersionInfo.currentAppVersion()
-  ) async -> SessionRefreshResult {
-    let normalizedAppVersion = appVersion.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !normalizedAppVersion.isEmpty, normalizedAppVersion != "未知" else {
-      return .noStoredSession
-    }
-
-    let defaults = UserDefaults.standard
-    guard isValid, let sessionManager else { return .noStoredSession }
-    if defaults.string(forKey: Self.sessionRefreshAppVersionKey) == normalizedAppVersion {
-      if token != nil, currentUser == nil {
-        _ = await recoverCurrentUserFromCurrentUserEndpoint()
-        if sessionManager.session.token == nil { return .noStoredSession }
-      }
-      return .alreadyRefreshed
-    }
-    guard token != nil else {
-      defaults.set(normalizedAppVersion, forKey: Self.sessionRefreshAppVersionKey)
-      return .noStoredSession
-    }
-
-    let username = sessionManager.storedUsername
-    let password = sessionManager.storedPassword
-
-    guard let username, let password, !username.isEmpty, !password.isEmpty else {
-      if currentUser == nil {
-        if await recoverCurrentUserFromCurrentUserEndpoint() {
-          defaults.set(normalizedAppVersion, forKey: Self.sessionRefreshAppVersionKey)
-          return .refreshed
-        }
-        if sessionManager.session.token == nil {
-          defaults.set(normalizedAppVersion, forKey: Self.sessionRefreshAppVersionKey)
-          return .noStoredSession
-        }
-      }
-      defaults.set(normalizedAppVersion, forKey: Self.sessionRefreshAppVersionKey)
-      return .skippedWithoutCredentials
-    }
-
-    do {
-      _ = try await sessionManager.reloginStoredSession()
-      defaults.set(normalizedAppVersion, forKey: Self.sessionRefreshAppVersionKey)
-      return .refreshed
-    } catch {
-      return .refreshFailed
-    }
-  }
-
   func refreshCurrentUserForStartup() async {
     await verifyAccount(.startup)
-  }
-
-  private func recoverCurrentUserFromCurrentUserEndpoint() async -> Bool {
-    (try? await authRecovery.run(.startup)) != nil
   }
 
   /// 普通 MP 业务接口使用 Bearer。固定地址和正文直接复用，依赖版本的读取在每次发送前构造地址。
@@ -777,21 +725,34 @@ class APIService: ObservableObject {
         lease: lease, requireCurrentLease: true)
       switch outcome {
       case .body(let data):
-        if lease.token != nil, needsVerification {
-          authRecovery.businessSucceeded(credential: lease.credentialID, accepted: Self.acceptedBusinessResponse(data))
+        if lease.token != nil, await Self.acceptedBusinessResponse(data) {
+          authRecovery.businessSucceeded(credential: lease.credentialID)
         }
+        try validate(lease, receiving: semantics)
         return data
       case .challenge(let challenge):
         throw MPRequestRejection(
-          status: challenge.statusCode, failure: challenge.apiError, vault: lease.runtime.cookieVault)
+          status: challenge.statusCode, failure: challenge.apiError, vault: lease.runtime.cookieVault,
+          messages: challenge.messages)
       }
     }
   }
 
-  private static func acceptedBusinessResponse(_ data: Data) -> Bool {
-    if firstNonWhitespaceByte(in: data) == UInt8(ascii: "[") { return true }
-    guard let envelope = try? JSONDecoder().decode(ActionResponse.self, from: data) else { return false }
-    return envelope.success != false
+  /// 只核对 JSON 结构和业务成功标记。列表不构造元素，避免在主线程解析大响应。
+  @concurrent
+  private nonisolated static func acceptedBusinessResponse(_ data: Data) async -> Bool {
+    struct Receipt: Decodable {
+      let accepted: Bool
+
+      init(from decoder: Decoder) throws {
+        if (try? decoder.unkeyedContainer()) != nil {
+          accepted = true
+        } else {
+          accepted = try ActionResponse(from: decoder).success != false
+        }
+      }
+    }
+    return (try? JSONDecoder().decode(Receipt.self, from: data))?.accepted == true
   }
 
   func probeCurrentUser() async -> AuthRecovery.Probe {
@@ -1195,6 +1156,18 @@ class APIService: ObservableObject {
         }
       }
     }
+  }
+
+  /// 用户操作收到功能权限 403 时，按切换 Tab 的方式在后台刷新一次权限。原请求照常返回拒绝。
+  /// 权限指纹变了由提交点换人；刷新失败不清空现有权限。后台请求不触发，同一实例 30 秒内只刷新一次。
+  func refreshPermissionsAfterDenial(messages: [String]) {
+    // MP app/api/dependencies/auth.py 和 app/locales 的功能权限拒绝。所有权等其他 403 不刷新。
+    let denials: Set<String> = ["用户权限不足", "Insufficient user permissions", "使用者權限不足"]
+    guard SessionOperation.challengeTrigger == .challenge, messages.contains(where: denials.contains) else { return }
+    let now = Date()
+    if let last = permissionRefreshAfterDenial, now.timeIntervalSince(last) < 30 { return }
+    permissionRefreshAfterDenial = now
+    validateTokenSilently(.tabChange)
   }
 
   /// 回前台或切换 Tab 后在后台核对用户和权限。短时失败只安排重试，不能据此撤销已核实的归属。
@@ -2695,8 +2668,14 @@ class APIService: ObservableObject {
             status: status, failure: APIError.unauthorized, vault: lease.runtime.cookieVault, resource: resource)
         }
         try validate(lease)
-        if status == 403 { throw APIError.confirmedForbidden(statusCode: 403, message: "没有权限") }
         let data = await Self.readErrorBody(from: bytes)
+        if status == 403 {
+          try Task.checkCancellation()
+          try validate(lease)
+          let messages = Self.decodeErrorPayload(from: data)?.allMessages ?? []
+          refreshPermissionsAfterDenial(messages: messages)
+          throw APIError.confirmedForbidden(statusCode: 403, message: "没有权限")
+        }
         try Task.checkCancellation()
         try validate(lease)
         throw Self.httpError(response, payload: Self.decodeErrorPayload(from: data))
@@ -3693,16 +3672,18 @@ class APIService: ObservableObject {
   }
 
   /// 写入可能已生效时只让当前会话的订阅消费者重新读取，调用方仍收到原错误。
-  private func makeSubscriptionMutation(
+  private func makeSubscriptionMutation<Result>(
     endpoint: String, method: String, body: Data? = nil,
     requiring requirement: MutationRequirement = .fixed,
-    removing target: SessionScope.RemovedSubscription? = nil
-  ) async throws -> Data {
+    removing target: SessionScope.RemovedSubscription? = nil,
+    decode: (Data) throws -> Result = { (data: Data) -> Data in data }
+  ) async throws -> Result {
     let snapshot = sessionSnapshot()
     do {
-      return try await bearerRequest(
+      let data = try await bearerRequest(
         endpoint: endpoint, semantics: .mutation(method: method), body: body, requiring: requirement)
-    } catch let error as APIError where error.isUnconfirmedWriteRedirect {
+      return try decode(data)
+    } catch where !(error is CancellationError) && APIError.WriteFailure(error) == .unknown {
       try validateSessionSnapshot(snapshot)
       invalidateSubscriptionCaches(removing: target)
       NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
@@ -3714,8 +3695,14 @@ class APIService: ObservableObject {
     endpoint: String, method: String, body: Data? = nil,
     removing target: SessionScope.RemovedSubscription?
   ) async throws -> (success: Bool, message: String?) {
-    let data = try await makeSubscriptionMutation(endpoint: endpoint, method: method, body: body, removing: target)
-    let result = try decodeStrictActionResponseSync(from: data)
+    let result = try await makeSubscriptionMutation(
+      endpoint: endpoint, method: method, body: body, removing: target
+    ) { data in
+      // 只有明确拒绝才允许回滚草稿或重试搜索，缺少标记时按回执丢失处理。
+      let response = try JSONDecoder().decode(ActionResponse.self, from: data)
+      guard let success = response.success else { throw APIError.invalidResponse("订阅操作响应缺少成功标记") }
+      return (success: success, message: response.localizedMessage)
+    }
     if result.success { invalidateSubscriptionCaches(removing: target) }
     return result
   }
@@ -3776,11 +3763,6 @@ class APIService: ObservableObject {
     return .accepted(id)
   }
 
-  /// 普通搜索和试看补搜都会提交任务。v2 使用 GET，支持试看的 v3 使用 POST。
-  private func submitSubscriptionSearch(id: Int, method: String) async throws -> Data {
-    try await makeSubscriptionMutation(endpoint: "/subscribe/search/\(id)", method: method)
-  }
-
   func searchEpisodeTrialSubscription(id: Int) async throws -> EpisodeTrialSearchReceipt {
     struct Receipt: Decodable {
       let batch_id: String?
@@ -3788,7 +3770,7 @@ class APIService: ObservableObject {
       let single: Bool
       let target_count: Int
     }
-    let data = try await submitSubscriptionSearch(id: id, method: "POST")
+    let data = try await makeSubscriptionMutation(endpoint: "/subscribe/search/\(id)", method: "POST")
     let response = try JSONDecoder().decode(ApiResponse<Receipt>.self, from: data)
     if response.success == false, response.data == nil { return .rejected }
     // MoviePilot 回复里 `batch_id` 是 `batch_ids` 的第一项；单条订阅的搜索列表里只有这一次的批次。
@@ -3898,8 +3880,7 @@ class APIService: ObservableObject {
     } catch {
       throw APIError.decodingError(error)
     }
-    // 与仓内其它 mutation 解码（decodeStrictActionResponseSync 的 `success ?? false`）
-    // 及 Web 端 ForkSubscribeDialog（`if (result.success)`）保持一致：成功必须是显式
+    // 与 Web 端 ForkSubscribeDialog（`if (result.success)`）保持一致：成功必须是显式
     // `success == true` 且携带正 ID。缺/空 success 一律失败关闭，避免把含糊的 2xx
     // 当成已创建的订阅继续走 GET→编辑器链。
     try requireSuccess(response.success, message: response.localizedMessage ?? "复用订阅失败")
@@ -3920,12 +3901,7 @@ class APIService: ObservableObject {
     success: Bool, message: String?
   ) {
     let endpoint = try buildEndpoint(path: "/subscribe/status/\(id)", params: ["state": state])
-    let data = try await makeSubscriptionMutation(endpoint: endpoint, method: "PUT")
-    let result = try decodeStrictActionResponseSync(from: data)
-    if result.success {
-      invalidateSubscriptionCaches()
-    }
-    return result
+    return try await performSubscriptionEdit(endpoint: endpoint, method: "PUT", removing: nil)
   }
 
   /// 立即触发订阅搜索
@@ -3933,12 +3909,10 @@ class APIService: ObservableObject {
   /// - 应用场景: 用户在订阅列表手动点击“搜索”按钮，强制后端立即针对该条目执行一次资源检索。
   func searchSubscription(id: Int) async throws -> Bool {
     return try await withVerifiedMutation(requiring: .subscription) {
-      let data = try await submitSubscriptionSearch(id: id, method: backendEndpoints.subscriptionMaintenanceMethod)
-      let success = try decodeStrictActionResponseSync(from: data).success
-      if success {
-        invalidateSubscriptionCaches()
-      }
-      return success
+      // v2 使用 GET，v3 使用 POST，两者都会提交任务。
+      try await performSubscriptionEdit(
+        endpoint: "/subscribe/search/\(id)", method: backendEndpoints.subscriptionMaintenanceMethod, removing: nil
+      ).success
     }
   }
 
@@ -3949,15 +3923,8 @@ class APIService: ObservableObject {
     success: Bool, message: String?
   ) {
     return try await withVerifiedMutation(requiring: .subscription) {
-      let data = try await makeSubscriptionMutation(
-        endpoint: "/subscribe/reset/\(id)",
-        method: backendEndpoints.subscriptionMaintenanceMethod
-      )
-      let result = try decodeStrictActionResponseSync(from: data)
-      if result.success {
-        invalidateSubscriptionCaches()
-      }
-      return result
+      try await performSubscriptionEdit(
+        endpoint: "/subscribe/reset/\(id)", method: backendEndpoints.subscriptionMaintenanceMethod, removing: nil)
     }
   }
 
@@ -4203,12 +4170,11 @@ class APIService: ObservableObject {
       }
     }
     let response = try JSONDecoder().decode(Response.self, from: data)
-    let success = response.success ?? false
+    guard let success = response.success else { throw APIError.invalidResponse("添加下载响应缺少成功标记") }
     return (
       success,
       trimmedNonEmpty([response.message_i18n, response.message]),
-      // 只有明确的 success: false 才允许确认；缺字段或 null 属于畸形响应，按普通失败处理。
-      response.success == false && (response.data?.requires_confirmation ?? false)
+      !success && (response.data?.requires_confirmation ?? false)
     )
   }
 
@@ -4510,6 +4476,14 @@ extension APIService {
   /// 本地仍在冷却，没有发出新的 HTTP 请求。
   private struct VerificationThrottled: Error {}
 
+  /// 写入还没发出。换票失败的原因可能来自登录接口，不能当作这次写入的回执。
+  private func renewalFailureBeforeSending(_ error: Error) throws -> Error {
+    try Task.checkCancellation()
+    guard isValid, !(error is CancellationError) else { throw CancellationError() }
+    let cause = (error as? AuthenticationRecoveryFailure)?.underlying ?? error
+    return Self.verificationFailure(cause) ?? AuthenticationRecoveryFailure(underlying: cause)
+  }
+
   private static func verificationFailure(_ error: Error) -> VerificationFailure? {
     if error is VerificationThrottled { return .init(reason: .throttled, underlying: error) }
     return VerificationFailure(error)
@@ -4698,17 +4672,26 @@ extension APIService {
         do {
           _ = try await authRecovery.waitForRenewal()
         } catch {
-          try Task.checkCancellation()
-          guard isValid, !(error is CancellationError) else { throw CancellationError() }
-          if let failure = Self.verificationFailure(error) { throw failure }
-          throw error
+          throw try renewalFailureBeforeSending(error)
         }
-      } else if !session.canMaintainAccount || (requirement.requiresVersion(for: currentUser)
-        && backendVersion.confirmed == nil) {
-        let credential = session.credentialID
-        await verifyAccount()
-        guard isValid else { throw CancellationError() }
-        guard credential == session.credentialID else { throw OwnershipUnconfirmed.credentialChanged }
+      } else {
+        if session.canMaintainAccount, authRecovery.isIdle {
+          // 闲置期间令牌可能过期，或因 MP 重启失效。先确认一次登录，被拒就换票后照常发送。
+          do {
+            try await authRecovery.run(.write)
+          } catch {
+            // 探测临时失败不拦写入。只有换票没成功时才停下。
+            if session.ownership.credentialRejected == true || error is CancellationError || !isValid {
+              throw try renewalFailureBeforeSending(error)
+            }
+          }
+        } else if !session.canMaintainAccount || (requirement.requiresVersion(for: currentUser)
+          && backendVersion.confirmed == nil) {
+          let credential = session.credentialID
+          await verifyAccount()
+          guard isValid else { throw CancellationError() }
+          guard credential == session.credentialID else { throw OwnershipUnconfirmed.credentialChanged }
+        }
       }
       try Task.checkCancellation()
       guard isValid else { throw CancellationError() }

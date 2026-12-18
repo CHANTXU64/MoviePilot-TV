@@ -161,7 +161,7 @@ class TransferHistoryViewModel: ObservableObject {
   }
 
   private func handle(error: Error) {
-    let errorDescription = "操作失败: \(error.localizedDescription)"
+    let errorDescription = "操作失败: " + APIError.failureText(error, fallback: error.localizedDescription)
     Logger.error(errorDescription)
     errorMessage = errorDescription
   }
@@ -396,8 +396,12 @@ class TransferHistoryViewModel: ObservableObject {
           case .firstVerified: failures.append("账号已核实，已停止删除剩余记录，请重新操作")
           }
           break
+        } catch APIError.writeNotSent {
+          // 这一条没有执行。凭据已换，剩余记录按原核对结果继续删会越过新凭据的核对。
+          failures.append("登录已自动恢复，id: \(id) 及剩余记录没有删除，请再操作一次")
+          break
         } catch {
-          failures.append("id: \(id)，\(error.localizedDescription)")
+          failures.append("id: \(id)，" + APIError.failureText(error, fallback: error.localizedDescription))
         }
       }
 
@@ -454,7 +458,7 @@ class TransferHistoryViewModel: ObservableObject {
     } catch is CancellationError {
       return false
     } catch {
-      mutationRetryMessage = error.localizedDescription
+      mutationRetryMessage = APIError.failureText(error, fallback: error.localizedDescription)
       return false
     }
   }
@@ -822,99 +826,82 @@ class TransferHistoryViewModel: ObservableObject {
 
     aiRedoTask?.cancel()
     aiRedoTask = Task { @MainActor in
-      var acceptedIds: [Int] = []
+      let result: (progressKey: String, acceptedIds: [Int])
       do {
-        guard apiService.isSessionUnchanged(from: sourceSession) else {
-          throw CancellationError()
-        }
-        let result: (progressKey: String, acceptedIds: [Int])
+        try apiService.validateSessionSnapshot(sourceSession)
         if useBatchEndpoint {
           result = try await apiService.aiRedoTransferHistories(ids: pendingIds)
         } else {
           result = try await apiService.aiRedoTransferHistory(id: pendingIds[0])
         }
-        guard apiService.isSessionUnchanged(from: sourceSession) else {
-          throw CancellationError()
-        }
-
-        acceptedIds = result.acceptedIds
-        let rejectedIds = Set(pendingIds).subtracting(acceptedIds)
-        for id in rejectedIds {
-          self.aiRedoingIds.remove(id)
-        }
-        if useBatchEndpoint {
-          self.selectedIds.subtract(acceptedIds)
-          if self.selectedIds.isEmpty {
-            self.isSelectionMode = false
-          }
-        }
-
-        var terminalError: String?
-        var receivedTerminalEvent = false
-        // 进度流开流失败允许触发重登（与普通请求同一条恢复）；重登后本任务按会话快照退出。
-        let stream = apiService.progressStream(progressKey: result.progressKey)
-        for try await event in stream {
-          if Task.isCancelled { break }
-          if let text = event.text_i18n ?? event.text {
-            self.aiRedoProgressText = text
-          }
-          if event.enable == false {
-            receivedTerminalEvent = true
-            if event.data?.success == false {
-              terminalError =
-                event.data?.localizedError ?? "AI 整理失败"
-            }
-            break
-          }
-          if event.type == "error" {
-            receivedTerminalEvent = true
-            terminalError = event.localizedMessage ?? "AI 整理失败"
-            break
-          }
-          if event.type == "done" {
-            receivedTerminalEvent = true
-            break
-          }
-        }
-        guard apiService.isSessionUnchanged(from: sourceSession) else {
-          throw CancellationError()
-        }
-
-        if !Task.isCancelled {
-          for id in acceptedIds {
-            self.aiRedoingIds.remove(id)
-          }
-          self.isAiRedoing = false
-          await self.refresh()
-          self.errorMessage = terminalError
-            ?? (receivedTerminalEvent ? nil : "AI 整理连接中断，请重试。")
-        }
-      } catch is CancellationError {
-        for id in pendingIds {
-          self.aiRedoingIds.remove(id)
-        }
-        self.isAiRedoing = !self.aiRedoingIds.isEmpty
-        // 换票可以结束旧凭据的进度流。服务端已受理时只刷新当前实例的列表，不重提整理。
-        if !acceptedIds.isEmpty, !Task.isCancelled, apiService.isSessionUnchanged(from: sourceSession) {
-          await refresh()
-        }
-        return
+        try apiService.validateSessionSnapshot(sourceSession)
       } catch {
-        if !Task.isCancelled {
-          // 保留服务端的拒绝原因，断线和未知错误不展示传输层描述。
-          switch error {
-          case APIError.serverMessage, APIError.httpStatus, APIError.invalidResponse,
-            APIError.untrustedRedirect, APIError.confirmedForbidden, is OwnershipUnconfirmed:
-            self.errorMessage = error.localizedDescription
-          default:
-            self.errorMessage = "AI 整理失败"
-          }
-          for id in pendingIds {
-            self.aiRedoingIds.remove(id)
-          }
-          self.isAiRedoing = false
+        aiRedoingIds.subtract(pendingIds)
+        isAiRedoing = !aiRedoingIds.isEmpty
+        guard !(error is CancellationError), !Task.isCancelled,
+          apiService.isSessionUnchanged(from: sourceSession) else { return }
+        errorMessage = Self.aiRedoSubmissionFailure(error)
+        return
+      }
+
+      aiRedoingIds.subtract(Set(pendingIds).subtracting(result.acceptedIds))
+      if useBatchEndpoint {
+        selectedIds.subtract(result.acceptedIds)
+        if selectedIds.isEmpty { isSelectionMode = false }
+      }
+
+      // 取得受理回执后，只跟踪进度和刷新列表。进度连接中断不能推断提交失败。
+      let message = await followAiRedo(progressKey: result.progressKey, sourceSession: sourceSession)
+      aiRedoingIds.subtract(result.acceptedIds)
+      isAiRedoing = !aiRedoingIds.isEmpty
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: sourceSession) else { return }
+      await refresh()
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: sourceSession) else { return }
+      errorMessage = message
+    }
+  }
+
+  private static func aiRedoSubmissionFailure(_ error: Error) -> String {
+    let fallback: String
+    switch error {
+    case APIError.serverMessage, APIError.httpStatus, APIError.confirmedForbidden, APIError.authenticationChallenge:
+      fallback = error.localizedDescription
+    case is AuthenticationRecoveryFailure:
+      fallback = "登录验证失败，这次操作没有执行。"
+    default:
+      fallback = "AI 整理失败"
+    }
+    let feedback = APIError.failureText(error, fallback: fallback)
+    if case APIError.httpStatus(_, let reason?, _) = error, feedback != fallback {
+      return reason + "。" + feedback
+    }
+    return feedback
+  }
+
+  private func followAiRedo(progressKey: String, sourceSession: APIServiceSessionSnapshot) async -> String? {
+    let interrupted = "AI 整理已提交，进度连接中断，请刷新整理历史查看结果。"
+    do {
+      for try await event in apiService.progressStream(progressKey: progressKey) {
+        try Task.checkCancellation()
+        try apiService.validateSessionSnapshot(sourceSession)
+        if let text = event.text_i18n ?? event.text { aiRedoProgressText = text }
+        if event.enable == false {
+          return event.data?.success == false ? (event.data?.localizedError ?? "AI 整理失败") : nil
         }
+        if event.type == "error" { return event.localizedMessage ?? "AI 整理失败" }
+        if event.type == "done" { return nil }
+      }
+    } catch is CancellationError {
+      return nil
+    } catch {
+      let cause = (error as? AuthenticationRecoveryFailure)?.underlying ?? error
+      if case APIError.confirmedForbidden = cause {
+        return "AI 整理已提交，无法读取进度（\(cause.localizedDescription)），请刷新整理历史查看结果。"
+      }
+      if let apiError = cause as? APIError, apiError.configurationFailure != nil {
+        return "AI 整理已提交，无法读取进度。" + apiError.localizedDescription
       }
     }
+    return interrupted
   }
 }
