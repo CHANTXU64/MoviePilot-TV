@@ -32,7 +32,7 @@ python3 scripts/dump-upstream-openapi.py --diff v3.2.18 v3.3.0 --filter storage
 - 前置条件：本地 `../MoviePilot` 有 `.venv` 或 `venv`，且能借到一个 `app/application/site/sites.*.so`（该模块是 Cython 编译产物，git 里只有 `.pyi`）。它只影响运行期逻辑，不参与路由与 schema 定义。
 - `--diff` 比较路径、方法、`components` 全部子项（含安全方案、公共参数、请求体）和顶层 `security`；只忽略处在 schema 关键字位置的展示元数据（`description`/`title`/`examples` 等），报路径与方法的新增/移除、类型/可空/必填/默认值和 `deprecated` 变化；`properties` 里同名的业务字段照常比较。`--filter` 按对象名（路径/`schema`/组件名）过滤，不看属性名，启用时跳过顶层 `security`。加了 `--fail-on-difference` 时存在结构差异就以 1 退出，可用于脚本或 CI。
 - 边界：这只能证明**接口定义层**是否兼容。语义层面的坑（例如同类型多实例存储下旧代码落错实例）不会体现在 schema 里，仍要靠版本门禁或行为用例判断。
-- 已生成的逐版差异见 `docs/upstream-openapi-matrix.md`。仓库里的契约基线已刷新到 v3.3.6；再登记新版本时用最新快照替换 `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`，并同步 `OpenAPIContractOfflineTests` 里钉住的版本号。
+- 已生成的逐版差异见 `docs/upstream-openapi-matrix.md`。仓库里的契约基线已刷新到 v3.3.7；再登记新版本时用最新快照替换 `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`，并同步 `OpenAPIContractOfflineTests` 里钉住的版本号。
 
 ## 远端兼容清单
 
@@ -95,6 +95,7 @@ python3 scripts/dump-upstream-openapi.py --diff v3.2.18 v3.3.0 --filter storage
 | v3.3.4 | a8fabea877b0035b702809347a6973367e953eed | v3.3.4 | 通知模板结构化（`NotificationTemplates` 改为 title/text/rich_message 对象，保存须带 `expected_revision`）并新增 `/system/notification/template/*` 四个端点；Agent 对话新增历史协商端点、请求体放宽、响应改联合类型；`MediaEpisode.id` 放宽为 `int \| "tt…"`（保留 IMDb 单集 ID）；新增音乐搜索/订阅站点独立配置（`MusicIndexerSites`、`MusicRssSites`）与 `/site/rss` 可选 `media_type`；新增订阅省略 `search_interval` 时按媒体类型继承默认周期；`POST /storage/list` 增加可选 `case_sensitive`；删除类端点改为断开即释放上游连接。TV 已用接口、字段与写回均未变 |
 | v3.3.5 | 82e42ff179ebdc5d5f34583d987326c0de087630 | v3.3.5 | REST 操作改为按网页功能权限校验（搜索、下载、整理、历史、存储、站点、刮削等一批端点改用 `require_web_operation` / `require_operation_token`）；`/site/`、`/site/media/{media_type}`、`/site/rss` 的响应改为 `List[SiteOption \| Site]`，无 `site.get` 的用户只拿到精简选项，普通 RSS 列表可含停用站点；搜索、字幕、SSE 与 `/search/last/context` 不再回传 `site_cookie`；通知渠道连接表单新增可选 `configured_fields`；刮削覆盖策略把历史 `always` 归一为 `overwrite`。TV 搜索在当前凭据下尚未核实版本时先试 `/site/`，仅在确认旧版权限拒绝时改用 `/site/rss` |
 | v3.3.6 | 359f112a7741a30a927db1d2075f01ed7aa6e663 | v3.3.6 | 媒体分类规则支持按标题与来源关键词匹配（`MediaInfo`、`ClassificationMediaFacts` 新增可选 `keywords`）；TMDB 剧集组按 `order` 合并同一逻辑集并重编集号；新增媒体服务器全库首字母索引 `/mediaserver/browse/index`，`MediaServerBrowsePage` 增可选 `next_start_index`；通知模板支持 `pluginMessage:<插件ID>` 插件覆盖与 `/system/notification/template/plugin/types`；新增 MCP 审计 `/mcp/audit`、鸿蒙 AppPush `/notification/app/harmony`；`CookieData.uuid` 放宽为 1–128 位字母数字下划线连字符；非法媒体类型参数由 500 改为 400；整理历史批量重做还原季/集、Jellyfin 刷新多版本路径、订阅日历优先数字发行日、种子缓存按站点压缩等内部修正。TV 已用接口、字段与写回未变 |
+| v3.3.7 | 85082f966d397984b6c0925b81ba8751efe96ad8 | v3.3.7 | 整理历史保存并复用集数定位模板、指定集数、偏移表达式和分段标识（`TransferHistory` 输入输出各新增 4 个可空字段），批量历史重整按每条记录独立复用上下文；种子缓存分页与订阅候选改为逐站读取，响应缓存与推荐海报缓存可选压缩，路由、拼音、日期与图片依赖延迟加载；北洋园用户统计改按当前账号栏解析，新增 StageAbove 站点适配。TV 已用接口、字段与写回未变 |
 
 v3.2.10 的源码核对以当前 v3.2.9 标签 `b186df432` 为基准；表中 v3.2.9 的 `195747fae` 是首次登记时的标签提交，官方后来前移，差异见上文单集试看说明。同理，表中 v3.3.0 的 `22de9825a` 为 2026-12-03 首次登记时的标签提交，官方后来前移至 `39e6617a9`（纳入了 9 个后续修复/维护提交，包含下节 v3.3.1 记录的存储别名修正、`/media/status` 回退与 `APP_RESOURCE_SEARCH_ENABLE`，未改变 TV 已用 HTTP 契约；`docs/upstream-openapi-manifest.json` 记录的是前移后的 `39e6617a9`；若后续按版本门禁接入 `APP_RESOURCE_SEARCH_ENABLE`，仍须以 `v3.3.1` 为起点以兼容早期 `v3.3.0` 构建）。
 
@@ -457,6 +458,22 @@ v3.1.2 与 v3.1.2-1 均精确登记为兼容，配套 Web 均为 v3.1.2。TV 在
 - **配套 Web** 的 6 个提交全部是通知模板/插件类型编辑、QQ 定时任务结果开关与 Agent 历史面板，没有 discover、订阅、整理或播放页面改动，不存在“Web 改了用法而 TV 没跟”的入口差异。
 - **`compatibility.json`**：**未追加** v3.3.6。已发布的 `v0.100.1` 段本来就没有 v3.3.5；该版 TV 仍按 `canAccess(.manage)` 选择 `/site/` 或 `/site/rss`，v3.3.5 收紧 `site.rss` 后只有 `search` 权限的非管理员账号会 403，而对应的 `searchSiteSource` 修复只在未发布的 `develop`。v3.3.6 没有改变站点权限语义，不能把已发布版标成兼容；等包含该修复的 TV 版本发布后再追加。
 - **验证边界**：OpenAPI 对照为 `82e42ff`（`v3.3.5` 登记提交）→ `v3.3.6`，路径数 474 → 478，新增 4 条路径（`/mcp/audit`、`/mediaserver/browse/index`、`/notification/app/harmony`、`/system/notification/template/plugin/types`）、新增 11 个 schema、移除 `ContentType`、8 个 schema 结构变化（A01 `keywords` 与 A02 模板键、A03 browse、A04 CookieData 等）、4 个操作变化，无删路径，顶层 `security` 与 `securitySchemes` 未变；契约检查 0 failure、38 review（全部是 `MediaInfo` 系响应新增可选 `keywords`）、21 条覆盖缺口、250 条信息，已交独立子代理逐项审批：A01–A05 全部 PASS；独立行为审查 11 个 B 项全部 PASS。未运行真实后端兼容测试，未做 UI 视觉验收。
+
+### v3.3.6 → v3.3.7 核对范围与边界
+
+对照官方后端 [359f112a...v3.3.7](https://github.com/jxxghp/MoviePilot/compare/359f112a7741a30a927db1d2075f01ed7aa6e663...85082f966d397984b6c0925b81ba8751efe96ad8)（13 个提交，无合并）及 Web [a2e4487c...ae0046d6](https://github.com/jxxghp/MoviePilot-Frontend/compare/a2e4487c0fad3843e694452b77012a22bfd320b7...ae0046d696bda24ff82a3b1295ed3b31aa0474d2)（4 个提交）。后端目标提交 `85082f966d397984b6c0925b81ba8751efe96ad8`，Web 起点 `a2e4487c0fad3843e694452b77012a22bfd320b7`。核对时点 2026-12-18。
+
+- **整理历史集数规则**（`96b9c249d`）。手动整理把 `episode_format`/`episode_detail`/`episode_offset`/`episode_part` 落库，`TransferHistory` 输入输出各新增同名可空字段；`from_history` 复用时优先按历史规则还原，历史没有这些字段才回退 `seasons`/`episodes` 解析。TV 的整理面板走单 `logid` 路径并调用同一还原函数，只有“历史由 v3.3.7+ 写入且开启复用”时结果变化；关闭复用或旧记录仍按原表单，请求与回执形状未变。Web 的整理弹窗用同一开关、同一语义。
+- **批量历史重整逐条复用**（`71a5f4b9e`）。`logids` 请求改为逐条还原、按上下文分组执行，多组时合并 `summary`/`items`/`message`。TV 全仓不发送 `logids`，批量重做拆成每条 `logid` 一个请求，单组时后端原样返回，不进入合并分支。
+- **种子缓存与订阅候选**（`81be4cb5d`）。`/torrent/cache` 改为逐站读取当前窗口，`count`/`sites`/`total`/`site_names` 口径不变，`page` 与 `count` 任一传入即按分页返回（缺省为第 1 页和默认页大小），两个都省略才返回全量；订阅匹配改为惰性单站候选与打包快照，身份路由跳过条件与旧 `_reconcile_candidate_media` 等价。TV 不调用 `/torrent/*`，订阅匹配结果由后端决定，Web 与 TV 看到同一批资源。
+- **路由、依赖与缓存延迟加载**（`c4268755a`、`45f3db94d`、`732220bb1`、`04cfccbf7`、`46e34dc04`、`93d6c57d6`）。`init_routers` 只按固定字面前缀预筛，命中后仍交原 `matches`，方法校验、HEAD/OPTIONS、尾斜杠 307 与 `root_path` 均保留；`PIL`/`pillow_avif`、`pyquery`、`dateparser`、Agent 编排与站点索引改为延迟导入；内存响应缓存增加可选压缩，读写两侧解码后返回等价对象。TV 的 `/api/v1/*` 路径、图片代理与响应字段都不受这些实现变化影响。
+- **日期与标题解析**（`732220bb1`、`46e34dc04`）。严格 ISO 日期文本改走标准库 `fromisoformat`，其余文本仍按限定语言交给原解析器；`media_title_initial` 改用内嵌单字表与双字词例外表，只服务媒体服务器首字母索引。TV 的发布时间展示、排序和 `/media/*` 请求都不依赖这两处。
+- **站点与索引适配**（`33ae68965`、`94ce9e922`）。北洋园用户统计改从当前账号栏读取上传量、魔力、活动和做种/下载数；新增 StageAbove（Bearer Token API）站点解析与搜索。TV 只使用 `/site/` 与 `/site/rss` 的 `id`/`name`/`domain`/`url` 等既有字段，不调用 `/site/userdata`，站点模型未变。
+- **图片校验位置**（`732220bb1`）。`pillow_avif` 移入 `get_image_mime_type` 后再导入 `PIL`，仍随校验一起注册 AVIF；`/system/img`、`/system/cache/image` 的响应与校验强度不变。
+- **其他内部项**：调度器关停时的插件任务清理保护、插件市场默认索引快照、音乐/Agent/QQ 通道微调。它们只影响后台动作或 TV 不调用的通道。
+- **配套 Web** 的 4 个提交全部是订阅卡片玻璃采样、通知模板悬浮预览、“订阅完成”改为打开订阅历史弹窗与版本号，没有 `src/api/`、订阅状态枚举或 `/subscribe/` 请求参数变化；TV 没有这些界面，`/subscribe/` 与写回路径未受影响。
+- **`compatibility.json`**：**未追加** v3.3.7。已发布的 `v0.100.1` 段仍缺 v3.3.5 的站点权限修复（该版 TV 按 `canAccess(.manage)` 选择 `/site/`），不能把已发布版标成兼容 v3.3.7；等包含该修复的 TV 版本发布后再追加。
+- **验证边界**：OpenAPI 对照 `v3.3.6`（`359f112a`）→ `v3.3.7`（`85082f966`），路径 478 不变、schema 827 不变，仅 `TransferHistory-Input`/`-Output` 各新增 4 个可空可选字段，无增删路径、操作、组件或安全方案；契约检查 117 个接口，0 failure、4 review（上述新增可选响应字段）、19 条覆盖缺口、250 条信息，review 已逐项确认不影响 TV；独立行为审查 B01–B06 全部 PASS。未运行真实后端兼容测试，未做 UI 视觉验收。
 
 ## v2 后端协议适配（v2.15.6）
 

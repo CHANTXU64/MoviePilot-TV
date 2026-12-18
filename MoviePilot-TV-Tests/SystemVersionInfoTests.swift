@@ -9,7 +9,7 @@ final class SystemVersionInfoTests: XCTestCase {
     XCTAssertEqual(AppVersionInfo.displayAppVersion(shortVersion: "   "), "未知")
     XCTAssertEqual(AppVersionInfo.displayAppVersion(shortVersion: nil), "未知")
     XCTAssertEqual(AppVersionInfo.minimumCompatibleMoviePilotVersion, "v2.15.6")
-    XCTAssertEqual(AppVersionInfo.latestCompatibleMoviePilotVersion, "v3.3.6")
+    XCTAssertEqual(AppVersionInfo.latestCompatibleMoviePilotVersion, "v3.3.7")
   }
 
   func testProductionRegistryListsSourceReviewedVersions() {
@@ -22,7 +22,7 @@ final class SystemVersionInfoTests: XCTestCase {
         "v3.2.4", "v3.2.5", "v3.2.6", "v3.2.7", "v3.2.8", "v3.2.9",
         "v3.2.10", "v3.2.11", "v3.2.12", "v3.2.13", "v3.2.14",
         "v3.2.15", "v3.2.16", "v3.2.17", "v3.2.18", "v3.3.0", "v3.3.1", "v3.3.2", "v3.3.3", "v3.3.4", "v3.3.5",
-        "v3.3.6",
+        "v3.3.6", "v3.3.7",
       ]
     )
     for version in BackendCompatibilityRegistry.current.versions {
@@ -106,7 +106,8 @@ final class SystemVersionInfoTests: XCTestCase {
       ("v3.3.3", .registered), ("3.3.3", .registered), ("v3.3.3-1", .unregistered),
       ("v3.3.4", .registered), ("3.3.4", .registered), ("v3.3.4-1", .unregistered),
       ("v3.3.5", .registered), ("3.3.5", .registered), ("v3.3.5-1", .unregistered),
-      ("v3.3.6", .registered), ("3.3.6", .registered), ("v3.3.6-1", .newerThanRegistry),
+      ("v3.3.6", .registered), ("3.3.6", .registered), ("v3.3.6-1", .unregistered),
+      ("v3.3.7", .registered), ("3.3.7", .registered), ("v3.3.7-1", .newerThanRegistry),
       ("v3.2.1-beta", .unparseable),
       ("v4.0.0", .newerThanRegistry),
     ]
