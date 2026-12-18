@@ -257,6 +257,129 @@ final class SessionAccountOwnershipTests: XCTestCase {
     }
   }
 
+  private func loginForSiteFallback() async throws -> SessionManager {
+    await configure()
+    await stub.respond("/login/access-token", json: #"{"access_token":"viewer","token_type":"bearer","user_id":1,"user_name":"viewer","permissions":{"search":true}}"#)
+    await stub.respond("/user/current", json: #"{"id":1,"name":"viewer","permissions":{"search":true}}"#)
+    await stub.respond("/system/global", status: 503)
+    await stub.respond("/site/rss", json: #"[{"id":1,"name":"订阅站","is_active":true}]"#)
+    let manager = launch()
+    _ = try await manager.login(username: "viewer", password: "secret", serverURL: server)
+    manager.current.authenticationRetryDelaysForTesting = []
+    XCTAssertEqual(manager.current.accessPolicy.searchSiteSource, .unverifiedSite)
+    return manager
+  }
+
+  func testUnverifiedSiteFallsBackOnlyForLegacyPermissionDenial() async throws {
+    for status in [400, 403] {
+      let manager = try await loginForSiteFallback()
+      await stub.respond("/site", status: status, json: #"{"success":false,"message":"用户权限不足"}"#)
+      let filter = SiteFilterViewModel(apiService: manager.current)
+      filter.selectedSites = [2]
+      await filter.loadSites()
+      XCTAssertNil(filter.siteLoadError)
+      XCTAssertEqual(filter.siteScope.range, .subscription)
+      XCTAssertEqual(filter.availableSites.map(\.id), [1])
+      XCTAssertEqual(filter.sitesString, "2")
+      XCTAssertNil(filter.siteScope.query(for: []))
+      let paths = await stub.requestPaths().filter { $0.contains("/site") || $0.hasSuffix("/user/current") }
+      let probe = status == 403 ? ["/api/v1/user/current"] : []
+      XCTAssertEqual(paths, ["/api/v1/site"] + probe + ["/api/v1/site/rss"])
+    }
+  }
+
+  func testUnverifiedSiteReplayAfterRenewalFallsBackOnlyForPermissionDenial() async throws {
+    for (detail, expectsFallback) in [("用户权限不足", true), ("token校验不通过", false)] {
+      let manager = try await loginForSiteFallback()
+      await stub.respond(
+        "/site", status: 401, json: #"{"detail":"Could not validate credentials"}"#,
+        headers: ["WWW-Authenticate": "Bearer"])
+      await stub.respond(
+        "/user/current", status: 401, json: #"{"detail":"Could not validate credentials"}"#,
+        headers: ["WWW-Authenticate": "Bearer"])
+      await stub.respond(
+        "/login/access-token",
+        json: #"{"access_token":"viewer-renewed","token_type":"bearer","user_id":1,"user_name":"viewer","permissions":{"search":true}}"#)
+      await stub.setHoldLoginResponses(true)
+      let filter = SiteFilterViewModel(apiService: manager.current)
+      filter.selectedSites = [2]
+      let load = Task { await filter.loadSites() }
+      await stub.waitForRequest(path: "/api/v1/login/access-token", count: 2)
+      await stub.respond("/user/current", json: #"{"id":1,"name":"viewer","permissions":{"search":true}}"#)
+      await stub.respond("/site", status: 403, json: #"{"detail":"\#(detail)"}"#)
+      await stub.releaseLoginResponses()
+      await load.value
+
+      XCTAssertEqual(manager.current.token, "viewer-renewed", detail)
+      XCTAssertEqual(filter.sitesString, "2", detail)
+      let siteCalls = await stub.calls(under: "/site")
+      if expectsFallback {
+        XCTAssertNil(filter.siteLoadError, detail)
+        XCTAssertEqual(filter.siteScope.range, .subscription, detail)
+        XCTAssertEqual(filter.availableSites.map(\.id), [1], detail)
+        XCTAssertEqual(siteCalls, ["GET /api/v1/site", "GET /api/v1/site", "GET /api/v1/site/rss"], detail)
+      } else {
+        XCTAssertNotNil(filter.siteLoadError, detail)
+        XCTAssertEqual(filter.siteScope.range, .unavailable, detail)
+        XCTAssertEqual(siteCalls, ["GET /api/v1/site", "GET /api/v1/site"], detail)
+      }
+    }
+  }
+
+  func testSiteDenialWithFailedCredentialProbeNeverUsesRSS() async throws {
+    for status in [400, 404, 503] {
+      let manager = try await loginForSiteFallback()
+      await stub.respond("/site", status: 403, json: #"{"detail":"用户权限不足"}"#)
+      await stub.respond("/user/current", status: status, json: #"{"detail":"用户权限不足"}"#)
+      let filter = SiteFilterViewModel(apiService: manager.current)
+      filter.selectedSites = [2]
+      await filter.loadSites()
+      XCTAssertEqual(filter.siteScope.range, .unavailable)
+      XCTAssertEqual(filter.sitesString, "2")
+      XCTAssertNotNil(filter.siteLoadError)
+      if status == 503 { XCTAssertEqual(filter.siteLoadError, "服务器暂时不可用，请稍后再试") }
+      let probes = await count("/user/current")
+      let requests = await stub.calls(under: "/site")
+      XCTAssertEqual(probes, 1)
+      XCTAssertEqual(requests, ["GET /api/v1/site"])
+    }
+  }
+
+  func testConfirmedModernSiteDenialNeverUsesRSS() async throws {
+    let manager = try await loginForSiteFallback()
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.3.5"}"#)
+    await manager.current.verifyAccount()
+    XCTAssertEqual(manager.current.accessPolicy.searchSiteSource, .site)
+    await stub.respond("/site", status: 403, json: #"{"detail":"用户权限不足"}"#)
+    let filter = SiteFilterViewModel(apiService: manager.current)
+    await filter.loadSites()
+    XCTAssertNotNil(filter.siteLoadError)
+    XCTAssertEqual(filter.siteScope.range, .unavailable)
+    let requests = await stub.calls(under: "/site")
+    XCTAssertEqual(requests, ["GET /api/v1/site"])
+  }
+
+  func testUnverifiedSiteFailurePreservesCauseAndSkipsRSS() async throws {
+    let manager = try await loginForSiteFallback()
+    let filter = SiteFilterViewModel(apiService: manager.current)
+    await stub.respond("/site", json: #"[{"id":2,"name":"搜索站","is_active":true}]"#)
+    await filter.loadSites()
+    filter.selectedSites = []
+    for (status, message) in [
+      (-1, "服务器暂时没有响应，请稍后再试"), (429, "请求过于频繁，请稍后再试"),
+      (500, "服务器暂时不可用，请稍后再试"), (400, "站点加载失败，请重试。"),
+      (200, "站点加载失败，请重试。"),
+    ] {
+      await stub.respond("/site", status: status, json: #"{"detail":"参数错误"}"#)
+      await filter.loadSites()
+      XCTAssertEqual(filter.siteLoadError, message, "status \(status)")
+      XCTAssertEqual(filter.siteScope.range, .enabled)
+      XCTAssertEqual(filter.sitesString, "2")
+    }
+    let rss = await count("/site/rss")
+    XCTAssertEqual(rss, 0)
+  }
+
   func testSearchOnlyForegroundFailureRetainsSiteEndpointUntilConfirmedChange() async throws {
     await configure()
     await stub.respond("/login/access-token", json: #"{"access_token":"member","token_type":"bearer","user_id":1,"user_name":"test-user","super_user":false,"permissions":{"search":true}}"#)

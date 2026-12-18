@@ -79,20 +79,22 @@ struct AccessPolicy {
   var searchSiteSource: SearchSiteSource {
     guard canSearchResources else { return .unavailable }
     if version.supportsReadScope(since: "v3.3.5") { return .site }
-    guard permissions.allows(.manage) else { return .rss }
-    return version.lastConfirmedForCredential == nil ? .unverifiedSite : .legacySite
+    // v3.3.5 起纯搜索账号无权读取 RSS。版本未核实时先读 /site/，仅在确认管理权限不足时回退。
+    guard version.lastConfirmedForCredential != nil else { return .unverifiedSite }
+    return permissions.allows(.manage) ? .legacySite : .rss
   }
 
   func searchSiteRange(for sites: [Site]) -> SearchSiteScope.Range {
+    // SiteOption 仅含 id、name 和 is_active。既要有权限，也要能从本次响应确认
+    // 返回了完整配置。一次空结果无法证明所有站点都已删除。
+    let hasConfiguration = sites.contains {
+      $0.is_active?.value == false || $0.domain != nil || $0.url != nil
+    }
     switch searchSiteSource {
     case .site:
-      // SiteOption 仅含 id、name 和 is_active。既要有权限，也要能从本次响应确认
-      // 返回了完整配置。一次空结果无法证明所有站点都已删除。
-      let hasConfiguration = sites.contains {
-        $0.is_active?.value == false || $0.domain != nil || $0.url != nil
-      }
       return allows(.site) && hasConfiguration ? .all : .enabled
-    case .legacySite: return .all
+    case .legacySite:
+      return (sites.isEmpty ? allows(.site) : hasConfiguration) ? .all : .enabled
     case .unverifiedSite: return .enabled
     case .rss, .unavailable:
       return .unavailable

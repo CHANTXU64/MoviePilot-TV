@@ -233,6 +233,23 @@ final class FeaturePermissionTests: XCTestCase {
     XCTAssertFalse(current.canManageDownloads)
   }
 
+  func testUnconfirmedVersionUsesSiteBeforeRSSForSearchOnlyAccounts() async {
+    let searchOnly = user(categories: ["search": true])
+    XCTAssertEqual(AccessPolicy(user: searchOnly, version: .unknown).searchSiteSource, .unverifiedSite)
+    XCTAssertEqual(
+      AccessPolicy(user: searchOnly, version: BackendVersion("v3.3.5").pending).searchSiteSource, .unverifiedSite)
+    XCTAssertEqual(AccessPolicy(user: searchOnly, version: BackendVersion("v3.3.4")).searchSiteSource, .rss)
+    XCTAssertEqual(AccessPolicy(user: searchOnly, version: BackendVersion("v3.3.5")).searchSiteSource, .site)
+
+    let api = service(searchOnly, version: nil)
+    let filter = SiteFilterViewModel(apiService: api)
+    await filter.loadSites()
+    XCTAssertEqual(filter.siteScope.range, .enabled)
+    XCTAssertEqual(filter.availableSites.map(\.id), [1, 2])
+    XCTAssertNil(filter.siteLoadError)
+    XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["site"])
+  }
+
   func testSearchUsesAllEnabledOptionsAndSubscriptionEditorUsesOnlyRSS() async throws {
     for categories in [
       ["search": true], ["search": true, "subscribe": true],
@@ -340,19 +357,19 @@ final class FeaturePermissionTests: XCTestCase {
     XCTAssertNil(filter.sitesString)
   }
 
-  func testSettingsReloadAfterCompletedRSSUsesNewSourceWithoutTrimmingPreferences() async {
+  func testSettingsReloadFromUnconfirmedVersionUsesSiteWithoutTrimmingPreferences() async {
     let api = service(user(categories: ["search": true]), version: nil)
     let model = SystemViewModel(apiService: api)
     let previous = model.defaultSearchSites
     defer { model.defaultSearchSites = previous }
     model.defaultSearchSites = [2, 3]
     await model.loadSites()
-    XCTAssertEqual(model.availableSites.map(\.id), [1])
+    XCTAssertEqual(model.availableSites.map(\.id), [1, 2])
     api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
     await model.loadSites()
     XCTAssertEqual(model.availableSites.map(\.id), [1, 2])
     XCTAssertEqual(model.defaultSearchSites, [2, 3])
-    XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["rss", "site"])
+    XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["site", "site"])
   }
 
   func testVersionLostDuringSiteRefreshDoesNotPublishOptionsAsFullConfiguration() async throws {
@@ -368,39 +385,57 @@ final class FeaturePermissionTests: XCTestCase {
     }
     api.settingsForTesting = nil
     try XCTUnwrap(FeaturePermissionProtocol.takePending()).finishSiteOptions()
+    let retry = ContinuousClock.now + .seconds(3)
+    while !FeaturePermissionProtocol.waitingForResponse && ContinuousClock.now < retry {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    try XCTUnwrap(FeaturePermissionProtocol.takePending()).finishSiteOptions()
     await refresh.value
-    XCTAssertEqual(filter.siteScope.range, .subscription)
-    XCTAssertEqual(filter.availableSites.map(\.id), [1])
-    XCTAssertNil(filter.sitesString)
-    XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["site", "site", "rss"])
+    XCTAssertEqual(filter.siteScope.range, .enabled)
+    XCTAssertEqual(filter.availableSites.map(\.id), [2])
+    XCTAssertEqual(filter.sitesString, "2")
+    XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["site", "site", "site"])
   }
 
   func testEachSiteWaiterChecksSourceAgainBeforePublishing() async throws {
     let api = service(user(categories: ["search": true]), version: nil, mode: "late")
     let first = SiteFilterViewModel(apiService: api)
     let second = SiteFilterViewModel(apiService: api)
-    var results: [SearchSiteScope.Range] = []
-    // 两个调用方等同一次 RSS 请求。第一个拿到结果后版本补齐，另一个不能给旧响应贴新来源。
+    var results: [[Int]] = []
+    // 两个调用方共用第一次 /site/ 请求。版本补齐后，另一个等待者必须重读。
     let publish: (SearchSiteScope) -> Void = { scope in
-      results.append(scope.range)
+      XCTAssertEqual(scope.range, .enabled)
+      results.append(scope.sites.map(\.id))
       if results.count == 1 { api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5") }
     }
     let initial = Task { await first.loadSites(onSuccess: publish) }
-    defer { initial.cancel() }
+    let secondLoad = Task { await second.loadSites(onSuccess: publish) }
+    defer {
+      initial.cancel()
+      secondLoad.cancel()
+    }
     let deadline = ContinuousClock.now + .seconds(3)
-    while !FeaturePermissionProtocol.waitingForResponse && ContinuousClock.now < deadline {
+    while !(first.isLoadingSites && second.isLoadingSites && FeaturePermissionProtocol.waitingForResponse)
+      && ContinuousClock.now < deadline {
       try await Task.sleep(for: .milliseconds(10))
     }
-    let pending = try XCTUnwrap(FeaturePermissionProtocol.takePending())
-    Task { @MainActor in pending.finishRSS() }
-    await second.loadSites(onSuccess: publish)
+    XCTAssertTrue(first.isLoadingSites && second.isLoadingSites)
+    XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["site"])
+    try XCTUnwrap(FeaturePermissionProtocol.takePending()).finishSiteOptions(id: 1)
+    let retry = ContinuousClock.now + .seconds(3)
+    while !FeaturePermissionProtocol.waitingForResponse && ContinuousClock.now < retry {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    try XCTUnwrap(FeaturePermissionProtocol.takePending()).finishSiteOptions()
     await initial.value
-    XCTAssertEqual(results, [.subscription, .enabled])
-    XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["rss", "site"])
-    XCTAssertEqual([first, second].compactMap { $0.siteScope.query(for: []) }, ["1,2"])
+    await secondLoad.value
+    XCTAssertEqual(results, [[1], [2]])
+    XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["site", "site"])
+    XCTAssertEqual([first, second].filter { $0.siteScope.range == .unavailable }.count, 1)
+    XCTAssertEqual([first, second].compactMap { $0.siteScope.query(for: []) }, ["2"])
   }
 
-  func testVersionConfirmedWhileLoadingRSSUsesEnabledSearchSites() async throws {
+  func testVersionConfirmedWhileLoadingSiteUsesEnabledSearchSites() async throws {
     let api = service(user(categories: ["search": true]), version: nil, mode: "late")
     let filter = SiteFilterViewModel(apiService: api)
     filter.selectedSites = []
@@ -411,34 +446,51 @@ final class FeaturePermissionTests: XCTestCase {
       try await Task.sleep(for: .milliseconds(10))
     }
     api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
-    try XCTUnwrap(FeaturePermissionProtocol.takePending()).finishRSS()
+    try XCTUnwrap(FeaturePermissionProtocol.takePending()).finishSiteOptions()
+    let retry = ContinuousClock.now + .seconds(3)
+    while !FeaturePermissionProtocol.waitingForResponse && ContinuousClock.now < retry {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    try XCTUnwrap(FeaturePermissionProtocol.takePending()).finishSiteOptions()
     await load.value
     XCTAssertEqual(filter.siteScope.range, .enabled)
-    XCTAssertEqual(filter.sitesString, "1,2")
-    XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["rss", "site"])
+    XCTAssertEqual(filter.sitesString, "2")
+    XCTAssertEqual(FeaturePermissionProtocol.requests.map(\.lastPathComponent), ["site", "site"])
   }
 
   func testOnlyConfirmedFullResponseCanRemoveSavedSites() async throws {
     for (mode, version, expected) in [
       ("options", "v3.3.5", [1, 3, 9]), ("empty", "v3.3.5", [1, 3, 9]),
       ("failed", "v3.3.5", [1, 3, 9]), ("full", "v3.3.5", [1, 3]),
-      ("full", "v3.3.4", [1, 3]), ("full", nil, [1, 3, 9]),
+      ("options", "v3.3.4", [1, 3, 9]), ("full", "v3.3.4", [1, 3]),
+      ("full", nil, [1, 3, 9]),
     ] {
       let api = service(user(), version: version, mode: mode)
       let settings = SystemViewModel(apiService: api)
       settings.defaultSearchSites = [1, 3, 9]
       await settings.loadSites()
-      XCTAssertEqual(settings.defaultSearchSites.sorted(), expected, mode)
+      XCTAssertEqual(settings.defaultSearchSites.sorted(), expected, "\(mode) @ \(version ?? "nil")")
       XCTAssertEqual(settings.siteLoadError != nil, mode == "failed")
       settings.defaultSearchSites = []
     }
-    for version in ["v3.3.4", nil] {
-      let api = service(user(categories: ["search": true]), version: version)
-      let scope = try await api.fetchSearchableSites()
-      XCTAssertEqual(scope.range, .subscription)
-      XCTAssertNil(scope.query(for: []))
-      XCTAssertEqual(scope.sites.map(\.id), [1])
+    for mode in ["options", "empty"] {
+      let upgradedLegacy = service(
+        user(["manage.site": false], categories: ["search": true, "manage": true]),
+        version: "v3.3.4", mode: mode)
+      let upgradedScope = try await upgradedLegacy.fetchSearchableSites()
+      XCTAssertEqual(upgradedScope.range, .enabled, mode)
+      XCTAssertEqual(upgradedScope.normalized([1, 3, 9]), [1, 3, 9], mode)
     }
+    let legacy = service(user(categories: ["search": true]), version: "v3.3.4")
+    let legacyScope = try await legacy.fetchSearchableSites()
+    XCTAssertEqual(legacyScope.range, .subscription)
+    XCTAssertNil(legacyScope.query(for: []))
+    XCTAssertEqual(legacyScope.sites.map(\.id), [1])
+    let unconfirmed = service(user(categories: ["search": true]), version: nil)
+    let unconfirmedScope = try await unconfirmed.fetchSearchableSites()
+    XCTAssertEqual(unconfirmedScope.range, .enabled)
+    XCTAssertEqual(unconfirmedScope.query(for: []), "1,2")
+    XCTAssertEqual(unconfirmedScope.sites.map(\.id), [1, 2])
   }
 
   func testMemberRuleQueriesKeepValidGroupsAndApplyValidRulesAmongSparseEntries() async throws {
@@ -511,16 +563,12 @@ private final class FeaturePermissionProtocol: URLProtocol {
     Self.lock.withLock { if Self.pending === self { Self.pending = nil } }
   }
 
-  func finishSiteOptions() {
-    send(body: #"[{"id":2,"name":"二","is_active":true}]"#, status: 200)
+  func finishSiteOptions(id: Int = 2) {
+    send(body: #"[{"id":\#(id),"name":"站点\#(id)","is_active":true}]"#, status: 200)
   }
 
   func failRefresh() {
     send(body: "{}", status: 500)
-  }
-
-  func finishRSS() {
-    send(body: #"[{"id":1,"name":"一","is_active":true}]"#, status: 200)
   }
 
   override func startLoading() {
@@ -532,7 +580,9 @@ private final class FeaturePermissionProtocol: URLProtocol {
     switch path {
     case _ where url.pathComponents[1] == "denied": status = 403; body = "{}"
     case "site":
-      if url.pathComponents[1] == "reenter" || (url.pathComponents[1] == "refresh" && Self.requests.count > 1) {
+      if url.pathComponents[1] == "reenter" || url.pathComponents[1] == "late"
+        || (url.pathComponents[1] == "refresh" && Self.requests.count > 1)
+      {
         Self.lock.withLock { Self.pending = self }
         return
       }
@@ -546,7 +596,7 @@ private final class FeaturePermissionProtocol: URLProtocol {
       if url.pathComponents[1] == "late" {
         Self.lock.withLock { Self.pending = self }
       } else {
-        finishRSS()
+        finishSiteOptions(id: 1)
       }
       return
     case "download/clients": body = "[]"
