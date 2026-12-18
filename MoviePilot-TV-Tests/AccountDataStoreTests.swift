@@ -90,13 +90,13 @@ final class AccountDataStoreTests: XCTestCase {
     return manager
   }
 
-  private func sampleCredential(subscriptionID: Int? = 55) -> EpisodeTrialCredential {
+  private func sampleCredential(subscriptionID: Int? = 55, season: Int = 1, episode: Int = 2) -> EpisodeTrialCredential {
     let target = EpisodeTrialTarget(
       identity: MediaIdentity(source: "themoviedb", mediaId: "101"),
-      season: 1, episodeGroup: nil, seasonKey: "101-1", episodeKey: "101-1-2",
-      episodeNumber: 2, title: "剧集"
+      season: season, episodeGroup: nil, seasonKey: "101-\(season)", episodeKey: "101-\(season)-\(episode)",
+      episodeNumber: episode, title: "剧集"
     )
-    var credential = EpisodeTrialCredential(marker: "trial-marker-1", target: target, owner: "admin")
+    var credential = EpisodeTrialCredential(marker: "trial-marker-\(season)-\(episode)", target: target, owner: "admin")
     credential.subscriptionID = subscriptionID
     return credential
   }
@@ -245,6 +245,42 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertEqual(
       PlaybackVersionStore(profile: profile, defaults: defaults).preference(for: fileB), .remembered("source-b"),
       "核实结果切换为另一 owner 时，旧实例不得把待核对跳过项落盘覆盖原记录")
+  }
+
+  func testFirstUnverifiedSkippedPlaybackVersionStaysInMemoryAndDoesNotFlushDiskOnVerification() async throws {
+    // 先由 ownerA 在共享 profileKey 上记住选版后退出登录。
+    await configureAdmin(owner: ownerA)
+    let manager = launch()
+    _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
+    let profile = try XCTUnwrap(manager.current.profileKey)
+    let file = ServerFileRef(server: "emby", itemID: "item-first-unverified")
+    PlaybackVersionStore(accountData: manager.current.accountData).remember("source-a", for: file)
+    XCTAssertEqual(
+      PlaybackVersionStore(profile: profile, defaults: defaults).preference(for: file), .remembered("source-a"))
+    manager.logout()
+
+    // ownerB 登录时首次归属接口超时（account == nil），在首次未核实态跳过坏版本。
+    await configureAdmin(owner: nil)
+    _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
+    let api = manager.current
+    XCTAssertNil(api.session.account)
+    XCTAssertTrue(api.session.ownership.pending)
+    let versionStore = PlaybackVersionStore(accountData: api.accountData)
+    XCTAssertEqual(versionStore.preference(for: file), .remembered("source-a"))
+    XCTAssertTrue(versionStore.forget("source-a", for: file))
+    XCTAssertEqual(versionStore.preference(for: file), .automatic)
+    XCTAssertEqual(
+      PlaybackVersionStore(profile: profile, defaults: defaults).preference(for: file), .remembered("source-a"))
+
+    // 首次核实为 ownerB（沿用同一 APIService 实例）：跳过项继续在内存生效，不得自动回写删掉原磁盘记录。
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerB)"}}"#)
+    await api.verifyAccount()
+    XCTAssertTrue(api.isValid)
+    XCTAssertEqual(api.session.account?.owner, .verified(ownerB))
+    XCTAssertEqual(versionStore.preference(for: file), .automatic, "首次未核实记下的跳过项在当前实例内存继续生效")
+    XCTAssertEqual(
+      PlaybackVersionStore(profile: profile, defaults: defaults).preference(for: file), .remembered("source-a"),
+      "首次核实归属时不得把无原归属可比对的跳过项补写落盘")
   }
 
   func testPendingTrialCancelIntentAndSentReceiptPersistThroughRepositoryAndRejectAfterInvalidation() async throws {
@@ -501,6 +537,192 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertNil(first.current.accountData.openTrialPartition(), "存在未完成迁入日志时不得打开半迁移分区")
     XCTAssertFalse(first.current.sessionScope.episodeTrial.isPartitionOpen)
     XCTAssertTrue(first.current.sessionScope.episodeTrial.credentials.isEmpty)
+  }
+
+  private func seedLegacyJournalAndUnsupportedSeason2() async throws -> (
+    manager: SessionManager, legacy: String, targetA: AccountIdentity, unsupportedTarget: AccountIdentity
+  ) {
+    let profile = "\(server)|user:1"
+    let legacy = EpisodeTrialStorage.legacyPrefix + profile
+    let targetA = AccountIdentity(profileKey: profile, owner: .verified(ownerA))
+    let unsupportedTarget = AccountIdentity(profileKey: profile, owner: .unsupported)
+    let season1 = sampleCredential(subscriptionID: 77, season: 1, episode: 2)
+    let season2 = sampleCredential(subscriptionID: 88, season: 2, episode: 1)
+
+    // 1. 旧版第一季迁往 ownerA 时日志已落盘，但目标凭据写入失败，留下指向 targetA 的 legacy.outgoing。
+    await configureAdmin(owner: ownerA)
+    defaults.set(try JSONEncoder().encode([season1]), forKey: legacy + ".credentials")
+    let legacyRecord = StoredSessionRecord(
+      formatVersion: StoredSessionRecord.featurePermissionsVersion,
+      revision: 1,
+      baseURL: server,
+      token: "old-token",
+      currentUser: Token(
+        access_token: "", token_type: "bearer", super_user: FlexibleBool(true),
+        permissions: ["discovery": true, "search": true, "subscribe": true, "manage": true],
+        user_id: 1, user_name: "admin", avatar: nil),
+      username: "admin",
+      password: "secret",
+      imageNamespace: UUID().uuidString,
+      ownership: nil,
+      lastConfirmedBackendVersion: "v3.3.5"
+    )
+    XCTAssertTrue(SessionStore(defaults: defaults, keychain: keychain).saveRecordInKeychain(legacyRecord))
+
+    defaults.refusedKey = EpisodeTrialStorage.key(for: targetA, slot: .credentials)
+    let manager = launch()
+    await manager.current.refreshCurrentUserForStartup()
+    XCTAssertEqual(manager.session.account, targetA)
+    XCTAssertEqual(manager.session.pendingTrialMigration, legacy)
+    XCTAssertNotNil(defaults.data(forKey: legacy + ".outgoing"))
+    XCTAssertNil(defaults.data(forKey: EpisodeTrialStorage.key(for: targetA, slot: .credentials)))
+
+    // 2. 登出后 owner 接口被拦截，在全新的 .unsupported 分区建立第二季试看（记录 migrationSource = unsupported）。
+    manager.logout()
+    defaults.refusedKey = nil
+    await configureAdmin(owner: nil)
+    await stub.respond("/widget/context", status: 403, json: #"{"detail":"forbidden"}"#)
+    _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
+    XCTAssertEqual(manager.session.account, unsupportedTarget)
+    XCTAssertEqual(manager.session.ownership.migrationSource, unsupportedTarget.trialKey)
+    try manager.current.accountData.writeTrialData(
+      try JSONEncoder().encode([season2]), to: .credentials, for: unsupportedTarget, policy: .maintenance)
+    return (manager, legacy, targetA, unsupportedTarget)
+  }
+
+  func testMultipleMigrationSourcesDirectRecoveryMergesBothSeasonsWithoutLosingLegacyCredential() async throws {
+    let (manager, legacy, targetA, unsupportedTarget) = try await seedLegacyJournalAndUnsupportedSeason2()
+
+    // 接口恢复后直接核实 ownerA：先跑完 legacy.outgoing 迁入第一季，再合并 unsupported 第二季，一次核实即完整打开。
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await manager.current.verifyAccount(.foreground)
+    XCTAssertEqual(manager.session.account, targetA)
+    XCTAssertNil(manager.session.pendingTrialMigration)
+    XCTAssertNil(manager.session.ownership.migrationSource)
+    XCTAssertNil(defaults.data(forKey: legacy + ".outgoing"))
+    XCTAssertNil(defaults.data(forKey: legacy + ".credentials"))
+    XCTAssertFalse(manager.accountData.hasTrialData(for: unsupportedTarget))
+    XCTAssertTrue(manager.current.sessionScope.episodeTrial.isPartitionOpen)
+    let mergedIDs = Set(manager.current.sessionScope.episodeTrial.credentials.compactMap(\.subscriptionID))
+    XCTAssertEqual(mergedIDs, [77, 88], "双迁移来源同时存在时应保留两季试看凭据")
+  }
+
+  func testMultipleMigrationSourcesDrainIncomingJournalBeforeMergingUnsupportedFallback() async throws {
+    let (manager, legacy, targetA, unsupportedTarget) = try await seedLegacyJournalAndUnsupportedSeason2()
+
+    // 3a. 若磁盘仍拒绝写入 targetA：恢复 ownerA 时立即把 unsupported 绑定到 targetA（清空 migrationSource），
+    //     但执行阶段先被 legacy.outgoing 挡住，不提前改写 targetA，也不让第二来源悬空。
+    defaults.refusedKey = EpisodeTrialStorage.key(for: targetA, slot: .credentials)
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await manager.current.verifyAccount(.startup)
+    XCTAssertEqual(manager.session.account, targetA)
+    XCTAssertEqual(
+      manager.session.ownership.trialMigration,
+      AccountOwnership.TrialMigration(source: unsupportedTarget.trialKey, destination: targetA.trialKey))
+    XCTAssertNil(manager.session.ownership.migrationSource, "确认目标为 ownerA 后第二来源必须立即绑定，不得留在未绑定状态")
+    XCTAssertFalse(manager.current.sessionScope.episodeTrial.isPartitionOpen)
+    XCTAssertNotNil(defaults.data(forKey: legacy + ".outgoing"))
+    XCTAssertNotNil(defaults.data(forKey: EpisodeTrialStorage.key(for: unsupportedTarget, slot: .credentials)))
+
+    // 3b. 磁盘恢复后冷启动仍核实为 ownerA：先完成 legacy.outgoing 迁入第一季，再合并 unsupported 第二季，两季均保留且分区打开。
+    defaults.refusedKey = nil
+    let restarted = launch()
+    await restarted.current.refreshCurrentUserForStartup()
+    XCTAssertEqual(restarted.session.account, targetA)
+    XCTAssertNil(restarted.session.pendingTrialMigration)
+    XCTAssertNil(restarted.session.ownership.migrationSource)
+    XCTAssertNil(defaults.data(forKey: legacy + ".outgoing"))
+    XCTAssertNil(defaults.data(forKey: legacy + ".credentials"))
+    XCTAssertFalse(restarted.accountData.hasTrialData(for: unsupportedTarget))
+    XCTAssertTrue(restarted.current.sessionScope.episodeTrial.isPartitionOpen)
+    let mergedIDs = Set(restarted.current.sessionScope.episodeTrial.credentials.compactMap(\.subscriptionID))
+    XCTAssertEqual(mergedIDs, [77, 88], "冷启动仍核实为 ownerA 时应先清历史迁入日志再合并新来源，保留两季凭据")
+  }
+
+  func testMultipleMigrationSourcesInterruptedRecoveryPreventsOtherOwnerFromClaimingSecondSource() async throws {
+    let (manager, legacy, targetA, unsupportedTarget) = try await seedLegacyJournalAndUnsupportedSeason2()
+
+    defaults.refusedKey = EpisodeTrialStorage.key(for: targetA, slot: .credentials)
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await manager.current.verifyAccount(.startup)
+    XCTAssertEqual(
+      manager.session.ownership.trialMigration,
+      AccountOwnership.TrialMigration(source: unsupportedTarget.trialKey, destination: targetA.trialKey))
+    XCTAssertNil(manager.session.ownership.migrationSource)
+
+    // 磁盘恢复后冷启动核实为 ownerB：已绑定给 targetA 的第二来源必须放弃绑定，严禁被 ownerB 认领。
+    defaults.refusedKey = nil
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerB)"}}"#)
+    let restarted = launch()
+    await restarted.current.refreshCurrentUserForStartup()
+    XCTAssertEqual(restarted.session.account?.owner, .verified(ownerB))
+    XCTAssertNil(restarted.session.pendingTrialMigration)
+    XCTAssertNil(restarted.session.ownership.migrationSource)
+    XCTAssertTrue(restarted.current.sessionScope.episodeTrial.isPartitionOpen)
+    XCTAssertTrue(restarted.current.sessionScope.episodeTrial.credentials.isEmpty, "冷启动切换为 ownerB 时不得认领 ownerA 的第二季试看")
+    XCTAssertNotNil(defaults.data(forKey: legacy + ".outgoing"))
+    XCTAssertNotNil(defaults.data(forKey: EpisodeTrialStorage.key(for: unsupportedTarget, slot: .credentials)))
+  }
+
+  func testMultipleMigrationSourcesInterruptedRecoveryPreservesSecondSourceAcrossRenewal() async throws {
+    let (manager, legacy, targetA, unsupportedTarget) = try await seedLegacyJournalAndUnsupportedSeason2()
+
+    defaults.refusedKey = EpisodeTrialStorage.key(for: targetA, slot: .credentials)
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await manager.current.verifyAccount(.startup)
+    XCTAssertEqual(
+      manager.session.ownership.trialMigration,
+      AccountOwnership.TrialMigration(source: unsupportedTarget.trialKey, destination: targetA.trialKey))
+    XCTAssertNil(manager.session.ownership.migrationSource)
+
+    // ownerA 自动续期时归属接口暂时超时，但已绑定的 trialMigration 随续期保留。
+    await stub.respond("/widget/context", status: -1)
+    await stub.respond(
+      "/login/access-token",
+      json: #"{"access_token":"renewed-ownerA-token","token_type":"bearer","user_id":1,"user_name":"admin","super_user":true}"#
+    )
+    _ = try await manager.reloginStoredSession()
+    XCTAssertTrue(manager.session.ownership.pending)
+    XCTAssertEqual(
+      manager.session.ownership.trialMigration,
+      AccountOwnership.TrialMigration(source: unsupportedTarget.trialKey, destination: targetA.trialKey))
+
+    // 磁盘与归属接口恢复后再次核实 ownerA：两季凭据均应完整恢复。
+    defaults.refusedKey = nil
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await manager.current.verifyAccount(.startup)
+    XCTAssertEqual(manager.session.account, targetA)
+    XCTAssertNil(manager.session.pendingTrialMigration)
+    XCTAssertNil(defaults.data(forKey: legacy + ".outgoing"))
+    XCTAssertFalse(manager.accountData.hasTrialData(for: unsupportedTarget))
+    XCTAssertTrue(manager.current.sessionScope.episodeTrial.isPartitionOpen)
+    let mergedIDs = Set(manager.current.sessionScope.episodeTrial.credentials.compactMap(\.subscriptionID))
+    XCTAssertEqual(mergedIDs, [77, 88], "ownerA 自动续期后恢复核实不得丢失第二季试看凭据")
+  }
+
+  func testClearingUnsupportedSourceDoesNotBlockRetryingRemainingIncomingJournal() async throws {
+    let (manager, legacy, targetA, unsupportedTarget) = try await seedLegacyJournalAndUnsupportedSeason2()
+
+    defaults.refusedKey = EpisodeTrialStorage.key(for: targetA, slot: .credentials)
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await manager.current.verifyAccount(.startup)
+    XCTAssertEqual(
+      manager.session.ownership.trialMigration,
+      AccountOwnership.TrialMigration(source: unsupportedTarget.trialKey, destination: targetA.trialKey))
+    XCTAssertFalse(manager.current.sessionScope.episodeTrial.isPartitionOpen)
+
+    // 清除 .unsupported 后会话里的 pendingTrialMigration 变为 nil，但 legacy.outgoing 仍在磁盘上。
+    try manager.clearAccountData(unsupportedTarget)
+    XCTAssertNil(manager.session.pendingTrialMigration)
+    XCTAssertNotNil(defaults.data(forKey: legacy + ".outgoing"))
+    XCTAssertFalse(manager.current.sessionScope.episodeTrial.isPartitionOpen)
+
+    // 磁盘恢复后在同一会话内再次核对，不得因 pendingTrialMigration == nil 提前返回，应直接恢复第一季并打开分区。
+    defaults.refusedKey = nil
+    await manager.current.verifyAccount(.startup)
+    XCTAssertNil(defaults.data(forKey: legacy + ".outgoing"))
+    XCTAssertTrue(manager.current.sessionScope.episodeTrial.isPartitionOpen)
+    XCTAssertEqual(manager.current.sessionScope.episodeTrial.credentials.compactMap(\.subscriptionID), [77])
   }
 
   func testOutgoingTrialJournalBlocksOpeningTrialPartition() async throws {

@@ -467,7 +467,7 @@ final class SessionManager: ObservableObject {
     let unchangedProbe = probe && session.backendVersion == version
       && currentUser == session.currentUser && transition.ownership == session.ownership
       && (!verifiedPermissions || recordFormatVersion != nil)
-    if unchangedProbe && (!session.canMaintainAccount || session.pendingTrialMigration == nil) {
+    if unchangedProbe && !accountData.hasResumableTrialMigration(for: session) {
       previous.applyCheck(check)
       return
     }

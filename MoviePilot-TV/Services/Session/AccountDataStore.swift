@@ -102,6 +102,14 @@ final class AccountDataStore {
       || EpisodeTrialStorage.incomingJournalSource(for: account, defaults: defaults) != nil
   }
 
+  /// 当前会话是否存在可由 `prepareTrialPartition` 续跑的试看迁移（含已绑定迁移或指向已核实账号的未完成迁入日志）。
+  func hasResumableTrialMigration(for state: APIServiceSessionState) -> Bool {
+    guard state.canMaintainAccount else { return false }
+    if state.pendingTrialMigration != nil { return true }
+    guard let account = state.account, case .verified = account.owner else { return false }
+    return EpisodeTrialStorage.incomingJournalSource(for: account, defaults: defaults) != nil
+  }
+
   func hasTrialData(for account: AccountIdentity) -> Bool {
     EpisodeTrialStorage.hasData(for: account, defaults: defaults)
   }
@@ -109,21 +117,36 @@ final class AccountDataStore {
   func prepareTrialPartition(
     for account: AccountIdentity, ownership: inout AccountOwnership
   ) -> TrialPartitionPreparation {
+    // 1. 核实目标归属后立即绑定尚未定目标的 migrationSource，避免第一份迁入日志重试失败时
+    //    把第二来源留在未绑定的 migrationSource 里（否则换账号可能误认领，同账号续期则会丢失）。
     ownership.bindTrialMigration(to: account)
-    if case .verified = account.owner,
-      ownership.trialMigration == nil,
-      let source = EpisodeTrialStorage.incomingJournalSource(for: account, defaults: defaults)
-    {
-      // 迁入日志已由原会话固定目标为当前已核实 owner：登出后重新登录同一账号时续跑迁移或回滚，
-      // 既阻止打开半迁移分区，也避免因会话记录已清而永久锁死该账号的试看分区。
-      // `.unsupported` 分区只按 server+user_id 标识，登出重登无法证明仍是同一账号，不跨登出自动续迁。
-      ownership.trialMigration = AccountOwnership.TrialMigration(source: source, destination: account.trialKey)
-    }
     let freshFallback = account.owner == .unsupported
       && !EpisodeTrialStorage.hasData(for: account, defaults: defaults)
     var upgradedFromLegacy = false
+    if case .verified = account.owner {
+      // 2. 先完成磁盘上已经固定指向当前已核实目标的未完成迁入日志，再执行已绑定的新迁移（如 .unsupported 反向迁回），
+      //    防止新来源先改写目标分区导致旧日志按原值校验跳过凭据并删除来源。
+      //    `.unsupported` 分区只按 server+user_id 标识，登出重登无法证明仍是同一账号，不跨登出自动续迁。
+      for incoming in EpisodeTrialStorage.incomingJournalSources(for: account, defaults: defaults) {
+        if incoming.hasPrefix(EpisodeTrialStorage.legacyPrefix) {
+          upgradedFromLegacy = true
+        }
+        if EpisodeTrialStorage.migrate(from: incoming, to: account, defaults: defaults) {
+          if ownership.trialMigration?.source == incoming {
+            ownership.trialMigration = nil
+          }
+        } else {
+          if ownership.trialMigration == nil {
+            ownership.trialMigration = AccountOwnership.TrialMigration(source: incoming, destination: account.trialKey)
+          }
+          return TrialPartitionPreparation(upgradedFromLegacy: upgradedFromLegacy, migrationCompleted: false)
+        }
+      }
+    }
     if let source = ownership.trialMigration?.source {
-      upgradedFromLegacy = source.hasPrefix(EpisodeTrialStorage.legacyPrefix)
+      if source.hasPrefix(EpisodeTrialStorage.legacyPrefix) {
+        upgradedFromLegacy = true
+      }
       if EpisodeTrialStorage.migrate(from: source, to: account, defaults: defaults) {
         ownership.trialMigration = nil
       } else {
@@ -172,11 +195,18 @@ final class AccountDataScope {
     let sourceID: String
   }
 
+  private enum SkippedVersionFlushTarget {
+    /// 首次未核实态无原归属可比对，仅在当前实例内存生效，避免首次核实为其他 owner 后误删共享偏好。
+    case memoryOnly
+    /// 待核对态记录上次确认的归属，核实为同一账号后自动补写磁盘。
+    case verifiedAccount(AccountIdentity)
+  }
+
   private weak var apiService: APIService?
   let store: AccountDataStore
   private let preferenceChangeSubject = PassthroughSubject<AccountPreferenceID, Never>()
-  /// 待核对期间不改写磁盘上的选版记忆，仅在本实例内存里跳过首帧前确认不可播的坏版本。
-  private var skippedPlaybackVersions: Set<SkippedPlaybackVersion> = []
+  /// 待核对或首次未核实期间不改写磁盘上的选版记忆，仅在本实例内存里跳过首帧前确认不可播的坏版本。
+  private var skippedPlaybackVersions: [SkippedPlaybackVersion: SkippedVersionFlushTarget] = [:]
 
   /// 按偏好键发布的变更流。供消费方按需订阅，避免无关偏好触发整屏刷新。
   var preferenceChanges: AnyPublisher<AccountPreferenceID, Never> {
@@ -310,33 +340,41 @@ final class AccountDataScope {
 
   func isPlaybackVersionSkipped(_ sourceID: String, for file: ServerFileRef) -> Bool {
     guard validService != nil else { return false }
-    return skippedPlaybackVersions.contains(SkippedPlaybackVersion(file: file, sourceID: sourceID))
+    return skippedPlaybackVersions[SkippedPlaybackVersion(file: file, sourceID: sourceID)] != nil
   }
 
   @discardableResult
   func skipPlaybackVersion(_ sourceID: String, for file: ServerFileRef) -> Bool {
-    guard hasPreferenceAccount else { return false }
-    skippedPlaybackVersions.insert(SkippedPlaybackVersion(file: file, sourceID: sourceID))
+    guard let service = validService, service.profileKey != nil else { return false }
+    let key = SkippedPlaybackVersion(file: file, sourceID: sourceID)
+    if skippedPlaybackVersions[key] == nil {
+      skippedPlaybackVersions[key] =
+        service.session.account.map(SkippedVersionFlushTarget.verifiedAccount) ?? .memoryOnly
+    }
     return true
   }
 
   func clearSkippedPlaybackVersions(for file: ServerFileRef? = nil) {
     if let file {
-      skippedPlaybackVersions = skippedPlaybackVersions.filter { $0.file != file }
+      skippedPlaybackVersions = skippedPlaybackVersions.filter { $0.key.file != file }
     } else {
       skippedPlaybackVersions.removeAll()
     }
   }
 
-  /// 归属核实后把待核对期间仅在内存跳过的坏选版同步落盘，避免冷重启后再试一次同一坏源。
+  /// 归属核实后把待核对期间仅在内存跳过的坏选版同步落盘，避免冷重启后再试一次同一坏源；
+  /// 首次未核实期间记下的跳过项没有可比对的原归属，仅保留在内存而不自动改写磁盘。
   func flushSkippedPlaybackVersionsIfAllowed() {
     guard !skippedPlaybackVersions.isEmpty else { return }
     let versionStore = PlaybackVersionStore(accountData: self)
-    for skipped in Array(skippedPlaybackVersions) {
+    for (skipped, target) in Array(skippedPlaybackVersions) {
       guard let service = validService, service.session.canMaintainAccount else { return }
-      guard skippedPlaybackVersions.contains(skipped) else { continue }
+      guard case .verifiedAccount(let expectedAccount) = target,
+        service.session.account == expectedAccount
+      else { continue }
+      guard skippedPlaybackVersions[skipped] != nil else { continue }
       if versionStore.forget(skipped.sourceID, for: skipped.file) {
-        skippedPlaybackVersions.remove(skipped)
+        skippedPlaybackVersions.removeValue(forKey: skipped)
       }
     }
   }
