@@ -390,6 +390,9 @@ class APIService: ObservableObject {
   /// 后端确认的跨来源映射与名称识别的反向缓存按服务器隔离，换账号仍可复用。
   let mediaMappingStore: MediaMappingStore
   let recognitionRejectionStore: MediaRecognitionRejectionStore
+  private let accountDataStore: AccountDataStore
+  /// 绑定本会话实例的账号本地数据入口。实例失效后一律拒绝读写。
+  private(set) lazy var accountData = AccountDataScope(apiService: self, store: accountDataStore)
 
   var baseURL: String { session.baseURL }
   var token: String? { session.token }
@@ -508,10 +511,11 @@ class APIService: ObservableObject {
 
   required init(
     state: APIServiceSessionState, sessionConfiguration: URLSessionConfiguration,
-    cookies: [HTTPCookie], mediaStores: ServerMediaStores
+    cookies: [HTTPCookie], mediaStores: ServerMediaStores, accountData: AccountDataStore
   ) {
     mediaMappingStore = mediaStores.mappings
     recognitionRejectionStore = mediaStores.rejections
+    accountDataStore = accountData
     session = state
     self.sessionConfiguration = sessionConfiguration.copy() as! URLSessionConfiguration
     runtime = APIServiceSessionRuntime(

@@ -1008,7 +1008,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   ) {
     let session = PlaybackSession(
       prepared: prepared, startPosition: position, reporter: reporter,
-      trackStore: TrackMemoryStore(profile: apiService?.profileKey), versionStore: scope.versionStore,
+      trackStore: apiService.map { TrackMemoryStore(accountData: $0.accountData) } ?? TrackMemoryStore(profile: nil),
+      versionStore: scope.versionStore,
       startup: PlaybackStartup(requested: requested, prewarm: prewarm))
     session.episodeQueue = self
     session.onFailure = { [weak self, weak session] message in

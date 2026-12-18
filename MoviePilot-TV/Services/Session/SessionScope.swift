@@ -185,7 +185,7 @@ final class SessionScope {
 
   private static func makeTrial(_ apiService: APIService, playback: PlaybackCoordinator) -> EpisodeTrialService {
     EpisodeTrialService(
-      api: apiService, defaults: apiService.sessionManager?.store.defaults ?? .standard, activateImmediately: false,
+      api: apiService, activateImmediately: false,
       libraryScan: { [weak playback] context, scope in
         await playback?.requestLibraryScan(context: context, scope: scope)
       }

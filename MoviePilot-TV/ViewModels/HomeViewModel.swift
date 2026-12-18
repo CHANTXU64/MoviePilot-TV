@@ -17,7 +17,7 @@ class HomeViewModel: ObservableObject {
     get { displayedLatestMediaServer }
     set {
       displayedLatestMediaServer = newValue
-      if let key = latestMediaSelectedServerKey { UserDefaults.standard.set(newValue, forKey: key) }
+      apiService.accountData.setString(newValue, for: .homeLatestMediaServer, policy: .userIntent)
       applyLatestMediaSelection()
     }
   }
@@ -31,7 +31,7 @@ class HomeViewModel: ObservableObject {
     get { displayedContinueWatchingServer }
     set {
       displayedContinueWatchingServer = newValue
-      if let key = continueWatchingSelectedServerKey { UserDefaults.standard.set(newValue, forKey: key) }
+      apiService.accountData.setString(newValue, for: .homeContinueWatchingServer, policy: .userIntent)
       applyContinueWatchingSelection()
     }
   }
@@ -84,12 +84,6 @@ class HomeViewModel: ObservableObject {
   private var continueWatchingPosterFallbacks = ImageFallbackStore<ContinueWatchingPosterIdentity>()
 
   private let apiService: APIService
-  private var latestMediaSelectedServerKey: String? {
-    apiService.profileKey.map { "home.latestMedia.selectedServer.v2_\($0)" }
-  }
-  private var continueWatchingSelectedServerKey: String? {
-    apiService.profileKey.map { "home.continueWatching.selectedServer.v1_\($0)" }
-  }
   /// 「继续观看」一行最多读多少条：横排一次只露 4 张，20 条够翻几屏。
   static let continueWatchingCount = 20
   private var latestMediaByServer: [String: [MediaServerPlayItem]] = [:]
@@ -108,19 +102,8 @@ class HomeViewModel: ObservableObject {
 
   init(apiService service: APIService) {
     self.apiService = service
-    if let key = latestMediaSelectedServerKey {
-      let defaults = UserDefaults.standard
-      if service.session.canMaintainAccount, defaults.object(forKey: key) == nil,
-        let legacyValue = defaults.string(forKey: "home.latestMedia.selectedServer.v1")
-      {
-        defaults.set(legacyValue, forKey: key)
-        defaults.removeObject(forKey: "home.latestMedia.selectedServer.v1")
-      }
-      self.displayedLatestMediaServer = defaults.string(forKey: key) ?? ""
-    }
-    if let key = continueWatchingSelectedServerKey {
-      self.displayedContinueWatchingServer = UserDefaults.standard.string(forKey: key) ?? ""
-    }
+    self.displayedLatestMediaServer = service.accountData.string(for: .homeLatestMediaServer) ?? ""
+    self.displayedContinueWatchingServer = service.accountData.string(for: .homeContinueWatchingServer) ?? ""
 
     // 设置里的应用内播放开关变了：重绘卡片的点击方式和长按菜单（是否能在应用内播放每次都现读）。
     NotificationCenter.default.publisher(for: PlaybackPreferences.inAppPlaybackDidChangeNotification)
@@ -338,7 +321,7 @@ class HomeViewModel: ObservableObject {
     let merged = Self.mergedRow(
       read, enabledServers: catalog.enabledServerNames, previous: latestMediaByServer,
       previousFailures: latestFailures,
-      selected: latestMediaSelectedServerKey.flatMap { UserDefaults.standard.string(forKey: $0) } ?? selectedLatestMediaServer)
+      selected: apiService.accountData.string(for: .homeLatestMediaServer) ?? selectedLatestMediaServer)
     latestMediaByServer = merged.byServer
     let hasFailure = !merged.failures.isEmpty
     if latestLoadFailed != hasFailure { latestLoadFailed = hasFailure }
@@ -361,7 +344,7 @@ class HomeViewModel: ObservableObject {
     let merged = Self.mergedRow(
       items, enabledServers: catalog.enabledServerNames, previous: continueWatchingByServer,
       previousFailures: continueWatchingFailures,
-      selected: continueWatchingSelectedServerKey.flatMap { UserDefaults.standard.string(forKey: $0) } ?? selectedContinueWatchingServer)
+      selected: apiService.accountData.string(for: .homeContinueWatchingServer) ?? selectedContinueWatchingServer)
     continueWatchingByServer = merged.byServer
     let hasFailure = !merged.failures.isEmpty
     if continueWatchingLoadFailed != hasFailure { continueWatchingLoadFailed = hasFailure }

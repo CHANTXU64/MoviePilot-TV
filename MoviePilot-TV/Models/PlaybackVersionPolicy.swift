@@ -112,18 +112,58 @@ struct PlaybackVersionStore {
     let sourceID: String
   }
 
-  private let defaults: UserDefaults
-  private let key: String?
+  private enum Storage {
+    case account(AccountDataScope)
+    case standalone(profile: String?, defaults: UserDefaults)
+  }
+
+  private let storage: Storage
   private let limit: Int
 
-  init(profile: String?, defaults: UserDefaults = .standard, limit: Int = 200) {
-    self.defaults = defaults
-    key = profile?.nilIfBlank.map { "playback.versionMemory.\($0)" }
+  init(accountData: AccountDataScope, limit: Int = 200) {
+    storage = .account(accountData)
     self.limit = limit
   }
 
+  init(profile: String?, defaults: UserDefaults = .standard, limit: Int = 200) {
+    storage = .standalone(profile: profile?.nilIfBlank, defaults: defaults)
+    self.limit = limit
+  }
+
+  private var hasStorage: Bool {
+    switch storage {
+    case .account(let scope): scope.hasPreferenceAccount
+    case .standalone(let profile, _): profile != nil
+    }
+  }
+
+  private func readData() -> Data? {
+    switch storage {
+    case .account(let scope):
+      return scope.data(for: .playbackVersionMemory)
+    case .standalone(let profile, let defaults):
+      guard let profile else { return nil }
+      return defaults.data(forKey: AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: profile))
+    }
+  }
+
+  private func writeData(_ data: Data?, policy: AccountDataWritePolicy) {
+    switch storage {
+    case .account(let scope):
+      scope.setData(data, for: .playbackVersionMemory, policy: policy)
+    case .standalone(let profile, let defaults):
+      guard let profile else { return }
+      let key = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: profile)
+      if let data {
+        defaults.set(data, forKey: key)
+      } else {
+        defaults.removeObject(forKey: key)
+      }
+    }
+  }
+
   private var entries: [Entry] {
-    guard let key, let data = defaults.data(forKey: key) else { return [] }
+    guard let data = readData() else { return [] }
     return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
   }
 
@@ -134,22 +174,24 @@ struct PlaybackVersionStore {
 
   /// 只保留最近手动选过的条目。重播、自动回退都不改变顺序。
   func remember(_ sourceID: String, for file: ServerFileRef) {
-    guard let key, file.server.nilIfBlank != nil, file.itemID.nilIfBlank != nil, sourceID.nilIfBlank != nil else { return }
+    guard hasStorage, file.server.nilIfBlank != nil, file.itemID.nilIfBlank != nil, sourceID.nilIfBlank != nil else { return }
     var list = entries.filter { $0.file != file }
     list.append(Entry(file: file, sourceID: sourceID))
-    defaults.set(try? JSONEncoder().encode(list.suffix(limit)), forKey: key)
+    guard let encoded = try? JSONEncoder().encode(Array(list.suffix(limit))) else { return }
+    writeData(encoded, policy: .userIntent)
   }
 
-  /// 已记版本首帧前失败时，避免下次仍被同一坏源挡住。只移除当时命中的记录。
+  /// 已记版本首帧前失败时，避免下次仍被同一坏源挡住。只移除当时命中的记录；待核对期间不做自动清理。
   func forget(_ sourceID: String, for file: ServerFileRef) {
-    guard let key else { return }
+    guard hasStorage else { return }
     var list = entries
     guard let index = list.firstIndex(where: { $0.file == file && $0.sourceID == sourceID }) else { return }
     list.remove(at: index)
-    defaults.set(try? JSONEncoder().encode(list), forKey: key)
+    guard let encoded = try? JSONEncoder().encode(list) else { return }
+    writeData(encoded, policy: .maintenance)
   }
 
   func clear() {
-    if let key { defaults.removeObject(forKey: key) }
+    writeData(nil, policy: .userIntent)
   }
 }

@@ -195,12 +195,14 @@ class SystemViewModel: ObservableObject {
   }
 
   @Published private(set) var trackSettings = TrackSettings()
-  private var trackProfile: String?
+  private var trackPartitionID: String?
 
   func setTrackSetting<Value>(_ path: WritableKeyPath<TrackSettings, Value>, to value: Value) {
-    guard let trackProfile, trackProfile == apiService.profileKey else { return }
-    trackSettings[keyPath: path] = value
-    TrackMemoryStore(profile: trackProfile).settings = trackSettings
+    guard let trackPartitionID, trackPartitionID == apiService.accountData.preferencePartitionID else { return }
+    var updated = trackSettings
+    updated[keyPath: path] = value
+    guard TrackMemoryStore(accountData: apiService.accountData).saveSettings(updated) else { return }
+    trackSettings = updated
   }
 
   enum PlaybackMemory: String {
@@ -209,20 +211,18 @@ class SystemViewModel: ObservableObject {
   }
 
   func clearPlaybackMemory(_ memory: PlaybackMemory, for snapshot: APIServiceSessionSnapshot) {
-    guard apiService.isSessionUnchanged(from: snapshot), let trackProfile, trackProfile == apiService.profileKey else { return }
+    guard apiService.isSessionUnchanged(from: snapshot),
+      let trackPartitionID, trackPartitionID == apiService.accountData.preferencePartitionID
+    else { return }
     switch memory {
-    case .tracks: TrackMemoryStore(profile: trackProfile).clear()
-    case .versions: PlaybackVersionStore(profile: trackProfile).clear()
+    case .tracks: TrackMemoryStore(accountData: apiService.accountData).clear()
+    case .versions: PlaybackVersionStore(accountData: apiService.accountData).clear()
     }
   }
 
   private func reloadTrackSettings() {
-    reloadTrackSettings(profile: apiService.profileKey)
-  }
-
-  private func reloadTrackSettings(profile: String?) {
-    trackProfile = profile
-    trackSettings = TrackMemoryStore(profile: profile).settings
+    trackPartitionID = apiService.accountData.preferencePartitionID
+    trackSettings = TrackMemoryStore(accountData: apiService.accountData).settings
   }
 
   /// 后端版本是否支持应用内播放。
@@ -298,34 +298,30 @@ class SystemViewModel: ObservableObject {
   var isLoadingSites: Bool { siteFilter.isLoadingSites }
   var siteLoadError: String? { siteFilter.siteLoadError }
 
-  /// 资源搜索默认站点（绑定服务器 + 稳定用户 ID）
+  /// 资源搜索默认站点（按当前账号分区）
   var defaultSearchSites: Set<Int> {
-    get { storedSiteIDs(prefix: "defaultSearchSites") }
-    set { updateStoredSiteIDs(newValue, prefix: "defaultSearchSites") }
+    get { apiService.accountData.intSet(for: .defaultSearchSites) }
+    set { apiService.accountData.setIntSet(newValue, for: .defaultSearchSites, policy: .userIntent) }
   }
 
   /// 字幕搜索默认站点。和资源搜索分开保存，避免资源站点把字幕搜索带空。
   var defaultSubtitleSearchSites: Set<Int> {
-    get { storedSiteIDs(prefix: "defaultSubtitleSearchSites") }
-    set { updateStoredSiteIDs(newValue, prefix: "defaultSubtitleSearchSites") }
+    get { apiService.accountData.intSet(for: .defaultSubtitleSearchSites) }
+    set { apiService.accountData.setIntSet(newValue, for: .defaultSubtitleSearchSites, policy: .userIntent) }
   }
 
-  /// 聚合搜索默认来源（绑定服务器 + 稳定用户 ID）；nil 表示沿用后端设置。
+  /// 聚合搜索默认来源（按当前账号分区）；nil 表示沿用后端设置。
   var defaultMediaSearchSource: MediaSearchSource? {
     get {
-      guard let key = defaultMediaSearchSourceUserDefaultsKey else { return nil }
-      return UserDefaults.standard.string(forKey: key)
+      apiService.accountData.string(for: .defaultMediaSearchSource)
         .flatMap(MediaSearchSource.init(rawValue:))
     }
     set {
-      guard let key = defaultMediaSearchSourceUserDefaultsKey else { return }
-      if let newValue {
-        UserDefaults.standard.set(newValue.rawValue, forKey: key)
-      } else {
-        UserDefaults.standard.removeObject(forKey: key)
+      if apiService.accountData.setString(
+        newValue?.rawValue, for: .defaultMediaSearchSource, policy: .userIntent)
+      {
+        SearchDefaultsChange.post(apiService: apiService)
       }
-      objectWillChange.send()
-      SearchDefaultsChange.post(apiService: apiService)
     }
   }
 
@@ -336,36 +332,16 @@ class SystemViewModel: ObservableObject {
   @Published private(set) var rulesLoadError: String?
   var rulesLoadFailed: Bool { rulesLoadError != nil }
 
-  /// 当前选中的硬过滤规则 ID（绑定服务器 + 稳定用户 ID）
+  /// 当前选中的硬过滤规则 ID（按当前账号分区）
   var selectedHardFilterRuleId: String? {
-    get {
-      hardFilterRuleUserDefaultsKey.flatMap { UserDefaults.standard.string(forKey: $0) }
-    }
-    set {
-      guard let key = hardFilterRuleUserDefaultsKey else { return }
-      if let value = newValue {
-        UserDefaults.standard.set(value, forKey: key)
-      } else {
-        UserDefaults.standard.removeObject(forKey: key)
-      }
-      objectWillChange.send()
-    }
+    get { apiService.accountData.string(for: .hardFilterRuleID) }
+    set { apiService.accountData.setString(newValue, for: .hardFilterRuleID, policy: .userIntent) }
   }
 
-  /// 当前选中的软过滤规则 ID（绑定服务器 + 稳定用户 ID）
+  /// 当前选中的软过滤规则 ID（按当前账号分区）
   var selectedSoftFilterRuleId: String? {
-    get {
-      softFilterRuleUserDefaultsKey.flatMap { UserDefaults.standard.string(forKey: $0) }
-    }
-    set {
-      guard let key = softFilterRuleUserDefaultsKey else { return }
-      if let value = newValue {
-        UserDefaults.standard.set(value, forKey: key)
-      } else {
-        UserDefaults.standard.removeObject(forKey: key)
-      }
-      objectWillChange.send()
-    }
+    get { apiService.accountData.string(for: .softFilterRuleID) }
+    set { apiService.accountData.setString(newValue, for: .softFilterRuleID, policy: .userIntent) }
   }
 
   /// 当前选中的自定义硬过滤规则
@@ -378,40 +354,6 @@ class SystemViewModel: ObservableObject {
   var selectedSoftFilterRule: CustomRule? {
     guard let ruleId = selectedSoftFilterRuleId else { return nil }
     return customFilterRules.first { $0.id == ruleId }
-  }
-
-  /// 构建绑定服务器与稳定用户 ID 的 UserDefaults key，并一次性迁移旧的用户名键。
-  private static func userDefaultsKey(
-    _ prefix: String,
-    apiService: APIService
-  ) -> String? {
-    let service = apiService
-    guard let profileKey = service.profileKey else { return nil }
-    let key = "\(prefix)_\(profileKey)"
-    let defaults = UserDefaults.standard
-    if service.session.canMaintainAccount, defaults.object(forKey: key) == nil,
-      let username = service.currentUser?.user_name,
-      !username.isEmpty
-    {
-      let legacyKey = "\(prefix)_\(service.baseURL)_\(username)"
-      if let legacyValue = defaults.object(forKey: legacyKey) {
-        defaults.set(legacyValue, forKey: key)
-        defaults.removeObject(forKey: legacyKey)
-      }
-    }
-    return key
-  }
-
-  private var hardFilterRuleUserDefaultsKey: String? {
-    Self.userDefaultsKey("selectedCustomFilterRuleId", apiService: apiService)
-  }
-
-  private var softFilterRuleUserDefaultsKey: String? {
-    Self.userDefaultsKey("selectedSoftFilterRuleId", apiService: apiService)
-  }
-
-  private var defaultMediaSearchSourceUserDefaultsKey: String? {
-    Self.userDefaultsKey("defaultMediaSearchSource", apiService: apiService)
   }
 
   init(
@@ -441,13 +383,21 @@ class SystemViewModel: ObservableObject {
       .sink { [weak self] in self?.objectWillChange.send() }
       .store(in: &cancellables)
 
+    // 账号偏好通过仓库更新时同步刷新设置页展示。
+    apiService.accountData.changes(for: [
+      .defaultSearchSites, .defaultSubtitleSearchSites, .defaultMediaSearchSource,
+      .hardFilterRuleID, .softFilterRuleID,
+    ])
+    .sink { [weak self] _ in self?.objectWillChange.send() }
+    .store(in: &cancellables)
+
     // 页面因换号退场时不能加载新账号的音轨和字幕偏好。
     activeManager?.sessions
       .sink { [weak self] _ in
         guard let self else { return }
-        let profile = self.apiService.isValid ? self.apiService.profileKey : nil
-        if self.trackProfile != profile {
-          self.reloadTrackSettings(profile: profile)
+        let partitionID = self.apiService.accountData.preferencePartitionID
+        if self.trackPartitionID != partitionID {
+          self.reloadTrackSettings()
         }
       }
       .store(in: &cancellables)
@@ -527,8 +477,12 @@ class SystemViewModel: ObservableObject {
       guard scope.range == .all else { return }
       let resource = scope.normalized(defaultSearchSites)
       let subtitle = scope.normalized(defaultSubtitleSearchSites)
-      if resource != defaultSearchSites { defaultSearchSites = resource }
-      if subtitle != defaultSubtitleSearchSites { defaultSubtitleSearchSites = subtitle }
+      if resource != defaultSearchSites {
+        apiService.accountData.setIntSet(resource, for: .defaultSearchSites, policy: .maintenance)
+      }
+      if subtitle != defaultSubtitleSearchSites {
+        apiService.accountData.setIntSet(subtitle, for: .defaultSubtitleSearchSites, policy: .maintenance)
+      }
     }
   }
 
@@ -552,18 +506,19 @@ class SystemViewModel: ObservableObject {
       customFilterRules = rules
       rulesLoadError = nil
       Logger.info("[SystemViewModel] 加载到 \(customFilterRules.count) 个自定义过滤规则")
-      // 如果选中的规则 ID 不在列表中，清除选择
+      // 如果选中的规则 ID 不在列表中，清除选择。
+      // 搜索会直接使用保存的规则 ID，因此按显式例外策略清除，不在待核对期间跳过。
       if let selectedHardId = selectedHardFilterRuleId,
         !customFilterRules.contains(where: { $0.id == selectedHardId })
       {
         Logger.warning("[SystemViewModel] 选中的硬规则 \(selectedHardId) 已不存在，清除选择")
-        selectedHardFilterRuleId = nil
+        apiService.accountData.setString(nil, for: .hardFilterRuleID, policy: .reconcileActiveFilter)
       }
       if let selectedSoftId = selectedSoftFilterRuleId,
         !customFilterRules.contains(where: { $0.id == selectedSoftId })
       {
         Logger.warning("[SystemViewModel] 选中的软规则 \(selectedSoftId) 已不存在，清除选择")
-        selectedSoftFilterRuleId = nil
+        apiService.accountData.setString(nil, for: .softFilterRuleID, policy: .reconcileActiveFilter)
       }
     } catch is CancellationError {
       return
@@ -578,30 +533,27 @@ class SystemViewModel: ObservableObject {
 
   /// 获取当前用户+服务器绑定的硬过滤规则 ID
   static func currentSelectedHardFilterRuleId(apiService: APIService) -> String? {
-    userDefaultsKey("selectedCustomFilterRuleId", apiService: apiService)
-      .flatMap { UserDefaults.standard.string(forKey: $0) }
+    apiService.accountData.string(for: .hardFilterRuleID)
   }
 
   /// 获取当前用户+服务器绑定的软过滤规则 ID
   static func currentSelectedSoftFilterRuleId(apiService: APIService) -> String? {
-    userDefaultsKey("selectedSoftFilterRuleId", apiService: apiService)
-      .flatMap { UserDefaults.standard.string(forKey: $0) }
+    apiService.accountData.string(for: .softFilterRuleID)
   }
 
   /// 获取当前用户+服务器绑定的资源搜索默认站点
   static func currentDefaultSearchSites(apiService: APIService) -> Set<Int> {
-    storedSiteIDs(prefix: "defaultSearchSites", apiService: apiService)
+    apiService.accountData.intSet(for: .defaultSearchSites)
   }
 
   /// 获取当前用户+服务器绑定的字幕搜索默认站点
   static func currentDefaultSubtitleSearchSites(apiService: APIService) -> Set<Int> {
-    storedSiteIDs(prefix: "defaultSubtitleSearchSites", apiService: apiService)
+    apiService.accountData.intSet(for: .defaultSubtitleSearchSites)
   }
 
   /// 获取当前用户+服务器绑定的聚合搜索默认来源；nil 表示沿用后端设置。
   static func currentDefaultMediaSearchSource(apiService: APIService) -> MediaSearchSource? {
-    userDefaultsKey("defaultMediaSearchSource", apiService: apiService)
-      .flatMap { UserDefaults.standard.string(forKey: $0) }
+    apiService.accountData.string(for: .defaultMediaSearchSource)
       .flatMap(MediaSearchSource.init(rawValue:))
   }
 
@@ -609,20 +561,22 @@ class SystemViewModel: ObservableObject {
   static func normalizedDefaultSearchSitesString(
     apiService: APIService
   ) async -> String? {
-    await resolvedDefaultSearchSitesString(prefix: "defaultSearchSites", apiService: apiService)
+    await resolvedDefaultSearchSitesString(preference: .defaultSearchSites, apiService: apiService)
   }
 
   /// 获取已按当前可用站点清理后的字幕搜索默认站点字符串。
   static func normalizedDefaultSubtitleSearchSitesString(
     apiService: APIService
   ) async -> String? {
-    await resolvedDefaultSearchSitesString(prefix: "defaultSubtitleSearchSites", apiService: apiService)
+    await resolvedDefaultSearchSitesString(preference: .defaultSubtitleSearchSites, apiService: apiService)
   }
 
-  private static func resolvedDefaultSearchSitesString(prefix: String, apiService: APIService) async -> String? {
+  private static func resolvedDefaultSearchSitesString(
+    preference: AccountPreferenceID, apiService: APIService
+  ) async -> String? {
     guard apiService.accessPolicy.canSearchResources else { return nil }
     let snapshot = apiService.sessionSnapshot()
-    let selection = storedSiteIDs(prefix: prefix, apiService: apiService)
+    let selection = apiService.accountData.intSet(for: preference)
     do {
       let scope = try await apiService.fetchSearchableSites()
       guard apiService.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return nil }
@@ -672,27 +626,6 @@ class SystemViewModel: ObservableObject {
       return true
     }
     return UserDefaults.standard.bool(forKey: autoSearchNewSubscriptionsKey)
-  }
-
-  private func storedSiteIDs(prefix: String) -> Set<Int> {
-    Self.storedSiteIDs(prefix: prefix, apiService: apiService)
-  }
-
-  private func updateStoredSiteIDs(_ sites: Set<Int>, prefix: String) {
-    guard let key = Self.userDefaultsKey(prefix, apiService: apiService) else { return }
-    let array = sites.sorted()
-    if array.isEmpty {
-      UserDefaults.standard.removeObject(forKey: key)
-    } else {
-      UserDefaults.standard.set(array, forKey: key)
-    }
-    objectWillChange.send()
-  }
-
-  private static func storedSiteIDs(prefix: String, apiService: APIService) -> Set<Int> {
-    guard let key = userDefaultsKey(prefix, apiService: apiService) else { return [] }
-    let array = UserDefaults.standard.array(forKey: key) as? [Int] ?? []
-    return Set(array)
   }
 }
 

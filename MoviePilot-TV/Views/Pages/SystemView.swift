@@ -1292,7 +1292,7 @@ struct SystemView: View {
     _ title: String, _ path: WritableKeyPath<TrackSettings, Value>, values: [Value], focus: SystemSettingsFocus
   ) -> some View where Value.RawValue == String {
     Menu {
-      if apiService.profileKey == nil {
+      if !apiService.accountData.hasPreferenceAccount {
         Text("账号信息恢复后才能修改")
       } else {
         Picker(title, selection: Binding(
@@ -1370,7 +1370,7 @@ struct SystemView: View {
         case .clearTrackMemory, .clearVersionMemory:
           let kind: SystemViewModel.PlaybackMemory = item == .clearTrackMemory ? .tracks : .versions
           let focus: SystemSettingsFocus = kind == .tracks ? .clearTrackMemory : .clearVersionMemory
-          if apiService.profileKey == nil {
+          if !apiService.accountData.hasPreferenceAccount {
             readOnlySettingRow(
               kind.rawValue, value: "暂不可用", focus: focus,
               accessibilityHint: "账号信息恢复后才能清除")
@@ -1834,10 +1834,10 @@ struct SystemView: View {
       return "“仅强制”平时不出字幕，只在外语对白等片段显示片源标记的翻译。手动选择的字幕优先于这里的设置。"
     case (.playback, .clearTrackMemory):
       let summary = "清除当前账号在这台 Apple TV 上记住的音轨和字幕选择。下次播放时按首选语言和字幕模式重新选择。"
-      return apiService.profileKey == nil ? summary + "账号信息恢复后才能清除。" : summary
+      return !apiService.accountData.hasPreferenceAccount ? summary + "账号信息恢复后才能清除。" : summary
     case (.playback, .clearVersionMemory):
       let summary = "手动切换版本后，再次播放同一部电影或同一集时会优先使用上次的版本。清除后恢复自动选版。"
-      return apiService.profileKey == nil ? summary + "账号信息恢复后才能清除。" : summary
+      return !apiService.accountData.hasPreferenceAccount ? summary + "账号信息恢复后才能清除。" : summary
     case (.playback, .losslessSurroundAudio):
       return "蓝光原盘的 TrueHD、DTS-HD 等音轨按无损多声道播放，需要接功放或支持 eARC 的回音壁。音响只支持 ARC 时，打开后会失去环绕声，只剩左右两个声道；不确定请保持关闭。"
     case (.memoryOptimization, .memoryOptimizationMode(let mode)):

@@ -3,9 +3,25 @@ import Foundation
 /// 迁移只复制本机状态。日志固定目标和待写入的差异，写完每项并读回后才移除源数据。
 @MainActor
 enum EpisodeTrialStorage {
-  static let suffixes = [
-    ".credentials", ".downloads", ".rule", ".endings", ".filterGroupSeen", ".filterGroupDeletedNotified"
-  ]
+  enum Slot: String, CaseIterable {
+    case credentials = ".credentials"
+    case downloads = ".downloads"
+    case rule = ".rule"
+    case endings = ".endings"
+    case filterGroupSeen = ".filterGroupSeen"
+    case filterGroupDeletedNotified = ".filterGroupDeletedNotified"
+  }
+
+  static let suffixes = Slot.allCases.map(\.rawValue)
+  static let legacyPrefix = "episodeTrial.v2."
+
+  static func key(for account: AccountIdentity, slot: Slot) -> String {
+    account.trialKey + slot.rawValue
+  }
+
+  static func hasOutgoingJournal(for account: AccountIdentity, defaults: UserDefaults) -> Bool {
+    defaults.object(forKey: account.trialKey + ".outgoing") != nil
+  }
 
   private struct Journal: Codable {
     let destination: String

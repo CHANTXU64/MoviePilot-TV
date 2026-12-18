@@ -2871,15 +2871,12 @@ final class SessionAccountOwnershipTests: XCTestCase {
     let service = manager.current
     XCTAssertTrue(service.session.ownership.pending)
     let profile = try XCTUnwrap(service.profileKey)
-    let disk = UserDefaults.standard
     let latest = "home.latestMedia.selectedServer.v2_" + profile
     let resume = "home.continueWatching.selectedServer.v1_" + profile
     let sites = "defaultSearchSites_" + profile
-    let saved = [latest, resume, sites].map { ($0, disk.object(forKey: $0)) }
-    defer { for (key, value) in saved { disk.set(value, forKey: key) } }
-    disk.set("原新增", forKey: latest)
-    disk.set("原续看", forKey: resume)
-    disk.set([12], forKey: sites)
+    defaults.set("原新增", forKey: latest)
+    defaults.set("原续看", forKey: resume)
+    defaults.set([12], forKey: sites)
     await stub.respond("/site", json: "[]")
     await stub.respond("/system/setting/MediaServers", json: #"{"value":[{"name":"备用","type":"emby","enabled":true}]}"#)
     await stub.respond("/mediaserver/latest", json: "[]")
@@ -2892,9 +2889,9 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertEqual(system.defaultSearchSites, [12])
     XCTAssertEqual(home.selectedLatestMediaServer, "备用")
     XCTAssertEqual(home.selectedContinueWatchingServer, "备用")
-    XCTAssertEqual(disk.string(forKey: latest), "原新增")
-    XCTAssertEqual(disk.string(forKey: resume), "原续看")
-    XCTAssertEqual(disk.array(forKey: sites) as? [Int], [12])
+    XCTAssertEqual(defaults.string(forKey: latest), "原新增")
+    XCTAssertEqual(defaults.string(forKey: resume), "原续看")
+    XCTAssertEqual(defaults.array(forKey: sites) as? [Int], [12])
   }
 
   func testOlderVerificationCannotReleaseWritesAfterASecondPendingRenewal() async throws {
