@@ -465,7 +465,7 @@ v3.1.2 与 v3.1.2-1 均精确登记为兼容，配套 Web 均为 v3.1.2。TV 在
 
 - **整理历史集数规则**（`96b9c249d`）。手动整理把 `episode_format`/`episode_detail`/`episode_offset`/`episode_part` 落库，`TransferHistory` 输入输出各新增同名可空字段；`from_history` 复用时优先按历史规则还原，历史没有这些字段才回退 `seasons`/`episodes` 解析。TV 的整理面板走单 `logid` 路径并调用同一还原函数，只有“历史由 v3.3.7+ 写入且开启复用”时结果变化；关闭复用或旧记录仍按原表单，请求与回执形状未变。Web 的整理弹窗用同一开关、同一语义。
 - **批量历史重整逐条复用**（`71a5f4b9e`）。`logids` 请求改为逐条还原、按上下文分组执行，多组时合并 `summary`/`items`/`message`。TV 全仓不发送 `logids`，批量重做拆成每条 `logid` 一个请求，单组时后端原样返回，不进入合并分支。
-- **种子缓存与订阅候选**（`81be4cb5d`）。`/torrent/cache` 改为逐站读取当前窗口，`count`/`sites`/`total`/`site_names` 口径不变，`page` 与 `count` 必须同传才分页；订阅匹配改为惰性单站候选与打包快照，身份路由跳过条件与旧 `_reconcile_candidate_media` 等价。TV 不调用 `/torrent/*`，订阅匹配结果由后端决定，Web 与 TV 看到同一批资源。
+- **种子缓存与订阅候选**（`81be4cb5d`）。`/torrent/cache` 改为逐站读取当前窗口，`count`/`sites`/`total`/`site_names` 口径不变，`page` 与 `count` 任一传入即按分页返回（缺省为第 1 页和默认页大小），两个都省略才返回全量；订阅匹配改为惰性单站候选与打包快照，身份路由跳过条件与旧 `_reconcile_candidate_media` 等价。TV 不调用 `/torrent/*`，订阅匹配结果由后端决定，Web 与 TV 看到同一批资源。
 - **路由、依赖与缓存延迟加载**（`c4268755a`、`45f3db94d`、`732220bb1`、`04cfccbf7`、`46e34dc04`、`93d6c57d6`）。`init_routers` 只按固定字面前缀预筛，命中后仍交原 `matches`，方法校验、HEAD/OPTIONS、尾斜杠 307 与 `root_path` 均保留；`PIL`/`pillow_avif`、`pyquery`、`dateparser`、Agent 编排与站点索引改为延迟导入；内存响应缓存增加可选压缩，读写两侧解码后返回等价对象。TV 的 `/api/v1/*` 路径、图片代理与响应字段都不受这些实现变化影响。
 - **日期与标题解析**（`732220bb1`、`46e34dc04`）。严格 ISO 日期文本改走标准库 `fromisoformat`，其余文本仍按限定语言交给原解析器；`media_title_initial` 改用内嵌单字表与双字词例外表，只服务媒体服务器首字母索引。TV 的发布时间展示、排序和 `/media/*` 请求都不依赖这两处。
 - **站点与索引适配**（`33ae68965`、`94ce9e922`）。北洋园用户统计改从当前账号栏读取上传量、魔力、活动和做种/下载数；新增 StageAbove（Bearer Token API）站点解析与搜索。TV 只使用 `/site/` 与 `/site/rss` 的 `id`/`name`/`domain`/`url` 等既有字段，不调用 `/site/userdata`，站点模型未变。
