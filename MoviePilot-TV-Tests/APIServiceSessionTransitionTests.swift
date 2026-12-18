@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 
 @testable import MoviePilot_TV
@@ -1658,6 +1659,8 @@ extension SystemSessionBehaviorTests {
       headers: ["Set-Cookie": "resource_cookie=account-b; Path=/api/v1; HttpOnly"]
     )
     _ = try await manager.login(username: "account-b", password: "password", serverURL: server)
+    XCTAssertEqual(manager.current.token, "account-b-token")
+    XCTAssertEqual(manager.current.sessionCookies.map(\.value), ["account-b"])
 
     let loginPath = "/api/v1/login/access-token"
     let authorization = await stub.header(named: "Authorization", forPath: loginPath)
@@ -1726,6 +1729,35 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(paths.filter { $0 == "/api/v1/dashboard/storage" }.count, 2)
     XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 2)
     XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1)
+  }
+
+  func testPlaybackGateUsesPublishedSessionVersionBeforeSettingsCatchUp() async throws {
+    let stub = SessionRefreshURLProtocol.stub
+    await stub.reset()
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#)
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.2.5"}"#)
+    await stub.respond("/system/global/user", json: "{}")
+    let manager = makeProductionSessionManager()
+    _ = try await manager.login(username: "test-user", password: "password", serverURL: "https://session-refresh-tests.local")
+    let api = manager.current
+    let model = SystemViewModel(apiService: api)
+    XCTAssertFalse(model.backendSupportsInAppPlayback)
+
+    // 在同一次基础设置提交中，版本流先同步发出，随后才发布 settings。
+    var previousSettings: [String?] = []
+    var availability: [Bool] = []
+    let observation = api.backendVersionChanges.sink { _ in
+      previousSettings.append(api.settings?.BACKEND_VERSION)
+      availability.append(model.backendSupportsInAppPlayback)
+    }
+    defer { observation.cancel() }
+    for version in ["v3.2.6", "v3.2.5"] {
+      await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"\#(version)"}"#)
+      _ = try await api.fetchSettings()
+      XCTAssertEqual(api.settings?.BACKEND_VERSION, version)
+    }
+    XCTAssertEqual(previousSettings, ["v3.2.5", "v3.2.6"])
+    XCTAssertEqual(availability, [true, false])
   }
 
   private func makeProductionSessionManager() -> SessionManager {

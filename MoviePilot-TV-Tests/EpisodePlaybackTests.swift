@@ -34,6 +34,27 @@ final class EpisodePlaybackModelTests: XCTestCase {
       InAppPlaybackAvailability.isEnabled(backendVersion: BackendVersion("v3.2.5"), userEnabled: true), "旧后端设置里打开也不提供")
   }
 
+  func testPlaybackVersionRequirementDistinguishesOldUnrecognizedAndMissingVersions() {
+    let old = BackendVersion("v3.2.5")
+    let confirmed = InAppPlaybackAvailability.versionRequirementText(backendVersion: old, rawVersion: nil)
+    XCTAssertEqual(confirmed.summary, "需要 v3.2.6")
+    XCTAssertTrue(confirmed.detail.contains("当前版本为 v3.2.5"))
+    let pending = InAppPlaybackAvailability.versionRequirementText(backendVersion: old.pending, rawVersion: "v3.3.5")
+    XCTAssertTrue(pending.detail.contains("上次确认的版本为 v3.2.5"))
+    XCTAssertFalse(pending.detail.contains("v3.3.5"))
+
+    let custom = InAppPlaybackAvailability.versionRequirementText(backendVersion: .unknown, rawVersion: " dev ")
+    XCTAssertEqual(custom.summary, "无法识别后端版本")
+    XCTAssertTrue(custom.detail.contains("“dev”"))
+    XCTAssertTrue(custom.detail.contains("v3.2.6"))
+    for raw in [nil, "  ", "v3.3.5"] as [String?] {
+      let missing = InAppPlaybackAvailability.versionRequirementText(backendVersion: .unknown, rawVersion: raw)
+      XCTAssertEqual(missing.summary, "未读取到后端版本")
+      XCTAssertTrue(missing.detail.contains("未读取到 MoviePilot 版本"))
+      XCTAssertFalse(missing.detail.contains("v3.3.5"))
+    }
+  }
+
   func testGroupEpisodeKeepsDetailNumberingAndTMDBEpisodeID() throws {
     // 剧集组：原来的第 2 季第 3 集在组内显示为第 1 季第 10 集。返回里的 season_number 仍是原季号 2。
     let episodes = try decode(

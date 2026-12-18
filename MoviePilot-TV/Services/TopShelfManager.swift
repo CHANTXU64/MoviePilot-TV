@@ -137,7 +137,7 @@ final class TopShelfManager: ObservableObject {
           self?.handleSettingsChange(settings)
         }
         self.backendVersionObservation = self.apiService.backendVersionChanges.sink { [weak self] _ in
-          self?.handleBackendVersionChange()
+          self?.updateBackendAvailability()
         }
       }
       if !initial, state.canMaintainAccount, self.isAvailableForCurrentBackend,
@@ -225,6 +225,7 @@ final class TopShelfManager: ObservableObject {
 
   private func refresh(using apiService: APIService) async {
     guard !Task.isCancelled, !isSynchronizationDeferred, apiService.session.canMaintainAccount else { return }
+    guard updateBackendAvailability() else { return }
     let fetchRecommendations = self.fetchRecommendations ?? { [apiService] path in
         try await apiService.fetchRecommend(path: path, page: 1)
       }
@@ -275,12 +276,7 @@ final class TopShelfManager: ObservableObject {
       status = .unavailable
       return
     }
-    updateBackendAvailability()
-    guard isAvailableForCurrentBackend else {
-      _ = stronglyInvalidate(for: apiService.session)
-      status = .unavailable
-      return
-    }
+    guard updateBackendAvailability() else { return }
     guard let selection else {
       status = .disabled
       return
@@ -486,7 +482,7 @@ final class TopShelfManager: ObservableObject {
     sessionID: String, selection: TopShelfSelection, revision: UInt64
   ) throws {
     try Task.checkCancellation()
-    guard !isSynchronizationDeferred,
+    guard !isSynchronizationDeferred, isAvailableForCurrentBackend,
       apiService.isSessionUnchanged(from: snapshot), apiService.session.canMaintainAccount,
       apiService.session.imageNamespace == sessionID,
       isSelectionPermitted(in: apiService.session), self.selection == selection,
@@ -498,16 +494,16 @@ final class TopShelfManager: ObservableObject {
     _ state: APIServiceSessionState,
     scheduleRefresh shouldRefresh: Bool
   ) {
-    updateBackendAvailability()
     refreshTask?.cancel()
     refreshTask = nil
     if sourceSessionID != state.imageNamespace {
       shelves = RecommendViewModel.allShelves
       sourceSessionID = state.imageNamespace
     }
+    guard updateBackendAvailability() else { return }
     if state.ownership.pending || state.account == nil {
       suspendRefresh(for: state)
-      if state.token != nil, isAvailableForCurrentBackend, isSelectionPermitted(in: state),
+      if state.token != nil, isSelectionPermitted(in: state),
         let stored = try? store?.loadState(), stored.activeSessionID == state.imageNamespace,
         stored.selection == selection, selection != nil,
         (stored.schemaVersion == 1 || (state.account != nil &&
@@ -625,8 +621,8 @@ final class TopShelfManager: ObservableObject {
   private func handleSettingsChange(_ settings: GlobalSettings?) {
     guard let settings else { return }
     guard isAvailableForCurrentBackend else {
-      _ = stronglyInvalidate(for: apiService.session)
-      status = .unavailable
+      // 同一次刷新还会发布基础设置和用户设置。仅在上次撤下失败时重试。
+      if case .failed = status { updateBackendAvailability() }
       return
     }
     guard apiService.session.canMaintainAccount else { return }
@@ -645,21 +641,20 @@ final class TopShelfManager: ObservableObject {
     }
   }
 
-  private func handleBackendVersionChange() {
-    updateBackendAvailability()
-    if !isAvailableForCurrentBackend {
-      _ = stronglyInvalidate(for: apiService.session)
+  /// v2 没有成对媒体身份。版本和会话通知可能来自同一次提交，已撤下的货架无需重复写盘和通知系统。
+  @discardableResult
+  private func updateBackendAvailability() -> Bool {
+    let available = !MoviePilotV2Support.isLegacy(backendVersion: apiService.backendVersion)
+    if available != isAvailableForCurrentBackend { isAvailableForCurrentBackend = available }
+    if available { return true }
+
+    refreshTask?.cancel()
+    refreshTask = nil
+    if status != .unavailable || (try? store?.loadState()) != .disabled(selection: selection) {
+      guard stronglyInvalidate(for: apiService.session) else { return false }
       status = .unavailable
     }
-  }
-
-  /// `installBaseSettings` 先提交会话再发布设置，`manager.sessions` 也在安装完成后发送；
-  /// 此时直接读取 `apiService.backendVersion` 就是新版本。
-  /// v2 没有成对媒体身份，删除 v2 支持时连同此状态和货架 guard 一并删掉。
-  private func updateBackendAvailability() {
-    let available = !MoviePilotV2Support.isLegacy(backendVersion: apiService.backendVersion)
-    guard available != isAvailableForCurrentBackend else { return }
-    isAvailableForCurrentBackend = available
+    return false
   }
 
   private func refreshConfiguration(

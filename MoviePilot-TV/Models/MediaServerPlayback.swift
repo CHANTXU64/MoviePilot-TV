@@ -135,6 +135,22 @@ nonisolated enum InAppPlaybackAvailability {
     BackendVersionGate.isAvailableForReading(since: minimumBackendVersion, version: backendVersion)
   }
 
+  /// 仅供设置页说明未开放的原因。版本流先于设置发布，不能用旧设置里的版本号替代会话版本。
+  static func versionRequirementText(
+    backendVersion: BackendVersion, rawVersion: String?
+  ) -> (summary: String, detail: String) {
+    let requirement = "应用内播放需要 MoviePilot \(minimumBackendVersion) 或更高版本。"
+    if let version = backendVersion.readable {
+      let label = backendVersion.confirmed == nil ? "上次确认的版本" : "当前版本"
+      return ("需要 \(minimumBackendVersion)", "\(label)为 \(version)。\(requirement)")
+    }
+    if let raw = rawVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !raw.isEmpty, MoviePilotVersion(raw) == nil {
+      return ("无法识别后端版本", "无法识别 MoviePilot 版本“\(raw)”。\(requirement)")
+    }
+    return ("未读取到后端版本", "未读取到 MoviePilot 版本。\(requirement)")
+  }
+
   /// 后端支持且用户没在设置里关掉。
   static func isEnabled(backendVersion: BackendVersion, userEnabled: Bool) -> Bool {
     userEnabled && supports(backendVersion: backendVersion)
