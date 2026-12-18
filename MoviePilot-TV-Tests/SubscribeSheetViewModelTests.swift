@@ -1482,7 +1482,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     await editor.filterGroupTask?.value
     XCTAssertTrue(loaded)
     XCTAssertNil(editor.loadErrorMessage)
-    XCTAssertNotNil(editor.filterGroupWarning)
+    XCTAssertEqual(editor.filterGroupWarning, "规则组加载失败，已保留原值，其他设置可保存。")
     XCTAssertFalse(editor.canEditFilterGroups)
     XCTAssertEqual(editor.sites.map(\.id), [1])
     editor.subscribe.include = "2160p"
@@ -1504,7 +1504,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     let endpoint = "/api/v1/rule/groups"
     await stub.setRuleGroupStatus(500)
     let editor = await prepareNewSubscription(id: 802, name: "新增订阅", tmdbID: 100, apiService: service)
-    XCTAssertNotNil(editor.filterGroupWarning)
+    XCTAssertEqual(editor.filterGroupWarning, "原规则组已保留，其他设置可保存。服务器暂时不可用，请稍后再试")
     editor.subscribe.include = "保留草稿"
     await stub.setRuleGroupStatus(200)
     editor.retryFilterGroups()

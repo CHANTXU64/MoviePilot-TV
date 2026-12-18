@@ -569,7 +569,7 @@ class SystemViewModel: ObservableObject {
       return
     } catch {
       guard apiService.isValid, apiService.accessPolicy.canReadRules, !Task.isCancelled else { return }
-      rulesLoadError = APIError.readFailureText(error, fallback: "加载失败，点击重试")
+      rulesLoadError = APIError.readFailureText(error, fallback: "暂时无法加载过滤规则。")
       Logger.error("[SystemViewModel] 加载自定义过滤规则失败: \(error)")
     }
   }

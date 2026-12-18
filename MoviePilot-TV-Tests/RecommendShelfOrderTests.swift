@@ -194,7 +194,7 @@ final class RecommendShelfOrderTests: XCTestCase {
 
     RecommendOrderURLProtocol.setSources("[]", statusCode: 503)
     await viewModel.refreshSources(selectShelf: false)
-    XCTAssertEqual(viewModel.sourceCatalogState, .failed)
+    XCTAssertEqual(viewModel.sourceCatalogState, .failed("服务器暂时不可用，请稍后再试"))
     XCTAssertTrue(viewModel.shelves.contains { $0.id == "plugin/a" }, "失败时保留已有货架")
 
     RecommendOrderURLProtocol.setSources("""

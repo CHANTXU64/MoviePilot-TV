@@ -1,6 +1,10 @@
 import Combine
 import Foundation
 
+nonisolated enum PaginatorFailureNotice {
+  static let reasonKey = "reason"
+}
+
 /// 下一次请求的位置：页码，以及此前各批实际返回的条数之和（去重前）。
 ///
 /// 偏移分页（`start` / `count`）的接口用 `offset`：某一批返回不足请求条数时，
@@ -537,7 +541,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
         if let apiService {
           NotificationCenter.default.post(
             name: .paginatorDidReachErrorLimit, object: apiService,
-            userInfo: loadFailureReason.map { ["reason": $0] })
+            userInfo: loadFailureReason.map { [PaginatorFailureNotice.reasonKey: $0] })
         }
         // 首次进入错误终态就排一次恢复检查：只对显式开启定时重试的网格生效。
         scheduleCooldownWakeUp()

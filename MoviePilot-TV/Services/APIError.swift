@@ -248,6 +248,20 @@ extension APIError {
     readFailureReason(error) ?? error.localizedDescription
   }
 
+  /// 空列表本身不能说明没查到数据。保留业务拒绝原因，解析失败时说明哪一类数据不可用。
+  static func listFailureReason(_ error: Error, content: String) -> String? {
+    switch error {
+    case APIError.confirmedForbidden(403, let message), APIError.httpStatus(403, let message, _):
+      return trimmedNonEmpty([message]) ?? "当前账号没有查看\(content)的权限。"
+    case APIError.decodingError, APIError.invalidResponse, is DecodingError:
+      return "无法解析服务器返回的\(content)。"
+    case APIError.serverMessage(let message):
+      return trimmedNonEmpty([message])
+    default:
+      return readFailureReason(error)
+    }
+  }
+
   /// 列表和多步加载可以在原因之外保留「仍显示旧数据」等页面说明。
   static func readFailureReason(_ error: Error?, retry: String = "请稍后再试") -> String? {
     // 核对失败若已明确阻止本次写入，仍须保留 VerificationFailure 的未执行提示。

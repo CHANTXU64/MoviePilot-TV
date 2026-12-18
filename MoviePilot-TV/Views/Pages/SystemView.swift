@@ -617,11 +617,8 @@ struct SystemView: View {
               row("规则状态", value: "正在加载…")
                 .foregroundStyle(.secondary)
             } else if let reason = viewModel.rulesLoadError {
-              Button {
+              retryStatusRow("规则状态", reason: reason) {
                 Task { await viewModel.loadCustomFilterRules() }
-              } label: {
-                row("规则状态", value: reason)
-                  .foregroundStyle(.secondary)
               }
             } else if viewModel.customFilterRules.isEmpty {
               row("规则状态", value: "暂无自定义过滤规则")
@@ -989,7 +986,7 @@ struct SystemView: View {
 
   private var recommendationPage: some View {
     section(nil) {
-      catalogStatusRow("货架列表", state: recommendViewModel.sourceCatalogState, reason: recommendViewModel.sourceCatalogError) {
+      catalogStatusRow("货架列表", state: recommendViewModel.sourceCatalogState) {
         recommendViewModel.restartEditingSession()
       }
       orderingToggle(focus: .recommendationOrdering)
@@ -1020,7 +1017,7 @@ struct SystemView: View {
 
   private var exploreContentPage: some View {
     section(nil) {
-      catalogStatusRow("来源列表", state: exploreContentSources.sourceCatalogState, reason: exploreContentSources.sourceCatalogError) {
+      catalogStatusRow("来源列表", state: exploreContentSources.sourceCatalogState) {
         exploreContentSources.restartEditingSession()
       }
       orderingToggle(focus: .exploreContentOrdering)
@@ -1052,21 +1049,32 @@ struct SystemView: View {
   // MARK: - 排序页公共按钮
   // 拿起一行时这些按钮都要禁用：上下滑动只负责移动那一行，焦点不能跳过来（见 `OrderableContentList`）。
 
+  /// 操作和原因分行显示，较长的服务器配置提示也不会挤掉重试操作。
+  private func retryStatusRow(_ title: String, reason: String, retry: @escaping () -> Void) -> some View {
+    Button(action: retry) {
+      VStack(alignment: .leading, spacing: 6) {
+        row(title, value: "按下重试")
+        Text(reason)
+          .font(.callout)
+          .foregroundStyle(.secondary)
+          .multilineTextAlignment(.leading)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+  }
+
   /// 目录加载中/失败的状态行；失败时可按，换会话编号交给页面任务重新请求。
   @ViewBuilder
   private func catalogStatusRow(
-    _ title: String, state: SourceCatalogState, reason: String?, retry: @escaping () -> Void
+    _ title: String, state: SourceCatalogState, retry: @escaping () -> Void
   ) -> some View {
     switch state {
     case .loading:
       row(title, value: "正在加载…")
         .foregroundStyle(.secondary)
-    case .failed:
-      Button(action: retry) {
-        row(title, value: reason ?? "加载失败，点击重试")
-          .foregroundStyle(.secondary)
-      }
-      .disabled(movingContentID != nil)
+    case .failed(let reason):
+      retryStatusRow(title, reason: reason, retry: retry)
+        .disabled(movingContentID != nil)
     case .idle, .loaded:
       EmptyView()
     }
@@ -1194,11 +1202,8 @@ struct SystemView: View {
         row("站点状态", value: "正在加载…")
           .foregroundStyle(.secondary)
       } else if let siteLoadError = viewModel.siteLoadError {
-        Button {
+        retryStatusRow("站点状态", reason: siteLoadError) {
           Task { await viewModel.loadSites() }
-        } label: {
-          row("站点状态", value: siteLoadError)
-            .foregroundStyle(.red)
         }
       } else if viewModel.availableSites.isEmpty {
         row("站点状态", value: "暂无站点")

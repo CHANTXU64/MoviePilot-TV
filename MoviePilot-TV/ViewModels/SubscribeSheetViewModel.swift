@@ -54,7 +54,8 @@ class SubscribeSheetViewModel: ObservableObject {
       return "服务器版本待核实，暂时无法选择优先级规则组，已保留原设置。"
     }
     guard case .failed(let reason) = ruleGroupOptions else { return nil }
-    return "优先级规则组加载失败，已保留原设置。其他设置仍可保存。" + (reason ?? "")
+    if let reason { return "原规则组已保留，其他设置可保存。" + reason }
+    return "规则组加载失败，已保留原值，其他设置可保存。"
   }
   @Published var episodeGroups: [EpisodeGroup] = []
   @Published var isLoading = false

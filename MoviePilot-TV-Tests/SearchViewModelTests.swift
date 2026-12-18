@@ -525,6 +525,105 @@ final class SearchViewModelTests: XCTestCase {
     XCTAssertEqual(resourceRequestCount, 0)
   }
 
+  func testUnifiedSearchSeparatesNoMatchesFromOptionalShareFailureAndKeepsResults() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://search-tests.local"
+    configureDiscoveryAndSubscribePermissionSession(service)
+    let stub = SearchViewModelURLProtocol.stub
+    await stub.reset()
+    await stub.setMediaResults("[]", forQuery: "empty")
+    let model = SearchViewModel(apiService: service)
+    model.mediaSearchSource = nil
+    model.query = "empty"
+    await model.autoSearch()
+    XCTAssertEqual(model.unifiedEmptyState, .noResults)
+    await stub.setSearchFailures(["shares": 503])
+    await model.autoSearch()
+    XCTAssertTrue(model.subscriptionSharePaginator?.hasError == true)
+    XCTAssertEqual(model.unifiedEmptyState, .noResults)
+    await stub.setMediaResults("{", forQuery: "broken")
+    model.query = "broken"
+    await model.autoSearch()
+    XCTAssertEqual(model.unifiedEmptyState, .failed("部分分类搜索失败。无法解析服务器返回的搜索结果。"))
+    await stub.setSearchFailures(["collection": 429])
+    model.query = "new"
+    await model.autoSearch()
+    XCTAssertTrue(model.collectionPaginator?.hasError == true)
+    XCTAssertEqual(model.moviePaginator?.items.first?.title, "New Result")
+    XCTAssertNil(model.unifiedEmptyState)
+  }
+
+  func testUnifiedSearchRetryUsesSubmittedSourceAndOnlyFailedCategories() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://search-tests.local"
+    configureDiscoveryAndSubscribePermissionSession(service)
+    let stub = SearchViewModelURLProtocol.stub
+    await stub.reset()
+    await stub.setMediaResults("[]", forQuery: "submitted")
+    await stub.setSearchFailures(["person": 429, "shares": 503])
+    let model = SearchViewModel(apiService: service)
+    model.query = "submitted"
+    model.mediaSearchSource = .douban
+    await model.autoSearch()
+    XCTAssertEqual(model.unifiedEmptyState, .failed("部分分类搜索失败。请求过于频繁，请稍后再试"))
+    model.query = "尚未提交"
+    model.mediaSearchSource = .bangumi
+    await stub.setSearchFailures([:])
+    await stub.setPersonResults(#"[{"id":7,"name":"演员","source":"douban"}]"#, forQuery: "submitted")
+    await model.retryUnifiedSearch()
+    XCTAssertNil(model.unifiedEmptyState)
+    XCTAssertEqual(model.personPaginator?.items.first?.name, "演员")
+    XCTAssertEqual(model.query, "尚未提交")
+    let people = await stub.sourceValues(path: "/api/v1/media/search", type: "person")
+    let media = await stub.requestCount(path: "/api/v1/media/search", type: "media")
+    let shares = await stub.requestCount(path: "/api/v1/subscribe/shares")
+    XCTAssertEqual(people, ["douban", "douban"])
+    XCTAssertEqual(media, 2, "仅首次搜索预取的两页")
+    XCTAssertEqual(shares, 1)
+  }
+
+  func testUnifiedSearchFailureExcludesUnsupportedCategoriesAndRetryCannotReplaceNewSearch() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://search-tests.local"
+    configureDiscoveryPermissionSession(service)
+    let stub = SearchViewModelURLProtocol.stub
+    await stub.reset()
+    await stub.setSearchFailures(["media": 503])
+    let model = SearchViewModel(apiService: service)
+    model.query = "old"
+    model.mediaSearchSource = .bangumi
+    await model.autoSearch()
+    XCTAssertEqual(model.unifiedEmptyState, .failed("服务器暂时不可用，请稍后再试"))
+    await stub.reset()
+    let gate = SearchAsyncGate()
+    await stub.setGate(gate, forQuery: "old")
+    let retry = Task { await model.retryUnifiedSearch() }
+    try await withTimeout("等待重试请求实际发出") {
+      await stub.waitForRequest(query: "old")
+    }
+    XCTAssertTrue(model.isLoading)
+    model.query = "new"
+    await model.autoSearch()
+    await gate.open()
+    await retry.value
+    XCTAssertEqual(model.submittedQuery, "new")
+    XCTAssertEqual(model.moviePaginator?.items.first?.title, "New Result")
+    XCTAssertNil(model.unifiedEmptyState)
+    XCTAssertFalse(model.isLoading)
+  }
+
   func testMediaSourceSelectionOnlyAffectsNextUnifiedSearch() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
@@ -1384,6 +1483,7 @@ private actor SearchViewModelURLProtocolStub {
   private var customFilterGate: SearchAsyncGate?
   private var customFilterRulesJSON: String?
   private var customFilterRulesFailure = false
+  private var searchFailures: [String: Int] = [:]
   private var mediaResultsByQuery: [String: String] = [:]
   private var gatesByPath: [String: SearchAsyncGate] = [:]
   private var shareResultsByQuery: [String: String] = [:]
@@ -1397,6 +1497,7 @@ private actor SearchViewModelURLProtocolStub {
     customFilterGate = nil
     customFilterRulesJSON = nil
     customFilterRulesFailure = false
+    searchFailures.removeAll()
     mediaResultsByQuery.removeAll()
     gatesByPath.removeAll()
     shareResultsByQuery.removeAll()
@@ -1427,6 +1528,10 @@ private actor SearchViewModelURLProtocolStub {
   /// 让 CustomFilterRules 拉取以网络错误失败。
   func setCustomFilterRulesFailure() {
     customFilterRulesFailure = true
+  }
+
+  func setSearchFailures(_ statuses: [String: Int]) {
+    searchFailures = statuses
   }
 
   /// 覆盖 /media/search 返回的媒体 JSON 数组（按 title 参数匹配）。
@@ -1487,6 +1592,11 @@ private actor SearchViewModelURLProtocolStub {
       throw URLError(.notConnectedToInternet)
     }
 
+    let category = components.path == "/api/v1/subscribe/shares"
+      ? "shares" : queryItems.first(where: { $0.name == "type" })?.value
+    if let category, let status = searchFailures[category] {
+      return SearchViewModelHTTPStubResponse(statusCode: status, data: Data("{}".utf8))
+    }
     return SearchViewModelHTTPStubResponse(
       statusCode: 200,
       data: responseData(path: components.path, queryItems: queryItems, query: query)

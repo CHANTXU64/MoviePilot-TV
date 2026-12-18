@@ -107,7 +107,7 @@ private struct ExploreRootContent: View {
               actionTitle: "打开设置",
               action: onOpenSettings)
           }
-        } else if viewModel.sourceCatalogState == .failed {
+        } else if viewModel.sourceCatalogState.failureMessage != nil {
           // 目录失败、当前插件无法确认：不能一直转圈，也要保留选择器，内置来源仍可直接切回。
           VStack(alignment: .leading, spacing: 20) {
             sourcePicker
@@ -141,7 +141,7 @@ private struct ExploreRootContent: View {
     EmptyDataView(
       title: "来源列表加载失败",
       systemImage: AppSymbol.tabExplore,
-      description: viewModel.sourceCatalogError ?? "检查网络或 MoviePilot 服务后重试",
+      description: viewModel.sourceCatalogState.failureMessage,
       actionTitle: "重试",
       action: { viewModel.restartEditingSession() })
   }
@@ -168,9 +168,9 @@ private struct ExploreRootContent: View {
         }
 
       // 目录失败但结果还保留时，给一个原地重试入口：说明写在旁边，按钮只写动作。
-      if viewModel.sourceCatalogState == .failed {
+      if let reason = viewModel.sourceCatalogState.failureMessage {
         HStack(spacing: 24) {
-          Text(viewModel.sourceCatalogError ?? "来源列表没有加载出来")
+          Text("来源列表加载失败。" + reason)
             .foregroundStyle(.secondary)
           Button {
             viewModel.restartEditingSession()

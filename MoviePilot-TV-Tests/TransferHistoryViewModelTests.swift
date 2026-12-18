@@ -99,8 +99,17 @@ final class TransferHistoryViewModelTests: XCTestCase {
     configureManageUser(service)
     let stub = TransferHistoryURLProtocol.stub
     await stub.reset()
-    await stub.setHistoryResponseData(Data("{}".utf8), status: 503)
     let model = TransferHistoryViewModel(apiService: service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    for (status, body, reason) in [
+      (403, #"{"detail":"管理员限制了整理历史的访问"}"#, "管理员限制了整理历史的访问"),
+      (200, "{", "无法解析服务器返回的整理历史。"),
+    ] {
+      await stub.setHistoryResponseData(Data(body.utf8), status: status)
+      await model.refresh()
+      XCTAssertEqual(model.listLoadError, reason)
+    }
+    await stub.setHistoryResponseData(Data("{}".utf8), status: 503)
     await model.refresh()
     XCTAssertTrue(model.items.isEmpty)
     XCTAssertEqual(model.listLoadError, "服务器暂时不可用，请稍后再试")

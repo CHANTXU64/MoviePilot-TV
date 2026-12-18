@@ -96,7 +96,7 @@ class NotificationManager: ObservableObject {
 
     manager.notifications(.paginatorDidReachErrorLimit, onMainQueue: true)
       .sink { [weak self] notification in
-        let reason = notification.userInfo?["reason"] as? String
+        let reason = notification.userInfo?[PaginatorFailureNotice.reasonKey] as? String
         self?.show(message: reason ?? "加载数据失败，请重试。", type: .error)
       }
       .store(in: &cancellables)

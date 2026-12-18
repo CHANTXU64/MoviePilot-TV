@@ -253,7 +253,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     try await Task.sleep(for: .milliseconds(80))
     refresh.cancel()
     await refresh.value
-    XCTAssertNotEqual(browse.sourceCatalogState, .failed, "取消不是目录失败")
+    XCTAssertNil(browse.sourceCatalogState.failureMessage, "取消不是目录失败")
     XCTAssertFalse(browse.availableSources.contains { $0.id == "custom:plug" })
   }
 
@@ -316,7 +316,7 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     await browse.refreshSources()
     try await Task.sleep(for: .milliseconds(250))
     XCTAssertEqual(browse.selectedSource.id, "custom:plug")
-    XCTAssertEqual(browse.sourceCatalogState, .failed, "页面据此显示失败与重试")
+    XCTAssertEqual(browse.sourceCatalogState, .failed("服务器暂时不可用，请稍后再试"), "页面据此显示失败与重试")
     XCTAssertNil(browse.paginator)
     XCTAssertTrue(pluginMediaRequests().isEmpty, "目录没确认就不该请求插件旧接口")
     XCTAssertFalse(browse.canSaveCurrentConfigurationAsDefault, "未确认的插件不得存为默认")
@@ -351,8 +351,8 @@ final class ExploreDefaultConfigurationTests: XCTestCase {
     XCTAssertEqual(browse.selectedSource.id, "custom:plug")
     XCTAssertTrue(browse.availableSources.contains { $0.id == "custom:plug" })
     XCTAssertNil(browse.paginator)
-    XCTAssertEqual(browse.sourceCatalogState, .failed, "页面据此显示失败与重试，而不是一直转圈")
-    XCTAssertEqual(browse.sourceCatalogError, "服务器暂时不可用，请稍后再试")
+    XCTAssertEqual(browse.sourceCatalogState, .failed("服务器暂时不可用，请稍后再试"), "页面据此显示失败与重试，而不是一直转圈")
+    XCTAssertEqual(browse.sourceCatalogState.failureMessage, "服务器暂时不可用，请稍后再试")
   }
 
   private func pluginMediaRequests() -> [URLRequest] {

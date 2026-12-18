@@ -125,7 +125,9 @@ class TransferHistoryViewModel: ObservableObject {
     cancellables.forEach { $0.cancel() }
     cancellables.removeAll()
     paginator.$lastError
-      .map { error in error.map { APIError.readFailureText($0, fallback: "请稍后重试") } }
+      .map { failure in
+        failure.map { APIError.listFailureReason($0, content: "整理历史") ?? "整理历史暂时不可用，请稍后重试。" }
+      }
       .sink { [weak self] in self?.listLoadError = $0 }
       .store(in: &cancellables)
     paginator.$items
