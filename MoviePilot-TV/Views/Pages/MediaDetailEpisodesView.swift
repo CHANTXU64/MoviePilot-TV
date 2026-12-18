@@ -135,7 +135,7 @@ private struct LocalEpisodeGroupView<Content: View>: View {
 
 private enum EpisodeLoadState<Value> {
   case loading
-  case failed
+  case failed(String)
   case loaded(Value)
 }
 
@@ -441,8 +441,8 @@ private struct EpisodeBrowser: View {
   private var rowContent: RowContent {
     guard let seasonNumber else {
       switch group.seasonLoad {
-      case .failed:
-        return .status(.failed("分季信息加载失败"), retry: retrySeasonList)
+      case .failed(let message):
+        return .status(.failed(message), retry: retrySeasonList)
       case .loaded:
         return .status(.empty("暂无分季信息"), retry: retrySeasonList)
       case .loading, nil:
@@ -456,8 +456,8 @@ private struct EpisodeBrowser: View {
     case .loaded:
       // MoviePilot 读 TMDB 失败时也返回空列表，给一个重试入口。
       return .status(.empty("暂未取得剧集信息"), retry: retry)
-    case .failed:
-      return .status(.failed("剧集加载失败"), retry: retry)
+    case .failed(let message):
+      return .status(.failed(message), retry: retry)
     case .loading, nil:
       return .status(.loading("正在加载剧集…"), retry: nil)
     }
@@ -1170,7 +1170,7 @@ private struct EpisodeBrowser: View {
       group.seasonLoad = .loaded(())
     } catch {
       guard canPublish(session) else { return }
-      group.seasonLoad = .failed
+      group.seasonLoad = .failed(APIError.readFailureText(error, fallback: "分季信息加载失败"))
     }
   }
 
@@ -1236,7 +1236,7 @@ private struct EpisodeBrowser: View {
       group.episodeStates[season] = .loaded(MoviePilotEpisode.list(result, season: season))
     } catch {
       guard canPublish(session) else { return }
-      group.episodeStates[season] = .failed
+      group.episodeStates[season] = .failed(APIError.readFailureText(error, fallback: "剧集加载失败"))
     }
   }
 }

@@ -182,7 +182,7 @@ final class ExploreSourceVisibilityTests: XCTestCase {
     await browse.refreshSources()
     XCTAssertTrue(browse.availableSources.contains { $0.id == "custom:plug" })
     XCTAssertEqual(browse.selectedSource.id, "themoviedb")
-    XCTAssertEqual(browse.sourceCatalogState, .failed)
+    XCTAssertEqual(browse.sourceCatalogState, .failed("服务器暂时不可用，请稍后再试"))
     XCTAssertNotNil(browse.paginator, "目录失败时保留已有网格，页面提供原地重试")
   }
 

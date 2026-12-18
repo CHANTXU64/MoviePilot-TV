@@ -807,6 +807,45 @@ final class EpisodeTrialServiceTests: XCTestCase {
 
   // MARK: - 回执丢失与恢复
 
+  func testUnsentCreateRetiresOnlyFreshMarker() async throws {
+    for reuse in [false, true] {
+      backend.reset()
+      try await withService { api, service, defaults, request in
+        api.authenticationRetryDelaysForTesting = []
+        var previousMarker: String?
+        if reuse {
+          backend.loseCreateReceipt(afterStoring: false)
+          let lost = await service.start(request)
+          XCTAssertEqual(lost, .submissionUnconfirmed)
+          previousMarker = try XCTUnwrap(service.credentials.first?.marker)
+          backend.loseCreateReceipt(afterStoring: nil)
+        }
+        backend.failCreate(status: 401)
+        let result = await service.start(request)
+        XCTAssertEqual(result, .unavailable("未能创建试看订阅，这次操作没有执行。"))
+        XCTAssertTrue(backend.requestLog.contains("GET user/current"))
+        XCTAssertEqual(backend.mutations, Array(repeating: "POST subscribe", count: reuse ? 2 : 1))
+        XCTAssertEqual(service.credentials.map(\.marker), [previousMarker].compactMap { $0 })
+        let later = await service.refresh(request)
+        XCTAssertEqual(later, reuse ? .submissionUnconfirmed : .notStarted)
+        service.tearDown()
+        let resumed = EpisodeTrialService(api: api, defaults: defaults, sleep: ScriptedSleeper().sleep) { _, _ in .notOnServer }
+        defer { resumed.tearDown() }
+        XCTAssertEqual(resumed.credentials.map(\.marker), [previousMarker].compactMap { $0 })
+      }
+    }
+  }
+
+  func testRateLimitedCreateDoesNotLeaveTrialPending() async throws {
+    backend.failCreate(status: 429)
+    try await withService { _, service, _, request in
+      let result = await service.start(request)
+      XCTAssertEqual(result, .unavailable("请求过于频繁，这次操作没有执行，请稍后再试"))
+      XCTAssertTrue(service.credentials.isEmpty)
+      XCTAssertEqual(backend.mutations, ["POST subscribe"])
+    }
+  }
+
   func testLostCreateReceiptIsRecognizedByMarker() async throws {
     backend.loseCreateReceipt(afterStoring: true)
     try await withService { _, service, _, request in
@@ -1144,6 +1183,47 @@ final class EpisodeTrialServiceTests: XCTestCase {
       XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 1)
       XCTAssertNotNil(backend.subscribe(81))
       XCTAssertFalse(backend.mutations.contains("DELETE subscribe/81"))
+    }
+  }
+
+  func testBackgroundTrialKeepsProgressWhenSearchAuthenticationIsUnavailable() async throws {
+    backend.loseSearchReceipt(afterQueueing: false)
+    try await withService { api, service, defaults, request in
+      api.authenticationRetryDelaysForTesting = []
+      let initial = await service.start(request)
+      XCTAssertEqual(initial, .searching)
+      backend.loseSearchReceipt(afterQueueing: nil)
+      backend.rejectSearchAuthentication(probeStatus: 503)
+      let refreshed = await service.refresh(request)
+      XCTAssertEqual(refreshed, .searching)
+      XCTAssertEqual(service.progress[request.key], .searching)
+      XCTAssertNil(service.credentials.first?.batchID)
+      XCTAssertTrue(backend.requestLog.contains("GET user/current"))
+      service.tearDown()
+
+      let sleeper = ScriptedSleeper(drive: [.proceed])
+      let resumed = EpisodeTrialService(api: api, defaults: defaults, sleep: sleeper.sleep) { _, _ in .notOnServer }
+      defer { resumed.tearDown() }
+      try await waitUntil { sleeper.driveCount >= 2 }
+      XCTAssertNil(resumed.progress[request.key], "重启后没有旧进度，也不能发布让用户重新操作的通知")
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 3)
+      backend.rejectSearchAuthentication(probeStatus: nil)
+      let recovered = await resumed.refresh(request)
+      XCTAssertEqual(recovered, .searching)
+      XCTAssertEqual(resumed.credentials.first?.batchID, FakeMoviePilot.batchID)
+    }
+  }
+
+  func testTrialSearchShowsWrappedAuthenticationRedirectWithoutBlockingTheWrite() async throws {
+    backend.rejectSearchAuthentication(probeStatus: 303)
+    try await withService { api, service, _, request in
+      api.authenticationRetryDelaysForTesting = []
+      let result = await service.start(request)
+      guard case .unavailable(let reason) = result else { return XCTFail("应显示认证跳转被拒的原因") }
+      XCTAssertTrue(reason.contains("跳转"))
+      XCTAssertFalse(reason.contains("可能已经生效"))
+      XCTAssertNil(service.credentials.first?.blockedWrite)
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe/search/81" }.count, 1)
     }
   }
 
@@ -3985,6 +4065,8 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   private var failNextList = false
   private var interruptReconciliation = false
   private var createRejected = false
+  private var createStatus: Int?
+  private var searchProbeStatus: Int?
   private var searchRejected = false
   private var normalizesWrites = false
   private var failsReadBackAfterWrite = false
@@ -4094,6 +4176,8 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       failNextList = false
       interruptReconciliation = false
       createRejected = false
+      createStatus = nil
+      searchProbeStatus = nil
       searchRejected = false
       normalizesWrites = false
       failsReadBackAfterWrite = false
@@ -4167,6 +4251,8 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   }
   func returnSearch303WithoutLocation() { lock.withLock { search303WithoutLocation = true } }
   func rejectCreate() { lock.withLock { createRejected = true } }
+  func failCreate(status: Int) { lock.withLock { createStatus = status } }
+  func rejectSearchAuthentication(probeStatus: Int?) { lock.withLock { searchProbeStatus = probeStatus } }
   func rejectSearch() { lock.withLock { searchRejected = true } }
   func normalizeWrites() { lock.withLock { normalizesWrites = true } }
   func failReadBackAfterWrite() { lock.withLock { failsReadBackAfterWrite = true } }
@@ -4339,7 +4425,9 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
     let trailingID = parts.last.flatMap { Int($0) }
     let batchPath = "subscribe/execution/batches/\(Self.batchID)"
     switch (method, path) {
-    case ("GET", "user/current") where batchQueryStatus == 401:
+    case ("GET", "user/current") where searchProbeStatus != nil:
+      throw FakeHTTPStatus(code: searchProbeStatus!, detail: "登录验证失败")
+    case ("GET", "user/current") where batchQueryStatus == 401 || createStatus == 401:
       throw FakeHTTPStatus(code: 404, detail: "探测接口不存在")
     case ("GET", "subscribe"):
       listReads += 1
@@ -4353,6 +4441,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       }
       return rows.keys.sorted().compactMap { rows[$0] }
     case ("POST", "subscribe"):
+      if let createStatus { throw FakeHTTPStatus(code: createStatus, detail: "创建被拒绝") }
       return try create(try body(request))
     case ("PUT", "subscribe"):
       return try save(try body(request))
@@ -4370,6 +4459,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       rows[trailingID!]?["state"] = query["state"]
       return accepted
     case ("POST", _) where path.hasPrefix("subscribe/search/") && trailingID != nil:
+      if searchProbeStatus != nil { throw FakeHTTPStatus(code: 401, detail: "登录已失效") }
       return try search(trailingID!)
     case ("GET", batchPath):
       if batchMissing { throw FakeHTTPStatus(code: 404, detail: "没有找到这次搜索，请刷新后重试") }

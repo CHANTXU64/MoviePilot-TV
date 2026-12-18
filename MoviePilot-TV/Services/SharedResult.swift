@@ -54,3 +54,26 @@ final class SharedResult<Value: Sendable> {
     return result
   }
 }
+
+/// 由持有者管理一次共享请求。请求完成时清理在途记录，单个调用者可以提前离开。
+@MainActor
+final class SharedAttempt<Value: Sendable> {
+  nonisolated deinit {}
+  let id = UUID()
+  let completion = SharedResult<Value>()
+  let task: Task<Void, Never>
+
+  init(_ perform: @escaping @MainActor (UUID) async throws -> Value) {
+    task = Task { [completion, id] in
+      do {
+        try Task.checkCancellation()
+        let value = try await perform(id)
+        completion.complete(with: .success(value))
+      } catch {
+        completion.complete(with: .failure(error))
+      }
+    }
+  }
+
+  func value() async throws -> Value { try await completion.wait().get() }
+}

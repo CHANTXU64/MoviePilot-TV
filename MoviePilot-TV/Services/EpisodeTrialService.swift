@@ -193,6 +193,11 @@ final class EpisodeTrialService: ObservableObject {
     let isPermanent: Bool
   }
 
+  /// 认证恢复失败也会发生在普通查询中。只为确定没执行的写入保留这一步的语义。
+  private struct UnsentWrite: Error {
+    let cause: Error
+  }
+
   private struct Follower {
     let id: UUID
     let task: Task<Void, Never>
@@ -772,27 +777,39 @@ final class EpisodeTrialService: ObservableObject {
       try operation.check()
     } catch {
       guard !(error is CancellationError), (try? operation.check()) != nil else { return Self.interrupted }
-      result = report(error, for: request.key)
+      guard let reported = report(error, for: request.key, background: SessionOperation.isBackground) else {
+        return progress[request.key] ?? Self.unconfirmedQuery
+      }
+      result = reported
     }
     progress[request.key] = result
     return result
   }
 
-  /// 优先显示业务或跳转拒绝的原因，临时查询失败等下次对账。
-  private func report(_ error: Error, for key: String) -> EpisodeTrialProgress {
+  /// 后台写入未执行时保留进度，留给下一轮按服务器现状推进。配置问题仍需用户处理。
+  private func report(_ error: Error, for key: String, background: Bool) -> EpisodeTrialProgress? {
+    let cause = (error as? UnsentWrite)?.cause ?? error
+    let underlying = (cause as? AuthenticationRecoveryFailure)?.underlying ?? cause
+    if let blocked = credentials.first(where: { $0.target.episodeKey == key })?.blockedWrite {
+      return .unavailable(blocked.message)
+    }
+    if let apiError = underlying as? APIError, apiError.configurationFailure != nil {
+      return .unavailable(apiError.localizedDescription)
+    }
+    if let write = error as? UnsentWrite {
+      if background { return nil }
+      return .unavailable(APIError.failureText(write.cause, fallback: "未能推进试看，这次操作没有执行。"))
+    }
     if error is BackendChanged || error is OwnershipUnconfirmed || error is VerificationFailure { return .unavailable(error.localizedDescription) }
-    if case APIError.backendVersionUnavailable = error { return .unavailable(error.localizedDescription) }
+    switch error {
+    case APIError.backendVersionUnavailable, APIError.writeNotSent: return .unavailable(error.localizedDescription)
+    default: break
+    }
     if let failure = error as? Failure {
       Logger.warning("[试看] \(failure.message)")
       return .unavailable(failure.message)
     }
     Logger.error("[试看] 查询或推进试看失败：\(error.localizedDescription)")
-    if let blocked = credentials.first(where: { $0.target.episodeKey == key })?.blockedWrite {
-      return .unavailable(blocked.message)
-    }
-    if let error = error as? APIError, error.configurationFailure != nil {
-      return .unavailable(error.localizedDescription)
-    }
     return Self.unconfirmedQuery
   }
 
@@ -1036,8 +1053,10 @@ final class EpisodeTrialService: ObservableObject {
     } catch is CancellationError {
       throw CancellationError()
     } catch {
-      if error is BackendChanged || error is OwnershipUnconfirmed || error is VerificationFailure { throw error }
-      if case APIError.backendVersionUnavailable = error { throw error }
+      // 确定没有执行的写入不按回执丢失处理。创建没发出时不能等着认领一条不存在的订阅。
+      let failure = APIError.WriteFailure(error)
+      if step == .create, failure == .notSent || failure == .rejected { throw error }
+      if failure == .notSent { throw UnsentWrite(cause: error) }
       if (error as? APIError)?.configurationFailure != nil {
         _ = try record(.blocked(step), for: credential)
         try operation.check()
@@ -1059,9 +1078,16 @@ final class EpisodeTrialService: ObservableObject {
     var credential = EpisodeTrialCredential(
       marker: marker ?? EpisodeTrialTemporarySubscription.makeMarker(at: now()), target: request.target, owner: owner)
     try store(credential)
-    let receipt = try await write(.create, for: credential, operation: operation, unconfirmed: .unconfirmed) {
-      try await operation.api.createEpisodeTrialSubscription(
-        EpisodeTrialCreateSubscription(request: request, marker: credential.marker))
+    let receipt: EpisodeTrialCreateReceipt
+    do {
+      receipt = try await write(.create, for: credential, operation: operation, unconfirmed: .unconfirmed) {
+        try await operation.api.createEpisodeTrialSubscription(
+          EpisodeTrialCreateSubscription(request: request, marker: credential.marker))
+      }
+    } catch where [.notSent, .rejected].contains(APIError.WriteFailure(error)) {
+      // 重试沿用的标记还要用来认领上一次可能已创建的订阅。
+      if marker == nil { _ = try record(.creation(.rejected), for: credential) }
+      return .unavailable(APIError.failureText(error, fallback: "未能创建试看订阅，这次操作没有执行。"))
     }
     // 后端按季去重，返回的 ID 可能指向已有订阅。先记下回执再读回，离页或读回失败后还能对账。
     // 只有订阅行带本次标记才归本机管理，否则只移除本地记录，不能修改或删除用户原有的订阅。
@@ -1103,7 +1129,9 @@ final class EpisodeTrialService: ObservableObject {
       return current
     } catch {
       guard !(error is CancellationError), (try? operation.check()) != nil else { return Self.interrupted }
-      let reported = report(error, for: key)
+      guard let reported = report(error, for: key, background: true) else {
+        return progress[key] ?? Self.unconfirmedQuery
+      }
       // 临时查询失败保留已有进度，明确的配置或业务问题要让用户看见。
       if reported != Self.unconfirmedQuery { progress[key] = reported }
       return progress[key] ?? reported

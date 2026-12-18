@@ -321,7 +321,7 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
     }
   }
 
-  func testSubscriptionHandlerShowsSimpleFeedbackWhenForkResponseHasNoId() async throws {
+  func testSubscriptionHandlerReportsUnconfirmedForkWhenResponseHasNoId() async throws {
     try await withPermissionBehaviorBackend { service in
       configurePermissionBehaviorUser(service, granted: [.subscribe])
       await PermissionBehaviorURLProtocol.stub.setForkResponse(
@@ -332,7 +332,7 @@ final class PermissionGrantedBehaviorTests: XCTestCase {
       let forkedId = await handler.fork(share: try PermissionBehaviorFixtures.subscribeShare())
 
       XCTAssertNil(forkedId)
-      XCTAssertEqual(handler.forkErrorMessage, "暂时无法复用订阅《复用分享》，请稍后重试。")
+      XCTAssertEqual(handler.forkErrorMessage, "复用订阅《复用分享》时" + APIError.unconfirmedWriteText)
       XCTAssertEqual(handler.notificationSerial, 0)
     }
   }

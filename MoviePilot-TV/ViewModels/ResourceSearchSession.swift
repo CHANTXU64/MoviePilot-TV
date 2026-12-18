@@ -216,7 +216,8 @@ final class ResourceSearchSession: ObservableObject {
         guard !Task.isCancelled, self.isSessionValid, self.rulePending else { return }
         self.rulePending = false
         self.rulesBypassed = true
-        self.ruleNotice = "TV 过滤规则加载失败，本次搜索不应用 TV 过滤。"
+        self.ruleNotice = APIError.readFailureText(
+          error, fallback: "TV 过滤规则加载失败，本次搜索不应用 TV 过滤。", prefix: "本次搜索不应用 TV 过滤。")
         if !self.isCollecting { self.publishSnapshot(refreshTime: true) }
       }
     }
@@ -396,7 +397,7 @@ final class ResourceSearchSession: ObservableObject {
     if case ResourceSearchFailure.capacity = error {
       reachedCapacity = true
     } else {
-      errorMessage = error.localizedDescription
+      errorMessage = APIError.readFailureText(error)
     }
     if let source = attempt.transaction.source {
       cursors[source]?.failed = true

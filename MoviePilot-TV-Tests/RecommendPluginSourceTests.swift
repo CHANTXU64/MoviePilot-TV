@@ -201,7 +201,7 @@ final class RecommendPluginSourceTests: XCTestCase {
     refresh.cancel()
     RecommendPluginURLProtocol.releaseSourceResponse()
     await refresh.value
-    XCTAssertNotEqual(viewModel.sourceCatalogState, .failed)
+    XCTAssertNil(viewModel.sourceCatalogState.failureMessage)
   }
 
   private func seedConfig(_ config: [String: Bool]) {

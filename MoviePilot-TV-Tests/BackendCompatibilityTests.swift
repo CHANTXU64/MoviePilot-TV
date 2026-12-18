@@ -493,7 +493,7 @@ private extension Error {
       case .unknown, .httpStatus, .invalidResponse, .requestRejected:
         return false
       case .invalidURL, .networkError, .decodingError, .backendVersionUnavailable,
-        .credentialsUnavailable, .untrustedRedirect:
+        .credentialsUnavailable, .untrustedRedirect, .writeNotSent:
         return false
       }
     }

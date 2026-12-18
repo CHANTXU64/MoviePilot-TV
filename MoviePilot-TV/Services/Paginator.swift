@@ -1,6 +1,10 @@
 import Combine
 import Foundation
 
+nonisolated enum PaginatorFailureNotice {
+  static let reasonKey = "reason"
+}
+
 /// 下一次请求的位置：页码，以及此前各批实际返回的条数之和（去重前）。
 ///
 /// 偏移分页（`start` / `count`）的接口用 `offset`：某一批返回不足请求条数时，
@@ -55,6 +59,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
 
   /// 记录最后一次发生的错误，用于向用户展示或日志排查。
   @Published public private(set) var lastError: Error?
+  var loadFailureReason: String? { APIError.readFailureReason(lastError) }
 
   /// 后端最近一次声明、且不少于累计已返回条数的总条数；接口不提供或尚未加载时为 nil，刷新时清空。
   @Published private(set) var total: Int?
@@ -534,7 +539,9 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
         Logger.error("连续发生 \(consecutiveErrorCount) 次错误，停止后续加载")
         hasMore = false
         if let apiService {
-          NotificationCenter.default.post(name: .paginatorDidReachErrorLimit, object: apiService)
+          NotificationCenter.default.post(
+            name: .paginatorDidReachErrorLimit, object: apiService,
+            userInfo: loadFailureReason.map { [PaginatorFailureNotice.reasonKey: $0] })
         }
         // 首次进入错误终态就排一次恢复检查：只对显式开启定时重试的网格生效。
         scheduleCooldownWakeUp()

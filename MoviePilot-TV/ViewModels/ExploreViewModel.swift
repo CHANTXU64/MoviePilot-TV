@@ -519,11 +519,16 @@ nonisolated enum ExploreSourcePolicy: Sendable {
 }
 
 /// 插件目录在本次进入编辑页后的状态。
-nonisolated enum SourceCatalogState: Sendable {
+nonisolated enum SourceCatalogState: Equatable, Sendable {
   case idle
   case loading
   case loaded
-  case failed
+  case failed(String)
+
+  var failureMessage: String? {
+    guard case .failed(let message) = self else { return nil }
+    return message
+  }
 }
 
 // MARK: - ViewModel
@@ -1382,7 +1387,7 @@ class ExploreViewModel: ObservableObject {
         response: nil
       )
       applySources()
-      sourceCatalogState = .failed
+      sourceCatalogState = .failed(APIError.readFailureText(error, fallback: "请检查网络或 MoviePilot 服务。"))
     }
   }
 

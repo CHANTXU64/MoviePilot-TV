@@ -95,16 +95,17 @@ class NotificationManager: ObservableObject {
       .store(in: &cancellables)
 
     manager.notifications(.paginatorDidReachErrorLimit, onMainQueue: true)
-      .sink { [weak self] _ in
-        self?.show(message: "加载数据失败，请重试。", type: .error)
+      .sink { [weak self] notification in
+        let reason = notification.userInfo?[PaginatorFailureNotice.reasonKey] as? String
+        self?.show(message: reason ?? "加载数据失败，请重试。", type: .error)
       }
       .store(in: &cancellables)
 
     manager.notifications(.authenticationNeedsAttention, onMainQueue: true)
       .sink { [weak self] _ in
         self?.show(
-          message: "登录状态反复验证失败，请前往设置的连接信息，选择“刷新登录凭据”。",
-          type: .warning
+          message: "登录状态多次验证失败，下次操作时会自动重试。若仍失败，请检查服务器连接或退出后重新登录。",
+          type: .warning, duration: 8
         )
       }
       .store(in: &cancellables)
@@ -112,8 +113,8 @@ class NotificationManager: ObservableObject {
     manager.notifications(.sessionRecoveryBlocked, onMainQueue: true)
       .sink { [weak self] _ in
         self?.show(
-          message: "服务器要求跳转，已停止自动验证登录状态。请在设置的“连接”中核对服务器地址。如需修改，请退出登录后重新填写。",
-          type: .warning
+          message: "服务器要求跳转，登录验证已暂停。请在设置的“连接”中核对地址，修改地址需退出登录后重新填写。修好后下次操作时会自动重试。",
+          type: .warning, duration: 10
         )
       }
       .store(in: &cancellables)

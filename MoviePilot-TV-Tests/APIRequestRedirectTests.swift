@@ -1265,7 +1265,7 @@ final class APIRequestRedirectTests: XCTestCase {
     XCTAssertEqual(service.token, "session-token")
   }
 
-  func testReadAfterRejectedCredentialPreservesLoginRedirectGuidance() async throws {
+  func testBackgroundReadAfterRejectedCredentialPreservesLoginRedirectGuidance() async throws {
     APIRequestRedirectURLProtocol.setRedirects {
       $0.login = URL(string: "https://redirect-elsewhere.local/login")
     }
@@ -1275,7 +1275,7 @@ final class APIRequestRedirectTests: XCTestCase {
     api.fixtureManager.rejectCredential(from: api)
     await api.verifyAccount(.foreground)
     do {
-      _ = try await api.fetchStatistic()
+      _ = try await SessionOperation.$isBackground.withValue(true) { try await api.fetchStatistic() }
       XCTFail("换票被反代拒绝后不能发出读取")
     } catch {
       XCTAssertNotNil((error as? APIError)?.configurationFailure)
@@ -1283,7 +1283,9 @@ final class APIRequestRedirectTests: XCTestCase {
         "查询失败，" + error.localizedDescription)
     }
     do {
-      _ = try await api.fetchCollection(collectionId: 7, page: 1, title: "合集")
+      _ = try await SessionOperation.$isBackground.withValue(true) {
+        try await api.fetchCollection(collectionId: 7, page: 1, title: "合集")
+      }
       XCTFail("换票失败时不能继续读取合集")
     } catch let failure as AuthenticationRecoveryFailure {
       XCTAssertNotNil((failure.underlying as? APIError)?.configurationFailure)
@@ -2144,7 +2146,7 @@ final class APIRequestRedirectTests: XCTestCase {
     try await waitUntil { notificationManager.isShowing }
     XCTAssertEqual(
       notificationManager.message,
-      "服务器要求跳转，已停止自动验证登录状态。请在设置的“连接”中核对服务器地址。如需修改，请退出登录后重新填写。")
+      "服务器要求跳转，登录验证已暂停。请在设置的“连接”中核对地址，修改地址需退出登录后重新填写。修好后下次操作时会自动重试。")
     try await Task.sleep(for: .milliseconds(300))
     XCTAssertEqual(userCurrentRequestCount(), 1, "跳转拒绝后不应安排自动重试")
 

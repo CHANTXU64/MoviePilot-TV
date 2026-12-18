@@ -32,6 +32,7 @@ struct PersonDetailView: View {
       isLoading: viewModel.isLoadingDetails || viewModel.paginator.isFirstLoading,
       isLoadingMore: viewModel.paginator.isLoadingMore,
       hasError: viewModel.paginator.hasError,
+      failureReason: viewModel.paginator.loadFailureReason,
       onRetry: { viewModel.paginator.startRefresh() },
       onLoadMore: { currentItem in
         viewModel.paginator.startLoadMoreOrRetryAfterError(currentItem)

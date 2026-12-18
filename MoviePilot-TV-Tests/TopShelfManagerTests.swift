@@ -409,6 +409,33 @@ final class TopShelfManagerTests: XCTestCase {
     XCTAssertEqual(try fixture.store.loadState()?.snapshot, published)
   }
 
+  /// 单条 403 不能证明账号已撤权，但本批不完整，保留上次发布的整批。
+  func testForbiddenDetailAfterOnePreparedCardKeepsExistingBatch() async throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let service = makeService(userID: 801)
+    let first = media(id: 1, title: "第一部", poster: "https://images.local/1.jpg")
+    let second = media(id: 2, title: "第二部", poster: "https://images.local/2.jpg")
+    var details = 0
+    let manager = TopShelfManager(
+      manager: service.fixtureManager, store: fixture.store, defaults: fixture.defaults,
+      fetchSources: { [] }, fetchRecommendations: { _ in [first, second] },
+      fetchDetail: { media in
+        details += 1
+        if details == 4 { throw APIError.confirmedForbidden(statusCode: 403, message: "用户权限不足") }
+        return media
+      },
+      fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
+      notifyChange: {})
+    await manager.refreshNow()
+    let published = try XCTUnwrap(fixture.store.loadState()?.snapshot)
+    XCTAssertEqual(published.items.count, 2)
+    await manager.refreshNow()
+    XCTAssertEqual(details, 4)
+    XCTAssertEqual(manager.status, .failed("顶层推荐更新失败"))
+    XCTAssertEqual(try fixture.store.loadState()?.snapshot, published)
+  }
+
   func testPartialImageFailurePublishesOnlyDisplayableItems() async throws {
     let fixture = try ManagerFixture()
     defer { fixture.cleanup() }

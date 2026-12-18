@@ -155,6 +155,7 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
   let isLoadingMore: Bool
   /// 首屏加载失败：空网格没有卡片可触底，只能给一个可聚焦的恢复入口。
   let hasError: Bool
+  let failureReason: String?
   let onRetry: () -> Void
   let onLoadMore: (MediaInfo.ID?) -> Void
   let header: Header
@@ -177,6 +178,7 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
     isLoading: Bool,
     isLoadingMore: Bool,
     hasError: Bool = false,
+    failureReason: String? = nil,
     onRetry: @escaping () -> Void = {},
     onLoadMore: @escaping (MediaInfo.ID?) -> Void,
     loadMoreThreshold: Int = 24,
@@ -191,6 +193,7 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
     self.isLoading = isLoading
     self.isLoadingMore = isLoadingMore
     self.hasError = hasError
+    self.failureReason = failureReason
     self.onRetry = onRetry
     self.onLoadMore = onLoadMore
     self.loadMoreThreshold = loadMoreThreshold
@@ -223,6 +226,7 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
     isLoading: Bool,
     isLoadingMore: Bool,
     hasError: Bool = false,
+    failureReason: String? = nil,
     onRetry: @escaping () -> Void = {},
     onLoadMore: @escaping (MediaInfo.ID?) -> Void,
     loadMoreThreshold: Int = 24,
@@ -236,6 +240,7 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
     self.isLoading = isLoading
     self.isLoadingMore = isLoadingMore
     self.hasError = hasError
+    self.failureReason = failureReason
     self.onRetry = onRetry
     self.onLoadMore = onLoadMore
     self.loadMoreThreshold = loadMoreThreshold
@@ -283,7 +288,7 @@ struct MediaGridView<Header: View, ContextMenu: View>: View {
           if hasError {
             // 首屏加载失败没有卡片可触底，「加载更多」那条自动重试路径到不了这里。
             VStack(spacing: 12) {
-              Text("加载失败")
+              Text(failureReason ?? "加载失败")
                 .font(.body)
                 .foregroundStyle(.secondary)
               Button("重试", action: onRetry)
@@ -522,6 +527,7 @@ extension MediaGridView where Header == EmptyView {
     isLoading: Bool,
     isLoadingMore: Bool,
     hasError: Bool = false,
+    failureReason: String? = nil,
     onRetry: @escaping () -> Void = {},
     onLoadMore: @escaping (MediaInfo.ID?) -> Void,
     loadMoreThreshold: Int = 24,
@@ -536,6 +542,7 @@ extension MediaGridView where Header == EmptyView {
       isLoading: isLoading,
       isLoadingMore: isLoadingMore,
       hasError: hasError,
+      failureReason: failureReason,
       onRetry: onRetry,
       onLoadMore: onLoadMore,
       loadMoreThreshold: loadMoreThreshold,
@@ -555,6 +562,7 @@ extension MediaGridView where Header == EmptyView, ContextMenu == EmptyView {
     isLoading: Bool,
     isLoadingMore: Bool,
     hasError: Bool = false,
+    failureReason: String? = nil,
     onRetry: @escaping () -> Void = {},
     onLoadMore: @escaping (MediaInfo.ID?) -> Void,
     loadMoreThreshold: Int = 24,
@@ -568,6 +576,7 @@ extension MediaGridView where Header == EmptyView, ContextMenu == EmptyView {
       isLoading: isLoading,
       isLoadingMore: isLoadingMore,
       hasError: hasError,
+      failureReason: failureReason,
       onRetry: onRetry,
       onLoadMore: onLoadMore,
       loadMoreThreshold: loadMoreThreshold,

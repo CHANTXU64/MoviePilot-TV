@@ -71,8 +71,8 @@ struct DownloadTaskView: View {
             .multilineTextAlignment(.center)
             .padding()
             .frame(maxWidth: .infinity, alignment: .center)
-        } else if viewModel.downloads.isEmpty && viewModel.clientsLoadFailed {
-          Text("下载器加载失败，正在自动重试")
+        } else if viewModel.downloads.isEmpty, let reason = viewModel.clientsLoadError {
+          Text(reason)
             .foregroundColor(.secondary)
             .padding()
             .frame(maxWidth: .infinity, alignment: .center)
@@ -80,8 +80,8 @@ struct DownloadTaskView: View {
           // 当前下载器还没拿到结果：不显示上一个下载器的任务。
           FirstLoadIndicator(minHeight: nil)
             .padding()
-        } else if viewModel.pendingLoadState == .failed {
-          Text("下载任务加载失败，正在自动重试")
+        } else if viewModel.pendingLoadState == .failed, let reason = viewModel.downloadsLoadError {
+          Text(reason)
             .foregroundColor(.secondary)
             .padding()
             .frame(maxWidth: .infinity, alignment: .center)

@@ -284,7 +284,7 @@ class RecommendViewModel: ObservableObject {
       guard !Task.isCancelled else { return }
       // 保留最近成功快照，设置页据此提示失败并提供原地重试。
       Logger.error("动态推荐来源加载失败: \(error)")
-      sourceCatalogState = .failed
+      sourceCatalogState = .failed(APIError.readFailureText(error, fallback: "请检查网络或 MoviePilot 服务。"))
     }
     shelves = Self.mergedShelves(extras: extraSourceSnapshot)
     loadConfig()

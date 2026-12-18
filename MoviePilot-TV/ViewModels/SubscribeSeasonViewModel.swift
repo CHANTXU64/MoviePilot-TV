@@ -180,7 +180,8 @@ class SubscribeSeasonViewModel: ObservableObject {
   @Published var isSeasonAvailabilityLoaded: Bool = false
   @Published var isLoading: Bool = false
   @Published var errorMessage: String?
-  @Published var hasSeasonLoadError = false
+  @Published var seasonLoadError: String?
+  var hasSeasonLoadError: Bool { seasonLoadError != nil }
 
   /// 加载态：加载中，或首次加载还没开始且没有预带的季信息。
   /// 独立季订阅页第一帧时加载任务还没跑，不能先显示「未查询到季集信息」。
@@ -298,7 +299,7 @@ class SubscribeSeasonViewModel: ObservableObject {
     let load = beginSeasonLoad()
     hasLoaded = true
     isLoading = true
-    hasSeasonLoadError = false
+    seasonLoadError = nil
     defer {
       if seasonLoadRevision == load.revision {
         isLoading = false
@@ -319,8 +320,7 @@ class SubscribeSeasonViewModel: ObservableObject {
       return
     } catch {
       guard isSeasonLoadCurrent(load, snapshot: snapshot) else { return }
-      hasSeasonLoadError = true
-      errorMessage = error.localizedDescription
+      seasonLoadError = APIError.readFailureText(error)
     }
   }
 
@@ -343,7 +343,7 @@ class SubscribeSeasonViewModel: ObservableObject {
     let snapshot = apiService.sessionSnapshot()
     let load = beginSeasonLoad()
     isLoading = true
-    hasSeasonLoadError = false
+    seasonLoadError = nil
     defer {
       if seasonLoadRevision == load.revision {
         isLoading = false
@@ -356,8 +356,7 @@ class SubscribeSeasonViewModel: ObservableObject {
       return
     } catch {
       guard isSeasonLoadCurrent(load, snapshot: snapshot) else { return }
-      hasSeasonLoadError = true
-      errorMessage = error.localizedDescription
+      seasonLoadError = APIError.readFailureText(error)
     }
   }
 
@@ -420,7 +419,7 @@ class SubscribeSeasonViewModel: ObservableObject {
       } catch {
         try validateSeasonLoad(load, snapshot: snapshot)
         Logger.error("检查季订阅状态失败: \(error)")
-        errorMessage = error.localizedDescription
+        errorMessage = APIError.readFailureText(error)
       }
     } else {
       try validateSeasonLoad(load, snapshot: snapshot)
@@ -610,7 +609,7 @@ class SubscribeSeasonViewModel: ObservableObject {
         return false
       }
       Logger.error("检查季订阅状态失败: \(error)")
-      errorMessage = error.localizedDescription
+      errorMessage = APIError.readFailureText(error)
       return false
     }
   }
@@ -678,11 +677,25 @@ class SubscribeSeasonViewModel: ObservableObject {
     }
     let sessionSnapshot = apiService.sessionSnapshot()
 
+    func refresh(beforeDeletion: Bool) async throws -> Bool {
+      do {
+        try await refreshSubscriptionSummaries(
+          forceRefresh: true, checkingSeason: beforeDeletion ? seasonNumber : nil)
+        return apiService.isSessionUnchanged(from: sessionSnapshot)
+      } catch is CancellationError {
+        throw CancellationError()
+      } catch {
+        guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return false }
+        let prefix = beforeDeletion ? "无法核对订阅，" : "订阅已取消，但列表刷新失败，"
+        errorMessage = prefix + APIError.readFailureText(error)
+        return false
+      }
+    }
+
     do {
       // 按确认时的最大范围核对删除协议。刷新后可以收窄为按 ID 删除，不能扩大为整季删除。
       try await apiService.withVerifiedMutation(requiring: confirmed.deletesWholeSeason ? .subscription : .fixed) {
-        try await refreshSubscriptionSummaries(forceRefresh: true, checkingSeason: seasonNumber)
-        guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
+        guard try await refresh(beforeDeletion: true) else { return }
         guard let summary = seasonSubscriptions[seasonNumber] else {
           closeConfirmation()
           return
@@ -723,10 +736,9 @@ class SubscribeSeasonViewModel: ObservableObject {
         guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
         if result.success {
           // 删除已经落到远端；后续列表刷新失败也不能吞掉订阅变更通知。
-          NotificationCenter.default.post(name: .subscriptionDidUpdate, object: nil)
-          try await refreshSubscriptionSummaries(forceRefresh: true)
-          guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
           closeConfirmation()
+          NotificationCenter.default.post(name: .subscriptionDidUpdate, object: self)
+          _ = try await refresh(beforeDeletion: false)
         } else {
           errorMessage =
             MediaIdentifier.normalizedString(result.message)
@@ -737,7 +749,7 @@ class SubscribeSeasonViewModel: ObservableObject {
       return
     } catch {
       guard apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
-      errorMessage = error.localizedDescription
+      errorMessage = APIError.failureText(error, fallback: error.localizedDescription)
     }
   }
 

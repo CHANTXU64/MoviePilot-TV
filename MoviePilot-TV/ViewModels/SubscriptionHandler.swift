@@ -140,7 +140,9 @@ class SubscriptionHandler: ObservableObject {
           return
         } catch {
           Logger.error("Failed to check subscription before opening editor: \(error)")
-          self.showNotification(message: "暂时无法确认订阅状态，请稍后重试。", type: .error)
+          guard apiService.isSessionUnchanged(from: snapshot) else { return }
+          showNotification(
+            message: APIError.readFailureText(error, fallback: "暂时无法确认订阅状态，请稍后重试。"), type: .error)
         }
       }
     } else {
@@ -209,7 +211,7 @@ class SubscriptionHandler: ObservableObject {
       return
     } catch {
       Logger.error("Failed to remove subscription: \(error)")
-      showUnsubscribeFailure(for: item, message: error.localizedDescription)
+      showUnsubscribeFailure(for: item, message: APIError.failureText(error, fallback: error.localizedDescription))
     }
   }
 
@@ -304,7 +306,7 @@ class SubscriptionHandler: ObservableObject {
       return
     } catch {
       // GET 失败保留收据：同一分享再次点击时只重试 GET，不重复 POST。
-      showNotification(message: "加载订阅失败: \(error.localizedDescription)", type: .error)
+      showNotification(message: "加载订阅失败，\(APIError.readFailureText(error))", type: .error)
     }
   }
 

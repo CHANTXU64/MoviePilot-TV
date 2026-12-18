@@ -22,6 +22,8 @@ nonisolated enum APIError: Error {
   case unauthorized
   /// 本轮尚未确认后端版本，只有历史版本也无法确定本次写入的协议、范围或副作用。
   case backendVersionUnavailable
+  /// 原写入因认证被拒，没有进入业务处理。登录已经自动恢复，写入不重发。
+  case writeNotSent
   case unknown
 }
 
@@ -53,6 +55,8 @@ extension APIError: LocalizedError {
       return "登录已失效"
     case .backendVersionUnavailable:
       return "无法确认 MoviePilot 版本，这次操作没有执行。请检查服务器版本和网络连接。"
+    case .writeNotSent:
+      return "登录已自动恢复，这次操作没有执行，请再操作一次"
     case .unknown:
       return "未知错误"
     }
@@ -83,6 +87,16 @@ extension APIError {
   }
 
   var isTemporary: Bool { temporaryFailure != nil }
+
+  /// 连接还没建立，请求没有到达服务器。连接中断和超时都可能发生在服务器收到请求之后。
+  static func failedBeforeSending(_ cause: Error) -> Bool {
+    let error = cause as NSError
+    guard error.domain == NSURLErrorDomain else { return false }
+    switch URLError.Code(rawValue: error.code) {
+    case .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed: return true
+    default: return false
+    }
+  }
 
   /// 详情和剧集组沿用更宽的读取重试范围。认证恢复和写入补核只按临时失败分类判断。
   var canRetryRead: Bool {
@@ -118,9 +132,12 @@ extension APIError {
 
     init(_ error: Error) {
       switch error {
+      // 认证恢复失败只发生在发送前，或原写入被认证拒绝之后，业务都没有处理这次写入。
       case is VerificationFailure, is OwnershipUnconfirmed, is BackendChanged, is EncodingError,
-        APIError.requestRejected, APIError.invalidURL, APIError.credentialsUnavailable,
-        APIError.backendVersionUnavailable:
+        is AuthenticationRecoveryFailure, APIError.requestRejected, APIError.invalidURL,
+        APIError.credentialsUnavailable, APIError.backendVersionUnavailable, APIError.writeNotSent:
+        self = .notSent
+      case APIError.networkError(let cause) where APIError.failedBeforeSending(cause):
         self = .notSent
       case APIError.httpStatus(let status, _, _):
         // 408 和 5xx 可能出现在提交之后。429 是限流拒绝，不能自动重发写入。
@@ -211,14 +228,81 @@ extension APIError {
     return failure.writeUnconfirmed
   }
 
+  /// 写入失败的提示。只有确定这一步没有执行时才说“没有执行”，发出后结果不明的提示先去核对。
   static func failureText(_ error: Error?, fallback: String, prefix: String = "") -> String {
-    if let failure = error as? VerificationFailure { return prefix + failure.localizedDescription }
-    if let changed = error as? BackendChanged { return prefix + changed.localizedDescription }
-    if let pending = error as? OwnershipUnconfirmed { return prefix + pending.localizedDescription }
-    if let pending = error as? EpisodeTrialRecordsUnavailable { return prefix + pending.localizedDescription }
+    if let text = sharedFailureText(error) { return prefix + text }
+    guard let error else { return fallback }
+    if WriteFailure(error) == .unknown { return prefix + unconfirmedWriteText }
     let cause = (error as? AuthenticationRecoveryFailure)?.underlying ?? error
-    guard let error = cause as? APIError else { return fallback }
-    if case .backendVersionUnavailable = error { return prefix + error.localizedDescription }
-    return error.configurationFailure == nil ? fallback : prefix + error.localizedDescription
+    // 发送前的本地检查自带面向用户的原因，例如订阅已变化，不能换成笼统的“请重试”。
+    if case APIError.requestRejected(let message) = cause { return prefix + message }
+    guard let reason = (cause as? APIError)?.temporaryFailure else { return fallback }
+    return prefix + VerificationFailure(reason: reason, underlying: cause).localizedDescription
+  }
+
+  /// 读取或核对失败的提示。临时失败按原因说明，其余用调用方的说法。
+  static func readFailureText(_ error: Error?, fallback: String, prefix: String = "") -> String {
+    guard let text = readFailureReason(error) else { return fallback }
+    return prefix + text
+  }
+
+  static func readFailureText(_ error: Error) -> String {
+    readFailureReason(error) ?? error.localizedDescription
+  }
+
+  /// 空列表本身不能说明没查到数据。保留业务拒绝原因，解析失败时说明哪一类数据不可用。
+  static func listFailureReason(_ error: Error, content: String) -> String? {
+    switch error {
+    case APIError.confirmedForbidden(403, let message), APIError.httpStatus(403, let message, _):
+      return trimmedNonEmpty([message]) ?? "当前账号没有查看\(content)的权限。"
+    case APIError.decodingError, APIError.invalidResponse, is DecodingError:
+      return "无法解析服务器返回的\(content)。"
+    case APIError.serverMessage(let message):
+      return trimmedNonEmpty([message])
+    default:
+      return readFailureReason(error)
+    }
+  }
+
+  /// 列表和多步加载可以在原因之外保留「仍显示旧数据」等页面说明。
+  static func readFailureReason(_ error: Error?, retry: String = "请稍后再试") -> String? {
+    // 核对失败若已明确阻止本次写入，仍须保留 VerificationFailure 的未执行提示。
+    if let text = sharedFailureText(error) { return text }
+    let cause = (error as? AuthenticationRecoveryFailure)?.underlying ?? error
+    let reason = (cause as? APIError)?.temporaryFailure
+      ?? (cause as? URLError).flatMap { APIError.networkError($0).temporaryFailure }
+    switch reason {
+    case .timeout: return "服务器暂时没有响应，" + retry
+    case .offline: return "网络连接不可用，请检查网络"
+    case .server: return "服务器暂时不可用，" + retry
+    case .throttled: return "请求过于频繁，" + retry
+    case nil: return nil
+    }
+  }
+
+  /// 在后续操作指引之前保留服务端给出的原因，不拼接传输层的技术描述。
+  static func serverReasonPrefix(_ error: Error) -> String {
+    let message: String? = switch error {
+    case APIError.serverMessage(let message), APIError.httpStatus(_, let message?, _): message
+    default: nil
+    }
+    guard var reason = trimmedNonEmpty([message]) else { return "" }
+    if let last = reason.last, !"。！？.!?".contains(last) { reason += "。" }
+    return reason
+  }
+
+  static let unconfirmedWriteText = "操作结果暂时无法确认，请刷新后检查"
+
+  private static func sharedFailureText(_ error: Error?) -> String? {
+    if let failure = error as? VerificationFailure { return failure.localizedDescription }
+    if let changed = error as? BackendChanged { return changed.localizedDescription }
+    if let pending = error as? OwnershipUnconfirmed { return pending.localizedDescription }
+    if let pending = error as? EpisodeTrialRecordsUnavailable { return pending.localizedDescription }
+    let cause = (error as? AuthenticationRecoveryFailure)?.underlying ?? error
+    guard let error = cause as? APIError else { return nil }
+    switch error {
+    case .backendVersionUnavailable, .writeNotSent: return error.localizedDescription
+    default: return error.configurationFailure == nil ? nil : error.localizedDescription
+    }
   }
 }

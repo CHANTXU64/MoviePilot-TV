@@ -49,6 +49,7 @@ final class ManualMediaSearchViewModel: ObservableObject {
   @Published var items: [MediaInfo] = []
   @Published var isLoading = false
   @Published private(set) var outcome: Outcome = .idle
+  private(set) var failureMessage = ""
 
   let source: MediaSearchSource
   private let apiService: APIService
@@ -89,6 +90,7 @@ final class ManualMediaSearchViewModel: ObservableObject {
       guard searchRevision == revision else { return }
       Logger.error("Failed to search manual media ID: \(error)")
       // 失败不能看起来像「没有结果」，面板会显示原因和「重试」。
+      failureMessage = APIError.readFailureText(error, fallback: "搜索失败，请稍后重试。")
       outcome = .failed
     }
   }
@@ -216,7 +218,7 @@ struct ManualMediaSearchSheet: View {
     VStack(spacing: 0) {
       // 重试期间保留提示和「重试」（显示「重试中」）；成功后焦点回到「搜索」。
       SheetRetryingMessage(
-        message: viewModel.outcome == .failed ? "搜索失败，请稍后重试。" : nil,
+        message: viewModel.outcome == .failed ? viewModel.failureMessage : nil,
         isBusy: viewModel.isLoading,
         retry: startSearch,
         spacingEdges: [], spacing: 0

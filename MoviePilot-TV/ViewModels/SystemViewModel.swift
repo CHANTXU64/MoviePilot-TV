@@ -21,209 +21,6 @@ struct SearchDefaultsChange {
   }
 }
 
-/// 手动刷新登录凭据的结果。成功记下完成时刻让行内能显示相对时间；
-/// 失败只保留可操作的短原因，完整错误走日志。
-enum CredentialRefreshOutcome: Equatable {
-  case succeeded(finishedAt: Date)
-  case failed(CredentialRefreshFailure)
-}
-
-/// 刷新失败时用户能据以行动的几种原因。
-///
-/// 刻意不直接透传 `error.localizedDescription`：网络层的原始描述会很长，
-/// 在 tvOS 一行里看不全，而且多数情况说的是“底层怎么了”，不是“你该怎么办”。
-enum CredentialRefreshFailure: Equatable {
-  /// 连不上、断网、DNS 失败等。可重试。
-  case unreachable
-  /// 拿到连接但超时。可重试。
-  case timedOut
-  /// 服务器返回 5xx / 网关错误。可重试。
-  case serverUnavailable
-  /// 服务端明确拒绝（业务 4xx 等）。状态可能随时间变化，例如限频过后可以再试。
-  /// 存完整文案：行内按宽度截短，左侧预览栏和 VoiceOver 要能读到全文。
-  case rejected(String)
-  /// 服务端限流（429）。重试有意义，但要等过了限流窗口。
-  case rateLimited
-  /// 用户名或密码被拒。重试同样的凭据没用，要去登录页。
-  case credentialsRejected
-  case mfaRequired
-  /// 本机没有可用的用户名或密码：没保存，或保存的内容无法编码进登录请求。
-  case noStoredCredentials
-  /// 本地还有凭据，但服务端已不接受这个会话（token 失效、认证挑战未通过）。
-  case sessionExpired
-  /// 配置类失败：地址无效、服务器返回的内容不是登录结果、代理或地址配置挡住了登录请求。
-  /// 同一个按钮再按一次不会得到不同结果，不能提示重试。
-  case unretryable(String)
-  /// 服务器把请求重定向到了配置地址之外，本地拒绝跟随。行内只写「跳转被拒绝」，
-  /// 完整原因（含该填的地址）放左侧预览栏：那一栏放得下，行内会被中间截断。
-  case redirectRefused(String)
-
-  /// 行内的服务端文案最多保留几个字。按钮行宽 780，左边是固定标题，右边还有失败图标和
-  /// 「 · 按下重试」，再长就会被中间截断，出现两个省略号。
-  private static let inlineMessageLimit = 8
-
-  /// 行内展示的短原因。控制在几个字内：前面由状态图标表达「刷新失败」，后面紧跟下一步。
-  var shortText: String {
-    switch self {
-    case .rejected(let message):
-      return message.count <= Self.inlineMessageLimit
-        ? message : String(message.prefix(Self.inlineMessageLimit)) + "…"
-    case .redirectRefused:
-      return "跳转被拒绝"
-    default:
-      return reasonText
-    }
-  }
-
-  /// 完整原因，给左侧预览栏和 VoiceOver 用；服务端文案和跳转被拒的完整说明会比 `shortText` 长。
-  var reasonText: String {
-    switch self {
-    case .unreachable:
-      return "无法连接服务器"
-    case .timedOut:
-      return "连接超时"
-    case .serverUnavailable:
-      return "服务器暂不可用"
-    case .credentialsRejected:
-      return "用户名或密码错误"
-    case .mfaRequired:
-      return "账号已开启 MFA"
-    case .noStoredCredentials:
-      return "没有可用的凭据"
-    case .sessionExpired:
-      return "登录已失效"
-    case .rateLimited:
-      return "请求频繁"
-    case .rejected(let message), .unretryable(let message), .redirectRefused(let message):
-      return message
-    }
-  }
-
-  /// 用户界面和 VoiceOver 在原因后还要接下一步，服务端文案可能已有句末标点。
-  var reasonSentence: String {
-    let text = reasonText.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard let last = text.last, !"。！？.!?".contains(last) else { return text }
-    return text + "。"
-  }
-
-  /// 原地重试是否有意义。按原因判定，不按文案反推：
-  /// 网络抖动、超时、网关错误和服务端此刻的拒绝会自己变化；
-  /// 凭据、会话状态和本机就能判定的失败，再按同一个按钮只会得到同一个结果。
-  var isRetryable: Bool {
-    switch self {
-    case .unreachable, .timedOut, .serverUnavailable, .rejected, .rateLimited:
-      return true
-    case .credentialsRejected, .mfaRequired, .noStoredCredentials, .sessionExpired, .unretryable,
-      .redirectRefused:
-      return false
-    }
-  }
-
-  /// 失败后该让用户做什么。不可重试的失败不能挂「按下重试」，
-  /// 否则用户会照着提示反复按同一个按钮、永远得到同一个失败。
-  /// 限流要等窗口过去，地址/代理类问题只能改配置，两者都不该引导成「重新登录」。
-  /// Apple TV 用遥控器按，文案说「按」，不说「点」。
-  var recoveryText: String {
-    switch self {
-    case .rateLimited:
-      return "稍后再试"
-    case .credentialsRejected, .mfaRequired, .noStoredCredentials, .sessionExpired:
-      return "请重新登录"
-    case .unretryable, .redirectRefused:
-      return "检查服务器或代理"
-    case .unreachable, .timedOut, .serverUnavailable, .rejected:
-      return "按下重试"
-    }
-  }
-
-  init(error: Error) {
-    guard let apiError = error as? APIError else {
-      // 非 APIError 要先认解码失败：其他接口仍有直接 `JSONDecoder().decode` 的路径，
-      // 200 但结构不对时抛的是裸 `DecodingError`，报成「无法连接服务器」会把人引向网络。
-      if error is DecodingError {
-        self = .unretryable("服务器返回异常")
-        return
-      }
-      let nsError = error as NSError
-      let isTimedOut = nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorTimedOut
-      self = isTimedOut ? .timedOut : .unreachable
-      return
-    }
-    switch apiError {
-    case .networkError:
-      self = apiError.temporaryFailure == .timeout ? .timedOut : .unreachable
-    case .httpStatus:
-      switch apiError.temporaryFailure {
-      case .throttled: self = .rateLimited
-      case .timeout: self = .timedOut
-      case .server: self = .serverUnavailable
-      case .offline: self = .unreachable
-      case nil: self = .unretryable("服务器拒绝登录")
-      }
-    case .credentialsRejected:
-      self = .credentialsRejected
-    case .mfaUnsupported:
-      self = .mfaRequired
-    case .serverMessage(let message), .requestRejected(let message):
-      self = .rejected(trimmedNonEmpty([message]) ?? "服务器拒绝登录")
-    case .credentialsUnavailable:
-      self = .noStoredCredentials
-    case .authenticationChallenge:
-      // 认证挑战未通过：服务端不再接受这个会话，再按一次不会改变结论。
-      self = .sessionExpired
-    case .confirmedForbidden(_, let message):
-      // token 已确认有效，业务 403 可能随权限变化；空白文案退回「无权访问」。
-      self = .rejected(trimmedNonEmpty([message]) ?? "无权访问")
-    case .unauthorized:
-      // 语义是「登录已失效」，不是密码错，也不是本机缺凭据。
-      self = .sessionExpired
-    case .invalidURL:
-      self = .unretryable("服务器地址无效")
-    case .decodingError, .invalidResponse:
-      self = .unretryable("服务器返回异常")
-    case .untrustedRedirect:
-      // 地址被反向代理或子域映射跳到了别处：只能改服务器地址，重试和重新登录都不会变。
-      self = .redirectRefused(apiError.localizedDescription)
-    case .backendVersionUnavailable:
-      // 版本读取会随会话恢复重试，保留可重试语义。
-      self = .rejected("MoviePilot 版本未知")
-    case .unknown:
-      // `login()` 只在保存的用户名或密码无法编码进登录请求时抛 `unknown`：
-      // 问题在凭据本身，和服务器、代理无关，重新输入才能解决。
-      self = .noStoredCredentials
-    }
-  }
-
-  /// 聚焦这一行时左侧预览栏说明里的下一步，也是 VoiceOver 的提示。
-  /// 只写动作，不重复 `shortText`：预览文案是「原因。动作」拼起来的，这里再复述一遍就重复了。
-  var guidance: String {
-    switch self {
-    case .unreachable:
-      return "确认 Apple TV 能访问服务器地址后，再按一下这一行重试。"
-    case .timedOut:
-      return "服务器没有在超时前响应，确认网络或反向代理后，再按一下这一行重试。"
-    case .serverUnavailable:
-      return "MoviePilot 或网关暂时不可用，稍后再按一下这一行重试。"
-    case .rejected:
-      return "确认账号状态或服务器限制后，再按一下这一行重试。"
-    case .rateLimited:
-      return "MoviePilot 正在限流，等几分钟再按一下这一行。"
-    case .credentialsRejected:
-      return "保存的用户名或密码已不可用，退出登录后重新输入。"
-    case .mfaRequired:
-      return "当前账号开启了 MFA，TV 端无法自动续期，退出登录后重新登录。"
-    case .noStoredCredentials:
-      return "本机保存的用户名或密码无法使用，退出登录后重新输入。"
-    case .sessionExpired:
-      return "退出登录后重新登录。"
-    case .redirectRefused:
-      return "如需修改地址，请退出登录后在登录页修改。修好反向代理后，可在这里刷新登录凭据。"
-    case .unretryable:
-      return "再按一次不会改变结果，请检查服务器地址或反向代理配置。"
-    }
-  }
-}
-
 @MainActor
 class SystemViewModel: ObservableObject {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
@@ -255,50 +52,6 @@ class SystemViewModel: ObservableObject {
     activeManager?.revokePlaintextConsent(for: snapshot)
   }
 
-  @Published var isRefreshing: Bool = false
-
-  /// 手动刷新凭据的终态。进行中由 `isRefreshing` 表达，这里只存“刷新过了，结果如何”。
-  /// 存结构而不是已渲染的字符串：成功态要随时间变成“3 分钟前”，失败态要能单独换文案和重试。
-  @Published var refreshOutcome: CredentialRefreshOutcome? = nil
-
-  /// 失败时的行内文案：只有「原因 · 下一步」。
-  /// 「刷新失败」由行内的状态图标表达，不再占一行文字；进行中或没有终态时返回 nil。
-  var refreshFailureText: String? {
-    guard !isRefreshing, case .failed(let failure) = refreshOutcome else { return nil }
-    return "\(failure.shortText) · \(failure.recoveryText)"
-  }
-
-  /// 设置页「刷新登录凭据」这一行右侧的状态文案；nil 表示不附带文案（空白或仅转圈）。
-  ///
-  /// `now` 由视图传入并随 `TimelineView` 推进，相对时间才不会停在刷新那一刻。
-  /// 进行中返回 nil：行内只留转圈和「正在刷新…」，避免旧结果文案互相盖住。
-  func refreshOutcomeText(at now: Date) -> String? {
-    guard apiService.isValid, !isRefreshing else { return nil }
-    switch refreshOutcome {
-    case .succeeded(let finishedAt):
-      return "已刷新 · \(Self.refreshRelativeTime(from: finishedAt, to: now))"
-    case .failed:
-      return refreshFailureText
-    case nil:
-      return nil
-    }
-  }
-
-  /// 相对时间只用“多久以前”这一种说法，不混入绝对时间；超过一天交给系统按天表达。
-  private static func refreshRelativeTime(from date: Date, to now: Date) -> String {
-    let elapsed = now.timeIntervalSince(date)
-    // 刚刷完的一瞬间说“刚刚”，比“0 秒前”自然；时钟回拨时也落在这里，不出现负数。
-    guard elapsed >= 60 else { return "刚刚" }
-    return relativeDateFormatter.localizedString(for: date, relativeTo: now)
-  }
-
-  private static let relativeDateFormatter: RelativeDateTimeFormatter = {
-    let formatter = RelativeDateTimeFormatter()
-    formatter.locale = Locale(identifier: "zh_CN")
-    formatter.unitsStyle = .full
-    return formatter
-  }()
-
   // MARK: - 系统信息
   @Published var serverURL: String = ""
   @Published var username: String = ""
@@ -321,9 +74,6 @@ class SystemViewModel: ObservableObject {
   private let appUpdateService: AppUpdateService
   private let manifestService: CompatibilityManifestService
   private var cancellables = Set<AnyCancellable>()
-
-  /// 上次观察到的凭据标识。自动续期会保留账号和设置页，但上一次手动刷新的结论已经过期。
-  private var lastCredentialID: UUID?
 
   var appVersion: String {
     AppVersionInfo.currentAppVersion()
@@ -583,7 +333,8 @@ class SystemViewModel: ObservableObject {
   @Published var customFilterRules: [CustomRule] = []
   @Published var isLoadingRules: Bool = false
   /// 规则加载失败标记（成功空视为有效结果；失败保留旧数组并置位）
-  @Published var rulesLoadFailed = false
+  @Published private(set) var rulesLoadError: String?
+  var rulesLoadFailed: Bool { rulesLoadError != nil }
 
   /// 当前选中的硬过滤规则 ID（绑定服务器 + 稳定用户 ID）
   var selectedHardFilterRuleId: String? {
@@ -681,8 +432,6 @@ class SystemViewModel: ObservableObject {
     doubanRecommendationsInDetail = Self.shouldShowDoubanRecommendationsInDetail
     autoSearchNewSubscriptions = Self.shouldAutoSearchNewSubscriptions
     inAppPlaybackEnabled = PlaybackPreferences.isInAppPlaybackEnabled
-    // sessions 订阅时立即送出当前状态，先记下它，避免把首次回调当成换票。
-    lastCredentialID = apiService.session.credentialID
     reloadTrackSettings()
     siteFilter.objectWillChange
       .sink { [weak self] in self?.objectWillChange.send() }
@@ -692,11 +441,10 @@ class SystemViewModel: ObservableObject {
       .sink { [weak self] in self?.objectWillChange.send() }
       .store(in: &cancellables)
 
-    // 同账号换票只清掉之前的刷新结果。页面因换号退场时不能加载新账号的音轨和字幕偏好。
+    // 页面因换号退场时不能加载新账号的音轨和字幕偏好。
     activeManager?.sessions
-      .sink { [weak self] session in
+      .sink { [weak self] _ in
         guard let self else { return }
-        self.clearRefreshOutcomeIfSessionChanged(session)
         let profile = self.apiService.isValid ? self.apiService.profileKey : nil
         if self.trackProfile != profile {
           self.reloadTrackSettings(profile: profile)
@@ -708,7 +456,7 @@ class SystemViewModel: ObservableObject {
     // 成功读到设置但版本字段为空时也要清空：这与“没有版本号时不显示”一致；读取失败沿用旧值，不下发空设置。
     apiService.ruleAccessChanges.filter { $0 != .available }.sink { [weak self] _ in
       self?.customFilterRules = []
-      self?.rulesLoadFailed = false
+      self?.rulesLoadError = nil
     }.store(in: &cancellables)
     apiService.$settings
       .sink { [weak self] settings in
@@ -718,105 +466,6 @@ class SystemViewModel: ObservableObject {
         backendVersion = version
       }
       .store(in: &cancellables)
-  }
-
-  /// 手动刷新登录凭据（解决服务器重启或 Token 失效问题）
-  func relogin() async {
-    guard let activeManager, !isRefreshing else { return }
-
-    isRefreshing = true
-    refreshOutcome = nil
-    // 冻结发起时的会话代际：刷新途中被别的登录/续期推进过，这次的结果就不再属于当前会话。
-    let startedSession = apiService.session.credentialID
-    defer {
-      isRefreshing = false
-    }
-
-    do {
-      _ = try await activeManager.reloginStoredSession()
-      // 同账号重登后页面可以沿用，但这次刷新本身已经换票，成功结果要绑定新凭据。
-      // 如果权限改变导致实例被替换，旧页面不能代替新实例加载连接信息。
-      guard apiService.isValid else { return }
-      let refreshedSession = apiService.session.credentialID
-      // 成功后主动刷新连接信息。
-      await loadSystemInfo()
-      // 等连接信息的这段时间里登出或被再次续期，结论已经过期。
-      guard canPublishRefreshOutcome(startedFrom: refreshedSession) else { return }
-      refreshOutcome = .succeeded(finishedAt: Date())
-    } catch is CancellationError {
-      // 刷新途中登出或被新会话取代：这次结果已经不描述任何会话，不能报成网络失败。
-      refreshOutcome = nil
-    } catch {
-      Logger.error("[SystemViewModel] 刷新登录凭据失败: \(Self.logDescription(of: error))")
-      let failure = CredentialRefreshFailure(error: error)
-      // 凭据被拒 / MFA 会清空会话，ContentView 随即切到登录页，设置页和这条结论一起销毁；
-      // 其余失败若期间被推进过代际，也要丢弃，避免旧请求把失败写到新会话上。
-      guard canPublishRefreshOutcome(startedFrom: startedSession) else { return }
-      refreshOutcome = .failed(failure)
-    }
-  }
-
-  /// 比较凭据标识，才能在用户名和实例都未变的自动续期后清掉“已刷新”的旧提示。
-  /// 这里只清结果。`relogin()` 成功时会先收到会话通知，随后还要加载连接信息。
-  /// 提前复位 `isRefreshing` 会允许第二次刷新并发进入，因此由发起任务的 `defer` 收尾。
-  private func clearRefreshOutcomeIfSessionChanged(_ session: APIServiceSessionState) {
-    guard session.credentialID != lastCredentialID else { return }
-    lastCredentialID = session.credentialID
-    refreshOutcome = nil
-  }
-
-  /// 终态发布前的统一门禁：发起时的会话已经被替换（登出、切账号、自动续期）或任务被取消，
-  /// 晚到的结果就不能再写到当前会话上。成功和失败共用同一个判断。
-  private func canPublishRefreshOutcome(startedFrom credentialID: UUID) -> Bool {
-    !Task.isCancelled
-      && apiService.session.token != nil
-      && apiService.isValid && apiService.session.credentialID == credentialID
-  }
-
-  /// 失败日志只留类别、错误码和 HTTP 状态。
-  ///
-  /// 原始错误串会带失败 URL（可能含 `user:pass@` 认证信息和查询参数）以及服务端正文，
-  /// 直接落盘会把凭据写进本机日志；这里只输出排查所需的结构化摘要。
-  nonisolated static func logDescription(of error: Error) -> String {
-    if let apiError = error as? APIError {
-      switch apiError {
-      case .networkError(let underlying):
-        let nsError = underlying as NSError
-        return "networkError(\(nsError.domain) \(nsError.code))"
-      case .httpStatus(let statusCode, _, _):
-        return "httpStatus(\(statusCode))"
-      case .serverMessage:
-        return "serverMessage"
-      case .invalidResponse:
-        return "invalidResponse"
-      case .requestRejected:
-        return "requestRejected"
-      case .authenticationChallenge(let statusCode, _):
-        return "authenticationChallenge(\(statusCode))"
-      case .confirmedForbidden(let statusCode, _):
-        return "confirmedForbidden(\(statusCode))"
-      case .invalidURL:
-        return "invalidURL"
-      case .decodingError:
-        return "decodingError"
-      case .untrustedRedirect:
-        return "untrustedRedirect"
-      case .credentialsRejected:
-        return "credentialsRejected"
-      case .mfaUnsupported:
-        return "mfaUnsupported"
-      case .credentialsUnavailable:
-        return "credentialsUnavailable"
-      case .unauthorized:
-        return "unauthorized"
-      case .backendVersionUnavailable:
-        return "backendVersionUnavailable"
-      case .unknown:
-        return "unknown"
-      }
-    }
-    let nsError = error as NSError
-    return "\(type(of: error))(\(nsError.domain) \(nsError.code))"
   }
 
   func logout() {
@@ -889,7 +538,7 @@ class SystemViewModel: ObservableObject {
   func loadCustomFilterRules() async {
     guard apiService.accessPolicy.canReadRules else {
       customFilterRules = []
-      rulesLoadFailed = false
+      rulesLoadError = nil
       return
     }
     guard !isLoadingRules else { return }
@@ -901,7 +550,7 @@ class SystemViewModel: ObservableObject {
       let rules = try await apiService.fetchCustomFilterRules()
       guard apiService.isValid, apiService.accessPolicy.canReadRules, !Task.isCancelled else { return }
       customFilterRules = rules
-      rulesLoadFailed = false
+      rulesLoadError = nil
       Logger.info("[SystemViewModel] 加载到 \(customFilterRules.count) 个自定义过滤规则")
       // 如果选中的规则 ID 不在列表中，清除选择
       if let selectedHardId = selectedHardFilterRuleId,
@@ -919,7 +568,8 @@ class SystemViewModel: ObservableObject {
     } catch is CancellationError {
       return
     } catch {
-      rulesLoadFailed = true
+      guard apiService.isValid, apiService.accessPolicy.canReadRules, !Task.isCancelled else { return }
+      rulesLoadError = APIError.readFailureText(error, fallback: "暂时无法加载过滤规则。")
       Logger.error("[SystemViewModel] 加载自定义过滤规则失败: \(error)")
     }
   }

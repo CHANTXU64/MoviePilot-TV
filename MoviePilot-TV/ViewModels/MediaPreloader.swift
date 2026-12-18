@@ -568,7 +568,7 @@ class MediaPreloadTask: ObservableObject {
   }
 
   nonisolated static func detailFailureReason(for error: Error) -> String? {
-    trimmedNonEmpty([(error as? LocalizedError)?.errorDescription])
+    APIError.readFailureReason(error) ?? trimmedNonEmpty([(error as? LocalizedError)?.errorDescription])
   }
 
   // MARK: - ② 预热背景图

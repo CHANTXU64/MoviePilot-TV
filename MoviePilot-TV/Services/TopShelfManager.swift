@@ -467,10 +467,12 @@ final class TopShelfManager: ObservableObject {
     return willResync
   }
 
-  /// 凭据不可用时保留上次发布的整批内容。普通图片损坏或缺失才尝试备用封面、跳过单张。
+  /// 凭据不可用或业务 403 时保留上次发布的整批内容。单条 403 不能证明账号已撤权，
+  /// 撤下旧货架交给权限刷新后的展示判断。普通图片损坏或缺失才尝试备用封面、跳过单张。
   private static func authenticationFailed(_ error: Error) -> Bool {
     switch error {
-    case TopShelfImageError.authenticationRejected, is AuthenticationRecoveryFailure, APIError.authenticationChallenge:
+    case TopShelfImageError.authenticationRejected, is AuthenticationRecoveryFailure, APIError.authenticationChallenge,
+      APIError.confirmedForbidden:
       return true
     default: return false
     }

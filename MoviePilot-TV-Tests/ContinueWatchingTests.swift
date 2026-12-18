@@ -217,7 +217,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(viewModel.continueWatching.map(\.title), ["某剧"], "失败服务器保留上一轮卡片")
     XCTAssertTrue(viewModel.continueWatchingLoadFailed)
     XCTAssertFalse(viewModel.latestLoadFailed, "另一行读成功，不跟着报失败")
-    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .other, "服务器出错按普通失败提示，可以重试")
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .read("服务器暂时不可用，请稍后再试"), "服务器出错按普通失败提示，可以重试")
     XCTAssertNil(viewModel.latestSelectedFailure)
   }
 
@@ -382,7 +382,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
 
     HomeContinueWatchingURLProtocol.stub.setConfigFails(true)
     await viewModel.refreshData()
-    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .other)
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .read("服务器暂时不可用，请稍后再试"))
 
     HomeContinueWatchingURLProtocol.stub.setConfigFails(false)
     await viewModel.refreshData(includeContinueWatching: false)
@@ -395,8 +395,8 @@ final class HomeContinueWatchingRowTests: XCTestCase {
   }
 
   /// 上一轮报了绑定失效，用户在网页重绑后点重试但这次配置读取失败：
-  /// 本轮没到服务器核对，应按配置读取失败（`.other`）提示，不再继续显示旧的绑定失效。
-  func testConfigFailureAfterBindingInvalidReplacesWithOther() async throws {
+  /// 本轮没到服务器核对，应按配置读取失败提示，不再继续显示旧的绑定失效。
+  func testConfigFailureAfterBindingInvalidReplacesWithReadFailure() async throws {
     let service = makeService(backendVersion: "v3.3.2")
     let viewModel = HomeViewModel(apiService: service)
     HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "emby", .forbidden(Self.bindingInvalidDetail))
@@ -406,8 +406,8 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     HomeContinueWatchingURLProtocol.stub.setConfigFails(true)
     await viewModel.refreshData()
 
-    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .other)
-    XCTAssertEqual(viewModel.continueWatchingFailures, ["emby": .other, "jellyfin": .other])
+    XCTAssertEqual(viewModel.continueWatchingSelectedFailure, .read("服务器暂时不可用，请稍后再试"))
+    XCTAssertEqual(viewModel.continueWatchingFailures, ["emby": .read("服务器暂时不可用，请稍后再试"), "jellyfin": .read("服务器暂时不可用，请稍后再试")])
   }
 
   /// 多台服务器里一台失败或恢复、另一台被取消时，`continueWatchingLoadFailed` 与 `continueWatchingFailures` 保持一致。
@@ -421,7 +421,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "emby", .httpStatus500)
     HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "jellyfin", .cancelled)
     await viewModel.refreshData()
-    XCTAssertEqual(viewModel.continueWatchingFailures, ["emby": .other])
+    XCTAssertEqual(viewModel.continueWatchingFailures, ["emby": .read("服务器暂时不可用，请稍后再试")])
     XCTAssertTrue(viewModel.continueWatchingLoadFailed)
 
     // emby 恢复成功、jellyfin 仍被取消：已无失败服务器，行级标记一并清除。
@@ -438,7 +438,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     let viewModel = HomeViewModel(apiService: service)
     HomeContinueWatchingURLProtocol.stub.setPlayingResult(server: "jellyfin", .networkError)
     await viewModel.refreshData()
-    XCTAssertEqual(viewModel.continueWatchingFailures, ["jellyfin": .other])
+    XCTAssertEqual(viewModel.continueWatchingFailures, ["jellyfin": .read("网络连接不可用，请检查网络")])
 
     HomeContinueWatchingURLProtocol.stub.setServersBody(
       HomeContinueWatchingURLProtocol.serversBody(jellyfinEnabled: false))

@@ -238,12 +238,12 @@ class ResourceResultViewModel: ObservableObject {
       } catch let failure as AuthenticationRecoveryFailure {
         // 认证恢复没完成：这一轮搜索到此结束，不再降级重搜，否则会立刻再探测、再登录一次。
         guard canContinue() else { return }
-        self?.errorMessage = failure.localizedDescription
+        self?.errorMessage = APIError.readFailureText(failure)
       } catch {
         Logger.error("Search Stream error: \(error)")
         if canContinue() {
           guard SearchRunGate.allowsFallback(after: error) else {
-            self?.errorMessage = error.localizedDescription
+            self?.errorMessage = APIError.readFailureText(error)
             return
           }
           do {
@@ -276,7 +276,7 @@ class ResourceResultViewModel: ObservableObject {
           } catch {
             Logger.error("Search fallback error: \(error)")
             guard canContinue() else { return }
-            self?.errorMessage = error.localizedDescription
+            self?.errorMessage = APIError.readFailureText(error)
           }
           guard canContinue() else { return }
         }

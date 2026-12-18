@@ -50,10 +50,12 @@ class HomeViewModel: ObservableObject {
     /// 当前 MoviePilot 账号绑定的媒体服务器账号已失效。MoviePilot v3.3.0 起「继续观看」严格使用个人绑定，
     /// 绑定失效时不再回退配置账号；重试没用，要到网页端重新绑定。
     case bindingInvalid
-    /// 其他失败（超时、服务器出错、读不到配置等），重试可能恢复。
+    case read(String)
+    /// 没有更具体的失败原因。
     case other
   }
 
+  @Published private(set) var catalogFailureReason: String?
   var latestSelectedFailure: RowFailure? { latestFailures[selectedLatestMediaServer] }
   var continueWatchingSelectedFailure: RowFailure? { continueWatchingFailures[selectedContinueWatchingServer] }
   /// 这个页面的首轮加载还没跑完。只在页面第一次加载时为 true：再次进入页面时在后台刷新，
@@ -241,6 +243,7 @@ class HomeViewModel: ObservableObject {
     }
     for row in refresh.rows { claim(row) }
     let catalog: PlaybackServerCatalog?
+    var failureReason: String?
     do {
       catalog = try await apiService.sessionScope.playbackCoordinator.playbackServerCatalog(forceRefresh: true)
     } catch is CancellationError {
@@ -248,10 +251,12 @@ class HomeViewModel: ObservableObject {
     } catch {
       guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
       Logger.error("加载媒体服务器配置失败: \(error)")
+      failureReason = APIError.readFailureReason(error)
       catalog = nil
     }
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
     guard rowLoads.values.contains(where: { $0.request == request }) else { return }
+    catalogFailureReason = failureReason
     if let catalog {
       // 原请求没点名的另一行，只有在等待期间没有更新的请求认领它时，才可以随目录变化补读。
       let changed = mediaCatalog != nil && mediaCatalog != catalog
@@ -309,11 +314,11 @@ class HomeViewModel: ObservableObject {
       switch row {
       case .latest:
         latestLoadFailed = true
-        latestFailures = Self.markingAllFailed(latestMediaServers)
+        latestFailures = markingAllFailed(latestMediaServers)
       case .continueWatching:
         continueWatchingConfigFailed = true
         continueWatchingLoadFailed = true
-        continueWatchingFailures = Self.markingAllFailed(continueWatchingServers)
+        continueWatchingFailures = markingAllFailed(continueWatchingServers)
       }
       return
     }
@@ -409,8 +414,9 @@ class HomeViewModel: ObservableObject {
 
   /// 整行没读成（读不到服务器配置）：本轮根本没到各服务器核对，已显示的每台服务器都按本轮普通失败提示，
   /// 不保留上一轮的绑定失效（避免用户重新绑定后重试遇超时仍被要求重新绑定）。
-  private static func markingAllFailed(_ servers: [String]) -> [String: RowFailure] {
-    Dictionary(servers.map { ($0, RowFailure.other) }, uniquingKeysWith: { first, _ in first })
+  private func markingAllFailed(_ servers: [String]) -> [String: RowFailure] {
+    let failure = catalogFailureReason.map(RowFailure.read) ?? .other
+    return Dictionary(servers.map { ($0, failure) }, uniquingKeysWith: { first, _ in first })
   }
 
   /// 个人绑定严格生效、`/mediaserver/playing` 在绑定失效时回 403 的起始版本。这句文案从 v3.2.16 才有，
@@ -427,7 +433,7 @@ class HomeViewModel: ObservableObject {
       version.confirmedSupports(bindingInvalidMinimumBackendVersion),
       case .confirmedForbidden(statusCode: 403, let message)? = error as? APIError,
       message?.trimmingCharacters(in: .whitespacesAndNewlines) == bindingInvalidMessage
-    else { return .other }
+    else { return APIError.readFailureReason(error).map(RowFailure.read) ?? .other }
     return .bindingInvalid
   }
 

@@ -1097,7 +1097,7 @@ final class SubtitleSearchTests: XCTestCase {
     model.mediaId = "550"
     SubtitleSearchURLProtocol.downloadBody = Data(#"{"success":false,"message":"保存失败"}"#.utf8)
     await model.submit()?.value
-    XCTAssertEqual(model.failure, "保存失败")
+    XCTAssertEqual(model.failure, "保存失败。可能已保存部分字幕，请检查保存结果后再重试。")
     XCTAssertEqual(model.remoteExchange, .failed(.businessFailure))
     XCTAssertTrue(model.canEdit)
     model.selectSource(.douban)
@@ -1118,7 +1118,7 @@ final class SubtitleSearchTests: XCTestCase {
     model.mediaId = "550"
     SubtitleSearchURLProtocol.downloadBody = Data(#"{"success":false,"message":"保存失败"}"#.utf8)
     await model.submit()?.value
-    XCTAssertEqual(model.failure, "保存失败")
+    XCTAssertEqual(model.failure, "保存失败。可能已保存部分字幕，请检查保存结果后再重试。")
     XCTAssertEqual(model.remoteExchange, .failed(.businessFailure))
     XCTAssertTrue(model.canSubmit)
 
@@ -1173,8 +1173,19 @@ final class SubtitleSearchTests: XCTestCase {
     SubtitleSearchURLProtocol.downloadStatus = 500
     SubtitleSearchURLProtocol.downloadBody = Data(#"{"detail":"内部错误"}"#.utf8)
     await model.submit()?.value
-    XCTAssertEqual(model.statusMessage, "内部错误")
+    XCTAssertEqual(model.statusMessage, "内部错误。字幕下载结果暂时无法确认，请检查保存结果后再重试。")
     XCTAssertFalse(model.canRetryDirectories)
+  }
+
+  func testDownloadRedirectPreservesConfigurationGuidance() async throws {
+    let model = downloadModel(api: service())
+    model.mediaId = "550"
+    SubtitleSearchURLProtocol.downloadStatus = 303
+    await model.submit()?.value
+    XCTAssertEqual(model.remoteExchange, .failed(.unknown))
+    let message = try XCTUnwrap(model.failure)
+    XCTAssertTrue(message.contains("跳转"))
+    XCTAssertTrue(message.contains("操作可能已经生效"))
   }
 
   func testGatewayDownloadStatusDoesNotFinishOnTheServer() async throws {
@@ -1187,7 +1198,7 @@ final class SubtitleSearchTests: XCTestCase {
       model.mediaId = "550"
       await model.submit()?.value
       XCTAssertEqual(model.remoteExchange, .failed(.unknown), "HTTP \(status)")
-      XCTAssertEqual(model.failure, "Gateway Timeout", "HTTP \(status)")
+      XCTAssertEqual(model.failure, "Gateway Timeout。字幕下载结果暂时无法确认，请检查保存结果后再重试。", "HTTP \(status)")
       XCTAssertNotEqual(model.state, .completed, "HTTP \(status)")
       XCTAssertTrue(probe.enclosures.isEmpty, "HTTP \(status)")
     }
@@ -1213,7 +1224,7 @@ final class SubtitleSearchTests: XCTestCase {
       await model.submit()?.value
       XCTAssertEqual(model.remoteExchange, expected, "HTTP \(status) \(body)")
       XCTAssertNotNil(model.failure)
-      if status == 200, body == refusal { XCTAssertEqual(model.failure, "500: 保存失败") }
+      if status == 200, body == refusal { XCTAssertEqual(model.failure, "500: 保存失败。可能已保存部分字幕，请检查保存结果后再重试。") }
       XCTAssertTrue(probe.enclosures.isEmpty)
       XCTAssertEqual(SubtitleSearchURLProtocol.requests.filter { $0.path.hasSuffix("/download/subtitle") }.count, 1)
     }

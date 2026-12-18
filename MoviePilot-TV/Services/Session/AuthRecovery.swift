@@ -49,37 +49,19 @@ final class AuthRecovery {
     }
   }
 
-  private final class Attempt<Value: Sendable> {
-    nonisolated deinit {}
-    let id = UUID()
-    let completion = SharedResult<Value>()
-    let task: Task<Void, Never>
-
-    init(_ perform: @escaping @MainActor (UUID) async throws -> Value) {
-      task = Task { [completion, id] in
-        do {
-          try Task.checkCancellation()
-          let value = try await perform(id)
-          completion.complete(with: .success(value))
-        } catch {
-          completion.complete(with: .failure(error))
-        }
-      }
-    }
-
-    func value() async throws -> Value { try await completion.wait().get() }
-  }
-
   private weak var service: APIService?
-  private var authentication: Attempt<Outcome>?
-  private var checking: (attempt: Attempt<Outcome>, trigger: Trigger)?
-  private var login: Attempt<Token>?
+  private var authentication: SharedAttempt<Outcome>?
+  private var checking: (attempt: SharedAttempt<Outcome>, trigger: Trigger)?
+  private var login: SharedAttempt<Token>?
   private var scheduled: Task<Void, Never>?
   private var bearer = Budget()
   private var supplement = Budget()
   private var lastFailure: Error?
   private var blocked: RedirectFailure?
   private var ambiguousChallenges = 0
+  /// 当前实例上次确认凭据有效的时刻：认证业务请求成功、探测成功或换票成功。
+  /// 新实例从创建时算起，冷启动和登录后紧接着就有核验和页面请求。
+  private var lastAuthenticated = Date()
 
   init(service: APIService) { self.service = service }
 
@@ -102,6 +84,12 @@ final class AuthRecovery {
   }
 
   var isRenewing: Bool { login != nil }
+
+  /// 超过 10 分钟没有成功的 MP 认证请求（含后台请求），用户首次写入先确认登录。阈值尚未经实测。
+  var isIdle: Bool { now.timeIntervalSince(lastAuthenticated) > 600 }
+
+  func noteAuthenticated() { lastAuthenticated = now }
+
   var isRecovering: Bool { authentication != nil || login != nil }
   var hasRecoveryAttempt: Bool { isRecovering || lastFailure != nil }
   var canReadBaseSettings: Bool { supplement.allows(.write, at: now) }
@@ -143,7 +131,7 @@ final class AuthRecovery {
 
   func waitForRenewal() async throws -> Token? { try await login?.value() }
 
-  /// 设置页主动刷新和自动换票共享密码请求。登录的提交与密码、MFA 拒绝均由同一候选编号裁决。
+  /// 并发调用共享密码请求。登录的提交与密码、MFA 拒绝均由同一候选编号裁决。
   func renew() async throws -> Token {
     try Task.checkCancellation()
     if let login { return try await login.value() }
@@ -151,7 +139,7 @@ final class AuthRecovery {
     guard let service, service.isValid, let manager = service.sessionManager,
       manager.candidate == nil else { throw CancellationError() }
     let credential = service.session.credentialID
-    let attempt = Attempt<Token> { [self] id in
+    let attempt = SharedAttempt<Token> { [self] id in
       defer {
         if login?.id == id {
           login = nil
@@ -161,9 +149,11 @@ final class AuthRecovery {
       guard service.isValid, service.session.credentialID == credential, login?.id == id,
         manager.candidate == nil else { throw CancellationError() }
       do {
-        return try await manager.renew(from: service, attempt: id)
+        let token = try await manager.renew(from: service, attempt: id)
+        noteAuthenticated()
+        return token
       } catch {
-        // 只在密码请求的发起处计次，等待它的自动恢复、设置页和写入不再各记一次。
+        // 只在密码请求的发起处计次，等待它的调用方不再各记一次。
         if service.isValid, service.session.credentialID == credential, login?.id == id, !Task.isCancelled {
           failed(error, service: service, automatically: service.session.ownership.credentialRejected == true)
         }
@@ -180,7 +170,7 @@ final class AuthRecovery {
     }
   }
 
-  /// 只有 /user/current 自身无法识别的质询计入无定论。设置页单独尝试换票失败不启动自动登录。
+  /// 只有 /user/current 自身无法识别的质询计入无定论。原凭据未被拒绝时换票失败不启动自动登录。
   private func failed(_ error: Error, service: APIService, automatically: Bool = true) {
     guard !(error is CancellationError) else { return }
     // 缺少保存的密码时没有发起登录，已有的主凭据探测和退避仍然有效。
@@ -223,11 +213,13 @@ final class AuthRecovery {
     }
   }
 
-  /// 业务成功只唤起缺项补查，不替代主凭据验证。无在途补核或退避限制时才检查业务回执。
-  func businessSucceeded(credential: UUID, accepted: @autoclosure () -> Bool = true) {
+  /// 同一个成功回执更新闲置时间并按需唤起补查，不替代主凭据验证。
+  func businessSucceeded(credential: UUID) {
     guard let service, service.isValid, service.token != nil, service.session.credentialID == credential,
-      service.needsVerification, supplement.attempts > 0, !delays.isEmpty, !isRecovering, checking == nil,
-      supplement.allows(.businessSuccess, at: now), accepted() else { return }
+      service.session.ownership.credentialRejected != true else { return }
+    noteAuthenticated()
+    guard service.needsVerification, supplement.attempts > 0, !delays.isEmpty, !isRecovering, checking == nil,
+      supplement.allows(.businessSuccess, at: now) else { return }
     Task { [weak self, weak service] in
       guard let self, let service, service.session.credentialID == credential else { return }
       _ = try? await run(.businessSuccess)
@@ -271,7 +263,7 @@ final class AuthRecovery {
       let manager = service.sessionManager else { throw CancellationError() }
     let credential = service.session.credentialID
     let pendingCheck = checking?.attempt
-    func wait(for attempt: Attempt<Outcome>) async throws -> Outcome {
+    func wait(for attempt: SharedAttempt<Outcome>) async throws -> Outcome {
       let outcome = try await attempt.value()
       // 用户探测和已开始的独立补查可以并行，需要账号结论的入口等待两者完成。
       guard trigger.requiresAccountCheck, let pendingCheck, pendingCheck !== attempt,
@@ -294,11 +286,11 @@ final class AuthRecovery {
       return .renewed
     }
     guard manager.candidate == nil else { throw CancellationError() }
-    if let blocked, !trigger.checksUser { throw APIError.untrustedRedirect(blocked) }
+    if let blocked, !trigger.canRestart { throw APIError.untrustedRedirect(blocked) }
     let challenged = trigger == .challenge || trigger == .backgroundChallenge
     let retryUser = trigger == .retry && bearer.retry.map { $0 <= now } == true
     let probe = trigger.checksUser || challenged || retryUser || !service.hasVerifiedUser
-      || (trigger == .write && !service.needsVerification)
+      || (trigger == .write && (isIdle || blocked != nil || !service.needsVerification))
     if probe { try checkBudget(trigger) }
     if !probe, let pendingCheck { return try await pendingCheck.value() }
     let lookup = !challenged && needsLookup()
@@ -309,7 +301,7 @@ final class AuthRecovery {
     // 取走已经到期的定时任务。若传输随后取消，不能按原来的到期时间立即循环。
     if probe, let retry = bearer.retry, retry <= now { bearer.retry = nil }
     if lookup, let retry = supplement.retry, retry <= now { supplement.retry = nil }
-    let attempt = Attempt<Outcome> { [self] id in
+    let attempt = SharedAttempt<Outcome> { [self] id in
       defer {
         if authentication?.id == id || checking?.attempt.id == id {
           if authentication?.id == id { authentication = nil }
@@ -377,7 +369,10 @@ final class AuthRecovery {
       failed(failure, service: service)
       throw failure
     }
-    if user != nil { confirmed() }
+    if user != nil {
+      confirmed()
+      noteAuthenticated()
+    }
     return .valid
   }
 

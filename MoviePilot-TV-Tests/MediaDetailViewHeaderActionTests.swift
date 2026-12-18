@@ -1635,7 +1635,7 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
   func testSeasonSubscribeSectionStaysVisibleAfterLoadErrorBannerIsDismissed() {
     let detail = MediaInfo(title: "分季错误提示关闭剧集", type: "电视剧")
     let seasonViewModel = SubscribeSeasonViewModel(mediaInfo: detail, apiService: fixtureClient)
-    seasonViewModel.hasSeasonLoadError = true
+    seasonViewModel.seasonLoadError = "分季信息加载失败"
     seasonViewModel.errorMessage = "网络错误"
 
     seasonViewModel.errorMessage = nil

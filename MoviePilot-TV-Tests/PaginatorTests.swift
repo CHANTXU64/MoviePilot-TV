@@ -397,7 +397,7 @@ final class PaginatorTests: XCTestCase {
       fetcher: { page in
         if shouldTimeout {
           shouldTimeout = false
-          throw TestFailure.requestTimedOut
+          throw APIError.networkError(URLError(.timedOut))
         }
         return [TestItem(id: page)]
       },
@@ -411,6 +411,7 @@ final class PaginatorTests: XCTestCase {
 
     XCTAssertTrue(paginator.hasError)
     XCTAssertNotNil(paginator.lastError)
+    XCTAssertEqual(paginator.loadFailureReason, "服务器暂时没有响应，请稍后再试")
     XCTAssertTrue(paginator.hasMore)
     XCTAssertEqual(paginator.items, [])
 
@@ -418,12 +419,21 @@ final class PaginatorTests: XCTestCase {
 
     XCTAssertFalse(paginator.hasError)
     XCTAssertNil(paginator.lastError)
+    XCTAssertNil(paginator.loadFailureReason)
     XCTAssertEqual(paginator.items, [TestItem(id: 1)])
   }
 
   /// 验证在发生3次连续错误后，分页器会自动停止并锁定 `hasMore = false`。
   @MainActor
   func testStopsAfterThreeConsecutiveErrors() async {
+    await checkErrorLimit(TestFailure.expected, expectedMessage: "加载数据失败，请重试。")
+    await checkErrorLimit(
+      AuthenticationRecoveryFailure(underlying: APIError.httpStatus(statusCode: 429, message: nil)),
+      expectedMessage: "请求过于频繁，请稍后再试")
+  }
+
+  @MainActor
+  private func checkErrorLimit(_ failure: Error, expectedMessage: String) async {
     var requestCount = 0
     let notificationManager = NotificationManager(manager: fixtureClient.fixtureManager)
     let otherManager = APIService.isolatedManager()
@@ -433,7 +443,7 @@ final class PaginatorTests: XCTestCase {
       threshold: 1,
       fetcher: { _ in
         requestCount += 1
-        throw TestFailure.expected
+        throw failure
       },
       processor: { items, newItems in
         items.append(contentsOf: newItems)
@@ -457,7 +467,7 @@ final class PaginatorTests: XCTestCase {
     }
     XCTAssertFalse(unrelated.isShowing, "只有所属会话接收分页失败")
     XCTAssertTrue(notificationManager.isShowing)
-    XCTAssertEqual(notificationManager.message, "加载数据失败，请重试。")
+    XCTAssertEqual(notificationManager.message, expectedMessage)
   }
 
   // MARK: - 数据去重与并发隔离测试

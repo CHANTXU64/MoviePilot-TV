@@ -767,7 +767,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
     }
     XCTAssertNil(viewModel.errorMessage, "First five consecutive failures must stay silent.")
     await viewModel.loadDownloads()
-    XCTAssertEqual(viewModel.errorMessage, "下载任务刷新失败，正在自动重试。")
+    XCTAssertEqual(viewModel.errorMessage, "服务器暂时不可用，正在自动重试")
 
     viewModel.errorMessage = nil
     await DownloadTaskURLProtocol.stub.setDownloadsJSONSequence(
@@ -783,7 +783,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
     }
     XCTAssertNil(viewModel.errorMessage)
     await viewModel.loadDownloads()
-    XCTAssertEqual(viewModel.errorMessage, "下载任务刷新失败，正在自动重试。")
+    XCTAssertEqual(viewModel.errorMessage, "服务器暂时不可用，正在自动重试")
 
     viewModel.errorMessage = nil
     await DownloadTaskURLProtocol.stub.setDownloadsJSON(
@@ -1047,7 +1047,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
     XCTAssertEqual(
       APIError.failureText(
         APIError.networkError(URLError(.timedOut)), fallback: "暂停下载失败，请稍后重试。"),
-      "暂停下载失败，请稍后重试。")
+      "操作结果暂时无法确认，请刷新后检查")
   }
 
   func testEmptyActionResponseRemainsCompatibleSuccess() async throws {
@@ -1197,7 +1197,7 @@ final class DownloadTaskViewModelTests: XCTestCase {
     """
   }
 
-  func testProbeRevokingDownloadingRemovesStatusAndStopsPolling() async throws {
+  func testFeatureForbiddenRefreshRevokingDownloadingRemovesStatusAndStopsPolling() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(DownloadTaskURLProtocol.self))
     let persistence = APIServicePersistenceSnapshot.capture()
     defer {
@@ -1218,7 +1218,10 @@ final class DownloadTaskViewModelTests: XCTestCase {
     let content = ContentViewModel(manager: service.fixtureManager)
     XCTAssertTrue(content.visibleTabs.contains(.status))
     let viewModel = DownloadTaskViewModel(apiService: service)
+    // 业务 403 直接结束原请求，权限在后台刷新，撤权后按新权限换人。
     await viewModel.initialLoad()
+    let deadline = ContinuousClock.now + .seconds(5)
+    while service.isValid, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
     XCTAssertFalse(service.isValid)
     let current = try XCTUnwrap(service.sessionManager?.current)
     XCTAssertFalse(content.visibleTabs.contains(.status))

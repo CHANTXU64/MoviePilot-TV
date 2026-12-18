@@ -480,7 +480,7 @@ final class MediaPreloadPermissionTests: XCTestCase {
       handler.editorRequest != nil || handler.notificationSerial > 0
     }
     XCTAssertNil(handler.editorRequest)
-    XCTAssertEqual(handler.notificationMessage, "暂时无法确认订阅状态，请稍后重试。")
+    XCTAssertEqual(handler.notificationMessage, "服务器暂时不可用，请稍后再试")
   }
 
   func testMoviePreloadKeepsKnownSubscriptionStateWhenLookupFails() async throws {

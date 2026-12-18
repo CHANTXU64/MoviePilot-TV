@@ -31,7 +31,7 @@ struct HomeView: View {
             // 不走延迟淡入（避免整屏先闪空、焦点落到透明行），也不让「暂无内容」下移淡出。
             if viewModel.latestLoadFailed || viewModel.continueWatchingLoadFailed {
               VStack(spacing: 12) {
-                Text("加载失败，请重试")
+                Text(viewModel.catalogFailureReason ?? "加载失败，请重试")
                   .font(.headline)
                   .foregroundColor(.secondary)
                 Button("重试", action: retry)
@@ -285,7 +285,11 @@ private struct MediaSectionView: View {
   private var showsHeaderRetry: Bool { failure != nil && !items.isEmpty }
 
   private var staleHint: String {
-    failure == .bindingInvalid ? "账号绑定已失效，请到 MoviePilot 网页端重新绑定" : "刷新失败，显示的是之前的内容"
+    switch failure {
+    case .bindingInvalid: "账号绑定已失效，请到 MoviePilot 网页端重新绑定"
+    case .read(let reason): "显示的是之前的内容。" + reason
+    default: "刷新失败，显示的是之前的内容"
+    }
   }
 
   /// 没有卡片可显示时的失败说明，占「暂无内容」的位置；字号沿用行内正文，不另设一套层级。
@@ -301,6 +305,10 @@ private struct MediaSectionView: View {
           .font(.caption)
           .foregroundStyle(.tertiary)
           .multilineTextAlignment(.center)
+      case .read(let reason):
+        Text(reason)
+          .font(.body)
+          .foregroundStyle(.secondary)
       case .other:
         Text("\(title)加载失败")
           .font(.body)

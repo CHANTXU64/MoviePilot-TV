@@ -669,6 +669,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
       apiService: service
     )
     let firstSeasonRefresh = await viewModel.refreshSubscriptionStatus()
+    XCTAssertEqual(preloadTask.seasonViewModel?.errorMessage, "服务器暂时不可用，请稍后再试")
     let secondSeasonRefresh = await viewModel.refreshSubscriptionStatus()
 
     XCTAssertFalse(firstSeasonRefresh)
@@ -1246,6 +1247,26 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertEqual(updated.compactMap(\.season_number), [2])
     let requests = await stub.requestCount(path: "/api/v1/media/group/seasons/group-retry")
     XCTAssertEqual(requests, 2)
+  }
+
+  func testSeasonPageKeepsReadFailureUntilRetrySucceeds() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://subscription-snapshot-tests.local"
+    configureSubscriptionSnapshotAccess(service)
+    let stub = SubscriptionSnapshotURLProtocol.stub
+    await stub.reset()
+    await stub.setUnfilteredSeasonsResponse("{}", status: 429)
+    let media = MediaInfo(tmdb_id: 987_663, title: "分季重试", type: "电视剧")
+    let model = SubscribeSeasonViewModel(mediaInfo: media, apiService: service)
+    await model.loadSeasonManagementData()
+    XCTAssertEqual(model.seasonLoadError, "请求过于频繁，请稍后再试")
+    XCTAssertNil(model.errorMessage, "整页错误不再重复弹出通知")
+    await stub.setUnfilteredSeasonsResponse("[]")
+    try await stub.setDefaultSubscriptions([])
+    await model.retryLoadData()
+    XCTAssertFalse(model.hasSeasonLoadError)
   }
 
   func testStandaloneSeasonPageShowsLoadingBeforeTheFirstLoadStarts() async throws {
@@ -2373,7 +2394,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     try await SubscriptionSnapshotURLProtocol.stub.enqueueSubscriptions([
       Subscribe(id: 62, name: "航海王", type: "电视剧", season: 3, tmdbid: 12_345)
     ])
-    try await SubscriptionSnapshotURLProtocol.stub.enqueueServerError()
+    try await SubscriptionSnapshotURLProtocol.stub.enqueueServerError(statusCode: 429)
     await SubscriptionSnapshotURLProtocol.stub.setMediaDeleteResponse(
       #"{"success":true}"#
     )
@@ -2405,7 +2426,8 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     await viewModel.unsubscribeSeason(try XCTUnwrap(viewModel.showUnsubscribeConfirm))
 
     XCTAssertEqual(notifications.count(), 1)
-    XCTAssertNotNil(viewModel.errorMessage)
+    XCTAssertNil(viewModel.showUnsubscribeConfirm)
+    XCTAssertEqual(viewModel.errorMessage, "订阅已取消，但列表刷新失败，请求过于频繁，请稍后再试")
     let subscribeRequestCount = await SubscriptionSnapshotURLProtocol.stub.subscribeRequestCount()
     XCTAssertEqual(subscribeRequestCount, 2)
   }
@@ -3084,7 +3106,7 @@ private actor SubscriptionSnapshotURLProtocolStub {
   private var episodeGroupFailuresRemaining = 0
   private var episodeGroupsData = Data("[]".utf8)
   private var episodeGroupsGate: SubscriptionSnapshotAsyncGate?
-  private var unfilteredSeasonsData: Data?
+  private var unfilteredSeasonsResponse: SubscriptionSnapshotStubResponse?
   private var seasonAvailabilityGate: SubscriptionSnapshotAsyncGate?
   private var seasonAvailabilityResponse = SubscriptionSnapshotStubResponse(
     statusCode: 200,
@@ -3102,7 +3124,7 @@ private actor SubscriptionSnapshotURLProtocolStub {
     episodeGroupFailuresRemaining = 0
     episodeGroupsData = Data("[]".utf8)
     episodeGroupsGate = nil
-    unfilteredSeasonsData = nil
+    unfilteredSeasonsResponse = nil
     seasonAvailabilityGate = nil
     seasonAvailabilityResponse = SubscriptionSnapshotStubResponse(
       statusCode: 200,
@@ -3120,12 +3142,13 @@ private actor SubscriptionSnapshotURLProtocolStub {
   }
 
   func enqueueServerError(
+    statusCode: Int = 500,
     waitFor gate: SubscriptionSnapshotAsyncGate? = nil
   ) throws {
     guard let data = #"{"detail":"stale subscription snapshot"}"#.data(using: .utf8) else {
       throw URLError(.badServerResponse)
     }
-    queuedResponses.append(SubscriptionSnapshotStubResponse(statusCode: 500, data: data, gate: gate))
+    queuedResponses.append(SubscriptionSnapshotStubResponse(statusCode: statusCode, data: data, gate: gate))
   }
 
   func setDefaultSubscriptions(_ subscriptions: [Subscribe]) throws {
@@ -3151,8 +3174,8 @@ private actor SubscriptionSnapshotURLProtocolStub {
     episodeGroupsData = Data(json.utf8)
   }
 
-  func setUnfilteredSeasonsResponse(_ json: String) {
-    unfilteredSeasonsData = Data(json.utf8)
+  func setUnfilteredSeasonsResponse(_ json: String, status: Int = 200) {
+    unfilteredSeasonsResponse = SubscriptionSnapshotStubResponse(statusCode: status, data: Data(json.utf8))
   }
 
   func setEpisodeGroupsGate(_ gate: SubscriptionSnapshotAsyncGate?) {
@@ -3284,8 +3307,8 @@ private actor SubscriptionSnapshotURLProtocolStub {
 
     if path == "/api/v1/media/seasons" {
       let query = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems
-      if let unfilteredSeasonsData, query?.contains(where: { $0.name == "season" }) != true {
-        return SubscriptionSnapshotStubResponse(statusCode: 200, data: unfilteredSeasonsData)
+      if let unfilteredSeasonsResponse, query?.contains(where: { $0.name == "season" }) != true {
+        return unfilteredSeasonsResponse
       }
       return try jsonResponse(Self.seasonsJSON)
     }

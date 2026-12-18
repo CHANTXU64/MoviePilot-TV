@@ -59,6 +59,7 @@ final class SystemFilterRulesLoadTests: XCTestCase {
     SystemFilterRulesURLProtocol.stub.setResult(.httpStatus500)
     await viewModel.loadCustomFilterRules()
     XCTAssertTrue(viewModel.rulesLoadFailed)
+    XCTAssertEqual(viewModel.rulesLoadError, "服务器暂时不可用，请稍后再试")
 
     SystemFilterRulesURLProtocol.stub.setResult(#"{"value":[]}"#)
     await viewModel.loadCustomFilterRules()

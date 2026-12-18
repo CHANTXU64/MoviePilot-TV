@@ -43,6 +43,7 @@ struct CollectionDetailView: View {
       isLoading: viewModel.paginator.isFirstLoading,
       isLoadingMore: viewModel.paginator.isLoadingMore,
       hasError: viewModel.paginator.hasError,
+      failureReason: viewModel.paginator.loadFailureReason,
       onRetry: {
         guard allowsRequests else { return }
         viewModel.paginator.startRefresh()

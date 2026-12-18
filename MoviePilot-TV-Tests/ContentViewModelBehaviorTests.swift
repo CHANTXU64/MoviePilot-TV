@@ -96,18 +96,14 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     let sessionRoot = APIService.isolatedManager()
     var service: APIService { sessionRoot.current }
     let snapshot = ContentViewModelServiceSnapshot.capture(service: service)
-    let markerKey = APIService.sessionRefreshAppVersionKey
-    let originalMarker = UserDefaults.standard.string(forKey: markerKey)
     var viewModel: ContentViewModel?
     defer {
       viewModel = nil
       snapshot.restore(to: service)
-      restoreUserDefaultsString(originalMarker, forKey: markerKey)
     }
 
     clearCredential(account: "username")
     clearCredential(account: "password")
-    UserDefaults.standard.set(AppVersionInfo.currentAppVersion(), forKey: markerKey)
     service.baseURLForTesting = "https://startup-permission.content-view-model-tests.local"
     service.tokenForTesting = "persisted-token"
     service.currentUserForTesting = token(
@@ -140,13 +136,10 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     let sessionRoot = APIService.testingInstance().fixtureManager
     var service: APIService { sessionRoot.current }
     let snapshot = ContentViewModelServiceSnapshot.capture(service: service)
-    let markerKey = APIService.sessionRefreshAppVersionKey
-    let originalMarker = UserDefaults.standard.string(forKey: markerKey)
     var viewModel: ContentViewModel?
     defer {
       viewModel = nil
       snapshot.restore(to: service)
-      restoreUserDefaultsString(originalMarker, forKey: markerKey)
     }
 
     clearCredential(account: "username")
@@ -155,7 +148,6 @@ final class ContentViewModelBehaviorTests: XCTestCase {
       "startup-user", service: "MoviePilot-TV", account: "username")
     _ = KeychainHelper.shared.save(
       "startup-password", service: "MoviePilot-TV", account: "password")
-    UserDefaults.standard.removeObject(forKey: markerKey)
     let expiredUser = token("expired-token", userName: "expired-user")
     service.replaceSessionForTesting(
       baseURL: "https://startup-order.content-view-model-tests.local",
@@ -213,18 +205,14 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     let sessionRoot = APIService.isolatedManager()
     var service: APIService { sessionRoot.current }
     let snapshot = ContentViewModelServiceSnapshot.capture(service: service)
-    let markerKey = APIService.sessionRefreshAppVersionKey
-    let originalMarker = UserDefaults.standard.string(forKey: markerKey)
     var viewModel: ContentViewModel?
     defer {
       viewModel = nil
       snapshot.restore(to: service)
-      restoreUserDefaultsString(originalMarker, forKey: markerKey)
     }
 
     clearCredential(account: "username")
     clearCredential(account: "password")
-    UserDefaults.standard.set(AppVersionInfo.currentAppVersion(), forKey: markerKey)
     service.baseURLForTesting = "https://startup-token-only.content-view-model-tests.local"
     service.tokenForTesting = "expired-token"
     service.currentUserForTesting = nil
@@ -333,8 +321,6 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     let sessionRoot = APIService.isolatedManager()
     var service: APIService { sessionRoot.current }
     let snapshot = ContentViewModelServiceSnapshot.capture(service: service)
-    let markerKey = APIService.sessionRefreshAppVersionKey
-    let originalMarker = UserDefaults.standard.string(forKey: markerKey)
     let warningSuite = "ContentViewModelBehaviorTests.\(UUID().uuidString)"
     let warningDefaults = try XCTUnwrap(UserDefaults(suiteName: warningSuite))
     var viewModel: ContentViewModel?
@@ -342,12 +328,10 @@ final class ContentViewModelBehaviorTests: XCTestCase {
       viewModel = nil
       warningDefaults.removePersistentDomain(forName: warningSuite)
       snapshot.restore(to: service)
-      restoreUserDefaultsString(originalMarker, forKey: markerKey)
     }
 
     clearCredential(account: "username")
     clearCredential(account: "password")
-    UserDefaults.standard.set(AppVersionInfo.currentAppVersion(), forKey: markerKey)
     service.baseURLForTesting = "https://compatible.content-view-model-tests.local"
     service.tokenForTesting = "token-a"
     service.currentUserForTesting = token("token-a", userName: "first-user")
@@ -398,18 +382,14 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     let sessionRoot = APIService.isolatedManager()
     var service: APIService { sessionRoot.current }
     let snapshot = ContentViewModelServiceSnapshot.capture(service: service)
-    let markerKey = APIService.sessionRefreshAppVersionKey
-    let marker = UserDefaults.standard.string(forKey: markerKey)
     let suite = "ContentViewModelMigration.\(UUID().uuidString)"
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
     defer {
       snapshot.restore(to: service)
-      restoreUserDefaultsString(marker, forKey: markerKey)
       defaults.removePersistentDomain(forName: suite)
     }
     clearCredential(account: "username")
     clearCredential(account: "password")
-    UserDefaults.standard.set(AppVersionInfo.currentAppVersion(), forKey: markerKey)
     service.baseURLForTesting = "https://ancient.content-view-model-tests.local"
     service.tokenForTesting = "token-a"
     service.currentUserForTesting = token("token-a", userName: "first-user")
@@ -433,21 +413,17 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     let sessionRoot = APIService.isolatedManager()
     var service: APIService { sessionRoot.current }
     let snapshot = ContentViewModelServiceSnapshot.capture(service: service)
-    let markerKey = APIService.sessionRefreshAppVersionKey
-    let originalMarker = UserDefaults.standard.string(forKey: markerKey)
     let warningSuite = "ContentViewModelBehaviorTests.\(UUID().uuidString)"
     let warningDefaults = try XCTUnwrap(UserDefaults(suiteName: warningSuite))
     var viewModel: ContentViewModel?
     defer {
       viewModel = nil
       snapshot.restore(to: service)
-      restoreUserDefaultsString(originalMarker, forKey: markerKey)
       warningDefaults.removePersistentDomain(forName: warningSuite)
     }
 
     clearCredential(account: "username")
     clearCredential(account: "password")
-    UserDefaults.standard.set(AppVersionInfo.currentAppVersion(), forKey: markerKey)
     service.baseURLForTesting = "https://ancient.content-view-model-tests.local"
     service.tokenForTesting = "token-a"
     service.currentUserForTesting = token("token-a", userName: "first-user")
@@ -524,21 +500,17 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     let sessionRoot = APIService.isolatedManager()
     var service: APIService { sessionRoot.current }
     let snapshot = ContentViewModelServiceSnapshot.capture(service: service)
-    let markerKey = APIService.sessionRefreshAppVersionKey
-    let originalMarker = UserDefaults.standard.string(forKey: markerKey)
     let warningSuite = "ContentViewModelBehaviorTests.\(UUID().uuidString)"
     let warningDefaults = try XCTUnwrap(UserDefaults(suiteName: warningSuite))
     var viewModel: ContentViewModel?
     defer {
       viewModel = nil
       snapshot.restore(to: service)
-      restoreUserDefaultsString(originalMarker, forKey: markerKey)
       warningDefaults.removePersistentDomain(forName: warningSuite)
     }
 
     clearCredential(account: "username")
     clearCredential(account: "password")
-    UserDefaults.standard.set(AppVersionInfo.currentAppVersion(), forKey: markerKey)
     service.baseURLForTesting = "https://ancient.content-view-model-tests.local"
     service.tokenForTesting = "token-a"
     service.currentUserForTesting = token("token-a", userName: "first-user")
@@ -566,22 +538,18 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     let sessionRoot = APIService.isolatedManager()
     var service: APIService { sessionRoot.current }
     let snapshot = ContentViewModelServiceSnapshot.capture(service: service)
-    let markerKey = APIService.sessionRefreshAppVersionKey
-    let originalMarker = UserDefaults.standard.string(forKey: markerKey)
     let warningSuite = "ContentViewModelBehaviorTests.\(UUID().uuidString)"
     let warningDefaults = try XCTUnwrap(UserDefaults(suiteName: warningSuite))
     var viewModel: ContentViewModel?
     defer {
       viewModel = nil
       snapshot.restore(to: service)
-      restoreUserDefaultsString(originalMarker, forKey: markerKey)
       warningDefaults.removePersistentDomain(forName: warningSuite)
       Task { await ContentViewModelURLProtocol.stub.releaseSettingsResponses() }
     }
 
     clearCredential(account: "username")
     clearCredential(account: "password")
-    UserDefaults.standard.set(AppVersionInfo.currentAppVersion(), forKey: markerKey)
     service.baseURLForTesting = "https://ancient.content-view-model-tests.local"
     service.tokenForTesting = "token-a"
     service.currentUserForTesting = token("token-a", userName: "first-user")
@@ -624,18 +592,14 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     let sessionRoot = APIService.isolatedManager()
     var service: APIService { sessionRoot.current }
     let snapshot = ContentViewModelServiceSnapshot.capture(service: service)
-    let markerKey = APIService.sessionRefreshAppVersionKey
-    let originalMarker = UserDefaults.standard.string(forKey: markerKey)
     var viewModel: ContentViewModel?
     defer {
       viewModel = nil
       snapshot.restore(to: service)
-      restoreUserDefaultsString(originalMarker, forKey: markerKey)
     }
 
     clearCredential(account: "username")
     clearCredential(account: "password")
-    UserDefaults.standard.set(AppVersionInfo.currentAppVersion(), forKey: markerKey)
     service.baseURLForTesting = "https://compatible.content-view-model-tests.local"
     service.tokenForTesting = "token-a"
     service.currentUserForTesting = token("token-a", userName: "first-user")
@@ -670,21 +634,17 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     let sessionRoot = APIService.isolatedManager()
     var service: APIService { sessionRoot.current }
     let snapshot = ContentViewModelServiceSnapshot.capture(service: service)
-    let markerKey = APIService.sessionRefreshAppVersionKey
-    let originalMarker = UserDefaults.standard.string(forKey: markerKey)
     let warningSuite = "ContentViewModelBehaviorTests.\(UUID().uuidString)"
     let warningDefaults = try XCTUnwrap(UserDefaults(suiteName: warningSuite))
     var model: ContentViewModel?
     defer {
       model = nil
       snapshot.restore(to: service)
-      restoreUserDefaultsString(originalMarker, forKey: markerKey)
       warningDefaults.removePersistentDomain(forName: warningSuite)
     }
 
     clearCredential(account: "username")
     clearCredential(account: "password")
-    UserDefaults.standard.set(AppVersionInfo.currentAppVersion(), forKey: markerKey)
     service.baseURLForTesting = "https://pending-warning.content-view-model-tests.local"
     service.tokenForTesting = "token-a"
     service.currentUserForTesting = token("token-a", userName: "first-user")
@@ -728,19 +688,15 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     let sessionRoot = APIService.isolatedManager()
     var service: APIService { sessionRoot.current }
     let snapshot = ContentViewModelServiceSnapshot.capture(service: service)
-    let markerKey = APIService.sessionRefreshAppVersionKey
-    let originalMarker = UserDefaults.standard.string(forKey: markerKey)
     let warningSuite = "ContentViewModelBehaviorTests.\(UUID().uuidString)"
     let warningDefaults = try XCTUnwrap(UserDefaults(suiteName: warningSuite))
     defer {
       snapshot.restore(to: service)
-      restoreUserDefaultsString(originalMarker, forKey: markerKey)
       warningDefaults.removePersistentDomain(forName: warningSuite)
     }
 
     clearCredential(account: "username")
     clearCredential(account: "password")
-    UserDefaults.standard.set(AppVersionInfo.currentAppVersion(), forKey: markerKey)
     let baseURL = "https://warning-presentation.content-view-model-tests.local"
     service.baseURLForTesting = baseURL
     service.tokenForTesting = "token-a"
@@ -808,20 +764,16 @@ final class ContentViewModelBehaviorTests: XCTestCase {
     let sessionRoot = APIService.isolatedManager()
     var service: APIService { sessionRoot.current }
     let snapshot = ContentViewModelServiceSnapshot.capture(service: service)
-    let markerKey = APIService.sessionRefreshAppVersionKey
-    let originalMarker = UserDefaults.standard.string(forKey: markerKey)
     let warningSuite = "ContentViewModelBehaviorTests.\(UUID().uuidString)"
     let warningDefaults = try XCTUnwrap(UserDefaults(suiteName: warningSuite))
     var model: ContentViewModel?
     defer {
       model = nil
       snapshot.restore(to: service)
-      restoreUserDefaultsString(originalMarker, forKey: markerKey)
       warningDefaults.removePersistentDomain(forName: warningSuite)
     }
     clearCredential(account: "username")
     clearCredential(account: "password")
-    UserDefaults.standard.set(AppVersionInfo.currentAppVersion(), forKey: markerKey)
     service.baseURLForTesting = "https://registered.content-view-model-tests.local"
     service.tokenForTesting = "token-a"
     service.currentUserForTesting = token("token-a", userName: "first-user")

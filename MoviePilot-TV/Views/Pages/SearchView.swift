@@ -296,14 +296,6 @@ struct UnifiedSearchResult<Header: View>: View {
     self.onShareTapped = onShareTapped
   }
 
-  private var hasAnyResults: Bool {
-    !(viewModel.moviePaginator?.items.isEmpty ?? true)
-      || !(viewModel.tvPaginator?.items.isEmpty ?? true)
-      || !(viewModel.collectionPaginator?.items.isEmpty ?? true)
-      || !(viewModel.personPaginator?.items.isEmpty ?? true)
-      || !(viewModel.subscriptionSharePaginator?.items.isEmpty ?? true)
-  }
-
   /// 结果行行尾状态：直接读分页器的实时值，搜索页没有出栈转场，不需要冻结。
   private static func rowTail<Item: Identifiable>(for paginator: Paginator<Item>?) -> DetailShelfTail {
     guard let paginator else { return .none }
@@ -341,12 +333,22 @@ struct UnifiedSearchResult<Header: View>: View {
         header
           .id("header")
 
-        if !hasAnyResults && viewModel.hasSearched {
-          Text("未找到相关结果")
-            .font(.callout)
-            .foregroundColor(.secondary)
-            .padding(.top, 50)
-            .focusable()
+        if let state = viewModel.unifiedEmptyState {
+          VStack(spacing: 20) {
+            switch state {
+            case .noResults:
+              Text("未找到相关结果")
+                .foregroundStyle(.secondary)
+                .focusable()
+            case .failed(let reason):
+              Text(reason)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+              Button("重试") { Task { await viewModel.retryUnifiedSearch() } }
+            }
+          }
+          .font(.callout)
+          .padding(.top, 50)
         } else {
           // 最佳结果
           let bestResults = viewModel.bestResults
