@@ -86,7 +86,7 @@ git -C "$WT" clean -fd
 
 - 契约日志中的每条 failure 和 review。
 - `--diff-baseline` 中移除的路径、操作和 schema。删 schema 要抄全旧基线引用路径和“未解析 $ref”警告。
-- 顶层 `security` 变化，以及其余可能影响 TV 的结构变化。无法排除影响的也列上。
+- 顶层 `security` 与其它组件（含 `securitySchemes`）变化，以及其余可能影响 TV 的结构变化。无法排除影响的也列上。
 
 若 A 项已超过 15 项，直接按大版本停下报告。
 
@@ -97,7 +97,7 @@ git -C "$WT" clean -fd
 | 行为变化 | 每轮一次，A 项为零也要派 | `compat-behavior-review.md`，附第 4 步原始线索。要求独立查完整提交区间，自行列 B01 起的行为项 | `behavior.md` |
 | OpenAPI | 有 A 项才派，一次交全部编号 | `auto-compat-item-approval.md` 的 OpenAPI 审批，附 `items.md` 的 A 项、`$CONTRACT_LOG`、`--diff-baseline` 完整输出 | `openapi.md` |
 
-把行为审查的 B 项及依据追加到 `items.md`。A、B 可涉及同一接口，分别保留结论。核对第 4 步线索的去向。即使 B 项为零，也要将原有风险写入备注，功能候选按 `frontend-update.md` 第 5 节清点。
+把行为审查的 B 项及依据追加到 `items.md`；OpenAPI 审批如顺延补列了漏项，也一并补入 `items.md`。A、B 可涉及同一接口，分别保留结论。核对第 4 步线索的去向。即使 B 项为零，也要将原有风险及 Web 同样遇到的上游问题/权限变化写入备注，功能候选按 `frontend-update.md` 第 5 节清点。
 
 ### 5.3 判断能否继续
 
@@ -105,7 +105,7 @@ git -C "$WT" clean -fd
 
 - A、B 合计超过 15 项，或有明确的 BLOCK、UNSURE 时，停下报告。不能换人重审求通过。
 - 进入第 6 步前，确认所需报告首行均为 `APPROVAL: PASS`，每个编号各有一条 PASS 和依据。零 A 项记录跳过理由，零 B 项仍要有行为审查及排除依据。
-- 仅缺行、漏写依据或格式不全时，可让原审查人一次补齐该类完整报告。主代理原样保存完整回复，不拼接、不代判。未取得完整通过结论就停下报告。
+- 仅限正文结论已明确通过、只缺首行/编号行/依据或格式不全时，可让原审查人一次补齐该类完整报告（不支持续聊则停下），补齐前将旧报告另存为 `*.previous.md`。主代理原样保存完整回复，不拼接、不代判，不得借补齐覆盖已有 BLOCK/UNSURE 结论。未取得完整通过结论就停下报告。
 - 停下时不登记、不写 TODO，按 `frontend-update.md` 写明原因、候选及已有审批原文。若问题落在 `<prev>` 前移区间，提醒用户评估是否从 `compatibility.json` 撤销 `<prev>`。
 
 ## 6. 登记要改的文件
@@ -127,7 +127,7 @@ git -C "$WT" clean -fd
 - `docs/upstream-openapi-manifest.json`：旧条目不动，按 `provenance-<tag>.json` 追加 `<tag>`（tag、commit、appVersion、sha256、pathCount、schemaCount），更新 `generatedAt`。不要用 `--write-manifest` 重建。
 - `docs/upstream-openapi-matrix.md`：矩阵表加 `<tag>` 一行（数字取自 `--diff-baseline`），同步顶部执行日期与版本计数、“路径只增不删”的版本区间（本轮有路径删除时如实改写）、底部基线版本号。`<prev>` 被前移时在顶部补一句：`<tag>` 行统计的是从 `<prev_recorded_commit>` 起的完整增量。
 - `compatibility.json` 直接下发给已安装用户。仅当当前 `MARKETING_VERSION`（读 `Configuration/Base.xcconfig`）对应段已有 `<prev>`、`origin` 存在标签 `v<MARKETING_VERSION>` 时，另派一个新子代理按 `auto-compat-item-approval.md` 的“已发布版本审批”执行。交付最终 A、B 清单、两类审查原文（无 A 项时注明）、核对范围和发布标签。原样保存到 `$REVIEW_DIR/released.md`。只有首行 `APPROVAL: PASS`、全部编号逐项通过且已反查发布以来删改的 TV 调用时，才追加 `<tag>`。即使零项也要反查。其余情况不改该文件，在 PR 说明原因，登记照常继续。
-- `docs/frontend-update-todo.md` 按第 5 步清点结果新增或更新功能候选。原有风险单列备注，避免把后端内部修复写成 TV 新增接口。
+- `docs/frontend-update-todo.md` 按第 5 步清点结果新增或更新功能候选。原有风险只记在兼容文档与报告备注，不写入 TODO，避免把后端内部修复写成 TV 新增接口。
 
 ## 7. 验证
 
@@ -155,7 +155,7 @@ python3 scripts/test-tvos.py --full --runtime 27.2 --skip-top-shelf 2>&1 | tee "
 - `VERDICT: FIX_BEFORE_PR` 只返工一次，按总审指出的问题修正。
 
   1. 需要补查时，只重派涉及的类别。提供完整范围、原编号和待补线索，要求返回该类**全部编号的完整新报告**。原编号保留，新增项顺延。把旧报告另存为 `*.previous.md`，新回复原样写入原路径。不得由主代理拼接或改写裁决。
-  2. 更新最终清单，按第 5.3 节核对最新完整报告。若补交了审批且本轮改了 `compatibility.json`，重做第 6 步的发布版审批。未通过就撤回该文件本轮改动并在 PR 说明。
+  2. 更新最终清单，按第 5.3 节核对最新完整报告。若补交了审批且本轮改了 `compatibility.json`，重做第 6 步的发布版审批（旧 `released.md` 另存为 `released.previous.md`，新回复原样写入 `released.md`）。未通过就撤回该文件本轮改动并在 PR 说明。
   3. 同步文档和 PR，重跑第 7 步，另派新子代理总审。第二次仍未通过就停止。
 - `VERDICT: BLOCK`，或者第一行不合法：不提交，把审查意见附在报告里结束。
 
