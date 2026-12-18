@@ -74,6 +74,7 @@
   - **新增特性**：新增 API 端点或响应模型字段。
 - **核心业务逻辑 (`src/views/`, `src/pages/`, `src/components/`)**：
   - 重点排查：搜索流程、渐进式搜索、媒体详情展示、订阅管理、认证流程、图片代理 URL 构造。
+  - 例如 v3.3.5 给搜索接口增加了功能权限校验，无站点管理权限的账号调用 `/site/` 时只得到启用站点的 `SiteOption` 精简列表，OpenAPI 只能展示类型变化，仍需核对配套 Web 的 `permission.ts`、路由和入口。
   - **订阅专项检查**：若变更涉及订阅卡片、详情页订阅按钮、分季订阅弹窗、`getMediaId()`、`episodeGroup`、订阅列表刷新或缓存策略，必须按 `docs/subscription-compatibility-checklist.md` 复核 TV 端是否仍与 Web/后端契约一致。
   - 提炼出前端在业务逻辑或用户交互上做了哪些实质性改变。
   - 对新增但非兼容必修的用户可见能力，列入第 5 节清点，不要在这里单独决定省略。判定为功能候选的，执行本分析时直接写入 `docs/frontend-update-todo.md`。
@@ -94,6 +95,7 @@
   - 结合 TV 端调用方判断变化是否能进入现有运行路径；不要为调用链外的独立接口和专属模型创建闲置 Swift 类型或 API。用户可见的新能力仍按第 5 节清点，不在这里省略。
   - 对“GET 对象 → 用户编辑 → 完整 PUT/POST”路径，逐字段核对配套 Web 请求体、后端公共可写/排除字段与 TV 编码；后端新增可写字段时不能让 TV 的无关编辑静默删除它，也不能为保真而盲目回传 owner、运行状态等不可写字段。
   - 对每个 mutation 分别确认目标版本的成功响应 envelope。HTTP 2xx 不能自动等同业务成功；空正文或 `204` 只有端点正式声明时才接受，不建立全局宽松 fallback。
+  - 按 `app/domain/authorization.py` 的操作表核对条件与上下文分流，再核对 REST 路由认证依赖、实际拒绝响应，以及返回范围和字段裁剪是否影响已有选择或写回。
 - **媒体服务器适配层**：
   - Emby / Jellyfin / Plex / 飞牛 / 绿联等模块。
   - 最近添加、媒体库、播放链接、图片字段、`server_type`、`use_cookies`、`cookies`、`link` 等返回变化。
@@ -147,6 +149,7 @@
   - API/Types 变动 -> `Models/Models.swift`, `Services/APIService*.swift`（含按领域拆分的扩展文件）
   - 业务逻辑/UI 变动 -> `ViewModels/`, `Views/Pages/`, `Views/Components/`
   - 图片 URL / Cookie / 代理变动 -> `Services/APIService*.swift`, Kingfisher request modifier 相关扩展
+- v3.3.5 给搜索接口增加功能权限校验，且 `/site/` 对无站点管理权限账号只返回启用站点的 `SiteOption`；沿 TV 的 `AccessPolicy` 追到页面、快捷入口、后台任务与 Top Shelf，核对入口 403、已保存选择裁剪和裁剪数据写回。
 
 ### 7. 输出格式：上游兼容影响与行动报告
 
