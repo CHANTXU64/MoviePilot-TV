@@ -314,7 +314,10 @@ class APIService: ObservableObject {
   }
   var backendVersion: BackendVersion { session.backendVersion }
   private let versionChanges = PassthroughSubject<BackendVersion, Never>()
+  /// 会话版本变化时发出，包括版本号不变、只从待核实变为已确认。凭据被拒期间不发，恢复后补发一次。
+  /// 只关心版本号的订阅方要按 `readable` 去重。
   var backendVersionChanges: AnyPublisher<BackendVersion, Never> { versionChanges.eraseToAnyPublisher() }
+  /// 规则读取权变化时发出，不含当前值。变为 `.pendingVersion` 表示当前凭据还没核实版本，不能沿用之前读到的规则。
   var ruleAccessChanges: AnyPublisher<AccessPolicy.RuleAccess, Never> {
     backendVersionChanges.compactMap { [weak self] _ in self?.accessPolicy.ruleAccess }
       .prepend(accessPolicy.ruleAccess).removeDuplicates().dropFirst().eraseToAnyPublisher()
@@ -418,11 +421,10 @@ class APIService: ObservableObject {
         }
         self.useImageCache = false
       }
-      mediaServerThumbnailSupported = MediaServerImageThumbnail.supports(backendVersion: backendVersion)
     }
   }
   @Published var useImageCache: Bool = false
-  /// 图片 slot key 每次配置都会读门禁结果，随 settings 算一次，不在那里重复解析版本字符串。
+  /// 图片 slot key 每次配置都会读门禁结果。初始化和会话版本变化时各算一次，不在 slot key 里重复判断版本。
   private var mediaServerThumbnailSupported = false
   var backendEndpoints: any BackendEndpointBuilding { backendVersion.endpoints }
 

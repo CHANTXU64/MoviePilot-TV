@@ -72,6 +72,8 @@ struct AccessPolicy {
 
   var canReadRules: Bool { ruleAccess == .available }
 
+  /// 403 是权限拒绝还是凭据失效，决定要不要恢复登录。v2 令牌失效也返回 403，误判成权限拒绝会让会话无法恢复，
+  /// 所以只认本轮确认的版本，不沿用同一凭据的读取范围；反过来误判只是多探测一次。
   var distinguishesForbidden: Bool { version.confirmedSupports("v3.0.0") }
 
   enum SearchSiteSource: String { case site, legacySite, unverifiedSite, rss, unavailable }

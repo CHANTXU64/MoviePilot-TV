@@ -102,7 +102,8 @@ nonisolated enum BackendVersion: Equatable, Sendable {
     BackendEndpoints.resolve(version: readable)
   }
 
-  /// 展示入口和选择读取协议时允许沿用上次确认的版本。
+  /// 入口展示、普通读取、表单预填和二次确认入口可以沿用上次确认的版本。实际写入前由 `MutationRequirement` 按 `confirmedSupports` 复核。
+  /// 破坏性副作用提示的极性相反，用 `BackendVersionGate.mayHaveSideEffect`。
   func supportsReading(_ minimum: String) -> Bool {
     readable?.isAtLeast(minimum) == true
   }
