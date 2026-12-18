@@ -88,22 +88,21 @@ git -C "$WT" clean -fd
 - `--diff-baseline` 中移除的路径、操作和 schema。删 schema 要抄全旧基线引用路径和“未解析 $ref”警告。
 - 顶层 `security` 与其它组件（含 `securitySchemes`）变化，以及其余可能影响 TV 的结构变化。无法排除影响的也列上。
 
-若 A 项已超过 15 项，直接按大版本停下报告。
-
-### 5.2 按职责分派，每类只开一个新子代理
+### 5.2 按职责分派
 
 | 任务 | 何时派 | 提示词及额外输入 | 原始输出 |
 | --- | --- | --- | --- |
 | 行为变化 | 每轮一次，A 项为零也要派 | `compat-behavior-review.md`，附第 4 步原始线索。要求独立查完整提交区间，自行列 B01 起的行为项 | `behavior.md` |
-| OpenAPI | 有 A 项才派，一次交全部编号 | `auto-compat-item-approval.md` 的 OpenAPI 审批，附 `items.md` 的 A 项、`$CONTRACT_LOG`、`--diff-baseline` 完整输出 | `openapi.md` |
+| OpenAPI | 有 A 项才派。按编号顺序每批最多 15 项，每批一个新子代理 | `auto-compat-item-approval.md` 的 OpenAPI 审批，附 `items.md` 的 A 项、`$CONTRACT_LOG`、`--diff-baseline` 完整输出 | `openapi.md`；分批时为 `openapi-1.md`、`openapi-2.md`… |
 
 把行为审查的 B 项及依据追加到 `items.md`；OpenAPI 审批如顺延补列了漏项，也一并补入 `items.md`。A、B 可涉及同一接口，分别保留结论。核对第 4 步线索的去向。即使 B 项为零，也要将原有风险及 Web 同样遇到的上游问题/权限变化写入备注，功能候选按 `frontend-update.md` 第 5 节清点。
 
 ### 5.3 判断能否继续
 
-只统计本次上游变化的 A、B 审批项。原有风险和功能候选另列，不编号、不计数。
+项数多少不是停下的理由，项多就按 5.2 分批审完。原有风险和功能候选另列，不编号。
 
-- A、B 合计超过 15 项，或有明确的 BLOCK、UNSURE 时，停下报告。不能换人重审求通过。
+- 有明确的 BLOCK、UNSURE 时，停下报告，只列这些项及审批原文。不能换人重审求通过。
+- **没通过本节之前，不得改第 6 步的任何文件。**
 - 进入第 6 步前，确认所需报告首行均为 `APPROVAL: PASS`，每个编号各有一条 PASS 和依据。零 A 项记录跳过理由，零 B 项仍要有行为审查及排除依据。
 - 仅限正文结论已明确通过、只缺首行/编号行/依据或格式不全时，可让原审查人一次补齐该类完整报告（不支持续聊则停下），补齐前将旧报告另存为 `*.previous.md`。主代理原样保存完整回复，不拼接、不代判，不得借补齐覆盖已有 BLOCK/UNSURE 结论。未取得完整通过结论就停下报告。
 - 停下时不登记、不写 TODO，按 `frontend-update.md` 写明原因、候选及已有审批原文。若问题落在 `<prev>` 前移区间，提醒用户评估是否从 `compatibility.json` 撤销 `<prev>`。
@@ -154,7 +153,7 @@ python3 scripts/test-tvos.py --full --runtime 27.2 --skip-top-shelf 2>&1 | tee "
 - `VERDICT: APPROVE`：进入第 9 步。
 - `VERDICT: FIX_BEFORE_PR` 只返工一次，按总审指出的问题修正。
 
-  1. 需要补查时，只重派涉及的类别。提供完整范围、原编号和待补线索，要求返回该类**全部编号的完整新报告**。原编号保留，新增项顺延。把旧报告另存为 `*.previous.md`，新回复原样写入原路径。不得由主代理拼接或改写裁决。
+  1. 需要补查时，只重派涉及的类别。提供完整范围、原编号和待补线索，要求返回该类（分批时为该批）**全部编号的完整新报告**。原编号保留，新增项顺延。把旧报告另存为 `*.previous.md`，新回复原样写入原路径。不得由主代理拼接或改写裁决。
   2. 更新最终清单，按第 5.3 节核对最新完整报告。若补交了审批且本轮改了 `compatibility.json`，重做第 6 步的发布版审批（旧 `released.md` 另存为 `released.previous.md`，新回复原样写入 `released.md`）。未通过就撤回该文件本轮改动并在 PR 说明。
   3. 同步文档和 PR，重跑第 7 步，另派新子代理总审。第二次仍未通过就停止。
 - `VERDICT: BLOCK`，或者第一行不合法：不提交，把审查意见附在报告里结束。
