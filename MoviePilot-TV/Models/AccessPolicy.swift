@@ -85,15 +85,16 @@ struct AccessPolicy {
   }
 
   func searchSiteRange(for sites: [Site]) -> SearchSiteScope.Range {
+    // SiteOption 仅含 id、name 和 is_active。既要有权限，也要能从本次响应确认
+    // 返回了完整配置。一次空结果无法证明所有站点都已删除。
+    let hasConfiguration = sites.contains {
+      $0.is_active?.value == false || $0.domain != nil || $0.url != nil
+    }
     switch searchSiteSource {
     case .site:
-      // SiteOption 仅含 id、name 和 is_active。既要有权限，也要能从本次响应确认
-      // 返回了完整配置。一次空结果无法证明所有站点都已删除。
-      let hasConfiguration = sites.contains {
-        $0.is_active?.value == false || $0.domain != nil || $0.url != nil
-      }
       return allows(.site) && hasConfiguration ? .all : .enabled
-    case .legacySite: return .all
+    case .legacySite:
+      return (sites.isEmpty ? allows(.site) : hasConfiguration) ? .all : .enabled
     case .unverifiedSite: return .enabled
     case .rss, .unavailable:
       return .unavailable

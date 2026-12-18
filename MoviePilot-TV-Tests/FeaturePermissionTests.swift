@@ -462,15 +462,24 @@ final class FeaturePermissionTests: XCTestCase {
     for (mode, version, expected) in [
       ("options", "v3.3.5", [1, 3, 9]), ("empty", "v3.3.5", [1, 3, 9]),
       ("failed", "v3.3.5", [1, 3, 9]), ("full", "v3.3.5", [1, 3]),
-      ("full", "v3.3.4", [1, 3]), ("full", nil, [1, 3, 9]),
+      ("options", "v3.3.4", [1, 3, 9]), ("full", "v3.3.4", [1, 3]),
+      ("full", nil, [1, 3, 9]),
     ] {
       let api = service(user(), version: version, mode: mode)
       let settings = SystemViewModel(apiService: api)
       settings.defaultSearchSites = [1, 3, 9]
       await settings.loadSites()
-      XCTAssertEqual(settings.defaultSearchSites.sorted(), expected, mode)
+      XCTAssertEqual(settings.defaultSearchSites.sorted(), expected, "\(mode) @ \(version ?? "nil")")
       XCTAssertEqual(settings.siteLoadError != nil, mode == "failed")
       settings.defaultSearchSites = []
+    }
+    for mode in ["options", "empty"] {
+      let upgradedLegacy = service(
+        user(["manage.site": false], categories: ["search": true, "manage": true]),
+        version: "v3.3.4", mode: mode)
+      let upgradedScope = try await upgradedLegacy.fetchSearchableSites()
+      XCTAssertEqual(upgradedScope.range, .enabled, mode)
+      XCTAssertEqual(upgradedScope.normalized([1, 3, 9]), [1, 3, 9], mode)
     }
     let legacy = service(user(categories: ["search": true]), version: "v3.3.4")
     let legacyScope = try await legacy.fetchSearchableSites()

@@ -1163,7 +1163,7 @@ class APIService: ObservableObject {
     }
   }
 
-  private static let permissionDenials: Set<String> = ["用户权限不足", "Insufficient user permissions", "使用者權限不足"]
+  static let permissionDenials: Set<String> = ["用户权限不足", "Insufficient user permissions", "使用者權限不足"]
 
   /// 用户操作收到功能权限 403 时，按切换 Tab 的方式在后台刷新一次权限。原请求照常返回拒绝。
   /// 权限指纹变了由提交点换人；刷新失败不清空现有权限。后台请求不触发，同一实例 30 秒内只刷新一次。

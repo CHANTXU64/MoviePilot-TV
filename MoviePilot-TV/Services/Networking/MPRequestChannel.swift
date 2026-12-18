@@ -69,7 +69,7 @@ extension APIService {
       return try await send()
     } catch let rejection as MPRequestRejection {
       try validateSessionSnapshot(snapshot)
-      if cachedRead == .replay { throw finalRejection(rejection) }
+      if cachedRead == .replay { throw finalRejection(rejection, authentication: authentication) }
       guard authentication != .anonymous, token != nil,
         sessionManager?.candidate == nil || authRecovery.isRenewing else { throw CancellationError() }
       // v3 起 403 是业务拒绝，保留原因，不探测、不重登、不重发。
@@ -104,14 +104,18 @@ extension APIService {
       return try await send()
     } catch let rejection as MPRequestRejection {
       try validateSessionSnapshot(snapshot)
-      throw finalRejection(rejection)
+      throw finalRejection(rejection, authentication: authentication)
     }
   }
 
-  private func finalRejection(_ rejection: MPRequestRejection) -> Error {
+  private func finalRejection(_ rejection: MPRequestRejection, authentication: MPRequestAuthentication) -> Error {
     if rejection.status == 403 {
-      // 旧版资源 Cookie 无效也返回 403，普通 Bearer 搜索仍可能可用。
-      return accessPolicy.distinguishesForbidden ? rejection.forbidden : rejection.failure
+      // 已确认 v3，或重放后的 Bearer 请求收到明确的功能权限拒绝，按业务拒绝返回。
+      // v2 令牌和旧版资源 Cookie 无效也返回 403，不能误判为权限不足。
+      let isBearerPermissionDenial =
+        authentication == .bearer && rejection.messages.contains(where: Self.permissionDenials.contains)
+      return (accessPolicy.distinguishesForbidden || isBearerPermissionDenial)
+        ? rejection.forbidden : rejection.failure
     }
     if case APIError.unauthorized = rejection.failure {
       return AuthenticationRecoveryFailure(underlying: rejection.failure)

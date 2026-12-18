@@ -288,6 +288,44 @@ final class SessionAccountOwnershipTests: XCTestCase {
     }
   }
 
+  func testUnverifiedSiteReplayAfterRenewalFallsBackOnlyForPermissionDenial() async throws {
+    for (detail, expectsFallback) in [("用户权限不足", true), ("token校验不通过", false)] {
+      let manager = try await loginForSiteFallback()
+      await stub.respond(
+        "/site", status: 401, json: #"{"detail":"Could not validate credentials"}"#,
+        headers: ["WWW-Authenticate": "Bearer"])
+      await stub.respond(
+        "/user/current", status: 401, json: #"{"detail":"Could not validate credentials"}"#,
+        headers: ["WWW-Authenticate": "Bearer"])
+      await stub.respond(
+        "/login/access-token",
+        json: #"{"access_token":"viewer-renewed","token_type":"bearer","user_id":1,"user_name":"viewer","permissions":{"search":true}}"#)
+      await stub.setHoldLoginResponses(true)
+      let filter = SiteFilterViewModel(apiService: manager.current)
+      filter.selectedSites = [2]
+      let load = Task { await filter.loadSites() }
+      await stub.waitForRequest(path: "/api/v1/login/access-token", count: 2)
+      await stub.respond("/user/current", json: #"{"id":1,"name":"viewer","permissions":{"search":true}}"#)
+      await stub.respond("/site", status: 403, json: #"{"detail":"\#(detail)"}"#)
+      await stub.releaseLoginResponses()
+      await load.value
+
+      XCTAssertEqual(manager.current.token, "viewer-renewed", detail)
+      XCTAssertEqual(filter.sitesString, "2", detail)
+      let siteCalls = await stub.calls(under: "/site")
+      if expectsFallback {
+        XCTAssertNil(filter.siteLoadError, detail)
+        XCTAssertEqual(filter.siteScope.range, .subscription, detail)
+        XCTAssertEqual(filter.availableSites.map(\.id), [1], detail)
+        XCTAssertEqual(siteCalls, ["GET /api/v1/site", "GET /api/v1/site", "GET /api/v1/site/rss"], detail)
+      } else {
+        XCTAssertNotNil(filter.siteLoadError, detail)
+        XCTAssertEqual(filter.siteScope.range, .unavailable, detail)
+        XCTAssertEqual(siteCalls, ["GET /api/v1/site", "GET /api/v1/site"], detail)
+      }
+    }
+  }
+
   func testSiteDenialWithFailedCredentialProbeNeverUsesRSS() async throws {
     for status in [400, 404, 503] {
       let manager = try await loginForSiteFallback()

@@ -64,7 +64,7 @@ v3.3.3 行的统计从首次登记提交 `44f966f8e` 的快照算起，与 `--ta
 
 v3.3.4 另外移除了 10 个 schema 名：`ActionPosition`、`ActionRetry`、`WorkflowExecutionConfig` 加了 `extra="allow"` 后被 FastAPI 拆成 `-Input`/`-Output` 两份（属性逐字相同，只多一条 `additionalProperties`）；`AgentChatDisplaySaveRequest`、`AgentWebChatRequest`、`AgentWebChoiceRequest` 换成无类型 `Payload`；`AgentWebChatFile` 随请求体一起消失；三个 `Response_Agent*` 被 `Response_Union_*` 取代。路径没减。
 
-v3.3.5 另外移除了 1 个 schema 名（`Response_List_Site__`）：`/site/`、`/site/media/{media_type}` 的响应从 `List[Site]` 改为 `List[SiteOption | Site]` 联合，新增 `SiteOption` 与 `Response_List_Union_SiteOption__Site___`，三个站点操作随之变化；路径没减。`SubscriptionOwnerAccount` 的「结构变化」是生成环境偏差：重新生成的 v3.3.4 与 v3.3.5 快照相同，上一轮提交的 v3.3.4 紧凑基线多带一个 `additionalProperties: false`，不是 v3.3.5 的接口改动。
+v3.3.5 另外移除了 1 个 schema 名（`Response_List_Site__`）：`/site/`、`/site/media/{media_type}` 和 `/site/rss` 的响应从 `List[Site]` 改为 `List[SiteOption | Site]` 联合，新增 `SiteOption` 与 `Response_List_Union_SiteOption__Site___`，三个站点操作随之变化；路径没减。`SubscriptionOwnerAccount` 的「结构变化」是生成环境偏差：重新生成的 v3.3.4 与 v3.3.5 快照相同，上一轮提交的 v3.3.4 紧凑基线多带一个 `additionalProperties: false`，不是 v3.3.5 的接口改动。
 
 ## 从矩阵能直接看出的结论
 
