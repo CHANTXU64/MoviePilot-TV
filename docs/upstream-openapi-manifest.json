@@ -320,6 +320,14 @@
       "sha256": "fa6a52119859b72845d6725be82c903105873103e7418fe2d52cd1b4e5654bfd",
       "pathCount": 478,
       "schemaCount": 827
+    },
+    {
+      "tag": "v3.3.7",
+      "commit": "85082f966d397984b6c0925b81ba8751efe96ad8",
+      "appVersion": "v3.3.7",
+      "sha256": "0927fd08e532f89a90f2ea3b86a97d1929ba85a658e7de8dfbe2afb37261aa1d",
+      "pathCount": 478,
+      "schemaCount": 827
     }
   ]
 }
