@@ -1672,7 +1672,8 @@ final class InAppPlaybackModelTests: XCTestCase {
         from: Data(#"{"id":"x","title":"t","type":"\#(type)","server_type":"emby"\#(idField)}"#.utf8))
     }
     func itemID(
-      _ item: MediaServerPlayItem, server: String = "emby", admin: Bool = true, backendVersion: String? = "v3.2.6"
+      _ item: MediaServerPlayItem, server: String = "emby", admin: Bool = true,
+      backendVersion: BackendVersion = BackendVersion("v3.2.6")
     ) -> String? {
       HomeViewModel.inAppPlaybackItemID(
         item, server: server, playableServers: ["emby"], canRequestSuperUserEndpoints: admin,
@@ -1685,9 +1686,9 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertNil(itemID(try item("电影"), server: "emby-unconfigured"), "服务器未配置地址和密钥时不显示播放")
     XCTAssertNil(itemID(try item("电影", itemID: nil)))
     XCTAssertNil(itemID(try item("电影", itemID: "  ")))
-    XCTAssertNil(itemID(try item("电影"), backendVersion: "v3.2.5"), "v3.2.6 以前的后端不提供应用内播放")
-    XCTAssertNil(itemID(try item("电影"), backendVersion: nil), "读不出版本时不提供")
-    XCTAssertEqual(itemID(try item("电影"), backendVersion: "v3.2.6-1"), "m1")
+    XCTAssertNil(itemID(try item("电影"), backendVersion: BackendVersion("v3.2.5")), "v3.2.6 以前的后端不提供应用内播放")
+    XCTAssertNil(itemID(try item("电影"), backendVersion: BackendVersion(nil)), "读不出版本时不提供")
+    XCTAssertEqual(itemID(try item("电影"), backendVersion: BackendVersion("v3.2.6-1")), "m1")
   }
 
   func testPlaybackFailureMessageFollowsEngineErrorKind() {

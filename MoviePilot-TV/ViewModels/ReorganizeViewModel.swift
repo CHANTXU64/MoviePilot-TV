@@ -16,8 +16,8 @@ enum ReorganizePreviewOutcome: Equatable {
 enum ReorganizeTransferCapability {
   static let reflinkMinimumBackendVersion = "v3.1.9"
 
-  static func supportsReflink(backendVersion: String?) -> Bool {
-    BackendVersionGate.isAvailableForReading(since: reflinkMinimumBackendVersion, backendVersion: backendVersion)
+  static func supportsReflink(backendVersion: BackendVersion) -> Bool {
+    BackendVersionGate.isAvailableForReading(since: reflinkMinimumBackendVersion, version: backendVersion)
   }
 
   /// 跨存储实例过滤与实例引用从 v3.3.0 起由后端和 Web 一起提供。
@@ -29,7 +29,7 @@ enum ReorganizeTransferCapability {
 
   /// 手动整理可选的整理方式，顺序与 Web 整理对话框一致；`reflink` 仅在 v3.1.9+ 出现。
   static func availableTransferTypes(
-    backendVersion: String?,
+    backendVersion: BackendVersion,
     crossStorage: Bool = false
   ) -> [String] {
     var types = ["", "copy", "move", "link", "softlink"]
@@ -49,7 +49,7 @@ enum ReorganizeTransferCapability {
   /// 空字符串表示「自动」，始终视为当前可选；具体方式必须出现在当前版本的选项里。
   static func allows(
     _ transferType: String?,
-    backendVersion: String?,
+    backendVersion: BackendVersion,
     crossStorage: Bool = false
   ) -> Bool {
     availableTransferTypes(backendVersion: backendVersion, crossStorage: crossStorage)
@@ -111,9 +111,8 @@ class ReorganizeViewModel: ObservableObject {
   /// 整理方式是否由用户在面板里手动选过。目录默认值和版本刷新补入的值都不算，
   /// 切换目录/存储时可以被新默认值替换；手选值保持不动。只比较字符串分不出来源。
   private var transferTypeIsUserChosen = false
-  /// 已经处理过的后端版本。同版本的设置刷新不是“刚变为支持”，不能借此覆盖用户的「自动」。
-  private var didObserveBackendVersion = false
-  private var observedBackendVersion: String?
+  /// nil 表示还没收到初值，.unknown 表示已收到但没有可读版本。
+  private var observedBackendVersion: BackendVersion?
   /// 上一轮门禁文案。用户改到合法方式后，只清掉仍然等于这句的底部错误，避免提示残留。
   private var presentedTransferTypeGateMessage: String?
 
@@ -307,12 +306,12 @@ class ReorganizeViewModel: ObservableObject {
   private func crossStorageTransfer(
     targetPath: String,
     targetStorage: String?,
-    backendVersion: String?
+    backendVersion: BackendVersion
   ) -> Bool {
     guard
       BackendVersionGate.isAvailableForReading(
         since: ReorganizeTransferCapability.crossStorageMinimumBackendVersion,
-        backendVersion: backendVersion)
+        version: backendVersion)
     else { return false }
     // 与 updateForm 共用同一套匹配语义；歧义或没有目录时不猜来源。
     let path = normalizedPath(targetPath)
@@ -455,9 +454,8 @@ class ReorganizeViewModel: ObservableObject {
     updateEpisodeDetailDisabledState()
 
     // 用这次发布的版本判断是否刚变为支持。同版本的设置刷新不能覆盖用户选的「自动」。
-    apiService.backendVersionChanges.prepend(apiService.backendVersion).sink { [weak self] version in
+    apiService.backendVersionChanges.prepend(apiService.backendVersion).sink { [weak self] backendVersion in
       guard let self else { return }
-      let backendVersion = version.readable?.description
       if let inferred = self.inferredStorage, self.form.target_storage == inferred.value,
         self.normalizedPath(self.form.target_path) == inferred.path, let directory = self.matchedDirectory {
         self.applyDirectoryStorage(directory, path: inferred.path)
@@ -949,9 +947,7 @@ class ReorganizeViewModel: ObservableObject {
     if form.target_storage != reference { form.target_storage = reference }
   }
 
-  private var backendVersion: String? {
-    apiService.backendVersion.readable?.description
-  }
+  private var backendVersion: BackendVersion { apiService.backendVersion }
 
   /// 目的目录匹配结果。同一路径可能对应多条目录配置，按「不同存储实例数」判断歧义，
   /// 与 Web 的 `ambiguousTargetStorage` 一致：多条配置指向同一实例时不算歧义。
@@ -994,7 +990,7 @@ class ReorganizeViewModel: ObservableObject {
 
   private func unavailableDirectoryTransferType(
     for form: ReorganizeForm,
-    backendVersion: String?,
+    backendVersion: BackendVersion,
     crossStorage: Bool
   ) -> String? {
     guard
@@ -1011,7 +1007,7 @@ class ReorganizeViewModel: ObservableObject {
 
   private func transferTypeGateMessage(
     for form: ReorganizeForm,
-    backendVersion: String?,
+    backendVersion: BackendVersion,
     crossStorage: Bool
   ) -> String? {
     let explicit = ReorganizeTransferCapability.normalizedTransferType(form.transfer_type)
@@ -1051,18 +1047,16 @@ class ReorganizeViewModel: ObservableObject {
   }
 
   /// 版本变为支持目录里的整理方式时，只补写仍为空的表单。不重跑 `updateForm`，以免覆盖刮削和目录开关。
-  private func reapplySupportedDirectoryTransferType(backendVersion: String?) {
-    let previous = didObserveBackendVersion ? observedBackendVersion : nil
-    let versionChanged = didObserveBackendVersion && previous != backendVersion
-    didObserveBackendVersion = true
+  private func reapplySupportedDirectoryTransferType(backendVersion: BackendVersion) {
+    let previous = observedBackendVersion
     observedBackendVersion = backendVersion
-    // 设置回调里 self.form 与 settings 都还是旧值，跨存储判断要用这次发布的新版本。
+    guard let previous, previous.readable != backendVersion.readable,
+      ReorganizeTransferCapability.normalizedTransferType(form.transfer_type).isEmpty
+    else { return }
     let crossStorage = crossStorageTransfer(
       targetPath: form.target_path, targetStorage: form.target_storage,
       backendVersion: backendVersion)
-    guard versionChanged,
-      ReorganizeTransferCapability.normalizedTransferType(form.transfer_type).isEmpty,
-      let directoryType = unavailableDirectoryTransferType(
+    guard let directoryType = unavailableDirectoryTransferType(
         for: form, backendVersion: previous, crossStorage: crossStorage),
       ReorganizeTransferCapability.allows(
         directoryType, backendVersion: backendVersion, crossStorage: crossStorage)
@@ -1073,7 +1067,7 @@ class ReorganizeViewModel: ObservableObject {
 
   private func syncTransferTypeGateFeedback(
     form: ReorganizeForm,
-    backendVersion: String?,
+    backendVersion: BackendVersion,
     crossStorage: Bool
   ) {
     let message = transferTypeGateMessage(

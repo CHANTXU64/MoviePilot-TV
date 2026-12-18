@@ -72,6 +72,8 @@ struct AccessPolicy {
 
   var canReadRules: Bool { ruleAccess == .available }
 
+  /// 403 是权限拒绝还是凭据失效，决定要不要恢复登录。v2 令牌失效也返回 403，误判成权限拒绝会让会话无法恢复，
+  /// 所以只认本轮确认的版本，不沿用同一凭据的读取范围；反过来误判只是多探测一次。
   var distinguishesForbidden: Bool { version.confirmedSupports("v3.0.0") }
 
   enum SearchSiteSource: String { case site, legacySite, unverifiedSite, rss, unavailable }
@@ -85,8 +87,8 @@ struct AccessPolicy {
   }
 
   func searchSiteRange(for sites: [Site]) -> SearchSiteScope.Range {
-    // SiteOption 仅含 id、name 和 is_active。既要有权限，也要能从本次响应确认
-    // 返回了完整配置。一次空结果无法证明所有站点都已删除。
+    // SiteOption 仅含 id、name 和 is_active。v3.3.5 起的精简列表无法确认完整配置，
+    // 因此一次空结果无法证明所有站点都已删除。更早的 /site/ 要求管理权限并返回完整配置，空列表表示没有站点。
     let hasConfiguration = sites.contains {
       $0.is_active?.value == false || $0.domain != nil || $0.url != nil
     }

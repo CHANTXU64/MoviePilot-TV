@@ -1191,8 +1191,7 @@ final class TopShelfManagerTests: XCTestCase {
     manager.start(refreshImmediately: false)
     XCTAssertFalse(manager.isAvailableForCurrentBackend)
 
-    // @Published 在 willSet 阶段发值，回调里 apiService.settings 还是旧值；
-    // 必须直接用新设置判断，否则 v2→v3 会提前返回，货架入口一直隐藏。
+    // APIService 的版本变化流必须先更新入口状态，不能等其他设置变更后才重算。
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
     XCTAssertTrue(manager.isAvailableForCurrentBackend)
 
@@ -1200,6 +1199,73 @@ final class TopShelfManagerTests: XCTestCase {
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
     XCTAssertFalse(manager.isAvailableForCurrentBackend)
     XCTAssertEqual(manager.status, .unavailable)
+  }
+
+  func testDowngradeWithdrawsPublishedShelfOnlyOnceAcrossVersionAndSettingsChanges() async throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let stub = SessionRefreshURLProtocol.stub
+    await stub.reset()
+    await stub.respond("/widget/context", status: 404)
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.1.9"}"#)
+    await stub.respond("/system/global/user", json: "{}")
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [SessionRefreshURLProtocol.self]
+    let keychain = TestKeychain()
+    keychain.canWrite = true
+    let session = SessionManager(
+      store: SessionStore(defaults: fixture.defaults, keychain: keychain), sessionConfiguration: configuration)
+    _ = try await session.login(username: "test-user", password: "password", serverURL: "https://session-refresh-tests.local")
+
+    var notifications = 0
+    let manager = TopShelfManager(
+      manager: session, store: fixture.store, defaults: fixture.defaults,
+      fetchSources: { [] },
+      fetchRecommendations: { _ in [self.media(id: 1, title: "已发布", poster: "https://images.local/1.jpg")] },
+      fetchDetail: { $0 },
+      fetchImage: { _ in TopShelfImageResource(data: TopShelfTestArtwork.data, fileExtension: "gif") },
+      storeToken: { _, _ in true }, notifyChange: { notifications += 1 })
+    manager.start(refreshImmediately: false)
+    await manager.refreshNow()
+    XCTAssertNotNil(try fixture.store.loadState()?.snapshot)
+    let before = notifications
+
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v2.15.6"}"#)
+    _ = try await session.current.fetchSettings()
+    XCTAssertFalse(manager.isAvailableForCurrentBackend)
+    XCTAssertEqual(manager.status, .unavailable)
+    XCTAssertEqual(try fixture.store.loadState(), .disabled(selection: manager.selection))
+    XCTAssertEqual(notifications, before + 1)
+
+    _ = try await session.current.fetchSettings()
+    XCTAssertEqual(notifications, before + 1, "仍是 v2 时不重复撤下同一批内容")
+  }
+
+  func testLegacyShelfRetriesFailedWithdrawalOnSettingsRefresh() throws {
+    let fixture = try ManagerFixture()
+    defer { fixture.cleanup() }
+    let service = makeService(userID: 862)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
+    let blocked = fixture.containerURL.appendingPathComponent("blocked")
+    try Data().write(to: blocked)
+    let store = TopShelfSharedStore(containerURL: fixture.containerURL, persistentDefaults: fixture.defaults) { data, url in
+      if FileManager.default.fileExists(atPath: blocked.path) { throw TestManagerError.imageFailed }
+      try data.write(to: url, options: .atomic)
+    }
+    var notifications = 0
+    let manager = TopShelfManager(
+      manager: service.fixtureManager, store: store, defaults: fixture.defaults,
+      notifyChange: { notifications += 1 })
+    manager.start(refreshImmediately: false)
+    XCTAssertEqual(manager.status, .failed("无法清除旧的顶层推荐"))
+    XCTAssertNil(try fixture.store.loadState())
+    XCTAssertEqual(notifications, 1)
+
+    try FileManager.default.removeItem(at: blocked)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
+    XCTAssertEqual(manager.status, .unavailable)
+    XCTAssertEqual(try fixture.store.loadState(), .disabled(selection: manager.selection))
+    XCTAssertEqual(notifications, 2)
   }
 
   func testSessionSwitchIgnoresPreviousBackendSettings() async throws {

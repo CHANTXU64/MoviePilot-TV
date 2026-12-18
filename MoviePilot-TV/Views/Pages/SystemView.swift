@@ -102,7 +102,7 @@ struct SystemView: View {
     canConfigureSubscriptions
       && EpisodeTrialAvailability.isAvailable(
         canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-        backendVersion: apiService.settings?.BACKEND_VERSION)
+        backendVersion: apiService.backendVersion)
   }
 
   private var selectedLogRecordBinding: Binding<LogRecord?> {
@@ -533,7 +533,7 @@ struct SystemView: View {
           .focused($focusedItem, equals: .preloadTMDBDetails)
 
           if DoubanDiscussionAvailability.supports(
-            backendVersion: apiService.settings?.BACKEND_VERSION)
+            backendVersion: apiService.backendVersion)
           {
             Toggle(
               "豆瓣短评与影评",
@@ -1417,10 +1417,14 @@ struct SystemView: View {
 
   private var playbackSummary: String {
     guard viewModel.backendSupportsInAppPlayback else {
-      return apiService.settings?.BACKEND_VERSION == nil
-        ? "未读取到后端版本" : "需要 \(InAppPlaybackAvailability.minimumBackendVersion)"
+      return playbackVersionRequirement.summary
     }
     return viewModel.inAppPlaybackEnabled ? "已开启" : "已关闭"
+  }
+
+  private var playbackVersionRequirement: (summary: String, detail: String) {
+    InAppPlaybackAvailability.versionRequirementText(
+      backendVersion: apiService.backendVersion, rawVersion: apiService.settings?.BACKEND_VERSION)
   }
 
   private func section<Content: View>(
@@ -1813,8 +1817,7 @@ struct SystemView: View {
       return ThirdPartyNotices.all.first { $0.id == id }?.details.first
     case (.playback, .inAppPlayback):
       guard viewModel.backendSupportsInAppPlayback else {
-        let version = apiService.settings?.BACKEND_VERSION ?? "未读取到"
-        return "当前 MoviePilot 版本（\(version)）不支持应用内播放，需要 \(InAppPlaybackAvailability.minimumBackendVersion) 及以上。升级后按一下这里重新检查，通过后就能在这里设置。"
+        return playbackVersionRequirement.detail + "按一下这里重新检查，通过后就能在这里设置。"
       }
       return "开启后，管理员可以在应用内直接播放 \(MediaServerAdapters.supportedNames) 中的电影和剧集，首页“最近添加”按下打开详情页（认不出是哪部作品的直接播放）；关闭后详情页和首页都不再提供应用内播放。"
     case (.playback, .upscalesFullHDVideo):

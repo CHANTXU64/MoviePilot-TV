@@ -428,7 +428,12 @@ class MediaDetailViewModel: ObservableObject {
     // 设置里的开关或后端版本变了都要重新判断播放入口。
     playbackAvailabilityObservation = Publishers.Merge(
       NotificationCenter.default.publisher(for: PlaybackPreferences.inAppPlaybackDidChangeNotification).map { _ in () },
-      apiService.$settings.map { $0?.BACKEND_VERSION }.removeDuplicates().dropFirst().map { _ in () }
+      apiService.backendVersionChanges
+        .prepend(apiService.backendVersion)
+        .map(\.readable)
+        .removeDuplicates()
+        .dropFirst()
+        .map { _ in () }
     )
     .receive(on: DispatchQueue.main)
     .sink { [weak self] in self?.inAppPlaybackAvailabilityDidChange() }
@@ -457,7 +462,7 @@ class MediaDetailViewModel: ObservableObject {
   /// 可以提供时补回入口。正在进行的上一次查询被取代。
   private func inAppPlaybackAvailabilityDidChange() {
     let isEnabled = InAppPlaybackAvailability.isEnabled(
-      backendVersion: apiService.settings?.BACKEND_VERSION, userEnabled: PlaybackPreferences.isInAppPlaybackEnabled)
+      backendVersion: apiService.backendVersion, userEnabled: PlaybackPreferences.isInAppPlaybackEnabled)
     if !isEnabled {
       episodePlayback = nil
       inAppPlaybackTarget = nil
@@ -508,7 +513,7 @@ class MediaDetailViewModel: ObservableObject {
         // 结果来自来源条目时不受短评开关影响；只有反向识别（IMDb / 名称识别）才看开关。
         guard
           DoubanDiscussionAvailability.supports(
-            backendVersion: apiService.settings?.BACKEND_VERSION),
+            backendVersion: apiService.backendVersion),
           let source = sourceBox.value,
           source.origin == .route || SystemViewModel.shouldShowDoubanCommentsInDetail
         else { throw CancellationError() }
@@ -555,7 +560,7 @@ class MediaDetailViewModel: ObservableObject {
         // 入口条件中途失效（后端版本掉回门槛下）时按「取消」处理，和短评/影评分页器一致。
         guard
           DoubanDiscussionAvailability.supports(
-            backendVersion: apiService.settings?.BACKEND_VERSION)
+            backendVersion: apiService.backendVersion)
         else { throw CancellationError() }
         // 设置关掉按「取消」处理：返回空数组会被分页器当成成功到达终页。
         // 固定条目来自来源时不看开关；来自反向识别时才看推荐开关。
@@ -952,7 +957,7 @@ class MediaDetailViewModel: ObservableObject {
       return .ready
     }
     guard DoubanDiscussionAvailability.canLoad(
-        mediaType: detail.type, backendVersion: apiService.settings?.BACKEND_VERSION),
+        mediaType: detail.type, backendVersion: apiService.backendVersion),
       SystemViewModel.shouldShowDoubanCommentsInDetail
         || SystemViewModel.shouldShowDoubanRecommendationsInDetail
     else { return .hidden }
@@ -1034,7 +1039,7 @@ class MediaDetailViewModel: ObservableObject {
   var canLoadDoubanDiscussion: Bool {
     DoubanDiscussionAvailability.canLoad(
       mediaType: detail.type,
-      backendVersion: apiService.settings?.BACKEND_VERSION
+      backendVersion: apiService.backendVersion
     )
   }
 
@@ -1888,7 +1893,7 @@ class MediaDetailViewModel: ObservableObject {
       || !InAppPlaybackAvailability.offers(
         mediaType: fullDetail.type,
         canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-        backendVersion: apiService.settings?.BACKEND_VERSION)
+        backendVersion: apiService.backendVersion)
     {
       endPlayButtonPlaceholder()
     }
@@ -2101,7 +2106,7 @@ class MediaDetailViewModel: ObservableObject {
     }
     let offersPlayback = InAppPlaybackAvailability.offers(
       mediaType: detail.type, canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-      backendVersion: apiService.settings?.BACKEND_VERSION)
+      backendVersion: apiService.backendVersion)
     let snapshot = apiService.sessionSnapshot()
     let itemRef: MediaServerItemRef?
     do {

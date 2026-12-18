@@ -290,6 +290,8 @@ final class AuthRecovery {
     let challenged = trigger == .challenge || trigger == .backgroundChallenge
     let retryUser = trigger == .retry && bearer.retry.map { $0 <= now } == true
     let probe = trigger.checksUser || challenged || retryUser || !service.hasVerifiedUser
+      // 登录资料缺少有效 `user_id` 时建不起账号分区，写入前仍会用默认 `.write` 核验。
+      // 这时可能没有待补核的项（`needsVerification` 为 false），仍须探测 `/user/current` 确认凭据没被拒。
       || (trigger == .write && (isIdle || blocked != nil || !service.needsVerification))
     if probe { try checkBudget(trigger) }
     if !probe, let pendingCheck { return try await pendingCheck.value() }

@@ -13,8 +13,8 @@ nonisolated enum MoviePilotV2Support {
   static let pairedIdentityMinimumVersion = MoviePilotVersion("v3.0.0")!
 
   /// 版本解析不出时按 v3 处理，避免旧会话误走 v2 形状。
-  static func isLegacy(backendVersion: String?) -> Bool {
-    guard let version = MoviePilotVersion(backendVersion) else { return false }
+  static func isLegacy(backendVersion: BackendVersion) -> Bool {
+    guard let version = backendVersion.readable else { return false }
     return version < pairedIdentityMinimumVersion
   }
 }

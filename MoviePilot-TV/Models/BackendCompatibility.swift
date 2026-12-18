@@ -102,7 +102,8 @@ nonisolated enum BackendVersion: Equatable, Sendable {
     BackendEndpoints.resolve(version: readable)
   }
 
-  /// 展示入口和选择读取协议时允许沿用上次确认的版本。
+  /// 入口展示、普通读取、表单预填和二次确认入口可以沿用上次确认的版本。实际写入前由 `MutationRequirement` 按 `confirmedSupports` 复核。
+  /// 破坏性副作用提示的极性相反，用 `BackendVersionGate.mayHaveSideEffect`。
   func supportsReading(_ minimum: String) -> Bool {
     readable?.isAtLeast(minimum) == true
   }
@@ -117,8 +118,8 @@ nonisolated enum BackendVersion: Equatable, Sendable {
 /// 起始版本登记在各自的使用处。已知缺陷版本门禁按缺陷区间判断，不走这里（见 `BackendCapability`）。
 nonisolated enum BackendVersionGate {
   /// 入口和普通读取只比较可用的版本号，包含待核实的历史值。缺失或无法解析时不开放。
-  static func isAvailableForReading(since minimum: String, backendVersion: String?) -> Bool {
-    MoviePilotVersion(backendVersion)?.isAtLeast(minimum) == true
+  static func isAvailableForReading(since minimum: String, version: BackendVersion) -> Bool {
+    version.supportsReading(minimum)
   }
 
   /// 需要本轮确认的能力不能用历史值开放，即使它能解析且达到最低版本。

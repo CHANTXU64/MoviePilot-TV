@@ -347,7 +347,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertNil(
       HomeViewModel.inAppPlaybackItemID(
         item, server: "Plex", playableServers: ["Plex"],
-        canRequestSuperUserEndpoints: true, backendVersion: "v3.2.6"),
+        canRequestSuperUserEndpoints: true, backendVersion: BackendVersion("v3.2.6")),
       "Plex 的 raw_id 不能进入播放线索")
 
     let snapshot = try XCTUnwrap(
@@ -367,7 +367,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertEqual(
       HomeViewModel.inAppPlaybackItemID(
         item, server: "Emby", playableServers: ["Emby"],
-        canRequestSuperUserEndpoints: true, backendVersion: "v3.2.6"),
+        canRequestSuperUserEndpoints: true, backendVersion: BackendVersion("v3.2.6")),
       "e1")
   }
 

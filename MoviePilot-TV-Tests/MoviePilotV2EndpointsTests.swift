@@ -10,14 +10,14 @@ final class MoviePilotV2EndpointsTests: XCTestCase {
   }
 
   func testLegacySupportOnlyCoversParsedBackendsBelowV3() {
-    XCTAssertTrue(MoviePilotV2Support.isLegacy(backendVersion: "v2.15.6"))
-    XCTAssertTrue(MoviePilotV2Support.isLegacy(backendVersion: " v2.14.0 "))
-    XCTAssertFalse(MoviePilotV2Support.isLegacy(backendVersion: "v3.0.0"))
-    XCTAssertFalse(MoviePilotV2Support.isLegacy(backendVersion: "v3.2.9"))
+    XCTAssertTrue(MoviePilotV2Support.isLegacy(backendVersion: BackendVersion("v2.15.6")))
+    XCTAssertTrue(MoviePilotV2Support.isLegacy(backendVersion: BackendVersion(" v2.14.0 ")))
+    XCTAssertFalse(MoviePilotV2Support.isLegacy(backendVersion: BackendVersion("v3.0.0")))
+    XCTAssertFalse(MoviePilotV2Support.isLegacy(backendVersion: BackendVersion("v3.2.9")))
     // 读不出版本或无法解析时保持 v3，不能让旧会话误走 v2 形状。
-    XCTAssertFalse(MoviePilotV2Support.isLegacy(backendVersion: nil))
-    XCTAssertFalse(MoviePilotV2Support.isLegacy(backendVersion: "未知"))
-    XCTAssertFalse(MoviePilotV2Support.isLegacy(backendVersion: "v3.0.0-beta"))
+    XCTAssertFalse(MoviePilotV2Support.isLegacy(backendVersion: BackendVersion(nil)))
+    XCTAssertFalse(MoviePilotV2Support.isLegacy(backendVersion: BackendVersion("未知")))
+    XCTAssertFalse(MoviePilotV2Support.isLegacy(backendVersion: BackendVersion("v3.0.0-beta")))
   }
 
   func testResolveSelectsImplementationByParsedVersion() {

@@ -286,8 +286,8 @@ nonisolated enum MediaServerImageThumbnail {
   /// 后端 `maxWidth` 的校验区间上限。
   static let maximumWidth = 2048
 
-  static func supports(backendVersion: String?) -> Bool {
-    BackendVersionGate.isAvailableForReading(since: minimumBackendVersion, backendVersion: backendVersion)
+  static func supports(backendVersion: BackendVersion) -> Bool {
+    BackendVersionGate.isAvailableForReading(since: minimumBackendVersion, version: backendVersion)
   }
 }
 
@@ -303,6 +303,7 @@ class APIService: ObservableObject {
       guard changed || oldValue.ownership.credentialRejected == true else { return }
       // 先让受影响的缓存失效，再通知页面重读。版本号相同但确认状态变化也可能改变权限范围。
       if changed {
+        mediaServerThumbnailSupported = MediaServerImageThumbnail.supports(backendVersion: backendVersion)
         let old = AccessPolicy(user: oldValue.currentUser, version: oldValue.backendVersion)
         activeSessionScope?.backendChanged(from: oldValue.backendVersion, to: backendVersion,
           siteSourceChanged: old.searchSiteSource != accessPolicy.searchSiteSource)
@@ -313,7 +314,11 @@ class APIService: ObservableObject {
   }
   var backendVersion: BackendVersion { session.backendVersion }
   private let versionChanges = PassthroughSubject<BackendVersion, Never>()
+  /// 会话版本变化时发出，包括版本号不变、只从待核实变为已确认。凭据被拒时先暂缓：
+  /// 重登成功后发出新状态；重登失败而版本已变时，也会发出一次当前版本。
+  /// 只关心版本号的订阅方要按 `readable` 去重。
   var backendVersionChanges: AnyPublisher<BackendVersion, Never> { versionChanges.eraseToAnyPublisher() }
+  /// 规则读取权变化时发出，不含当前值。变为 `.pendingVersion` 表示当前凭据还没核实版本，不能沿用之前读到的规则。
   var ruleAccessChanges: AnyPublisher<AccessPolicy.RuleAccess, Never> {
     backendVersionChanges.compactMap { [weak self] _ in self?.accessPolicy.ruleAccess }
       .prepend(accessPolicy.ruleAccess).removeDuplicates().dropFirst().eraseToAnyPublisher()
@@ -417,12 +422,10 @@ class APIService: ObservableObject {
         }
         self.useImageCache = false
       }
-      mediaServerThumbnailSupported = MediaServerImageThumbnail.supports(
-        backendVersion: settings?.BACKEND_VERSION)
     }
   }
   @Published var useImageCache: Bool = false
-  /// 图片 slot key 每次配置都会读门禁结果，随 settings 算一次，不在那里重复解析版本字符串。
+  /// 图片 slot key 每次配置都会读门禁结果。初始化和会话版本变化时各算一次，不在 slot key 里重复判断版本。
   private var mediaServerThumbnailSupported = false
   var backendEndpoints: any BackendEndpointBuilding { backendVersion.endpoints }
 
@@ -514,9 +517,9 @@ class APIService: ObservableObject {
     runtime = APIServiceSessionRuntime(
       identifier: state.imageNamespace, baseURL: state.baseURL, configuration: self.sessionConfiguration)
     runtime.imageDownloader.service = self
+    mediaServerThumbnailSupported = MediaServerImageThumbnail.supports(backendVersion: state.backendVersion)
     if case .provisional(let version, _) = state.backendVersion {
       settings = GlobalSettings(BACKEND_VERSION: version.description)
-      mediaServerThumbnailSupported = MediaServerImageThumbnail.supports(backendVersion: version.description)
     }
     if state.ownership.credentialRejected == true {
       runtime.cookieVault.revoke()

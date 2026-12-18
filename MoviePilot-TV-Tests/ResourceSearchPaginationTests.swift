@@ -35,10 +35,10 @@ final class ResourceSearchPaginationTests: XCTestCase {
 
   func testVersionGateIncludesHotfixBoundaryAndFutureStableVersions() {
     for version in ["v3.1.2-1", "v3.1.2-2", "v3.1.3", "v4.0.0"] {
-      XCTAssertTrue(ResourceSearchQuery.supportsPaging(backendVersion: version))
+      XCTAssertTrue(ResourceSearchQuery.supportsPaging(backendVersion: BackendVersion(version)))
     }
     for version: String? in [nil, "unknown", "v3.1.2", "v3.1.1", "v3.1.2-beta"] {
-      XCTAssertFalse(ResourceSearchQuery.supportsPaging(backendVersion: version))
+      XCTAssertFalse(ResourceSearchQuery.supportsPaging(backendVersion: BackendVersion(version)))
     }
   }
 

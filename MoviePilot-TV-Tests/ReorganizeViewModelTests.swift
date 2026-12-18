@@ -337,20 +337,20 @@ final class ReorganizeViewModelTests: XCTestCase {
   }
 
   func testReflinkTransferTypeRequiresBackendV319() {
-    XCTAssertFalse(ReorganizeTransferCapability.supportsReflink(backendVersion: nil))
-    XCTAssertFalse(ReorganizeTransferCapability.supportsReflink(backendVersion: ""))
-    XCTAssertFalse(ReorganizeTransferCapability.supportsReflink(backendVersion: "unknown"))
-    XCTAssertFalse(ReorganizeTransferCapability.supportsReflink(backendVersion: "v3.1"))
-    XCTAssertFalse(ReorganizeTransferCapability.supportsReflink(backendVersion: "v3.1.9.1"))
-    XCTAssertFalse(ReorganizeTransferCapability.supportsReflink(backendVersion: "v3.1.9-0"))
-    XCTAssertFalse(ReorganizeTransferCapability.supportsReflink(backendVersion: "v3.1.9-beta"))
-    XCTAssertFalse(ReorganizeTransferCapability.supportsReflink(backendVersion: "v3.1.7"))
-    XCTAssertFalse(ReorganizeTransferCapability.supportsReflink(backendVersion: "v3.1.8"))
-    XCTAssertTrue(ReorganizeTransferCapability.supportsReflink(backendVersion: "v3.1.9"))
-    XCTAssertTrue(ReorganizeTransferCapability.supportsReflink(backendVersion: "3.1.9"))
-    XCTAssertTrue(ReorganizeTransferCapability.supportsReflink(backendVersion: "v3.1.9-1"))
-    XCTAssertTrue(ReorganizeTransferCapability.supportsReflink(backendVersion: "v3.1.10"))
-    XCTAssertTrue(ReorganizeTransferCapability.supportsReflink(backendVersion: "v4.0.0"))
+    XCTAssertFalse(ReorganizeTransferCapability.supportsReflink(backendVersion: BackendVersion(nil)))
+    XCTAssertFalse(ReorganizeTransferCapability.supportsReflink(backendVersion: BackendVersion("")))
+    XCTAssertFalse(ReorganizeTransferCapability.supportsReflink(backendVersion: BackendVersion("unknown")))
+    XCTAssertFalse(ReorganizeTransferCapability.supportsReflink(backendVersion: BackendVersion("v3.1")))
+    XCTAssertFalse(ReorganizeTransferCapability.supportsReflink(backendVersion: BackendVersion("v3.1.9.1")))
+    XCTAssertFalse(ReorganizeTransferCapability.supportsReflink(backendVersion: BackendVersion("v3.1.9-0")))
+    XCTAssertFalse(ReorganizeTransferCapability.supportsReflink(backendVersion: BackendVersion("v3.1.9-beta")))
+    XCTAssertFalse(ReorganizeTransferCapability.supportsReflink(backendVersion: BackendVersion("v3.1.7")))
+    XCTAssertFalse(ReorganizeTransferCapability.supportsReflink(backendVersion: BackendVersion("v3.1.8")))
+    XCTAssertTrue(ReorganizeTransferCapability.supportsReflink(backendVersion: BackendVersion("v3.1.9")))
+    XCTAssertTrue(ReorganizeTransferCapability.supportsReflink(backendVersion: BackendVersion("3.1.9")))
+    XCTAssertTrue(ReorganizeTransferCapability.supportsReflink(backendVersion: BackendVersion("v3.1.9-1")))
+    XCTAssertTrue(ReorganizeTransferCapability.supportsReflink(backendVersion: BackendVersion("v3.1.10")))
+    XCTAssertTrue(ReorganizeTransferCapability.supportsReflink(backendVersion: BackendVersion("v4.0.0")))
   }
 
   func testTransferTypesFollowBackendVersion() {
@@ -365,17 +365,17 @@ final class ReorganizeViewModelTests: XCTestCase {
 
   func testCrossStorageTransferExcludesLinkTypes() {
     XCTAssertEqual(
-      ReorganizeTransferCapability.availableTransferTypes(backendVersion: "v3.3.0"),
+      ReorganizeTransferCapability.availableTransferTypes(backendVersion: BackendVersion("v3.3.0")),
       ["", "copy", "move", "link", "softlink", "reflink"])
     XCTAssertEqual(
       ReorganizeTransferCapability.availableTransferTypes(
-        backendVersion: "v3.3.0", crossStorage: true),
+        backendVersion: BackendVersion("v3.3.0"), crossStorage: true),
       ["", "copy", "move"])
     XCTAssertFalse(
       ReorganizeTransferCapability.allows(
-        "softlink", backendVersion: "v3.3.0", crossStorage: true))
+        "softlink", backendVersion: BackendVersion("v3.3.0"), crossStorage: true))
     XCTAssertTrue(
-      ReorganizeTransferCapability.allows("copy", backendVersion: "v3.3.0", crossStorage: true))
+      ReorganizeTransferCapability.allows("copy", backendVersion: BackendVersion("v3.3.0"), crossStorage: true))
   }
 
   func testTargetStorageOptionsUseInstanceReference() {

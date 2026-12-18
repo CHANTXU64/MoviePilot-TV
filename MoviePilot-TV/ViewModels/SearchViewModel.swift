@@ -562,7 +562,7 @@ class SearchViewModel: ObservableObject {
     case .resource:
       // 资源搜索：查询站点种子信息
       let sitesStr = siteFilter.sitesString(for: .resource)
-      if ResourceSearchQuery.supportsPaging(backendVersion: apiService.settings?.BACKEND_VERSION) {
+      if ResourceSearchQuery.supportsPaging(backendVersion: apiService.backendVersion) {
         let search = ResourceSearchSession(
           query: ResourceSearchQuery(keyword: searchQuery, sites: sitesStr), apiService: apiService)
         pagedSearch = search

@@ -454,7 +454,7 @@ enum TVAPIContractCatalog {
       ),
     ]
     // 登录时归属和版本并行探测，旧版后端缺少该接口是预期行为。
-    if BackendVersionGate.isAvailableForReading(since: "v3.2.0", backendVersion: backendVersion) {
+    if BackendVersionGate.isAvailableForReading(since: "v3.2.0", version: BackendVersion(backendVersion)) {
       operations.append(
         TVAPIOperationBuilder.get(
           "/widget/context",
@@ -636,7 +636,7 @@ enum TVAPIContractCatalog {
   }
 
   private static func mediaMappingOperations(backendVersion: String?) -> [TVAPIOperation] {
-    guard BackendVersionGate.isAvailableForReading(since: "v3.2.7", backendVersion: backendVersion) else {
+    guard BackendVersionGate.isAvailableForReading(since: "v3.2.7", version: BackendVersion(backendVersion)) else {
       return []
     }
     let mappingResponse = [
@@ -661,7 +661,7 @@ enum TVAPIContractCatalog {
         notes: ">= v3.2.7；非 TMDB 来源到 TMDB 的共享映射，未命中返回 data: null"
       )
     ]
-    if BackendVersionGate.isAvailableForReading(since: "v3.2.9", backendVersion: backendVersion) {
+    if BackendVersionGate.isAvailableForReading(since: "v3.2.9", version: BackendVersion(backendVersion)) {
       operations.append(
         TVAPIOperationBuilder.mutation(
           "POST",
@@ -682,7 +682,7 @@ enum TVAPIContractCatalog {
   }
 
   private static func discoverOperations(backendVersion: String?) -> [TVAPIOperation] {
-    let supportsDoubanDiscussion = DoubanDiscussionAvailability.supports(backendVersion: backendVersion)
+    let supportsDoubanDiscussion = DoubanDiscussionAvailability.supports(backendVersion: BackendVersion(backendVersion))
     let page = [TVAPIParam.query("page", type: .integer)]
     let discoverPaths = [
       "/discover/tmdb_movies",
@@ -968,7 +968,7 @@ enum TVAPIContractCatalog {
     ]
     var addDependedResponse: [TVAPIField] = []
     // 未识别资源确认只在 v3.0.0 起成立；v2.15.6 没有这两个字段，契约不能无条件要求。
-    if BackendVersionGate.isAvailableForReading(since: "v3.0.0", backendVersion: backendVersion) {
+    if BackendVersionGate.isAvailableForReading(since: "v3.0.0", version: BackendVersion(backendVersion)) {
       addBody.append(TVAPIFields.field("allow_unrecognized", .boolean))
       addDependedResponse.append(TVAPIFields.field("requires_confirmation", .boolean))
     }

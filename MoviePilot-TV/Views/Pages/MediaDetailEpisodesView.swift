@@ -996,7 +996,7 @@ private struct EpisodeBrowser: View {
     // 账号和版本的限制先说：换哪一集都一样，用户要知道缺的是什么。
     let accountReason = EpisodeTrialAvailability.unavailableReason(
       canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-      backendVersion: apiService.settings?.BACKEND_VERSION)
+      backendVersion: apiService.backendVersion)
     var block: EpisodeTrialBlock? = .unsupported(accountReason ?? EpisodeTrialAvailability.missingIdentityMessage)
     if let key = trialKey(for: episode) {
       let seasonKey = EpisodeTrialRequest.seasonKey(

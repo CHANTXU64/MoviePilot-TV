@@ -9,19 +9,19 @@ final class DoubanDiscussionAvailabilityTests: XCTestCase {
   /// 入口是「新行为版本限制」：接口本身自 v3.1.7 已有，TV 从 v3.2.1 起才展示，
   /// 更低版本、缺失版本、无法解析的版本都必须隐藏且不发请求。
   func testVersionGateStartsAtBackend321() {
-    XCTAssertFalse(DoubanDiscussionAvailability.supports(backendVersion: nil))
-    XCTAssertFalse(DoubanDiscussionAvailability.supports(backendVersion: ""))
-    XCTAssertFalse(DoubanDiscussionAvailability.supports(backendVersion: "   "))
-    XCTAssertFalse(DoubanDiscussionAvailability.supports(backendVersion: "unknown"))
-    XCTAssertFalse(DoubanDiscussionAvailability.supports(backendVersion: "v3.1.7"))
-    XCTAssertFalse(DoubanDiscussionAvailability.supports(backendVersion: "v3.2.0"))
-    XCTAssertTrue(DoubanDiscussionAvailability.supports(backendVersion: "v3.2.1"))
+    XCTAssertFalse(DoubanDiscussionAvailability.supports(backendVersion: BackendVersion(nil)))
+    XCTAssertFalse(DoubanDiscussionAvailability.supports(backendVersion: BackendVersion("")))
+    XCTAssertFalse(DoubanDiscussionAvailability.supports(backendVersion: BackendVersion("   ")))
+    XCTAssertFalse(DoubanDiscussionAvailability.supports(backendVersion: BackendVersion("unknown")))
+    XCTAssertFalse(DoubanDiscussionAvailability.supports(backendVersion: BackendVersion("v3.1.7")))
+    XCTAssertFalse(DoubanDiscussionAvailability.supports(backendVersion: BackendVersion("v3.2.0")))
+    XCTAssertTrue(DoubanDiscussionAvailability.supports(backendVersion: BackendVersion("v3.2.1")))
     // 热修版本号高于同 patch 的正式版本，仍属于支持范围。
-    XCTAssertTrue(DoubanDiscussionAvailability.supports(backendVersion: "v3.2.1-1"))
-    XCTAssertTrue(DoubanDiscussionAvailability.supports(backendVersion: "v3.2.2"))
-    XCTAssertTrue(DoubanDiscussionAvailability.supports(backendVersion: "v3.2.3"))
-    XCTAssertTrue(DoubanDiscussionAvailability.supports(backendVersion: "v3.3.0"))
-    XCTAssertTrue(DoubanDiscussionAvailability.supports(backendVersion: "v4.0.0"))
+    XCTAssertTrue(DoubanDiscussionAvailability.supports(backendVersion: BackendVersion("v3.2.1-1")))
+    XCTAssertTrue(DoubanDiscussionAvailability.supports(backendVersion: BackendVersion("v3.2.2")))
+    XCTAssertTrue(DoubanDiscussionAvailability.supports(backendVersion: BackendVersion("v3.2.3")))
+    XCTAssertTrue(DoubanDiscussionAvailability.supports(backendVersion: BackendVersion("v3.3.0")))
+    XCTAssertTrue(DoubanDiscussionAvailability.supports(backendVersion: BackendVersion("v4.0.0")))
   }
 
   // MARK: - 入口条件
@@ -29,13 +29,13 @@ final class DoubanDiscussionAvailabilityTests: XCTestCase {
   /// 区块入口只看后端版本和媒体类型：豆瓣 ID 由详情页解析（详情自带 → IMDb 直查 → 名称识别），
   /// 这里不再要求详情自带豆瓣 ID；音乐、合集等类型后端无法解析媒体类型，不能进。
   func testCanLoadRequiresSupportedVersionAndMediaType() {
-    XCTAssertTrue(DoubanDiscussionAvailability.canLoad(mediaType: "电影", backendVersion: "v3.2.1"))
-    XCTAssertTrue(DoubanDiscussionAvailability.canLoad(mediaType: "电视剧", backendVersion: "v3.3.0"))
-    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: "电影", backendVersion: "v3.2.0"))
-    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: "电影", backendVersion: nil))
-    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: "音乐", backendVersion: "v3.2.1"))
-    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: "合集", backendVersion: "v3.2.1"))
-    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: nil, backendVersion: "v3.2.1"))
+    XCTAssertTrue(DoubanDiscussionAvailability.canLoad(mediaType: "电影", backendVersion: BackendVersion("v3.2.1")))
+    XCTAssertTrue(DoubanDiscussionAvailability.canLoad(mediaType: "电视剧", backendVersion: BackendVersion("v3.3.0")))
+    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: "电影", backendVersion: BackendVersion("v3.2.0")))
+    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: "电影", backendVersion: BackendVersion(nil)))
+    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: "音乐", backendVersion: BackendVersion("v3.2.1")))
+    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: "合集", backendVersion: BackendVersion("v3.2.1")))
+    XCTAssertFalse(DoubanDiscussionAvailability.canLoad(mediaType: nil, backendVersion: BackendVersion("v3.2.1")))
   }
 
   /// 豆瓣 ID 与媒体类型的规范化：空白和 "0" 按缺失处理，只认电影/电视剧。

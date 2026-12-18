@@ -383,7 +383,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     guard let apiService else { return false }
     return InAppPlaybackAvailability.isEnabledForSession(
       canRequestSuperUserEndpoints: apiService.canRequestSuperUserEndpoints,
-      backendVersion: apiService.settings?.BACKEND_VERSION,
+      backendVersion: apiService.backendVersion,
       userEnabled: isEnabledInSettings()
     )
   }
@@ -430,7 +430,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       fail(PlaybackError.notAllowed)
       return
     }
-    guard InAppPlaybackAvailability.supports(backendVersion: apiService.settings?.BACKEND_VERSION) else {
+    guard InAppPlaybackAvailability.supports(backendVersion: apiService.backendVersion) else {
       fail(PlaybackError.backendTooOld)
       return
     }

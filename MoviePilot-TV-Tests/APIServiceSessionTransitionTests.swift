@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 
 @testable import MoviePilot_TV
@@ -1637,6 +1638,140 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(paths.filter { $0 == "/api/v1/system/env" }.count, 1)
     XCTAssertFalse(paths.contains("/api/v1/system/global"))
     XCTAssertEqual(service.currentUser?.user_id, 2)
+  }
+
+  func testLoginRequestDoesNotReuseExistingAuthorizationOrCookie() async throws {
+    let stub = SessionRefreshURLProtocol.stub
+    await stub.reset()
+    await stub.setResourceCookie("resource_cookie=account-a")
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#)
+    await stub.respond("/system/global", json: #"{"success":true,"data":{"BACKEND_VERSION":"v3.3.5"}}"#)
+    let manager = makeProductionSessionManager()
+    let server = "https://session-refresh-tests.local"
+
+    _ = try await manager.login(username: "account-a", password: "password", serverURL: server)
+    XCTAssertEqual(manager.current.token, "fresh-token")
+    XCTAssertEqual(manager.current.sessionCookies.map(\.value), ["account-a"])
+
+    await stub.respond(
+      "/login/access-token",
+      json: #"{"access_token":"account-b-token","token_type":"bearer","user_id":2,"user_name":"account-b","super_user":false,"permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#,
+      headers: ["Set-Cookie": "resource_cookie=account-b; Path=/api/v1; HttpOnly"]
+    )
+    _ = try await manager.login(username: "account-b", password: "password", serverURL: server)
+    XCTAssertEqual(manager.current.token, "account-b-token")
+    XCTAssertEqual(manager.current.sessionCookies.map(\.value), ["account-b"])
+
+    let loginPath = "/api/v1/login/access-token"
+    let authorization = await stub.header(named: "Authorization", forPath: loginPath)
+    let cookie = await stub.header(named: "Cookie", forPath: loginPath)
+    XCTAssertNil(authorization)
+    XCTAssertNil(cookie)
+    let loginRequests = await stub.requestPaths().filter { $0 == loginPath }
+    XCTAssertEqual(loginRequests.count, 2)
+  }
+
+  func testNewAccountOnSameServerDoesNotInheritPreviousConfirmedVersion() async throws {
+    let stub = SessionRefreshURLProtocol.stub
+    await stub.reset()
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#)
+    await stub.respond("/system/global", json: #"{"success":true,"data":{"BACKEND_VERSION":"v3.3.5"}}"#)
+    await stub.respond(
+      "/login/access-token",
+      json: #"{"access_token":"account-a-token","token_type":"bearer","user_id":1,"user_name":"account-a","super_user":false,"permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#
+    )
+    let manager = makeProductionSessionManager()
+    let server = "https://session-refresh-tests.local"
+
+    _ = try await manager.login(username: "account-a", password: "password", serverURL: server)
+    let previous = manager.current
+    XCTAssertEqual(previous.backendVersion, BackendVersion("v3.3.5"))
+
+    await stub.respond(
+      "/login/access-token",
+      json: #"{"access_token":"account-b-token","token_type":"bearer","user_id":2,"user_name":"account-b","super_user":false,"permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#
+    )
+    await stub.respond("/system/global", status: 500)
+    _ = try await manager.login(username: "account-b", password: "password", serverURL: server)
+
+    XCTAssertFalse(manager.current === previous)
+    XCTAssertFalse(previous.isValid)
+    XCTAssertEqual(manager.current.currentUser?.user_id, 2)
+    XCTAssertEqual(manager.current.backendVersion, .unknown)
+  }
+
+  func testUnknownVersion403TokenFailureReloginsAndReplaysReadOnce() async throws {
+    let stub = SessionRefreshURLProtocol.stub
+    await stub.reset()
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#)
+    await stub.respond("/system/global", json: #"{"success":true,"data":{}}"#)
+    await stub.respond(
+      "/login/access-token",
+      json: #"{"access_token":"expired-token","token_type":"bearer","user_id":1,"user_name":"account-a","super_user":false,"permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#
+    )
+    let manager = makeProductionSessionManager()
+    let server = "https://session-refresh-tests.local"
+
+    _ = try await manager.login(username: "account-a", password: "password", serverURL: server)
+    XCTAssertEqual(manager.current.backendVersion, .unknown)
+    await stub.setUnauthorizedPath("/api/v1/dashboard/storage", statusCode: 403)
+    await stub.setCurrentUserFailure(statusCode: 403, json: #"{"detail":"token校验不通过"}"#)
+    await stub.respond(
+      "/login/access-token",
+      json: #"{"access_token":"fresh-token","token_type":"bearer","user_id":1,"user_name":"account-a","super_user":false,"permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#
+    )
+
+    let storage = try await manager.current.fetchStorage()
+
+    XCTAssertEqual(storage.used_storage, 40)
+    XCTAssertEqual(manager.current.token, "fresh-token")
+    let paths = await stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/dashboard/storage" }.count, 2)
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 2)
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1)
+  }
+
+  func testPlaybackGateUsesPublishedSessionVersionBeforeSettingsCatchUp() async throws {
+    let stub = SessionRefreshURLProtocol.stub
+    await stub.reset()
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#)
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.2.5"}"#)
+    await stub.respond("/system/global/user", json: "{}")
+    let manager = makeProductionSessionManager()
+    _ = try await manager.login(username: "test-user", password: "password", serverURL: "https://session-refresh-tests.local")
+    let api = manager.current
+    let model = SystemViewModel(apiService: api)
+    XCTAssertFalse(model.backendSupportsInAppPlayback)
+
+    // 在同一次基础设置提交中，版本流先同步发出，随后才发布 settings。
+    var previousSettings: [String?] = []
+    var availability: [Bool] = []
+    let observation = api.backendVersionChanges.sink { _ in
+      previousSettings.append(api.settings?.BACKEND_VERSION)
+      availability.append(model.backendSupportsInAppPlayback)
+    }
+    defer { observation.cancel() }
+    for version in ["v3.2.6", "v3.2.5"] {
+      await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"\#(version)"}"#)
+      _ = try await api.fetchSettings()
+      XCTAssertEqual(api.settings?.BACKEND_VERSION, version)
+    }
+    XCTAssertEqual(previousSettings, ["v3.2.5", "v3.2.6"])
+    XCTAssertEqual(availability, [true, false])
+  }
+
+  private func makeProductionSessionManager() -> SessionManager {
+    let suite = "APIServiceSessionTransitionTests.\(UUID().uuidString)"
+    addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+    let defaults = UserDefaults(suiteName: suite)!
+    let keychain = TestKeychain()
+    keychain.canWrite = true
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [SessionRefreshURLProtocol.self]
+    return SessionManager(
+      store: SessionStore(defaults: defaults, keychain: keychain),
+      sessionConfiguration: configuration
+    )
   }
 
 }

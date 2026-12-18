@@ -75,7 +75,7 @@ class ResourceResultViewModel: ObservableObject {
     hasSearched = true
     let isMediaSearch = isResourceMediaSearchKeyword(keyword)
     // 音乐媒体搜索仍返回旧 SSE 协议，不包含手动分页的来源事实。
-    if ResourceSearchQuery.supportsPaging(backendVersion: apiService.settings?.BACKEND_VERSION),
+    if ResourceSearchQuery.supportsPaging(backendVersion: apiService.backendVersion),
       !(isMediaSearch && type == "音乐")
     {
       let search = ResourceSearchSession(query: ResourceSearchQuery(

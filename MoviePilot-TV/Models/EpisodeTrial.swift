@@ -11,12 +11,12 @@ nonisolated enum EpisodeTrialAvailability {
   /// 版本号无法区分这两种构建，入口仅向可解析的 v3.2.10 及以上版本开放。
   static let minimumBackendVersion = "v3.2.10"
 
-  static func supports(backendVersion: String?) -> Bool {
-    BackendVersionGate.isAvailableForReading(since: minimumBackendVersion, backendVersion: backendVersion)
+  static func supports(backendVersion: BackendVersion) -> Bool {
+    BackendVersionGate.isAvailableForReading(since: minimumBackendVersion, version: backendVersion)
   }
 
   /// 试看要读写所有人的订阅、下载器和整理记录，只对管理员开放。
-  static func isAvailable(canRequestSuperUserEndpoints: Bool, backendVersion: String?) -> Bool {
+  static func isAvailable(canRequestSuperUserEndpoints: Bool, backendVersion: BackendVersion) -> Bool {
     canRequestSuperUserEndpoints && supports(backendVersion: backendVersion)
   }
 
@@ -25,7 +25,7 @@ nonisolated enum EpisodeTrialAvailability {
   }
 
   /// 当前账号、服务器为什么用不了试看，写给用户看；能用时为 nil。
-  static func unavailableReason(canRequestSuperUserEndpoints: Bool, backendVersion: String?) -> String? {
+  static func unavailableReason(canRequestSuperUserEndpoints: Bool, backendVersion: BackendVersion) -> String? {
     switch (canRequestSuperUserEndpoints, supports(backendVersion: backendVersion)) {
     case (true, true): nil
     case (false, true): "试看需要管理员账号"
