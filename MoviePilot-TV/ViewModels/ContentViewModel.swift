@@ -77,6 +77,8 @@ class ContentViewModel: ObservableObject {
   static let topShelfOpeningTimeout: Duration = .milliseconds(2500)
   /// 场景是否激活，由 `ContentView` 同步。未激活时目标页呈现不了、也拿不到焦点，硬超时不能计时。
   private var isSceneActive = false
+  /// 交接推进口的日志去重：轮询每帧都会走到这里，同一入口的同一状态只记一次。
+  private var lastTopShelfHandoffLog: (routeID: UUID, message: String)?
 
   init(
     manager: SessionManager,
@@ -260,6 +262,9 @@ class ContentViewModel: ObservableObject {
   /// （见 `handleTopShelfURL`），走不到这里。
   func prepareTopShelfRoute(_ route: PendingTopShelfRoute) {
     guard disposition(for: route) != .discard, topShelfRoute?.id != route.id else { return }
+    Logger.debug(
+      "[TopShelf] 接收外部入口：目标 Tab \(route.targetTab)，来源 \(route.payload.entryOrigin.rawValue)，"
+        + "启动准备中 \(isPreparingStartupSession)")
     topShelfRoute = route
     isOpeningTopShelf = true
     startTopShelfOpeningWatchdog()
@@ -395,6 +400,7 @@ class ContentViewModel: ObservableObject {
     topShelfOpeningWatchdog = nil
     deferredRehandoffRoute = nil
     isOpeningTopShelf = false
+    lastTopShelfHandoffLog = nil
     // 超时兜底结束时 Tab 可能还被回写着（见 `topShelfTabSelectionDidChange`），再校正一次；
     // 入口被子页面覆盖时用户已经自己往下走了，不能再把 Tab 拉回来。
     if navigation(for: route.targetTab).topEntryID == route.id {
@@ -446,6 +452,7 @@ class ContentViewModel: ObservableObject {
     topShelfOpeningWatchdog?.cancel()
     topShelfOpeningWatchdog = nil
     deferredRehandoffRoute = nil
+    lastTopShelfHandoffLog = nil
     reportStaleTopShelf(rejection)
   }
 
@@ -490,8 +497,12 @@ class ContentViewModel: ObservableObject {
     guard isOpeningTopShelf, let route = topShelfRoute else { return }
     let navigation = navigation(for: route.targetTab)
     guard !navigation.containsEntry(id: route.id) else {
+      let coveredByChildPage = isTopShelfHandoffCoveredByChildPage(route)
+      logTopShelfHandoff(
+        route.id,
+        coveredByChildPage ? "入口被子页面覆盖，交接完成" : "入口已在栈顶，等待目标页呈现")
       // 入口还在栈里但已经被子页面覆盖：交接已经完成，不能一直等 `didPresent`。
-      if isTopShelfHandoffCoveredByChildPage(route) { finishTopShelfOpening(id: route.id) }
+      if coveredByChildPage { finishTopShelfOpening(id: route.id) }
       return
     }
     // 订阅/Fork 这类贵弹窗：和深链入口同一条规则，直接放弃，不打断用户正在做的工作。
@@ -500,8 +511,20 @@ class ContentViewModel: ObservableObject {
       return
     }
     // 安全弹窗或转场中：挂起，等呈现就绪回调再推进，不能往转场里塞详情。
-    if PresentationReadyAction.isModalPresenting { return }
+    if let modal = PresentationReadyAction.firstPresentedModal() {
+      logTopShelfHandoff(route.id, "等待弹窗关闭后再入栈：\(PresentationReadyAction.describing(modal))")
+      return
+    }
+    // 阻塞已经解除：同一入口下次再被挡住时要重新记录，不能被上一次的去重吞掉。
+    lastTopShelfHandoffLog = nil
     _ = acceptTopShelfRoute(route)
+  }
+
+  /// 交接推进每帧都会执行，重复的同一状态不重复记日志。
+  private func logTopShelfHandoff(_ routeID: UUID, _ message: String) {
+    if let last = lastTopShelfHandoffLog, last.routeID == routeID, last.message == message { return }
+    lastTopShelfHandoffLog = (routeID, message)
+    Logger.debug("[TopShelf] 交接：\(message)")
   }
 
   /// 贵弹窗正在呈现、且还有挂起未入栈的入口：这种交接必须放弃，
@@ -540,6 +563,7 @@ class ContentViewModel: ObservableObject {
     deferredRehandoffRoute = nil
     topShelfRoute = nil
     isOpeningTopShelf = false
+    lastTopShelfHandoffLog = nil
   }
 
   var visibleTabs: [Tab] {
