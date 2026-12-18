@@ -57,8 +57,8 @@ extension APIService {
     .init(snapshot: sessionSnapshot(), verifiedCredential: session.canMaintainAccount ? session.credentialID : nil)
   }
 
-  /// 归属补核只能证明账号没换。等待期间其他设备可能改掉订阅，按原编号重新读取后，
-  /// 还要再看本地列表或编辑器是否已变化。已核实的同一份凭据不增加请求。
+  /// 归属补核和闲置后的登录确认只能证明账号没换。等待期间或闲置期间其他设备可能改掉订阅，
+  /// 按原编号重新读取后，还要再看本地列表或编辑器是否已变化。已核实且未闲置的同一份凭据不增加请求。
   func withVerifiedSubscription<Result>(
     _ target: SubscriptionWriteTarget,
     requiring requirement: MutationRequirement = .fixed, from version: BackendVersion? = nil,
@@ -66,7 +66,8 @@ extension APIService {
     perform: (Int) async throws -> Result
   ) async throws -> Result? {
     try validateSessionSnapshot(target.snapshot)
-    let wasPending = !session.canMaintainAccount || authRecovery.isRenewing
+    // 在写入准备之前读取。闲置后的登录确认成功会重置计时。
+    let wasPending = !session.canMaintainAccount || authRecovery.isRenewing || authRecovery.isIdle
       || (requirement.requiresVersion(for: currentUser) && backendVersion.confirmed == nil)
     return try await withVerifiedMutation(requiring: requirement, from: version) {
       guard accessPolicy.canSubscribe, try isCurrent() else { return nil }

@@ -4917,6 +4917,38 @@ extension SessionAccountOwnershipTests {
     XCTAssertEqual(logins, 2)
   }
 
+  /// 闲置期间列表里的编号可能已换成另一条订阅。确认登录后按原编号重读，不能删掉复用编号的记录。
+  /// 重读成功即结束闲置，之后的写入不再多读。
+  func testIdleSubscriptionWriteRechecksTargetOnce() async throws {
+    let manager = try await login()
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    var now = Date()
+    api.authRecovery.nowForTesting = { now }
+    api.authRecovery.noteAuthenticated()
+    let list = SubscriptionsViewModel(apiService: api)
+    let row = Subscribe(id: 12, name: "原电影", type: "电影", tmdbid: 1)
+    list.movieSubscriptions = [row]
+
+    now += 601
+    await stub.respond("/subscribe/12", json: #"{"id":12,"type":"电影","tmdbid":2}"#)
+    do {
+      _ = try await list.deleteSubscribe(subscribe: row)
+      XCTFail("编号已被另一条订阅复用，不能删除")
+    } catch APIError.requestRejected(let message) {
+      XCTAssertTrue(message.contains("订阅已变化"))
+    }
+    var calls = await stub.calls(under: "/subscribe/12")
+    XCTAssertEqual(calls, ["GET /api/v1/subscribe/12"])
+    XCTAssertFalse(api.authRecovery.isIdle)
+
+    await stub.respond("/subscribe/12", json: #"{"success":true}"#)
+    list.movieSubscriptions = [row]
+    _ = try await list.deleteSubscribe(subscribe: row)
+    calls = await stub.calls(under: "/subscribe/12")
+    XCTAssertEqual(calls, ["GET /api/v1/subscribe/12", "DELETE /api/v1/subscribe/12"], "未闲置时不重读")
+  }
+
   /// 等待的换票失败来自登录接口，字幕下载还没发出，回执必须记成未发送并保留原说明。
   func testSubtitleDownloadWaitingForFailedRenewalIsNotSent() async throws {
     let failures: [(Int, String, String)] = [
