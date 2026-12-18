@@ -234,6 +234,8 @@ extension APIError {
     guard let error else { return fallback }
     if WriteFailure(error) == .unknown { return prefix + unconfirmedWriteText }
     let cause = (error as? AuthenticationRecoveryFailure)?.underlying ?? error
+    // 发送前的本地检查自带面向用户的原因，例如订阅已变化，不能换成笼统的“请重试”。
+    if case APIError.requestRejected(let message) = cause { return prefix + message }
     guard let reason = (cause as? APIError)?.temporaryFailure else { return fallback }
     return prefix + VerificationFailure(reason: reason, underlying: cause).localizedDescription
   }

@@ -84,6 +84,8 @@ final class SessionScope {
   }
   /// 记录号关联同一条订阅的原来源和 TMDB 卡片，便于同时恢复或移除显示状态。
   @Published var confirmedMenuSubscriptions: [MenuSubscription: Int] = [:]
+  /// 按原编号重读后还没核对通过的订阅。页面上的旧记录再次写入前仍要重读，直到核对通过。
+  var subscriptionsNeedingRecheck: Set<Int> = []
 
   /// 从订阅列表编辑时没有卡片回调。重新核实记录后，也要恢复换票前已知的原来源卡片。
   func restoreMenuSubscription(_ row: Subscribe, aliases: [MenuSubscription]) {

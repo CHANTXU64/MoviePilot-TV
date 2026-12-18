@@ -4918,8 +4918,8 @@ extension SessionAccountOwnershipTests {
   }
 
   /// 闲置期间列表里的编号可能已换成另一条订阅。确认登录后按原编号重读，不能删掉复用编号的记录。
-  /// 重读成功即结束闲置，之后的写入不再多读。
-  func testIdleSubscriptionWriteRechecksTargetOnce() async throws {
+  /// 核对没通过时，闲置计时虽已重置，页面上的旧记录再删仍要重读。换成服务器上的记录并核对通过后，不再多读。
+  func testIdleSubscriptionWriteKeepsRecheckingStaleTargetUntilVerified() async throws {
     let manager = try await login()
     let api = manager.current
     api.authenticationRetryDelaysForTesting = []
@@ -4927,26 +4927,37 @@ extension SessionAccountOwnershipTests {
     api.authRecovery.nowForTesting = { now }
     api.authRecovery.noteAuthenticated()
     let list = SubscriptionsViewModel(apiService: api)
-    let row = Subscribe(id: 12, name: "原电影", type: "电影", tmdbid: 1)
-    list.movieSubscriptions = [row]
+    let stale = Subscribe(id: 12, name: "原电影", type: "电影", tmdbid: 1)
+    list.movieSubscriptions = [stale]
+    let read = "GET /api/v1/subscribe/12"
+    let delete = "DELETE /api/v1/subscribe/12"
 
     now += 601
-    await stub.respond("/subscribe/12", json: #"{"id":12,"type":"电影","tmdbid":2}"#)
-    do {
-      _ = try await list.deleteSubscribe(subscribe: row)
-      XCTFail("编号已被另一条订阅复用，不能删除")
-    } catch APIError.requestRejected(let message) {
-      XCTAssertTrue(message.contains("订阅已变化"))
+    await stub.respond("/subscribe/12", json: #"{"id":12,"type":"电影","tmdbid":2,"success":true}"#)
+    for attempt in 1...2 {
+      do {
+        _ = try await list.deleteSubscribe(subscribe: stale)
+        XCTFail("编号已被另一条订阅复用，第 \(attempt) 次也不能删除")
+      } catch {
+        let text = APIError.failureText(error, fallback: SubscriptionCancelConfirmation.failureMessage)
+        XCTAssertTrue(text.contains("订阅已变化"), text)
+      }
+      XCTAssertFalse(api.authRecovery.isIdle)
     }
     var calls = await stub.calls(under: "/subscribe/12")
-    XCTAssertEqual(calls, ["GET /api/v1/subscribe/12"])
-    XCTAssertFalse(api.authRecovery.isIdle)
+    XCTAssertEqual(calls, [read, read])
 
-    await stub.respond("/subscribe/12", json: #"{"success":true}"#)
-    list.movieSubscriptions = [row]
-    _ = try await list.deleteSubscribe(subscribe: row)
+    let current = Subscribe(id: 12, name: "新电影", type: "电影", tmdbid: 2)
+    list.movieSubscriptions = [current]
+    let deleted = try await list.deleteSubscribe(subscribe: current)
+    XCTAssertTrue(deleted)
     calls = await stub.calls(under: "/subscribe/12")
-    XCTAssertEqual(calls, ["GET /api/v1/subscribe/12", "DELETE /api/v1/subscribe/12"], "未闲置时不重读")
+    XCTAssertEqual(calls, [read, read, read, delete])
+
+    list.movieSubscriptions = [current]
+    _ = try await list.deleteSubscribe(subscribe: current)
+    calls = await stub.calls(under: "/subscribe/12")
+    XCTAssertEqual(calls, [read, read, read, delete, delete], "核对通过且未闲置时不再重读")
   }
 
   /// 等待的换票失败来自登录接口，字幕下载还没发出，回执必须记成未发送并保留原说明。

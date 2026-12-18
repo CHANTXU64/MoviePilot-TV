@@ -58,7 +58,8 @@ extension APIService {
   }
 
   /// 归属补核和闲置后的登录确认只能证明账号没换。等待期间或闲置期间其他设备可能改掉订阅，
-  /// 按原编号重新读取后，还要再看本地列表或编辑器是否已变化。已核实且未闲置的同一份凭据不增加请求。
+  /// 按原编号重新读取后，还要再看本地列表或编辑器是否已变化。已核实且未闲置的同一份凭据不增加请求，
+  /// 但重读没有通过的编号在通过之前每次都要重读，页面上的旧记录不能因为闲置计时已重置就直接写入。
   func withVerifiedSubscription<Result>(
     _ target: SubscriptionWriteTarget,
     requiring requirement: MutationRequirement = .fixed, from version: BackendVersion? = nil,
@@ -69,10 +70,14 @@ extension APIService {
     // 在写入准备之前读取。闲置后的登录确认成功会重置计时。
     let wasPending = !session.canMaintainAccount || authRecovery.isRenewing || authRecovery.isIdle
       || (requirement.requiresVersion(for: currentUser) && backendVersion.confirmed == nil)
+      || sessionScope.subscriptionsNeedingRecheck.contains(target.id)
     return try await withVerifiedMutation(requiring: requirement, from: version) {
       guard accessPolicy.canSubscribe, try isCurrent() else { return nil }
       if wasPending || target.origin.verifiedCredential != session.credentialID {
+        // 读取失败、取消或记录不符都保留标记。
+        sessionScope.subscriptionsNeedingRecheck.insert(target.id)
         _ = try await recheckSubscription(target)
+        sessionScope.subscriptionsNeedingRecheck.remove(target.id)
         guard try isCurrent() else { throw Self.subscriptionChanged }
       }
       return try await perform(target.id)
