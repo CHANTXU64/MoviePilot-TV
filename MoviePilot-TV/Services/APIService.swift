@@ -314,7 +314,8 @@ class APIService: ObservableObject {
   }
   var backendVersion: BackendVersion { session.backendVersion }
   private let versionChanges = PassthroughSubject<BackendVersion, Never>()
-  /// 会话版本变化时发出，包括版本号不变、只从待核实变为已确认。凭据被拒期间不发，恢复后补发一次。
+  /// 会话版本变化时发出，包括版本号不变、只从待核实变为已确认。凭据被拒时先暂缓：
+  /// 重登成功后发出新状态；重登失败而版本已变时，也会发出一次当前版本。
   /// 只关心版本号的订阅方要按 `readable` 去重。
   var backendVersionChanges: AnyPublisher<BackendVersion, Never> { versionChanges.eraseToAnyPublisher() }
   /// 规则读取权变化时发出，不含当前值。变为 `.pendingVersion` 表示当前凭据还没核实版本，不能沿用之前读到的规则。
