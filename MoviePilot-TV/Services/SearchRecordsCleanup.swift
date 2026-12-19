@@ -26,23 +26,18 @@ enum SearchRecordsCleanup {
 ///
 /// `APIService.logout()` 先把会话换成未登录状态再发 `.sessionDidLogout`，
 /// 通知到达时 `apiService.profileKey` 已经是 nil，所以这里自己记住最后一个有效账号标识。
+/// 与其余跨会话对象一样由 `ApplicationRoot` 持有，不另外开全局单例。
 @MainActor
-final class SearchRecordsLogoutObserver {
+final class SearchRecordsLogoutObserver: ObservableObject {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  static let shared = SearchRecordsLogoutObserver()
-
   private var lastProfileKey: String?
   private var cancellables = Set<AnyCancellable>()
-  private var started = false
 
   /// `manager.sessions` 订阅时先给当前状态，之后每次换会话都会再发一次，
   /// 所以这里能一直记住最后一个有效账号标识。
-  func start(manager: SessionManager) {
-    guard !started else { return }
-    started = true
-
+  init(manager: SessionManager) {
     manager.sessions
       .sink { [weak self] _ in
         // 用 `apiService.profileKey`：冷启动只恢复出本地用户时，会话状态里的 profileKey 还是 nil。

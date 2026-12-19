@@ -14,8 +14,6 @@ struct MoviePilot_TVApp: App {
     Self.bootstrapLogging()
     let manager = SessionManager(shelfStore: TopShelfSharedStore.appGroupStore())
     sessions = manager
-    // 登出后该账号的最近搜索与补全名字要一起删掉，不能留给下一个登录的人。
-    SearchRecordsLogoutObserver.shared.start(manager: manager)
     // 补全库要在浏览页面之前读盘，否则先收集到的名字只留在内存、重启即丢。
     Task { await SearchSuggestionStore.shared.prepare() }
   }
@@ -44,11 +42,14 @@ private struct ApplicationRoot: View {
   @StateObject private var notifications: NotificationManager
   @StateObject private var topShelf: TopShelfManager
   @StateObject private var router = TopShelfNavigationRouter()
+  /// 登出后该账号的最近搜索与补全名字要一起删掉，不能留给下一个登录的人。
+  @StateObject private var searchRecords: SearchRecordsLogoutObserver
 
   init(manager: SessionManager) {
     self.manager = manager
     _notifications = StateObject(wrappedValue: NotificationManager(manager: manager))
     _topShelf = StateObject(wrappedValue: TopShelfManager(manager: manager))
+    _searchRecords = StateObject(wrappedValue: SearchRecordsLogoutObserver(manager: manager))
   }
 
   var body: some View {
