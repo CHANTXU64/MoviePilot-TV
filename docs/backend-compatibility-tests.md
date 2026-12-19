@@ -70,7 +70,7 @@ GitHub CI 没有真实后端账号，`ci.yml` 通过标准入口显式跳过只�
 
 - `testReadOnlySystemEnvCompatibility` 单独验证 `/system/env`；MoviePilot v2.13.14 起该接口只由超管账号巡检。
 - `testReadOnlyDashboardCompatibility` 单独验证 `/dashboard/statistic`、`/dashboard/storage`、`/dashboard/downloader`；这些接口按 Web `admin` 入口语义只由超管账号巡检。
-- `testReadOnlySystemAndConfigurationCompatibility` 验证配置读取、站点、下载器和目录等 TV 页面入口；`Storages`、`IndexerSites` 通过登录用户可读的 `/system/setting/public/{key}` 读取；目录拆成 `download paths` 和 `library directories` 两步：前者读 `/download/paths`（登录用户），后者在 v3.0.0 起读 `/storage/directories?directory_type=library`（需 manage），v2 或版本读不出时回退 `/system/setting/public/Directories`。写配置仍由后端限制为超管。`MediaServers`、`UserFilterRuleGroups`、`CustomFilterRules` 仍按上游现有接口读取，只由超管账号巡检，非超管 TV 端不在系统页预加载这些自定义规则配置；订阅编辑面板的优先级规则组另按账号走 `/rule/groups`（普通账号从 v3.0.0 起），不在本巡检范围内。
+- `testReadOnlySystemAndConfigurationCompatibility` 验证配置读取、站点、下载器和目录等 TV 页面入口；`Storages`、`IndexerSites` 通过登录用户可读的 `/system/setting/public/{key}` 读取；目录拆成 `download paths` 和 `library directories` 两步：前者读 `/download/paths`（v3.3.5 起需资源搜索/订阅/下载管理之一），后者在 v3.0.0 起读 `/storage/directories?directory_type=library`（v3.3.5 起需 manage.filemanager），v2 或版本读不出时回退 `/system/setting/public/Directories`。写配置仍由后端限制为超管。`MediaServers`、`UserFilterRuleGroups`、`CustomFilterRules` 仍按上游现有接口读取，只由超管账号巡检，非超管 TV 端不在系统页预加载这些自定义规则配置；订阅编辑面板的优先级规则组另按账号走 `/rule/groups`（普通账号从 v3.0.0 起），不在本巡检范围内。
 
 巡检采集到的海报、背景图、头像和媒体服务器图片都会实际下载，并在 tvOS XCTest 运行环境中用系统图片解码能力验证；如果后端改成 Apple TV 不支持的图片格式，即使 API 返回正常也会失败。测试也会检查图片代理 URL 是否把内层 query/fragment 正确保留，避免图片地址被外层参数截断。
 

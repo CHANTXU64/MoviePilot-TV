@@ -1506,8 +1506,11 @@ nonisolated struct MediaServerConf: Decodable, Equatable, Sendable {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     // 上游 schema 把 name/type 声明为可选：缺失、null 或类型不符时这条配置无法寻址，
     // 按一条坏数据处理，由 `MediaServerConfigList` 逐条丢弃，不影响同批其它服务器。
-    guard let name = Self.requiredString(in: container, forKey: .name),
-      let type = Self.requiredString(in: container, forKey: .type)
+    guard
+      let name = Self.requiredString(
+        in: container, forKey: .name, rejectingWhitespaceOnly: false),
+      let type = Self.requiredString(
+        in: container, forKey: .type, rejectingWhitespaceOnly: true)
     else {
       throw DecodingError.dataCorrupted(
         DecodingError.Context(
@@ -1519,11 +1522,14 @@ nonisolated struct MediaServerConf: Decodable, Equatable, Sendable {
     config = try? container.decodeIfPresent(MediaServerConnectionConfig.self, forKey: .config)
   }
 
-  /// 判空用 trim，返回的仍是原值：名称是 `/mediaserver/*` 的寻址键，不能被改写。
-  /// 后端 `get_configs` 用真值判断，纯空白 name 会被保留；这里对齐 Web 首页的媒体服务器卡片
-  /// （名称、类型 trim 后为空即丢弃），Web 首页同样不会读取这种服务器。
+  /// 判空后返回原值：名称是 `/mediaserver/*` 的寻址键，不能被改写。
+  ///
+  /// 后端 `get_configs` 对名称只做真值判断，纯空白名称仍会参与媒体库同步；播放层用
+  /// 启用服务器数量决定是否核对条目 ID，不能按展示语义把这种服务器丢掉。类型只用于
+  /// 建立连接，trim 后为空就无法使用，仍按坏条目丢弃。
   private static func requiredString(
-    in container: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys
+    in container: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys,
+    rejectingWhitespaceOnly: Bool
   ) -> String? {
     let decoded: String?
     do {
@@ -1531,9 +1537,10 @@ nonisolated struct MediaServerConf: Decodable, Equatable, Sendable {
     } catch {
       return nil
     }
-    guard let decoded, !decoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-      return nil
-    }
+    guard let decoded, !decoded.isEmpty else { return nil }
+    guard !rejectingWhitespaceOnly
+      || !decoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    else { return nil }
     return decoded
   }
 

@@ -63,16 +63,18 @@ class AddDownloadViewModel: ObservableObject {
   //
   // 与 Web 下载弹窗一致：直接取 `/download/paths` 的 `save_path`（本地是路径，远程带存储前缀），
   // 不再自己拼 `storage:path`。内建「自动」选项的 value 是空串，所以空路径不能进列表：
-  // 必须**先 trim、再丢空、最后去重**，顺序反过来的话纯空白路径会活下来变成选项。
-  // 这样处理后「自动」在结果中天然唯一，无需额外占位。
+  // 必须**先 trim、再丢空、最后去重**。空值按 `download_path` 判定：远程空白路径的
+  // `save_path` trim 后会变成 `u115:` 这种非空伪路径（Web 这里也有同样缺口，TV 不提交它）。
   var targetDirectories: [String] {
     var seen = Set<String>()
     return directories.compactMap { item -> String? in
       guard
-        let path = item.save_path?.trimmingCharacters(in: .whitespacesAndNewlines),
-        !path.isEmpty, seen.insert(path).inserted
+        let downloadPath = item.download_path?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !downloadPath.isEmpty,
+        let savePath = item.save_path?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !savePath.isEmpty, seen.insert(savePath).inserted
       else { return nil }
-      return path
+      return savePath
     }
   }
 

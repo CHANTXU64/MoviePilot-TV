@@ -75,25 +75,31 @@ final class DirectoryOptionNormalizationTests: XCTestCase {
 
   func testEmptyAndBlankPathsAreDroppedEntirely() {
     let viewModel = addDownloadViewModel([
-      directory(name: "空串", storage: "local", savePath: ""),
-      directory(name: "纯空白", storage: "local", savePath: "   "),
-      directory(name: "缺键", storage: "qbittorrent", savePath: nil),
-      directory(name: "正常", storage: "local", savePath: "/downloads"),
+      directory(name: "空串", storage: "local", downloadPath: "", savePath: ""),
+      directory(name: "纯空白", storage: "local", downloadPath: "   ", savePath: "   "),
+      directory(
+        name: "远程空白", storage: "u115", downloadPath: "   ", savePath: "u115:   "),
+      directory(name: "缺键", storage: "qbittorrent", downloadPath: nil, savePath: nil),
+      directory(
+        name: "正常", storage: "local", downloadPath: "/downloads", savePath: "/downloads"),
     ])
 
     XCTAssertEqual(viewModel.targetDirectories, ["/downloads"])
     XCTAssertFalse(
       viewModel.targetDirectories.contains(""),
       "空串路径会与内建「自动」选项撞成同一个 ID")
+    XCTAssertFalse(
+      viewModel.targetDirectories.contains("u115:"),
+      "远程空白路径不能退化成只有存储前缀的伪路径")
   }
 
   /// 下拉框实际渲染的是「自动」+ `targetDirectories`，此处按同样方式组合后断言身份唯一 ——
   /// 这就是审计要求的「保留唯一自动项」，不需要额外占位，靠列表里不再出现空串达成。
   func testComposedPickerOptionsKeepUniqueIdentities() {
     let viewModel = addDownloadViewModel([
-      directory(storage: "local", savePath: ""),
-      directory(storage: "qbittorrent", savePath: "  "),
-      directory(storage: "local", savePath: "/downloads"),
+      directory(storage: "local", downloadPath: "", savePath: ""),
+      directory(storage: "qbittorrent", downloadPath: "  ", savePath: "  "),
+      directory(storage: "local", downloadPath: "/downloads", savePath: "/downloads"),
     ])
 
     let options = [PickerOption(title: "自动", value: "")]
@@ -105,8 +111,10 @@ final class DirectoryOptionNormalizationTests: XCTestCase {
 
   func testPathsAreTrimmedBeforeDeduplication() {
     let viewModel = addDownloadViewModel([
-      directory(name: "带空白", storage: "local", savePath: " /downloads "),
-      directory(name: "原样", storage: "local", savePath: "/downloads"),
+      directory(
+        name: "带空白", storage: "local", downloadPath: " /downloads ", savePath: " /downloads "),
+      directory(
+        name: "原样", storage: "local", downloadPath: "/downloads", savePath: "/downloads"),
     ])
 
     XCTAssertEqual(
@@ -116,9 +124,11 @@ final class DirectoryOptionNormalizationTests: XCTestCase {
 
   func testLocalAndRemotePathsWithSameSuffixStayDistinct() {
     let viewModel = addDownloadViewModel([
-      directory(storage: "local", savePath: "/downloads"),
-      directory(storage: "qbittorrent", savePath: "qbittorrent:/downloads"),
-      directory(storage: "local", savePath: "/downloads"),
+      directory(storage: "local", downloadPath: "/downloads", savePath: "/downloads"),
+      directory(
+        storage: "qbittorrent", downloadPath: "/downloads",
+        savePath: "qbittorrent:/downloads"),
+      directory(storage: "local", downloadPath: "/downloads", savePath: "/downloads"),
     ])
 
     XCTAssertEqual(viewModel.targetDirectories, ["/downloads", "qbittorrent:/downloads"])
@@ -126,8 +136,8 @@ final class DirectoryOptionNormalizationTests: XCTestCase {
 
   func testDeclarationOrderIsPreserved() {
     let viewModel = addDownloadViewModel([
-      directory(storage: "qbittorrent", savePath: "qbittorrent:/remote"),
-      directory(storage: "local", savePath: "/local"),
+      directory(storage: "qbittorrent", downloadPath: "/remote", savePath: "qbittorrent:/remote"),
+      directory(storage: "local", downloadPath: "/local", savePath: "/local"),
     ])
 
     XCTAssertEqual(viewModel.targetDirectories, ["qbittorrent:/remote", "/local"])

@@ -486,7 +486,24 @@ class ReorganizeViewModel: ObservableObject {
       async let dirsTask = apiService.fetchLibraryDirectories()
       async let storagesTask = apiService.fetchStorages()
 
-      let (loadedDirectories, loadedStorages) = try await (dirsTask, storagesTask)
+      let loadedStorages = try await storagesTask
+      // 读目录和提交整理走不同的功能级权限：MoviePilot v3.3.5 起
+      // `/storage/directories` 走 storage.settings（管理 + 文件管理），从整理记录提交
+      // 走 transfer.history（管理 + 历史记录）；v3.0.0–v3.3.4 两者都只要求 manage。
+      // 因此「管理开着、单独关掉文件管理」的用户能提交却读不到目录。目录读不到时只
+      // 清空目录选项，存储列表和表单仍可用，不能把整个面板判为加载失败
+      // （Web 的 ReorganizeDialog 同样 catch 目录错误后继续）。只容忍 403：临时故障
+      // 仍交给外层显示错误并允许重试；取消由外层统一处理，不发布本轮结果。
+      let loadedDirectories: [TransferDirectoryConf]
+      do {
+        loadedDirectories = try await dirsTask
+      } catch let error as APIError {
+        guard case .confirmedForbidden(let statusCode, _) = error, statusCode == 403 else {
+          throw error
+        }
+        Logger.warning("[Reorganize] 没有文件管理权限，目录选项留空: \(error)")
+        loadedDirectories = []
+      }
       guard apiService.isSessionUnchanged(from: sessionSnapshot), canTransfer
       else {
         clearLoadedConfig()
@@ -504,6 +521,12 @@ class ReorganizeViewModel: ObservableObject {
           backendVersion: self.backendVersion)
       )
 
+    } catch is CancellationError {
+      // 目录和存储哪个先被取消都一样：不发布、不报错；只有会话已变才清掉旧配置。
+      if !apiService.isSessionUnchanged(from: sessionSnapshot) {
+        clearLoadedConfig()
+      }
+      return
     } catch {
       Logger.error("Failed to load reorganize options: \(error)")
       clearLoadedConfig()

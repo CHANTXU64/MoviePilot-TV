@@ -3405,6 +3405,10 @@ class APIService: ObservableObject {
   /// - 版本: `/storage/directories` 自 v3.0.0 起才有；v2 和版本读不出时回退公开目录配置
   ///   （新行为版本限制：读不出不走新接口，旧接口在 v3 上仍然可用）。回退分支没有
   ///   `directory_type` 过滤，返回全量目录，由调用方按 `library_path` 是否为空筛出媒体库。
+  /// - 权限: v3.3.5 起该接口走 `storage.settings`，要求「管理 + 文件管理」（功能开关
+  ///   未单独配置时继承管理）；从整理记录提交整理走 `transfer.history`，只要求
+  ///   「管理 + 历史记录」。两者可以不一致，调用方必须容忍本接口 403，不能把目录
+  ///   读不到当成整个页面加载失败。
   func fetchLibraryDirectories() async throws -> [TransferDirectoryConf] {
     if BackendVersionGate.isAvailableForReading(since: "v3.0.0", version: backendVersion) {
       let endpoint = try buildEndpoint(path: "/storage/directories", params: ["directory_type": "library"])

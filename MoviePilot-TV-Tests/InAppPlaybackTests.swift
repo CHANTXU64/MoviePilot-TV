@@ -481,9 +481,14 @@ final class InAppPlaybackModelTests: XCTestCase {
         {"name":"plex","type":"plex","enabled":false}
       ]}
       """#)
-    XCTAssertEqual(config.value.map(\.name), ["emby", "plex"])
+    // 纯空白名称仍是后端 `/mediaserver/*` 的合法寻址键，不能按展示语义丢掉：
+    // 播放层要靠它把启用服务器算成两台，才会继续核对条目 ID。
+    XCTAssertEqual(config.value.map(\.name), ["emby", "   ", "plex"])
     let pool = PlaybackServerPool(apiService: APIService.isolatedTestingInstance())
-    XCTAssertEqual(pool.catalog(in: config.value).playable.map(\.name), ["emby"])
+    let catalog = pool.catalog(in: config.value)
+    XCTAssertEqual(catalog.enabledServerNames, ["emby", "   "], "停用的 plex 不计入启用集合")
+    XCTAssertTrue(catalog.requiresStrictMatch, "空白名称的启用服务器也要参与多服务器判定")
+    XCTAssertEqual(catalog.playable.map(\.name), ["emby"])
   }
 
   func testMediaServerConfigListAllowsAnEntirelyUnusableList() throws {
