@@ -599,6 +599,39 @@ final class ASSSubtitleTests: XCTestCase {
     }
   }
 
+  /// 向后跳转时引擎整批换掉快照：历史事件不能当成「修正后即淘汰」逐条清掉。
+  @MainActor
+  func testBackwardSeekDoesNotMassDropHistory() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    renderer.setGeometry(
+      frameSize: CGSize(width: 384, height: 216), storageSize: CGSize(width: 384, height: 216),
+      pixelAspect: 1, scale: 1)
+    renderer.activate(
+      header: Self.assHeader,
+      events: [
+        ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,A", start: 0, end: 1),
+        ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,B", start: 10, end: 20),
+        ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,C", start: 30, end: 40),
+      ])
+    // 正常播到 4000 秒，快照仍是这三条。
+    _ = renderer.render(at: 4000, force: true)
+    renderer.consume([
+      ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,A", start: 0, end: 1),
+      ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,B", start: 10, end: 20),
+      ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,C", start: 30, end: 40),
+    ])
+    let generation = renderer.invalidationGeneration
+
+    // 跳回开头：快照整批换成开头附近的事件，B、C 都不在画面上，不能当修正处理。
+    _ = renderer.render(at: 0.5, force: true)
+    renderer.consume([ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,A", start: 0, end: 1)])
+    XCTAssertEqual(renderer.appendedChunkCount, 3, "历史事件保留，不逐条清理")
+    XCTAssertEqual(renderer.invalidationGeneration, generation, "向后跳转不重建")
+    guard case .image = renderer.render(at: 0.5, force: true) else {
+      return XCTFail("开头的事件照常显示")
+    }
+  }
+
   /// 注入一份真实的系统字体附件后再渲染：验证 `ass_add_font` → 重新 `ass_set_fonts` 的注入路径
   /// 不影响后续排版。系统字体路径只在模拟器可读，读不到时跳过。
   @MainActor

@@ -52,6 +52,8 @@ final class ASSPlaybackRenderer {
   /// libass 里实际保留的事件行 → 时长（毫秒）。真实文件的 ReadOrder 常写死为 0，
   /// 去重不能交给 libass；引擎重发同一个事件并修正结束时间时，也靠它发现要替换。
   private var identities: [CueIdentity: Int64] = [:]
+  /// 上一份引擎快照里的事件行。只和它比较，避免每次重扫已经正常淘汰的历史事件。
+  private var lastSnapshot: Set<CueIdentity> = []
   /// 事件行数的兜底上限：超过后且引擎快照已经淘汰了历史事件时，按快照重建一次。
   private let chunkLimit: Int
   /// 兜底清理至少要能回收这么多比例的历史事件，避免为几条事件重建整轨。
@@ -189,6 +191,7 @@ final class ASSPlaybackRenderer {
     lastRenderTime = .nan
     chunks.removeAll()
     identities.removeAll()
+    lastSnapshot = []
     appendedChunkCount = 0
     recreateTrack()
     // 换轨是断点：待应用的字体直接生效，不必再等刚才那句结束。
@@ -220,16 +223,25 @@ final class ASSPlaybackRenderer {
       }
     }
     // 引擎先修正结束时间、再淘汰过期事件，同一个快照里可能直接看不到这条了：本地还按旧结束时间
-    // 就会留下残影。只有本地已知结束时间已经过去的消失，才算正常淘汰、可以忽略。
+    // 就会留下残影。只比较上一份快照和这一份（已经正常淘汰的历史不再重扫），且只处理这一刻本来
+    // 还在画面上、却突然消失的事件；向后跳转时快照整批换掉，那些事件都已经不在画面上。
     let snapshot = Set(incoming.map(\.identity))
     let now = lastRenderTime.isFinite ? Int64((lastRenderTime * 1000).rounded()) : 0
     var dropped = false
-    for (identity, duration) in identities
-    where !snapshot.contains(identity) && identity.timecode + duration > now {
-      identities[identity] = nil
-      chunks.removeAll { $0.timecode == identity.timecode && $0.text == identity.text }
+    var stale: Set<CueIdentity> = []
+    for identity in lastSnapshot.subtracting(snapshot) {
+      if let duration = identities[identity],
+        identity.timecode <= now, now < identity.timecode + duration
+      {
+        stale.insert(identity)
+      }
+    }
+    if !stale.isEmpty {
+      for identity in stale { identities[identity] = nil }
+      chunks.removeAll { stale.contains(CueIdentity(timecode: $0.timecode, text: $0.text)) }
       dropped = true
     }
+    lastSnapshot = snapshot
     var revised = false
     var added = false
     for line in incoming {
@@ -295,6 +307,7 @@ final class ASSPlaybackRenderer {
     header = nil
     chunks.removeAll()
     identities.removeAll()
+    lastSnapshot = []
     appendedChunkCount = 0
     lastFrameHasImage = false
     lastFrameWasCleared = false
