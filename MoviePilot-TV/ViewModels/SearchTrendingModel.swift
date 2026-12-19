@@ -113,7 +113,12 @@ final class SearchTrendingModel: ObservableObject {
       items = fetched
       loadedRequest = request
       // 热门行和推荐页一样是浏览到的卡片，名字收进补全库。
-      SearchSuggestionStore.shared.recordMedia(fetched, profileKey: request.profileKey)
+      SearchSuggestionStore.shared.recordMedia(
+        fetched, using: apiService, profileKey: request.profileKey)
+    } catch is CancellationError {
+      // 认证恢复或候选登录会取消在途请求并抛这个；外层 `Task.isCancelled` 仍为 false，
+      // 当失败处理会平白弹一条错误，还会把这一档锁成已加载失败的终态。
+      return
     } catch {
       guard runs.isCurrent(run), canPublish(request),
         request.profileKey == apiService.profileKey
@@ -122,7 +127,7 @@ final class SearchTrendingModel: ObservableObject {
       // 只有同一档重试失败才保留已经显示的那一排；换了货架还留着上一档的卡片，
       // 就变成把别的档的内容当成本档的了。
       if loadedRequest != request { items = [] }
-      errorMessage = "热门内容加载失败。"
+      errorMessage = APIError.readFailureText(error, fallback: "热门内容加载失败。")
       loadedRequest = request
     }
   }

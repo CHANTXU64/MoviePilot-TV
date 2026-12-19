@@ -119,7 +119,7 @@ final class SearchTrendingModelTests: XCTestCase {
     let request = makeRequest(service)
     await model.load(request)
 
-    XCTAssertEqual(model.errorMessage, "热门内容加载失败。", "失败要能看见，不能静默隐藏")
+    XCTAssertEqual(model.errorMessage, "网络连接不可用，请检查网络", "失败要能看见，不能静默隐藏")
     XCTAssertTrue(model.items.isEmpty)
 
     shouldFail = false
@@ -128,6 +128,34 @@ final class SearchTrendingModelTests: XCTestCase {
     XCTAssertNil(model.errorMessage)
     XCTAssertEqual(model.items.map(\.title), ["重试成功"])
     XCTAssertEqual(recorder.paths.count, 2)
+  }
+
+  /// 认证恢复或候选登录会取消在途请求并抛 `CancellationError`，此时外层 `Task.isCancelled`
+  /// 仍是 false：当失败处理会平白弹一条错误，还会把这一档锁成已加载失败的终态。
+  func testTrendingTreatsCancellationAsNotAFailure() async throws {
+    let service = makeService()
+    var shouldCancel = true
+    let model = SearchTrendingModel(
+      apiService: service,
+      fetchRecommend: { _ in
+        if shouldCancel { throw CancellationError() }
+        return [MediaInfo(tmdb_id: 9, title: "取消后照常取", type: "电影")]
+      },
+      fetchSubscriptionShares: { _ in [] }
+    )
+
+    let request = makeRequest(service)
+    await model.load(request)
+
+    XCTAssertNil(model.errorMessage, "请求被会话取消不是失败，不能显示错误")
+    XCTAssertFalse(model.isLoading)
+    XCTAssertTrue(model.items.isEmpty)
+
+    shouldCancel = false
+    await model.load(request)
+    XCTAssertEqual(
+      model.items.map(\.title), ["取消后照常取"],
+      "取消不能把这一档记成已加载，否则再也取不回来")
   }
 
   /// 刷新失败要保留已经显示的这一排，只在上面加一条错误提示。
@@ -151,7 +179,7 @@ final class SearchTrendingModelTests: XCTestCase {
     await model.reload(request)
 
     XCTAssertEqual(model.items.map(\.title), ["保留"], "刷新失败不能把已经在显示的内容清掉")
-    XCTAssertEqual(model.errorMessage, "热门内容加载失败。", "失败仍要有可见提示")
+    XCTAssertEqual(model.errorMessage, "网络连接不可用，请检查网络", "失败仍要有可见提示")
   }
 
   /// 换了一档以后失败：不能把上一档的卡片留在屏幕上冒充新档。
@@ -171,7 +199,7 @@ final class SearchTrendingModelTests: XCTestCase {
 
     await model.reload(makeRequest(service, path: "recommend/broken", title: "坏档"))
     XCTAssertTrue(model.items.isEmpty, "换档失败不能把上一档的卡片留着")
-    XCTAssertEqual(model.errorMessage, "热门内容加载失败。")
+    XCTAssertEqual(model.errorMessage, "服务器暂时没有响应，请稍后再试")
   }
 
   /// 换货架时旧内容先撤下，并显示加载中：不能把上一档的海报当成新档。

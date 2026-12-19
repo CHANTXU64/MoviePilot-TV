@@ -152,6 +152,8 @@ final class SearchSuggestionStore: ObservableObject {
 
   // MARK: - 记录
 
+  /// 写入的最终落点，**不判断会话**：生产代码请走下面的 `using:` 入口。
+  /// 直接入口只留给已自行确认过写入资格的调用方和测试。
   func record(_ names: [String], profileKey: String?) {
     guard let profileKey else { return }
     let cleaned = names.compactMap(Self.normalizedName)
@@ -181,14 +183,32 @@ final class SearchSuggestionStore: ObservableObject {
     scheduleFlush()
   }
 
-  /// `profileKey` 由调用方在建立分页器时冻结：分页器不校验会话，
-  /// 回调里现读会把旧账号页面加载到的名字写进新账号。
-  func recordMedia(_ items: [MediaInfo], profileKey: String?) {
-    record(items.compactMap(\.cleanedTitle), profileKey: profileKey)
+  // MARK: - 自动收集（浏览页面）
+
+  /// 浏览页面读到什么就收什么，属于自动维护性写入：待核对或首次未核实时只读不写。
+  ///
+  /// 本库会在超过上限时淘汰最久没出现的条目并覆写磁盘，这部分数据归原账号所有，
+  /// 待核对期间不得自动淘汰或覆写；收口在这里，调用点不再各自判断会话状态。
+  /// `invalidate()` 只改有效性、不清 `session`，所以失效检查也要并进来，
+  /// 否则显式传冻结 `profileKey` 的调用方会绕过实例失效。
+  /// 可注入，回归用它构造「会话不允许维护账号」的场景，不必伪造整个会话。
+  var canCollectAutomatically: (APIService) -> Bool = {
+    $0.isValid && $0.session.canMaintainAccount
   }
 
-  func recordPersons(_ items: [Person], profileKey: String?) {
-    record(items.compactMap(\.name), profileKey: profileKey)
+  /// `profileKey` 由调用方在请求发起时冻结：回调里现读会把旧账号页面读到的名字写进新账号；
+  /// 省略即按当前账号收。
+  func record(_ names: [String], using apiService: APIService, profileKey: String? = nil) {
+    guard canCollectAutomatically(apiService) else { return }
+    record(names, profileKey: profileKey ?? apiService.profileKey)
+  }
+
+  func recordMedia(_ items: [MediaInfo], using apiService: APIService, profileKey: String? = nil) {
+    record(items.compactMap(\.cleanedTitle), using: apiService, profileKey: profileKey)
+  }
+
+  func recordPersons(_ items: [Person], using apiService: APIService, profileKey: String? = nil) {
+    record(items.compactMap(\.name), using: apiService, profileKey: profileKey)
   }
 
   /// 清空必须先把盘上的记录读进来：否则本次启动没读过盘时会漏删，

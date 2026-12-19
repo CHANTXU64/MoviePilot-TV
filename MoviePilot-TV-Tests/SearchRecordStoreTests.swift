@@ -164,6 +164,41 @@ final class SearchRecordStoreTests: XCTestCase {
       "补全名字要能在重启后读到")
   }
 
+  /// 自动收集会淘汰并覆写磁盘，属于待核对期间不得触碰的那类持久化数据。
+  func testAutomaticCollectionIsSkippedWhileOwnershipIsPending() async throws {
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    var canMaintain = true
+    // 待核对态只能从会话内部驱动，这里直接替换写入资格这一条规则。
+    store.canCollectAutomatically = { _ in canMaintain }
+    let service = APIService.isolatedTestingInstance()
+    await store.prepare()
+
+    store.record(["原账号有的"], using: service, profileKey: "p")
+    await store.persistNow()
+
+    canMaintain = false
+    store.record(["待核对时读到的"], using: service, profileKey: "p")
+
+    XCTAssertEqual(store.suggestions(for: "原账号", profileKey: "p"), ["原账号有的"])
+    XCTAssertEqual(
+      store.suggestions(for: "待核对", profileKey: "p"), [],
+      "待核对期间的自动收集不能进库，更不能触发淘汰与覆写")
+
+    let reopened = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await reopened.prepare()
+    XCTAssertEqual(
+      reopened.suggestions(for: "待核对", profileKey: "p"), [],
+      "盘上也不能出现待核对期间读到的名字")
+  }
+
+  /// 写入资格的默认实现必须跟着会话走，不能退化成一律放行。
+  func testAutomaticCollectionDefaultFollowsSessionOwnership() {
+    let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    XCTAssertFalse(
+      store.canCollectAutomatically(APIService.isolatedTestingInstance()),
+      "没有 token 或账号的实例不得自动写补全库")
+  }
+
   func testRecordBeforePrepareIsNotLost() async {
     let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
     // 还没读完盘就收到名字：读完后要并入，不能用空库覆盖。
@@ -467,7 +502,8 @@ final class SearchRecordStoreTests: XCTestCase {
       return XCTFail("测试会话必须有 profileKey")
     }
 
-    store.recordMedia([MediaInfo(tmdb_id: 7, title: "流浪地球", type: "电影")], profileKey: profileKey)
+    store.recordMedia(
+      [MediaInfo(tmdb_id: 7, title: "流浪地球", type: "电影")], using: service, profileKey: profileKey)
 
     XCTAssertEqual(store.suggestions(for: "流浪", profileKey: profileKey), ["流浪地球"])
     XCTAssertEqual(

@@ -46,12 +46,12 @@ class CollectionDetailViewModel: ObservableObject {
         guard apiService.isSessionUnchanged(from: session),
           let profileKey = apiService.profileKey
         else { return }
-        SearchSuggestionStore.shared.recordMedia(items, profileKey: profileKey)
+        SearchSuggestionStore.shared.recordMedia(items, using: apiService, profileKey: profileKey)
       }
     )
     // 预备好的第一页不经过取页回调，单独交给搜索补全。
     if let preparedItems {
-      SearchSuggestionStore.shared.recordMedia(preparedItems, profileKey: apiService.profileKey)
+      SearchSuggestionStore.shared.recordMedia(preparedItems, using: apiService)
     }
     // 网格在错误终态后由分页器按冷却补一次恢复检查。
     self.paginator.scheduledAutoRetryEnabled = true

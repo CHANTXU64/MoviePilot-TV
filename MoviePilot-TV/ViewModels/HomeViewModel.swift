@@ -456,7 +456,7 @@ class HomeViewModel: ObservableObject {
   /// 继续观看里的单集，上游给的标题就是剧名，不会把单集名收进来。
   private func recordSuggestionNames(_ read: ServerItemsRead) {
     let titles = read.byServer.values.flatMap { $0.map(\.title) }
-    SearchSuggestionStore.shared.record(titles, profileKey: apiService.profileKey)
+    SearchSuggestionStore.shared.record(titles, using: apiService)
   }
 
   /// 并发读各台已启用服务器的同一个列表。只有成功结果（含成功空）进快照；失败记录原因，
