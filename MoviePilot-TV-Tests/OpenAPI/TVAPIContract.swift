@@ -1018,6 +1018,10 @@ enum TVAPIContractCatalog {
       ),
       TVAPIOperationBuilder.get(
         "/download/paths",
+        dependedResponse: [
+          TVAPIFields.field("download_path", .string),
+          TVAPIFields.field("save_path", .string),
+        ],
         coverage: [.liveReadOnly, .unitDecoding]
       ),
       TVAPIOperationBuilder.mutation(
@@ -1048,6 +1052,15 @@ enum TVAPIContractCatalog {
         TVAPIOperationBuilder.get(
           "/storage/directories",
           query: [TVAPIParam.query("directory_type", alwaysSent: true)],
+          dependedResponse: [
+            TVAPIFields.field("storage", .string),
+            TVAPIFields.field("library_path", .string),
+            TVAPIFields.field("library_storage", .string),
+            TVAPIFields.field("transfer_type", .string),
+            TVAPIFields.field("scraping", .flexibleBool),
+            TVAPIFields.field("library_category_folder", .flexibleBool),
+            TVAPIFields.field("library_type_folder", .flexibleBool),
+          ],
           coverage: [.liveReadOnly, .unitDecoding]
         ))
     }

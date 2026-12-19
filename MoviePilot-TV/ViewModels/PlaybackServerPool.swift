@@ -505,6 +505,15 @@ nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
   let enabledServerNames: [String]
   let playableNames: Set<String>
 
+  /// 首页 `/mediaserver/latest|playing` 的读取集合。后端按名称取媒体服务器模块实例，
+  /// 类型为空白值的配置没有实例，请求会 502；它们仍留在 `enabledServerNames` 里参与
+  /// 条目 ID 严格匹配，但不能进入首页读取。
+  nonisolated var readableServerNames: [String] {
+    servers.filter {
+      $0.isEnabled && !$0.type.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }.map(\.name)
+  }
+
   /// 只在一次读取中途换目录时使用，不写回连接池当前目录。
   fileprivate var newDestinations: Set<String> = []
 

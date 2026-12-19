@@ -181,6 +181,41 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1)
   }
 
+  func testLibraryDirectoriesDecodeFollowsTheEndpointUsedAfterReloginVersionChange() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }
+
+    await SessionRefreshURLProtocol.stub.reset()
+    // 第一次按 v3 发 `/storage/directories` 时凭据已过期；重登拿到的 `/system/global`
+    // 是 v2.15.5，重发必须改走公开目录配置，并按 `{value:[...]}` 解码。
+    await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/storage/directories")
+    await SessionRefreshURLProtocol.stub.respond(
+      "/system/setting/public/Directories",
+      json: #"{"success":true,"data":{"value":[{"name":"v2","library_path":"/media/v2"}]}}"#)
+    let sessionRoot = APIService.isolatedManager()
+    var service: APIService { sessionRoot.current }
+    let snapshot = SystemSessionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    let user = sessionToken(userId: 1, accessToken: "expired-token", userName: "account-a")
+    service.replaceSessionForTesting(
+      baseURL: "https://session-refresh-tests.local",
+      token: user.access_token,
+      currentUser: user
+    )
+    service.setStoredCredentialsForTesting(username: "account-a", password: "password")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.4")
+
+    let directories = try await service.fetchLibraryDirectories()
+    XCTAssertEqual(directories.map(\.library_path), ["/media/v2"])
+    XCTAssertTrue(service.backendVersion.supportsReading("v2.15.5"))
+    XCTAssertFalse(service.backendVersion.supportsReading("v3.0.0"))
+
+    let paths = await SessionRefreshURLProtocol.stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/storage/directories" }.count, 1)
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/system/setting/public/Directories" }.count, 1)
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1)
+  }
+
   func testBusinessForbiddenKeepsSessionWhenCurrentUserProbeSucceeds() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SessionRefreshURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SessionRefreshURLProtocol.self) }

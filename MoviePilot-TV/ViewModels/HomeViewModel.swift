@@ -305,7 +305,7 @@ class HomeViewModel: ObservableObject {
       }
       return
     }
-    let read = await readServerItems(catalog.enabledServerNames, row: row, session: session)
+    let read = await readServerItems(catalog.readableServerNames, row: row, session: session)
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: session), mediaCatalog == catalog else { return }
     switch row {
     case .latest:
@@ -319,7 +319,7 @@ class HomeViewModel: ObservableObject {
     _ read: ServerItemsRead, catalog: PlaybackServerCatalog, session: APIServiceSessionSnapshot
   ) {
     let merged = Self.mergedRow(
-      read, enabledServers: catalog.enabledServerNames, previous: latestMediaByServer,
+      read, enabledServers: catalog.readableServerNames, previous: latestMediaByServer,
       previousFailures: latestFailures,
       selected: apiService.accountData.string(for: .homeLatestMediaServer) ?? selectedLatestMediaServer)
     latestMediaByServer = merged.byServer
@@ -342,7 +342,7 @@ class HomeViewModel: ObservableObject {
       }
     }
     let merged = Self.mergedRow(
-      items, enabledServers: catalog.enabledServerNames, previous: continueWatchingByServer,
+      items, enabledServers: catalog.readableServerNames, previous: continueWatchingByServer,
       previousFailures: continueWatchingFailures,
       selected: apiService.accountData.string(for: .homeContinueWatchingServer) ?? selectedContinueWatchingServer)
     continueWatchingByServer = merged.byServer

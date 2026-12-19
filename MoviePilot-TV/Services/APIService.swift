@@ -3410,11 +3410,6 @@ class APIService: ObservableObject {
   ///   「管理 + 历史记录」。两者可以不一致，调用方必须容忍本接口 403，不能把目录
   ///   读不到当成整个页面加载失败。
   func fetchLibraryDirectories() async throws -> [TransferDirectoryConf] {
-    if BackendVersionGate.isAvailableForReading(since: "v3.0.0", version: backendVersion) {
-      let endpoint = try buildEndpoint(path: "/storage/directories", params: ["directory_type": "library"])
-      let data = try await bearerRequest(endpoint: endpoint)
-      return try await decodeOrUnwrap([TransferDirectoryConf].self, from: data)
-    }
     struct ConfigValue: Decodable {
       let value: [TransferDirectoryConf]
 
@@ -3434,9 +3429,29 @@ class APIService: ObservableObject {
         value = try container.decodeIfPresent([TransferDirectoryConf].self, forKey: .value) ?? []
       }
     }
-    let data = try await bearerRequest(endpoint: "/system/setting/public/Directories")
-    let config = try await decodeOrUnwrap(ConfigValue.self, from: data)
-    return config.value
+    enum Endpoint {
+      case structured
+      case publicConfig
+    }
+
+    // 认证恢复后的重发会重新执行 endpoint 闭包，按最后一次实际发出的接口解码；
+    // 不在请求返回后重新读版本，避免重登期间版本变化时把一种回包交给另一种结构解。
+    var endpoint: Endpoint?
+    let data = try await bearerRequest {
+      if BackendVersionGate.isAvailableForReading(since: "v3.0.0", version: backendVersion) {
+        endpoint = .structured
+        return try buildEndpoint(path: "/storage/directories", params: ["directory_type": "library"])
+      }
+      endpoint = .publicConfig
+      return "/system/setting/public/Directories"
+    }
+    guard let endpoint else { throw APIError.invalidResponse("目录接口未选择") }
+    switch endpoint {
+    case .structured:
+      return try await decodeOrUnwrap([TransferDirectoryConf].self, from: data)
+    case .publicConfig:
+      return try await decodeOrUnwrap(ConfigValue.self, from: data).value
+    }
   }
 
   /// 电视剧默认订阅配置里的包含规则。试看订阅创建时包含规则写成拒绝所有资源，写试看规则时没指定包含规则就换回它；

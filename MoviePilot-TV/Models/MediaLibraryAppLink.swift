@@ -151,7 +151,11 @@ extension MediaLibraryAppLink {
   static func serverType(named name: String?, in servers: [MediaServerConf]) -> MediaServerType? {
     let enabled = servers.filter(\.isEnabled)
     let candidates = name.map { name in enabled.filter { $0.name == name } } ?? enabled
-    let types = Set(candidates.map { $0.type.lowercased() })
+    // 纯空白类型没有可用模块，不能参与“只有一种类型”的推断；否则旧后端不返回
+    // item.server 时，一台 Emby 加一条坏配置会让深链从可用变成无法确定。
+    let types = Set(
+      candidates.map { $0.type.lowercased() }
+        .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
     guard types.count == 1, let type = types.first else { return nil }
     return MediaServerType(rawValue: type)
   }

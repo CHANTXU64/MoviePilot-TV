@@ -477,17 +477,40 @@ final class InAppPlaybackModelTests: XCTestCase {
         {"name":"未选类型","enabled":true},
         {"name":"","type":"emby","enabled":"true"},
         {"name":"   ","type":"emby","enabled":true},
+        {"name":"空白类型","type":"   ","enabled":true,"config":{"host":"10.0.0.9:8096","apikey":"k"}},
         {"name":123,"type":"emby","enabled":true},
         {"name":"plex","type":"plex","enabled":false}
       ]}
       """#)
-    // 纯空白名称仍是后端 `/mediaserver/*` 的合法寻址键，不能按展示语义丢掉：
-    // 播放层要靠它把启用服务器算成两台，才会继续核对条目 ID。
-    XCTAssertEqual(config.value.map(\.name), ["emby", "   ", "plex"])
+    // 纯空白名称仍是后端 `/mediaserver/*` 的合法寻址键；纯空白类型在后端也只做真值判断，
+    // 不能让配置少算一台启用服务器。两者都保留原值，能否播放由播放层判断。
+    XCTAssertEqual(config.value.map(\.name), ["emby", "   ", "空白类型", "plex"])
     let pool = PlaybackServerPool(apiService: APIService.isolatedTestingInstance())
     let catalog = pool.catalog(in: config.value)
-    XCTAssertEqual(catalog.enabledServerNames, ["emby", "   "], "停用的 plex 不计入启用集合")
-    XCTAssertTrue(catalog.requiresStrictMatch, "空白名称的启用服务器也要参与多服务器判定")
+    XCTAssertEqual(
+      catalog.enabledServerNames, ["emby", "   ", "空白类型"], "停用的 plex 不计入启用集合")
+    XCTAssertTrue(catalog.requiresStrictMatch, "空白名称/类型的启用服务器也要参与多服务器判定")
+    XCTAssertEqual(catalog.itemIDPolicy(on: "emby"), .multiple, "启用服务器多于一小时按多服务器核对")
+    XCTAssertEqual(catalog.playable.map(\.name), ["emby"])
+  }
+
+  @MainActor
+  func testBlankTypeServerCountsForStrictMatchButIsNotReadOrPlayed() throws {
+    let config = try decode(
+      MediaServerConfigList.self,
+      #"""
+      {"value":[
+        {"name":"emby","type":"emby","enabled":true,"config":{"host":"10.0.0.2:8096","apikey":"k"}},
+        {"name":"空白类型","type":"   ","enabled":true,"config":{"host":"10.0.0.9:8096","apikey":"k"}}
+      ]}
+      """#)
+    let pool = PlaybackServerPool(apiService: APIService.isolatedTestingInstance())
+    let catalog = pool.catalog(in: config.value)
+    XCTAssertEqual(catalog.enabledServerNames, ["emby", "空白类型"])
+    XCTAssertEqual(catalog.readableServerNames, ["emby"], "空白类型没有后端模块实例，不能发首页请求")
+    XCTAssertTrue(catalog.requiresStrictMatch, "一台可播 + 一台空白类型也要按多服务器核对条目 ID")
+    XCTAssertEqual(catalog.itemIDPolicy(on: "emby"), .multiple)
+    XCTAssertEqual(catalog.server(named: "空白类型")?.unavailableReason, .unsupportedType)
     XCTAssertEqual(catalog.playable.map(\.name), ["emby"])
   }
 

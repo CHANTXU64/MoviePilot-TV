@@ -1504,13 +1504,12 @@ nonisolated struct MediaServerConf: Decodable, Equatable, Sendable {
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
-    // 上游 schema 把 name/type 声明为可选：缺失、null 或类型不符时这条配置无法寻址，
-    // 按一条坏数据处理，由 `MediaServerConfigList` 逐条丢弃，不影响同批其它服务器。
+    // 上游 schema 把 name/type 声明为可选：名称缺失、null 或类型不符就无法寻址，
+    // 类型缺失、null 或类型不符就无法建立连接；都按坏数据处理，由
+    // `MediaServerConfigList` 逐条丢弃，不影响同批其它服务器。
     guard
-      let name = Self.requiredString(
-        in: container, forKey: .name, rejectingWhitespaceOnly: false),
-      let type = Self.requiredString(
-        in: container, forKey: .type, rejectingWhitespaceOnly: true)
+      let name = Self.requiredString(in: container, forKey: .name),
+      let type = Self.requiredString(in: container, forKey: .type)
     else {
       throw DecodingError.dataCorrupted(
         DecodingError.Context(
@@ -1522,14 +1521,13 @@ nonisolated struct MediaServerConf: Decodable, Equatable, Sendable {
     config = try? container.decodeIfPresent(MediaServerConnectionConfig.self, forKey: .config)
   }
 
-  /// 判空后返回原值：名称是 `/mediaserver/*` 的寻址键，不能被改写。
+  /// 判空后返回原值：名称是 `/mediaserver/*` 的寻址键，类型用于建立连接，都不能被改写。
   ///
-  /// 后端 `get_configs` 对名称只做真值判断，纯空白名称仍会参与媒体库同步；播放层用
-  /// 启用服务器数量决定是否核对条目 ID，不能按展示语义把这种服务器丢掉。类型只用于
-  /// 建立连接，trim 后为空就无法使用，仍按坏条目丢弃。
+  /// 后端 `get_configs` 对名称和类型都只做真值判断，纯空白值仍会计入启用集合；播放层
+  /// 用启用服务器数量决定是否核对条目 ID，不能按展示语义把这种服务器丢掉。纯空白类型
+  /// 没有可用的后端模块实例，首页读取会跳过，播放层按不可播处理，但配置本身要保留。
   private static func requiredString(
-    in container: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys,
-    rejectingWhitespaceOnly: Bool
+    in container: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys
   ) -> String? {
     let decoded: String?
     do {
@@ -1538,9 +1536,6 @@ nonisolated struct MediaServerConf: Decodable, Equatable, Sendable {
       return nil
     }
     guard let decoded, !decoded.isEmpty else { return nil }
-    guard !rejectingWhitespaceOnly
-      || !decoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    else { return nil }
     return decoded
   }
 
