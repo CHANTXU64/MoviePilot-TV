@@ -48,6 +48,10 @@ final class ASSPlaybackRenderer {
   private var lastFrameHasImage = false
   /// 上一次已经让调用方清空了画面。没有字幕的时段每帧都会走到这里，清过就不再重复清。
   private var lastFrameWasCleared = false
+  /// 晚到的字体要等当前这句结束再应用，存的是 libass 用的整数毫秒；nil 表示没有待应用的字体。
+  private var pendingFontApplyAfter: Int64?
+  /// 上一次渲染用掉的时间，画面停在这一刻；判断「当前这句」和往回跳都靠它。
+  private var lastRenderTime = Double.nan
   /// 已经加进 libass 的字体。引擎重建时会把 `fontAttachments` 清空再重发同一批字体，
   /// libass 的库不随引擎重建，所以只注入没见过的，避免 10–30MB 的字体重复复制。
   private var injectedFontSignatures: Set<String> = []
@@ -81,7 +85,8 @@ final class ASSPlaybackRenderer {
     }
   }
 
-  deinit {
+  // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
+  nonisolated deinit {
     if let track { ass_free_track(track) }
     ass_renderer_done(renderer)
     ass_library_done(library)
@@ -90,8 +95,8 @@ final class ASSPlaybackRenderer {
   /// 注册内嵌字体；同一组字体再发布一次时不重复注入。
   ///
   /// 字体通常在首帧之后才到（`readsContainerAttachmentsAtFirstFrame`），这时已经画出来的那一句
-  /// 还是 fallback 字形。注入后把事件重放一遍会按新字体重排，不依赖 libass 的 `detect_change`
-  /// 是否把外部换字体算成一次变化。
+  /// 还是 fallback 字形。已经在画的句子不在句中换字形：等这句结束再 `applyFonts()` 重排；
+  /// 画面上没有字幕时直接应用。
   func setFonts(_ fonts: [ASSSubtitleFont]) {
     var added = false
     for font in fonts {
@@ -109,7 +114,44 @@ final class ASSPlaybackRenderer {
       added = true
     }
     guard added else { return }
-    // 有新字体加入后要让 libass 重新挑字体。
+    // 画面上确实有这句字幕时才等它结束；上一帧可能还没把事件画出来。
+    if lastFrameHasImage, let end = cueEnd(at: lastRenderTime) {
+      pendingFontApplyAfter = min(pendingFontApplyAfter ?? end, end)
+    } else {
+      applyFonts()
+    }
+  }
+
+  /// `time` 这一刻还在显示的事件里最晚的结束时间（毫秒）；这一刻没有事件时为 nil。
+  private func cueEnd(at time: Double) -> Int64? {
+    guard time.isFinite else { return nil }
+    let now = Int64((time * 1000).rounded())
+    var end: Int64?
+    for chunk in chunks {
+      let chunkEnd = chunk.timecode + chunk.duration
+      guard chunk.timecode <= now, now < chunkEnd else { continue }
+      end = max(end ?? chunkEnd, chunkEnd)
+    }
+    return end
+  }
+
+  /// `time` 这一刻还在显示、且起点早于 `boundary` 的事件里最晚的结束时间（毫秒）。
+  /// 起点正好落在边界的算新的一句，换字体不会改到它已经画出来的样子。
+  private func cueEnd(startingBefore boundary: Int64, at time: Double) -> Int64? {
+    guard time.isFinite else { return nil }
+    let now = Int64((time * 1000).rounded())
+    var end: Int64?
+    for chunk in chunks {
+      let chunkEnd = chunk.timecode + chunk.duration
+      guard chunk.timecode < boundary, chunk.timecode <= now, now < chunkEnd else { continue }
+      end = max(end ?? chunkEnd, chunkEnd)
+    }
+    return end
+  }
+
+  /// 让 libass 重新挑字体，并把事件重放一遍：已解析的事件不会自己换字形。
+  private func applyFonts() {
+    pendingFontApplyAfter = nil
     "PingFang SC".withCString { family in
       ass_set_fonts(renderer, nil, family, Int32(ASS_FONTPROVIDER_CORETEXT.rawValue), nil, 1)
     }
@@ -124,10 +166,13 @@ final class ASSPlaybackRenderer {
       return
     }
     self.header = normalized
+    lastRenderTime = .nan
     chunks.removeAll()
     seenChunks.removeAll()
     appendedChunkCount = 0
     recreateTrack()
+    // 换轨是断点：待应用的字体直接生效，不必再等刚才那句结束。
+    if pendingFontApplyAfter != nil { applyFonts() }
     consume(events)
     invalidationGeneration += 1
     lastFrameHasImage = false
@@ -139,6 +184,8 @@ final class ASSPlaybackRenderer {
     guard track != nil else { return }
     var added = false
     for event in events {
+      // 畸形时间戳（NaN / 无穷）会让下面的整数转换直接 trap，宁可丢掉这条事件。
+      guard event.start.isFinite, event.end.isFinite else { continue }
       // libass 接受负的起始时间；截到 0 会让「-1 秒到 1 秒」变成「0 秒到 2 秒」。
       let timecode = Int64((event.start * 1000).rounded())
       let duration = Int64(max(0, (event.end - event.start) * 1000).rounded())
@@ -158,6 +205,8 @@ final class ASSPlaybackRenderer {
   }
 
   func deactivate() {
+    // 待应用的字体留着：切回自带样式时 activate 会直接应用，不能因为中途切走就丢掉。
+    lastRenderTime = .nan
     if let track { ass_free_track(track) }
     track = nil
     header = nil
@@ -170,6 +219,8 @@ final class ASSPlaybackRenderer {
 
   /// 画面区域（不含黑边）、视频存储尺寸和变形片的像素宽高比，三项都按 libass 的建议设置。
   func setGeometry(frameSize: CGSize, storageSize: CGSize, pixelAspect: CGFloat, scale: CGFloat) {
+    // 非有限尺寸在下面的 Int32 转换处会 trap。
+    guard frameSize.width.isFinite, frameSize.height.isFinite, scale.isFinite, scale > 0 else { return }
     let pixels = CGSize(
       width: (frameSize.width * scale).rounded(), height: (frameSize.height * scale).rounded())
     guard pixels.width > 0, pixels.height > 0 else { return }
@@ -180,7 +231,9 @@ final class ASSPlaybackRenderer {
       lastFrameHasImage = false
       lastFrameWasCleared = false
     }
-    if storageSize.width > 0, storageSize.height > 0 {
+    if storageSize.width.isFinite, storageSize.height.isFinite,
+      storageSize.width > 0, storageSize.height > 0
+    {
       ass_set_storage_size(renderer, Int32(storageSize.width.rounded()), Int32(storageSize.height.rounded()))
     }
     if pixelAspect.isFinite, pixelAspect > 0 {
@@ -191,10 +244,27 @@ final class ASSPlaybackRenderer {
   /// 按播放时间渲染一帧。`force` 用在换轨或字体变化之后，即使 libass 判定画面没变也重新取一次。
   func render(at time: Double, force: Bool = false) -> FrameUpdate {
     guard time.isFinite else { return .unchanged }
+    var force = force
+    let now = Int64((time * 1000).rounded())
+    if let boundary = pendingFontApplyAfter {
+      // 跳转跨了位置，或者到了这句的结束时间。这里和 libass 一样按整数毫秒比，
+      // 免得「2.9996 秒」已经画出了 3000 毫秒开始的下一句、却还要再等一帧才换字体。
+      let jumped = abs(time - lastRenderTime) > 1
+      if jumped || now >= boundary {
+        // 边界这一刻还在显示、但起点早于边界的事件（字体到达后才上屏的标语、水印）：
+        // 现在换字体会改到它中间，把边界顺延到它结束。跳转不在此列。
+        if !jumped, let end = cueEnd(startingBefore: boundary, at: time) {
+          pendingFontApplyAfter = end
+        } else {
+          applyFonts()
+          force = true
+        }
+      }
+    }
+    lastRenderTime = time
     guard let track else { return cleared(force: force) }
     var changed: Int32 = 0
-    let milliseconds = Int64((time * 1000).rounded())
-    guard let images = ass_render_frame(renderer, track, milliseconds, &changed) else {
+    guard let images = ass_render_frame(renderer, track, now, &changed) else {
       return cleared(force: force)
     }
     if changed == 0, !force, lastFrameHasImage { return .unchanged }

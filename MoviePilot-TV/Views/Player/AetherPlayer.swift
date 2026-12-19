@@ -881,6 +881,11 @@ final class AetherPlayer {
     presentation.loadingSubtitleTrackID = nil
     active.lastConfirmedSubtitleTrackID = nil
     engine.clearSubtitle()
+    // 外挂还在加载时关字幕，引擎报回的空轨号会让 subtitleTrackDidChange 的「换轨」分支跳过清理，
+    // 旧事件和投递结论会漏到下一次选轨；这里显式清掉。
+    latestSubtitleCues = []
+    sidecarASSHeader = nil
+    hasOverlaySubtitleDelivery = false
     subtitles.forcedOnly = false
     if confirmInitial { confirmInitialTracksIfReady() }
     refreshASSSubtitleRendering()

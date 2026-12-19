@@ -76,6 +76,9 @@ final class ASSSubtitleHostView: UIView {
     fatalError("init(coder:) has not been implemented")
   }
 
+  // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
+  nonisolated deinit {}
+
   override func didMoveToWindow() {
     super.didMoveToWindow()
     updateRunningState()
@@ -207,6 +210,9 @@ final class ASSSubtitleHostView: UIView {
     case .image(let frame):
       apply(frame)
     }
+    // render 内部可能应用了晚到的字体并 bump 了 invalidationGeneration，
+    // 这一帧画的就是那次失效的结果，别让下一帧再白重画一次。
+    lastInvalidationGeneration = renderer.invalidationGeneration
   }
 
   private func apply(_ frame: ASSRenderedFrame) {

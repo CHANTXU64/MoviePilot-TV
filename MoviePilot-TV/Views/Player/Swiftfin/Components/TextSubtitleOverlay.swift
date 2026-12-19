@@ -84,6 +84,9 @@ private struct TextSubtitleOverlayContent: View {
                 return
             }
 
+            // 回到前台先同步一次：系统设置里改过的样式和列表不会自动推过来。
+            captionStyle = .current
+            profiles = CaptionProfile.availableForCurrentPlatform
             for await _ in CaptionPreferences.updates {
                 captionStyle = .current
                 profiles = CaptionProfile.availableForCurrentPlatform

@@ -252,12 +252,12 @@ final class AccountDataStoreTests: XCTestCase {
     await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
     await api.verifyAccount()
     XCTAssertEqual(
+      model.trackSettings.subtitleStyle, .init(prefersEmbedded: true, profileID: "large"),
+      "核实完成后要主动迁移并通知已经打开的设置页，不能等谁来读一次 store")
+    XCTAssertEqual(
       store.settings.subtitleStyle, .init(prefersEmbedded: true, profileID: "large"),
       "选自带样式不算选过系统样式，核实后仍要补上设备级旧样式")
     XCTAssertNil(defaults.string(forKey: legacyKey), "迁移落盘后删旧键")
-    XCTAssertEqual(
-      model.trackSettings.subtitleStyle, .init(prefersEmbedded: true, profileID: "large"),
-      "迁移完成后要通知已经打开的设置页")
   }
 
   func testPendingSkippedPlaybackVersionFlushesToDiskOnSameOwnerVerificationAndDoesNotTouchDiskOnOwnerSwitch()

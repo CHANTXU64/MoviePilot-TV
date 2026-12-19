@@ -123,7 +123,12 @@ nonisolated enum ASSSubtitleText {
       var input = body
       while let ch = input.popFirst() {
         if ch == "{" {
-          guard let end = input.firstIndex(of: "}") else { break }
+          guard let end = input.firstIndex(of: "}") else {
+            // 没有闭合的 `{`：libass 把它当普通文字，后面的 `\N`、`\h` 照常处理；
+            // 绘图模式里后面那些字符本来就是图形指令，整段丢弃。
+            if !drawing { run.text.append(ch) }
+            continue
+          }
           flush()
           for tag in input[..<end].split(separator: "\\", omittingEmptySubsequences: false).dropFirst() {
             apply(tag)
@@ -154,8 +159,9 @@ nonisolated enum ASSSubtitleText {
     }
 
     mutating func apply(_ raw: Substring) {
-      // libass 跳过反斜杠和标签名之间的空格与制表符，`\ an8`、`\ p1` 都成立。
-      let tag = raw.drop(while: { $0 == " " || $0 == "\t" })
+      // libass 跳过反斜杠和标签名之间的空格与制表符，`\ an8`、`\ p1` 都成立；
+      // 标签之间用空格隔开时（`\pos(1,2) \an8`）尾部也要去掉，否则整条标签会被丢掉。
+      let tag = String(raw).trimmingCharacters(in: .whitespaces)
       if tag.hasPrefix("pos("), tag.last == ")" {
         let xy = tag.dropFirst(4).dropLast().split(separator: ",", omittingEmptySubsequences: false)
         guard xy.count == 2, let x = Double(xy[0].trimmingCharacters(in: .whitespaces)),

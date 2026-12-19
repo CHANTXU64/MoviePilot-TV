@@ -71,6 +71,24 @@ final class ASSSubtitleTests: XCTestCase {
       "整句只有空白和换行时没有可读文字")
   }
 
+  /// 标签之间用空格隔开是常见写法；没有闭合的 `{` 要按普通文字保留。
+  @MainActor
+  func testTagBlocksWithSpacesAndUnclosedBrace() {
+    let spaced = ASSSubtitleText.Event(
+      id: 0, raw: #"0,0,Default,,0,0,0,,{\an8 \b1}你好"#, resolution: CGSize(width: 384, height: 288))
+    XCTAssertEqual(spaced.cue?.alignment, 8, "尾部空格不能让 \\an 失效")
+    XCTAssertEqual(spaced.cue?.spans.first?.isBold, true, "尾部空格不能让 \\b 失效")
+    XCTAssertEqual(spaced.cue?.text, "你好")
+    XCTAssertEqual(
+      ASSSubtitleText.plainText(fromEventLine: #"0,0,Default,,0,0,0,,{\b1 你好"#),
+      "{\\b1 你好",
+      "没有闭合的 `{` 按普通文字保留，不能吞掉后面的台词")
+    XCTAssertEqual(
+      ASSSubtitleText.plainText(fromEventLine: #"0,0,Default,,0,0,0,,第一行{未闭合\N第二行"#),
+      "第一行{未闭合\n第二行",
+      "未闭合的 `{` 后面的转义照常处理")
+  }
+
   @MainActor
   func testEdgeTrimKeepsSpanStyles() {
     let event = ASSSubtitleText.Event(
@@ -454,9 +472,68 @@ final class ASSSubtitleTests: XCTestCase {
     }
   }
 
-  /// 字体在首帧之后才到时，已经画出来的那一句要按新字体重排重画，不能停在 fallback 字形。
+  /// 字体在句子中途到达时不能改当前这句：等这句结束再应用，句子中途字形不能突然变化。
   @MainActor
-  func testFontInjectionRepaintsTheCurrentFrame() throws {
+  func testLateFontsWaitForTheNextCue() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    renderer.setGeometry(
+      frameSize: CGSize(width: 384, height: 216), storageSize: CGSize(width: 384, height: 216),
+      pixelAspect: 1, scale: 1)
+    renderer.activate(
+      header: Self.assHeader,
+      events: [
+        ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,Hello", start: 1, end: 3),
+        ASSSubtitleEvent(text: "1,0,Default,,0,0,0,,World", start: 4, end: 6),
+      ])
+    guard case .image = renderer.render(at: 2, force: true) else {
+      return XCTFail("播放时间内应有一帧字幕")
+    }
+    let generation = renderer.invalidationGeneration
+    renderer.setFonts([ASSSubtitleFont(name: "Injected.ttc", data: try Self.systemFontData())])
+    XCTAssertEqual(renderer.invalidationGeneration, generation, "句子中途不能换字体")
+    guard case .unchanged = renderer.render(at: 2.5) else {
+      return XCTFail("字体晚到时当前这句要保持原样")
+    }
+
+    guard case .cleared = renderer.render(at: 3.1) else {
+      return XCTFail("这句结束后才换字体，空档里应清空画面")
+    }
+    XCTAssertNotEqual(renderer.invalidationGeneration, generation, "换句时应用新字体")
+    guard case .image = renderer.render(at: 4.5) else {
+      return XCTFail("下一句要用新字体画出来")
+    }
+  }
+
+  /// 边界按毫秒比：2.9996 秒取整就是 3000 毫秒，libass 这一刻已经画出 3 秒开始的下一句，
+  /// 字体必须当场应用，不能拖到下一帧。
+  @MainActor
+  func testLateFontsApplyOnTheSameMillisecondBoundary() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    renderer.setGeometry(
+      frameSize: CGSize(width: 384, height: 216), storageSize: CGSize(width: 384, height: 216),
+      pixelAspect: 1, scale: 1)
+    renderer.activate(
+      header: Self.assHeader,
+      events: [
+        ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,Hello", start: 1, end: 3),
+        ASSSubtitleEvent(text: "1,0,Default,,0,0,0,,World", start: 3, end: 5),
+      ])
+    guard case .image = renderer.render(at: 2, force: true) else {
+      return XCTFail("播放时间内应有一帧字幕")
+    }
+    let generation = renderer.invalidationGeneration
+    renderer.setFonts([ASSSubtitleFont(name: "Injected.ttc", data: try Self.systemFontData())])
+    XCTAssertEqual(renderer.invalidationGeneration, generation, "句子中途不能换字体")
+
+    guard case .image = renderer.render(at: 2.9996) else {
+      return XCTFail("这一刻已经画出下一句，应带新字体出图")
+    }
+    XCTAssertNotEqual(renderer.invalidationGeneration, generation, "毫秒边界上就要应用，不能等下一帧")
+  }
+
+  /// 上一帧还没把事件画出来时，屏幕上没有这句，字体直接应用，不进延后分支。
+  @MainActor
+  func testFontsArrivingBeforeTheFrameIsDrawnApplyImmediately() throws {
     let renderer = try XCTUnwrap(ASSPlaybackRenderer())
     renderer.setGeometry(
       frameSize: CGSize(width: 384, height: 216), storageSize: CGSize(width: 384, height: 216),
@@ -464,19 +541,62 @@ final class ASSSubtitleTests: XCTestCase {
     renderer.activate(
       header: Self.assHeader,
       events: [ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,Hello", start: 1, end: 3)])
+    // 一帧都还没渲染：lastFrameHasImage 是 false，不能因为 chunks 里有这句就延后。
+    let generation = renderer.invalidationGeneration
+    renderer.setFonts([ASSSubtitleFont(name: "Injected.ttc", data: try Self.systemFontData())])
+    XCTAssertNotEqual(renderer.invalidationGeneration, generation, "画面上没有字幕时字体直接应用")
+  }
+
+  /// 字体到达后才上屏的重叠事件（标语、水印）不能在原定边界被换字体：边界顺延到它结束。
+  @MainActor
+  func testOverlappingCueAfterFontArrivalDefersTheBoundary() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    renderer.setGeometry(
+      frameSize: CGSize(width: 384, height: 216), storageSize: CGSize(width: 384, height: 216),
+      pixelAspect: 1, scale: 1)
+    renderer.activate(
+      header: Self.assHeader,
+      events: [
+        ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,Hello", start: 1, end: 3),
+        ASSSubtitleEvent(text: "1,0,Default,,0,0,0,,Sign", start: 2.5, end: 5.5),
+      ])
     guard case .image = renderer.render(at: 2, force: true) else {
       return XCTFail("播放时间内应有一帧字幕")
     }
-    guard case .unchanged = renderer.render(at: 2) else {
-      return XCTFail("同一时间重画应判定为没有变化")
-    }
-
     let generation = renderer.invalidationGeneration
     renderer.setFonts([ASSSubtitleFont(name: "Injected.ttc", data: try Self.systemFontData())])
-    XCTAssertNotEqual(renderer.invalidationGeneration, generation, "字体注入后要按新字体重排")
-    guard case .image = renderer.render(at: 2) else {
-      return XCTFail("字体到达后同一时间也要重画")
+    XCTAssertEqual(renderer.invalidationGeneration, generation, "句子中途不能换字体")
+
+    // 到 3 秒时 Hello 结束，但 Sign 还在显示，边界要顺延到它结束。
+    _ = renderer.render(at: 2.5)
+    _ = renderer.render(at: 3.1)
+    XCTAssertEqual(renderer.invalidationGeneration, generation, "重叠事件还在显示，不能换字体")
+
+    _ = renderer.render(at: 3.9)
+    _ = renderer.render(at: 4.8)
+    _ = renderer.render(at: 5.6)
+    XCTAssertNotEqual(renderer.invalidationGeneration, generation, "重叠事件结束后才应用新字体")
+  }
+
+  /// 字体在空档里到达时没有「当前这句」要保护，直接应用。
+  @MainActor
+  func testFontsArrivingInAGapApplyImmediately() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    renderer.setGeometry(
+      frameSize: CGSize(width: 384, height: 216), storageSize: CGSize(width: 384, height: 216),
+      pixelAspect: 1, scale: 1)
+    renderer.activate(
+      header: Self.assHeader,
+      events: [ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,Hello", start: 1, end: 2)])
+    guard case .image = renderer.render(at: 1.5, force: true) else {
+      return XCTFail("播放时间内应有一帧字幕")
     }
+    guard case .cleared = renderer.render(at: 3, force: true) else {
+      return XCTFail("这句结束后应清空画面")
+    }
+    let generation = renderer.invalidationGeneration
+    renderer.setFonts([ASSSubtitleFont(name: "Injected.ttc", data: try Self.systemFontData())])
+    XCTAssertNotEqual(renderer.invalidationGeneration, generation, "没有在画的时候直接应用字体")
   }
 
   /// 负起始时间要保留原值：截到 0 会把「-1 秒到 1 秒」拖成「0 秒到 2 秒」。

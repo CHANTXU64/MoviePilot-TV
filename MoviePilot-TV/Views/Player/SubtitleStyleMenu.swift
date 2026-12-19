@@ -49,6 +49,9 @@ struct SubtitleStyleMenu<Label: View>: View {
     .menuOrder(.fixed)
     .task(id: scenePhase) {
       guard scenePhase == .active else { return }
+      // 用户可能刚从系统设置里新建/改名/删除了字幕样式，先同步一次当前快照。
+      // tvOS 18 没有 `CaptionProfile.updates`，只能靠这次重读。
+      profiles = CaptionProfile.availableForCurrentPlatform
       if #available(tvOS 26, *) {
         for await updated in CaptionProfile.updates { profiles = updated }
       }
