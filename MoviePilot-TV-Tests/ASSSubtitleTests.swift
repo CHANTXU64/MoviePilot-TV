@@ -454,6 +454,57 @@ final class ASSSubtitleTests: XCTestCase {
     }
   }
 
+  /// 引擎发布的是整份保留快照：结束时间被修正后，旧事件不能继续按旧时间显示。
+  @MainActor
+  func testRendererRebuildsWhenTheEngineShortensACueEnd() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    renderer.setGeometry(
+      frameSize: CGSize(width: 384, height: 216), storageSize: CGSize(width: 384, height: 216),
+      pixelAspect: 1, scale: 1)
+    renderer.activate(
+      header: Self.assHeader,
+      events: [ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,Hello", start: 1, end: 100)])
+    guard case .image = renderer.render(at: 5, force: true) else {
+      return XCTFail("原事件应画出字幕")
+    }
+
+    renderer.consume([ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,Hello", start: 1, end: 2)])
+    guard case .cleared = renderer.render(at: 5, force: true) else {
+      return XCTFail("结束时间缩短后，旧事件不能继续显示")
+    }
+  }
+
+  /// 引擎淘汰掉的事件要从 libass 里移除；之后新增事件仍走增量追加。
+  @MainActor
+  func testRendererFollowsTheEngineRetainedSnapshot() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    renderer.setGeometry(
+      frameSize: CGSize(width: 384, height: 216), storageSize: CGSize(width: 384, height: 216),
+      pixelAspect: 1, scale: 1)
+    renderer.activate(
+      header: Self.assHeader,
+      events: [
+        ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,旧", start: 0, end: 1),
+        ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,新", start: 10, end: 20),
+      ])
+    XCTAssertEqual(renderer.appendedChunkCount, 2)
+
+    renderer.consume([ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,新", start: 10, end: 20)])
+    XCTAssertEqual(renderer.appendedChunkCount, 1, "淘汰后只保留快照里的事件")
+    guard case .cleared = renderer.render(at: 0.5, force: true) else {
+      return XCTFail("被淘汰的事件不能再出图")
+    }
+    guard case .image = renderer.render(at: 12, force: true) else {
+      return XCTFail("保留的事件照常显示")
+    }
+
+    renderer.consume([
+      ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,新", start: 10, end: 20),
+      ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,后", start: 30, end: 40),
+    ])
+    XCTAssertEqual(renderer.appendedChunkCount, 2, "新事件按增量追加")
+  }
+
   /// 注入一份真实的系统字体附件后再渲染：验证 `ass_add_font` → 重新 `ass_set_fonts` 的注入路径
   /// 不影响后续排版。系统字体路径只在模拟器可读，读不到时跳过。
   @MainActor
@@ -529,6 +580,36 @@ final class ASSSubtitleTests: XCTestCase {
       return XCTFail("这一刻已经画出下一句，应带新字体出图")
     }
     XCTAssertNotEqual(renderer.invalidationGeneration, generation, "毫秒边界上就要应用，不能等下一帧")
+  }
+
+  /// 水印、长特效这类事件能横跨整部片：晚到的字体不能一直等它，到上限就换。
+  @MainActor
+  func testLateFontsStopWaitingAtTheDelayLimit() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    renderer.setGeometry(
+      frameSize: CGSize(width: 384, height: 216), storageSize: CGSize(width: 384, height: 216),
+      pixelAspect: 1, scale: 1)
+    renderer.activate(
+      header: Self.assHeader,
+      events: [
+        ASSSubtitleEvent(text: #"0,0,Default,,0,0,0,,{\pos(192,108)}水印"#, start: 0, end: 1800)
+      ])
+    guard case .image = renderer.render(at: 5, force: true) else {
+      return XCTFail("长事件应先画出来")
+    }
+    let generation = renderer.invalidationGeneration
+    renderer.setFonts([ASSSubtitleFont(name: "Injected.ttc", data: try Self.systemFontData())])
+    XCTAssertEqual(renderer.invalidationGeneration, generation, "字体到达时先在当前事件里等")
+
+    guard case .unchanged = renderer.render(at: 6) else {
+      return XCTFail("上限之内画面保持原样")
+    }
+    guard case .unchanged = renderer.render(at: 7) else {
+      return XCTFail("上限之内画面保持原样")
+    }
+    XCTAssertEqual(renderer.invalidationGeneration, generation, "上限之内不换字体")
+    _ = renderer.render(at: 8, force: true)
+    XCTAssertNotEqual(renderer.invalidationGeneration, generation, "到上限就必须换字体")
   }
 
   /// 上一帧还没把事件画出来时，屏幕上没有这句，字体直接应用，不进延后分支。
@@ -630,7 +711,11 @@ final class ASSSubtitleTests: XCTestCase {
       return XCTFail("当前字幕应正常显示")
     }
 
-    renderer.consume([ASSSubtitleEvent(text: "1,0,Default,,0,0,0,,future", start: 30, end: 31)])
+    // 引擎发的是整份快照：预读的未来事件和当前这句一起送来。
+    renderer.consume([
+      ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,now", start: 0, end: 4),
+      ASSSubtitleEvent(text: "1,0,Default,,0,0,0,,future", start: 30, end: 31),
+    ])
     guard case .unchanged = renderer.render(at: 2) else {
       return XCTFail("预读未来字幕不应让当前画面重新合成")
     }
@@ -652,7 +737,11 @@ final class ASSSubtitleTests: XCTestCase {
       return XCTFail("第一句应正常显示")
     }
 
-    renderer.consume([ASSSubtitleEvent(text: "2,0,Default,,0,0,0,,future", start: 30, end: 31)])
+    renderer.consume([
+      ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,first", start: 0, end: 1),
+      ASSSubtitleEvent(text: "1,0,Default,,0,0,0,,second", start: 1, end: 4),
+      ASSSubtitleEvent(text: "2,0,Default,,0,0,0,,future", start: 30, end: 31),
+    ])
     guard case .image = renderer.render(at: 1.0) else {
       return XCTFail("换句和预读同时发生时仍要重画")
     }

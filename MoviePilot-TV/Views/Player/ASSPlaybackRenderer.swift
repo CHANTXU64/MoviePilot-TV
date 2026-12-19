@@ -50,6 +50,10 @@ final class ASSPlaybackRenderer {
   private var lastFrameWasCleared = false
   /// 晚到的字体要等当前这句结束再应用，存的是 libass 用的整数毫秒；nil 表示没有待应用的字体。
   private var pendingFontApplyAfter: Int64?
+  /// 晚到的字体最多等这么久再换：水印、长特效可能横跨整部片，不能让它们一直挡着。
+  private static let maximumFontApplyDelay: Double = 3
+  /// 待应用字体的最晚时间（毫秒）；只在 `pendingFontApplyAfter` 非 nil 时有意义。
+  private var pendingFontApplyDeadline: Int64?
   /// 上一次渲染用掉的时间，画面停在这一刻；判断「当前这句」和往回跳都靠它。
   private var lastRenderTime = Double.nan
   /// 已经加进 libass 的字体。引擎重建时会把 `fontAttachments` 清空再重发同一批字体，
@@ -61,7 +65,7 @@ final class ASSPlaybackRenderer {
   private(set) var contentGeneration: UInt64 = 0
   /// 每次换轨或换字体加一；这两件事会改变排版，播放界面要强制重画。
   private(set) var invalidationGeneration: UInt64 = 0
-  /// 已接收的事件行数，测试用。
+  /// 当前快照里的事件行数，测试用。
   private(set) var appendedChunkCount = 0
   /// 最近一次设置的字幕画布尺寸（像素）。
   private(set) var frameSize = CGSize.zero
@@ -116,7 +120,10 @@ final class ASSPlaybackRenderer {
     guard added else { return }
     // 画面上确实有这句字幕时才等它结束；上一帧可能还没把事件画出来。
     if lastFrameHasImage, let end = cueEnd(at: lastRenderTime) {
-      pendingFontApplyAfter = min(pendingFontApplyAfter ?? end, end)
+      let now = Int64((lastRenderTime * 1000).rounded())
+      let deadline = now + Int64((Self.maximumFontApplyDelay * 1000).rounded())
+      pendingFontApplyDeadline = deadline
+      pendingFontApplyAfter = min(pendingFontApplyAfter ?? end, end, deadline)
     } else {
       applyFonts()
     }
@@ -152,6 +159,7 @@ final class ASSPlaybackRenderer {
   /// 让 libass 重新挑字体，并把事件重放一遍：已解析的事件不会自己换字形。
   private func applyFonts() {
     pendingFontApplyAfter = nil
+    pendingFontApplyDeadline = nil
     "PingFang SC".withCString { family in
       ass_set_fonts(renderer, nil, family, Int32(ASS_FONTPROVIDER_CORETEXT.rawValue), nil, 1)
     }
@@ -179,10 +187,12 @@ final class ASSPlaybackRenderer {
     lastFrameWasCleared = false
   }
 
-  /// 当前轨的新事件。重复事件按内容去重，跳转后的重发不会重复绘制。
+  /// 当前轨的新快照。引擎发布的是整份保留列表：新事件按内容去重后追加；出现被修正结束时间
+  /// 或已淘汰的事件时按快照重建 track，否则旧事件会继续按旧时间显示，内存也会一直涨。
   func consume(_ events: [ASSSubtitleEvent]) {
     guard track != nil else { return }
-    var added = false
+    var keys = Set<String>()
+    var incoming: [(timecode: Int64, duration: Int64, text: String)] = []
     for event in events {
       // 畸形时间戳（NaN / 无穷）会让下面的整数转换直接 trap，宁可丢掉这条事件。
       guard event.start.isFinite, event.end.isFinite else { continue }
@@ -193,15 +203,43 @@ final class ASSPlaybackRenderer {
       for line in event.text.split(separator: "\n", omittingEmptySubsequences: true) {
         let text = String(line)
         let key = "\(timecode)|\(duration)|\(text)"
-        guard seenChunks.insert(key).inserted else { continue }
-        chunks.append((timecode, duration, text))
-        appendChunk(timecode: timecode, duration: duration, text: text)
-        added = true
+        guard keys.insert(key).inserted else { continue }
+        incoming.append((timecode, duration, text))
       }
+    }
+    guard keys != seenChunks else { return }
+    guard seenChunks.isSubset(of: keys) else {
+      rebuild(with: incoming, keys: keys)
+      return
+    }
+    var added = false
+    for chunk in incoming {
+      let key = "\(chunk.timecode)|\(chunk.duration)|\(chunk.text)"
+      guard seenChunks.insert(key).inserted else { continue }
+      chunks.append(chunk)
+      appendChunk(timecode: chunk.timecode, duration: chunk.duration, text: chunk.text)
+      added = true
     }
     guard added else { return }
     appendedChunkCount = chunks.count
     contentGeneration += 1
+  }
+
+  /// 按快照重建：结束时间被修正、事件被淘汰或跳转重发时，libass 里的事件必须整份换掉。
+  private func rebuild(
+    with incoming: [(timecode: Int64, duration: Int64, text: String)], keys: Set<String>
+  ) {
+    chunks = incoming
+    seenChunks = keys
+    recreateTrack()
+    for chunk in chunks {
+      appendChunk(timecode: chunk.timecode, duration: chunk.duration, text: chunk.text)
+    }
+    appendedChunkCount = chunks.count
+    contentGeneration += 1
+    invalidationGeneration += 1
+    lastFrameHasImage = false
+    lastFrameWasCleared = false
   }
 
   func deactivate() {
@@ -252,9 +290,11 @@ final class ASSPlaybackRenderer {
       let jumped = abs(time - lastRenderTime) > 1
       if jumped || now >= boundary {
         // 边界这一刻还在显示、但起点早于边界的事件（字体到达后才上屏的标语、水印）：
-        // 现在换字体会改到它中间，把边界顺延到它结束。跳转不在此列。
-        if !jumped, let end = cueEnd(startingBefore: boundary, at: time) {
-          pendingFontApplyAfter = end
+        // 现在换字体会改到它中间，把边界顺延到它结束；但不超过上限，长事件不能一直挡着。跳转不在此列。
+        if !jumped, now < (pendingFontApplyDeadline ?? now),
+          let end = cueEnd(startingBefore: boundary, at: time)
+        {
+          pendingFontApplyAfter = min(end, pendingFontApplyDeadline ?? end)
         } else {
           applyFonts()
           force = true

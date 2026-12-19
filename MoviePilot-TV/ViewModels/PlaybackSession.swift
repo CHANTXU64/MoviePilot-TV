@@ -62,6 +62,8 @@ final class PlaybackSession: Identifiable {
   private(set) var isStopped = false
   private var lastReportedPause = false
   private var playerObservation: AnyCancellable?
+  /// 账号补核后迁移会补写 `.trackSettings`；正在播放的播放器也要跟上，见 `adoptStoredTextStyle`。
+  private var settingsObservation: AnyCancellable?
   private var progressTask: Task<Void, Never>?
   /// 开始、进度、停止和观看进度写回都排进协调器的队列，按顺序发送，见 `PlaybackReporter`。
   private let reporter: PlaybackReporter
@@ -96,6 +98,10 @@ final class PlaybackSession: Identifiable {
     self.prepared = prepared
     mainProgress = .firstLoad(itemID: prepared.item.id, isExtra: prepared.stream.isExtra, resumeAt: startPosition)
     self.reporter = reporter
+    settingsObservation = scope.apiService?.accountData.changes(for: [.trackSettings])
+      .sink { [weak self] _ in
+        MainActor.assumeIsolated { self?.adoptStoredTextStyle() }
+      }
   }
 
   #if TESTING
@@ -191,6 +197,13 @@ final class PlaybackSession: Identifiable {
     // 迁移补上的系统样式播放器还不知道，同步过去，菜单和后续选择都按最新值来。
     player.adoptStoredStyle(preference)
     return true
+  }
+
+  /// 账号补核后迁移补写的系统样式要跟上正在播放的播放器；用户明确选过系统样式的不覆盖。
+  private func adoptStoredTextStyle() {
+    guard !isStopped, let player else { return }
+    let adopted = player.subtitleStyle.adoptingSystemStyle(from: trackStore.settings.subtitleStyle)
+    player.adoptStoredStyle(adopted)
   }
 
   private func trackSelection(forMainTitle: Bool) -> TrackSelectionPolicy {
@@ -296,6 +309,7 @@ final class PlaybackSession: Identifiable {
     isStopped = true
     endCurrentItem()
     playerObservation = nil
+    settingsObservation = nil
     progressTask?.cancel()
     progressTask = nil
     player?.stop()

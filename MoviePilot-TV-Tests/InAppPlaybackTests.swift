@@ -6210,6 +6210,41 @@ final class PlaybackCoordinatorTests: XCTestCase {
     await reporter.waitForQueued()
   }
 
+  /// 账号补核后迁移补写的样式要跟到正在播放的播放器，不需要重新载入或再切一次样式。
+  func testStyleMigratedAfterPlaybackStartReachesThePlayingPlayer() async throws {
+    let service = APIService.isolatedTestingInstance()
+    let account = Token(
+      access_token: "style-live", token_type: "bearer", super_user: FlexibleBool(false),
+      permissions: ["discovery": true, "search": true, "subscribe": true, "manage": true],
+      user_id: 71, user_name: "style-live", avatar: nil)
+    service.replaceSessionForTesting(
+      baseURL: "https://style-live.local", token: account.access_token, currentUser: account)
+    let store = TrackMemoryStore(accountData: service.accountData)
+    store.settings = .init(audio: .english)
+    let source = ServerMediaSource(id: "v", container: "mkv")
+    let payload = PlaybackPayload(
+      media: .url(URL(string: "http://lan.playback-tests.local/Videos/m1/stream.mkv")!))
+    let stream = PreparedStream(
+      item: ServerMediaItem(id: "m1", kind: .movie), source: source, sources: [source],
+      playSessionID: "style-live", primary: PlaybackRoute(kind: .embyDirect, payload: payload),
+      fallbacks: [], capabilities: .all)
+    let reporter = PlaybackReporter(scope: PlaybackScope(apiService: service))
+    let session = PlaybackSession(
+      prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
+      reporter: reporter, trackStore: store, startup: .init(requested: .now))
+    let (screen, _) = try await startScreenWithEngineStandIn(session)
+    let player = screen.enginePlayer
+    defer { screen.stop() }
+    XCTAssertNil(player.subtitleStyle.profileID)
+
+    // 补核完成，设备级旧样式迁进账号设置：正在播放的播放器要跟上，但不能算用户表过态。
+    store.settings = .init(audio: .english, subtitleStyle: .init(profileID: "large"))
+    try await waitUntil { player.subtitleStyle.profileID == "large" }
+    XCTAssertFalse(player.subtitleStyle.hasChosenSystemStyle, "迁移补上的样式不算用户表过态")
+    session.stop()
+    await reporter.waitForQueued()
+  }
+
   /// 光盘副标题上切文本样式不能写正片记忆，也不改账号默认。
   func testDiscSubtitleTextStyleSwitchKeepsMainTitleMemory() async throws {
     let suite = UUID().uuidString
