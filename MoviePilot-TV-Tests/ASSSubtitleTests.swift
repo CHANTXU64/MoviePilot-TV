@@ -489,7 +489,8 @@ final class ASSSubtitleTests: XCTestCase {
       ])
     XCTAssertEqual(renderer.appendedChunkCount, 2)
 
-    // 引擎淘汰旧事件：不重建，历史事件都留在播放头之后。
+    // 引擎在 400 秒处淘汰 1 秒结束的旧事件：已经过期，忽略，不重建。
+    _ = renderer.render(at: 400, force: true)
     renderer.consume([ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,新", start: 10, end: 20)])
     XCTAssertEqual(renderer.appendedChunkCount, 2, "淘汰不重建")
     guard case .image = renderer.render(at: 0.8, force: true) else {
@@ -533,6 +534,7 @@ final class ASSSubtitleTests: XCTestCase {
       ])
     XCTAssertEqual(renderer.appendedChunkCount, 2)
 
+    _ = renderer.render(at: 12, force: true)
     renderer.consume([
       ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,B", start: 10, end: 20),
       ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,C", start: 30, end: 40),
@@ -543,6 +545,57 @@ final class ASSSubtitleTests: XCTestCase {
     }
     guard case .image = renderer.render(at: 12, force: true) else {
       return XCTFail("快照里的事件照常显示")
+    }
+  }
+
+  /// 刚超过上限、只能回收一两条历史时不为它们重建整轨。
+  @MainActor
+  func testRendererSkipsSmallReclaims() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer(chunkLimit: 4))
+    renderer.setGeometry(
+      frameSize: CGSize(width: 384, height: 216), storageSize: CGSize(width: 384, height: 216),
+      pixelAspect: 1, scale: 1)
+    renderer.activate(
+      header: Self.assHeader,
+      events: [
+        ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,A", start: 0, end: 1),
+        ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,B", start: 10, end: 20),
+        ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,C", start: 30, end: 40),
+        ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,D", start: 50, end: 60),
+      ])
+    _ = renderer.render(at: 400, force: true)
+
+    renderer.consume([
+      ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,B", start: 10, end: 20),
+      ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,C", start: 30, end: 40),
+      ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,D", start: 50, end: 60),
+      ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,E", start: 70, end: 80),
+    ])
+    XCTAssertEqual(renderer.appendedChunkCount, 5, "回收比例不足 25% 不重建")
+    guard case .image = renderer.render(at: 75, force: true) else {
+      return XCTFail("新事件照常显示")
+    }
+  }
+
+  /// 引擎把结束时间改到过去后，在同一次发布里把它淘汰：本地不能继续按旧结束时间显示。
+  @MainActor
+  func testRendererDropsACueCorrectedIntoThePastAndPrunedInOneSnapshot() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    renderer.setGeometry(
+      frameSize: CGSize(width: 384, height: 216), storageSize: CGSize(width: 384, height: 216),
+      pixelAspect: 1, scale: 1)
+    renderer.activate(
+      header: Self.assHeader,
+      events: [ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,长事件", start: 1, end: 4000)])
+    guard case .image = renderer.render(at: 500, force: true) else {
+      return XCTFail("旧结束时间下应显示")
+    }
+
+    // 500 秒时结束时间修正为 100 秒，超出 300 秒保留窗口被直接淘汰：快照里没有它。
+    renderer.consume([])
+    XCTAssertEqual(renderer.appendedChunkCount, 0)
+    guard case .cleared = renderer.render(at: 500, force: true) else {
+      return XCTFail("修正后已经过期的事件不能继续显示")
     }
   }
 

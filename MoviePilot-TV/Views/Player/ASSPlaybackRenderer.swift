@@ -44,11 +44,18 @@ final class ASSPlaybackRenderer {
   /// 已经喂给 libass 的事件行，字体换掉后要按新字体重排，换轨时清空。
   /// 引擎淘汰的历史事件仍留在这里：它们都在播放头之后，清掉只会换来整轨重建。
   private var chunks: [(timecode: Int64, duration: Int64, text: String)] = []
-  /// libass 里实际保留的事件行：`timecode|text` → 时长（毫秒）。真实文件的 ReadOrder 常写死为 0，
+  /// 一条事件行的身份：起点（毫秒）加文本。引擎重发同一行、只改结束时间时身份不变。
+  private struct CueIdentity: Hashable {
+    let timecode: Int64
+    let text: String
+  }
+  /// libass 里实际保留的事件行 → 时长（毫秒）。真实文件的 ReadOrder 常写死为 0，
   /// 去重不能交给 libass；引擎重发同一个事件并修正结束时间时，也靠它发现要替换。
-  private var identities: [String: Int64] = [:]
+  private var identities: [CueIdentity: Int64] = [:]
   /// 事件行数的兜底上限：超过后且引擎快照已经淘汰了历史事件时，按快照重建一次。
   private let chunkLimit: Int
+  /// 兜底清理至少要能回收这么多比例的历史事件，避免为几条事件重建整轨。
+  private static let minimumReclaimRatio = 0.25
   private var lastFrameHasImage = false
   /// 上一次已经让调用方清空了画面。没有字幕的时段每帧都会走到这里，清过就不再重复清。
   private var lastFrameWasCleared = false
@@ -196,8 +203,8 @@ final class ASSPlaybackRenderer {
   /// 已淘汰的历史事件留在 libass 里不清理（都在播放头之后），只有结束时间被修正时才整轨重放。
   func consume(_ events: [ASSSubtitleEvent]) {
     guard track != nil else { return }
-    var seen = Set<String>()
-    var incoming: [(identity: String, timecode: Int64, duration: Int64, text: String)] = []
+    var seen = Set<CueIdentity>()
+    var incoming: [(identity: CueIdentity, timecode: Int64, duration: Int64, text: String)] = []
     for event in events {
       // 畸形时间戳（NaN / 无穷）会让下面的整数转换直接 trap，宁可丢掉这条事件。
       guard event.start.isFinite, event.end.isFinite else { continue }
@@ -207,10 +214,21 @@ final class ASSPlaybackRenderer {
       // 引擎一个 cue 里可能拼了同一时刻的多条事件行（每个报文矩形一条），逐条追加。
       for line in event.text.split(separator: "\n", omittingEmptySubsequences: true) {
         let text = String(line)
-        let identity = "\(timecode)|\(text)"
+        let identity = CueIdentity(timecode: timecode, text: text)
         guard seen.insert(identity).inserted else { continue }
         incoming.append((identity, timecode, duration, text))
       }
+    }
+    // 引擎先修正结束时间、再淘汰过期事件，同一个快照里可能直接看不到这条了：本地还按旧结束时间
+    // 就会留下残影。只有本地已知结束时间已经过去的消失，才算正常淘汰、可以忽略。
+    let snapshot = Set(incoming.map(\.identity))
+    let now = lastRenderTime.isFinite ? Int64((lastRenderTime * 1000).rounded()) : 0
+    var dropped = false
+    for (identity, duration) in identities
+    where !snapshot.contains(identity) && identity.timecode + duration > now {
+      identities[identity] = nil
+      chunks.removeAll { $0.timecode == identity.timecode && $0.text == identity.text }
+      dropped = true
     }
     var revised = false
     var added = false
@@ -220,7 +238,7 @@ final class ASSPlaybackRenderer {
         // 引擎修正了已经发布过的结束时间（包括淘汰后重发的旧事件）：替换掉 libass 里的旧事件。
         identities[line.identity] = line.duration
         if let index = chunks.firstIndex(where: {
-          $0.timecode == line.timecode && $0.text == line.text
+          $0.timecode == line.identity.timecode && $0.text == line.identity.text
         }) {
           chunks[index].duration = line.duration
         }
@@ -232,21 +250,24 @@ final class ASSPlaybackRenderer {
       appendChunk(timecode: line.timecode, duration: line.duration, text: line.text)
       added = true
     }
-    if revised {
+    if revised || dropped {
       rebuildTrack()
     } else if added {
       appendedChunkCount = chunks.count
       contentGeneration += 1
-      // 兜底：引擎已经淘汰了历史事件、而本地积压超过上限时，按快照重建一次丢掉历史。
-      if chunks.count > chunkLimit, incoming.count < chunks.count {
-        resetToSnapshot(incoming)
+      // 兜底：本地积压超过上限、且能回收足够多的历史事件时，按快照重建一次。
+      if chunks.count > chunkLimit {
+        let reclaimable = chunks.count - incoming.count
+        if reclaimable > 0, Double(reclaimable) >= Double(chunks.count) * Self.minimumReclaimRatio {
+          resetToSnapshot(incoming)
+        }
       }
     }
   }
 
   /// 按引擎快照整份重建，丢掉本地积压的历史事件。
   private func resetToSnapshot(
-    _ incoming: [(identity: String, timecode: Int64, duration: Int64, text: String)]
+    _ incoming: [(identity: CueIdentity, timecode: Int64, duration: Int64, text: String)]
   ) {
     chunks = incoming.map { ($0.timecode, $0.duration, $0.text) }
     identities = Dictionary(uniqueKeysWithValues: incoming.map { ($0.identity, $0.duration) })
