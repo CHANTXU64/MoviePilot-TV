@@ -228,6 +228,45 @@ final class PermissionScopedLoadViewModelTests: XCTestCase {
     XCTAssertNil(viewModel.loadErrorMessage)
   }
 
+  /// 失败回包到达前整理入口的权限条件已变化（从文件管理切到被关闭的历史记录）：
+  /// 不能再把错误写进页面。只改表单、不切会话，确保真的走到失败分支的 guard。
+  func testReorganizeFailureAfterTransferPermissionChangesDoesNotPublishError()
+    async throws
+  {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(PermissionScopedLoadURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(PermissionScopedLoadURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = PermissionScopedServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await PermissionScopedLoadURLProtocol.stub.reset()
+    await PermissionScopedLoadURLProtocol.stub.fail(
+      path: "/api/v1/storage/directories", statusCode: 503)
+    await PermissionScopedLoadURLProtocol.stub.suspend(
+      path: "/api/v1/storage/directories")
+    service.baseURLForTesting = "http://permission-scoped-load.local"
+    configureManageUser(service, features: ["manage.history": false])
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+
+    let viewModel = ReorganizeViewModel(logIds: [], fileItem: nil, apiService: service)
+    let loadTask = Task { await viewModel.loadConfig() }
+    try await waitUntil("directory request started") {
+      await PermissionScopedLoadURLProtocol.stub.requestCount(
+        method: "GET", path: "/api/v1/storage/directories") == 1
+    }
+
+    // 文件管理可用时入口已放行；切到历史记录后 canTransfer 变为 false，但不换会话。
+    viewModel.form.logid = 1
+    await PermissionScopedLoadURLProtocol.stub.release(
+      path: "/api/v1/storage/directories")
+    await loadTask.value
+
+    XCTAssertTrue(viewModel.directories.isEmpty)
+    XCTAssertTrue(viewModel.storages.isEmpty)
+    XCTAssertNil(viewModel.loadErrorMessage)
+  }
+
   private func configureSearchUser(_ service: APIService) {
     service.tokenForTesting = "search-user"
     service.currentUserForTesting = Token(

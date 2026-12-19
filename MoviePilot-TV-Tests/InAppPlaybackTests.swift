@@ -498,9 +498,16 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertTrue(config.value.isEmpty)
   }
 
-  func testMediaServerConfigListTreatsNullOrMissingValueAsEmpty() throws {
+  func testMediaServerConfigListTreatsNullValueAsEmpty() throws {
     XCTAssertTrue(try decode(MediaServerConfigList.self, #"{"value":null}"#).value.isEmpty)
-    XCTAssertTrue(try decode(MediaServerConfigList.self, #"{}"#).value.isEmpty)
+  }
+
+  /// 后端始终返回 `value` 键；缺键说明回包不是这个接口，不能静默当成没有服务器。
+  func testMediaServerConfigListRejectsMissingValueKey() {
+    XCTAssertThrowsError(try decode(MediaServerConfigList.self, #"{}"#))
+    XCTAssertThrowsError(
+      try decode(MediaServerConfigList.self, #"{"success":true,"data":null}"#))
+    XCTAssertThrowsError(try decode(MediaServerConfigList.self, #"{"error":"upstream down"}"#))
   }
 
   func testMediaServerConfigListRejectsNonArrayValue() {

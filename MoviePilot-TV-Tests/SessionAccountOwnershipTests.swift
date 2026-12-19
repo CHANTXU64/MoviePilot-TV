@@ -2387,7 +2387,6 @@ final class SessionAccountOwnershipTests: XCTestCase {
     await stub.respond("/site/rss", json: "[]")
     await stub.respond("/download/clients", json: "[]")
     await stub.respond("/download/paths", json: "[]")
-    await stub.respond("/system/setting/public/Directories", json: #"{"value":[]}"#)
     await stub.resumeHeld()
     let ready = await open.value
     XCTAssertTrue(ready)

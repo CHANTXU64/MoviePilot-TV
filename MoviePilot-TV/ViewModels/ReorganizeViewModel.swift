@@ -522,14 +522,17 @@ class ReorganizeViewModel: ObservableObject {
       )
 
     } catch is CancellationError {
-      // 目录和存储哪个先被取消都一样：不发布、不报错；只有会话已变才清掉旧配置。
-      if !apiService.isSessionUnchanged(from: sessionSnapshot) {
+      // 目录和存储哪个先被取消都一样：不发布、不报错；会话或权限已变才清掉旧配置。
+      if !apiService.isSessionUnchanged(from: sessionSnapshot) || !canTransfer {
         clearLoadedConfig()
       }
       return
     } catch {
-      Logger.error("Failed to load reorganize options: \(error)")
       clearLoadedConfig()
+      // 失败回包只是旧请求的回执：切账号、撤权或任务取消后不能再写错误状态。
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: sessionSnapshot), canTransfer
+      else { return }
+      Logger.error("Failed to load reorganize options: \(error)")
       loadErrorMessage = APIError.readFailureText(error, fallback: "整理设置加载失败，请重试。")
     }
   }

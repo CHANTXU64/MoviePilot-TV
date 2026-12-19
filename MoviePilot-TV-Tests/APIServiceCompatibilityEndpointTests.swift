@@ -352,15 +352,21 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     XCTAssertTrue(paths.contains("/api/v1/system/setting/public/Directories"))
     XCTAssertFalse(paths.contains("/api/v1/storage/directories"))
 
-    // v2 没配置过目录时 value 为 null 或缺键，回退路径同样按空列表处理。
+    // v2 没配置过目录时 value 为 null，回退路径按空列表处理。
     await CompatibilityEndpointURLProtocol.stub.setPublicDirectoriesResponse(
       #"{"success":true,"data":{"value":null}}"#.data(using: .utf8))
     let nullValueDirectories = try await service.fetchLibraryDirectories()
     XCTAssertTrue(nullValueDirectories.isEmpty)
-    await CompatibilityEndpointURLProtocol.stub.setPublicDirectoriesResponse(
-      #"{"success":true,"data":{}}"#.data(using: .utf8))
-    let missingValueDirectories = try await service.fetchLibraryDirectories()
-    XCTAssertTrue(missingValueDirectories.isEmpty)
+
+    // 缺 value 键或 data 为 null 说明回包不是公开目录配置，不能静默当成空目录。
+    for response in [#"{"success":true,"data":{}}"#, #"{"success":true,"data":null}"#] {
+      await CompatibilityEndpointURLProtocol.stub.setPublicDirectoriesResponse(
+        response.data(using: .utf8))
+      do {
+        _ = try await service.fetchLibraryDirectories()
+        XCTFail("回包 \(response) 应按解码失败处理")
+      } catch {}
+    }
   }
 
   func testSubscriptionActionsMatchBackendSuccessResponseContract() async throws {

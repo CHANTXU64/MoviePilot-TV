@@ -3416,11 +3416,27 @@ class APIService: ObservableObject {
       return try await decodeOrUnwrap([TransferDirectoryConf].self, from: data)
     }
     struct ConfigValue: Decodable {
-      let value: [TransferDirectoryConf]?
+      let value: [TransferDirectoryConf]
+
+      private enum CodingKeys: String, CodingKey {
+        case value
+      }
+
+      init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        // 公开设置接口始终返回 value；缺键是协议不匹配，不能静默当成空目录。
+        guard container.contains(.value) else {
+          throw DecodingError.keyNotFound(
+            CodingKeys.value,
+            DecodingError.Context(
+              codingPath: container.codingPath, debugDescription: "公开目录配置缺少 value 键"))
+        }
+        value = try container.decodeIfPresent([TransferDirectoryConf].self, forKey: .value) ?? []
+      }
     }
     let data = try await bearerRequest(endpoint: "/system/setting/public/Directories")
     let config = try await decodeOrUnwrap(ConfigValue.self, from: data)
-    return config.value ?? []
+    return config.value
   }
 
   /// 电视剧默认订阅配置里的包含规则。试看订阅创建时包含规则写成拒绝所有资源，写试看规则时没指定包含规则就换回它；

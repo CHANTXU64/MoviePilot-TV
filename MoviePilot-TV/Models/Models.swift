@@ -1558,8 +1558,14 @@ nonisolated struct MediaServerConfigList: Decodable, Sendable {
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
-    // 与 Web 的 `result.value ?? []` 一致：没有配置过媒体服务器时后端回 `value: null`，缺键同样按空列表。
-    // 只对 null/缺键放行，字符串、对象等真畸形仍由 `decodeIfPresent` 抛错。
+    // 后端始终返回 `value` 键；未配置媒体服务器时是 `value: null`。缺键说明回包不是
+    // 这个接口（或被代理换成了别的 JSON），不能静默当成“没有服务器”。
+    guard container.contains(.value) else {
+      throw DecodingError.keyNotFound(
+        CodingKeys.value,
+        DecodingError.Context(
+          codingPath: container.codingPath, debugDescription: "媒体服务器配置缺少 value 键"))
+    }
     let entries = try container.decodeIfPresent([LossyDecodable<MediaServerConf>].self, forKey: .value)
     // 刻意不用 `LossyDecodable.decodeArray`：它的“非空但全部无效即报错”适合条目列表；
     // 通用设置列表的空态合法，全部无效表示没有可用服务器，不是回包无法识别。
@@ -1741,10 +1747,8 @@ struct TransferDirectoryConf: Codable, Hashable {
   let name: String?
   /// 存储
   ///
-  /// F-135 加固：后端 schema 是 `Optional[str]`，`storage/directories` 返回的目录投影
-  /// 仍可能缺这个键（原始配置不做字段校验）。
-  /// 保持非可选会让**整个目录数组**解码失败 —— 手动整理页会整体报错且重试无效。
-  /// 故取可选，缺省在生成 URI 处按「本地目录」处理。
+  /// 后端 schema 是 `Optional[str]`，目录投影可能缺这个键；保持可选避免整批目录
+  /// 解码失败。缺省按本地存储处理（跨存储比较时视为 `local`）。
   let storage: String?
   /// 下载目录
   let download_path: String?
