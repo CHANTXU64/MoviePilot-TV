@@ -41,10 +41,14 @@ final class ASSPlaybackRenderer {
   nonisolated(unsafe) private var track: UnsafeMutablePointer<ASS_Track>?
   /// 当前轨的脚本头。换字体后要按它重建 track。
   private var header: String?
-  /// 已经喂给 libass 的事件行，字体换掉后要按新字体重排。
+  /// 已经喂给 libass 的事件行，字体换掉后要按新字体重排，换轨时清空。
+  /// 引擎淘汰的历史事件仍留在这里：它们都在播放头之后，清掉只会换来整轨重建。
   private var chunks: [(timecode: Int64, duration: Int64, text: String)] = []
-  /// 内容去重。真实文件的 ReadOrder 常写死为 0，不能交给 libass 去重。
-  private var seenChunks: Set<String> = []
+  /// libass 里实际保留的事件行：`timecode|text` → 时长（毫秒）。真实文件的 ReadOrder 常写死为 0，
+  /// 去重不能交给 libass；引擎重发同一个事件并修正结束时间时，也靠它发现要替换。
+  private var identities: [String: Int64] = [:]
+  /// 事件行数的兜底上限：超过后且引擎快照已经淘汰了历史事件时，按快照重建一次。
+  private let chunkLimit: Int
   private var lastFrameHasImage = false
   /// 上一次已经让调用方清空了画面。没有字幕的时段每帧都会走到这里，清过就不再重复清。
   private var lastFrameWasCleared = false
@@ -65,12 +69,12 @@ final class ASSPlaybackRenderer {
   private(set) var contentGeneration: UInt64 = 0
   /// 每次换轨或换字体加一；这两件事会改变排版，播放界面要强制重画。
   private(set) var invalidationGeneration: UInt64 = 0
-  /// 当前快照里的事件行数，测试用。
+  /// libass 里累积的事件行数，测试用。
   private(set) var appendedChunkCount = 0
   /// 最近一次设置的字幕画布尺寸（像素）。
   private(set) var frameSize = CGSize.zero
 
-  init?() {
+  init?(chunkLimit: Int = 20_000) {
     guard let library = ass_library_init() else {
       Logger.warning("[Playback] libass 库初始化失败")
       return nil
@@ -83,6 +87,7 @@ final class ASSPlaybackRenderer {
     }
     self.library = library
     self.renderer = renderer
+    self.chunkLimit = chunkLimit
     // 默认字体用有中文字形的 PingFang SC；Helvetica 没有中文字形，缺字体时中文字幕会变方框。
     "PingFang SC".withCString { family in
       ass_set_fonts(renderer, nil, family, Int32(ASS_FONTPROVIDER_CORETEXT.rawValue), nil, 1)
@@ -176,7 +181,7 @@ final class ASSPlaybackRenderer {
     self.header = normalized
     lastRenderTime = .nan
     chunks.removeAll()
-    seenChunks.removeAll()
+    identities.removeAll()
     appendedChunkCount = 0
     recreateTrack()
     // 换轨是断点：待应用的字体直接生效，不必再等刚才那句结束。
@@ -187,12 +192,12 @@ final class ASSPlaybackRenderer {
     lastFrameWasCleared = false
   }
 
-  /// 当前轨的新快照。引擎发布的是整份保留列表：新事件按内容去重后追加；出现被修正结束时间
-  /// 或已淘汰的事件时按快照重建 track，否则旧事件会继续按旧时间显示，内存也会一直涨。
+  /// 当前轨的新快照。引擎发布的是整份保留列表，但没有标记增删：这里按事件行身份去重后追加，
+  /// 已淘汰的历史事件留在 libass 里不清理（都在播放头之后），只有结束时间被修正时才整轨重放。
   func consume(_ events: [ASSSubtitleEvent]) {
     guard track != nil else { return }
-    var keys = Set<String>()
-    var incoming: [(timecode: Int64, duration: Int64, text: String)] = []
+    var seen = Set<String>()
+    var incoming: [(identity: String, timecode: Int64, duration: Int64, text: String)] = []
     for event in events {
       // 畸形时间戳（NaN / 无穷）会让下面的整数转换直接 trap，宁可丢掉这条事件。
       guard event.start.isFinite, event.end.isFinite else { continue }
@@ -202,35 +207,54 @@ final class ASSPlaybackRenderer {
       // 引擎一个 cue 里可能拼了同一时刻的多条事件行（每个报文矩形一条），逐条追加。
       for line in event.text.split(separator: "\n", omittingEmptySubsequences: true) {
         let text = String(line)
-        let key = "\(timecode)|\(duration)|\(text)"
-        guard keys.insert(key).inserted else { continue }
-        incoming.append((timecode, duration, text))
+        let identity = "\(timecode)|\(text)"
+        guard seen.insert(identity).inserted else { continue }
+        incoming.append((identity, timecode, duration, text))
       }
     }
-    guard keys != seenChunks else { return }
-    guard seenChunks.isSubset(of: keys) else {
-      rebuild(with: incoming, keys: keys)
-      return
-    }
+    var revised = false
     var added = false
-    for chunk in incoming {
-      let key = "\(chunk.timecode)|\(chunk.duration)|\(chunk.text)"
-      guard seenChunks.insert(key).inserted else { continue }
-      chunks.append(chunk)
-      appendChunk(timecode: chunk.timecode, duration: chunk.duration, text: chunk.text)
+    for line in incoming {
+      if let existing = identities[line.identity] {
+        guard existing != line.duration else { continue }
+        // 引擎修正了已经发布过的结束时间（包括淘汰后重发的旧事件）：替换掉 libass 里的旧事件。
+        identities[line.identity] = line.duration
+        if let index = chunks.firstIndex(where: {
+          $0.timecode == line.timecode && $0.text == line.text
+        }) {
+          chunks[index].duration = line.duration
+        }
+        revised = true
+        continue
+      }
+      identities[line.identity] = line.duration
+      chunks.append((line.timecode, line.duration, line.text))
+      appendChunk(timecode: line.timecode, duration: line.duration, text: line.text)
       added = true
     }
-    guard added else { return }
-    appendedChunkCount = chunks.count
-    contentGeneration += 1
+    if revised {
+      rebuildTrack()
+    } else if added {
+      appendedChunkCount = chunks.count
+      contentGeneration += 1
+      // 兜底：引擎已经淘汰了历史事件、而本地积压超过上限时，按快照重建一次丢掉历史。
+      if chunks.count > chunkLimit, incoming.count < chunks.count {
+        resetToSnapshot(incoming)
+      }
+    }
   }
 
-  /// 按快照重建：结束时间被修正、事件被淘汰或跳转重发时，libass 里的事件必须整份换掉。
-  private func rebuild(
-    with incoming: [(timecode: Int64, duration: Int64, text: String)], keys: Set<String>
+  /// 按引擎快照整份重建，丢掉本地积压的历史事件。
+  private func resetToSnapshot(
+    _ incoming: [(identity: String, timecode: Int64, duration: Int64, text: String)]
   ) {
-    chunks = incoming
-    seenChunks = keys
+    chunks = incoming.map { ($0.timecode, $0.duration, $0.text) }
+    identities = Dictionary(uniqueKeysWithValues: incoming.map { ($0.identity, $0.duration) })
+    rebuildTrack()
+  }
+
+  /// 清空 track 再按顺序喂一遍：字体变化、结束时间修正和兜底清理都走这里。
+  private func rebuildTrack() {
     recreateTrack()
     for chunk in chunks {
       appendChunk(timecode: chunk.timecode, duration: chunk.duration, text: chunk.text)
@@ -249,7 +273,7 @@ final class ASSPlaybackRenderer {
     track = nil
     header = nil
     chunks.removeAll()
-    seenChunks.removeAll()
+    identities.removeAll()
     appendedChunkCount = 0
     lastFrameHasImage = false
     lastFrameWasCleared = false
@@ -327,7 +351,7 @@ final class ASSPlaybackRenderer {
     if let track { ass_free_track(track) }
     track = nil
     guard let header, let newTrack = ass_new_track(library) else { return }
-    // 真实文件的 ReadOrder 常写死为 0，去重由 `seenChunks` 负责。
+    // 真实文件的 ReadOrder 常写死为 0，去重由 `identities` 负责。
     ass_set_check_readorder(newTrack, 0)
     feedHeader(header, to: newTrack)
     track = newTrack

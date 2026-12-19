@@ -474,9 +474,9 @@ final class ASSSubtitleTests: XCTestCase {
     }
   }
 
-  /// 引擎淘汰掉的事件要从 libass 里移除；之后新增事件仍走增量追加。
+  /// 引擎淘汰的历史事件留在 libass 里不重建；重发同一个事件并修正结束时间时才整轨重放。
   @MainActor
-  func testRendererFollowsTheEngineRetainedSnapshot() throws {
+  func testRendererKeepsPrunedCuesUntilTheirEndIsCorrected() throws {
     let renderer = try XCTUnwrap(ASSPlaybackRenderer())
     renderer.setGeometry(
       frameSize: CGSize(width: 384, height: 216), storageSize: CGSize(width: 384, height: 216),
@@ -489,20 +489,61 @@ final class ASSSubtitleTests: XCTestCase {
       ])
     XCTAssertEqual(renderer.appendedChunkCount, 2)
 
+    // 引擎淘汰旧事件：不重建，历史事件都留在播放头之后。
     renderer.consume([ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,新", start: 10, end: 20)])
-    XCTAssertEqual(renderer.appendedChunkCount, 1, "淘汰后只保留快照里的事件")
-    guard case .cleared = renderer.render(at: 0.5, force: true) else {
-      return XCTFail("被淘汰的事件不能再出图")
-    }
-    guard case .image = renderer.render(at: 12, force: true) else {
-      return XCTFail("保留的事件照常显示")
+    XCTAssertEqual(renderer.appendedChunkCount, 2, "淘汰不重建")
+    guard case .image = renderer.render(at: 0.8, force: true) else {
+      return XCTFail("保留下来的历史事件照常可画")
     }
 
+    // 向后跳转后引擎重发旧事件并修正结束时间：必须替换掉旧的那条。
     renderer.consume([
+      ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,旧", start: 0, end: 0.5),
+      ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,新", start: 10, end: 20),
+    ])
+    XCTAssertEqual(renderer.appendedChunkCount, 2)
+    guard case .cleared = renderer.render(at: 0.8, force: true) else {
+      return XCTFail("修正后的结束时间要生效")
+    }
+    guard case .image = renderer.render(at: 12, force: true) else {
+      return XCTFail("其他事件照常显示")
+    }
+
+    // 之后新增事件仍按增量追加。
+    renderer.consume([
+      ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,旧", start: 0, end: 0.5),
       ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,新", start: 10, end: 20),
       ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,后", start: 30, end: 40),
     ])
-    XCTAssertEqual(renderer.appendedChunkCount, 2, "新事件按增量追加")
+    XCTAssertEqual(renderer.appendedChunkCount, 3)
+  }
+
+  /// 事件行超过上限、且引擎已经淘汰过历史事件时，按快照兜底重建一次。
+  @MainActor
+  func testRendererDropsHistoryAfterTheChunkLimit() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer(chunkLimit: 2))
+    renderer.setGeometry(
+      frameSize: CGSize(width: 384, height: 216), storageSize: CGSize(width: 384, height: 216),
+      pixelAspect: 1, scale: 1)
+    renderer.activate(
+      header: Self.assHeader,
+      events: [
+        ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,A", start: 0, end: 1),
+        ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,B", start: 10, end: 20),
+      ])
+    XCTAssertEqual(renderer.appendedChunkCount, 2)
+
+    renderer.consume([
+      ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,B", start: 10, end: 20),
+      ASSSubtitleEvent(text: "0,0,Default,,0,0,0,,C", start: 30, end: 40),
+    ])
+    XCTAssertEqual(renderer.appendedChunkCount, 2, "超过上限后按快照丢掉 A")
+    guard case .cleared = renderer.render(at: 0.5, force: true) else {
+      return XCTFail("被丢掉的历史事件不再出图")
+    }
+    guard case .image = renderer.render(at: 12, force: true) else {
+      return XCTFail("快照里的事件照常显示")
+    }
   }
 
   /// 注入一份真实的系统字体附件后再渲染：验证 `ass_add_font` → 重新 `ass_set_fonts` 的注入路径
