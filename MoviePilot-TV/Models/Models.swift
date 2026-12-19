@@ -1728,12 +1728,15 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
 /// 数据转移/保存路径配置
 struct TransferDirectoryConf: Codable, Hashable {
   /// 名称
-  let name: String
+  ///
+  /// 后端 schema 是 `Optional[str]`，目录投影可能返回 null；名称不参与手动整理的
+  /// 寻址，缺失时保留目录本身。
+  let name: String?
   /// 存储
   ///
-  /// F-135 加固：后端 schema 是 `Optional[str]`，而 `system/setting/public/Directories`
-  /// 返回的是**未经校验的原始配置**（写入路径也不做字段校验），所以该键可能缺失。
-  /// 保持非可选会让**整个目录数组**解码失败 —— 添加下载页会整体报错且重试无效。
+  /// F-135 加固：后端 schema 是 `Optional[str]`，`storage/directories` 返回的目录投影
+  /// 仍可能缺这个键（原始配置不做字段校验）。
+  /// 保持非可选会让**整个目录数组**解码失败 —— 手动整理页会整体报错且重试无效。
   /// 故取可选，缺省在生成 URI 处按「本地目录」处理。
   let storage: String?
   /// 下载目录
@@ -1743,7 +1746,10 @@ struct TransferDirectoryConf: Codable, Hashable {
   /// 存储
   let library_storage: String?
   /// 转移方式
-  let transfer_type: String
+  ///
+  /// 后端 schema 是 `Optional[str]`，缺省表示沿用目录自身配置；保持非可选会让
+  /// 一条没有该键的旧配置拖垮整个目录数组。
+  let transfer_type: String?
   /// 是否刮削
   let scraping: FlexibleBool?
   /// 分类目录

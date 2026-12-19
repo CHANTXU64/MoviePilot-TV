@@ -16,7 +16,7 @@ final class PermissionScopedLoadViewModelTests: XCTestCase {
 
     await PermissionScopedLoadURLProtocol.stub.reset()
     await PermissionScopedLoadURLProtocol.stub.suspend(
-      path: "/api/v1/system/setting/public/Directories")
+      path: "/api/v1/download/paths")
     service.baseURLForTesting = "http://permission-scoped-load.local"
     configureSearchUser(service)
 
@@ -24,12 +24,12 @@ final class PermissionScopedLoadViewModelTests: XCTestCase {
     let loadTask = Task { await viewModel.loadData() }
     try await waitUntil("directories request started") {
       await PermissionScopedLoadURLProtocol.stub.requestCount(
-        method: "GET", path: "/api/v1/system/setting/public/Directories") == 1
+        method: "GET", path: "/api/v1/download/paths") == 1
     }
 
     configureNoSearchUser(service)
     await PermissionScopedLoadURLProtocol.stub.release(
-      path: "/api/v1/system/setting/public/Directories")
+      path: "/api/v1/download/paths")
     await loadTask.value
 
     XCTAssertTrue(viewModel.downloaders.isEmpty)
@@ -114,6 +114,7 @@ final class PermissionScopedLoadViewModelTests: XCTestCase {
       path: "/api/v1/system/setting/public/Storages")
     service.baseURLForTesting = "http://permission-scoped-load.local"
     configureManageUser(service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.4")
 
     let viewModel = ReorganizeViewModel(logIds: [], fileItem: nil, apiService: service)
     let loadTask = Task { await viewModel.loadConfig() }
@@ -130,6 +131,9 @@ final class PermissionScopedLoadViewModelTests: XCTestCase {
     XCTAssertTrue(viewModel.directories.isEmpty)
     XCTAssertTrue(viewModel.storages.isEmpty)
     XCTAssertEqual(viewModel.targetDirectoryOptions.map(\.value), [""])
+    let directoryRequests = await PermissionScopedLoadURLProtocol.stub.requestCount(
+      method: "GET", path: "/api/v1/storage/directories")
+    XCTAssertEqual(directoryRequests, 1, "整理目录走结构化接口，不回退公开配置")
   }
 
   private func configureSearchUser(_ service: APIService) {
@@ -321,11 +325,14 @@ private actor PermissionScopedLoadURLProtocolStub {
     case ("GET", "/api/v1/download/clients"):
       data = #"[{"name":"qbittorrent","type":"qbittorrent","enabled":true}]"#
         .data(using: .utf8)!
-    case ("GET", "/api/v1/system/setting/public/Directories"):
-      data = #"{"value":[{"name":"电影","storage":"local","download_path":"/downloads","library_path":"/media/movie","library_storage":"local","transfer_type":"move","scraping":true,"library_category_folder":false,"library_type_folder":false}]}"#
+    case ("GET", "/api/v1/download/paths"):
+      data = #"{"success":true,"data":[{"name":"电影","storage":"local","download_path":"/downloads","save_path":"/downloads"}]}"#
         .data(using: .utf8)!
     case ("GET", "/api/v1/system/setting/public/Storages"):
       data = #"{"value":[{"name":"local","type":"local"}]}"#.data(using: .utf8)!
+    case ("GET", "/api/v1/storage/directories"):
+      data = #"{"success":true,"data":[{"name":"电影库","library_path":"/media/movie","library_storage":"local","transfer_type":"move"}]}"#
+        .data(using: .utf8)!
     default:
       throw URLError(.badServerResponse)
     }

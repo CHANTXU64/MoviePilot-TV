@@ -57,7 +57,7 @@ final class EpisodeTrialRuleViewModel: ObservableObject {
     do {
       async let sites = apiService.fetchSites()
       async let downloaders = apiService.fetchDownloadClients()
-      async let directories = apiService.fetchDirectories()
+      async let directories = apiService.fetchDownloadDirectories()
       async let filterGroups = apiService.fetchFilterRuleGroups()
       let loaded = try await (sites, downloaders, directories, filterGroups)
       guard apiService.isSessionUnchanged(from: session) else { return }

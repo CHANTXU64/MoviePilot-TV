@@ -483,7 +483,7 @@ class ReorganizeViewModel: ObservableObject {
     isLoading = true
     defer { isLoading = false }
     do {
-      async let dirsTask = apiService.fetchDirectories()
+      async let dirsTask = apiService.fetchLibraryDirectories()
       async let storagesTask = apiService.fetchStorages()
 
       let (loadedDirectories, loadedStorages) = try await (dirsTask, storagesTask)

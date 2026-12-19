@@ -3399,16 +3399,23 @@ class APIService: ObservableObject {
     return SearchSiteScope(sites: try await load("/site/rss"), range: .subscription)
   }
 
-  /// 获取目录配置
-  /// - 对应前端: MoviePilot-Frontend/src/views/setting/AccountSettingDirectory.vue
-  /// - 应用场景: 添加下载时选择目标存储目录
-  func fetchDirectories() async throws -> [TransferDirectoryConf] {
+  /// 获取手动整理可选的媒体库目录
+  /// - 对应前端: MoviePilot-Frontend/src/api/storage.ts（`listTransferDirectories({ directory_type: 'library' })`）
+  /// - 应用场景: 手动整理选择目标媒体库目录
+  /// - 版本: `/storage/directories` 自 v3.0.0 起才有；v2 和版本读不出时回退公开目录配置
+  ///   （新行为版本限制：读不出不走新接口，旧接口在 v3 上仍然可用）。回退分支没有
+  ///   `directory_type` 过滤，返回全量目录，由调用方按 `library_path` 是否为空筛出媒体库。
+  func fetchLibraryDirectories() async throws -> [TransferDirectoryConf] {
+    if BackendVersionGate.isAvailableForReading(since: "v3.0.0", version: backendVersion) {
+      let endpoint = try buildEndpoint(path: "/storage/directories", params: ["directory_type": "library"])
+      let data = try await bearerRequest(endpoint: endpoint)
+      return try await decodeOrUnwrap([TransferDirectoryConf].self, from: data)
+    }
     struct ConfigValue: Decodable {
       let value: [TransferDirectoryConf]?
     }
     let data = try await bearerRequest(endpoint: "/system/setting/public/Directories")
     let config = try await decodeOrUnwrap(ConfigValue.self, from: data)
-    // 从未配置过目录的后端返回 null；不能当成解码失败，否则添加下载、订阅、整理和试看规则都跑不起来。
     return config.value ?? []
   }
 

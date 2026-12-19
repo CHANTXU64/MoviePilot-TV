@@ -2114,7 +2114,8 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
         "custom filter rules",
         "indexer sites",
         "storages",
-        "directories",
+        "download paths",
+        "library directories",
         "download clients",
       ]
     ) { service, config in
@@ -2180,8 +2181,16 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
       await runBackendCompatibilityStep("storages", service: service, config: config) {
         _ = try await service.fetchStorages()
       }
-      await runBackendCompatibilityStep("directories", service: service, config: config) {
-        _ = try await service.fetchDirectories()
+      await runBackendCompatibilityStep("download paths", service: service, config: config) {
+        _ = try await service.fetchDownloadDirectories()
+      }
+      await runBackendCompatibilityStep(
+        "library directories",
+        service: service,
+        config: config,
+        requirement: .permission(.manage)
+      ) {
+        _ = try await service.fetchLibraryDirectories()
       }
       await runBackendCompatibilityStep("download clients", service: service, config: config) {
         _ = try await service.fetchDownloadClients()

@@ -26,7 +26,7 @@ class SubscribeSheetViewModel: ObservableObject {
   private var original: Subscribe { baseline.row }
   @Published var sites: [Site] = []
   @Published var downloaders: [DownloaderConf] = []
-  @Published var directories: [TransferDirectoryConf] = []
+  @Published var directories: [DownloadDirectory] = []
   private enum RuleGroupOptions {
     case idle, pendingVersion, loading, ready([FilterRuleGroup]), failed(String?)
   }
@@ -321,7 +321,7 @@ class SubscribeSheetViewModel: ObservableObject {
       if !isNewSubscription, try !canEditSubscription(original) { return false }
       async let sitesTask = apiService.fetchSites()
       async let downloadersTask = apiService.fetchDownloadClients()
-      async let directoriesTask = apiService.fetchDirectories()
+      async let directoriesTask = apiService.fetchDownloadDirectories()
 
       let (s, d, dir) = try await (sitesTask, downloadersTask, directoriesTask)
       try apiService.validateSessionSnapshot(sessionSnapshot)

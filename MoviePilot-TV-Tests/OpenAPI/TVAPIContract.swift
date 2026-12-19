@@ -379,7 +379,7 @@ enum TVAPIContractCatalog {
     items.append(contentsOf: personOperations)
     items.append(contentsOf: searchOperations(backendVersion: backendVersion))
     items.append(contentsOf: downloadOperations(backendVersion: backendVersion))
-    items.append(contentsOf: transferOperations)
+    items.append(contentsOf: transferOperations(backendVersion: backendVersion))
     items.append(contentsOf: siteOperations)
     items.append(contentsOf: subscribeOperations)
     items.append(contentsOf: imageOperations)
@@ -1037,8 +1037,21 @@ enum TVAPIContractCatalog {
     ]
   }
 
-  private static var transferOperations: [TVAPIOperation] {
-    [
+  private static func transferOperations(backendVersion: String?) -> [TVAPIOperation] {
+    var items: [TVAPIOperation] = []
+    // 手动整理的媒体库目录自 v3.0.0 起由 `/storage/directories` 提供，只读 library 用途；
+    // 更早版本和版本读不出时走 `public/Directories`，不为它们登记这个 v3 接口。
+    if BackendVersionGate.isAvailableForReading(
+      since: "v3.0.0", version: BackendVersion(backendVersion))
+    {
+      items.append(
+        TVAPIOperationBuilder.get(
+          "/storage/directories",
+          query: [TVAPIParam.query("directory_type", alwaysSent: true)],
+          coverage: [.liveReadOnly, .unitDecoding]
+        ))
+    }
+    items.append(contentsOf: [
       // 发起单集试看要求 v3.2.10。下载历史和整理队列用于跟踪目标集，登记方式同搜索批次。
       TVAPIOperationBuilder.get(
         "/history/download",
@@ -1125,7 +1138,8 @@ enum TVAPIContractCatalog {
         ],
         coverage: [.liveReadOnly, .urlProtocol, .unitDecoding]
       ),
-    ]
+    ])
+    return items
   }
 
   private static var siteOperations: [TVAPIOperation] {

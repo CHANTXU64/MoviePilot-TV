@@ -1137,6 +1137,18 @@ final class OpenAPIContractOfflineTests: XCTestCase {
     XCTAssertTrue(modern.dependedResponseFields.contains { $0.name == "requires_confirmation" })
   }
 
+  func testStorageDirectoriesOperationOnlyRegisteredFromBackendV3() throws {
+    // `/storage/directories` 自 v3.0.0 起才有；给 v2 登记会在按版本做契约检查时误报接口缺失。
+    let legacy = TVAPIContractCatalog.operations(backendVersion: "v2.15.6")
+    XCTAssertFalse(legacy.contains { $0.operationID == "GET /storage/directories" })
+
+    let modern = try XCTUnwrap(
+      TVAPIContractCatalog.operations(backendVersion: "v3.0.0")
+        .first { $0.operationID == "GET /storage/directories" })
+    XCTAssertEqual(modern.method, "GET")
+    XCTAssertEqual(modern.pathTemplate, "/storage/directories")
+  }
+
   func testDownloadAddNestedSameNameFieldDoesNotInheritRootType() throws {
     let catalog = try downloadAddCatalog()
     let nestedDownloader = nullableSchema(type: "integer")
