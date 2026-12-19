@@ -196,6 +196,28 @@ final class AccountDataStoreTests: XCTestCase {
       "核实后 forget 应真正写入磁盘")
   }
 
+  func testPendingAccountDoesNotAdoptLegacyTextStyleUntilVerified() async throws {
+    let manager = try await makePendingVerifiedSession()
+    let api = manager.current
+    let legacyKey = "swiftfin.captionProfileID"
+    defaults.set("large", forKey: legacyKey)
+    let store = TrackMemoryStore(accountData: api.accountData)
+
+    XCTAssertNil(store.settings.subtitleStyle.profileID, "待核对期间不套用设备级旧样式")
+    var updated = store.settings
+    updated.audio = .english
+    XCTAssertTrue(store.saveSettings(updated), "用户主动修改选轨设置在待核对期间仍应保存")
+    XCTAssertNil(store.settings.subtitleStyle.profileID, "保存别的选轨设置不能把旧样式顺带写进未核实的账号")
+    XCTAssertEqual(defaults.string(forKey: legacyKey), "large", "旧样式留给核实后的账号")
+
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await api.verifyAccount()
+    XCTAssertTrue(api.session.canMaintainAccount)
+    XCTAssertEqual(store.settings.subtitleStyle.profileID, "large", "核实后迁入旧样式")
+    XCTAssertEqual(store.settings.audio, .english, "迁移不能覆盖待核对期间保存的设置")
+    XCTAssertNil(defaults.string(forKey: legacyKey), "迁移落盘后删除旧键")
+  }
+
   func testPendingSkippedPlaybackVersionFlushesToDiskOnSameOwnerVerificationAndDoesNotTouchDiskOnOwnerSwitch()
     async throws
   {

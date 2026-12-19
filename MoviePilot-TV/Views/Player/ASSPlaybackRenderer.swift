@@ -46,6 +46,8 @@ final class ASSPlaybackRenderer {
   /// 内容去重。真实文件的 ReadOrder 常写死为 0，不能交给 libass 去重。
   private var seenChunks: Set<String> = []
   private var lastFrameHasImage = false
+  /// 上一次已经让调用方清空了画面。没有字幕的时段每帧都会走到这里，清过就不再重复清。
+  private var lastFrameWasCleared = false
   /// 已经加进 libass 的字体。引擎重建时会把 `fontAttachments` 清空再重发同一批字体，
   /// libass 的库不随引擎重建，所以只注入没见过的，避免 10–30MB 的字体重复复制。
   private var injectedFontSignatures: Set<String> = []
@@ -129,6 +131,7 @@ final class ASSPlaybackRenderer {
     consume(events)
     invalidationGeneration += 1
     lastFrameHasImage = false
+    lastFrameWasCleared = false
   }
 
   /// 当前轨的新事件。重复事件按内容去重，跳转后的重发不会重复绘制。
@@ -162,6 +165,7 @@ final class ASSPlaybackRenderer {
     seenChunks.removeAll()
     appendedChunkCount = 0
     lastFrameHasImage = false
+    lastFrameWasCleared = false
   }
 
   /// 画面区域（不含黑边）、视频存储尺寸和变形片的像素宽高比，三项都按 libass 的建议设置。
@@ -174,6 +178,7 @@ final class ASSPlaybackRenderer {
     if changed {
       ass_set_frame_size(renderer, Int32(pixels.width), Int32(pixels.height))
       lastFrameHasImage = false
+      lastFrameWasCleared = false
     }
     if storageSize.width > 0, storageSize.height > 0 {
       ass_set_storage_size(renderer, Int32(storageSize.width.rounded()), Int32(storageSize.height.rounded()))
@@ -186,20 +191,25 @@ final class ASSPlaybackRenderer {
   /// 按播放时间渲染一帧。`force` 用在换轨或字体变化之后，即使 libass 判定画面没变也重新取一次。
   func render(at time: Double, force: Bool = false) -> FrameUpdate {
     guard time.isFinite else { return .unchanged }
-    guard let track else { return .cleared }
+    guard let track else { return cleared(force: force) }
     var changed: Int32 = 0
     let milliseconds = Int64((time * 1000).rounded())
     guard let images = ass_render_frame(renderer, track, milliseconds, &changed) else {
-      lastFrameHasImage = false
-      return .cleared
+      return cleared(force: force)
     }
     if changed == 0, !force, lastFrameHasImage { return .unchanged }
-    guard let frame = Self.compose(images, limit: frameSize) else {
-      lastFrameHasImage = false
-      return .cleared
-    }
+    guard let frame = Self.compose(images, limit: frameSize) else { return cleared(force: force) }
     lastFrameHasImage = true
+    lastFrameWasCleared = false
     return .image(frame)
+  }
+
+  /// 画面已经是空的就回 `.unchanged`；`force`（换轨、换字体、新建绘制层）时照常清一次。
+  private func cleared(force: Bool) -> FrameUpdate {
+    lastFrameHasImage = false
+    if lastFrameWasCleared, !force { return .unchanged }
+    lastFrameWasCleared = true
+    return .cleared
   }
 
   /// 清掉 track 重来；换轨和换字体都走这里。
@@ -241,6 +251,7 @@ final class ASSPlaybackRenderer {
     }
     invalidationGeneration += 1
     lastFrameHasImage = false
+    lastFrameWasCleared = false
   }
 
   /// libass 的这几个接口都要 C 字符串；统一在这里转一次。

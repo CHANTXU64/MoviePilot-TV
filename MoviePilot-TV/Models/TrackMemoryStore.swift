@@ -1,5 +1,30 @@
 import Foundation
 
+/// 「字幕自带样式」只对支持的字幕生效。其他文字轨沿用上次选的系统样式。
+nonisolated enum SubtitleTextStyle: Hashable, Sendable {
+  case embedded
+  case system(String?)
+}
+
+nonisolated struct SubtitleStylePreference: Equatable, Sendable {
+  var prefersEmbedded = false
+  var profileID: String?
+
+  var defaultStyle: SubtitleTextStyle {
+    prefersEmbedded ? .embedded : .system(profileID)
+  }
+
+  mutating func select(_ style: SubtitleTextStyle, supportsEmbedded: Bool) {
+    switch style {
+    case .embedded:
+      if supportsEmbedded { prefersEmbedded = true }
+    case .system(let id):
+      profileID = id
+      if supportsEmbedded { prefersEmbedded = false }
+    }
+  }
+}
+
 nonisolated struct TrackSettings: Codable, Equatable, Sendable {
   enum Audio: String, CaseIterable, Codable, Sendable {
     case automatic = "自动", mandarin = "国语", cantonese = "粤语", english = "英语"
@@ -45,11 +70,15 @@ nonisolated struct TrackSettings: Codable, Equatable, Sendable {
   var audio: Audio = .automatic
   var subtitle: Subtitle = .simplified
   var mode: Mode = .on
-  /// 使用字幕自带样式（libass 绘制），默认关；改动后下次起播生效。按账号保存在这里。
-  var usesEmbeddedSubtitleStyle: Bool = false
+  var subtitleStyle = SubtitleStylePreference()
+
+  var defaultTextStyle: SubtitleTextStyle {
+    get { subtitleStyle.defaultStyle }
+    set { subtitleStyle.select(newValue, supportsEmbedded: true) }
+  }
 
   enum CodingKeys: String, CodingKey {
-    case audio, subtitle, mode, usesEmbeddedSubtitleStyle
+    case audio, subtitle, mode, usesEmbeddedSubtitleStyle, captionProfileID
   }
 }
 
@@ -60,8 +89,18 @@ nonisolated extension TrackSettings {
     audio = try container.decodeIfPresent(Audio.self, forKey: .audio) ?? .automatic
     subtitle = try container.decodeIfPresent(Subtitle.self, forKey: .subtitle) ?? .simplified
     mode = try container.decodeIfPresent(Mode.self, forKey: .mode) ?? .on
-    usesEmbeddedSubtitleStyle =
-      try container.decodeIfPresent(Bool.self, forKey: .usesEmbeddedSubtitleStyle) ?? false
+    subtitleStyle = SubtitleStylePreference(
+      prefersEmbedded: try container.decodeIfPresent(Bool.self, forKey: .usesEmbeddedSubtitleStyle) ?? false,
+      profileID: try container.decodeIfPresent(String.self, forKey: .captionProfileID))
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(audio, forKey: .audio)
+    try container.encode(subtitle, forKey: .subtitle)
+    try container.encode(mode, forKey: .mode)
+    try container.encode(subtitleStyle.prefersEmbedded, forKey: .usesEmbeddedSubtitleStyle)
+    try container.encodeIfPresent(subtitleStyle.profileID, forKey: .captionProfileID)
   }
 }
 
@@ -226,10 +265,44 @@ struct TrackMemoryStore {
     }
   }
 
+  /// 旧版播放器只存一份设备级字幕样式（Swiftfin 的 `@AppStorage`）。首次有明确账号时迁进来，之后不再继承。
+  private var legacyTextStyleDefaults: UserDefaults? {
+    switch storage {
+    case .account(let scope): scope.store.defaults
+    case .disabled: nil
+    #if TESTING
+      case .standalone(_, let defaults): defaults
+    #endif
+    }
+  }
+
+  /// 把设备级样式并进 `settings`。只有迁移结果落盘成功才删旧键并返回合并结果。
+  ///
+  /// 归属待核对时写不进去，这时也不能在读出的设置里带上旧样式：用户随后保存别的选轨设置会把它
+  /// 一并写进这个未核实的账号，旧键却还留着，之后核实的账号会再迁一次。
+  private func adoptLegacyTextStyle(_ settings: inout TrackSettings) {
+    guard hasStorage else { return }
+    let legacyKey = "swiftfin.captionProfileID"
+    guard let defaults = legacyTextStyleDefaults,
+      let legacy = defaults.string(forKey: legacyKey), !legacy.isEmpty
+    else { return }
+    var migrated = settings
+    if migrated.subtitleStyle.profileID == nil { migrated.subtitleStyle.profileID = legacy }
+    guard let encoded = try? JSONEncoder().encode(migrated),
+      writeData(encoded, for: .trackSettings, policy: .maintenance)
+    else { return }
+    defaults.removeObject(forKey: legacyKey)
+    settings = migrated
+  }
+
   var settings: TrackSettings {
     get {
-      guard let data = readData(.trackSettings),
-        let settings = try? JSONDecoder().decode(TrackSettings.self, from: data) else { return .init() }
+      var settings = TrackSettings()
+      if let data = readData(.trackSettings) {
+        guard let decoded = try? JSONDecoder().decode(TrackSettings.self, from: data) else { return .init() }
+        settings = decoded
+      }
+      adoptLegacyTextStyle(&settings)
       return settings
     }
     nonmutating set {

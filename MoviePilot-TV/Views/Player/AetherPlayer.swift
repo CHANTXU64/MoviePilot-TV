@@ -65,12 +65,13 @@ nonisolated struct PlayerTrack: Equatable, Identifiable, Sendable {
   let channels: Int?
   /// ASS / SSA 轨的脚本头（`[Script Info]` + `[V4+ Styles]`），只有内嵌轨有；其他轨为 nil。
   let assHeader: String?
+  let isNativelyRenderedSubtitle: Bool
 
   init(
     id: Int, title: String? = nil, language: String? = nil, codec: String, isDefault: Bool = false,
     isForced: Bool = false, isExternal: Bool = false, isHearingImpaired: Bool = false,
     isCommentary: Bool = false, isVisualImpaired: Bool = false, channels: Int? = nil,
-    assHeader: String? = nil
+    assHeader: String? = nil, isNativelyRenderedSubtitle: Bool = false
   ) {
     self.id = id
     self.title = title
@@ -84,6 +85,7 @@ nonisolated struct PlayerTrack: Equatable, Identifiable, Sendable {
     self.isVisualImpaired = isVisualImpaired
     self.channels = channels.flatMap { $0 > 0 ? $0 : nil }
     self.assHeader = assHeader
+    self.isNativelyRenderedSubtitle = isNativelyRenderedSubtitle
   }
 
   /// 引擎给轨道的名字：片源写了标题就是标题，没写时是它自己拼的「ENG (subrip)」「Track 3 (subrip)」。
@@ -162,7 +164,7 @@ nonisolated struct SubtitleSpan: Equatable, Sendable {
     let blue: UInt8
   }
 
-  let text: String
+  var text: String
   var color: Color? = nil
   var isBold = false
   var isItalic = false
@@ -323,14 +325,10 @@ final class AetherPlayer {
     }
     options.preferredAudioLanguages = preferences.audioLanguages
     options.preferredSubtitleLanguages = preferences.subtitleLanguages
-    // 自带样式要原始 ASS 事件和字体附件；系统样式不需要附件，保持原来的跳过。
-    if usesEmbeddedSubtitleStyle {
-      options.preserveASSMarkup = true
-      options.skipsContainerAttachments = false
-      options.readsContainerAttachmentsAtFirstFrame = true
-    } else {
-      options.skipsContainerAttachments = true
-    }
+    // 样式随时可切换。原始事件只影响 ASS/SSA，字体默认等首帧后缓冲充足再读。
+    options.preserveASSMarkup = true
+    options.skipsContainerAttachments = false
+    options.readsContainerAttachmentsAtFirstFrame = usesEmbeddedSubtitleStyle
     options.matchContentEnabled = matchContentEnabled
     options.recognizesBitmapSubtitleText = recognizesBitmapSubtitleText
     // 当前设备用不了时不传：存量偏好可能是 true，而引擎在这样的平台上仍会把它算成「要放大」并切到软件解码。
@@ -358,22 +356,22 @@ final class AetherPlayer {
   /// 当前是否正在播放。`status` 不参与观察，播放界面用它决定是否停掉逐帧字幕刷新。
   private(set) var isPlaying = false
 
-  /// 使用字幕自带样式时创建的 libass 渲染器；一条 ASS 轨都没有或开关关闭时为 nil。
+  /// 首次显示自带样式时创建，切回系统样式后保留已注册的字体，换条目时释放。
   private(set) var assRenderer: ASSPlaybackRenderer?
   /// 当前字幕是否交给 libass 绘制；播放界面据此在两种字幕层之间切换。
   private(set) var isRenderingASSSubtitle = false
   /// 视频存储尺寸和像素宽高比，libass 排版要用。
   private(set) var videoStorageSize: CGSize = .zero
   private(set) var videoPixelAspect: CGFloat = 1
-  @ObservationIgnored private var usesEmbeddedSubtitleStyle = false
+  private(set) var subtitleStyle = SubtitleStylePreference()
   @ObservationIgnored private var latestSubtitleCues: [SubtitleCue] = []
-  @ObservationIgnored private var sidecarASSHeader: String?
+  private var sidecarASSHeader: String?
   @ObservationIgnored private var activeASSTrackID: Int?
   @ObservationIgnored private var activeASSHeader: String?
   @ObservationIgnored private var latestFontAttachments: [ASSSubtitleFont] = []
   @ObservationIgnored private var latestSourceTime: Double = 0
   /// libass 初始化失败后本次条目不再重试，避免每个 cue 都建一次库并重复写日志。
-  @ObservationIgnored private var assRendererCreationFailed = false
+  private var assRendererCreationFailed = false
 
   private struct PendingAudio {
     let id: Int
@@ -601,8 +599,7 @@ final class AetherPlayer {
 
   /// 载入并自动起播。换集时只根据新片源算起播偏好，上一条目的轨道表还在引擎中。
   func load(_ payload: PlaybackPayload, startTime: Double?, selection: TrackSelectionPolicy) {
-    // 自带样式是「下次起播生效」的设置，载入时取一次。
-    usesEmbeddedSubtitleStyle = selection.settings.usesEmbeddedSubtitleStyle
+    subtitleStyle = selection.settings.subtitleStyle
     let preferences = selection.loadPreferences()
     var next = ActiveLoad(generation: active.generation &+ 1)
     next.payload = payload
@@ -643,7 +640,7 @@ final class AetherPlayer {
     var options = Self.makeLoadOptions(
       payload: payload, preferences: preferences,
       matchContentEnabled: DisplayModeGate.currentDisplay?.isDisplayCriteriaMatchingEnabled ?? true,
-      usesEmbeddedSubtitleStyle: selection.settings.usesEmbeddedSubtitleStyle,
+      usesEmbeddedSubtitleStyle: subtitleStyle.prefersEmbedded,
       recognizesBitmapSubtitleText: UIAccessibility.isVoiceOverRunning)
     options.audioDelaySeconds = next.audioDelay
     let (discTitleID, discPlaylist): (Int?, String?) =
@@ -924,35 +921,69 @@ final class AetherPlayer {
     return nil
   }
 
-  /// 引擎开启 `preserveASSMarkup` 后，ASS 轨的 cue 是原始事件行，读屏要换成纯文字。
-  private var interpretsASSMarkup: Bool {
-    guard usesEmbeddedSubtitleStyle, let track = activeSubtitleTrack else { return false }
-    return ASSSubtitleText.isASS(codec: track.codec)
-  }
-
-  private func presentationCues() -> [TimedSubtitle] {
-    let ass = interpretsASSMarkup
-    return latestSubtitleCues.compactMap { (cue: SubtitleCue) -> TimedSubtitle? in
-      ass ? TimedSubtitle(assEvent: cue) : TimedSubtitle(cue)
-    }
-  }
-
-  /// 按当前轨、开关和字幕模式决定是否交给 libass；换轨重建脚本，同一轨只补事件。
-  private func refreshASSSubtitleRendering() {
-    // 无论最终是否交给 libass，当前 cue 都要按新的轨/开关重算读屏用的纯文字。
-    defer { subtitles.update(cues: presentationCues()) }
-    switch ASSSubtitleSelection.decision(
-      styleEnabled: usesEmbeddedSubtitleStyle, mode: subtitleMode, track: activeSubtitleTrack,
+  private var availableASS: ASSSubtitleSelection.Decision {
+    ASSSubtitleSelection.decision(
+      styleEnabled: !assRendererCreationFailed, mode: subtitleMode, track: activeSubtitleTrack,
       sidecarHeader: sidecarASSHeader)
-    {
+  }
+
+  struct TextStyleMenu: Equatable {
+    let trackID: Int
+    let supportsEmbedded: Bool
+    let selection: SubtitleTextStyle
+  }
+
+  /// 显示当前实际生效的样式。轨道还在切换或图片字幕没有可调整的文字时不显示菜单。
+  var textStyleMenu: TextStyleMenu? {
+    guard subtitleMode != .off, loadingSubtitleTrackID == nil, let track = activeSubtitleTrack,
+      !track.isNativelyRenderedSubtitle, !TrackFeatures(track).isBitmap else { return nil }
+    return TextStyleMenu(
+      trackID: track.id, supportsEmbedded: availableASS != .none,
+      selection: isRenderingASSSubtitle ? .embedded : .system(subtitleStyle.profileID))
+  }
+
+  @discardableResult
+  func selectTextStyle(_ style: SubtitleTextStyle, trackID: Int) -> Bool {
+    guard let menu = textStyleMenu, menu.trackID == trackID,
+      style != .embedded || menu.supportsEmbedded else { return false }
+    var next = subtitleStyle
+    next.select(style, supportsEmbedded: menu.supportsEmbedded)
+    let previous = subtitleStyle
+    subtitleStyle = next
+    if next.prefersEmbedded != previous.prefersEmbedded {
+      updateASSRenderer()
+      if style == .embedded, !isRenderingASSSubtitle {
+        subtitleStyle = previous
+        return false
+      }
+    }
+    return true
+  }
+
+  /// 两种样式使用同一份带时间和偏移的快照。切样式只切绘制层，不需要重新选轨、加载或等下一句。
+  private func refreshASSSubtitleRendering() {
+    guard subtitleMode != .off, let track = activeSubtitleTrack else {
+      // 原始事件可能先于轨道表送达。等能确定格式后再交给界面和读屏。
+      subtitles.update(cues: [])
+      stopASSSubtitleRendering()
+      return
+    }
+    if ASSSubtitleText.isASS(codec: track.codec) {
+      let header = track.assHeader ?? (track.isExternal ? sidecarASSHeader : nil)
+      let resolution = ASSSubtitleText.resolution(header: header)
+      subtitles.update(cues: latestSubtitleCues.compactMap { TimedSubtitle(assEvent: $0, resolution: resolution) })
+    } else {
+      subtitles.update(cues: latestSubtitleCues.map(TimedSubtitle.init))
+    }
+    updateASSRenderer()
+  }
+
+  private func updateASSRenderer() {
+    switch subtitleStyle.prefersEmbedded ? availableASS : .none {
     case .none:
       stopASSSubtitleRendering()
     case .activate(let trackID, let header):
       if assRenderer == nil {
-        guard !assRendererCreationFailed else {
-          stopASSSubtitleRendering()
-          return
-        }
         guard let renderer = ASSPlaybackRenderer() else {
           assRendererCreationFailed = true
           Logger.warning("[Playback] libass 初始化失败，ASS 字幕改用系统样式")
@@ -1003,6 +1034,11 @@ final class AetherPlayer {
   /// 在引擎发布轨道编号时，文字外挂还可能在解码。内嵌字幕、外挂图片字幕（`.sup` / `pgssub`）和 AVPlayer 接管的
   /// `remoteBypass` 路径不会按整文件 `subtitleCues` 交付，按各自的轨道状态直接确认。
   private func subtitleTrackDidChange(_ id: Int?, on engine: AetherEngine) {
+    // 外挂切轨时引擎先报新轨号，再清空旧的事件和脚本头，不能拿旧轨内容按新轨格式解释。
+    if let previous = selectedSubtitleTrackID ?? loadingSubtitleTrackID, previous != id {
+      latestSubtitleCues = []
+      sidecarASSHeader = nil
+    }
     active.subtitleLoadID = nil
     presentation.loadingSubtitleTrackID = nil
     if let id, waitsForTextSidecar(id, on: engine) {
@@ -1505,7 +1541,8 @@ extension PlayerTrack {
       language: track.language, codec: track.codec, isDefault: track.isDefault, isForced: track.isForced,
       isExternal: track.isExternal, isHearingImpaired: track.isHearingImpaired,
       isCommentary: track.isCommentary, isVisualImpaired: track.isVisualImpaired,
-      channels: track.channels > 0 ? track.channels : nil, assHeader: track.assHeader)
+      channels: track.channels > 0 ? track.channels : nil, assHeader: track.assHeader,
+      isNativelyRenderedSubtitle: track.isNativelyRenderedSubtitle)
   }
 }
 
@@ -1560,6 +1597,8 @@ final class SubtitlePresentation {
       switch cue.content {
       case .text(let text):
         if !forcedOnly { next.texts.append(text) }
+      case .ass(let event):
+        if !forcedOnly, let cue = event.cue { next.texts.append(cue) }
       case .image(let id, let image, let position, let canvas, let recognizedText, let isForced):
         guard !forcedOnly || isForced else { continue }
         next.images.append(
@@ -1592,6 +1631,7 @@ final class SubtitlePresentation {
 nonisolated struct TimedSubtitle {
   enum Content {
     case text(SubtitleSnapshot.TextCue)
+    case ass(ASSSubtitleText.Event)
     /// `position` 按字幕画布归一化，`canvas` 是画布的编码像素尺寸（未知时为零）。
     /// `recognizedText` 是引擎读出的字幕文字，没开识别或还没读出来时为 nil。
     /// `isForced` 是片源标在图片上的强制标记。
@@ -1636,17 +1676,12 @@ extension SubtitleSpan {
 }
 
 extension TimedSubtitle {
-  /// 开着 `preserveASSMarkup` 的 ASS 轨：cue 里是原始事件行，交给 libass 绘制；
-  /// 读屏只需要其中可读的文字。整条绘图事件没有文字，返回 nil。
-  init?(assEvent cue: SubtitleCue) {
-    guard case .text(let raw) = cue.body,
-      let text = ASSSubtitleText.plainText(fromEventLine: raw)
-    else { return nil }
+  @MainActor
+  init?(assEvent cue: SubtitleCue, resolution: CGSize) {
+    guard case .text(let raw) = cue.body else { return nil }
     start = cue.startTime
     end = cue.endTime
-    content = .text(
-      SubtitleSnapshot.TextCue(
-        id: cue.id, spans: [SubtitleSpan(text: text)], alignment: nil, position: nil))
+    content = .ass(ASSSubtitleText.Event(id: cue.id, raw: raw, resolution: resolution))
   }
 }
 

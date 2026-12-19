@@ -1367,21 +1367,19 @@ struct SystemView: View {
           trackMenu("首选字幕语言", \.subtitle, values: TrackSettings.Subtitle.allCases, focus: .subtitleLanguage)
         case .subtitleMode:
           trackMenu("字幕模式", \.mode, values: TrackSettings.Mode.allCases, focus: .subtitleMode)
-        case .embeddedSubtitleStyle:
-          if apiService.profileKey == nil {
+        case .defaultTextStyle:
+          if !apiService.accountData.hasPreferenceAccount {
             readOnlySettingRow(
-              "使用字幕自带样式", value: "暂不可用", focus: .embeddedSubtitleStyle,
+              "默认文本样式", value: "暂不可用", focus: .defaultTextStyle,
               accessibilityHint: "账号信息恢复后才能修改")
           } else {
-            Toggle(
-              "使用字幕自带样式",
-              isOn: Binding(
-                get: { viewModel.usesEmbeddedSubtitleStyle },
-                set: { viewModel.usesEmbeddedSubtitleStyle = $0 }
-              )
-            )
-            .font(.body.bold())
-            .focused($focusedItem, equals: .embeddedSubtitleStyle)
+            SubtitleStyleMenu(
+              title: "默认文本样式", selection: viewModel.trackSettings.defaultTextStyle,
+              supportsEmbedded: true, select: viewModel.selectDefaultTextStyle
+            ) { name in
+              row("默认文本样式", value: name)
+            }
+            .focused($focusedItem, equals: .defaultTextStyle)
           }
         case .clearTrackMemory, .clearVersionMemory:
           let kind: SystemViewModel.PlaybackMemory = item == .clearTrackMemory ? .tracks : .versions
@@ -1815,7 +1813,7 @@ struct SystemView: View {
         .topShelfExploreSave, .topShelfExploreReset, .logRecording, .logDownRedirector, .logLevelFilter,
         .inAppPlayback, .memoryOptimizationMode,
         .upscalesFullHDVideo, .losslessSurroundAudio, .audioLanguage, .subtitleLanguage, .subtitleMode,
-        .embeddedSubtitleStyle, .clearTrackMemory, .clearVersionMemory,
+        .defaultTextStyle, .clearTrackMemory, .clearVersionMemory,
         .logTimeFilter:
         break
       }
@@ -1849,8 +1847,8 @@ struct SystemView: View {
       return "下次播放时优先显示这种语言的字幕。手动选过字幕的电影或剧集会沿用上次的选择。"
     case (.playback, .subtitleMode):
       return "“仅强制”平时不出字幕，只在外语对白等片段显示片源标记的翻译。手动选择的字幕优先于这里的设置。"
-    case (.playback, .embeddedSubtitleStyle):
-      return "打开后，ASS 格式的字幕按片源自带的字体、颜色和位置显示。下次开始播放时生效。"
+    case (.playback, .defaultTextStyle):
+      return "“字幕自带样式”会保留字幕的字体、排版和特效。不支持时沿用上次选的系统样式。也可以在播放时切换，选择会保存到当前账号。"
     case (.playback, .clearTrackMemory):
       let summary = "清除当前账号在这台 Apple TV 上记住的音轨和字幕选择。下次播放时按首选语言和字幕模式重新选择。"
       return !apiService.accountData.hasPreferenceAccount ? summary + "账号信息恢复后才能清除。" : summary
@@ -2034,7 +2032,7 @@ enum SystemSettingsFocus: Hashable {
   case inAppPlayback
   case upscalesFullHDVideo
   case losslessSurroundAudio
-  case audioLanguage, subtitleLanguage, subtitleMode, embeddedSubtitleStyle, clearTrackMemory,
+  case audioLanguage, subtitleLanguage, subtitleMode, defaultTextStyle, clearTrackMemory,
     clearVersionMemory
   case defaultOpenTMDBDetail
   case preloadTMDBDetails

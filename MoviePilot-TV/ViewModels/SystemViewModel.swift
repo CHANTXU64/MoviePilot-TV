@@ -199,16 +199,15 @@ class SystemViewModel: ObservableObject {
 
   func setTrackSetting<Value>(_ path: WritableKeyPath<TrackSettings, Value>, to value: Value) {
     guard let trackPartitionID, trackPartitionID == apiService.accountData.preferencePartitionID else { return }
-    var updated = trackSettings
+    let store = TrackMemoryStore(accountData: apiService.accountData)
+    var updated = store.settings
     updated[keyPath: path] = value
-    guard TrackMemoryStore(accountData: apiService.accountData).saveSettings(updated) else { return }
+    guard store.saveSettings(updated) else { return }
     trackSettings = updated
   }
 
-  /// 使用字幕自带样式。借 `trackSettings` 的按账号存储和发布，改动后下次起播生效。
-  var usesEmbeddedSubtitleStyle: Bool {
-    get { trackSettings.usesEmbeddedSubtitleStyle }
-    set { setTrackSetting(\.usesEmbeddedSubtitleStyle, to: newValue) }
+  func selectDefaultTextStyle(_ style: SubtitleTextStyle) {
+    setTrackSetting(\.defaultTextStyle, to: style)
   }
 
   enum PlaybackMemory: String {
@@ -245,7 +244,7 @@ class SystemViewModel: ObservableObject {
     case upscalesFullHDVideo
     /// 无损环绕声。同样只作用于应用内播放器。
     case losslessSurroundAudio
-    case audioLanguage, subtitleLanguage, subtitleMode, embeddedSubtitleStyle, clearTrackMemory,
+    case audioLanguage, subtitleLanguage, subtitleMode, defaultTextStyle, clearTrackMemory,
       clearVersionMemory
   }
 
@@ -261,7 +260,7 @@ class SystemViewModel: ObservableObject {
     guard inAppPlaybackEnabled else { return [.inAppPlayback] }
     return [
       .inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio,
-      .audioLanguage, .subtitleLanguage, .subtitleMode, .embeddedSubtitleStyle, .clearTrackMemory,
+      .audioLanguage, .subtitleLanguage, .subtitleMode, .defaultTextStyle, .clearTrackMemory,
       .clearVersionMemory,
     ]
   }

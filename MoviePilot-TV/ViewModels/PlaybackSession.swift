@@ -171,6 +171,15 @@ final class PlaybackSession: Identifiable {
     itemDidLoad()
   }
 
+  /// 播放器和设置页共用当前账号的样式。自动换轨和不支持的样式回退都不改偏好。
+  @discardableResult
+  func selectTextStyle(_ style: SubtitleTextStyle, trackID: Int) -> Bool {
+    guard !isStopped, scope.canContinue, let player,
+      player.selectTextStyle(style, trackID: trackID) else { return false }
+    trackStore.settings.subtitleStyle = player.subtitleStyle
+    return true
+  }
+
   private func trackSelection(forMainTitle: Bool) -> TrackSelectionPolicy {
     let identity = forMainTitle ? mainTrackIdentity : nil
     return TrackSelectionPolicy(

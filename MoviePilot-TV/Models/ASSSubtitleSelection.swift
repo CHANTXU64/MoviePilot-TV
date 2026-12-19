@@ -11,7 +11,8 @@ nonisolated enum ASSSubtitleSelection {
   static func decision(
     styleEnabled: Bool, mode: TrackSettings.Mode, track: PlayerTrack?, sidecarHeader: String?
   ) -> Decision {
-    guard styleEnabled, mode != .off, let track, ASSSubtitleText.isASS(codec: track.codec) else {
+    guard styleEnabled, mode != .off, let track, !track.isNativelyRenderedSubtitle,
+      ASSSubtitleText.isASS(codec: track.codec) else {
       return .none
     }
     // 「仅强制」只接受这条轨本身标了强制；完整 ASS 轨不像图片轨那样能按 cue 过滤。

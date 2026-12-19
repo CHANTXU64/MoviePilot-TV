@@ -50,7 +50,9 @@ struct AetherVideoPlayerView: View {
                         .accessibilityHidden(caption.isEmpty)
                     }
                 } else if let snapshot = player.subtitles.snapshot {
-                    TextSubtitleOverlay(snapshot: snapshot, videoLayout: layout, reportCaptions: nil)
+                    TextSubtitleOverlay(
+                        snapshot: snapshot, videoLayout: layout, profileID: player.subtitleStyle.profileID, reportCaptions: nil
+                    )
                 }
             }
             .modifier(

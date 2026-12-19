@@ -5899,6 +5899,76 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(map.serverIndex(3, kind: .subtitle), 5)
   }
 
+  func testPausedSidecarStyleSwitchKeepsCurrentCueAndPlaybackSession() async throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(suite).ass")
+    defer {
+      defaults.removePersistentDomain(forName: suite)
+      try? FileManager.default.removeItem(at: file)
+    }
+    let script = ASSSubtitleTests.assHeader + "\n"
+      + #"Dialogue: 0,0:00:00.00,0:01:00.00,Default,,0,0,0,,{\pos(192,54)\an8\fs14\b1}车站"# + "\n"
+    try script.write(to: file, atomically: true, encoding: .utf8)
+    let store = TrackMemoryStore(profile: "a", defaults: defaults)
+    store.settings = .init(audio: .english, subtitleStyle: .init(profileID: "large"))
+    let video = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "subtitle-selection", withExtension: "mkv"))
+    let source = ServerMediaSource(id: "v", container: "mkv")
+    let payload = PlaybackPayload(media: .url(video), externalSubtitles: [
+      ExternalSubtitle(url: file, language: "zh", formatHint: "ass", serverStreamIndex: 9)
+    ])
+    let stream = PreparedStream(
+      item: ServerMediaItem(id: "m1", kind: .movie), source: source, sources: [source], playSessionID: "v",
+      primary: .init(kind: .embyDirect, payload: payload), fallbacks: [], capabilities: .all)
+    let reporter = PlaybackReporter(scope: makePlaybackScope())
+    let session = PlaybackSession(
+      prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
+      reporter: reporter, trackStore: store, startup: .init(requested: .now))
+    let player = session.makePlayer()
+    session.start()
+    defer { session.stop() }
+    try await waitUntil { player.isPlaybackReady && player.textStyleMenu?.supportsEmbedded == true }
+    player.pause()
+    player.setSubtitleDelay(-0.25)
+    try await waitUntil { !player.isPlaying && player.subtitles.snapshot?.text == "车站" }
+    let trackID = try XCTUnwrap(player.selectedSubtitleTrackID)
+    let generation = player.generation
+    let position = player.position
+    let before = try XCTUnwrap(player.subtitles.snapshot)
+    XCTAssertEqual(before.texts.first?.position, CGPoint(x: 0.5, y: 0.25))
+    XCTAssertEqual(before.texts.first?.spans.first?.isBold, true)
+    XCTAssertNil(player.assRenderer)
+    XCTAssertTrue(session.selectTextStyle(.embedded, trackID: trackID))
+    XCTAssertEqual(player.textStyleMenu?.selection, .embedded)
+    XCTAssertEqual(store.settings.subtitleStyle, .init(prefersEmbedded: true, profileID: "large"))
+    let renderer = try XCTUnwrap(player.assRenderer)
+    // 自带样式按「片源时间 − 字幕偏移」取字幕；暂停时片源时间不动，改偏移只改变这一项。
+    let timeAtOffset = player.assSubtitleTime
+    player.setSubtitleDelay(0.75)
+    XCTAssertEqual(player.assSubtitleTime, timeAtOffset - 1, accuracy: 0.0001)
+    player.setSubtitleDelay(-0.25)
+    XCTAssertEqual(player.assSubtitleTime, timeAtOffset, accuracy: 0.0001)
+    let size = CGSize(width: 384, height: 216)
+    renderer.setGeometry(frameSize: size, storageSize: size, pixelAspect: 1, scale: 1)
+    guard case .image = renderer.render(at: player.assSubtitleTime, force: true) else {
+      return XCTFail("暂停时切到自带样式应立即画出当前事件")
+    }
+    XCTAssertTrue(session.selectTextStyle(.system("classic"), trackID: trackID))
+    XCTAssertFalse(player.isRenderingASSSubtitle)
+    XCTAssertEqual(player.subtitles.snapshot, before)
+    XCTAssertEqual(player.subtitles.delay, -0.25)
+    XCTAssertEqual(player.selectedSubtitleTrackID, trackID)
+    XCTAssertEqual(player.generation, generation)
+    XCTAssertEqual(player.position, position, accuracy: 0.01)
+    XCTAssertFalse(player.isPlaying)
+    XCTAssertEqual(store.settings.subtitleStyle, .init(profileID: "classic"))
+    XCTAssertEqual(store.settings.audio, .english)
+    session.stop()
+    XCTAssertFalse(session.selectTextStyle(.embedded, trackID: trackID))
+    XCTAssertEqual(store.settings.subtitleStyle.defaultStyle, .system("classic"))
+    await reporter.waitForQueued()
+  }
+
   func testConflictingServerAudioChannelsFallBackToFileDefaultAndReportActualTrack() async throws {
     let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "track-selection", withExtension: "mkv"))
     let declared = #"""

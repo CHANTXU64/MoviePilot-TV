@@ -69,23 +69,23 @@ final class ASSSubtitleTests: XCTestCase {
     let system = AetherPlayer.makeLoadOptions(
       payload: payload, preferences: LoadPreferences(), matchContentEnabled: false,
       usesEmbeddedSubtitleStyle: false)
-    XCTAssertFalse(system.preserveASSMarkup)
-    XCTAssertTrue(system.skipsContainerAttachments)
+    XCTAssertTrue(system.preserveASSMarkup, "切换到自带样式需要保留原始事件")
+    XCTAssertFalse(system.skipsContainerAttachments)
     XCTAssertFalse(system.readsContainerAttachmentsAtFirstFrame)
   }
 
   // MARK: - 按账号保存
 
-  func testLegacyTrackSettingsKeepValuesAndDefaultTheNewSwitchOff() throws {
+  func testLegacyTrackSettingsKeepValuesAndDefaultToSystem() throws {
     let legacy = #"{"audio":"英语","subtitle":"繁体中文","mode":"关"}"#.data(using: .utf8)!
     let decoded = try JSONDecoder().decode(TrackSettings.self, from: legacy)
     XCTAssertEqual(decoded.audio, .english)
     XCTAssertEqual(decoded.subtitle, .traditional)
     XCTAssertEqual(decoded.mode, .off)
-    XCTAssertFalse(decoded.usesEmbeddedSubtitleStyle)
+    XCTAssertFalse(decoded.subtitleStyle.prefersEmbedded)
 
     var styled = decoded
-    styled.usesEmbeddedSubtitleStyle = true
+    styled.subtitleStyle.prefersEmbedded = true
     let roundTrip = try JSONDecoder().decode(
       TrackSettings.self, from: JSONEncoder().encode(styled))
     XCTAssertEqual(roundTrip, styled)
@@ -99,11 +99,11 @@ final class ASSSubtitleTests: XCTestCase {
     let first = TrackMemoryStore(profile: "first", defaults: defaults)
     let second = TrackMemoryStore(profile: "second", defaults: defaults)
     first.settings = TrackSettings(
-      audio: .english, subtitle: .traditional, mode: .on, usesEmbeddedSubtitleStyle: true)
-    XCTAssertTrue(first.settings.usesEmbeddedSubtitleStyle)
-    XCTAssertFalse(second.settings.usesEmbeddedSubtitleStyle, "另一个账号不继承")
+      audio: .english, subtitle: .traditional, mode: .on, subtitleStyle: .init(prefersEmbedded: true))
+    XCTAssertTrue(first.settings.subtitleStyle.prefersEmbedded)
+    XCTAssertFalse(second.settings.subtitleStyle.prefersEmbedded, "另一个账号不继承")
     first.clear()
-    XCTAssertTrue(first.settings.usesEmbeddedSubtitleStyle, "清除选轨记忆不重置样式开关")
+    XCTAssertTrue(first.settings.subtitleStyle.prefersEmbedded, "清除选轨记忆不重置文本样式")
     XCTAssertEqual(first.settings.audio, .english)
   }
 
@@ -172,7 +172,7 @@ final class ASSSubtitleTests: XCTestCase {
       PlaybackPayload(media: .url(URL(string: "https://example.invalid/movie.mkv")!)),
       startTime: nil,
       selection: TrackSelectionPolicy(
-        settings: TrackSettings(mode: .on, usesEmbeddedSubtitleStyle: true)))
+        settings: TrackSettings(mode: .on, subtitleStyle: .init(prefersEmbedded: true))))
     try await signals.waitUntilEngineTakesOver(player)
     signals.subtitleTracks = [
       TrackInfo(
@@ -188,6 +188,122 @@ final class ASSSubtitleTests: XCTestCase {
         id: 10, startTime: 0, endTime: 5, body: .text("0,0,Default,,0,0,0,,Hello"))
     ]
     XCTAssertEqual(player.subtitles.snapshot?.text, "Hello", "ASS 原始事件行要转成读屏纯文字")
+  }
+
+  @MainActor
+  func testLegacyStyleMigratesOnceAndPreservesOtherAccountSettings() throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set("large", forKey: "swiftfin.captionProfileID")
+    let old = #"{"audio":"英语","subtitle":"繁体中文","mode":"关","usesEmbeddedSubtitleStyle":true}"#
+    defaults.set(Data(old.utf8), forKey: "playback.trackSettings.first")
+    XCTAssertEqual(TrackMemoryStore(profile: nil, defaults: defaults).settings, .init())
+    let store = TrackMemoryStore(profile: "first", defaults: defaults)
+    XCTAssertEqual(store.settings.subtitleStyle, .init(prefersEmbedded: true, profileID: "large"))
+    XCTAssertEqual(store.settings.mode, .off)
+    XCTAssertEqual(store.settings.audio, .english)
+    XCTAssertEqual(store.settings.subtitle, .traditional)
+    XCTAssertEqual(TrackMemoryStore(profile: "second", defaults: defaults).settings.subtitleStyle.defaultStyle, .system(nil))
+    store.settings.subtitleStyle.select(.system(nil), supportsEmbedded: true)
+    XCTAssertEqual(store.settings.subtitleStyle, .init())
+  }
+
+  @MainActor
+  func testSystemProjectionKeepsPositionAndInlineStyleButIgnoresFontSize() throws {
+    let resolution = ASSSubtitleText.resolution(header: "PlayResX: 1920\r\nPlayResY: 1080\r\n")
+    let raw = #"0,0,Sign,,0,0,0,,{\an8\pos(960,270)\fs10\1c&H112233&\b1\i1\u1\s1}车站{\r\fs80}入口"#
+    let cue = try XCTUnwrap(ASSSubtitleText.Event(id: 5, raw: raw, resolution: resolution).cue)
+    XCTAssertEqual(cue.position, CGPoint(x: 0.5, y: 0.25))
+    XCTAssertEqual(cue.alignment, 8)
+    XCTAssertEqual(cue.spans, [
+      SubtitleSpan(text: "车站", color: .init(red: 51, green: 34, blue: 17),
+        isBold: true, isItalic: true, isUnderlined: true, isStruckThrough: true),
+      SubtitleSpan(text: "入口"),
+    ])
+    XCTAssertEqual(ASSSubtitleText.resolution(header: "PlayResX: inf\nPlayResY: 0"), CGSize(width: 384, height: 288))
+    let invalid = ASSSubtitleText.Event(id: 5, raw: #"0,0,D,,0,0,0,,{\pos(inf,nan)}OK"#, resolution: resolution)
+    XCTAssertNil(invalid.cue?.position)
+  }
+
+  @MainActor
+  func testStyleMenuFollowsActiveTrackAndLateHeaderWithoutLosingPreference() async throws {
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals)
+    defer { player.stop() }
+    player.load(
+      PlaybackPayload(media: .url(URL(string: "https://example.invalid/movie.mkv")!)),
+      startTime: nil, selection: TrackSelectionPolicy())
+    try await signals.waitUntilEngineTakesOver(player)
+    signals.subtitleTracks = [
+      TrackInfo(id: 2, name: "ASS", codec: "ass", language: "zh", isDefault: true, assHeader: Self.assHeader),
+      TrackInfo(id: 3, name: "SRT", codec: "subrip", language: "en", isDefault: false),
+      TrackInfo(id: 4, name: "PGS", codec: "hdmv_pgs_subtitle", language: "zh", isDefault: false),
+      TrackInfo(id: 5, name: "DVD", codec: "dvdsub", language: "zh", isDefault: false),
+      TrackInfo(id: 6, name: "外挂", codec: "ass", language: "zh", isDefault: false, isExternal: true),
+      TrackInfo(id: 7, name: "系统渲染", codec: "webvtt", language: "zh", isDefault: false, isNativelyRenderedSubtitle: true),
+    ]
+    func choose(_ id: Int) {
+      player.selectSubtitleTrack(id)
+      signals.activeSubtitleTrackIndex = id
+    }
+    signals.subtitleCues = [SubtitleCue(id: 1, startTime: 0, endTime: 5, body: .text("0,0,Default,,0,0,0,,第一句"))]
+    XCTAssertNil(player.subtitles.snapshot, "轨道未激活时不能把原始事件交给读屏")
+    XCTAssertNil(player.textStyleMenu)
+    choose(2)
+    XCTAssertEqual(player.subtitles.snapshot?.text, "第一句")
+    XCTAssertNil(player.assRenderer)
+    XCTAssertEqual(player.textStyleMenu, .init(trackID: 2, supportsEmbedded: true, selection: .system(nil)))
+    XCTAssertTrue(player.selectTextStyle(.embedded, trackID: 2))
+    choose(3)
+    XCTAssertFalse(player.isRenderingASSSubtitle)
+    XCTAssertEqual(player.textStyleMenu, .init(trackID: 3, supportsEmbedded: false, selection: .system(nil)))
+    XCTAssertFalse(player.selectTextStyle(.embedded, trackID: 3))
+    XCTAssertFalse(player.selectTextStyle(.system(nil), trackID: 2), "切轨前的菜单不能改当前轨")
+    XCTAssertTrue(player.selectTextStyle(.system("large"), trackID: 3))
+    XCTAssertEqual(player.subtitleStyle, .init(prefersEmbedded: true, profileID: "large"))
+    choose(4)
+    XCTAssertNil(player.textStyleMenu)
+    choose(5)
+    XCTAssertNil(player.textStyleMenu)
+    choose(7)
+    XCTAssertNil(player.textStyleMenu)
+    choose(6)
+    signals.subtitleCues = [SubtitleCue(
+      id: 3, startTime: 0, endTime: 5, body: .text(#"0,0,Default,,0,0,0,,{\pos(192,54)}路牌"#))]
+    XCTAssertEqual(player.textStyleMenu?.selection, .system("large"))
+    XCTAssertEqual(player.subtitles.snapshot?.text, "路牌")
+    signals.sidecarASSHeader = Self.assHeader
+    XCTAssertEqual(player.textStyleMenu?.selection, .embedded)
+    XCTAssertEqual(player.subtitles.snapshot?.texts.first?.position, CGPoint(x: 0.5, y: 0.25))
+    choose(2)
+    XCTAssertTrue(player.isRenderingASSSubtitle)
+    XCTAssertNil(player.subtitles.snapshot, "不能带入上一轨的原始事件")
+    XCTAssertTrue(player.selectTextStyle(.system(nil), trackID: 2))
+    XCTAssertEqual(player.subtitleStyle, .init())
+    player.selectSubtitleTrack(nil)
+    XCTAssertNil(player.textStyleMenu)
+  }
+
+  @MainActor
+  func testOnlyEmbeddedStyleUsesAuthoredFontSize() throws {
+    let renderer = try XCTUnwrap(ASSPlaybackRenderer())
+    let size = CGSize(width: 384, height: 216)
+    renderer.setGeometry(frameSize: size, storageSize: size, pixelAspect: 1, scale: 1)
+    func measure(_ fontSize: Int) throws -> (SubtitleSnapshot.TextCue, Int) {
+      let raw = "0,0,Default,,0,0,0,,{\\an5\\pos(192,108)\\fs\(fontSize)}中文"
+      let system = try XCTUnwrap(ASSSubtitleText.Event(id: 0, raw: raw, resolution: size).cue)
+      renderer.activate(header: Self.assHeader, events: [.init(text: raw, start: 0, end: 5)])
+      guard case .image(let frame) = renderer.render(at: 1, force: true) else {
+        XCTFail("自带样式没有画出文字")
+        return (system, 0)
+      }
+      return (system, frame.image.height)
+    }
+    let small = try measure(14)
+    let large = try measure(48)
+    XCTAssertEqual(small.0, large.0, "系统样式的文字与定位不随脚本字号改变")
+    XCTAssertGreaterThan(large.1, small.1, "自带样式要按脚本字号实际绘制")
   }
 
   // MARK: - libass 渲染
@@ -214,6 +330,18 @@ final class ASSSubtitleTests: XCTestCase {
     }
     guard case .cleared = renderer.render(at: 10, force: true) else {
       return XCTFail("字幕结束后应清空画面")
+    }
+    guard case .unchanged = renderer.render(at: 11) else {
+      return XCTFail("画面已经清空，没有字幕的时段不应每帧再清一次")
+    }
+    guard case .cleared = renderer.render(at: 12, force: true) else {
+      return XCTFail("强制重画时仍要清一次，新建的绘制层不能沿用旧画面")
+    }
+    guard case .image = renderer.render(at: 2) else {
+      return XCTFail("清空后回到字幕时段应重新出图")
+    }
+    guard case .cleared = renderer.render(at: 10) else {
+      return XCTFail("出过图之后离开字幕时段要清空画面")
     }
   }
 
@@ -407,7 +535,7 @@ final class ASSSubtitleTests: XCTestCase {
     return fontData
   }
 
-  private static let assHeader = """
+  static let assHeader = """
     [Script Info]
     ScriptType: v4.00+
     PlayResX: 384

@@ -9,14 +9,12 @@
 // Modifications for MoviePilot-TV are also licensed under MPL-2.0.
 //
 // 修改：
-// - Swiftfin 设置项 `captionProfileID` 换成 `@AppStorage`（键 `swiftfin.captionProfileID`，默认空字符串，与原默认值相同）。
+// - 系统字幕样式由播放会话按账号选择，未指定或样式已删除时跟随系统。
 // - 字幕来自 AetherEngine（`SubtitleSnapshot`），布局不再交给 MPVUI 的 `MPVTextSubtitleOverlay`：
 //   文字字幕默认放在画面底部居中，有对齐或 `\pos` 锚点时按锚点放；PGS 等图片字幕按引擎给的位置画在画面上。
 //   带锚点的长句在画面内换行，会越出画面时整块挪回画面里。排版拆成 `TextSubtitleLayer`，样式和字号由外面给。
 //   文字的颜色、粗斜体、下划线和删除线照片源，字体、字号、描边和背景跟系统字幕样式。
-//   这里只画「系统样式」：SRT / WebVTT，以及关闭「使用字幕自带样式」时的 ASS 纯文本。
-//   ASS 自带样式（开关打开）不经过这个文件，由 `ASSSubtitleLayer` 用 libass 按片源完整排版，
-//   移动、渐变、卡拉 OK 和绘图等特效都在那边。
+//   自带样式由 ASSSubtitleLayer 单独绘制。
 //
 
 import MediaAccessibilityKit
@@ -29,10 +27,11 @@ struct TextSubtitleOverlay: View {
 
     let snapshot: SubtitleSnapshot
     let videoLayout: VideoPlayer.VideoLayout
+    var profileID: String? = nil
     var reportCaptions: (@MainActor ([String]) -> Void)? = TextSubtitleReporting.reportToSystem
 
     var body: some View {
-        TextSubtitleOverlayContent(snapshot: snapshot, videoLayout: videoLayout)
+        TextSubtitleOverlayContent(profileID: profileID, snapshot: snapshot, videoLayout: videoLayout)
             .modifier(
                 TextSubtitleReporting(
                     snapshot: snapshot,
@@ -49,8 +48,7 @@ struct TextSubtitleOverlay: View {
 
 private struct TextSubtitleOverlayContent: View {
 
-    @AppStorage("swiftfin.captionProfileID")
-    private var profileID: String = ""
+    let profileID: String?
 
     @Environment(\.scenePhase)
     private var scenePhase
