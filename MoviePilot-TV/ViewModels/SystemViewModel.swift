@@ -199,10 +199,15 @@ class SystemViewModel: ObservableObject {
 
   func setTrackSetting<Value>(_ path: WritableKeyPath<TrackSettings, Value>, to value: Value) {
     guard let trackPartitionID, trackPartitionID == apiService.accountData.preferencePartitionID else { return }
-    var updated = trackSettings
+    let store = TrackMemoryStore(accountData: apiService.accountData)
+    var updated = store.settings
     updated[keyPath: path] = value
-    guard TrackMemoryStore(accountData: apiService.accountData).saveSettings(updated) else { return }
+    guard store.saveSettings(updated) else { return }
     trackSettings = updated
+  }
+
+  func selectDefaultTextStyle(_ style: SubtitleTextStyle) {
+    setTrackSetting(\.defaultTextStyle, to: style)
   }
 
   enum PlaybackMemory: String {
@@ -239,7 +244,8 @@ class SystemViewModel: ObservableObject {
     case upscalesFullHDVideo
     /// 无损环绕声。同样只作用于应用内播放器。
     case losslessSurroundAudio
-    case audioLanguage, subtitleLanguage, subtitleMode, clearTrackMemory, clearVersionMemory
+    case audioLanguage, subtitleLanguage, subtitleMode, defaultTextStyle, clearTrackMemory,
+      clearVersionMemory
   }
 
   var playbackSettingRows: [PlaybackSettingRow] {
@@ -254,7 +260,8 @@ class SystemViewModel: ObservableObject {
     guard inAppPlaybackEnabled else { return [.inAppPlayback] }
     return [
       .inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio,
-      .audioLanguage, .subtitleLanguage, .subtitleMode, .clearTrackMemory, .clearVersionMemory,
+      .audioLanguage, .subtitleLanguage, .subtitleMode, .defaultTextStyle, .clearTrackMemory,
+      .clearVersionMemory,
     ]
   }
 
@@ -386,9 +393,14 @@ class SystemViewModel: ObservableObject {
     // 账号偏好通过仓库更新时同步刷新设置页展示。
     apiService.accountData.changes(for: [
       .defaultSearchSites, .defaultSubtitleSearchSites, .defaultMediaSearchSource,
-      .hardFilterRuleID, .softFilterRuleID,
+      .hardFilterRuleID, .softFilterRuleID, .trackSettings,
     ])
-    .sink { [weak self] _ in self?.objectWillChange.send() }
+    .sink { [weak self] id in
+      guard let self else { return }
+      // 音轨和字幕偏好缓存在 ViewModel 里，设置页保存或迁移补写文本样式后要重读，只重绘会停在旧值。
+      if id == .trackSettings { self.reloadTrackSettings() }
+      self.objectWillChange.send()
+    }
     .store(in: &cancellables)
 
     // 页面因换号退场时不能加载新账号的音轨和字幕偏好。

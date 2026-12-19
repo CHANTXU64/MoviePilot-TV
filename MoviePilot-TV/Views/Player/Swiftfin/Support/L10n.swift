@@ -28,7 +28,7 @@ nonisolated enum L10n {
     static let bitrate = "比特率"
     static let bitsPerSecond = "bps"
     static let cancel = "取消"
-    static let captionStyleSettings = "开放字幕样式设置"
+    static let captionStyleSettings = "打开系统字幕样式设置"
     static let channels = "声道"
     static let chapters = "章节"
     static let close = "关闭"

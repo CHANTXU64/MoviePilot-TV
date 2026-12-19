@@ -14,6 +14,7 @@
 		C0D3A0042F9A000100000001 /* Kingfisher in Frameworks */ = {isa = PBXBuildFile; productRef = 7E925C002F377CCF006AA4B3 /* Kingfisher */; };
 		D1A0B0C02FB0000100000003 /* AetherEngine in Frameworks */ = {isa = PBXBuildFile; productRef = D1A0B0C02FB0000100000002 /* AetherEngine */; };
 		D1A0B0C02FB0000100000006 /* MediaAccessibilityKit in Frameworks */ = {isa = PBXBuildFile; productRef = D1A0B0C02FB0000100000005 /* MediaAccessibilityKit */; };
+		D1A0B0C02FB000010000000A /* SwiftLibass in Frameworks */ = {isa = PBXBuildFile; productRef = D1A0B0C02FB0000100000009 /* SwiftLibass */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -93,6 +94,7 @@
 				7EEC865E2F27CB99001AD31C /* SwiftDate in Frameworks */,
 				D1A0B0C02FB0000100000003 /* AetherEngine in Frameworks */,
 				D1A0B0C02FB0000100000006 /* MediaAccessibilityKit in Frameworks */,
+				D1A0B0C02FB000010000000A /* SwiftLibass in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -178,6 +180,7 @@
 				7E925C002F377CCF006AA4B3 /* Kingfisher */,
 				D1A0B0C02FB0000100000002 /* AetherEngine */,
 				D1A0B0C02FB0000100000005 /* MediaAccessibilityKit */,
+				D1A0B0C02FB0000100000009 /* SwiftLibass */,
 			);
 			productName = "MoviePilot-TV";
 			productReference = 7EEC86192F23C6C4001AD31C /* MoviePilot-TV.app */;
@@ -269,6 +272,7 @@
 				7E925BFF2F377CCF006AA4B3 /* XCRemoteSwiftPackageReference "Kingfisher" */,
 				D1A0B0C02FB0000100000001 /* XCRemoteSwiftPackageReference "AetherEngine" */,
 				D1A0B0C02FB0000100000004 /* XCRemoteSwiftPackageReference "MediaAccessibilityKit" */,
+				D1A0B0C02FB0000100000007 /* XCRemoteSwiftPackageReference "swift-libass" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 7EEC861A2F23C6C4001AD31C /* Products */;
@@ -515,6 +519,14 @@
 				version = 0.3.0;
 			};
 		};
+		D1A0B0C02FB0000100000007 /* XCRemoteSwiftPackageReference "swift-libass" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/CHANTXU64/swift-libass";
+			requirement = {
+				kind = exactVersion;
+				version = 1.5.3;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -542,6 +554,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = D1A0B0C02FB0000100000004 /* XCRemoteSwiftPackageReference "MediaAccessibilityKit" */;
 			productName = MediaAccessibilityKit;
+		};
+		D1A0B0C02FB0000100000009 /* SwiftLibass */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = D1A0B0C02FB0000100000007 /* XCRemoteSwiftPackageReference "swift-libass" */;
+			productName = SwiftLibass;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

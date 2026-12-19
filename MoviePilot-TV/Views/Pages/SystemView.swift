@@ -262,7 +262,7 @@ struct SystemView: View {
     } message: { request in
       switch request.kind {
       case .tracks:
-        Text("将清除当前账号在这台 Apple TV 上记住的音轨和字幕选择。选版记忆、首选语言和字幕模式会保留。")
+        Text("将清除当前账号在这台 Apple TV 上记住的音轨、字幕和文本样式选择。选版记忆、首选语言、字幕模式和默认文本样式会保留。")
       case .versions:
         Text("将清除当前账号在这台 Apple TV 上为电影和单集记住的版本。下次播放时自动选版，音轨和字幕选择会保留。")
       }
@@ -1367,6 +1367,20 @@ struct SystemView: View {
           trackMenu("首选字幕语言", \.subtitle, values: TrackSettings.Subtitle.allCases, focus: .subtitleLanguage)
         case .subtitleMode:
           trackMenu("字幕模式", \.mode, values: TrackSettings.Mode.allCases, focus: .subtitleMode)
+        case .defaultTextStyle:
+          if !apiService.accountData.hasPreferenceAccount {
+            readOnlySettingRow(
+              "默认文本样式", value: "暂不可用", focus: .defaultTextStyle,
+              accessibilityHint: "账号信息恢复后才能修改")
+          } else {
+            SubtitleStyleMenu(
+              title: "默认文本样式", selection: viewModel.trackSettings.defaultTextStyle,
+              supportsEmbedded: true, select: viewModel.selectDefaultTextStyle
+            ) { name in
+              row("默认文本样式", value: name)
+            }
+            .focused($focusedItem, equals: .defaultTextStyle)
+          }
         case .clearTrackMemory, .clearVersionMemory:
           let kind: SystemViewModel.PlaybackMemory = item == .clearTrackMemory ? .tracks : .versions
           let focus: SystemSettingsFocus = kind == .tracks ? .clearTrackMemory : .clearVersionMemory
@@ -1749,7 +1763,7 @@ struct SystemView: View {
       case .episodeTrialRule:
         return "试看一集时，临时订阅使用的站点、规则组和下载设置。按当前账号保存在这台 Apple TV 上。"
       case .playbackSettings:
-        return "设置应用内播放、1080P 超分和无损环绕声。"
+        return "设置应用内播放、画质、音轨和字幕。"
       case .memoryOptimization:
         return memoryOptimizationDescription
       case .focusEmphasis:
@@ -1798,7 +1812,8 @@ struct SystemView: View {
         .topShelfExploreField, .topShelfExploreOption, .topShelfExploreSourceOption,
         .topShelfExploreSave, .topShelfExploreReset, .logRecording, .logDownRedirector, .logLevelFilter,
         .inAppPlayback, .memoryOptimizationMode,
-        .upscalesFullHDVideo, .losslessSurroundAudio, .audioLanguage, .subtitleLanguage, .subtitleMode, .clearTrackMemory, .clearVersionMemory,
+        .upscalesFullHDVideo, .losslessSurroundAudio, .audioLanguage, .subtitleLanguage, .subtitleMode,
+        .defaultTextStyle, .clearTrackMemory, .clearVersionMemory,
         .logTimeFilter:
         break
       }
@@ -1832,8 +1847,10 @@ struct SystemView: View {
       return "下次播放时优先显示这种语言的字幕。手动选过字幕的电影或剧集会沿用上次的选择。"
     case (.playback, .subtitleMode):
       return "“仅强制”平时不出字幕，只在外语对白等片段显示片源标记的翻译。手动选择的字幕优先于这里的设置。"
+    case (.playback, .defaultTextStyle):
+      return "“字幕自带样式”会保留字幕的字体、排版和特效，不支持时沿用上次选的系统样式。这里改的是默认样式；播放时也可以切换，改的只对当前这部片生效（剧集是这一部剧）。"
     case (.playback, .clearTrackMemory):
-      let summary = "清除当前账号在这台 Apple TV 上记住的音轨和字幕选择。下次播放时按首选语言和字幕模式重新选择。"
+      let summary = "清除当前账号在这台 Apple TV 上记住的音轨、字幕和文本样式选择。下次播放时按首选语言、字幕模式和默认文本样式重新选择。"
       return !apiService.accountData.hasPreferenceAccount ? summary + "账号信息恢复后才能清除。" : summary
     case (.playback, .clearVersionMemory):
       let summary = "手动切换版本后，再次播放同一部电影或同一集时会优先使用上次的版本。清除后恢复自动选版。"
@@ -2015,7 +2032,8 @@ enum SystemSettingsFocus: Hashable {
   case inAppPlayback
   case upscalesFullHDVideo
   case losslessSurroundAudio
-  case audioLanguage, subtitleLanguage, subtitleMode, clearTrackMemory, clearVersionMemory
+  case audioLanguage, subtitleLanguage, subtitleMode, defaultTextStyle, clearTrackMemory,
+    clearVersionMemory
   case defaultOpenTMDBDetail
   case preloadTMDBDetails
   case focusEmphasis

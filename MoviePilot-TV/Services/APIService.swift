@@ -414,17 +414,7 @@ class APIService: ObservableObject {
   @Published private(set) var settings: GlobalSettings? {
     didSet {
       let useCacheSetting = settings?.GLOBAL_IMAGE_CACHE?.value == true
-      if #available(tvOS 18.0, *) {
-        self.useImageCache = useCacheSetting
-      } else {
-        // 对于 tvOS 17.x 及更早版本，禁用图像缓存以避免 WEBP 解码问题。
-        if useCacheSetting {
-          Logger.info(
-            "Detected tvOS version older than 18.0. Disabling image cache as a workaround for WEBP."
-          )
-        }
-        self.useImageCache = false
-      }
+      self.useImageCache = useCacheSetting
     }
   }
   @Published var useImageCache: Bool = false
@@ -4595,6 +4585,8 @@ extension APIService {
   func resumeAccountWork() {
     guard isValid, token != nil else { return }
     accountData.flushSkippedPlaybackVersionsIfAllowed()
+    // 旧设备级字幕样式只在归属核实后允许迁入；主动读一次设置，已经打开的设置页才拿得到变更通知。
+    _ = TrackMemoryStore(accountData: accountData).settings
     authRecovery.schedule()
     if !needsVerification { activeSessionScope?.episodeTrial.resumeIfVerified() }
   }

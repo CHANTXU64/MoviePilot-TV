@@ -46,7 +46,7 @@ final class PlaybackPayloadTests: XCTestCase {
       options.externalSubtitles[1].httpHeaders, "headers 为 nil 表示同源时继承视频请求头，不能改写成空字典")
     XCTAssertEqual(
       options.externalSubtitles[2].httpHeaders, [:], "headers 为 [:] 表示明确不继承视频请求头，不能改写成 nil")
-    XCTAssertTrue(options.skipsContainerAttachments, "附件读取的既有设置不能丢")
+    XCTAssertFalse(options.skipsContainerAttachments, "播放中选择字幕自带样式时需要内嵌字体")
   }
 
   /// 载荷只有地址：选项里与载荷有关的项都是空的，其余按显式参数设置（不读全局偏好，免得别的用例改过的设置影响判断）。
@@ -60,7 +60,7 @@ final class PlaybackPayloadTests: XCTestCase {
     XCTAssertTrue(options.externalSubtitles.isEmpty)
     XCTAssertEqual(options.preferredAudioLanguages, [])
     XCTAssertEqual(options.preferredSubtitleLanguages, [], "起播后统一决定字幕，避免闪出错误轨道")
-    XCTAssertTrue(options.skipsContainerAttachments)
+    XCTAssertFalse(options.skipsContainerAttachments)
     XCTAssertFalse(options.matchContentEnabled)
     XCTAssertFalse(options.upscalesFullHDVideo)
     XCTAssertEqual(options.audioBridgeMode, .surroundCompat)

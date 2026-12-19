@@ -196,6 +196,70 @@ final class AccountDataStoreTests: XCTestCase {
       "核实后 forget 应真正写入磁盘")
   }
 
+  func testPendingAccountDoesNotAdoptLegacyTextStyleUntilVerified() async throws {
+    let manager = try await makePendingVerifiedSession()
+    let api = manager.current
+    let legacyKey = "swiftfin.captionProfileID"
+    defaults.set("large", forKey: legacyKey)
+    let store = TrackMemoryStore(accountData: api.accountData)
+
+    XCTAssertNil(store.settings.subtitleStyle.profileID, "待核对期间不套用设备级旧样式")
+    var updated = store.settings
+    updated.audio = .english
+    XCTAssertTrue(store.saveSettings(updated), "用户主动修改选轨设置在待核对期间仍应保存")
+    XCTAssertNil(store.settings.subtitleStyle.profileID, "保存别的选轨设置不能把旧样式顺带写进未核实的账号")
+    XCTAssertEqual(defaults.string(forKey: legacyKey), "large", "旧样式留给核实后的账号")
+
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await api.verifyAccount()
+    XCTAssertTrue(api.session.canMaintainAccount)
+    XCTAssertEqual(store.settings.subtitleStyle.profileID, "large", "核实后迁入旧样式")
+    XCTAssertEqual(store.settings.audio, .english, "迁移不能覆盖待核对期间保存的设置")
+    XCTAssertNil(defaults.string(forKey: legacyKey), "迁移落盘后删除旧键")
+  }
+
+  func testPendingAccountFollowSystemChoiceSurvivesVerification() async throws {
+    let manager = try await makePendingVerifiedSession()
+    let api = manager.current
+    let legacyKey = "swiftfin.captionProfileID"
+    defaults.set("large", forKey: legacyKey)
+    let model = SystemViewModel(apiService: api)
+    let store = TrackMemoryStore(accountData: api.accountData)
+
+    model.selectDefaultTextStyle(.embedded)
+    XCTAssertEqual(store.settings.defaultTextStyle, .embedded, "待核对期间也要能改成自带样式")
+    model.selectDefaultTextStyle(.system(nil))
+    XCTAssertEqual(store.settings.defaultTextStyle, .system(nil))
+
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await api.verifyAccount()
+    XCTAssertTrue(api.session.canMaintainAccount)
+    XCTAssertEqual(store.settings.defaultTextStyle, .system(nil), "核实后不能被设备级旧样式覆盖")
+    XCTAssertNil(defaults.string(forKey: legacyKey), "旧键仍要消费掉，不能留给下一个账号")
+  }
+
+  func testPendingAccountSelectingEmbeddedKeepsLegacySystemStyle() async throws {
+    let manager = try await makePendingVerifiedSession()
+    let api = manager.current
+    let legacyKey = "swiftfin.captionProfileID"
+    defaults.set("large", forKey: legacyKey)
+    let model = SystemViewModel(apiService: api)
+    let store = TrackMemoryStore(accountData: api.accountData)
+
+    model.selectDefaultTextStyle(.embedded)
+    XCTAssertEqual(store.settings.defaultTextStyle, .embedded)
+
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await api.verifyAccount()
+    XCTAssertEqual(
+      model.trackSettings.subtitleStyle, .init(prefersEmbedded: true, profileID: "large"),
+      "核实完成后要主动迁移并通知已经打开的设置页，不能等谁来读一次 store")
+    XCTAssertEqual(
+      store.settings.subtitleStyle, .init(prefersEmbedded: true, profileID: "large"),
+      "选自带样式不算选过系统样式，核实后仍要补上设备级旧样式")
+    XCTAssertNil(defaults.string(forKey: legacyKey), "迁移落盘后删旧键")
+  }
+
   func testPendingSkippedPlaybackVersionFlushesToDiskOnSameOwnerVerificationAndDoesNotTouchDiskOnOwnerSwitch()
     async throws
   {

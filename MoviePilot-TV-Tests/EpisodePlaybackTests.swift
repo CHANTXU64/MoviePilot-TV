@@ -309,7 +309,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(backendVersion: BackendVersion("v3.2.6"), inAppPlaybackEnabled: true),
       [.inAppPlayback, .upscalesFullHDVideo, .losslessSurroundAudio, .audioLanguage, .subtitleLanguage,
-        .subtitleMode, .clearTrackMemory, .clearVersionMemory])
+        .subtitleMode, .defaultTextStyle, .clearTrackMemory, .clearVersionMemory])
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(backendVersion: BackendVersion("v3.2.6"), inAppPlaybackEnabled: false),
       [.inAppPlayback],
@@ -350,7 +350,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
     #endif
     // EWA 跟着传下去的超分一起出现：本机支持时设，不支持时两件都不传，不让选项带上没生效的设置。
     XCTAssertEqual(options.ewaLanczos, UpscaleAvailability.isSupported ? EWALanczosSettings() : nil)
-    XCTAssertTrue(options.skipsContainerAttachments, "附件读取的既有设置不能丢")
+    XCTAssertFalse(options.skipsContainerAttachments, "播放中选择字幕自带样式时需要内嵌字体")
     XCTAssertEqual(options.preferredSubtitleLanguages, TrackSelectionPolicy().loadPreferences().subtitleLanguages)
     XCTAssertFalse(options.matchContentEnabled)
 
