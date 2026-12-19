@@ -103,36 +103,51 @@ nonisolated enum PlaybackFailureMessage {
   enum RememberedVersionAction: Equatable {
     /// 能确定片源本身永久不可播：遗忘，下次恢复自动选版。
     case forget
-    /// 这次读不到片源（网络波动、鉴权、限流、证书、反向代理或 Emby 代转的 5xx、没有状态码）：
-    /// 保留用户的选择，提示里补一句换版出口，免得一直读不到的版本卡住这个条目。
-    case keepOfferingSwitch
-    /// 设备环境的问题（播放器没建好、音频会话、存储空间等）：保留选择，换版本也没用，不补提示。
+    /// 这次不一定读不到片源，或换版本也解决不了：保留用户的选择，下次仍先试它。
     case keep
   }
 
-  /// 只看失败本身：片源是本地还是远程、什么容器都不影响判定。引擎下一个版本新加的类别先按 `keep` 处理。
+  /// 只有片源确定不在了（`sourceRefused` 404 / 410），或 FFmpeg 认不出数据时才遗忘；
+  /// 其余失败（网络、鉴权、限流、证书、5xx、没有状态码和设备类）都保留。引擎下一个版本新加的类别按 `keep` 处理。
   static func rememberedVersionAction(for failure: PlaybackFailure) -> RememberedVersionAction {
     if failure.kind == initializationKind { return .keep }
     guard let raw = failure.kind else { return .keep }
-    switch PlaybackErrorKind(rawValue: raw) {
-    case .sourceOpenFailed, .nativeItemFailed:
-      return isNetworkFailure(failure) ? .keepOfferingSwitch : .forget
-    case .sourceRefused:
-      // 404 / 410 明确表示片源不在了。其余状态码都可能只是一次临时故障。
-      let code = failure.underlyingCode
-      return code == 404 || code == 410 ? .forget : .keepOfferingSwitch
-    case .sourceFabricatesRanges, .customSourceProbeFailed, .encryptedWithoutKey, .decryptionFailed,
-      .dolbyVisionRequiresHardware, .hlsFormatUnsupported, .hlsPlaylistOnRawLivePath,
-      .demuxedAudioLiveUnsupported, .noPlayableTrackWithinBudget, .masterPlaylistRejected,
-      .softwarePipelineFailed, .audioBridgeProducedNoOutput:
+    let kind = PlaybackErrorKind(rawValue: raw)
+    if failure.ffmpegErrorCode == invalidDataCode { return .forget }
+    if kind == .sourceRefused, (failure.underlyingCode == 404 || failure.underlyingCode == 410) {
       return .forget
-    case .sourceRateLimited, .sourceCertificateRejected, .hlsIngestFailed, .liveSourceUnavailable,
-      .liveReloadNeverReady, .vodSourceFailed:
-      return .keepOfferingSwitch
-    case .audioSessionFailed, .audioTrackSwitchFailed, .reloadFailed, .storageExhausted:
-      return .keep
+    }
+    return .keep
+  }
+
+  /// 失败接下来怎么做。只有片源/格式问题才换版本；音频桥没有输出先换音轨；
+  /// 网络、鉴权、限流、证书、设备类和播放中换轨失败照旧退出。
+  enum FirstFrameRecovery: Equatable {
+    case switchVersion
+    case retryAudio
+    case fail
+  }
+
+  static func firstFrameRecovery(for failure: PlaybackFailure) -> FirstFrameRecovery {
+    if failure.kind == initializationKind { return .fail }
+    guard let raw = failure.kind else { return .fail }
+    let kind = PlaybackErrorKind(rawValue: raw)
+    if kind == .audioBridgeProducedNoOutput { return .retryAudio }
+    // 401 / 403 和 429 是鉴权与限流问题，换版本不会变好。
+    if failure.underlyingCode.map({ [401, 403, 429].contains($0) }) == true { return .fail }
+    if isNetworkFailure(failure) { return .fail }
+    // HLS 与直播路径的失败都按片源问题处理：换一个版本可能就好了。它们是类别前缀，
+    // 引擎以后在这两条路径上新加的类别同样归这里，不用逐个登记。
+    if raw.hasPrefix("hls") || raw.hasPrefix("live") { return .switchVersion }
+    switch kind {
+    case .sourceRefused, .sourceOpenFailed, .nativeItemFailed, .sourceFabricatesRanges,
+      .customSourceProbeFailed, .hlsFormatUnsupported, .hlsPlaylistOnRawLivePath,
+      .demuxedAudioLiveUnsupported, .dolbyVisionRequiresHardware, .encryptedWithoutKey,
+      .decryptionFailed, .noPlayableTrackWithinBudget, .masterPlaylistRejected,
+      .softwarePipelineFailed, .vodSourceFailed:
+      return .switchVersion
     default:
-      return .keep
+      return .fail
     }
   }
 
@@ -165,13 +180,37 @@ nonisolated enum PlaybackFailureMessage {
   static let playerInitializationFailed = "播放器初始化失败，请稍后重试"
   static let playbackFailedGeneric = "播放器出错，无法播放该影片"
 
-  /// 记住的版本首帧前读不到片源（`RememberedVersionAction.keepOfferingSwitch`）时补一句换版出口：
-  /// 播放器没打开，版本菜单也就用不了。
-  /// 只写去哪里操作，接在失败原因后面保持一行；清除范围和后果由设置页的确认框说明。
-  static let rememberedVersionHint = "可在「设置 → 播放设置」清除选版记忆"
+  /// 首帧前改播了另一个版本。
+  static func versionSwitched(to name: String?) -> String {
+    let display = name?.nilIfBlank
+    return display.map { "所选版本无法播放，已改播「\($0)」" }
+      ?? "所选版本无法播放，已改播其他版本"
+  }
 
-  static func withRememberedVersionHint(_ message: String) -> String {
-    "\(message)；\(rememberedVersionHint)"
+  /// 播放中手动换版的新版本首帧前失败，切回了刚才在播的版本。
+  static func versionSwitchedBack(from failed: String?, to origin: String?) -> String {
+    let failedName = failed?.nilIfBlank ?? "所选版本"
+    let originName = origin?.nilIfBlank ?? "原版本"
+    return "「\(failedName)」无法播放，已切回「\(originName)」"
+  }
+
+  /// 全部可播版本都失败时的提示和跳转入口。只有一个版本时直接用失败原因；
+  /// 多个版本时只报总数，每个版本的失败原因写日志。
+  struct VersionFailurePresentation: Equatable {
+    let message: String
+    let libraryAppURL: URL?
+  }
+
+  /// `attemptedCount` 是真正试过的版本数；`exhausted` 表示已经没有没试过的候选版本。
+  /// 只有真的试完才说「全部」：准备下一个版本时出错就停下的，不能把没播过的版本算进去。
+  static func versionFailurePresentation(
+    reason: String, attemptedCount: Int, exhausted: Bool, libraryAppURL: URL?
+  ) -> VersionFailurePresentation {
+    let message =
+      exhausted && attemptedCount > 1
+      ? "已尝试全部 \(attemptedCount) 个版本，都无法播放"
+      : reason
+    return VersionFailurePresentation(message: message, libraryAppURL: libraryAppURL)
   }
 
   /// FFmpeg 的 `AVERROR_INVALIDDATA`（`FFERRTAG('I','N','D','A')`）：数据不是认得的格式。

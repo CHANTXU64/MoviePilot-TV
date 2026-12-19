@@ -2231,21 +2231,14 @@ class MediaDetailViewModel: ObservableObject {
       }
       return .unavailable
     }
-    do {
-      let servers = try await apiService.fetchCachedMediaServers()
-      guard let serverType = MediaLibraryAppLink.serverType(named: ref.server, in: servers),
-        MediaLibraryAppLink.isSupported(serverType: serverType)
-      else { return .unsupported }
-      // `appURL` 只返回能定位到条目的深链；只能打开 App 首页时不算。
-      guard let url = try await apiService.fetchMediaServerPlayLink(itemID: ref.itemID)
-        .appURL(serverType: serverType)
-      else { return .noItemLink }
-      return .ready(url, item: ref)
-    } catch is CancellationError {
-      return .hidden
-    } catch {
-      Logger.warning("读取媒体服务器播放地址失败: \(error.localizedDescription)")
-      return .requestFailed
+    // 和播放失败弹窗共用同一个判断，避免两处对“能不能跳”给出不同答案。
+    let result = await apiService.resolveMediaServerAppURL(serverName: ref.server, itemID: ref.itemID)
+    switch result {
+    case .ready(let url): return .ready(url, item: ref)
+    case .unavailable: return .hidden
+    case .unsupportedServer: return .unsupported
+    case .noItemLink: return .noItemLink
+    case .failed: return .requestFailed
     }
   }
 

@@ -3,10 +3,12 @@ import Foundation
 /// 只比较同一条目可播放的版本。片长差异可用于提示，改变播放和观看记录则需要明确标注。
 nonisolated enum PlaybackVersionPolicy {
   /// 当次指定的版本必须命中，历史选择仅在仍可播放且属于正片时优先。
+  /// `fallback` 是首帧前自动换上的版本：同样必须命中，但不是用户选择，不写选版记忆。
   enum Preference: Equatable, Sendable {
     case automatic
     case remembered(String)
     case manual(String)
+    case fallback(String)
   }
 
   enum Hint: Sendable {

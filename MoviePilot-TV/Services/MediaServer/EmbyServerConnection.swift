@@ -118,7 +118,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     let selection: EmbyDirectPlay.Selection
     let result: Result<EmbyDirectPlay.Selection, PlaybackUnsupported>
     switch version {
-    case .manual(let id):
+    case .manual(let id), .fallback(let id):
       let matches = info.mediaSources.filter { $0.id == id }
       guard matches.count == 1, let requested = matches.first else {
         throw PlaybackError.server("所选版本已不可用，请重新选择版本")
@@ -133,6 +133,30 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     case .success(let value): selection = value
     case .failure(let reason): throw PlaybackError.unsupported(reason)
     }
+    return try await preparedStream(for: item, info: info, selection: selection, version: version)
+  }
+
+  /// 首帧前失败后按自动选版顺序准备下一个可播正片版本；没有剩余版本时返回 nil。
+  /// `excluding` 是本次起播已经试过的版本，每个版本只试一次。
+  func prepareFallbackStream(
+    for item: ServerMediaItem, after stream: PreparedStream, excluding: Set<String>
+  ) async throws -> PreparedStream? {
+    let info = try await perform(.readPlaybackInfo) { try await client.playbackInfo(itemID: item.id, userID: userID) }
+    if let code = info.errorCode, !code.isEmpty, info.mediaSources.isEmpty {
+      throw PlaybackError.server("媒体服务器“\(serverName)”拒绝播放：\(code)")
+    }
+    // 自动换版只试正片；明确标为花絮的版本留在菜单里手选。
+    let featureSources = info.mediaSources.filter { $0.versionHint != .extra }
+    guard let selection = try? EmbyDirectPlay.select(from: featureSources, excluding: excluding).get()
+    else { return nil }
+    return try await preparedStream(
+      for: item, info: info, selection: selection, version: .fallback(selection.source.id))
+  }
+
+  private func preparedStream(
+    for item: ServerMediaItem, info: EmbyPlaybackInfo, selection: EmbyDirectPlay.Selection,
+    version: PlaybackVersionPolicy.Preference
+  ) async throws -> PreparedStream {
     if selection.source.isUnresolvedSTRM {
       Logger.info("[Playback] Emby 尚未读到 STRM 的媒体信息，尝试由服务器取流")
     }
@@ -250,7 +274,9 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
         Logger.warning("[Playback] 播放状态上报：\(error.localizedDescription)")
       }
     }
-    await saveProgress(ending.stream, progress: ending.progress)
+    if let progress = ending.progress {
+      await saveProgress(ending.stream, progress: progress)
+    }
   }
 
   func saveProgress(_ stream: PreparedStream, progress: WatchProgress) async {

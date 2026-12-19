@@ -257,6 +257,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   struct Failure: Identifiable, Equatable {
     let id = UUID()
     let message: String
+    /// 有值时用系统 alert 提供「跳转媒体库」；nil 仍用提示胶囊。
+    var libraryAppURL: URL? = nil
   }
 
   /// 解析、播放二者互斥，同一时间只处于一个阶段。
@@ -290,6 +292,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 所有播放会话共用的上报队列：上一次播放的写回不会晚于下一次播放的上报和写回。
   private let reporter: PlaybackReporter
   private var switchTask: Task<Void, Never>?
+  /// 每次起播加一。全部版本失败后还要异步查跳转深链，旧任务返回时据此判断这次播放是否还在。
+  private var versionFailureAttempt = 0
   private let serverPool: PlaybackServerPool
   private let episodeResolver: EpisodeResolver
   /// 首页「继续观看」聚焦预热：会话级缓存和还没到点的计时都在这里。
@@ -477,6 +481,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         if !(error is CancellationError) { self.fail(error) }
       }
     }
+    // 接受新一次播放请求就作废还在查跳转深链的旧失败提示。
+    versionFailureAttempt &+= 1
     phase = .resolving(task)
   }
 
@@ -1006,6 +1012,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     _ prepared: PreparedPlayback, at position: Double, requested: ContinuousClock.Instant,
     prewarm: PlaybackPrewarmState? = nil
   ) {
+    // 上一条播完还在查深链的失败提示不能弹到这次播放上。
+    versionFailureAttempt &+= 1
     let session = PlaybackSession(
       prepared: prepared, startPosition: position, reporter: reporter,
       trackStore: apiService.map { TrackMemoryStore(accountData: $0.accountData) } ?? .disabled,
@@ -1017,7 +1025,34 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       self.endSession(session)
       self.failure = Failure(message: message)
     }
+    session.onVersionFallbackExhausted = { [weak self, weak session] reason, attempted, exhausted in
+      guard let self, let session else { return }
+      let serverName = session.connection.serverName
+      let itemID = session.item.id
+      self.endSession(session)
+      self.presentVersionFailure(
+        reason: reason, attemptedCount: attempted, exhausted: exhausted,
+        serverName: serverName, itemID: itemID)
+    }
     phase = .playing(session)
+  }
+
+  /// 全部版本失败：只有详情页那套「跳转媒体库」判断也能给出深链时才弹 alert，否则仍用提示胶囊。
+  private func presentVersionFailure(
+    reason: String, attemptedCount: Int, exhausted: Bool, serverName: String, itemID: String
+  ) {
+    let attempt = versionFailureAttempt
+    Task { [weak self] in
+      guard let self, let apiService = self.apiService else { return }
+      let result = await apiService.resolveMediaServerAppURL(serverName: serverName, itemID: itemID)
+      // 查链接期间又开始了新的播放：这份失败提示和跳转目标都属于上一部片，不能再弹。
+      guard self.scope.canContinue, self.session == nil, self.versionFailureAttempt == attempt else { return }
+      let presentation = PlaybackFailureMessage.versionFailurePresentation(
+        reason: reason, attemptedCount: attemptedCount, exhausted: exhausted,
+        libraryAppURL: result.url)
+      self.failure = Failure(
+        message: presentation.message, libraryAppURL: presentation.libraryAppURL)
+    }
   }
 
   // MARK: - 播放中换集、换版本

@@ -11,6 +11,10 @@ nonisolated struct TrackSelectionPolicy: Sendable {
   var source: ServerMediaSource?
   var settings = TrackSettings()
   var memory = TrackMemory()
+  /// 本次载入强制使用的音轨：文件里的流编号，和引擎给播放器的轨道编号是同一个数
+  /// （`PlaybackTrackIndexMap.candidate` 换算出的就是它）。音频桥没有输出时引擎在出错状态下拒绝换轨，
+  /// 只能整条重载并在载入时指定音轨。只对这一次载入有效，不是用户的选择，不写选轨记忆。
+  var forcedAudioStreamIndex: Int32?
 
   struct SubtitleDecision: Equatable {
     let id: Int?
@@ -23,6 +27,12 @@ nonisolated struct TrackSelectionPolicy: Sendable {
   func loadPreferences() -> LoadPreferences {
     let languages = [memory.audio?.language, settings.audio.language].compactMap { $0 }
     var options = LoadPreferences(audioLanguages: languages)
+    // 强制音轨压过记忆、语言和服务器默认：这次载入就是为换到它而重建的。
+    // 光盘副标题没有片源轨道表（`source` 为空），这道判断必须在它之前。
+    if let forcedAudioStreamIndex {
+      options.audioSourceStreamIndex = forcedAudioStreamIndex
+      return options
+    }
     guard let source else { return options }
     let tracks = source.tracks.filter { $0.kind == .audio && !$0.isExternal }
     let remembered = memory.audio.flatMap { feature -> ServerTrack? in
@@ -43,6 +53,8 @@ nonisolated struct TrackSelectionPolicy: Sendable {
   }
 
   func audioDecision(tracks: [PlayerTrack], map: PlaybackTrackIndexMap, selected: Int?) -> Int? {
+    // 强制音轨记的就是文件里的流编号，和引擎给播放器的轨道编号是同一个数。
+    if let forcedAudioStreamIndex { return Int(forcedAudioStreamIndex) }
     let choices = tracks.map(Choice.init)
     if let id = Self.remembered(memory.audio, ordinal: memory.audioOrdinal, in: choices, selected: selected) { return id }
     if let language = settings.audio.language, let id = Self.preferred(language, in: choices, selected: selected) { return id }

@@ -876,8 +876,10 @@ nonisolated enum EmbyDirectPlay {
   }
 
   /// 自动播放跳过已确认的附加内容，再在同一剪辑内优先硬解。手动指定的版本直接走 evaluate。
-  static func select(from sources: [EmbyMediaSource], rememberedSourceID: String? = nil) -> Result<Selection, Unsupported> {
-    choose(from: sources, rememberedSourceID: rememberedSourceID).map { chosen in
+  static func select(
+    from sources: [EmbyMediaSource], rememberedSourceID: String? = nil, excluding: Set<String> = []
+  ) -> Result<Selection, Unsupported> {
+    choose(from: sources, rememberedSourceID: rememberedSourceID, excluding: excluding).map { chosen in
       if chosen.replacedForHardware {
         Logger.info("[Playback] 默认版本需要软件解码，改播同一剪辑的硬件解码版本 \(chosen.selection.source.id)")
       }
@@ -887,11 +889,11 @@ nonisolated enum EmbyDirectPlay {
 
   /// 纯选版决策（不记日志），供 `select(from:)` 和条目解码时的 `mainRuntime` 共用。
   private static func choose(
-    from sources: [EmbyMediaSource], rememberedSourceID: String? = nil
+    from sources: [EmbyMediaSource], rememberedSourceID: String? = nil, excluding: Set<String> = []
   ) -> Result<(selection: Selection, replacedForHardware: Bool), Unsupported> {
     var firstReason: Unsupported?
     var playable: [Selection] = []
-    for source in sources {
+    for source in sources where !excluding.contains(source.id) {
       switch evaluate(source) {
       case .success(let selection): playable.append(selection)
       case .failure(let reason): if firstReason == nil { firstReason = reason }
@@ -904,7 +906,7 @@ nonisolated enum EmbyDirectPlay {
     let candidates: [Version] = zip(playable, roles).filter { $0.1 != .extra }
     guard !candidates.isEmpty else { return .failure(.noSource) }
     // 用户上次确认播出的版本优先于本地、原盘和硬解排序。消失、重号或改成花絮时照常自动选版。
-    if let id = rememberedSourceID, sources.filter({ $0.id == id }).count == 1,
+    if let id = rememberedSourceID, !excluding.contains(id), sources.filter({ $0.id == id }).count == 1,
       let remembered = candidates.first(where: { $0.selection.source.id == id }) {
       return .success((remembered.selection, false))
     }
@@ -926,7 +928,12 @@ nonisolated enum EmbyDirectPlay {
     let images = pool.filter { $0.selection.source.isISO }
     guard let first = ordinary.first else {
       // 全是原盘时也先选非短版本。若本地池只有短盘，仍按服务器顺序保留可播版本。
-      guard let fallback = images.first(where: { $0.role == .regular }) ?? images.first else { return .failure(.noSource) }
+      guard
+        let fallback =
+          images.first(where: { $0.role == .regular && $0.selection.source.versionHint != .extra })
+          ?? images.first(where: { $0.role == .regular })
+          ?? images.first
+      else { return .failure(.noSource) }
       return .success((fallback.selection, false))
     }
     let replacement = videoDecode(of: first.selection.source) == .software ? ordinary.dropFirst().first {
@@ -939,7 +946,9 @@ nonisolated enum EmbyDirectPlay {
     // 仅当双方在分辨率或 HDR 上都明确已知、且原盘确认降画质或丢 HDR 时才退回普通版本。
     // Emby 默认不对 ISO 探测流信息，缺宽度或 HDR 类型不阻挡优先原盘。
     if let image = images.first(where: { candidate in
-      guard candidate.role == .regular else { return false }
+      // 标记为花絮的原盘不参与 D6 的原盘优先，但仍留在版本菜单里可手选。未探测片长时角色一律是
+      // `regular`，只能在这里按明确标记排除，不能靠角色。副盘（DISC2 等）不受影响。
+      guard candidate.role == .regular, candidate.selection.source.versionHint != .extra else { return false }
       let imageVideo = videoStream(of: candidate.selection.source)
       let chosenSource = chosen.selection.source
       let chosenVideo = videoStream(of: chosenSource)

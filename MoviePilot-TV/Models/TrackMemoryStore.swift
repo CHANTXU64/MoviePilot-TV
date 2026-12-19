@@ -366,22 +366,47 @@ struct TrackMemoryStore {
     return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
   }
 
-  private func writeEntries(_ newValue: [Entry], policy: AccountPreferenceWritePolicy) {
-    guard let encoded = try? JSONEncoder().encode(Array(newValue.suffix(limit))) else { return }
-    writeData(encoded, for: .trackMemory, policy: policy)
+  @discardableResult
+  private func writeEntries(_ newValue: [Entry], policy: AccountPreferenceWritePolicy) -> Bool {
+    guard let encoded = try? JSONEncoder().encode(Array(newValue.suffix(limit))) else { return false }
+    return writeData(encoded, for: .trackMemory, policy: policy)
   }
 
   func memory(for key: Key?, serverKey: Key? = nil) -> TrackMemory {
-    access(key, serverKey: serverKey, change: nil)
+    var memory = access(key, serverKey: serverKey, change: nil).memory
+    if let key,
+      forgottenAudio.keys.contains(key) || serverKey.map({ forgottenAudio.keys.contains($0) }) == true
+    {
+      memory.audio = nil
+      memory.audioOrdinal = nil
+    }
+    return memory
   }
 
   func remember(_ change: ManualTrackChoice, for key: Key?, serverKey: Key? = nil, tracks: [PlayerTrack] = []) {
     switch change {
     case .audio(let track):
-      _ = access(key, serverKey: serverKey, change: .audio(track), tracks: tracks)
+      let result = access(key, serverKey: serverKey, change: .audio(track), tracks: tracks)
+      // 用户手动选了新音轨：之前没落盘的自动淘汰标记作废，读取不能继续屏蔽这条记忆。
+      if result.wrote {
+        forgetMarkedAudio(key, serverKey: serverKey)
+      }
     case .subtitle(let track):
       _ = access(key, serverKey: serverKey, change: .subtitle(track), tracks: tracks)
     }
+  }
+
+  /// 失败的那条音轨来自记忆时只删这份音轨记忆，保留字幕、文本样式和另一类记忆。
+  /// 这是播放失败后的自动淘汰，不是用户清除记忆，按维护写入：账号归属待核对时不落盘，
+  /// 只在本实例里跳过这份音轨记忆，本次会话不会再选到它。返回是否已经生效。
+  @discardableResult
+  func forgetAudio(for key: Key?, serverKey: Key? = nil) -> Bool {
+    guard key != nil else { return false }
+    let result = access(key, serverKey: serverKey, change: .audio(nil), policy: .maintenance)
+    guard !result.wrote else { return true }
+    if let key { forgottenAudio.keys.insert(key) }
+    if let serverKey { forgottenAudio.keys.insert(serverKey) }
+    return false
   }
 
   /// 播放器里切换的文本样式。与手动选轨分开，引擎回报的选轨事件里没有这一项。
@@ -390,17 +415,30 @@ struct TrackMemoryStore {
   }
 
   private enum Change {
-    case audio(PlayerTrack)
+    case audio(PlayerTrack?)
     case subtitle(PlayerTrack?)
     case subtitleStyle(SubtitleStylePreference)
+  }
+
+  /// 自动淘汰没写进磁盘的音轨记忆：只在本实例里跳过，避免这次会话反复选到同一条失败音轨。
+  /// 用引用类型是为了让 `remember` 保持非变异：视图和测试里有很多 `let` 副本。
+  private final class ForgottenAudio {
+    var keys: Set<Key> = []
+  }
+  private let forgottenAudio = ForgottenAudio()
+
+  private func forgetMarkedAudio(_ key: Key?, serverKey: Key?) {
+    if let key { forgottenAudio.keys.remove(key) }
+    if let serverKey { forgottenAudio.keys.remove(serverKey) }
   }
 
   /// 读写共用身份解析。只认出服务器编号时沿用已有关联，补齐 TMDB 编号时合并旧记录；
   /// 读取触发的自动合并写回按维护写入处理，待核对期间仍返回合并结果但不改写磁盘。
   private func access(
-    _ key: Key?, serverKey: Key?, change: Change?, tracks: [PlayerTrack] = []
-  ) -> TrackMemory {
-    guard let key, hasStorage else { return .init() }
+    _ key: Key?, serverKey: Key?, change: Change?, tracks: [PlayerTrack] = [],
+    policy: AccountPreferenceWritePolicy? = nil
+  ) -> (memory: TrackMemory, wrote: Bool) {
+    guard let key, hasStorage else { return (.init(), true) }
     let original = entries
     var list = original
     var entry = Entry(key: key, memory: .init())
@@ -432,8 +470,8 @@ struct TrackMemoryStore {
     }
     switch change {
     case .audio(let track):
-      entry.memory.audio = TrackFeatures(track)
-      entry.memory.audioOrdinal = TrackMemory.Ordinal(track, in: tracks)
+      entry.memory.audio = track.map(TrackFeatures.init)
+      entry.memory.audioOrdinal = track.flatMap { TrackMemory.Ordinal($0, in: tracks) }
     case .subtitle(let track):
       entry.memory.subtitle = track.map { .track(TrackFeatures($0)) } ?? .off
       entry.memory.subtitleOrdinal = track.flatMap { TrackMemory.Ordinal($0, in: tracks) }
@@ -442,13 +480,15 @@ struct TrackMemoryStore {
     case nil: break
     }
     if entry.memory != TrackMemory() { list.append(entry) }
+    var wrote = true
     if list != original {
-      writeEntries(list, policy: change == nil ? .maintenance : .userIntent)
+      wrote = writeEntries(list, policy: policy ?? (change == nil ? .maintenance : .userIntent))
     }
-    return entry.memory
+    return (entry.memory, wrote)
   }
 
   func clear() {
+    forgottenAudio.keys.removeAll()
     writeData(nil, for: .trackMemory, policy: .userIntent)
   }
 }

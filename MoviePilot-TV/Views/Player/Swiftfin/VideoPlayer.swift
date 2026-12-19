@@ -67,9 +67,27 @@ struct VideoPlayer: View {
 
             viewState.toastProxy.present(message, systemName: AppSymbol.playbackError, duration: Self.longToastDuration)
         }
+        .onChange(of: mediaSession.playbackNotice) { _, _ in
+            presentPlaybackNoticeIfPossible()
+        }
+        .onChange(of: mediaSession.startupCover) { _, _ in
+            presentPlaybackNoticeIfPossible()
+        }
+        .onAppear {
+            presentPlaybackNoticeIfPossible()
+        }
         .colorScheme(.dark)
         .ignoresSafeArea()
         .persistentSystemOverlays(.hidden)
         .toolbar(.hidden, for: .navigationBar)
+    }
+
+    /// 换版提示要等起播遮挡揭开：提示条在遮挡下面，提前出会被盖住。
+    private func presentPlaybackNoticeIfPossible() {
+        guard mediaSession.startupCover == nil,
+              let message = mediaSession.consumePlaybackNotice()
+        else { return }
+        viewState.toastProxy.present(
+            message, systemName: AppSymbol.info, duration: Self.longToastDuration)
     }
 }

@@ -677,6 +677,10 @@ final class InAppPlaybackModelTests: XCTestCase {
     let link = EmbyMediaSource(id: "link", container: "strm", protocol: "Http", mediaStreams: [])
     let localLink = EmbyMediaSource(id: "local-link", container: "strm", protocol: "File", mediaStreams: [])
     let shortDisc = version("iso-short", 3840, "Hdr10", runtime: 9_000_000_000)
+    let extraDisc = EmbyMediaSource(
+      id: "iso-extra", name: "Extras", container: "iso", protocol: "File", mediaStreams: [])
+    let disc2 = EmbyMediaSource(
+      id: "iso-disc2", name: "DISC2/ISO", container: "iso", protocol: "File", mediaStreams: [])
     XCTAssertEqual(selected(shortDisc, image), "iso", "全是原盘时先选非短版本")
     XCTAssertEqual(selected(image, shortDisc), "iso")
     XCTAssertEqual(selected(shortDisc, version("iso-remote", nil, nil, protocol: "Http")), "iso-short",
@@ -686,6 +690,10 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(selected(version("iso", nil, "Hdr10"), file), "iso", "缺宽度不阻挡优先原盘")
     XCTAssertEqual(selected(version("iso", 3840, nil), file), "iso", "缺 HDR 类型不阻挡优先原盘")
     XCTAssertEqual(selected(file, version("iso", nil, nil)), "iso", "Emby 未探测流信息的原盘优先于普通版本")
+    XCTAssertEqual(selected(file, extraDisc), "file", "标了花絮的原盘不参与原盘优先")
+    XCTAssertEqual(selected(extraDisc, file), "file", "标了花絮的原盘排在前面也不优先")
+    XCTAssertEqual(selected(extraDisc, image), "iso", "全是原盘时也不把花絮原盘排在正片原盘前")
+    XCTAssertEqual(selected(file, disc2), "iso-disc2", "未探测的 DISC2 副盘行为不变")
     XCTAssertEqual(selected(file, version("iso", 1920, "Hdr10")), "file", "明确分辨率更低的原盘不顶替高画质普通版本")
     XCTAssertEqual(selected(file, version("iso", 3840, "None")), "file", "明确丢失 HDR 的原盘不顶替 HDR 普通版本")
     XCTAssertEqual(selected(file, version("iso", 3840, "DolbyVision")), "iso",
@@ -748,14 +756,14 @@ final class InAppPlaybackModelTests: XCTestCase {
     }
     XCTAssertEqual(
       action(.init(kind: "sourceOpenFailed", underlyingDomain: NSURLErrorDomain, underlyingCode: NSURLErrorTimedOut, message: "")),
-      .keepOfferingSwitch)
+      .keep)
     XCTAssertEqual(
       action(.init(kind: "nativeItemFailed", underlyingDomain: NSURLErrorDomain, underlyingCode: NSURLErrorNetworkConnectionLost, message: "")),
-      .keepOfferingSwitch)
+      .keep)
     // 只有能确定片源永久不在了（404 / 410）才忘掉手动选择；其余状态码都可能只是一次临时故障。
     for code in [401, 403, 500, 502, 503, 504] {
       XCTAssertEqual(
-        action(.init(kind: "sourceRefused", underlyingCode: code, message: "")), .keepOfferingSwitch,
+        action(.init(kind: "sourceRefused", underlyingCode: code, message: "")), .keep,
         "\(code) 不能证明片源不可播，应保留手动选择")
     }
     // 404 / 410 在这里是规格断言（旧实现也遗忘），回归由上面的 5xx 和无状态码两组承担。
@@ -764,20 +772,68 @@ final class InAppPlaybackModelTests: XCTestCase {
         action(.init(kind: "sourceRefused", underlyingCode: code, message: "")), .forget,
         "\(code) 表示片源不在了，下次恢复自动选版")
     }
-    XCTAssertEqual(action(.init(kind: "sourceRefused", message: "")), .keepOfferingSwitch, "读不到状态码时保留手动选择")
+    XCTAssertEqual(action(.init(kind: "sourceRefused", message: "")), .keep, "读不到状态码时保留手动选择")
     for kind in ["sourceRateLimited", "sourceCertificateRejected"] {
-      XCTAssertEqual(action(.init(kind: kind, message: "")), .keepOfferingSwitch, kind)
+      XCTAssertEqual(action(.init(kind: kind, message: "")), .keep, kind)
     }
-    // 设备环境的问题换版本也没用：保留选择，不提示换版。
+    // 设备环境的问题换版本也没用：保留选择。
     for kind in ["audioSessionFailed", "storageExhausted", PlaybackFailureMessage.initializationKind] {
       XCTAssertEqual(action(.init(kind: kind, message: "")), .keep, kind)
     }
     for kind in [
-      "sourceOpenFailed", "nativeItemFailed", "dolbyVisionRequiresHardware",
-      "encryptedWithoutKey", "noPlayableTrackWithinBudget",
+      "sourceOpenFailed", "nativeItemFailed", "dolbyVisionRequiresHardware", "encryptedWithoutKey",
+      "noPlayableTrackWithinBudget", "audioBridgeProducedNoOutput", "softwarePipelineFailed",
     ] {
-      XCTAssertEqual(action(.init(kind: kind, message: "")), .forget, kind)
+      XCTAssertEqual(action(.init(kind: kind, message: "")), .keep, kind)
     }
+    XCTAssertEqual(
+      action(.init(kind: "sourceOpenFailed", ffmpegErrorCode: PlaybackFailureMessage.invalidDataCode, message: "")),
+      .forget, "FFmpeg 认不出数据时遗忘")
+  }
+
+  func testFirstFrameRecoveryOnlySwitchesVersionsForSourceAndFormatFailures() {
+    func recovery(_ failure: PlaybackFailure) -> PlaybackFailureMessage.FirstFrameRecovery {
+      PlaybackFailureMessage.firstFrameRecovery(for: failure)
+    }
+    for kind in [
+      "sourceRefused", "sourceOpenFailed", "nativeItemFailed", "softwarePipelineFailed",
+      "dolbyVisionRequiresHardware", "encryptedWithoutKey", "masterPlaylistRejected",
+    ] {
+      XCTAssertEqual(recovery(.init(kind: kind, message: "")), .switchVersion, kind)
+    }
+    XCTAssertEqual(
+      recovery(.init(kind: "sourceRefused", underlyingCode: 500, message: "")), .switchVersion,
+      "5xx 可能是临时故障，换下一个版本")
+    XCTAssertEqual(
+      recovery(.init(kind: "sourceOpenFailed", ffmpegErrorCode: PlaybackFailureMessage.invalidDataCode, message: "")),
+      .switchVersion, "FFmpeg 认不出数据也换版本")
+    XCTAssertEqual(
+      recovery(.init(kind: "audioBridgeProducedNoOutput", message: "")), .retryAudio,
+      "音频无输出先换音轨")
+
+    for code in [401, 403, 429] {
+      XCTAssertEqual(
+        recovery(.init(kind: "sourceRefused", underlyingCode: code, message: "")), .fail, "\(code)")
+    }
+    for kind in ["sourceRateLimited", "sourceCertificateRejected"] {
+      XCTAssertEqual(recovery(.init(kind: kind, message: "")), .fail, kind)
+    }
+    for kind in ["audioSessionFailed", "storageExhausted", "audioTrackSwitchFailed", "reloadFailed"] {
+      XCTAssertEqual(recovery(.init(kind: kind, message: "")), .fail, kind)
+    }
+    XCTAssertEqual(recovery(.init(kind: PlaybackFailureMessage.initializationKind, message: "")), .fail)
+    XCTAssertEqual(
+      recovery(.init(kind: "sourceOpenFailed", underlyingDomain: NSURLErrorDomain, underlyingCode: -1004, message: "")),
+      .fail, "网络断开不换版本")
+  }
+
+  func testVersionSwitchedNoticeUsesTheVersionName() {
+    XCTAssertEqual(
+      PlaybackFailureMessage.versionSwitched(to: "4K HDR"), "所选版本无法播放，已改播「4K HDR」")
+    XCTAssertEqual(
+      PlaybackFailureMessage.versionSwitched(to: nil), "所选版本无法播放，已改播其他版本")
+    XCTAssertEqual(
+      PlaybackFailureMessage.versionSwitched(to: " "), "所选版本无法播放，已改播其他版本")
   }
 
   func testLocalAndRemoteFilesUseTheMediaContainerExtension() {
@@ -4019,13 +4075,16 @@ final class PlaybackCoordinatorTests: XCTestCase {
   }
 
   private func startEpisodeSession(
-    _ coordinator: PlaybackCoordinator, playbackInfo: String = PlaybackCoordinatorTests.playbackInfo(container: "mkv")
+    _ coordinator: PlaybackCoordinator, playbackInfo: String = PlaybackCoordinatorTests.playbackInfo(container: "mkv"),
+    itemJSON: String? = nil
   ) async throws -> PlaybackSession {
     PlaybackURLProtocol.stub.configure {
       $0.mediaServers = "[\(Self.embyServer(name: "emby", host: "lan.playback-tests.local"))]"
       $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
       $0.items = [
-        "lan.playback-tests.local|e1": #"{"Id":"e1","Type":"Episode","Name":"一","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":1}"#,
+        "lan.playback-tests.local|e1":
+          itemJSON
+          ?? #"{"Id":"e1","Type":"Episode","Name":"一","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":1}"#,
         "lan.playback-tests.local|e2": #"{"Id":"e2","Type":"Episode","Name":"二","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":2}"#,
       ]
       $0.playbackInfo = playbackInfo
@@ -5076,6 +5135,11 @@ final class PlaybackCoordinatorTests: XCTestCase {
     ] {
       let retriable = try await open("mkv")
       retriable.handleCurrent(.failed(transient))
+      if PlaybackFailureMessage.firstFrameRecovery(for: transient) == .switchVersion {
+        try await waitUntil { retriable.mediaSource.id != "mkv" }
+      } else {
+        try await waitUntil { coordinator.failure != nil }
+      }
       await close()
       XCTAssertEqual(
         store.preference(for: file), .remembered("mkv"), "临时网络、鉴权、服务端 5xx 或设备错误不应清除手动选版记忆")
@@ -5084,6 +5148,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
       store.remember("mkv", for: file)
       let failed = try await open("mkv")
       failed.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: code, message: "gone")))
+      try await waitUntil { failed.mediaSource.id != "mkv" }
       await close()
       XCTAssertEqual(store.preference(for: file), .automatic, "确认片源已不存在时下次恢复自动选版（\(code)）")
     }
@@ -5091,9 +5156,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
     await close()
   }
 
-  /// 记住的版本首帧前读不到片源又不清记忆时，提示里要给出换版出口；会遗忘的失败、设备类失败、
-  /// 或条目没有别的可播正片版本时不补这句。
-  func testRememberedVersionFailureExplainsHowToSwitchVersions() async throws {
+  /// 记住的版本首帧前遇到临时故障：保留记忆并改播下一版本；设备类失败不换版，照旧提示退出。
+  func testRememberedVersionTransientFailureKeepsMemoryAndSwitchesVersion() async throws {
     let service = makeService()
     let store = PlaybackVersionStore(profile: service.profileKey)
     store.clear()
@@ -5111,12 +5175,13 @@ final class PlaybackCoordinatorTests: XCTestCase {
     transient.itemDidLoadForTesting()
     let serverError = PlaybackFailure(kind: "sourceRefused", underlyingCode: 500, message: "server")
     transient.handleCurrent(.failed(serverError))
-    XCTAssertEqual(
-      coordinator.failure?.message, "媒体服务器拒绝提供片源，请检查服务器状态；可在「设置 → 播放设置」清除选版记忆",
-      "5xx 不清记忆，播放器又没打开，提示里要说明怎么换版本")
+    try await waitUntil { transient.mediaSource.id == "alt" }
+    XCTAssertNil(coordinator.failure, "换到下一版本成功时不退出")
     XCTAssertEqual(store.preference(for: file), .remembered("main"))
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
 
-    // 设备空间不足这类问题换版本也没用：不补这句，记忆照常保留。
+    // 设备空间不足这类问题换版本也没用：不换版，记忆照常保留。
     coordinator.failure = nil
     let device = try await startEpisodeSession(coordinator, playbackInfo: info)
     device.itemDidLoadForTesting()
@@ -5124,35 +5189,896 @@ final class PlaybackCoordinatorTests: XCTestCase {
     device.handleCurrent(.failed(storage))
     XCTAssertEqual(
       coordinator.failure?.message, PlaybackFailureMessage.message(for: storage, source: device.mediaSource),
-      "设备类失败不提示清除选版记忆")
+      "设备类失败照旧提示退出")
+    XCTAssertEqual(device.mediaSource.id, "main", "设备类失败不换版")
     XCTAssertEqual(store.preference(for: file), .remembered("main"))
 
-    // 只剩一个版本：清记忆也换不了版本，不补这句；记忆照常保留。
+    // 只剩一个版本：不再尝试换版，直接按失败原因提示；记忆照常保留。
     coordinator.failure = nil
     let single = try await startEpisodeSession(
       coordinator, playbackInfo: #"{"MediaSources":[{"Id":"main","Container":"mkv","RunTimeTicks":72000000000}]}"#)
     XCTAssertEqual(single.playback.stream.versionPreference, .remembered("main"), "仍按记忆起播")
     single.itemDidLoadForTesting()
     single.handleCurrent(.failed(serverError))
+    try await waitUntil { coordinator.failure != nil }
     XCTAssertEqual(
       coordinator.failure?.message, PlaybackFailureMessage.message(for: serverError, source: single.mediaSource),
-      "没有别的可播正片版本时不提示清除选版记忆")
+      "只有一个版本时直接说明原因")
     XCTAssertEqual(store.preference(for: file), .remembered("main"))
+  }
 
-    coordinator.failure = nil
-    store.remember("main", for: file)
-    let gone = try await startEpisodeSession(coordinator, playbackInfo: info)
-    gone.itemDidLoadForTesting()
-    let notFound = PlaybackFailure(kind: "sourceRefused", underlyingCode: 404, message: "gone")
-    gone.handleCurrent(.failed(notFound))
+  /// 首帧前换版不能清掉续播点：被换掉的版本只上报停止、不写回，新版本从原位置起播。
+  func testVersionFallbackBeforeFirstFrameKeepsResumePointAndStartsThere() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let info = #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"alt","Container":"mp4","RunTimeTicks":72000000000}]}
+      """#
+    let item = #"{"Id":"e1","Type":"Episode","Name":"一","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":1,"UserData":{"Played":false,"PlaybackPositionTicks":27000000000}}"#
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info, itemJSON: item)
+    XCTAssertEqual(session.startSeconds, 2700)
+    session.itemDidLoadForTesting()
+    let before = PlaybackURLProtocol.stub.requests().count
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "server")))
+    try await waitUntil { session.mediaSource.id == "alt" }
+
+    XCTAssertEqual(session.startSeconds, 2700, "换上的版本从原来的续播点起播")
+    XCTAssertEqual(session.watchProgress(at: 0).positionSeconds, 2700, "换版不能把续播点清零")
+    XCTAssertFalse(session.watchProgress(at: 0).completed, "首帧前换版不能判成已看完")
+    await coordinator.reporterForTesting.waitForQueued()
+    let firstWriteBack = PlaybackURLProtocol.stub.requests().dropFirst(before)
+      .filter { $0.method == "POST" && $0.url.path == "/Users/u-admin/Items/e1/UserData" }
+      .compactMap { try? JSONSerialization.jsonObject(with: $0.body) as? [String: Any] }
+    XCTAssertTrue(
+      firstWriteBack.isEmpty, "被换掉的版本不写回观看进度：\(requestPaths(after: before))")
+
+    session.itemDidLoadForTesting()
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+    let finalWriteBack = PlaybackURLProtocol.stub.requests()
+      .filter { $0.method == "POST" && $0.url.path == "/Users/u-admin/Items/e1/UserData" }
+      .compactMap { try? JSONSerialization.jsonObject(with: $0.body) as? [String: Any] }
+    XCTAssertEqual(finalWriteBack.last?["PlaybackPositionTicks"] as? Int, 27_000_000_000)
+    XCTAssertEqual(finalWriteBack.last?["Played"] as? Bool, false)
+  }
+
+  /// 三个版本逐个失败：每个只试一次，最后按总数报告，没有跳转深链时仍用失败提示胶囊。
+  func testVersionFallbackTriesEachVersionOnceAndReportsAllFailed() async throws {
+    PlaybackURLProtocol.stub.configure { $0.mediaServerPlay = nil }
+    let coordinator = makeCoordinator(makeService())
+    let info = #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"alt1","Container":"mp4","RunTimeTicks":72000000000},
+        {"Id":"alt2","Container":"mkv","RunTimeTicks":72000000000}]}
+      """#
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info)
+    session.itemDidLoadForTesting()
+    let failure = PlaybackFailure(kind: "sourceRefused", underlyingCode: 500, message: "server")
+    session.handleCurrent(.failed(failure))
+    try await waitUntil { session.mediaSource.id == "alt1" }
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.failed(failure))
+    try await waitUntil { session.mediaSource.id == "alt2" }
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.failed(failure))
+    try await waitUntil { coordinator.failure != nil }
+
+    XCTAssertEqual(coordinator.failure?.message, "已尝试全部 3 个版本，都无法播放")
+    XCTAssertNil(coordinator.failure?.libraryAppURL, "没有可用的跳转深链时仍用提示胶囊")
+    XCTAssertNil(coordinator.session)
     XCTAssertEqual(
-      coordinator.failure?.message, PlaybackFailureMessage.message(for: notFound, source: gone.mediaSource),
-      "会遗忘的失败不补换版提示")
-    XCTAssertEqual(store.preference(for: file), .automatic)
+      PlaybackURLProtocol.stub.requests().filter {
+        $0.method == "POST" && $0.url.path == "/Items/e1/PlaybackInfo"
+      }.count, 3, "首次和两次换版各准备一次；最后一个版本失败后已经没候选，不再多发一次请求")
+  }
+
+  /// 首帧前自动换版只试正片；明确标为花絮的版本不能被自动换上，仍留在菜单里手选。
+  func testVersionFallbackDoesNotAutoPlayMarkedExtra() async throws {
+    PlaybackURLProtocol.stub.configure { $0.mediaServerPlay = nil }
+    let coordinator = makeCoordinator(makeService())
+    let info = #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"extra","Name":"Extras","Container":"iso"}]}
+      """#
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info)
+    XCTAssertEqual(session.mediaSource.id, "main")
+    session.itemDidLoadForTesting()
+    let failure = PlaybackFailure(kind: "sourceRefused", underlyingCode: 500, message: "server")
+    session.handleCurrent(.failed(failure))
+    try await waitUntil { coordinator.failure != nil }
+
+    XCTAssertEqual(session.mediaSource.id, "main", "不自动换到花絮版本")
+    XCTAssertEqual(coordinator.failure?.message, PlaybackFailureMessage.message(for: failure, source: session.mediaSource))
+  }
+
+  /// 自动换版不清除续播点：首选版本按自己的片长判成「已看完」从 0 起播时，
+  /// 换到更长的版本要回到服务器记录的原始续播位置，失败的那个版本也不写回观看进度。
+  func testVersionFallbackKeepsOriginalResumePointForLongerVersion() async throws {
+    PlaybackURLProtocol.stub.configure { $0.mediaServerPlay = nil }
+    let coordinator = makeCoordinator(makeService())
+    let info = #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"alt","Container":"mkv","RunTimeTicks":108000000000}]}
+      """#
+    let item = #"""
+      {"Id":"e1","Type":"Episode","Name":"一","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":1,
+       "UserData":{"Played":false,"PlaybackPositionTicks":69000000000}}
+      """#
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info, itemJSON: item)
+    XCTAssertEqual(session.startSeconds, 0, "首选版本 120 分钟，第 115 分钟算已看完，从 0 起播")
+
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "server")))
+    // 准备下一个版本期间退后台：失败版本也不能把它的 0 写回。
+    session.saveProgress()
+    try await waitUntil { session.mediaSource.id == "alt" }
+
+    XCTAssertEqual(
+      session.startSeconds, 6900, "换到 180 分钟的版本要回到原始续播点，不被 120 分钟版的判断带偏")
+    await coordinator.reporterForTesting.waitForQueued()
+    let writes = PlaybackURLProtocol.stub.requests()
+      .filter { $0.method == "POST" && $0.url.path == "/Users/u-admin/Items/e1/UserData" }
+      .compactMap { try? JSONSerialization.jsonObject(with: $0.body) as? [String: Any] }
+    XCTAssertTrue(writes.isEmpty, "被换掉的版本不写回观看进度，不覆盖服务器上的续播点")
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  /// 反向换版：首选 180 分钟版从 6900 秒续播，失败后换到 120 分钟版要按新版本片长重新判，从头播。
+  func testVersionFallbackToShorterVersionAppliesResumeRuleAgain() async throws {
+    PlaybackURLProtocol.stub.configure { $0.mediaServerPlay = nil }
+    let coordinator = makeCoordinator(makeService())
+    let info = #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Container":"mkv","RunTimeTicks":108000000000},
+        {"Id":"alt","Container":"mkv","RunTimeTicks":72000000000}]}
+      """#
+    let item = #"""
+      {"Id":"e1","Type":"Episode","Name":"一","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":1,
+       "UserData":{"Played":false,"PlaybackPositionTicks":69000000000}}
+      """#
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info, itemJSON: item)
+    XCTAssertEqual(session.startSeconds, 6900, "180 分钟版的第 115 分钟还没看完，接着播")
+
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "server")))
+    try await waitUntil { session.mediaSource.id == "alt" }
+
+    XCTAssertEqual(session.startSeconds, 0, "120 分钟版的第 115 分钟已过 90%，换过来要从头播")
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  /// 自动换版到片长未知的版本：引擎晚到的片长也要按首次起播的续播规则重新核对，不能从已看完的位置继续播。
+  func testVersionFallbackChecksLateDurationWithResumeRule() async throws {
+    PlaybackURLProtocol.stub.configure { $0.mediaServerPlay = nil }
+    let coordinator = makeCoordinator(makeService())
+    let info = #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Container":"mkv","RunTimeTicks":108000000000},
+        {"Id":"alt","Container":"mkv"}]}
+      """#
+    let item = #"""
+      {"Id":"e1","Type":"Episode","Name":"一","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":1,
+       "UserData":{"Played":false,"PlaybackPositionTicks":69000000000}}
+      """#
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info, itemJSON: item)
+    let engine = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: engine.signals)
+    session.usePlayerForTesting(player)
+    XCTAssertEqual(session.startSeconds, 6900)
+    session.itemDidLoadForTesting()
+
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "server")))
+    try await waitUntil { session.mediaSource.id == "alt" }
+    XCTAssertEqual(session.startSeconds, 6900, "新版本片长还没报出来，先按原续播点起播")
+    session.start()
+    XCTAssertEqual(player.loadedStartTime, 6900)
+    player.setAudioTracksForTesting([
+      PlayerTrack(id: 1, language: "en", codec: "aac"), PlayerTrack(id: 2, language: "ja", codec: "aac"),
+    ], selected: 1)
+    session.handleCurrent(.failed(.init(kind: "audioBridgeProducedNoOutput", message: "")))
+    XCTAssertEqual(player.loadedPreferences?.audioSourceStreamIndex, 2)
+
+    player.settleLoadForTesting(duration: 7200)
+    session.handleCurrent(.updated)
+
+    XCTAssertNil(player.loadedStartTime)
+    XCTAssertEqual(player.loadedPreferences?.audioSourceStreamIndex, 2, "校正起播点时不能又选回失败的音轨")
+    XCTAssertEqual(session.startSeconds, 0, "晚到的 120 分钟片长说明第 115 分钟已看完，要回到开头")
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  func testExitDuringPendingFallbackOnlyReportsStop() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let info = #"""
+      {"PlaySessionId":"ps","MediaSources":[{"Id":"main","Container":"mkv"},{"Id":"alt","Container":"mp4"}]}
+      """#
+    let item = #"{"Id":"e1","Type":"Episode","SeriesId":"s1","UserData":{"PlaybackPositionTicks":27000000000}}"#
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info, itemJSON: item)
+    session.itemDidLoadForTesting()
+    await coordinator.reporterForTesting.waitForQueued()
+    let before = PlaybackURLProtocol.stub.requests().count
+    let gate = DispatchSemaphore(value: 0)
+    PlaybackURLProtocol.stub.configure { $0.playbackInfoGate = gate }
+    defer { gate.signal() }
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "")))
+    try await waitUntil { self.requestPaths(after: before).contains("POST /Items/e1/PlaybackInfo") }
+    coordinator.saveProgressForBackground()
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertEqual(requestPaths(after: before), ["POST /Items/e1/PlaybackInfo"])
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertEqual(requestPaths(after: before), ["POST /Items/e1/PlaybackInfo", "POST /Sessions/Playing/Stopped"])
+    XCTAssertEqual(session.mediaSource.id, "main")
+  }
+
+  func testVersionFallbackDoesNotBorrowFailedVersionDurationForLongerFile() async throws {
+    PlaybackURLProtocol.stub.configure { $0.mediaServerPlay = nil }
+    let coordinator = makeCoordinator(makeService())
+    let info = #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"alt","Container":"mkv"}]}
+      """#
+    let item = #"""
+      {"Id":"e1","Type":"Episode","Name":"一","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":1,
+       "RunTimeTicks":72000000000,"UserData":{"Played":false,"PlaybackPositionTicks":69000000000}}
+      """#
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info, itemJSON: item)
+    let engine = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: engine.signals)
+    session.usePlayerForTesting(player)
+    defer { coordinator.endCurrentSession() }
+    XCTAssertEqual(session.startSeconds, 0)
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "server")))
+    try await waitUntil { session.mediaSource.id == "alt" }
+    session.start()
+    XCTAssertEqual(player.loadedStartTime, 6900, "备用文件没有自己的片长，不能借用失败版本的片长")
+    player.settleLoadForTesting(duration: 10800)
+    session.handleCurrent(.updated)
+    XCTAssertEqual(session.startSeconds, 6900)
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  /// 换集后自动换版只能用这一集自己的续播点，不能沿用上一集的。
+  func testVersionFallbackAfterEpisodeChangeUsesNewEpisodeResumePoint() async throws {
+    PlaybackURLProtocol.stub.configure { $0.mediaServerPlay = nil }
+    let coordinator = makeCoordinator(makeService())
+    let info = #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"alt","Container":"mkv","RunTimeTicks":108000000000}]}
+      """#
+    let item = #"""
+      {"Id":"e1","Type":"Episode","Name":"一","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":1,
+       "UserData":{"Played":false,"PlaybackPositionTicks":18000000000}}
+      """#
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info, itemJSON: item)
+    XCTAssertEqual(session.startSeconds, 1800)
+    session.itemDidLoadForTesting()
+
+    coordinator.switchItem(to: "e2", in: session)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.mediaSource.id, "main")
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "server")))
+    try await waitUntil { session.mediaSource.id == "alt" }
+
+    XCTAssertEqual(session.startSeconds, 0, "第 2 集没有续播点，不能沿用第 1 集的 1800 秒")
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  /// 记忆里的花絮原盘（没探测到片长，角色仍是 regular）起播失败时，仍要试另一个可播正片版本。
+  func testRememberedExtraVersionFallsBackToPlayableFeature() async throws {
+    PlaybackURLProtocol.stub.configure { $0.mediaServerPlay = nil }
+    let service = makeService()
+    let store = PlaybackVersionStore(profile: service.profileKey)
+    store.clear()
+    defer { store.clear() }
+    let file = ServerFileRef(server: "emby", itemID: "e1")
+    store.remember("extras", for: file)
+    let coordinator = makeCoordinator(service)
+    let info = #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"extras","Name":"Extras","Container":"mkv"}]}
+      """#
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info)
+    XCTAssertEqual(session.mediaSource.id, "extras", "记忆优先，先播这张没探测片长的花絮")
+
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "server")))
+    try await waitUntil { session.mediaSource.id == "main" }
+
+    XCTAssertNil(coordinator.failure, "还有没试过的可播正片版本，不能直接说全部失败")
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  /// 全部失败时只有详情页「跳转媒体库」的判断也能给出深链才弹 alert；只有一个版本时正文直接用失败原因。
+  func testVersionFallbackAlertUsesLibraryJumpAndSingleVersionReason() async throws {
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServerPlay =
+        #"{"success":true,"data":{"url":"http://emby.local/web/index.html#!/item?id=e1&serverId=srv","item_id":"e1","server_id":"srv","server_type":"emby"}}"#
+    }
+    let twoVersions = #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"alt","Container":"mp4","RunTimeTicks":72000000000}]}
+      """#
+    let oneVersion = #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Container":"mkv","RunTimeTicks":72000000000}]}
+      """#
+    let failure = PlaybackFailure(kind: "sourceRefused", underlyingCode: 500, message: "server")
+
+    let multiCoordinator = makeCoordinator(makeService())
+    let multi = try await startEpisodeSession(multiCoordinator, playbackInfo: twoVersions)
+    multi.itemDidLoadForTesting()
+    multi.handleCurrent(.failed(failure))
+    try await waitUntil { multi.mediaSource.id == "alt" }
+    multi.itemDidLoadForTesting()
+    multi.handleCurrent(.failed(failure))
+    try await waitUntil { multiCoordinator.failure?.libraryAppURL != nil }
+    XCTAssertEqual(multiCoordinator.failure?.message, "已尝试全部 2 个版本，都无法播放")
+    XCTAssertEqual(
+      multiCoordinator.failure?.libraryAppURL?.absoluteString,
+      "emby://items?serverId=srv&itemId=e1")
+
+    let singleCoordinator = makeCoordinator(makeService())
+    let single = try await startEpisodeSession(singleCoordinator, playbackInfo: oneVersion)
+    single.itemDidLoadForTesting()
+    single.handleCurrent(.failed(failure))
+    try await waitUntil { singleCoordinator.failure?.libraryAppURL != nil }
+    XCTAssertEqual(
+      singleCoordinator.failure?.message,
+      PlaybackFailureMessage.message(for: failure, source: single.mediaSource),
+      "只有一个版本时直接用失败原因")
+  }
+
+  /// 管理员但服务器类型不支持跳转：和详情页一样给不出深链，播放失败只能走提示胶囊。
+  func testAdminOnUnsupportedServerUsesFailureToast() async {
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers =
+        #"[{"name":"Jellyfin","type":"jellyfin","enabled":true,"config":{"host":"http://127.0.0.1:1","apikey":"key"}}]"#
+    }
+    let service = makeService()
+    let result = await service.resolveMediaServerAppURL(serverName: "Jellyfin", itemID: "e1")
+    XCTAssertEqual(result, .unsupportedServer)
+    let presentation = PlaybackFailureMessage.versionFailurePresentation(
+      reason: "媒体服务器拒绝提供片源，请检查服务器状态",
+      attemptedCount: 2, exhausted: true, libraryAppURL: result.url)
+    XCTAssertNil(presentation.libraryAppURL)
+    XCTAssertEqual(presentation.message, "已尝试全部 2 个版本，都无法播放")
+
+    let nonAdmin = makeService(superUser: false)
+    let nonAdminResult = await nonAdmin.resolveMediaServerAppURL(serverName: "Jellyfin", itemID: "e1")
+    XCTAssertEqual(nonAdminResult, .unavailable, "非管理员不弹 alert，只留提示胶囊")
+    let nonAdminPresentation = PlaybackFailureMessage.versionFailurePresentation(
+      reason: "媒体服务器拒绝提供片源，请检查服务器状态",
+      attemptedCount: 1, exhausted: true, libraryAppURL: nonAdminResult.url)
+    XCTAssertNil(nonAdminPresentation.libraryAppURL)
+    XCTAssertEqual(nonAdminPresentation.message, "媒体服务器拒绝提供片源，请检查服务器状态")
+
+    // 准备下一个版本时出错就停下的，实际只试过一部分，不能把没播过的版本说成「已尝试全部」。
+    let partial = PlaybackFailureMessage.versionFailurePresentation(
+      reason: "媒体服务器拒绝提供片源，请检查服务器状态",
+      attemptedCount: 1, exhausted: false, libraryAppURL: nil)
+    XCTAssertEqual(partial.message, "媒体服务器拒绝提供片源，请检查服务器状态")
+  }
+
+  /// 网络、鉴权、限流、证书和设备类失败不换版本，仍按原来的失败提示退出。
+  func testNonSwitchableFirstFrameFailuresDoNotChangeVersion() async throws {
+    let failures = [
+      PlaybackFailure(kind: "sourceOpenFailed", underlyingDomain: NSURLErrorDomain, underlyingCode: -1004, message: ""),
+      PlaybackFailure(kind: "sourceRefused", underlyingCode: 401, message: ""),
+      PlaybackFailure(kind: "sourceRefused", underlyingCode: 403, message: ""),
+      PlaybackFailure(kind: "sourceRateLimited", underlyingCode: 429, message: ""),
+      PlaybackFailure(kind: "sourceCertificateRejected", message: ""),
+      PlaybackFailure(kind: "audioSessionFailed", message: ""),
+      PlaybackFailure(kind: "storageExhausted", message: ""),
+      PlaybackFailure(kind: "reloadFailed", message: ""),
+      PlaybackFailure(kind: "audioTrackSwitchFailed", message: ""),
+      PlaybackFailure(kind: PlaybackFailureMessage.initializationKind, message: ""),
+    ]
+    let info = #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"alt","Container":"mp4","RunTimeTicks":72000000000}]}
+      """#
+    for failure in failures {
+      let coordinator = makeCoordinator(makeService())
+      let session = try await startEpisodeSession(coordinator, playbackInfo: info)
+      session.itemDidLoadForTesting()
+      session.handleCurrent(.failed(failure))
+      try await waitUntil { coordinator.failure != nil }
+      XCTAssertEqual(session.mediaSource.id, "main", "\(failure.kind ?? "nil") 不应换版")
+      XCTAssertNil(coordinator.session)
+    }
+  }
+
+  /// 出画面后的失败维持现状：不换版本，直接退出。
+  func testPostFirstFrameFailureDoesNotSwitchVersion() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let info = #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"alt","Container":"mp4","RunTimeTicks":72000000000}]}
+      """#
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info)
+    let engine = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: engine.signals)
+    session.usePlayerForTesting(player)
+    session.itemDidLoadForTesting()
+    engine.hasFirstFrame = true
+    XCTAssertTrue(player.hasFirstFrame)
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "")))
+
+    XCTAssertEqual(session.mediaSource.id, "main", "出画面后不换版")
+    XCTAssertEqual(coordinator.failure?.message, PlaybackFailureMessage.sourceRefused)
+    XCTAssertNil(coordinator.session)
+  }
+
+  /// 记忆版本 404 / FFmpeg 认不出数据时改播下一版本并遗忘；续播定位失败保留记忆。
+  func testRememberedVersionFailureForgetsOnlyGoneOrInvalidData() async throws {
+    let info = #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"alt","Container":"mp4","RunTimeTicks":72000000000}]}
+      """#
+    let file = ServerFileRef(server: "emby", itemID: "e1")
+    for failure in [
+      PlaybackFailure(kind: "sourceRefused", underlyingCode: 404, message: "gone"),
+      // 5xx 是上游临时故障（STRM 上游 500 的常见情形），换版本可能就好，用户的选版记忆要保留。
+      PlaybackFailure(kind: "sourceRefused", underlyingCode: 500, message: "server"),
+      PlaybackFailure(
+        kind: "sourceOpenFailed", ffmpegErrorCode: PlaybackFailureMessage.invalidDataCode,
+        message: "Invalid data found when processing input"),
+      PlaybackFailure(
+        kind: "sourceOpenFailed", underlyingDomain: "AetherEngine.DemuxerError", underlyingCode: 0,
+        message: "Could not reposition source"),
+    ] {
+      let service = makeService()
+      let store = PlaybackVersionStore(profile: service.profileKey)
+      store.clear()
+      defer { store.clear() }
+      store.remember("main", for: file)
+      let coordinator = makeCoordinator(service)
+      let session = try await startEpisodeSession(coordinator, playbackInfo: info)
+      session.itemDidLoadForTesting()
+      session.handleCurrent(.failed(failure))
+      try await waitUntil { session.mediaSource.id == "alt" }
+      let shouldForget =
+        (failure.underlyingCode == 404 || failure.ffmpegErrorCode == PlaybackFailureMessage.invalidDataCode)
+      XCTAssertEqual(
+        store.preference(for: file), shouldForget ? .automatic : .remembered("main"),
+        "\(failure.kind ?? "nil") / \(failure.ffmpegErrorCode.map(String.init) ?? "nil")")
+      coordinator.endCurrentSession()
+      await coordinator.reporterForTesting.waitForQueued()
+    }
+  }
+
+  /// 真实载入双音轨 MKV 和本地外挂。音频失败由会话事件注入，换轨、解码和字幕确认均走播放器。
+  private func makeAudioReloadFixture(
+    mode: TrackSettings.Mode = .on, sidecarText: String? = nil, player: AetherPlayer? = nil
+  ) throws -> (PlaybackSession, AetherPlayer, TrackMemoryStore) {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(suite).srt")
+    let text = sidecarText ?? "1\n00:00:00,000 --> 00:01:00,000\n车站\n"
+    try text.write(to: file, atomically: true, encoding: .utf8)
+    addTeardownBlock {
+      UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+      try? FileManager.default.removeItem(at: file)
+    }
+    let store = TrackMemoryStore(profile: "audio", defaults: defaults)
+    store.settings = .init(audio: .english, subtitle: .english, mode: mode)
+    let video = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "track-selection", withExtension: "mkv"))
+    let source = ServerMediaSource(id: "v", container: "mkv", tracks: [
+      ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", language: "eng", isDefault: true),
+      ServerTrack(kind: .audio, serverStreamIndex: 2, position: 2, codec: "aac", language: "jpn"),
+      ServerTrack(kind: .subtitle, serverStreamIndex: 3, position: 3, codec: "srt", language: "eng", isDefault: true),
+      ServerTrack(kind: .subtitle, serverStreamIndex: 9, position: 4, codec: "srt", language: "chi", isExternal: true),
+    ])
+    let payload = PlaybackPayload(media: .url(video), externalSubtitles: [
+      ExternalSubtitle(url: file, language: "zh", formatHint: "srt", serverStreamIndex: 9)
+    ])
+    let stream = PreparedStream(
+      item: ServerMediaItem(id: "m1", kind: .movie), source: source, sources: [source], playSessionID: "v",
+      primary: .init(kind: .embyDirect, payload: payload), fallbacks: [], capabilities: [])
+    let session = PlaybackSession(
+      prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
+      reporter: PlaybackReporter(scope: makePlaybackScope()), trackStore: store, startup: .init(requested: .now))
+    if let player { session.usePlayerForTesting(player) }
+    return (session, session.makePlayer(), store)
+  }
+
+  private func startAudioReloadFixture(
+    mode: TrackSettings.Mode = .on, sidecarText: String? = nil
+  ) async throws -> (PlaybackSession, AetherPlayer, TrackMemoryStore) {
+    let (session, player, store) = try makeAudioReloadFixture(mode: mode, sidecarText: sidecarText)
+    session.start()
+    try await waitUntil { player.reportedTracks == .init(audio: 1, subtitle: mode == .off ? -1 : 3) }
+    return (session, player, store)
+  }
+
+  func testAudioFailureDuringInitialLoadStillSelectsAutomaticSubtitles() async throws {
+    let (session, player, store) = try makeAudioReloadFixture()
+    defer { session.stop() }
+    session.start()
+    XCTAssertNil(player.loadReturnedAt)
+    player.setAudioTracksForTesting([
+      PlayerTrack(id: 1, language: "en", codec: "aac"), PlayerTrack(id: 2, language: "ja", codec: "aac"),
+    ], selected: 1)
+    session.handleCurrent(.failed(.init(kind: "audioBridgeProducedNoOutput", message: "")))
+    try await waitUntil { player.reportedTracks == .init(audio: 2, subtitle: 3) }
+    XCTAssertEqual(player.subtitleMode, .on)
+    XCTAssertNil(store.memory(for: session.trackKey).subtitle)
+  }
+
+  func testConsecutiveAudioReloadsKeepAdjustmentsAndDoNotRetryFailedTracks() async throws {
+    let (session, player, store) = try await startAudioReloadFixture()
+    defer { session.stop() }
+    player.selectSubtitleTrack(nil)
+    player.setAudioDelay(0.25)
+    player.setSubtitleDelay(-0.4)
+    let generation = player.generation
+    // 样片有轨 1、2。加入一个先失败的轨号，模拟轨 1 的载入刚发出就又失败，选择器仍报旧轨号。
+    let first = PlayerTrack(id: 7, language: "en", codec: "aac")
+    player.setAudioTracksForTesting([first] + player.audioTracks, selected: first.id)
+    let failure = PlaybackFailure(kind: "audioBridgeProducedNoOutput", message: "")
+    session.handleCurrent(.failed(failure))
+    XCTAssertEqual(player.loadedPreferences?.audioSourceStreamIndex, 1)
+    session.handleCurrent(.failed(failure))
+    XCTAssertEqual(player.loadedPreferences?.audioSourceStreamIndex, 2)
+    XCTAssertEqual(player.generation, generation + 2)
+    try await waitUntil { player.reportedTracks == .init(audio: 2, subtitle: -1) }
+    XCTAssertEqual(player.engineAudioDelayForTesting, 0.25)
+    XCTAssertEqual(player.subtitles.delay, -0.4)
+    XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, AetherPlayer.subtitleOffsetLimit)
+    XCTAssertEqual(store.memory(for: session.trackKey).subtitle, .off)
+    XCTAssertNil(store.memory(for: session.trackKey).audio)
+    var error: String?
+    session.onFailure = { error = $0 }
+    session.handleCurrent(.failed(failure))
+    XCTAssertEqual(error, PlaybackFailureMessage.audioUndecodable)
+    XCTAssertEqual(player.generation, generation + 2)
+  }
+
+  func testAutomaticAudioCorrectionFailureRetriesTheRestoredTrack() async throws {
+    // 引擎先选 1，播放器按日语偏好校正到 2。重建失败时引擎上报的激活轨已回到 1。
+    let signals = EngineSignalsStandIn()
+    signals.activeAudioTrackIndex = 1
+    let player = AetherPlayer(signalsForTesting: signals.signals)
+    let (session, _, store) = try makeAudioReloadFixture(player: player)
+    defer { session.stop() }
+    store.settings = .init(audio: .japanese, mode: .off)
+    session.start()
+    try await waitUntil { player.loadReturnedAt != nil && player.audioTracks.count == 2 }
+    signals.beginAudioReload()
+    signals.activeAudioTrackIndex = 1
+    let generation = player.generation
+    session.handleCurrent(.failed(.init(kind: "audioBridgeProducedNoOutput", message: "")))
+    XCTAssertEqual(player.generation, generation + 1)
+    XCTAssertEqual(player.loadedPreferences?.audioSourceStreamIndex, 1)
+    try await signals.waitUntilEngineTakesOver(player)
+    signals.finishReading(chapters: [])
+    try await waitUntil { player.reportedTracks.audio == 1 }
+    XCTAssertNil(store.memory(for: session.trackKey).audio)
+  }
+
+  func testManualAudioFailureDoesNotForgetPreviousTrackOrReload() async throws {
+    let (session, player, store) = try await startAudioReloadFixture()
+    defer { session.stop() }
+    let key = try XCTUnwrap(session.trackKey)
+    let first = try XCTUnwrap(player.audioTracks.first { $0.id == 1 })
+    store.remember(.audio(first), for: key, tracks: player.audioTracks)
+    let generation = player.generation
+    var error: String?
+    session.onFailure = { error = $0 }
+    XCTAssertTrue(player.selectAudioTrack(2))
+    XCTAssertEqual(player.selectedAudioTrackID, 1)
+    session.handleCurrent(.failed(.init(kind: "audioBridgeProducedNoOutput", message: "")))
+    XCTAssertEqual(error, PlaybackFailureMessage.audioUndecodable)
+    XCTAssertEqual(store.memory(for: key).audio, TrackFeatures(first))
+    XCTAssertEqual(player.generation, generation)
+  }
+
+  func testAudioReloadConfirmsPendingSidecarEnabledFromOff() async throws {
+    let (session, player, store) = try await startAudioReloadFixture(mode: .off)
+    defer { session.stop() }
+    let track = try XCTUnwrap(player.subtitleTracks.first(where: \.isExternal))
+    let generation = player.generation
+    player.selectSubtitleTrack(track.id)
+    XCTAssertEqual(player.loadingSubtitleTrackID, track.id)
+    session.handleCurrent(.failed(.init(kind: "audioBridgeProducedNoOutput", message: "")))
+    XCTAssertEqual(player.generation, generation + 1)
+    try await waitUntil {
+      player.isPlaybackReady && player.selectedAudioTrackID == 2 && player.selectedSubtitleTrackID == track.id
+    }
+    player.subtitles.update(time: 1)
+    XCTAssertEqual(player.subtitles.snapshot?.text, "车站")
+    XCTAssertEqual(player.subtitleMode, .on)
+    XCTAssertFalse(player.subtitles.forcedOnly)
+    XCTAssertEqual(player.reportedTracks, .init(audio: 2, subtitle: 9))
+    XCTAssertEqual(store.memory(for: session.trackKey).subtitle, .track(TrackFeatures(track)))
+    XCTAssertNil(store.memory(for: session.trackKey).audio)
+  }
+
+  func testAudioReloadRestoresConfirmedSubtitleAfterEngineClearsIndex() async throws {
+    let (session, player, store) = try await startAudioReloadFixture()
+    defer { session.stop() }
+    let generation = player.generation
+    XCTAssertTrue(session.selectTextStyle(.system("classic"), trackID: 3))
+    player.setSubtitleDelay(-0.25)
+    player.clearEngineSubtitleForTesting()
+    XCTAssertNil(player.selectedSubtitleTrackID)
+    XCTAssertEqual(player.lastConfirmedSubtitleTrackID, 3)
+    session.handleCurrent(.failed(.init(kind: "audioBridgeProducedNoOutput", message: "")))
+    XCTAssertEqual(player.generation, generation + 1)
+    try await waitUntil { player.isPlaybackReady && player.loadReturnedAt != nil && player.selectedAudioTrackID == 2 }
+    XCTAssertEqual(player.reportedTracks, .init(audio: 2, subtitle: 3))
+    XCTAssertEqual(player.textStyleMenu?.selection, .system("classic"))
+    XCTAssertEqual(player.subtitles.delay, -0.25)
+    XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, AetherPlayer.subtitleOffsetLimit)
+    XCTAssertNil(store.memory(for: session.trackKey).subtitle)
+  }
+
+  func testAudioReloadFailedManualSidecarRestoresPreviousSubtitle() async throws {
+    let (session, player, store) = try await startAudioReloadFixture(sidecarText: "没有可解码的字幕")
+    defer { session.stop() }
+    let track = try XCTUnwrap(player.subtitleTracks.first(where: \.isExternal))
+    player.selectSubtitleTrack(track.id)
+    XCTAssertEqual(player.loadingSubtitleTrackID, track.id)
+    session.handleCurrent(.failed(.init(kind: "audioBridgeProducedNoOutput", message: "")))
+    try await waitUntil { player.subtitleSelectionFailure != nil && player.isPlaybackReady }
+    XCTAssertEqual(player.reportedTracks, .init(audio: 2, subtitle: 3))
+    XCTAssertNil(store.memory(for: session.trackKey).subtitle)
+  }
+
+  /// 音频无输出：先换同语言，删掉失败音轨的记忆，自动换上的音轨不写新记忆。
+  func testAudioNoOutputSwitchesSameLanguageAndDoesNotWriteMemory() async throws {
+    let service = makeService()
+    let trackStore = TrackMemoryStore(profile: service.profileKey)
+    trackStore.clear()
+    defer { trackStore.clear() }
+    let coordinator = makeCoordinator(service)
+    let session = try await startEpisodeSession(coordinator)
+    let engine = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: engine.signals)
+    session.usePlayerForTesting(player)
+    let tracks = [
+      PlayerTrack(id: 1, language: "en", codec: "aac"),
+      PlayerTrack(id: 2, language: "en", codec: "eac3"),
+      PlayerTrack(id: 3, language: "ja", codec: "aac"),
+    ]
+    player.setAudioTracksForTesting(tracks, selected: 1)
+    let key = try XCTUnwrap(session.trackKey)
+    trackStore.remember(.audio(tracks[0]), for: key, tracks: tracks)
+    session.start()
+    session.handleCurrent(.positionConfirmed(120, isPlaying: true))
+    session.handleCurrent(.failed(.init(kind: "audioBridgeProducedNoOutput", message: "")))
+
+    XCTAssertNil(coordinator.failure, "有别的音轨时不退出")
+    XCTAssertEqual(player.loadedPreferences?.audioSourceStreamIndex, 2, "先换同语言")
+    XCTAssertEqual(player.loadedStartTime, 120, "重新载入从失败的位置接着播")
+    XCTAssertNil(trackStore.memory(for: key).audio, "失败音轨来自记忆时删掉这条记忆")
+    session.handleCurrent(.positionConfirmed(10, isPlaying: true))
+    XCTAssertNil(trackStore.memory(for: key).audio, "自动换上的音轨不写记忆")
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  /// 没有同语言时换其他语言；失败音轨不来自记忆时不改记忆。
+  func testAudioNoOutputFallsBackToAnotherLanguageAndKeepsUnrelatedMemory() async throws {
+    let service = makeService()
+    let trackStore = TrackMemoryStore(profile: service.profileKey)
+    trackStore.clear()
+    defer { trackStore.clear() }
+    let coordinator = makeCoordinator(service)
+    let session = try await startEpisodeSession(coordinator)
+    let engine = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: engine.signals)
+    session.usePlayerForTesting(player)
+    let tracks = [
+      PlayerTrack(id: 1, language: "en", codec: "aac"),
+      PlayerTrack(id: 2, language: "ja", codec: "aac"),
+    ]
+    player.setAudioTracksForTesting(tracks, selected: 2)
+    let key = try XCTUnwrap(session.trackKey)
+    trackStore.remember(.audio(tracks[0]), for: key, tracks: tracks)
+    session.start()
+    session.handleCurrent(.failed(.init(kind: "audioBridgeProducedNoOutput", message: "")))
+
+    XCTAssertEqual(player.loadedPreferences?.audioSourceStreamIndex, 1, "没有同语言时换其他语言")
+    XCTAssertEqual(trackStore.memory(for: key).audio, TrackFeatures(tracks[0]), "不删无关的音轨记忆")
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  /// 没有别的音轨：不再重载，按音频无法解码的提示退出。
+  func testAudioNoOutputWithoutAnotherTrackFails() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator)
+    let engine = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: engine.signals)
+    session.usePlayerForTesting(player)
+    let tracks = [PlayerTrack(id: 1, language: "en", codec: "aac")]
+    player.setAudioTracksForTesting(tracks, selected: 1)
+    session.start()
+    session.handleCurrent(.failed(.init(kind: "audioBridgeProducedNoOutput", message: "")))
+
+    XCTAssertEqual(coordinator.failure?.message, PlaybackFailureMessage.audioUndecodable)
+    XCTAssertNil(coordinator.session)
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  /// 花絮版本播放时音频无输出也换音轨：解不出来的是这一条轨，不是片源坏了。
+  func testAudioNoOutputOnExtraVersionStillSwitchesTrack() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let info = #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"extra","Name":"花絮","Container":"mkv","RunTimeTicks":9000000000}]}
+      """#
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info)
+    let engine = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: engine.signals)
+    session.usePlayerForTesting(player)
+    let tracks = [
+      PlayerTrack(id: 1, language: "en", codec: "aac"),
+      PlayerTrack(id: 2, language: "en", codec: "eac3"),
+    ]
+    session.itemDidLoadForTesting()
+    coordinator.switchItem(to: "e1", mediaSourceID: "extra", in: session)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertTrue(session.isPlayingExtra, "在播明确标为花絮的版本")
+    session.start()
+    player.setAudioTracksForTesting(tracks, selected: 1)
+
+    session.handleCurrent(.failed(.init(kind: "audioBridgeProducedNoOutput", message: "")))
+
+    XCTAssertEqual(player.loadedPreferences?.audioSourceStreamIndex, 2, "花絮也换音轨，不直接退出")
+    XCTAssertNil(coordinator.failure)
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  /// 两条音轨特征完全相同、失败的是另一条：不能删掉用户记住的那条的选轨记忆。
+  func testAudioNoOutputKeepsMemoryForIdenticalTrackThatDidNotFail() async throws {
+    let service = makeService()
+    let trackStore = TrackMemoryStore(profile: service.profileKey)
+    trackStore.clear()
+    defer { trackStore.clear() }
+    let coordinator = makeCoordinator(service)
+    let session = try await startEpisodeSession(coordinator)
+    let engine = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: engine.signals)
+    session.usePlayerForTesting(player)
+    let tracks = [
+      PlayerTrack(id: 1, language: "en", codec: "aac"),
+      PlayerTrack(id: 2, language: "en", codec: "aac"),
+    ]
+    player.setAudioTracksForTesting(tracks, selected: 2)
+    let key = try XCTUnwrap(session.trackKey)
+    trackStore.remember(.audio(tracks[0]), for: key, tracks: tracks)
+    session.start()
+
+    session.handleCurrent(.failed(.init(kind: "audioBridgeProducedNoOutput", message: "")))
+
+    XCTAssertEqual(player.loadedPreferences?.audioSourceStreamIndex, 1, "换到同语言的那条")
+    XCTAssertEqual(
+      trackStore.memory(for: key).audio, TrackFeatures(tracks[0]),
+      "失败的是另一条同特征轨，不能删掉记忆里的那条")
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  /// 自动换版后切轨确认、位置确认都不该把换上版本写成新的选版记忆。
+  func testFallbackVersionIsNotRemembered() async throws {
+    let service = makeService()
+    let store = PlaybackVersionStore(profile: service.profileKey)
+    store.clear()
+    defer { store.clear() }
+    let file = ServerFileRef(server: "emby", itemID: "e1")
+    let info = #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"alt","Container":"mp4","RunTimeTicks":72000000000}]}
+      """#
+    let coordinator = makeCoordinator(service)
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info)
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "")))
+    try await waitUntil { session.mediaSource.id == "alt" }
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.tracksConfirmed(nil))
+    session.handleCurrent(.positionConfirmed(120, isPlaying: true))
+    XCTAssertEqual(store.preference(for: file), .automatic, "自动换上的版本不写选版记忆")
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  /// 播放中手动换版的新版本首帧前失败：切回刚才在播的版本和离开时的位置，提示切回的是哪个版本，
+  /// 不写选版记忆，也不按自动选版顺序继续往下换。
+  func testManualVersionSwitchBackBeforeFirstFrameKeepsOriginalVersionAndPosition() async throws {
+    let service = makeService()
+    let store = PlaybackVersionStore(profile: service.profileKey)
+    store.clear()
+    defer { store.clear() }
+    let file = ServerFileRef(server: "emby", itemID: "e1")
+    let info = #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Name":"1080p","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"alt","Name":"4K","Container":"mp4","RunTimeTicks":72000000000}]}
+      """#
+    let coordinator = makeCoordinator(service)
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info)
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(2700, isPlaying: true))
+
+    coordinator.switchItem(to: "e1", mediaSourceID: "alt", startPosition: 2700, in: session)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.mediaSource.id, "alt", "手动换版先换上新版本")
+    session.itemDidLoadForTesting()
+
+    await coordinator.reporterForTesting.waitForQueued()
+    let before = PlaybackURLProtocol.stub.requests().count
+    var notice: String?
+    session.onNotice = { notice = $0 }
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "server")))
+    try await waitUntil { session.mediaSource.id == "main" }
+
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertEqual(requestPaths(after: before), ["POST /Items/e1/PlaybackInfo", "POST /Sessions/Playing/Stopped"],
+      "失败版本回切只上报停止，不读写观看记录")
+    XCTAssertEqual(notice, "「4K」无法播放，已切回「1080p」")
+    XCTAssertEqual(session.startSeconds, 2700, "从原版本离开的位置接着播")
+    XCTAssertNil(coordinator.failure, "切回成功，不退出播放")
+    XCTAssertEqual(store.preference(for: file), .automatic, "回切不写选版记忆")
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  /// 切回原版本后首帧前又失败：不再回切也不换版，按现有失败流程退出。
+  func testManualVersionSwitchBackFailureExits() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let info = #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Name":"1080p","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"alt","Name":"4K","Container":"mp4","RunTimeTicks":72000000000}]}
+      """#
+    let session = try await startEpisodeSession(coordinator, playbackInfo: info)
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(2700, isPlaying: true))
+    coordinator.switchItem(to: "e1", mediaSourceID: "alt", startPosition: 2700, in: session)
+    await coordinator.switchTaskForTesting?.value
+    session.itemDidLoadForTesting()
+
+    let failure = PlaybackFailure(kind: "sourceRefused", underlyingCode: 500, message: "server")
+    session.handleCurrent(.failed(failure))
+    try await waitUntil { session.mediaSource.id == "main" }
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.failed(failure))
+    try await waitUntil { coordinator.failure != nil }
+
+    XCTAssertNil(coordinator.session)
+    XCTAssertEqual(coordinator.failure?.message, PlaybackFailureMessage.sourceRefused, "不再回切，直接说明原因")
+    XCTAssertNil(coordinator.failure?.libraryAppURL)
+    await coordinator.reporterForTesting.waitForQueued()
   }
 
   /// 待核对期间记住的版本首帧前返回 404：保留磁盘选版记忆不改写，在当前实例内存里跳过该坏源，
-  /// 下次重试直接切到其余可播正片版本，不反复卡死。
+  /// 立即改播其余可播正片版本，不再反复卡死。
   func testPendingBadVersion404SkipsInCurrentInstanceWithoutMutatingDiskAndSwitchesOnRetry() async throws {
     let service = makeService()
     let profile = try XCTUnwrap(service.profileKey)
@@ -5184,13 +6110,15 @@ final class PlaybackCoordinatorTests: XCTestCase {
     first.itemDidLoadForTesting()
     let notFound = PlaybackFailure(kind: "sourceRefused", underlyingCode: 404, message: "gone")
     first.handleCurrent(.failed(notFound))
+    try await waitUntil { first.mediaSource.id == "main" }
 
     XCTAssertEqual(
       UserDefaults.standard.data(forKey: versionKey), persistedBeforePending,
       "待核对期间坏版本 404 不得改写磁盘上的选版记忆")
-    XCTAssertEqual(
-      coordinator.failure?.message, PlaybackFailureMessage.message(for: notFound, source: first.mediaSource),
-      "本实例已跳过坏源，不误弹清除记忆提示")
+    XCTAssertNil(coordinator.failure, "本实例已跳到坏源之外的版本，不退出播放")
+    first.itemDidLoadForTesting()
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
 
     coordinator.failure = nil
     let retried = try await startEpisodeSession(coordinator, playbackInfo: info)
@@ -5362,7 +6290,12 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(failures.count, failuresBefore, "上一条目的失败不结束新条目")
 
     // 同样的事件属于当前条目时照常处理，说明上面确实是按代号丢弃的。
-    session.handle(.failed(PlaybackFailure(kind: "nativeItemFailed", message: "now")), generation: player.generation)
+    session.handle(
+      .failed(
+        PlaybackFailure(
+          kind: "nativeItemFailed", underlyingDomain: NSURLErrorDomain, underlyingCode: -1009,
+          message: "now")),
+      generation: player.generation)
     XCTAssertEqual(failures.count, failuresBefore + 1)
     screen.handlePlayerEvent(.statusChanged(.ended), generation: player.generation)
     XCTAssertTrue([.stopped, .loadingItem].contains(screen.state), "当前条目播完后退出或接下一集")
@@ -14685,9 +15618,9 @@ private final class PlaybackURLProtocol: URLProtocol {
       }
       respond(200, scenario.episodes["\(host)|\(seriesID)"] ?? #"{"Items":[]}"#, after: scenario.episodesGates[host])
     } else if path.hasSuffix("/PlaybackInfo") {
-      Self.pass(scenario.playbackInfoGate)
       let itemID = url.deletingLastPathComponent().lastPathComponent
-      respond(200, scenario.playbackInfoByItem["\(host)|\(itemID)"] ?? scenario.playbackInfo)
+      // 等待换版的同时，暂停、退后台和停止上报仍能到达服务器。
+      respond(200, scenario.playbackInfoByItem["\(host)|\(itemID)"] ?? scenario.playbackInfo, after: scenario.playbackInfoGate)
     } else if path.hasSuffix("/Sessions/Playing") {
       Self.pass(scenario.reportStartGate)
       respond(204, "")

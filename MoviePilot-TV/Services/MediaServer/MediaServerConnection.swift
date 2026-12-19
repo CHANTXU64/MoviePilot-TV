@@ -26,6 +26,10 @@ protocol MediaServerConnection: Sendable {
   func episodes(seriesID: String) async throws -> [ServerMediaItem]
   /// 一次读取最新版本列表，依次考虑本次指定、历史选择和自动选版。
   func prepareStream(for item: ServerMediaItem, version: PlaybackVersionPolicy.Preference) async throws -> PreparedStream
+  /// 首帧前失败后按自动选版顺序准备下一个可播正片版本；没有剩余版本时返回 nil。
+  func prepareFallbackStream(
+    for item: ServerMediaItem, after stream: PreparedStream, excluding: Set<String>
+  ) async throws -> PreparedStream?
   /// 播放状态上报，让服务器后台显示“正在播放”。
   func report(
     _ event: PlaybackReportEvent, for stream: PreparedStream, positionSeconds: Double, isPaused: Bool,
@@ -46,7 +50,8 @@ protocol MediaServerConnection: Sendable {
 struct PlaybackEnd: Sendable {
   let stream: PreparedStream
   let positionSeconds: Double
-  let progress: WatchProgress
+  /// 首帧前失败的版本只上报停止，没有可写回的观看进度。
+  let progress: WatchProgress?
   let tracks: PlaybackTrackIndices
 }
 
@@ -88,6 +93,11 @@ extension MediaServerConnection {
   func items(matching expected: LibraryItemExpectation) async throws -> [ServerMediaItem] {
     try await items(matching: expected, includingMediaSources: false)
   }
+
+  /// 暂不支持自动换版的连接返回 nil，按失败流程处理。
+  func prepareFallbackStream(
+    for item: ServerMediaItem, after stream: PreparedStream, excluding: Set<String>
+  ) async throws -> PreparedStream? { nil }
 }
 
 /// 能管理媒体库的服务器连接：列媒体库、读媒体库配置、叫服务器刷新。播放本身不依赖这些能力，

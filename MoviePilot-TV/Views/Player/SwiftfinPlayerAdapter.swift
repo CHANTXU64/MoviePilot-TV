@@ -211,6 +211,8 @@ final class MediaSession {
   private var isSwitchingItem = false
   /// 起播遮挡：从起播到首帧备好整屏盖住（见 `coverUntilStartupSettles`），nil 是已揭开。只是遮挡，不影响播放。
   private(set) var startupCover: StartupCover? = .loading
+  /// 播放器里要显示的一句提示（目前是自动换版成功）。
+  private(set) var playbackNotice: String?
 
   @ObservationIgnored private let playerAdapter: AetherPlayerAdapter
   @ObservationIgnored private let startupTiming: DisplayModeGate.Timing
@@ -244,9 +246,17 @@ final class MediaSession {
     enginePlayer = player
     playerAdapter = AetherPlayerAdapter(player: player)
     userSession = UserSession(session: session)
+    session.onAutomaticItemReplaced = { [weak self] in self?.itemDidChange() }
+    session.onNotice = { [weak self] message in self?.playbackNotice = message }
   }
 
   var player: (any MediaPlayer)? { playerAdapter }
+
+  /// 取出并清空待显示的提示。起播遮挡还没揭开时由界面稍后再取，避免提示条被遮挡。
+  func consumePlaybackNotice() -> String? {
+    defer { playbackNotice = nil }
+    return playbackNotice
+  }
 
   var effectiveRate: Double {
     let range = playerAdapter.supportedRates
