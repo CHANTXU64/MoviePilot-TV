@@ -393,9 +393,14 @@ class SystemViewModel: ObservableObject {
     // 账号偏好通过仓库更新时同步刷新设置页展示。
     apiService.accountData.changes(for: [
       .defaultSearchSites, .defaultSubtitleSearchSites, .defaultMediaSearchSource,
-      .hardFilterRuleID, .softFilterRuleID,
+      .hardFilterRuleID, .softFilterRuleID, .trackSettings,
     ])
-    .sink { [weak self] _ in self?.objectWillChange.send() }
+    .sink { [weak self] id in
+      guard let self else { return }
+      // 音轨和字幕偏好缓存在 ViewModel 里，播放中切换了文本样式要重读，只重绘会停在旧值。
+      if id == .trackSettings { self.reloadTrackSettings() }
+      self.objectWillChange.send()
+    }
     .store(in: &cancellables)
 
     // 页面因换号退场时不能加载新账号的音轨和字幕偏好。

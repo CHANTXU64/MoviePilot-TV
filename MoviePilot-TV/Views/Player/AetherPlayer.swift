@@ -365,6 +365,9 @@ final class AetherPlayer {
   private(set) var videoPixelAspect: CGFloat = 1
   private(set) var subtitleStyle = SubtitleStylePreference()
   @ObservationIgnored private var latestSubtitleCues: [SubtitleCue] = []
+  /// 引擎是否给应用投递过非空字幕。远程 HLS 注入成功时由 AVPlayer 画、不会投递，注入失败回退到
+  /// 应用绘制才投递；播放界面靠它决定样式菜单要不要出现，所以要可观察。
+  private(set) var hasOverlaySubtitleDelivery = false
   private var sidecarASSHeader: String?
   @ObservationIgnored private var activeASSTrackID: Int?
   @ObservationIgnored private var activeASSHeader: String?
@@ -935,11 +938,24 @@ final class AetherPlayer {
 
   /// 显示当前实际生效的样式。轨道还在切换或图片字幕没有可调整的文字时不显示菜单。
   var textStyleMenu: TextStyleMenu? {
+    // 远程 HLS 的字幕由 AVPlayer 画（引擎把外挂注入成 WebVTT rendition）时改样式无效，偏好却会
+    // 写进账号，所以不提供菜单。注入失败回退到应用绘制时引擎照常投递 cue，那时菜单仍然可用。
+    // 用的是可观察的投递状态，外挂晚到后菜单会自己出现。
+    if engine?.videoRoute == .remoteBypass, !hasOverlaySubtitleDelivery { return nil }
     guard subtitleMode != .off, loadingSubtitleTrackID == nil, let track = activeSubtitleTrack,
       !track.isNativelyRenderedSubtitle, !TrackFeatures(track).isBitmap else { return nil }
     return TextStyleMenu(
       trackID: track.id, supportsEmbedded: availableASS != .none,
       selection: isRenderingASSSubtitle ? .embedded : .system(subtitleStyle.profileID))
+  }
+
+  /// 存储里可能有播放器不知道的值（刚迁移进来的系统样式）：同步过来，菜单和后续选择都按最新值。
+  /// `prefersEmbedded` 保持不动，它是用户这次选择的结果，已经在播放器里生效。
+  func adoptStoredStyle(_ style: SubtitleStylePreference) {
+    var next = subtitleStyle
+    next.profileID = style.profileID
+    next.hasChosenSystemStyle = style.hasChosenSystemStyle
+    if next != subtitleStyle { subtitleStyle = next }
   }
 
   @discardableResult
@@ -968,8 +984,13 @@ final class AetherPlayer {
       stopASSSubtitleRendering()
       return
     }
-    if ASSSubtitleText.isASS(codec: track.codec) {
-      let header = track.assHeader ?? (track.isExternal ? sidecarASSHeader : nil)
+    let header = track.assHeader ?? (track.isExternal ? sidecarASSHeader : nil)
+    // 外挂轨只有两个信号：`TrackInfo.codec`（文件名/格式提示给的标签，可能撒谎）和脚本头
+    // （引擎按真实格式解码后才会发布，头不是 UTF-8 时也没有）。两者都不可信时无法区分
+    // 「标成 ASS 的纯文本」和「没有脚本头的真实 ASS」，这里按标签优先：
+    // 前者的常见形态是正常句子，会按纯文本回退；只有恰好长成事件行的文本会被误读成 ASS。
+    // 要彻底消掉这个取舍，需要引擎把真实解码格式暴露给宿主。
+    if ASSSubtitleText.isASS(codec: track.codec) || header != nil {
       let resolution = ASSSubtitleText.resolution(header: header)
       subtitles.update(cues: latestSubtitleCues.compactMap { TimedSubtitle(assEvent: $0, resolution: resolution) })
     } else {
@@ -1017,6 +1038,7 @@ final class AetherPlayer {
   /// 新条目或停止播放时连 libass 库一起释放，字体等资源不跨条目留着。
   private func discardASSSubtitleRendering() {
     latestSubtitleCues = []
+    hasOverlaySubtitleDelivery = false
     sidecarASSHeader = nil
     activeASSTrackID = nil
     activeASSHeader = nil
@@ -1038,6 +1060,8 @@ final class AetherPlayer {
     if let previous = selectedSubtitleTrackID ?? loadingSubtitleTrackID, previous != id {
       latestSubtitleCues = []
       sidecarASSHeader = nil
+      // 投递状态跟着当前轨走：注入给 AVPlayer 的轨不会投递字幕，从别的轨切回来时不能沿用上一轨的结论。
+      hasOverlaySubtitleDelivery = false
     }
     active.subtitleLoadID = nil
     presentation.loadingSubtitleTrackID = nil
@@ -1257,6 +1281,7 @@ final class AetherPlayer {
     }
     receive(signals.subtitleCues) { player, cues in
       player.latestSubtitleCues = cues
+      if !cues.isEmpty { player.hasOverlaySubtitleDelivery = true }
       player.refreshASSSubtitleRendering()
     }
     receive(engine.$audioDelivery) { $0.audioDeliveryDidChange($1) }
@@ -1598,7 +1623,7 @@ final class SubtitlePresentation {
       case .text(let text):
         if !forcedOnly { next.texts.append(text) }
       case .ass(let event):
-        if !forcedOnly, let cue = event.cue { next.texts.append(cue) }
+        if !forcedOnly, let cue = event.cue ?? event.fallbackCue { next.texts.append(cue) }
       case .image(let id, let image, let position, let canvas, let recognizedText, let isForced):
         guard !forcedOnly || isForced else { continue }
         next.images.append(
@@ -1648,19 +1673,24 @@ extension TimedSubtitle {
   init(_ cue: SubtitleCue) {
     start = cue.startTime
     end = cue.endTime
+    content = Self.content(of: cue)
+  }
+
+  /// 引擎交来的内容按原样映射：纯文字、它自己解析好的富文本，或图片。
+  private static func content(of cue: SubtitleCue) -> Content {
     switch cue.body {
     case .text(let text):
-      content = .text(
+      return .text(
         SubtitleSnapshot.TextCue(
           id: cue.id, spans: [SubtitleSpan(text: text)], alignment: cue.placement?.alignment,
           position: cue.placement?.position))
     case .richText(let runs):
-      content = .text(
+      return .text(
         SubtitleSnapshot.TextCue(
           id: cue.id, spans: runs.map(SubtitleSpan.init), alignment: cue.placement?.alignment,
           position: cue.placement?.position))
     case .image(let image):
-      content = .image(
+      return .image(
         id: cue.id, image: image.cgImage, position: image.position, canvas: image.canvasSize,
         recognizedText: image.recognizedText?.text, isForced: cue.isForced)
     }
@@ -1678,10 +1708,18 @@ extension SubtitleSpan {
 extension TimedSubtitle {
   @MainActor
   init?(assEvent cue: SubtitleCue, resolution: CGSize) {
-    guard case .text(let raw) = cue.body else { return nil }
     start = cue.startTime
     end = cue.endTime
-    content = .ass(ASSSubtitleText.Event(id: cue.id, raw: raw, resolution: resolution))
+    guard case .text(let raw) = cue.body else {
+      // 引擎已经按真实格式解析好的富文本（外挂标注错、真实是 SRT 时走的就是这条路）和图片，
+      // 带着自己的样式和定位，直接照用，不能因为选错解析分支就整句丢掉。
+      content = Self.content(of: cue)
+      return
+    }
+    content = .ass(
+      ASSSubtitleText.Event(
+        id: cue.id, raw: raw, resolution: resolution,
+        alignment: cue.placement?.alignment, position: cue.placement?.position))
   }
 }
 

@@ -33,12 +33,20 @@ nonisolated enum ASSSubtitleText {
     let id: Int
     let raw: String
     let resolution: CGSize
+    /// 引擎自己给的定位（WebVTT cue settings 等）。事件行里没有 `\pos` 时回退也用它。
+    let alignment: Int?
+    let position: CGPoint?
     lazy var cue = ASSSubtitleText.cue(id: id, raw: raw, resolution: resolution)
+    /// 内容根本不是 ASS 事件行时（外挂按文件名标错格式）按纯文本回退，不能让整句消失。
+    lazy var fallbackCue = ASSSubtitleText.plainCue(
+      id: id, raw: raw, alignment: alignment, position: position)
 
-    init(id: Int, raw: String, resolution: CGSize) {
+    init(id: Int, raw: String, resolution: CGSize, alignment: Int? = nil, position: CGPoint? = nil) {
       self.id = id
       self.raw = raw
       self.resolution = resolution
+      self.alignment = alignment
+      self.position = position
     }
   }
 
@@ -65,8 +73,42 @@ nonisolated enum ASSSubtitleText {
       alignment = alignment ?? event.alignment
       position = position ?? event.position
     }
-    guard !spans.isEmpty else { return nil }
-    return .init(id: id, spans: spans, alignment: alignment, position: position)
+    // 整句首尾的空白和换行不属于正文：行尾一个 `\N` 会多出空行，贴底的字幕被顶高一截。
+    // 中间的空白要留着，ASS 用空格和 `\h` 排位置。
+    guard let trimmed = edgeTrimmed(spans) else { return nil }
+    return .init(id: id, spans: trimmed, alignment: alignment, position: position)
+  }
+
+  /// 跨 span 裁掉首尾空白和换行，裁空的 span 一并丢掉；全是空白时返回 nil。
+  /// 与引擎解析同一行事件时的 `SubtitleRectText.edgeTrimmed` 一致，两种样式下句子的边界相同。
+  private static func edgeTrimmed(_ spans: [SubtitleSpan]) -> [SubtitleSpan]? {
+    var spans = spans.filter { !$0.text.isEmpty }
+    func isBlank(_ span: SubtitleSpan) -> Bool { span.text.allSatisfy(\.isWhitespace) }
+    guard let first = spans.firstIndex(where: { !isBlank($0) }),
+      let last = spans.lastIndex(where: { !isBlank($0) })
+    else { return nil }
+    spans.removeSubrange((last + 1)...)
+    spans.removeSubrange(..<first)
+    spans[0].text = String(spans[0].text.drop(while: \.isWhitespace))
+    if let end = spans[spans.count - 1].text.lastIndex(where: { !$0.isWhitespace }) {
+      spans[spans.count - 1].text = String(spans[spans.count - 1].text[...end])
+    }
+    return spans
+  }
+
+  /// 内容不是 ASS 事件行时按纯文本处理。外挂格式由文件名标注、引擎却按真实内容解码，
+  /// 标错时这里给回退，避免整句丢失；含事件行时返回 nil，仍交给 ASS 投影。
+  private static func plainCue(
+    id: Int, raw: String, alignment: Int?, position: CGPoint?
+  ) -> SubtitleSnapshot.TextCue? {
+    let bounded = String(decoding: raw.utf8.prefix(64 * 1024), as: UTF8.self)
+    for line in bounded.split(whereSeparator: \.isNewline) {
+      let fields = line.split(separator: ",", maxSplits: 8, omittingEmptySubsequences: false)
+      if fields.count == 9, Int(fields[0]) != nil { return nil }
+    }
+    let text = bounded.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty else { return nil }
+    return .init(id: id, spans: [SubtitleSpan(text: text)], alignment: alignment, position: position)
   }
 
   private struct Line {
@@ -111,7 +153,9 @@ nonisolated enum ASSSubtitleText {
       run.text = ""
     }
 
-    mutating func apply(_ tag: Substring) {
+    mutating func apply(_ raw: Substring) {
+      // libass 跳过反斜杠和标签名之间的空格与制表符，`\ an8`、`\ p1` 都成立。
+      let tag = raw.drop(while: { $0 == " " || $0 == "\t" })
       if tag.hasPrefix("pos("), tag.last == ")" {
         let xy = tag.dropFirst(4).dropLast().split(separator: ",", omittingEmptySubsequences: false)
         guard xy.count == 2, let x = Double(xy[0].trimmingCharacters(in: .whitespaces)),
@@ -121,8 +165,15 @@ nonisolated enum ASSSubtitleText {
       } else if tag.hasPrefix("an"), let value = Int(tag.dropFirst(2)), (1...9).contains(value) {
         alignment = value
       } else if tag.hasPrefix("p"), tag == "p" || tag.dropFirst().first?.isLetter == false {
-        // \p1 开始绘图，\p0 或单独 \p 结束。\pos、\pbo 和 \r 不改变绘图状态。
-        drawing = (Int(tag.dropFirst().drop(while: { $0 == " " }).prefix(while: \.isNumber)) ?? 0) > 0
+        // \p1 开始绘图，\p0、单独 \p 和负数结束。参数按 strtoll 读：跳过空格和制表符，允许正负号。
+        // \pos 和 \pbo 不改变绘图状态。
+        var rest = tag.dropFirst().drop(while: { $0 == " " || $0 == "\t" })
+        var isNegative = false
+        if let sign = rest.first, sign == "+" || sign == "-" {
+          isNegative = sign == "-"
+          rest = rest.dropFirst()
+        }
+        drawing = !isNegative && (Int(rest.prefix(while: \.isNumber)) ?? 0) > 0
       } else if tag.first == "r" {
         run = SubtitleSpan(text: "")
       } else if tag == "c" || tag == "1c" {

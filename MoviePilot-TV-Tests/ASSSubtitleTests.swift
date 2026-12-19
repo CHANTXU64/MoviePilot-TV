@@ -54,6 +54,91 @@ final class ASSSubtitleTests: XCTestCase {
     XCTAssertFalse(ASSSubtitleText.isASS(codec: "subrip"))
   }
 
+  func testPlainTextTrimsCueEdgesButKeepsInnerSpacing() {
+    XCTAssertEqual(
+      ASSSubtitleText.plainText(fromEventLine: "0,0,Default,,0,0,0,,{\\an8}你好\\N"),
+      "你好",
+      "行尾的 \\N 不属于正文，留着会让贴底的字幕多出一个空行")
+    XCTAssertEqual(
+      ASSSubtitleText.plainText(fromEventLine: "0,0,Default,,0,0,0,,  你好  "),
+      "你好")
+    XCTAssertEqual(
+      ASSSubtitleText.plainText(fromEventLine: "0,0,Default,,0,0,0,,上\\h\\N\\h下\\h\\N"),
+      "上 \n 下",
+      "只裁句子首尾，中间的空白要留着")
+    XCTAssertNil(
+      ASSSubtitleText.plainText(fromEventLine: "0,0,Default,,0,0,0,,{\\an8}\\N   \\N"),
+      "整句只有空白和换行时没有可读文字")
+  }
+
+  @MainActor
+  func testEdgeTrimKeepsSpanStyles() {
+    let event = ASSSubtitleText.Event(
+      id: 0, raw: "0,0,Default,,0,0,0,,{\\i1}  甲  {\\i0}乙  ", resolution: CGSize(width: 384, height: 288))
+    XCTAssertEqual(
+      event.cue?.spans, [SubtitleSpan(text: "甲  ", isItalic: true), SubtitleSpan(text: "乙")],
+      "只裁整句首尾，span 中间的空白和样式都要留着")
+  }
+
+  func testDrawingTagsAcceptSignSpaceAndTab() {
+    for tag in ["p1", "p+1", " p1", "p\t1"] {
+      let line = "0,0,Default,,0,0,0,,{\\" + tag + "}m 0 0 l 10 0 10 10{\\p0}台词"
+      XCTAssertEqual(
+        ASSSubtitleText.plainText(fromEventLine: line), "台词", "绘图标签的写法变体：\(tag)")
+    }
+    XCTAssertEqual(
+      ASSSubtitleText.plainText(fromEventLine: "0,0,Default,,0,0,0,,{\\p-1}m 0 0{\\p0}台词"),
+      "m 0 0台词",
+      "负数的 \\p 不进入绘图模式，与 libass 的 strtoll 语义一致")
+  }
+
+  @MainActor
+  func testNonEventContentFallsBackToPlainText() {
+    // 外挂格式按文件名标注，引擎按真实内容解码：标成 ASS 的 SRT 拿到的是纯文本，不能整句丢掉。
+    let plain = ASSSubtitleText.Event(
+      id: 0, raw: "车站", resolution: CGSize(width: 384, height: 288))
+    XCTAssertNil(plain.cue)
+    XCTAssertEqual(plain.fallbackCue?.text, "车站")
+    // 真正的 ASS 事件行整条是绘图时没有可读文字，也不能回退成绘图指令。
+    let drawing = ASSSubtitleText.Event(
+      id: 0, raw: "0,0,Default,,0,0,0,,{\\p1}m 0 0 l 10 0 10 10",
+      resolution: CGSize(width: 384, height: 288))
+    XCTAssertNil(drawing.cue)
+    XCTAssertNil(drawing.fallbackCue)
+  }
+
+  @MainActor
+  func testPlainFallbackKeepsEnginePlacement() {
+    let event = ASSSubtitleText.Event(
+      id: 1, raw: "车站", resolution: CGSize(width: 384, height: 288),
+      alignment: 7, position: CGPoint(x: 0.25, y: 0.15))
+    XCTAssertNil(event.cue)
+    XCTAssertEqual(event.fallbackCue?.alignment, 7, "回退不能丢引擎给的对齐")
+    XCTAssertEqual(event.fallbackCue?.position, CGPoint(x: 0.25, y: 0.15), "回退不能丢引擎给的位置")
+  }
+
+  /// 外挂格式标注错的方向各一条，走真实引擎：标成 ASS 的 SRT、标成 SRT 的 ASS。
+  @MainActor
+  func testMislabelledSidecarUsesActualContent() async throws {
+    let srt = "1\n00:00:00,000 --> 00:01:00,000\n车站\n"
+    let ass = Self.assHeader + "\n"
+      + #"Dialogue: 0,0:00:00.00,0:01:00.00,Default,,0,0,0,,{\pos(192,54)}车站"# + "\n"
+    let assLabelled = await Self.playSidecar(content: srt, hint: "ass")
+    defer { assLabelled.stop() }
+    XCTAssertEqual(assLabelled.subtitles.snapshot?.text, "车站", "标成 ASS 的 SRT 不能整句丢掉")
+    let srtLabelled = await Self.playSidecar(content: ass, hint: "srt")
+    defer { srtLabelled.stop() }
+    XCTAssertEqual(srtLabelled.subtitles.snapshot?.text, "车站", "标成 SRT 的 ASS 不能把原始事件行发到屏幕上")
+    XCTAssertEqual(
+      srtLabelled.textStyleMenu?.supportsEmbedded, true, "脚本头能证明真实格式，仍要允许自带样式")
+
+    // 真实是 SRT 且带 HTML 样式时，引擎交的是解析好的富文本，不能因为按 ASS 解析就丢掉整句。
+    let styled = "1\n00:00:00,000 --> 00:01:00,000\n<i>车站</i>\n"
+    let styledLabelled = await Self.playSidecar(content: styled, hint: "ass")
+    defer { styledLabelled.stop() }
+    XCTAssertEqual(styledLabelled.subtitles.snapshot?.text, "车站", "引擎解析好的富文本要照用")
+  }
+
   // MARK: - 载入参数
 
   @MainActor
@@ -122,9 +207,14 @@ final class ASSSubtitleTests: XCTestCase {
       .none, "没有激活轨")
     XCTAssertEqual(
       ASSSubtitleSelection.decision(
-        styleEnabled: true, mode: .on, track: PlayerTrack(id: 4, codec: "subrip", assHeader: "header"),
+        styleEnabled: true, mode: .on, track: PlayerTrack(id: 4, codec: "subrip", assHeader: nil),
         sidecarHeader: "h"),
       .none, "SRT 不交给 libass")
+    XCTAssertEqual(
+      ASSSubtitleSelection.decision(
+        styleEnabled: true, mode: .on, track: PlayerTrack(id: 4, codec: "subrip", assHeader: "header"),
+        sidecarHeader: nil),
+      .activate(trackID: 4, header: "header"), "格式标注错、但有脚本头时按真实格式交给 libass")
     XCTAssertEqual(
       ASSSubtitleSelection.decision(styleEnabled: true, mode: .on, track: regular, sidecarHeader: nil),
       .activate(trackID: 2, header: "header"), "内嵌 ASS 用轨道头")
@@ -206,7 +296,7 @@ final class ASSSubtitleTests: XCTestCase {
     XCTAssertEqual(store.settings.subtitle, .traditional)
     XCTAssertEqual(TrackMemoryStore(profile: "second", defaults: defaults).settings.subtitleStyle.defaultStyle, .system(nil))
     store.settings.subtitleStyle.select(.system(nil), supportsEmbedded: true)
-    XCTAssertEqual(store.settings.subtitleStyle, .init())
+    XCTAssertEqual(store.settings.subtitleStyle, .init(hasChosenSystemStyle: true))
   }
 
   @MainActor
@@ -261,7 +351,8 @@ final class ASSSubtitleTests: XCTestCase {
     XCTAssertFalse(player.selectTextStyle(.embedded, trackID: 3))
     XCTAssertFalse(player.selectTextStyle(.system(nil), trackID: 2), "切轨前的菜单不能改当前轨")
     XCTAssertTrue(player.selectTextStyle(.system("large"), trackID: 3))
-    XCTAssertEqual(player.subtitleStyle, .init(prefersEmbedded: true, profileID: "large"))
+    XCTAssertEqual(
+      player.subtitleStyle, .init(prefersEmbedded: true, profileID: "large", hasChosenSystemStyle: true))
     choose(4)
     XCTAssertNil(player.textStyleMenu)
     choose(5)
@@ -280,7 +371,7 @@ final class ASSSubtitleTests: XCTestCase {
     XCTAssertTrue(player.isRenderingASSSubtitle)
     XCTAssertNil(player.subtitles.snapshot, "不能带入上一轨的原始事件")
     XCTAssertTrue(player.selectTextStyle(.system(nil), trackID: 2))
-    XCTAssertEqual(player.subtitleStyle, .init())
+    XCTAssertEqual(player.subtitleStyle, .init(hasChosenSystemStyle: true))
     player.selectSubtitleTrack(nil)
     XCTAssertNil(player.textStyleMenu)
   }
@@ -523,6 +614,42 @@ final class ASSSubtitleTests: XCTestCase {
     }
 
     XCTAssertEqual(Set(bitmaps).count, bitmaps.count, "中/我/文 应画出不同的字形，而不是同一个方框")
+  }
+
+  /// 用真实引擎播放一条只有外挂字幕的片源，等外挂被选上。
+  @MainActor
+  private static func playSidecar(content: String, hint: String) async -> AetherPlayer {
+    let file = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).appendingPathExtension(hint)
+    let player = AetherPlayer()
+    do {
+      try content.write(to: file, atomically: true, encoding: .utf8)
+      let video = try XCTUnwrap(
+        Bundle(for: ASSSubtitleTests.self).url(forResource: "subtitle-selection", withExtension: "mkv"))
+      player.load(
+        PlaybackPayload(
+          media: .url(video),
+          externalSubtitles: [
+            ExternalSubtitle(url: file, language: "zh", formatHint: hint, serverStreamIndex: 9)
+          ]),
+        startTime: 0, selection: TrackSelectionPolicy())
+    } catch {
+      XCTFail("准备外挂字幕失败：\(error)")
+      return player
+    }
+    for _ in 0..<600 {
+      if player.isPlaybackReady,
+        player.selectedSubtitleTrackID == PlayerTrack.externalSubtitleID(at: 0),
+        player.loadingSubtitleTrackID == nil
+      {
+        player.pause()
+        try? await Task.sleep(for: .milliseconds(100))
+        return player
+      }
+      try? await Task.sleep(for: .milliseconds(10))
+    }
+    XCTFail("外挂字幕没有在超时内选上")
+    return player
   }
 
   /// 系统字体的实际文件地址在模拟器运行时与固定路径不同，通过 CoreText 取。

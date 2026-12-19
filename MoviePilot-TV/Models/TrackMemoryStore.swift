@@ -9,6 +9,9 @@ nonisolated enum SubtitleTextStyle: Hashable, Sendable {
 nonisolated struct SubtitleStylePreference: Equatable, Sendable {
   var prefersEmbedded = false
   var profileID: String?
+  /// 用户明确选过**系统样式**，包括选「跟随系统」。选自带样式不算：那时系统样式还没着落，
+  /// 迁移仍应补上设备级旧样式，供 SRT 之类的文字轨使用。旧设置没有这一位。
+  var hasChosenSystemStyle = false
 
   var defaultStyle: SubtitleTextStyle {
     prefersEmbedded ? .embedded : .system(profileID)
@@ -17,10 +20,13 @@ nonisolated struct SubtitleStylePreference: Equatable, Sendable {
   mutating func select(_ style: SubtitleTextStyle, supportsEmbedded: Bool) {
     switch style {
     case .embedded:
-      if supportsEmbedded { prefersEmbedded = true }
+      // 当前轨不支持自带样式时这个选择不成立，也不算用户表过态。
+      guard supportsEmbedded else { return }
+      prefersEmbedded = true
     case .system(let id):
       profileID = id
       if supportsEmbedded { prefersEmbedded = false }
+      hasChosenSystemStyle = true
     }
   }
 }
@@ -78,7 +84,7 @@ nonisolated struct TrackSettings: Codable, Equatable, Sendable {
   }
 
   enum CodingKeys: String, CodingKey {
-    case audio, subtitle, mode, usesEmbeddedSubtitleStyle, captionProfileID
+    case audio, subtitle, mode, usesEmbeddedSubtitleStyle, captionProfileID, captionProfileChosen
   }
 }
 
@@ -91,7 +97,8 @@ nonisolated extension TrackSettings {
     mode = try container.decodeIfPresent(Mode.self, forKey: .mode) ?? .on
     subtitleStyle = SubtitleStylePreference(
       prefersEmbedded: try container.decodeIfPresent(Bool.self, forKey: .usesEmbeddedSubtitleStyle) ?? false,
-      profileID: try container.decodeIfPresent(String.self, forKey: .captionProfileID))
+      profileID: try container.decodeIfPresent(String.self, forKey: .captionProfileID),
+      hasChosenSystemStyle: try container.decodeIfPresent(Bool.self, forKey: .captionProfileChosen) ?? false)
   }
 
   func encode(to encoder: Encoder) throws {
@@ -101,6 +108,7 @@ nonisolated extension TrackSettings {
     try container.encode(mode, forKey: .mode)
     try container.encode(subtitleStyle.prefersEmbedded, forKey: .usesEmbeddedSubtitleStyle)
     try container.encodeIfPresent(subtitleStyle.profileID, forKey: .captionProfileID)
+    try container.encode(subtitleStyle.hasChosenSystemStyle, forKey: .captionProfileChosen)
   }
 }
 
@@ -244,11 +252,26 @@ struct TrackMemoryStore {
     }
   }
 
+  /// 只通知、不写盘。迁移在读取路径里写盘时不发通知（会递归），落盘并删掉旧键之后才补发。
+  private func notifyPreferenceChange(_ id: AccountPreferenceID) {
+    switch storage {
+    case .account(let scope): scope.notifyPreferenceChange(id)
+    case .disabled: break
+    #if TESTING
+      case .standalone: break
+    #endif
+    }
+  }
+
   @discardableResult
-  private func writeData(_ data: Data?, for id: AccountPreferenceID, policy: AccountPreferenceWritePolicy) -> Bool {
+  private func writeData(
+    _ data: Data?, for id: AccountPreferenceID, policy: AccountPreferenceWritePolicy,
+    notifyPreferenceChange: Bool = true
+  ) -> Bool {
     switch storage {
     case .account(let scope):
-      return scope.setData(data, for: id, policy: policy)
+      return scope.setData(
+        data, for: id, policy: policy, notifyPreferenceChange: notifyPreferenceChange)
     case .disabled:
       return false
     #if TESTING
@@ -287,12 +310,21 @@ struct TrackMemoryStore {
       let legacy = defaults.string(forKey: legacyKey), !legacy.isEmpty
     else { return }
     var migrated = settings
-    if migrated.subtitleStyle.profileID == nil { migrated.subtitleStyle.profileID = legacy }
+    // 用户已经明确选过系统样式（包括选「跟随系统」，此时 profileID 就是 nil），不能再被设备级样式覆盖。
+    if !migrated.subtitleStyle.hasChosenSystemStyle, migrated.subtitleStyle.profileID == nil {
+      migrated.subtitleStyle.profileID = legacy
+    }
+    // 迁移写入不发布变更：它发生在读取路径里，订阅方收到通知会立刻回读、再触发一次迁移。
+    // 回读确认真的落盘了才删旧键：删掉旧键就再也恢复不了，待核对期间更是根本不该动它。
     guard let encoded = try? JSONEncoder().encode(migrated),
-      writeData(encoded, for: .trackSettings, policy: .maintenance)
+      writeData(encoded, for: .trackSettings, policy: .maintenance, notifyPreferenceChange: false),
+      readData(.trackSettings) == encoded
     else { return }
     defaults.removeObject(forKey: legacyKey)
     settings = migrated
+    // 迁移已经落盘、旧键也删了：补一次变更通知，已经打开的设置页和播放器才拿得到新值。
+    // 此时回读不会再迁移，不会递归。
+    notifyPreferenceChange(.trackSettings)
   }
 
   var settings: TrackSettings {

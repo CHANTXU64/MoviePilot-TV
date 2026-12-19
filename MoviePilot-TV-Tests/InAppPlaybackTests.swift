@@ -5940,7 +5940,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertNil(player.assRenderer)
     XCTAssertTrue(session.selectTextStyle(.embedded, trackID: trackID))
     XCTAssertEqual(player.textStyleMenu?.selection, .embedded)
-    XCTAssertEqual(store.settings.subtitleStyle, .init(prefersEmbedded: true, profileID: "large"))
+    XCTAssertEqual(
+      store.settings.subtitleStyle, .init(prefersEmbedded: true, profileID: "large"))
     let renderer = try XCTUnwrap(player.assRenderer)
     // 自带样式按「片源时间 − 字幕偏移」取字幕；暂停时片源时间不动，改偏移只改变这一项。
     let timeAtOffset = player.assSubtitleTime
@@ -5961,11 +5962,94 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(player.generation, generation)
     XCTAssertEqual(player.position, position, accuracy: 0.01)
     XCTAssertFalse(player.isPlaying)
-    XCTAssertEqual(store.settings.subtitleStyle, .init(profileID: "classic"))
+    XCTAssertEqual(store.settings.subtitleStyle, .init(profileID: "classic", hasChosenSystemStyle: true))
     XCTAssertEqual(store.settings.audio, .english)
     session.stop()
     XCTAssertFalse(session.selectTextStyle(.embedded, trackID: trackID))
     XCTAssertEqual(store.settings.subtitleStyle.defaultStyle, .system("classic"))
+    await reporter.waitForQueued()
+  }
+
+  /// 开播后才完成账号核对、迁移补上系统样式：切换样式不能用开播时的快照把迁移结果覆盖掉。
+  func testStyleSwitchKeepsStyleMigratedAfterPlaybackStart() async throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(suite).ass")
+    defer {
+      defaults.removePersistentDomain(forName: suite)
+      try? FileManager.default.removeItem(at: file)
+    }
+    let script = ASSSubtitleTests.assHeader + "\n"
+      + #"Dialogue: 0,0:00:00.00,0:01:00.00,Default,,0,0,0,,{\pos(192,54)}车站"# + "\n"
+    try script.write(to: file, atomically: true, encoding: .utf8)
+    let store = TrackMemoryStore(profile: "a", defaults: defaults)
+    store.settings = .init(audio: .english, subtitleStyle: .init())
+    let video = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "subtitle-selection", withExtension: "mkv"))
+    let source = ServerMediaSource(id: "v", container: "mkv")
+    let payload = PlaybackPayload(media: .url(video), externalSubtitles: [
+      ExternalSubtitle(url: file, language: "zh", formatHint: "ass", serverStreamIndex: 9)
+    ])
+    let stream = PreparedStream(
+      item: ServerMediaItem(id: "m1", kind: .movie), source: source, sources: [source], playSessionID: "v",
+      primary: .init(kind: .embyDirect, payload: payload), fallbacks: [], capabilities: .all)
+    let reporter = PlaybackReporter(scope: makePlaybackScope())
+    let session = PlaybackSession(
+      prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
+      reporter: reporter, trackStore: store, startup: .init(requested: .now))
+    let player = session.makePlayer()
+    session.start()
+    defer { session.stop() }
+    try await waitUntil { player.isPlaybackReady && player.textStyleMenu?.supportsEmbedded == true }
+    let trackID = try XCTUnwrap(player.selectedSubtitleTrackID)
+
+    // 核对这时才完成：设备级旧样式可迁，但播放器的偏好仍是开播时的快照。
+    defaults.set("large", forKey: "swiftfin.captionProfileID")
+    XCTAssertTrue(session.selectTextStyle(.embedded, trackID: trackID))
+    XCTAssertEqual(
+      store.settings.subtitleStyle, .init(prefersEmbedded: true, profileID: "large"),
+      "不能拿开播时的快照覆盖刚迁移进来的系统样式")
+    XCTAssertEqual(player.subtitleStyle.profileID, "large", "播放器也要跟上迁移后的值")
+    XCTAssertNil(defaults.string(forKey: "swiftfin.captionProfileID"), "迁移落盘后删旧键")
+    await reporter.waitForQueued()
+  }
+
+  /// SRT 轨上改系统样式不能取消「自带样式」偏好：下一部 ASS 片还要按这个偏好走。
+  func testSystemStyleOnTextTrackKeepsEmbeddedPreference() async throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(suite).srt")
+    defer {
+      defaults.removePersistentDomain(forName: suite)
+      try? FileManager.default.removeItem(at: file)
+    }
+    try "1\n00:00:00,000 --> 00:01:00,000\n车站\n".write(to: file, atomically: true, encoding: .utf8)
+    let store = TrackMemoryStore(profile: "a", defaults: defaults)
+    store.settings = .init(audio: .english, subtitleStyle: .init(prefersEmbedded: true, profileID: "large"))
+    let video = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "subtitle-selection", withExtension: "mkv"))
+    let source = ServerMediaSource(id: "v", container: "mkv")
+    let payload = PlaybackPayload(media: .url(video), externalSubtitles: [
+      ExternalSubtitle(url: file, language: "zh", formatHint: "srt", serverStreamIndex: 9)
+    ])
+    let stream = PreparedStream(
+      item: ServerMediaItem(id: "m1", kind: .movie), source: source, sources: [source], playSessionID: "v",
+      primary: .init(kind: .embyDirect, payload: payload), fallbacks: [], capabilities: .all)
+    let reporter = PlaybackReporter(scope: makePlaybackScope())
+    let session = PlaybackSession(
+      prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
+      reporter: reporter, trackStore: store, startup: .init(requested: .now))
+    let player = session.makePlayer()
+    session.start()
+    defer { session.stop() }
+    try await waitUntil { player.isPlaybackReady && player.textStyleMenu != nil }
+    XCTAssertEqual(player.textStyleMenu?.supportsEmbedded, false, "SRT 轨没有自带样式")
+    let trackID = try XCTUnwrap(player.selectedSubtitleTrackID)
+
+    XCTAssertTrue(session.selectTextStyle(.system("classic"), trackID: trackID))
+    XCTAssertEqual(
+      store.settings.subtitleStyle,
+      .init(prefersEmbedded: true, profileID: "classic", hasChosenSystemStyle: true),
+      "SRT 上改系统样式不能取消自带样式偏好")
+    XCTAssertTrue(player.subtitleStyle.prefersEmbedded, "播放器要保持同一结论")
     await reporter.waitForQueued()
   }
 

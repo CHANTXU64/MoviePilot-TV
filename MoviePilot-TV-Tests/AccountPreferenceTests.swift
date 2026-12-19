@@ -20,7 +20,8 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(store.settings.defaultTextStyle, .system("large"))
     store.settings.defaultTextStyle = .system("classic")
     model.selectDefaultTextStyle(.embedded)
-    XCTAssertEqual(store.settings.subtitleStyle, .init(prefersEmbedded: true, profileID: "classic"))
+    XCTAssertEqual(
+      store.settings.subtitleStyle, .init(prefersEmbedded: true, profileID: "classic", hasChosenSystemStyle: true))
     XCTAssertEqual(model.trackSettings.defaultTextStyle, .embedded)
     XCTAssertEqual(store.settings.audio, .french)
     store.settings.defaultTextStyle = .system(nil)

@@ -176,7 +176,14 @@ final class PlaybackSession: Identifiable {
   func selectTextStyle(_ style: SubtitleTextStyle, trackID: Int) -> Bool {
     guard !isStopped, scope.canContinue, let player,
       player.selectTextStyle(style, trackID: trackID) else { return false }
-    trackStore.settings.subtitleStyle = player.subtitleStyle
+    // 存储里可能是刚迁移进来的最新值（开播后才核实完成、迁移完成），不能拿开播时的快照整份覆盖。
+    // 也要按当前轨的真实能力合并：SRT 上改系统样式不该把「下一部 ASS 用自带样式」的偏好抹掉。
+    let supportsEmbedded = player.textStyleMenu?.supportsEmbedded ?? false
+    var settings = trackStore.settings
+    settings.subtitleStyle.select(style, supportsEmbedded: supportsEmbedded)
+    trackStore.settings = settings
+    // 迁移补上的系统样式播放器还不知道，同步过去，菜单和后续选择都按最新值来。
+    player.adoptStoredStyle(settings.subtitleStyle)
     return true
   }
 

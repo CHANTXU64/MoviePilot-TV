@@ -294,6 +294,11 @@ final class AccountDataScope {
     return true
   }
 
+  /// 只发布变更、不写盘。给仓库内部的迁移在落盘并处理后事之后补一次通知用。
+  func notifyPreferenceChange(_ id: AccountPreferenceID) {
+    preferenceChangeSubject.send(id)
+  }
+
   func intSet(for id: AccountPreferenceID) -> Set<Int> {
     guard let (_, key) = resolvedPreferenceKey(for: id) else { return [] }
     let array = store.defaults.array(forKey: key) as? [Int] ?? []
@@ -322,9 +327,12 @@ final class AccountDataScope {
     return store.defaults.data(forKey: key)
   }
 
+  /// `notifyPreferenceChange` 只给仓库内部的迁移用：迁移发生在读取路径里，通知会让订阅方立刻回读、
+  /// 再触发一次迁移。其余写入保持默认，照常发布变更。
   @discardableResult
   func setData(
-    _ data: Data?, for id: AccountPreferenceID, policy: AccountPreferenceWritePolicy = .userIntent
+    _ data: Data?, for id: AccountPreferenceID, policy: AccountPreferenceWritePolicy = .userIntent,
+    notifyPreferenceChange: Bool = true
   ) -> Bool {
     guard let (service, key) = resolvedPreferenceKey(for: id),
       allowsPreferenceWrite(policy, service: service)
@@ -334,7 +342,7 @@ final class AccountDataScope {
     } else {
       store.defaults.removeObject(forKey: key)
     }
-    preferenceChangeSubject.send(id)
+    if notifyPreferenceChange { preferenceChangeSubject.send(id) }
     return true
   }
 
