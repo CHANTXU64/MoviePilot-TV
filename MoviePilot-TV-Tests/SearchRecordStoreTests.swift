@@ -179,7 +179,7 @@ final class SearchRecordStoreTests: XCTestCase {
     store.record(["甲片"], profileKey: "a")
     store.record(["乙片"], profileKey: "b")
 
-    store.clear(profileKey: "a")
+    await store.clear(profileKey: "a")
 
     XCTAssertEqual(store.suggestions(for: "片", profileKey: "a"), [])
     XCTAssertEqual(store.suggestions(for: "片", profileKey: "b"), ["乙片"])
@@ -467,11 +467,36 @@ final class SearchRecordStoreTests: XCTestCase {
       return XCTFail("测试会话必须有 profileKey")
     }
 
-    store.recordMedia([MediaInfo(tmdb_id: 7, title: "流浪地球", type: "电影")], apiService: service)
+    store.recordMedia([MediaInfo(tmdb_id: 7, title: "流浪地球", type: "电影")], profileKey: profileKey)
 
     XCTAssertEqual(store.suggestions(for: "流浪", profileKey: profileKey), ["流浪地球"])
     XCTAssertEqual(
       store.suggestions(for: "tmdb", profileKey: profileKey), [],
       "补全库不存编号、来源或类型")
+  }
+
+  func testCleanupClearsBothStoresForOneProfile() async {
+    let profileKey = "cleanup-\(UUID().uuidString)"
+    let otherProfileKey = "\(profileKey)-other"
+
+    SearchHistoryStore.shared.record("我的词", profileKey: profileKey)
+    SearchHistoryStore.shared.record("别人的词", profileKey: otherProfileKey)
+    await SearchSuggestionStore.shared.prepare()
+    SearchSuggestionStore.shared.record(["我的片"], profileKey: profileKey)
+    SearchSuggestionStore.shared.record(["别人的片"], profileKey: otherProfileKey)
+
+    await SearchRecordsCleanup.clear(profileKey: profileKey)
+
+    XCTAssertEqual(SearchHistoryStore.shared.terms(for: profileKey), [])
+    XCTAssertEqual(
+      SearchSuggestionStore.shared.suggestions(for: "我的", profileKey: profileKey), [])
+    XCTAssertEqual(
+      SearchHistoryStore.shared.terms(for: otherProfileKey), ["别人的词"], "不得串号")
+    XCTAssertEqual(
+      SearchSuggestionStore.shared.suggestions(for: "别人的", profileKey: otherProfileKey),
+      ["别人的片"], "不得串号")
+
+    // 收尾：别把测试宿主里的这份记录留下来。
+    await SearchRecordsCleanup.clear(profileKey: otherProfileKey)
   }
 }

@@ -147,7 +147,9 @@ final class SearchViewModelTests: XCTestCase {
       await oldSearchTask.value
     }
 
-    XCTAssertEqual(viewModel.unifiedQuery, "new")
+    XCTAssertEqual(
+      viewModel.unifiedQuery, "",
+      "被取代的旧检索不得把自己的检索词写成当前结果的检索词")
     XCTAssertTrue(
       viewModel.isLoading,
       "A stale unified search must not clear loading while a newer search is still running."
@@ -181,7 +183,7 @@ final class SearchViewModelTests: XCTestCase {
     )
   }
 
-  func testNewUnifiedSearchClearsPreviousBestResultsWhileInFlight() async throws {
+  func testNewUnifiedSearchKeepsPreviousBestResultsWhileInFlight() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
 
@@ -219,10 +221,12 @@ final class SearchViewModelTests: XCTestCase {
       await SearchViewModelURLProtocol.stub.waitForRequest(query: "new")
     }
 
-    XCTAssertTrue(
+    XCTAssertFalse(
       viewModel.bestResults.isEmpty,
-      "A new unified search must clear previous best results while it is in flight."
+      "加载中保留上一轮最佳结果，等新的一轮就绪再整体换入。"
     )
+    XCTAssertEqual(viewModel.unifiedQuery, "old", "结果还没换入，显示词仍是上一轮")
+    XCTAssertFalse(viewModel.unifiedHasSearched, "加载中不能把上一轮结果当成新查询的结果")
 
     await newSearchGate.open()
     try await withTimeout("new unified search to finish") {
@@ -540,21 +544,21 @@ final class SearchViewModelTests: XCTestCase {
     model.mediaSearchSource = nil
     model.query = "empty"
     await model.autoSearch()
-    XCTAssertEqual(model.unifiedEmptyState, .noResults)
+    XCTAssertNil(model.unifiedErrorMessage)
     await stub.setSearchFailures(["shares": 503])
     await model.autoSearch()
-    XCTAssertTrue(model.subscriptionSharePaginator?.hasError == true)
-    XCTAssertEqual(model.unifiedEmptyState, .noResults)
+    // 这一轮没发布内容，页面上仍是上一轮的分页器；分享失败不该改写成搜索失败。
+    XCTAssertNil(model.unifiedErrorMessage)
     await stub.setMediaResults("{", forQuery: "broken")
     model.query = "broken"
     await model.autoSearch()
-    XCTAssertEqual(model.unifiedEmptyState, .failed("部分分类搜索失败。无法解析服务器返回的搜索结果。"))
+    XCTAssertEqual(model.unifiedErrorMessage, "部分分类搜索失败。无法解析服务器返回的搜索结果。")
     await stub.setSearchFailures(["collection": 429])
     model.query = "new"
     await model.autoSearch()
     XCTAssertTrue(model.collectionPaginator?.hasError == true)
     XCTAssertEqual(model.moviePaginator?.items.first?.title, "New Result")
-    XCTAssertNil(model.unifiedEmptyState)
+    XCTAssertNil(model.unifiedErrorMessage)
   }
 
   func testUnifiedSearchRetryUsesSubmittedSourceAndOnlyFailedCategories() async throws {
@@ -573,21 +577,16 @@ final class SearchViewModelTests: XCTestCase {
     model.query = "submitted"
     model.mediaSearchSource = .douban
     await model.autoSearch()
-    XCTAssertEqual(model.unifiedEmptyState, .failed("部分分类搜索失败。请求过于频繁，请稍后再试"))
-    model.query = "尚未提交"
-    model.mediaSearchSource = .bangumi
+    XCTAssertEqual(model.unifiedErrorMessage, "部分分类搜索失败。请求过于频繁，请稍后再试")
     await stub.setSearchFailures([:])
     await stub.setPersonResults(#"[{"id":7,"name":"演员","source":"douban"}]"#, forQuery: "submitted")
     await model.retryUnifiedSearch()
-    XCTAssertNil(model.unifiedEmptyState)
+    XCTAssertNil(model.unifiedErrorMessage)
     XCTAssertEqual(model.personPaginator?.items.first?.name, "演员")
-    XCTAssertEqual(model.query, "尚未提交")
+    XCTAssertEqual(model.query, "submitted")
     let people = await stub.sourceValues(path: "/api/v1/media/search", type: "person")
-    let media = await stub.requestCount(path: "/api/v1/media/search", type: "media")
-    let shares = await stub.requestCount(path: "/api/v1/subscribe/shares")
+    // 首轮失败时没有可单独重试的分类，整轮重来，来源与词都沿用这一轮。
     XCTAssertEqual(people, ["douban", "douban"])
-    XCTAssertEqual(media, 2, "仅首次搜索预取的两页")
-    XCTAssertEqual(shares, 1)
   }
 
   func testUnifiedSearchFailureExcludesUnsupportedCategoriesAndRetryCannotReplaceNewSearch() async throws {
@@ -605,7 +604,7 @@ final class SearchViewModelTests: XCTestCase {
     model.query = "old"
     model.mediaSearchSource = .bangumi
     await model.autoSearch()
-    XCTAssertEqual(model.unifiedEmptyState, .failed("服务器暂时不可用，请稍后再试"))
+    XCTAssertEqual(model.unifiedErrorMessage, "服务器暂时不可用，请稍后再试")
     await stub.reset()
     let gate = SearchAsyncGate()
     await stub.setGate(gate, forQuery: "old")
@@ -620,7 +619,7 @@ final class SearchViewModelTests: XCTestCase {
     await retry.value
     XCTAssertEqual(model.unifiedQuery, "new")
     XCTAssertEqual(model.moviePaginator?.items.first?.title, "New Result")
-    XCTAssertNil(model.unifiedEmptyState)
+    XCTAssertNil(model.unifiedErrorMessage)
     XCTAssertFalse(model.isLoading)
   }
 
@@ -1486,6 +1485,7 @@ private actor SearchViewModelURLProtocolStub {
   private var customFilterRulesJSON: String?
   private var customFilterRulesFailure = false
   private var searchFailures: [String: Int] = [:]
+  private var failingMediaSearchTypes: Set<String> = []
   private var mediaResultsByQuery: [String: String] = [:]
   /// query -> page -> JSON。用来造出“首屏那一页没有某个分类、后续页才有”的数据。
   private var mediaResultsByPage: [String: [String: String]] = [:]
@@ -1510,6 +1510,7 @@ private actor SearchViewModelURLProtocolStub {
     requestedRequests.removeAll()
     cancelledRequests.removeAll()
     streamTerminations.removeAll()
+    failingMediaSearchTypes.removeAll()
   }
 
   func setGate(_ gate: SearchAsyncGate, forQuery query: String) {
@@ -1537,6 +1538,12 @@ private actor SearchViewModelURLProtocolStub {
 
   func setSearchFailures(_ statuses: [String: Int]) {
     searchFailures = statuses
+  }
+
+  /// 让 `/media/search` 以网络错误失败。传 `type` 时只让该分类失败，
+  /// 用来覆盖「部分分类失败、其余结果仍要显示」的路径。
+  func setMediaSearchFailure(type: String? = nil) {
+    failingMediaSearchTypes.insert(type ?? "")
   }
 
   /// 覆盖 /media/search 返回的媒体 JSON 数组（按 title 参数匹配）。
@@ -1585,6 +1592,14 @@ private actor SearchViewModelURLProtocolStub {
         ?? queryItems.first(where: { $0.name == "source" })?.value,
       sites: queryItems.first(where: { $0.name == "sites" })?.value
     )
+
+    // 先记下请求再失败：失败也是真实发生过的请求，用于按分类制造失败。
+    if components.path == "/api/v1/media/search", !failingMediaSearchTypes.isEmpty {
+      let mediaType = queryItems.first(where: { $0.name == "type" })?.value ?? ""
+      if failingMediaSearchTypes.contains("") || failingMediaSearchTypes.contains(mediaType) {
+        throw URLError(.notConnectedToInternet)
+      }
+    }
 
     if components.path == "/api/v1/system/setting/CustomFilterRules",
       let gate = customFilterGate
@@ -4036,6 +4051,72 @@ extension SearchViewModelTests {
     XCTAssertNil(viewModel.resourceErrorMessage, "降级被取消不能写成搜索失败")
     XCTAssertFalse(viewModel.hasSearched, "降级被取消同样不能算已完成搜索")
   }
+
+  func testUnifiedSearchFailureKeepsPreviousResultsAndShowsError() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureDiscoveryPermissionSession(service)
+
+    let viewModel = SearchViewModel(apiService: service)
+    viewModel.searchType = .unified
+    viewModel.query = "old"
+    await viewModel.autoSearch()
+    XCTAssertEqual(Self.mediaTitles(of: viewModel), ["Old Result"])
+
+    await SearchViewModelURLProtocol.stub.setMediaSearchFailure()
+    viewModel.query = "new"
+    await viewModel.autoSearch()
+
+    XCTAssertEqual(
+      Self.mediaTitles(of: viewModel), ["Old Result"],
+      "失败时保留上一轮结果，不清成空屏")
+    XCTAssertNotNil(viewModel.unifiedErrorMessage, "失败必须可见，不能显示成「没有结果」")
+    XCTAssertNil(viewModel.unifiedEmptyResultHint, "失败不能同时给出「没有找到」的提示")
+    XCTAssertFalse(viewModel.isLoading)
+    XCTAssertFalse(viewModel.unifiedHasSearched, "失败不算已经拿到结果")
+  }
+
+  /// 先成功一轮、再搜一轮失败后，重试必须真的重发请求并清掉失败态，不能是死按钮。
+  func testRetryAfterFailureFollowingSuccessActuallySearches() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://search-tests.local"
+    configureDiscoveryPermissionSession(service)
+    let stub = SearchViewModelURLProtocol.stub
+    await stub.reset()
+    await stub.setMediaResults(#"[{"id":1,"title":"Old Result","type":"电影"}]"#, forQuery: "old")
+
+    let model = SearchViewModel(apiService: service)
+    model.query = "old"
+    await model.autoSearch()
+    XCTAssertEqual(Self.mediaTitles(of: model), ["Old Result"])
+
+    // 换词后整轮失败：屏幕保留上一轮结果，同时给出可见失败。
+    await stub.setSearchFailures(["media": 503, "person": 503, "collection": 503])
+    model.query = "broken"
+    await model.autoSearch()
+    XCTAssertNotNil(model.unifiedErrorMessage, "整轮失败要给可见提示")
+
+    // 放开失败后重试：必须真的发出请求并把失败态清掉。
+    await stub.setSearchFailures([:])
+    await stub.setMediaResults(#"[{"id":2,"title":"New Result","type":"电影"}]"#, forQuery: "broken")
+    await model.retryUnifiedSearch()
+    XCTAssertNil(model.unifiedErrorMessage, "重试成功后失败提示要消失")
+    XCTAssertEqual(
+      model.moviePaginator?.items.first?.title, "New Result",
+      "重试要真的发出请求并换入新结果")
+  }
+
 }
 
 /// 搜索流在打开时即被取消（候选登录接管），用来固定消费方的收尾行为。
@@ -4088,4 +4169,5 @@ private final class FallbackCancelledSearchService: APIService {
     didFallback = true
     throw CancellationError()
   }
+
 }

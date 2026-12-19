@@ -621,7 +621,7 @@ final class ImageNavigationCoordinator: ObservableObject {
   private let apiService: APIService
   private let injectedMediaPreloader: MediaPreloader?
   /// 调用时解析当前会话的预载器，避免持有已拆除作用域里的旧实例。
-  private var mediaPreloader: MediaPreloader {
+  var mediaPreloader: MediaPreloader {
     injectedMediaPreloader ?? apiService.mediaPreloader
   }
   private let removedLifecycleRetention: Duration

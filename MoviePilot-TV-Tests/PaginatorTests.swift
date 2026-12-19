@@ -1686,6 +1686,7 @@ final class PaginatorTests: XCTestCase {
   func testOnPageLoadedReceivesMergedBatchOncePerPage() async {
     var loadedBatches: [[TestItem]] = []
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { page in
         page == 1 ? [TestItem(id: 1), TestItem(id: 2)] : []
@@ -1710,6 +1711,7 @@ final class PaginatorTests: XCTestCase {
     var loadedBatches: [[TestItem]] = []
     var seen = Set<Int>()
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { _ in [TestItem(id: 1)] },
       processor: { items, newItems in
@@ -1733,6 +1735,7 @@ final class PaginatorTests: XCTestCase {
     let gate = AsyncGate()
     var loadedBatches: [[TestItem]] = []
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { _ in
         await gate.wait()
@@ -1763,6 +1766,7 @@ final class PaginatorTests: XCTestCase {
   func testPreparedFirstPageDoesNotFireOnPageLoaded() async {
     var loadedBatches: [[TestItem]] = []
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { _ in [TestItem(id: 2)] },
       processor: { items, newItems in
@@ -1782,6 +1786,7 @@ final class PaginatorTests: XCTestCase {
   func testRetiredPaginatorStopsEveryLoadAndRetryEntry() async {
     var fetchCount = 0
     let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
       threshold: 1,
       fetcher: { _ in
         fetchCount += 1
