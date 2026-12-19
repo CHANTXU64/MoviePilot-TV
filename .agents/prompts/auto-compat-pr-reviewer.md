@@ -27,7 +27,7 @@
 4. **行为覆盖**。按 `compat-behavior-review.md` 核对两个区间的提交列表、关键 diff 和第 4 步线索。关注同名字段含义、归属、时序、副作用和 TV 独有流程。零项时也核对排除依据。发现确凿证据表明本次上游改动会让 TV 出错时直接判 `BLOCK`；其余遗漏指出对应提交和未核实的 TV 路径，按第 3 项判 `FIX_BEFORE_PR` 要求补查。
 5. **`compatibility.json`** 若有改动，核实当前 `MARKETING_VERSION` 段已有 `<prev>`、远端存在发布标签、`released.md` 首行通过且逐项通过最终 A、B 全部编号，零项也有反查发布以来删改调用的证据。补交审批后必须用重做的发布版报告（`released.md` 修改时间晚于最新 `openapi*.md` / `behavior.md`，旧版保留为 `released.previous.md`）。条件不全却改了该文件，判 `BLOCK`。未改时核对 PR 说明。
 6. **功能候选清点**要对照后端和配套 Web 提交及行为报告。检查用户可见的能力是否都已清点，只有功能候选进入 TODO。漏列候选或分流错误判 `FIX_BEFORE_PR`。TV 原有风险只写备注，不据此要求补审或阻止登记。
-7. **文档与 PR 正文属实**：版本号、提交哈希、提交数、paths/schemas 数字、引用的 TV 文件和行号都是真的；`docs/backend-version-compatibility.md` 和 `docs/upstream-openapi-matrix.md` 两处的基线版本号都同步到了 `<tag>`；每个审批项都写进了文档和 PR，审批备注里的上游问题、权限或可见范围变化写进了 PR 结论的“需要你知道”；没有占位文字，没有把没跑的验证写成通过，描述和实际 diff 不矛盾。
+7. **文档与 PR 正文属实**：版本号、提交哈希、提交数、paths/schemas 数字、引用的 TV 文件和行号都是真的；`docs/backend-version-compatibility.md` 和 `docs/upstream-openapi-matrix.md` 两处的基线版本号都同步到了 `<tag>`；`docs/backend-version-records.json` 是有效 JSON，末尾新增的 `<tag>` 一条字段齐全；旧条目没被改动，只有 `<prev>` 被上游前移时允许在 `<prev>` 那一条的 `notes` 末尾追加说明；每个审批项都写进了文档和 PR，审批备注里的上游问题、权限或可见范围变化写进了 PR 结论的“需要你知道”；没有占位文字，没有把没跑的验证写成通过，描述和实际 diff 不矛盾。
 8. **验证确实跑过**：读 `$LOG`，确认 `test-tvos.py --full --runtime 27.2 --skip-top-shelf` 完整跑完、0 失败、能看到收尾输出；日志的修改时间晚于 worktree 里所有改动文件（返工后必须重跑过）。
 
 ## 裁决

@@ -2,7 +2,7 @@
 
 定时检查上游 MoviePilot 有没有新的稳定版本。对照源码确认 TV 不受影响后，自动登记这个版本并开 PR。用户只会扫一眼就合并。
 
-你负责固定版本、收集原始证据、清点功能候选、改登记文件和跑测试。**你没有放行权。** 第 5 步交给一个独立子代理审行为变化，OpenAPI 有待审项时另用一个子代理一次审完。第 6 步按需单独审已发布版本，第 8 步由新子代理总审。
+你负责固定版本、收集原始证据、清点功能候选、改登记文件和跑测试。**你没有放行权。** 行为审查和 OpenAPI 审批按第 5 步分派。第 6 步按需单独审已发布版本，第 8 步由新子代理总审。
 
 每一轮都按新会话处理：从读本文件开始，不依赖上一轮的记忆。做到哪一步以 GitHub 上的 PR 和分支为准。
 
@@ -17,10 +17,10 @@
 
 ```bash
 gh pr list --state open --json headRefName,url \
-  --jq '.[] | select(.headRefName | startswith("ai/compat-"))'
+  --jq '.[] | select(.headRefName | startswith("compat-"))'
 ```
 
-有未合并的 `ai/compat-*` PR 就报告链接后结束，等用户合并后下一轮再继续。
+有未合并的 `compat-*` PR 就报告链接后结束，等用户合并后下一轮再继续。
 
 ## 2. 确定这一轮登记哪个版本
 
@@ -29,7 +29,7 @@ gh pr list --state open --json headRefName,url \
    - 记下 `<prev>` 在远端的当前提交 `<prev_remote_commit>`。远端没有 `<prev>` 了就停下报告。
    - 找出比 `<prev>` 新的**最早一个**稳定版本 `<tag>` 及其提交。稳定版本是三段数字加可选的 `-N` 热修复后缀，跳过 beta、rc。一轮只登记一个，不跳号。
 3. 没有更新的稳定版本时：`<prev_remote_commit>` 等于 `<prev_recorded_commit>` 就报告“已是最新”并结束；不相等说明 `<prev>` 被上游前移，拉取这个提交（不动本地 `<prev>` 标签），把 `<prev_recorded_commit>..<prev_remote_commit>` 的变更摘要写成报告（含 `version.py` 的 `FRONTEND_VERSION` 是否变化），本轮不登记。
-4. 已有 `ai/compat-<tag>` 的已关闭 PR，说明用户拒绝过，报告后结束。远端已有 `ai/compat-<tag>` 分支却没有 PR，报告给用户处理，不要自己续跑。
+4. 已有 `compat-<tag>`（或旧命名 `ai/compat-<tag>`）的已关闭 PR，说明用户拒绝过，报告后结束。远端已有 `compat-<tag>` 分支却没有 PR，报告给用户处理，不要自己续跑。
 5. 拉取后端：
    - `git fetch <官方远端> +refs/tags/<tag>:refs/tags/<tag>`；本地没有 `<prev_recorded_commit>` 时按提交单独拉，拉不到就停下报告。
    - `<prev>` 被前移时，再按提交拉 `<prev_remote_commit>`（不动本地 `<prev>` 标签），然后看三个反向区间：`<prev_remote_commit>..<prev_recorded_commit>`、`<tag>..<prev_recorded_commit>`、`<tag>..<prev_remote_commit>`。每个区间必须为空，或者只有一个 `build(plugin-market):` 快照提交（上游发布时自动生成，只改默认插件市场配置）。否则说明发布历史被改写，停下报告。
@@ -37,7 +37,7 @@ gh pr list --state open --json headRefName,url \
 6. 确定配套 Web：
    - 从 `<prev_recorded_commit>:version.py` 和 `<tag>:version.py` 读出 `FRONTEND_VERSION`，得到 `<prev_web>`、`<target_web>`。任一侧读不到就停下报告。
    - 用 `ls-remote` 确认 `<target_web>` 存在，然后 `git fetch <官方远端> +refs/tags/<target_web>:refs/tags/<target_web>`。
-   - Web 核对起点 `<prev_web_base>`：优先用 `origin/main:docs/backend-version-compatibility.md` 上一节记录的 Web 目标提交。没记录或本地解析不到时，用 `<prev_web>` 标签（缺了按标签拉），并在文档里写明。确认它在 `<target_web>` 的历史上，否则停下报告。
+   - Web 核对起点 `<prev_web_base>` 取 `origin/main:docs/backend-version-records.json` 中 `<prev>` 的 `webCommit`。本地没有时按提交拉取，拉不到就停下报告。仅历史记录缺少该字段时按 `frontend-update.md` 第 2 节查起点并注明依据。确认它在 `<target_web>` 的历史上，否则停下报告。
 
 ## 3. 准备 worktree
 
@@ -112,14 +112,13 @@ git -C "$WT" clean -fd
 写法照最近一次“登记 MoviePilot”提交（`git log -i --grep='登记 MoviePilot'`）：
 
 - `MoviePilot-TV/Models/BackendCompatibility.swift`：登记表末尾加 `<tag>`。
-- `MoviePilot-TV-Tests/SystemVersionInfoTests.swift`：`latestCompatibleMoviePilotVersion` 断言和登记表数组。边界用例：原来标 `.newerThanRegistry` 的 `<prev>` 下一个热修复，如果就是 `<tag>` 改为 `.registered`，否则改为 `.unregistered`；`<tag>` 和不带 v 的写法为 `.registered`；`<tag>` 的下一个热修复为 `.newerThanRegistry`（例如 v3.3.2 → v3.3.2-1，v3.3.1-1 → v3.3.1-2）。
+- `MoviePilot-TV-Tests/SystemVersionInfoTests.swift`：更新 `latestCompatibleMoviePilotVersion` 断言和边界用例。原来标 `.newerThanRegistry` 的 `<prev>` 下一个热修复，如果就是 `<tag>` 改为 `.registered`，否则改为 `.unregistered`；`<tag>` 和不带 v 的写法为 `.registered`；`<tag>` 的下一个热修复为 `.newerThanRegistry`（例如 v3.3.2 → v3.3.2-1，v3.3.1-1 → v3.3.1-2）。
 - `README.md`：MoviePilot 版本徽章。
-- `docs/backend-version-compatibility.md`：
-  - “已登记版本”表保留旧行，末尾加 `<tag>` 一行（40 位提交、配套 Web、一句话说明）。
-  - `<prev>` 被前移时，在表下方的前移说明段写明从哪个提交前移到哪个提交、多少个提交、`FRONTEND_VERSION` 是否变化，并注明前移区间里的新能力日后加版本门禁时从 `<tag>` 起算。
-  - 加一节 `### <prev> → <tag> 核对范围与边界`，照上一节的格式写：提交范围（Web 起止写完整 40 位哈希）、各审批项一句话结论和 TV 证据、功能候选、`compatibility.json` 的决定、验证边界。
-  - 同步「上游 OpenAPI 快照对比」段里“仓库里的契约基线已刷新到”的版本号。
+- `docs/backend-version-records.json`：旧条目不动（下面 `<prev>` 前移的 `notes` 除外），末尾追加 `<tag>` 一条，字段照上一条写（格式见 `docs/backend-version-compatibility.md`「登记记录」）：`tag`、40 位 `commit`、`web`、`webCommit`（本轮核对到的 Web 目标提交）、一句话 `summary`，`review.range` 写 `<prev> → <tag>`，`review.body` 逐条写提交范围（Web 起止写完整 40 位哈希）、各审批项一句话结论和 TV 证据、功能候选、`compatibility.json` 的决定、验证边界。
+  - `<prev>` 被前移时，在 `<prev>` 那一条的 `notes` 里追加：从哪个提交前移到哪个提交、多少个提交、`FRONTEND_VERSION` 是否变化，并注明前移区间里的新能力日后加版本门禁时从 `<tag>` 起算。
+  - 改完用 `jq empty docs/backend-version-records.json` 确认 JSON 有效。
   - **不要写第 7 步的用例数，也不要留占位文字。** 用例数只写在 commit message 和 PR 正文里，免得跑完测试再改文件又要重跑。
+- `docs/backend-version-compatibility.md`：同步「上游 OpenAPI 快照对比」段里“仓库里的契约基线已刷新到”的版本号。
 - `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`：换成 `<tag>` 快照的紧凑单行格式：
   `python3 -c 'import json,sys; s=json.load(open(sys.argv[1],encoding="utf-8")); open(sys.argv[2],"w",encoding="utf-8").write(json.dumps(s,ensure_ascii=False,separators=(",",":")))' <主仓库>/.upstream-contracts/openapi-<tag>.json MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`
 - `MoviePilot-TV-Tests/OpenAPI/OpenAPIContractOfflineTests.swift`：`baseline.version` 断言改为 `<tag>`。
@@ -162,11 +161,11 @@ python3 scripts/test-tvos.py --full --runtime 27.2 --skip-top-shelf 2>&1 | tee "
 
 ```bash
 git -C "$WT" add -A && git -C "$WT" commit   # message 格式见下
-git -C "$WT" push origin HEAD:refs/heads/ai/compat-<tag>
-gh pr create --base main --head ai/compat-<tag> --title "[AI] chore/compat: 登记 MoviePilot <tag>" --body "..."
+git -C "$WT" push origin HEAD:refs/heads/compat-<tag>
+gh pr create --base main --head compat-<tag> --title "chore/compat: 登记 MoviePilot <tag>" --body "..."
 ```
 
-Commit message 遵守 `AGENTS.md`：标题 `[AI] chore/compat: 登记 MoviePilot <tag>`，正文 2–4 条，写上游范围和结论、审批项、`compatibility.json` 的决定、功能候选、验证结果和总审结论。
+Commit message 遵守 `AGENTS.md`：标题 `chore/compat: 登记 MoviePilot <tag>`，正文 2–4 条，写上游范围和结论、审批项、`compatibility.json` 的决定、功能候选、验证结果和总审结论。
 
 PR 正文开头放一屏摘要：
 

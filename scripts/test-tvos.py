@@ -33,8 +33,7 @@ BACKEND_SUITES = (
 )
 
 # 同一分支后续 Push 且未改 Top Shelf 代码（TopShelfShared/、MoviePilot-TV-TopShelf/、TopShelf*）时，
-# 可用 --skip-top-shelf 跳过这 8 个套件（197 例，实测 127 秒）。首次 Push 跑全套；共享界面和配置等
-# 边缘影响由 PR CI 的全套验收兜底。
+# 可用 --skip-top-shelf 跳过这些套件。首次 Push 跑全套；共享界面和配置等边缘影响由 PR CI 的全套验收兜底。
 TOP_SHELF_SUITES = (
     "TopShelfRefreshClientTests",
     "TopShelfLaunchBehaviorTests",
@@ -533,6 +532,8 @@ def run_on_simulator(args, runtime, device, result_path, derived_path, packages_
             run(["xcodebuild", "build", "-configuration", "Debug", *common], gate=gate, prefix=prefix)
             return
         run(["xcodebuild", "build-for-testing", "-configuration", "Testing", *common], gate=gate, prefix=prefix)
+        # Without the two serial flags XCTest may clone the simulator ("Clone N of Apple TV") and run
+        # suites in parallel. Failure details live in the .xcresult; skip the slow `simctl diagnose`.
         test = [
             "xcodebuild", "test-without-building", "-configuration", "Testing", *common,
             "-parallel-testing-enabled", "NO", "-maximum-concurrent-test-simulator-destinations", "1",

@@ -12,19 +12,37 @@ final class SystemVersionInfoTests: XCTestCase {
     XCTAssertEqual(AppVersionInfo.latestCompatibleMoviePilotVersion, "v3.3.7")
   }
 
-  func testProductionRegistryListsSourceReviewedVersions() {
+  func testProductionRegistryListsSourceReviewedVersions() throws {
+    struct Record: Decodable {
+      let tag: String
+      let commit: String
+      let web: String
+      let webCommit: String?
+      let summary: String
+    }
+    struct Records: Decodable {
+      let versions: [Record]
+    }
+
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+    let data = try Data(contentsOf: root.appendingPathComponent("docs/backend-version-records.json"))
+    let records = try JSONDecoder().decode(Records.self, from: data).versions
     XCTAssertEqual(
-      BackendCompatibilityRegistry.current.versions.map(\.description),
-      [
-        "v2.15.6",
-        "v3.0.4", "v3.0.5", "v3.0.7", "v3.0.10", "v3.0.10-1", "v3.1.0", "v3.1.1", "v3.1.2", "v3.1.2-1",
-        "v3.1.4", "v3.1.6", "v3.1.7", "v3.1.8", "v3.1.9", "v3.2.0", "v3.2.1", "v3.2.2", "v3.2.3",
-        "v3.2.4", "v3.2.5", "v3.2.6", "v3.2.7", "v3.2.8", "v3.2.9",
-        "v3.2.10", "v3.2.11", "v3.2.12", "v3.2.13", "v3.2.14",
-        "v3.2.15", "v3.2.16", "v3.2.17", "v3.2.18", "v3.3.0", "v3.3.1", "v3.3.2", "v3.3.3", "v3.3.4", "v3.3.5",
-        "v3.3.6", "v3.3.7",
-      ]
+      records.map(\.tag), BackendCompatibilityRegistry.current.versions.map(\.description),
+      "JSON 必须按版本升序逐项对应内置登记表，不得重复、遗漏或额外登记"
     )
+    XCTAssertNotNil(records.last?.webCommit, "最新登记须记录下一轮核对的 Web 起点")
+    for record in records {
+      XCTAssertFalse(record.web.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, record.tag)
+      XCTAssertFalse(record.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, record.tag)
+      XCTAssertNotNil(record.commit.wholeMatch(of: /[0-9a-fA-F]{40}/), "\(record.tag) 的 commit 无效")
+      if let webCommit = record.webCommit {
+        XCTAssertNotNil(webCommit.wholeMatch(of: /[0-9a-fA-F]{40}/), "\(record.tag) 的 webCommit 无效")
+      }
+    }
+  }
+
+  func testRegisteredVersionsDoNotShowWarnings() {
     for version in BackendCompatibilityRegistry.current.versions {
       XCTAssertNil(BackendVersionWarning(backendVersion: version.description), "\(version) 已登记，不应提示")
     }

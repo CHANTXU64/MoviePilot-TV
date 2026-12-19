@@ -2,8 +2,7 @@ import XCTest
 
 @testable import MoviePilot_TV
 
-/// 两个检查（设置页 App 更新、远端兼容清单）共用同一套间隔。具体数值是产品决定：
-/// 改这里要同步 `docs/backend-version-compatibility.md` 里的说明。
+/// 两个检查（设置页 App 更新、远端兼容清单）共用同一套间隔。具体数值是产品决定。
 final class VersionCheckScheduleTests: XCTestCase {
   func testRegularIntervalIsThreeHours() {
     XCTAssertEqual(VersionCheckSchedule.regularInterval, 3 * 60 * 60)

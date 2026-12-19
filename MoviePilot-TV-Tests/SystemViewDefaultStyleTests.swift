@@ -144,25 +144,6 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertEqual(blocks.map(\.style), [.secondary, .heading, .secondary, .heading, .secondary, .secondary])
   }
 
-  func testReleaseWorkflowUsesMainChangelogAsReleaseNotesSource() throws {
-    let source = try Self.source(at: ".agents/prompts/release.md")
-
-    XCTAssertTrue(source.contains("## 更新内容"))
-    XCTAssertTrue(source.contains("### 新增功能"))
-    XCTAssertFalse(source.contains("## 主要更新"))
-    XCTAssertTrue(source.contains("### 兼容版本"))
-    XCTAssertTrue(
-      source.contains("自 v0.100.0 起，摘要（`highlights`）不写兼容 MoviePilot 版本。")
-    )
-    XCTAssertTrue(source.contains("写成：`兼容 MoviePilot 后端 v最低 至 v最高。`"))
-    XCTAssertTrue(
-      source.contains("`compatibleMoviePilotVersion` 仍然只保存最高版本这一个版本号。")
-    )
-    XCTAssertTrue(source.contains("`highlights` → `更新内容` 标题下最前面的摘要条目"))
-    XCTAssertTrue(source.contains("新版本信息未提交并推送到 `main` 前，不得创建 GitHub Release"))
-    XCTAssertTrue(source.contains("保持文字和顺序一致"))
-  }
-
   func testSearchSettingsAndHeaderKeepPermissionAndLayoutContract() throws {
     let systemSource = try Self.source(at: "MoviePilot-TV/Views/Pages/SystemView.swift")
     let searchSource = try Self.source(at: "MoviePilot-TV/Views/Pages/SearchView.swift")

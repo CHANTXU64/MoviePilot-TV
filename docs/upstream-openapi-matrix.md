@@ -100,7 +100,7 @@ v3.3.7 没有增删路径、schema 或操作：`TransferHistory-Input`/`-Output`
 
 这说明契约检查只能抓住"破坏性"改动——路径消失、必有参数新增、类型/可空性反转。像 `storage` 从"类型"扩展为"实例 ID 或旧类型别名"这种**向后兼容的语义扩展**，schema 上仍然成立，检查器没有理由报错。
 
-仓库里提交的基线已刷新到 **v3.3.7**（由 `--tag v3.3.7` 生成后按紧凑单行格式保存，2026-12-18；JSON 结构与 `.upstream-contracts/openapi-v3.3.7.json` 完全一致，因去掉空白分隔字节 sha256 与清单不同），默认对照对象就是它。刷新前用旧基线（v3.0.8）重放得到的 4 个 failure 与 85 个 review（路径匹配修复后为 1 个 failure 与 84 个 review）已逐类裁决，记录在 `docs/upstream-openapi-baseline-review.md`。旧基线停在 2026-10-23 的 v3.0.8，跨了十几个版本才刷新一次，因此会产生大量相对旧基线的累积发现——这正是要按版本推进基线的原因。以后登记新版本时，用最新快照替换 `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`，并同步 `OpenAPIContractOfflineTests` 里钉住的基线版本号。v3.3.2 相对 v3.3.1 的 8 条 review 全部是 `ownership_pending`/`ownership_revision` 新增字段，已按 TV 不声明、后端禁止公共写入裁决。v3.3.3 唯一的结构变化是新增通知图片中转路径 `/api/v1/system/img/{proxy}/{token}`，TV 只使用 `/system/img/0`、`/system/img/1` 和 `/system/cache/image`，契约检查 0 failure、0 条待审查。v3.3.6 相对 v3.3.5 新增 `keywords` 可选响应字段，产生 38 条 review；已核实 TV 忽略未知键并在 `rawPayload` 中保留，写回合法，0 failure。本轮刷新基线时顺带修正了上一轮的一份生成偏差：v3.3.2 的紧凑基线由旧脚本生成，`SubscriptionOwnerAccount` 漏掉 `additionalProperties: false`；用当前脚本重新生成 v3.3.2 快照与仓库夹具逐字段比对，只有这一处不同，路径与其它 schema 完全一致。
+仓库里提交的基线已刷新到 **v3.3.7**（由 `--tag v3.3.7` 生成后按紧凑单行格式保存，2026-12-18；JSON 结构与 `.upstream-contracts/openapi-v3.3.7.json` 完全一致，因去掉空白分隔字节 sha256 与清单不同），默认对照对象就是它。基线要按版本推进：跨很多版本才刷新一次，会积累大量相对旧基线的发现。以后登记新版本时，用最新快照替换 `MoviePilot-TV-Tests/OpenAPI/Fixtures/openapi-baseline.json`，并同步 `OpenAPIContractOfflineTests` 里钉住的基线版本号。各版本契约检查的 review 裁决见 `docs/backend-version-records.json` 里对应版本的核对记录。
 
 ## 重跑
 
