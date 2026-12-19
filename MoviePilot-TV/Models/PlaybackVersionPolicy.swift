@@ -11,6 +11,73 @@ nonisolated enum PlaybackVersionPolicy {
     case fallback(String)
   }
 
+  /// 与版本菜单共用宽度分档。未探测的片源不落入最低档。
+  enum Resolution: String, Codable, Sendable {
+    case uhd, fullHD, hd, lower
+
+    init?(width: Int?) {
+      guard let width, width > 0 else { return nil }
+      switch width {
+      case 3800...: self = .uhd
+      case 1900...: self = .fullHD
+      case 1280...: self = .hd
+      default: self = .lower
+      }
+    }
+
+    var menuLabel: String? {
+      switch self {
+      case .uhd: "4K"
+      case .fullHD: "1080p"
+      case .hd: "720p"
+      case .lower: nil
+      }
+    }
+  }
+
+  enum DynamicRange: String, Codable, Sendable {
+    case sdr, hdr, hdr10, hdr10Plus, hlg, dolbyVision
+  }
+
+  /// 跨集只保留可比较的特征。菜单补出的容器、分辨率和原盘提示不参与标签匹配。
+  struct SeriesPreference: Equatable, Codable, Sendable {
+    let label: String?
+    let isISO: Bool
+    let resolution: Resolution?
+    let dynamicRange: DynamicRange?
+
+    init(_ source: ServerMediaSource) {
+      label = source.versionLabel?.nilIfBlank
+      isISO = source.container?.lowercased() == "iso"
+      resolution = Resolution(width: source.videoWidth)
+      dynamicRange = source.dynamicRange
+    }
+
+    /// 标签必须唯一。重名或未命中时在全部正片中比较完整的三项特征，未知画质不能互相印证。
+    func match(in sources: [ServerMediaSource]) -> String? {
+      let candidates = PlaybackVersionPolicy.seriesCandidates(sources)
+      if let label {
+        let matches = candidates.filter { $0.versionLabel?.nilIfBlank == label }
+        if matches.count == 1 { return matches[0].id }
+      }
+      guard let resolution, let dynamicRange else { return nil }
+      let matches = candidates.filter { source in
+        let other = SeriesPreference(source)
+        return other.isISO == isISO && other.resolution == resolution && other.dynamicRange == dynamicRange
+      }
+      return matches.count == 1 ? matches[0].id : nil
+    }
+  }
+
+  static func seriesCandidates(_ sources: [ServerMediaSource]) -> [ServerMediaSource] {
+    let byID = Dictionary(grouping: sources, by: \.id)
+    return playable(sources).compactMap { source, role in
+      guard role == .regular, source.versionHint != .extra, source.id.nilIfBlank != nil,
+        byID[source.id]?.count == 1 else { return nil }
+      return source
+    }
+  }
+
   enum Hint: Sendable {
     case ordinary, part, extra
 
@@ -106,12 +173,54 @@ nonisolated enum PlaybackVersionPolicy {
   }
 }
 
-/// 版本编号只在一台服务器上的一个条目内有效。电影、各集和各媒体库副本分别记忆。
+/// 版本编号只在一台服务器的一个条目内有效。跨集复用整剧特征，身份沿用选轨的作品键。
 @MainActor
 struct PlaybackVersionStore {
   private struct Entry: Codable {
     let file: ServerFileRef
     let sourceID: String
+  }
+
+  private struct SeriesEntry: Codable {
+    let key: TrackMemoryStore.Key
+    var serverKeys: Set<TrackMemoryStore.Key>
+    var preference: PlaybackVersionPolicy.SeriesPreference
+
+    func matches(_ key: TrackMemoryStore.Key) -> Bool {
+      self.key == key || serverKeys.contains(key)
+    }
+  }
+
+  /// 同一个账号键一次保存两类记忆，分别按最近一次手动选择淘汰。
+  private struct Memory: Codable {
+    var items: [Entry] = []
+    var series: [SeriesEntry] = []
+
+    func seriesIndex(for identity: TrackMemoryStore.Identity) -> Int? {
+      if let index = series.lastIndex(where: { $0.matches(identity.key) }) { return index }
+      // 之前只认出了服务器剧号。已有另一个 TMDB 归属的记录不能借给当前作品。
+      guard let local = identity.serverKey else { return nil }
+      return series.lastIndex { $0.key == local }
+    }
+
+    mutating func remember(_ preference: PlaybackVersionPolicy.SeriesPreference, for identity: TrackMemoryStore.Identity) {
+      var entry = SeriesEntry(key: identity.key, serverKeys: [], preference: preference)
+      if let index = seriesIndex(for: identity) {
+        let old = series.remove(at: index)
+        if identity.serverKey == nil {
+          entry = old
+          entry.preference = preference
+        } else {
+          entry.serverKeys = old.serverKeys
+        }
+      }
+      if let local = identity.serverKey {
+        series.removeAll { $0.key == local }
+        for index in series.indices { series[index].serverKeys.remove(local) }
+        entry.serverKeys.insert(local)
+      }
+      series.append(entry)
+    }
   }
 
   private enum Storage {
@@ -189,26 +298,56 @@ struct PlaybackVersionStore {
     }
   }
 
-  private var entries: [Entry] {
-    guard let data = readData() else { return [] }
-    return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
+  private var memory: Memory {
+    guard let data = readData() else { return Memory() }
+    let decoder = JSONDecoder()
+    if let decoded = try? decoder.decode(Memory.self, from: data) { return decoded }
+    // 旧版只有单条目数组，等下次有写入时再一并保存。
+    return Memory(items: (try? decoder.decode([Entry].self, from: data)) ?? [])
   }
 
-  func preference(for file: ServerFileRef) -> PlaybackVersionPolicy.Preference {
-    guard let entry = entries.last(where: { $0.file == file }) else { return .automatic }
-    if case .account(let scope) = storage, scope.isPlaybackVersionSkipped(entry.sourceID, for: file) {
-      return .automatic
+  private func save(_ memory: Memory, policy: AccountPreferenceWritePolicy) -> Bool {
+    let trimmed = Memory(items: Array(memory.items.suffix(limit)), series: Array(memory.series.suffix(limit)))
+    guard let data = try? JSONEncoder().encode(trimmed) else { return false }
+    return writeData(data, policy: policy)
+  }
+
+  private func isSkipped(_ sourceID: String, for file: ServerFileRef) -> Bool {
+    if case .account(let scope) = storage { return scope.isPlaybackVersionSkipped(sourceID, for: file) }
+    return false
+  }
+
+  /// 不传剧身份时只读本条目，供失败时判断能否遗忘这条记录。
+  func preference(
+    for file: ServerFileRef, series: TrackMemoryStore.Identity? = nil, in sources: [ServerMediaSource] = []
+  ) -> PlaybackVersionPolicy.Preference {
+    let saved = memory
+    if let entry = saved.items.last(where: { $0.file == file }), !isSkipped(entry.sourceID, for: file) {
+      if series == nil { return .remembered(entry.sourceID) }
+      let matches = sources.filter { $0.id == entry.sourceID }
+      if matches.count == 1, PlaybackVersionPolicy.playable(sources).contains(where: {
+        $0.source.id == entry.sourceID && $0.role != .extra
+      }) { return .remembered(entry.sourceID) }
     }
-    return .remembered(entry.sourceID)
+    guard let series, let index = saved.seriesIndex(for: series),
+      let id = saved.series[index].preference.match(in: sources), !isSkipped(id, for: file)
+    else { return .automatic }
+    return .remembered(id)
   }
 
-  /// 只保留最近手动选过的条目。重播、自动回退都不改变顺序。
-  func remember(_ sourceID: String, for file: ServerFileRef) {
+  /// 只有手动选择的正片第一次确认位置时调用。自动选择和回退都不改变顺序。
+  func remember(
+    _ sourceID: String, for file: ServerFileRef, series: TrackMemoryStore.Identity? = nil,
+    in sources: [ServerMediaSource] = []
+  ) {
     guard hasStorage, file.server.nilIfBlank != nil, file.itemID.nilIfBlank != nil, sourceID.nilIfBlank != nil else { return }
-    var list = entries.filter { $0.file != file }
-    list.append(Entry(file: file, sourceID: sourceID))
-    guard let encoded = try? JSONEncoder().encode(Array(list.suffix(limit))) else { return }
-    if writeData(encoded, policy: .userIntent), case .account(let scope) = storage {
+    var saved = memory
+    saved.items.removeAll { $0.file == file }
+    saved.items.append(Entry(file: file, sourceID: sourceID))
+    if let series, let source = PlaybackVersionPolicy.seriesCandidates(sources).first(where: { $0.id == sourceID }) {
+      saved.remember(.init(source), for: series)
+    }
+    if save(saved, policy: .userIntent), case .account(let scope) = storage {
       scope.clearSkippedPlaybackVersions(for: file)
     }
   }
@@ -218,11 +357,10 @@ struct PlaybackVersionStore {
   @discardableResult
   func forget(_ sourceID: String, for file: ServerFileRef) -> Bool {
     guard hasStorage else { return false }
-    var list = entries
-    guard let index = list.firstIndex(where: { $0.file == file && $0.sourceID == sourceID }) else { return true }
-    list.remove(at: index)
-    guard let encoded = try? JSONEncoder().encode(list) else { return false }
-    if writeData(encoded, policy: .maintenance) {
+    var saved = memory
+    guard let index = saved.items.firstIndex(where: { $0.file == file && $0.sourceID == sourceID }) else { return true }
+    saved.items.remove(at: index)
+    if save(saved, policy: .maintenance) {
       if case .account(let scope) = storage {
         scope.clearSkippedPlaybackVersions(for: file)
       }

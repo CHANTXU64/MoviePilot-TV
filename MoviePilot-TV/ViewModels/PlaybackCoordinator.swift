@@ -990,11 +990,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
             }
           }
           guard let item = found else { return nil }
-          var result = try await PlaybackPreparation.prepare(
+          return try await PlaybackPreparation.prepare(
             item, on: connection, media: media, scope: self.scope, target: target,
             server: server, prewarm: request)
-          if let judged { result.playback.workTMDBID = judged.tmdbID }
-          return result
         }
         if let prepared { return prepared }
       } catch {

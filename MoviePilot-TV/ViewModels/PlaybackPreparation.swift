@@ -12,7 +12,7 @@ enum PlaybackPreparation {
     var prewarm: PlaybackPrewarmState?
   }
 
-  /// 正式取流与显示信息并行。两边都用写回完成后现读的条目，在交给播放器前确定有无队列。
+  /// 版本列表和显示信息并行读取。文件入口可能只有后者能确定剧编号，选版时复用查询结果。
   static func prepare(
     _ requested: ServerMediaItem, on connection: any MediaServerConnection, media: MediaInfo?, scope: PlaybackScope,
     target: PlaybackTarget, server: PlaybackServer, prewarm: PlaybackPrewarmRequest
@@ -28,15 +28,25 @@ enum PlaybackPreparation {
     let item = try await scope.run { try await playableItem(requested, on: connection) }
     async let lookup = details(
       for: item, on: connection, media: media, scope: scope, target: target, server: server, prewarm: prewarm)
-    let stream = try await prepareStream(for: item, on: connection, scope: scope)
+    let versions = try await connection.playbackVersions(for: item)
     let details = await lookup
     try scope.check()
-    var prepared = PreparedPlayback(
-      connection: connection, stream: stream, episode: details.resolution?.episode, moviePilot: details.resolution?.metadata)
     let type = item.kind == .movie ? "电影" : "电视剧"
     let known = media?.type == type ? MediaIdentifier.validNumericIdentifier(media?.tmdb_id) : nil
     let seriesID = requested.kind == .series ? requested.externalIDs["tmdb"].flatMap(Int.init) : nil
-    prepared.workTMDBID = known ?? MediaIdentifier.validNumericIdentifier(seriesID) ?? details.resolution?.workTMDBID
+    let workTMDBID: Int?
+    if case .seriesFile(_, _, let tmdbID, _, _) = target {
+      workTMDBID = tmdbID
+    } else {
+      workTMDBID = known ?? MediaIdentifier.validNumericIdentifier(seriesID) ?? details.resolution?.workTMDBID
+    }
+    let episode = details.resolution?.episode
+    let stream = try await selectStream(
+      from: versions, item: item, server: connection.serverName, scope: scope,
+      workTMDBID: episode?.context.tmdbID ?? workTMDBID)
+    var prepared = PreparedPlayback(
+      connection: connection, stream: stream, episode: episode, moviePilot: details.resolution?.metadata)
+    prepared.workTMDBID = workTMDBID
     return (prepared, details.prewarm)
   }
 
@@ -86,7 +96,11 @@ enum PlaybackPreparation {
     preferredSourceID: String? = nil, episode: QueuedEpisode? = nil
   ) async throws -> PreparedPlayback {
     let item = try await playableItem(requested, on: connection)
-    let stream = try await prepareStream(for: item, on: connection, scope: scope, preferredSourceID: preferredSourceID)
+    try scope.check()
+    let versions = try await connection.playbackVersions(for: item)
+    let stream = try await selectStream(
+      from: versions, item: item, server: connection.serverName, scope: scope,
+      workTMDBID: episode?.context.tmdbID, preferredSourceID: preferredSourceID)
     guard let api = scope.apiService else { throw CancellationError() }
     return PreparedPlayback(
       connection: connection, stream: stream, episode: episode,
@@ -94,14 +108,17 @@ enum PlaybackPreparation {
   }
 
   /// 整剧已解析到实际单集，多个媒体库副本也已选定本次要试的条目。
-  private static func prepareStream(
-    for item: ServerMediaItem, on connection: any MediaServerConnection, scope: PlaybackScope,
-    preferredSourceID: String? = nil
+  private static func selectStream(
+    from versions: PlaybackVersions, item: ServerMediaItem, server: String, scope: PlaybackScope,
+    workTMDBID: Int?, preferredSourceID: String? = nil
   ) async throws -> PreparedStream {
     try scope.check()
-    let file = ServerFileRef(server: connection.serverName, itemID: item.id)
-    let version = preferredSourceID.map(PlaybackVersionPolicy.Preference.manual) ?? scope.versionStore.preference(for: file)
-    return try await connection.prepareStream(for: item, version: version)
+    let file = ServerFileRef(server: server, itemID: item.id)
+    let series = item.kind == .episode
+      ? TrackMemoryStore.Identity(item: item, server: server, workTMDBID: workTMDBID) : nil
+    let preference = preferredSourceID.map(PlaybackVersionPolicy.Preference.manual)
+      ?? scope.versionStore.preference(for: file, series: series, in: versions.sources)
+    return try await scope.run { try await versions.select(preference) }
   }
 
   /// 电影、单集直接播；整部剧接着看到的那一集播（不带集列表上下文，没有上一集、下一集）。

@@ -448,7 +448,8 @@ final class PlaybackSession: Identifiable {
     // 沿用当前载入代际的首个正片位置确认。请求受理、轨道就绪、首帧前退出都不产生版本记忆。
     if mainProgress.confirmed == nil, case .manual(let id) = prepared.stream.versionPreference,
       id == mediaSource.id, !isPlayingExtra {
-      versionStore.remember(id, for: currentFile)
+      versionStore.remember(
+        id, for: currentFile, series: item.kind == .episode ? mainTrackIdentity : nil, in: mediaSources)
     }
     versionPhase = .playing
     mainProgress.confirm(position)

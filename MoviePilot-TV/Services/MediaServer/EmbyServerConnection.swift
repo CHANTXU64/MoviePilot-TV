@@ -109,13 +109,36 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     { [client] itemID, index, tag in client.chapterImageURL(itemID: itemID, index: index, tag: tag) }
   }
 
-  /// 声明任何视频都可以直接播放（播放器直连原文件），并关闭重新封装和转码，Emby 不会为此启动转码任务。
-  func prepareStream(for item: ServerMediaItem, version: PlaybackVersionPolicy.Preference) async throws -> PreparedStream {
+  private func playbackInfo(for item: ServerMediaItem) async throws -> EmbyPlaybackInfo {
     let info = try await perform(.readPlaybackInfo) { try await client.playbackInfo(itemID: item.id, userID: userID) }
     if let code = info.errorCode, !code.isEmpty, info.mediaSources.isEmpty {
       throw PlaybackError.server("媒体服务器“\(serverName)”拒绝播放：\(code)")
     }
-    let selection: EmbyDirectPlay.Selection
+    return info
+  }
+
+  private func sources(in info: EmbyPlaybackInfo, for item: ServerMediaItem) -> [ServerMediaSource] {
+    let fallbackItemID = info.mediaSources.count == 1 ? item.id : nil
+    return info.mediaSources.map { source in
+      let positions = Set(resolvedExternalSubtitles(of: source).map { $0.position })
+      return source.serverSource(
+        fallbackItemID: fallbackItemID, chapterImage: chapterImageURL,
+        playableExternalSubtitlePositions: positions)
+    }
+  }
+
+  func playbackVersions(for item: ServerMediaItem) async throws -> PlaybackVersions {
+    let info = try await playbackInfo(for: item)
+    let sources = sources(in: info, for: item)
+    return PlaybackVersions(sources: sources) { version in
+      let selection = try selectVersion(version, in: info)
+      return try await preparedStream(for: item, info: info, sources: sources, selection: selection, version: version)
+    }
+  }
+
+  private func selectVersion(
+    _ version: PlaybackVersionPolicy.Preference, in info: EmbyPlaybackInfo
+  ) throws -> EmbyDirectPlay.Selection {
     let result: Result<EmbyDirectPlay.Selection, PlaybackUnsupported>
     switch version {
     case .manual(let id), .fallback(let id):
@@ -130,10 +153,9 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       result = EmbyDirectPlay.select(from: info.mediaSources)
     }
     switch result {
-    case .success(let value): selection = value
+    case .success(let value): return value
     case .failure(let reason): throw PlaybackError.unsupported(reason)
     }
-    return try await preparedStream(for: item, info: info, selection: selection, version: version)
   }
 
   /// 首帧前失败后按自动选版顺序准备下一个可播正片版本；没有剩余版本时返回 nil。
@@ -141,21 +163,19 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   func prepareFallbackStream(
     for item: ServerMediaItem, after stream: PreparedStream, excluding: Set<String>
   ) async throws -> PreparedStream? {
-    let info = try await perform(.readPlaybackInfo) { try await client.playbackInfo(itemID: item.id, userID: userID) }
-    if let code = info.errorCode, !code.isEmpty, info.mediaSources.isEmpty {
-      throw PlaybackError.server("媒体服务器“\(serverName)”拒绝播放：\(code)")
-    }
+    let info = try await playbackInfo(for: item)
     // 自动换版只试正片；明确标为花絮的版本留在菜单里手选。
     let featureSources = info.mediaSources.filter { $0.versionHint != .extra }
     guard let selection = try? EmbyDirectPlay.select(from: featureSources, excluding: excluding).get()
     else { return nil }
     return try await preparedStream(
-      for: item, info: info, selection: selection, version: .fallback(selection.source.id))
+      for: item, info: info, sources: sources(in: info, for: item), selection: selection,
+      version: .fallback(selection.source.id))
   }
 
   private func preparedStream(
-    for item: ServerMediaItem, info: EmbyPlaybackInfo, selection: EmbyDirectPlay.Selection,
-    version: PlaybackVersionPolicy.Preference
+    for item: ServerMediaItem, info: EmbyPlaybackInfo, sources: [ServerMediaSource],
+    selection: EmbyDirectPlay.Selection, version: PlaybackVersionPolicy.Preference
   ) async throws -> PreparedStream {
     if selection.source.isUnresolvedSTRM {
       Logger.info("[Playback] Emby 尚未读到 STRM 的媒体信息，尝试由服务器取流")
@@ -164,8 +184,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       try client.directStreamURL(itemID: item.id, selection: selection, playSessionID: info.playSessionID)
     }
     let fallbackItemID = info.mediaSources.count == 1 ? item.id : nil
-    // 选中版本先解析一次用于播放载荷；版本列表再各自解析用于轨道准入。两处用同一套规则，
-    // 保证 `ServerMediaSource.tracks` 和 `PlaybackPayload.externalSubtitles` 的准入一致。
+    // 与版本列表共用外挂字幕准入规则，保证轨道表和播放载荷一致。
     let selectedSubtitles = resolvedExternalSubtitles(of: selection.source)
     logSkippedExternalSubtitles(
       in: selection.source, resolvedPositions: Set(selectedSubtitles.map { $0.position }))
@@ -174,12 +193,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       source: selection.source.serverSource(
         fallbackItemID: fallbackItemID, chapterImage: chapterImageURL,
         playableExternalSubtitlePositions: Set(selectedSubtitles.map { $0.position })),
-      sources: info.mediaSources.map { source in
-        let positions = Set(resolvedExternalSubtitles(of: source).map { $0.position })
-        return source.serverSource(
-          fallbackItemID: fallbackItemID, chapterImage: chapterImageURL,
-          playableExternalSubtitlePositions: positions)
-      },
+      sources: sources,
       playSessionID: info.playSessionID,
       primary: PlaybackRoute(
         kind: .embyDirect,

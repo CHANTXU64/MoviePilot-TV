@@ -589,6 +589,10 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   /// 版本名（如「4K HDR」「1080p」），播放设置里的版本选择用它。
   let name: String?
   let container: String?
+  /// 版本标签不含菜单补出的格式说明，视频参数来自该版本的主视频流。
+  let versionLabel: String?
+  let videoWidth: Int?
+  let dynamicRange: PlaybackVersionPolicy.DynamicRange?
   /// 不能直连原文件的原因；nil 表示可以直连。
   let unsupportedReason: PlaybackUnsupported?
   /// 服务器是否从远端取源、是否声明可以直放。只用于取流失败时区分提示。
@@ -618,11 +622,15 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
     isRemote: Bool = false, supportsDirectPlay: Bool? = nil,
     runtimeSeconds: Double? = nil, chapters: [ServerChapter] = [], markers: [PlaybackMarker] = [],
     streams: [ServerStream] = [], tracks: [ServerTrack] = [], defaultAudioStreamIndex: Int? = nil,
-    defaultSubtitleStreamIndex: Int? = nil, versionHint: PlaybackVersionPolicy.Hint? = nil
+    defaultSubtitleStreamIndex: Int? = nil, versionHint: PlaybackVersionPolicy.Hint? = nil,
+    versionLabel: String? = nil, videoWidth: Int? = nil, dynamicRange: PlaybackVersionPolicy.DynamicRange? = nil
   ) {
     self.id = id
     self.name = name
     self.container = container
+    self.versionLabel = versionLabel
+    self.videoWidth = videoWidth
+    self.dynamicRange = dynamicRange
     self.unsupportedReason = unsupportedReason
     self.isRemote = isRemote
     self.supportsDirectPlay = supportsDirectPlay

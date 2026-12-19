@@ -24,8 +24,8 @@ protocol MediaServerConnection: Sendable {
   func items(matching expected: LibraryItemExpectation, includingMediaSources: Bool) async throws -> [ServerMediaItem]
   /// 剧集的全部集（服务器顺序，带外部编号），不含缺失的集。
   func episodes(seriesID: String) async throws -> [ServerMediaItem]
-  /// 一次读取最新版本列表，依次考虑本次指定、历史选择和自动选版。
-  func prepareStream(for item: ServerMediaItem, version: PlaybackVersionPolicy.Preference) async throws -> PreparedStream
+  /// 版本列表与所属剧信息可以并行读取。等身份确定后在同一份列表里选版并取流。
+  func playbackVersions(for item: ServerMediaItem) async throws -> PlaybackVersions
   /// 首帧前失败后按自动选版顺序准备下一个可播正片版本；没有剩余版本时返回 nil。
   func prepareFallbackStream(
     for item: ServerMediaItem, after stream: PreparedStream, excluding: Set<String>
@@ -88,7 +88,18 @@ nonisolated struct StreamCapabilities: OptionSet, Equatable, Sendable {
   static let all: StreamCapabilities = [.reportsSession, .writesProgress]
 }
 
+/// 只属于一次起播的版本列表。具体连接保留生成播放载荷所需的响应，不把服务器字段带进选版策略。
+struct PlaybackVersions: Sendable {
+  let sources: [ServerMediaSource]
+  let select: @MainActor @Sendable (PlaybackVersionPolicy.Preference) async throws -> PreparedStream
+}
+
 extension MediaServerConnection {
+  func prepareStream(for item: ServerMediaItem, version: PlaybackVersionPolicy.Preference) async throws -> PreparedStream {
+    let versions = try await playbackVersions(for: item)
+    return try await versions.select(version)
+  }
+
   /// 不需要版本列表时的简写：起播、查找条目只读编号和展示信息。
   func items(matching expected: LibraryItemExpectation) async throws -> [ServerMediaItem] {
     try await items(matching: expected, includingMediaSources: false)

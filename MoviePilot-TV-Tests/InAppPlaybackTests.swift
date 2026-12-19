@@ -596,6 +596,90 @@ final class InAppPlaybackModelTests: XCTestCase {
         from: [EmbyUser(id: "1", name: "guest", isAdministrator: false)], preferredNames: ["x"]))
   }
 
+  func testSeriesVersionMatchesUniqueLabelThenCompleteVideoFeatures() throws {
+    let sources = try decode(EmbyPlaybackInfo.self, #"""
+      {"MediaSources":[
+        {"Id":"original","Name":"剧 - 第1集 - 中字","Container":"mkv",
+         "MediaStreams":[{"Type":"Video","Width":3840,"ExtendedVideoType":"Hdr10"}]},
+        {"Id":"a","Name":"第2集 - 中字","Container":"iso","MediaStreams":[{"Type":"Video","Width":3840,"ExtendedVideoType":"Hdr10"}]},
+        {"Id":"b","Name":"第2集 - 中字","Container":"mkv","MediaStreams":[{"Type":"Video","Width":3840,"ExtendedVideoType":"DolbyVision"}]},
+        {"Id":"c","Name":"第2集 - tmdbid-555","Container":"mkv","MediaStreams":[{"Type":"Video","Width":4096,"ExtendedVideoType":"HDR10"}]},
+        {"Id":"d","Container":"mkv","MediaStreams":[{"Type":"Video","Width":1920,"ExtendedVideoType":"Hdr10"}]},
+        {"Id":"e","Container":"mkv","MediaStreams":[{"Type":"Video","Width":3840,"ExtendedVideoType":"Hdr10"}]},
+        {"Id":"f","Container":"mkv","MediaStreams":[{"Type":"Video","Width":3840,"ExtendedVideoType":"None"}]}
+      ]}
+      """#).mediaSources.map { $0.serverSource() }
+    let preference = PlaybackVersionPolicy.SeriesPreference(sources[0])
+    XCTAssertEqual(preference.label, "中字")
+    XCTAssertEqual(preference.resolution, .uhd)
+    XCTAssertEqual(preference.dynamicRange, .hdr10)
+    XCTAssertNil(sources[3].versionLabel, "刮削编号和自动生成的画质说明都不能作为标签")
+    XCTAssertEqual(sources[6].dynamicRange, .sdr)
+    XCTAssertEqual(preference.match(in: [sources[1], sources[3]]), "a", "唯一标签优先于画质")
+    XCTAssertEqual(preference.match(in: Array(sources[1...4])), "c", "标签重名时在全部正片中按特征找")
+    XCTAssertEqual(preference.match(in: [sources[3], sources[4], sources[6]]), "c")
+    XCTAssertNil(preference.match(in: Array(sources[1...5])), "特征重名也不能猜")
+    XCTAssertNil(preference.match(in: [sources[1], sources[2], sources[4], sources[6]]))
+    XCTAssertNil(PlaybackVersionPolicy.SeriesPreference(.init(id: "x")).match(in: [.init(id: "y")]))
+  }
+
+  func testSeriesVersionIgnoresExtrasShortCopiesAndUnusableIDs() {
+    func copy(_ id: String, _ seconds: Double?, hint: PlaybackVersionPolicy.Hint = .ordinary) -> ServerMediaSource {
+      .init(id: id, container: "mkv", runtimeSeconds: seconds, versionHint: hint,
+            versionLabel: "中字", videoWidth: 1280, dynamicRange: .sdr)
+    }
+    let preference = PlaybackVersionPolicy.SeriesPreference(copy("original", 2400))
+    let versions: [ServerMediaSource] = [
+      .init(id: "main", container: "mkv", runtimeSeconds: 2400),
+      copy("short", 1199), copy("extra", 30, hint: .extra), copy("trailer", nil, hint: .extra),
+      copy("", 2400), copy("duplicate", 2400), copy("duplicate", 2400),
+      .init(id: "unsupported", unsupportedReason: .noSource, versionLabel: "中字"),
+    ]
+    XCTAssertNil(preference.match(in: versions))
+    XCTAssertEqual(preference.match(in: versions + [copy("half", 1200)]), "half")
+  }
+
+  @MainActor
+  func testVersionStoreKeepsLegacyChoicesAndScopesSeriesWithoutSavingSourceIDs() throws {
+    let name = "test.version.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+    defer { defaults.removePersistentDomain(forName: name) }
+    let key = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: "a")
+    let legacy = #"[{"file":{"server":"emby","itemID":"old"},"sourceID":"old-id"}]"#
+    defaults.set(Data(legacy.utf8), forKey: key)
+    let store = PlaybackVersionStore(profile: "a", defaults: defaults, limit: 2)
+    let old = ServerFileRef(server: "emby", itemID: "old")
+    let first = ServerFileRef(server: "emby", itemID: "first")
+    let next = ServerFileRef(server: "emby", itemID: "next")
+    func series(_ server: String, _ tmdb: Int?, _ id: String = "s1") throws -> TrackMemoryStore.Identity {
+      try XCTUnwrap(TrackMemoryStore.Identity(
+        item: .init(id: "e1", kind: .episode, externalIDs: ["tmdb": "555"], seriesID: id),
+        server: server, workTMDBID: tmdb))
+    }
+    let local = try series("emby", nil)
+    let known = try series("emby", 100)
+    let source = ServerMediaSource(id: "first-source-id", container: "mkv", versionLabel: "4K")
+    let candidates = [ServerMediaSource(id: "new-id", container: "mkv", versionLabel: "4K")]
+    XCTAssertEqual(store.preference(for: old), .remembered("old-id"))
+    store.remember(source.id, for: first, series: local, in: [source])
+    XCTAssertEqual(store.preference(for: old), .remembered("old-id"))
+    XCTAssertEqual(store.preference(for: old, series: known, in: candidates), .remembered("new-id"), "旧编号消失时再查整剧")
+    XCTAssertEqual(store.preference(for: next, series: try series("other", nil), in: candidates), .automatic)
+    store.remember(source.id, for: first, series: known, in: [source])
+    XCTAssertTrue(store.forget(source.id, for: first))
+    let data = try XCTUnwrap(defaults.data(forKey: key))
+    XCTAssertFalse(String(decoding: data, as: UTF8.self).contains(source.id))
+    XCTAssertEqual(store.preference(for: next, series: local, in: candidates), .remembered("new-id"))
+    XCTAssertEqual(store.preference(for: next, series: try series("other", 100), in: candidates), .remembered("new-id"))
+    XCTAssertEqual(store.preference(for: next, series: try series("emby", 555), in: candidates), .automatic)
+    for i in 2...3 {
+      let identity = try series("emby", 100 + i, "s\(i)")
+      store.remember(source.id, for: first, series: identity, in: [source])
+    }
+    XCTAssertEqual(store.preference(for: next, series: known, in: candidates), .automatic, "按剧淘汰最旧的偏好")
+    XCTAssertEqual(store.preference(for: old), .remembered("old-id"), "整剧偏好不挤占单集名额")
+  }
+
   @MainActor
   func testDiscRecognitionAndVersionLabelsFromPlaybackInfo() throws {
     let sources = try decode(EmbyPlaybackInfo.self, #"""
@@ -5448,6 +5532,88 @@ final class PlaybackCoordinatorTests: XCTestCase {
     await coordinator.reporterForTesting.waitForQueued()
   }
 
+  func testEpisodeFallbackAndAutomaticChoicesLeaveSeriesFeaturesIntact() async throws {
+    let service = makeService()
+    let store = PlaybackVersionStore(profile: service.profileKey)
+    store.clear()
+    defer { store.clear() }
+    let coordinator = makeCoordinator(service)
+    let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
+      {"MediaSources":[
+        {"Id":"default","Name":"一 - 普通版","Container":"mkv","RunTimeTicks":24000000000},
+        {"Id":"chosen","Name":"一 - 4K","Container":"mkv","RunTimeTicks":24000000000,
+         "MediaStreams":[{"Type":"Video","Width":3840,"ExtendedVideoType":"Hdr10"}]},
+        {"Id":"extra","Name":"一 - 花絮","Container":"mkv","RunTimeTicks":900000000}]}
+      """#)
+    let next = ServerFileRef(server: "emby", itemID: "e2")
+    let series = try XCTUnwrap(TrackMemoryStore.Identity(item: session.item, server: next.server, workTMDBID: nil))
+    func inherited() -> PlaybackVersionPolicy.Preference {
+      store.preference(for: next, series: series, in: session.mediaSources)
+    }
+    func select(_ id: String) async {
+      coordinator.switchItem(to: "e1", mediaSourceID: id, in: session)
+      await coordinator.switchTaskForTesting?.value
+      XCTAssertEqual(session.mediaSource.id, id)
+      session.itemDidLoadForTesting()
+    }
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(2, isPlaying: true))
+    XCTAssertEqual(inherited(), .automatic)
+    await select("chosen")
+    XCTAssertEqual(inherited(), .automatic, "版本加载完成还不算确认播放")
+    session.handleCurrent(.positionConfirmed(3, isPlaying: true))
+    XCTAssertEqual(inherited(), .remembered("chosen"))
+    await select("extra")
+    session.handleCurrent(.positionConfirmed(4, isPlaying: true))
+    XCTAssertEqual(inherited(), .remembered("chosen"))
+    await select("default")
+
+    PlaybackURLProtocol.stub.configure {
+      $0.playbackInfoByItem["\(Self.lan)|e2"] = #"""
+        {"MediaSources":[
+          {"Id":"normal","Name":"二 - 普通版","Container":"mkv"},
+          {"Id":"hdr","Name":"二 - 高码率","Container":"mkv",
+           "MediaStreams":[{"Type":"Video","Width":4096,"ExtendedVideoType":"Hdr10"}]}]}
+        """#
+    }
+    coordinator.switchItem(to: "e2", in: session)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.mediaSource.id, "hdr", "上一次手选未出画就换集，仍按已确认的 4K HDR10 偏好匹配")
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 404, message: "gone")))
+    try await waitUntil { session.mediaSource.id == "normal" }
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(6, isPlaying: true))
+    XCTAssertEqual(store.preference(for: next), .automatic)
+    XCTAssertEqual(inherited(), .remembered("hdr"), "单集失败和自动换版都不能改整剧偏好")
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+
+    PlaybackURLProtocol.stub.configure {
+      $0.playbackInfoByItem["\(Self.lan)|e2"] = #"""
+        {"MediaSources":[{"Id":"normal","Name":"二 - 普通版","Container":"mkv"},
+                         {"Id":"hd","Name":"二 - 720p","Container":"mkv"}]}
+        """#
+    }
+    await run(coordinator, .serverItem(serverName: next.server, itemID: next.itemID))
+    let unmatched = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(unmatched.mediaSource.id, "normal")
+    unmatched.itemDidLoadForTesting()
+    unmatched.handleCurrent(.positionConfirmed(7, isPlaying: true))
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+    PlaybackURLProtocol.stub.configure {
+      $0.playbackInfoByItem["\(Self.lan)|e2"] = #"""
+        {"MediaSources":[{"Id":"normal","Name":"二 - 普通版","Container":"mkv"},
+                         {"Id":"replacement","Name":"二 - 4K","Container":"mkv"}]}
+        """#
+    }
+    await run(coordinator, .serverItem(serverName: next.server, itemID: next.itemID))
+    XCTAssertEqual(coordinator.session?.mediaSource.id, "replacement", "无匹配时自动选版不覆盖偏好")
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
   /// 换集后自动换版只能用这一集自己的续播点，不能沿用上一集的。
   func testVersionFallbackAfterEpisodeChangeUsesNewEpisodeResumePoint() async throws {
     PlaybackURLProtocol.stub.configure { $0.mediaServerPlay = nil }
@@ -9543,10 +9709,17 @@ extension PlaybackCoordinatorTests {
     coordinator.endCurrentSession()
   }
 
-  func testVersionMemoryFollowsTheExactEpisodeAcrossQueueAndDetailEntry() async throws {
+  func testQueueUsesSeriesLabelsUntilManualOrEpisodeChoiceOverridesThem() async throws {
     configureDefaultOrderLibrary()
     PlaybackURLProtocol.stub.configure {
-      $0.playbackInfo = #"{"MediaSources":[{"Id":"disc","Container":"iso"},{"Id":"copy","Container":"mkv"}]}"#
+      $0.playbackInfo = #"""
+        {"MediaSources":[{"Id":"disc","Container":"iso","Name":"第 10 集 - 1080p/ISO"},
+                         {"Id":"copy","Container":"mkv","Name":"第 10 集 - 4K"}]}
+        """#
+      $0.playbackInfoByItem["\(Self.lan)|e-s2e5"] = #"""
+        {"MediaSources":[{"Id":"standard","Container":"iso","Name":"第 12 集 - 1080p/ISO"},
+                         {"Id":"uhd","Container":"mkv","Name":"第 12 集 - 4K"}]}
+        """#
     }
     let service = makeService()
     let versions = PlaybackVersionStore(profile: service.profileKey)
@@ -9567,11 +9740,24 @@ extension PlaybackCoordinatorTests {
     coordinator.switchItem(to: "e-s2e5", episode: try queued(2), in: session)
     await coordinator.switchTaskForTesting?.value
     XCTAssertEqual(session.item.id, "e-s2e5")
-    XCTAssertEqual(session.mediaSource.id, "disc", "同剧另一集即使有同名版本也不继承")
+    XCTAssertEqual(session.mediaSource.id, "uhd", "版本编号变了，整剧标签仍优先于自动选原盘")
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(4, isPlaying: true))
+    XCTAssertEqual(versions.preference(for: .init(server: "emby", itemID: "e-s2e5")), .automatic)
+
+    coordinator.switchItem(to: "e-s2e5", mediaSourceID: "standard", episode: try queued(2), in: session)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.mediaSource.id, "standard")
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(5, isPlaying: true))
+    let series = try XCTUnwrap(TrackMemoryStore.Identity(item: session.item, server: "emby", workTMDBID: 100))
+    let next = ServerFileRef(server: "emby", itemID: "next")
+    XCTAssertEqual(versions.preference(for: next, series: series, in: session.mediaSources), .remembered("standard"))
+
     coordinator.switchItem(to: firstID, episode: try queued(0), in: session)
     await coordinator.switchTaskForTesting?.value
     XCTAssertEqual(session.item.id, firstID)
-    XCTAssertEqual(session.mediaSource.id, "copy")
+    XCTAssertEqual(session.mediaSource.id, "copy", "本集手选的 4K 优先于后来更新的整剧 1080p 偏好")
     coordinator.endCurrentSession()
     await coordinator.reporterForTesting.waitForQueued()
 
@@ -12905,6 +13091,29 @@ extension PlaybackCoordinatorTests {
     }
   }
 
+  func testDirectEpisodeUsesResolvedShowIDAcrossServersWithOnePlaybackInfoRead() async throws {
+    let service = makeService()
+    let store = PlaybackVersionStore(profile: service.profileKey)
+    store.clear()
+    defer { store.clear() }
+    let other = try XCTUnwrap(TrackMemoryStore.Identity(
+      item: .init(id: "prior", kind: .episode, seriesID: "other-show"), server: "other", workTMDBID: 100))
+    store.remember("old", for: .init(server: "other", itemID: "prior"), series: other,
+                   in: [.init(id: "old", container: "mkv", versionLabel: "中字")])
+    configureRecentEpisode(premiere: "2024-01-08T00:00:00.0000000Z")
+    PlaybackURLProtocol.stub.configure {
+      $0.playbackInfo = #"""
+        {"MediaSources":[{"Id":"default","Container":"iso"},{"Id":"sub","Name":"第2集 - 中字","Container":"mkv"}]}
+        """#
+    }
+    let coordinator = makeCoordinator(service)
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "e1"))
+    XCTAssertEqual(coordinator.session?.mediaSource.id, "sub")
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path == "/Items/e1/PlaybackInfo" }.count, 1)
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
   func testFileAndDetailShareTrackMemoryAcrossFailedSeriesLookups() async throws {
     let service = makeService()
     let store = TrackMemoryStore(profile: service.profileKey)
@@ -14991,7 +15200,7 @@ extension PlaybackCoordinatorTests {
       return []
     }
     func episodes(seriesID: String) async throws -> [ServerMediaItem] { [] }
-    func prepareStream(for item: ServerMediaItem, version: PlaybackVersionPolicy.Preference) async throws -> PreparedStream {
+    func playbackVersions(for item: ServerMediaItem) async throws -> PlaybackVersions {
       throw PlaybackError.noPlayableServer
     }
     func report(
