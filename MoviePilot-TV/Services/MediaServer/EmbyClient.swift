@@ -206,6 +206,18 @@ struct EmbyClient {
     }
   }
 
+  /// 分段列表必须完整，跳过无法解码的项会改变后续段的位置。
+  func additionalParts(itemID: String, userID: String) async throws -> [EmbyItem] {
+    let data = try await send(
+      url(["Videos", itemID, "AdditionalParts"], query: ["UserId": userID]), timeout: Self.quickTimeout)
+    return try await Self.decode(AdditionalParts.self, from: data).items
+  }
+
+  nonisolated private struct AdditionalParts: Decodable, Sendable {
+    let items: [EmbyItem]
+    enum CodingKeys: String, CodingKey { case items = "Items" }
+  }
+
   /// 一次读多个条目（首页「最近添加」看哪些刮到了外部编号）。不在这台服务器上的不返回。
   func items(ids: [String], userID: String, timeout: TimeInterval? = nil) async throws -> [EmbyItem] {
     let data = try await send(

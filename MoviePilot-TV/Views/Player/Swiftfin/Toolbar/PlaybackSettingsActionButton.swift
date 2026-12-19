@@ -32,6 +32,7 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
             return item.baseItem.mediaType == .video
                 || (item.baseItem.mediaSources?.count ?? 0) > 1
                 || (item.discTitles.count > 1 && item.selectedDiscTitleID != nil)
+                || item.selectedPartID != nil
                 || item.mediaSource.supportedBitrates.isNotEmpty
         }
 
@@ -69,10 +70,10 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
                     if hasVersionSection {
                         Picker(
                             selection: Binding(
-                                get: { playbackItem.mediaSource.id },
+                                get: { playbackItem.versionID },
                                 set: { newID in
                                     guard let newID,
-                                          newID != playbackItem.mediaSource.id,
+                                          newID != playbackItem.versionID,
                                           let newSource = versions.first(where: { $0.id == newID })
                                     else { return }
 
@@ -90,11 +91,34 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
                             Text(L10n.version)
                             // 用列表里的那一项：当前版本是短版本时，标题和菜单项一样带片长。
                             Text(
-                                (versions.first { $0.id == playbackItem.mediaSource.id } ?? playbackItem.mediaSource)
+                                (versions.first { $0.id == playbackItem.versionID } ?? playbackItem.mediaSource)
                                     .displayTitle
                             )
                         }
                         .pickerStyle(.menu)
+                    }
+
+                    if let selected = playbackItem.selectedPartID {
+                        Picker(
+                            selection: Binding(
+                                get: { playbackItem.selectedPartID ?? selected },
+                                set: { id in
+                                    guard mediaSession.playbackItem === playbackItem else { return }
+                                    mediaSession.selectPart(id)
+                                }
+                            )
+                        ) {
+                            ForEach(Array(playbackItem.parts.enumerated()), id: \.element.id) { index, part in
+                                Text(part.title(number: index + 1)).tag(part.id)
+                            }
+                        } label: {
+                            Text("分段")
+                            if let index = playbackItem.parts.firstIndex(where: { $0.id == selected }) {
+                                Text(playbackItem.parts[index].title(number: index + 1))
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .disabled(!mediaSession.canControlPlayback || mediaSession.isSeeking)
                     }
 
                     if hasBitrateSection {
@@ -143,5 +167,13 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
                 }
             }
         }
+    }
+}
+
+extension PlaybackPart {
+    func title(number: Int) -> String {
+        let label = "第 \(number) 段"
+        guard let runtimeSeconds, runtimeSeconds.isFinite, runtimeSeconds > 0 else { return label }
+        return "\(label) · \(Duration.seconds(runtimeSeconds).formatted(.runtime))"
     }
 }

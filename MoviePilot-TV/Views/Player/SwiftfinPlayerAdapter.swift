@@ -135,8 +135,7 @@ final class MediaSession {
 
   /// 换集、换版本：交给 `PlaybackCoordinator.switchItem`。按集播放时带上 MoviePilot 集列表里的那一集和它所在那一季的列表。
   typealias SwitchItem = (
-    _ itemID: String, _ mediaSourceID: String?, _ startPosition: Double, _ episode: QueuedEpisode?,
-    _ completion: @escaping (PlaybackCoordinator.SwitchResult) -> Void
+    _ request: PlaybackSwitch, _ completion: @escaping (PlaybackCoordinator.SwitchResult) -> Void
   ) -> Void
 
   /// 退出播放，交给 `PlaybackCoordinator.endSession`。`notice` 是要告诉用户的说明（比如下一集在另一台服务器上）。
@@ -346,7 +345,9 @@ final class MediaSession {
   private func loadCurrentItem() {
     prepareItem()
     enginePlayer.setRate(effectiveRate)
-    session.start()
+    session.start { [weak playbackItem] parts in
+      playbackItem?.parts = parts
+    }
     coverUntilStartupSettles()
     refreshPlaybackState()
   }
@@ -430,6 +431,8 @@ final class MediaSession {
       source: session.mediaSource,
       player: enginePlayer,
       startSeconds: session.startSeconds)
+    item.versionID = session.playback.versionSource.id
+    item.activePartID = session.playback.stream.item.id
     playbackItem = item
     if let segments = item.segments {
       itemObservations.append(segments.observe(self))
@@ -452,6 +455,8 @@ final class MediaSession {
   enum EndAction {
     /// 正在换集，上一集刚好播完：等切换完成。
     case waitForSwitch
+    case waitForParts
+    case playPart(String)
     case playNext(PlaybackIntent)
     /// 按集播放，但还不知道下一集，或已知的下一集是跳过还没入库的集找到的：重新查一次再决定。
     case lookUpNext
@@ -464,10 +469,14 @@ final class MediaSession {
   /// 不看“能否控制播放”：播完时播放器可能已经报告不再就绪。
   static func endAction(
     isSwitchingItem: Bool, isSeeking: Bool, isLiveStream: Bool,
-    nextItem: PlaybackIntent?, canLookUpNext: Bool = false, nextNeedsRecheck: Bool = false, isExtra: Bool = false
+    nextItem: PlaybackIntent?, canLookUpNext: Bool = false, nextNeedsRecheck: Bool = false, isExtra: Bool = false,
+    loadingParts: Bool = false, nextPartID: String? = nil, canAdvance: Bool = true
   ) -> EndAction {
     if isSwitchingItem { return .waitForSwitch }
     guard !isSeeking, !isLiveStream, !isExtra else { return .exit }
+    if loadingParts { return .waitForParts }
+    if let nextPartID { return .playPart(nextPartID) }
+    guard canAdvance else { return .exit }
     if canLookUpNext, nextItem == nil || nextNeedsRecheck { return .lookUpNext }
     if let nextItem { return .playNext(nextItem) }
     return .exit
@@ -476,13 +485,28 @@ final class MediaSession {
   private func ended() {
     currentItemEnded = true
     let episodeQueue = queue as? MoviePilotEpisodeQueue
+    let nextPart = session.playback.currentPartIndex.flatMap {
+      session.item.parts.dropFirst($0 + 1).first
+    }
     switch Self.endAction(
       isSwitchingItem: isSwitchingItem, isSeeking: isSeeking, isLiveStream: item.isLiveStream,
       nextItem: queue?.nextItem,
       canLookUpNext: episodeQueue?.canLookUpNext == true, nextNeedsRecheck: episodeQueue?.nextNeedsRecheck == true,
-      isExtra: session.isPlayingExtra)
+      isExtra: session.isPlayingExtra, loadingParts: session.partLoad != nil,
+      nextPartID: nextPart?.id, canAdvance: session.canAdvanceAfterLastPart)
     {
     case .waitForSwitch: break
+    case .waitForParts:
+      guard let load = session.partLoad else { return }
+      isSwitchingItem = true
+      nextLookupTask = Task { [weak self] in
+        await load.value
+        guard let self, !Task.isCancelled, !self.isStopped, self.session.scope.canContinue else { return }
+        self.nextLookupTask = nil
+        self.isSwitchingItem = false
+        self.ended()
+      }
+    case .playPart(let id): switchPlayback(.part(id, automatic: true))
     case .playNext(let next): playNewItem(intent: next)
     case .lookUpNext:
       guard let episodeQueue else { return stop() }
@@ -534,6 +558,13 @@ final class MediaSession {
   func selectChapter(_ chapter: ChapterInfo.FullInfo) {
     guard seek(to: chapter.startSeconds, discChapterID: chapter.chapterInfo.discChapterID) else { return }
     setPlaybackRequestStatus(status: .playing)
+  }
+
+  func selectPart(_ id: String) {
+    guard canControlPlayback, !isSeeking, let item = playbackItem,
+      item.selectedPartID != id, item.parts.contains(where: { $0.id == id })
+    else { return }
+    switchPlayback(.part(id, automatic: false))
   }
 
   func selectDiscTitle(_ id: Int) {
@@ -625,11 +656,16 @@ final class MediaSession {
   /// 改播另一集或另一个版本（Swiftfin 的 `playNewItem`）。取代仍在进行的播完查询。
   func playNewItem(intent: PlaybackIntent) {
     guard state != .stopped, let itemID = intent.item.id else { return }
+    switchPlayback(.item(
+      itemID, sourceID: intent.configuration.mediaSourceID,
+      position: intent.configuration.startSeconds?.seconds ?? 0, episode: intent.item.queuedEpisode))
+  }
+
+  private func switchPlayback(_ request: PlaybackSwitch) {
     nextLookupTask?.cancel()
     nextLookupTask = nil
     isSwitchingItem = true
-    let start = intent.configuration.startSeconds.map { $0.seconds } ?? 0
-    onSwitchItem(itemID, intent.configuration.mediaSourceID, start, intent.item.queuedEpisode) {
+    onSwitchItem(request) {
       [weak self] result in
       guard let self, !self.isStopped else { return }
       let message: String?
@@ -637,7 +673,9 @@ final class MediaSession {
       case .switched:
         self.itemDidChange()
         return
-      case .failed(let reason): message = reason
+      case .failed(let reason):
+        if request.isPart { return self.finish(notice: reason) }
+        message = reason
       case .discarded: message = nil
       }
       self.isSwitchingItem = false
@@ -788,6 +826,7 @@ final class MediaPlayerItem {
   ) {
     self.baseItem = baseItem
     mediaSource = PlaybackMediaSourceInfo(source: source)
+    versionID = source.id
     self.player = player
     serverChapters = source.chapters
     let placeholderSymbol: String
@@ -801,6 +840,14 @@ final class MediaPlayerItem {
     configuration.startSeconds = .milliseconds(Int64(startSeconds * 1000))
     configuration.selectMediaSource(id: source.id)
     self.configuration = configuration
+  }
+
+  fileprivate(set) var parts: [PlaybackPart] = []
+  fileprivate(set) var versionID: String?
+  fileprivate var activePartID: String?
+  var selectedPartID: String? {
+    guard parts.count > 1 else { return nil }
+    return activePartID == baseItem.id ? parts.first?.id : activePartID
   }
 
   var discTitles: [PlayerDiscTitle] { player.discTitles }

@@ -250,12 +250,12 @@ final class EpisodePlaybackModelTests: XCTestCase {
       ]),
       index("b", [ServerMediaItem(id: "b2", kind: .episode, runtimeSeconds: 1500, externalIDs: ["tmdb": "2"])]),
     ]
-    XCTAssertEqual(EpisodeAvailability.serverRuntimeSeconds(episode(1), lookups: lookups), 1450)
+    XCTAssertEqual(EpisodeAvailability.serverFile(episode(1), lookups: lookups)?.item.watchState.duration, 1450)
     XCTAssertNil(
-      EpisodeAvailability.serverRuntimeSeconds(episode(2), lookups: lookups),
+      EpisodeAvailability.serverFile(episode(2), lookups: lookups)?.item.watchState.duration,
       "和能不能播选同一台：第一台有这一集但没给时长时不拿别台的")
-    XCTAssertNil(EpisodeAvailability.serverRuntimeSeconds(episode(3), lookups: lookups), "服务器上没有这一集")
-    XCTAssertNil(EpisodeAvailability.serverRuntimeSeconds(episode(nil), lookups: lookups))
+    XCTAssertNil(EpisodeAvailability.serverFile(episode(3), lookups: lookups)?.item.watchState.duration, "服务器上没有这一集")
+    XCTAssertNil(EpisodeAvailability.serverFile(episode(nil), lookups: lookups)?.item.watchState.duration)
   }
 
   func testWatchProgressComesFromTheFileThatWouldPlay() {
@@ -268,9 +268,9 @@ final class EpisodePlaybackModelTests: XCTestCase {
         ServerMediaItem(id: "b2", kind: .episode, runtimeSeconds: 2400, resumePositionSeconds: 1200, externalIDs: ["tmdb": "2"])
       ]),
     ]
-    XCTAssertEqual(EpisodeAvailability.watchProgress(episode(1), lookups: lookups), 0.25)
-    XCTAssertNil(EpisodeAvailability.watchProgress(episode(2), lookups: lookups), "和能不能播选同一台：第一台的这份没看过")
-    XCTAssertNil(EpisodeAvailability.watchProgress(episode(3), lookups: lookups), "服务器上没有这一集")
+    XCTAssertEqual(EpisodeAvailability.serverFile(episode(1), lookups: lookups)?.item.watchState.fraction, 0.25)
+    XCTAssertNil(EpisodeAvailability.serverFile(episode(2), lookups: lookups)?.item.watchState.fraction, "和能不能播选同一台：第一台的这份没看过")
+    XCTAssertNil(EpisodeAvailability.serverFile(episode(3), lookups: lookups)?.item.watchState.fraction, "服务器上没有这一集")
   }
 
   func testServerRuntimeOnlyFillsWhenTMDBHasNone() {

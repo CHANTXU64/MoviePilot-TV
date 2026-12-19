@@ -16,6 +16,8 @@ protocol MediaServerConnection: Sendable {
 
   /// 条目不在这台服务器上时返回 nil。
   func item(id: String, timeout: TimeInterval?) async throws -> ServerMediaItem?
+  /// 该版本除第一段外的分段，按播放顺序返回。
+  func additionalParts(itemID: String) async throws -> [PlaybackPart]
   /// 一次读多个条目，不在这台服务器上的不返回。
   func items(ids: [String]) async throws -> [ServerMediaItem]
   /// 按外部编号搜索的候选条目，调用方须再用 `LibraryItemExpectation.accepts` 核对。没有能搜的编号时返回空。
@@ -84,6 +86,8 @@ nonisolated struct StreamCapabilities: OptionSet, Equatable, Sendable {
 }
 
 extension MediaServerConnection {
+  func additionalParts(itemID: String) async throws -> [PlaybackPart] { [] }
+
   /// 不需要版本列表时的简写：起播、查找条目只读编号和展示信息。
   func items(matching expected: LibraryItemExpectation) async throws -> [ServerMediaItem] {
     try await items(matching: expected, includingMediaSources: false)

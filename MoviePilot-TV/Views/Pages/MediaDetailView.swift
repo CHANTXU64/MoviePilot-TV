@@ -730,7 +730,7 @@ struct MediaDetailView: View {
     Self.heroPlayLabel(
       isReady: viewModel.isPlayLabelReady,
       seriesAction: viewModel.seriesPlayAction,
-      movieProgress: viewModel.movieProgress
+      movieProgress: viewModel.movieProgress, resumesMovie: viewModel.movieWatchState?.resumes == true
     )
   }
 
@@ -1568,13 +1568,15 @@ struct MediaDetailView: View {
   }
 
   /// 头部「播放」按钮的文字和进度条；进度第一次读完前为 nil，按钮只有播放图标。
-  static func heroPlayLabel(isReady: Bool, seriesAction: SeriesPlayAction?, movieProgress: Double?) -> HeroPlayLabel? {
+  static func heroPlayLabel(
+    isReady: Bool, seriesAction: SeriesPlayAction?, movieProgress: Double?, resumesMovie: Bool = false
+  ) -> HeroPlayLabel? {
     guard isReady else { return nil }
     if let seriesAction {
       return HeroPlayLabel(
         title: seriesAction.title, progress: seriesAction.progress, accessibilityLabel: seriesAction.accessibilityLabel)
     }
-    if let movieProgress {
+    if resumesMovie || movieProgress != nil {
       return HeroPlayLabel(title: "继续播放", progress: movieProgress, accessibilityLabel: "继续播放")
     }
     return HeroPlayLabel(title: "播放", accessibilityLabel: "播放")

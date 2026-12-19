@@ -88,10 +88,8 @@ struct PlaybackPresentationModifier: ViewModifier {
         InAppPlaybackScreen(
           session: session,
           onExit: { notice in coordinator.endSession(session, notice: notice) },
-          onSwitchItem: { itemID, sourceID, position, episode, completion in
-            coordinator.switchItem(
-              to: itemID, mediaSourceID: sourceID, startPosition: position, episode: episode, in: session,
-              completion: completion)
+          onSwitchItem: { request, completion in
+            coordinator.switchItem(request, in: session, completion: completion)
           }
         )
         .onAppear { presented.session = session }
