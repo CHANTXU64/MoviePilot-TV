@@ -8,7 +8,12 @@ final class PlaybackScope {
   /// 创建时所属实例的快照。同一个客户端对象后来被装成新实例时，旧作用域也不能复活。
   private let snapshot: APIServiceSessionSnapshot
 
-  init(apiService: APIService) {
+  let partCache: CoalescingCache<PlaybackPartsKey, [PlaybackPart]>
+
+  init(apiService: APIService, now: @escaping () -> Date = Date.init) {
+    partCache = CoalescingCache(
+      ttl: EpisodeResolver.episodeIndexTTL, capacity: 128, renewsTTLOnAccess: false,
+      cancelsAbandonedLoads: true, ttlForValue: { $0.isEmpty ? nil : EpisodeResolver.episodeIndexTTL }, now: now)
     owningService = apiService
     snapshot = apiService.sessionSnapshot()
   }
@@ -98,7 +103,7 @@ final class PlaybackServerPool {
     apiService: APIService, mediaServerSession: URLSession = MediaServerHTTP.sharedSession,
     now: @escaping () -> Date = Date.init
   ) {
-    scope = PlaybackScope(apiService: apiService)
+    scope = PlaybackScope(apiService: apiService, now: now)
     self.mediaServerSession = mediaServerSession
     connections = CoalescingCache(
       ttl: Self.connectionTTL, capacity: 8, renewsTTLOnAccess: false, now: now)
@@ -107,6 +112,7 @@ final class PlaybackServerPool {
   /// 只清目标和连接缓存。作用域是否仍可用由所属 `APIService` 的实例有效性决定：
   /// 会话拆除时先 `APIService.invalidate()` 再调这里，单独调用本方法不会作废作用域。
   func tearDown() {
+    scope.partCache.invalidateAll()
     targets.removeAll()
     currentCatalog = nil
     connections.invalidateAll()

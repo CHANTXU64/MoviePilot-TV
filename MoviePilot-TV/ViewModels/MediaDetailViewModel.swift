@@ -106,8 +106,9 @@ class MediaDetailViewModel: ObservableObject {
   /// 剧的「继续播放」：按服务器上的观看记录从接着看的那一集开始（见 `PlaybackEpisodeProgress`）。
   /// nil 时详情页显示普通的「播放」（`inAppPlaybackTarget`）。
   @Published private(set) var seriesPlayAction: SeriesPlayAction?
-  /// 电影看到了哪里（0…1）：有值时「播放」按钮显示已播放进度条和「继续播放」。
-  @Published private(set) var movieProgress: Double?
+  /// 电影观看记录决定是否显示「继续播放」。分段时长不全时只显示文字。
+  @Published private(set) var movieWatchState: PlaybackWatchState?
+  var movieProgress: Double? { movieWatchState?.fraction }
   /// 这个播放目标的观看进度第一次读完（读到或读不到都算）。读完前「播放」按钮只有图标：
   /// 进度、集号读完一次写上，不先写「播放」再改成集号、再补进度条。播完后重读不清它，按钮照常显示上次的。
   @Published private(set) var isPlayLabelReady = false
@@ -468,7 +469,7 @@ class MediaDetailViewModel: ObservableObject {
       inAppPlaybackTarget = nil
       showsPlayButtonPlaceholder = false
       seriesPlayAction = nil
-      movieProgress = nil
+      movieWatchState = nil
       isPlayLabelReady = false
       episodeRowHint = nil
     }
@@ -2343,10 +2344,10 @@ class MediaDetailViewModel: ObservableObject {
 
   private func loadMovieProgress(_ target: PlaybackTarget) async {
     let snapshot = apiService.sessionSnapshot()
-    let progress = await apiService.sessionScope.playbackCoordinator.movieProgress(for: target)
+    let progress = await apiService.sessionScope.playbackCoordinator.movieWatchState(for: target)
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot), inAppPlaybackTarget == target
     else { return }
-    movieProgress = progress
+    movieWatchState = progress
   }
 
   /// 播放结束、进度写回发完后重读（见 `PlaybackCoordinator.watchStateUpdates`）。播的是别的片时不动。
@@ -2843,9 +2844,7 @@ struct SeriesPlayAction: Equatable {
   /// 按钮的样子：有集号时只写集号「第 X 季第 Y 集」，没有时写「继续播放」「播放」；`resumeFile` 是接着看到一半的那份时
   /// 前面加它的已播放进度条。读屏念完整的「继续播放 第 X 季第 Y 集」「播放 第 X 季第 Y 集」。
   static func labeled(_ action: Action, resumeFile: ServerMediaItem?, season: Int?, episode: Int?) -> SeriesPlayAction {
-    let progress = resumeFile.flatMap {
-      PlaybackResumePolicy.progressFraction(positionSeconds: $0.resumePositionSeconds, durationSeconds: $0.runtimeSeconds)
-    }
+    let progress = resumeFile?.watchState.fraction
     let spoken = title(resumes: resumeFile != nil, season: season, episode: episode)
     return SeriesPlayAction(
       title: episodeText(season: season, episode: episode) ?? spoken,

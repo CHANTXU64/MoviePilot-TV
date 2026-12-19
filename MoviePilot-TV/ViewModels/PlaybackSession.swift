@@ -56,6 +56,7 @@ final class PlaybackSession: Identifiable {
   weak var episodeQueue: (any EpisodeQueueProviding)?
 
   private var prepared: PreparedPlayback
+  private(set) var partLoad: Task<Void, Never>?
   /// 本次载入的起播点、确认位置和正片进度保护，见 `MainProgressGuard`。换集、换版时整份换新。
   private var mainProgress: MainProgressGuard
 
@@ -83,9 +84,14 @@ final class PlaybackSession: Identifiable {
   /// 起播时已经确定失败后的去向。首帧出现后，同一版本内的管线重建不重新开启选版。
   private enum VersionPhase {
     case starting(Recovery)
-    case returning
+    /// 后续分段和手动换版失败后的回切，首帧前失败都直接退出。
+    case noFallback
     case playing
     case failed
+
+    static func initial(for playback: PreparedPlayback) -> Self {
+      playback.isAdditionalPart ? .noFallback : .starting(.next(attempted: [playback.stream.source.id]))
+    }
 
     var hasFailed: Bool {
       if case .failed = self { return true }
@@ -136,7 +142,7 @@ final class PlaybackSession: Identifiable {
     self.prepared = prepared
     mainProgress = .firstLoad(prepared, at: startPosition)
     self.reporter = reporter
-    versionPhase = .starting(.next(attempted: [prepared.stream.source.id]))
+    versionPhase = .initial(for: prepared)
     settingsObservation = scope.apiService?.accountData.changes(for: [.trackSettings])
       .sink { [weak self] _ in
         MainActor.assumeIsolated { self?.adoptStoredTextStyle() }
@@ -158,7 +164,7 @@ final class PlaybackSession: Identifiable {
   var item: ServerMediaItem { prepared.item }
   var episode: QueuedEpisode? { prepared.episode }
   var mediaSource: ServerMediaSource { prepared.stream.source }
-  var mediaSources: [ServerMediaSource] { prepared.stream.sources }
+  var mediaSources: [ServerMediaSource] { prepared.versionSources }
   var startSeconds: Double { mainProgress.start }
 
   func makePlayer() -> AetherPlayer {
@@ -200,7 +206,7 @@ final class PlaybackSession: Identifiable {
   }
 
   /// 起播当前条目：播放界面出现时，以及换条目后各调用一次。
-  func start() {
+  func start(onParts: @escaping ([PlaybackPart]) -> Void = { _ in }) {
     guard !isStopped, !isItemLoaded, scope.canContinue else { return }
     let player = makePlayer()
     if playerObservation == nil { observe(player) }
@@ -214,6 +220,26 @@ final class PlaybackSession: Identifiable {
       selection: trackSelection(forMainTitle: true))
     guard !isStopped else { return }
     itemDidLoad()
+    if prepared.needsParts {
+      let original = prepared
+      partLoad = Task { [weak self, scope] in
+        let resolved = try? await scope.includingParts(
+          original.item, on: original.connection, versionItemID: original.versionSource.itemID)
+        guard let self, !Task.isCancelled else { return }
+        self.partLoad = nil
+        guard let resolved, scope.canContinue else { return }
+        self.prepared.item = resolved
+        onParts(resolved.parts)
+      }
+    } else {
+      onParts(item.parts)
+    }
+  }
+
+  /// 末段正常结束时，上一段的停止写回可能还在队列里。使用本次交接时保存的位置。
+  var canAdvanceAfterLastPart: Bool {
+    guard let index = prepared.currentPartIndex else { return true }
+    return item.parts[..<index].allSatisfy(\.completed) && watchProgress(at: currentSeconds).completed
   }
 
   /// 设置页存当前账号的默认样式，播放器里切换只记这一部片（剧集记整部剧），不改账号默认。
@@ -316,28 +342,40 @@ final class PlaybackSession: Identifiable {
   /// 当前条目已交给播放器：上报开始，之后的暂停、进度和停止也要上报。
   private func itemDidLoad() {
     isItemLoaded = true
-    mainProgress.holdResumePoint()
+    // 接段从头播，确认观看前仍保留目标段的旧位置（包括不足续播门槛的位置）。
+    if let index = prepared.currentPartIndex, !item.parts[index].completed {
+      mainProgress.holdResumePoint(item.parts[index].position)
+    } else {
+      mainProgress.holdResumePoint()
+    }
     report(.start, isPaused: false, position: mainProgress.start)
   }
 
   /// 测试用：不启动播放器，直接进入条目已交给播放器之后的上报流程。
   func itemDidLoadForTesting() { itemDidLoad() }
 
-  /// 协调器接受的换集或手动换版。交接前冻结旧版本的位置，只有同条目才允许回切。
-  func replaceItem(with next: PreparedPlayback, startPosition: Double, startup: PlaybackStartup) {
+  /// 换版沿用同一文件的观看位置。换集或切段各自起播，切段还要把上一段的新进度留在列表里。
+  func replaceItem(
+    with next: PreparedPlayback, startPosition: Double, startup: PlaybackStartup, switchingPart: Bool = false
+  ) {
     guard !isStopped else { return }
     fallbackTask?.cancel()
     fallbackTask = nil
-    let sameItem = next.item.id == item.id && next.connection.serverName == connection.serverName
-      && next.connection.userID == userID
-    let recovery: Recovery = sameItem && isItemLoaded && !versionPhase.hasFailed
-      ? .previous(sourceID: mediaSource.id, name: mediaSource.name, position: currentSeconds)
-      : .next(attempted: [next.stream.source.id])
+    let sameItem = !next.isAdditionalPart && !prepared.isAdditionalPart && next.item.id == item.id
+      && next.connection.serverName == connection.serverName && next.connection.userID == userID
+    let phase: VersionPhase = sameItem && isItemLoaded && !versionPhase.hasFailed
+      ? .starting(.previous(sourceID: mediaSource.id, name: mediaSource.name, position: currentSeconds))
+      : .initial(for: next)
     let held = sameItem ? mainProgress.held : nil
     let ended = endCurrentItem()
-    let progress = MainProgressGuard.carryOver(
-      to: next, position: held?.positionSeconds ?? startPosition, holding: sameItem ? (held ?? ended) : nil)
-    install(next, progress: progress, phase: .starting(recovery), startup: startup)
+    var next = next
+    if switchingPart, let index = prepared.currentPartIndex, let ended {
+      next.item.parts[index].record(ended)
+    }
+    let progress: MainProgressGuard = switchingPart || next.isAdditionalPart
+      ? .firstLoad(next, at: startPosition)
+      : .carryOver(to: next, position: held?.positionSeconds ?? startPosition, holding: sameItem ? (held ?? ended) : nil)
+    install(next, progress: progress, phase: phase, startup: startup)
   }
 
   /// 上一条目已停止上报。播放器原位交接，下一次 start() 才把新载荷交给引擎。
@@ -382,6 +420,8 @@ final class PlaybackSession: Identifiable {
 
   @discardableResult
   private func endCurrentItem() -> WatchProgress? {
+    partLoad?.cancel()
+    partLoad = nil
     guard isItemLoaded else { return nil }
     isItemLoaded = false
     guard !mainProgress.isExtraVersion else { return nil }
@@ -399,14 +439,15 @@ final class PlaybackSession: Identifiable {
     else { return }
     let stream = prepared.stream
     let connection = prepared.connection
-    reporter.enqueue(.saveProgress, for: reportedItem) {
+    reporter.enqueue(.saveProgress, for: reportedItem) { [scope, key = prepared.additionalPartKey] in
       await connection.saveProgress(stream, progress: progress)
+      scope.invalidateParts(afterWriting: key)
     }
   }
 
   private var reportedItem: PlaybackReporter.Item {
     PlaybackReporter.Item(
-      server: prepared.connection.reportingServer, userID: prepared.connection.userID, itemID: prepared.item.id)
+      server: prepared.connection.reportingServer, userID: prepared.connection.userID, itemID: prepared.stream.item.id)
   }
 
   /// 停在 `position` 时要写回的观看进度：正片进度保护期间写回保留的那份，否则按当前版本计算
@@ -422,7 +463,7 @@ final class PlaybackSession: Identifiable {
     // 从服务端记录的片尾位置续播时，按通常的 90% 判定，避免一打开就清掉续播点。
     let hasReachedCredits = completion.map { mainProgress.start < $0 && position >= $0 } ?? false
     return WatchProgress(
-      itemID: prepared.item.id,
+      itemID: prepared.stream.item.id,
       completed: hasReachedCredits || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration),
       positionSeconds: position, durationSeconds: duration,
       playedAt: Date())
@@ -447,7 +488,7 @@ final class PlaybackSession: Identifiable {
     }
     // 沿用当前载入代际的首个正片位置确认。请求受理、轨道就绪、首帧前退出都不产生版本记忆。
     if mainProgress.confirmed == nil, case .manual(let id) = prepared.stream.versionPreference,
-      id == mediaSource.id, !isPlayingExtra {
+      id == prepared.versionSource.id, !isPlayingExtra {
       versionStore.remember(
         id, for: currentFile, series: item.kind == .episode ? mainTrackIdentity : nil, in: mediaSources)
     }
@@ -484,7 +525,7 @@ final class PlaybackSession: Identifiable {
       let beforeFirstFrame = player?.firstFrameAt == nil
       let recovery = PlaybackFailureMessage.firstFrameRecovery(for: failure)
       if isItemLoaded {
-        if recovery == .retryAudio, retryAudioAfterNoOutput() { return }
+        if !prepared.isAdditionalPart, recovery == .retryAudio, retryAudioAfterNoOutput() { return }
         if beforeFirstFrame, recoverVersion(after: failure, recovery: recovery) { return }
       }
       let message = PlaybackFailureMessage.message(
@@ -603,7 +644,7 @@ final class PlaybackSession: Identifiable {
     let action: Recovery
     switch versionPhase {
     case .starting(let pending): action = pending
-    case .returning:
+    case .noFallback:
       versionPhase = .failed
       return false
     case .playing, .failed: return false
@@ -666,7 +707,7 @@ final class PlaybackSession: Identifiable {
       progress = .retry(next, holding: mainProgress.held)
       notice = PlaybackFailureMessage.versionSwitched(to: stream.source.name)
     case .previous(_, let name, let position):
-      phase = .returning
+      phase = .noFallback
       progress = .carryOver(to: next, position: mainProgress.held?.positionSeconds ?? position, holding: mainProgress.held)
       notice = PlaybackFailureMessage.versionSwitchedBack(from: mediaSource.name, to: name)
     }
@@ -717,8 +758,9 @@ final class PlaybackSession: Identifiable {
     let caps = ending.stream.capabilities
     guard caps.contains(.reportsSession) || (ending.progress != nil && caps.contains(.writesProgress)) else { return }
     let connection = prepared.connection
-    reporter.enqueue(.finish, for: reportedItem) {
+    reporter.enqueue(.finish, for: reportedItem) { [scope, key = prepared.additionalPartKey] in
       await connection.finish(ending)
+      scope.invalidateParts(afterWriting: key)
     }
   }
 }
@@ -769,8 +811,8 @@ extension PlaybackSession {
     private var checkedDuration: Double?
 
     private init(_ playback: PreparedPlayback, intent: StartIntent, start: Double, held: WatchProgress?) {
-      itemID = playback.item.id
-      isExtraVersion = playback.stream.isExtra
+      itemID = playback.stream.item.id
+      isExtraVersion = playback.isExtraVersion
       self.intent = intent
       self.start = isExtraVersion ? 0 : start
       self.held = held
@@ -779,15 +821,15 @@ extension PlaybackSession {
     /// 首次进入播放器，沿用协调器按条目信息算出的起播点。
     static func firstLoad(_ playback: PreparedPlayback, at position: Double) -> Self {
       Self(playback, intent: .resume, start: position,
-        held: playback.stream.isExtra ? resumePoint(playback.item.id, position) : nil)
+        held: playback.isExtraVersion ? resumePoint(playback.stream.item.id, position) : nil)
     }
 
     /// 换源重试仍是同一次起播。条目片长可能属于刚失败的版本，只信目标自己的片长和稍后的引擎实测。
     static func retry(_ playback: PreparedPlayback, holding held: WatchProgress?) -> Self {
-      let original = playback.item.resumePositionSeconds
+      let original = playback.stream.item.resumePositionSeconds
       let start = PlaybackResumePolicy.resumePosition(
         positionSeconds: original, durationSeconds: playback.stream.source.runtimeSeconds) ?? 0
-      return Self(playback, intent: .resume, start: start, held: held ?? resumePoint(playback.item.id, original))
+      return Self(playback, intent: .resume, start: start, held: held ?? resumePoint(playback.stream.item.id, original))
     }
 
     /// 播放中换版或回切沿用观看位置，换集由调用者指定位置。
@@ -828,9 +870,10 @@ extension PlaybackSession {
 
     /// 条目交给播放器：本次载入采用位置前，退出和退后台都写回起播时的续播点。同一版本正常续播和换版到更短的片源，
     /// 都不能拿当前版本的时长去判「看完」；引擎读到片长、更新回调还在主队列时退后台的窗口也由它兜住。
-    mutating func holdResumePoint() {
-      guard start > 0, held == nil else { return }
-      held = Self.resumePoint(itemID, start)
+    mutating func holdResumePoint(_ saved: Double? = nil) {
+      let position = saved ?? start
+      guard position > 0, held == nil else { return }
+      held = Self.resumePoint(itemID, position)
     }
 
     /// 采用一个正片位置。正片版本由此放开保留进度，起播点核对也到此结束。

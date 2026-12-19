@@ -25,7 +25,7 @@ enum PlaybackPreparation {
     if requested.kind == .series, target.requiresFile {
       throw PlaybackError.notFound
     }
-    let item = try await scope.run { try await playableItem(requested, on: connection) }
+    let item = try await scope.run { try await playableItem(requested, on: connection, scope: scope) }
     async let lookup = details(
       for: item, on: connection, media: media, scope: scope, target: target, server: server, prewarm: prewarm)
     let versions = try await connection.playbackVersions(for: item)
@@ -95,8 +95,7 @@ enum PlaybackPreparation {
     _ requested: ServerMediaItem, on connection: any MediaServerConnection, scope: PlaybackScope,
     preferredSourceID: String? = nil, episode: QueuedEpisode? = nil
   ) async throws -> PreparedPlayback {
-    let item = try await playableItem(requested, on: connection)
-    try scope.check()
+    let item = try await scope.run { try await playableItem(requested, on: connection, scope: scope) }
     let versions = try await connection.playbackVersions(for: item)
     let stream = try await selectStream(
       from: versions, item: item, server: connection.serverName, scope: scope,
@@ -123,19 +122,61 @@ enum PlaybackPreparation {
 
   /// 电影、单集直接播；整部剧接着看到的那一集播（不带集列表上下文，没有上一集、下一集）。
   static func playableItem(
-    _ requested: ServerMediaItem, on connection: any MediaServerConnection
+    _ requested: ServerMediaItem, on connection: any MediaServerConnection, scope: PlaybackScope
   ) async throws -> ServerMediaItem {
     switch requested.kind {
     case .movie, .episode:
       return requested
     case .series:
       // 接着服务器上的观看记录播（见 `PlaybackEpisodeProgress.upNext`）；没看过或已看完时从第一集。
-      let episodes = try await connection.episodes(seriesID: requested.id)
+      let episodes = try await scope.includingParts(connection.episodes(seriesID: requested.id), on: connection)
       guard let first = PlaybackEpisodeProgress.upNext(in: episodes)?.episode ?? PlaybackEpisodeOrder.firstEpisode(in: episodes)
       else { throw PlaybackError.noEpisodes }
       return first
     case .other:
       throw PlaybackError.unsupportedItemType
+    }
+  }
+}
+
+/// 切换目标来自已展示的菜单或剧集队列。分段只认当前版本列表，不走换集的候选文件回退。
+enum PlaybackSwitch {
+  case item(String, sourceID: String?, position: Double, episode: QueuedEpisode?)
+  case part(String, automatic: Bool)
+
+  var isPart: Bool {
+    if case .part = self { return true }
+    return false
+  }
+
+  func prepare(from original: PreparedPlayback, scope: PlaybackScope, resolver: EpisodeResolver) async throws
+    -> (PreparedPlayback, Double)
+  {
+    switch self {
+    case .part(let id, let automatic):
+      let next = try await original.switchingPart(to: id, in: scope)
+      return (next, automatic ? 0 : next.resumePosition ?? 0)
+    case .item(let id, let sourceID, let position, let episode):
+      let connection = original.connection
+      let queued = episode.flatMap { requested in
+        original.episode.map {
+          QueuedEpisode(context: $0.context, episode: requested.episode, seasonEpisodes: requested.seasonEpisodes)
+        }
+      }
+      let prepared: PreparedPlayback
+      if let queued, sourceID == nil {
+        prepared = try await resolver.prepareSwitchedEpisode(id, queued, on: connection)
+      } else {
+        guard let item = try await connection.item(id: id, timeout: nil) else { throw PlaybackError.notFound }
+        prepared = try await PlaybackPreparation.prepare(
+          item, on: connection, scope: scope, preferredSourceID: sourceID, episode: queued)
+      }
+      // 在后续段换版本时不能把本段的时间直接当成新版本第一段的位置。
+      if prepared.item.hasMultipleParts, sourceID == nil || original.isAdditionalPart {
+        let next = try await prepared.resumingParts(in: scope)
+        return (next, next.resumePosition ?? 0)
+      }
+      return (prepared, position)
     }
   }
 }

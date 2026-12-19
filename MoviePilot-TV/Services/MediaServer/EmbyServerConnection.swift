@@ -72,6 +72,12 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       .serverItem(image: imageURL)
   }
 
+  func additionalParts(itemID: String) async throws -> [PlaybackPart] {
+    try await perform(.readItem) {
+      try await client.additionalParts(itemID: itemID, userID: userID)
+    }.map { PlaybackPart($0.serverItem()) }
+  }
+
   func items(ids: [String]) async throws -> [ServerMediaItem] {
     guard !ids.isEmpty else { return [] }
     return try await perform(.readItem) {

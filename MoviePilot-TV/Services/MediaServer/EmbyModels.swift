@@ -58,6 +58,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
   let id: String
   let name: String?
   let type: String?
+  let partCount: Int?
   let runTimeTicks: Int64?
   /// 正片时长。明确属于花絮的条目时长不能用来计算续播点，即使正片尚未探测。
   private let playbackRuntimeTicks: Int64?
@@ -93,6 +94,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     case type = "Type"
     case runTimeTicks = "RunTimeTicks"
     case mediaSources = "MediaSources"
+    case partCount = "PartCount"
     case userData = "UserData"
     case indexNumber = "IndexNumber"
     case indexNumberEnd = "IndexNumberEnd"
@@ -116,6 +118,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     id = try container.decode(String.self, forKey: .id)
     name = try? container.decodeIfPresent(String.self, forKey: .name)
     type = try? container.decodeIfPresent(String.self, forKey: .type)
+    partCount = try? container.decodeIfPresent(Int.self, forKey: .partCount)
     runTimeTicks = try? container.decodeIfPresent(Int64.self, forKey: .runTimeTicks)
     if let ticks = runTimeTicks, ticks > 0,
       let sources = try? LossyDecodable<EmbyMediaSource>.decodeArray(in: container, forKey: .mediaSources) {
@@ -174,7 +177,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     case nil: kind = defaultKind
     default: kind = .other
     }
-    return ServerMediaItem(
+    var item = ServerMediaItem(
       id: id,
       kind: kind,
       name: name,
@@ -196,6 +199,8 @@ nonisolated struct EmbyItem: Decodable, Sendable {
       officialRating: officialRating,
       posterURL: posterURL(kind: kind, image: image),
       thumbnailURL: thumbnailURL(kind: kind, image: image))
+    item.partCount = partCount
+    return item
   }
 
   /// 竖版海报：单集用所属剧的主图，其他用自己的主图。
@@ -480,7 +485,8 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     let video = mediaStreams.first { $0.streamType == "video" }
     let label = versionLabel
     return ServerMediaSource(
-      id: id, name: versionName(label: label, video: video), container: container, unsupportedReason: unsupported,
+      id: id, itemID: trimmedNonEmpty([itemID]), name: versionName(label: label, video: video),
+      container: container, unsupportedReason: unsupported,
       isRemote: isRemote,
       supportsDirectPlay: supportsDirectPlay,
       runtimeSeconds: runTimeTicks.map(EmbyTicks.seconds),
