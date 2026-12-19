@@ -83,7 +83,8 @@
 | 场景 | 命令 |
 | --- | --- |
 | 日常修改、提交（commit） | `python3 scripts/test-tvos.py`（单版本 Debug 构建，不跑测试）；需要定向回归时加 `--only-testing <用例或套件>` |
-| 用户明确说 Push | `python3 scripts/test-tvos.py --full --runtime 27.2`（单版本全套，与 CI 相同） |
+| `develop` 线：在 `develop` 上、从 `develop` 拉出的分支、目标是 `develop` 的 PR，以及它们的后续修复 | Commit、Push、开 PR 都只跑上一行的单版本构建，按需加 `--only-testing`；不跑 `--full`，即使改动涉及渲染、布局、调度、播放或系统版本门禁也不跑三版本矩阵，覆盖下面几行 |
+| 用户明确说 Push（`develop` 线之外） | `python3 scripts/test-tvos.py --full --runtime 27.2`（单版本全套，与 CI 相同） |
 | 同一分支后续 Push，没改 Top Shelf（`TopShelfShared/`、`MoviePilot-TV-TopShelf/`、`TopShelf*`） | 上一条加 `--skip-top-shelf`；只登记兼容版本的分支第一次 Push 也可以用 |
 | 改动涉及渲染、布局、调度、播放或系统版本门禁 | `python3 scripts/test-tvos.py --full`（tvOS 18.5、26.5、最新 27.x 三版本矩阵，不接受 `--skip-top-shelf`） |
 | 发版只改版本信息 | 见 `.agents/prompts/release.md`「验证」 |
@@ -105,7 +106,7 @@
 
 1. 按上表选择验证范围。用户查看效果期间优先保证日常 Xcode 可用，不占用它的构建目录。
 2. 文档或 Prompt 修改，有可用的轻量检查就跑；没有就说明“文档-only 变更，无可运行测试”。
-3. 单版本构建或定向测试失败时不提交；完整验收失败时不 Push。用户明确要求保留失败状态时，在提交说明里写清失败命令和原因。
+3. 单版本构建或定向测试失败时不提交，`develop` 线上也不 Push；完整验收失败时不 Push。用户明确要求保留失败状态时，在提交说明里写清失败命令和原因。
 4. Commit 与 Push 前，在最终回复或提交说明里列出实际运行过的命令和结果。
 
 ### 2. 非真实开发环境（无 Xcode、只读代码平台、GitHub API、网页编辑器、Linux 容器等）
