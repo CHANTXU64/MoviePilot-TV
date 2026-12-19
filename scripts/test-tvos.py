@@ -5,7 +5,8 @@ The offline matrix runs tvOS 18.5, 26.5, and the latest 27.x one version at a ti
 Two versions building and testing at once starve the CPU/GPU: offscreen subtitle rendering
 (ImageRenderer) draws blank or drifts, yield-based scheduling tests race, and a simulator can
 fail to launch. Serial keeps the matrix reproducible; pass --parallel to trade that for speed.
-Each version keeps its own DerivedData so the builds do not share build.db.
+Each version keeps its own DerivedData so the builds do not share build.db, and within a version
+the Debug build and the Testing stages use separate DerivedData (see run_on_simulator).
 XCTest inside one version stays serial. Real-backend runs stay one version at a time.
 """
 
@@ -410,7 +411,7 @@ def result_path_for(args, runtime, count):
 
 def run_serial(args, selections):
     # 多版本矩阵与并行一致：依赖解析放在建任何模拟器之前，解析失败就不浪费设备；各版本共用同一份源码包。
-    # 单版本仍按原样在该版本目录里解析，保持各阶段共用一个 derivedDataPath。
+    # 单版本仍在该版本目录的 SourcePackages 里解析，Debug 与 Testing 两个构建目录共用这份源码包。
     packages_dir = None
     if args.full and not args.skip_build and len(selections) > 1:
         packages_dir = Path(args.derived_data_path) / "SourcePackages"
@@ -517,19 +518,26 @@ def run_on_simulator(args, runtime, device, result_path, derived_path, packages_
         ], capture=True, gate=gate).strip()
         simulator = str(uuid.UUID(created_device)).upper()
         emit(f"{prefix}专用测试模拟器：{device['name']} / tvOS {runtime['version']} / {simulator}")
-        common = [
+        base = [
             "-project", "MoviePilot-TV.xcodeproj", "-scheme", "MoviePilot-TV",
             "-destination", f"platform=tvOS Simulator,id={simulator}",
             "CODE_SIGNING_ALLOWED=YES", "CODE_SIGN_IDENTITY=-", "-skipPackagePluginValidation",
-            "-derivedDataPath", str(derived_path),
-            *package_flags(packages_dir),
         ]
+        common = [*base, "-derivedDataPath", str(derived_path), *package_flags(packages_dir)]
+        # The Debug build gets its own DerivedData. Sharing one with the Testing build makes each
+        # configuration invalidate the other's package modules: after any Debug build the next
+        # build-for-testing recompiled all of AetherEngine (~135 s on an M1 Pro) instead of ~5 s.
+        # Package checkouts stay shared, so the Debug directory does not clone them again.
+        debug_derived = derived_path.with_name(derived_path.name + "-debug")
+        debug = [*base, "-derivedDataPath", str(debug_derived), *(
+            package_flags(packages_dir) if packages_dir is not None
+            else ["-clonedSourcePackagesDirPath", str(derived_path / "SourcePackages")])]
         if args.full and not args.skip_build:
             if packages_dir is None:
-                run(["xcodebuild", "-resolvePackageDependencies", *common], gate=gate, prefix=prefix)
-            run(["xcodebuild", "build", "-configuration", "Debug", *common], gate=gate, prefix=prefix)
+                run(["xcodebuild", "-resolvePackageDependencies", *debug], gate=gate, prefix=prefix)
+            run(["xcodebuild", "build", "-configuration", "Debug", *debug], gate=gate, prefix=prefix)
         elif not args.full and not args.only_testing:
-            run(["xcodebuild", "build", "-configuration", "Debug", *common], gate=gate, prefix=prefix)
+            run(["xcodebuild", "build", "-configuration", "Debug", *debug], gate=gate, prefix=prefix)
             return
         run(["xcodebuild", "build-for-testing", "-configuration", "Testing", *common], gate=gate, prefix=prefix)
         # Without the two serial flags XCTest may clone the simulator ("Clone N of Apple TV") and run

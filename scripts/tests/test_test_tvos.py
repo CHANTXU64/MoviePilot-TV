@@ -241,6 +241,10 @@ class TestTVOSRunnerTests(unittest.TestCase):
         # The default cache lives in the checkout, so it goes away with the clone and macOS does not expire it.
         cache = self.root / ".test-tvos-cache"
         self.assertTrue(derived.is_relative_to(cache.resolve()))
+        # The Debug build stays out of the Testing DerivedData but reuses its package checkouts.
+        self.assertEqual(derived.name, "tvos-28.0-debug")
+        self.assertEqual(builds[0][builds[0].index("-clonedSourcePackagesDirPath") + 1],
+                         str(derived.parent / "tvos-28.0" / "SourcePackages"))
         excluded = subprocess.run(["xattr", "-p", "com.apple.metadata:com_apple_backup_excludeItem", str(cache)],
                                   capture_output=True, text=True)
         self.assertEqual(excluded.returncode, 0, "the rebuildable cache is kept out of Time Machine backups")
@@ -256,6 +260,9 @@ class TestTVOSRunnerTests(unittest.TestCase):
         self.assertEqual([args[0] for args in builds], ["build-for-testing", "test-without-building"])
         self.assertIn("-only-testing:MoviePilot-TV-Tests/TestIsolationTests", builds[1])
         self.assertTrue(all("Testing" in args for args in builds))
+        # Testing keeps the plain per-version directory, whose SourcePackages the Debug build points at.
+        self.assertTrue(all(Path(args[args.index("-derivedDataPath") + 1]).name == "tvos-28.0" for args in builds))
+        self.assertTrue(all("-clonedSourcePackagesDirPath" not in args for args in builds))
         self.assert_owned_cleanup()
 
     def top_shelf_test_classes(self):
@@ -376,14 +383,24 @@ class TestTVOSRunnerTests(unittest.TestCase):
         self.assertIn("无法清理本次测试模拟器", result.stderr)
         self.assert_cleanup_pairs()
 
-    def test_custom_derived_data_is_shared_by_stages_and_lock_is_released(self):
+    def test_custom_derived_data_splits_debug_from_testing_and_lock_is_released(self):
         derived = self.root / "build-cache"
         for mode in ("build_failure", "success"):
             result = self.run_script(mode, "--derived-data-path", str(derived))
             self.assertEqual(result.returncode, 65 if mode == "build_failure" else 0, result.stderr)
         builds = [call["args"] for call in self.calls() if call["tool"] == "xcodebuild"]
-        version_derived = str((derived / "tvos-27.0").resolve())
-        self.assertTrue(all(args[args.index("-derivedDataPath") + 1] == version_derived for args in builds))
+        version_derived = (derived / "tvos-27.0").resolve()
+        debug_stages = [args for args in builds if "Debug" in args or "-resolvePackageDependencies" in args]
+        testing_stages = [args for args in builds if "Testing" in args]
+        self.assertTrue(debug_stages and testing_stages)
+        self.assertEqual(len(debug_stages) + len(testing_stages), len(builds))
+        # Debug and Testing alternate in one DerivedData would invalidate each other's package modules.
+        self.assertTrue(all(args[args.index("-derivedDataPath") + 1] == str(version_derived) + "-debug"
+                            for args in debug_stages))
+        self.assertTrue(all(args[args.index("-clonedSourcePackagesDirPath") + 1]
+                            == str(version_derived / "SourcePackages") for args in debug_stages))
+        self.assertTrue(all(args[args.index("-derivedDataPath") + 1] == str(version_derived)
+                            and "-clonedSourcePackagesDirPath" not in args for args in testing_stages))
 
     def test_busy_build_directory_exits_before_creating_simulator(self):
         derived = self.root / "build-cache"
@@ -469,6 +486,16 @@ class TestTVOSRunnerTests(unittest.TestCase):
         self.assertEqual(len(debug_builds), 3)
         self.assertTrue(all("Debug" in args and "clean" not in args for args in debug_builds))
         self.assertEqual(len({args[args.index("-derivedDataPath") + 1] for args in debug_builds}), 3)
+        testing_paths = {args[args.index("-derivedDataPath") + 1] for args in builds
+                         if "build-for-testing" in args or "test-without-building" in args}
+        shared_packages = resolve[0][resolve[0].index("-clonedSourcePackagesDirPath") + 1]
+        for args in debug_builds:
+            debug_path = args[args.index("-derivedDataPath") + 1]
+            self.assertTrue(debug_path.endswith("-debug"))
+            self.assertIn(debug_path.removesuffix("-debug"), testing_paths)
+            # The matrix resolves once; each Debug build reuses that checkout without resolving again.
+            self.assertEqual(args[args.index("-clonedSourcePackagesDirPath") + 1], shared_packages)
+            self.assertIn("-disableAutomaticPackageResolution", args)
         cleaned = self.assert_cleanup_pairs()
         self.assertEqual(set(cleaned), {destination.split("id=")[1] for destination in destinations})
         lifecycle = [call["args"][1] for call in calls if call["args"][:2] in (
