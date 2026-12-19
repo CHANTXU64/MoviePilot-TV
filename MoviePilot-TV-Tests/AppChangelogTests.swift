@@ -32,14 +32,14 @@ final class AppChangelogTests: XCTestCase {
 
   func testHistoryContainsEveryPublishedVersionAndCompatibilityBaseline() {
     let expectedVersions = [
-      "v0.100.1", "v0.100.0", "v0.99.1", "v0.99.0", "v0.4.2", "v0.4.1", "v0.4.0", "v0.3.9", "v0.3.8",
-      "v0.3.7", "v0.3.6", "v0.3.5", "v0.3.4", "v0.3.3", "v0.3.2", "v0.3.1", "v0.3.0", "v0.2.0", "v0.1.2",
-      "v0.1.1", "v0.1.0",
+      "v0.100.2", "v0.100.1", "v0.100.0", "v0.99.1", "v0.99.0", "v0.4.2", "v0.4.1", "v0.4.0",
+      "v0.3.9", "v0.3.8", "v0.3.7", "v0.3.6", "v0.3.5", "v0.3.4", "v0.3.3", "v0.3.2", "v0.3.1",
+      "v0.3.0", "v0.2.0", "v0.1.2", "v0.1.1", "v0.1.0",
     ]
     let expectedCompatibility = [
-      "v3.3.3", "v3.3.0", "v3.2.14", "v3.2.9", "v3.2.3", "v3.1.9", "v3.1.4", "v3.0.4", "v2.15.6",
-      "v2.15.6", "v2.15.6", "v2.14.6", "v2.14.4", "v2.14.0", "v2.13.14", "v2.13.2", "v2.10.9", "v2.9.13",
-      "v2.9.13", "v2.9.13", "v2.9.7",
+      "v3.3.7", "v3.3.3", "v3.3.0", "v3.2.14", "v3.2.9", "v3.2.3", "v3.1.9", "v3.1.4", "v3.0.4",
+      "v2.15.6", "v2.15.6", "v2.15.6", "v2.14.6", "v2.14.4", "v2.14.0", "v2.13.14", "v2.13.2",
+      "v2.10.9", "v2.9.13", "v2.9.13", "v2.9.13", "v2.9.7",
     ]
 
     XCTAssertEqual(AppChangelog.entries.map(\.version), expectedVersions)
@@ -47,25 +47,44 @@ final class AppChangelogTests: XCTestCase {
       AppChangelog.entries.map(\.compatibleMoviePilotVersion),
       expectedCompatibility
     )
-    XCTAssertEqual(AppChangelog.entries[7].highlights, ["兼容 MoviePilot 后端 v3.0.4。"])
-    XCTAssertTrue(AppChangelog.entries[9].highlights.contains(
+    XCTAssertEqual(AppChangelog.entries[8].highlights, ["兼容 MoviePilot 后端 v3.0.4。"])
+    XCTAssertTrue(AppChangelog.entries[10].highlights.contains(
       "降低 77% 内存占用，减少 MoviePilot-TV 或其他 App 因内存压力被系统终止的情况。"
     ))
-    XCTAssertFalse(AppChangelog.entries[8].highlights.contains("兼容 MoviePilot 后端 v2.15.6。"))
     XCTAssertFalse(AppChangelog.entries[9].highlights.contains("兼容 MoviePilot 后端 v2.15.6。"))
-    XCTAssertTrue(AppChangelog.entries[10].highlights.contains("兼容 MoviePilot 后端 v2.15.6。"))
-    XCTAssertTrue(AppChangelog.entries[10].highlights.contains("探索页兼容 MoviePilot 探索来源插件。"))
-    XCTAssertTrue(AppChangelog.entries[10].highlights.contains("支持 AniList 媒体来源。"))
-    XCTAssertTrue(AppChangelog.entries[11].highlights.contains("兼容 MoviePilot 后端 v2.14.6。"))
-    XCTAssertTrue(AppChangelog.entries[12].highlights.contains("兼容 MoviePilot 后端 v2.14.4。"))
-    XCTAssertFalse(AppChangelog.entries[17].highlights.contains("兼容 MoviePilot 后端 v2.9.13。"))
+    XCTAssertFalse(AppChangelog.entries[10].highlights.contains("兼容 MoviePilot 后端 v2.15.6。"))
+    XCTAssertTrue(AppChangelog.entries[11].highlights.contains("兼容 MoviePilot 后端 v2.15.6。"))
+    XCTAssertTrue(AppChangelog.entries[11].highlights.contains("探索页兼容 MoviePilot 探索来源插件。"))
+    XCTAssertTrue(AppChangelog.entries[11].highlights.contains("支持 AniList 媒体来源。"))
+    XCTAssertTrue(AppChangelog.entries[12].highlights.contains("兼容 MoviePilot 后端 v2.14.6。"))
+    XCTAssertTrue(AppChangelog.entries[13].highlights.contains("兼容 MoviePilot 后端 v2.14.4。"))
     XCTAssertFalse(AppChangelog.entries[18].highlights.contains("兼容 MoviePilot 后端 v2.9.13。"))
-    XCTAssertTrue(AppChangelog.entries[19].highlights.contains("兼容 MoviePilot 后端 v2.9.13。"))
-    XCTAssertFalse(AppChangelog.entries[20].highlights.contains("兼容 MoviePilot 后端 v2.9.7。"))
+    XCTAssertFalse(AppChangelog.entries[19].highlights.contains("兼容 MoviePilot 后端 v2.9.13。"))
+    XCTAssertTrue(AppChangelog.entries[20].highlights.contains("兼容 MoviePilot 后端 v2.9.13。"))
+    XCTAssertFalse(AppChangelog.entries[21].highlights.contains("兼容 MoviePilot 后端 v2.9.7。"))
   }
 
-  func testLatestReleaseMatchesApprovedV01001Notes() throws {
+  func testLatestReleaseMatchesApprovedV01002Notes() throws {
     let entry = try XCTUnwrap(AppChangelog.entries.first)
+    XCTAssertEqual(entry.version, "v0.100.2")
+    XCTAssertEqual(entry.releaseDate, "2026-12-19")
+    XCTAssertEqual(entry.compatibleMoviePilotVersion, "v3.3.7")
+    XCTAssertEqual(entry.highlights, [
+      "播放器新增自动选择音轨和字幕，默认显示简体中文字幕。",
+      "支持 Emby 上的 STRM 文件，可以直接播放。",
+    ])
+    XCTAssertEqual(entry.updates.count, 2)
+    XCTAssertEqual(entry.fixes.count, 3)
+    XCTAssertEqual(entry.optimizations.count, 3)
+    let message = AppChangelog.updateNoticeMessage(for: entry)
+    XCTAssertTrue(entry.highlights.allSatisfy { message.contains($0) })
+    XCTAssertTrue(entry.updates.allSatisfy { !message.contains($0) })
+    XCTAssertTrue(entry.fixes.allSatisfy { !message.contains($0) })
+    XCTAssertNotNil(AppChangelog.entry(for: "0.100.2"))
+  }
+
+  func testV01001ReleaseMatchesApprovedNotes() throws {
+    let entry = try XCTUnwrap(AppChangelog.entry(for: "v0.100.1"))
     XCTAssertEqual(entry.version, "v0.100.1")
     XCTAssertEqual(entry.releaseDate, "2026-12-12")
     XCTAssertEqual(entry.compatibleMoviePilotVersion, "v3.3.3")

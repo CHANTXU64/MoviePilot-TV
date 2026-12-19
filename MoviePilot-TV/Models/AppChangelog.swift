@@ -17,6 +17,29 @@ nonisolated enum AppChangelog {
 
   static let entries: [AppChangelogEntry] = [
     AppChangelogEntry(
+      version: "v0.100.2",
+      releaseDate: "2026-12-19",
+      compatibleMoviePilotVersion: "v3.3.7",
+      highlights: [
+        "播放器新增自动选择音轨和字幕，默认显示简体中文字幕。",
+        "支持 Emby 上的 STRM 文件，可以直接播放。",
+      ],
+      updates: [
+        "播放设置新增音轨和字幕的语言偏好、字幕模式，起播自动选好；手动选过的音轨、字幕和版本会记住，可清除。需开启应用内播放。",
+        "Emby 上的 STRM 文件和蓝光 ISO 可以直接播放，光盘的多个标题在播放时的设置菜单里切换。需要开启应用内播放。",
+      ],
+      fixes: [
+        "重构会话与账号管理，修复登录过期、重新登录、切换账号或退出后，页面还显示上一个账号的数据或保存操作重复提交的问题。",
+        "修复搜索失败时显示「未找到相关结果」、无法重试的问题。",
+        "修复没有站点管理权限的账号在 MoviePilot v3.3.5 及以上读不到搜索站点的问题。",
+      ],
+      optimizations: [
+        "自动选版本时会跳过标注为花絮、预告的短片，版本菜单里的短版本标出片长。",
+        "设置页移除「刷新登录凭据」，登录过期后自动恢复。",
+        "起播后的加载和较慢的跳转会显示进度，短暂卡顿不再闪。",
+      ]
+    ),
+    AppChangelogEntry(
       version: "v0.100.1",
       releaseDate: "2026-12-12",
       compatibleMoviePilotVersion: "v3.3.3",
