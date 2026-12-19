@@ -464,6 +464,98 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(pool.catalog(in: servers).playable.map(\.name), ["emby"])
   }
 
+  @MainActor
+  func testMediaServerConfigListDropsEntriesWithoutNameOrType() throws {
+    let config = try decode(
+      MediaServerConfigList.self,
+      #"""
+      {"value":[
+        {"name":"emby","type":"emby","enabled":true,"config":{"host":"10.0.0.2:8096","apikey":"k"}},
+        {"type":"emby","enabled":true},
+        {"name":null,"type":"emby","enabled":true},
+        {"name":"jellyfin","type":null,"enabled":true},
+        {"name":"未选类型","enabled":true},
+        {"name":"","type":"emby","enabled":"true"},
+        {"name":"   ","type":"emby","enabled":true},
+        {"name":"空白类型","type":"   ","enabled":true,"config":{"host":"10.0.0.9:8096","apikey":"k"}},
+        {"name":123,"type":"emby","enabled":true},
+        {"name":"plex","type":"plex","enabled":false}
+      ]}
+      """#)
+    // 纯空白名称仍是后端 `/mediaserver/*` 的合法寻址键；纯空白类型在后端也只做真值判断，
+    // 不能让配置少算一台启用服务器。两者都保留原值，能否播放由播放层判断。
+    XCTAssertEqual(config.value.map(\.name), ["emby", "   ", "空白类型", "plex"])
+    let pool = PlaybackServerPool(apiService: APIService.isolatedTestingInstance())
+    let catalog = pool.catalog(in: config.value)
+    XCTAssertEqual(
+      catalog.enabledServerNames, ["emby", "   ", "空白类型"], "停用的 plex 不计入启用集合")
+    XCTAssertTrue(catalog.requiresStrictMatch, "空白名称/类型的启用服务器也要参与多服务器判定")
+    XCTAssertEqual(catalog.itemIDPolicy(on: "emby"), .multiple, "启用服务器多于一小时按多服务器核对")
+    XCTAssertEqual(catalog.playable.map(\.name), ["emby"])
+  }
+
+  @MainActor
+  func testBlankTypeServerCountsForStrictMatchButIsNotReadOrPlayed() throws {
+    let config = try decode(
+      MediaServerConfigList.self,
+      #"""
+      {"value":[
+        {"name":"emby","type":"emby","enabled":true,"config":{"host":"10.0.0.2:8096","apikey":"k"}},
+        {"name":"空白类型","type":"   ","enabled":true,"config":{"host":"10.0.0.9:8096","apikey":"k"}}
+      ]}
+      """#)
+    let pool = PlaybackServerPool(apiService: APIService.isolatedTestingInstance())
+    let catalog = pool.catalog(in: config.value)
+    XCTAssertEqual(catalog.enabledServerNames, ["emby", "空白类型"])
+    XCTAssertEqual(catalog.readableServerNames, ["emby"], "空白类型没有后端模块实例，不能发首页请求")
+    XCTAssertTrue(catalog.requiresStrictMatch, "一台可播 + 一台空白类型也要按多服务器核对条目 ID")
+    XCTAssertEqual(catalog.itemIDPolicy(on: "emby"), .multiple)
+    XCTAssertEqual(catalog.server(named: "空白类型")?.unavailableReason, .unsupportedType)
+    XCTAssertEqual(catalog.playable.map(\.name), ["emby"])
+  }
+
+  func testMediaServerConfigListAllowsAnEntirelyUnusableList() throws {
+    let config = try decode(
+      MediaServerConfigList.self,
+      #"{"value":[{"name":null,"type":"emby"},{"type":"emby"},{"name":"没有类型"},{"name":"","type":"plex"}]}"#)
+    XCTAssertTrue(config.value.isEmpty)
+  }
+
+  func testMediaServerConfigListTreatsNullValueAsEmpty() throws {
+    XCTAssertTrue(try decode(MediaServerConfigList.self, #"{"value":null}"#).value.isEmpty)
+  }
+
+  /// 后端始终返回 `value` 键；缺键说明回包不是这个接口，不能静默当成没有服务器。
+  func testMediaServerConfigListRejectsMissingValueKey() {
+    XCTAssertThrowsError(try decode(MediaServerConfigList.self, #"{}"#))
+    XCTAssertThrowsError(
+      try decode(MediaServerConfigList.self, #"{"success":true,"data":null}"#))
+    XCTAssertThrowsError(try decode(MediaServerConfigList.self, #"{"error":"upstream down"}"#))
+  }
+
+  func testMediaServerConfigListRejectsNonArrayValue() {
+    XCTAssertThrowsError(try decode(MediaServerConfigList.self, #"{"value":"oops"}"#))
+  }
+
+  func testWrappedMediaServerResponseKeepsValidServersWhenOneEntryIsSparse() throws {
+    let response = try decode(
+      ApiResponse<MediaServerConfigList>.self,
+      #"""
+      {"success":true,"data":{"value":[
+        {"name":"emby","type":"emby","enabled":true,"config":{"host":"10.0.0.2:8096","apikey":"k"}},
+        {"name":null,"type":"emby","enabled":true}
+      ]}}
+      """#)
+    XCTAssertEqual(response.data?.value.map(\.name), ["emby"])
+  }
+
+  /// 后端未配置媒体服务器时的真实回包（`get_setting` 返回 `data.value: null`）。
+  func testWrappedMediaServerResponseTreatsNullValueAsEmpty() throws {
+    let response = try decode(
+      ApiResponse<MediaServerConfigList>.self, #"{"success":true,"data":{"value":null}}"#)
+    XCTAssertEqual(response.data?.value.map(\.name), [])
+  }
+
   func testConfigDescriptionNeverContainsAPIKey() throws {
     let server = try decode(
       MediaServerConf.self,
@@ -2194,6 +2286,26 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertNotNil(coordinator.session)
     XCTAssertEqual(mediaServerFetchCount(), 2)
     coordinator.endCurrentSession()
+  }
+
+  func testMediaServerConfigReadDropsSparseEntryInsteadOfFailingTheList() async throws {
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = """
+      [
+        \(Self.embyServer(name: "emby", host: "lan.playback-tests.local")),
+        {"type":"emby","enabled":true},
+        {"name":null,"type":"emby","enabled":true}
+      ]
+      """
+    }
+    let servers = try await makeService().fetchCachedMediaServers(forceRefresh: true)
+    XCTAssertEqual(servers.map(\.name), ["emby"])
+  }
+
+  func testMediaServerConfigReadTreatsNullValueAsEmpty() async throws {
+    PlaybackURLProtocol.stub.configure { $0.mediaServers = "null" }
+    let servers = try await makeService().fetchCachedMediaServers(forceRefresh: true)
+    XCTAssertTrue(servers.isEmpty)
   }
 
   func testUnchangedServerConfigDoesNotRetryFailedPlayback() async throws {

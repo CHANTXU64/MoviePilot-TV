@@ -601,7 +601,7 @@ private final class FeaturePermissionProtocol: URLProtocol {
       return
     case "download/clients": body = "[]"
     case "download/add": body = #"{"success":true}"#
-    case "system/setting/public/Directories": body = #"{"value":[]}"#
+    case "download/paths": body = "[]"
     case "rule/custom" where url.pathComponents[1] == "invalid-rule-list":
       body = #"{"success":true,"data":{"count":0}}"#
     case "rule/custom" where url.pathComponents[1] == "sparse":

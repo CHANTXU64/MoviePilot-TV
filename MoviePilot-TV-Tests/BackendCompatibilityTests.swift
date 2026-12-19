@@ -415,6 +415,12 @@ private struct BackendCompatibilityConfig {
       return canAccess(permission)
     case .permissions(let permissions):
       return permissions.allSatisfy(canAccess)
+    case .feature(let feature):
+      return activeAccount?.token.userPermissions.allows(feature) ?? true
+    case .anyPermission(let categories, let features):
+      guard let token = activeAccount?.token else { return true }
+      return categories.contains { token.canAccess($0) }
+        || features.contains { token.userPermissions.allows($0) }
     }
   }
 
@@ -432,6 +438,9 @@ private enum BackendCompatibilityAccessRequirement {
   case superUser
   case permission(UserPermissionKey)
   case permissions([UserPermissionKey])
+  case feature(PermissionFeature)
+  /// 任一分类或功能权限满足即可。
+  case anyPermission(categories: [UserPermissionKey], features: [PermissionFeature])
 
   var diagnosticDescription: String {
     switch self {
@@ -443,6 +452,12 @@ private enum BackendCompatibilityAccessRequirement {
       return "permission \(permission.rawValue)"
     case .permissions(let permissions):
       return "permissions \(permissions.map(\.rawValue).joined(separator: ","))"
+    case .feature(let feature):
+      return "feature \(feature.rawValue)"
+    case .anyPermission(let categories, let features):
+      let categoryText = categories.map(\.rawValue).joined(separator: ",")
+      let featureText = features.map(\.rawValue).joined(separator: ",")
+      return "any of categories [\(categoryText)] or features [\(featureText)]"
     }
   }
 }
@@ -657,6 +672,51 @@ final class BackendCompatibilityEnvironmentParsingTests: XCTestCase {
         requirement: .none
       )
     )
+  }
+
+  @MainActor
+  func testAccessRequirementsUseFeatureAndAnyPermissionRules() {
+    let account = BackendCompatibilityAccount(
+      label: "additional-1", username: "test", password: "password")
+
+    func config(
+      categories: [String: Bool], features: [String: Bool] = [:], superUser: Bool = false
+    ) -> BackendCompatibilityConfig {
+      let token = Token(
+        access_token: "token", token_type: "bearer",
+        super_user: FlexibleBool(superUser), permissions: categories,
+        features: features, user_name: "test", avatar: nil)
+      return BackendCompatibilityConfig.testValue().activating(account: account, token: token)
+    }
+
+    // 功能开关显式为 false 时分类打开也不放行；未单独配置时继承分类权限。
+    let manageWithoutFileManager = config(
+      categories: ["manage": true], features: ["manage.filemanager": false])
+    XCTAssertFalse(manageWithoutFileManager.allows(.feature(.fileManager)))
+    XCTAssertTrue(manageWithoutFileManager.allows(.feature(.history)))
+    XCTAssertTrue(
+      config(categories: ["manage": true]).allows(.feature(.fileManager)),
+      "未显式关闭的功能继承分类权限")
+
+    // anyPermission：分类或功能任一满足即可。
+    let requirement: BackendCompatibilityAccessRequirement = .anyPermission(
+      categories: [.subscribe], features: [.resource, .downloading])
+    XCTAssertTrue(config(categories: ["subscribe": true]).allows(requirement))
+    XCTAssertTrue(config(categories: ["search": true]).allows(requirement))
+    XCTAssertTrue(config(categories: ["manage": true]).allows(requirement))
+    XCTAssertFalse(config(categories: ["discovery": true]).allows(requirement))
+    XCTAssertFalse(
+      config(categories: ["search": true], features: ["search.resource": false]).allows(requirement),
+      "资源搜索被显式关闭时不能算满足")
+    XCTAssertTrue(config(categories: [:], superUser: true).allows(requirement))
+
+    // 权限诊断按同一规则：缺少权限的 403 是预期诊断，已有权限的 403 不是。
+    XCTAssertTrue(
+      config(categories: ["discovery": true]).isExpectedPermissionDiagnostic(
+        APIError.unauthorized, requirement: requirement))
+    XCTAssertFalse(
+      config(categories: ["subscribe": true]).isExpectedPermissionDiagnostic(
+        APIError.unauthorized, requirement: requirement))
   }
 
   @MainActor
@@ -2114,7 +2174,8 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
         "custom filter rules",
         "indexer sites",
         "storages",
-        "directories",
+        "download paths",
+        "library directories",
         "download clients",
       ]
     ) { service, config in
@@ -2180,8 +2241,27 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
       await runBackendCompatibilityStep("storages", service: service, config: config) {
         _ = try await service.fetchStorages()
       }
-      await runBackendCompatibilityStep("directories", service: service, config: config) {
-        _ = try await service.fetchDirectories()
+      // v3.3.5 起 `/download/paths` 要资源搜索/订阅/下载管理之一；更早版本任何登录用户
+      // 都可读，这里按新版本要求选账号，少数旧版本账号会跳过而不是失败。
+      await runBackendCompatibilityStep(
+        "download paths",
+        service: service,
+        config: config,
+        requirement: .anyPermission(
+          categories: [.subscribe],
+          features: [.resource, .downloading])
+      ) {
+        _ = try await service.fetchDownloadDirectories()
+      }
+      // v3.3.5 起 `/storage/directories` 要「管理 + 文件管理」；只有 manage、没有
+      // 文件管理的账号会跳过而不是失败。TV 已按“目录失败不拖垮整理面板”容忍 403。
+      await runBackendCompatibilityStep(
+        "library directories",
+        service: service,
+        config: config,
+        requirement: .feature(.fileManager)
+      ) {
+        _ = try await service.fetchLibraryDirectories()
       }
       await runBackendCompatibilityStep("download clients", service: service, config: config) {
         _ = try await service.fetchDownloadClients()

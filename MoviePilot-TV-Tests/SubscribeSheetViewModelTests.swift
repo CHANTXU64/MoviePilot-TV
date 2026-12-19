@@ -802,50 +802,18 @@ final class SubscribeSheetViewModelTests: XCTestCase {
       apiService: APIService.isolatedTestingInstance()
     )
     viewModel.directories = [
-      TransferDirectoryConf(
-        name: "目录 A",
-        storage: "local",
-        download_path: "/downloads",
-        library_path: nil,
-        library_storage: nil,
-        transfer_type: "copy",
-        scraping: nil,
-        library_category_folder: nil,
-        library_type_folder: nil
-      ),
-      TransferDirectoryConf(
-        name: "目录 A 重复",
-        storage: "local",
-        download_path: "/downloads",
-        library_path: nil,
-        library_storage: nil,
-        transfer_type: "copy",
-        scraping: nil,
-        library_category_folder: nil,
-        library_type_folder: nil
-      ),
-      TransferDirectoryConf(
-        name: "空目录",
-        storage: "local",
-        download_path: "",
-        library_path: nil,
-        library_storage: nil,
-        transfer_type: "copy",
-        scraping: nil,
-        library_category_folder: nil,
-        library_type_folder: nil
-      ),
-      TransferDirectoryConf(
-        name: "目录 B",
-        storage: "local",
-        download_path: "/media",
-        library_path: nil,
-        library_storage: nil,
-        transfer_type: "copy",
-        scraping: nil,
-        library_category_folder: nil,
-        library_type_folder: nil
-      ),
+      DownloadDirectory(
+        name: "目录 A", storage: "local", download_path: "/downloads", save_path: "/downloads",
+        priority: nil, media_type: nil, media_category: nil),
+      DownloadDirectory(
+        name: "目录 A 重复", storage: "local", download_path: "/downloads", save_path: "/downloads",
+        priority: nil, media_type: nil, media_category: nil),
+      DownloadDirectory(
+        name: "空目录", storage: "local", download_path: "", save_path: "",
+        priority: nil, media_type: nil, media_category: nil),
+      DownloadDirectory(
+        name: "目录 B", storage: "local", download_path: "/media", save_path: "/media",
+        priority: nil, media_type: nil, media_category: nil),
     ]
 
     XCTAssertEqual(viewModel.savePathOptions, ["/downloads", "/media"])
@@ -4972,8 +4940,8 @@ private actor SubscribeSheetURLProtocolStub {
         data = #"[]"#.data(using: .utf8)!
       case ("GET", "/api/v1/download/clients"):
         data = #"[]"#.data(using: .utf8)!
-      case ("GET", "/api/v1/system/setting/public/Directories"):
-        data = #"{"value":[]}"#.data(using: .utf8)!
+      case ("GET", "/api/v1/download/paths"):
+        data = #"[]"#.data(using: .utf8)!
       case ("GET", "/api/v1/rule/groups"):
         data = Data(#"{"success":true,"data":{"rule_groups":[{"name":"订阅规则"}]}}"#.utf8)
       case ("GET", "/api/v1/system/setting/UserFilterRuleGroups"):

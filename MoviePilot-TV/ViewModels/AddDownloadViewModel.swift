@@ -7,7 +7,7 @@ class AddDownloadViewModel: ObservableObject {
   nonisolated deinit {}
 
   @Published var downloaders: [DownloaderConf] = []
-  @Published var directories: [TransferDirectoryConf] = []
+  @Published var directories: [DownloadDirectory] = []
   @Published var selectedDownloader: String?
   @Published var selectedDirectory: String?
   @Published var isLoading = false
@@ -59,24 +59,23 @@ class AddDownloadViewModel: ObservableObject {
     self.mediaType = media.flatMap(ManualMediaSelection.typeName(for:)) ?? ""
   }
 
-  // 目标目录的计算属性（URI 格式）
+  // 目标目录的可选项（`/download/paths` 的 `save_path`，可直接提交）
   //
-  // F-135：内建「自动」选项的 value 就是空串，所以空目录不能进这个列表 ——
-  // 本地空目录会和「自动」撞成同一个 ID，远程空目录则会生成 `"qb:"` 这种并不存在的路径
-  // （用户选中后提交会被后端拒绝）。因此必须**先 trim、再丢空、最后去重**：顺序反过来的话
-  // 纯空白路径会活下来变成选项。这样处理后「自动」在结果中天然唯一，无需额外占位。
-  // `storage` 缺省即本地目录，与 Web `convertToUri` 的 undefined/null/local 三态一致。
+  // 与 Web 下载弹窗一致：直接取 `/download/paths` 的 `save_path`（本地是路径，远程带存储前缀），
+  // 不再自己拼 `storage:path`。内建「自动」选项的 value 是空串，所以空路径不能进列表：
+  // 必须**先 trim、再丢空、最后去重**。空值按 `download_path` 判定：远程空白路径的
+  // `save_path` trim 后会变成 `u115:` 这种非空伪路径（Web 这里也有同样缺口，TV 不提交它）。
   var targetDirectories: [String] {
-    let uris = directories.compactMap { item -> String? in
-      guard
-        let path = item.download_path?.trimmingCharacters(in: .whitespacesAndNewlines),
-        !path.isEmpty
-      else { return nil }
-      guard let storage = item.storage, storage != "local" else { return path }
-      return "\(storage):\(path)"
-    }
     var seen = Set<String>()
-    return uris.filter { seen.insert($0).inserted }
+    return directories.compactMap { item -> String? in
+      guard
+        let downloadPath = item.download_path?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !downloadPath.isEmpty,
+        let savePath = item.save_path?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !savePath.isEmpty, seen.insert(savePath).inserted
+      else { return nil }
+      return savePath
+    }
   }
 
   var isMediaIdValid: Bool {
@@ -113,7 +112,7 @@ class AddDownloadViewModel: ObservableObject {
 
     do {
       async let downloadersTask = apiService.fetchDownloadClients()
-      async let directoriesTask = apiService.fetchDirectories()
+      async let directoriesTask = apiService.fetchDownloadDirectories()
       let (fetchedDownloaders, fetchedDirectories) = try await (
         downloadersTask, directoriesTask
       )

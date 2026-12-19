@@ -16,7 +16,7 @@ final class PermissionScopedLoadViewModelTests: XCTestCase {
 
     await PermissionScopedLoadURLProtocol.stub.reset()
     await PermissionScopedLoadURLProtocol.stub.suspend(
-      path: "/api/v1/system/setting/public/Directories")
+      path: "/api/v1/download/paths")
     service.baseURLForTesting = "http://permission-scoped-load.local"
     configureSearchUser(service)
 
@@ -24,12 +24,12 @@ final class PermissionScopedLoadViewModelTests: XCTestCase {
     let loadTask = Task { await viewModel.loadData() }
     try await waitUntil("directories request started") {
       await PermissionScopedLoadURLProtocol.stub.requestCount(
-        method: "GET", path: "/api/v1/system/setting/public/Directories") == 1
+        method: "GET", path: "/api/v1/download/paths") == 1
     }
 
     configureNoSearchUser(service)
     await PermissionScopedLoadURLProtocol.stub.release(
-      path: "/api/v1/system/setting/public/Directories")
+      path: "/api/v1/download/paths")
     await loadTask.value
 
     XCTAssertTrue(viewModel.downloaders.isEmpty)
@@ -114,6 +114,7 @@ final class PermissionScopedLoadViewModelTests: XCTestCase {
       path: "/api/v1/system/setting/public/Storages")
     service.baseURLForTesting = "http://permission-scoped-load.local"
     configureManageUser(service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.4")
 
     let viewModel = ReorganizeViewModel(logIds: [], fileItem: nil, apiService: service)
     let loadTask = Task { await viewModel.loadConfig() }
@@ -130,6 +131,140 @@ final class PermissionScopedLoadViewModelTests: XCTestCase {
     XCTAssertTrue(viewModel.directories.isEmpty)
     XCTAssertTrue(viewModel.storages.isEmpty)
     XCTAssertEqual(viewModel.targetDirectoryOptions.map(\.value), [""])
+    let directoryRequests = await PermissionScopedLoadURLProtocol.stub.requestCount(
+      method: "GET", path: "/api/v1/storage/directories")
+    XCTAssertEqual(directoryRequests, 1, "整理目录走结构化接口，不回退公开配置")
+  }
+
+  /// v3.3.5 起 `/storage/directories` 要求「管理 + 文件管理」，而从整理记录提交只要求
+  /// 「管理 + 历史记录」。目录 403 只清空目录选项，存储列表和「自动」目标仍可用，
+  /// 不能把整个整理面板判为加载失败。
+  func testReorganizeDirectoryPermissionFailureKeepsStoragesAndAutomaticTarget()
+    async throws
+  {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(PermissionScopedLoadURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(PermissionScopedLoadURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = PermissionScopedServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await PermissionScopedLoadURLProtocol.stub.reset()
+    await PermissionScopedLoadURLProtocol.stub.fail(
+      path: "/api/v1/storage/directories", statusCode: 403)
+    service.baseURLForTesting = "http://permission-scoped-load.local"
+    // 真实组合：管理开启、文件管理单独关闭，但历史记录可用；入口按历史权限打开。
+    configureManageUser(service, features: ["manage.filemanager": false])
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+
+    let viewModel = ReorganizeViewModel(logIds: [1], fileItem: nil, apiService: service)
+    await viewModel.loadConfig()
+
+    XCTAssertTrue(viewModel.directories.isEmpty)
+    XCTAssertEqual(viewModel.storages.map(\.name), ["local"])
+    XCTAssertNil(viewModel.loadErrorMessage)
+    XCTAssertEqual(viewModel.targetDirectoryOptions.map(\.value), [""])
+    XCTAssertFalse(viewModel.targetStorageOptions.isEmpty)
+
+    let directoryRequests = await PermissionScopedLoadURLProtocol.stub.requestCount(
+      method: "GET", path: "/api/v1/storage/directories")
+    XCTAssertEqual(directoryRequests, 1)
+  }
+
+  /// 只容忍权限拒绝；临时故障仍应整页报错并提供重试，不能悄悄变成“没有目录”。
+  func testReorganizeDirectoryTemporaryFailureStillSurfacesRetryableError() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(PermissionScopedLoadURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(PermissionScopedLoadURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = PermissionScopedServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await PermissionScopedLoadURLProtocol.stub.reset()
+    await PermissionScopedLoadURLProtocol.stub.fail(
+      path: "/api/v1/storage/directories", statusCode: 503)
+    service.baseURLForTesting = "http://permission-scoped-load.local"
+    configureManageUser(service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+
+    let viewModel = ReorganizeViewModel(logIds: [], fileItem: nil, apiService: service)
+    await viewModel.loadConfig()
+
+    XCTAssertTrue(viewModel.directories.isEmpty)
+    XCTAssertTrue(viewModel.storages.isEmpty)
+    XCTAssertNotNil(viewModel.loadErrorMessage)
+  }
+
+  /// 取消任一并发请求都不能发布加载结果，也不能写成加载失败。
+  func testReorganizeCancelledLoadDoesNotPublishOrShowError() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(PermissionScopedLoadURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(PermissionScopedLoadURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = PermissionScopedServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await PermissionScopedLoadURLProtocol.stub.reset()
+    await PermissionScopedLoadURLProtocol.stub.suspend(
+      path: "/api/v1/system/setting/public/Storages")
+    service.baseURLForTesting = "http://permission-scoped-load.local"
+    configureManageUser(service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+
+    let viewModel = ReorganizeViewModel(logIds: [], fileItem: nil, apiService: service)
+    let loadTask = Task { await viewModel.loadConfig() }
+    try await waitUntil("storages request started") {
+      await PermissionScopedLoadURLProtocol.stub.requestCount(
+        method: "GET", path: "/api/v1/system/setting/public/Storages") == 1
+    }
+
+    loadTask.cancel()
+    await PermissionScopedLoadURLProtocol.stub.release(
+      path: "/api/v1/system/setting/public/Storages")
+    await loadTask.value
+
+    XCTAssertTrue(viewModel.storages.isEmpty)
+    XCTAssertTrue(viewModel.directories.isEmpty)
+    XCTAssertNil(viewModel.loadErrorMessage)
+  }
+
+  /// 失败回包到达前整理入口的权限条件已变化（从文件管理切到被关闭的历史记录）：
+  /// 不能再把错误写进页面。只改表单、不切会话，确保真的走到失败分支的 guard。
+  func testReorganizeFailureAfterTransferPermissionChangesDoesNotPublishError()
+    async throws
+  {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(PermissionScopedLoadURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(PermissionScopedLoadURLProtocol.self) }
+
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = PermissionScopedServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+
+    await PermissionScopedLoadURLProtocol.stub.reset()
+    await PermissionScopedLoadURLProtocol.stub.fail(
+      path: "/api/v1/storage/directories", statusCode: 503)
+    await PermissionScopedLoadURLProtocol.stub.suspend(
+      path: "/api/v1/storage/directories")
+    service.baseURLForTesting = "http://permission-scoped-load.local"
+    configureManageUser(service, features: ["manage.history": false])
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+
+    let viewModel = ReorganizeViewModel(logIds: [], fileItem: nil, apiService: service)
+    let loadTask = Task { await viewModel.loadConfig() }
+    try await waitUntil("directory request started") {
+      await PermissionScopedLoadURLProtocol.stub.requestCount(
+        method: "GET", path: "/api/v1/storage/directories") == 1
+    }
+
+    // 文件管理可用时入口已放行；切到历史记录后 canTransfer 变为 false，但不换会话。
+    viewModel.form.logid = 1
+    await PermissionScopedLoadURLProtocol.stub.release(
+      path: "/api/v1/storage/directories")
+    await loadTask.value
+
+    XCTAssertTrue(viewModel.directories.isEmpty)
+    XCTAssertTrue(viewModel.storages.isEmpty)
+    XCTAssertNil(viewModel.loadErrorMessage)
   }
 
   private func configureSearchUser(_ service: APIService) {
@@ -166,7 +301,9 @@ final class PermissionScopedLoadViewModelTests: XCTestCase {
     )
   }
 
-  private func configureManageUser(_ service: APIService) {
+  private func configureManageUser(
+    _ service: APIService, features: [String: Bool] = [:]
+  ) {
     service.tokenForTesting = "manage-user"
     service.currentUserForTesting = Token(
       access_token: "manage-user",
@@ -178,6 +315,7 @@ final class PermissionScopedLoadViewModelTests: XCTestCase {
         UserPermissionKey.subscribe.rawValue: false,
         UserPermissionKey.manage.rawValue: true,
       ],
+      features: features,
       user_name: "manage-user",
       avatar: nil
     )
@@ -279,11 +417,13 @@ private struct PermissionScopedServiceSnapshot {
 private actor PermissionScopedLoadURLProtocolStub {
   private var requestCounts: [String: Int] = [:]
   private var suspendedPaths: Set<String> = []
+  private var failedPaths: [String: Int] = [:]
   private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
 
   func reset() {
     requestCounts.removeAll()
     suspendedPaths.removeAll()
+    failedPaths.removeAll()
     let pendingWaiters = waiters.values.flatMap { $0 }
     waiters.removeAll()
     pendingWaiters.forEach { $0.resume() }
@@ -291,6 +431,10 @@ private actor PermissionScopedLoadURLProtocolStub {
 
   func suspend(path: String) {
     suspendedPaths.insert(path)
+  }
+
+  func fail(path: String, statusCode: Int) {
+    failedPaths[path] = statusCode
   }
 
   func release(path: String) {
@@ -321,18 +465,22 @@ private actor PermissionScopedLoadURLProtocolStub {
     case ("GET", "/api/v1/download/clients"):
       data = #"[{"name":"qbittorrent","type":"qbittorrent","enabled":true}]"#
         .data(using: .utf8)!
-    case ("GET", "/api/v1/system/setting/public/Directories"):
-      data = #"{"value":[{"name":"电影","storage":"local","download_path":"/downloads","library_path":"/media/movie","library_storage":"local","transfer_type":"move","scraping":true,"library_category_folder":false,"library_type_folder":false}]}"#
+    case ("GET", "/api/v1/download/paths"):
+      data = #"{"success":true,"data":[{"name":"电影","storage":"local","download_path":"/downloads","save_path":"/downloads"}]}"#
         .data(using: .utf8)!
     case ("GET", "/api/v1/system/setting/public/Storages"):
       data = #"{"value":[{"name":"local","type":"local"}]}"#.data(using: .utf8)!
+    case ("GET", "/api/v1/storage/directories"):
+      data = #"{"success":true,"data":[{"name":"电影库","library_path":"/media/movie","library_storage":"local","transfer_type":"move"}]}"#
+        .data(using: .utf8)!
     default:
       throw URLError(.badServerResponse)
     }
 
+    let statusCode = failedPaths[path] ?? 200
     let response = HTTPURLResponse(
       url: request.url!,
-      statusCode: 200,
+      statusCode: statusCode,
       httpVersion: nil,
       headerFields: ["Content-Type": "application/json"]
     )!

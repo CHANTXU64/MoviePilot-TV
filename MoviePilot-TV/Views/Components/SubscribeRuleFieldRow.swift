@@ -29,8 +29,8 @@ nonisolated enum SubscribeRuleChoices {
     (title: "SDR", value: "[\\s.]+SDR[\\s.]+"),
   ]
 
-  /// 与 `AddDownloadViewModel.targetDirectories` 同一套规范化：先 trim、再丢空、最后去重。
-  static func savePaths(from directories: [TransferDirectoryConf]) -> [String] {
+  /// 订阅和试看规则沿用 Web 的 `download_path`（添加下载用 `save_path`）；先 trim、再丢空、最后去重。
+  static func savePaths(from directories: [DownloadDirectory]) -> [String] {
     var seen = Set<String>()
     return directories.compactMap {
       $0.download_path?.trimmingCharacters(in: .whitespacesAndNewlines)

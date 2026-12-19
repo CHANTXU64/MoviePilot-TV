@@ -1296,6 +1296,28 @@ final class SubtitleSearchTests: XCTestCase {
     XCTAssertEqual(payload["media_id"] as? String, "42")
   }
 
+  /// 远程空白目录的 save_path 是 `u115:   `；download_path 存在且为空时必须过滤，
+  /// 缺 download_path 键的旧样本仍保留原始 save_path 值。
+  func testRemoteBlankDownloadPathIsNotOfferedAsSubtitleSavePath() async throws {
+    let api = service()
+    let request = MediaActionHandler(apiService: api).subtitleSearchRequest(
+      for: MediaInfo(tmdb_id: 550, title: "预填媒体", type: "电影"), sites: nil)!
+    let model = SubtitleDownloadViewModel(
+      subtitle: SubtitleInfo(title: "字幕"), request: request, apiService: api)
+    SubtitleSearchURLProtocol.directoryBody = Data(
+      #"""
+      [
+        {"save_path":"u115:   ","download_path":"   "},
+        {"save_path":"u115:/media","download_path":"/media"},
+        {"save_path":" /media/A "}
+      ]
+      """#.utf8)
+
+    await model.loadDirectories()
+
+    XCTAssertEqual(model.savePathChoices, ["u115:/media", " /media/A "])
+  }
+
   func testPrefilledSourceAndIdentityAreSubmittedWithoutReselectingMedia() async throws {
     let api = service()
     let request = SubtitleSearchRequest(

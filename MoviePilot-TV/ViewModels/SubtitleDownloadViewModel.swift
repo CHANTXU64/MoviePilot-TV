@@ -132,6 +132,13 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
   var savePathChoices: [String] {
     var seen = Set<String>()
     return directories.compactMap { directory in
+      // 远程目录的 save_path 是 `storage:download_path`；download_path 存在但为空时，
+      // save_path 会退化成 `u115:` 伪路径。缺 download_path 键的旧样本保持原行为。
+      if let downloadPath = directory.download_path,
+        downloadPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      {
+        return nil
+      }
       guard let path = directory.save_path,
         !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
         seen.insert(path).inserted else { return nil }

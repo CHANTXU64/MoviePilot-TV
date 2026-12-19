@@ -307,6 +307,18 @@ final class HomeViewModelMediaServerLinkTests: XCTestCase {
     XCTAssertEqual(MediaLibraryAppLink.serverType(named: nil, in: Array(servers.prefix(1))), .emby, "只有一种类型时确定")
   }
 
+  /// 旧后端不返回 item.server 时，空白类型配置仍可能是条目归属；不能把它过滤后
+  /// 猜成另一种类型，否则深链会去另一台服务器上找同号条目。
+  func testUnknownServerWithWhitespaceTypeDoesNotAssumeAnotherServerType() {
+    let servers = [
+      MediaServerConf(name: "Plex", type: "plex", enabled: FlexibleBool(true)),
+      MediaServerConf(name: "空白类型", type: "   ", enabled: FlexibleBool(true)),
+    ]
+
+    XCTAssertNil(MediaLibraryAppLink.serverType(named: nil, in: servers))
+    XCTAssertEqual(MediaLibraryAppLink.serverType(named: "Plex", in: servers), .plex)
+  }
+
   private func openMediaItemURL(_ item: MediaServerPlayItem) -> URL? {
     var openedURL: URL?
     let action = OpenURLAction { url in

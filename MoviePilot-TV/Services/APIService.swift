@@ -3399,16 +3399,59 @@ class APIService: ObservableObject {
     return SearchSiteScope(sites: try await load("/site/rss"), range: .subscription)
   }
 
-  /// 获取目录配置
-  /// - 对应前端: MoviePilot-Frontend/src/views/setting/AccountSettingDirectory.vue
-  /// - 应用场景: 添加下载时选择目标存储目录
-  func fetchDirectories() async throws -> [TransferDirectoryConf] {
+  /// 获取手动整理可选的媒体库目录
+  /// - 对应前端: MoviePilot-Frontend/src/api/storage.ts（`listTransferDirectories({ directory_type: 'library' })`）
+  /// - 应用场景: 手动整理选择目标媒体库目录
+  /// - 版本: `/storage/directories` 自 v3.0.0 起才有；v2 和版本读不出时回退公开目录配置
+  ///   （新行为版本限制：读不出不走新接口，旧接口在 v3 上仍然可用）。回退分支没有
+  ///   `directory_type` 过滤，返回全量目录，由调用方按 `library_path` 是否为空筛出媒体库。
+  /// - 权限: v3.3.5 起该接口走 `storage.settings`，要求「管理 + 文件管理」（功能开关
+  ///   未单独配置时继承管理）；从整理记录提交整理走 `transfer.history`，只要求
+  ///   「管理 + 历史记录」。两者可以不一致，调用方必须容忍本接口 403，不能把目录
+  ///   读不到当成整个页面加载失败。
+  func fetchLibraryDirectories() async throws -> [TransferDirectoryConf] {
     struct ConfigValue: Decodable {
       let value: [TransferDirectoryConf]
+
+      private enum CodingKeys: String, CodingKey {
+        case value
+      }
+
+      init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        // 公开设置接口始终返回 value；缺键是协议不匹配，不能静默当成空目录。
+        guard container.contains(.value) else {
+          throw DecodingError.keyNotFound(
+            CodingKeys.value,
+            DecodingError.Context(
+              codingPath: container.codingPath, debugDescription: "公开目录配置缺少 value 键"))
+        }
+        value = try container.decodeIfPresent([TransferDirectoryConf].self, forKey: .value) ?? []
+      }
     }
-    let data = try await bearerRequest(endpoint: "/system/setting/public/Directories")
-    let config = try await decodeOrUnwrap(ConfigValue.self, from: data)
-    return config.value
+    enum Endpoint {
+      case structured
+      case publicConfig
+    }
+
+    // 认证恢复后的重发会重新执行 endpoint 闭包，按最后一次实际发出的接口解码；
+    // 不在请求返回后重新读版本，避免重登期间版本变化时把一种回包交给另一种结构解。
+    var endpoint: Endpoint?
+    let data = try await bearerRequest {
+      if BackendVersionGate.isAvailableForReading(since: "v3.0.0", version: backendVersion) {
+        endpoint = .structured
+        return try buildEndpoint(path: "/storage/directories", params: ["directory_type": "library"])
+      }
+      endpoint = .publicConfig
+      return "/system/setting/public/Directories"
+    }
+    guard let endpoint else { throw APIError.invalidResponse("目录接口未选择") }
+    switch endpoint {
+    case .structured:
+      return try await decodeOrUnwrap([TransferDirectoryConf].self, from: data)
+    case .publicConfig:
+      return try await decodeOrUnwrap(ConfigValue.self, from: data).value
+    }
   }
 
   /// 电视剧默认订阅配置里的包含规则。试看订阅创建时包含规则写成拒绝所有资源，写试看规则时没指定包含规则就换回它；
@@ -3444,7 +3487,7 @@ class APIService: ObservableObject {
   /// - 应用场景: 这是一个通用接口，Vue在多个场景中被调用以获取过滤规则组下拉选项：1. **订阅编辑对话框**中的“过滤规则组”。
   func fetchFilterRuleGroups() async throws -> [FilterRuleGroup] {
     if !accessPolicy.isAdministrator {
-      struct Groups: Decodable { let rule_groups: [RuleListEntry<FilterRuleGroup>] }
+      struct Groups: Decodable { let rule_groups: [LossyDecodable<FilterRuleGroup>] }
       let data = try await fetchUserRules("/rule/groups?include_usage=false")
       let groups = try await decodeOrUnwrap(Groups.self, from: data).rule_groups
       guard accessPolicy.canReadRules else { throw CancellationError() }
@@ -3474,7 +3517,7 @@ class APIService: ObservableObject {
   /// - 应用场景: 在设置页面加载可用的自定义规则列表，供用户选择后用于前端资源搜索结果的过滤。
   func fetchCustomFilterRules() async throws -> [CustomRule] {
     if !accessPolicy.isAdministrator {
-      struct Rules: Decodable { let rules: [RuleListEntry<CustomRule>] }
+      struct Rules: Decodable { let rules: [LossyDecodable<CustomRule>] }
       let data = try await fetchUserRules("/rule/custom?include_group_refs=false")
       let entries = try await decodeOrUnwrap(Rules.self, from: data).rules
       guard accessPolicy.canReadRules else { throw CancellationError() }

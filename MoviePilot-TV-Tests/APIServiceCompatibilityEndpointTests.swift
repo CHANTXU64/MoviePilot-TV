@@ -233,17 +233,140 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     )
 
     _ = try await service.fetchStorages()
-    _ = try await service.fetchDirectories()
     _ = try await service.fetchIndexerSites()
     let paths = await CompatibilityEndpointURLProtocol.stub.requestPaths()
     assertContainsSubsequence(
       [
         "/api/v1/system/setting/public/Storages",
-        "/api/v1/system/setting/public/Directories",
         "/api/v1/system/setting/public/IndexerSites",
       ],
       in: paths
     )
+  }
+
+  func testDownloadAndLibraryDirectoriesUseStructuredEndpoints() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(CompatibilityEndpointURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+
+    await CompatibilityEndpointURLProtocol.stub.reset()
+    let service = APIService.testingInstance()
+    let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
+    service.tokenForTesting = "token"
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.4")
+
+    await CompatibilityEndpointURLProtocol.stub.setDownloadPathsResponse(
+      #"{"success":true,"data":[{"name":"电影","storage":"local","download_path":"/downloads","save_path":"/downloads"}]}"#
+        .data(using: .utf8))
+    let downloadDirectories = try await service.fetchDownloadDirectories()
+    XCTAssertEqual(downloadDirectories.map(\.name), ["电影"])
+    XCTAssertEqual(downloadDirectories.first?.save_path, "/downloads")
+
+    await CompatibilityEndpointURLProtocol.stub.setStorageDirectoriesResponse(
+      #"{"success":true,"data":[{"name":"电影库","library_path":"/media/movies","library_storage":"local","transfer_type":"move"}]}"#
+        .data(using: .utf8))
+    let libraryDirectories = try await service.fetchLibraryDirectories()
+    XCTAssertEqual(libraryDirectories.map(\.library_path), ["/media/movies"])
+
+    let paths = await CompatibilityEndpointURLProtocol.stub.requestPaths()
+    XCTAssertTrue(paths.contains("/api/v1/download/paths"))
+    XCTAssertTrue(paths.contains("/api/v1/storage/directories"))
+    let queries = await CompatibilityEndpointURLProtocol.stub.requestQueries()
+    XCTAssertTrue(
+      queries.compactMap { $0 }.contains { $0.contains("directory_type=library") },
+      "整理目录必须限定 library 用途")
+  }
+
+  func testLibraryDirectoriesUseStructuredEndpointAtV3Boundary() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(CompatibilityEndpointURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+
+    await CompatibilityEndpointURLProtocol.stub.reset()
+    let service = APIService.testingInstance()
+    let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
+    service.tokenForTesting = "token"
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.0.0")
+
+    await CompatibilityEndpointURLProtocol.stub.setStorageDirectoriesResponse(
+      #"{"success":true,"data":[{"name":"电影库","library_path":"/media/movies","library_storage":"local","transfer_type":"move"}]}"#
+        .data(using: .utf8))
+    let directories = try await service.fetchLibraryDirectories()
+    XCTAssertEqual(directories.map(\.library_path), ["/media/movies"])
+
+    let paths = await CompatibilityEndpointURLProtocol.stub.requestPaths()
+    XCTAssertTrue(paths.contains("/api/v1/storage/directories"))
+    XCTAssertFalse(paths.contains("/api/v1/system/setting/public/Directories"))
+  }
+
+  func testLibraryDirectoriesFallBackWhenVersionMissingOrUnparseable() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(CompatibilityEndpointURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+
+    await CompatibilityEndpointURLProtocol.stub.reset()
+    let service = APIService.testingInstance()
+    let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
+    service.tokenForTesting = "token"
+
+    await CompatibilityEndpointURLProtocol.stub.setPublicDirectoriesResponse(
+      #"{"success":true,"data":{"value":[{"name":"电影库","library_path":"/media/movies","library_storage":"local","transfer_type":"move"}]}}"#
+        .data(using: .utf8))
+
+    // 版本读不出：不走新接口。
+    service.settingsForTesting = nil
+    let missingVersion = try await service.fetchLibraryDirectories()
+    XCTAssertEqual(missingVersion.map(\.library_path), ["/media/movies"])
+
+    // 版本无法解析：同样不走新接口。
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "not-a-version")
+    let unparseableVersion = try await service.fetchLibraryDirectories()
+    XCTAssertEqual(unparseableVersion.map(\.library_path), ["/media/movies"])
+
+    let paths = await CompatibilityEndpointURLProtocol.stub.requestPaths()
+    XCTAssertFalse(paths.contains("/api/v1/storage/directories"))
+  }
+
+  func testLibraryDirectoriesFallBackToPublicConfigBeforeV3() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(CompatibilityEndpointURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(CompatibilityEndpointURLProtocol.self) }
+
+    await CompatibilityEndpointURLProtocol.stub.reset()
+    let service = APIService.testingInstance()
+    let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "https://compatibility-endpoint-tests.local"
+    service.tokenForTesting = "token"
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
+
+    await CompatibilityEndpointURLProtocol.stub.setPublicDirectoriesResponse(
+      #"{"success":true,"data":{"value":[{"name":"电影库","library_path":"/media/movies","library_storage":"local","transfer_type":"move"}]}}"#
+        .data(using: .utf8))
+    let directories = try await service.fetchLibraryDirectories()
+    XCTAssertEqual(directories.map(\.library_path), ["/media/movies"])
+
+    let paths = await CompatibilityEndpointURLProtocol.stub.requestPaths()
+    XCTAssertTrue(paths.contains("/api/v1/system/setting/public/Directories"))
+    XCTAssertFalse(paths.contains("/api/v1/storage/directories"))
+
+    // v2 没配置过目录时 value 为 null，回退路径按空列表处理。
+    await CompatibilityEndpointURLProtocol.stub.setPublicDirectoriesResponse(
+      #"{"success":true,"data":{"value":null}}"#.data(using: .utf8))
+    let nullValueDirectories = try await service.fetchLibraryDirectories()
+    XCTAssertTrue(nullValueDirectories.isEmpty)
+
+    // 缺 value 键或 data 为 null 说明回包不是公开目录配置，不能静默当成空目录。
+    for response in [#"{"success":true,"data":{}}"#, #"{"success":true,"data":null}"#] {
+      await CompatibilityEndpointURLProtocol.stub.setPublicDirectoriesResponse(
+        response.data(using: .utf8))
+      do {
+        _ = try await service.fetchLibraryDirectories()
+        XCTFail("回包 \(response) 应按解码失败处理")
+      } catch {}
+    }
   }
 
   func testSubscriptionActionsMatchBackendSuccessResponseContract() async throws {
@@ -2012,6 +2135,9 @@ private actor CompatibilityEndpointURLProtocolStub {
   private var subscriptionLookupResponse: Data?
   private var manualMediaResponses: [String: CompatibilityEndpointStubResponse] = [:]
   private var mediaServerExistsResponse: Data?
+  private var downloadPathsResponse: Data?
+  private var storageDirectoriesResponse: Data?
+  private var publicDirectoriesResponse: Data?
   private var detailLoadResponses: [String: CompatibilityEndpointStubResponse] = [:]
   private var mediaMappingResponse: Data?
   private var mediaMappingGate: CompatibilityEndpointAsyncGate?
@@ -2032,6 +2158,9 @@ private actor CompatibilityEndpointURLProtocolStub {
     subscriptionLookupResponse = nil
     manualMediaResponses.removeAll()
     mediaServerExistsResponse = nil
+    downloadPathsResponse = nil
+    storageDirectoriesResponse = nil
+    publicDirectoriesResponse = nil
     detailLoadResponses.removeAll()
     mediaMappingResponse = nil
     mediaMappingGate = nil
@@ -2062,6 +2191,18 @@ private actor CompatibilityEndpointURLProtocolStub {
 
   func setMediaServerExistsResponse(_ response: Data?) {
     mediaServerExistsResponse = response
+  }
+
+  func setDownloadPathsResponse(_ response: Data?) {
+    downloadPathsResponse = response
+  }
+
+  func setStorageDirectoriesResponse(_ response: Data?) {
+    storageDirectoriesResponse = response
+  }
+
+  func setPublicDirectoriesResponse(_ response: Data?) {
+    publicDirectoriesResponse = response
   }
 
   func setUserSettingsFailure(statusCode: Int?) {
@@ -2266,6 +2407,17 @@ private actor CompatibilityEndpointURLProtocolStub {
           .data(using: .utf8)!
         : #"{"success":true,"message":null,"message_i18n":null,"data":{}}"#
           .data(using: .utf8)!
+    } else if url.path == "/api/v1/download/paths", let downloadPathsResponse {
+      statusCode = 200
+      data = downloadPathsResponse
+    } else if url.path == "/api/v1/storage/directories", let storageDirectoriesResponse {
+      statusCode = 200
+      data = storageDirectoriesResponse
+    } else if url.path == "/api/v1/system/setting/public/Directories",
+      let publicDirectoriesResponse
+    {
+      statusCode = 200
+      data = publicDirectoriesResponse
     } else {
       statusCode = 200
       data = #"{"success":true,"data":{"value":[]}}"#.data(using: .utf8)!

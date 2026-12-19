@@ -1504,13 +1504,68 @@ nonisolated struct MediaServerConf: Decodable, Equatable, Sendable {
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
-    name = try container.decode(String.self, forKey: .name)
-    type = try container.decode(String.self, forKey: .type)
+    // 上游 schema 把 name/type 声明为可选：名称缺失、null 或类型不符就无法寻址，
+    // 类型缺失、null 或类型不符就无法建立连接；都按坏数据处理，由
+    // `MediaServerConfigList` 逐条丢弃，不影响同批其它服务器。
+    guard
+      let name = Self.requiredString(in: container, forKey: .name),
+      let type = Self.requiredString(in: container, forKey: .type)
+    else {
+      throw DecodingError.dataCorrupted(
+        DecodingError.Context(
+          codingPath: container.codingPath, debugDescription: "媒体服务器配置缺少名称或类型"))
+    }
+    self.name = name
+    self.type = type
     enabled = try container.decodeIfPresent(FlexibleBool.self, forKey: .enabled)
     config = try? container.decodeIfPresent(MediaServerConnectionConfig.self, forKey: .config)
   }
 
+  /// 判空后返回原值：名称是 `/mediaserver/*` 的寻址键，类型用于建立连接，都不能被改写。
+  ///
+  /// 后端 `get_configs` 对名称和类型都只做真值判断，纯空白值仍会计入启用集合；播放层
+  /// 用启用服务器数量决定是否核对条目 ID，不能按展示语义把这种服务器丢掉。纯空白类型
+  /// 没有可用的后端模块实例，首页读取会跳过，播放层按不可播处理，但配置本身要保留。
+  private static func requiredString(
+    in container: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys
+  ) -> String? {
+    let decoded: String?
+    do {
+      decoded = try container.decodeIfPresent(String.self, forKey: key)
+    } catch {
+      return nil
+    }
+    guard let decoded, !decoded.isEmpty else { return nil }
+    return decoded
+  }
+
   var isEnabled: Bool { enabled?.value ?? false }
+}
+
+/// `/system/setting/MediaServers` 的响应：`{"value":[...]}`。
+/// 上游把 name/type 声明为可选，单条稀疏配置只丢自己，不能让整张表解不出来。
+nonisolated struct MediaServerConfigList: Decodable, Sendable {
+  let value: [MediaServerConf]
+
+  private enum CodingKeys: String, CodingKey {
+    case value
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    // 后端始终返回 `value` 键；未配置媒体服务器时是 `value: null`。缺键说明回包不是
+    // 这个接口（或被代理换成了别的 JSON），不能静默当成“没有服务器”。
+    guard container.contains(.value) else {
+      throw DecodingError.keyNotFound(
+        CodingKeys.value,
+        DecodingError.Context(
+          codingPath: container.codingPath, debugDescription: "媒体服务器配置缺少 value 键"))
+    }
+    let entries = try container.decodeIfPresent([LossyDecodable<MediaServerConf>].self, forKey: .value)
+    // 刻意不用 `LossyDecodable.decodeArray`：它的“非空但全部无效即报错”适合条目列表；
+    // 通用设置列表的空态合法，全部无效表示没有可用服务器，不是回包无法识别。
+    value = (entries ?? []).compactMap(\.value)
+  }
 }
 
 /// 媒体服务器类型（采用结构体模拟枚举，以保证向后兼容性）
@@ -1681,13 +1736,14 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
 /// 数据转移/保存路径配置
 struct TransferDirectoryConf: Codable, Hashable {
   /// 名称
-  let name: String
+  ///
+  /// 后端 schema 是 `Optional[str]`，目录投影可能返回 null；名称不参与手动整理的
+  /// 寻址，缺失时保留目录本身。
+  let name: String?
   /// 存储
   ///
-  /// F-135 加固：后端 schema 是 `Optional[str]`，而 `system/setting/public/Directories`
-  /// 返回的是**未经校验的原始配置**（写入路径也不做字段校验），所以该键可能缺失。
-  /// 保持非可选会让**整个目录数组**解码失败 —— 添加下载页会整体报错且重试无效。
-  /// 故取可选，缺省在生成 URI 处按「本地目录」处理。
+  /// 后端 schema 是 `Optional[str]`，目录投影可能缺这个键；保持可选避免整批目录
+  /// 解码失败。缺省按本地存储处理（跨存储比较时视为 `local`）。
   let storage: String?
   /// 下载目录
   let download_path: String?
@@ -1696,7 +1752,10 @@ struct TransferDirectoryConf: Codable, Hashable {
   /// 存储
   let library_storage: String?
   /// 转移方式
-  let transfer_type: String
+  ///
+  /// 后端 schema 是 `Optional[str]`，缺省表示沿用目录自身配置；保持非可选会让
+  /// 一条没有该键的旧配置拖垮整个目录数组。
+  let transfer_type: String?
   /// 是否刮削
   let scraping: FlexibleBool?
   /// 分类目录
@@ -3540,15 +3599,7 @@ nonisolated struct CustomRule: Codable, Identifiable, Hashable {
   }
 }
 
-/// 只容错列表内的单条旧配置，接口失败或缺少列表仍由外层解码报告。
-struct RuleListEntry<Value: Decodable>: Decodable {
-  let value: Value?
-
-  init(from decoder: Decoder) throws {
-    value = try? Value(from: decoder)
-  }
-}
-
+/// 对应 API 的返回格式：{ "data": { "value": [...] } }
 struct CustomFilterRulesResponse: Codable {
   let value: [CustomRule]
 
@@ -3558,11 +3609,11 @@ struct CustomFilterRulesResponse: Codable {
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
-    let entries = try container.decodeIfPresent([RuleListEntry<CustomRule>].self, forKey: .value) ?? []
+    let entries = try container.decodeIfPresent([LossyDecodable<CustomRule>].self, forKey: .value) ?? []
     value = Self.validRules(in: entries)
   }
 
-  static func validRules(in entries: [RuleListEntry<CustomRule>]) -> [CustomRule] {
+  static func validRules(in entries: [LossyDecodable<CustomRule>]) -> [CustomRule] {
     var ids = Set<String>()
     var names = Set<String>()
 

@@ -4493,8 +4493,8 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
     // 试看设置页的候选项：站点、目录给空列表（下载器沿用下面的下载器列表）。
     case ("GET", "site/rss"):
       return [Any]()
-    case ("GET", "system/setting/public/Directories"):
-      return ["value": [Any]()]
+    case ("GET", "download/paths"):
+      return [Any]()
     case ("GET", "system/setting/SubscribeFilterRuleGroups"):
       guard !globalSubscribeGroupsFail else { throw URLError(.networkConnectionLost) }
       return ["value": globalSubscribeGroups.map { $0 as Any } ?? NSNull()]

@@ -38,6 +38,9 @@ struct AccessPolicy {
     }
   }
 
+  /// 整理入口按文件管理/历史记录权限开放。后端读目录和提交整理使用不同的功能级权限
+  /// （v3.3.5 起 `storage.settings` 要 manage.filemanager，`transfer.history` 只要
+  /// manage.history），目录读取失败由 `ReorganizeViewModel` 容忍，不能据此关闭入口。
   func canTransfer(fromHistory: Bool) -> Bool {
     fromHistory ? canViewHistory : allows(.fileManager)
   }

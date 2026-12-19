@@ -80,8 +80,8 @@ private final class AddDownloadUnrecognizedURLProtocol: URLProtocol {
         }
         return
       }
-      let directories = box.request.url?.path.hasSuffix("/Directories") == true
-      box.succeed(with: directories ? #"{"value":[]}"# : "[]")
+      // 面板只额外请求设置和 `/download/paths`；目录列表按空返回。
+      box.succeed(with: "[]")
       return
     }
     let body = Self.bodyData(from: box.request)
