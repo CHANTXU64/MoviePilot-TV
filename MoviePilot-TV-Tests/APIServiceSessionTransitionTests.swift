@@ -189,6 +189,9 @@ extension SystemSessionBehaviorTests {
     // 第一次按 v3 发 `/storage/directories` 时凭据已过期；重登拿到的 `/system/global`
     // 是 v2.15.5，重发必须改走公开目录配置，并按 `{value:[...]}` 解码。
     await SessionRefreshURLProtocol.stub.setUnauthorizedPath("/api/v1/storage/directories")
+    // 业务请求的 401 会先触发用户探测，只有探测也确认凭据过期才会重登。
+    await SessionRefreshURLProtocol.stub.setCurrentUserFailure(
+      statusCode: 401, headers: ["WWW-Authenticate": "Bearer"])
     await SessionRefreshURLProtocol.stub.respond(
       "/system/setting/public/Directories",
       json: #"{"success":true,"data":{"value":[{"name":"v2","library_path":"/media/v2"}]}}"#)
@@ -212,6 +215,7 @@ extension SystemSessionBehaviorTests {
 
     let paths = await SessionRefreshURLProtocol.stub.requestPaths()
     XCTAssertEqual(paths.filter { $0 == "/api/v1/storage/directories" }.count, 1)
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/user/current" }.count, 1)
     XCTAssertEqual(paths.filter { $0 == "/api/v1/system/setting/public/Directories" }.count, 1)
     XCTAssertEqual(paths.filter { $0 == "/api/v1/login/access-token" }.count, 1)
   }
