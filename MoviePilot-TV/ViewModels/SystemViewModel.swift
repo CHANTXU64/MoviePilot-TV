@@ -397,7 +397,7 @@ class SystemViewModel: ObservableObject {
     ])
     .sink { [weak self] id in
       guard let self else { return }
-      // 音轨和字幕偏好缓存在 ViewModel 里，播放中切换了文本样式要重读，只重绘会停在旧值。
+      // 音轨和字幕偏好缓存在 ViewModel 里，设置页保存或迁移补写文本样式后要重读，只重绘会停在旧值。
       if id == .trackSettings { self.reloadTrackSettings() }
       self.objectWillChange.send()
     }

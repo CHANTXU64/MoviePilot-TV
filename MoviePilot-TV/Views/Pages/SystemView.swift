@@ -262,7 +262,7 @@ struct SystemView: View {
     } message: { request in
       switch request.kind {
       case .tracks:
-        Text("将清除当前账号在这台 Apple TV 上记住的音轨和字幕选择。选版记忆、首选语言和字幕模式会保留。")
+        Text("将清除当前账号在这台 Apple TV 上记住的音轨、字幕和文本样式选择。选版记忆、首选语言、字幕模式和默认文本样式会保留。")
       case .versions:
         Text("将清除当前账号在这台 Apple TV 上为电影和单集记住的版本。下次播放时自动选版，音轨和字幕选择会保留。")
       }
@@ -1848,9 +1848,9 @@ struct SystemView: View {
     case (.playback, .subtitleMode):
       return "“仅强制”平时不出字幕，只在外语对白等片段显示片源标记的翻译。手动选择的字幕优先于这里的设置。"
     case (.playback, .defaultTextStyle):
-      return "“字幕自带样式”会保留字幕的字体、排版和特效。不支持时沿用上次选的系统样式。也可以在播放时切换，选择会保存到当前账号。"
+      return "“字幕自带样式”会保留字幕的字体、排版和特效，不支持时沿用上次选的系统样式。这里改的是默认样式；播放时也可以切换，改的只对当前这部片生效（剧集是这一部剧）。"
     case (.playback, .clearTrackMemory):
-      let summary = "清除当前账号在这台 Apple TV 上记住的音轨和字幕选择。下次播放时按首选语言和字幕模式重新选择。"
+      let summary = "清除当前账号在这台 Apple TV 上记住的音轨、字幕和文本样式选择。下次播放时按首选语言、字幕模式和默认文本样式重新选择。"
       return !apiService.accountData.hasPreferenceAccount ? summary + "账号信息恢复后才能清除。" : summary
     case (.playback, .clearVersionMemory):
       let summary = "手动切换版本后，再次播放同一部电影或同一集时会优先使用上次的版本。清除后恢复自动选版。"

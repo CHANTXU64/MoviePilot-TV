@@ -602,7 +602,11 @@ final class AetherPlayer {
 
   /// 载入并自动起播。换集时只根据新片源算起播偏好，上一条目的轨道表还在引擎中。
   func load(_ payload: PlaybackPayload, startTime: Double?, selection: TrackSelectionPolicy) {
-    subtitleStyle = selection.settings.subtitleStyle
+    // 这一部片记过的样式优先；没有记忆（含花絮、光盘副标题）时用账号默认。
+    // 记忆里还没落下系统样式时，用账号默认补上（设备级旧样式的迁移可能晚于上一次记样式）。
+    let defaultStyle = selection.settings.subtitleStyle
+    subtitleStyle =
+      selection.memory.subtitleStyle?.adoptingSystemStyle(from: defaultStyle) ?? defaultStyle
     let preferences = selection.loadPreferences()
     var next = ActiveLoad(generation: active.generation &+ 1)
     next.payload = payload
@@ -944,7 +948,7 @@ final class AetherPlayer {
   /// 显示当前实际生效的样式。轨道还在切换或图片字幕没有可调整的文字时不显示菜单。
   var textStyleMenu: TextStyleMenu? {
     // 远程 HLS 的字幕由 AVPlayer 画（引擎把外挂注入成 WebVTT rendition）时改样式无效，偏好却会
-    // 写进账号，所以不提供菜单。注入失败回退到应用绘制时引擎照常投递 cue，那时菜单仍然可用。
+    // 记进这一部片的记忆，所以不提供菜单。注入失败回退到应用绘制时引擎照常投递 cue，那时菜单仍然可用。
     // 用的是可观察的投递状态，外挂晚到后菜单会自己出现。
     if engine?.videoRoute == .remoteBypass, !hasOverlaySubtitleDelivery { return nil }
     guard subtitleMode != .off, loadingSubtitleTrackID == nil, let track = activeSubtitleTrack,

@@ -171,19 +171,25 @@ final class PlaybackSession: Identifiable {
     itemDidLoad()
   }
 
-  /// 播放器和设置页共用当前账号的样式。自动换轨和不支持的样式回退都不改偏好。
+  /// 设置页存当前账号的默认样式，播放器里切换只记这一部片（剧集记整部剧），不改账号默认。
+  /// 自动换轨和不支持的样式回退都不改偏好。
   @discardableResult
   func selectTextStyle(_ style: SubtitleTextStyle, trackID: Int) -> Bool {
     guard !isStopped, scope.canContinue, let player,
       player.selectTextStyle(style, trackID: trackID) else { return false }
     // 存储里可能是刚迁移进来的最新值（开播后才核实完成、迁移完成），不能拿开播时的快照整份覆盖。
-    // 也要按当前轨的真实能力合并：SRT 上改系统样式不该把「下一部 ASS 用自带样式」的偏好抹掉。
+    // 也要按当前轨的真实能力合并：SRT 上改系统样式不该把这部片「下一条 ASS 用自带样式」的偏好抹掉。
     let supportsEmbedded = player.textStyleMenu?.supportsEmbedded ?? false
-    var settings = trackStore.settings
-    settings.subtitleStyle.select(style, supportsEmbedded: supportsEmbedded)
-    trackStore.settings = settings
+    // 花絮版本和光盘副标题不读写记忆，只用账号默认（与 trackKey 同一道门禁）。
+    let identity = isPlayingExtra ? nil : mainTrackIdentity
+    let defaultStyle = trackStore.settings.subtitleStyle
+    var preference = trackStore.memory(for: identity?.key, serverKey: identity?.serverKey)
+      .subtitleStyle?.adoptingSystemStyle(from: defaultStyle) ?? defaultStyle
+    preference.select(style, supportsEmbedded: supportsEmbedded)
+    trackStore.rememberTextStyle(
+      preference, for: identity?.key, serverKey: identity?.serverKey)
     // 迁移补上的系统样式播放器还不知道，同步过去，菜单和后续选择都按最新值来。
-    player.adoptStoredStyle(settings.subtitleStyle)
+    player.adoptStoredStyle(preference)
     return true
   }
 

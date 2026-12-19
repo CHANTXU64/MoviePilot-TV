@@ -8,7 +8,7 @@
 // 本文件改自 Swiftfin：Shared/Views/VideoPlayer/Components/Toolbar/ActionButtons/SubtitleActionButton.swift
 // Modifications for MoviePilot-TV are also licensed under MPL-2.0.
 //
-// 修改：字幕轨使用 MoviePilot-TV 的适配类型，文本样式与「播放」设置共用按账号保存的选择。
+// 修改：字幕轨使用 MoviePilot-TV 的适配类型；文本样式取设置页的默认值或这一部片的记忆（剧集取整部剧）。
 //
 
 import SwiftUI

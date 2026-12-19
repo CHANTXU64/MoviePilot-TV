@@ -4,7 +4,7 @@ import XCTest
 
 @MainActor
 extension SystemSessionBehaviorTests {
-  func testDefaultTextStylePreservesTheLastSystemProfileSelectedDuringPlayback() throws {
+  func testDefaultTextStyleKeepsTheLastSelectedSystemProfile() throws {
     let service = APIService.isolatedTestingInstance()
     let account = sessionToken(userId: 61, accessToken: "style-test", userName: "style-test")
     service.replaceSessionForTesting(

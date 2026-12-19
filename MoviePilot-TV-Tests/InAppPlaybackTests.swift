@@ -2,6 +2,7 @@ import enum AetherEngine.AudioDelivery
 import enum AetherEngine.PlaybackState
 import struct AetherEngine.RebufferProgress
 import struct AetherEngine.SeekEvent
+import struct AetherEngine.TrackInfo
 import Combine
 import CoreGraphics
 import Network
@@ -5941,7 +5942,9 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertTrue(session.selectTextStyle(.embedded, trackID: trackID))
     XCTAssertEqual(player.textStyleMenu?.selection, .embedded)
     XCTAssertEqual(
-      store.settings.subtitleStyle, .init(prefersEmbedded: true, profileID: "large"))
+      store.memory(for: session.trackKey).subtitleStyle,
+      .init(prefersEmbedded: true, profileID: "large"))
+    XCTAssertEqual(store.settings.subtitleStyle, .init(profileID: "large"), "播放器里切换不改账号默认")
     let renderer = try XCTUnwrap(player.assRenderer)
     // 自带样式按「片源时间 − 字幕偏移」取字幕；暂停时片源时间不动，改偏移只改变这一项。
     let timeAtOffset = player.assSubtitleTime
@@ -5962,11 +5965,16 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(player.generation, generation)
     XCTAssertEqual(player.position, position, accuracy: 0.01)
     XCTAssertFalse(player.isPlaying)
-    XCTAssertEqual(store.settings.subtitleStyle, .init(profileID: "classic", hasChosenSystemStyle: true))
+    XCTAssertEqual(
+      store.memory(for: session.trackKey).subtitleStyle,
+      .init(profileID: "classic", hasChosenSystemStyle: true))
+    XCTAssertEqual(store.settings.subtitleStyle, .init(profileID: "large"))
     XCTAssertEqual(store.settings.audio, .english)
     session.stop()
     XCTAssertFalse(session.selectTextStyle(.embedded, trackID: trackID))
-    XCTAssertEqual(store.settings.subtitleStyle.defaultStyle, .system("classic"))
+    XCTAssertEqual(
+      store.memory(for: session.trackKey).subtitleStyle?.defaultStyle, .system("classic"))
+    XCTAssertEqual(store.settings.subtitleStyle.defaultStyle, .system("large"))
     await reporter.waitForQueued()
   }
 
@@ -6006,14 +6014,17 @@ final class PlaybackCoordinatorTests: XCTestCase {
     defaults.set("large", forKey: "swiftfin.captionProfileID")
     XCTAssertTrue(session.selectTextStyle(.embedded, trackID: trackID))
     XCTAssertEqual(
-      store.settings.subtitleStyle, .init(prefersEmbedded: true, profileID: "large"),
+      store.memory(for: session.trackKey).subtitleStyle,
+      .init(prefersEmbedded: true, profileID: "large"),
       "不能拿开播时的快照覆盖刚迁移进来的系统样式")
+    XCTAssertEqual(
+      store.settings.subtitleStyle, .init(profileID: "large"), "迁移结果留在账号默认里")
     XCTAssertEqual(player.subtitleStyle.profileID, "large", "播放器也要跟上迁移后的值")
     XCTAssertNil(defaults.string(forKey: "swiftfin.captionProfileID"), "迁移落盘后删旧键")
     await reporter.waitForQueued()
   }
 
-  /// SRT 轨上改系统样式不能取消「自带样式」偏好：下一部 ASS 片还要按这个偏好走。
+  /// SRT 轨上改系统样式不能取消这部片的「自带样式」偏好：同剧下一集的 ASS 轨还要按这个偏好走。
   func testSystemStyleOnTextTrackKeepsEmbeddedPreference() async throws {
     let suite = UUID().uuidString
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -6046,10 +6057,211 @@ final class PlaybackCoordinatorTests: XCTestCase {
 
     XCTAssertTrue(session.selectTextStyle(.system("classic"), trackID: trackID))
     XCTAssertEqual(
-      store.settings.subtitleStyle,
+      store.memory(for: session.trackKey).subtitleStyle,
       .init(prefersEmbedded: true, profileID: "classic", hasChosenSystemStyle: true),
-      "SRT 上改系统样式不能取消自带样式偏好")
+      "SRT 上改系统样式不能取消这部片的自带样式偏好")
+    XCTAssertEqual(
+      store.settings.subtitleStyle, .init(prefersEmbedded: true, profileID: "large"),
+      "账号默认不变")
     XCTAssertTrue(player.subtitleStyle.prefersEmbedded, "播放器要保持同一结论")
+    await reporter.waitForQueued()
+  }
+
+  /// 样式记忆按片生效：同一部片再播用上次选的样式，另一部片仍用设置里的默认。
+  func testTextStyleMemoryIsUsedByTheSameTitleAndNotByAnother() async throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = TrackMemoryStore(profile: "a", defaults: defaults)
+    store.settings = .init(audio: .english, subtitleStyle: .init(profileID: "large"))
+    let movie = ServerMediaItem(id: "m1", kind: .movie)
+    let identity = try XCTUnwrap(
+      TrackMemoryStore.Identity(item: movie, server: stubEmbyConnection.serverName, workTMDBID: nil))
+    store.rememberTextStyle(
+      .init(prefersEmbedded: true, profileID: "large"),
+      for: identity.key, serverKey: identity.serverKey)
+
+    func makeSession(_ item: ServerMediaItem) -> (PlaybackSession, PlaybackReporter) {
+      let source = ServerMediaSource(id: "v", container: "mkv")
+      let payload = PlaybackPayload(
+        media: .url(URL(string: "http://lan.playback-tests.local/Videos/\(item.id)/stream.mkv")!))
+      let stream = PreparedStream(
+        item: item, source: source, sources: [source], playSessionID: "style-\(item.id)",
+        primary: PlaybackRoute(kind: .embyDirect, payload: payload), fallbacks: [],
+        capabilities: .all)
+      let reporter = PlaybackReporter(scope: makePlaybackScope())
+      let session = PlaybackSession(
+        prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
+        reporter: reporter, trackStore: store, startup: .init(requested: .now))
+      return (session, reporter)
+    }
+
+    let (same, sameReporter) = makeSession(movie)
+    let (sameScreen, _) = try await startScreenWithEngineStandIn(same)
+    XCTAssertEqual(
+      same.player?.subtitleStyle, SubtitleStylePreference(prefersEmbedded: true, profileID: "large"),
+      "同一部片再播沿用上次选的样式")
+    sameScreen.stop()
+    same.stop()
+    await sameReporter.waitForQueued()
+
+    let (other, otherReporter) = makeSession(ServerMediaItem(id: "m2", kind: .movie))
+    let (otherScreen, _) = try await startScreenWithEngineStandIn(other)
+    XCTAssertEqual(
+      other.player?.subtitleStyle, SubtitleStylePreference(profileID: "large"),
+      "另一部片仍用设置里的默认")
+    otherScreen.stop()
+    other.stop()
+    await otherReporter.waitForQueued()
+  }
+
+  /// 样式记忆跟音轨字幕共用一条按片记录：同剧跨集共用，写样式不抹掉轨道，关字幕不抹掉样式。
+  func testTextStyleMemorySharesTheSeriesEntryWithTrackMemory() throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = TrackMemoryStore(profile: "a", defaults: defaults)
+    let first = try XCTUnwrap(
+      TrackMemoryStore.Identity(
+        item: ServerMediaItem(id: "e1", kind: .episode, seriesID: "s1"), server: "emby",
+        workTMDBID: nil))
+    let second = try XCTUnwrap(
+      TrackMemoryStore.Identity(
+        item: ServerMediaItem(id: "e2", kind: .episode, seriesID: "s1"), server: "emby",
+        workTMDBID: nil))
+    XCTAssertEqual(first.key, second.key, "同一部剧的不同集共用按剧身份")
+    let audio = PlayerTrack(id: 1, language: "ja", codec: "aac")
+    store.remember(.audio(audio), for: first.key, serverKey: first.serverKey, tracks: [audio])
+    store.rememberTextStyle(
+      .init(prefersEmbedded: true, profileID: "large"),
+      for: second.key, serverKey: second.serverKey)
+    XCTAssertEqual(store.memory(for: first.key).audio?.language, "ja", "写样式不能抹掉音轨记忆")
+    XCTAssertEqual(
+      store.memory(for: second.key).subtitleStyle,
+      SubtitleStylePreference(prefersEmbedded: true, profileID: "large"))
+    store.remember(.subtitle(nil), for: first.key)
+    XCTAssertEqual(
+      store.memory(for: second.key).subtitleStyle,
+      SubtitleStylePreference(prefersEmbedded: true, profileID: "large"),
+      "关字幕不能抹掉样式记忆")
+  }
+
+  /// 认出 TMDB 编号后样式随条目从服务器键并进作品键。
+  func testTextStyleMemoryFollowsMergedIdentity() throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = TrackMemoryStore(profile: "a", defaults: defaults)
+    let serverKey = TrackMemoryStore.Key.server(name: "emby", type: "movie", id: "m9")
+    let workKey = TrackMemoryStore.Key.tmdb(TMDBRef(type: "movie", id: 9))
+    store.rememberTextStyle(.init(prefersEmbedded: true, profileID: "large"), for: serverKey)
+    let audio = PlayerTrack(id: 2, language: "eng", codec: "aac")
+    store.remember(.audio(audio), for: workKey, serverKey: serverKey, tracks: [audio])
+    XCTAssertEqual(
+      store.memory(for: workKey).subtitleStyle,
+      SubtitleStylePreference(prefersEmbedded: true, profileID: "large"),
+      "作品身份接手时不能丢样式")
+    XCTAssertEqual(
+      store.memory(for: serverKey).subtitleStyle,
+      SubtitleStylePreference(prefersEmbedded: true, profileID: "large"), "两种身份都读得到")
+  }
+
+  /// 记忆里只有「自带样式」、没落下系统样式时用账号默认补上（设备级旧样式的迁移可能晚到）。
+  func testRememberedTextStyleTakesTheDefaultSystemStyleUntilOneIsChosen() async throws {
+    XCTAssertEqual(
+      SubtitleStylePreference(prefersEmbedded: true).adoptingSystemStyle(from: .init(profileID: "large")),
+      .init(prefersEmbedded: true, profileID: "large"))
+    XCTAssertEqual(
+      SubtitleStylePreference(profileID: "classic").adoptingSystemStyle(from: .init(profileID: "large")),
+      .init(profileID: "classic"), "选过的系统样式不被默认改写")
+    XCTAssertEqual(
+      SubtitleStylePreference(hasChosenSystemStyle: true).adoptingSystemStyle(
+        from: .init(profileID: "large")),
+      .init(hasChosenSystemStyle: true), "明确选了跟随系统也不补")
+
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = TrackMemoryStore(profile: "a", defaults: defaults)
+    store.settings = .init(subtitleStyle: .init(profileID: "large"))
+    let movie = ServerMediaItem(id: "m5", kind: .movie)
+    let identity = try XCTUnwrap(
+      TrackMemoryStore.Identity(item: movie, server: stubEmbyConnection.serverName, workTMDBID: nil))
+    store.rememberTextStyle(
+      .init(prefersEmbedded: true), for: identity.key, serverKey: identity.serverKey)
+
+    let source = ServerMediaSource(id: "v", container: "mkv")
+    let payload = PlaybackPayload(
+      media: .url(URL(string: "http://lan.playback-tests.local/Videos/m5/stream.mkv")!))
+    let stream = PreparedStream(
+      item: movie, source: source, sources: [source], playSessionID: "style-default",
+      primary: PlaybackRoute(kind: .embyDirect, payload: payload), fallbacks: [], capabilities: .all)
+    let reporter = PlaybackReporter(scope: makePlaybackScope())
+    let session = PlaybackSession(
+      prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
+      reporter: reporter, trackStore: store, startup: .init(requested: .now))
+    let (screen, _) = try await startScreenWithEngineStandIn(session)
+    XCTAssertEqual(
+      session.player?.subtitleStyle,
+      SubtitleStylePreference(prefersEmbedded: true, profileID: "large"),
+      "没记过系统样式时用账号默认补上")
+    screen.stop()
+    session.stop()
+    await reporter.waitForQueued()
+  }
+
+  /// 光盘副标题上切文本样式不能写正片记忆，也不改账号默认。
+  func testDiscSubtitleTextStyleSwitchKeepsMainTitleMemory() async throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = TrackMemoryStore(profile: "a", defaults: defaults)
+    store.settings = .init(audio: .english, subtitleStyle: .init(profileID: "large"))
+    let source = ServerMediaSource(id: "iso", container: "iso", runtimeSeconds: 7200)
+    let item = ServerMediaItem(
+      id: "e1", kind: .movie, name: "片", runtimeSeconds: 7200, externalIDs: ["tmdb": "700"])
+    let stream = PreparedStream(
+      item: item, source: source, sources: [source], playSessionID: "disc-style",
+      primary: PlaybackRoute(
+        kind: .embyDirect,
+        payload: PlaybackPayload(
+          media: .url(URL(string: "http://lan.playback-tests.local/Videos/e1/stream.iso?Static=true")!))),
+      fallbacks: [], capabilities: .all)
+    let reporter = PlaybackReporter(scope: makePlaybackScope())
+    let session = PlaybackSession(
+      prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
+      reporter: reporter, trackStore: store, startup: .init(requested: .now))
+    let (screen, signals) = try await startScreenWithEngineStandIn(session)
+    let player = screen.enginePlayer
+    defer { screen.stop() }
+    signals.discTitles = [.init(id: 0, durationSeconds: 7200), .init(id: 1, durationSeconds: 300)]
+    signals.selectedDiscTitleID = 0
+    signals.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback }
+    let mainKey = try XCTUnwrap(session.trackKey)
+    store.rememberTextStyle(
+      .init(prefersEmbedded: true, profileID: "large"), for: mainKey)
+
+    screen.selectDiscTitle(1)
+    XCTAssertTrue(session.isPlayingExtra, "光盘副标题算离开正片")
+    try await signals.waitUntilEngineTakesOver(player)
+    XCTAssertEqual(
+      player.subtitleStyle, SubtitleStylePreference(profileID: "large"), "副标题只看账号默认")
+
+    let trackID = 9
+    signals.subtitleTracks = [
+      TrackInfo(id: trackID, name: "SRT", codec: "subrip", language: "zh", isDefault: true)
+    ]
+    player.selectSubtitleTrack(trackID)
+    signals.activeSubtitleTrackIndex = trackID
+    try await waitUntil { player.textStyleMenu != nil }
+    XCTAssertTrue(session.selectTextStyle(.system("classic"), trackID: trackID))
+    XCTAssertEqual(
+      store.memory(for: mainKey).subtitleStyle,
+      SubtitleStylePreference(prefersEmbedded: true, profileID: "large"),
+      "副标题上切样式不能改正片记忆")
+    XCTAssertEqual(store.settings.subtitleStyle, .init(profileID: "large"), "也不改账号默认")
+    session.stop()
     await reporter.waitForQueued()
   }
 

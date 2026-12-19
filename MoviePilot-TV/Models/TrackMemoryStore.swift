@@ -6,7 +6,7 @@ nonisolated enum SubtitleTextStyle: Hashable, Sendable {
   case system(String?)
 }
 
-nonisolated struct SubtitleStylePreference: Equatable, Sendable {
+nonisolated struct SubtitleStylePreference: Equatable, Codable, Sendable {
   var prefersEmbedded = false
   var profileID: String?
   /// 用户明确选过**系统样式**，包括选「跟随系统」。选自带样式不算：那时系统样式还没着落，
@@ -28,6 +28,17 @@ nonisolated struct SubtitleStylePreference: Equatable, Sendable {
       if supportsEmbedded { prefersEmbedded = false }
       hasChosenSystemStyle = true
     }
+  }
+}
+
+nonisolated extension SubtitleStylePreference {
+  /// 设备级旧样式的迁移发生在读取账号设置时，可能晚于这部片第一次记下样式。
+  /// 从没明确选过系统样式（选过「跟随系统」也算选过）时，用账号默认补上系统样式。
+  func adoptingSystemStyle(from fallback: SubtitleStylePreference) -> SubtitleStylePreference {
+    guard profileID == nil, !hasChosenSystemStyle else { return self }
+    var filled = self
+    filled.profileID = fallback.profileID
+    return filled
   }
 }
 
@@ -140,6 +151,8 @@ nonisolated struct TrackMemory: Codable, Equatable, Sendable {
   var subtitle: Subtitle?
   var audioOrdinal: Ordinal?
   var subtitleOrdinal: Ordinal?
+  /// 手动选过的文本样式。只在播放器里切换时写，账号默认样式仍是 `TrackSettings.subtitleStyle`。
+  var subtitleStyle: SubtitleStylePreference?
 }
 
 /// 账号随播放会话冻结。每次写入只更新手动选择的那一项，不把另一项的自动决策一起记下。
@@ -363,13 +376,29 @@ struct TrackMemoryStore {
   }
 
   func remember(_ change: ManualTrackChoice, for key: Key?, serverKey: Key? = nil, tracks: [PlayerTrack] = []) {
-    _ = access(key, serverKey: serverKey, change: change, tracks: tracks)
+    switch change {
+    case .audio(let track):
+      _ = access(key, serverKey: serverKey, change: .audio(track), tracks: tracks)
+    case .subtitle(let track):
+      _ = access(key, serverKey: serverKey, change: .subtitle(track), tracks: tracks)
+    }
+  }
+
+  /// 播放器里切换的文本样式。与手动选轨分开，引擎回报的选轨事件里没有这一项。
+  func rememberTextStyle(_ style: SubtitleStylePreference, for key: Key?, serverKey: Key? = nil) {
+    _ = access(key, serverKey: serverKey, change: .subtitleStyle(style))
+  }
+
+  private enum Change {
+    case audio(PlayerTrack)
+    case subtitle(PlayerTrack?)
+    case subtitleStyle(SubtitleStylePreference)
   }
 
   /// 读写共用身份解析。只认出服务器编号时沿用已有关联，补齐 TMDB 编号时合并旧记录；
   /// 读取触发的自动合并写回按维护写入处理，待核对期间仍返回合并结果但不改写磁盘。
   private func access(
-    _ key: Key?, serverKey: Key?, change: ManualTrackChoice?, tracks: [PlayerTrack] = []
+    _ key: Key?, serverKey: Key?, change: Change?, tracks: [PlayerTrack] = []
   ) -> TrackMemory {
     guard let key, hasStorage else { return .init() }
     let original = entries
@@ -381,7 +410,7 @@ struct TrackMemoryStore {
     if case .tmdb = key, let serverKey, case .server = serverKey {
       if let index = list.firstIndex(where: { $0.matches(serverKey) }) {
         if list[index].key == serverKey {
-          // 旧版可能分开存过两条。保留作品已有的手动选择，逐项补全缺失的音轨或字幕。
+          // 旧版可能分开存过两条。保留作品已有的手动选择，逐项补全缺失的音轨、字幕和文本样式。
           let local = list.remove(at: index).memory
           if entry.memory.audio == nil {
             entry.memory.audio = local.audio
@@ -390,6 +419,9 @@ struct TrackMemoryStore {
           if entry.memory.subtitle == nil {
             entry.memory.subtitle = local.subtitle
             entry.memory.subtitleOrdinal = local.subtitleOrdinal
+          }
+          if entry.memory.subtitleStyle == nil {
+            entry.memory.subtitleStyle = local.subtitleStyle
           }
         } else {
           // 服务器条目重新刮削到了另一部作品，只解除旧关联，不把旧作品的选择带过来。
@@ -405,6 +437,8 @@ struct TrackMemoryStore {
     case .subtitle(let track):
       entry.memory.subtitle = track.map { .track(TrackFeatures($0)) } ?? .off
       entry.memory.subtitleOrdinal = track.flatMap { TrackMemory.Ordinal($0, in: tracks) }
+    case .subtitleStyle(let style):
+      entry.memory.subtitleStyle = style
     case nil: break
     }
     if entry.memory != TrackMemory() { list.append(entry) }

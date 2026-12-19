@@ -9,7 +9,7 @@
 // Modifications for MoviePilot-TV are also licensed under MPL-2.0.
 //
 // 修改：
-// - 系统字幕样式由播放会话按账号选择，未指定或样式已删除时跟随系统。
+// - 系统字幕样式由播放会话选择（本片记忆优先，否则账号默认），未指定或样式已删除时跟随系统。
 // - 字幕来自 AetherEngine（`SubtitleSnapshot`），布局不再交给 MPVUI 的 `MPVTextSubtitleOverlay`：
 //   文字字幕默认放在画面底部居中，有对齐或 `\pos` 锚点时按锚点放；PGS 等图片字幕按引擎给的位置画在画面上。
 //   带锚点的长句在画面内换行，会越出画面时整块挪回画面里。排版拆成 `TextSubtitleLayer`，样式和字号由外面给。
