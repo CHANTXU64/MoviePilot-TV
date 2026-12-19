@@ -25,7 +25,9 @@ private actor TrendingGate {
 
 @MainActor
 final class SearchTrendingModelTests: XCTestCase {
-  private func makeService(discovery: Bool = true, subscribe: Bool = false) -> APIService {
+  private func makeService(
+    discovery: Bool = true, subscribe: Bool = false, features: [String: Bool] = [:]
+  ) -> APIService {
     let service = APIService.isolatedTestingInstance()
     service.baseURLForTesting = "http://search-trending.local"
     service.tokenForTesting = "trending-token"
@@ -34,6 +36,7 @@ final class SearchTrendingModelTests: XCTestCase {
       token_type: "bearer",
       super_user: FlexibleBool(false),
       permissions: ["discovery": discovery, "search": false, "subscribe": subscribe],
+      features: features,
       user_id: 11,
       user_name: "trending-user",
       avatar: nil
@@ -279,5 +282,73 @@ final class SearchTrendingModelTests: XCTestCase {
     XCTAssertEqual(recorder.paths, [], "没有推荐权限时不发请求")
     XCTAssertTrue(model.items.isEmpty)
     XCTAssertNil(model.errorMessage, "没有权限不是加载失败")
+  }
+
+  /// 切到无权限的货架再切回来：必须能重新取，不能被 `load` 的去重挡住留下永久空白。
+  func testSwitchThroughDeniedShelfKeepsAllowedShelfReloadable() async throws {
+    // 订阅分享权限关闭：普通推荐档仍有权限，分享档无权限。
+    let service = makeService(subscribe: false)
+    let recorder = TrendingFetchRecorder()
+    let model = SearchTrendingModel(
+      apiService: service,
+      fetchRecommend: { path in
+        recorder.paths.append(path)
+        return [MediaInfo(tmdb_id: 1, title: "热门", type: "电影")]
+      },
+      fetchSubscriptionShares: { path in
+        recorder.paths.append(path)
+        return [MediaInfo(tmdb_id: 2, title: "分享", type: "电影")]
+      }
+    )
+
+    var allowed = makeRequest(service)
+    allowed.selection = TopShelfSelection(
+      shelfID: TopShelfSelectionPolicy.defaultShelfID, title: "热门")
+    var denied = makeRequest(service, path: "subscribe/shares", isSubscriptionShare: true)
+    denied.selection = TopShelfSelection(
+      exploration: ExploreConfiguration(source: .subscriptionShare))
+
+    await model.load(allowed)
+    XCTAssertEqual(model.items.map(\.title), ["热门"])
+
+    await model.load(denied)
+    XCTAssertTrue(model.items.isEmpty, "无权限的档不能留下上一档的卡片")
+    XCTAssertNil(model.errorMessage, "没有权限不是加载失败")
+
+    await model.load(allowed)
+    XCTAssertEqual(model.items.map(\.title), ["热门"], "切回有权限的档要重新取")
+    XCTAssertEqual(
+      recorder.paths, [TopShelfSelectionPolicy.defaultShelfID, TopShelfSelectionPolicy.defaultShelfID],
+      "只有有权限的那一档真的发过请求")
+  }
+
+  /// 功能级权限拆分：关掉推荐、保留探索时，普通推荐档被拦，探索档照常放行。
+  func testRecommendShelfRequiresRecommendPermissionWhileExploreShelfIsAllowed() async throws {
+    let service = makeService(features: ["discovery.recommend": false])
+    let recorder = TrendingFetchRecorder()
+    let model = SearchTrendingModel(
+      apiService: service,
+      fetchRecommend: { path in
+        recorder.paths.append(path)
+        return [MediaInfo(tmdb_id: 1, title: "探索结果", type: "电影")]
+      },
+      fetchSubscriptionShares: { _ in [] }
+    )
+
+    var recommend = makeRequest(service)
+    recommend.selection = TopShelfSelection(
+      shelfID: TopShelfSelectionPolicy.defaultShelfID, title: "热门")
+    let exploration = ExploreConfiguration(source: .themoviedb)
+    var explore = makeRequest(service, path: exploration.apiPath, title: "探索")
+    explore.selection = TopShelfSelection(exploration: exploration)
+
+    await model.load(recommend)
+    XCTAssertTrue(model.items.isEmpty, "关掉推荐权限后普通推荐档不该出内容")
+    XCTAssertTrue(recorder.paths.isEmpty, "没有推荐权限就不该发请求")
+    XCTAssertNil(model.errorMessage, "没有权限不是加载失败")
+
+    await model.load(explore)
+    XCTAssertEqual(model.items.map(\.title), ["探索结果"], "探索档只看探索权限")
+    XCTAssertEqual(recorder.paths, [exploration.apiPath])
   }
 }

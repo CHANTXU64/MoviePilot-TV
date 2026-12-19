@@ -13,8 +13,8 @@ final class SearchSuggestionStore: ObservableObject {
 
   static let shared = SearchSuggestionStore()
 
-  /// 只在清空时递增；已打开的搜索页据此把正在显示的补全候选立即撤下。
-  /// 收集本身不递增，浏览页面不该让搜索页反复重算。
+  /// 清空或后台读盘完成时递增；已打开的搜索页据此把正在显示的补全候选立即撤下、
+  /// 设置页据此重算记录摘要。收集本身不递增，浏览页面不该让搜索页反复重算。
   @Published private(set) var revision = 0
 
   /// 单账号上限。满了淘汰最久没出现的；不按时间过期，几周前看到的也要能补出来。
@@ -100,6 +100,8 @@ final class SearchSuggestionStore: ObservableObject {
     pendingNames = [:]
     byProfile = merged
     loaded = true
+    // 读盘是后台完成的：设置页可能早就显示过「无记录」，这里要让它重算一次。
+    revision &+= 1
     // 只有读盘前收下了新名字才需要写回；单纯读盘不重写整份文件。
     if hasPendingNames { scheduleFlush() }
   }

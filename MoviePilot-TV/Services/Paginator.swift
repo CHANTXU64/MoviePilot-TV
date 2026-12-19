@@ -278,7 +278,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   }
 
   private func retryAfterError(autoSettle: Bool) async {
-    guard hasError, !isLoading else { return }
+    // 退役的分页器只作展示快照：不能在这里改写 `hasMore` 之类的加载状态。
+    guard !isRetired, hasError, !isLoading else { return }
     consecutiveErrorCount = 0
     hasMore = true
     await runLoadSequence(autoSettle: autoSettle)
@@ -292,6 +293,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 自动重试有冷却：同一次断网不会每次触底都重发，也不会反复弹同一条失败提示；冷却过后
   /// 再触底就能继续，网络恢复后不需要退出页面重进。
   public func loadMoreOrRetryAfterError(_ currentItemId: ItemType.ID? = nil) async {
+    guard !isRetired else { return }
     if hasError, autoRetryCoolingDown { return }
     guard hasError, !hasMore else {
       await loadMore(currentItemId)
@@ -370,7 +372,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   ///
   /// 卡片还能正常聚焦、进详情，但它不再加载下一页、也不再重试：
   /// `cancel()` 只停当前请求，之后触底仍会重新发起旧词的请求。
-  public private(set) var isRetired = false
+  @Published public private(set) var isRetired = false
 
   /// 退役：取消在途请求，并让后续的加载与重试全部失效。
   public func retire() {

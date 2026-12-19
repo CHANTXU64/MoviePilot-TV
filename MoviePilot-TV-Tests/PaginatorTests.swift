@@ -1817,6 +1817,44 @@ final class PaginatorTests: XCTestCase {
 
     XCTAssertEqual(fetchCount, countBeforeRetire, "退役后任何入口都不能再发请求")
   }
+
+  /// 退役后的重试入口不能把已经判终的加载状态改回可以继续加载。
+  @MainActor
+  func testRetiredPaginatorDoesNotReopenLoadingAfterRetryEntries() async {
+    var fetchCount = 0
+    let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
+      threshold: 1,
+      fetcher: { _ in
+        fetchCount += 1
+        throw TestFailure.expected
+      },
+      processor: { items, incoming in
+        items.append(contentsOf: incoming)
+        return !incoming.isEmpty
+      },
+      onReset: {}
+    )
+
+    await paginator.refresh()
+    // 连续失败到上限后 `hasMore` 变 false；此后再重试，若没拦退役就会把它改回 true。
+    while paginator.hasMore && fetchCount < 10 {
+      await paginator.loadMore(nil)
+    }
+    XCTAssertFalse(paginator.hasMore, "连续失败后应停止后续加载")
+    XCTAssertTrue(paginator.hasError, "仍处于错误态")
+
+    let hasMoreBeforeRetire = paginator.hasMore
+    let countBeforeRetire = fetchCount
+    paginator.retire()
+
+    await paginator.retryAfterError()
+    XCTAssertEqual(paginator.hasMore, hasMoreBeforeRetire, "退役后重试不能把 hasMore 改回 true")
+
+    await paginator.loadMoreOrRetryAfterError(nil)
+    XCTAssertEqual(paginator.hasMore, hasMoreBeforeRetire, "退役后触底重试同样不能改写加载状态")
+    XCTAssertEqual(fetchCount, countBeforeRetire, "退役后不能发请求")
+  }
 }
 
 @MainActor

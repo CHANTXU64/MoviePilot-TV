@@ -44,8 +44,9 @@ final class SearchRecordsLogoutObserver {
     started = true
 
     manager.sessions
-      .sink { [weak self] state in
-        guard let self, let key = state.profileKey else { return }
+      .sink { [weak self] _ in
+        // 用 `apiService.profileKey`：冷启动只恢复出本地用户时，会话状态里的 profileKey 还是 nil。
+        guard let self, let key = manager.current.profileKey else { return }
         self.lastProfileKey = key
       }
       .store(in: &cancellables)

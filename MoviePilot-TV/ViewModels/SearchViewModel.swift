@@ -247,7 +247,8 @@ class SearchViewModel: ObservableObject {
 
   // MARK: - 聚合搜索状态
 
-  /// 当前**显示的**聚合结果对应的搜索词。只有结果真的换入后才更新。
+  /// 最近一次跑完（有结果或确认无结果）的聚合检索词，用来判断「结果是否还对得上搜索框」。
+  /// 屏幕上显示的是哪一轮，另由 `displayedTarget` 决定。
   @Published private(set) var unifiedQuery: String = ""
   /// 一次聚合搜索的身份：搜索词 + 媒体来源。两者任一变化都算另一次搜索。
   struct UnifiedSearchTarget: Equatable {
@@ -687,10 +688,15 @@ class SearchViewModel: ObservableObject {
       .compactMap { $0.object as? SearchDefaultsChange }
       .receive(on: DispatchQueue.main)
       .sink { [weak self] change in
+        // 通知里的 profileKey 非空；当前会话读不到账号（nil）时不算同一账号，不能套用别人的默认来源。
         guard let self, change.profileKey == self.apiService.profileKey else { return }
         guard self.mediaSearchSource != change.defaultMediaSearchSource else { return }
         self.mediaSearchSource = change.defaultMediaSearchSource
+        // 上一来源的失败提示不再对得上，先撤下；要重搜时下面会按新身份再排一次。
+        self.unifiedErrorMessage = nil
         // 来源是聚合搜索身份的一部分：同一个词在不同来源下是另一批结果，得重搜一次。
+        // 只在聚合标签下排：资源/字幕标签不该因为改默认来源而清掉聚合结果。
+        guard self.searchType == .unified else { return }
         self.scheduleUnifiedAutoSearch(afterDebounce: true)
       }
       .store(in: &cancellables)
@@ -849,7 +855,8 @@ class SearchViewModel: ObservableObject {
     guard afterDebounce else {
       Task { @MainActor [weak self] in
         // 这个 Task 无人持有：真正跑起来前要复核身份，避免切标签、换来源或清空后还多打一次请求。
-        guard let self, self.searchType == .unified, target == self.currentTarget
+        guard let self, !self.isAutoSearchSuspended,
+          self.searchType == .unified, target == self.currentTarget
         else { return }
         await self.performUnifiedSearch(query: searchQuery)
       }
@@ -991,9 +998,15 @@ class SearchViewModel: ObservableObject {
     let personTask = personPag.startRefresh()
     // “订阅分享”是可选锦上添花：与核心分类并发刷新，晚到结果只填充“订阅分享”行。
     sharePag?.startRefresh()
-    _ = await (
-      movieTask.value, tvTask.value, collectionTask.value, personTask.value
-    )
+    // 父任务被取消（离开页面、换词、防抖被撤）时立刻停掉这一轮的取数：
+    // `startRefresh()` 建的是非结构化任务，不主动取消会一直跑完多页扫描。
+    await withTaskCancellationHandler {
+      _ = await (
+        movieTask.value, tvTask.value, collectionTask.value, personTask.value
+      )
+    } onCancel: {
+      Task { @MainActor in paginators.cancelAll() }
+    }
     // 核心四类完成后，页面已经可以先显示；这里只为“订阅分享”再多等一会儿。
     // 核心四类全空时放宽到 8 秒：这时分享若才是唯一命中，按 3 秒收口会得到一个错的结论；
     // 但也不能一直转圈，到点就停掉这一行并说明超时。
@@ -1037,6 +1050,7 @@ class SearchViewModel: ObservableObject {
       // 屏幕上的卡片不是这次搜索的，所以只记「跑完了」，不动 `displayedTarget`：
       // 聚焦旧卡片时不会被记成这个词，也不会把这批旧内容标到新词上。
       completedTarget = target
+      // 确认无结果也是这一轮跑完的结论，记下提交词；屏幕上的卡片仍由 `displayedTarget` 决定。
       unifiedQuery = searchQuery
       // 分享是等到上限被停掉的：说清楚是超时，别把它写成“就是没有”。
       emptyResultHint =
@@ -1312,6 +1326,16 @@ class SearchViewModel: ObservableObject {
     pagedSearch?.cancel()
     pagedSearch = nil
     resourceHasSearched = false
+    resourceIsLoading = false
+  }
+
+  /// 离开搜索页时停掉在跑的旧版流式资源搜索：结束本次运行让在途结果不再发布，
+  /// 但保留已经显示的结果，回来重新按按钮即可再搜。
+  func deactivateResourceStream() {
+    guard searchStreamTask != nil else { return }
+    resourceRuns.end()
+    searchStreamTask?.cancel()
+    searchStreamTask = nil
     resourceIsLoading = false
   }
 

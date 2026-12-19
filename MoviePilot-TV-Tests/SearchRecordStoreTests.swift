@@ -499,4 +499,17 @@ final class SearchRecordStoreTests: XCTestCase {
     // 收尾：别把测试宿主里的这份记录留下来。
     await SearchRecordsCleanup.clear(profileKey: otherProfileKey)
   }
+
+  /// 后台读盘完成后要递增 revision，设置页才会把「无记录」改成真实摘要。
+  func testPrepareBumpsRevisionSoSettingsSummaryRefreshes() async throws {
+    let writer = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    await writer.prepare()
+    writer.record(["流浪地球"], profileKey: "p")
+    await writer.persistNow()
+
+    let reader = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
+    XCTAssertEqual(reader.revision, 0, "还没读盘时没有变化可通知")
+    await reader.prepare()
+    XCTAssertGreaterThan(reader.revision, 0, "读盘完成要让观察者重算一次")
+  }
 }

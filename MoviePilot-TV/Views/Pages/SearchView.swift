@@ -42,20 +42,24 @@ struct SearchView: View {
       title: selection.title,
       requestPath: selection.requestPath,
       isSubscriptionShare: selection.isSubscriptionShare,
-      profileKey: profileKey
+      profileKey: profileKey,
+      selection: selection
     )
   }
 
   /// 进入聚合标签、搜索框为空时取一次热门；换账号或换货架后 key 变化，作废重取。
+  /// 前台标记也在 key 里：页面在后台时货架变了只作废不请求，切回来再取。
   private struct TrendingTaskKey: Equatable {
     let request: SearchTrendingModel.Request?
     let showsTrending: Bool
+    let isForeground: Bool
   }
 
   private var trendingTaskKey: TrendingTaskKey {
     TrendingTaskKey(
       request: trendingRequest,
-      showsTrending: viewModel.searchType == .unified && viewModel.normalizedQuery.isEmpty
+      showsTrending: viewModel.searchType == .unified && viewModel.normalizedQuery.isEmpty,
+      isForeground: isSelected && scenePhase == .active
     )
   }
 
@@ -70,7 +74,7 @@ struct SearchView: View {
       .navigationDestination(for: ImageNavigationEntry.self) { entry in
         ImageNavigationDestination(entry: entry)
       }
-      .onReceive(NotificationCenter.default.publisher(for: .imageNavigationPresentationWillReset, object: apiService)) { _ in
+      .onReceive(apiService.navigationResets) { _ in
         subscriptionHandler.cancelPresentation()
         subscriptionHandler = SubscriptionHandler(apiService: apiService)
         deactivateManualSearches()
@@ -100,19 +104,31 @@ struct SearchView: View {
         Task { await viewModel.submitCurrentSearch() }
       }
       .task(id: trendingTaskKey) {
-        guard trendingTaskKey.showsTrending, let request = trendingTaskKey.request else { return }
+        // 后台时不取：用户身份请求失败会拉起认证恢复，错误却得投到一个看不见的页面上。
+        guard trendingTaskKey.showsTrending, trendingTaskKey.isForeground,
+          let request = trendingTaskKey.request
+        else { return }
         await trending.load(request)
       }
-      .task {
+      // 版本补核完成或服务器升级后站点来源会变（如 `.unverifiedSite`/`.rss` → `.site`），
+      // 这时要按新来源重取一次站点列表，否则搜索页一直用着旧档位。
+      .onChange(of: apiService.accessPolicy.searchSiteSource) { _, source in
+        if source != .unavailable, isSelected, scenePhase == .active {
+          Task { await viewModel.siteFilter.loadSites() }
+        }
+      }
+      // 站点列表按前台取：非选中 Tab 挂载时不该发请求，切回搜索页或回前台时补取一次。
+      .task(id: isSelected && scenePhase == .active) {
+        guard isSelected, scenePhase == .active else { return }
         viewModel.normalizeSearchTypeForPermissions()
+        if availableSearchTypes.contains(.resource) || availableSearchTypes.contains(.subtitle) {
+          await viewModel.siteFilter.loadSites()
+        }
+      }
+      .task {
         // 补全库在后台读盘，读完再按当前搜索框算一次候选。
         await SearchSuggestionStore.shared.prepare()
         viewModel.refreshSuggestions()
-        if availableSearchTypes.contains(.resource)
-          || availableSearchTypes.contains(.subtitle)
-        {
-          await viewModel.siteFilter.loadSites()
-        }
       }
     }
     .environment(\.pageImageLifecycle, navigationCoordinator.rootLifecycle)
@@ -143,7 +159,13 @@ struct SearchView: View {
     }
     .onChange(of: scenePhase) { _, phase in
       updateStackForeground()
-      if phase != .active { deactivateManualSearches() }
+      if phase == .active {
+        // 退后台时暂停过自动检索，回到前台要按当前内容补排一次。
+        if isSelected { viewModel.resumeAutoSearch() }
+      } else {
+        viewModel.pauseAutoSearch()
+        deactivateManualSearches()
+      }
     }
     // 设置页清空搜索记录后，正在显示的补全候选要立刻撤下。
     .onChange(of: suggestionStore.revision) { _, _ in viewModel.refreshSuggestions() }
@@ -453,6 +475,7 @@ struct SearchView: View {
   private func deactivateManualSearches() {
     viewModel.pagedSearch?.deactivate()
     viewModel.subtitleSearch?.deactivate()
+    viewModel.deactivateResourceStream()
   }
 
   private func updateStackForeground() {
@@ -514,7 +537,13 @@ struct UnifiedSearchResult: View {
             await viewModel.refillExhaustedMediaRows()
           }
         },
-        onRetry: { paginator?.startRetryAfterError() },
+        onRetry: {
+          Task {
+            await paginator?.startRetryAfterError().value
+            // 重试拉回的新页也可能带着另一类的第一批：同样给它一次补上的机会。
+            await viewModel.refillExhaustedMediaRows()
+          }
+        },
         onShareTapped: onShareTapped
       )
       .scrollRow(rowId, focusedRow: $focusedRow, centerMarkerHeight: centerMarkerHeight)
@@ -711,6 +740,7 @@ struct UnifiedSearchResult: View {
           items: personResults,
           tail: Self.rowTail(for: viewModel.personPaginator),
           loadsPageImages: true,
+          isUpdating: showsUpdating && firstRow == "persons",
           onLoadMore: { focusedId in
             viewModel.noteUnifiedResultFocused()
             Task { await viewModel.personPaginator?.loadMore(focusedId) }
@@ -859,14 +889,14 @@ private struct ResultRow: View {
           preloadDebounceTask?.cancel()
           if let newId = newId, let item = items.first(where: { $0.id == newId }) {
             imageAnchorId = newId
-            navigationCoordinator.mediaPreloader.focusDidMove(to: newId, stackID: navigationCoordinator.id)
+            apiService.mediaPreloader.focusDidMove(to: newId, stackID: navigationCoordinator.id)
             // 只有带 collection_id 的合集走 CollectionDetailView，不预加载普通详情。
             // collection-like type 但缺少 collection_id 时仍按普通媒体处理，和 Web 保持一致。
             if item.shouldPreloadDetail {
               preloadDebounceTask = Task {
                 try? await Task.sleep(for: .milliseconds(300))
                 guard !Task.isCancelled else { return }
-                navigationCoordinator.mediaPreloader.preloadFocusedCandidateIfNeeded(
+                apiService.mediaPreloader.preloadFocusedCandidateIfNeeded(
                   for: item,
                   stackID: navigationCoordinator.id
                 )
@@ -893,6 +923,8 @@ private struct PersonResultRow: View {
   let items: [Person]
   let tail: DetailShelfTail
   let loadsPageImages: Bool
+  /// 新一轮检索还在跑、这一行显示的仍是上一轮的卡片：标题上给一个加载指示。
+  var isUpdating: Bool = false
   let onLoadMore: (Person.ID?) -> Void
   let onRetry: () -> Void
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
@@ -902,12 +934,19 @@ private struct PersonResultRow: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      Text(title)
-        .font(.callout)
-        .bold()
-        .foregroundStyle(.secondary)
-        .focusLiftHeaderPart()
-        .padding(.leading, 8)
+      HStack(spacing: 10) {
+        Text(title)
+          .font(.callout)
+          .bold()
+          .foregroundStyle(.secondary)
+          .focusLiftHeaderPart()
+        if isUpdating {
+          // 转圈挂在标题这一行上：出现和消失都不改变行高，卡片不会被推上推下。
+          SizedProgressView(diameter: 18)
+            .accessibilityLabel("正在检索")
+        }
+      }
+      .padding(.leading, 8)
 
       ScrollView(.horizontal, showsIndicators: false) {
         LazyHStack(spacing: 40) {
@@ -961,7 +1000,7 @@ private struct PersonResultRow: View {
         .onChange(of: focusedItemId) { _, newId in
           if let newId = newId {
             imageAnchorId = newId
-            navigationCoordinator.mediaPreloader.focusDidMove(
+            apiService.mediaPreloader.focusDidMove(
               to: "person:\(newId)",
               stackID: navigationCoordinator.id
             )
@@ -1106,20 +1145,20 @@ private struct BestResultRow: View {
           onItemFocused()
           // 仅对媒体类型预加载，人物类型走 PersonDetailView，不需要 MediaPreloader
           if case .media(let media) = item, media.shouldPreloadDetail {
-            navigationCoordinator.mediaPreloader.focusDidMove(
+            apiService.mediaPreloader.focusDidMove(
               to: media.id,
               stackID: navigationCoordinator.id
             )
             preloadDebounceTask = Task {
               try? await Task.sleep(for: .milliseconds(300))
               guard !Task.isCancelled else { return }
-              navigationCoordinator.mediaPreloader.preloadFocusedCandidateIfNeeded(
+              apiService.mediaPreloader.preloadFocusedCandidateIfNeeded(
                 for: media,
                 stackID: navigationCoordinator.id
               )
             }
           } else {
-            navigationCoordinator.mediaPreloader.focusDidMove(
+            apiService.mediaPreloader.focusDidMove(
               to: newId,
               stackID: navigationCoordinator.id
             )

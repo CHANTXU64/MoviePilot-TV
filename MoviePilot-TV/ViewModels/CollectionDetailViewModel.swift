@@ -17,6 +17,7 @@ class CollectionDetailViewModel: ObservableObject {
     self.apiService = apiService
     var seenKeys = Set<String>()
 
+    let session = apiService.sessionSnapshot()
     self.paginator = Paginator<MediaInfo>(
       apiService: apiService,
       threshold: 12,
@@ -40,7 +41,11 @@ class CollectionDetailViewModel: ObservableObject {
       onReset: { @MainActor in
         seenKeys.removeAll()  // 重置时清空 seenKeys
       },
-      onPageLoaded: { @MainActor [profileKey = apiService.profileKey] items in
+      onPageLoaded: { @MainActor [apiService, session] items in
+        // 迟到的页可能属于上一个会话：换了账号就别再写进当前账号的补全库。
+        guard apiService.isSessionUnchanged(from: session),
+          let profileKey = apiService.profileKey
+        else { return }
         SearchSuggestionStore.shared.recordMedia(items, profileKey: profileKey)
       }
     )

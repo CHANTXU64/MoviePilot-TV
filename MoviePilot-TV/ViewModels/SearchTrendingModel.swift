@@ -17,6 +17,8 @@ final class SearchTrendingModel: ObservableObject {
     let requestPath: String
     let isSubscriptionShare: Bool
     let profileKey: String
+    /// 这一档对应的主屏货架；有了它才能按 `AccessPolicy.canPublish` 判权限。
+    var selection: TopShelfSelection? = nil
   }
 
   @Published private(set) var items: [MediaInfo] = []
@@ -58,17 +60,27 @@ final class SearchTrendingModel: ObservableObject {
     await fetch(request)
   }
 
+  /// 这一档能不能取：以 `AccessPolicy.canPublish` 为准（分享档看订阅分享、探索档看探索、
+  /// 普通推荐档看推荐）。没有货架信息的旧调用方退回按分享/媒体搜索判定。
+  private func canPublish(_ request: Request) -> Bool {
+    guard let selection = request.selection else {
+      // 旧调用方没有货架信息：入口权限要和发布门禁一致，发布门禁还要求能搜媒体。
+      guard apiService.accessPolicy.canSearchMedia else { return false }
+      return !request.isSubscriptionShare || apiService.accessPolicy.canViewShares
+    }
+    return apiService.accessPolicy.canPublish(selection)
+  }
+
   private func fetch(_ request: Request) async {
-    // 推荐请求与推荐页、探索页同一套权限；拿不到就不请求，也不显示成失败。
-    guard apiService.accessPolicy.canSearchMedia,
-      !request.isSubscriptionShare || apiService.accessPolicy.canViewShares
-    else {
+    guard canPublish(request) else {
       // 权限变化可能让此前在途的运行仍被当成 current，这里一并作废。
+      // 屏幕已经空掉，已加载身份也要清掉：切回有权限的那一档必须能重新拉，
+      // 不能因为 `loadedRequest` 还停在上一档被 `load` 的去重挡住。
       runs.end()
-      loadedRequest = request
       items = []
       errorMessage = nil
       isLoading = false
+      loadedRequest = nil
       return
     }
 
@@ -94,14 +106,18 @@ final class SearchTrendingModel: ObservableObject {
       let fetched = try await (request.isSubscriptionShare
         ? fetchSubscriptionShares(request.requestPath)
         : fetchRecommend(request.requestPath))
-      // 切账号后旧请求不得把结果写进新会话的页面。
-      guard runs.isCurrent(run), request.profileKey == apiService.profileKey else { return }
+      // 切账号或撤权后，旧请求不得把结果写进新会话的页面。
+      guard runs.isCurrent(run), canPublish(request),
+        request.profileKey == apiService.profileKey
+      else { return }
       items = fetched
       loadedRequest = request
       // 热门行和推荐页一样是浏览到的卡片，名字收进补全库。
       SearchSuggestionStore.shared.recordMedia(fetched, profileKey: request.profileKey)
     } catch {
-      guard runs.isCurrent(run), request.profileKey == apiService.profileKey else { return }
+      guard runs.isCurrent(run), canPublish(request),
+        request.profileKey == apiService.profileKey
+      else { return }
       Logger.error("[SearchTrending] 热门内容加载失败: \(error)")
       // 只有同一档重试失败才保留已经显示的那一排；换了货架还留着上一档的卡片，
       // 就变成把别的档的内容当成本档的了。

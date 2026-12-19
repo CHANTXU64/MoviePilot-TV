@@ -63,14 +63,13 @@ class SubscriptionsViewModel: ObservableObject {
       subscriptionsLoadError = nil
       return true
     }
-    // 请求前记下账号：等待期间换了账号，旧账号的订阅名不能记进新账号。
-    let profileKey = apiService.profileKey
+    // 请求前记下会话：等待期间换了账号或登出，旧账号的结果与订阅名都不能落到新账号上。
+    let session = apiService.sessionSnapshot()
     do {
       let origin = apiService.subscriptionOrigin
       let subs = try await apiService.fetchSubscriptions(forceRefresh: forceRefresh)
+      guard apiService.isSessionUnchanged(from: session) else { return false }
       if forceRefresh { subscriptionOrigin = origin }
-      // 订阅名也进搜索补全，聚合搜索才能搜到自己的订阅。
-      SearchSuggestionStore.shared.record(subs.map(\.name), profileKey: profileKey)
       let access = apiService.accessPolicy
       let newMovies = subs.filter { access.canViewMovieSubscriptions && $0.type == "电影" }
         .sorted { ($0.id ?? 0) > ($1.id ?? 0) }
@@ -80,6 +79,11 @@ class SubscriptionsViewModel: ObservableObject {
 
       let newTVs = subs.filter { access.canViewTVSubscriptions && $0.type == "电视剧" }
         .sorted { ($0.id ?? 0) > ($1.id ?? 0) }
+      // 订阅名也进搜索补全，但只记这个账号真正看得到的类型：无权查看的订阅名不能进补全库。
+      if let profileKey = apiService.profileKey {
+        SearchSuggestionStore.shared.record(
+          (newMovies + newTVs).map(\.name), profileKey: profileKey)
+      }
       if self.tvSubscriptions != newTVs {
         self.tvSubscriptions = newTVs
       }

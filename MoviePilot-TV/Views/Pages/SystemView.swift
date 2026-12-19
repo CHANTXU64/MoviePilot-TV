@@ -653,7 +653,8 @@ struct SystemView: View {
         }
       }
 
-      if canConfigureSearch || canConfigureRecommendations {
+      // 聚合搜索（canSearchMedia）也能写入最近搜索与补全，入口不能只按资源搜索判。
+      if apiService.accessPolicy.canSearch || canConfigureRecommendations {
         section("搜索记录") {
           Button {
             Task {
