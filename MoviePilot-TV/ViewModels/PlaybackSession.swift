@@ -324,11 +324,12 @@ final class PlaybackSession: Identifiable {
     return true
   }
 
-  /// 片源片长缺失、跨段跳转或同源重试时，以引擎实测片长核对落点。
+  /// 起点依赖上次的片长、片源片长缺失、跨段跳转或同源重试时，以本次实测片长核对落点。
   @discardableResult
   private func correctStartOvershootIfNeeded() -> Bool {
     guard !isStopped, isItemLoaded, let player,
-      mainProgress.needsMeasuredDuration || (prepared.stream.source.runtimeSeconds ?? 0) <= 0,
+      mainProgress.needsMeasuredDuration || prepared.pendingFirstPartDuration != nil
+        || (prepared.stream.source.runtimeSeconds ?? 0) <= 0,
       let duration = player.settledDuration,
       mainProgress.startOvershoots(duration: duration)
     else { return false }

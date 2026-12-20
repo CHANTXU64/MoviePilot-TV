@@ -181,6 +181,8 @@ struct PreparedPlayback {
   let versionSource: ServerMediaSource
   let versionSources: [ServerMediaSource]
   private let fallbackDuration: Double?
+  /// 仅用于本次续播的首段，优先于服务器片长。新文件出画前后都以本次播放器的有效读数为准。
+  var pendingFirstPartDuration: Double?
   /// 按集播放时有：上一集、下一集从它往前后找。
   var episode: QueuedEpisode?
   /// 电影或所属剧的 TMDB 编号。直接播放服务器文件时可能没有队列。
@@ -254,7 +256,7 @@ struct PreparedPlayback {
   /// 所播文件的时长（秒），见 `PlaybackDuration`。`playerSeconds` 是播放器读到的时长，还没读到时传 nil。
   func durationSeconds(playerSeconds: Double?) -> Double? {
     PlaybackDuration.seconds(
-      player: playerSeconds, source: stream.source.runtimeSeconds, item: fallbackDuration)
+      player: playerSeconds, source: pendingFirstPartDuration ?? stream.source.runtimeSeconds, item: fallbackDuration)
   }
 }
 

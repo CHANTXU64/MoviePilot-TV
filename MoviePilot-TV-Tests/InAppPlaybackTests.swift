@@ -18400,6 +18400,118 @@ extension PlaybackCoordinatorTests {
     }
   }
 
+  /// 服务器沿用旧片长，播放器读到的实际片长在 6600 秒的看完门槛另一侧。
+  private func playFirstPart(
+    _ coordinator: PlaybackCoordinator, episode: Bool, serverSeconds: Int, measuredSeconds: Double
+  ) async throws -> MediaSession {
+    configureMultipart(episode: episode, secondSeconds: 79)
+    let id = episode ? "e-s2e3" : "m1"
+    PlaybackURLProtocol.stub.configure {
+      $0.playbackInfoByItem["\(Self.lan)|\(id)"] = """
+        {"MediaSources":[{"Id":"main","ItemId":"\(id)","Container":"mkv","RunTimeTicks":\(serverSeconds * 10_000_000)}]}
+        """
+    }
+    let target = episode ? PlaybackTarget.episode(try queued(0), accepting: .confirmedOnly) : multipartMovie
+    await run(coordinator, target)
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, engine) = partScreen(coordinator, session)
+    let player = screen.enginePlayer
+    try await engine.waitUntilEngineTakesOver(player)
+    await session.partLoad?.value
+    engine.duration = measuredSeconds
+    engine.finishReading(chapters: [])
+    try await waitUntil { player.settledDuration == measuredSeconds }
+    session.handleCurrent(.positionConfirmed(6600, isPlaying: true))
+    XCTAssertEqual(session.watchProgress(at: 6600).durationSeconds, measuredSeconds)
+    await coordinator.reporterForTesting.waitForQueued()
+    return screen
+  }
+
+  func testMultipartReopenUsesPendingMeasuredDurationForFirstPartAndStartPosition() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let screen = try await playFirstPart(coordinator, episode: false, serverSeconds: 7200, measuredSeconds: 9000)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal(); coordinator.endCurrentSession() }
+    PlaybackURLProtocol.stub.configure { $0.reportStoppedGate = gate }
+    screen.stop()
+    try await waitUntil { self.requestPaths(after: 0).contains("POST /Sessions/Playing/Stopped") }
+    PlaybackURLProtocol.stub.configure { $0.reportStoppedGate = nil }
+    let target = multipartMovie
+    async let detail = coordinator.movieWatchState(for: target)
+    await run(coordinator, target)
+    let watch = await detail
+    XCTAssertEqual(watch?.watchedSeconds, 6600)
+    XCTAssertEqual(watch?.duration, 9000 + 119.953)
+    XCTAssertTrue(coordinator.reporterForTesting.hasPendingProgress)
+    XCTAssertNil(coordinator.failure)
+    let reopened = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(reopened.playback.stream.item.id, "m1")
+    XCTAssertEqual(reopened.startSeconds, 6600)
+    let (next, engine) = partScreen(coordinator, reopened)
+    await reopened.partLoad?.value
+    let player = next.enginePlayer
+    XCTAssertEqual(player.loadedStartTime, 6600)
+    XCTAssertEqual(reopened.item.parts.first?.runtimeSeconds, 9000)
+    XCTAssertFalse(requestPaths(after: 0).contains("POST /Items/cd2/PlaybackInfo"))
+
+    // 本次实测优先于待写片长。替换成更短的文件后，确认新位置前不能把 0 写回。
+    try await engine.waitUntilEngineTakesOver(player)
+    let generation = player.generation
+    engine.duration = 6000
+    engine.finishReading(chapters: [])
+    try await waitUntil { player.generation != generation }
+    XCTAssertNil(player.loadedStartTime)
+    XCTAssertEqual(reopened.watchProgress(at: 0).positionSeconds, 6600)
+    next.stop()
+    gate.signal()
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  func testMultipartQuickReturnUsesMeasuredFirstPartDurationOnlyForItsVersion() async throws {
+    for (server, measured, otherVersion, file, start) in [
+      (7200, 9000.0, false, "e-s2e3", 6600.0),
+      (9000, 7200.0, false, "cd2", 79.0),
+      (7200, 9000.0, true, "b-2", 68.0),
+    ] {
+      PlaybackURLProtocol.stub.reset()
+      let coordinator = makeCoordinator(makeService())
+      let screen = try await playFirstPart(coordinator, episode: true, serverSeconds: server, measuredSeconds: measured)
+      let session = screen.session
+      let gate = DispatchSemaphore(value: 0)
+      defer { gate.signal(); screen.stop() }
+      PlaybackURLProtocol.stub.configure { $0.reportStoppedGate = gate }
+      coordinator.switchItem(to: "e-next", episode: try queued(1), in: session)
+      await coordinator.switchTaskForTesting?.value
+      XCTAssertEqual(session.item.id, "e-next")
+      session.itemDidLoadForTesting()
+      try await waitUntil { self.requestPaths(after: 0).contains("POST /Sessions/Playing/Stopped") }
+      PlaybackURLProtocol.stub.configure {
+        $0.reportStoppedGate = nil
+        if otherVersion {
+          $0.playbackInfoByItem["\(Self.lan)|e-s2e3"] = #"""
+            {"MediaSources":[{"Id":"alt","ItemId":"version-b","Container":"mkv","RunTimeTicks":72000000000}]}
+            """#
+          $0.additionalParts["\(Self.lan)|version-b"] = Self.embyEpisodes(
+            #"{"Id":"b-2","Type":"Video","RunTimeTicks":1200000000,"UserData":{"PlaybackPositionTicks":680000000}}"#)
+          $0.playbackInfoByItem["\(Self.lan)|b-2"] = Self.playbackInfo(container: "mkv")
+        }
+      }
+      coordinator.switchItem(to: "e-s2e3", episode: try queued(0), in: session) { result in
+        if case .failed(let reason) = result { XCTFail(reason) }
+      }
+      await coordinator.switchTaskForTesting?.value
+      XCTAssertTrue(coordinator.reporterForTesting.hasPendingProgress)
+      XCTAssertEqual(session.playback.stream.item.id, file)
+      XCTAssertEqual(session.startSeconds, start)
+      session.start()
+      await session.partLoad?.value
+      XCTAssertEqual(session.item.parts.first?.runtimeSeconds, otherVersion ? 7200 : measured)
+      screen.stop()
+      gate.signal()
+      await coordinator.reporterForTesting.waitForQueued()
+    }
+  }
+
   func testReturningBeforeStoppedFinishesUsesLatestPartAndDoesNotRollBackUserData() async throws {
     configureMultipart(episode: true, firstPlayed: true, secondSeconds: 61)
     try await checkQuickReturn(to: "cd2", expected: 95)

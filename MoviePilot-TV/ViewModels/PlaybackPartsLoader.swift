@@ -45,21 +45,29 @@ struct PlaybackProgressRead {
   func applying(to item: ServerMediaItem, on connection: any MediaServerConnection, versionItemID: String? = nil)
     -> ServerMediaItem
   {
-    guard !primary.isEmpty || !partsByVersion.isEmpty else { return item }
+    mergingProgress(into: item, on: connection, versionItemID: versionItemID).item
+  }
+
+  /// 列表还没加载时，主条目只保存观看位置。把同版本的首段片长一起交给起播流程。
+  fileprivate func mergingProgress(
+    into item: ServerMediaItem, on connection: any MediaServerConnection, versionItemID: String?
+  ) -> (item: ServerMediaItem, firstDuration: Double?) {
+    guard !primary.isEmpty || !partsByVersion.isEmpty else { return (item, nil) }
     let key = PlaybackProgressKey(item, on: connection, versionItemID: versionItemID ?? item.partList.versionItemID)
     var result = item
+    var firstDuration: Double?
     if let update = primary[key.primary] {
       let progress = update.progress
       // 不同版本只共享 Emby 的观看记录，片长仍属于实际播放的文件。
+      if key.versionItemID != nil, update.target == key { firstDuration = progress.durationSeconds }
       result.record(WatchProgress(
         itemID: progress.itemID, completed: progress.completed, positionSeconds: progress.positionSeconds,
-        durationSeconds: key.versionItemID != nil && update.target == key ? progress.durationSeconds : nil,
-        playedAt: progress.playedAt))
+        durationSeconds: firstDuration, playedAt: progress.playedAt))
     }
     if let parts = partsByVersion[key] {
       for progress in parts.values { result.record(progress) }
     }
-    return result
+    return (result, firstDuration)
   }
 
   /// 只有分卷需要在起播前确定版本。预览与分段列表共用预算，选版失败时保留未知状态，起播可重查。
@@ -194,8 +202,11 @@ extension PreparedPlayback {
   func resumingParts(using read: PlaybackProgressRead) async throws -> Self {
     guard !isExtraVersion else { return self }
     var resolved = self
-    resolved.item = read.applying(to: item, on: connection, versionItemID: versionSource.itemID)
-    guard resolved.item.hasMultipleParts, let first = resolved.firstPart, first.completed else { return resolved }
+    let merged = read.mergingProgress(into: item, on: connection, versionItemID: versionSource.itemID)
+    resolved.item = merged.item
+    guard item.hasMultipleParts, !isAdditionalPart else { return resolved }
+    resolved.pendingFirstPartDuration = merged.firstDuration
+    guard let first = resolved.firstPart, first.completed else { return resolved }
     // 整剧入口在决定续播哪一集时已经读过分段，仍要用这份列表确定播放哪一段。
     if resolved.needsParts {
       let start = ContinuousClock.now
