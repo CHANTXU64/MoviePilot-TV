@@ -167,7 +167,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   /// 首帧前失败后按自动选版顺序准备下一个可播正片版本；没有剩余版本时返回 nil。
   /// `excluding` 是本次起播已经试过的版本，每个版本只试一次。
   func prepareFallbackStream(
-    for item: ServerMediaItem, after stream: PreparedStream, excluding: Set<String>
+    for item: ServerMediaItem, excluding: Set<String>
   ) async throws -> PreparedStream? {
     let info = try await playbackInfo(for: item)
     // 自动换版只试正片；明确标为花絮的版本留在菜单里手选。

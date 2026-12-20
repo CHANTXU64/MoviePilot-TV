@@ -260,6 +260,93 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertNil(defaults.string(forKey: legacyKey), "迁移落盘后删旧键")
   }
 
+  func testPendingAudioSkipSurvivesPlayerRecreationAndFlushesOnlyUnchangedAudio() async throws {
+    let manager = try await makePendingVerifiedSession()
+    let api = manager.current
+    let profile = try XCTUnwrap(api.profileKey)
+    let disk = TrackMemoryStore(profile: profile, defaults: defaults)
+    let old = PlayerTrack(id: 1, language: "en", codec: "aac")
+    let new = PlayerTrack(id: 2, language: "ja", codec: "eac3")
+    let server = TrackMemoryStore.Key.server(name: "emby", type: "tv", id: "1")
+    let series = TrackMemoryStore.Key.tmdb(.init(type: "tv", id: 123))
+    let changed = TrackMemoryStore.Key.tmdb(.init(type: "tv", id: 456))
+    let reselected = TrackMemoryStore.Key.tmdb(.init(type: "tv", id: 789))
+    let store = TrackMemoryStore(accountData: api.accountData)
+    for key in [server, changed, reselected] {
+      store.remember(.audio(old), for: key)
+      store.remember(.subtitle(nil), for: key)
+    }
+    XCTAssertTrue(store.forgetAudio(for: series, serverKey: server))
+    XCTAssertTrue(store.forgetAudio(for: changed))
+    XCTAssertTrue(store.forgetAudio(for: reselected))
+    let reopened = TrackMemoryStore(accountData: api.accountData)
+    XCTAssertNil(reopened.memory(for: server).audio)
+    XCTAssertNil(reopened.memory(for: series, serverKey: server).audio)
+    XCTAssertEqual(disk.memory(for: server).audio, TrackFeatures(old))
+    reopened.remember(.audio(old), for: reselected)
+    XCTAssertEqual(reopened.memory(for: reselected).audio, TrackFeatures(old))
+    disk.remember(.audio(new), for: changed)
+    XCTAssertEqual(reopened.memory(for: changed).audio, TrackFeatures(new))
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await api.verifyAccount()
+    XCTAssertTrue(api.session.canMaintainAccount)
+    XCTAssertNil(disk.memory(for: server).audio)
+    XCTAssertEqual(disk.memory(for: server).subtitle, .off)
+    XCTAssertEqual(disk.memory(for: changed).audio, TrackFeatures(new))
+    XCTAssertEqual(disk.memory(for: reselected).audio, TrackFeatures(old))
+  }
+
+  func testSkippedAudioFollowsSubtitleAndStyleMergeUntilVerification() async throws {
+    let manager = try await makePendingVerifiedSession()
+    let api = manager.current
+    let disk = TrackMemoryStore(profile: try XCTUnwrap(api.profileKey), defaults: defaults)
+    let store = TrackMemoryStore(accountData: api.accountData)
+    let track = PlayerTrack(id: 1, language: "en", codec: "aac")
+    let first = TrackMemoryStore.Key.server(name: "A", type: "tv", id: "one")
+    let second = TrackMemoryStore.Key.server(name: "A", type: "tv", id: "two")
+    let show = TrackMemoryStore.Key.tmdb(.init(type: "tv", id: 123))
+    let other = TrackMemoryStore.Key.tmdb(.init(type: "tv", id: 456))
+    for (local, work) in [(first, show), (second, other)] {
+      store.remember(.audio(track), for: local)
+      XCTAssertTrue(store.forgetAudio(for: work, serverKey: local))
+    }
+    store.remember(.subtitle(nil), for: show, serverKey: first)
+    store.rememberTextStyle(.init(prefersEmbedded: true, profileID: "large"), for: other, serverKey: second)
+    let reopened = TrackMemoryStore(accountData: api.accountData)
+    for key in [show, first, other, second] {
+      XCTAssertNil(reopened.memory(for: key).audio)
+      XCTAssertEqual(disk.memory(for: key).audio, TrackFeatures(track), "待核对时不持久化自动淘汰")
+    }
+    // 同一作品在另一台服务器上再次手选相同音轨，原来的淘汰决定也要撤销。
+    reopened.remember(.audio(track), for: other, serverKey: .server(name: "B", type: "tv", id: "two"))
+    XCTAssertEqual(reopened.memory(for: second).audio, TrackFeatures(track))
+    await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerA)"}}"#)
+    await api.verifyAccount()
+    XCTAssertNil(disk.memory(for: show).audio)
+    XCTAssertEqual(disk.memory(for: show).subtitle, .off)
+    XCTAssertEqual(disk.memory(for: other).audio, TrackFeatures(track))
+    XCTAssertEqual(disk.memory(for: other).subtitleStyle, .init(prefersEmbedded: true, profileID: "large"))
+  }
+
+  func testAudioSkipDoesNotFlushAfterOwnerChangeOrFirstVerification() async throws {
+    for first in [false, true] {
+      let manager = try await (first ? makeFirstUnverifiedSession() : makePendingVerifiedSession())
+      let api = manager.current
+      let profile = try XCTUnwrap(api.profileKey)
+      let key = TrackMemoryStore.Key.server(name: "emby", type: "tv", id: "private")
+      let track = PlayerTrack(id: 1, language: "en", codec: "aac")
+      let store = TrackMemoryStore(accountData: api.accountData)
+      store.remember(.audio(track), for: key)
+      XCTAssertTrue(store.forgetAudio(for: key))
+      XCTAssertNil(TrackMemoryStore(accountData: api.accountData).memory(for: key).audio)
+      await stub.respond("/widget/context", json: #"{"success":true,"data":{"owner":"\#(ownerB)"}}"#)
+      await api.verifyAccount()
+      XCTAssertEqual(api.isValid, first)
+      XCTAssertEqual(TrackMemoryStore(profile: profile, defaults: defaults).memory(for: key).audio, TrackFeatures(track))
+      manager.logout()
+    }
+  }
+
   func testPendingSkippedPlaybackVersionFlushesToDiskOnSameOwnerVerificationAndDoesNotTouchDiskOnOwnerSwitch()
     async throws
   {

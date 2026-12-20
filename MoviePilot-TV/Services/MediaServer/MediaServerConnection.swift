@@ -30,7 +30,7 @@ protocol MediaServerConnection: Sendable {
   func playbackVersions(for item: ServerMediaItem) async throws -> PlaybackVersions
   /// 首帧前失败后按自动选版顺序准备下一个可播正片版本；没有剩余版本时返回 nil。
   func prepareFallbackStream(
-    for item: ServerMediaItem, after stream: PreparedStream, excluding: Set<String>
+    for item: ServerMediaItem, excluding: Set<String>
   ) async throws -> PreparedStream?
   /// 播放状态上报，让服务器后台显示“正在播放”。
   func report(
@@ -111,7 +111,7 @@ extension MediaServerConnection {
 
   /// 暂不支持自动换版的连接返回 nil，按失败流程处理。
   func prepareFallbackStream(
-    for item: ServerMediaItem, after stream: PreparedStream, excluding: Set<String>
+    for item: ServerMediaItem, excluding: Set<String>
   ) async throws -> PreparedStream? { nil }
 }
 

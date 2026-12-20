@@ -28,6 +28,7 @@ final class EpisodeResolver {
   }
   private var scope: PlaybackScope { serverPool.scope }
   private let serverPool: PlaybackServerPool
+  private let reporter: PlaybackReporter
   private let episodeIndexes: CoalescingCache<String, ServerEpisodeIndex>
   /// 这部剧在 MoviePilot 的整理记录，各台服务器的集索引共用。键是“TMDB 编号|剧名”。
   private let transferRecords: CoalescingCache<String, SeriesTransferRecords>
@@ -76,7 +77,7 @@ final class EpisodeResolver {
   private var knownSeasons: KnownSeasons?
 
   init(
-    serverPool: PlaybackServerPool,
+    serverPool: PlaybackServerPool, reporter: PlaybackReporter,
     tmdbDirectory: any TmdbEpisodeDirectory = TmdbLookupStore.shared,
     lookupRoundBudget: Duration = TmdbEpisodeEvidence.roundBudget,
     // 多等几秒：重查间隔按 `now()` 从一轮开始算，到点时不能刚好被它挡住。
@@ -84,6 +85,7 @@ final class EpisodeResolver {
     now: @escaping () -> Date = Date.init
   ) {
     self.serverPool = serverPool
+    self.reporter = reporter
     self.tmdbDirectory = tmdbDirectory
     self.lookupRoundBudget = lookupRoundBudget
     self.lookupRetryDelay = lookupRetryDelay
@@ -147,13 +149,14 @@ final class EpisodeResolver {
   private func firstSeries(
     _ context: EpisodePlaybackContext, in catalog: PlaybackServerCatalog, forceRefresh: Bool = false
   ) async throws -> SeriesSnapshot? {
+    let progressRead = reporter.progressRead
     for server in catalog.playable(preferring: context.libraryItem?.server) {
       do {
         let read = try await self.serverPool.withConnection(to: server) { connection -> SeriesSnapshot? in
           var series = try await self.readSeries(
             context, on: connection, policy: catalog.itemIDPolicy(on: server.name, origin: context.origin))
           guard !series.copies.isEmpty else { return nil }
-          series.episodes = try await self.scope.includingParts(series.episodes, on: connection, forceRefresh: forceRefresh)
+          series.episodes = try await progressRead.includingParts(series.episodes, on: connection, forceRefresh: forceRefresh)
           let progress = Self.seriesProgress(server: server, episodes: series.episodes, connection: connection)
           return SeriesSnapshot(server: server, series: series, progress: progress)
         }
@@ -212,6 +215,7 @@ final class EpisodeResolver {
     includingWatchState: Bool = true
   ) async -> EpisodePlaybackLookup? {
     guard scope.canContinue else { return nil }
+    let progressRead = reporter.progressRead
     let result: EpisodePlaybackLookup?
     do {
       result = try await serverPool.withCatalog { catalog in
@@ -232,7 +236,7 @@ final class EpisodeResolver {
           let items = indices.compactMap { files[$0]?.item }
           let resolved = try await self.serverPool.recovering {
             try await self.serverPool.withConnection(to: server) {
-              try await self.scope.includingParts(items, on: $0, forceRefresh: forceRefresh)
+              try await progressRead.includingParts(items, on: $0, forceRefresh: forceRefresh)
             }
           }
           if case .success(let parts) = resolved {
@@ -1167,7 +1171,9 @@ final class EpisodeResolver {
           file: fromIndex ? candidate : nil, tmdbEpisodeID: tmdbEpisodeID, basis: confirmedBy[candidate.id],
           airDateReference: rechecksAirDate[candidate.id])
         switch ServerEpisodeIndex.admit(fresh, as: judgement) {
-        case .same: return .prepared(try await PlaybackPreparation.prepare(fresh, on: connection, scope: scope, episode: episode))
+        case .same:
+          return .prepared(try await PlaybackPreparation.prepare(
+            fresh, on: connection, read: reporter.progressRead, episode: episode))
         case .airDateDiffers: return .airDateDiffers
         case .changed: return .stale
         case .lostEpisodeID: return .missingEpisodeID

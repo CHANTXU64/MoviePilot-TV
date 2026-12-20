@@ -201,15 +201,10 @@ nonisolated enum PlaybackFailureMessage {
     let libraryAppURL: URL?
   }
 
-  /// `attemptedCount` 是真正试过的版本数；`exhausted` 表示已经没有没试过的候选版本。
-  /// 只有真的试完才说「全部」：准备下一个版本时出错就停下的，不能把没播过的版本算进去。
   static func versionFailurePresentation(
-    reason: String, attemptedCount: Int, exhausted: Bool, libraryAppURL: URL?
+    reason: String, attemptedCount: Int, libraryAppURL: URL?
   ) -> VersionFailurePresentation {
-    let message =
-      exhausted && attemptedCount > 1
-      ? "已尝试全部 \(attemptedCount) 个版本，都无法播放"
-      : reason
+    let message = attemptedCount > 1 ? "已尝试全部 \(attemptedCount) 个版本，都无法播放" : reason
     return VersionFailurePresentation(message: message, libraryAppURL: libraryAppURL)
   }
 

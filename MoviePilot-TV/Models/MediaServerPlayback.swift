@@ -314,12 +314,12 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   /// 片长（秒）；服务器还没分析出时为 nil。
   let runtimeSeconds: Double?
   /// 服务器记录的续播位置（秒），没有时为 0。
-  let resumePositionSeconds: Double
+  private(set) var resumePositionSeconds: Double
   /// 服务器上这个用户已看完（标记为已播放）。详情页「继续播放」据此找接着看的那一集，见 `PlaybackEpisodeProgress.upNext`。
-  let played: Bool
+  private(set) var played: Bool
   /// 这个用户最后一次播放它的时间；服务器没给或读不出时为 nil。同一集的两份文件一份看完、一份看到一半时，
   /// 据此分辨是重新在看还是旧续播点（见 `PlaybackEpisodeProgress`）。
-  let lastPlayedAt: Date?
+  private(set) var lastPlayedAt: Date?
   /// 服务器上只有元数据、没有文件（缺失的集）时为 false。
   let hasFile: Bool
   /// 外部编号：规范来源（见 `ExternalMediaID.normalizedSource`）→ 有效编号。
@@ -372,6 +372,20 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
     self.officialRating = trimmedNonEmpty([officialRating])
     self.posterURL = posterURL
     self.thumbnailURL = thumbnailURL
+  }
+
+  /// 第一段写回主条目，后续段各有自己的写入目标。合并时保留本次读取的文件列表和其他段的记录。
+  mutating func record(_ progress: WatchProgress) {
+    if progress.itemID == id {
+      var first = parts.first ?? PlaybackPart(self)
+      first.record(progress)
+      resumePositionSeconds = first.position
+      played = first.played
+      lastPlayedAt = first.lastPlayedAt
+      if !parts.isEmpty { parts[0] = first }
+    } else if let index = parts.indices.dropFirst().first(where: { parts[$0].id == progress.itemID }) {
+      parts[index].record(progress)
+    }
   }
 
   /// 服务器上的展示信息，MoviePilot 没有的项用它补（见 `PlaybackMetadata.filling(_:)`）。

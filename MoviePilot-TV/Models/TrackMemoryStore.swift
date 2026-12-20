@@ -125,7 +125,7 @@ nonisolated extension TrackSettings {
 
 nonisolated struct TrackMemory: Codable, Equatable, Sendable {
   /// 引擎轨道表中，完整特征与来源（内嵌/外挂）相同的轨道里的相对位置。与文件流编号、服务器上报序号无关。
-  struct Ordinal: Codable, Equatable, Sendable {
+  struct Ordinal: Codable, Hashable, Sendable {
     let offset: Int
     let count: Int
     let isExternal: Bool
@@ -372,11 +372,24 @@ struct TrackMemoryStore {
     return writeData(encoded, for: .trackMemory, policy: policy)
   }
 
+  /// 失败的是磁盘中某个作品的具体音轨。补核时还要复核特征和同类轨道中的位置。
+  nonisolated struct SavedAudio: Hashable {
+    let key: Key
+    let features: TrackFeatures
+    let ordinal: TrackMemory.Ordinal?
+
+    init?(_ key: Key, _ memory: TrackMemory) {
+      guard let audio = memory.audio else { return nil }
+      self.key = key
+      features = audio
+      ordinal = memory.audioOrdinal
+    }
+  }
+
   func memory(for key: Key?, serverKey: Key? = nil) -> TrackMemory {
-    var memory = access(key, serverKey: serverKey, change: nil).memory
-    if let key,
-      forgottenAudio.keys.contains(key) || serverKey.map({ forgottenAudio.keys.contains($0) }) == true
-    {
+    let result = access(key, serverKey: serverKey, change: nil)
+    var memory = result.memory
+    if case .account(let scope) = storage, let saved = result.savedAudio, scope.isAudioSkipped(saved) {
       memory.audio = nil
       memory.audioOrdinal = nil
     }
@@ -386,27 +399,30 @@ struct TrackMemoryStore {
   func remember(_ change: ManualTrackChoice, for key: Key?, serverKey: Key? = nil, tracks: [PlayerTrack] = []) {
     switch change {
     case .audio(let track):
-      let result = access(key, serverKey: serverKey, change: .audio(track), tracks: tracks)
-      // 用户手动选了新音轨：之前没落盘的自动淘汰标记作废，读取不能继续屏蔽这条记忆。
-      if result.wrote {
-        forgetMarkedAudio(key, serverKey: serverKey)
-      }
+      _ = access(key, serverKey: serverKey, change: .audio(track), tracks: tracks)
     case .subtitle(let track):
       _ = access(key, serverKey: serverKey, change: .subtitle(track), tracks: tracks)
     }
   }
 
-  /// 失败的那条音轨来自记忆时只删这份音轨记忆，保留字幕、文本样式和另一类记忆。
-  /// 这是播放失败后的自动淘汰，不是用户清除记忆，按维护写入：账号归属待核对时不落盘，
-  /// 只在本实例里跳过这份音轨记忆，本次会话不会再选到它。返回是否已经生效。
+  /// 自动淘汰只删音轨；账号待核对时交给当前账号实例暂存。
   @discardableResult
   func forgetAudio(for key: Key?, serverKey: Key? = nil) -> Bool {
     guard key != nil else { return false }
     let result = access(key, serverKey: serverKey, change: .audio(nil), policy: .maintenance)
-    guard !result.wrote else { return true }
-    if let key { forgottenAudio.keys.insert(key) }
-    if let serverKey { forgottenAudio.keys.insert(serverKey) }
-    return false
+    if result.wrote { return true }
+    guard case .account(let scope) = storage, let saved = result.savedAudio else { return false }
+    return scope.skipAudio(saved)
+  }
+
+  func removeIfUnchanged(_ saved: SavedAudio) -> Bool {
+    var list = entries
+    guard let index = list.firstIndex(where: { $0.key == saved.key }),
+      SavedAudio(saved.key, list[index].memory) == saved else { return true }
+    list[index].memory.audio = nil
+    list[index].memory.audioOrdinal = nil
+    if list[index].memory == TrackMemory() { list.remove(at: index) }
+    return writeEntries(list, policy: .maintenance)
   }
 
   /// 播放器里切换的文本样式。与手动选轨分开，引擎回报的选轨事件里没有这一项。
@@ -420,36 +436,27 @@ struct TrackMemoryStore {
     case subtitleStyle(SubtitleStylePreference)
   }
 
-  /// 自动淘汰没写进磁盘的音轨记忆：只在本实例里跳过，避免这次会话反复选到同一条失败音轨。
-  /// 用引用类型是为了让 `remember` 保持非变异：视图和测试里有很多 `let` 副本。
-  private final class ForgottenAudio {
-    var keys: Set<Key> = []
-  }
-  private let forgottenAudio = ForgottenAudio()
-
-  private func forgetMarkedAudio(_ key: Key?, serverKey: Key?) {
-    if let key { forgottenAudio.keys.remove(key) }
-    if let serverKey { forgottenAudio.keys.remove(serverKey) }
-  }
-
   /// 读写共用身份解析。只认出服务器编号时沿用已有关联，补齐 TMDB 编号时合并旧记录；
   /// 读取触发的自动合并写回按维护写入处理，待核对期间仍返回合并结果但不改写磁盘。
   private func access(
     _ key: Key?, serverKey: Key?, change: Change?, tracks: [PlayerTrack] = [],
     policy: AccountPreferenceWritePolicy? = nil
-  ) -> (memory: TrackMemory, wrote: Bool) {
-    guard let key, hasStorage else { return (.init(), true) }
+  ) -> (memory: TrackMemory, wrote: Bool, savedAudio: SavedAudio?) {
+    guard let key, hasStorage else { return (.init(), true, nil) }
     let original = entries
     var list = original
     var entry = Entry(key: key, memory: .init())
     if let index = list.firstIndex(where: { $0.matches(key) }) {
       entry = list.remove(at: index)
     }
+    let existing = SavedAudio(entry.key, entry.memory)
+    var mergedAudio: SavedAudio?
     if case .tmdb = key, let serverKey, case .server = serverKey {
       if let index = list.firstIndex(where: { $0.matches(serverKey) }) {
         if list[index].key == serverKey {
           // 旧版可能分开存过两条。保留作品已有的手动选择，逐项补全缺失的音轨、字幕和文本样式。
           let local = list.remove(at: index).memory
+          mergedAudio = SavedAudio(serverKey, local)
           if entry.memory.audio == nil {
             entry.memory.audio = local.audio
             entry.memory.audioOrdinal = local.audioOrdinal
@@ -468,6 +475,8 @@ struct TrackMemoryStore {
       }
       entry.serverKeys = (entry.serverKeys ?? []).union([serverKey])
     }
+    // 写入前按磁盘上实际拥有音轨的记录判断；合并成功后只认新的主键。
+    let savedAudio = existing ?? mergedAudio
     switch change {
     case .audio(let track):
       entry.memory.audio = track.map(TrackFeatures.init)
@@ -484,11 +493,22 @@ struct TrackMemoryStore {
     if list != original {
       wrote = writeEntries(list, policy: policy ?? (change == nil ? .maintenance : .userIntent))
     }
-    return (entry.memory, wrote)
+    guard wrote else { return (entry.memory, false, savedAudio) }
+    let stored = SavedAudio(entry.key, entry.memory)
+    if case .account(let scope) = storage {
+      if case .audio = change {
+        // 用户改选（包括重选原轨）或已成功淘汰音轨，合并前后的旧决定均失效。
+        scope.clearSkippedAudio(for: Set([entry.key, mergedAudio?.key].compactMap { $0 }))
+      } else if let mergedAudio {
+        // 只有作品原来没有音轨时才继承服务器记录，字幕和样式的修改不会改变音轨或序号。
+        scope.moveSkippedAudio(from: mergedAudio, to: existing == nil ? stored : nil)
+      }
+    }
+    return (entry.memory, true, stored)
   }
 
   func clear() {
-    forgottenAudio.keys.removeAll()
+    if case .account(let scope) = storage { scope.clearSkippedAudio() }
     writeData(nil, for: .trackMemory, policy: .userIntent)
   }
 }

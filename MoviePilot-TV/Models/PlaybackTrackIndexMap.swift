@@ -1,7 +1,7 @@
 import Foundation
 
 /// 同一个特征用于服务器核对、选轨与跨集记忆。轨道编号和默认标记只在本次载入有效。
-nonisolated struct TrackFeatures: Codable, Equatable, Sendable {
+nonisolated struct TrackFeatures: Codable, Hashable, Sendable {
   let language: String?
   let codec: String
   let channels: Int?

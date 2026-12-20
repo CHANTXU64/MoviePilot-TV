@@ -235,8 +235,8 @@ struct EmbyClient {
     withAnyProviderID keys: [String], type: String?, userID: String, includingMediaSources: Bool = false,
     timeout: TimeInterval? = nil
   ) async throws -> [EmbyItem] {
-    let fields =
-      includingMediaSources ? "ProviderIds,Overview,PremiereDate,MediaSources" : "ProviderIds,Overview,PremiereDate"
+    // 列表只返回显式请求的分卷数量，单条目查询则默认带上。
+    let fields = "ProviderIds,Overview,PremiereDate,PartCount" + (includingMediaSources ? ",MediaSources" : "")
     let data = try await send(
       url(
         ["Users", userID, "Items"],
@@ -261,7 +261,7 @@ struct EmbyClient {
         ["Shows", seriesID, "Episodes"],
         query: [
           "UserId": userID, "IsMissing": "false",
-          "Fields": "ProviderIds,Path,PremiereDate,Overview,UserDataLastPlayedDate",
+          "Fields": "ProviderIds,Path,PremiereDate,Overview,UserDataLastPlayedDate,PartCount",
         ]))
     return try await Self.decode(EmbyItemsPage.self, from: data).items
   }
