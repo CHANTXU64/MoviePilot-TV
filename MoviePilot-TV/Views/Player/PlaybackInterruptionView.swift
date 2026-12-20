@@ -111,7 +111,7 @@ struct PlaybackInterruptionView: View {
     .task {
       guard let api = session.scope.apiService, session.scope.canContinue else { return }
       let result = await api.resolveMediaServerAppURL(
-        serverName: session.connection.serverName, itemID: session.item.id)
+        serverName: session.connection.serverName, itemID: session.item.id, serverID: session.connection.serverID)
       guard session.scope.canContinue, !session.isStopped else { return }
       libraryURL = result.url
     }

@@ -10,14 +10,16 @@ struct EmbyConnector: MediaServerConnector {
     let clients = candidateBaseURLs.map {
       EmbyClient(baseURL: $0, apiKey: apiKey, session: session)
     }
-    let probe = await PreferredReachability.first(of: clients, grace: MediaServerHTTP.preferredAddressGrace) {
+    let probe = await PreferredReachability.first(of: clients, grace: MediaServerHTTP.preferredAddressGrace) { client in
       try await validate()
-      _ = try await $0.publicSystemInfo()
+      let info = try await client.publicSystemInfo()
+      return (client, info.id?.nilIfBlank)
     }
     let client: EmbyClient
+    let serverID: String?
     switch probe {
     case .success(let reachable):
-      client = reachable
+      (client, serverID) = reachable
     case .failure(let failures):
       // 有地址连上了、但证书、回包或状态码不对时报这个原因，比“连不上”更能说明问题；都只是连不上（或被系统拦截）时报连不上。
       let reasons = failures.errors.compactMap { ($0 as? EmbyClientError)?.reason }
@@ -37,7 +39,7 @@ struct EmbyConnector: MediaServerConnector {
     guard let user = EmbyUser.select(from: users, preferredNames: [preferredUserName, config.username]) else {
       throw PlaybackError.noServerUser(server: server.name)
     }
-    return EmbyServerConnection(serverName: server.name, client: client, userID: user.id)
+    return EmbyServerConnection(serverName: server.name, client: client, userID: user.id, serverID: serverID)
   }
 }
 
@@ -47,6 +49,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   let serverName: String
   let client: EmbyClient
   let userID: String
+  private(set) var serverID: String? = nil
 
   var reportingServer: URL { client.baseURL }
   /// Emby 直连的能力全开。

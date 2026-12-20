@@ -8,6 +8,8 @@ protocol MediaServerConnection: Sendable {
   var cacheIdentity: UUID { get }
   /// MoviePilot 里这台服务器的配置名称
   var serverName: String { get }
+  /// 已连接实例自己的服务器编号，用于核对 MoviePilot 返回的媒体库跳转目标。
+  var serverID: String? { get }
   /// 建立连接时已知的能力，给协调器、详情页和首页判断这条连接能做什么。
   var capabilities: ConnectionCapabilities { get }
   /// 服务器地址和服务器上的用户：上报队列用它们区分条目。
@@ -97,6 +99,8 @@ struct PlaybackVersions: Sendable {
 }
 
 extension MediaServerConnection {
+  var serverID: String? { nil }
+
   func prepareStream(for item: ServerMediaItem, version: PlaybackVersionPolicy.Preference) async throws -> PreparedStream {
     let versions = try await playbackVersions(for: item, isPlayback: true)
     return try await versions.select(version)

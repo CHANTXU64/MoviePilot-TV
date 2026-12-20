@@ -1084,12 +1084,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 全部版本失败：只有详情页那套「跳转媒体库」判断也能给出深链时才弹 alert，否则仍用提示胶囊。
   private func presentVersionFailure(
-    reason: String, attemptedCount: Int, serverName: String, itemID: String
+    reason: String, attemptedCount: Int, connection: any MediaServerConnection, itemID: String
   ) {
-    // 跳转目标跟随实际播放失败的电影或单集。MP 的播放链接接口只接收条目 ID，多服同号时无法指定服务器。
     guard let apiService else { return }
     versionFailureTask = Task { [weak self] in
-      let result = await apiService.resolveMediaServerAppURL(serverName: serverName, itemID: itemID)
+      let result = await apiService.resolveMediaServerAppURL(
+        serverName: connection.serverName, itemID: itemID, serverID: connection.serverID)
       guard let self, self.scope.canContinue else { return }
       self.versionFailureTask = nil
       let presentation = PlaybackFailureMessage.versionFailurePresentation(
@@ -1151,7 +1151,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           self.endSession(session)
           self.presentVersionFailure(
             reason: failure.reason, attemptedCount: failure.count,
-            serverName: original.connection.serverName, itemID: original.item.id)
+            connection: original.connection, itemID: original.item.id)
           result = .discarded
         case .failure(let error) where !session.canKeepPlaying:
           // 原文件已失败，无论当前在准备手选版本还是自动恢复，都不能留在原文件。

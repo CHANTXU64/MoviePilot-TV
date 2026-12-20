@@ -2124,30 +2124,31 @@ final class PlaybackEndActionTests: XCTestCase {
 final class PreferredReachabilityTests: XCTestCase {
   private struct Unreachable: Error {}
 
-  private func probe(_ delays: [String: Duration], failing: Set<String> = []) -> @Sendable (String) async throws -> Void {
+  private func probe(_ delays: [String: Duration], failing: Set<String> = []) -> @Sendable (String) async throws -> String {
     { candidate in
       try await Task.sleep(for: delays[candidate] ?? .zero)
       if failing.contains(candidate) { throw Unreachable() }
+      return "server-" + candidate
     }
   }
 
   func testEarlierCandidateWinsWhenItAnswersWithinGrace() async {
     let result = await PreferredReachability.first(
       of: ["lan", "wan"], grace: .milliseconds(500), probe: probe(["lan": .milliseconds(100)]))
-    XCTAssertEqual(try result.get(), "lan")
+    XCTAssertEqual(try result.get(), "server-lan")
   }
 
   func testLaterCandidateIsUsedWhenEarlierFails() async {
     let result = await PreferredReachability.first(
       of: ["lan", "wan"], grace: .seconds(5), probe: probe(["lan": .milliseconds(50)], failing: ["lan"]))
-    XCTAssertEqual(try result.get(), "wan")
+    XCTAssertEqual(try result.get(), "server-wan")
   }
 
   func testLaterCandidateIsUsedAfterGraceWhenEarlierHangs() async {
     let started = ContinuousClock.now
     let result = await PreferredReachability.first(
       of: ["lan", "wan"], grace: .milliseconds(100), probe: probe(["lan": .seconds(10)]))
-    XCTAssertEqual(try result.get(), "wan")
+    XCTAssertEqual(try result.get(), "server-wan")
     XCTAssertLessThan(ContinuousClock.now - started, .seconds(5), "不等内网超时")
   }
 
@@ -5810,6 +5811,63 @@ final class PlaybackCoordinatorTests: XCTestCase {
       singleCoordinator.failure?.message,
       PlaybackFailureMessage.message(for: failure, source: single.mediaSource),
       "只有一个版本时直接用失败原因")
+  }
+
+  func testVersionFailureRejectsAnotherEmbysLinkForSameNumberWithoutProbingAgain() async throws {
+    let service = makeService()
+    let coordinator = makeCoordinator(service)
+    let a = "a.playback-tests.local"
+    let b = "b.playback-tests.local"
+    let item = #"{"Id":"123","Type":"Movie","Name":"正片"}"#
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "A", host: a)),\(Self.embyServer(name: "B", host: b))]"
+      $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+      $0.items = ["\(a)|123": item, "\(b)|123": item]
+      $0.publicSystemInfo = [a: #"{"Id":"server-a"}"#, b: #"{"Id":"server-b"}"#]
+      $0.playbackInfo = Self.playbackInfo(container: "mkv")
+      $0.mediaServerPlay = #"{"success":true,"data":{"item_id":"123","server_id":"server-a"}}"#
+    }
+    await run(coordinator, .serverItem(serverName: "B", itemID: "123"))
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.connection.serverID, "server-b")
+    let probes = PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/System/Info/Public") }
+    XCTAssertEqual(probes.map(\.url.host), [b])
+    let ambiguous = await service.resolveMediaServerAppURL(serverName: "B", itemID: "123")
+    XCTAssertEqual(ambiguous, .noItemLink, "仅有配置名不能证明同号条目归属")
+    let interrupted = await service.resolveMediaServerAppURL(
+      serverName: session.connection.serverName, itemID: session.item.id, serverID: session.connection.serverID)
+    XCTAssertEqual(interrupted, .noItemLink)
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "")))
+    try await waitUntil { coordinator.failure != nil }
+    let failure = try XCTUnwrap(coordinator.failure)
+    XCTAssertNil(failure.libraryAppURL)
+    XCTAssertEqual(failure.message, PlaybackFailureMessage.sourceRefused)
+    XCTAssertNil(coordinator.session)
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/System/Info/Public") }.count, 1)
+    await coordinator.reporterForTesting.waitForQueued()
+  }
+
+  func testEmbyLibraryLinkChecksItemAndServerIncludingURLFallback() async throws {
+    let service = makeService()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "A", host: Self.lan)),\(Self.embyServer(name: "B", host: "b.playback-tests.local"))]"
+    }
+    for (data, allowed) in [
+      (#"{"item_id":"123","server_id":"server-b"}"#, true),
+      (#"{"url":"https://b.playback-tests.local/web/index.html#!/item?id=123&serverId=server-b"}"#, true),
+      (#"{"item_id":"123","url":"https://b.playback-tests.local/web/index.html#!/item?id=123&serverId=server-a"}"#, false),
+      (#"{"item_id":"123"}"#, false),
+      (#"{"item_id":"456","server_id":"server-b"}"#, false),
+    ] {
+      PlaybackURLProtocol.stub.configure { $0.mediaServerPlay = #"{"success":true,"data":\#(data)}"# }
+      let result = await service.resolveMediaServerAppURL(serverName: "B", itemID: "123", serverID: "server-b")
+      if allowed {
+        XCTAssertEqual(result.url?.absoluteString, "emby://items?serverId=server-b&itemId=123")
+      } else {
+        XCTAssertEqual(result, .noItemLink)
+      }
+    }
   }
 
   /// 管理员但服务器类型不支持跳转：和详情页一样给不出深链，播放失败只能走提示胶囊。
@@ -16414,6 +16472,7 @@ private final class PlaybackStub: @unchecked Sendable {
 
   struct Scenario {
     var mediaServers = "[]"
+    var publicSystemInfo: [String: String] = [:]
     var unreachableHosts: Set<String> = []
     var transportSecurityHosts: Set<String> = []
     var users = "[]"
@@ -16617,7 +16676,7 @@ private final class PlaybackURLProtocol: URLProtocol {
 
     let path = url.path
     if path.hasSuffix("/System/Info/Public") {
-      respond(200, #"{"Id":"server","Version":"4.8.0.0"}"#)
+      respond(200, scenario.publicSystemInfo[host] ?? #"{"Id":"srv","Version":"4.8.0.0"}"#)
     } else if path.hasSuffix("/Users") {
       respond(scenario.usersStatus, scenario.users, after: scenario.usersGate)
     } else if path.hasSuffix("/Episodes") {

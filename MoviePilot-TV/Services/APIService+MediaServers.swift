@@ -112,16 +112,26 @@ extension APIService {
 
   /// 条目在 tvOS 上能否打开媒体服务器 App，以及要打开的深链。详情页「跳转媒体库」按钮和播放失败弹窗都走这里：
   /// 管理员、服务器类型支持、`/mediaserver/play` 给出能定位条目的深链，三者同时成立才算能跳。
-  func resolveMediaServerAppURL(serverName: String?, itemID: String) async -> MediaServerAppLinkResult {
+  func resolveMediaServerAppURL(
+    serverName: String?, itemID: String, serverID: String? = nil
+  ) async -> MediaServerAppLinkResult {
     guard canRequestSuperUserEndpoints else { return .unavailable }
     do {
       let servers = try await fetchCachedMediaServers()
       guard let serverType = MediaLibraryAppLink.serverType(named: serverName, in: servers),
         MediaLibraryAppLink.isSupported(serverType: serverType)
       else { return .unsupportedServer }
-      // `appURL` 只返回能定位到条目的深链；只能打开 App 首页时不算。
+      if serverID != nil, serverType != .emby { return .noItemLink }
+      // MP 逐台查找同号条目。只有一台启用时详情页可以沿用配置归属，多台时须有实际连接的编号。
+      if serverType == .emby, serverID == nil, servers.filter(\.isEnabled).count > 1 { return .noItemLink }
       guard let url = try await fetchMediaServerPlayLink(itemID: itemID).appURL(serverType: serverType)
       else { return .noItemLink }
+      // 核对最终传给 App 的目标，包含从网页链接的片段补出的编号。
+      if serverType == .emby {
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        guard query?.first(where: { $0.name == "itemId" })?.value == itemID else { return .noItemLink }
+        if let serverID, query?.first(where: { $0.name == "serverId" })?.value != serverID { return .noItemLink }
+      }
       return .ready(url)
     } catch is CancellationError {
       return .unavailable
