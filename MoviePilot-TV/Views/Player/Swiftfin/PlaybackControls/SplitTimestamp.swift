@@ -143,19 +143,24 @@ extension VideoPlayer.PlaybackControls {
             .animation(.linear(duration: 0.1), value: shouldHideTrailingTimestamp)
             .trackingSize($trailingTimestampSize)
             .frame(maxWidth: .infinity, alignment: .trailing)
+            .shadow(color: .black.opacity(0.6), radius: 6, y: 1)
             .overlay(alignment: .leading) {
                 // 暂停图标、转圈和时间之间留出胶囊伸出的宽度，聚焦时胶囊不压到图标。
                 HStack(spacing: elapsedPillInset.width + 6) {
                     playbackStatusIndicator
+                        .shadow(color: .black.opacity(0.6), radius: 6, y: 1)
                     Text(scrubbedSeconds, format: .runtime)
                         .foregroundStyle(isProgressBarFocused ? .black : .white)
+                        .shadow(color: isProgressBarFocused ? .clear : .black.opacity(0.6), radius: 6, y: 1)
                         // 胶囊画在文字外面、不占布局，聚焦前后时间位置和左右避让都不变。
+                        // 聚焦时只给胶囊底板加投影，避免白底上的黑字被叠上一层黑影发虚。
                         .background {
                             if isProgressBarFocused {
                                 Capsule()
                                     .fill(.white)
                                     .padding(.horizontal, -elapsedPillInset.width)
                                     .padding(.vertical, -elapsedPillInset.height)
+                                    .shadow(color: .black.opacity(0.6), radius: 6, y: 1)
                             }
                         }
                         .accessibilityIdentifier("playbackElapsedTime")
@@ -169,7 +174,6 @@ extension VideoPlayer.PlaybackControls {
             .trackingSize($contentSize)
             .foregroundStyle(.white)
             .opacity(isProgressBarFocused ? 1 : 0.8)
-            .shadow(color: .black.opacity(0.6), radius: 6, y: 1)
             .onReceive(
                 viewState.focusCoordinator.$focusedIDs
                     .map { $0.contains(ViewState.Focus.progress) }
