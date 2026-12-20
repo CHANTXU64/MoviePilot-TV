@@ -464,10 +464,20 @@ final class MediaSession {
 
   /// 播放设置里可选的版本：只列能直接播放的片源，多于一个时才显示版本选择。
   /// 只把已确认的附加内容排到最后。其他短版本保留原顺序，标出时长便于辨别。
-  static func versions(of sources: [ServerMediaSource]) -> [PlaybackMediaSourceInfo] {
-    let versions = PlaybackVersionPolicy.playable(sources)
+  static func versions(of version: PlaybackVersion) -> [PlaybackMediaSourceInfo] {
+    versions(of: version.sources, current: version.choice)
+  }
+
+  static func versions(
+    of sources: [ServerMediaSource], current: PlaybackVersionPolicy.Choice? = nil
+  ) -> [PlaybackMediaSourceInfo] {
+    // 重号不能作为手选目标。只保留正在播放的那一项，让菜单仍能标明当前版本。
+    let byID = Dictionary(grouping: sources, by: \.id)
+    let versions = PlaybackVersionPolicy.playable(sources).filter {
+      $0.index == current?.index || byID[$0.source.id]?.count == 1
+    }
     let ordered = versions.filter { $0.role != .extra } + versions.filter { $0.role == .extra }
-    return ordered.map { source, role in
+    return ordered.map { _, source, role in
       var info = PlaybackMediaSourceInfo(source: source)
       if role != .regular, let seconds = source.runtimeSeconds {
         info.lengthNote = PlaybackVersionPolicy.lengthText(seconds: seconds)
@@ -481,14 +491,14 @@ final class MediaSession {
     itemObservations.removeAll()
     embeddedChapters = nil
     var baseItem = BaseItemDto.playback(session.playback)
-    baseItem.mediaSources = Self.versions(of: session.mediaSources)
+    baseItem.mediaSources = Self.versions(of: session.playback.version)
     let item = MediaPlayerItem(
       baseItem: baseItem,
       source: session.mediaSource,
       player: enginePlayer,
       startSeconds: session.startSeconds, previous: previous)
     item.versionID = session.playback.versionSource.id
-    item.activePartID = session.playback.stream.item.id
+    item.activePartIndex = session.playback.partIndex
     playbackItem = item
     if let segments = item.segments {
       itemObservations.append(segments.observe(self))
@@ -790,14 +800,14 @@ final class MediaSession {
   /// 取流失败时服务器可能已移除所选版本，提示沿用用户在菜单里看到的名称。
   var pendingVersion: PlaybackMediaSourceInfo? {
     guard case .version(let id) = interruptionAction else { return nil }
-    return Self.versions(of: session.interruptedPlayback.versionSources).first { $0.id == id }
+    return Self.versions(of: session.interruptedPlayback.version).first { $0.id == id }
   }
 
   var alternativeVersions: [PlaybackMediaSourceInfo] {
     let original = session.interruptedPlayback
     let pending: String? = if case .version(let id) = interruptionAction { id } else { nil }
     let ids = Set(PlaybackSwitch.alternatives(to: original, excluding: pending).map(\.id))
-    return Self.versions(of: original.versionSources).filter { $0.id.map(ids.contains) == true }
+    return Self.versions(of: original.version).filter { $0.id.map(ids.contains) == true }
   }
 
   /// 面板始终对应出错时的条目。若先前的选择已经交给引擎，还要恢复原条目的音轨和字幕偏移。
@@ -1072,10 +1082,10 @@ final class MediaPlayerItem {
 
   fileprivate(set) var parts: [PlaybackPart] = []
   fileprivate(set) var versionID: String?
-  fileprivate var activePartID: String?
+  fileprivate var activePartIndex = 0
   var selectedPartID: String? {
-    guard parts.count > 1 else { return nil }
-    return activePartID == baseItem.id ? parts.first?.id : activePartID
+    guard parts.count > 1, parts.indices.contains(activePartIndex) else { return nil }
+    return parts[activePartIndex].id
   }
 
   var discTitles: [PlayerDiscTitle] { player.discTitles }

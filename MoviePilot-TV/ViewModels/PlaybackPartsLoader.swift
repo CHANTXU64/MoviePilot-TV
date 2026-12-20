@@ -28,7 +28,7 @@ struct PlaybackProgressRead {
 
   init(scope: PlaybackScope) { self.scope = scope }
 
-  /// 按写回顺序覆盖。所有版本的首段共用主条目的 UserData，后续段才属于各自的版本。
+  /// 写到主条目的 UserData 在版本间共享。以独立文件写入的首段和后续段只属于各自版本。
   mutating func include(_ update: PlaybackReporter.Update) {
     let progress = update.progress
     if progress.itemID == update.target.primary.itemID {
@@ -55,17 +55,21 @@ struct PlaybackProgressRead {
     guard !primary.isEmpty || !partsByVersion.isEmpty else { return (item, nil) }
     let key = PlaybackProgressKey(item, on: connection, versionItemID: versionItemID ?? item.partList.versionItemID)
     var result = item
+    let parts = partsByVersion[key]
+    let shared = primary[key.primary]
+    let first = key.versionItemID.flatMap { parts?[$0] }
     var firstDuration: Double?
-    if let update = primary[key.primary] {
-      let progress = update.progress
-      // 不同版本只共享 Emby 的观看记录，片长仍属于实际播放的文件。
-      if key.versionItemID != nil, update.target == key { firstDuration = progress.durationSeconds }
+    if let progress = first ?? shared?.progress {
+      if first != nil || (key.versionItemID != nil && shared?.target == key) {
+        firstDuration = progress.durationSeconds
+      }
+      // 列表加载前也要用所选首段的续播点判断从哪一段开始，远端写入目标仍是原文件。
       result.record(WatchProgress(
-        itemID: progress.itemID, completed: progress.completed, positionSeconds: progress.positionSeconds,
+        itemID: item.id, completed: progress.completed, positionSeconds: progress.positionSeconds,
         durationSeconds: firstDuration, playedAt: progress.playedAt))
     }
-    if let parts = partsByVersion[key] {
-      for progress in parts.values { result.record(progress) }
+    if let parts {
+      for progress in parts.values where progress.itemID != key.versionItemID { result.record(progress) }
     }
     return (result, firstDuration)
   }
@@ -83,9 +87,9 @@ struct PlaybackProgressRead {
     let first: PlaybackPart? = await PlaybackMetadataLookup.withinTimeout(ContinuousClock.now.duration(to: deadline)) { [scope] in
       do {
         let versions = try await connection.playbackVersions(for: item, isPlayback: false)
-        let stream = try await PlaybackPreparation.selectStream(
+        let selection = try PlaybackPreparation.selectVersion(
           from: versions, item: item, server: connection.serverName, scope: scope, workTMDBID: workTMDBID)
-        return PreparedPlayback(connection: connection, stream: stream).firstPart
+        return selection.version.firstPart(in: item)
       } catch {
         if !Task.isCancelled { Logger.warning("[Playback] 不能确认分卷版本，暂不汇总进度") }
         return nil
@@ -180,10 +184,88 @@ struct PlaybackProgressRead {
   }
 }
 
+extension PlaybackVersion {
+  /// 未探测的光盘和其他版本的首段不能借用主条目的片长。花絮片长的判断与详情页一致。
+  static func fallbackDuration(
+    for item: ServerMediaItem, source: ServerMediaSource, sources: [ServerMediaSource]
+  ) -> Double? {
+    guard let duration = item.runtimeSeconds,
+      !source.isOpticalDisc || (source.runtimeSeconds ?? 0) > 0,
+      !item.hasMultipleParts || source.itemID == item.id,
+      PlaybackVersionPolicy.itemRuntimeUse(
+        duration, selected: source.runtimeSeconds,
+        in: sources.map { ($0.runtimeSeconds, $0.versionHint, $0.isDirectlyPlayable) }) == .item
+    else { return nil }
+    return duration
+  }
+
+  func durationSeconds(player: Double? = nil, pending: Double? = nil) -> Double? {
+    PlaybackDuration.seconds(player: player, source: pending ?? source.runtimeSeconds, item: fallbackDuration)
+  }
+
+  /// 选集时取得的分段列表只能给同一版本用。首段时长以本次选择为准，切段时保留此前实测值。
+  var resolvedItem: ServerMediaItem {
+    var result = item
+    if item.hasMultipleParts, source.itemID == nil {
+      result.partList = .unavailable(versionItemID: nil)
+    } else if item.partList.versionItemID != source.itemID {
+      result.partList = .unresolved
+    } else if !item.parts.isEmpty {
+      result.parts[0].runtimeSeconds = durationSeconds()
+    }
+    return result
+  }
+
+  func firstPart(in item: ServerMediaItem, pending: Double? = nil) -> PlaybackPart? {
+    guard let id = source.itemID else { return nil }
+    if let first = item.parts.first { return first }
+    var first = PlaybackPart(item, id: id)
+    first.runtimeSeconds = durationSeconds(pending: pending)
+    return first
+  }
+}
+
+extension PlaybackPlan {
+  /// 起点仍在第一段时，列表只影响菜单和播完后的去向，可以等到起播之后读。
+  func prepareStream(using read: PlaybackProgressRead, resume: Bool) async throws -> PreparedPlayback {
+    let version = selection.version
+    var item = version.resolvedItem
+    var pending: Double?
+    var partIndex = 0
+    if resume, !version.isExtra {
+      let merged = read.mergingProgress(into: item, on: connection, versionItemID: version.source.itemID)
+      item = merged.item
+      if item.hasMultipleParts {
+        pending = merged.firstDuration
+        if let first = version.firstPart(in: item, pending: pending), first.completed {
+          if item.partList == .unresolved {
+            let start = ContinuousClock.now
+            item = try await read.includingParts(item, on: connection, first: first)
+            Logger.info("[Playback] 确认续播分段耗时 \(start.duration(to: .now))")
+          }
+          partIndex = item.parts.indices.dropFirst().first { !item.parts[$0].completed } ?? 0
+        }
+      }
+    }
+    let stream = try await read.scope.run {
+      if partIndex > 0 {
+        return try await connection.prepareStream(for: item.parts[partIndex].streamItem, version: .automatic)
+      }
+      return try await selection.prepareStream()
+    }
+    var result = PreparedPlayback(
+      connection: connection, stream: stream, episode: episode, moviePilot: moviePilot, mainVersion: version, partIndex: partIndex)
+    result.item = item
+    result.workTMDBID = workTMDBID
+    if !result.isAdditionalPart { result.pendingFirstPartDuration = pending }
+    return result
+  }
+}
+
 extension PreparedPlayback {
   /// 第一段才代表选定的版本。后续段有各自的取流条目，不能触发整部片的换版或遗忘。
-  var isAdditionalPart: Bool { stream.item.id != item.id }
-  var isExtraVersion: Bool { !isAdditionalPart && stream.isExtra }
+  var isAdditionalPart: Bool { partIndex > 0 }
+  var isExtraVersion: Bool { !isAdditionalPart && version.isExtra }
 
   var needsParts: Bool {
     item.hasMultipleParts && !isExtraVersion && item.partList == .unresolved
@@ -191,52 +273,31 @@ extension PreparedPlayback {
 
   /// 首段与主条目共用观看记录，但片长和后续段都归所选版本。
   var firstPart: PlaybackPart? {
-    guard let versionItemID = versionSource.itemID else { return nil }
-    if let first = item.parts.first { return first }
-    var first = PlaybackPart(item, id: versionItemID)
-    first.runtimeSeconds = durationSeconds(playerSeconds: nil)
-    return first
-  }
-
-  /// 起点仍在第一段时，列表只影响菜单和播完后的去向，可以等到起播之后读。
-  func resumingParts(using read: PlaybackProgressRead) async throws -> Self {
-    guard !isExtraVersion else { return self }
-    var resolved = self
-    let merged = read.mergingProgress(into: item, on: connection, versionItemID: versionSource.itemID)
-    resolved.item = merged.item
-    guard item.hasMultipleParts, !isAdditionalPart else { return resolved }
-    resolved.pendingFirstPartDuration = merged.firstDuration
-    guard let first = resolved.firstPart, first.completed else { return resolved }
-    // 整剧入口在决定续播哪一集时已经读过分段，仍要用这份列表确定播放哪一段。
-    if resolved.needsParts {
-      let start = ContinuousClock.now
-      resolved.item = try await read.includingParts(resolved.item, on: connection, first: first)
-      Logger.info("[Playback] 确认续播分段耗时 \(start.duration(to: .now))")
-    }
-    guard let target = resolved.item.parts.first(where: { !$0.completed }) else { return resolved }
-    return try await resolved.switchingPart(to: target.id, in: read.scope, versionPreference: stream.versionPreference)
+    version.firstPart(in: item, pending: pendingFirstPartDuration)
   }
 
   var currentPartIndex: Int? {
-    guard !item.parts.isEmpty else { return nil }
-    if !isAdditionalPart { return 0 }
-    return item.parts.firstIndex { $0.id == stream.item.id }
+    item.parts.indices.contains(partIndex) ? partIndex : nil
   }
 
-  func switchingPart(
-    to id: String, in scope: PlaybackScope, versionPreference: PlaybackVersionPolicy.Preference = .automatic
-  ) async throws -> Self {
+  func switchingPart(to id: String, in scope: PlaybackScope) async throws -> Self {
     guard let index = item.parts.firstIndex(where: { $0.id == id }), index != currentPartIndex else {
       throw PlaybackError.notFound
     }
-    var next = try await scope.run {
+    let (next, selected) = try await scope.run {
       if index == 0 {
-        return try await connection.prepareStream(for: item, version: .manual(versionSource.id))
+        let versions = try await connection.playbackVersions(for: item, isPlayback: true)
+        let first = try versions.select(.manual(versionSource.id))
+        guard first.version.source.itemID == id, first.version.isExtra == version.isExtra
+        else { throw PlaybackError.notFound }
+        return (try await first.prepareStream(), first.version)
       }
-      return try await connection.prepareStream(for: item.parts[index].streamItem, version: .automatic)
+      let stream = try await connection.prepareStream(for: item.parts[index].streamItem, version: .automatic)
+      return (stream, version)
     }
-    // 手选新版本后直接续播到后续段，出画时仍要记住主版本。单纯切段不算选版。
-    next.versionPreference = versionPreference
-    return PreparedPlayback(connection: connection, stream: next, continuing: self)
+    // 单纯切段不算手选版本。
+    var main = selected
+    main.preference = .automatic
+    return PreparedPlayback(connection: connection, stream: next, continuing: self, mainVersion: main, partIndex: index)
   }
 }

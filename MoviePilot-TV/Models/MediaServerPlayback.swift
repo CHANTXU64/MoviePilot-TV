@@ -381,9 +381,9 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
     self.thumbnailURL = thumbnailURL
   }
 
-  /// 第一段写回主条目，后续段各有自己的写入目标。合并时保留本次读取的文件列表和其他段的记录。
+  /// 首段可写到主条目或该版本自己的首段文件。后续段的观看记录只更新对应文件。
   mutating func record(_ progress: WatchProgress) {
-    if progress.itemID == id {
+    if progress.itemID == id || progress.itemID == parts.first?.id {
       var first = parts.first ?? PlaybackPart(self)
       first.record(progress)
       resumePositionSeconds = first.position

@@ -176,11 +176,13 @@ enum PlaybackError: LocalizedError, Equatable {
 struct PreparedPlayback {
   let connection: any MediaServerConnection
   let stream: PreparedStream
+  /// 在所选版本中的段序号，从 0 开始。单文件、尚未加载列表和按独立条目取流的首段均为 0。
+  let partIndex: Int
   /// 原电影或集始终负责队列、记忆和版本菜单。stream 只代表正在播放的文件。
   var item: ServerMediaItem
-  let versionSource: ServerMediaSource
-  let versionSources: [ServerMediaSource]
-  private let fallbackDuration: Double?
+  let version: PlaybackVersion
+  var versionSource: ServerMediaSource { version.source }
+  var versionSources: [ServerMediaSource] { version.sources }
   /// 仅用于本次续播的首段，优先于服务器片长。新文件出画前后都以本次播放器的有效读数为准。
   var pendingFirstPartDuration: Double?
   /// 按集播放时有：上一集、下一集从它往前后找。
@@ -192,42 +194,17 @@ struct PreparedPlayback {
 
   init(
     connection: any MediaServerConnection, stream: PreparedStream, episode: QueuedEpisode? = nil,
-    moviePilot: PlaybackMetadata? = nil, continuing original: PreparedPlayback? = nil
+    moviePilot: PlaybackMetadata? = nil, continuing original: PreparedPlayback? = nil,
+    mainVersion: PlaybackVersion? = nil, partIndex: Int = 0
   ) {
     self.connection = connection
     self.stream = stream
-    item = original?.item ?? stream.item
-    versionSource = original?.versionSource ?? stream.source
-    versionSources = original?.versionSources ?? stream.sources
-    if item.hasMultipleParts, versionSource.itemID == nil {
-      item.partList = .unavailable(versionItemID: nil)
-    } else if item.partList.versionItemID != versionSource.itemID {
-      item.partList = .unresolved
-    }
+    self.partIndex = partIndex
+    version = mainVersion ?? original?.version ?? stream.version
+    item = original?.item ?? version.resolvedItem
     workTMDBID = original?.workTMDBID
-    // Emby 默认不探测光盘源的片长，条目时长只对应同条目里的另一个版本。选了没有片长的光盘源时
-    // 按片长未知处理，不借用别的版本或条目的时长，避免续播点被当成看完。BDMV / DVD 文件夹同样算光盘源。
-    let unprobedDisc = stream.source.isOpticalDisc && (stream.source.runtimeSeconds ?? 0) <= 0
-    // 剧集列表可能不带版本。起播时已有完整的可播版本，按和详情页相同的规则判断条目时长是不是花絮的
-    // （`PlaybackVersionPolicy.itemRuntimeUse`）；所选版本有片长时用不到这个回退值。
-    let otherVersion = stream.item.hasMultipleParts && stream.source.itemID != stream.item.id
-    if unprobedDisc || otherVersion {
-      fallbackDuration = nil
-    } else if let duration = stream.item.runtimeSeconds,
-      PlaybackVersionPolicy.itemRuntimeUse(
-        duration, selected: stream.source.runtimeSeconds,
-        in: stream.sources.map { ($0.runtimeSeconds, $0.versionHint, $0.isDirectlyPlayable) }) != .item
-    {
-      fallbackDuration = nil
-    } else {
-      fallbackDuration = stream.item.runtimeSeconds
-    }
     self.episode = original?.episode ?? episode
     self.moviePilot = original?.moviePilot ?? moviePilot
-    // 选集时读到的列表可以沿用，首段时长以起播选中的片源为准。切段时保留此前实测的时长。
-    if original == nil, !item.parts.isEmpty {
-      item.parts[0].runtimeSeconds = durationSeconds(playerSeconds: nil)
-    }
   }
 
   /// 首选路由的地址；按非地址方式读取时为 nil。播放流程读载荷，测试用它核对起播地址。
@@ -255,8 +232,7 @@ struct PreparedPlayback {
 
   /// 所播文件的时长（秒），见 `PlaybackDuration`。`playerSeconds` 是播放器读到的时长，还没读到时传 nil。
   func durationSeconds(playerSeconds: Double?) -> Double? {
-    PlaybackDuration.seconds(
-      player: playerSeconds, source: pendingFirstPartDuration ?? stream.source.runtimeSeconds, item: fallbackDuration)
+    stream.version.durationSeconds(player: playerSeconds, pending: pendingFirstPartDuration)
   }
 }
 
@@ -959,17 +935,17 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     let read = reporter.progressRead
     var certificateFailures: [String: MediaServerError] = [:]
     return try await serverPool.withCatalog(policy: .preparation) { catalog in
-      var result = try await self.prepare(
+      let result = try await self.prepare(
         target, catalog: catalog, media: media, prewarm: prewarm, read: read, certificateFailures: &certificateFailures)
-      result.playback = try await result.playback.resumingParts(using: read)
-      return result
+      let prepared = try await result.playback.prepareStream(using: read, resume: true)
+      return (prepared, result.prewarm)
     }
   }
 
   private func prepare(
     _ target: PlaybackTarget, catalog: PlaybackServerCatalog, media: MediaInfo?,
     prewarm request: PlaybackPrewarmRequest, read: PlaybackProgressRead, certificateFailures: inout [String: MediaServerError]
-  ) async throws -> (playback: PreparedPlayback, prewarm: PlaybackPrewarmState?) {
+  ) async throws -> (playback: PlaybackPlan, prewarm: PlaybackPrewarmState?) {
     let itemID: String
     let expected: LibraryItemExpectation?
     var owner: String?
@@ -1013,7 +989,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         let prepared = try await serverPool.withPreparationConnection(
           to: server, certificateFailures: &certificateFailures
         ) {
-          connection -> (playback: PreparedPlayback, prewarm: PlaybackPrewarmState?)? in
+          connection -> (playback: PlaybackPlan, prewarm: PlaybackPrewarmState?)? in
           let found = try await self.findLibraryItem(
             itemID, expected: expected, owner: owner, catalog: catalog, origin: target.libraryOrigin, on: connection)
           try self.scope.check()
@@ -1065,13 +1041,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         self.failure = Failure(message: failure.message)
         return
       }
-      let oldName = session.mediaSource.name
+      let oldName = session.playback.versionSource.name
       self.switchItem(.recovery(action, reason: failure.message), in: session) { [weak session] result in
         guard case .switched = result, let session else { return }
         session.onAutomaticItemReplaced?()
         switch action {
         case .next:
-          session.onNotice?(PlaybackFailureMessage.versionSwitched(to: session.mediaSource.name))
+          session.onNotice?(PlaybackFailureMessage.versionSwitched(to: session.playback.versionSource.name))
         case .previous(_, let name, _):
           session.onNotice?(PlaybackFailureMessage.versionSwitchedBack(from: oldName, to: name))
         }

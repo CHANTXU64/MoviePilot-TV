@@ -141,76 +141,59 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   func playbackVersions(for item: ServerMediaItem, isPlayback: Bool) async throws -> PlaybackVersions {
     let info = try await playbackInfo(for: item, isPlayback: isPlayback)
     let sources = sources(in: info, for: item)
-    return PlaybackVersions(sources: sources) { version in
-      let selection = try selectVersion(version, in: info)
-      return try await preparedStream(for: item, info: info, sources: sources, selection: selection, version: version)
-    }
-  }
-
-  private func selectVersion(
-    _ version: PlaybackVersionPolicy.Preference, in info: EmbyPlaybackInfo
-  ) throws -> EmbyDirectPlay.Selection {
-    let result: Result<EmbyDirectPlay.Selection, PlaybackUnsupported>
-    switch version {
-    case .manual(let id), .fallback(let id):
-      let matches = info.mediaSources.filter { $0.id == id }
-      guard matches.count == 1, let requested = matches.first else {
-        throw PlaybackError.server("所选版本已不可用，请重新选择版本")
+    return PlaybackVersions(sources: sources) { preference in
+      let selection: EmbyDirectPlay.Selection
+      switch EmbyDirectPlay.select(from: info.mediaSources, preference: preference) {
+      case .success(let value): selection = value
+      case .failure(let reason):
+        switch preference {
+        case .manual(let id), .fallback(let id):
+          if sources.filter({ $0.id == id }).count != 1 {
+            throw PlaybackError.server("所选版本已不可用，请重新选择版本")
+          }
+        case .automatic, .remembered: break
+        }
+        throw PlaybackError.unsupported(reason)
       }
-      result = EmbyDirectPlay.evaluate(requested)
-    case .remembered(let id):
-      result = EmbyDirectPlay.select(from: info.mediaSources, rememberedSourceID: id)
-    case .automatic:
-      result = EmbyDirectPlay.select(from: info.mediaSources)
-    }
-    switch result {
-    case .success(let value): return value
-    case .failure(let reason): throw PlaybackError.unsupported(reason)
+      return selectedVersion(
+        for: item, info: info, sources: sources, selection: selection, preference: preference)
     }
   }
 
-  /// 首帧前失败后按自动选版顺序准备下一个可播正片版本；没有剩余版本时返回 nil。
-  /// `excluding` 是本次起播已经试过的版本，每个版本只试一次。
-  func prepareFallbackStream(
+  /// 首帧前的自动换版保留完整菜单和原始下标，已试过的版本只从自动选择中排除。
+  func selectFallbackVersion(
     for item: ServerMediaItem, excluding: Set<String>
-  ) async throws -> PreparedStream? {
+  ) async throws -> PlaybackSelection? {
     let info = try await playbackInfo(for: item)
-    // 自动换版只试正片；明确标为花絮的版本留在菜单里手选。
-    let featureSources = info.mediaSources.filter { $0.versionHint != .extra }
-    guard let selection = try? EmbyDirectPlay.select(from: featureSources, excluding: excluding).get()
+    guard let selection = try? EmbyDirectPlay.select(from: info.mediaSources, excluding: excluding).get()
     else { return nil }
-    return try await preparedStream(
+    return selectedVersion(
       for: item, info: info, sources: sources(in: info, for: item), selection: selection,
-      version: .fallback(selection.source.id))
+      preference: .fallback(selection.source.id))
   }
 
-  private func preparedStream(
+  private func selectedVersion(
     for item: ServerMediaItem, info: EmbyPlaybackInfo, sources: [ServerMediaSource],
-    selection: EmbyDirectPlay.Selection, version: PlaybackVersionPolicy.Preference
-  ) async throws -> PreparedStream {
-    if selection.source.isUnresolvedSTRM {
-      Logger.info("[Playback] Emby 尚未读到 STRM 的媒体信息，尝试由服务器取流")
+    selection: EmbyDirectPlay.Selection, preference: PlaybackVersionPolicy.Preference
+  ) -> PlaybackSelection {
+    let version = PlaybackVersion(item: item, sources: sources, choice: selection.choice, preference: preference)
+    let playSessionID = info.playSessionID
+    return PlaybackSelection(version: version) {
+      if selection.source.isUnresolvedSTRM {
+        Logger.info("[Playback] Emby 尚未读到 STRM 的媒体信息，尝试由服务器取流")
+      }
+      let streamURL = try await perform(.readPlaybackInfo) {
+        try client.directStreamURL(itemID: item.id, selection: selection, playSessionID: playSessionID)
+      }
+      let subtitles = resolvedExternalSubtitles(of: selection.source)
+      logSkippedExternalSubtitles(in: selection.source, resolvedPositions: Set(subtitles.map { $0.position }))
+      return PreparedStream(
+        version: version, playSessionID: playSessionID,
+        primary: PlaybackRoute(
+          kind: .embyDirect,
+          payload: PlaybackPayload(media: .url(streamURL), externalSubtitles: externalSubtitles(subtitles))),
+        fallbacks: [], capabilities: .all)
     }
-    let streamURL = try await perform(.readPlaybackInfo) {
-      try client.directStreamURL(itemID: item.id, selection: selection, playSessionID: info.playSessionID)
-    }
-    let fallbackItemID = info.hasSingleSource ? item.id : nil
-    // 与版本列表共用外挂字幕准入规则，保证轨道表和播放载荷一致。
-    let selectedSubtitles = resolvedExternalSubtitles(of: selection.source)
-    logSkippedExternalSubtitles(
-      in: selection.source, resolvedPositions: Set(selectedSubtitles.map { $0.position }))
-    return PreparedStream(
-      item: item,
-      source: selection.source.serverSource(
-        fallbackItemID: fallbackItemID, chapterImage: chapterImageURL,
-        playableExternalSubtitlePositions: Set(selectedSubtitles.map { $0.position })),
-      sources: sources,
-      playSessionID: info.playSessionID,
-      primary: PlaybackRoute(
-        kind: .embyDirect,
-        payload: PlaybackPayload(
-          media: .url(streamURL), externalSubtitles: externalSubtitles(selectedSubtitles))),
-      fallbacks: [], versionPreference: version, capabilities: .all)
   }
 
   /// 外挂字幕在服务器流列表里的位置、流本身和已经解析好的交付地址。

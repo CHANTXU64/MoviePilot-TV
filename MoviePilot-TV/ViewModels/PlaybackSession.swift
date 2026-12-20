@@ -372,7 +372,7 @@ final class PlaybackSession: Identifiable {
       }
     }
     let progress = mainProgress.replacing(
-      with: next, transition: transition, sameFile: sameFile, ended: ended, leaving: mediaSource,
+      with: next, transition: transition, sameFile: sameFile, ended: ended, leaving: prepared.versionSource,
       interruptedAt: interruption?.position)
     if case .restart(let sameSource) = transition, let interruption {
       restart = Restart(
@@ -440,7 +440,9 @@ final class PlaybackSession: Identifiable {
   /// 失败版本仍需结束服务器上的播放会话。后台保存和停止共用同一个写回判断。
   private var progressToSave: WatchProgress? {
     guard mainProgress.canWriteProgress else { return nil }
-    return watchProgress(at: currentSeconds)
+    let progress = watchProgress(at: currentSeconds)
+    // 切版时保留的位置可以来自另一份首段文件，不能借本次流的会话写回。
+    return progress.itemID == prepared.stream.item.id ? progress : nil
   }
 
   @discardableResult
@@ -516,7 +518,7 @@ final class PlaybackSession: Identifiable {
       viewingState = .watching
     }
     // 沿用当前载入代际的首个正片位置确认。请求受理、轨道就绪、首帧前退出都不产生版本记忆。
-    if mainProgress.confirmed == nil, case .manual(let id) = prepared.stream.versionPreference,
+    if mainProgress.confirmed == nil, case .manual(let id) = prepared.version.preference,
       id == prepared.versionSource.id, !isPlayingExtra {
       versionStore.remember(
         id, for: currentFile, series: item.kind == .episode ? mainTrackIdentity : nil, in: mediaSources)
@@ -658,7 +660,7 @@ final class PlaybackSession: Identifiable {
   private func forgetRememberedVersionIfNeeded(_ failure: PlaybackFailure) {
     guard PlaybackFailureMessage.rememberedVersionAction(for: failure) == .forget,
       case .remembered(let id) = versionStore.preference(for: currentFile),
-      id == mediaSource.id
+      id == prepared.versionSource.id, mediaSources.filter({ $0.id == id }).count == 1
     else { return }
     if versionStore.forget(id, for: currentFile) {
       Logger.info("[Playback] 选版记忆 \(id) 已失效，下次恢复自动选版")
@@ -941,7 +943,7 @@ extension PlaybackSession {
           next, intent: .carryOver(requested: targetPosition),
           held: sameFile ? (held ?? ended) : nil)
         if sameFile, let target = rollbackTarget(leaving: source),
-          case .previous(let id, _, _) = target, id != next.stream.source.id
+          case .previous(let id, _, _) = target, id != next.versionSource.id
         {
           result.phase = .starting(target)
         }
