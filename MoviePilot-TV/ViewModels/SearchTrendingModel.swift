@@ -30,6 +30,7 @@ final class SearchTrendingModel: ObservableObject {
   private let fetchSubscriptionShares: @MainActor (String) async throws -> [MediaInfo]
   private let runs: SearchRunGate
   @Published private var loadedRequest: Request?
+  @Published private(set) var interruptedRequest: Request?
   private var displayedRequest: Request?
 
   init(
@@ -53,16 +54,20 @@ final class SearchTrendingModel: ObservableObject {
 
   /// 首次加载和手动重试都由搜索页同一个可取消的可见性任务执行。
   func requestToLoad(_ request: Request?) -> Request? {
-    request == loadedRequest ? nil : request
+    request == loadedRequest || request == interruptedRequest ? nil : request
   }
 
   func requestRetry(_ request: Request) {
-    guard loadedRequest == request, errorMessage != nil, !isLoading else { return }
-    loadedRequest = nil
+    guard !isLoading else { return }
+    if interruptedRequest == request {
+      interruptedRequest = nil
+    } else if loadedRequest == request, errorMessage != nil {
+      loadedRequest = nil
+    }
   }
 
   func load(_ request: Request) async {
-    guard !Task.isCancelled, requestToLoad(request) != nil else { return }
+    guard !Task.isCancelled, loadedRequest != request else { return }
     await reload(request)
   }
 
@@ -78,6 +83,7 @@ final class SearchTrendingModel: ObservableObject {
   }
 
   func reload(_ request: Request) async {
+    interruptedRequest = nil
     guard canPublish(request) else {
       // 权限变化可能让此前在途的运行仍被当成 current，这里一并作废。
       // 屏幕已经空掉，已加载身份也要清掉：切回有权限的那一档必须能重新拉，
@@ -123,9 +129,10 @@ final class SearchTrendingModel: ObservableObject {
       // 热门行和推荐页一样是浏览到的卡片，名字收进补全库。
       apiService.accountData.collectSearchMedia(items)
     } catch is CancellationError {
-      // 认证恢复或候选登录会取消在途请求并抛这个；外层 `Task.isCancelled` 仍为 false，
-      // 当失败处理会平白弹一条错误，还会把这一档锁成已加载失败的终态。
-      return
+      // 离页和旧实例不发布。当前页面的 API 中断保留手动恢复入口，不自动循环请求。
+      guard runs.isCurrent(run), canPublish(request), request.profileKey == apiService.profileKey
+      else { return }
+      interruptedRequest = request
     } catch {
       guard runs.isCurrent(run), canPublish(request),
         request.profileKey == apiService.profileKey

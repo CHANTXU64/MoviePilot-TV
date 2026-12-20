@@ -392,6 +392,79 @@ final class SearchRecordStoreTests: XCTestCase {
     XCTAssertFalse(disk.hasRecords(accountKey: key))
   }
 
+  func testLogoutBeforeLoadingDropsUnwrittenNamesWithoutCreatingFile() async {
+    let store = SearchSuggestionStore(storageURL: temporaryFile, deletionDefaults: defaults)
+    store.record(["甲片"], accountKey: "a")
+    XCTAssertEqual(store.pendingNameCount(accountKey: "a"), 1)
+    store.markForLogoutDeletion(accountKey: "a")
+    XCTAssertEqual(store.pendingNameCount(accountKey: "a"), 0)
+    await store.prepare()
+    XCTAssertFalse(FileManager.default.fileExists(atPath: temporaryFile.path))
+    store.record(["新片"], accountKey: "a")
+    XCTAssertEqual(store.suggestions(for: "片", accountKey: "a"), ["新片"])
+    await store.persistNow()
+  }
+
+  func testReloginResumesFailedLogoutDeletionWithoutOpeningSearch() async throws {
+    let manager = await makeManager()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let store = manager.accountData.searchSuggestions
+    await store.prepare()
+    manager.current.accountData.collectSearchNames(["旧片"])
+    store.record(["乙片"], accountKey: "other")
+    await store.persistNow()
+    let original = try Data(contentsOf: temporaryFile)
+    try FileManager.default.removeItem(at: temporaryFile)
+    try FileManager.default.createDirectory(at: temporaryFile, withIntermediateDirectories: true)
+    manager.logout()
+    await store.prepare()
+    await store.waitForPendingWrites()
+    try FileManager.default.removeItem(at: temporaryFile)
+    try original.write(to: temporaryFile)
+
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let scope = manager.current.accountData
+    let deadline = Date().addingTimeInterval(2)
+    while !scope.hasSearchSuggestions, Date() < deadline {
+      try await Task.sleep(for: .milliseconds(5))
+      scope.collectSearchNames(["新片"])
+    }
+    XCTAssertEqual(scope.suggestions(for: "片"), ["新片"])
+    let disk = SearchSuggestionStore(storageURL: temporaryFile)
+    await disk.prepare()
+    XCTAssertFalse(disk.hasRecords(accountKey: scope.searchAccount?.key))
+    XCTAssertEqual(disk.suggestions(for: "片", accountKey: "other"), ["乙片"])
+    await store.persistNow()
+  }
+
+  func testSettingsClearExcludesDuplicateClicksAndCanRetryAfterFailure() async throws {
+    let manager = await makeManager()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let model = SystemViewModel(apiService: manager.current)
+    let scope = manager.current.accountData
+    await manager.accountData.searchSuggestions.prepare()
+    scope.collectSearchNames(["之前的电影"])
+    await manager.accountData.searchSuggestions.persistNow()
+    try FileManager.default.removeItem(at: temporaryFile)
+    try FileManager.default.createDirectory(at: temporaryFile, withIntermediateDirectories: true)
+
+    let clearing = try XCTUnwrap(model.startClearingSearchRecords())
+    XCTAssertTrue(model.isClearingSearchRecords)
+    XCTAssertNil(model.startClearingSearchRecords())
+    let success = await clearing.value
+    XCTAssertFalse(success)
+    XCTAssertFalse(model.isClearingSearchRecords)
+    XCTAssertTrue(scope.hasSearchSuggestions)
+    try FileManager.default.removeItem(at: temporaryFile)
+    let retry = try XCTUnwrap(model.startClearingSearchRecords())
+    let retried = await retry.value
+    XCTAssertTrue(retried)
+    XCTAssertFalse(model.isClearingSearchRecords)
+    XCTAssertFalse(scope.hasSearchSuggestions)
+    manager.logout()
+    XCTAssertNil(model.startClearingSearchRecords())
+  }
+
   func testRecordBeforePrepareIsNotLost() async {
     let store = SearchSuggestionStore(storageURL: temporaryFile, flushDelayNanoseconds: 0)
     // 还没读完盘就收到名字：读完后要并入，不能用空库覆盖。

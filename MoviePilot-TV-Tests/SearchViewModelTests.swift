@@ -501,6 +501,8 @@ final class SearchViewModelTests: XCTestCase {
 
     configureSearchPermissionSession(service)
     XCTAssertEqual(viewModel.availableSearchTypes, [.resource, .subtitle])
+    let resourceOnly = SearchViewModel(apiService: service)
+    XCTAssertEqual(resourceOnly.searchType, .resource, "首次绑定系统范围栏时就应选中有权限的范围")
     viewModel.normalizeSearchTypeForPermissions()
     XCTAssertEqual(viewModel.searchType, .resource)
 
@@ -552,6 +554,8 @@ final class SearchViewModelTests: XCTestCase {
     await model.autoSearch()
     // 这一轮没发布内容，页面上仍是上一轮的分页器；分享失败不该改写成搜索失败。
     XCTAssertNil(model.unifiedErrorMessage)
+    XCTAssertTrue(model.canRetryShare)
+    XCTAssertTrue(model.unifiedEmptyResultHint?.contains("订阅分享加载失败") == true)
     await stub.setMediaResults("{", forQuery: "broken")
     model.query = "broken"
     await model.autoSearch()
@@ -592,6 +596,18 @@ final class SearchViewModelTests: XCTestCase {
     let sharesAfter = await stub.requestCount(path: "/api/v1/subscribe/shares")
     XCTAssertEqual(mediaAfter, mediaBefore, "已成功返回空结果的分类不重查")
     XCTAssertEqual(sharesAfter, sharesBefore, "核心分类重试不带上可选的分享请求")
+    XCTAssertTrue(model.canRetryShare)
+    XCTAssertEqual(model.installedShareRetryMessage, "订阅分享加载失败")
+    XCTAssertNil(model.unifiedPartialFailureMessage)
+    await stub.setShareResults(shareRowsJSON(), forQuery: "submitted")
+    await model.retryUnifiedSearch()
+    let shareRetries = await stub.requestCount(path: "/api/v1/subscribe/shares")
+    let mediaAfterShare = await stub.requestCount(path: "/api/v1/media/search", type: "media")
+    XCTAssertEqual(shareRetries, sharesBefore + 1)
+    XCTAssertEqual(mediaAfterShare, mediaBefore)
+    XCTAssertEqual(model.subscriptionSharePaginator?.items.first?.title, "Shared Old Pick")
+    XCTAssertFalse(model.canRetryShare)
+    XCTAssertNil(model.installedShareRetryMessage)
     XCTAssertNil(model.unifiedErrorMessage)
     XCTAssertEqual(model.personPaginator?.items.first?.name, "演员")
     XCTAssertEqual(model.query, "submitted")
@@ -3416,6 +3432,37 @@ extension SearchViewModelTests {
     XCTAssertEqual(model.moviePaginator?.items.first?.title, "首屏电影")
   }
 
+  func testAPIInterruptionKeepsOldCardsAndOffersRetryForCurrentQueryOnly() async throws {
+    let service = makePagingService()
+    let model = SearchViewModel(apiService: service)
+    model.mediaSearchSource = .bangumi
+    model.query = "原词"
+    await model.submitCurrentSearch()
+    let old = try XCTUnwrap(model.moviePaginator)
+    service.cancelMedia = true
+    model.query = "新词"
+    await model.submitCurrentSearch()
+    XCTAssertTrue(old === model.moviePaginator)
+    XCTAssertTrue(old.isRetired)
+    XCTAssertTrue(model.unifiedRetryMessage?.contains("新词") == true)
+    XCTAssertFalse(model.isUnifiedPending)
+    XCTAssertNil(model.unifiedErrorMessage)
+    service.cancelMedia = false
+    await model.retryUnifiedSearch()
+    XCTAssertFalse(old === model.moviePaginator)
+    XCTAssertEqual(model.unifiedQuery, "新词")
+    XCTAssertNil(model.unifiedRetryMessage)
+    service.cancelMedia = true
+    model.query = "中断"
+    await model.submitCurrentSearch()
+    let pages = service.pages
+    model.query = "另一个词"
+    XCTAssertNil(model.unifiedRetryMessage)
+    await model.retryUnifiedSearch()
+    XCTAssertEqual(service.pages, pages)
+    model.pauseAutoSearch()
+  }
+
   func testAPICancellationDoesNotCompleteTheQueryAndAllowsAutoSearchAgain() async throws {
     let service = makePagingService()
     service.cancelMedia = true
@@ -3430,6 +3477,8 @@ extension SearchViewModelTests {
     XCTAssertNil(model.unifiedErrorMessage)
     XCTAssertNil(model.unifiedEmptyResultHint)
     XCTAssertEqual(model.unifiedQuery, "")
+    XCTAssertFalse(model.isUnifiedPending)
+    XCTAssertNotNil(model.unifiedRetryMessage)
     service.cancelMedia = false
     model.pauseAutoSearch()
     model.resumeAutoSearch()
@@ -3540,6 +3589,67 @@ extension SearchViewModelTests {
     }
   }
 
+  func testFailedShareRemainsRetryableWhenCoreRetryIsEmpty() async throws {
+    let service = makePagingService()
+    configureDiscoveryAndSubscribePermissionSession(service)
+    service.failMedia = true
+    service.failShare = true
+    let model = SearchViewModel(apiService: service)
+    model.mediaSearchSource = .bangumi
+    model.query = "仅分享命中"
+    await model.submitCurrentSearch()
+    XCTAssertNotNil(model.unifiedErrorMessage)
+    service.failMedia = false
+    service.emptyMedia = true
+    service.failShare = false
+    await model.retryUnifiedSearch()
+    let core = service.pages
+    XCTAssertNil(model.unifiedErrorMessage)
+    XCTAssertTrue(model.canRetryShare)
+    XCTAssertTrue(model.unifiedEmptyResultHint?.contains("订阅分享加载失败") == true)
+    XCTAssertFalse(model.isUnifiedPending)
+    XCTAssertEqual(service.sharePages, [1])
+    await model.retryUnifiedSearch()
+    XCTAssertEqual(service.pages, core)
+    XCTAssertEqual(service.sharePages, [1, 1])
+    XCTAssertEqual(model.subscriptionSharePaginator?.items.first?.title, "Shared Old Pick")
+    XCTAssertNil(model.unifiedEmptyResultHint)
+    XCTAssertFalse(model.canRetryShare)
+  }
+
+  func testInterruptedShareCanRetryInPlaceAfterCoreRetryShowsCards() async throws {
+    for timeout in [true, false] {
+      let service = makePagingService()
+      configureDiscoveryAndSubscribePermissionSession(service)
+      let gate = SearchAsyncGate()
+      if timeout { service.shareGate = gate } else { service.cancelShare = true }
+      service.failMedia = true
+      let model = SearchViewModel(apiService: service)
+      model.mediaSearchSource = .bangumi
+      model.query = "中断的分享"
+      model.subscriptionShareEmptyResultTimeoutNanoseconds = 100_000_000
+      await model.submitCurrentSearch()
+      service.failMedia = false
+      await model.retryUnifiedSearch()
+      let core = service.pages
+      let movie = try XCTUnwrap(model.moviePaginator)
+      XCTAssertEqual(movie.items.count, 1)
+      XCTAssertEqual(service.sharePages, [1])
+      XCTAssertNotNil(model.installedShareRetryMessage)
+      XCTAssertTrue(model.canRetryShare)
+      XCTAssertNil(model.unifiedEmptyResultHint)
+      service.cancelShare = false
+      await gate.open()
+      await model.retryUnifiedSearch()
+      XCTAssertTrue(movie === model.moviePaginator)
+      XCTAssertFalse(movie.isRetired)
+      XCTAssertEqual(service.pages, core)
+      XCTAssertEqual(service.sharePages, [1, 1])
+      XCTAssertEqual(model.subscriptionSharePaginator?.items.first?.title, "Shared Old Pick")
+      XCTAssertFalse(model.canRetryShare)
+    }
+  }
+
   func testPauseStopsAlreadyStartedAutoSearchAndResumesSameTarget() async throws {
     let service = makePagingService()
     let gate = SearchAsyncGate()
@@ -3558,7 +3668,10 @@ extension SearchViewModelTests {
     XCTAssertEqual(service.pages, [1])
     XCTAssertFalse(model.isUnifiedSearching)
     XCTAssertFalse(model.unifiedHasSearched)
+    XCTAssertFalse(model.isUnifiedPending)
+    XCTAssertNil(model.unifiedRetryMessage)
     model.resumeAutoSearch()
+    XCTAssertTrue(model.isUnifiedPending, "恢复防抖时即显示进度")
     while !model.unifiedHasSearched, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
     XCTAssertEqual(service.pages, [1, 1, 2])
     XCTAssertEqual(model.tvPaginator?.items.first?.title, "第二页电视剧")
@@ -3594,6 +3707,9 @@ extension SearchViewModelTests {
       viewModel.tvPaginator?.items.isEmpty ?? true,
       "首屏只往后看 3 页，第 5 页的电视剧还没到")
 
+    let mediaRequests = await SearchViewModelURLProtocol.stub.requestCount(
+      path: "/api/v1/media/search", type: "media")
+    XCTAssertEqual(mediaRequests, 4, "首屏只取首页和三页前瞻")
     // 用户翻电影行：这一页同时把电视剧带进共享缓冲，补回它那一行。
     await viewModel.moviePaginator?.loadMore(nil)
     await viewModel.refillExhaustedMediaRows()
@@ -4483,10 +4599,12 @@ private final class SearchPagingService: APIService {
   var shareGate: SearchAsyncGate?
   var shareCancelled = false
   var cancelShare = false
+  var failShare = false
 
   override func searchSubscriptionShares(query: String, page: Int) async throws -> [SubscribeShare] {
     sharePages.append(page)
     if cancelShare { throw CancellationError() }
+    if failShare { throw URLError(.timedOut) }
     await shareGate?.wait()
     if Task.isCancelled { shareCancelled = true }
     return try JSONDecoder().decode([SubscribeShare].self, from: Data(shareRowsJSON().utf8))

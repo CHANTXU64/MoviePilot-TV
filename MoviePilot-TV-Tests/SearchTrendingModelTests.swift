@@ -153,8 +153,12 @@ final class SearchTrendingModelTests: XCTestCase {
     XCTAssertFalse(model.isLoading)
     XCTAssertTrue(model.items.isEmpty)
 
+    XCTAssertEqual(model.interruptedRequest, request)
+    XCTAssertNil(model.requestToLoad(request), "中断后不能循环自动请求")
+    model.requestRetry(request)
     shouldCancel = false
-    await model.load(request)
+    await model.load(try XCTUnwrap(model.requestToLoad(request)))
+    XCTAssertNil(model.interruptedRequest)
     XCTAssertEqual(
       model.items.map(\.title), ["取消后照常取"],
       "取消不能把这一档记成已加载，否则再也取不回来")
@@ -209,6 +213,7 @@ final class SearchTrendingModelTests: XCTestCase {
     XCTAssertTrue(cleared)
     await gate.open()
     await retry.value
+    XCTAssertNil(model.interruptedRequest, "离页取消不显示 API 中断提示")
     XCTAssertTrue(model.items.isEmpty)
     XCTAssertEqual(scope.suggestions(for: "片"), [])
     await model.load(try XCTUnwrap(model.requestToLoad(request)))

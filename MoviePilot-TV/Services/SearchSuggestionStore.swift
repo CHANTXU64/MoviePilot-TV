@@ -199,9 +199,16 @@ final class SearchSuggestionStore: ObservableObject {
 
   /// 登出要先同步登记再切走会话。清理完成前隐藏旧记录，也暂停该分区的新收集。
   func markForLogoutDeletion(accountKey: String) {
+    pendingNames[accountKey] = nil
     guard pendingDeletions.insert(accountKey).inserted else { return }
     deletionDefaults?.set(pendingDeletions.sorted(), forKey: Self.pendingDeletionKey)
     revision &+= 1
+  }
+
+  /// 同一进程内重新确认账号时也续清，避免只有打开搜索页才恢复收集。
+  func resumeLogoutDeletionIfNeeded(accountKey: String) {
+    guard pendingDeletions.contains(accountKey) else { return }
+    Task { await clear(accountKey: accountKey, logoutOnly: true) }
   }
 
   private func finishLogoutDeletion(accountKey: String) {
@@ -251,7 +258,7 @@ final class SearchSuggestionStore: ObservableObject {
         outcome.value = true
         return
       }
-      var next = self.byAccount
+      var next = self.persistableAccounts()
       next[accountKey] = nil
       let url = self.storageURL
       let writeDelay = self.writeDelayNanoseconds
@@ -346,12 +353,19 @@ final class SearchSuggestionStore: ObservableObject {
     writeTask = Task { @MainActor [weak self] in
       await previous?.value
       guard let self else { return }
-      let snapshot = self.byAccount
+      let snapshot = self.persistableAccounts()
       await Task.detached(priority: .utility) {
         if writeDelay > 0 { try? await Task.sleep(nanoseconds: writeDelay) }
         _ = Self.writeToDisk(snapshot, url)
       }.value
     }
+  }
+
+  /// 清理失败后，别的账号触发写盘也不能把已登出分区的名字写回去。
+  private func persistableAccounts() -> [String: SearchSuggestionBucket] {
+    var snapshot = byAccount
+    for key in pendingDeletions { snapshot[key] = nil }
+    return snapshot
   }
 
   private static func normalizedName(_ raw: String?) -> String? {

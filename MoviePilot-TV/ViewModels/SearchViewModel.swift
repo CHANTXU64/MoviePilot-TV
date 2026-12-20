@@ -269,11 +269,20 @@ class SearchViewModel: ObservableObject {
   }
   /// 还没换入显示的那一轮分页器：换词时要把它们的在途请求一起停掉。
   private var inFlightPaginators: UnifiedPaginators?
-  /// 失败时继续展示先前的卡片，另保留失败轮次的游标供按分类重试。
   private enum ShareOutcome {
-    case finished, timedOut, cancelled
+    case finished, timedOut, cancelled, failed
+
+    var message: String? {
+      switch self {
+      case .finished: nil
+      case .timedOut: "订阅分享没有在时限内返回"
+      case .cancelled: "订阅分享加载中断"
+      case .failed: "订阅分享加载失败"
+      }
+    }
   }
 
+  /// 失败时继续展示先前的卡片，另保留失败轮次的游标供按分类重试。
   private struct FailedSearch {
     let target: UnifiedSearchTarget
     let paginators: UnifiedPaginators
@@ -282,6 +291,8 @@ class SearchViewModel: ObservableObject {
   }
 
   @Published private var failedSearch: FailedSearch?
+  @Published private var interruptedTarget: UnifiedSearchTarget?
+
   /// 聚合搜索是否正在请求。
   @Published private(set) var isUnifiedSearching = false
   /// 聚合搜索是否已经拿到一次完整结果。
@@ -292,8 +303,28 @@ class SearchViewModel: ObservableObject {
     return failedSearch?.coreFailure
   }
 
+  /// API 中断时页面可能仍属于当前会话。保留重试入口，不把取消显示成网络错误。
+  var unifiedRetryMessage: String? {
+    if let error = unifiedErrorMessage { return error }
+    guard interruptedTarget == currentTarget, !isUnifiedPending else { return nil }
+    return "“\(currentTarget.query)”的搜索已中断"
+  }
+
+  /// 已安装的分享行还可能晚于核心分类完成。只为没有卡片的首屏提供独立重试，
+  /// 下一页出错仍由该行自己的行尾按钮处理。
+  var installedShareRetryMessage: String? {
+    guard unifiedResultsMatchQuery, let share = subscriptionSharePaginator, !share.isRetired,
+      share.items.isEmpty, !share.isLoading, !share.isFirstLoading, apiService.accessPolicy.canViewShares
+    else { return nil }
+    if share.hasError { return ShareOutcome.failed.message }
+    if share.lastLoadWasCancelled { return ShareOutcome.cancelled.message }
+    return share.hasMore ? "订阅分享尚未加载完成" : nil
+  }
+
   var canRetryShare: Bool {
-    guard let failedSearch, !isUnifiedSearching, failedSearch.target == currentTarget else { return false }
+    if installedShareRetryMessage != nil { return true }
+    guard let failedSearch, !isUnifiedSearching, failedSearch.target == currentTarget,
+      apiService.accessPolicy.canViewShares else { return false }
     return failedSearch.coreFailure == nil && failedSearch.shareOutcome != .finished
   }
 
@@ -603,7 +634,7 @@ class SearchViewModel: ObservableObject {
   private let apiService: APIService
   private let unifiedRuns: SearchRunGate
   private let resourceRuns: SearchRunGate
-  private var unifiedDebounceTask: Task<Void, Never>?
+  @Published private var unifiedDebounceTask: Task<Void, Never>?
   private var cancellables = Set<AnyCancellable>()
   private var moviePaginatorCancellable: AnyCancellable?
   private var tvPaginatorCancellable: AnyCancellable?
@@ -681,17 +712,13 @@ class SearchViewModel: ObservableObject {
     unifiedHasSearched && displayedTarget == currentTarget
   }
 
-  /// 上一次检索没有结果时的提示。这时保留上一轮列表不动，只在固定槽里浮一行说明。
+  /// 上一次检索没有结果时保留原列表，并说明本次搜索的结果。
   /// 只在搜索框里的词**和媒体来源**都还是那一次检索时显示：改词或改来源都撤下，
   /// 改回来不用重搜也能再显示。
   var unifiedEmptyResultHint: String? {
     // 用完整身份比：换了来源就是另一次搜索，上一轮“没有找到”的话不能再挂在屏幕上。
-    if canRetryShare, let failedSearch {
-      switch failedSearch.shareOutcome {
-      case .timedOut: return "订阅分享没有在时限内返回，没有找到“\(failedSearch.target.query)”的其他结果"
-      case .cancelled: return "订阅分享加载中断，没有找到“\(failedSearch.target.query)”的其他结果"
-      case .finished: break
-      }
+    if canRetryShare, let failedSearch, let message = failedSearch.shareOutcome.message {
+      return "\(message)，没有找到“\(failedSearch.target.query)”的其他结果"
     }
     return completedTarget == currentTarget ? emptyResultHint : nil
   }
@@ -700,18 +727,15 @@ class SearchViewModel: ObservableObject {
   /// 搜索框有词但还没拿到对应的聚合结果：防抖等待和请求在途都算，界面据此显示进度。
   /// 失败后不再显示进度，否则会和失败提示一起挂在屏幕上。
   var isUnifiedPending: Bool {
-    guard !normalizedQuery.isEmpty, canAccess(.unified) else { return false }
-    if isUnifiedSearching { return true }
-    // 还在组词时不会发请求，不显示进度。
-    guard !isComposingQuery else { return false }
-    guard unifiedErrorMessage == nil else { return false }
-    return !unifiedResultsMatchQuery && requestedTarget != currentTarget
+    guard !isAutoSearchSuspended, !isComposingQuery, !normalizedQuery.isEmpty,
+      canAccess(.unified) else { return false }
+    return isUnifiedSearching || unifiedDebounceTask != nil
   }
 
   /// 屏幕上还留着上一轮的结果、新一轮检索正在进行：标题上要给一个加载指示。
   /// 否则新词还没回来时，用户会把旧词的卡片当成新词的结果。
   var isUnifiedRefreshing: Bool {
-    isUnifiedSearching && unifiedHasAnyResults
+    isUnifiedPending && unifiedHasAnyResults
   }
 
   /// 只有部分分类失败时给一行说明：失败的那一行不会出现在结果里。
@@ -721,7 +745,7 @@ class SearchViewModel: ObservableObject {
     let failed =
       moviePaginator?.hasError == true || tvPaginator?.hasError == true
       || collectionPaginator?.hasError == true || personPaginator?.hasError == true
-      || subscriptionSharePaginator?.hasError == true
+      || (subscriptionSharePaginator?.hasError == true && subscriptionSharePaginator?.items.isEmpty == false)
     return failed ? "部分结果加载失败，可以重新搜索。" : nil
   }
 
@@ -741,6 +765,7 @@ class SearchViewModel: ObservableObject {
     self.mediaSearchSource = SystemViewModel.currentDefaultMediaSearchSource(
       apiService: apiService
     )
+    self.searchType = availableSearchTypes.first ?? .unified
     self.siteFilter.objectWillChange
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
@@ -755,6 +780,7 @@ class SearchViewModel: ObservableObject {
         self.mediaSearchSource = change.defaultMediaSearchSource
         // 上一来源的失败提示不再对得上，先撤下；要重搜时下面会按新身份再排一次。
         self.failedSearch = nil
+        self.interruptedTarget = nil
         // 来源是聚合搜索身份的一部分：同一个词在不同来源下是另一批结果，得重搜一次。
         // 只在聚合标签下排：资源/字幕标签不该因为改默认来源而清掉聚合结果。
         guard self.searchType == .unified else { return }
@@ -813,6 +839,7 @@ class SearchViewModel: ObservableObject {
     guard searchType == .unified else { return }
     // 换了词，上一轮的失败提示不再对应搜索框里的内容。
     failedSearch = nil
+    interruptedTarget = nil
     // 拼音还没选字：等字上屏后由 `updateQueryComposition` 再排。
     guard !isComposingQuery else { return }
     scheduleUnifiedAutoSearch(afterDebounce: true)
@@ -853,6 +880,7 @@ class SearchViewModel: ObservableObject {
     unifiedRuns.end()
     inFlightPaginators.cancelAll()
     self.inFlightPaginators = nil
+    requestedTarget = nil
     isUnifiedSearching = false
     unifiedHasSearched = false
   }
@@ -930,28 +958,18 @@ class SearchViewModel: ObservableObject {
       return
     }
 
-    guard afterDebounce else {
-      Task { @MainActor [weak self] in
-        // 这个 Task 无人持有：真正跑起来前要复核身份，避免切标签、换来源或清空后还多打一次请求。
-        guard let self, !self.isAutoSearchSuspended,
-          self.searchType == .unified, target == self.currentTarget
-        else { return }
-        await self.performUnifiedSearch(query: searchQuery)
-      }
-      return
-    }
     let delay =
       searchQuery == committedQuery
       ? unifiedSearchCommitDebounceNanoseconds : unifiedSearchDebounceNanoseconds
     // 排新的之前先撤掉旧的：连续改来源时不能留下几个都按“词没变”通过的防抖任务。
     cancelUnifiedDebounce()
     unifiedDebounceTask = Task { @MainActor [weak self] in
-      try? await Task.sleep(nanoseconds: delay)
+      if afterDebounce { try? await Task.sleep(nanoseconds: delay) }
       guard !Task.isCancelled, let self else { return }
+      self.unifiedDebounceTask = nil
       guard self.searchType == .unified, target == self.currentTarget,
         !self.isAutoSearchSuspended
       else { return }
-      self.unifiedDebounceTask = nil
       await self.performUnifiedSearch(query: searchQuery)
     }
   }
@@ -966,6 +984,7 @@ class SearchViewModel: ObservableObject {
     bestResults = []
     unifiedQuery = ""
     requestedTarget = nil
+    interruptedTarget = nil
     failedSearch = nil
     displayedTarget = nil
     completedTarget = nil
@@ -976,11 +995,17 @@ class SearchViewModel: ObservableObject {
 
   /// 核心分类失败只重试失败的分类。仅剩分享未完成时，可单独重试分享。
   func retryUnifiedSearch() async {
-    guard let failedSearch, failedSearch.target == currentTarget,
-      !isAutoSearchSuspended, !isUnifiedSearching, !isComposingQuery, apiService.isValid, canAccess(.unified)
-    else { return }
-    cancelUnifiedDebounce()
-    await performUnifiedSearch(query: failedSearch.target.query, retrying: failedSearch)
+    guard !isAutoSearchSuspended, !isUnifiedPending, !isComposingQuery, apiService.isValid,
+      canAccess(.unified) else { return }
+    if installedShareRetryMessage != nil, let share = subscriptionSharePaginator {
+      await share.startRefresh().value
+    } else if interruptedTarget == currentTarget {
+      await performUnifiedSearch(query: currentTarget.query)
+    } else if let failedSearch, failedSearch.target == currentTarget,
+      failedSearch.coreFailure != nil || canRetryShare
+    {
+      await performUnifiedSearch(query: failedSearch.target.query, retrying: failedSearch)
+    }
   }
 
   /// 焦点回调会排队到主线程执行，切走后不再开新请求。
@@ -1046,6 +1071,7 @@ class SearchViewModel: ObservableObject {
     // 加载中保留上一轮结果，只把「已搜过」放下来，避免旧结果被当成新查询的结果。
     unifiedHasSearched = false
     requestedTarget = target
+    interruptedTarget = nil
     // 一次检索就是一次记录边界：同一个词重新搜过之后，焦点再进来还能再记一次
     // （设置页清空记录后重新搜索也靠它）。
     recordedUnifiedQuery = nil
@@ -1097,9 +1123,12 @@ class SearchViewModel: ObservableObject {
     guard unifiedRuns.isCurrent(run) else { return }
     if paginators.coreWasCancelled {
       // 手动重试被认证流程打断时，保留原失败和游标，让用户仍能重试。
-      if let retry, target == currentTarget {
+      guard target == currentTarget else { return }
+      if let retry {
         failedSearch = retry
         keepPaginators = true
+      } else {
+        interruptedTarget = target
       }
       return
     }
@@ -1122,8 +1151,10 @@ class SearchViewModel: ObservableObject {
       if timedOut && coreIsEmpty {
         sharePag?.cancel()
         shareOutcome = .timedOut
+      } else if sharePag?.hasError == true {
+        shareOutcome = .failed
       } else {
-        // 核心已有卡片时允许分享晚到，离页时由已安装的分页器组取消。
+        // 核心已有卡片时允许分享晚到，后续状态直接由已安装的分页器提供。
         shareOutcome = sharePag?.lastLoadWasCancelled == true ? .cancelled : .finished
       }
     }
@@ -1179,6 +1210,7 @@ class SearchViewModel: ObservableObject {
   /// 这样切会话、撤权、取消或失败后不会留下一个「已搜过」的空页面。
   private func endUnifiedRun(_ run: SearchRunGate.Run, didComplete: Bool) {
     guard unifiedRuns.owns(run) else { return }
+    requestedTarget = nil
     isUnifiedSearching = false
     unifiedHasSearched = didComplete && unifiedRuns.isCurrent(run)
     unifiedRuns.end(run)

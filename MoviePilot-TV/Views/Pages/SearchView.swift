@@ -135,39 +135,10 @@ struct SearchView: View {
     .environment(\.pageImageLifecycle, navigationCoordinator.rootLifecycle)
     .environmentObject(navigationCoordinator)
     .environmentObject(subscriptionHandler)
-    .onAppear {
-      updateStackForeground()
-      // 下面的 `onDisappear` 会暂停自动检索，但页面消失不一定伴随切 Tab
-      // （例如被全屏播放器盖住）：重新出现时也要恢复，否则打字不再自动搜。
-      if isSelected { viewModel.resumeAutoSearch() }
-    }
-    .onChange(of: isSelected) { _, selected in
-      updateStackForeground()
-      if !selected {
-        // 组词中切走时，系统把拼音提交成中文发出的那次改动会被下面的可见性判断丢掉，
-        // 状态就永远停在“组词中”：必须在这里收尾，否则回来以后自动检索整段失效。
-        viewModel.pauseAutoSearch()
-        deactivateManualSearches()
-      } else {
-        // 回来时按当前内容补排一次：离开期间提交的词不会自己再搜。
-        viewModel.resumeAutoSearch()
-        viewModel.pagedSearch?.refreshRuleAvailability()
-      }
-    }
-    .onDisappear {
-      viewModel.pauseAutoSearch()
-      deactivateManualSearches()
-    }
-    .onChange(of: scenePhase) { _, phase in
-      updateStackForeground()
-      if phase == .active {
-        // 退后台时暂停过自动检索，回到前台要按当前内容补排一次。
-        if isSelected { viewModel.resumeAutoSearch() }
-      } else {
-        viewModel.pauseAutoSearch()
-        deactivateManualSearches()
-      }
-    }
+    .onAppear { updateStackForeground() }
+    .onChange(of: isSelected) { _, _ in updateStackForeground() }
+    .onChange(of: scenePhase) { _, _ in updateStackForeground() }
+    .onDisappear { suspendSearches() }
     // 设置页清空搜索记录后，正在显示的补全候选要立刻撤下。
     .onChange(of: apiService.accountData.searchAccount) { _, _ in viewModel.refreshSuggestions() }
     .onChange(of: suggestionStore.revision) { _, _ in viewModel.refreshSuggestions() }
@@ -343,12 +314,17 @@ struct SearchView: View {
     }
   }
 
+  private var trendingMessage: String? {
+    guard let request = trendingRequest else { return nil }
+    return trending.interruptedRequest == request ? "热门内容加载中断" : trending.errorMessage
+  }
+
   @ViewBuilder
   private var trendingBody: some View {
     // 有内容就先把内容留住：刷新失败只在上面加一行提示和重试，不把已经看到的一排清掉。
     if !trending.items.isEmpty, trendingRequest != nil {
       VStack(spacing: 0) {
-        if let message = trending.errorMessage {
+        if let message = trendingMessage {
           trendingFailureLine(message)
         }
         trendingRow
@@ -356,7 +332,7 @@ struct SearchView: View {
     } else if trending.isLoading {
       ProgressView()
         .padding(.top, 60)
-    } else if let message = trending.errorMessage {
+    } else if let message = trendingMessage {
       trendingFailure(message)
     } else {
       searchPlaceholder
@@ -494,6 +470,19 @@ struct SearchView: View {
 
   private func updateStackForeground() {
     navigationCoordinator.setStackPresentation(isSelected: isSelected, scenePhase: scenePhase)
+    if isSelected && scenePhase == .active {
+      viewModel.resumeAutoSearch()
+      viewModel.pagedSearch?.refreshRuleAvailability()
+    } else {
+      suspendSearches()
+    }
+  }
+
+  private func suspendSearches() {
+    viewModel.pauseAutoSearch()
+    deactivateManualSearches()
+    // 离页前仍未恢复的热门行，允许下次进入时重新加载。
+    if let request = trending.interruptedRequest { trending.requestRetry(request) }
   }
 
 }
@@ -554,54 +543,49 @@ struct UnifiedSearchResult: View {
     }
   }
 
-  /// 状态槽：同一时间只显示一种状态。有结果行时浮在第一行标题的右侧，不占高度，
-  /// 提示出现或消失时结果行不会上下跳；还没有任何结果行时就放在顶部。
-  ///
-  /// `includesProgress`：只有还没有任何结果行时才在这里转圈；已经有上一轮结果时，
-  /// 加载指示挂到第一行的标题上（见 `ResultRow.isUpdating`），避免同一个进度出现两处。
+  /// 状态与结果行在同一滚动区内顺序布局，长文案可换行，按钮留出聚焦放大的空间。
   @ViewBuilder
-  private func statusSlot(includesProgress: Bool) -> some View {
-    ZStack {
-      if includesProgress, viewModel.isUnifiedPending {
-        ProgressView()
-      } else if !includesProgress, let message = viewModel.unifiedErrorMessage {
-        // 屏幕上还留着上一轮结果：失败也放在这里，不推动结果行；没有结果时由整块失败页负责。
-        HStack(spacing: 12) {
-          Image(systemName: AppSymbol.warning)
-          Text(message)
-          Button("重试") {
-            Task { await viewModel.retryUnifiedSearch() }
-          }
-          .controlSize(.small)
-        }
-        .font(.caption)
-        .foregroundColor(.orange)
-      } else if let hint = viewModel.unifiedEmptyResultHint {
-        HStack(spacing: 12) {
-          Text(hint)
-            .font(.callout)
-            .foregroundColor(.secondary)
-          if viewModel.canRetryShare {
-            Button("重试分享") { Task { await viewModel.retryUnifiedSearch() } }
-              .controlSize(.small)
-          }
-        }
-      } else if let partialFailure = viewModel.unifiedPartialFailureMessage {
-        Text(partialFailure)
-          .font(.caption)
-          .foregroundColor(.orange)
+  private var searchStatus: some View {
+    if viewModel.isUnifiedPending {
+      if visibleRowIDs.isEmpty { ProgressView().padding(.vertical, 16) }
+    } else if let message = viewModel.unifiedRetryMessage {
+      if viewModel.unifiedHasAnyResults {
+        retryNotice(message, button: "重试")
       }
+    } else if let message = viewModel.installedShareRetryMessage {
+      retryNotice(message, button: "重试分享")
+    } else if let hint = viewModel.unifiedEmptyResultHint, viewModel.canRetryShare {
+      retryNotice(hint, button: "重试分享")
+    } else if let message = viewModel.unifiedEmptyResultHint ?? viewModel.unifiedPartialFailureMessage {
+      Text(message)
+        .font(.callout)
+        .foregroundStyle(viewModel.unifiedEmptyResultHint == nil ? Color.orange : Color.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.vertical, 12)
     }
-    .frame(height: 44)
   }
 
-  /// 失败与空结果是两个状态：失败给出可重试的提示，不再显示成「没有结果」。
-  /// 屏幕上还留着上一轮结果时，失败放进状态槽（见 `statusSlot`），结果整组保留；没有结果才给整块失败页。
+  private func retryNotice(_ message: String, button: String) -> some View {
+    HStack(spacing: 32) {
+      Text(message)
+        .font(.callout)
+        .foregroundStyle(.orange)
+        .fixedSize(horizontal: false, vertical: true)
+      Button(button) { Task { await viewModel.retryUnifiedSearch() } }
+        .controlSize(.small)
+        .fixedSize()
+    }
+    .padding(.vertical, 24)
+    .padding(.horizontal, 32)
+    .frame(maxWidth: .infinity)
+    .focusSection()
+  }
+
   @ViewBuilder
   private func statusContent(isUpdating: Bool) -> some View {
-    if let message = viewModel.unifiedErrorMessage, !viewModel.unifiedHasAnyResults {
+    if let message = viewModel.unifiedRetryMessage, !viewModel.unifiedHasAnyResults {
       EmptyDataView(
-        title: "聚合搜索失败",
+        title: viewModel.unifiedErrorMessage == nil ? "搜索中断" : "聚合搜索失败",
         systemImage: AppSymbol.search,
         description: message,
         actionTitle: "重试",
@@ -675,20 +659,8 @@ struct UnifiedSearchResult: View {
   private var resultsScrollView: some View {
     ScrollView(.vertical) {
       VStack(spacing: 0) {
-        if visibleRowIDs.isEmpty {
-          statusSlot(includesProgress: true)
-        }
+        searchStatus
         resultRows
-          .overlay(alignment: .topTrailing) {
-            if !visibleRowIDs.isEmpty {
-              // 横向占满第一行标题那一条并设成焦点区：失败时从第一行任意位置往上按，
-              // 都能落到右边的「重试」；没有按钮时这里没有可聚焦的控件，不会拦焦点。
-              statusSlot(includesProgress: false)
-                .padding(.trailing, 8)
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .focusSection()
-            }
-          }
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)

@@ -497,6 +497,9 @@ final class SessionManager: ObservableObject {
     }
 
     if next.canMaintainAccount, let account = next.account {
+      if !reuse || !session.canMaintainAccount {
+        accountData.searchSuggestions.resumeLogoutDeletionIfNeeded(accountKey: account.key)
+      }
       let preparation = accountData.prepareTrialPartition(for: account, ownership: &next.ownership)
       if preparation.upgradedFromLegacy, probe {
         next.upgradingShelfFrom = session.imageNamespace

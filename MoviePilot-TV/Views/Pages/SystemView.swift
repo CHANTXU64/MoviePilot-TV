@@ -658,10 +658,9 @@ struct SystemView: View {
       if apiService.accountData.searchAccount != nil {
         section("搜索记录") {
           Button {
+            guard let clearing = viewModel.startClearingSearchRecords() else { return }
             Task {
-              // 补全库可能没清干净（写盘失败或读不到原文件）：给用户一句可见的提示，别只留日志。
-              let cleared = await apiService.accountData.clearSearchRecords()
-              if !cleared {
+              if !(await clearing.value) {
                 notificationManager.show(
                   message: "部分搜索记录未能清除，可以再点一次",
                   type: .warning)
@@ -670,6 +669,7 @@ struct SystemView: View {
           } label: {
             row("清除搜索记录", value: searchHistorySummary)
           }
+          .disabled(viewModel.isClearingSearchRecords)
           .focused($focusedItem, equals: .clearSearchRecords)
         }
       }
