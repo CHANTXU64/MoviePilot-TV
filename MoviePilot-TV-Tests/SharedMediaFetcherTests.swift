@@ -178,11 +178,14 @@ final class SharedMediaFetcherTests: XCTestCase {
     let service = APIService.isolatedTestingInstance()
     configureSharedFetcherSession(service)
     let fetcher = SharedMediaFetcher(query: "空结果", source: nil, apiService: service)
-    let movies = try await fetcher.fetchMovies()
-    let tv = try await fetcher.fetchTVShows()
+    let movies = fetcher.makePaginator(for: .movie)
+    let tv = fetcher.makePaginator(for: .tv)
+    await movies.refresh()
+    await tv.refresh()
     let requests = await SharedFetcherURLProtocolStub.shared.requestCount(page: 1)
-    XCTAssertTrue(movies.isEmpty)
-    XCTAssertTrue(tv.isEmpty)
+    XCTAssertFalse(movies.hasError || tv.hasError)
+    XCTAssertTrue(movies.items.isEmpty)
+    XCTAssertTrue(tv.items.isEmpty)
     XCTAssertEqual(requests, 1)
   }
 
@@ -203,7 +206,9 @@ final class SharedMediaFetcherTests: XCTestCase {
     let fetcher = SharedMediaFetcher(query: "测试", source: nil, apiService: service)
 
     // 电影 waiter 先创建共享 task（页 1 被 gate 卡住，task 未完成）
-    let movieTask = Task { try await fetcher.fetchMovies() }
+    let movie = fetcher.makePaginator(for: .movie)
+    let tv = fetcher.makePaginator(for: .tv)
+    let movieTask = movie.startRefresh()
     let deadline = Date().addingTimeInterval(5)
     while await SharedFetcherURLProtocolStub.shared.requestCount(page: 1) == 0,
       Date() < deadline
@@ -214,14 +219,16 @@ final class SharedMediaFetcherTests: XCTestCase {
     XCTAssertGreaterThan(page1Started, 0)
 
     // 电视剧 waiter 合流到同一个 task，两者都挂起等待
-    let tvTask = Task { try await fetcher.fetchTVShows() }
+    let tvTask = tv.startRefresh()
     try? await Task.sleep(for: .milliseconds(200))
 
     // 放行页 1，共享 task 完成；两个 waiter 同时恢复，顺序不受控制
     await gate.release()
 
-    let movies = try await movieTask.value
-    let tvs = try await tvTask.value
+    await movieTask.value
+    await tvTask.value
+    let movies = movie.items
+    let tvs = tv.items
 
     XCTAssertEqual(movies.count, 4, "首屏先给第 1 页的电影")
     XCTAssertEqual(
@@ -229,7 +236,9 @@ final class SharedMediaFetcherTests: XCTestCase {
       "第 1 页没有电视剧时要往后看：页 3 才出现的电视剧不能被首屏的空批判成终页")
 
     // 用户把焦点移到结果行后才会继续往后抓；共享 task 若没及时退休，页码不会推进到这里。
-    _ = try await fetcher.fetchMovies()
+    await movie.loadMore()
+    XCTAssertEqual(movie.items.count, 8)
+    XCTAssertFalse(movie.hasError || tv.hasError)
 
     let page1Count = await SharedFetcherURLProtocolStub.shared.requestCount(page: 1)
     let page2Count = await SharedFetcherURLProtocolStub.shared.requestCount(page: 2)
@@ -254,12 +263,14 @@ final class SharedMediaFetcherTests: XCTestCase {
     let fetcher = SharedMediaFetcher(query: "测试", source: nil, apiService: service)
 
     // 电视剧先来：第 1 页没有电视剧，往后看到第 2 页。
-    let tvs = try await fetcher.fetchTVShows()
-    XCTAssertEqual(tvs.count, 8)
+    let tv = fetcher.makePaginator(for: .tv)
+    await tv.refresh()
+    XCTAssertEqual(tv.items.count, 8)
 
     // 电影第一次来时页码已经是 2：第 1 页攒下的 3 部电影就是它的首屏。
-    let movies = try await fetcher.fetchMovies()
-    XCTAssertEqual(movies.count, 3)
+    let movies = fetcher.makePaginator(for: .movie)
+    await movies.refresh()
+    XCTAssertEqual(movies.items.count, 3)
 
     let page3Count = await SharedFetcherURLProtocolStub.shared.requestCount(page: 3)
     XCTAssertEqual(page3Count, 0, "首屏不该为凑满 8 条再往后拉")

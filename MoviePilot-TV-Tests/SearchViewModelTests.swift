@@ -3405,7 +3405,7 @@ extension SearchViewModelTests {
     XCTAssertTrue(tv.hasMore)
     await movie.loadMore(movie.items.first?.id)
     let requests = service.pages
-    await model.refillExhaustedMediaRows()
+    model.refillExhaustedMediaRows()
     XCTAssertEqual(service.pages, requests)
     XCTAssertEqual(tv.items.map(\.title), ["第二页电视剧"])
     XCTAssertFalse(tv.hasError)
@@ -3520,6 +3520,105 @@ extension SearchViewModelTests {
     XCTAssertTrue(movie === model.moviePaginator)
     XCTAssertEqual(movie.items.count, 9)
     XCTAssertEqual(service.pages, [1, 2, 3, 3])
+  }
+
+  func testLeavingBeforeBatchAcceptanceReplaysBothRowsWithoutSkippingOrRepeating() async throws {
+    for type in ["电影", "电视剧"] {
+      let service = makePagingService()
+      let model = SearchViewModel(apiService: service)
+      model.mediaSearchSource = .bangumi
+      model.query = "交接时离页"
+      await model.submitCurrentSearch()
+      let row = try XCTUnwrap(type == "电影" ? model.moviePaginator : model.tvPaginator)
+      let other = try XCTUnwrap(type == "电影" ? model.tvPaginator : model.moviePaginator)
+      let otherType = type == "电影" ? "电视剧" : "电影"
+      let first = row.items.map(\.id)
+      XCTAssertEqual(first.count, 1)
+      service.extraPages[3] = (0..<8).map {
+        MediaInfo(tmdb_id: 200 + $0, title: "本行\($0)", type: type)
+      } + [MediaInfo(tmdb_id: 300, title: "另一行", type: otherType)]
+      service.extraPages[4] = [MediaInfo(tmdb_id: 301, title: "接续", type: type)]
+      row.beforeBatchAcceptanceForTesting = { [weak model] in model?.pauseAutoSearch() }
+      await model.loadMore(row, focusedID: row.items.last?.id)
+      row.beforeBatchAcceptanceForTesting = nil
+      XCTAssertEqual(service.pages, [1, 2, 3])
+      XCTAssertEqual(row.items.map(\.id), first)
+      XCTAssertFalse(row.isRetired)
+
+      model.resumeAutoSearch()
+      await model.loadMore(row, focusedID: row.items.last?.id)
+      XCTAssertEqual(service.pages, [1, 2, 3], "先接收已取回的页，不能跳页或重发")
+      XCTAssertEqual(row.items.dropFirst().compactMap(\.title), (0..<8).map { "本行\($0)" })
+      await model.loadMore(other, focusedID: other.items.last?.id)
+      XCTAssertEqual(other.items.dropFirst().compactMap(\.title), ["另一行"])
+      await model.loadMore(row, focusedID: row.items.last?.id)
+      XCTAssertEqual(row.items.last?.title, "接续")
+      XCTAssertEqual(row.items.count, 10)
+      XCTAssertEqual(Set(row.items.map(\.id)).count, 10)
+      XCTAssertEqual(service.pages, [1, 2, 3, 4, 5])
+    }
+  }
+
+  func testResumeRefillsOtherRowAndConsumesDuplicateBatchOnlyOnce() async throws {
+    let service = makePagingService()
+    service.failFirstLookahead = true
+    let model = SearchViewModel(apiService: service)
+    model.mediaSearchSource = .bangumi
+    model.query = "重复页"
+    await model.submitCurrentSearch()
+    let movie = try XCTUnwrap(model.moviePaginator)
+    let tv = try XCTUnwrap(model.tvPaginator)
+    XCTAssertTrue(tv.hasError)
+    let duplicate = try XCTUnwrap(movie.items.first)
+    service.extraPages[3] = Array(repeating: duplicate, count: 8)
+    service.extraPages[4] = [MediaInfo(tmdb_id: 401, title: "后续电影", type: "电影")]
+    movie.beforeBatchAcceptanceForTesting = { [weak model] in model?.pauseAutoSearch() }
+    await model.loadMore(movie, focusedID: movie.items.last?.id)
+    movie.beforeBatchAcceptanceForTesting = nil
+    XCTAssertEqual(service.pages, [1, 2, 2, 3])
+    XCTAssertTrue(tv.items.isEmpty)
+
+    model.resumeAutoSearch()
+    XCTAssertEqual(tv.items.map(\.title), ["第二页电视剧"])
+    XCTAssertFalse(tv.hasError)
+    XCTAssertEqual(service.pages, [1, 2, 2, 3])
+    await model.loadMore(movie, focusedID: movie.items.last?.id)
+    XCTAssertEqual(movie.items.map(\.title), ["首屏电影", "后续电影"])
+    XCTAssertEqual(tv.items.count, 1)
+    XCTAssertEqual(service.pages, [1, 2, 2, 3, 4, 5])
+  }
+
+  func testClearingQueryRetiresAllRowsBeforeQueuedFocusAndRetry() async throws {
+    let service = makePagingService()
+    configureDiscoveryAndSubscribePermissionSession(service)
+    let model = SearchViewModel(apiService: service)
+    model.mediaSearchSource = .bangumi
+    model.query = "待清空"
+    await model.submitCurrentSearch()
+    let movie = try XCTUnwrap(model.moviePaginator)
+    let tv = try XCTUnwrap(model.tvPaginator)
+    let person = try XCTUnwrap(model.personPaginator)
+    let collection = try XCTUnwrap(model.collectionPaginator)
+    let share = try XCTUnwrap(model.subscriptionSharePaginator)
+    service.failMedia = true
+    await model.loadMore(movie, focusedID: movie.items.last?.id)
+    XCTAssertTrue(movie.hasError)
+    service.failMedia = false
+    let pages = service.pages
+    let sharePages = service.sharePages
+    let callbacks = Task { @MainActor in
+      await model.retryRow(movie)
+      await model.loadMore(tv, focusedID: tv.items.last?.id)
+      await model.loadMore(share, focusedID: share.items.last?.id)
+    }
+    model.query = ""
+    await callbacks.value
+    XCTAssertNil(model.moviePaginator)
+    XCTAssertFalse(model.unifiedHasAnyResults)
+    XCTAssertTrue(movie.isRetired && tv.isRetired && collection.isRetired)
+    XCTAssertTrue(person.isRetired && share.isRetired)
+    XCTAssertEqual(service.pages, pages)
+    XCTAssertEqual(service.sharePages, sharePages)
   }
 
   func testLeavingAfterCoreRevealStopsShareAndOnlyRestartsShareOnReturn() async throws {
@@ -3712,7 +3811,7 @@ extension SearchViewModelTests {
     XCTAssertEqual(mediaRequests, 4, "首屏只取首页和三页前瞻")
     // 用户翻电影行：这一页同时把电视剧带进共享缓冲，补回它那一行。
     await viewModel.moviePaginator?.loadMore(nil)
-    await viewModel.refillExhaustedMediaRows()
+    viewModel.refillExhaustedMediaRows()
 
     XCTAssertEqual(
       viewModel.tvPaginator?.items.map(\.title), ["第 5 页电视剧"],
@@ -3806,7 +3905,7 @@ extension SearchViewModelTests {
 
     let requestsBeforeRefill = await SearchViewModelURLProtocol.stub.requestCount(
       path: "/api/v1/media/search")
-    await viewModel.refillExhaustedMediaRows()
+    viewModel.refillExhaustedMediaRows()
     let requestsAfterRefill = await SearchViewModelURLProtocol.stub.requestCount(
       path: "/api/v1/media/search")
 
@@ -4587,6 +4686,7 @@ private final class FallbackCancelledSearchService: APIService {
 @MainActor
 private final class SearchPagingService: APIService {
   var pages = [Int]()
+  var extraPages: [Int: [MediaInfo]] = [:]
   var cancelMedia = false
   var failMedia = false
   var failFirstLookahead = false
@@ -4615,6 +4715,7 @@ private final class SearchPagingService: APIService {
     if cancelMedia { throw CancellationError() }
     if failMedia { throw URLError(.timedOut) }
     if emptyMedia { return [] }
+    if let extra = extraPages[page] { return extra }
     if page == 3, let nextGate {
       await nextGate.wait()
       if Task.isCancelled { nextCancelled = true }

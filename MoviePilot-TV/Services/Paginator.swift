@@ -102,6 +102,11 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
   /// 获取一页项目的函数。
   private let fetcher: @MainActor (PageCursor) async throws -> PaginatedBatch<ItemType>
 
+  #if TESTING
+    /// 确定性地模拟取数返回后、分页器接收前发生的取消。
+    var beforeBatchAcceptanceForTesting: (@MainActor () -> Void)?
+  #endif
+
   /// 提前触发服务端缓存的图片 URL 函数；不会在 Apple TV 下载或解码图片。
   private let imageWarmURLsProvider: (@MainActor (ItemType) -> [URL])?
 
@@ -518,6 +523,9 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
       do {
         let batch = try await fetcher(PageCursor(page: page, offset: sourceOffset))
         let newItems = batch.items
+        #if TESTING
+          beforeBatchAcceptanceForTesting?()
+        #endif
 
         // 挂起恢复后检查：generation 变化说明已被 reset，丢弃结果
         guard currentGeneration == generation, !Task.isCancelled else { return }

@@ -330,21 +330,20 @@ class SearchViewModel: ObservableObject {
 
   // MARK: - Paginator 实例
 
-  /// 电影搜索分页器（由 SharedMediaFetcher 代理）
-  @Published private(set) var moviePaginator: Paginator<MediaInfo>?
-  /// 电视剧搜索分页器（由 SharedMediaFetcher 代理）
-  @Published private(set) var tvPaginator: Paginator<MediaInfo>?
-  /// 系列/合集搜索分页器
-  @Published private(set) var collectionPaginator: Paginator<MediaInfo>?
-  /// 人物搜索分页器
-  @Published private(set) var personPaginator: Paginator<Person>?
-  /// 订阅分享搜索分页器
-  @Published private(set) var subscriptionSharePaginator: Paginator<MediaInfo>?
+  @Published private var installedPaginators: UnifiedPaginators?
+  private var paginatorChanges: AnyCancellable?
+
+  var moviePaginator: Paginator<MediaInfo>? { installedPaginators?.movie }
+  var tvPaginator: Paginator<MediaInfo>? { installedPaginators?.tv }
+  var collectionPaginator: Paginator<MediaInfo>? { installedPaginators?.collection }
+  var personPaginator: Paginator<Person>? { installedPaginators?.person }
+  var subscriptionSharePaginator: Paginator<MediaInfo>? { installedPaginators?.share }
 
   @Published private(set) var bestResults: [BestResultItem] = []
 
   /// 一次聚合检索用的分页器集合。构造时不改动正在显示的实例，
   /// 等结果可以发布了再整体换入，这样加载中不会先把上一轮清空。
+  @MainActor
   private struct UnifiedPaginators {
     let fetcher: SharedMediaFetcher
     let movie: Paginator<MediaInfo>
@@ -358,16 +357,29 @@ class SearchViewModel: ObservableObject {
         || collection.lastLoadWasCancelled || person.lastLoadWasCancelled
     }
 
-    func cancelAll() {
-      // 电影和电视剧共用这一个取数 actor，它自己创建请求任务；
-      // 只取消分页器会把在途的 `type=media` 请求留在后台跑完。
-      let fetcher = self.fetcher
-      Task { await fetcher.cancelInFlight() }
-      movie.cancel()
-      tv.cancel()
-      collection.cancel()
-      person.cancel()
-      share?.cancel()
+    enum StopMode { case pause, retire }
+
+    /// 暂离页面时保留游标。整组被撤下或替换后，已排队的焦点和重试回调也必须失效。
+    func stop(_ mode: StopMode) {
+      func stopRow<Item>(_ row: Paginator<Item>?) {
+        switch mode {
+        case .pause: row?.cancel()
+        case .retire: row?.retire()
+        }
+      }
+      fetcher.cancelInFlight()
+      stopRow(movie)
+      stopRow(tv)
+      stopRow(collection)
+      stopRow(person)
+      stopRow(share)
+    }
+
+    var changes: Publishers.MergeMany<ObservableObjectPublisher> {
+      Publishers.MergeMany([
+        movie.objectWillChange, tv.objectWillChange, collection.objectWillChange,
+        person.objectWillChange, share?.objectWillChange,
+      ].compactMap { $0 })
     }
   }
 
@@ -636,14 +648,6 @@ class SearchViewModel: ObservableObject {
   private let resourceRuns: SearchRunGate
   @Published private var unifiedDebounceTask: Task<Void, Never>?
   private var cancellables = Set<AnyCancellable>()
-  private var moviePaginatorCancellable: AnyCancellable?
-  private var tvPaginatorCancellable: AnyCancellable?
-  private var collectionPaginatorCancellable: AnyCancellable?
-  private var personPaginatorCancellable: AnyCancellable?
-  private var subscriptionSharePaginatorCancellable: AnyCancellable?
-
-  private var installedPaginators: UnifiedPaginators?
-  private var sharedMediaFetcher: SharedMediaFetcher? { installedPaginators?.fetcher }
   private var streamQuery: ResourceSearchQuery?
   private var searchStreamTask: Task<Void, Never>?
   private let searchStreamDoneCloseDelay: UInt64 = 1_500_000_000
@@ -875,10 +879,10 @@ class SearchViewModel: ObservableObject {
     isComposingQuery = false
     cancelUnifiedDebounce()
     // 防抖结束后，分页器和共享取数器各自持有任务。离页时一并停止，保留已发布的卡片。
-    installedPaginators?.cancelAll()
+    installedPaginators?.stop(.pause)
     guard let inFlightPaginators else { return }
     unifiedRuns.end()
-    inFlightPaginators.cancelAll()
+    inFlightPaginators.stop(.retire)
     self.inFlightPaginators = nil
     requestedTarget = nil
     isUnifiedSearching = false
@@ -948,6 +952,7 @@ class SearchViewModel: ObservableObject {
     if requestedTarget == target, isUnifiedSearching { return }
     if failedSearch?.target == target { return }
     if completedTarget == target, unifiedHasSearched {
+      if displayedTarget == target { refillExhaustedMediaRows() }
       // 已显示的核心卡片继续使用原游标。仅补取离页时尚未返回的分享首屏。
       if displayedTarget == target, let share = subscriptionSharePaginator,
         share.items.isEmpty, share.hasMore, !share.isRetired, !share.hasError,
@@ -977,9 +982,9 @@ class SearchViewModel: ObservableObject {
   /// 搜索框变空后，当前聚合结果不再对应任何搜索词：立即撤下，避免旧结果冒充空输入的内容。
   private func discardUnifiedResults() {
     unifiedRuns.end()
-    resetPaginators()
+    installPaginators(nil)
     // 还在旁边拉、还没换到页面上的那一轮：清空搜索框走不到发布，不在这里取消就没人管了。
-    inFlightPaginators?.cancelAll()
+    inFlightPaginators?.stop(.retire)
     inFlightPaginators = nil
     bestResults = []
     unifiedQuery = ""
@@ -1012,37 +1017,20 @@ class SearchViewModel: ObservableObject {
   func loadMore<Item>(_ row: Paginator<Item>?, focusedID: Item.ID?) async {
     guard !isAutoSearchSuspended, let row, !row.isRetired else { return }
     await row.loadMore(focusedID)
-    if row === moviePaginator || row === tvPaginator { await refillExhaustedMediaRows() }
+    if row === moviePaginator || row === tvPaginator { refillExhaustedMediaRows() }
   }
 
   func retryRow<Item>(_ row: Paginator<Item>?) async {
     guard !isAutoSearchSuspended, let row, !row.isRetired else { return }
     await row.startRetryAfterError().value
-    if row === moviePaginator || row === tvPaginator { await refillExhaustedMediaRows() }
+    if row === moviePaginator || row === tvPaginator { refillExhaustedMediaRows() }
   }
 
   /// 另一行翻页可能为已判终页或首屏失败的分类带回结果。仅消费共享缓冲，不另发请求。
-  func refillExhaustedMediaRows() async {
-    // 三个引用先一起取好：换轮会把 fetcher 和两个分页器同步换掉，
-    // 中途换了就不能再补，否则上一轮的内容会被写进新一轮的行。
-    guard !isAutoSearchSuspended, let fetcher = sharedMediaFetcher else { return }
-    let movie = moviePaginator
-    let tv = tvPaginator
-    let exhausted = await fetcher.isExhausted
-    guard sharedMediaFetcher === fetcher else { return }
-    func needsRefill(_ row: Paginator<MediaInfo>) -> Bool {
-      !row.isRetired && !row.isLoading && (!row.hasMore || row.hasError || row.lastLoadWasCancelled)
-    }
-    if let movie, needsRefill(movie) {
-      let buffered = await fetcher.drainBuffer(for: "电影")
-      guard sharedMediaFetcher === fetcher else { return }
-      if !buffered.isEmpty { movie.adoptItems(buffered, hasMore: !exhausted) }
-    }
-    if let tv, needsRefill(tv) {
-      let buffered = await fetcher.drainBuffer(for: "电视剧")
-      guard sharedMediaFetcher === fetcher else { return }
-      if !buffered.isEmpty { tv.adoptItems(buffered, hasMore: !exhausted) }
-    }
+  func refillExhaustedMediaRows() {
+    guard !isAutoSearchSuspended, let rows = installedPaginators else { return }
+    rows.fetcher.refill(rows.movie, for: .movie)
+    rows.fetcher.refill(rows.tv, for: .tv)
   }
 
   // MARK: - 聚合搜索
@@ -1075,20 +1063,9 @@ class SearchViewModel: ObservableObject {
     // 一次检索就是一次记录边界：同一个词重新搜过之后，焦点再进来还能再记一次
     // （设置页清空记录后重新搜索也靠它）。
     recordedUnifiedQuery = nil
-    // 上一轮还没回来的请求不再有意义：已显示的结果保留，在跑的请求停掉。
-    // 上一轮的分页器退役：旧卡片留在页面上只做展示，不再翻页、不再重试。
-    // 只 `cancel()` 的话，在旧行里触底还会重新发起旧词的请求。
-    moviePaginator?.retire()
-    tvPaginator?.retire()
-    collectionPaginator?.retire()
-    personPaginator?.retire()
-    subscriptionSharePaginator?.retire()
-    // 已装到页面上的那一轮，共用的取数任务要单独取消：
-    // 只取消分页器的话，电影/电视剧共用的 `type=media` 请求会一直跑到响应回来。
-    if let sharedMediaFetcher {
-      Task { await sharedMediaFetcher.cancelInFlight() }
-    }
-    inFlightPaginators?.cancelAll()
+    // 上一轮的卡片暂留作展示，不能再为旧词翻页或重试。
+    installedPaginators?.stop(.retire)
+    inFlightPaginators?.stop(.retire)
     inFlightPaginators = nil
     emptyResultHint = nil
 
@@ -1096,7 +1073,7 @@ class SearchViewModel: ObservableObject {
     let paginators = retry?.paginators ?? makePaginators(query: searchQuery)
     inFlightPaginators = paginators
     defer {
-      if !keepPaginators { paginators.cancelAll() }
+      if !keepPaginators { paginators.stop(.retire) }
       if unifiedRuns.owns(run) { inFlightPaginators = nil }
     }
     let moviePag = paginators.movie
@@ -1118,7 +1095,7 @@ class SearchViewModel: ObservableObject {
     await withTaskCancellationHandler {
       for task in core { await task?.value }
     } onCancel: {
-      Task { @MainActor in paginators.cancelAll() }
+      Task { @MainActor in paginators.stop(.retire) }
     }
     guard unifiedRuns.isCurrent(run) else { return }
     if paginators.coreWasCancelled {
@@ -1496,45 +1473,8 @@ class SearchViewModel: ObservableObject {
       apiService: apiService
     )
 
-    // --- Movie Paginator ---
-    var movieSeenKeys = Set<String>()
-    let newMoviePaginator = Paginator<MediaInfo>(
-      apiService: apiService,
-      threshold: 7,
-      fetcher: { @MainActor [fetcher] _ in
-        try await fetcher.fetchMovies()
-      },
-      processor: { @MainActor currentItems, newItems in
-        let uniqueNewItems = MediaInfo.deduplicate(newItems, existingKeys: &movieSeenKeys)
-        if uniqueNewItems.isEmpty { return false }
-        currentItems.append(contentsOf: uniqueNewItems)
-        return true
-      },
-      imageWarmURLsProvider: { [apiService] item in
-        [item.imageURLs(using: apiService).poster].compactMap(\.self)
-      },
-      onReset: { @MainActor in movieSeenKeys.removeAll() }
-    )
-
-    // --- TV Paginator ---
-    var tvSeenKeys = Set<String>()
-    let newTvPaginator = Paginator<MediaInfo>(
-      apiService: apiService,
-      threshold: 7,
-      fetcher: { @MainActor [fetcher] _ in
-        try await fetcher.fetchTVShows()
-      },
-      processor: { @MainActor currentItems, newItems in
-        let uniqueNewItems = MediaInfo.deduplicate(newItems, existingKeys: &tvSeenKeys)
-        if uniqueNewItems.isEmpty { return false }
-        currentItems.append(contentsOf: uniqueNewItems)
-        return true
-      },
-      imageWarmURLsProvider: { @MainActor [apiService] item in
-        [item.imageURLs(using: apiService).poster].compactMap { $0 }
-      },
-      onReset: { @MainActor in tvSeenKeys.removeAll() }
-    )
+    let newMoviePaginator = fetcher.makePaginator(for: .movie)
+    let newTvPaginator = fetcher.makePaginator(for: .tv)
 
     // --- Collection Paginator ---
     var collectionSeenKeys = Set<String>()
@@ -1638,50 +1578,12 @@ class SearchViewModel: ObservableObject {
     )
   }
 
-  /// 把这一轮的分页器整体换入显示，旧实例一起下线。
-  private func installPaginators(_ paginators: UnifiedPaginators) {
-    resetPaginators()
-
+  /// 切换整组分页器及其观察者。清空输入和换入新结果共用同一个移除入口。
+  private func installPaginators(_ paginators: UnifiedPaginators?) {
+    paginatorChanges?.cancel()
+    installedPaginators?.stop(.retire)
     installedPaginators = paginators
-    moviePaginator = paginators.movie
-    tvPaginator = paginators.tv
-    collectionPaginator = paginators.collection
-    personPaginator = paginators.person
-    subscriptionSharePaginator = paginators.share
-
-    // 桥接：paginator 内部变化 → ViewModel.objectWillChange
-    moviePaginatorCancellable = paginators.movie.objectWillChange
-      .sink { [weak self] _ in self?.objectWillChange.send() }
-    tvPaginatorCancellable = paginators.tv.objectWillChange
-      .sink { [weak self] _ in self?.objectWillChange.send() }
-    collectionPaginatorCancellable = paginators.collection.objectWillChange
-      .sink { [weak self] _ in self?.objectWillChange.send() }
-    personPaginatorCancellable = paginators.person.objectWillChange
-      .sink { [weak self] _ in self?.objectWillChange.send() }
-    subscriptionSharePaginatorCancellable = paginators.share?.objectWillChange
-      .sink { [weak self] _ in self?.objectWillChange.send() }
-  }
-
-  private func resetPaginators() {
-    installedPaginators?.cancelAll()
-    installedPaginators = nil
-
-    moviePaginatorCancellable?.cancel()
-    tvPaginatorCancellable?.cancel()
-    collectionPaginatorCancellable?.cancel()
-    personPaginatorCancellable?.cancel()
-    subscriptionSharePaginatorCancellable?.cancel()
-
-    moviePaginator = nil
-    tvPaginator = nil
-    collectionPaginator = nil
-    personPaginator = nil
-    subscriptionSharePaginator = nil
-    moviePaginatorCancellable = nil
-    tvPaginatorCancellable = nil
-    collectionPaginatorCancellable = nil
-    personPaginatorCancellable = nil
-    subscriptionSharePaginatorCancellable = nil
+    paginatorChanges = paginators?.changes.sink { [weak self] _ in self?.objectWillChange.send() }
   }
 
   func mapMediaToSubscribe(_ media: MediaInfo) -> Subscribe {
@@ -1730,22 +1632,48 @@ class SearchViewModel: ObservableObject {
 
 // MARK: - 共享分页抓取代理
 
-/// 负责统筹抓取 `searchMedia` API，并按需拆分给各自分页器
-actor SharedMediaFetcher {
-  // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
+/// 两行共用上游页码。缓冲交接与分页器合并都在主 actor 上同步完成，网络请求仍异步合流。
+@MainActor
+final class SharedMediaFetcher {
   nonisolated deinit {}
+
+  enum Category { case movie, tv }
+
+  /// 已交给分页器但尚未接收的批次与后来取到的条目分开保存。
+  /// 取消只会跳过 processor，下一次翻页会先收到原批次。
+  @MainActor
+  private final class RowBuffer {
+    nonisolated deinit {}
+
+    var queued: [MediaInfo] = []
+    private(set) var pending: [MediaInfo] = []
+    var servedFirstPage = false
+    var seenKeys = Set<String>()
+
+    func offer() -> [MediaInfo] {
+      if pending.isEmpty {
+        pending = queued
+        queued = []
+      }
+      return pending
+    }
+
+    func merge(into items: inout [MediaInfo], batch: [MediaInfo]) -> Bool {
+      // 正常翻页与跨行补回都在分页器确认接收后进入这里。整批重复也算已消费。
+      let added = MediaInfo.deduplicate(batch, existingKeys: &seenKeys)
+      items.append(contentsOf: added)
+      pending = []
+      return !added.isEmpty
+    }
+  }
 
   private let query: String
   private let source: MediaSearchSource?
   private let apiService: APIService
-
-  private var apiPage: Int = 0
-  private var hasMore: Bool = true
-  /// 已经切分过首屏那一页的分类，避免第二个分类再为凑数去拉后续页。
-  private var initialPageServedTargets = Set<String>()
-  private var movieBuffer: [MediaInfo] = []
-  private var tvBuffer: [MediaInfo] = []
-
+  private let movies = RowBuffer()
+  private let tvShows = RowBuffer()
+  private var apiPage = 0
+  private var hasMore = true
   private var currentFetchTask: Task<Void, Error>?
   private var currentFetchTaskIdentity = 0
 
@@ -1755,102 +1683,59 @@ actor SharedMediaFetcher {
     self.apiService = apiService
   }
 
-  /// 取消在途的媒体搜索请求。
-  ///
-  /// 请求跑在这个 actor 自己创建的 `Task` 里，取消分页器的任务停不掉它：
-  /// 清空搜索框或开始下一轮后，`type=media` 的请求本来会一直跑到响应回来。
+  func makePaginator(for category: Category) -> Paginator<MediaInfo> {
+    let buffer = category == .movie ? movies : tvShows
+    return Paginator(
+      apiService: apiService,
+      threshold: 7,
+      fetcher: { [self] _ in try await fetchPage(for: buffer) },
+      processor: { items, batch in buffer.merge(into: &items, batch: batch) },
+      imageWarmURLsProvider: { [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap { $0 }
+      },
+      onReset: { buffer.seenKeys.removeAll() }
+    )
+  }
+
+  /// 只补已判终页或未正常完成的行，不能抢走另一行正在等待接收的批次。
+  func refill(_ row: Paginator<MediaInfo>, for category: Category) {
+    guard !row.isRetired, !row.isLoading, !row.isFirstLoading,
+      !row.hasMore || row.hasError || row.lastLoadWasCancelled else { return }
+    let buffer = category == .movie ? movies : tvShows
+    let batch = buffer.offer()
+    guard !batch.isEmpty else { return }
+    row.adoptItems(batch, hasMore: hasMore || !buffer.queued.isEmpty)
+  }
+
   func cancelInFlight() {
     currentFetchTask?.cancel()
     currentFetchTask = nil
   }
 
-  func fetchMovies() async throws -> [MediaInfo] {
-    try await fetchUntil(targetType: "电影")
-  }
-
-  func fetchTVShows() async throws -> [MediaInfo] {
-    try await fetchUntil(targetType: "电视剧")
-  }
-
-  /// 首屏这一页没有某个分类时，往后看几页再让分页器判终页。
-  /// 取 3：再往后就交给“缓冲区里有货就补上这一行”（见 `refillExhaustedMediaRows`），
-  /// 用有界扫描保证首屏不被拖太久，同时不让分类因为翻得远就永远漏掉。
   private static let initialLookaheadPageLimit = 3
 
-  private func fetchUntil(targetType: String) async throws -> [MediaInfo] {
-    // 电影和电视剧共享第一页；只有缺少的类别才继续向后查找。
-    // 按“这一类切过首屏没有”判断，不看页码：另一类为了找内容可能已经往后翻了几页，
-    // 这一类第一次来时缓冲里已经攒着那几页属于它的条目，直接交出去。
-    var servedInitialPage = false
-    if !initialPageServedTargets.contains(targetType) {
-      if apiPage == 0, hasMore { try await fetchNextApiPage() }
-      initialPageServedTargets.insert(targetType)
-      servedInitialPage = true
-    }
-
-    if servedInitialPage {
-      let served = extractAllFromBuffer(for: targetType)
-      if !served.isEmpty { return served }
-      // 首屏这一页没有这一类，不等于数据源已经耗尽。分页器拿到空批会把整行判成终页，
-      // 之后再没有人会来取它，后续页里属于这一类的条目就永远漏掉了。
-      // 这里往后最多看 `initialLookaheadPageLimit` 页：找到就返回，仍没有才让分页器判终页。
-      // 首屏要等各分类都回来才一起换上，这几页会直接拖慢出结果；通常下一页就是空页，只多一次请求。
-      var lookahead = 0
-      while hasMore, lookahead < Self.initialLookaheadPageLimit {
-        let pageBeforeFetch = apiPage
-        try await fetchNextApiPage()
-        guard apiPage > pageBeforeFetch else { break }
-        lookahead += 1
-        let found = extractAllFromBuffer(for: targetType)
-        if !found.isEmpty { return found }
-      }
-      return []
-    }
-
-    let minTargetCount = 8
-    var fetchCount = 0
-    let maxFetchCount = 5  // 每次最多查 5 页，避免遇到极端数据时死锁
-
-    while getBufferCount(for: targetType) < minTargetCount && hasMore && fetchCount < maxFetchCount
-    {
-      let currentPage = apiPage
-      try await fetchNextApiPage()
-      if apiPage > currentPage {
-        fetchCount += 1
-      } else {
-        // 请求失败或者到底了
-        break
-      }
-    }
-
+  private func fetchPage(for buffer: RowBuffer) async throws -> [MediaInfo] {
     try Task.checkCancellation()
-    return extractAllFromBuffer(for: targetType)
-  }
+    if !buffer.pending.isEmpty { return buffer.pending }
 
-  private func getBufferCount(for type: String) -> Int {
-    type == "电影" ? movieBuffer.count : tvBuffer.count
-  }
-
-  /// 这个分类在缓冲区里还有没被取走的条目（首屏有界扫描停在这一页之后攒下的）。
-  /// 只把缓冲区里已有的条目交出去，不发任何请求。
-  /// 分页器被误判终页后，用它把已经被带回来的内容补上。
-  func drainBuffer(for type: String) -> [MediaInfo] {
-    extractAllFromBuffer(for: type)
-  }
-
-  /// 上游是否已经真的没有下一页了（和“这一批里没有这一类”是两件事）。
-  var isExhausted: Bool { !hasMore }
-
-  private func extractAllFromBuffer(for type: String) -> [MediaInfo] {
-    if type == "电影" {
-      let result = movieBuffer
-      movieBuffer.removeAll()
-      return result
-    } else {
-      let result = tvBuffer
-      tvBuffer.removeAll()
-      return result
+    // 各分类第一次只要有内容就交付。没有命中时，从共享首页再往后看至多三页。
+    let firstPage = !buffer.servedFirstPage
+    if firstPage, apiPage == 0, hasMore {
+      try await fetchNextApiPage()
+      try Task.checkCancellation()
     }
+    buffer.servedFirstPage = true
+    let minimumCount = firstPage ? 1 : 8
+    let pageLimit = firstPage ? Self.initialLookaheadPageLimit : 5
+    var fetched = 0
+    while buffer.queued.count < minimumCount, hasMore, fetched < pageLimit {
+      let previous = apiPage
+      try await fetchNextApiPage()
+      try Task.checkCancellation()
+      guard apiPage > previous else { break }
+      fetched += 1
+    }
+    return buffer.offer()
   }
 
   private func fetchNextApiPage() async throws {
@@ -1891,9 +1776,9 @@ actor SharedMediaFetcher {
   private func appendAllItems(_ items: [MediaInfo]) {
     for item in items {
       if item.type == "电影" {
-        self.movieBuffer.append(item)
+        movies.queued.append(item)
       } else if item.type == "电视剧" {
-        self.tvBuffer.append(item)
+        tvShows.queued.append(item)
       }
     }
   }
