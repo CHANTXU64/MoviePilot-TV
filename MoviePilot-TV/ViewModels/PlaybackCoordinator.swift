@@ -187,8 +187,8 @@ struct PreparedPlayback {
   let version: PlaybackVersion
   var versionSource: ServerMediaSource { version.source }
   var versionSources: [ServerMediaSource] { version.sources }
-  /// 同一版本内切段和重试时保留首段实测片长，首段再次载入后以播放器的新读数为准。
-  var pendingFirstPartDuration: Double?
+  /// 单文件和分段列表尚未返回时，实测记录暂存在当前文件上。
+  var unlistedMeasurement: PlaybackPart.Measurement?
   /// 读取服务器之前冻结的待写记录。位置和看完标记必须一起交给播放会话。
   private(set) var pendingUpdate: PlaybackReporter.Update?
   /// 按集播放时有：上一集、下一集从它往前后找。
@@ -248,25 +248,39 @@ struct PreparedPlayback {
   /// 片长优先采用本次实测，其次是同一片源上次的实测，最后才看服务器声明。
   /// 首段取流缺片长时查所选版本，后续段查本段列表。条目估值只用于允许回退的文件。
   /// 原文件重试保留原落点，自动换版时舍弃主条目估值，按目标文件重算。
-  var pendingFileDuration: Double? {
-    if !isAdditionalPart { return pendingFirstPartDuration }
-    return currentPartIndex.flatMap { item.parts[$0].measuredSeconds }
+  func measurement(playerSeconds: Double?) -> PlaybackPart.Measurement? {
+    let sourceID = stream.version.uniqueSourceID
+    if let measured = PlaybackPart.Measurement(playerSeconds, sourceID: sourceID) { return measured }
+    if let index = currentPartIndex { return item.parts[index].selectedMeasurement }
+    return unlistedMeasurement?.matching(sourceID)
   }
+
+  var pendingFileDuration: Double? { measurement(playerSeconds: nil)?.seconds }
 
   /// 首段取流可能只返回文件信息。起点只按实测或明确的片源片长裁剪，不能用主条目的估算片长。
   var sourceDuration: Double? {
-    PlaybackDuration.seconds(
-      player: pendingFileDuration, source: stream.source.runtimeSeconds,
-      item: isAdditionalPart ? nil : version.fileDuration)
+    pendingFileDuration ?? declaredSourceDuration
   }
 
-  func durationSeconds(playerSeconds: Double?) -> Double? {
-    if isAdditionalPart { return stream.version.durationSeconds(player: playerSeconds, pending: pendingFileDuration) }
+  private var declaredSourceDuration: Double? {
+    PlaybackDuration.seconds(player: nil, source: stream.source.runtimeSeconds, item: isAdditionalPart ? nil : version.fileDuration)
+  }
+
+  private var declaredFileDuration: Double? {
+    if isAdditionalPart { return stream.version.declaredDuration }
     let fallback: Double? = switch version.firstFile {
     case .primary: version.fallbackDuration
     case .independent: versionSource.isOpticalDisc ? version.fallbackDuration : stream.version.fallbackDuration
     }
-    return PlaybackDuration.seconds(player: playerSeconds, source: sourceDuration, item: fallback)
+    return PlaybackDuration.seconds(player: nil, source: declaredSourceDuration, item: fallback)
+  }
+
+  var selectedFileSource: PlaybackPart.Source {
+    .selected(id: stream.version.uniqueSourceID, duration: declaredFileDuration)
+  }
+
+  func durationSeconds(playerSeconds: Double?) -> Double? {
+    PlaybackDuration.seconds(player: playerSeconds, source: pendingFileDuration, item: declaredFileDuration)
   }
 }
 

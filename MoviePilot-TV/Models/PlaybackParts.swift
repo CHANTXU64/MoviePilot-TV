@@ -30,22 +30,27 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
       self.seconds = seconds
     }
 
-    func seconds(for id: String?) -> Double? { id == sourceID ? seconds : nil }
+    func matching(_ id: String?) -> Self? { id == sourceID ? self : nil }
   }
 
   private let listedSeconds: Double?
-  private struct SourceDuration: Equatable, Sendable {
-    let id: String?
-    let seconds: Double?
+  /// 列表片长始终保留给下次取流。预览独立文件时，菜单版本还不能确定实际片源。
+  enum Source: Equatable, Sendable {
+    case preview(duration: Double?)
+    case selected(id: String?, duration: Double?)
   }
-  private var sourceDuration: SourceDuration?
+  private var source: Source
   private var measurement: Measurement?
   private var recordedCompletion: Bool?
-  var sourceID: String? { sourceDuration?.id }
-  var measuredSeconds: Double? { measurement?.seconds(for: sourceID) }
+  var selectedMeasurement: Measurement? {
+    guard case .selected(let id, _) = source else { return nil }
+    return measurement?.matching(id)
+  }
   var runtimeSeconds: Double? {
-    guard let sourceDuration else { return listedSeconds }
-    return measuredSeconds ?? sourceDuration.seconds
+    switch source {
+    case .preview(let duration): duration
+    case .selected(_, let duration): selectedMeasurement?.seconds ?? duration
+    }
   }
   var position: Double
   var played: Bool
@@ -54,6 +59,7 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
   init(_ item: ServerMediaItem, id: String? = nil) {
     self.id = id ?? item.id
     listedSeconds = item.runtimeSeconds
+    source = .preview(duration: item.runtimeSeconds)
     position = item.resumePositionSeconds
     played = item.played
     lastPlayedAt = item.lastPlayedAt
@@ -65,8 +71,8 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
 
   /// 重看时服务器会保留 Played，仍可从这次的有效位置继续。
   var completed: Bool {
-    // 后续段取流前只知道列表片长。先按已确认的观看结果选段，取得片源后再核对段内落点。
-    if sourceDuration == nil, let recordedCompletion { return recordedCompletion }
+    // 预览只按已确认的观看结果选段，取得片源后再核对段内落点。
+    if case .preview = source, let recordedCompletion { return recordedCompletion }
     return (played && resumePosition == nil)
       || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: runtimeSeconds)
   }
@@ -80,9 +86,9 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
   }
 
   /// 分段菜单展示最近一次实测值。重新打开该段时，只有相同片源可以继续使用这个值。
-  mutating func select(sourceID: String?, duration: Double?, measured: Double? = nil) {
-    sourceDuration = SourceDuration(id: sourceID, seconds: duration)
-    if let measured { measurement = Measurement(measured, sourceID: sourceID) }
+  mutating func select(_ source: Source, measurement: Measurement? = nil) {
+    self.source = source
+    if let measurement { self.measurement = measurement }
   }
 
   /// AdditionalParts 返回的 Video 可以单独取流，但不作为电影或单集参与匹配。

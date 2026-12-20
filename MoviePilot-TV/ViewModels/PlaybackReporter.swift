@@ -205,9 +205,7 @@ extension PlaybackReporter.Update {
       itemID: playback.stream.item.id,
       completed: reachedCredits || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration),
       positionSeconds: position, durationSeconds: duration, playedAt: Date())
-    self.init(
-      target: playback.progressKey, progress: progress,
-      measurement: .init(playerSeconds ?? playback.pendingFileDuration, sourceID: playback.stream.version.uniqueSourceID))
+    self.init(target: playback.progressKey, progress: progress, measurement: playback.measurement(playerSeconds: playerSeconds))
   }
 }
 

@@ -2736,7 +2736,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     read.include(.init(for: prior, position: 150, viewingStart: 0, playerSeconds: 150))
     let resumed = try await PlaybackPreparation.prepare(item, on: normal, read: read).prepareStream(using: read)
     XCTAssertEqual(resumed.stream.item.id, "cd2")
-    XCTAssertEqual(resumed.pendingFirstPartDuration, 150)
+    XCTAssertEqual(resumed.firstPart?.runtimeSeconds, 150)
     read.include(.init(for: resumed, position: 80, viewingStart: 0, playerSeconds: 180))
     let isolated = try await read.includingParts(item, on: session.connection)
     XCTAssertEqual(isolated.parts.map(\.position), [0, 0])
@@ -2744,7 +2744,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let plan = try await PlaybackPreparation.prepare(isolated, on: session.connection, read: read)
     let first = try await plan.prepareStream(using: read)
     XCTAssertEqual(first.stream.item.id, "m1")
-    XCTAssertNil(first.pendingFirstPartDuration)
+    XCTAssertNil(first.pendingFileDuration)
+    XCTAssertEqual(first.firstPart?.runtimeSeconds, 120.092)
     XCTAssertNil(first.pendingUpdate)
     let second = try await first.switchingPart(to: "cd2", using: read)
     XCTAssertNil(second.pendingUpdate)
@@ -19431,6 +19432,145 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(reopened.firstPart?.runtimeSeconds, 120)
     await reporter.waitForQueued()
     XCTAssertEqual(connection.endings.last?.progress?.itemID, "200")
+  }
+
+  func testIndependentFirstPendingMeasurementKeepsUnfinishedFirstBeforeLaterPart() async throws {
+    let (coordinator, connection, root) = makeVersionPartFixture()
+    let (screen, _) = try await measuredIndependentFirst(coordinator, root: root, change: .same)
+    let reporter = coordinator.reporterForTesting
+    let gate = QueryGate()
+    defer { gate.continuation?.resume(); screen.stop(); coordinator.endCurrentSession() }
+    reporter.enqueue(.start, for: screen.session.playback.progressKey.primary) {
+      await withCheckedContinuation { gate.continuation = $0 }
+    }
+    try await waitUntil { gate.continuation != nil }
+    screen.stop()
+    let preview = try await reporter.progressRead.includingParts(root, on: connection)
+    XCTAssertEqual(preview.parts.first?.completed, false)
+    XCTAssertTrue(preview.watchState.resumes)
+    XCTAssertEqual(preview.watchState.watchedSeconds, 115)
+    XCTAssertEqual(connection.preparedFiles, ["200"])
+
+    await run(coordinator, .serverItem(serverName: "emby", itemID: root.id))
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertTrue(reporter.hasPendingProgress)
+    XCTAssertEqual(connection.preparedFiles, ["200", "200"])
+    XCTAssertEqual(session.playback.savedPosition, 115)
+    let next = partScreen(coordinator, session).0
+    await session.partLoad?.value
+    XCTAssertEqual(session.startSeconds, 115)
+    XCTAssertEqual(next.enginePlayer.loadedStartTime, 115)
+    XCTAssertEqual(session.playback.durationSeconds(playerSeconds: nil), 180)
+    XCTAssertEqual(session.item.parts.first?.runtimeSeconds, 180)
+    next.stop()
+    gate.continuation?.resume()
+    gate.continuation = nil
+    await reporter.waitForQueued()
+    XCTAssertEqual(connection.endings.last?.progress?.itemID, "200")
+    XCTAssertEqual(connection.endings.last?.progress?.positionSeconds, 115)
+    XCTAssertEqual(connection.endings.last?.progress?.durationSeconds, 180)
+  }
+
+  func testIndependentFirstPendingMeasurementResumesWhenAllLaterPartsAreDone() async throws {
+    try await checkPendingIndependentFirst(laterPlayed: true)
+  }
+
+  func testIndependentFirstReopenRequiresUniqueMatchingFileSource() async throws {
+    for change in [FirstSourceChange.replaced, .duplicateBefore, .duplicateAfter] {
+      PlaybackURLProtocol.stub.reset()
+      try await checkPendingIndependentFirst(laterPlayed: false, change: change)
+    }
+  }
+
+  private enum FirstSourceChange { case same, replaced, duplicateBefore, duplicateAfter }
+
+  private func configureFirstFileSource(_ change: FirstSourceChange, before: Bool) {
+    guard change != .same else { return }
+    let id = change == .replaced && !before ? "new-file-200" : "file-200"
+    let duplicate = change == (before ? .duplicateBefore : .duplicateAfter)
+    let other = duplicate ? #",{"Id":"file-200","Protocol":"Rtmp","Container":"mkv"}"# : ""
+    PlaybackURLProtocol.stub.configure {
+      $0.playbackInfoByItem["\(Self.lan)|200"] =
+        #"{"MediaSources":[{"Id":"\#(id)","Container":"mkv","RunTimeTicks":1200000000}\#(other)]}"#
+    }
+  }
+
+  /// 版本 B 指向文件 200。115 秒按声明的 120 秒算已看完，按实测的 180 秒仍可续播。
+  private func measuredIndependentFirst(
+    _ coordinator: PlaybackCoordinator, root: ServerMediaItem, change: FirstSourceChange
+  ) async throws -> (MediaSession, EngineSignalsStandIn) {
+    configureFirstFileSource(change, before: true)
+    await run(coordinator, .serverItem(serverName: "emby", itemID: root.id))
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, engine) = partScreen(coordinator, session)
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    await session.partLoad?.value
+    engine.duration = 180
+    engine.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback && screen.enginePlayer.settledDuration == 180 }
+    session.handleCurrent(.positionConfirmed(115, isPlaying: true))
+    XCTAssertEqual(session.playback.versionSource.id, "B")
+    XCTAssertEqual(session.mediaSource.id, "file-200")
+    XCTAssertFalse(session.watchProgress(at: 115).completed)
+    return (screen, engine)
+  }
+
+  private func checkPendingIndependentFirst(laterPlayed: Bool, change: FirstSourceChange = .same) async throws {
+    let (coordinator, connection, root) = makeVersionPartFixture()
+    if laterPlayed {
+      PlaybackURLProtocol.stub.configure {
+        $0.additionalParts["\(Self.lan)|200"] = Self.embyEpisodes(
+          #"{"Id":"201","Type":"Video","RunTimeTicks":1100000000,"UserData":{"Played":true}}"#)
+      }
+    }
+    let (screen, _) = try await measuredIndependentFirst(coordinator, root: root, change: change)
+    let reporter = coordinator.reporterForTesting
+    screen.stop()
+    let read = reporter.progressRead
+    XCTAssertTrue(reporter.hasPendingProgress)
+    await reporter.waitForQueued()
+
+    // 本轮读取已冻结。即使写回先结束，预览和重新取流也要核对同一份观看记录。
+    configureFirstFileSource(change, before: false)
+    let preview = try await read.includingParts(root, on: connection)
+    XCTAssertEqual(preview.parts.first?.completed, false)
+    XCTAssertTrue(preview.watchState.resumes)
+    XCTAssertEqual(preview.watchState.watchedSeconds, laterPlayed ? 225 : 115)
+    let plan = try await PlaybackPreparation.prepare(root, on: connection, read: read)
+    let next = try await plan.prepareStream(using: read)
+    XCTAssertEqual(connection.preparedFiles, ["200", "200"])
+    XCTAssertEqual(next.savedPosition, 115)
+    XCTAssertEqual(next.firstPart?.runtimeSeconds, change == .same ? 180 : 120)
+    XCTAssertEqual(next.transition.resolve(in: next).seconds, change == .same ? 115 : 0)
+    XCTAssertEqual(next.pendingUpdate?.progress.positionSeconds, 115)
+  }
+
+  func testReturningToIndependentFirstChecksActualSourceEvenWithSameMenuVersion() async throws {
+    for change in [FirstSourceChange.same, .replaced, .duplicateBefore, .duplicateAfter] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, connection, root) = makeVersionPartFixture()
+      let (screen, engine) = try await measuredIndependentFirst(coordinator, root: root, change: change)
+      defer { screen.stop() }
+      screen.selectPart("201")
+      await coordinator.switchTaskForTesting?.value
+      try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+      engine.duration = 110
+      engine.finishReading(chapters: [])
+      try await waitUntil { screen.canControlPlayback }
+      configureFirstFileSource(change, before: false)
+      screen.selectPart("200")
+      await coordinator.switchTaskForTesting?.value
+      XCTAssertEqual(connection.preparedFiles, ["200", "201", "200"])
+      XCTAssertEqual(screen.session.playback.versionSource.id, "B")
+      XCTAssertEqual(screen.session.mediaSource.id, change == .replaced ? "new-file-200" : "file-200")
+      XCTAssertEqual(screen.session.playback.savedPosition, 115)
+      XCTAssertEqual(screen.session.playback.durationSeconds(playerSeconds: nil), change == .same ? 180 : 120)
+      XCTAssertEqual(screen.session.item.parts.first?.runtimeSeconds, change == .same ? 180 : 120)
+      XCTAssertEqual(screen.session.startSeconds, change == .same ? 115 : 0)
+      XCTAssertEqual(screen.enginePlayer.loadedStartTime, change == .same ? 115 : nil)
+      screen.stop()
+      await coordinator.reporterForTesting.waitForQueued()
+    }
   }
 
   func testIndependentFirstFileCanFallBackButLaterPartCannot() async throws {

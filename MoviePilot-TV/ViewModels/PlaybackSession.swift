@@ -819,7 +819,7 @@ extension PlaybackSession {
         return .previous(.init(
           item: playback.item, identity: playback.version.identity, partIndex: playback.partIndex,
           file: playback.stream.version.identity, name: source.name, position: position,
-          mainPosition: retainedMainPosition ?? position, duration: measured ?? playback.pendingFileDuration))
+          mainPosition: retainedMainPosition ?? position, measurement: playback.measurement(playerSeconds: measured)))
       case .starting(let policy), .failedBeforeFrame(let policy):
         switch policy {
         case .stop: return .stop

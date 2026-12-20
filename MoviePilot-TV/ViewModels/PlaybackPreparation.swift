@@ -308,7 +308,7 @@ enum PlaybackSwitch {
     /// 回切恢复原文件的画面，离开花絮时另用正片位置。
     let position: Double
     let mainPosition: Double
-    let duration: Double?
+    let measurement: PlaybackPart.Measurement?
   }
 
   enum Recovery {

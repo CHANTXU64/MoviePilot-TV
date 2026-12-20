@@ -61,11 +61,10 @@ struct PlaybackProgressRead {
     mergingProgress(into: item, on: connection, versionItemID: versionItemID).item
   }
 
-  /// 列表还没加载时，主条目只保存观看位置。把同版本的首段片长一起交给起播流程。
+  /// 列表尚未加载时也要保留实测记录，等实际取流片源确定后再核对。
   fileprivate func mergingProgress(
-    versionSourceID: String? = nil,
     into item: ServerMediaItem, on connection: any MediaServerConnection, versionItemID: String?
-  ) -> (item: ServerMediaItem, firstDuration: Double?) {
+  ) -> (item: ServerMediaItem, firstMeasurement: PlaybackPart.Measurement?) {
     guard connection.usesUserData, !primary.isEmpty || !partsByVersion.isEmpty else { return (item, nil) }
     let key = PlaybackProgressKey(item, on: connection, versionItemID: versionItemID ?? item.partList.versionItemID)
     var result = item
@@ -77,7 +76,7 @@ struct PlaybackProgressRead {
         update.apply(to: &result, for: key)
       }
     }
-    return (result, measurement?.seconds(for: versionSourceID ?? item.parts.first?.sourceID))
+    return (result, measurement)
   }
 
   /// 只有分卷需要在起播前确定版本。预览与分段列表共用预算，选版失败时保留未知状态，起播可重查。
@@ -215,8 +214,16 @@ extension PlaybackVersion {
     return PlaybackDuration.seconds(player: nil, source: source.runtimeSeconds, item: file.runtimeSeconds)
   }
 
-  func durationSeconds(player: Double? = nil, pending: Double? = nil) -> Double? {
-    PlaybackDuration.seconds(player: player, source: pending ?? fileDuration, item: fallbackDuration)
+  var declaredDuration: Double? {
+    PlaybackDuration.seconds(player: nil, source: fileDuration, item: fallbackDuration)
+  }
+
+  /// 共用主条目时选版已经确定片源。独立首段要等文件自己的取流响应，菜单编号不能代替片源编号。
+  private var firstSource: PlaybackPart.Source {
+    switch firstFile {
+    case .primary: .selected(id: uniqueSourceID, duration: declaredDuration)
+    case .independent: .preview(duration: declaredDuration)
+    }
   }
 
   /// 选集时取得的分段列表只能给同一版本用。首段时长以本次选择为准，切段时保留此前实测值。
@@ -231,12 +238,12 @@ extension PlaybackVersion {
     } else if item.partList.versionItemID != source.itemID || item.firstFileID != firstFileID {
       result.partList = .unresolved
     } else if !item.parts.isEmpty {
-      result.parts[0].select(sourceID: uniqueSourceID, duration: durationSeconds())
+      result.parts[0].select(firstSource)
     }
     return result
   }
 
-  func firstPart(in item: ServerMediaItem, pending: Double? = nil) -> PlaybackPart? {
+  func firstPart(in item: ServerMediaItem, pending: PlaybackPart.Measurement? = nil) -> PlaybackPart? {
     guard let id = source.itemID else { return nil }
     if let first = item.parts.first, first.id == id, item.firstFileID == firstFileID { return first }
     var first: PlaybackPart
@@ -246,7 +253,7 @@ extension PlaybackVersion {
       guard file.id == id else { return nil }
       first = item.independentFirstPart.flatMap { $0.id == id ? $0 : nil } ?? file
     }
-    first.select(sourceID: uniqueSourceID, duration: durationSeconds(), measured: pending)
+    first.select(firstSource, measurement: pending)
     return first
   }
 }
@@ -260,7 +267,7 @@ extension PlaybackPlan {
     // 自动换版时主条目的估算片长可能属于失败版本，选段和计算起点都只用目标文件自己的片长。
     if case .retry = transition.operation { version.fallbackDuration = nil }
     var item = version.resolvedItem
-    var pending: Double?
+    var pending: PlaybackPart.Measurement?
     var partIndex = 0
     let target: PlaybackSwitch.ReturnTarget? = if case .restore(let target) = transition.operation { target } else { nil }
     if let target, target.partIndex > 0 {
@@ -275,11 +282,10 @@ extension PlaybackPlan {
       }
     }
     if case .resume(let scope) = transition.start, !version.isExtra {
-      let merged = read.mergingProgress(
-        versionSourceID: version.uniqueSourceID, into: item, on: connection, versionItemID: version.source.itemID)
+      let merged = read.mergingProgress(into: item, on: connection, versionItemID: version.source.itemID)
       item = merged.item
       if item.hasMultipleParts {
-        pending = merged.firstDuration
+        pending = merged.firstMeasurement
         // 手动选回首段后若首帧前自动换版，重试仍只续播首段，不能跳去后续段。
         if scope == .item, let first = version.firstPart(in: item, pending: pending), first.completed {
           if item.partList == .unresolved {
@@ -308,9 +314,7 @@ extension PlaybackPlan {
       mainVersion: version, partIndex: partIndex, transition: transition, read: read)
     result.item = item
     result.workTMDBID = workTMDBID
-    result.pendingFirstPartDuration = pending
-    if let duration = target?.duration { result.recordMeasurement(duration, for: stream) }
-    result.selectCurrentPartSource()
+    result.selectCurrentPartSource(measurement: target?.measurement ?? (partIndex == 0 ? pending : nil))
     return result
   }
 }
@@ -326,7 +330,11 @@ extension PreparedPlayback {
 
   /// 首段可能有独立观看记录。片长和后续段都归所选版本。
   var firstPart: PlaybackPart? {
-    version.firstPart(in: item, pending: pendingFirstPartDuration)
+    guard var first = version.firstPart(in: item) else { return nil }
+    if !isAdditionalPart && item.parts.isEmpty {
+      first.select(selectedFileSource, measurement: unlistedMeasurement)
+    }
+    return first
   }
 
   var currentPartIndex: Int? {
@@ -335,28 +343,23 @@ extension PreparedPlayback {
 
   /// 同一版本内的时间轴和续播判断共用实测片长，即使离开该段时还不能写进度。
   mutating func retainPartDurations(from previous: Self, measured: Double?) {
-    guard item.hasMultipleParts, let firstID = versionSource.itemID, firstID == previous.versionSource.itemID else { return }
-    pendingFirstPartDuration = previous.pendingFirstPartDuration
-    if let measured { recordMeasurement(measured, for: previous.stream) }
-    selectCurrentPartSource()
+    let measurement = previous.measurement(playerSeconds: measured)
+    if previous.stream.item.id == stream.item.id {
+      selectCurrentPartSource(measurement: measurement)
+      return
+    }
+    if let index = previous.currentPartIndex, item.parts.indices.contains(index),
+      item.parts[index].id == previous.item.parts[index].id {
+      item.parts[index].select(previous.selectedFileSource, measurement: measurement)
+    }
+    selectCurrentPartSource(measurement: nil)
   }
 
-  mutating func recordMeasurement(_ measured: Double, for stream: PreparedStream) {
-    if stream.item.id == version.firstFileID {
-      pendingFirstPartDuration = measured
-    } else if let index = item.parts.indices.dropFirst().first(where: { item.parts[$0].id == stream.item.id }) {
-      item.parts[index].select(
-        sourceID: stream.version.uniqueSourceID, duration: stream.version.durationSeconds(), measured: measured)
-    }
-  }
-
-  mutating func selectCurrentPartSource() {
-    if let pendingFirstPartDuration, !item.parts.isEmpty {
-      item.parts[0].select(
-        sourceID: version.uniqueSourceID, duration: version.durationSeconds(), measured: pendingFirstPartDuration)
-    }
-    if isAdditionalPart, let index = currentPartIndex {
-      item.parts[index].select(sourceID: stream.version.uniqueSourceID, duration: stream.version.durationSeconds())
+  fileprivate mutating func selectCurrentPartSource(measurement: PlaybackPart.Measurement?) {
+    if let index = currentPartIndex {
+      item.parts[index].select(selectedFileSource, measurement: measurement)
+    } else {
+      unlistedMeasurement = measurement
     }
   }
 
