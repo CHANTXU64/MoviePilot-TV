@@ -163,11 +163,13 @@ final class SessionManager: ObservableObject {
     sessionConfiguration: URLSessionConfiguration = .ephemeral,
     serviceType: APIService.Type = APIService.self,
     shelfStore: TopShelfSharedStore? = nil,
+    searchSuggestionURL: URL? = nil,
     mediaStores: ServerMediaStores = ServerMediaStores()
   ) {
     self.mediaStores = mediaStores
     self.store = store
-    self.accountData = AccountDataStore(defaults: store.defaults, shelfStore: shelfStore)
+    self.accountData = AccountDataStore(
+      defaults: store.defaults, shelfStore: shelfStore, searchSuggestionURL: searchSuggestionURL)
     configuration = sessionConfiguration.copy() as! URLSessionConfiguration
     let initial = store.loadInitialSession()
     current = serviceType.init(
@@ -278,6 +280,10 @@ final class SessionManager: ObservableObject {
   }
 
   func logout() {
+    // 退出只清理这次登录已打开的分区。凭据被拒后重新登录可能没有稳定账号编号。
+    if let account = current.accountData.searchAccount {
+      accountData.clearSearchRecords(for: account, onLogout: true)
+    }
     clearStoredSession()
     loginDraft = nil
     store.clearLoginDraft()
@@ -491,6 +497,9 @@ final class SessionManager: ObservableObject {
     }
 
     if next.canMaintainAccount, let account = next.account {
+      if !reuse || !session.canMaintainAccount {
+        accountData.searchSuggestions.resumeLogoutDeletionIfNeeded(accountKey: account.key)
+      }
       let preparation = accountData.prepareTrialPartition(for: account, ownership: &next.ownership)
       if preparation.upgradedFromLegacy, probe {
         next.upgradingShelfFrom = session.imageNamespace
@@ -526,9 +535,9 @@ final class SessionManager: ObservableObject {
   }
 
   /// 供移除账号时按归属清理本机数据。试看回滚失败时不撤销绑定，下一次核对可继续恢复。
-  func clearAccountData(_ account: AccountIdentity) throws {
+  func clearAccountData(_ account: AccountIdentity) async throws {
     var state = session
-    try accountData.clearAccount(account, ownership: state.ownership) { ownership, affectsAccount in
+    try await accountData.clearAccount(account, ownership: state.ownership) { ownership, affectsAccount in
       state.ownership = ownership
       let reloadTrial = affectsAccount(state.account)
       if state.ownership != session.ownership {

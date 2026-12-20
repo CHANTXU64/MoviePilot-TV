@@ -71,6 +71,17 @@ class SystemViewModel: ObservableObject {
     return backendVersion
   }
   private let apiService: APIService
+
+  @Published private(set) var isClearingSearchRecords = false
+
+  func startClearingSearchRecords() -> Task<Bool, Never>? {
+    guard !isClearingSearchRecords, apiService.accountData.searchAccount != nil else { return nil }
+    isClearingSearchRecords = true
+    return Task {
+      defer { isClearingSearchRecords = false }
+      return await apiService.accountData.clearSearchRecords()
+    }
+  }
   private let appUpdateService: AppUpdateService
   private let manifestService: CompatibilityManifestService
   private var cancellables = Set<AnyCancellable>()

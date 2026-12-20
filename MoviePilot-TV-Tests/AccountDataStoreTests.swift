@@ -776,7 +776,7 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertFalse(manager.current.sessionScope.episodeTrial.isPartitionOpen)
 
     // 清除 .unsupported 后会话里的 pendingTrialMigration 变为 nil，但 legacy.outgoing 仍在磁盘上。
-    try manager.clearAccountData(unsupportedTarget)
+    try await manager.clearAccountData(unsupportedTarget)
     XCTAssertNil(manager.session.pendingTrialMigration)
     XCTAssertNotNil(defaults.data(forKey: legacy + ".outgoing"))
     XCTAssertFalse(manager.current.sessionScope.episodeTrial.isPartitionOpen)
@@ -945,7 +945,7 @@ final class AccountDataStoreTests: XCTestCase {
       ))
     XCTAssertNotNil(try shelfStore.loadState()?.snapshot)
 
-    try manager.clearAccountData(targetA)
+    try await manager.clearAccountData(targetA)
 
     XCTAssertFalse(manager.accountData.hasTrialData(for: targetA))
     XCTAssertTrue(manager.accountData.hasTrialData(for: targetB), "清理账号 A 不得影响同编号账号 B 的试看数据")

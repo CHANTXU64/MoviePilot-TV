@@ -1680,6 +1680,181 @@ final class PaginatorTests: XCTestCase {
     XCTAssertEqual(paginator.items.map(\.id), [1, 2, 3])
     XCTAssertEqual(probe.cursors.map(\.offset), [0, 1, 2])
   }
+
+  /// 每批真正并入的条目要回调一次，参数就是本批新增的那几条。
+  @MainActor
+  func testOnPageLoadedReceivesMergedBatchOncePerPage() async {
+    var loadedBatches: [[TestItem]] = []
+    let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
+      threshold: 1,
+      fetcher: { page in
+        page == 1 ? [TestItem(id: 1), TestItem(id: 2)] : []
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      },
+      onPageLoaded: { loadedBatches.append($0) }
+    )
+
+    await paginator.refresh()
+    XCTAssertEqual(loadedBatches, [[TestItem(id: 1), TestItem(id: 2)]], "首屏并入后应回调一次")
+
+    await paginator.loadMore()
+    XCTAssertEqual(loadedBatches.count, 1, "空批次不得回调")
+  }
+
+  /// 去重后没有新内容的批次不回调：这类批次对收集方没有新信息。
+  @MainActor
+  func testOnPageLoadedSkipsBatchesWithoutNewContent() async {
+    var loadedBatches: [[TestItem]] = []
+    var seen = Set<Int>()
+    let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
+      threshold: 1,
+      fetcher: { _ in [TestItem(id: 1)] },
+      processor: { items, newItems in
+        let unique = newItems.filter { seen.insert($0.id).inserted }
+        items.append(contentsOf: unique)
+        return !unique.isEmpty
+      },
+      onPageLoaded: { loadedBatches.append($0) }
+    )
+
+    await paginator.refresh()
+    XCTAssertEqual(loadedBatches.count, 1)
+
+    await paginator.loadMore()
+    XCTAssertEqual(loadedBatches.count, 1, "全是旧条目的批次不得回调")
+  }
+
+  /// 被取消的加载即使请求晚到返回，也不能把条目并入或回调出去。
+  @MainActor
+  func testOnPageLoadedDoesNotFireForCancelledLoad() async {
+    let gate = AsyncGate()
+    var loadedBatches: [[TestItem]] = []
+    let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
+      threshold: 1,
+      fetcher: { _ in
+        await gate.wait()
+        return [TestItem(id: 1)]
+      },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      },
+      onPageLoaded: { loadedBatches.append($0) }
+    )
+
+    let task = paginator.startRefresh()
+    for _ in 0..<200 where !paginator.isLoading { await Task.yield() }
+    XCTAssertTrue(paginator.isLoading)
+
+    paginator.cancel()
+    await gate.open()
+    await task.value
+
+    XCTAssertTrue(loadedBatches.isEmpty, "被取代的加载不得回调")
+    XCTAssertTrue(paginator.items.isEmpty)
+  }
+
+  /// `preparedFirstPage` 直接走 `processor`、不经过 `loadNextPage`，这条路径不触发回调。
+  /// 用它的调用方（目前是合集详情页）要自己把预备好的第一页交给收集器。
+  @MainActor
+  func testPreparedFirstPageDoesNotFireOnPageLoaded() async {
+    var loadedBatches: [[TestItem]] = []
+    let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
+      threshold: 1,
+      fetcher: { _ in [TestItem(id: 2)] },
+      processor: { items, newItems in
+        items.append(contentsOf: newItems)
+        return !newItems.isEmpty
+      },
+      preparedFirstPage: [TestItem(id: 1)],
+      onPageLoaded: { loadedBatches.append($0) }
+    )
+
+    XCTAssertEqual(paginator.items, [TestItem(id: 1)])
+    XCTAssertTrue(loadedBatches.isEmpty, "预置首页不触发回调")
+  }
+
+  /// 退役后所有加载与重试入口都不能再发请求，包括错误终态下的那几条。
+  @MainActor
+  func testRetiredPaginatorStopsEveryLoadAndRetryEntry() async {
+    var fetchCount = 0
+    let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
+      threshold: 1,
+      fetcher: { _ in
+        fetchCount += 1
+        throw TestFailure.expected
+      },
+      processor: { items, incoming in
+        items.append(contentsOf: incoming)
+        return !incoming.isEmpty
+      },
+      onReset: {}
+    )
+
+    await paginator.refresh()
+    XCTAssertGreaterThan(fetchCount, 0, "先真的发一次请求")
+    XCTAssertTrue(paginator.hasError, "失败后进入错误态")
+
+    let countBeforeRetire = fetchCount
+    paginator.retire()
+    XCTAssertTrue(paginator.isRetired)
+
+    // 这些入口在 grep 出来的实现里都最终落到 runLoadSequence，退役后必须全部无效。
+    await paginator.retryAfterError()
+    await paginator.loadMoreOrRetryAfterError(nil)
+    await paginator.startLoadMoreOrRetryAfterError(nil).value
+    await paginator.startRetryAfterError().value
+    await paginator.refresh()
+    await paginator.loadMore(nil)
+
+    XCTAssertEqual(fetchCount, countBeforeRetire, "退役后任何入口都不能再发请求")
+  }
+
+  /// 退役后的重试入口不能把已经判终的加载状态改回可以继续加载。
+  @MainActor
+  func testRetiredPaginatorDoesNotReopenLoadingAfterRetryEntries() async {
+    var fetchCount = 0
+    let paginator = Paginator<TestItem>(
+      apiService: fixtureClient,
+      threshold: 1,
+      fetcher: { _ in
+        fetchCount += 1
+        throw TestFailure.expected
+      },
+      processor: { items, incoming in
+        items.append(contentsOf: incoming)
+        return !incoming.isEmpty
+      },
+      onReset: {}
+    )
+
+    await paginator.refresh()
+    // 连续失败到上限后 `hasMore` 变 false；此后再重试，若没拦退役就会把它改回 true。
+    while paginator.hasMore && fetchCount < 10 {
+      await paginator.loadMore(nil)
+    }
+    XCTAssertFalse(paginator.hasMore, "连续失败后应停止后续加载")
+    XCTAssertTrue(paginator.hasError, "仍处于错误态")
+
+    let hasMoreBeforeRetire = paginator.hasMore
+    let countBeforeRetire = fetchCount
+    paginator.retire()
+
+    await paginator.retryAfterError()
+    XCTAssertEqual(paginator.hasMore, hasMoreBeforeRetire, "退役后重试不能把 hasMore 改回 true")
+
+    await paginator.loadMoreOrRetryAfterError(nil)
+    XCTAssertEqual(paginator.hasMore, hasMoreBeforeRetire, "退役后触底重试同样不能改写加载状态")
+    XCTAssertEqual(fetchCount, countBeforeRetire, "退役后不能发请求")
+  }
 }
 
 @MainActor
