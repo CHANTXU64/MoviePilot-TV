@@ -91,7 +91,8 @@ final class SearchTrendingModelTests: XCTestCase {
       },
       fetchSubscriptionShares: { path in
         recorder.paths.append(path)
-        return [MediaInfo(tmdb_id: 2, title: "分享", type: "电影")]
+        return try JSONDecoder().decode([SubscribeShare].self, from:
+          Data(#"[{"tmdbid":2,"share_title":"分享","type":"电影"}]"#.utf8))
       }
     )
 
@@ -100,6 +101,8 @@ final class SearchTrendingModelTests: XCTestCase {
 
     XCTAssertEqual(recorder.paths, ["subscribe/shares"])
     XCTAssertEqual(model.items.map(\.title), ["分享"])
+    await service.accountData.store.searchSuggestions.prepare(accountKey: service.accountData.searchAccount?.key)
+    XCTAssertTrue(service.accountData.suggestionSnapshot.matches("分").isEmpty)
   }
 
   func testTrendingReportsFailureAndRetryLoadsAgain() async throws {
@@ -189,9 +192,9 @@ final class SearchTrendingModelTests: XCTestCase {
   func testLeavingDuringRetryCannotRestoreClearedSuggestions() async throws {
     let service = makeService()
     let scope = service.accountData
-    await scope.store.searchSuggestions.prepare()
+    await scope.store.searchSuggestions.prepare(accountKey: scope.searchAccount?.key)
     scope.collectSearchNames(["旧片"])
-    XCTAssertEqual(scope.suggestions(for: "片"), ["旧片"])
+    XCTAssertEqual(scope.suggestionSnapshot.matches("片"), ["旧片"])
     let gate = TrendingGate()
     var attempts = 0
     let model = SearchTrendingModel(apiService: service, fetchRecommend: { _ in
@@ -215,10 +218,10 @@ final class SearchTrendingModelTests: XCTestCase {
     await retry.value
     XCTAssertNil(model.interruptedRequest, "离页取消不显示 API 中断提示")
     XCTAssertTrue(model.items.isEmpty)
-    XCTAssertEqual(scope.suggestions(for: "片"), [])
+    XCTAssertEqual(scope.suggestionSnapshot.matches("片"), [])
     await model.load(try XCTUnwrap(model.requestToLoad(request)))
     XCTAssertEqual(attempts, 3)
-    XCTAssertEqual(scope.suggestions(for: "片"), ["新片"])
+    XCTAssertEqual(scope.suggestionSnapshot.matches("片"), ["新片"])
   }
 
   func testSharesOfSameFilmProduceOneTrendingCard() async throws {
@@ -406,7 +409,8 @@ final class SearchTrendingModelTests: XCTestCase {
       },
       fetchSubscriptionShares: { path in
         recorder.paths.append(path)
-        return [MediaInfo(tmdb_id: 2, title: "分享", type: "电影")]
+        return try JSONDecoder().decode([SubscribeShare].self, from:
+          Data(#"[{"tmdbid":2,"share_title":"分享","type":"电影"}]"#.utf8))
       }
     )
 

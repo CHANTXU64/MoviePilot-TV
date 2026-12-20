@@ -16,8 +16,7 @@ struct MoviePilot_TVApp: App {
       shelfStore: TopShelfSharedStore.appGroupStore(),
       searchSuggestionURL: SearchSuggestionStore.defaultStorageURL)
     sessions = manager
-    // 补全库要在浏览页面之前读盘，否则先收集到的名字只留在内存、重启即丢。
-    Task { await manager.accountData.searchSuggestions.prepare() }
+    manager.accountData.searchSuggestions.activate(manager.current.accountData.searchAccount?.key)
   }
 
   private static func bootstrapLogging() {

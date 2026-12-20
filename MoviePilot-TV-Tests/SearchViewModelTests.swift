@@ -2222,7 +2222,382 @@ extension SearchViewModelTests {
     XCTAssertEqual(fuzzyMatchScore(text: "三体", query: "流浪地球"), -1)
   }
 
+  func testBestResultsOnlyFillCurrentUnifiedQuery() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    let scope = service.accountData
+    await scope.clearSearchRecords()
+    let stub = SearchViewModelURLProtocol.stub
+    await stub.reset()
+    await stub.setMediaResults("""
+      [
+        {"tmdb_id":1,"source":"themoviedb","title":"星际","type":"电影"},
+        {"tmdb_id":2,"source":"themoviedb","title":"星际迷航","type":"电影","popularity":55},
+        {"tmdb_id":3,"source":"themoviedb","title":"星际迷航","type":"电影","popularity":45},
+        {"tmdb_id":4,"source":"themoviedb","title":"星际穿越","type":"电影","popularity":35},
+        {"tmdb_id":5,"source":"themoviedb","title":"星际冒险","type":"电影","popularity":25},
+        {"tmdb_id":6,"source":"themoviedb","title":"星际旅行","type":"电影","popularity":15},
+        {"tmdb_id":7,"source":"themoviedb","title":"热片","type":"电影","popularity":1200},
+        {"tmdb_id":8,"source":"themoviedb","title":"星河际遇","type":"电影","popularity":0}
+      ]
+      """, forQuery: "星际")
+    let model = SearchViewModel(apiService: service)
+    model.query = "星际"
+    await model.autoSearch()
+    await model.waitForSuggestions()
+    let titles = model.bestResults.compactMap { item -> String? in
+      if case .media(let media) = item { return media.title }
+      return nil
+    }
+    XCTAssertLessThan(try XCTUnwrap(titles.firstIndex(of: "星河际遇")), try XCTUnwrap(titles.firstIndex(of: "热片")))
+    XCTAssertEqual(model.suggestions, ["星际迷航", "星际穿越", "星际冒险"])
+    XCTAssertFalse(scope.hasSearchSuggestions)
+    XCTAssertTrue(scope.recentSearches.isEmpty)
+    model.searchType = .resource
+    await model.waitForSuggestions()
+    XCTAssertEqual(model.suggestions, [])
+    model.searchType = .unified
+    await model.waitForSuggestions()
+    XCTAssertEqual(model.suggestions, [], "切回来不能从保留的旧卡片恢复临时补全")
+    await model.autoSearch()
+    await model.waitForSuggestions()
+    XCTAssertEqual(model.suggestions.count, 3)
+    let cards = Self.mediaTitles(of: model)
+    model.isSearchRootVisible = false
+    scope.collectSearchMedia([MediaInfo(title: "星际穿越")], tier: .personal)
+    model.refreshSuggestions()
+    await model.waitForSuggestions()
+    XCTAssertTrue(model.suggestions.isEmpty)
+    model.isSearchRootVisible = true
+    await model.waitForSuggestions()
+    XCTAssertEqual(model.suggestions, ["星际穿越"], "返回时只保留实际点开的片名")
+    XCTAssertEqual(Self.mediaTitles(of: model), cards)
+    model.query = "星"
+    await model.waitForSuggestions()
+    XCTAssertEqual(model.suggestions, ["星际穿越"])
+    model.pauseAutoSearch()
+  }
+
+  func testDetailNavigationDiscardsInFlightCompletionsButKeepsSearchResults() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    await service.accountData.clearSearchRecords()
+    let stub = SearchViewModelURLProtocol.stub
+    await stub.reset()
+    let gate = SearchAsyncGate()
+    await stub.setGate(gate, forQuery: "new")
+    let model = SearchViewModel(apiService: service)
+    model.query = "new"
+    let pending = Task { await model.submitCurrentSearch() }
+    defer { pending.cancel() }
+    try await withTimeout("start unified search before entering detail") {
+      await stub.waitForRequest(query: "new")
+    }
+    model.isSearchRootVisible = false
+    model.isSearchRootVisible = true
+    await gate.open()
+    await pending.value
+    await model.waitForSuggestions()
+    XCTAssertEqual(Self.mediaTitles(of: model), ["New Result"])
+    XCTAssertTrue(model.suggestions.isEmpty)
+    await model.submitCurrentSearch()
+    await model.waitForSuggestions()
+    XCTAssertEqual(model.suggestions, ["New Result"])
+  }
+
+  func testBestResultsFilterNoiseAndNonChineseAliasesWithoutChangingCards() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    let scope = service.accountData
+    await scope.clearSearchRecords()
+    let stub = SearchViewModelURLProtocol.stub
+    await stub.reset()
+    await stub.setMediaResults("""
+      [
+        {"tmdb_id":1,"title":"MOV2356","type":"电影"},
+        {"tmdb_id":2,"title":"影视作品","original_title":"Movie A","type":"电影"},
+        {"tmdb_id":3,"title":"Movie B","type":"电影"},
+        {"tmdb_id":4,"title":"影片","original_title":"Movie 中文版","type":"电影"}
+      ]
+      """, forQuery: "mov")
+    let model = SearchViewModel(apiService: service)
+    model.query = "mov"
+    await model.submitCurrentSearch()
+    await model.waitForSuggestions()
+    XCTAssertEqual(Set(Self.mediaTitles(of: model)), ["MOV2356", "影视作品", "Movie B", "影片"])
+    XCTAssertEqual(Set(model.suggestions), ["Movie B", "Movie 中文版"])
+    XCTAssertFalse(scope.hasSearchSuggestions)
+  }
+
+  func testRepeatedQueryWithNoResultsCannotReuseOldSuggestionsOrRecordFocus() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    let scope = service.accountData
+    await scope.clearSearchRecords()
+    let stub = SearchViewModelURLProtocol.stub
+    await stub.reset()
+    let model = SearchViewModel(apiService: service)
+    model.query = "old"
+    await model.submitCurrentSearch()
+    await model.waitForSuggestions()
+    XCTAssertEqual(model.suggestions, ["Old Result"])
+
+    await stub.setMediaResults("[]", forQuery: "old")
+    await model.submitCurrentSearch()
+    await model.waitForSuggestions()
+    XCTAssertNotNil(model.unifiedEmptyResultHint)
+    XCTAssertEqual(Self.mediaTitles(of: model), ["Old Result"])
+    XCTAssertTrue(model.suggestions.isEmpty)
+    model.noteUnifiedResultFocused()
+    XCTAssertTrue(scope.recentSearches.isEmpty)
+  }
+
+  func testSwitchingScopesDiscardsPendingCompletionsButKeepsResults() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    await service.accountData.clearSearchRecords()
+    let stub = SearchViewModelURLProtocol.stub
+    await stub.reset()
+    let gate = SearchAsyncGate()
+    await stub.setGate(gate, forQuery: "new")
+    let model = SearchViewModel(apiService: service)
+    model.query = "new"
+    let pending = Task { await model.submitCurrentSearch() }
+    defer { pending.cancel() }
+    try await withTimeout("start unified search before switching scope") {
+      await stub.waitForRequest(query: "new")
+    }
+    model.searchType = .resource
+    model.searchType = .unified
+    await gate.open()
+    await pending.value
+    await model.waitForSuggestions()
+    XCTAssertEqual(Self.mediaTitles(of: model), ["New Result"])
+    XCTAssertTrue(model.suggestions.isEmpty)
+    await model.submitCurrentSearch()
+    await model.waitForSuggestions()
+    XCTAssertEqual(model.suggestions, ["New Result"], "再次主动搜索才能产生新一轮临时补全")
+  }
+
+  func testTypingKeepsMatchingLocalSuggestionsAndWaitsForCommittedBinding() async throws {
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    let scope = service.accountData
+    await scope.clearSearchRecords()
+    scope.collectSearchNames(["星际穿越", "星际旅行", "Long Journey"])
+    let model = SearchViewModel(apiService: service)
+    model.unifiedSearchDebounceNanoseconds = 60_000_000_000
+    defer { model.pauseAutoSearch() }
+    for type in [SearchType.unified, .resource, .subtitle] {
+      model.searchType = type
+      model.query = "星"
+      await model.waitForSuggestions()
+      XCTAssertEqual(model.suggestions, ["星际穿越", "星际旅行"])
+      var changes: [[String]] = []
+      let observation = model.$suggestions.dropFirst().sink { changes.append($0) }
+      model.query = "星际"
+      await model.waitForSuggestions()
+      XCTAssertEqual(model.suggestions, ["星际穿越", "星际旅行"])
+      XCTAssertTrue(changes.isEmpty, "相同候选不应先清空再发布")
+      observation.cancel()
+      model.updateQueryComposition(isComposing: true)
+      XCTAssertTrue(model.suggestions.isEmpty)
+      model.query = "lon"
+      model.updateQueryComposition(isComposing: false, text: "星际穿")
+      await model.waitForSuggestions()
+      XCTAssertTrue(model.suggestions.isEmpty, "上屏通知先到时不能拿旧拼音补全")
+      model.query = "星际穿"
+      await model.waitForSuggestions()
+      XCTAssertEqual(model.suggestions, ["星际穿越"])
+      model.query = ""
+      XCTAssertTrue(model.suggestions.isEmpty)
+    }
+  }
+
+  func testQueryChangeFiltersVisibleLocalSuggestionsBeforeLookupReturns() async throws {
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    let scope = service.accountData
+    await scope.clearSearchRecords()
+    scope.collectSearchNames(["星际穿越", "星球大战", "星际", "飞向星际", "Long Journey"])
+    let model = SearchViewModel(apiService: service)
+    model.unifiedSearchDebounceNanoseconds = 60_000_000_000
+    defer { model.pauseAutoSearch() }
+
+    for type in [SearchType.unified, .resource, .subtitle] {
+      model.searchType = type
+      model.query = "星"
+      await model.waitForSuggestions()
+      XCTAssertEqual(model.suggestions, ["星际穿越", "星球大战", "星际", "飞向星际"])
+
+      model.query = " 星际 "
+      XCTAssertEqual(model.suggestions, ["星际穿越", "飞向星际"], "改字后立即撤下不匹配和完全相同的词")
+      await model.waitForSuggestions()
+      XCTAssertEqual(model.suggestions, ["星际穿越", "飞向星际"])
+
+      model.query = "long"
+      XCTAssertTrue(model.suggestions.isEmpty, "整词替换后不应短暂保留旧候选")
+      await model.waitForSuggestions()
+      XCTAssertEqual(model.suggestions, ["Long Journey"])
+      model.query = " LONG J "
+      XCTAssertEqual(model.suggestions, ["Long Journey"])
+      model.query = "long journey"
+      XCTAssertTrue(model.suggestions.isEmpty)
+    }
+  }
+
+  func testTemporaryCompletionsPreferAliasPrefixAndExpireSeparatelyFromLocalNames() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    let scope = service.accountData
+    await scope.clearSearchRecords()
+    scope.collectSearchNames(["星际穿越"])
+    let stub = SearchViewModelURLProtocol.stub
+    await stub.reset()
+    await stub.setMediaResults("""
+      [{"tmdb_id":1,"title":"飞向星际","original_name":"星际旅行","type":"电影"}]
+      """, forQuery: "星")
+    let model = SearchViewModel(apiService: service)
+    defer { model.pauseAutoSearch() }
+    model.query = "星"
+    await model.submitCurrentSearch()
+    await model.waitForSuggestions()
+    XCTAssertEqual(model.suggestions, ["星际穿越", "星际旅行"])
+    model.query = "星际"
+    XCTAssertEqual(model.suggestions, ["星际穿越"], "改字时立即撤回第五级，保留匹配的本地候选")
+    await model.waitForSuggestions()
+    XCTAssertEqual(model.suggestions, ["星际穿越"])
+  }
+
+  func testLocalCompletionsFollowScopeHistoryAndComposition() async throws {
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "http://search-tests.local"
+    configureSuperUserSearchSession(service)
+    let scope = service.accountData
+    await scope.clearSearchRecords()
+    scope.collectSearchMedia([
+      MediaInfo(title: "星际穿越", original_title: "Interstellar"),
+      MediaInfo(title: "Arrival", original_title: "降临 Arrival"),
+    ])
+    scope.collectSuggestions([try XCTUnwrap(SuggestionName("星际导演", person: true))], tier: .personal)
+    scope.recordSearch("星际")
+    scope.recordSearch("星际字幕.srt")
+    let model = SearchViewModel(apiService: service)
+    model.unifiedSearchDebounceNanoseconds = 60_000_000_000
+    model.query = "星"
+    model.query = "星际"
+    await model.waitForSuggestions()
+    XCTAssertEqual(model.suggestions, ["星际导演", "星际穿越"])
+    model.updateQueryComposition(isComposing: true)
+    XCTAssertTrue(model.suggestions.isEmpty)
+    model.updateQueryComposition(isComposing: false)
+    model.searchType = .subtitle
+    model.query = "星"
+    await model.waitForSuggestions()
+    XCTAssertEqual(model.suggestions, ["星际", "星际穿越"])
+    model.query = "int"
+    await model.waitForSuggestions()
+    XCTAssertTrue(model.suggestions.isEmpty)
+    model.query = "降临"
+    await model.waitForSuggestions()
+    XCTAssertEqual(model.suggestions, ["降临 Arrival"])
+    await scope.clearSearchRecords()
+    model.refreshSuggestions()
+    await model.waitForSuggestions()
+    XCTAssertTrue(model.suggestions.isEmpty)
+  }
+
+  func testTMDBPeopleAndUnspecifiedSourcesDoNotDisableMoviePopularity() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureDiscoveryPermissionSession(service)
+    let stub = SearchViewModelURLProtocol.stub
+    await stub.reset()
+    let model = SearchViewModel(apiService: service)
+    for term in ["星际", "银河"] {
+      let extra = term == "银河" ? #",{"tmdb_id":3,"title":"银河丙","type":"电影","popularity":9999}"# : ""
+      await stub.setMediaResults("""
+        [
+          {"tmdb_id":1,"source":"themoviedb","title":"\(term)甲","type":"电影","popularity":1},
+          {"tmdb_id":2,"source":"themoviedb","title":"\(term)乙","type":"电影","popularity":100}
+          \(extra)
+        ]
+        """, forQuery: term)
+      if term == "星际" {
+        await stub.setPersonResults(
+          #"[{"source":"themoviedb","id":33,"name":"星际人","popularity":5}]"#, forQuery: term)
+      }
+      model.query = term
+      await model.submitCurrentSearch()
+      let names = model.bestResults.compactMap { item -> String? in
+        switch item {
+        case .media(let media): media.title
+        case .person(let person): person.name
+        }
+      }
+      XCTAssertEqual(names, term == "星际" ? ["星际乙", "星际人", "星际甲"] : ["银河乙", "银河甲", "银河丙"])
+    }
+  }
+
+  func testMixedSourcesNeverCompareRawPopularityOnEqualText() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = SearchViewModelServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    await SearchViewModelURLProtocol.stub.reset()
+    service.baseURLForTesting = "http://search-tests.local"
+    configureDiscoveryPermissionSession(service)
+    await SearchViewModelURLProtocol.stub.setMediaResults("""
+      [
+        {"douban_id":"1","source":"douban","title":"银河甲","type":"电影"},
+        {"tmdb_id":2,"source":"themoviedb","title":"银河乙","type":"电影","popularity":1000}
+      ]
+      """, forQuery: "银河")
+    let model = SearchViewModel(apiService: service)
+    model.query = "银河"
+    await model.autoSearch()
+    XCTAssertEqual(model.bestResults.compactMap { item -> String? in
+      if case .media(let media) = item { return media.title }
+      return nil
+    }, ["银河甲", "银河乙"])
+  }
+
+
   func testPopularityBoostNormalizesPerSource() {
+    func popularityBoost(source: String?, popularity: Double) -> Int {
+      MediaPopularity.points(popularity, scale: MediaPopularity.scale(source: source)) ?? 0
+    }
     // TMDB 热度指数：log10 基数 3，封顶 149
     XCTAssertEqual(popularityBoost(source: "themoviedb", popularity: 0.6), 10)
     XCTAssertEqual(popularityBoost(source: "themoviedb", popularity: 3), 30)

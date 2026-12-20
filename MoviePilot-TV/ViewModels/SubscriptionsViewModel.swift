@@ -80,7 +80,7 @@ class SubscriptionsViewModel: ObservableObject {
       let newTVs = subs.filter { access.canViewTVSubscriptions && $0.type == "电视剧" }
         .sorted { ($0.id ?? 0) > ($1.id ?? 0) }
       // 订阅名也进搜索补全，但只记这个账号真正看得到的类型：无权查看的订阅名不能进补全库。
-      apiService.accountData.collectSearchNames((newMovies + newTVs).map(\.name))
+      apiService.accountData.collectSearchNames((newMovies + newTVs).map(\.name), tier: .personal)
       if self.tvSubscriptions != newTVs {
         self.tvSubscriptions = newTVs
       }

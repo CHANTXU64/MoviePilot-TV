@@ -95,7 +95,7 @@ struct SearchView: View {
           Text(type.scopeTitle).tag(type)
         }
       }
-      // 补全只把名字填进搜索框；三个标签共用同一份补全库。
+      // 补全只填入名称；资源和字幕仍由用户提交。
       .searchSuggestions {
         ForEach(viewModel.suggestions, id: \.self) { suggestion in
           Text(suggestion)
@@ -128,7 +128,7 @@ struct SearchView: View {
       }
       .task {
         // 补全库在后台读盘，读完再按当前搜索框算一次候选。
-        await suggestionStore.prepare()
+        await suggestionStore.prepare(accountKey: apiService.accountData.searchAccount?.key)
         viewModel.refreshSuggestions()
       }
     }
@@ -138,9 +138,13 @@ struct SearchView: View {
     .onAppear { updateStackForeground() }
     .onChange(of: isSelected) { _, _ in updateStackForeground() }
     .onChange(of: scenePhase) { _, _ in updateStackForeground() }
+    .onChange(of: navigationCoordinator.path.isEmpty) { _, atRoot in
+      viewModel.isSearchRootVisible = atRoot
+    }
     .onDisappear { suspendSearches() }
     // 设置页清空搜索记录后，正在显示的补全候选要立刻撤下。
     .onChange(of: apiService.accountData.searchAccount) { _, _ in viewModel.refreshSuggestions() }
+    .onChange(of: apiService.accountData.recentSearches) { _, _ in viewModel.refreshSuggestions() }
     .onChange(of: suggestionStore.revision) { _, _ in viewModel.refreshSuggestions() }
 
     // 系统搜索框组词（拼音还没选字）时有标记文字；SwiftUI 的绑定值分不出来，只能从输入框本身读。

@@ -42,14 +42,14 @@ final class SubscriptionsPermissionTests: XCTestCase {
     ) { service in
       await SubscriptionPermissionURLProtocol.stub.includeSubscription()
       let scope = service.accountData
-      await scope.store.searchSuggestions.prepare()
+      await scope.store.searchSuggestions.prepare(accountKey: scope.searchAccount?.key)
       let revision = scope.store.searchSuggestions.revision
       await SubscriptionsViewModel(apiService: service).loadData()
       XCTAssertFalse(service.accessPolicy.canSearch)
       XCTAssertFalse(service.accessPolicy.canRecommend)
       XCTAssertNotNil(scope.searchAccount)
       XCTAssertGreaterThan(scope.store.searchSuggestions.revision, revision, "首条补全应刷新设置页摘要")
-      XCTAssertEqual(scope.suggestions(for: "订阅片名"), ["订阅片名"])
+      XCTAssertEqual(scope.suggestionSnapshot.matches("订阅片"), ["订阅片名"])
       let cleared = await scope.clearSearchRecords()
       XCTAssertTrue(cleared)
       XCTAssertFalse(scope.hasSearchSuggestions)

@@ -104,6 +104,7 @@ final class SessionManager: ObservableObject {
       SessionOperation.$isBackground.withValue(false) {
         SessionOperation.$hasForegroundOwner.withValue(nil) {
           install()
+          accountData.searchSuggestions.activate(current.accountData.searchAccount?.key)
           changes.send(session)
           if resumeAccountWork { current.resumeAccountWork() }
         }
@@ -497,9 +498,6 @@ final class SessionManager: ObservableObject {
     }
 
     if next.canMaintainAccount, let account = next.account {
-      if !reuse || !session.canMaintainAccount {
-        accountData.searchSuggestions.resumeLogoutDeletionIfNeeded(accountKey: account.key)
-      }
       let preparation = accountData.prepareTrialPartition(for: account, ownership: &next.ownership)
       if preparation.upgradedFromLegacy, probe {
         next.upgradingShelfFrom = session.imageNamespace

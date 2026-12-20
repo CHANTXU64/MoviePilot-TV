@@ -1,56 +1,58 @@
 import Combine
+import CryptoKit
 import Foundation
 
-/// 搜索补全库：只存名字字符串，即媒体的中文显示名（`cleanedTitle`）和人名。
-///
-/// 不存原名、编号和类型：补全只需要「能补出这个名字」，选中后填进搜索框即可。
-/// 按 AccountIdentity.key 分区；不认领仅按地址和用户编号保存的旧记录。
-/// 名字不分大小写去重，每条记录最近一次出现时间，用于排序和淘汰。
+/// 每个已核实的账号有独立的补全缓存。分区只在首次使用时读取，登出清理与写盘串行。
 @MainActor
 final class SearchSuggestionStore: ObservableObject {
-  // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  /// 读盘、清空或首次收集名字时通知搜索和设置页。后续浏览不反复触发重算。
   @Published private(set) var revision = 0
-
-  /// 单账号上限。满了淘汰最久没出现的；不按时间过期，几周前看到的也要能补出来。
-  static let maximumCount = 5000
-  /// 搜索框下方最多显示几条。
-  static let suggestionLimit = 10
-
-  /// 一条补全记录：显示名 + 最近一次出现时间。
-  nonisolated struct Record: Codable, Sendable {
-    var name: String
-    var lastSeen: Date
-  }
-
-  private var byAccount: [String: SearchSuggestionBucket] = [:]
-  /// 登出后即使写盘中断，也不能再读取该账号上一次登录留下的名字。
+  static let maximumCount = SuggestionTier.allCases.reduce(0) { $0 + $1.capacity }
   private static let pendingDeletionKey = "MP_SEARCH_PENDING_LOGOUT_DELETIONS"
   private let deletionDefaults: UserDefaults?
   private var pendingDeletions: Set<String>
-  private var loaded = false
-  /// 盘上有文件但读不出来。这时既不能当成空库，也不能拿新库覆盖原文件。
-  private var loadFailed = false
-  /// 只给测试用：真正发起过几次读盘。用来确认读失败后不会每收集一批就重读坏文件。
-  private(set) var diskReadAttempts = 0
-  private var loadingTask: Task<DiskRead, Never>?
-  /// 还没读完盘时先收下名字，读完后一并并入，避免用空库覆盖已有记录。
-  private var pendingNames: [String: [String]] = [:]
-  private var writeTask: Task<Void, Never>?
-  private var flushTask: Task<Void, Never>?
   private let storageURL: URL?
-  private let flushDelayNanoseconds: UInt64
-  /// 真正写盘前的人为延迟，只给测试用来把“写盘期间又收到记录”这个窗口撑开。
+  #if TESTING
+    var flushDelayNanoseconds: UInt64
+  #else
+    private let flushDelayNanoseconds: UInt64
+  #endif
   private let writeDelayNanoseconds: UInt64
+  private(set) var diskReadAttempts = 0
 
-  /// `storageURL` 与写盘延迟可注入：测试用临时文件和更短的攒批窗口，
-  /// 避免碰到真实账号的记录，也不用等 4 秒。
+  private final class Partition {
+    var index = SearchSuggestionIndex()
+    var loaded = false
+    var failed = false
+    var loading: Task<SearchSuggestionIndex?, Never>?
+    var dirty = false
+    var detailLoads = Set<UUID>()
+    var related: [@MainActor () async -> Void] = []
+    var preparing: Task<Void, Never>?
+    var flush: Task<Void, Never>?
+    var writing: Task<Bool, Never>?
+
+    var isCollecting: Bool { !detailLoads.isEmpty || preparing != nil }
+
+    func cancelFlush() {
+      flush?.cancel()
+      flush = nil
+    }
+
+    func cancelRelated() {
+      preparing?.cancel()
+      preparing = nil
+      related.removeAll()
+    }
+  }
+
+  private var partitions: [String: Partition] = [:]
+
   init(
     storageURL: URL? = SearchSuggestionStore.defaultStorageURL,
     deletionDefaults: UserDefaults? = nil,
-    flushDelayNanoseconds: UInt64 = 4_000_000_000,
+    flushDelayNanoseconds: UInt64 = 30_000_000_000,
     writeDelayNanoseconds: UInt64 = 0
   ) {
     self.storageURL = storageURL
@@ -60,375 +62,340 @@ final class SearchSuggestionStore: ObservableObject {
     self.writeDelayNanoseconds = writeDelayNanoseconds
   }
 
-  // MARK: - 读取
+  /// v1 混存的名字没有类型、来源和等级，无法可靠分档。独立于用户主动提交的搜索历史。
+  nonisolated static let defaultStorageURL = FileManager.default.urls(
+    for: .cachesDirectory, in: .userDomainMask
+  ).first?.appendingPathComponent("SearchSuggestions", isDirectory: true)
 
-  /// 首次使用前把盘上的记录读进内存；反复调用只读一次。
-  func prepare() async {
-    await loadIfNeeded()
-    guard loaded else { return }
+  func fileURL(for key: String) -> URL? {
+    guard let storageURL else { return nil }
+    let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+    return storageURL.appendingPathComponent(digest + ".json")
+  }
+
+  private func partition(_ key: String) -> Partition {
+    if let existing = partitions[key] { return existing }
+    let state = Partition()
+    partitions[key] = state
+    return state
+  }
+
+  func prepare(accountKey: String?) async {
+    // 先固定请求分区，切换期间完成的旧清理不能重新打开已释放的账号。
+    let requested = accountKey.map(partition)
     for key in pendingDeletions {
-      await clear(accountKey: key, logoutOnly: true)
+      let cleared = await clear(accountKey: key, logoutOnly: true)
+      if cleared, key != accountKey, let state = partitions[key], !state.dirty {
+        discardInactivePartition(key, state)
+      }
     }
+    guard let key = accountKey, let requested, partitions[key] === requested,
+      !pendingDeletions.contains(key) else { return }
+    await load(key, requested)
   }
 
-  private func loadIfNeeded() async {
-    guard !loaded else { return }
-    if let loadingTask {
-      finishLoading(await loadingTask.value)
+  private func load(_ key: String, _ state: Partition) async {
+    guard !state.loaded, partitions[key] === state, !pendingDeletions.contains(key) else { return }
+    let read: Task<SearchSuggestionIndex?, Never>
+    if let current = state.loading {
+      read = current
+    } else {
+      let url = fileURL(for: key)
+      diskReadAttempts += 1
+      read = Task.detached(priority: .utility) { Self.read(url) }
+      state.loading = read
+    }
+    let result = await read.value
+    guard !state.loaded, state.loading == read else { return }
+    state.loading = nil
+    guard var loaded = result else {
+      state.failed = true
       return
     }
-    let url = storageURL
-    diskReadAttempts += 1
-    let task = Task.detached(priority: .utility) { Self.readFromDisk(url) }
-    loadingTask = task
-    let read = await task.value
-    loadingTask = nil
-    finishLoading(read)
-  }
-
-  private func finishLoading(_ read: DiskRead) {
-    guard !loaded else { return }
-    var merged: [String: SearchSuggestionBucket]
-    switch read {
-    case .failed:
-      // 读不出盘上已有的记录时不能当成空库：之后清除会假成功，写盘还会把别的账号覆盖掉。
-      // 保持未加载状态，下次再试；这期间既不写盘，也不宣称清空成功。
-      loadFailed = true
-      Logger.error("[SearchSuggestions] 补全库读取失败，暂不写盘")
-      return
-    case .missing:
-      merged = [:]
-    case .loaded(let payload):
-      merged = payload
-    }
-    loadFailed = false
-    let hasPendingNames = !pendingNames.isEmpty
-    for (accountKey, names) in pendingNames {
-      var bucket = merged[accountKey] ?? [:]
-      _ = merge(names, into: &bucket, at: Date())
-      trimIfNeeded(&bucket)
-      merged[accountKey] = bucket
-    }
-    pendingNames = [:]
-    byAccount = merged
-    loaded = true
-    // 读盘是后台完成的：设置页可能早就显示过「无记录」，这里要让它重算一次。
+    state.failed = false
+    // 读盘期间的入库也有独立分档和容量上限。磁盘损坏时保留这些名字，不能覆盖原文件。
+    if state.dirty { loaded.merge(state.index.snapshot) }
+    state.index = loaded
+    state.loaded = true
     revision &+= 1
-    // 只有读盘前收下了新名字才需要写回；单纯读盘不重写整份文件。
-    if hasPendingNames { scheduleFlush() }
+    if state.dirty { scheduleFlush(key, state) }
   }
 
-  // MARK: - 查询
-
-  /// 按搜索词给出补全候选：开头匹配排在包含匹配前面，同一档内按最近一次出现时间从新到旧。
-  func suggestions(
-    for query: String,
-    accountKey: String?,
-    limit: Int = SearchSuggestionStore.suggestionLimit
-  ) -> [String] {
-    let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    guard !normalizedQuery.isEmpty, let accountKey,
-      !pendingDeletions.contains(accountKey), let bucket = byAccount[accountKey] else {
-      return []
+  /// 切换会话时，等离开的账号写完再释放；快速切回不能丢掉新记录。
+  private func release(accountKey key: String) {
+    guard let state = partitions[key] else { return }
+    // 先结束旧页面的所有收集，再把最后一次保存排到已有写盘之后。
+    state.cancelFlush()
+    state.cancelRelated()
+    state.detailLoads.removeAll()
+    let job = enqueue(key, state, .release)
+    Task {
+      await finish(job, state)
+      discardInactivePartition(key, state)
     }
-    var prefixMatches: [Record] = []
-    var containsMatches: [Record] = []
-    for (key, record) in bucket {
-      guard key.contains(normalizedQuery) else { continue }
-      if key.hasPrefix(normalizedQuery) {
-        prefixMatches.append(record)
-      } else {
-        containsMatches.append(record)
-      }
-    }
-    // 同一批收集到的名字 lastSeen 完全相同，只比时间会退化成字典遍历顺序；
-    // 用名字本身做稳定的次级排序，不额外增加落盘字段。
-    func isOrderedBefore(_ lhs: Record, _ rhs: Record) -> Bool {
-      if lhs.lastSeen != rhs.lastSeen { return lhs.lastSeen > rhs.lastSeen }
-      return lhs.name.lowercased() < rhs.name.lowercased()
-    }
-    prefixMatches.sort(by: isOrderedBefore)
-    containsMatches.sort(by: isOrderedBefore)
-    return (prefixMatches + containsMatches).prefix(limit).map(\.name)
   }
 
-  /// 这个账号有没有补全记录（含还没读盘时先收下的名字）。设置页据此决定是否显示「无记录」。
+  /// 切换账号仅释放内存。写盘失败时保留磁盘上最后成功保存的版本。
+  private func discardInactivePartition(_ key: String, _ state: Partition) {
+    guard activeKey != key, partitions[key] === state, state.writing == nil, state.flush == nil else { return }
+    state.cancelRelated()
+    state.loading?.cancel()
+    state.loading = nil
+    partitions[key] = nil
+  }
+
+  private var activeKey: String?
+  func activate(_ key: String?) {
+    guard key != activeKey || !pendingDeletions.isEmpty else { return }
+    if let old = activeKey, old != key { release(accountKey: old) }
+    activeKey = key
+    Task {
+      guard activeKey == key else { return }
+      await prepare(accountKey: key)
+    }
+  }
+
+  func snapshot(accountKey: String?) -> SearchSuggestionSnapshot {
+    guard let key = accountKey, !pendingDeletions.contains(key),
+      let state = partitions[key], state.loaded else { return .init(rows: []) }
+    return state.index.snapshot
+  }
+
   func hasRecords(accountKey: String?) -> Bool {
-    guard let accountKey, !pendingDeletions.contains(accountKey) else { return false }
-    return !(byAccount[accountKey]?.isEmpty ?? true) || !(pendingNames[accountKey]?.isEmpty ?? true)
+    guard let key = accountKey, !pendingDeletions.contains(key) else { return false }
+    return (partitions[key]?.index.count ?? 0) > 0
   }
 
-  /// 只给测试用：还没读盘时先收下的名字条数。
   func pendingNameCount(accountKey: String) -> Int {
-    pendingNames[accountKey]?.count ?? 0
+    guard let state = partitions[accountKey], !state.loaded else { return 0 }
+    return state.index.count
   }
 
-  // MARK: - 记录
-
-  /// 由 AccountDataScope 核实当前实例和自动收集资格。
-  func record(_ names: [String], accountKey: String?) {
-    guard let accountKey, !pendingDeletions.contains(accountKey) else { return }
-    let cleaned = names.compactMap(Self.normalizedName)
-    guard !cleaned.isEmpty else { return }
-
-    guard loaded else {
-      // 待处理也走去重与容量上限：读盘一直失败时不能无限堆积，也不能每批都重试读坏文件。
-      var pending = pendingNames[accountKey] ?? []
-      var seen = Set(pending.map { $0.lowercased() })
-      for name in cleaned where seen.insert(name.lowercased()).inserted {
-        pending.append(name)
-      }
-      if pending.count > Self.maximumCount {
-        pending = Array(pending.suffix(Self.maximumCount))
-      }
-      pendingNames[accountKey] = pending
-      // 没进过搜索页也可能在浏览推荐/探索/详情时收集到名字；这里补一次读盘，
-      // 读完后 `finishLoading` 会并入 pending 并排写盘，否则这批名字重启就丢。
-      // 已经确认读失败的话不再自动重试，等页面主动 `prepare()`。
-      if loadingTask == nil, !loadFailed { Task { await self.prepare() } }
-      return
+  func collect(_ names: [SuggestionName], tier: SuggestionTier, accountKey: String?) {
+    guard let key = accountKey, !names.isEmpty, !pendingDeletions.contains(key) else { return }
+    let state = partition(key)
+    let wasEmpty = state.index.count == 0
+    let changed = state.index.add(names, tier: tier)
+    if changed {
+      state.dirty = true
+      if wasEmpty { revision &+= 1 }
     }
-    var bucket = byAccount[accountKey] ?? [:]
-    let wasEmpty = bucket.isEmpty
-    guard merge(cleaned, into: &bucket, at: Date()) else { return }
-    trimIfNeeded(&bucket)
-    byAccount[accountKey] = bucket
-    if wasEmpty { revision &+= 1 }
-    scheduleFlush()
+    guard state.dirty else { return }
+    if state.loaded {
+      // 重复轮询不推迟已排队的写盘；上次写入失败的分区仍可借下次收集重试。
+      if changed || (state.flush == nil && state.writing == nil) { scheduleFlush(key, state) }
+    } else if !state.failed && state.loading == nil && wasEmpty {
+      Task { await load(key, state) }
+    }
   }
 
-  /// 登出要先同步登记再切走会话。清理完成前隐藏旧记录，也暂停该分区的新收集。
-  func markForLogoutDeletion(accountKey: String) {
-    pendingNames[accountKey] = nil
-    guard pendingDeletions.insert(accountKey).inserted else { return }
+  /// 进详情时，即使新页面还没拿到片名，也让上一页等待落盘的数据避开转场。
+  func postponeFlush(accountKey: String?) {
+    guard let key = accountKey, let state = partitions[key], state.dirty else { return }
+    scheduleFlush(key, state)
+  }
+
+  /// 嵌套详情和并发的首批请求共用一个静默窗口。离开账号、显式清除不等首屏。
+  func beginDetailLoad(accountKey: String?) -> (@MainActor () -> Void)? {
+    guard let key = accountKey, !pendingDeletions.contains(key) else { return nil }
+    let state = partition(key)
+    let id = UUID()
+    state.detailLoads.insert(id)
+    state.cancelFlush()
+    return { [weak self, weak state] in
+      guard let self, let state, state.detailLoads.remove(id) != nil else { return }
+      self.scheduleFlush(key, state)
+    }
+  }
+
+  /// 首屏先处理图片和焦点。关联行按到达顺序处理，分页共用额度，页面退出不用等待。
+  func collectRelated(accountKey key: String, _ work: @escaping @MainActor () async -> Void) {
+    guard !pendingDeletions.contains(key) else { return }
+    let state = partition(key)
+    state.related.append(work)
+    guard state.preparing == nil else { return }
+    state.cancelFlush()
+    state.preparing = Task(priority: .utility) { [weak self, weak state] in
+      try? await Task.sleep(for: .milliseconds(500))
+      guard !Task.isCancelled, let state else { return }
+      while !state.related.isEmpty {
+        let batch = state.related
+        state.related.removeAll()
+        for collect in batch {
+          await collect()
+          guard !Task.isCancelled else { return }
+        }
+      }
+      state.preparing = nil
+      self?.scheduleFlush(key, state)
+    }
+  }
+
+  func markForLogoutDeletion(accountKey key: String) {
+    if let state = partitions[key] {
+      state.cancelRelated()
+      state.index = SearchSuggestionIndex()
+      state.dirty = false
+      state.cancelFlush()
+    }
+    guard pendingDeletions.insert(key).inserted else { return }
     deletionDefaults?.set(pendingDeletions.sorted(), forKey: Self.pendingDeletionKey)
     revision &+= 1
   }
 
-  /// 同一进程内重新确认账号时也续清，避免只有打开搜索页才恢复收集。
-  func resumeLogoutDeletionIfNeeded(accountKey: String) {
-    guard pendingDeletions.contains(accountKey) else { return }
-    Task { await clear(accountKey: accountKey, logoutOnly: true) }
-  }
-
-  private func finishLogoutDeletion(accountKey: String) {
-    guard pendingDeletions.remove(accountKey) != nil else { return }
-    if pendingDeletions.isEmpty {
-      deletionDefaults?.removeObject(forKey: Self.pendingDeletionKey)
-    } else {
-      deletionDefaults?.set(pendingDeletions.sorted(), forKey: Self.pendingDeletionKey)
-    }
-  }
-
-  /// 清空必须先把盘上的记录读进来：否则本次启动没读过盘时会漏删，
-  /// 或者拿着空快照写盘，把其他账号的记录一起删掉。
-  ///
-  /// 先写盘、成功后再改内存：写失败时内存保持原样，用户再点一次还能重来。
-  /// 反过来先删内存再写，失败后第二次点会因为“内存里已经没有了”直接返回，
-  /// 重启后旧名字又会从盘上读回来。
-  ///
-  /// 必须串到同一条写盘链上：并发的两次清除各拿一份旧快照各写一次，
-  /// 后写的那个会把先删掉的账号整份带回来（内存和盘上各剩一个账号）。
-  /// - Returns: 是否已经确认落盘；没有配置存储路径也算成功。
   @discardableResult
   func clear(accountKey: String?, logoutOnly: Bool = false) async -> Bool {
-    guard let accountKey else { return false }
-    await loadIfNeeded()
-    guard !loadFailed else {
-      // 盘上原来有什么都读不出来，就无从确认“已经清干净了”，更不能拿内存覆盖原文件。
-      Logger.error("[SearchSuggestions] 读不到盘上已有的记录，清除未完成")
-      return false
-    }
-
-    // 不取消排着的攒批写盘：它轮到执行时才取快照，不会写回已删的账号；
-    // 取消反而会把其他账号还没落盘的新名字一起丢掉。
-    let previous = writeTask
-    let outcome = CommitOutcome()
-    let job = Task { @MainActor [weak self] in
-      // 轮到这一次时再取快照，而不是排队前就取好。
-      await previous?.value
-      guard let self else { return }
-      // 启动与页面可能同时续清。排队期间若已清完，不能再删除后来收集的名字。
-      if logoutOnly && !self.pendingDeletions.contains(accountKey) {
-        outcome.value = true
-        return
-      }
-      guard self.byAccount[accountKey] != nil || self.pendingNames[accountKey] != nil else {
-        self.finishLogoutDeletion(accountKey: accountKey)
-        outcome.value = true
-        return
-      }
-      var next = self.persistableAccounts()
-      next[accountKey] = nil
-      let url = self.storageURL
-      let writeDelay = self.writeDelayNanoseconds
-      let written = await Task.detached(priority: .utility) {
-        if writeDelay > 0 { try? await Task.sleep(nanoseconds: writeDelay) }
-        return Self.writeToDisk(next, url)
-      }.value
-      guard written else {
-        Logger.error("[SearchSuggestions] 清除记录未写入磁盘，保留内存中的记录以便重试")
-        return
-      }
-      // 只摘掉目标账号，不能整份换成写盘前那份快照：
-      // 写盘期间别的账号可能刚收进新名字，整份覆盖会把它们丢掉。
-      self.byAccount[accountKey] = nil
-      self.pendingNames[accountKey] = nil
-      self.finishLogoutDeletion(accountKey: accountKey)
-      self.revision &+= 1
-      outcome.value = true
-    }
-    writeTask = job
-    await job.value
-    return outcome.value
+    guard let key = accountKey else { return false }
+    // 显式清除只删除目标账号的文件，无须先成功解码。读盘或网络失败不会触发这里。
+    if logoutOnly && !pendingDeletions.contains(key) { return true }
+    let state = partition(key)
+    return await finish(enqueue(key, state, .clear(logoutOnly: logoutOnly)), state)
   }
 
-  /// `clear` 的结论要带回主 actor，走不了 Task 的返回值。
-  private final class CommitOutcome {
-    var value = false
-  }
-
-  /// 把攒着的改动立刻写盘并等它落完：登出清理和测试要确认数据真的到了盘上。
-  func persistNow() async {
-    // 没读盘前的一批还在 pending 里，先读盘并入再写，否则会写出空库。
-    await prepare()
-    flushTask?.cancel()
-    flushTask = nil
-    flush()
-    await waitForPendingWrites()
-  }
-
-  /// 等待已排队的写盘完成。
-  func waitForPendingWrites() async {
-    await writeTask?.value
-  }
-
-  // MARK: - 内部
-
-  private func merge(_ names: [String], into bucket: inout SearchSuggestionBucket, at time: Date) -> Bool {
-    var didChange = false
-    for display in names {
-      let key = display.lowercased()
-      if var existing = bucket[key] {
-        // 时间变化也要重算排序，所以一律视为变化。
-        existing.name = display
-        existing.lastSeen = time
-        bucket[key] = existing
-      } else {
-        bucket[key] = Record(name: display, lastSeen: time)
-      }
-      didChange = true
-    }
-    return didChange
-  }
-
-  private func trimIfNeeded(_ bucket: inout SearchSuggestionBucket) {
-    guard bucket.count > Self.maximumCount else { return }
-    let kept = bucket.sorted { $0.value.lastSeen > $1.value.lastSeen }.prefix(Self.maximumCount)
-    bucket = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
-  }
-
-  /// 攒一批再写：一行卡片就写一次盘会把主线程和磁盘都拖垮。
-  private func scheduleFlush() {
-    flushTask?.cancel()
+  private func scheduleFlush(_ key: String, _ state: Partition) {
+    guard state.loaded, state.dirty, !state.isCollecting,
+      partitions[key] === state, !pendingDeletions.contains(key) else { return }
+    state.cancelFlush()
     let delay = flushDelayNanoseconds
-    flushTask = Task { @MainActor [weak self] in
-      try? await Task.sleep(nanoseconds: delay)
-      guard !Task.isCancelled, let self else { return }
-      self.flushTask = nil
-      self.flush()
+    state.flush = Task { [weak self, weak state] in
+      if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+      guard !Task.isCancelled, let self, let state else { return }
+      state.flush = nil
+      await self.finish(self.enqueue(key, state, .automatic), state)
     }
   }
 
-  /// 写盘串在上一次之后，避免旧快照后落盘把新记录盖回去。
-  /// 没读盘前 `byAccount` 还是空的，此时落盘会把盘上（含其他账号）的记录覆盖掉，一律不写。
-  ///
-  /// 快照要在**轮到这一次时**才取（不是入队时）：排队期间可能正好清空了某个账号，
-  /// 入队时取好的旧快照会在清除之后把那个账号的名字又写回盘上，重启就复活了。
-  private func flush() {
-    guard loaded else { return }
-    let url = storageURL
-    let writeDelay = writeDelayNanoseconds
-    let previous = writeTask
-    writeTask = Task { @MainActor [weak self] in
-      await previous?.value
-      guard let self else { return }
-      let snapshot = self.persistableAccounts()
-      await Task.detached(priority: .utility) {
-        if writeDelay > 0 { try? await Task.sleep(nanoseconds: writeDelay) }
-        _ = Self.writeToDisk(snapshot, url)
-      }.value
-    }
+  private enum Write: Equatable {
+    case automatic, release, immediate
+    case clear(logoutOnly: Bool)
   }
 
-  /// 清理失败后，别的账号触发写盘也不能把已登出分区的名字写回去。
-  private func persistableAccounts() -> [String: SearchSuggestionBucket] {
-    var snapshot = byAccount
-    for key in pendingDeletions { snapshot[key] = nil }
-    return snapshot
-  }
-
-  private static func normalizedName(_ raw: String?) -> String? {
-    guard let raw else { return nil }
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    return trimmed.isEmpty ? nil : trimmed
-  }
-
-  // MARK: - 磁盘
-
-  /// tvOS 不允许 App 写 Application Support，只能放 Caches；系统清理缓存时补全库会跟着清空，可以接受。
-  nonisolated static let defaultStorageURL: URL? = {
-    guard let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-    else { return nil }
-    return directory.appendingPathComponent("SearchSuggestions.json", isDirectory: false)
-  }()
-
-  /// 读盘结果。缺文件是正常情况（首次启动），读失败不能当成空库。
-  private nonisolated enum DiskRead: Sendable {
-    case missing
-    case loaded([String: SearchSuggestionBucket])
-    case failed
-  }
-
-  private nonisolated static func readFromDisk(_ url: URL?) -> DiskRead {
-    guard let url else { return .missing }
-    guard let data = try? Data(contentsOf: url) else {
-      // 文件不存在是正常情况；存在却读不出来才算失败。
-      return FileManager.default.fileExists(atPath: url.path) ? .failed : .missing
-    }
-    do {
-      let payload = try JSONDecoder().decode(SearchSuggestionPayload.self, from: data)
-      guard payload.version == 1 else {
-        Logger.error("[SearchSuggestions] 落盘版本不支持: \(payload.version)")
-        return .failed
+  /// 排队后再取快照，保证清除之后的写盘不会恢复旧名字。普通写盘期间新到的数据仍为 dirty。
+  private func enqueue(_ key: String, _ state: Partition, _ operation: Write) -> Task<Bool, Never> {
+    let previous = state.writing
+    let job = Task { @MainActor in
+      _ = await previous?.value
+      guard partitions[key] === state else { return true }
+      let snapshot: SearchSuggestionSnapshot?
+      if case .clear(let logoutOnly) = operation {
+        if logoutOnly && !pendingDeletions.contains(key) { return true }
+        snapshot = nil
+      } else {
+        guard state.dirty, !pendingDeletions.contains(key) else { return true }
+        if operation == .automatic {
+          guard !state.isCollecting, state.flush == nil else { return true }
+        } else {
+          if !state.loaded { await load(key, state) }
+          guard state.loaded, state.dirty, !pendingDeletions.contains(key) else { return true }
+          // 快速切回时保留新页面的计时，尚未排期的改动恢复正常延迟保存。
+          if operation == .release && activeKey == key {
+            if state.flush == nil { scheduleFlush(key, state) }
+            return true
+          }
+          state.cancelFlush()
+        }
+        state.dirty = false
+        snapshot = state.index.snapshot
       }
-      return .loaded(payload.profiles)
-    } catch {
-      Logger.error("[SearchSuggestions] 读取失败: \(error)")
-      return .failed
+      let url = fileURL(for: key)
+      let delay = writeDelayNanoseconds
+      let ok = await Task.detached(priority: .utility) {
+        if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+        return Self.write(snapshot, url)
+      }.value
+      guard ok else {
+        if snapshot != nil { state.dirty = true }
+        return false
+      }
+      if case .clear = operation {
+        state.cancelRelated()
+        state.loading?.cancel()
+        state.loading = nil
+        state.loaded = true
+        state.failed = false
+        state.cancelFlush()
+        state.index = SearchSuggestionIndex()
+        state.dirty = false
+        if pendingDeletions.remove(key) != nil {
+          deletionDefaults?.set(pendingDeletions.sorted(), forKey: Self.pendingDeletionKey)
+        }
+        revision &+= 1
+      }
+      return true
+    }
+    state.writing = job
+    return job
+  }
+
+  @discardableResult
+  private func finish(_ job: Task<Bool, Never>, _ state: Partition) async -> Bool {
+    let result = await job.value
+    if state.writing == job { state.writing = nil }
+    return result
+  }
+
+  func persistNow() async {
+    await prepare(accountKey: nil)
+    for (key, state) in partitions {
+      await state.preparing?.value
+      if let writing = state.writing { await finish(writing, state) }
+      guard partitions[key] === state, state.dirty else { continue }
+      await finish(enqueue(key, state, .immediate), state)
     }
   }
 
-  private nonisolated static func writeToDisk(
-    _ payload: [String: SearchSuggestionBucket], _ url: URL?
-  ) -> Bool {
+  func waitForPendingWrites() async {
+    for state in partitions.values { _ = await state.writing?.value }
+  }
+
+  private nonisolated struct Payload: Codable {
+    let version: Int
+    let tiers: [[SuggestionName]]
+  }
+
+  private nonisolated static func read(_ url: URL?) -> SearchSuggestionIndex? {
+    var index = SearchSuggestionIndex()
+    guard let url else { return index }
+    do {
+      let data = try Data(contentsOf: url)
+      let payload = try JSONDecoder().decode(Payload.self, from: data)
+      guard payload.version == 2, payload.tiers.count == SuggestionTier.allCases.count else {
+        throw CocoaError(.fileReadCorruptFile)
+      }
+      for (tier, rows) in zip(SuggestionTier.allCases, payload.tiers) {
+        index.add(rows, tier: tier)
+      }
+      return index
+    } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+      return index
+    } catch {
+      Logger.error("[SearchSuggestions] 补全库读取失败，暂不写盘")
+      return nil
+    }
+  }
+
+  private nonisolated static func write(_ snapshot: SearchSuggestionSnapshot?, _ url: URL?) -> Bool {
     guard let url else { return true }
     do {
-      let data = try JSONEncoder().encode(SearchSuggestionPayload(version: 1, profiles: payload))
-      try data.write(to: url, options: .atomic)
+      let manager = FileManager.default
+      if let snapshot {
+        let tiers = snapshot.rows.map { $0.reversed().compactMap { $0?.value } }
+        let data = try JSONEncoder().encode(Payload(version: 2, tiers: tiers))
+        try manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+      } else {
+        var directory: ObjCBool = false
+        if manager.fileExists(atPath: url.path, isDirectory: &directory), directory.boolValue {
+          throw CocoaError(.fileWriteUnknown)
+        }
+        try manager.removeItem(at: url)
+      }
+      return true
+    } catch let error as CocoaError where snapshot == nil && error.code == .fileNoSuchFile {
       return true
     } catch {
-      Logger.error("[SearchSuggestions] 写入失败: \(error)")
+      Logger.error("[SearchSuggestions] 补全库写入或清除失败")
       return false
     }
   }
-}
-
-/// 一个账号一份补全记录，键是规范化后的名字（去首尾空白、小写）。
-private typealias SearchSuggestionBucket = [String: SearchSuggestionStore.Record]
-
-/// 补全库的落盘格式。
-nonisolated private struct SearchSuggestionPayload: Codable, Sendable {
-  var version: Int
-  var profiles: [String: SearchSuggestionBucket]
 }

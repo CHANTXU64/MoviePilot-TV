@@ -12,11 +12,15 @@ class CollectionDetailViewModel: ObservableObject {
 
   init(
     collectionId: Int, title: String, apiService: APIService,
-    preparedItems: [MediaInfo]? = nil
+    suggestionName: SuggestionName? = nil, preparedItems: [MediaInfo]? = nil
   ) {
     self.apiService = apiService
     var seenKeys = Set<String>()
 
+    let collect = apiService.accountData.relatedMediaCollector()
+    if let suggestionName {
+      apiService.accountData.collectSuggestions([suggestionName], tier: .personal)
+    }
     self.paginator = Paginator<MediaInfo>(
       apiService: apiService,
       threshold: 12,
@@ -40,13 +44,11 @@ class CollectionDetailViewModel: ObservableObject {
       onReset: { @MainActor in
         seenKeys.removeAll()  // 重置时清空 seenKeys
       },
-      onPageLoaded: { @MainActor [apiService] items in
-        apiService.accountData.collectSearchMedia(items)
-      }
+      onPageLoaded: collect
     )
     // 预备好的第一页不经过取页回调，单独交给搜索补全。
     if let preparedItems {
-      apiService.accountData.collectSearchMedia(preparedItems)
+      collect(preparedItems)
     }
     // 网格在错误终态后由分页器按冷却补一次恢复检查。
     self.paginator.scheduledAutoRetryEnabled = true
@@ -67,14 +69,13 @@ class CollectionDetailViewModel: ObservableObject {
   private var hasLoaded = false
 
   func loadInitialData() async {
-    guard !hasLoaded else {
-      // 重新进入页面时，若首次成功返回空，则自动重试一次。
-      if paginator.items.isEmpty, !paginator.isLoading, !paginator.hasError, !paginator.hasMore {
-        await paginator.refresh()
-      }
-      return
+    // 重新进入页面时，只有上次成功返回空才需要重试。
+    if hasLoaded {
+      guard paginator.items.isEmpty, !paginator.isLoading, !paginator.hasError, !paginator.hasMore else { return }
     }
     hasLoaded = true
+    let finishBatch = apiService.accountData.beginDetailSuggestionBatch()
+    defer { finishBatch?() }
     await paginator.refresh()
   }
 }

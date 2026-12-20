@@ -305,10 +305,12 @@ class HomeViewModel: ObservableObject {
       }
       return
     }
-    let read = await readServerItems(catalog.readableServerNames, row: row, session: session)
+    let servers = catalog.readableServerNames
+    let read = await readServerItems(servers, row: row, session: session)
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: session), mediaCatalog == catalog else { return }
-    // 两行读到的片名都进搜索补全：所有可读服务器都算，不只是当前选中的那台。
-    recordSuggestionNames(read)
+    // 所有可读服务器都参与补全。按配置顺序拼接，保留各服务器的原始排名。
+    let titles = servers.flatMap { read.byServer[$0]?.map(\.title) ?? [] }
+    apiService.accountData.collectSearchNames(titles, tier: row == .continueWatching ? .personal : .discovery)
     switch row {
     case .latest:
       applyLatestMedia(read, catalog: catalog, session: session)
@@ -450,13 +452,6 @@ class HomeViewModel: ObservableObject {
   private struct ServerItemsRead {
     var byServer: [String: [MediaServerPlayItem]] = [:]
     var failures: [String: RowFailure] = [:]
-  }
-
-  /// 两行读到的片名交给搜索补全，所有启用的服务器都算，不只是当前选中的那台。
-  /// 继续观看里的单集，上游给的标题就是剧名，不会把单集名收进来。
-  private func recordSuggestionNames(_ read: ServerItemsRead) {
-    let titles = read.byServer.values.flatMap { $0.map(\.title) }
-    apiService.accountData.collectSearchNames(titles)
   }
 
   /// 并发读各台已启用服务器的同一个列表。只有成功结果（含成功空）进快照；失败记录原因，

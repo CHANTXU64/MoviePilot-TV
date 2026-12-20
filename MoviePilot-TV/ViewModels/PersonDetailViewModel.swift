@@ -48,9 +48,7 @@ class PersonDetailViewModel: ObservableObject {
       onReset: { @MainActor in
         seenKeys.removeAll()  // 重置时清空 seenKeys
       },
-      onPageLoaded: { @MainActor [apiService] items in
-        apiService.accountData.collectSearchMedia(items)
-      }
+      onPageLoaded: apiService.accountData.relatedMediaCollector()
     )
     self.paginator.scheduledAutoRetryEnabled = true
 
@@ -96,9 +94,14 @@ class PersonDetailViewModel: ObservableObject {
   func loadInitialData() async {
     guard !hasLoaded else { return }
     hasLoaded = true
+    let finishBatch = apiService.accountData.beginDetailSuggestionBatch()
+    defer { finishBatch?() }
     // 刻意串行：先取人物详情，再加载第一页作品；详情被取消时不再启动分页请求。
     try? await loadDetails()
     guard !Task.isCancelled else { return }
+    if let name = person.suggestionName {
+      apiService.accountData.collectSuggestions([name], tier: .personal)
+    }
     await paginator.refresh()
   }
 }

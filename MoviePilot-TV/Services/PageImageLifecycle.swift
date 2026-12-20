@@ -1180,6 +1180,11 @@ final class ImageNavigationCoordinator: ObservableObject {
     sourcePosterSources: [MediaDetailEntryPosterSource] = [],
     awaitsTargetResolution: Bool = false
   ) {
+    switch entry.route {
+    case .media, .person:
+      apiService.accountData.postponeSuggestionFlush()
+    default: break
+    }
     entries.append(entry)
     let lifecycle = PageImageLifecycle(id: entry.id)
     lifecycles[entry.id] = lifecycle
